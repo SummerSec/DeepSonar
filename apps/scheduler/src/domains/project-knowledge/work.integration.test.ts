@@ -458,3 +458,44 @@ test("#1219 旧 project 批次：切换后明确结束，不重复派发", async
     assert.equal(Number(history[0]!.count), 2, "旧批次历史（含来源清单）必须仍可查询");
   });
 });
+
+test("#1219 旧批次走真实终态回调后收尾，同项目新 work 仍可认领", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const legacy = await seedKnowledgeJob(db);
+    const key = `knowledge:project:${randomUUID()}`;
+    const [work] = await db`INSERT INTO project_knowledge_work
+      (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,stage,active_job_id,next_attempt_at)
+      VALUES(${legacy.projectId},${legacy.jobId},${legacy.canvasId},${key},${db.json([] as never)},${GOVERNANCE},
+        'fixture','running','maker',${String(legacy.jobId)},now()) RETURNING id`;
+    // 真实 assignment：终态回调以此识别「这是知识 Job」。
+    await db`INSERT INTO project_knowledge_job_assignments
+      (job_id,project_id,work_id,stage,input_digest,input_manifest_json)
+      VALUES(${legacy.jobId},${legacy.projectId},${String(work.id)},'maker',${"a".repeat(64)},${db.json([] as never)})`;
+    await db`UPDATE job_attempts SET status='succeeded', finished_at=now() WHERE job_id=${legacy.jobId}`;
+    await db`UPDATE jobs SET status='succeeded', finished_at=now() WHERE id=${legacy.jobId}`;
+
+    // 常规终态回调（不是直接改状态）：有 assignment 时它会自己推进/收尾 work。
+    const { onKnowledgeJobTerminal } = await import("./recovery.js");
+    const owned = await onKnowledgeJobTerminal(db as never, { id: legacy.jobId }, "succeeded");
+    assert.equal(owned, true, "带 assignment 的 Job 终态必须被知识回调接管");
+    const [settled] = await db`SELECT state,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.notEqual(settled!.state, "running", "终态回调后旧批次不得还挂在 running");
+    assert.equal(settled!.active_job_id, null, "回调必须清掉执行指针，不得留悬挂引用");
+
+    const scheduler = schedulerFor(db);
+    const jobsBefore = Number((await db`SELECT count(*)::int AS count FROM jobs WHERE project_id=${legacy.projectId}`)[0]!.count);
+    await scheduler.tick();
+    const jobsAfter = Number((await db`SELECT count(*)::int AS count FROM jobs WHERE project_id=${legacy.projectId}`)[0]!.count);
+    assert.equal(jobsAfter, jobsBefore, "旧批次收尾不得再派发新 Job");
+
+    // 同项目的新 work 仍然可以被认领：旧批次不再阻塞项目。
+    const newKey = `manual:${randomUUID()}`;
+    const [fresh] = await db`INSERT INTO project_knowledge_work
+      (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,stage,next_attempt_at)
+      VALUES(${legacy.projectId},${legacy.jobId},${legacy.canvasId},${newKey},${db.json([] as never)},${GOVERNANCE},
+        'fixture','pending','maker',now()) RETURNING id`;
+    await scheduler.tick();
+    const [claimed] = await db`SELECT state FROM project_knowledge_work WHERE id=${String(fresh.id)}`;
+    assert.equal(claimed!.state, "running", "旧批次收尾后，同项目的新 work 必须能认领");
+  });
+});
