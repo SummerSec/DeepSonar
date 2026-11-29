@@ -49,7 +49,7 @@ test("#1260 非空 schema 80 库升级到最新基线后保留 Job 快照，并�
     await legacy`INSERT INTO projects (id, name) VALUES (${projectId}, ${"upgrade-80"})`;
     await legacy`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, ${"升级前任务"}, ${legacy.json({})})`;
     await legacy`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
-      VALUES (${jobId}, ${projectId}, ${canvasId}, ${"explore"}, ${"succeeded"}, ${legacy.json({})}, ${legacy.json(snapshot as never)})`;
+      VALUES (${jobId}, ${projectId}, ${canvasId}, ${"explore"}, ${"running"}, ${legacy.json({})}, ${legacy.json(snapshot as never)})`;
     const [beforeTable] = await legacy<{ n: number }[]>`
       SELECT count(*)::int AS n FROM information_schema.tables
       WHERE table_schema = 'public' AND table_name = 'job_snapshots'`;
@@ -72,7 +72,7 @@ test("#1260 非空 schema 80 库升级到最新基线后保留 Job 快照，并�
     assert.equal(Number(after?.version), SCHEMA_VERSION, "重建后基线应为最新 schema");
     const [kept] = await legacy<{ status: string; agent_snapshot_json: unknown }[]>`
       SELECT status, agent_snapshot_json FROM jobs WHERE id = ${jobId}`;
-    assert.equal(kept?.status, "succeeded", "非空库里的 Job 必须保留（含状态）");
+    assert.equal(kept?.status, "succeeded", "收尾后的 Job 状态必须保留");
     assert.deepEqual(kept?.agent_snapshot_json, snapshot, "冻结快照不得在升级中丢失或改写");
 
     const [{ createSqlJobLifecycleApplication }, { hashJobSnapshot }] = await Promise.all([
