@@ -131,41 +131,55 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
   const ESCALATE_AFTER_MS = 5_000;
   return await new Promise<string>((resolve, reject) => {
     const child = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    let timerFired = false;
+    // 用原始 Buffer 的字节数执行真实上限：超限立刻停止积累，绝不把 8MiB 上限变成无上限内存。
+    const chunks: Buffer[] = [];
+    let buffered = 0;
     let overflowed = false;
-    const append = (current: string, chunk: Buffer) => {
-      const next = current + chunk.toString();
-      if (Buffer.byteLength(next, "utf8") > LIMIT) overflowed = true;
-      return next;
+    let timerFired = false;
+    let killTimer: NodeJS.Timeout | null = null;
+    const escalate = () => {
+      if (killTimer) return;
+      killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* 已退出 */ } }, ESCALATE_AFTER_MS);
     };
-    child.stdout?.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); });
-    child.stderr?.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); });
-    // 只发一次 SIGTERM 时子进程可能不退出：到点后升级 SIGKILL，避免永远挂住。
-    const escalate = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* 已退出 */ } }, timeoutMs + ESCALATE_AFTER_MS);
+    const collect = (chunk: Buffer) => {
+      if (overflowed) return;
+      buffered += chunk.length;
+      if (buffered > LIMIT) {
+        overflowed = true;
+        chunks.length = 0;
+        buffered = 0;
+        try { child.kill("SIGTERM"); } catch { /* 已退出 */ }
+        escalate();
+        return;
+      }
+      chunks.push(chunk);
+    };
+    child.stdout?.on("data", (chunk: Buffer) => { collect(chunk); });
+    // stderr 只需用于内部「资源不存在」判定；同样按字节上限处理。
+    child.stderr?.on("data", (chunk: Buffer) => { collect(chunk); });
     const timer = setTimeout(() => {
       timerFired = true;
       try { child.kill("SIGTERM"); } catch { /* 已退出 */ }
+      escalate();
     }, timeoutMs);
-    const onAbort = () => { try { child.kill("SIGTERM"); } catch { /* 已退出 */ } };
+    const onAbort = () => { try { child.kill("SIGTERM"); } catch { /* 已退出 */ } escalate(); };
     signal?.addEventListener("abort", onAbort, { once: true });
     const cleanup = () => {
       clearTimeout(timer);
-      clearTimeout(escalate);
+      if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener("abort", onAbort);
     };
     child.on("error", (error) => { cleanup(); reject(error); });
     child.on("close", (code, exitSignal) => {
       cleanup();
+      const text = Buffer.concat(chunks).toString("utf8");
       // 「计时器确实触发」是运行期事实，不能用回调时刻的墙钟推测。
       if (timerFired) return reject(new DockerCommandTimeoutError(args, timeoutMs));
-      // 超限一律失败：调用方不能把截断结果当成完整输出（卷列表回收会漏看）。
       if (overflowed) return reject(new DockerCommandOutputLimitError(args, LIMIT));
       if (signal?.aborted) return reject(new DockerCommandSignalError(args, code, exitSignal ?? null));
       if (exitSignal) return reject(new DockerCommandSignalError(args, code, exitSignal));
-      if (code !== 0) return reject(new DockerCommandExitError(args, code ?? 1, stderr));
-      resolve(stdout.trim());
+      if (code !== 0) return reject(new DockerCommandExitError(args, code ?? 1, text));
+      resolve(text.trim());
     });
   });
 }

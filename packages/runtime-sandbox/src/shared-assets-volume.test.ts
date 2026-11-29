@@ -810,4 +810,14 @@ test("#1315 SIGTERM 与 SIGKILL 区分，输出超限一律失败", async () => 
     (error: unknown) => error instanceof DockerCommandOutputLimitError && error.limitBytes > 0,
     "超限必须失败而不是静默截尾",
   );
+
+  // 持续输出：必须在命令预算之前收口（真实字节上限），且不留残留子进程。
+  const startedAt = Date.now();
+  const endless = "let n=0; const t=setInterval(()=>{ process.stdout.write('y'.repeat(65536)); if(++n>10000) clearInterval(t); }, 1);";
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", endless], 60_000),
+    (error: unknown) => error instanceof DockerCommandOutputLimitError,
+    "持续输出必须在上限处收口",
+  );
+  assert.ok(Date.now() - startedAt < 20_000, "收口必须早于命令预算，不能等子进程自行结束");
 });
