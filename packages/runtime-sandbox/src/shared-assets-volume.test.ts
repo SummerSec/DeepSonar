@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import {
+  execDockerWithBudget,
   isExternalSignalTermination,
   DockerCommandSignalError,
   DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
@@ -738,4 +739,38 @@ test("#1315 本地计时器与外部 SIGTERM 分开归类，且都只暴露固�
   assert.equal(signalFailure.code, "DOCKER_COMMAND_SIGNAL");
   assert.equal(signalFailure.exitCode, 143);
   assert.doesNotMatch(signalFailure.message, /deepsonar-assets/u);
+});
+
+test("#1315 以调用方截止状态判定超时：退 0 / 退 143 / 未到期自行退出分别归对类别", async () => {
+  const budget = 300;
+  const node = process.execPath;
+  // 窗口内用完即返回：正常成功。
+  assert.equal(await execDockerWithBudget(node, ["-e", "process.stdout.write('ok')"], 5_000), "ok");
+
+  // 超时后子进程吞掉 SIGTERM 并自行退 0：Node 可能返回成功，必须按截止状态判超时。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 5000)"], budget),
+    (error: unknown) => error instanceof DockerCommandTimeoutError && error.timeoutMs === budget,
+    "计时器到点后子进程退 0 仍必须算超时",
+  );
+
+  // 超时后子进程处理信号并以 143 退出。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "process.on('SIGTERM', () => process.exit(143)); setTimeout(() => {}, 5000)"], budget),
+    (error: unknown) => error instanceof DockerCommandTimeoutError,
+    "退 143 且超过预算仍是本地超时",
+  );
+
+  // 未到期就自行以 143 退出：属于外部信号，不是本地超时。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "setTimeout(() => process.exit(143), 10)"], 5_000),
+    (error: unknown) => error instanceof DockerCommandSignalError && error.exitCode === 143,
+    "未到期自行退出 143 必须归为外部信号",
+  );
+
+  // 文案与 cause 都不带命令行原文（staging 路径/容器标识）。
+  const failure = new DockerCommandTimeoutError(["cp", "/tmp/deepsonar-assets-secret/.", "cid:/assets"], 300_000);
+  assert.equal(failure.subcommand, "cp");
+  assert.doesNotMatch(failure.message, /deepsonar-assets|\/assets/u);
+  assert.equal(failure.cause, undefined, "超时错误不得把驱动原文挂在 cause 上");
 });

@@ -81,35 +81,38 @@ export function isExternalSignalTermination(error: unknown): boolean {
   return value.killed !== true && (value.code === 143 || value.code === "143" || value.signal === "SIGTERM");
 }
 
-async function docker(...args: string[]): Promise<string> {
+/**
+ * 以「调用方自己的截止状态」判定超时：退出码与 killed 标记都不足以证明是哪只计时器。
+ * - 超时窗口内被信号终止 → 外部信号（DOCKER_COMMAND_SIGNAL）；
+ * - 超过窗口仍未完成，或窗口内被本地计时器杀掉、退 0/143 → 本地超时（DOCKER_COMMAND_TIMEOUT）；
+ * - 异常既非超时也非外部信号 → 原样抛出。
+ * 抛出的错误只带固定字段，且**不**把驱动原文挂在 cause 上（Dispatcher 会展开 cause.message）。
+ */
+export async function execDockerWithBudget(binary: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<string> {
+  const startedAt = Date.now();
+  const elapsed = () => Date.now() - startedAt;
   try {
-    const { stdout } = await execFileP("docker", args, {
-      timeout: SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS,
-      maxBuffer: 8 * 1024 * 1024,
-    });
+    const { stdout } = await execFileP(binary, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, signal });
+    // 本地计时器杀进程后子进程仍可能正常退出（Node 在无其它错误时按退出码返回成功）。
+    if (elapsed() >= timeoutMs) throw new DockerCommandTimeoutError(args, timeoutMs);
     return stdout.trim();
   } catch (error) {
-    if (isDockerCommandTimeout(error)) {
-      throw new DockerCommandTimeoutError(args, SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS, error);
-    }
-    if (isExternalSignalTermination(error)) {
-      throw new DockerCommandSignalError(args, 143, error);
-    }
+    if (error instanceof DockerCommandTimeoutError) throw error;
+    const overBudget = elapsed() >= timeoutMs;
+    const exitCode = Number((error as { code?: unknown } | null)?.code ?? 143);
+    if (overBudget) throw new DockerCommandTimeoutError(args, timeoutMs);
+    if (isExternalSignalTermination(error)) throw new DockerCommandSignalError(args, Number.isFinite(exitCode) ? exitCode : 143);
     throw error;
   }
 }
 
+async function docker(...args: string[]): Promise<string> {
+  return execDockerWithBudget("docker", args, SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS);
+}
+
 /** 资产拷贝专用命令：同样的 docker CLI，但用批量拷贝的超时窗口。 */
 async function dockerCopy(...args: string[]): Promise<string> {
-  const timeoutMs = sharedAssetsCopyTimeoutMs();
-  try {
-    const { stdout } = await execFileP("docker", args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 });
-    return stdout.trim();
-  } catch (error) {
-    if (isDockerCommandTimeout(error)) throw new DockerCommandTimeoutError(args, timeoutMs, error);
-    if (isExternalSignalTermination(error)) throw new DockerCommandSignalError(args, 143, error);
-    throw error;
-  }
+  return execDockerWithBudget("docker", args, sharedAssetsCopyTimeoutMs());
 }
 
 type DockerCommand = (...args: string[]) => Promise<string>;
