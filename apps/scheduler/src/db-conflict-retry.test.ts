@@ -5,6 +5,7 @@ import {
   DB_CONFLICT_MAX_ATTEMPTS,
   DatabaseConflictExhaustedError,
   databaseConflictSummary,
+  sanitizeTerminalMessage,
   isRetryableDatabaseConflict,
   withDatabaseConflictRetry,
   withOperationConflictRetry,
@@ -143,18 +144,29 @@ test("#945 the Job-facing transaction entrances stay wrapped", () => {
   assert.doesNotMatch(core, /return sql\.begin\(\(tx\) => ensureCanvasForTaskInTransaction/u);
 });
 
-test("#1314 数据库冲突的终态错误只保留稳定摘要，不写回 PID 与事务号", () => {
-  const raw = Object.assign(new Error("deadlock detected (40P01; Process 123 waits for ShareLock on transaction 456; blocked by process 789)"), { code: "40P01" });
-  const summary = databaseConflictSummary(raw);
-  assert.equal(summary, "数据库死锁已由平台中止（40P01）：事务回滚，未留下外部效果，可重试");
-  assert.doesNotMatch(String(summary), /Process|transaction|PID/i, "摘要不得包含内部标识");
-  assert.equal(databaseConflictSummary(Object.assign(new Error("serialize"), { code: "40001" }))?.includes("40001"), true);
-  assert.equal(databaseConflictSummary(Object.assign(new Error("lock"), { code: "55P03" }))?.includes("55P03"), true);
-  for (const code of ["23505", "23503", "57014", "08006"]) {
-    assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code })), null, `${code} 不是冲突，必须保留原文`);
+test("#1314 数据库冲突的终态文案只描述稳定类别，不承诺无外部效果或可重试", () => {
+  const rawText = "deadlock detected (40P01; Process 123 waits for ShareLock on transaction 456; blocked by process 789)";
+  const direct = Object.assign(new Error(rawText), { code: "40P01" });
+  const wrapped = new Error("DatabaseConflictExhaustedError: exhausted", { cause: Object.assign(new Error(rawText), { code: "40P01" }) });
+  const plain = new Error(rawText); // 没有 code，但原文就是驱动报错
+
+  for (const [label, error] of [["直接错误", direct], ["包装错误", wrapped], ["无 SQLSTATE 的原文", plain]] as const) {
+    const message = sanitizeTerminalMessage(error.message, error);
+    assert.match(message, /数据库冲突：死锁（40P01）/u, `${label} 必须归到稳定类别`);
+    assert.doesNotMatch(message, /Process|transaction \d+|blocked by|PID/u, `${label} 不得保留内部标识`);
+    assert.doesNotMatch(message, /未留下外部效果|可重试/u, `${label} 不得承诺无外部效果或可重试`);
   }
-  assert.equal(databaseConflictSummary(new Error("plain")), null);
-  // 终态入口必须真的用上它，否则摘要只是摆设。
+
+  // 非冲突错误必须原样保留，不能被摘要吞掉。
+  const other = Object.assign(new Error("duplicate key value violates unique constraint"), { code: "23505" });
+  assert.equal(sanitizeTerminalMessage(other.message, other), other.message);
+  assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code: "40001" }))?.includes("40001"), true);
+  assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code: "55P03" }))?.includes("55P03"), true);
+  for (const code of ["23505", "23503", "57014", "08006"]) {
+    assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code })), null, `${code} 不是冲突`);
+  }
+
+  // 终态入口必须真的走这个出口。
   const dispatcher = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
-  assert.match(dispatcher, /msg = databaseConflictSummary\(e\) \?\? msg;/u, "dispatcher 终态错误必须收敛为稳定摘要");
+  assert.match(dispatcher, /msg = sanitizeTerminalMessage\(msg, e\);/u, "dispatcher 终态文案必须经过统一出口");
 });

@@ -88,15 +88,33 @@ const SQLSTATE_LABEL_CODES = new Set(["40P01", "40001", "55P03"]);
  * 既有内部标识也有实现细节，运维无法据此判断「有没有留下外部效果」。
  */
 const DB_CONFLICT_SUMMARIES: Record<string, string> = {
-  "40P01": "数据库死锁已由平台中止（40P01）：事务回滚，未留下外部效果，可重试",
-  "40001": "数据库序列化冲突已由平台中止（40001）：事务回滚，未留下外部效果，可重试",
-  "55P03": "数据库锁不可用已由平台中止（55P03）：事务回滚，未留下外部效果，可重试",
+  "40P01": "数据库冲突：死锁（40P01），受影响的数据库操作未提交",
+  "40001": "数据库冲突：序列化失败（40001），受影响的数据库操作未提交",
+  "55P03": "数据库冲突：锁不可用（55P03），受影响的数据库操作未提交",
 };
 
-/** 只有 SQLSTATE 明确属于可重试冲突时返回稳定摘要，其它错误返回 null（保持原文）。 */
+/**
+ * 只按 SQLSTATE 定位错误类别。SQLSTATE 仅证明受影响的数据库操作没完成，
+ * **不证明整个 Job 没有外部效果**，也不构成重试许可，所以摘要里不做这两种承诺。
+ */
 export function databaseConflictSummary(error: unknown): string | null {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === "string" ? DB_CONFLICT_SUMMARIES[code] ?? null : null;
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && DB_CONFLICT_SUMMARIES[code]) return DB_CONFLICT_SUMMARIES[code];
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+const RAW_DRIVER_CONFLICT_RE = /deadlock detected \(\s*40P01|Process \d+ waits for|blocked by process \d+|waits for ShareLock on transaction/i;
+
+/** 终态用户可见文案的唯一出口：驱动原文（含 PID/事务号）一律换成稳定摘要。 */
+export function sanitizeTerminalMessage(message: string, error: unknown): string {
+  const summary = databaseConflictSummary(error);
+  if (summary) return summary;
+  if (RAW_DRIVER_CONFLICT_RE.test(message)) return DB_CONFLICT_SUMMARIES["40P01"]!;
+  return message;
 }
 
 function sqlstateLabel(error: unknown): string {
