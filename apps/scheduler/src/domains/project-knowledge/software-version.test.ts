@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluateApplicability } from "./software-version.js";
@@ -38,4 +39,22 @@ test("#1219 已知目标软件不同即不适用，不必等版本上下文", ()
   assert.equal(evaluateApplicability(["sw:android:16.0"], { software: "openharmony", version: "16.0" }), "inapplicable");
   // 历史写法只约束版本：软件不明时仍是未知，而不是不适用。
   assert.equal(evaluateApplicability(["sw:16.0"], { software: "openharmony" }), "unknown");
+});
+
+test("#1219 创建期冻结的目标环境只接受字符串键，非法结构返回 null", async () => {
+  const { readFrozenEnvironment } = await import("../../snapshot-environment.js");
+  assert.deepEqual(readFrozenEnvironment({ software: "openharmony", version: "16.0" }),
+    { software: "openharmony", version: "16.0" });
+  assert.deepEqual(readFrozenEnvironment({ software: " 16 " }), { software: "16" });
+  assert.equal(readFrozenEnvironment({ software: 16 }), null);
+  assert.equal(readFrozenEnvironment({}), null);
+  assert.equal(readFrozenEnvironment("openharmony"), null);
+});
+
+test("#1219 普通任务创建路径确实冻结目标环境", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  // 两个主要创建入口都必须调用冻结，否则任务拿不到可信目标版本（评审 r4）。
+  for (const path of ["../../core.ts", "../project-task/routes.ts"]) {
+    assert.match(read(path), /freezeSnapshotEnvironment\(/u, `${path} 必须冻结目标环境`);
+  }
 });

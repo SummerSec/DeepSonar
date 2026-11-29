@@ -47,6 +47,7 @@ import {
   freezeSnapshotDeviceRequirement,
   releaseDeviceLeasesForJobQuietly,
 } from "../device/index.js";
+import { freezeSnapshotEnvironment } from "../../snapshot-environment.js";
 import { recordJobSharedAssets } from "../shared-assets/index.js";
 import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
 import { runtimeImageHttpError } from "../../runtime-images.js";
@@ -1309,7 +1310,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       if (seedFindings.length > 0) {
         payload.related_finding_ids = seedFindings.map((seed) => seed.id);
       }
-      const snapshot = await freezeSnapshotDeviceRequirement(
+      let snapshot = await freezeSnapshotDeviceRequirement(
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
         tx as unknown as typeof sql,
         projectId,
@@ -1328,6 +1329,8 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
           ),
         ),
       );
+  // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
+      snapshot = await freezeSnapshotEnvironment(tx as unknown as typeof sql, canvasId, snapshot);
       // Freeze before the destructive reset; invalid configuration preserves the old canvas.
       const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
         // SAFETY: postgres.js transaction handles have the same tagged-template interface.
