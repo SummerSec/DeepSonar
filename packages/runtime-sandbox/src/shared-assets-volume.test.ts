@@ -848,3 +848,17 @@ test("#1315 失败时只用真实 stderr 判定资源不存在", async () => {
     assert.equal(isMissingResourceError(err2, "volume", "vol-a"), true, "真实 stderr 的精确诊断仍然有效");
   }
 });
+
+test("#1315 先超限后跨过截止时间退出，仍按超限报告", async () => {
+  // 子进程立刻写满 9MiB（触发超限），吞掉 SIGTERM，直到原预算之后才退出。
+  const script = "process.on('SIGTERM', () => {}); process.stdout.write('z'.repeat(9 * 1024 * 1024)); setTimeout(() => process.exit(0), 2500);";
+  const startedAt = Date.now();
+  let caught: unknown;
+  try {
+    await execDockerWithBudget(process.execPath, ["-e", script], 1_500);
+  } catch (error) { caught = error; }
+  const elapsed = Date.now() - startedAt;
+  assert.equal(caught instanceof DockerCommandOutputLimitError, true, "先触发的超限不得被后面的计时器覆盖成超时");
+  assert.equal(caught instanceof DockerCommandTimeoutError, false);
+  assert.ok(elapsed >= 2_000, `必须等子进程真正退出后再返回（实测 ${elapsed}ms）`);
+});

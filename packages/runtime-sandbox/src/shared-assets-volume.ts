@@ -137,6 +137,8 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
     let buffered = 0;
     let overflowed = false;
     let timerFired = false;
+    // 只有最早发起停止的原因可以决定最终错误：超限与普通计时器可能都触发。
+    let stopReason: "timeout" | "overflow" | null = null;
     let killTimer: NodeJS.Timeout | null = null;
     const escalate = () => {
       if (killTimer) return;
@@ -146,8 +148,9 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
     const collect = (sink: Buffer[], chunk: Buffer) => {
       if (overflowed) return;
       buffered += chunk.length;
-      if (buffered > LIMIT) {
+    if (buffered > LIMIT) {
         overflowed = true;
+        stopReason ??= "overflow";
         outChunks.length = 0;
         errChunks.length = 0;
         buffered = 0;
@@ -161,6 +164,7 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
     child.stderr?.on("data", (chunk: Buffer) => { collect(errChunks, chunk); });
     const timer = setTimeout(() => {
       timerFired = true;
+      stopReason ??= "timeout";
       try { child.kill("SIGTERM"); } catch { /* 已退出 */ }
       escalate();
     }, timeoutMs);
@@ -178,6 +182,9 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
       const stdoutText = Buffer.concat(outChunks).toString("utf8");
       const stderrText = Buffer.concat(errChunks).toString("utf8");
       // 「计时器确实触发」是运行期事实，不能用回调时刻的墙钟推测。
+      // 以最早发起的停止原因为准，不被后触发的计时器覆盖。
+      if (stopReason === "overflow") return reject(new DockerCommandOutputLimitError(args, LIMIT));
+      if (stopReason === "timeout") return reject(new DockerCommandTimeoutError(args, timeoutMs));
       if (timerFired) return reject(new DockerCommandTimeoutError(args, timeoutMs));
       if (overflowed) return reject(new DockerCommandOutputLimitError(args, LIMIT));
       if (signal?.aborted) return reject(new DockerCommandSignalError(args, code, exitSignal ?? null));
