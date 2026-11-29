@@ -517,13 +517,15 @@ test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批�
       (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,stage,active_job_id,next_attempt_at)
       VALUES(${legacy.projectId},${legacy.jobId},${legacy.canvasId},${key},${db.json([] as never)},${GOVERNANCE},
         'fixture','running','maker',${String(legacy.jobId)},now()) RETURNING id`;
-    await db`INSERT INTO project_knowledge_job_assignments
-      (job_id,project_id,work_id,stage,input_digest,input_manifest_json)
-      VALUES(${legacy.jobId},${legacy.projectId},${String(work.id)},'maker',${"a".repeat(64)},${db.json([] as never)})`;
-    await db`INSERT INTO project_knowledge_proposals
+    const [proposal] = await db`INSERT INTO project_knowledge_proposals
       (project_id,work_id,action,state,revision,maker_job_id,idempotency_key,request_digest,input_digest,reason)
       VALUES(${legacy.projectId},${String(work.id)},'create','review_pending',1,${legacy.jobId},${randomUUID()},
-        ${"b".repeat(64)},${"c".repeat(64)},'fixture 待评审提案')`;
+        ${"b".repeat(64)},${"c".repeat(64)},'fixture 待评审提案') RETURNING id`;
+    // 真实 assignment 会带上 proposal_id：失败路径的提案推进依赖它。
+    await db`INSERT INTO project_knowledge_job_assignments
+      (job_id,project_id,work_id,stage,proposal_id,input_digest,input_manifest_json)
+      VALUES(${legacy.jobId},${legacy.projectId},${String(work.id)},'maker',${String(proposal!.id)},
+        ${"a".repeat(64)},${db.json([] as never)})`;
     // Reaper 顺序：Job/Attempt 已终态，但终态回调要等资源清理之后才跑。
     await db`UPDATE job_attempts SET status='timeout', finished_at=now() WHERE job_id=${legacy.jobId}`;
     await db`UPDATE jobs SET status='timeout', finished_at=now() WHERE id=${legacy.jobId}`;
@@ -540,7 +542,7 @@ test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批�
     assert.equal(afterCallback!.state, "blocked");
     assert.equal(afterCallback!.reason, "job_timeout", "收尾理由必须来自回调，而不是旧批次退役");
     assert.equal(afterCallback!.active_job_id, null, "回调必须清掉执行指针");
-    const [proposal] = await db`SELECT state FROM project_knowledge_proposals WHERE work_id=${String(work.id)}`;
-    assert.equal(proposal!.state, "needs_eval", "失败路径的提案必须被推回 needs_eval");
+    const [proposalState] = await db`SELECT state FROM project_knowledge_proposals WHERE work_id=${String(work.id)}`;
+    assert.equal(proposalState!.state, "needs_eval", "失败路径的提案必须被推回 needs_eval");
   });
 });
