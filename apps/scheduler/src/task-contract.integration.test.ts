@@ -154,6 +154,21 @@ if (!testDatabaseUrl) {
           }
         }
       });
+      await t.test("#1219 普通建任务把目标环境冻结进 Canvas target 与 Job 快照", async () => {
+        // 只看创建期冻结：不需要模型、调度或真实凭据。
+        await sql`UPDATE projects SET config_json = ${sql.json({ enabled_credential_ids: [] })} WHERE id = ${projectId}`;
+        const response = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+          payload: { title: "环境冻结任务", content: "把目标环境冻结进快照，供知识检索判定适用版本使用。",
+            environment: { software: "openharmony", version: "16.0" } } });
+        assert.equal(response.statusCode, 201, response.payload);
+        const created = response.json();
+        const [canvas] = await sql`SELECT target_json FROM canvases WHERE id = ${created.canvas_id}`;
+        const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${created.job.id}`;
+        assert.deepEqual(canvas.target_json.target_environment, { software: "openharmony", version: "16.0" },
+          "创建期必须把目标环境写进 Canvas target");
+        assert.deepEqual(job.agent_snapshot_json.environment, { software: "openharmony", version: "16.0" },
+          "创建期必须把目标环境冻结进 Job 快照，普通任务才能拿到可信版本");
+      });
       await t.test("successful engineering creation freezes canonical contracts and preserves original prose", async () => {
         // Fake mode supports an explicitly empty provider allowlist. No model request,
         // dispatcher, runtime provisioning or real credential is needed for creation.
