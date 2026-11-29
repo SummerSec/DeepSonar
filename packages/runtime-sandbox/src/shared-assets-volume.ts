@@ -1,17 +1,22 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL, assertSharedAssetsVolumeOwnership } from "./runtime-shared.js";
 
-const execFileP = promisify(execFile);
 const JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MANAGED_VOLUME_NAME_RE = /^deepsonar-assets-g([0-9a-f]{32})$/;
 const VOLUME_REMOVE_MAX_ATTEMPTS = 3;
 const VOLUME_REMOVE_RETRY_BASE_DELAY_MS = 100;
 export const SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS = 60_000;
+/** 批量拷贝超时：一次 `docker cp` 的字节数不定，控制类命令的 60 秒窗口不适用。 */
+export const DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS = 60_000;
+export function sharedAssetsCopyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS;
+  const value = raw === undefined || raw === "" ? Number.NaN : Number(raw);
+  return Number.isSafeInteger(value) && value >= 1_000 && value <= 3_600_000 ? value : DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS;
+}
 export const SHARED_ASSETS_GENERATION_LABEL = "deepsonar.shared_assets.generation";
 const OCI_NAME_COMPONENT_RE = "[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?";
 const IMMUTABLE_OCI_REF_RE = new RegExp(
@@ -24,14 +29,70 @@ export const DEFAULT_SHARED_ASSETS_HELPER_IMAGE =
 /** Docker CLI 超时与普通命令失败使用稳定、可观测的错误类别区分。 */
 export class DockerCommandTimeoutError extends Error {
   readonly code = "DOCKER_COMMAND_TIMEOUT";
-  readonly command: readonly string[];
+  /** 固定字段：子命令与预算。**不**携带命令行参数（可能含 staging 路径/容器标识）。 */
+  readonly subcommand: string;
   readonly timeoutMs: number;
 
   constructor(command: readonly string[], timeoutMs: number, cause?: unknown) {
-    super(`Docker 命令超时（${timeoutMs}ms）：docker ${command.join(" ")}`);
+    // 用户可见文案只留固定字段；参数原文（路径、容器 id）不外泄。
+    super(`Docker 命令超时（${timeoutMs}ms）：docker ${command[0] ?? "?"} 未在预算内完成`);
     this.name = "DockerCommandTimeoutError";
-    this.command = [...command];
+    this.subcommand = command[0] ?? "?";
     this.timeoutMs = timeoutMs;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+/** 输出超过上限：保留旧 execFile 的「超限即失败」语义，绝不返回部分结果。 */
+export class DockerCommandOutputLimitError extends Error {
+  readonly code = "DOCKER_COMMAND_OUTPUT_LIMIT";
+  readonly subcommand: string;
+  readonly limitBytes: number;
+
+  constructor(command: readonly string[], limitBytes: number) {
+    super(`Docker 命令输出超过上限（${limitBytes} 字节）：docker ${command[0] ?? "?"}`);
+    this.name = "DockerCommandOutputLimitError";
+    this.subcommand = command[0] ?? "?";
+    this.limitBytes = limitBytes;
+  }
+}
+
+/** 普通非零退出：与超时、外部信号区分开，文案只留子命令与退出码。 */
+export class DockerCommandExitError extends Error {
+  readonly code = "DOCKER_COMMAND_EXIT";
+  readonly subcommand: string;
+  readonly exitCode: number;
+  /**
+   * daemon 原文，仅供**内部**判定「资源不存在」之类语义（与旧 execFile 错误的 stderr 同形）。
+   * 用户可见文案只取 message；不挂 cause，避免 Dispatcher 展开时把路径带进 jobs.error。
+   */
+  readonly stderr: string;
+
+  constructor(command: readonly string[], exitCode: number, stderrText?: string) {
+    super(`Docker 命令失败（退出码 ${exitCode}）：docker ${command[0] ?? "?"}`);
+    this.name = "DockerCommandExitError";
+    this.subcommand = command[0] ?? "?";
+    this.exitCode = exitCode;
+    this.stderr = stderrText ?? "";
+  }
+}
+
+/** 外部信号（非本地计时器）导致的终止：退出码 143 但没有本地 kill 标记。 */
+export class DockerCommandSignalError extends Error {
+  readonly code = "DOCKER_COMMAND_SIGNAL";
+  readonly subcommand: string;
+  /** 真实信号名（如 SIGTERM/SIGKILL）；只有子进程自行退出时才为 null。 */
+  readonly signal: string | null;
+  readonly exitCode: number | null;
+
+  constructor(command: readonly string[], exitCode: number | null, signalName: string | null = null, cause?: unknown) {
+    super(signalName
+      ? `Docker 命令被信号终止（${signalName}）：docker ${command[0] ?? "?"}`
+      : `Docker 命令被信号终止（退出码 ${exitCode ?? "?"}）：docker ${command[0] ?? "?"}`);
+    this.name = "DockerCommandSignalError";
+    this.subcommand = command[0] ?? "?";
+    this.signal = signalName;
+    this.exitCode = exitCode;
     if (cause !== undefined) this.cause = cause;
   }
 }
@@ -46,19 +107,101 @@ export function isDockerCommandTimeout(error: unknown): boolean {
     || (value.killed === true && value.signal === "SIGTERM");
 }
 
-async function docker(...args: string[]): Promise<string> {
-  try {
-    const { stdout } = await execFileP("docker", args, {
-      timeout: SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS,
-      maxBuffer: 8 * 1024 * 1024,
+/**
+ * 退出码 143 不等于「本地计时器触发」：真正的信号终止会给出 signal，
+ * 而子进程自己退出只有退出码；本地是否超时以调用方看门狗是否触发为准，
+ * 而容器/宿主被外部 SIGTERM 只会得到 143 且没有本地 kill 标记。
+ */
+export function isExternalSignalTermination(error: unknown): boolean {
+  if (error instanceof DockerCommandSignalError) return true;
+  if (!error || typeof error !== "object") return false;
+  const value = error as { killed?: unknown; signal?: unknown; code?: unknown };
+  return value.killed !== true && (value.code === 143 || value.code === "143" || value.signal === "SIGTERM");
+}
+
+/**
+ * 以「调用方自己的截止状态」判定超时：退出码与 killed 标记都不足以证明是哪只计时器。
+ * - 超时窗口内被信号终止 → 外部信号（DOCKER_COMMAND_SIGNAL）；
+ * - 超过窗口仍未完成，或窗口内被本地计时器杀掉、退 0/143 → 本地超时（DOCKER_COMMAND_TIMEOUT）；
+ * - 异常既非超时也非外部信号 → 原样抛出。
+ * 抛出的错误只带固定字段，且**不**把驱动原文挂在 cause 上（Dispatcher 会展开 cause.message）。
+ */
+export async function execDockerWithBudget(binary: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<string> {
+  const LIMIT = 8 * 1024 * 1024;
+  const ESCALATE_AFTER_MS = 5_000;
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
+    // 用原始 Buffer 的字节数执行真实上限：超限立刻停止积累，绝不把 8MiB 上限变成无上限内存。
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let buffered = 0;
+    let overflowed = false;
+    let timerFired = false;
+    // 只有最早发起停止的原因可以决定最终错误：超限与普通计时器可能都触发。
+    let stopReason: "timeout" | "overflow" | null = null;
+    let killTimer: NodeJS.Timeout | null = null;
+    const escalate = () => {
+      if (killTimer) return;
+      killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* 已退出 */ } }, ESCALATE_AFTER_MS);
+    };
+    // stdout 与 stderr 分开保留，但共用同一个字节总预算。
+    const collect = (sink: Buffer[], chunk: Buffer) => {
+      if (overflowed) return;
+      buffered += chunk.length;
+    if (buffered > LIMIT) {
+        overflowed = true;
+        stopReason ??= "overflow";
+        outChunks.length = 0;
+        errChunks.length = 0;
+        buffered = 0;
+        try { child.kill("SIGTERM"); } catch { /* 已退出 */ }
+        escalate();
+        return;
+      }
+      sink.push(chunk);
+    };
+    child.stdout?.on("data", (chunk: Buffer) => { collect(outChunks, chunk); });
+    child.stderr?.on("data", (chunk: Buffer) => { collect(errChunks, chunk); });
+    const timer = setTimeout(() => {
+      timerFired = true;
+      stopReason ??= "timeout";
+      try { child.kill("SIGTERM"); } catch { /* 已退出 */ }
+      escalate();
+    }, timeoutMs);
+    const onAbort = () => { try { child.kill("SIGTERM"); } catch { /* 已退出 */ } escalate(); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    child.on("error", (error) => { cleanup(); reject(error); });
+    child.on("close", (code, exitSignal) => {
+      cleanup();
+      // 成功只返回 stdout；失败只把真实 stderr 交给内部「资源不存在」判定。
+      const stdoutText = Buffer.concat(outChunks).toString("utf8");
+      const stderrText = Buffer.concat(errChunks).toString("utf8");
+      // 「计时器确实触发」是运行期事实，不能用回调时刻的墙钟推测。
+      // 以最早发起的停止原因为准，不被后触发的计时器覆盖。
+      if (stopReason === "overflow") return reject(new DockerCommandOutputLimitError(args, LIMIT));
+      if (stopReason === "timeout") return reject(new DockerCommandTimeoutError(args, timeoutMs));
+      if (timerFired) return reject(new DockerCommandTimeoutError(args, timeoutMs));
+      if (overflowed) return reject(new DockerCommandOutputLimitError(args, LIMIT));
+      if (signal?.aborted) return reject(new DockerCommandSignalError(args, code, exitSignal ?? null));
+      if (exitSignal) return reject(new DockerCommandSignalError(args, code, exitSignal));
+      if (code !== 0) return reject(new DockerCommandExitError(args, code ?? 1, stderrText));
+      resolve(stdoutText.trim());
     });
-    return stdout.trim();
-  } catch (error) {
-    if (isDockerCommandTimeout(error)) {
-      throw new DockerCommandTimeoutError(args, SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS, error);
-    }
-    throw error;
-  }
+  });
+}
+
+async function docker(...args: string[]): Promise<string> {
+  return execDockerWithBudget("docker", args, SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS);
+}
+
+/** 资产拷贝专用命令：同样的 docker CLI，但用批量拷贝的超时窗口。 */
+async function dockerCopy(...args: string[]): Promise<string> {
+  return execDockerWithBudget("docker", args, sharedAssetsCopyTimeoutMs());
 }
 
 type DockerCommand = (...args: string[]) => Promise<string>;
@@ -126,7 +269,7 @@ function isManagedInspection(inspected: SharedAssetsVolumeInspection, name: stri
   }
 }
 
-function isMissingResourceError(error: unknown, kind: "volume" | "container", name: string): boolean {
+export function isMissingResourceError(error: unknown, kind: "volume" | "container", name: string): boolean {
   if (isDockerCommandTimeout(error)) return false;
   const stderr = error && typeof error === "object" && "stderr" in error
     ? (error as { stderr?: unknown }).stderr : undefined;
@@ -189,6 +332,8 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     private readonly helperImage: string,
     private readonly executeDocker: DockerCommand = docker,
     private readonly wait: Sleep = sleep,
+    // 批量拷贝单独超时：沿用控制类的 60 秒窗口会把大资产拷成一次 SIGTERM，错误只剩退出码 143。
+    private readonly executeCopy: DockerCommand = dockerCopy,
   ) {
     if (!IMMUTABLE_OCI_REF_RE.test(helperImage)) {
       throw new Error("共享资产 helper 镜像必须是带小写 sha256 digest 的不可变 OCI 引用");
@@ -242,7 +387,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       // Reject an implicit, unlabeled replacement before copying any bytes.
       await this.requireVolume(name, canonicalJobId, generation);
       await permit?.();
-      await this.executeDocker("cp", `${staging}${path.sep}.`, `${writer.id}:/assets`);
+      await this.executeCopy("cp", `${staging}${path.sep}.`, `${writer.id}:/assets`);
       await this.requireVolume(name, canonicalJobId, generation);
     } catch (error) {
       primaryFailed = true;

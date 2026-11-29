@@ -5,10 +5,18 @@ import path from "node:path";
 import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import {
+  isMissingResourceError,
+  DockerCommandOutputLimitError,
+  DockerCommandExitError,
+  execDockerWithBudget,
+  isExternalSignalTermination,
+  DockerCommandSignalError,
   DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
   DockerCommandTimeoutError,
   DockerSharedAssetsVolumeManager,
   SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS,
+  DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS,
+  sharedAssetsCopyTimeoutMs,
   SHARED_ASSETS_GENERATION_LABEL,
   isDockerCommandTimeout,
 } from "./shared-assets-volume.js";
@@ -28,8 +36,9 @@ test("Docker 命令超时具有稳定错误类别，不与普通 provision 超�
   assert.equal(error.code, "DOCKER_COMMAND_TIMEOUT");
   assert.equal(error.name, "DockerCommandTimeoutError");
   assert.equal(error.timeoutMs, 60_000);
-  assert.deepEqual(error.command, command);
+  assert.equal(error.subcommand, "create");
   assert.match(error.message, /Docker 命令超时/);
+  assert.doesNotMatch(error.message, /--pull=never|sha256:|\//u, "用户可见文案不得带命令行参数或镜像/路径");
   assert.equal(isDockerCommandTimeout(error), true);
   assert.equal(isDockerCommandTimeout(Object.assign(new Error("child timeout"), { code: "ETIMEDOUT" })), true);
   assert.equal(isDockerCommandTimeout(new Error("provision 超时")), false);
@@ -153,7 +162,7 @@ function prepareInput(sourcePath: string, value = generation) {
 }
 
 function manager(state: Daemon, wait: (delay: number) => Promise<void> = async () => {}) {
-  return new DockerSharedAssetsVolumeManager(helperImage, state.execute, wait);
+  return new DockerSharedAssetsVolumeManager(helperImage, state.execute, wait, state.execute);
 }
 
 test("构造器只接受带小写 sha256 digest 的不可变 OCI helper 镜像", () => {
@@ -688,3 +697,168 @@ for (const command of ["ls", "inspect"] as const) {
     await assert.rejects(manager(state).listManaged(), (value: unknown) => value === error);
   });
 }
+
+test("#1315 资产拷贝用独立超时，并路由到拷贝命令", async () => {
+  assert.equal(sharedAssetsCopyTimeoutMs({} as NodeJS.ProcessEnv), DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS);
+  assert.equal(sharedAssetsCopyTimeoutMs({ DEEPSONAR_ASSET_COPY_TIMEOUT_MS: "120000" } as NodeJS.ProcessEnv), 120_000);
+  for (const bad of ["0", "999", "abc", "3600001"]) {
+    assert.equal(sharedAssetsCopyTimeoutMs({ DEEPSONAR_ASSET_COPY_TIMEOUT_MS: bad } as NodeJS.ProcessEnv), DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS, `非法值 ${bad} 必须回落到默认`);
+  }
+  await withSource(async (sourcePath) => {
+    const state = daemon();
+    const copied: string[][] = [];
+    const manager = new DockerSharedAssetsVolumeManager(helperImage, state.execute, async () => {},
+      async (...args: string[]) => { copied.push(args); return state.execute(...args); });
+    await manager.prepare(prepareInput(sourcePath));
+    assert.equal(copied.length, 1, "docker cp 必须走拷贝命令");
+    assert.equal(copied[0]![0], "cp");
+    assert.equal(copied[0]![2], `${helperId}:/assets`, "拷贝目标必须是 inspect 到的 daemon 身份");
+  });
+});
+
+test("#1315 本地计时器与外部 SIGTERM 分开归类，且都只暴露固定字段", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  let timerError: unknown;
+  try {
+    await run(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { timeout: 150 });
+  } catch (error) { timerError = error; }
+  assert.equal(isDockerCommandTimeout(timerError), true, "本地计时器触发必须归为超时");
+  assert.equal(isExternalSignalTermination(timerError), false, "本地计时器不得归为外部信号");
+  const timerFailure = new DockerCommandTimeoutError(["cp", "/tmp/deepsonar-assets-abc/.", "cid:/assets"], 300_000, timerError);
+  assert.equal(timerFailure.code, "DOCKER_COMMAND_TIMEOUT");
+  assert.equal(timerFailure.timeoutMs, 300_000);
+  assert.equal(timerFailure.subcommand, "cp");
+  assert.doesNotMatch(timerFailure.message, /deepsonar-assets|cid:\/assets/u, "不得泄露 staging 路径与容器标识");
+
+  let signalError: unknown;
+  try {
+    await run(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"]);
+  } catch (error) { signalError = error; }
+  assert.equal(isExternalSignalTermination(signalError), true, "外部 SIGTERM 必须归为外部信号");
+  assert.equal(isDockerCommandTimeout(signalError), false, "外部 SIGTERM 不是本地超时");
+  const signalFailure = new DockerCommandSignalError(["cp", "/tmp/deepsonar-assets-abc/."], null, "SIGTERM", signalError);
+  assert.equal(signalFailure.code, "DOCKER_COMMAND_SIGNAL");
+  assert.equal(signalFailure.signal, "SIGTERM", "必须保留真实信号名");
+  assert.match(signalFailure.message, /SIGTERM/u);
+  assert.doesNotMatch(signalFailure.message, /deepsonar-assets/u);
+});
+
+test("#1315 本地计时器、真实信号与普通非零退出分开归类", async () => {
+  const budget = 300;
+  const node = process.execPath;
+  assert.equal(await execDockerWithBudget(node, ["-e", "process.stdout.write('ok')"], 5_000), "ok");
+
+  // 计时器确实触发（子进程吞掉 SIGTERM 并退 0）→ 必须算本地超时。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 9000)"], budget),
+    (error: unknown) => error instanceof DockerCommandTimeoutError && error.timeoutMs === budget,
+    "计时器触发后子进程退 0 仍是本地超时",
+  );
+
+  // 计时器触发后子进程以 143 退出 → 仍是本地超时（计时事实优先于退出码）。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "process.on('SIGTERM', () => process.exit(143)); setTimeout(() => {}, 9000)"], budget),
+    (error: unknown) => error instanceof DockerCommandTimeoutError,
+    "退 143 且计时器已触发仍是本地超时",
+  );
+
+  // 未到期自行以 143 退出：只是退出码，不能断言为外部信号，也不能算超时。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "setTimeout(() => process.exit(143), 10)"], 5_000),
+    (error: unknown) => error instanceof DockerCommandExitError && error.exitCode === 143,
+    "未到期自行退 143 必须归为普通非零退出",
+  );
+
+  // 真正的信号终止（不是退出码）：归为外部信号。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10)"], 5_000),
+    (error: unknown) => error instanceof DockerCommandSignalError,
+    "被真实信号终止才是外部信号",
+  );
+
+  // 文案与 cause 都不带命令行原文。
+  const failure = new DockerCommandTimeoutError(["cp", "/tmp/deepsonar-assets-secret/.", "cid:/assets"], 300_000);
+  assert.equal(failure.subcommand, "cp");
+  assert.doesNotMatch(failure.message, /deepsonar-assets|\/assets/u);
+  assert.equal(failure.cause, undefined, "超时错误不得把驱动原文挂在 cause 上");
+});
+
+test("#1315 SIGTERM 与 SIGKILL 区分，输出超限一律失败", async () => {
+  const node = process.execPath;
+  const terminateWith = async (signal: "SIGTERM" | "SIGKILL") => {
+    try {
+      await execDockerWithBudget(node, ["-e", `setTimeout(() => process.kill(process.pid, '${signal}'), 10)`], 5_000);
+      return null;
+    } catch (error) { return error; }
+  };
+  const term = await terminateWith("SIGTERM");
+  const kill = await terminateWith("SIGKILL");
+  assert.equal(term instanceof DockerCommandSignalError, true);
+  assert.equal(kill instanceof DockerCommandSignalError, true);
+  if (term instanceof DockerCommandSignalError && kill instanceof DockerCommandSignalError) {
+    assert.equal(term.signal, "SIGTERM");
+    assert.equal(kill.signal, "SIGKILL");
+    assert.notEqual(term.message, kill.message, "不同信号不得呈现为同一错误");
+    assert.match(term.message, /SIGTERM/u);
+    assert.match(kill.message, /SIGKILL/u);
+  }
+
+  // 输出超限：绝不返回部分结果（卷列表回收不能把截断列表当完整结果）。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "process.stdout.write('x'.repeat(9 * 1024 * 1024))"], 15_000),
+    (error: unknown) => error instanceof DockerCommandOutputLimitError && error.limitBytes > 0,
+    "超限必须失败而不是静默截尾",
+  );
+
+  // 持续输出：必须在命令预算之前收口（真实字节上限），且不留残留子进程。
+  const startedAt = Date.now();
+  const endless = "let n=0; const t=setInterval(()=>{ process.stdout.write('y'.repeat(65536)); if(++n>10000) clearInterval(t); }, 1);";
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", endless], 60_000),
+    (error: unknown) => error instanceof DockerCommandOutputLimitError,
+    "持续输出必须在上限处收口",
+  );
+  assert.ok(Date.now() - startedAt < 20_000, "收口必须早于命令预算，不能等子进程自行结束");
+});
+
+test("#1315 成功时只返回 stdout，不拼 stderr", async () => {
+  const out = await execDockerWithBudget(process.execPath, ["-e", "process.stderr.write('WARNING: deprecated flag\\n'); process.stdout.write(JSON.stringify([{Name:'vol-a'}]))"], 5_000);
+  assert.deepEqual(JSON.parse(out), [{ Name: "vol-a" }]);
+  assert.doesNotMatch(out, /WARNING/u);
+});
+
+test("#1315 失败时只用真实 stderr 判定资源不存在", async () => {
+  let err: unknown;
+  try {
+    await execDockerWithBudget(process.execPath, ["-e", "process.stdout.write('no such volume: vol-a\\n'); process.exit(1)"], 5_000);
+  } catch (error) { err = error; }
+  assert.equal(err instanceof DockerCommandExitError, true, "非零退出必须抛 DockerCommandExitError");
+  if (err instanceof DockerCommandExitError) {
+    assert.equal(isMissingResourceError(err, "volume", "vol-a"), false, "stdout 不参与资源不存在判定");
+  }
+
+  let err2: unknown;
+  try {
+    await execDockerWithBudget(process.execPath, ["-e", "process.stdout.write('noise'); process.stderr.write('Error response from daemon: get vol-a: no such volume\\n'); process.exit(1)"], 5_000);
+  } catch (error) { err2 = error; }
+  assert.equal(err2 instanceof DockerCommandExitError, true);
+  if (err2 instanceof DockerCommandExitError) {
+    assert.equal(isMissingResourceError(err2, "volume", "vol-a"), true, "真实 stderr 的精确诊断仍然有效");
+  }
+});
+
+test("#1315 先超限后跨过截止时间退出，仍按超限报告", async () => {
+  // 子进程立刻写满 9MiB（触发超限），吞掉 SIGTERM，直到原预算之后才退出。
+  const script = "process.on('SIGTERM', () => {}); process.stdout.write('z'.repeat(9 * 1024 * 1024)); setTimeout(() => process.exit(0), 2500);";
+  const startedAt = Date.now();
+  let caught: unknown;
+  try {
+    await execDockerWithBudget(process.execPath, ["-e", script], 1_500);
+  } catch (error) { caught = error; }
+  const elapsed = Date.now() - startedAt;
+  assert.equal(caught instanceof DockerCommandOutputLimitError, true, "先触发的超限不得被后面的计时器覆盖成超时");
+  assert.equal(caught instanceof DockerCommandTimeoutError, false);
+  assert.ok(elapsed >= 2_000, `必须等子进程真正退出后再返回（实测 ${elapsed}ms）`);
+});
