@@ -11,7 +11,7 @@ const VOLUME_REMOVE_MAX_ATTEMPTS = 3;
 const VOLUME_REMOVE_RETRY_BASE_DELAY_MS = 100;
 export const SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS = 60_000;
 /** 批量拷贝超时：一次 `docker cp` 的字节数不定，控制类命令的 60 秒窗口不适用。 */
-export const DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS = 300_000;
+export const DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS = 60_000;
 export function sharedAssetsCopyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS;
   const value = raw === undefined || raw === "" ? Number.NaN : Number(raw);
