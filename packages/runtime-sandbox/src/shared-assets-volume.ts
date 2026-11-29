@@ -31,14 +31,31 @@ export const DEFAULT_SHARED_ASSETS_HELPER_IMAGE =
 /** Docker CLI 超时与普通命令失败使用稳定、可观测的错误类别区分。 */
 export class DockerCommandTimeoutError extends Error {
   readonly code = "DOCKER_COMMAND_TIMEOUT";
-  readonly command: readonly string[];
+  /** 固定字段：子命令与预算。**不**携带命令行参数（可能含 staging 路径/容器标识）。 */
+  readonly subcommand: string;
   readonly timeoutMs: number;
 
   constructor(command: readonly string[], timeoutMs: number, cause?: unknown) {
-    super(`Docker 命令超时（${timeoutMs}ms）：docker ${command.join(" ")}`);
+    // 用户可见文案只留固定字段；参数原文（路径、容器 id）不外泄。
+    super(`Docker 命令超时（${timeoutMs}ms）：docker ${command[0] ?? "?"} 未在预算内完成`);
     this.name = "DockerCommandTimeoutError";
-    this.command = [...command];
+    this.subcommand = command[0] ?? "?";
     this.timeoutMs = timeoutMs;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+/** 外部信号（非本地计时器）导致的终止：退出码 143 但没有本地 kill 标记。 */
+export class DockerCommandSignalError extends Error {
+  readonly code = "DOCKER_COMMAND_SIGNAL";
+  readonly subcommand: string;
+  readonly exitCode: number;
+
+  constructor(command: readonly string[], exitCode: number, cause?: unknown) {
+    super(`Docker 命令被外部信号终止（退出码 ${exitCode}）：docker ${command[0] ?? "?"}`);
+    this.name = "DockerCommandSignalError";
+    this.subcommand = command[0] ?? "?";
+    this.exitCode = exitCode;
     if (cause !== undefined) this.cause = cause;
   }
 }
@@ -53,6 +70,17 @@ export function isDockerCommandTimeout(error: unknown): boolean {
     || (value.killed === true && value.signal === "SIGTERM");
 }
 
+/**
+ * 退出码 143 不等于「本地计时器触发」：`execFile` 的 timeout 会带 `killed=true`，
+ * 而容器/宿主被外部 SIGTERM 只会得到 143 且没有本地 kill 标记。
+ */
+export function isExternalSignalTermination(error: unknown): boolean {
+  if (error instanceof DockerCommandSignalError) return true;
+  if (!error || typeof error !== "object") return false;
+  const value = error as { killed?: unknown; signal?: unknown; code?: unknown };
+  return value.killed !== true && (value.code === 143 || value.code === "143" || value.signal === "SIGTERM");
+}
+
 async function docker(...args: string[]): Promise<string> {
   try {
     const { stdout } = await execFileP("docker", args, {
@@ -63,6 +91,9 @@ async function docker(...args: string[]): Promise<string> {
   } catch (error) {
     if (isDockerCommandTimeout(error)) {
       throw new DockerCommandTimeoutError(args, SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS, error);
+    }
+    if (isExternalSignalTermination(error)) {
+      throw new DockerCommandSignalError(args, 143, error);
     }
     throw error;
   }
@@ -76,6 +107,7 @@ async function dockerCopy(...args: string[]): Promise<string> {
     return stdout.trim();
   } catch (error) {
     if (isDockerCommandTimeout(error)) throw new DockerCommandTimeoutError(args, timeoutMs, error);
+    if (isExternalSignalTermination(error)) throw new DockerCommandSignalError(args, 143, error);
     throw error;
   }
 }

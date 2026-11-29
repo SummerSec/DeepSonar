@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import {
+  isExternalSignalTermination,
+  DockerCommandSignalError,
   DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
   DockerCommandTimeoutError,
   DockerSharedAssetsVolumeManager,
@@ -30,8 +32,9 @@ test("Docker 命令超时具有稳定错误类别，不与普通 provision 超�
   assert.equal(error.code, "DOCKER_COMMAND_TIMEOUT");
   assert.equal(error.name, "DockerCommandTimeoutError");
   assert.equal(error.timeoutMs, 60_000);
-  assert.deepEqual(error.command, command);
+  assert.equal(error.subcommand, "create");
   assert.match(error.message, /Docker 命令超时/);
+  assert.doesNotMatch(error.message, /--pull=never|sha256:|\//u, "用户可见文案不得带命令行参数或镜像/路径");
   assert.equal(isDockerCommandTimeout(error), true);
   assert.equal(isDockerCommandTimeout(Object.assign(new Error("child timeout"), { code: "ETIMEDOUT" })), true);
   assert.equal(isDockerCommandTimeout(new Error("provision 超时")), false);
@@ -707,4 +710,32 @@ test("#1315 资产拷贝用独立超时，并路由到拷贝命令", async () =>
     assert.equal(copied[0]![0], "cp");
     assert.equal(copied[0]![2], `${helperId}:/assets`, "拷贝目标必须是 inspect 到的 daemon 身份");
   });
+});
+
+test("#1315 本地计时器与外部 SIGTERM 分开归类，且都只暴露固定字段", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  let timerError: unknown;
+  try {
+    await run(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { timeout: 150 });
+  } catch (error) { timerError = error; }
+  assert.equal(isDockerCommandTimeout(timerError), true, "本地计时器触发必须归为超时");
+  assert.equal(isExternalSignalTermination(timerError), false, "本地计时器不得归为外部信号");
+  const timerFailure = new DockerCommandTimeoutError(["cp", "/tmp/deepsonar-assets-abc/.", "cid:/assets"], 300_000, timerError);
+  assert.equal(timerFailure.code, "DOCKER_COMMAND_TIMEOUT");
+  assert.equal(timerFailure.timeoutMs, 300_000);
+  assert.equal(timerFailure.subcommand, "cp");
+  assert.doesNotMatch(timerFailure.message, /deepsonar-assets|cid:\/assets/u, "不得泄露 staging 路径与容器标识");
+
+  let signalError: unknown;
+  try {
+    await run(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"]);
+  } catch (error) { signalError = error; }
+  assert.equal(isExternalSignalTermination(signalError), true, "外部 SIGTERM 必须归为外部信号");
+  assert.equal(isDockerCommandTimeout(signalError), false, "外部 SIGTERM 不是本地超时");
+  const signalFailure = new DockerCommandSignalError(["cp", "/tmp/deepsonar-assets-abc/."], 143, signalError);
+  assert.equal(signalFailure.code, "DOCKER_COMMAND_SIGNAL");
+  assert.equal(signalFailure.exitCode, 143);
+  assert.doesNotMatch(signalFailure.message, /deepsonar-assets/u);
 });
