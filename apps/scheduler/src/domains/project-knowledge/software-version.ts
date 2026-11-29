@@ -18,10 +18,22 @@ export type Applicability = "applicable" | "inapplicable" | "unknown";
 
 type Declaration = { software?: string; version: string };
 
+/**
+ * 统一声明写法：`sw:` 前缀大小写不敏感，返回小写的规范形式；不是合法声明时返回 null。
+ * 写入侧与检索侧必须共用这一条规则，否则 `SW:` 或空声明会让受限条目被当成通用知识。
+ */
+export function canonicalDeclaration(value: string): string | null {
+  const trimmed = value.trim();
+  if (!/^sw:/iu.test(trimmed)) return null;
+  const parts = trimmed.slice(3).split(":").map((part) => part.trim());
+  if (parts.some((part) => part.length === 0)) return null;
+  return parts.length === 1 ? `sw:${parts[0]!}` : `sw:${parts[0]!}:${parts.slice(1).join(":")}`;
+}
+
 function declarations(keywords: readonly string[] | undefined): Declaration[] {
   const found: Declaration[] = [];
   for (const keyword of keywords ?? []) {
-    if (!keyword.startsWith("sw:")) continue;
+    if (!/^sw:/iu.test(keyword)) continue;
     const parts = keyword.slice(3).split(":");
     if (parts.length >= 2) found.push({ software: parts[0]!.trim(), version: parts.slice(1).join(":").trim() });
     else if (parts[0]!.trim()) found.push({ version: parts[0]!.trim() });

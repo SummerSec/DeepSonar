@@ -34,4 +34,13 @@ test("#1219 修订关键词：普通 scope 继承适用声明与旧关键词，�
   assert.deepEqual(mergeTaskKeywords([], "构建说明"), ["构建说明"]);
   assert.deepEqual(mergeTaskKeywords(["构建"], "构建"), ["构建"]);
   assert.deepEqual(mergeTaskKeywords(["sw:openharmony:16.0"], "   "), ["sw:openharmony:16.0"]);
+  // 大小写不敏感：`SW:` 仍算显式声明，但要按规范小写落库，与检索侧识别规则一致。
+  assert.deepEqual(mergeTaskKeywords(["sw:openharmony:15.0", "构建"], "SW:openharmony:16.0"),
+    ["sw:openharmony:16.0", "构建"]);
+  // 非法声明（"sw:"）：保留旧范围，不把它当成普通关键词，也不静默放宽成通用知识。
+  assert.deepEqual(mergeTaskKeywords(["sw:openharmony:16.0", "构建"], "sw:"),
+    ["sw:openharmony:16.0", "构建"]);
+  // 历史大写声明读入时也规范化，避免检索侧按大小写漏判。
+  assert.deepEqual(mergeTaskKeywords(["SW:openharmony:16.0"], "构建说明"),
+    ["sw:openharmony:16.0", "构建说明"]);
 });

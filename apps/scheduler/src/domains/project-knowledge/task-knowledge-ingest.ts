@@ -1,5 +1,6 @@
 import type { SubmitTaskKnowledgeSuggestionPayload } from "@deepsonar/shared-types";
 import { registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
+import { canonicalDeclaration } from "./software-version.js";
 import { canonical, sha256, type KnowledgeDb } from "./types.js";
 
 type SuggestionItem = SubmitTaskKnowledgeSuggestionPayload["items"][number];
@@ -53,8 +54,9 @@ export async function ingestTaskKnowledgeSuggestions(
     const logicalKey = taskKnowledgeLogicalKey(item.title);
     const target = targets[index] ?? null;
     // 修订只改正文时必须继承已有的适用声明与普通关键词，否则 v2 会被当成通用知识。
+    // 没有修订目标时不借用别人的关键词：同项目同 logical_key 的 Skill 可以合法存在。
     const keywords = mergeTaskKeywords(
-      await readExistingKeywords(tx, owner.projectId, logicalKey, target), item.scope);
+      target ? await readExistingKeywords(tx, owner.projectId, target) : [], item.scope);
     const sources = [
       ...item.evidence_refs.map((ref, position) => ({ kind: ref.kind, ref: ref.ref,
         integrity_hash: evidenceHashes[index]?.[position] ?? null })),
@@ -161,14 +163,21 @@ async function resolveRevisionTarget(
  */
 export function mergeTaskKeywords(existing: readonly string[], scope: string): string[] {
   const clean = (value: string) => value.trim().slice(0, 80);
-  const isDeclaration = (value: string) => value.toLowerCase().startsWith("sw:");
   const scopeValue = clean(scope);
-  const before = existing.map(clean).filter((value) => value.length > 0);
-  const declarations = isDeclaration(scopeValue)
-    ? [scopeValue]
-    : before.filter(isDeclaration);
-  const ordinary = before.filter((value) => !isDeclaration(value));
-  const extras = isDeclaration(scopeValue) || !scopeValue ? ordinary : [...ordinary, scopeValue];
+  const next = canonicalDeclaration(scopeValue);
+  // 看起来像声明但不合法（如 "sw:"）：保留旧范围，不把它当普通关键词，更不能因此放宽。
+  const malformed = next === null && /^sw:/iu.test(scopeValue);
+  const kept: string[] = [];
+  const ordinary: string[] = [];
+  for (const value of existing.map(clean)) {
+    if (!value) continue;
+    const declared = canonicalDeclaration(value);
+    if (declared) { if (!kept.includes(declared)) kept.push(declared); continue; }
+    if (/^sw:/iu.test(value)) continue;
+    ordinary.push(value);
+  }
+  const declarations = next ? [next] : kept;
+  const extras = next || !scopeValue || malformed ? ordinary : [...ordinary, scopeValue];
   const merged: string[] = [];
   for (const value of [...declarations, ...extras]) if (!merged.includes(value)) merged.push(value);
   return merged.slice(0, 20);
@@ -176,13 +185,10 @@ export function mergeTaskKeywords(existing: readonly string[], scope: string): s
 
 /** 读条目当前关键词；没有条目（新建）时返回空，新建仍只写这次 scope。 */
 async function readExistingKeywords(
-  db: KnowledgeDb, projectId: string, logicalKey: string, target: IngestTarget | null,
+  db: KnowledgeDb, projectId: string, target: IngestTarget,
 ): Promise<string[]> {
-  const [row] = target
-    ? await db`SELECT keywords_json FROM project_knowledge_items
-        WHERE project_id=${projectId} AND id=${target.item_ref}`
-    : await db`SELECT keywords_json FROM project_knowledge_items
-        WHERE project_id=${projectId} AND logical_key=${logicalKey}`;
+  const [row] = await db`SELECT keywords_json FROM project_knowledge_items
+    WHERE project_id=${projectId} AND id=${target.item_ref} AND kind='memory'`;
   const value = row?.keywords_json;
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
