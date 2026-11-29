@@ -118,6 +118,31 @@ if (!testDatabaseUrl) {
       assert.equal(drainRow?.status, "cancelled");
       const [drainArchive] = await sql<{ sha256: string }[]>`SELECT sha256 FROM job_snapshots WHERE job_id = ${drainJobId}`;
       assert.equal(drainArchive?.sha256, hashJobSnapshot(drainSnapshot), "取消与归档必须同事务写入");
+
+      // E2：归档写入失败时，取消必须一起回滚（Job 仍是 pending）。
+      const drainJobId2 = randomUUID();
+      const drainFindingId2 = randomUUID();
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
+        VALUES (${drainJobId2}, ${projectId}, ${canvasId}, ${"verify_finding"}, ${"pending"}, ${sql.json({})}, ${sql.json({ model: "gpt-drain-2" } as never)})`;
+      await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity, verify_status)
+        VALUES (${drainFindingId2}, ${projectId}, ${drainJobId2}, ${"drain-fp-2"}, ${"drain 回滚"}, ${"low"}, ${"pending"})`;
+      await sql`UPDATE jobs SET finding_id = ${drainFindingId2} WHERE id = ${drainJobId2}`;
+      await sql`CREATE OR REPLACE FUNCTION fixture_fail_snapshot() RETURNS trigger AS $$
+        BEGIN RAISE EXCEPTION 'fixture: archive write blocked'; END $$ LANGUAGE plpgsql`;
+      await sql`CREATE TRIGGER fixture_fail_snapshot BEFORE INSERT OR UPDATE ON job_snapshots
+        FOR EACH ROW EXECUTE FUNCTION fixture_fail_snapshot()`;
+      try {
+        await assert.rejects(
+          drainNonGateVerifies(sql, canvasId, ["critical"]),
+          /archive write blocked/u,
+          "归档失败必须让取消一起回滚",
+        );
+      } finally {
+        await sql`DROP TRIGGER fixture_fail_snapshot ON job_snapshots`;
+        await sql`DROP FUNCTION fixture_fail_snapshot()`;
+      }
+      const [drainRow2] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${drainJobId2}`;
+      assert.equal(drainRow2?.status, "pending", "取消与归档必须同事务，归档失败不得留下已取消的 Job");
     } finally {
       await sql.end();
       await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
