@@ -16,22 +16,39 @@ test('active generation proceeds after knowledge tick',async()=>{
   assert.equal(await tickKnowledgeBeforeDispatch(()=>false,async()=>({tick:async()=>1})),true);
 });
 // #1219：旧 knowledge:project: 批次收尾多一次读/一条语句，停止语义不变。
-test('knowledge claim stops after pending read without starting a transaction',async()=>{
-  const {createKnowledgeWorkScheduler}=await import('./domains/project-knowledge/work.js');
-  let stopped=false,reads=0;
-  const db=Object.assign(async(parts:TemplateStringsArray)=>{if(/^\s*COALESCE\(\(/.test(parts[0]))return [];reads++;stopped=true;return [{id:'pending'}];},{begin:async()=>{throw Error('must not begin after stop');}});
-  const scheduler=createKnowledgeWorkScheduler({db:db as unknown as Parameters<typeof createKnowledgeWorkScheduler>[0]['db'],governanceHash:'a'.repeat(64),
-    createJobInTransaction:async()=>{throw Error('must not create');},ensureCanvasForTaskInTransaction:async()=>{throw Error('must not create');}});
-  assert.equal(await scheduler.tick(()=>stopped),0);assert.equal(reads,2);
+test("knowledge claim stops after retirement without reading pending",async()=>{
+  const {createKnowledgeWorkScheduler}=await import("./domains/project-knowledge/work.js");
+  let stopped=false,pendingReads=0,begin=0;
+  const db=Object.assign(async(parts:TemplateStringsArray)=>{
+    const query=parts.join("?").replace(/\s+/gu," ").trim();
+    // automaticPreparationPredicate 自身也是一次片段构造，不应计入业务语句。
+    if(/^\s*COALESCE\(\(/u.test(parts[0] ?? "")) return [];
+    if(query.startsWith("UPDATE project_knowledge_work SET state='blocked'")) { stopped=true; return []; }
+    if(query.startsWith("SELECT id FROM project_knowledge_work")) { pendingReads++; return []; }
+    throw new Error(`unexpected query: ${query}`);
+  },{begin:async()=>{begin++;throw new Error("must not begin after stop");}});
+  const scheduler=createKnowledgeWorkScheduler({db:db as never,governanceHash:"a".repeat(64),
+    createJobInTransaction:async()=>{throw Error("must not create");},ensureCanvasForTaskInTransaction:async()=>{throw Error("must not create");}});
+  assert.equal(await scheduler.tick(()=>stopped),0);
+  assert.equal(pendingReads,0,"退役完成即停止时不得继续读 pending");
+  assert.equal(begin,0,"退役完成即停止时不得开启事务");
 });
-test('knowledge claim stops after locked-row read without UPDATE',async()=>{
-  const {createKnowledgeWorkScheduler}=await import('./domains/project-knowledge/work.js');
-  let stopped=false,queries=0;
-  const tx=async(parts:TemplateStringsArray)=>{if(/^\s*COALESCE\(\(/.test(parts[0]))return [];queries++;stopped=true;return [{id:'pending',project_id:'project'}];};
-  const db=Object.assign(async(parts:TemplateStringsArray)=>{if(/^\s*COALESCE\(\(/.test(parts[0]))return [];queries++;return [{id:'pending'}];},{begin:async(fn:(value:typeof tx)=>Promise<void>)=>fn(tx)});
-  const scheduler=createKnowledgeWorkScheduler({db:db as unknown as Parameters<typeof createKnowledgeWorkScheduler>[0]['db'],governanceHash:'a'.repeat(64),
-    createJobInTransaction:async()=>{throw Error('must not create');},ensureCanvasForTaskInTransaction:async()=>{throw Error('must not create');}});
-  assert.equal(await scheduler.tick(()=>stopped),0);assert.equal(queries,3);
+test("knowledge claim stops after pending read without opening a transaction",async()=>{
+  const {createKnowledgeWorkScheduler}=await import("./domains/project-knowledge/work.js");
+  let stopped=false,pendingReads=0,begin=0;
+  const db=Object.assign(async(parts:TemplateStringsArray)=>{
+    const query=parts.join("?").replace(/\s+/gu," ").trim();
+    // automaticPreparationPredicate 自身也是一次片段构造，不应计入业务语句。
+    if(/^\s*COALESCE\(\(/u.test(parts[0] ?? "")) return [];
+    if(query.startsWith("UPDATE project_knowledge_work SET state='blocked'")) return [];
+    if(query.startsWith("SELECT id FROM project_knowledge_work")) { pendingReads++; stopped=true; return [{id:"pending"}]; }
+    throw new Error(`unexpected query: ${query}`);
+  },{begin:async()=>{begin++;throw new Error("must not begin after stop");}});
+  const scheduler=createKnowledgeWorkScheduler({db:db as never,governanceHash:"a".repeat(64),
+    createJobInTransaction:async()=>{throw Error("must not create");},ensureCanvasForTaskInTransaction:async()=>{throw Error("must not create");}});
+  assert.equal(await scheduler.tick(()=>stopped),0);
+  assert.equal(pendingReads,1,"读到 pending 才停止");
+  assert.equal(begin,0,"停止后不得开启事务或更新");
 });
 
 test("#1287 领取与启动先于知识推进，知识失败不影响已领取任务", async () => {

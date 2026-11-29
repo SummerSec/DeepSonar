@@ -532,6 +532,8 @@ export function createKnowledgeWorkScheduler(input: KnowledgeWorkSchedulerInput)
   async function tick(stopped: () => boolean = () => false): Promise<number> {
     if (stopped()) return 0;
     const retired = await retireLegacyBatches(stopped);
+    // 退役本身就是一次写入；一旦在此处被要求停止，就不得继续读 pending。
+    if (stopped()) return retired;
     await claimPending(stopped);
     if (stopped()) return 0;
     const rows = await db`SELECT id,trigger_key,origin_job_id,stage,active_job_id FROM project_knowledge_work WHERE state='running'
