@@ -79,6 +79,27 @@ if (!testDatabaseUrl) {
       const [after] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${jobId}`;
       assert.equal(after?.status, "running", "归档失败时状态必须一起回滚，不能出现已终态却无归档");
       assert.equal((await archived())?.sha256, hashJobSnapshot(second), "回滚不得破坏既有归档");
+
+      // D：默认适配器的 failExecution 自己开事务（调用方不外包 sql.begin），同样不得半截落库。
+      await sql`UPDATE jobs SET status = 'running', finished_at = NULL, error = NULL WHERE id = ${jobId}`;
+      await sql`CREATE OR REPLACE FUNCTION fixture_fail_snapshot() RETURNS trigger AS $$
+        BEGIN RAISE EXCEPTION 'fixture: archive write blocked'; END $$ LANGUAGE plpgsql`;
+      await sql`CREATE TRIGGER fixture_fail_snapshot BEFORE INSERT OR UPDATE ON job_snapshots
+        FOR EACH ROW EXECUTE FUNCTION fixture_fail_snapshot()`;
+      try {
+        await assert.rejects(
+          app.failExecution(jobId, "fixture failure"),
+          /archive write blocked/u,
+          "默认 failExecution 的归档失败必须向上抛出",
+        );
+      } finally {
+        await sql`DROP TRIGGER fixture_fail_snapshot ON job_snapshots`;
+        await sql`DROP FUNCTION fixture_fail_snapshot()`;
+      }
+      const [afterFail] = await sql<{ status: string; error: string | null }[]>`SELECT status, error FROM jobs WHERE id = ${jobId}`;
+      assert.equal(afterFail?.status, "running", "failExecution 归档失败时状态必须一起回滚");
+      assert.equal(afterFail?.error, null, "回滚不得留下失败原因");
+      assert.equal((await archived())?.sha256, hashJobSnapshot(second), "failExecution 回滚不得破坏既有归档");
     } finally {
       await sql.end();
       await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);

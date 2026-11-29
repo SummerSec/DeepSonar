@@ -231,12 +231,16 @@ export function createSqlJobLifecycleApplication(
     /** Executor 异常：只有活动执行状态允许进入 failed。空串不能当失败原因。 */
     async failExecution(jobId, error) {
       const persistedError = error.trim() || "exception";
-      const [row] = await db`
-        UPDATE jobs SET status = 'failed', finished_at = now(), error = ${persistedError}
-        WHERE id = ${jobId} AND status IN ('claimed','provisioning','running')
-        RETURNING id, type`;
-      if (row) await archiveTerminalSnapshot(db, String(row.id));
-      return row ? (row as JobLifecycleRow) : null;
+      // 与 transitionJob 同一契约：状态更新与终态归档同事务，归档失败要连带回滚状态。
+      return atomically(async (tx) => {
+        const [row] = await tx`
+          UPDATE jobs SET status = 'failed', finished_at = now(), error = ${persistedError}
+          WHERE id = ${jobId} AND status IN ('claimed','provisioning','running')
+          RETURNING id, type`;
+        if (!row) return null;
+        await archiveTerminalSnapshot(tx, String(row.id));
+        return row as JobLifecycleRow;
+      });
     },
 
     /** Reaper 执行超时（多来源恢复操作）。 */
