@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import {
+  DockerCommandExitError,
   execDockerWithBudget,
   isExternalSignalTermination,
   DockerCommandSignalError,
@@ -741,34 +742,40 @@ test("#1315 本地计时器与外部 SIGTERM 分开归类，且都只暴露固�
   assert.doesNotMatch(signalFailure.message, /deepsonar-assets/u);
 });
 
-test("#1315 以调用方截止状态判定超时：退 0 / 退 143 / 未到期自行退出分别归对类别", async () => {
+test("#1315 本地计时器、真实信号与普通非零退出分开归类", async () => {
   const budget = 300;
   const node = process.execPath;
-  // 窗口内用完即返回：正常成功。
   assert.equal(await execDockerWithBudget(node, ["-e", "process.stdout.write('ok')"], 5_000), "ok");
 
-  // 超时后子进程吞掉 SIGTERM 并自行退 0：Node 可能返回成功，必须按截止状态判超时。
+  // 计时器确实触发（子进程吞掉 SIGTERM 并退 0）→ 必须算本地超时。
   await assert.rejects(
-    execDockerWithBudget(node, ["-e", "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 5000)"], budget),
+    execDockerWithBudget(node, ["-e", "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 9000)"], budget),
     (error: unknown) => error instanceof DockerCommandTimeoutError && error.timeoutMs === budget,
-    "计时器到点后子进程退 0 仍必须算超时",
+    "计时器触发后子进程退 0 仍是本地超时",
   );
 
-  // 超时后子进程处理信号并以 143 退出。
+  // 计时器触发后子进程以 143 退出 → 仍是本地超时（计时事实优先于退出码）。
   await assert.rejects(
-    execDockerWithBudget(node, ["-e", "process.on('SIGTERM', () => process.exit(143)); setTimeout(() => {}, 5000)"], budget),
+    execDockerWithBudget(node, ["-e", "process.on('SIGTERM', () => process.exit(143)); setTimeout(() => {}, 9000)"], budget),
     (error: unknown) => error instanceof DockerCommandTimeoutError,
-    "退 143 且超过预算仍是本地超时",
+    "退 143 且计时器已触发仍是本地超时",
   );
 
-  // 未到期就自行以 143 退出：属于外部信号，不是本地超时。
+  // 未到期自行以 143 退出：只是退出码，不能断言为外部信号，也不能算超时。
   await assert.rejects(
     execDockerWithBudget(node, ["-e", "setTimeout(() => process.exit(143), 10)"], 5_000),
-    (error: unknown) => error instanceof DockerCommandSignalError && error.exitCode === 143,
-    "未到期自行退出 143 必须归为外部信号",
+    (error: unknown) => error instanceof DockerCommandExitError && error.exitCode === 143,
+    "未到期自行退 143 必须归为普通非零退出",
   );
 
-  // 文案与 cause 都不带命令行原文（staging 路径/容器标识）。
+  // 真正的信号终止（不是退出码）：归为外部信号。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10)"], 5_000),
+    (error: unknown) => error instanceof DockerCommandSignalError,
+    "被真实信号终止才是外部信号",
+  );
+
+  // 文案与 cause 都不带命令行原文。
   const failure = new DockerCommandTimeoutError(["cp", "/tmp/deepsonar-assets-secret/.", "cid:/assets"], 300_000);
   assert.equal(failure.subcommand, "cp");
   assert.doesNotMatch(failure.message, /deepsonar-assets|\/assets/u);

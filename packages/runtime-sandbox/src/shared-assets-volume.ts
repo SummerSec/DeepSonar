@@ -1,12 +1,10 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL, assertSharedAssetsVolumeOwnership } from "./runtime-shared.js";
 
-const execFileP = promisify(execFile);
 const JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MANAGED_VOLUME_NAME_RE = /^deepsonar-assets-g([0-9a-f]{32})$/;
 const VOLUME_REMOVE_MAX_ATTEMPTS = 3;
@@ -45,6 +43,20 @@ export class DockerCommandTimeoutError extends Error {
   }
 }
 
+/** 普通非零退出：与超时、外部信号区分开，文案只留子命令与退出码。 */
+export class DockerCommandExitError extends Error {
+  readonly code = "DOCKER_COMMAND_EXIT";
+  readonly subcommand: string;
+  readonly exitCode: number;
+
+  constructor(command: readonly string[], exitCode: number, _stderr?: string) {
+    super(`Docker 命令失败（退出码 ${exitCode}）：docker ${command[0] ?? "?"}`);
+    this.name = "DockerCommandExitError";
+    this.subcommand = command[0] ?? "?";
+    this.exitCode = exitCode;
+  }
+}
+
 /** 外部信号（非本地计时器）导致的终止：退出码 143 但没有本地 kill 标记。 */
 export class DockerCommandSignalError extends Error {
   readonly code = "DOCKER_COMMAND_SIGNAL";
@@ -71,7 +83,8 @@ export function isDockerCommandTimeout(error: unknown): boolean {
 }
 
 /**
- * 退出码 143 不等于「本地计时器触发」：`execFile` 的 timeout 会带 `killed=true`，
+ * 退出码 143 不等于「本地计时器触发」：真正的信号终止会给出 signal，
+ * 而子进程自己退出只有退出码；本地是否超时以调用方看门狗是否触发为准，
  * 而容器/宿主被外部 SIGTERM 只会得到 143 且没有本地 kill 标记。
  */
 export function isExternalSignalTermination(error: unknown): boolean {
@@ -89,21 +102,43 @@ export function isExternalSignalTermination(error: unknown): boolean {
  * 抛出的错误只带固定字段，且**不**把驱动原文挂在 cause 上（Dispatcher 会展开 cause.message）。
  */
 export async function execDockerWithBudget(binary: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<string> {
-  const startedAt = Date.now();
-  const elapsed = () => Date.now() - startedAt;
-  try {
-    const { stdout } = await execFileP(binary, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, signal });
-    // 本地计时器杀进程后子进程仍可能正常退出（Node 在无其它错误时按退出码返回成功）。
-    if (elapsed() >= timeoutMs) throw new DockerCommandTimeoutError(args, timeoutMs);
-    return stdout.trim();
-  } catch (error) {
-    if (error instanceof DockerCommandTimeoutError) throw error;
-    const overBudget = elapsed() >= timeoutMs;
-    const exitCode = Number((error as { code?: unknown } | null)?.code ?? 143);
-    if (overBudget) throw new DockerCommandTimeoutError(args, timeoutMs);
-    if (isExternalSignalTermination(error)) throw new DockerCommandSignalError(args, Number.isFinite(exitCode) ? exitCode : 143);
-    throw error;
-  }
+  const LIMIT = 8 * 1024 * 1024;
+  const ESCALATE_AFTER_MS = 5_000;
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let timerFired = false;
+    const append = (current: string, chunk: Buffer) => {
+      const next = current + chunk.toString();
+      return next.length > LIMIT ? next.slice(-LIMIT) : next;
+    };
+    child.stdout?.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); });
+    // 只发一次 SIGTERM 时子进程可能不退出：到点后升级 SIGKILL，避免永远挂住。
+    const escalate = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* 已退出 */ } }, timeoutMs + ESCALATE_AFTER_MS);
+    const timer = setTimeout(() => {
+      timerFired = true;
+      try { child.kill("SIGTERM"); } catch { /* 已退出 */ }
+    }, timeoutMs);
+    const onAbort = () => { try { child.kill("SIGTERM"); } catch { /* 已退出 */ } };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(escalate);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    child.on("error", (error) => { cleanup(); reject(error); });
+    child.on("close", (code, exitSignal) => {
+      cleanup();
+      // 「计时器确实触发」是运行期事实，不能用回调时刻的墙钟推测。
+      if (timerFired) return reject(new DockerCommandTimeoutError(args, timeoutMs));
+      if (signal?.aborted) return reject(new DockerCommandSignalError(args, 143));
+      if (exitSignal) return reject(new DockerCommandSignalError(args, code ?? 143));
+      if (code !== 0) return reject(new DockerCommandExitError(args, code ?? 1, stderr));
+      resolve(stdout.trim());
+    });
+  });
 }
 
 async function docker(...args: string[]): Promise<string> {
