@@ -1,5 +1,8 @@
 import { sql } from "../../db.js";
 import { planJobTransition, type JobTransitionPlan } from "./transition-policy.js";
+import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
+
+export { archiveTerminalSnapshot };
 import type {
   JobLifecycleDatabase,
   JobLifecycleOperations,
@@ -40,17 +43,6 @@ import { hashJobSnapshot } from "../platform-api/tokens.js";
 const TERMINAL_JOB_STATUSES = new Set(["succeeded", "failed", "timeout", "cancelled", "orphan"]);
 
 /** #1260：终态 Job 的冻结快照另存一份。只在终态路径调用，读路径不变。 */
-export async function archiveTerminalSnapshot(db: JobLifecycleDatabase, jobId: string): Promise<void> {
-  const [row] = await db`SELECT agent_snapshot_json FROM jobs WHERE id = ${jobId}`;
-  if (!row) return;
-  const snapshot = (row as { agent_snapshot_json?: unknown }).agent_snapshot_json ?? {};
-  await db`INSERT INTO job_snapshots (job_id, snapshot, sha256, size_bytes)
-    VALUES (${jobId}, ${db.json(snapshot as never)}, ${hashJobSnapshot(snapshot)},
-      ${Buffer.byteLength(JSON.stringify(snapshot))})
-    ON CONFLICT (job_id) DO UPDATE SET snapshot = EXCLUDED.snapshot, sha256 = EXCLUDED.sha256,
-      size_bytes = EXCLUDED.size_bytes, created_at = now()
-      WHERE job_snapshots.sha256 <> EXCLUDED.sha256`;
-}
 
 /**
  * Application 方法保持为窄 CAS 操作。事务由调用方拥有并把标记客户端传入，

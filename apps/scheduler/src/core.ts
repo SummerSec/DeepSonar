@@ -38,7 +38,7 @@ import {
 } from "./domains/role-runtime-snapshot/index.js";
 import { transitionJob as applyJobTransition } from "./domains/job-lifecycle/index.js";
 import { freezeSnapshotDeviceRequirement } from "./domains/device/index.js";
-import { archiveTerminalSnapshot } from "./domains/job-lifecycle/application.js";
+import { archiveTerminalSnapshot } from "./domains/job-lifecycle/terminal-snapshot.js";
 import { freezeSnapshotEnvironment } from "./snapshot-environment.js";
 import {
   createEventIngestionApplication,
