@@ -55,7 +55,16 @@ test("#1260 非空 schema 80 库升级到最新基线后保留 Job 快照，并�
       WHERE table_schema = 'public' AND table_name = 'job_snapshots'`;
     assert.equal(Number(beforeTable?.n), 0, "schema 80 还没有 job_snapshots");
 
-    // 走常规停机路径的受控重建（不带 force）：库里的 Job 行必须完整保留。
+    // 负向对照：库里有活动 Job 时，不带 force 的重建必须被拒绝，且基线不动。
+    await assert.rejects(
+      rebuildSchemaOnReservedSession(() => legacy.reserve() as never, { dump: false }),
+      /refusing to rebuild while \d+ job\(s\) are active/u,
+      "有活动 Job 时必须拒绝重建",
+    );
+    const [still80] = await legacy<{ version: number }[]>`SELECT version FROM schema_meta WHERE id = 'global'`;
+    assert.equal(Number(still80?.version), 80, "被拒绝的重建不得改变基线");
+    // 按常规停机路径收尾：无活动任务后再重建（仍不带 force，不绕过前置检查）。
+    await legacy`UPDATE jobs SET status = 'succeeded', finished_at = now(), lease_expires_at = NULL WHERE id = ${jobId}`;
     const result = await rebuildSchemaOnReservedSession(() => legacy.reserve() as never, { dump: false });
     assert.equal(result.applied, true, "受控重建必须实际应用");
 
