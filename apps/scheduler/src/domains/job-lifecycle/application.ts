@@ -37,7 +37,6 @@ export type {
   JobTransitionRow,
   ProvisionReconcileResult,
 } from "./ports.js";
-import { hashJobSnapshot } from "../platform-api/tokens.js";
 
 /** #1260：Job 到这些状态时冻结快照已不可变，可安全另存一份。 */
 const TERMINAL_JOB_STATUSES = new Set(["succeeded", "failed", "timeout", "cancelled", "orphan"]);
@@ -130,22 +129,18 @@ export function createSqlJobLifecycleApplication(
   return createJobLifecycleApplication({
     async transitionJob({ jobId, to, allowedFrom, patch }) {
       // planJobTransition 在进入此适配器前拒绝 patch.status，因此持久化目标只来自 to。
-      const sets = { status: to, ...patch };
-      const [row] = await db`
-        UPDATE jobs SET ${db(sets)}
-        WHERE id = ${jobId} AND status = ANY(${allowedFrom})
-        RETURNING id, status, agent_snapshot_json`;
-      if (!row) return null;
-      // #1260 P1-2 阶段 1：Job 进入终态时把冻结快照双写到 job_snapshots。
-      // 读路径不变（仍读 jobs.agent_snapshot_json），因此行为零变化。
-      if (TERMINAL_JOB_STATUSES.has(String(row.status))) {
-        const snapshot = row.agent_snapshot_json;
-        await db`INSERT INTO job_snapshots (job_id, snapshot, sha256, size_bytes)
-          VALUES (${String(row.id)}, ${db.json((snapshot ?? {}) as never)}, ${hashJobSnapshot(snapshot)},
-            ${Buffer.byteLength(JSON.stringify(snapshot ?? {}))})
-          ON CONFLICT (job_id) DO NOTHING`;
-      }
-      return row as JobTransitionRow;
+      // 状态更新与终态归档必须同一事务：归档失败要连带回滚状态，不能出现「已终态但没有归档」。
+      return atomically(async (tx) => {
+        const sets = { status: to, ...patch };
+        const [row] = await tx`
+          UPDATE jobs SET ${tx(sets)}
+          WHERE id = ${jobId} AND status = ANY(${allowedFrom})
+          RETURNING id, status`;
+        if (!row) return null;
+        // #1260 P1-2：只有终态才归档；非终态更新不再取回整份冻结快照。
+        if (TERMINAL_JOB_STATUSES.has(String(row.status))) await archiveTerminalSnapshot(tx, String(row.id));
+        return row as JobTransitionRow;
+      });
     },
 
     /** Dispatcher claim：pending -> claimed，并保留领取时间。 */
