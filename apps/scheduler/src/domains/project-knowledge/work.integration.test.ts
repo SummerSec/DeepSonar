@@ -471,6 +471,12 @@ test("#1219 旧批次走真实终态回调后收尾，同项目新 work 仍可�
     await db`INSERT INTO project_knowledge_job_assignments
       (job_id,project_id,work_id,stage,input_digest,input_manifest_json)
       VALUES(${legacy.jobId},${legacy.projectId},${String(work.id)},'maker',${"a".repeat(64)},${db.json([] as never)})`;
+    // 合法但未完成的 proposal：回调因此走「清指针」而不是直接置 blocked，
+    // 这样后面的收尾只能由退役逻辑产生，断言才有区分度。
+    await db`INSERT INTO project_knowledge_proposals
+      (project_id,work_id,action,state,revision,maker_job_id,idempotency_key,request_digest,input_digest,reason)
+      VALUES(${legacy.projectId},${String(work.id)},'create','candidate',1,${legacy.jobId},${randomUUID()},
+        ${"b".repeat(64)},${"c".repeat(64)},'fixture 未完成提案')`;
     await db`UPDATE job_attempts SET status='succeeded', finished_at=now() WHERE job_id=${legacy.jobId}`;
     await db`UPDATE jobs SET status='succeeded', finished_at=now() WHERE id=${legacy.jobId}`;
 
@@ -479,7 +485,7 @@ test("#1219 旧批次走真实终态回调后收尾，同项目新 work 仍可�
     const owned = await onKnowledgeJobTerminal(db as never, { id: legacy.jobId }, "succeeded");
     assert.equal(owned, true, "带 assignment 的 Job 终态必须被知识回调接管");
     const [settled] = await db`SELECT state,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
-    assert.notEqual(settled!.state, "running", "终态回调后旧批次不得还挂在 running");
+    assert.equal(settled!.state, "running", "有合法未完成提案时，回调只清指针、不判定批次结束");
     assert.equal(settled!.active_job_id, null, "回调必须清掉执行指针，不得留悬挂引用");
 
     const scheduler = schedulerFor(db);
@@ -487,6 +493,9 @@ test("#1219 旧批次走真实终态回调后收尾，同项目新 work 仍可�
     await scheduler.tick();
     const jobsAfter = Number((await db`SELECT count(*)::int AS count FROM jobs WHERE project_id=${legacy.projectId}`)[0]!.count);
     assert.equal(jobsAfter, jobsBefore, "旧批次收尾不得再派发新 Job");
+    const [retired] = await db`SELECT state,reason FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(retired!.state, "blocked", "退役逻辑必须把旧批次置为结束");
+    assert.equal(retired!.reason, "legacy_batch_retired", "结束原因必须是旧批次退役，而不是回调的其它原因");
 
     // 同项目的新 work 仍然可以被认领：旧批次不再阻塞项目。
     const newKey = `manual:${randomUUID()}`;
