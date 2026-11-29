@@ -43,4 +43,7 @@ test("#1219 修订关键词：普通 scope 继承适用声明与旧关键词，�
   // 历史大写声明读入时也规范化，避免检索侧按大小写漏判。
   assert.deepEqual(mergeTaskKeywords(["SW:openharmony:16.0"], "构建说明"),
     ["sw:openharmony:16.0", "构建说明"]);
+  // 首次投稿就写错声明：不能落成空数组（空数组会被当成通用知识），保留成声明样式交给检索判未知。
+  assert.deepEqual(mergeTaskKeywords([], "sw:"), ["sw:"]);
+  assert.deepEqual(mergeTaskKeywords([], "sw::16.0"), ["sw::16.0"]);
 });

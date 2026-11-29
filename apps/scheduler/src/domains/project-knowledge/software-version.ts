@@ -30,15 +30,25 @@ export function canonicalDeclaration(value: string): string | null {
   return parts.length === 1 ? `sw:${parts[0]!}` : `sw:${parts[0]!}:${parts.slice(1).join(":")}`;
 }
 
+/** 与写入侧共用同一解析：只有 canonicalDeclaration 认可的关键词才算声明。 */
 function declarations(keywords: readonly string[] | undefined): Declaration[] {
   const found: Declaration[] = [];
   for (const keyword of keywords ?? []) {
-    if (!/^sw:/iu.test(keyword)) continue;
-    const parts = keyword.slice(3).split(":");
-    if (parts.length >= 2) found.push({ software: parts[0]!.trim(), version: parts.slice(1).join(":").trim() });
-    else if (parts[0]!.trim()) found.push({ version: parts[0]!.trim() });
+    const canonical = canonicalDeclaration(keyword);
+    if (!canonical) continue;
+    const parts = canonical.slice(3).split(":");
+    if (parts.length >= 2) found.push({ software: parts[0]!, version: parts.slice(1).join(":") });
+    else found.push({ version: parts[0]! });
   }
   return found;
+}
+
+/** 声明写错（如 `sw:`、`sw::16.0`）不等于「没有声明」，不能当通用知识。 */
+export function hasMalformedDeclaration(keywords: readonly string[] | undefined): boolean {
+  return (keywords ?? []).some((keyword) => {
+    const trimmed = keyword.trim();
+    return /^sw:/iu.test(trimmed) && canonicalDeclaration(trimmed) === null;
+  });
 }
 
 export function evaluateApplicability(
@@ -46,7 +56,8 @@ export function evaluateApplicability(
   context: ApplicabilityContext,
 ): Applicability {
   const declared = declarations(keywords);
-  if (declared.length === 0) return "applicable";
+  // 没有声明才是通用；声明写错只能算未知，绝不冒充适用。
+  if (declared.length === 0) return hasMalformedDeclaration(keywords) ? "unknown" : "applicable";
   const software = (context.software ?? "").trim();
   const version = (context.version ?? "").trim();
   // 逐条声明判定，再按「任一适用→适用；否则任一无从判断→未知；否则不适用」聚合。

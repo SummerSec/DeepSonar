@@ -169,15 +169,22 @@ export function mergeTaskKeywords(existing: readonly string[], scope: string): s
   const malformed = next === null && /^sw:/iu.test(scopeValue);
   const kept: string[] = [];
   const ordinary: string[] = [];
+  const invalid: string[] = [];
   for (const value of existing.map(clean)) {
     if (!value) continue;
     const declared = canonicalDeclaration(value);
     if (declared) { if (!kept.includes(declared)) kept.push(declared); continue; }
-    if (/^sw:/iu.test(value)) continue;
+    // 声明写错的词原样留着：检索会把它判成「未知」，不会变成通用知识。
+    if (/^sw:/iu.test(value)) { if (!invalid.includes(value)) invalid.push(value); continue; }
     ordinary.push(value);
   }
   const declarations = next ? [next] : kept;
-  const extras = next || !scopeValue || malformed ? ordinary : [...ordinary, scopeValue];
+  const extras = next
+    ? [...invalid, ...ordinary]
+    : malformed
+      // 已有合法声明时以旧范围为准；只有完全新建才把写错的词留下当「未知」标记。
+      ? (kept.length > 0 ? [...invalid, ...ordinary] : [...invalid, scopeValue, ...ordinary])
+      : scopeValue ? [...invalid, ...ordinary, scopeValue] : [...invalid, ...ordinary];
   const merged: string[] = [];
   for (const value of [...declarations, ...extras]) if (!merged.includes(value)) merged.push(value);
   return merged.slice(0, 20);

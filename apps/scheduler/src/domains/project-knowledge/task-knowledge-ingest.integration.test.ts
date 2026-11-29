@@ -445,3 +445,38 @@ test("#1219 受限条目用非法声明修订后仍是受限的，不匹配的�
     }
   });
 });
+
+test("#1219 首次投稿就写错声明时不是通用知识，检索标成未知", async () => {
+  await withKnowledgeDatabase(async db => {
+    const blobs = new Map<string, Buffer>();
+    const store: BlobStore = {
+      kind: "fs", put: async (key, value) => { blobs.set(key, value); },
+      get: async key => { const value = blobs.get(key); if (!value) throw new Error("missing"); return value; },
+      exists: async key => blobs.has(key), materializeLocal: async () => { throw new Error("unused"); },
+    };
+    setSharedAssetBlobStoreForTests(store);
+    const app = createProjectKnowledgeApplication({ db: db as never, governanceHash: H });
+    try {
+      const writer = await seedKnowledgeJob(db, undefined, [operation]);
+      const sql = db as unknown as (strings: TemplateStringsArray, ...values: unknown[]) => Promise<Record<string, unknown>[]>;
+      const fact = await seedFact(db as never, writer, 1);
+      // 空声明不是合法声明，也不能被丢成空关键词（空关键词 = 通用）。
+      const created = await submit(db as never, writer, { title: "声明写错的经验", content: "正文", factRef: fact, scope: "sw:" });
+      assert.equal(created.accepted, true);
+      const [item] = await sql`SELECT id, keywords_json FROM project_knowledge_items WHERE project_id=${writer.projectId}`;
+      assert.deepEqual(item!.keywords_json, ["sw:"], "写错的声明不得被丢成空关键词");
+
+      const catalog = await freezeProjectKnowledgeCatalog(db as never, writer.projectId);
+      const reader = await seedKnowledgeJob(db, writer.projectId, ["search_project_knowledge", "read_project_knowledge", operation]);
+      await sql`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge", operation],
+        project_knowledge_catalog: catalog, environment: { software: "openharmony", version: "16.0" } } as never)} WHERE id=${reader.jobId}`;
+      const found = await app.invoke({ jobId: reader.jobId, projectId: writer.projectId, canvasId: reader.canvasId,
+        operationId: "search_project_knowledge", input: {}, eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+      const hits = found.items as Array<{ applicability?: string }>;
+      assert.equal(hits.length, 1, JSON.stringify(found));
+      assert.equal(hits[0]!.applicability, "unknown", "写错的声明只能算未知，不能冒充适用");
+    } finally {
+      setSharedAssetBlobStoreForTests(null);
+    }
+  });
+});

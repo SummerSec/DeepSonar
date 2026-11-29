@@ -58,3 +58,14 @@ test("#1219 普通任务创建路径确实冻结目标环境", () => {
     assert.match(read(path), /freezeSnapshotEnvironment\(/u, `${path} 必须冻结目标环境`);
   }
 });
+
+test("#1219 声明写错不等于没有声明：按未知处理，不当通用知识", () => {
+  // 空声明与缺段声明都是「写错」，与「完全没有声明」必须区分开。
+  assert.equal(evaluateApplicability(["sw:"], { software: "openharmony", version: "16.0" }), "unknown");
+  assert.equal(evaluateApplicability(["sw::16.0"], { software: "openharmony", version: "16.0" }), "unknown");
+  assert.equal(evaluateApplicability(["SW:"], { software: "openharmony", version: "16.0" }), "unknown");
+  // 真正没有声明仍是通用；大写但合法的声明按规范形式判定。
+  assert.equal(evaluateApplicability([], { software: "openharmony", version: "16.0" }), "applicable");
+  assert.equal(evaluateApplicability(["SW:openharmony:16.0"], { software: "openharmony", version: "16.0" }), "applicable");
+  assert.equal(evaluateApplicability(["SW:openharmony:15.0"], { software: "openharmony", version: "16.0" }), "inapplicable");
+});
