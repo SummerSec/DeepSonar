@@ -261,6 +261,7 @@ export function createSqlJobLifecycleApplication(
             AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "timeout", { reason: "reaper_timeout" }, "超时（Reaper 判定）");
         }
         return rows(result as unknown as JobLifecycleRow[]);
@@ -284,6 +285,7 @@ export function createSqlJobLifecycleApplication(
             ) < now()
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed", { reason: "provision_timeout" }, "provision 超时（Reaper 判定）");
         }
         return rows(result as unknown as JobLifecycleRow[]);
@@ -314,6 +316,7 @@ export function createSqlJobLifecycleApplication(
             ) < lease_expires_at
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "orphan", { reason: "lease_expired" }, "lease 过期（Reaper 判定孤儿）");
         }
         return rows(result as unknown as JobLifecycleRow[]);
@@ -434,6 +437,7 @@ export function createSqlJobLifecycleApplication(
             AND ${lastActivity} + ${inflightBudget} < now()
           RETURNING id, sandbox_id`;
         for (const row of inflightStalled) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed",
             { reason: INFLIGHT_TOOL_STALL_REASON }, INFLIGHT_TOOL_STALL_ERROR);
         }
@@ -450,6 +454,7 @@ export function createSqlJobLifecycleApplication(
             AND NOT (${leaseLive} AND ${inflightSignalFresh})
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed", { reason: "reaper_stall" }, "产出停滞（Reaper 判定）");
         }
         return rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
@@ -516,6 +521,7 @@ export function createSqlJobLifecycleApplication(
               claimed_at = NULL, lease_expires_at = NULL
              WHERE id = ${jobId} AND status IN ('claimed','provisioning')
              RETURNING id, status, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
+          if (orphaned) await archiveTerminalSnapshot(tx, String(orphaned.id));
           if (orphaned) {
             await settleAttemptTerminal(
               tx,
@@ -543,6 +549,7 @@ export function createSqlJobLifecycleApplication(
           WHERE status = 'running'
           RETURNING id, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(
             tx,
             String(row.id),
@@ -609,6 +616,7 @@ export function createSqlJobLifecycleApplication(
                 AND status IN ('pending','claimed','provisioning','running','waiting_human')
               RETURNING id, status, sandbox_id, project_id, type, canvas_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await requestAttemptCancel(tx, String(row.id), error);
           await settleAttemptTerminal(tx, String(row.id), "cancelled", { reason: error }, error);
         }
@@ -631,6 +639,7 @@ export function createSqlJobLifecycleApplication(
             AND status IN ('pending','claimed','provisioning','running','waiting_human')
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await requestAttemptCancel(tx, String(row.id), error);
           await settleAttemptTerminal(tx, String(row.id), "cancelled", { reason: error }, error);
         }
