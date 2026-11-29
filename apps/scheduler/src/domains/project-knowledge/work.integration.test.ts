@@ -508,3 +508,39 @@ test("#1219 旧批次走真实终态回调后收尾，同项目新 work 仍可�
     assert.equal(claimed!.state, "running", "旧批次收尾后，同项目的新 work 必须能认领");
   });
 });
+
+test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批次", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const legacy = await seedKnowledgeJob(db);
+    const key = `knowledge:project:${randomUUID()}`;
+    const [work] = await db`INSERT INTO project_knowledge_work
+      (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,stage,active_job_id,next_attempt_at)
+      VALUES(${legacy.projectId},${legacy.jobId},${legacy.canvasId},${key},${db.json([] as never)},${GOVERNANCE},
+        'fixture','running','maker',${String(legacy.jobId)},now()) RETURNING id`;
+    await db`INSERT INTO project_knowledge_job_assignments
+      (job_id,project_id,work_id,stage,input_digest,input_manifest_json)
+      VALUES(${legacy.jobId},${legacy.projectId},${String(work.id)},'maker',${"a".repeat(64)},${db.json([] as never)})`;
+    await db`INSERT INTO project_knowledge_proposals
+      (project_id,work_id,action,state,revision,maker_job_id,idempotency_key,request_digest,input_digest,reason)
+      VALUES(${legacy.projectId},${String(work.id)},'create','review_pending',1,${legacy.jobId},${randomUUID()},
+        ${"b".repeat(64)},${"c".repeat(64)},'fixture 待评审提案')`;
+    // Reaper 顺序：Job/Attempt 已终态，但终态回调要等资源清理之后才跑。
+    await db`UPDATE job_attempts SET status='timeout', finished_at=now() WHERE job_id=${legacy.jobId}`;
+    await db`UPDATE jobs SET status='timeout', finished_at=now() WHERE id=${legacy.jobId}`;
+
+    const scheduler = schedulerFor(db);
+    await scheduler.tick();
+    const [beforeCallback] = await db`SELECT state,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(beforeCallback!.state, "running", "带 assignment 的旧批次只能由终态回调收尾");
+    assert.equal(String(beforeCallback!.active_job_id), String(legacy.jobId), "退役不得抢跑清指针");
+
+    const { onKnowledgeJobTerminal } = await import("./recovery.js");
+    assert.equal(await onKnowledgeJobTerminal(db as never, { id: legacy.jobId }, "timeout"), true);
+    const [afterCallback] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(afterCallback!.state, "blocked");
+    assert.equal(afterCallback!.reason, "job_timeout", "收尾理由必须来自回调，而不是旧批次退役");
+    assert.equal(afterCallback!.active_job_id, null, "回调必须清掉执行指针");
+    const [proposal] = await db`SELECT state FROM project_knowledge_proposals WHERE work_id=${String(work.id)}`;
+    assert.equal(proposal!.state, "needs_eval", "失败路径的提案必须被推回 needs_eval");
+  });
+});

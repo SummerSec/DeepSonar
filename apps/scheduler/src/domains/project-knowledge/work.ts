@@ -495,10 +495,13 @@ export function createKnowledgeWorkScheduler(input: KnowledgeWorkSchedulerInput)
       SET state='blocked', reason='legacy_batch_retired', claim_expires_at=NULL, updated_at=now()
       WHERE trigger_key LIKE ${PROJECT_COLLECTION_PREFIX + "%"}
         AND state IN ('pending','running')
-        -- 在途旧批次只有当它的执行已到终态才收尾；仍在跑的执行留给它自己收尾。
-        AND (active_job_id IS NULL OR EXISTS (
-          SELECT 1 FROM jobs j WHERE j.id = project_knowledge_work.active_job_id
-            AND j.status IN ('succeeded','failed','timeout','cancelled','orphan')))
+        -- 在途旧批次：执行仍在跑，或执行虽已终态但还带着 assignment（终态回调会接管它），
+        -- 都不得在这里收尾，否则回调会因 work 已 blocked 提前返回，指针与提案都收拾不干净。
+        AND (active_job_id IS NULL OR (
+          EXISTS (SELECT 1 FROM jobs j WHERE j.id = project_knowledge_work.active_job_id
+            AND j.status IN ('succeeded','failed','timeout','cancelled','orphan'))
+          AND NOT EXISTS (SELECT 1 FROM project_knowledge_job_assignments a
+            WHERE a.job_id = project_knowledge_work.active_job_id)))
       RETURNING id`;
     return retired.length;
   }
