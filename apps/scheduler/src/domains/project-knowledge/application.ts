@@ -131,7 +131,7 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     // 声明适用范围；未声明的对所有版本通用。
     // 适用范围判定只认本 Job 冻结快照里的可信环境（`{software, version}`），
     // 没有可信版本时「是否适用」保持未知，没有任何调用方参数能把它升级成「已验证适用」
-    // （#1308 评审 r4/r6：参数不参与判定，也不做隐式历史过滤，故不再暴露）。
+    // 调用方参数不参与判定，也不做隐式历史过滤：只有冻结快照能决定适用性。
     const context: ApplicabilityContext = snapshotEnvironment(actor.snapshot);
     const applicabilityOf = (entry: CatalogEntry) => evaluateApplicability(entry.keywords, context);
     const appliesTo = (entry: CatalogEntry): boolean => applicabilityOf(entry) !== "inapplicable";
