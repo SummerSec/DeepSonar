@@ -245,3 +245,17 @@ test("inventory paths point to production Scheduler modules", () => {
     assert.ok(productionFiles.has(entry.file), `${entry.file} must be a production Scheduler module`);
   }
 });
+
+test("#1314 dispatch 公平调度两条分支都先写 global_settings 再写 projects", () => {
+  const source = readFileSync(new URL("./dispatch-fairness.ts", import.meta.url), "utf8");
+  const start = source.indexOf("export async function finishFairProjectVisit");
+  assert.ok(start > 0, "finishFairProjectVisit 必须存在");
+  const body = source.slice(start);
+  const settings = body.indexOf("UPDATE global_settings");
+  const projects = body.indexOf("UPDATE projects");
+  assert.ok(settings >= 0 && projects >= 0, "两个写入都必须存在");
+  assert.ok(settings < projects, "全局单行必须先写：外键校验会取 projects 的 KEY SHARE，反序即 40P01");
+  const scanned = body.indexOf("await advanceFairProjectScan(db, project);");
+  const scanUpdate = body.lastIndexOf("UPDATE projects SET");
+  assert.ok(scanned >= 0 && scanUpdate > scanned, "扫描分支也必须先推进 global_settings 再写 projects");
+});
