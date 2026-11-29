@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import {
+  DockerCommandOutputLimitError,
   DockerCommandExitError,
   execDockerWithBudget,
   isExternalSignalTermination,
@@ -736,9 +737,10 @@ test("#1315 本地计时器与外部 SIGTERM 分开归类，且都只暴露固�
   } catch (error) { signalError = error; }
   assert.equal(isExternalSignalTermination(signalError), true, "外部 SIGTERM 必须归为外部信号");
   assert.equal(isDockerCommandTimeout(signalError), false, "外部 SIGTERM 不是本地超时");
-  const signalFailure = new DockerCommandSignalError(["cp", "/tmp/deepsonar-assets-abc/."], 143, signalError);
+  const signalFailure = new DockerCommandSignalError(["cp", "/tmp/deepsonar-assets-abc/."], null, "SIGTERM", signalError);
   assert.equal(signalFailure.code, "DOCKER_COMMAND_SIGNAL");
-  assert.equal(signalFailure.exitCode, 143);
+  assert.equal(signalFailure.signal, "SIGTERM", "必须保留真实信号名");
+  assert.match(signalFailure.message, /SIGTERM/u);
   assert.doesNotMatch(signalFailure.message, /deepsonar-assets/u);
 });
 
@@ -780,4 +782,32 @@ test("#1315 本地计时器、真实信号与普通非零退出分开归类", as
   assert.equal(failure.subcommand, "cp");
   assert.doesNotMatch(failure.message, /deepsonar-assets|\/assets/u);
   assert.equal(failure.cause, undefined, "超时错误不得把驱动原文挂在 cause 上");
+});
+
+test("#1315 SIGTERM 与 SIGKILL 区分，输出超限一律失败", async () => {
+  const node = process.execPath;
+  const terminateWith = async (signal: "SIGTERM" | "SIGKILL") => {
+    try {
+      await execDockerWithBudget(node, ["-e", `setTimeout(() => process.kill(process.pid, '${signal}'), 10)`], 5_000);
+      return null;
+    } catch (error) { return error; }
+  };
+  const term = await terminateWith("SIGTERM");
+  const kill = await terminateWith("SIGKILL");
+  assert.equal(term instanceof DockerCommandSignalError, true);
+  assert.equal(kill instanceof DockerCommandSignalError, true);
+  if (term instanceof DockerCommandSignalError && kill instanceof DockerCommandSignalError) {
+    assert.equal(term.signal, "SIGTERM");
+    assert.equal(kill.signal, "SIGKILL");
+    assert.notEqual(term.message, kill.message, "不同信号不得呈现为同一错误");
+    assert.match(term.message, /SIGTERM/u);
+    assert.match(kill.message, /SIGKILL/u);
+  }
+
+  // 输出超限：绝不返回部分结果（卷列表回收不能把截断列表当完整结果）。
+  await assert.rejects(
+    execDockerWithBudget(node, ["-e", "process.stdout.write('x'.repeat(9 * 1024 * 1024))"], 15_000),
+    (error: unknown) => error instanceof DockerCommandOutputLimitError && error.limitBytes > 0,
+    "超限必须失败而不是静默截尾",
+  );
 });

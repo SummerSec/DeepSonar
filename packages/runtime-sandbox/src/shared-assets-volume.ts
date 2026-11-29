@@ -43,6 +43,20 @@ export class DockerCommandTimeoutError extends Error {
   }
 }
 
+/** 输出超过上限：保留旧 execFile 的「超限即失败」语义，绝不返回部分结果。 */
+export class DockerCommandOutputLimitError extends Error {
+  readonly code = "DOCKER_COMMAND_OUTPUT_LIMIT";
+  readonly subcommand: string;
+  readonly limitBytes: number;
+
+  constructor(command: readonly string[], limitBytes: number) {
+    super(`Docker 命令输出超过上限（${limitBytes} 字节）：docker ${command[0] ?? "?"}`);
+    this.name = "DockerCommandOutputLimitError";
+    this.subcommand = command[0] ?? "?";
+    this.limitBytes = limitBytes;
+  }
+}
+
 /** 普通非零退出：与超时、外部信号区分开，文案只留子命令与退出码。 */
 export class DockerCommandExitError extends Error {
   readonly code = "DOCKER_COMMAND_EXIT";
@@ -67,12 +81,17 @@ export class DockerCommandExitError extends Error {
 export class DockerCommandSignalError extends Error {
   readonly code = "DOCKER_COMMAND_SIGNAL";
   readonly subcommand: string;
-  readonly exitCode: number;
+  /** 真实信号名（如 SIGTERM/SIGKILL）；只有子进程自行退出时才为 null。 */
+  readonly signal: string | null;
+  readonly exitCode: number | null;
 
-  constructor(command: readonly string[], exitCode: number, cause?: unknown) {
-    super(`Docker 命令被外部信号终止（退出码 ${exitCode}）：docker ${command[0] ?? "?"}`);
+  constructor(command: readonly string[], exitCode: number | null, signalName: string | null = null, cause?: unknown) {
+    super(signalName
+      ? `Docker 命令被信号终止（${signalName}）：docker ${command[0] ?? "?"}`
+      : `Docker 命令被信号终止（退出码 ${exitCode ?? "?"}）：docker ${command[0] ?? "?"}`);
     this.name = "DockerCommandSignalError";
     this.subcommand = command[0] ?? "?";
+    this.signal = signalName;
     this.exitCode = exitCode;
     if (cause !== undefined) this.cause = cause;
   }
@@ -115,9 +134,11 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
     let stdout = "";
     let stderr = "";
     let timerFired = false;
+    let overflowed = false;
     const append = (current: string, chunk: Buffer) => {
       const next = current + chunk.toString();
-      return next.length > LIMIT ? next.slice(-LIMIT) : next;
+      if (Buffer.byteLength(next, "utf8") > LIMIT) overflowed = true;
+      return next;
     };
     child.stdout?.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); });
     child.stderr?.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); });
@@ -139,8 +160,10 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
       cleanup();
       // 「计时器确实触发」是运行期事实，不能用回调时刻的墙钟推测。
       if (timerFired) return reject(new DockerCommandTimeoutError(args, timeoutMs));
-      if (signal?.aborted) return reject(new DockerCommandSignalError(args, 143));
-      if (exitSignal) return reject(new DockerCommandSignalError(args, code ?? 143));
+      // 超限一律失败：调用方不能把截断结果当成完整输出（卷列表回收会漏看）。
+      if (overflowed) return reject(new DockerCommandOutputLimitError(args, LIMIT));
+      if (signal?.aborted) return reject(new DockerCommandSignalError(args, code, exitSignal ?? null));
+      if (exitSignal) return reject(new DockerCommandSignalError(args, code, exitSignal));
       if (code !== 0) return reject(new DockerCommandExitError(args, code ?? 1, stderr));
       resolve(stdout.trim());
     });
