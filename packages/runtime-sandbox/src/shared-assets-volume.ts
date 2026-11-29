@@ -48,12 +48,18 @@ export class DockerCommandExitError extends Error {
   readonly code = "DOCKER_COMMAND_EXIT";
   readonly subcommand: string;
   readonly exitCode: number;
+  /**
+   * daemon 原文，仅供**内部**判定「资源不存在」之类语义（与旧 execFile 错误的 stderr 同形）。
+   * 用户可见文案只取 message；不挂 cause，避免 Dispatcher 展开时把路径带进 jobs.error。
+   */
+  readonly stderr: string;
 
-  constructor(command: readonly string[], exitCode: number, _stderr?: string) {
+  constructor(command: readonly string[], exitCode: number, stderrText?: string) {
     super(`Docker 命令失败（退出码 ${exitCode}）：docker ${command[0] ?? "?"}`);
     this.name = "DockerCommandExitError";
     this.subcommand = command[0] ?? "?";
     this.exitCode = exitCode;
+    this.stderr = stderrText ?? "";
   }
 }
 
