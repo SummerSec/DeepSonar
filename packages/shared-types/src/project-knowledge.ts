@@ -88,7 +88,6 @@ export const SearchProjectKnowledgePayload = z.object({
    * 声明适用范围；声明了适用版本的条目只在版本匹配时返回，未声明的条目对所有版本通用。
    * 省略时不按版本过滤（旧调用方保持原行为）。
    */
-  software_version: text(80).optional(),
   cursor: text(1000).optional(), limit: z.number().int().min(1).max(KNOWLEDGE_LIMITS.page).default(10),
 }).strict();
 export const ReadProjectKnowledgePayload = z.object({ item_ref: uuid, version: z.number().int().positive(), expected_hash: hash }).strict();

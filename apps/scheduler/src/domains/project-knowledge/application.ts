@@ -127,13 +127,11 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     for (const entry of catalog.entries) if (await visibleEntry(db, actor, entry)) visible.push(entry);
     const query = String(input.query ?? "").toLocaleLowerCase();
     const keywords = (input.keywords ?? []) as string[];
-    // #1219：按适用软件版本过滤。条目用 `sw:<version>` 关键字声明适用范围；声明了的
-    // 只在版本匹配时返回，未声明的对所有版本通用。省略 software_version 时不筛版本。
-    // 可信上下文优先取自本 Job 冻结快照里的目标环境；Agent 传的 software_version
-    // 只能覆盖版本，不能凭空造出软件标识（避免自己声明「适用」）。
-    // 适用范围判定只认冻结快照里的可信上下文。调用方参数不能补全它：快照只有
-    // 软件、没有版本时，「条目是否适用」仍然是未知，参数只能作为查询筛选提示，
-    // 不得升级为「已验证适用」（#1308 评审 r4）。
+    // #1219：按适用软件版本过滤。条目用 `sw:<software>:<version>`（或历史 `sw:<version>`）
+    // 声明适用范围；未声明的对所有版本通用。
+    // 适用范围判定只认本 Job 冻结快照里的可信环境（`{software, version}`），
+    // 没有可信版本时「是否适用」保持未知，没有任何调用方参数能把它升级成「已验证适用」
+    // （#1308 评审 r4/r6：参数不参与判定，也不做隐式历史过滤，故不再暴露）。
     const context: ApplicabilityContext = snapshotEnvironment(actor.snapshot);
     const applicabilityOf = (entry: CatalogEntry) => evaluateApplicability(entry.keywords, context);
     const appliesTo = (entry: CatalogEntry): boolean => applicabilityOf(entry) !== "inapplicable";
