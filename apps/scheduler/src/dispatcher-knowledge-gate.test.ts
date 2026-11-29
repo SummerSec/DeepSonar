@@ -51,6 +51,29 @@ test("knowledge claim stops after pending read without opening a transaction",as
   assert.equal(begin,0,"停止后不得开启事务或更新");
 });
 
+test("knowledge claim stops after locking a candidate without updating it",async()=>{
+  const {createKnowledgeWorkScheduler}=await import("./domains/project-knowledge/work.js");
+  let stopped=false,updates=0;
+  const tx=async(parts:TemplateStringsArray)=>{
+    const query=parts.join("?").replace(/\s+/gu," ").trim();
+    if(/^\s*COALESCE\(\(/u.test(parts[0] ?? "")) return [];
+    if(query.startsWith("SELECT id,project_id FROM project_knowledge_work")) { stopped=true; return [{id:"pending",project_id:"project"}]; }
+    if(query.startsWith("UPDATE project_knowledge_work")) { updates++; return []; }
+    throw new Error(`unexpected transaction query: ${query}`);
+  };
+  const db=Object.assign(async(parts:TemplateStringsArray)=>{
+    const query=parts.join("?").replace(/\s+/gu," ").trim();
+    if(/^\s*COALESCE\(\(/u.test(parts[0] ?? "")) return [];
+    if(query.startsWith("UPDATE project_knowledge_work SET state='blocked'")) return [];
+    if(query.startsWith("SELECT id FROM project_knowledge_work")) return [{id:"pending"}];
+    throw new Error(`unexpected query: ${query}`);
+  },{begin:async(fn:(value:typeof tx)=>Promise<void>)=>fn(tx)});
+  const scheduler=createKnowledgeWorkScheduler({db:db as never,governanceHash:"a".repeat(64),
+    createJobInTransaction:async()=>{throw Error("must not create");},ensureCanvasForTaskInTransaction:async()=>{throw Error("must not create");}});
+  assert.equal(await scheduler.tick(()=>stopped),0);
+  assert.equal(updates,0,"锁行后才被要求停止时不得再 UPDATE");
+});
+
 test("#1287 领取与启动先于知识推进，知识失败不影响已领取任务", async () => {
   const order: string[] = [];
   const claimed = [{ id: "job-1" }, { id: "job-2" }];
