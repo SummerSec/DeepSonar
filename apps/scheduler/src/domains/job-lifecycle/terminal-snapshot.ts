@@ -14,4 +14,3 @@ export async function archiveTerminalSnapshot(db: JobLifecycleDatabase, jobId: s
       size_bytes = EXCLUDED.size_bytes, created_at = now()
       WHERE job_snapshots.sha256 <> EXCLUDED.sha256`;
 }
-
