@@ -35,7 +35,8 @@ test("#1260 非空 schema 80 库升级到最新基线后保留 Job 快照，并�
   const targetUrl = new URL(databaseUrl);
   targetUrl.pathname = `/${databaseName}`;
   await admin.unsafe(`CREATE DATABASE "${databaseName}"`);
-  const legacy = (await import("postgres")).default(targetUrl.toString(), { max: 4 });
+  // max: 1：重建会占用一条保留连接，postgres.js 不允许此时再从池里取第二条（UNSAFE_TRANSACTION）。
+  const legacy = (await import("postgres")).default(targetUrl.toString(), { max: 1 });
   try {
     await legacy.unsafe(schemaSql);
     const [baseline] = await legacy<{ version: number }[]>`SELECT version FROM schema_meta WHERE id = 'global'`;
