@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
+
+if (!testDatabaseUrl) {
+  test("terminal snapshot archive integration (set TEST_DATABASE_URL to run)", {
+    skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
+  }, () => {});
+} else {
+  test("#1260 terminal transitions archive the frozen snapshot and never split it from the status", async () => {
+    const adminUrl = new URL(testDatabaseUrl);
+    const admin = (await import("postgres")).default(adminUrl.toString(), { max: 1 });
+    const databaseName = `deepsonar_snapshot_${process.pid}_${Date.now()}_${randomUUID().slice(0, 8)}`;
+    const targetUrl = new URL(testDatabaseUrl);
+    targetUrl.pathname = `/${databaseName}`;
+    await admin.unsafe(`CREATE DATABASE "${databaseName}"`);
+    process.env.DATABASE_URL = targetUrl.toString();
+    process.env.AGENT_MODE = "fake";
+
+    const [{ migrate, sql }, { createSqlJobLifecycleApplication }, { hashJobSnapshot }] = await Promise.all([
+      import("./db.js"),
+      import("./domains/job-lifecycle/index.js"),
+      import("./domains/platform-api/tokens.js"),
+    ]);
+    try {
+      await migrate();
+      const projectId = randomUUID();
+      const canvasId = randomUUID();
+      const jobId = randomUUID();
+      await sql`INSERT INTO projects (id, name) VALUES (${projectId}, ${"snapshot-archive"})`;
+      await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, ${"快照归档"}, ${sql.json({})})`;
+      const seed = async (snapshot: Record<string, unknown>) => {
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
+          VALUES (${jobId}, ${projectId}, ${canvasId}, ${"explore"}, ${"running"}, ${sql.json({})}, ${sql.json(snapshot as never)})`;
+      };
+      const archived = async () => {
+        const [row] = await sql<{ sha256: string; snapshot: unknown }[]>`SELECT sha256, snapshot FROM job_snapshots WHERE job_id = ${jobId}`;
+        return row ?? null;
+      };
+      const app = createSqlJobLifecycleApplication();
+
+      // A：首个终态把当时冻结的快照归档。
+      const first = { model: "gpt-a", credential_id: randomUUID() };
+      await seed(first);
+      const a = await app.transitionJob(jobId, "failed");
+      assert.equal(String(a?.status), "failed", "首个终态应落库");
+      assert.equal((await archived())?.sha256, hashJobSnapshot(first), "归档哈希必须等于冻结快照");
+
+      // B：换配置后再次终态，归档刷新为最新快照，不保留旧 A。
+      await sql`UPDATE jobs SET status = 'running' WHERE id = ${jobId}`;
+      const second = { model: "gpt-b", credential_id: randomUUID() };
+      await sql`UPDATE jobs SET agent_snapshot_json = ${sql.json(second as never)} WHERE id = ${jobId}`;
+      const b = await app.transitionJob(jobId, "succeeded");
+      assert.equal(String(b?.status), "succeeded");
+      assert.equal((await archived())?.sha256, hashJobSnapshot(second), "换配置后归档必须更新为最新快照");
+      assert.deepEqual((await archived())?.snapshot, second, "归档内容必须是最新快照，而不是旧 A");
+
+      // C：归档写入失败时状态不得先落库（同事务回滚）。
+      await sql`UPDATE jobs SET status = 'running' WHERE id = ${jobId}`;
+      await sql`CREATE OR REPLACE FUNCTION fixture_fail_snapshot() RETURNS trigger AS $$
+        BEGIN RAISE EXCEPTION 'fixture: archive write blocked'; END $$ LANGUAGE plpgsql`;
+      await sql`CREATE TRIGGER fixture_fail_snapshot BEFORE INSERT OR UPDATE ON job_snapshots
+        FOR EACH ROW EXECUTE FUNCTION fixture_fail_snapshot()`;
+      try {
+        await assert.rejects(
+          sql.begin(async (tx) => {
+            const txApp = createSqlJobLifecycleApplication(tx as unknown as typeof sql);
+            await txApp.transitionJob(jobId, "failed");
+          }),
+          /archive write blocked/u,
+          "归档写入失败必须向上抛出",
+        );
+      } finally {
+        await sql`DROP TRIGGER fixture_fail_snapshot ON job_snapshots`;
+        await sql`DROP FUNCTION fixture_fail_snapshot()`;
+      }
+      const [after] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${jobId}`;
+      assert.equal(after?.status, "running", "归档失败时状态必须一起回滚，不能出现已终态却无归档");
+      assert.equal((await archived())?.sha256, hashJobSnapshot(second), "回滚不得破坏既有归档");
+    } finally {
+      await sql.end();
+      await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      await admin.end();
+    }
+  });
+}
