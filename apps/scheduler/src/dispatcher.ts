@@ -1,4 +1,5 @@
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
+import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { humanExecutionStartedAt } from "./domains/job-control/human-continuation-clock.js";
 import { preflightHumanContinuation, assertContinuationExecutionOwner, hasHumanOrRepairBoundary, lockCurrentProvisioningAttempt } from "./domains/job-control/human-continuation-dispatch.js";
@@ -1336,6 +1337,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       ? `${rawMessage} (code=event_rate_limited bucket=${String(details.metadata?.bucket ?? "unknown")} retry_after_sec=${String(details.metadata?.retry_after_sec ?? "unknown")} limit=${String(details.metadata?.limit ?? "unknown")})`
       : rawMessage;
     let msg = formatted.trim() || classified.message.trim() || DISPATCHER_EXCEPTION_FALLBACK;
+    // #1314：数据库冲突的原文含 PID/事务号，终态错误只保留稳定类别（不承诺无外部效果、不承诺可重试）。
+    msg = sanitizeTerminalMessage(msg, e);
     // #1032 P1-3：终态失败以平台稳定错误码开头，不再以 CLI 进程退出文案收尾。
     if (classified.reason === CREDENTIAL_IN_BUSINESS_DATA_REASON) msg = classified.message;
     if (classified.reason === EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON) msg = classified.message;

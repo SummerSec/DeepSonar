@@ -82,6 +82,48 @@ export async function withDatabaseConflictRetry<T>(
 
 const SQLSTATE_LABEL_CODES = new Set(["40P01", "40001", "55P03"]);
 
+/**
+ * #1314：把数据库冲突的原始报错（含 PID/事务号）收敛成平台稳定摘要。
+ * 现场 `jobs.error` 曾原样写入 `deadlock detected (40P01; Process ... waits for ShareLock ...)`，
+ * 既有内部标识也有实现细节，运维无法据此判断「有没有留下外部效果」。
+ */
+const DB_CONFLICT_SUMMARIES: ReadonlyMap<string, string> = new Map([
+  ["40P01", "数据库冲突：死锁（40P01），受影响的数据库操作未提交"],
+  ["40001", "数据库冲突：序列化失败（40001），受影响的数据库操作未提交"],
+  ["55P03", "数据库冲突：锁不可用（55P03），受影响的数据库操作未提交"],
+]);
+
+/**
+ * 只按可信 SQLSTATE 定位类别（显式 Map，避免继承属性被当成摘要）。
+ * SQLSTATE 仅证明受影响的数据库操作没完成，不证明整个 Job 没有外部效果，也不构成重试许可。
+ */
+export function databaseConflictSummary(error: unknown): string | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string") {
+      const summary = DB_CONFLICT_SUMMARIES.get(code);
+      if (summary) return summary;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+/** 内部标识（PID、事务号）——只脱敏，不据此改写错误类别。 */
+const DRIVER_IDENTIFIER_RE = /\b(Process|transaction|PID)\s+\d+\b/giu;
+
+/**
+ * 终态用户可见文案的唯一出口。
+ * - 有可信 SQLSTATE：给出稳定类别；
+ * - 没有可信类别：只把内部标识脱敏，**不**臆测成 40P01。
+ */
+export function sanitizeTerminalMessage(message: string, error: unknown): string {
+  const summary = databaseConflictSummary(error);
+  if (summary) return summary;
+  return message.replace(DRIVER_IDENTIFIER_RE, (_match, word: string) => `${word} N`);
+}
+
 function sqlstateLabel(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "string" && SQLSTATE_LABEL_CODES.has(code) ? code : "unknown";

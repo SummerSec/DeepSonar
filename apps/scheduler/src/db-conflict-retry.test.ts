@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import {
   DB_CONFLICT_MAX_ATTEMPTS,
   DatabaseConflictExhaustedError,
+  databaseConflictSummary,
+  sanitizeTerminalMessage,
   isRetryableDatabaseConflict,
   withDatabaseConflictRetry,
   withOperationConflictRetry,
@@ -140,4 +142,39 @@ test("#945 the Job-facing transaction entrances stay wrapped", () => {
   // External IO is still forbidden inside these SQL retry callbacks.
   assert.doesNotMatch(core, /await sql\.begin\(\(tx\) => createJobInTransaction/u);
   assert.doesNotMatch(core, /return sql\.begin\(\(tx\) => ensureCanvasForTaskInTransaction/u);
+});
+
+test("#1314 冲突摘要只认可信 SQLSTATE，没有类别时只脱敏不臆测", () => {
+  const raw = "deadlock detected (40P01; Process 123 waits for ShareLock on transaction 456; blocked by process 789)";
+  const direct = Object.assign(new Error(raw), { code: "40P01" });
+  const wrapped = new Error("DatabaseConflictExhaustedError", { cause: Object.assign(new Error(raw), { code: "40P01" }) });
+
+  for (const [label, error] of [["直接错误", direct], ["包装错误", wrapped]] as const) {
+    const message = sanitizeTerminalMessage(error.message, error);
+    assert.match(message, /数据库冲突：死锁（40P01）/u, `${label} 必须归到稳定类别`);
+    assert.doesNotMatch(message, /Process|transaction \d+|blocked by|PID/u, `${label} 不得保留内部标识`);
+    assert.doesNotMatch(message, /未留下外部效果|可重试/u, `${label} 不得承诺无外部效果或可重试`);
+  }
+
+  // 明确非冲突 SQLSTATE + 含等待细节：保留原类别，只脱敏，不改报死锁。
+  const nonConflict = Object.assign(new Error("duplicate key value violates unique constraint; Process 42 waits for ShareLock on transaction 99"), { code: "23505" });
+  const nonConflictMessage = sanitizeTerminalMessage(nonConflict.message, nonConflict);
+  assert.match(nonConflictMessage, /duplicate key value/u, "非冲突错误必须保留原文类别");
+  assert.doesNotMatch(nonConflictMessage, /40P01|数据库冲突/u, "不得把非冲突 SQLSTATE 改报成死锁");
+  assert.doesNotMatch(nonConflictMessage, /Process \d+|transaction \d+/u, "内部标识仍要脱敏");
+
+  // 没有可信 code、只有等待细节：脱敏但不臆测类别。
+  const noCode = new Error("waits for ShareLock on transaction 777; blocked by process 888");
+  const noCodeMessage = sanitizeTerminalMessage(noCode.message, noCode);
+  assert.doesNotMatch(noCodeMessage, /transaction \d+|process \d+/u);
+  assert.doesNotMatch(noCodeMessage, /40P01|数据库冲突/u, "没有可信类别时不得捏造 40P01");
+
+  // 无关错误原样返回。
+  const other = new Error("plain failure");
+  assert.equal(sanitizeTerminalMessage(other.message, other), other.message);
+
+  // 摘要映射必须是显式白名单。
+  assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code: "toString" })), null, "不得取继承属性当摘要");
+  assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code: "40001" }))?.includes("40001"), true);
+  assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code: "55P03" }))?.includes("55P03"), true);
 });
