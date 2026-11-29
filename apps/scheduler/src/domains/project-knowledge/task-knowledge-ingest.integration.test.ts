@@ -280,8 +280,9 @@ test("#1219 修订换适用范围后条目关键词随活动版本更新，新�
       assert.deepEqual(item!.keywords_json, ["sw:openharmony:15.0"]);
       const catalogV1 = await freezeProjectKnowledgeCatalog(db as never, writer.projectId);
       const frozenV1 = await seedKnowledgeJob(db, writer.projectId, ["search_project_knowledge", "read_project_knowledge", operation]);
+      // 旧目录对照要带真实的 15.0 环境，否则只能证明「无版本上下文时仍看到 v1」。
       await sql`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge", operation],
-        project_knowledge_catalog: catalogV1 } as never)} WHERE id=${frozenV1.jobId}`;
+        project_knowledge_catalog: catalogV1, environment: { software: "openharmony", version: "15.0" } } as never)} WHERE id=${frozenV1.jobId}`;
 
       const reader = await seedKnowledgeJob(db, writer.projectId, ["search_project_knowledge", "read_project_knowledge", operation]);
       await sql`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge", operation],
