@@ -51,14 +51,12 @@ export async function finishFairProjectVisit(
       WHERE id = ${project.id}::uuid`;
     return;
   }
-  // 锁序必须与 claimed 分支一致：先 global_settings，再 projects（外键校验会取 projects 的 KEY SHARE）。
-  // 反序会与「持有 projects 锁再改 global_settings」的写入互相等待，产生 40P01。
-  await advanceFairProjectScan(db, project);
   await db`UPDATE projects SET
     dispatch_scan_priority = ${pageFull ? last!.priority : null},
     dispatch_scan_created_at = ${db.typed(pageFull ? last!.created_at_key : null, 25)}::timestamptz,
     dispatch_scan_job_id = ${pageFull ? last!.id : null}::uuid
     WHERE id = ${project.id}::uuid`;
+  await advanceFairProjectScan(db, project);
 }
 
 export async function advanceFairProjectScan(db: typeof sql, project: FairProject): Promise<void> {
