@@ -284,6 +284,8 @@ test("#1219 修订换适用范围后条目关键词随活动版本更新，新�
         project_knowledge_catalog: catalogV1 } as never)} WHERE id=${frozenV1.jobId}`;
 
       const reader = await seedKnowledgeJob(db, writer.projectId, ["search_project_knowledge", "read_project_knowledge", operation]);
+      await sql`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge", operation],
+        project_knowledge_catalog: catalogV1 } as never)} WHERE id=${reader.jobId}`;
       const firstRead = await app.invoke({ jobId: reader.jobId, projectId: writer.projectId, canvasId: reader.canvasId,
         operationId: "read_project_knowledge", input: { item_ref: String(item!.id), version: 1, expected_hash: String(catalogV1.entries[0]!.hash) },
         eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
