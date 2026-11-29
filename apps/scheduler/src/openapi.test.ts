@@ -224,7 +224,8 @@ test("#1264 人工处置请求体把 evidence_refs 写成正式 schema", () => {
 
 test("#1219 create task OpenAPI declares the optional environment object", () => {
   const document = buildOpenApiDocument();
-  const body = document.paths["/projects/{id}/tasks"]?.post?.requestBody;
+  const paths = document.paths as Record<string, Record<string, any>>;
+  const body = paths["/projects/{id}/tasks"]?.post?.requestBody;
   const schema = body?.content?.["application/json"]?.schema ?? {};
   const environment = schema.properties?.environment;
   assert.ok(environment, "生成的客户端必须能拿到 environment 字段");
