@@ -9,6 +9,8 @@ import {
   DockerCommandTimeoutError,
   DockerSharedAssetsVolumeManager,
   SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS,
+  DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS,
+  sharedAssetsCopyTimeoutMs,
   SHARED_ASSETS_GENERATION_LABEL,
   isDockerCommandTimeout,
 } from "./shared-assets-volume.js";
@@ -153,7 +155,7 @@ function prepareInput(sourcePath: string, value = generation) {
 }
 
 function manager(state: Daemon, wait: (delay: number) => Promise<void> = async () => {}) {
-  return new DockerSharedAssetsVolumeManager(helperImage, state.execute, wait);
+  return new DockerSharedAssetsVolumeManager(helperImage, state.execute, wait, state.execute);
 }
 
 test("构造器只接受带小写 sha256 digest 的不可变 OCI helper 镜像", () => {
@@ -688,3 +690,21 @@ for (const command of ["ls", "inspect"] as const) {
     await assert.rejects(manager(state).listManaged(), (value: unknown) => value === error);
   });
 }
+
+test("#1315 资产拷贝用独立超时，并路由到拷贝命令", async () => {
+  assert.equal(sharedAssetsCopyTimeoutMs({} as NodeJS.ProcessEnv), DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS);
+  assert.equal(sharedAssetsCopyTimeoutMs({ DEEPSONAR_ASSET_COPY_TIMEOUT_MS: "120000" } as NodeJS.ProcessEnv), 120_000);
+  for (const bad of ["0", "999", "abc", "3600001"]) {
+    assert.equal(sharedAssetsCopyTimeoutMs({ DEEPSONAR_ASSET_COPY_TIMEOUT_MS: bad } as NodeJS.ProcessEnv), DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS, `非法值 ${bad} 必须回落到默认`);
+  }
+  await withSource(async (sourcePath) => {
+    const state = daemon();
+    const copied: string[][] = [];
+    const manager = new DockerSharedAssetsVolumeManager(helperImage, state.execute, async () => {},
+      async (...args: string[]) => { copied.push(args); return state.execute(...args); });
+    await manager.prepare(prepareInput(sourcePath));
+    assert.equal(copied.length, 1, "docker cp 必须走拷贝命令");
+    assert.equal(copied[0]![0], "cp");
+    assert.equal(copied[0]![2], `${helperId}:/assets`, "拷贝目标必须是 inspect 到的 daemon 身份");
+  });
+});

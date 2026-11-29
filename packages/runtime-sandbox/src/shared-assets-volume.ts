@@ -12,6 +12,13 @@ const MANAGED_VOLUME_NAME_RE = /^deepsonar-assets-g([0-9a-f]{32})$/;
 const VOLUME_REMOVE_MAX_ATTEMPTS = 3;
 const VOLUME_REMOVE_RETRY_BASE_DELAY_MS = 100;
 export const SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS = 60_000;
+/** 批量拷贝超时：一次 `docker cp` 的字节数不定，控制类命令的 60 秒窗口不适用。 */
+export const DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS = 300_000;
+export function sharedAssetsCopyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.DEEPSONAR_ASSET_COPY_TIMEOUT_MS;
+  const value = raw === undefined || raw === "" ? Number.NaN : Number(raw);
+  return Number.isSafeInteger(value) && value >= 1_000 && value <= 3_600_000 ? value : DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS;
+}
 export const SHARED_ASSETS_GENERATION_LABEL = "deepsonar.shared_assets.generation";
 const OCI_NAME_COMPONENT_RE = "[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?";
 const IMMUTABLE_OCI_REF_RE = new RegExp(
@@ -57,6 +64,18 @@ async function docker(...args: string[]): Promise<string> {
     if (isDockerCommandTimeout(error)) {
       throw new DockerCommandTimeoutError(args, SHARED_ASSETS_DOCKER_COMMAND_TIMEOUT_MS, error);
     }
+    throw error;
+  }
+}
+
+/** 资产拷贝专用命令：同样的 docker CLI，但用批量拷贝的超时窗口。 */
+async function dockerCopy(...args: string[]): Promise<string> {
+  const timeoutMs = sharedAssetsCopyTimeoutMs();
+  try {
+    const { stdout } = await execFileP("docker", args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 });
+    return stdout.trim();
+  } catch (error) {
+    if (isDockerCommandTimeout(error)) throw new DockerCommandTimeoutError(args, timeoutMs, error);
     throw error;
   }
 }
@@ -189,6 +208,8 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     private readonly helperImage: string,
     private readonly executeDocker: DockerCommand = docker,
     private readonly wait: Sleep = sleep,
+    // 批量拷贝单独超时：沿用控制类的 60 秒窗口会把大资产拷成一次 SIGTERM，错误只剩退出码 143。
+    private readonly executeCopy: DockerCommand = dockerCopy,
   ) {
     if (!IMMUTABLE_OCI_REF_RE.test(helperImage)) {
       throw new Error("共享资产 helper 镜像必须是带小写 sha256 digest 的不可变 OCI 引用");
@@ -242,7 +263,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       // Reject an implicit, unlabeled replacement before copying any bytes.
       await this.requireVolume(name, canonicalJobId, generation);
       await permit?.();
-      await this.executeDocker("cp", `${staging}${path.sep}.`, `${writer.id}:/assets`);
+      await this.executeCopy("cp", `${staging}${path.sep}.`, `${writer.id}:/assets`);
       await this.requireVolume(name, canonicalJobId, generation);
     } catch (error) {
       primaryFailed = true;
