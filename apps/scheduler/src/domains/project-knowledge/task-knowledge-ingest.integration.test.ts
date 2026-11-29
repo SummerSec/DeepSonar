@@ -257,3 +257,78 @@ test("published versions resolve source authorization from the original governan
     assert.equal((wrongHash.items as unknown[]).length, 0, "哈希不一致不能当成同一来源");
   });
 });
+
+test("#1219 修订换适用范围后条目关键词随活动版本更新，新任务按新版本判定", async () => {
+  await withKnowledgeDatabase(async db => {
+    const blobs = new Map<string, Buffer>();
+    const store: BlobStore = {
+      kind: "fs", put: async (key, value) => { blobs.set(key, value); },
+      get: async key => { const value = blobs.get(key); if (!value) throw new Error("missing"); return value; },
+      exists: async key => blobs.has(key), materializeLocal: async () => { throw new Error("unused"); },
+    };
+    setSharedAssetBlobStoreForTests(store);
+    const app = createProjectKnowledgeApplication({ db: db as never, governanceHash: H });
+    try {
+      const writer = await seedKnowledgeJob(db, undefined, [operation]);
+      const sql = db as unknown as (strings: TemplateStringsArray, ...values: unknown[]) => Promise<Record<string, unknown>[]>;
+      const fact = await seedFact(db as never, writer, 1);
+      // v1 声明 15.0；先冻结一个 15.0 目录，模拟修订前创建的任务。
+      const created = await submit(db as never, writer, { title: "巡检要先升 SDK", content: "15.0 的做法",
+        factRef: fact, scope: "sw:openharmony:15.0" });
+      assert.equal(created.accepted, true);
+      const [item] = await sql`SELECT id, active_version_id, keywords_json FROM project_knowledge_items WHERE project_id=${writer.projectId}`;
+      assert.deepEqual(item!.keywords_json, ["sw:openharmony:15.0"]);
+      const catalogV1 = await freezeProjectKnowledgeCatalog(db as never, writer.projectId);
+      const frozenV1 = await seedKnowledgeJob(db, writer.projectId, ["search_project_knowledge", "read_project_knowledge", operation]);
+      await sql`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge", operation],
+        project_knowledge_catalog: catalogV1 } as never)} WHERE id=${frozenV1.jobId}`;
+
+      const reader = await seedKnowledgeJob(db, writer.projectId, ["search_project_knowledge", "read_project_knowledge", operation]);
+      const firstRead = await app.invoke({ jobId: reader.jobId, projectId: writer.projectId, canvasId: reader.canvasId,
+        operationId: "read_project_knowledge", input: { item_ref: String(item!.id), version: 1, expected_hash: String(catalogV1.entries[0]!.hash) },
+        eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+      const readerFact = await seedFact(db as never, reader, 2);
+      const revised = await submit(db as never, reader, { title: "巡检要先升 SDK", content: "16.0 的做法",
+        factRef: readerFact, scope: "sw:openharmony:16.0", target: { usage_ref: String(firstRead.usage_ref) } });
+      assert.equal(revised.accepted, true);
+
+      // 关键断言：条目关键词必须跟着活动版本换，否则新正文会配旧适用范围。
+      const [afterRevise] = await sql`SELECT keywords_json, active_version_id FROM project_knowledge_items WHERE id=${item!.id}`;
+      assert.deepEqual(afterRevise!.keywords_json, ["sw:openharmony:16.0"], "条目关键词必须随活动版本更新");
+      const [v2] = await sql`SELECT id, version, content_sha256 FROM project_knowledge_versions
+        WHERE item_id=${item!.id} ORDER BY version DESC LIMIT 1`;
+      assert.equal(Number(v2!.version), 2);
+
+      // 修订后冻结的目录：15.0 任务不应命中，16.0 任务命中 v2 并能读正文。
+      const catalogV2 = await freezeProjectKnowledgeCatalog(db as never, writer.projectId);
+      const job15 = await seedKnowledgeJob(db, writer.projectId, ["search_project_knowledge", "read_project_knowledge", operation]);
+      await sql`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge", operation],
+        project_knowledge_catalog: catalogV2, environment: { software: "openharmony", version: "15.0" } } as never)} WHERE id=${job15.jobId}`;
+      const found15 = await app.invoke({ jobId: job15.jobId, projectId: writer.projectId, canvasId: job15.canvasId,
+        operationId: "search_project_knowledge", input: {}, eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+      assert.deepEqual(found15.items, [], "15.0 任务不得命中声明 16.0 的新版本");
+
+      const job16 = await seedKnowledgeJob(db, writer.projectId, ["search_project_knowledge", "read_project_knowledge", operation]);
+      await sql`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge", operation],
+        project_knowledge_catalog: catalogV2, environment: { software: "openharmony", version: "16.0" } } as never)} WHERE id=${job16.jobId}`;
+      const found16 = await app.invoke({ jobId: job16.jobId, projectId: writer.projectId, canvasId: job16.canvasId,
+        operationId: "search_project_knowledge", input: {}, eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+      const hits = found16.items as Array<{ item_ref: string; hash: string }>;
+      assert.equal(hits.length, 1, JSON.stringify(found16));
+      assert.equal(hits[0]!.hash, String(v2!.content_sha256), "16.0 任务必须拿到 v2 的哈希");
+      const readV2 = await app.invoke({ jobId: job16.jobId, projectId: writer.projectId, canvasId: job16.canvasId,
+        operationId: "read_project_knowledge", input: { item_ref: String(item!.id), version: 2, expected_hash: String(v2!.content_sha256) },
+        eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+      assert.equal(readV2.content, "16.0 的做法");
+
+      // 修订前已冻结的任务仍只看自己那份目录（v1），不被回写。
+      const staleFound = await app.invoke({ jobId: frozenV1.jobId, projectId: writer.projectId, canvasId: frozenV1.canvasId,
+        operationId: "search_project_knowledge", input: {}, eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+      const staleHits = staleFound.items as Array<{ hash: string }>;
+      assert.equal(staleHits.length, 1);
+      assert.equal(staleHits[0]!.hash, String(catalogV1.entries[0]!.hash), "已冻结目录不得回写");
+    } finally {
+      setSharedAssetBlobStoreForTests(null);
+    }
+  });
+});

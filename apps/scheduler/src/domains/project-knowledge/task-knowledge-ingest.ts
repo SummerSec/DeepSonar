@@ -75,8 +75,11 @@ export async function ingestTaskKnowledgeSuggestions(
       (project_id,item_id,version,content_sha256,creator_job_id,creator_attempt_id,sources_json,governance_hash)
       VALUES(${owner.projectId},${itemId},${version},${blob.hash},${owner.jobId},${owner.attemptId},
         ${tx.json(sources)},${governanceHash}) RETURNING id`;
+    // 适用声明随活动版本一起换：目录从条目拿 keywords_json，不同步会把新正文配旧适用版本。
+    // 已冻结的目录是历史快照，不回写。
     await tx`UPDATE project_knowledge_items SET active_version_id=${String(created?.id)},status='active',
-      title=${item.title.slice(0, 200)},generation=generation+1,updated_at=now()
+      title=${item.title.slice(0, 200)},keywords_json=${tx.json([item.scope.slice(0, 80)])},
+      generation=generation+1,updated_at=now()
       WHERE project_id=${owner.projectId} AND id=${itemId}`;
     outcomes.push({ item_ref: itemId, version_ref: String(created?.id), version,
       logical_key: itemKey, outcome: mode });
