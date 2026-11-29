@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import {
+  isMissingResourceError,
   DockerCommandOutputLimitError,
   DockerCommandExitError,
   execDockerWithBudget,
@@ -820,4 +821,30 @@ test("#1315 SIGTERM 与 SIGKILL 区分，输出超限一律失败", async () => 
     "持续输出必须在上限处收口",
   );
   assert.ok(Date.now() - startedAt < 20_000, "收口必须早于命令预算，不能等子进程自行结束");
+});
+
+test("#1315 成功时只返回 stdout，不拼 stderr", async () => {
+  const out = await execDockerWithBudget(process.execPath, ["-e", "process.stderr.write('WARNING: deprecated flag\\n'); process.stdout.write(JSON.stringify([{Name:'vol-a'}]))"], 5_000);
+  assert.deepEqual(JSON.parse(out), [{ Name: "vol-a" }]);
+  assert.doesNotMatch(out, /WARNING/u);
+});
+
+test("#1315 失败时只用真实 stderr 判定资源不存在", async () => {
+  let err: unknown;
+  try {
+    await execDockerWithBudget(process.execPath, ["-e", "process.stdout.write('no such volume: vol-a\\n'); process.exit(1)"], 5_000);
+  } catch (error) { err = error; }
+  assert.equal(err instanceof DockerCommandExitError, true, "非零退出必须抛 DockerCommandExitError");
+  if (err instanceof DockerCommandExitError) {
+    assert.equal(isMissingResourceError(err, "volume", "vol-a"), false, "stdout 不参与资源不存在判定");
+  }
+
+  let err2: unknown;
+  try {
+    await execDockerWithBudget(process.execPath, ["-e", "process.stdout.write('noise'); process.stderr.write('Error response from daemon: get vol-a: no such volume\\n'); process.exit(1)"], 5_000);
+  } catch (error) { err2 = error; }
+  assert.equal(err2 instanceof DockerCommandExitError, true);
+  if (err2 instanceof DockerCommandExitError) {
+    assert.equal(isMissingResourceError(err2, "volume", "vol-a"), true, "真实 stderr 的精确诊断仍然有效");
+  }
 });

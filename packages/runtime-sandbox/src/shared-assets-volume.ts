@@ -132,7 +132,8 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
   return await new Promise<string>((resolve, reject) => {
     const child = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
     // 用原始 Buffer 的字节数执行真实上限：超限立刻停止积累，绝不把 8MiB 上限变成无上限内存。
-    const chunks: Buffer[] = [];
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
     let buffered = 0;
     let overflowed = false;
     let timerFired = false;
@@ -141,22 +142,23 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
       if (killTimer) return;
       killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* 已退出 */ } }, ESCALATE_AFTER_MS);
     };
-    const collect = (chunk: Buffer) => {
+    // stdout 与 stderr 分开保留，但共用同一个字节总预算。
+    const collect = (sink: Buffer[], chunk: Buffer) => {
       if (overflowed) return;
       buffered += chunk.length;
       if (buffered > LIMIT) {
         overflowed = true;
-        chunks.length = 0;
+        outChunks.length = 0;
+        errChunks.length = 0;
         buffered = 0;
         try { child.kill("SIGTERM"); } catch { /* 已退出 */ }
         escalate();
         return;
       }
-      chunks.push(chunk);
+      sink.push(chunk);
     };
-    child.stdout?.on("data", (chunk: Buffer) => { collect(chunk); });
-    // stderr 只需用于内部「资源不存在」判定；同样按字节上限处理。
-    child.stderr?.on("data", (chunk: Buffer) => { collect(chunk); });
+    child.stdout?.on("data", (chunk: Buffer) => { collect(outChunks, chunk); });
+    child.stderr?.on("data", (chunk: Buffer) => { collect(errChunks, chunk); });
     const timer = setTimeout(() => {
       timerFired = true;
       try { child.kill("SIGTERM"); } catch { /* 已退出 */ }
@@ -172,14 +174,16 @@ export async function execDockerWithBudget(binary: string, args: string[], timeo
     child.on("error", (error) => { cleanup(); reject(error); });
     child.on("close", (code, exitSignal) => {
       cleanup();
-      const text = Buffer.concat(chunks).toString("utf8");
+      // 成功只返回 stdout；失败只把真实 stderr 交给内部「资源不存在」判定。
+      const stdoutText = Buffer.concat(outChunks).toString("utf8");
+      const stderrText = Buffer.concat(errChunks).toString("utf8");
       // 「计时器确实触发」是运行期事实，不能用回调时刻的墙钟推测。
       if (timerFired) return reject(new DockerCommandTimeoutError(args, timeoutMs));
       if (overflowed) return reject(new DockerCommandOutputLimitError(args, LIMIT));
       if (signal?.aborted) return reject(new DockerCommandSignalError(args, code, exitSignal ?? null));
       if (exitSignal) return reject(new DockerCommandSignalError(args, code, exitSignal));
-      if (code !== 0) return reject(new DockerCommandExitError(args, code ?? 1, text));
-      resolve(text.trim());
+      if (code !== 0) return reject(new DockerCommandExitError(args, code ?? 1, stderrText));
+      resolve(stdoutText.trim());
     });
   });
 }
@@ -258,7 +262,7 @@ function isManagedInspection(inspected: SharedAssetsVolumeInspection, name: stri
   }
 }
 
-function isMissingResourceError(error: unknown, kind: "volume" | "container", name: string): boolean {
+export function isMissingResourceError(error: unknown, kind: "volume" | "container", name: string): boolean {
   if (isDockerCommandTimeout(error)) return false;
   const stderr = error && typeof error === "object" && "stderr" in error
     ? (error as { stderr?: unknown }).stderr : undefined;
