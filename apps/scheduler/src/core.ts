@@ -1635,16 +1635,21 @@ export async function drainNonGateVerifies(
   waitSeverities: string[],
 ): Promise<{ cancelled: number }> {
   const gate = waitSeverities.map((s) => s.toLowerCase());
-  const rows = await db`
-    UPDATE jobs j SET status = 'cancelled', finished_at = now(),
-      error = 'drain-priority: 非门控 severity，人工清理'
-    FROM findings f
-    WHERE j.canvas_id = ${canvasId}
-      AND j.type = 'verify_finding'
-      AND j.status = 'pending'
-      AND f.id = j.finding_id
-      AND NOT (lower(f.severity) = ANY(${gate}))
-    RETURNING j.id, j.finding_id`;
+  // 取消也是终态：状态更新与终态归档同事务，避免出现「已取消但没有归档」。
+  const rows = await db.begin(async (tx) => {
+    const cancelled = await tx`
+      UPDATE jobs j SET status = 'cancelled', finished_at = now(),
+        error = 'drain-priority: 非门控 severity，人工清理'
+      FROM findings f
+      WHERE j.canvas_id = ${canvasId}
+        AND j.type = 'verify_finding'
+        AND j.status = 'pending'
+        AND f.id = j.finding_id
+        AND NOT (lower(f.severity) = ANY(${gate}))
+      RETURNING j.id, j.finding_id`;
+    for (const row of cancelled) await archiveTerminalSnapshot(tx as unknown as typeof sql, String(row.id));
+    return cancelled;
+  });
   for (const row of rows) {
     await revokeJobCapabilityTokens(row.id as string, "drain-priority").catch(() => {});
     await db`

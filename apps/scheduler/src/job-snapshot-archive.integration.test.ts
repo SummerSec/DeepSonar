@@ -19,10 +19,11 @@ if (!testDatabaseUrl) {
     process.env.DATABASE_URL = targetUrl.toString();
     process.env.AGENT_MODE = "fake";
 
-    const [{ migrate, sql }, { createSqlJobLifecycleApplication }, { hashJobSnapshot }] = await Promise.all([
+    const [{ migrate, sql }, { createSqlJobLifecycleApplication }, { hashJobSnapshot }, { drainNonGateVerifies }] = await Promise.all([
       import("./db.js"),
       import("./domains/job-lifecycle/index.js"),
       import("./domains/platform-api/tokens.js"),
+      import("./core.js"),
     ]);
     try {
       await migrate();
@@ -100,6 +101,21 @@ if (!testDatabaseUrl) {
       assert.equal(afterFail?.status, "running", "failExecution 归档失败时状态必须一起回滚");
       assert.equal(afterFail?.error, null, "回滚不得留下失败原因");
       assert.equal((await archived())?.sha256, hashJobSnapshot(second), "failExecution 回滚不得破坏既有归档");
+
+      // E：drain-priority 取消也是终态，状态与归档必须同事务写入。
+      const drainJobId = randomUUID();
+      const drainFindingId = randomUUID();
+      const drainSnapshot = { model: "gpt-drain", credential_id: randomUUID() };
+      await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity, verify_status)
+        VALUES (${drainFindingId}, ${projectId}, ${drainJobId}, ${"drain-fp"}, ${"drain 取消归档"}, ${"low"}, ${"pending"})`;
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, finding_id, payload_json, agent_snapshot_json)
+        VALUES (${drainJobId}, ${projectId}, ${canvasId}, ${"verify_finding"}, ${"pending"}, ${drainFindingId}, ${sql.json({})}, ${sql.json(drainSnapshot as never)})`;
+      const drained = await drainNonGateVerifies(sql, canvasId, ["critical"]);
+      assert.equal(drained.cancelled >= 1, true, "drain 应取消非门控 pending verify");
+      const [drainRow] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${drainJobId}`;
+      assert.equal(drainRow?.status, "cancelled");
+      const [drainArchive] = await sql<{ sha256: string }[]>`SELECT sha256 FROM job_snapshots WHERE job_id = ${drainJobId}`;
+      assert.equal(drainArchive?.sha256, hashJobSnapshot(drainSnapshot), "取消与归档必须同事务写入");
     } finally {
       await sql.end();
       await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
