@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   DB_CONFLICT_MAX_ATTEMPTS,
   DatabaseConflictExhaustedError,
+  databaseConflictSummary,
   isRetryableDatabaseConflict,
   withDatabaseConflictRetry,
   withOperationConflictRetry,
@@ -140,4 +141,20 @@ test("#945 the Job-facing transaction entrances stay wrapped", () => {
   // External IO is still forbidden inside these SQL retry callbacks.
   assert.doesNotMatch(core, /await sql\.begin\(\(tx\) => createJobInTransaction/u);
   assert.doesNotMatch(core, /return sql\.begin\(\(tx\) => ensureCanvasForTaskInTransaction/u);
+});
+
+test("#1314 数据库冲突的终态错误只保留稳定摘要，不写回 PID 与事务号", () => {
+  const raw = Object.assign(new Error("deadlock detected (40P01; Process 123 waits for ShareLock on transaction 456; blocked by process 789)"), { code: "40P01" });
+  const summary = databaseConflictSummary(raw);
+  assert.equal(summary, "数据库死锁已由平台中止（40P01）：事务回滚，未留下外部效果，可重试");
+  assert.doesNotMatch(String(summary), /Process|transaction|PID/i, "摘要不得包含内部标识");
+  assert.equal(databaseConflictSummary(Object.assign(new Error("serialize"), { code: "40001" }))?.includes("40001"), true);
+  assert.equal(databaseConflictSummary(Object.assign(new Error("lock"), { code: "55P03" }))?.includes("55P03"), true);
+  for (const code of ["23505", "23503", "57014", "08006"]) {
+    assert.equal(databaseConflictSummary(Object.assign(new Error("x"), { code })), null, `${code} 不是冲突，必须保留原文`);
+  }
+  assert.equal(databaseConflictSummary(new Error("plain")), null);
+  // 终态入口必须真的用上它，否则摘要只是摆设。
+  const dispatcher = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
+  assert.match(dispatcher, /msg = databaseConflictSummary\(e\) \?\? msg;/u, "dispatcher 终态错误必须收敛为稳定摘要");
 });

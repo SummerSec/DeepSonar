@@ -82,6 +82,23 @@ export async function withDatabaseConflictRetry<T>(
 
 const SQLSTATE_LABEL_CODES = new Set(["40P01", "40001", "55P03"]);
 
+/**
+ * #1314：把数据库冲突的原始报错（含 PID/事务号）收敛成平台稳定摘要。
+ * 现场 `jobs.error` 曾原样写入 `deadlock detected (40P01; Process ... waits for ShareLock ...)`，
+ * 既有内部标识也有实现细节，运维无法据此判断「有没有留下外部效果」。
+ */
+const DB_CONFLICT_SUMMARIES: Record<string, string> = {
+  "40P01": "数据库死锁已由平台中止（40P01）：事务回滚，未留下外部效果，可重试",
+  "40001": "数据库序列化冲突已由平台中止（40001）：事务回滚，未留下外部效果，可重试",
+  "55P03": "数据库锁不可用已由平台中止（55P03）：事务回滚，未留下外部效果，可重试",
+};
+
+/** 只有 SQLSTATE 明确属于可重试冲突时返回稳定摘要，其它错误返回 null（保持原文）。 */
+export function databaseConflictSummary(error: unknown): string | null {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? DB_CONFLICT_SUMMARIES[code] ?? null : null;
+}
+
 function sqlstateLabel(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "string" && SQLSTATE_LABEL_CODES.has(code) ? code : "unknown";
