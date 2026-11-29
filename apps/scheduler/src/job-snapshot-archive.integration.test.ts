@@ -106,10 +106,12 @@ if (!testDatabaseUrl) {
       const drainJobId = randomUUID();
       const drainFindingId = randomUUID();
       const drainSnapshot = { model: "gpt-drain", credential_id: randomUUID() };
+      // 先有 Job 才能插 findings（findings.job_id 有外键），再回填 finding_id。
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
+        VALUES (${drainJobId}, ${projectId}, ${canvasId}, ${"verify_finding"}, ${"pending"}, ${sql.json({})}, ${sql.json(drainSnapshot as never)})`;
       await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity, verify_status)
         VALUES (${drainFindingId}, ${projectId}, ${drainJobId}, ${"drain-fp"}, ${"drain 取消归档"}, ${"low"}, ${"pending"})`;
-      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, finding_id, payload_json, agent_snapshot_json)
-        VALUES (${drainJobId}, ${projectId}, ${canvasId}, ${"verify_finding"}, ${"pending"}, ${drainFindingId}, ${sql.json({})}, ${sql.json(drainSnapshot as never)})`;
+      await sql`UPDATE jobs SET finding_id = ${drainFindingId} WHERE id = ${drainJobId}`;
       const drained = await drainNonGateVerifies(sql, canvasId, ["critical"]);
       assert.equal(drained.cancelled >= 1, true, "drain 应取消非门控 pending verify");
       const [drainRow] = await sql<{ status: string }[]>`SELECT status FROM jobs WHERE id = ${drainJobId}`;
