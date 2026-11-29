@@ -38,6 +38,7 @@ import {
 } from "./domains/role-runtime-snapshot/index.js";
 import { transitionJob as applyJobTransition } from "./domains/job-lifecycle/index.js";
 import { freezeSnapshotDeviceRequirement } from "./domains/device/index.js";
+import { archiveTerminalSnapshot } from "./domains/job-lifecycle/application.js";
 import { freezeSnapshotEnvironment } from "./snapshot-environment.js";
 import {
   createEventIngestionApplication,
@@ -1440,6 +1441,9 @@ export async function finalizeJob(
     },
     result?.error,
   );
+  // #1260：普通终态提交也要归档快照（与其他终态写入路径一致）。
+  // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
+  await archiveTerminalSnapshot(tx as unknown as typeof sql, jobId);
   if (((updated.canvas_id as string | null) ?? null) !== candidateJobCanvasId) {
     throw new Error(`job ${jobId} canvas changed while finalizing`);
   }
