@@ -437,6 +437,13 @@ test("#1219 旧 project 批次：切换后明确结束，不重复派发", async
     const [inflightRow] = await db`SELECT state,active_job_id FROM project_knowledge_work WHERE id=${String(inflight!.id)}`;
     assert.equal(inflightRow!.state, "running", "还有活跃执行的旧批次不得被就地结束");
     assert.equal(String(inflightRow!.active_job_id), String(liveJob.id), "不得替换或复制在途执行");
+    // 真实执行到终态后，旧批次必须随之收尾，而不是永远 running。
+    await db`UPDATE jobs SET status='succeeded', finished_at=now() WHERE id=${String(liveJob.id)}`;
+    await scheduler.tick();
+    const [settled] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(inflight!.id)}`;
+    assert.equal(settled!.state, "blocked", "旧批次的执行结束后必须收尾");
+    assert.equal(settled!.reason, "legacy_batch_retired");
+    assert.equal(String(settled!.active_job_id), String(liveJob.id), "收尾保留原执行归属，不得改挂或复制");
     await scheduler.tick();
     const jobsAfter = Number((await db`SELECT count(*)::int AS count FROM jobs
       WHERE project_id IN (${source.projectId},${inflightSource.projectId})`)[0]!.count);

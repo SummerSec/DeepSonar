@@ -494,7 +494,11 @@ export function createKnowledgeWorkScheduler(input: KnowledgeWorkSchedulerInput)
     const retired = await db`UPDATE project_knowledge_work
       SET state='blocked', reason='legacy_batch_retired', claim_expires_at=NULL, updated_at=now()
       WHERE trigger_key LIKE ${PROJECT_COLLECTION_PREFIX + "%"}
-        AND state IN ('pending','running') AND active_job_id IS NULL
+        AND state IN ('pending','running')
+        -- 在途旧批次只有当它的执行已到终态才收尾；仍在跑的执行留给它自己收尾。
+        AND (active_job_id IS NULL OR EXISTS (
+          SELECT 1 FROM jobs j WHERE j.id = project_knowledge_work.active_job_id
+            AND j.status IN ('succeeded','failed','timeout','cancelled','orphan')))
       RETURNING id`;
     return retired.length;
   }
