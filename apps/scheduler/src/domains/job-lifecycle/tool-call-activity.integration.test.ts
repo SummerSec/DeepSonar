@@ -115,11 +115,14 @@ test("#1304 并发写入下最终运行中标记必须被清空（单调生效�
       INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
       VALUES (${jobId}, ${projectId}, ${canvasId}, 'explore', 'running', '{}'::jsonb, ${sql.json({} as never)})`;
 
+    // 固定同一毫秒：靠 seq 双键分先后，最坏情况下时间戳完全相等。
+    const frozen = new Date();
     const record = createToolCallActivityRecorder({
       db: sql,
       jobId,
       emit: () => undefined,
       scrub: (tool: string) => tool,
+      clock: () => frozen,
     });
 
     // 238 对短调用，callId 各不相同，全部落在 20 秒节流窗口内。
@@ -138,7 +141,15 @@ test("#1304 并发写入下最终运行中标记必须被清空（单调生效�
         FROM jobs WHERE id = ${jobId}`;
       inflight = row.inflight === null ? null : String(row.inflight);
       phase = row.phase === null ? null : String(row.phase);
-      if (inflight === null && phase === "completed") break;
+      if (inflight === null && phase === "completed") {
+        // 再读一次，确认没有晚到的写入把状态改回去。
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const [again] = await sql`
+          SELECT payload_json #>> '{runtime_activity,inflight_tool}' AS inflight,
+                 payload_json #>> '{runtime_activity,phase}' AS phase
+          FROM jobs WHERE id = ${jobId}`;
+        if ((again.inflight === null || again.inflight === undefined) && String(again.phase) === "completed") break;
+      }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     assert.equal(inflight, null, "最后一对 completed 之后运行中标记必须被清空，不能被先到的 started 覆盖");
