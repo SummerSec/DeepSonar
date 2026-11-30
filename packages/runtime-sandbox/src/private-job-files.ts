@@ -203,6 +203,12 @@ function privateFilesRejected(
  */
 const rejectedByProtocol = new WeakSet<Error>();
 
+/** 协议截止时间默认 15s；测试与排障可用环境变量收紧到 100ms 起（#1311）。 */
+export function privateFilesDeadlineMs(env: Record<string, string | undefined> = process.env): number {
+  const raw = Number(env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS);
+  return Number.isSafeInteger(raw) && raw >= 100 && raw <= 60_000 ? raw : 15_000;
+}
+
 async function runPrivateFileProtocol(
   host: RuntimeHost,
   operation: "create" | "check" | "cleanup" | "pi-auth",
@@ -214,8 +220,14 @@ async function runPrivateFileProtocol(
   // 只记「有没有收到 stderr」，不保留任何文本（#1311 评审）。
   let stderrSeen = false;
   let process: Awaited<ReturnType<RuntimeHost["runAsync"]>> | undefined;
-  try {
-    // 宿主启动也要在 try 内：启动失败同样是可归因的协议异常，不能裸抛原始消息。
+  // #1311：截止时间必须覆盖整个操作。此前从 runAsync 返回后才开始计时，
+  // 宿主启动慢、或启动阶段卡住时永远等不到 15 秒边界。
+  const deadlineMs = privateFilesDeadlineMs();
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(privateFilesRejected("timeout", operation, { timeout_ms: deadlineMs })), deadlineMs);
+  });
+  const run = async (): Promise<void> => {
+    // 宿主启动也在 try 内：启动失败同样是可归因的协议异常，不能裸抛原始消息。
     process = await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
     const completion = (async () => {
       let output = "";
@@ -244,10 +256,10 @@ async function runPrivateFileProtocol(
       })();
       await Promise.all([consume, process.write(`${JSON.stringify(files)}\n`)]);
     })();
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(privateFilesRejected("timeout", operation, { timeout_ms: 15_000 })), 15_000);
-    });
-    await Promise.race([completion, deadline]);
+    await completion;
+  };
+  try {
+    await Promise.race([run(), deadline]);
   } catch (error) {
     await process?.kill().catch(() => {});
     // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。

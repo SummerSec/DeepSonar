@@ -396,3 +396,24 @@ test("#1311 宿主启动、写入与读流异常都归为协议异常，不带�
     readFailure.check,
   );
 });
+
+test("#1311 截止时间覆盖宿主启动：runAsync 卡住也按 timeout 失败", async () => {
+  const previous = process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+  // 收紧到下限，避免用例等满 15 秒；上限/下限由 privateFilesDeadlineMs 校验。
+  process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = "100";
+  try {
+    await assert.rejects(
+      materializePrivateJobFiles({ runAsync: () => new Promise<never>(() => {}) } as never,
+        { "control-token": token }),
+      (error: Error) => {
+        assert.match(error.message, /^PRIVATE_JOB_FILES_REJECTED reason=timeout operation=create/u,
+          "宿主启动阶段卡住时也必须归为 timeout，而不是无限等待");
+        assert.match(error.message, /timeout_ms=100/u);
+        return true;
+      },
+    );
+  } finally {
+    if (previous === undefined) delete process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+    else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = previous;
+  }
+});
