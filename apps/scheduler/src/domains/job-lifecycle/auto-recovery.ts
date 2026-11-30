@@ -1,10 +1,14 @@
 /**
  * #1181：PTY 中断后的受治理自动恢复 —— 事实读取与一次性许可（第二片）。
  *
- * 第一片（`replay-licence.ts`）只给判据；这里把判据接到真实数据上：
- * - 「旧执行已退出」只认清理确认（`jobs.runtime_cleanup.state = 'confirmed'`）；
- * - 存在 `effect_pending` / `unknown` 效果视为未知外部效果；
- * - 许可只发一次：写 `job.recovery_resumed` 审计，已有该记录即拒绝。
+ * 「旧执行已退出」只认 `destroyObservedRuntime` 真实写下的证据：
+ * `job.runtime_cleanup` 审计，`outcome = 'confirmed'`，且 `attempt_id` 必须是
+ * 当前最新 Attempt —— 别的执行的清理确认不能替这一次作证。
+ *
+ * 未知外部效果：该 Job 仍有 `effect_pending` / `unknown` 效果。
+ *
+ * 许可只发一次：事务内先取 advisory lock，再查已有 `job.recovery_resumed`
+ * 审计，避免「先查后插」在并发下双发（不引入新唯一索引）。
  *
  * 本模块不重新入队、不改预算与截止时间；入队动作由后续片接入 Dispatcher。
  */
@@ -15,6 +19,7 @@ export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
 
 export interface RecoveryFacts {
   type: string;
+  /** 当前最新 Attempt 有清理确认审计。 */
   oldExecutionExited: boolean;
   alreadyResumed: boolean;
   unknownExternalEffect: boolean;
@@ -22,32 +27,47 @@ export interface RecoveryFacts {
 
 interface FactRow {
   type: string;
-  cleanup_state: string | null;
+  attempt_id: string | null;
   attempt_no: number | null;
+  cleanup_confirmed: boolean;
   unknown_effect: boolean;
   resumed: boolean;
 }
 
 export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<RecoveryFacts | null> {
   const [row] = await db<FactRow[]>`
+    WITH latest AS (
+      SELECT id, attempt_no FROM job_attempts
+      WHERE job_id = ${jobId} ORDER BY attempt_no DESC LIMIT 1
+    )
     SELECT j.type,
-           j.runtime_cleanup->>'state' AS cleanup_state,
-           (SELECT max(attempt_no) FROM job_attempts WHERE job_id = j.id) AS attempt_no,
-           EXISTS (SELECT 1 FROM job_attempt_effects e
-                   WHERE e.job_id = j.id AND e.status IN ('effect_pending','unknown')) AS unknown_effect,
-           EXISTS (SELECT 1 FROM audit_logs a
-                   WHERE a.resource_type = 'job' AND a.resource_id = j.id::text
-                     AND a.action = ${RECOVERY_RESUMED_ACTION} AND a.result = 'ok') AS resumed
-    FROM jobs j WHERE j.id = ${jobId}`;
+           latest.id::text AS attempt_id,
+           latest.attempt_no,
+           EXISTS (
+             SELECT 1 FROM audit_logs a
+             WHERE a.resource_type = 'job' AND a.resource_id = j.id::text
+               AND a.action = 'job.runtime_cleanup' AND a.result = 'ok'
+               AND a.after_json->>'outcome' = 'confirmed'
+               AND a.after_json->>'attempt_id' = latest.id::text
+           ) AS cleanup_confirmed,
+           EXISTS (
+             SELECT 1 FROM job_attempt_effects e
+             WHERE e.job_id = j.id AND e.status IN ('effect_pending','unknown')
+           ) AS unknown_effect,
+           EXISTS (
+             SELECT 1 FROM audit_logs a
+             WHERE a.resource_type = 'job' AND a.resource_id = j.id::text
+               AND a.action = ${RECOVERY_RESUMED_ACTION} AND a.result = 'ok'
+           ) AS resumed
+    FROM jobs j LEFT JOIN latest ON true
+    WHERE j.id = ${jobId}`;
   if (!row) return null;
-  const facts = row;
   return {
-    type: String(facts.type),
-    // 只有清理确认才算「旧执行已退出」；普通成功终态不足以证明宿主侧已退出。
-    oldExecutionExited: String(facts.cleanup_state ?? "") === "confirmed",
-    // 已经有过一次恢复许可，或者是第二次及以后的执行，都不再发许可。
-    alreadyResumed: Boolean(facts.resumed) || Number(facts.attempt_no ?? 1) > 1,
-    unknownExternalEffect: Boolean(facts.unknown_effect),
+    type: String(row.type),
+    oldExecutionExited: Boolean(row.cleanup_confirmed),
+    // 已用过许可，或已经是第二次及以后的执行。
+    alreadyResumed: Boolean(row.resumed) || Number(row.attempt_no ?? 1) > 1,
+    unknownExternalEffect: Boolean(row.unknown_effect),
   };
 }
 
@@ -56,26 +76,21 @@ export interface RecoveryDecision {
   facts: RecoveryFacts;
 }
 
-/**
- * 判定并（仅当允许时）占位一次性许可。占位与判定在同一事务里完成，
- * 并发调用只会有一个拿到许可。
- */
 export async function decideAndClaimRecovery(db: typeof sql, jobId: string): Promise<RecoveryDecision | null> {
-  return db.begin(async (tx) => {
-    // SAFETY: 事务句柄与连接句柄暴露同一套 tagged-template 接口，本函数只做只读查询。
-    const facts = await readRecoveryFacts(tx as unknown as typeof sql, jobId);
+  return db.begin(async (raw) => {
+    // SAFETY: 事务句柄与连接句柄暴露同一套 tagged-template 接口，本函数只做只读查询与一次审计写入。
+    const tx = raw as unknown as typeof sql;
+    // 同一 Job 的许可判定串行化；不依赖「先查后插」的时序。
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`recovery-licence:${jobId}`}))`;
+    const facts = await readRecoveryFacts(tx, jobId);
     if (!facts) return null;
     const verdict = decideReplay(facts);
     if (verdict.action !== "resume_once") return { verdict, facts };
 
     const [claimed] = await tx`
       INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, result, after_json)
-      SELECT 'system', 'scheduler', ${RECOVERY_RESUMED_ACTION}, 'job', ${jobId}, 'ok',
-             ${tx.json({ job_id: jobId, type: facts.type, rule: replayRuleFor(facts.type) })}
-      WHERE NOT EXISTS (
-        SELECT 1 FROM audit_logs
-        WHERE resource_type = 'job' AND resource_id = ${jobId}
-          AND action = ${RECOVERY_RESUMED_ACTION} AND result = 'ok')
+      VALUES ('system', 'scheduler', ${RECOVERY_RESUMED_ACTION}, 'job', ${jobId}, 'ok',
+              ${tx.json({ job_id: jobId, type: facts.type, rule: replayRuleFor(facts.type) })})
       RETURNING id`;
     if (!claimed) {
       return { verdict: { action: "needs_human", reason: "该任务已接续过一次，不得再次重跑" }, facts };
