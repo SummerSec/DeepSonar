@@ -241,18 +241,17 @@ export function frozenRuntimeImageOverride(snapshot: unknown): { runtimeImageKey
  * #1320：重跑重建快照时保留目标环境。原快照里的声明最可信（创建期冻结），
  * 其次用从 Canvas target 重新冻结的兜底值；两者都没有就不写字段，交给检索侧判未知。
  */
+/** 旧快照里只读一次环境：`environment` 优先，其次兼容旧字段 `target_environment`。 */
+export function readSnapshotEnvironment(previous: Record<string, unknown> | null | undefined): FrozenEnvironment | null {
+  const record = previous ?? {};
+  return readFrozenEnvironment(record.environment) ?? readFrozenEnvironment(record.target_environment);
+}
+
+/** 写回：只接收已校验的环境值，不重复解析快照（评审 r3）。 */
 export function inheritSnapshotEnvironment<T extends object>(
-  previousEnvironment: unknown,
+  environment: FrozenEnvironment | null | undefined,
   snapshot: T,
-  fallback?: FrozenEnvironment,
 ): T & { environment?: FrozenEnvironment } {
-  // 原快照里的环境先按同一份校验规则读一次：非法形状不会被 `as` 原样带进新快照。
-  // 同时接受三种形状：已验证的环境对象、快照记录（含 environment / 旧 target_environment）、以及缺失值。
-  const record = previousEnvironment && typeof previousEnvironment === "object" && !Array.isArray(previousEnvironment)
-    ? previousEnvironment as Record<string, unknown> : {};
-  const environment = readFrozenEnvironment(previousEnvironment)
-    ?? readFrozenEnvironment(record.environment)
-    ?? readFrozenEnvironment(record.target_environment) ?? fallback;
   return environment === null || environment === undefined ? snapshot : { ...snapshot, environment };
 }
 
@@ -290,13 +289,12 @@ export async function resolveCurrentSnapshotForExistingJob(
   // 判据与最终写入的值来自同一个结果，不会出现「判断说有、写进去是坏的」。
   // 检索侧按 environment → 旧 target_environment 的顺序读；重跑必须一致，
   // 否则只有旧字段的 2.0 快照会被 Canvas 的 1.0 覆盖（评审 r2）。
-  const inheritedEnvironment = readFrozenEnvironment(snapshotBefore.environment)
-    ?? readFrozenEnvironment(snapshotBefore.target_environment);
-  const canvasEnvironment = inheritedEnvironment === null
-    ? (await freezeSnapshotEnvironment(tx, String(job.canvas_id), {} as Record<string, never>)).environment
-    : undefined;
+  const inheritedEnvironment = readSnapshotEnvironment(snapshotBefore);
+  const environment = inheritedEnvironment
+    ?? (await freezeSnapshotEnvironment(tx, String(job.canvas_id), {} as Record<string, never>)).environment
+    ?? null;
   const withEnvironment = <T extends object>(snapshot: T): T & { environment?: FrozenEnvironment } =>
-    inheritSnapshotEnvironment(snapshotBefore, snapshot, canvasEnvironment);
+    inheritSnapshotEnvironment(environment, snapshot);
   const previous = snapshotBefore.task_goal_review;
   if (previous === undefined && payload.goal_review === undefined) return withEnvironment(current);
   // The existing assignment is the authority, never the mutable rerun payload.

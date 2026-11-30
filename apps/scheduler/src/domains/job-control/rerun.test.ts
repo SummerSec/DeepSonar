@@ -11,6 +11,7 @@ import {
   isSnapshotUnresolvableError,
   snapshotIdentityDrift,
   inheritSnapshotEnvironment,
+  readSnapshotEnvironment,
 } from "./rerun.js";
 
 const base = {
@@ -197,31 +198,32 @@ test("legacy provider binding and business configuration drift require explicit 
   assert.equal(Object.hasOwn(base, "gateway_provider_binding"), false, "comparison never backfills historical snapshots");
 });
 
-test("#1320 重跑保留原快照的目标环境，非法/空值才用 Canvas 兜底", () => {
-  // 原快照有合法环境：换模型重跑也必须原样保留。
+test("#1320 旧快照环境只读一次：environment 优先，兼容旧 target_environment", () => {
+  // 新旧字段都在时以新字段为准。
   assert.deepEqual(
-    inheritSnapshotEnvironment({ software: "openharmony", version: "2.0" },
-      { name: "explore", model: "next-model" }),
-    { name: "explore", model: "next-model", environment: { software: "openharmony", version: "2.0" } },
+    readSnapshotEnvironment({ environment: { software: "openharmony", version: "2.0" },
+      target_environment: { software: "openharmony", version: "1.0" } }),
+    { software: "openharmony", version: "2.0" },
   );
-  // 旧快照只有 target_environment 时也要认，且优先于 Canvas 兜底（检索侧同口径）。
+  // 只有旧字段也要认（检索侧同口径）。
   assert.deepEqual(
-    inheritSnapshotEnvironment({ target_environment: { software: "openharmony", version: "2.0" } },
-      { name: "explore" }, { software: "openharmony", version: "1.0" }),
-    { name: "explore", environment: { software: "openharmony", version: "2.0" } },
+    readSnapshotEnvironment({ target_environment: { software: "openharmony", version: "2.0" } }),
+    { software: "openharmony", version: "2.0" },
   );
-  // 缺失 / null / 空对象 / 非法形状都算没有可信环境，转用 Canvas 兜底。
-  for (const missing of [undefined, null, {}, { software: 16 }, "openharmony:2.0", [] as unknown]) {
-    assert.deepEqual(
-      inheritSnapshotEnvironment(missing, { name: "explore" }, { software: "openharmony", version: "1.0" }),
-      { name: "explore", environment: { software: "openharmony", version: "1.0" } },
-      "非法环境必须回退到 Canvas 版本：" + JSON.stringify(missing),
-    );
+  // 缺失 / null / 空对象 / 非法形状一律视为没有可信环境。
+  for (const missing of [undefined, null, {}, { environment: { software: 16 } }, { environment: "x" }, { target_environment: [] }]) {
+    assert.equal(readSnapshotEnvironment(missing as Record<string, unknown> | null | undefined), null,
+      "非法环境必须读成 null：" + JSON.stringify(missing));
   }
-  // 两者都没有：不写字段，交给检索侧判「未知」，绝不冒充适用。
-  const empty = inheritSnapshotEnvironment(undefined, { name: "explore" });
-  assert.deepEqual(empty, { name: "explore" });
-  assert.equal(Object.hasOwn(empty, "environment"), false);
-  // 非法形状不得被原样带进新快照。
-  assert.equal(Object.hasOwn(inheritSnapshotEnvironment({ software: 16 }, { name: "explore" }), "environment"), false);
+});
+
+test("#1320 写回函数只接受已校验环境：缺失就不写字段，不重复解析", () => {
+  assert.deepEqual(inheritSnapshotEnvironment({ software: "openharmony", version: "2.0" },
+    { name: "explore", model: "next-model" }),
+    { name: "explore", model: "next-model", environment: { software: "openharmony", version: "2.0" } });
+  for (const empty of [null, undefined]) {
+    const kept = inheritSnapshotEnvironment(empty, { name: "explore" });
+    assert.deepEqual(kept, { name: "explore" });
+    assert.equal(Object.hasOwn(kept, "environment"), false);
+  }
 });

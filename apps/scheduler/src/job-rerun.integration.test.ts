@@ -1079,6 +1079,19 @@ if (!testDatabaseUrl) {
         { software: "openharmony", version: "2.0" },
         "换模型重跑必须保留创建期冻结的目标环境");
 
+      // 仅旧字段 target_environment=2.0、Canvas 为 1.0：重跑也必须写回 2.0（评审 r3 的第二条对照）。
+      const legacyEnvSnapshot = { ...unfrozenSnapshot, target_environment: { software: "openharmony", version: "2.0" } };
+      const legacyTarget = await preflightFailureWith(legacyEnvSnapshot);
+      await sql`UPDATE canvases SET target_json = COALESCE(target_json, '{}'::jsonb)
+          || ${sql.json({ target_environment: { software: "openharmony", version: "1.0" } } as never)}
+        WHERE id = ${canvasId}`;
+      const legacyRerun = await post(legacyTarget.id, "rerun-current");
+      assert.equal(legacyRerun.statusCode, 200, legacyRerun.payload);
+      const [legacyRow] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${legacyTarget.id}`;
+      assert.deepEqual((legacyRow.agent_snapshot_json as Record<string, unknown>).environment,
+        { software: "openharmony", version: "2.0" },
+        "只有旧字段时也必须保留 2.0，不能被 Canvas 的 1.0 覆盖");
+
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});
