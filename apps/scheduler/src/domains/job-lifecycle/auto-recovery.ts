@@ -13,6 +13,7 @@
  * 本模块不重新入队、不改预算与截止时间；入队动作由后续片接入 Dispatcher。
  */
 import type { sql } from "../../db.js";
+import { requeueJob } from "../job-control/rerun.js";
 import { decideReplay, replayRuleFor, type ReplayVerdict } from "./replay-licence.js";
 
 export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
@@ -97,4 +98,25 @@ export async function decideAndClaimRecovery(db: typeof sql, jobId: string): Pro
     }
     return { verdict, facts };
   });
+}
+
+export interface AutoRecoveryResult {
+  resumed: boolean;
+  reason: string;
+}
+
+/**
+ * 拿到许可后按「同一 Job、原冻结快照」重新入队：沿用原画布、沿用原截止时间
+ * （不重置预算），且只接续一次。没拿到许可就什么都不做，交给人工。
+ */
+export async function autoRecoverJob(db: typeof sql, jobId: string): Promise<AutoRecoveryResult> {
+  const decision = await decideAndClaimRecovery(db, jobId);
+  if (!decision) return { resumed: false, reason: "任务不存在" };
+  if (decision.verdict.action !== "resume_once") return { resumed: false, reason: decision.verdict.reason };
+  try {
+    await requeueJob(jobId, "resume-frozen", undefined, { preserveDeadline: true });
+    return { resumed: true, reason: decision.verdict.reason };
+  } catch (error) {
+    return { resumed: false, reason: error instanceof Error ? error.message : "重新入队失败" };
+  }
 }

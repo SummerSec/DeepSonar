@@ -405,7 +405,7 @@ export async function requeueJob(
   jobId: string,
   mode: "resume-frozen" | "rerun-current",
   humanRequestId?: string,
-  options?: { abandonCheckpoint?: boolean },
+  options?: { abandonCheckpoint?: boolean; preserveDeadline?: boolean },
 ): Promise<RequeueJobResult> {
   const result = await sql.begin(async (rawTx) => {
     // SAFETY: postgres.js hands the transaction handle the same tagged-template
@@ -629,7 +629,8 @@ export async function requeueJob(
       heartbeat_at: null,
     });
     if (!transitioned) throw new RecoveryTransitionError(jobId, status, provenance);
-    await tx`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${jobId}`;
+    // #1181：自动恢复沿用原截止时间，只有人工重跑才清空。
+    if (!options?.preserveDeadline) await tx`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${jobId}`;
     if(continuation?.request) {
       const [latest]=await tx`SELECT id,attempt_no FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
       const generationId=randomUUID();

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   REPLAY_KEEPS_CANVAS,
@@ -54,4 +55,9 @@ test("#1181 重放保留原画布且不重置预算与截止时间", () => {
   assert.equal(verdict.action, "resume_once");
   assert.match(verdict.reason, /保留原画布/u);
   assert.match(verdict.reason, /不重置预算与截止时间/u);
+});
+
+test("#1181 自动恢复不清空截止时间，人工重跑照旧", () => {
+  const source = readFileSync(new URL("../job-control/rerun.ts", import.meta.url), "utf8");
+  assert.match(source, /if \(!options\?\.preserveDeadline\) await tx`UPDATE jobs SET execution_deadline_at=NULL/u);
 });
