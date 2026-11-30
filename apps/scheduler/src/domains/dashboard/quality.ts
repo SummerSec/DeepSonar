@@ -115,7 +115,9 @@ export interface QualityJobRow {
   finished_at: string | null;
   created_at: string;
   error: string | null;
+  /** 只含 snapshotStrategy 需要的键，不是完整冻结快照（#1260）。 */
   agent_snapshot_json: unknown;
+  /** 只含重放需要的 trigger / scheduling_purpose，不是完整 payload（#1260）。 */
   payload_json: unknown;
 }
 
@@ -442,57 +444,119 @@ function asCount(value: unknown): number {
   return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
 }
 
+/**
+ * #1260：单条质量页查询的耗时与 SQLSTATE 观测，固定名、不含 SQL 参数或快照内容。
+ */
+export type QualityQueryEvent = { name: string; ms: number; sqlstate: string | null };
+
+const SQLSTATE_SHAPE = /^[0-9A-Z]{5}$/u;
+
+export function qualityQueryEvent(name: string, ms: number, error?: unknown): QualityQueryEvent {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return {
+    name,
+    ms: Math.max(0, Math.round(ms)),
+    sqlstate: typeof code === "string" && SQLSTATE_SHAPE.test(code) ? code : null,
+  };
+}
+
+function reportQualityQuery(event: QualityQueryEvent, onEvent?: (event: QualityQueryEvent) => void): void {
+  (onEvent ?? ((value: QualityQueryEvent) => {
+    console.warn("[quality] query=" + value.name + " ms=" + value.ms + " sqlstate=" + (value.sqlstate ?? "-"));
+  }))(event);
+}
+
+export async function timedQualityQuery<T>(
+  name: string, run: () => Promise<T>, onEvent?: (event: QualityQueryEvent) => void,
+): Promise<T> {
+  const startedAt = performance.now();
+  // 观测绝不得改变查询结果：先拿到结果/错误，再在 try 之外报告，
+  // 且日志回调抛错只吞掉，不覆盖 SQL 错误与其 SQLSTATE（评审 r5）。
+  let value: T | undefined;
+  let failure: unknown;
+  try {
+    value = await run();
+  } catch (error) {
+    failure = error;
+  }
+  try {
+    reportQualityQuery(qualityQueryEvent(name, performance.now() - startedAt, failure), onEvent);
+  } catch {
+    // 观测失败不是查询失败。
+  }
+  if (failure !== undefined) throw failure;
+  return value as T;
+}
+
 export async function loadQualityContext(
   scope: QualityScope,
   now: Date = new Date(),
+  onQuery?: (event: QualityQueryEvent) => void,
 ): Promise<QualityContext> {
   const projectId = scope.project_id;
   const canvasId = scope.canvas_id;
   const [findingRows, roundRows, jobRows, eventRows, usageRows, humanRows, canvasRows] = await Promise.all([
-    sql<Record<string, unknown>[]>`
+    timedQualityQuery("findings", () => sql<Record<string, unknown>[]>`
       SELECT f.id, f.project_id, j.canvas_id, f.job_id, f.title, f.verify_status, f.disposition,
              f.profile, f.created_at
       FROM findings f
       JOIN jobs j ON j.id = f.job_id
       WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
-    sql<Record<string, unknown>[]>`
+        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`, onQuery),
+    timedQualityQuery("rounds", () => sql<Record<string, unknown>[]>`
       SELECT r.finding_id, r.status, r.proposed_verdict, r.final_outcome, r.verify_job_id
       FROM finding_verification_rounds r
       JOIN findings f ON f.id = r.finding_id
       JOIN jobs j ON j.id = f.job_id
       WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
-    sql<Record<string, unknown>[]>`
+        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`, onQuery),
+    timedQualityQuery("jobs", () => sql<Record<string, unknown>[]>`
       SELECT id, project_id, canvas_id, parent_job_id, type, status, finding_id, started_at, finished_at,
-             created_at, error, agent_snapshot_json, payload_json
+             created_at, error,
+             -- #1260：质量页只需要模型/镜像等策略字段，不再把整份冻结快照与 payload 搬到应用层。
+             -- 消费者用 ?? 'unset' 读取，缺键与 JSON null 等价；不递归删空，
+             -- 也不为每个 Job 做展开聚合（评审 r3）。
+             jsonb_build_object(
+                  'model', agent_snapshot_json->'model',
+                  'provider', agent_snapshot_json->'provider',
+                  'agent_cli', agent_snapshot_json->'agent_cli',
+                  'runtime_image', agent_snapshot_json->'runtime_image',
+                  'runtime_image_key', agent_snapshot_json->'runtime_image_key',
+                  'credential', jsonb_build_object('provider', agent_snapshot_json->'credential'->'provider')
+                ) AS agent_snapshot_json,
+             -- 同样只保留重放需要的两个键（replay 只读 trigger / scheduling_purpose）。
+             -- trigger 子树按原值返回（保留内部 null），只挑顶层两个键（评审 r3）。
+             jsonb_build_object(
+                  'trigger', payload_json->'trigger',
+                  'scheduling_purpose', payload_json->'scheduling_purpose'
+                ) AS payload_json
       FROM jobs
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR canvas_id = ${canvasId}::text)`,
-    sql<Record<string, unknown>[]>`
+        AND (${canvasId}::text IS NULL OR canvas_id = ${canvasId}::text)`, onQuery),
+    timedQualityQuery("events", () => sql<Record<string, unknown>[]>`
       SELECT e.job_id, e.type, e.event_id, e.payload_json, e.created_at
       FROM events e
       JOIN jobs j ON j.id = e.job_id
       WHERE e.type IN ('hub_decision', 'human', 'done')
         AND (${projectId}::uuid IS NULL OR j.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
-    sql<Record<string, unknown>[]>`
+        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`, onQuery),
+    timedQualityQuery("usage_ledger", () => sql<Record<string, unknown>[]>`
       SELECT u.job_id, u.total_tokens, u.provider, u.model, u.workload
       FROM job_usage_ledger u
       JOIN jobs j ON j.id = u.job_id
       WHERE (${projectId}::uuid IS NULL OR u.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
-    sql<{ canvas_id: string }[]>`
+        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`, onQuery),
+    timedQualityQuery("human_nodes", () => sql<{ canvas_id: string }[]>`
       SELECT DISTINCT n.canvas_id
       FROM canvas_nodes n
       JOIN canvases c ON c.id = n.canvas_id
       WHERE n.node_type = 'human'
         AND (${projectId}::uuid IS NULL OR c.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR n.canvas_id = ${canvasId}::text)`,
-    sql<{ id: string; project_id: string; title: string }[]>`
+        AND (${canvasId}::text IS NULL OR n.canvas_id = ${canvasId}::text)`, onQuery),
+    timedQualityQuery("canvases", () => sql<{ id: string; project_id: string; title: string }[]>`
       SELECT id, project_id, title FROM canvases
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR id = ${canvasId}::text)`,
+        AND (${canvasId}::text IS NULL OR id = ${canvasId}::text)`, onQuery),
   ]);
 
   return {
