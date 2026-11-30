@@ -220,6 +220,14 @@ async function runPrivateFileProtocol(
   // 只记「有没有收到 stderr」，不保留任何文本（#1311 评审）。
   let stderrSeen = false;
   let process: Awaited<ReturnType<RuntimeHost["runAsync"]>> | undefined;
+  // #1311 评审 r2：Promise.race 不会取消后台工作。超时（或已失败）之后迟到的句柄
+  // 不得再写入，清理只做一次，避免重复 kill 或超时后仍落盘。
+  let settled = false;
+  const killOnce = async (): Promise<void> => {
+    const late = process;
+    process = undefined;
+    await late?.kill().catch(() => {});
+  };
   // #1311：截止时间必须覆盖整个操作。此前从 runAsync 返回后才开始计时，
   // 宿主启动慢、或启动阶段卡住时永远等不到 15 秒边界。
   const deadlineMs = privateFilesDeadlineMs();
@@ -229,6 +237,7 @@ async function runPrivateFileProtocol(
   const run = async (): Promise<void> => {
     // 宿主启动也在 try 内：启动失败同样是可归因的协议异常，不能裸抛原始消息。
     process = await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
+    if (settled) { await killOnce(); return; }
     const completion = (async () => {
       let output = "";
       let exited = false;
@@ -261,12 +270,14 @@ async function runPrivateFileProtocol(
   try {
     await Promise.race([run(), deadline]);
   } catch (error) {
-    await process?.kill().catch(() => {});
+    settled = true;
+    await killOnce();
     // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
     if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
     throw privateFilesRejected("protocol_unexpected", operation,
       { exited: false, stderr_present: stderrSeen });
   } finally {
+    settled = true;
     if (timer) clearTimeout(timer);
   }
 }
