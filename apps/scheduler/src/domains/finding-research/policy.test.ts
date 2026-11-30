@@ -210,7 +210,31 @@ test("#1318 位置分三档：同行 1、同文件不同行 0.5、不同文件 0
   const fileOnly = semanticSimilarity(base, otherFile);
   assert.ok(same > lineOnly, "同行必须高于同文件不同行");
   assert.ok(lineOnly > fileOnly, "同文件不同行必须高于不同文件");
-  // 位置权重 0.3：同行用满 1，同文件 0.5，不同文件 0；两者差值都应恰好 0.15。
+  // 位置权重仍是 0.3（#1318 只加了「文本零交集即不相关」的收窄，未改权重）：
+  // 同行用满 1，同文件 0.5，不同文件 0；两档差值恰好 0.15。
   assert.ok(Math.abs((same - lineOnly) - 0.15) < 1e-9, "同行与同文件不同行的差值应为 0.15");
   assert.ok(Math.abs((lineOnly - fileOnly) - 0.15) < 1e-9, "同文件与不同文件的差值应为 0.15");
+});
+
+test("#1318 只有同一文件不足以合并：位置与分类不得单独越过阈值", () => {
+  const sharedFile = "src/demo/config.ts";
+  const refresh = finding({ id: "cjk-refresh", title: "缓存刷新", summary: "", category: "maintenance", location: sharedFile });
+  const reportExport = finding({ id: "cjk-report", title: "报表导出", summary: "", category: "maintenance", location: sharedFile });
+  const score = semanticSimilarity(refresh, reportExport);
+  assert.ok(score < FINDING_RESEARCH_MERGE_THRESHOLD,
+    "无共同文本时不得合并；score=" + score.toFixed(4));
+  const verdict = heuristicCompare(refresh, [reportExport]);
+  assert.equal(verdict.matchAnchorId, null, "两条互不相关的记录不得互相认领为同一根因");
+});
+
+test("#1318 同文件且文本相关时仍要合并", () => {
+  const anchor = finding({ id: "cjk-anchor", title: "配置解析长度字段未做上限校验",
+    summary: "堆写入越界", category: "memory", location: "src/demo/config.ts:120" });
+  const peer = finding({ id: "cjk-peer", title: "配置解析长度字段缺少上限校验",
+    summary: "导致堆写入越界", category: "memory", location: "src/demo/config.ts:214" });
+  const score = semanticSimilarity(anchor, peer);
+  assert.ok(score >= FINDING_RESEARCH_MERGE_THRESHOLD,
+    "同文件且文本相关必须合并；score=" + score.toFixed(4));
+  const verdict = heuristicCompare(peer, [anchor]);
+  assert.equal(verdict.matchAnchorId, "cjk-anchor", "同文件且文本相关的记录必须认领同一根因");
 });
