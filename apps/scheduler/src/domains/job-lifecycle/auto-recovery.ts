@@ -194,9 +194,13 @@ export async function reconcileAutoRecovery(
       AND EXISTS (
         SELECT 1 FROM job_attempts x WHERE x.job_id = j.id
           AND x.status IN ('failed','timeout','orphan','cancelled'))
+      -- 与 readRecoveryFacts 同口径：许可之后若有释放审计，说明上次入队被拒，仍可再试。
       AND NOT EXISTS (
         SELECT 1 FROM audit_logs a WHERE a.resource_type = 'job'
-          AND a.resource_id = j.id::text AND a.action = ${RECOVERY_RESUMED_ACTION} AND a.result = 'ok')
+          AND a.resource_id = j.id::text AND a.action = ${RECOVERY_RESUMED_ACTION} AND a.result = 'ok'
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_logs r WHERE r.resource_type = 'job'
+              AND r.resource_id = j.id::text AND r.action = ${RECOVERY_RELEASED_ACTION} AND r.id > a.id))
     ORDER BY j.finished_at DESC NULLS LAST
     LIMIT ${limit}`;
   const resumed: string[] = [];
