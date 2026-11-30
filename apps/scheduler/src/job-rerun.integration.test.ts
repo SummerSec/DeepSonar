@@ -1067,6 +1067,31 @@ if (!testDatabaseUrl) {
         assert.deepEqual(unchangedReceipt, originalReceipt);
       }
 
+      // #1320：只换模型重跑，必须保留创建期冻结的目标环境（2.0），否则 2.0 任务会搜到 1.0 的知识。
+      const targetedSnapshot = { ...unfrozenSnapshot, environment: { software: "openharmony", version: "2.0" } };
+      const targeted = await insertJob({ status: "claimed", snapshot: targetedSnapshot });
+      const targetedId = String(targeted.id);
+      await sql`UPDATE jobs SET started_at=NULL, finished_at=NULL, error=NULL,
+          agent_snapshot_json=${sql.json(targetedSnapshot as never)} WHERE id=${targetedId}`;
+      const targetedAttempt = await attemptModule.createAttempt(sql, targetedId, attemptIdentity(targetedSnapshot as never));
+      await noStartModule.recordGatewaySnapshotNoStart(sql, { jobId: targetedId,
+        attemptId: String(targetedAttempt.id), snapshot: targetedSnapshot });
+      await sql.begin(async rawTx => {
+        const tx = rawTx as unknown as typeof sql;
+        await coreModule.lockCanvasForConvergence(tx, canvasId);
+        await tx`SELECT id FROM jobs WHERE id=${targetedId} FOR UPDATE`;
+        await tx`UPDATE jobs SET status='failed', error='fixture: model switch only', finished_at=now()
+          WHERE id=${targetedId}`;
+        await attemptModule.settleAttemptTerminal(tx, targetedId, "failed", { reason: "model_switch" });
+      });
+      const targetedRerun = await post(targetedId, "rerun-current");
+      assert.equal(targetedRerun.statusCode, 200, targetedRerun.payload);
+      const [targetedRow] = await sql`SELECT agent_snapshot_json, status FROM jobs WHERE id=${targetedId}`;
+      assert.equal(targetedRow.status, "pending");
+      assert.deepEqual((targetedRow.agent_snapshot_json as Record<string, unknown>).environment,
+        { software: "openharmony", version: "2.0" },
+        "换模型重跑必须保留创建期冻结的目标环境");
+
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});
