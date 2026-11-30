@@ -204,6 +204,12 @@ test("#1320 重跑保留原快照的目标环境，非法/空值才用 Canvas �
       { name: "explore", model: "next-model" }),
     { name: "explore", model: "next-model", environment: { software: "openharmony", version: "2.0" } },
   );
+  // 旧快照只有 target_environment 时也要认，且优先于 Canvas 兜底（检索侧同口径）。
+  assert.deepEqual(
+    inheritSnapshotEnvironment({ target_environment: { software: "openharmony", version: "2.0" } },
+      { name: "explore" }, { software: "openharmony", version: "1.0" }),
+    { name: "explore", environment: { software: "openharmony", version: "2.0" } },
+  );
   // 缺失 / null / 空对象 / 非法形状都算没有可信环境，转用 Canvas 兜底。
   for (const missing of [undefined, null, {}, { software: 16 }, "openharmony:2.0", [] as unknown]) {
     assert.deepEqual(

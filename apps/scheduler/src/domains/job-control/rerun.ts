@@ -247,7 +247,10 @@ export function inheritSnapshotEnvironment<T extends object>(
   fallback?: FrozenEnvironment,
 ): T & { environment?: FrozenEnvironment } {
   // 原快照里的环境先按同一份校验规则读一次：非法形状不会被 `as` 原样带进新快照。
-  const environment = readFrozenEnvironment(previousEnvironment) ?? fallback;
+  const record = previousEnvironment && typeof previousEnvironment === "object" && !Array.isArray(previousEnvironment)
+    ? previousEnvironment as Record<string, unknown> : {};
+  const environment = readFrozenEnvironment(record.environment)
+    ?? readFrozenEnvironment(record.target_environment) ?? fallback;
   return environment === null || environment === undefined ? snapshot : { ...snapshot, environment };
 }
 
@@ -283,7 +286,10 @@ export async function resolveCurrentSnapshotForExistingJob(
   const snapshotBefore = objectValue(job.agent_snapshot_json);
   // 只校验一次：null / 空对象 / 非法形状都算「没有可信环境」，此时才去看 Canvas；
   // 判据与最终写入的值来自同一个结果，不会出现「判断说有、写进去是坏的」。
-  const inheritedEnvironment = readFrozenEnvironment(snapshotBefore.environment);
+  // 检索侧按 environment → 旧 target_environment 的顺序读；重跑必须一致，
+  // 否则只有旧字段的 2.0 快照会被 Canvas 的 1.0 覆盖（评审 r2）。
+  const inheritedEnvironment = readFrozenEnvironment(snapshotBefore.environment)
+    ?? readFrozenEnvironment(snapshotBefore.target_environment);
   const canvasEnvironment = inheritedEnvironment === null
     ? (await freezeSnapshotEnvironment(tx, String(job.canvas_id), {} as Record<string, never>)).environment
     : undefined;
