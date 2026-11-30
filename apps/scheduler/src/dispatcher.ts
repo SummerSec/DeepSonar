@@ -1070,10 +1070,15 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     const frozenAssets = snapshot.shared_assets ?? [];
     if (useReal && frozenAssets.length > 0) {
       // 拷贝可能远超 provision 预算：写专用进度标记（不用 heartbeat_at，
-      // 否则任何普通心跳都会重起 provision 预算），Reaper 只认这个标记（#1315）。
-      await sql`UPDATE jobs SET payload_json = payload_json || jsonb_build_object(
-                  'provision_progress_at', ${new Date().toISOString()}::text)
-                WHERE id = ${jobId} AND status IN ('claimed','provisioning')`;
+      // 否则任何普通心跳都会重起 provision 预算），并在拷贝期间周期性刷新，
+      // 让 Reaper 看到的是「复制仍在推进」而不是「准备开始」（#1315 评审 r2）。
+      const noteCopyProgress = async (): Promise<void> => {
+        await sql`UPDATE jobs SET payload_json = payload_json || jsonb_build_object(
+                    'provision_progress_at', ${new Date().toISOString()}::text)
+                  WHERE id = ${jobId} AND status IN ('claimed','provisioning')`;
+      };
+      await noteCopyProgress();
+      const copyProgressTimer = setInterval(() => { void noteCopyProgress().catch(() => {}); }, 15_000);
       const files = [];
       for (const asset of frozenAssets) {
         files.push({
@@ -1083,9 +1088,10 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       }
       // Blob IO above holds no SQL transaction/asset lock; the private session
       // below stays reserved through helper prepare, runner mount and binding.
-      sharedAssetsGeneration = randomUUID();
-      sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
-      sharedAssetsVolumeName = await sharedAssetsVolumeManager.prepare({
+      try {
+        sharedAssetsGeneration = randomUUID();
+        sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
+        sharedAssetsVolumeName = await sharedAssetsVolumeManager.prepare({
         jobId,
         generation: sharedAssetsGeneration,
         assertCurrent: sharedAssetsPreparation.assertCurrent,
@@ -1095,7 +1101,12 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
           // SAFETY: shared_assets 的公开形状就是记录数组（快照由共享资产投影写入）。
           assets: frozenAssets as unknown as Array<Record<string, unknown>>,
         }),
-      });
+        });
+      } finally {
+        clearInterval(copyProgressTimer);
+        // 结束也要落一次，证明拷贝确实走到了末尾。
+        await noteCopyProgress().catch(() => {});
+      }
     }
     await sharedAssetsPreparation?.assertCurrent();
     if (useReal) {

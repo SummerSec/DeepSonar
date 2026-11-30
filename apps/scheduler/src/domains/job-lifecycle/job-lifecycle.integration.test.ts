@@ -119,13 +119,21 @@ if (!testDatabaseUrl) {
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === heartbeatOnlyId), true,
         "只有心跳、没有拷贝进度的旧 claimed 仍必须收口");
 
+      // 未来时间戳不得被当成进度延长预算（评审 r2）。
+      const futureMarkerId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '4000 seconds',
+                payload_json = ${sql.json({ provision_progress_at: new Date(Date.now() + 3_600_000).toISOString() })}
+                WHERE id = ${futureMarkerId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === futureMarkerId), true,
+        "未来时间戳不能被当成拷贝进度");
+
       const staleClaimId = await insertJob("pending");
       await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '4000 seconds',
                 payload_json = '{}'::jsonb WHERE id = ${staleClaimId}`;
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === staleClaimId), true,
         "没有任何进度的旧 claimed 必须照旧判超时");
       // 两个夹具必须收干净，否则后面整段生命周期的集合断言会被它们污染。
-      await sql`DELETE FROM jobs WHERE id = ANY(${[progressId, staleClaimId, heartbeatOnlyId]}::uuid[])`;
+      await sql`DELETE FROM jobs WHERE id = ANY(${[progressId, staleClaimId, heartbeatOnlyId, futureMarkerId]}::uuid[])`;
       assert.equal(orphanedIds.has(orphanId), true, "expired lease without heartbeat or events is orphaned");
       assert.equal(orphanedIds.has(heartbeatGuardId), false, "fresh heartbeat after expired lease is kept");
       assert.equal(orphanedIds.has(eventGuardId), false, "fresh event after expired lease is kept");

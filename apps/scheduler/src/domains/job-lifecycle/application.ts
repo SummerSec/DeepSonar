@@ -278,6 +278,8 @@ export function createSqlJobLifecycleApplication(
             AND GREATEST(claimed_at, COALESCE(
               CASE WHEN payload_json #>> '{provision_progress_at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
                     AND pg_input_is_valid(payload_json #>> '{provision_progress_at}', 'timestamptz')
+                   AND (payload_json #>> '{provision_progress_at}')::timestamptz <= now()
+                   AND (payload_json #>> '{provision_progress_at}')::timestamptz >= claimed_at
                    THEN (payload_json #>> '{provision_progress_at}')::timestamptz END,
               claimed_at)) + (
               COALESCE(
