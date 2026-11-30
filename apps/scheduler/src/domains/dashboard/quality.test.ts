@@ -222,3 +222,9 @@ test("#1260 质量页 Jobs 查询只投影策略键，不再搬整份快照与 p
   assert.match(source, /'scheduling_purpose', payload_json->'scheduling_purpose'/u,
     "payload 投影必须保留重放需要的键");
 });
+test("#1260 投影不得递归删空：trigger 内部的值必须原样保留", () => {
+  const source = readFileSync(new URL("./quality.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /jsonb_strip_nulls\(/u,
+    "jsonb_strip_nulls 会递归删除嵌套 null，使 trigger/runtime_image 与冻结输入不等价");
+  assert.match(source, /WHERE value IS NOT NULL/u, "只允许在顶层过滤空键");
+});
