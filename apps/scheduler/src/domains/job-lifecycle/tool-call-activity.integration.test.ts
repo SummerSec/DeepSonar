@@ -37,15 +37,22 @@ test("#1304 238 对密集短调用必须真实落库且最终标记被清除", {
       record("started", "Bash", callId);
       record("completed", "Bash", callId);
     }
-    // 记录器内部是「投递即写」，等最后一次 payload 落库。
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // 记录器写库是异步投递：有界轮询到终态，不用固定 sleep 赌 CI 负载。
+    const readActivity = async () => {
+      const [row] = await sql`
+        SELECT payload_json #>> '{runtime_activity,inflight_tool}' AS inflight,
+               payload_json #>> '{runtime_activity,phase}' AS phase
+        FROM jobs WHERE id = ${jobId}`;
+      return row;
+    };
+    let row = await readActivity();
+    for (let attempt = 0; attempt < 100 && row.phase !== "completed"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      row = await readActivity();
+    }
 
     assert.equal(emitted, 476, "238 对短调用必须各投递一次 started 与 completed");
 
-    const [row] = await sql`
-      SELECT payload_json #>> '{runtime_activity,inflight_tool}' AS inflight,
-             payload_json #>> '{runtime_activity,phase}' AS phase
-      FROM jobs WHERE id = ${jobId}`;
     assert.equal(row.inflight, null, "最后一对完成后不得残留 in-flight 标记");
     assert.equal(row.phase, "completed", "最终阶段必须记为 completed");
   } finally {
