@@ -28,9 +28,15 @@ export function createToolCallActivityRecorder(options: ToolCallActivityOptions)
   let lastEmit = 0;
   return (phase: ToolCallPhase, toolName: string, callId?: string | null): void => {
     const summary = options.scrub(toolName);
+    const at = new Date();
+    // #1304：写入是并发 fire-and-forget，先到的 started 可能后落库。加一条单调
+    // 条件后只有「时间戳不早于已存时间戳」的写入生效，于是最后一对 completed
+    // 一定赢，运行中标记会在结束时被清空（toolCallActivityPatch 始终写
+    // toISOString()，定宽 UTC 字符串可直接按字典序比较）。
     void options.db`
-      UPDATE jobs SET payload_json = payload_json || ${options.db.json(toolCallActivityPatch(phase, summary) as never)}
-      WHERE id = ${options.jobId} AND status = 'running'`.catch(() => {});
+      UPDATE jobs SET payload_json = payload_json || ${options.db.json(toolCallActivityPatch(phase, summary, at) as never)}
+      WHERE id = ${options.jobId} AND status = 'running'
+        AND COALESCE(payload_json #>> '{runtime_activity,at}', '') <= ${at.toISOString()}`.catch(() => {});
     const key = callId && callId.trim() ? callId : toolName;
     const now = Date.now();
     // 同一 callId 的重复 started 只投递一次；没有 callId 时退回工具名，不能据此去重

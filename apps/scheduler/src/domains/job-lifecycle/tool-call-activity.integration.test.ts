@@ -89,3 +89,63 @@ test("#1304 238 对密集短调用每笔都落库，completed 不再被节流吞
     await deleteProjectsLeavingAuditShells(sql, [projectId]);
   }
 });
+
+/**
+ * #1304：并发写入下，运行中标记必须能被最后一对 completed 清掉。
+ *
+ * 现场问题不是「completed 没写」，而是 476 次 fire-and-forget UPDATE 无序落库，
+ * 先到的 started 可能后落库，于是标记长期留在 Bash 上。写入加单调条件后，
+ * 只有时间戳不早于已存值的写入生效，最后一对 completed 必然赢。
+ */
+test("#1304 并发写入下最终运行中标记必须被清空（单调生效）", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+  process.env.DATABASE_URL = databaseUrl;
+  process.env.AGENT_MODE = "fake";
+  const { migrate, sql } = await import("../../db.js");
+  const { createToolCallActivityRecorder } = await import("./tool-call-activity.js");
+  const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+  await migrate();
+
+  const projectId = randomUUID();
+  const canvasId = `tool-call-monotonic-${randomUUID()}`;
+  const jobId = randomUUID();
+  try {
+    await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'tool-call-monotonic')`;
+    await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'tool-call-monotonic')`;
+    await sql`
+      INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
+      VALUES (${jobId}, ${projectId}, ${canvasId}, 'explore', 'running', '{}'::jsonb, ${sql.json({} as never)})`;
+
+    const record = createToolCallActivityRecorder({
+      db: sql,
+      jobId,
+      emit: () => undefined,
+      scrub: (tool: string) => tool,
+    });
+
+    // 238 对短调用，callId 各不相同，全部落在 20 秒节流窗口内。
+    for (let i = 0; i < 238; i += 1) {
+      const callId = `call-${i}`;
+      record("started", "Bash", callId);
+      record("completed", "Bash", callId);
+    }
+
+    let inflight: string | null = "未读取";
+    let phase: string | null = null;
+    for (let i = 0; i < 100; i += 1) {
+      const [row] = await sql`
+        SELECT payload_json #>> '{runtime_activity,inflight_tool}' AS inflight,
+               payload_json #>> '{runtime_activity,phase}' AS phase
+        FROM jobs WHERE id = ${jobId}`;
+      inflight = row.inflight === null ? null : String(row.inflight);
+      phase = row.phase === null ? null : String(row.phase);
+      if (inflight === null && phase === "completed") break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(inflight, null, "最后一对 completed 之后运行中标记必须被清空，不能被先到的 started 覆盖");
+    assert.equal(phase, "completed", "最终相位必须是 completed");
+  } finally {
+    await sql`DELETE FROM jobs WHERE id = ${jobId}`;
+    await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
+    await deleteProjectsLeavingAuditShells(sql, [projectId]);
+  }
+});
