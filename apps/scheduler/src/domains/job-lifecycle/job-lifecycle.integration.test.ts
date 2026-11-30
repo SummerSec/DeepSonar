@@ -115,6 +115,8 @@ if (!testDatabaseUrl) {
                 heartbeat_at = NULL WHERE id = ${staleClaimId}`;
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === staleClaimId), true,
         "没有任何进度的旧 claimed 必须照旧判超时");
+      // 两个夹具必须收干净，否则后面整段生命周期的集合断言会被它们污染。
+      await sql`DELETE FROM jobs WHERE id = ANY(${[progressId, staleClaimId]}::uuid[])`;
       assert.equal(orphanedIds.has(orphanId), true, "expired lease without heartbeat or events is orphaned");
       assert.equal(orphanedIds.has(heartbeatGuardId), false, "fresh heartbeat after expired lease is kept");
       assert.equal(orphanedIds.has(eventGuardId), false, "fresh event after expired lease is kept");
