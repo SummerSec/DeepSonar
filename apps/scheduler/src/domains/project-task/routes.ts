@@ -47,6 +47,7 @@ import {
   freezeSnapshotDeviceRequirement,
   releaseDeviceLeasesForJobQuietly,
 } from "../device/index.js";
+import { freezeSnapshotEnvironment } from "../../snapshot-environment.js";
 import { recordJobSharedAssets } from "../shared-assets/index.js";
 import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
 import { runtimeImageHttpError } from "../../runtime-images.js";
@@ -102,6 +103,11 @@ const CreateTaskBody = z.object({
   /** 真实设备接入（#495）：声明设备需求，冻结进 Job 快照；需项目先 opt-in。 */
   device: DeviceRequirement.optional(),
   seed_finding_ids: z.array(z.string().uuid()).max(MAX_TASK_SEED_FINDINGS).optional(),
+  /** #1219：目标环境（software/version）。创建期写入 Canvas target 并冻结进 Job 快照。 */
+  environment: z.object({
+    software: z.string().trim().min(1).max(80).optional(),
+    version: z.string().trim().min(1).max(80).optional(),
+  }).strict().optional(),
   /** ISO-8601 timestamptz; omit for immediate start. Wins over schedule_beijing_8am. */
   scheduled_start_at: z.string().datetime().optional(),
   /** When true (and scheduled_start_at omitted), start at next 08:00 Asia/Shanghai. */
@@ -441,6 +447,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         ...(body.finding_protocol ? { finding_protocol: body.finding_protocol } : {}),
         ...(body.allow_egress !== undefined ? { network_policy: { allow_egress: body.allow_egress } } : {}),
         ...(body.device !== undefined ? { device_requirement: body.device } : {}),
+        ...(body.environment !== undefined ? { target_environment: body.environment } : {}),
         ...(body.runtime_profile !== undefined ? { runtime_profile: body.runtime_profile } : {}),
         ...(schedule ? { schedule } : {}),
       } satisfies Record<string, unknown>;
@@ -1309,7 +1316,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       if (seedFindings.length > 0) {
         payload.related_finding_ids = seedFindings.map((seed) => seed.id);
       }
-      const snapshot = await freezeSnapshotDeviceRequirement(
+      let snapshot = await freezeSnapshotDeviceRequirement(
         // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
         tx as unknown as typeof sql,
         projectId,
@@ -1328,6 +1335,8 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
           ),
         ),
       );
+  // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
+      snapshot = await freezeSnapshotEnvironment(tx as unknown as typeof sql, canvasId, snapshot);
       // Freeze before the destructive reset; invalid configuration preserves the old canvas.
       const { snapshotWithKnobs: runtimeSnapshot, knobs } = await freezeJobRuntimeConfiguration(
         // SAFETY: postgres.js transaction handles have the same tagged-template interface.

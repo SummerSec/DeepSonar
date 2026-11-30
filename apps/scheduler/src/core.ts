@@ -38,6 +38,7 @@ import {
 } from "./domains/role-runtime-snapshot/index.js";
 import { transitionJob as applyJobTransition } from "./domains/job-lifecycle/index.js";
 import { freezeSnapshotDeviceRequirement } from "./domains/device/index.js";
+import { freezeSnapshotEnvironment } from "./snapshot-environment.js";
 import {
   createEventIngestionApplication,
   createEventIngestionSideEffectApplication,
@@ -989,6 +990,7 @@ export async function createJobInTransaction(tx: Tx, input: CreateJobInput, assi
       { trustedTargetAuthorization: input.targetAuthorization },
     ),
   );
+  snapshot = await freezeSnapshotEnvironment(tx as unknown as typeof sql, input.canvasId, snapshot);
   const taskContract = snapshot.task_contract;
   if (taskContract && targetAuthorizationRequired(taskContract)) {
     const authorization = targetAuthorizationSnapshot((snapshot as unknown as Record<string, unknown>).target_authorization);

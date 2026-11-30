@@ -1,5 +1,6 @@
 import type { SubmitTaskKnowledgeSuggestionPayload } from "@deepsonar/shared-types";
 import { registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
+import { canonicalDeclaration } from "./software-version.js";
 import { canonical, sha256, type KnowledgeDb } from "./types.js";
 
 type SuggestionItem = SubmitTaskKnowledgeSuggestionPayload["items"][number];
@@ -51,6 +52,11 @@ export async function ingestTaskKnowledgeSuggestions(
     if (item.kind !== "memory") continue;
     const index = items.indexOf(item);
     const logicalKey = taskKnowledgeLogicalKey(item.title);
+    const target = targets[index] ?? null;
+    // 修订只改正文时必须继承已有的适用声明与普通关键词，否则 v2 会被当成通用知识。
+    // 没有修订目标时不借用别人的关键词：同项目同 logical_key 的 Skill 可以合法存在。
+    const keywords = mergeTaskKeywords(
+      target ? await readExistingKeywords(tx, owner.projectId, target) : [], item.scope);
     const sources = [
       ...item.evidence_refs.map((ref, position) => ({ kind: ref.kind, ref: ref.ref,
         integrity_hash: evidenceHashes[index]?.[position] ?? null })),
@@ -59,12 +65,12 @@ export async function ingestTaskKnowledgeSuggestions(
     // 版本 CAS 字节必须是完整的 KnowledgeCandidate（strict）：来源与任务归属单独进
     // sources_json，不能混进正文，否则读取侧 KnowledgeCandidate.parse 会直接拒绝。
     const blob = await writeKnowledgeBlob(tx, { kind: "memory", logical_key: logicalKey,
-      title: item.title.slice(0, 200), keywords: [item.scope.slice(0, 80)], content: item.content });
+      title: item.title.slice(0, 200), keywords, content: item.content });
     await registerKnowledgeBlob(tx, blob.hash, blob.bytes);
     const governanceHash = sha256(canonical({ project_id: owner.projectId, job_id: owner.jobId,
       attempt_id: owner.attemptId, operation: "submit_task_knowledge_suggestion", logical_key: logicalKey,
       content_hash: blob.hash }));
-    const resolution = await resolveIngestItem(tx, owner, { target: targets[index] ?? null,
+    const resolution = await resolveIngestItem(tx, owner, { target,
       logicalKey, title: item.title, scope: item.scope, hash: blob.hash });
     if (resolution.kind === "skip") {
       outcomes.push(resolution.outcome);
@@ -75,8 +81,11 @@ export async function ingestTaskKnowledgeSuggestions(
       (project_id,item_id,version,content_sha256,creator_job_id,creator_attempt_id,sources_json,governance_hash)
       VALUES(${owner.projectId},${itemId},${version},${blob.hash},${owner.jobId},${owner.attemptId},
         ${tx.json(sources)},${governanceHash}) RETURNING id`;
+    // 适用声明随活动版本一起换：目录从条目拿 keywords_json，不同步会把新正文配旧适用版本。
+    // 已冻结的目录是历史快照，不回写。
     await tx`UPDATE project_knowledge_items SET active_version_id=${String(created?.id)},status='active',
-      title=${item.title.slice(0, 200)},generation=generation+1,updated_at=now()
+      title=${item.title.slice(0, 200)},keywords_json=${tx.json(keywords)},
+      generation=generation+1,updated_at=now()
       WHERE project_id=${owner.projectId} AND id=${itemId}`;
     outcomes.push({ item_ref: itemId, version_ref: String(created?.id), version,
       logical_key: itemKey, outcome: mode });
@@ -146,4 +155,47 @@ async function resolveRevisionTarget(
     FROM project_knowledge_versions WHERE item_id=${target.item_ref}`;
   return { kind: "use", itemId: target.item_ref, itemKey: currentKey,
     version: Number(number?.next ?? 1), mode: "revised" };
+}
+
+/**
+ * 修订时的关键词合并：显式给 `sw:` 声明才算修改适用范围，普通 scope 只当作补充关键词，
+ * 既有的适用声明与普通关键词都要继承——否则「只修正文」会把 16.0 限制抹成通用知识。
+ */
+export function mergeTaskKeywords(existing: readonly string[], scope: string): string[] {
+  const clean = (value: string) => value.trim().slice(0, 80);
+  const scopeValue = clean(scope);
+  const next = canonicalDeclaration(scopeValue);
+  // 看起来像声明但不合法（如 "sw:"）：保留旧范围，不把它当普通关键词，更不能因此放宽。
+  const malformed = next === null && /^sw:/iu.test(scopeValue);
+  const kept: string[] = [];
+  const ordinary: string[] = [];
+  const invalid: string[] = [];
+  for (const value of existing.map(clean)) {
+    if (!value) continue;
+    const declared = canonicalDeclaration(value);
+    if (declared) { if (!kept.includes(declared)) kept.push(declared); continue; }
+    // 声明写错的词原样留着：检索会把它判成「未知」，不会变成通用知识。
+    if (/^sw:/iu.test(value)) { if (!invalid.includes(value)) invalid.push(value); continue; }
+    ordinary.push(value);
+  }
+  const declarations = next ? [next] : kept;
+  const extras = next
+    ? [...invalid, ...ordinary]
+    : malformed
+      // 已有合法声明时以旧范围为准；只有完全新建才把写错的词留下当「未知」标记。
+      ? (kept.length > 0 ? [...invalid, ...ordinary] : [...invalid, scopeValue, ...ordinary])
+      : scopeValue ? [...invalid, ...ordinary, scopeValue] : [...invalid, ...ordinary];
+  const merged: string[] = [];
+  for (const value of [...declarations, ...extras]) if (!merged.includes(value)) merged.push(value);
+  return merged.slice(0, 20);
+}
+
+/** 读条目当前关键词；没有条目（新建）时返回空，新建仍只写这次 scope。 */
+async function readExistingKeywords(
+  db: KnowledgeDb, projectId: string, target: IngestTarget,
+): Promise<string[]> {
+  const [row] = await db`SELECT keywords_json FROM project_knowledge_items
+    WHERE project_id=${projectId} AND id=${target.item_ref} AND kind='memory'`;
+  const value = row?.keywords_json;
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }

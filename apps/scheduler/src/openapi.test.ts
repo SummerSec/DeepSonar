@@ -221,3 +221,22 @@ test("#1264 人工处置请求体把 evidence_refs 写成正式 schema", () => {
   assert.equal(evidence.maxItems, 10);
   assert.deepEqual(evidence.items, { type: "string", format: "uuid" });
 });
+
+test("#1219 create task OpenAPI declares the optional environment object", () => {
+  const document = buildOpenApiDocument();
+  const paths = document.paths as Record<string, Record<string, any>>;
+  const body = paths["/projects/{id}/tasks"]?.post?.requestBody;
+  const schema = body?.content?.["application/json"]?.schema ?? {};
+  const environment = schema.properties?.environment;
+  assert.ok(environment, "生成的客户端必须能拿到 environment 字段");
+  assert.equal(environment.type, "object");
+  assert.equal(environment.additionalProperties, false);
+  assert.deepEqual(Object.keys(environment.properties ?? {}).sort(), ["software", "version"]);
+  for (const key of ["software", "version"]) {
+    const field = environment.properties[key];
+    assert.equal(field.type, "string");
+    assert.equal(field.minLength, 1);
+    assert.equal(field.maxLength, 80);
+  }
+  assert.equal((schema.required ?? []).includes("environment"), false, "environment 必须可选");
+});

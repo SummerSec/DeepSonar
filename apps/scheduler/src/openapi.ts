@@ -1033,6 +1033,16 @@ const OPS: Op[] = [
           items: { type: "string", format: "uuid" },
           description: "仅 compose 可用；同项目、未否定处置的具体 Finding UUID（含 pending 等未确认状态）",
         },
+        environment: {
+          type: "object",
+          additionalProperties: false,
+          description:
+            "可选目标环境（#1219）：software / version 各 1–80 字符，未知子字段会被拒。创建期写入 Canvas target 并冻结进 Job 快照，知识检索按它判定适用性（Web 表单暂未接入，API 调用可直接传）。",
+          properties: {
+            software: { type: "string", minLength: 1, maxLength: 80 },
+            version: { type: "string", minLength: 1, maxLength: 80 },
+          },
+        },
         scheduled_start_at: {
           type: "string",
           format: "date-time",

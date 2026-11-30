@@ -50,6 +50,20 @@ project、Job、Attempt、actor 和 assignment 均由平台推导，不接受请
 
 控制 token 终态失效。历史回执通过 `GET /projects/:id/knowledge/receipts?job_id=...` 或 receipt 详情，以项目管理身份读取；不会为查回执延长执行 token。动态目录读取不使用进程内结果缓存，避免旧成功响应绕过撤销。
 
+### 按适用软件版本检索（#1219）
+
+知识条目可以用关键字声明适用范围，两种写法都接受：`sw:<software>:<version>`（推荐，同一项目里两个同名版本也能区分）与历史写法 `sw:<version>`（只约束版本）。
+
+检索的可信上下文**只**来自本 Job 冻结快照的 `environment` / `target_environment`（`{software, version}`），检索契约不接受调用方自带版本：快照只有软件、没有版本时，版本声明条目仍是「未知」；没有软件标识时，`sw:<version>` 这类无标识条目算「未知」而不是「适用」。判定三态：
+
+- **适用**：条目没有声明，或声明的软件与版本和可信上下文一致；默认推荐里正常返回。
+- **不适用**：声明与可信上下文冲突（含另一软件的同版本号），默认推荐必须排除。
+- **未知**：条目有版本约束但当前没有可信上下文（或只有版本、缺软件标识）；仍然可查，但返回时带 `applicability: "unknown"`，由 Agent 自己判断要不要按历史参考，平台不冒充「已验证适用」。
+
+只更换模型不改变适用性：模型不在匹配键里。游标绑定把上下文计入，避免跨环境复用游标。
+
+**范围（本轮）**：只交付 API 能力——创建任务接口接受结构化 `environment` 并冻结进 Canvas target 与 Job 快照；Web 任务页与首页快速开始还没有传该字段，因此普通用户在界面创建的任务通常得到「未知」。Web 接入与界面展示留在 `#1219`，不在本能力里宣称已验证。
+
 ## Knowledge/Skill 拒绝反馈（#903 切片）
 
 知识领域拒绝沿 `KnowledgeOperationError` → `PlatformRuntimeHandlerError` → Control HTTP 的既有 `RepairFeedback` 返回；保留稳定 `code`、`category`、可选字段 `path` 和领域 `next_action`，不在 runtime/HTTP 边界仅按 422 重新推断为可修正。Agent 工具响应消费同一反馈，不建立平行错误协议。
