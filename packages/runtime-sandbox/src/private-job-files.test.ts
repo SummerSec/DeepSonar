@@ -4,7 +4,7 @@ import { execFile, spawn } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { PRIVATE_JOB_FILES_SCRIPT, materializePrivateJobFiles, privateCredentialEnvironment } from "./private-job-files.js";
+import { PRIVATE_JOB_FILES_SCRIPT, materializePrivateJobFiles, privateCredentialEnvironment, privateFilesDeadlineMs } from "./private-job-files.js";
 import { CLAUDE_PRIVATE_KEY_HELPER_SOURCE, PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
 import { privateJobFixture } from "./private-job-fixture.js";
 import type { RuntimeHost, RuntimeProcess } from "./runtime-host.js";
@@ -451,4 +451,34 @@ test("#1311 超时后迟到的句柄不写入、只清理一次", async () => {
     if (previous === undefined) delete process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
     else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = previous;
   }
+});
+
+test("#1311 清理同步抛错不得把超时改成协议异常，也不回显原始信息", async () => {
+  const previous = process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+  process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = "100";
+  try {
+    const host = { runAsync: () => new Promise((resolve) => setTimeout(() => resolve({
+      async *[Symbol.asyncIterator]() { yield { type: "exit", exitCode: 0 }; },
+      write: async () => {},
+      kill: () => { throw new Error("kill 同步失败 synthetic-${'x'}"); },
+    }), 250)) };
+    await assert.rejects(
+      materializePrivateJobFiles(host as never, { "control-token": token }),
+      (error: Error) => {
+        assert.match(error.message, /^PRIVATE_JOB_FILES_REJECTED reason=timeout/u, "主错误必须是超时");
+        assert.ok(!error.message.includes("kill 同步失败"), "不得回显清理失败原文");
+        return true;
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  } finally {
+    if (previous === undefined) delete process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+    else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = previous;
+  }
+});
+
+test("#1311 截止时间只允许收紧，不接受放宽到 15 秒以上", () => {
+  assert.equal(privateFilesDeadlineMs({ DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS: "60000" }), 15_000);
+  assert.equal(privateFilesDeadlineMs({ DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS: "100" }), 100);
+  assert.equal(privateFilesDeadlineMs({}), 15_000);
 });

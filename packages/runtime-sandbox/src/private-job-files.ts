@@ -203,10 +203,10 @@ function privateFilesRejected(
  */
 const rejectedByProtocol = new WeakSet<Error>();
 
-/** 协议截止时间默认 15s；测试与排障可用环境变量收紧到 100ms 起（#1311）。 */
+/** 协议截止时间默认 15s；环境变量只能**收紧**到 100ms..15s，不能放宽（#1311 评审 r4）。 */
 export function privateFilesDeadlineMs(env: Record<string, string | undefined> = process.env): number {
   const raw = Number(env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS);
-  return Number.isSafeInteger(raw) && raw >= 100 && raw <= 60_000 ? raw : 15_000;
+  return Number.isSafeInteger(raw) && raw >= 100 && raw < 15_000 ? raw : 15_000;
 }
 
 async function runPrivateFileProtocol(
@@ -226,7 +226,9 @@ async function runPrivateFileProtocol(
   const killOnce = async (): Promise<void> => {
     const late = process;
     process = undefined;
-    await late?.kill().catch(() => {});
+    // 覆盖同步抛错（同步 throw 不会被 .catch 接到）与异步拒绝：清理失败既不覆盖主错误，
+    // 也不把宿主原始信息带出来；发起清理一次不等于清理成功。
+    try { await late?.kill(); } catch { /* 忽略：清理失败不影响主错误归因 */ }
   };
   // #1311：截止时间必须覆盖整个操作。此前从 runAsync 返回后才开始计时，
   // 宿主启动慢、或启动阶段卡住时永远等不到 15 秒边界。
