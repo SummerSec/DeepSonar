@@ -150,6 +150,11 @@ if (!testDatabaseUrl) {
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === expiredProgressId), true,
         "窗口内但已超预算的进度标记仍必须收口");
 
+      // 这些夹具是 claimed 状态，留到后面会让整生命周期断言从 Set(2) 变 Set(3)，用完即删。
+      await sql`DELETE FROM jobs WHERE id = ANY(${
+        [progressId, heartbeatOnlyId, futureMarkerId, runawayId, expiredProgressId]
+      }::uuid[])`;
+
       const waitingFreshId = await insertJob("waiting_human");
       await sql`
         INSERT INTO events (job_id, event_id, job_seq, type, payload_json, created_at)
