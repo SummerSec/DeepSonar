@@ -119,9 +119,12 @@ function jaccard(left: Set<string>, right: Set<string>): number {
 }
 
 function locationParts(location: string | null | undefined): { exact: string; file: string } {
-  const normalized = normalizeResearchText(location);
-  const file = normalized.replace(/:\d+(?::\d+)?$/, "");
-  return { exact: normalized, file };
+  // 行号必须在归一化之前剥掉：归一化会删除冒号，之后再想去掉 `:行号` 永远匹配不到。
+  const raw = String(location ?? "").trim();
+  return {
+    exact: normalizeResearchText(raw),
+    file: normalizeResearchText(raw.replace(/:\d+(?::\d+)?$/u, "")),
+  };
 }
 
 export function semanticSimilarity(left: ResearchCandidate, right: ResearchCandidate): number {
