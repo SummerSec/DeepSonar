@@ -280,9 +280,12 @@ test("#1032 trusted readers reject arbitrary paths and missing file sources", as
 });
 
 /** #1311：私有文件协议的 5 种失败必须各自可辨识，且不泄漏文件名与凭据。 */
+/** 替身失败输出里真的写入一段"像凭据"的文本：负向断言必须对真实出现过的内容生效。 */
+const FAIL_SECRET = "synthetic-fail-secret-e7c1";
+
 function fakeHost(chunks: Array<Record<string, unknown>>, failAfterFirst = false): RuntimeHost {
   const fail: Array<Record<string, unknown>> = [
-    { type: "stderr", chunk: "boom" },
+    { type: "stderr", chunk: `boom ${FAIL_SECRET}` },
     { type: "exit", exitCode: 3 },
   ];
   let runs = 0;
@@ -323,11 +326,15 @@ test("#1311 三个后续阶段同样不带自由文本", async () => {
   for (const [label, invoke] of [
     ["check", () => created.check()],
     ["cleanup", () => created.cleanup()],
+    ["installPiAuth", () => created.installPiAuth()],
   ] as const) {
     await assert.rejects(invoke,
       (error: Error) => {
         assert.match(error.message, /^PRIVATE_JOB_FILES_REJECTED reason=/u);
         assert.ok(!error.message.includes(secret), `${label} 不得带出凭据原文`);
+        // 替身 stderr 里确实出现过这些内容：错误文本必须只留代码定义的字段。
+        assert.ok(!error.message.includes(FAIL_SECRET), `${label} 不得带出 stderr 原文`);
+        assert.ok(!/boom/u.test(error.message), `${label} 不得带出 stderr 自由文本`);
         return true;
       });
   }
