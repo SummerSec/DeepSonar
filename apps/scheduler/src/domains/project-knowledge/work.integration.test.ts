@@ -530,22 +530,32 @@ test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批�
     await db`UPDATE job_attempts SET status='timeout', finished_at=now() WHERE job_id=${legacy.jobId}`;
     await db`UPDATE jobs SET status='timeout', finished_at=now() WHERE id=${legacy.jobId}`;
 
+    // 归属标记必须在第一次 tick 之前写好：否则 drive 会另建知识 Canvas，回调按归属校验会失败，
+    // 「仍是 running」就不能证明退役让路。
+    await db`UPDATE canvases SET target_json = COALESCE(target_json, '{}'::jsonb)
+      || ${db.json({ knowledge_work_id: String(work.id) } as never)} WHERE id=${legacy.canvasId}`;
+
     const scheduler = schedulerFor(db);
     await scheduler.tick();
     const [beforeCallback] = await db`SELECT state,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
     assert.equal(beforeCallback!.state, "running", "带 assignment 的旧批次只能由终态回调收尾");
     assert.equal(String(beforeCallback!.active_job_id), String(legacy.jobId), "退役不得抢跑清指针");
 
-    // 生产路径：原 Canvas 上带着本次 work 的身份，回调在 Canvas-first 事务里按完整 Job 身份收尾；
-    // 之前只传 { id } 会跳过项目/Canvas 归属校验，证明不了归属正确时也让路。
-    await db`UPDATE canvases SET target_json = COALESCE(target_json, '{}'::jsonb)
-      || ${db.json({ knowledge_work_id: String(work.id) } as never)} WHERE id=${legacy.canvasId}`;
+    // 生产路径：与 drive 一致，先锁 Canvas，再按完整 Job 身份（含起止时间）调用收尾。
     const { onKnowledgeJobTerminal } = await import("./recovery.js");
-    const job = { id: legacy.jobId, project_id: legacy.projectId, canvas_id: legacy.canvasId };
-    const settled = await db.begin(async (tx) => onKnowledgeJobTerminal(tx as never, job, "timeout"));
+    const [jobRow] = await db`SELECT started_at, finished_at FROM jobs WHERE id=${legacy.jobId}`;
+    const job = { id: legacy.jobId, project_id: legacy.projectId, canvas_id: legacy.canvasId,
+      started_at: jobRow!.started_at, finished_at: jobRow!.finished_at };
+    const settled = await db.begin(async (tx) => {
+      await tx`SELECT id FROM canvases WHERE id=${legacy.canvasId} FOR UPDATE`;
+      return onKnowledgeJobTerminal(tx as never, job, "timeout");
+    });
     assert.equal(settled, true, "正确归属下回调必须认出这是自己的知识 Job");
     // 幂等：tick 若已先行收尾，后到的真实回调不得重复改状态或累加运行时长。
-    const again = await db.begin(async (tx) => onKnowledgeJobTerminal(tx as never, job, "timeout"));
+    const again = await db.begin(async (tx) => {
+      await tx`SELECT id FROM canvases WHERE id=${legacy.canvasId} FOR UPDATE`;
+      return onKnowledgeJobTerminal(tx as never, job, "timeout");
+    });
     assert.equal(again, true);
     const [afterCallback] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
     assert.equal(afterCallback!.state, "blocked");
