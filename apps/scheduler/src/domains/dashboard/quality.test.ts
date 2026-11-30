@@ -262,3 +262,16 @@ test("#1260 质量页 Jobs 查询走固定名观测，且不记录 SQL 文本", 
   assert.match(source, /timedQualityQuery\("jobs", \(\) => sql/u, "Jobs 查询必须走固定名观测");
   assert.doesNotMatch(source, /console\.(?:warn|error)\([^)]*SELECT/u, "日志里不得拼接 SQL 文本");
 });
+test("#1260 观测回调抛错不得改变查询结果或掩盖 SQLSTATE", async () => {
+  const boom = () => { throw new Error("synthetic logger failure"); };
+  assert.equal(await timedQualityQuery("events", async () => 9, boom), 9,
+    "日志回调抛错时成功查询仍必须成功");
+  await assert.rejects(
+    timedQualityQuery("rounds", async () => { throw Object.assign(new Error("synthetic sql"), { code: "57014" }); }, boom),
+    (error: Error & { code?: string }) => {
+      assert.equal(error.message, "synthetic sql", "必须保留原始 SQL 错误");
+      assert.equal(error.code, "57014", "必须保留 SQLSTATE");
+      return true;
+    },
+  );
+});

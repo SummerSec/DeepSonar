@@ -470,14 +470,22 @@ export async function timedQualityQuery<T>(
   name: string, run: () => Promise<T>, onEvent?: (event: QualityQueryEvent) => void,
 ): Promise<T> {
   const startedAt = performance.now();
+  // 观测绝不得改变查询结果：先拿到结果/错误，再在 try 之外报告，
+  // 且日志回调抛错只吞掉，不覆盖 SQL 错误与其 SQLSTATE（评审 r5）。
+  let value: T | undefined;
+  let failure: unknown;
   try {
-    const value = await run();
-    reportQualityQuery(qualityQueryEvent(name, performance.now() - startedAt), onEvent);
-    return value;
+    value = await run();
   } catch (error) {
-    reportQualityQuery(qualityQueryEvent(name, performance.now() - startedAt, error), onEvent);
-    throw error;
+    failure = error;
   }
+  try {
+    reportQualityQuery(qualityQueryEvent(name, performance.now() - startedAt, failure), onEvent);
+  } catch {
+    // 观测失败不是查询失败。
+  }
+  if (failure !== undefined) throw failure;
+  return value as T;
 }
 
 export async function loadQualityContext(
