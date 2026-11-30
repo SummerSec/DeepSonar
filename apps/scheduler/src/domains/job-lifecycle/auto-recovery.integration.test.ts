@@ -143,7 +143,10 @@ test("#1181 对账入口只挑未用过许可的终态 Job，且不改动被拒�
     const candidate = await seed({ confirm: true });
 
     const requeued: string[] = [];
-    const result = await reconcileAutoRecovery(sql, 10, async (jobId) => { requeued.push(jobId); });
+    const result = await reconcileAutoRecovery(sql, 10, async (jobId) => {
+      requeued.push(jobId);
+      return { kind: "requeued" };
+    });
 
     // 候选只可能是「已确认清理且未用过许可」那一个。
     assert.deepEqual(requeued, [candidate.jobId], "只有候选 Job 应进入重新入队端口");
@@ -202,9 +205,11 @@ test("#1181 入队被拒时不得算作恢复成功，且许可可再次使用",
               ${sql.json({ outcome: "confirmed", attempt_id: attemptId } as never)})`;
 
     // 第一次：入队被拒。
-    const rejected = await reconcileAutoRecovery(sql, 10, async () => {
-      throw new Error("GATEWAY_REQUEST_BUDGET_HISTORY_MISSING");
-    });
+    const rejected = await reconcileAutoRecovery(sql, 10, async () => ({
+      kind: "not_resumable",
+      status: "failed",
+      error_code: "GATEWAY_REQUEST_BUDGET_HISTORY_MISSING",
+    }));
     assert.deepEqual(rejected.resumed, [], "入队被拒不得出现在 resumed 里");
     const blocked = rejected.skipped.find((item) => item.jobId === jobId);
     assert.ok(blocked, "入队被拒必须出现在 skipped 里");
@@ -218,7 +223,10 @@ test("#1181 入队被拒时不得算作恢复成功，且许可可再次使用",
 
     // 第二次：同一次性库内换个可用端口，必须还能真正接续一次。
     const resumedAgain: string[] = [];
-    const recordResume = async (id: string): Promise<unknown> => { resumedAgain.push(id); return undefined; };
+    const recordResume = async (id: string): Promise<{ kind: string }> => {
+      resumedAgain.push(id);
+      return { kind: "requeued" };
+    };
     const second = await reconcileAutoRecovery(sql, 10, recordResume);
     assert.deepEqual(resumedAgain, [jobId], "释放后的许可必须允许下一次真正接续");
     assert.deepEqual(second.resumed, [jobId]);

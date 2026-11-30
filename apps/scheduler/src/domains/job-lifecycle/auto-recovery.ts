@@ -126,10 +126,16 @@ export interface AutoRecoveryResult {
  * 拿到许可后按「同一 Job、原冻结快照」重新入队：沿用原画布、沿用原截止时间
  * （不重置预算），且只接续一次。没拿到许可就什么都不做，交给人工。
  */
-export type RequeuePort = (jobId: string) => Promise<unknown>;
+/** requeueJob 的常规拒绝是「返回值」而不是异常，端口必须按返回值判定。 */
+export type RequeueOutcome = { kind?: string } & Record<string, unknown>;
+export type RequeuePort = (jobId: string) => Promise<RequeueOutcome | void>;
 
-const defaultRequeue: RequeuePort = (jobId) =>
-  requeueJob(jobId, "resume-frozen", undefined, { preserveDeadline: true });
+const defaultRequeue: RequeuePort = async (jobId) =>
+  // SAFETY: requeueJob 的返回是带 kind 的判别式结果，端口按同一形状消费。
+  (await requeueJob(jobId, "resume-frozen", undefined, { preserveDeadline: true })) as RequeueOutcome;
+
+/** 明确拒绝的 kind：事务已回滚，可以安全释放这次许可占位。 */
+const REJECTED_KINDS = new Set(["not_found", "not_resumable"]);
 
 export async function autoRecoverJob(
   db: typeof sql,
@@ -139,13 +145,7 @@ export async function autoRecoverJob(
   const decision = await decideAndClaimRecovery(db, jobId);
   if (!decision) return { resumed: false, reason: "任务不存在" };
   if (decision.verdict.action !== "resume_once") return { resumed: false, reason: decision.verdict.reason };
-  try {
-    await requeue(jobId);
-    return { resumed: true, reason: decision.verdict.reason };
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : "重新入队失败";
-    // 入队被拒绝不能报成恢复成功；同时释放这次占位，否则该 Job 会被永久判成
-    // 「已接续过一次」而再也无法恢复，也遮住真实拒绝原因。
+  const releaseClaim = async (detail: string) => {
     await db.begin(async (raw) => {
       // SAFETY: 事务句柄与连接句柄暴露同一套 tagged-template 接口，这里只写一条释放审计。
       const tx = raw as unknown as typeof sql;
@@ -154,8 +154,28 @@ export async function autoRecoverJob(
         VALUES ('system', 'scheduler', ${RECOVERY_RELEASED_ACTION}, 'job', ${jobId}, 'ok',
                 ${tx.json({ job_id: jobId, reason: detail })})`;
     }).catch(() => undefined);
+  };
+  let outcome: RequeueOutcome | void;
+  try {
+    outcome = await requeue(jobId);
+  } catch (error) {
+    // 异常不能证明「入队没有发生」（可能是提交结果不明）：既不报成功，也不解除
+    // 一次性保护，交给人工确认。
+    const detail = error instanceof Error ? error.message : "重新入队异常";
+    return { resumed: false, reason: `结果不明，需人工确认：${detail}` };
+  }
+  const kind = outcome?.kind;
+  if (kind && REJECTED_KINDS.has(kind)) {
+    const detail = typeof outcome?.error_code === "string" ? outcome.error_code : kind;
+    // 明确拒绝意味着事务已回滚，可以安全释放占位，避免该 Job 被永久判成已接续。
+    await releaseClaim(detail);
     return { resumed: false, reason: `入队被拒：${detail}` };
   }
+  if (!outcome) {
+    // 端口没有返回判别式结果，无法证明真的入队：按结果不明处理。
+    return { resumed: false, reason: "结果不明，需人工确认：端口未返回判别式结果" };
+  }
+  return { resumed: true, reason: decision.verdict.reason };
 }
 
 /**
