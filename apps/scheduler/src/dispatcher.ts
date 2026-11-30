@@ -1077,8 +1077,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
                     'provision_progress_at', ${new Date().toISOString()}::text)
                   WHERE id = ${jobId} AND status IN ('claimed','provisioning')`;
       };
-      await noteCopyProgress();
-      const copyProgressTimer = setInterval(() => { void noteCopyProgress().catch(() => {}); }, 15_000);
+      let copyProgressTimer: ReturnType<typeof setInterval> | undefined;
       const files = [];
       for (const asset of frozenAssets) {
         files.push({
@@ -1089,6 +1088,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       // Blob IO above holds no SQL transaction/asset lock; the private session
       // below stays reserved through helper prepare, runner mount and binding.
       try {
+        await noteCopyProgress();
+        copyProgressTimer = setInterval(() => { void noteCopyProgress().catch(() => {}); }, 15_000);
         sharedAssetsGeneration = randomUUID();
         sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
         sharedAssetsVolumeName = await sharedAssetsVolumeManager.prepare({
@@ -1103,7 +1104,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
         }),
         });
       } finally {
-        clearInterval(copyProgressTimer);
+        // 定时器在 try 内创建，finally 统一清理：拷贝前的任何失败都不会漏掉清理（评审 r5）。
+        if (copyProgressTimer) clearInterval(copyProgressTimer);
         // 结束也要落一次，证明拷贝确实走到了末尾。
         await noteCopyProgress().catch(() => {});
       }
