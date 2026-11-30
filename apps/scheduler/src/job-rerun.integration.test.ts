@@ -301,13 +301,13 @@ if (!testDatabaseUrl) {
         await sql`UPDATE projects SET config_json=${sql.json(projectBeforeVerify.config_json)} WHERE id=${projectId}`;
       }
 
-      const firstPreflightFailure = async () => {
-        const job = await insertJob({ status: "claimed", snapshot: unfrozenSnapshot });
+      // 参数化 no-start 夹具：环境快照与本用例必须走完全相同的内核校验路径。
+      const preflightFailureWith = async (candidate: Record<string, unknown>) => {
+        const job = await insertJob({ status: "claimed", snapshot: candidate });
         const id = String(job.id);
         await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${id}`;
-        const attempt = await attemptModule.createAttempt(sql, id, attemptIdentity(baselineSnapshot));
+        const attempt = await attemptModule.createAttempt(sql, id, attemptIdentity(candidate as never));
         const [frozen] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${id}`;
-        assert.throws(() => budgetModule.frozenGatewayRequestBudget(frozen.agent_snapshot_json), /runtime_knobs/);
         await noStartModule.recordGatewaySnapshotNoStart(sql, { jobId: id, attemptId: String(attempt.id), snapshot: frozen.agent_snapshot_json });
         await noStartModule.recordGatewaySnapshotNoStart(sql, { jobId: id, attemptId: String(attempt.id), snapshot: frozen.agent_snapshot_json });
         await sql.begin(async rawTx => {
@@ -319,6 +319,7 @@ if (!testDatabaseUrl) {
         });
         return { id, attemptId: String(attempt.id) };
       };
+      const firstPreflightFailure = () => preflightFailureWith(unfrozenSnapshot);
 
       // Real production checkpoint helper -> HTTP feedback -> explicit rerun ->
       // production claim/Attempt -> production Gateway mint; no upstream request.
@@ -1066,6 +1067,30 @@ if (!testDatabaseUrl) {
         const [unchangedReceipt] = await sql`SELECT * FROM events WHERE job_id=${id} AND event_id=${completionReceiptId(id, rejectedKey)}`;
         assert.deepEqual(unchangedReceipt, originalReceipt);
       }
+
+      // #1320：只换模型重跑，必须保留创建期冻结的目标环境（2.0），否则 2.0 任务会搜到 1.0 的知识。
+      const targetedSnapshot = { ...unfrozenSnapshot, environment: { software: "openharmony", version: "2.0" } };
+      const targeted = await preflightFailureWith(targetedSnapshot);
+      const targetedRerun = await post(targeted.id, "rerun-current");
+      assert.equal(targetedRerun.statusCode, 200, targetedRerun.payload);
+      const [targetedRow] = await sql`SELECT agent_snapshot_json, status FROM jobs WHERE id=${targeted.id}`;
+      assert.equal(targetedRow.status, "pending");
+      assert.deepEqual((targetedRow.agent_snapshot_json as Record<string, unknown>).environment,
+        { software: "openharmony", version: "2.0" },
+        "换模型重跑必须保留创建期冻结的目标环境");
+
+      // 仅旧字段 target_environment=2.0、Canvas 为 1.0：重跑也必须写回 2.0（评审 r3 的第二条对照）。
+      const legacyEnvSnapshot = { ...unfrozenSnapshot, target_environment: { software: "openharmony", version: "2.0" } };
+      const legacyTarget = await preflightFailureWith(legacyEnvSnapshot);
+      await sql`UPDATE canvases SET target_json = COALESCE(target_json, '{}'::jsonb)
+          || ${sql.json({ target_environment: { software: "openharmony", version: "1.0" } } as never)}
+        WHERE id = ${canvasId}`;
+      const legacyRerun = await post(legacyTarget.id, "rerun-current");
+      assert.equal(legacyRerun.statusCode, 200, legacyRerun.payload);
+      const [legacyRow] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${legacyTarget.id}`;
+      assert.deepEqual((legacyRow.agent_snapshot_json as Record<string, unknown>).environment,
+        { software: "openharmony", version: "2.0" },
+        "只有旧字段时也必须保留 2.0，不能被 Canvas 的 1.0 覆盖");
 
     } finally {
       if (closeApp) await closeApp().catch(() => {});

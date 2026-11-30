@@ -1,6 +1,7 @@
 import { lockContinuationBudget } from "./continuation-budget.js";
 
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
+import { freezeSnapshotEnvironment, readFrozenEnvironment, type FrozenEnvironment } from "../../snapshot-environment.js";
 import { humanContinuationAdmission } from "./human-continuation-admission.js";
 import { pauseHumanExecutionClock } from "./human-continuation-clock.js";
 import { randomUUID } from "node:crypto";
@@ -236,6 +237,24 @@ export function frozenRuntimeImageOverride(snapshot: unknown): { runtimeImageKey
     ...(extensions.length ? { piExtensionIds: extensions } : {}) } : undefined;
 }
 
+/**
+ * #1320：重跑重建快照时保留目标环境。原快照里的声明最可信（创建期冻结），
+ * 其次用从 Canvas target 重新冻结的兜底值；两者都没有就不写字段，交给检索侧判未知。
+ */
+/** 旧快照里只读一次环境：`environment` 优先，其次兼容旧字段 `target_environment`。 */
+export function readSnapshotEnvironment(previous: Record<string, unknown> | null | undefined): FrozenEnvironment | null {
+  const record = previous ?? {};
+  return readFrozenEnvironment(record.environment) ?? readFrozenEnvironment(record.target_environment);
+}
+
+/** 写回：只接收已校验的环境值，不重复解析快照（评审 r3）。 */
+export function inheritSnapshotEnvironment<T extends object>(
+  environment: FrozenEnvironment | null | undefined,
+  snapshot: T,
+): T & { environment?: FrozenEnvironment } {
+  return environment === null || environment === undefined ? snapshot : { ...snapshot, environment };
+}
+
 export async function resolveCurrentSnapshotForExistingJob(
   tx: typeof sql,
   job: Record<string, unknown>,
@@ -263,8 +282,21 @@ export async function resolveCurrentSnapshotForExistingJob(
   const { snapshotWithKnobs: current } = await freezeJobRuntimeConfiguration(tx,
     { projectId: String(job.project_id), type: String(job.type),
       ...(typeof job.timeout_sec === "number" ? { timeoutSec: job.timeout_sec } : {}) }, resolved);
-  const previous = objectValue(job.agent_snapshot_json).task_goal_review;
-  if (previous === undefined && payload.goal_review === undefined) return current;
+  // #1320：换模型重跑会重建快照，不能因此丢掉创建期冻结的目标环境（否则 2.0 任务会搜到 1.0 的知识）。
+  // 原快照里有就沿用；没有再从 Canvas target 重新冻结一次（与创建期同一来源）。
+  const snapshotBefore = objectValue(job.agent_snapshot_json);
+  // 只校验一次：null / 空对象 / 非法形状都算「没有可信环境」，此时才去看 Canvas；
+  // 判据与最终写入的值来自同一个结果，不会出现「判断说有、写进去是坏的」。
+  // 检索侧按 environment → 旧 target_environment 的顺序读；重跑必须一致，
+  // 否则只有旧字段的 2.0 快照会被 Canvas 的 1.0 覆盖（评审 r2）。
+  const inheritedEnvironment = readSnapshotEnvironment(snapshotBefore);
+  const environment = inheritedEnvironment
+    ?? (await freezeSnapshotEnvironment(tx, String(job.canvas_id), {} as Record<string, never>)).environment
+    ?? null;
+  const withEnvironment = <T extends object>(snapshot: T): T & { environment?: FrozenEnvironment } =>
+    inheritSnapshotEnvironment(environment, snapshot);
+  const previous = snapshotBefore.task_goal_review;
+  if (previous === undefined && payload.goal_review === undefined) return withEnvironment(current);
   // The existing assignment is the authority, never the mutable rerun payload.
   // Re-resolve current permissions first, then prove that the original source,
   // contract and reviewer identity still describe exactly the same assignment.
@@ -277,7 +309,7 @@ export async function resolveCurrentSnapshotForExistingJob(
   if (refreshed.task_goal_review.assignment_sha256 !== assignment.assignment_sha256) {
     throw new ControlInputError("invalid_payload", "goal_review_source_changed", "goal_review", { task_goal_review: { code: "goal_review_source_changed" } });
   }
-  return refreshed;
+  return withEnvironment(refreshed);
 }
 
 export async function revokeOldRuntimeGrants(tx: typeof sql, jobId: string, reason: string): Promise<void> {
