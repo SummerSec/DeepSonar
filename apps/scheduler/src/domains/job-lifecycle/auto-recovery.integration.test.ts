@@ -98,9 +98,10 @@ test("#1181 恢复许可只发一次，且证据必须属于当前执行", { ski
 });
 
 /**
- * #1181 第四片：对账入口只挑「已收口 + 未用过许可」的 Job，且单个失败不影响整体。
+ * #1181 第四片：对账入口只挑「已收口 + 未用过许可」的 Job。
+ * 重新入队通过注入端口完成，避免测试触到隔离库以外的全局连接。
  */
-test("#1181 对账入口只挑未用过许可的终态 Job，失败只记 skipped", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+test("#1181 对账入口只挑未用过许可的终态 Job，且不改动被拒任务", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
   process.env.AGENT_MODE = "fake";
   const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
   const { reconcileAutoRecovery, RECOVERY_RESUMED_ACTION } = await import("./auto-recovery.js");
@@ -134,23 +135,38 @@ test("#1181 对账入口只挑未用过许可的终态 Job，失败只记 skippe
           VALUES ('system', 'scheduler', ${RECOVERY_RESUMED_ACTION}, 'job', ${jobId}, 'ok',
                   ${sql.json({ job_id: jobId } as never)})`;
       }
-      return jobId;
+      return { jobId, attemptId };
     };
 
     const unconfirmed = await seed({ confirm: false });
     const licensed = await seed({ confirm: true, licensed: true });
     const candidate = await seed({ confirm: true });
 
-    const result = await reconcileAutoRecovery(sql, 10);
+    const requeued: string[] = [];
+    const result = await reconcileAutoRecovery(sql, 10, async (jobId) => { requeued.push(jobId); });
 
-    // 已用过许可的 Job 不得再被挑中。
-    assert.equal(result.resumed.includes(licensed), false, "已用过许可的 Job 不能再被挑中");
-    assert.equal(result.skipped.some((item) => item.jobId === licensed), false, "已用过许可的 Job 连 skipped 都不该出现");
-    // 未确认清理的 Job 必须在 skipped 里给出原因，而不是被静默忽略。
-    const blocked = result.skipped.find((item) => item.jobId === unconfirmed);
+    // 候选只可能是「已确认清理且未用过许可」那一个。
+    assert.deepEqual(requeued, [candidate.jobId], "只有候选 Job 应进入重新入队端口");
+    assert.deepEqual(result.resumed, [candidate.jobId]);
+    assert.equal(result.skipped.some((item) => item.jobId === licensed.jobId), false, "已用过许可的 Job 连 skipped 都不该出现");
+    const blocked = result.skipped.find((item) => item.jobId === unconfirmed.jobId);
     assert.ok(blocked, "未确认清理的 Job 必须出现在 skipped 里");
     assert.match(blocked.reason, /无法确认旧执行已退出|已接续过一次/u);
-    // 候选 Job 至少不应抛错；能否真正入队取决于网关预算等前置条件。
-    assert.ok(candidate, "候选夹具本身有效");
+
+    // 被拒任务不得改变状态、不得留下成功审计。
+    const [unconfirmedJob] = await sql`SELECT status FROM jobs WHERE id = ${unconfirmed.jobId}`;
+    assert.equal(String(unconfirmedJob.status), "failed", "被拒任务的状态不得改变");
+    const [{ count: unconfirmedAudits }] = await sql`
+      SELECT count(*)::int AS count FROM audit_logs
+      WHERE resource_type = 'job' AND resource_id = ${unconfirmed.jobId} AND action = ${RECOVERY_RESUMED_ACTION}`;
+    assert.equal(Number(unconfirmedAudits), 0, "被拒任务不得写入许可审计");
+    // 端口被调用即代表许可已占位，审计必须恰好一条。
+    const [{ count: candidateAudits }] = await sql`
+      SELECT count(*)::int AS count FROM audit_logs
+      WHERE resource_type = 'job' AND resource_id = ${candidate.jobId} AND action = ${RECOVERY_RESUMED_ACTION}`;
+    assert.equal(Number(candidateAudits), 1, "候选 Job 的许可审计应恰好一条");
+    // 隔离库内状态未变：真正的入队被端口拦截，证明用例不触到全局连接。
+    const [candidateJob] = await sql`SELECT status FROM jobs WHERE id = ${candidate.jobId}`;
+    assert.equal(String(candidateJob.status), "failed", "端口未真正入队，隔离库状态应保持 failed");
   });
 });

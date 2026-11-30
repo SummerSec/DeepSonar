@@ -119,12 +119,21 @@ export interface AutoRecoveryResult {
  * 拿到许可后按「同一 Job、原冻结快照」重新入队：沿用原画布、沿用原截止时间
  * （不重置预算），且只接续一次。没拿到许可就什么都不做，交给人工。
  */
-export async function autoRecoverJob(db: typeof sql, jobId: string): Promise<AutoRecoveryResult> {
+export type RequeuePort = (jobId: string) => Promise<unknown>;
+
+const defaultRequeue: RequeuePort = (jobId) =>
+  requeueJob(jobId, "resume-frozen", undefined, { preserveDeadline: true });
+
+export async function autoRecoverJob(
+  db: typeof sql,
+  jobId: string,
+  requeue: RequeuePort = defaultRequeue,
+): Promise<AutoRecoveryResult> {
   const decision = await decideAndClaimRecovery(db, jobId);
   if (!decision) return { resumed: false, reason: "任务不存在" };
   if (decision.verdict.action !== "resume_once") return { resumed: false, reason: decision.verdict.reason };
   try {
-    await requeueJob(jobId, "resume-frozen", undefined, { preserveDeadline: true });
+    await requeue(jobId);
     return { resumed: true, reason: decision.verdict.reason };
   } catch (error) {
     return { resumed: false, reason: error instanceof Error ? error.message : "重新入队失败" };
@@ -139,6 +148,7 @@ export async function autoRecoverJob(db: typeof sql, jobId: string): Promise<Aut
 export async function reconcileAutoRecovery(
   db: typeof sql,
   limit: number,
+  requeue: RequeuePort = defaultRequeue,
 ): Promise<{ resumed: string[]; skipped: { jobId: string; reason: string }[] }> {
   const rows = await db<{ id: string }[]>`
     SELECT j.id::text AS id FROM jobs j
@@ -154,7 +164,7 @@ export async function reconcileAutoRecovery(
   const resumed: string[] = [];
   const skipped: { jobId: string; reason: string }[] = [];
   for (const row of rows) {
-    const result = await autoRecoverJob(db, row.id).catch((error: unknown) => ({
+    const result = await autoRecoverJob(db, row.id, requeue).catch((error: unknown) => ({
       resumed: false,
       reason: error instanceof Error ? error.message : "自动恢复失败",
     }));
