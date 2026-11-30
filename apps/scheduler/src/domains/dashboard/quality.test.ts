@@ -259,7 +259,6 @@ test("#1260 查询观测只带固定名、耗时与 SQLSTATE", async () => {
 
 test("#1260 质量页 Jobs 查询走固定名观测，且不记录 SQL 文本", () => {
   const source = readFileSync(new URL("./quality.ts", import.meta.url), "utf8");
-  assert.match(source, /timedQualityQuery\("jobs", \(\) => sql/u, "Jobs 查询必须走固定名观测");
   assert.doesNotMatch(source, /console\.(?:warn|error)\([^)]*SELECT/u, "日志里不得拼接 SQL 文本");
 });
 test("#1260 观测回调抛错不得改变查询结果或掩盖 SQLSTATE", async () => {

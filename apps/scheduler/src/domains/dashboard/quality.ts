@@ -496,20 +496,20 @@ export async function loadQualityContext(
   const projectId = scope.project_id;
   const canvasId = scope.canvas_id;
   const [findingRows, roundRows, jobRows, eventRows, usageRows, humanRows, canvasRows] = await Promise.all([
-    sql<Record<string, unknown>[]>`
+    timedQualityQuery("findings", () => sql<Record<string, unknown>[]>`
       SELECT f.id, f.project_id, j.canvas_id, f.job_id, f.title, f.verify_status, f.disposition,
              f.profile, f.created_at
       FROM findings f
       JOIN jobs j ON j.id = f.job_id
       WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
-    sql<Record<string, unknown>[]>`
+        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`),
+    timedQualityQuery("rounds", () => sql<Record<string, unknown>[]>`
       SELECT r.finding_id, r.status, r.proposed_verdict, r.final_outcome, r.verify_job_id
       FROM finding_verification_rounds r
       JOIN findings f ON f.id = r.finding_id
       JOIN jobs j ON j.id = f.job_id
       WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
+        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`),
     timedQualityQuery("jobs", () => sql<Record<string, unknown>[]>`
       SELECT id, project_id, canvas_id, parent_job_id, type, status, finding_id, started_at, finished_at,
              created_at, error,
@@ -533,30 +533,30 @@ export async function loadQualityContext(
       FROM jobs
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
         AND (${canvasId}::text IS NULL OR canvas_id = ${canvasId}::text)`, onQuery),
-    sql<Record<string, unknown>[]>`
+    timedQualityQuery("events", () => sql<Record<string, unknown>[]>`
       SELECT e.job_id, e.type, e.event_id, e.payload_json, e.created_at
       FROM events e
       JOIN jobs j ON j.id = e.job_id
       WHERE e.type IN ('hub_decision', 'human', 'done')
         AND (${projectId}::uuid IS NULL OR j.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
-    sql<Record<string, unknown>[]>`
+        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`),
+    timedQualityQuery("usage_ledger", () => sql<Record<string, unknown>[]>`
       SELECT u.job_id, u.total_tokens, u.provider, u.model, u.workload
       FROM job_usage_ledger u
       JOIN jobs j ON j.id = u.job_id
       WHERE (${projectId}::uuid IS NULL OR u.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
-    sql<{ canvas_id: string }[]>`
+        AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`),
+    timedQualityQuery("human_nodes", () => sql<{ canvas_id: string }[]>`
       SELECT DISTINCT n.canvas_id
       FROM canvas_nodes n
       JOIN canvases c ON c.id = n.canvas_id
       WHERE n.node_type = 'human'
         AND (${projectId}::uuid IS NULL OR c.project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR n.canvas_id = ${canvasId}::text)`,
-    sql<{ id: string; project_id: string; title: string }[]>`
+        AND (${canvasId}::text IS NULL OR n.canvas_id = ${canvasId}::text)`),
+    timedQualityQuery("canvases", () => sql<{ id: string; project_id: string; title: string }[]>`
       SELECT id, project_id, title FROM canvases
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR id = ${canvasId}::text)`,
+        AND (${canvasId}::text IS NULL OR id = ${canvasId}::text)`),
   ]);
 
   return {
