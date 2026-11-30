@@ -403,3 +403,168 @@ test("#1134 revise 的提示精确取自上一提案的 base_refs（不会被前
     assert.match(stalePrompt, /已不是当前 active 版本[\s\S]*本次修订不可行/);
   });
 });
+
+test("#1219 旧 project 批次：切换后明确结束，不重复派发", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    // 旧 collector 的 knowledge:project: 批次：带真实旧格式来源清单 + 采集回执。
+    const source = await seedKnowledgeJob(db);
+    const inflightSource = await seedKnowledgeJob(db);
+    const ledgerEntry = [{ input_ref: `fact:${randomUUID()}`, content_hash: "a".repeat(64), audience: ["maker"] }];
+    await db`INSERT INTO audit_logs (project_id,actor_type,actor_id,action,resource_type,resource_id,result,after_json)
+      VALUES(${source.projectId},'system','scheduler','project_knowledge.source_collected','job',${source.jobId},'ok',
+        ${db.json({ sources: ledgerEntry.length } as never)})`;
+    const pendingKey = `knowledge:project:${randomUUID()}`;
+    const inflightKey = `knowledge:project:${randomUUID()}`;
+    const [pending] = await db`INSERT INTO project_knowledge_work
+      (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,next_attempt_at)
+      VALUES(${source.projectId},${source.jobId},${source.canvasId},${pendingKey},${db.json(ledgerEntry as never)},${GOVERNANCE},
+        'fixture', 'pending', now() - interval '1 second') RETURNING id`;
+    // 在途旧批次挂在一个真实执行上：留给该执行自己收尾，不得再次派发。
+    const [liveJob] = await db`INSERT INTO jobs (project_id,canvas_id,type,status,agent_snapshot_json)
+      VALUES(${inflightSource.projectId},${inflightSource.canvasId},'explore','running','{}'::jsonb) RETURNING id`;
+    const [inflight] = await db`INSERT INTO project_knowledge_work
+      (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,active_job_id,claim_expires_at)
+      VALUES(${inflightSource.projectId},${inflightSource.jobId},${inflightSource.canvasId},${inflightKey},
+        ${db.json(ledgerEntry as never)},${GOVERNANCE},'fixture','running',${String(liveJob.id)},now() - interval '1 second') RETURNING id`;
+    const jobsBefore = Number((await db`SELECT count(*)::int AS count FROM jobs
+      WHERE project_id IN (${source.projectId},${inflightSource.projectId})`)[0]!.count);
+    const scheduler = schedulerFor(db);
+    await scheduler.tick();
+    const [pendingRow] = await db`SELECT state,reason,claim_expires_at FROM project_knowledge_work WHERE id=${String(pending!.id)}`;
+    assert.equal(pendingRow!.state, "blocked", "旧批次必须明确结束，不得永久 pending 或伪装推进");
+    assert.equal(pendingRow!.reason, "legacy_batch_retired");
+    assert.equal(pendingRow!.claim_expires_at, null);
+    const [inflightRow] = await db`SELECT state,active_job_id FROM project_knowledge_work WHERE id=${String(inflight!.id)}`;
+    assert.equal(inflightRow!.state, "running", "还有活跃执行的旧批次不得被就地结束");
+    assert.equal(String(inflightRow!.active_job_id), String(liveJob.id), "不得替换或复制在途执行");
+    // 真实执行到终态后，旧批次必须随之收尾，而不是永远 running。
+    await db`UPDATE jobs SET status='succeeded', finished_at=now() WHERE id=${String(liveJob.id)}`;
+    await scheduler.tick();
+    const [settled] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(inflight!.id)}`;
+    assert.equal(settled!.state, "blocked", "旧批次的执行结束后必须收尾");
+    assert.equal(settled!.reason, "legacy_batch_retired");
+    assert.equal(String(settled!.active_job_id), String(liveJob.id), "收尾保留原执行归属，不得改挂或复制");
+    await scheduler.tick();
+    const jobsAfter = Number((await db`SELECT count(*)::int AS count FROM jobs
+      WHERE project_id IN (${source.projectId},${inflightSource.projectId})`)[0]!.count);
+    assert.equal(jobsAfter, jobsBefore, "旧批次收尾不得派发新 Job");
+    const duplicates = await db`SELECT count(*)::int AS count FROM project_knowledge_work
+      WHERE project_id IN (${source.projectId}, ${inflightSource.projectId})
+        AND trigger_key IN (${pendingKey}, ${inflightKey}) GROUP BY trigger_key`;
+    assert.deepEqual(duplicates.map((row) => Number(row.count)), [1, 1], "旧批次不得被重复认领");
+    const history = await db`SELECT count(*)::int AS count FROM project_knowledge_work
+      WHERE project_id IN (${source.projectId}, ${inflightSource.projectId})
+        AND trigger_key IN (${pendingKey}, ${inflightKey})`;
+    assert.equal(Number(history[0]!.count), 2, "旧批次历史（含来源清单）必须仍可查询");
+  });
+});
+
+test("#1219 旧批次走真实终态回调后收尾，同项目新 work 仍可认领", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const legacy = await seedKnowledgeJob(db);
+    const key = `knowledge:project:${randomUUID()}`;
+    const [work] = await db`INSERT INTO project_knowledge_work
+      (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,stage,active_job_id,next_attempt_at)
+      VALUES(${legacy.projectId},${legacy.jobId},${legacy.canvasId},${key},${db.json([] as never)},${GOVERNANCE},
+        'fixture','running','maker',${String(legacy.jobId)},now()) RETURNING id`;
+    // 真实 assignment：终态回调以此识别「这是知识 Job」。
+    await db`INSERT INTO project_knowledge_job_assignments
+      (job_id,project_id,work_id,stage,input_digest,input_manifest_json)
+      VALUES(${legacy.jobId},${legacy.projectId},${String(work.id)},'maker',${"a".repeat(64)},${db.json([] as never)})`;
+    // 合法但未完成的 proposal：回调因此走「清指针」而不是直接置 blocked，
+    // 这样后面的收尾只能由退役逻辑产生，断言才有区分度。
+    await db`INSERT INTO project_knowledge_proposals
+      (project_id,work_id,action,state,revision,maker_job_id,idempotency_key,request_digest,input_digest,reason)
+      VALUES(${legacy.projectId},${String(work.id)},'create','candidate',1,${legacy.jobId},${randomUUID()},
+        ${"b".repeat(64)},${"c".repeat(64)},'fixture 未完成提案')`;
+    await db`UPDATE job_attempts SET status='succeeded', finished_at=now() WHERE job_id=${legacy.jobId}`;
+    await db`UPDATE jobs SET status='succeeded', finished_at=now() WHERE id=${legacy.jobId}`;
+
+    // 常规终态回调（不是直接改状态）：有 assignment 时它会自己推进/收尾 work。
+    const { onKnowledgeJobTerminal } = await import("./recovery.js");
+    const owned = await onKnowledgeJobTerminal(db as never, { id: legacy.jobId }, "succeeded");
+    assert.equal(owned, true, "带 assignment 的 Job 终态必须被知识回调接管");
+    const [settled] = await db`SELECT state,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(settled!.state, "running", "有合法未完成提案时，回调只清指针、不判定批次结束");
+    assert.equal(settled!.active_job_id, null, "回调必须清掉执行指针，不得留悬挂引用");
+
+    const scheduler = schedulerFor(db);
+    const jobsBefore = Number((await db`SELECT count(*)::int AS count FROM jobs WHERE project_id=${legacy.projectId}`)[0]!.count);
+    await scheduler.tick();
+    const jobsAfter = Number((await db`SELECT count(*)::int AS count FROM jobs WHERE project_id=${legacy.projectId}`)[0]!.count);
+    assert.equal(jobsAfter, jobsBefore, "旧批次收尾不得再派发新 Job");
+    const [retired] = await db`SELECT state,reason FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(retired!.state, "blocked", "退役逻辑必须把旧批次置为结束");
+    assert.equal(retired!.reason, "legacy_batch_retired", "结束原因必须是旧批次退役，而不是回调的其它原因");
+
+    // 同项目的新 work 仍然可以被认领：旧批次不再阻塞项目。
+    const newKey = `manual:${randomUUID()}`;
+    const [fresh] = await db`INSERT INTO project_knowledge_work
+      (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,stage,next_attempt_at)
+      VALUES(${legacy.projectId},${legacy.jobId},${legacy.canvasId},${newKey},${db.json([] as never)},${GOVERNANCE},
+        'fixture','pending','maker',now()) RETURNING id`;
+    await scheduler.tick();
+    const [claimed] = await db`SELECT state FROM project_knowledge_work WHERE id=${String(fresh.id)}`;
+    assert.equal(claimed!.state, "running", "旧批次收尾后，同项目的新 work 必须能认领");
+  });
+});
+
+test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批次", async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const legacy = await seedKnowledgeJob(db);
+    const key = `knowledge:project:${randomUUID()}`;
+    const [work] = await db`INSERT INTO project_knowledge_work
+      (project_id,origin_job_id,canvas_id,trigger_key,input_manifest_json,governance_hash,reason,state,stage,active_job_id,next_attempt_at)
+      VALUES(${legacy.projectId},${legacy.jobId},${legacy.canvasId},${key},${db.json([] as never)},${GOVERNANCE},
+        'fixture','running','maker',${String(legacy.jobId)},now()) RETURNING id`;
+    const [proposal] = await db`INSERT INTO project_knowledge_proposals
+      (project_id,work_id,action,state,revision,maker_job_id,idempotency_key,request_digest,input_digest,reason)
+      VALUES(${legacy.projectId},${String(work.id)},'create','review_pending',1,${legacy.jobId},${randomUUID()},
+        ${"b".repeat(64)},${"c".repeat(64)},'fixture 待评审提案') RETURNING id`;
+    // 真实 assignment 会带上 proposal_id：失败路径的提案推进依赖它。
+    await db`INSERT INTO project_knowledge_job_assignments
+      (job_id,project_id,work_id,stage,proposal_id,input_digest,input_manifest_json)
+      VALUES(${legacy.jobId},${legacy.projectId},${String(work.id)},'maker',${String(proposal!.id)},
+        ${"a".repeat(64)},${db.json([] as never)})`;
+    // Reaper 顺序：Job/Attempt 已终态，但终态回调要等资源清理之后才跑。
+    // 起止时间固定相差 60 秒：首次收尾必须累计到 60，否则「两次都为 0」也能骗过前后比较。
+    await db`UPDATE job_attempts SET status='timeout', finished_at=now() WHERE job_id=${legacy.jobId}`;
+    await db`UPDATE jobs SET status='timeout', started_at=now() - interval '60 seconds', finished_at=now()
+      WHERE id=${legacy.jobId}`;
+
+    // 归属标记必须在第一次 tick 之前写好：否则 drive 会另建知识 Canvas，回调按归属校验会失败，
+    // 「仍是 running」就不能证明退役让路。
+    await db`UPDATE canvases SET target_json = COALESCE(target_json, '{}'::jsonb)
+      || ${db.json({ knowledge_work_id: String(work.id) } as never)} WHERE id=${legacy.canvasId}`;
+
+    const scheduler = schedulerFor(db);
+    await scheduler.tick();
+    // 归属正确时，tick 里的 drive 会按生产路径调用终态回调收尾。关键不是「tick 后还在 running」，
+    // 而是「谁收的尾」：理由必须是 job_timeout，不能是旧批次退役写的 legacy_batch_retired。
+    const [afterTick] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(afterTick!.state, "blocked");
+    assert.notEqual(afterTick!.reason, "legacy_batch_retired", "退役不得抢在终态回调之前收尾");
+    assert.equal(afterTick!.reason, "job_timeout", "带 assignment 的旧批次只能由终态回调收尾");
+    assert.equal(afterTick!.active_job_id, null, "收尾必须清掉执行指针");
+    const [proposalAfterTick] = await db`SELECT state FROM project_knowledge_proposals WHERE work_id=${String(work.id)}`;
+    assert.equal(proposalAfterTick!.state, "needs_eval", "失败路径的提案必须被推回 needs_eval");
+    const [runBefore] = await db`SELECT run_seconds FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(Number(runBefore!.run_seconds), 60, "首次收尾必须按 Job 起止时间累计 60 秒");
+
+    // 幂等：tick 已按生产路径收尾后，后到的真实回调不得重复改状态或累加运行时长。
+    const { onKnowledgeJobTerminal } = await import("./recovery.js");
+    const [jobRow] = await db`SELECT started_at, finished_at FROM jobs WHERE id=${legacy.jobId}`;
+    const job = { id: legacy.jobId, project_id: legacy.projectId, canvas_id: legacy.canvasId,
+      started_at: jobRow!.started_at, finished_at: jobRow!.finished_at };
+    const again = await db.begin(async (tx) => {
+      await tx`SELECT id FROM canvases WHERE id=${legacy.canvasId} FOR UPDATE`;
+      return onKnowledgeJobTerminal(tx as never, job, "timeout");
+    });
+    assert.equal(again, true, "已收尾的作业回调仍要认出归属并幂等返回");
+    const [runAfter] = await db`SELECT run_seconds FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(Number(runAfter!.run_seconds), 60, "重复回调不得重复累加运行时长");
+    const [stateAfter] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(stateAfter!.state, "blocked");
+    assert.equal(stateAfter!.reason, "job_timeout");
+  });
+});
