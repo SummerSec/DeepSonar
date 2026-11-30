@@ -142,7 +142,10 @@ export function semanticSimilarity(left: ResearchCandidate, right: ResearchCandi
   const categoryScore = left.category && right.category
     ? left.category === right.category ? 1 : 0
     : 0.5;
-  return 0.55 * titleScore + 0.3 * locationScore + 0.15 * categoryScore;
+  // #1318：位置与分类只能加强文本证据，不能单独成立。
+  // 只填到文件、标题又读不出共同 token 时，旧权重 0.30+0.15=0.45 会越过 0.42 误合并
+  // （例如「缓存刷新」与「报表导出」同在一个 utils 文件里）。
+  return 0.6 * titleScore + 0.25 * locationScore + 0.15 * categoryScore;
 }
 
 export function heuristicCompare(
