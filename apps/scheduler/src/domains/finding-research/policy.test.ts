@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  FINDING_RESEARCH_MERGE_THRESHOLD,
   FINDING_RESEARCH_PROMPT_REVISION,
   FindingResearchJudgeError,
   clusterCandidates,
@@ -123,4 +124,93 @@ test("pipeline failure from the judge keeps candidates unassigned", () => {
   assert.equal(isolated.promptRevision, FINDING_RESEARCH_PROMPT_REVISION);
   assert.equal("verify_status" in isolated, false);
   assert.equal("severity" in isolated.assignments[0]!, false);
+});
+
+/** 旧算法口径：归一化时把所有 CJK 丢掉，其余与现实现相同。 */
+function legacyScore(left: ResearchCandidate, right: ResearchCandidate): number {
+  const tokens = (...parts: Array<string | null | undefined>) => {
+    const set = new Set<string>();
+    for (const part of parts) {
+      for (const token of String(part ?? "").toLowerCase().replace(/[^a-z0-9.\-_/]+/g, " ").trim().split(/\s+/)) {
+        if (token) set.add(token);
+      }
+    }
+    return set;
+  };
+  const jaccard = (a: Set<string>, b: Set<string>) => {
+    if (a.size === 0 && b.size === 0) return 0;
+    let inter = 0;
+    for (const token of a) if (b.has(token)) inter += 1;
+    return inter / (a.size + b.size - inter);
+  };
+  const titleScore = jaccard(tokens(left.title, left.summary), tokens(right.title, right.summary));
+  const categoryScore = left.category === right.category ? 1 : 0;
+  // 正例刻意让位置不同：旧算法只剩类别分，不靠位置凑分数。
+  return 0.55 * titleScore + 0.15 * categoryScore;
+}
+
+test("#1318 合成中文复述：旧算法低于门槛，新算法达到门槛并合并", () => {
+  const anchor = finding({
+    id: "c1",
+    title: "配置解析时长度单位混用导致越界读取",
+    summary: "解析按字节长度处理，调用方按元素个数传入",
+    location: "src/alpha/config_parse.c:120",
+    category: "memory",
+  });
+  const duplicate = finding({
+    id: "c2",
+    title: "长度单位混用造成解析越界读取",
+    summary: "调用方按元素个数传入，解析却按字节长度处理",
+    location: "src/beta/config_parse.c:88",
+    category: "memory",
+    createdAt: "2026-09-11T00:02:00.000Z",
+  });
+  const legacy = legacyScore(anchor, duplicate);
+  const current = semanticSimilarity(anchor, duplicate);
+  assert.ok(legacy < FINDING_RESEARCH_MERGE_THRESHOLD,
+    "旧算法必须低于门槛（不靠位置/类别凑分）：" + legacy.toFixed(4));
+  assert.ok(current >= FINDING_RESEARCH_MERGE_THRESHOLD,
+    "新算法必须达到门槛：" + current.toFixed(4));
+  const clustered = clusterCandidates([duplicate], [anchor]);
+  assert.equal(clustered.assignments[0]?.canonicalFindingId, anchor.id, "中文复述应合并到同一 canonical");
+  assert.equal(clustered.assignments[0]?.isCanonical, false);
+});
+
+test("#1318 同模块同类、措辞接近但确实是两条问题时不误合并", () => {
+  const readOverflow = finding({
+    id: "c1",
+    title: "长度单位混用导致堆读取越界",
+    summary: "解析按字节长度处理，调用方按元素个数传入",
+    location: "src/alpha/config_parse.c:120",
+    category: "memory",
+  });
+  const writeOverflow = finding({
+    id: "c3",
+    title: "长度字段未做上限校验导致堆写入越界",
+    summary: "写入前没有检查字段上限，落盘数据超出缓冲区",
+    location: "src/alpha/config_parse.c:240",
+    category: "memory",
+  });
+  assert.ok(semanticSimilarity(readOverflow, writeOverflow) < FINDING_RESEARCH_MERGE_THRESHOLD,
+    "同类同文件的另一条问题不得被误归并");
+  const clustered = clusterCandidates([writeOverflow], [readOverflow]);
+  assert.equal(clustered.assignments[0]?.isCanonical, true, "两条问题都应是独立记录");
+  assert.equal(clustered.newAnchors.length, 1);
+});
+
+test("#1318 位置分三档：同行 1、同文件不同行 0.5、不同文件 0", () => {
+  // 基准与「同行」那条必须是同一位置，否则比较的是不同文件而不是同行。
+  const base = finding({ id: "p1", title: "同一段配置解析逻辑越界读取", summary: "同一处解析代码的长度处理",
+    location: "src/alpha/config_parse.c:120", category: "memory" });
+  const sameLine = finding({ id: "p2", title: base.title, summary: base.summary, location: "src/alpha/config_parse.c:120", category: "memory" });
+  const otherLine = finding({ id: "p3", title: base.title, summary: base.summary, location: "src/alpha/config_parse.c:240", category: "memory" });
+  const otherFile = finding({ id: "p4", title: base.title, summary: base.summary, location: "src/beta/config_parse.c:120", category: "memory" });
+  const same = semanticSimilarity(base, sameLine);
+  const lineOnly = semanticSimilarity(base, otherLine);
+  const fileOnly = semanticSimilarity(base, otherFile);
+  assert.ok(same > lineOnly, "同行必须高于同文件不同行");
+  assert.ok(lineOnly > fileOnly, "同文件不同行必须高于不同文件");
+  // 位置权重 0.3：同行用满 1，同文件 0.5，不同文件 0；两者差值都应恰好 0.15。
+  assert.ok(Math.abs((same - lineOnly) - 0.15) < 1e-9, "同行与同文件不同行的差值应为 0.15");
+  assert.ok(Math.abs((lineOnly - fileOnly) - 0.15) < 1e-9, "同文件与不同文件的差值应为 0.15");
 });
