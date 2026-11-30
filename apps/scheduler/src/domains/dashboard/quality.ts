@@ -474,6 +474,8 @@ export async function loadQualityContext(
                'provider', agent_snapshot_json->'provider',
                'agent_cli', agent_snapshot_json->'agent_cli',
                'runtime_image', agent_snapshot_json->'runtime_image',
+               -- 根层回退键：snapshotStrategy 在内层缺 image_key 时会读它（评审 r1）。
+               'runtime_image_key', agent_snapshot_json->'runtime_image_key',
                'credential', jsonb_build_object('provider', agent_snapshot_json->'credential'->'provider')
              )) AS agent_snapshot_json,
              -- 同样只保留重放需要的两个键（replay 只读 trigger / scheduling_purpose）。

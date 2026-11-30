@@ -217,6 +217,8 @@ test("#1260 质量页 Jobs 查询只投影策略键，不再搬整份快照与 p
     "质量页不得再整列读取 agent_snapshot_json / payload_json");
   assert.match(source, /'runtime_image', agent_snapshot_json->'runtime_image'/u,
     "快照投影必须保留 snapshotStrategy 需要的键");
+  assert.match(source, /'runtime_image_key', agent_snapshot_json->'runtime_image_key'/u,
+    "必须保留根层 runtime_image_key 回退，否则只有根层字段的记录会被分到 unset");
   assert.match(source, /'scheduling_purpose', payload_json->'scheduling_purpose'/u,
     "payload 投影必须保留重放需要的键");
 });
