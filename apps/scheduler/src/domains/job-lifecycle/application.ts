@@ -273,8 +273,13 @@ export function createSqlJobLifecycleApplication(
                           error = COALESCE(error, '') || 'provision 超时（Reaper 判定）'
           WHERE status IN ('claimed','provisioning')
             AND claimed_at IS NOT NULL
-            -- 资产拷贝发生在 provision 内，以「最近进度」起算，避免拷贝刚开始就被判超时（#1315）。
-            AND GREATEST(claimed_at, COALESCE(heartbeat_at, claimed_at)) + (
+            -- 资产拷贝发生在 provision 内：只认专用进度标记（普通心跳不得重起预算），
+            -- 且标记必须能解析成真实时刻（#1315）。
+            AND GREATEST(claimed_at, COALESCE(
+              CASE WHEN payload_json #>> '{provision_progress_at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+                    AND pg_input_is_valid(payload_json #>> '{provision_progress_at}', 'timestamptz')
+                   THEN (payload_json #>> '{provision_progress_at}')::timestamptz END,
+              claimed_at)) + (
               COALESCE(
                 NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
                 ${fallback}::int

@@ -106,17 +106,26 @@ if (!testDatabaseUrl) {
       // #1315：资产拷贝可能耗掉整个 provision 预算，超时必须从「最近进度」起算。
       const progressId = await insertJob("pending");
       await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '4000 seconds',
-                heartbeat_at = now() - interval '5 seconds' WHERE id = ${progressId}`;
+                payload_json = ${sql.json({ provision_progress_at: new Date(Date.now() - 5_000).toISOString() })}
+                WHERE id = ${progressId}`;
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === progressId), false,
         "拷贝刚推进过进度时不得判 provision 超时");
 
+      // 普通心跳不得被当成拷贝进度（评审 r1）。
+      const heartbeatOnlyId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '4000 seconds',
+                heartbeat_at = now() - interval '5 seconds', payload_json = '{}'::jsonb
+                WHERE id = ${heartbeatOnlyId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === heartbeatOnlyId), true,
+        "只有心跳、没有拷贝进度的旧 claimed 仍必须收口");
+
       const staleClaimId = await insertJob("pending");
       await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '4000 seconds',
-                heartbeat_at = NULL WHERE id = ${staleClaimId}`;
+                payload_json = '{}'::jsonb WHERE id = ${staleClaimId}`;
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === staleClaimId), true,
         "没有任何进度的旧 claimed 必须照旧判超时");
       // 两个夹具必须收干净，否则后面整段生命周期的集合断言会被它们污染。
-      await sql`DELETE FROM jobs WHERE id = ANY(${[progressId, staleClaimId]}::uuid[])`;
+      await sql`DELETE FROM jobs WHERE id = ANY(${[progressId, staleClaimId, heartbeatOnlyId]}::uuid[])`;
       assert.equal(orphanedIds.has(orphanId), true, "expired lease without heartbeat or events is orphaned");
       assert.equal(orphanedIds.has(heartbeatGuardId), false, "fresh heartbeat after expired lease is kept");
       assert.equal(orphanedIds.has(eventGuardId), false, "fresh event after expired lease is kept");
