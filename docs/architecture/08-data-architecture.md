@@ -146,7 +146,7 @@ Artifact、Finding、Verify、Research 和 Report 不是同一张“结果表”
 
 ### 项目知识来源审计与只读投影
 
-> **#1219 第四阶段第 3 步（2026-11-27）**：`automatic`（终态登记）、`collector`、`collector-sources`、`collection-policy`、`source-retry` 与 `GET /projects/:id/knowledge/backfill` 已删除，活动页 `collection` 字段同步下线；下面这段批量整理/自动准入的规则作为历史决策保留，不再生效。现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。
+> **#1219 第四阶段第 3 步（2026-11-27）**：`automatic`（终态登记）、`collector`、`collector-sources`、`collection-policy`、`source-retry` 已删除，活动页 `collection` 字段同步下线；`GET /projects/:id/knowledge/backfill` **保留为只读历史入口**（不再判定资格、不触发整理）；下面这段批量整理/自动准入的规则作为历史决策保留，不再生效。现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。
 
 本轮反馈评审修正：`project_knowledge_usages` 的反馈持久记录与 work 创建分离，`record_knowledge_feedback` 的新结果为 `{usage_ref,state:"recorded"}`，不含 work_ref、不另建 work。成功 Job 的已接受反馈只经原来源审计/collector 进入批次，按源 Job 去重而非按 usage 数增加来源；manifest 冻结精确反馈、usage/target 版本/hash 基线及 evidence refs，仍计入既有输入上限，原 Job 整理权限不扩展。usage/反馈记录、来源登记、source_collected、候选/生效及复用证据分别保留；显式 request_project_knowledge 仍独立按原契约准入。不改写旧 work/receipt/预算，也不由反馈记录重置连续失败。
 

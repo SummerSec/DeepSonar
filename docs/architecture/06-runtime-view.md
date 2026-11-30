@@ -164,7 +164,7 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 
 ## 项目知识工作链（#752 与项目批次）
 
-> **#1219 第四阶段第 3 步（2026-11-27）**：`automatic`（终态登记）、`collector`、`collector-sources`、`collection-policy`、`source-retry` 与 `GET /projects/:id/knowledge/backfill` 已删除，活动页 `collection` 字段同步下线；下面这段批量整理/自动准入的规则作为历史决策保留，不再生效。现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。
+> **#1219 第四阶段第 3 步（2026-11-27）**：`automatic`（终态登记）、`collector`、`collector-sources`、`collection-policy`、`source-retry` 已删除，活动页 `collection` 字段同步下线；`GET /projects/:id/knowledge/backfill` **保留为只读历史入口**（不再判定资格、不触发整理）；下面这段批量整理/自动准入的规则作为历史决策保留，不再生效。现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。
 
 普通 Job 从冻结目录按需搜索、读取 Memory 或拉取 Skill，实际使用生成稳定 usage_ref；需要立即请求整理时显式调用获授权的 request_project_knowledge。record_knowledge_feedback 只持久反馈并返回 {usage_ref,state:"recorded"}，不返回 work_ref 或创建 work；成功业务 Job 的已接受反馈经普通来源登记纳入 collector，冻结精确反馈、target 基线和 evidence refs，与其他来源一同受项目积累/间隔/停发门约束，不因反馈扩展原 Job 整理权限。显式请求保留原授权、预算、幂等语义，不被自动策略替代。Scheduler 仅在显式请求或 collector 准入后创建独立 work/Canvas，依次分派 maker、按 case×arm 分离的 trial Job、evaluator 与 reviewer；这些都是现有 Job/Attempt/沙箱路径，不新增模型执行者，也不触发业务 Hub/Report。trial 只得到相应 arm 和 stage audience 的输入，发布共享资产 JSON 并以 `emit_fact` 引用其版本/hash，评测读取实际 Evidence；缺环境、证据或终态异常保持 `needs_eval`/阻断，不以文字结论晋升。审查通过才在事务中切 active 指针；失败或重启依持久 assignment/receipt 恢复，未知外部效果不自动重放。项目治理 recipe 在 work 创建时冻结，修订仅进入下一 work。详细状态和预算见[项目知识专题](../PROJECT_KNOWLEDGE.md)。现有集成测试使用构造的 Job/Attempt 与 Evidence，未证明真实沙箱或模型效果。
 

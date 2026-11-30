@@ -527,8 +527,10 @@ test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批�
       VALUES(${legacy.jobId},${legacy.projectId},${String(work.id)},'maker',${String(proposal!.id)},
         ${"a".repeat(64)},${db.json([] as never)})`;
     // Reaper 顺序：Job/Attempt 已终态，但终态回调要等资源清理之后才跑。
+    // 起止时间固定相差 60 秒：首次收尾必须累计到 60，否则「两次都为 0」也能骗过前后比较。
     await db`UPDATE job_attempts SET status='timeout', finished_at=now() WHERE job_id=${legacy.jobId}`;
-    await db`UPDATE jobs SET status='timeout', finished_at=now() WHERE id=${legacy.jobId}`;
+    await db`UPDATE jobs SET status='timeout', started_at=now() - interval '60 seconds', finished_at=now()
+      WHERE id=${legacy.jobId}`;
 
     // 归属标记必须在第一次 tick 之前写好：否则 drive 会另建知识 Canvas，回调按归属校验会失败，
     // 「仍是 running」就不能证明退役让路。
@@ -547,6 +549,7 @@ test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批�
     const [proposalAfterTick] = await db`SELECT state FROM project_knowledge_proposals WHERE work_id=${String(work.id)}`;
     assert.equal(proposalAfterTick!.state, "needs_eval", "失败路径的提案必须被推回 needs_eval");
     const [runBefore] = await db`SELECT run_seconds FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(Number(runBefore!.run_seconds), 60, "首次收尾必须按 Job 起止时间累计 60 秒");
 
     // 幂等：tick 已按生产路径收尾后，后到的真实回调不得重复改状态或累加运行时长。
     const { onKnowledgeJobTerminal } = await import("./recovery.js");
@@ -559,7 +562,7 @@ test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批�
     });
     assert.equal(again, true, "已收尾的作业回调仍要认出归属并幂等返回");
     const [runAfter] = await db`SELECT run_seconds FROM project_knowledge_work WHERE id=${String(work.id)}`;
-    assert.equal(Number(runAfter!.run_seconds), Number(runBefore!.run_seconds), "重复回调不得重复累加运行时长");
+    assert.equal(Number(runAfter!.run_seconds), 60, "重复回调不得重复累加运行时长");
     const [stateAfter] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
     assert.equal(stateAfter!.state, "blocked");
     assert.equal(stateAfter!.reason, "job_timeout");
