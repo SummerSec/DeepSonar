@@ -203,6 +203,12 @@ function privateFilesRejected(
  */
 const rejectedByProtocol = new WeakSet<Error>();
 
+/** 协议截止时间默认 15s；环境变量只能**收紧**到 100ms..15s，不能放宽（#1311 评审 r4）。 */
+export function privateFilesDeadlineMs(env: Record<string, string | undefined> = process.env): number {
+  const raw = Number(env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS);
+  return Number.isSafeInteger(raw) && raw >= 100 && raw < 15_000 ? raw : 15_000;
+}
+
 async function runPrivateFileProtocol(
   host: RuntimeHost,
   operation: "create" | "check" | "cleanup" | "pi-auth",
@@ -214,9 +220,26 @@ async function runPrivateFileProtocol(
   // 只记「有没有收到 stderr」，不保留任何文本（#1311 评审）。
   let stderrSeen = false;
   let process: Awaited<ReturnType<RuntimeHost["runAsync"]>> | undefined;
-  try {
-    // 宿主启动也要在 try 内：启动失败同样是可归因的协议异常，不能裸抛原始消息。
+  // #1311 评审 r2：Promise.race 不会取消后台工作。超时（或已失败）之后迟到的句柄
+  // 不得再写入，清理只做一次，避免重复 kill 或超时后仍落盘。
+  let settled = false;
+  const killOnce = async (): Promise<void> => {
+    const late = process;
+    process = undefined;
+    // 覆盖同步抛错（同步 throw 不会被 .catch 接到）与异步拒绝：清理失败既不覆盖主错误，
+    // 也不把宿主原始信息带出来；发起清理一次不等于清理成功。
+    try { await late?.kill(); } catch { /* 忽略：清理失败不影响主错误归因 */ }
+  };
+  // #1311：截止时间必须覆盖整个操作。此前从 runAsync 返回后才开始计时，
+  // 宿主启动慢、或启动阶段卡住时永远等不到 15 秒边界。
+  const deadlineMs = privateFilesDeadlineMs();
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(privateFilesRejected("timeout", operation, { timeout_ms: deadlineMs })), deadlineMs);
+  });
+  const run = async (): Promise<void> => {
+    // 宿主启动也在 try 内：启动失败同样是可归因的协议异常，不能裸抛原始消息。
     process = await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
+    if (settled) { await killOnce(); return; }
     const completion = (async () => {
       let output = "";
       let exited = false;
@@ -244,17 +267,20 @@ async function runPrivateFileProtocol(
       })();
       await Promise.all([consume, process.write(`${JSON.stringify(files)}\n`)]);
     })();
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(privateFilesRejected("timeout", operation, { timeout_ms: 15_000 })), 15_000);
-    });
-    await Promise.race([completion, deadline]);
+    await completion;
+  };
+  try {
+    await Promise.race([run(), deadline]);
   } catch (error) {
-    await process?.kill().catch(() => {});
+    settled = true;
+    // 失败要尽快返回：清理不阻塞错误上抛（评审 r3 的旧意见）。
+    void killOnce();
     // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
     if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
     throw privateFilesRejected("protocol_unexpected", operation,
       { exited: false, stderr_present: stderrSeen });
   } finally {
+    settled = true;
     if (timer) clearTimeout(timer);
   }
 }
