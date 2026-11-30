@@ -258,6 +258,8 @@ function toFlow(
       const hiddenChildren = applyChildCap && expanded
         ? remainingCappedChildren(n.id, outgoing, childLimitFor(n.id, extraByParent))
         : 0;
+      const nodeHeight = NODE_H[n.node_type] ?? 172;
+      const handleY = Math.round(nodeHeight / 2);
       return {
         id: n.id,
         type: n.node_type,
@@ -265,6 +267,12 @@ function toFlow(
         position: positions.get(n.id) ?? { x: n.x, y: n.y },
         width: NODE_W,
         height: NODE_H[n.node_type] ?? 172,
+        // 显式提供左右句柄边界：@xyflow/react v12 在受控 nodes 重建且无 measured 时会清掉
+        // internals.handleBounds，导致 EdgeWrapper 将所有边判成未初始化而 return null。
+        handles: [
+          { type: "target" as const, position: Position.Left, x: 0, y: handleY, width: 1, height: 1 },
+          { type: "source" as const, position: Position.Right, x: NODE_W, y: handleY, width: 1, height: 1 },
+        ],
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
         data: {
@@ -538,7 +546,9 @@ export function CanvasView({
           if (!before) return before;
           const next = applyCanvasDelta(before, delta, hydratedNodesRef.current);
           revisionRef.current = delta.upper_revision;
-          setSelected((previous) => syncSelectedNode(next, previous, hydratedNodesRef.current));
+          if (next !== before) {
+            setSelected((previous) => syncSelectedNode(next, previous, hydratedNodesRef.current));
+          }
           return next;
         });
         setError(null);
@@ -591,7 +601,7 @@ export function CanvasView({
       try {
         const next = await api.canvasBroadcasts(canvasId);
         if (!alive || generation !== syncGenerationRef.current) return;
-        setBroadcastPage(next);
+        setBroadcastPage((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         setBroadcastError(null);
       } catch (cause) {
         if (alive) setBroadcastError(String(cause));
@@ -620,7 +630,7 @@ export function CanvasView({
       try {
         const next = await api.canvasMessages(canvasId, 100);
         if (!alive || generation !== syncGenerationRef.current) return;
-        setMessagePage(next);
+        setMessagePage((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         setMessageError(null);
       } catch (cause) {
         if (alive) setMessageError(String(cause));
@@ -899,8 +909,7 @@ export function CanvasView({
       setElkResult(null);
       return;
     }
-    // 立刻清空 → fallback 占位，避免旧坐标留下空洞
-    setElkResult(null);
+    // 保留上一份 ELK 坐标直到新布局算完再原子切换，避免增量变化时闪回固定列
     let alive = true;
     const { nodes: layoutN, edges: layoutE } = layoutSubgraph;
     elkLayout(layoutN, layoutE)
@@ -923,22 +932,31 @@ export function CanvasView({
         : null,
     [layoutSubgraph],
   );
-  const elkPos = elkResult?.key === layoutKey ? elkResult.positions : null;
+  const elkPos = elkResult?.key === layoutKey
+    ? elkResult.positions
+    : elkResult && elkResult.positions.size > 0
+      ? elkResult.positions
+      : null;
   const elkEdgePoints = elkResult?.key === layoutKey ? elkResult.edgePoints : null;
   const handlers = useMemo(
     () => ({ expandNode, collapseNode, revealMoreChildren }),
     [collapseNode, expandNode, revealMoreChildren],
   );
 
+  const broadcastProjection = useMemo(
+    () => deriveCanvasBroadcasts(broadcastPage?.items ?? [], data?.nodes ?? []),
+    [broadcastPage?.items, data?.nodes],
+  );
+  const selectedBroadcastOverlayNodeId = broadcastProjection.overlayEdges.length > 0 ? selected?.id : undefined;
   const broadcasts = useMemo(
-    () => {
-      const projection = deriveCanvasBroadcasts(broadcastPage?.items ?? [], data?.nodes ?? []);
-      return {
-        ...projection,
-        overlayEdges: visibleBroadcastOverlayEdges(projection.overlayEdges, selected?.id),
-      };
-    },
-    [broadcastPage?.items, data?.nodes, selected?.id],
+    () =>
+      broadcastProjection.overlayEdges.length === 0
+        ? broadcastProjection
+        : {
+            ...broadcastProjection,
+            overlayEdges: visibleBroadcastOverlayEdges(broadcastProjection.overlayEdges, selectedBroadcastOverlayNodeId),
+          },
+    [broadcastProjection, selectedBroadcastOverlayNodeId],
   );
 
   // 只物化当前展示子图的 flow 节点，坐标来自最新布局
@@ -1068,7 +1086,7 @@ export function CanvasView({
     maxDepth === DEFAULT_MAX_DEPTH && expandedIds.size === 0 && collapsedIds.size === 0;
 
   const layoutReady = layoutSubgraph.nodes.length > 0 && (
-    layoutSubgraph.nodes.length > ELK_NODE_THRESHOLD || elkPos !== null
+    layoutSubgraph.nodes.length > ELK_NODE_THRESHOLD || elkResult?.key === layoutKey
   );
   const visibleFocusNodeId = focusNodeId && displayIds.has(focusNodeId) ? focusNodeId : null;
   const viewportGeneration = resolveViewportGeneration(
@@ -1160,17 +1178,19 @@ export function CanvasView({
     manualOverrideCount > 0 ? ` · 手调 ${manualOverrideCount}` : "";
 
   return (
-    <div ref={canvasRootRef} className="relative h-full w-full">
+    <div ref={canvasRootRef} className="canvas-view-root relative h-full w-full">
       {error && (
         <div className="absolute right-4 top-4 z-20 rounded-md border border-red-900/60 bg-red-950/80 px-3 py-2 font-mono text-[10px] text-red-300">
           同步失败：{error}
         </div>
       )}
-      {broadcastError && (
-        <div className="broadcast-sync-error">广播账本同步失败：{broadcastError}</div>
-      )}
       {exportImageError && (
         <div className="canvas-export-error" role="status">{exportImageError}</div>
+      )}
+      {(broadcastError || messageError || (messagePage && messagePage.total > 0) || (shouldMountBroadcastLedger(broadcastPage) && broadcastPage)) && (
+        <div className="canvas-ledger-stack">
+      {broadcastError && (
+        <div className="broadcast-sync-error">广播账本同步失败：{broadcastError}</div>
       )}
       {messageError && <div className="human-message-sync-error">消息账本同步失败：{messageError}</div>}
       {messagePage && messagePage.total > 0 && (
@@ -1186,7 +1206,7 @@ export function CanvasView({
             {messagePanelCollapsed ? <CaretDown size={12} /> : <CaretUp size={12} />}
           </button>
           {!messagePanelCollapsed && (
-            <>
+            <div className="human-message-status-body">
               <ol>{messagePage.items.slice(0, 5).map((message) => <li key={message.id} onClick={() => {
                 const humanNode = data.nodes.find((node) => node.id === message.human_node_id);
                 if (humanNode) setSelected(humanNode);
@@ -1196,7 +1216,7 @@ export function CanvasView({
                 <em className={`is-${message.status}`}>{humanMessageStatusLabel(message.status)}</em>
               </li>)}</ol>
               <p>“已注入会话”只代表传输完成；只有显式 ACK 才是“Agent 已确认”。</p>
-            </>
+            </div>
           )}
         </section>
       )}
@@ -1250,6 +1270,8 @@ export function CanvasView({
           )}
         </section>
       )}
+        </div>
+      )}
       <ReactFlow
         className="h-full w-full"
         nodes={visibleNodes}
@@ -1272,7 +1294,7 @@ export function CanvasView({
           traceActive={traceActive}
           focusNodeId={focusNodeId}
         />
-        <Background variant={BackgroundVariant.Dots} gap={28} size={1.2} color="#263037" />
+        <Background variant={BackgroundVariant.Dots} gap={28} size={1.2} color="var(--deepsonar-canvas-grid-dot)" />
         <Controls showInteractive={false} position="bottom-right" />
         <CanvasMiniMap nodes={visibleNodes} />
         <Panel position="top-left" className="canvas-chrome-panel pointer-events-none">

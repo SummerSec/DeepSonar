@@ -25,9 +25,12 @@ export function CanvasLegend() {
   const edgeItems = [
     { dash: EDGE_STYLE.produces.dash, label: "produces" },
     { dash: EDGE_STYLE.verifies.dash, label: "verifies" },
+    { dash: EDGE_STYLE.reviewed_by.dash, label: "reviewed_by" },
+    { dash: EDGE_STYLE.tested_by.dash, label: "tested_by" },
     { dash: EDGE_STYLE.next.dash, label: "next" },
     { dash: EDGE_STYLE.from.dash, label: "from" },
     { dash: EDGE_STYLE.to.dash, label: "to" },
+    { dash: EDGE_STYLE.depends_on.dash, label: "depends_on" },
     { dash: EDGE_STYLE.child.dash, label: "child" },
   ];
 

@@ -70,3 +70,10 @@ test("attachment messages accept assets read, management, or admin authority", (
   assert.equal(actorHasScope(actor(["assets:manage"]), "assets:read"), true);
   assert.equal(actorHasScope(actor(["admin"]), "assets:read"), true);
 });
+
+test("human messages link created human nodes into the canvas edge graph", () => {
+  const source = readFileSync(new URL("./human-messages.ts", import.meta.url), "utf8");
+  assert.match(source, /node_type IN \('job','intent'\)/);
+  assert.match(source, /INSERT INTO canvas_edges \(canvas_id, from_node_id, to_node_id, edge_type\)/);
+  assert.match(source, /incomingSourceId.*humanNodeId.*'next'/);
+});

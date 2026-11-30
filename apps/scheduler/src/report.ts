@@ -1393,8 +1393,9 @@ export async function maybeDispatchReport(
   const existingNode = await tx`
     SELECT id FROM canvas_nodes
     WHERE canvas_id = ${canvasId} AND node_type = 'report' LIMIT 1`;
-  if (existingNode.length === 0) {
-    await tx`
+  let reportNodeId = existingNode[0]?.id as string | undefined;
+  if (!reportNodeId) {
+    const [inserted] = await tx`
       INSERT INTO canvas_nodes ${tx({
         canvas_id: canvasId,
         job_id: reportJobId,
@@ -1404,12 +1405,28 @@ export async function maybeDispatchReport(
         x: 60,
         y: 520,
         status: "pending",
-      })}`;
+      })}
+      RETURNING id`;
+    reportNodeId = inserted?.id as string | undefined;
   } else {
     await tx`
       UPDATE canvas_nodes SET job_id = ${reportJobId}, status = 'pending',
         body_json = body_json || ${tx.json({ version })}, updated_at = now()
-      WHERE id = ${existingNode[0].id as string}`;
+      WHERE id = ${reportNodeId}`;
+  }
+  if (reportNodeId) {
+    const [rootNode] = await tx<{ id: string }[]>`
+      SELECT id FROM canvas_nodes WHERE canvas_id = ${canvasId} AND node_type = 'root' LIMIT 1`;
+    if (rootNode) {
+      await tx`
+        INSERT INTO canvas_edges (canvas_id, from_node_id, to_node_id, edge_type)
+        SELECT ${canvasId}, ${rootNode.id}, ${reportNodeId}, 'child'
+        WHERE NOT EXISTS (
+          SELECT 1 FROM canvas_edges
+          WHERE canvas_id = ${canvasId} AND from_node_id = ${rootNode.id}
+            AND to_node_id = ${reportNodeId} AND edge_type = 'child'
+        )`;
+    }
   }
 
   console.info(`[report] canvas ${canvasId} 派发任务报告 v${version} Job ${reportJobId}`);

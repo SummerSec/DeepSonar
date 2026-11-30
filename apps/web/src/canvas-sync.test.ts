@@ -389,3 +389,62 @@ test("partial or invalid lifecycle rollups are rejected without clearing active 
   assert.equal(hasCompleteCanvasLifecycleRollup(invalidDelta), false);
   assert.deepEqual(applyCanvasDelta(current, invalidDelta as unknown as CanvasDelta).canvas, current.canvas);
 });
+
+test("no-op delta preserves CanvasData reference and rollup-only delta preserves nodes/edges arrays", () => {
+  const current: CanvasData = {
+    canvas_id: "canvas-1",
+    canvas: {
+      id: "canvas-1",
+      title: "Task",
+      target_json: {},
+      created_at: "2026-08-04T00:00:00.000Z",
+      active_count: 1,
+      execution_active_count: 1,
+      pending_count: 0,
+      execution_state: "running",
+      job_count: 2,
+      started_at: "2026-08-04T00:00:01.000Z",
+      ended_at: null,
+      root_status: "running",
+      report_status: null,
+    },
+    revision: "5",
+    floor_revision: "0",
+    nodes: [node("n1", { summary: "same" })],
+    edges: [{ id: "e1", from_node_id: "n1", to_node_id: "n1", edge_type: "child" }],
+  };
+  const noopDelta: CanvasDelta = {
+    canvas_id: "canvas-1",
+    since: "5",
+    upper_revision: "5",
+    floor_revision: "0",
+    upsert_nodes: [],
+    delete_node_ids: [],
+    upsert_edges: [],
+    delete_edge_ids: [],
+    upsert_meta: [],
+    active_count: 1,
+    execution_active_count: 1,
+    pending_count: 0,
+    execution_state: "running",
+    job_count: 2,
+    started_at: "2026-08-04T00:00:01.000Z",
+    ended_at: null,
+    root_status: "running",
+    report_status: null,
+  };
+  assert.equal(applyCanvasDelta(current, noopDelta), current);
+
+  const rollupOnly = applyCanvasDelta(current, {
+    ...noopDelta,
+    upper_revision: "6",
+    active_count: 0,
+    execution_active_count: 0,
+    ended_at: "2026-08-04T00:02:00.000Z",
+    root_status: "succeeded",
+  });
+  assert.notEqual(rollupOnly, current);
+  assert.equal(rollupOnly.nodes, current.nodes);
+  assert.equal(rollupOnly.edges, current.edges);
+  assert.equal(rollupOnly.canvas?.root_status, "succeeded");
+});

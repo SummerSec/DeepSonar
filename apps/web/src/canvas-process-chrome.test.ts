@@ -164,4 +164,19 @@ test("窄视口浮层不再互相叠压（#1065）", () => {
   // 缩放控件必须压过 xyflow 自带白底（其 style.css 加载顺序在本文件之后）
   assert.match(css, /\.react-flow \.react-flow__controls \{[\s\S]*?background: var\(--surface-control\)/);
   assert.match(css, /\.react-flow \.react-flow__controls \{[\s\S]*?margin-bottom: 22px/);
+  // 右下浮层账本共用有界堆叠容器，避免广播账本、人工消息状态与同步错误互压或溢出矮视口
+  assert.match(css, /\.canvas-view-root \{[\s\S]*?container-name:\s*canvas-stage/);
+  assert.match(css, /\.canvas-ledger-stack \{[\s\S]*?max-height:\s*calc\(100% - 116px\)[\s\S]*?flex-direction:\s*column/);
+  assert.match(css, /\.canvas-ledger-stack \.broadcast-status-panel \{[\s\S]*?position:\s*static[\s\S]*?flex-direction:\s*column/);
+  assert.match(css, /\.canvas-ledger-stack \.broadcast-sync-error \{[\s\S]*?position:\s*static/);
+  assert.match(css, /@container canvas-stage \(max-height:\s*460px\) \{[\s\S]*?\.canvas-ledger-stack \{[\s\S]*?max-height:\s*calc\(100% - 24px\)/);
+  assert.match(css, /@container canvas-stage \(max-height:\s*180px\) and \(min-width:\s*480px\) \{[\s\S]*?flex-direction:\s*row/);
+  assert.doesNotMatch(css, /\.human-message-status-panel \{[^}]*max-height:\s*36vh/);
+  assert.doesNotMatch(css, /\.canvas-ledger-stack \.broadcast-status-panel \{[^}]*max-height:\s*36vh/);
+  // depends_on / reviewed_by / tested_by 边样式与主题点阵变量
+  assert.match(css, /--deepsonar-canvas-grid-dot:/);
+  assert.match(css, /\.deepsonar-edge-depends_on \.react-flow__edge-path/);
+  assert.match(css, /\.deepsonar-edge-reviewed_by \.react-flow__edge-path/);
+  assert.match(css, /\.deepsonar-edge-tested_by \.react-flow__edge-path/);
+  assert.match(css, /\.react-flow__edge\.broadcast-overlay-edge \.react-flow__edge-path \{[\s\S]*?!important/);
 });

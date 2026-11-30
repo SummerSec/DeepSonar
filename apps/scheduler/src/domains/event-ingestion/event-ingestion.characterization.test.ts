@@ -72,3 +72,21 @@ test("event-ingestion owns semantic side effects behind explicit ports", () => {
   assert.match(applicationSource, /isRetryableCanvasLockError\(error\) && attempt < MAX_INGEST_LOCK_ATTEMPTS - 1/);
   assert.match(applicationSource, /code === "40P01" \|\| code === "55P03"/);
 });
+
+test("canvas side effects connect fact, human, and fallback intent nodes with edges", () => {
+  assert.match(
+    sideEffectSource,
+    /if \(edges\.length === 0\)[\s\S]{0,600}edgeType:\s*"from"/,
+    "Hub intent without explicit from/depends_on references must fall back to a hub/root edge",
+  );
+  assert.match(
+    sideEffectSource,
+    /if \(!intentNode\)[\s\S]{0,450}node_type = ANY\(\$\{\["intent", "job"\]\}\)/,
+    "emit_fact without intent_node_id must fall back to the job's intent/job node so a 'to' edge is created",
+  );
+  assert.match(
+    sideEffectSource,
+    /recordHumanRequest[\s\S]{0,1200}ports\.insertEdgeIfAbsent\(tx, jobNode\.canvas_id as string, jobNode\.id as string, humanNode\.id as string, "next"\)/,
+    "request_human must link the requesting job/intent node to the created human node",
+  );
+});
