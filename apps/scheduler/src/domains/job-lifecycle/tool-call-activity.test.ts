@@ -49,7 +49,7 @@ test("#1304 started 之后的无关 completed 仍受 20s 节流约束", () => {
   assert.equal(events.length, 2, "未配对的 completed 仍按节流丢弃，避免实时流噪声");
 });
 
-test("#1304 238 对密集短调用的 completed 全部落库，不复现 238/0", () => {
+test("#1304 238 对密集短调用的 completed 记录器全部发出，不复现 238/0", () => {
   const { record, events, queries } = fixture();
   const total = 238;
   for (let i = 0; i < total; i += 1) {
@@ -61,6 +61,6 @@ test("#1304 238 对密集短调用的 completed 全部落库，不复现 238/0",
   const completed = events.filter((message) => message.includes("tool.call.completed")).length;
   assert.equal(started, total, "每对调用都要有 started");
   assert.equal(completed, total,
-    "现场 238 started / 0 completed 的反例不得复现：completed 不能被节流吞掉");
+    "现场 238 started / 0 completed 的反例不得复现：completed 不能被节流吞掉（本用例只证明记录器发出）");
   assert.equal(queries.length, total * 2, "两相各写一次 runtime_activity");
 });
