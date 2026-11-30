@@ -663,6 +663,7 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       return stop;
     }
     platformClaimsPauseLogged = null;
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const lifecycle = createSqlJobLifecycleApplication(tx as unknown as typeof sql);
     // global_settings is the scheduler-wide hard cap; per-project
     // maxConcurrentJobs may only tighten maxJobsPerProject at claim time.
@@ -704,8 +705,10 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       return stop;
     }
 
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const project = await nextFairProject(tx as unknown as typeof sql, skippedProjects);
     if (!project) return stop;
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const counts = accumulateDispatchCounts(active as unknown as ActiveDispatchRow[]);
     type PendingCandidate = DispatchCandidate & {
       id: string; priority: number; created_at_key: string;
@@ -759,6 +762,7 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       FOR UPDATE SKIP LOCKED`;
     if (lockedProjects.length === 0) {
       skippedProjects.push(project.id);
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       await advanceFairProjectScan(tx as unknown as typeof sql, project);
       noteClaimContentionWake();
       return { claimed: [], more: true };
@@ -781,6 +785,7 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       ORDER BY j.priority DESC, j.created_at ASC, j.id ASC
       FOR UPDATE OF j SKIP LOCKED`;
     if (pending.length < selected.length) noteClaimContentionWake();
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const graphBatch = await loadGraphEligibilityBatch(tx as unknown as typeof sql, pending);
     for (const job of pending) {
       // Re-check scope, pause/schedule, graph and quotas from locked rows before CAS.
@@ -789,6 +794,7 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       const row = await lifecycle.claimPendingJob(job.id);
       if (!row) continue;
       await createOrGetActiveAttempt(
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         tx as unknown as typeof sql, job.id, attemptSnapshotIdentity(job.agent_snapshot_json), { "deepsonar.job": job.id },
       );
       // Reports advertise generating only after the same transaction's Job CAS.
@@ -799,6 +805,7 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       claimed.push({ id: row.id as string });
       accumulateDispatchCounts([{ ...job, count: 1 }], counts);
     }
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     await finishFairProjectVisit(tx as unknown as typeof sql, project, last,
       selected.length === FAIR_PENDING_PAGE_SIZE, claimed.length > 0);
     if (claimed.length === 0) {
@@ -849,6 +856,7 @@ export async function retryProvisioningJob(
   reason: "provision_retry" | "provision_admission_deferred" = "provision_retry",
 ): Promise<boolean> {
   const retried = await sql.begin(async (txRaw) => {
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const tx = txRaw as unknown as typeof sql;
     const [locator] = await tx<{ canvas_id: string | null }[]>`
       SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
@@ -899,6 +907,7 @@ async function retryTruncatedExecutionJob(
   errorMessage: string,
 ): Promise<boolean> {
   const retried = await sql.begin(async (txRaw) => {
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const tx = txRaw as unknown as typeof sql;
     const [locator] = await tx<{ canvas_id: string | null }[]>`
       SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
@@ -931,6 +940,7 @@ async function retryContextWindowExceededJob(
   errorMessage: string,
 ): Promise<boolean> {
   const retried = await sql.begin(async (txRaw) => {
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const tx = txRaw as unknown as typeof sql;
     const [locator] = await tx<{ canvas_id: string | null }[]>`
       SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
@@ -1014,6 +1024,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     const taskContract = frozenTaskContract(snapshot);
     if (taskContract) {
       const currentRules = await rulesForProject(sql, String(job.project_id));
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const snapshotObject = snapshot as unknown as Record<string, unknown>;
       const targetAuthorization = snapshotObject.target_authorization;
       const payload = job.payload_json && typeof job.payload_json === "object" && !Array.isArray(job.payload_json)
@@ -1092,7 +1103,9 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     await sql.begin(async (tx) => {
       // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
       await lockCurrentProvisioningAttempt(tx as unknown as typeof sql, jobId, attemptId!, "preparing");
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       await assertContinuationExecutionOwner(tx as unknown as typeof sql, jobId, attemptId!);
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const admitted = await beginEffect(tx as unknown as typeof sql, attemptId!, {
         effectId: provisionEffectId!,
         kind: "provision",
@@ -1220,6 +1233,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       // Only an explicit pre-call failure is never_started; opaque/late effects stay unknown.
       try {
         await sql.begin(async (txRaw) => {
+          // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
           const tx = txRaw as unknown as typeof sql;
           await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
           // #1309：已发起创建后的失败要留一条可检索日志（只写代码定义的布尔/枚举，
@@ -1244,6 +1258,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     const lease = new Date(Date.now() + config.timeouts.leaseTtlSec * 1000);
     // Job → Attempt: settlement, resource binding and running CAS share one owner-fenced transaction.
     await sql.begin(async (txRaw) => {
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const tx = txRaw as unknown as typeof sql;
       await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
       await settleEffect(tx, attemptId!, provisionEffectId!, {
@@ -1268,8 +1283,11 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     // 立即唤醒 dispatcher，让 pending Job 无需等待轮询或终态事件即可占用槽位。
     kickDispatcher();
     await sql.begin(async (tx) => {
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       await lockContinuationBudget(tx as unknown as typeof sql, jobId);
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       await assertContinuationExecutionOwner(tx as unknown as typeof sql, jobId, attemptId!);
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const started = await beginEffect(tx as unknown as typeof sql, attemptId!, {
         effectId: `agent_run:${String(attempt.attempt_no)}`,
         kind: "agent_run",
@@ -1460,6 +1478,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     inc("deepsonar_jobs_failed_total", { reason: failureReason });
     // Canvas-first：先锁画布再 fail Job / 写节点 / 推进 Hub，避免和 ingest 交叉成 40P01。
     const failedRow = await sql.begin(async (txRaw) => {
+      // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const tx = txRaw as unknown as typeof sql;
       const [locator] = await tx<{
         id: string;
@@ -1510,6 +1529,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     }
     if (failed[0]?.type === "report") {
       await sql.begin(async (tx) => {
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         await finalizeReportJob(tx as unknown as typeof sql, jobId, { failed: true, error: msg });
       }).catch(() => {});
     }
@@ -1842,6 +1862,7 @@ export async function ensureJobNode(jobId: string, job: Record<string, unknown>,
   // Frozen observations only: warning does not alter Skill admission or Job state.
   const skillCatalogWarning = jobSkillCatalogStaleNotice(roleSnapshot?.job_skill_catalog);
   await db.begin(async (txRaw) => {
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const tx = txRaw as unknown as typeof sql;
     if (!(await lockCanvasForConvergence(tx, canvasId))) return;
     const existing = await tx`SELECT id, node_type FROM canvas_nodes

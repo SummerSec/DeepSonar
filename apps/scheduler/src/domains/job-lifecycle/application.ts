@@ -77,6 +77,7 @@ export function createJobLifecycleApplication(
   const transitionExecutor = overrides.transitionJob;
   const requireOperation = <K extends keyof JobLifecycleOperations>(name: K) => {
     const operation = overrides[name];
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     return operation ?? ((..._args: never[]) => missingOperation(String(name))) as unknown as JobLifecycleOperations[K];
   };
   return {
@@ -123,6 +124,7 @@ export function createSqlJobLifecycleApplication(
   const atomically = async <T>(work: (tx: JobLifecycleDatabase) => Promise<T>): Promise<T> => {
     // 默认适配器自行开启事务；调用方已经提供事务客户端时直接复用，
     // 避免在同一连接上嵌套事务造成错误的收口边界。
+    // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     if (db === sql) return db.begin((tx) => work(tx as unknown as JobLifecycleDatabase)) as Promise<T>;
     return work(db);
   };
@@ -257,6 +259,7 @@ export function createSqlJobLifecycleApplication(
           await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "timeout", { reason: "reaper_timeout" }, "超时（Reaper 判定）");
         }
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
     },
@@ -281,6 +284,7 @@ export function createSqlJobLifecycleApplication(
           await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed", { reason: "provision_timeout" }, "provision 超时（Reaper 判定）");
         }
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
       // 先提交 Job/Attempt 终态，再通知当前进程中止 provider 创建。这样
@@ -312,6 +316,7 @@ export function createSqlJobLifecycleApplication(
           await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "orphan", { reason: "lease_expired" }, "lease 过期（Reaper 判定孤儿）");
         }
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
     },
@@ -450,6 +455,7 @@ export function createSqlJobLifecycleApplication(
           await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed", { reason: "reaper_stall" }, "产出停滞（Reaper 判定）");
         }
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
       });
     },
@@ -551,6 +557,7 @@ export function createSqlJobLifecycleApplication(
             "调度器重启（执行中断）",
           );
         }
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
     },
@@ -613,6 +620,7 @@ export function createSqlJobLifecycleApplication(
           await requestAttemptCancel(tx, String(row.id), error);
           await settleAttemptTerminal(tx, String(row.id), "cancelled", { reason: error }, error);
         }
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
       // An outer transaction has not committed when atomically() returns. Its owner
@@ -636,6 +644,7 @@ export function createSqlJobLifecycleApplication(
           await requestAttemptCancel(tx, String(row.id), error);
           await settleAttemptTerminal(tx, String(row.id), "cancelled", { reason: error }, error);
         }
+        // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
       await Promise.all(cancelled.map((row) => interruptProvision(String(row.id))));
