@@ -171,9 +171,10 @@ export async function autoRecoverJob(
     await releaseClaim(detail);
     return { resumed: false, reason: `入队被拒：${detail}` };
   }
-  if (!outcome) {
-    // 端口没有返回判别式结果，无法证明真的入队：按结果不明处理。
-    return { resumed: false, reason: "结果不明，需人工确认：端口未返回判别式结果" };
+  if (kind !== "ok") {
+    // 无法证明真的入队（未返回判别式结果，或未知的 kind）：按结果不明处理，
+    // 不报成功、不释放许可，交人工。
+    return { resumed: false, reason: "结果不明，需人工确认：返回不是 kind=ok" };
   }
   return { resumed: true, reason: decision.verdict.reason };
 }

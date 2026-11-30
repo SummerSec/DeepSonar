@@ -242,3 +242,49 @@ test("#1181 入队被拒时不得算作恢复成功，且许可可再次使用",
     assert.equal(Number(licenceCount), 2, "一次占位 + 一次真正使用，共两条许可审计");
   });
 });
+
+test("#1181 入队返回未知 kind 时算结果不明，不释放许可也不让再接续", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+  process.env.AGENT_MODE = "fake";
+  const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
+  const { reconcileAutoRecovery, RECOVERY_RELEASED_ACTION, RECOVERY_RESUMED_ACTION } =
+    await import("./auto-recovery.js");
+
+  await withKnowledgeDatabase(async (raw) => {
+    // SAFETY: 一次性库句柄与连接句柄暴露同一套 tagged-template 接口。
+    const sql = raw as unknown as typeof import("../../db.js").sql;
+    const projectId = randomUUID();
+    const canvasId = `recovery-unknown-${randomUUID()}`;
+    const jobId = randomUUID();
+    const attemptId = randomUUID();
+    await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'recovery-unknown')`;
+    await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'recovery-unknown')`;
+    await sql`
+      INSERT INTO jobs (id, project_id, canvas_id, type, status, finished_at, agent_snapshot_json)
+      VALUES (${jobId}, ${projectId}, ${canvasId}, 'explore', 'failed', now(), ${sql.json({} as never)})`;
+    await sql`
+      INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, sandbox_id)
+      VALUES (${attemptId}, ${jobId}, 1, 'failed', 'terminal', ${`sandbox-${attemptId}`})`;
+    await sql`
+      INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, result, after_json)
+      VALUES ('system', 'scheduler', 'job.runtime_cleanup', 'job', ${jobId}, 'ok',
+              ${sql.json({ outcome: "confirmed", attempt_id: attemptId } as never)})`;
+
+    const unknownOutcome = await reconcileAutoRecovery(sql, 10, async () => ({ kind: "cancelled" }));
+    assert.deepEqual(unknownOutcome.resumed, [], "未知 kind 不得报恢复成功");
+    const blocked = unknownOutcome.skipped.find((item) => item.jobId === jobId);
+    assert.ok(blocked, "未知 kind 必须出现在 skipped");
+    assert.match(blocked.reason, /结果不明/u);
+
+    const [{ count: released }] = await sql`
+      SELECT count(*)::int AS count FROM audit_logs
+      WHERE resource_type='job' AND resource_id=${jobId} AND action=${RECOVERY_RELEASED_ACTION}`;
+    assert.equal(Number(released), 0, "结果不明不得释放许可/解除一次性保护");
+    const [{ count: licence }] = await sql`
+      SELECT count(*)::int AS count FROM audit_logs
+      WHERE resource_type='job' AND resource_id=${jobId} AND action=${RECOVERY_RESUMED_ACTION}`;
+    assert.equal(Number(licence), 1, "许可保持占用");
+
+    const [{ status }] = await sql`SELECT status FROM jobs WHERE id=${jobId}`;
+    assert.equal(String(status), "failed", "结果不明时 Job 状态不得改变");
+  });
+});
