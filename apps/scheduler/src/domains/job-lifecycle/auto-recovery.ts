@@ -130,3 +130,36 @@ export async function autoRecoverJob(db: typeof sql, jobId: string): Promise<Aut
     return { resumed: false, reason: error instanceof Error ? error.message : "重新入队失败" };
   }
 }
+
+/**
+ * 对账式自动恢复（#1181 第四片）：Scheduler 侧只处理「已经收口且清理确认」的
+ * 终态 Job——不做实时中断检测，也不替换既有 Reaper 判定。每个 Job 仍要过
+ * 「清理证据属于当前执行 + 无未知外部效果 + 类型已声明 + 只接续一次」。
+ */
+export async function reconcileAutoRecovery(
+  db: typeof sql,
+  limit: number,
+): Promise<{ resumed: string[]; skipped: { jobId: string; reason: string }[] }> {
+  const rows = await db<{ id: string }[]>`
+    SELECT j.id::text AS id FROM jobs j
+    WHERE j.status IN ('failed','timeout','orphan')
+      AND EXISTS (
+        SELECT 1 FROM job_attempts x WHERE x.job_id = j.id
+          AND x.status IN ('failed','timeout','orphan','cancelled'))
+      AND NOT EXISTS (
+        SELECT 1 FROM audit_logs a WHERE a.resource_type = 'job'
+          AND a.resource_id = j.id::text AND a.action = ${RECOVERY_RESUMED_ACTION} AND a.result = 'ok')
+    ORDER BY j.finished_at DESC NULLS LAST
+    LIMIT ${limit}`;
+  const resumed: string[] = [];
+  const skipped: { jobId: string; reason: string }[] = [];
+  for (const row of rows) {
+    const result = await autoRecoverJob(db, row.id).catch((error: unknown) => ({
+      resumed: false,
+      reason: error instanceof Error ? error.message : "自动恢复失败",
+    }));
+    if (result.resumed) resumed.push(row.id);
+    else skipped.push({ jobId: row.id, reason: result.reason });
+  }
+  return { resumed, skipped };
+}
