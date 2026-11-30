@@ -98,8 +98,7 @@ if (!testDatabaseUrl) {
           ${sql.json({ message: "tool.call.started bash" } as never)},
           now() - interval '1 second'
         )`;
-      const orphans = await app.reapLeaseOrphans();
-      const orphanedIds = new Set(orphans.map((row) => row.id));
+      await app.reapLeaseOrphans();
       assert.equal((await app.reapExecutionTimeout()).some((row) => row.id === timeoutId), true);
       assert.equal((await app.reapProvisionTimeout(1)).some((row) => row.id === provisionId), true);
 
