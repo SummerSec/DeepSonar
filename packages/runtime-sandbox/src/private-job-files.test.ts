@@ -278,3 +278,121 @@ test("#1032 trusted readers reject arbitrary paths and missing file sources", as
   assert.equal(reader.readPrivateCredential(undefined, true), undefined);
   assert.throws(() => reader.readPrivateCredential("", true), /PRIVATE_CREDENTIAL_REJECTED/u);
 });
+
+/** #1311：私有文件协议的 5 种失败必须各自可辨识，且不泄漏文件名与凭据。 */
+/** 替身失败输出里真的写入一段"像凭据"的文本：负向断言必须对真实出现过的内容生效。 */
+const FAIL_SECRET = "synthetic-fail-secret-e7c1";
+
+function fakeHost(chunks: Array<Record<string, unknown>>, failAfterFirst = false): RuntimeHost {
+  const fail: Array<Record<string, unknown>> = [
+    { type: "stderr", chunk: `boom ${FAIL_SECRET}` },
+    { type: "exit", exitCode: 3 },
+  ];
+  let runs = 0;
+  // SAFETY: 只用到 runAsync 一个方法，测试替身无需实现 RuntimeHost 的其余能力。
+  return { runAsync: async () => {
+    const use = failAfterFirst && runs++ > 0 ? fail : chunks;
+    return {
+      async *[Symbol.asyncIterator]() { for (const chunk of use) yield chunk; },
+      write: async () => {},
+      kill: async () => {},
+    };
+  } } as unknown as RuntimeHost;
+}
+
+test("#1311 五类失败只暴露代码定义的 reason/operation 与数字或布尔量", async () => {
+  const secret = "synthetic-control-token";
+  const cases: Array<[Array<Record<string, unknown>>, RegExp, string]> = [
+    [[{ type: "stderr", chunk: `Traceback ValueError: ${secret}` }, { type: "exit", exitCode: 3 }],
+      /^PRIVATE_JOB_FILES_REJECTED reason=exit_nonzero operation=create detail=exit=3,stderr_present=true$/u, "exit_nonzero"],
+    [[{ type: "stderr", chunk: `${secret} 不可写` }, { type: "stdout", chunk: "nope\n" }, { type: "exit", exitCode: 0 }],
+      /^PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=create detail=exited=true,stderr_present=true$/u, "protocol_unexpected"],
+  ];
+  for (const [chunks, shape, label] of cases) {
+    await assert.rejects(materializePrivateJobFiles(fakeHost(chunks), { "control-token": secret }),
+      (error: Error) => {
+        assert.match(error.message, shape, label);
+        assert.ok(!error.message.includes(secret), `${label} 不得带出凭据原文`);
+        assert.ok(!/Traceback|不可写/u.test(error.message), `${label} 不得带出自由文本`);
+        return true;
+      });
+  }
+});
+
+test("#1311 三个后续阶段同样不带自由文本", async () => {
+  const secret = "synthetic-control-token";
+  const created = await materializePrivateJobFiles(
+    fakeHost([{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }], true), { "control-token": secret });
+  for (const [label, operation, invoke] of [
+    ["check", "check", () => created.check()],
+    ["cleanup", "cleanup", () => created.cleanup()],
+    ["installPiAuth", "pi-auth", () => created.installPiAuth()],
+  ] as const) {
+    await assert.rejects(invoke,
+      (error: Error) => {
+        // 三个阶段各自断言精确的 reason / operation，而不是只看前缀。
+        assert.match(error.message,
+          new RegExp(`^PRIVATE_JOB_FILES_REJECTED reason=exit_nonzero operation=${operation} detail=exit=3,stderr_present=true$`, "u"),
+          label);
+        assert.ok(!error.message.includes(secret), `${label} 不得带出凭据原文`);
+        // 替身 stderr 里确实出现过这些内容：错误文本必须只留代码定义的字段。
+        assert.ok(!error.message.includes(FAIL_SECRET), `${label} 不得带出 stderr 原文`);
+        assert.ok(!/boom/u.test(error.message), `${label} 不得带出 stderr 自由文本`);
+        return true;
+      });
+  }
+});
+
+test("#1311 非法文件名只报个数，不把名字写进错误", async () => {
+  await assert.rejects(materializePrivateJobFiles(fakeHost([]), { "secret-name-xyz": "value" }),
+    (error: Error) => /reason=invalid_names operation=create detail=count=1$/u.test(error.message)
+      && !error.message.includes("secret-name-xyz"));
+});
+
+test("#1311 宿主启动、写入与读流异常都归为协议异常，不带原始文本", async () => {
+  const secret = "{{SECRET_x3j5vp7q}}";
+  const protocolError = (message: string, operation: string) => ({
+    message,
+    check: (error: Error) => {
+      assert.match(error.message,
+        new RegExp(`^PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=${operation} detail=exited=false,stderr_present=false$`, "u"));
+      assert.ok(!error.message.includes(secret), "不得带出宿主原始文本");
+      return true;
+    },
+  });
+
+  // 启动就抛：以前 runAsync 在 try 外，原始消息会直接冒出来。
+  const startFailure = protocolError(`spawn 失败：${secret}`, "create");
+  await assert.rejects(
+    materializePrivateJobFiles({ runAsync: async () => { throw new Error(startFailure.message); } } as never,
+      { "control-token": secret }),
+    startFailure.check,
+  );
+
+  // 写入抛错：同样是协议异常，不泄露写入内容。
+  const writeFailure = protocolError(`write 失败：${secret}`, "create");
+  const okChunks = [{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }];
+  await assert.rejects(
+    materializePrivateJobFiles({
+      runAsync: async () => ({
+        async *[Symbol.asyncIterator]() { for (const chunk of okChunks) yield chunk; },
+        write: async () => { throw new Error(writeFailure.message); },
+        kill: async () => {},
+      }),
+    } as never, { "control-token": secret }),
+    writeFailure.check,
+  );
+
+  // 读流抛错：仍然是协议异常，不把驱动消息原样上抛。
+  const readFailure = protocolError(`stream 失败：${secret}`, "create");
+  await assert.rejects(
+    materializePrivateJobFiles({
+      runAsync: async () => ({
+        async *[Symbol.asyncIterator]() { throw new Error(readFailure.message); },
+        write: async () => {},
+        kill: async () => {},
+      }),
+    } as never, { "control-token": secret }),
+    readFailure.check,
+  );
+});

@@ -149,6 +149,7 @@ try:
     os.umask(0o077)
     main()
 except Exception:
+    # 只打印常量码：异常文本可能带上文件内容或凭据，不得进入日志/事件（#1311 评审）。
     print("PRIVATE_JOB_FILES_REJECTED", file=sys.stderr)
     sys.exit(1)
 `;
@@ -177,6 +178,31 @@ export function privateCredentialEnvironment(
   return result;
 }
 
+/**
+ * 私有文件协议的稳定错误码；后缀只放代码定义的 reason / operation 与数字或布尔量
+ * （退出码、长度、是否收到 stderr），绝不写原始 stderr、异常文本或文件名（#1311 评审）：
+ * 按完整文件值替换挡不住片段化或结构化凭据，截断也不是脱敏。
+ */
+function privateFilesRejected(
+  reason: "exit_nonzero" | "stdout_too_long" | "protocol_unexpected" | "timeout" | "invalid_names",
+  operation: "create" | "check" | "cleanup" | "pi-auth",
+  detail?: { exit?: number | null; length?: number; exited?: boolean; stderr_present?: boolean; timeout_ms?: number; count?: number },
+): Error {
+  const parts = Object.entries(detail ?? {})
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => `${key}=${String(value)}`);
+  const error = new Error(`PRIVATE_JOB_FILES_REJECTED reason=${reason} operation=${operation}`
+    + (parts.length ? ` detail=${parts.join(",")}` : ""));
+  rejectedByProtocol.add(error);
+  return error;
+}
+
+/**
+ * 结构化标记：只有本模块自己产出的错误才按分支归因上抛。
+ * 用消息前缀判断会把「别人恰好以同样文字开头」的异常当成自己的，评审 r3 要求改成标记。
+ */
+const rejectedByProtocol = new WeakSet<Error>();
+
 async function runPrivateFileProtocol(
   host: RuntimeHost,
   operation: "create" | "check" | "cleanup" | "pi-auth",
@@ -184,9 +210,13 @@ async function runPrivateFileProtocol(
   files: Record<string, string>,
 ): Promise<void> {
   const command = `python3 -c ${shellQuote(PRIVATE_JOB_FILES_SCRIPT)} /workspace ${operation} ${identity}`;
-  const process = await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // 只记「有没有收到 stderr」，不保留任何文本（#1311 评审）。
+  let stderrSeen = false;
+  let process: Awaited<ReturnType<RuntimeHost["runAsync"]>> | undefined;
   try {
+    // 宿主启动也要在 try 内：启动失败同样是可归因的协议异常，不能裸抛原始消息。
+    process = await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
     const completion = (async () => {
       let output = "";
       let exited = false;
@@ -194,23 +224,36 @@ async function runPrivateFileProtocol(
         for await (const chunk of process) {
           if (chunk.type === "exit") {
             exited = true;
-            if (chunk.exitCode !== 0) throw new Error("PRIVATE_JOB_FILES_REJECTED");
+            if (chunk.exitCode !== 0) {
+              throw privateFilesRejected("exit_nonzero", operation,
+                { exit: chunk.exitCode, stderr_present: stderrSeen });
+            }
           } else if (chunk.type === "stdout") {
             output += chunk.chunk;
-            if (output.length > 128) throw new Error("PRIVATE_JOB_FILES_REJECTED");
+            if (output.length > 128) {
+              throw privateFilesRejected("stdout_too_long", operation, { length: output.length });
+            }
+          } else if (chunk.type === "stderr") {
+            stderrSeen = true;
           }
         }
-        if (!exited || output !== "ok\n") throw new Error("PRIVATE_JOB_FILES_REJECTED");
+        if (!exited || output !== "ok\n") {
+          throw privateFilesRejected("protocol_unexpected", operation,
+            { exited, stderr_present: stderrSeen });
+        }
       })();
       await Promise.all([consume, process.write(`${JSON.stringify(files)}\n`)]);
     })();
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("PRIVATE_JOB_FILES_REJECTED")), 15_000);
+      timer = setTimeout(() => reject(privateFilesRejected("timeout", operation, { timeout_ms: 15_000 })), 15_000);
     });
     await Promise.race([completion, deadline]);
-  } catch {
-    await process.kill().catch(() => {});
-    throw new Error("PRIVATE_JOB_FILES_REJECTED");
+  } catch (error) {
+    await process?.kill().catch(() => {});
+    // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
+    if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+    throw privateFilesRejected("protocol_unexpected", operation,
+      { exited: false, stderr_present: stderrSeen });
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -218,7 +261,10 @@ async function runPrivateFileProtocol(
 
 export async function materializePrivateJobFiles(host: RuntimeHost, files: Record<string, string>): Promise<PrivateJobFiles> {
   const names = Object.keys(files);
-  if (!names.length || names.some(name => !PRIVATE_FILE_NAMES.has(name))) throw new Error("PRIVATE_JOB_FILES_REJECTED");
+  if (!names.length || names.some(name => !PRIVATE_FILE_NAMES.has(name))) {
+    // 只报个数：文件名本身可能携带信息，不进错误文本（#1311）。
+    throw privateFilesRejected("invalid_names", "create", { count: names.length });
+  }
   const identity = randomUUID();
   const directory = `/workspace/.deepsonar-credentials-${identity}`;
   await runPrivateFileProtocol(host, "create", identity, files);
