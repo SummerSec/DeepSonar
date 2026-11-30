@@ -38,6 +38,7 @@ import {
 } from "./domains/role-runtime-snapshot/index.js";
 import { transitionJob as applyJobTransition } from "./domains/job-lifecycle/index.js";
 import { freezeSnapshotDeviceRequirement } from "./domains/device/index.js";
+import { archiveTerminalSnapshot } from "./domains/job-lifecycle/terminal-snapshot.js";
 import { freezeSnapshotEnvironment } from "./snapshot-environment.js";
 import {
   createEventIngestionApplication,
@@ -1440,6 +1441,9 @@ export async function finalizeJob(
     },
     result?.error,
   );
+  // #1260：普通终态提交也要归档快照（与其他终态写入路径一致）。
+  // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
+  await archiveTerminalSnapshot(tx as unknown as typeof sql, jobId);
   if (((updated.canvas_id as string | null) ?? null) !== candidateJobCanvasId) {
     throw new Error(`job ${jobId} canvas changed while finalizing`);
   }
@@ -1631,16 +1635,21 @@ export async function drainNonGateVerifies(
   waitSeverities: string[],
 ): Promise<{ cancelled: number }> {
   const gate = waitSeverities.map((s) => s.toLowerCase());
-  const rows = await db`
-    UPDATE jobs j SET status = 'cancelled', finished_at = now(),
-      error = 'drain-priority: 非门控 severity，人工清理'
-    FROM findings f
-    WHERE j.canvas_id = ${canvasId}
-      AND j.type = 'verify_finding'
-      AND j.status = 'pending'
-      AND f.id = j.finding_id
-      AND NOT (lower(f.severity) = ANY(${gate}))
-    RETURNING j.id, j.finding_id`;
+  // 取消也是终态：状态更新与终态归档同事务，避免出现「已取消但没有归档」。
+  const rows = await db.begin(async (tx) => {
+    const cancelled = await tx`
+      UPDATE jobs j SET status = 'cancelled', finished_at = now(),
+        error = 'drain-priority: 非门控 severity，人工清理'
+      FROM findings f
+      WHERE j.canvas_id = ${canvasId}
+        AND j.type = 'verify_finding'
+        AND j.status = 'pending'
+        AND f.id = j.finding_id
+        AND NOT (lower(f.severity) = ANY(${gate}))
+      RETURNING j.id, j.finding_id`;
+    for (const row of cancelled) await archiveTerminalSnapshot(tx as unknown as typeof sql, String(row.id));
+    return cancelled;
+  });
   for (const row of rows) {
     await revokeJobCapabilityTokens(row.id as string, "drain-priority").catch(() => {});
     await db`

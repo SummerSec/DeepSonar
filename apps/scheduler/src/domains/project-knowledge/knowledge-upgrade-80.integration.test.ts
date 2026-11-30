@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
+import { SCHEMA_VERSION } from "../../schema-version.js";
 import postgres from "postgres";
 import Fastify from "fastify";
 import type { Actor } from "../../auth.js";
@@ -28,7 +29,7 @@ function legacySchemaSql(): string | undefined {
   return read();
 }
 
-test("a schema-79 database plans a lossless 79→80 knowledge upgrade and copies only intersecting columns", async () => {
+test("a schema-79 database plans a lossless upgrade to the latest baseline and copies only intersecting columns", async () => {
   const schemaSql = legacySchemaSql();
   assert.ok(schemaSql, "必须提供 v0.6.27 的 database/schema.sql 作为 79 基线；缺失即失败，不允许跳过");
   const admin = postgres(databaseUrl!, { max: 1 });
@@ -83,10 +84,10 @@ test("a schema-79 database plans a lossless 79→80 knowledge upgrade and copies
     // 按 runbook 正常停机：让种子 Job/Attempt 收尾，重建不再需要 force 绕过停机检查。
     await legacy`UPDATE jobs SET status='succeeded',finished_at=now(),lease_expires_at=NULL WHERE id=${owner.jobId}`;
     await legacy`UPDATE job_attempts SET status='succeeded',phase='terminal',finished_at=now() WHERE id=${owner.attemptId}`;
-    // 用真实重建入口做只读计划：79 → 80。
+    // 用真实重建入口做只读计划：79 → 最新基线。
     const plan = await planSchemaRebuild(legacy as never, { mode: "plan" });
     assert.equal(plan.currentVersion, 79);
-    assert.equal(plan.targetVersion, 80, "计划目标应是最新基线 80");
+    assert.equal(plan.targetVersion, SCHEMA_VERSION, "计划目标应是最新基线");
     const versionPlan = plan.tables.find((entry) => entry.table === "project_knowledge_versions");
     assert.ok(versionPlan, "计划必须覆盖知识版本表");
     assert.equal(versionPlan!.action, "copy");
@@ -109,7 +110,7 @@ test("a schema-79 database plans a lossless 79→80 knowledge upgrade and copies
     const result = await rebuildSchemaOnReservedSession(() => legacy.reserve() as never, { dump: false });
     assert.equal(result.applied, true, "受控重建必须实际应用");
     const after = await legacy`SELECT version FROM schema_meta WHERE id='global'`;
-    assert.equal(Number(after[0]!.version), 80, "重建后基线应为 schema 80");
+    assert.equal(Number(after[0]!.version), SCHEMA_VERSION, "重建后基线应为最新 schema");
     const app = Fastify();
     const operatorId = randomUUID();
     const actor: Actor = { type: "api_token", id: operatorId, name: "maintainer-upgrade", projectId: owner.projectId,

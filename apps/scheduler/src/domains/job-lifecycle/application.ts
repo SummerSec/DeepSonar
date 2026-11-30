@@ -1,5 +1,8 @@
 import { sql } from "../../db.js";
 import { planJobTransition, type JobTransitionPlan } from "./transition-policy.js";
+import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
+
+export { archiveTerminalSnapshot };
 import type {
   JobLifecycleDatabase,
   JobLifecycleOperations,
@@ -34,6 +37,11 @@ export type {
   JobTransitionRow,
   ProvisionReconcileResult,
 } from "./ports.js";
+
+/** #1260：Job 到这些状态时冻结快照已不可变，可安全另存一份。 */
+const TERMINAL_JOB_STATUSES = new Set(["succeeded", "failed", "timeout", "cancelled", "orphan"]);
+
+/** #1260：终态 Job 的冻结快照另存一份。只在终态路径调用，读路径不变。 */
 
 /**
  * Application 方法保持为窄 CAS 操作。事务由调用方拥有并把标记客户端传入，
@@ -121,12 +129,18 @@ export function createSqlJobLifecycleApplication(
   return createJobLifecycleApplication({
     async transitionJob({ jobId, to, allowedFrom, patch }) {
       // planJobTransition 在进入此适配器前拒绝 patch.status，因此持久化目标只来自 to。
-      const sets = { status: to, ...patch };
-      const [row] = await db`
-        UPDATE jobs SET ${db(sets)}
-        WHERE id = ${jobId} AND status = ANY(${allowedFrom})
-        RETURNING id, status`;
-      return row ? (row as JobTransitionRow) : null;
+      // 状态更新与终态归档必须同一事务：归档失败要连带回滚状态，不能出现「已终态但没有归档」。
+      return atomically(async (tx) => {
+        const sets = { status: to, ...patch };
+        const [row] = await tx`
+          UPDATE jobs SET ${tx(sets)}
+          WHERE id = ${jobId} AND status = ANY(${allowedFrom})
+          RETURNING id, status`;
+        if (!row) return null;
+        // #1260 P1-2：只有终态才归档；非终态更新不再取回整份冻结快照。
+        if (TERMINAL_JOB_STATUSES.has(String(row.status))) await archiveTerminalSnapshot(tx, String(row.id));
+        return row as JobTransitionRow;
+      });
     },
 
     /** Dispatcher claim：pending -> claimed，并保留领取时间。 */
@@ -217,11 +231,16 @@ export function createSqlJobLifecycleApplication(
     /** Executor 异常：只有活动执行状态允许进入 failed。空串不能当失败原因。 */
     async failExecution(jobId, error) {
       const persistedError = error.trim() || "exception";
-      const [row] = await db`
-        UPDATE jobs SET status = 'failed', finished_at = now(), error = ${persistedError}
-        WHERE id = ${jobId} AND status IN ('claimed','provisioning','running')
-        RETURNING id, type`;
-      return row ? (row as JobLifecycleRow) : null;
+      // 与 transitionJob 同一契约：状态更新与终态归档同事务，归档失败要连带回滚状态。
+      return atomically(async (tx) => {
+        const [row] = await tx`
+          UPDATE jobs SET status = 'failed', finished_at = now(), error = ${persistedError}
+          WHERE id = ${jobId} AND status IN ('claimed','provisioning','running')
+          RETURNING id, type`;
+        if (!row) return null;
+        await archiveTerminalSnapshot(tx, String(row.id));
+        return row as JobLifecycleRow;
+      });
     },
 
     /** Reaper 执行超时（多来源恢复操作）。 */
@@ -235,6 +254,7 @@ export function createSqlJobLifecycleApplication(
             AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "timeout", { reason: "reaper_timeout" }, "超时（Reaper 判定）");
         }
         return rows(result as unknown as JobLifecycleRow[]);
@@ -258,6 +278,7 @@ export function createSqlJobLifecycleApplication(
             ) < now()
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed", { reason: "provision_timeout" }, "provision 超时（Reaper 判定）");
         }
         return rows(result as unknown as JobLifecycleRow[]);
@@ -288,6 +309,7 @@ export function createSqlJobLifecycleApplication(
             ) < lease_expires_at
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "orphan", { reason: "lease_expired" }, "lease 过期（Reaper 判定孤儿）");
         }
         return rows(result as unknown as JobLifecycleRow[]);
@@ -408,6 +430,7 @@ export function createSqlJobLifecycleApplication(
             AND ${lastActivity} + ${inflightBudget} < now()
           RETURNING id, sandbox_id`;
         for (const row of inflightStalled) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed",
             { reason: INFLIGHT_TOOL_STALL_REASON }, INFLIGHT_TOOL_STALL_ERROR);
         }
@@ -424,6 +447,7 @@ export function createSqlJobLifecycleApplication(
             AND NOT (${leaseLive} AND ${inflightSignalFresh})
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed", { reason: "reaper_stall" }, "产出停滞（Reaper 判定）");
         }
         return rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
@@ -490,6 +514,7 @@ export function createSqlJobLifecycleApplication(
               claimed_at = NULL, lease_expires_at = NULL
              WHERE id = ${jobId} AND status IN ('claimed','provisioning')
              RETURNING id, status, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
+          if (orphaned) await archiveTerminalSnapshot(tx, String(orphaned.id));
           if (orphaned) {
             await settleAttemptTerminal(
               tx,
@@ -517,6 +542,7 @@ export function createSqlJobLifecycleApplication(
           WHERE status = 'running'
           RETURNING id, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(
             tx,
             String(row.id),
@@ -539,7 +565,10 @@ export function createSqlJobLifecycleApplication(
             error = ${error}, lease_expires_at = NULL, heartbeat_at = NULL
           WHERE id = ${jobId} AND status IN ('pending','claimed','provisioning','running','waiting_human')
           RETURNING id, status, sandbox_id, project_id, type, canvas_id`;
-        if (row) await settleAttemptTerminal(tx, jobId, "cancelled", { reason: error }, error);
+        if (row) {
+          await settleAttemptTerminal(tx, jobId, "cancelled", { reason: error }, error);
+          await archiveTerminalSnapshot(tx, jobId);
+        }
         return row ? (row as JobLifecycleRow) : null;
       });
       if (row) await interruptProvision(jobId);
@@ -580,6 +609,7 @@ export function createSqlJobLifecycleApplication(
                 AND status IN ('pending','claimed','provisioning','running','waiting_human')
               RETURNING id, status, sandbox_id, project_id, type, canvas_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await requestAttemptCancel(tx, String(row.id), error);
           await settleAttemptTerminal(tx, String(row.id), "cancelled", { reason: error }, error);
         }
@@ -602,6 +632,7 @@ export function createSqlJobLifecycleApplication(
             AND status IN ('pending','claimed','provisioning','running','waiting_human')
           RETURNING id, sandbox_id`;
         for (const row of result) {
+          await archiveTerminalSnapshot(tx, String(row.id));
           await requestAttemptCancel(tx, String(row.id), error);
           await settleAttemptTerminal(tx, String(row.id), "cancelled", { reason: error }, error);
         }

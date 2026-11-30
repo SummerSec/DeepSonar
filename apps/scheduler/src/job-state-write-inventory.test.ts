@@ -230,7 +230,8 @@ test("direct Job status writers stay enumerated by semantic bounded-context inve
 
 test("job-lifecycle SQL seam remains the sole generic transition adapter", () => {
   const source = sourceFor("domains/job-lifecycle/application.ts");
-  assert.match(source, /UPDATE\s+jobs\s+SET\s+\$\{db\(sets\)\}/);
+  // #1260：状态更新与终态归档同事务，适配器内使用事务句柄 tx 写入；仍只有这一处动态 SET。
+  assert.match(source, /UPDATE\s+jobs\s+SET\s+\$\{(?:db|tx)\(sets\)\}/);
   assert.match(source, /WHERE\s+id\s*=\s*\$\{jobId\}\s+AND\s+status\s*=\s+ANY\(\$\{allowedFrom\}\)/);
   assert.match(source, /planJobTransition\(to, patch\)/);
   const dynamicSetFiles = productionSourceFiles().filter((file) =>
