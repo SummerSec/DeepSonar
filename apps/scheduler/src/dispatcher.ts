@@ -1090,12 +1090,13 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       // Blob IO above holds no SQL transaction/asset lock; the private session
       // below stays reserved through helper prepare, runner mount and binding.
       try {
+        sharedAssetsGeneration = randomUUID();
+        sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
+        // 定时器在拿到资产锁之后才启动：等锁的时间不算拷贝进展（复核）。
         copyProgressTimer = setInterval(() => {
           if (Date.now() - copyStartedAt > COPY_PROGRESS_RENEW_LIMIT_MS) return;
           void noteCopyProgress().catch(() => {});
         }, 15_000);
-        sharedAssetsGeneration = randomUUID();
-        sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
         sharedAssetsVolumeName = await sharedAssetsVolumeManager.prepare({
         jobId,
         generation: sharedAssetsGeneration,
