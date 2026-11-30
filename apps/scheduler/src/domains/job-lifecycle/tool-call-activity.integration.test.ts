@@ -176,3 +176,74 @@ test("#1304 并发写入下最终运行中标记必须被清空（单调生效�
     await deleteProjectsLeavingAuditShells(sql, [projectId]);
   }
 });
+
+/**
+ * #1304：固定逆序落库——先发出的 started 即使最后写入，也不能把 completed 覆盖回去。
+ *
+ * 做法：把 recorder 的 UPDATE 先收集起来不执行，再按相反顺序逐条打到真实 PostgreSQL，
+ * 全部结束后才读状态。若没有 (at, seq) 单调判定，这种顺序会把标记改回运行中。
+ */
+test("#1304 固定逆序落库时 started 不得覆盖 completed", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+  process.env.DATABASE_URL = databaseUrl;
+  process.env.AGENT_MODE = "fake";
+  const { migrate, sql } = await import("../../db.js");
+  const { createToolCallActivityRecorder } = await import("./tool-call-activity.js");
+  const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+  await migrate();
+
+  const projectId = randomUUID();
+  const canvasId = `tool-call-reverse-${randomUUID()}`;
+  const jobId = randomUUID();
+  try {
+    await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'tool-call-reverse')`;
+    await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'tool-call-reverse')`;
+    await sql`
+      INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
+      VALUES (${jobId}, ${projectId}, ${canvasId}, 'explore', 'running', '{}'::jsonb, ${sql.json({} as never)})`;
+
+    // SAFETY: 这里把 postgres.js tag 当作「接收模板 + 参数、返回 promise」的函数，只收集不执行。
+    const tag = sql as unknown as (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
+    const deferred: Array<{ strings: TemplateStringsArray; values: unknown[] }> = [];
+    const collecting = Object.assign(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        deferred.push({ strings, values });
+        return Promise.resolve(undefined);
+      },
+      { json: sql.json },
+    ) as unknown as typeof sql;
+
+    const frozen = new Date();
+    const record = createToolCallActivityRecorder({
+      db: collecting,
+      jobId,
+      emit: () => undefined,
+      scrub: (tool: string) => tool,
+      clock: () => frozen,
+    });
+
+    // 三对写入，全部同一毫秒；seq 随发送顺序递增。
+    for (let i = 0; i < 3; i += 1) {
+      record("started", "Bash", `call-${i}`);
+      record("completed", "Bash", `call-${i}`);
+    }
+    assert.equal(deferred.length, 6, "三对应产生六次写入");
+
+    // 按相反顺序真正落库：最后发出的 completed 先写，最早的 started 最后写。
+    for (const call of [...deferred].reverse()) {
+      await tag(call.strings, ...call.values);
+    }
+
+    const [row] = await sql`
+      SELECT payload_json #>> '{runtime_activity,inflight_tool}' AS inflight,
+             payload_json #>> '{runtime_activity,phase}' AS phase,
+             payload_json #>> '{runtime_activity,seq}' AS seq
+      FROM jobs WHERE id = ${jobId}`;
+    assert.equal(row.inflight === null ? null : String(row.inflight), null,
+      "逆序落库后最后写入的 started 不得把运行中标记改回去");
+    assert.equal(String(row.phase), "completed", "最终相位必须是 completed");
+  } finally {
+    await sql`DELETE FROM jobs WHERE id = ${jobId}`;
+    await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
+    await deleteProjectsLeavingAuditShells(sql, [projectId]);
+  }
+});
