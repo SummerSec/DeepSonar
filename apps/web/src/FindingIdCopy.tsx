@@ -1,18 +1,7 @@
 import { Check, Copy } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 
-function copyText(text: string) {
-  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  document.execCommand("copy");
-  area.remove();
-  return Promise.resolve();
-}
+import { writeClipboard } from "./clipboard";
 
 /** 头部短 ID 保持视觉不变；点击复制完整 UUID，便于直接查 Control API。 */
 export function FindingIdCopy({ findingId, onResult }: { findingId: string; onResult: (message: string) => void }) {
@@ -25,12 +14,13 @@ export function FindingIdCopy({ findingId, onResult }: { findingId: string; onRe
 
   const copy = async () => {
     try {
-      await copyText(findingId);
+      await writeClipboard(findingId);
       setCopied(true);
       onResult("已复制 Finding ID");
       if (timer.current !== null) clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1600);
     } catch (error) {
+      setCopied(false);
       onResult(`复制失败：${error instanceof Error ? error.message : String(error)}`);
     }
   };
