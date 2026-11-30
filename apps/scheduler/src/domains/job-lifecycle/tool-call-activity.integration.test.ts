@@ -117,8 +117,21 @@ test("#1304 并发写入下最终运行中标记必须被清空（单调生效�
 
     // 固定同一毫秒：靠 seq 双键分先后，最坏情况下时间戳完全相等。
     const frozen = new Date();
+    // 收集每次写入的 promise：只有全部 UPDATE 结束后的状态才算「最终状态」。
+    const writes: Promise<unknown>[] = [];
+    // SAFETY: 只把 postgres.js tag 当作「接收模板 + 参数、返回 promise」的函数来收集 promise，
+    // 运行时签名与类型声明一致，不改变 SQL 语义。
+    const tag = sql as unknown as (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
+    const tracked = Object.assign(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const promise = tag(strings, ...values);
+        writes.push(promise);
+        return promise;
+      },
+      { json: sql.json },
+    ) as unknown as typeof sql;
     const record = createToolCallActivityRecorder({
-      db: sql,
+      db: tracked,
       jobId,
       emit: () => undefined,
       scrub: (tool: string) => tool,
@@ -131,6 +144,9 @@ test("#1304 并发写入下最终运行中标记必须被清空（单调生效�
       record("started", "Bash", callId);
       record("completed", "Bash", callId);
     }
+
+    // 关键：先等所有写入结束，再读最终状态（评审要求的「全部写入完成后」）。
+    await Promise.allSettled(writes);
 
     let inflight: string | null = "未读取";
     let phase: string | null = null;
