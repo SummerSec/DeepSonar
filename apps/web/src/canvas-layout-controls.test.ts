@@ -45,6 +45,15 @@ test("canvas utilities expose accessible toggles and image export", () => {
   assert.match(source, /hasPositiveNodeBounds\(fitTargets\)/);
   assert.match(source, /resolveFitMinZoom\(/);
   assert.match(source, /applyEdgeZoomBoostVar\(/);
+  // 显式提供 React Flow 节点 handles，避免受控 nodes 重建清空 handleBounds 导致连线消失
+  assert.match(source, /handles:\s*\[\s*\{\s*type:\s*"target"(?:\s+as\s+const)?,\s*position:\s*Position\.Left/);
+  assert.match(source, /\{\s*type:\s*"source"(?:\s+as\s+const)?,\s*position:\s*Position\.Right/);
+  // ELK 增量更新保留上一份布局坐标，避免先清空再跳回列布局
+  assert.doesNotMatch(source, /setElkResult\(null\);\s*\n\s*let alive = true;/);
+  // 浮层账本共用垂直堆叠容器，避免互压
+  assert.match(source, /className="canvas-ledger-stack"/);
+  // 背景点阵随主题变量切换
+  assert.match(source, /color="var\(--deepsonar-canvas-grid-dot\)"/);
 });
 
 test("task workbench keeps the process canvas mounted when switching tabs", () => {

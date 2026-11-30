@@ -25,6 +25,7 @@ test("edge style keeps exact dash patterns and independent animation speeds", ()
   assert.deepEqual(EDGE_STYLE.next, { dash: "10 4 3 4", speed: "2.2s" });
   assert.deepEqual(EDGE_STYLE.from, { dash: "5 4", speed: "3.2s" });
   assert.deepEqual(EDGE_STYLE.to, { dash: "3 4", speed: "2.5s" });
+  assert.deepEqual(EDGE_STYLE.depends_on, { dash: "6 3 2 3", speed: "2.8s" });
   assert.equal(EDGE_STYLE.child.dash, "");
   assert.equal(EDGE_STYLE.child.speed, "4.8s");
 });
@@ -36,4 +37,7 @@ test("canvas edges use the source node color for stroke and marker, with SVG leg
   assert.match(canvasSource, /markerEnd:\s*\{[^}]*color: sourceColor/s);
   assert.match(canvasSource, /strokeDasharray: boostedDashCss\(st\.dash\)/);
   assert.match(canvasLegendSource, /<svg[^>]*>\s*<line[\s\S]*strokeDasharray=\{it\.dash \|\| undefined\}/);
+  assert.match(canvasLegendSource, /EDGE_STYLE\.reviewed_by\.dash/);
+  assert.match(canvasLegendSource, /EDGE_STYLE\.tested_by\.dash/);
+  assert.match(canvasLegendSource, /EDGE_STYLE\.depends_on\.dash/);
 });

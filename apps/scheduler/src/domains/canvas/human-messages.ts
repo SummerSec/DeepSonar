@@ -211,7 +211,7 @@ export async function createHumanMessage(input: {
         ||(historical && request.reply_message_id)
         ||attempts.at(-1)?.id!==request.attempt_id||attempts.at(-1)?.cancel_requested)
         throw new HumanInterventionError(409,"HUMAN_REQUEST_CHANGED","请求已处理或状态已变化，请读取最新请求后再回复。");
-      [targetNode]=await tx`SELECT id FROM canvas_nodes WHERE job_id=${locator.job_id} AND node_type='job' ORDER BY created_at DESC LIMIT 1`;
+      [targetNode]=await tx`SELECT id FROM canvas_nodes WHERE job_id=${locator.job_id} AND node_type IN ('job','intent') ORDER BY created_at DESC LIMIT 1`;
     } else if (input.target.kind === "job") {
       [targetNode] = await tx`
         SELECT n.id, n.job_id, n.title, n.node_type
@@ -238,7 +238,8 @@ export async function createHumanMessage(input: {
         status: "planned",
       })} RETURNING id`;
 
-    if (!targetJob && input.target.kind === "hub") {
+    const triggeredNewHub = !targetJob && input.target.kind === "hub";
+    if (triggeredNewHub) {
       await maybeTriggerHub(tx as unknown as typeof sql, {
         id: null,
         project_id: canvas.project_id,
@@ -250,6 +251,31 @@ export async function createHumanMessage(input: {
           AND status IN ('pending','claimed','provisioning','running') ORDER BY created_at DESC LIMIT 1`;
     }
     if (!targetJob) throw new Error("无法建立人类消息目标 Job");
+
+    // 保证人工消息节点在研究地图拓扑中有入边，不被 BFS 判为不可达孤岛
+    let incomingSourceId = targetNode?.id ? String(targetNode.id) : null;
+    if (!incomingSourceId && !triggeredNewHub) {
+      const [activeJobNode] = await tx<{ id: string }[]>`
+        SELECT id FROM canvas_nodes
+        WHERE canvas_id = ${input.canvasId} AND job_id = ${String(targetJob.id)} AND node_type IN ('job', 'intent')
+        ORDER BY created_at DESC LIMIT 1`;
+      incomingSourceId = activeJobNode?.id ?? null;
+    }
+    if (!incomingSourceId) {
+      const [rootNode] = await tx<{ id: string }[]>`
+        SELECT id FROM canvas_nodes WHERE canvas_id = ${input.canvasId} AND node_type = 'root' LIMIT 1`;
+      incomingSourceId = rootNode?.id ?? null;
+    }
+    if (incomingSourceId) {
+      await tx`
+        INSERT INTO canvas_edges (canvas_id, from_node_id, to_node_id, edge_type)
+        SELECT ${input.canvasId}, ${incomingSourceId}, ${humanNodeId}, 'next'
+        WHERE NOT EXISTS (
+          SELECT 1 FROM canvas_edges
+          WHERE canvas_id = ${input.canvasId} AND from_node_id = ${incomingSourceId}
+            AND to_node_id = ${humanNodeId} AND edge_type = 'next'
+        )`;
+    }
 
     const versions = attachmentVersionIds.length === 0 ? [] : await tx`
       SELECT v.id, v.content_sha256, v.bytes, a.logical_key

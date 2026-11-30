@@ -1120,6 +1120,17 @@ export function createEventIngestionSideEffectApplication(
     for (const nodeId of extras.planTask?.dependencyNodeIds ?? []) {
       edges.push({ canvasId, fromId: nodeId, toId: intentNode.id as string, edgeType: "depends_on" });
     }
+    if (edges.length === 0) {
+      const [fallbackSource] = await tx<{ id: string }[]>`
+        SELECT id FROM canvas_nodes
+        WHERE canvas_id = ${canvasId}
+          AND ((job_id = ${job.id as string} AND node_type IN ('job', 'intent')) OR node_type = 'root')
+        ORDER BY CASE WHEN job_id = ${job.id as string} THEN 0 ELSE 1 END, created_at DESC
+        LIMIT 1`;
+      if (fallbackSource) {
+        edges.push({ canvasId, fromId: fallbackSource.id, toId: intentNode.id as string, edgeType: "from" });
+      }
+    }
     if (edges.length > 0) {
       await (services.hubEdgeBatchInsert ?? ports.insertEdgesIfAbsentBatch)(tx, edges);
     }
@@ -1583,10 +1594,16 @@ export function createEventIngestionSideEffectApplication(
           canvasId = (n.canvas_id as string) ?? canvasId;
         }
       }
-      if (!canvasId) {
+      if (!intentNode) {
         const [jobNode] = await tx`
-        SELECT canvas_id FROM canvas_nodes WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})`;
-        canvasId = (jobNode?.canvas_id as string) ?? null;
+        SELECT id, canvas_id, x, y FROM canvas_nodes
+        WHERE job_id = ${jobId} AND node_type = ANY(${["intent", "job"]})
+        ORDER BY CASE node_type WHEN 'intent' THEN 0 ELSE 1 END, created_at ASC
+        LIMIT 1`;
+        if (jobNode && (!canvasId || String(jobNode.canvas_id) === canvasId)) {
+          intentNode = jobNode;
+          canvasId = canvasId ?? (jobNode.canvas_id as string);
+        }
       }
       if (!canvasId) return;
 
@@ -1777,9 +1794,11 @@ export function createEventIngestionSideEffectApplication(
       await markJobWaitingHuman(tx, jobId);
       await recordHumanRequest(tx as unknown as typeof sql,jobId,String(services.eventId),p);
       const [jobNode] = await tx`
-      SELECT id, canvas_id, x, y FROM canvas_nodes WHERE job_id = ${jobId} AND node_type = 'job'`;
+      SELECT id, canvas_id, x, y FROM canvas_nodes
+      WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent"]})
+      ORDER BY created_at DESC LIMIT 1`;
       if (jobNode) {
-        await tx`
+        const [humanNode] = await tx`
         INSERT INTO canvas_nodes ${tx({
           canvas_id: jobNode.canvas_id,
           job_id: jobId,
@@ -1794,7 +1813,11 @@ export function createEventIngestionSideEffectApplication(
           x: jobNode.x + 150,
           y: jobNode.y - 160,
           status: "open",
-        })}`;
+        })}
+        RETURNING id`;
+        if (humanNode) {
+          await ports.insertEdgeIfAbsent(tx, jobNode.canvas_id as string, jobNode.id as string, humanNode.id as string, "next");
+        }
       }
       return;
     }

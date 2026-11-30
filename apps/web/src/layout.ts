@@ -32,6 +32,7 @@ export const NODE_H: Record<string, number> = {
   human: 172,
   note: 164,
   report: 172,
+  knowledge_closeout: 172,
 };
 
 export type ElkLayoutResult = {

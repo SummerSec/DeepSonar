@@ -118,6 +118,14 @@ test("buildSarifFromConfirmed emits a SARIF 2.1.0 run for confirmed findings", (
   assert.equal(sarif.runs[0]?.results[0]?.level, "error");
 });
 
+test("task report node materialization links root -> report with a child edge", () => {
+  const source = readFileSync(new URL("../../report.ts", import.meta.url), "utf8");
+  assert.match(
+    source,
+    /SELECT id FROM canvas_nodes WHERE canvas_id = \$\{canvasId\} AND node_type = 'root' LIMIT 1[\s\S]{0,420}INSERT INTO canvas_edges \(canvas_id, from_node_id, to_node_id, edge_type\)[\s\S]{0,220}\$\{rootNode\.id\}, \$\{reportNodeId\}, 'child'/,
+  );
+});
+
 test("report-convergence has one implementation home and no forwarding adapter", () => {
   assert.equal(existsSync(new URL("./application.ts", import.meta.url)), false);
   assert.equal(existsSync(new URL("./ports.ts", import.meta.url)), false);

@@ -8,4 +8,5 @@ export const EDGE_STYLE: Record<string, { dash: string; speed: string }> = {
   next: { dash: "10 4 3 4", speed: "2.2s" },
   from: { dash: "5 4", speed: "3.2s" },
   to: { dash: "3 4", speed: "2.5s" },
+  depends_on: { dash: "6 3 2 3", speed: "2.8s" },
 };
