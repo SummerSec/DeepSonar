@@ -83,17 +83,29 @@ const PHRASE_ALIASES: Array<[RegExp, string]> = [
   [/insecure\s*direct\s*object/g, "idor"],
 ];
 
+/** CJK 区间：中文项目里标题/摘要几乎全中文，归一化必须保留它们，否则 token 直接为空。 */
+const CJK_RUN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
+
 export function normalizeResearchText(value: string | null | undefined): string {
   let text = String(value ?? "").toLowerCase();
   for (const [pattern, alias] of PHRASE_ALIASES) text = text.replace(pattern, alias);
-  return text.replace(/[^a-z0-9.\-_/]+/g, " ").trim();
+  return text.replace(/[^a-z0-9.\-_/\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g, " ").trim();
 }
 
 export function researchTokens(...parts: Array<string | null | undefined>): Set<string> {
   const tokens = new Set<string>();
+  const add = (token: string) => {
+    if (token && !STOPWORDS.has(token)) tokens.add(token);
+  };
   for (const part of parts) {
-    for (const token of normalizeResearchText(part).split(/\s+/)) {
-      if (token && !STOPWORDS.has(token)) tokens.add(token);
+    for (const piece of normalizeResearchText(part).split(/\s+/)) {
+      if (!piece) continue;
+      // 中文没有空格：按二元组切，单字段保留整字；其余（英文/数字/路径）按空格整体入 token。
+      for (const run of piece.match(CJK_RUN) ?? []) {
+        if (run.length === 1) add(run);
+        else for (let index = 0; index + 1 < run.length; index += 1) add(run.slice(index, index + 2));
+      }
+      for (const token of piece.replace(CJK_RUN, " ").split(/\s+/)) add(token);
     }
   }
   return tokens;

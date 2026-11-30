@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  FINDING_RESEARCH_MERGE_THRESHOLD,
   FINDING_RESEARCH_PROMPT_REVISION,
   FindingResearchJudgeError,
   clusterCandidates,
@@ -123,4 +124,36 @@ test("pipeline failure from the judge keeps candidates unassigned", () => {
   assert.equal(isolated.promptRevision, FINDING_RESEARCH_PROMPT_REVISION);
   assert.equal("verify_status" in isolated, false);
   assert.equal("severity" in isolated.assignments[0]!, false);
+});
+
+test("#1318 中文标题保留 token 并随二元组比较，同一漏洞能合并", () => {
+  const anchor = finding({
+    id: "c1",
+    title: "长度单位混用导致堆越界读",
+    summary: "avc_config_data_parser 按字节长度解析而调用方按元素个数传入，造成堆越界读",
+    location: "src/avc_config_data_parser.c:120",
+    category: "memory",
+    severity: "high",
+  });
+  const duplicate = finding({
+    id: "c2",
+    title: "长度单位混用导致堆缓冲区越界读取",
+    summary: "同一个解析函数把字节长度当元素个数使用，读取越过堆缓冲区边界",
+    location: "src/avc_config_data_parser.c:120",
+    category: "memory",
+    severity: "high",
+    createdAt: "2026-09-11T00:02:00.000Z",
+  });
+  const chineseScore = semanticSimilarity(anchor, duplicate);
+  const chineseNote = "中文同漏洞相似度必须达到门槛，实际 " + chineseScore.toFixed(4);
+  assert.ok(chineseScore >= FINDING_RESEARCH_MERGE_THRESHOLD, chineseNote);
+  const clustered = clusterCandidates([duplicate], [anchor]);
+  assert.equal(clustered.assignments[0]?.canonicalFindingId, anchor.id, "中文同漏洞应合并到同一 canonical");
+  assert.equal(clustered.assignments[0]?.isCanonical, false);
+});
+
+test("#1318 中文不同漏洞不会被误合并", () => {
+  const heapOverflow = finding({ id: "c1", title: "长度单位混用导致堆越界读", summary: "解析字节长度与元素个数不一致", location: "src/avc.c:120", category: "memory" });
+  const authBypass = finding({ id: "c3", title: "鉴权中间件跳过白名单校验", summary: "白名单路径未校验会话导致未授权访问", location: "src/auth_gate.c:20", category: "authz" });
+  assert.ok(semanticSimilarity(heapOverflow, authBypass) < FINDING_RESEARCH_MERGE_THRESHOLD);
 });
