@@ -10,6 +10,7 @@ import {
   governedSnapshotIdentity,
   isSnapshotUnresolvableError,
   snapshotIdentityDrift,
+  inheritSnapshotEnvironment,
 } from "./rerun.js";
 
 const base = {
@@ -194,4 +195,21 @@ test("legacy provider binding and business configuration drift require explicit 
   }), ["gateway_provider_binding_fingerprint"]);
   assert.deepEqual(snapshotIdentityDrift(current, structuredClone(current)), []);
   assert.equal(Object.hasOwn(base, "gateway_provider_binding"), false, "comparison never backfills historical snapshots");
+});
+
+test("#1320 重跑保留原快照的目标环境，缺失时才用 Canvas 兜底", () => {
+  // 原快照有环境：换模型重跑也必须原样保留。
+  assert.deepEqual(
+    inheritSnapshotEnvironment({ environment: { software: "openharmony", version: "2.0" } },
+      { name: "explore", model: "next-model" }),
+    { name: "explore", model: "next-model", environment: { software: "openharmony", version: "2.0" } },
+  );
+  // 原快照没有：用从 Canvas target 重新冻结的兜底值。
+  assert.deepEqual(
+    inheritSnapshotEnvironment({}, { name: "explore" }, { software: "openharmony", version: "1.0" }),
+    { name: "explore", environment: { software: "openharmony", version: "1.0" } },
+  );
+  // 两者都没有：不写字段，交给检索侧判「未知」，绝不冒充适用。
+  assert.deepEqual(inheritSnapshotEnvironment({}, { name: "explore" }), { name: "explore" });
+  assert.equal(Object.hasOwn(inheritSnapshotEnvironment({}, { name: "explore" }), "environment"), false);
 });
