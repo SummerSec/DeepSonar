@@ -243,7 +243,7 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 ## 来源登记与项目批量整理（已退役）
 
-> #1219 第四阶段第 3 步（2026-11-27）：业务 Job 终态登记来源、`collector`、`collector-sources`、`collection-policy`、`source-retry` 已整链删除，活动页 `collection` 字段同步下线。`GET /projects/:id/knowledge/backfill` 保留，但语义改为**只读历史**：只回看旧的来源登记/采集/跳过审计与旧收尾状态，不判定资格、不触发整理、不写入审计；历史 `project_knowledge.source_registered` / `source_collected` / `source_collection_skipped` 审计仍可查，已建的 `project_knowledge_work` 仍按既有唤醒与准入推进；不再有新的自动来源登记，也不会再自动发起批量整理。
+> #1219 第四阶段第 3 步（2026-11-27）：业务 Job 终态登记来源、`collector`、`collector-sources`、`collection-policy`、`source-retry` 已整链删除，活动页 `collection` 字段同步下线。`GET /projects/:id/knowledge/backfill` 保留，但语义改为**只读历史**：只回看旧的来源登记/采集/跳过审计与旧收尾状态，不判定资格、不触发整理、不写入审计；历史 `project_knowledge.source_registered` / `source_collected` / `source_collection_skipped` 审计仍可查，已建的 `project_knowledge_work` 只由既有唤醒与 tick 收尾，不再按自动准入发起新批次；不再有新的自动来源登记，也不会再自动发起批量整理。
 
 现在知识沉淀只有两条入口：任务内 `submit_task_knowledge_suggestion`（Memory 直接入库，Skill 走显式评测）与治理流程的显式 `request_project_knowledge`。ADR 0023 / 0024 记录的批量收集规则作为历史决策保留，不再生效。
 
@@ -251,9 +251,11 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 `GET /projects/:id/knowledge/activity?limit=10&offset=0` 要求 `projects:read` 与严格项目 scope；分页默认 10、最多 50，拒绝未知字段，授权范围内项目不存在返回 404。保留 `summary`、工作 `items`、`next_offset` 和最多 10 条去重 `skipped_sources:[{job_id,reason,at}]`。错误原因仅返回安全已知码或通用提示，不返回来源正文、manifest、模型反馈正文和跨项目信息。机器入口见 [activity-routes.ts](../apps/scheduler/src/domains/project-knowledge/activity-routes.ts)、[activity.ts](../apps/scheduler/src/domains/project-knowledge/activity.ts)、[OpenAPI](../apps/scheduler/src/domains/project-knowledge/openapi.ts)和 [Web 契约](../apps/web/src/ProjectKnowledgeApi.ts)；本轮新字段的最终 SHA Actions 待验。
 
-`collection` 是从项目未处理来源、work/proposal 历史及同一准入查询派生的只读投影，不新增持久状态机。`collection.pending_sources` 从可信 system/scheduler 来源登记审计按源 Job 去重并排除已处理来源，包含未来 retry 与本批放不下者；summary 的采集统计还核验关联 work 存在。两者在正常数据下口径一致，但 collection 与 summary 是两次只读查询，并发变更可能漂移，异常损坏数据也不保证同值；不得作为同一快照或强一致计数使用。`consecutive_failures` 是最近成功整理之后连续无产出的自动批次数，不是源准备 retry 次数。`next_collection_at` 为可计算的下次自动准入时间戳或 `null`，须同时考虑来源门槛、自动间隔和 retry；`ready` 表示已到资格时间，不能视作已派发。
+> **已下线字段**：活动接口不再返回顶层 `collection`（下列六态投影与表格只作历史记录）。只读 `backfill` 返回的 `history.collection` 是另一个字段，仅表达旧的来源处理结论（`collected` / `skipped` / `retired` / `none`），不要与这里的顶层 `collection` 混用。
 
-| `collection.state` | 页面含义与调度边界 |
+`collection` 曾是从项目未处理来源、work/proposal 历史及同一准入查询派生的只读投影，不新增持久状态机。`collection.pending_sources` 从可信 system/scheduler 来源登记审计按源 Job 去重并排除已处理来源，包含未来 retry 与本批放不下者；summary 的采集统计还核验关联 work 存在。两者在正常数据下口径一致，但 collection 与 summary 是两次只读查询，并发变更可能漂移，异常损坏数据也不保证同值；不得作为同一快照或强一致计数使用。`consecutive_failures` 是最近成功整理之后连续无产出的自动批次数，不是源准备 retry 次数。`next_collection_at` 为可计算的下次自动准入时间戳或 `null`，须同时考虑来源门槛、自动间隔和 retry；`ready` 表示已到资格时间，不能视作已派发。
+
+| `collection.state`（历史字段，已下线） | 当时的页面含义与调度边界 |
 | --- | --- |
 | `idle` | 无待处理来源且无在途工作；下次时间为空 |
 | `busy` | 已有非旧自动 pending/running work；等待既有工作推进，下次采集时间为空 |
