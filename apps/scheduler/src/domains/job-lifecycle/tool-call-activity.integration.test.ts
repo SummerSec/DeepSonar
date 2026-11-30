@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { deleteProjectsLeavingAuditShells } from "../../test-project-teardown.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -50,6 +51,6 @@ test("#1304 238 对密集短调用必须真实落库且最终标记被清除", {
   } finally {
     await sql`DELETE FROM jobs WHERE id = ${jobId}`;
     await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
-    await sql`DELETE FROM projects WHERE id = ${projectId}`;
+    await deleteProjectsLeavingAuditShells(sql, [projectId]);
   }
 });
