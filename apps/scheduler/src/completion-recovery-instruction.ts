@@ -37,14 +37,17 @@ function viewOf(value: unknown): CompletionRecoveryGrantView | null {
 /** 渲染本轮 Hub 初始输入追加段；半个或不唯一的授权一律不出可提交字段，只要求人工核对。 */
 export function completionRecoveryInstruction(
   refs: unknown,
-  binding?: { project_id?: string; canvas_id?: string },
+  binding: { project_id?: string; canvas_id?: string } | undefined,
 ): string {
   const list = Array.isArray(refs) ? refs : [];
   const candidate = list.length === 1 ? viewOf(list[0]) : null;
-  // 跨项目/跨 Canvas 的引用不展示：即使形状合法，也不属于这个 Hub（评审 r1）。
-  const grant = candidate && (!binding
-    || ((!binding.project_id || candidate.project_id === binding.project_id)
-      && (!binding.canvas_id || candidate.canvas_id === binding.canvas_id)))
+  // 缺绑定即隐藏：调用方没给出可信项目/画布时，不展示任何内部引用（评审 r2）。
+  // 绑定齐全时还要求引用自身携带的绑定一致，跨项目/跨 Canvas 一律不展示。
+  const projectId = binding?.project_id?.trim();
+  const canvasId = binding?.canvas_id?.trim();
+  const grant = candidate && projectId && canvasId
+    && (!candidate.project_id || candidate.project_id === projectId)
+    && (!candidate.canvas_id || candidate.canvas_id === canvasId)
     ? candidate
     : null;
   if (!grant) {

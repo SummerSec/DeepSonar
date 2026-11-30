@@ -1035,7 +1035,7 @@ Finding：${trigger.finding_id ?? "未知"}
     } else if (trigger?.kind === "completion_recovery") {
       // #1326：服务端冻结的 grant 必须注入 Hub 初始输入，否则 Agent 无法合法构造 recovery。
       initialInput += completionRecoveryInstruction(trigger.recovery_refs,
-        { project_id: String(payload.project_id ?? ""), canvas_id: String(payload.canvas_id ?? "") });
+        { project_id: String(job.project_id ?? ""), canvas_id: String(job.canvas_id ?? "") });
     } else if (trigger?.kind === "risk_acceptance_followup") {
       initialInput += "\n\n这是风险回收验收轮次。证据足够且自动验证范围内 Finding 收敛则 complete；否则只派发必要下一步。";
     } else if (trigger?.kind === "human_comment") {
