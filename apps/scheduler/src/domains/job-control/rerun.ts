@@ -1,7 +1,7 @@
 import { lockContinuationBudget } from "./continuation-budget.js";
 
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
-import { freezeSnapshotEnvironment, type FrozenEnvironment } from "../../snapshot-environment.js";
+import { freezeSnapshotEnvironment, readFrozenEnvironment, type FrozenEnvironment } from "../../snapshot-environment.js";
 import { humanContinuationAdmission } from "./human-continuation-admission.js";
 import { pauseHumanExecutionClock } from "./human-continuation-clock.js";
 import { randomUUID } from "node:crypto";
@@ -242,12 +242,13 @@ export function frozenRuntimeImageOverride(snapshot: unknown): { runtimeImageKey
  * 其次用从 Canvas target 重新冻结的兜底值；两者都没有就不写字段，交给检索侧判未知。
  */
 export function inheritSnapshotEnvironment<T extends object>(
-  previous: Record<string, unknown>,
+  previousEnvironment: unknown,
   snapshot: T,
   fallback?: FrozenEnvironment,
 ): T & { environment?: FrozenEnvironment } {
-  const environment = (previous.environment as FrozenEnvironment | undefined) ?? fallback;
-  return environment === undefined ? snapshot : { ...snapshot, environment };
+  // 原快照里的环境先按同一份校验规则读一次：非法形状不会被 `as` 原样带进新快照。
+  const environment = readFrozenEnvironment(previousEnvironment) ?? fallback;
+  return environment === null || environment === undefined ? snapshot : { ...snapshot, environment };
 }
 
 export async function resolveCurrentSnapshotForExistingJob(
@@ -280,11 +281,14 @@ export async function resolveCurrentSnapshotForExistingJob(
   // #1320：换模型重跑会重建快照，不能因此丢掉创建期冻结的目标环境（否则 2.0 任务会搜到 1.0 的知识）。
   // 原快照里有就沿用；没有再从 Canvas target 重新冻结一次（与创建期同一来源）。
   const snapshotBefore = objectValue(job.agent_snapshot_json);
-  const canvasEnvironment = snapshotBefore.environment === undefined
+  // 只校验一次：null / 空对象 / 非法形状都算「没有可信环境」，此时才去看 Canvas；
+  // 判据与最终写入的值来自同一个结果，不会出现「判断说有、写进去是坏的」。
+  const inheritedEnvironment = readFrozenEnvironment(snapshotBefore.environment);
+  const canvasEnvironment = inheritedEnvironment === null
     ? (await freezeSnapshotEnvironment(tx, String(job.canvas_id), {} as Record<string, never>)).environment
     : undefined;
   const withEnvironment = <T extends object>(snapshot: T): T & { environment?: FrozenEnvironment } =>
-    inheritSnapshotEnvironment(snapshotBefore, snapshot, canvasEnvironment);
+    inheritSnapshotEnvironment(snapshotBefore.environment, snapshot, canvasEnvironment);
   const previous = snapshotBefore.task_goal_review;
   if (previous === undefined && payload.goal_review === undefined) return withEnvironment(current);
   // The existing assignment is the authority, never the mutable rerun payload.
