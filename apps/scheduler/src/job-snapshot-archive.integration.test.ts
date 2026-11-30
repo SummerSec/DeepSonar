@@ -58,7 +58,8 @@ if (!testDatabaseUrl) {
       assert.equal((await archived())?.sha256, hashJobSnapshot(second), "换配置后归档必须更新为最新快照");
       assert.deepEqual((await archived())?.snapshot, second, "归档内容必须是最新快照，而不是旧 A");
 
-      // C：归档写入失败时状态不得先落库（同事务回滚）。
+      // C：归档写入失败时状态不得先落库。这里直接调用默认适配器（不外包 sql.begin），
+      // 由入口自己的事务回滚，才能证明实际入口在归档失败时也把状态退回。
       await sql`UPDATE jobs SET status = 'running' WHERE id = ${jobId}`;
       await sql`CREATE OR REPLACE FUNCTION fixture_fail_snapshot() RETURNS trigger AS $$
         BEGIN RAISE EXCEPTION 'fixture: archive write blocked'; END $$ LANGUAGE plpgsql`;
@@ -66,12 +67,9 @@ if (!testDatabaseUrl) {
         FOR EACH ROW EXECUTE FUNCTION fixture_fail_snapshot()`;
       try {
         await assert.rejects(
-          sql.begin(async (tx) => {
-            const txApp = createSqlJobLifecycleApplication(tx as unknown as typeof sql);
-            await txApp.transitionJob(jobId, "failed");
-          }),
+          app.transitionJob(jobId, "failed"),
           /archive write blocked/u,
-          "归档写入失败必须向上抛出",
+          "归档写入失败必须向上抛出，且由入口自身事务回滚",
         );
       } finally {
         await sql`DROP TRIGGER fixture_fail_snapshot ON job_snapshots`;
