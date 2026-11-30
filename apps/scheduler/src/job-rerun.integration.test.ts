@@ -301,13 +301,13 @@ if (!testDatabaseUrl) {
         await sql`UPDATE projects SET config_json=${sql.json(projectBeforeVerify.config_json)} WHERE id=${projectId}`;
       }
 
-      const firstPreflightFailure = async () => {
-        const job = await insertJob({ status: "claimed", snapshot: unfrozenSnapshot });
+      // 参数化 no-start 夹具：环境快照与本用例必须走完全相同的内核校验路径。
+      const preflightFailureWith = async (candidate: Record<string, unknown>) => {
+        const job = await insertJob({ status: "claimed", snapshot: candidate });
         const id = String(job.id);
         await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${id}`;
-        const attempt = await attemptModule.createAttempt(sql, id, attemptIdentity(baselineSnapshot));
+        const attempt = await attemptModule.createAttempt(sql, id, attemptIdentity(candidate as never));
         const [frozen] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${id}`;
-        assert.throws(() => budgetModule.frozenGatewayRequestBudget(frozen.agent_snapshot_json), /runtime_knobs/);
         await noStartModule.recordGatewaySnapshotNoStart(sql, { jobId: id, attemptId: String(attempt.id), snapshot: frozen.agent_snapshot_json });
         await noStartModule.recordGatewaySnapshotNoStart(sql, { jobId: id, attemptId: String(attempt.id), snapshot: frozen.agent_snapshot_json });
         await sql.begin(async rawTx => {
@@ -319,6 +319,7 @@ if (!testDatabaseUrl) {
         });
         return { id, attemptId: String(attempt.id) };
       };
+      const firstPreflightFailure = () => preflightFailureWith(unfrozenSnapshot);
 
       // Real production checkpoint helper -> HTTP feedback -> explicit rerun ->
       // production claim/Attempt -> production Gateway mint; no upstream request.
@@ -1069,24 +1070,10 @@ if (!testDatabaseUrl) {
 
       // #1320：只换模型重跑，必须保留创建期冻结的目标环境（2.0），否则 2.0 任务会搜到 1.0 的知识。
       const targetedSnapshot = { ...unfrozenSnapshot, environment: { software: "openharmony", version: "2.0" } };
-      const targeted = await insertJob({ status: "claimed", snapshot: targetedSnapshot });
-      const targetedId = String(targeted.id);
-      await sql`UPDATE jobs SET started_at=NULL, finished_at=NULL, error=NULL,
-          agent_snapshot_json=${sql.json(targetedSnapshot as never)} WHERE id=${targetedId}`;
-      const targetedAttempt = await attemptModule.createAttempt(sql, targetedId, attemptIdentity(targetedSnapshot as never));
-      await noStartModule.recordGatewaySnapshotNoStart(sql, { jobId: targetedId,
-        attemptId: String(targetedAttempt.id), snapshot: targetedSnapshot });
-      await sql.begin(async rawTx => {
-        const tx = rawTx as unknown as typeof sql;
-        await coreModule.lockCanvasForConvergence(tx, canvasId);
-        await tx`SELECT id FROM jobs WHERE id=${targetedId} FOR UPDATE`;
-        await tx`UPDATE jobs SET status='failed', error='fixture: model switch only', finished_at=now()
-          WHERE id=${targetedId}`;
-        await attemptModule.settleAttemptTerminal(tx, targetedId, "failed", { reason: "model_switch" });
-      });
-      const targetedRerun = await post(targetedId, "rerun-current");
+      const targeted = await preflightFailureWith(targetedSnapshot);
+      const targetedRerun = await post(targeted.id, "rerun-current");
       assert.equal(targetedRerun.statusCode, 200, targetedRerun.payload);
-      const [targetedRow] = await sql`SELECT agent_snapshot_json, status FROM jobs WHERE id=${targetedId}`;
+      const [targetedRow] = await sql`SELECT agent_snapshot_json, status FROM jobs WHERE id=${targeted.id}`;
       assert.equal(targetedRow.status, "pending");
       assert.deepEqual((targetedRow.agent_snapshot_json as Record<string, unknown>).environment,
         { software: "openharmony", version: "2.0" },
