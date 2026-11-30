@@ -191,9 +191,17 @@ function privateFilesRejected(
   const parts = Object.entries(detail ?? {})
     .filter(([, value]) => value !== undefined)
     .map(([key, value]) => `${key}=${String(value)}`);
-  return new Error(`PRIVATE_JOB_FILES_REJECTED reason=${reason} operation=${operation}`
+  const error = new Error(`PRIVATE_JOB_FILES_REJECTED reason=${reason} operation=${operation}`
     + (parts.length ? ` detail=${parts.join(",")}` : ""));
+  rejectedByProtocol.add(error);
+  return error;
 }
+
+/**
+ * 结构化标记：只有本模块自己产出的错误才按分支归因上抛。
+ * 用消息前缀判断会把「别人恰好以同样文字开头」的异常当成自己的，评审 r3 要求改成标记。
+ */
+const rejectedByProtocol = new WeakSet<Error>();
 
 async function runPrivateFileProtocol(
   host: RuntimeHost,
@@ -202,11 +210,13 @@ async function runPrivateFileProtocol(
   files: Record<string, string>,
 ): Promise<void> {
   const command = `python3 -c ${shellQuote(PRIVATE_JOB_FILES_SCRIPT)} /workspace ${operation} ${identity}`;
-  const process = await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
   let timer: ReturnType<typeof setTimeout> | undefined;
   // 只记「有没有收到 stderr」，不保留任何文本（#1311 评审）。
   let stderrSeen = false;
+  let process: Awaited<ReturnType<RuntimeHost["runAsync"]>> | undefined;
   try {
+    // 宿主启动也要在 try 内：启动失败同样是可归因的协议异常，不能裸抛原始消息。
+    process = await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
     const completion = (async () => {
       let output = "";
       let exited = false;
@@ -239,9 +249,9 @@ async function runPrivateFileProtocol(
     });
     await Promise.race([completion, deadline]);
   } catch (error) {
-    await process.kill().catch(() => {});
-    // 已带 reason 的直接上抛（保留分支归因），其余兜底为协议异常。
-    if (error instanceof Error && error.message.startsWith("PRIVATE_JOB_FILES_REJECTED reason=")) throw error;
+    await process?.kill().catch(() => {});
+    // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
+    if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
     throw privateFilesRejected("protocol_unexpected", operation,
       { exited: false, stderr_present: stderrSeen });
   } finally {
