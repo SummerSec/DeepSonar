@@ -273,7 +273,8 @@ export function createSqlJobLifecycleApplication(
                           error = COALESCE(error, '') || 'provision 超时（Reaper 判定）'
           WHERE status IN ('claimed','provisioning')
             AND claimed_at IS NOT NULL
-            AND claimed_at + (
+            -- 资产拷贝发生在 provision 内，以「最近进度」起算，避免拷贝刚开始就被判超时（#1315）。
+            AND GREATEST(claimed_at, COALESCE(heartbeat_at, claimed_at)) + (
               COALESCE(
                 NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
                 ${fallback}::int

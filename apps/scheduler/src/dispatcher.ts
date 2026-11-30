@@ -1069,6 +1069,9 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (!(await lifecycle.transitionJob(jobId, "provisioning"))) return; // 竞态：已被 cancel/reap
     const frozenAssets = snapshot.shared_assets ?? [];
     if (useReal && frozenAssets.length > 0) {
+      // 拷贝可能远超 provision 预算：先记一次进度，让 Reaper 从此刻起算（#1315）。
+      await sql`UPDATE jobs SET heartbeat_at = now()
+                WHERE id = ${jobId} AND status IN ('claimed','provisioning')`;
       const files = [];
       for (const asset of frozenAssets) {
         files.push({

@@ -102,6 +102,19 @@ if (!testDatabaseUrl) {
       const orphanedIds = new Set(orphans.map((row) => row.id));
       assert.equal((await app.reapExecutionTimeout()).some((row) => row.id === timeoutId), true);
       assert.equal((await app.reapProvisionTimeout(1)).some((row) => row.id === provisionId), true);
+
+      // #1315：资产拷贝可能耗掉整个 provision 预算，超时必须从「最近进度」起算。
+      const progressId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '4000 seconds',
+                heartbeat_at = now() - interval '5 seconds' WHERE id = ${progressId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === progressId), false,
+        "拷贝刚推进过进度时不得判 provision 超时");
+
+      const staleClaimId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '4000 seconds',
+                heartbeat_at = NULL WHERE id = ${staleClaimId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === staleClaimId), true,
+        "没有任何进度的旧 claimed 必须照旧判超时");
       assert.equal(orphanedIds.has(orphanId), true, "expired lease without heartbeat or events is orphaned");
       assert.equal(orphanedIds.has(heartbeatGuardId), false, "fresh heartbeat after expired lease is kept");
       assert.equal(orphanedIds.has(eventGuardId), false, "fresh event after expired lease is kept");
