@@ -247,9 +247,11 @@ export function inheritSnapshotEnvironment<T extends object>(
   fallback?: FrozenEnvironment,
 ): T & { environment?: FrozenEnvironment } {
   // 原快照里的环境先按同一份校验规则读一次：非法形状不会被 `as` 原样带进新快照。
+  // 同时接受三种形状：已验证的环境对象、快照记录（含 environment / 旧 target_environment）、以及缺失值。
   const record = previousEnvironment && typeof previousEnvironment === "object" && !Array.isArray(previousEnvironment)
     ? previousEnvironment as Record<string, unknown> : {};
-  const environment = readFrozenEnvironment(record.environment)
+  const environment = readFrozenEnvironment(previousEnvironment)
+    ?? readFrozenEnvironment(record.environment)
     ?? readFrozenEnvironment(record.target_environment) ?? fallback;
   return environment === null || environment === undefined ? snapshot : { ...snapshot, environment };
 }
@@ -294,7 +296,7 @@ export async function resolveCurrentSnapshotForExistingJob(
     ? (await freezeSnapshotEnvironment(tx, String(job.canvas_id), {} as Record<string, never>)).environment
     : undefined;
   const withEnvironment = <T extends object>(snapshot: T): T & { environment?: FrozenEnvironment } =>
-    inheritSnapshotEnvironment(snapshotBefore.environment, snapshot, canvasEnvironment);
+    inheritSnapshotEnvironment(snapshotBefore, snapshot, canvasEnvironment);
   const previous = snapshotBefore.task_goal_review;
   if (previous === undefined && payload.goal_review === undefined) return withEnvironment(current);
   // The existing assignment is the authority, never the mutable rerun payload.
