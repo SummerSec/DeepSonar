@@ -44,12 +44,22 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
     SELECT j.type,
            latest.id::text AS attempt_id,
            latest.attempt_no,
-           EXISTS (
-             SELECT 1 FROM audit_logs a
-             WHERE a.resource_type = 'job' AND a.resource_id = j.id::text
-               AND a.action = 'job.runtime_cleanup' AND a.result = 'ok'
-               AND a.after_json->>'outcome' = 'confirmed'
-               AND a.after_json->>'attempt_id' = latest.id::text
+           (
+             -- 路径一：destroyObservedRuntime 的 job.runtime_cleanup 审计。
+             EXISTS (
+               SELECT 1 FROM audit_logs a
+               WHERE a.resource_type = 'job' AND a.resource_id = j.id::text
+                 AND a.action = 'job.runtime_cleanup' AND a.result = 'ok'
+                 AND a.after_json->>'outcome' = 'confirmed'
+                 AND a.after_json->>'attempt_id' = latest.id::text
+             )
+             -- 路径二：dispatcher-human-wait 清理后写在 effect 上的 host_cleanup。
+             OR EXISTS (
+               SELECT 1 FROM job_attempt_effects e
+               WHERE e.job_id = j.id AND e.attempt_id = latest.id
+                 AND e.intent_json->'host_cleanup'->>'state' = 'confirmed'
+                 AND COALESCE(e.intent_json->'host_cleanup'->>'attempt_id', latest.id::text) = latest.id::text
+             )
            ) AS cleanup_confirmed,
            EXISTS (
              SELECT 1 FROM job_attempt_effects e
