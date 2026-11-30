@@ -381,14 +381,19 @@ if (!testDatabaseUrl) {
       }
       // 评审 r6：标记刚写入（at≈now）但 Job 已沉默 1000s，说明工具刚启动而任务暂无产出；
       // 不能把它立刻记成「已确认工具超时」，也不该在 900s 就收口。
+      // 评审 r8：静默必须**超过** 3600 秒工具预算，否则拿掉「标记自身时钟」条件这条用例也会通过。
+      // 标记仍写成刚写入（接近当下），于是只有 trustedMarkerAt + inflightBudget > now() 能解释「继续等待」。
       const freshMarkerOldSilence = await insertRunning("deepsonar-audit", {
         payload: { runtime_activity: { inflight_tool: "Bash", phase: "started", at: new Date().toISOString() } },
       });
-      await sql`UPDATE jobs SET started_at = now() - interval '1000 seconds' WHERE id = ${freshMarkerOldSilence}`;
+      await sql`UPDATE jobs SET started_at = now() - interval '4000 seconds' WHERE id = ${freshMarkerOldSilence}`;
       await createAttempt(sql, freshMarkerOldSilence, { agent_cli: "claude-code" });
       const freshReaped = await app.reapStalledExecution(900);
       assert.equal(new Set(freshReaped.map((row) => row.id)).has(freshMarkerOldSilence), false,
-        "刚写入的工具标记不能立刻算成超时，保持等待");
+        "标记时钟仍在预算内（尽管最后一次活动已超预算）时必须继续等待，不能记成工具超时");
+      const [freshAttempt] = await sql`SELECT status FROM job_attempts WHERE job_id = ${freshMarkerOldSilence}
+        ORDER BY attempt_no DESC LIMIT 1`;
+      assert.equal(freshAttempt.status, "active", "该行必须仍未被收口，证明确实是标记自身时钟在决定");
       const [freshRow] = await sql`SELECT status FROM jobs WHERE id = ${freshMarkerOldSilence}`;
       assert.equal(freshRow.status, "running", "标记新鲜时不得被普通停滞或工具超时收口");
       // 结构化坏值（数字而不是时间字符串）：只影响该行判定，不得抛错拖垮整批清理。
