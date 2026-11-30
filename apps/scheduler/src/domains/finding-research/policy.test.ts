@@ -210,10 +210,10 @@ test("#1318 位置分三档：同行 1、同文件不同行 0.5、不同文件 0
   const fileOnly = semanticSimilarity(base, otherFile);
   assert.ok(same > lineOnly, "同行必须高于同文件不同行");
   assert.ok(lineOnly > fileOnly, "同文件不同行必须高于不同文件");
-  // 位置权重 0.25（#1318 调整：位置与分类只能加强文本证据）：同行用满 1，同文件 0.5，
-  // 不同文件 0；两档差值应恰好 0.125。
-  assert.ok(Math.abs((same - lineOnly) - 0.125) < 1e-9, "同行与同文件不同行的差值应为 0.125");
-  assert.ok(Math.abs((lineOnly - fileOnly) - 0.125) < 1e-9, "同文件与不同文件的差值应为 0.125");
+  // 位置权重仍是 0.3（#1318 只加了「文本零交集即不相关」的收窄，未改权重）：
+  // 同行用满 1，同文件 0.5，不同文件 0；两档差值恰好 0.15。
+  assert.ok(Math.abs((same - lineOnly) - 0.15) < 1e-9, "同行与同文件不同行的差值应为 0.15");
+  assert.ok(Math.abs((lineOnly - fileOnly) - 0.15) < 1e-9, "同文件与不同文件的差值应为 0.15");
 });
 
 test("#1318 只有同一文件不足以合并：位置与分类不得单独越过阈值", () => {

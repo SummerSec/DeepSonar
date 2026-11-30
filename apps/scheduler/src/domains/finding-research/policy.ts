@@ -143,9 +143,10 @@ export function semanticSimilarity(left: ResearchCandidate, right: ResearchCandi
     ? left.category === right.category ? 1 : 0
     : 0.5;
   // #1318：位置与分类只能加强文本证据，不能单独成立。
-  // 只填到文件、标题又读不出共同 token 时，旧权重 0.30+0.15=0.45 会越过 0.42 误合并
-  // （例如「缓存刷新」与「报表导出」同在一个 utils 文件里）。
-  return 0.6 * titleScore + 0.25 * locationScore + 0.15 * categoryScore;
+  // 文本零交集时直接判不相关：只填到同一文件、标题又读不出共同 token 的记录不应合并
+  // （现场 0.30+0.15=0.45 越过 0.42 的误合并）。权重保持原值，避免改动无关的跨文件判定。
+  if (titleScore === 0) return 0;
+  return 0.55 * titleScore + 0.3 * locationScore + 0.15 * categoryScore;
 }
 
 export function heuristicCompare(
