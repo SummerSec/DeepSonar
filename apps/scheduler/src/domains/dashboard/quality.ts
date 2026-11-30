@@ -469,25 +469,22 @@ export async function loadQualityContext(
       SELECT id, project_id, canvas_id, parent_job_id, type, status, finding_id, started_at, finished_at,
              created_at, error,
              -- #1260：质量页只需要模型/镜像等策略字段，不再把整份冻结快照与 payload 搬到应用层。
-             -- 只丢弃顶层空键：jsonb_strip_nulls 是递归的，会把 trigger/runtime_image
-             -- 内部的 null 也删掉，导致重放拿到的值与冻结输入不等价（评审 r2）。
-             (SELECT COALESCE(jsonb_object_agg(key, value), '{}'::jsonb)
-                FROM jsonb_each(jsonb_build_object(
+             -- 消费者用 ?? 'unset' 读取，缺键与 JSON null 等价；不递归删空，
+             -- 也不为每个 Job 做展开聚合（评审 r3）。
+             jsonb_build_object(
                   'model', agent_snapshot_json->'model',
                   'provider', agent_snapshot_json->'provider',
                   'agent_cli', agent_snapshot_json->'agent_cli',
                   'runtime_image', agent_snapshot_json->'runtime_image',
                   'runtime_image_key', agent_snapshot_json->'runtime_image_key',
                   'credential', jsonb_build_object('provider', agent_snapshot_json->'credential'->'provider')
-                ))
-               WHERE value IS NOT NULL) AS agent_snapshot_json,
+                ) AS agent_snapshot_json,
              -- 同样只保留重放需要的两个键（replay 只读 trigger / scheduling_purpose）。
-             (SELECT COALESCE(jsonb_object_agg(key, value), '{}'::jsonb)
-                FROM jsonb_each(jsonb_build_object(
+             -- trigger 子树按原值返回（保留内部 null），只挑顶层两个键（评审 r3）。
+             jsonb_build_object(
                   'trigger', payload_json->'trigger',
                   'scheduling_purpose', payload_json->'scheduling_purpose'
-                ))
-               WHERE value IS NOT NULL) AS payload_json
+                ) AS payload_json
       FROM jobs
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
         AND (${canvasId}::text IS NULL OR canvas_id = ${canvasId}::text)`,
