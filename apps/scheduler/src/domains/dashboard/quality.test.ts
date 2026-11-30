@@ -6,11 +6,14 @@ import {
   buildQualityReport,
   classifyFindingOutcome,
   QUALITY_FINDING_COST_LIMIT,
+  qualityQueryEvent,
   qualityRate,
   snapshotStrategy,
+  timedQualityQuery,
   type QualityContext,
   type QualityFindingRow,
   type QualityJobRow,
+  type QualityQueryEvent,
 } from "./quality.js";
 
 const NOW = new Date("2026-09-11T10:00:00.000Z");
@@ -229,4 +232,32 @@ test("#1260 投影只挑顶层键，不递归删空也不展开聚合", () => {
   assert.doesNotMatch(source, /jsonb_object_agg/u,
     "消费者不区分缺键与 null，不需要为每个 Job 展开聚合");
   assert.match(source, /'trigger', payload_json->'trigger'/u, "trigger 子树必须按原值返回");
+});
+
+test("#1260 查询观测只带固定名、耗时与 SQLSTATE", async () => {
+  assert.deepEqual(qualityQueryEvent("jobs", 12.6, { code: "40P01" }), { name: "jobs", ms: 13, sqlstate: "40P01" });
+  assert.deepEqual(qualityQueryEvent("jobs", -5, { code: "boom" }), { name: "jobs", ms: 0, sqlstate: null });
+  assert.deepEqual(qualityQueryEvent("findings", 3), { name: "findings", ms: 3, sqlstate: null });
+
+  const okEvents: string[] = [];
+  const ok = await timedQualityQuery("events", async () => 7, (event) => okEvents.push(event.name));
+  assert.equal(ok, 7);
+  assert.deepEqual(okEvents, [], "成功路径不应产生事件");
+
+  let failed: QualityQueryEvent | undefined;
+  await assert.rejects(
+    timedQualityQuery("rounds", async () => { throw Object.assign(new Error("boom synthetic"), { code: "57014" }); },
+      (event) => { failed = event; }),
+    /boom synthetic/u,
+  );
+  assert.equal(failed?.name, "rounds");
+  assert.equal(failed?.sqlstate, "57014");
+  assert.ok((failed?.ms ?? -1) >= 0, "耗时必须是非负数");
+  assert.ok(!JSON.stringify(failed).includes("boom synthetic"), "事件里不得出现原始错误文本");
+});
+
+test("#1260 质量页 Jobs 查询走固定名观测，且不记录 SQL 文本", () => {
+  const source = readFileSync(new URL("./quality.ts", import.meta.url), "utf8");
+  assert.match(source, /timedQualityQuery\("jobs", \(\) => sql/u, "Jobs 查询必须走固定名观测");
+  assert.doesNotMatch(source, /console\.(?:warn|error)\([^)]*SELECT/u, "日志里不得拼接 SQL 文本");
 });

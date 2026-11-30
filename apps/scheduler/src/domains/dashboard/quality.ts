@@ -444,9 +444,41 @@ function asCount(value: unknown): number {
   return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
 }
 
+/**
+ * #1260：单条质量页查询的耗时与 SQLSTATE 观测，固定名、不含 SQL 参数或快照内容。
+ */
+export type QualityQueryEvent = { name: string; ms: number; sqlstate: string | null };
+
+const SQLSTATE_SHAPE = /^[0-9A-Z]{5}$/u;
+
+export function qualityQueryEvent(name: string, ms: number, error?: unknown): QualityQueryEvent {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return {
+    name,
+    ms: Math.max(0, Math.round(ms)),
+    sqlstate: typeof code === "string" && SQLSTATE_SHAPE.test(code) ? code : null,
+  };
+}
+
+export async function timedQualityQuery<T>(
+  name: string, run: () => Promise<T>, onEvent?: (event: QualityQueryEvent) => void,
+): Promise<T> {
+  const startedAt = performance.now();
+  try {
+    return await run();
+  } catch (error) {
+    const event = qualityQueryEvent(name, performance.now() - startedAt, error);
+    (onEvent ?? ((value: QualityQueryEvent) => {
+      console.warn("[quality] query=" + value.name + " ms=" + value.ms + " sqlstate=" + (value.sqlstate ?? "-"));
+    }))(event);
+    throw error;
+  }
+}
+
 export async function loadQualityContext(
   scope: QualityScope,
   now: Date = new Date(),
+  onQuery?: (event: QualityQueryEvent) => void,
 ): Promise<QualityContext> {
   const projectId = scope.project_id;
   const canvasId = scope.canvas_id;
@@ -465,7 +497,7 @@ export async function loadQualityContext(
       JOIN jobs j ON j.id = f.job_id
       WHERE (${projectId}::uuid IS NULL OR f.project_id = ${projectId}::uuid)
         AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
-    sql<Record<string, unknown>[]>`
+    timedQualityQuery("jobs", () => sql<Record<string, unknown>[]>`
       SELECT id, project_id, canvas_id, parent_job_id, type, status, finding_id, started_at, finished_at,
              created_at, error,
              -- #1260：质量页只需要模型/镜像等策略字段，不再把整份冻结快照与 payload 搬到应用层。
@@ -487,7 +519,7 @@ export async function loadQualityContext(
                 ) AS payload_json
       FROM jobs
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
-        AND (${canvasId}::text IS NULL OR canvas_id = ${canvasId}::text)`,
+        AND (${canvasId}::text IS NULL OR canvas_id = ${canvasId}::text)`, onQuery),
     sql<Record<string, unknown>[]>`
       SELECT e.job_id, e.type, e.event_id, e.payload_json, e.created_at
       FROM events e
