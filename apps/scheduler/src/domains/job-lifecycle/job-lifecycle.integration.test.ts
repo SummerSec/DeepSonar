@@ -98,9 +98,17 @@ if (!testDatabaseUrl) {
           ${sql.json({ message: "tool.call.started bash" } as never)},
           now() - interval '1 second'
         )`;
-      await app.reapLeaseOrphans();
+      const orphans = await app.reapLeaseOrphans();
+      const orphanedIds = new Set(orphans.map((row) => row.id));
       assert.equal((await app.reapExecutionTimeout()).some((row) => row.id === timeoutId), true);
       assert.equal((await app.reapProvisionTimeout(1)).some((row) => row.id === provisionId), true);
+      assert.equal(orphanedIds.has(orphanId), true, "expired lease without heartbeat or events is orphaned");
+      assert.equal(orphanedIds.has(heartbeatGuardId), false, "fresh heartbeat after expired lease is kept");
+      assert.equal(orphanedIds.has(eventGuardId), false, "fresh event after expired lease is kept");
+      const [keptHeartbeat] = await sql`SELECT status FROM jobs WHERE id = ${heartbeatGuardId}`;
+      const [keptEvent] = await sql`SELECT status FROM jobs WHERE id = ${eventGuardId}`;
+      assert.equal(keptHeartbeat.status, "running");
+      assert.equal(keptEvent.status, "running");
 
       // #1315：资产拷贝可能耗掉整个 provision 预算，超时必须从「最近进度」起算。
       const progressId = await insertJob("pending");
@@ -125,6 +133,22 @@ if (!testDatabaseUrl) {
                 WHERE id = ${futureMarkerId}`;
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === futureMarkerId), true,
         "未来时间戳不能被当成拷贝进度");
+
+      // 绝对截止：即使仍有新进度，总时长超过两倍预算也必须收口（评审 r7/r8）。
+      const runawayId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '700 seconds',
+                payload_json = ${sql.json({ provision_progress_at: new Date(Date.now() - 5_000).toISOString() })}
+                WHERE id = ${runawayId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === runawayId), true,
+        "总时长超过两倍预算时，再新的进度也必须收口");
+
+      // 300–600 秒区间内的过期进度：标记本身已超预算，不得续期（评审 r8）。
+      const expiredProgressId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '550 seconds',
+                payload_json = ${sql.json({ provision_progress_at: new Date(Date.now() - 500_000).toISOString() })}
+                WHERE id = ${expiredProgressId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === expiredProgressId), true,
+        "窗口内但已超预算的进度标记仍必须收口");
 
       const waitingFreshId = await insertJob("waiting_human");
       await sql`
