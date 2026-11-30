@@ -416,7 +416,9 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
               <X size={16} />
             </button>
           </div>
-          {msg && <div className="mt-3 break-words font-mono text-[12px] text-acc-400">{msg}</div>}
+          <div role="status">
+            {msg && <div className="mt-3 break-words font-mono text-[12px] text-acc-400">{msg}</div>}
+          </div>
           {error && (
             <div className="mt-3 break-words rounded-xl bg-red-950/30 px-4 py-2.5 text-sm text-red-300 ring-1 ring-red-400/20">
               {error}

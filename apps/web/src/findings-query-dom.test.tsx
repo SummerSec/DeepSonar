@@ -77,6 +77,31 @@ function setup() {
   };
 }
 
+test("finding drawer announces copy success and denial in the pre-mounted status region", async () => {
+  const env = setup();
+  const originalFinding = api.finding;
+  api.finding = () => deferred<FindingDetail>().promise;
+  try {
+    await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
+      <FindingDetailPanel findingId="151fc2c7-5823-44d0-bb8b-3e2d059aa4ac" onClose={() => {}} />
+    </ConfirmDialogProvider></MemoryRouter>));
+    const status = env.container.querySelector('header [role="status"]');
+    const button = env.container.querySelector<HTMLButtonElement>('button[aria-label="复制完整 Finding ID"]');
+    assert.ok(status && button);
+    assert.equal(status.textContent, "");
+    document.execCommand = () => true;
+    await act(async () => button.click());
+    assert.equal(status.textContent, "已复制 Finding ID");
+    document.execCommand = () => false;
+    await act(async () => button.click());
+    assert.match(status.textContent, /^复制失败/);
+    assert.ok(status.isConnected);
+  } finally {
+    api.finding = originalFinding;
+    await env.cleanup();
+  }
+});
+
 test("FindingsPage survives slow filter/page changes and ignores superseded responses", async () => {
   const env = setup();
   const router = createMemoryRouter([{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }], {
