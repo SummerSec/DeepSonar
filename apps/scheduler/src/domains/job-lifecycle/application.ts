@@ -361,13 +361,19 @@ export function createSqlJobLifecycleApplication(
         // 「没有可信时间」，不退回 started_at，也不得把工具挂死当成「已在飞」。
         // 可信 = 可解析 + 可归属本次执行：必须落在 [started_at, now()] 之间。
         // 任务启动前的旧标记不能证明本次工具在跑；未来时间也不得阻止普通清理。
-        const trustedMarkerAt = tx`(
+        // 转换只能出现在受保护的 THEN 里：AND 没有短路顺序保证，把 ::timestamptz 写进
+        // WHEN 条件时，一条坏行仍然会让整个清理事务回滚（评审 r7）。这里先算出「可解析
+        // 的时间值」，再在外层用它的结果做区间比较。
+        const parsedMarkerAt = tx`(
                 CASE
                   WHEN payload_json #>> '{runtime_activity,at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ]'
                     AND pg_input_is_valid(payload_json #>> '{runtime_activity,at}', 'timestamptz')
-                    AND (payload_json #>> '{runtime_activity,at}')::timestamptz >= started_at
-                    AND (payload_json #>> '{runtime_activity,at}')::timestamptz <= now()
                     THEN (payload_json #>> '{runtime_activity,at}')::timestamptz
+                END
+              )`;
+        const trustedMarkerAt = tx`(
+                CASE
+                  WHEN ${parsedMarkerAt} BETWEEN started_at AND now() THEN ${parsedMarkerAt}
                 END
               )`;
         // 「是否延长等待」：只有 marker 存在 + 可信时间且该时间仍在 in-flight 预算内的行，
