@@ -537,33 +537,31 @@ test("#1219 退役不得抢在终态回调之前收尾带 assignment 的旧批�
 
     const scheduler = schedulerFor(db);
     await scheduler.tick();
-    const [beforeCallback] = await db`SELECT state,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
-    assert.equal(beforeCallback!.state, "running", "带 assignment 的旧批次只能由终态回调收尾");
-    assert.equal(String(beforeCallback!.active_job_id), String(legacy.jobId), "退役不得抢跑清指针");
+    // 归属正确时，tick 里的 drive 会按生产路径调用终态回调收尾。关键不是「tick 后还在 running」，
+    // 而是「谁收的尾」：理由必须是 job_timeout，不能是旧批次退役写的 legacy_batch_retired。
+    const [afterTick] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(afterTick!.state, "blocked");
+    assert.notEqual(afterTick!.reason, "legacy_batch_retired", "退役不得抢在终态回调之前收尾");
+    assert.equal(afterTick!.reason, "job_timeout", "带 assignment 的旧批次只能由终态回调收尾");
+    assert.equal(afterTick!.active_job_id, null, "收尾必须清掉执行指针");
+    const [proposalAfterTick] = await db`SELECT state FROM project_knowledge_proposals WHERE work_id=${String(work.id)}`;
+    assert.equal(proposalAfterTick!.state, "needs_eval", "失败路径的提案必须被推回 needs_eval");
+    const [runBefore] = await db`SELECT run_seconds FROM project_knowledge_work WHERE id=${String(work.id)}`;
 
-    // 生产路径：与 drive 一致，先锁 Canvas，再按完整 Job 身份（含起止时间）调用收尾。
+    // 幂等：tick 已按生产路径收尾后，后到的真实回调不得重复改状态或累加运行时长。
     const { onKnowledgeJobTerminal } = await import("./recovery.js");
     const [jobRow] = await db`SELECT started_at, finished_at FROM jobs WHERE id=${legacy.jobId}`;
     const job = { id: legacy.jobId, project_id: legacy.projectId, canvas_id: legacy.canvasId,
       started_at: jobRow!.started_at, finished_at: jobRow!.finished_at };
-    const settled = await db.begin(async (tx) => {
-      await tx`SELECT id FROM canvases WHERE id=${legacy.canvasId} FOR UPDATE`;
-      return onKnowledgeJobTerminal(tx as never, job, "timeout");
-    });
-    assert.equal(settled, true, "正确归属下回调必须认出这是自己的知识 Job");
-    // 幂等：tick 若已先行收尾，后到的真实回调不得重复改状态或累加运行时长。
     const again = await db.begin(async (tx) => {
       await tx`SELECT id FROM canvases WHERE id=${legacy.canvasId} FOR UPDATE`;
       return onKnowledgeJobTerminal(tx as never, job, "timeout");
     });
-    assert.equal(again, true);
-    const [afterCallback] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
-    assert.equal(afterCallback!.state, "blocked");
-    assert.equal(afterCallback!.reason, "job_timeout", "收尾理由必须来自回调，而不是旧批次退役");
-    assert.equal(afterCallback!.active_job_id, null, "回调必须清掉执行指针");
-    const [runSeconds] = await db`SELECT run_seconds FROM project_knowledge_work WHERE id=${String(work.id)}`;
-    assert.equal(Number(runSeconds!.run_seconds), 0, "重复回调不得重复累加运行时长");
-    const [proposalState] = await db`SELECT state FROM project_knowledge_proposals WHERE work_id=${String(work.id)}`;
-    assert.equal(proposalState!.state, "needs_eval", "失败路径的提案必须被推回 needs_eval");
+    assert.equal(again, true, "已收尾的作业回调仍要认出归属并幂等返回");
+    const [runAfter] = await db`SELECT run_seconds FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(Number(runAfter!.run_seconds), Number(runBefore!.run_seconds), "重复回调不得重复累加运行时长");
+    const [stateAfter] = await db`SELECT state,reason,active_job_id FROM project_knowledge_work WHERE id=${String(work.id)}`;
+    assert.equal(stateAfter!.state, "blocked");
+    assert.equal(stateAfter!.reason, "job_timeout");
   });
 });
