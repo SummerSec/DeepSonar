@@ -280,6 +280,13 @@ export function createSqlJobLifecycleApplication(
                     AND pg_input_is_valid(payload_json #>> '{provision_progress_at}', 'timestamptz')
                    AND (payload_json #>> '{provision_progress_at}')::timestamptz <= now()
                    AND (payload_json #>> '{provision_progress_at}')::timestamptz >= claimed_at
+                   -- 进度只能延缓有限次数：总时长超过两倍预算即视为卡死，不能无限续期（#1315 评审 r3）。
+                   AND (payload_json #>> '{provision_progress_at}')::timestamptz < claimed_at + 2 * (
+                     COALESCE(
+                       NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                       ${fallback}::int
+                     ) * interval '1 second'
+                   )
                    THEN (payload_json #>> '{provision_progress_at}')::timestamptz END,
               claimed_at)) + (
               COALESCE(
