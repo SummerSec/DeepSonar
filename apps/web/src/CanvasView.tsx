@@ -1178,20 +1178,20 @@ export function CanvasView({
     manualOverrideCount > 0 ? ` · 手调 ${manualOverrideCount}` : "";
 
   return (
-    <div ref={canvasRootRef} className="relative h-full w-full">
+    <div ref={canvasRootRef} className="canvas-view-root relative h-full w-full">
       {error && (
         <div className="absolute right-4 top-4 z-20 rounded-md border border-red-900/60 bg-red-950/80 px-3 py-2 font-mono text-[10px] text-red-300">
           同步失败：{error}
         </div>
       )}
-      {broadcastError && (
-        <div className="broadcast-sync-error">广播账本同步失败：{broadcastError}</div>
-      )}
       {exportImageError && (
         <div className="canvas-export-error" role="status">{exportImageError}</div>
       )}
-      {(messageError || (messagePage && messagePage.total > 0) || (shouldMountBroadcastLedger(broadcastPage) && broadcastPage)) && (
+      {(broadcastError || messageError || (messagePage && messagePage.total > 0) || (shouldMountBroadcastLedger(broadcastPage) && broadcastPage)) && (
         <div className="canvas-ledger-stack">
+      {broadcastError && (
+        <div className="broadcast-sync-error">广播账本同步失败：{broadcastError}</div>
+      )}
       {messageError && <div className="human-message-sync-error">消息账本同步失败：{messageError}</div>}
       {messagePage && messagePage.total > 0 && (
         <section className={`human-message-status-panel${messagePanelCollapsed ? " is-collapsed" : " is-open"}`} aria-label="最近人工消息">
@@ -1206,7 +1206,7 @@ export function CanvasView({
             {messagePanelCollapsed ? <CaretDown size={12} /> : <CaretUp size={12} />}
           </button>
           {!messagePanelCollapsed && (
-            <>
+            <div className="human-message-status-body">
               <ol>{messagePage.items.slice(0, 5).map((message) => <li key={message.id} onClick={() => {
                 const humanNode = data.nodes.find((node) => node.id === message.human_node_id);
                 if (humanNode) setSelected(humanNode);
@@ -1216,7 +1216,7 @@ export function CanvasView({
                 <em className={`is-${message.status}`}>{humanMessageStatusLabel(message.status)}</em>
               </li>)}</ol>
               <p>“已注入会话”只代表传输完成；只有显式 ACK 才是“Agent 已确认”。</p>
-            </>
+            </div>
           )}
         </section>
       )}

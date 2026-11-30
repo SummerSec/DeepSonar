@@ -52,6 +52,7 @@ export const GATE_SUITE_INVENTORY = Object.freeze([
   Object.freeze({ suite: "pnpm ci:unit:web-report-download", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:unit:web-quick-start", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:unit:web-facts", shard: "gate-contract" }),
+  Object.freeze({ suite: "pnpm ci:browser:canvas", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:unit:web-session-viewer", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:unit:report-download-openapi", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:integration:report-download", shard: "gate-db-domain" }),

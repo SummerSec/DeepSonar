@@ -1,0 +1,911 @@
+#!/usr/bin/env node
+/**
+ * Real-browser regression test for the Research Map (CanvasView / TaskCanvasPage).
+ *
+ * Uses a self-contained local HTTP server serving `apps/web/dist` plus synthetic
+ * `/api/*` endpoints, and drives headless Chromium / Chrome / Edge via CDP over
+ * Node's built-in WebSocket (no extra npm packages or external targets required).
+ *
+ * Scenarios covered:
+ * 1. Open TaskCanvasPage on the default hidden tab (`overview`), wait for the
+ *    background CanvasView to load initial summary, switch to the `研究地图` tab,
+ *    assert initial SVG edges render with positive bounding boxes, then advance a
+ *    synthetic `/canvases/:id/delta` revision and assert both existing and newly
+ *    added SVG edges remain rendered and visible.
+ * 2. Resize viewport to 320px height (and narrow desktop/mobile widths), show
+ *    multiple human messages, multiple broadcasts, and a sync error banner
+ *    simultaneously with both ledgers expanded; assert `.canvas-ledger-stack`
+ *    stays within the canvas bounds, content scrolls internally, and both
+ *    collapse toggle buttons stay inside the visible canvas/viewport, unobstructed,
+ *    and actually collapse each ledger when clicked.
+ */
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const WEB_DIST_DIR = path.join(REPO_ROOT, "apps", "web", "dist");
+const NOW = "2026-11-30T12:00:00.000Z";
+const PROJECT_ID = "proj-browser-canvas";
+const CANVAS_ID = "canvas-browser-regression";
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".json": "application/json; charset=utf-8",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ico": "image/x-icon",
+};
+
+function findBrowserBinary() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    process.env.CHROMIUM_BIN,
+    process.env.BROWSER_BIN,
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error(
+    "No Chromium-based browser binary found. Set CHROME_BIN or install google-chrome / chromium.",
+  );
+}
+
+function makeInitialNodes() {
+  return [
+    {
+      id: "node-root",
+      node_type: "root",
+      title: "Synthetic Security Audit",
+      body_json: { summary: "Synthetic root objective" },
+      x: 40,
+      y: 120,
+      w: 240,
+      h: 120,
+      status: "running",
+      verification_status: null,
+      job_id: null,
+      updated_at: NOW,
+    },
+    {
+      id: "node-hub",
+      node_type: "job",
+      title: "Hub Coordinator",
+      body_json: { role_type: "hub", summary: "Plans exploration intents" },
+      x: 340,
+      y: 120,
+      w: 240,
+      h: 120,
+      status: "running",
+      verification_status: null,
+      job_id: "job-hub-1",
+      updated_at: NOW,
+    },
+    {
+      id: "node-intent",
+      node_type: "intent",
+      title: "Inspect Auth Boundary",
+      body_json: { role_type: "web_audit", summary: "Check session cookie validation" },
+      x: 640,
+      y: 60,
+      w: 240,
+      h: 120,
+      status: "running",
+      verification_status: null,
+      job_id: "job-audit-1",
+      updated_at: NOW,
+    },
+    {
+      id: "node-fact-1",
+      node_type: "fact",
+      title: "JWT secret loaded from env",
+      body_json: { description: "Confirmed HS256 secret loading path" },
+      x: 640,
+      y: 260,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: "verified",
+      job_id: "job-hub-1",
+      updated_at: NOW,
+    },
+  ];
+}
+
+function makeInitialEdges() {
+  return [
+    { id: "edge-root-hub", from_node_id: "node-root", to_node_id: "node-hub", edge_type: "child" },
+    { id: "edge-hub-intent", from_node_id: "node-hub", to_node_id: "node-intent", edge_type: "next" },
+    { id: "edge-hub-fact-1", from_node_id: "node-hub", to_node_id: "node-fact-1", edge_type: "produces" },
+  ];
+}
+
+function makeDeltaNodes() {
+  return [
+    {
+      id: "node-fact-2",
+      node_type: "fact",
+      title: "Session cookie lacks SameSite",
+      body_json: { description: "Delta-injected fact node" },
+      x: 640,
+      y: 440,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: "unverified",
+      job_id: "job-hub-1",
+      updated_at: "2026-11-30T12:00:10.000Z",
+    },
+  ];
+}
+
+function makeDeltaEdges() {
+  return [
+    { id: "edge-hub-fact-2", from_node_id: "node-hub", to_node_id: "node-fact-2", edge_type: "produces" },
+  ];
+}
+
+function makeMessages() {
+  return Array.from({ length: 6 }, (_, index) => ({
+    id: `msg-${index + 1}`,
+    canvas_id: CANVAS_ID,
+    human_node_id: "node-hub",
+    target_kind: index % 2 === 0 ? "hub" : "job",
+    target_node_id: index % 2 === 0 ? null : "node-intent",
+    target_job_id: index % 2 === 0 ? "job-hub-1" : "job-audit-1",
+    body: `人工介入指令 #${index + 1}：请重点核查鉴权路径与会话边界，避免误报。`,
+    attachments: [],
+    status: index === 0 ? "acknowledged" : index === 1 ? "injected" : "planned",
+    planned_at: NOW,
+    delivered_at: index <= 1 ? NOW : null,
+    acknowledged_at: index === 0 ? NOW : null,
+    ack_summary: index === 0 ? "已确认" : null,
+    error: null,
+  }));
+}
+
+function makeBroadcasts() {
+  return Array.from({ length: 6 }, (_, index) => ({
+    id: `bc-${index + 1}`,
+    source_job_id: "job-audit-1",
+    source_node_id: "node-fact-1",
+    source_node_type: "fact",
+    target_job_id: "job-hub-1",
+    target_node_id: "node-hub",
+    target_node_type: "job",
+    target_node_title: "Hub Coordinator",
+    target_role: "hub",
+    target_role_kind: "hub",
+    attempt: index === 2 ? 2 : 1,
+    delivery_status: index === 2 ? "failed" : index % 2 === 0 ? "injected" : "planned",
+    title: `广播事实 #${index + 1}：JWT secret loaded from env`,
+    error: index === 2 ? "simulated transient failure" : null,
+    planned_at: NOW,
+    delivered_at: index % 2 === 0 ? NOW : null,
+  }));
+}
+
+function createSyntheticState() {
+  return {
+    deltaReady: false,
+    deltaDeliveredCount: 0,
+    summaryRequestCount: 0,
+    messagePollCount: 0,
+    broadcastPollCount: 0,
+    failMessagesNext: false,
+    failBroadcastsNext: false,
+    baseNodes: makeInitialNodes(),
+    baseEdges: makeInitialEdges(),
+    deltaNodes: makeDeltaNodes(),
+    deltaEdges: makeDeltaEdges(),
+    messages: makeMessages(),
+    broadcasts: makeBroadcasts(),
+  };
+}
+
+function sendJson(res, statusCode, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  res.end(payload);
+}
+
+function emptyPage() {
+  return {
+    items: [],
+    after: null,
+    next_cursor: null,
+    has_more: false,
+    watermark: NOW,
+    live: true,
+  };
+}
+
+function startHarnessServer(state) {
+  if (!existsSync(path.join(WEB_DIST_DIR, "index.html"))) {
+    throw new Error(`Missing built web dist at ${WEB_DIST_DIR}. Run pnpm -r build first.`);
+  }
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = reqUrl.pathname;
+
+    if (pathname.startsWith("/api/")) {
+      const apiPath = pathname.slice("/api".length);
+
+      if (apiPath === "/auth/status") {
+        return sendJson(res, 200, {
+          auth_required: false,
+          has_users: true,
+          bootstrap_available: false,
+          default_admin_credentials_active: false,
+          session_ttl_days: 7,
+        });
+      }
+      if (apiPath === "/auth/me") {
+        return sendJson(res, 200, {
+          auth_required: false,
+          authenticated: true,
+          actor: { type: "user", name: "ci-tester", role: "admin", scopes: ["*"] },
+          user: {
+            id: "user-ci",
+            username: "ci-tester",
+            display_name: "CI Tester",
+            role: "admin",
+            status: "active",
+            last_login_at: NOW,
+            created_at: NOW,
+          },
+        });
+      }
+      if (apiPath === "/health") {
+        return sendJson(res, 200, { ok: true, status: "ok", version: "0.0.0-ci" });
+      }
+      if (apiPath === "/platform/claims") {
+        return sendJson(res, 200, { claims: [], updated_at: NOW });
+      }
+      if (apiPath === "/platform/updates") {
+        return sendJson(res, 200, { available: false, checked_at: NOW });
+      }
+      if (apiPath === "/projects") {
+        return sendJson(res, 200, [
+          {
+            id: PROJECT_ID,
+            name: "Synthetic Canvas Project",
+            description: "CI browser regression harness",
+            status: "active",
+            created_at: NOW,
+            updated_at: NOW,
+          },
+        ]);
+      }
+      if (apiPath === `/projects/${PROJECT_ID}/reports`) {
+        return sendJson(res, 200, { project_id: PROJECT_ID, tasks: [] });
+      }
+      if (apiPath === `/canvases/${CANVAS_ID}/summary`) {
+        state.summaryRequestCount += 1;
+        const nodes = state.deltaReady ? [...state.baseNodes, ...state.deltaNodes] : state.baseNodes;
+        const edges = state.deltaReady ? [...state.baseEdges, ...state.deltaEdges] : state.baseEdges;
+        const revision = state.deltaReady ? "2" : "1";
+        return sendJson(res, 200, {
+          canvas_id: CANVAS_ID,
+          revision,
+          floor_revision: "0",
+          projection: "L0",
+          watermark: NOW,
+          live: true,
+          canvas: {
+            id: CANVAS_ID,
+            title: "Synthetic Research Map Task",
+            project_id: PROJECT_ID,
+            target_json: { intent: { title: "Synthetic Task", content: "Verify edge rendering & ledger bounds" } },
+            change_revision: revision,
+            change_floor_revision: "0",
+            active_count: 2,
+            execution_active_count: 2,
+            pending_count: 0,
+            job_count: 2,
+            started_at: NOW,
+            ended_at: null,
+            root_status: "running",
+            report_status: null,
+          },
+          nodes,
+          edges,
+          convergence: { hub_paused: false, auto_stopped: false },
+        });
+      }
+      if (apiPath === `/canvases/${CANVAS_ID}/delta`) {
+        const since = reqUrl.searchParams.get("since") ?? "0";
+        const shouldDeliverDelta = state.deltaReady && Number(since) < 2;
+        if (shouldDeliverDelta) {
+          state.deltaDeliveredCount += 1;
+        }
+        return sendJson(res, 200, {
+          canvas_id: CANVAS_ID,
+          since,
+          upper_revision: state.deltaReady ? "2" : "1",
+          floor_revision: "0",
+          upsert_nodes: shouldDeliverDelta ? state.deltaNodes : [],
+          delete_node_ids: [],
+          upsert_edges: shouldDeliverDelta ? state.deltaEdges : [],
+          delete_edge_ids: [],
+          upsert_meta: [],
+          active_count: 2,
+          execution_active_count: 2,
+          pending_count: 0,
+          job_count: 2,
+          started_at: NOW,
+          ended_at: null,
+          root_status: "running",
+          report_status: null,
+          projection: "L0_DELTA",
+          live: true,
+        });
+      }
+      if (apiPath === `/canvases/${CANVAS_ID}/messages`) {
+        state.messagePollCount += 1;
+        if (state.failMessagesNext) {
+          return sendJson(res, 503, { error: "simulated message ledger sync error" });
+        }
+        return sendJson(res, 200, {
+          canvas_id: CANVAS_ID,
+          items: state.messages,
+          total: state.messages.length,
+          truncated: false,
+        });
+      }
+      if (apiPath === `/canvases/${CANVAS_ID}/broadcasts`) {
+        state.broadcastPollCount += 1;
+        if (state.failBroadcastsNext) {
+          return sendJson(res, 503, { error: "simulated broadcast ledger sync error" });
+        }
+        return sendJson(res, 200, {
+          canvas_id: CANVAS_ID,
+          items: state.broadcasts,
+          total: state.broadcasts.length,
+          truncated: false,
+        });
+      }
+      if (apiPath === `/canvases/${CANVAS_ID}/facts` || apiPath === "/jobs" || apiPath === "/findings") {
+        return sendJson(res, 200, emptyPage());
+      }
+      if (apiPath === `/canvases/${CANVAS_ID}/convergence`) {
+        return sendJson(res, 200, {
+          canvas_id: CANVAS_ID,
+          convergence: { hub_paused: false, auto_stopped: false },
+          minVerifySeverity: "high",
+          careSeverities: ["critical", "high"],
+        });
+      }
+      return sendJson(res, 200, {});
+    }
+
+    // Serve built SPA static assets with index.html fallback
+    const safeRel = path.normalize(pathname).replace(/^(\.\.(\/|\\|$))+/, "");
+    let filePath = path.join(WEB_DIST_DIR, safeRel === "/" ? "index.html" : safeRel);
+    if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
+      filePath = path.join(WEB_DIST_DIR, "index.html");
+    }
+    const ext = path.extname(filePath);
+    res.writeHead(200, { "content-type": MIME_TYPES[ext] ?? "application/octet-stream" });
+    res.end(readFileSync(filePath));
+  });
+
+  return new Promise((resolve, reject) => {
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+async function sleep(ms) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate, { timeoutMs = 15000, intervalMs = 120, label = "condition" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastValue;
+  while (Date.now() < deadline) {
+    lastValue = await predicate();
+    if (lastValue) return lastValue;
+    await sleep(intervalMs);
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label} (last=${JSON.stringify(lastValue)})`);
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.ws = null;
+  }
+
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", () => resolve(), { once: true });
+      this.ws.addEventListener("error", (err) => reject(err), { once: true });
+    });
+    this.ws.addEventListener("message", (event) => {
+      const msg = JSON.parse(String(event.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+        else resolve(msg.result);
+      }
+    });
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression) {
+    const result = await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (result.exceptionDetails) {
+      throw new Error(
+        `Page evaluation failed: ${result.exceptionDetails.text ?? ""} ${
+          result.exceptionDetails.exception?.description ?? ""
+        }`,
+      );
+    }
+    return result.result?.value;
+  }
+
+  async close() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.close();
+    }
+  }
+}
+
+async function launchBrowser() {
+  const binary = findBrowserBinary();
+  const userDataDir = mkdtempSync(path.join(tmpdir(), "deepsonar-canvas-cdp-"));
+  const stderrChunks = [];
+
+  const child = spawn(
+    binary,
+    [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--remote-debugging-address=127.0.0.1",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${userDataDir}`,
+      "about:blank",
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  let debugPort = null;
+  const onData = (chunk) => {
+    const text = chunk.toString("utf8");
+    stderrChunks.push(text);
+    const match = text.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+    if (match) debugPort = Number(match[1]);
+  };
+  child.stderr.on("data", onData);
+  child.stdout.on("data", onData);
+
+  try {
+    await waitFor(
+      () => {
+        if (child.exitCode !== null) {
+          throw new Error(`Browser exited early (${child.exitCode}): ${stderrChunks.join("")}`);
+        }
+        return debugPort;
+      },
+      { timeoutMs: 15000, intervalMs: 50, label: "DevTools listening port" },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+        const list = await res.json();
+        return list.find((t) => t.type === "page" && t.webSocketDebuggerUrl) ?? null;
+      },
+      { timeoutMs: 10000, intervalMs: 100, label: "page CDP target" },
+    );
+
+    const cdp = new CdpClient(targets.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("DOM.enable");
+
+    return {
+      binary,
+      cdp,
+      async close() {
+        await cdp.close();
+        child.kill("SIGTERM");
+        await sleep(250);
+        if (child.exitCode === null) child.kill("SIGKILL");
+        rmSync(userDataDir, { recursive: true, force: true });
+      },
+    };
+  } catch (err) {
+    child.kill("SIGKILL");
+    rmSync(userDataDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+async function inspectRenderedEdges(cdp) {
+  return cdp.evaluate(`(() => {
+    const nodes = Array.from(document.querySelectorAll('.react-flow__node')).map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        id: el.getAttribute('data-id'),
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+      };
+    });
+    const edges = Array.from(document.querySelectorAll('.react-flow__edge')).map((el) => {
+      const pathEl = el.querySelector('path.react-flow__edge-path');
+      const d = pathEl ? (pathEl.getAttribute('d') || '') : '';
+      const r = pathEl ? pathEl.getBoundingClientRect() : { width: 0, height: 0 };
+      const style = pathEl ? getComputedStyle(pathEl) : null;
+      return {
+        id: el.getAttribute('data-id') || el.getAttribute('data-testid') || '',
+        hasPath: Boolean(pathEl && d.length > 0),
+        d,
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        visibility: style ? style.visibility : '',
+        opacity: style ? Number(style.opacity) : 0,
+      };
+    });
+    return { nodes, edges };
+  })()`);
+}
+
+async function run() {
+  const state = createSyntheticState();
+  const { server, baseUrl } = await startHarnessServer(state);
+  const browser = await launchBrowser();
+
+  try {
+    console.log(`[canvas-browser] using browser: ${browser.binary}`);
+    const { cdp } = browser;
+
+    // -------------------------------------------------------------------------
+    // Scenario 1: Hidden default tab (`overview`) -> switch to `研究地图` -> delta
+    // -------------------------------------------------------------------------
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    await cdp.send("Page.navigate", {
+      url: `${baseUrl}/projects/${PROJECT_ID}/tasks/${CANVAS_ID}`,
+    });
+
+    // Confirm we start on the default `overview` tab while CanvasView is mounted hidden
+    await waitFor(
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+          const activeTab = tabs.find((t) => t.getAttribute('aria-selected') === 'true');
+          const canvasTab = tabs.find((t) => (t.textContent || '').includes('研究地图'));
+          const canvasRoot = document.querySelector('.canvas-view-root');
+          return {
+            activeText: activeTab ? (activeTab.textContent || '').trim() : null,
+            hasCanvasTab: Boolean(canvasTab),
+            hasCanvasRoot: Boolean(canvasRoot),
+            canvasVisibility: canvasRoot ? getComputedStyle(canvasRoot).visibility : null,
+          };
+        })()`);
+        return snap.hasCanvasTab && snap.hasCanvasRoot && snap.activeText?.includes("总览") ? snap : null;
+      },
+      { timeoutMs: 15000, label: "overview tab mounted with hidden CanvasView" },
+    );
+
+    // Wait for initial summary & ledger polls to finish while canvas tab is still hidden
+    await waitFor(
+      () => state.summaryRequestCount >= 1 && state.messagePollCount >= 1 && state.broadcastPollCount >= 1,
+      { timeoutMs: 10000, label: "initial canvas API requests while hidden" },
+    );
+    await sleep(300);
+
+    // Switch to Research Map tab (`研究地图`)
+    const switched = await cdp.evaluate(`(() => {
+      const btn = Array.from(document.querySelectorAll('[role="tab"]'))
+        .find((el) => (el.textContent || '').includes('研究地图'));
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    assert.equal(switched, true, "Research Map tab button must be clickable");
+
+    let lastGraph = null;
+    try {
+      const initialGraph = await waitFor(
+        async () => {
+          const g = await inspectRenderedEdges(cdp);
+          lastGraph = g;
+          const visiblePaths = g.edges.filter(
+            (e) => e.hasPath && e.visibility === "visible" && e.opacity > 0 && (e.w > 0 || e.h > 0),
+          );
+          return g.nodes.length >= 4 && visiblePaths.length >= 3 ? { ...g, visiblePaths } : null;
+        },
+        { timeoutMs: 12000, label: "initial SVG edges visible after switching from hidden tab" },
+      );
+      console.log(
+        `[canvas-browser] Scenario 1a passed: ${initialGraph.nodes.length} nodes, ${initialGraph.visiblePaths.length} visible SVG edges after hidden->visible switch`,
+      );
+    } catch (err) {
+      const diag = await cdp.evaluate(`(() => {
+        const root = document.querySelector('.canvas-view-root');
+        const rf = document.querySelector('.react-flow');
+        const svgEdges = document.querySelectorAll('.react-flow__edge');
+        const paths = document.querySelectorAll('.react-flow__edges path');
+        return {
+          url: location.href,
+          rootVis: root ? getComputedStyle(root).visibility : null,
+          rootRect: root ? root.getBoundingClientRect().toJSON() : null,
+          rfRect: rf ? rf.getBoundingClientRect().toJSON() : null,
+          edgeCount: svgEdges.length,
+          pathCount: paths.length,
+          edgeHtml: Array.from(svgEdges).slice(0, 2).map(e => e.outerHTML.slice(0, 300)),
+          errText: Array.from(document.querySelectorAll('[class*="error"]')).map(e => e.textContent),
+        };
+      })()`);
+      console.error("[canvas-browser] Scenario 1a diag:", JSON.stringify({ lastGraph, diag }, null, 2));
+      throw err;
+    }
+
+    // Trigger delta update and verify existing + new edges remain rendered and visible
+    state.deltaReady = true;
+    await waitFor(
+      () => state.deltaDeliveredCount >= 1,
+      { timeoutMs: 10000, label: "canvas delta endpoint consumed" },
+    );
+
+    const postDeltaGraph = await waitFor(
+      async () => {
+        const g = await inspectRenderedEdges(cdp);
+        const visiblePaths = g.edges.filter(
+          (e) => e.hasPath && e.visibility === "visible" && e.opacity > 0 && (e.w > 0 || e.h > 0),
+        );
+        return g.nodes.length >= 5 && visiblePaths.length >= 4 ? { ...g, visiblePaths } : null;
+      },
+      { timeoutMs: 15000, label: "existing + delta SVG edges visible after delta update" },
+    );
+    assert.ok(
+      postDeltaGraph.visiblePaths.length >= 4,
+      `Expected >= 4 visible edges after delta, got ${postDeltaGraph.visiblePaths.length}`,
+    );
+    console.log(
+      `[canvas-browser] Scenario 1b passed: ${postDeltaGraph.nodes.length} nodes, ${postDeltaGraph.visiblePaths.length} visible SVG edges preserved after delta update`,
+    );
+
+    // -------------------------------------------------------------------------
+    // Scenario 2: Short viewport (height=320), both ledgers expanded + error banner
+    // -------------------------------------------------------------------------
+    // Force the next message poll to return 503 while retaining existing message items,
+    // so both expanded ledgers AND the sync error banner render together.
+    state.failMessagesNext = true;
+    await waitFor(
+      async () =>
+        cdp.evaluate(`Boolean(document.querySelector('.human-message-sync-error'))`),
+      { timeoutMs: 10000, label: "human message sync error banner rendered" },
+    );
+
+    // Ensure both ledgers are expanded before shrinking viewport
+    await cdp.evaluate(`(() => {
+      const msgBtn = document.querySelector('button.human-message-status-heading');
+      if (msgBtn && msgBtn.getAttribute('aria-expanded') === 'false') msgBtn.click();
+      const bcBtn = document.querySelector('button.broadcast-status-panel-heading');
+      if (bcBtn && bcBtn.getAttribute('aria-expanded') === 'false') bcBtn.click();
+    })()`);
+
+    await waitFor(
+      async () =>
+        cdp.evaluate(`(() => {
+          const m = document.querySelector('button.human-message-status-heading');
+          const b = document.querySelector('button.broadcast-status-panel-heading');
+          return Boolean(
+            m && b &&
+            m.getAttribute('aria-expanded') === 'true' &&
+            b.getAttribute('aria-expanded') === 'true' &&
+            document.querySelector('.human-message-status-body') &&
+            document.querySelector('#canvas-broadcast-ledger')
+          );
+        })()`),
+      { timeoutMs: 5000, label: "both ledgers expanded" },
+    );
+
+    // Verify BOTH short-canvas height (1024x540 -> ~310px canvas) and ultra-short
+    // viewport height (1024x320 -> ~90px canvas) keep the stack bounded, scrollable,
+    // and both collapse toggle buttons visible & unobstructed.
+    const measureLedgerGeometry = () =>
+      cdp.evaluate(`(() => {
+        const root = document.querySelector('.canvas-view-root');
+        const stack = document.querySelector('.canvas-ledger-stack');
+        const msgPanel = document.querySelector('.human-message-status-panel');
+        const bcPanel = document.querySelector('.canvas-ledger-stack .broadcast-status-panel');
+        const msgBtn = document.querySelector('button.human-message-status-heading');
+        const bcBtn = document.querySelector('button.broadcast-status-panel-heading');
+        const msgBody = document.querySelector('.human-message-status-body');
+        const bcBody = document.querySelector('#canvas-broadcast-ledger');
+        const errBanner = document.querySelector('.human-message-sync-error');
+
+        const rectOf = (el) => {
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            top: Math.round(r.top * 10) / 10,
+            bottom: Math.round(r.bottom * 10) / 10,
+            left: Math.round(r.left * 10) / 10,
+            right: Math.round(r.right * 10) / 10,
+            width: Math.round(r.width * 10) / 10,
+            height: Math.round(r.height * 10) / 10,
+          };
+        };
+        const hitSelf = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const hit = document.elementFromPoint(cx, cy);
+          return Boolean(hit && (hit === el || el.contains(hit)));
+        };
+
+        return {
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          rootRect: rectOf(root),
+          stackRect: rectOf(stack),
+          msgPanelRect: rectOf(msgPanel),
+          bcPanelRect: rectOf(bcPanel),
+          msgBtnRect: rectOf(msgBtn),
+          bcBtnRect: rectOf(bcBtn),
+          errBannerRect: rectOf(errBanner),
+          msgBtnHit: hitSelf(msgBtn),
+          bcBtnHit: hitSelf(bcBtn),
+          stackScroll: stack ? { scrollHeight: stack.scrollHeight, clientHeight: stack.clientHeight, overflowY: getComputedStyle(stack).overflowY } : null,
+          msgBodyScroll: msgBody ? { scrollHeight: msgBody.scrollHeight, clientHeight: msgBody.clientHeight, overflowY: getComputedStyle(msgBody).overflowY } : null,
+          bcBodyScroll: bcBody ? { scrollHeight: bcBody.scrollHeight, clientHeight: bcBody.clientHeight, overflowY: getComputedStyle(bcBody).overflowY } : null,
+        };
+      })()`);
+
+    const assertBoundedLedgers = (label, geometry) => {
+      console.log(`[canvas-browser] Scenario 2 geometry (${label}): ${JSON.stringify(geometry)}`);
+      assert.ok(geometry.rootRect && geometry.stackRect, `${label}: canvas root and ledger stack must exist`);
+      assert.ok(geometry.errBannerRect, `${label}: sync error banner must be mounted`);
+      assert.ok(
+        geometry.stackRect.top >= geometry.rootRect.top - 1,
+        `${label}: ledger stack top (${geometry.stackRect.top}) clipped above canvas root top (${geometry.rootRect.top})`,
+      );
+      assert.ok(
+        geometry.stackRect.bottom <= geometry.rootRect.bottom + 1,
+        `${label}: ledger stack bottom (${geometry.stackRect.bottom}) overflowed canvas root bottom (${geometry.rootRect.bottom})`,
+      );
+
+      for (const [btnName, btnRect, hit] of [
+        ["人工消息 collapse", geometry.msgBtnRect, geometry.msgBtnHit],
+        ["广播账本 collapse", geometry.bcBtnRect, geometry.bcBtnHit],
+      ]) {
+        assert.ok(btnRect, `${label}: ${btnName} button must exist`);
+        assert.ok(btnRect.height >= 24, `${label}: ${btnName} button must have clickable height (${btnRect.height})`);
+        assert.ok(
+          btnRect.top >= geometry.rootRect.top - 1 && btnRect.bottom <= geometry.rootRect.bottom + 1,
+          `${label}: ${btnName} button (${btnRect.top}..${btnRect.bottom}) must stay inside canvas root (${geometry.rootRect.top}..${geometry.rootRect.bottom})`,
+        );
+        assert.ok(
+          btnRect.top >= 0 && btnRect.bottom <= geometry.viewport.height + 1,
+          `${label}: ${btnName} button (${btnRect.top}..${btnRect.bottom}) must stay inside viewport (0..${geometry.viewport.height})`,
+        );
+        assert.equal(hit, true, `${label}: ${btnName} button must be unobstructed (elementFromPoint)`);
+      }
+
+      const scrollable =
+        (geometry.msgBodyScroll &&
+          geometry.msgBodyScroll.scrollHeight > geometry.msgBodyScroll.clientHeight &&
+          ["auto", "scroll"].includes(geometry.msgBodyScroll.overflowY)) &&
+        (geometry.bcBodyScroll &&
+          geometry.bcBodyScroll.scrollHeight > geometry.bcBodyScroll.clientHeight &&
+          ["auto", "scroll"].includes(geometry.bcBodyScroll.overflowY));
+      assert.equal(scrollable, true, `${label}: both expanded ledger bodies must scroll internally`);
+    };
+
+    // 2a: ~310px-tall canvas container (vertical stack mode)
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1024,
+      height: 540,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await sleep(300);
+    assertBoundedLedgers("short-canvas-540vp", await measureLedgerGeometry());
+
+    // 2b: 320px-tall viewport (~90px canvas container)
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1024,
+      height: 320,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await sleep(300);
+    const geometry = await measureLedgerGeometry();
+    assertBoundedLedgers("short-viewport-320vp", geometry);
+
+    // Actually click both collapse buttons via real CDP mouse dispatch at their center coordinates
+    for (const [label, rect] of [
+      ["人工消息", geometry.msgBtnRect],
+      ["广播账本", geometry.bcBtnRect],
+    ]) {
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button: "left", clickCount: 1 });
+      await sleep(120);
+      console.log(`[canvas-browser] Clicked ${label} toggle at (${Math.round(cx)}, ${Math.round(cy)})`);
+    }
+
+    const collapsed = await waitFor(
+      async () =>
+        cdp.evaluate(`(() => {
+          const m = document.querySelector('button.human-message-status-heading');
+          const b = document.querySelector('button.broadcast-status-panel-heading');
+          return (
+            m?.getAttribute('aria-expanded') === 'false' &&
+            b?.getAttribute('aria-expanded') === 'false'
+          );
+        })()`),
+      { timeoutMs: 5000, label: "both ledgers collapsed via real clicks" },
+    );
+    assert.equal(collapsed, true, "Both ledgers must collapse after clicking their toggle buttons");
+    console.log("[canvas-browser] Scenario 2 passed: stack bounded, scrollable, both toggles clickable at ~310px canvas & 320px viewport");
+  } finally {
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+export { createSyntheticState, startHarnessServer, PROJECT_ID, CANVAS_ID, run };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  run().catch((err) => {
+    console.error("[canvas-browser] FAILED:", err);
+    process.exit(1);
+  });
+}
