@@ -26,3 +26,15 @@ test("#1326 授权缺失或不唯一时不给可提交字段，只要求人工�
     assert.ok(!text.includes(grant.recovery_ref), "缺授权时不得回显任何目标标识");
   }
 });
+
+test("#1326 跨项目或跨 Canvas 的引用不展示可提交字段", () => {
+  const bound = { project_id: "44444444-4444-4444-8444-444444444444", canvas_id: "55555555-5555-4555-8555-555555555555" };
+  const ok = completionRecoveryInstruction([{ ...grant, ...bound }], bound);
+  assert.ok(ok.includes(grant.recovery_ref), "同项目同 Canvas 必须展示");
+  for (const other of [{ project_id: "66666666-6666-4666-8666-666666666666", canvas_id: bound.canvas_id },
+    { project_id: bound.project_id, canvas_id: "77777777-7777-4777-8777-777777777777" }]) {
+    const text = completionRecoveryInstruction([{ ...grant, ...other }], bound);
+    assert.match(text, /request_human/u, "跨项目/跨 Canvas 必须拒绝展示并请人工核对");
+    assert.ok(!text.includes(grant.recovery_ref), "不得回显他处的目标标识");
+  }
+});

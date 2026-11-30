@@ -4,6 +4,8 @@
  * 提交普通 intents 会被 recovery_not_authorized 永久拒绝。
  */
 export interface CompletionRecoveryGrantView {
+  project_id?: string;
+  canvas_id?: string;
   recovery_ref: string;
   target_job_id: string;
   target_attempt_id: string;
@@ -26,13 +28,25 @@ function viewOf(value: unknown): CompletionRecoveryGrantView | null {
     ? record.recovery_revision
     : null;
   if (!recovery_ref || !target_job_id || !target_attempt_id || !evidence_sha256 || recovery_revision === null) return null;
-  return { recovery_ref, target_job_id, target_attempt_id, recovery_revision, evidence_sha256 };
+  const project_id = text(record.project_id) ?? undefined;
+  const canvas_id = text(record.canvas_id) ?? undefined;
+  return { ...(project_id ? { project_id } : {}), ...(canvas_id ? { canvas_id } : {}),
+    recovery_ref, target_job_id, target_attempt_id, recovery_revision, evidence_sha256 };
 }
 
 /** 渲染本轮 Hub 初始输入追加段；半个或不唯一的授权一律不出可提交字段，只要求人工核对。 */
-export function completionRecoveryInstruction(refs: unknown): string {
+export function completionRecoveryInstruction(
+  refs: unknown,
+  binding?: { project_id?: string; canvas_id?: string },
+): string {
   const list = Array.isArray(refs) ? refs : [];
-  const grant = list.length === 1 ? viewOf(list[0]) : null;
+  const candidate = list.length === 1 ? viewOf(list[0]) : null;
+  // 跨项目/跨 Canvas 的引用不展示：即使形状合法，也不属于这个 Hub（评审 r1）。
+  const grant = candidate && (!binding
+    || ((!binding.project_id || candidate.project_id === binding.project_id)
+      && (!binding.canvas_id || candidate.canvas_id === binding.canvas_id)))
+    ? candidate
+    : null;
   if (!grant) {
     return `
 
@@ -48,5 +62,7 @@ ${JSON.stringify(fields, null, 2)}
 你只能：
 1. 通过 submit_hub_decision 的 recovery 字段提交，上面六个字段逐字照抄（action 只接受 reconcile_effects）；不得改写、补齐或推测任何 id、revision 或证据哈希；
 2. 提交普通 intents 会被 recovery_not_authorized 永久拒绝，不要用 intents 代替恢复；recovery 与 complete、intents、payload_file、plan_basis 互斥；
-3. 恢复只做对账：不重放外部效果、不扩大预算、不把 pending 当作未执行；无法确认时 request_human 说明缺少什么。`;
+3. 恢复只做对账：不重放外部效果、不扩大预算、不把 pending 当作未执行；无法确认时 request_human 说明缺少什么。
+
+注意：以上字段只是把服务端已冻结的授权显示给你，**不构成授权本身**。能否提交、能否改动目标状态与预算，仍由服务端逐项校验（recovery_ref、目标 Job/Attempt、项目/Canvas 绑定、revision、证据哈希、有效期）；任何一处不符都会被 recovery_not_authorized 拒绝。`;
 }
