@@ -1069,9 +1069,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (!(await lifecycle.transitionJob(jobId, "provisioning"))) return; // 竞态：已被 cancel/reap
     const frozenAssets = snapshot.shared_assets ?? [];
     if (useReal && frozenAssets.length > 0) {
-      // 拷贝可能远超 provision 预算：写专用进度标记（不用 heartbeat_at，
-      // 否则任何普通心跳都会重起 provision 预算），并在拷贝期间周期性刷新，
-      // 让 Reaper 看到的是「复制仍在推进」而不是「准备开始」（#1315 评审 r2）。
+      // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算），并在拷贝期间周期刷新（#1315）。
       const noteCopyProgress = async (): Promise<void> => {
         await sql`UPDATE jobs SET payload_json = payload_json || jsonb_build_object(
                     'provision_progress_at', ${new Date().toISOString()}::text)
@@ -1104,7 +1102,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
         }),
         });
       } finally {
-        // 定时器在 try 内创建，finally 统一清理：拷贝前的任何失败都不会漏掉清理（评审 r5）。
+        // 定时器在 try 内创建、finally 统一清理（评审 r5）。
         if (copyProgressTimer) clearInterval(copyProgressTimer);
         // 结束也要落一次，证明拷贝确实走到了末尾。
         await noteCopyProgress().catch(() => {});
