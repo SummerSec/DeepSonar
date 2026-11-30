@@ -105,11 +105,11 @@ if (!testDatabaseUrl) {
 
       // #1315：资产拷贝可能耗掉整个 provision 预算，超时必须从「最近进度」起算。
       const progressId = await insertJob("pending");
-      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '100 seconds',
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '400 seconds',
                 payload_json = ${sql.json({ provision_progress_at: new Date(Date.now() - 5_000).toISOString() })}
                 WHERE id = ${progressId}`;
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === progressId), false,
-        "未到绝对截止、拷贝刚推进过时不得判 provision 超时");
+        "进度判定必须真正生效：已过基础预算、仅靠进度才不被收口");
 
       // 普通心跳不得被当成拷贝进度（评审 r1）。
       const heartbeatOnlyId = await insertJob("pending");
