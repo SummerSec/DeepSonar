@@ -417,3 +417,38 @@ test("#1311 截止时间覆盖宿主启动：runAsync 卡住也按 timeout 失�
     else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = previous;
   }
 });
+
+test("#1311 超时后迟到的句柄不写入、只清理一次", async () => {
+  const previous = process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+  process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = "100";
+  const writes: string[] = [];
+  let kills = 0;
+  try {
+    const lateHost = {
+      runAsync: () => new Promise((resolve) => {
+        setTimeout(() => resolve({
+          async *[Symbol.asyncIterator]() {
+            yield { type: "stdout", chunk: "ok\n" };
+            yield { type: "exit", exitCode: 0 };
+          },
+          write: async (chunk: string) => { writes.push(chunk); },
+          kill: async () => { kills += 1; },
+        }), 250);
+      }),
+    };
+    await assert.rejects(
+      materializePrivateJobFiles(lateHost as never, { "control-token": token }),
+      (error: Error) => {
+        assert.match(error.message, /^PRIVATE_JOB_FILES_REJECTED reason=timeout/u);
+        return true;
+      },
+    );
+    // 等迟到句柄真的返回，验证它既没写入、也只被清理一次。
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(writes.length, 0, "超时后迟到的句柄不得写入");
+    assert.equal(kills, 1, "清理只做一次");
+  } finally {
+    if (previous === undefined) delete process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+    else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = previous;
+  }
+});

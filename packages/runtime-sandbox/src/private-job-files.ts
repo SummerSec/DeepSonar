@@ -271,7 +271,8 @@ async function runPrivateFileProtocol(
     await Promise.race([run(), deadline]);
   } catch (error) {
     settled = true;
-    await killOnce();
+    // 失败要尽快返回：清理不阻塞错误上抛（评审 r3 的旧意见）。
+    void killOnce();
     // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
     if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
     throw privateFilesRejected("protocol_unexpected", operation,
