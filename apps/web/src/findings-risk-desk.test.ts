@@ -170,3 +170,15 @@ test("research badges stay independent from verify and severity", () => {
   assert.match(panel, /研究排序不改写技术验证、严重度或报告门禁/);
   assert.match(panel, /aria-label="语义去重与研究优先级"/);
 });
+
+test("finding detail exposes a copy button for the complete finding id", () => {
+  const panel = readFileSync(new URL("./FindingDetailPanel.tsx", import.meta.url), "utf8");
+  const button = readFileSync(new URL("./FindingIdCopy.tsx", import.meta.url), "utf8");
+  assert.match(panel, /<FindingIdCopy findingId=\{findingId\} onResult=\{flash\} \/>/);
+  assert.match(button, /aria-label="复制完整 Finding ID"/);
+  assert.match(button, /copyText\(findingId\)/, "copies the full finding id");
+  assert.match(button, /navigator\.clipboard\.writeText\(text\)/, "copies the full UUID");
+  assert.match(button, /area\.value = text/, "fallback copies the full UUID, not the shortened label");
+  assert.match(button, /onResult\("已复制 Finding ID"\)/);
+  assert.match(button, /<Copy size=\{11\} \/>/);
+});
