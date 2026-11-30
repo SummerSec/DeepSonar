@@ -282,6 +282,13 @@ if (!testDatabaseUrl) {
       });
       await sql`UPDATE jobs SET started_at = now() - interval '4000 seconds' WHERE id = ${infinityAtAudit}`;
       await createAttempt(sql, infinityAtAudit, { agent_cli: "claude-code" });
+      // 形似 ISO 但日历上不存在的值：能过正则，只有 pg_input_is_valid 会拒绝，
+      // 是这条风险最直接的对照（数字/对象连正则都过不了）。
+      const invalidDateAudit = await insertRunning("deepsonar-audit", {
+        payload: { runtime_activity: { inflight_tool: "Bash", phase: "started", at: "2026-02-31T12:00:00Z" } },
+      });
+      await sql`UPDATE jobs SET started_at = now() - interval '4000 seconds' WHERE id = ${invalidDateAudit}`;
+      await createAttempt(sql, invalidDateAudit, { agent_cli: "claude-code" });
       const relativeAtAudit = await insertRunning("deepsonar-audit", {
         payload: { runtime_activity: { inflight_tool: "Bash", phase: "started", at: "now" } },
       });
@@ -313,12 +320,13 @@ if (!testDatabaseUrl) {
       // 不能和真的没有产出的 Job 混成一个原因（#1304 follow-up）。
       const oddAtReasons = await sql`SELECT a.outcome_json->>'reason' AS reason, count(*)::int AS count
         FROM jobs JOIN job_attempts a ON a.job_id = jobs.id
-        WHERE jobs.id IN (${dirtyAtAudit}, ${infinityAtAudit}, ${relativeAtAudit}) AND a.status = 'failed'
+        WHERE jobs.id IN (${dirtyAtAudit}, ${infinityAtAudit}, ${invalidDateAudit}, ${relativeAtAudit})
+          AND a.status = 'failed'
         GROUP BY 1`;
-      // #1306 评审：能否确认是工具超时要求「可信标记时间」；这三条 bad marker
-      // （not-a-timestamp / infinity / now）都不延长等待，也不写成工具超时。
+      // #1306 评审：能否确认是工具超时要求「可信标记时间」；这四条 bad marker
+      // （not-a-timestamp / infinity / 日历不存在 / now）都不延长等待，也不写成工具超时。
       assert.deepEqual(oddAtReasons.map((row) => [row.reason, Number(row.count)]),
-        [["reaper_stall", 3]],
+        [["reaper_stall", 4]],
         "坏标记（脏值/特殊值）必须落到普通停滞原因，不写成已确认的工具超时");
       // 评审要求：租约过期/为空但留下旧信号的 Job 必须由普通停滞兜底，不能因为
       // 「有工具标记」就永远没人清理；同时它不算已确认的工具超时。
