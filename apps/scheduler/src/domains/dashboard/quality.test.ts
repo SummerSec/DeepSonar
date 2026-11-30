@@ -239,10 +239,11 @@ test("#1260 查询观测只带固定名、耗时与 SQLSTATE", async () => {
   assert.deepEqual(qualityQueryEvent("jobs", -5, { code: "boom" }), { name: "jobs", ms: 0, sqlstate: null });
   assert.deepEqual(qualityQueryEvent("findings", 3), { name: "findings", ms: 3, sqlstate: null });
 
-  const okEvents: string[] = [];
-  const ok = await timedQualityQuery("events", async () => 7, (event) => okEvents.push(event.name));
+  const okEvents: QualityQueryEvent[] = [];
+  const ok = await timedQualityQuery("events", async () => 7, (event) => okEvents.push(event));
   assert.equal(ok, 7);
-  assert.deepEqual(okEvents, [], "成功路径不应产生事件");
+  assert.deepEqual(okEvents.map((event) => [event.name, event.sqlstate]), [["events", null]],
+    "成功路径也要记耗时，sqlstate 记 null");
 
   let failed: QualityQueryEvent | undefined;
   await assert.rejects(

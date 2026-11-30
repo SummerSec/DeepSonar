@@ -460,17 +460,22 @@ export function qualityQueryEvent(name: string, ms: number, error?: unknown): Qu
   };
 }
 
+function reportQualityQuery(event: QualityQueryEvent, onEvent?: (event: QualityQueryEvent) => void): void {
+  (onEvent ?? ((value: QualityQueryEvent) => {
+    console.warn("[quality] query=" + value.name + " ms=" + value.ms + " sqlstate=" + (value.sqlstate ?? "-"));
+  }))(event);
+}
+
 export async function timedQualityQuery<T>(
   name: string, run: () => Promise<T>, onEvent?: (event: QualityQueryEvent) => void,
 ): Promise<T> {
   const startedAt = performance.now();
   try {
-    return await run();
+    const value = await run();
+    reportQualityQuery(qualityQueryEvent(name, performance.now() - startedAt), onEvent);
+    return value;
   } catch (error) {
-    const event = qualityQueryEvent(name, performance.now() - startedAt, error);
-    (onEvent ?? ((value: QualityQueryEvent) => {
-      console.warn("[quality] query=" + value.name + " ms=" + value.ms + " sqlstate=" + (value.sqlstate ?? "-"));
-    }))(event);
+    reportQualityQuery(qualityQueryEvent(name, performance.now() - startedAt, error), onEvent);
     throw error;
   }
 }
