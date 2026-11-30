@@ -170,3 +170,67 @@ test("#1181 对账入口只挑未用过许可的终态 Job，且不改动被拒�
     assert.equal(String(candidateJob.status), "failed", "端口未真正入队，隔离库状态应保持 failed");
   });
 });
+
+/**
+ * #1181：入队被拒不是「恢复成功」，也不能把许可占死。
+ * 写释放审计后，下一次对账仍能真正接续一次。
+ */
+test("#1181 入队被拒时不得算作恢复成功，且许可可再次使用", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+  process.env.AGENT_MODE = "fake";
+  const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
+  const { reconcileAutoRecovery, RECOVERY_RESUMED_ACTION, RECOVERY_RELEASED_ACTION } =
+    await import("./auto-recovery.js");
+
+  await withKnowledgeDatabase(async (raw) => {
+    // SAFETY: 一次性库句柄与连接句柄暴露同一套 tagged-template 接口。
+    const sql = raw as unknown as typeof import("../../db.js").sql;
+    const projectId = randomUUID();
+    const canvasId = `recovery-reject-${randomUUID()}`;
+    const jobId = randomUUID();
+    const attemptId = randomUUID();
+    await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'recovery-reject')`;
+    await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'recovery-reject')`;
+    await sql`
+      INSERT INTO jobs (id, project_id, canvas_id, type, status, finished_at, agent_snapshot_json)
+      VALUES (${jobId}, ${projectId}, ${canvasId}, 'explore', 'failed', now(), ${sql.json({} as never)})`;
+    await sql`
+      INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, sandbox_id)
+      VALUES (${attemptId}, ${jobId}, 1, 'failed', 'terminal', ${`sandbox-${attemptId}`})`;
+    await sql`
+      INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, result, after_json)
+      VALUES ('system', 'scheduler', 'job.runtime_cleanup', 'job', ${jobId}, 'ok',
+              ${sql.json({ outcome: "confirmed", attempt_id: attemptId } as never)})`;
+
+    // 第一次：入队被拒。
+    const rejected = await reconcileAutoRecovery(sql, 10, async () => {
+      throw new Error("GATEWAY_REQUEST_BUDGET_HISTORY_MISSING");
+    });
+    assert.deepEqual(rejected.resumed, [], "入队被拒不得出现在 resumed 里");
+    const blocked = rejected.skipped.find((item) => item.jobId === jobId);
+    assert.ok(blocked, "入队被拒必须出现在 skipped 里");
+    assert.match(blocked.reason, /入队被拒/u);
+    assert.match(blocked.reason, /GATEWAY_REQUEST_BUDGET_HISTORY_MISSING/u);
+
+    const [{ count: releasedCount }] = await sql`
+      SELECT count(*)::int AS count FROM audit_logs
+      WHERE resource_type = 'job' AND resource_id = ${jobId} AND action = ${RECOVERY_RELEASED_ACTION}`;
+    assert.equal(Number(releasedCount), 1, "入队被拒必须写一条释放审计");
+
+    // 第二次：同一次性库内换个可用端口，必须还能真正接续一次。
+    const resumedAgain: string[] = [];
+    const recordResume = async (id: string): Promise<unknown> => { resumedAgain.push(id); return undefined; };
+    const second = await reconcileAutoRecovery(sql, 10, recordResume);
+    assert.deepEqual(resumedAgain, [jobId], "释放后的许可必须允许下一次真正接续");
+    assert.deepEqual(second.resumed, [jobId]);
+
+    // 第三次：许可已真正用掉，不得再接续。
+    const third = await reconcileAutoRecovery(sql, 10, recordResume);
+    assert.deepEqual(third.resumed, []);
+    assert.equal(resumedAgain.length, 1, "许可只能真正用掉一次");
+
+    const [{ count: licenceCount }] = await sql`
+      SELECT count(*)::int AS count FROM audit_logs
+      WHERE resource_type = 'job' AND resource_id = ${jobId} AND action = ${RECOVERY_RESUMED_ACTION}`;
+    assert.equal(Number(licenceCount), 2, "一次占位 + 一次真正使用，共两条许可审计");
+  });
+});

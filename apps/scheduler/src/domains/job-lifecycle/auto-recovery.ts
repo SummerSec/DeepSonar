@@ -17,6 +17,8 @@ import { requeueJob } from "../job-control/rerun.js";
 import { decideReplay, replayRuleFor, type ReplayVerdict } from "./replay-licence.js";
 
 export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
+/** 许可占位后入队被拒时写下的释放审计；只有它之后没有释放，许可才算已用。 */
+export const RECOVERY_RELEASED_ACTION = "job.recovery_claim_released";
 
 export interface RecoveryFacts {
   type: string;
@@ -69,6 +71,11 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
              SELECT 1 FROM audit_logs a
              WHERE a.resource_type = 'job' AND a.resource_id = j.id::text
                AND a.action = ${RECOVERY_RESUMED_ACTION} AND a.result = 'ok'
+               -- 入队被拒会写释放审计；有更新的释放就不算用过许可，允许后续重试。
+               AND NOT EXISTS (
+                 SELECT 1 FROM audit_logs r
+                 WHERE r.resource_type = 'job' AND r.resource_id = j.id::text
+                   AND r.action = ${RECOVERY_RELEASED_ACTION} AND r.id > a.id)
            ) AS resumed
     FROM jobs j LEFT JOIN latest ON true
     WHERE j.id = ${jobId}`;
@@ -136,7 +143,18 @@ export async function autoRecoverJob(
     await requeue(jobId);
     return { resumed: true, reason: decision.verdict.reason };
   } catch (error) {
-    return { resumed: false, reason: error instanceof Error ? error.message : "重新入队失败" };
+    const detail = error instanceof Error ? error.message : "重新入队失败";
+    // 入队被拒绝不能报成恢复成功；同时释放这次占位，否则该 Job 会被永久判成
+    // 「已接续过一次」而再也无法恢复，也遮住真实拒绝原因。
+    await db.begin(async (raw) => {
+      // SAFETY: 事务句柄与连接句柄暴露同一套 tagged-template 接口，这里只写一条释放审计。
+      const tx = raw as unknown as typeof sql;
+      await tx`
+        INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, result, after_json)
+        VALUES ('system', 'scheduler', ${RECOVERY_RELEASED_ACTION}, 'job', ${jobId}, 'ok',
+                ${tx.json({ job_id: jobId, reason: detail })})`;
+    }).catch(() => undefined);
+    return { resumed: false, reason: `入队被拒：${detail}` };
   }
 }
 
