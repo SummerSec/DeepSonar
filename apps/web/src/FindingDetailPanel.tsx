@@ -28,6 +28,7 @@ import { FindingDispositionEditor } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_LABELS } from "./finding-verification";
 import { useFlashMessage } from "./use-flash-message";
 import { FindingCandidates } from "./FindingCandidates";
+import { FindingIdCopy } from "./FindingIdCopy";
 import { FindingLexicalSearch } from "./FindingLexicalSearch";
 import { SearchableSelect } from "./SearchableSelect";
 import { DISPOSITION_OPTIONS, SeverityBadge, StatusBadge, formatTime } from "./ui";
@@ -214,8 +215,6 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
     };
   }, [findingReport?.id, findingReport?.status]);
 
-
-
   const f = detail?.finding;
   const comments: FindingComment[] = detail?.comments ?? [];
   const links: FindingLink[] = detail?.links ?? [];
@@ -387,7 +386,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-500">
                 <span className="text-zinc-600">Finding</span>
-                <span className="text-zinc-400">#{shortId(findingId)}</span>
+                <FindingIdCopy findingId={findingId} onResult={flash} />
                 {f && (
                   <>
                     <span className="text-zinc-700">·</span>
@@ -418,7 +417,9 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
               <X size={16} />
             </button>
           </div>
-          {msg && <div className="mt-3 break-words font-mono text-[12px] text-acc-400">{msg}</div>}
+          <div role="status">
+            {msg && <div className="mt-3 break-words font-mono text-[12px] text-acc-400">{msg}</div>}
+          </div>
           {error && (
             <div className="mt-3 break-words rounded-xl bg-red-950/30 px-4 py-2.5 text-sm text-red-300 ring-1 ring-red-400/20">
               {error}

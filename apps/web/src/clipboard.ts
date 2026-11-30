@@ -16,8 +16,8 @@ export async function writeClipboard(text: string): Promise<void> {
   textarea.style.left = "-9999px";
   textarea.style.opacity = "0";
   document.body.appendChild(textarea);
-  textarea.select();
   try {
+    textarea.select();
     if (!document.execCommand("copy")) throw new Error("CLIPBOARD_DENIED");
   } finally {
     textarea.remove();

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { JSDOM } from "jsdom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { FindingIdCopy } from "./FindingIdCopy";
 import { api, type FindingSummary } from "./api";
 import { clearFindingQuery, findingQueryFilters, taskFindingQueryFilters, updateFindingQuery } from "./finding-query-state";
 import { FINDING_VERIFY_OPTIONS } from "./finding-verification";
@@ -169,4 +173,63 @@ test("research badges stay independent from verify and severity", () => {
   assert.match(page, /researchDedupeLabel/);
   assert.match(panel, /研究排序不改写技术验证、严重度或报告门禁/);
   assert.match(panel, /aria-label="语义去重与研究优先级"/);
+});
+
+test("short finding ID copies the UUID and reports the clipboard result", async () => {
+  const findingId = "151fc2c7-5823-44d0-bb8b-3e2d059aa4ac";
+  const dom = new JSDOM("<main></main>");
+  const { document, navigator } = dom.window;
+  const globals = { window: dom.window, document, navigator, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  const root = createRoot(document.querySelector("main")!);
+  const messages: string[] = [];
+  try {
+    await act(async () => root.render(createElement(FindingIdCopy, {
+      findingId, onResult: message => messages.push(message),
+    })));
+    const button = document.querySelector("button")!;
+    assert.equal(button.textContent, "#151fc2c7");
+    const icon = () => button.querySelector("svg")!.outerHTML;
+    const copyIcon = icon();
+    const click = () => act(async () => button.click());
+    const writes: string[] = [];
+    const clipboard = { writeText: async (text: string) => { writes.push(text); } };
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+    await click();
+    assert.deepEqual(writes, [findingId]);
+    assert.deepEqual(messages.splice(0), ["已复制 Finding ID"]);
+    assert.notEqual(icon(), copyIcon);
+
+    clipboard.writeText = async () => { throw new Error("native denied"); };
+    await click();
+    assert.deepEqual(messages.splice(0), ["复制失败：native denied"]);
+    assert.equal(icon(), copyIcon);
+
+    Reflect.deleteProperty(navigator, "clipboard");
+    for (const outcome of ["success", "false", "throw"]) {
+      document.execCommand = command => {
+        assert.equal(command, "copy");
+        assert.equal(document.querySelector("textarea")?.value, findingId);
+        if (outcome === "throw") throw new Error("copy failed");
+        return outcome === "success";
+      };
+      await click();
+      const expected = outcome === "success" ? "已复制 Finding ID"
+        : outcome === "false" ? "复制失败：CLIPBOARD_DENIED" : "复制失败：copy failed";
+      assert.deepEqual(messages.splice(0), [expected]);
+      assert.equal(icon() === copyIcon, outcome !== "success");
+      assert.equal(document.querySelector("textarea"), null);
+    }
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const key of Object.keys(globals)) {
+      const descriptor = Reflect.get(previous, key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });
