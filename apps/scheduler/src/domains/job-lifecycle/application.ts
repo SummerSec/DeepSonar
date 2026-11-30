@@ -275,18 +275,11 @@ export function createSqlJobLifecycleApplication(
             AND claimed_at IS NOT NULL
             -- 资产拷贝发生在 provision 内：只认专用进度标记（普通心跳不得重起预算），
             -- 且标记必须能解析成真实时刻（#1315）。
-            AND GREATEST(claimed_at, COALESCE(
+            AND (GREATEST(claimed_at, COALESCE(
               CASE WHEN payload_json #>> '{provision_progress_at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
                     AND pg_input_is_valid(payload_json #>> '{provision_progress_at}', 'timestamptz')
                    AND (payload_json #>> '{provision_progress_at}')::timestamptz <= now()
                    AND (payload_json #>> '{provision_progress_at}')::timestamptz >= claimed_at
-                   -- 进度只能延缓有限次数：总时长超过两倍预算即视为卡死，不能无限续期（#1315 评审 r3）。
-                   AND (payload_json #>> '{provision_progress_at}')::timestamptz < claimed_at + 2 * (
-                     COALESCE(
-                       NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
-                       ${fallback}::int
-                     ) * interval '1 second'
-                   )
                    THEN (payload_json #>> '{provision_progress_at}')::timestamptz END,
               claimed_at)) + (
               COALESCE(
@@ -294,6 +287,13 @@ export function createSqlJobLifecycleApplication(
                 ${fallback}::int
               ) * interval '1 second'
             ) < now()
+              -- 进度最多把实际回收截止推到 claimed_at + 2×预算，卡住的准备操作不能靠刷标记无限续期（#1315 评审 r4）。
+              OR claimed_at + 2 * (
+                COALESCE(
+                  NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                  ${fallback}::int
+                ) * interval '1 second'
+              ) < now())
           RETURNING id, sandbox_id`;
         for (const row of result) {
           await archiveTerminalSnapshot(tx, String(row.id));
