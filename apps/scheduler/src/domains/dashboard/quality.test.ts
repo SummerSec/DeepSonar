@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   attributeFindingCosts,
@@ -208,4 +209,14 @@ test("snapshot strategy reads frozen model and image without inventing capabilit
     runtime_image_key: "deepsonar-kali-minimal",
     runtime_image_digest: "sha256:abc",
   });
+});
+
+test("#1260 质量页 Jobs 查询只投影策略键，不再搬整份快照与 payload", () => {
+  const source = readFileSync(new URL("./quality.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /created_at, error, agent_snapshot_json, payload_json\s*\n\s*FROM jobs/u,
+    "质量页不得再整列读取 agent_snapshot_json / payload_json");
+  assert.match(source, /'runtime_image', agent_snapshot_json->'runtime_image'/u,
+    "快照投影必须保留 snapshotStrategy 需要的键");
+  assert.match(source, /'scheduling_purpose', payload_json->'scheduling_purpose'/u,
+    "payload 投影必须保留重放需要的键");
 });

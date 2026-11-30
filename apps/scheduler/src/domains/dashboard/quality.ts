@@ -115,7 +115,9 @@ export interface QualityJobRow {
   finished_at: string | null;
   created_at: string;
   error: string | null;
+  /** 只含 snapshotStrategy 需要的键，不是完整冻结快照（#1260）。 */
   agent_snapshot_json: unknown;
+  /** 只含重放需要的 trigger / scheduling_purpose，不是完整 payload（#1260）。 */
   payload_json: unknown;
 }
 
@@ -465,7 +467,20 @@ export async function loadQualityContext(
         AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId}::text)`,
     sql<Record<string, unknown>[]>`
       SELECT id, project_id, canvas_id, parent_job_id, type, status, finding_id, started_at, finished_at,
-             created_at, error, agent_snapshot_json, payload_json
+             created_at, error,
+             -- #1260：质量页只需要模型/镜像等策略字段，不再把整份冻结快照与 payload 搬到应用层。
+             jsonb_strip_nulls(jsonb_build_object(
+               'model', agent_snapshot_json->'model',
+               'provider', agent_snapshot_json->'provider',
+               'agent_cli', agent_snapshot_json->'agent_cli',
+               'runtime_image', agent_snapshot_json->'runtime_image',
+               'credential', jsonb_build_object('provider', agent_snapshot_json->'credential'->'provider')
+             )) AS agent_snapshot_json,
+             -- 同样只保留重放需要的两个键（replay 只读 trigger / scheduling_purpose）。
+             jsonb_strip_nulls(jsonb_build_object(
+               'trigger', payload_json->'trigger',
+               'scheduling_purpose', payload_json->'scheduling_purpose'
+             )) AS payload_json
       FROM jobs
       WHERE (${projectId}::uuid IS NULL OR project_id = ${projectId}::uuid)
         AND (${canvasId}::text IS NULL OR canvas_id = ${canvasId}::text)`,
