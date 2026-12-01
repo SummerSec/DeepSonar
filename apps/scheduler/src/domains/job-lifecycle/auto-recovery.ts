@@ -6,6 +6,7 @@ import type { sql } from "../../db.js";
 import { SAFE_REPLAY_EFFECT_KINDS } from "../job-attempt/model.js";
 import { decideReplay, jobReplayPolicyDenial, type ReplayVerdict } from "./replay-licence.js";
 import { readPtyContinuationConsent } from "./pty-continuation-consent.js";
+import { readPtyCheckpoint } from "./pty-checkpoint.js";
 
 export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
 export const RECOVERY_CLAIMED_ACTION = "job.recovery_claimed";
@@ -24,6 +25,8 @@ export interface RecoveryFacts {
   jobReplayPolicyDenial: string;
   /** Independent consent is not an executable grant until checkpoint admission exists. */
   continuationConsent: boolean;
+  /** Byte-verified checkpoint for the exact failed predecessor, not an execution grant. */
+  checkpointVerified: boolean;
 }
 
 interface FactRow {
@@ -38,6 +41,8 @@ interface FactRow {
   unknown_effect: boolean;
   resumed: boolean;
   agent_snapshot_json: unknown;
+  sandbox_id: string | null;
+  session_id: string | null;
 }
 
 export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<RecoveryFacts | null> {
@@ -99,6 +104,7 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
         AND observation->>'exit_code' IS NULL
     )
     SELECT j.type, j.agent_snapshot_json, latest.id::text AS attempt_id, latest.attempt_no,
+      latest.sandbox_id, latest.session_id,
       COALESCE(latest.status = 'failed' AND latest.phase = 'terminal'
         AND (COALESCE(latest.error, '') ~ '^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)'
           OR COALESCE(latest.outcome_json->>'reason', '') ~ '^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)')
@@ -132,6 +138,8 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
     FROM jobs j LEFT JOIN latest ON true WHERE j.id = ${jobId}`;
   if (!row) return null;
   const consent = await readPtyContinuationConsent(db, jobId);
+  const checkpoint = consent && row.current_pty && row.cleanup_confirmed && row.attempt_id && row.sandbox_id && row.session_id
+    ? await readPtyCheckpoint(db, {jobId,attemptId:row.attempt_id,sandboxId:row.sandbox_id,sessionId:row.session_id}) : null;
   return {
     type: String(row.type),
     attemptId: row.attempt_id,
@@ -142,8 +150,9 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
     oldExecutionExited: row.cleanup_confirmed === true,
     alreadyResumed: row.resumed === true || Number(row.attempt_no ?? 1) > 1,
     unknownExternalEffect: row.unknown_effect === true,
-    jobReplayPolicyDenial: consent ? "已记录独立续做许可，但尚无可信自动 checkpoint" : jobReplayPolicyDenial(row.agent_snapshot_json, String(row.type)),
+    jobReplayPolicyDenial: checkpoint ? "断点已校验，但尚未接入受治理的续做消费协议" : consent ? "已记录独立续做许可，但无可校验自动 checkpoint" : jobReplayPolicyDenial(row.agent_snapshot_json, String(row.type)),
     continuationConsent: consent !== null,
+    checkpointVerified: checkpoint !== null,
   };
 }
 

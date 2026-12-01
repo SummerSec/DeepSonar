@@ -110,6 +110,8 @@ export interface RealAgentSpec {
   onEvent?: (event: Record<string, unknown>) => void;
   /** Trusted host observations. CLI output never invokes this callback. */
   onProcessDiagnostic?: (observation: import("./runtime-process-diagnostic.js").RuntimeProcessObservation) => Promise<void>;
+  /** Host-only checkpoint capture before runtime-home removal. Never retry the old process. */
+  onPtyCheckpoint?: (input: { sessionId:string; readSession:()=>Promise<SessionBundle> }) => Promise<void>;
   /** 上下文压缩摘要；不得携带原始 prompt 或 provider 原文。可返回更新后的身份。 */
   onContextEvent?: (event: Record<string, unknown>) => void | ContextIdentity | Promise<void | ContextIdentity>;
   /** 恢复前由调度器冻结的上下文身份。 */
@@ -1927,6 +1929,25 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       if (text !== null) files[path] = redactRuntimeText(text, secretValues);
     } catch {
       // 文件不存在 = agent 没写，容忍
+    }
+  }
+  // The message source has been disposed. A checkpoint callback may quiesce
+  // this failed execution and read the native archive before runtime-home removal.
+  // The Scheduler independently verifies the persisted host observation and owner.
+  const termination = exec.getTerminationDiagnostic?.();
+  if (spec.onPtyCheckpoint && sessionId && !semanticError && !fatalOutputError
+    && runnerErrorSource === "process" && /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)/u.test(runError ?? "")
+    && termination?.source === "opensandbox_pty" && termination.phase === "stream"
+    && ["transport_error","transport_closed"].includes(termination.termination)
+    && !termination.host_kill_requested && !termination.close_requested && !termination.exit_frame?.valid) {
+    try {
+      await spec.onPtyCheckpoint({ sessionId, readSession: () => CLI_SESSION_ADAPTERS[spec.provider].exportSession({
+        run: command => host.run(command, { timeoutMs: 20_000, env: cliEnv }),
+        readText: filePath => readSandboxFileText(host, filePath),
+      }, sessionId, sessionFile || undefined) });
+    } catch {
+      // A capture error must not replace the original transport failure.
+      spec.onEvent?.({ type: "runtime.diagnostic", code: "PTY_CHECKPOINT_CAPTURE_FAILED" });
     }
   }
   // 在沙箱销毁前按 CLI 专属规则归档原始 Session。捕获失败不覆盖 Agent 的主运行结果。

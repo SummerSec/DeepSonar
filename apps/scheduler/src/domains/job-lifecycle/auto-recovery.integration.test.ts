@@ -292,3 +292,86 @@ test("#1181 无授权任务创建后仍是 never", { skip: databaseUrl ? false :
     }
   });
 });
+
+test("#1181 host checkpoint captures guarded workspace/session and validates original bytes after cleanup", {
+  skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
+}, async () => {
+  process.env.AGENT_MODE="fake";
+  const { withKnowledgeDatabase,seedKnowledgeJob }=await import("../project-knowledge/test-support.js");
+  const { persistPreparedJob }=await import("../../job-creation.js");
+  const { createAttempt,beginEffect,updateAttemptSession,updateAttemptResource }=await import("../job-attempt/application.js");
+  const { recordRuntimeProcessEvidence }=await import("../../runtime-process-evidence.js");
+  const { sealPtyCheckpoint,readPtyCheckpoint,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
+  const { checkpointHash }=await import("../job-control/human-checkpoint-files.js");
+  const { checkpointGuardFixture }=await import("../job-control/human-checkpoint-fixture.js");
+  const { destroyObservedRuntime }=await import("../../runtime-process-cleanup.js");
+  const { config }=await import("../../config.js");
+  const { mkdtemp,rm,writeFile }=await import("node:fs/promises");
+  const { tmpdir }=await import("node:os");
+  const { join }=await import("node:path");
+  const root=await mkdtemp(join(tmpdir(),"pty-checkpoint-"));
+  const old=config.storage.blobDir;
+  Reflect.set(config.storage,"blobDir",root);
+  try {
+    await withKnowledgeDatabase(async db=>{
+      const tx=db as unknown as typeof import("../../db.js").sql;
+      const seed=await seedKnowledgeJob(db),actorId=randomUUID();
+      await db`INSERT INTO users(id,username,password_hash,password_salt,role,status)
+        VALUES(${actorId},'pty-checkpoint-fixture','fixture-hash','fixture-salt','admin','active')`;
+      const snapshot={runtime_image:{image_key:"deepsonar-base"},shared_assets:[],platform_tools:["mark_job_done"],
+        network_policy:{allow_egress:false},agent_cli:"pi",agent_runtime:{adapter_version:"1.6.0"}} as unknown as import("../role-runtime-snapshot/index.js").AgentRuntimeSnapshot;
+      const { created }=await db.begin(raw=>persistPreparedJob(raw as unknown as typeof db,
+        {projectId:seed.projectId,canvasId:seed.canvasId,type:"explore",ptyContinuationConsentActorId:actorId},
+        {snapshot,payload:{network_policy:{allow_egress:false}},priority:0}));
+      const jobId=String(created.id),sandboxId="checkpoint-sandbox-"+randomUUID(),sessionId=randomUUID();
+      const attempt=await createAttempt(tx,jobId);
+      const attemptId=String(attempt.id);
+      await updateAttemptResource(tx,attemptId,{sandboxId});
+      await updateAttemptSession(tx,attemptId,{sessionId});
+      await db`UPDATE jobs SET status='running',sandbox_id=${sandboxId},execution_deadline_at=now()+interval '20 minutes' WHERE id=${jobId}`;
+      await beginEffect(tx,attemptId,{kind:"agent_run",effectId:"agent_run:1",resourceIdentity:{sandbox_id:sandboxId}});
+      await recordRuntimeProcessEvidence(tx,{jobId,attemptId,sandboxId},{
+        process_sequence:1,process_id:"checkpoint-pty",diagnostic:{source:"opensandbox_pty",phase:"stream",
+          termination:"transport_error",host_kill_requested:false,close_requested:false},
+      } as Parameters<typeof recordRuntimeProcessEvidence>[2]);
+      const bytes=Buffer.from("local notes only");
+      const native=[
+        {type:"session",version:3,id:sessionId,cwd:"/workspace",timestamp:"2026-01-01T00:00:00Z"},
+        {type:"message",id:"a",parentId:null,message:{role:"user",content:"Summarize the local note."}},
+        {type:"message",id:"b",parentId:"a",message:{role:"assistant",content:[{type:"text",text:"The note is present."}],stopReason:"stop"}},
+      ].map(row=>JSON.stringify(row)).join("\n")+"\n";
+      let reads=0;
+      const host={
+        runAsync:async()=>checkpointGuardFixture(),
+        run:async()=>({exitCode:0,stdout:JSON.stringify([{path:"notes.txt",bytes:bytes.length,sha256:checkpointHash(bytes),mode:0o600}]),stderr:""}),
+        readWorkspaceFile:async()=>Buffer.from(bytes),
+      } as unknown as import("@deepsonar/runtime-sandbox").RuntimeHost;
+      const input={jobId,attemptId,sandboxId,sessionId,host,processBaseline:["1:1"],excludedPaths:[],secrets:[],
+        readSession:async()=>{reads++;return {cli:"pi" as const,sessionId,artifacts:[{name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:native}]};}};
+      assert.equal(await sealPtyCheckpoint(tx,{...input,attemptId:randomUUID()}),false);
+      assert.equal(await sealPtyCheckpoint(tx,{...input,secrets:["local notes"]}),false);
+      assert.equal(await sealPtyCheckpoint(tx,input),true);
+      assert.ok(reads>=2);
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"one seal per original Job");
+      assert.equal(await readPtyCheckpoint(tx,input),null,"capture is not old-owner cleanup");
+      await db`UPDATE jobs SET status='failed',error=${PTY} WHERE id=${jobId}`;
+      await db`UPDATE job_attempts SET status='failed',phase='terminal',error=${PTY} WHERE id=${attemptId}`;
+      await db`UPDATE job_attempt_effects SET status='unknown',settlement_json=${db.json({job_status:"failed"})} WHERE attempt_id=${attemptId}`;
+      assert.equal(await destroyObservedRuntime(tx,{destroy:async()=>{}},{jobId,attemptId,sandboxId}),true);
+      const manifest=await readPtyCheckpoint(tx,input);
+      assert.ok(manifest);
+      assert.equal(manifest.session_id,sessionId);
+      assert.equal(manifest.files[0]?.path,"notes.txt");
+      const { readRecoveryFacts }=await import("./auto-recovery.js");
+      assert.equal((await readRecoveryFacts(tx,jobId))?.checkpointVerified,true);
+      const { requeuePtyRecovery }=await import("../job-control/rerun.js");
+      assert.equal((await requeuePtyRecovery(tx,jobId,attemptId)).kind,"not_resumable","no execution authorization from checkpoint alone");
+      const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
+      await writeFile(file,"tampered");
+      assert.equal(await readPtyCheckpoint(tx,input),null);
+      assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
+      assert.equal((await db`SELECT status FROM jobs WHERE id=${jobId}`)[0].status,"failed");
+      assert.equal((await db`SELECT replay_policy FROM job_attempts WHERE id=${attemptId}`)[0].replay_policy,"never");
+    });
+  } finally {Reflect.set(config.storage,"blobDir",old);await rm(root,{recursive:true,force:true});}
+});

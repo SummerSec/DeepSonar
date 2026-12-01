@@ -1,5 +1,6 @@
 import { registerRuntimeTerminalState } from "./domains/platform-api/registry.js";
 import { recordRuntimeProcessEvidence } from "./runtime-process-evidence.js";
+import { sealPtyCheckpoint } from "./domains/job-lifecycle/pty-checkpoint.js";
 import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWaitCheckpoint } from "./domains/job-control/human-checkpoint.js";
 import { taskContractPrompt } from "./task-contract-preflight.js";
 import { prepareCompletionPayload } from "./completion-payload.js";
@@ -1813,6 +1814,15 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       },
       onProcessDiagnostic: async (observation) => {
         await recordRuntimeProcessEvidence(sql, { jobId, attemptId: evidenceAttemptId, sandboxId: String(job.sandbox_id) }, observation);
+      },
+      onPtyCheckpoint: async ({ sessionId, readSession }) => {
+        if (semanticState.human || semanticState.done || semanticState.hub || completionReservation || planReservation) return;
+        await sealPtyCheckpoint(sql, {
+          jobId, attemptId: evidenceAttemptId, sandboxId: String(job.sandbox_id), sessionId,
+          host, readSession, processBaseline: checkpointContext?.processBaseline,
+          excludedPaths: Object.keys(workspaceFiles),
+          secrets: checkpointManagedSecrets(env, workspaceFiles, [platformToken,gatewayToken,observationalMemoryGatewayToken],provider),
+        });
       },
       onContextEvent: async (event) => {
         runtimeContext = applyRuntimeContextEvent(runtimeContext, event);
