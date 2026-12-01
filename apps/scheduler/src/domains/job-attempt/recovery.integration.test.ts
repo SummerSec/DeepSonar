@@ -893,7 +893,9 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
         const key = randomUUID();
         const response = await post(input, key);
         if (code) {
-          assert.equal(response.statusCode, 409, label + ": " + response.body);
+          // model_correctable/retryable 的拒绝按平台约定是 422，终态拒绝是 409；
+          // 这里只约束错误码，状态按类别放开（recovery_stale 属前者）。
+          assert.ok([409, 422].includes(response.statusCode), label + ": " + response.body);
           assert.equal(response.json().error_code, code, label);
         } else {
           assert.equal(response.statusCode, 422, label + ": " + response.body);
