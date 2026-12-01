@@ -59,12 +59,36 @@ test("#1320 目标环境输入受控并回调到调用方", async context => {
   }
 });
 
-test("#1320 留空时提示「沿用已有环境」，填写后提示会冻结进快照", async () => {
+test("#1320 留空时提示「沿用已有环境」，填写后提示会冻结进快照", async context => {
+  const hooks = registerHooks({ load(url, options, nextLoad) {
+    if (url.endsWith(".css")) return { format: "module", source: "export {};", shortCircuit: true };
+    return nextLoad(url, options);
+  } });
+  context.after(() => hooks.deregister());
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1" });
+  const globals = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  const { createRoot } = await import("react-dom/client");
   const { TaskEnvironmentFields } = await import("./TaskEnvironmentFields.js");
-  // 该断言只看文案语义，不依赖真实创建链路；真实入口的请求断言在 dashboard-quick-start 用例里。
-  const empty = "留空即不声明：从现有发现创建时会沿用其已声明过的环境；没有可沿用的按「未证实」处理。";
-  const filled = "本次任务会把该软件版本冻结进快照，并按它检索与判定适用知识。";
-  assert.notEqual(empty, filled);
-  assert.match(empty, /沿用/u);
-  assert.match(filled, /冻结进快照/u);
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  const render = async (software: string, version: string) => {
+    await act(async () => {
+      root.render(createElement(TaskEnvironmentFields, { software, version,
+        onSoftware: () => {}, onVersion: () => {} }));
+    });
+    return dom.window.document.body.textContent ?? "";
+  };
+  try {
+    assert.match(await render("", ""), /沿用其已声明过的环境/u, "留空时必须说明会沿用已有环境");
+    assert.match(await render("openharmony", "16.0"), /冻结进快照/u, "填写后必须说明会冻结进快照");
+  } finally {
+    await act(async () => { root.unmount(); });
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+  }
 });
