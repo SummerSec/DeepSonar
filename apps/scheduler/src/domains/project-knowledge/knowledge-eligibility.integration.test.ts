@@ -38,10 +38,10 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
       VALUES(${hash},2,'application/json',${`test://${hash}`})`;
     await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
       VALUES(${itemId},${projectId},'memory','elig','资格统计')`;
-    const mkJob = async () => {
+    const mkJob = async (rootId?: string) => {
       const jobId = randomUUID(), attemptId = randomUUID();
-      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
-        VALUES(${jobId},${projectId},${canvasId},'explore','succeeded',${db.json({} as never)})`;
+      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,budget_owner_job_id)
+        VALUES(${jobId},${projectId},${canvasId},'explore','succeeded',${db.json({} as never)},${rootId ?? null})`;
       await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,sandbox_id)
         VALUES(${attemptId},${jobId},1,'succeeded','terminal',${`sandbox-${attemptId}`})`;
       return { jobId, attemptId };
@@ -59,16 +59,16 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
           ${outcome === null ? null : db.json({ outcome } as never)})`;
     };
 
-    // 同一任务的 5 次失败：只算一个独立任务，不得成为候选。
-    for (let i = 0; i < 5; i += 1) await usage(owner, "failure");
+    // 同一根任务下的 5 个 Job 各失败一次：只算一个独立根任务，不得成为候选。
+    for (let i = 0; i < 5; i += 1) await usage(await mkJob(owner.jobId), "failure");
     let res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     assert.equal(res.statusCode, 200, res.body);
     let row = res.json().items.find((entry: { id: string }) => entry.id === itemId);
     assert.ok(row, "列表必须返回该条目");
-    assert.equal(row.eligibility.negative_distinct_tasks, 1, "同一任务多次失败只算一次");
+    assert.equal(row.eligibility.negative_distinct_tasks, 1, "同一根的多个 Job 只算一次");
     assert.equal(row.eligibility.retirement_candidate, false, "单任务失败不足以成为候选");
 
-    // 再补 4 个独立任务失败：满 5 个才候选。
+    // 再补 4 个不同根的失败：满 5 个根才候选。
     for (let i = 0; i < 4; i += 1) await usage(await mkJob(), "failure");
     res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     row = res.json().items.find((entry: { id: string }) => entry.id === itemId);

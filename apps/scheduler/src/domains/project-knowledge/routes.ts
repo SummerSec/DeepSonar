@@ -221,9 +221,12 @@ async function readVersionEligibility(db: Db, projectId: string, versionIds: str
   if (!versionIds.length) return out;
   const rows = await db<Array<{ version_id: string; negative_tasks: number; last_success: Date | null }>>`
     SELECT u.version_id,
-           count(DISTINCT u.job_id) FILTER (WHERE u.feedback_json->>'outcome'='failure')::int AS negative_tasks,
+           -- 评审：独立单位是「根任务」而不是任意 Job；子 Job 通过 budget_owner_job_id 归到同一根。
+           count(DISTINCT COALESCE(j.budget_owner_job_id, u.job_id)) FILTER (
+             WHERE u.feedback_json->>'outcome'='failure')::int AS negative_tasks,
            max(u.created_at) FILTER (WHERE u.feedback_json->>'outcome'='success') AS last_success
     FROM project_knowledge_usages u
+    JOIN jobs j ON j.id=u.job_id AND j.project_id=u.project_id
     WHERE u.project_id=${projectId} AND u.owner_project_id=${projectId}
       AND u.version_id = ANY(${versionIds}::uuid[])
     GROUP BY u.version_id`;
