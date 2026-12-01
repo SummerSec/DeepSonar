@@ -8,6 +8,7 @@ on:
     paths:
       - "agent-harness/base-cli-lifecycle.json"
       - "agent-harness/base-cli-install.mjs"
+      - "agent-harness/fetch-verified.sh"
       - "agent-harness/base-cli-install.test.mjs"
       - "deploy/Dockerfile.agent*"
       - "deploy/reverse-*.sh"
@@ -69,6 +70,7 @@ on:
     paths:
       - "agent-harness/base-cli-lifecycle.json"
       - "agent-harness/base-cli-install.mjs"
+      - "agent-harness/fetch-verified.sh"
       - "agent-harness/base-cli-install.test.mjs"
       - "deploy/Dockerfile.agent*"
       - "deploy/reverse-*.sh"
