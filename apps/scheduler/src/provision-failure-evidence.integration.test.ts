@@ -88,6 +88,12 @@ test("provision diagnostics commit before cleanup and read back only through the
       const expectedHandle = typeof recordedSandbox === "string" && recordedSandbox.length > 0 ? "recorded" : "unrecorded";
       assert.equal(first.sandbox_handle, expectedHandle, "sandbox_handle 必须与 Attempt 记录的 sandbox_id 一致");
       assert.equal("sandbox_outcome" in first, false, "不得用本地缺席推断「未创建」");
+      // #1309：没有记录句柄的 Attempt 也必须显式给出 unrecorded（字段缺失同样算违约）。
+      const handleless = await create();
+      await evidence.recordProvisionFailureEvidence(sql, { ...handleless, diagnostic });
+      const handlelessRow = (await detail(handleless.jobId)).provision_diagnostics[0];
+      assert.equal(Object.hasOwn(handlelessRow, "sandbox_handle"), true, "sandbox_handle 必须始终存在");
+      assert.equal(handlelessRow.sandbox_handle, "unrecorded", "未记录句柄时返回 unrecorded，而不是省略或 null");
     const [after] = await sql`SELECT * FROM job_attempts WHERE id=${f.attemptId}`;
     const oldState = { ...after.state_json }; delete oldState.provision_failure_audit_id;
     assert.deepEqual(oldState, before[0]!.state_json);
