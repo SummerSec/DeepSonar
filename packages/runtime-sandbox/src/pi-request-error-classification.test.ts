@@ -31,6 +31,7 @@ async function fixture(options: {
   allowanceBody?: string;
   /** 模拟服务端不回包：客户端只能等自己的 15s 期限中止。 */
   allowanceHang?: boolean;
+  allowanceHold?: boolean;
 } = {}) {
   const boundary = `
     // Isolate mutable boundary state between generated modules: ${fixtureId++}
@@ -39,9 +40,16 @@ async function fixture(options: {
     export function setTransportFailure(error) { transportFailure = error; }
     export function setSettlementFailure(error) { settlementFailure = error; }
     export const queries = [];
+    let allowanceRelease;
+    export function releaseAllowance() { allowanceRelease?.(); }
     export async function fetch(url, options) {
       queries.push({ url, options });
       if (transportFailure) throw transportFailure;
+      if (url.endsWith('/_allowance') && ${options.allowanceHold ? "true" : "false"}) {
+        return new Promise((_, reject) => {
+          allowanceRelease = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      }
       if (url.endsWith('/_allowance') && ${options.allowanceHang ? "true" : "false"}) {
         const signal = options?.signal;
         return new Promise((_, reject) => {
@@ -105,6 +113,7 @@ async function fixture(options: {
     registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
   start({}, { model, modelRegistry: { getAll: () => [] } });
   return { calls, queries: io.queries as Array<{ url: string; options: any }>,
+    releaseAllowance: io.releaseAllowance,
     async request(signal?: AbortSignal, overrides: Record<string, unknown> = {}, selected = model) {
       const events: any[] = [];
       for await (const event of stream(selected, { messages: [] }, { signal, ...overrides })) events.push(event);
@@ -475,18 +484,23 @@ test("#1262 同一信号连续请求后不残留中止监听", async () => {
   }
 });
 
-test("#1262 本地期限先触发、调用方随后取消时仍归因为本地期限", { timeout: 60_000 }, async () => {
-  const f = await fixture({ allowanceHang: true });
-  const controller = new AbortController();
-  const lateAbort = setTimeout(() => controller.abort(), 15_500);
-  try {
-    const events = await f.request(controller.signal);
+test("#1262 本地期限先到、调用方随后才取消、最后才放行：两者都发生且仍归因本地期限",
+  { timeout: 60_000 }, async () => {
+    // 夹具忽略 abort，只有显式 releaseAllowance 才让 fetch 失败——这样「本地期限」
+    // 与「调用方取消」都能真实发生，最后才返回异常，先后顺序才被真正验证。
+    const f = await fixture({ allowanceHold: true });
+    const controller = new AbortController();
+    const started = performance.now();
+    const pending = f.request(controller.signal);
+    await new Promise(resolve => setTimeout(resolve, 15_600));
+    assert.ok(performance.now() - started >= 15_000, "本地期限必须已经到期");
+    assert.equal(controller.signal.aborted, false, "此刻调用方尚未取消");
+    controller.abort();
+    assert.equal(controller.signal.aborted, true, "调用方取消必须真的发生");
+    f.releaseAllowance();
+    const events = await pending;
     const detail = diagnostic(events) as any;
     assert.equal(detail.stage, "allowance");
-    // 先后顺序：本地期限先到，调用方的取消在之后；结论不能被后者改写。
-    assert.equal(detail.source, "local_deadline", "先触发的本地期限优先，不被随后取消改判");
+    assert.equal(detail.source, "local_deadline", "两者都发生过，结论必须仍是本地期限");
     assert.equal("status" in detail, false, "本地期限中止不带 HTTP 状态");
-  } finally {
-    clearTimeout(lateAbort);
-  }
-});
+  });
