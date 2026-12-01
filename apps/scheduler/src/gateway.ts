@@ -51,7 +51,7 @@ import {
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
 import { readMainTokenAllowance, readWorkloadTokenAllowance } from "./domains/event-ingestion/model-token-allowance.js";
 import { admitGatewayRepair, RepairTokenBudgetError } from "./domains/event-ingestion/repair-token-budget.js";
-import { formatUpstreamError, stableUpstreamCode } from "./gateway-upstream-error.js";
+import { formatUpstreamError, safeCallerRequestId, stableUpstreamCode } from "./gateway-upstream-error.js";
 import { createRepairUsageScanner } from "./gateway-repair-usage.js";
 import {
   assertObservationalMemoryProvider,
@@ -1918,8 +1918,9 @@ export function registerGateway(app: FastifyInstance): void {
       if (status >= 400) {
         const code = stableUpstreamCode(status);
         if (code) {
+          // 调用方头是外部可控文本：只保留 UUID 形状，其余不落日志/审计（#1346 人工复核）。
           const detail = { status, code, body_bytes: errorBodyBytes, body_state: errorBodyState,
-            caller_request_id: clientRequestId ?? null };
+            caller_request_id: safeCallerRequestId(clientRequestId) };
           console.error(formatUpstreamError(detail));
           inc("deepsonar_gateway_upstream_error_total", { provider: safeProvider, status: String(status) });
           // 审计只落平台稳定码 + 状态 + 字节数 + 请求 id，不落上游正文。

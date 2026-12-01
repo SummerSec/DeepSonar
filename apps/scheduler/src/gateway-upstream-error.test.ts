@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatUpstreamError, stableUpstreamCode } from "./gateway-upstream-error.js";
+import { formatUpstreamError, safeCallerRequestId, stableUpstreamCode } from "./gateway-upstream-error.js";
 
 const synthetic = "synthetic-marker-value";
 
@@ -30,4 +30,15 @@ test("#1346 日志区分字节语义，并标明是调用方 ID 而非网关签�
   const cut = formatUpstreamError({ status: 503, code: "gateway_upstream_unavailable", body_bytes: 640,
     body_state: "incomplete", caller_request_id: "abc" });
   assert.match(cut, /body_state=incomplete/u, "中断必须与完整观测区分");
+});
+
+test("#1346 调用方 ID 只保留 UUID 形状，任意文本一律丢弃", () => {
+  assert.equal(safeCallerRequestId("11111111-1111-4111-8111-111111111111"),
+    "11111111-1111-4111-8111-111111111111");
+  assert.equal(safeCallerRequestId("11111111-1111-4111-8111-11111111111A"),
+    "11111111-1111-4111-8111-11111111111a", "大小写归一");
+  for (const bad of ["", "x", "not-a-uuid", "Bearer sk-secret", "1111", null, undefined, 7,
+    "11111111-1111-4111-8111-111111111111 extra"]) {
+    assert.equal(safeCallerRequestId(bad), null, `非 UUID 形状必须丢弃：${String(bad)}`);
+  }
 });

@@ -16,6 +16,16 @@ export type UpstreamErrorDetail = {
   caller_request_id: string | null;
 };
 
+const CALLER_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+/**
+ * 调用方头部是外部可控内容：只有合法 UUID 形状才保留，其余一律 null。
+ * 这不是「可信归因」（ID 由调用方自报），只是避免任意文本/凭据落进日志与审计。
+ */
+export function safeCallerRequestId(value: unknown): string | null {
+  return typeof value === "string" && CALLER_ID_SHAPE.test(value) ? value.toLowerCase() : null;
+}
+
 /** 平台稳定码：4xx=客户端请求被上游拒绝，5xx=上游不可用；其它返回 null。 */
 export function stableUpstreamCode(status: number): string | null {
   if (!Number.isInteger(status)) return null;
