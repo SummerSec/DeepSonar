@@ -4,6 +4,7 @@ import { TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import { audit } from "../../audit.js";
 import { actorHasScope, type Actor } from "../../auth.js";
 import { readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
+import { knowledgeEligibility, type Eligibility } from "./eligibility.js";
 import { sql } from "../../db.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
@@ -147,8 +148,13 @@ async function itemDetail(db: Db, projectId: string, itemId: string, actor?: Act
         AND version_id = ANY(string_to_array(${visibleIds}, chr(1))::uuid[])
       ORDER BY created_at DESC LIMIT 100`
     : [];
-  return { ...item, versions: visibleVersions.slice(0, 50), versions_next_offset: versions.length > 50 ? 50 : null,
-    proposals, evaluations, usages };
+  // 详情与列表共用同一口径：活跃版本的只读资格统计（#1321）。
+  const activeId = item.active_version_id ? String(item.active_version_id) : null;
+  const eligibility = activeId
+    ? (await readVersionEligibility(db, projectId, [activeId])).get(activeId) ?? EMPTY_ELIGIBILITY
+    : EMPTY_ELIGIBILITY;
+  return { ...item, eligibility, versions: visibleVersions.slice(0, 50),
+    versions_next_offset: versions.length > 50 ? 50 : null, proposals, evaluations, usages };
 }
 
 /** 评价 JSON 是不可信历史内容，只读已知字段，缺失即 null。 */
@@ -197,20 +203,72 @@ async function readVersionFeedbackCounts(db: Db, projectId: string, versionId: s
 
 /** #1256：卡片要的一句话结论与三类评价计数；一次批量聚合，不随页大小增加往返。 */
 type FeedbackCounts = { total: number; success: number; failure: number; inapplicable: number; unrated: number };
+
+/** #1321：只读资格统计。默认阈值与 issue 一致，项目级覆盖与自动下架动作另行评审。 */
+export { KNOWLEDGE_RETIRE_IDLE_DAYS, KNOWLEDGE_RETIRE_NEGATIVE_TASKS } from "./eligibility.js";
+export type KnowledgeEligibility = Eligibility;
+const EMPTY_ELIGIBILITY: KnowledgeEligibility = {
+  negative_distinct_tasks: 0, last_success_feedback_at: null, idle_status: "unproven", idle_days: null,
+  idle_basis: "provisional",
+};
 const EMPTY_FEEDBACK: FeedbackCounts = { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 };
 const CARD_SUMMARY_READ_LIMIT = 50;
 
+/**
+ * #1321：按版本聚合只读资格统计——独立任务口径的负评数、最后一次显式正面评价时间。
+ * 只是投影，不写库、不触发下架；是否达到阈值由上层展示与人工决定。
+ */
+async function readVersionEligibility(db: Db, projectId: string,
+  versionIds: string[]): Promise<Map<string, KnowledgeEligibility>> {
+  const out = new Map<string, KnowledgeEligibility>();
+  if (!versionIds.length) return out;
+  // 评审 r2：闲置从「启用日与版本落地日的较晚者」起算；版本落地时间单独取，旧条目上的新版本不继承旧年龄。
+  const [usageRows, versionRows] = await Promise.all([
+    db<Array<{ version_id: string; negative_tasks: number; last_success: Date | null; feedback_total: number }>>`
+      SELECT u.version_id,
+             count(DISTINCT COALESCE(j.budget_owner_job_id, u.job_id)) FILTER (
+               -- 评审 r6/r7：只有「确认采用后评为无用」才计入淘汰负评——即 failure 且 next_action='retire'
+               -- 且有有效原因；一般失败/建议修订（revise/reevaluate）与旧的无理由失败都不计票。
+               WHERE u.feedback_json->>'outcome'='failure'
+                 AND u.feedback_json->>'next_action'='retire'
+                 AND COALESCE(btrim(u.feedback_json->>'reason'), '') <> '')::int AS negative_tasks,
+             max(u.created_at) FILTER (WHERE u.feedback_json->>'outcome'='success') AS last_success,
+             count(*) FILTER (WHERE u.feedback_json IS NOT NULL)::int AS feedback_total
+      FROM project_knowledge_usages u
+      JOIN jobs j ON j.id=u.job_id AND j.project_id=u.project_id
+      WHERE u.project_id=${projectId} AND u.owner_project_id=${projectId}
+        AND u.version_id = ANY(${versionIds}::uuid[])
+      GROUP BY u.version_id`,
+    db<Array<{ id: string; created_at: Date }>>`
+      SELECT id, created_at FROM project_knowledge_versions
+      WHERE project_id=${projectId} AND id = ANY(${versionIds}::uuid[])`,
+  ]);
+  const created = new Map(versionRows.map(row => [String(row.id), new Date(row.created_at)]));
+  const aggregated = new Map(usageRows.map(row => [String(row.version_id), row]));
+  for (const versionId of versionIds) {
+    const row = aggregated.get(versionId);
+    out.set(versionId, knowledgeEligibility({
+      negativeDistinctTasks: Number(row?.negative_tasks ?? 0),
+      versionCreatedAt: created.get(versionId) ?? null,
+      lastSuccessAt: row?.last_success ? new Date(row.last_success) : null,
+      hasFeedback: Number(row?.feedback_total ?? 0) > 0,
+    }));
+  }
+  return out;
+}
+
 async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promise<{
-  summaries: Map<string, string>; feedback: Map<string, FeedbackCounts>;
+  summaries: Map<string, string>; feedback: Map<string, FeedbackCounts>; eligibility: Map<string, KnowledgeEligibility>;
 }> {
   const feedback = new Map<string, FeedbackCounts>();
   const summaries = new Map<string, string>();
   // 计票与摘要都只认可见的当前版本：join 已按 publicKnowledgeVersion 过滤，隐藏版本不会带 hash。
   const visible = rows.filter((row): row is Row & { active_version_id: string; content_sha256: string } =>
     typeof row.active_version_id === "string" && typeof row.content_sha256 === "string");
-  if (!visible.length) return { summaries, feedback };
+  if (!visible.length) return { summaries, feedback, eligibility: new Map() };
   for (const row of visible) feedback.set(String(row.active_version_id), { ...EMPTY_FEEDBACK });
   const versionIds = visible.map((row) => String(row.active_version_id));
+  const eligibility = await readVersionEligibility(db, projectId, versionIds);
   // 一页条目一次分组查询：口径绑定 (project, version_id, owner_project_id)，同 hash 不同版本互不串票。
   const grouped = await db<Array<{ version_id: string; outcome: string | null; count: number }>>`
     SELECT u.version_id, u.feedback_json->>'outcome' AS outcome, count(*)::int AS count
@@ -237,7 +295,7 @@ async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promi
       if (typeof content === "string") summaries.set(hash, content.replace(/\s+/gu, " ").trim().slice(0, 240));
     } catch { /* 摘要缺失不影响列表本身 */ }
   }
-  return { summaries, feedback };
+  return { summaries, feedback, eligibility };
 }
 
 /** Routes are locally scoped too; auth.ts must additionally register their route scopes. */
@@ -282,11 +340,13 @@ export function registerProjectKnowledgeRoutes(
           AND (${pattern}::text IS NULL OR i.title ILIKE ${pattern} ESCAPE '\\' OR i.logical_key ILIKE ${pattern} ESCAPE '\\')
         ORDER BY i.updated_at DESC,i.id DESC LIMIT ${input.limit + 1} OFFSET ${input.offset}`;
       const page = rows.slice(0, input.limit);
-      const { summaries, feedback } = await knowledgeCardFacts(db, projectId, page);
+      const { summaries, feedback, eligibility } = await knowledgeCardFacts(db, projectId, page);
       const items = page.map((row) => ({
         ...row,
         summary: typeof row.content_sha256 === "string" ? summaries.get(row.content_sha256) ?? null : null,
         feedback: row.active_version_id ? feedback.get(String(row.active_version_id)) ?? EMPTY_FEEDBACK : EMPTY_FEEDBACK,
+        // #1321：只读资格统计，缺省为零值（不写库、不触发下架）。
+        eligibility: row.active_version_id ? eligibility.get(String(row.active_version_id)) ?? EMPTY_ELIGIBILITY : EMPTY_ELIGIBILITY,
       }));
       return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
     } catch (error) { return errorReply(reply, error); }

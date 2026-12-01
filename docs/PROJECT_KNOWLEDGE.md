@@ -205,6 +205,17 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 - 权限与可见性沿用既有规则：来源授权、受限版本剔除、分页前过滤都不因人类写入而放宽；Web 页面渲染是人类维护的后续切片。
 - 升级：schema 80 只把版本的 `creator_job_id/creator_attempt_id` 改为可空并新增作者与修订原因列，历史版本按默认 `created_by_type=job` 保留原 Job/Attempt 作者；非空库不会自动升级，必须按既有受控重建流程迁移。
 
+## 知识条目的只读资格统计（#1321 第一片，2026-12-01）
+
+知识列表按**版本**返回 `eligibility`，只是投影，不写库、不触发任何下架动作：
+
+- `negative_distinct_tasks`：**建议下架**的独立根任务数（反馈里的 `next_action='retire'` 只是建议，没有独立采用事件，因此它不是「已确认无用」）——条件是 `outcome='failure'` 且 `next_action='retire'` 且 `reason` 非空白，按 `count(DISTINCT COALESCE(jobs.budget_owner_job_id, usages.job_id))` 去重（同一根任务下的重试/续做只算一次）。一般失败、建议修订（`next_action='revise'`/`'reevaluate'`）与旧的无理由失败都**不计入**淘汰负评，只在反馈统计里可见；
+- `last_success_feedback_at`：最近一次显式 `success` 评价所关联**读记录**的时间（无则 `null`）。这是读记录时间，**不是采用时间**，不能当作「最后确认使用」；
+- `idle_days` / `idle_status` / `idle_basis`：闲置以 `max(规则启用日, 当前活动版本落地日)` 起算。规则启用日目前是本片常量 `KNOWLEDGE_RETIREMENT_EFFECTIVE_AT`，因此该期间 `idle_basis='provisional'`、`idle_status` 强制为 `unproven`；没有可靠的历史数据时**不做代理推断**（不用条目年龄或读记录时间顶替）；
+- 本片不产出「已确认资格/淘汰候选」结论：当前数据无法区分「只读过就建议下架」与「实际采用后确认无用」，采用证据可验证后再打开候选判定。阈值仍是内置常量（`KNOWLEDGE_RETIRE_NEGATIVE_TASKS` / `KNOWLEDGE_RETIRE_IDLE_DAYS`）。
+
+刻意没做：不自动改 `status`、不写审计、不做物理回收；`revoked`（安全撤回）与 `retired`（业务淘汰）的语义保持原样。
+
 ## 验证与运维
 
 2026-11-16 本轮只按 [ADR 0024](architecture/adr/0024-project-knowledge-batching-admission.md) 同步目标契约，代码由共享工作树并行整合；未取得最终 SHA Actions 结果，不宣称已通过或运行实例已修复。Actions 应覆盖：少量来源积累、4 来源合批、24 小时等待与批次间隔、32 候选在 19 inputs 上限内装箱并保留放不下者、跨项目隔离、blocked/cancelled/无产出的 completed 连续两次停发、重启与治理 hash 变化不恢复、显式成功整理恢复、CAS 期间准入变化、未知提交去重、未来 retry 不造成热循环，以及 activity 与既有知识页状态。本轮反馈修正还须在 Actions 验证 recorded 结果无 work_ref/无新 work、成功 Job 的 feedback-only 来源登记、精确 target/证据冻结、collector 积累/间隔/停发不可绕过、原 Job 无整理权限不扩权，以及显式请求入口保持原语义。原最小 Job 预算、独立评测和权限边界继续验收；本机不运行测试/build/typecheck，不部署、不重跑历史生产任务、不做真实模型收益试验。

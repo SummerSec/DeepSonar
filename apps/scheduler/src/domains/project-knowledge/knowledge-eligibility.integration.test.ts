@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+/**
+ * #1321 第一片：只读资格统计只按「独立任务」计负评，并且不触发任何下架动作。
+ * 同一任务的多次失败只能算一次；满 5 个独立任务才是候选。
+ */
+test("#1321 资格统计按独立任务计负评，且不写库", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+  process.env.AGENT_MODE = "fake";
+  const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
+  const { registerProjectKnowledgeRoutes } = await import("./routes.js");
+  const fastify = (await import("fastify")).default;
+
+  await withKnowledgeDatabase(async (raw) => {
+    // SAFETY: 一次性库句柄与连接句柄暴露同一套 tagged-template 接口。
+    const db = raw as unknown as typeof import("../../db.js").sql;
+    const app = fastify({ logger: false });
+    const projectId = randomUUID();
+    const actor = {
+      type: "user" as const, id: randomUUID(), name: "owner", projectId,
+      scopes: ["projects:read", "projects:write", "tasks:read"], role: "operator" as const,
+    };
+    await app.register(async (instance) => {
+      instance.addHook("onRequest", async (request) => { (request as { actor?: unknown }).actor = actor; });
+      registerProjectKnowledgeRoutes(instance as never, { db: db as never, recordAudit: async () => {} } as never);
+    });
+    await app.ready();
+
+    await db`INSERT INTO projects(id,name) VALUES(${projectId},'eligibility')`;
+    const canvasId = `elig-${randomUUID()}`;
+    await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvasId},${projectId},'eligibility')`;
+    const itemId = randomUUID(), versionId = randomUUID();
+    const hash = "a".repeat(64);
+    await db`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
+      VALUES(${hash},2,'application/json',${`test://${hash}`})`;
+    await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+      VALUES(${itemId},${projectId},'memory','elig','资格统计')`;
+    const mkJob = async (rootId?: string) => {
+      const jobId = randomUUID(), attemptId = randomUUID();
+      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,budget_owner_job_id)
+        VALUES(${jobId},${projectId},${canvasId},'explore','succeeded',${db.json({} as never)},${rootId ?? null})`;
+      await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,sandbox_id)
+        VALUES(${attemptId},${jobId},1,'succeeded','terminal',${`sandbox-${attemptId}`})`;
+      return { jobId, attemptId };
+    };
+    const owner = await mkJob();
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash)
+      VALUES(${versionId},${projectId},${itemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
+    await db`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active' WHERE id=${itemId}`;
+
+    // 形状与真实入口 feedbackValue() 一致：{outcome, next_action, reason, evidence_refs}。
+    // nextAction='retire' 才是「确认采用后评为无用」，revise/reevaluate 属一般失败。
+    const usage = async (job: { jobId: string; attemptId: string }, outcome: string | null,
+      reason: string | null = "实测在该项目不适用", nextAction: string | null = "retire") => {
+      const feedback = outcome === null ? null
+        : { outcome, ...(nextAction === null ? {} : { next_action: nextAction }), ...(reason === null ? {} : { reason }) };
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+        owner_project_id,version_id,feedback_json)
+        VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${versionId},
+          ${feedback === null ? null : db.json(feedback as never)})`;
+    };
+
+    // 评审 r7：failure + next_action='revise'（建议修订）不是「确认无用」，不得计入淘汰负评。
+    for (let i = 0; i < 5; i += 1) await usage(await mkJob(), "failure", "方法要讲清楚", "revise");
+    let generalRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    let generalRow = generalRes.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.equal(generalRow.eligibility.negative_distinct_tasks, 0, "建议修订的失败不得计入淘汰负评");
+    // 同一根任务下的 5 个 Job 各失败一次：只算一个独立根任务，不得成为候选。
+    for (let i = 0; i < 5; i += 1) await usage(await mkJob(owner.jobId), "failure");
+    let res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    assert.equal(res.statusCode, 200, res.body);
+    let row = res.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.ok(row, "列表必须返回该条目");
+    assert.equal(row.eligibility.negative_distinct_tasks, 1, "同一根的多个 Job 只算一次");
+
+    // 再补 4 个不同根的失败：满 5 个根才候选。
+    for (let i = 0; i < 4; i += 1) await usage(await mkJob(), "failure");
+    res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    row = res.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.equal(row.eligibility.negative_distinct_tasks, 5);
+
+    // 一次显式正面评价：记录最后确认使用时间，且不改变条目状态。
+    await usage(await mkJob(), "success", "实测可用", "reuse");
+    res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    row = res.json().items.find((entry: { id: string }) => entry.id === itemId);
+    // 字段已按 r4 改名：它是「显式成功评价的读记录时间」，不是采用时间。
+    assert.ok(typeof row.eligibility.last_success_feedback_at === "string", "成功评价必须记录时间");
+    const [item] = await db`SELECT status FROM project_knowledge_items WHERE id=${itemId}`;
+    assert.equal(String(item.status), "active", "只读统计不得改动条目状态");
+
+    // 评审 r2：闲置从「启用日与版本落地日的较晚者」起算，旧条目上的版本不继承条目年龄。
+    const oldItemId = randomUUID(), oldVersionId = randomUUID();
+    await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title,created_at)
+      VALUES(${oldItemId},${projectId},'memory','old-elig','老条目', now() - interval '400 days')`;
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash)
+      VALUES(${oldVersionId},${projectId},${oldItemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
+    await db`UPDATE project_knowledge_items SET active_version_id=${oldVersionId},status='active' WHERE id=${oldItemId}`;
+    const oldJob = await mkJob();
+    await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+      owner_project_id,version_id,feedback_json)
+      VALUES(${projectId},${oldJob.jobId},${oldJob.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${oldVersionId},
+        ${db.json({ outcome: "failure" } as never)})`;
+    res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
+    const oldRow = res.json().items.find((entry: { id: string }) => entry.id === oldItemId);
+    assert.equal(oldRow.eligibility.negative_distinct_tasks, 0, "无有效原因的失败不计入淘汰负评");
+    assert.equal(oldRow.eligibility.idle_days, 0, "刚发布的版本天数从落地日起算");
+    assert.equal(oldRow.eligibility.idle_status, "unproven", "启用日 provisional 时闲置不给确定结论");
+    assert.equal(oldRow.eligibility.idle_basis, "provisional");
+
+    // 评审 r6：五个独立根任务的失败，如果都没有有效原因，仍然是 0 票、非候选。
+    const bareItemId = randomUUID(), bareVersionId = randomUUID();
+    await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+      VALUES(${bareItemId},${projectId},'memory','bare-elig','无原因条目')`;
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash)
+      VALUES(${bareVersionId},${projectId},${bareItemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
+    await db`UPDATE project_knowledge_items SET active_version_id=${bareVersionId},status='active' WHERE id=${bareItemId}`;
+    for (let i = 0; i < 5; i += 1) {
+      const job = await mkJob();
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+        owner_project_id,version_id,feedback_json)
+        VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${bareVersionId},
+          ${db.json({ outcome: "failure" } as never)})`;
+    }
+    res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
+    const bareRow = res.json().items.find((entry: { id: string }) => entry.id === bareItemId);
+    assert.equal(bareRow.eligibility.negative_distinct_tasks, 0, "五个无理由失败仍为 0 票");
+
+    // 详情接口同一口径（活跃版本），避免列表与详情给出不同结论。
+    const detailRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${itemId}` });
+    assert.equal(detailRes.statusCode, 200, detailRes.body);
+    const detailEligibility = detailRes.json().eligibility;
+    // 同一 item 此时已有 5 条独立根任务的负评，详情必须与列表给出同一结论（不写死数字）。
+    const listRow = res.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.equal(detailEligibility.negative_distinct_tasks, listRow.eligibility.negative_distinct_tasks,
+      "详情与列表的独立任务负评数必须一致");
+    assert.equal(detailEligibility.idle_status, listRow.eligibility.idle_status, "闲置三态也必须一致");
+    await app.close();
+  });
+});
