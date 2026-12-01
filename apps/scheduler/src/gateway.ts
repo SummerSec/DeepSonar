@@ -51,6 +51,7 @@ import {
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
 import { readMainTokenAllowance, readWorkloadTokenAllowance } from "./domains/event-ingestion/model-token-allowance.js";
 import { admitGatewayRepair, RepairTokenBudgetError } from "./domains/event-ingestion/repair-token-budget.js";
+import { formatUpstreamError, summarizeUpstreamError, UPSTREAM_ERROR_BODY_LIMIT } from "./gateway-upstream-error.js";
 import { createRepairUsageScanner } from "./gateway-repair-usage.js";
 import {
   assertObservationalMemoryProvider,
@@ -1841,6 +1842,8 @@ export function registerGateway(app: FastifyInstance): void {
       const hasEntity = req.method !== "HEAD" && status !== 204 && status !== 304;
       const compressed = hasEntity && Boolean(upstream.headers["content-encoding"] && upstream.headers["content-encoding"] !== "identity");
       const observation: Buffer[] = []; let observationBytes = 0;
+      // #1346：上游 >=400 时有界采集未压缩错误体，供结构化摘录（不落正文）。
+      const errorBody: Buffer[] = []; let errorBodyBytes = 0;
       const completionTail: Buffer[] = [];
       let completionTailBytes = 0;
       let interrupted = false;
@@ -1872,6 +1875,11 @@ export function registerGateway(app: FastifyInstance): void {
             if (observationBytes <= MODEL_GATEWAY_BODY_LIMIT) observation.push(bytes);
           }
           if (!compressed) { scanner.push(bytes); noteResponseChunk(bytes); }
+          if (status >= 400 && !compressed && errorBodyBytes < UPSTREAM_ERROR_BODY_LIMIT) {
+            const room = UPSTREAM_ERROR_BODY_LIMIT - errorBodyBytes;
+            errorBody.push(bytes.subarray(0, room));
+            errorBodyBytes += Math.min(bytes.length, room);
+          }
           // Hold the chunk containing Responses completion until the original
           // stream ends and its usage is durable. Pi may close on that event.
           if (completionTail.length || (!compressed && scanner.hasCompletedResponse())) {
@@ -1907,6 +1915,13 @@ export function registerGateway(app: FastifyInstance): void {
         upstream.destroy();
       }
       responseGuard?.destroy();
+      if (status >= 400) {
+        const shape = summarizeUpstreamError(status, Buffer.concat(errorBody));
+        if (shape) {
+          console.error(formatUpstreamError(shape));
+          inc("deepsonar_gateway_upstream_error_total", { provider: safeProvider, status: String(shape.status) });
+        }
+      }
       const trusted = scanner.finish();
       let protocolFailure = false;
       if (workload === "observational_memory") {

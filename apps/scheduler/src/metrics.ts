@@ -139,6 +139,8 @@ const HELP: Record<string, string> = {
   deepsonar_gateway_upstream_exhausted_total: "Model gateway upstream retry exhaustion by reason",
   deepsonar_verify_policy_gap_total: "Finding verify settlements whose reason the Scheduler could not classify (#890)",
   deepsonar_gateway_allowance_refusal_total: "仅预算读取阶段的 /gateway/_allowance 拒绝分布（凭据失效、绑定不匹配等在预算读取之前返回，不计入），按拒绝码家族（job/repair/gateway/other）与结果（denied/error）区分；标签只含固定枚举（#1338）",
+  deepsonar_gateway_upstream_error_total:
+    "Upstream 4xx/5xx responses seen at the model gateway, labelled by provider and status. Body text never enters the metric.",
   deepsonar_gateway_settlement_total: "Settlement receipt queries to the model gateway by result (settled/not_started/pending/unknown/not_found/invalid)",
   deepsonar_gateway_db_conflict_retries_total: "Model gateway admission database conflicts during bounded retries, by workload and SQLSTATE",
   deepsonar_database_conflict_retries_total: "Database conflicts during bounded transaction retries, by operation and SQLSTATE",
