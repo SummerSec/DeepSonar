@@ -162,6 +162,31 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     });
     assert.ok("knowledge_retirement_enabled_at" in mergedRules, "受管规则合并不得擦掉启用日字段");
     await db`UPDATE global_settings SET rules_json = ${db.json(mergedRules as never)} WHERE id = 'global'`;
+    // 评审 r5：要让「误用读取时间」真的产出 elapsed，版本必须在 INSERT 时就带历史 created_at
+    // （UPDATE 会被不可变触发器拒绝，INSERT 不受限）。这里用独立条目 + 独立版本：
+    // 启用日 500 天前、版本 400 天前落地、读取在 400 天前、成功反馈写在昨天。
+    const legacyItemId = randomUUID(), legacyVersionId = randomUUID();
+    await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+      VALUES(${legacyItemId},${projectId},'memory',${`legacy-${randomUUID()}`},'旧版本知识')`;
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash,created_at)
+      VALUES(${legacyVersionId},${projectId},${legacyItemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash},
+             now() - interval '400 days')`;
+    await db`UPDATE project_knowledge_items SET active_version_id=${legacyVersionId},status='active' WHERE id=${legacyItemId}`;
+    const legacyReader = await mkJob();
+    await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+      owner_project_id,version_id,feedback_json,created_at)
+      VALUES(${projectId},${legacyReader.jobId},${legacyReader.attemptId},${`s-${randomUUID()}`},${hash},
+             ${projectId},${legacyVersionId},
+             ${db.json({ outcome: "success", next_action: "reuse", recorded_at: yesterday } as never)},
+             now() - interval '400 days')`;
+    const historicRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    const historicRow = historicRes.json().items.find((entry: { id: string }) => entry.id === legacyItemId);
+    assert.equal(historicRow.eligibility.idle_basis, "confirmed");
+    assert.equal(historicRow.eligibility.idle_status, "not_elapsed",
+      "昨天刚被显式成功使用的旧版本不得判为闲置；若误用 400 天前的读取时间，这里会是 elapsed");
+    assert.ok(String(historicRow.eligibility.last_success_feedback_at).startsWith(yesterday.slice(0, 10)));
+
     // 注意：project_knowledge_versions 有不可变触发器（只能改 revoked_at/revoked_reason），
     // 不能回填 created_at；因此判别落在「回显的成功时间取自哪一列」上：
     // 读取发生在 400 天前、成功反馈写在昨天 → 必须回显昨天。
