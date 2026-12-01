@@ -316,6 +316,9 @@ export async function runQuickStart(input: QuickStartInput, client: QuickStartAp
   const readiness = await client.readiness(project.id, quickStartNetworkQuery(input.networkOverride));
   if (!readiness.ready) return { kind: "readiness_failed", project, readiness };
 
-  const task = await client.createTask(project.id, quickStartTaskPayload({ title, goal, networkOverride: input.networkOverride, task_contract: input.task_contract, device: input.device }));
+  const task = await client.createTask(project.id, quickStartTaskPayload({
+    title, goal, networkOverride: input.networkOverride,
+    task_contract: input.task_contract, device: input.device, environment: input.environment,
+  }));
   return { kind: "success", project, task };
 }
