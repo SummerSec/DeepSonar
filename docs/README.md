@@ -1,4 +1,6 @@
 # DeepSonar 文档索引
+#1181 PTY 中断后的受治理恢复：本切片只做**记录**，不启用任何新执行权限——创建期按 Job 类型冻结 `job_replay_policy`（候选上限与有效 `never` 分离，历史快照不补声明、导入不采纳外部声明）、admin 用户显式创建期许可（绑定 job/project/canvas/类型/快照与 payload 摘要/超时/首个 Attempt，手动 rerun 时失效）、宿主封存受限断点（私有目录 `0700/0600`、`wx`+fsync、拒绝符号链接与硬链接、拒绝原生工具块与已知密钥、七项摘要绑定审计）。清理后自动续做、原子新 Attempt 与业务幂等边界仍未交付；准入保留全部既有拒绝边界，`replay_policy` 默认仍为 `never`。详见 [Agent CLI 运行时适配器](AGENT_CLI_RUNTIME_ADAPTERS.md)。
+
 #1219 第四阶段第 3 步（2026-11-27）：项目批量整理整链删除——业务 Job 终态不再登记来源，`automatic` / `collector` / `collector-sources` / `collection-policy` / `source-retry` 一并移除，活动页 `collection` 字段下线；`GET /projects/:id/knowledge/backfill` 保留为只读历史入口（不再判定资格、不触发整理），旧 `knowledge:project:` 批次不再派发新 Job（无 assignment 的按退役结束，已有 assignment 的由终态回调收尾），现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。详见 [项目知识专题](PROJECT_KNOWLEDGE.md#来源登记与项目批量整理已退役)。
 
 
