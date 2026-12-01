@@ -135,7 +135,9 @@ const defaultRequeue: RequeuePort = async (jobId) =>
   (await requeueJob(jobId, "resume-frozen", undefined, { preserveDeadline: true })) as RequeueOutcome;
 
 /** 明确拒绝的 kind：事务已回滚，可以安全释放这次许可占位。 */
-const REJECTED_KINDS = new Set(["not_found", "not_resumable"]);
+// requeueJob 的生产返回值：ok 成功；not_found / not_resumable / snapshot_stale /
+// target_authorization_blocked 是「没有入队」的拒绝（事务已回滚，可释放许可）。
+const REJECTED_KINDS = new Set(["not_found", "not_resumable", "snapshot_stale", "target_authorization_blocked"]);
 
 export async function autoRecoverJob(
   db: typeof sql,
