@@ -1,6 +1,7 @@
 import { after } from "node:test";
 import { privateJobFixture } from "./private-job-fixture.js";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
 import { classifyCliSessionResumeError } from "./runtime-agent.js";
@@ -27,6 +28,8 @@ async function fixture(options: {
   settlement?: "unknown" | "not_started";
   allowanceStatus?: number;
   allowanceBody?: string;
+  /** 模拟服务端不回包：客户端只能等自己的 15s 期限中止。 */
+  allowanceHang?: boolean;
 } = {}) {
   const boundary = `
     // Isolate mutable boundary state between generated modules: ${fixtureId++}
@@ -38,6 +41,14 @@ async function fixture(options: {
     export async function fetch(url, options) {
       queries.push({ url, options });
       if (transportFailure) throw transportFailure;
+      if (url.endsWith('/_allowance') && ${options.allowanceHang ? "true" : "false"}) {
+        const signal = options?.signal;
+        return new Promise((_, reject) => {
+          const abort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+          if (signal?.aborted) { abort(); return; }
+          signal?.addEventListener('abort', abort, { once: true });
+        });
+      }
       if (!url.endsWith('/_allowance') && settlementFailure) throw settlementFailure;
       const body = url.endsWith('/_allowance')
         ? { policy_required:true, remaining_tokens:100 }
@@ -365,3 +376,27 @@ test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成�
     assert.equal(f.calls.length, 0, "allowance 失败时不得进入 SDK 生成");
   }
 });
+
+test("#1260 allowance 客户端 15s 期限到点即中止，诊断停在 allowance 且没有 HTTP 状态",
+  { timeout: 45_000 }, async () => {
+    // 精确判据：真实中止机制拿到的期限就是 15s，改成 30s 必须红。
+    const source = readFileSync(new URL("./pi-main-request-budget.ts", import.meta.url), "utf8");
+    assert.match(source, /AbortSignal\.timeout\(15_000\)/u, "客户端 allowance 期限必须是 15s");
+    const f = await fixture({ allowanceHang: true });
+    // 单调计时；上界 20s 留 CI 余量，但足以拒绝「期限被改成 30s」的退化。
+    const startedAt = performance.now();
+    const events = await f.request();
+    const elapsed = performance.now() - startedAt;
+    const detail = diagnostic(events);
+    assert.ok(elapsed >= 14_000, `必须在 15s 期限附近中止（实测 ${elapsed.toFixed(0)}ms）`);
+    assert.ok(elapsed < 20_000, `期限不得被改大（实测 ${elapsed.toFixed(0)}ms，上界 20s）`);
+    assert.equal(detail.stage, "allowance");
+    assert.equal("status" in detail, false, "本机期限中止不带 HTTP 状态，不能读成服务端拒绝");
+    assert.equal(events.some((e: any) => e.type === "done"), false, "不得把中止当成功");
+    // 「没有 done」只能说明没成功；必须同时证明中止发生在调用模型之前。
+    assert.equal(f.calls.length, 0, "客户端期限中止必须发生在调用模型之前");
+    const allowanceQueries = f.queries.filter(q => String(q.url).endsWith("/_allowance"));
+    const modelQueries = f.queries.filter(q => !String(q.url).endsWith("/_allowance"));
+    assert.equal(allowanceQueries.length, 1, "只允许一次 allowance 查询，不得重试");
+    assert.equal(modelQueries.length, 0, "不得发出任何模型请求");
+  });
