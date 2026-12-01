@@ -5,15 +5,18 @@ import test from "node:test";
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
 /**
- * #1315 后续验收（受控夹具，不需要真实模型或生产复现）：
- * 记录「拷贝开始 → Reaper 决策 → 拷贝完成 → 收口与资源清理」的**实际顺序**，
- * 证明拷贝进行中不会被 provision 预算误杀、收口只发生在进度不可再延长之后。
+ * #1315 后续验收（受控夹具）：拷贝进度必须真的影响 Reaper 的判定窗口。
  *
- * 边界：这里记录的是平台可观测的顺序（标记写入、Reaper 决策、Attempt 终态、
- * 资源清理调用）；真实子进程退出码与沙箱由谁清理仍需受控 sandbox 环境，未在此证明。
+ * 评审 r1：原用例第一次 Reaper 落在基础预算内、第二次直接跨到 2× 硬上限，
+ * 删掉两个标记断言仍成立。现在把判定放在「**基础截止已过、2× 硬上限未到**」
+ * 的窗口里，并加入同时刻的无标记对照：
+ *   - 有可信进度标记 → 不得收口；
+ *   - 同一时刻无标记 → 必须收口。
+ * 边界：这里记录的是平台可观测的判定结果（Job/Attempt 终态）；真实子进程退出码
+ * 由哪条时钟触发、真实沙箱由谁清理仍需要受控 sandbox 环境，未在此证明。
  */
 test(
-  "#1315 拷贝开始 → Reaper 跳过 → 拷贝完成 → 超预算收口的顺序",
+  "#1315 基础截止已过、硬上限未到时，只有带可信进度的 Job 不被收口",
   { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" },
   async () => {
     process.env.AGENT_MODE = "fake";
@@ -28,56 +31,54 @@ test(
 
       const projectId = randomUUID();
       const canvasId = `copy-${randomUUID()}`;
-      const jobId = randomUUID();
-      const attemptId = randomUUID();
+      const seed = async (claimedSecondsAgo: number) => {
+        const jobId = randomUUID();
+        const attemptId = randomUUID();
+        await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,payload_json,agent_snapshot_json,claimed_at)
+          VALUES(${jobId},${projectId},${canvasId},'audit','provisioning',${db.json({})},
+                 ${db.json({ runtime_knobs: { provision_timeout_sec: 60 } })},
+                 now() - (${claimedSecondsAgo}::int * interval '1 second'))`;
+        await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json,claimed_at)
+          VALUES(${attemptId},${jobId},1,'active','preparing',
+                 ${db.json({ version: 1, attempt_id: attemptId, job_id: jobId })},
+                 now() - (${claimedSecondsAgo}::int * interval '1 second'))`;
+        return { jobId, attemptId };
+      };
 
-      await db`INSERT INTO projects(id,name) VALUES(${projectId},'copy-order')`;
-      await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvasId},${projectId},'copy-order')`;
-      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,payload_json,agent_snapshot_json,claimed_at)
-        VALUES(${jobId},${projectId},${canvasId},'audit','provisioning',${db.json({})},
-               ${db.json({ runtime_knobs: { provision_timeout_sec: 60 } })}, now())`;
-      await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json,claimed_at)
-        VALUES(${attemptId},${jobId},1,'active','preparing',
-               ${db.json({ version: 1, attempt_id: attemptId, job_id: jobId })}, now())`;
+      await db`INSERT INTO projects(id,name) VALUES(${projectId},'copy-window')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvasId},${projectId},'copy-window')`;
 
-      const timeline: string[] = [];
+      // 两个 Job 同一时点：基础截止（60s）已过，2× 硬上限（120s）未到。
+      const withProgress = await seed(90);
+      const withoutProgress = await seed(90);
+      // 有进度的那个走生产写入器：started + finished（finished 会写进度时间并清活动标记）。
+      await noteCopyMarker(db, { ...withProgress, phase: "started" });
+      await noteCopyMarker(db, { ...withProgress, phase: "finished" });
 
-      // 1) 拷贝开始：进度标记只认真实拷贝的 started 阶段。
-      await noteCopyMarker(db, { jobId, attemptId, phase: "started" });
-      timeline.push("copy_started");
-
-      // 2) 拷贝进行中、基础截止未到：Reaper 必须跳过，不得收口。
-      const skipped = await lifecycle.reapProvisionTimeout(60);
-      timeline.push(`reaper:${skipped.length}`);
-      const [duringCopy] = await db<{ status: string }[]>`SELECT status FROM jobs WHERE id=${jobId}`;
-      assert.equal(duringCopy.status, "provisioning", "拷贝仍在预算内时不得被判 provision 超时");
-
-      // 3) 拷贝完成：先清活动标记，再写完成时间。
-      await noteCopyMarker(db, { jobId, attemptId, phase: "finished" });
-      timeline.push("copy_finished");
-
-      // 4) 把 claimed_at 推到 2× 硬上限之外：此时进度不可再延长，必须收口。
-      await db`UPDATE jobs SET claimed_at = now() - interval '200 seconds' WHERE id=${jobId}`;
       const reaped = await lifecycle.reapProvisionTimeout(60);
-      timeline.push(`reaper:${reaped.length}`);
+      const reapedIds = reaped.map((row) => String(row.id));
 
-      // 顺序断言：拷贝开始必须先于任何 Reaper 决策，拷贝完成先于收口。
-      assert.deepEqual(
-        timeline,
-        ["copy_started", "reaper:0", "copy_finished", "reaper:1"],
-        "实际顺序必须是 拷贝开始 → Reaper 跳过 → 拷贝完成 → 收口",
-      );
+      assert.equal(reapedIds.includes(withoutProgress.jobId), true,
+        "同一时刻没有可信进度的 Job 必须收口（说明窗口本身真的到期）");
+      assert.equal(reapedIds.includes(withProgress.jobId), false,
+        "带可信进度的 Job 不得在基础截止刚过时被收口（进度必须生效）");
 
-      const [after] = await db<{ status: string; error: string | null }[]>`
-        SELECT status, error FROM jobs WHERE id=${jobId}`;
-      assert.equal(after.status, "failed");
-      assert.match(String(after.error), /provision 超时（Reaper 判定）/u);
+      const [kept] = await db<{ status: string }[]>`SELECT status FROM jobs WHERE id=${withProgress.jobId}`;
+      const [gone] = await db<{ status: string; error: string | null }[]>`
+        SELECT status, error FROM jobs WHERE id=${withoutProgress.jobId}`;
+      assert.equal(kept.status, "provisioning");
+      assert.equal(gone.status, "failed");
+      assert.match(String(gone.error), /provision 超时（Reaper 判定）/u);
 
-      const [attempt] = await db<{ status: string; error: string | null; outcome: unknown }[]>`
-        SELECT status, error, outcome_json AS outcome FROM job_attempts WHERE id=${attemptId}`;
+      // 再推到 2× 硬上限之外：进度不可再延长，必须收口。
+      await db`UPDATE jobs SET claimed_at = now() - interval '200 seconds' WHERE id=${withProgress.jobId}`;
+      const capped = await lifecycle.reapProvisionTimeout(60);
+      assert.equal(capped.map((row) => String(row.id)).includes(withProgress.jobId), true,
+        "超过 2× 硬上限后必须收口");
+      const [attempt] = await db<{ status: string; outcome: unknown }[]>`
+        SELECT status, outcome_json AS outcome FROM job_attempts WHERE id=${withProgress.attemptId}`;
       assert.equal(attempt.status, "failed");
       assert.equal((attempt.outcome as { reason?: string }).reason, "provision_timeout");
-      assert.match(String(attempt.error), /provision 超时（Reaper 判定）/u);
     });
   },
 );
