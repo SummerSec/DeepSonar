@@ -41,7 +41,7 @@ export function TaskEnvironmentFields({ software, version, onSoftware, onVersion
       <p className="text-xs text-zinc-500">
         {software.trim() || version.trim()
           ? "本次任务会把该软件版本冻结进快照，并按它检索与判定适用知识。"
-          : "留空即不声明：从现有发现创建时会沿用其已声明过的环境；没有可沿用的按「未证实」处理。"}
+          : "留空即不声明：本次任务按「未证实」处理适用知识；之后要按版本检索，需要再声明一次。"}
       </p>
     </>
   );

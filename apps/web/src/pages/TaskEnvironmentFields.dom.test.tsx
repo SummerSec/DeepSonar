@@ -81,7 +81,8 @@ test("#1320 留空时提示「沿用已有环境」，填写后提示会冻结�
     return dom.window.document.body.textContent ?? "";
   };
   try {
-    assert.match(await render("", ""), /沿用其已声明过的环境/u, "留空时必须说明会沿用已有环境");
+    assert.match(await render("", ""), /留空即不声明/u, "留空时必须说明不声明");
+    assert.match(await render("", ""), /未证实/u, "留空必须说明相关条目按未证实处理");
     assert.match(await render("openharmony", "16.0"), /冻结进快照/u, "填写后必须说明会冻结进快照");
   } finally {
     await act(async () => { root.unmount(); });
