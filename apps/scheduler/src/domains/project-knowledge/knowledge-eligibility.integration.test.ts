@@ -52,16 +52,24 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
       VALUES(${versionId},${projectId},${itemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
     await db`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active' WHERE id=${itemId}`;
 
-    // reason 为 null 表示「无有效原因」的旧反馈（不计入淘汰负评）。
+    // 形状与真实入口 feedbackValue() 一致：{outcome, next_action, reason, evidence_refs}。
+    // nextAction='retire' 才是「确认采用后评为无用」，revise/reevaluate 属一般失败。
     const usage = async (job: { jobId: string; attemptId: string }, outcome: string | null,
-      reason: string | null = "实测在该项目不适用") => {
-      const feedback = outcome === null ? null : reason === null ? { outcome } : { outcome, reason };
+      reason: string | null = "实测在该项目不适用", nextAction: string | null = "retire") => {
+      const feedback = outcome === null ? null
+        : { outcome, ...(nextAction === null ? {} : { next_action: nextAction }), ...(reason === null ? {} : { reason }) };
       await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
         owner_project_id,version_id,feedback_json)
         VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${versionId},
           ${feedback === null ? null : db.json(feedback as never)})`;
     };
 
+    // 评审 r7：failure + next_action='revise'（建议修订）不是「确认无用」，不得计入淘汰负评。
+    for (let i = 0; i < 5; i += 1) await usage(await mkJob(), "failure", "方法要讲清楚", "revise");
+    let generalRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    let generalRow = generalRes.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.equal(generalRow.eligibility.negative_distinct_tasks, 0, "建议修订的失败不得计入淘汰负评");
+    assert.equal(generalRow.eligibility.retirement_candidate, false, "建议修订不得让条目变成候选");
     // 同一根任务下的 5 个 Job 各失败一次：只算一个独立根任务，不得成为候选。
     for (let i = 0; i < 5; i += 1) await usage(await mkJob(owner.jobId), "failure");
     let res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
@@ -79,7 +87,7 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     assert.equal(row.eligibility.retirement_candidate, true);
 
     // 一次显式正面评价：记录最后确认使用时间，且不改变条目状态。
-    await usage(await mkJob(), "success");
+    await usage(await mkJob(), "success", "实测可用", "reuse");
     res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     row = res.json().items.find((entry: { id: string }) => entry.id === itemId);
     // 字段已按 r4 改名：它是「显式成功评价的读记录时间」，不是采用时间。
