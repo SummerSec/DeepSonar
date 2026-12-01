@@ -92,6 +92,10 @@ export function projectPtyCheckpointSession(bundle:SessionBundle,sessionId:strin
   if(rows.some(value=>{
     if(!value||typeof value!=="object"||Array.isArray(value)) return true;
     const row=value as Record<string,any>,m=row.message;
+    // The human-import projector deliberately discards Claude storage metadata.
+    // For automatic capture these records are positive or ambiguous execution
+    // evidence even if the ordinary message history omits the actual tool block.
+    if(cli==="claude-code" && ["tools-used","progress"].includes(row.type)) return true;
     return m?.role==="toolResult"||m?.role==="tool"||m?.stopReason==="toolUse"||m?.stop_reason==="tool_use"||
       (Array.isArray(m?.content)&&m.content.some((block:any)=>["toolCall","tool_use","tool_result"].includes(block?.type)));
   })) throw new Error("PTY_CHECKPOINT_NATIVE_EFFECT_UNPROVEN");
@@ -110,7 +114,7 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
     FROM jobs j JOIN canvases c ON c.id=j.canvas_id AND c.project_id=j.project_id
       JOIN job_attempts a ON a.job_id=j.id AND a.id=${input.attemptId}
     WHERE j.id=${input.jobId} AND j.status=${terminal?"failed":"running"} AND c.status='active'
-      AND a.status=${terminal?"failed":"active"} AND a.attempt_no=1 AND NOT a.cancel_requested
+      AND a.status=${terminal?"failed":"active"} AND a.attempt_no=1 AND NOT a.cancel_requested AND a.replay_policy='never'
       AND a.sandbox_id=${input.sandboxId} AND a.session_id=${input.sessionId}
       AND ((${terminal}::boolean AND j.sandbox_id IS NULL AND a.phase='terminal')
         OR (NOT ${terminal}::boolean AND j.sandbox_id=${input.sandboxId}))
@@ -121,7 +125,8 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
       AND NOT EXISTS(SELECT 1 FROM job_continuations k WHERE k.target_job_id=j.id OR k.source_job_id=j.id)
       AND NOT EXISTS(SELECT 1 FROM device_leases d WHERE d.job_id=j.id AND d.state IN ('pending','active'))
       AND EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.attempt_id=a.id
-        AND e.effect_id='agent_run:1' AND e.effect_kind='agent_run' AND e.status=${terminal?"settled":"effect_pending"})
+        AND e.effect_id='agent_run:1' AND e.effect_kind='agent_run' AND e.status=${terminal?"settled":"effect_pending"}
+        AND e.replay_policy='never' AND e.resource_identity_json->>'sandbox_id'=a.sandbox_id)
       -- A settled label alone cannot prove the sandbox ever belonged to this
       -- run. Match the Dispatcher provision writer, not an arbitrary receipt.
       AND EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.attempt_id=a.id

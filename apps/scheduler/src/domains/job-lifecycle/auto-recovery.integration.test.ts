@@ -302,7 +302,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
   const { createAttempt,beginEffect,settleEffect,updateAttemptSession,updateAttemptResource,settleAttemptTerminal }=await import("../job-attempt/application.js");
   const { createSqlJobLifecycleApplication }=await import("./application.js");
   const { recordRuntimeProcessEvidence }=await import("../../runtime-process-evidence.js");
-  const { sealPtyCheckpoint,readPtyCheckpoint,readPtyCheckpointMaterial,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
+  const { sealPtyCheckpoint,readPtyCheckpoint,readPtyCheckpointMaterial,projectPtyCheckpointSession,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
   const { checkpointHash,restoreVerifiedCheckpointFiles }=await import("../job-control/human-checkpoint-files.js");
   const { checkpointGuardFixture }=await import("../job-control/human-checkpoint-fixture.js");
   const { destroyObservedRuntime }=await import("../../runtime-process-cleanup.js");
@@ -362,6 +362,39 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         readSession:async()=>{reads++;return {cli:"pi" as const,sessionId,artifacts:[{name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:native}]};}};
       assert.equal(await sealPtyCheckpoint(tx,{...input,attemptId:randomUUID()}),false);
       assert.equal(await sealPtyCheckpoint(tx,{...input,secrets:["local notes"]}),false);
+      // The human importer can discard these storage rows. The automatic
+      // checkpoint projector must not mistake their absence from the projected
+      // conversation for proof that no tool ran.
+      const claudeRows=[
+        {type:"user",uuid:"u",parentUuid:null,sessionId,message:{role:"user",content:"local note"}},
+        {type:"assistant",uuid:"a",parentUuid:"u",sessionId,message:{role:"assistant",content:[{type:"text",text:"text only"}]}},
+      ];
+      const claudeBundle=(rows:unknown[])=>({cli:"claude-code" as const,sessionId,artifacts:[{
+        name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:rows.map(row=>JSON.stringify(row)).join("\n")+"\n",
+      }]});
+      assert.match(projectPtyCheckpointSession(claudeBundle(claudeRows),sessionId,"claude-code","2.1.312",[]).toString(),/text only/);
+      for(const type of ["tools-used","progress"]) {
+        assert.throws(()=>projectPtyCheckpointSession(claudeBundle([...claudeRows,{type,sessionId}]),
+          sessionId,"claude-code","2.1.312",[]),/PTY_CHECKPOINT_NATIVE_EFFECT_UNPROVEN/);
+      }
+      // A referenced audit with an error result is not a successful host
+      // observation. Append a contradictory fixture rather than modifying
+      // the append-only audit table; restore the real writer's exact pointer.
+      const [runEffect]=await db`SELECT id,intent_json FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id='agent_run:1'`;
+      const originalIntent=runEffect.intent_json;
+      const [originalObservation]=await db`SELECT after_json FROM audit_logs WHERE id::text=${String(originalIntent.host_process_audits[0].audit_id)}`;
+      const [badObservation]=await db`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+        VALUES('system','scheduler','job.runtime_process',${seed.projectId},'job',${jobId},'error',${db.json(originalObservation.after_json)}) RETURNING id::text AS id`;
+      await db`UPDATE job_attempt_effects SET intent_json=${db.json({...originalIntent,host_process_audits:[
+        {...originalIntent.host_process_audits[0],audit_id:badObservation.id}]})} WHERE id=${runEffect.id}`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"failed audit result cannot seal a checkpoint");
+      await db`UPDATE job_attempt_effects SET intent_json=${db.json(originalIntent)} WHERE id=${runEffect.id}`;
+      await db`UPDATE job_attempts SET replay_policy='safe' WHERE id=${attemptId}`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"legacy safe is not this consent protocol");
+      await db`UPDATE job_attempts SET replay_policy='never' WHERE id=${attemptId}`;
+      await db`UPDATE job_attempt_effects SET replay_policy='safe' WHERE id=${runEffect.id}`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"old run cannot be upgraded to safe");
+      await db`UPDATE job_attempt_effects SET replay_policy='never' WHERE id=${runEffect.id}`;
       // Negative DB fixtures represent inconsistent ledger rows. None may
       // become a sealed checkpoint or a grant, despite their settled label.
       const [originalProvision]=await db`SELECT * FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id='provision:1'`;
