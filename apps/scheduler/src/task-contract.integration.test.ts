@@ -226,9 +226,14 @@ if (!testDatabaseUrl) {
         const [afterCount] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
         assert.equal(Number(afterCount.n), Number(beforeCount.n), "被拒绝的跨项目来源不得留下任务");
 
-        // 缺失来源：创建入口不拦，但继承必须因为"来源不完整"而放弃。
-        assert.equal(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo, randomUUID()] }), undefined,
-          "缺失来源不得被 JOIN 静默忽略后当成全部一致");
+        // 缺失来源同样在创建入口被拒绝（不存在的 Finding 不属于本项目），所以也按"拒绝"断言；
+        // 继承侧的完整性校验保留作防御：即便将来入口放宽，也不会把缺项当成"全部一致"。
+        const missing = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+          payload: { title: "缺失来源", content: "不存在的 Finding 不得用于创建任务。", kind: "compose",
+            seed_finding_ids: [onlyTwo, randomUUID()] } });
+        assert.notEqual(missing.statusCode, 201, missing.payload);
+        assert.match(String(missing.json()?.message ?? missing.payload), /asset_finding_not_in_project/u,
+          "缺失来源必须被明确拒绝");
       });
       await t.test("successful engineering creation freezes canonical contracts and preserves original prose", async () => {
         // Fake mode supports an explicitly empty provider allowlist. No model request,
