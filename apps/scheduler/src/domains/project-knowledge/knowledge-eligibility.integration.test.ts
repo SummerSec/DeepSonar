@@ -54,14 +54,21 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
 
     // 形状与真实入口 feedbackValue() 一致：{outcome, next_action, reason, evidence_refs}。
     // nextAction='retire' 才是「确认采用后评为无用」，revise/reevaluate 属一般失败。
+    // #1321：读取时间（created_at）与反馈时间（feedback_json.recorded_at）必须能分别控制——
+    // 前者是「什么时候读的」，后者才是「什么时候给出的成功反馈」，两者不能互相顶替。
     const usage = async (job: { jobId: string; attemptId: string }, outcome: string | null,
-      reason: string | null = "实测在该项目不适用", nextAction: string | null = "retire") => {
+      reason: string | null = "实测在该项目不适用", nextAction: string | null = "retire",
+      options: { recordedAt?: string | null; readDaysAgo?: number } = {}) => {
       const feedback = outcome === null ? null
-        : { outcome, ...(nextAction === null ? {} : { next_action: nextAction }), ...(reason === null ? {} : { reason }) };
+        : { outcome, ...(nextAction === null ? {} : { next_action: nextAction }), ...(reason === null ? {} : { reason }),
+            ...(options.recordedAt === undefined ? { recorded_at: new Date().toISOString() }
+              : options.recordedAt === null ? {} : { recorded_at: options.recordedAt }) };
+      const readDaysAgo = options.readDaysAgo ?? 0;
       await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
-        owner_project_id,version_id,feedback_json)
+        owner_project_id,version_id,feedback_json,created_at)
         VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${versionId},
-          ${feedback === null ? null : db.json(feedback as never)})`;
+          ${feedback === null ? null : db.json(feedback as never)},
+          now() - (${readDaysAgo}::int * interval '1 day'))`;
     };
 
     // 评审 r7：failure + next_action='revise'（建议修订）不是「确认无用」，不得计入淘汰负评。
@@ -140,6 +147,29 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     assert.equal(detailEligibility.negative_distinct_tasks, listRow.eligibility.negative_distinct_tasks,
       "详情与列表的独立任务负评数必须一致");
     assert.equal(detailEligibility.idle_status, listRow.eligibility.idle_status, "闲置三态也必须一致");
+    // #1321 r2：读取时间（created_at）不能当成功反馈时间。
+    // 造一个真有区分力的场景：启用日 500 天前、版本 400 天前落地、读取也发生在 400 天前，
+    // 但成功反馈是**昨天**写的。正确实现取反馈时间 → not_elapsed；若错用读取时间 → elapsed。
+    const longAgo = new Date(Date.now() - 500 * 86_400_000).toISOString();
+    const yesterday = new Date(Date.now() - 86_400_000).toISOString();
+    await db`UPDATE global_settings SET rules_json = ${db.json({ knowledge_retirement_enabled_at: longAgo } as never)} WHERE id = 'global'`;
+    await db`UPDATE project_knowledge_versions SET created_at = now() - interval '400 days' WHERE id = ${versionId}`;
+    await usage(await mkJob(), "success", null, "reuse", { recordedAt: yesterday, readDaysAgo: 400 });
+    const freshRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    const freshRow = freshRes.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.equal(freshRow.eligibility.idle_basis, "confirmed", "有可信启用日时不再标 provisional");
+    assert.equal(freshRow.eligibility.idle_status, "not_elapsed", "成功反馈时间必须把闲置起算点推后，不能用 400 天前的读取时间");
+    assert.ok(String(freshRow.eligibility.last_success_feedback_at).startsWith(yesterday.slice(0, 10)),
+      "回显的必须是反馈记录时间，而不是读取时间");
+
+    // 旧记录只有 feedback_json 没有 recorded_at：没有可信时间，结论必须回到未证实。
+    await db`UPDATE project_knowledge_usages SET feedback_json = ${db.json({ outcome: "success", next_action: "reuse" } as never)}
+      WHERE project_id = ${projectId} AND version_id = ${versionId} AND feedback_json->>'outcome' = 'success'`;
+    const legacyRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    const legacyRow = legacyRes.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.equal(legacyRow.eligibility.last_success_feedback_at, null, "缺 recorded_at 时不得回显任何成功时间");
+    assert.equal(legacyRow.eligibility.idle_status, "unproven", "没有可信反馈时间时必须保持未证实");
+
     await app.close();
   });
 });

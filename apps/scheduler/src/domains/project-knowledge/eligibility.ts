@@ -46,7 +46,10 @@ export type EligibilityInput = {
   negativeDistinctTasks: number;
   /** 活跃版本的落地时间；缺失表示无法定位，按未证实处理。 */
   versionCreatedAt: Date | null;
-  /** 最近一次显式「成功」评价时间：它既是采用证据，也把闲置起算点推后。 */
+  /**
+   * 最近一次显式「成功」评价的**记录时间**（feedback_json.recorded_at，不是 usages.created_at
+   * 的读取时间，也不是采用时间）。它把闲置起算点推后；缺失时结论保持未证实。
+   */
   lastSuccessAt: Date | null;
   /** 该版本是否存在任何显式评价（不是阅读/搜索记录）。 */
   hasFeedback: boolean;
