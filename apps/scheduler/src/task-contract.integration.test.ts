@@ -202,6 +202,26 @@ if (!testDatabaseUrl) {
         assert.deepEqual(await createWith(projectId, {}),
           { software: "openharmony", version: "2.0" }, "被拒绝的配置不得覆盖既有默认值");
 
+        // 串联：项目默认后来改变，既有 Job 的冻结快照不得被改写；新任务取新默认。
+        const createAndFrozen = async () => {
+          const response = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+            payload: { title: "默认改变前后对照", content: "验证项目默认变化不会改写既有快照。" } });
+          assert.equal(response.statusCode, 201, response.payload);
+          const created = response.json();
+          const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${created.job.id}`;
+          return { jobId: String(created.job.id), environment: job.agent_snapshot_json.environment };
+        };
+        const beforeDefaultChange = await createAndFrozen();
+        assert.deepEqual(beforeDefaultChange.environment,
+          { software: "openharmony", version: "2.0" }, "默认改变前创建的任务应冻结 2.0");
+        const updated = await setDefault(projectId, { software: "openharmony", version: "1.0" });
+        assert.equal(updated.statusCode, 200, updated.payload);
+        const [oldJob] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${beforeDefaultChange.jobId}`;
+        assert.deepEqual(oldJob.agent_snapshot_json.environment,
+          { software: "openharmony", version: "2.0" }, "改项目默认不得改写既有 Job 的冻结快照");
+        assert.deepEqual(await createWith(projectId, {}),
+          { software: "openharmony", version: "1.0" }, "默认改变后创建的任务应取新默认");
+
         // 显式清除后回到"未声明"，判定侧仍应是未证实。
         const cleared = await setDefault(projectId, null);
         assert.equal(cleared.statusCode, 200, cleared.payload);
