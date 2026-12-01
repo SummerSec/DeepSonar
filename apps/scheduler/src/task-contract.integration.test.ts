@@ -214,8 +214,19 @@ if (!testDatabaseUrl) {
           VALUES (${foreignJob}, ${otherProjectId}, ${foreignCanvas}, 'audit', 'succeeded', '{}'::jsonb, '{}'::jsonb)`;
         await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity)
           VALUES (${foreignFinding}, ${otherProjectId}, ${foreignJob}, 'fp-inherit-foreign', '外部来源', 'high')`;
-        assert.equal(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo, foreignFinding] }), undefined,
-          "跨项目来源不得产生继承");
+        // 跨项目来源在创建入口就被拒绝（不是"读不到环境"，而是根本不允许用它建任务），
+        // 因此这里断言被拒绝且没有落库，而不是断言 201 + 无继承。
+        const [beforeCount] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+        const crossProject = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+          payload: { title: "跨项目来源", content: "跨项目 Finding 不得用于创建任务。", kind: "compose",
+            seed_finding_ids: [onlyTwo, foreignFinding] } });
+        assert.notEqual(crossProject.statusCode, 201, crossProject.payload);
+        assert.match(String(crossProject.json()?.message ?? crossProject.payload), /asset_finding_not_in_project/u,
+          "跨项目来源必须被明确拒绝");
+        const [afterCount] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+        assert.equal(Number(afterCount.n), Number(beforeCount.n), "被拒绝的跨项目来源不得留下任务");
+
+        // 缺失来源：创建入口不拦，但继承必须因为"来源不完整"而放弃。
         assert.equal(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo, randomUUID()] }), undefined,
           "缺失来源不得被 JOIN 静默忽略后当成全部一致");
       });
