@@ -241,8 +241,9 @@ const PERMANENT_ALLOWANCE_REFUSALS = new Set([
 ]);
 
 async function readMainAllowance(baseUrl, token, requestSignal) {
+  // 本地期限句柄必须在 try 之外，catch 里才能读它是否真的到期。
+  const deadline = AbortSignal.timeout(15_000);
   try {
-    const deadline = AbortSignal.timeout(15_000);
     const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
     for (;;) {
       const response = await fetch(endpoint(baseUrl) + '/_allowance', {
