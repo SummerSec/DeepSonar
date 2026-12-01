@@ -28,8 +28,10 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
  */
 export function resolveRetirementEffectiveAt(value: unknown, now: Date = new Date()): EffectiveAt {
   if (typeof value === "string" && ISO_DATE.test(value.trim())) {
-    const at = new Date(value.trim());
-    if (!Number.isNaN(at.getTime()) && at.getTime() <= now.getTime()) {
+    const text = value.trim();
+    const at = new Date(text);
+    // 回读一致才算合法：`2026-02-30` 这类值能被 Date 接受但会滚到 3 月，正则与非 NaN 都拦不住。
+    if (!Number.isNaN(at.getTime()) && at.toISOString() === text && at.getTime() <= now.getTime()) {
       return { at, provisional: false };
     }
   }
@@ -73,14 +75,19 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
     at: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT,
     provisional: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT_PROVISIONAL,
   };
-  const anchor = input.versionCreatedAt
-    ? new Date(Math.max(input.versionCreatedAt.getTime(), effective.at.getTime()))
+  // 起算点必须纳入「最后一次显式成功评价」：昨天刚被成功使用的版本不能算闲置（评审 r5）。
+  const candidates: number[] = [effective.at.getTime()];
+  if (input.versionCreatedAt) candidates.push(input.versionCreatedAt.getTime());
+  if (input.lastSuccessAt) candidates.push(input.lastSuccessAt.getTime());
+  const anchor = input.versionCreatedAt || input.lastSuccessAt
+    ? new Date(Math.max(...candidates))
     : null;
   const idleDays = anchor ? Math.floor((now.getTime() - anchor.getTime()) / DAY_MS) : null;
   // 启用日是 provisional、且没有可靠采用时间时，闲置一律未证实：只给出天数供观察，
   // 不据此产出「确定闲置」的结论，也不影响候选布尔值（评审 r4）。
   const provisional = effective.provisional;
-  const idleStatus: IdleStatus = provisional || anchor === null || !input.hasFeedback
+  // 门槛是「有显式成功评价」（采用证据），不是「有任何反馈」：只读过或只提过建议都不算采用（评审 r5）。
+  const idleStatus: IdleStatus = provisional || anchor === null || input.lastSuccessAt === null
     ? "unproven" : idleDays !== null && idleDays >= KNOWLEDGE_RETIRE_IDLE_DAYS ? "elapsed" : "not_elapsed";
   return {
     negative_distinct_tasks: input.negativeDistinctTasks,

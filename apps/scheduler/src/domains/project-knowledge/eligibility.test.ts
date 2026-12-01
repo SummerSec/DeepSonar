@@ -94,3 +94,39 @@ test("#1321 有已核实的启用日与显式成功评价时才会给出 elapsed
   assert.equal(knowledgeEligibility({ ...base, effectiveAt }).idle_basis, "confirmed");
   assert.equal(knowledgeEligibility(base).idle_status, "unproven");
 });
+
+test("#1321 昨天刚被显式成功使用的版本不能算闲置", () => {
+  const now = new Date("2027-06-01T00:00:00.000Z");
+  const effectiveAt = { at: new Date("2026-01-01T00:00:00.000Z"), provisional: false };
+  const out = knowledgeEligibility({
+    negativeDistinctTasks: 0,
+    versionCreatedAt: new Date("2026-01-02T00:00:00.000Z"),
+    lastSuccessAt: new Date("2027-05-31T00:00:00.000Z"),
+    hasFeedback: true,
+    effectiveAt,
+    now,
+  });
+  assert.equal(out.idle_status, "not_elapsed", "成功使用时间必须把起算点推后");
+  assert.equal(out.idle_days, 1);
+});
+
+test("#1321 只有一般反馈、没有显式成功评价时保持未证实", () => {
+  const now = new Date("2027-06-01T00:00:00.000Z");
+  const out = knowledgeEligibility({
+    negativeDistinctTasks: 0,
+    versionCreatedAt: new Date("2026-01-02T00:00:00.000Z"),
+    lastSuccessAt: null,
+    hasFeedback: true,
+    effectiveAt: { at: new Date("2026-01-01T00:00:00.000Z"), provisional: false },
+    now,
+  });
+  assert.equal(out.idle_status, "unproven", "任何反馈不等于采用证据");
+});
+
+test("#1321 会滚到下个月的非法日期也必须回退", () => {
+  const now = new Date("2027-06-01T00:00:00.000Z");
+  for (const bad of ["2026-02-30T00:00:00.000Z", "2026-13-01T00:00:00.000Z", "2026-04-31T00:00:00.000Z"]) {
+    const got = resolveRetirementEffectiveAt(bad, now);
+    assert.equal(got.provisional, true, bad + " 不得被当成合法启用日");
+  }
+});
