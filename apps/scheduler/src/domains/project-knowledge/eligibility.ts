@@ -14,6 +14,27 @@
  */
 export const KNOWLEDGE_RETIREMENT_EFFECTIVE_AT = new Date("2026-12-01T00:00:00.000Z");
 export const KNOWLEDGE_RETIREMENT_EFFECTIVE_AT_PROVISIONAL = true;
+
+export type EffectiveAt = { at: Date; provisional: boolean };
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
+
+/**
+ * #1321：把「规则启用日」从写死的常量改成可核实的记录。
+ *
+ * 只有平台侧写入的 ISO 时间串、且不晚于现在的值才算已核实（`provisional = false`）；
+ * 缺失、形状不对、不可解析或落在未来的值一律回退常量并标 `provisional = true`——
+ * 未来时间不能当启用日，否则闲置天数会凭空变大。
+ */
+export function resolveRetirementEffectiveAt(value: unknown, now: Date = new Date()): EffectiveAt {
+  if (typeof value === "string" && ISO_DATE.test(value.trim())) {
+    const at = new Date(value.trim());
+    if (!Number.isNaN(at.getTime()) && at.getTime() <= now.getTime()) {
+      return { at, provisional: false };
+    }
+  }
+  return { at: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT, provisional: true };
+}
 export const KNOWLEDGE_RETIRE_NEGATIVE_TASKS = 5;
 export const KNOWLEDGE_RETIRE_IDLE_DAYS = 365;
 
@@ -27,6 +48,8 @@ export type EligibilityInput = {
   lastSuccessAt: Date | null;
   /** 该版本是否存在任何显式评价（不是阅读/搜索记录）。 */
   hasFeedback: boolean;
+  /** 启用日来源；缺省时回退常量并标未核实（见 resolveRetirementEffectiveAt）。 */
+  effectiveAt?: EffectiveAt;
   now?: Date;
 };
 
@@ -46,13 +69,17 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
   const now = input.now ?? new Date();
   // 起算点：启用日与版本落地日的较晚者。**不把 u.created_at 当采用时间**——一条很旧的读取
   // 记录也可能昨天才被评价，用它会伪造「近期采用」；真正的采用时间字段接通后再纳入。
+  const effective = input.effectiveAt ?? {
+    at: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT,
+    provisional: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT_PROVISIONAL,
+  };
   const anchor = input.versionCreatedAt
-    ? new Date(Math.max(input.versionCreatedAt.getTime(), KNOWLEDGE_RETIREMENT_EFFECTIVE_AT.getTime()))
+    ? new Date(Math.max(input.versionCreatedAt.getTime(), effective.at.getTime()))
     : null;
   const idleDays = anchor ? Math.floor((now.getTime() - anchor.getTime()) / DAY_MS) : null;
   // 启用日是 provisional、且没有可靠采用时间时，闲置一律未证实：只给出天数供观察，
   // 不据此产出「确定闲置」的结论，也不影响候选布尔值（评审 r4）。
-  const provisional = KNOWLEDGE_RETIREMENT_EFFECTIVE_AT_PROVISIONAL;
+  const provisional = effective.provisional;
   const idleStatus: IdleStatus = provisional || anchor === null || !input.hasFeedback
     ? "unproven" : idleDays !== null && idleDays >= KNOWLEDGE_RETIRE_IDLE_DAYS ? "elapsed" : "not_elapsed";
   return {
@@ -60,7 +87,7 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
     last_success_feedback_at: input.lastSuccessAt ? input.lastSuccessAt.toISOString() : null,
     idle_status: idleStatus,
     idle_days: idleDays,
-    idle_basis: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT_PROVISIONAL ? "provisional" : "confirmed",
+    idle_basis: effective.provisional ? "provisional" : "confirmed",
 
   };
 }

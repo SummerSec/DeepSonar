@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { KNOWLEDGE_RETIREMENT_EFFECTIVE_AT, knowledgeEligibility } from "./eligibility.js";
+import { KNOWLEDGE_RETIREMENT_EFFECTIVE_AT, knowledgeEligibility, resolveRetirementEffectiveAt } from "./eligibility.js";
 
 const day = 86_400_000;
 const at = (iso: string) => new Date(iso);
@@ -64,4 +64,33 @@ test("#1321 建议下架计数如实透传，本片不产出候选结论", () =>
   assert.equal(five.negative_distinct_tasks, 5);
   // 评审 r8：反馈里的 retire 只是建议，没有独立采用事件，因此不再输出「已确认资格」。
   assert.equal(Object.hasOwn(five, "retirement_candidate"), false, "不得输出候选结论");
+});
+
+test("#1321 启用日只认平台记录的合法 ISO 值，其余一律回退常量并标未核实", () => {
+  const now = new Date("2027-06-01T00:00:00.000Z");
+  const recorded = resolveRetirementEffectiveAt("2026-12-15T00:00:00.000Z", now);
+  assert.equal(recorded.provisional, false, "合法记录必须算已核实");
+  assert.equal(recorded.at.toISOString(), "2026-12-15T00:00:00.000Z");
+
+  const badValues: unknown[] = [undefined, null, "", "2026-12-15", "not-a-date", 1735689600000, "2028-01-01T00:00:00.000Z"];
+  for (const bad of badValues) {
+    const got = resolveRetirementEffectiveAt(bad, now);
+    assert.equal(got.provisional, true, "非法或未来值必须回退为未核实");
+    assert.equal(got.at.toISOString(), KNOWLEDGE_RETIREMENT_EFFECTIVE_AT.toISOString());
+  }
+});
+
+test("#1321 有已核实的启用日与显式成功评价时才会给出 elapsed", () => {
+  const now = new Date("2027-06-01T00:00:00.000Z");
+  const effectiveAt = { at: new Date("2026-01-01T00:00:00.000Z"), provisional: false };
+  const base = {
+    negativeDistinctTasks: 0,
+    versionCreatedAt: new Date("2026-01-02T00:00:00.000Z"),
+    lastSuccessAt: new Date("2026-02-01T00:00:00.000Z"),
+    hasFeedback: true,
+    now,
+  };
+  assert.equal(knowledgeEligibility({ ...base, effectiveAt }).idle_status, "elapsed");
+  assert.equal(knowledgeEligibility({ ...base, effectiveAt }).idle_basis, "confirmed");
+  assert.equal(knowledgeEligibility(base).idle_status, "unproven");
 });
