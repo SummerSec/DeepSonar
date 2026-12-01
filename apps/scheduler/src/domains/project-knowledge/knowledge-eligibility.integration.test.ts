@@ -82,6 +82,24 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     assert.ok(typeof row.eligibility.last_confirmed_use_at === "string", "成功评价必须记录时间");
     const [item] = await db`SELECT status FROM project_knowledge_items WHERE id=${itemId}`;
     assert.equal(String(item.status), "active", "只读统计不得改动条目状态");
+
+    // 闲置按「条目年龄」判定：老条目 + 唯一一条负评也应成为候选（证明年龄路径生效）。
+    const oldItemId = randomUUID(), oldVersionId = randomUUID();
+    await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title,created_at)
+      VALUES(${oldItemId},${projectId},'memory','old-elig','老条目', now() - interval '400 days')`;
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash)
+      VALUES(${oldVersionId},${projectId},${oldItemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
+    await db`UPDATE project_knowledge_items SET active_version_id=${oldVersionId},status='active' WHERE id=${oldItemId}`;
+    const oldJob = await mkJob();
+    await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+      owner_project_id,version_id,feedback_json)
+      VALUES(${projectId},${oldJob.jobId},${oldJob.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${oldVersionId},
+        ${db.json({ outcome: "failure" } as never)})`;
+    res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
+    const oldRow = res.json().items.find((entry: { id: string }) => entry.id === oldItemId);
+    assert.equal(oldRow.eligibility.negative_distinct_tasks, 1);
+    assert.equal(oldRow.eligibility.retirement_candidate, true, "老条目 + 负评应成为候选（年龄路径）");
     await app.close();
   });
 });
