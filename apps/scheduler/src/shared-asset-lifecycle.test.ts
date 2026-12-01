@@ -479,7 +479,8 @@ test("Dispatcher contract: private preparation permit survives runner handoff an
   const source = await readFile(new URL("./dispatcher.ts", import.meta.url), "utf8");
   const run = source.slice(source.indexOf("async function runJob"), source.indexOf("export async function withProvisionTimeout"));
   const acquisition = run.indexOf("sharedAssetsPreparation = await acquireSharedAssetPreparation");
-  const prepare = run.indexOf("await sharedAssetsVolumeManager.prepare");
+  // #1315 r17 之后 prepare 走 runWithCopyMarkers 包装，定位词去掉 await 前缀，顺序语义不变。
+  const prepare = run.indexOf("sharedAssetsVolumeManager.prepare");
   const provision = run.indexOf("runner.provision(provisionInput)");
   const release = run.indexOf("await preparation.release()");
   assert.ok(acquisition >= 0 && acquisition < prepare && prepare < provision && provision < release);
