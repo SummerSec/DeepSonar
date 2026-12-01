@@ -179,6 +179,13 @@ import {
   assertOpenSandboxCreateAdmission, OpenSandboxCreateAdmissionExpiredError,
 } from "./opensandbox-create-circuit.js";
 import {
+  OPENSANDBOX_PTY_CIRCUIT_OPEN,
+  isOpenSandboxPtyTransportFailure,
+  notePtyTransportFailure,
+  ptyCircuitAllowsClaim,
+  ptyCircuitStatus,
+} from "./opensandbox-pty-circuit.js";
+import {
   OPENSANDBOX_UPLOAD_CIRCUIT_OPEN,
   openSandboxUploadCircuitAllowsDispatch,
   openSandboxUploadCircuitStatus,
@@ -645,6 +652,11 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       return [];
     }
     createProbe = createCircuitProbeFor(createAdmission); // bound here, not sampled at outcome time
+    // #1339：PTY 传输失败同样按短窗口熔断，避免一次宿主抖动连续丢多个 Job。
+    if (!ptyCircuitAllowsClaim()) {
+      console.error(`[dispatcher] ${OPENSANDBOX_PTY_CIRCUIT_OPEN} state=${ptyCircuitStatus().state}: new claims paused`);
+      return [];
+    }
   }
   type ClaimPage = { claimed: { id: string }[]; more: boolean };
   const skippedProjects: string[] = [];
@@ -1348,6 +1360,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       : null;
     // 对执行器边界后的限流错误保留稳定、低基数观测，不序列化事件正文。
     const classified = classifyDispatcherFailure(e);
+    // #1339：只有 PTY 传输失败进入短窗口熔断；其它失败仍按既有分类处理。
+    if (isOpenSandboxPtyTransportFailure(rawMessage)) notePtyTransportFailure();
     const failureReason = classified.reason;
     const formatted = e instanceof RuntimeImageNotReadyError
       ? classified.message
