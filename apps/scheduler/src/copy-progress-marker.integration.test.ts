@@ -21,10 +21,11 @@ test("#1315 拷贝标记只属于当前 active Attempt，成功一次性结算�
       VALUES(${oldAttempt},${jobId},1,'interrupted','terminal',${db.json({ version: 1, job_id: jobId, attempt_id: oldAttempt } as never)})`;
     await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
       VALUES(${current},${jobId},2,'active','preparing',${db.json({ version: 1, job_id: jobId, attempt_id: current } as never)})`;
-    const marker = async () => (await db`SELECT payload_json #>> '{provision_copy_active_at}' AS active,
-      payload_json #>> '{provision_copy_attempt_id}' AS owner,
-      payload_json #>> '{provision_progress_at}' AS progress,
-      payload_json #>> '{provision_copy_settled_at}' AS settled FROM jobs WHERE id=${jobId}`)[0];
+    // r19：标记写在宿主专用的 Attempt 记录里，业务 payload 不可伪造。
+    const marker = async (attemptId = current) => (await db`SELECT state_json #>> '{provision_copy_active_at}' AS active,
+      state_json #>> '{provision_copy_attempt_id}' AS owner,
+      state_json #>> '{provision_progress_at}' AS progress,
+      state_json #>> '{provision_copy_settled_at}' AS settled FROM job_attempts WHERE id=${attemptId}`)[0];
     const run = (phase: "started" | "finished" | "failed", attemptId: string, iso?: string) =>
       noteCopyMarker(db as typeof sql, { jobId, attemptId, phase, at: iso ? new Date(iso) : undefined });
 
@@ -71,5 +72,52 @@ test("#1315 拷贝标记只属于当前 active Attempt，成功一次性结算�
       VALUES(${next},${jobId},3,'active','preparing',${db.json({ version: 1, job_id: jobId, attempt_id: next } as never)})`;
     await run("started", next, "2026-12-01T00:20:00.000Z");
     assert.equal((await marker()).active, "2026-12-01T00:20:00.000Z", "新 Attempt 必须能重新开始拷贝标记");
+  });
+});
+
+/**
+ * #1315 r19：延时依据只来自当前 active Attempt 的宿主记录。
+ * 业务 payload 是创建入口写入的，伪造同名字段不得改变回收时钟；
+ * 上一个 Attempt 的标记同样不得影响新的 Attempt。
+ */
+test("#1315 用户 payload 与旧 Attempt 标记都不能改变回收时钟", async () => {
+  await withKnowledgeDatabase(async db => {
+    const lifecycle = await import("./domains/job-lifecycle/index.js");
+    const projectId = randomUUID(), canvasId = randomUUID();
+    await db`INSERT INTO projects(id,name,status,config_json) VALUES(${projectId},'p2','active','{}'::jsonb)`;
+    await db`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'c2','{}'::jsonb)`;
+    const snapshot = { runtime_knobs: { provision_timeout_sec: 300 } };
+
+    // ① 用户 payload 伪造「有进度」：claimed_at 已过 20 分钟，必须照常收口。
+    const forged = randomUUID();
+    await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json,claimed_at)
+      VALUES(${forged},${projectId},${canvasId},'audit','provisioning',${db.json(snapshot as never)},
+      ${db.json({ provision_progress_at: new Date(Date.now() + 3_600_000).toISOString(),
+        provision_copy_active_at: new Date().toISOString() } as never)}, now() - interval '20 minutes')`;
+    const forgedAttempt = randomUUID();
+    await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
+      VALUES(${forgedAttempt},${forged},1,'active','provisioned',${db.json({ version: 1, job_id: forged, attempt_id: forgedAttempt } as never)})`;
+    const app = lifecycle.createSqlJobLifecycleApplication(db as never);
+    const reaped = await app.reapProvisionTimeout(300);
+    assert.ok(reaped.some(row => String(row.id) === forged), "用户 payload 不得延迟回收");
+    const [afterForged] = await db`SELECT status FROM jobs WHERE id=${forged}`;
+    assert.equal(afterForged!.status, "failed");
+
+    // ② 旧 Attempt 的标记不得影响新 Attempt：claimed 已过 8 分钟（超基础 300s、未到 600s 上限），
+    //    旧 Attempt 有「刚有进度」的宿主记录，当前 Attempt 没有任何标记 → 必须收口。
+    const legacy = randomUUID();
+    await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json,claimed_at)
+      VALUES(${legacy},${projectId},${canvasId},'audit','provisioning',${db.json(snapshot as never)},'{}'::jsonb,
+      now() - interval '8 minutes')`;
+    const oldAttempt = randomUUID(), newAttempt = randomUUID();
+    await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
+      VALUES(${oldAttempt},${legacy},1,'interrupted','terminal',
+      ${db.json({ version: 1, job_id: legacy, attempt_id: oldAttempt,
+        provision_progress_at: new Date(Date.now() - 60_000).toISOString() } as never)})`;
+    await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
+      VALUES(${newAttempt},${legacy},2,'active','provisioned',
+      ${db.json({ version: 1, job_id: legacy, attempt_id: newAttempt } as never)})`;
+    const reaped2 = await app.reapProvisionTimeout(300);
+    assert.ok(reaped2.some(row => String(row.id) === legacy), "旧 Attempt 的标记不得延长新执行的预算");
   });
 });

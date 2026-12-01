@@ -1,6 +1,7 @@
 import { sql } from "../../db.js";
 import { planJobTransition, type JobTransitionPlan } from "./transition-policy.js";
 import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
+import { provisionCopyDue } from "./provision-copy-clock.js";
 
 export { archiveTerminalSnapshot };
 import type {
@@ -8,7 +9,6 @@ import type {
   JobLifecycleOperations,
   JobLifecycleRow,
   JobTransitionExecutor,
-  JobTransitionRequest,
   JobTransitionRow,
   ProvisionReconcileResult,
 } from "./ports.js";
@@ -267,40 +267,32 @@ export function createSqlJobLifecycleApplication(
     /** Reaper provision 超时（多来源恢复操作）。 */
     async reapProvisionTimeout(provisionSec) {
       const fallback = Number.isSafeInteger(provisionSec) && provisionSec > 0 ? provisionSec : 300;
+      const now = new Date();
+      // 延时依据只看当前 active Attempt 的宿主记录（job_attempts.state_json）；
+      // 业务 payload 由创建入口写入，不能当作宿主来源（#1315 r19）。
+      const candidates = await atomically(async (tx) => tx`
+        SELECT j.id, j.claimed_at, a.state_json AS attempt_state,
+               NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0) AS budget_sec
+        FROM jobs j
+        LEFT JOIN LATERAL (
+          SELECT state_json FROM job_attempts x
+          WHERE x.job_id = j.id AND x.status = 'active'
+          ORDER BY x.attempt_no DESC LIMIT 1
+        ) a ON true
+        WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+        LIMIT 200`);
+      const dueIds = candidates.filter((row) => provisionCopyDue({
+        claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
+        attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,
+        budgetSec: Number(row.budget_sec ?? fallback) || fallback,
+        now,
+      })).map((row) => String(row.id));
+      if (!dueIds.length) return [];
       const timedOut = await atomically(async (tx) => {
         const result = await tx`
           UPDATE jobs SET status = 'failed', finished_at = now(),
                           error = COALESCE(error, '') || 'provision 超时（Reaper 判定）'
-          WHERE status IN ('claimed','provisioning')
-            AND claimed_at IS NOT NULL
-            -- 资产拷贝发生在 provision 内：只认专用进度标记（普通心跳不得重起预算），
-            -- 且标记必须能解析成真实时刻（#1315）。
-            AND (GREATEST(claimed_at, COALESCE(
-              CASE WHEN payload_json #>> '{provision_progress_at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
-                    AND pg_input_is_valid(payload_json #>> '{provision_progress_at}', 'timestamptz')
-                   AND (payload_json #>> '{provision_progress_at}')::timestamptz <= now()
-                   AND (payload_json #>> '{provision_progress_at}')::timestamptz >= claimed_at
-                   THEN (payload_json #>> '{provision_progress_at}')::timestamptz END,
-              claimed_at)) + (
-              COALESCE(
-                NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
-                ${fallback}::int
-              ) * interval '1 second'
-              -- 拷贝进行中（且未超过 2× 上限）时，基础预算放宽到 2×；只放宽、不推起点，
-              -- 否则「开始得早、持续得久」的拷贝仍会在完成前被第一条判超时（#1315 r14）。
-              * CASE WHEN payload_json #>> '{provision_copy_active_at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
-                       AND pg_input_is_valid(payload_json #>> '{provision_copy_active_at}', 'timestamptz')
-                       AND (payload_json #>> '{provision_copy_active_at}')::timestamptz <= now()
-                       AND (payload_json #>> '{provision_copy_active_at}')::timestamptz >= claimed_at
-                     THEN 2 ELSE 1 END
-            ) < now()
-              -- 进度最多把实际回收截止推到 claimed_at + 2×预算，卡住的准备操作不能靠刷标记无限续期（#1315 评审 r4）。
-              OR claimed_at + 2 * (
-                COALESCE(
-                  NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
-                  ${fallback}::int
-                ) * interval '1 second'
-              ) < now())
+          WHERE id = ANY(${dueIds}::uuid[]) AND status IN ('claimed','provisioning')
           RETURNING id, sandbox_id`;
         for (const row of result) {
           await archiveTerminalSnapshot(tx, String(row.id));
@@ -309,9 +301,7 @@ export function createSqlJobLifecycleApplication(
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
-      // 先提交 Job/Attempt 终态，再通知当前进程中止 provider 创建。这样
-      // cancel 与 reaper 共用同一外部效果顺序，并在本次 Reaper 处理返回前
-      // 等待所有中止完成，缩短超时 provision 继续占用宿主资源的窗口。
+      // 先提交 Job/Attempt 终态，再通知当前进程中止 provider 创建。
       await Promise.all(timedOut.map((row) => interruptProvision(String(row.id))));
       return timedOut;
     },
