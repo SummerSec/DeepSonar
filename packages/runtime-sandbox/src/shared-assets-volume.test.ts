@@ -884,5 +884,6 @@ test("#1333 onProgress 只报真实复制：成功两次、拷贝失败不报完
       /synthetic copy failure/,
     );
     assert.deepEqual(phases, ["copy_started"], "拷贝失败不得报 copy_completed");
+    // 语义补充（#1333 r12）：进度只认 copy_completed，失败时调度侧不写库。
   });
 });
