@@ -10,8 +10,9 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
 }, async () => {
   process.env.AGENT_MODE = "fake";
   const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
-  const { autoRecoverJob, decideAndClaimRecovery, readRecoveryFacts, reconcileAutoRecovery,
-    RECOVERY_CLAIMED_ACTION, RECOVERY_RELEASED_ACTION, RECOVERY_RESUMED_ACTION } = await import("./auto-recovery.js");
+  const { readRecoveryFacts, recoveryAdmission, ptyRecoveryDeadline, RECOVERY_RESUMED_ACTION } = await import("./auto-recovery.js");
+  const { requeuePtyRecovery } = await import("../job-control/rerun.js");
+  const { humanExecutionStartedAt } = await import("../job-control/human-continuation-clock.js");
   const { recordRuntimeProcessEvidence } = await import("../../runtime-process-evidence.js");
 
   await withKnowledgeDatabase(async raw => {
@@ -21,7 +22,8 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
     await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'recovery')`;
     await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'recovery')`;
 
-    // Explicitly permitted synthetic fixtures only. Production defaults stay never.
+    // Synthetic safe flags exercise the independent effect-kind gate; they do
+    // NOT represent a valid production grant. Production defaults stay never.
     // Use the real host observation writer; cleanup audit fixtures reproduce the
     // durable schema, not a real sandbox destruction or Dispatcher execution.
     async function seed(options: {
@@ -101,12 +103,6 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
       const [row] = await sql`SELECT status FROM jobs WHERE id=${jobId}`;
       return String(row.status);
     }
-    const forbiddenPort = async () => { assert.fail("denied job must never reach enqueue"); };
-    // Do not use an exception alone to detect invocation: the implementation
-    // deliberately catches ambiguous port failures.
-    let forbiddenCalls = 0;
-    const deniedPort = async () => { forbiddenCalls += 1; return forbiddenPort(); };
-
     const stale = await seed({ oldAttempt: true });
     const staleFacts = await readRecoveryFacts(sql, stale.jobId);
     assert.equal(staleFacts?.currentPty, false);
@@ -123,69 +119,56 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
     ];
     const cancelled = await seed({ cancelled: true });
     for (const item of [...denied, cancelled]) {
-      assert.equal((await autoRecoverJob(sql, item.jobId, deniedPort)).resumed, false);
-      assert.equal(await audits(item.jobId, RECOVERY_CLAIMED_ACTION), 0);
+      const [before] = await sql`SELECT to_jsonb(j) AS state FROM jobs j WHERE id=${item.jobId}`;
+      const result = await requeuePtyRecovery(sql, item.jobId, item.attemptId);
+      assert.equal(result.kind, "not_resumable");
+      const [after] = await sql`SELECT to_jsonb(j) AS state FROM jobs j WHERE id=${item.jobId}`;
+      assert.deepEqual(after.state, before.state);
       assert.equal(await audits(item.jobId, RECOVERY_RESUMED_ACTION), 0);
-      assert.equal(await status(item.jobId), item === cancelled ? "cancelled" : "failed");
-    }
-    assert.equal(forbiddenCalls, 0);
-
-    const raced = await seed();
-    const claims = await Promise.all([decideAndClaimRecovery(sql, raced.jobId), decideAndClaimRecovery(sql, raced.jobId)]);
-    assert.equal(claims.filter(claim => claim?.verdict.action === "resume_once").length, 1);
-    assert.equal(await audits(raced.jobId, RECOVERY_CLAIMED_ACTION), 1);
-    assert.equal(await audits(raced.jobId, RECOVERY_RESUMED_ACTION), 0);
-
-    // Original four failing reconcile cases now have current, authorized PTY
-    // fixtures. Non-candidates are excluded; in-scope blocked jobs are skipped.
-    const candidate = await seed();
-    const unconfirmed = await seed({ cleanup: "none" });
-    const outOfScope = await seed();
-    const calls: string[] = [];
-    const enqueue = async (jobId: string, attemptId: string) => {
-      calls.push(jobId);
-      assert.equal(attemptId, candidate.attemptId);
-      // A test port, not Dispatcher: demonstrate observed DB state + receipt.
-      await sql`UPDATE jobs SET status='pending' WHERE id=${jobId}`;
-      return { kind: "ok" };
-    };
-    const reconciled = await reconcileAutoRecovery(sql, [candidate.jobId, unconfirmed.jobId, stale.jobId, raced.jobId], enqueue);
-    assert.deepEqual(calls, [candidate.jobId]);
-    assert.deepEqual(reconciled.resumed, [candidate.jobId]);
-    assert.ok(reconciled.skipped.some(item => item.jobId === unconfirmed.jobId));
-    assert.equal(await status(candidate.jobId), "pending");
-    assert.equal(await audits(candidate.jobId, RECOVERY_RESUMED_ACTION), 1);
-    assert.equal(await status(outOfScope.jobId), "failed");
-    assert.equal(await audits(outOfScope.jobId, RECOVERY_CLAIMED_ACTION), 0);
-
-    for (const kind of ["not_found", "not_resumable", "snapshot_stale", "target_authorization_blocked"]) {
-      const rejected = await seed();
-      const result = await reconcileAutoRecovery(sql, [rejected.jobId], async () => ({
-        kind, error_code: "GATEWAY_REQUEST_BUDGET_HISTORY_MISSING",
-      }));
-      assert.deepEqual(result.resumed, []);
-      assert.match(result.skipped[0]?.reason ?? "", /入队被拒/u);
-      assert.equal(await audits(rejected.jobId, RECOVERY_CLAIMED_ACTION), 1);
-      assert.equal(await audits(rejected.jobId, RECOVERY_RELEASED_ACTION), 1);
-      assert.equal(await audits(rejected.jobId, RECOVERY_RESUMED_ACTION), 0);
-      assert.equal(await status(rejected.jobId), "failed");
-      assert.equal((await decideAndClaimRecovery(sql, rejected.jobId))?.verdict.action, "resume_once");
     }
 
-    for (const port of [
-      async () => ({ kind: "cancelled" }),
-      async () => ({ kind: "ok" }), // receipt without state change is not success
-      async () => { throw new Error("ambiguous commit"); },
-    ]) {
-      const unknown = await seed();
-      const result = await reconcileAutoRecovery(sql, [unknown.jobId], port);
-      assert.deepEqual(result.resumed, []);
-      assert.match(result.skipped[0]?.reason ?? "", /结果不明/u);
-      assert.equal(await audits(unknown.jobId, RECOVERY_CLAIMED_ACTION), 1);
-      assert.equal(await audits(unknown.jobId, RECOVERY_RELEASED_ACTION), 0);
-      assert.equal(await audits(unknown.jobId, RECOVERY_RESUMED_ACTION), 0);
-      assert.equal(await status(unknown.jobId), "failed");
-      assert.equal((await decideAndClaimRecovery(sql, unknown.jobId))?.verdict.action, "needs_human");
+    const synthetic = await seed();
+    const facts = await readRecoveryFacts(sql, synthetic.jobId);
+    assert.equal(facts?.currentPty, true);
+    assert.equal(facts?.oldExecutionExited, true);
+    assert.equal(facts?.replayAuthorized, true);
+    assert.equal(facts?.effectKindsAuthorized, false);
+    assert.match(recoveryAdmission(facts, synthetic.attemptId).reason, /效果类型未声明/u);
+    const races = await Promise.all([
+      requeuePtyRecovery(sql, synthetic.jobId, synthetic.attemptId),
+      requeuePtyRecovery(sql, synthetic.jobId, synthetic.attemptId),
+    ]);
+    for (const result of races) {
+      assert.equal(result.kind, "not_resumable");
+      if (result.kind === "not_resumable") assert.match(result.reason ?? "", /效果类型未声明/u);
     }
+    assert.equal(await status(synthetic.jobId), "failed");
+    assert.equal(await audits(synthetic.jobId, RECOVERY_RESUMED_ACTION), 0);
+
+    const wrongOwner = await requeuePtyRecovery(sql, synthetic.jobId, randomUUID());
+    assert.equal(wrongOwner.kind, "not_resumable");
+    if (wrongOwner.kind === "not_resumable") assert.match(wrongOwner.reason ?? "", /归属已改变/u);
+
+    // The real running-clock entry must not turn a preserved deadline into
+    // now + timeout. This synthetic receipt isolates deadline consumption;
+    // it is not evidence of a successful production recovery.
+    const clock = await seed({ defaultPolicy: true });
+    const next = randomUUID();
+    await sql`INSERT INTO job_attempts (id,job_id,attempt_no,status,phase)
+      VALUES (${next},${clock.jobId},2,'active','preparing')`;
+    const [deadline] = await sql`UPDATE jobs SET execution_deadline_at=now()+interval '1 minute'
+      WHERE id=${clock.jobId} RETURNING execution_deadline_at`;
+    const original = new Date(deadline.execution_deadline_at).toISOString();
+    await sql`INSERT INTO audit_logs (actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+      VALUES ('system','scheduler',${RECOVERY_RESUMED_ACTION},${projectId},'job',${clock.jobId},'ok',
+        ${sql.json({ schema: "deepsonar.pty-recovery/v1", job_id: clock.jobId, attempt_id: clock.attemptId,
+          target_attempt_no: 2, deadline: original })})`;
+    assert.equal(await ptyRecoveryDeadline(sql, clock.jobId, clock.attemptId), null);
+    assert.equal(await ptyRecoveryDeadline(sql, clock.jobId, next), Date.parse(original));
+    await humanExecutionStartedAt(sql, clock.jobId, next);
+    const [running] = await sql`SELECT execution_deadline_at FROM jobs WHERE id=${clock.jobId}`;
+    assert.ok(new Date(running.execution_deadline_at).getTime() <= Date.parse(original));
+    await sql`UPDATE jobs SET execution_deadline_at=now()-interval '1 second' WHERE id=${clock.jobId}`;
+    await assert.rejects(humanExecutionStartedAt(sql, clock.jobId, next), /PTY_RECOVERY_DEADLINE_EXHAUSTED/u);
   });
 });

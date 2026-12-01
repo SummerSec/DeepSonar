@@ -378,7 +378,7 @@ OpenSandbox 创建熔断半开恢复独立限制为一个 claimed/provisioning �
 
 宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定原 Job/Attempt/Sandbox/Process/agent_run 审计引用。先提交旧凭据撤销与 pending 清理记录，再以相同锁序重核并有界销毁；持久指定 worker 的消失确认才可结清精确原终态 marker。失败、超时和提交失败保留归属，独立 unknown 与历史无证据 run 不泛清。实际 caller 与 OOM 未核实分开，现有 Job 详情按需展示证据和恢复限制。详细字段、测试入口及剩余范围见 [CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
 
-**#1181 恢复准入候选（待最终 SHA 验证，未接入生产自动恢复）**：仅对明确范围内 Job 读取最新 Attempt 的精确宿主 PTY 传输观察和同一 effect 的清理审计，且必须同时满足持久 Attempt/effect `replay_policy=safe`、无未知效果、未取消、剩余截止时间与一次性许可。普通错误文本、历史 Attempt、无绑定的清理标记及默认 `never` 不授予许可。占位、拒绝释放和实际入队成功审计分别记录；结果不明保留占位。Reaper 仍只执行原有清理与终态收敛，不扫描历史 Job 自动重跑；真实 Dispatcher 同事务准入、合法 checkpoint、预算及晚回执端到端回归仍是 #1181 的未交付项。
+**#1181 恢复准入候选（待最终 SHA 验证，尚无生产自动触发）**：真实 `requeuePtyRecovery` 复用 `requeueJob` 的 Dispatcher admission、Canvas → 预算根 → Job → Attempt → effect 锁序，在同一事务核验当前宿主 PTY 与清理归属、持久 `safe`、效果类型允许名单、取消、一次性许可、原截止时间及已封存断点；不使用替代入队端口。仅入队事务成功时写恢复审计，后继 Attempt 的 provision 与执行计时受原硬期限约束。当前内核仅 `sandbox_destroy` 声明可安全重放，`agent_run` 仍明确禁止；合成 `safe` 行不能成为生产许可。Reaper 不扫描历史 Job 自动重跑，既有清理不变。合法的 Job 级断点/重放许可协议、真实正向 Dispatcher 与晚回执端到端验收仍属 #1181 未交付范围。
 
 ## 普通文本凭据出口（#1032）
 

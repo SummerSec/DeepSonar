@@ -1,4 +1,5 @@
 import { lockContinuationBudget } from "./continuation-budget.js";
+import { readRecoveryFacts, recoveryAdmission, RECOVERY_RESUMED_ACTION } from "../job-lifecycle/auto-recovery.js";
 
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
 import { freezeSnapshotEnvironment, readFrozenEnvironment, type FrozenEnvironment } from "../../snapshot-environment.js";
@@ -405,9 +406,25 @@ export async function requeueJob(
   jobId: string,
   mode: "resume-frozen" | "rerun-current",
   humanRequestId?: string,
-  options?: { abandonCheckpoint?: boolean; preserveDeadline?: boolean },
+  options?: { abandonCheckpoint?: boolean },
 ): Promise<RequeueJobResult> {
-  const result = await sql.begin(async (rawTx) => {
+  return requeueJobInternal(sql, jobId, mode, humanRequestId, options);
+}
+
+/** Host-only entry: explicit current Attempt, no public route or historical sweep. */
+export async function requeuePtyRecovery(db: typeof sql, jobId: string, attemptId: string): Promise<RequeueJobResult> {
+  if (!attemptId) throw new Error("PTY_RECOVERY_ATTEMPT_REQUIRED");
+  return requeueJobInternal(db, jobId, "resume-frozen", undefined, { recoveryAttemptId: attemptId });
+}
+
+async function requeueJobInternal(
+  db: typeof sql,
+  jobId: string,
+  mode: "resume-frozen" | "rerun-current",
+  humanRequestId?: string,
+  options?: { abandonCheckpoint?: boolean; recoveryAttemptId?: string },
+): Promise<RequeueJobResult> {
+  const result = await db.begin(async (rawTx) => {
     // SAFETY: postgres.js hands the transaction handle the same tagged-template
     // interface as `sql`; the assertion only widens the transaction type.
     const tx = rawTx as unknown as typeof sql;
@@ -445,7 +462,7 @@ export async function requeueJob(
     catch { return { kind: "not_resumable" as const, status: "failed", error_code: "CONTINUATION_EXECUTION_SUPERSEDED" }; }
     const [job] = await tx`
       SELECT id, project_id, canvas_id, finding_id, type, status, payload_json,
-             agent_snapshot_json, sandbox_id, priority, timeout_sec
+             agent_snapshot_json, sandbox_id, priority, timeout_sec, execution_deadline_at
       FROM jobs WHERE id = ${jobId} FOR UPDATE`;
     if (!job) return { kind: "not_found" as const };
     const status = String(job.status);
@@ -466,6 +483,15 @@ export async function requeueJob(
       return { kind: "not_resumable" as const, status, provenance };
     }
     await tx`SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no FOR UPDATE`;
+    const recoveryAttemptId = options?.recoveryAttemptId;
+    if (recoveryAttemptId) {
+      await tx`SELECT id FROM job_attempt_effects WHERE job_id=${jobId} ORDER BY id FOR UPDATE`;
+      const verdict = recoveryAdmission(await readRecoveryFacts(tx, jobId), recoveryAttemptId);
+      if (verdict.action !== "resume_once") return {
+        kind: "not_resumable" as const, status, provenance,
+        error_code: "PTY_RECOVERY_NOT_AUTHORIZED", reason: verdict.reason,
+      };
+    }
     // #1223：断点封存失败时若不给出口，Job 会永久停在 waiting_human。这里只接受显式声明
     // 「按当前配置重新执行、不继承旧现场」，且只在断点确实不可用时生效。
     const abandonCheckpoint = mode === "rerun-current" && options?.abandonCheckpoint === true;
@@ -518,6 +544,14 @@ export async function requeueJob(
     if(!abandonCheckpoint&&(continuation?.blocker||(status==='waiting_human'&&!humanRequestId))) return {
       kind:"not_resumable" as const,status,provenance,error_code:continuation?.blocker??"HUMAN_REPLY_REQUIRED",
       reason:"人工回复和可校验断点均须通过当前续做准入。",
+    };
+
+    // A failed run may only resume an already sealed, owner-bound checkpoint.
+    // Never treat a clean sandbox or a settled ledger as a checkpoint.
+    if (recoveryAttemptId && (!continuation?.request || continuation.blocker)) return {
+      kind: "not_resumable" as const, status, provenance,
+      error_code: "PTY_RECOVERY_CHECKPOINT_REQUIRED",
+      reason: "自动恢复必须通过既有断点、回复及执行归属准入",
     };
 
     let currentSnapshot: AgentRuntimeSnapshot;
@@ -629,8 +663,8 @@ export async function requeueJob(
       heartbeat_at: null,
     });
     if (!transitioned) throw new RecoveryTransitionError(jobId, status, provenance);
-    // #1181：自动恢复沿用原截止时间，只有人工重跑才清空。
-    if (!options?.preserveDeadline) await tx`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${jobId}`;
+    // #1181: only the explicit host recovery entry retains its original hard deadline.
+    if (!recoveryAttemptId) await tx`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${jobId}`;
     if(continuation?.request) {
       const [latest]=await tx`SELECT id,attempt_no FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
       const generationId=randomUUID();
@@ -658,6 +692,18 @@ export async function requeueJob(
     await tx`
       UPDATE canvas_nodes SET status = 'pending', updated_at = now()
       WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})`;
+    if (recoveryAttemptId) {
+      // This audit, the checkpoint generation, and pending become visible in
+      // the same commit. A lost COMMIT response cannot create a second run.
+      const [boundary] = await tx`SELECT j.execution_deadline_at, a.attempt_no
+        FROM jobs j JOIN job_attempts a ON a.job_id=j.id AND a.id=${recoveryAttemptId}
+        WHERE j.id=${jobId} AND j.execution_deadline_at>clock_timestamp()`;
+      if (!boundary) throw new RecoveryTransitionError(jobId, status, provenance);
+      await tx`INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, result, after_json)
+        VALUES ('system', 'scheduler', ${RECOVERY_RESUMED_ACTION}, ${String(job.project_id)}, 'job', ${jobId}, 'ok',
+          ${tx.json({ schema: "deepsonar.pty-recovery/v1", job_id: jobId, attempt_id: recoveryAttemptId,
+            target_attempt_no: Number(boundary.attempt_no) + 1, deadline: new Date(boundary.execution_deadline_at).toISOString() })})`;
+    }
     await tx`SELECT pg_notify('deepsonar_jobs', ${mode})`;
 
     return {

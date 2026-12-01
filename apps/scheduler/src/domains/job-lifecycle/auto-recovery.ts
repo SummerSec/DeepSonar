@@ -1,11 +1,10 @@
 /**
- * #1181: staged recovery admission. No background scan or default production
- * enqueue port: until the Dispatcher transaction/checkpoint contract is proven,
- * callers must supply an explicitly scoped set of Jobs and a database-local port.
- * Cleanup evidence is not replay authorization.
+ * #1181: durable PTY recovery facts. Only the real requeue transaction may
+ * consume this admission; a cleanup receipt is not permission to replay.
  */
 import type { sql } from "../../db.js";
-import { decideReplay, replayRuleFor, type ReplayVerdict } from "./replay-licence.js";
+import { SAFE_REPLAY_EFFECT_KINDS } from "../job-attempt/model.js";
+import { decideReplay, type ReplayVerdict } from "./replay-licence.js";
 
 export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
 export const RECOVERY_CLAIMED_ACTION = "job.recovery_claimed";
@@ -17,6 +16,7 @@ export interface RecoveryFacts {
   currentPty: boolean;
   eligibleState: boolean;
   replayAuthorized: boolean;
+  effectKindsAuthorized: boolean;
   oldExecutionExited: boolean;
   alreadyResumed: boolean;
   unknownExternalEffect: boolean;
@@ -29,6 +29,7 @@ interface FactRow {
   current_pty: boolean;
   eligible_state: boolean;
   replay_authorized: boolean;
+  effect_kinds_authorized: boolean;
   cleanup_confirmed: boolean;
   unknown_effect: boolean;
   resumed: boolean;
@@ -87,6 +88,10 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
       COALESCE(latest.replay_policy = 'safe' AND NOT EXISTS (
         SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id AND e.replay_policy <> 'safe'
       ), false) AS replay_authorized,
+      NOT EXISTS (
+        SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id
+          AND e.effect_kind <> ALL(${[...SAFE_REPLAY_EFFECT_KINDS]}::text[])
+      ) AS effect_kinds_authorized,
       EXISTS (SELECT 1 FROM interrupted WHERE cleanup IS NOT NULL) AS cleanup_confirmed,
       EXISTS (SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id
         AND e.status IN ('effect_pending','unknown')) AS unknown_effect,
@@ -112,108 +117,47 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
     currentPty: row.current_pty === true,
     eligibleState: row.eligible_state === true,
     replayAuthorized: row.replay_authorized === true,
+    effectKindsAuthorized: row.effect_kinds_authorized === true,
     oldExecutionExited: row.cleanup_confirmed === true,
     alreadyResumed: row.resumed === true || Number(row.attempt_no ?? 1) > 1,
     unknownExternalEffect: row.unknown_effect === true,
   };
 }
 
-export interface RecoveryDecision {
-  verdict: ReplayVerdict;
-  facts: RecoveryFacts;
-  claimId?: string;
-}
-
-function admission(facts: RecoveryFacts): ReplayVerdict {
+/** Caller holds Dispatcher admission, Canvas, budget root, Job, Attempt and effect locks. */
+export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId: string): ReplayVerdict {
   const denied = (reason: string): ReplayVerdict => ({ action: "needs_human", reason });
+  if (!facts || facts.attemptId !== expectedAttemptId) return denied("执行归属已改变");
   if (!facts.currentPty) return denied("无法确认当前执行因 PTY 传输中断");
   if (!facts.eligibleState) return denied("任务状态、取消标记、资源或截止时间不允许恢复");
   if (!facts.replayAuthorized) return denied("缺少持久重放许可（replay_policy=never 或未授权）");
-  return decideReplay(facts);
+  const verdict = decideReplay(facts);
+  if (verdict.action !== "resume_once") return verdict;
+  // A SQL row cannot override the effect-kind contract. In particular the
+  // current kernel does not declare agent_run safe, even if a fixture sets it.
+  if (!facts.effectKindsAuthorized) return denied("效果类型未声明安全重放能力");
+  return verdict;
 }
 
-export async function decideAndClaimRecovery(db: typeof sql, jobId: string): Promise<RecoveryDecision | null> {
-  return db.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
-    await tx`SELECT pg_advisory_xact_lock(hashtext(${`recovery-licence:${jobId}`}))`;
-    // Follow canonical Canvas -> Job -> Attempt -> effects order.
-    const [locator] = await tx`SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
-    if (!locator?.canvas_id) return null;
-    await tx`SELECT id FROM canvases WHERE id = ${String(locator.canvas_id)} FOR UPDATE`;
-    await tx`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`;
-    await tx`SELECT id FROM job_attempts WHERE job_id = ${jobId} ORDER BY attempt_no FOR UPDATE`;
-    await tx`SELECT id FROM job_attempt_effects WHERE job_id = ${jobId} ORDER BY id FOR UPDATE`;
-    const facts = await readRecoveryFacts(tx, jobId);
-    if (!facts) return null;
-    const verdict = admission(facts);
-    if (verdict.action !== "resume_once") return { verdict, facts };
-    const [claimed] = await tx`
-      INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, result, after_json)
-      VALUES ('system', 'scheduler', ${RECOVERY_CLAIMED_ACTION}, 'job', ${jobId}, 'ok',
-        ${tx.json({ job_id: jobId, attempt_id: facts.attemptId, type: facts.type, rule: replayRuleFor(facts.type) })})
-      RETURNING id`;
-    if (!claimed) throw new Error("RECOVERY_CLAIM_MISSING");
-    return { verdict, facts, claimId: String(claimed.id) };
-  });
-}
-
-export interface AutoRecoveryResult {
-  resumed: boolean;
-  reason: string;
-}
-
-export type RequeueOutcome = { kind?: string } & Record<string, unknown>;
-/** Explicit staging port; must operate on the supplied isolated DB and attempt. */
-export type RequeuePort = (jobId: string, attemptId: string) => Promise<RequeueOutcome | void>;
-const REJECTED_KINDS = new Set(["not_found", "not_resumable", "snapshot_stale", "target_authorization_blocked"]);
-
-export async function autoRecoverJob(db: typeof sql, jobId: string, requeue: RequeuePort): Promise<AutoRecoveryResult> {
-  const decision = await decideAndClaimRecovery(db, jobId);
-  if (!decision) return { resumed: false, reason: "任务不存在或缺少 Canvas" };
-  if (decision.verdict.action !== "resume_once") return { resumed: false, reason: decision.verdict.reason };
-  const { claimId, facts } = decision;
-  if (!claimId || !facts.attemptId) return { resumed: false, reason: "结果不明，需人工确认" };
-
-  const writeAudit = async (action: string) => {
-    await db`INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, result, after_json)
-      VALUES ('system', 'scheduler', ${action}, 'job', ${jobId}, 'ok',
-        ${db.json({ job_id: jobId, attempt_id: facts.attemptId, claim_id: claimId })})`;
-  };
-  try {
-    const outcome = await requeue(jobId, facts.attemptId);
-    const kind = outcome?.kind;
-    if (kind && REJECTED_KINDS.has(kind)) {
-      await writeAudit(RECOVERY_RELEASED_ACTION);
-      return { resumed: false, reason: `入队被拒：${typeof outcome?.error_code === "string" ? outcome.error_code : kind}` };
-    }
-    if (kind !== "ok") return { resumed: false, reason: "结果不明，需人工确认：返回不是 kind=ok" };
-    // A fake success receipt cannot be used as evidence of a state transition.
-    const [state] = await db`SELECT j.status, (SELECT id::text FROM job_attempts
-      WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS attempt_id
-      FROM jobs j WHERE j.id = ${jobId}`;
-    if (state?.status !== "pending" || state.attempt_id !== facts.attemptId) {
-      return { resumed: false, reason: "结果不明，需人工确认：未确认原执行入队" };
-    }
-    await writeAudit(RECOVERY_RESUMED_ACTION);
-    return { resumed: true, reason: decision.verdict.reason };
-  } catch {
-    // Unknown commit or audit outcome must retain the claim; never imply success.
-    return { resumed: false, reason: "结果不明，需人工确认" };
+/** The durable receipt applies to one successor, not a future manual rerun. */
+export async function ptyRecoveryDeadline(db: typeof sql, jobId: string, attemptId: string): Promise<number | null> {
+  const [receipt] = await db`
+    SELECT l.after_json->>'deadline' AS deadline, j.execution_deadline_at
+    FROM jobs j JOIN job_attempts a ON a.job_id=j.id AND a.id=${attemptId}
+    JOIN audit_logs l ON l.project_id=j.project_id AND l.resource_type='job' AND l.resource_id=j.id::text
+      AND l.actor_type='system' AND l.actor_id='scheduler' AND l.result='ok'
+      AND l.action=${RECOVERY_RESUMED_ACTION}
+      AND l.after_json->>'schema'='deepsonar.pty-recovery/v1'
+      AND l.after_json->>'target_attempt_no'=a.attempt_no::text
+    WHERE j.id=${jobId}
+    ORDER BY l.id DESC LIMIT 1`;
+  if (!receipt) return null;
+  const deadline = Date.parse(String(receipt.deadline));
+  const stored = receipt.execution_deadline_at ? new Date(receipt.execution_deadline_at).getTime() : NaN;
+  if (!Number.isFinite(deadline) || !Number.isFinite(stored) || stored > deadline) {
+    throw new Error("PTY_RECOVERY_DEADLINE_INVALID");
   }
-}
-
-/** No historical sweep. The caller must supply a bounded, explicitly authorized scope. */
-export async function reconcileAutoRecovery(
-  db: typeof sql, jobIds: readonly string[], requeue: RequeuePort,
-): Promise<{ resumed: string[]; skipped: { jobId: string; reason: string }[] }> {
-  const resumed: string[] = [];
-  const skipped: { jobId: string; reason: string }[] = [];
-  for (const jobId of new Set(jobIds)) {
-    const facts = await readRecoveryFacts(db, jobId);
-    if (!facts?.currentPty || facts.alreadyResumed) continue;
-    const result = await autoRecoverJob(db, jobId, requeue);
-    if (result.resumed) resumed.push(jobId);
-    else skipped.push({ jobId, reason: result.reason });
-  }
-  return { resumed, skipped };
+  const hardDeadline = Math.min(deadline, stored);
+  if (hardDeadline <= Date.now()) throw new Error("PTY_RECOVERY_DEADLINE_EXHAUSTED");
+  return hardDeadline;
 }
