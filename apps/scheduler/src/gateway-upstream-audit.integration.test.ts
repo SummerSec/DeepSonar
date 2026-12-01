@@ -142,14 +142,19 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     await sql`CREATE OR REPLACE FUNCTION fixture_fail_upstream_audit() RETURNS trigger AS $$
       BEGIN IF NEW.action = 'gateway.upstream_error' THEN RAISE EXCEPTION 'fixture: audit blocked'; END IF; RETURN NEW; END;
       $$ LANGUAGE plpgsql`;
-    await sql`CREATE TRIGGER fixture_fail_upstream_audit BEFORE INSERT ON audit_logs
-      FOR EACH ROW EXECUTE FUNCTION fixture_fail_upstream_audit()`;
     try {
+      // 先取一次「无触发器」的对照响应，再让审计失败，逐字比对状态与响应体。
       mode = "plain";
+      const controlJob = await createJob();
+      const control = await send(controlJob.id, randomUUID());
+      assert.equal(control.statusCode, 400, "对照组本身必须先拿到上游 400");
+
+      await sql`CREATE TRIGGER fixture_fail_upstream_audit BEFORE INSERT ON audit_logs
+        FOR EACH ROW EXECUTE FUNCTION fixture_fail_upstream_audit()`;
       const blockedJob = await createJob();
       const blocked = await send(blockedJob.id, randomUUID());
-      assert.equal(blocked.statusCode, 400, "审计写失败不得改变上游响应状态");
-      assert.equal(blocked.body.includes(marker), true, "响应体仍由上游决定并原样透传，审计失败不改变它");
+      assert.equal(blocked.statusCode, control.statusCode, "审计写失败不得改变上游响应状态");
+      assert.equal(blocked.body, control.body, "审计失败不得改变响应体（仍由上游决定）");
     } finally {
       await sql`DROP TRIGGER fixture_fail_upstream_audit ON audit_logs`;
       await sql`DROP FUNCTION fixture_fail_upstream_audit()`;
