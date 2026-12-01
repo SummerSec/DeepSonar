@@ -1102,10 +1102,10 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
             // SAFETY: shared_assets 的公开形状就是记录数组（快照由共享资产投影写入）。
             assets: frozenAssets as unknown as Array<Record<string, unknown>>,
           }),
+          // 进度来自真实拷贝：docker cp 发起前与完成后各记一次；等锁、准备中与失败都不写。
+          onProgress: () => { void noteCopyProgress().catch(() => {}); },
         });
       } finally {}
-      // 只有拷贝真正成功才补最后一次进度：抛异常时不会走到这里，失败不得被记成进度。
-      await noteCopyProgress().catch(() => {});
     }
     await sharedAssetsPreparation?.assertCurrent();
     if (useReal) {
