@@ -65,4 +65,3 @@ test("#1321 建议下架计数如实透传，本片不产出候选结论", () =>
   // 评审 r8：反馈里的 retire 只是建议，没有独立采用事件，因此不再输出「已确认资格」。
   assert.equal(Object.hasOwn(five, "retirement_candidate"), false, "不得输出候选结论");
 });
-
