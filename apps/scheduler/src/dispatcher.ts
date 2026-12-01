@@ -179,11 +179,10 @@ import {
   assertOpenSandboxCreateAdmission, OpenSandboxCreateAdmissionExpiredError,
 } from "./opensandbox-create-circuit.js";
 import {
-  OPENSANDBOX_PTY_CIRCUIT_OPEN,
-  isOpenSandboxPtyTransportFailure,
+  OPENSANDBOX_PTY_OBSERVED,
+  isOpenSandboxPtyTransportError,
   notePtyTransportFailure,
-  ptyCircuitAllowsClaim,
-  ptyCircuitStatus,
+  ptyHostStatus,
 } from "./opensandbox-pty-circuit.js";
 import {
   OPENSANDBOX_UPLOAD_CIRCUIT_OPEN,
@@ -652,11 +651,6 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       return [];
     }
     createProbe = createCircuitProbeFor(createAdmission); // bound here, not sampled at outcome time
-    // #1339：PTY 传输失败同样按短窗口熔断，避免一次宿主抖动连续丢多个 Job。
-    if (!ptyCircuitAllowsClaim()) {
-      console.error(`[dispatcher] ${OPENSANDBOX_PTY_CIRCUIT_OPEN} state=${ptyCircuitStatus().state}: new claims paused`);
-      return [];
-    }
   }
   type ClaimPage = { claimed: { id: string }[]; more: boolean };
   const skippedProjects: string[] = [];
@@ -1360,8 +1354,17 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       : null;
     // 对执行器边界后的限流错误保留稳定、低基数观测，不序列化事件正文。
     const classified = classifyDispatcherFailure(e);
-    // #1339：只有 PTY 传输失败进入短窗口熔断；其它失败仍按既有分类处理。
-    if (isOpenSandboxPtyTransportFailure(rawMessage)) notePtyTransportFailure();
+    // #1339：只对结构化 PTY 传输错误做按宿主观测（不改准入、不改任务状态）。
+    if (isOpenSandboxPtyTransportError(e)) {
+      // dispatcher 侧没有可信的宿主标识来源，先记 unknown；接入宿主维度后再细化。
+      const meta = details?.metadata as { host?: unknown } | undefined;
+      const host = typeof meta?.host === "string" ? meta.host : "unknown";
+      notePtyTransportFailure(host);
+      const status = ptyHostStatus(host);
+      if (status.flagged) {
+        console.error(`[dispatcher] ${OPENSANDBOX_PTY_OBSERVED} host=${status.host} failures=${status.failures} window_ms=${status.last_at ?? "none"}`);
+      }
+    }
     const failureReason = classified.reason;
     const formatted = e instanceof RuntimeImageNotReadyError
       ? classified.message
