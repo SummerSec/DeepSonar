@@ -152,7 +152,16 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     // 但成功反馈是**昨天**写的。正确实现取反馈时间 → not_elapsed；若错用读取时间 → elapsed。
     const longAgo = new Date(Date.now() - 500 * 86_400_000).toISOString();
     const yesterday = new Date(Date.now() - 86_400_000).toISOString();
-    await db`UPDATE global_settings SET rules_json = ${db.json({ knowledge_retirement_enabled_at: longAgo } as never)} WHERE id = 'global'`;
+    // 走 PATCH /global-settings 内部同一个生产合并函数（RulesPatch 是开放记录，scrub 只清理已废弃别名），
+    // 不用手拼 JSON —— 这样「平台受管规则补丁」这条路径本身也被覆盖到。
+    const { mergeGlobalRulesPatch } = await import("../../core.js");
+    const [settingsBefore] = await db<{ rules_json: Record<string, unknown> | null }[]>`
+      SELECT rules_json FROM global_settings WHERE id = 'global'`;
+    const mergedRules = mergeGlobalRulesPatch(settingsBefore?.rules_json ?? {}, {
+      knowledge_retirement_enabled_at: longAgo,
+    });
+    assert.ok("knowledge_retirement_enabled_at" in mergedRules, "受管规则合并不得擦掉启用日字段");
+    await db`UPDATE global_settings SET rules_json = ${db.json(mergedRules as never)} WHERE id = 'global'`;
     await db`UPDATE project_knowledge_versions SET created_at = now() - interval '400 days' WHERE id = ${versionId}`;
     await usage(await mkJob(), "success", null, "reuse", { recordedAt: yesterday, readDaysAgo: 400 });
     const freshRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
