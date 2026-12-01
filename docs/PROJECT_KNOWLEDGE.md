@@ -209,10 +209,10 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 知识列表按**版本**返回 `eligibility`，只是投影，不写库、不触发任何下架动作：
 
-- `negative_distinct_tasks`：**确认采用后评为无用**的独立根任务数——条件是 `outcome='failure'` 且 `next_action='retire'` 且 `reason` 非空白，按 `count(DISTINCT COALESCE(jobs.budget_owner_job_id, usages.job_id))` 去重（同一根任务下的重试/续做只算一次）。一般失败、建议修订（`next_action='revise'`/`'reevaluate'`）与旧的无理由失败都**不计入**淘汰负评，只在反馈统计里可见；
+- `negative_distinct_tasks`：**建议下架**的独立根任务数（反馈里的 `next_action='retire'` 只是建议，没有独立采用事件，因此它不是「已确认无用」）——条件是 `outcome='failure'` 且 `next_action='retire'` 且 `reason` 非空白，按 `count(DISTINCT COALESCE(jobs.budget_owner_job_id, usages.job_id))` 去重（同一根任务下的重试/续做只算一次）。一般失败、建议修订（`next_action='revise'`/`'reevaluate'`）与旧的无理由失败都**不计入**淘汰负评，只在反馈统计里可见；
 - `last_success_feedback_at`：最近一次显式 `success` 评价所关联**读记录**的时间（无则 `null`）。这是读记录时间，**不是采用时间**，不能当作「最后确认使用」；
 - `idle_days` / `idle_status` / `idle_basis`：闲置以 `max(规则启用日, 当前活动版本落地日)` 起算。规则启用日目前是本片常量 `KNOWLEDGE_RETIREMENT_EFFECTIVE_AT`，因此该期间 `idle_basis='provisional'`、`idle_status` 强制为 `unproven`；没有可靠的历史数据时**不做代理推断**（不用条目年龄或读记录时间顶替）；
-- `retirement_candidate`：`negative_distinct_tasks >= 5`，或「`idle_status='elapsed'` 且 `idle_basis='confirmed'`」——未证实的闲置**不会**把候选置真，只看布尔值的客户端不会把推断当结论。两个阈值是本片内置常量（`KNOWLEDGE_RETIRE_NEGATIVE_TASKS` / `KNOWLEDGE_RETIRE_IDLE_DAYS`），项目级覆盖、读数按版本收窄与自动下架动作留待后续评审。
+- 本片不产出「已确认资格/淘汰候选」结论：当前数据无法区分「只读过就建议下架」与「实际采用后确认无用」，采用证据可验证后再打开候选判定。阈值仍是内置常量（`KNOWLEDGE_RETIRE_NEGATIVE_TASKS` / `KNOWLEDGE_RETIRE_IDLE_DAYS`）。
 
 刻意没做：不自动改 `status`、不写审计、不做物理回收；`revoked`（安全撤回）与 `retired`（业务淘汰）的语义保持原样。
 

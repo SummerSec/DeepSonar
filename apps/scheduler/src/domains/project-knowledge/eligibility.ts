@@ -31,13 +31,13 @@ export type EligibilityInput = {
 };
 
 export type Eligibility = {
+  /** 建议下架的独立根任务数（feedback: failure + next_action=retire + 有效原因）；不代表已确认采用。 */
   negative_distinct_tasks: number;
   last_success_feedback_at: string | null;
   idle_status: IdleStatus;
   idle_days: number | null;
   /** 启用日仍是代码里写死的临时值时为 provisional，不得当成已核实结论。 */
   idle_basis: "provisional" | "confirmed";
-  retirement_candidate: boolean;
 };
 
 const DAY_MS = 86_400_000;
@@ -61,8 +61,6 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
     idle_status: idleStatus,
     idle_days: idleDays,
     idle_basis: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT_PROVISIONAL ? "provisional" : "confirmed",
-    // 闲置未证实时不参与候选：只保留独立、可靠的负评门槛（评审 r4）。
-    retirement_candidate: input.negativeDistinctTasks >= KNOWLEDGE_RETIRE_NEGATIVE_TASKS
-      || (idleStatus === "elapsed" && !provisional),
+
   };
 }

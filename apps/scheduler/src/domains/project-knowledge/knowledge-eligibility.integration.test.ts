@@ -69,7 +69,6 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     let generalRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     let generalRow = generalRes.json().items.find((entry: { id: string }) => entry.id === itemId);
     assert.equal(generalRow.eligibility.negative_distinct_tasks, 0, "建议修订的失败不得计入淘汰负评");
-    assert.equal(generalRow.eligibility.retirement_candidate, false, "建议修订不得让条目变成候选");
     // 同一根任务下的 5 个 Job 各失败一次：只算一个独立根任务，不得成为候选。
     for (let i = 0; i < 5; i += 1) await usage(await mkJob(owner.jobId), "failure");
     let res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
@@ -77,14 +76,12 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     let row = res.json().items.find((entry: { id: string }) => entry.id === itemId);
     assert.ok(row, "列表必须返回该条目");
     assert.equal(row.eligibility.negative_distinct_tasks, 1, "同一根的多个 Job 只算一次");
-    assert.equal(row.eligibility.retirement_candidate, false, "单任务失败不足以成为候选");
 
     // 再补 4 个不同根的失败：满 5 个根才候选。
     for (let i = 0; i < 4; i += 1) await usage(await mkJob(), "failure");
     res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     row = res.json().items.find((entry: { id: string }) => entry.id === itemId);
     assert.equal(row.eligibility.negative_distinct_tasks, 5);
-    assert.equal(row.eligibility.retirement_candidate, true);
 
     // 一次显式正面评价：记录最后确认使用时间，且不改变条目状态。
     await usage(await mkJob(), "success", "实测可用", "reuse");
@@ -114,7 +111,6 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     assert.equal(oldRow.eligibility.idle_days, 0, "刚发布的版本天数从落地日起算");
     assert.equal(oldRow.eligibility.idle_status, "unproven", "启用日 provisional 时闲置不给确定结论");
     assert.equal(oldRow.eligibility.idle_basis, "provisional");
-    assert.equal(oldRow.eligibility.retirement_candidate, false, "旧条目 + 单条负评不构成候选（负评门槛是 5）");
 
     // 评审 r6：五个独立根任务的失败，如果都没有有效原因，仍然是 0 票、非候选。
     const bareItemId = randomUUID(), bareVersionId = randomUUID();
@@ -134,7 +130,6 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
     const bareRow = res.json().items.find((entry: { id: string }) => entry.id === bareItemId);
     assert.equal(bareRow.eligibility.negative_distinct_tasks, 0, "五个无理由失败仍为 0 票");
-    assert.equal(bareRow.eligibility.retirement_candidate, false, "无理由失败不得把条目变成候选");
 
     // 详情接口同一口径（活跃版本），避免列表与详情给出不同结论。
     const detailRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${itemId}` });
@@ -144,8 +139,6 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     const listRow = res.json().items.find((entry: { id: string }) => entry.id === itemId);
     assert.equal(detailEligibility.negative_distinct_tasks, listRow.eligibility.negative_distinct_tasks,
       "详情与列表的独立任务负评数必须一致");
-    assert.equal(detailEligibility.retirement_candidate, listRow.eligibility.retirement_candidate,
-      "详情与列表的候选结论必须一致");
     assert.equal(detailEligibility.idle_status, listRow.eligibility.idle_status, "闲置三态也必须一致");
     await app.close();
   });
