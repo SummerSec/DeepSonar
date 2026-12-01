@@ -26,7 +26,8 @@ export const REPLAY_KEEPS_CANVAS = true;
 export const REPLAY_RESETS_BUDGET = false;
 
 export function replayRuleFor(type: string): ReplayRule {
-  return REPLAY_RULES[type] ?? "never";
+  return typeof type === "string" && Object.hasOwn(REPLAY_RULES, type) && REPLAY_RULES[type] === "once"
+    ? "once" : "never";
 }
 
 export interface ReplayFacts {
@@ -44,7 +45,7 @@ export type ReplayVerdict =
   | { action: "needs_human"; reason: string };
 
 export function decideReplay(facts: ReplayFacts): ReplayVerdict {
-  if (replayRuleFor(facts.type) === "never") {
+  if (replayRuleFor(facts.type) !== "once") {
     return { action: "needs_human", reason: `Job 类型 ${facts.type} 未声明可重放` };
   }
   if (facts.alreadyResumed) {
