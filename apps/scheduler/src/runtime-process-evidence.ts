@@ -29,6 +29,10 @@ export async function recordRuntimeProcessEvidence(db: typeof sql, scope: Scope,
     exit_code: d.exit_frame?.valid === true && Number.isSafeInteger(d.exit_frame.exit_code) ? d.exit_frame.exit_code : null,
     exit_observed_after_termination: d.exit_frame?.observed_after_termination ?? null,
     websocket_close_code: Number.isInteger(d.websocket_close?.code) ? d.websocket_close!.code : null,
+    // #1339：只有在 WebSocket 真正建立后测得的非负毫秒数才入审计；缺失/旧数据/非法值一律记 null，
+    // 绝不用 0 冒充「连上又立刻断开」，也不接受任意文本。
+    connection_lifetime_ms: Number.isSafeInteger(d.connection_lifetime_ms) && (d.connection_lifetime_ms as number) >= 0
+      ? (d.connection_lifetime_ms as number) : null,
     host_kill_requested: d.host_kill_requested === true,
     host_kill_caller: CALLERS.includes(d.host_kill_caller ?? "") ? d.host_kill_caller : null,
     close_requested: d.close_requested === true,

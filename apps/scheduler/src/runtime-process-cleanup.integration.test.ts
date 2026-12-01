@@ -57,7 +57,7 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
       await recordRuntimeProcessEvidence(sql, { jobId, attemptId, sandboxId }, {
         process_sequence: 1, process_id: "controlled-pty", diagnostic: { source: "opensandbox_pty", phase: "stream",
           termination: "transport_closed", exit_frame: null, websocket_close: { code: 1006, reason: "not persisted", was_clean: false },
-          websocket_error: null, host_kill_requested: false, close_requested: true },
+          websocket_error: null, connection_lifetime_ms: 1234, host_kill_requested: false, close_requested: true },
         cleanup: { outcome: "http_error", http_status: 503, requested_at: new Date().toISOString(), completed_at: new Date().toISOString() },
       });
       if (independent) await attempts.settleEffect(sql, attemptId, "agent_run:1", { status: "unknown", outcome: { independent: true } });
@@ -90,6 +90,21 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
       assert.equal(response.statusCode, 200, response.payload);
       const [row] = response.json().process_diagnostics;
       assert.equal(row.observation.cleanup.http_status, 503);
+      assert.equal(row.observation.diagnostic.connection_lifetime_ms, 1234,
+        "已连接的存活时长必须原样入审计");
+      // 任意文本不得被当成时长写入审计：同一 process_id 再观测一次，注入非数字值。
+      await recordRuntimeProcessEvidence(sql, owner, {
+        process_sequence: 2, process_id: "controlled-pty",
+        diagnostic: { source: "opensandbox_pty", phase: "stream", termination: "transport_closed",
+          exit_frame: null, websocket_close: null, websocket_error: null,
+          // SAFETY: 故意注入非数字，验证投影不会把任意文本持久化。
+          connection_lifetime_ms: "12345abc" as unknown as number,
+          host_kill_requested: false, close_requested: true }, cleanup: null });
+      const [textRow] = await sql`SELECT after_json FROM audit_logs
+        WHERE action='job.runtime_process' AND resource_id=${owner.jobId} ORDER BY id DESC LIMIT 1`;
+      assert.equal(textRow.after_json.connection_lifetime_ms, null, "非数字时长必须记 null");
+      assert.equal(JSON.stringify(textRow.after_json).includes("12345abc"), false,
+        "任意文本不得进入持久化审计");
       assert.equal(row.observation.termination, "transport_closed");
       assert.equal(row.sandbox_cleanup.outcome, "confirmed");
       assert.equal(row.sandbox_cleanup.automatic_recovery, "not_delivered");
