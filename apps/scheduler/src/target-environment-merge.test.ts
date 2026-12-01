@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { normalizeEnvironment, sameEnvironment } from "./target-environment-merge.js";
+import { classifyProjectEnvironment, normalizeEnvironment, sameEnvironment } from "./target-environment-merge.js";
 
 test("#1320 全部来源逐字段一致才可继承", () => {
   const env = { software: "openharmony", version: "2.0" };
@@ -27,4 +27,14 @@ test("#1320 字段值含分隔符时不得拼串比较", () => {
   const right = { software: "a", version: "b|c" };
   assert.equal(sameEnvironment([left, right]), null, "字段拆分不同就不是同一个环境");
   assert.deepEqual(sameEnvironment([left, { ...left }]), left);
+});
+
+test("#1320 项目默认环境三态：已配置 / 未配置", () => {
+  assert.deepEqual(classifyProjectEnvironment({ software: "openharmony", version: "2.0" }),
+    { state: "configured", value: { software: "openharmony", version: "2.0" } });
+  assert.deepEqual(classifyProjectEnvironment(undefined), { state: "absent" });
+  assert.deepEqual(classifyProjectEnvironment(null), { state: "absent" });
+  assert.deepEqual(classifyProjectEnvironment({}), { state: "absent" });
+  assert.deepEqual(classifyProjectEnvironment({ software: 16 }), { state: "absent" },
+    "形状非法按未配置处理，不当作已配置");
 });

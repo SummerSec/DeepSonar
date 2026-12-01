@@ -84,7 +84,7 @@ import { recordTargetAuthorizationGrant, targetAuthorizationRequired } from "../
 import { applyPlanObjectivePatch, PlanObjectivePatch, readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { classifyRetryRetention, retryRetentionGuidance } from "./retry-retention.js";
 import { SharedAssetScopeError } from "../shared-assets/application.js";
-import { normalizeEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
+import { classifyProjectEnvironment, normalizeEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
 
 const CreateProjectBody = z.object({
   name: z.string().min(1),
@@ -315,16 +315,26 @@ async function withProjectJobQuota<T extends Record<string, unknown>>(
 }
 
 
+type ProjectEnvironmentOutcome =
+  | { state: "configured"; value: MergedEnvironment }
+  | { state: "absent" }
+  | { state: "unavailable" };
+
 async function projectTargetEnvironment(
   db: typeof sql,
   projectId: string,
-): Promise<MergedEnvironment | null> {
-  // #1320：默认环境是项目级配置（projects.config_json.target_environment），单一来源，
-  // 只做形状校验；未配置或形状不合法时视为"未声明"，让知识侧按「未证实」处理。
-  const [row] = await db<{ env: unknown }[]>`
-    SELECT config_json #> '{target_environment}' AS env
-    FROM projects WHERE id = ${projectId}`;
-  return row ? normalizeEnvironment(row.env) : null;
+): Promise<ProjectEnvironmentOutcome> {
+  // #1320：默认环境是项目级配置（projects/config_json.target_environment），单一来源。
+  // 读取失败与"未配置"必须分开：读取失败时不能静默按未声明创建任务。
+  try {
+    const [row] = await db<{ env: unknown }[]>`
+      SELECT config_json #> '{target_environment}' AS env
+      FROM projects WHERE id = ${projectId}`;
+    if (!row) return { state: "unavailable" };
+    return classifyProjectEnvironment(row.env);
+  } catch {
+    return { state: "unavailable" };
+  }
 }
 
 export function registerProjectTaskRoutes(app: FastifyInstance): void {
@@ -473,11 +483,19 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
 
     let createdJob: Awaited<ReturnType<typeof createJob>>;
     try {
-      // #1320：调用方未声明目标环境时，沿用项目默认环境（项目未配置则不继承，按未声明处理）。
-      const inheritedEnvironment: MergedEnvironment | null =
-        body.environment === undefined
-          ? await projectTargetEnvironment(sql, id).catch(() => null)
-          : null;
+      // #1320：调用方未声明目标环境时，沿用项目默认环境；未配置才按未声明处理。
+      // 读取失败必须 fail closed——否则用户已配置默认值时会被悄悄创建成未声明任务。
+      let inheritedEnvironment: MergedEnvironment | null = null;
+      if (body.environment === undefined) {
+        const lookup = await projectTargetEnvironment(sql, id);
+        if (lookup.state === "unavailable") {
+          return reply.code(503).send({
+            error: "项目默认目标环境读取失败，请稍后重试；不会按未声明创建任务",
+            error_code: "project_environment_unavailable",
+          });
+        }
+        if (lookup.state === "configured") inheritedEnvironment = lookup.value;
+      }
       const creationTarget = {
         title: body.title,
         content: body.content,

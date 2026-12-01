@@ -44,3 +44,14 @@ export function sameEnvironment(values: readonly unknown[]): MergedEnvironment |
     (left.software ?? null) === (right.software ?? null) && (left.version ?? null) === (right.version ?? null);
   return normalized.every((item) => same(item, first)) ? first : null;
 }
+
+export type ProjectEnvironmentLookup =
+  | { state: "configured"; value: MergedEnvironment }
+  | { state: "absent" }
+  | { state: "unavailable" };
+
+/** #1320：把配置值判成三态；读不到（未配置/形状非法）与读取失败必须分开。 */
+export function classifyProjectEnvironment(value: unknown): { state: "configured"; value: MergedEnvironment } | { state: "absent" } {
+  const normalized = normalizeEnvironment(value);
+  return normalized ? { state: "configured", value: normalized } : { state: "absent" };
+}
