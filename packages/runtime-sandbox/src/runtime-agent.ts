@@ -32,7 +32,7 @@ import { PiRpcChunkAssembler, isPiRpcChunkFrame, piRpcChunkingEnabled, type PiRp
 import { createStdinCloseKiller } from "./runtime-stdin-close.js";
 import { PiObservationalMemoryTextRedactor } from "./pi-observational-memory.js";
 import { redactPiObservationalMemory, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
-import { canRetainTerminalResult, observeRuntimeProcesses } from "./runtime-process-diagnostic.js";
+import { canRetainTerminalResult, observeRuntimeProcesses, ptyCheckpointOutputBlocksCapture } from "./runtime-process-diagnostic.js";
 import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 import { MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE } from "./model-request-policy.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
@@ -40,11 +40,9 @@ import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-war
 import { classifyCliSessionResumeError, runtimeErrorText } from "./runtime-error-classification.js";
 import { materializePrivateJobFiles, privateCredentialEnvironment } from "./private-job-files.js";
 import { nativeHumanSessionPath, projectNativeHumanSession, type NativeHumanSession } from "./human-session-import.js";
-
 export { classifyCliSessionResumeError, type CliSessionResumeReason } from "./runtime-error-classification.js";
 export type ReasoningEffort = string;
 export { createStdinCloseKiller, DEFAULT_STDIN_CLOSE_KILL_MS } from "./runtime-stdin-close.js";
-
 export interface RealAgentSpec {
   /** Scheduler-owned, bounded and filtered conversation from an acknowledged human checkpoint. */
   humanSession?: NativeHumanSession;
@@ -135,7 +133,6 @@ export interface RealAgentSpec {
    */
   stdinCloseKillMs?: number;
 }
-
 export interface RealAgentResult {
   text: string;
   files: Record<string, string>;
@@ -152,7 +149,6 @@ export interface RealAgentResult {
   /** Scheduler 管理的语义失败详情；不携带任意 Error 字段。 */
   errorDetails?: RuntimeErrorDetails;
 }
-
 export interface RuntimeErrorDetails {
   code: "event_rate_limited";
   metadata?: {
@@ -162,7 +158,6 @@ export interface RuntimeErrorDetails {
     window_seconds?: number;
   };
 }
-
 export type ObservedSessionIdentity = { sessionId: string; sessionFile?: string };
 
 export function mergeObservedSessionIdentity(
@@ -1464,6 +1459,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     await disposeSource();
     throw error;
   }
+  let checkpointBlocked = false;
   let semanticError: string | undefined;
   const semanticToolState = createSemanticToolState();
   const runtimeWarnings = createRuntimeWarningReporter(adapter, spec.onWarning, value => redactSecretValues(value, secretValues));
@@ -1550,6 +1546,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     throw new Error(attemptTerminalResult.errorDetail);
   };
   const performPiRecovery = async (action: PiRecoveryAction): Promise<void> => {
+    checkpointBlocked = true;
     if (!piRecovery || !piDriver || piRecoveryStopped) return;
     const outcome = await piRecovery.perform(action, { guard: spec.recoveryGuard, completionGate: spec.completionGate,
       emit: recoveryEvent, state: () => piDriver!.queryState(),
@@ -1628,6 +1625,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             if (!line) continue;
             const parsedLine = piFramer ? { parsed: parsePiJsonlRecord(line, piFramer.limit) } : parseRuntimeLine(line);
             if (!parsedLine.parsed) {
+              checkpointBlocked = true;
               if (parsedLine.warning) spec.onWarning?.(parsedLine.warning);
               continue; // CLI 的非 JSON 噪音行；后续合法行继续处理
             }
@@ -1639,6 +1637,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               record = reassembled;
               recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
             }
+            if (spec.onPtyCheckpoint && ptyCheckpointOutputBlocksCapture(record)) checkpointBlocked = true;
             const rawParsed = piFramer && recordBytes > PI_RPC_INLINE_BYTES
               ? await piDriver!.whileCapturing(() => piOutput.prepare(record!, recordBytes))
               : record;
@@ -1692,6 +1691,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               }
               const outcome = mapCliEvent(parsed, (e) => {
                 const safeEvent = redactToolTelemetry(e, undefined, 0, secretValues) as Record<string, unknown>;
+                if (String(safeEvent.type).startsWith("tool.call.")) checkpointBlocked = true;
                 spec.onEvent?.(safeEvent);
                 if (safeEvent.type === "tool.call.started") {
                   const input = safeEvent.input && typeof safeEvent.input === "object" ? safeEvent.input as Record<string, unknown> : {};
@@ -1704,6 +1704,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                   progressBuffer += safeEvent.delta as string;
                 }
               }, semanticToolState, secretValues);
+              if (outcome.warnings.length || outcome.isError !== undefined) checkpointBlocked = true;
               for (const warning of outcome.warnings) runtimeWarnings.warn(warning, rawParsed);
               // 首次捕获后保持 session ID 不变；恢复进程只能继续原会话，不能把
               // 后续输出中的其他 ID 提升为新的恢复目标。
@@ -1876,6 +1877,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         }
       }
       if (!resumedExec) break;
+      checkpointBlocked = true;
       exec = resumedExec;
       if (spec.provider === "pi") {
         resetPiTurn();
@@ -1937,7 +1939,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     readText: filePath => readSandboxFileText(host, filePath),
   }, sessionId, sessionFile || undefined);
   const termination = exec.getTerminationDiagnostic?.();
-  if (spec.onPtyCheckpoint && sessionId && !semanticError && !fatalOutputError
+  if (spec.onPtyCheckpoint && sessionId && !checkpointBlocked && !stdoutBuffer.length && !semanticError && !fatalOutputError
     && runnerErrorSource === "process" && /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)/u.test(runError ?? "")
     && termination?.source === "opensandbox_pty" && termination.phase === "stream"
     && ["transport_error","transport_closed"].includes(termination.termination)

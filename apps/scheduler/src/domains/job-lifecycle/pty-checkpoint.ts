@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { mkdir, lstat, open, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, lstat, open, rm } from "node:fs/promises";
 import path from "node:path";
 import { projectNativeHumanSession, type RuntimeHost, type SessionBundle, type NativeHumanSession } from "@deepsonar/runtime-sandbox";
 import { config } from "../../config.js";
@@ -38,12 +39,29 @@ function directory(jobId:string,attemptId:string,checkpointId:string) {
 }
 async function readBlob(dir:string,ref:{bytes:number;sha256:string}) {
   const source=path.join(dir,Digest.parse(ref.sha256));
-  const stat=await lstat(source);
-  if(!stat.isFile()||stat.isSymbolicLink()||stat.size!==ref.bytes||stat.size>HUMAN_CHECKPOINT_FILE_BYTES)
-    throw new Error("PTY_CHECKPOINT_BYTES_INVALID");
-  const bytes=await readFile(source);
-  if(bytes.length!==ref.bytes||checkpointHash(bytes)!==ref.sha256) throw new Error("PTY_CHECKPOINT_BYTES_INVALID");
-  return bytes;
+  const invalid=()=>new Error("PTY_CHECKPOINT_BYTES_INVALID");
+  if(!Number.isSafeInteger(ref.bytes)||ref.bytes<0||ref.bytes>HUMAN_CHECKPOINT_FILE_BYTES)throw invalid();
+  const before=await lstat(source);
+  if(!before.isFile()||before.isSymbolicLink()||before.nlink!==1||before.size!==ref.bytes)throw invalid();
+  const handle=await open(source,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK).catch(()=>{throw invalid();});
+  try {
+    const validate=async()=>{
+      const stat=await handle.stat();
+      if(!stat.isFile()||stat.nlink!==1||stat.size!==ref.bytes||stat.dev!==before.dev||stat.ino!==before.ino)throw invalid();
+    };
+    await validate();
+    const buffer=Buffer.alloc(ref.bytes+1);
+    let total=0;
+    while(total<buffer.length){
+      const {bytesRead}=await handle.read(buffer,total,buffer.length-total,total);
+      if(!bytesRead)break;
+      total+=bytesRead;
+    }
+    await validate();
+    const bytes=buffer.subarray(0,total);
+    if(total!==ref.bytes||checkpointHash(bytes)!==ref.sha256)throw invalid();
+    return bytes;
+  } finally {await handle.close();}
 }
 async function putBlob(dir:string,bytes:Buffer) {
   if(bytes.length>HUMAN_CHECKPOINT_FILE_BYTES) throw new Error("PTY_CHECKPOINT_SIZE_LIMIT");
@@ -97,6 +115,7 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
       AND ((${terminal}::boolean AND j.sandbox_id IS NULL AND a.phase='terminal')
         OR (NOT ${terminal}::boolean AND j.sandbox_id=${input.sandboxId}))
       AND j.execution_deadline_at>clock_timestamp()
+      AND NOT (j.payload_json ? 'runtime_activity')
       AND NOT EXISTS(SELECT 1 FROM job_attempts newer WHERE newer.job_id=j.id AND newer.attempt_no>1)
       AND NOT EXISTS(SELECT 1 FROM human_requests h WHERE h.job_id=j.id)
       AND NOT EXISTS(SELECT 1 FROM job_continuations k WHERE k.target_job_id=j.id OR k.source_job_id=j.id)

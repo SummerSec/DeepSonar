@@ -307,7 +307,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
   const { checkpointGuardFixture }=await import("../job-control/human-checkpoint-fixture.js");
   const { destroyObservedRuntime }=await import("../../runtime-process-cleanup.js");
   const { config }=await import("../../config.js");
-  const { mkdtemp,rm,writeFile,mkdir,readFile,lstat }=await import("node:fs/promises");
+  const { mkdtemp,rm,writeFile,mkdir,readFile,lstat,link,unlink }=await import("node:fs/promises");
   const { spawnSync }=await import("node:child_process");
   const { tmpdir }=await import("node:os");
   const { join }=await import("node:path");
@@ -357,6 +357,11 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         readSession:async()=>{reads++;return {cli:"pi" as const,sessionId,artifacts:[{name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:native}]};}};
       assert.equal(await sealPtyCheckpoint(tx,{...input,attemptId:randomUUID()}),false);
       assert.equal(await sealPtyCheckpoint(tx,{...input,secrets:["local notes"]}),false);
+      // The host activity projection is positive evidence even if the native
+      // session file omits the call and its final phase says completed.
+      await db`UPDATE jobs SET payload_json=payload_json||${db.json({runtime_activity:{phase:"completed",inflight_tool:null}})} WHERE id=${jobId}`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"host-observed tool activity blocks capture");
+      await db`UPDATE jobs SET payload_json=payload_json-'runtime_activity' WHERE id=${jobId}`;
       // A business receipt / unrecognized event is not evidence of idempotency.
       for(const type of ["knowledge","control_receipt","future_business_event"]) {
         const eventId=randomUUID();
@@ -414,6 +419,14 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const { requeuePtyRecovery }=await import("../job-control/rerun.js");
       assert.equal((await requeuePtyRecovery(tx,jobId,attemptId)).kind,"not_resumable","no execution authorization from checkpoint alone");
       const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
+      if(process.platform!=="win32"){
+        const alias=join(root,"checkpoint-hardlink");
+        await link(file,alias);
+        await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
+        assert.equal(await readPtyCheckpoint(tx,input),null);
+        await unlink(alias);
+        assert.ok(await readPtyCheckpoint(tx,input));
+      }
       await writeFile(file,"tampered");
       await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
       assert.equal(await readPtyCheckpoint(tx,input),null);

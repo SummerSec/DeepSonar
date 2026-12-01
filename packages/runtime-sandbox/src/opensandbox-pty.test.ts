@@ -3,6 +3,7 @@ import test from "node:test";
 import { createServer } from "node:http";
 import { runRealAgent } from "./runtime-agent.js";
 import { createOpenSandboxRuntimeHost, type OpenSandboxSession } from "./opensandbox.js";
+import { ptyCheckpointOutputBlocksCapture } from "./runtime-process-diagnostic.js";
 import { classifyCliSessionResumeError } from "./runtime-error-classification.js";
 import {
   decodePtyBinary,
@@ -478,4 +479,50 @@ test("OpenSandbox PTY client writes stdin, resizes, and surfaces exit", async ()
   assert.deepEqual(first.value, { type: "exit", exitCode: 0 });
   await handle.closeStdin();
   await assert.rejects(handle.write("late"), /stdin 已关闭|OPENSANDBOX_PTY_/);
+});
+
+// Exercise the actual Claude runner / PTY consumer, rather than the archive
+// projection helper alone: partial tool frames are intentionally normalized away.
+for (const [kind, tail] of Object.entries({
+  text: JSON.stringify({type:"assistant",message:{role:"assistant",content:[{type:"text",text:"note"}]}})+"\n",
+  start: JSON.stringify({type:"stream_event",event:{type:"content_block_start",content_block:{type:"tool_use",id:"t",name:"fixture"}}})+"\n",
+  delta: JSON.stringify({type:"stream_event",event:{type:"content_block_delta",delta:{type:"input_json_delta",partial_json:"{"}}})+"\n",
+  result: JSON.stringify({type:"user",message:{role:"user",content:[{type:"tool_result",tool_use_id:"t",content:"done"}]}})+"\n",
+  partial: '{"type":"assistant"',
+  noise: "not a JSON record\n",
+  terminal: JSON.stringify({type:"result",subtype:"success",is_error:false,result:"complete"})+"\n",
+})) {
+  test("#1181 live PTY checkpoint gate: "+kind, async () => {
+    let prompted=false, captured=0, observed=false, observedAtCapture=false;
+    const {handle}=await ptyFixture((data,emit)=>{
+      if(!(data instanceof Uint8Array)||prompted)return;
+      prompted=true;
+      const init=JSON.stringify({type:"system",subtype:"init",session_id:"session-pty"})+"\n";
+      emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDOUT]),Buffer.from(init+tail)])});
+      emit("close",{code:1006,reason:"network timeout",wasClean:false});
+    });
+    const session:OpenSandboxSession={
+      id:"checkpoint-pty",async run(){return {exitCode:0,stdout:"",stderr:""};},
+      async runAsync(){return handle;},async writeFile(){},async readFile(){return Buffer.from("");},
+      async getState(){return "Running";},async kill(){},async close(){},
+    };
+    const result=await runRealAgent(createOpenSandboxRuntimeHost(session),{
+      provider:"claude-code",env:{},input:"test",
+      onProcessDiagnostic:async()=>{observed=true;},
+      onPtyCheckpoint:async()=>{captured++;observedAtCapture=observed;},
+    });
+    assert.equal(result.terminalOutcome,"failure");
+    assert.match(result.error??"",/OPENSANDBOX_PTY_TRANSPORT_/);
+    assert.equal(captured,kind==="text"?1:0);
+    if(kind==="text")assert.equal(observedAtCapture,true);
+  });
+}
+test("#1181 raw Pi tool partials cannot hide behind normalized text",()=>{
+  for(const record of [
+    {type:"message_update",assistantMessageEvent:{type:"toolcall_start"}},
+    {type:"message_update",assistantMessageEvent:{type:"toolcall_delta"}},
+    {type:"tool_execution_end",toolCallId:"t"},
+    {type:"message_end",message:{role:"toolResult",content:[]}},
+  ])assert.equal(ptyCheckpointOutputBlocksCapture(record),true);
+  assert.equal(ptyCheckpointOutputBlocksCapture({type:"message_update",assistantMessageEvent:{type:"text_delta",delta:"tool_use is just text"}}),false);
 });
