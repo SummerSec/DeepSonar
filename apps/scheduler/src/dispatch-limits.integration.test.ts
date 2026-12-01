@@ -413,7 +413,13 @@ if (!testDatabaseUrl) {
         });
         try {
           await ready;
-          const first = await claimPendingJobs();
+          // 首次领取必须自己带超时：若回归后它反过来等这把锁，用例要明确报「一个项目持锁拖住
+          // 另一个项目」，而不是一直挂到 CI 外层超时（评审 r1）。超时也走 finally 释放锁并等清理。
+          const first = await Promise.race([
+            claimPendingJobs(),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error(
+              `${lockTarget} 行被外部事务持锁时，首次领取必须在超时前跳过该 Job（5s 内未返回）`)), 5_000)),
+          ]);
           assert.deepEqual(first.map(row => row.id), [unrelatedId], `${lockTarget} lock must not block another canvas`);
           release();
           await locker;
