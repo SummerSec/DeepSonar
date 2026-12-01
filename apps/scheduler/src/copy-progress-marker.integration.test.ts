@@ -71,7 +71,10 @@ test("#1315 拷贝标记只属于当前 active Attempt，成功一次性结算�
     await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
       VALUES(${next},${jobId},3,'active','preparing',${db.json({ version: 1, job_id: jobId, attempt_id: next } as never)})`;
     await run("started", next, "2026-12-01T00:20:00.000Z");
-    assert.equal((await marker()).active, "2026-12-01T00:20:00.000Z", "新 Attempt 必须能重新开始拷贝标记");
+    // marker() 缺省读 current（旧 Attempt）；这里必须显式读 next，否则断言无从证明新执行。
+    assert.equal((await marker(next)).active, "2026-12-01T00:20:00.000Z", "新 Attempt 必须能重新开始拷贝标记");
+    assert.equal((await marker(next)).owner, next, "标记必须归属新的 Attempt");
+    assert.equal((await marker()).active, null, "旧 Attempt 的记录不得被新执行的写入改动");
   });
 });
 
