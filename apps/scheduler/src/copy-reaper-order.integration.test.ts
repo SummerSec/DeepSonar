@@ -51,6 +51,9 @@ test(
       // 两个 Job 同一时点：基础截止（60s）已过，2× 硬上限（120s）未到。
       const withProgress = await seed(90);
       const withoutProgress = await seed(90);
+      // 评审 r2：另一个 Job 只写 started、不写 finished——即「拷贝仍在进行中」时跨过基础截止。
+      const copyingOnly = await seed(90);
+      await noteCopyMarker(db, { ...copyingOnly, phase: "started" });
       // 有进度的那个走生产写入器：started + finished（finished 会写进度时间并清活动标记）。
       await noteCopyMarker(db, { ...withProgress, phase: "started" });
       await noteCopyMarker(db, { ...withProgress, phase: "finished" });
@@ -62,7 +65,11 @@ test(
         "同一时刻没有可信进度的 Job 必须收口（说明窗口本身真的到期）");
       assert.equal(reapedIds.includes(withProgress.jobId), false,
         "带可信进度的 Job 不得在基础截止刚过时被收口（进度必须生效）");
+      assert.equal(reapedIds.includes(copyingOnly.jobId), false,
+        "拷贝仍在进行中（只有 started）时跨过基础截止也不得被收口");
 
+      const [stillCopying] = await db<{ status: string }[]>`SELECT status FROM jobs WHERE id=${copyingOnly.jobId}`;
+      assert.equal(stillCopying.status, "provisioning", "拷贝进行中的 Job 必须仍是 provisioning");
       const [kept] = await db<{ status: string }[]>`SELECT status FROM jobs WHERE id=${withProgress.jobId}`;
       const [gone] = await db<{ status: string; error: string | null }[]>`
         SELECT status, error FROM jobs WHERE id=${withoutProgress.jobId}`;
