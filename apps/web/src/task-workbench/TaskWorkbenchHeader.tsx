@@ -56,7 +56,7 @@ export function TaskWorkbenchHeader({
           <StatusChip label="交付" value={statusLines.delivery.label} />
           {findingProtocol && (
             <span
-              className="inline-flex min-w-0 max-w-full items-center break-words rounded-full bg-acc-500/[.08] px-2 py-0.5 font-mono text-[9px] leading-relaxed text-acc-300 ring-1 ring-acc-400/20"
+              className="task-workbench-chip inline-flex min-w-0 max-w-full items-center break-words rounded-full px-2 py-0.5 font-mono text-[9px] leading-relaxed text-[var(--accent)]"
               title={`允许 ${findingProtocol.allowed_profiles.join(", ")}`}
             >
               Finding 协议：{findingProtocol.display_name} · {findingProtocol.source === "task" ? "任务配置" : findingProtocol.source === "project" ? "继承项目" : "继承全局"}
@@ -103,9 +103,9 @@ export function TaskWorkbenchHeader({
 
 function StatusChip({ label, value }: { label: string; value: string }) {
   return (
-    <span className="inline-flex items-center gap-1 rounded-full bg-white/[.04] px-2 py-0.5 text-[10px] text-zinc-300 ring-1 ring-white/[.06]">
-      <span className="text-zinc-600">{label}</span>
-      {value}
+    <span className="task-workbench-chip inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px]">
+      <span className="text-[var(--text-muted)]">{label}</span>
+      <span className="font-medium text-[var(--text-strong)]">{value}</span>
     </span>
   );
 }

@@ -3494,6 +3494,189 @@ html[data-color-scheme="light"] .task-workbench-scope span[class*="bg-black"] { 
 html[data-color-scheme="light"] .task-workbench-tabs button:hover { background: rgba(255,255,255,.72); }
 html[data-color-scheme="light"] .task-workbench-tabs button[class*="bg-white"] { background: #dfddd6; }
 html[data-color-scheme="light"] .task-workbench-content { background: #efede7 !important; box-shadow: inset 0 0 0 1px var(--line); }
+
+/* 任务工作台总览：统一语义表面与对比度，避免深/浅色双主题下卡片融底或链接发虚 */
+.task-overview-hero {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--surface-raised) 76%, var(--surface-tint));
+  padding: 16px 18px;
+}
+.task-overview-kicker {
+  color: var(--text-muted);
+  font: 600 10px var(--font-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.task-overview-timestamp {
+  color: var(--text-muted);
+  font: 400 10px var(--font-mono);
+}
+.task-overview-title {
+  color: var(--text-strong);
+}
+.task-overview-subtitle {
+  color: var(--text-muted);
+}
+.task-overview-link {
+  color: var(--accent);
+  transition: opacity 140ms ease;
+}
+.task-overview-link:hover {
+  opacity: 0.82;
+}
+.task-overview-card {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface-tint);
+  padding: 16px 18px;
+}
+.task-overview-card.is-compact {
+  padding: 12px 16px;
+}
+.task-overview-card.is-attention {
+  border-left: 3px solid var(--badge-warn);
+  background: color-mix(in srgb, var(--surface-tint) 82%, var(--badge-warn) 5%);
+}
+.task-overview-stat {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-tint);
+  padding: 13px 14px;
+  transition: border-color 140ms ease, background 140ms ease, transform 140ms ease;
+}
+.task-overview-stat.is-interactive {
+  cursor: pointer;
+}
+.task-overview-stat.is-interactive:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+.task-overview-stat.is-live { border-top: 2px solid var(--live); }
+.task-overview-stat.is-accent { border-top: 2px solid var(--accent); }
+.task-overview-stat.is-warn { border-top: 2px solid var(--badge-warn); }
+.task-overview-stat.is-crit { border-top: 2px solid var(--badge-critical); }
+.task-overview-stat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--line-strong);
+}
+.task-overview-stat-dot.is-live { background: var(--live); }
+.task-overview-stat-dot.is-accent { background: var(--accent); }
+.task-overview-stat-dot.is-warn { background: var(--badge-warn); }
+.task-overview-stat-dot.is-crit { background: var(--badge-critical); }
+.task-overview-stat-arrow {
+  color: var(--text-muted);
+  opacity: 0.65;
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+.task-overview-stat.is-interactive:hover .task-overview-stat-arrow {
+  opacity: 1;
+  transform: translateX(2px);
+}
+.task-overview-empty {
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface-tint) 55%, transparent);
+  padding: 16px 14px;
+}
+.task-overview-item {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-control);
+  padding: 10px 12px;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.task-overview-item:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+.task-overview-gap-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-control);
+  padding: 8px 10px;
+}
+.task-overview-stage {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-control);
+  padding: 10px 12px;
+}
+.task-overview-stage-index {
+  color: var(--text-muted);
+  font-size: 9px;
+  opacity: 0.8;
+}
+.task-overview-stage-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.task-overview-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--line-strong);
+}
+.task-overview-stage-status.is-live { color: var(--badge-running); }
+.task-overview-stage-status.is-live .task-overview-dot { background: var(--badge-running); }
+.task-overview-stage-status.is-warn { color: var(--badge-warn); }
+.task-overview-stage-status.is-warn .task-overview-dot { background: var(--badge-warn); }
+.task-overview-stage-status.is-crit { color: var(--badge-failed); }
+.task-overview-stage-status.is-crit .task-overview-dot { background: var(--badge-failed); }
+.task-action-card {
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+}
+.task-action-card-btn {
+  border: 1px solid var(--line-strong);
+  background: var(--surface-tint-strong);
+  color: var(--text-strong);
+  transition: background 140ms ease, border-color 140ms ease;
+}
+.task-action-card-btn:hover {
+  background: var(--surface-hover);
+}
+.task-workbench-chip {
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+}
+html[data-color-scheme="light"] .task-overview-hero,
+html[data-color-scheme="light"] .task-overview-card,
+html[data-color-scheme="light"] .task-overview-stat {
+  background: var(--surface-raised);
+  border-color: var(--line);
+}
+html[data-color-scheme="light"] .task-overview-item,
+html[data-color-scheme="light"] .task-overview-gap-item,
+html[data-color-scheme="light"] .task-overview-stage,
+html[data-color-scheme="light"] .task-action-card,
+html[data-color-scheme="light"] .task-workbench-chip {
+  background: var(--surface-control);
+  border-color: var(--line);
+}
+html[data-color-scheme="light"] .task-overview-empty {
+  background: var(--surface-control);
+  border-color: var(--line-strong);
+}
+html[data-color-scheme="light"] .task-overview-link {
+  color: color-mix(in srgb, var(--accent-deep) 78%, var(--text-strong));
+}
+html[data-color-scheme="light"] .task-overview-stat.is-interactive:hover,
+html[data-color-scheme="light"] .task-overview-item:hover,
+html[data-color-scheme="light"] .task-action-card-btn:hover {
+  background: var(--surface-hover);
+}
 html[data-color-scheme="light"] .react-flow__controls,
 html[data-color-scheme="light"] .react-flow__minimap { background: #f8f7f3 !important; }
 html[data-color-scheme="light"] .react-flow__controls-button:hover { background: #e7e4dd; }

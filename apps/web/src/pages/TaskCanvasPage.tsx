@@ -29,7 +29,7 @@ import {
   type TaskReport,
 } from "../api";
 import { useAuth } from "../auth";
-import { canEditTaskIntent, taskIntentContentFromTarget } from "../task-intent";
+import { canEditTaskIntent, taskIntentContentFromTarget, taskScopeEntriesFromTarget } from "../task-intent";
 import { CanvasView } from "../CanvasView";
 import { appendUniqueRows, initializePageProgress, mergeRefreshedPage, type PageProgress } from "../canvas-page-sync";
 import { useConfirmDialog } from "../components/ConfirmDialog";
@@ -68,7 +68,7 @@ import { readMultiSearchParam } from "../searchable-select-model";
 import { taskFindingQueryFilters, updateFindingQuery } from "../finding-query-state";
 import { FINDING_VERIFY_OPTIONS, FINDING_VERIFY_LABELS } from "../finding-verification";
 import { useFindingsQuery } from "../useFindingsQuery";
-import { TaskOverview } from "../task-workbench/TaskOverview";
+import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
@@ -664,19 +664,7 @@ export function TaskCanvasPage() {
     return () => document.removeEventListener("mousedown", onDoc);
   }, [moreOpen]);
 
-  const scopeEntries = useMemo(() => {
-    const t = meta?.target_json ?? {};
-    if (typeof t.content === "string" && t.content.trim()) {
-      return [["内容", t.content]] as [string, unknown][];
-    }
-    return Object.entries(t).filter(
-      ([k, v]) =>
-        k !== "convergence" &&
-        v !== null &&
-        v !== undefined &&
-        String(v).length > 0,
-    );
-  }, [meta]);
+  const scopeEntries = useMemo(() => taskScopeEntriesFromTarget(meta?.target_json), [meta]);
 
   /** 决策态文案：并入副标题，不用彩色 badge */
   const decisionLabel = useMemo(() => formatHubDecisionLabel(convergence), [convergence]);
@@ -747,6 +735,24 @@ export function TaskCanvasPage() {
 
   const setTab = (next: TaskWorkbenchView) => {
     setSearchParams(writeTaskWorkbenchView(searchParams, next), { replace: true });
+  };
+
+  const openOverviewStat = (kind: OverviewStatKind) => {
+    if (kind === "confirmed" || kind === "pending") {
+      const next = updateFindingQuery(
+        writeTaskWorkbenchView(searchParams, "findings"),
+        "verify",
+        kind === "confirmed" ? ["confirmed"] : ["unverified", "verifying"],
+      );
+      setSearchParams(next, { replace: true });
+      return;
+    }
+    const next = updateFactPageQuery(
+      writeTaskWorkbenchView(searchParams, "facts"),
+      "verification_status",
+      kind === "needs_human" ? ["needs_human"] : [],
+    );
+    setSearchParams(next, { replace: true });
   };
 
   const setQuery = (key: "finding" | "job" | "traceFinding" | "focusNode", value: string | null) => {
@@ -1061,7 +1067,7 @@ export function TaskCanvasPage() {
           >
             <Target size={13} className="shrink-0 text-acc-500" />
             <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-zinc-600">
-              {typeof meta?.target_json?.content === "string" ? "任务内容" : "本次审计范围"}
+              {scopeEntries[0]?.[0] === "内容" ? "任务内容" : "本次审计范围"}
             </span>
             {!scopeOpen && (
               <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-500">
@@ -1219,6 +1225,7 @@ export function TaskCanvasPage() {
               onOpenFinding={(findingId) => setQuery("finding", findingId)}
               onOpenAction={openAction}
               onOpenView={setTab}
+              onOpenStat={openOverviewStat}
             />
           </div>
         )}
