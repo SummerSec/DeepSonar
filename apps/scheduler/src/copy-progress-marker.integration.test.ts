@@ -201,23 +201,22 @@ test("#1315 等锁期间写入的进度必须被重读，不得误杀", async ()
 });
 
 /**
- * #1315 r22：批次必须跨页取到真正到期的任务。
- * 构造 200 个「可延时但未到期」（预算 300s、claim 130s 前、拷贝进行中 → 截止在 2× 上限内）
- * 排在一个「已过硬上限」的短预算任务（预算 60s、claim 125s 前）之前；
- * 同轮必须收回后者、放过前者。
+ * #1315 r22/r23：批次必须让「已过硬上限」的任务优先收口，且不被大量「基础截止已过、
+ * 但因拷贝仍在预算内」的任务挡住；同时覆盖分页上限（前排超过一页）。
  */
-test("#1315 200 个可延时未到期不得挡住已过硬上限的任务", async () => {
+test("#1315 基础截止已过但仍在拷贝预算内的任务，不得挡住已过硬上限的任务", async () => {
   await withKnowledgeDatabase(async db => {
     const projectId = randomUUID(), canvasId = randomUUID();
     await db`INSERT INTO projects(id,name,status,config_json) VALUES(${projectId},'p5','active','{}'::jsonb)`;
     await db`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'c5','{}'::jsonb)`;
     const snapshot = { runtime_knobs: { provision_timeout_sec: 300 } };
     const slowSnapshot = { runtime_knobs: { provision_timeout_sec: 60 } };
-    const claimedSlow = new Date(Date.now() - 130_000).toISOString();
-    const copyActive = new Date(Date.now() - 120_000).toISOString();
-    const many = Array.from({ length: 200 }, () => ({ id: randomUUID(), project_id: projectId,
+    // 前排：claim 400s 前（基础 300s **已过**），但拷贝进行中 → 截止被放到 2× (600s) 内，仍未到期。
+    const claimedFront = new Date(Date.now() - 400_000).toISOString();
+    const copyActive = new Date(Date.now() - 390_000).toISOString();
+    const many = Array.from({ length: 210 }, () => ({ id: randomUUID(), project_id: projectId,
       canvas_id: canvasId, type: "audit", status: "provisioning",
-      agent_snapshot_json: snapshot, payload_json: {}, claimed_at: claimedSlow }));
+      agent_snapshot_json: snapshot, payload_json: {}, claimed_at: claimedFront }));
     await db`INSERT INTO jobs ${db(many, "id", "project_id", "canvas_id", "type", "status", "agent_snapshot_json", "payload_json", "claimed_at")}`;
     const attempts = many.map((row) => {
       const attemptId = randomUUID();
@@ -226,6 +225,7 @@ test("#1315 200 个可延时未到期不得挡住已过硬上限的任务", asyn
     });
     await db`INSERT INTO job_attempts ${db(attempts, "id", "job_id", "attempt_no", "status", "phase", "state_json")}`;
 
+    // 后排：claim 125s 前、预算 60s → 已过 2× 硬上限（120s），必须同轮收口。
     const overCapId = randomUUID(), overCapAttempt = randomUUID();
     await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json,claimed_at)
       VALUES(${overCapId},${projectId},${canvasId},'audit','provisioning',${db.json(slowSnapshot as never)},'{}'::jsonb,
@@ -238,10 +238,10 @@ test("#1315 200 个可延时未到期不得挡住已过硬上限的任务", asyn
     const app = lifecycle.createSqlJobLifecycleApplication(db as never);
     const reaped = await app.reapProvisionTimeout(300);
     const reapedIds = new Set(reaped.map((row) => String(row.id)));
-    assert.equal(reapedIds.has(overCapId), true, "已过硬上限的任务同轮必须被收口");
-    assert.equal(reapedIds.size, 1, "未到期的可延时任务不得被误收");
+    assert.equal(reapedIds.has(overCapId), true, "已过硬上限的任务必须同轮收口（前排超一页也不得遮挡）");
+    assert.equal(reapedIds.size, 1, "基础截止已过但仍在拷贝预算内的任务不得被误收");
     const [{ count }] = await db`SELECT count(*)::int AS count FROM jobs
       WHERE project_id = ${projectId} AND status = 'provisioning'`;
-    assert.equal(count, 200, "200 个可延时未到期任务必须保持 provisioning");
+    assert.equal(count, 210, "210 个仍在拷贝预算内的任务必须保持 provisioning");
   });
 });

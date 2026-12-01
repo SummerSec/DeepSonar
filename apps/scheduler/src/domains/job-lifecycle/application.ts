@@ -267,13 +267,27 @@ export function createSqlJobLifecycleApplication(
     /** Reaper provision 超时（多来源恢复操作）。 */
     async reapProvisionTimeout(provisionSec) {
       const fallback = Number.isSafeInteger(provisionSec) && provisionSec > 0 ? provisionSec : 300;
+      const PAGE = 200, MAX_PAGES = 10;
       const timedOut = await atomically(async (tx) => {
         const now = new Date();
         const dueIds: string[] = [];
-        // 跨批扫描：按 (claimed_at, id) 稳定键分页，每页取锁 → 重读 Attempt → 判定。
-        // 只看「基础到期」排序会被大量「可延时但未到期」的任务挡住（#1315 r21/r22），
-        // 所以一直向后翻页，直到凑够到期项或没有更多候选（上限 10 页，保持有界）。
-        const PAGE = 200, MAX_PAGES = 10;
+        const collect = (ids: string[]) => {
+          for (const id of ids) if (dueIds.length < PAGE && !dueIds.includes(id)) dueIds.push(id);
+        };
+        // 第一遍：已过 2× 硬截止的任务无条件到期，独占优先级进入本批——它们不会再被任何
+        // 「可延时但未到期」的任务挡住（评审 r22/r23）。这一步只按 claimed_at/预算 判定，不读 Attempt。
+        const capped = await tx`
+          SELECT j.id
+          FROM jobs j
+          WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+            AND j.claimed_at + 2 * (
+              COALESCE(NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                       ${fallback}::int) * interval '1 second') <= now()
+          ORDER BY j.claimed_at ASC, j.id ASC
+          LIMIT ${PAGE}
+          FOR UPDATE OF j`;
+        collect(capped.map((row) => String(row.id)));
+        // 第二遍：只扫描「基础截止已过」的候选（未过基础截止的还不该被锁），分页取锁后重读判定。
         let afterClaimed: string | null = null;
         let afterId: string | null = null;
         for (let page = 0; page < MAX_PAGES && dueIds.length < PAGE; page += 1) {
@@ -282,6 +296,9 @@ export function createSqlJobLifecycleApplication(
                 SELECT j.id, j.claimed_at::text AS claimed_at
                 FROM jobs j
                 WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+                  AND j.claimed_at + (
+                    COALESCE(NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                             ${fallback}::int) * interval '1 second') <= now()
                 ORDER BY j.claimed_at ASC, j.id ASC
                 LIMIT ${PAGE}
                 FOR UPDATE OF j`
@@ -290,6 +307,9 @@ export function createSqlJobLifecycleApplication(
                 FROM jobs j
                 WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
                   AND (j.claimed_at, j.id) > (${afterClaimed}::timestamptz, ${afterId}::uuid)
+                  AND j.claimed_at + (
+                    COALESCE(NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                             ${fallback}::int) * interval '1 second') <= now()
                 ORDER BY j.claimed_at ASC, j.id ASC
                 LIMIT ${PAGE}
                 FOR UPDATE OF j`;
@@ -298,7 +318,7 @@ export function createSqlJobLifecycleApplication(
           afterClaimed = String(last.claimed_at);
           afterId = String(last.id);
           const ids = locked.map((row) => String(row.id));
-          // 拿到锁之后重读当前 active Attempt 的宿主记录，避免用到等锁前的快照。
+          // 锁后重读当前 active Attempt 的宿主记录再判定（保留 r21 的确定性）。
           const candidates = await tx`
             SELECT j.id, j.claimed_at, a.state_json AS attempt_state,
                    NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0) AS budget_sec
@@ -309,14 +329,12 @@ export function createSqlJobLifecycleApplication(
               ORDER BY x.attempt_no DESC LIMIT 1
             ) a ON true
             WHERE j.id = ANY(${ids}::uuid[])`;
-          for (const row of candidates) {
-            if (provisionCopyDue({
-              claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
-              attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,
-              budgetSec: Number(row.budget_sec ?? fallback) || fallback,
-              now,
-            }) && dueIds.length < PAGE) dueIds.push(String(row.id));
-          }
+          collect(candidates.filter((row) => provisionCopyDue({
+            claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
+            attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,
+            budgetSec: Number(row.budget_sec ?? fallback) || fallback,
+            now,
+          })).map((row) => String(row.id)));
           if (locked.length < PAGE) break;
         }
         if (!dueIds.length) return [];
