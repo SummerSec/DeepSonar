@@ -2375,6 +2375,8 @@ export const api = {
       content: string;
       task_contract?: TaskContract;
       device?: import("@deepsonar/shared-types").DeviceRequirement;
+      /** #1320：目标运行环境（软件与版本），创建期冻结进 Job 快照。 */
+      environment?: { software?: string; version?: string };
       /** 省略则继承项目设置；服务端在任务创建时冻结。 */
       allow_egress?: boolean;
       finding_protocol?: FindingProtocolConfig;

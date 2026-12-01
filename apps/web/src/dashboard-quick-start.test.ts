@@ -440,3 +440,23 @@ test("#969 real quick-start preflight shows safe model conflicts without creatin
     }
   }
 });
+
+// #1320：创建任务时可选声明目标软件/版本；留空不写，避免把空对象当成「已声明」。
+test("#1320 目标环境只在真的填写时提交", () => {
+  const base = { title: "t", goal: "g", networkOverride: "inherit" as const };
+  assert.equal(quickStartTaskPayload(base).environment, undefined, "留空不得写 environment");
+  assert.deepEqual(
+    quickStartTaskPayload({ ...base, environment: { software: "openharmony" } }).environment,
+    { software: "openharmony" },
+  );
+  assert.deepEqual(
+    quickStartTaskPayload({ ...base, environment: { software: " openharmony ", version: " 16.0 " } }).environment,
+    { software: "openharmony", version: "16.0" },
+    "两侧都要 trim",
+  );
+  assert.deepEqual(
+    quickStartTaskPayload({ ...base, environment: { software: "  ", version: "" } }).environment,
+    undefined,
+    "只有空白也不得写",
+  );
+});

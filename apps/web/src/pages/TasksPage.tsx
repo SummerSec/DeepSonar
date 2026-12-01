@@ -30,13 +30,15 @@ const inputCls =
 const labelCls = "mb-1.5 block font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500";
 
 function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
-  const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string }>({
+  const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string; targetSoftware: string; targetVersion: string }>({
     title: initialSeedIds.length ? "围绕选中 Finding 继续深挖" : "",
     content: initialSeedIds.length ? "只围绕选中 Finding 做确认、补证或组合链，不扩大资产范围。" : "",
     kind: initialSeedIds.length ? "compose" : "standard",
     network: "project",
     schedule: "immediate",
     startAtLocal: nextBeijing8amLocalValue(),
+    targetSoftware: "",
+    targetVersion: "",
   });
   const [contractDraft, setContractDraft] = useState("");
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
@@ -149,6 +151,15 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
               ...(form.network === "project" ? {} : { allow_egress: form.network === "allow" }),
               ...(findingProtocol ? { finding_protocol: findingProtocol } : {}),
               ...(scheduledStartAt ? { scheduled_start_at: scheduledStartAt } : {}),
+              // #1320：目标环境随创建一起提交，服务端冻结进 Job 快照；留空则不声明。
+              ...(form.targetSoftware.trim() || form.targetVersion.trim()
+                ? {
+                    environment: {
+                      ...(form.targetSoftware.trim() ? { software: form.targetSoftware.trim() } : {}),
+                      ...(form.targetVersion.trim() ? { version: form.targetVersion.trim() } : {}),
+                    },
+                  }
+                : {}),
             });
             flash(
               result.scheduled_start_at
@@ -207,6 +218,30 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
               rows={5}
             />
           </label>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className={labelCls}>目标软件（可选）</span>
+              <input
+                value={form.targetSoftware}
+                onChange={(e) => setForm({ ...form, targetSoftware: e.target.value })}
+                className={inputCls}
+                placeholder="例如：openharmony"
+                maxLength={80}
+              />
+            </label>
+            <label className="block">
+              <span className={labelCls}>目标版本（可选）</span>
+              <input
+                value={form.targetVersion}
+                onChange={(e) => setForm({ ...form, targetVersion: e.target.value })}
+                className={inputCls}
+                placeholder="例如：16.0"
+                maxLength={80}
+              />
+            </label>
+          </div>
+          <p className="text-xs text-zinc-500">填写后本次任务会按该软件版本检索并判定适用知识；留空表示不声明，相关条目按「未证实」处理。</p>
 
           <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={submitting || Boolean(createdCanvasId)} />
           <TaskContractFeedbackView feedback={contractFeedback} />
