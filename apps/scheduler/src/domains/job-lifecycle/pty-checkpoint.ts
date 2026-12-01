@@ -99,6 +99,18 @@ export function projectPtyCheckpointSession(bundle:SessionBundle,sessionId:strin
     return m?.role==="toolResult"||m?.role==="tool"||m?.stopReason==="toolUse"||m?.stop_reason==="tool_use"||
       (Array.isArray(m?.content)&&m.content.some((block:any)=>["toolCall","tool_use","tool_result"].includes(block?.type)));
   })) throw new Error("PTY_CHECKPOINT_NATIVE_EFFECT_UNPROVEN");
+  // The human conversation importer deliberately normalizes assistant stop
+  // reasons. A stable on-disk prefix is not evidence that a partial/error/
+  // truncated assistant turn completed. Verify native completion before that
+  // lossy projection; do not turn missing/unknown stop metadata into success.
+  if(rows.some(value=>{
+    const row=value as Record<string,any>,m=row.message;
+    if(cli==="claude-code" && row.type==="assistant")
+      return m?.role!=="assistant"||m.stop_reason!=="end_turn";
+    if(m?.role==="assistant")
+      return cli!=="pi"||row.type!=="message"||m.stopReason!=="stop";
+    return false;
+  })) throw new Error("PTY_CHECKPOINT_ASSISTANT_UNFINALIZED");
   const projected=projectNativeHumanSession(cli,version,sessionId,source);
   if(projected.status!=="supported"||!projected.content) throw new Error("PTY_CHECKPOINT_SESSION_UNSUPPORTED");
   // Known short credentials are checked in both the source and the result,

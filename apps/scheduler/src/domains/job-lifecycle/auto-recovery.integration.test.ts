@@ -369,7 +369,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       // conversation for proof that no tool ran.
       const claudeRows=[
         {type:"user",uuid:"u",parentUuid:null,sessionId,message:{role:"user",content:"local note"}},
-        {type:"assistant",uuid:"a",parentUuid:"u",sessionId,message:{role:"assistant",content:[{type:"text",text:"text only"}]}},
+        {type:"assistant",uuid:"a",parentUuid:"u",sessionId,message:{role:"assistant",stop_reason:"end_turn",content:[{type:"text",text:"text only"}]}},
       ];
       const claudeBundle=(rows:unknown[])=>({cli:"claude-code" as const,sessionId,artifacts:[{
         name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:rows.map(row=>JSON.stringify(row)).join("\n")+"\n",
@@ -379,6 +379,31 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         assert.throws(()=>projectPtyCheckpointSession(claudeBundle([...claudeRows,{type,sessionId}]),
           sessionId,"claude-code","2.1.312",[]),/PTY_CHECKPOINT_NATIVE_EFFECT_UNPROVEN/);
       }
+      // The human importer rewrites assistant stop metadata to end_turn/stop.
+      // Automatic checkpoints must reject even stable, well-formed JSONL that
+      // contains a partial/error/truncated turn before this lossy projection.
+      for(const reason of [undefined,null,"max_tokens","stop_sequence","error","unknown"]) {
+        const partial=[claudeRows[0],{...claudeRows[1],message:{...claudeRows[1]!.message,stop_reason:reason}}];
+        assert.throws(()=>projectPtyCheckpointSession(claudeBundle(partial),sessionId,"claude-code","2.1.312",[]),
+          /PTY_CHECKPOINT_ASSISTANT_UNFINALIZED/);
+      }
+      for(const reason of [undefined,null,"length","aborted","error","unknown"]) {
+        const partial=native.trimEnd().split("\n").map(line=>{
+          const row=JSON.parse(line);
+          if(row.message?.role==="assistant") row.message.stopReason=reason;
+          return JSON.stringify(row);
+        }).join("\n")+"\n";
+        const readSession=async()=>{
+          const bundle=await input.readSession();
+          return {...bundle,artifacts:bundle.artifacts.map(artifact=>({...artifact,content:partial}))};
+        };
+        const bundle=await readSession();
+        assert.throws(()=>projectPtyCheckpointSession(bundle,sessionId,"pi",pi.adapter_version,[]),
+          /PTY_CHECKPOINT_ASSISTANT_UNFINALIZED/);
+        assert.equal(await sealPtyCheckpoint(tx,{...input,readSession}),false,"unfinalized native turn cannot seal");
+      }
+      assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,0,
+        "unfinalized turns leave no sealed receipt");
       // A referenced audit with an error result is not a successful host
       // observation. Append a contradictory fixture rather than modifying
       // the append-only audit table; restore the real writer's exact pointer.
