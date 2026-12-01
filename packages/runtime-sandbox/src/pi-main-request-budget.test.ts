@@ -436,7 +436,8 @@ test("#1338 拒绝分类先看状态，error.type 只认本地枚举", () => {
   assert.match(source, /ALLOWANCE_REFUSAL_TYPES\.has\(rawType\) \? rawType : 'unknown'/u);
   assert.match(source, /PERMANENT_ALLOWANCE_REFUSALS\.has\(type\)/u);
   assert.match(source, /!permanentRefusal && transientStatuses\.has\(response\.status\)/u);
-  assert.match(source, /if \(!parsed\) fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\);/u);
+  assert.match(source, /if \(!parsed\) \{[\s\S]{0,400}PI_MAIN_BUDGET_ALLOWANCE_INVALID/u,
+    "200 但正文不可解析必须保留状态与稳定码");
   // 旧实现（先解析再统一 fail）必须消失。
   assert.doesNotMatch(source, /catch \{ fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\); \}/u);
 });

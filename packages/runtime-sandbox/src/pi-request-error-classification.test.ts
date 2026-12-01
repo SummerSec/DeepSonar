@@ -54,7 +54,7 @@ async function fixture(options: {
         ? { policy_required:true, remaining_tokens:100 }
         : { status:${JSON.stringify(options.settlement ?? "unknown")}, reason:'gateway_transient' };
       const allowanceStatus = ${options.allowanceStatus ?? 200};
-      if (url.endsWith('/_allowance') && allowanceStatus !== 200) {
+      if (url.endsWith('/_allowance') && (allowanceStatus !== 200 || ${options.allowanceBody !== undefined ? "true" : "false"})) {
         return new Response(${JSON.stringify(options.allowanceBody)} ?? '', { status: allowanceStatus });
       }
       return new Response(url.endsWith('/_allowance') ? JSON.stringify(body)
@@ -404,9 +404,7 @@ test("#1260 allowance 客户端 15s 期限到点即中止，诊断停在 allowan
   });
 
 test("#1262 传输层失败不猜来源，保留未知", async () => {
-  const f = await fixture({});
-  const { setTransportFailure } = f as any;
-  setTransportFailure(new TypeError("fetch failed"));
+  const f = await fixture({ allowanceFailure: new TypeError("fetch failed") });
   const events = await f.request();
   const detail = diagnostic(events);
   assert.equal(detail.stage, "allowance");
