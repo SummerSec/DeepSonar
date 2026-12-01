@@ -437,3 +437,12 @@ test("#1262 调用方中途取消归因为 caller_abort，且不必等满本地�
     clearTimeout(timer);
   }
 });
+
+test("#1262 结算 200 但正文不可解析时保留 HTTP 状态", async () => {
+  const f = await fixture({ settlementStatus: 200, settlementBody: "not-json{" } as any);
+  const events = await f.request();
+  const message = String((events[0] as any)?.error?.errorMessage ?? "");
+  assert.match(message, /PI_MAIN_BUDGET_SETTLEMENT_INVALID/u, "解析失败必须有自己的稳定码");
+  assert.match(message, /"status":200/u, "200 但不可解析也必须保留 HTTP 状态");
+  assert.equal(/"source"/u.test(message), false, "没有先触发的信号证据时不得写来源");
+});

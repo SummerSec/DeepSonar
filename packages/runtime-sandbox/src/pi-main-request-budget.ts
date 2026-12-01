@@ -92,8 +92,10 @@ function requestDiagnostic(error, stage, signal, phase, flags) {
   // 到期时显式传入。不按错误名/错误码猜连接层，也不猜测响应体解析（证据不足即不写）。
   let source;
   if (detail.status === undefined) {
-    if (signal && signal.aborted) source = 'caller_abort';
-    else if (flags && flags.localDeadline === true) source = 'local_deadline';
+    // 只看"本次请求里谁先触发"：本地期限先到记 local_deadline，调用方先取消记 caller_abort；
+    // 没有记录或先后不明时保留未知，不按抓到的 aborted 快照猜。
+    if (flags && flags.firstAbort === 'caller') source = 'caller_abort';
+    else if (flags && flags.firstAbort === 'local') source = 'local_deadline';
   }
   const detailWithSource = source ? { ...detail, source } : detail;
   let transient = false;
@@ -243,6 +245,9 @@ const PERMANENT_ALLOWANCE_REFUSALS = new Set([
 async function readMainAllowance(baseUrl, token, requestSignal) {
   // 本地期限句柄必须在 try 之外，catch 里才能读它是否真的到期。
   const deadline = AbortSignal.timeout(15_000);
+  let firstAbort;
+  deadline.addEventListener('abort', () => { if (!firstAbort) firstAbort = 'local'; }, { once: true });
+  if (requestSignal) requestSignal.addEventListener('abort', () => { if (!firstAbort) firstAbort = 'caller'; }, { once: true });
   try {
     const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
     for (;;) {
@@ -296,7 +301,7 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       return value;
     }
-  } catch (error) { failRequest(error, 'allowance', requestSignal, { localDeadline: deadline.aborted }); }
+  } catch (error) { failRequest(error, 'allowance', requestSignal, { firstAbort }); }
 }
 
 // This authenticated, host-owned route never forwards a provider response. Error
@@ -361,6 +366,9 @@ async function settlementBodyHint(response) {
 
 export async function readGatewayNoStart(baseUrl, token, requestId, requestSignal) {
   const deadline = AbortSignal.timeout(15_000);
+  let firstAbort;
+  deadline.addEventListener('abort', () => { if (!firstAbort) firstAbort = 'local'; }, { once: true });
+  if (requestSignal) requestSignal.addEventListener('abort', () => { if (!firstAbort) firstAbort = 'caller'; }, { once: true });
   const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
   try {
     const response = await fetch(endpoint(baseUrl) + '/_settlement/' + requestId, {
@@ -386,9 +394,17 @@ export async function readGatewayNoStart(baseUrl, token, requestId, requestSigna
       if (size > 65536) { await response.body.cancel().catch(() => {}); throw new RangeError(); }
       chunks.push(chunk);
     }
-    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    let value;
+    try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {
+      // #1262: 200 但正文不可解析时保留已收到的 HTTP 状态，来源仍按先触发的信号判定。
+      const rejection = new Error('PI_MAIN_BUDGET_SETTLEMENT_INVALID');
+      rejection.status = response.status;
+      const detail = requestDiagnostic(rejection, 'settlement', signal, undefined, { firstAbort });
+      hostFailures.set(rejection, 'PI_MAIN_BUDGET_SETTLEMENT_INVALID; diagnostic=' + JSON.stringify(detail));
+      throw rejection;
+    }
     return value?.status === 'not_started' && value.reason === 'gateway_transient';
-  } catch (error) { failRequest(error, 'settlement', requestSignal, { localDeadline: deadline.aborted }); }
+  } catch (error) { failRequest(error, 'settlement', requestSignal, { firstAbort }); }
 }
 
 /** SDK inputs only: no onPayload callback, fetch interception or serialized body editing. */

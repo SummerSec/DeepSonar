@@ -452,5 +452,7 @@ test("#1262 无 HTTP 状态时只投影有明确证据的来源枚举", () => {
   assert.ok(!source.includes("detail.name === 'AbortError'"), "不得按错误名猜本地期限");
   assert.ok(!source.includes("transientCodes.has(detail.code)) source"), "不得按错误码猜传输层");
   assert.ok(!source.includes("'transport'") && !source.includes("'body'"), "不得凭空给出传输/正文归因");
-  assert.ok(source.includes("flags && flags.localDeadline === true"), "本地期限只能由调用方显式标志给出");
+  assert.ok(source.includes("flags.firstAbort === 'local'"), "本地期限只能由先触发的信号标志给出");
+  assert.ok(source.includes("flags.firstAbort === 'caller'"), "调用方取消同样只看先触发");
+  assert.ok(!source.includes("signal.aborted) source"), "不得按抓到的 aborted 快照猜来源");
 });
