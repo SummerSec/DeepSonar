@@ -37,6 +37,8 @@ export const REVERSE_SHARED_INPUTS = Object.freeze([
   "agent-harness/base-cli-lifecycle.json",
   "agent-harness/base-cli-install.mjs",
   "agent-harness/base-cli-install.test.mjs",
+  // fd 取包脚本被 base 镜像 COPY 并执行，改它必须重新走 Reverse（#1350 r3）。
+  "agent-harness/fetch-verified.sh",
   "agent-harness/dsh-request-budget-install.mjs",
   "agent-harness/pi-observational-memory-governed.ts",
   "pnpm-workspace.yaml",

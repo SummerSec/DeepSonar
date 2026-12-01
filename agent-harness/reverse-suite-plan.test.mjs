@@ -56,6 +56,16 @@ test("each suite is hit by its own inputs and only its own", () => {
   );
 });
 
+test("#1350 只改 fd 取包脚本也触发全部 Reverse 套件", () => {
+  // 该脚本被 deploy/Dockerfile.agent COPY 并执行，Reverse 的 base 阶段会用到它。
+  // 只校验会被镜像 COPY 的脚本；测试文件不进镜像，改它不必重建 Reverse。
+  for (const path of ["agent-harness/fetch-verified.sh"]) {
+    const result = plan({ paths: [path] });
+    assert.deepEqual(result.suites, REVERSE_SUITES, `${path} 必须触发全部套件`);
+    assert.ok(result.reasons.includes("reverse_shared_inputs_changed"), `${path} 必须走 shared 输入的分支：${result.reasons}`);
+  }
+});
+
 test("shared base, lockfile, sandbox and routing inputs force every suite", () => {
   for (const path of [
     "deploy/Dockerfile.agent",
