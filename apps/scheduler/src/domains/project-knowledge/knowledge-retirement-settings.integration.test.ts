@@ -123,9 +123,11 @@ test(
       const itemId = randomUUID(), versionId = randomUUID();
       await sql`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
         VALUES(${itemId},${projectId},'memory','settings-item','设置读回')`;
+      // 版本作者要么带 Job/Attempt，要么标成人工并给 created_by；两者都为 NULL 会撞
+      // project_knowledge_versions_check（schema 80）。
       await sql`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
-        creator_job_id,creator_attempt_id,sources_json,governance_hash)
-        VALUES(${versionId},${projectId},${itemId},1,${blobHash},NULL,NULL,'[]',${blobHash})`;
+        creator_job_id,creator_attempt_id,created_by_type,created_by,sources_json,governance_hash)
+        VALUES(${versionId},${projectId},${itemId},1,${blobHash},NULL,NULL,'human','fixture-maintainer','[]',${blobHash})`;
       await sql`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active' WHERE id=${itemId}`;
 
       const knowledgeReader = auth.generateToken();
