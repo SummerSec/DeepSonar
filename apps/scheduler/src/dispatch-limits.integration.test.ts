@@ -388,7 +388,7 @@ if (!testDatabaseUrl) {
       assert.equal(competingClaims.flat().length, 1, "Provider capacity cannot be oversubscribed by concurrent claimers");
       await sql`DELETE FROM jobs WHERE id=ANY(${competingIds}::uuid[])`;
       await setRules({ maxGlobalJobs: 8, maxJobsPerProject: 8, maxConcurrentProvisioning: 8 });
-      for (const lockTarget of ["canvas", "job"] as const) {
+      for (const lockTarget of ["canvas", "job", "project"] as const) {
         const lockedId = await insertJob(projectIds[0]);
         const unrelatedId = await insertJob(projectIds[1]);
         let release!: () => void;
@@ -398,7 +398,8 @@ if (!testDatabaseUrl) {
         // Independent transaction: releasing a read-only row lock emits no jobs NOTIFY.
         const locker = sql.begin(async tx => {
           if (lockTarget === "canvas") await tx`SELECT id FROM canvases WHERE id=${canvasIds[0]} FOR UPDATE`;
-          else await tx`SELECT id FROM jobs WHERE id=${lockedId} FOR UPDATE`;
+          else if (lockTarget === "job") await tx`SELECT id FROM jobs WHERE id=${lockedId} FOR UPDATE`;
+          else await tx`SELECT id FROM projects WHERE id=${projectIds[0]} FOR UPDATE`;
           locked();
           await holding;
         });
