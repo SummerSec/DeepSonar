@@ -22,6 +22,7 @@ import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OP
 import { useTaskRetry } from "../use-task-retry";
 import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge, formatDate, formatElapsed, formatTime, relativeTime } from "../ui";
 import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
+import { useProjectDefault } from "./use-project-default.js";
 
 type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
@@ -31,6 +32,7 @@ const inputCls =
 const labelCls = "mb-1.5 block font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500";
 
 function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
+  const projectDefault = useProjectDefault(projectId);
   const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string; targetSoftware: string; targetVersion: string }>({
     title: initialSeedIds.length ? "围绕选中 Finding 继续深挖" : "",
     content: initialSeedIds.length ? "只围绕选中 Finding 做确认、补证或组合链，不扩大资产范围。" : "",
@@ -223,9 +225,8 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
           <TaskEnvironmentFields
             software={form.targetSoftware}
             version={form.targetVersion}
-            onSoftware={(value) => setForm({ ...form, targetSoftware: value })}
-            onVersion={(value) => setForm({ ...form, targetVersion: value })}
-          />
+            onSoftware={(value) => setForm({ ...form, targetSoftware: value })} onVersion={(value) => setForm({ ...form, targetVersion: value })}
+            projectDefault={projectDefault} />
 
           <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={submitting || Boolean(createdCanvasId)} />
           <TaskContractFeedbackView feedback={contractFeedback} />

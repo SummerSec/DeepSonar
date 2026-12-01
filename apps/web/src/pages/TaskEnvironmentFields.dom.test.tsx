@@ -93,3 +93,29 @@ test("#1320 留空时提示「沿用已有环境」，填写后提示会冻结�
     }
   }
 });
+
+test("#1320 项目有默认环境时提示沿用，可覆盖", async () => {
+  const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>");
+  const saved = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement };
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement });
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    const { createElement } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { act } = await import("react");
+    const { TaskEnvironmentFields } = await import("./TaskEnvironmentFields.js");
+    const root = createRoot(dom.window.document.getElementById("root")!);
+    await act(async () => {
+      root.render(createElement(TaskEnvironmentFields, {
+        software: "", version: "", onSoftware: () => {}, onVersion: () => {},
+        projectDefault: { software: "openharmony", version: "2.0" },
+      }));
+    });
+    const text = dom.window.document.body.textContent ?? "";
+    assert.match(text, /沿用：项目默认 openharmony 2\.0/u, "有项目默认时必须说明沿用");
+    assert.match(text, /填写可覆盖/u, "必须说明可覆盖");
+    assert.doesNotMatch(text, /未证实/u, "有默认时不应再说按未证实处理");
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+});

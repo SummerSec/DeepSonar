@@ -220,6 +220,8 @@ export interface Project {
   active_jobs?: number;
   max_concurrent_jobs?: number | null;
   max_concurrent_jobs_source?: "project" | "global";
+  /** #1320：项目默认目标环境（只读投影），创建页用来显示"沿用"。 */
+  target_environment?: { software?: string; version?: string } | null;
 }
 
 export interface SharedAsset {
@@ -2345,6 +2347,7 @@ export const api = {
     canvas_id: query.canvas_id,
   })}`),
   projects: () => get<Project[]>("/projects"),
+  project: (id: string) => get<Project>(`/projects/${id}`),
   createProject: (p: { name: string; description?: string }) =>
     send<Project>("POST", "/projects", p),
   updateProject: (id: string, p: { name?: string; description?: string; status?: "active" | "archived" }) =>
