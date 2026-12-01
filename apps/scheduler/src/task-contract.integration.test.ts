@@ -175,8 +175,8 @@ if (!testDatabaseUrl) {
         const setDefault = async (targetProjectId: string, target_environment: unknown) =>
           app.inject({ method: "PATCH", url: `/projects/${targetProjectId}`, headers,
             payload: { target_environment } });
-        const createWith = async (targetProjectId: string, payload: Record<string, unknown>) => {
-          const response = await app.inject({ method: "POST", url: `/projects/${targetProjectId}/tasks`, headers,
+        const createWith = async (targetProjectId: string, payload: Record<string, unknown>, useHeaders: Record<string, string> = headers) => {
+          const response = await app.inject({ method: "POST", url: `/projects/${targetProjectId}/tasks`, headers: useHeaders,
             payload: { title: "继承目标环境任务", content: "验证未声明时是否沿用项目默认的目标环境。", ...payload } });
           assert.equal(response.statusCode, 201, response.payload);
           const created = response.json();
@@ -246,7 +246,12 @@ if (!testDatabaseUrl) {
         const bareProjectId = randomUUID();
         await sql`INSERT INTO projects (id, name, config_json)
           VALUES (${bareProjectId}, ${`bare-${bareProjectId.slice(0, 8)}`}, ${sql.json({ enabled_credential_ids: [] })})`;
-        assert.equal(await createWith(bareProjectId, {}), undefined,
+        // token 是按项目限定的，第二个项目必须用它自己的 token，否则会 403 PROJECT_MISMATCH。
+        const bareToken = generateToken();
+        await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+          VALUES ('bare writer', ${bareProjectId}, ${bareToken.prefix}, ${bareToken.hash},
+            ${["projects:read", "projects:write", "tasks:read", "tasks:write"]})`;
+        assert.equal(await createWith(bareProjectId, {}, { authorization: `Bearer ${bareToken.plaintext}` }), undefined,
           "项目未配置默认环境时保持未声明，判定侧仍是未证实");
       });
       await t.test("successful engineering creation freezes canonical contracts and preserves original prose", async () => {
