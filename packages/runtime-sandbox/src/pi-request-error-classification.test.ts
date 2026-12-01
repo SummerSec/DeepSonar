@@ -343,10 +343,10 @@ test("#1083 SDK error-event permanent status beats a network cause and permissiv
 // keeps the call terminal even when it arrives with 429/502.
 test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成瞬态", async () => {
   const scenarios = [
-    { allowanceStatus: 500, allowanceBody: "", expect: "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE", status: 500 },
-    { allowanceStatus: 502, allowanceBody: "<html>bad gateway</html>", expect: "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE", status: 502 },
-    { allowanceStatus: 429, allowanceBody: '{"error":{"type":"JOB_REQUEST_EXHAUSTED"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 429 },
-    { allowanceStatus: 502, allowanceBody: '{"error":{"type":"credential_inactive"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 502 },
+    { allowanceStatus: 500, allowanceBody: "", expect: "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE", status: 500, category: "transient_retryable" },
+    { allowanceStatus: 502, allowanceBody: "<html>bad gateway</html>", expect: "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE", status: 502, category: "transient_retryable" },
+    { allowanceStatus: 429, allowanceBody: '{"error":{"type":"JOB_REQUEST_EXHAUSTED"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 429, category: "permanent_failure" },
+    { allowanceStatus: 502, allowanceBody: '{"error":{"type":"credential_inactive"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 502, category: "permanent_failure" },
   ];
   for (const scenario of scenarios) {
     const f = await fixture({ allowanceStatus: scenario.allowanceStatus, allowanceBody: scenario.allowanceBody });
@@ -356,6 +356,7 @@ test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成�
     const payload = JSON.parse(message.slice(message.indexOf("diagnostic=") + "diagnostic=".length));
     assert.equal(payload.stage, "allowance");
     assert.equal(payload.status, scenario.status, "空体/HTML 响应也必须保留 HTTP 状态");
+    assert.equal(payload.category, scenario.category, `类别必须与拒绝语义一致：${scenario.expect}`);
     assert.doesNotMatch(message, /bad gateway/iu, "拒绝正文原文不得外泄（枚举 type 允许保留）");
     assert.equal(f.calls.length, 0, "allowance 失败时不得进入 SDK 生成");
   }

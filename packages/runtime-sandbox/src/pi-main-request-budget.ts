@@ -254,8 +254,10 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_REJECTED');
         rejection.status = response.status;
         if (type !== undefined) rejection.type = type;
-        const detail = requestDiagnostic(rejection, 'allowance');
         const permanentRefusal = type !== undefined && PERMANENT_ALLOWANCE_REFUSALS.has(type);
+        const detail = requestDiagnostic(rejection, 'allowance');
+        // 明确拒绝不因 429/502 被记成瞬态：category 必须与 code 一致。
+        if (permanentRefusal) detail.category = 'permanent_failure';
         const code = !permanentRefusal && transientStatuses.has(response.status)
           ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
         // failRequest 会把已登记的错误对象原样抛出，所以消息必须自带 code 与诊断，
