@@ -506,7 +506,10 @@ for (const [kind, tail] of Object.entries({
       prompted=true;
       const init=JSON.stringify({type:"system",subtype:"init",session_id:"session-pty"})+"\n";
       emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDOUT]),Buffer.from(init+tail)])});
-      if(kind==="text_error") emit("error",{error:new Error("peer reset")});
+      if(kind==="text_error") {
+        emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDERR]),Buffer.from("context window exceeded")])});
+        emit("error",{error:new Error("peer reset")});
+      }
       else emit("close",{code:1006,reason:"network timeout",wasClean:false});
       if(kind==="late_exit") emit("message",{data:JSON.stringify({type:"exit",exit_code:0})});
     });
@@ -527,7 +530,8 @@ for (const [kind, tail] of Object.entries({
       onPtyCheckpoint:async()=>{captured++;observedAtCapture=observed;},
     });
     assert.equal(result.terminalOutcome,"failure");
-    assert.match(result.error??"",/OPENSANDBOX_PTY_TRANSPORT_/);
+    assert.equal(result.runnerErrorSource,"process");
+    assert.equal(result.error,kind==="text_error"?"OPENSANDBOX_PTY_TRANSPORT_ERROR":"OPENSANDBOX_PTY_TRANSPORT_CLOSED");
     const expectedCapture=kind==="text"||kind==="text_error";
     assert.equal(observed,true,"trusted host observation must be published even when capture is denied");
     assert.equal(captured,expectedCapture?1:0);

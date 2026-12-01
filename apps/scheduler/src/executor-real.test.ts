@@ -206,6 +206,16 @@ test("real executor round-trips only controlled rate-limit details after string 
   assert.equal((reconstructAgentRunError("ordinary failure", { code: "invalid_node_ref" }) as Error & { code?: string }).code, undefined);
 });
 
+test("#1181 executor preserves canonical PTY process failure but not semantic or structured provider text", () => {
+  for (const code of ["OPENSANDBOX_PTY_TRANSPORT_ERROR", "OPENSANDBOX_PTY_TRANSPORT_CLOSED"]) {
+    assert.equal(reconstructAgentRunError(code, undefined, "process").message, code);
+    assert.equal(reconstructAgentRunError(code).message, `agent 运行失败: ${code}`);
+    assert.equal(reconstructAgentRunError(code, undefined, "structured_terminal").message, `agent 运行失败: ${code}`);
+    const prefixed = `untrusted ${code}`;
+    assert.equal(reconstructAgentRunError(prefixed, undefined, "process").message, `agent 运行失败: ${prefixed}`);
+  }
+});
+
 // 以下 OpenSandbox 用例只核对 PoC 源文本契约，不启动 server，也不算 live smoke。
 test("OpenSandbox CLI control PoC source-text contract is vendor-key gated", () => {
   const source = readFileSync(new URL("../../../agent-harness/opensandbox/opensandbox-cli-control.poc.ts", import.meta.url), "utf8");
@@ -638,7 +648,7 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
   // accepted terminal never reaches the settling block below it.
   const source = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
   const override = source.indexOf("acceptedCompletionSupersedesRunnerFailure(result, Boolean(semanticState.done))");
-  const throwSite = source.indexOf('throw reconstructAgentRunError(result.error!, result.errorDetails)');
+  const throwSite = source.indexOf('throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource)');
   assert.ok(override > 0, "the executor must consult the accepted-completion override");
   assert.ok(
     override < throwSite,

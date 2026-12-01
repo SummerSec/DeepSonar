@@ -83,6 +83,16 @@ export function runtimeProcessFailure(error: unknown, depth = 0): RuntimeProcess
   return undefined;
 }
 
+/** Only a typed, adapter-owned PTY failure can supply this stable primary code.
+ * Stderr and generic Error names/messages remain diagnostic, not retry authority. */
+export function ptyTransportFailureCode(error: unknown): "OPENSANDBOX_PTY_TRANSPORT_ERROR" | "OPENSANDBOX_PTY_TRANSPORT_CLOSED" | undefined {
+  const failure = runtimeProcessFailure(error);
+  if (failure?.diagnostic.source !== "opensandbox_pty" || failure.diagnostic.phase !== "stream") return undefined;
+  if (failure.diagnostic.termination === "transport_error" && failure.code === "OPENSANDBOX_PTY_TRANSPORT_ERROR") return failure.code;
+  if (failure.diagnostic.termination === "transport_closed" && failure.code === "OPENSANDBOX_PTY_TRANSPORT_CLOSED") return failure.code;
+  return undefined;
+}
+
 export function canRetainTerminalResult(
   error: unknown,
   terminalResult: { isError?: boolean } | undefined,

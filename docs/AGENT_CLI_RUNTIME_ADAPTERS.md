@@ -105,7 +105,7 @@ RuntimeProcess 的可选终止诊断经 OpenSandbox wrapper 和 runner 写入既
 WebSocket 关闭码/原因/wasClean、错误 name/code/message 和有界 cause、握手阶段、
 宿主 kill/close 请求。字符串先脱敏再限长，不保存原始帧、URL、headers、堆栈或
 任意错误对象。退出/错误后最多等待 50ms 收集伴随的 close；未观察到时明确为 null，
-不推定远端关闭码。终止诊断在本地连接清理前冻结，`close_requested` 仅描述冻结前的宿主关闭请求，不将传输终止后的本地 dispose 误记为主动关闭；真实主动 kill 仍保留 kill/close 标记，后续 DELETE 不改写诊断。所有监听在等待 open 前安装。
+不推定远端关闭码。终止诊断在本地连接清理前冻结，`close_requested` 仅描述冻结前的宿主关闭请求，不将传输终止后的本地 dispose 误记为主动关闭；真实主动 kill 仍保留 kill/close 标记，后续 DELETE 不改写诊断。真实 typed PTY stream transport failure 的结果以固定错误码为首要原因（不把 Error.name 或 stderr 拼为首因），Executor 在 process provenance 下保留精确码供终态读取；stderr 仍在独立证据中，单独错误文本不能授予恢复权限。所有监听在等待 open 前安装。
 
 诊断不授权重连、CLI 重开或未知效果重放。成功结构化终态后的宿主主动终止可按
 原完成协议收尾；失败终态后的主动 kill 保留该失败原因，意外传输中断仍为 process

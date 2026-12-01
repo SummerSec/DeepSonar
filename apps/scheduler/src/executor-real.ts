@@ -199,7 +199,6 @@ const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
   "asset_content_version_exists",
   "shared_asset_path_conflict",
 ]);
-
 const SHARED_ASSET_UNIQUE_CONSTRAINTS = new Set([
   "shared_asset_versions_asset_id_content_sha256_key",
   "shared_asset_versions_asset_id_version_key",
@@ -207,7 +206,6 @@ const SHARED_ASSET_UNIQUE_CONSTRAINTS = new Set([
   "shared_assets_active_project_key_uniq",
   "shared_assets_active_finding_key_uniq",
 ]);
-
 /** source_path 读取失败统一返回固定文案，避免把沙箱路径或底层错误回显给 Agent。 */
 export function sharedAssetSourceReadControlError(_error: unknown): ControlInputError {
   return invalidToolPayload(
@@ -279,9 +277,12 @@ async function ingestSemanticEventBundle(
 /** 沙箱字符串结果越界后，只重建 Scheduler 管理的稳定错误结构。 */
 export function reconstructAgentRunError(
   message: string,
-  details?: { code?: unknown; metadata?: unknown },
+  details?: { code?: unknown; metadata?: unknown }, runnerErrorSource?: RealAgentResult["runnerErrorSource"],
 ): Error {
-  const error = new Error(`agent 运行失败: ${message}`);
+  // Preserve the stable process result through terminal persistence; the
+  // recovery admission still requires independent exact-owner host evidence.
+  const error = new Error(runnerErrorSource === "process" && /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)$/u.test(message)
+    ? message : `agent 运行失败: ${message}`);
   const normalized = normalizeRuntimeErrorDetails(details);
   if (normalized) Object.assign(error, normalized);
   return error;
@@ -1956,7 +1957,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   if (acceptedCompletionSupersedesRunnerFailure(result, Boolean(semanticState.done))) {
     // Fall through: the accepted terminal settles below, exactly once.
   } else if (isFinalAgentRunnerError(result)) {
-    throw reconstructAgentRunError(result.error!, result.errorDetails);
+    throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource);
   }
   if (!semanticState.done) throw completionDiagnostics.missingCompletionError();
 

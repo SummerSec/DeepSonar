@@ -32,7 +32,7 @@ import { PiRpcChunkAssembler, isPiRpcChunkFrame, piRpcChunkingEnabled, type PiRp
 import { createStdinCloseKiller } from "./runtime-stdin-close.js";
 import { PiObservationalMemoryTextRedactor } from "./pi-observational-memory.js";
 import { redactPiObservationalMemory, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
-import { canRetainTerminalResult, observeRuntimeProcesses, ptyCheckpointOutputBlocksCapture } from "./runtime-process-diagnostic.js";
+import { canRetainTerminalResult, observeRuntimeProcesses, ptyCheckpointOutputBlocksCapture, ptyTransportFailureCode } from "./runtime-process-diagnostic.js";
 import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 import { MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE } from "./model-request-policy.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
@@ -1801,7 +1801,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         };
       }
       const processErrorText = processError
-        ? [runtimeErrorText(processError), attemptStderrTail].filter(Boolean).join(": ")
+        ? ptyTransportFailureCode(processError) ?? [runtimeErrorText(processError), attemptStderrTail].filter(Boolean).join(": ")
         : undefined;
       const attemptOutcome: TerminalProcessOutcome = semanticError
         ? { observed: false }
