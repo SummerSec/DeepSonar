@@ -1845,6 +1845,7 @@ export function registerGateway(app: FastifyInstance): void {
       // #1346：上游 >=400 时有界采集未压缩错误体，供结构化摘录（不落正文）。
       // 只累计字节数，不保留上游错误正文（#1346 评审：不持久化上游自由文本）。
       let errorBodyBytes = 0;
+      let errorBodyState: "observed" | "not_counted" | "incomplete" = "observed";
       const completionTail: Buffer[] = [];
       let completionTailBytes = 0;
       let interrupted = false;
@@ -1871,6 +1872,7 @@ export function registerGateway(app: FastifyInstance): void {
         for await (const chunk of upstream) {
           const bytes = Buffer.from(chunk);
           await responseGuard.inspect(bytes);
+          if (compressed && status >= 400) errorBodyState = "not_counted";
           if (compressed || workload === "observational_memory") {
             observationBytes += bytes.length;
             if (observationBytes <= MODEL_GATEWAY_BODY_LIMIT) observation.push(bytes);
@@ -1908,6 +1910,7 @@ export function registerGateway(app: FastifyInstance): void {
         }
       } catch {
         interrupted = true;
+        if (status >= 400) errorBodyState = "incomplete";
         controller.abort();
         upstream.destroy();
       }
@@ -1915,7 +1918,8 @@ export function registerGateway(app: FastifyInstance): void {
       if (status >= 400) {
         const code = stableUpstreamCode(status);
         if (code) {
-          const detail = { status, code, body_bytes: errorBodyBytes, request_id: clientRequestId ?? null };
+          const detail = { status, code, body_bytes: errorBodyBytes, body_state: errorBodyState,
+            caller_request_id: clientRequestId ?? null };
           console.error(formatUpstreamError(detail));
           inc("deepsonar_gateway_upstream_error_total", { provider: safeProvider, status: String(status) });
           // 审计只落平台稳定码 + 状态 + 字节数 + 请求 id，不落上游正文。
@@ -1924,7 +1928,7 @@ export function registerGateway(app: FastifyInstance): void {
             projectId: String(jt.project_id),
             resourceType: "job",
             resourceId: String(jt.job_id),
-            after: detail,
+            after: { ...detail, attempt_id: jt.attempt_id ? String(jt.attempt_id) : null },
           }).catch(() => undefined);
         }
       }

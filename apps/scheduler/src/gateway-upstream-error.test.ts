@@ -17,19 +17,17 @@ test("#1346 HTTP 状态映射到平台稳定码，未知状态不产出码", () 
   assert.equal(stableUpstreamCode(400.5), null);
 });
 
-test("#1346 日志只含状态、稳定码、字节数与请求 id，不含上游文本", () => {
-  const line = formatUpstreamError({
-    status: 400,
-    code: "gateway_upstream_rejected",
-    body_bytes: 123,
-    request_id: "11111111-1111-4111-8111-111111111111",
-  });
-  assert.equal(line,
-    "[gateway] upstream_error status=400 code=gateway_upstream_rejected bytes=123 request_id=11111111-1111-4111-8111-111111111111");
-  assert.equal(line.includes(synthetic), false, "上游文本不得进入日志");
-});
-
-test("#1346 没有请求 id 时用占位符，不编造关联标识", () => {
-  const line = formatUpstreamError({ status: 503, code: "gateway_upstream_unavailable", body_bytes: 0, request_id: null });
-  assert.match(line, /bytes=0 request_id=-$/u);
+test("#1346 日志区分字节语义，并标明是调用方 ID 而非网关签发", () => {
+  const observed = formatUpstreamError({ status: 400, code: "gateway_upstream_rejected", body_bytes: 123,
+    body_state: "observed", caller_request_id: "11111111-1111-4111-8111-111111111111" });
+  assert.equal(observed,
+    "[gateway] upstream_error status=400 code=gateway_upstream_rejected bytes=123 body_state=observed caller_request_id=11111111-1111-4111-8111-111111111111");
+  assert.equal(observed.includes(synthetic), false, "上游文本不得进入日志");
+  const compressed = formatUpstreamError({ status: 502, code: "gateway_upstream_unavailable", body_bytes: 0,
+    body_state: "not_counted", caller_request_id: null });
+  assert.match(compressed, /bytes=0 body_state=not_counted caller_request_id=-$/u,
+    "压缩体必须显式标成未计数，不能与空响应混为一谈");
+  const cut = formatUpstreamError({ status: 503, code: "gateway_upstream_unavailable", body_bytes: 640,
+    body_state: "incomplete", caller_request_id: "abc" });
+  assert.match(cut, /body_state=incomplete/u, "中断必须与完整观测区分");
 });
