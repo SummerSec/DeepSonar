@@ -111,11 +111,12 @@ async function fixture(options: {
     } };
 }
 
-function diagnostic(events: any[]) {
+function diagnostic(events: any[], prefix = /^PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=\{/u) {
   const errors = events.filter(event => event.type === "error");
   assert.equal(errors.length, 1, "publish one terminal diagnostic after internal recovery stops");
   const message = errors[0].error.errorMessage as string;
-  assert.match(message, /^PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=\{/u);
+  // 结算 200 不可解析有自己的稳定码；其余场景仍必须是请求级失败码。
+  assert.match(message, prefix);
   const detail = JSON.parse(message.slice(message.indexOf("; diagnostic=") + "; diagnostic=".length));
   assert.equal(detail.version, 1);
   assert.equal(classifyCliSessionResumeError(message), undefined,
@@ -291,11 +292,13 @@ test("#1083 settlement transport, HTTP and parsing failures retain their own saf
     }), category: "transient_retryable", name: "TypeError", status: undefined },
     { settlementStatus: 503, category: "transient_retryable", name: undefined, status: 503 },
     { settlementStatus: 403, category: "permanent_failure", name: undefined, status: 403 },
-    { settlementBody: "private malformed body synthetic-control-token", category: "permanent_failure", name: "SyntaxError", status: undefined },
+    { settlementBody: "private malformed body synthetic-control-token", category: "permanent_failure", name: "Error", status: 200 },
   ]) {
     const f = await fixture(scenario);
     const events = await f.request();
-    const detail = diagnostic(events);
+    const detail = scenario.settlementBody
+      ? diagnostic(events, /^PI_MAIN_BUDGET_SETTLEMENT_INVALID; diagnostic=\{/u)
+      : diagnostic(events);
     assert.equal(detail.stage, "settlement");
     assert.equal(detail.category, scenario.category);
     assert.equal(detail.name, scenario.name);
