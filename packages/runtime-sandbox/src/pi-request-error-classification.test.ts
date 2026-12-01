@@ -25,6 +25,8 @@ async function fixture(options: {
   visible?: boolean;
   alwaysFail?: boolean;
   settlement?: "unknown" | "not_started";
+  allowanceStatus?: number;
+  allowanceBody?: string;
 } = {}) {
   const boundary = `
     // Isolate mutable boundary state between generated modules: ${fixtureId++}
@@ -40,6 +42,10 @@ async function fixture(options: {
       const body = url.endsWith('/_allowance')
         ? { policy_required:true, remaining_tokens:100 }
         : { status:${JSON.stringify(options.settlement ?? "unknown")}, reason:'gateway_transient' };
+      const allowanceStatus = ${options.allowanceStatus ?? 200};
+      if (url.endsWith('/_allowance') && allowanceStatus !== 200) {
+        return new Response(${JSON.stringify(options.allowanceBody)} ?? '', { status: allowanceStatus });
+      }
       return new Response(url.endsWith('/_allowance') ? JSON.stringify(body)
         : ${JSON.stringify(options.settlementBody)} ?? JSON.stringify(body),
         { status:url.endsWith('/_allowance') ? 200 : ${options.settlementStatus ?? 200} });
@@ -330,4 +336,28 @@ test("#1083 SDK error-event permanent status beats a network cause and permissiv
   assert.equal(events.filter(event => event.type === "error").length, 1);
   assert.equal(f.calls.length, 1);
   assert.equal(f.queries.length, 1);
+});
+
+// #1338: the allowance refusal must be classified by STATUS first (so an empty
+// 500 and an HTML 502 still carry their status), while a declared refusal type
+// keeps the call terminal even when it arrives with 429/502.
+test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成瞬态", async () => {
+  const scenarios = [
+    { allowanceStatus: 500, allowanceBody: "", expect: "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE", status: 500 },
+    { allowanceStatus: 502, allowanceBody: "<html>bad gateway</html>", expect: "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE", status: 502 },
+    { allowanceStatus: 429, allowanceBody: '{"error":{"type":"JOB_REQUEST_EXHAUSTED"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 429 },
+    { allowanceStatus: 502, allowanceBody: '{"error":{"type":"credential_inactive"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 502 },
+  ];
+  for (const scenario of scenarios) {
+    const f = await fixture({ allowanceStatus: scenario.allowanceStatus, allowanceBody: scenario.allowanceBody });
+    const events = await f.request();
+    const message = String(events[0]?.error?.errorMessage ?? "");
+    assert.match(message, new RegExp(scenario.expect, "u"), `拒绝码应为 ${scenario.expect}`);
+    const payload = JSON.parse(message.slice(message.indexOf("diagnostic=") + "diagnostic=".length));
+    assert.equal(payload.stage, "allowance");
+    assert.equal(payload.status, scenario.status, "空体/HTML 响应也必须保留 HTTP 状态");
+    assert.doesNotMatch(message, /bad gateway|JOB_REQUEST_EXHAUSTED|credential_inactive/iu,
+      "拒绝正文与类型原文不得外泄");
+    assert.equal(f.calls.length, 0, "allowance 失败时不得进入 SDK 生成");
+  }
 });
