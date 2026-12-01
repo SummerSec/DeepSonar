@@ -397,3 +397,21 @@ test("#1262 a settlement 404 is treated as no evidence, not as a failure", () =>
   assert.ok(!source.includes("throw { status: response.status, bodyHint, endpoint };"),
     "404 不能再抛出成终态错误");
 });
+
+test("#1338 allowance 非 200 保留 status 与 error.type，5xx 归类可重试", () => {
+  // 生成模板里的拒绝分支必须：保留 status/type、按 transientStatuses 选码、不再裸 fail。
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("PI_MAIN_BUDGET_ALLOWANCE_REJECTED"),
+    "拒绝对象必须带独立标识，便于区分策略拒绝与基础设施故障");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("transientStatuses.has(response.status)"),
+    "5xx/429 必须走可重试分支，不能一律终态");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE"),
+    "可重试分支需要独立宿主码");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("rejection.status = response.status"),
+    "status 必须保留进诊断");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("rejection.type = type"),
+    "error.type 必须保留进诊断");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("/^[A-Za-z0-9_.:-]{1,64}$/u.test(rejectionType)"),
+    "type 只按标识符形状投影");
+  assert.ok(!PI_MAIN_REQUEST_BUDGET_SOURCE.includes("response.status !== 200) fail('PI_MAIN_BUDGET_ALLOWANCE_DENIED')"),
+    "不得再把非 200 压成裸码");
+});

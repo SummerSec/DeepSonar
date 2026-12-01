@@ -68,6 +68,10 @@ function requestDiagnostic(error, stage, signal, phase) {
     // #1262: allowlisted enum only. Distinguishes the gateway's own
     // {status:"not_found"} from a proxy default page / empty body, without
     // ever recording URL, header or body text.
+    // #1338: allowance 拒绝的 error.type 是标识符（策略拒绝 vs 基础设施故障），
+    // 只按形状白名单投影，不记录正文。
+    const rejectionType = diagnosticField(value, 'type');
+    if (typeof rejectionType === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/u.test(rejectionType)) result.type = rejectionType;
     const bodyHint = diagnosticField(value, 'bodyHint');
     if (bodyHint === 'not_found' || bodyHint === 'other' || bodyHint === 'empty') result.bodyHint = bodyHint;
     // #1228: 只有「什么都认不出来」时才追加安全形状（仅键名、不含取值）。判断放在
@@ -228,7 +232,19 @@ export async function readMainAllowance(baseUrl, token, requestSignal) {
         await delay(100, undefined, { signal }); continue;
       }
       if (response.status === 409 && value?.error?.type === 'COMPLETION_ALREADY_ACCEPTED') throw completionAlreadyAccepted;
-      if (response.status !== 200) fail('PI_MAIN_BUDGET_ALLOWANCE_DENIED');
+      if (response.status !== 200) {
+        // #1338: 不再把所有非 200 压成裸码。status 与 error.type 都保留，
+        // 5xx/429 判为可重试（transient），403/409 等策略拒绝才是终态。
+        const type = typeof value?.error?.type === 'string' ? value.error.type : undefined;
+        const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_REJECTED');
+        rejection.status = response.status;
+        if (type !== undefined) rejection.type = type;
+        const detail = requestDiagnostic(rejection, 'allowance');
+        const code = transientStatuses.has(response.status)
+          ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
+        hostFailures.set(rejection, code + '; diagnostic=' + JSON.stringify(detail));
+        throw rejection;
+      }
       if (typeof value?.policy_required !== 'boolean' || (value.remaining_tokens !== null
         && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       return value;
