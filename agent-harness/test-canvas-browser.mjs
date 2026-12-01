@@ -524,15 +524,24 @@ async function launchBrowser() {
   child.stdout.on("data", onData);
 
   try {
-    await waitFor(
-      () => {
-        if (child.exitCode !== null) {
-          throw new Error(`Browser exited early (${child.exitCode}): ${stderrChunks.join("")}`);
-        }
-        return debugPort;
-      },
-      { timeoutMs: 15000, intervalMs: 50, label: "DevTools listening port" },
-    );
+    // 冷启动在繁忙 runner 上偶发超过 15s 仍不打印 DevTools 行（表现为 last=null）；
+    // 放宽到 30s 只是给启动留余量，不放松任何断言。
+    try {
+      await waitFor(
+        () => {
+          if (child.exitCode !== null) {
+            throw new Error(`Browser exited early (${child.exitCode}): ${stderrChunks.join("")}`);
+          }
+          return debugPort;
+        },
+        { timeoutMs: 30000, intervalMs: 50, label: "DevTools listening port" },
+      );
+    } catch (error) {
+      // 超时时把浏览器自己的输出尾部带进错误：否则只剩 last=null，无法判断是崩溃、缺依赖还是被 OOM 杀。
+      const tail = stderrChunks.join("").trim().slice(-600);
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${message} | browser output tail: ${tail || "<empty>"}`);
+    }
 
     const targets = await waitFor(
       async () => {
