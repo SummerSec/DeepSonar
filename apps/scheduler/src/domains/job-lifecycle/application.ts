@@ -267,7 +267,9 @@ export function createSqlJobLifecycleApplication(
     /** Reaper provision 超时（多来源恢复操作）。 */
     async reapProvisionTimeout(provisionSec) {
       const fallback = Number.isSafeInteger(provisionSec) && provisionSec > 0 ? provisionSec : 300;
-      const PAGE = 200, MAX_PAGES = 10;
+      // 每页 200；第二遍最多 3 页——「已过硬上限」的收口由第一遍单独保证，
+      // 所以这里把单事务锁住的「基础截止已过但可能仍在复制」的行数限制在 600 以内（评审 r23）。
+      const PAGE = 200, MAX_PAGES = 3;
       const timedOut = await atomically(async (tx) => {
         const now = new Date();
         const dueIds: string[] = [];
