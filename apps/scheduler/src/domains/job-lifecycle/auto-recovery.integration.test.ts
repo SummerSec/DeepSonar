@@ -445,6 +445,17 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
       assert.equal((await db`SELECT status FROM jobs WHERE id=${jobId}`)[0].status,"pending","上面已按许可恢复入队");
       assert.equal((await db`SELECT replay_policy FROM job_attempts WHERE id=${attemptId}`)[0].replay_policy,"never");
+      // #1181 有界触发筛选：已续做的 Job 不得再被选中；无创建期许可的失败 Job 也不得被选中。
+      const { reconcilePtyRecoveries }=await import("./auto-recovery.js");
+      const sweep=await reconcilePtyRecoveries(tx,10);
+      assert.equal(sweep.resumed.includes(jobId),false,"已续做的 Job 不得被重复选中");
+      const noConsentJob=randomUUID(),noConsentAttempt=randomUUID();
+      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,error,finished_at,agent_snapshot_json)
+        VALUES(${noConsentJob},${seed.projectId},${seed.canvasId},'explore','failed','OPENSANDBOX_PTY_TRANSPORT_CLOSED',now(),${db.json({} as never)})`;
+      await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,error)
+        VALUES(${noConsentAttempt},${noConsentJob},1,'failed','terminal','OPENSANDBOX_PTY_TRANSPORT_CLOSED')`;
+      const sweep2=await reconcilePtyRecoveries(tx,10);
+      assert.equal(sweep2.resumed.includes(noConsentJob),false,"无创建期许可的 Job 不得被自动续做");
     });
   } finally {Reflect.set(config.storage,"blobDir",old);await rm(root,{recursive:true,force:true});}
 });
