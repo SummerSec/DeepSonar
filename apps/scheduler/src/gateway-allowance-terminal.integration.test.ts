@@ -27,7 +27,7 @@ test(
     process.env.AGENT_MODE = "fake";
 
     const { sql, migrate } = await import("./db.js");
-    const { formatDispatcherFailureMessage, classifyDispatcherFailure } = await import("./dispatcher.js");
+    const { formatDispatcherFailureMessage } = await import("./dispatcher.js");
     const { sanitizeTerminalMessage } = await import("./db-conflict-retry.js");
     const attempts = await import("./domains/job-attempt/index.js");
     const lifecycle = await import("./domains/job-lifecycle/index.js");
@@ -48,15 +48,14 @@ test(
       const raw = new Error(
         'agent 运行失败: Pi message ended: error: PI_MAIN_BUDGET_ALLOWANCE_DENIED; diagnostic={"version":1,"stage":"allowance","category":"permanent_failure","status":429,"type":"JOB_REQUEST_EXHAUSTED"}',
       );
-      const classified = classifyDispatcherFailure(raw);
-      const msg = sanitizeTerminalMessage(formatDispatcherFailureMessage(raw).trim() || classified.message.trim(), raw);
+      const msg = sanitizeTerminalMessage(formatDispatcherFailureMessage(raw).trim(), raw);
 
       // 第一层：终态文案本身不能丢状态与拒绝码。
       assert.match(msg, /"status":429/u, "终态文案必须保留 HTTP 状态");
       assert.match(msg, /JOB_REQUEST_EXHAUSTED/u, "终态文案必须保留拒绝码");
 
       await sql.begin(async (tx) => {
-        await attempts.settleAttemptTerminal(tx as never, jobId, "failed", { reason: classified.reason }, msg);
+        await attempts.settleAttemptTerminal(tx as never, jobId, "failed", { reason: "exception" }, msg);
       });
       const app = lifecycle.createSqlJobLifecycleApplication(sql);
       await app.failExecution(jobId, msg);
@@ -73,10 +72,11 @@ test(
       assert.equal(attempt.status, "failed");
       assert.match(String(attempt.error), /"status":429/u, "Attempt.error 必须保留 HTTP 状态");
       assert.match(String(attempt.error), /JOB_REQUEST_EXHAUSTED/u, "Attempt.error 必须保留拒绝码");
+      // 评审 r1：期望值必须是独立字面量，不能拿分类器自己的输出当期望。
       assert.equal(
         (attempt.outcome as { reason?: string }).reason,
-        classified.reason,
-        "Attempt 终态原因要与归类一致",
+        "exception",
+        "allowance 拒绝走通用失败归类，Attempt 终态原因应为 exception",
       );
       assert.doesNotMatch(String(job.error), /Bearer|sk-secret/iu, "终态文案不得夹带凭据或上游正文");
     } finally {
