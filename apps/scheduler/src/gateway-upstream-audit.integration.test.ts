@@ -148,13 +148,27 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
       const controlJob = await createJob();
       const control = await send(controlJob.id, randomUUID());
       assert.equal(control.statusCode, 400, "对照组本身必须先拿到上游 400");
+      // 对照组这一侧也要证：审计确实成功落库（不是「谁都没写」）。
+      await auditFor(controlJob.id);
 
       await sql`CREATE TRIGGER fixture_fail_upstream_audit BEFORE INSERT ON audit_logs
         FOR EACH ROW EXECUTE FUNCTION fixture_fail_upstream_audit()`;
-      const blockedJob = await createJob();
-      const blocked = await send(blockedJob.id, randomUUID());
-      assert.equal(blocked.statusCode, control.statusCode, "审计写失败不得改变上游响应状态");
-      assert.equal(blocked.body, control.body, "审计失败不得改变响应体（仍由上游决定）");
+      // 审计写入是后台的：必须等到「本次确实被触发器拒绝」再拆触发器，否则这条用例可能是空跑。
+      const auditErrors: string[] = [];
+      const originalAuditError = console.error;
+      console.error = (...args: unknown[]) => { auditErrors.push(args.map(String).join(" ")); };
+      try {
+        const blockedJob = await createJob();
+        const blocked = await send(blockedJob.id, randomUUID());
+        assert.equal(blocked.statusCode, control.statusCode, "审计写失败不得改变上游响应状态");
+        assert.equal(blocked.body, control.body, "审计失败不得改变响应体（仍由上游决定）");
+        let rejected = false;
+        for (let i = 0; i < 100 && !rejected; i += 1) {
+          rejected = auditErrors.some(line => line.includes("fixture: audit blocked"));
+          if (!rejected) await new Promise(r => setTimeout(r, 50));
+        }
+        assert.equal(rejected, true, "必须观察到本次审计写入被拒绝，才能证明审计失败未影响响应");
+      } finally { console.error = originalAuditError; }
     } finally {
       await sql`DROP TRIGGER fixture_fail_upstream_audit ON audit_logs`;
       await sql`DROP FUNCTION fixture_fail_upstream_audit()`;
