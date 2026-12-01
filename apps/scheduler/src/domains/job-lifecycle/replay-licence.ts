@@ -72,6 +72,7 @@ export type ReplayVerdict =
   | { action: "resume_once"; reason: string }
   | { action: "needs_human"; reason: string };
 
+/** Candidate-only evaluation; the durable admission owns the final decision. */
 export function decideReplay(facts: ReplayFacts): ReplayVerdict {
   if (replayRuleFor(facts.type) !== "once") {
     return { action: "needs_human", reason: `Job 类型 ${facts.type} 未声明可重放` };

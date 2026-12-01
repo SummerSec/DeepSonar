@@ -30,7 +30,7 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
     async function seed(options: {
       type?: string; attemptPolicy?: "safe" | "never"; effectPolicy?: "safe" | "never";
       defaultPolicy?: boolean; error?: string | null; oldAttempt?: boolean;
-      cleanup?: "none" | "wrong_owner" | "wrong_source" | "confirmed";
+      cleanup?: "none" | "wrong_owner" | "wrong_source" | "pending_fence" | "missing_settlement" | "confirmed";
       effectStatus?: "settled" | "unknown" | "effect_pending";
       cancelled?: boolean; expired?: boolean; observation?: boolean;
     } = {}) {
@@ -76,7 +76,14 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
                 observation_audit_id: String(observation.id), outcome: "confirmed",
               })}) RETURNING id::text AS id`;
           await sql`UPDATE job_attempt_effects SET intent_json=intent_json || ${sql.json({
-            host_cleanup_audit_id: String(audit.id), host_cleanup: { state: "confirmed" },
+            host_cleanup_audit_id: String(audit.id), host_cleanup: {
+              state: cleanup === "pending_fence" ? "pending" : "confirmed",
+              schema: "deepsonar.runtime-cleanup/v1", sandbox_id: sandboxId, attempt_id: attemptId,
+              observation_audit_id: String(observation.id),
+            },
+          })}, settlement_json=${sql.json(cleanup === "missing_settlement" ? {} : {
+            result: "applied_run_terminated", reconciled_by: "runtime-process-cleanup",
+            sandbox_destroyed: true, runtime_grants_revoked: true, cleanup_audit_id: String(audit.id),
           })} WHERE attempt_id=${attemptId}`;
         } else {
           // A naked confirmed marker must not stand in for the host audit.
@@ -114,7 +121,8 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
       await seed({ observation: false }), await seed({ defaultPolicy: true }),
       await seed({ attemptPolicy: "never" }), await seed({ effectPolicy: "never" }),
       await seed({ cleanup: "none" }), await seed({ cleanup: "wrong_owner" }),
-      await seed({ cleanup: "wrong_source" }), await seed({ effectStatus: "unknown" }),
+      await seed({ cleanup: "wrong_source" }), await seed({ cleanup: "pending_fence" }),
+      await seed({ cleanup: "missing_settlement" }), await seed({ effectStatus: "unknown" }),
       await seed({ effectStatus: "effect_pending" }), await seed({ type: "report" }),
       await seed({ expired: true }),
     ];
@@ -128,6 +136,12 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
       assert.equal(await audits(item.jobId, RECOVERY_RESUMED_ACTION), 0);
     }
 
+    for (const cleanup of ["pending_fence", "missing_settlement"] as const) {
+      const unconfirmed = await seed({ cleanup });
+      const facts = await readRecoveryFacts(sql, unconfirmed.jobId);
+      assert.equal(facts?.currentPty, true);
+      assert.equal(facts?.oldExecutionExited, false, "audit alone does not prove completed cleanup");
+    }
     const synthetic = await seed();
     const facts = await readRecoveryFacts(sql, synthetic.jobId);
     assert.equal(facts?.currentPty, true);

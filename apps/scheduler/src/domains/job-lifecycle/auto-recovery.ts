@@ -71,6 +71,20 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
         AND c.after_json->>'sandbox_id' = p.sandbox_id AND c.after_json->>'effect_id' = e.effect_id
         AND c.after_json->>'observation_audit_id' = l.id::text
         AND c.after_json->>'outcome' = 'confirmed'
+        AND e.intent_json->'host_cleanup'->>'state' = 'confirmed'
+        AND e.intent_json->'host_cleanup'->>'schema' = 'deepsonar.runtime-cleanup/v1'
+        AND e.intent_json->'host_cleanup'->>'sandbox_id' = p.sandbox_id
+        AND e.intent_json->'host_cleanup'->>'attempt_id' = p.id::text
+        AND e.intent_json->'host_cleanup'->>'observation_audit_id' = l.id::text
+        AND e.status = 'settled'
+        AND e.settlement_json->>'result' = 'applied_run_terminated'
+        AND e.settlement_json->>'reconciled_by' = 'runtime-process-cleanup'
+        AND e.settlement_json->'sandbox_destroyed' = 'true'::jsonb
+        AND e.settlement_json->'runtime_grants_revoked' = 'true'::jsonb
+        AND e.settlement_json->>'cleanup_audit_id' = c.id::text
+        AND NOT EXISTS (SELECT 1 FROM worker_sandbox_leases w WHERE w.sandbox_id=p.sandbox_id OR w.job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM job_tokens t WHERE t.job_id=j.id AND t.status='active')
+        AND NOT EXISTS (SELECT 1 FROM job_capability_tokens t WHERE t.job_id=j.id AND t.revoked_at IS NULL)
     ), interrupted AS (
       SELECT * FROM evidence
       WHERE observation->>'source' = 'opensandbox_pty'

@@ -424,6 +424,7 @@ if (!testDatabaseUrl) {
       // read-only: migration must use the explicit governed recovery operation.
       const legacySnapshot = { ...baselineSnapshot };
       delete legacySnapshot.gateway_provider_binding;
+      delete legacySnapshot.job_replay_policy;
       const legacyJob = await insertJob({ status: "failed", snapshot: legacySnapshot });
       const legacyRefused = await post(String(legacyJob.id), "resume");
       assert.equal(legacyRefused.statusCode, 409, legacyRefused.payload);
@@ -439,6 +440,9 @@ if (!testDatabaseUrl) {
       assert.equal(legacyReady.id, legacyJob.id);
       assert.equal(legacyReady.status, "pending");
       assert.deepEqual(legacyReady.agent_snapshot_json.gateway_provider_binding, baselineSnapshot.gateway_provider_binding);
+      assert.equal(legacyReady.agent_snapshot_json.job_replay_policy, undefined, "actual rerun-current cannot backfill historical replay authority");
+      assert.deepEqual(await sql`SELECT id FROM job_attempts WHERE job_id=${String(legacyJob.id)}`, []);
+      assert.deepEqual(await sql`SELECT id FROM job_tokens WHERE job_id=${String(legacyJob.id)}`, []);
       // This fixture has never run and has no effects or repair receipts. It is
       // not evidence that an unknown-effect execution can safely be replayed.
       await sql`UPDATE jobs SET status='cancelled',finished_at=now() WHERE id=${String(legacyJob.id)}`;
@@ -603,9 +607,11 @@ if (!testDatabaseUrl) {
         SELECT status, phase, outcome_json, error, finished_at, updated_at
         FROM job_attempts WHERE id = ${String(oldAttempt.id)}`;
       await sql`UPDATE role_configs SET model = 'model-current', version = version + 1 WHERE id = ${roleConfigId}`;
+      const stateBeforeBlockedRerun = await recoveryState(rerunJobId);
       const blocked = await post(rerunJobId, "rerun-current");
       assert.equal(blocked.statusCode, 409, blocked.payload);
       assert.equal(blocked.json().error_code, "REPAIR_EFFECT_UNRESOLVED");
+      assert.deepEqual(await recoveryState(rerunJobId), stateBeforeBlockedRerun, "unknown-effect refusal must preserve original Job, budget and execution history");
       const { settleEffectByOperator } = await import("./domains/job-attempt/reconcile-effects-runner.js");
       const [unknownEffect] = await sql`SELECT id FROM job_attempt_effects
         WHERE attempt_id=${String(oldAttempt.id)} AND effect_id='agent-run'`;
@@ -628,6 +634,9 @@ if (!testDatabaseUrl) {
       assert.equal(rerunRow.canvas_id, canvasId);
       assert.deepEqual(rerunRow.payload_json, { marker: "keep-payload", related_finding_ids: [] });
       assert.equal(rerunRow.agent_snapshot_json.model, "model-current");
+      assert.deepEqual(rerunRow.agent_snapshot_json.job_replay_policy, baselineSnapshot.job_replay_policy,
+        "actual rerun preserves the creation declaration without upgrading it");
+      assert.equal(rerunRow.agent_snapshot_json.job_replay_policy?.replay_policy, "never");
       assert.notDeepEqual(rerunRow.agent_snapshot_json, baselineSnapshot);
       for (const field of [
         "sandbox_id",
@@ -680,6 +689,7 @@ if (!testDatabaseUrl) {
         WHERE job_id = ${rerunJobId} ORDER BY attempt_no`;
       assert.deepEqual(rerunAttempts.map((attempt) => Number(attempt.attempt_no)), [1, 2]);
       assert.deepEqual(rerunAttempts.map((attempt) => attempt.status), ["interrupted", "active"]);
+      assert.ok((await sql`SELECT replay_policy FROM job_attempts WHERE job_id=${rerunJobId}`).every(row => row.replay_policy === "never"));
       await attemptModule.settleAttemptTerminal(sql, rerunJobId, "succeeded", { reason: "fixture" });
       await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${rerunJobId}`;
 
