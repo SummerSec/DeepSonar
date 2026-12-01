@@ -215,8 +215,11 @@ test("allowance errors require the exact completion status and type and never ex
       // 状态先于正文：408/429/5xx 属瞬态，但已声明的明确拒绝（如 JOB_REQUEST_EXHAUSTED）
       // 即使伴随 429/502 也保持终态。
       const transient = [408, 429, 500, 502, 503, 504].includes(status);
-      const permanentType = type === "JOB_REQUEST_EXHAUSTED" || type === "JOB_TOKEN_USAGE_EXHAUSTED"
-        || type === "credential_inactive" || type === "invalid_provider_headers";
+      // 用字符串集合判断，避免与字面量联合类型直接比较触发 TS2367。
+      const permanentType = new Set<string>([
+        "JOB_REQUEST_EXHAUSTED", "JOB_TOKEN_USAGE_EXHAUSTED",
+        "credential_inactive", "invalid_provider_headers",
+      ]).has(String(type));
       const expected = transient && !permanentType
         ? "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE" : "PI_MAIN_BUDGET_ALLOWANCE_DENIED";
       assert.match(String(events[0].error.errorMessage),
