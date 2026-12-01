@@ -134,6 +134,9 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
         AND e.replay_policy='never' AND e.error IS NULL
         AND e.resource_identity_json->>'job_id'=j.id::text
         AND e.resource_identity_json->>'attempt_id'=a.id::text
+        -- The Dispatcher records an explicit JSON null when no asset volume
+        -- generation was allocated. Missing or non-null evidence is not proof.
+        AND e.resource_identity_json->'shared_assets_generation'='null'::jsonb
         AND e.intent_json->>'network'='restricted'
         AND e.settlement_json->>'sandbox_id'=a.sandbox_id
         AND e.settlement_json->>'result' IS NULL

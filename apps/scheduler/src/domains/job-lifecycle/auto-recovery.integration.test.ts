@@ -408,6 +408,11 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       await db`UPDATE job_attempt_effects SET settlement_json=${db.json(originalProvision.settlement_json)} WHERE id=${originalProvision.id}`;
       await db`UPDATE job_attempt_effects SET resource_identity_json=${db.json({job_id:jobId,attempt_id:randomUUID()})} WHERE id=${originalProvision.id}`;
       assert.equal(await sealPtyCheckpoint(tx,input),false,"provision owner mismatch");
+      for(const identity of [{job_id:jobId,attempt_id:attemptId},
+        {job_id:jobId,attempt_id:attemptId,shared_assets_generation:randomUUID()}]) {
+        await db`UPDATE job_attempt_effects SET resource_identity_json=${db.json(identity)} WHERE id=${originalProvision.id}`;
+        assert.equal(await sealPtyCheckpoint(tx,input),false,"unproved shared asset cleanup must not seal");
+      }
       await db`UPDATE job_attempt_effects SET resource_identity_json=${db.json(originalProvision.resource_identity_json)} WHERE id=${originalProvision.id}`;
       const requestEffect="gateway_model_request:checkpoint-fixture:1";
       await db`INSERT INTO job_attempt_effects(job_id,attempt_id,effect_id,effect_kind,status,settlement_json)
@@ -454,6 +459,9 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       assert.equal(await destroyObservedRuntime(tx,{destroy:async()=>{throw new Error("destroy failed");}},{jobId,attemptId,sandboxId}),false);
       assert.equal(await readPtyCheckpointMaterial(tx,input),null,"failed cleanup cannot read restore material");
       assert.equal(await destroyObservedRuntime(tx,{destroy:async()=>{}},{jobId,attemptId,sandboxId}),true);
+      await db`UPDATE job_attempt_effects SET resource_identity_json=${db.json({job_id:jobId,attempt_id:attemptId,shared_assets_generation:randomUUID()})} WHERE id=${originalProvision.id}`;
+      assert.equal(await readPtyCheckpointMaterial(tx,input),null,"sandbox cleanup does not prove asset generation cleanup");
+      await db`UPDATE job_attempt_effects SET resource_identity_json=${db.json(originalProvision.resource_identity_json)} WHERE id=${originalProvision.id}`;
       const manifest=await readPtyCheckpoint(tx,input);
       assert.ok(manifest);
       assert.equal(manifest.session_id,sessionId);

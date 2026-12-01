@@ -70,7 +70,9 @@ export function ptyConsentScopeEligible(type: string, payload: unknown): boolean
 
 /** The frozen adapter identity is a prerequisite for collecting consent and
  * sealing/reading material, not a proof of safe execution. A registered
- * session-capture-only adapter (DSH) cannot reopen a persistent session. */
+ * session-capture-only adapter (DSH) cannot reopen a persistent session.
+ * An adapter upgrade deliberately invalidates older snapshots for PTY
+ * continuation; it does not upgrade consent or the original execution. */
 export function ptyCheckpointAdapter(snapshotValue: unknown) {
   const snapshot = record(snapshotValue);
   const cli = snapshot.agent_cli;
@@ -88,6 +90,9 @@ function eligibleJob(job: Job): boolean {
   const type = String(job.type);
   return !!job.canvas_id && !job.parent_job_id && !job.finding_id
     && eligibleBusinessScope(type, job.payload_json)
+    // Asset volumes have an independent generation and cleanup lifecycle.
+    // Until that lifecycle has a verified receipt, admit only asset-free Jobs.
+    && Array.isArray(snapshot.shared_assets) && snapshot.shared_assets.length === 0
     && ptyCheckpointAdapter(snapshot) !== null
     && record(snapshot.network_policy).allow_egress === false
     && readFrozenJobReplayPolicy(snapshot, type)?.type_ceiling === "once"

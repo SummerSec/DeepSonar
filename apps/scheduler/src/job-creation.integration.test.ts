@@ -161,7 +161,8 @@ test("#1181 explicit operator consent is bound to creation, not payload or type"
       assert.equal((await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length,baselineCount);
     }
     // A type candidate and valid operator cannot grant consent for a missing,
-    // stale or unsupported persistent-session adapter. These are real creation
+    // stale or unsupported persistent-session adapter, or an unproved asset
+    // volume lifecycle. These are real creation
     // transaction rollbacks, not just direct calls to a predicate.
     for(const override of [
       {agent_cli:undefined},
@@ -172,6 +173,9 @@ test("#1181 explicit operator consent is bound to creation, not payload or type"
       {agent_runtime:{...pi,adapter_version:"0.0.0"}},
       {agent_runtime:{...pi,capabilities:{...pi.capabilities,sessionCapture:false}}},
       {agent_runtime:{...pi,capabilities:undefined}},
+      {shared_assets:undefined},
+      {shared_assets:null},
+      {shared_assets:[{id:randomUUID()}]},
     ]) {
       await assert.rejects(create(actorId,"explore",{},{
         ...snapshot,...override,
