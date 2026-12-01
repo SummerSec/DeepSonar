@@ -196,7 +196,7 @@ export function ptyCheckpointOutputBlocksCapture(record: Record<string, unknown>
   const event = obj(record.event);
   const delta = obj(event.delta);
   const assistantEvent = obj(record.assistantMessageEvent);
-  return tool(event.type) || tool(obj(event.content_block).type) || tool(delta.type) ||
+  return tool(event.type) || tool(obj(event.content_block).type) || tool(delta.type) || delta.type === "input_json_delta" ||
     tool(delta.stop_reason) || messageBlocks(event.message) ||
     tool(assistantEvent.type) || assistantEvent.toolCall != null ||
     messageBlocks(assistantEvent.message);
