@@ -55,7 +55,17 @@ RUN set -eu; \
     *) echo "Unsupported fd architecture: $TARGETARCH" >&2; exit 1 ;; \
   esac; \
   name="fd-v${FD_VERSION}-${target}-unknown-linux-musl"; \
-  curl -fsSL --retry 3 --max-time 60 "https://github.com/sharkdp/fd/releases/download/v${FD_VERSION}/${name}.tar.gz" -o /tmp/fd.tar.gz; \
+  url="https://github.com/sharkdp/fd/releases/download/v${FD_VERSION}/${name}.tar.gz"; \
+  attempt=1; \
+  while :; do \
+    if curl -fsSL --retry 3 --max-time 60 "$url" -o /tmp/fd.tar.gz; then break; fi; \
+    if [ "$attempt" -ge 3 ]; then \
+      echo "fd download failed after $attempt attempts: $url" >&2; exit 1; \
+    fi; \
+    echo "fd download attempt $attempt failed (transient runner egress), retrying" >&2; \
+    attempt=$((attempt + 1)); \
+    sleep $((attempt * 5)); \
+  done; \
   echo "$sha  /tmp/fd.tar.gz" | sha256sum -c -; \
   tar -xzf /tmp/fd.tar.gz -C /tmp "$name/fd" "$name/LICENSE-MIT" "$name/LICENSE-APACHE"; \
   install -m 0755 "/tmp/$name/fd" /usr/local/bin/fd; \
