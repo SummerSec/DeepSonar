@@ -1450,7 +1450,7 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
       // 先把给到的 1 次请求额度真实用掉，再咨询 → 预期 429 + JOB_REQUEST_EXHAUSTED。
       const spentJob = await createJob("running");
       const spentToken = await issue(spentJob.jobId, "main", { maxRequests: 1 });
-      const spent = await request(spentToken.plaintext, { workload: "main", path: "chat/completions", maxTokens: 16 });
+      const spent = await request(spentToken.plaintext, { workload: "main", path: "v1/chat/completions", maxTokens: 16 });
       assert.ok(spent.statusCode >= 200 && spent.statusCode < 300, spent.body);
       const before = await refusalCount('{group="job",result="denied"}');
       const denied = await app.inject({ method: "GET", url: "/gateway/_allowance",
