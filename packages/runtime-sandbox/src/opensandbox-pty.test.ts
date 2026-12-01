@@ -480,6 +480,7 @@ test("OpenSandbox PTY client writes stdin, resizes, and surfaces exit", async ()
   await assert.rejects(handle.write("late"), /stdin 已关闭|OPENSANDBOX_PTY_/);
 });
 
+
 test("#1339 诊断在未建立连接时把存活时长记为 null", async () => {
   await assert.rejects(
     openOpenSandboxPty(

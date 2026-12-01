@@ -90,7 +90,7 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
       assert.equal(response.statusCode, 200, response.payload);
       const [row] = response.json().process_diagnostics;
       assert.equal(row.observation.cleanup.http_status, 503);
-      assert.equal(row.observation.diagnostic.connection_lifetime_ms, 1234,
+      assert.equal(row.observation.connection_lifetime_ms, 1234,
         "已连接的存活时长必须原样入审计");
       // 任意文本不得被当成时长写入审计：同一 process_id 再观测一次，注入非数字值。
       await recordRuntimeProcessEvidence(sql, owner, {
