@@ -3,7 +3,6 @@
  * consume this admission; a cleanup receipt is not permission to replay.
  */
 import type { sql } from "../../db.js";
-import { SAFE_REPLAY_EFFECT_KINDS } from "../job-attempt/model.js";
 import { decideReplay, jobReplayPolicyDenial, type ReplayVerdict } from "./replay-licence.js";
 import { readPtyContinuationConsent } from "./pty-continuation-consent.js";
 import { readPtyCheckpoint } from "./pty-checkpoint.js";
@@ -114,9 +113,11 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
       COALESCE(latest.replay_policy = 'safe' AND NOT EXISTS (
         SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id AND e.replay_policy <> 'safe'
       ), false) AS replay_authorized,
+      -- #1181：续做是「新 Attempt」，历史效果不需要可重放；只要求没有未结算/未知效果。
       NOT EXISTS (
         SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id
-          AND e.effect_kind <> ALL(${[...SAFE_REPLAY_EFFECT_KINDS]}::text[])
+          AND (e.status IN ('effect_pending','unknown')
+            OR e.settlement_json->>'result' = 'unknown_effect')
       ) AS effect_kinds_authorized,
       EXISTS (SELECT 1 FROM interrupted WHERE cleanup IS NOT NULL) AS cleanup_confirmed,
       EXISTS (SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id
@@ -156,13 +157,47 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
   };
 }
 
+/**
+ * #1181：唯一消费入口。持有 Job 级 advisory lock 判准入，先落 claim 审计，
+ * 再用 host-only 的 requeuePtyRecovery 在同一 Job 上开新 Attempt（不换画布、不重置预算/截止）。
+ * 入队被拒时写 released 审计，让一次性许可不被静默烧掉。
+ */
+export async function resumePtyRecovery(db: typeof sql, jobId: string, attemptId: string):
+  Promise<{ resumed: boolean; reason?: string }> {
+  if (!attemptId) return { resumed: false, reason: "PTY_RECOVERY_ATTEMPT_REQUIRED" };
+  const { recordDurableSystemAudit } = await import("../../audit.js");
+  const decision = await db.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`pty-recovery:${jobId}`}))`;
+    const facts = await readRecoveryFacts(tx as unknown as typeof sql, jobId);
+    const verdict = recoveryAdmission(facts, attemptId);
+    if (verdict.action !== "resume_once") return { ok: false as const, reason: verdict.reason };
+    const [job] = await tx`SELECT project_id FROM jobs WHERE id = ${jobId}`;
+    if (!job) return { ok: false as const, reason: "执行归属已改变" };
+    await recordDurableSystemAudit({ action: RECOVERY_CLAIMED_ACTION, projectId: String(job.project_id),
+      resourceType: "job", resourceId: jobId, after: { attempt_id: attemptId } }, tx as unknown as typeof sql);
+    return { ok: true as const, projectId: String(job.project_id) };
+  });
+  if (!decision.ok) return { resumed: false, reason: decision.reason };
+  const { requeuePtyRecovery } = await import("../job-control/rerun.js");
+  const result = await requeuePtyRecovery(db, jobId, attemptId);
+  if (result.kind !== "ok") {
+    await recordDurableSystemAudit({ action: RECOVERY_RELEASED_ACTION, projectId: decision.projectId,
+      resourceType: "job", resourceId: jobId, after: { attempt_id: attemptId, kind: result.kind } },
+    db).catch(() => undefined);
+    return { resumed: false, reason: `入队被拒（${result.kind}）` };
+  }
+  return { resumed: true };
+}
+
 /** Caller holds Dispatcher admission, Canvas, budget root, Job, Attempt and effect locks. */
 export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId: string): ReplayVerdict {
   const denied = (reason: string): ReplayVerdict => ({ action: "needs_human", reason });
   if (!facts || facts.attemptId !== expectedAttemptId) return denied("执行归属已改变");
   if (!facts.currentPty) return denied("无法确认当前执行因 PTY 传输中断");
   if (!facts.eligibleState) return denied("任务状态、取消标记、资源或截止时间不允许恢复");
-  if (!facts.replayAuthorized) return denied("缺少持久重放许可（replay_policy=never 或未授权）");
+  // #1181：受阻路径只有两类之一才允许继续——显式创建期许可 + 已校验断点。
+  const consentedResume = facts.continuationConsent && facts.checkpointVerified;
+  if (!facts.replayAuthorized && !consentedResume) return denied("缺少持久重放许可（replay_policy=never 或未授权）");
   const verdict = decideReplay(facts);
   if (verdict.action !== "resume_once") return verdict;
   // A SQL row cannot override the effect-kind contract. In particular the
@@ -170,6 +205,9 @@ export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId
   if (!facts.effectKindsAuthorized) return denied("效果类型未声明安全重放能力");
   // Even matching type declarations and safe flags cannot authorize a new
   // execution without a separate host-owned checkpoint/grant protocol.
+  if (consentedResume && !facts.unknownExternalEffect) {
+    return { action: "resume_once", reason: "创建期许可有效且断点已校验，接续一次" };
+  }
   return denied(facts.jobReplayPolicyDenial);
 }
 
