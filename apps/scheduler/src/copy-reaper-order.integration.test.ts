@@ -38,10 +38,10 @@ test(
           VALUES(${jobId},${projectId},${canvasId},'audit','provisioning',${db.json({})},
                  ${db.json({ runtime_knobs: { provision_timeout_sec: 60 } })},
                  now() - (${claimedSecondsAgo}::int * interval '1 second'))`;
-        await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json,claimed_at)
+        // 注意：job_attempts 没有 claimed_at 列（时间在 jobs 上），这里只写状态与 state_json。
+        await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
           VALUES(${attemptId},${jobId},1,'active','preparing',
-                 ${db.json({ version: 1, attempt_id: attemptId, job_id: jobId })},
-                 now() - (${claimedSecondsAgo}::int * interval '1 second'))`;
+                 ${db.json({ version: 1, attempt_id: attemptId, job_id: jobId })})`;
         return { jobId, attemptId };
       };
 
