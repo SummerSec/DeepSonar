@@ -74,6 +74,7 @@ import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
 import {
+  PENDING_FINDING_STATUSES,
   projectCognitionStatus,
   projectDeliveryStatus,
   projectTaskOutcomeSummary,
@@ -742,7 +743,7 @@ export function TaskCanvasPage() {
       const next = updateFindingQuery(
         writeTaskWorkbenchView(searchParams, "findings"),
         "verify",
-        kind === "confirmed" ? ["confirmed"] : ["unverified", "verifying"],
+        kind === "confirmed" ? ["confirmed"] : [...PENDING_FINDING_STATUSES],
       );
       setSearchParams(next, { replace: true });
       return;

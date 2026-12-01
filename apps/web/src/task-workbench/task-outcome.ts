@@ -6,8 +6,9 @@ import type {
   TaskStatusLines,
 } from "./types";
 
-const PENDING_VERIFY = new Set(["pending", "verifying"]);
-const HUMAN_VERIFY = new Set(["needs_human"]);
+// 卡片计数与"点进去列出来的行"必须共用同一份状态集合，否则会出现"计入了却看不到"。
+export const PENDING_FINDING_STATUSES = ["pending", "verifying"] as const;
+const PENDING_VERIFY = new Set<string>(PENDING_FINDING_STATUSES);
 const CONFIRMED = new Set(["confirmed"]);
 const REFUTED = new Set(["false_positive", "rejected", "refuted"]);
 
@@ -221,7 +222,6 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
   const conflicts = conflictFindingIds(facts);
   const confirmed = findings.filter((finding) => CONFIRMED.has(findingVerifyStatus(finding)));
   const pending = findings.filter((finding) => PENDING_VERIFY.has(findingVerifyStatus(finding)));
-  const humanFindings = findings.filter((finding) => HUMAN_VERIFY.has(findingVerifyStatus(finding)));
   const humanFacts = facts.filter((fact) => fact.verification_status === "needs_human");
   const refuted = findings.filter((finding) => REFUTED.has(findingVerifyStatus(finding)));
   const covered_scope = projectCoveredScope(findings);
@@ -230,7 +230,9 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
   const counts = {
     confirmed_count: confirmed.length,
     pending_verification_count: pending.length,
-    needs_human_count: humanFindings.length + humanFacts.length,
+    // 卡片点进去是 facts 的"人工信任状态=needs_human"列表，所以只数 facts；
+    // Finding 侧的待人工在任务发现列表里按同一状态筛选，不在这里重复计。
+    needs_human_count: humanFacts.length,
     conflict_count: conflicts.size,
     report_stale,
   };

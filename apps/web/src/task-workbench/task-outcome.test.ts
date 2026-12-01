@@ -36,7 +36,8 @@ test("outcome counts, stale report and coverage come from findings and facts", (
 
   assert.equal(outcome.confirmed_count, 1);
   assert.equal(outcome.pending_verification_count, 1);
-  assert.equal(outcome.needs_human_count, 2);
+  // 与"点进去"的 facts 列表一致：只数 facts 的 needs_human（Finding 侧另有筛选入口）。
+  assert.equal(outcome.needs_human_count, 1);
   assert.equal(outcome.conflict_count, 1);
   assert.equal(outcome.current_report_version, 2);
   assert.equal(outcome.report_stale, true);
