@@ -311,14 +311,19 @@ async function withProjectJobQuota<T extends Record<string, unknown>>(
 
 async function sourceTargetEnvironment(
   db: typeof sql,
+  projectId: string,
   findingIds: readonly string[],
 ): Promise<MergedEnvironment | null> {
-  const rows = await db<{ env: unknown }[]>`
-    SELECT DISTINCT c.target_json #> '{target_environment}' AS env
+  if (findingIds.length === 0) return null;
+  // 只读本项目内、且确实存在的来源：越权或缺失的来源不得提前读取，也不能因为 JOIN
+  // 静默丢掉某一条就把剩下的当成"全部一致"。
+  const rows = await db<{ id: string; env: unknown }[]>`
+    SELECT f.id, c.target_json #> '{target_environment}' AS env
     FROM findings f
     JOIN jobs j ON j.id = f.job_id
     JOIN canvases c ON c.id = j.canvas_id
-    WHERE f.id = ANY(${[...findingIds]}::uuid[])`;
+    WHERE f.id = ANY(${[...findingIds]}::uuid[]) AND f.project_id = ${projectId}`;
+  if (new Set(rows.map((row) => String(row.id))).size !== new Set(findingIds).size) return null;
   return sameEnvironment(rows.map((row) => row.env));
 }
 
@@ -460,7 +465,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       // #1320：调用方未声明目标环境时，沿用源 Finding 画布上的可信环境（不一致则不继承）。
       const inheritedEnvironment: MergedEnvironment | null =
         body.environment === undefined && (body.seed_finding_ids?.length ?? 0) > 0
-          ? await sourceTargetEnvironment(sql, body.seed_finding_ids ?? []).catch(() => null)
+          ? await sourceTargetEnvironment(sql, id, body.seed_finding_ids ?? []).catch(() => null)
           : null;
       const creationTarget = {
         title: body.title,

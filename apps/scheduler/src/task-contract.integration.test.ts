@@ -202,6 +202,22 @@ if (!testDatabaseUrl) {
         const onlyOne = await seedSource("1.0");
         assert.equal(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo, onlyOne] }), undefined,
           "源画布环境互相矛盾时不得继承，判定侧仍应是未证实");
+        // 负例：跨项目来源必须在读取环境之前就被拒绝，不得因为同一次请求里给了它而继承。
+        const otherProjectId = randomUUID();
+        await sql`INSERT INTO projects (id, name) VALUES (${otherProjectId}, ${`other-${otherProjectId.slice(0, 8)}`})`;
+        const foreignCanvas = randomUUID();
+        const foreignJob = randomUUID();
+        const foreignFinding = randomUUID();
+        await sql`INSERT INTO canvases (id, project_id, title, target_json)
+          VALUES (${foreignCanvas}, ${otherProjectId}, '外部画布', ${sql.json({ target_environment: { software: "android", version: "9" } })})`;
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
+          VALUES (${foreignJob}, ${otherProjectId}, ${foreignCanvas}, 'audit', 'succeeded', '{}'::jsonb, '{}'::jsonb)`;
+        await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity)
+          VALUES (${foreignFinding}, ${otherProjectId}, ${foreignJob}, 'fp-inherit-foreign', '外部来源', 'high')`;
+        assert.equal(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo, foreignFinding] }), undefined,
+          "跨项目来源不得产生继承");
+        assert.equal(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo, randomUUID()] }), undefined,
+          "缺失来源不得被 JOIN 静默忽略后当成全部一致");
       });
       await t.test("successful engineering creation freezes canonical contracts and preserves original prose", async () => {
         // Fake mode supports an explicitly empty provider allowlist. No model request,
