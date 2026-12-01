@@ -9,6 +9,18 @@ import { sql } from "../../db.js";
 import { SHARED_ASSETS_READONLY_ROOT } from "./catalog.js";
 
 export type SharedAssetScope = "platform" | "project" | "finding";
+/**
+ * #1362：种子/资产归属错误是客户端问题，必须带稳定错误码并以 4xx 返回，
+ * 不能以裸 Error 落到通用 500。
+ */
+export class SharedAssetScopeError extends Error {
+  readonly statusCode = 409;
+  constructor(readonly code: string) {
+    super(code);
+    this.name = "SharedAssetScopeError";
+  }
+}
+
 export type SharedAssetOrigin = "human" | "agent" | "system";
 
 export interface SharedAssetSelection {
@@ -147,7 +159,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
       if (input.scope === "finding") {
         if (!input.findingId) throw new Error("asset_finding_required");
         const [finding] = await tx`SELECT id FROM findings WHERE id = ${input.findingId} AND project_id = ${input.projectId!}`;
-        if (!finding) throw new Error("asset_finding_not_in_project");
+        if (!finding) throw new SharedAssetScopeError("asset_finding_not_in_project");
       } else if (input.findingId) throw new Error("asset_scope_forbidden");
 
       const quotaScopeKey = input.scope === "platform" ? "platform" : input.scope === "finding" ? `finding:${input.findingId}` : `project:${input.projectId}`;
@@ -253,7 +265,7 @@ export async function resolveSharedAssetSelection(db: typeof sql, projectId: str
   const ids = [...new Set(findingIds)].sort();
   if (ids.length) {
     const valid = await db`SELECT id FROM findings WHERE project_id=${projectId} AND id=ANY(${ids}::uuid[])`;
-    if (valid.length !== ids.length) throw new Error("asset_finding_not_in_project");
+    if (valid.length !== ids.length) throw new SharedAssetScopeError("asset_finding_not_in_project");
   }
   const rows = await db`
     SELECT a.id AS asset_id,v.id AS version_id,v.version,a.scope_type AS scope,a.project_id,a.finding_id,

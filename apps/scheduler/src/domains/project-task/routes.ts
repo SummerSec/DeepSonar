@@ -83,6 +83,7 @@ import type { TargetAuthorizationSnapshot } from "../target-authorization/contra
 import { recordTargetAuthorizationGrant, targetAuthorizationRequired } from "../target-authorization/index.js";
 import { applyPlanObjectivePatch, PlanObjectivePatch, readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { classifyRetryRetention, retryRetentionGuidance } from "./retry-retention.js";
+import { SharedAssetScopeError } from "../shared-assets/application.js";
 
 const CreateProjectBody = z.object({
   name: z.string().min(1),
@@ -432,6 +433,10 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       }
       const mapped = runtimeImageHttpError(error);
       if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
+      if (error instanceof SharedAssetScopeError) {
+        // #1362：归属错误是调用方问题，返回稳定错误码而不是 500。
+        return reply.code(error.statusCode).send({ error: "seed findings must belong to this project", error_code: error.code });
+      }
       throw error;
     }
 
