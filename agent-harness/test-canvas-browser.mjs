@@ -53,6 +53,15 @@ export function devToolsFailureMessage(reason, output, limit = 600) {
   return `${reason} | browser output tail: ${tail || "<empty>"}`;
 }
 
+export const DEVTOOLS_WAIT_TIMEOUT_MS = 30000;
+
+// 被信号终止时 exitCode 为 null、signalCode 才有值：两者任一出现都必须结束启动等待，
+// 否则信号退出会白等满超时、并被报成「超时」。
+export function browserStartFailure(exitCode, signalCode) {
+  if (exitCode === null && signalCode === null) return null;
+  return `Browser exited early (code=${exitCode ?? "-"}, signal=${signalCode ?? "-"})`;
+}
+
 function findBrowserBinary() {
   const candidates = [
     process.env.CHROME_BIN,
@@ -536,15 +545,12 @@ async function launchBrowser() {
     try {
       await waitFor(
         () => {
-          if (child.exitCode !== null) {
-            // 提前退出只记录退出码/信号；浏览器输出由下面的统一出口追加一次。
-            throw new Error(
-              `Browser exited early (code=${child.exitCode}, signal=${child.signalCode ?? "-"})`,
-            );
-          }
+          // 提前退出只记录退出码/信号；浏览器输出由下面的统一出口追加一次。
+          const failure = browserStartFailure(child.exitCode, child.signalCode);
+          if (failure) throw new Error(failure);
           return debugPort;
         },
-        { timeoutMs: 30000, intervalMs: 50, label: "DevTools listening port" },
+        { timeoutMs: DEVTOOLS_WAIT_TIMEOUT_MS, intervalMs: 50, label: "DevTools listening port" },
       );
     } catch (error) {
       // last=null 只说明没解析到 DevTools 行，不能据此断定进程存活、也不能断定是被 OOM 杀。
