@@ -208,6 +208,17 @@ if (!testDatabaseUrl) {
         assert.equal(readCleared.json().target_environment, null, "清除后读侧必须回到未声明");
         assert.equal(await createWith(projectId, {}), undefined, "清除默认环境后必须按未声明处理");
 
+        // 读取失败必须 fail closed：临时让 config_json 读不到，断言 503 而不是按未声明创建。
+        await sql`ALTER TABLE projects RENAME COLUMN config_json TO config_json_probe_hidden`;
+        try {
+          const blocked = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+            payload: { title: "读取失败", content: "项目默认环境读不到时不得按未声明创建任务。" } });
+          assert.equal(blocked.statusCode, 503, blocked.payload);
+          assert.match(blocked.payload, /project_environment_unavailable/u, "读取失败必须给出稳定错误码");
+        } finally {
+          await sql`ALTER TABLE projects RENAME COLUMN config_json_probe_hidden TO config_json`;
+        }
+
         const bareProjectId = randomUUID();
         await sql`INSERT INTO projects (id, name, config_json)
           VALUES (${bareProjectId}, ${`bare-${bareProjectId.slice(0, 8)}`}, ${sql.json({ enabled_credential_ids: [] })})`;
