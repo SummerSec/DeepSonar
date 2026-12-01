@@ -57,8 +57,10 @@ test("#1315 拷贝标记只属于当前 active Attempt，成功一次性结算�
     await run("started", current, "2026-12-01T00:10:00.000Z");
     assert.equal((await marker()).active, null, "已结算的执行不得被迟到的 started 重新打开");
 
-    // 失败也是本次执行的终点：迟到的 started 同样不得重开。
+    // 失败也是本次执行的终点：只清理，不得被记成「拷贝完成」（评审 r16）。
     await run("failed", current);
+    const failedState = await marker();
+    assert.equal(failedState.progress, "2026-12-01T00:05:00.000Z", "失败不得写入新的完成时间");
     await run("started", current, "2026-12-01T00:11:00.000Z");
     assert.equal((await marker()).active, null, "失败后迟到的 started 不得重开标记");
 
