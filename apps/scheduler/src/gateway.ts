@@ -34,6 +34,7 @@ import {
 import { sql } from "./db.js";
 import { revokeJobTokensInTransaction } from "./gateway-token-revocation.js";
 import { inc, observe } from "./metrics.js";
+import { allowanceRefusalGroup } from "./gateway-allowance-refusal.js";
 import { DatabaseConflictExhaustedError, withDatabaseConflictRetry } from "./db-conflict-retry.js";
 import { appendOtlpEnvelope } from "./evidence.js";
 import { extractBaseUrlFromSettings } from "./provider-settings.js";
@@ -1413,8 +1414,14 @@ export function registerGateway(app: FastifyInstance): void {
           observe("deepsonar_gateway_allowance_duration_seconds", (performance.now() - allowanceStartedAt) / 1000, { result: "ok" });
           return { remaining_tokens: remaining, policy_required: repair !== null || remaining !== null };
         } catch (error) {
-          const result = error instanceof GatewayRequestBudgetError || error instanceof RepairTokenBudgetError ? "denied" : "error";
+          const refusal = error instanceof GatewayRequestBudgetError || error instanceof RepairTokenBudgetError;
+          const result = refusal ? "denied" : "error";
           observe("deepsonar_gateway_allowance_duration_seconds", (performance.now() - allowanceStartedAt) / 1000, { result });
+          // #1338：拒绝分布只按固定家族聚合，不写具体码之外的任何文本。
+          inc("deepsonar_gateway_allowance_refusal_total", {
+            group: refusal ? allowanceRefusalGroup(error.code) : "other",
+            result,
+          });
           if (error instanceof GatewayRequestBudgetError) return deny(reply, 409, error.message, error.code);
           if (error instanceof RepairTokenBudgetError) return deny(reply, error.code.endsWith("EXHAUSTED") ? 429 : 409,
             error.message, error.code);
