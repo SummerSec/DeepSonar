@@ -91,6 +91,18 @@ function defaultOpenWebSocket(url: string, headers: Record<string, string>): Web
 }
 
 export const PTY_TERMINATION_OBSERVATION_MS = 50;
+
+// 连接存活时长：截止到「首次终止」时刻，不把终止后的观察/清理等待算进去；
+// 未建立连接返回 null（不能用 0 冒充），时钟回拨夹到 0。
+export function connectionLifetimeMs(
+  connectedAt: number | null,
+  disconnectedAt: number | null,
+  now: number = Date.now(),
+): number | null {
+  if (connectedAt === null) return null;
+  return Math.max(0, (disconnectedAt ?? now) - connectedAt);
+}
+
 export const PTY_CONNECT_TIMEOUT_MS = 15_000;
 const PTY_CLEANUP_TIMEOUT_MS = 1_000;
 
@@ -123,7 +135,7 @@ export async function openOpenSandboxPty(
     ...(serverError !== undefined ? { server_error: serverError } : {}),
     ...(serverErrorCode !== undefined ? { server_error_code: serverErrorCode } : {}),
     host_kill_requested: hostKillRequested, close_requested: closeRequested,
-    connection_lifetime_ms: connectedAt === null ? null : Math.max(0, (disconnectedAt ?? Date.now()) - connectedAt),
+    connection_lifetime_ms: connectionLifetimeMs(connectedAt, disconnectedAt),
     ...(hostKillCaller ? { host_kill_caller: hostKillCaller } : {}),
   });
   const failure = (code?: string) => new RuntimeProcessFailure(

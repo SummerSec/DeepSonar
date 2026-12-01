@@ -17,6 +17,7 @@ import {
   toWebSocketUrl,
   type WebSocketLike,
 } from "./opensandbox-pty.js";
+import { connectionLifetimeMs } from "./opensandbox-pty.js";
 
 type PtyEvent = { data?: unknown; message?: string; code?: number; reason?: string; wasClean?: boolean; error?: unknown };
 
@@ -499,4 +500,16 @@ test("#1339 诊断在未建立连接时把存活时长记为 null", async () => 
       return true;
     },
   );
+});
+
+test("#1339 存活时长截止到首次终止，不把观察/清理等待算进去", () => {
+  // 已连接并终止：必须用终止时刻，而不是读取时刻（否则观察/清理等待会被算成连接时长）。
+  assert.equal(connectionLifetimeMs(1_000, 1_500, 9_000), 500,
+    "终止后必须取终止时刻，不能用到读取时刻");
+  // 仍在连接：用到当前时刻。
+  assert.equal(connectionLifetimeMs(1_000, null, 1_400), 400);
+  // 未建立连接：null，不能用 0 冒充。
+  assert.equal(connectionLifetimeMs(null, null, 5_000), null);
+  // 时钟回拨：夹到 0，不出现负数。
+  assert.equal(connectionLifetimeMs(2_000, 1_500, 3_000), 0);
 });
