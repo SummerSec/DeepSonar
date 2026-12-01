@@ -41,7 +41,7 @@ function permanentRequestDiagnostic(detail, signal) {
   }
   return false;
 }
-function requestDiagnostic(error, stage, signal, phase) {
+function requestDiagnostic(error, stage, signal, phase, flags) {
   const seen = new Set();
   let incomplete = false;
   function project(value, depth) {
@@ -87,16 +87,13 @@ function requestDiagnostic(error, stage, signal, phase) {
     return result;
   }
   const detail = project(error, 0) ?? {};
-  // #1262: 「没有 HTTP 状态」有四种来源，必须能分开；只投影固定枚举，不含任何正文。
-  // 有 status 时是 HTTP 明确答复，不再追加该字段。
+  // #1262: 只有拿到「这一层确实失败」的明确证据才归类，否则保留未知。
+  // caller_abort 来自调用方自己的 signal；local_deadline 由调用方在本地期限真的
+  // 到期时显式传入。不按错误名/错误码猜连接层，也不猜测响应体解析（证据不足即不写）。
   let source;
   if (detail.status === undefined) {
     if (signal && signal.aborted) source = 'caller_abort';
-    else if (detail.name === 'AbortError' || detail.name === 'TimeoutError'
-      || detail.code === 'ABORT_ERR' || detail.code === 'ETIMEDOUT') source = 'local_deadline';
-    else if (['TypeError','APIConnectionError','APIConnectionTimeoutError'].includes(detail.name)
-      || transientCodes.has(detail.code)) source = 'transport';
-    else if (detail.name === 'SyntaxError') source = 'body';
+    else if (flags && flags.localDeadline === true) source = 'local_deadline';
   }
   const detailWithSource = source ? { ...detail, source } : detail;
   let transient = false;
@@ -110,15 +107,15 @@ function requestDiagnostic(error, stage, signal, phase) {
   return { version:1, stage, category:!incomplete && !permanentRequestDiagnostic(detail, signal) && transient
     ? 'transient_retryable' : 'permanent_failure', ...detailWithPhase };
 }
-function requestFailureMessage(error, stage, signal, phase) {
+function requestFailureMessage(error, stage, signal, phase, flags) {
   if (error === completionAlreadyAccepted) return 'COMPLETION_ALREADY_ACCEPTED';
   const hostCode = error && typeof error === 'object' ? hostFailures.get(error) : undefined;
-  return hostCode ?? 'PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=' + JSON.stringify(requestDiagnostic(error, stage, signal, phase));
+  return hostCode ?? 'PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=' + JSON.stringify(requestDiagnostic(error, stage, signal, phase, flags));
 }
-function failRequest(error, stage, signal) {
+function failRequest(error, stage, signal, flags) {
   // Host identities and already projected diagnostics survive shared-reader catches.
   if (error === completionAlreadyAccepted || error && typeof error === 'object' && hostFailures.has(error)) throw error;
-  fail(requestFailureMessage(error, stage, signal));
+  fail(requestFailureMessage(error, stage, signal, undefined, flags));
 }
 `;
 
@@ -245,7 +242,8 @@ const PERMANENT_ALLOWANCE_REFUSALS = new Set([
 
 async function readMainAllowance(baseUrl, token, requestSignal) {
   try {
-    const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), AbortSignal.timeout(15_000)]);
+    const deadline = AbortSignal.timeout(15_000);
+    const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
     for (;;) {
       const response = await fetch(endpoint(baseUrl) + '/_allowance', {
         headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
@@ -284,12 +282,20 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         hostFailures.set(rejection, rejection.message);
         throw rejection;
       }
-      if (!parsed) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
+      if (!parsed) {
+        // #1262: 200 但正文不可解析也必须保留 HTTP 状态；来源只写「有明确证据」的那个，
+        // 这里没有期限/取消证据，因此不写 source。
+        const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
+        rejection.status = response.status;
+        const detail = requestDiagnostic(rejection, 'allowance', signal, undefined, { localDeadline: deadline.aborted });
+        hostFailures.set(rejection, 'PI_MAIN_BUDGET_ALLOWANCE_INVALID; diagnostic=' + JSON.stringify(detail));
+        throw rejection;
+      }
       if (typeof value?.policy_required !== 'boolean' || (value.remaining_tokens !== null
         && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       return value;
     }
-  } catch (error) { failRequest(error, 'allowance', requestSignal); }
+  } catch (error) { failRequest(error, 'allowance', requestSignal, { localDeadline: deadline.aborted }); }
 }
 
 // This authenticated, host-owned route never forwards a provider response. Error
@@ -353,7 +359,8 @@ async function settlementBodyHint(response) {
 }
 
 export async function readGatewayNoStart(baseUrl, token, requestId, requestSignal) {
-  const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), AbortSignal.timeout(15_000)]);
+  const deadline = AbortSignal.timeout(15_000);
+  const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
   try {
     const response = await fetch(endpoint(baseUrl) + '/_settlement/' + requestId, {
       headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
@@ -380,7 +387,7 @@ export async function readGatewayNoStart(baseUrl, token, requestId, requestSigna
     }
     const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     return value?.status === 'not_started' && value.reason === 'gateway_transient';
-  } catch (error) { failRequest(error, 'settlement', requestSignal); }
+  } catch (error) { failRequest(error, 'settlement', requestSignal, { localDeadline: deadline.aborted }); }
 }
 
 /** SDK inputs only: no onPayload callback, fetch interception or serialized body editing. */

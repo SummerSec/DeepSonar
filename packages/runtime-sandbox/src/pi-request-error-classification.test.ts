@@ -392,6 +392,8 @@ test("#1260 allowance 客户端 15s 期限到点即中止，诊断停在 allowan
     assert.ok(elapsed < 20_000, `期限不得被改大（实测 ${elapsed.toFixed(0)}ms，上界 20s）`);
     assert.equal(detail.stage, "allowance");
     assert.equal("status" in detail, false, "本机期限中止不带 HTTP 状态，不能读成服务端拒绝");
+    // #1262：只有「本地期限真的触发」这一条证据才给 local_deadline。
+    assert.equal((detail as any).source, "local_deadline", "本地期限到期必须归类为 local_deadline");
     assert.equal(events.some((e: any) => e.type === "done"), false, "不得把中止当成功");
     // 「没有 done」只能说明没成功；必须同时证明中止发生在调用模型之前。
     assert.equal(f.calls.length, 0, "客户端期限中止必须发生在调用模型之前");
@@ -400,3 +402,22 @@ test("#1260 allowance 客户端 15s 期限到点即中止，诊断停在 allowan
     assert.equal(allowanceQueries.length, 1, "只允许一次 allowance 查询，不得重试");
     assert.equal(modelQueries.length, 0, "不得发出任何模型请求");
   });
+
+test("#1262 传输层失败不猜来源，保留未知", async () => {
+  const f = await fixture({});
+  const { setTransportFailure } = f as any;
+  setTransportFailure(new TypeError("fetch failed"));
+  const events = await f.request();
+  const detail = diagnostic(events);
+  assert.equal(detail.stage, "allowance");
+  assert.equal("source" in (detail as any), false, "没有期限或取消证据时不得给出确定归因");
+});
+
+test("#1262 200 但正文不可解析时保留 HTTP 状态", async () => {
+  const f = await fixture({ allowanceStatus: 200, allowanceBody: "not-json{" } as any);
+  const events = await f.request();
+  const message = String((events[0] as any)?.error?.errorMessage ?? "");
+  assert.match(message, /PI_MAIN_BUDGET_ALLOWANCE_INVALID/u, "解析失败必须有自己的稳定码");
+  assert.match(message, /"status":200/u, "200 但不可解析也必须保留 HTTP 状态");
+  assert.equal(/"source"/u.test(message), false, "解析失败不等于期限或取消，不得写来源");
+});

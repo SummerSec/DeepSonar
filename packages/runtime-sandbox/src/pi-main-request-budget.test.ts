@@ -441,13 +441,15 @@ test("#1338 拒绝分类先看状态，error.type 只认本地枚举", () => {
   assert.doesNotMatch(source, /catch \{ fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\); \}/u);
 });
 
-test("#1262 无 HTTP 状态时只投影固定来源枚举，不含正文", () => {
+test("#1262 无 HTTP 状态时只投影有明确证据的来源枚举", () => {
   const source = PI_MAIN_REQUEST_BUDGET_SOURCE;
-  assert.ok(source.includes("let source;"), "必须计算来源枚举");
-  for (const value of ["caller_abort", "local_deadline", "transport", "body"]) {
-    assert.ok(source.includes(`source = '${value}'`), `必须区分 ${value}`);
+  for (const value of ["caller_abort", "local_deadline"]) {
+    assert.ok(source.includes(`source = '${value}'`), `必须能区分 ${value}`);
   }
   assert.ok(source.includes("if (detail.status === undefined)"), "有 HTTP 状态时不得追加来源字段");
-  assert.ok(source.includes("const detailWithSource = source ? { ...detail, source } : detail;"), "来源只作为固定枚举附加");
-  assert.ok(!/result\.source\s*=\s*[^'"]/u.test(source), "来源不得取自正文");
+  // 证据不足时不给确定归因：不得按错误名/错误码猜期限或传输层。
+  assert.ok(!source.includes("detail.name === 'AbortError'"), "不得按错误名猜本地期限");
+  assert.ok(!source.includes("transientCodes.has(detail.code)) source"), "不得按错误码猜传输层");
+  assert.ok(!source.includes("'transport'") && !source.includes("'body'"), "不得凭空给出传输/正文归因");
+  assert.ok(source.includes("flags && flags.localDeadline === true"), "本地期限只能由调用方显式标志给出");
 });
