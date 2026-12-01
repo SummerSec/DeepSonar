@@ -157,3 +157,45 @@ test("#1315 标记写入排在 Job 行锁之后，释放后才落库", async () 
     }
   });
 });
+
+/**
+ * #1315 r21：Reaper 取得 Job 行锁后必须**重读**当前 Attempt 记录。
+ * 构造方式：另一条连接持锁并写入「窗口内进度」，Reaper 在锁上等待；对方提交后
+ * Reaper 才能继续。若只看等锁前那条语句的快照，就会把仍在推进的执行误杀。
+ */
+test("#1315 等锁期间写入的进度必须被重读，不得误杀", async () => {
+  await withKnowledgeDatabase(async db => {
+    const projectId = randomUUID(), canvasId = randomUUID(), jobId = randomUUID(), attemptId = randomUUID();
+    await db`INSERT INTO projects(id,name,status,config_json) VALUES(${projectId},'p4','active','{}'::jsonb)`;
+    await db`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'c4','{}'::jsonb)`;
+    await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json,claimed_at)
+      VALUES(${jobId},${projectId},${canvasId},'audit','provisioning',
+      ${db.json({ runtime_knobs: { provision_timeout_sec: 300 } } as never)},'{}'::jsonb, now() - interval '400 seconds')`;
+    await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
+      VALUES(${attemptId},${jobId},1,'active','provisioned',
+      ${db.json({ version: 1, job_id: jobId, attempt_id: attemptId } as never)})`;
+
+    const lifecycle = await import("./domains/job-lifecycle/index.js");
+    const app = lifecycle.createSqlJobLifecycleApplication(db as never);
+    const holder = await db.reserve();
+    try {
+      await holder.unsafe("BEGIN");
+      await holder`SELECT id FROM jobs WHERE id=${jobId} FOR UPDATE`;
+      await holder`UPDATE job_attempts
+        SET state_json = state_json || ${db.json({ provision_progress_at: new Date().toISOString() } as never)}
+        WHERE id=${attemptId}`;
+      let done = false;
+      const reaping = app.reapProvisionTimeout(300).then((rows) => { done = true; return rows; });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(done, false, "Reaper 必须先等 Job 行锁");
+      await holder.unsafe("COMMIT");
+      const reaped = await reaping;
+      assert.equal(reaped.some((row) => String(row.id) === jobId), false,
+        "锁等待期间写入的窗口内进度必须被重读，不得误杀");
+      const [after] = await db`SELECT status FROM jobs WHERE id=${jobId}`;
+      assert.equal(after!.status, "provisioning", "Job 必须仍在 provision 状态");
+    } finally {
+      holder.release();
+    }
+  });
+});

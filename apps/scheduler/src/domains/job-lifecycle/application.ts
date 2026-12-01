@@ -267,10 +267,24 @@ export function createSqlJobLifecycleApplication(
     /** Reaper provision 超时（多来源恢复操作）。 */
     async reapProvisionTimeout(provisionSec) {
       const fallback = Number.isSafeInteger(provisionSec) && provisionSec > 0 ? provisionSec : 300;
-      // r20：读判定与终态写入放在同一事务里，并对候选 Job 行加锁——
-      // 标记写入方也先锁同一 Job 行，两边串行，避免「判定后又来了真实进度」被误杀。
       const timedOut = await atomically(async (tx) => {
+        // 第一步：按「最早可能到期」排序取一批并锁住 Job 行。
+        // 用 claimed_at + 预算 排序，避免「claim 晚但预算短」的任务被长预算任务挡在批次外（#1315 r21）。
+        const locked = await tx`
+          SELECT j.id
+          FROM jobs j
+          WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+          ORDER BY j.claimed_at + (
+            COALESCE(NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                     ${fallback}::int) * interval '1 second'
+          ) ASC, j.id ASC
+          LIMIT 200
+          FOR UPDATE OF j`;
+        if (!locked.length) return [];
+        // 第二步：拿到锁后**重新读**当前 Attempt 的宿主记录再判定。
+        // READ COMMITTED 下上一条语句的快照可能早于锁等待期间的标记写入，必须重读（#1315 r21）。
         const now = new Date();
+        const ids = locked.map((row) => String(row.id));
         const candidates = await tx`
           SELECT j.id, j.claimed_at, a.state_json AS attempt_state,
                  NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0) AS budget_sec
@@ -280,10 +294,7 @@ export function createSqlJobLifecycleApplication(
             WHERE x.job_id = j.id AND x.status = 'active'
             ORDER BY x.attempt_no DESC LIMIT 1
           ) a ON true
-          WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
-          ORDER BY j.claimed_at ASC, j.id ASC
-          LIMIT 200
-          FOR UPDATE OF j`;
+          WHERE j.id = ANY(${ids}::uuid[])`;
         const dueIds = candidates.filter((row) => provisionCopyDue({
           claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
           attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,

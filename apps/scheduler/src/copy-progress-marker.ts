@@ -35,6 +35,8 @@ export async function noteCopyMarker(db: typeof sql, input: {
                                   'provision_copy_settled_attempt', ${owner}::text)
         END)
       WHERE a.id = ${owner}::uuid AND a.status = 'active'
+        -- 入参 jobId 必须真的是这个 Attempt 的 Job，避免跨 Job 误写（#1315 r21）。
+        AND a.job_id = ${input.jobId}::uuid
         -- 先锁 Job 行：Reaper 在同一行锁上做判超时，两边串行，避免判定后又被真实进度推翻（#1315 r20）。
         AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = a.job_id AND j.status IN ('claimed','provisioning') FOR UPDATE)
         AND (${phase}::text = 'failed'
