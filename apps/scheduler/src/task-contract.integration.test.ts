@@ -101,7 +101,7 @@ if (!testDatabaseUrl) {
 
       const token = generateToken();
       await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
-        VALUES ('contract writer', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read", "tasks:read", "tasks:write"]})`;
+        VALUES ('contract writer', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read", "projects:write", "tasks:read", "tasks:write"]})`;
       const headers = { authorization: `Bearer ${token.plaintext}` };
       const counts = async () => {
         const [row] = await sql`SELECT (SELECT count(*)::int FROM canvases WHERE project_id = ${projectId}) AS canvases,
