@@ -453,4 +453,4 @@ FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布
 
 ### 创建期 PTY 续做许可（#1181）
 
-`POST /jobs` 可选 `pty_continuation: "checkpoint_once"`。仅真实认证的 admin 用户、新建显式 `network_policy.allow_egress=false` 的 explore/analyze/review 候选；内部调用、API token、其他角色、历史导入和任意 payload 字段不产生许可。拒绝前不创建 Job/Canvas；事务内重新检查授权并把不可变许可审计与新 Job 原子提交。显式手动重跑作废原许可。该字段仅记录意图，不启动自动恢复；合法 checkpoint/生命周期消费仍待实现，原 effect `never` 不变。机器契约以 OpenAPI 和真实 HTTP/PG 回归为准，最终 SHA Actions 待验。
+`POST /jobs` 可选 `pty_continuation: "checkpoint_once"`。仅真实认证的 admin 用户、新建显式 `network_policy.allow_egress=false` 的 explore/analyze/review 候选；内部调用、API token、其他角色、历史导入和任意 payload 字段不产生许可。显式 consent 的创建 payload 不得含顶层 `runtime_evidence`、`dispatched_prompt`、`runtime_activity`（409，创建前拒绝）；运行中宿主写入这些投影不影响原业务输入摘要。拒绝前不创建 Job/Canvas；事务内重新检查授权并把不可变许可审计与新 Job 原子提交。显式手动重跑作废原许可。该字段仅记录意图，不启动自动恢复；合法 checkpoint/生命周期消费仍待实现，原 effect `never` 不变。机器契约以 OpenAPI 和真实 HTTP/PG 回归为准，最终 SHA Actions 待验。

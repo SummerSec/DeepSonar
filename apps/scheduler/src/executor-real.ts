@@ -142,6 +142,7 @@ import {
   applyRuntimeContextEvent,
   createJobRuntimeContext,
   persistJobRuntimeContext,
+  persistJobDispatchEvidence,
 } from "./domains/context/index.js";
 import { updateAttemptSession } from "./domains/job-attempt/application.js";
 import { operatorVisibleDispatchPrompt } from "./job-dispatch-prompt.js";
@@ -1399,9 +1400,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       : {}),
     recorded_at: new Date().toISOString(),
   };
-  await sql`
-    UPDATE jobs SET payload_json = payload_json || ${sql.json({ runtime_evidence: runtimeEvidence, dispatched_prompt: dispatchedPrompt } as never)}
-    WHERE id = ${job.id as string}`;
+  await persistJobDispatchEvidence(sql, jobId, { runtime_evidence: runtimeEvidence, dispatched_prompt: dispatchedPrompt });
 
   await emit("progress", {
     message: `真实 agent 启动（${provider}${model ? ` / model=${model}` : ""}${reasoning ? ` / reasoning=${reasoning}` : ""} / role=${snapshot.name}）`,

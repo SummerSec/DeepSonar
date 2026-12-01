@@ -158,6 +158,13 @@ if (!testDatabaseUrl) {
         const denied=await app.inject({method:"POST",url:"/jobs",headers,payload:{...body,type:roleName}});
         assert.equal(denied.statusCode,409,denied.payload);
         assert.deepEqual(await counts(),before);
+        for(const key of ["runtime_evidence","runtime_activity","dispatched_prompt"]) {
+          const reserved=await app.inject({method:"POST",url:"/jobs",headers,
+            payload:{...body,payload:{...body.payload,[key]:"untrusted"}}});
+          assert.equal(reserved.statusCode,409,reserved.payload);
+          assert.equal(reserved.json().error_code,"PTY_CONTINUATION_CONSENT_DENIED");
+          assert.deepEqual(await counts(),before);
+        }
         const [exploreConfig]=await sql`SELECT rc.id,rc.agent_cli,rc.model FROM role_configs rc JOIN agent_roles r ON r.id=rc.role_id
           WHERE r.name='explore' AND rc.project_id IS NULL`;
         assert.ok(exploreConfig);

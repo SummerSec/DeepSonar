@@ -149,7 +149,9 @@ test("#1181 explicit operator consent is bound to creation, not payload or type"
     assert.equal(await readPtyContinuationConsent(db,String(normal.created.id)),null);
     const baselineCount = (await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length;
     for(const [id,type,extra] of [[randomUUID(),"explore",{}],[actorId,"audit",{}],
-      [actorId,"explore",{network_policy:{allow_egress:true}}],[actorId,"explore",{import_origin:{source_job_id:randomUUID()}}]] as const) {
+      [actorId,"explore",{network_policy:{allow_egress:true}}],[actorId,"explore",{import_origin:{source_job_id:randomUUID()}}],
+      [actorId,"explore",{runtime_evidence:{}}],[actorId,"explore",{dispatched_prompt:"forged"}],
+      [actorId,"explore",{runtime_activity:{}}]] as const) {
       await assert.rejects(create(id,type,extra),/PTY_CONTINUATION_CONSENT_DENIED/u);
       assert.equal((await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length,baselineCount);
     }
@@ -163,9 +165,42 @@ test("#1181 explicit operator consent is bound to creation, not payload or type"
     assert.equal(grant.job_id,jobId);
     const [stored]=await db`SELECT agent_snapshot_json FROM jobs WHERE id=${jobId}`;
     assert.equal(stored.agent_snapshot_json.job_replay_policy.replay_policy,"never");
+    // Even a reserved projection is not valid before the first real Attempt.
+    await db`UPDATE jobs SET payload_json=payload_json || '{"runtime_evidence":{}}' WHERE id=${jobId}`;
+    assert.equal(await readPtyContinuationConsent(db,jobId),null);
+    await db`UPDATE jobs SET payload_json=${db.json(payload)} WHERE id=${jobId}`;
     const attempt=await db.begin(raw=>createAttempt(raw as unknown as typeof import("./db.js").sql,jobId));
     assert.equal(attempt.replay_policy,"never");
     assert.ok(await readPtyContinuationConsent(db,jobId));
+
+    // Exercise the same production writers used by executor-real, not just
+    // a creation fixture that never receives execution diagnostics.
+    const { createJobRuntimeContext, persistJobRuntimeContext, persistJobDispatchEvidence } =
+      await import("./domains/context/index.js");
+    const { createToolCallActivityRecorder } = await import("./domains/job-lifecycle/tool-call-activity.js");
+    const context=createJobRuntimeContext({attemptId:String(attempt.id),adapterId:"pi",adapterVersion:"1.6.1",
+      runtimeIdentity:"sha256:"+"a".repeat(64),compactionPolicy:"automatic",initialInput:"original"});
+    await db`UPDATE jobs SET status='running' WHERE id=${jobId}`;
+    await persistJobRuntimeContext(db,jobId,context);
+    assert.deepEqual(await readPtyContinuationConsent(db,jobId),grant);
+    await persistJobDispatchEvidence(db,jobId,{runtime_evidence:{context},dispatched_prompt:"original prompt"});
+    assert.deepEqual(await readPtyContinuationConsent(db,jobId),grant);
+    const writes: Promise<unknown>[]=[];
+    const tag=db as unknown as (strings:TemplateStringsArray,...values:unknown[])=>Promise<unknown>;
+    const tracked=Object.assign((strings:TemplateStringsArray,...values:unknown[])=>{
+      const write=tag(strings,...values); writes.push(write); return write;
+    },{json:db.json}) as unknown as typeof import("./db.js").sql;
+    const record=createToolCallActivityRecorder({db:tracked,jobId,emit:()=>undefined,scrub:name=>name});
+    record("started","read","fixture-call"); record("completed","read","fixture-call");
+    await Promise.all(writes);
+    const [projected]=await db`SELECT payload_json FROM jobs WHERE id=${jobId}`;
+    assert.equal(projected.payload_json.runtime_activity.phase,"completed");
+    assert.equal(projected.payload_json.dispatched_prompt,"original prompt");
+    assert.deepEqual(await readPtyContinuationConsent(db,jobId),grant);
+    await db`UPDATE jobs SET payload_json=payload_json || '{"intent":{"runtime_evidence":{"changed":true}}}' WHERE id=${jobId}`;
+    assert.equal(await readPtyContinuationConsent(db,jobId),null,"nested inputs are not excluded");
+    await db`UPDATE jobs SET payload_json=${db.json(projected.payload_json)} WHERE id=${jobId}`;
+    assert.deepEqual(await readPtyContinuationConsent(db,jobId),grant);
     await db`UPDATE jobs SET payload_json=payload_json || '{"marker":"changed"}' WHERE id=${jobId}`;
     assert.equal(await readPtyContinuationConsent(db,jobId),null);
     await db`UPDATE jobs SET payload_json=${db.json(payload)} WHERE id=${jobId}`;

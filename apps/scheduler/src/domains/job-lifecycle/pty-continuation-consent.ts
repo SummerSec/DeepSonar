@@ -42,19 +42,36 @@ function record(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown> : {};
 }
 
+// These exact top-level keys are Scheduler-written runtime projections, not
+// business inputs. They change during ordinary real execution (context,
+// dispatched prompt, tool activity). Do not accept them as creation inputs;
+// all other keys, including nested keys with these names, stay hash-bound.
+const RUNTIME_PROJECTION_KEYS = new Set(["runtime_evidence", "dispatched_prompt", "runtime_activity"]);
+function hasRuntimeProjection(payload: unknown): boolean {
+  return Object.keys(record(payload)).some(key => RUNTIME_PROJECTION_KEYS.has(key));
+}
+function businessPayload(payload: unknown): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record(payload)).filter(([key]) => !RUNTIME_PROJECTION_KEYS.has(key)));
+}
+
 /** Explicitly narrow the first cohort; offline is necessary, not sufficient. */
-export function ptyConsentScopeEligible(type: string, payload: unknown): boolean {
+function eligibleBusinessScope(type: string, payload: unknown): boolean {
   const p = record(payload);
   return replayRuleFor(type) === "once" && record(p.network_policy).allow_egress === false
     && !Object.hasOwn(p, "goal_review") && !Object.hasOwn(p, "import_origin")
     && !Object.hasOwn(p, "plan_context") && !Object.hasOwn(p, "knowledge_work_id")
     && !Object.hasOwn(p, "verification_followup") && p.kind !== "compose";
 }
+/** Management preflight and new Job transaction both reject reserved input. */
+export function ptyConsentScopeEligible(type: string, payload: unknown): boolean {
+  return !hasRuntimeProjection(payload) && eligibleBusinessScope(type, payload);
+}
+
 function eligibleJob(job: Job): boolean {
   const snapshot = record(job.agent_snapshot_json);
   const type = String(job.type);
   return !!job.canvas_id && !job.parent_job_id && !job.finding_id
-    && ptyConsentScopeEligible(type, job.payload_json)
+    && eligibleBusinessScope(type, job.payload_json)
     && record(snapshot.network_policy).allow_egress === false
     && readFrozenJobReplayPolicy(snapshot, type)?.type_ceiling === "once"
     && !snapshot.knowledge_assignment && !snapshot.task_goal_review;
@@ -63,7 +80,7 @@ function binding(job: Job) {
   return {
     job_id: String(job.id), project_id: String(job.project_id), canvas_id: String(job.canvas_id),
     job_type: String(job.type), snapshot_sha256: controlInputDigest(job.agent_snapshot_json),
-    payload_sha256: controlInputDigest(job.payload_json), timeout_sec: Number(job.timeout_sec),
+    payload_sha256: controlInputDigest(businessPayload(job.payload_json)), timeout_sec: Number(job.timeout_sec),
   };
 }
 
@@ -71,7 +88,8 @@ function binding(job: Job) {
  * Control operation, requeue hook, import hook or backfill. Actor is rechecked
  * against the DB under lock, and the receipt commits with the original Job. */
 export async function recordPtyContinuationConsent(tx: typeof sql, job: Job, actorUserId: string) {
-  if (!Uuid.safeParse(actorUserId).success || job.status !== "pending" || !eligibleJob(job))
+  if (!Uuid.safeParse(actorUserId).success || job.status !== "pending" || !eligibleJob(job)
+    || !ptyConsentScopeEligible(String(job.type), job.payload_json))
     throw new PtyContinuationConsentError();
   const [actor] = await tx`SELECT id FROM users WHERE id=${actorUserId} AND role='admin' AND status='active' FOR SHARE`;
   const [canvas] = await tx`SELECT c.id FROM canvases c JOIN projects p ON p.id=c.project_id
@@ -95,10 +113,12 @@ export async function recordPtyContinuationConsent(tx: typeof sql, job: Job, act
  * A future consume transaction must also lock/recheck the grantor and the
  * independently verified checkpoint, live target permission, budgets/effects. */
 export async function readPtyContinuationConsent(db: typeof sql, jobId: string): Promise<Consent | null> {
-  const [job] = await db`SELECT j.* FROM jobs j JOIN canvases c ON c.id=j.canvas_id AND c.project_id=j.project_id
+  const [job] = await db`SELECT j.*,
+    EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.attempt_no=1) AS has_source_attempt
+    FROM jobs j JOIN canvases c ON c.id=j.canvas_id AND c.project_id=j.project_id
     JOIN projects p ON p.id=j.project_id AND p.status='active'
     WHERE j.id=${jobId} AND NOT EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.attempt_no>1)`;
-  if (!job || !eligibleJob(job)) return null;
+  if (!job || !eligibleJob(job) || (hasRuntimeProjection(job.payload_json) && job.has_source_attempt !== true)) return null;
   const rows = await db`SELECT a.after_json FROM audit_logs a
     JOIN users u ON u.id::text=a.after_json->>'actor_user_id' AND u.role='admin' AND u.status='active'
     WHERE a.action=${PTY_CONSENT_ACTION} AND a.actor_type='system' AND a.actor_id='scheduler'

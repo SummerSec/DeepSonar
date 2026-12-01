@@ -329,6 +329,11 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       await updateAttemptResource(tx,attemptId,{sandboxId});
       await updateAttemptSession(tx,attemptId,{sessionId});
       await db`UPDATE jobs SET status='running',sandbox_id=${sandboxId},execution_deadline_at=now()+interval '20 minutes' WHERE id=${jobId}`;
+      const { createJobRuntimeContext,persistJobRuntimeContext,persistJobDispatchEvidence }=await import("../context/index.js");
+      const context=createJobRuntimeContext({attemptId,adapterId:"pi",adapterVersion:"1.6.0",
+        runtimeIdentity:"sha256:"+"a".repeat(64),compactionPolicy:"automatic",initialInput:"offline fixture"});
+      await persistJobRuntimeContext(tx,jobId,context);
+      await persistJobDispatchEvidence(tx,jobId,{runtime_evidence:{context},dispatched_prompt:"offline fixture"});
       await beginEffect(tx,attemptId,{kind:"agent_run",effectId:"agent_run:1",resourceIdentity:{sandbox_id:sandboxId}});
       await recordRuntimeProcessEvidence(tx,{jobId,attemptId,sandboxId},{
         process_sequence:1,process_id:"checkpoint-pty",diagnostic:{source:"opensandbox_pty",phase:"stream",
