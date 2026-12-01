@@ -47,6 +47,12 @@ const MIME_TYPES = {
   ".ico": "image/x-icon",
 };
 
+// 失败信息组装：尾部长度有界，空的浏览器输出明确写成 <empty>，避免“全量输出 + 尾部”重复。
+export function devToolsFailureMessage(reason, output, limit = 600) {
+  const tail = String(output ?? "").trim().slice(-limit);
+  return `${reason} | browser output tail: ${tail || "<empty>"}`;
+}
+
 function findBrowserBinary() {
   const candidates = [
     process.env.CHROME_BIN,
@@ -542,9 +548,8 @@ async function launchBrowser() {
       );
     } catch (error) {
       // last=null 只说明没解析到 DevTools 行，不能据此断定进程存活、也不能断定是被 OOM 杀。
-      const tail = stderrChunks.join("").trim().slice(-600);
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`${message} | browser output tail: ${tail || "<empty>"}`);
+      throw new Error(devToolsFailureMessage(message, stderrChunks.join("")));
     }
 
     const targets = await waitFor(
