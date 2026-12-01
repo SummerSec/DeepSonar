@@ -17,6 +17,8 @@ export type TaskOutcomeSummary = {
   confirmed_count: number;
   pending_verification_count: number;
   needs_human_count: number;
+  /** 只含 Facts 的待人工数（卡片点击后落到的就是这份列表）；任务级合计仍看 needs_human_count。 */
+  needs_human_fact_count: number;
   conflict_count: number;
   covered_scope: string[];
   uncovered_scope: string[];

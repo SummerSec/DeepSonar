@@ -223,6 +223,7 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
   const confirmed = findings.filter((finding) => CONFIRMED.has(findingVerifyStatus(finding)));
   const pending = findings.filter((finding) => PENDING_VERIFY.has(findingVerifyStatus(finding)));
   const humanFacts = facts.filter((fact) => fact.verification_status === "needs_human");
+  const humanFindings = findings.filter((finding) => findingVerifyStatus(finding) === "needs_human");
   const refuted = findings.filter((finding) => REFUTED.has(findingVerifyStatus(finding)));
   const covered_scope = projectCoveredScope(findings);
   const uncovered_scope = projectUncoveredScope(findings, covered_scope);
@@ -230,9 +231,10 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
   const counts = {
     confirmed_count: confirmed.length,
     pending_verification_count: pending.length,
-    // 卡片点进去是 facts 的"人工信任状态=needs_human"列表，所以只数 facts；
-    // Finding 侧的待人工在任务发现列表里按同一状态筛选，不在这里重复计。
-    needs_human_count: humanFacts.length,
+    // 任务级合计必须两类都算：生命周期原因与状态判定都读它，漏掉 Finding 会漏报。
+    needs_human_count: humanFindings.length + humanFacts.length,
+    // 卡片点进去是 facts 的"人工信任状态=needs_human"列表，所以卡片用这个独立计数。
+    needs_human_fact_count: humanFacts.length,
     conflict_count: conflicts.size,
     report_stale,
   };

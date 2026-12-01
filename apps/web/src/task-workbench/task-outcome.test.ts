@@ -36,8 +36,8 @@ test("outcome counts, stale report and coverage come from findings and facts", (
 
   assert.equal(outcome.confirmed_count, 1);
   assert.equal(outcome.pending_verification_count, 1);
-  // 与"点进去"的 facts 列表一致：只数 facts 的 needs_human（Finding 侧另有筛选入口）。
-  assert.equal(outcome.needs_human_count, 1);
+  assert.equal(outcome.needs_human_count, 2, "任务级合计必须两类都算");
+  assert.equal(outcome.needs_human_fact_count, 1, "卡片只链接 Facts，用独立事实计数");
   assert.equal(outcome.conflict_count, 1);
   assert.equal(outcome.current_report_version, 2);
   assert.equal(outcome.report_stale, true);
@@ -80,4 +80,28 @@ test("status lines keep execution, cognition and delivery independent", () => {
   assert.equal(lines.execution.label, "已完成");
   assert.equal(lines.cognition.label, "冲突");
   assert.equal(lines.delivery.label, "报告过时");
+});
+
+test("#1359 只有 Finding 需要人工时任务级状态不漏报，卡片事实计数为 0", () => {
+  const findings = [
+    { id: "f1", title: "仅 Finding 待人工", verify_status: "needs_human", severity: "high",
+      location: "src/login.ts:42", raw_json: {}, evidence_refs_json: [], created_at: "2026-09-11T10:00:00.000Z" },
+  ];
+  const outcome = projectTaskOutcomeSummary({
+    objective: "确认登录绕过是否可复现",
+    lifecycle: { status: "running", label: "运行中", activeCount: 1 },
+    findings,
+    facts: [],
+    report: null,
+    now: "2026-09-11T14:00:00.000Z",
+  });
+  assert.equal(outcome.needs_human_count, 1, "任务级合计必须算上 Finding");
+  assert.equal(outcome.needs_human_fact_count, 0, "卡片只列 Facts，这里应为 0");
+  assert.equal(projectCognitionStatus({
+    confirmed_count: outcome.confirmed_count,
+    pending_verification_count: outcome.pending_verification_count,
+    needs_human_count: outcome.needs_human_count,
+    conflict_count: outcome.conflict_count,
+    refuted_count: 0,
+  }), "needs_human", "只有 Finding 待人工时任务级状态仍是 needs_human");
 });

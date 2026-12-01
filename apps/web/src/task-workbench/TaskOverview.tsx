@@ -198,9 +198,9 @@ export function TaskOverview({
           />
           <OverviewStat
             label="待人工"
-            value={outcome.needs_human_count}
-            hint="需要你判断"
-            tone={outcome.needs_human_count > 0 ? "warn" : "neutral"}
+            value={outcome.needs_human_fact_count}
+            hint="Facts 里等人工信任判定（任务级合计见状态）"
+            tone={outcome.needs_human_fact_count > 0 ? "warn" : "neutral"}
             onClick={onOpenStat ? () => onOpenStat("needs_human") : undefined}
           />
           <OverviewStat
