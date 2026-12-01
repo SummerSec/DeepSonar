@@ -10,9 +10,14 @@
  * 本模块只做判定，不触发任何副作用；执行侧（清理确认 + 重新入队）另行接入。
  */
 
-import { replayPolicyForJobType } from "../job-attempt/replay-policy.js";
-
 export type ReplayRule = "once" | "never";
+
+/** 已核验可在旧执行确认退出后接续一次的类型。 */
+const REPLAY_RULES: Readonly<Record<string, ReplayRule>> = Object.freeze({
+  explore: "once",
+  analyze: "once",
+  review: "once",
+});
 
 /** 重放沿用原画布，不新建任务画布。 */
 export const REPLAY_KEEPS_CANVAS = true;
@@ -21,8 +26,8 @@ export const REPLAY_KEEPS_CANVAS = true;
 export const REPLAY_RESETS_BUDGET = false;
 
 export function replayRuleFor(type: string): ReplayRule {
-  // 与 Attempt 创建期写入 replay_policy 的策略同一张表，避免判定与持久化漂移。
-  return replayPolicyForJobType(type) === "safe" ? "once" : "never";
+  return typeof type === "string" && Object.hasOwn(REPLAY_RULES, type) && REPLAY_RULES[type] === "once"
+    ? "once" : "never";
 }
 
 export interface ReplayFacts {

@@ -1,4 +1,3 @@
-import { replayPolicyForJobType } from "./replay-policy.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { validateContextState, type ContextState } from "@deepsonar/runtime-sandbox";
@@ -67,7 +66,7 @@ export async function createAttempt(
 ): Promise<AttemptRow> {
   assertBoundedJson(snapshotIdentity, "snapshot_identity", ATTEMPT_MAX_IDENTITY_BYTES);
   assertBoundedJson(resourceLabels, "resource_labels", ATTEMPT_MAX_RESOURCE_BYTES);
-  const [job] = await db`SELECT id, type FROM jobs WHERE id = ${jobId} FOR UPDATE`;
+  const [job] = await db`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`;
   if (!job) throw new Error(`Job ${jobId} 不存在，无法创建 Attempt`);
   const active = await getActiveAttempt(db, jobId, true);
   if (active) return active;
@@ -89,8 +88,6 @@ export async function createAttempt(
       snapshot_identity_json: snapshotIdentity as never,
       state_json: state as never,
       resource_labels_json: resourceLabels as never,
-      // #1181：显式写入重放策略，否则默认 never 会让自动恢复永远拿不到许可。
-      replay_policy: replayPolicyForJobType((job as { type?: unknown }).type),
       started_at: new Date(),
     })}
     RETURNING *`;
