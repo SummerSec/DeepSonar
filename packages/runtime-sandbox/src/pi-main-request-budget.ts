@@ -213,7 +213,19 @@ function endpoint(value) {
   return url.href.replace(/\/+$/, '');
 }
 
-export async function readMainAllowance(baseUrl, token, requestSignal) {
+export // #1338 评审：type 只记录本地枚举，未知值归一为 unknown，字符形状不是白名单。
+const ALLOWANCE_REFUSAL_TYPES = new Set([
+  'JOB_REQUEST_EXHAUSTED', 'JOB_TOKEN_USAGE_EXHAUSTED', 'JOB_TOKEN_USAGE_PENDING',
+  'REPAIR_USAGE_PENDING', 'COMPLETION_ALREADY_ACCEPTED', 'credential_inactive',
+  'invalid_provider_headers',
+]);
+// 这些 type 即使伴随 429/502 也属明确拒绝，不得按瞬态处理。
+const PERMANENT_ALLOWANCE_REFUSALS = new Set([
+  'JOB_REQUEST_EXHAUSTED', 'JOB_TOKEN_USAGE_EXHAUSTED', 'credential_inactive',
+  'invalid_provider_headers',
+]);
+
+async function readMainAllowance(baseUrl, token, requestSignal) {
   try {
     const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), AbortSignal.timeout(15_000)]);
     for (;;) {
@@ -227,24 +239,29 @@ export async function readMainAllowance(baseUrl, token, requestSignal) {
         chunks.push(chunk);
       }
       let value;
-      try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID'); }
-      if (response.status === 409 && ['JOB_TOKEN_USAGE_PENDING','REPAIR_USAGE_PENDING'].includes(value?.error?.type)) {
+      let parsed = true;
+      try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { parsed = false; }
+      if (parsed && response.status === 409 && ['JOB_TOKEN_USAGE_PENDING','REPAIR_USAGE_PENDING'].includes(value?.error?.type)) {
         await delay(100, undefined, { signal }); continue;
       }
-      if (response.status === 409 && value?.error?.type === 'COMPLETION_ALREADY_ACCEPTED') throw completionAlreadyAccepted;
+      if (parsed && response.status === 409 && value?.error?.type === 'COMPLETION_ALREADY_ACCEPTED') throw completionAlreadyAccepted;
       if (response.status !== 200) {
-        // #1338: 不再把所有非 200 压成裸码。status 与 error.type 都保留，
-        // 5xx/429 判为可重试（transient），403/409 等策略拒绝才是终态。
-        const type = typeof value?.error?.type === 'string' ? value.error.type : undefined;
+        // #1338: 状态先于正文分类。空体 500 与 HTML 502 也必须保留 status，
+        // 不能被当成 ALLOWANCE_INVALID；error.type 只取本地枚举，未知归一为 unknown。
+        const rawType = parsed && typeof value?.error?.type === 'string' ? value.error.type : undefined;
+        const type = rawType === undefined ? undefined
+          : (ALLOWANCE_REFUSAL_TYPES.has(rawType) ? rawType : 'unknown');
         const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_REJECTED');
         rejection.status = response.status;
         if (type !== undefined) rejection.type = type;
         const detail = requestDiagnostic(rejection, 'allowance');
-        const code = transientStatuses.has(response.status)
+        const permanentRefusal = type !== undefined && PERMANENT_ALLOWANCE_REFUSALS.has(type);
+        const code = !permanentRefusal && transientStatuses.has(response.status)
           ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
         hostFailures.set(rejection, code + '; diagnostic=' + JSON.stringify(detail));
         throw rejection;
       }
+      if (!parsed) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       if (typeof value?.policy_required !== 'boolean' || (value.remaining_tokens !== null
         && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       return value;

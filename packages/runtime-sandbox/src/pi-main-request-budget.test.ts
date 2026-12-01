@@ -415,3 +415,17 @@ test("#1338 allowance 非 200 保留 status 与 error.type，5xx 归类可重试
   assert.ok(!PI_MAIN_REQUEST_BUDGET_SOURCE.includes("response.status !== 200) fail('PI_MAIN_BUDGET_ALLOWANCE_DENIED')"),
     "不得再把非 200 压成裸码");
 });
+
+test("#1338 拒绝分类先看状态，error.type 只认本地枚举", () => {
+  const source = PI_MAIN_REQUEST_BUDGET_SOURCE;
+  // 状态先于正文：JSON 解析失败不再直接判 INVALID，非 200 分支必须保留 status。
+  assert.match(source, /let parsed = true;/u);
+  assert.match(source, /const rawType = parsed && typeof value\?\.error\?\.type === 'string'/u);
+  // 未知 type 归一化，且明确拒绝不因 429/502 被当瞬态。
+  assert.match(source, /ALLOWANCE_REFUSAL_TYPES\.has\(rawType\) \? rawType : 'unknown'/u);
+  assert.match(source, /PERMANENT_ALLOWANCE_REFUSALS\.has\(type\)/u);
+  assert.match(source, /!permanentRefusal && transientStatuses\.has\(response\.status\)/u);
+  assert.match(source, /if \(!parsed\) fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\);/u);
+  // 旧实现（先解析再统一 fail）必须消失。
+  assert.doesNotMatch(source, /catch \{ fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\); \}/u);
+});
