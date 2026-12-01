@@ -1440,6 +1440,34 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
       assert.equal(protocolLedger.effect_status, mode === "stream" ? "settled" : "unknown");
     }
 
+    await t.test("#1338 allowance 拒绝在真实路由上只计一次，成功咨询不增加计数", async () => {
+      const { renderMetrics } = await import("./metrics.js");
+      const refusalCount = async (labels: string) => {
+        const prefix = `deepsonar_gateway_allowance_refusal_total${labels} `;
+        const line = (await renderMetrics()).split("\n").find((row: string) => row.startsWith(prefix));
+        return line ? Number(line.slice(prefix.length)) : 0;
+      };
+      // 先把给到的 1 次请求额度真实用掉，再咨询 → 预期 429 + JOB_REQUEST_EXHAUSTED。
+      const spentJob = await createJob("running");
+      const spentToken = await issue(spentJob.jobId, "main", { maxRequests: 1 });
+      const spent = await request(spentToken.plaintext, { workload: "main", path: "chat/completions", maxTokens: 16 });
+      assert.ok(spent.statusCode >= 200 && spent.statusCode < 300, spent.body);
+      const before = await refusalCount('{group="job",result="denied"}');
+      const denied = await app.inject({ method: "GET", url: "/gateway/_allowance",
+        headers: { authorization: `Bearer ${spentToken.plaintext}` } });
+      assert.equal(denied.statusCode, 429, denied.body);
+      assert.equal(denied.json().error.type, "JOB_REQUEST_EXHAUSTED", denied.body);
+      assert.equal(await refusalCount('{group="job",result="denied"}'), before + 1, "一次拒绝只加一次计数");
+      // 成功咨询不得增加拒绝计数（防重复计数与路由漏挂）。
+      const okJob = await createJob("running");
+      const okToken = await issue(okJob.jobId, "main");
+      const okBefore = await refusalCount('{group="job",result="denied"}');
+      const ok = await app.inject({ method: "GET", url: "/gateway/_allowance",
+        headers: { authorization: `Bearer ${okToken.plaintext}` } });
+      assert.equal(ok.statusCode, 200, ok.body);
+      assert.equal(await refusalCount('{group="job",result="denied"}'), okBefore, "成功咨询不得增加拒绝计数");
+    });
+
     await t.test("#1082 OM confirms only final usage through the real HTTP scanner and scoped PG receipt", async () => {
       for (const fixture of anthropicUsageShapeCases()) {
         const job = await createJob("running", { provider: "anthropic", totalRequests: 0, backgroundMaxTokens: 50 }, anthropicCredentialId);
