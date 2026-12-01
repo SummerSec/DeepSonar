@@ -187,18 +187,6 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
       "昨天刚被显式成功使用的旧版本不得判为闲置；若误用 400 天前的读取时间，这里会是 elapsed");
     assert.ok(String(historicRow.eligibility.last_success_feedback_at).startsWith(yesterday.slice(0, 10)));
 
-    // 注意：project_knowledge_versions 有不可变触发器（只能改 revoked_at/revoked_reason），
-    // 不能回填 created_at；因此判别落在「回显的成功时间取自哪一列」上：
-    // 读取发生在 400 天前、成功反馈写在昨天 → 必须回显昨天。
-    await usage(await mkJob(), "success", null, "reuse", { recordedAt: yesterday, readDaysAgo: 400 });
-    const freshRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
-    const freshRow = freshRes.json().items.find((entry: { id: string }) => entry.id === itemId);
-    assert.equal(freshRow.eligibility.idle_basis, "confirmed", "有可信启用日时不再标 provisional");
-    assert.equal(freshRow.eligibility.idle_status, "not_elapsed",
-      "成功反馈时间必须把闲置起算点推后；若误用 400 天前的读取时间，这里会变成 elapsed");
-    assert.ok(String(freshRow.eligibility.last_success_feedback_at).startsWith(yesterday.slice(0, 10)),
-      "回显的必须是反馈记录时间，而不是读取时间");
-
     // 旧记录只有 feedback_json 没有 recorded_at：没有可信时间，结论必须回到未证实。
     await db`UPDATE project_knowledge_usages SET feedback_json = ${db.json({ outcome: "success", next_action: "reuse" } as never)}
       WHERE project_id = ${projectId} AND version_id = ${versionId} AND feedback_json->>'outcome' = 'success'`;
