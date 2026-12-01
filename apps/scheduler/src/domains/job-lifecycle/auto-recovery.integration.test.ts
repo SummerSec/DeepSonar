@@ -416,8 +416,20 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       }
       const { readRecoveryFacts }=await import("./auto-recovery.js");
       assert.equal((await readRecoveryFacts(tx,jobId))?.checkpointVerified,true);
-      const { requeuePtyRecovery }=await import("../job-control/rerun.js");
-      assert.equal((await requeuePtyRecovery(tx,jobId,attemptId)).kind,"not_resumable","no execution authorization from checkpoint alone");
+      // #1181 消费：创建期许可 + 已验证断点 + 清理确认 → 同一 Job 恰好接续一次，
+      // 不换画布、不重置预算与截止；第二次再调必须被「已接续过一次」挡住。
+      const deadlineBefore=(await db`SELECT execution_deadline_at FROM jobs WHERE id=${jobId}`)[0].execution_deadline_at as Date;
+      const { resumePtyRecovery }=await import("./auto-recovery.js");
+      const resumed=await resumePtyRecovery(tx,jobId,attemptId);
+      assert.equal(resumed.resumed,true,resumed.reason ?? "恢复应成功");
+      const afterResume=(await db`SELECT status, sandbox_id, execution_deadline_at, agent_snapshot_json FROM jobs WHERE id=${jobId}`)[0];
+      assert.equal(afterResume.status,"pending","恢复后应在同一 Job 上重新入队");
+      assert.equal(afterResume.sandbox_id,null);
+      assert.equal(new Date(afterResume.execution_deadline_at as Date).toISOString(),
+        deadlineBefore.toISOString(),"恢复不得重置执行截止");
+      const again=await resumePtyRecovery(tx,jobId,attemptId);
+      assert.equal(again.resumed,false,"第二次调用必须拒绝");
+      assert.match(String(again.reason),/已接续过一次|不得再次重跑/u);
       const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
       if(process.platform!=="win32"){
         const alias=join(root,"checkpoint-hardlink");
@@ -431,7 +443,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
       assert.equal(await readPtyCheckpoint(tx,input),null);
       assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
-      assert.equal((await db`SELECT status FROM jobs WHERE id=${jobId}`)[0].status,"failed");
+      assert.equal((await db`SELECT status FROM jobs WHERE id=${jobId}`)[0].status,"pending","上面已按许可恢复入队");
       assert.equal((await db`SELECT replay_policy FROM job_attempts WHERE id=${attemptId}`)[0].replay_policy,"never");
     });
   } finally {Reflect.set(config.storage,"blobDir",old);await rm(root,{recursive:true,force:true});}
