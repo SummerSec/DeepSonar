@@ -28,12 +28,17 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     ]);
     const { sql } = db;
     const app = Fastify();
-    let mode: "plain" | "gzip" | "truncate" = "plain";
+    let mode: "plain" | "text" | "gzip" | "truncate" = "plain";
     const upstream = http.createServer((req, res) => {
       req.resume();
       if (mode === "gzip") {
         const body = gzipSync(Buffer.from(JSON.stringify({ error: { message: marker } })));
         res.writeHead(502, { "content-type": "application/json", "content-encoding": "gzip" }).end(body);
+        return;
+      }
+      if (mode === "text") {
+        // #1346：纯文本 400（无 JSON 结构）——平台不得据此推断「已知成因」。
+        res.writeHead(400, { "content-type": "text/plain" }).end(`${marker} arbitrary provider prose`);
         return;
       }
       if (mode === "truncate") {
@@ -115,6 +120,22 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     assert.equal(after.caller_request_id, callerId, "审计记录调用方 ID（不是网关签发）");
     assert.equal(after.attempt_id, plainJob.attemptId, "审计保留 Attempt 归属");
     assert.equal(JSON.stringify(after).includes(marker), false, "上游正文不得进入审计");
+
+    // ①b 纯文本 400 对照：与结构化 400 落到同一个平台码，不冒充「已知成因」。
+    mode = "text";
+    const textJob = await createJob();
+    const textResponse = await send(textJob.id, randomUUID());
+    assert.equal(textResponse.statusCode, 400);
+    const textAudit = await auditFor(textJob.id);
+    const textAfter = textAudit.after_json as Record<string, unknown>;
+    assert.equal(textAfter.status, 400);
+    assert.equal(textAfter.body_state, "observed");
+    assert.equal(Number(textAfter.body_bytes) > 0, true, "纯文本正文同样只记字节数");
+    assert.equal(textAfter.code, after.code,
+      "结构化与纯文本 400 必须落到同一个平台码：不允许据正文推断成因");
+    assert.equal(JSON.stringify(textAfter).includes(marker), false, "纯文本正文不得进入审计");
+    assert.equal(logs.some(line => line.includes(marker)), false, "纯文本正文不得经 console 泄漏");
+    mode = "plain";
 
     // ② 压缩 502：正文不计数，必须显式标 not_counted，不能与空响应混同。
     mode = "gzip";
