@@ -186,7 +186,7 @@ test("accepted completion allowance preserves the fixed stop code without genera
     assert.doesNotMatch(JSON.stringify(events), /synthetic-secret/u);
 
     f.replies.push({ status: 409, body: { error: { type: "JOB_TOKEN_USAGE_UNKNOWN" } } });
-    assert.equal((await f.request())[0].error.errorMessage, "PI_MAIN_BUDGET_ALLOWANCE_DENIED");
+    assert.match(String((await f.request())[0].error.errorMessage), /^PI_MAIN_BUDGET_ALLOWANCE_DENIED(; diagnostic=|$)/u);
     assert.equal(f.delegates.length, 0, "a later unknown effect retains its failure semantics");
     assert.equal((await f.request())[0].type, "done");
     assert.equal(f.delegates.length, 1, "the completion signal does not persist into later requests");
@@ -212,7 +212,18 @@ test("allowance errors require the exact completion status and type and never ex
         message: "COMPLETION_ALREADY_ACCEPTED PI_MAIN_BUDGET_COMPLETION_ALREADY_ACCEPTED synthetic-secret",
       } } });
       const events = await f.request();
-      assert.equal(events[0].error.errorMessage, "PI_MAIN_BUDGET_ALLOWANCE_DENIED", `${status} ${type}`);
+      // 状态先于正文：408/429/5xx 属瞬态，但已声明的明确拒绝（如 JOB_REQUEST_EXHAUSTED）
+      // 即使伴随 429/502 也保持终态。
+      const transient = [408, 429, 500, 502, 503, 504].includes(status);
+      // 用字符串集合判断，避免与字面量联合类型直接比较触发 TS2367。
+      const permanentType = new Set<string>([
+        "JOB_REQUEST_EXHAUSTED", "JOB_TOKEN_USAGE_EXHAUSTED",
+        "credential_inactive", "invalid_provider_headers",
+      ]).has(String(type));
+      const expected = transient && !permanentType
+        ? "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE" : "PI_MAIN_BUDGET_ALLOWANCE_DENIED";
+      assert.match(String(events[0].error.errorMessage),
+        new RegExp(`^${expected}(; diagnostic=|$)`), `${status} ${type}`);
       assert.doesNotMatch(JSON.stringify(events), /synthetic-secret/u);
       assert.equal(f.delegates.length, 0);
     }
@@ -396,4 +407,36 @@ test("#1262 a settlement 404 is treated as no evidence, not as a failure", () =>
     "404 必须在探针内部按「没有证据」返回 false");
   assert.ok(!source.includes("throw { status: response.status, bodyHint, endpoint };"),
     "404 不能再抛出成终态错误");
+});
+
+test("#1338 allowance 非 200 保留 status 与 error.type，5xx 归类可重试", () => {
+  // 生成模板里的拒绝分支必须：保留 status/type、按 transientStatuses 选码、不再裸 fail。
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("PI_MAIN_BUDGET_ALLOWANCE_REJECTED"),
+    "拒绝对象必须带独立标识，便于区分策略拒绝与基础设施故障");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("transientStatuses.has(response.status)"),
+    "5xx/429 必须走可重试分支，不能一律终态");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE"),
+    "可重试分支需要独立宿主码");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("rejection.status = response.status"),
+    "status 必须保留进诊断");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("rejection.type = type"),
+    "error.type 必须保留进诊断");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("/^[A-Za-z0-9_.:-]{1,64}$/u.test(rejectionType)"),
+    "type 只按标识符形状投影");
+  assert.ok(!PI_MAIN_REQUEST_BUDGET_SOURCE.includes("response.status !== 200) fail('PI_MAIN_BUDGET_ALLOWANCE_DENIED')"),
+    "不得再把非 200 压成裸码");
+});
+
+test("#1338 拒绝分类先看状态，error.type 只认本地枚举", () => {
+  const source = PI_MAIN_REQUEST_BUDGET_SOURCE;
+  // 状态先于正文：JSON 解析失败不再直接判 INVALID，非 200 分支必须保留 status。
+  assert.match(source, /let parsed = true;/u);
+  assert.match(source, /const rawType = parsed && typeof value\?\.error\?\.type === 'string'/u);
+  // 未知 type 归一化，且明确拒绝不因 429/502 被当瞬态。
+  assert.match(source, /ALLOWANCE_REFUSAL_TYPES\.has\(rawType\) \? rawType : 'unknown'/u);
+  assert.match(source, /PERMANENT_ALLOWANCE_REFUSALS\.has\(type\)/u);
+  assert.match(source, /!permanentRefusal && transientStatuses\.has\(response\.status\)/u);
+  assert.match(source, /if \(!parsed\) fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\);/u);
+  // 旧实现（先解析再统一 fail）必须消失。
+  assert.doesNotMatch(source, /catch \{ fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\); \}/u);
 });

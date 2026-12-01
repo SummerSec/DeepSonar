@@ -68,6 +68,10 @@ function requestDiagnostic(error, stage, signal, phase) {
     // #1262: allowlisted enum only. Distinguishes the gateway's own
     // {status:"not_found"} from a proxy default page / empty body, without
     // ever recording URL, header or body text.
+    // #1338: allowance 拒绝的 error.type 是标识符（策略拒绝 vs 基础设施故障），
+    // 只按形状白名单投影，不记录正文。
+    const rejectionType = diagnosticField(value, 'type');
+    if (typeof rejectionType === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/u.test(rejectionType)) result.type = rejectionType;
     const bodyHint = diagnosticField(value, 'bodyHint');
     if (bodyHint === 'not_found' || bodyHint === 'other' || bodyHint === 'empty') result.bodyHint = bodyHint;
     // #1228: 只有「什么都认不出来」时才追加安全形状（仅键名、不含取值）。判断放在
@@ -209,7 +213,25 @@ function endpoint(value) {
   return url.href.replace(/\/+$/, '');
 }
 
-export async function readMainAllowance(baseUrl, token, requestSignal) {
+export // #1338 评审：type 只记录本地枚举，未知值归一为 unknown，字符形状不是白名单。
+const ALLOWANCE_REFUSAL_TYPES = new Set([
+  'JOB_REQUEST_EXHAUSTED', 'JOB_TOKEN_USAGE_EXHAUSTED', 'JOB_TOKEN_USAGE_PENDING',
+  'REPAIR_USAGE_PENDING', 'COMPLETION_ALREADY_ACCEPTED', 'credential_inactive',
+  'invalid_provider_headers',
+  // gateway.ts:1419 对任何以 EXHAUSTED 结尾的 RepairTokenBudgetError 返回 429；
+  // 额度已耗尽不是瞬态抖动，必须按终态处理（#1338 评审 r7）。
+  'JOB_TOKEN_EXHAUSTED', 'REPAIR_TOKEN_EXHAUSTED',
+  // 修复期限到期同样返回 429（repair-token-budget.ts 的 REPAIR_DEADLINE_EXHAUSTED）。
+  'REPAIR_DEADLINE_EXHAUSTED',
+]);
+// 这些 type 即使伴随 429/502 也属明确拒绝，不得按瞬态处理。
+const PERMANENT_ALLOWANCE_REFUSALS = new Set([
+  'JOB_REQUEST_EXHAUSTED', 'JOB_TOKEN_USAGE_EXHAUSTED', 'credential_inactive',
+  'invalid_provider_headers', 'JOB_TOKEN_EXHAUSTED', 'REPAIR_TOKEN_EXHAUSTED',
+  'REPAIR_DEADLINE_EXHAUSTED',
+]);
+
+async function readMainAllowance(baseUrl, token, requestSignal) {
   try {
     const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), AbortSignal.timeout(15_000)]);
     for (;;) {
@@ -223,12 +245,34 @@ export async function readMainAllowance(baseUrl, token, requestSignal) {
         chunks.push(chunk);
       }
       let value;
-      try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID'); }
-      if (response.status === 409 && ['JOB_TOKEN_USAGE_PENDING','REPAIR_USAGE_PENDING'].includes(value?.error?.type)) {
+      let parsed = true;
+      try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { parsed = false; }
+      if (parsed && response.status === 409 && ['JOB_TOKEN_USAGE_PENDING','REPAIR_USAGE_PENDING'].includes(value?.error?.type)) {
         await delay(100, undefined, { signal }); continue;
       }
-      if (response.status === 409 && value?.error?.type === 'COMPLETION_ALREADY_ACCEPTED') throw completionAlreadyAccepted;
-      if (response.status !== 200) fail('PI_MAIN_BUDGET_ALLOWANCE_DENIED');
+      if (parsed && response.status === 409 && value?.error?.type === 'COMPLETION_ALREADY_ACCEPTED') throw completionAlreadyAccepted;
+      if (response.status !== 200) {
+        // #1338: 状态先于正文分类。空体 500 与 HTML 502 也必须保留 status，
+        // 不能被当成 ALLOWANCE_INVALID；error.type 只取本地枚举，未知归一为 unknown。
+        const rawType = parsed && typeof value?.error?.type === 'string' ? value.error.type : undefined;
+        const type = rawType === undefined ? undefined
+          : (ALLOWANCE_REFUSAL_TYPES.has(rawType) ? rawType : 'unknown');
+        const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_REJECTED');
+        rejection.status = response.status;
+        if (type !== undefined) rejection.type = type;
+        const permanentRefusal = type !== undefined && PERMANENT_ALLOWANCE_REFUSALS.has(type);
+        const detail = requestDiagnostic(rejection, 'allowance');
+        // 明确拒绝不因 429/502 被记成瞬态：category 必须与 code 一致。
+        if (permanentRefusal) detail.category = 'permanent_failure';
+        const code = !permanentRefusal && transientStatuses.has(response.status)
+          ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
+        // failRequest 会把已登记的错误对象原样抛出，所以消息必须自带 code 与诊断，
+        // 否则外部只能看到 PI_MAIN_BUDGET_ALLOWANCE_REJECTED（丢失 status）。
+        rejection.message = code + '; diagnostic=' + JSON.stringify(detail);
+        hostFailures.set(rejection, rejection.message);
+        throw rejection;
+      }
+      if (!parsed) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       if (typeof value?.policy_required !== 'boolean' || (value.remaining_tokens !== null
         && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       return value;
