@@ -248,11 +248,11 @@ export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId
   if (!facts.replayAuthorized && !consentedResume) return denied("缺少持久重放许可（replay_policy=never 或未授权）");
   const verdict = decideReplay(facts);
   if (verdict.action !== "resume_once") return verdict;
-  // A SQL row cannot override the effect-kind contract. In particular the
-  // current kernel does not declare agent_run safe, even if a fixture sets it.
-  if (!facts.effectKindsAuthorized) return denied("效果类型未声明安全重放能力");
-  // Even matching type declarations and safe flags cannot authorize a new
-  // execution without a separate host-owned checkpoint/grant protocol.
+  // #1181：续做是「新 Attempt」，历史已结算效果不需要可重放；这里只要求没有
+  // effect_pending/unknown 或 settlement.result=unknown_effect（未声明结果）。
+  if (!facts.effectKindsAuthorized) return denied("存在未结算或未知结果的外部效果，不得续做");
+  // 类型候选与 SQL 声明都不能单独授权新执行；必须另有宿主封存并校验过的断点 +
+  // 创建期用户许可，才允许接续一次。
   if (consentedResume && !facts.unknownExternalEffect) {
     return { action: "resume_once", reason: "创建期许可有效且断点已校验，接续一次" };
   }
