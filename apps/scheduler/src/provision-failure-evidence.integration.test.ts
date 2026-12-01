@@ -94,6 +94,13 @@ test("provision diagnostics commit before cleanup and read back only through the
       const handlelessRow = (await detail(handleless.jobId)).provision_diagnostics[0];
       assert.equal(Object.hasOwn(handlelessRow, "sandbox_handle"), true, "sandbox_handle 必须始终存在");
       assert.equal(handlelessRow.sandbox_handle, "unrecorded", "未记录句柄时返回 unrecorded，而不是省略或 null");
+      // #1309：独立夹具先用现有状态写入入口写入本地句柄，读详情必须直接给出 recorded。
+      // 只断言「平台本地是否留下句柄」，不据此推断宿主是否创建或清理。
+      const handled = await create();
+      await attempts.updateAttemptResource(sql, handled.attemptId, { sandboxId: "fixture-handle-1309" });
+      await evidence.recordProvisionFailureEvidence(sql, { ...handled, diagnostic });
+      const handledRow = (await detail(handled.jobId)).provision_diagnostics[0];
+      assert.equal(handledRow.sandbox_handle, "recorded", "写入本地句柄后必须给出 recorded");
     const [after] = await sql`SELECT * FROM job_attempts WHERE id=${f.attemptId}`;
     const oldState = { ...after.state_json }; delete oldState.provision_failure_audit_id;
     assert.deepEqual(oldState, before[0]!.state_json);
