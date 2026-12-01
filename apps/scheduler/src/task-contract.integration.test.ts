@@ -169,6 +169,40 @@ if (!testDatabaseUrl) {
         assert.deepEqual(job.agent_snapshot_json.environment, { software: "openharmony", version: "16.0" },
           "创建期必须把目标环境冻结进 Job 快照，普通任务才能拿到可信版本");
       });
+      await t.test("#1320 未声明目标环境时沿用源 Finding 画布的可信环境", async () => {
+        // 创建期一次判定：源画布给出唯一合法环境才继承；显式声明优先；来源矛盾不继承。
+        await sql`UPDATE projects SET config_json = ${sql.json({ enabled_credential_ids: [] })} WHERE id = ${projectId}`;
+        const seedSource = async (version: string) => {
+          const canvasId = randomUUID();
+          const jobId = randomUUID();
+          const findingId = randomUUID();
+          await sql`INSERT INTO canvases (id, project_id, title, target_json)
+            VALUES (${canvasId}, ${projectId}, ${`源画布 ${version}`}, ${sql.json({ target_environment: { software: "openharmony", version } })})`;
+          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
+            VALUES (${jobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded', '{}'::jsonb, '{}'::jsonb)`;
+          await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity)
+            VALUES (${findingId}, ${projectId}, ${jobId}, ${`fp-inherit-1320-${version}`}, ${`继承用例 ${version}`}, 'high')`;
+          return findingId;
+        };
+        const createWith = async (payload: Record<string, unknown>) => {
+          const response = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+            payload: { title: "继承目标环境任务", content: "验证未声明时是否沿用源画布的可信目标环境。", ...payload } });
+          assert.equal(response.statusCode, 201, response.payload);
+          const created = response.json();
+          const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${created.job.id}`;
+          return job.agent_snapshot_json.environment;
+        };
+
+        const onlyTwo = await seedSource("2.0");
+        assert.deepEqual(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo] }),
+          { software: "openharmony", version: "2.0" }, "未声明时应沿用源画布的可信环境");
+        assert.deepEqual(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo],
+          environment: { software: "openharmony", version: "1.0" } }),
+          { software: "openharmony", version: "1.0" }, "显式声明必须优先于继承");
+        const onlyOne = await seedSource("1.0");
+        assert.equal(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo, onlyOne] }), undefined,
+          "源画布环境互相矛盾时不得继承，判定侧仍应是未证实");
+      });
       await t.test("successful engineering creation freezes canonical contracts and preserves original prose", async () => {
         // Fake mode supports an explicitly empty provider allowlist. No model request,
         // dispatcher, runtime provisioning or real credential is needed for creation.

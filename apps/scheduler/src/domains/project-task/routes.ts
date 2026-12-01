@@ -84,6 +84,7 @@ import { recordTargetAuthorizationGrant, targetAuthorizationRequired } from "../
 import { applyPlanObjectivePatch, PlanObjectivePatch, readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { classifyRetryRetention, retryRetentionGuidance } from "./retry-retention.js";
 import { SharedAssetScopeError } from "../shared-assets/application.js";
+import { sameEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
 
 const CreateProjectBody = z.object({
   name: z.string().min(1),
@@ -307,6 +308,20 @@ async function withProjectJobQuota<T extends Record<string, unknown>>(
   });
 }
 
+
+async function sourceTargetEnvironment(
+  db: typeof sql,
+  findingIds: readonly string[],
+): Promise<MergedEnvironment | null> {
+  const rows = await db<{ env: unknown }[]>`
+    SELECT DISTINCT c.target_json #> '{target_environment}' AS env
+    FROM findings f
+    JOIN jobs j ON j.id = f.job_id
+    JOIN canvases c ON c.id = j.canvas_id
+    WHERE f.id = ANY(${[...findingIds]}::uuid[])`;
+  return sameEnvironment(rows.map((row) => row.env));
+}
+
 export function registerProjectTaskRoutes(app: FastifyInstance): void {
   app.get("/projects", async (req) => {
     const actorProjectId = req.actor?.projectId ?? null;
@@ -442,6 +457,11 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
 
     let createdJob: Awaited<ReturnType<typeof createJob>>;
     try {
+      // #1320：调用方未声明目标环境时，沿用源 Finding 画布上的可信环境（不一致则不继承）。
+      const inheritedEnvironment: MergedEnvironment | null =
+        body.environment === undefined && (body.seed_finding_ids?.length ?? 0) > 0
+          ? await sourceTargetEnvironment(sql, body.seed_finding_ids ?? []).catch(() => null)
+          : null;
       const creationTarget = {
         title: body.title,
         content: body.content,
@@ -452,7 +472,11 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         ...(body.finding_protocol ? { finding_protocol: body.finding_protocol } : {}),
         ...(body.allow_egress !== undefined ? { network_policy: { allow_egress: body.allow_egress } } : {}),
         ...(body.device !== undefined ? { device_requirement: body.device } : {}),
-        ...(body.environment !== undefined ? { target_environment: body.environment } : {}),
+        ...(body.environment !== undefined
+          ? { target_environment: body.environment }
+          : inheritedEnvironment
+            ? { target_environment: inheritedEnvironment }
+            : {}),
         ...(body.runtime_profile !== undefined ? { runtime_profile: body.runtime_profile } : {}),
         ...(schedule ? { schedule } : {}),
       } satisfies Record<string, unknown>;
