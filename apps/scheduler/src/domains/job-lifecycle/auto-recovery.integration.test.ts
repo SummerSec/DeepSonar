@@ -194,3 +194,33 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
     assert.equal(String(appended.attempt_id), next);
   });
 });
+
+/**
+ * #1181 评审：类型不能证明重放授权。新建 Attempt 必须保留默认 never，
+ * 不得按 Job 类型自动写成 safe。
+ */
+test("#1181 无授权任务创建后仍是 never", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+  process.env.AGENT_MODE = "fake";
+  const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
+  const { createAttempt } = await import("../job-attempt/application.js");
+
+  await withKnowledgeDatabase(async (raw) => {
+    // SAFETY: 一次性库句柄与连接句柄暴露同一套 tagged-template 接口。
+    const sql = raw as unknown as typeof import("../../db.js").sql;
+    const projectId = randomUUID();
+    const canvasId = `no-licence-${randomUUID()}`;
+    await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'no licence')`;
+    await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'no licence')`;
+
+    for (const type of ["explore", "analyze", "review", "report"]) {
+      const jobId = randomUUID();
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${jobId}, ${projectId}, ${canvasId}, ${type}, 'claimed', ${sql.json({} as never)})`;
+      const attempt = await createAttempt(sql, jobId, { agent_cli: "claude-code" });
+      const [row] = await sql`SELECT replay_policy FROM job_attempts WHERE id = ${String(attempt.id)}`;
+      assert.equal(String(row.replay_policy), "never",
+        `类型 ${type} 的新 Attempt 必须保留默认 never，不得按类型自动授权`);
+    }
+  });
+});
