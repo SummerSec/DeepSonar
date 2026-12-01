@@ -50,7 +50,7 @@ export function TaskEnvironmentFields({ software, version, onSoftware, onVersion
             : projectDefault?.state === "loading"
               ? "正在读取项目默认环境…"
               : projectDefault?.state === "unavailable"
-                ? "暂时无法读取项目默认环境：现在留空会按「未声明」提交；如果项目已配置默认，请稍后重试。"
+                ? "暂时无法读取项目默认环境：此时留空提交会被服务端拒绝（不会按「未声明」创建任务），请稍后重试或直接填写软件与版本。"
                 : "留空即不声明：本次任务按「未证实」处理适用知识；之后要按版本检索，需要再声明一次。"}
       </p>
     </>

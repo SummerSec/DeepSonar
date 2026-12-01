@@ -139,6 +139,8 @@ test("#1320 读取失败不能当成没有默认", async () => {
     const text = dom.window.document.body.textContent ?? "";
     assert.match(text, /暂时无法读取项目默认环境/u, "读取失败必须单独说明");
     assert.doesNotMatch(text, /未证实/u, "读取失败不得说成按未证实处理");
+    assert.match(text, /留空提交会被服务端拒绝/u, "读取失败要说明留空会被拒绝");
+    assert.doesNotMatch(text, /按「未声明」提交/u, "读取失败不得说成留空按未声明创建");
   } finally {
     Object.assign(globalThis, saved);
   }
