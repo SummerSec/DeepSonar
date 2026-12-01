@@ -205,6 +205,16 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 - 权限与可见性沿用既有规则：来源授权、受限版本剔除、分页前过滤都不因人类写入而放宽；Web 页面渲染是人类维护的后续切片。
 - 升级：schema 80 只把版本的 `creator_job_id/creator_attempt_id` 改为可空并新增作者与修订原因列，历史版本按默认 `created_by_type=job` 保留原 Job/Attempt 作者；非空库不会自动升级，必须按既有受控重建流程迁移。
 
+## 知识条目的只读资格统计（#1321 第一片，2026-12-01）
+
+知识列表按**版本**返回 `eligibility`，只是投影，不写库、不触发任何下架动作：
+
+- `negative_distinct_tasks`：显式 `failure` 评价覆盖的**独立任务数**（`count(DISTINCT job_id)`），同一任务多次失败只算一次；
+- `last_confirmed_use_at`：最近一次显式 `success` 评价的时间（无则 `null`）；
+- `retirement_candidate`：`negative_distinct_tasks >= 5`，或「有负评且距最后确认使用超过 365 天」。两个阈值是本片的内置常量（`KNOWLEDGE_RETIRE_NEGATIVE_TASKS` / `KNOWLEDGE_RETIRE_IDLE_DAYS`），项目级覆盖与自动下架动作留待后续评审。
+
+刻意没做：不自动改 `status`、不写审计、不做物理回收；`revoked`（安全撤回）与 `retired`（业务淘汰）的语义保持原样。
+
 ## 验证与运维
 
 2026-11-16 本轮只按 [ADR 0024](architecture/adr/0024-project-knowledge-batching-admission.md) 同步目标契约，代码由共享工作树并行整合；未取得最终 SHA Actions 结果，不宣称已通过或运行实例已修复。Actions 应覆盖：少量来源积累、4 来源合批、24 小时等待与批次间隔、32 候选在 19 inputs 上限内装箱并保留放不下者、跨项目隔离、blocked/cancelled/无产出的 completed 连续两次停发、重启与治理 hash 变化不恢复、显式成功整理恢复、CAS 期间准入变化、未知提交去重、未来 retry 不造成热循环，以及 activity 与既有知识页状态。本轮反馈修正还须在 Actions 验证 recorded 结果无 work_ref/无新 work、成功 Job 的 feedback-only 来源登记、精确 target/证据冻结、collector 积累/间隔/停发不可绕过、原 Job 无整理权限不扩权，以及显式请求入口保持原语义。原最小 Job 预算、独立评测和权限边界继续验收；本机不运行测试/build/typecheck，不部署、不重跑历史生产任务、不做真实模型收益试验。
