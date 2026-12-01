@@ -1,34 +1,35 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatUpstreamError, summarizeUpstreamError, UPSTREAM_ERROR_BODY_LIMIT } from "./gateway-upstream-error.js";
+import { formatUpstreamError, stableUpstreamCode } from "./gateway-upstream-error.js";
 
-const syntheticSecret = "synthetic-marker-value";
+const synthetic = "synthetic-marker-value";
 
-test("#1346 已知 type 记值，code/param 只记有无，且正文不外泄", () => {
-  const body = Buffer.from(JSON.stringify({ error: { type: "invalid_request_error", code: syntheticSecret,
-    param: `input.${syntheticSecret}.content`, message: `bad ${syntheticSecret}` } }));
-  const shape = summarizeUpstreamError(400, body);
-  assert.deepEqual(shape, { status: 400, type: "invalid_request_error", code: "present", param: "present",
-    body_bytes: body.length });
-  const text = JSON.stringify(shape) + formatUpstreamError(shape!);
-  assert.equal(text.includes(syntheticSecret), false, "code/param 的值与正文都不得进入摘要或日志");
+test("#1346 HTTP 状态映射到平台稳定码，未知状态不产出码", () => {
+  assert.equal(stableUpstreamCode(400), "gateway_upstream_rejected");
+  assert.equal(stableUpstreamCode(429), "gateway_upstream_rejected");
+  assert.equal(stableUpstreamCode(499), "gateway_upstream_rejected");
+  assert.equal(stableUpstreamCode(500), "gateway_upstream_unavailable");
+  assert.equal(stableUpstreamCode(502), "gateway_upstream_unavailable");
+  assert.equal(stableUpstreamCode(200), null);
+  assert.equal(stableUpstreamCode(399), null);
+  assert.equal(stableUpstreamCode(600), null);
+  assert.equal(stableUpstreamCode(Number.NaN), null);
+  assert.equal(stableUpstreamCode(400.5), null);
 });
 
-test("#1346 未知 type 记 unlisted，外部可控值不进日志", () => {
-  const shape = summarizeUpstreamError(400, Buffer.from(JSON.stringify({ error: { type: syntheticSecret } })));
-  assert.equal(shape?.type, "unlisted");
-  assert.equal(formatUpstreamError(shape!).includes(syntheticSecret), false);
+test("#1346 日志只含状态、稳定码、字节数与请求 id，不含上游文本", () => {
+  const line = formatUpstreamError({
+    status: 400,
+    code: "gateway_upstream_rejected",
+    body_bytes: 123,
+    request_id: "11111111-1111-4111-8111-111111111111",
+  });
+  assert.equal(line,
+    "[gateway] upstream_error status=400 code=gateway_upstream_rejected bytes=123 request_id=11111111-1111-4111-8111-111111111111");
+  assert.equal(line.includes(synthetic), false, "上游文本不得进入日志");
 });
 
-test("#1346 非 JSON 错误体只保留状态与字节数", () => {
-  const body = Buffer.from(`<html>upstream ${syntheticSecret}</html>`);
-  assert.deepEqual(summarizeUpstreamError(502, body), { status: 502, type: "absent", code: "absent",
-    param: "absent", body_bytes: body.length });
-});
-
-test("#1346 成功状态与非法状态码不产生摘要", () => {
-  assert.equal(summarizeUpstreamError(200, Buffer.from("{}")), null);
-  assert.equal(summarizeUpstreamError(399, Buffer.from("{}")), null);
-  assert.equal(summarizeUpstreamError(Number.NaN, Buffer.from("{}")), null);
-  assert.equal(UPSTREAM_ERROR_BODY_LIMIT, 8 * 1024);
+test("#1346 没有请求 id 时用占位符，不编造关联标识", () => {
+  const line = formatUpstreamError({ status: 503, code: "gateway_upstream_unavailable", body_bytes: 0, request_id: null });
+  assert.match(line, /bytes=0 request_id=-$/u);
 });
