@@ -87,6 +87,18 @@ function requestDiagnostic(error, stage, signal, phase) {
     return result;
   }
   const detail = project(error, 0) ?? {};
+  // #1262: 「没有 HTTP 状态」有四种来源，必须能分开；只投影固定枚举，不含任何正文。
+  // 有 status 时是 HTTP 明确答复，不再追加该字段。
+  let source;
+  if (detail.status === undefined) {
+    if (signal && signal.aborted) source = 'caller_abort';
+    else if (detail.name === 'AbortError' || detail.name === 'TimeoutError'
+      || detail.code === 'ABORT_ERR' || detail.code === 'ETIMEDOUT') source = 'local_deadline';
+    else if (['TypeError','APIConnectionError','APIConnectionTimeoutError'].includes(detail.name)
+      || transientCodes.has(detail.code)) source = 'transport';
+    else if (detail.name === 'SyntaxError') source = 'body';
+  }
+  const detailWithSource = source ? { ...detail, source } : detail;
   let transient = false;
   for (let current = detail; current; current = current.cause) {
     if (transientCodes.has(current.code) || ['TimeoutError','APIConnectionError','APIConnectionTimeoutError',
@@ -94,7 +106,7 @@ function requestDiagnostic(error, stage, signal, phase) {
       || transientStatuses.has(current.status)) transient = true;
   }
   const prepared = ['identity','om-auth','prepare','clamp-load','clamp-call','thinking','headers','delegate'];
-  const detailWithPhase = stage === 'prepare' && prepared.includes(phase) ? { ...detail, phase } : detail;
+  const detailWithPhase = stage === 'prepare' && prepared.includes(phase) ? { ...detailWithSource, phase } : detailWithSource;
   return { version:1, stage, category:!incomplete && !permanentRequestDiagnostic(detail, signal) && transient
     ? 'transient_retryable' : 'permanent_failure', ...detailWithPhase };
 }
