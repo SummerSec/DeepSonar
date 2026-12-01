@@ -62,9 +62,11 @@ export async function createHistoricalContinuation(sourceId: string, input: z.in
     if (!request || request.project_id !== source.project_id || request.canvas_id !== source.canvas_id
       || Number(request.revision) !== input.expected_revision || request.reply_message_id !== input.reply_message_id
       || request.attempt_id !== latest.id || request.resumed_at || request.status !== "closed" || request.close_reason !== "failed") return deny("CONTINUATION_REQUEST_CHANGED");
-    if (request.checkpoint_status !== "ready" || !request.process_exited_at || !request.resources_released_at)
-      return deny("CONTINUATION_CHECKPOINT_NOT_READY");
+    // 过期是更强的事实，先判：pump 过期后会把 checkpoint_status 改成 blocked，
+    // 若按"未就绪"先返回，同一请求的首次与重试会给出不同的错误码（历史 flake）。
     if (Date.parse(String(request.checkpoint_expires_at)) <= Date.now()) return deny("HUMAN_CHECKPOINT_EXPIRED");
+    if (request.checkpoint_status !== "ready" || !request.process_exited_at || !request.resources_released_at)
+      return deny(request.checkpoint_error_code ?? "CONTINUATION_CHECKPOINT_NOT_READY");
     const manifest = HumanCheckpointManifest.safeParse(request.manifest_json);
     if (!manifest.success || manifest.data.job_id !== sourceId || manifest.data.attempt_id !== latest.id
       || manifest.data.request_id !== request.id || manifest.data.snapshot_sha256 !== humanSnapshotDigest(source.agent_snapshot_json))
