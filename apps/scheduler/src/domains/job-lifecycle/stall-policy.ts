@@ -63,13 +63,21 @@ export function toolCallProgressMessage(phase: ToolCallPhase, toolName: string):
   return `${prefix} ${name}`.slice(0, 2000);
 }
 
-export function toolCallActivityPatch(phase: ToolCallPhase, toolName: string, at = new Date()) {
+export function toolCallActivityPatch(
+  phase: ToolCallPhase,
+  toolName: string,
+  at = new Date(),
+  seq?: number,
+) {
   const name = (toolName.trim() || "tool").slice(0, 80);
   return {
     runtime_activity: {
       inflight_tool: phase === "started" ? name : null,
       phase,
       at: at.toISOString(),
+      // #1304：Date 只有毫秒精度，同一毫秒内的 started/completed 无法靠时间戳分先后，
+      // 因此再带一个单调序号；写入方与 Reaper 都只按 (at, seq) 比较。
+      ...(seq === undefined ? {} : { seq }),
     },
   };
 }
