@@ -204,6 +204,7 @@ export const PTY_RECOVERY_SWEEP_LIMIT = 4;
 export async function reconcilePtyRecoveries(db: typeof sql, limit = PTY_RECOVERY_SWEEP_LIMIT):
   Promise<{ resumed: string[]; denied: number }> {
   const { PTY_CONSENT_ACTION } = await import("./pty-continuation-consent.js");
+  const { PTY_CHECKPOINT_ACTION } = await import("./pty-checkpoint.js");
   const rows = await db`
     SELECT j.id::text AS job_id, a.id::text AS attempt_id
     FROM jobs j
@@ -211,6 +212,9 @@ export async function reconcilePtyRecoveries(db: typeof sql, limit = PTY_RECOVER
     WHERE j.status = 'failed' AND j.sandbox_id IS NULL
       AND EXISTS (SELECT 1 FROM audit_logs c WHERE c.resource_type = 'job' AND c.resource_id = j.id::text
         AND c.result = 'ok' AND c.action = ${PTY_CONSENT_ACTION})
+      -- 只有真的封存过断点的 Job 才值得尝试；有许可无断点的会在准入处拒绝，不每轮重试。
+      AND EXISTS (SELECT 1 FROM audit_logs s2 WHERE s2.resource_type = 'job' AND s2.resource_id = j.id::text
+        AND s2.result = 'ok' AND s2.action = ${PTY_CHECKPOINT_ACTION})
       AND NOT EXISTS (SELECT 1 FROM audit_logs r WHERE r.resource_type = 'job' AND r.resource_id = j.id::text
         AND r.result = 'ok' AND r.action = ${RECOVERY_RESUMED_ACTION})
       AND NOT EXISTS (SELECT 1 FROM audit_logs k WHERE k.resource_type = 'job' AND k.resource_id = j.id::text
