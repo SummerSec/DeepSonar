@@ -66,7 +66,7 @@ export async function createHistoricalContinuation(sourceId: string, input: z.in
     // 若按"未就绪"先返回，同一请求的首次与重试会给出不同的错误码（历史 flake）。
     if (Date.parse(String(request.checkpoint_expires_at)) <= Date.now()) return deny("HUMAN_CHECKPOINT_EXPIRED");
     if (request.checkpoint_status !== "ready" || !request.process_exited_at || !request.resources_released_at)
-      return deny(request.checkpoint_error_code ?? "CONTINUATION_CHECKPOINT_NOT_READY");
+      return deny("CONTINUATION_CHECKPOINT_NOT_READY");
     const manifest = HumanCheckpointManifest.safeParse(request.manifest_json);
     if (!manifest.success || manifest.data.job_id !== sourceId || manifest.data.attempt_id !== latest.id
       || manifest.data.request_id !== request.id || manifest.data.snapshot_sha256 !== humanSnapshotDigest(source.agent_snapshot_json))
