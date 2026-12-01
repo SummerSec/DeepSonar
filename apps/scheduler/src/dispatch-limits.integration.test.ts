@@ -415,14 +415,26 @@ if (!testDatabaseUrl) {
           await ready;
           // 首次领取必须自己带超时：若回归后它反过来等这把锁，用例要明确报「一个项目持锁拖住
           // 另一个项目」，而不是一直挂到 CI 外层超时（评审 r1）。超时也走 finally 释放锁并等清理。
-          const first = await Promise.race([
-            claimPendingJobs(),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error(
-              `${lockTarget} 行被外部事务持锁时，首次领取必须在超时前跳过该 Job（5s 内未返回）`)), 5_000)),
-          ]);
-          assert.deepEqual(first.map(row => row.id), [unrelatedId], `${lockTarget} lock must not block another canvas`);
+          // 保留首次领取的 Promise：Promise.race 超时并不会取消它，必须在释放锁后等它收尾，
+          // 否则它可能在锁释放后继续写库，与下面的 DELETE / 关闭连接交错（评审 r2）。
+          const firstClaim = claimPendingJobs();
+          const firstSettled = firstClaim.then(() => undefined, () => undefined);
+          let claimTimer: ReturnType<typeof setTimeout> | undefined;
+          let first: { id: string }[];
+          try {
+            first = await Promise.race([
+              firstClaim,
+              new Promise<never>((_, reject) => { claimTimer = setTimeout(() => reject(new Error(
+                `${lockTarget} 行被外部事务持锁时，首次领取必须在超时前跳过该 Job（5s 内未返回）`)), 5_000); }),
+            ]);
+          } finally {
+            if (claimTimer) clearTimeout(claimTimer);
+          }
           release();
           await locker;
+          // 等首次领取收尾（超时分支也要等），再用它的结果做断言。
+          first = await firstClaim;
+          assert.deepEqual(first.map(row => row.id), [unrelatedId], `${lockTarget} lock must not block another canvas`);
           const deadline = Date.now() + 3_000;
           while (!automaticallyClaimed.has(lockedId) && !retryError && Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, 20));
@@ -436,6 +448,7 @@ if (!testDatabaseUrl) {
           await locker;
           unbindScheduleWake();
           await Promise.all(retries);
+          await firstSettled;
           await sql`DELETE FROM jobs WHERE id = ANY(${[lockedId, unrelatedId]}::uuid[])`;
         }
       }
