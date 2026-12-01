@@ -114,6 +114,8 @@ export async function openOpenSandboxPty(
   let closeRequested = false;
   // #1339：只在 WebSocket 真正 open 之后起算，create/connect 阶段失败保持 null。
   let connectedAt: number | null = null;
+  // #1339：连接时长到"开始收尾"为止，不把断开后的观察/清理等待算进去。
+  let disconnectedAt: number | null = null;
   let finalDiagnostic: RuntimeProcessDiagnostic | undefined;
   const diagnostic = (): RuntimeProcessDiagnostic => structuredClone<RuntimeProcessDiagnostic>(finalDiagnostic ?? {
     source: "opensandbox_pty", phase, termination: termination!, exit_frame: exitFrame,
@@ -121,7 +123,7 @@ export async function openOpenSandboxPty(
     ...(serverError !== undefined ? { server_error: serverError } : {}),
     ...(serverErrorCode !== undefined ? { server_error_code: serverErrorCode } : {}),
     host_kill_requested: hostKillRequested, close_requested: closeRequested,
-    connection_lifetime_ms: connectedAt === null ? null : Math.max(0, Date.now() - connectedAt),
+    connection_lifetime_ms: connectedAt === null ? null : Math.max(0, (disconnectedAt ?? Date.now()) - connectedAt),
     ...(hostKillCaller ? { host_kill_caller: hostKillCaller } : {}),
   });
   const failure = (code?: string) => new RuntimeProcessFailure(
@@ -211,6 +213,7 @@ export async function openOpenSandboxPty(
   const terminate = (source: RuntimeProcessDiagnostic["termination"]) => {
     if (done || termination) return;
     termination = source;
+    disconnectedAt ??= Date.now();
     if (connectTimer) clearTimeout(connectTimer);
     settleTimer = setTimeout(finish, PTY_TERMINATION_OBSERVATION_MS);
   };
