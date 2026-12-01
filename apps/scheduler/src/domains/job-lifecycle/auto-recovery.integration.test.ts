@@ -13,6 +13,7 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
   const { readRecoveryFacts, recoveryAdmission, ptyRecoveryDeadline, RECOVERY_RESUMED_ACTION } = await import("./auto-recovery.js");
   const { requeuePtyRecovery } = await import("../job-control/rerun.js");
   const { humanExecutionStartedAt } = await import("../job-control/human-continuation-clock.js");
+  const { createEventIngestionApplication } = await import("../event-ingestion/application.js");
   const { recordRuntimeProcessEvidence } = await import("../../runtime-process-evidence.js");
 
   await withKnowledgeDatabase(async raw => {
@@ -170,5 +171,26 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
     assert.ok(new Date(running.execution_deadline_at).getTime() <= Date.parse(original));
     await sql`UPDATE jobs SET execution_deadline_at=now()-interval '1 second' WHERE id=${clock.jobId}`;
     await assert.rejects(humanExecutionStartedAt(sql, clock.jobId, next), /PTY_RECOVERY_DEADLINE_EXHAUSTED/u);
+
+    // A delayed Dispatcher fallback done from attempt 1 must not append an
+    // event, consume its dedup key or finalize the active successor.
+    await sql`UPDATE jobs SET status='running' WHERE id=${clock.jobId}`;
+    const lateId = randomUUID();
+    const event = { v: 1 as const, event_id: lateId, type: "done" as const, payload: { summary: "late old owner" } };
+    let applied = 0;
+    const ingestion = createEventIngestionApplication(sql, async () => { applied += 1; });
+    assert.equal((await ingestion.ingestEvent(clock.jobId, event, clock.attemptId)).deduped, true);
+    assert.equal(applied, 0);
+    assert.equal(await status(clock.jobId), "running");
+    assert.equal((await sql`SELECT event_id FROM events WHERE event_id=${lateId}`).length, 0);
+    assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${lateId}`).length, 0);
+    const [successor] = await sql`SELECT status FROM job_attempts WHERE id=${next}`;
+    assert.equal(String(successor.status), "active");
+    // The same valid envelope from its actual owner still reaches the normal
+    // append path. This proves the stale-owner test is not a global mute.
+    assert.equal((await ingestion.ingestEvent(clock.jobId, event, next)).deduped, false);
+    assert.equal(applied, 1);
+    const [appended] = await sql`SELECT attempt_id FROM events WHERE event_id=${lateId}`;
+    assert.equal(String(appended.attempt_id), next);
   });
 });

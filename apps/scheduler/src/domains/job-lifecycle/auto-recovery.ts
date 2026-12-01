@@ -148,7 +148,10 @@ export async function ptyRecoveryDeadline(db: typeof sql, jobId: string, attempt
       AND l.actor_type='system' AND l.actor_id='scheduler' AND l.result='ok'
       AND l.action=${RECOVERY_RESUMED_ACTION}
       AND l.after_json->>'schema'='deepsonar.pty-recovery/v1'
+      AND l.after_json->>'job_id'=j.id::text
       AND l.after_json->>'target_attempt_no'=a.attempt_no::text
+      AND EXISTS (SELECT 1 FROM job_attempts predecessor WHERE predecessor.job_id=j.id
+        AND predecessor.attempt_no=a.attempt_no-1 AND predecessor.id::text=l.after_json->>'attempt_id')
     WHERE j.id=${jobId}
     ORDER BY l.id DESC LIMIT 1`;
   if (!receipt) return null;

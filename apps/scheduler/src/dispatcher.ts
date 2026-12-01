@@ -1310,13 +1310,13 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     // execute 内部通过 done 事件 finalize；若 type 未主动发送 done，这里兜底
     // finalizeJob 有 running 守卫：执行期间被 cancel 时这个兜底 done 会被安全忽略
     const [cur] = await sql`SELECT status FROM jobs WHERE id = ${jobId}`;
-    if (cur?.status === "running") {
+    if (cur?.status === "running" && attemptId) {
       await ingestEvent(jobId, {
         v: 1,
         event_id: randomUUID(),
         type: "done",
         payload: { summary: "executor 正常退出" },
-      });
+      }, attemptId);
     }
 
     if (config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
