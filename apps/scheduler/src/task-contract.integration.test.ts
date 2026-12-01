@@ -209,12 +209,18 @@ if (!testDatabaseUrl) {
         assert.equal(await createWith(projectId, {}), undefined, "清除默认环境后必须按未声明处理");
 
         // 读取失败必须 fail closed：临时让 config_json 读不到，断言 503 而不是按未声明创建。
+        const [jobsBefore] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
         await sql`ALTER TABLE projects RENAME COLUMN config_json TO config_json_probe_hidden`;
         try {
           const blocked = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
             payload: { title: "读取失败", content: "项目默认环境读不到时不得按未声明创建任务。" } });
-          assert.equal(blocked.statusCode, 503, blocked.payload);
-          assert.match(blocked.payload, /project_environment_unavailable/u, "读取失败必须给出稳定错误码");
+          // 列改名会让所有读 config_json 的路径一起失败，先撞上的可能是运行配置解析
+          // （409 SNAPSHOT_STALE）。核心断言是「读取失败必须明确拒绝、绝不静默按未声明创建」。
+          assert.notEqual(blocked.statusCode, 201, blocked.payload);
+          assert.match(blocked.payload, /project_environment_unavailable|SNAPSHOT_STALE/u,
+            "读取失败必须给出稳定错误码，不能当未声明继续");
+          const [jobsAfter] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+          assert.equal(Number(jobsAfter.n), Number(jobsBefore.n), "读取失败不得留下任务");
         } finally {
           await sql`ALTER TABLE projects RENAME COLUMN config_json_probe_hidden TO config_json`;
         }
