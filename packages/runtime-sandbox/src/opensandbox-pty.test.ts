@@ -70,6 +70,8 @@ test("host kill records the actual caller without claiming OOM", async () => {
   await handle.kill("terminal_result");
   assert.equal(handle.getTerminationDiagnostic!()!.termination, "host_kill");
   assert.equal(handle.getTerminationDiagnostic!()!.host_kill_caller, "terminal_result");
+  assert.equal(handle.getTerminationDiagnostic!()!.host_kill_requested, true);
+  assert.equal(handle.getTerminationDiagnostic!()!.close_requested, true);
   assert.doesNotMatch(JSON.stringify(handle.getTerminationDiagnostic!()), /oom|out.of.memory/iu);
 });
 
@@ -157,6 +159,7 @@ test("PTY error drains output, preserves cause and close without accepting a lat
   assert.equal(diagnostic?.websocket_error?.cause?.code, "ECONNRESET");
   assert.equal(diagnostic?.websocket_close?.code, 1006);
   assert.equal(diagnostic?.exit_frame?.observed_after_termination, true);
+  assert.equal(diagnostic?.close_requested, false, "local disposal must not impersonate an earlier close request");
 });
 
 test("PTY exit without close terminates within a bounded observation window", async () => {
@@ -395,6 +398,7 @@ test("PTY terminal diagnostic is immutable across subsequent cleanup kills", asy
   assert.deepEqual(before, errorDiagnostic);
   assert.deepEqual(handle.getTerminationDiagnostic?.(), before);
   assert.equal(before?.host_kill_requested, false);
+  assert.equal(before?.close_requested, false, "post-termination close and DELETE are cleanup only");
 });
 
 test("PTY ordinary callback failure after a successful terminal is not intentional shutdown", async () => {
@@ -483,8 +487,11 @@ test("OpenSandbox PTY client writes stdin, resizes, and surfaces exit", async ()
 
 // Exercise the actual Claude runner / PTY consumer, rather than the archive
 // projection helper alone: partial tool frames are intentionally normalized away.
+const checkpointTextTail = JSON.stringify({type:"assistant",message:{role:"assistant",content:[{type:"text",text:"note"}]}})+"\n";
 for (const [kind, tail] of Object.entries({
-  text: JSON.stringify({type:"assistant",message:{role:"assistant",content:[{type:"text",text:"note"}]}})+"\n",
+  text: checkpointTextTail,
+  text_error: checkpointTextTail,
+  late_exit: checkpointTextTail,
   start: JSON.stringify({type:"stream_event",event:{type:"content_block_start",content_block:{type:"tool_use",id:"t",name:"fixture"}}})+"\n",
   delta: JSON.stringify({type:"stream_event",event:{type:"content_block_delta",delta:{type:"input_json_delta",partial_json:"{"}}})+"\n",
   result: JSON.stringify({type:"user",message:{role:"user",content:[{type:"tool_result",tool_use_id:"t",content:"done"}]}})+"\n",
@@ -499,7 +506,9 @@ for (const [kind, tail] of Object.entries({
       prompted=true;
       const init=JSON.stringify({type:"system",subtype:"init",session_id:"session-pty"})+"\n";
       emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDOUT]),Buffer.from(init+tail)])});
-      emit("close",{code:1006,reason:"network timeout",wasClean:false});
+      if(kind==="text_error") emit("error",{error:new Error("peer reset")});
+      else emit("close",{code:1006,reason:"network timeout",wasClean:false});
+      if(kind==="late_exit") emit("message",{data:JSON.stringify({type:"exit",exit_code:0})});
     });
     const session:OpenSandboxSession={
       id:"checkpoint-pty",async run(){return {exitCode:0,stdout:"",stderr:""};},
@@ -508,13 +517,21 @@ for (const [kind, tail] of Object.entries({
     };
     const result=await runRealAgent(createOpenSandboxRuntimeHost(session),{
       provider:"claude-code",env:{},input:"test",
-      onProcessDiagnostic:async()=>{observed=true;},
+      onProcessDiagnostic:async({diagnostic})=>{
+        assert.equal(diagnostic.host_kill_requested,false);
+        assert.equal(diagnostic.close_requested,false);
+        assert.equal(diagnostic.termination,kind==="text_error"?"transport_error":"transport_closed");
+        assert.equal(diagnostic.exit_frame?.valid??false,kind==="late_exit");
+        observed=true;
+      },
       onPtyCheckpoint:async()=>{captured++;observedAtCapture=observed;},
     });
     assert.equal(result.terminalOutcome,"failure");
     assert.match(result.error??"",/OPENSANDBOX_PTY_TRANSPORT_/);
-    assert.equal(captured,kind==="text"?1:0);
-    if(kind==="text")assert.equal(observedAtCapture,true);
+    const expectedCapture=kind==="text"||kind==="text_error";
+    assert.equal(observed,true,"trusted host observation must be published even when capture is denied");
+    assert.equal(captured,expectedCapture?1:0);
+    if(expectedCapture)assert.equal(observedAtCapture,true);
   });
 }
 test("#1181 raw Pi tool partials cannot hide behind normalized text",()=>{

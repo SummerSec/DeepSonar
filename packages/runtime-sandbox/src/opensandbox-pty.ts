@@ -199,9 +199,10 @@ export async function openOpenSandboxPty(
     if (settleTimer) clearTimeout(settleTimer);
     for (const [type, listener] of listeners) ws.removeEventListener?.(type, listener);
     if (termination === "process_exit") chunks.push({ type: "exit", exitCode: exitFrame!.exit_code! });
-    // Freeze observations before local close; its event must not impersonate a peer close.
-    closeSocket();
+    // Freeze observations before local close. Disposal of a dead transport
+    // is not a host close request that caused the termination.
     finalDiagnostic = diagnostic();
+    closeSocket();
     wake();
     if (!opened) rejectOpen(failure());
   };
