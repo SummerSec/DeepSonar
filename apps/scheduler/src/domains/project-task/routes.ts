@@ -360,7 +360,12 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     const [project] = await sql`SELECT * FROM projects WHERE id = ${id}`;
     if (!project) return reply.code(404).send({ error: "project not found" });
     const [decorated] = await withProjectJobQuota([project as Record<string, unknown>]);
-    return decorated;
+    // #1320：只读投影项目默认目标环境，供创建页显示"沿用"；未配置/非法为 null。
+    const config = (decorated as Record<string, unknown>).config_json;
+    const raw = config && typeof config === "object" && !Array.isArray(config)
+      ? (config as Record<string, unknown>).target_environment
+      : undefined;
+    return { ...decorated, target_environment: normalizeEnvironment(raw) };
   });
 
   app.patch("/projects/:id", async (req, reply) => {

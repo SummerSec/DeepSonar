@@ -185,6 +185,11 @@ if (!testDatabaseUrl) {
 
         const set = await setDefault(projectId, { software: "openharmony", version: "2.0" });
         assert.equal(set.statusCode, 200, set.payload);
+        // 读侧投影：创建页要能显示"沿用：项目默认 …"。
+        const read = await app.inject({ method: "GET", url: `/projects/${projectId}`, headers });
+        assert.equal(read.statusCode, 200, read.payload);
+        assert.deepEqual(read.json().target_environment, { software: "openharmony", version: "2.0" },
+          "项目详情必须带出默认目标环境，供创建页显示沿用");
         assert.deepEqual(await createWith(projectId, {}),
           { software: "openharmony", version: "2.0" }, "未声明时应沿用项目默认环境");
         assert.deepEqual(await createWith(projectId, { environment: { software: "openharmony", version: "1.0" } }),
@@ -199,6 +204,8 @@ if (!testDatabaseUrl) {
         // 显式清除后回到"未声明"，判定侧仍应是未证实。
         const cleared = await setDefault(projectId, null);
         assert.equal(cleared.statusCode, 200, cleared.payload);
+        const readCleared = await app.inject({ method: "GET", url: `/projects/${projectId}`, headers });
+        assert.equal(readCleared.json().target_environment, null, "清除后读侧必须回到未声明");
         assert.equal(await createWith(projectId, {}), undefined, "清除默认环境后必须按未声明处理");
 
         const bareProjectId = randomUUID();
