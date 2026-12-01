@@ -52,11 +52,14 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
       VALUES(${versionId},${projectId},${itemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
     await db`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active' WHERE id=${itemId}`;
 
-    const usage = async (job: { jobId: string; attemptId: string }, outcome: string | null) => {
+    // reason 为 null 表示「无有效原因」的旧反馈（不计入淘汰负评）。
+    const usage = async (job: { jobId: string; attemptId: string }, outcome: string | null,
+      reason: string | null = "实测在该项目不适用") => {
+      const feedback = outcome === null ? null : reason === null ? { outcome } : { outcome, reason };
       await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
         owner_project_id,version_id,feedback_json)
         VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${versionId},
-          ${outcome === null ? null : db.json({ outcome } as never)})`;
+          ${feedback === null ? null : db.json(feedback as never)})`;
     };
 
     // 同一根任务下的 5 个 Job 各失败一次：只算一个独立根任务，不得成为候选。
@@ -99,11 +102,31 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
         ${db.json({ outcome: "failure" } as never)})`;
     res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
     const oldRow = res.json().items.find((entry: { id: string }) => entry.id === oldItemId);
-    assert.equal(oldRow.eligibility.negative_distinct_tasks, 1);
+    assert.equal(oldRow.eligibility.negative_distinct_tasks, 0, "无有效原因的失败不计入淘汰负评");
     assert.equal(oldRow.eligibility.idle_days, 0, "刚发布的版本天数从落地日起算");
     assert.equal(oldRow.eligibility.idle_status, "unproven", "启用日 provisional 时闲置不给确定结论");
     assert.equal(oldRow.eligibility.idle_basis, "provisional");
     assert.equal(oldRow.eligibility.retirement_candidate, false, "旧条目 + 单条负评不构成候选（负评门槛是 5）");
+
+    // 评审 r6：五个独立根任务的失败，如果都没有有效原因，仍然是 0 票、非候选。
+    const bareItemId = randomUUID(), bareVersionId = randomUUID();
+    await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+      VALUES(${bareItemId},${projectId},'memory','bare-elig','无原因条目')`;
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash)
+      VALUES(${bareVersionId},${projectId},${bareItemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
+    await db`UPDATE project_knowledge_items SET active_version_id=${bareVersionId},status='active' WHERE id=${bareItemId}`;
+    for (let i = 0; i < 5; i += 1) {
+      const job = await mkJob();
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+        owner_project_id,version_id,feedback_json)
+        VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${bareVersionId},
+          ${db.json({ outcome: "failure" } as never)})`;
+    }
+    res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
+    const bareRow = res.json().items.find((entry: { id: string }) => entry.id === bareItemId);
+    assert.equal(bareRow.eligibility.negative_distinct_tasks, 0, "五个无理由失败仍为 0 票");
+    assert.equal(bareRow.eligibility.retirement_candidate, false, "无理由失败不得把条目变成候选");
 
     // 详情接口同一口径（活跃版本），避免列表与详情给出不同结论。
     const detailRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${itemId}` });

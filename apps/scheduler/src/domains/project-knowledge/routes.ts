@@ -227,7 +227,9 @@ async function readVersionEligibility(db: Db, projectId: string,
     db<Array<{ version_id: string; negative_tasks: number; last_success: Date | null; feedback_total: number }>>`
       SELECT u.version_id,
              count(DISTINCT COALESCE(j.budget_owner_job_id, u.job_id)) FILTER (
-               WHERE u.feedback_json->>'outcome'='failure')::int AS negative_tasks,
+               WHERE u.feedback_json->>'outcome'='failure'
+                 -- 评审 r6：只有带有效原因的失败才计入淘汰负评；旧的无理由失败无法证明「采用后评为无用」。
+                 AND COALESCE(btrim(u.feedback_json->>'reason'), '') <> '')::int AS negative_tasks,
              max(u.created_at) FILTER (WHERE u.feedback_json->>'outcome'='success') AS last_success,
              count(*) FILTER (WHERE u.feedback_json IS NOT NULL)::int AS feedback_total
       FROM project_knowledge_usages u
