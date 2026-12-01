@@ -82,7 +82,8 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
         AND e.settlement_json->'sandbox_destroyed' = 'true'::jsonb
         AND e.settlement_json->'runtime_grants_revoked' = 'true'::jsonb
         AND e.settlement_json->>'cleanup_audit_id' = c.id::text
-        AND NOT EXISTS (SELECT 1 FROM worker_sandbox_leases w WHERE w.sandbox_id=p.sandbox_id OR w.job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM worker_sandbox_leases w WHERE w.sandbox_id=p.sandbox_id
+          OR w.job_id=j.id::text OR w.attempt_id=p.id::text)
         AND NOT EXISTS (SELECT 1 FROM job_tokens t WHERE t.job_id=j.id AND t.status='active')
         AND NOT EXISTS (SELECT 1 FROM job_capability_tokens t WHERE t.job_id=j.id AND t.revoked_at IS NULL)
     ), interrupted AS (

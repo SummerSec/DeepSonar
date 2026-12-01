@@ -510,4 +510,4 @@ Scheduler 的宿主专用回调把 Job、Attempt、Sandbox、Process、时间和
 
 受控回归沿用 `ci:unit:runtime-sandbox`、`ci:unit:recovery`、`ci:unit:job-lifecycle`、`ci:unit:web-facts` 与 `ci:integration:recovery`。覆盖真实 DELETE HTTP、Runtime wrapper、PG 原凭据先撤销、失败/超时、独立 unknown、新 Attempt、worker key 丢失/恢复、精确 worker 销毁和提交失败归属保留。仅 Actions 执行测试、build 和 typecheck，最终 SHA 待验；未执行生产部署或历史 Job 重跑。
 
-#1181 创建期恢复声明：共用 runtime freeze 以 Job 类型冻结 `job_replay_policy`（候选上限与有效 `never` 分离）。Job 类型、历史 effect 已结算、人工断点均不构成自动续做授权；原 Job 重跑不补历史声明，导入不采纳外部声明；回归直接调用 HTTP rerun-current 和 checksummed pack apply。恢复清理证据还须具有同 owner confirmed fence、同审计精确 settlement、无活动旧 grant/worker lease，不因清理审计单独存在而放行。自动 checkpoint 生产者及合法新执行仍未交付，最终 SHA Actions 待验。
+#1181 创建期恢复声明：共用 runtime freeze 以 Job 类型冻结 `job_replay_policy`（候选上限与有效 `never` 分离）。Job 类型、历史 effect 已结算、人工断点均不构成自动续做授权；原 Job 重跑不补历史声明，导入不采纳外部声明；回归直接调用 HTTP rerun-current 和 checksummed pack apply。恢复清理证据还须具有同 owner confirmed fence、同审计精确 settlement、无活动旧 grant/worker lease，不因清理审计单独存在而放行。Worker lease 的文本身份按 sandbox、Job UUID 的文本值或 Attempt UUID 的文本值任一匹配拒绝；隔离 PostgreSQL 还从实际清理写入端（受控 destroy IO）读回准入事实，核对撤权、清租约、结清但不授权重跑。自动 checkpoint 生产者及合法新执行仍未交付，最终 SHA Actions 待验。

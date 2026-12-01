@@ -142,6 +142,60 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
       assert.equal(facts?.currentPty, true);
       assert.equal(facts?.oldExecutionExited, false, "audit alone does not prove completed cleanup");
     }
+    // Worker registry stores Job/Attempt identities as text, unlike the UUID
+    // columns on jobs/attempts. A residual lease on any matching identity must
+    // block cleanup confirmation, including a conflicting sandbox reference.
+    const workerId = `recovery-${randomUUID()}`;
+    await sql`INSERT INTO worker_nodes(id,endpoint,api_key_fingerprint,node_token_hash,node_token_prefix)
+      VALUES(${workerId},'127.0.0.1:18081','fixture-fingerprint','fixture-hash','fixture')`;
+    for (const match of ["sandbox", "job", "attempt"] as const) {
+      const owner = await seed();
+      const sandboxId = match === "sandbox" ? `sandbox-${owner.attemptId}` : `residual-${randomUUID()}`;
+      await sql`INSERT INTO worker_sandbox_leases(sandbox_id,worker_id,job_id,attempt_id)
+        VALUES(${sandboxId},${workerId},${match === "job" ? owner.jobId : null},
+          ${match === "attempt" ? owner.attemptId : null})`;
+      const facts = await readRecoveryFacts(sql, owner.jobId);
+      assert.equal(facts?.currentPty, true);
+      assert.equal(facts?.oldExecutionExited, false, `residual ${match} lease blocks confirmation`);
+      await sql`DELETE FROM worker_sandbox_leases WHERE sandbox_id=${sandboxId}`;
+      assert.equal((await readRecoveryFacts(sql, owner.jobId))?.oldExecutionExited, true);
+    }
+
+    // Feed the actual cleanup writer's durable output back into recovery
+    // admission. The injected runner only supplies controlled destroy IO;
+    // cleanup evidence, grant revocation, and lease release use real PG writes.
+    const observed = await seed({ cleanup: "none", effectStatus: "unknown", defaultPolicy: true });
+    const observedSandbox = `sandbox-${observed.attemptId}`;
+    await sql`UPDATE jobs SET sandbox_id=${observedSandbox} WHERE id=${observed.jobId}`;
+    await sql`UPDATE job_attempt_effects SET settlement_json=${sql.json({ job_status: "failed" })}
+      WHERE attempt_id=${observed.attemptId}`;
+    await sql`INSERT INTO worker_sandbox_leases(sandbox_id,worker_id,job_id,attempt_id)
+      VALUES(${observedSandbox},${workerId},${observed.jobId},${observed.attemptId})`;
+    await sql`INSERT INTO job_capability_tokens(job_id,project_id,canvas_id,role_name,snapshot_sha256,
+      token_prefix,token_hash,operation_ids,expires_at)
+      VALUES(${observed.jobId},${projectId},${canvasId},'explore','fixture-sha',${randomUUID()},
+        'fixture-hash',${["emit_progress"]},now()+interval '1 hour')`;
+    const { destroyObservedRuntime } = await import("../../runtime-process-cleanup.js");
+    assert.equal((await readRecoveryFacts(sql, observed.jobId))?.oldExecutionExited, false);
+    let destroyed = 0;
+    assert.equal(await destroyObservedRuntime(sql, { destroy: async ({ sandboxId }) => {
+      assert.equal(sandboxId, observedSandbox);
+      const [grant] = await sql`SELECT revoked_at FROM job_capability_tokens WHERE job_id=${observed.jobId}`;
+      assert.ok(grant.revoked_at, "Control grant must be revoked before destroy");
+      destroyed++;
+    } }, { ...observed, sandboxId: observedSandbox }), true);
+    assert.equal(destroyed, 1);
+    const cleaned = await readRecoveryFacts(sql, observed.jobId);
+    assert.equal(cleaned?.oldExecutionExited, true);
+    assert.equal(cleaned?.unknownExternalEffect, false);
+    assert.equal(cleaned?.replayAuthorized, false);
+    assert.equal((await requeuePtyRecovery(sql, observed.jobId, observed.attemptId)).kind, "not_resumable");
+    assert.equal(await status(observed.jobId), "failed");
+    assert.equal(await audits(observed.jobId, RECOVERY_RESUMED_ACTION), 0);
+    assert.equal((await sql`SELECT sandbox_id FROM worker_sandbox_leases WHERE sandbox_id=${observedSandbox}`).length, 0);
+    const [unchangedPolicy] = await sql`SELECT replay_policy FROM job_attempt_effects WHERE attempt_id=${observed.attemptId}`;
+    assert.equal(unchangedPolicy.replay_policy, "never");
+
     const synthetic = await seed();
     const facts = await readRecoveryFacts(sql, synthetic.jobId);
     assert.equal(facts?.currentPty, true);
