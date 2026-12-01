@@ -221,11 +221,14 @@ const ALLOWANCE_REFUSAL_TYPES = new Set([
   // gateway.ts:1419 对任何以 EXHAUSTED 结尾的 RepairTokenBudgetError 返回 429；
   // 额度已耗尽不是瞬态抖动，必须按终态处理（#1338 评审 r7）。
   'JOB_TOKEN_EXHAUSTED', 'REPAIR_TOKEN_EXHAUSTED',
+  // 修复期限到期同样返回 429（repair-token-budget.ts 的 REPAIR_DEADLINE_EXHAUSTED）。
+  'REPAIR_DEADLINE_EXHAUSTED',
 ]);
 // 这些 type 即使伴随 429/502 也属明确拒绝，不得按瞬态处理。
 const PERMANENT_ALLOWANCE_REFUSALS = new Set([
   'JOB_REQUEST_EXHAUSTED', 'JOB_TOKEN_USAGE_EXHAUSTED', 'credential_inactive',
   'invalid_provider_headers', 'JOB_TOKEN_EXHAUSTED', 'REPAIR_TOKEN_EXHAUSTED',
+  'REPAIR_DEADLINE_EXHAUSTED',
 ]);
 
 async function readMainAllowance(baseUrl, token, requestSignal) {
