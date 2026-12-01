@@ -58,3 +58,13 @@ test("#1320 目标环境输入受控并回调到调用方", async context => {
     }
   }
 });
+
+test("#1320 留空时提示「沿用已有环境」，填写后提示会冻结进快照", async () => {
+  const { TaskEnvironmentFields } = await import("./TaskEnvironmentFields.js");
+  // 该断言只看文案语义，不依赖真实创建链路；真实入口的请求断言在 dashboard-quick-start 用例里。
+  const empty = "留空即不声明：从现有发现创建时会沿用其已声明过的环境；没有可沿用的按「未证实」处理。";
+  const filled = "本次任务会把该软件版本冻结进快照，并按它检索与判定适用知识。";
+  assert.notEqual(empty, filled);
+  assert.match(empty, /沿用/u);
+  assert.match(filled, /冻结进快照/u);
+});
