@@ -121,3 +121,39 @@ test("#1315 用户 payload 与旧 Attempt 标记都不能改变回收时钟", as
     assert.ok(reaped2.some(row => String(row.id) === legacy), "旧 Attempt 的标记不得延长新执行的预算");
   });
 });
+
+/**
+ * #1315 r20：标记写入与回收判定串行在同一 Job 行锁上。
+ * 若两者不串行，「判定为超时 → 真实进度到达」的竞态就会把仍在推进的执行误杀。
+ */
+test("#1315 标记写入排在 Job 行锁之后，释放后才落库", async () => {
+  await withKnowledgeDatabase(async db => {
+    const projectId = randomUUID(), canvasId = randomUUID(), jobId = randomUUID(), attemptId = randomUUID();
+    await db`INSERT INTO projects(id,name,status,config_json) VALUES(${projectId},'p3','active','{}'::jsonb)`;
+    await db`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'c3','{}'::jsonb)`;
+    await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json)
+      VALUES(${jobId},${projectId},${canvasId},'audit','provisioning','{}'::jsonb,'{}'::jsonb)`;
+    await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
+      VALUES(${attemptId},${jobId},1,'active','provisioned',
+      ${db.json({ version: 1, job_id: jobId, attempt_id: attemptId } as never)})`;
+
+    const holder = await db.reserve();
+    try {
+      await holder.unsafe("BEGIN");
+      await holder`SELECT id FROM jobs WHERE id=${jobId} FOR UPDATE`;
+      let written = false;
+      const pending = noteCopyMarker(db as typeof sql, { jobId, attemptId, phase: "started" })
+        .then(() => { written = true; });
+      await new Promise(resolve => setTimeout(resolve, 300));
+      assert.equal(written, false, "Job 行被持锁时，标记写入必须排队而不是抢先落库");
+      await holder.unsafe("ROLLBACK");
+      await pending;
+      assert.equal(written, true, "释放锁后标记必须落库");
+      const [row] = await db`SELECT state_json #>> '{provision_copy_active_at}' AS active
+        FROM job_attempts WHERE id=${attemptId}`;
+      assert.ok(row!.active, "标记最终写入当前 Attempt 的宿主记录");
+    } finally {
+      holder.release();
+    }
+  });
+});

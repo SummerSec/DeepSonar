@@ -267,28 +267,30 @@ export function createSqlJobLifecycleApplication(
     /** Reaper provision 超时（多来源恢复操作）。 */
     async reapProvisionTimeout(provisionSec) {
       const fallback = Number.isSafeInteger(provisionSec) && provisionSec > 0 ? provisionSec : 300;
-      const now = new Date();
-      // 延时依据只看当前 active Attempt 的宿主记录（job_attempts.state_json）；
-      // 业务 payload 由创建入口写入，不能当作宿主来源（#1315 r19）。
-      const candidates = await atomically(async (tx) => tx`
-        SELECT j.id, j.claimed_at, a.state_json AS attempt_state,
-               NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0) AS budget_sec
-        FROM jobs j
-        LEFT JOIN LATERAL (
-          SELECT state_json FROM job_attempts x
-          WHERE x.job_id = j.id AND x.status = 'active'
-          ORDER BY x.attempt_no DESC LIMIT 1
-        ) a ON true
-        WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
-        LIMIT 200`);
-      const dueIds = candidates.filter((row) => provisionCopyDue({
-        claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
-        attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,
-        budgetSec: Number(row.budget_sec ?? fallback) || fallback,
-        now,
-      })).map((row) => String(row.id));
-      if (!dueIds.length) return [];
+      // r20：读判定与终态写入放在同一事务里，并对候选 Job 行加锁——
+      // 标记写入方也先锁同一 Job 行，两边串行，避免「判定后又来了真实进度」被误杀。
       const timedOut = await atomically(async (tx) => {
+        const now = new Date();
+        const candidates = await tx`
+          SELECT j.id, j.claimed_at, a.state_json AS attempt_state,
+                 NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0) AS budget_sec
+          FROM jobs j
+          LEFT JOIN LATERAL (
+            SELECT state_json FROM job_attempts x
+            WHERE x.job_id = j.id AND x.status = 'active'
+            ORDER BY x.attempt_no DESC LIMIT 1
+          ) a ON true
+          WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+          ORDER BY j.claimed_at ASC, j.id ASC
+          LIMIT 200
+          FOR UPDATE OF j`;
+        const dueIds = candidates.filter((row) => provisionCopyDue({
+          claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
+          attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,
+          budgetSec: Number(row.budget_sec ?? fallback) || fallback,
+          now,
+        })).map((row) => String(row.id));
+        if (!dueIds.length) return [];
         const result = await tx`
           UPDATE jobs SET status = 'failed', finished_at = now(),
                           error = COALESCE(error, '') || 'provision 超时（Reaper 判定）'
