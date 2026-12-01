@@ -327,3 +327,64 @@ test("#1181 生产拒绝 kind（snapshot_stale / target_authorization_blocked）
     });
   }
 });
+
+/**
+ * #1336：对账候选只认「已记录的 PTY 传输中断」。
+ * 非 PTY 终止与未知原因必须保持原终态，不重新入队、不写许可审计、也不出现在 skipped。
+ */
+test("#1336 候选只认已记录的 PTY 传输中断", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+  process.env.AGENT_MODE = "fake";
+  const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
+  const { reconcileAutoRecovery, RECOVERY_RESUMED_ACTION } = await import("./auto-recovery.js");
+
+  await withKnowledgeDatabase(async (raw) => {
+    // SAFETY: 一次性库句柄与连接句柄暴露同一套 tagged-template 接口。
+    const sql = raw as unknown as typeof import("../../db.js").sql;
+    const projectId = randomUUID();
+    const canvasId = `pty-${randomUUID()}`;
+    await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'pty binding')`;
+    await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'pty binding')`;
+
+    const seed = async (error: string | null) => {
+      const jobId = randomUUID();
+      const attemptId = randomUUID();
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, finished_at, error, agent_snapshot_json)
+        VALUES (${jobId}, ${projectId}, ${canvasId}, 'explore', 'failed', now(),
+                ${error}, ${sql.json({} as never)})`;
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, sandbox_id)
+        VALUES (${attemptId}, ${jobId}, 1, 'failed', 'terminal', ${`sandbox-${attemptId}`})`;
+      await sql`
+        INSERT INTO audit_logs (actor_type, actor_id, action, resource_type, resource_id, result, after_json)
+        VALUES ('system', 'scheduler', 'job.runtime_cleanup', 'job', ${jobId}, 'ok',
+                ${sql.json({ outcome: "confirmed", attempt_id: attemptId } as never)})`;
+      return { jobId };
+    };
+
+    const pty = await seed("OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset");
+    const nonPty = await seed("exception: boom");
+    const unknown = await seed(null);
+
+    const requeued: string[] = [];
+    const result = await reconcileAutoRecovery(sql, 10, async (jobId) => {
+      requeued.push(jobId);
+      return { kind: "ok" };
+    });
+
+    assert.deepEqual(requeued, [pty.jobId], "只有带 PTY 证据的 Job 才进入重新入队端口");
+    assert.deepEqual(result.resumed, [pty.jobId]);
+    for (const untouched of [nonPty, unknown]) {
+      assert.equal(result.resumed.includes(untouched.jobId), false, "非候选项不得被算作恢复");
+      assert.equal(result.skipped.some((item) => item.jobId === untouched.jobId), false,
+        "非 PTY 终止与未知原因不进候选，连 skipped 都不该出现");
+      const [row] = await sql`SELECT status FROM jobs WHERE id = ${untouched.jobId}`;
+      assert.equal(String(row.status), "failed", "非候选项必须保持原终态");
+      const [{ count }] = await sql`
+        SELECT count(*)::int AS count FROM audit_logs
+        WHERE resource_type = 'job' AND resource_id = ${untouched.jobId}
+          AND action = ${RECOVERY_RESUMED_ACTION}`;
+      assert.equal(Number(count), 0, "非候选项不得写许可审计");
+    }
+  });
+});
