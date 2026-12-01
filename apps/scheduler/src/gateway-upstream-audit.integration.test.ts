@@ -82,18 +82,29 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
         headers: { authorization: `Bearer ${token.plaintext}`, "x-deepsonar-request-id": callerId },
         payload: { model: "main-model", messages: [], max_tokens: 1 } });
     };
-    const lastAudit = async () => {
-      const [row] = await sql`SELECT action,project_id,resource_type,resource_id,after_json FROM audit_logs
-        WHERE action='gateway.upstream_error' ORDER BY id DESC LIMIT 1`;
-      return row!;
+    // 审计写入是尽力而为、不参与响应等待：必须按本次 Job 查，并给它一个有界窗口，
+    // 不能用全局最新行（可能读到上一场景，也可能还没提交）。
+    const auditFor = async (jobId: string) => {
+      for (let i = 0; i < 100; i += 1) {
+        const [row] = await sql`SELECT action,project_id,resource_type,resource_id,after_json FROM audit_logs
+          WHERE action='gateway.upstream_error' AND resource_id=${jobId} ORDER BY id DESC LIMIT 1`;
+        if (row) return row;
+        await new Promise(r => setTimeout(r, 50));
+      }
+      throw new Error(`审计行未在 5s 内出现：${jobId}`);
     };
 
+    // 捕获网关日志，验证上游正文不会经 console 泄漏。
+    const logs: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+    try {
     // ① 明文 400：稳定码 + observed + 调用方 ID + Job/Attempt 归属，正文不外泄。
     const plainJob = await createJob();
     const callerId = randomUUID();
     const plainResponse = await send(plainJob.id, callerId);
     assert.equal(plainResponse.statusCode, 400);
-    const plain = await lastAudit();
+    const plain = await auditFor(plainJob.id);
     assert.equal(plain.project_id, projectId);
     assert.equal(plain.resource_type, "job");
     assert.equal(plain.resource_id, plainJob.id);
@@ -110,7 +121,7 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     const gzipJob = await createJob();
     const gzipResponse = await send(gzipJob.id, randomUUID());
     assert.equal(gzipResponse.statusCode, 502);
-    const gzipAfter = (await lastAudit()).after_json as Record<string, unknown>;
+    const gzipAfter = (await auditFor(gzipJob.id)).after_json as Record<string, unknown>;
     assert.equal(gzipAfter.code, "gateway_upstream_unavailable");
     assert.equal(gzipAfter.body_state, "not_counted");
     assert.equal(gzipAfter.body_bytes, 0);
@@ -120,9 +131,29 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     mode = "truncate";
     const cutJob = await createJob();
     await send(cutJob.id, randomUUID()).catch(() => undefined);
-    const cutAfter = (await lastAudit()).after_json as Record<string, unknown>;
+    const cutAfter = (await auditFor(cutJob.id)).after_json as Record<string, unknown>;
     assert.equal(cutAfter.body_state, "incomplete", "中断必须与完整观测区分");
     assert.equal(JSON.stringify(cutAfter).includes(marker), false);
+    } finally { console.error = originalError; }
+    assert.equal(logs.join("\n").includes(marker), false, "上游正文不得进入网关日志");
+    assert.ok(logs.some(line => line.includes("gateway_upstream_rejected")), "日志确实打印了稳定码");
+
+    // ③ 审计写失败不得改变原 HTTP 结果（响应路径不依赖审计成功）。
+    await sql`CREATE OR REPLACE FUNCTION fixture_fail_upstream_audit() RETURNS trigger AS $$
+      BEGIN IF NEW.action = 'gateway.upstream_error' THEN RAISE EXCEPTION 'fixture: audit blocked'; END IF; RETURN NEW; END;
+      $$ LANGUAGE plpgsql`;
+    await sql`CREATE TRIGGER fixture_fail_upstream_audit BEFORE INSERT ON audit_logs
+      FOR EACH ROW EXECUTE FUNCTION fixture_fail_upstream_audit()`;
+    try {
+      mode = "plain";
+      const blockedJob = await createJob();
+      const blocked = await send(blockedJob.id, randomUUID());
+      assert.equal(blocked.statusCode, 400, "审计写失败不得改变上游响应状态");
+      assert.equal(blocked.body.includes(marker), true, "响应体仍由上游决定并原样透传，审计失败不改变它");
+    } finally {
+      await sql`DROP TRIGGER fixture_fail_upstream_audit ON audit_logs`;
+      await sql`DROP FUNCTION fixture_fail_upstream_audit()`;
+    }
   } finally {
     await close();
     await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
