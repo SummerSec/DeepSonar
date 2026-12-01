@@ -212,7 +212,15 @@ test("allowance errors require the exact completion status and type and never ex
         message: "COMPLETION_ALREADY_ACCEPTED PI_MAIN_BUDGET_COMPLETION_ALREADY_ACCEPTED synthetic-secret",
       } } });
       const events = await f.request();
-      assert.equal(events[0].error.errorMessage, "PI_MAIN_BUDGET_ALLOWANCE_DENIED", `${status} ${type}`);
+      // 状态先于正文：408/429/5xx 属瞬态，但已声明的明确拒绝（如 JOB_REQUEST_EXHAUSTED）
+      // 即使伴随 429/502 也保持终态。
+      const transient = [408, 429, 500, 502, 503, 504].includes(status);
+      const permanentType = type === "JOB_REQUEST_EXHAUSTED" || type === "JOB_TOKEN_USAGE_EXHAUSTED"
+        || type === "credential_inactive" || type === "invalid_provider_headers";
+      const expected = transient && !permanentType
+        ? "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE" : "PI_MAIN_BUDGET_ALLOWANCE_DENIED";
+      assert.match(String(events[0].error.errorMessage),
+        new RegExp(`^${expected}(; diagnostic=|$)`), `${status} ${type}`);
       assert.doesNotMatch(JSON.stringify(events), /synthetic-secret/u);
       assert.equal(f.delegates.length, 0);
     }
