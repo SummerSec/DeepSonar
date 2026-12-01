@@ -169,71 +169,36 @@ if (!testDatabaseUrl) {
         assert.deepEqual(job.agent_snapshot_json.environment, { software: "openharmony", version: "16.0" },
           "创建期必须把目标环境冻结进 Job 快照，普通任务才能拿到可信版本");
       });
-      await t.test("#1320 未声明目标环境时沿用源 Finding 画布的可信环境", async () => {
-        // 创建期一次判定：源画布给出唯一合法环境才继承；显式声明优先；来源矛盾不继承。
-        await sql`UPDATE projects SET config_json = ${sql.json({ enabled_credential_ids: [] })} WHERE id = ${projectId}`;
-        const seedSource = async (version: string) => {
-          const canvasId = randomUUID();
-          const jobId = randomUUID();
-          const findingId = randomUUID();
-          await sql`INSERT INTO canvases (id, project_id, title, target_json)
-            VALUES (${canvasId}, ${projectId}, ${`源画布 ${version}`}, ${sql.json({ target_environment: { software: "openharmony", version } })})`;
-          await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
-            VALUES (${jobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded', '{}'::jsonb, '{}'::jsonb)`;
-          await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity)
-            VALUES (${findingId}, ${projectId}, ${jobId}, ${`fp-inherit-1320-${version}`}, ${`继承用例 ${version}`}, 'high')`;
-          return findingId;
-        };
-        const createWith = async (payload: Record<string, unknown>) => {
-          const response = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
-            payload: { title: "继承目标环境任务", content: "验证未声明时是否沿用源画布的可信目标环境。", ...payload } });
+      await t.test("#1320 未声明目标环境时沿用项目默认环境", async () => {
+        // 项目默认环境是唯一继承来源；显式声明优先；项目未配置则保持"未声明"。
+        await sql`UPDATE projects SET config_json = ${sql.json({
+          enabled_credential_ids: [],
+          target_environment: { software: "openharmony", version: "2.0" },
+        })} WHERE id = ${projectId}`;
+        const createWith = async (targetProjectId: string, payload: Record<string, unknown>) => {
+          const response = await app.inject({ method: "POST", url: `/projects/${targetProjectId}/tasks`, headers,
+            payload: { title: "继承目标环境任务", content: "验证未声明时是否沿用项目默认的目标环境。", ...payload } });
           assert.equal(response.statusCode, 201, response.payload);
           const created = response.json();
           const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${created.job.id}`;
           return job.agent_snapshot_json.environment;
         };
 
-        const onlyTwo = await seedSource("2.0");
-        assert.deepEqual(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo] }),
-          { software: "openharmony", version: "2.0" }, "未声明时应沿用源画布的可信环境");
-        assert.deepEqual(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo],
-          environment: { software: "openharmony", version: "1.0" } }),
-          { software: "openharmony", version: "1.0" }, "显式声明必须优先于继承");
-        const onlyOne = await seedSource("1.0");
-        assert.equal(await createWith({ kind: "compose", seed_finding_ids: [onlyTwo, onlyOne] }), undefined,
-          "源画布环境互相矛盾时不得继承，判定侧仍应是未证实");
-        // 负例：跨项目来源必须在读取环境之前就被拒绝，不得因为同一次请求里给了它而继承。
-        const otherProjectId = randomUUID();
-        await sql`INSERT INTO projects (id, name) VALUES (${otherProjectId}, ${`other-${otherProjectId.slice(0, 8)}`})`;
-        const foreignCanvas = randomUUID();
-        const foreignJob = randomUUID();
-        const foreignFinding = randomUUID();
-        await sql`INSERT INTO canvases (id, project_id, title, target_json)
-          VALUES (${foreignCanvas}, ${otherProjectId}, '外部画布', ${sql.json({ target_environment: { software: "android", version: "9" } })})`;
-        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
-          VALUES (${foreignJob}, ${otherProjectId}, ${foreignCanvas}, 'audit', 'succeeded', '{}'::jsonb, '{}'::jsonb)`;
-        await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity)
-          VALUES (${foreignFinding}, ${otherProjectId}, ${foreignJob}, 'fp-inherit-foreign', '外部来源', 'high')`;
-        // 跨项目来源在创建入口就被拒绝（不是"读不到环境"，而是根本不允许用它建任务），
-        // 因此这里断言被拒绝且没有落库，而不是断言 201 + 无继承。
-        const [beforeCount] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
-        const crossProject = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
-          payload: { title: "跨项目来源", content: "跨项目 Finding 不得用于创建任务。", kind: "compose",
-            seed_finding_ids: [onlyTwo, foreignFinding] } });
-        assert.notEqual(crossProject.statusCode, 201, crossProject.payload);
-        assert.match(String(crossProject.json()?.message ?? crossProject.payload), /asset_finding_not_in_project/u,
-          "跨项目来源必须被明确拒绝");
-        const [afterCount] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
-        assert.equal(Number(afterCount.n), Number(beforeCount.n), "被拒绝的跨项目来源不得留下任务");
+        assert.deepEqual(await createWith(projectId, {}),
+          { software: "openharmony", version: "2.0" }, "未声明时应沿用项目默认环境");
+        assert.deepEqual(await createWith(projectId, { environment: { software: "openharmony", version: "1.0" } }),
+          { software: "openharmony", version: "1.0" }, "显式声明必须优先于项目默认");
+        // 形状不合法的默认值等同未配置，不得把脏值冻结进快照。
+        await sql`UPDATE projects SET config_json = ${sql.json({
+          enabled_credential_ids: [], target_environment: { software: 16 },
+        })} WHERE id = ${projectId}`;
+        assert.equal(await createWith(projectId, {}), undefined, "非法默认值必须按未声明处理");
 
-        // 缺失来源同样在创建入口被拒绝（不存在的 Finding 不属于本项目），所以也按"拒绝"断言；
-        // 继承侧的完整性校验保留作防御：即便将来入口放宽，也不会把缺项当成"全部一致"。
-        const missing = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
-          payload: { title: "缺失来源", content: "不存在的 Finding 不得用于创建任务。", kind: "compose",
-            seed_finding_ids: [onlyTwo, randomUUID()] } });
-        assert.notEqual(missing.statusCode, 201, missing.payload);
-        assert.match(String(missing.json()?.message ?? missing.payload), /asset_finding_not_in_project/u,
-          "缺失来源必须被明确拒绝");
+        const bareProjectId = randomUUID();
+        await sql`INSERT INTO projects (id, name, config_json)
+          VALUES (${bareProjectId}, ${`bare-${bareProjectId.slice(0, 8)}`}, ${sql.json({ enabled_credential_ids: [] })})`;
+        assert.equal(await createWith(bareProjectId, {}), undefined,
+          "项目未配置默认环境时保持未声明，判定侧仍是未证实");
       });
       await t.test("successful engineering creation freezes canonical contracts and preserves original prose", async () => {
         // Fake mode supports an explicitly empty provider allowlist. No model request,

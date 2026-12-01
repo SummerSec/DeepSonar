@@ -84,7 +84,7 @@ import { recordTargetAuthorizationGrant, targetAuthorizationRequired } from "../
 import { applyPlanObjectivePatch, PlanObjectivePatch, readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { classifyRetryRetention, retryRetentionGuidance } from "./retry-retention.js";
 import { SharedAssetScopeError } from "../shared-assets/application.js";
-import { sameEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
+import { normalizeEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
 
 const CreateProjectBody = z.object({
   name: z.string().min(1),
@@ -309,22 +309,16 @@ async function withProjectJobQuota<T extends Record<string, unknown>>(
 }
 
 
-async function sourceTargetEnvironment(
+async function projectTargetEnvironment(
   db: typeof sql,
   projectId: string,
-  findingIds: readonly string[],
 ): Promise<MergedEnvironment | null> {
-  if (findingIds.length === 0) return null;
-  // 只读本项目内、且确实存在的来源：越权或缺失的来源不得提前读取，也不能因为 JOIN
-  // 静默丢掉某一条就把剩下的当成"全部一致"。
-  const rows = await db<{ id: string; env: unknown }[]>`
-    SELECT f.id, c.target_json #> '{target_environment}' AS env
-    FROM findings f
-    JOIN jobs j ON j.id = f.job_id
-    JOIN canvases c ON c.id = j.canvas_id
-    WHERE f.id = ANY(${[...findingIds]}::uuid[]) AND f.project_id = ${projectId}`;
-  if (new Set(rows.map((row) => String(row.id))).size !== new Set(findingIds).size) return null;
-  return sameEnvironment(rows.map((row) => row.env));
+  // #1320：默认环境是项目级配置（projects.config_json.target_environment），单一来源，
+  // 只做形状校验；未配置或形状不合法时视为"未声明"，让知识侧按「未证实」处理。
+  const [row] = await db<{ env: unknown }[]>`
+    SELECT config_json #> '{target_environment}' AS env
+    FROM projects WHERE id = ${projectId}`;
+  return row ? normalizeEnvironment(row.env) : null;
 }
 
 export function registerProjectTaskRoutes(app: FastifyInstance): void {
@@ -462,10 +456,10 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
 
     let createdJob: Awaited<ReturnType<typeof createJob>>;
     try {
-      // #1320：调用方未声明目标环境时，沿用源 Finding 画布上的可信环境（不一致则不继承）。
+      // #1320：调用方未声明目标环境时，沿用项目默认环境（项目未配置则不继承，按未声明处理）。
       const inheritedEnvironment: MergedEnvironment | null =
-        body.environment === undefined && (body.seed_finding_ids?.length ?? 0) > 0
-          ? await sourceTargetEnvironment(sql, id, body.seed_finding_ids ?? []).catch(() => null)
+        body.environment === undefined
+          ? await projectTargetEnvironment(sql, id).catch(() => null)
           : null;
       const creationTarget = {
         title: body.title,
