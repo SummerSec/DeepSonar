@@ -1,5 +1,6 @@
 import { TaskContractEditor, TaskContractFeedbackView } from "./TaskContractEditor";
 import { EMPTY_TASK_DEVICE, parseTaskDevice, TaskDeviceEditor } from "./TaskDeviceEditor";
+import { TaskEnvironmentFields } from "../pages/TaskEnvironmentFields.js";
 import { SnapshotConfigurationNotice } from "./SnapshotConfigurationNotice";
 import { parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } from "../task-contract-editor";
 import { ApiRequestError } from "../login-error";
@@ -94,6 +95,9 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
   const [createdProjectId, setCreatedProjectId] = useState<string | null>(null);
   const [contractDraft, setContractDraft] = useState("");
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
+  // #1320：首页入口也支持声明目标环境；留空表示不声明（检索按「未证实」处理）。
+  const [targetSoftware, setTargetSoftware] = useState("");
+  const [targetVersion, setTargetVersion] = useState("");
   const parsedDevice = parseTaskDevice(deviceDraft);
   const [contractFeedback, setContractFeedback] = useState<TaskContractFeedback>({});
   const [failedProjectId, setFailedProjectId] = useState<string | null>(null);
@@ -192,6 +196,14 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
           networkOverride,
           task_contract: parsedContract.contract,
           device: parsedDevice.device,
+          ...(targetSoftware.trim() || targetVersion.trim()
+            ? {
+                environment: {
+                  ...(targetSoftware.trim() ? { software: targetSoftware.trim() } : {}),
+                  ...(targetVersion.trim() ? { version: targetVersion.trim() } : {}),
+                },
+              }
+            : {}),
         },
         {
           createProject: async (input) => {
@@ -333,6 +345,12 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                 </fieldset>
                 <p>默认继承项目设置。覆盖只写入本次任务快照，不能指定镜像、凭据或 Agent 角色。</p>
                 <TaskDeviceEditor value={deviceDraft} onChange={setDeviceDraft} />
+                <TaskEnvironmentFields
+                  software={targetSoftware}
+                  version={targetVersion}
+                  onSoftware={setTargetSoftware}
+                  onVersion={setTargetVersion}
+                />
                 {isCreatingProject && <p>设备任务需要先选择已有项目，并在该项目设置中启用设备接入。</p>}
               </div>
             </details>
