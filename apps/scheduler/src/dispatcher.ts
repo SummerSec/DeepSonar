@@ -1072,7 +1072,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (useReal && frozenAssets.length > 0) {
       // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算，#1315）。
       // 复制标记绑定本次 Attempt：finished 只清自己的标记，迟到回调不会抹掉新执行的标记（#1315 r15）。
-      const noteCopyMarker = async (phase: 'started' | 'finished'): Promise<void> => {
+      const noteCopyMarker = async (phase: 'started' | 'finished' | 'failed'): Promise<void> => {
         await noteCopyMarkerForJob(sql, { jobId, attemptId: attemptId ?? null, phase });
       };
       // 评审：等待（拿锁）与失败都不能被记成「拷贝有进展」。进度只由 prepare 的
@@ -1108,8 +1108,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
             phase === "copy_started" ? 'started' : 'finished').catch(() => {}); },
         });
       } finally {
-        // 失败或中断也要释放「进行中」：只清本次 Attempt 的标记，成功路径重复清除是幂等的。
-        await noteCopyMarker('finished').catch(() => {});
+        // 失败或中断只清理「进行中」标记，**不写进度**（失败不是进展）；成功路径已一次性结算，这里幂等。
+        await noteCopyMarker('failed').catch(() => {});
       }
     }
     await sharedAssetsPreparation?.assertCurrent();
