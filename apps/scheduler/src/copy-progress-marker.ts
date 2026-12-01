@@ -27,8 +27,12 @@ export async function noteCopyMarker(db: typeof sql, input: {
                                                  'provision_copy_attempt_id', ${owner}::text)
           WHEN 'finished' THEN jsonb_build_object('provision_progress_at', ${at}::text,
                                                   'provision_copy_active_at', NULL::text,
-                                                  'provision_copy_settled_at', ${at}::text)
-          ELSE jsonb_build_object('provision_copy_active_at', NULL::text)
+                                                  'provision_copy_settled_at', ${at}::text,
+                                                  'provision_copy_settled_attempt', ${owner}::text)
+          -- 失败也是这次执行的终点：清 active 并留下 settled（不写进度），
+          -- 这样同一 Attempt 的迟到 started 无法把它重新打开（评审 r17）。
+          ELSE jsonb_build_object('provision_copy_active_at', NULL::text,
+                                  'provision_copy_settled_attempt', ${owner}::text)
         END)
       WHERE j.id = ${input.jobId} AND j.status IN ('claimed','provisioning')
         AND ${owner}::text <> ''
@@ -36,6 +40,8 @@ export async function noteCopyMarker(db: typeof sql, input: {
         AND EXISTS (
           SELECT 1 FROM job_attempts a
           WHERE a.job_id = j.id AND a.id = ${owner}::uuid AND a.status = 'active')
-        -- started 与 finished 都要求尚未结算：结算后不能再被重新打开，也不能再改进度时间。
-        AND (${phase}::text = 'failed' OR j.payload_json #>> '{provision_copy_settled_at}' IS NULL)`;
+        -- 结算按 Attempt 计：只有「本次执行尚未结算」时才允许 started/finished，
+        -- 旧 Attempt 或已结算的本次执行都不受影响（新的 Attempt 可以重新开始）。
+        AND (${phase}::text = 'failed'
+          OR COALESCE(j.payload_json #>> '{provision_copy_settled_attempt}', '') <> ${owner}::text)`;
 }

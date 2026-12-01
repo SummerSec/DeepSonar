@@ -52,5 +52,22 @@ test("#1315 拷贝标记只属于当前 active Attempt，成功一次性结算�
     const after = await marker();
     assert.equal(after.progress, "2026-12-01T00:05:00.000Z", "结算必须幂等，重复回调不得改进度时间");
     assert.equal(after.active, null);
+
+    // 确定性倒序（评审 r17）：已结算的同一 Attempt，迟到 started 不得重新打开。
+    await run("started", current, "2026-12-01T00:10:00.000Z");
+    assert.equal((await marker()).active, null, "已结算的执行不得被迟到的 started 重新打开");
+
+    // 失败也是本次执行的终点：迟到的 started 同样不得重开。
+    await run("failed", current);
+    await run("started", current, "2026-12-01T00:11:00.000Z");
+    assert.equal((await marker()).active, null, "失败后迟到的 started 不得重开标记");
+
+    // 新 Attempt 不被旧标记挡住：结算按 Attempt 计。
+    await db`UPDATE job_attempts SET status='failed', phase='terminal' WHERE id=${current}`;
+    const next = randomUUID();
+    await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
+      VALUES(${next},${jobId},3,'active','preparing',${db.json({ version: 1, job_id: jobId, attempt_id: next } as never)})`;
+    await run("started", next, "2026-12-01T00:20:00.000Z");
+    assert.equal((await marker()).active, "2026-12-01T00:20:00.000Z", "新 Attempt 必须能重新开始拷贝标记");
   });
 });

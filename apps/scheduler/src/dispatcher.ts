@@ -1072,6 +1072,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (useReal && frozenAssets.length > 0) {
       // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算，#1315）。
       // 复制标记绑定本次 Attempt：finished 只清自己的标记，迟到回调不会抹掉新执行的标记（#1315 r15）。
+      const pendingCopyMarkers: Array<Promise<void>> = [];
       const noteCopyMarker = async (phase: 'started' | 'finished' | 'failed'): Promise<void> => {
         await noteCopyMarkerForJob(sql, { jobId, attemptId: attemptId ?? null, phase });
       };
@@ -1104,11 +1105,13 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
           }),
           // 发起只记「进行中」，完成才记真实进度并清除进行中标记；
           // 复制失败/中断由外层 finally 清除，避免复制结束后仍持有 2× 宽限。
-          onProgress: (phase) => { void noteCopyMarker(
-            phase === "copy_started" ? 'started' : 'finished').catch(() => {}); },
+          // 标记写入排队后再统一等待：避免 started/finished 与 finally 的 failed 乱序（#1315 r17）。
+          onProgress: (phase) => { pendingCopyMarkers.push(noteCopyMarker(
+            phase === "copy_started" ? 'started' : 'finished').catch(() => {})); },
         });
       } finally {
-        // 失败或中断只清理「进行中」标记，**不写进度**（失败不是进展）；成功路径已一次性结算，这里幂等。
+        // 先等 onProgress 的标记落地，再写失败终点：顺序确定，失败路径只清理不写进度。
+        await Promise.allSettled(pendingCopyMarkers);
         await noteCopyMarker('failed').catch(() => {});
       }
     }
