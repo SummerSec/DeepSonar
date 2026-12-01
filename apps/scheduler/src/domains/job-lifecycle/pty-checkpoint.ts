@@ -122,17 +122,44 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
       AND NOT EXISTS(SELECT 1 FROM device_leases d WHERE d.job_id=j.id AND d.state IN ('pending','active'))
       AND EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.attempt_id=a.id
         AND e.effect_id='agent_run:1' AND e.effect_kind='agent_run' AND e.status=${terminal?"settled":"effect_pending"})
+      -- A settled label alone cannot prove the sandbox ever belonged to this
+      -- run. Match the Dispatcher provision writer, not an arbitrary receipt.
+      AND EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.attempt_id=a.id
+        AND e.effect_kind='provision' AND e.effect_id='provision:1' AND e.status='settled'
+        AND e.replay_policy='never' AND e.error IS NULL
+        AND e.resource_identity_json->>'job_id'=j.id::text
+        AND e.resource_identity_json->>'attempt_id'=a.id::text
+        AND e.intent_json->>'network'='restricted'
+        AND e.settlement_json->>'sandbox_id'=a.sandbox_id
+        AND e.settlement_json->>'result' IS NULL
+        AND e.settlement_json->>'reconciled_by' IS NULL)
       AND NOT EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id
         AND NOT(e.attempt_id=a.id AND e.effect_kind='agent_run' AND e.effect_id='agent_run:1')
-        AND (e.status<>'settled' OR e.attempt_id<>a.id OR e.effect_kind NOT IN ('provision','gateway_model_request')))
+        AND (e.status<>'settled' OR e.attempt_id<>a.id OR e.effect_kind NOT IN ('provision','gateway_model_request')
+          OR e.replay_policy<>'never'
+          OR (e.effect_kind='provision' AND e.effect_id<>'provision:1')
+          OR e.settlement_json->>'result'='unknown_effect'
+          OR e.settlement_json->>'outcome'='unknown_effect'))
       AND NOT EXISTS(SELECT 1 FROM job_usage_ledger l WHERE l.job_id=j.id
         AND (l.settlement_status<>'settled' OR l.attempt_id<>a.id OR l.project_id<>j.project_id
+          OR l.total_tokens::numeric < l.input_tokens::numeric+l.output_tokens::numeric
+          OR l.total_tokens::numeric+l.adjustment_tokens::numeric NOT BETWEEN 0 AND 9007199254740991
+          OR GREATEST(l.input_tokens,l.output_tokens,l.total_tokens,l.cache_read_input_tokens,l.cache_creation_input_tokens)>9007199254740991
           OR NOT EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.attempt_id=l.attempt_id
             AND e.effect_id=l.effect_id AND e.effect_kind='gateway_model_request' AND e.status='settled')))
       AND NOT EXISTS(SELECT 1 FROM job_attempt_effects e LEFT JOIN job_usage_ledger l
         ON l.job_id=e.job_id AND l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
         WHERE e.job_id=j.id AND e.effect_kind='gateway_model_request'
-        AND (e.status<>'settled' OR l.settlement_status IS DISTINCT FROM 'settled'))`;
+        AND (e.status<>'settled' OR l.settlement_status IS DISTINCT FROM 'settled'
+          OR e.settlement_json->>'total_tokens' IS DISTINCT FROM l.total_tokens::text
+          OR e.settlement_json->>'source' IS DISTINCT FROM l.source
+          OR NOT COALESCE(
+            (e.settlement_json->>'response_status'='settled' AND l.source IN ('gateway_response','gateway_stream')
+              AND e.settlement_json->>'result' IS NULL AND e.settlement_json->>'outcome' IS NULL)
+            OR (e.settlement_json->>'response_status'='not_started' AND l.source='gateway_error'
+              AND e.settlement_json->>'result'='never_started' AND e.settlement_json->'external_effect'='false'::jsonb
+              AND e.settlement_json->>'outcome' IS NULL AND l.input_tokens=0 AND l.output_tokens=0 AND l.total_tokens=0
+              AND l.cache_read_input_tokens=0 AND l.cache_creation_input_tokens=0 AND l.adjustment_tokens=0),false)))`;
   if(!row) return null;
   const consent=await readPtyContinuationConsent(db,input.jobId);
   if(!consent) return null;

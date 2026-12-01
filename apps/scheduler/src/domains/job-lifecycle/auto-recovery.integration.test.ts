@@ -299,7 +299,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
   process.env.AGENT_MODE="fake";
   const { withKnowledgeDatabase,seedKnowledgeJob }=await import("../project-knowledge/test-support.js");
   const { persistPreparedJob }=await import("../../job-creation.js");
-  const { createAttempt,beginEffect,updateAttemptSession,updateAttemptResource,settleAttemptTerminal }=await import("../job-attempt/application.js");
+  const { createAttempt,beginEffect,settleEffect,updateAttemptSession,updateAttemptResource,settleAttemptTerminal }=await import("../job-attempt/application.js");
   const { createSqlJobLifecycleApplication }=await import("./application.js");
   const { recordRuntimeProcessEvidence }=await import("../../runtime-process-evidence.js");
   const { sealPtyCheckpoint,readPtyCheckpoint,readPtyCheckpointMaterial,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
@@ -328,6 +328,11 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const jobId=String(created.id),sandboxId="checkpoint-sandbox-"+randomUUID(),sessionId=randomUUID();
       const attempt=await createAttempt(tx,jobId);
       const attemptId=String(attempt.id);
+      // Match the actual Dispatcher provision ledger writer before starting
+      // agent_run. A sandbox label without this receipt is not sufficient.
+      await beginEffect(tx,attemptId,{kind:"provision",effectId:"provision:1",
+        resourceIdentity:{job_id:jobId,attempt_id:attemptId,shared_assets_generation:null},intent:{network:"restricted"}});
+      await settleEffect(tx,attemptId,"provision:1",{status:"settled",outcome:{sandbox_id:sandboxId}});
       await updateAttemptResource(tx,attemptId,{sandboxId});
       await updateAttemptSession(tx,attemptId,{sessionId});
       await db`UPDATE jobs SET status='running',sandbox_id=${sandboxId},execution_deadline_at=now()+interval '20 minutes' WHERE id=${jobId}`;
@@ -357,6 +362,32 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         readSession:async()=>{reads++;return {cli:"pi" as const,sessionId,artifacts:[{name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:native}]};}};
       assert.equal(await sealPtyCheckpoint(tx,{...input,attemptId:randomUUID()}),false);
       assert.equal(await sealPtyCheckpoint(tx,{...input,secrets:["local notes"]}),false);
+      // Negative DB fixtures represent inconsistent ledger rows. None may
+      // become a sealed checkpoint or a grant, despite their settled label.
+      const [originalProvision]=await db`SELECT * FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id='provision:1'`;
+      for(const settlement of [{}, {sandbox_id:"foreign-sandbox"}, {sandbox_id:sandboxId,result:"unknown_effect"},
+        {sandbox_id:sandboxId,reconciled_by:"operator-settlement"}]) {
+        await db`UPDATE job_attempt_effects SET settlement_json=${db.json(settlement)} WHERE id=${originalProvision.id}`;
+        assert.equal(await sealPtyCheckpoint(tx,input),false,"provision receipt must prove this sandbox");
+      }
+      await db`UPDATE job_attempt_effects SET settlement_json=${db.json(originalProvision.settlement_json)} WHERE id=${originalProvision.id}`;
+      await db`UPDATE job_attempt_effects SET resource_identity_json=${db.json({job_id:jobId,attempt_id:randomUUID()})} WHERE id=${originalProvision.id}`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"provision owner mismatch");
+      await db`UPDATE job_attempt_effects SET resource_identity_json=${db.json(originalProvision.resource_identity_json)} WHERE id=${originalProvision.id}`;
+      const requestEffect="gateway_model_request:checkpoint-fixture:1";
+      await db`INSERT INTO job_attempt_effects(job_id,attempt_id,effect_id,effect_kind,status,settlement_json)
+        VALUES(${jobId},${attemptId},${requestEffect},'gateway_model_request','settled',
+          ${db.json({response_status:"settled",total_tokens:5,source:"gateway_response"})})`;
+      await db`INSERT INTO job_usage_ledger(job_id,project_id,attempt_id,effect_id,request_no,provider,input_tokens,output_tokens,total_tokens)
+        VALUES(${jobId},${seed.projectId},${attemptId},${requestEffect},1,'fixture',4,3,5)`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"settled but impossible cumulative usage");
+      await db`UPDATE job_usage_ledger SET total_tokens=7 WHERE job_id=${jobId} AND effect_id=${requestEffect}`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"settled effect and usage totals disagree");
+      await db`UPDATE job_attempt_effects SET settlement_json=${db.json({response_status:"settled",total_tokens:7,source:"gateway_response",result:"unknown_effect"})}
+        WHERE attempt_id=${attemptId} AND effect_id=${requestEffect}`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"contradictory unknown effect marker");
+      await db`DELETE FROM job_usage_ledger WHERE job_id=${jobId} AND effect_id=${requestEffect}`;
+      await db`DELETE FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id=${requestEffect}`;
       // The host activity projection is positive evidence even if the native
       // session file omits the call and its final phase says completed.
       await db`UPDATE jobs SET payload_json=payload_json||${db.json({runtime_activity:{phase:"completed",inflight_tool:null}})} WHERE id=${jobId}`;
