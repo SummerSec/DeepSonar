@@ -1447,11 +1447,12 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
         const line = (await renderMetrics()).split("\n").find((row: string) => row.startsWith(prefix));
         return line ? Number(line.slice(prefix.length)) : 0;
       };
-      // 先把给到的 1 次请求额度真实用掉，再咨询 → 预期 429 + JOB_REQUEST_EXHAUSTED。
+      // 额度耗尽用确定性夹具：把该 Job 的 token 请求上限设为 1、已用设为 1。
+      // 不用「先发一次真实请求」制造耗尽——那条依赖上游是否结算成功，CI 上不稳定（实测两次都没耗尽）。
       const spentJob = await createJob("running");
       const spentToken = await issue(spentJob.jobId, "main", { maxRequests: 1 });
-      const spent = await request(spentToken.plaintext, { workload: "main", path: "v1/chat/completions", maxTokens: 16 });
-      assert.ok(spent.statusCode >= 200 && spent.statusCode < 300, spent.body);
+      await sql`UPDATE job_tokens SET request_total_limit = 1, used_requests = 1
+        WHERE job_id = ${spentJob.jobId} AND workload = 'main'`;
       const before = await refusalCount('{group="job",result="denied"}');
       const denied = await app.inject({ method: "GET", url: "/gateway/_allowance",
         headers: { authorization: `Bearer ${spentToken.plaintext}` } });
