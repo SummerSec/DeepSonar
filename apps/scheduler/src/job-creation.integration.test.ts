@@ -137,14 +137,19 @@ test("#1181 explicit operator consent is bound to creation, not payload or type"
     assert.equal(ptyConsentActorId({...actor,type:"internal"},seed.projectId),null);
     assert.equal(ptyConsentActorId({...actor,role:"operator"},seed.projectId),null);
     assert.equal(ptyConsentActorId({...actor,projectId:randomUUID()},seed.projectId),null);
+    const { freezeAgentCliRuntime, requireAgentCliRuntimeAdapter } = await import("@deepsonar/runtime-sandbox");
+    const pi = freezeAgentCliRuntime(requireAgentCliRuntimeAdapter("pi"));
+    const dsh = freezeAgentCliRuntime(requireAgentCliRuntimeAdapter("dsh"));
     const snapshot = {runtime_image:{image_key:"deepsonar-base"},shared_assets:[],
-      platform_tools:["mark_job_done"],network_policy:{allow_egress:false}} as unknown as AgentRuntimeSnapshot;
+      platform_tools:["mark_job_done"],network_policy:{allow_egress:false},
+      agent_cli:"pi",agent_runtime:pi} as unknown as AgentRuntimeSnapshot;
     const input = {projectId:seed.projectId,canvasId:seed.canvasId,type:"explore"};
     const payload = {network_policy:{allow_egress:false},marker:"original"};
-    const create = (actorUserId?:string, type="explore", extra:Record<string,unknown>={}) =>
+    const create = (actorUserId?:string, type="explore", extra:Record<string,unknown>={},
+      candidateSnapshot:AgentRuntimeSnapshot=snapshot) =>
       db.begin(raw=>persistPreparedJob(raw as unknown as typeof db,
         {...input,type,...(actorUserId===undefined?{}:{ptyContinuationConsentActorId:actorUserId})},
-        {snapshot,payload:{...payload,...extra},priority:0}));
+        {snapshot:candidateSnapshot,payload:{...payload,...extra},priority:0}));
     const normal = await create(undefined,"explore",{pty_continuation:"checkpoint_once",actor_user_id:actorId});
     assert.equal(await readPtyContinuationConsent(db,String(normal.created.id)),null);
     const baselineCount = (await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length;
@@ -154,6 +159,25 @@ test("#1181 explicit operator consent is bound to creation, not payload or type"
       [actorId,"explore",{runtime_activity:{}}]] as const) {
       await assert.rejects(create(id,type,extra),/PTY_CONTINUATION_CONSENT_DENIED/u);
       assert.equal((await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length,baselineCount);
+    }
+    // A type candidate and valid operator cannot grant consent for a missing,
+    // stale or unsupported persistent-session adapter. These are real creation
+    // transaction rollbacks, not just direct calls to a predicate.
+    for(const override of [
+      {agent_cli:undefined},
+      {agent_runtime:undefined},
+      {agent_cli:"dsh",agent_runtime:dsh},
+      {agent_cli:"unknown"},
+      {agent_runtime:{...pi,adapter_id:"claude-code"}},
+      {agent_runtime:{...pi,adapter_version:"0.0.0"}},
+      {agent_runtime:{...pi,capabilities:{...pi.capabilities,sessionCapture:false}}},
+      {agent_runtime:{...pi,capabilities:undefined}},
+    ]) {
+      await assert.rejects(create(actorId,"explore",{},{
+        ...snapshot,...override,
+      } as unknown as AgentRuntimeSnapshot),/PTY_CONTINUATION_CONSENT_DENIED/u);
+      assert.equal((await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length,baselineCount);
+      assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CONSENT_ACTION} AND project_id=${seed.projectId}`).length,0);
     }
     const {created} = await create(actorId);
     const jobId=String(created.id);
@@ -178,7 +202,7 @@ test("#1181 explicit operator consent is bound to creation, not payload or type"
     const { createJobRuntimeContext, persistJobRuntimeContext, persistJobDispatchEvidence } =
       await import("./domains/context/index.js");
     const { createToolCallActivityRecorder } = await import("./domains/job-lifecycle/tool-call-activity.js");
-    const context=createJobRuntimeContext({attemptId:String(attempt.id),adapterId:"pi",adapterVersion:"1.6.1",
+    const context=createJobRuntimeContext({attemptId:String(attempt.id),adapterId:"pi",adapterVersion:pi.adapter_version,
       runtimeIdentity:"sha256:"+"a".repeat(64),compactionPolicy:"automatic",initialInput:"original"});
     await db`UPDATE jobs SET status='running' WHERE id=${jobId}`;
     await persistJobRuntimeContext(db,jobId,context);

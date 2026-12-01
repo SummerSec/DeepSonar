@@ -320,8 +320,10 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const seed=await seedKnowledgeJob(db),actorId=randomUUID();
       await db`INSERT INTO users(id,username,password_hash,password_salt,role,status)
         VALUES(${actorId},'pty-checkpoint-fixture','fixture-hash','fixture-salt','admin','active')`;
+      const { freezeAgentCliRuntime, requireAgentCliRuntimeAdapter }=await import("@deepsonar/runtime-sandbox");
+      const pi=freezeAgentCliRuntime(requireAgentCliRuntimeAdapter("pi"));
       const snapshot={runtime_image:{image_key:"deepsonar-base"},shared_assets:[],platform_tools:["mark_job_done"],
-        network_policy:{allow_egress:false},agent_cli:"pi",agent_runtime:{adapter_version:"1.6.0"}} as unknown as import("../role-runtime-snapshot/index.js").AgentRuntimeSnapshot;
+        network_policy:{allow_egress:false},agent_cli:"pi",agent_runtime:pi} as unknown as import("../role-runtime-snapshot/index.js").AgentRuntimeSnapshot;
       const { created }=await db.begin(raw=>persistPreparedJob(raw as unknown as typeof db,
         {projectId:seed.projectId,canvasId:seed.canvasId,type:"explore",ptyContinuationConsentActorId:actorId},
         {snapshot,payload:{network_policy:{allow_egress:false}},priority:0}));
@@ -337,7 +339,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       await updateAttemptSession(tx,attemptId,{sessionId});
       await db`UPDATE jobs SET status='running',sandbox_id=${sandboxId},execution_deadline_at=now()+interval '20 minutes' WHERE id=${jobId}`;
       const { createJobRuntimeContext,persistJobRuntimeContext,persistJobDispatchEvidence }=await import("../context/index.js");
-      const context=createJobRuntimeContext({attemptId,adapterId:"pi",adapterVersion:"1.6.0",
+      const context=createJobRuntimeContext({attemptId,adapterId:"pi",adapterVersion:pi.adapter_version,
         runtimeIdentity:"sha256:"+"a".repeat(64),compactionPolicy:"automatic",initialInput:"offline fixture"});
       await persistJobRuntimeContext(tx,jobId,context);
       await persistJobDispatchEvidence(tx,jobId,{runtime_evidence:{context},dispatched_prompt:"offline fixture"});

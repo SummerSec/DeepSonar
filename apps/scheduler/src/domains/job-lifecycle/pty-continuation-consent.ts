@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { getAgentCliRuntimeAdapter } from "@deepsonar/runtime-sandbox";
 import type { Actor } from "../../auth.js";
 import type { sql } from "../../db.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
@@ -67,11 +68,27 @@ export function ptyConsentScopeEligible(type: string, payload: unknown): boolean
   return !hasRuntimeProjection(payload) && eligibleBusinessScope(type, payload);
 }
 
+/** The frozen adapter identity is a prerequisite for collecting consent and
+ * sealing/reading material, not a proof of safe execution. A registered
+ * session-capture-only adapter (DSH) cannot reopen a persistent session. */
+export function ptyCheckpointAdapter(snapshotValue: unknown) {
+  const snapshot = record(snapshotValue);
+  const cli = snapshot.agent_cli;
+  if (cli !== "pi" && cli !== "claude-code") return null;
+  const frozen = record(snapshot.agent_runtime);
+  const adapter = getAgentCliRuntimeAdapter(cli);
+  if (!adapter || !adapter.persistentSessionResume || !adapter.capabilities.sessionCapture
+    || frozen.adapter_id !== cli || frozen.adapter_version !== adapter.version
+    || record(frozen.capabilities).sessionCapture !== true) return null;
+  return { cli, version: adapter.version };
+}
+
 function eligibleJob(job: Job): boolean {
   const snapshot = record(job.agent_snapshot_json);
   const type = String(job.type);
   return !!job.canvas_id && !job.parent_job_id && !job.finding_id
     && eligibleBusinessScope(type, job.payload_json)
+    && ptyCheckpointAdapter(snapshot) !== null
     && record(snapshot.network_policy).allow_egress === false
     && readFrozenJobReplayPolicy(snapshot, type)?.type_ceiling === "once"
     && !snapshot.knowledge_assignment && !snapshot.task_goal_review;

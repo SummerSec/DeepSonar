@@ -11,7 +11,7 @@ import { recordDurableSystemAudit } from "../../audit.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { captureCheckpointFiles, CheckpointFiles, checkpointHash, HUMAN_CHECKPOINT_FILE_BYTES } from "../job-control/human-checkpoint-files.js";
-import { readPtyContinuationConsent } from "./pty-continuation-consent.js";
+import { ptyCheckpointAdapter, readPtyContinuationConsent } from "./pty-continuation-consent.js";
 
 export const PTY_CHECKPOINT_ACTION = "job.pty_checkpoint_sealed";
 const Uuid=z.string().uuid();
@@ -205,8 +205,9 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
         AND NOT EXISTS(SELECT 1 FROM job_capability_tokens t WHERE t.job_id=e.job_id AND t.revoked_at IS NULL)`;
     if(!clean) return null;
   }
-  const cli=row.agent_snapshot_json?.agent_cli,version=row.agent_snapshot_json?.agent_runtime?.adapter_version;
-  if(!["pi","claude-code"].includes(cli)||typeof version!=="string") return null;
+  const adapter=ptyCheckpointAdapter(row.agent_snapshot_json);
+  if(!adapter) return null;
+  const {cli,version}=adapter;
   // Bound the independent execution ledger before and after quiescence.
   const effects=await db`SELECT to_jsonb(e) AS row FROM job_attempt_effects e WHERE e.job_id=${input.jobId}
     AND NOT(e.attempt_id=${input.attemptId} AND e.effect_kind='agent_run' AND e.effect_id='agent_run:1') ORDER BY e.id LIMIT 4097`;

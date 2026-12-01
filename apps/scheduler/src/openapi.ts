@@ -1473,7 +1473,7 @@ const OPS: Op[] = [
         timeout_sec: { type: "integer" },
         stall_sec: { type: "integer", minimum: 0, description: "本 Job 产出停滞窗口；0 关闭。优先于角色/项目/平台。" },
         max_requests: { type: "integer", minimum: 0, description: "本 Job Token 请求上限；0 不限制。" },
-        pty_continuation: { type: "string", enum: ["checkpoint_once"], description: "Optional explicit authenticated admin-user consent for a new offline candidate Job, bound at creation. Payload must not contain reserved top-level runtime_evidence, dispatched_prompt or runtime_activity. Does not enable automatic execution before checkpoint and lifecycle admission ship; never replays prior effects. Missing field is deny." },
+        pty_continuation: { type: "string", enum: ["checkpoint_once"], description: "Optional explicit authenticated admin-user consent for a new offline candidate Job, bound at creation. Requires the frozen, registered Pi or Claude Code adapter with matching current identity/version and persistent session capture/resume support; DSH and missing, stale or incompatible adapter snapshots are denied. Payload must not contain reserved top-level runtime_evidence, dispatched_prompt or runtime_activity. Does not enable automatic execution before checkpoint and lifecycle admission ship; never replays prior effects. Missing field is deny." },
       },
     },
     responses: {
