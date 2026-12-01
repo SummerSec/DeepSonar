@@ -2,6 +2,7 @@ import { assertContinuationBudgetOwner, lockContinuationBudget } from "./continu
 import { getActiveAttempt } from "../job-attempt/index.js";
 import { SharedAssetLifecycleConflictError } from "../../shared-asset-lifecycle.js";
 import { sql } from "../../db.js";
+import { ptyRecoveryDeadline } from "../job-lifecycle/auto-recovery.js";
 import { assertHumanContinuationOwner } from "./human-checkpoint.js";
 import { frozenSnapshotStaleDetail } from "./rerun.js";
 import { assertRepairExecutionOwner, readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
@@ -42,4 +43,5 @@ export async function lockCurrentProvisioningAttempt(
     || attempt.cancel_requested !== false || attempt.phase !== phase) {
     throw new SharedAssetLifecycleConflictError("stale_attempt");
   }
+  await ptyRecoveryDeadline(db, jobId, attemptId);
 }

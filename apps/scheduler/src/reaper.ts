@@ -71,6 +71,7 @@ export async function reapOnce(recoveryCursor: string | null = null, platformSto
   const provisionStuck = await lifecycle.reapProvisionTimeout(liveRules.provisionTimeoutSec);
 
   const orphaned = await lifecycle.reapLeaseOrphans();
+  // #1181: whole-Job replay remains disabled until atomic Dispatcher admission is proven.
   const stalled = await lifecycle.reapStalledExecution(liveRules.stallSec);
   const waitingHumanTimedOut = await lifecycle.reapWaitingHumanTimeout(config.timeouts.waitingHumanSec);
   const platformStops = await stopPlatformBlockedHubs({ afterJobId: platformStopCursor });

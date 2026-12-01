@@ -69,7 +69,7 @@ export function shouldSkipTerminalAfterAcceptedHuman(type: string, acceptedHuman
 }
 
 export interface EventIngestionApplication {
-  ingestEvent(jobId: string, envelope: EventEnvelopeInput): Promise<EventIngestionResult>;
+  ingestEvent(jobId: string, envelope: EventEnvelopeInput, expectedAttemptId?: string): Promise<EventIngestionResult>;
   /** Append and apply a same-Job semantic terminal bundle atomically. */
   ingestEventBundle(jobId: string, envelopes: readonly EventEnvelopeInput[]): Promise<EventIngestionResult[]>;
 }
@@ -269,6 +269,7 @@ async function appendAndApplyBundle(
   hint: CanvasHint,
   sideEffects: EventSideEffects,
   options: EventIngestionOptions,
+  expectedAttemptId?: string,
 ): Promise<EventIngestionResult[]> {
   return db.begin(async (rawTx) => {
     const tx = rawTx as unknown as EventIngestionTransaction;
@@ -291,6 +292,11 @@ async function appendAndApplyBundle(
       WHERE job_id = ${jobId} AND status = 'active'
       ORDER BY attempt_no DESC
       LIMIT 1`;
+    // Host fallback events must not be attributed to whichever successor happens
+    // to be active. Ignore a stale owner before dedup, budget or semantic writes.
+    if (expectedAttemptId !== undefined && (attempt?.id !== expectedAttemptId || job.status !== "running")) {
+      return envelopes.map(() => ({ deduped: true }));
+    }
     const ingest: EventIngestContext = {
       jobStatusAtLock: String(job.status),
       attemptId: attempt ? String(attempt.id) : null,
@@ -411,6 +417,7 @@ export function createEventIngestionApplication(
   const ingestEventBundle = async (
     jobId: string,
     inputs: readonly EventEnvelopeInput[],
+    expectedAttemptId?: string,
   ): Promise<EventIngestionResult[]> => {
     if (inputs.length === 0) throw new Error("event bundle must not be empty");
     const envelopes = inputs.map((input) => {
@@ -441,7 +448,7 @@ export function createEventIngestionApplication(
     for (let attempt = 0; attempt < MAX_INGEST_LOCK_ATTEMPTS; attempt += 1) {
       const hint = await resolveCanvasHint(db, jobId, envelopes[0]!);
       try {
-        return await appendAndApplyBundle(db, jobId, envelopes, hint, sideEffects, options);
+        return await appendAndApplyBundle(db, jobId, envelopes, hint, sideEffects, options, expectedAttemptId);
       } catch (error) {
         if (isRetryableCanvasLockError(error) && attempt < MAX_INGEST_LOCK_ATTEMPTS - 1) continue;
         throw error;
@@ -450,8 +457,8 @@ export function createEventIngestionApplication(
     throw new Error(`event ${envelopes[0]!.event_id} could not stabilize its Canvas lock target`);
   };
   return {
-    async ingestEvent(jobId, input) {
-      const [result] = await ingestEventBundle(jobId, [input]);
+    async ingestEvent(jobId, input, expectedAttemptId) {
+      const [result] = await ingestEventBundle(jobId, [input], expectedAttemptId);
       return result!;
     },
     ingestEventBundle,

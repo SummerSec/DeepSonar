@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+const PTY = "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset";
+
+test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful receipts", {
+  skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
+}, async () => {
+  process.env.AGENT_MODE = "fake";
+  const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
+  const { readRecoveryFacts, recoveryAdmission, ptyRecoveryDeadline, RECOVERY_RESUMED_ACTION } = await import("./auto-recovery.js");
+  const { requeuePtyRecovery } = await import("../job-control/rerun.js");
+  const { humanExecutionStartedAt } = await import("../job-control/human-continuation-clock.js");
+  const { createEventIngestionApplication } = await import("../event-ingestion/application.js");
+  const { recordRuntimeProcessEvidence } = await import("../../runtime-process-evidence.js");
+
+  await withKnowledgeDatabase(async raw => {
+    const sql = raw as unknown as typeof import("../../db.js").sql;
+    const projectId = randomUUID();
+    const canvasId = `recovery-${randomUUID()}`;
+    await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'recovery')`;
+    await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'recovery')`;
+
+    // Synthetic safe flags exercise the independent effect-kind gate; they do
+    // NOT represent a valid production grant. Production defaults stay never.
+    // Use the real host observation writer; cleanup audit fixtures reproduce the
+    // durable schema, not a real sandbox destruction or Dispatcher execution.
+    async function seed(options: {
+      type?: string; attemptPolicy?: "safe" | "never"; effectPolicy?: "safe" | "never";
+      defaultPolicy?: boolean; error?: string | null; oldAttempt?: boolean;
+      cleanup?: "none" | "wrong_owner" | "wrong_source" | "confirmed";
+      effectStatus?: "settled" | "unknown" | "effect_pending";
+      cancelled?: boolean; expired?: boolean; observation?: boolean;
+    } = {}) {
+      const jobId = randomUUID();
+      const attemptId = randomUUID();
+      const sandboxId = `sandbox-${attemptId}`;
+      const error = options.error === undefined ? PTY : options.error;
+      const status = options.cancelled ? "cancelled" : "failed";
+      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, error, finished_at,
+        execution_deadline_at, agent_snapshot_json)
+        VALUES (${jobId}, ${projectId}, ${canvasId}, ${options.type ?? "explore"}, ${status}, ${error}, now(),
+          now() + (${options.expired ? -60 : 3600} * interval '1 second'), ${sql.json({} as never)})`;
+      await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, sandbox_id, error)
+        VALUES (${attemptId}, ${jobId}, 1, ${status}, 'terminal', ${sandboxId}, ${error})`;
+      if (!options.defaultPolicy) await sql`UPDATE job_attempts SET replay_policy=${options.attemptPolicy ?? "safe"}
+        WHERE id=${attemptId}`;
+      await sql`INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, status,
+        resource_identity_json, intent_json)
+        VALUES (${attemptId}, ${jobId}, 'agent_run:1', 'agent_run', ${options.effectStatus ?? "settled"},
+          ${sql.json({ sandbox_id: sandboxId })}, ${sql.json({} as never)})`;
+      if (!options.defaultPolicy) await sql`UPDATE job_attempt_effects SET replay_policy=${options.effectPolicy ?? "safe"}
+        WHERE attempt_id=${attemptId}`;
+      // The trusted writer records process scope and audit reference in the effect.
+      if (options.observation !== false) {
+        await recordRuntimeProcessEvidence(sql, { jobId, attemptId, sandboxId }, {
+          process_sequence: 1, process_id: "pty-test",
+          diagnostic: {
+            source: "opensandbox_pty", phase: "stream", termination: "transport_error",
+            host_kill_requested: false, close_requested: false,
+          },
+        } as Parameters<typeof recordRuntimeProcessEvidence>[2]);
+        const [observation] = await sql`SELECT id::text AS id FROM audit_logs
+          WHERE resource_id=${jobId} AND action='job.runtime_process'`;
+        const cleanup = options.cleanup ?? "confirmed";
+        if (cleanup !== "none") {
+          const [audit] = await sql`INSERT INTO audit_logs (actor_type, actor_id, action, project_id,
+            resource_type, resource_id, result, after_json)
+            VALUES ('system', ${cleanup === "wrong_source" ? "other" : "scheduler"}, 'job.runtime_cleanup',
+              ${projectId}, 'job', ${jobId}, 'ok', ${sql.json({
+                schema: "deepsonar.runtime-cleanup/v1", job_id: jobId,
+                attempt_id: cleanup === "wrong_owner" ? randomUUID() : attemptId,
+                sandbox_id: sandboxId, effect_id: "agent_run:1",
+                observation_audit_id: String(observation.id), outcome: "confirmed",
+              })}) RETURNING id::text AS id`;
+          await sql`UPDATE job_attempt_effects SET intent_json=intent_json || ${sql.json({
+            host_cleanup_audit_id: String(audit.id), host_cleanup: { state: "confirmed" },
+          })} WHERE attempt_id=${attemptId}`;
+        } else {
+          // A naked confirmed marker must not stand in for the host audit.
+          await sql`UPDATE job_attempt_effects SET intent_json=intent_json || ${sql.json({
+            host_cleanup: { state: "confirmed" },
+          })} WHERE attempt_id=${attemptId}`;
+        }
+      }
+      if (options.oldAttempt) {
+        // Old PTY observation AND old cleanup exist; the newest Attempt failed
+        // for another reason. Assert facts independently of the retry cap.
+        await sql`INSERT INTO job_attempts (job_id, attempt_no, status, phase, replay_policy, error)
+          VALUES (${jobId}, 2, 'failed', 'terminal', 'safe', 'exception: boom')`;
+        await sql`UPDATE jobs SET error='exception: boom' WHERE id=${jobId}`;
+      }
+      return { jobId, attemptId };
+    }
+
+    async function audits(jobId: string, action: string) {
+      const [row] = await sql`SELECT count(*)::int AS count FROM audit_logs
+        WHERE resource_type='job' AND resource_id=${jobId} AND action=${action}`;
+      return Number(row.count);
+    }
+    async function status(jobId: string) {
+      const [row] = await sql`SELECT status FROM jobs WHERE id=${jobId}`;
+      return String(row.status);
+    }
+    const stale = await seed({ oldAttempt: true });
+    const staleFacts = await readRecoveryFacts(sql, stale.jobId);
+    assert.equal(staleFacts?.currentPty, false);
+    assert.equal(staleFacts?.oldExecutionExited, false);
+    const denied = [
+      stale, await seed({ error: "OPENSANDBOXXPTYXTRANSPORTXERROR: forged" }),
+      await seed({ error: "exception: boom" }), await seed({ error: null }),
+      await seed({ observation: false }), await seed({ defaultPolicy: true }),
+      await seed({ attemptPolicy: "never" }), await seed({ effectPolicy: "never" }),
+      await seed({ cleanup: "none" }), await seed({ cleanup: "wrong_owner" }),
+      await seed({ cleanup: "wrong_source" }), await seed({ effectStatus: "unknown" }),
+      await seed({ effectStatus: "effect_pending" }), await seed({ type: "report" }),
+      await seed({ expired: true }),
+    ];
+    const cancelled = await seed({ cancelled: true });
+    for (const item of [...denied, cancelled]) {
+      const [before] = await sql`SELECT to_jsonb(j) AS state FROM jobs j WHERE id=${item.jobId}`;
+      const result = await requeuePtyRecovery(sql, item.jobId, item.attemptId);
+      assert.equal(result.kind, "not_resumable");
+      const [after] = await sql`SELECT to_jsonb(j) AS state FROM jobs j WHERE id=${item.jobId}`;
+      assert.deepEqual(after.state, before.state);
+      assert.equal(await audits(item.jobId, RECOVERY_RESUMED_ACTION), 0);
+    }
+
+    const synthetic = await seed();
+    const facts = await readRecoveryFacts(sql, synthetic.jobId);
+    assert.equal(facts?.currentPty, true);
+    assert.equal(facts?.oldExecutionExited, true);
+    assert.equal(facts?.replayAuthorized, true);
+    assert.equal(facts?.effectKindsAuthorized, false);
+    assert.match(recoveryAdmission(facts, synthetic.attemptId).reason, /效果类型未声明/u);
+    const races = await Promise.all([
+      requeuePtyRecovery(sql, synthetic.jobId, synthetic.attemptId),
+      requeuePtyRecovery(sql, synthetic.jobId, synthetic.attemptId),
+    ]);
+    for (const result of races) {
+      assert.equal(result.kind, "not_resumable");
+      if (result.kind === "not_resumable") assert.match(result.reason ?? "", /效果类型未声明/u);
+    }
+    assert.equal(await status(synthetic.jobId), "failed");
+    assert.equal(await audits(synthetic.jobId, RECOVERY_RESUMED_ACTION), 0);
+
+    const wrongOwner = await requeuePtyRecovery(sql, synthetic.jobId, randomUUID());
+    assert.equal(wrongOwner.kind, "not_resumable");
+    if (wrongOwner.kind === "not_resumable") assert.match(wrongOwner.reason ?? "", /归属已改变/u);
+
+    // The real running-clock entry must not turn a preserved deadline into
+    // now + timeout. This synthetic receipt isolates deadline consumption;
+    // it is not evidence of a successful production recovery.
+    const clock = await seed({ defaultPolicy: true });
+    const next = randomUUID();
+    await sql`INSERT INTO job_attempts (id,job_id,attempt_no,status,phase)
+      VALUES (${next},${clock.jobId},2,'active','preparing')`;
+    const [deadline] = await sql`UPDATE jobs SET execution_deadline_at=now()+interval '1 minute'
+      WHERE id=${clock.jobId} RETURNING execution_deadline_at`;
+    const original = new Date(deadline.execution_deadline_at).toISOString();
+    await sql`INSERT INTO audit_logs (actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+      VALUES ('system','scheduler',${RECOVERY_RESUMED_ACTION},${projectId},'job',${clock.jobId},'ok',
+        ${sql.json({ schema: "deepsonar.pty-recovery/v1", job_id: clock.jobId, attempt_id: clock.attemptId,
+          target_attempt_no: 2, deadline: original })})`;
+    assert.equal(await ptyRecoveryDeadline(sql, clock.jobId, clock.attemptId), null);
+    assert.equal(await ptyRecoveryDeadline(sql, clock.jobId, next), Date.parse(original));
+    await humanExecutionStartedAt(sql, clock.jobId, next);
+    const [running] = await sql`SELECT execution_deadline_at FROM jobs WHERE id=${clock.jobId}`;
+    assert.ok(new Date(running.execution_deadline_at).getTime() <= Date.parse(original));
+    await sql`UPDATE jobs SET execution_deadline_at=now()-interval '1 second' WHERE id=${clock.jobId}`;
+    await assert.rejects(humanExecutionStartedAt(sql, clock.jobId, next), /PTY_RECOVERY_DEADLINE_EXHAUSTED/u);
+
+    // A delayed Dispatcher fallback done from attempt 1 must not append an
+    // event, consume its dedup key or finalize the active successor.
+    await sql`UPDATE jobs SET status='running' WHERE id=${clock.jobId}`;
+    const lateId = randomUUID();
+    const event = { v: 1 as const, event_id: lateId, type: "done" as const, payload: { summary: "late old owner" } };
+    let applied = 0;
+    const ingestion = createEventIngestionApplication(sql, async () => { applied += 1; });
+    assert.equal((await ingestion.ingestEvent(clock.jobId, event, clock.attemptId)).deduped, true);
+    assert.equal(applied, 0);
+    assert.equal(await status(clock.jobId), "running");
+    assert.equal((await sql`SELECT event_id FROM events WHERE event_id=${lateId}`).length, 0);
+    assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${lateId}`).length, 0);
+    const [successor] = await sql`SELECT status FROM job_attempts WHERE id=${next}`;
+    assert.equal(String(successor.status), "active");
+    // The same valid envelope from its actual owner still reaches the normal
+    // append path. This proves the stale-owner test is not a global mute.
+    assert.equal((await ingestion.ingestEvent(clock.jobId, event, next)).deduped, false);
+    assert.equal(applied, 1);
+    const [appended] = await sql`SELECT attempt_id FROM events WHERE event_id=${lateId}`;
+    assert.equal(String(appended.attempt_id), next);
+  });
+});
+
+/**
+ * #1181 评审：类型不能证明重放授权。新建 Attempt 必须保留默认 never，
+ * 不得按 Job 类型自动写成 safe。
+ */
+test("#1181 无授权任务创建后仍是 never", { skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL" }, async () => {
+  process.env.AGENT_MODE = "fake";
+  const { withKnowledgeDatabase } = await import("../project-knowledge/test-support.js");
+  const { createAttempt } = await import("../job-attempt/application.js");
+
+  await withKnowledgeDatabase(async (raw) => {
+    // SAFETY: 一次性库句柄与连接句柄暴露同一套 tagged-template 接口。
+    const sql = raw as unknown as typeof import("../../db.js").sql;
+    const projectId = randomUUID();
+    const canvasId = `no-licence-${randomUUID()}`;
+    await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'no licence')`;
+    await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'no licence')`;
+
+    for (const type of ["explore", "analyze", "review", "report"]) {
+      const jobId = randomUUID();
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${jobId}, ${projectId}, ${canvasId}, ${type}, 'claimed', ${sql.json({} as never)})`;
+      const attempt = await createAttempt(sql, jobId, { agent_cli: "claude-code" });
+      const [row] = await sql`SELECT replay_policy FROM job_attempts WHERE id = ${String(attempt.id)}`;
+      assert.equal(String(row.replay_policy), "never",
+        `类型 ${type} 的新 Attempt 必须保留默认 never，不得按类型自动授权`);
+    }
+  });
+});

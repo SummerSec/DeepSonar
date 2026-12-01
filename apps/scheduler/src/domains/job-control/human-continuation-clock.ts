@@ -1,5 +1,6 @@
 import { continuationBudgetScope, assertContinuationBudgetOwner } from "./continuation-budget.js";
 import type { sql } from "../../db.js";
+import { ptyRecoveryDeadline } from "../job-lifecycle/auto-recovery.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 
 export async function humanExecutionStartedAt(db:typeof sql,jobId:string,attemptId:string) {
@@ -7,9 +8,11 @@ export async function humanExecutionStartedAt(db:typeof sql,jobId:string,attempt
   const budget=await readRepairTokenBudget(db,jobId);
   const [job]=await db`SELECT timeout_sec FROM jobs WHERE id=${jobId}`;
   const [binding] = await db`SELECT hard_deadline_at FROM job_continuations WHERE target_job_id=${jobId}`;
+  const recoveryDeadline=await ptyRecoveryDeadline(db,jobId,attemptId);
   const budgetAnchor=await beginHumanExecutionClock(db,jobId,attemptId);
   const deadline=new Date(Math.min(budgetAnchor.getTime()+Number(job.timeout_sec)*1000,
     budget?.deadline?Date.parse(budget.deadline):Infinity,
+    recoveryDeadline ?? Infinity,
     binding?.hard_deadline_at ? new Date(binding.hard_deadline_at).getTime() : Infinity));
   await db`UPDATE jobs SET execution_deadline_at=${deadline} WHERE id=${jobId}`;
   return new Date();

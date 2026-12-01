@@ -378,6 +378,8 @@ OpenSandbox 创建熔断半开恢复独立限制为一个 claimed/provisioning �
 
 宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定原 Job/Attempt/Sandbox/Process/agent_run 审计引用。先提交旧凭据撤销与 pending 清理记录，再以相同锁序重核并有界销毁；持久指定 worker 的消失确认才可结清精确原终态 marker。失败、超时和提交失败保留归属，独立 unknown 与历史无证据 run 不泛清。实际 caller 与 OOM 未核实分开，现有 Job 详情按需展示证据和恢复限制。详细字段、测试入口及剩余范围见 [CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
 
+**#1181 恢复准入候选（待最终 SHA 验证，尚无生产自动触发）**：真实 `requeuePtyRecovery` 复用 `requeueJob` 的 Dispatcher admission、Canvas → 预算根 → Job → Attempt → effect 锁序，在同一事务核验当前宿主 PTY 与清理归属、持久 `safe`、效果类型允许名单、取消、一次性许可、原截止时间及已封存断点；不使用替代入队端口。仅入队事务成功时写恢复审计，后继 Attempt 的 provision 与执行计时受原硬期限约束。当前内核仅 `sandbox_destroy` 声明可安全重放，`agent_run` 仍明确禁止；合成 `safe` 行不能成为生产许可。Reaper 不扫描历史 Job 自动重跑，既有清理不变。合法的 Job 级断点/重放许可协议、真实正向 Dispatcher 与完整晚回执端到端验收仍属 #1181 未交付范围。Dispatcher 正常退出兜底 done 在事件事务内检查原 Attempt 与 running 状态，过期执行的回执不追加 event、不消耗 dedup key、不终结后继；隔离 PostgreSQL 测试覆盖旧 owner 拒绝及当前 owner 正常追加，最终 SHA Actions 待验。
+
 ## 普通文本凭据出口（#1032）
 
 DSH 的注册后 SDK 出口在认证身份核对后投影 context，再调用原 SDK，主调用和直接服务共用此入口。Claude 的 start/resume settings 注入 image-owned PostToolUse helper，沿原内容 hash 准入。成功工具的 tool_response 按原结构和类型递归精确替换 main、Control、OM 值，保留工具 ID 与认证并继续。失败工具、钩子失败和其他漏网值仍由现有本地请求准入在任何上游 I/O 前拒绝，不改已形成请求。投影不证明 telemetry 或原始本地历史已清除；成功续轮与拒绝反例须由固定 CLI 回归证明。具体源码、A1 验收映射与 Actions 接线集中在[Gateway 专题](../MODEL_GATEWAY_TRANSPARENCY.md#普通文本凭据出口1032)，最终 SHA 尚待验收。
