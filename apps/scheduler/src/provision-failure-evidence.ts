@@ -66,6 +66,13 @@ export async function readProvisionFailureEvidence(db: typeof sql, jobId: string
     if (refs.size >= READ_LIMIT) break;
   }
   if (!refs.size) return [];
+  // 只读投影：记录「本地有没有留下 sandbox 句柄」（#1309）。
+  // 缺席只说明平台没记到——创建请求可能已发出而响应丢失，因此**不得**据此断言「未创建」。
+  const attemptById = new Map(attempts.map(attempt => [String(attempt.id), attempt]));
+  const sandboxHandle = (attemptId: string): "unrecorded" | "recorded" => {
+    const state = record(attemptById.get(attemptId)?.state_json);
+    return typeof state?.sandbox_id === "string" && state.sandbox_id.length > 0 ? "recorded" : "unrecorded";
+  };
   // Bind the references as a value array. Passing the array to the `sql` tag renders a
   // quoted identifier list (`IN ("1")`), which PostgreSQL rejects with
   // `column "1" does not exist` and turns the whole Job detail into a 500.
@@ -80,6 +87,8 @@ export async function readProvisionFailureEvidence(db: typeof sql, jobId: string
     const expectedAttempt = refs.get(String(row.id));
     if (!diagnostic || payload?.schema !== SCHEMA || payload.attempt_id !== expectedAttempt) return [];
     return [{ schema: SCHEMA, source: "scheduler_audit", audit_id: String(row.id),
-      attempt_id: expectedAttempt, observed_at: row.at, evidence_scope: "structured_host_diagnostic", ...diagnostic }];
+      attempt_id: expectedAttempt, observed_at: row.at, evidence_scope: "structured_host_diagnostic",
+      sandbox_handle: sandboxHandle(String(expectedAttempt)),
+      ...diagnostic }];
   });
 }

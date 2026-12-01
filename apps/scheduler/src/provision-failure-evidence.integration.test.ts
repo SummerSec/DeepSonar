@@ -83,6 +83,11 @@ test("provision diagnostics commit before cleanup and read back only through the
       "the same UUID has the same diagnostic regardless of URL casing");
     assert.equal(first.source, "scheduler_audit"); assert.equal(first.attempt_id, f.attemptId);
     assert.equal(first.evidence_scope, "structured_host_diagnostic");
+      // #1309：只记录「本地有没有句柄」；缺席不等于未创建（响应可能丢失）。
+      const recordedSandbox = (before[0]!.state_json as { sandbox_id?: string | null }).sandbox_id;
+      const expectedHandle = typeof recordedSandbox === "string" && recordedSandbox.length > 0 ? "recorded" : "unrecorded";
+      assert.equal(first.sandbox_handle, expectedHandle, "sandbox_handle 必须与 Attempt 记录的 sandbox_id 一致");
+      assert.equal("sandbox_outcome" in first, false, "不得用本地缺席推断「未创建」");
     const [after] = await sql`SELECT * FROM job_attempts WHERE id=${f.attemptId}`;
     const oldState = { ...after.state_json }; delete oldState.provision_failure_audit_id;
     assert.deepEqual(oldState, before[0]!.state_json);
