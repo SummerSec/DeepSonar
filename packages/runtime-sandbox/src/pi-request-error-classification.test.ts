@@ -421,3 +421,21 @@ test("#1262 200 但正文不可解析时保留 HTTP 状态", async () => {
   assert.match(message, /"status":200/u, "200 但不可解析也必须保留 HTTP 状态");
   assert.equal(/"source"/u.test(message), false, "解析失败不等于期限或取消，不得写来源");
 });
+
+test("#1262 调用方中途取消归因为 caller_abort，且不必等满本地期限", { timeout: 20_000 }, async () => {
+  const f = await fixture({ allowanceHang: true });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 200);
+  try {
+    const startedAt = performance.now();
+    const events = await f.request(controller.signal);
+    const elapsed = performance.now() - startedAt;
+    const detail = diagnostic(events);
+    assert.equal(detail.stage, "allowance");
+    assert.equal((detail as any).source, "caller_abort", "调用方取消必须归因为 caller_abort");
+    assert.equal("status" in detail, false, "调用方取消不带 HTTP 状态");
+    assert.ok(elapsed < 5_000, `调用方取消应立即返回（实测 ${elapsed.toFixed(0)}ms），不得等满 15s 期限`);
+  } finally {
+    clearTimeout(timer);
+  }
+});
