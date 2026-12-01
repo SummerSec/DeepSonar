@@ -83,6 +83,24 @@ test("provision diagnostics commit before cleanup and read back only through the
       "the same UUID has the same diagnostic regardless of URL casing");
     assert.equal(first.source, "scheduler_audit"); assert.equal(first.attempt_id, f.attemptId);
     assert.equal(first.evidence_scope, "structured_host_diagnostic");
+      // #1309：只记录「本地有没有句柄」；缺席不等于未创建（响应可能丢失）。
+      const recordedSandbox = (before[0]!.state_json as { sandbox_id?: string | null }).sandbox_id;
+      const expectedHandle = typeof recordedSandbox === "string" && recordedSandbox.length > 0 ? "recorded" : "unrecorded";
+      assert.equal(first.sandbox_handle, expectedHandle, "sandbox_handle 必须与 Attempt 记录的 sandbox_id 一致");
+      assert.equal("sandbox_outcome" in first, false, "不得用本地缺席推断「未创建」");
+      // #1309：没有记录句柄的 Attempt 也必须显式给出 unrecorded（字段缺失同样算违约）。
+      const handleless = await create();
+      await evidence.recordProvisionFailureEvidence(sql, { ...handleless, diagnostic });
+      const handlelessRow = (await detail(handleless.jobId)).provision_diagnostics[0];
+      assert.equal(Object.hasOwn(handlelessRow, "sandbox_handle"), true, "sandbox_handle 必须始终存在");
+      assert.equal(handlelessRow.sandbox_handle, "unrecorded", "未记录句柄时返回 unrecorded，而不是省略或 null");
+      // #1309：独立夹具先用现有状态写入入口写入本地句柄，读详情必须直接给出 recorded。
+      // 只断言「平台本地是否留下句柄」，不据此推断宿主是否创建或清理。
+      const handled = await create();
+      await attempts.updateAttemptResource(sql, handled.attemptId, { sandboxId: "fixture-handle-1309" });
+      await evidence.recordProvisionFailureEvidence(sql, { ...handled, diagnostic });
+      const handledRow = (await detail(handled.jobId)).provision_diagnostics[0];
+      assert.equal(handledRow.sandbox_handle, "recorded", "写入本地句柄后必须给出 recorded");
     const [after] = await sql`SELECT * FROM job_attempts WHERE id=${f.attemptId}`;
     const oldState = { ...after.state_json }; delete oldState.provision_failure_audit_id;
     assert.deepEqual(oldState, before[0]!.state_json);
