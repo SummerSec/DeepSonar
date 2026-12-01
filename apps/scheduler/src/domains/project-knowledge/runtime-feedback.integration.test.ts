@@ -97,6 +97,20 @@ test("Knowledge feedback survives domain, runtime registry and real Control HTTP
     const [originalUsage] = await sql`SELECT feedback_json FROM project_knowledge_usages WHERE id=${feedback.usage_ref}`;
     const originalWork = await sql`SELECT id,trigger_key,input_manifest_json,reason FROM project_knowledge_work WHERE origin_job_id=${consumer.jobId} ORDER BY id`;
     assert.equal(originalWork.length, 0, "accepted feedback must not create work outside project collection");
+    // #1321 r3：同内容重试用新 key 时，不得因为服务端写入时间不同而被判成冲突。
+    const retryKey = randomUUID();
+    const retriedSameContent = await post("record_knowledge_feedback", feedback, retryKey);
+    assert.equal(retriedSameContent.statusCode, 200, retriedSameContent.body);
+    assert.equal(retriedSameContent.json().accepted, true, "同业务内容的重试必须被接受");
+    // 历史记录（feedback_json 里没有 recorded_at）与同内容请求等价，同样不得判冲突。
+    await sql`UPDATE project_knowledge_usages
+      SET feedback_json = ${sql.json({ outcome: "failure", next_action: "revise", reason: "clarify the method",
+        evidence_refs: feedback.evidence_refs } as never)}
+      WHERE id = ${feedback.usage_ref}`;
+    const legacyKey = randomUUID();
+    const legacyRetry = await post("record_knowledge_feedback", feedback, legacyKey);
+    assert.equal(legacyRetry.statusCode, 200, legacyRetry.body);
+    assert.equal(legacyRetry.json().accepted, true, "没有服务端写入时间的旧记录不得被当成冲突");
     const conflictingFeedback = await post("record_knowledge_feedback", { ...feedback, reason: "replace the prior reason" }, keyB);
     assert.equal(conflictingFeedback.statusCode, 422, conflictingFeedback.body);
     const refusal = conflictingFeedback.json();
