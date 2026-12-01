@@ -222,6 +222,8 @@ Job 列表只为 `waiting_human` 项附加 Scheduler 当前 `execution_state`，
 
 `submit_hub_decision` 在既有 complete/intents/payload_file 之外增加严格互斥的 `recovery` 分支，并与 plan_basis 互斥；字段只在[共享 schema](../../packages/shared-types/src/completion-recovery.ts)定义。Scheduler 冻结的 `trigger.recovery_refs` 授予精确 target Job/Attempt、scope、快照、恢复 revision 与 evidence hash；普通 Hub、猜测 UUID 或只读图 metadata 不取得此权限。shared schema、宿主 handler 和最终语义事务复核同一契约及当前 token/lease/allowlist、原预算、授权与证据 CAS。
 
+#1326 的定向 Hub 初始输入候选由宿主渲染唯一、完整且匹配当前 project/Canvas 的冻结 grant，缺绑定或不匹配时不展示目标标识；该示例仅构造提案，不授予权限。新增隔离 PostgreSQL 回归将实际渲染的 JSON 送入 Control HTTP 和语义摄入，覆盖无效/过期/跨 scope、证据变化、无持久回执绕行的拒绝及不变状态/预算/效果/回执，并对合法授权验证精确账本对账、未知效果保留、幂等与无新执行。最终 SHA Actions 待验；不等同于真实沙箱或模型试验。
+
 合法 action 为 `reconcile_effects` / `stop` / `release_stale`（后者用原 grant 无目标效果退出）；reason 不作为证据。200 `persisted_deferred` 仅证明提案持久接纳，不表示对账执行、Job 成功或模型理解。稳定拒绝码 `recovery_not_authorized`、`recovery_paused`、`recovery_stale`、`recovery_inactive` 默认 fail closed，不能靠自动重试扩大权限。原 completion key 的负回执保持不可变；活动原 Attempt 在证据修复后需用新 revision/key 重新走完成门。详见 [ADR 0015](adr/0015-governed-completion-recovery.md)及[专题](../REPAIR_FEEDBACK_DONE_REPAIR.md#completion-recovery-v1)。当前分支最终 SHA 的 Actions 尚待验收。
 
 ## 任务工作台的知识整理历史（#1192）

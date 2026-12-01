@@ -81,7 +81,7 @@ test("平台 Skill 记录 Job 级 API 的发现和调用路径", () => {
   assert.match(content, /其它 CLI 与出口不得假定自动脱敏/);  // Reviewed static Skill now includes the env-dump guard (#1032 P2-5).
   assert.equal(
     DEEPSONAR_CONTROL_SKILL_SHA256,
-    "8fb5e7b96be69553301b57acbb995eda55629cd69600ded58a8cb0aca5a0638b",
+    "02bfa57648b547ca040fb2873f435c8a9a648aff3bdf7bfe93cf7662365c2ccc",
   );
 });
 

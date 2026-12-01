@@ -52,6 +52,7 @@ import {
 import { handleCapabilityDiscovery } from "./domains/capability-pack/index.js";
 import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index.js";
 import { sql } from "./db.js";
+import { completionRecoveryInstruction } from "./completion-recovery-instruction.js";
 import { validateCompletionRecoveryDecision } from "./domains/job-attempt/recovery.js";
 import { buildGraphSnapshot, parseHubDecisionPayload, type GraphScope, type HubDecision } from "./graph.js";
 import { executeGraphQuery, seedGraphQueryProjectedIds } from "./graph-query.js";
@@ -992,6 +993,7 @@ Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace �
       author?: string;
       comment_preview?: string;
       finding_title?: string;
+      recovery_refs?: unknown[];
     } | undefined;
     if (trigger?.kind === "report_gate_failed") {
       const problems = Array.isArray((trigger as { problems?: unknown[] }).problems)
@@ -1030,6 +1032,10 @@ Finding：${trigger.finding_id ?? "未知"}
 1. 只能派发 review 或 test 补充独立复核或实测证据；每个 intent 绑定一个 Finding（prompt 写明 finding_id）与一种证据类型（review 或 test）；不得派发 audit/explore 或其他角色；
 2. 若卡在凭据/设备/网络/生产环境或业务范围，以 finding_id + subject_revision 的结构化 subject 调用 request_human；预算耗尽或证据不足不要造人工节点，由 Scheduler 写成 inconclusive。
 你不能直接把 Finding 写成 confirmed，也不能下发 verify 或 report 系统角色。`;
+    } else if (trigger?.kind === "completion_recovery") {
+      // #1326：服务端冻结的 grant 必须注入 Hub 初始输入，否则 Agent 无法合法构造 recovery。
+      initialInput += completionRecoveryInstruction(trigger.recovery_refs,
+        { project_id: String(job.project_id ?? ""), canvas_id: String(job.canvas_id ?? "") });
     } else if (trigger?.kind === "risk_acceptance_followup") {
       initialInput += "\n\n这是风险回收验收轮次。证据足够且自动验证范围内 Finding 收敛则 complete；否则只派发必要下一步。";
     } else if (trigger?.kind === "human_comment") {
