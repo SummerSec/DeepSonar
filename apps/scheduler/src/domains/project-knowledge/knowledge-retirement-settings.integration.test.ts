@@ -87,8 +87,11 @@ test(
       await sql`INSERT INTO api_tokens (name, subject_type, subject_id, project_id, token_prefix, token_hash, scopes)
         VALUES ('settings-reader','service_account',${randomUUID()},NULL,${reader.prefix},${reader.hash},ARRAY['agents:read']),
                ('settings-writer','service_account',${randomUUID()},NULL,${writer.prefix},${writer.hash},ARRAY['agents:write'])`;
+      const { registerSettingsRoutes: registerAuthedSettings } = await import("../settings/routes.js");
       const authed = (await import("fastify")).default({ logger: false });
-      authed.patch("/global-settings", { onRequest: auth.authHook }, async () => ({ ok: true }));
+      authed.addHook("onRequest", auth.authHook);
+      // 这里必须挂真实设置 handler：空 handler 不会落库，后续读回就没有意义（r7）。
+      registerAuthedSettings(authed);
       await authed.ready();
 
       const [beforeRow] = await sql<{ rules_json: Record<string, unknown> }[]>`
