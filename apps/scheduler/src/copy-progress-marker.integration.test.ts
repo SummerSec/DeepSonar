@@ -199,3 +199,49 @@ test("#1315 等锁期间写入的进度必须被重读，不得误杀", async ()
     }
   });
 });
+
+/**
+ * #1315 r22：批次必须跨页取到真正到期的任务。
+ * 构造 200 个「可延时但未到期」（预算 300s、claim 130s 前、拷贝进行中 → 截止在 2× 上限内）
+ * 排在一个「已过硬上限」的短预算任务（预算 60s、claim 125s 前）之前；
+ * 同轮必须收回后者、放过前者。
+ */
+test("#1315 200 个可延时未到期不得挡住已过硬上限的任务", async () => {
+  await withKnowledgeDatabase(async db => {
+    const projectId = randomUUID(), canvasId = randomUUID();
+    await db`INSERT INTO projects(id,name,status,config_json) VALUES(${projectId},'p5','active','{}'::jsonb)`;
+    await db`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'c5','{}'::jsonb)`;
+    const snapshot = { runtime_knobs: { provision_timeout_sec: 300 } };
+    const slowSnapshot = { runtime_knobs: { provision_timeout_sec: 60 } };
+    const claimedSlow = new Date(Date.now() - 130_000).toISOString();
+    const copyActive = new Date(Date.now() - 120_000).toISOString();
+    const many = Array.from({ length: 200 }, () => ({ id: randomUUID(), project_id: projectId,
+      canvas_id: canvasId, type: "audit", status: "provisioning",
+      agent_snapshot_json: snapshot, payload_json: {}, claimed_at: claimedSlow }));
+    await db`INSERT INTO jobs ${db(many, "id", "project_id", "canvas_id", "type", "status", "agent_snapshot_json", "payload_json", "claimed_at")}`;
+    const attempts = many.map((row) => {
+      const attemptId = randomUUID();
+      return { id: attemptId, job_id: row.id, attempt_no: 1, status: "active", phase: "provisioned",
+        state_json: { version: 1, job_id: row.id, attempt_id: attemptId, provision_copy_active_at: copyActive } };
+    });
+    await db`INSERT INTO job_attempts ${db(attempts, "id", "job_id", "attempt_no", "status", "phase", "state_json")}`;
+
+    const overCapId = randomUUID(), overCapAttempt = randomUUID();
+    await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json,claimed_at)
+      VALUES(${overCapId},${projectId},${canvasId},'audit','provisioning',${db.json(slowSnapshot as never)},'{}'::jsonb,
+      now() - interval '125 seconds')`;
+    await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,state_json)
+      VALUES(${overCapAttempt},${overCapId},1,'active','provisioned',
+      ${db.json({ version: 1, job_id: overCapId, attempt_id: overCapAttempt } as never)})`;
+
+    const lifecycle = await import("./domains/job-lifecycle/index.js");
+    const app = lifecycle.createSqlJobLifecycleApplication(db as never);
+    const reaped = await app.reapProvisionTimeout(300);
+    const reapedIds = new Set(reaped.map((row) => String(row.id)));
+    assert.equal(reapedIds.has(overCapId), true, "已过硬上限的任务同轮必须被收口");
+    assert.equal(reapedIds.size, 1, "未到期的可延时任务不得被误收");
+    const [{ count }] = await db`SELECT count(*)::int AS count FROM jobs
+      WHERE project_id = ${projectId} AND status = 'provisioning'`;
+    assert.equal(count, 200, "200 个可延时未到期任务必须保持 provisioning");
+  });
+});

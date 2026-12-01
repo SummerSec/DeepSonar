@@ -268,39 +268,57 @@ export function createSqlJobLifecycleApplication(
     async reapProvisionTimeout(provisionSec) {
       const fallback = Number.isSafeInteger(provisionSec) && provisionSec > 0 ? provisionSec : 300;
       const timedOut = await atomically(async (tx) => {
-        // 第一步：按「最早可能到期」排序取一批并锁住 Job 行。
-        // 用 claimed_at + 预算 排序，避免「claim 晚但预算短」的任务被长预算任务挡在批次外（#1315 r21）。
-        const locked = await tx`
-          SELECT j.id
-          FROM jobs j
-          WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
-          ORDER BY j.claimed_at + (
-            COALESCE(NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
-                     ${fallback}::int) * interval '1 second'
-          ) ASC, j.id ASC
-          LIMIT 200
-          FOR UPDATE OF j`;
-        if (!locked.length) return [];
-        // 第二步：拿到锁后**重新读**当前 Attempt 的宿主记录再判定。
-        // READ COMMITTED 下上一条语句的快照可能早于锁等待期间的标记写入，必须重读（#1315 r21）。
         const now = new Date();
-        const ids = locked.map((row) => String(row.id));
-        const candidates = await tx`
-          SELECT j.id, j.claimed_at, a.state_json AS attempt_state,
-                 NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0) AS budget_sec
-          FROM jobs j
-          LEFT JOIN LATERAL (
-            SELECT state_json FROM job_attempts x
-            WHERE x.job_id = j.id AND x.status = 'active'
-            ORDER BY x.attempt_no DESC LIMIT 1
-          ) a ON true
-          WHERE j.id = ANY(${ids}::uuid[])`;
-        const dueIds = candidates.filter((row) => provisionCopyDue({
-          claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
-          attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,
-          budgetSec: Number(row.budget_sec ?? fallback) || fallback,
-          now,
-        })).map((row) => String(row.id));
+        const dueIds: string[] = [];
+        // 跨批扫描：按 (claimed_at, id) 稳定键分页，每页取锁 → 重读 Attempt → 判定。
+        // 只看「基础到期」排序会被大量「可延时但未到期」的任务挡住（#1315 r21/r22），
+        // 所以一直向后翻页，直到凑够到期项或没有更多候选（上限 10 页，保持有界）。
+        const PAGE = 200, MAX_PAGES = 10;
+        let afterClaimed: string | null = null;
+        let afterId: string | null = null;
+        for (let page = 0; page < MAX_PAGES && dueIds.length < PAGE; page += 1) {
+          const locked: Array<{ id: string; claimed_at: string }> = afterClaimed === null
+            ? await tx`
+                SELECT j.id, j.claimed_at::text AS claimed_at
+                FROM jobs j
+                WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+                ORDER BY j.claimed_at ASC, j.id ASC
+                LIMIT ${PAGE}
+                FOR UPDATE OF j`
+            : await tx`
+                SELECT j.id, j.claimed_at::text AS claimed_at
+                FROM jobs j
+                WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+                  AND (j.claimed_at, j.id) > (${afterClaimed}::timestamptz, ${afterId}::uuid)
+                ORDER BY j.claimed_at ASC, j.id ASC
+                LIMIT ${PAGE}
+                FOR UPDATE OF j`;
+          if (!locked.length) break;
+          const last = locked[locked.length - 1]!;
+          afterClaimed = String(last.claimed_at);
+          afterId = String(last.id);
+          const ids = locked.map((row) => String(row.id));
+          // 拿到锁之后重读当前 active Attempt 的宿主记录，避免用到等锁前的快照。
+          const candidates = await tx`
+            SELECT j.id, j.claimed_at, a.state_json AS attempt_state,
+                   NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0) AS budget_sec
+            FROM jobs j
+            LEFT JOIN LATERAL (
+              SELECT state_json FROM job_attempts x
+              WHERE x.job_id = j.id AND x.status = 'active'
+              ORDER BY x.attempt_no DESC LIMIT 1
+            ) a ON true
+            WHERE j.id = ANY(${ids}::uuid[])`;
+          for (const row of candidates) {
+            if (provisionCopyDue({
+              claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
+              attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,
+              budgetSec: Number(row.budget_sec ?? fallback) || fallback,
+              now,
+            }) && dueIds.length < PAGE) dueIds.push(String(row.id));
+          }
+          if (locked.length < PAGE) break;
+        }
         if (!dueIds.length) return [];
         const result = await tx`
           UPDATE jobs SET status = 'failed', finished_at = now(),
@@ -314,7 +332,6 @@ export function createSqlJobLifecycleApplication(
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
-      // 先提交 Job/Attempt 终态，再通知当前进程中止 provider 创建。
       await Promise.all(timedOut.map((row) => interruptProvision(String(row.id))));
       return timedOut;
     },
