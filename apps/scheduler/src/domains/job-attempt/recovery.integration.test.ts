@@ -79,9 +79,9 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       maybeDispatchReport: async () => { throw new Error("no automatic report"); },
       settleStalledFinding: async () => { throw new Error("no implicit human verdict"); },
     });
-    const setup = async (jobId = randomUUID()) => {
-      const projectId = randomUUID(), canvasId = `recovery-${randomUUID()}`;
-      await sql`INSERT INTO projects(id,name) VALUES(${projectId},'completion recovery integration')`;
+    const setup = async (jobId = randomUUID(), projectId = randomUUID()) => {
+      const canvasId = `recovery-${randomUUID()}`;
+      await sql`INSERT INTO projects(id,name) VALUES(${projectId},'completion recovery integration') ON CONFLICT (id) DO NOTHING`;
       await sql`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'recovery',
         '{"network_policy":{"allow_egress":false},"content":"integration"}')`;
       await sql`INSERT INTO canvas_nodes(canvas_id,node_type,title,status) VALUES(${canvasId},'root','root','active')`;
@@ -820,6 +820,204 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       const page2 = await recovery.pumpCompletionRecoveries({ cursor: page1.cursor, limit: 1, wake, stop: async () => null });
       assert.equal(page2.woken, 1);
       assert.equal((await hubFor(good)).status, "pending");
+    });
+
+    await t.test("#1326 prompt grant round trip through Control HTTP and semantic PostgreSQL authority", async () => {
+      const { completionRecoveryInstruction } = await import("../../completion-recovery-instruction.js");
+      const target = await setup();
+      const otherCanvas = await setup(randomUUID(), target.projectId);
+      const otherProject = await setup();
+      // Real target and foreign rows, with nonzero cumulative budgets. No
+      // external model/runner calls: this suite owns a disposable database.
+      for (const f of [target, otherCanvas, otherProject]) {
+        await effect(f);
+        await ledger(f);
+        await sql`INSERT INTO job_tokens(job_id,project_id,token_prefix,token_hash,max_requests,
+          max_tokens,used_requests,used_tokens,status,expires_at)
+          VALUES(${f.jobId},${f.projectId},${randomUUID()},${controlInputDigest(randomUUID())},
+            10,1000,2,8,'revoked',clock_timestamp()+interval '1 hour')`;
+        await sql`INSERT INTO job_execution_clocks(job_id,budget_ms,used_ms,attempt_id)
+          VALUES(${f.jobId},3600000,12000,${f.attemptId})`;
+      }
+      // Only the effect with exact settled usage may be reconciled.
+      await effect(target, "gateway:unresolved");
+      const state = await observe(target);
+      const otherCanvasState = await observe(otherCanvas);
+      const otherProjectState = await observe(otherProject);
+      assert.equal(await queue(target), true);
+      const { hub, post, token } = await runHub(target);
+      const hubId = String(hub.id);
+      const payload = hub.payload_json;
+      const grant = payload.trigger.recovery_refs[0];
+      const binding = { project_id: target.projectId, canvas_id: target.canvasId };
+      const prompt = completionRecoveryInstruction(payload.trigger.recovery_refs, binding);
+      const json = /```json\n([\s\S]+?)\n```/u.exec(prompt);
+      assert.ok(json?.[1], "the Scheduler-frozen grant must render a submit-ready example");
+      const proposal = JSON.parse(json[1]) as { recovery: ReturnType<typeof decisionFor> };
+      const decision = proposal.recovery;
+      assert.deepEqual(decision, { ...decisionFor(state), reason: decision.reason });
+      for (const hidden of [grant.project_id, grant.canvas_id, grant.snapshot_sha256, token.token]) {
+        assert.ok(!prompt.includes(hidden), "prompt must not expose private grant metadata or capability");
+      }
+
+      const ids = [target.jobId, otherCanvas.jobId, otherProject.jobId];
+      const canvasIds = [target.canvasId, otherCanvas.canvasId, otherProject.canvasId];
+      const budget = async () => ({
+        tokens: await sql`SELECT to_jsonb(t) AS row FROM job_tokens t
+          WHERE job_id=ANY(${ids}::uuid[]) ORDER BY id`,
+        clocks: await sql`SELECT to_jsonb(c) AS row FROM job_execution_clocks c
+          WHERE job_id=ANY(${ids}::uuid[]) ORDER BY job_id`,
+        usage: await sql`SELECT to_jsonb(l) AS row FROM job_usage_ledger l
+          WHERE job_id=ANY(${ids}::uuid[]) ORDER BY id`,
+      });
+      const execution = async () => ({
+        jobs: await sql`SELECT to_jsonb(j) AS row FROM jobs j
+          WHERE canvas_id=ANY(${canvasIds}::text[]) AND id<>${hubId} ORDER BY id`,
+        attempts: await sql`SELECT to_jsonb(a) AS row FROM job_attempts a JOIN jobs j ON j.id=a.job_id
+          WHERE j.canvas_id=ANY(${canvasIds}::text[]) ORDER BY a.id`,
+      });
+      const protectedState = async () => ({
+        execution: await execution(),
+        budget: await budget(),
+        effects: await sql`SELECT to_jsonb(e) AS row FROM job_attempt_effects e JOIN jobs j ON j.id=e.job_id
+          WHERE j.canvas_id=ANY(${canvasIds}::text[]) ORDER BY e.id`,
+        receipts: await sql`SELECT to_jsonb(e) AS row FROM events e
+          WHERE job_id=ANY(${ids}::uuid[]) ORDER BY id`,
+        hubReceipts: await sql`SELECT to_jsonb(e) AS row FROM events e WHERE job_id=${hubId}
+          AND type IN ('control_receipt','hub_decision') ORDER BY id`,
+        canvasNodes: await sql`SELECT to_jsonb(n) AS row FROM canvas_nodes n
+          WHERE canvas_id=ANY(${canvasIds}::text[]) ORDER BY id`,
+      });
+      const deny = async (label: string, input: unknown, code?: string) => {
+        const before = await protectedState();
+        const key = randomUUID();
+        const response = await post(input, key);
+        if (code) {
+          assert.equal(response.statusCode, 409, label + ": " + response.body);
+          assert.equal(response.json().error_code, code, label);
+        } else {
+          assert.equal(response.statusCode, 422, label + ": " + response.body);
+        }
+        assert.notEqual(response.json().accepted, true, label);
+        assert.ok(!response.body.includes(token.token), "must not echo the capability");
+        assert.deepEqual(await protectedState(), before, label + ": rejection must not change state, budget, receipts, effects, or execution");
+        assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${key}`).length, 0, label);
+      };
+
+      await deny("missing decision fields", { recovery: { ...decision, recovery_ref: undefined } });
+      await deny("malformed decision", { recovery: { ...decision, target_attempt_id: "invalid" } });
+      for (const [label, change] of [
+        ["wrong recovery ref", { recovery_ref: randomUUID() }],
+        ["wrong revision", { expected_recovery_revision: state.recovery_revision + 1 }],
+        ["wrong evidence", { expected_evidence_sha256: "c".repeat(64) }],
+        ["wrong Attempt", { target_attempt_id: otherCanvas.attemptId }],
+        ["wrong Job", { target_job_id: otherCanvas.jobId }],
+        ["cross Canvas proposal", decisionFor(otherCanvasState)],
+        ["cross project proposal", decisionFor(otherProjectState)],
+      ] as const) {
+        await deny(label, { recovery: { ...decision, ...change } }, "recovery_not_authorized");
+      }
+
+      // Mutate only the isolated fixture's persisted grant, not a production
+      // row. Even a syntactically valid proposal cannot replace Scheduler scope
+      // or its immutable wake binding. Restore the original after each case.
+      const setRefs = async (refs: unknown[]) => {
+        await sql`UPDATE jobs SET payload_json=${sql.json({ ...payload, trigger: {
+          ...payload.trigger, recovery_refs: refs,
+        } } as never)} WHERE id=${hubId}`;
+      };
+      for (const [label, refs] of [
+        ["missing frozen grant", []],
+        ["ambiguous frozen grant", [grant, grant]],
+        ["malformed frozen grant", [{ ...grant, extra_authority: true }]],
+        ["cross Canvas frozen grant", [{ ...grant, canvas_id: otherCanvas.canvasId }]],
+        ["cross project frozen grant", [{ ...grant, project_id: otherProject.projectId }]],
+      ] as const) {
+        try {
+          await setRefs([...refs]);
+          const hidden = completionRecoveryInstruction(refs, binding);
+          assert.doesNotMatch(hidden, /"recovery"\s*:/u, label);
+          for (const id of [grant.recovery_ref, grant.target_job_id, grant.target_attempt_id]) {
+            assert.ok(!hidden.includes(id), label + ": must not expose internal identifiers");
+          }
+          await deny(label, proposal, "recovery_not_authorized");
+        } finally { await setRefs([grant]); }
+      }
+      for (const [label, foreign, foreignState] of [
+        ["forged same-scope grant for another Canvas", otherCanvas, otherCanvasState],
+        ["forged same-scope grant for another project", otherProject, otherProjectState],
+      ] as const) {
+        try {
+          const forgedDecision = decisionFor(foreignState);
+          await setRefs([{ ...grant, recovery_ref: foreignState.recovery_ref,
+            target_job_id: foreign.jobId, target_attempt_id: foreign.attemptId,
+            recovery_revision: foreignState.recovery_revision, evidence_sha256: foreignState.evidence_sha256 }]);
+          await deny(label, { recovery: forgedDecision }, "recovery_not_authorized");
+        } finally { await setRefs([grant]); }
+      }
+
+      // Expiry and live evidence change after rendering the otherwise valid
+      // grant. Capture the baseline after injecting each adverse condition.
+      const [original] = await sql`SELECT execution_deadline_at,lease_expires_at FROM jobs WHERE id=${target.jobId}`;
+      try {
+        await sql`UPDATE jobs SET execution_deadline_at=clock_timestamp()-interval '1 second' WHERE id=${target.jobId}`;
+        await deny("expired original deadline", proposal, "recovery_inactive");
+        await sql`UPDATE jobs SET execution_deadline_at=${original.execution_deadline_at} WHERE id=${target.jobId}`;
+        await sql`UPDATE jobs SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=${target.jobId}`;
+        await deny("expired original lease", proposal, "recovery_inactive");
+      } finally {
+        await sql`UPDATE jobs SET execution_deadline_at=${original.execution_deadline_at},
+          lease_expires_at=${original.lease_expires_at} WHERE id=${target.jobId}`;
+      }
+      try {
+        await sql`UPDATE job_usage_ledger SET settlement_status='not_reported' WHERE job_id=${target.jobId}`;
+        await deny("stale live evidence after prompt rendering", proposal, "recovery_stale");
+      } finally {
+        await sql`UPDATE job_usage_ledger SET settlement_status='settled' WHERE job_id=${target.jobId}`;
+      }
+
+      // Direct semantic submission without a matching durable HTTP receipt
+      // is also denied and cannot spend budget or append a terminal event.
+      const bypassKey = randomUUID();
+      const beforeBypass = await protectedState();
+      await assert.rejects(finalApply(hubId, decision, bypassKey), assertCode("recovery_not_authorized"));
+      assert.deepEqual(await protectedState(), beforeBypass);
+      assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${bypassKey}`).length, 0);
+
+      // Positive control: submit the actual rendered JSON, then apply through
+      // the real semantic ingestion transaction, not a fake enqueue port.
+      const beforeExecution = await execution(), beforeBudget = await budget();
+      const key = randomUUID();
+      const accepted = await post(proposal, key);
+      assert.equal(accepted.statusCode, 200, accepted.body);
+      assert.equal(accepted.json().receipt_status, "persisted_deferred");
+      assert.deepEqual((await post(proposal, key)).json(), accepted.json());
+      assert.deepEqual(await execution(), beforeExecution);
+      assert.deepEqual(await budget(), beforeBudget);
+      const beforeEffects = await sql`SELECT status FROM job_attempt_effects WHERE job_id=${target.jobId} ORDER BY effect_id`;
+      assert.deepEqual(beforeEffects.map(row => row.status), ["unknown", "unknown"]);
+      const foreignBefore = await sql`SELECT to_jsonb(e) AS row FROM job_attempt_effects e
+        WHERE job_id=ANY(${[otherCanvas.jobId, otherProject.jobId]}::uuid[]) ORDER BY id`;
+      await finalApply(hubId, decision, key);
+      const once = await protectedState();
+      await finalApply(hubId, decision, key);
+      assert.deepEqual(await protectedState(), once, "same receipt must be idempotent");
+      assert.deepEqual(await execution(), beforeExecution, "no successor Job or Attempt, no target completion");
+      assert.deepEqual(await budget(), beforeBudget, "reconciliation does not reset or consume execution/model budget");
+      const effects = await sql`SELECT effect_id,status,settlement_json FROM job_attempt_effects
+        WHERE job_id=${target.jobId} ORDER BY effect_id`;
+      assert.equal(effects[0].effect_id, "gateway:1");
+      assert.equal(effects[0].status, "settled");
+      assert.equal(effects[0].settlement_json.reconciled_by, "completion-recovery");
+      assert.equal(effects[1].effect_id, "gateway:unresolved");
+      assert.equal(effects[1].status, "unknown");
+      assert.deepEqual(await sql`SELECT to_jsonb(e) AS row FROM job_attempt_effects e
+        WHERE job_id=ANY(${[otherCanvas.jobId, otherProject.jobId]}::uuid[]) ORDER BY id`, foreignBefore);
+      assert.equal((await readJob(target.jobId)).status, "running");
+      const current = (await recovery.readCompletionRecovery(sql, target.jobId, target.attemptId))!;
+      assert.equal(current.deadline, state.deadline);
+      assert.equal(current.wakes_used, 1);
+      assert.equal(current.status, "needed", "an independently unknown effect still blocks completion");
     });
   } finally {
     // Every failure path (including CREATE/import/migrate/assertion failures) releases all acquired handles.
