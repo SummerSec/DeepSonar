@@ -14,7 +14,7 @@ export type SharedAssetScope = "platform" | "project" | "finding";
  * 不能以裸 Error 落到通用 500。
  */
 export class SharedAssetScopeError extends Error {
-  readonly statusCode = 409;
+  // 只带稳定 code；HTTP 状态由明确处理它的路由决定，避免共用领域层改变其它调用方的响应。
   constructor(readonly code: string) {
     super(code);
     this.name = "SharedAssetScopeError";

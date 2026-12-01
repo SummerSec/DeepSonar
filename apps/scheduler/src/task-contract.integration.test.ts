@@ -225,13 +225,16 @@ if (!testDatabaseUrl) {
         await sql`INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity)
           VALUES (${foreignFinding}, ${otherProjectId}, ${foreignJob}, 'fp-scope-1362', '外部来源', 'high')`;
         const [before] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId}`;
+        const [beforeCanvas] = await sql`SELECT count(*)::int AS n FROM canvases WHERE project_id = ${projectId}`;
         const response = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
           payload: { title: "跨项目种子", content: "跨项目 Finding 不得用于创建任务。", kind: "compose",
             seed_finding_ids: [foreignFinding] } });
         assert.equal(response.statusCode, 409, response.payload);
         assert.equal(response.json().error_code, "asset_finding_not_in_project", "必须给出稳定错误码");
         const [after] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId}`;
+        const [afterCanvas] = await sql`SELECT count(*)::int AS n FROM canvases WHERE project_id = ${projectId}`;
         assert.equal(Number(after.n), Number(before.n), "被拒绝的请求不得留下任务");
+        assert.equal(Number(afterCanvas.n), Number(beforeCanvas.n), "被拒绝的请求也不得留下画布");
       });
       await t.test("explicit bounty mode freezes across the API and warns that unknown rules only permit observations", async () => {
         const submitted = { ...contract(), outcome: { mode: "bounty_submission", rules_status: "unknown" } };
