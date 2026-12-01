@@ -110,6 +110,52 @@ test(
         payload: { rules: { knowledge_retirement_enabled_at: enabledAt } },
       });
       assert.equal(allowed.statusCode, 200, allowed.body);
+
+      // r6：同一条链路上的读回——上面刚把启用日写回为真实时间，这里用知识 GET 确认判定。
+      const projectId = randomUUID();
+      await sql`INSERT INTO projects(id,name) VALUES(${projectId},'retirement-settings')`;
+      const blobHash = "a".repeat(64);
+      await sql`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
+        VALUES(${blobHash},2,'application/json',${`test://${blobHash}`})`;
+      const itemId = randomUUID(), versionId = randomUUID();
+      await sql`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+        VALUES(${itemId},${projectId},'memory','settings-item','设置读回')`;
+      await sql`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+        creator_job_id,creator_attempt_id,sources_json,governance_hash)
+        VALUES(${versionId},${projectId},${itemId},1,${blobHash},NULL,NULL,'[]',${blobHash})`;
+      await sql`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active' WHERE id=${itemId}`;
+
+      const knowledgeReader = auth.generateToken();
+      await sql`INSERT INTO api_tokens (name, subject_type, subject_id, project_id, token_prefix, token_hash, scopes)
+        VALUES ('knowledge-reader','service_account',${randomUUID()},${projectId},
+          ${knowledgeReader.prefix},${knowledgeReader.hash},ARRAY['projects:read'])`;
+      const knowledge = (await import("fastify")).default({ logger: false });
+      knowledge.addHook("onRequest", auth.authHook);
+      const { registerProjectKnowledgeRoutes } = await import("./routes.js");
+      registerProjectKnowledgeRoutes(knowledge, { db: sql, recordAudit: async () => {} });
+      await knowledge.ready();
+      const idleBasis = async (): Promise<string | undefined> => {
+        const res = await knowledge.inject({
+          method: "GET", url: `/projects/${projectId}/knowledge`,
+          headers: { authorization: `Bearer ${knowledgeReader.plaintext}` },
+        });
+        assert.equal(res.statusCode, 200, res.body);
+        const payload = res.json() as { items?: Array<{ id?: string; eligibility?: { idle_basis?: unknown } }> };
+        const row = (payload.items ?? []).find((entry) => entry.id === itemId);
+        assert.ok(row, "条目必须出现在知识列表里");
+        const basis = row?.eligibility?.idle_basis;
+        return typeof basis === "string" ? basis : undefined;
+      };
+      assert.equal(await idleBasis(), "confirmed", "写入启用日后知识 GET 必须读到已核实");
+
+      const clearedAgain = await authed.inject({
+        method: "PATCH", url: "/global-settings",
+        headers: { authorization: `Bearer ${writer.plaintext}` },
+        payload: { rules: { knowledge_retirement_enabled_at: null } },
+      });
+      assert.equal(clearedAgain.statusCode, 200, clearedAgain.body);
+      assert.equal(await idleBasis(), "provisional", "清空启用日后必须回到未核实");
+      await knowledge.close();
       await authed.close();
     } finally {
       if (close) await close();
