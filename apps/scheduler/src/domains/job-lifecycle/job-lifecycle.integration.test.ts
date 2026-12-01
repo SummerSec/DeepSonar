@@ -150,9 +150,25 @@ if (!testDatabaseUrl) {
       assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === expiredProgressId), true,
         "窗口内但已超预算的进度标记仍必须收口");
 
+      // r13：拷贝「进行中」时基础预算不得先收口（否则长拷贝永远等不到完成）。
+      const copyActiveId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '400 seconds',
+                payload_json = ${sql.json({ provision_copy_active_at: new Date(Date.now() - 10_000).toISOString() })}
+                WHERE id = ${copyActiveId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === copyActiveId), false,
+        "拷贝进行中且未超两倍预算时不得按基础预算收口");
+
+      // 但「进行中」同样受 2× 绝对截止约束：超了必须收口。
+      const copyActiveExpiredId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '700 seconds',
+                payload_json = ${sql.json({ provision_copy_active_at: new Date(Date.now() - 5_000).toISOString() })}
+                WHERE id = ${copyActiveExpiredId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === copyActiveExpiredId), true,
+        "总时长超过两倍预算时，进行中的拷贝也必须收口");
+
       // 这些夹具是 claimed 状态，留到后面会让整生命周期断言从 Set(2) 变 Set(3)，用完即删。
       await sql`DELETE FROM jobs WHERE id = ANY(${
-        [progressId, heartbeatOnlyId, futureMarkerId, runawayId, expiredProgressId]
+        [progressId, heartbeatOnlyId, futureMarkerId, runawayId, expiredProgressId, copyActiveId, copyActiveExpiredId]
       }::uuid[])`;
 
       const waitingFreshId = await insertJob("waiting_human");

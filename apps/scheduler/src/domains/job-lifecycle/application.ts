@@ -281,6 +281,12 @@ export function createSqlJobLifecycleApplication(
                    AND (payload_json #>> '{provision_progress_at}')::timestamptz <= now()
                    AND (payload_json #>> '{provision_progress_at}')::timestamptz >= claimed_at
                    THEN (payload_json #>> '{provision_progress_at}')::timestamptz END,
+              -- 拷贝进行中（尚未完成）也算「进度起点」：否则基础预算会在长拷贝完成前先收口（#1315 r13）。
+              CASE WHEN payload_json #>> '{provision_copy_active_at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+                    AND pg_input_is_valid(payload_json #>> '{provision_copy_active_at}', 'timestamptz')
+                   AND (payload_json #>> '{provision_copy_active_at}')::timestamptz <= now()
+                   AND (payload_json #>> '{provision_copy_active_at}')::timestamptz >= claimed_at
+                   THEN (payload_json #>> '{provision_copy_active_at}')::timestamptz END,
               claimed_at)) + (
               COALESCE(
                 NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),

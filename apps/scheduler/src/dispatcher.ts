@@ -1070,9 +1070,9 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     const frozenAssets = snapshot.shared_assets ?? [];
     if (useReal && frozenAssets.length > 0) {
       // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算，#1315）。
-      const noteCopyProgress = async (): Promise<void> => {
+      const noteCopyProgress = async (field = 'provision_progress_at'): Promise<void> => {
         await sql`UPDATE jobs SET payload_json = payload_json || jsonb_build_object(
-                    'provision_progress_at', ${new Date().toISOString()}::text)
+                    ${field}::text, ${new Date().toISOString()}::text)
                   WHERE id = ${jobId} AND status IN ('claimed','provisioning')`;
       };
       // 评审：等待（拿锁）与失败都不能被记成「拷贝有进展」。进度只由 prepare 的
@@ -1103,7 +1103,9 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
             assets: frozenAssets as unknown as Array<Record<string, unknown>>,
           }),
           // 只有拷贝真的完成才写进度：发起不算、失败不算，避免虚假续期。
-          onProgress: (phase) => { if (phase === "copy_completed") void noteCopyProgress().catch(() => {}); },
+          // 发起记「拷贝进行中」（避免按基础预算误收），完成才记真实进度，失败都不写。
+          onProgress: (phase) => { void noteCopyProgress(
+            phase === "copy_completed" ? 'provision_progress_at' : 'provision_copy_active_at').catch(() => {}); },
         });
       } finally {}
     }
