@@ -22,6 +22,42 @@ test("#1321 闲置从启用日与版本落地日的较晚者起算，不追溯�
   assert.equal(effective.idle_status, "unproven");
 });
 
+test("#1321 已核实启用日下，阅读不重置 365 天时钟：364 天未满、365 天满期", () => {
+  const day = 86_400_000;
+  const enabledAt = new Date("2026-01-01T00:00:00.000Z");
+  const context = { at: enabledAt, provisional: false };
+  // knowledgeEligibility 只接受「版本落地日 / 最后一次显式成功评价」两个时间锚，
+  // 没有任何"最近阅读"入参——所以一次阅读在结构上就不可能重置闲置时钟。
+  const base = {
+    negativeDistinctTasks: 0,
+    versionCreatedAt: enabledAt,
+    lastSuccessAt: null,
+    hasFeedback: true,
+    effectiveAt: context,
+  };
+  const d364 = knowledgeEligibility({ ...base, now: new Date(enabledAt.getTime() + 364 * day) });
+  assert.equal(d364.idle_days, 364);
+  assert.equal(d364.idle_basis, "confirmed");
+  assert.equal(d364.idle_status, "unproven", "只有阅读、没有确认采用时只给天数，不给满期结论");
+  const d365 = knowledgeEligibility({ ...base, now: new Date(enabledAt.getTime() + 365 * day) });
+  assert.equal(d365.idle_days, 365);
+  assert.equal(d365.idle_status, "unproven", "没有成功评价证据时，满 365 天也不得判为确定闲置");
+  // 反向对照：一次显式成功评价会把时钟推到评价时间，之后重新计时。
+  const recent = knowledgeEligibility({
+    ...base, lastSuccessAt: new Date(enabledAt.getTime() + 360 * day),
+    now: new Date(enabledAt.getTime() + 365 * day),
+  });
+  assert.equal(recent.idle_days, 5, "成功评价会重置时钟（5 天），而不是继续累计 365 天");
+  assert.equal(recent.idle_status, "not_elapsed");
+  // 唯一能判满期的情形：最后一次显式成功评价本身已在 365 天前。
+  const stale = knowledgeEligibility({
+    ...base, lastSuccessAt: enabledAt,
+    now: new Date(enabledAt.getTime() + 365 * day),
+  });
+  assert.equal(stale.idle_status, "elapsed", "成功评价在 365 天前才判满期");
+  assert.equal(stale.idle_days, 365);
+});
+
 test("#1321 第 364 天不算满期，第 365 天算满期", () => {
   const base = { negativeDistinctTasks: 0, versionCreatedAt: at("2025-12-02T00:00:00.000Z"), lastSuccessAt: null,
     hasFeedback: true };
