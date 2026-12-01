@@ -206,9 +206,8 @@ export function TaskOverview({
           <OverviewStat
             label="冲突"
             value={outcome.conflict_count}
-            hint="支持与反驳并存"
+            hint="支持与反驳并存（暂无可下钻的冲突视图）"
             tone={outcome.conflict_count > 0 ? "crit" : "neutral"}
-            onClick={onOpenStat ? () => onOpenStat("conflict") : undefined}
           />
         </section>
 
