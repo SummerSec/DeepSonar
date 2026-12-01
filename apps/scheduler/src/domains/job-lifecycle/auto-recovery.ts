@@ -197,6 +197,12 @@ export async function reconcileAutoRecovery(
       AND EXISTS (
         SELECT 1 FROM job_attempts x WHERE x.job_id = j.id
           AND x.status IN ('failed','timeout','orphan','cancelled'))
+      -- #1336：候选必须绑定已记录的 PTY 传输中断；非 PTY 终止、未知原因保持原终态。
+      AND (COALESCE(j.error,'') LIKE '%OPENSANDBOX_PTY_%'
+           OR EXISTS (
+             SELECT 1 FROM job_attempts p WHERE p.job_id = j.id
+               AND (COALESCE(p.error,'') LIKE '%OPENSANDBOX_PTY_%'
+                    OR COALESCE(p.outcome_json->>'reason','') LIKE '%OPENSANDBOX_PTY_%')))
       -- 与 readRecoveryFacts 同口径：许可之后若有释放审计，说明上次入队被拒，仍可再试。
       AND NOT EXISTS (
         SELECT 1 FROM audit_logs a WHERE a.resource_type = 'job'
