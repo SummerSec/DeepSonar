@@ -110,9 +110,20 @@ print(json.dumps(files))`;
 
 /** New sandbox only, before any Agent starts. Never applies modes to managed inputs or directories. */
 export async function restoreCheckpointFiles(host:RuntimeHost,requestId:string,input:HumanCheckpointManifest['files']) {
+  return restoreVerifiedCheckpointFiles(host,input,file=>readCheckpointFile(requestId,file));
+}
+
+/** Same bounded destination verification for different private blob stores.
+ * The caller owns the continuation/Attempt authorization and new sandbox. */
+export async function restoreVerifiedCheckpointFiles(host:RuntimeHost,input:HumanCheckpointManifest['files'],
+  read:(file:HumanCheckpointManifest['files'][number])=>Promise<Buffer>) {
   const files=CheckpointFiles.parse(input);
   const restored=[];
-  for(const file of files) restored.push({file,bytes:await readCheckpointFile(requestId,file)});
+  for(const file of files) {
+    const bytes=await read(file);
+    if(bytes.length!==file.bytes||checkpointHash(bytes)!==file.sha256) throw new Error("HUMAN_CHECKPOINT_HASH_MISMATCH");
+    restored.push({file,bytes});
+  }
   if(files.length===0) return restored;
   const script=`import os,sys,json,stat,hashlib
 files=json.loads(sys.argv[1])

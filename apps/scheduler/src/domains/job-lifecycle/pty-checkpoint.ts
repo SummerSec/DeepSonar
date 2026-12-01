@@ -2,7 +2,7 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { mkdir, lstat, open, readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { projectNativeHumanSession, type RuntimeHost, type SessionBundle } from "@deepsonar/runtime-sandbox";
+import { projectNativeHumanSession, type RuntimeHost, type SessionBundle, type NativeHumanSession } from "@deepsonar/runtime-sandbox";
 import { config } from "../../config.js";
 import type { sql } from "../../db.js";
 import { readRuntimeProcessEvidence } from "../../runtime-process-evidence.js";
@@ -25,6 +25,7 @@ const Manifest=z.object({
   deadline:z.string(),session:Bytes,files:CheckpointFiles,
 }).strict();
 type Manifest=z.infer<typeof Manifest>;
+type Material = { manifest: Manifest; nativeSession: NativeHumanSession; readFile: (file: Manifest["files"][number]) => Promise<Buffer> };
 type Owner={jobId:string;attemptId:string;sandboxId:string;sessionId:string};
 type Capture=Owner & {host:RuntimeHost;readSession:()=>Promise<SessionBundle>;processBaseline?:readonly string[];
   excludedPaths:readonly string[];secrets:readonly string[]};
@@ -90,10 +91,11 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
     c.target_json,a.session_id,a.sandbox_id AS attempt_sandbox
     FROM jobs j JOIN canvases c ON c.id=j.canvas_id AND c.project_id=j.project_id
       JOIN job_attempts a ON a.job_id=j.id AND a.id=${input.attemptId}
-    WHERE j.id=${input.jobId} AND j.status=${terminal?"failed":"running"}
+    WHERE j.id=${input.jobId} AND j.status=${terminal?"failed":"running"} AND c.status='active'
       AND a.status=${terminal?"failed":"active"} AND a.attempt_no=1 AND NOT a.cancel_requested
       AND a.sandbox_id=${input.sandboxId} AND a.session_id=${input.sessionId}
-      AND (${terminal}::boolean OR j.sandbox_id=${input.sandboxId})
+      AND ((${terminal}::boolean AND j.sandbox_id IS NULL AND a.phase='terminal')
+        OR (NOT ${terminal}::boolean AND j.sandbox_id=${input.sandboxId}))
       AND j.execution_deadline_at>clock_timestamp()
       AND NOT EXISTS(SELECT 1 FROM job_attempts newer WHERE newer.job_id=j.id AND newer.attempt_no>1)
       AND NOT EXISTS(SELECT 1 FROM human_requests h WHERE h.job_id=j.id)
@@ -103,7 +105,11 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
         AND e.effect_id='agent_run:1' AND e.effect_kind='agent_run' AND e.status=${terminal?"settled":"effect_pending"})
       AND NOT EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id
         AND NOT(e.attempt_id=a.id AND e.effect_kind='agent_run' AND e.effect_id='agent_run:1')
-        AND e.status<>'settled')
+        AND (e.status<>'settled' OR e.attempt_id<>a.id OR e.effect_kind NOT IN ('provision','gateway_model_request')))
+      AND NOT EXISTS(SELECT 1 FROM job_usage_ledger l WHERE l.job_id=j.id
+        AND (l.settlement_status<>'settled' OR l.attempt_id<>a.id OR l.project_id<>j.project_id
+          OR NOT EXISTS(SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND e.attempt_id=l.attempt_id
+            AND e.effect_id=l.effect_id AND e.effect_kind='gateway_model_request' AND e.status='settled')))
       AND NOT EXISTS(SELECT 1 FROM job_attempt_effects e LEFT JOIN job_usage_ledger l
         ON l.job_id=e.job_id AND l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
         WHERE e.job_id=j.id AND e.effect_kind='gateway_model_request'
@@ -118,6 +124,36 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
   const d=observation.observation;
   if(d.source!=="opensandbox_pty"||d.phase!=="stream"||!["transport_error","transport_closed"].includes(d.termination)
     ||d.host_kill_requested!==false||d.close_requested!==false||d.exit_code!==null) return null;
+  // The sealed artifact itself must never become a bypass around the exact
+  // cleanup gate. Verify the writer's fence, settlement and revoked ownership.
+  if(terminal) {
+    const [clean]=await db`SELECT e.id FROM job_attempt_effects e
+      JOIN audit_logs l ON l.id::text=e.intent_json->>'host_cleanup_audit_id'
+      WHERE e.job_id=${input.jobId} AND e.attempt_id=${input.attemptId} AND e.effect_kind='agent_run'
+        AND e.effect_id='agent_run:1' AND e.status='settled'
+        AND e.resource_identity_json->>'sandbox_id'=${input.sandboxId}
+        AND l.project_id=${String(row.project_id)} AND l.resource_type='job' AND l.resource_id=${input.jobId}
+        AND l.actor_type='system' AND l.actor_id='scheduler' AND l.result='ok' AND l.action='job.runtime_cleanup'
+        AND l.after_json->>'schema'='deepsonar.runtime-cleanup/v1' AND l.after_json->>'outcome'='confirmed'
+        AND l.after_json->>'job_id'=${input.jobId} AND l.after_json->>'attempt_id'=${input.attemptId}
+        AND l.after_json->>'sandbox_id'=${input.sandboxId} AND l.after_json->>'effect_id'=e.effect_id
+        AND l.after_json->>'observation_audit_id'=${String(observation.audit_id)}
+        AND e.intent_json->'host_cleanup'->>'schema'='deepsonar.runtime-cleanup/v1'
+        AND e.intent_json->'host_cleanup'->>'state'='confirmed'
+        AND e.intent_json->'host_cleanup'->>'attempt_id'=${input.attemptId}
+        AND e.intent_json->'host_cleanup'->>'sandbox_id'=${input.sandboxId}
+        AND e.intent_json->'host_cleanup'->>'observation_audit_id'=${String(observation.audit_id)}
+        AND e.settlement_json->>'result'='applied_run_terminated'
+        AND e.settlement_json->>'reconciled_by'='runtime-process-cleanup'
+        AND e.settlement_json->'sandbox_destroyed'='true'::jsonb
+        AND e.settlement_json->'runtime_grants_revoked'='true'::jsonb
+        AND e.settlement_json->>'cleanup_audit_id'=l.id::text
+        AND NOT EXISTS(SELECT 1 FROM worker_sandbox_leases w WHERE w.sandbox_id=${input.sandboxId}
+          OR w.job_id=${input.jobId} OR w.attempt_id=${input.attemptId})
+        AND NOT EXISTS(SELECT 1 FROM job_tokens t WHERE t.job_id=e.job_id AND t.status='active')
+        AND NOT EXISTS(SELECT 1 FROM job_capability_tokens t WHERE t.job_id=e.job_id AND t.revoked_at IS NULL)`;
+    if(!clean) return null;
+  }
   const cli=row.agent_snapshot_json?.agent_cli,version=row.agent_snapshot_json?.agent_runtime?.adapter_version;
   if(!["pi","claude-code"].includes(cli)||typeof version!=="string") return null;
   // Bound the independent execution ledger before and after quiescence.
@@ -129,7 +165,9 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
   if(effects.length>4096||usage.length>4096||events.length>4096) return null;
   // No accepted terminal or business submission is eligible for this first
   // checkpoint cohort. A complete effect ledger still is not replay authority.
-  if(events.some(e=>["done","human","hub_decision","fact","finding","plan","plan_result"].includes(String(e.type)))) return null;
+  // No business event (including knowledge and control receipts) is yet
+  // proved safe for this cohort. Unknown future event types also fail closed.
+  if(events.length!==0) return null;
   return {job_id:input.jobId,attempt_id:input.attemptId,sandbox_id:input.sandboxId,session_id:input.sessionId,
     project_id:String(row.project_id),canvas_id:String(row.canvas_id),cli,adapter_version:version,
     snapshot_sha256:controlInputDigest(row.agent_snapshot_json),payload_sha256:controlInputDigest(row.payload_json),
@@ -207,9 +245,10 @@ export async function sealPtyCheckpoint(db:typeof sql,input:Capture):Promise<boo
   }
 }
 
-/** Read-only revalidation for the original failed owner, before any enqueue.
- * Does not prove cleanup or authorize an execution. */
-export async function readPtyCheckpoint(db:typeof sql,input:Owner):Promise<Manifest|null> {
+/** Read-only verified restoration material for the original failed owner.
+ * This is not a successor grant: the consumer must atomically claim a new
+ * execution and revalidate that owner before uploading or importing anything. */
+export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner):Promise<Material|null> {
   try {
     const current=await captureBoundary(db,input,true);
     if(!current) return null;
@@ -224,8 +263,19 @@ export async function readPtyCheckpoint(db:typeof sql,input:Owner):Promise<Manif
       if(manifest[key as keyof Manifest]!==value) return null;
     }
     const dir=directory(input.jobId,input.attemptId,manifest.checkpoint_id);
-    await readBlob(dir,manifest.session);
-    for(const file of manifest.files) await readBlob(dir,file);
-    return manifest;
+    const content=(await readBlob(dir,manifest.session)).toString("utf8");
+    const projected=projectNativeHumanSession(manifest.cli,manifest.adapter_version,manifest.session_id,content);
+    if(projected.status!=="supported"||projected.content!==content) return null;
+    const readFile=async(file:Manifest["files"][number])=>{
+      if(!manifest.files.some(entry=>entry.path===file.path&&entry.bytes===file.bytes&&entry.sha256===file.sha256&&entry.mode===file.mode))
+        throw new Error("PTY_CHECKPOINT_FILE_NOT_BOUND");
+      return readBlob(dir,file);
+    };
+    for(const file of manifest.files) await readFile(file);
+    return {manifest,nativeSession:{cli:manifest.cli,version:manifest.adapter_version,sessionId:manifest.session_id,content},readFile};
   } catch {return null;}
+}
+
+export async function readPtyCheckpoint(db:typeof sql,input:Owner):Promise<Manifest|null> {
+  return (await readPtyCheckpointMaterial(db,input))?.manifest ?? null;
 }

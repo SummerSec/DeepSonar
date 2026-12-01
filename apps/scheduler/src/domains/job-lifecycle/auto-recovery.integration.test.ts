@@ -299,14 +299,16 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
   process.env.AGENT_MODE="fake";
   const { withKnowledgeDatabase,seedKnowledgeJob }=await import("../project-knowledge/test-support.js");
   const { persistPreparedJob }=await import("../../job-creation.js");
-  const { createAttempt,beginEffect,updateAttemptSession,updateAttemptResource }=await import("../job-attempt/application.js");
+  const { createAttempt,beginEffect,updateAttemptSession,updateAttemptResource,settleAttemptTerminal }=await import("../job-attempt/application.js");
+  const { createSqlJobLifecycleApplication }=await import("./application.js");
   const { recordRuntimeProcessEvidence }=await import("../../runtime-process-evidence.js");
-  const { sealPtyCheckpoint,readPtyCheckpoint,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
-  const { checkpointHash }=await import("../job-control/human-checkpoint-files.js");
+  const { sealPtyCheckpoint,readPtyCheckpoint,readPtyCheckpointMaterial,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
+  const { checkpointHash,restoreVerifiedCheckpointFiles }=await import("../job-control/human-checkpoint-files.js");
   const { checkpointGuardFixture }=await import("../job-control/human-checkpoint-fixture.js");
   const { destroyObservedRuntime }=await import("../../runtime-process-cleanup.js");
   const { config }=await import("../../config.js");
-  const { mkdtemp,rm,writeFile }=await import("node:fs/promises");
+  const { mkdtemp,rm,writeFile,mkdir,readFile,lstat }=await import("node:fs/promises");
+  const { spawnSync }=await import("node:child_process");
   const { tmpdir }=await import("node:os");
   const { join }=await import("node:path");
   const root=await mkdtemp(join(tmpdir(),"pty-checkpoint-"));
@@ -355,24 +357,65 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         readSession:async()=>{reads++;return {cli:"pi" as const,sessionId,artifacts:[{name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:native}]};}};
       assert.equal(await sealPtyCheckpoint(tx,{...input,attemptId:randomUUID()}),false);
       assert.equal(await sealPtyCheckpoint(tx,{...input,secrets:["local notes"]}),false);
+      // A business receipt / unrecognized event is not evidence of idempotency.
+      for(const type of ["knowledge","control_receipt","future_business_event"]) {
+        const eventId=randomUUID();
+        await db`INSERT INTO events(job_id,event_id,job_seq,attempt_id,type) VALUES(${jobId},${eventId},1,${attemptId},${type})`;
+        assert.equal(await sealPtyCheckpoint(tx,input),false,type);
+        await db`DELETE FROM events WHERE job_id=${jobId} AND event_id=${eventId}`;
+      }
+      const effectId="canvas_delivery:unproven";
+      await db`INSERT INTO job_attempt_effects(job_id,attempt_id,effect_id,effect_kind,status)
+        VALUES(${jobId},${attemptId},${effectId},'canvas_delivery','settled')`;
+      assert.equal(await sealPtyCheckpoint(tx,input),false,"settled business delivery is still not eligible");
+      await db`DELETE FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id=${effectId}`;
       assert.equal(await sealPtyCheckpoint(tx,input),true);
       assert.ok(reads>=2);
       assert.equal(await sealPtyCheckpoint(tx,input),false,"one seal per original Job");
       assert.equal(await readPtyCheckpoint(tx,input),null,"capture is not old-owner cleanup");
-      await db`UPDATE jobs SET status='failed',error=${PTY} WHERE id=${jobId}`;
-      await db`UPDATE job_attempts SET status='failed',phase='terminal',error=${PTY} WHERE id=${attemptId}`;
-      await db`UPDATE job_attempt_effects SET status='unknown',settlement_json=${db.json({job_status:"failed"})} WHERE attempt_id=${attemptId}`;
+      // Actual lifecycle terminal writers, not hand-authored successful cleanup.
+      await db.begin(async raw=>{
+        const locked=raw as unknown as typeof tx;
+        assert.ok(await createSqlJobLifecycleApplication(locked).failExecution(jobId,PTY));
+        assert.ok(await settleAttemptTerminal(locked,jobId,"failed",{reason:"transport"},PTY));
+      });
+      assert.equal(await readPtyCheckpointMaterial(tx,input),null,"terminal label alone is not cleanup");
+      assert.equal(await destroyObservedRuntime(tx,{destroy:async()=>{throw new Error("destroy failed");}},{jobId,attemptId,sandboxId}),false);
+      assert.equal(await readPtyCheckpointMaterial(tx,input),null,"failed cleanup cannot read restore material");
       assert.equal(await destroyObservedRuntime(tx,{destroy:async()=>{}},{jobId,attemptId,sandboxId}),true);
       const manifest=await readPtyCheckpoint(tx,input);
       assert.ok(manifest);
       assert.equal(manifest.session_id,sessionId);
       assert.equal(manifest.files[0]?.path,"notes.txt");
+      const material=await readPtyCheckpointMaterial(tx,input);
+      assert.ok(material);
+      assert.equal(material.nativeSession.sessionId,sessionId);
+      assert.match(material.nativeSession.content,/The note is present/);
+      assert.equal((await material.readFile(manifest.files[0]!)).toString(),bytes.toString());
+      await assert.rejects(material.readFile({...manifest.files[0]!,path:"foreign.txt"}),/PTY_CHECKPOINT_FILE_NOT_BOUND/);
+      // Exercise the existing real Linux destination validation with the new
+      // private checkpoint store; this is not a Dispatcher launch or an approval.
+      if(process.platform!=="win32") {
+        const dest=join(root,"restored");
+        await mkdir(dest);
+        const newHost={
+          run:async(command:string)=>{
+            const out=spawnSync("/bin/sh",["-c",command.replaceAll("/workspace",dest)],{encoding:"utf8",timeout:5000});
+            return {exitCode:out.status??1,stdout:out.stdout,stderr:out.stderr};
+          },
+          uploadFile:async(content:Buffer,file:string)=>writeFile(file.replace("/workspace",dest),content),
+        } as unknown as import("@deepsonar/runtime-sandbox").RuntimeHost;
+        await restoreVerifiedCheckpointFiles(newHost,material.manifest.files,material.readFile);
+        assert.equal((await readFile(join(dest,"notes.txt"))).toString(),bytes.toString());
+        assert.equal((await lstat(join(dest,"notes.txt"))).mode&0o777,0o600);
+      }
       const { readRecoveryFacts }=await import("./auto-recovery.js");
       assert.equal((await readRecoveryFacts(tx,jobId))?.checkpointVerified,true);
       const { requeuePtyRecovery }=await import("../job-control/rerun.js");
       assert.equal((await requeuePtyRecovery(tx,jobId,attemptId)).kind,"not_resumable","no execution authorization from checkpoint alone");
       const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
       await writeFile(file,"tampered");
+      await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
       assert.equal(await readPtyCheckpoint(tx,input),null);
       assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
       assert.equal((await db`SELECT status FROM jobs WHERE id=${jobId}`)[0].status,"failed");
