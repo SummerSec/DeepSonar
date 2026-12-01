@@ -1,5 +1,6 @@
 import { lockContinuationBudget } from "./continuation-budget.js";
 import { readRecoveryFacts, recoveryAdmission, RECOVERY_RESUMED_ACTION } from "../job-lifecycle/auto-recovery.js";
+import { revokePtyContinuationConsent } from "../job-lifecycle/pty-continuation-consent.js";
 
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
 import { freezeSnapshotEnvironment, readFrozenEnvironment, type FrozenEnvironment } from "../../snapshot-environment.js";
@@ -664,7 +665,10 @@ async function requeueJobInternal(
     });
     if (!transitioned) throw new RecoveryTransitionError(jobId, status, provenance);
     // #1181: only the explicit host recovery entry retains its original hard deadline.
-    if (!recoveryAttemptId) await tx`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${jobId}`;
+    if (!recoveryAttemptId) {
+      await revokePtyContinuationConsent(tx, jobId, String(job.project_id));
+      await tx`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${jobId}`;
+    }
     if(continuation?.request) {
       const [latest]=await tx`SELECT id,attempt_no FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
       const generationId=randomUUID();

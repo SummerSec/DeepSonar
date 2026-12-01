@@ -450,3 +450,7 @@ GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项
 ## 模型用量待确认投影（#1082）
 
 FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布过滤与时间窗口。`models` 增加 `settled`、`unknown`、`not_reported` 计数，`unconfirmed_models` 按未确认请求数降序返回最多 8 个 Provider/model/workload 项。原 Token 排名与总计继续独立返回，零 Token 项可进入待确认表。字段、注意力成本与验收入口见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#模型用量待确认看板1082)，无数据库或写 API 变化。最终 SHA Actions 待验。
+
+### 创建期 PTY 续做许可（#1181）
+
+`POST /jobs` 可选 `pty_continuation: "checkpoint_once"`。仅真实认证的 admin 用户、新建显式 `network_policy.allow_egress=false` 的 explore/analyze/review 候选；内部调用、API token、其他角色、历史导入和任意 payload 字段不产生许可。拒绝前不创建 Job/Canvas；事务内重新检查授权并把不可变许可审计与新 Job 原子提交。显式手动重跑作废原许可。该字段仅记录意图，不启动自动恢复；合法 checkpoint/生命周期消费仍待实现，原 effect `never` 不变。机器契约以 OpenAPI 和真实 HTTP/PG 回归为准，最终 SHA Actions 待验。

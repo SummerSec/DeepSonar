@@ -55,6 +55,7 @@ import {
   type RequeueJobResult,
 } from "./rerun.js";
 import { taskContractPreflight } from "../../task-contract-preflight.js";
+import { PTY_CONSENT_MODE, ptyConsentActorId, ptyConsentScopeEligible, PtyContinuationConsentError } from "../job-lifecycle/pty-continuation-consent.js";
 import type { TargetAuthorizationSnapshot } from "../target-authorization/contract.js";
 
 const CreateJobBody = z.object({
@@ -66,6 +67,7 @@ const CreateJobBody = z.object({
   timeout_sec: z.number().int().positive().optional(),
   stall_sec: z.number().int().min(0).max(172_800).optional(),
   max_requests: z.number().int().min(0).max(1_000_000).optional(),
+  pty_continuation: z.literal(PTY_CONSENT_MODE).optional(),
 });
 const PriorityBody = z.object({ priority: z.number().int() });
 const STREAMABLE_JOB_STATUSES = new Set(["running", "waiting_human"]);
@@ -148,6 +150,9 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       });
     }
     const projectId = scoped.projectId ?? body.project_id;
+    const consentActorId = body.pty_continuation ? ptyConsentActorId(req.actor, projectId) : null;
+    if (body.pty_continuation && !consentActorId) return reply.code(403).send({ error: "PTY 续做许可需要已认证管理员用户", error_code: "PTY_CONTINUATION_CONSENT_DENIED" });
+    if (body.pty_continuation && !ptyConsentScopeEligible(body.type, body.payload)) return reply.code(409).send({ error: "当前任务不属于显式离线续做候选", error_code: "PTY_CONTINUATION_CONSENT_DENIED" });
     const reviewRequest = body.payload.goal_review === undefined ? undefined : TaskGoalReviewRequest.safeParse(body.payload.goal_review);
     if (reviewRequest && !reviewRequest.success) return reply.code(400).send({
       error: "目标评审请求结构无效。", error_code: "GOAL_REVIEW_REQUEST_INVALID", field: "payload.goal_review",
@@ -224,7 +229,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         task_contract_blockers: preflight.blockers,
       });
     }
-    let canvasId: string;
+    let canvasId: string | undefined;
     try {
       if (reviewRequest?.success) {
         const [source] = reviewRequest.data.finding_id ? await sql`SELECT c.id FROM findings f JOIN jobs j ON j.id=f.job_id
@@ -242,7 +247,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         });
         canvasId = String(source.id);
         payload.goal_review = reviewRequest.data;
-      } else {
+      } else if (!consentActorId) {
         canvasId = await ensureCanvasForTask({ projectId, title: body.title ?? `${body.type} 任务`, target: { type: body.type, ...payload } });
       }
     } catch (error) {
@@ -262,10 +267,13 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         stallSec: body.stall_sec,
         maxRequests: body.max_requests,
         targetAuthorization,
-      });
+        ...(consentActorId ? { ptyContinuationConsentActorId: consentActorId } : {}),
+      }, consentActorId ? { projectId, title: body.title ?? `${body.type} 任务`, target: { type: body.type, ...payload } } : undefined);
       if (duplicated) return reply.code(409).send({ error: "冲突的活动 Job 已存在" });
       return reply.code(201).send(job);
     } catch (error) {
+      if (error instanceof PtyContinuationConsentError) return reply.code(409).send({ error: "创建期续做许可无法确认；任务未创建", error_code: error.message });
+      if (consentActorId && error instanceof TaskSeedInputError) return reply.code(400).send({ error: error.message, error_code: "TASK_SEEDS_NOT_ALLOWED" });
       if (reviewRequest && error instanceof ControlInputError) return reply.code(409).send({
         error: error.message, error_code: error.code, field: error.path ?? "payload.goal_review", details: error.details,
       });

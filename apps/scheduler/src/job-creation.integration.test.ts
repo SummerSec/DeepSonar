@@ -120,3 +120,70 @@ test("#1181 real Job creation freezes a non-authorizing type policy, ignoring pr
     }
   });
 });
+
+test("#1181 explicit operator consent is bound to creation, not payload or type", async () => {
+  await withKnowledgeDatabase(async db => {
+    const seed = await seedKnowledgeJob(db);
+    const { randomUUID } = await import("node:crypto");
+    const { readPtyContinuationConsent, revokePtyContinuationConsent, ptyConsentActorId,
+      PTY_CONSENT_ACTION, PTY_CONSENT_REVOKED } = await import("./domains/job-lifecycle/pty-continuation-consent.js");
+    const { createAttempt } = await import("./domains/job-attempt/application.js");
+    const actorId = randomUUID();
+    await db`INSERT INTO users(id,username,password_hash,password_salt,role,status)
+      VALUES(${actorId},'pty-fixture-admin','fixture-hash','fixture-salt','admin','active')`;
+    const actor = {type:"user" as const,id:actorId,name:"fixture",role:"admin" as const,projectId:null,scopes:["admin"]};
+    assert.equal(ptyConsentActorId(actor,seed.projectId),actorId);
+    assert.equal(ptyConsentActorId({...actor,type:"api_token"},seed.projectId),null);
+    assert.equal(ptyConsentActorId({...actor,type:"internal"},seed.projectId),null);
+    assert.equal(ptyConsentActorId({...actor,role:"operator"},seed.projectId),null);
+    assert.equal(ptyConsentActorId({...actor,projectId:randomUUID()},seed.projectId),null);
+    const snapshot = {runtime_image:{image_key:"deepsonar-base"},shared_assets:[],
+      platform_tools:["mark_job_done"],network_policy:{allow_egress:false}} as unknown as AgentRuntimeSnapshot;
+    const input = {projectId:seed.projectId,canvasId:seed.canvasId,type:"explore"};
+    const payload = {network_policy:{allow_egress:false},marker:"original"};
+    const create = (actorUserId?:string, type="explore", extra:Record<string,unknown>={}) =>
+      db.begin(raw=>persistPreparedJob(raw as unknown as typeof db,
+        {...input,type,...(actorUserId===undefined?{}:{ptyContinuationConsentActorId:actorUserId})},
+        {snapshot,payload:{...payload,...extra},priority:0}));
+    const normal = await create(undefined,"explore",{pty_continuation:"checkpoint_once",actor_user_id:actorId});
+    assert.equal(await readPtyContinuationConsent(db,String(normal.created.id)),null);
+    const baselineCount = (await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length;
+    for(const [id,type,extra] of [[randomUUID(),"explore",{}],[actorId,"audit",{}],
+      [actorId,"explore",{network_policy:{allow_egress:true}}],[actorId,"explore",{import_origin:{source_job_id:randomUUID()}}]] as const) {
+      await assert.rejects(create(id,type,extra),/PTY_CONTINUATION_CONSENT_DENIED/u);
+      assert.equal((await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length,baselineCount);
+    }
+    const {created} = await create(actorId);
+    const jobId=String(created.id);
+    const grant=await readPtyContinuationConsent(db,jobId);
+    assert.ok(grant);
+    assert.equal(grant.actor_user_id,actorId);
+    assert.equal(grant.max_continuations,1);
+    assert.equal(grant.mode,"checkpoint_once");
+    assert.equal(grant.job_id,jobId);
+    const [stored]=await db`SELECT agent_snapshot_json FROM jobs WHERE id=${jobId}`;
+    assert.equal(stored.agent_snapshot_json.job_replay_policy.replay_policy,"never");
+    const attempt=await db.begin(raw=>createAttempt(raw as unknown as typeof import("./db.js").sql,jobId));
+    assert.equal(attempt.replay_policy,"never");
+    assert.ok(await readPtyContinuationConsent(db,jobId));
+    await db`UPDATE jobs SET payload_json=payload_json || '{"marker":"changed"}' WHERE id=${jobId}`;
+    assert.equal(await readPtyContinuationConsent(db,jobId),null);
+    await db`UPDATE jobs SET payload_json=${db.json(payload)} WHERE id=${jobId}`;
+    assert.ok(await readPtyContinuationConsent(db,jobId));
+    await db`UPDATE users SET status='disabled' WHERE id=${actorId}`;
+    assert.equal(await readPtyContinuationConsent(db,jobId),null);
+    await db`UPDATE users SET status='active' WHERE id=${actorId}`;
+    await db.begin(raw=>revokePtyContinuationConsent(raw as unknown as typeof db,jobId,seed.projectId));
+    assert.equal(await readPtyContinuationConsent(db,jobId),null);
+    const actions=await db`SELECT action FROM audit_logs WHERE resource_type='job' AND resource_id=${jobId} ORDER BY id`;
+    assert.deepEqual(actions.map(row=>row.action),[PTY_CONSENT_ACTION,PTY_CONSENT_REVOKED]);
+    const before=(await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length;
+    await assert.rejects(db.begin(async raw=>{
+      await persistPreparedJob(raw as unknown as typeof db,{...input,ptyContinuationConsentActorId:actorId},
+        {snapshot,payload,priority:0});
+      throw new Error("fixture rollback");
+    }),/fixture rollback/u);
+    assert.equal((await db`SELECT id FROM jobs WHERE project_id=${seed.projectId}`).length,before);
+    assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CONSENT_ACTION} AND project_id=${seed.projectId}`).length,1);
+  });
+});

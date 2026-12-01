@@ -31,7 +31,8 @@ export function replayRuleFor(type: string): ReplayRule {
 }
 
 /** Scheduler-owned declaration; type ceiling is not authority. V1 has no
- * automatic checkpoint/grant producer, so effective permission is never. */
+ * automatic checkpoint/consume protocol, so effective permission is never.
+ * Independent operator consent lives in a scoped append-only receipt. */
 export interface FrozenJobReplayPolicy {
   v: 1;
   job_type: string;

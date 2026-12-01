@@ -1,0 +1,132 @@
+import { z } from "zod";
+import type { Actor } from "../../auth.js";
+import type { sql } from "../../db.js";
+import { controlInputDigest } from "../event-ingestion/control-receipt.js";
+import { readFrozenJobReplayPolicy, replayRuleFor } from "./replay-licence.js";
+
+/**
+ * #1181: independently recorded operator consent for one future checkpoint
+ * continuation. This is NOT permission to replay any prior effect, or proof a
+ * checkpoint exists. No automatic runtime is enabled by this record alone.
+ */
+export const PTY_CONSENT_ACTION = "job.pty_continuation_consent";
+export const PTY_CONSENT_REVOKED = "job.pty_continuation_consent_revoked";
+export const PTY_CONSENT_MODE = "checkpoint_once" as const;
+const Uuid = z.string().uuid();
+const Digest = z.string().regex(/^[a-f0-9]{64}$/u);
+const Consent = z.object({
+  schema: z.literal("deepsonar.pty-continuation-consent/v1"),
+  job_id: Uuid, project_id: Uuid, canvas_id: z.string().min(1).max(512),
+  job_type: z.string().min(1).max(128), actor_user_id: Uuid,
+  snapshot_sha256: Digest, payload_sha256: Digest,
+  timeout_sec: z.number().int().positive(),
+  mode: z.literal(PTY_CONSENT_MODE), max_continuations: z.literal(1),
+  source_attempt_no: z.literal(1),
+}).strict();
+type Consent = z.infer<typeof Consent>;
+type Job = Record<string, unknown>;
+
+export class PtyContinuationConsentError extends Error {
+  constructor() { super("PTY_CONTINUATION_CONSENT_DENIED"); }
+}
+
+export function ptyConsentActorId(actor: Actor | undefined, projectId: string): string | null {
+  if (actor?.type !== "user" || actor.role !== "admin" || !actor.scopes.includes("admin")
+    || (actor.projectId !== null && actor.projectId !== projectId)) return null;
+  const id = Uuid.safeParse(actor.id);
+  return id.success ? id.data : null;
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
+}
+
+/** Explicitly narrow the first cohort; offline is necessary, not sufficient. */
+export function ptyConsentScopeEligible(type: string, payload: unknown): boolean {
+  const p = record(payload);
+  return replayRuleFor(type) === "once" && record(p.network_policy).allow_egress === false
+    && !Object.hasOwn(p, "goal_review") && !Object.hasOwn(p, "import_origin")
+    && !Object.hasOwn(p, "plan_context") && !Object.hasOwn(p, "knowledge_work_id")
+    && !Object.hasOwn(p, "verification_followup") && p.kind !== "compose";
+}
+function eligibleJob(job: Job): boolean {
+  const snapshot = record(job.agent_snapshot_json);
+  const type = String(job.type);
+  return !!job.canvas_id && !job.parent_job_id && !job.finding_id
+    && ptyConsentScopeEligible(type, job.payload_json)
+    && record(snapshot.network_policy).allow_egress === false
+    && readFrozenJobReplayPolicy(snapshot, type)?.type_ceiling === "once"
+    && !snapshot.knowledge_assignment && !snapshot.task_goal_review;
+}
+function binding(job: Job) {
+  return {
+    job_id: String(job.id), project_id: String(job.project_id), canvas_id: String(job.canvas_id),
+    job_type: String(job.type), snapshot_sha256: controlInputDigest(job.agent_snapshot_json),
+    payload_sha256: controlInputDigest(job.payload_json), timeout_sec: Number(job.timeout_sec),
+  };
+}
+
+/** Only the trusted new-Job transaction calls this writer; not a payload field,
+ * Control operation, requeue hook, import hook or backfill. Actor is rechecked
+ * against the DB under lock, and the receipt commits with the original Job. */
+export async function recordPtyContinuationConsent(tx: typeof sql, job: Job, actorUserId: string) {
+  if (!Uuid.safeParse(actorUserId).success || job.status !== "pending" || !eligibleJob(job))
+    throw new PtyContinuationConsentError();
+  const [actor] = await tx`SELECT id FROM users WHERE id=${actorUserId} AND role='admin' AND status='active' FOR SHARE`;
+  const [canvas] = await tx`SELECT c.id FROM canvases c JOIN projects p ON p.id=c.project_id
+    WHERE c.id=${String(job.canvas_id)} AND p.id=${String(job.project_id)} AND p.status='active' FOR SHARE OF c,p`;
+  if (!actor || !canvas) throw new PtyContinuationConsentError();
+  const [prior] = await tx`SELECT id FROM audit_logs WHERE action=${PTY_CONSENT_ACTION}
+    AND resource_type='job' AND resource_id=${String(job.id)} LIMIT 1`;
+  const [attempt] = await tx`SELECT id FROM job_attempts WHERE job_id=${String(job.id)} LIMIT 1`;
+  if (prior || attempt) throw new PtyContinuationConsentError();
+  const consent = Consent.parse({
+    schema: "deepsonar.pty-continuation-consent/v1", ...binding(job),
+    actor_user_id: actorUserId, mode: PTY_CONSENT_MODE, max_continuations: 1, source_attempt_no: 1,
+  });
+  await tx`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+    VALUES('system','scheduler',${PTY_CONSENT_ACTION},${consent.project_id},'job',${consent.job_id},'ok',${tx.json(consent)})`;
+  return consent;
+}
+
+/** Read the exact original receipt. A role/type, arbitrary JSON, foreign
+ * receipt, manual rerun, disabled grantor or changed snapshot never qualifies.
+ * A future consume transaction must also lock/recheck the grantor and the
+ * independently verified checkpoint, live target permission, budgets/effects. */
+export async function readPtyContinuationConsent(db: typeof sql, jobId: string): Promise<Consent | null> {
+  const [job] = await db`SELECT j.* FROM jobs j JOIN canvases c ON c.id=j.canvas_id AND c.project_id=j.project_id
+    JOIN projects p ON p.id=j.project_id AND p.status='active'
+    WHERE j.id=${jobId} AND NOT EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.attempt_no>1)`;
+  if (!job || !eligibleJob(job)) return null;
+  const rows = await db`SELECT a.after_json FROM audit_logs a
+    JOIN users u ON u.id::text=a.after_json->>'actor_user_id' AND u.role='admin' AND u.status='active'
+    WHERE a.action=${PTY_CONSENT_ACTION} AND a.actor_type='system' AND a.actor_id='scheduler'
+      AND a.result='ok' AND a.project_id=${String(job.project_id)} AND a.resource_type='job' AND a.resource_id=${jobId}
+      AND NOT EXISTS(SELECT 1 FROM audit_logs r WHERE r.project_id=a.project_id AND r.resource_type='job'
+        AND r.resource_id=a.resource_id AND r.actor_type='system' AND r.actor_id='scheduler' AND r.result='ok'
+        AND r.action=${PTY_CONSENT_REVOKED})
+    ORDER BY a.id LIMIT 2`;
+  if (rows.length !== 1) return null;
+  const parsed = Consent.safeParse(rows[0].after_json);
+  if (!parsed.success) return null;
+  const expected = binding(job);
+  for (const [key,value] of Object.entries(expected)) {
+    if (parsed.data[key as keyof typeof expected] !== value) return null;
+  }
+  return parsed.data;
+}
+
+/** Called only on successful explicit manual requeue, inside the same Job
+ * transaction. Old consent cannot follow a changed execution generation. */
+export async function revokePtyContinuationConsent(tx: typeof sql, jobId: string, projectId: string) {
+  await tx`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+    SELECT 'system','scheduler',${PTY_CONSENT_REVOKED},${projectId}::uuid,'job',${jobId},'ok',
+      ${tx.json({ schema: "deepsonar.pty-continuation-consent-revoked/v1", job_id: jobId, reason: "explicit_requeue" })}
+    WHERE EXISTS(SELECT 1 FROM audit_logs a WHERE a.action=${PTY_CONSENT_ACTION}
+      AND a.project_id=${projectId} AND a.resource_type='job' AND a.resource_id=${jobId}
+      AND a.actor_type='system' AND a.actor_id='scheduler' AND a.result='ok')
+    AND NOT EXISTS(SELECT 1 FROM audit_logs r WHERE r.action=${PTY_CONSENT_REVOKED}
+      AND r.project_id=${projectId} AND r.resource_type='job' AND r.resource_id=${jobId}
+      AND r.actor_type='system' AND r.actor_id='scheduler' AND r.result='ok')`;
+}

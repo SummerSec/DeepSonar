@@ -5,6 +5,7 @@
 import type { sql } from "../../db.js";
 import { SAFE_REPLAY_EFFECT_KINDS } from "../job-attempt/model.js";
 import { decideReplay, jobReplayPolicyDenial, type ReplayVerdict } from "./replay-licence.js";
+import { readPtyContinuationConsent } from "./pty-continuation-consent.js";
 
 export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
 export const RECOVERY_CLAIMED_ACTION = "job.recovery_claimed";
@@ -21,6 +22,8 @@ export interface RecoveryFacts {
   alreadyResumed: boolean;
   unknownExternalEffect: boolean;
   jobReplayPolicyDenial: string;
+  /** Independent consent is not an executable grant until checkpoint admission exists. */
+  continuationConsent: boolean;
 }
 
 interface FactRow {
@@ -128,6 +131,7 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
       ) AS resumed
     FROM jobs j LEFT JOIN latest ON true WHERE j.id = ${jobId}`;
   if (!row) return null;
+  const consent = await readPtyContinuationConsent(db, jobId);
   return {
     type: String(row.type),
     attemptId: row.attempt_id,
@@ -138,7 +142,8 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
     oldExecutionExited: row.cleanup_confirmed === true,
     alreadyResumed: row.resumed === true || Number(row.attempt_no ?? 1) > 1,
     unknownExternalEffect: row.unknown_effect === true,
-    jobReplayPolicyDenial: jobReplayPolicyDenial(row.agent_snapshot_json, String(row.type)),
+    jobReplayPolicyDenial: consent ? "已记录独立续做许可，但尚无可信自动 checkpoint" : jobReplayPolicyDenial(row.agent_snapshot_json, String(row.type)),
+    continuationConsent: consent !== null,
   };
 }
 
