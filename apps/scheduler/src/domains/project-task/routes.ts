@@ -84,7 +84,8 @@ import { recordTargetAuthorizationGrant, targetAuthorizationRequired } from "../
 import { applyPlanObjectivePatch, PlanObjectivePatch, readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { classifyRetryRetention, retryRetentionGuidance } from "./retry-retention.js";
 import { SharedAssetScopeError } from "../shared-assets/application.js";
-import { classifyProjectEnvironment, normalizeEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
+import { normalizeEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
+import { readProjectEnvironment } from "./project-environment.js";
 
 const CreateProjectBody = z.object({
   name: z.string().min(1),
@@ -315,28 +316,6 @@ async function withProjectJobQuota<T extends Record<string, unknown>>(
 }
 
 
-type ProjectEnvironmentOutcome =
-  | { state: "configured"; value: MergedEnvironment }
-  | { state: "absent" }
-  | { state: "unavailable" };
-
-async function projectTargetEnvironment(
-  db: typeof sql,
-  projectId: string,
-): Promise<ProjectEnvironmentOutcome> {
-  // #1320：默认环境是项目级配置（projects/config_json.target_environment），单一来源。
-  // 读取失败与"未配置"必须分开：读取失败时不能静默按未声明创建任务。
-  try {
-    const [row] = await db<{ env: unknown }[]>`
-      SELECT config_json #> '{target_environment}' AS env
-      FROM projects WHERE id = ${projectId}`;
-    if (!row) return { state: "unavailable" };
-    return classifyProjectEnvironment(row.env);
-  } catch {
-    return { state: "unavailable" };
-  }
-}
-
 export function registerProjectTaskRoutes(app: FastifyInstance): void {
   app.get("/projects", async (req) => {
     const actorProjectId = req.actor?.projectId ?? null;
@@ -487,7 +466,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       // 读取失败必须 fail closed——否则用户已配置默认值时会被悄悄创建成未声明任务。
       let inheritedEnvironment: MergedEnvironment | null = null;
       if (body.environment === undefined) {
-        const lookup = await projectTargetEnvironment(sql, id);
+        const lookup = await readProjectEnvironment(sql, id);
         if (lookup.state === "unavailable") {
           return reply.code(503).send({
             error: "项目默认目标环境读取失败，请稍后重试；不会按未声明创建任务",

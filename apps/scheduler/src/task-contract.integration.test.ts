@@ -27,9 +27,10 @@ if (!testDatabaseUrl) {
       process.env.DEEPSONAR_AUTH_REQUIRED = "true";
       process.env.DEEPSONAR_MASTER_KEY = "00".repeat(32);
       process.env.AGENT_MODE = "fake";
-      const [{ default: Fastify }, { default: websocket }, { migrate, sql }, { registerRoutes }, { generateToken }, { encryptSecret }, { taskContractPreflight }] = await Promise.all([
+      const [{ default: Fastify }, { default: websocket }, { migrate, sql }, { registerRoutes }, { generateToken }, { encryptSecret }, { taskContractPreflight }, { setProjectEnvironmentReaderForTests }] = await Promise.all([
         import("fastify"), import("@fastify/websocket"), import("./db.js"), import("./routes.js"),
         import("./auth.js"), import("./credentials.js"), import("./task-contract-preflight.js"),
+        import("./domains/project-task/project-environment.js"),
       ]);
       endSql = () => sql.end({ timeout: 5 });
       await migrate();
@@ -207,6 +208,23 @@ if (!testDatabaseUrl) {
         const readCleared = await app.inject({ method: "GET", url: `/projects/${projectId}`, headers });
         assert.equal(readCleared.json().target_environment, null, "清除后读侧必须回到未声明");
         assert.equal(await createWith(projectId, {}), undefined, "清除默认环境后必须按未声明处理");
+
+        // 只让默认环境读取失败：不改表结构、不动权限，路由与其余检查保持真实。
+        const [canvasBefore] = await sql`SELECT count(*)::int AS n FROM canvases WHERE project_id = ${projectId}`;
+        const [jobsBeforeSeam] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+        setProjectEnvironmentReaderForTests(async () => ({ state: "unavailable" }));
+        try {
+          const failed = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+            payload: { title: "读取失败（注入）", content: "默认环境读取失败时不得按未声明创建任务。" } });
+          assert.equal(failed.statusCode, 503, failed.payload);
+          assert.match(failed.payload, /project_environment_unavailable/u, "读取失败必须给出稳定错误码");
+        } finally {
+          setProjectEnvironmentReaderForTests(null);
+        }
+        const [canvasAfter] = await sql`SELECT count(*)::int AS n FROM canvases WHERE project_id = ${projectId}`;
+        const [jobsAfterSeam] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+        assert.equal(Number(canvasAfter.n), Number(canvasBefore.n), "读取失败不得新增 Canvas");
+        assert.equal(Number(jobsAfterSeam.n), Number(jobsBeforeSeam.n), "读取失败不得新增 Job");
 
         // 读取失败必须 fail closed：临时让 config_json 读不到，断言 503 而不是按未声明创建。
         const [jobsBefore] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
