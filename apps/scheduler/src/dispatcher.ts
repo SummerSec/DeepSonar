@@ -44,6 +44,7 @@ import {
 } from "./shared-asset-lifecycle.js";
 import { isOfficialRuntimeImageKey, RuntimeImageNotReadyError } from "./runtime-images.js";
 import { noteCopyMarker as noteCopyMarkerForJob } from "./copy-progress-marker.js";
+import { runWithCopyMarkers } from "./copy-progress-wiring.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/index.js";
 import { pendingCompletionRecoveryClaimTarget } from "./domains/job-attempt/recovery.js";
 import { createAttemptLeaseRenewals, renewCurrentAttemptLease } from "./attempt-lease.js";
@@ -1072,13 +1073,12 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (useReal && frozenAssets.length > 0) {
       // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算，#1315）。
       // 复制标记绑定本次 Attempt：finished 只清自己的标记，迟到回调不会抹掉新执行的标记（#1315 r15）。
-      const pendingCopyMarkers: Array<Promise<void>> = [];
       const noteCopyMarker = async (phase: 'started' | 'finished' | 'failed'): Promise<void> => {
         await noteCopyMarkerForJob(sql, { jobId, attemptId: attemptId ?? null, phase });
       };
       // 评审：等待（拿锁）与失败都不能被记成「拷贝有进展」。进度只由 prepare 的
       // onProgress 在真正执行 docker cp 前后各报一次，没有计时器续期。
-      const files = [];
+      const files: Array<{ sourcePath: string; relativePath: string }> = [];
       for (const asset of frozenAssets) {
         files.push({
           sourcePath: await materializeSharedAssetBlob(asset.blob_uri),
@@ -1087,33 +1087,25 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       }
       // Blob IO above holds no SQL transaction/asset lock; the private session
       // below stays reserved through helper prepare, runner mount and binding.
-      try {
-        sharedAssetsGeneration = randomUUID();
-        sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
-        // 只在 prepare 正常返回（拷贝完成）后写一次进度；等锁、准备中与失败都不写，
-        // 也不用计时器续期，避免「准备阶段」被当成拷贝推进。
-
-        sharedAssetsVolumeName = await sharedAssetsVolumeManager.prepare({
+      sharedAssetsGeneration = randomUUID();
+      sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
+      // 标记编排交给 runWithCopyMarkers：started 仍由真实 copy_started 回调触发，
+      // 返回/抛错前把已排队写入等齐；失败只清理不写进度（#1315 r17）。
+      sharedAssetsVolumeName = await runWithCopyMarkers({
+        note: (phase) => noteCopyMarker(phase),
+        run: (onProgress) => sharedAssetsVolumeManager.prepare({
           jobId,
           generation: sharedAssetsGeneration,
-          assertCurrent: sharedAssetsPreparation.assertCurrent,
+          assertCurrent: sharedAssetsPreparation!.assertCurrent,
           files,
           catalog: buildJobSharedAssetCatalog({
             revision: snapshot.shared_assets_revision,
             // SAFETY: shared_assets 的公开形状就是记录数组（快照由共享资产投影写入）。
             assets: frozenAssets as unknown as Array<Record<string, unknown>>,
           }),
-          // 发起只记「进行中」，完成才记真实进度并清除进行中标记；
-          // 复制失败/中断由外层 finally 清除，避免复制结束后仍持有 2× 宽限。
-          // 标记写入排队后再统一等待：避免 started/finished 与 finally 的 failed 乱序（#1315 r17）。
-          onProgress: (phase) => { pendingCopyMarkers.push(noteCopyMarker(
-            phase === "copy_started" ? 'started' : 'finished').catch(() => {})); },
-        });
-      } finally {
-        // 先等 onProgress 的标记落地，再写失败终点：顺序确定，失败路径只清理不写进度。
-        await Promise.allSettled(pendingCopyMarkers);
-        await noteCopyMarker('failed').catch(() => {});
-      }
+          onProgress,
+        }),
+      });
     }
     await sharedAssetsPreparation?.assertCurrent();
     if (useReal) {
