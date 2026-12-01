@@ -92,7 +92,8 @@ test("legacy recovery exceptions are modeled behind the lifecycle application se
   assert.match(lifecycleSource, /reason: "pi_stream_truncated"/);
   assert.match(lifecycleSource, /reason: "context_window_exceeded"/);
   assert.match(lifecycleSource, /reconcileProvisioning/);
-  assert.match(lifecycleSource, /WHERE\s+status\s+IN\s*\('claimed','provisioning'\)/);
+  // 允许带表别名：provision 收口只针对 claimed/provisioning（#1315）。
+  assert.match(lifecycleSource, /WHERE\s+(?:j\.)?status\s+IN\s*\('claimed','provisioning'\)/);
   assert.match(lifecycleSource, /claimed_at\s*=\s*NULL/);
   assert.match(lifecycleSource, /lease_expires_at\s*=\s*NULL/);
   assert.match(reconcileSource, /createSqlJobLifecycleApplication\(\)/);

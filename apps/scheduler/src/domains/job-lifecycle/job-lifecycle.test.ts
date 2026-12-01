@@ -236,6 +236,14 @@ test("Reaper provision 超时先提交终态，再等待所有 provision 中止�
         calls.push("terminal-committed");
         return [{ id: "job-provision-timeout", sandbox_id: null }];
       }
+      // #1315：新版先按到期筛选候选（两遍），再写终态；这里给出一条早已到期的候选。
+      if (query.includes("attempt_state")) {
+        return [{ id: "job-provision-timeout", claimed_at: "2020-01-01T00:00:00.000Z",
+          attempt_state: null, budget_sec: 60 }];
+      }
+      if (query.includes("SELECT j.id")) {
+        return [{ id: "job-provision-timeout", claimed_at: "2020-01-01T00:00:00.000Z" }];
+      }
       // 本测试只验证生命周期顺序，不需要构造活动 Attempt；生产适配器仍会
       // 对返回的超时行调用终态收口。
       return [];
