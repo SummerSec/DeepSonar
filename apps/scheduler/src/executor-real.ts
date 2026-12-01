@@ -145,7 +145,6 @@ import {
 } from "./domains/context/index.js";
 import { updateAttemptSession } from "./domains/job-attempt/application.js";
 import { operatorVisibleDispatchPrompt } from "./job-dispatch-prompt.js";
-
 function invalidToolPayload(
   tool: PlatformToolName,
   message: string,
@@ -154,7 +153,6 @@ function invalidToolPayload(
   const code = controlInputCodeForOperation(tool);
   return new ControlInputError(code, message, path);
 }
-
 export async function expandWorkspacePayloadFile(
   tool: "emit_fact" | "emit_finding" | "submit_hub_decision",
   value: unknown,
@@ -186,7 +184,6 @@ export async function expandWorkspacePayloadFile(
   }
   return expanded;
 }
-
 const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
   "asset_file_too_large",
   "asset_quota_exceeded",
@@ -1817,12 +1814,9 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       },
       onPtyCheckpoint: async ({ sessionId, readSession }) => {
         if (semanticState.human || semanticState.done || semanticState.hub || completionReservation || planReservation) return;
-        await sealPtyCheckpoint(sql, {
-          jobId, attemptId: evidenceAttemptId, sandboxId: String(job.sandbox_id), sessionId,
-          host, readSession, processBaseline: checkpointContext?.processBaseline,
-          excludedPaths: Object.keys(workspaceFiles),
-          secrets: checkpointManagedSecrets(env, workspaceFiles, [platformToken,gatewayToken,observationalMemoryGatewayToken],provider),
-        });
+        await sealPtyCheckpoint(sql, { jobId, attemptId: evidenceAttemptId, sandboxId: String(job.sandbox_id), sessionId, host, readSession,
+          processBaseline: checkpointContext?.processBaseline, excludedPaths: Object.keys(workspaceFiles),
+          secrets: checkpointManagedSecrets(env, workspaceFiles, [platformToken,gatewayToken,observationalMemoryGatewayToken],provider) });
       },
       onContextEvent: async (event) => {
         runtimeContext = applyRuntimeContextEvent(runtimeContext, event);

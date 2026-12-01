@@ -1931,9 +1931,11 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       // 文件不存在 = agent 没写，容忍
     }
   }
-  // The message source has been disposed. A checkpoint callback may quiesce
-  // this failed execution and read the native archive before runtime-home removal.
-  // The Scheduler independently verifies the persisted host observation and owner.
+  // The host can seal the failed owner before runtime-home removal.
+  const readSession = () => CLI_SESSION_ADAPTERS[spec.provider].exportSession({
+    run: command => host.run(command, { timeoutMs: 20_000, env: cliEnv }),
+    readText: filePath => readSandboxFileText(host, filePath),
+  }, sessionId, sessionFile || undefined);
   const termination = exec.getTerminationDiagnostic?.();
   if (spec.onPtyCheckpoint && sessionId && !semanticError && !fatalOutputError
     && runnerErrorSource === "process" && /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)/u.test(runError ?? "")
@@ -1941,10 +1943,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     && ["transport_error","transport_closed"].includes(termination.termination)
     && !termination.host_kill_requested && !termination.close_requested && !termination.exit_frame?.valid) {
     try {
-      await spec.onPtyCheckpoint({ sessionId, readSession: () => CLI_SESSION_ADAPTERS[spec.provider].exportSession({
-        run: command => host.run(command, { timeoutMs: 20_000, env: cliEnv }),
-        readText: filePath => readSandboxFileText(host, filePath),
-      }, sessionId, sessionFile || undefined) });
+      await spec.onPtyCheckpoint({ sessionId, readSession });
     } catch {
       // A capture error must not replace the original transport failure.
       spec.onEvent?.({ type: "runtime.diagnostic", code: "PTY_CHECKPOINT_CAPTURE_FAILED" });
@@ -1952,14 +1951,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   }
   // 在沙箱销毁前按 CLI 专属规则归档原始 Session。捕获失败不覆盖 Agent 的主运行结果。
   const rawSession = sessionId
-    ? await CLI_SESSION_ADAPTERS[spec.provider].exportSession(
-        {
-          run: (command) => host.run(command, { timeoutMs: 20_000, env: cliEnv }),
-          readText: (filePath) => readSandboxFileText(host, filePath),
-        },
-        sessionId,
-        sessionFile || undefined,
-      ).catch((error) => ({
+    ? await readSession().catch((error) => ({
         cli: spec.provider,
         sessionId,
         artifacts: [],
