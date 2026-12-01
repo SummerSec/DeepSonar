@@ -453,6 +453,10 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       const state = await observe(f); assert.equal(await queue(f), true);
       const hub = await hubFor(f), id = String(hub.id), payload = hub.payload_json;
       assert.equal(await recovery.pendingCompletionRecoveryClaimTarget(sql, hub), f.jobId);
+      // #1326：整段拒绝矩阵都不得改动目标 Job 的状态与预算。
+      const jobStateSnapshot = async () => (await sql`SELECT status, execution_deadline_at, budget_owner_job_id,
+        budget_execution_job_id FROM jobs WHERE id=${f.jobId}`)[0];
+      const jobStateBefore = await jobStateSnapshot();
       const grant = payload.trigger.recovery_refs[0];
       for (const patch of [{ project_id: randomUUID() }, { canvas_id: "other" }, { target_job_id: randomUUID() },
         { target_attempt_id: randomUUID() }, { snapshot_sha256: "b".repeat(64) }, { recovery_revision: state.recovery_revision + 1 },
@@ -493,6 +497,8 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
         snapshotDigest: controlInputDigest(targetSnapshot), key: randomUUID(), revision: 0, rawInput: { summary: "new Attempt" },
         prepare: async () => ({ statusCode: 200, body: { completion_prepared: true } }) });
       assert.equal(newDone.statusCode, 409, "another Attempt's unresolved effects cannot become completion evidence");
+      // #1326：整段拒绝矩阵都不得改动目标 Job 的状态与预算。
+      assert.deepEqual(await jobStateSnapshot(), jobStateBefore, "拒绝不得改动目标 Job 的状态或预算");
     });
 
     await t.test("stale retirement preserves started, unrelated and unproven Hubs", async () => {
