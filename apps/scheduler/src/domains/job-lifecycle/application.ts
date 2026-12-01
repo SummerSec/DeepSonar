@@ -281,17 +281,18 @@ export function createSqlJobLifecycleApplication(
                    AND (payload_json #>> '{provision_progress_at}')::timestamptz <= now()
                    AND (payload_json #>> '{provision_progress_at}')::timestamptz >= claimed_at
                    THEN (payload_json #>> '{provision_progress_at}')::timestamptz END,
-              -- 拷贝进行中（尚未完成）也算「进度起点」：否则基础预算会在长拷贝完成前先收口（#1315 r13）。
-              CASE WHEN payload_json #>> '{provision_copy_active_at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
-                    AND pg_input_is_valid(payload_json #>> '{provision_copy_active_at}', 'timestamptz')
-                   AND (payload_json #>> '{provision_copy_active_at}')::timestamptz <= now()
-                   AND (payload_json #>> '{provision_copy_active_at}')::timestamptz >= claimed_at
-                   THEN (payload_json #>> '{provision_copy_active_at}')::timestamptz END,
               claimed_at)) + (
               COALESCE(
                 NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
                 ${fallback}::int
               ) * interval '1 second'
+              -- 拷贝进行中（且未超过 2× 上限）时，基础预算放宽到 2×；只放宽、不推起点，
+              -- 否则「开始得早、持续得久」的拷贝仍会在完成前被第一条判超时（#1315 r14）。
+              * CASE WHEN payload_json #>> '{provision_copy_active_at}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+                       AND pg_input_is_valid(payload_json #>> '{provision_copy_active_at}', 'timestamptz')
+                       AND (payload_json #>> '{provision_copy_active_at}')::timestamptz <= now()
+                       AND (payload_json #>> '{provision_copy_active_at}')::timestamptz >= claimed_at
+                     THEN 2 ELSE 1 END
             ) < now()
               -- 进度最多把实际回收截止推到 claimed_at + 2×预算，卡住的准备操作不能靠刷标记无限续期（#1315 评审 r4）。
               OR claimed_at + 2 * (
