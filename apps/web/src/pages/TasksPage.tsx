@@ -1,4 +1,5 @@
 import { TaskContractEditor, TaskContractFeedbackView } from "../components/TaskContractEditor";
+import { taskEnvironmentPayload } from "./task-environment-payload.js";
 import { EMPTY_TASK_DEVICE, parseTaskDevice, TaskDeviceEditor } from "../components/TaskDeviceEditor";
 import { TaskNetworkEditor } from "../components/TaskNetworkEditor";
 import { SnapshotConfigurationNotice } from "../components/SnapshotConfigurationNotice";
@@ -155,14 +156,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
               ...(findingProtocol ? { finding_protocol: findingProtocol } : {}),
               ...(scheduledStartAt ? { scheduled_start_at: scheduledStartAt } : {}),
               // #1320：目标环境随创建一起提交，服务端冻结进 Job 快照；留空则不声明。
-              ...(form.targetSoftware.trim() || form.targetVersion.trim()
-                ? {
-                    environment: {
-                      ...(form.targetSoftware.trim() ? { software: form.targetSoftware.trim() } : {}),
-                      ...(form.targetVersion.trim() ? { version: form.targetVersion.trim() } : {}),
-                    },
-                  }
-                : {}),
+              ...taskEnvironmentPayload(form.targetSoftware, form.targetVersion),
             });
             flash(
               result.scheduled_start_at
