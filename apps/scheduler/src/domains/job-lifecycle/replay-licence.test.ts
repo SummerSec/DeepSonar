@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -60,4 +61,19 @@ test("malformed replay type fails closed", () => {
   for (const type of [null, undefined, {}, []]) {
     assert.equal(replayRuleFor(type as unknown as string), "never");
   }
+});
+
+// #1181 评审：生产执行类型不能因为 job_attempts.replay_policy 默认 never 而被永久门禁拒绝。
+test("#1181 Attempt 创建期写入重放策略，声明类型才是 safe", async () => {
+  const { replayPolicyForJobType } = await import("../job-attempt/replay-policy.js");
+  assert.equal(replayPolicyForJobType("explore"), "safe");
+  assert.equal(replayPolicyForJobType("analyze"), "safe");
+  assert.equal(replayPolicyForJobType("review"), "safe");
+  for (const other of ["report", "hub_reason", "verify_finding", "code", "", undefined, 42]) {
+    assert.equal(replayPolicyForJobType(other), "never", `非声明类型必须 fail closed：${String(other)}`);
+  }
+  // 判定与持久化同源：createAttempt 必须真的写入该列，否则默认 never 仍然挡住真实 Job。
+  const source = readFileSync(new URL("../job-attempt/application.ts", import.meta.url), "utf8");
+  assert.match(source, /replay_policy: replayPolicyForJobType\(/u, "createAttempt 必须显式写入 replay_policy");
+  assert.match(source, /SELECT id, type FROM jobs/u, "createAttempt 需要读取 Job 类型才能定策");
 });
