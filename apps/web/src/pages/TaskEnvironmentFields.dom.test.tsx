@@ -108,13 +108,37 @@ test("#1320 项目有默认环境时提示沿用，可覆盖", async () => {
     await act(async () => {
       root.render(createElement(TaskEnvironmentFields, {
         software: "", version: "", onSoftware: () => {}, onVersion: () => {},
-        projectDefault: { software: "openharmony", version: "2.0" },
+        projectDefault: { state: "default", value: { software: "openharmony", version: "2.0" } },
       }));
     });
     const text = dom.window.document.body.textContent ?? "";
     assert.match(text, /沿用：项目默认 openharmony 2\.0/u, "有项目默认时必须说明沿用");
     assert.match(text, /填写可覆盖/u, "必须说明可覆盖");
     assert.doesNotMatch(text, /未证实/u, "有默认时不应再说按未证实处理");
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+});
+
+test("#1320 读取失败不能当成没有默认", async () => {
+  const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>");
+  const saved = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement };
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement });
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    const { createElement, act } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { TaskEnvironmentFields } = await import("./TaskEnvironmentFields.js");
+    const root = createRoot(dom.window.document.getElementById("root")!);
+    await act(async () => {
+      root.render(createElement(TaskEnvironmentFields, {
+        software: "", version: "", onSoftware: () => {}, onVersion: () => {},
+        projectDefault: { state: "unavailable" },
+      }));
+    });
+    const text = dom.window.document.body.textContent ?? "";
+    assert.match(text, /暂时无法读取项目默认环境/u, "读取失败必须单独说明");
+    assert.doesNotMatch(text, /未证实/u, "读取失败不得说成按未证实处理");
   } finally {
     Object.assign(globalThis, saved);
   }
