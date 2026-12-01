@@ -2,6 +2,7 @@ import { after } from "node:test";
 import { privateJobFixture } from "./private-job-fixture.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { getEventListeners } from "node:events";
 import test from "node:test";
 import { PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
 import { classifyCliSessionResumeError } from "./runtime-agent.js";
@@ -462,4 +463,30 @@ test("#1262 结算 200 但正文不可解析时保留 HTTP 状态", async () => 
   assert.match(message, /PI_MAIN_BUDGET_SETTLEMENT_INVALID/u, "解析失败必须有自己的稳定码");
   assert.match(message, /"status":200/u, "200 但不可解析也必须保留 HTTP 状态");
   assert.equal(/"source"/u.test(message), false, "没有先触发的信号证据时不得写来源");
+});
+
+test("#1262 同一信号连续请求后不残留中止监听", async () => {
+  const f = await fixture({ allowanceStatus: 500, allowanceBody: "" });
+  const controller = new AbortController();
+  for (let round = 1; round <= 3; round += 1) {
+    await f.request(controller.signal);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0,
+      `第 ${round} 次请求结束后不得残留 abort 监听`);
+  }
+});
+
+test("#1262 本地期限先触发、调用方随后取消时仍归因为本地期限", { timeout: 60_000 }, async () => {
+  const f = await fixture({ allowanceHang: true });
+  const controller = new AbortController();
+  const lateAbort = setTimeout(() => controller.abort(), 15_500);
+  try {
+    const events = await f.request(controller.signal);
+    const detail = diagnostic(events) as any;
+    assert.equal(detail.stage, "allowance");
+    // 先后顺序：本地期限先到，调用方的取消在之后；结论不能被后者改写。
+    assert.equal(detail.source, "local_deadline", "先触发的本地期限优先，不被随后取消改判");
+    assert.equal("status" in detail, false, "本地期限中止不带 HTTP 状态");
+  } finally {
+    clearTimeout(lateAbort);
+  }
 });
