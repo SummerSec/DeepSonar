@@ -162,12 +162,15 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     });
     assert.ok("knowledge_retirement_enabled_at" in mergedRules, "受管规则合并不得擦掉启用日字段");
     await db`UPDATE global_settings SET rules_json = ${db.json(mergedRules as never)} WHERE id = 'global'`;
-    await db`UPDATE project_knowledge_versions SET created_at = now() - interval '400 days' WHERE id = ${versionId}`;
+    // 注意：project_knowledge_versions 有不可变触发器（只能改 revoked_at/revoked_reason），
+    // 不能回填 created_at；因此判别落在「回显的成功时间取自哪一列」上：
+    // 读取发生在 400 天前、成功反馈写在昨天 → 必须回显昨天。
     await usage(await mkJob(), "success", null, "reuse", { recordedAt: yesterday, readDaysAgo: 400 });
     const freshRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     const freshRow = freshRes.json().items.find((entry: { id: string }) => entry.id === itemId);
     assert.equal(freshRow.eligibility.idle_basis, "confirmed", "有可信启用日时不再标 provisional");
-    assert.equal(freshRow.eligibility.idle_status, "not_elapsed", "成功反馈时间必须把闲置起算点推后，不能用 400 天前的读取时间");
+    assert.equal(freshRow.eligibility.idle_status, "not_elapsed",
+      "成功反馈时间必须把闲置起算点推后；若误用 400 天前的读取时间，这里会变成 elapsed");
     assert.ok(String(freshRow.eligibility.last_success_feedback_at).startsWith(yesterday.slice(0, 10)),
       "回显的必须是反馈记录时间，而不是读取时间");
 
