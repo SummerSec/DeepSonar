@@ -90,10 +90,16 @@ const CreateProjectBody = z.object({
   name: z.string().min(1),
   description: z.string().default(""),
 });
+const ProjectEnvironmentBody = z.object({
+  software: z.string().trim().min(1).max(80).optional(),
+  version: z.string().trim().min(1).max(80).optional(),
+}).strict();
 const PatchProjectBody = z.object({
   name: z.string().min(1).optional(),
   description: z.string().optional(),
   status: z.enum(["active", "archived"]).optional(),
+  // #1320：项目默认目标环境；显式 null 表示清除，回到"未声明"。
+  target_environment: ProjectEnvironmentBody.nullable().optional(),
 });
 const CreateTaskBody = z.object({
   title: z.string().trim().min(1).max(200),
@@ -366,6 +372,12 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     if (body.status !== undefined) {
       sets.status = body.status;
       sets.archived_at = body.status === "archived" ? sql`now()` : null;
+    }
+    if (body.target_environment !== undefined) {
+      // 只动这一个键，其它项目配置保持原样；null 清除而不是写 null 值。
+      sets.config_json = body.target_environment === null
+        ? sql`COALESCE(config_json, '{}'::jsonb) - 'target_environment'`
+        : sql`COALESCE(config_json, '{}'::jsonb) || ${sql.json({ target_environment: body.target_environment })}`;
     }
     const [project] = await sql`
       UPDATE projects SET ${sql(sets as never)} WHERE id = ${id} RETURNING *`;

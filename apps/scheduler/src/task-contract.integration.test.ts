@@ -170,11 +170,10 @@ if (!testDatabaseUrl) {
           "创建期必须把目标环境冻结进 Job 快照，普通任务才能拿到可信版本");
       });
       await t.test("#1320 未声明目标环境时沿用项目默认环境", async () => {
-        // 项目默认环境是唯一继承来源；显式声明优先；项目未配置则保持"未声明"。
-        await sql`UPDATE projects SET config_json = ${sql.json({
-          enabled_credential_ids: [],
-          target_environment: { software: "openharmony", version: "2.0" },
-        })} WHERE id = ${projectId}`;
+        // 项目默认环境经 PATCH 项目接口设置；显式声明优先；未配置或清除后保持"未声明"。
+        const setDefault = async (targetProjectId: string, target_environment: unknown) =>
+          app.inject({ method: "PATCH", url: `/projects/${targetProjectId}`, headers,
+            payload: { target_environment } });
         const createWith = async (targetProjectId: string, payload: Record<string, unknown>) => {
           const response = await app.inject({ method: "POST", url: `/projects/${targetProjectId}/tasks`, headers,
             payload: { title: "继承目标环境任务", content: "验证未声明时是否沿用项目默认的目标环境。", ...payload } });
@@ -184,15 +183,23 @@ if (!testDatabaseUrl) {
           return job.agent_snapshot_json.environment;
         };
 
+        const set = await setDefault(projectId, { software: "openharmony", version: "2.0" });
+        assert.equal(set.statusCode, 200, set.payload);
         assert.deepEqual(await createWith(projectId, {}),
           { software: "openharmony", version: "2.0" }, "未声明时应沿用项目默认环境");
         assert.deepEqual(await createWith(projectId, { environment: { software: "openharmony", version: "1.0" } }),
           { software: "openharmony", version: "1.0" }, "显式声明必须优先于项目默认");
-        // 形状不合法的默认值等同未配置，不得把脏值冻结进快照。
-        await sql`UPDATE projects SET config_json = ${sql.json({
-          enabled_credential_ids: [], target_environment: { software: 16 },
-        })} WHERE id = ${projectId}`;
-        assert.equal(await createWith(projectId, {}), undefined, "非法默认值必须按未声明处理");
+
+        // 非法形状在配置接口就被拒绝，脏值不可能被冻结进快照。
+        const invalid = await setDefault(projectId, { software: 16 });
+        assert.equal(invalid.statusCode, 400, invalid.payload);
+        assert.deepEqual(await createWith(projectId, {}),
+          { software: "openharmony", version: "2.0" }, "被拒绝的配置不得覆盖既有默认值");
+
+        // 显式清除后回到"未声明"，判定侧仍应是未证实。
+        const cleared = await setDefault(projectId, null);
+        assert.equal(cleared.statusCode, 200, cleared.payload);
+        assert.equal(await createWith(projectId, {}), undefined, "清除默认环境后必须按未声明处理");
 
         const bareProjectId = randomUUID();
         await sql`INSERT INTO projects (id, name, config_json)
