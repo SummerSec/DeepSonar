@@ -39,7 +39,7 @@ test("#1181 未知外部效果不得重跑", () => {
 });
 
 test("#1181 未声明重放规则的类型一律拒绝", () => {
-  for (const type of ["report", "hub_reason", "verify_finding", "code"]) {
+  for (const type of ["report", "hub_reason", "verify_finding", "code", "constructor", "__proto__", "toString", "", " explore"]) {
     assert.equal(replayRuleFor(type), "never", `${type} 必须 fail closed`);
     assert.equal(
       decideReplay({ type, oldExecutionExited: true, alreadyResumed: false, unknownExternalEffect: false }).action,
@@ -60,4 +60,10 @@ test("#1181 重放保留原画布且不重置预算与截止时间", () => {
 test("#1181 自动恢复不清空截止时间，人工重跑照旧", () => {
   const source = readFileSync(new URL("../job-control/rerun.ts", import.meta.url), "utf8");
   assert.match(source, /if \(!options\?\.preserveDeadline\) await tx`UPDATE jobs SET execution_deadline_at=NULL/u);
+});
+
+test("malformed replay type fails closed", () => {
+  for (const type of [null, undefined, {}, []]) {
+    assert.equal(replayRuleFor(type as unknown as string), "never");
+  }
 });
