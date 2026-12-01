@@ -79,11 +79,12 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     await usage(await mkJob(), "success");
     res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     row = res.json().items.find((entry: { id: string }) => entry.id === itemId);
-    assert.ok(typeof row.eligibility.last_confirmed_use_at === "string", "成功评价必须记录时间");
+    // 字段已按 r4 改名：它是「显式成功评价的读记录时间」，不是采用时间。
+    assert.ok(typeof row.eligibility.last_success_feedback_at === "string", "成功评价必须记录时间");
     const [item] = await db`SELECT status FROM project_knowledge_items WHERE id=${itemId}`;
     assert.equal(String(item.status), "active", "只读统计不得改动条目状态");
 
-    // 闲置按「条目年龄」判定：老条目 + 唯一一条负评也应成为候选（证明年龄路径生效）。
+    // 评审 r2：闲置从「启用日与版本落地日的较晚者」起算，旧条目上的版本不继承条目年龄。
     const oldItemId = randomUUID(), oldVersionId = randomUUID();
     await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title,created_at)
       VALUES(${oldItemId},${projectId},'memory','old-elig','老条目', now() - interval '400 days')`;
@@ -99,7 +100,22 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     res = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
     const oldRow = res.json().items.find((entry: { id: string }) => entry.id === oldItemId);
     assert.equal(oldRow.eligibility.negative_distinct_tasks, 1);
-    assert.equal(oldRow.eligibility.retirement_candidate, true, "老条目 + 负评应成为候选（年龄路径）");
+    assert.equal(oldRow.eligibility.idle_days, 0, "刚发布的版本天数从落地日起算");
+    assert.equal(oldRow.eligibility.idle_status, "unproven", "启用日 provisional 时闲置不给确定结论");
+    assert.equal(oldRow.eligibility.idle_basis, "provisional");
+    assert.equal(oldRow.eligibility.retirement_candidate, false, "旧条目 + 单条负评不构成候选（负评门槛是 5）");
+
+    // 详情接口同一口径（活跃版本），避免列表与详情给出不同结论。
+    const detailRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${itemId}` });
+    assert.equal(detailRes.statusCode, 200, detailRes.body);
+    const detailEligibility = detailRes.json().eligibility;
+    // 同一 item 此时已有 5 条独立根任务的负评，详情必须与列表给出同一结论（不写死数字）。
+    const listRow = res.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.equal(detailEligibility.negative_distinct_tasks, listRow.eligibility.negative_distinct_tasks,
+      "详情与列表的独立任务负评数必须一致");
+    assert.equal(detailEligibility.retirement_candidate, listRow.eligibility.retirement_candidate,
+      "详情与列表的候选结论必须一致");
+    assert.equal(detailEligibility.idle_status, listRow.eligibility.idle_status, "闲置三态也必须一致");
     await app.close();
   });
 });
