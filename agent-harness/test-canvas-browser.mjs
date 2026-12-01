@@ -526,18 +526,22 @@ async function launchBrowser() {
   try {
     // 冷启动在繁忙 runner 上偶发超过 15s 仍不打印 DevTools 行（表现为 last=null）；
     // 放宽到 30s 只是给启动留余量，不放松任何断言。
+    // 统一出口：提前退出与超时都只在这里追加一次限长尾部，避免「全量输出 + 尾部」重复且不限长。
     try {
       await waitFor(
         () => {
           if (child.exitCode !== null) {
-            throw new Error(`Browser exited early (${child.exitCode}): ${stderrChunks.join("")}`);
+            // 提前退出只记录退出码/信号；浏览器输出由下面的统一出口追加一次。
+            throw new Error(
+              `Browser exited early (code=${child.exitCode}, signal=${child.signalCode ?? "-"})`,
+            );
           }
           return debugPort;
         },
         { timeoutMs: 30000, intervalMs: 50, label: "DevTools listening port" },
       );
     } catch (error) {
-      // 超时时把浏览器自己的输出尾部带进错误：否则只剩 last=null，无法判断是崩溃、缺依赖还是被 OOM 杀。
+      // last=null 只说明没解析到 DevTools 行，不能据此断定进程存活、也不能断定是被 OOM 杀。
       const tail = stderrChunks.join("").trim().slice(-600);
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`${message} | browser output tail: ${tail || "<empty>"}`);
