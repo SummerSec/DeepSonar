@@ -388,7 +388,7 @@ if (!testDatabaseUrl) {
       assert.equal(competingClaims.flat().length, 1, "Provider capacity cannot be oversubscribed by concurrent claimers");
       await sql`DELETE FROM jobs WHERE id=ANY(${competingIds}::uuid[])`;
       await setRules({ maxGlobalJobs: 8, maxJobsPerProject: 8, maxConcurrentProvisioning: 8 });
-      for (const lockTarget of ["canvas", "job"] as const) {
+      for (const lockTarget of ["canvas", "job", "project"] as const) {
         const lockedId = await insertJob(projectIds[0]);
         const unrelatedId = await insertJob(projectIds[1]);
         let release!: () => void;
@@ -398,7 +398,8 @@ if (!testDatabaseUrl) {
         // Independent transaction: releasing a read-only row lock emits no jobs NOTIFY.
         const locker = sql.begin(async tx => {
           if (lockTarget === "canvas") await tx`SELECT id FROM canvases WHERE id=${canvasIds[0]} FOR UPDATE`;
-          else await tx`SELECT id FROM jobs WHERE id=${lockedId} FOR UPDATE`;
+          else if (lockTarget === "job") await tx`SELECT id FROM jobs WHERE id=${lockedId} FOR UPDATE`;
+          else await tx`SELECT id FROM projects WHERE id=${projectIds[0]} FOR UPDATE`;
           locked();
           await holding;
         });
@@ -410,10 +411,28 @@ if (!testDatabaseUrl) {
             for (const row of rows) automaticallyClaimed.add(row.id);
           }).catch(error => { retryError = error; }));
         });
+        // 可选的 settled 句柄必须在 try 之前声明：外层 finally 也要等它收尾（评审 r3）。
+        let firstSettled: Promise<void> | undefined;
         try {
           await ready;
-          const first = await claimPendingJobs();
-          assert.deepEqual(first.map(row => row.id), [unrelatedId], `${lockTarget} lock must not block another canvas`);
+          // 首次领取必须自己带超时：若回归后它反过来等这把锁，用例要明确报「一个项目持锁拖住
+          // 另一个项目」，而不是一直挂到 CI 外层超时（评审 r1）。超时也走 finally 释放锁并等清理。
+          // 保留首次领取的 Promise：Promise.race 超时并不会取消它，必须在释放锁后等它收尾，
+          // 否则它可能在锁释放后继续写库，与下面的 DELETE / 关闭连接交错（评审 r2）。
+          const firstClaim = claimPendingJobs();
+          firstSettled = firstClaim.then(() => undefined, () => undefined);
+          let claimTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            // 成功路径直接用 race 的结果断言，不必再等一次 firstClaim（评审 r3）。
+            const first = await Promise.race([
+              firstClaim,
+              new Promise<never>((_, reject) => { claimTimer = setTimeout(() => reject(new Error(
+                `${lockTarget} 行被外部事务持锁时，首次领取必须在超时前跳过该 Job（5s 内未返回）`)), 5_000); }),
+            ]);
+            assert.deepEqual(first.map(row => row.id), [unrelatedId], `${lockTarget} lock must not block another canvas`);
+          } finally {
+            if (claimTimer) clearTimeout(claimTimer);
+          }
           release();
           await locker;
           const deadline = Date.now() + 3_000;
@@ -429,6 +448,7 @@ if (!testDatabaseUrl) {
           await locker;
           unbindScheduleWake();
           await Promise.all(retries);
+          if (firstSettled) await firstSettled;
           await sql`DELETE FROM jobs WHERE id = ANY(${[lockedId, unrelatedId]}::uuid[])`;
         }
       }
