@@ -21,6 +21,7 @@ import { formatBeijingTime, nextBeijing8amLocalValue, parseDatetimeLocalToIso, s
 import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OPTIONS, filterComposeSeedCandidates, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
 import { useTaskRetry } from "../use-task-retry";
 import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge, formatDate, formatElapsed, formatTime, relativeTime } from "../ui";
+import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
 
 type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
@@ -219,29 +220,12 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
             />
           </label>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="block">
-              <span className={labelCls}>目标软件（可选）</span>
-              <input
-                value={form.targetSoftware}
-                onChange={(e) => setForm({ ...form, targetSoftware: e.target.value })}
-                className={inputCls}
-                placeholder="例如：openharmony"
-                maxLength={80}
-              />
-            </label>
-            <label className="block">
-              <span className={labelCls}>目标版本（可选）</span>
-              <input
-                value={form.targetVersion}
-                onChange={(e) => setForm({ ...form, targetVersion: e.target.value })}
-                className={inputCls}
-                placeholder="例如：16.0"
-                maxLength={80}
-              />
-            </label>
-          </div>
-          <p className="text-xs text-zinc-500">填写后本次任务会按该软件版本检索并判定适用知识；留空表示不声明，相关条目按「未证实」处理。</p>
+          <TaskEnvironmentFields
+            software={form.targetSoftware}
+            version={form.targetVersion}
+            onSoftware={(value) => setForm({ ...form, targetSoftware: value })}
+            onVersion={(value) => setForm({ ...form, targetVersion: value })}
+          />
 
           <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={submitting || Boolean(createdCanvasId)} />
           <TaskContractFeedbackView feedback={contractFeedback} />
