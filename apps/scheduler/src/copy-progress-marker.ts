@@ -23,14 +23,7 @@ export async function noteCopyMarker(db: typeof sql, input: {
   const at = (input.at ?? new Date()).toISOString();
   const phase = input.phase;
   if (!owner) return;
-  // 用 CTE 在顶层锁 Job 行（`FOR UPDATE` 不能出现在 EXISTS 子查询里），
-  // 保证标记写入与 Reaper 的判定串行在同一行锁上（#1315 r20/r21）。
-  await db`WITH locked AS (
-        SELECT j.id FROM jobs j
-        WHERE j.id = ${input.jobId}::uuid AND j.status IN ('claimed','provisioning')
-        FOR UPDATE
-      )
-      UPDATE job_attempts a SET state_json = a.state_json || (
+  await db`UPDATE job_attempts a SET state_json = a.state_json || (
         CASE ${phase}::text
           WHEN 'started' THEN jsonb_build_object('provision_copy_active_at', ${at}::text,
                                                  'provision_copy_attempt_id', ${owner}::text)
@@ -42,8 +35,10 @@ export async function noteCopyMarker(db: typeof sql, input: {
                                   'provision_copy_settled_attempt', ${owner}::text)
         END)
       WHERE a.id = ${owner}::uuid AND a.status = 'active'
+        -- 入参 jobId 必须真的是这个 Attempt 的 Job，避免跨 Job 误写（#1315 r21）。
         AND a.job_id = ${input.jobId}::uuid
-        AND EXISTS (SELECT 1 FROM locked)
+        -- 先锁 Job 行：Reaper 在同一行锁上做判超时，两边串行，避免判定后又被真实进度推翻（#1315 r20）。
+        AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = a.job_id AND j.status IN ('claimed','provisioning') FOR UPDATE)
         AND (${phase}::text = 'failed'
           OR COALESCE(a.state_json #>> '{provision_copy_settled_attempt}', '') <> ${owner}::text)`;
 }
