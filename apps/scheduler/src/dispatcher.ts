@@ -1102,11 +1102,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
             // SAFETY: shared_assets 的公开形状就是记录数组（快照由共享资产投影写入）。
             assets: frozenAssets as unknown as Array<Record<string, unknown>>,
           }),
-          // 只有「拷贝真的完成」才写进度：copy_started 只证明调用即将发起，
-          // 不能证明搬了字节；等锁、准备中、发起后失败都不写，避免虚假续期。
-          onProgress: (phase) => {
-            if (phase === "copy_completed") void noteCopyProgress().catch(() => {});
-          },
+          // 只有拷贝真的完成才写进度：发起不算、失败不算，避免虚假续期。
+          onProgress: (phase) => { if (phase === "copy_completed") void noteCopyProgress().catch(() => {}); },
         });
       } finally {}
     }
