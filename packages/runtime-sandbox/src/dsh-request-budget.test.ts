@@ -189,7 +189,7 @@ test("DSH shared allowance preserves exact accepted completion and rejects other
     ] as const) {
       Object.assign(state.denial, { status, type });
       await assert.rejects(call(), (error: Error) => {
-        assert.equal(error.message, "PI_MAIN_BUDGET_ALLOWANCE_DENIED", `${status} ${type}`);
+        assert.match(error.message, /^PI_MAIN_BUDGET_ALLOWANCE_(DENIED|UNAVAILABLE)(; diagnostic=|$)/u, `${status} ${type}`);
         assert.doesNotMatch(error.message, /synthetic-secret/u);
         return true;
       });

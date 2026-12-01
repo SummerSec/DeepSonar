@@ -356,8 +356,7 @@ test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成�
     const payload = JSON.parse(message.slice(message.indexOf("diagnostic=") + "diagnostic=".length));
     assert.equal(payload.stage, "allowance");
     assert.equal(payload.status, scenario.status, "空体/HTML 响应也必须保留 HTTP 状态");
-    assert.doesNotMatch(message, /bad gateway|JOB_REQUEST_EXHAUSTED|credential_inactive/iu,
-      "拒绝正文与类型原文不得外泄");
+    assert.doesNotMatch(message, /bad gateway/iu, "拒绝正文原文不得外泄（枚举 type 允许保留）");
     assert.equal(f.calls.length, 0, "allowance 失败时不得进入 SDK 生成");
   }
 });

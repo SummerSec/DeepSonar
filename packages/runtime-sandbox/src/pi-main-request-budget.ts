@@ -258,7 +258,10 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         const permanentRefusal = type !== undefined && PERMANENT_ALLOWANCE_REFUSALS.has(type);
         const code = !permanentRefusal && transientStatuses.has(response.status)
           ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
-        hostFailures.set(rejection, code + '; diagnostic=' + JSON.stringify(detail));
+        // failRequest 会把已登记的错误对象原样抛出，所以消息必须自带 code 与诊断，
+        // 否则外部只能看到 PI_MAIN_BUDGET_ALLOWANCE_REJECTED（丢失 status）。
+        rejection.message = code + '; diagnostic=' + JSON.stringify(detail);
+        hostFailures.set(rejection, rejection.message);
         throw rejection;
       }
       if (!parsed) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');

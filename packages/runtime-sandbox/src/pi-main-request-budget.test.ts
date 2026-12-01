@@ -186,7 +186,7 @@ test("accepted completion allowance preserves the fixed stop code without genera
     assert.doesNotMatch(JSON.stringify(events), /synthetic-secret/u);
 
     f.replies.push({ status: 409, body: { error: { type: "JOB_TOKEN_USAGE_UNKNOWN" } } });
-    assert.equal((await f.request())[0].error.errorMessage, "PI_MAIN_BUDGET_ALLOWANCE_DENIED");
+    assert.match(String((await f.request())[0].error.errorMessage), /^PI_MAIN_BUDGET_ALLOWANCE_DENIED(; diagnostic=|$)/u);
     assert.equal(f.delegates.length, 0, "a later unknown effect retains its failure semantics");
     assert.equal((await f.request())[0].type, "done");
     assert.equal(f.delegates.length, 1, "the completion signal does not persist into later requests");
