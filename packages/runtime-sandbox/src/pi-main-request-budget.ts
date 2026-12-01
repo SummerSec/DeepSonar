@@ -246,9 +246,23 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
   // 本地期限句柄必须在 try 之外，catch 里才能读它是否真的到期。
   const deadline = AbortSignal.timeout(15_000);
   let firstAbort;
-  deadline.addEventListener('abort', () => { if (!firstAbort) firstAbort = 'local'; }, { once: true });
-  if (requestSignal) requestSignal.addEventListener('abort', () => { if (!firstAbort) firstAbort = 'caller'; }, { once: true });
+  const onLocalAbort = () => { if (!firstAbort) firstAbort = 'local'; };
+  const onCallerAbort = () => { if (!firstAbort) firstAbort = 'caller'; };
+  deadline.addEventListener('abort', onLocalAbort, { once: true });
+  if (requestSignal) requestSignal.addEventListener('abort', onCallerAbort, { once: true });
+  // 请求方的 signal 可能长期存活：结束时必须摘掉监听器，避免重试/复用累积。
+  const releaseAbortListeners = () => {
+    deadline.removeEventListener('abort', onLocalAbort);
+    if (requestSignal) requestSignal.removeEventListener('abort', onCallerAbort);
+  };
   try {
+    // 预先取消：一个请求都不发，也不把「没发出」写成有响应。
+    if (requestSignal?.aborted) {
+      if (!firstAbort) firstAbort = 'caller';
+      const cancelled = new Error('PI_MAIN_BUDGET_ALLOWANCE_ABORTED');
+      cancelled.name = 'AbortError';
+      throw cancelled;
+    }
     const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
     for (;;) {
       const response = await fetch(endpoint(baseUrl) + '/_allowance', {
@@ -301,7 +315,7 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       return value;
     }
-  } catch (error) { failRequest(error, 'allowance', requestSignal, { firstAbort }); }
+  } catch (error) { failRequest(error, 'allowance', requestSignal, { firstAbort }); } finally { releaseAbortListeners(); }
 }
 
 // This authenticated, host-owned route never forwards a provider response. Error
@@ -367,10 +381,24 @@ async function settlementBodyHint(response) {
 export async function readGatewayNoStart(baseUrl, token, requestId, requestSignal) {
   const deadline = AbortSignal.timeout(15_000);
   let firstAbort;
-  deadline.addEventListener('abort', () => { if (!firstAbort) firstAbort = 'local'; }, { once: true });
-  if (requestSignal) requestSignal.addEventListener('abort', () => { if (!firstAbort) firstAbort = 'caller'; }, { once: true });
+  const onLocalAbort = () => { if (!firstAbort) firstAbort = 'local'; };
+  const onCallerAbort = () => { if (!firstAbort) firstAbort = 'caller'; };
+  deadline.addEventListener('abort', onLocalAbort, { once: true });
+  if (requestSignal) requestSignal.addEventListener('abort', onCallerAbort, { once: true });
+  // 请求方的 signal 可能长期存活：结束时必须摘掉监听器，避免重试/复用累积。
+  const releaseAbortListeners = () => {
+    deadline.removeEventListener('abort', onLocalAbort);
+    if (requestSignal) requestSignal.removeEventListener('abort', onCallerAbort);
+  };
   const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
   try {
+    // 预先取消：结算探测一个请求都不发。
+    if (requestSignal?.aborted) {
+      if (!firstAbort) firstAbort = 'caller';
+      const cancelled = new Error('PI_MAIN_BUDGET_SETTLEMENT_ABORTED');
+      cancelled.name = 'AbortError';
+      throw cancelled;
+    }
     const response = await fetch(endpoint(baseUrl) + '/_settlement/' + requestId, {
       headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
     });
@@ -404,7 +432,7 @@ export async function readGatewayNoStart(baseUrl, token, requestId, requestSigna
       throw rejection;
     }
     return value?.status === 'not_started' && value.reason === 'gateway_transient';
-  } catch (error) { failRequest(error, 'settlement', requestSignal, { firstAbort }); }
+  } catch (error) { failRequest(error, 'settlement', requestSignal, { firstAbort }); } finally { releaseAbortListeners(); }
 }
 
 /** SDK inputs only: no onPayload callback, fetch interception or serialized body editing. */

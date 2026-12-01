@@ -423,6 +423,20 @@ test("#1262 200 但正文不可解析时保留 HTTP 状态", async () => {
   assert.equal(/"source"/u.test(message), false, "解析失败不等于期限或取消，不得写来源");
 });
 
+test("#1262 预先取消的信号一个请求都不发，也归因为 caller_abort", { timeout: 20_000 }, async () => {
+  const f = await fixture({ allowanceHang: true });
+  const controller = new AbortController();
+  controller.abort();
+  const events = await f.request(controller.signal);
+  const detail = diagnostic(events) as any;
+  assert.equal(detail.stage, "allowance");
+  assert.equal(detail.source, "caller_abort", "已取消的调用方必须归因为 caller_abort");
+  assert.equal("status" in detail, false, "没有发出请求时不得带 HTTP 状态");
+  // 预取消短路：模板不该尝试任何 fetch，否则「没发出」会被写成一次尝试。
+  assert.equal(f.queries.filter((q: any) => String(q.url).endsWith("/_allowance")).length, 0,
+    "预取消必须短路，不得发出 /_allowance 请求");
+});
+
 test("#1262 调用方中途取消归因为 caller_abort，且不必等满本地期限", { timeout: 20_000 }, async () => {
   const f = await fixture({ allowanceHang: true });
   const controller = new AbortController();
