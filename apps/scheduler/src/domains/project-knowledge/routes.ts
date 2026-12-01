@@ -216,7 +216,8 @@ const CARD_SUMMARY_READ_LIMIT = 50;
  * #1321：按版本聚合只读资格统计——独立任务口径的负评数、最后一次显式正面评价时间。
  * 只是投影，不写库、不触发下架；是否达到阈值由上层展示与人工决定。
  */
-async function readVersionEligibility(db: Db, projectId: string, versionIds: string[]): Promise<Map<string, KnowledgeEligibility>> {
+async function readVersionEligibility(db: Db, projectId: string, versionIds: string[],
+  created: Map<string, Date>): Promise<Map<string, KnowledgeEligibility>> {
   const out = new Map<string, KnowledgeEligibility>();
   if (!versionIds.length) return out;
   const rows = await db<Array<{ version_id: string; negative_tasks: number; last_success: Date | null }>>`
@@ -235,8 +236,13 @@ async function readVersionEligibility(db: Db, projectId: string, versionIds: str
   for (const row of rows) {
     const last = row.last_success === null ? null : new Date(row.last_success);
     const negative = Number(row.negative_tasks ?? 0);
-    const idle = last === null || now - last.getTime() > idleMs;
-    out.set(String(row.version_id), {
+    const versionId = String(row.version_id);
+    // 闲置按「条目年龄」判定：从未被确认使用不等于闲置，避免新条目一有负评就成候选。
+    const born = created.get(versionId) ?? null;
+    const lastConfirm = last ?? null;
+    const idle = born !== null && now - born.getTime() > idleMs
+      && (lastConfirm === null || now - lastConfirm.getTime() > idleMs);
+    out.set(versionId, {
       negative_distinct_tasks: negative,
       last_confirmed_use_at: last === null ? null : last.toISOString(),
       retirement_candidate: negative >= KNOWLEDGE_RETIRE_NEGATIVE_TASKS || (idle && negative > 0),
@@ -256,7 +262,12 @@ async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promi
   if (!visible.length) return { summaries, feedback, eligibility: new Map() };
   for (const row of visible) feedback.set(String(row.active_version_id), { ...EMPTY_FEEDBACK });
   const versionIds = visible.map((row) => String(row.active_version_id));
-  const eligibility = await readVersionEligibility(db, projectId, versionIds);
+  const created = new Map<string, Date>();
+  for (const row of visible) {
+    const at = (row as { created_at?: unknown }).created_at;
+    if (at instanceof Date) created.set(String(row.active_version_id), at);
+  }
+  const eligibility = await readVersionEligibility(db, projectId, versionIds, created);
   // 一页条目一次分组查询：口径绑定 (project, version_id, owner_project_id)，同 hash 不同版本互不串票。
   const grouped = await db<Array<{ version_id: string; outcome: string | null; count: number }>>`
     SELECT u.version_id, u.feedback_json->>'outcome' AS outcome, count(*)::int AS count
