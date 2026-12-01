@@ -168,13 +168,18 @@ export async function resumePtyRecovery(db: typeof sql, jobId: string, attemptId
   const { recordDurableSystemAudit } = await import("../../audit.js");
   const decision = await db.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext(${`pty-recovery:${jobId}`}))`;
-    const facts = await readRecoveryFacts(tx as unknown as typeof sql, jobId);
+    // SAFETY: postgres.js 事务句柄与 sql 标签暴露同一套 tagged-template 接口；仅用于把
+    // readRecoveryFacts 的 db 参数收窄，不改变任何 SQL 语义或事务边界。
+    const txDb = tx as unknown as typeof sql;
+    const facts = await readRecoveryFacts(txDb, jobId);
     const verdict = recoveryAdmission(facts, attemptId);
     if (verdict.action !== "resume_once") return { ok: false as const, reason: verdict.reason };
     const [job] = await tx`SELECT project_id FROM jobs WHERE id = ${jobId}`;
     if (!job) return { ok: false as const, reason: "执行归属已改变" };
+    // SAFETY: 同事务写审计必须复用同一连接；断言只收窄类型，不新建事务。
+    const txAudit = tx as unknown as typeof sql;
     await recordDurableSystemAudit({ action: RECOVERY_CLAIMED_ACTION, projectId: String(job.project_id),
-      resourceType: "job", resourceId: jobId, after: { attempt_id: attemptId } }, tx as unknown as typeof sql);
+      resourceType: "job", resourceId: jobId, after: { attempt_id: attemptId } }, txAudit);
     return { ok: true as const, projectId: String(job.project_id) };
   });
   if (!decision.ok) return { resumed: false, reason: decision.reason };
