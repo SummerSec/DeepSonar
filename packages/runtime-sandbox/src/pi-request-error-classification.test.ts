@@ -347,6 +347,8 @@ test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成�
     { allowanceStatus: 502, allowanceBody: "<html>bad gateway</html>", expect: "PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE", status: 502, category: "transient_retryable" },
     { allowanceStatus: 429, allowanceBody: '{"error":{"type":"JOB_REQUEST_EXHAUSTED"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 429, category: "permanent_failure" },
     { allowanceStatus: 502, allowanceBody: '{"error":{"type":"credential_inactive"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 502, category: "permanent_failure" },
+    // 额度耗尽：网关按 429 返回，但不是瞬态抖动。
+    { allowanceStatus: 429, allowanceBody: '{"error":{"type":"REPAIR_TOKEN_EXHAUSTED"}}', expect: "PI_MAIN_BUDGET_ALLOWANCE_DENIED", status: 429, category: "permanent_failure" },
   ];
   for (const scenario of scenarios) {
     const f = await fixture({ allowanceStatus: scenario.allowanceStatus, allowanceBody: scenario.allowanceBody });
