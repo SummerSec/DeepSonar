@@ -1089,10 +1089,9 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       try {
         sharedAssetsGeneration = randomUUID();
         sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
-        // 不再用计时器续期：进度只来自真实拷贝（见 prepare 的 onProgress）。
+        // 只在 prepare 正常返回（拷贝完成）后写一次进度；等锁、准备中与失败都不写，
+        // 也不用计时器续期，避免「准备阶段」被当成拷贝推进。
 
-        // 拷贝即将发起：这一次写入证明拷贝已开始（不是等锁、不是准备阶段）。
-        await noteCopyProgress().catch(() => {});
         sharedAssetsVolumeName = await sharedAssetsVolumeManager.prepare({
           jobId,
           generation: sharedAssetsGeneration,
