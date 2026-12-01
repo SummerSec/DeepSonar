@@ -479,3 +479,23 @@ test("OpenSandbox PTY client writes stdin, resizes, and surfaces exit", async ()
   await handle.closeStdin();
   await assert.rejects(handle.write("late"), /stdin 已关闭|OPENSANDBOX_PTY_/);
 });
+
+test("#1339 诊断在未建立连接时把存活时长记为 null", async () => {
+  await assert.rejects(
+    openOpenSandboxPty(
+      { httpUrl: "http://localhost:44772", headers: { "OPEN-SANDBOX-API-KEY": "synthetic-pty-key" } },
+      { pty: true },
+      {
+        // 连接前就失败：没有任何 WebSocket 建立，存活时长必须是 null（不是 0）。
+        fetchImpl: async () => new Response("upstream unavailable", { status: 503 }),
+        openWebSocket: () => { throw new Error("websocket must not be opened before session creation"); },
+      },
+    ),
+    (error: unknown) => {
+      const failure = error as Error & { diagnostic?: { connection_lifetime_ms?: number | null; phase?: string } };
+      assert.equal(failure.diagnostic?.connection_lifetime_ms, null,
+        "未建立连接时必须记 null，不能用 0 冒充");
+      return true;
+    },
+  );
+});
