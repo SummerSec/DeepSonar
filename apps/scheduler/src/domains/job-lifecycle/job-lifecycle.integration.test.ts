@@ -44,6 +44,19 @@ if (!testDatabaseUrl) {
         return id;
       };
 
+      // #1315 r20：延时依据只认当前 active Attempt 的宿主记录，正例夹具必须写进 Attempt。
+      const openAttempt = async (jobId: string) => {
+        const attemptId = randomUUID();
+        await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, state_json)
+          VALUES (${attemptId}, ${jobId}, 1, 'active', 'preparing',
+            ${sql.json({ version: 1, job_id: jobId, attempt_id: attemptId } as never)})`;
+        return attemptId;
+      };
+      const markAttempt = async (jobId: string, patch: Record<string, unknown>) => {
+        await sql`UPDATE job_attempts SET state_json = state_json || ${sql.json(patch as never)}
+          WHERE job_id = ${jobId} AND status = 'active'`;
+      };
+
       const claimId = await insertJob("pending");
       const claimed = await Promise.all([app.claimPendingJob(claimId), app.claimPendingJob(claimId)]);
       assert.equal(claimed.filter(Boolean).length, 1, "one concurrent claim must lose the pending CAS");
@@ -109,6 +122,68 @@ if (!testDatabaseUrl) {
       const [keptEvent] = await sql`SELECT status FROM jobs WHERE id = ${eventGuardId}`;
       assert.equal(keptHeartbeat.status, "running");
       assert.equal(keptEvent.status, "running");
+
+      // #1315：资产拷贝可能耗掉整个 provision 预算，超时必须从「最近进度」起算。
+      const progressId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '400 seconds' WHERE id = ${progressId}`;
+      await openAttempt(progressId);
+      await markAttempt(progressId, { provision_progress_at: new Date(Date.now() - 5_000).toISOString() });
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === progressId), false,
+        "进度判定必须真正生效：已过基础预算、仅靠进度才不被收口");
+
+      // 普通心跳不得被当成拷贝进度（评审 r1）。
+      const heartbeatOnlyId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '450 seconds',
+                heartbeat_at = now() - interval '5 seconds', payload_json = '{}'::jsonb
+                WHERE id = ${heartbeatOnlyId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === heartbeatOnlyId), true,
+        "只有心跳、没有拷贝进度的旧 claimed 仍必须收口");
+
+      // 业务 payload 里的进度一律不算宿主来源：用**合法且在窗口内**的时间证明是来源问题，
+      // 而不是「时间无效」才被忽略（评审 r20）。
+      const forgedPayloadId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '450 seconds',
+                payload_json = ${sql.json({ provision_progress_at: new Date(Date.now() - 5_000).toISOString() })}
+                WHERE id = ${forgedPayloadId}`;
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === forgedPayloadId), true,
+        "业务 payload 里的合法进度也不得延长预算（只看宿主 Attempt 记录）");
+
+      // 绝对截止：即使仍有新进度，总时长超过两倍预算也必须收口（评审 r7/r8）。
+      const runawayId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '700 seconds' WHERE id = ${runawayId}`;
+      await openAttempt(runawayId);
+      await markAttempt(runawayId, { provision_progress_at: new Date(Date.now() - 5_000).toISOString() });
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === runawayId), true,
+        "总时长超过两倍预算时，再新的进度也必须收口");
+
+      // 300–600 秒区间内的过期进度：标记本身已超预算，不得续期（评审 r8）。
+      const expiredProgressId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '550 seconds' WHERE id = ${expiredProgressId}`;
+      await openAttempt(expiredProgressId);
+      await markAttempt(expiredProgressId, { provision_progress_at: new Date(Date.now() - 500_000).toISOString() });
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === expiredProgressId), true,
+        "窗口内但已超预算的进度标记仍必须收口");
+
+      // r13：拷贝「进行中」时基础预算不得先收口（否则长拷贝永远等不到完成）。
+      const copyActiveId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '400 seconds' WHERE id = ${copyActiveId}`;
+      await openAttempt(copyActiveId);
+      await markAttempt(copyActiveId, { provision_copy_active_at: new Date(Date.now() - 10_000).toISOString() });
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === copyActiveId), false,
+        "拷贝进行中且未超两倍预算时不得按基础预算收口");
+
+      // 但「进行中」同样受 2× 绝对截止约束：超了必须收口。
+      const copyActiveExpiredId = await insertJob("pending");
+      await sql`UPDATE jobs SET status = 'claimed', claimed_at = now() - interval '700 seconds' WHERE id = ${copyActiveExpiredId}`;
+      await openAttempt(copyActiveExpiredId);
+      await markAttempt(copyActiveExpiredId, { provision_copy_active_at: new Date(Date.now() - 5_000).toISOString() });
+      assert.equal((await app.reapProvisionTimeout(300)).some((row) => row.id === copyActiveExpiredId), true,
+        "总时长超过两倍预算时，进行中的拷贝也必须收口");
+
+      // 这些夹具是 claimed 状态，留到后面会让整生命周期断言从 Set(2) 变 Set(3)，用完即删。
+      await sql`DELETE FROM jobs WHERE id = ANY(${
+        [progressId, heartbeatOnlyId, forgedPayloadId, runawayId, expiredProgressId, copyActiveId, copyActiveExpiredId]
+      }::uuid[])`;
 
       const waitingFreshId = await insertJob("waiting_human");
       await sql`

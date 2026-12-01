@@ -862,3 +862,28 @@ test("#1315 先超限后跨过截止时间退出，仍按超限报告", async ()
   assert.equal(caught instanceof DockerCommandTimeoutError, false);
   assert.ok(elapsed >= 2_000, `必须等子进程真正退出后再返回（实测 ${elapsed}ms）`);
 });
+
+test("#1333 onProgress 只报真实复制：成功两次、拷贝失败不报完成", async () => {
+  // 成功路径：docker cp 前后各一次。
+  await withSource(async (sourcePath) => {
+    const phases: string[] = [];
+    const state = daemon();
+    await manager(state).prepare({ ...prepareInput(sourcePath), onProgress: (phase) => { phases.push(phase); } });
+    assert.deepEqual(phases, ["copy_started", "copy_completed"], "只有真实拷贝才产生两个时点");
+  });
+
+  // 失败路径：cp 抛错时不得出现 copy_completed（失败不能被记成进度）。
+  await withSource(async (sourcePath) => {
+    const phases: string[] = [];
+    const state = daemon();
+    // 只让「拷贝执行器」（构造器第 4 个参数）失败，其余 docker 命令仍走夹具。
+    const failingCopy = async () => { throw new Error("synthetic copy failure"); };
+    const broken = new DockerSharedAssetsVolumeManager(helperImage, state.execute, async () => {}, failingCopy);
+    await assert.rejects(
+      broken.prepare({ ...prepareInput(sourcePath), onProgress: (phase) => { phases.push(phase); } }),
+      /synthetic copy failure/,
+    );
+    assert.deepEqual(phases, ["copy_started"], "拷贝失败不得报 copy_completed");
+    // 语义补充（#1333 r12）：进度只认 copy_completed，失败时调度侧不写库。
+  });
+});

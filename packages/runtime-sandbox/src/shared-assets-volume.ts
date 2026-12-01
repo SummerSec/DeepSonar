@@ -223,6 +223,11 @@ interface PreparationInput {
   catalog: unknown;
   generation?: string;
   assertCurrent?: AssertCurrent;
+  /**
+   * #1333：真实复制进度。只有实际搬运字节的那一次 docker cp 前后各回调一次，
+   * 用于让 Reaper 判断「拷贝确实在推进」，而不是把等待锁或准备阶段当成进度。
+   */
+  onProgress?: (phase: "copy_started" | "copy_completed") => void;
 }
 
 export interface SharedAssetsVolumeManager {
@@ -387,7 +392,10 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       // Reject an implicit, unlabeled replacement before copying any bytes.
       await this.requireVolume(name, canonicalJobId, generation);
       await permit?.();
+      // 进度只来自真实拷贝：发起前与完成后各一次，中途失败不回调完成。
+      input.onProgress?.("copy_started");
       await this.executeCopy("cp", `${staging}${path.sep}.`, `${writer.id}:/assets`);
+      input.onProgress?.("copy_completed");
       await this.requireVolume(name, canonicalJobId, generation);
     } catch (error) {
       primaryFailed = true;

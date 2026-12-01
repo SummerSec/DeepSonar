@@ -1,6 +1,7 @@
 import { sql } from "../../db.js";
 import { planJobTransition, type JobTransitionPlan } from "./transition-policy.js";
 import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
+import { provisionCopyDue } from "./provision-copy-clock.js";
 
 export { archiveTerminalSnapshot };
 import type {
@@ -8,7 +9,6 @@ import type {
   JobLifecycleOperations,
   JobLifecycleRow,
   JobTransitionExecutor,
-  JobTransitionRequest,
   JobTransitionRow,
   ProvisionReconcileResult,
 } from "./ports.js";
@@ -267,18 +267,83 @@ export function createSqlJobLifecycleApplication(
     /** Reaper provision 超时（多来源恢复操作）。 */
     async reapProvisionTimeout(provisionSec) {
       const fallback = Number.isSafeInteger(provisionSec) && provisionSec > 0 ? provisionSec : 300;
+      // 每页 200；第二遍最多 3 页——「已过硬上限」的收口由第一遍单独保证，
+      // 所以这里把单事务锁住的「基础截止已过但可能仍在复制」的行数限制在 600 以内（评审 r23）。
+      const PAGE = 200, MAX_PAGES = 3;
       const timedOut = await atomically(async (tx) => {
+        const now = new Date();
+        const dueIds: string[] = [];
+        const collect = (ids: string[]) => {
+          for (const id of ids) if (dueIds.length < PAGE && !dueIds.includes(id)) dueIds.push(id);
+        };
+        // 第一遍：已过 2× 硬截止的任务无条件到期，独占优先级进入本批——它们不会再被任何
+        // 「可延时但未到期」的任务挡住（评审 r22/r23）。这一步只按 claimed_at/预算 判定，不读 Attempt。
+        const capped = await tx`
+          SELECT j.id
+          FROM jobs j
+          WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+            AND j.claimed_at + 2 * (
+              COALESCE(NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                       ${fallback}::int) * interval '1 second') <= now()
+          ORDER BY j.claimed_at ASC, j.id ASC
+          LIMIT ${PAGE}
+          FOR UPDATE OF j`;
+        collect(capped.map((row) => String(row.id)));
+        // 第二遍：只扫描「基础截止已过」的候选（未过基础截止的还不该被锁），分页取锁后重读判定。
+        let afterClaimed: string | null = null;
+        let afterId: string | null = null;
+        for (let page = 0; page < MAX_PAGES && dueIds.length < PAGE; page += 1) {
+          const locked: Array<{ id: string; claimed_at: string }> = afterClaimed === null
+            ? await tx`
+                SELECT j.id, j.claimed_at::text AS claimed_at
+                FROM jobs j
+                WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+                  AND j.claimed_at + (
+                    COALESCE(NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                             ${fallback}::int) * interval '1 second') <= now()
+                ORDER BY j.claimed_at ASC, j.id ASC
+                LIMIT ${PAGE}
+                FOR UPDATE OF j`
+            : await tx`
+                SELECT j.id, j.claimed_at::text AS claimed_at
+                FROM jobs j
+                WHERE j.status IN ('claimed','provisioning') AND j.claimed_at IS NOT NULL
+                  AND (j.claimed_at, j.id) > (${afterClaimed}::timestamptz, ${afterId}::uuid)
+                  AND j.claimed_at + (
+                    COALESCE(NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
+                             ${fallback}::int) * interval '1 second') <= now()
+                ORDER BY j.claimed_at ASC, j.id ASC
+                LIMIT ${PAGE}
+                FOR UPDATE OF j`;
+          if (!locked.length) break;
+          const last = locked[locked.length - 1]!;
+          afterClaimed = String(last.claimed_at);
+          afterId = String(last.id);
+          const ids = locked.map((row) => String(row.id));
+          // 锁后重读当前 active Attempt 的宿主记录再判定（保留 r21 的确定性）。
+          const candidates = await tx`
+            SELECT j.id, j.claimed_at, a.state_json AS attempt_state,
+                   NULLIF((j.agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0) AS budget_sec
+            FROM jobs j
+            LEFT JOIN LATERAL (
+              SELECT state_json FROM job_attempts x
+              WHERE x.job_id = j.id AND x.status = 'active'
+              ORDER BY x.attempt_no DESC LIMIT 1
+            ) a ON true
+            WHERE j.id = ANY(${ids}::uuid[])`;
+          collect(candidates.filter((row) => provisionCopyDue({
+            claimedAt: row.claimed_at ? new Date(String(row.claimed_at)) : null,
+            attemptState: (row.attempt_state ?? null) as Record<string, unknown> | null,
+            budgetSec: Number(row.budget_sec ?? fallback) || fallback,
+            now,
+          })).map((row) => String(row.id)));
+          if (locked.length < PAGE) break;
+        }
+        if (!dueIds.length) return [];
         const result = await tx`
           UPDATE jobs SET status = 'failed', finished_at = now(),
                           error = COALESCE(error, '') || 'provision 超时（Reaper 判定）'
-          WHERE status IN ('claimed','provisioning')
-            AND claimed_at IS NOT NULL
-            AND claimed_at + (
-              COALESCE(
-                NULLIF((agent_snapshot_json #>> '{runtime_knobs,provision_timeout_sec}')::int, 0),
-                ${fallback}::int
-              ) * interval '1 second'
-            ) < now()
+          WHERE id = ANY(${dueIds}::uuid[]) AND status IN ('claimed','provisioning')
           RETURNING id, sandbox_id`;
         for (const row of result) {
           await archiveTerminalSnapshot(tx, String(row.id));
@@ -287,9 +352,6 @@ export function createSqlJobLifecycleApplication(
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
-      // 先提交 Job/Attempt 终态，再通知当前进程中止 provider 创建。这样
-      // cancel 与 reaper 共用同一外部效果顺序，并在本次 Reaper 处理返回前
-      // 等待所有中止完成，缩短超时 provision 继续占用宿主资源的窗口。
       await Promise.all(timedOut.map((row) => interruptProvision(String(row.id))));
       return timedOut;
     },

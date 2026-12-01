@@ -43,6 +43,8 @@ import {
   type SharedAssetPreparationLease,
 } from "./shared-asset-lifecycle.js";
 import { isOfficialRuntimeImageKey, RuntimeImageNotReadyError } from "./runtime-images.js";
+import { noteCopyMarker as noteCopyMarkerForJob } from "./copy-progress-marker.js";
+import { runWithCopyMarkers } from "./copy-progress-wiring.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/index.js";
 import { pendingCompletionRecoveryClaimTarget } from "./domains/job-attempt/recovery.js";
 import { createAttemptLeaseRenewals, renewCurrentAttemptLease } from "./attempt-lease.js";
@@ -1069,7 +1071,14 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (!(await lifecycle.transitionJob(jobId, "provisioning"))) return; // 竞态：已被 cancel/reap
     const frozenAssets = snapshot.shared_assets ?? [];
     if (useReal && frozenAssets.length > 0) {
-      const files = [];
+      // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算，#1315）。
+      // 复制标记绑定本次 Attempt：finished 只清自己的标记，迟到回调不会抹掉新执行的标记（#1315 r15）。
+      const noteCopyMarker = async (phase: 'started' | 'finished' | 'failed'): Promise<void> => {
+        await noteCopyMarkerForJob(sql, { jobId, attemptId: attemptId ?? null, phase });
+      };
+      // 评审：等待（拿锁）与失败都不能被记成「拷贝有进展」。进度只由 prepare 的
+      // onProgress 在真正执行 docker cp 前后各报一次，没有计时器续期。
+      const files: Array<{ sourcePath: string; relativePath: string }> = [];
       for (const asset of frozenAssets) {
         files.push({
           sourcePath: await materializeSharedAssetBlob(asset.blob_uri),
@@ -1080,15 +1089,21 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       // below stays reserved through helper prepare, runner mount and binding.
       sharedAssetsGeneration = randomUUID();
       sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
-      sharedAssetsVolumeName = await sharedAssetsVolumeManager.prepare({
-        jobId,
-        generation: sharedAssetsGeneration,
-        assertCurrent: sharedAssetsPreparation.assertCurrent,
-        files,
-        catalog: buildJobSharedAssetCatalog({
-          revision: snapshot.shared_assets_revision,
-          // SAFETY: shared_assets 的公开形状就是记录数组（快照由共享资产投影写入）。
-          assets: frozenAssets as unknown as Array<Record<string, unknown>>,
+      // 标记编排交给 runWithCopyMarkers：started 仍由真实 copy_started 回调触发，
+      // 返回/抛错前把已排队写入等齐；失败只清理不写进度（#1315 r17）。
+      sharedAssetsVolumeName = await runWithCopyMarkers({
+        note: (phase) => noteCopyMarker(phase),
+        run: (onProgress) => sharedAssetsVolumeManager.prepare({
+          jobId,
+          generation: sharedAssetsGeneration,
+          assertCurrent: sharedAssetsPreparation!.assertCurrent,
+          files,
+          catalog: buildJobSharedAssetCatalog({
+            revision: snapshot.shared_assets_revision,
+            // SAFETY: shared_assets 的公开形状就是记录数组（快照由共享资产投影写入）。
+            assets: frozenAssets as unknown as Array<Record<string, unknown>>,
+          }),
+          onProgress,
         }),
       });
     }
