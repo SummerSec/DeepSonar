@@ -4,6 +4,7 @@ import { sql } from "./db.js";
 import { inc } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager } from "./runtime.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/index.js";
+import { reconcilePtyRecoveries } from "./domains/job-lifecycle/auto-recovery.js";
 import {
   advanceCanvasAfterTerminalJob,
   advancePlanTaskAfterTerminalJob,
@@ -71,7 +72,12 @@ export async function reapOnce(recoveryCursor: string | null = null, platformSto
   const provisionStuck = await lifecycle.reapProvisionTimeout(liveRules.provisionTimeoutSec);
 
   const orphaned = await lifecycle.reapLeaseOrphans();
-  // #1181: whole-Job replay remains disabled until atomic Dispatcher admission is proven.
+  // #1181：有界受治理续做触发——只挑已清理、持有创建期许可、且尚未续做的 Job；
+  // 失败只记日志，不影响本轮其它回收与收口。
+  const ptyRecovery = await reconcilePtyRecoveries(sql).catch((error: unknown) => {
+    console.error("[reaper] PTY 续做扫描失败，不影响其它回收：", error instanceof Error ? error.message : String(error));
+    return { resumed: [] as string[], denied: 0 };
+  });
   const stalled = await lifecycle.reapStalledExecution(liveRules.stallSec);
   const waitingHumanTimedOut = await lifecycle.reapWaitingHumanTimeout(config.timeouts.waitingHumanSec);
   const platformStops = await stopPlatformBlockedHubs({ afterJobId: platformStopCursor });

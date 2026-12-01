@@ -194,6 +194,42 @@ export async function resumePtyRecovery(db: typeof sql, jobId: string, attemptId
   return { resumed: true };
 }
 
+/** #1181：每轮最多尝试的自动续做数（有界，避免一次扫全表）。 */
+export const PTY_RECOVERY_SWEEP_LIMIT = 4;
+
+/**
+ * #1181 有界自动触发：只挑「已 failed、sandbox 已清空、持有创建期许可、且尚未续做/未占用许可」的 Job，
+ * 逐个走同一消费入口。单个 Job 的失败不影响其它 Job，也不抛出到 reaper 主流程。
+ */
+export async function reconcilePtyRecoveries(db: typeof sql, limit = PTY_RECOVERY_SWEEP_LIMIT):
+  Promise<{ resumed: string[]; denied: number }> {
+  const { PTY_CONSENT_ACTION } = await import("./pty-continuation-consent.js");
+  const rows = await db`
+    SELECT j.id::text AS job_id, a.id::text AS attempt_id
+    FROM jobs j
+    JOIN LATERAL (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) a ON true
+    WHERE j.status = 'failed' AND j.sandbox_id IS NULL
+      AND EXISTS (SELECT 1 FROM audit_logs c WHERE c.resource_type = 'job' AND c.resource_id = j.id::text
+        AND c.result = 'ok' AND c.action = ${PTY_CONSENT_ACTION})
+      AND NOT EXISTS (SELECT 1 FROM audit_logs r WHERE r.resource_type = 'job' AND r.resource_id = j.id::text
+        AND r.result = 'ok' AND r.action = ${RECOVERY_RESUMED_ACTION})
+      AND NOT EXISTS (SELECT 1 FROM audit_logs k WHERE k.resource_type = 'job' AND k.resource_id = j.id::text
+        AND k.result = 'ok' AND k.action = ${RECOVERY_CLAIMED_ACTION}
+        AND NOT EXISTS (SELECT 1 FROM audit_logs rel WHERE rel.resource_type = 'job' AND rel.resource_id = j.id::text
+          AND rel.result = 'ok' AND rel.action = ${RECOVERY_RELEASED_ACTION} AND rel.id > k.id
+          AND rel.after_json->>'claim_id' = k.id::text))
+    ORDER BY j.finished_at DESC NULLS LAST, j.id
+    LIMIT ${limit}`;
+  const resumed: string[] = [];
+  let denied = 0;
+  for (const row of rows) {
+    const outcome = await resumePtyRecovery(db, String(row.job_id), String(row.attempt_id))
+      .catch(() => ({ resumed: false }));
+    if (outcome.resumed) resumed.push(String(row.job_id)); else denied += 1;
+  }
+  return { resumed, denied };
+}
+
 /** Caller holds Dispatcher admission, Canvas, budget root, Job, Attempt and effect locks. */
 export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId: string): ReplayVerdict {
   const denied = (reason: string): ReplayVerdict => ({ action: "needs_human", reason });
