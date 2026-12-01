@@ -4,7 +4,7 @@
  */
 import type { sql } from "../../db.js";
 import { SAFE_REPLAY_EFFECT_KINDS } from "../job-attempt/model.js";
-import { decideReplay, type ReplayVerdict } from "./replay-licence.js";
+import { decideReplay, jobReplayPolicyDenial, type ReplayVerdict } from "./replay-licence.js";
 
 export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
 export const RECOVERY_CLAIMED_ACTION = "job.recovery_claimed";
@@ -20,6 +20,7 @@ export interface RecoveryFacts {
   oldExecutionExited: boolean;
   alreadyResumed: boolean;
   unknownExternalEffect: boolean;
+  jobReplayPolicyDenial: string;
 }
 
 interface FactRow {
@@ -33,6 +34,7 @@ interface FactRow {
   cleanup_confirmed: boolean;
   unknown_effect: boolean;
   resumed: boolean;
+  agent_snapshot_json: unknown;
 }
 
 export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<RecoveryFacts | null> {
@@ -78,7 +80,7 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
         AND observation->>'close_requested' = 'false'
         AND observation->>'exit_code' IS NULL
     )
-    SELECT j.type, latest.id::text AS attempt_id, latest.attempt_no,
+    SELECT j.type, j.agent_snapshot_json, latest.id::text AS attempt_id, latest.attempt_no,
       COALESCE(latest.status = 'failed' AND latest.phase = 'terminal'
         AND (COALESCE(latest.error, '') ~ '^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)'
           OR COALESCE(latest.outcome_json->>'reason', '') ~ '^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)')
@@ -121,6 +123,7 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
     oldExecutionExited: row.cleanup_confirmed === true,
     alreadyResumed: row.resumed === true || Number(row.attempt_no ?? 1) > 1,
     unknownExternalEffect: row.unknown_effect === true,
+    jobReplayPolicyDenial: jobReplayPolicyDenial(row.agent_snapshot_json, String(row.type)),
   };
 }
 
@@ -136,7 +139,9 @@ export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId
   // A SQL row cannot override the effect-kind contract. In particular the
   // current kernel does not declare agent_run safe, even if a fixture sets it.
   if (!facts.effectKindsAuthorized) return denied("效果类型未声明安全重放能力");
-  return verdict;
+  // Even matching type declarations and safe flags cannot authorize a new
+  // execution without a separate host-owned checkpoint/grant protocol.
+  return denied(facts.jobReplayPolicyDenial);
 }
 
 /** The durable receipt applies to one successor, not a future manual rerun. */

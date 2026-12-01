@@ -282,7 +282,7 @@ export async function resolveCurrentSnapshotForExistingJob(
   );
   const { snapshotWithKnobs: current } = await freezeJobRuntimeConfiguration(tx,
     { projectId: String(job.project_id), type: String(job.type),
-      ...(typeof job.timeout_sec === "number" ? { timeoutSec: job.timeout_sec } : {}) }, resolved);
+      ...(typeof job.timeout_sec === "number" ? { timeoutSec: job.timeout_sec } : {}) }, resolved, { snapshot: job.agent_snapshot_json });
   // #1320：换模型重跑会重建快照，不能因此丢掉创建期冻结的目标环境（否则 2.0 任务会搜到 1.0 的知识）。
   // 原快照里有就沿用；没有再从 Canvas target 重新冻结一次（与创建期同一来源）。
   const snapshotBefore = objectValue(job.agent_snapshot_json);

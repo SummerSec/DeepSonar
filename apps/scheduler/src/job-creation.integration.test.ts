@@ -92,3 +92,31 @@ test("trial creation strips answer and external capability channels without gran
     assert.deepEqual(actual.project_knowledge_catalog?.entries, []);
   });
 });
+
+
+test("#1181 real Job creation freezes a non-authorizing type policy, ignoring proposed permission", async () => {
+  await withKnowledgeDatabase(async db => {
+    const seed = await seedKnowledgeJob(db);
+    const { freezeJobRuntimeConfiguration } = await import("./job-runtime-freeze.js");
+    const { createAttempt } = await import("./domains/job-attempt/application.js");
+    const { readFrozenJobReplayPolicy } = await import("./domains/job-lifecycle/replay-licence.js");
+    for (const type of ["explore", "review", "audit", "custom"]) {
+      const forged = { v: 1, job_type: type, type_ceiling: "once", replay_policy: "safe" };
+      const snapshot = { runtime_image: { image_key: "deepsonar-base" }, shared_assets: [],
+        platform_tools: ["mark_job_done"], job_replay_policy: forged } as unknown as AgentRuntimeSnapshot;
+      const input = { projectId: seed.projectId, canvasId: seed.canvasId, type };
+      const result = await db.begin(raw => persistPreparedJob(raw as unknown as typeof db, input,
+        { snapshot, payload: { job_replay_policy: forged, replay_policy: "safe" }, priority: 0 }));
+      const [job] = await db`SELECT agent_snapshot_json FROM jobs WHERE id=${result.created.id}`;
+      const expected = { v: 1, job_type: type, type_ceiling: ["explore", "review"].includes(type) ? "once" : "never", replay_policy: "never" };
+      assert.deepEqual(readFrozenJobReplayPolicy(job.agent_snapshot_json, type), expected);
+      assert.deepEqual(job.agent_snapshot_json.job_replay_policy, expected);
+      const attempt = await db.begin(raw => createAttempt(raw as unknown as typeof import("./db.js").sql, String(result.created.id)));
+      assert.equal(attempt.replay_policy, "never");
+      const legacy = await freezeJobRuntimeConfiguration(db, input, snapshot, { snapshot: {} });
+      assert.equal(legacy.snapshotWithKnobs.job_replay_policy, undefined, "legacy rerun cannot acquire a creation declaration");
+      const existing = await freezeJobRuntimeConfiguration(db, input, snapshot, { snapshot: job.agent_snapshot_json });
+      assert.deepEqual(existing.snapshotWithKnobs.job_replay_policy, expected);
+    }
+  });
+});

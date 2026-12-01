@@ -12,7 +12,7 @@
 
 export type ReplayRule = "once" | "never";
 
-/** 已核验可在旧执行确认退出后接续一次的类型。 */
+/** 类型候选上限，不是 Job 授权；角色名称不能证明业务幂等或断点可用。 */
 const REPLAY_RULES: Readonly<Record<string, ReplayRule>> = Object.freeze({
   explore: "once",
   analyze: "once",
@@ -28,6 +28,34 @@ export const REPLAY_RESETS_BUDGET = false;
 export function replayRuleFor(type: string): ReplayRule {
   return typeof type === "string" && Object.hasOwn(REPLAY_RULES, type) && REPLAY_RULES[type] === "once"
     ? "once" : "never";
+}
+
+/** Scheduler-owned declaration; type ceiling is not authority. V1 has no
+ * automatic checkpoint/grant producer, so effective permission is never. */
+export interface FrozenJobReplayPolicy {
+  v: 1;
+  job_type: string;
+  type_ceiling: ReplayRule;
+  replay_policy: "never";
+}
+export function freezeJobReplayPolicy(type: string): FrozenJobReplayPolicy {
+  return { v: 1, job_type: type, type_ceiling: replayRuleFor(type), replay_policy: "never" };
+}
+export function readFrozenJobReplayPolicy(snapshot: unknown, type: string): FrozenJobReplayPolicy | undefined {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return undefined;
+  const value = (snapshot as Record<string, unknown>).job_replay_policy;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const p = value as Record<string, unknown>;
+  if (Object.keys(p).length !== 4 || !["v", "job_type", "type_ceiling", "replay_policy"].every(k => Object.hasOwn(p, k))
+    || p.v !== 1 || p.job_type !== type || p.replay_policy !== "never"
+    || (p.type_ceiling !== "never" && p.type_ceiling !== "once")) return undefined;
+  return { v: 1, job_type: type, type_ceiling: p.type_ceiling, replay_policy: "never" };
+}
+export function jobReplayPolicyDenial(snapshot: unknown, type: string): string {
+  const policy = readFrozenJobReplayPolicy(snapshot, type);
+  if (!policy) return "缺少与当前 Job 类型绑定的创建期恢复声明";
+  if (policy.type_ceiling !== "once" || replayRuleFor(type) !== "once") return "Job 类型未声明可接续候选";
+  return "缺少独立的自动续做授权与可信 checkpoint（Job replay_policy=never）";
 }
 
 export interface ReplayFacts {
