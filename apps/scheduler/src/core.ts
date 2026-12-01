@@ -1197,8 +1197,8 @@ async function findingProtocolForJob(tx: Tx, job: Record<string, unknown>): Prom
 
 // ---------- 事件摄入（幂等 + job_seq + 按类型落地副作用） ----------
 
-export async function ingestEvent(jobId: string, envelope: EventEnvelopeInput): Promise<IngestResult> {
-  return eventIngestionApplication.ingestEvent(jobId, envelope);
+export async function ingestEvent(jobId: string, envelope: EventEnvelopeInput, expectedAttemptId?: string): Promise<IngestResult> {
+  return eventIngestionApplication.ingestEvent(jobId, envelope, expectedAttemptId);
 }
 
 /**

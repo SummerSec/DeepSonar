@@ -1,7 +1,6 @@
 import { config } from "./config.js";
 import { globalRules } from "./core.js";
 import { sql } from "./db.js";
-import { reconcileAutoRecovery } from "./domains/job-lifecycle/auto-recovery.js";
 import { inc } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager } from "./runtime.js";
 import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/index.js";
@@ -72,24 +71,14 @@ export async function reapOnce(recoveryCursor: string | null = null, platformSto
   const provisionStuck = await lifecycle.reapProvisionTimeout(liveRules.provisionTimeoutSec);
 
   const orphaned = await lifecycle.reapLeaseOrphans();
-  // #1181：已收口且清理确认的 Job 走对账式自动恢复（只接续一次，沿用原画布与截止时间）。
-  const autoRecovery = await reconcileAutoRecovery(sql, 4).catch((error: unknown) => {
-    console.warn("[reaper] 自动恢复对账失败：", error instanceof Error ? error.message : error);
-    return { resumed: [], skipped: [] };
-  });
+  // #1181: whole-Job replay remains disabled until atomic Dispatcher admission is proven.
   const stalled = await lifecycle.reapStalledExecution(liveRules.stallSec);
   const waitingHumanTimedOut = await lifecycle.reapWaitingHumanTimeout(config.timeouts.waitingHumanSec);
   const platformStops = await stopPlatformBlockedHubs({ afterJobId: platformStopCursor });
 
   const recoveryStoppedIds = new Set(recovery.stoppedJobs.map((job) => String(job.id)));
   const platformStoppedIds = new Set(platformStops.stoppedJobs.map((job) => String(job.id)));
-  // 已自动恢复的 Job 刚重新入队，不能再走一次沙箱回收/资产清理。
-  const autoRecoveredIds = new Set(autoRecovery.resumed.map((id) => String(id)));
-  if (autoRecovery.resumed.length || autoRecovery.skipped.length) {
-    console.log(`[reaper] 自动恢复 resumed=${autoRecovery.resumed.length} skipped=${autoRecovery.skipped.length}`);
-  }
-  for (const j of [...timedOut, ...provisionStuck, ...orphaned, ...stalled, ...waitingHumanTimedOut, ...recovery.stoppedJobs, ...platformStops.stoppedJobs]
-    .filter((job) => !autoRecoveredIds.has(String(job.id)))) {
+  for (const j of [...timedOut, ...provisionStuck, ...orphaned, ...stalled, ...waitingHumanTimedOut, ...recovery.stoppedJobs, ...platformStops.stoppedJobs]) {
     const jobId = j.id as string;
     const sandboxId = j.sandbox_id as string | null | undefined;
     if (sandboxId) {
