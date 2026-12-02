@@ -55,6 +55,8 @@ runner `onEvent` 进入现有 normalized Evidence，关闭码缺失明确未知�
 该变更补齐 IR-001 工程诊断，不新增 Job 状态、控制 API、权限或效果结算通道；
 最终 SHA Actions 待验，历史现场原因仍未知。
 
+**#1181 宿主主动终止**：FR-JOB-005 独立核对旧执行清理和传输中断。只有匹配当前 Attempt、沙箱与效果的宿主审计能确认主动终止。主动终止阻止自动恢复，迟到的传输观察不能改写这一结论。确认沙箱销毁、撤权、租约释放和精确结算后，仍保留旧执行已退出的事实。单独的 `HOST_KILL` 错误文字不能证明终止或清理。隔离 PostgreSQL 回归覆盖这些分支。
+
 ## 人工等待后的新执行（#1074）
 
 人工响应超时只记 overdue。CLI 退出后宿主暂停本轮新进程，有限保存工作文件；原 worker/Attempt 可信销毁并原子结算 agent_run、撤销 grants 后，Attempt interrupted，Job 保持 waiting_human，无执行槽占用。回复先持久化，再经原准入写唯一 successor；Dispatcher 重验 owner/断点/快照与实时目标授权。当前模式是恢复业务文件、累计已 ACK 文字决定和有界上下文的 structured 新会话，原 Session 仅作归档证据。累计有效执行时间暂停于可信回收，不扩展原 repair deadline。完整边界见[人工续做](../HUMAN_CONTINUATION.md)和[ADR 0022](adr/0022-human-continuation.md)。

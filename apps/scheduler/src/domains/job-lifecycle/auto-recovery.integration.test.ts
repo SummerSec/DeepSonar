@@ -32,7 +32,7 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
       defaultPolicy?: boolean; error?: string | null; oldAttempt?: boolean;
       cleanup?: "none" | "wrong_owner" | "wrong_source" | "pending_fence" | "missing_settlement" | "confirmed";
       effectStatus?: "settled" | "unknown" | "effect_pending";
-      cancelled?: boolean; expired?: boolean; observation?: boolean;
+      cancelled?: boolean; expired?: boolean; observation?: boolean; hostKill?: boolean;
     } = {}) {
       const jobId = randomUUID();
       const attemptId = randomUUID();
@@ -58,8 +58,9 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
         await recordRuntimeProcessEvidence(sql, { jobId, attemptId, sandboxId }, {
           process_sequence: 1, process_id: "pty-test",
           diagnostic: {
-            source: "opensandbox_pty", phase: "stream", termination: "transport_error",
-            host_kill_requested: false, close_requested: false,
+            source: "opensandbox_pty", phase: "stream", termination: options.hostKill ? "host_kill" : "transport_error",
+            host_kill_requested: options.hostKill === true, close_requested: false,
+            ...(options.hostKill ? { host_kill_caller: "terminal_close" } : {}),
           },
         } as Parameters<typeof recordRuntimeProcessEvidence>[2]);
         const [observation] = await sql`SELECT id::text AS id FROM audit_logs
@@ -195,6 +196,38 @@ test("#1181 PostgreSQL recovery admission, exact owner evidence and truthful rec
     assert.equal((await sql`SELECT sandbox_id FROM worker_sandbox_leases WHERE sandbox_id=${observedSandbox}`).length, 0);
     const [unchangedPolicy] = await sql`SELECT replay_policy FROM job_attempt_effects WHERE attempt_id=${observed.attemptId}`;
     assert.equal(unchangedPolicy.replay_policy, "never");
+
+    const hostKill = await seed({ hostKill: true, cleanup: "none", effectStatus: "unknown", defaultPolicy: true });
+    const killedSandbox = `sandbox-${hostKill.attemptId}`;
+    await sql`UPDATE jobs SET sandbox_id=${killedSandbox} WHERE id=${hostKill.jobId}`;
+    await sql`UPDATE job_attempt_effects SET settlement_json=${sql.json({ job_status: "failed" })}
+      WHERE attempt_id=${hostKill.attemptId}`;
+    const beforeKillCleanup = await readRecoveryFacts(sql, hostKill.jobId);
+    assert.equal(beforeKillCleanup?.oldExecutionExited, false, "宿主终止请求不能代替清理确认");
+    assert.equal(beforeKillCleanup?.unknownExternalEffect, true);
+    assert.equal(await destroyObservedRuntime(sql, { destroy: async ({ sandboxId }) => {
+      assert.equal(sandboxId, killedSandbox);
+    } }, { ...hostKill, sandboxId: killedSandbox }), true);
+    const killedFacts = await readRecoveryFacts(sql, hostKill.jobId);
+    assert.equal(killedFacts?.oldExecutionExited, true, "可信宿主终止后的真实清理必须可核对");
+    assert.equal(killedFacts?.currentPty, false, "宿主终止不能按传输异常重派");
+    assert.match(recoveryAdmission(killedFacts, hostKill.attemptId).reason, /宿主主动终止/u);
+    assert.equal((await requeuePtyRecovery(sql, hostKill.jobId, hostKill.attemptId)).kind, "not_resumable");
+    assert.equal(await status(hostKill.jobId), "failed");
+    assert.equal(await audits(hostKill.jobId, RECOVERY_RESUMED_ACTION), 0);
+    await recordRuntimeProcessEvidence(sql, { ...hostKill, sandboxId: killedSandbox }, {
+      process_sequence: 2, process_id: "pty-transport-late",
+      diagnostic: { source: "opensandbox_pty", phase: "stream", termination: "transport_error",
+        host_kill_requested: false, close_requested: false },
+    } as Parameters<typeof recordRuntimeProcessEvidence>[2]);
+    assert.equal((await readRecoveryFacts(sql, hostKill.jobId))?.currentPty, false, "迟到的传输观察不能覆盖主动终止");
+
+    const killText = await seed({ error: "OPENSANDBOX_PTY_HOST_KILL", observation: false, effectStatus: "unknown" });
+    const killTextFacts = await readRecoveryFacts(sql, killText.jobId);
+    assert.equal(killTextFacts?.oldExecutionExited, false);
+    assert.equal(killTextFacts?.trustedHostKill, false);
+    assert.equal(killTextFacts?.unknownExternalEffect, true);
+    assert.match(recoveryAdmission(killTextFacts, killText.attemptId).reason, /无法确认/u);
 
     const synthetic = await seed();
     const facts = await readRecoveryFacts(sql, synthetic.jobId);
