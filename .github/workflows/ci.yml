@@ -509,6 +509,16 @@ jobs:
         run: pnpm ci:unit:runtime-registry
       - name: Locked native SDK and DSH CLI budget regression (synthetic upstream only)
         run: pnpm ci:integration:request-budget-sdk
+      # 复用上一步通过 npm ci 安装的固定 CLI 字节。
+      - name: Pi and Claude Code read-only native PTY checkpoint
+        env:
+          DEEPSONAR_NATIVE_PTY_CWD: /workspace
+        run: |
+          if [ ! -d "$DEEPSONAR_NATIVE_PTY_CWD" ]; then
+            sudo mkdir "$DEEPSONAR_NATIVE_PTY_CWD"
+            trap 'sudo rmdir "$DEEPSONAR_NATIVE_PTY_CWD"' EXIT
+          fi
+          pnpm ci:integration:pty-native-checkpoint
       - name: Locked Pi provider composition and header regression (synthetic upstream only)
         run: pnpm ci:integration:provider-headers-sdk
       - name: Real executor fact verification unit
