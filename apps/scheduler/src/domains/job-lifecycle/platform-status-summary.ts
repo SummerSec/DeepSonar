@@ -55,9 +55,9 @@ async function lockOwner(tx: typeof sql, jobId: string, status: string): Promise
 }
 
 async function readCheckpoint(tx: typeof sql, owner: Owner): Promise<Checkpoint | undefined> {
-  const rows = await tx<Checkpoint[]>`
+  const rows = await tx<(Omit<Checkpoint, "pending" | "running"> & { pending: unknown; running: unknown })[]>`
     SELECT c.id::text,c.after_json->>'attempt_id' AS attempt_id,c.after_json->>'used_ms' AS used_ms,
-      (c.after_json->>'pending')::int AS pending,(c.after_json->>'running')::int AS running
+      c.after_json->'pending' AS pending,c.after_json->'running' AS running
     FROM audit_logs c JOIN job_attempts a ON a.job_id=${owner.id} AND a.attempt_no=1
       AND a.id::text=c.after_json->>'attempt_id'
     WHERE c.project_id=${owner.project_id} AND c.resource_type='job' AND c.resource_id=${owner.id}
@@ -66,10 +66,11 @@ async function readCheckpoint(tx: typeof sql, owner: Owner): Promise<Checkpoint 
       AND c.after_json->>'deadline'=${owner.deadline.toISOString()}
     LIMIT 2`;
   const [checkpoint] = rows;
-  if (rows.length !== 1 || checkpoint?.attempt_id !== owner.clock_attempt_id
-    || !Number.isSafeInteger(checkpoint?.pending) || !Number.isSafeInteger(checkpoint?.running)
-    || checkpoint.pending < 0 || checkpoint.running < 0) return;
-  return checkpoint;
+  if (rows.length !== 1 || !checkpoint || checkpoint.attempt_id !== owner.clock_attempt_id) return;
+  const { pending, running } = checkpoint;
+  if (typeof pending !== "number" || typeof running !== "number"
+    || !Number.isSafeInteger(pending) || !Number.isSafeInteger(running) || pending < 0 || running < 0) return;
+  return { ...checkpoint, pending, running };
 }
 
 async function enterRunning(tx: typeof sql, jobId: string) {

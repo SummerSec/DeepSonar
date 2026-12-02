@@ -392,7 +392,7 @@ PTY 断点封存的[采集时限](../../apps/scheduler/src/domains/job-lifecycle
 
 `platform_status_summary` 由 Scheduler 以项目 ID 注册。它只读取本项目的待处理和运行中 Job 数量。完成第一阶段时，计数和已用时间写入当前 Attempt 的系统审计。启动对账核验自己的注册、断点、原截止时间和累计预算，在同一事务内关闭旧 Attempt 并登记一次性后继。后继使用已封存的计数，同事务提交结果、累计时间和终态。已经领取的后继再次中断时进入 `orphan`。
 
-摘要入口不接收命令、目标或自由文本，执行 SQL 读取与本 Job 的状态和审计写入。隔离回归在第一个进程封存后退出，再由独立进程使用同一 PostgreSQL 运行启动对账和 Dispatcher。原生 PTY 会话恢复仍需独立验收。见[回归入口](../../apps/scheduler/src/job-rerun.integration.test.ts)。
+摘要入口不接收命令、目标或自由文本，执行 SQL 读取与本 Job 的状态和审计写入。隔离回归在第一个进程封存后退出，再由独立进程使用同一 PostgreSQL 运行启动对账和 Dispatcher。格式错误或重复的断点使对应任务进入 `orphan`，同批的有效断点可继续恢复。原生 PTY 会话恢复仍需独立验收。见[回归入口](../../apps/scheduler/src/job-rerun.integration.test.ts)。
 
 ## 普通文本凭据出口（#1032）
 

@@ -442,6 +442,37 @@ if (!testDatabaseUrl) {
         assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${interrupted} AND action='job.platform_status_completed'`).length,0);
       });
 
+      await t.test("#1181 损坏的只读摘要审计不阻塞其他任务续做", async () => {
+        const { enqueuePlatformStatusSummary, capturePlatformStatusSummary } = await import("./domains/job-lifecycle/platform-status-summary.js");
+        const { reconcileOnBoot } = await import("./reconcile.js");
+        const summaryProject = randomUUID();
+        await sql`INSERT INTO projects(id,name) VALUES (${summaryProject},'摘要审计隔离验收')`;
+        const checkpointJob = async () => {
+          const id = await enqueuePlatformStatusSummary(summaryProject);
+          assert.deepEqual((await dispatcherModule.claimPendingJobs()).map(job => job.id), [id]);
+          const attempt = await attemptModule.getActiveAttempt(sql, id);
+          assert.ok(attempt);
+          await capturePlatformStatusSummary(id, String(attempt.id));
+          return id;
+        };
+        const damaged = await checkpointJob();
+        // 在隔离库追加损坏记录，保留原审计的只追加约束。
+        await sql`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+          SELECT actor_type,actor_id,action,project_id,resource_type,resource_id,result,
+            after_json || '{"pending":"invalid"}'::jsonb
+          FROM audit_logs WHERE resource_id=${damaged} AND action='job.platform_status_checkpoint'`;
+        const intact = await checkpointJob();
+        await reconcileOnBoot();
+        assert.equal(await dispatcherModule.dispatchOnce(),1);
+        await dispatcherModule.drainInFlight();
+        const [bad] = await sql`SELECT status FROM jobs WHERE id=${damaged}`;
+        const [good] = await sql`SELECT status FROM jobs WHERE id=${intact}`;
+        assert.equal(bad.status,"orphan");
+        assert.equal(good.status,"succeeded");
+        assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${damaged}
+          AND action IN ('job.platform_status_resume','job.platform_status_completed')`).length,0);
+      });
+
       // Verify has a separate terminal recovery transaction. It must close its
       // round/Finding without resolving or creating a replacement Hub after preflight.
       const [projectBeforeVerify] = await sql`SELECT config_json FROM projects WHERE id=${projectId}`;
