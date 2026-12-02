@@ -126,18 +126,21 @@ export async function resolvePtyRecoveryRestore(
   db: Parameters<typeof readPtyCheckpointMaterial>[0],
   input: { jobId: string; attemptNo: number },
 ): Promise<RestoredPtyCheckpoint | null> {
-  const [receipt] = await db<Array<{ predecessor: string | null }>>`
-    SELECT after_json->>'attempt_id' AS predecessor
+  const rows = await db<Array<{ predecessor: string | null; checkpoint_id: string | null }>>`
+    SELECT after_json->>'attempt_id' AS predecessor, after_json->>'checkpoint_id' AS checkpoint_id
     FROM audit_logs
     WHERE action = 'job.recovery_resumed' AND result = 'ok'
+      AND actor_type = 'system' AND actor_id = 'scheduler'
       AND resource_type = 'job' AND resource_id = ${input.jobId}
-      -- target_attempt_no 必须是安全整数形态，避免坏值让 ::int 抛错
+      AND after_json->>'schema' = 'deepsonar.pty-recovery/v1'
+      AND project_id = (SELECT project_id FROM jobs WHERE id = ${input.jobId})
       AND after_json->>'target_attempt_no' ~ '^[0-9]{1,9}$'
       AND (after_json->>'target_attempt_no')::int = ${input.attemptNo}
     ORDER BY id DESC
-    LIMIT 1
+    LIMIT 2
   `;
-  const predecessor = receipt?.predecessor;
+  if (rows.length > 1) throw new Error("PTY_RECOVERY_RECEIPT_AMBIGUOUS");
+  const predecessor = rows[0]?.predecessor;
   if (!predecessor) return null;
   const [attempt] = await db<Array<{ sandbox_id: string | null; session_id: string | null }>>`
     SELECT sandbox_id, session_id FROM job_attempts
@@ -210,12 +213,18 @@ export async function hasPtyRecoveryReceipt(
     SELECT 1 AS present
     FROM audit_logs
     WHERE action = 'job.recovery_resumed' AND result = 'ok'
+      AND actor_type = 'system' AND actor_id = 'scheduler'
       AND resource_type = 'job' AND resource_id = ${input.jobId}
+      -- 只认 #1371 的 pty-recovery 凭据；schema 不符的审计不当续做依据
+      AND after_json->>'schema' = 'deepsonar.pty-recovery/v1'
+      AND project_id = (SELECT project_id FROM jobs WHERE id = ${input.jobId})
       AND after_json->>'target_attempt_no' ~ '^[0-9]{1,9}$'
       AND (after_json->>'target_attempt_no')::int = ${input.attemptNo}
-    LIMIT 1
+    -- 同一 Attempt 出现多条续做凭据时视为歧义：不猜哪一条有效
+    LIMIT 2
   `;
-  return rows.length > 0;
+  if (rows.length > 1) throw new Error("PTY_RECOVERY_RECEIPT_AMBIGUOUS");
+  return rows.length === 1;
 }
 
 /**

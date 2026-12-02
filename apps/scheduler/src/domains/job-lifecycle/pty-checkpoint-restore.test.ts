@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { applyPtyRecoveryRestore, materializePtyCheckpoint, PtyCheckpointRestoreError, restorePtyRecoverySession, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
+import { applyPtyRecoveryRestore, hasPtyRecoveryReceipt, materializePtyCheckpoint, PtyCheckpointRestoreError, restorePtyRecoverySession, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -135,4 +135,16 @@ test("#1181 不是续做 Attempt 就不还原；是续做但现场读不出来�
       && /PTY_RECOVERY_CHECKPOINT_UNUSABLE/u.test(error.message),
     "续做 Attempt 现场不可用时必须抛类型化错误（带稳定 code），绝不能退化成从头再跑",
   );
+});
+
+test("#1181 同一 Attempt 出现两条续做凭据时拒绝，不猜哪条有效", async () => {
+  const jobId = "44444444-4444-4444-8444-444444444444";
+  const tag = (strings: TemplateStringsArray) => {
+    const text = strings.join("?");
+    if (text.includes("target_attempt_no")) return Promise.resolve([{ present: 1 }, { present: 1 }]);
+    return Promise.resolve([]);
+  };
+  // SAFETY: 假 tag 只按 SQL 文本返回固定两行，形状与真实 postgres.js 标签一致。
+  const db = tag as never as Parameters<typeof hasPtyRecoveryReceipt>[0];
+  await assert.rejects(hasPtyRecoveryReceipt(db, { jobId, attemptNo: 2 }), /PTY_RECOVERY_RECEIPT_AMBIGUOUS/u);
 });
