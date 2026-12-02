@@ -3,6 +3,7 @@ import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { humanExecutionStartedAt } from "./domains/job-control/human-continuation-clock.js";
 import { preflightHumanContinuation, assertContinuationExecutionOwner, hasHumanOrRepairBoundary, lockCurrentProvisioningAttempt } from "./domains/job-control/human-continuation-dispatch.js";
+import { assertPtyRecoveryExecutionAuthorized, UnauthorizedPtyRecoveryError } from "./domains/job-lifecycle/auto-recovery.js";
 import { frozenGatewayRequestBudget, GatewayRequestBudgetError } from "./gateway-request-policy.js";
 import { recordGatewaySnapshotNoStart } from "./gateway-snapshot-no-start.js";
 import { frozenTaskContract, taskContractPreflight, TaskContractBlockedError } from "./task-contract-preflight.js";
@@ -998,6 +999,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (!attempt) throw new Error(`job ${jobId} 缺少持久 Attempt`);
     activeAttempt = attempt;
     attemptId = String(attempt.id);
+    await assertPtyRecoveryExecutionAuthorized(sql, jobId, attemptId);
 
     // provisioning：起沙箱（real 模式注入 agent 凭据 + 放行 LLM 端点出网）
     // provision 纳入同一异常保护 + 独立超时（§8.3：provision 异常不得让 job 永久卡住）
@@ -1345,6 +1347,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     const [current] = await sql<{ status: string; latest_attempt_id: string | null }[]>`
       SELECT j.status, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
       FROM jobs j WHERE j.id = ${jobId}`;
+    const unauthorizedPtyRecovery = e instanceof UnauthorizedPtyRecoveryError;
     if ((attemptId && current?.latest_attempt_id !== attemptId)
       || (e instanceof SharedAssetLifecycleConflictError && e.reason === "stale_attempt")
       || (e instanceof AggregateError && e.errors.some((error) => error instanceof SharedAssetLifecycleConflictError && error.reason === "stale_attempt"))) {
@@ -1518,10 +1521,9 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       await tx`
         UPDATE canvas_nodes SET status = 'failed', updated_at = now()
         WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]}) AND status IN ('running','pending')`;
-      if (row) await advancePlanTaskAfterTerminalJob(tx, jobId);
-      // A rejected pre-call snapshot needs explicit recovery, not a fresh Hub;
-      // downstream configuration resolution must not roll back this terminal settlement.
-      if (row && !gatewaySnapshotPreflightRejected && row.type !== "report" && canvasId && locator) {
+      if (row && !unauthorizedPtyRecovery) await advancePlanTaskAfterTerminalJob(tx, jobId);
+      // 授权拒绝后保留终态，等待显式处置。
+      if (row && !gatewaySnapshotPreflightRejected && !unauthorizedPtyRecovery && row.type !== "report" && canvasId && locator) {
         await advanceCanvasAfterTerminalJob(
           tx,
           {
@@ -1538,7 +1540,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     });
     const failed = failedRow ? [failedRow] : [];
     if (failed[0]?.type === "verify_finding") {
-      await recoverVerifyJobTerminal(jobId, "failed", msg, { deferHub: gatewaySnapshotPreflightRejected }).catch((err) =>
+      await recoverVerifyJobTerminal(jobId, "failed", msg, { deferHub: gatewaySnapshotPreflightRejected || unauthorizedPtyRecovery }).catch((err) =>
         console.error(`[dispatcher] verify recovery failed:`, err),
       );
     }

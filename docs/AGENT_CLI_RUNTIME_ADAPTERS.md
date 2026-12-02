@@ -498,6 +498,8 @@ Pi 1.6.0 对 `assistant` / `user` / `toolResult` 都发顶层 `message_start`（
 
 ## PTY 清理事实与精确对账（#1143）
 
+PTY 后继仅具恢复审计时，Scheduler 在凭据和沙箱启动前拒绝，保留原截止时间。详见[运行时视图](architecture/06-runtime-view.md#pty-清理事实与精确对账1143)。
+
 execd DELETE 分别记录成功、HTTP 拒绝、传输失败及一秒超时。它与最初的退出/连接终止观察分开保存，清理不会覆盖最初原因。宿主主动结束附固定 caller，正常结果收尾、RPC 失败、输出采集失败、执行异常和终端关闭各自区分；没有宿主 OOM 证据时不诊断内存耗尽。固定低基数指标 `deepsonar_runtime_process_terminations_total` 由新审计记录计数，普通 CLI 诊断事件不能写入该证据通路。
 
 Scheduler 的宿主专用回调把 Job、Attempt、Sandbox、Process、时间和原 agent_run 绑定到追加系统审计，并在 effect 中保存精确引用。GET Job 详情和现有执行账本折叠区读取最多 64 条，通过项目、Job、Attempt、effect、sandbox 及 process 引用重新校验。持久投影只含固定类型、状态、HTTP 状态码和受管身份，不保存命令、URL、Provider 原文、错误正文或秘密。

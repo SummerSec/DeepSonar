@@ -309,6 +309,47 @@ if (!testDatabaseUrl) {
       assert.ok(await noStartModule.hasGatewaySnapshotNoStartProof(sql, checkpointId, checkpointState.agent_snapshot_json));
       await sql`UPDATE jobs SET status='cancelled' WHERE canvas_id=${checkpointCanvas} AND status='pending'`;
 
+      for (const afterRestart of [false, true]) await t.test(
+        `#1181 调度器拒绝只有续做审计的后继执行（${afterRestart ? "重启后" : "直接领取"}）`, async () => {
+        const { RECOVERY_RESUMED_ACTION } = await import("./domains/job-lifecycle/auto-recovery.js");
+        const job = await insertJob({ canvas: checkpointCanvas, status: afterRestart ? "claimed" : "pending", snapshot: baselineSnapshot });
+        const jobId = String(job.id);
+        const predecessorId = randomUUID();
+        const deadline = new Date(Date.now() + 60_000);
+        await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL,execution_deadline_at=${deadline} WHERE id=${jobId}`;
+        await sql`INSERT INTO job_attempts (id,job_id,attempt_no,status,phase)
+          VALUES (${predecessorId},${jobId},1,'failed','terminal')`;
+        if (afterRestart) await attemptModule.createAttempt(sql, jobId);
+        await sql`INSERT INTO audit_logs (actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+          VALUES ('system','scheduler',${RECOVERY_RESUMED_ACTION},${projectId},'job',${jobId},'ok',
+            ${sql.json({ schema: "deepsonar.pty-recovery/v1", job_id: jobId, attempt_id: predecessorId,
+              target_attempt_no: 2, deadline: deadline.toISOString() })})`;
+        let sandboxStarts = 0;
+        runner.provision = async () => { sandboxStarts += 1; throw new Error("PTY_RECOVERY_TEST_SANDBOX_STARTED"); };
+        let claimed: number;
+        try {
+          if (afterRestart) await (await import("./reconcile.js")).reconcileOnBoot();
+          claimed = await dispatcherModule.dispatchOnce();
+          await dispatcherModule.drainInFlight();
+        } finally {
+          runner.provision = previousProvision;
+        }
+        assert.equal(sandboxStarts, 0, "只有审计时不得启动沙箱");
+        assert.equal(claimed, afterRestart ? 0 : 1, "启动对账不得重新排队");
+        const [after] = await sql`SELECT status,error,execution_deadline_at FROM jobs WHERE id=${jobId}`;
+        assert.equal(after.status, afterRestart ? "orphan" : "failed");
+        assert.match(String(after.error), /PTY_RECOVERY_EXECUTION_UNAUTHORIZED/u);
+        assert.equal(new Date(after.execution_deadline_at).getTime(), deadline.getTime());
+        const [successor] = await sql`SELECT status,phase FROM job_attempts WHERE job_id=${jobId} AND attempt_no=2`;
+        assert.equal(successor?.status, after.status);
+        assert.equal(successor?.phase, "terminal");
+        assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${jobId}`).length, 2);
+        assert.equal((await sql`SELECT id FROM job_attempt_effects WHERE job_id=${jobId}`).length, 0);
+        assert.equal((await sql`SELECT id FROM job_tokens WHERE job_id=${jobId}`).length, 0);
+        assert.equal((await sql`SELECT id FROM job_capability_tokens WHERE job_id=${jobId}`).length, 0);
+        assert.equal(await dispatcherModule.dispatchOnce(), 0, "拒绝后不得重排或触发后继 Job");
+      });
+
       // Verify has a separate terminal recovery transaction. It must close its
       // round/Finding without resolving or creating a replacement Hub after preflight.
       const [projectBeforeVerify] = await sql`SELECT config_json FROM projects WHERE id=${projectId}`;

@@ -277,6 +277,8 @@ pending → claimed → provisioning → running → succeeded
   - 每个官方镜像须携带覆盖全部可见工具的离线手册 `/opt/deepsonar/manuals/index.json`（仅作操作资料，不扩权）；`deepsonar-mobile` 默认 `rust-asc` CLI（[RUNTIME_TEST_TOOLCHAINS.md](docs/RUNTIME_TEST_TOOLCHAINS.md)）。
   - `deploy.sh` / `deploy.ps1` 成功门须核对入口健康 JSON 的 `ok=true` 与 `ready=true`（#726）；镜像拉取与远端节点对账如实记录 `attempts` / `unsupported`（[runbook](docs/runbooks/runtime-image-pull-partial-failure.md)）。
 
+PTY 续做审计只标识后继来源。Dispatcher 在分配凭据和启动沙箱前拒绝缺少后继执行授权的任务。见[运行时视图](docs/architecture/06-runtime-view.md#pty-清理事实与精确对账1143)。
+
 ---
 
 ## 9. 读图、事件与证据

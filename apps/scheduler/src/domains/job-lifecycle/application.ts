@@ -2,6 +2,7 @@ import { sql } from "../../db.js";
 import { planJobTransition, type JobTransitionPlan } from "./transition-policy.js";
 import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
 import { provisionCopyDue } from "./provision-copy-clock.js";
+import { hasPtyRecoveryReceipt, PTY_RECOVERY_EXECUTION_UNAUTHORIZED } from "./auto-recovery.js";
 
 export { archiveTerminalSnapshot };
 import type {
@@ -540,8 +541,7 @@ export function createSqlJobLifecycleApplication(
 
     /**
      * 启动恢复：只有明确处于 preparing 且没有任何效果记录的 Attempt 才能回到
-     * pending。其余状态无法证明外部效果未发生，必须以 orphan 终止，避免默认
-     * never 策略被重启重排绕过。
+     * pending。只有审计的 PTY 后继和外部效果未知的 Attempt 进入 orphan。
      */
     async reconcileProvisioning() {
       return atomically(async (tx) => {
@@ -560,11 +560,12 @@ export function createSqlJobLifecycleApplication(
         const orphanedRows: Record<string, unknown>[] = [];
         for (const row of candidates) {
           const jobId = String(row.id);
-          const canRequeue = Boolean(row.attempt_id)
+          const preparingWithoutEffects = Boolean(row.attempt_id)
             && row.phase === "preparing"
             && row.has_effect === false
             && !row.sandbox_id;
-          if (canRequeue) {
+          const ptyRecoveryDenied = preparingWithoutEffects && await hasPtyRecoveryReceipt(tx, jobId, String(row.attempt_id));
+          if (preparingWithoutEffects && !ptyRecoveryDenied) {
             const [reset] = await tx`
               UPDATE jobs SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL
                WHERE id = ${jobId} AND status IN ('claimed','provisioning')
@@ -576,20 +577,22 @@ export function createSqlJobLifecycleApplication(
             continue;
           }
 
+          const error = ptyRecoveryDenied ? PTY_RECOVERY_EXECUTION_UNAUTHORIZED : "调度器重启（provision 外部效果状态未知）";
           const [orphaned] = await tx`
             UPDATE jobs SET status = 'orphan', finished_at = now(),
-              error = COALESCE(error, '调度器重启（provision 外部效果状态未知）'),
+              error = CASE WHEN ${ptyRecoveryDenied}::boolean THEN ${error} ELSE COALESCE(error, ${error}) END,
               claimed_at = NULL, lease_expires_at = NULL
              WHERE id = ${jobId} AND status IN ('claimed','provisioning')
-             RETURNING id, status, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
+             RETURNING id, status, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json,
+               ${ptyRecoveryDenied}::boolean AS pty_recovery_denied`;
           if (orphaned) await archiveTerminalSnapshot(tx, String(orphaned.id));
           if (orphaned) {
             await settleAttemptTerminal(
               tx,
               jobId,
               "orphan",
-              { reason: "provision_effect_unknown", phase: row.phase ?? "missing_attempt" },
-              "调度器重启（provision 外部效果状态未知）",
+              { reason: ptyRecoveryDenied ? "pty_recovery_execution_unauthorized" : "provision_effect_unknown", phase: row.phase ?? "missing_attempt" },
+              error,
             );
             orphanedRows.push(orphaned as Record<string, unknown>);
           }
