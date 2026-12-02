@@ -482,6 +482,8 @@ if (!testDatabaseUrl) {
       // #1314 评审（12-02 03:00）：项目锁被他人持有 ⇒ 本轮不得领取该项目任务；释放后必须能领取且只建一个 Attempt。
       {
         const ownId = await insertJob(projectIds[0]);
+        // 锁事务若在 locked() 之前失败，等待方必须立刻失败，而不是把 ready 等到 CI 超时。
+        let lockerError: unknown = null;
         let release!: () => void;
         let locked!: () => void;
         const holding = new Promise<void>(resolve => { release = resolve; });
@@ -490,11 +492,29 @@ if (!testDatabaseUrl) {
           await tx`SELECT id FROM projects WHERE id=${projectIds[0]} FOR UPDATE`;
           locked();
           await holding;
-        });
+        }).then(() => undefined, error => { lockerError = error; });
         try {
-          await ready;
-          const blocked = await claimPendingJobs();
-          assert.ok(!blocked.some(row => row.id === ownId), "项目锁被他人持有时不得领取该项目任务");
+          const readyOrLocked = await Promise.race([
+            ready.then(() => "ready" as const),
+            (async () => {
+              const deadline = Date.now() + 5_000;
+              while (Date.now() < deadline) {
+                if (lockerError !== null) throw lockerError;
+                await new Promise(resolve => setTimeout(resolve, 20));
+              }
+              return "ready-timeout" as const;
+            })(),
+          ]);
+          if (readyOrLocked === "ready-timeout" && lockerError !== null) throw lockerError;
+          assert.equal(readyOrLocked, "ready", "持有项目锁的独立事务必须成功");
+          // 领取必须跳过而不是等锁：给 claimPendingJobs() 5s 有界时钟，超时即判回归。
+          const blocked = await Promise.race([
+            claimPendingJobs(),
+            new Promise<"claim-timeout">(resolve => setTimeout(() => resolve("claim-timeout"), 5_000)),
+          ]);
+          const blockedRows = blocked === "claim-timeout" ? null : blocked;
+          assert.ok(blockedRows !== null, "项目锁被占用时领取必须跳过，而不是等到锁释放（回归）");
+          assert.ok(!blockedRows.some((row) => row.id === ownId), "项目锁被他人持有时不得领取该项目任务");
           const [stillPending] = await sql`SELECT status FROM jobs WHERE id=${ownId}`;
           assert.equal(stillPending.status, "pending", "被项目锁挡住的 Job 必须保持 pending");
           const [whileLocked] = await sql`SELECT count(*)::int AS n FROM job_attempts WHERE job_id=${ownId}`;
