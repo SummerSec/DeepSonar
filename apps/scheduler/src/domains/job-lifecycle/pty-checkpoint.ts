@@ -25,6 +25,8 @@ const Manifest=z.object({
   other_effects_sha256:Digest,usage_sha256:Digest,events_sha256:Digest,observation_audit_id:z.string().regex(/^\d+$/u),
   deadline:z.string(),session:Bytes,files:CheckpointFiles,
 }).strict();
+// The restore materializer must consume exactly the producer's schema and bounds.
+export { Manifest as PtyCheckpointManifest };
 type Manifest=z.infer<typeof Manifest>;
 type Material = { manifest: Manifest; nativeSession: NativeHumanSession; readFile: (file: Manifest["files"][number]) => Promise<Buffer> };
 type Owner={jobId:string;attemptId:string;sandboxId:string;sessionId:string};

@@ -1,105 +1,106 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-
-import { checkpointPathProblem, materializePtyCheckpoint, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
+import { controlInputDigest } from "../event-ingestion/control-receipt.js";
+import { materializePtyCheckpoint, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const id = (n: number) => `11111111-1111-4111-8111-${String(n).padStart(12, "0")}`;
 
 function source(overrides: {
   files?: Buffer[];
-  sessionContent?: string;
-  sessionCli?: string;
-  manifestCli?: string;
   paths?: string[];
-  duplicatePath?: boolean;
+  sessionContent?: string;
   declaredBytes?: number;
-} = {}): CheckpointSource & { uploads: Array<{ path: string; bytes: Buffer }> } {
+} = {}): CheckpointSource {
   const payloads = overrides.files ?? [Buffer.from("restored notes\n")];
   const manifestFiles: SourceManifestFile[] = payloads.map((bytes, index) => ({
-    path: overrides.paths?.[index] ?? (overrides.duplicatePath ? "notes.txt" : `notes-${index}.txt`),
+    path: overrides.paths?.[index] ?? `notes-${index}.txt`,
     bytes: overrides.declaredBytes ?? bytes.length,
     sha256: sha(bytes),
-    mode: 0o600 as const,
+    mode: 0o600,
   }));
+  const content = overrides.sessionContent ?? '{"type":"session","version":3}\n';
+  const digest = "a".repeat(64);
   return {
     manifest: {
-      checkpoint_id: "11111111-1111-4111-8111-111111111111",
-      cli: overrides.manifestCli ?? "pi",
-      adapter_version: "1.6.0",
-      session_id: "22222222-2222-4222-8222-222222222222",
+      schema: "deepsonar.pty-checkpoint/v1", checkpoint_id: id(1), job_id: id(2), attempt_id: id(3),
+      project_id: id(4), canvas_id: id(5), sandbox_id: "sandbox-test", session_id: id(6),
+      cli: "pi", adapter_version: "1.6.0", snapshot_sha256: digest, payload_sha256: digest,
+      canvas_target_sha256: digest, consent_sha256: digest, other_effects_sha256: digest,
+      usage_sha256: digest, events_sha256: digest, observation_audit_id: "1",
+      deadline: "2026-12-02T12:00:00.000Z",
+      session: { bytes: Buffer.byteLength(content), sha256: sha(Buffer.from(content)) },
       files: manifestFiles,
     },
-    nativeSession: {
-      cli: overrides.sessionCli ?? "pi",
-      version: "1.6.0",
-      sessionId: "22222222-2222-4222-8222-222222222222",
-      content: overrides.sessionContent ?? '{"type":"session","version":3}\n',
-    },
-    readFile: async (file) => payloads[manifestFiles.indexOf(file)],
-    uploads: [],
+    nativeSession: { cli: "pi", version: "1.6.0", sessionId: id(6), content },
+    readFile: async file => payloads[manifestFiles.findIndex(entry => entry.path === file.path)],
   };
 }
 
-test("#1181 断点还原产出与会话身份一致的 workspace 文件", async () => {
-  const input = source();
+test("#1181 断点还原绑定完整清单与会话字节，独立持有文件", async () => {
+  const bytes = Buffer.from("restored notes\n");
+  const input = source({ files: [bytes], paths: ["a/a/notes.txt"] });
   const restored = await materializePtyCheckpoint(input);
-  assert.ok(restored, "合法材料必须能还原");
-  assert.equal(restored.checkpointId, "11111111-1111-4111-8111-111111111111");
-  assert.equal(restored.files.length, 1);
-  assert.equal(restored.files[0].bytes.toString(), "restored notes\n");
+  assert.ok(restored);
+  assert.equal(restored.checkpointId, input.manifest.checkpoint_id);
+  assert.equal(restored.manifestSha256, controlInputDigest(input.manifest));
+  assert.equal(restored.files[0].path, "a/a/notes.txt");
   assert.equal(restored.files[0].mode, 0o600);
-  assert.equal(restored.session.cli, "pi");
-  assert.equal(restored.session.sessionId, "22222222-2222-4222-8222-222222222222");
-  // 清单摘要来自实际内容：同一材料两次还原得到同一摘要。
-  const again = await materializePtyCheckpoint(source());
-  assert.equal(restored.manifestSha256, again?.manifestSha256);
+  assert.deepEqual(restored.session, input.nativeSession);
+  bytes.fill(0);
+  assert.equal(restored.files[0].bytes.toString(), "restored notes\n");
 });
 
-test("#1181 长度或摘要不符的断点一律 fail closed", async () => {
-  assert.equal(await materializePtyCheckpoint(source({ declaredBytes: 99 })), null, "长度不符必须拒绝");
-  const tampered = source();
-  const wrongSha = {
-    ...tampered,
-    manifest: { ...tampered.manifest, files: [{ ...tampered.manifest.files[0], sha256: "a".repeat(64) }] },
-  };
-  assert.equal(await materializePtyCheckpoint(wrongSha), null, "同长度但摘要不符也必须拒绝");
-});
-
-test("#1181 会话身份与清单不一致、或会话为空，都不算还原成功", async () => {
-  assert.equal(await materializePtyCheckpoint(source({ sessionCli: "claude-code" })), null, "CLI 必须与清单一致");
-  assert.equal(await materializePtyCheckpoint(source({ manifestCli: "dsh" })), null, "未知 CLI 不在白名单");
-  assert.equal(await materializePtyCheckpoint(source({ sessionContent: "" })), null, "空会话不能续做");
-});
-
-test("#1181 路径重复或超出上限的断点拒绝还原", async () => {
-  // 重复路径必须至少两个条目才能构造（单文件的 items 不存在重复）。
-  const duplicated = source({ duplicatePath: true, files: [Buffer.from("a"), Buffer.from("b")] });
-  assert.equal(await materializePtyCheckpoint(duplicated), null, "重复路径必须拒绝");
-  const huge = source({ declaredBytes: 17 * 1024 * 1024 });
-  assert.equal(await materializePtyCheckpoint(huge), null, "声明总量超上限必须拒绝");
-  const many = source({ files: Array.from({ length: 513 }, (_, index) => Buffer.from(`file-${index}`)) });
-  assert.equal(await materializePtyCheckpoint(many), null, "文件数超上限必须拒绝");
-  assert.equal(await materializePtyCheckpoint(null), null, "读不到材料就是 null，不是空还原");
-});
-
-test("#1181 清单路径必须规范：拒绝绝对路径、`.`、`..`、重复段与目录前缀冲突", async () => {
-  for (const bad of ["/etc/passwd", "./notes.txt", "a/../b", "notes.txt/", "a//b", "a/a"]) {
-    assert.equal(checkpointPathProblem(bad), "PTY_CHECKPOINT_PATH_INVALID", `${bad} 必须判为非法`);
+test("#1181 文件长度、摘要、会话身份或会话字节不符 fail closed", async () => {
+  assert.equal(await materializePtyCheckpoint(source({ declaredBytes: 99 })), null);
+  const input = source();
+  input.manifest.files[0].sha256 = "b".repeat(64);
+  assert.equal(await materializePtyCheckpoint(input), null);
+  for (const nativeSession of [
+    { ...source().nativeSession, cli: "claude-code" as const },
+    { ...source().nativeSession, version: "wrong" },
+    { ...source().nativeSession, sessionId: id(7) },
+    { ...source().nativeSession, content: "" },
+    { ...source().nativeSession, content: source().nativeSession.content.replace("3", "4") },
+  ]) {
+    assert.equal(await materializePtyCheckpoint({ ...source(), nativeSession }), null);
   }
-  assert.equal(checkpointPathProblem("notes-0.txt"), null);
-  const files = [Buffer.from("a"), Buffer.from("b"), Buffer.from("c")];
-  const conflict = source({ files, paths: ["dir", "dir-other", "dir/inner.txt"] });
-  assert.equal(await materializePtyCheckpoint(conflict), null, "排序后不相邻的目录/文件冲突也必须拒绝");
-  const noConflict = source({ files, paths: ["dir.txt", "dir-other", "dir/inner.txt"] });
-  assert.ok(await materializePtyCheckpoint(noConflict), "合法的同名前缀必须通过");
+  assert.equal(await materializePtyCheckpoint(source({ sessionContent: "" })), null);
 });
 
-test("#1181 清单 mode 只接受 0o600 / 0o700", async () => {
-  const base = source();
-  const patched = {
-    ...base,
-    manifest: { ...base.manifest, files: [{ path: "notes-0.txt", bytes: base.manifest.files[0].bytes, sha256: base.manifest.files[0].sha256, mode: 0o644 as unknown as 0o600 }] },
+test("#1181 使用封存端同一清单 schema 和文件上限", async () => {
+  const missing = source();
+  const { consent_sha256: _consent, ...partial } = missing.manifest;
+  assert.equal(await materializePtyCheckpoint({ ...missing, manifest: partial as CheckpointSource["manifest"] }), null);
+  const invalid = source();
+  const wrongMode = { ...invalid.manifest.files[0], mode: 0o644 };
+  assert.equal(await materializePtyCheckpoint({ ...invalid, manifest: { ...invalid.manifest, files: [wrongMode as SourceManifestFile] } }), null);
+  assert.equal(await materializePtyCheckpoint(source({ declaredBytes: 8 * 1024 * 1024 + 1 })), null);
+  assert.equal(await materializePtyCheckpoint(source({ files: Array.from({ length: 257 }, () => Buffer.alloc(0)) })), null);
+  // The old helper incorrectly rejected a legitimate producer material >16 MiB.
+  const large = Buffer.alloc(6 * 1024 * 1024, 1);
+  assert.ok(await materializePtyCheckpoint(source({ files: [large, large, large] })));
+  assert.equal(await materializePtyCheckpoint(null), null);
+});
+
+test("#1181 拒绝生产端禁止的路径、重复文件及不相邻的目录冲突", async () => {
+  for (const path of ["/etc/passwd", "./notes", "a/../b", "notes/", "a//b", ".git/config",
+    ".deepsonar-control", ".env", "a/secrets.json", "a\\b", "a\u0000b", "a:b"]) {
+    assert.equal(await materializePtyCheckpoint(source({ paths: [path] })), null, path);
+  }
+  const files = [Buffer.from("a"), Buffer.from("b"), Buffer.from("c")];
+  assert.equal(await materializePtyCheckpoint(source({ files, paths: ["dir", "dir-other", "dir/inner.txt"] })), null);
+  assert.equal(await materializePtyCheckpoint(source({ files, paths: ["dir", "dir", "other"] })), null);
+  assert.ok(await materializePtyCheckpoint(source({ files, paths: ["dir.txt", "dir-other", "dir/inner.txt"] })));
+});
+
+test("#1181 读取异常不产出部分还原", async () => {
+  const input = source({ files: [Buffer.from("a"), Buffer.from("b")] });
+  const read = input.readFile;
+  input.readFile = async file => {
+    if (file.path === "notes-1.txt") throw new Error("unavailable");
+    return read(file);
   };
-  assert.equal(await materializePtyCheckpoint(patched), null, "非法 mode 必须拒绝");
+  assert.equal(await materializePtyCheckpoint(input), null);
 });

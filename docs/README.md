@@ -1,5 +1,5 @@
 # DeepSonar 文档索引
-#1181 PTY 中断后的受治理恢复：本切片只做**记录**，不启用任何新执行权限——创建期按 Job 类型冻结 `job_replay_policy`（候选上限与有效 `never` 分离，历史快照不补声明、导入不采纳外部声明）、admin 用户显式创建期许可（仅冻结无共享资产候选；绑定 job/project/canvas/类型/快照与 payload 摘要/超时/首个 Attempt，手动 rerun 时失效）、宿主封存受限断点（私有目录 `0700/0600`、`wx`+fsync、拒绝符号链接与硬链接、拒绝原生工具块与已知密钥、拒绝未明确正常结束的原生 assistant turn、末条原生与投影非同一 assistant 的会话、七项摘要绑定审计；原 provision 精确匹配宿主归属/网络/结算且明确无共享资产 generation，Gateway 用量与结算来源和计数一致，拒绝矛盾 unknown）。清理后自动续做、原子新 Attempt 与业务幂等边界仍未交付；准入保留全部既有拒绝边界，`replay_policy` 默认仍为 `never`。详见 [Agent CLI 运行时适配器](AGENT_CLI_RUNTIME_ADAPTERS.md)。
+#1181 PTY 中断后的受治理恢复：本切片只做**记录**，不启用任何新执行权限——创建期按 Job 类型冻结 `job_replay_policy`（候选上限与有效 `never` 分离，历史快照不补声明、导入不采纳外部声明）、admin 用户显式创建期许可（仅冻结无共享资产候选；绑定 job/project/canvas/类型/快照与 payload 摘要/超时/首个 Attempt，手动 rerun 时失效）、宿主封存受限断点（私有目录 `0700/0600`、`wx`+fsync、拒绝符号链接与硬链接、拒绝原生工具块与已知密钥、拒绝未明确正常结束的原生 assistant turn、末条原生与投影非同一 assistant 的会话、七项摘要绑定审计；原 provision 精确匹配宿主归属/网络/结算且明确无共享资产 generation，Gateway 用量与结算来源和计数一致，拒绝矛盾 unknown）。内存 materializer 已接完整封存 schema、会话与文件摘要和隔离 PG 读回回归，但不写入沙箱；清理后自动续做、原子新 Attempt 与业务幂等边界仍未交付；准入保留全部既有拒绝边界，`replay_policy` 默认仍为 `never`。详见 [Agent CLI 运行时适配器](AGENT_CLI_RUNTIME_ADAPTERS.md)。
 
 #1219 第四阶段第 3 步（2026-11-27）：项目批量整理整链删除——业务 Job 终态不再登记来源，`automatic` / `collector` / `collector-sources` / `collection-policy` / `source-retry` 一并移除，活动页 `collection` 字段下线；`GET /projects/:id/knowledge/backfill` 保留为只读历史入口（不再判定资格、不触发整理），旧 `knowledge:project:` 批次不再派发新 Job（无 assignment 的按退役结束，已有 assignment 的由终态回调收尾），现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。详见 [项目知识专题](PROJECT_KNOWLEDGE.md#来源登记与项目批量整理已退役)。
 
@@ -69,7 +69,7 @@ NFR-REL-001 的[行锁竞争认领唤醒](architecture/06-runtime-view.md#行锁
 #1002 P1-8：[同项目多账号池](architecture/06-runtime-view.md#凭据与-cli-解析757)仅为新 Job 在显式授权、同 Provider/CLI/模型的账号间选择并冻结，合法原 Job 的冻结恢复身份先于默认，满额时等待原账号，保留预算门；#1078 新 Job 按余量比例、真实在途数、历史及当前分配数、默认平局优先、稳定 ID 排序；三层容量、临时健康过滤、全满保留 pending 与无秘密冻结审计对齐现有 Dispatcher，5 秒合并唤醒不引入排队取消期限，跨 Provider 治理等价仍未交付，详见同一运行时视图；readiness 不消费轮次，不能借故障自动换 key。隔离 SQL/真实 Gateway 回归已接现有 role-config，最终 SHA Actions 待验。
 
 > 状态：工程实现、最终 SHA 验收与正式发行分别记录；当前修复涵盖 #871/#873/#874，#834 仍暂缓。
-> 同步日期：2026-11-25
+> 同步日期：2026-12-02
 > **进度消费与保活（#1092）**：[CLI 专题](AGENT_CLI_RUNTIME_ADAPTERS.md#进度消费与-websocket-保活1092)记录 chunk/RPC 的协作 I/O 让出和普通多行文本脱敏优化，保留完整进度、转义/畸形 OM 隐私与退出诊断。独立 Worker＋真实 Undici 的回归接既有 Actions，最终 head 见 PR #1093；无任务重跑或部署。
 > **可行动人工请求（2026-11-09）**：严格 guidance、完整 body_json、L0/L1 按需读取、waiting_human 当前 Scheduler 投影及同 Job 待办去重已同步到 [FR-CTRL-004 / FR-WEB-003 / NFR-UX-001](architecture/01-system-specification.md)、[接口/运行时视图](architecture/09-interface-specs.md#可行动人工请求2026-11-09)和[生命周期专题](AGENT_REPAIR_LIFECYCLE.md#可行动人工请求与待办投影)。请求原文与平台操作的展示边界见[安全视图](architecture/10-security-and-trust-boundaries.md#人工断点业务文件权限)。消息账本、恢复准入、ACK 和完成仍独立；最终 SHA Actions 待验，注意力收益未测量。
 > **Pi 请求错误诊断（#1083）**：[CLI 专题](AGENT_CLI_RUNTIME_ADAPTERS.md#pi-请求失败诊断与分类1083)与[运行时视图](architecture/06-runtime-view.md#pi-请求失败诊断与恢复分类1083)记录允许名单化错误阶段/cause 投影、分类与恢复许可分离及共享 DSH reader 边界。请求包装失败不新增 CLI 重启或未知效果重放；本轮最终 SHA Actions 待验，原失败根因未全部确定。
