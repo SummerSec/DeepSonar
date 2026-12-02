@@ -31,10 +31,9 @@ export async function preflightHumanContinuation(job:Record<string,unknown>,atte
   if(await frozenSnapshotStaleDetail(sql,job)) throw new Error("HUMAN_CONTINUATION_SNAPSHOT_CHANGED");
 }
 
-/** Job before Attempt; both provision admission and mount settlement fence the same owner. */
-export async function lockCurrentProvisioningAttempt(
+/** 只锁定当前执行归属，供记录沙箱创建失败使用。 */
+export async function lockProvisioningAttemptOwner(
   db: typeof sql, jobId: string, attemptId: string, phase: "preparing" | "provision.effect_pending",
-  nativeStatus?: { resume?: NativeSummaryResume },
 ): Promise<void> {
   await lockContinuationBudget(db, jobId);
   const [job] = await db`
@@ -45,6 +44,14 @@ export async function lockCurrentProvisioningAttempt(
     || attempt.cancel_requested !== false || attempt.phase !== phase) {
     throw new SharedAssetLifecycleConflictError("stale_attempt");
   }
+}
+
+/** Job before Attempt; both provision admission and mount settlement fence the same owner. */
+export async function lockCurrentProvisioningAttempt(
+  db: typeof sql, jobId: string, attemptId: string, phase: "preparing" | "provision.effect_pending",
+  nativeStatus?: { resume?: NativeSummaryResume },
+): Promise<void> {
+  await lockProvisioningAttemptOwner(db, jobId, attemptId, phase);
   if (nativeStatus) {
     if (!await canStartNativeStatusSummary(db, jobId, attemptId, nativeStatus.resume)) {
       throw new UnauthorizedPtyRecoveryError();

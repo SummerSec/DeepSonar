@@ -702,6 +702,23 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         assert.equal(await canStartNativeStatusSummary(tx, owner.jobId, next, { ...grant }), false);
         assert.equal(await consumeNativeStatusSummaryRecovery(tx, owner.jobId, next), null);
 
+        const { lockCurrentProvisioningAttempt, lockProvisioningAttemptOwner } =
+          await import("../job-control/human-continuation-dispatch.js");
+        const { markEffectUnknown } = await import("../job-attempt/application.js");
+        await db`UPDATE jobs SET status='provisioning' WHERE id=${owner.jobId}`;
+        await beginEffect(tx, next, { kind: "provision", effectId: "provision:2" });
+        await revokePtyContinuationConsent(tx, owner.jobId, seed.projectId);
+        await db.begin(async raw => {
+          const write = raw as unknown as typeof tx;
+          await assert.rejects(lockCurrentProvisioningAttempt(write, owner.jobId, next, "provision.effect_pending", { resume: grant }),
+            /PTY_RECOVERY_EXECUTION_UNAUTHORIZED/u);
+          await assert.rejects(lockProvisioningAttemptOwner(write, owner.jobId, owner.attemptId, "provision.effect_pending"),
+            /stale_attempt/u);
+          await lockProvisioningAttemptOwner(write, owner.jobId, next, "provision.effect_pending");
+          await markEffectUnknown(write, next, "provision:2", new Error("沙箱创建结果未知"));
+        });
+        assert.equal((await db`SELECT status FROM job_attempt_effects WHERE attempt_id=${next} AND effect_id='provision:2'`)[0]?.status, "unknown");
+
         for (const blocker of ["revoked", "cancelled", "budget"] as const) {
           const blocked = await firstAttempt();
           assert.ok(await destroyObservedRuntime(tx, { destroy: async () => {} }, blocked));

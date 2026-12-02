@@ -3,7 +3,7 @@ import { lockContinuationBudget } from "./domains/job-control/continuation-budge
 import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { humanExecutionStartedAt } from "./domains/job-control/human-continuation-clock.js";
-import { preflightHumanContinuation, assertContinuationExecutionOwner, hasHumanOrRepairBoundary, lockCurrentProvisioningAttempt } from "./domains/job-control/human-continuation-dispatch.js";
+import { preflightHumanContinuation, assertContinuationExecutionOwner, hasHumanOrRepairBoundary, lockCurrentProvisioningAttempt, lockProvisioningAttemptOwner } from "./domains/job-control/human-continuation-dispatch.js";
 import { assertPtyRecoveryExecutionAuthorized, UnauthorizedPtyRecoveryError } from "./domains/job-lifecycle/auto-recovery.js";
 import { runPlatformStatusSummary } from "./domains/job-lifecycle/platform-status-summary.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
@@ -1263,7 +1263,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
         await sql.begin(async (txRaw) => {
           // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
           const tx = txRaw as unknown as typeof sql;
-          await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
+          if (nativeStatus) await lockProvisioningAttemptOwner(tx, jobId, attemptId!, "provision.effect_pending");
+          else await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
           // #1309：已发起创建后的失败要留一条可检索日志（只写代码定义的布尔/枚举，
           // 不写原始错误文本），让 sidecar 启动失败这类现场能被直接定位。
           const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(

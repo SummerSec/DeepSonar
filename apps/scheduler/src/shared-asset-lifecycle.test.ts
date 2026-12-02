@@ -461,12 +461,13 @@ test("Dispatcher contract: bounded keyset pages keep Canvas → Job → Attempt 
 test("Dispatcher contract: Job ownership fence precedes provision Attempt admission/settlement", async () => {
   const source = await readFile(new URL("./dispatcher.ts", import.meta.url), "utf8");
   const dispatch = await readFile(new URL("./domains/job-control/human-continuation-dispatch.ts", import.meta.url), "utf8");
-  const helper = dispatch.slice(dispatch.indexOf("export async function lockCurrentProvisioningAttempt"));
+  const helper = dispatch.slice(dispatch.indexOf("export async function lockProvisioningAttemptOwner"));
   const rootLock = helper.indexOf("lockContinuationBudget(db, jobId)");
   const jobLock = helper.indexOf("FOR UPDATE OF j");
   const attemptLock = helper.indexOf("getActiveAttempt(db, jobId, true)");
   assert.ok(rootLock >= 0 && jobLock > rootLock && attemptLock > jobLock);
   assert.match(helper, /job\.latest_attempt_id !== attemptId/);
+  assert.match(helper, /await lockProvisioningAttemptOwner\(db, jobId, attemptId, phase\);\s*if \(nativeStatus\)/);
   const run = source.slice(source.indexOf("async function runJob"), source.indexOf("export { withProvisionTimeout }"));
   assert.ok(run.indexOf('lockCurrentProvisioningAttempt(tx as unknown as typeof sql, jobId, attemptId!, "preparing", nativeStatus)') < run.indexOf("const admitted = await beginEffect"));
   const settlement = run.indexOf('lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending", nativeStatus)', run.indexOf("// Job → Attempt: settlement"));
