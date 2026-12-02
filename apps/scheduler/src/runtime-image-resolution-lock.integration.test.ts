@@ -15,7 +15,8 @@ test("#1314 建单用的全局共享锁会阻塞另一连接的游标写入",
     await withKnowledgeDatabase(async (db) => {
       // SAFETY: withKnowledgeDatabase 的句柄与 db.js 的 sql 标签接口一致，仅用于本用例的连接操作。
       const pg = db as unknown as typeof sql;
-      await pg`UPDATE global_settings SET runtime_registry_channel = 'stable' WHERE id = 'global'`;
+      // 合法通道只有 github/dockerhub/aliyun-acr（schema CHECK），'stable' 会触发 23514。
+      await pg`UPDATE global_settings SET runtime_registry_channel = 'github' WHERE id = 'global'`;
       const holder = await pg.reserve();
       const probe = await pg.reserve();
       try {
