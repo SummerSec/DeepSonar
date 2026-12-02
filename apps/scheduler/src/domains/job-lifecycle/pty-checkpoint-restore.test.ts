@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { applyPtyRecoveryRestore, materializePtyCheckpoint, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
+import { applyPtyRecoveryRestore, materializePtyCheckpoint, restorePtyRecoverySession, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -111,4 +111,26 @@ test("#1181 还原时拒绝越权路径，不做静默跳过", async () => {
   await assert.rejects(applyPtyRecoveryRestore(escaped, host), /PTY_CHECKPOINT_PATH_INVALID/u);
   const absolute = { ...restored, files: [{ path: "/etc/passwd", mode: 0o600 as const, bytes: Buffer.from("x") }] };
   await assert.rejects(applyPtyRecoveryRestore(absolute, host), /PTY_CHECKPOINT_PATH_INVALID/u);
+});
+
+test("#1181 不是续做 Attempt 就不还原；是续做但现场读不出来必须抛错而不是重跑", async () => {
+  const predecessor = "33333333-3333-4333-8333-333333333333";
+  const host = { run: async () => {}, uploadFile: async () => {} };
+  const buildDb = (hasReceipt: boolean) => {
+    const tag = (strings: TemplateStringsArray) => {
+      const text = strings.join("?");
+      if (text.includes("target_attempt_no")) return Promise.resolve(hasReceipt ? [{ present: 1 }] : []);
+      if (text.includes("FROM job_attempts")) return Promise.resolve([{ sandbox_id: "sandbox-1", session_id: "session-1" }]);
+      // 其余查询（含断点封存审计）一律为空：模拟「有续做凭据但现场不可用」。
+      return Promise.resolve([]);
+    };
+    // SAFETY: 假 tag 只用于把 SQL 文本分派到固定结果，形状与真实 postgres.js 标签一致。
+    return tag as never as Parameters<typeof restorePtyRecoverySession>[0];
+  };
+  assert.equal(await restorePtyRecoverySession(buildDb(false), { jobId: predecessor, attemptNo: 2, host }), null, "非续做 Attempt 不得做还原");
+  await assert.rejects(
+    restorePtyRecoverySession(buildDb(true), { jobId: predecessor, attemptNo: 2, host }),
+    /PTY_RECOVERY_CHECKPOINT_UNUSABLE/u,
+    "续做 Attempt 现场不可用时必须抛错，绝不能退化成从头再跑",
+  );
 });
