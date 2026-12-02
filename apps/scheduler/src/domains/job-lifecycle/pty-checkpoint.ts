@@ -77,6 +77,19 @@ async function putBlob(dir:string,bytes:Buffer) {
   return ref;
 }
 
+// The last native conversation entry must survive projection as the same
+// completed assistant. A stable user-only/pending turn or a discarded empty
+// assistant is not a completed conversation boundary.
+function assistantLeaf(rows:unknown[],cli:string):string|null {
+  for(let i=rows.length-1;i>=0;i--){
+    const row=rows[i] as Record<string,any>;
+    if(cli==="pi"?row.type!=="message":!["user","assistant"].includes(row.type)) continue;
+    const id=cli==="pi"?row.id:row.uuid;
+    return row.message?.role==="assistant"&&typeof id==="string"?id:null;
+  }
+  return null;
+}
+
 /** A finalized restricted conversation, never a live CLI/tool state image. */
 export function projectPtyCheckpointSession(bundle:SessionBundle,sessionId:string,cli:string,version:string,secrets:readonly string[]) {
   if(bundle.captureError||bundle.cli!==cli||bundle.sessionId!==sessionId||bundle.artifacts.length!==1||
@@ -111,8 +124,12 @@ export function projectPtyCheckpointSession(bundle:SessionBundle,sessionId:strin
       return cli!=="pi"||row.type!=="message"||m.stopReason!=="stop";
     return false;
   })) throw new Error("PTY_CHECKPOINT_ASSISTANT_UNFINALIZED");
+  const leaf=assistantLeaf(rows,cli);
+  if(!leaf) throw new Error("PTY_CHECKPOINT_ASSISTANT_UNFINALIZED");
   const projected=projectNativeHumanSession(cli,version,sessionId,source);
   if(projected.status!=="supported"||!projected.content) throw new Error("PTY_CHECKPOINT_SESSION_UNSUPPORTED");
+  if(assistantLeaf(projected.content.trim().split("\n").map(line=>JSON.parse(line)),cli)!==leaf)
+    throw new Error("PTY_CHECKPOINT_ASSISTANT_UNFINALIZED");
   // Known short credentials are checked in both the source and the result,
   // including the native record keys, not only visible conversation text.
   if(secrets.some(secret=>secret.length>0&&(source.includes(secret)||projected.content!.includes(secret))))
@@ -332,7 +349,8 @@ export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner):Promi
     const dir=directory(input.jobId,input.attemptId,manifest.checkpoint_id);
     const content=(await readBlob(dir,manifest.session)).toString("utf8");
     const projected=projectNativeHumanSession(manifest.cli,manifest.adapter_version,manifest.session_id,content);
-    if(projected.status!=="supported"||projected.content!==content) return null;
+    if(projected.status!=="supported"||projected.content!==content||
+      !assistantLeaf(content.trim().split("\n").map(line=>JSON.parse(line)),manifest.cli)) return null;
     const readFile=async(file:Manifest["files"][number])=>{
       if(!manifest.files.some(entry=>entry.path===file.path&&entry.bytes===file.bytes&&entry.sha256===file.sha256&&entry.mode===file.mode))
         throw new Error("PTY_CHECKPOINT_FILE_NOT_BOUND");

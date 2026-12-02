@@ -402,6 +402,27 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
           /PTY_CHECKPOINT_ASSISTANT_UNFINALIZED/);
         assert.equal(await sealPtyCheckpoint(tx,{...input,readSession}),false,"unfinalized native turn cannot seal");
       }
+      // Normal stop on an earlier assistant is not proof the current leaf
+      // completed. Projection also discards empty/thinking-only messages.
+      for(const rows of [[claudeRows[0]],
+        [...claudeRows,{type:"user",uuid:"u2",parentUuid:"a",sessionId,message:{role:"user",content:""}}],
+        [...claudeRows,{type:"assistant",uuid:"a2",parentUuid:"a",sessionId,message:{role:"assistant",stop_reason:"end_turn",content:[{type:"thinking",thinking:"unfinished visible answer"}]}}]]) {
+        assert.throws(()=>projectPtyCheckpointSession(claudeBundle(rows),sessionId,"claude-code","2.1.312",[]),
+          /PTY_CHECKPOINT_ASSISTANT_UNFINALIZED/);
+      }
+      const piRows=native.trimEnd().split("\n").map(line=>JSON.parse(line));
+      for(const rows of [piRows.slice(0,2),
+        [...piRows,{type:"message",id:"c",parentId:"b",message:{role:"user",content:""}}],
+        [...piRows,{type:"message",id:"c",parentId:"b",message:{role:"assistant",stopReason:"stop",content:[{type:"thinking",thinking:"unfinished visible answer"}]}}]]) {
+        const readSession=async()=>{
+          const bundle=await input.readSession();
+          return {...bundle,artifacts:bundle.artifacts.map(artifact=>({...artifact,content:rows.map(row=>JSON.stringify(row)).join("\n")+"\n"}))};
+        };
+        const bundle=await readSession();
+        assert.throws(()=>projectPtyCheckpointSession(bundle,sessionId,"pi",pi.adapter_version,[]),
+          /PTY_CHECKPOINT_ASSISTANT_UNFINALIZED/);
+        assert.equal(await sealPtyCheckpoint(tx,{...input,readSession}),false,"unfinalized native leaf cannot seal");
+      }
       assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,0,
         "unfinalized turns leave no sealed receipt");
       // A referenced audit with an error result is not a successful host
