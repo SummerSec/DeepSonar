@@ -345,5 +345,9 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
         await manager.close().catch(() => undefined);
       }
     },
+    async verifyAbsent(filter) {
+      const items = await this.list(filter);
+      return items.length === 0;
+    },
   };
 }

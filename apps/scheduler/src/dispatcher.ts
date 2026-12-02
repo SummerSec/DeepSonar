@@ -65,6 +65,7 @@ import {
   markEffectUnknown,
   registerProvisionCancellation,
   settleEffect,
+  settleHostVerifiedAbsentProvisionEffect,
   settleUnstartedProvisionEffect,
   settleAttemptTerminal,
   updateAttemptResource,
@@ -869,13 +870,12 @@ export async function retryProvisioningJob(
     const current = await getActiveAttempt(tx, jobId, true);
     if (!owner || owner.canvas_id !== (locator?.canvas_id ?? null) || owner.latest_attempt_id !== attempt.id
       || !current || typeof current.id !== "string" || current.id !== attempt.id || current.cancel_requested !== false) return false;
-    // Error text/missing handle cannot authorize replay. Only no effect or an
-    // explicit host never_started settlement is admissible under this owner lock.
-    // #1309 评审：reconcile 的 outcome=not_applied 只证明「本地没记沙箱」，不足以
-    // 证明宿主端没有遗留资源，不得作为自动重跑授权；保持本边界的拒绝路径并留日志。
+    // Error text/missing handle cannot authorize replay; only no effect, never_started, or host_verified_absent is admissible.
+    // #1309：reconcile 的 outcome=not_applied 只证本地无记录，不证宿主无遗留，仍拒绝自动重跑。
     const [blocked] = await tx`SELECT id FROM job_attempt_effects WHERE attempt_id = ${current.id}
       AND NOT (effect_kind = 'provision' AND status = 'settled'
-         AND COALESCE(settlement_json @> '{"result":"never_started","external_effect":false}'::jsonb, false)) LIMIT 1`;
+         AND (COALESCE(settlement_json @> '{"result":"never_started","external_effect":false}'::jsonb, false)
+           OR COALESCE(settlement_json @> '{"result":"host_verified_absent","external_effect":false}'::jsonb, false))) LIMIT 1`;
     if (blocked) {
       console.warn(`[dispatcher] provision_retry_denied reason=state_not_admissible job=${jobId}`);
       return false;
@@ -985,6 +985,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
   let attemptId: string | null = null;
   let provisionEffectId: string | null = null;
   let provisionAttempted = false;
+  let provisionHostVerifiedAbsent: import("@deepsonar/runtime-sandbox").ProvisionHostAbsenceProof | null = null;
+  let lateProvisionExternalUncertain = false;
   let gatewaySnapshotPreflightRejected = false;
   let activeAttempt: Record<string, unknown> | null = null;
   let platformCapability: PreparedPlatformCapability | null = null;
@@ -1134,8 +1136,6 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       });
       if (!admitted) throw new SharedAssetLifecycleConflictError("stale_attempt");
     });
-    // 超时路径若观察到迟到沙箱（或 late destroy 失败），不得再标 never_started。
-    let lateProvisionExternalUncertain = false;
     try {
       const provisionAbort = new AbortController();
       // 真实设备接入：快照声明了设备需求且本 Job 角色命中时才申请租约。
@@ -1181,6 +1181,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
             jobId, projectId: job.project_id as string, attemptId: attemptId!, diagnostic,
           });
         },
+        onHostVerifiedAbsent: (proof: import("@deepsonar/runtime-sandbox").ProvisionHostAbsenceProof) => { provisionHostVerifiedAbsent = proof; },
       } as Parameters<typeof runner.provision>[0] & { signal?: AbortSignal };
       const cancellableRunner = runner as typeof runner & {
         cancelProvision?: (input: { jobId: string; attemptId: string }) => Promise<void>;
@@ -1255,13 +1256,13 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
           // 不写原始错误文本），让 sidecar 启动失败这类现场能被直接定位。
           const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(
             String((error as { message?: unknown } | null)?.message ?? error));
-          console.warn(`[dispatcher] provision_failed job=${jobId} sidecar_start=${sidecarStartFailure}`
-            + ` settled=${provisionAttempted || lateProvisionExternalUncertain ? "unknown" : "never_started"}`);
-          if (provisionAttempted || lateProvisionExternalUncertain) {
-            await markEffectUnknown(tx, attemptId!, provisionEffectId!, error);
-          } else {
-            await settleUnstartedProvisionEffect(tx, attemptId!, provisionEffectId!, error);
-          }
+          const hostVerifiedAbsent = provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain && !handle;
+          const settledLabel = !provisionAttempted && !lateProvisionExternalUncertain
+            ? "never_started" : hostVerifiedAbsent ? "host_verified_absent" : "unknown";
+          console.warn(`[dispatcher] provision_failed job=${jobId} sidecar_start=${sidecarStartFailure} settled=${settledLabel}`);
+          if (!provisionAttempted && !lateProvisionExternalUncertain) await settleUnstartedProvisionEffect(tx, attemptId!, provisionEffectId!, error);
+          else if (hostVerifiedAbsent) await settleHostVerifiedAbsentProvisionEffect(tx, attemptId!, provisionEffectId!, error, provisionHostVerifiedAbsent!);
+          else await markEffectUnknown(tx, attemptId!, provisionEffectId!, error);
         });
       } catch (settlementError) {
         console.error(`[dispatcher] provision effect settlement/fence failed ${jobId}:`, settlementError);
@@ -1375,8 +1376,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     // #1032 P1-3：终态失败以平台稳定错误码开头，不再以 CLI 进程退出文案收尾。
     if (classified.reason === CREDENTIAL_IN_BUSINESS_DATA_REASON) msg = classified.message;
     if (classified.reason === EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON) msg = classified.message;
-    if (!provisionAttempted && !handle && attemptId && activeAttempt &&
-      (isRetryableProvisionFailure(e) || e instanceof OpenSandboxCreateAdmissionExpiredError)) {
+    if ((!provisionAttempted || (provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain))
+      && !handle && attemptId && activeAttempt && (isRetryableProvisionFailure(e) || e instanceof OpenSandboxCreateAdmissionExpiredError)) {
       const reason = e instanceof OpenSandboxCreateAdmissionExpiredError ? "provision_admission_deferred" : "provision_retry";
       const retried = await retryProvisioningJob(jobId, activeAttempt, msg, reason).catch((retryError) => {
         console.error(`[dispatcher] provision retry scheduling failed for ${jobId}:`, retryError);

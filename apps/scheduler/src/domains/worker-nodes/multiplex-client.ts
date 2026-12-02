@@ -54,6 +54,8 @@ export function createNeedsLocalWorker(input: Pick<OpenSandboxCreateInput, "volu
 
 export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): OpenSandboxClient {
   const clients = new Map<string, { connection: OpenSandboxConnection; client: OpenSandboxClient }>();
+  // #1309：记录单次 create 尝试命中的精确 worker，供 verifyAbsent 直接查询该 worker（绝不跨节点漏查）。
+  const attemptedCreateWorkers = new Map<string, string>();
   const listWorkers = options.listWorkers ?? listWorkerNodes;
   const claimWorker = options.claimWorker ?? claimWorkerForDispatch;
   const finalizeLease = options.finalizeLease ?? finalizeSandboxLease;
@@ -80,6 +82,13 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       const attemptId = input.metadata["deepsonar.attempt"];
       const claimed = await claimWorker({ requireLocal, now: options.now?.(), jobId, attemptId });
       if (!claimed) throw new Error("WORKER_PLANE_NO_CAPACITY");
+      if (jobId && attemptId) {
+        if (attemptedCreateWorkers.size >= 1024) {
+          const oldest = attemptedCreateWorkers.keys().next().value;
+          if (oldest !== undefined) attemptedCreateWorkers.delete(oldest);
+        }
+        attemptedCreateWorkers.set(`${jobId}:${attemptId}`, claimed.id);
+      }
       let reserved: string | undefined = claimed.reservationId;
       try {
         const client = clientFor(claimed);
@@ -145,6 +154,18 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
         items.push(...await client.list(filter));
       }
       return items;
+    },
+    async verifyAbsent(filter) {
+      const key = `${filter.jobId}:${filter.attemptId}`;
+      const workerId = attemptedCreateWorkers.get(key);
+      attemptedCreateWorkers.delete(key);
+      if (!workerId) return false;
+      const node = (await listWorkers()).find((item) => item.id === workerId);
+      if (!node) return false;
+      const client = clientFor(node);
+      if (!client) return false;
+      if (client.verifyAbsent) return client.verifyAbsent(filter);
+      return (await client.list(filter)).length === 0;
     },
   };
 }

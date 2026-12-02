@@ -1249,3 +1249,116 @@ test("cancelled create records cancellation and still destroys late resources", 
   resolveCreate(fakeSession("late-resource"));
   await destroyed;
 });
+
+test("#1309 onHostVerifiedAbsent fires ONLY on create-stage explicit 5xx when host verifyAbsent confirms 0 sandboxes", async () => {
+  const jobId = "11111111-1111-4111-8111-111111111111";
+  const attemptId = "22222222-2222-4222-8222-222222222222";
+  const baseInput = { jobId, attemptId, image: "img@sha256:" + "a".repeat(64), network: "none" as const, limits };
+
+  // 1. Positive: explicit create 500 + verifyAbsent returns true -> emits proof
+  {
+    const client = fakeClient();
+    const order: string[] = [];
+    const proofs: Array<{ stage: string; http_status: number; list_count: number; cleaned_leftovers: number }> = [];
+    client.create = async () => {
+      throw Object.assign(new Error("Egress sidecar container failed to start."), {
+        code: "DOCKER::SANDBOX_START_FAILED",
+        statusCode: 500,
+      });
+    };
+    client.list = async () => { order.push("cleanup"); return []; };
+    client.verifyAbsent = async (filter) => {
+      assert.deepEqual(filter, { jobId, attemptId });
+      order.push("verifyAbsent");
+      return true;
+    };
+    const runner = new OpenSandboxRunner(client);
+    await assert.rejects(runner.provision({
+      ...baseInput,
+      onFailure: async () => { order.push("onFailure"); },
+      onHostVerifiedAbsent: (proof) => { order.push("proof"); proofs.push(proof); },
+    }), /Egress sidecar/);
+    assert.deepEqual(order, ["onFailure", "cleanup", "verifyAbsent", "proof"]);
+    assert.deepEqual(proofs, [{ stage: "create", http_status: 500, list_count: 0, cleaned_leftovers: 0 }]);
+  }
+
+  // 2. Negative: timeout / ECONNRESET / EPIPE / 400 / missing verifyAbsent / verifyAbsent=false / verifyAbsent throws / post-session error
+  const negatives: Array<{ name: string; setup: (c: ReturnType<typeof fakeClient>) => void; expectedContract?: string }> = [
+    {
+      name: "timeout signal",
+      setup: (c) => {
+        c.create = async () => { throw Object.assign(new Error("Sandbox health check timed out"), { statusCode: 500 }); };
+        c.list = async () => [];
+        c.verifyAbsent = async () => true;
+      },
+    },
+    {
+      name: "connection reset",
+      setup: (c) => {
+        c.create = async () => { throw Object.assign(new Error("ECONNRESET"), { statusCode: 502 }); };
+        c.list = async () => [];
+        c.verifyAbsent = async () => true;
+      },
+    },
+    {
+      name: "broken pipe",
+      setup: (c) => {
+        c.create = async () => { throw Object.assign(new Error("write |1: broken pipe"), { statusCode: 500 }); };
+        c.list = async () => [];
+        c.verifyAbsent = async () => true;
+      },
+    },
+    {
+      name: "non-5xx 400",
+      setup: (c) => {
+        c.create = async () => { throw Object.assign(new Error("Bad Request"), { statusCode: 400 }); };
+        c.list = async () => [];
+        c.verifyAbsent = async () => true;
+      },
+    },
+    {
+      name: "client without verifyAbsent",
+      setup: (c) => {
+        c.create = async () => { throw Object.assign(new Error("Egress sidecar container failed to start."), { statusCode: 500 }); };
+        c.list = async () => [];
+      },
+    },
+    {
+      name: "verifyAbsent returns false (leftover present or unknown)",
+      setup: (c) => {
+        c.create = async () => { throw Object.assign(new Error("Egress sidecar container failed to start."), { statusCode: 500 }); };
+        c.list = async () => [];
+        c.verifyAbsent = async () => false;
+      },
+    },
+    {
+      name: "verifyAbsent throws",
+      setup: (c) => {
+        c.create = async () => { throw Object.assign(new Error("Egress sidecar container failed to start."), { statusCode: 500 }); };
+        c.list = async () => [];
+        c.verifyAbsent = async () => { throw new Error("host unreachable"); };
+      },
+    },
+    {
+      name: "post-session contract error",
+      expectedContract: "wrong-contract",
+      setup: (c) => {
+        c.list = async () => [];
+        c.destroy = async () => {};
+        c.verifyAbsent = async () => true;
+      },
+    },
+  ];
+  for (const item of negatives) {
+    const client = fakeClient();
+    item.setup(client);
+    let called = 0;
+    const runner = new OpenSandboxRunner(client);
+    await assert.rejects(runner.provision({
+      ...baseInput,
+      ...(item.expectedContract ? { expectedContract: item.expectedContract } : {}),
+      onHostVerifiedAbsent: () => { called += 1; },
+    }));
+    assert.equal(called, 0, `${item.name} must never emit onHostVerifiedAbsent`);
+  }
+});
