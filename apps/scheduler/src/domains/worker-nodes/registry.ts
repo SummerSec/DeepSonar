@@ -510,7 +510,7 @@ export async function releaseSandboxLease(sandboxId: string): Promise<void> {
   // restarted Scheduler must never infer disappearance from a missing API key.
   // Boot may destroy before the explicit cleanup intent is prepared. New host
   // observations already require this owner to survive that release attempt.
-  const deleted = await sql<{ worker_id: string }[]>`DELETE FROM worker_sandbox_leases l WHERE l.sandbox_id = ${sandboxId}
+  await sql`DELETE FROM worker_sandbox_leases l WHERE l.sandbox_id = ${sandboxId}
     AND NOT EXISTS (SELECT 1 FROM jobs j JOIN job_attempt_effects e ON e.job_id=j.id
       WHERE ((j.status='waiting_human' AND e.status<>'settled')
           OR (e.intent_json->'host_cleanup'->>'schema'='deepsonar.runtime-cleanup/v1'
