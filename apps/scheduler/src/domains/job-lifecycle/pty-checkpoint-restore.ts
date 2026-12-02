@@ -2,6 +2,7 @@ import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { createHash } from "node:crypto";
 
 import { readPtyCheckpointMaterial, readPtyCheckpointSealed } from "./pty-checkpoint.js";
+import { readPtySuccessorAuthorization } from "./pty-recovery-successor.js";
 
 /**
  * #1181：把宿主封存的 PTY 断点还原成「新 Attempt 可以落盘的东西」。
@@ -229,11 +230,13 @@ export async function hasPtyRecoveryReceipt(
 }
 
 /**
- * 执行侧唯一入口：不是续做 Attempt 返回 null（照常新开现场）；
- * 是续做但断点还原不出来则**抛错**——绝不退化成「从头再跑一遍」，
- * 那正是 #1181 要禁止的重复执行。
+ * 执行侧唯一入口：只认**一次性后继授权**，不把「续做审计存在」当许可。
+ *
+ * - 没有后继授权 → 返回 null（这不是续做 Attempt，照常新开现场）；
+ * - 有授权但封存材料读不出、或 checkpoint_id/摘要与授权不符 → 抛错；
+ * - 成功则把文件与会话落进新沙箱，返回可交给 `spec.humanSession` 的会话。
  */
-export async function restorePtyRecoverySession(
+export async function restorePtySuccessorSession(
   db: Parameters<typeof readPtyCheckpointMaterial>[0],
   input: {
     jobId: string;
@@ -241,8 +244,25 @@ export async function restorePtyRecoverySession(
     host: { run: (command: string) => Promise<unknown>; uploadFile: (bytes: Buffer, destPath: string) => Promise<void> };
   },
 ): Promise<RestoredCheckpointSession | null> {
-  if (!(await hasPtyRecoveryReceipt(db, input))) return null;
-  const restored = await resolvePtyRecoveryRestore(db, input);
-  if (!restored) throw new PtyCheckpointRestoreError("断点封存不可读或与当前 Job/Attempt 不符");
+  const authorization = await readPtySuccessorAuthorization(db, input).catch((error: unknown) => {
+    throw error instanceof Error ? error : new Error("PTY_SUCCESSOR_INVALID");
+  });
+  if (!authorization) return null;
+  const [attempt] = await db<Array<{ sandbox_id: string | null; session_id: string | null }>>`
+    SELECT sandbox_id, session_id FROM job_attempts
+    WHERE id = ${authorization.predecessor_attempt_id} AND job_id = ${input.jobId}
+  `;
+  if (!attempt?.sandbox_id || !attempt.session_id) throw new PtyCheckpointRestoreError("前驱 Attempt 缺少沙箱或会话");
+  const restored = await restorePtyCheckpoint(db, {
+    jobId: input.jobId,
+    attemptId: authorization.predecessor_attempt_id,
+    sandboxId: attempt.sandbox_id,
+    sessionId: attempt.session_id,
+  });
+  if (!restored) throw new PtyCheckpointRestoreError("断点封存不可读");
+  if (restored.checkpointId.toLowerCase() !== authorization.checkpoint_id
+    || restored.manifestSha256 !== authorization.checkpoint_sha256) {
+    throw new PtyCheckpointRestoreError("封存与后继授权不符");
+  }
   return applyPtyRecoveryRestore(restored, input.host);
 }

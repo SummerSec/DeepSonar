@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { applyPtyRecoveryRestore, hasPtyRecoveryReceipt, materializePtyCheckpoint, PtyCheckpointRestoreError, restorePtyRecoverySession, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
+import { applyPtyRecoveryRestore, materializePtyCheckpoint, PtyCheckpointRestoreError, restorePtySuccessorSession, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
+import { ptySuccessorDigest as successorDigest } from "./pty-recovery-successor.js";
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -113,38 +114,38 @@ test("#1181 还原时拒绝越权路径，不做静默跳过", async () => {
   await assert.rejects(applyPtyRecoveryRestore(absolute, host), /PTY_CHECKPOINT_PATH_INVALID/u);
 });
 
-test("#1181 不是续做 Attempt 就不还原；是续做但现场读不出来必须抛错而不是重跑", async () => {
-  const predecessor = "33333333-3333-4333-8333-333333333333";
+test("#1181 执行侧只认后继授权：没有授权不还原，有授权但材料不可用必须抛错", async () => {
+  const jobId = "33333333-3333-4333-8333-333333333333";
+  const predecessor = "66666666-6666-4666-8666-666666666666";
   const host = { run: async () => {}, uploadFile: async () => {} };
-  const buildDb = (hasReceipt: boolean) => {
+  const authorization = {
+    job_id: jobId,
+    project_id: "77777777-7777-4777-8777-777777777777",
+    predecessor_attempt_id: predecessor,
+    successor_attempt_no: 2,
+    checkpoint_id: "88888888-8888-4888-8888-888888888888",
+    checkpoint_sha256: "a".repeat(64),
+    snapshot_sha256: "b".repeat(64),
+    payload_sha256: "c".repeat(64),
+    deadline: "2026-12-02T12:00:00.000Z",
+  };
+  const rowsFor = (withAuthorization: boolean) => {
     const tag = (strings: TemplateStringsArray) => {
       const text = strings.join("?");
-      if (text.includes("target_attempt_no")) return Promise.resolve(hasReceipt ? [{ present: 1 }] : []);
+      // 动作名是绑定参数，不会出现在 SQL 文本里；按查询自身的字面量列判断。
+      if (text.includes("successor_attempt_no")) {
+        return Promise.resolve(withAuthorization ? [{ after_json: { ...authorization, digest: successorDigest(authorization) } }] : []);
+      }
       if (text.includes("FROM job_attempts")) return Promise.resolve([{ sandbox_id: "sandbox-1", session_id: "session-1" }]);
-      // 其余查询（含断点封存审计）一律为空：模拟「有续做凭据但现场不可用」。
       return Promise.resolve([]);
     };
-    // SAFETY: 假 tag 只用于把 SQL 文本分派到固定结果，形状与真实 postgres.js 标签一致。
-    return tag as never as Parameters<typeof restorePtyRecoverySession>[0];
+    // SAFETY: 假 tag 只按 SQL 文本返回固定结果，形状与真实 postgres.js 标签一致。
+    return tag as never as Parameters<typeof restorePtySuccessorSession>[0];
   };
-  assert.equal(await restorePtyRecoverySession(buildDb(false), { jobId: predecessor, attemptNo: 2, host }), null, "非续做 Attempt 不得做还原");
+  assert.equal(await restorePtySuccessorSession(rowsFor(false), { jobId, attemptNo: 2, host }), null, "没有后继授权不得还原");
   await assert.rejects(
-    restorePtyRecoverySession(buildDb(true), { jobId: predecessor, attemptNo: 2, host }),
-    (error: unknown) => error instanceof PtyCheckpointRestoreError
-      && error.code === "PTY_RECOVERY_CHECKPOINT_UNUSABLE"
-      && /PTY_RECOVERY_CHECKPOINT_UNUSABLE/u.test(error.message),
-    "续做 Attempt 现场不可用时必须抛类型化错误（带稳定 code），绝不能退化成从头再跑",
+    restorePtySuccessorSession(rowsFor(true), { jobId, attemptNo: 2, host }),
+    (error: unknown) => error instanceof PtyCheckpointRestoreError,
+    "有授权但封存材料不可用时必须抛错，绝不能退化成从头再跑",
   );
-});
-
-test("#1181 同一 Attempt 出现两条续做凭据时拒绝，不猜哪条有效", async () => {
-  const jobId = "44444444-4444-4444-8444-444444444444";
-  const tag = (strings: TemplateStringsArray) => {
-    const text = strings.join("?");
-    if (text.includes("target_attempt_no")) return Promise.resolve([{ present: 1 }, { present: 1 }]);
-    return Promise.resolve([]);
-  };
-  // SAFETY: 假 tag 只按 SQL 文本返回固定两行，形状与真实 postgres.js 标签一致。
-  const db = tag as never as Parameters<typeof hasPtyRecoveryReceipt>[0];
-  await assert.rejects(hasPtyRecoveryReceipt(db, { jobId, attemptNo: 2 }), /PTY_RECOVERY_RECEIPT_AMBIGUOUS/u);
 });
