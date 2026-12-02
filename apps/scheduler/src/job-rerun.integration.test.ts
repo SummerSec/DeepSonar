@@ -442,7 +442,7 @@ if (!testDatabaseUrl) {
         assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${interrupted} AND action='job.platform_status_completed'`).length,0);
       });
 
-      await t.test("#1181 损坏的只读摘要审计不阻塞其他任务续做", async () => {
+      await t.test("#1181 损坏摘要及真实事务回滚不阻塞其他任务或常规启动对账", async () => {
         const { enqueuePlatformStatusSummary, capturePlatformStatusSummary } = await import("./domains/job-lifecycle/platform-status-summary.js");
         const { reconcileOnBoot } = await import("./reconcile.js");
         const summaryProject = randomUUID();
@@ -461,16 +461,42 @@ if (!testDatabaseUrl) {
           SELECT actor_type,actor_id,action,project_id,resource_type,resource_id,result,
             after_json || '{"pending":"invalid"}'::jsonb
           FROM audit_logs WHERE resource_id=${damaged} AND action='job.platform_status_checkpoint'`;
-        const intact = await checkpointJob();
-        await reconcileOnBoot();
+        // The first valid candidate fails inside the resume transaction, after
+        // owner/state changes but before the durable receipt commits.
+        const [failed, intact] = [await checkpointJob(), await checkpointJob()].sort() as [string, string];
+        const [ordinary] = await sql`INSERT INTO jobs(project_id,type,status,agent_snapshot_json)
+          VALUES (${summaryProject},'fixture','running','{}') RETURNING id`;
+        await sql`CREATE SEQUENCE summary_resume_fault_seen`;
+        await sql`CREATE FUNCTION reject_summary_resume_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            PERFORM nextval('summary_resume_fault_seen');
+            RAISE EXCEPTION 'summary resume fixture failure';
+          END; $$`;
+        assert.match(failed,/^[0-9a-f-]{36}$/u);
+        await sql.unsafe(`CREATE TRIGGER reject_summary_resume_fixture BEFORE INSERT ON audit_logs
+          FOR EACH ROW WHEN (NEW.action='job.platform_status_resume' AND NEW.resource_id='${failed}')
+          EXECUTE FUNCTION reject_summary_resume_fixture()`);
+        try {
+          await reconcileOnBoot();
+        } finally {
+          await sql`DROP TRIGGER reject_summary_resume_fixture ON audit_logs`;
+          await sql`DROP FUNCTION reject_summary_resume_fixture()`;
+        }
+        const [seen] = await sql`SELECT is_called FROM summary_resume_fault_seen`;
+        assert.equal(seen.is_called,true, "must exercise a real PostgreSQL transaction failure");
+        await sql`DROP SEQUENCE summary_resume_fault_seen`;
         assert.equal(await dispatcherModule.dispatchOnce(),1);
         await dispatcherModule.drainInFlight();
-        const [bad] = await sql`SELECT status FROM jobs WHERE id=${damaged}`;
         const [good] = await sql`SELECT status FROM jobs WHERE id=${intact}`;
-        assert.equal(bad.status,"orphan");
         assert.equal(good.status,"succeeded");
-        assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${damaged}
-          AND action IN ('job.platform_status_resume','job.platform_status_completed')`).length,0);
+        for (const id of [damaged, failed, String(ordinary.id)]) {
+          const [bad] = await sql`SELECT status FROM jobs WHERE id=${id}`;
+          assert.equal(bad.status,"orphan");
+          assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${id}
+            AND action IN ('job.platform_status_resume','job.platform_status_completed')`).length,0);
+        }
+        const attempts = await sql`SELECT attempt_no,status FROM job_attempts WHERE job_id=${failed}`;
+        assert.deepEqual(attempts.map(a => [a.attempt_no,a.status]),[[1,"orphan"]]);
       });
 
       // Verify has a separate terminal recovery transaction. It must close its

@@ -103,21 +103,48 @@ export async function capturePlatformStatusSummary(jobId: string, attemptId: str
   });
 }
 
+// Only this optional recovery path is bounded; ordinary boot reconciliation
+// still sees every unprocessed running Job and closes it conservatively.
+const BOOT_SUMMARY_LIMIT = 32;
+const BOOT_SUMMARY_WINDOW_MS = 5_000;
 export async function recoverPlatformStatusSummaries(): Promise<void> {
-  const candidates = await sql<{ id: string }[]>`SELECT id FROM jobs WHERE type=${PLATFORM_STATUS_SUMMARY} AND status='running'`;
-  for (const { id } of candidates) await sql.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
-    const owner = await lockOwner(tx, id, "running");
-    if (!owner || owner.attempt_no !== 1) return;
-    const checkpoint = await readCheckpoint(tx, owner);
-    if (!checkpoint || checkpoint.attempt_id !== owner.attempt_id) return;
-    const lifecycle = createSqlJobLifecycleApplication(tx);
-    if (!await lifecycle.transitionJob(id, "orphan")
-      || !await markAttemptInterrupted(tx, id, "平台状态摘要断点已封存")
-      || !await lifecycle.transitionJob(id, "pending", { claimed_at: null, started_at: null })) throw new Error(REJECTED);
-    await recordDurableSystemAudit({ action: RESUME, projectId: owner.project_id, resourceType: "job", resourceId: id,
-      after: { checkpoint_audit_id: checkpoint.id, attempt_id: checkpoint.attempt_id, target_attempt_no: 2 } }, tx);
-  });
+  const stopAt = performance.now() + BOOT_SUMMARY_WINDOW_MS;
+  let candidates: { id: string }[];
+  try {
+    candidates = await sql.begin(async raw => {
+      const tx = raw as unknown as typeof sql;
+      await tx`SET LOCAL statement_timeout = '1000ms'`;
+      return await tx<{ id: string }[]>`
+        SELECT id FROM jobs WHERE type=${PLATFORM_STATUS_SUMMARY} AND status='running'
+        ORDER BY id LIMIT ${BOOT_SUMMARY_LIMIT}`;
+    });
+  } catch {
+    console.error("[reconcile] 平台状态摘要候选读取失败；交由常规启动对账");
+    return;
+  }
+  for (const { id } of candidates) {
+    if (performance.now() >= stopAt) break;
+    try {
+      await sql.begin(async raw => {
+        const tx = raw as unknown as typeof sql;
+        await tx`SET LOCAL lock_timeout = '250ms'`;
+        await tx`SET LOCAL statement_timeout = '1000ms'`;
+        const owner = await lockOwner(tx, id, "running");
+        if (!owner || owner.attempt_no !== 1) return;
+        const checkpoint = await readCheckpoint(tx, owner);
+        if (!checkpoint || checkpoint.attempt_id !== owner.attempt_id) return;
+        const lifecycle = createSqlJobLifecycleApplication(tx);
+        if (!await lifecycle.transitionJob(id, "orphan")
+          || !await markAttemptInterrupted(tx, id, "平台状态摘要断点已封存")
+          || !await lifecycle.transitionJob(id, "pending", { claimed_at: null, started_at: null })) throw new Error(REJECTED);
+        await recordDurableSystemAudit({ action: RESUME, projectId: owner.project_id, resourceType: "job", resourceId: id,
+          after: { checkpoint_audit_id: checkpoint.id, attempt_id: checkpoint.attempt_id, target_attempt_no: 2 } }, tx);
+      });
+    } catch {
+      // No retry or partial resume after a failed transaction.
+      console.error(`[reconcile] 平台状态摘要 ${id} 续做事务失败；交由常规启动对账`);
+    }
+  }
 }
 
 export async function runPlatformStatusSummary(job: Record<string, unknown>, attempt: Record<string, unknown>): Promise<boolean> {
