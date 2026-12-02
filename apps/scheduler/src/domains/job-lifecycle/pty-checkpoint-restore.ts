@@ -186,6 +186,19 @@ export async function applyPtyRecoveryRestore(
   return restored.session;
 }
 
+/**
+ * 续做现场不可用：必须让 Job 失败并留下稳定 code，
+ * 而不是退化成「从头再跑一遍」（#1181 要禁止的重复执行）。
+ */
+export class PtyCheckpointRestoreError extends Error {
+  readonly code = "PTY_RECOVERY_CHECKPOINT_UNUSABLE";
+
+  constructor(reason: string) {
+    super(`PTY_RECOVERY_CHECKPOINT_UNUSABLE: ${reason}`);
+    this.name = "PtyCheckpointRestoreError";
+  }
+}
+
 /** 本次 Attempt 是否挂在一份 `job.recovery_resumed` 审计上（决定要不要还原）。 */
 export async function hasPtyRecoveryReceipt(
   db: Parameters<typeof readPtyCheckpointMaterial>[0],
@@ -218,6 +231,6 @@ export async function restorePtyRecoverySession(
 ): Promise<RestoredCheckpointSession | null> {
   if (!(await hasPtyRecoveryReceipt(db, input))) return null;
   const restored = await resolvePtyRecoveryRestore(db, input);
-  if (!restored) throw new Error("PTY_RECOVERY_CHECKPOINT_UNUSABLE");
+  if (!restored) throw new PtyCheckpointRestoreError("断点封存不可读或与当前 Job/Attempt 不符");
   return applyPtyRecoveryRestore(restored, input.host);
 }

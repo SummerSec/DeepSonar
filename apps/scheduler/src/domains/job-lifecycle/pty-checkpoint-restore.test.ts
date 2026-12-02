@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { applyPtyRecoveryRestore, materializePtyCheckpoint, restorePtyRecoverySession, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
+import { applyPtyRecoveryRestore, materializePtyCheckpoint, PtyCheckpointRestoreError, restorePtyRecoverySession, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -130,7 +130,9 @@ test("#1181 不是续做 Attempt 就不还原；是续做但现场读不出来�
   assert.equal(await restorePtyRecoverySession(buildDb(false), { jobId: predecessor, attemptNo: 2, host }), null, "非续做 Attempt 不得做还原");
   await assert.rejects(
     restorePtyRecoverySession(buildDb(true), { jobId: predecessor, attemptNo: 2, host }),
-    /PTY_RECOVERY_CHECKPOINT_UNUSABLE/u,
-    "续做 Attempt 现场不可用时必须抛错，绝不能退化成从头再跑",
+    (error: unknown) => error instanceof PtyCheckpointRestoreError
+      && error.code === "PTY_RECOVERY_CHECKPOINT_UNUSABLE"
+      && /PTY_RECOVERY_CHECKPOINT_UNUSABLE/u.test(error.message),
+    "续做 Attempt 现场不可用时必须抛类型化错误（带稳定 code），绝不能退化成从头再跑",
   );
 });
