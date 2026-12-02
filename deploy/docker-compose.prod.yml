@@ -55,9 +55,9 @@ services:
           fi
           stamp=$$(date +%Y%m%d-%H%M%S)
           # 临时文件用 .tmp- 前缀：不会被 -name 'deepsonar-*.sql.gz' 误匹配，也避开旧清理。
-          raw="/backups/.tmp-${stamp}.sql"
-          gz="/backups/.tmp-${stamp}.sql.gz"
-          final="/backups/deepsonar-${stamp}.sql.gz"
+          raw="/backups/.tmp-$${stamp}.sql"
+          gz="/backups/.tmp-$${stamp}.sql.gz"
+          final="/backups/deepsonar-$${stamp}.sql.gz"
           # pg_dump 用自己的退出码判定：管道会吃掉它的失败（gzip 对输入零字节
           # 仍可能给出合法空 .gz），所以 raw 必须先落盘再压缩。
           if pg_dump -h postgres > "$$raw"; then

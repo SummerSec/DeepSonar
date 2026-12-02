@@ -91,6 +91,12 @@ test('official backup PGDATABASE protects a zero-session generation even when st
   assert.match(backup, /final="\/backups\/deepsonar-\$/u, '成品必须走 deepsonar-* 命名');
   assert.match(backup, /\[backup\] failed \(dump\)/u, 'dump 失败必须显式记录');
   assert.match(backup, /\[backup\] failed \(compress\)/u, '压缩失败必须显式记录');
+  // #1372 评审：Compose 会在宿主侧做变量插值，脚本里的 ${...} 必须写成 $${...}，
+  // 否则成品名恒为 deepsonar-.sql.gz，下一次成功备份会覆盖上一份。
+  const commandBlock = backup.slice(backup.indexOf("    command:"));
+  const unescaped = commandBlock.split("\n").filter(line => /(?:^|[^$])\$\{/u.test(line));
+  assert.deepEqual(unescaped, [], "compose 插值会吃掉未转义的 $ 变量：" + unescaped.join(" | "));
+  assert.match(backup, /\$\$\{stamp\}/u, 'stamp 必须以 $${stamp} 形式出现在脚本里');
   const snapshot = pruneFixture();
   assert.equal(planGenerationPrune(snapshot).candidates.length, 1, 'fixture is otherwise eligible');
   const id = 'a'.repeat(64);
