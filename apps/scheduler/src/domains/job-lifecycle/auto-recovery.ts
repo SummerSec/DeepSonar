@@ -16,6 +16,7 @@ export interface RecoveryFacts {
   type: string;
   attemptId: string | null;
   currentPty: boolean;
+  trustedHostKill: boolean;
   eligibleState: boolean;
   replayAuthorized: boolean;
   effectKindsAuthorized: boolean;
@@ -34,6 +35,7 @@ interface FactRow {
   attempt_id: string | null;
   attempt_no: number | null;
   current_pty: boolean;
+  trusted_host_kill: boolean;
   eligible_state: boolean;
   replay_authorized: boolean;
   effect_kinds_authorized: boolean;
@@ -66,6 +68,7 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
         AND l.action = 'job.runtime_process' AND l.result = 'ok'
         AND l.project_id = j.project_id AND l.resource_type = 'job' AND l.resource_id = j.id::text
         AND l.after_json->>'schema' = 'deepsonar.runtime-process/v1'
+        AND l.after_json->>'source' = 'opensandbox_pty'
         AND l.after_json->>'job_id' = j.id::text AND l.after_json->>'attempt_id' = p.id::text
         AND l.after_json->>'sandbox_id' = p.sandbox_id AND l.after_json->>'effect_id' = e.effect_id
         AND l.after_json->>'process_sequence' = ref->>'sequence'
@@ -96,8 +99,7 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
         AND NOT EXISTS (SELECT 1 FROM job_capability_tokens t WHERE t.job_id=j.id AND t.revoked_at IS NULL)
     ), interrupted AS (
       SELECT * FROM evidence
-      WHERE observation->>'source' = 'opensandbox_pty'
-        AND observation->>'phase' = 'stream'
+      WHERE observation->>'phase' = 'stream'
         AND observation->>'termination' IN ('transport_closed', 'transport_error')
         AND observation->>'host_kill_requested' = 'false'
         AND observation->>'close_requested' = 'false'
@@ -109,6 +111,8 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
         AND (COALESCE(latest.error, '') ~ '^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)'
           OR COALESCE(latest.outcome_json->>'reason', '') ~ '^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)')
         AND EXISTS (SELECT 1 FROM interrupted), false) AS current_pty,
+      EXISTS (SELECT 1 FROM evidence WHERE observation->>'termination' = 'host_kill'
+        AND observation->'host_kill_requested' = 'true'::jsonb) AS trusted_host_kill,
       COALESCE(j.status = 'failed' AND latest.status = j.status AND NOT latest.cancel_requested
         AND j.sandbox_id IS NULL AND j.execution_deadline_at > now(), false) AS eligible_state,
       COALESCE(latest.replay_policy = 'safe' AND NOT EXISTS (
@@ -118,7 +122,7 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
         SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id
           AND e.effect_kind <> ALL(${[...SAFE_REPLAY_EFFECT_KINDS]}::text[])
       ) AS effect_kinds_authorized,
-      EXISTS (SELECT 1 FROM interrupted WHERE cleanup IS NOT NULL) AS cleanup_confirmed,
+      EXISTS (SELECT 1 FROM evidence WHERE cleanup IS NOT NULL) AS cleanup_confirmed,
       EXISTS (SELECT 1 FROM job_attempt_effects e WHERE e.job_id = j.id
         AND e.status IN ('effect_pending','unknown')) AS unknown_effect,
       EXISTS (
@@ -137,13 +141,16 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
       ) AS resumed
     FROM jobs j LEFT JOIN latest ON true WHERE j.id = ${jobId}`;
   if (!row) return null;
+  const trustedHostKill = row.trusted_host_kill === true;
+  const currentPty = row.current_pty === true && !trustedHostKill;
   const consent = await readPtyContinuationConsent(db, jobId);
-  const checkpoint = consent && row.current_pty && row.cleanup_confirmed && row.attempt_id && row.sandbox_id && row.session_id
+  const checkpoint = consent && currentPty && row.cleanup_confirmed && row.attempt_id && row.sandbox_id && row.session_id
     ? await readPtyCheckpoint(db, {jobId,attemptId:row.attempt_id,sandboxId:row.sandbox_id,sessionId:row.session_id}) : null;
   return {
     type: String(row.type),
     attemptId: row.attempt_id,
-    currentPty: row.current_pty === true,
+    currentPty,
+    trustedHostKill,
     eligibleState: row.eligible_state === true,
     replayAuthorized: row.replay_authorized === true,
     effectKindsAuthorized: row.effect_kinds_authorized === true,
@@ -160,6 +167,7 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
 export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId: string): ReplayVerdict {
   const denied = (reason: string): ReplayVerdict => ({ action: "needs_human", reason });
   if (!facts || facts.attemptId !== expectedAttemptId) return denied("执行归属已改变");
+  if (facts.trustedHostKill) return denied("宿主主动终止，不得自动恢复");
   if (!facts.currentPty) return denied("无法确认当前执行因 PTY 传输中断");
   if (!facts.eligibleState) return denied("任务状态、取消标记、资源或截止时间不允许恢复");
   if (!facts.replayAuthorized) return denied("缺少持久重放许可（replay_policy=never 或未授权）");
