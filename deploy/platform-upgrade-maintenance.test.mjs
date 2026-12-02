@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {runMaintenanceUpgrade} from './platform-upgrade-maintenance.mjs';
-const steps = ['prepareIdentity', 'pauseAndDrain', 'fence', 'backup', 'candidate', 'rebuild', 'configurePreparing', 'startPreparing', 'verifyPreparing', 'activate', 'verifyActive'];
+const steps = ['prepareIdentity', 'pauseAndDrain', 'fence', 'backup', 'candidate', 'rebuild', 'configurePreparing', 'startPreparing', 'verifyPreparing', 'activate', 'verifyActive', 'startActiveBackup'];
 const planHash = 'a'.repeat(64);
 const options = {action: 'apply', target: '1.2.3', approvedPlanHash: planHash};
 function fixture() {
