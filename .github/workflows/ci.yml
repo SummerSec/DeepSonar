@@ -1064,6 +1064,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - name: Dispatcher native PTY recovery with isolated PostgreSQL
+        id: native-pty-recovery
         if: ${{ matrix.toolset == 'base' }}
         env:
           OPEN_SANDBOX_API_KEY: ci-native-summary-fixture
@@ -1088,6 +1089,12 @@ jobs:
           curl -fsS http://127.0.0.1:18081/health
           export NATIVE_STATUS_SUMMARY_IMAGE="$(docker image inspect --format '{{.Id}}' deepsonar-base:ci)"
           pnpm --filter @deepsonar/scheduler exec tsx ../../agent-harness/opensandbox/native-status-recovery.e2e.ts
+      - name: OpenSandbox logs for failed native recovery
+        if: ${{ failure() && steps.native-pty-recovery.conclusion == 'failure' }}
+        run: |
+          if docker container inspect deepsonar-opensandbox >/dev/null 2>&1; then
+            docker logs --tail 200 deepsonar-opensandbox
+          fi
       - name: Clean isolated native recovery services
         if: ${{ always() && matrix.toolset == 'base' }}
         env:
