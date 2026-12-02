@@ -33,7 +33,7 @@ export type RestoredPtyCheckpoint = {
 };
 
 // mode 必须与封存侧一致（0o600 / 0o700）：写成 number 会让 readFile 的参数逆变不兼容。
-type SourceManifestFile = { path: string; bytes: number; sha256: string; mode: 0o600 | 0o700 };
+export type SourceManifestFile = { path: string; bytes: number; sha256: string; mode: 0o600 | 0o700 };
 
 /** 结构性只取还原需要的最小字段，避免把整个 manifest 的类型泄露给调用方。 */
 export type CheckpointSource = {
@@ -112,4 +112,40 @@ export async function restorePtyCheckpoint(
   if (!material) return null;
   // Material 的 manifest 字段多于还原所需；结构子类型直接可赋值，无需断言。
   return materializePtyCheckpoint(material);
+}
+/**
+ * #1181：判定「本次 Attempt 是不是某次受治理续做」，并据此还原断点。
+ *
+ * 唯一的持久标记是 `#1371` 写入的 `job.recovery_resumed` 审计（`after_json` 里带
+ * 前驱 `attempt_id` 与 `target_attempt_no`）。没有把 recoveryAttemptId 另存一列：
+ * 审计本身就是不可变凭据，再造一个可写列会让二者可能不一致。
+ */
+export async function resolvePtyRecoveryRestore(
+  db: Parameters<typeof readPtyCheckpointMaterial>[0],
+  input: { jobId: string; attemptNo: number },
+): Promise<RestoredPtyCheckpoint | null> {
+  const [receipt] = await db<Array<{ predecessor: string | null }>>`
+    SELECT after_json->>'attempt_id' AS predecessor
+    FROM audit_logs
+    WHERE action = 'job.recovery_resumed' AND result = 'ok'
+      AND resource_type = 'job' AND resource_id = ${input.jobId}
+      -- target_attempt_no 必须是安全整数形态，避免坏值让 ::int 抛错
+      AND after_json->>'target_attempt_no' ~ '^[0-9]{1,9}$'
+      AND (after_json->>'target_attempt_no')::int = ${input.attemptNo}
+    ORDER BY id DESC
+    LIMIT 1
+  `;
+  const predecessor = receipt?.predecessor;
+  if (!predecessor) return null;
+  const [attempt] = await db<Array<{ sandbox_id: string | null; session_id: string | null }>>`
+    SELECT sandbox_id, session_id FROM job_attempts
+    WHERE id = ${predecessor} AND job_id = ${input.jobId}
+  `;
+  if (!attempt?.sandbox_id || !attempt.session_id) return null;
+  return restorePtyCheckpoint(db, {
+    jobId: input.jobId,
+    attemptId: predecessor,
+    sandboxId: attempt.sandbox_id,
+    sessionId: attempt.session_id,
+  });
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { materializePtyCheckpoint, type CheckpointSource } from "./pty-checkpoint-restore.js";
+import { materializePtyCheckpoint, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -15,7 +15,7 @@ function source(overrides: {
   declaredBytes?: number;
 } = {}): CheckpointSource & { uploads: Array<{ path: string; bytes: Buffer }> } {
   const payloads = overrides.files ?? [Buffer.from("restored notes\n")];
-  const manifestFiles = payloads.map((bytes, index) => ({
+  const manifestFiles: SourceManifestFile[] = payloads.map((bytes, index) => ({
     path: overrides.duplicatePath ? "notes.txt" : `notes-${index}.txt`,
     bytes: overrides.declaredBytes ?? bytes.length,
     sha256: sha(bytes),
