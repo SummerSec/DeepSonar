@@ -85,7 +85,7 @@ Object.assign(process.env, {
   DEEPSONAR_HUB_ENABLED: "false",
 });
 
-const [databaseModule, runtime, dispatcher, gateway, credentials, worker, sandbox, binding, consent, recovery, replay, lifecycle, reconcile] = await Promise.all([
+const [databaseModule, runtime, dispatcher, gateway, credentials, worker, sandbox, binding, consent, recovery, replay, lifecycle, reconcile, reaper] = await Promise.all([
   import("../../apps/scheduler/src/db.js"), import("../../apps/scheduler/src/runtime.js"), import("../../apps/scheduler/src/dispatcher.js"),
   import("../../apps/scheduler/src/gateway.js"), import("../../apps/scheduler/src/credentials.js"),
   import("../../apps/scheduler/src/domains/worker-nodes/index.js"), import(requireScheduler.resolve("@deepsonar/runtime-sandbox")),
@@ -93,6 +93,7 @@ const [databaseModule, runtime, dispatcher, gateway, credentials, worker, sandbo
   import("../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.js"),
   import("../../apps/scheduler/src/domains/job-lifecycle/replay-licence.js"),
   import("../../apps/scheduler/src/domains/job-lifecycle/application.js"), import("../../apps/scheduler/src/reconcile.js"),
+  import("../../apps/scheduler/src/reaper.js"),
 ]);
 const { sql } = databaseModule;
 const Fastify = (await import(requireScheduler.resolve("fastify"))).default;
@@ -220,7 +221,7 @@ try {
     await dispatcher.drainInFlight(90_000);
     return n;
   };
-  for (const cli of ["pi", "claude-code"] as const) {
+  for (const [cli, trigger] of [["pi", "重启"], ["claude-code", "重启"], ["pi", "运行期回收"]] as const) {
     const job = await enqueue(cli);
     const start = modelCalls.length;
     injectDrop = true;
@@ -235,7 +236,12 @@ try {
     assert.equal((await runtime.runner.listResources()).some(resource => resource.resourceId === origin.sandbox_id), false);
     assert.equal((await sql`SELECT count(*)::int AS n FROM job_tokens WHERE job_id=${job.id} AND status='active'`)[0]!.n, 0);
     assert.equal((await sql`SELECT count(*)::int AS n FROM job_capability_tokens WHERE job_id=${job.id}`)[0]!.n, 0);
-    try {
+    if (trigger === "运行期回收") {
+      await reaper.reapOnce();
+      assert.equal((await state(job.id)).status, "pending");
+      assert.equal((await Promise.all([dispatcher.dispatchOnce(), dispatcher.dispatchOnce()])).reduce((sum, n) => sum + n), 1);
+      await dispatcher.drainInFlight(90_000);
+    } else try {
       const workerPath = fileURLToPath(new URL("./native-status-recovery-worker.ts", import.meta.url));
       const { stdout } = await promisify(execFile)(process.execPath, [
         "--import", "tsx", workerPath, job.id, String(origin.id),
@@ -260,7 +266,7 @@ try {
     assert.deepEqual(modelCalls.slice(start).map(value => value.history), [false, true]);
     await reconcile.reconcileOnBoot();
     assert.equal(await dispatch(), 0);
-    console.log(`#1181 ${cli} 旧执行已清理，真实 Dispatcher 续接原会话一次并保留原预算`);
+    console.log(`#1181 ${cli} ${trigger}验证通过，旧执行已清理，Dispatcher 续接原会话一次并保留原预算`);
   }
 
   for (const blocker of ["revoked", "cancelled", "unknown", "cleanup"] as const) {
@@ -272,7 +278,8 @@ try {
     if (blocker === "revoked" || blocker === "cancelled") {
       await reconcile.reconcileOnBoot();
       assert.equal((await state(job.id)).status, "pending");
-      if (blocker === "revoked") await consent.revokePtyContinuationConsent(sql, job.id, job.projectId);
+      if (blocker === "revoked") await sql.begin(tx =>
+        consent.revokePtyContinuationConsent(tx as unknown as typeof sql, job.id, job.projectId));
       else await lifecycle.createSqlJobLifecycleApplication().cancelJob(job.id, "隔离测试取消");
     }
     if (blocker === "unknown") await sql`UPDATE job_attempt_effects SET status='unknown' WHERE job_id=${job.id} AND effect_id='agent_run:1'`;
@@ -284,7 +291,7 @@ try {
     rejectCleanup = false;
     console.log(`#1181 ${blocker} 时拒绝后继启动`);
   }
-  assert.equal(drops, 6);
+  assert.equal(drops, 7);
 } finally {
   rejectCleanup = false;
   for (const sandboxId of sandboxIds) await destroy({ sandboxId }).catch(() => {});

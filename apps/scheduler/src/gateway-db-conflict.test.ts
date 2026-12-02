@@ -107,7 +107,7 @@ function makeSql(current: () => Store, onAdmission = () => {}) {
       }
       if (query.startsWith("SELECT jt.*")) return [tokenRow(state)];
       if (query.startsWith("SELECT * FROM credentials")) return [credential];
-      if (query.startsWith("SELECT status, project_id, agent_snapshot_json FROM jobs")) {
+      if (query.startsWith("SELECT status, project_id, agent_snapshot_json, type FROM jobs")) {
         onAdmission();
         return [{ status: "running", project_id: projectId, agent_snapshot_json: snapshot }];
       }

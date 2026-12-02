@@ -18,7 +18,7 @@ import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
 import { cleanupSharedAssetsForJob, cleanupScannedSharedAssetsForJob, cleanupSandboxResourceForJob } from "./shared-asset-lifecycle.js";
 import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
 import { recoverPlatformStatusSummaries } from "./domains/job-lifecycle/platform-status-summary.js";
-import { recoverNativeStatusSummariesOnBoot } from "./domains/job-lifecycle/native-status-recovery.js";
+import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
 
 /**
@@ -149,7 +149,7 @@ export async function reconcileOnBoot(): Promise<void> {
     if (cleanup.removedContainers + cleanup.removedVolumes + cleanup.failures > 0) {
       console.log("[reconcile] desired-state cleanup:", cleanup);
     }
-    await recoverNativeStatusSummariesOnBoot(sql);
+    await recoverNativeStatusSummaries(sql);
   }
 
   if (containers.length > 0 || provisionRecovery.requeued.length > 0 || provisionRecovery.orphaned.length > 0 || orphaned.length > 0) {

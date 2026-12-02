@@ -53,7 +53,7 @@ export async function lockCurrentProvisioningAttempt(
 ): Promise<void> {
   await lockProvisioningAttemptOwner(db, jobId, attemptId, phase);
   if (nativeStatus) {
-    if (!await canStartNativeStatusSummary(db, jobId, attemptId, nativeStatus.resume)) {
+    if (!await canStartNativeStatusSummary(db, jobId, attemptId, nativeStatus.resume, true)) {
       throw new UnauthorizedPtyRecoveryError();
     }
   } else await assertPtyRecoveryExecutionAuthorized(db, jobId, attemptId);

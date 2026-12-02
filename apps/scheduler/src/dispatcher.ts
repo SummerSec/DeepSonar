@@ -1316,7 +1316,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       await lockContinuationBudget(tx as unknown as typeof sql, jobId);
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       await assertContinuationExecutionOwner(tx as unknown as typeof sql, jobId, attemptId!);
-      if (nativeStatus && !await canStartNativeStatusSummary(tx as unknown as typeof sql, jobId, attemptId!, nativeStatus.resume)) throw new UnauthorizedPtyRecoveryError();
+      if (nativeStatus && !await canStartNativeStatusSummary(tx as unknown as typeof sql, jobId, attemptId!, nativeStatus.resume, true)) throw new UnauthorizedPtyRecoveryError();
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const started = await beginEffect(tx as unknown as typeof sql, attemptId!, {
         effectId: `agent_run:${String(attempt.attempt_no)}`,

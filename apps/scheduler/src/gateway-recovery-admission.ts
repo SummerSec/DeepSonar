@@ -3,8 +3,20 @@ import { readNoEffectReceipt } from "./gateway-admission-receipt.js";
 import { GatewayWorkloadPolicyError } from "./gateway-om-budget.js";
 import { GATEWAY_MODEL_RECOVERY_LIMIT } from "./runtime-knobs.js";
 import { continuationBudgetScope } from "./domains/job-control/continuation-budget.js";
+import { readPtyContinuationConsent } from "./domains/job-lifecycle/pty-continuation-consent.js";
+import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
 
 type Database = typeof sql;
+
+/** Model Gateway 持有 Job 锁，在原生摘要的请求入账前核对当前执行和授权。 */
+export async function canAdmitNativeSummaryRequest(db: Database, type: unknown, jobId: string, attemptId: string) {
+  if (type !== NATIVE_PLATFORM_STATUS_SUMMARY) return true;
+  const [owner] = await db`SELECT a.attempt_no FROM jobs j JOIN job_attempts a ON a.job_id=j.id
+    WHERE j.id=${jobId} AND j.status='running' AND j.execution_deadline_at>clock_timestamp()
+      AND j.lease_expires_at>clock_timestamp() AND a.id=${attemptId}
+      AND a.status='active' AND NOT a.cancel_requested AND a.attempt_no IN (1,2)`;
+  return Boolean(owner && await readPtyContinuationConsent(db, jobId, owner.attempt_no === 2 ? attemptId : undefined, true));
+}
 
 /** A new, linked model request in the original live Job/session, never replay of an effect. */
 export async function assertGatewayRecoveryAllowed(db: Database, input: {

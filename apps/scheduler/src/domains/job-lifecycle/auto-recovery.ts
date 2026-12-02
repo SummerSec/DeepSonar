@@ -6,7 +6,7 @@ import type { sql } from "../../db.js";
 import { SAFE_REPLAY_EFFECT_KINDS } from "../job-attempt/model.js";
 import { decideReplay, jobReplayPolicyDenial, type ReplayVerdict } from "./replay-licence.js";
 import { readPtyContinuationConsent } from "./pty-continuation-consent.js";
-import { readPtyCheckpoint } from "./pty-checkpoint.js";
+import { readPtyCheckpoint, readPtyCheckpointManifest } from "./pty-checkpoint.js";
 
 export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
 export const RECOVERY_CLAIMED_ACTION = "job.recovery_claimed";
@@ -48,7 +48,7 @@ interface FactRow {
   session_id: string | null;
 }
 
-export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<RecoveryFacts | null> {
+export async function readRecoveryFacts(db: typeof sql, jobId: string, checkpointMode: "material" | "manifest" = "material"): Promise<RecoveryFacts | null> {
   const [row] = await db<FactRow[]>`
     WITH latest AS (
       SELECT * FROM job_attempts WHERE job_id = ${jobId}
@@ -146,7 +146,8 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
   const currentPty = row.current_pty === true && !trustedHostKill;
   const consent = await readPtyContinuationConsent(db, jobId);
   const checkpoint = consent && currentPty && row.cleanup_confirmed && row.attempt_id && row.sandbox_id && row.session_id
-    ? await readPtyCheckpoint(db, {jobId,attemptId:row.attempt_id,sandboxId:row.sandbox_id,sessionId:row.session_id}) : null;
+    ? await (checkpointMode === "manifest" ? readPtyCheckpointManifest : readPtyCheckpoint)(db,
+      {jobId,attemptId:row.attempt_id,sandboxId:row.sandbox_id,sessionId:row.session_id}) : null;
   return {
     type: String(row.type),
     attemptId: row.attempt_id,

@@ -35,7 +35,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
   const counts = await sql.begin(async raw => {
     const tx = raw as unknown as typeof sql;
     await lockContinuationBudget(tx, jobId);
-    if (!await canStartNativeStatusSummary(tx, jobId, attemptId, resume)) throw new Error("PTY_RECOVERY_EXECUTION_UNAUTHORIZED");
+    if (!await canStartNativeStatusSummary(tx, jobId, attemptId, resume, true)) throw new Error("PTY_RECOVERY_EXECUTION_UNAUTHORIZED");
     if (resume) {
       const rows = await tx`SELECT l.after_json->'pending' AS pending,l.after_json->'running' AS running
         FROM audit_logs l JOIN job_attempts a ON a.job_id=${jobId} AND a.attempt_no=1
@@ -91,9 +91,11 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
     contextIdentity: contextIdentity(runtimeContext), input, env, workspaceFiles, readOnlyConversation: true,
     privateCredentials: { gatewayToken: token.plaintext }, secretValues: [token.plaintext],
     ...(resume ? { nativeCheckpointSession: resume.session } : {}),
-    beforeNativeConversationStart: async () => {
-      if (!await canStartNativeStatusSummary(sql, jobId, attemptId, resume)) throw new Error("PTY_RECOVERY_EXECUTION_UNAUTHORIZED");
-    },
+    beforeNativeConversationStart: () => sql.begin(async raw => {
+      const tx = raw as unknown as typeof sql;
+      await lockContinuationBudget(tx, jobId);
+      if (!await canStartNativeStatusSummary(tx, jobId, attemptId, resume, true)) throw new Error("PTY_RECOVERY_EXECUTION_UNAUTHORIZED");
+    }),
     onSessionIdentity: async identity => { await updateAttemptSession(sql, attemptId, identity); },
     onProcessDiagnostic: observation => recordRuntimeProcessEvidence(sql, { jobId, attemptId, sandboxId }, observation).then(() => {}),
     onPtyCheckpoint: resume ? undefined : async ({ sessionId, readSession }) => {
@@ -107,7 +109,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
   await sql.begin(async raw => {
     const tx = raw as unknown as typeof sql;
     await lockContinuationBudget(tx, jobId);
-    if (!await canStartNativeStatusSummary(tx, jobId, attemptId, resume) || (await remainingHumanExecutionMs(tx, jobId) ?? 0) <= 0) {
+    if (!await canStartNativeStatusSummary(tx, jobId, attemptId, resume, true) || (await remainingHumanExecutionMs(tx, jobId) ?? 0) <= 0) {
       throw new Error("NATIVE_STATUS_SUMMARY_COMPLETION_DENIED");
     }
     await pauseHumanExecutionClock(tx, jobId, attemptId);

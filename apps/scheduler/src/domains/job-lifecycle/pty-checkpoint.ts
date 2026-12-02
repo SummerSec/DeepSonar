@@ -347,10 +347,8 @@ export async function sealPtyCheckpoint(db:typeof sql,input:Capture):Promise<boo
   }
 }
 
-/** Read-only verified restoration material for the original failed owner.
- * This is not a successor grant: the consumer must atomically claim a new
- * execution and revalidate that owner before uploading or importing anything. */
-export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner,successorAttemptId?:string):Promise<Material|null> {
+/** 只复核数据库中的旧执行、授权、清理和封存清单。 */
+export async function readPtyCheckpointManifest(db:typeof sql,input:Owner,successorAttemptId?:string):Promise<Manifest|null> {
   try {
     const current=await captureBoundary(db,input,true,successorAttemptId);
     if(!current) return null;
@@ -365,6 +363,17 @@ export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner,succes
     for(const [key,value] of Object.entries(current)) {
       if(manifest[key as keyof Manifest]!==value) return null;
     }
+    return manifest;
+  } catch {return null;}
+}
+
+/** Read-only verified restoration material for the original failed owner.
+ * This is not a successor grant: the consumer must atomically claim a new
+ * execution and revalidate that owner before uploading or importing anything. */
+export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner,successorAttemptId?:string):Promise<Material|null> {
+  try {
+    const manifest=await readPtyCheckpointManifest(db,input,successorAttemptId);
+    if(!manifest) return null;
     const dir=directory(input.jobId,input.attemptId,manifest.checkpoint_id);
     const content=(await readBlob(dir,manifest.session)).toString("utf8");
     const projected=projectNativeHumanSession(manifest.cli,manifest.adapter_version,manifest.session_id,content);

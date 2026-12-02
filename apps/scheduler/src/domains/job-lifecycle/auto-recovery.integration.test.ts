@@ -705,9 +705,18 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         const { lockCurrentProvisioningAttempt, lockProvisioningAttemptOwner } =
           await import("../job-control/human-continuation-dispatch.js");
         const { markEffectUnknown } = await import("../job-attempt/application.js");
+        const { canAdmitNativeSummaryRequest } = await import("../../gateway-recovery-admission.js");
+        const { lockContinuationBudget } = await import("../job-control/continuation-budget.js");
+        const canAdmitModelRequest = () => db.begin(async raw => {
+          const write = raw as unknown as typeof tx;
+          await lockContinuationBudget(write, owner.jobId);
+          return canAdmitNativeSummaryRequest(write, type, owner.jobId, next);
+        });
+        await db`UPDATE jobs SET status='running',lease_expires_at=now()+interval '1 minute' WHERE id=${owner.jobId}`;
+        assert.ok(await canAdmitModelRequest());
         await db`UPDATE jobs SET status='provisioning' WHERE id=${owner.jobId}`;
         await beginEffect(tx, next, { kind: "provision", effectId: "provision:2" });
-        await revokePtyContinuationConsent(tx, owner.jobId, seed.projectId);
+        await db.begin(raw => revokePtyContinuationConsent(raw as unknown as typeof tx, owner.jobId, seed.projectId));
         await db.begin(async raw => {
           const write = raw as unknown as typeof tx;
           await assert.rejects(lockCurrentProvisioningAttempt(write, owner.jobId, next, "provision.effect_pending", { resume: grant }),
@@ -718,6 +727,8 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
           await markEffectUnknown(write, next, "provision:2", new Error("沙箱创建结果未知"));
         });
         assert.equal((await db`SELECT status FROM job_attempt_effects WHERE attempt_id=${next} AND effect_id='provision:2'`)[0]?.status, "unknown");
+        await db`UPDATE jobs SET status='running' WHERE id=${owner.jobId}`;
+        assert.equal(await canAdmitModelRequest(), false);
 
         for (const blocker of ["revoked", "cancelled", "budget"] as const) {
           const blocked = await firstAttempt();
@@ -725,10 +736,80 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
           assert.ok(await prepareNativeStatusSummaryRecovery(tx, blocked.jobId));
           assert.ok(await lifecycle.claimPendingJob(blocked.jobId));
           const attempt = await createAttempt(tx, blocked.jobId);
-          if (blocker === "revoked") await revokePtyContinuationConsent(tx, blocked.jobId, seed.projectId);
+          if (blocker === "revoked") await db.begin(raw =>
+            revokePtyContinuationConsent(raw as unknown as typeof tx, blocked.jobId, seed.projectId));
           if (blocker === "cancelled") await lifecycle.cancelJob(blocked.jobId, "测试取消");
           if (blocker === "budget") await db`UPDATE job_execution_clocks SET used_ms=budget_ms WHERE job_id=${blocked.jobId}`;
           assert.equal(await consumeNativeStatusSummaryRecovery(tx, blocked.jobId, String(attempt.id)), null, blocker);
+        }
+
+        await db.unsafe(`
+          CREATE FUNCTION test_pause_native_consume() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF NEW.action = 'job.native_status_summary_resume_consumed' THEN
+              PERFORM pg_advisory_xact_lock(1181002);
+            END IF;
+            RETURN NEW;
+          END; $$;
+          CREATE TRIGGER test_pause_native_consume BEFORE INSERT ON audit_logs
+          FOR EACH ROW EXECUTE FUNCTION test_pause_native_consume();
+        `);
+        async function waitForLock(waiter: string) {
+          for (let retry = 0; retry < 150; retry++) {
+            const [blocked] = await db`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+              AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE ${`%${waiter}%`}`;
+            if (blocked) return;
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          throw new Error(`未观察到并发连接等锁 ${waiter}`);
+        }
+        for (const mutation of ["撤销", "归档"]) {
+          for (const first of ["消费", mutation]) {
+            const source = await firstAttempt();
+            assert.ok(await destroyObservedRuntime(tx, { destroy: async () => {} }, source));
+            assert.ok(await prepareNativeStatusSummaryRecovery(tx, source.jobId));
+            assert.ok(await lifecycle.claimPendingJob(source.jobId));
+            const target = String((await createAttempt(tx, source.jobId)).id);
+            let signalReady!: () => void, releaseLock!: () => void;
+            const reached = new Promise<void>(resolve => { signalReady = resolve; });
+            const release = new Promise<void>(resolve => { releaseLock = resolve; });
+            const mutate = (pause: boolean) => db.begin(async raw => {
+              const write = raw as unknown as typeof tx;
+              if (mutation === "撤销") await revokePtyContinuationConsent(write, source.jobId, seed.projectId);
+              else await write`UPDATE projects SET status='archived' WHERE id=${seed.projectId}`;
+              if (pause) {
+                signalReady();
+                await release;
+              }
+            });
+            const hold = first === "消费" ? db.begin(async raw => {
+              await raw`SELECT pg_advisory_xact_lock(1181002)`;
+              signalReady();
+              await release;
+            }) : mutate(true);
+            await reached;
+            const consume = consumeNativeStatusSummaryRecovery(tx, source.jobId, target);
+            let competing;
+            try {
+              if (first === "消费") {
+                await waitForLock("INSERT INTO audit_logs");
+                competing = mutate(false);
+                await waitForLock(mutation === "撤销" ? "AND project_id=" : "UPDATE projects SET status='archived'");
+              } else {
+                await waitForLock(mutation === "撤销" ? "budget_execution_job_id FROM jobs" : "SELECT status FROM projects");
+              }
+            } finally {
+              releaseLock();
+              await Promise.allSettled([hold, consume, competing]);
+            }
+            assert.equal(Boolean(await consume), first === "消费", `${first}先提交`);
+            await hold;
+            await competing;
+            const [published] = await db`SELECT COUNT(*)::int AS n FROM audit_logs
+              WHERE resource_id=${source.jobId} AND action='job.native_status_summary_resume_consumed'`;
+            assert.equal(published?.n, first === "消费" ? 1 : 0);
+            if (mutation === "归档") await db`UPDATE projects SET status='active' WHERE id=${seed.projectId}`;
+          }
         }
       });
     });

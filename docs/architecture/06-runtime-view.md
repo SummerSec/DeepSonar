@@ -401,7 +401,7 @@ PTY 断点封存的[采集时限](../../apps/scheduler/src/domains/job-lifecycle
 
 Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)限于 `platform_status_native_summary`。管理员在创建期许可。作业只读取本项目的待处理和运行中计数。执行器使用软件锁定的 Pi 或 Claude Code，关闭工具、MCP、额外技能、设备和外部目标网络。模型请求仅经过当前 Attempt 的 Gateway 凭据。公开 Job 创建接口拒绝该类型。
 
-原会话须有原生完整 assistant 回合和可信传输中断。清理确认后，启动对账核验旧沙箱销毁、凭据撤销、效果结清、原画布和原许可。断点每次校验原有字节，只读候选拒绝工作区文件。原内核生成的 Gateway 预算回执可以随该断点保留，回执须匹配原事件身份和冻结快照。后继领取后在同一事务消耗一次许可，保留原截止时间和累计预算。分配沙箱及实际启动前再次检查授权和归属。恢复后继再次中断时保留证据并停止。
+原会话须有原生完整 assistant 回合和可信传输中断。启动对账和运行期 Reaper 共用有界准入。清理确认后，核验旧沙箱销毁、凭据撤销、效果结清、原画布和原许可。只读候选拒绝工作区文件。事务外读取封存会话并校验字节，事务内复核同一份封存清单。原内核生成的 Gateway 预算回执须匹配原事件身份和冻结快照。后继领取后在同一事务消耗一次许可，保留原截止时间和累计预算。分配沙箱、启动 CLI 和 Gateway 接受请求前均重核权限。恢复后继再次中断时保留证据并停止。
 
 [完整验收入口](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)让实际 Dispatcher 和隔离 PostgreSQL 执行两款真实 CLI，使用回环模型和独立的重启进程。用例注入终态帧丢失，覆盖旧资源清理、原会话、单次发布、原预算、原截止时间和迟到回执。反例覆盖清理失败、授权撤销、取消和未知效果。最终 SHA 的 GitHub Actions 结果仍须核对。
 

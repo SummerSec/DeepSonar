@@ -113,10 +113,11 @@ export async function recordPtyContinuationConsent(tx: typeof sql, job: Job, act
   if (!Uuid.safeParse(actorUserId).success || job.status !== "pending" || !eligibleJob(job)
     || !ptyConsentScopeEligible(String(job.type), job.payload_json))
     throw new PtyContinuationConsentError();
-  const [actor] = await tx`SELECT id FROM users WHERE id=${actorUserId} AND role='admin' AND status='active' FOR SHARE`;
   const [canvas] = await tx`SELECT c.id FROM canvases c JOIN projects p ON p.id=c.project_id
-    WHERE c.id=${String(job.canvas_id)} AND p.id=${String(job.project_id)} AND p.status='active' FOR SHARE OF c,p`;
-  if (!actor || !canvas) throw new PtyContinuationConsentError();
+    WHERE c.id=${String(job.canvas_id)} AND c.status='active' AND p.id=${String(job.project_id)} FOR SHARE OF c`;
+  if (!canvas || !await lockConsentProject(tx, String(job.project_id))) throw new PtyContinuationConsentError();
+  const [actor] = await tx`SELECT id FROM users WHERE id=${actorUserId} AND role='admin' AND status='active' FOR SHARE`;
+  if (!actor) throw new PtyContinuationConsentError();
   const [prior] = await tx`SELECT id FROM audit_logs WHERE action=${PTY_CONSENT_ACTION}
     AND resource_type='job' AND resource_id=${String(job.id)} LIMIT 1`;
   const [attempt] = await tx`SELECT id FROM job_attempts WHERE job_id=${String(job.id)} LIMIT 1`;
@@ -134,7 +135,15 @@ export async function recordPtyContinuationConsent(tx: typeof sql, job: Job, act
  * receipt, manual rerun, disabled grantor or changed snapshot never qualifies.
  * A future consume transaction must also lock/recheck the grantor and the
  * independently verified checkpoint, live target permission, budgets/effects. */
-export async function readPtyContinuationConsent(db: typeof sql, jobId: string, successorAttemptId?: string): Promise<Consent | null> {
+async function lockConsentProject(tx: typeof sql, projectId: string) {
+  const [project] = await tx`SELECT status FROM projects WHERE id=${projectId} FOR SHARE`;
+  return project?.status === "active";
+}
+
+/** 事务调用方已持有 Job 锁。它将原授权、明确撤销和项目归档串行化。 */
+export async function readPtyContinuationConsent(
+  db: typeof sql, jobId: string, successorAttemptId?: string, lockSubject = false,
+): Promise<Consent | null> {
   const successor = successorAttemptId ?? null;
   const [job] = await db`SELECT j.*,
     EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.attempt_no=1) AS has_source_attempt
@@ -147,6 +156,7 @@ export async function readPtyContinuationConsent(db: typeof sql, jobId: string, 
     AND NOT EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.attempt_no>1
       AND a.id IS DISTINCT FROM ${successor}::uuid)`;
   if (!job || !eligibleJob(job) || (hasRuntimeProjection(job.payload_json) && job.has_source_attempt !== true)) return null;
+  if (lockSubject && !await lockConsentProject(db, String(job.project_id))) return null;
   const rows = await db`SELECT a.after_json FROM audit_logs a
     JOIN users u ON u.id::text=a.after_json->>'actor_user_id' AND u.role='admin' AND u.status='active'
     WHERE a.action=${PTY_CONSENT_ACTION} AND a.actor_type='system' AND a.actor_id='scheduler'
@@ -154,7 +164,7 @@ export async function readPtyContinuationConsent(db: typeof sql, jobId: string, 
       AND NOT EXISTS(SELECT 1 FROM audit_logs r WHERE r.project_id=a.project_id AND r.resource_type='job'
         AND r.resource_id=a.resource_id AND r.actor_type='system' AND r.actor_id='scheduler' AND r.result='ok'
         AND r.action=${PTY_CONSENT_REVOKED})
-    ORDER BY a.id LIMIT 2 ${successor ? db`FOR SHARE OF u` : db``}`;
+    ORDER BY a.id LIMIT 2 ${lockSubject ? db`FOR SHARE OF u` : db``}`;
   if (rows.length !== 1) return null;
   const parsed = Consent.safeParse(rows[0].after_json);
   if (!parsed.success) return null;
@@ -168,6 +178,7 @@ export async function readPtyContinuationConsent(db: typeof sql, jobId: string, 
 /** Called only on successful explicit manual requeue, inside the same Job
  * transaction. Old consent cannot follow a changed execution generation. */
 export async function revokePtyContinuationConsent(tx: typeof sql, jobId: string, projectId: string) {
+  await tx`SELECT id FROM jobs WHERE id=${jobId} AND project_id=${projectId} FOR UPDATE`;
   await tx`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
     SELECT 'system','scheduler',${PTY_CONSENT_REVOKED},${projectId}::uuid,'job',${jobId},'ok',
       ${tx.json({ schema: "deepsonar.pty-continuation-consent-revoked/v1", job_id: jobId, reason: "explicit_requeue" })}

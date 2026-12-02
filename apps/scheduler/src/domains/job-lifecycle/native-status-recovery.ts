@@ -5,7 +5,7 @@ import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { createSqlJobLifecycleApplication } from "./application.js";
 import { RECOVERY_RESUMED_ACTION, readRecoveryFacts } from "./auto-recovery.js";
-import { readPtyCheckpointMaterial } from "./pty-checkpoint.js";
+import { readPtyCheckpointManifest, readPtyCheckpointMaterial } from "./pty-checkpoint.js";
 import { ptyCheckpointAdapter, readPtyContinuationConsent } from "./pty-continuation-consent.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./replay-licence.js";
 import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
@@ -82,17 +82,28 @@ async function hasEnrollment(tx: typeof sql, job: Record<string, unknown>) {
 }
 
 /** 每次资源交接和启动前复核当前归属。审计标记本身无法替代本进程的交接对象。 */
-export async function canStartNativeStatusSummary(db: typeof sql, jobId: string, attemptId: string, resume?: NativeSummaryResume) {
+export async function canStartNativeStatusSummary(
+  db: typeof sql, jobId: string, attemptId: string, resume?: NativeSummaryResume, lockConsent = false,
+) {
   const [job] = await db`SELECT j.*,a.attempt_no FROM jobs j JOIN canvases c ON c.id=j.canvas_id
       AND c.project_id=j.project_id AND c.status='active'
     JOIN job_attempts a ON a.job_id=j.id AND a.id=${attemptId} AND a.status='active' AND NOT a.cancel_requested
     WHERE j.id=${jobId} AND j.status IN ('claimed','provisioning','running')
       AND (j.execution_deadline_at IS NULL AND a.attempt_no=1 OR j.execution_deadline_at>clock_timestamp())`;
   if (!job || !hasReadOnlyProfile(job) || !await hasEnrollment(db, job)) return false;
-  if (job.attempt_no === 1 && resume === undefined) return Boolean(await readPtyContinuationConsent(db, jobId));
+  if (job.attempt_no === 1 && resume === undefined) return Boolean(await readPtyContinuationConsent(db, jobId, undefined, lockConsent));
   if (job.attempt_no !== 2 || !resume || !issuedResumes.has(resume) || resume.jobId !== jobId || resume.attemptId !== attemptId
     || new Date(job.execution_deadline_at).toISOString() !== resume.deadline) return false;
-  return Boolean(await readPtyContinuationConsent(db, jobId, attemptId));
+  return Boolean(await readPtyContinuationConsent(db, jobId, attemptId, lockConsent));
+}
+
+async function readNativeMaterial(db: typeof sql, jobId: string, successorAttemptId?: string) {
+  const [old] = await db`SELECT a.id,a.sandbox_id,a.session_id FROM job_attempts a JOIN jobs j ON j.id=a.job_id
+    WHERE j.id=${jobId} AND j.type=${NATIVE_PLATFORM_STATUS_SUMMARY} AND a.attempt_no=1`;
+  if (!old?.sandbox_id || !old.session_id) return null;
+  return readPtyCheckpointMaterial(db, {
+    jobId, attemptId: String(old.id), sandboxId: String(old.sandbox_id), sessionId: String(old.session_id),
+  }, successorAttemptId);
 }
 
 async function lockRecoveryScope(tx: typeof sql, jobId: string) {
@@ -126,27 +137,31 @@ function binding(scope: NonNullable<Awaited<ReturnType<typeof lockRecoveryScope>
 
 /** 在经过清理的原执行上登记一次恢复。领取后仍须校验并消费。 */
 export async function prepareNativeStatusSummaryRecovery(db: typeof sql, jobId: string): Promise<boolean> {
+  const material = await readNativeMaterial(db, jobId);
+  if (!material || material.manifest.files.length !== 0) return false;
+  const digest = controlInputDigest(material.manifest);
   return db.begin(async raw => {
     const tx = raw as unknown as typeof sql;
     await tx`SET LOCAL lock_timeout='250ms'`;
     await tx`SET LOCAL statement_timeout='1000ms'`;
     const scope = await lockRecoveryScope(tx, jobId);
     if (!scope || scope.job.status !== "failed" || scope.target) return false;
-    const facts = await readRecoveryFacts(tx, jobId);
+    if (!await readPtyContinuationConsent(tx, jobId, undefined, true)) return false;
+    const facts = await readRecoveryFacts(tx, jobId, "manifest");
     if (!facts?.currentPty || facts.trustedHostKill || !facts.eligibleState || !facts.oldExecutionExited
       || facts.unknownExternalEffect || facts.alreadyResumed || !facts.continuationConsent || !facts.checkpointVerified) return false;
-    const material = await readPtyCheckpointMaterial(tx, scope.owner);
-    if (!material || material.manifest.files.length !== 0) return false;
+    const manifest = await readPtyCheckpointManifest(tx, scope.owner);
+    if (!manifest || controlInputDigest(manifest) !== digest) return false;
     await recordDurableSystemAudit({ action: RECOVERY_RESUMED_ACTION, projectId: String(scope.job.project_id),
-      resourceType: "job", resourceId: jobId, after: binding(scope, controlInputDigest(material.manifest)) }, tx);
+      resourceType: "job", resourceId: jobId, after: binding(scope, digest) }, tx);
     if (!await createSqlJobLifecycleApplication(tx).transitionJob(jobId, "pending", { claimed_at: null, lease_expires_at: null,
       started_at: null, finished_at: null })) throw new Error("NATIVE_STATUS_SUMMARY_RECOVERY_STATE_CHANGED");
     return true;
   });
 }
 
-/** 启动对账遍历有限的已清理任务。任一事务失败不阻塞其余启动工作。 */
-export async function recoverNativeStatusSummariesOnBoot(db: typeof sql): Promise<void> {
+/** 启动和运行期回收共用有界准入。任一任务失败不阻塞其余任务。 */
+export async function recoverNativeStatusSummaries(db: typeof sql): Promise<void> {
   const stopAt = performance.now() + 5000;
   const candidates = await db.begin(async raw => {
     const tx = raw as unknown as typeof sql;
@@ -164,16 +179,20 @@ export async function recoverNativeStatusSummariesOnBoot(db: typeof sql): Promis
 
 /** 只向领取成功的后继交接一次。此函数在分配沙箱和凭据之前运行。 */
 export async function consumeNativeStatusSummaryRecovery(db: typeof sql, jobId: string, attemptId: string): Promise<NativeSummaryResume | null> {
+  const material = await readNativeMaterial(db, jobId, attemptId);
+  if (!material) return null;
+  const digest = controlInputDigest(material.manifest);
   const resume = await db.begin(async raw => {
     const tx = raw as unknown as typeof sql;
     const scope = await lockRecoveryScope(tx, jobId);
     if (!scope || scope.job.status !== "claimed" || scope.target?.id !== attemptId) return null;
+    if (!await readPtyContinuationConsent(tx, jobId, attemptId, true)) return null;
     const consumed = await tx`SELECT id FROM audit_logs WHERE action=${CONSUMED} AND resource_type='job' AND resource_id=${jobId}
       AND project_id=${String(scope.job.project_id)} AND actor_type='system' AND actor_id='scheduler' AND result='ok' LIMIT 1`;
     if (consumed.length) return null;
-    const material = await readPtyCheckpointMaterial(tx, scope.owner, attemptId);
-    if (!material) return null;
-    const claim = binding(scope, controlInputDigest(material.manifest));
+    const manifest = await readPtyCheckpointManifest(tx, scope.owner, attemptId);
+    if (!manifest || controlInputDigest(manifest) !== digest) return null;
+    const claim = binding(scope, digest);
     const grants = await tx`SELECT id FROM audit_logs WHERE action=${RECOVERY_RESUMED_ACTION}
       AND resource_type='job' AND resource_id=${jobId} AND project_id=${String(scope.job.project_id)}
       AND actor_type='system' AND actor_id='scheduler' AND result='ok' AND after_json=${tx.json(claim)} LIMIT 2`;
