@@ -1251,17 +1251,11 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
           // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
           const tx = txRaw as unknown as typeof sql;
           await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
-          // #1309：已发起创建后的失败要留一条可检索日志（只写代码定义的布尔/枚举，不写原始错误文本）。
           const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(String((error as { message?: unknown } | null)?.message ?? error));
           console.warn(`[dispatcher] provision_failed job=${jobId} sidecar_start=${sidecarStartFailure}`
             + ` settled=${provisionAttempted || lateProvisionExternalUncertain ? "unknown" : "never_started"}`);
-          // #1309 评审 r2：宿主 verifyAbsent 只留带时间点的观测，不改变结算结果与资产生命周期判定。
-          if (provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain && !handle) {
-            const absent = provisionHostVerifiedAbsent;
-            console.warn(`[dispatcher] provision_host_verified_absent job=${jobId} observed_at=${new Date().toISOString()}`
-              + ` stage=${absent.stage} http_status=${absent.http_status} list_count=${absent.list_count}`
-              + ` cleaned_leftovers=${absent.cleaned_leftovers} settled=unknown`);
-          }
+          // #1309 评审 r2：宿主 verifyAbsent 只写带时间点的观测，不改变结算与资产判定。
+          if (provisionHostVerifiedAbsent && !lateProvisionExternalUncertain && !handle) console.warn(`[dispatcher] provision_host_verified_absent job=${jobId} observed_at=${new Date().toISOString()} stage=${provisionHostVerifiedAbsent.stage} http_status=${provisionHostVerifiedAbsent.http_status} list_count=${provisionHostVerifiedAbsent.list_count} cleaned_leftovers=${provisionHostVerifiedAbsent.cleaned_leftovers} settled=unknown`);
           if (provisionAttempted || lateProvisionExternalUncertain) {
             await markEffectUnknown(tx, attemptId!, provisionEffectId!, error);
           } else {
