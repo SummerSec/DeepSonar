@@ -617,16 +617,10 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const latestAttemptId = typeof attempts[0]?.id === "string" ? String(attempts[0].id) : null;
     // 三态：recorded（有恢复状态）／none（确实没有）／unknown（读取失败或无 Attempt）。
     // 只投影白名单字段，字段集由 jobCompletionRecoveryFields 定义并与 OpenAPI 声明逐一对照。
-    const completionRecovery = await (async () => {
-      if (!latestAttemptId) return { state: "unknown" as const, reason: "no_attempt" };
-      try {
-        const projection = await readCompletionRecoveryProjection(sql, String(job.id), latestAttemptId);
-        if (!projection) return { state: "none" as const };
-        return jobCompletionRecoveryView(projection);
-      } catch {
-        return { state: "unknown" as const, reason: "read_failed" };
-      }
-    })();
+    const completionRecovery = await readJobCompletionRecovery(
+      latestAttemptId,
+      latestAttemptId ? () => readCompletionRecoveryProjection(sql, String(job.id), latestAttemptId) : null,
+    );
     const canvas = canvases[0];
     const dispatchedPrompt = extractDispatchPrompt(
       String(job.type ?? ""),
@@ -1018,4 +1012,21 @@ export function jobCompletionRecoveryView(projection: {
     truncated: projection.truncated,
     remaining: projection.remaining,
   };
+}
+
+/**
+ * #1397：三态读取。`load` 为 null 表示没有 Attempt（无从判断）；抛错标 `read_failed`，
+ * 绝不把「读不到」与「确实没有』混成同一个值。
+ */
+export async function readJobCompletionRecovery(
+  latestAttemptId: string | null,
+  load: (() => Promise<Parameters<typeof jobCompletionRecoveryView>[0] | undefined>) | null,
+) {
+  if (!latestAttemptId || !load) return { state: "unknown" as const, reason: "no_attempt" as const };
+  try {
+    const projection = await load();
+    return projection ? jobCompletionRecoveryView(projection) : { state: "none" as const };
+  } catch {
+    return { state: "unknown" as const, reason: "read_failed" as const };
+  }
 }
