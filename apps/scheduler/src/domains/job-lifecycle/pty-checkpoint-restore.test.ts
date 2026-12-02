@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { materializePtyCheckpoint, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
+import { applyPtyRecoveryRestore, materializePtyCheckpoint, type CheckpointSource, type SourceManifestFile } from "./pty-checkpoint-restore.js";
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -80,4 +80,35 @@ test("#1181 路径重复或超出上限的断点拒绝还原", async () => {
   const many = source({ files: Array.from({ length: 513 }, (_, index) => Buffer.from(`file-${index}`)) });
   assert.equal(await materializePtyCheckpoint(many), null, "文件数超上限必须拒绝");
   assert.equal(await materializePtyCheckpoint(null), null, "读不到材料就是 null，不是空还原");
+});
+test("#1181 还原结果按清单写入沙箱：建目录、上传字节、收紧 mode", async () => {
+  const restored = await materializePtyCheckpoint(source({ files: [Buffer.from("a"), Buffer.from("bb")] }));
+  assert.ok(restored);
+  const calls: string[] = [];
+  const uploads: Array<{ bytes: string; destPath: string }> = [];
+  const host = {
+    run: async (command: string) => { calls.push(command); },
+    uploadFile: async (bytes: Buffer, destPath: string) => { uploads.push({ bytes: bytes.toString(), destPath }); },
+  };
+  const session = await applyPtyRecoveryRestore(restored, host);
+  assert.equal(session.sessionId, "22222222-2222-4222-8222-222222222222");
+  assert.deepEqual(uploads.map(upload => upload.destPath), ["/workspace/notes-0.txt", "/workspace/notes-1.txt"]);
+  assert.deepEqual(uploads.map(upload => upload.bytes), ["a", "bb"]);
+  // 先建父目录再上传、最后按 0o600 收紧；不接受默认权限。
+  assert.deepEqual(calls, [
+    "mkdir -p -- '/workspace'",
+    "chmod 600 -- '/workspace/notes-0.txt'",
+    "mkdir -p -- '/workspace'",
+    "chmod 600 -- '/workspace/notes-1.txt'",
+  ]);
+});
+
+test("#1181 还原时拒绝越权路径，不做静默跳过", async () => {
+  const restored = await materializePtyCheckpoint(source());
+  assert.ok(restored);
+  const host = { run: async () => {}, uploadFile: async () => {} };
+  const escaped = { ...restored, files: [{ path: "../etc/passwd", mode: 0o600 as const, bytes: Buffer.from("x") }] };
+  await assert.rejects(applyPtyRecoveryRestore(escaped, host), /PTY_CHECKPOINT_PATH_INVALID/u);
+  const absolute = { ...restored, files: [{ path: "/etc/passwd", mode: 0o600 as const, bytes: Buffer.from("x") }] };
+  await assert.rejects(applyPtyRecoveryRestore(absolute, host), /PTY_CHECKPOINT_PATH_INVALID/u);
 });

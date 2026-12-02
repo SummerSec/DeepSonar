@@ -149,3 +149,39 @@ export async function resolvePtyRecoveryRestore(
     sessionId: attempt.session_id,
   });
 }
+
+/** 沙箱兜底命令：还原要 cos 目录/shell 引号安全，统一走 posix.quote。 */
+function quote(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+function workspacePath(relativePath: string): string {
+  // 封存路径必须是 /workspace 内的相对路径：绝对路径或含 .. 一律拒绝，
+  // 不做「剥掉前导斜杠」的静默纠正（那会把 /etc/passwd 变成 /workspace/etc/passwd）。
+  if (!relativePath || relativePath.startsWith("/")) throw new Error("PTY_CHECKPOINT_PATH_INVALID");
+  const segments = relativePath.split("/");
+  if (segments.includes("..") || segments.includes("")) throw new Error("PTY_CHECKPOINT_PATH_INVALID");
+  return `/workspace/${relativePath}`;
+}
+
+/**
+ * #1181 执行侧接线：把还原结果真正写进新沙箱。
+ *
+ * - 先建目录再上传，最后按清单 mode 收紧权限（0o600 / 0o700）；
+ * - 任一文件写失败即抛出：调用方必须 fail closed（不带着半套现场启动 CLI）；
+ * - 返回可交给 `spec.humanSession` 的会话（与封存身份一致，已由纯判定核过）。
+ */
+export async function applyPtyRecoveryRestore(
+  restored: RestoredPtyCheckpoint,
+  host: { run: (command: string) => Promise<unknown>; uploadFile: (bytes: Buffer, destPath: string) => Promise<void> },
+): Promise<RestoredCheckpointSession> {
+  for (const file of restored.files) {
+    const target = workspacePath(file.path);
+    const parent = target.slice(0, target.lastIndexOf("/"));
+    if (!parent) throw new Error("PTY_CHECKPOINT_PATH_INVALID");
+    await host.run(`mkdir -p -- ${quote(parent)}`);
+    await host.uploadFile(file.bytes, target);
+    await host.run(`chmod ${file.mode.toString(8)} -- ${quote(target)}`);
+  }
+  return restored.session;
+}
