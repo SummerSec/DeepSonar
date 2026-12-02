@@ -20,11 +20,15 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
   process.env.DATABASE_URL = isolated.toString();
   process.env.AGENT_MODE = "fake";
   process.env.DEEPSONAR_MASTER_KEY = "00".repeat(32);
+  // Job 详情路由走真实 scope 与项目边界判定（#1346 r1）。
+  process.env.DEEPSONAR_AUTH_REQUIRED = "true";
   let close = async () => {};
   try {
-    const [{ default: Fastify }, db, gateway, credentials, attempts, binding, knobs] = await Promise.all([
-      import("fastify"), import("./db.js"), import("./gateway.js"), import("./credentials.js"),
+    const [{ default: Fastify }, { default: websocket }, db, gateway, credentials, attempts, binding, knobs,
+      { registerRoutes }, { generateToken }] = await Promise.all([
+      import("fastify"), import("@fastify/websocket"), import("./db.js"), import("./gateway.js"), import("./credentials.js"),
       import("./domains/job-attempt/application.js"), import("./gateway-provider-binding.js"), import("./runtime-knobs.js"),
+      import("./routes.js"), import("./auth.js"),
     ]);
     const { sql } = db;
     const app = Fastify();
@@ -56,7 +60,7 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     const stop = async (server: http.Server) => {
       if (server.listening) { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); }
     };
-    close = async () => { await stop(upstream); await app.close(); await sql.end({ timeout: 5 }); };
+    close = async () => { await stop(upstream); await app.close(); await detailApp.close(); await sql.end({ timeout: 5 }); };
     await db.migrate();
     await listen(upstream);
     const port = (upstream.address() as AddressInfo).port;
@@ -79,6 +83,11 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
       const a = await sql.begin(tx => attempts.createAttempt(tx as unknown as typeof sql, id));
       return { id, attemptId: String(a.id) };
     };
+    // 独立实例：Job 详情路由带全局 authHook，不能与 /gateway 的 job token 注入混在一个实例。
+    const detailApp = Fastify();
+    await detailApp.register(websocket);
+    registerRoutes(detailApp);
+    await detailApp.ready();
     gateway.registerGateway(app);
     await app.listen({ host: "127.0.0.1", port: 0 });
     const send = async (jobId: string, callerId: string) => {
@@ -158,6 +167,76 @@ test("#1346 上游错误正文不进日志/审计，审计带稳定码、归属�
     } finally { console.error = originalError; }
     assert.equal(logs.join("\n").includes(marker), false, "上游正文不得进入网关日志");
     assert.ok(logs.some(line => line.includes("gateway_upstream_rejected")), "日志确实打印了稳定码");
+
+    // ④ Job 详情回读：走真实 GET /jobs/:id（含 scope 与项目边界），审计历史与终态成因分开。
+    mode = "plain";
+    const replayJob = await createJob();
+    const replaySend = await send(replayJob.id, randomUUID());
+    assert.equal(replaySend.statusCode, 400, "先确认这次调用真的拿到 400");
+    await auditFor(replayJob.id); // 有界等待：审计是尽力写入，不能拿到响应就立刻查
+    const readerToken = generateToken();
+    await sql`INSERT INTO api_tokens(id,name,project_id,token_prefix,token_hash,scopes)
+      VALUES(${randomUUID()},'upstream audit reader',${projectId},${readerToken.prefix},${readerToken.hash},ARRAY['tasks:read'])`;
+    const foreignProjectId = randomUUID();
+    await sql`INSERT INTO projects(id,name) VALUES(${foreignProjectId},'upstream audit foreign')`;
+    const foreignToken = generateToken();
+    await sql`INSERT INTO api_tokens(id,name,project_id,token_prefix,token_hash,scopes)
+      VALUES(${randomUUID()},'upstream audit foreign',${foreignProjectId},${foreignToken.prefix},${foreignToken.hash},ARRAY['tasks:read'])`;
+
+    const readAudits = (jobId: string, token: string) => detailApp.inject({
+      method: "GET", url: `/jobs/${jobId}/gateway-upstream-errors`,
+      headers: { authorization: `Bearer ${token}` } });
+
+    const detail = await readAudits(replayJob.id, readerToken.plaintext);
+    assert.equal(detail.statusCode, 200, detail.body);
+    const history = (detail.json() as { items: Array<Record<string, unknown>> }).items;
+    assert.equal(history.length, 1, "同项目必须读到这次上游失败的审计，且只读到它");
+    const first = history[0]!;
+    assert.equal(first.code, "gateway_upstream_rejected", "4xx 归为 rejected");
+    assert.equal(first.status, 400, "保留真实 HTTP 状态");
+    assert.equal(first.attempt_id, replayJob.attemptId, "必须指到本次 Attempt");
+    assert.equal(JSON.stringify(history).includes(marker), false, "回读不得带上游正文");
+
+    // 轮询的详情响应里不再带这次无界回读（#1346 r3）。
+    const plainDetail = await detailApp.inject({ method: "GET", url: `/jobs/${replayJob.id}`,
+      headers: { authorization: `Bearer ${readerToken.plaintext}` } });
+    assert.equal(plainDetail.statusCode, 200, plainDetail.body);
+    assert.equal(Object.hasOwn(plainDetail.json() as Record<string, unknown>, "gateway_upstream_errors"), false,
+      "Job 详情响应不得再挂无界回读");
+
+    // 同项目、本 Job 创建之后的无关审计行：候选变多，结果必须仍只有 1 条。
+    for (let i = 0; i < 30; i += 1) {
+      await sql`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+        VALUES('scheduler','system','gateway.upstream_error',${projectId},'job',${randomUUID()},'ok',
+          ${sql.json({ status: 502, code: "gateway_upstream_unavailable", body_state: "not_counted" })})`;
+    }
+    const afterNoise = await readAudits(replayJob.id, readerToken.plaintext);
+    assert.equal((afterNoise.json() as { items: unknown[] }).items.length, 1,
+      "同项目后期的无关审计行不得进入结果");
+
+    // 旧 Job 零命中：created_at 回拨 60 天，其自身没有任何上游错误 → 必须返回空列表。
+    const oldJob = await createJob();
+    await sql`UPDATE jobs SET created_at = now() - interval '60 days' WHERE id = ${oldJob.id}`;
+    const oldRead = await readAudits(oldJob.id, readerToken.plaintext);
+    assert.equal(oldRead.statusCode, 200, oldRead.body);
+    assert.deepEqual((oldRead.json() as { items: unknown[] }).items, [], "旧 Job 零命中必须返回空列表");
+
+    // 项目不一致的审计行必须排除。
+    await sql`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+      VALUES('scheduler','system','gateway.upstream_error',${foreignProjectId},'job',${replayJob.id},'ok',
+        ${sql.json({ status: 400, code: "gateway_upstream_rejected", body_state: "observed" })})`;
+    const scoped = await readAudits(replayJob.id, readerToken.plaintext);
+    assert.equal((scoped.json() as { items: unknown[] }).items.length, 1, "项目不一致的审计行必须被排除");
+
+    const foreign = await readAudits(replayJob.id, foreignToken.plaintext);
+    assert.ok([403, 404].includes(foreign.statusCode), `跨项目必须拒绝：${foreign.statusCode}`);
+
+    // 同项目但 token 缺 tasks:read：验的是 scope 这道门，与跨项目 404 不是同一道。
+    const weakToken = generateToken();
+    await sql`INSERT INTO api_tokens(id,name,project_id,token_prefix,token_hash,scopes)
+      VALUES(${randomUUID()},'upstream audit weak',${projectId},${weakToken.prefix},${weakToken.hash},ARRAY['projects:read'])`;
+    const weak = await readAudits(replayJob.id, weakToken.plaintext);
+    assert.equal(weak.statusCode, 403, `同项目缺 tasks:read 必须 403：${weak.statusCode} ${weak.body}`);
 
     // ③ 审计写失败不得改变原 HTTP 结果（响应路径不依赖审计成功）。
     await sql`CREATE OR REPLACE FUNCTION fixture_fail_upstream_audit() RETURNS trigger AS $$

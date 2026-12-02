@@ -1598,6 +1598,49 @@ const OPS: Op[] = [
   },
   {
     method: "get",
+    path: "/jobs/{id}/gateway-upstream-errors",
+    summary: "Job 的上游失败审计回读（只读，显式拉取）",
+    description:
+      "按 project_id + resource_id 且 at >= Job created_at 回读 gateway.upstream_error 审计，最多 10 条；"
+      + "只含平台稳定码、HTTP 状态、body_state、attempt_id、caller_request_id（由调用方提供，仅用于关联、不是可信归因）与观测时间，"
+      + "不含上游正文。项目不一致或 Job 创建前的审计行一律排除。这些条件可利用 project/at 索引缩小候选范围，"
+      + "但扫描成本尚未实测；该回读由显式请求触发，不挂在 Job 详情的轮询上。",
+    scope: "tasks:read",
+    tags: ["Jobs"],
+    responses: {
+      "200": {
+        description: "上游失败的平台稳定码审计回读（最多 10 条，项目边界与时间下界见说明）",
+        content: {
+          "application/json": {
+            schema: {
+              type: "object",
+              required: ["items"],
+              properties: {
+                items: {
+                  type: "array",
+                  maxItems: 10,
+                  items: {
+                    type: "object",
+                    required: ["status", "code", "body_state", "at"],
+                    properties: {
+                      status: { type: "integer", minimum: 100, maximum: 599 },
+                      code: { type: "string", enum: ["gateway_upstream_rejected", "gateway_upstream_unavailable"] },
+                      body_state: { type: "string", enum: ["observed", "not_counted", "incomplete"] },
+                      caller_request_id: { type: "string", format: "uuid", nullable: true },
+                      attempt_id: { type: "string", format: "uuid", nullable: true },
+                      at: { type: "string", format: "date-time" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    method: "get",
     path: "/jobs/{id}/events",
     summary: "Job 语义事件分页",
     description:

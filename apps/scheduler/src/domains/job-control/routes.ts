@@ -35,6 +35,7 @@ import { readEvidenceManifestOrInflight, readNormalizedStreamPage, readSessionAr
 import { revokeJobTokens } from "../../gateway.js";
 import { releaseDeviceLeasesForJobQuietly } from "../device/index.js";
 import { readDeviceBindingDiagnostics } from "../device/binding-diagnostics.js";
+import { readGatewayUpstreamErrors } from "../../gateway-upstream-job-errors.js";
 import { CursorError, cursorErrorHttpStatus, cursorForRow, decodeCursor, page, pageLimit } from "../../pagination.js";
 import { runner } from "../../runtime.js";
 import { PROJECT_MISMATCH, resolveActorProjectId } from "../../project-scope.js";
@@ -524,6 +525,21 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       resourceId: linkId,
     });
     return { ok: true };
+  });
+
+  // 上游失败的平台稳定码：显式只读拉取，不挂在 4 秒轮询的详情响应上（#1346 r3）。
+  app.get("/jobs/:id/gateway-upstream-errors", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const [job] = await sql`SELECT id, project_id, created_at FROM jobs WHERE id = ${id}`;
+    if (!job) return reply.code(404).send({ error: "not found" });
+    const actorProject = req.actor?.projectId ?? null;
+    // 项目边界：拿到别人项目的 Job id 也不暴露其存在。
+    if (actorProject !== null && actorProject !== String(job.project_id)) {
+      return reply.code(404).send({ error: "not found" });
+    }
+    return {
+      items: await readGatewayUpstreamErrors(sql, id, String(job.project_id), job.created_at as Date | string),
+    };
   });
 
   app.get("/jobs/:id", async (req, reply) => {

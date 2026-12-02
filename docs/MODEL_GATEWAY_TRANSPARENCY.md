@@ -143,6 +143,8 @@ usage scanner 只观察副本，压缩响应仍按原压缩字节转发；无法
 
 上游 4xx/5xx 另记系统审计 action=`gateway.upstream_error`：只落**平台稳定码**（4xx→`gateway_upstream_rejected`，5xx→`gateway_upstream_unavailable`）、HTTP 状态、`body_bytes` 与 `body_state`（`observed`/`not_counted`/`incomplete`），归属沿用审计行的 project/Job 与 `after.attempt_id`。`caller_request_id` 取自调用方 `x-deepsonar-request-id`，只保留合法 UUID 形状、其余为 `null`，且**不是可信归因**。上游错误正文、`type`/`code`/`param`、`message`、请求头一律不读、不落日志、不落审计——即使字段长得像标识符也可能含敏感值。写入走既有尽力而为路径，审计失败不改变上游响应。
 
+**Job 维度回读（#1346）**：`GET /jobs/{id}/gateway-upstream-errors` 的 `items` 按 `project_id + resource_id` 且 `at >= Job 的 created_at` 投影上述审计行（最多 10 条；项目不一致的审计行与 Job 创建前的记录一律排除）；这些条件可利用 project/at 索引缩小候选范围，但实际扫描成本尚未实测，因此该回读由**显式只读端点**触发，不挂在 4 秒轮询的 Job 详情上，只返回平台稳定码、HTTP 状态、`body_state`、`attempt_id`、`caller_request_id`（由调用方提供、仅用于关联，不是可信归因）与观测时间；上游正文、`type`、`code`、`param` 与他们头都不出站，未知成因保持不出现而不是猜一个值。回读不改变任何重试或分类行为。
+
 无可信用量的已完成观察调用现有系统审计，action=`gateway.usage_unconfirmed`，宿主关联 project/Job/Attempt/token/effect/request_no/workload。`after_json` 序列化上限 2048 UTF-8 字节。scan 只有固定 protocol/reason、SSE 布尔、已观察字节、已扫描帧数、固定事件分类计数、usage-less delta 计数、有效最终 usage 是否出现、固定 usage 字段类型及形态 SHA-256。未知键、type 和 event 字符串统一丢弃或归入 `other`。哈希仅输入固定分类和字段形态，不输入原始帧、键名或字段值。计数饱和，解析失败后的统计是前缀并标 `stopped_early`。不保存 prompt/completion/tool 参数、URL、header、凭据、原文摘要或原文哈希。
 
 复用现有审计权限与 append-only 表。审计使用 `recordSystemAudit` 的尽力写入和既有失败处理，与 usage ledger 独立，不能把审计丢失当作成本已知。每次未确认交换最多一条，不逐帧记录、不新增高基数指标。模型用量待确认看板见下节。
