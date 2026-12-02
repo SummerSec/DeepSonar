@@ -295,7 +295,7 @@ export function isSemanticAgentRunError(result: {
   return result.errorKind === "semantic" || result.error?.startsWith("语义事件处理失败:") === true;
 }
 
-/** #913/#947: only a structured completion refusal may settle an already accepted done. */
+/** #913/#947/#1393: only a structured completion refusal may settle an already accepted done. */
 const ACCEPTED_COMPLETION_REFUSAL =
   /^(?:Pi message ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
 
@@ -309,7 +309,7 @@ export function acceptedCompletionSupersedesRunnerFailure(
   if (!hasAcceptedTerminal) return false;
   if (!isFinalAgentRunnerError(result)) return false;
   if (typeof result.error !== "string") return false;
-  if (result.runnerErrorSource === "structured_terminal") return ACCEPTED_COMPLETION_REFUSAL.test(result.error);
+  if (result.runnerErrorSource === "structured_terminal") return ACCEPTED_COMPLETION_REFUSAL.test(result.error) || /^(?:DSH turn ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/iu.test(result.error);
   // #1045: a CLI that exits nonzero after the SDK's exact completion refusal cannot
   // undo a completion the host already durably accepted. Only an error carrying our
   // own exit framing qualifies; bare diagnostic text with process provenance stays a

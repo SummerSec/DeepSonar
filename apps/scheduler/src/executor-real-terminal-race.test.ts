@@ -543,6 +543,11 @@ for (const [format, result] of [
   ["Pi exit 1 locally framed refusal", { text: "", files: {}, errorKind: "runner" as const,
     error: "agent CLI 退出码 1: Pi message ended: error: COMPLETION_ALREADY_ACCEPTED",
     runnerErrorSource: "process", terminalOutcome: "failure" }],
+  // #1393：DSH 自己包装的同一个拒绝码，在结构化终态来源下必须真的结算已接受完成，
+  // 而不是只把文本识别出来却仍然判失败（也不得借此掩盖其它失败，反例见 rejectedResults）。
+  ["DSH turn ended structured refusal", { text: "", files: {}, errorKind: "runner" as const,
+    error: "DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED",
+    runnerErrorSource: "structured_terminal", terminalOutcome: "failure" }],
 ] as const) {
   test(`executeReal: ${format} refusal settles the original accepted Hub/done exactly once`, async () => {
     let ids: string[] = [];
@@ -587,6 +592,13 @@ const rejectedResults: Array<[string, RealAgentResult]> = [
   ["Pi colon refusal with bare process failure", { ...piRefusal, runnerErrorSource: "process" }],
   ["Pi colon refusal without provenance", { ...piRefusal, runnerErrorSource: undefined }],
   ["Pi colon refusal with semantic failure", { ...piRefusal, errorKind: "semantic" }],
+  // #1393：DSH 包装不属于结构化终态来源时不得改判为接受；非完成码的 DSH 失败照常失败。
+  ["DSH refusal with process provenance", { text: "", files: {}, errorKind: "runner",
+    error: "agent CLI 退出码 1: DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED",
+    runnerErrorSource: "process", terminalOutcome: "failure" }],
+  ["DSH unrelated structured failure", { text: "", files: {}, errorKind: "runner",
+    error: "DSH turn ended: error: RATE_LIMITED", runnerErrorSource: "structured_terminal",
+    terminalOutcome: "failure" }],
   ["unrelated process failure after accepted completion", { text: "", files: {}, errorKind: "runner",
     error: "agent CLI 退出码 1: PI_MAIN_BUDGET_EXHAUSTED", runnerErrorSource: "process", terminalOutcome: "failure" }],
   ["refusal text with trailing diagnostic", { text: "", files: {}, errorKind: "runner",
