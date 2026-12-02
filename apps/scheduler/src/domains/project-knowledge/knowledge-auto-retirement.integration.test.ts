@@ -824,11 +824,16 @@ test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过�
       // B. 400 天前成功用过，但昨天有一次「需要修订」反馈：算最近用过，不得按闲置下架。
       const b = await seedItem("revise-counts-as-use", "近期修订仍在使用", 400);
       await seedSuccessUsage(b.itemId, b.versionId, 400);
+      // 直接落反馈行：本用例只需要 recorded_at 落在昨天、next_action=revise，
+      // 不走会读取版本正文的记反馈入口（该入口需要真实 blob 内容）。
       const reviseJob = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
-      await submitMemoryFeedback(knowledgeApp, reviseJob, seed.projectId, seed.canvasId,
-        // 同一 hash 下 version 1，非 adopted 的「需要修订」反馈
-        b.itemId, 1, hash,
-        { outcome: "failure", next_action: "revise", reason: "步骤需要补充环境差异" });
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+        owner_project_id,version_id,feedback_json,created_at)
+        VALUES(${seed.projectId},${reviseJob.jobId},${reviseJob.attemptId},${`sel-rev-${b.itemId}`},${hash},
+          ${seed.projectId},${b.versionId},
+          ${db.json({ outcome: "failure", next_action: "revise", reason: "步骤需要补充环境差异",
+            recorded_at: new Date(Date.now() - DAY_MS).toISOString() } as never)},
+          now() - interval '1 day')`;
 
       // C. 对照：同样 400 天没用、没有近期反馈 -> 必须按闲置下架。
       const c = await seedItem("idle-control", "长期未用对照", 400);

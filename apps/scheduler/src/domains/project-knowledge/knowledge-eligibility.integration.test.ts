@@ -193,7 +193,10 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     const legacyRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     const legacyRow = legacyRes.json().items.find((entry: { id: string }) => entry.id === itemId);
     assert.equal(legacyRow.eligibility.last_success_feedback_at, null, "缺 recorded_at 时不得回显任何成功时间");
-    assert.equal(legacyRow.eligibility.idle_status, "unproven", "没有可信反馈时间时必须保持未证实");
+    // #1321 评审 r6：同一版本上仍有带 recorded_at 的负评反馈，属「近期确实用过」，
+    // 因此结论是 not_elapsed 而不是 unproven；成功时间本身仍不可核实（上一行已断言为 null）。
+    assert.equal(legacyRow.eligibility.idle_status, "not_elapsed",
+      "有近期反馈（含负评）即为近期使用，不因成功时间不可核实退回未证实");
 
     await app.close();
   });
