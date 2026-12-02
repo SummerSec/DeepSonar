@@ -139,7 +139,7 @@ export interface AdapterRuntimeState {
   /** Model-message rejection awaiting native retry or settlement; never a hard runtime failure. */
   piPendingMessageError?: Record<string, unknown>;
   /** Turn output before the current assistant message; dedupe ledgers are message-local. */
-  piMessageOutput?: { baseline?: string; complete: boolean };
+  piMessageOutput?: { baseline?: string; complete: boolean; streamedToolCall?: boolean; stopWithoutOutput?: "thinking_only" | "empty" };
   errorDetail?: string;
   runnerErrorSource?: "structured_terminal" | "process";
 }
@@ -486,9 +486,9 @@ function piTextFromMessageEvent(line: Record<string, unknown>, state: AdapterRun
       const id = String(record.id ?? "");
       const name = String(record.name ?? "");
       const args = record.arguments ?? {};
-      return id && name
-        ? [{ type: "assistant", message: { content: [{ type: "tool_use", id, name, input: args }] } }]
-        : [{ type: "unknown_runtime" }];
+      if (!id || !name) return [{ type: "unknown_runtime" }];
+      beginPiMessageOutput(state).streamedToolCall = true;
+      return [{ type: "assistant", message: { content: [{ type: "tool_use", id, name, input: args }] } }];
     }
   }
   return [];
@@ -658,10 +658,18 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
       return [{ type: "runtime.diagnostic", code: "PI_RESPONSE_TRUNCATED", stop_reason: "length" },
         ...(unseen ? [{ type: "assistant", message: { content: [{ type: "text", text: unseen }] } }] : [])];
     }
-    if (!unseen && isEmptyPiModelResponse(message, state)) {
+    if (!messageOutput.streamedToolCall && !unseen && isEmptyPiModelResponse(message, state)) {
       return fail("PI_EMPTY_MODEL_RESPONSE");
     }
     messageOutput.complete = true;
+    if (stopReason === "stop" && !state.streamedText?.trim() && !messageOutput.streamedToolCall && Array.isArray(message?.content)) {
+      const content = message.content;
+      if (content.every(block => block?.type === "thinking" || (block?.type === "text" && typeof block.text === "string" && !block.text.trim()))) {
+        messageOutput.stopWithoutOutput = content.some(block => block?.type === "thinking") || state.streamedReasoning ? "thinking_only" : "empty";
+        // A reasoning-only response cannot supersede a pending upstream error.
+        return [];
+      }
+    }
     state.piPendingMessageError = undefined;
     return unseen ? [{ type: "assistant", message: { content: [{ type: "text", text: unseen }] } }] : [];
   }

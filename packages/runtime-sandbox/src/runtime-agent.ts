@@ -1477,7 +1477,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   let terminalOutcome: RealAgentResult["terminalOutcome"];
   let runnerErrorSource: RealAgentResult["runnerErrorSource"];
   let semanticErrorDetails: RuntimeErrorDetails | undefined;
-  let nudgesLeft = 3;
+  const maxCompletionNudges = 3;
+  let nudgesLeft = maxCompletionNudges;
   const piRecovery = spec.provider === "pi" ? new PiLengthRecovery(spec.modelBudget,
     value => redactToolTelemetry(redactRuntimeSecrets(value, secretValues), undefined, 0, secretValues)) : undefined;
   let piRecoveryStopped = false;
@@ -1654,7 +1655,14 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               await performPiRecovery(recoveryAction);
               continue;
             }
-            for (const parsed of decodedEvents) {
+            for (const event of decodedEvents) {
+              let parsed = event;
+              const emptyStop = event.type === "agent_settled" && adapterState.piMessageOutput?.stopWithoutOutput;
+              if (emptyStop && spec.completionGate?.() !== true) {
+                const code = "PI_MODEL_RESPONSE_WITHOUT_OUTPUT";
+                recoveryEvent(code, { stop_reason: "stop", content_shape: emptyStop, completion_nudges_used: maxCompletionNudges - nudgesLeft });
+                parsed = { type: "result", subtype: "error", is_error: true, result: `${code}: stop_reason=stop content=${emptyStop}` };
+              }
               if (parsed.type === "agent_settled" && piRecovery?.truncated && !adapterState.failed && spec.completionGate?.() !== true) {
                 recoveryEvent("PI_RESPONSE_TRUNCATED");
                 await performPiRecovery(piRecovery.begin());
