@@ -513,3 +513,21 @@ test("#1339 存活时长截止到首次终止，不把观察/清理等待算进�
   // 时钟回拨：夹到 0，不出现负数。
   assert.equal(connectionLifetimeMs(2_000, 1_500, 3_000), 0);
 });
+
+test("#1339 墙钟跳变不影响存活时长：open 与首次终止用同一单调时钟", async () => {
+  const { handle, emit } = await ptyFixture();
+  const realNow = Date.now;
+  try {
+    // 墙钟向前跳 1 小时：如果两端读 Date.now，时长会被放大约 3_600_000ms。
+    Date.now = () => realNow() + 3_600_000;
+    // 跨过终止后的观察窗口，确认「观察/清理等待」仍不计入连接时长。
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    emit("close", { code: 1006, reason: "peer lost" });
+    await assert.rejects(async () => { for await (const _ of handle) { /* drain */ } });
+    const lifetime = handle.getTerminationDiagnostic!().connection_lifetime_ms;
+    assert.equal(Number.isSafeInteger(lifetime), true,
+      `持久化只接受安全整数，不能用小数：${lifetime}`);
+    assert.ok(typeof lifetime === "number" && lifetime >= 100 && lifetime < 2_000,
+      `时长必须是到首次终止的真实毫秒，不能被墙钟跳变放大：${lifetime}`);
+  } finally { Date.now = realNow; }
+});

@@ -97,10 +97,12 @@ export const PTY_TERMINATION_OBSERVATION_MS = 50;
 export function connectionLifetimeMs(
   connectedAt: number | null,
   disconnectedAt: number | null,
-  now: number = Date.now(),
+  now: number = performance.now(),
 ): number | null {
   if (connectedAt === null) return null;
-  return Math.max(0, (disconnectedAt ?? now) - connectedAt);
+  // 两端都用单调时钟（performance.now），墙钟跳变不会放大或压零诊断时长；
+  // 持久化只接受安全整数，所以这里取整，避免小数位被丢成 null。
+  return Math.max(0, Math.round((disconnectedAt ?? now) - connectedAt));
 }
 
 export const PTY_CONNECT_TIMEOUT_MS = 15_000;
@@ -225,7 +227,7 @@ export async function openOpenSandboxPty(
   const terminate = (source: RuntimeProcessDiagnostic["termination"]) => {
     if (done || termination) return;
     termination = source;
-    disconnectedAt ??= Date.now();
+    disconnectedAt ??= performance.now();
     if (connectTimer) clearTimeout(connectTimer);
     settleTimer = setTimeout(finish, PTY_TERMINATION_OBSERVATION_MS);
   };
@@ -271,7 +273,7 @@ export async function openOpenSandboxPty(
   listen("open", () => {
     if (done || termination || opened) return;
     opened = true;
-    connectedAt = Date.now();
+    connectedAt = performance.now();
     phase = "stream";
     if (connectTimer) clearTimeout(connectTimer);
     resolveOpen();
