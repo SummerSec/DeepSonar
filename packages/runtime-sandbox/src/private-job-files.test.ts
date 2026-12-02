@@ -628,7 +628,17 @@ test("#1394 探活退出码非零不算就绪，重试到零才写凭据", async
     },
     runAsync: async () => {
       writes += 1;
-      return (async function* () { yield { type: "stdout", chunk: "ok\n" }; yield { type: "exit", exitCode: 0 }; })();
+      // 完整 RuntimeProcess 形状：协议要写 stdin 才能走完 create。
+      return {
+        stdinClosed: false,
+        write: async () => {},
+        closeStdin: async () => {},
+        kill: async () => {},
+        async *[Symbol.asyncIterator]() {
+          yield { type: "stdout", chunk: "ok\n" };
+          yield { type: "exit", exitCode: 0 };
+        },
+      };
     },
   };
   await materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" });
