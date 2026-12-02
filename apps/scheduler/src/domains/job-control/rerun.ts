@@ -4,8 +4,6 @@ import { revokePtyContinuationConsent } from "../job-lifecycle/pty-continuation-
 
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
 import { freezeSnapshotEnvironment, readFrozenEnvironment, type FrozenEnvironment } from "../../snapshot-environment.js";
-import { controlInputDigest } from "../event-ingestion/control-receipt.js";
-import { issuePtySuccessorAuthorization, PTY_CHECKPOINT_ACTION } from "../job-lifecycle/pty-recovery-successor.js";
 import { humanContinuationAdmission } from "./human-continuation-admission.js";
 import { pauseHumanExecutionClock } from "./human-continuation-clock.js";
 import { randomUUID } from "node:crypto";
@@ -705,35 +703,10 @@ async function requeueJobInternal(
         FROM jobs j JOIN job_attempts a ON a.job_id=j.id AND a.id=${recoveryAttemptId}
         WHERE j.id=${jobId} AND j.execution_deadline_at>clock_timestamp()`;
       if (!boundary) throw new RecoveryTransitionError(jobId, status, provenance);
-      // #1181：续做必须绑定唯一一份封存凭据；缺失或歧义都不签发（fail closed）。
-      const [sealed] = await tx<Array<{ after_json: Record<string, unknown> | null }>>`
-        SELECT after_json FROM audit_logs
-        WHERE action = ${PTY_CHECKPOINT_ACTION} AND result = 'ok'
-          AND actor_type = 'system' AND actor_id = 'scheduler'
-          AND resource_type = 'job' AND resource_id = ${jobId} AND project_id = ${String(job.project_id)}
-        LIMIT 2`;
-      const sealedManifest = (sealed?.after_json?.manifest ?? null) as Record<string, unknown> | null;
-      if (!sealedManifest) throw new RecoveryTransitionError(jobId, status, provenance);
-      const successorAttemptNo = Number(boundary.attempt_no) + 1;
-      // SAFETY: 事务句柄与 sql 暴露同一套标签接口，仅用于把 tx 传给域模块。
-      const successorTx = tx as unknown as typeof sql;
-      const successor = await issuePtySuccessorAuthorization(successorTx, {
-        job_id: jobId,
-        project_id: String(job.project_id),
-        predecessor_attempt_id: recoveryAttemptId,
-        successor_attempt_no: successorAttemptNo,
-        checkpoint_id: String(sealedManifest.checkpoint_id),
-        checkpoint_sha256: String(sealed!.after_json!.manifest_sha256),
-        snapshot_sha256: controlInputDigest(job.agent_snapshot_json),
-        payload_sha256: controlInputDigest(job.payload_json),
-        deadline: new Date(boundary.execution_deadline_at).toISOString(),
-      });
       await tx`INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, result, after_json)
         VALUES ('system', 'scheduler', ${RECOVERY_RESUMED_ACTION}, ${String(job.project_id)}, 'job', ${jobId}, 'ok',
           ${tx.json({ schema: "deepsonar.pty-recovery/v1", job_id: jobId, attempt_id: recoveryAttemptId,
-            target_attempt_no: successorAttemptNo, deadline: new Date(boundary.execution_deadline_at).toISOString(),
-            checkpoint_id: successor.authorization.checkpoint_id, checkpoint_sha256: successor.authorization.checkpoint_sha256,
-            successor_digest: successor.digest })})`;
+            target_attempt_no: Number(boundary.attempt_no) + 1, deadline: new Date(boundary.execution_deadline_at).toISOString() })})`;
     }
     await tx`SELECT pg_notify('deepsonar_jobs', ${mode})`;
 
