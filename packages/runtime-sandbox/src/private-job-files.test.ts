@@ -482,3 +482,40 @@ test("#1311 截止时间只允许收紧，不接受放宽到 15 秒以上", () =
   assert.equal(privateFilesDeadlineMs({ DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS: "100" }), 100);
   assert.equal(privateFilesDeadlineMs({}), 15_000);
 });
+
+/** #1394：按调用次序返回不同输出的宿主替身，并记录实际调用次数。 */
+function sequencedHost(outputs: Array<Array<Record<string, unknown>>>): { host: RuntimeHost; runs: () => number } {
+  let runs = 0;
+  // SAFETY: 只用到 runAsync 一个方法，测试替身无需实现 RuntimeHost 的其余能力。
+  const host = { runAsync: async () => {
+    const chunks = outputs[Math.min(runs, outputs.length - 1)]!;
+    runs += 1;
+    return {
+      async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk; },
+      write: async () => {},
+      kill: async () => {},
+    };
+  } } as unknown as RuntimeHost;
+  return { host, runs: () => runs };
+}
+
+test("#1394 create 阶段握手超时（无 stdout）会做一次有界重试并成功", async () => {
+  // 第一次：execd 未监听，宿主直接以 exit 0 结束、没有 ok 输出 → protocol_unexpected。
+  // 第二次：协议正常。
+  const { host, runs } = sequencedHost([
+    [{ type: "exit", exitCode: 0 }],
+    [{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }],
+  ]);
+  const files = await materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" });
+  assert.match(files.directory, /^\.deepsonar-credentials-|\/workspace\/\.deepsonar-credentials-/u);
+  assert.equal(runs(), 2, "首次可安全重试的失败必须重试一次后成功");
+});
+
+test("#1394 连续三次可重试失败仍上报原始 reason，不无限重试", async () => {
+  const { host, runs } = sequencedHost([[{ type: "exit", exitCode: 0 }]]);
+  await assert.rejects(
+    materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" }),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=create/u,
+  );
+  assert.equal(runs(), 3, "有界重试最多 3 次");
+});

@@ -285,6 +285,39 @@ async function runPrivateFileProtocol(
   }
 }
 
+/**
+ * #1394：沙箱冷启动时 execd 尚未监听会让首次 create 以握手超时结束
+ * （宿主侧 websockets 16 还会在错误路径抛 AttributeError，客户端只看到流中断，
+ * 于是被归成 protocol_unexpected）。create 阶段尚未落盘任何凭据，重试是安全的，
+ * 因此对这两种可安全重试的失败做**有界**重试；其它失败（exit_nonzero、
+ * invalid_names、stdout_too_long）立即上抛，不掩盖真实问题。
+ */
+const CREATE_RETRY_ATTEMPTS = 3;
+
+function isRetryableCreateFailure(error: unknown): boolean {
+  if (!(error instanceof Error) || !rejectedByProtocol.has(error)) return false;
+  // 消息由本模块构造，只含代码定义的枚举值，不含外部文本。
+  // 只重试「协议输出不符」（#1394 的握手超时在本模块看来就是这一类）；
+  // 真正的 timeout 表示沙箱在预算内不可用，重试只会延长失败并重复清理，因此不重试。
+  return / reason=protocol_unexpected operation=create(?: detail=|$)/u.test(error.message);
+}
+
+async function createWithBoundedRetry(
+  host: RuntimeHost,
+  identity: string,
+  files: Record<string, string>,
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await runPrivateFileProtocol(host, "create", identity, files);
+      return;
+    } catch (error) {
+      if (attempt >= CREATE_RETRY_ATTEMPTS || !isRetryableCreateFailure(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 250));
+    }
+  }
+}
+
 export async function materializePrivateJobFiles(host: RuntimeHost, files: Record<string, string>): Promise<PrivateJobFiles> {
   const names = Object.keys(files);
   if (!names.length || names.some(name => !PRIVATE_FILE_NAMES.has(name))) {
@@ -293,7 +326,7 @@ export async function materializePrivateJobFiles(host: RuntimeHost, files: Recor
   }
   const identity = randomUUID();
   const directory = `/workspace/.deepsonar-credentials-${identity}`;
-  await runPrivateFileProtocol(host, "create", identity, files);
+  await createWithBoundedRetry(host, identity, files);
   const entries = Object.fromEntries(names.map(name => [name, ""]));
   return {
     directory,
