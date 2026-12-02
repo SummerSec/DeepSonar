@@ -329,8 +329,13 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const fakeDigest="sha256:"+createHash("sha256").update("fake:deepsonar-base").digest("hex");
       // 预算准入要求快照声明 runtime_knobs（各字段可缺省）；缺这个键会被判 BUDGET_INVALID，
       // 续做因此走不到入队。这里给空对象表示不设上限。
-      const snapshot={runtime_knobs:{},runtime_image:{image_key:"deepsonar-base",image_digest:fakeDigest,contract_version:RUNTIME_IMAGE_CONTRACT},shared_assets:[],platform_tools:["mark_job_done"],
-        network_policy:{allow_egress:false},agent_cli:"pi",agent_runtime:pi} as unknown as import("../role-runtime-snapshot/index.js").AgentRuntimeSnapshot;
+      // 身份键（agent_cli/upstream_model/dsh_task_mode/runtime_adapter_*）由生产解析器写入；
+      // 手写这些字段会让「冻结快照 vs 当前解析」判漂移（SNAPSHOT_STALE，续做到不了入队）。
+      // 这里直接采用解析结果，只覆盖 fake 镜像身份、空 runtime_knobs 与网络策略。
+      const { resolveAgentSnapshotForJob }=await import("../role-runtime-snapshot/application.js");
+      const resolved=await resolveAgentSnapshotForJob(tx as never,seed.projectId,"explore",{agentCli:"pi"});
+      const snapshot={...resolved,runtime_knobs:{},runtime_image:{image_key:"deepsonar-base",image_digest:fakeDigest,contract_version:RUNTIME_IMAGE_CONTRACT},shared_assets:[],platform_tools:["mark_job_done"],
+        network_policy:{allow_egress:false}} as unknown as import("../role-runtime-snapshot/index.js").AgentRuntimeSnapshot;
       const { created }=await db.begin(raw=>persistPreparedJob(raw as unknown as typeof db,
         {projectId:seed.projectId,canvasId:seed.canvasId,type:"explore",ptyContinuationConsentActorId:actorId},
         {snapshot,payload:{network_policy:{allow_egress:false}},priority:0}));
