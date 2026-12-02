@@ -344,12 +344,17 @@ test("#1321 最近一次反馈是「需要修订」也算用过：不得判为�
 });
 
 test("#1321 项目级阈值覆盖全局默认（评审 r6 第 1 点）", () => {
-  // mergeRetirementRules 返回扁平规则对象：全局规则与 project.config_json.knowledge_retirement 浅合并。
-  const merged = mergeRetirementRules({ negative_tasks: 5, idle_days: 365 }, { knowledge_retirement: { idle_days: 30 } });
-  assert.equal(merged.idle_days, 30, "项目配置必须覆盖全局");
-  assert.equal(merged.negative_tasks, 5, "未覆盖的键沿用全局");
-  const untouched = mergeRetirementRules({ idle_days: 365 }, {});
-  assert.deepEqual(untouched, { idle_days: 365 }, "没有项目配置时保持全局");
-  const nonObject = mergeRetirementRules({ idle_days: 365 }, { knowledge_retirement: [] });
-  assert.equal(nonObject.idle_days, 365, "非法项目配置不得清掉全局阈值");
+  // 全局 rules 用扁平前缀键；项目侧写短名，mergeRetirementRules 负责映射成前缀键。
+  const merged = mergeRetirementRules(
+    { knowledge_retirement_idle_days: 365, knowledge_retirement_negative_tasks: 5 },
+    { knowledge_retirement: { idle_days: 30 } },
+  );
+  assert.equal(merged.knowledge_retirement_idle_days, 30, "项目配置必须覆盖全局闲置阈值");
+  assert.equal(merged.knowledge_retirement_negative_tasks, 5, "未覆盖的键沿用全局");
+  const untouched = mergeRetirementRules({ knowledge_retirement_idle_days: 365 }, {});
+  assert.deepEqual(untouched, { knowledge_retirement_idle_days: 365 }, "没有项目配置时保持全局");
+  const nonObject = mergeRetirementRules({ knowledge_retirement_idle_days: 365 }, { knowledge_retirement: [] });
+  assert.equal(nonObject.knowledge_retirement_idle_days, 365, "非法项目配置不得清掉全局阈值");
+  const prefixed = mergeRetirementRules({}, { knowledge_retirement: { knowledge_retirement_idle_days: 7 } });
+  assert.equal(prefixed.knowledge_retirement_idle_days, 7, "已带前缀的键原样保留");
 });

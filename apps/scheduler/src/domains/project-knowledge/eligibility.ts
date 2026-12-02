@@ -89,7 +89,22 @@ export function mergeRetirementRules(
   const overrides = config.knowledge_retirement && typeof config.knowledge_retirement === "object"
     && !Array.isArray(config.knowledge_retirement)
     ? config.knowledge_retirement as Record<string, unknown> : {};
-  return { ...global, ...overrides };
+  // #1321 评审 r6：全局 rules 用扁平带前缀的键（knowledge_retirement_idle_days 等），
+  // 项目侧允许写短名（idle_days / negative_tasks / grace_days / enabled_at），这里统一映射成前缀键，
+  // 否则项目覆盖会被解析器忽略（曾导致 40 天没用的条目在 30 天阈值下不下架）。
+  const PREFIX = "knowledge_retirement_";
+  const SHORT_KEYS: Record<string, string> = {
+    idle_days: `${PREFIX}idle_days`,
+    negative_tasks: `${PREFIX}negative_tasks`,
+    grace_days: `${PREFIX}grace_days`,
+    enabled_at: `${PREFIX}enabled_at`,
+  };
+  const mapped: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(overrides)) {
+    const target = key.startsWith(PREFIX) ? key : SHORT_KEYS[key];
+    if (target) mapped[target] = value;
+  }
+  return { ...global, ...mapped };
 }
 
 export type IdleStatus = "elapsed" | "not_elapsed" | "unproven";
