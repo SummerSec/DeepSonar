@@ -53,8 +53,10 @@ async function createMemoryJobWithCatalog(
   await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,lease_expires_at,agent_snapshot_json,budget_owner_job_id)
     VALUES(${jobId},${projectId},${canvasId},'explore','running',now()+interval '1 hour',
       ${db.json({ platform_tools: tools, project_knowledge_catalog: catalog } as never)},${rootJobId ?? null})`;
+  // job_attempts_phase_check 只允许 preparing/provision*/agent.*/settling/terminal/interrupted/unknown：
+  // 'running' 会被真实 PostgreSQL 以 23514 拒绝（#1391 gate-db-core 的 PostgresError 就是这个）。
   await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase,sandbox_id)
-    VALUES(${attemptId},${jobId},1,'active','running',${`sandbox-${attemptId}`})`;
+    VALUES(${attemptId},${jobId},1,'active','agent.ready',${`sandbox-${attemptId}`})`;
   const factId = randomUUID();
   const factBody = { observation: `fact-${jobId}` };
   await db`INSERT INTO canvas_nodes(id,canvas_id,job_id,node_type,title,body_json,verification_status)
