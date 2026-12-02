@@ -75,10 +75,12 @@ async function attempt(phase: Fact["phase"], unpauseAfterMs?: number): Promise<F
   const started = Date.now();
   try {
     const materialized = await privateFiles.materializePrivateJobFiles(host, files);
+    // 凭据目录必须在 cleanup 之前点算，否则会把「写过又清理掉」误判成没写。
+    const written = await credentialDirs();
     await materialized.cleanup().catch(() => undefined);
     if (resume) await resume;
     docker(["unpause", container]);
-    return { phase, outcome: "ok", duration_ms: Date.now() - started, credential_dirs: await credentialDirs(), leaked_secret: false };
+    return { phase, outcome: "ok", duration_ms: Date.now() - started, credential_dirs: written, leaked_secret: false };
   } catch (error) {
     if (resume) await resume;
     docker(["unpause", container]);
