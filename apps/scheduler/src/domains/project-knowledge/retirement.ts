@@ -176,7 +176,7 @@ export async function readRestoredAtByCohort(
   const allVersionIds = [...new Set([...cohorts.values()].flatMap((c) => c.versionIds))];
   if (!allVersionIds.length) return out;
   const rows = await db<Array<{ version_id: string; restored_at: Date }>>`
-    SELECT after_json->>'active_version_id' AS version_id, max(created_at) AS restored_at
+    SELECT after_json->>'active_version_id' AS version_id, max(at) AS restored_at
     FROM audit_logs
     WHERE project_id = ${projectId}
       AND action = ${KNOWLEDGE_AUDIT_RESTORED}
@@ -495,12 +495,12 @@ export async function readItemRetiredAt(
   fallbackUpdatedAt: Date,
 ): Promise<Date> {
   const [auditRow] = await db<Array<{ created_at: Date }>>`
-    SELECT created_at FROM audit_logs
+    SELECT at AS created_at FROM audit_logs
     WHERE project_id = ${projectId}
       AND resource_type = 'project_knowledge_item'
       AND resource_id = ${itemId}
       AND action IN (${KNOWLEDGE_AUDIT_AUTO_RETIRED}, 'project_knowledge.archive', 'project_knowledge.archived')
-    ORDER BY created_at DESC
+    ORDER BY at DESC
     LIMIT 1`;
   return auditRow?.created_at ? new Date(auditRow.created_at) : fallbackUpdatedAt;
 }
