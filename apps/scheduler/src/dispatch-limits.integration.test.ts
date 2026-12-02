@@ -479,6 +479,38 @@ if (!testDatabaseUrl) {
           await sql`DELETE FROM jobs WHERE id = ANY(${[lockedId, unrelatedId]}::uuid[])`;
         }
       }
+      // #1314 评审（12-02 03:00）：项目锁被他人持有 ⇒ 本轮不得领取该项目任务；释放后必须能领取且只建一个 Attempt。
+      {
+        const ownId = await insertJob(projectIds[0]);
+        let release!: () => void;
+        let locked!: () => void;
+        const holding = new Promise<void>(resolve => { release = resolve; });
+        const ready = new Promise<void>(resolve => { locked = resolve; });
+        const locker = sql.begin(async tx => {
+          await tx`SELECT id FROM projects WHERE id=${projectIds[0]} FOR UPDATE`;
+          locked();
+          await holding;
+        });
+        try {
+          await ready;
+          const blocked = await claimPendingJobs();
+          assert.ok(!blocked.some(row => row.id === ownId), "项目锁被他人持有时不得领取该项目任务");
+          const [stillPending] = await sql`SELECT status FROM jobs WHERE id=${ownId}`;
+          assert.equal(stillPending.status, "pending", "被项目锁挡住的 Job 必须保持 pending");
+          const [whileLocked] = await sql`SELECT count(*)::int AS n FROM job_attempts WHERE job_id=${ownId}`;
+          assert.equal(whileLocked.n, 0, "未领取的 Job 不得创建 Attempt");
+          release();
+          await locker;
+          const claimed = await claimPendingJobs();
+          assert.ok(claimed.some(row => row.id === ownId), "释放项目锁后必须能领取该项目任务");
+          const [afterClaim] = await sql`SELECT count(*)::int AS n FROM job_attempts WHERE job_id=${ownId}`;
+          assert.equal(afterClaim.n, 1, "领取后只能存在一个 Attempt");
+        } finally {
+          release();
+          await locker;
+          await sql`DELETE FROM jobs WHERE id=${ownId}`;
+        }
+      }
       await sql`DELETE FROM jobs WHERE id = ANY(${jobIds}::uuid[])`;
       const { runMultiCanvasDispatchFixture } = await import("./dispatch-multi-canvas.fixture.test.js");
       await runMultiCanvasDispatchFixture(sql, claimPendingJobs, credentialId);
