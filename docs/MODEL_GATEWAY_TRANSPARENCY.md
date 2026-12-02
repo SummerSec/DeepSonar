@@ -139,6 +139,10 @@ usage scanner 只观察副本，压缩响应仍按原压缩字节转发；无法
 
 普通成功交换无可信 usage 记 `not_reported`，OM 记 `unknown`。这些行里的 0 不是已知零成本，有限余额或 OM 后续请求仍受原准入阻断。可信最终累计值只记一次，保留 input/output/cache。HTTP 状态、响应字节、分块、压缩和既有秘密回显守卫继续走原传输入口。诊断不授权重试、对账或历史回填，也不证明 #1082 现场实际收到何种帧。
 
+### 上游 4xx/5xx 的平台稳定码审计
+
+上游 4xx/5xx 另记系统审计 action=`gateway.upstream_error`：只落**平台稳定码**（4xx→`gateway_upstream_rejected`，5xx→`gateway_upstream_unavailable`）、HTTP 状态、`body_bytes` 与 `body_state`（`observed`/`not_counted`/`incomplete`），归属沿用审计行的 project/Job 与 `after.attempt_id`。`caller_request_id` 取自调用方 `x-deepsonar-request-id`，只保留合法 UUID 形状、其余为 `null`，且**不是可信归因**。上游错误正文、`type`/`code`/`param`、`message`、请求头一律不读、不落日志、不落审计——即使字段长得像标识符也可能含敏感值。写入走既有尽力而为路径，审计失败不改变上游响应。
+
 无可信用量的已完成观察调用现有系统审计，action=`gateway.usage_unconfirmed`，宿主关联 project/Job/Attempt/token/effect/request_no/workload。`after_json` 序列化上限 2048 UTF-8 字节。scan 只有固定 protocol/reason、SSE 布尔、已观察字节、已扫描帧数、固定事件分类计数、usage-less delta 计数、有效最终 usage 是否出现、固定 usage 字段类型及形态 SHA-256。未知键、type 和 event 字符串统一丢弃或归入 `other`。哈希仅输入固定分类和字段形态，不输入原始帧、键名或字段值。计数饱和，解析失败后的统计是前缀并标 `stopped_early`。不保存 prompt/completion/tool 参数、URL、header、凭据、原文摘要或原文哈希。
 
 复用现有审计权限与 append-only 表。审计使用 `recordSystemAudit` 的尽力写入和既有失败处理，与 usage ledger 独立，不能把审计丢失当作成本已知。每次未确认交换最多一条，不逐帧记录、不新增高基数指标。模型用量待确认看板见下节。

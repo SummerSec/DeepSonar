@@ -1004,6 +1004,7 @@ Web 在现有项目 Provider 面板补显式默认账号选择/更换/清除；�
 
 ### NFR-OBS-001 审计、指标和状态可查询
 
+上游 4xx/5xx 使用独立审计动作 `gateway.upstream_error`：仅平台稳定码、HTTP 状态、字节数与字节语义（`observed`/`not_counted`/`incomplete`），调用方请求 ID 只保留 UUID 形状且不作为可信归因，上游正文与字段值一律不落库。详见[网关透明专题](../MODEL_GATEWAY_TRANSPARENCY.md#上游-4xx5xx-的平台稳定码审计)。
 #1082 的 `gateway.usage_unconfirmed` 系统审计关联原 Job/Attempt/effect，只保存总计不超过 2048 字节的固定非秘密形态与其 SHA-256。未知键、event/type 值及业务原文不进入摘要或哈希。复用原审计权限，尽力写入与账本独立，字段及证据见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。
 
 - **规范要求**：所有安全相关配置、权限决定、Job/Attempt 状态、Control 事件、外部效果和设备/镜像动作必须有可查询审计或指标；audit_logs 必须 append-only，指标不得包含秘密或客户原文。

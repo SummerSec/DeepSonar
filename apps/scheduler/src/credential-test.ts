@@ -338,7 +338,7 @@ async function requestInferenceProbe(
 const UNAUTHORIZED_CLIENT_PATTERN = /unauthorized client/iu;
 const ERROR_BODY_PREFIX_MAX_BYTES = 4096;
 
-/** 只读取错误正文的有界前缀用于分类与摘要（摘要须经 summarizeUpstreamError 脱敏）；读取失败按空串处理。 */
+/** 只读取错误正文的有界前缀用于本文件的分类与脱敏摘要（不外传正文）；读取失败按空串处理。 */
 async function readBodyPrefix(response: Response): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) return "";

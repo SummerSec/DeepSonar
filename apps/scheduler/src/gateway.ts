@@ -51,6 +51,7 @@ import {
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
 import { readMainTokenAllowance, readWorkloadTokenAllowance } from "./domains/event-ingestion/model-token-allowance.js";
 import { admitGatewayRepair, RepairTokenBudgetError } from "./domains/event-ingestion/repair-token-budget.js";
+import { formatUpstreamError, safeCallerRequestId, stableUpstreamCode } from "./gateway-upstream-error.js";
 import { createRepairUsageScanner } from "./gateway-repair-usage.js";
 import {
   assertObservationalMemoryProvider,
@@ -1841,6 +1842,10 @@ export function registerGateway(app: FastifyInstance): void {
       const hasEntity = req.method !== "HEAD" && status !== 204 && status !== 304;
       const compressed = hasEntity && Boolean(upstream.headers["content-encoding"] && upstream.headers["content-encoding"] !== "identity");
       const observation: Buffer[] = []; let observationBytes = 0;
+      // #1346：上游 >=400 时有界采集未压缩错误体，供结构化摘录（不落正文）。
+      // 只累计字节数，不保留上游错误正文（#1346 评审：不持久化上游自由文本）。
+      let errorBodyBytes = 0;
+      let errorBodyState: "observed" | "not_counted" | "incomplete" = "observed";
       const completionTail: Buffer[] = [];
       let completionTailBytes = 0;
       let interrupted = false;
@@ -1867,11 +1872,13 @@ export function registerGateway(app: FastifyInstance): void {
         for await (const chunk of upstream) {
           const bytes = Buffer.from(chunk);
           await responseGuard.inspect(bytes);
+          if (compressed && status >= 400) errorBodyState = "not_counted";
           if (compressed || workload === "observational_memory") {
             observationBytes += bytes.length;
             if (observationBytes <= MODEL_GATEWAY_BODY_LIMIT) observation.push(bytes);
           }
           if (!compressed) { scanner.push(bytes); noteResponseChunk(bytes); }
+          if (status >= 400 && !compressed) errorBodyBytes += bytes.length;
           // Hold the chunk containing Responses completion until the original
           // stream ends and its usage is durable. Pi may close on that event.
           if (completionTail.length || (!compressed && scanner.hasCompletedResponse())) {
@@ -1903,10 +1910,29 @@ export function registerGateway(app: FastifyInstance): void {
         }
       } catch {
         interrupted = true;
+        if (status >= 400) errorBodyState = "incomplete";
         controller.abort();
         upstream.destroy();
       }
       responseGuard?.destroy();
+      if (status >= 400) {
+        const code = stableUpstreamCode(status);
+        if (code) {
+          // 调用方头是外部可控文本：只保留 UUID 形状，其余不落日志/审计（#1346 人工复核）。
+          const detail = { status, code, body_bytes: errorBodyBytes, body_state: errorBodyState,
+            caller_request_id: safeCallerRequestId(clientRequestId) };
+          console.error(formatUpstreamError(detail));
+          inc("deepsonar_gateway_upstream_error_total", { provider: safeProvider, status: String(status) });
+          // 审计只落平台稳定码 + 状态 + 字节数 + 请求 id，不落上游正文。
+          void recordSystemAudit({
+            action: "gateway.upstream_error",
+            projectId: String(jt.project_id),
+            resourceType: "job",
+            resourceId: String(jt.job_id),
+            after: { ...detail, attempt_id: jt.attempt_id ? String(jt.attempt_id) : null },
+          }).catch(() => undefined);
+        }
+      }
       const trusted = scanner.finish();
       let protocolFailure = false;
       if (workload === "observational_memory") {
