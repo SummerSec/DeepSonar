@@ -872,8 +872,7 @@ export async function retryProvisioningJob(
       || !current || typeof current.id !== "string" || current.id !== attempt.id || current.cancel_requested !== false) return false;
     // Error text/missing handle cannot authorize replay. Only no effect or an
     // explicit host never_started settlement is admissible under this owner lock.
-    // #1309 评审：host 实查「现在没有沙箱」只说明此刻查不到，不能证明上次创建不会迟到完成；
-    // 它与 reconcile 的 not_applied 一样，都不得作为自动重跑授权（诊断保留在结算与日志里）。
+    // #1309 评审：host 实查只说明此刻查不到，不能证明上次创建不会迟到完成，不得授权重跑。
     const [blocked] = await tx`SELECT id FROM job_attempt_effects WHERE attempt_id = ${current.id}
       AND NOT (effect_kind = 'provision' AND status = 'settled'
          AND COALESCE(settlement_json @> '{"result":"never_started","external_effect":false}'::jsonb, false)) LIMIT 1`;
