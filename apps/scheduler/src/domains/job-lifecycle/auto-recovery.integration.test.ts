@@ -333,7 +333,11 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       // 手写这些字段会让「冻结快照 vs 当前解析」判漂移（SNAPSHOT_STALE，续做到不了入队）。
       // 这里直接采用解析结果，只覆盖 fake 镜像身份、空 runtime_knobs 与网络策略。
       const { resolveAgentSnapshotForJob }=await import("../role-runtime-snapshot/application.js");
-      const resolved=await resolveAgentSnapshotForJob(tx as never,seed.projectId,"explore",{agentCli:"pi"});
+      // CLI 身份必须由项目配置决定并与复核侧对齐：显式传 agentCli 只会让冻结快照与
+      // 「按项目默认解析」的当前快照判漂移（agent_cli/upstream_model/runtime_adapter_*）。
+      await db`UPDATE projects SET config_json = COALESCE(config_json,'{}'::jsonb)
+        || ${db.json({default_agent_cli:"pi"}) as never} WHERE id=${seed.projectId}`;
+      const resolved=await resolveAgentSnapshotForJob(tx as never,seed.projectId,"explore");
       const snapshot={...resolved,runtime_knobs:{},runtime_image:{image_key:"deepsonar-base",image_digest:fakeDigest,contract_version:RUNTIME_IMAGE_CONTRACT},shared_assets:[],platform_tools:["mark_job_done"],
         network_policy:{allow_egress:false}} as unknown as import("../role-runtime-snapshot/index.js").AgentRuntimeSnapshot;
       const { created }=await db.begin(raw=>persistPreparedJob(raw as unknown as typeof db,
