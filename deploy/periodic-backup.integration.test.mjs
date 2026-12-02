@@ -26,7 +26,9 @@ test('candidate rejection leaves the backup volume intact; active repair publish
   await writeFile(join(directory, 'compose.yml'), yaml.stringify({services: {postgres, scheduler: idle, web: idle,
     'image-admission': idle, backup: {...production.services.backup, networks: ['default'], depends_on: ['postgres'], image}},
     volumes: {backup_data: {}}}));
-  await writeFile(join(directory, '.env'), 'POSTGRES_PASSWORD=' + password + '\nDEEPSONAR_DATABASE_USER=backup_reader\nDEEPSONAR_DATABASE_NAME=candidate\n');
+  const bindBackup = (role, database) => writeFile(join(directory, '.env'),
+    'POSTGRES_PASSWORD=' + password + '\nDEEPSONAR_DATABASE_USER=' + role + '\nDEEPSONAR_DATABASE_NAME=' + database + '\n');
+  await bindBackup('backup_old','old_generation');
   const dc = (...args) => execFileSync('docker', ['compose', '-p', project, '--env-file', '.env', '-f', 'compose.yml', ...args],
     {cwd: directory, encoding: 'utf8', timeout: 90000}).trim();
   t.after(async () => {try {dc('down', '--volumes');} finally {await rm(directory, {recursive: true, force: true});}});
@@ -43,8 +45,25 @@ test('candidate rejection leaves the backup volume intact; active repair publish
   sql('postgres', 'CREATE DATABASE candidate OWNER backup_reader');
   sql('candidate', "SET ROLE backup_reader; CREATE TABLE marker(value text); INSERT INTO marker VALUES ('candidate')");
   const old = 'deepsonar-20000101-000000.sql.gz';
+  sql('postgres', "CREATE ROLE backup_old LOGIN PASSWORD '" + password + "'");
+  sql('postgres', 'CREATE DATABASE old_generation OWNER backup_old');
+  dc('up', '-d', 'backup');
+  for (let i=0; i<60 && !dc('logs','backup').includes('[backup] done'); i++) await delay(500);
+  const oldContainer = dc('ps','--status','running','-q','backup');
+  assert.ok(oldContainer);
+  const firstArchive = files();
+  assert.match(firstArchive, /^deepsonar-\d{8}-\d{6}\.sql\.gz$/u);
+  pg('mv','/inspect/' + firstArchive,'/inspect/' + old);
   pg('touch', '-t', '200001010000', '/inspect/' + old);
+  const checksum = () => pg('sha256sum','/inspect/' + old);
+  const oldChecksum = checksum();
   const host = maintenanceHostAdapter({directory, projectName: project, composeFiles: ['compose.yml']});
+  // Interrupt the real candidate actor immediately after it stops the old services.
+  await assert.rejects(host.candidate({generation: randomUUID(), binding: {project}}), /identity missing/);
+  assert.equal(dc('ps','--status','running','-q','backup'),'');
+  assert.equal(dc('ps','-aq','backup'),oldContainer);
+  assert.equal(checksum(),oldChecksum);
+  sql('postgres','ALTER ROLE backup_old NOLOGIN');
   let journal, active = false, reject = true, interrupt = true;
   const target = {version: '1.0.0', values: {}};
   // Other platform services are inert. The controller, Compose actors, backup loop, volume and PostgreSQL are real.
@@ -54,6 +73,7 @@ test('candidate rejection leaves the backup volume intact; active repair publish
     plan: async () => ({plan_hash: 'a'.repeat(64), risks: [], blocking_errors: []}),
     inspectActivation: async state => ({status: active ? 'active' : 'inactive', generation: state.generation, receipt_id: 'fixture'}),
     configurePreparing: async state => {
+      await bindBackup('backup_reader','candidate');
       await durablePrivateWrite(join(directory, '.upgrade', 'identity-' + state.generation + '.json'), JSON.stringify({
         generation: state.generation, bindingHash: createHash('sha256').update(JSON.stringify(state.binding)).digest('hex'),
         inventory: {nodes: []}, registeredWorkerIds: [], runtime: {role: 'backup_reader', password}, candidateDatabase: 'candidate',
@@ -62,7 +82,8 @@ test('candidate rejection leaves the backup volume intact; active repair publish
     },
     startPreparing: host.startPreparing,
     verifyPreparing: async () => {
-      assert.equal(dc('ps', '-aq', 'backup'), ''); assert.equal(files(), old);
+      assert.equal(dc('ps','--status','running','-q','backup'),'');
+      assert.equal(files(), old); assert.equal(checksum(),oldChecksum);
       if (reject) throw Error('candidate rejected');
       return {ok: true};
     },
