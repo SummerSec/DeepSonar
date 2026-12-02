@@ -27,6 +27,9 @@ export interface RecoveryFacts {
   continuationConsent: boolean;
   /** Byte-verified checkpoint for the exact failed predecessor, not an execution grant. */
   checkpointVerified: boolean;
+  /** 旧执行留下的沙箱/会话身份：读回断点与构造 Owner 时使用，绝不作授权依据。 */
+  sandboxId: string | null;
+  sessionId: string | null;
 }
 
 interface FactRow {
@@ -153,6 +156,8 @@ export async function readRecoveryFacts(db: typeof sql, jobId: string): Promise<
     jobReplayPolicyDenial: checkpoint ? "断点已校验，但尚未接入受治理的续做消费协议" : consent ? "已记录独立续做许可，但无可校验自动 checkpoint" : jobReplayPolicyDenial(row.agent_snapshot_json, String(row.type)),
     continuationConsent: consent !== null,
     checkpointVerified: checkpoint !== null,
+    sandboxId: row.sandbox_id ?? null,
+    sessionId: row.session_id ?? null,
   };
 }
 

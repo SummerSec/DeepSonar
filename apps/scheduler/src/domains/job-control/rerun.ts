@@ -1,5 +1,7 @@
 import { lockContinuationBudget } from "./continuation-budget.js";
 import { readRecoveryFacts, recoveryAdmission, RECOVERY_RESUMED_ACTION } from "../job-lifecycle/auto-recovery.js";
+import { readPtyCheckpoint } from "../job-lifecycle/pty-checkpoint.js";
+import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { revokePtyContinuationConsent } from "../job-lifecycle/pty-continuation-consent.js";
 
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
@@ -553,7 +555,17 @@ async function requeueJobInternal(
     // Never treat a clean sandbox or a settled ledger as a checkpoint.
     // #1181：宿主侧的创建期许可 + 已校验断点本身就是「再执行一次」的授权来源，
     // 因此这类续做不要求存在人工请求；其余路径仍必须通过人工断点与回复准入。
-    const hostGrantedResume = Boolean(recoveryFacts?.continuationConsent && recoveryFacts.checkpointVerified);
+    // #1371：许可必须绑定到「具体的已封存断点」。读不到断点（manifest 缺失/被篡改/
+    // 归属不符）就不放行，否则这条路径等于把「许可存在」当成通用重跑令牌。
+    const recoveryCheckpoint = recoveryAttemptId && recoveryFacts?.sandboxId && recoveryFacts.sessionId
+      ? await readPtyCheckpoint(tx, {
+          jobId, attemptId: recoveryAttemptId,
+          sandboxId: recoveryFacts.sandboxId, sessionId: recoveryFacts.sessionId,
+        })
+      : null;
+    const hostGrantedResume = Boolean(
+      recoveryFacts?.continuationConsent && recoveryFacts.checkpointVerified && recoveryCheckpoint,
+    );
     if (recoveryAttemptId && !hostGrantedResume && (!continuation?.request || continuation.blocker)) return {
       kind: "not_resumable" as const, status, provenance,
       error_code: "PTY_RECOVERY_CHECKPOINT_REQUIRED",
@@ -711,7 +723,15 @@ async function requeueJobInternal(
       await tx`INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, result, after_json)
         VALUES ('system', 'scheduler', ${RECOVERY_RESUMED_ACTION}, ${String(job.project_id)}, 'job', ${jobId}, 'ok',
           ${tx.json({ schema: "deepsonar.pty-recovery/v1", job_id: jobId, attempt_id: recoveryAttemptId,
-            target_attempt_no: Number(boundary.attempt_no) + 1, deadline: new Date(boundary.execution_deadline_at).toISOString() })})`;
+            target_attempt_no: Number(boundary.attempt_no) + 1, deadline: new Date(boundary.execution_deadline_at).toISOString(),
+            // 宿主许可的续做必须能指明用的是哪个断点：checkpoint_id + 清单哈希（其余七个摘要
+            // 已在清单内，可据此复核原快照/许可/画布目标/效果/用量/事件）。
+            ...(recoveryCheckpoint ? {
+              checkpoint_id: recoveryCheckpoint.checkpoint_id,
+              checkpoint_sha256: controlInputDigest(recoveryCheckpoint),
+              checkpoint_snapshot_sha256: recoveryCheckpoint.snapshot_sha256,
+              checkpoint_consent_sha256: recoveryCheckpoint.consent_sha256,
+            } : {}) })})`;
     }
     await tx`SELECT pg_notify('deepsonar_jobs', ${mode})`;
 
