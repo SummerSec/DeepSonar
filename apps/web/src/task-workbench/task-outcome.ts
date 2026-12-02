@@ -66,12 +66,15 @@ export type TaskOutcomeInput = {
 };
 
 function bucketCount(
-  buckets: ReadonlyArray<{ key: string; count: number }>,
+  buckets: ReadonlyArray<{ key: string; count: number }> | null | undefined,
   keys: ReadonlySet<string>,
 ): number {
+  if (!Array.isArray(buckets)) return 0;
   let sum = 0;
   for (const bucket of buckets) {
-    if (keys.has(bucket.key.trim().toLowerCase())) sum += Math.max(0, Math.trunc(bucket.count || 0));
+    if (typeof bucket?.key === "string" && keys.has(bucket.key.trim().toLowerCase())) {
+      sum += Math.max(0, Math.trunc(bucket.count || 0));
+    }
   }
   return sum;
 }

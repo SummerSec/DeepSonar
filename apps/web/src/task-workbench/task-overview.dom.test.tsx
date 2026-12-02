@@ -478,6 +478,24 @@ test("#1359 任务级统计查询失败或无权限时显示「暂不可用」�
   }
 });
 
+test("#1359 聚合接口返回空对象或畸形结构时不白屏，降级显示「暂不可用」", async (context) => {
+  const env = await mountTaskCanvasPage(context, {
+    findings: [makeFinding("f1", { verify_status: "confirmed" })],
+    facts: [makeFact("fact-01", { verification_status: "needs_human" })],
+    onFactsSummary: async () => ({} as unknown as CanvasFactsSummary),
+    onFindingsSummary: async () => ({} as unknown as ProjectFindingsSummary),
+  });
+  try {
+    const doc = env.dom.window.document;
+    assert.equal(statValue(findStatCard(doc, "已确认")), "暂不可用", "畸形发现统计不得崩溃也不得误报为 0");
+    assert.equal(statValue(findStatCard(doc, "待验证")), "暂不可用");
+    assert.equal(statValue(findStatCard(doc, "待人工")), "暂不可用", "畸形事实统计不得崩溃也不得误报为 0");
+    assert.equal(statValue(findStatCard(doc, "冲突")), "暂不可用");
+  } finally {
+    await env.cleanup();
+  }
+});
+
 test("#1359 顶部范围条不泄漏原始 JSON，且非 succeeded 报告不误报为已同步", async (context) => {
   const env = await mountTaskCanvasPage(context, {
     findings: [],
