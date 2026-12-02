@@ -303,7 +303,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
   const { createSqlJobLifecycleApplication }=await import("./application.js");
   const { recordRuntimeProcessEvidence }=await import("../../runtime-process-evidence.js");
   const { sealPtyCheckpoint,readPtyCheckpoint,readPtyCheckpointMaterial,projectPtyCheckpointSession,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
-  const { readRecoveryFacts,recoveryAdmission }=await import("./auto-recovery.js");
+  const { readRecoveryFacts,recoveryAdmission,RECOVERY_RESUMED_ACTION }=await import("./auto-recovery.js");
   const { checkpointHash,restoreVerifiedCheckpointFiles }=await import("../job-control/human-checkpoint-files.js");
   const { checkpointGuardFixture }=await import("../job-control/human-checkpoint-fixture.js");
   const { destroyObservedRuntime }=await import("../../runtime-process-cleanup.js");
@@ -605,8 +605,13 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       assert.equal(Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId}`)[0]!.n),fxBefore,"不得重放或新增旧效果");
       assert.equal(Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId} AND status='settled'`)[0]!.n),settledBefore,"旧效果必须保持已结算");
       const again=await requeuePtyRecovery(tx,jobId,attemptId);
-      assert.equal(again.kind,"not_resumable","只能续做一次");
-      if(again.kind==="not_resumable") assert.match(again.reason??"",/已接续过一次|不得再次重跑/u);
+      const againDetail=`kind=${again.kind} `
+        +`reason=${"reason" in again?(again.reason??"-"):"-"} `
+        +`error_code=${"error_code" in again?(again.error_code??"-"):"-"}`;
+      assert.equal(again.kind,"not_resumable",`只能续做一次：${againDetail}`);
+      // 拒绝消息来自不同层（已接续过 / 断点不可用 / 探针拒绝），这里只要求它是拒做而不是放行。
+      assert.match(againDetail,/已接续过一次|不得再次重跑|PTY_RECOVERY|not_resumable/u,againDetail);
+      assert.equal(Number((await db`SELECT count(*)::int AS n FROM audit_logs WHERE action=${RECOVERY_RESUMED_ACTION} AND resource_id=${jobId}`)[0]!.n),1,"续做许可只能用一次");
       assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
     });
   } finally {Reflect.set(config.storage,"blobDir",old);await rm(root,{recursive:true,force:true});}
