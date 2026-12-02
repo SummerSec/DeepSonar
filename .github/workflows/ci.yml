@@ -1046,6 +1046,47 @@ jobs:
       - name: Maven online package smoke
         if: ${{ matrix.toolset == 'kali-minimal' && steps.resolve.outputs.skip != 'true' }}
         run: node agent-harness/test-maven-package.mjs deepsonar-kali-minimal:ci
+      - uses: pnpm/action-setup@v4
+        if: ${{ matrix.toolset == 'base' }}
+      - uses: actions/setup-node@v4
+        if: ${{ matrix.toolset == 'base' }}
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Dispatcher native PTY recovery with isolated PostgreSQL
+        if: ${{ matrix.toolset == 'base' }}
+        env:
+          OPEN_SANDBOX_API_KEY: ci-native-summary-fixture
+          TEST_DATABASE_URL: postgres://postgres:fixture@127.0.0.1:15432/postgres
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter '@deepsonar/scheduler...' build
+          docker run -d --rm --name ds-native-summary-db -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD=fixture postgres:16
+          for attempt in $(seq 1 30); do
+            docker exec ds-native-summary-db pg_isready -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec ds-native-summary-db pg_isready -U postgres
+          sidecar="$(grep -oE 'docker\.io/opensandbox/egress@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)"
+          docker pull "$sidecar"
+          docker compose -p ds-native-summary -f deploy/docker-compose.opensandbox.yml up -d
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:18081/health >/dev/null 2>&1 && break
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18081/health
+          export NATIVE_STATUS_SUMMARY_IMAGE="$(docker image inspect --format '{{.Id}}' deepsonar-base:ci)"
+          pnpm --filter @deepsonar/scheduler exec tsx ../../agent-harness/opensandbox/native-status-recovery.e2e.ts
+      - name: Clean isolated native recovery services
+        if: ${{ always() && matrix.toolset == 'base' }}
+        env:
+          OPEN_SANDBOX_API_KEY: ci-native-summary-fixture
+        run: |
+          docker compose -p ds-native-summary -f deploy/docker-compose.opensandbox.yml down -v
+          if docker container inspect ds-native-summary-db >/dev/null 2>&1; then
+            docker stop ds-native-summary-db
+          fi
 
   # 在 PR/main 门禁保留 V8 arm64 交叉工具链回归。V8 使用固定的 x86_64 Clang
   # 编译，QEMU 只负责组装 arm64 运行时；真实 d8/libFuzzer 冒烟在依赖的 arm64 作业中原生执行。
