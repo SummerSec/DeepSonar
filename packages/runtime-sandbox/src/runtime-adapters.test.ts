@@ -651,6 +651,42 @@ test("所有治理 CLI 都声明 interactiveTerminal", () => {
   }
 });
 
+test("#1375 同一 state 跨轮：首轮流式正文不掩盖次轮的仅 thinking 响应", () => {
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  const state: { failed?: boolean; streamedText?: string } = {};
+  // 真实 RPC 复用同一个 state：首轮流式正文并正常结束。
+  adapter.decodeOutput({ type: "message_start", message: { role: "assistant" } }, state);
+  adapter.decodeOutput({
+    type: "assistantMessageEvent",
+    assistantMessageEvent: { type: "text_delta", delta: "首轮正文" },
+  }, state);
+  const firstEnd = adapter.decodeOutput({
+    type: "message_end",
+    message: { content: [{ type: "text", text: "首轮正文" }], stopReason: "stop", usage: { input: 9, output: 3 } },
+  }, state);
+  assert.notEqual(firstEnd.at(-1)?.is_error, true, "首轮有正文时必须正常结束");
+  // 次轮：message_start 重置流式基线 → 只有 thinking → 必须仍判空响应。
+  adapter.decodeOutput({ type: "message_start", message: { role: "assistant" } }, state);
+  adapter.decodeOutput({
+    type: "assistantMessageEvent",
+    assistantMessageEvent: { type: "thinking_delta", delta: "次轮只想不说" },
+  }, state);
+  const secondEnd = adapter.decodeOutput({
+    type: "message_end",
+    message: {
+      content: [{ type: "thinking", thinking: "次轮只想不说" }],
+      stopReason: "stop",
+      usage: { input: 5, output: 61 },
+    },
+  }, state);
+  assert.equal(secondEnd.at(-1)?.result, "PI_EMPTY_MODEL_RESPONSE",
+    "首轮的 streamedText 不得让次轮的仅 thinking 响应通过");
+  // 收尾事件不得把这次失败洗成正常 settled。
+  const settled = adapter.decodeOutput({ type: "agent_settled" }, state);
+  assert.notEqual(settled.at(-1)?.is_error, false);
+  assert.equal(state.failed, true, "失败必须停在 PI_EMPTY_MODEL_RESPONSE");
+});
+
 test("#1375 仅 thinking 且 stop 的响应按空响应失败，即使 usage 非零", () => {
   const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
   const failed = adapter.decodeOutput({
