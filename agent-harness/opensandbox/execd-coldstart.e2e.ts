@@ -1,13 +1,12 @@
 /**
- * #1394 试验：新沙箱 execd 尚未就绪时，客户端到底观察到什么、服务端错误路径是否吞掉关闭帧。
+ * #1394 关单验收：真实隔离 OpenSandbox 上的冷启动两态。只在 GitHub Actions 的干净
+ * runner 上跑（需要 docker + 已启动的 pinned OpenSandbox），不在本地执行。
  *
- * 只在 GitHub Actions 的干净 runner 上跑（需要 docker + 已启动的 pinned OpenSandbox），
- * 不在本地执行。输出为 JSON 事实，不做结论判定以外的推断：
- *  - phase=natural：沙箱创建后立即执行私有文件协议（自然冷启动窗口）；
- *  - phase=forced ：docker pause 掉沙箱容器，强制 execd 不可达，复现握手超时形态。
+ * 关单只认两个结果：
+ *  A. 沙箱晚一点就绪（容器先被暂停、数秒后恢复）→ 任务照常启动，凭据写入一次；
+ *  B. 超过期限还没就绪 → 系统在期限内停止，凭据一个字节都不写。
  *
- * 期望（#1409 之后）：两种形态都必须归因 transport_unreachable，且错误文本不得回显
- * 凭据值；若出现 protocol_unexpected 说明归因退化，脚本以非零退出。
+ * 任一条件不成立，脚本以非零退出，并把每条事实打成 JSON 供 artifact 留证。
  */
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -22,16 +21,20 @@ if (!apiKey || !domain || !image) {
 const opensandbox = await import(new URL("../../packages/runtime-sandbox/dist/opensandbox.js", import.meta.url).href);
 const privateFiles = await import(new URL("../../packages/runtime-sandbox/dist/private-job-files.js", import.meta.url).href);
 
-interface PhaseFact {
-  phase: string;
-  outcome: "ok" | "transport_unreachable" | "protocol_unexpected" | "other_error" | "pause_unavailable";
-  reason?: string;
+/** 与 privateFilesDeadlineMs() 默认值一致；B 场景用它判定「期限内停住」。 */
+const READINESS_DEADLINE_MS = 15_000;
+const DELAYED_READY_AFTER_MS = 4_000;
+
+interface Fact {
+  phase: "baseline" | "delayed_ready" | "never_ready";
+  outcome: "ok" | "transport_unreachable" | "protocol_unexpected" | "other_error";
   duration_ms: number;
-  leaked_secret?: boolean;
+  credential_dirs: number | null;
+  leaked_secret: boolean;
   message?: string;
 }
 
-const facts: PhaseFact[] = [];
+const facts: Fact[] = [];
 const token = `synthetic-${randomUUID()}`;
 const files = { "control-token": token };
 
@@ -45,53 +48,80 @@ const sandbox = await client.create({
   networkPolicy: { defaultAction: "deny", egress: [] },
   volumes: [],
 });
-console.log(`sandbox=${sandbox.id} reporting trials`);
+const container = opensandbox.openSandboxDockerContainerName(sandbox.id);
+console.log(`sandbox=${sandbox.id} container=${container}`);
 
 const host = opensandbox.createOpenSandboxRuntimeHost(sandbox);
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function attempt(phase: string): Promise<void> {
+function docker(args: string[]): number | null {
+  return spawnSync("docker", args, { encoding: "utf8" }).status;
+}
+
+/** 凭据目录只在 create 成功写入后存在；暂停期间不查询，先恢复再点算。 */
+async function credentialDirs(): Promise<number | null> {
+  try {
+    const listed = await sandbox.run("sh -c 'ls -1d /workspace/.deepsonar-credentials-* 2>/dev/null | wc -l'");
+    const count = Number.parseInt(listed.stdout.trim(), 10);
+    return Number.isFinite(count) ? count : null;
+  } catch {
+    return null;
+  }
+}
+
+async function attempt(phase: Fact["phase"], unpauseAfterMs?: number): Promise<Fact> {
+  const resume = unpauseAfterMs === undefined ? undefined
+    : (async () => { await sleep(unpauseAfterMs); docker(["unpause", container]); })();
   const started = Date.now();
   try {
     const materialized = await privateFiles.materializePrivateJobFiles(host, files);
     await materialized.cleanup().catch(() => undefined);
-    facts.push({ phase, outcome: "ok", duration_ms: Date.now() - started });
+    if (resume) await resume;
+    docker(["unpause", container]);
+    return { phase, outcome: "ok", duration_ms: Date.now() - started, credential_dirs: await credentialDirs(), leaked_secret: false };
   } catch (error) {
+    if (resume) await resume;
+    docker(["unpause", container]);
     const message = error instanceof Error ? error.message : String(error);
     const reason = /reason=([a-z_]+)/u.exec(message)?.[1];
-    const outcome = reason === "transport_unreachable" || reason === "protocol_unexpected"
-      ? reason : "other_error";
-    facts.push({ phase, outcome, ...(reason ? { reason } : {}), duration_ms: Date.now() - started,
-      leaked_secret: message.includes(token), message });
+    const outcome = reason === "transport_unreachable" || reason === "protocol_unexpected" ? reason : "other_error";
+    return { phase, outcome, duration_ms: Date.now() - started, credential_dirs: await credentialDirs(),
+      leaked_secret: message.includes(token), message };
   }
 }
 
-function docker(args: string[]): { status: number | null; stdout: string } {
-  const rendered = spawnSync("docker", args, { encoding: "utf8" });
-  return { status: rendered.status, stdout: `${rendered.stdout ?? ""}${rendered.stderr ?? ""}` };
-}
-
-const container = opensandbox.openSandboxDockerContainerName(sandbox.id);
 try {
-  // 自然窗口：create 返回后立刻发起协议，尽量撞上 execd 启动窗口。
-  await attempt("natural");
+  // 0. 基线：execd 已就绪时照常写凭据，证明两态对照不是假阳性。
+  facts.push(await attempt("baseline"));
 
-  // 强制形态：暂停沙箱容器后后端握手必然拿不到响应，覆盖错误路径与关闭帧行为。
-  if (docker(["pause", container]).status === 0) {
-    await attempt("forced");
-    docker(["unpause", container]);
-  } else {
-    facts.push({ phase: "forced", outcome: "pause_unavailable", duration_ms: 0 });
-  }
+  // A. 晚一点就绪：创建后立刻暂停，4s 后恢复；探活必须在预算内等到并照常写入。
+  if (docker(["pause", container]) !== 0) throw new Error(`无法暂停 ${container}`);
+  facts.push(await attempt("delayed_ready", DELAYED_READY_AFTER_MS));
+
+  // B. 一直不就绪：暂停后不再恢复，期限到就必须停住且不写凭据。
+  if (docker(["pause", container]) !== 0) throw new Error(`无法暂停 ${container}`);
+  facts.push(await attempt("never_ready"));
 } finally {
   console.log(JSON.stringify({ sandbox_id: sandbox.id, container, facts }, null, 2));
   await sandbox.kill().catch(() => undefined);
   await sandbox.close().catch(() => undefined);
 }
 
-const leaked = facts.some(fact => fact.leaked_secret === true);
-const regressed = facts.some(fact => fact.outcome === "protocol_unexpected");
-if (leaked || regressed) {
-  console.error(leaked ? "FAIL: 错误文本回显了凭据值" : "FAIL: 冷启动失败被归因为 protocol_unexpected");
+const baseline = facts.find(fact => fact.phase === "baseline");
+const delayed = facts.find(fact => fact.phase === "delayed_ready");
+const never = facts.find(fact => fact.phase === "never_ready");
+const problems: string[] = [];
+if (baseline?.outcome !== "ok" || (baseline?.credential_dirs ?? 0) < 1) problems.push("基线：就绪沙箱未写入凭据");
+if (delayed?.outcome !== "ok") problems.push(`A 晚一点就绪未成功启动：${delayed?.outcome}`);
+if ((delayed?.duration_ms ?? 0) < DELAYED_READY_AFTER_MS) problems.push("A 未真的等到宿主就绪（耗时短于暂停窗口）");
+if ((delayed?.credential_dirs ?? 0) < 1) problems.push("A 就绪后没有写入凭据");
+if (never?.outcome !== "transport_unreachable") problems.push(`B 未按传输不可用停下：${never?.outcome}`);
+if ((never?.duration_ms ?? Infinity) > READINESS_DEADLINE_MS + 5_000) problems.push("B 未在期限内停止");
+if ((never?.credential_dirs ?? 1) !== 0) problems.push("B 超期仍写入了凭据");
+if (facts.some(fact => fact.leaked_secret)) problems.push("错误文本回显了凭据值");
+
+if (problems.length) {
+  console.error(`FAIL: ${problems.join("；")}`);
   process.exit(1);
 }
-console.log(`OK: outcomes=${facts.map(fact => `${fact.phase}:${fact.outcome}`).join(",")}`);
+console.log(`OK: ${facts.map(fact => `${fact.phase}:${fact.outcome}@${fact.duration_ms}ms/dirs=${fact.credential_dirs}`).join(",")}`);
