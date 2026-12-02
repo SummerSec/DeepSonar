@@ -506,6 +506,32 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         begin.mock.restore();
         clock.mock.restore();
       }
+      // 等真实 INSERT 返回后才推进时钟。独立连接验证事务没有提交这条回执。
+      const observer = await db.reserve();
+      const writeClock = t.mock.method(performance, "now", () => 0);
+      let writtenAuditId: unknown;
+      const writeBegin = t.mock.method(tx, "begin", (run: (transaction: typeof tx) => Promise<unknown>) =>
+        originalBegin(raw => run(new Proxy(raw, {
+          apply(target, thisArg, args) {
+            const query = Reflect.apply(target, thisArg, args);
+            if (!Array.isArray(args[0]) || !args[0][0].includes("INSERT INTO audit_logs")) return query;
+            return Promise.resolve(query).then(rows => {
+              writtenAuditId = rows[0]?.id;
+              writeClock.mock.mockImplementation(() => 60_001);
+              return rows;
+            });
+          },
+        }) as unknown as typeof tx)));
+      try {
+        assert.equal(await sealPtyCheckpoint(tx, input), false, "审计写入期间超时必须回滚");
+        assert.ok(writtenAuditId, "必须实际执行审计 INSERT");
+        assert.equal((await observer`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION}
+          AND resource_id=${jobId}`).length, 0, "其他连接不得读到超时回执");
+      } finally {
+        writeBegin.mock.restore();
+        writeClock.mock.restore();
+        observer.release();
+      }
       assert.equal(await sealPtyCheckpoint(tx,input),true);
       assert.ok(reads>=2);
       assert.equal(await sealPtyCheckpoint(tx,input),false,"one seal per original Job");
