@@ -115,6 +115,8 @@ export interface RoleRuntimeSnapshotResult {
   role_runtime_knobs?: { global?: RuntimeKnobOverride; project?: RuntimeKnobOverride };
   /** Frozen batch-1 runtime knobs. Next Job reads current DB; running Job keeps this snapshot. */
   runtime_knobs?: FrozenRuntimeKnobs;
+  /** Scheduler-owned type ceiling and effective denial; absent historical snapshots are not authorized. */
+  job_replay_policy?: import("../job-lifecycle/replay-licence.js").FrozenJobReplayPolicy;
   /** Added by the Job creation boundary from the canvas target. */
   network_policy?: FrozenNetworkPolicy;
   /** Exact immutable shared-asset versions selected when this Job is created. */

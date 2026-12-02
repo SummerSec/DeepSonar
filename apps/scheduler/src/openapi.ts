@@ -1473,6 +1473,7 @@ const OPS: Op[] = [
         timeout_sec: { type: "integer" },
         stall_sec: { type: "integer", minimum: 0, description: "本 Job 产出停滞窗口；0 关闭。优先于角色/项目/平台。" },
         max_requests: { type: "integer", minimum: 0, description: "本 Job Token 请求上限；0 不限制。" },
+        pty_continuation: { type: "string", enum: ["checkpoint_once"], description: "Optional explicit authenticated admin-user consent for a new offline candidate Job, bound at creation. Requires an explicitly empty frozen shared_assets array and the frozen, registered Pi or Claude Code adapter with matching current identity/version and persistent session capture/resume support; DSH and missing, stale or incompatible adapter snapshots are denied. Adapter upgrades invalidate old PTY continuation eligibility; explicit manual rerun remains subject to its own admission. Payload must not contain reserved top-level runtime_evidence, dispatched_prompt or runtime_activity. Does not enable automatic execution before checkpoint and lifecycle admission ship; never replays prior effects. Missing field is deny." },
       },
     },
     responses: {
@@ -1588,6 +1589,49 @@ const OPS: Op[] = [
                   reason: { type: "string" },
                   subject: { type: "object" },
                   guidance: z.toJSONSchema(HumanRequestGuidance, { target: "openapi-3.0" }),
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    method: "get",
+    path: "/jobs/{id}/gateway-upstream-errors",
+    summary: "Job 的上游失败审计回读（只读，显式拉取）",
+    description:
+      "按 project_id + resource_id 且 at >= Job created_at 回读 gateway.upstream_error 审计，最多 10 条；"
+      + "只含平台稳定码、HTTP 状态、body_state、attempt_id、caller_request_id（由调用方提供，仅用于关联、不是可信归因）与观测时间，"
+      + "不含上游正文。项目不一致或 Job 创建前的审计行一律排除。这些条件可利用 project/at 索引缩小候选范围，"
+      + "但扫描成本尚未实测；该回读由显式请求触发，不挂在 Job 详情的轮询上。",
+    scope: "tasks:read",
+    tags: ["Jobs"],
+    responses: {
+      "200": {
+        description: "上游失败的平台稳定码审计回读（最多 10 条，项目边界与时间下界见说明）",
+        content: {
+          "application/json": {
+            schema: {
+              type: "object",
+              required: ["items"],
+              properties: {
+                items: {
+                  type: "array",
+                  maxItems: 10,
+                  items: {
+                    type: "object",
+                    required: ["status", "code", "body_state", "at"],
+                    properties: {
+                      status: { type: "integer", minimum: 100, maximum: 599 },
+                      code: { type: "string", enum: ["gateway_upstream_rejected", "gateway_upstream_unavailable"] },
+                      body_state: { type: "string", enum: ["observed", "not_counted", "incomplete"] },
+                      caller_request_id: { type: "string", format: "uuid", nullable: true },
+                      attempt_id: { type: "string", format: "uuid", nullable: true },
+                      at: { type: "string", format: "date-time" },
+                    },
+                  },
                 },
               },
             },

@@ -283,6 +283,8 @@ curl -s http://127.0.0.1:8080/api/health
 
 ### 备份
 
+维护升级先停止周期备份。候选库通过验证并激活后，平台核对备份服务的账号和目标数据库，再启动备份；回滚恢复同样先验证已激活的源库。激活后中断可重入该步骤。成功导出的压缩 SQL 才会以 `deepsonar-*.sql.gz` 出现在备份卷并记录 `[backup] done`。检查可恢复时间点时，将选定的备份解压并导入独立测试库，核对其中的数据。
+
 ```bash
 docker compose -p deepsonar --env-file deploy/.env \
   -f deploy/docker-compose.prod.yml exec -T postgres \

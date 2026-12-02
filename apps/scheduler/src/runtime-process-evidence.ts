@@ -80,14 +80,14 @@ export async function readRuntimeProcessEvidence(db: typeof sql, jobId: string, 
         THEN e.intent_json->'host_process_audits' ELSE '[]'::jsonb END) ref ON true
     JOIN audit_logs l ON l.id::text=ref->>'audit_id'
     LEFT JOIN audit_logs cleanup ON cleanup.id::text=e.intent_json->>'host_cleanup_audit_id'
-      AND cleanup.actor_type='system' AND cleanup.actor_id='scheduler' AND cleanup.action='job.runtime_cleanup'
+      AND cleanup.actor_type='system' AND cleanup.actor_id='scheduler' AND cleanup.action='job.runtime_cleanup' AND cleanup.result='ok'
       AND cleanup.project_id=${projectId} AND cleanup.resource_type='job' AND cleanup.resource_id=${jobId}
       AND cleanup.after_json->>'schema'='deepsonar.runtime-cleanup/v1'
       AND cleanup.after_json->>'job_id'=e.job_id::text AND cleanup.after_json->>'attempt_id'=e.attempt_id::text
       AND cleanup.after_json->>'effect_id'=e.effect_id AND cleanup.after_json->>'sandbox_id'=e.resource_identity_json->>'sandbox_id'
     WHERE e.job_id=${jobId} AND e.effect_kind='agent_run'
       AND l.project_id=${projectId} AND l.resource_type='job' AND l.resource_id=${jobId}
-      AND l.actor_type='system' AND l.actor_id='scheduler' AND l.action='job.runtime_process'
+      AND l.actor_type='system' AND l.actor_id='scheduler' AND l.action='job.runtime_process' AND l.result='ok'
       AND l.after_json->>'schema'=${PROCESS_OBSERVATION_SCHEMA}
       AND l.after_json->>'job_id'=e.job_id::text
       AND l.after_json->>'attempt_id'=e.attempt_id::text AND l.after_json->>'effect_id'=e.effect_id

@@ -3,6 +3,7 @@ import test from "node:test";
 import { createServer } from "node:http";
 import { runRealAgent } from "./runtime-agent.js";
 import { createOpenSandboxRuntimeHost, type OpenSandboxSession } from "./opensandbox.js";
+import { ptyCheckpointOutputBlocksCapture } from "./runtime-process-diagnostic.js";
 import { classifyCliSessionResumeError } from "./runtime-error-classification.js";
 import {
   decodePtyBinary,
@@ -26,6 +27,7 @@ async function ptyFixture(
   onOpen?: (emit: (type: string, event?: PtyEvent) => void) => void,
   diagnosticSecrets?: readonly string[],
   cleanupResponse?: () => Promise<Response>,
+  nowMs?: () => number,
 ) {
   const listeners = new Map<string, Array<(event: PtyEvent) => void>>();
   const emit = (type: string, event: PtyEvent = {}) => listeners.get(type)?.forEach(listener => listener(event));
@@ -41,7 +43,7 @@ async function ptyFixture(
     { httpUrl: "http://localhost:44772", headers: { "OPEN-SANDBOX-API-KEY": "endpoint-secret" } },
     { command: "pi --mode rpc", pty: false, diagnosticSecrets },
     { openWebSocket: () => ws, fetchImpl: async (_url, options) => options?.method === "DELETE" && cleanupResponse
-      ? cleanupResponse() : new Response(JSON.stringify({ session_id: "test-pty" })) },
+      ? cleanupResponse() : new Response(JSON.stringify({ session_id: "test-pty" })), nowMs },
   );
   return { handle, emit };
 }
@@ -70,6 +72,8 @@ test("host kill records the actual caller without claiming OOM", async () => {
   await handle.kill("terminal_result");
   assert.equal(handle.getTerminationDiagnostic!()!.termination, "host_kill");
   assert.equal(handle.getTerminationDiagnostic!()!.host_kill_caller, "terminal_result");
+  assert.equal(handle.getTerminationDiagnostic!()!.host_kill_requested, true);
+  assert.equal(handle.getTerminationDiagnostic!()!.close_requested, true);
   assert.doesNotMatch(JSON.stringify(handle.getTerminationDiagnostic!()), /oom|out.of.memory/iu);
 });
 
@@ -157,6 +161,7 @@ test("PTY error drains output, preserves cause and close without accepting a lat
   assert.equal(diagnostic?.websocket_error?.cause?.code, "ECONNRESET");
   assert.equal(diagnostic?.websocket_close?.code, 1006);
   assert.equal(diagnostic?.exit_frame?.observed_after_termination, true);
+  assert.equal(diagnostic?.close_requested, false, "local disposal must not impersonate an earlier close request");
 });
 
 test("PTY exit without close terminates within a bounded observation window", async () => {
@@ -395,6 +400,7 @@ test("PTY terminal diagnostic is immutable across subsequent cleanup kills", asy
   assert.deepEqual(before, errorDiagnostic);
   assert.deepEqual(handle.getTerminationDiagnostic?.(), before);
   assert.equal(before?.host_kill_requested, false);
+  assert.equal(before?.close_requested, false, "post-termination close and DELETE are cleanup only");
 });
 
 test("PTY ordinary callback failure after a successful terminal is not intentional shutdown", async () => {
@@ -481,7 +487,6 @@ test("OpenSandbox PTY client writes stdin, resizes, and surfaces exit", async ()
   await assert.rejects(handle.write("late"), /stdin 已关闭|OPENSANDBOX_PTY_/);
 });
 
-
 test("#1339 诊断在未建立连接时把存活时长记为 null", async () => {
   await assert.rejects(
     openOpenSandboxPty(
@@ -520,7 +525,6 @@ test("#1339 墙钟跳变不影响存活时长：open 与首次终止用同一单
   try {
     // 墙钟向前跳 1 小时：如果两端读 Date.now，时长会被放大约 3_600_000ms。
     Date.now = () => realNow() + 3_600_000;
-    // 跨过终止后的观察窗口，确认「观察/清理等待」仍不计入连接时长。
     await new Promise((resolve) => setTimeout(resolve, 150));
     emit("close", { code: 1006, reason: "peer lost" });
     await assert.rejects(async () => { for await (const _ of handle) { /* drain */ } });
@@ -532,4 +536,88 @@ test("#1339 墙钟跳变不影响存活时长：open 与首次终止用同一单
     assert.ok(typeof lifetime === "number" && lifetime >= 100 && lifetime < 2_000,
       `时长必须是到首次终止的真实毫秒，不能被墙钟跳变放大：${lifetime}`);
   } finally { Date.now = realNow; }
+});
+
+test("#1339 真实 PTY 路径冻结首次终止时刻：观察窗口与后续清理推进时钟也不增加时长", async () => {
+  let clock = 10_000.2;
+  const { handle, emit } = await ptyFixture(undefined, undefined, undefined, undefined, () => clock);
+  // open 时已读入 10_000.2；连接存活 123.4ms 后收到首次 close。
+  clock = 10_123.6;
+  emit("close", { code: 1006, reason: "peer lost" });
+  // 观察窗口（50ms）与清理期间把单调时钟大幅推进 5_000ms：
+  // 若未在 terminate() 冻结 disconnectedAt，而是在 finish()/读取时才采样，结果会变成 5123。
+  clock = 15_123.6;
+  await assert.rejects(async () => { for await (const _ of handle) { /* drain */ } });
+  const beforeCleanup = handle.getTerminationDiagnostic!();
+  assert.ok(beforeCleanup, "首次终止后必须能读到终止诊断");
+  assert.equal(beforeCleanup.connection_lifetime_ms, 123,
+    "观察窗口期间推进的时钟不得计入 connection_lifetime_ms");
+  clock = 25_123.6;
+  await handle.kill("transport_cleanup");
+  const afterCleanup = handle.getTerminationDiagnostic!();
+  assert.equal(afterCleanup?.connection_lifetime_ms, 123,
+    "后续清理与重复读取不得改变首次终止冻结的 connection_lifetime_ms");
+});
+
+// Exercise the actual Claude runner / PTY consumer, rather than the archive
+// projection helper alone: partial tool frames are intentionally normalized away.
+const checkpointTextTail = JSON.stringify({type:"assistant",message:{role:"assistant",content:[{type:"text",text:"note"}]}})+"\n";
+for (const [kind, tail] of Object.entries({
+  text: checkpointTextTail,
+  text_error: checkpointTextTail,
+  late_exit: checkpointTextTail,
+  start: JSON.stringify({type:"stream_event",event:{type:"content_block_start",content_block:{type:"tool_use",id:"t",name:"fixture"}}})+"\n",
+  delta: JSON.stringify({type:"stream_event",event:{type:"content_block_delta",delta:{type:"input_json_delta",partial_json:"{"}}})+"\n",
+  result: JSON.stringify({type:"user",message:{role:"user",content:[{type:"tool_result",tool_use_id:"t",content:"done"}]}})+"\n",
+  partial: '{"type":"assistant"',
+  noise: "not a JSON record\n",
+  terminal: JSON.stringify({type:"result",subtype:"success",is_error:false,result:"complete"})+"\n",
+})) {
+  test("#1181 live PTY checkpoint gate: "+kind, async () => {
+    let prompted=false, captured=0, observed=false, observedAtCapture=false;
+    const {handle}=await ptyFixture((data,emit)=>{
+      if(!(data instanceof Uint8Array)||prompted)return;
+      prompted=true;
+      const init=JSON.stringify({type:"system",subtype:"init",session_id:"session-pty"})+"\n";
+      emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDOUT]),Buffer.from(init+tail)])});
+      if(kind==="text_error") {
+        emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDERR]),Buffer.from("context window exceeded")])});
+        emit("error",{error:new Error("peer reset")});
+      }
+      else emit("close",{code:1006,reason:"network timeout",wasClean:false});
+      if(kind==="late_exit") emit("message",{data:JSON.stringify({type:"exit",exit_code:0})});
+    });
+    const session:OpenSandboxSession={
+      id:"checkpoint-pty",async run(){return {exitCode:0,stdout:"",stderr:""};},
+      async runAsync(){return handle;},async writeFile(){},async readFile(){return Buffer.from("");},
+      async getState(){return "Running";},async kill(){},async close(){},
+    };
+    const result=await runRealAgent(createOpenSandboxRuntimeHost(session),{
+      provider:"claude-code",env:{},input:"test",
+      onProcessDiagnostic:async({diagnostic})=>{
+        assert.equal(diagnostic.host_kill_requested,false);
+        assert.equal(diagnostic.close_requested,false);
+        assert.equal(diagnostic.termination,kind==="text_error"?"transport_error":"transport_closed");
+        assert.equal(diagnostic.exit_frame?.valid??false,kind==="late_exit");
+        observed=true;
+      },
+      onPtyCheckpoint:async()=>{captured++;observedAtCapture=observed;},
+    });
+    assert.equal(result.terminalOutcome,"failure");
+    assert.equal(result.runnerErrorSource,"process");
+    assert.equal(result.error,kind==="text_error"?"OPENSANDBOX_PTY_TRANSPORT_ERROR":"OPENSANDBOX_PTY_TRANSPORT_CLOSED");
+    const expectedCapture=kind==="text"||kind==="text_error";
+    assert.equal(observed,true,"trusted host observation must be published even when capture is denied");
+    assert.equal(captured,expectedCapture?1:0);
+    if(expectedCapture)assert.equal(observedAtCapture,true);
+  });
+}
+test("#1181 raw Pi tool partials cannot hide behind normalized text",()=>{
+  for(const record of [
+    {type:"message_update",assistantMessageEvent:{type:"toolcall_start"}},
+    {type:"message_update",assistantMessageEvent:{type:"toolcall_delta"}},
+    {type:"tool_execution_end",toolCallId:"t"},
+    {type:"message_end",message:{role:"toolResult",content:[]}},
+  ])assert.equal(ptyCheckpointOutputBlocksCapture(record),true);
+  assert.equal(ptyCheckpointOutputBlocksCapture({type:"message_update",assistantMessageEvent:{type:"text_delta",delta:"tool_use is just text"}}),false);
 });

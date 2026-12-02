@@ -1,7 +1,7 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-11-20
+> 同步日期：2026-12-02
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略了环境变量值、镜像摘要和密钥，只保留拓扑和连接方向。当前 Compose 的 Scheduler、Web、image-admission 平台服务各由一个 Release 同步的完整不可变引用选择（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:...`，#740 P1 第 3 片），部署版本由显式 `DEEPSONAR_VERSION` 声明；`DEEPSONAR_IMAGE_TAG` 已删除，`deploy.sh` / `deploy.ps1` 对旧变量与非 digest 引用 fail closed。OpenSandbox/Worker 的基础服务同样由 Compose 使用摘要固定。Job runtime image 则必须经过准入并在快照中保存解析后的不可变 digest，二者不能混为一谈。#745 的 `platform` catalog 用于版本发现；发布路径还提供经 inspect 校验的平台 digest，宿主升级据此选择目标。原同 schema 路径保留，维护升级的身份隔离、候选库和受管节点路径已接线，不能由模块存在推定真实部署验收通过。平台镜像的 registry 通道由 `deploy/platform-release-catalog.mjs` 单点定义，升级沿用当前部署通道而不静默迁移，签名验证固定 GHCR（#842）。
 
@@ -40,7 +40,7 @@ flowchart TB
     end
 ```
 
-`docker-compose.prod.yml` 的服务是 `postgres`、`backup`、`silo`、`silo-init`、`scheduler`、`image-admission` 和 `web`；命名卷保存 PostgreSQL、Blob、Silo、备份和扫描数据。Web 仅通过 Scheduler 访问管理接口，Scheduler 连接 PostgreSQL、Silo 和网关代理；image-admission 作为独立 Worker 连接同一 PostgreSQL 写入镜像扫描/准入状态，Scheduler 不通过 HTTP 调它。OpenSandbox 由 `docker-compose.opensandbox.prod.yml` overlay 加入；其管理 API 和凭据由部署环境注入。沙箱 gateway/restricted 网络由 Scheduler 创建，不能把 Compose 网络误当成任务 egress 策略。
+`docker-compose.prod.yml` 的服务是 `postgres`、`backup`、`silo`、`silo-init`、`scheduler`、`image-admission` 和 `web`；命名卷保存 PostgreSQL、Blob、Silo、备份和扫描数据。维护升级在隔离原数据库时停止周期备份。候选验证期间备份卷保持原状；目标或回滚源激活并验证后才按已生效的连接配置恢复备份。Web 仅通过 Scheduler 访问管理接口，Scheduler 连接 PostgreSQL、Silo 和网关代理；image-admission 作为独立 Worker 连接同一 PostgreSQL 写入镜像扫描/准入状态，Scheduler 不通过 HTTP 调它。OpenSandbox 由 `docker-compose.opensandbox.prod.yml` overlay 加入；其管理 API 和凭据由部署环境注入。沙箱 gateway/restricted 网络由 Scheduler 创建，不能把 Compose 网络误当成任务 egress 策略。
 
 远程执行使用 `docker-compose.worker.yml`：Worker Agent 注册、心跳并按控制面安排运行时；Scheduler 仍拥有 Job/Attempt、token、快照和 settlement。设备使用 `docker-compose.device-broker.yml` 的独立 rig，Broker 通过短期租约和 allowlist 访问设备，Compose 不给容器 USB passthrough 或 privileged 权限。
 

@@ -32,7 +32,7 @@ import { PiRpcChunkAssembler, isPiRpcChunkFrame, piRpcChunkingEnabled, type PiRp
 import { createStdinCloseKiller } from "./runtime-stdin-close.js";
 import { PiObservationalMemoryTextRedactor } from "./pi-observational-memory.js";
 import { redactPiObservationalMemory, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
-import { canRetainTerminalResult, observeRuntimeProcesses } from "./runtime-process-diagnostic.js";
+import { canRetainTerminalResult, observeRuntimeProcesses, ptyCheckpointOutputBlocksCapture, ptyTransportFailureCode } from "./runtime-process-diagnostic.js";
 import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 import { MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE } from "./model-request-policy.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
@@ -40,11 +40,9 @@ import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-war
 import { classifyCliSessionResumeError, runtimeErrorText } from "./runtime-error-classification.js";
 import { materializePrivateJobFiles, privateCredentialEnvironment } from "./private-job-files.js";
 import { nativeHumanSessionPath, projectNativeHumanSession, type NativeHumanSession } from "./human-session-import.js";
-
 export { classifyCliSessionResumeError, type CliSessionResumeReason } from "./runtime-error-classification.js";
 export type ReasoningEffort = string;
 export { createStdinCloseKiller, DEFAULT_STDIN_CLOSE_KILL_MS } from "./runtime-stdin-close.js";
-
 export interface RealAgentSpec {
   /** Scheduler-owned, bounded and filtered conversation from an acknowledged human checkpoint. */
   humanSession?: NativeHumanSession;
@@ -110,6 +108,8 @@ export interface RealAgentSpec {
   onEvent?: (event: Record<string, unknown>) => void;
   /** Trusted host observations. CLI output never invokes this callback. */
   onProcessDiagnostic?: (observation: import("./runtime-process-diagnostic.js").RuntimeProcessObservation) => Promise<void>;
+  /** Host-only checkpoint capture before runtime-home removal. Never retry the old process. */
+  onPtyCheckpoint?: (input: { sessionId:string; readSession:()=>Promise<SessionBundle> }) => Promise<void>;
   /** 上下文压缩摘要；不得携带原始 prompt 或 provider 原文。可返回更新后的身份。 */
   onContextEvent?: (event: Record<string, unknown>) => void | ContextIdentity | Promise<void | ContextIdentity>;
   /** 恢复前由调度器冻结的上下文身份。 */
@@ -133,7 +133,6 @@ export interface RealAgentSpec {
    */
   stdinCloseKillMs?: number;
 }
-
 export interface RealAgentResult {
   text: string;
   files: Record<string, string>;
@@ -150,7 +149,6 @@ export interface RealAgentResult {
   /** Scheduler 管理的语义失败详情；不携带任意 Error 字段。 */
   errorDetails?: RuntimeErrorDetails;
 }
-
 export interface RuntimeErrorDetails {
   code: "event_rate_limited";
   metadata?: {
@@ -160,7 +158,6 @@ export interface RuntimeErrorDetails {
     window_seconds?: number;
   };
 }
-
 export type ObservedSessionIdentity = { sessionId: string; sessionFile?: string };
 
 export function mergeObservedSessionIdentity(
@@ -373,9 +370,6 @@ async function readSandboxFileText(host: Pick<RuntimeHost, "run">, filePath: str
   }
   return res.stdout;
 }
-const RUNTIME_DIR = "/workspace/.deepsonar";
-const RUNTIME_HOME = "/workspace/.deepsonar-home";
-const CLAUDE_DIR = `${RUNTIME_HOME}/.claude`;
 
 /** 系统拥有的可写 CLI 环境；不依赖镜像继承的 HOME（非 root 镜像常仍错误指向 /root）。 */
 export function runtimeCliEnv(env: Record<string, string>): Record<string, string> {
@@ -431,146 +425,8 @@ function yamlScalar(value: string): string {
   return JSON.stringify(value);
 }
 
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-
-function safeComponentName(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`拒绝 ${label}：名称不能为空`);
-  }
-  if (CONTROL_CHAR_RE.test(value)) {
-    throw new Error(`拒绝 ${label}：名称含 NUL/control 字符`);
-  }
-  const slashed = value.replaceAll("\\", "/");
-  if (
-    slashed.startsWith("/") ||
-    path.posix.isAbsolute(slashed) ||
-    /^[A-Za-z]:/.test(slashed)
-  ) {
-    throw new Error(`拒绝 ${label}：名称不能是绝对路径`);
-  }
-  if (slashed.includes("/")) {
-    throw new Error(`拒绝 ${label}：名称不能包含路径分隔符`);
-  }
-  if (slashed === "." || slashed === "..") {
-    throw new Error(`拒绝 ${label}：名称不能是 . 或 ..`);
-  }
-  return slashed;
-}
-
-function safeRelativeSkillFile(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`拒绝 ${label}：文件路径不能为空`);
-  }
-  if (CONTROL_CHAR_RE.test(value)) {
-    throw new Error(`拒绝 ${label}：文件路径含 NUL/control 字符`);
-  }
-  const slashed = value.replaceAll("\\", "/");
-  if (slashed.startsWith("/") || path.posix.isAbsolute(slashed) || /^[A-Za-z]:/.test(slashed)) {
-    throw new Error(`拒绝 ${label}：文件路径不能是绝对路径`);
-  }
-  const segments = slashed.split("/");
-  if (segments.some((segment) => segment === "..")) {
-    throw new Error(`拒绝 ${label}：文件路径不得包含 ..`);
-  }
-  if (slashed.endsWith("/")) {
-    throw new Error(`拒绝 ${label}：文件路径不能指向目录`);
-  }
-  const normalized = path.posix.normalize(slashed);
-  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../")) {
-    throw new Error(`拒绝 ${label}：文件路径归一化后越界`);
-  }
-  return normalized;
-}
-
-function strictChildPath(parent: string, child: string, label: string): string {
-  const root = path.posix.resolve(parent);
-  const resolved = path.posix.resolve(child);
-  if (resolved === root || !resolved.startsWith(`${root}/`)) {
-    throw new Error(`拒绝 ${label}：归一化后不在 ${root} 子树内`);
-  }
-  return resolved;
-}
-
-function commandMaterializationPath(name: unknown): string {
-  const safeName = safeComponentName(name, "command.name");
-  return strictChildPath(
-    `${CLAUDE_DIR}/commands`,
-    path.posix.join(`${CLAUDE_DIR}/commands`, `${safeName}.md`),
-    "command.name",
-  );
-}
-
-function subAgentMaterializationPath(name: unknown): string {
-  const safeName = safeComponentName(name, "subAgent.name");
-  return strictChildPath(
-    `${CLAUDE_DIR}/agents`,
-    path.posix.join(`${CLAUDE_DIR}/agents`, `${safeName}.md`),
-    "subAgent.name",
-  );
-}
-
-export function skillMaterializationPath(
-  name: unknown,
-  rel: unknown,
-  provider: RealAgentSpec["provider"] = "claude-code",
-): string {
-  const safeName = safeComponentName(name, "embedded skill.name");
-  const skillsRoot = provider === "dsh"
-    ? `${RUNTIME_HOME}/.dsh/skills`
-    : provider === "pi"
-      ? `${RUNTIME_HOME}/.pi/agent/skills`
-      : `${CLAUDE_DIR}/skills`;
-  const root = strictChildPath(
-    skillsRoot,
-    path.posix.join(skillsRoot, safeName),
-    "embedded skill.name",
-  );
-  const safeRel = safeRelativeSkillFile(rel, "embedded skill file");
-  return strictChildPath(root, path.posix.join(root, safeRel), "embedded skill file");
-}
-
-function materializationPaths(
-  spec: Pick<RealAgentSpec, "commands" | "subAgents" | "skills"> &
-    Partial<Pick<RealAgentSpec, "provider">>,
-): string[] {
-  const provider = spec.provider ?? "claude-code";
-  const paths: string[] = [];
-  for (const command of spec.commands ?? []) {
-    paths.push(commandMaterializationPath(command.name));
-  }
-  for (const sub of spec.subAgents ?? []) {
-    paths.push(subAgentMaterializationPath(sub.name));
-  }
-  for (const skill of spec.skills ?? []) {
-    const safeName = safeComponentName(skill.name, "skill.name");
-    if (!("files" in skill)) continue; // repo skill is refused at materialize (#615)
-    if (!skill.files || typeof skill.files !== "object" || Array.isArray(skill.files)) {
-      throw new Error(`拒绝 embedded skill ${safeName}：files 必须是对象`);
-    }
-    for (const rel of Object.keys(skill.files)) {
-      paths.push(skillMaterializationPath(safeName, rel, provider));
-    }
-  }
-  return paths;
-}
-
-function duplicatePaths(paths: string[]): string[] {
-  const seen = new Set<string>();
-  const collisions = new Set<string>();
-  for (const target of paths) {
-    if (seen.has(target)) collisions.add(target);
-    seen.add(target);
-  }
-  return [...collisions].sort();
-}
-
-/** Return duplicate normalized local component paths before any upload happens. */
-export function materializationPathCollisions(
-  spec: Pick<RealAgentSpec, "commands" | "subAgents" | "skills"> &
-    Partial<Pick<RealAgentSpec, "provider">>,
-): string[] {
-  return duplicatePaths(materializationPaths(spec));
-}
+import { RUNTIME_DIR, RUNTIME_HOME, commandMaterializationPath, duplicatePaths, materializationPaths, skillMaterializationPath, subAgentMaterializationPath} from "./runtime-agent-paths.js";
+export { materializationPathCollisions, skillMaterializationPath } from "./runtime-agent-paths.js";
 
 /**
  * claude CLI 的本地组件文件（替代 SDK daemon setup 的产物上传）：
@@ -1462,6 +1318,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     await disposeSource();
     throw error;
   }
+  let checkpointBlocked = false;
   let semanticError: string | undefined;
   const semanticToolState = createSemanticToolState();
   const runtimeWarnings = createRuntimeWarningReporter(adapter, spec.onWarning, value => redactSecretValues(value, secretValues));
@@ -1477,7 +1334,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   let terminalOutcome: RealAgentResult["terminalOutcome"];
   let runnerErrorSource: RealAgentResult["runnerErrorSource"];
   let semanticErrorDetails: RuntimeErrorDetails | undefined;
-  let nudgesLeft = 3;
+  const maxCompletionNudges = 3;
+  let nudgesLeft = maxCompletionNudges;
   const piRecovery = spec.provider === "pi" ? new PiLengthRecovery(spec.modelBudget,
     value => redactToolTelemetry(redactRuntimeSecrets(value, secretValues), undefined, 0, secretValues)) : undefined;
   let piRecoveryStopped = false;
@@ -1548,6 +1406,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     throw new Error(attemptTerminalResult.errorDetail);
   };
   const performPiRecovery = async (action: PiRecoveryAction): Promise<void> => {
+    checkpointBlocked = true;
     if (!piRecovery || !piDriver || piRecoveryStopped) return;
     const outcome = await piRecovery.perform(action, { guard: spec.recoveryGuard, completionGate: spec.completionGate,
       emit: recoveryEvent, state: () => piDriver!.queryState(),
@@ -1626,6 +1485,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             if (!line) continue;
             const parsedLine = piFramer ? { parsed: parsePiJsonlRecord(line, piFramer.limit) } : parseRuntimeLine(line);
             if (!parsedLine.parsed) {
+              checkpointBlocked = true;
               if (parsedLine.warning) spec.onWarning?.(parsedLine.warning);
               continue; // CLI 的非 JSON 噪音行；后续合法行继续处理
             }
@@ -1637,6 +1497,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               record = reassembled;
               recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
             }
+            if (spec.onPtyCheckpoint && ptyCheckpointOutputBlocksCapture(record)) checkpointBlocked = true;
             const rawParsed = piFramer && recordBytes > PI_RPC_INLINE_BYTES
               ? await piDriver!.whileCapturing(() => piOutput.prepare(record!, recordBytes))
               : record;
@@ -1654,7 +1515,14 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               await performPiRecovery(recoveryAction);
               continue;
             }
-            for (const parsed of decodedEvents) {
+            for (const event of decodedEvents) {
+              let parsed = event;
+              const emptyStop = event.type === "agent_settled" && adapterState.piMessageOutput?.stopWithoutOutput;
+              if (emptyStop && spec.completionGate?.() !== true) {
+                const code = "PI_MODEL_RESPONSE_WITHOUT_OUTPUT";
+                recoveryEvent(code, { stop_reason: "stop", content_shape: emptyStop, completion_nudges_used: maxCompletionNudges - nudgesLeft });
+                parsed = { type: "result", subtype: "error", is_error: true, result: `${code}: stop_reason=stop content=${emptyStop}` };
+              }
               if (parsed.type === "agent_settled" && piRecovery?.truncated && !adapterState.failed && spec.completionGate?.() !== true) {
                 recoveryEvent("PI_RESPONSE_TRUNCATED");
                 await performPiRecovery(piRecovery.begin());
@@ -1690,6 +1558,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               }
               const outcome = mapCliEvent(parsed, (e) => {
                 const safeEvent = redactToolTelemetry(e, undefined, 0, secretValues) as Record<string, unknown>;
+                if (String(safeEvent.type).startsWith("tool.call.")) checkpointBlocked = true;
                 spec.onEvent?.(safeEvent);
                 if (safeEvent.type === "tool.call.started") {
                   const input = safeEvent.input && typeof safeEvent.input === "object" ? safeEvent.input as Record<string, unknown> : {};
@@ -1702,6 +1571,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                   progressBuffer += safeEvent.delta as string;
                 }
               }, semanticToolState, secretValues);
+              if (outcome.warnings.length || outcome.isError !== undefined) checkpointBlocked = true;
               for (const warning of outcome.warnings) runtimeWarnings.warn(warning, rawParsed);
               // 首次捕获后保持 session ID 不变；恢复进程只能继续原会话，不能把
               // 后续输出中的其他 ID 提升为新的恢复目标。
@@ -1798,7 +1668,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         };
       }
       const processErrorText = processError
-        ? [runtimeErrorText(processError), attemptStderrTail].filter(Boolean).join(": ")
+        ? ptyTransportFailureCode(processError) ?? [runtimeErrorText(processError), attemptStderrTail].filter(Boolean).join(": ")
         : undefined;
       const attemptOutcome: TerminalProcessOutcome = semanticError
         ? { observed: false }
@@ -1874,6 +1744,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         }
       }
       if (!resumedExec) break;
+      checkpointBlocked = true;
       exec = resumedExec;
       if (spec.provider === "pi") {
         resetPiTurn();
@@ -1929,16 +1800,27 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       // 文件不存在 = agent 没写，容忍
     }
   }
+  // The host can seal the failed owner before runtime-home removal.
+  const readSession = () => CLI_SESSION_ADAPTERS[spec.provider].exportSession({
+    run: command => host.run(command, { timeoutMs: 20_000, env: cliEnv }),
+    readText: filePath => readSandboxFileText(host, filePath),
+  }, sessionId, sessionFile || undefined);
+  const termination = exec.getTerminationDiagnostic?.();
+  if (spec.onPtyCheckpoint && sessionId && !checkpointBlocked && !stdoutBuffer.length && !semanticError && !fatalOutputError
+    && runnerErrorSource === "process" && /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)/u.test(runError ?? "")
+    && termination?.source === "opensandbox_pty" && termination.phase === "stream"
+    && ["transport_error","transport_closed"].includes(termination.termination)
+    && !termination.host_kill_requested && !termination.close_requested && !termination.exit_frame?.valid) {
+    try {
+      await spec.onPtyCheckpoint({ sessionId, readSession });
+    } catch {
+      // A capture error must not replace the original transport failure.
+      spec.onEvent?.({ type: "runtime.diagnostic", code: "PTY_CHECKPOINT_CAPTURE_FAILED" });
+    }
+  }
   // 在沙箱销毁前按 CLI 专属规则归档原始 Session。捕获失败不覆盖 Agent 的主运行结果。
   const rawSession = sessionId
-    ? await CLI_SESSION_ADAPTERS[spec.provider].exportSession(
-        {
-          run: (command) => host.run(command, { timeoutMs: 20_000, env: cliEnv }),
-          readText: (filePath) => readSandboxFileText(host, filePath),
-        },
-        sessionId,
-        sessionFile || undefined,
-      ).catch((error) => ({
+    ? await readSession().catch((error) => ({
         cli: spec.provider,
         sessionId,
         artifacts: [],

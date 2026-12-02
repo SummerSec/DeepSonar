@@ -13,10 +13,10 @@ const { DEFAULT_FINDING_PROTOCOL } = await import("./finding-protocol.js");
 const { config } = await import("./config.js");
 export const jobId = randomUUID();
 export const attemptId = randomUUID();
-const projectId = randomUUID();
+export const projectId = randomUUID();
 const canvasId = randomUUID();
 export const rootId = randomUUID();
-const operations = ["mark_job_done", "request_human", "submit_hub_decision", "publish_shared_asset", "list_shared_assets"];
+const operations = ["mark_job_done", "request_human", "submit_plan", "submit_hub_decision", "publish_shared_asset", "list_shared_assets"];
 const snapshot = {
   name: "audit", role_kind: "role", agent_cli: "claude-code",
   model_budget: undefined as import("@deepsonar/shared-types").ModelTokenBudget | undefined,

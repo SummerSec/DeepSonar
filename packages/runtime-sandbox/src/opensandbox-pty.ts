@@ -46,6 +46,8 @@ export interface WebSocketLike {
 export interface OpenSandboxPtyDeps {
   fetchImpl?: typeof fetch;
   openWebSocket?: (url: string, headers: Record<string, string>) => WebSocketLike;
+  /** 可注入单调时钟（默认 `performance.now`），供测试确定性验证观察窗口不计入连接时长。 */
+  nowMs?: () => number;
 }
 
 export function toWebSocketUrl(httpUrl: string): string {
@@ -114,6 +116,7 @@ export async function openOpenSandboxPty(
   deps: OpenSandboxPtyDeps = {},
 ): Promise<OpenSandboxExecHandle> {
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const nowMs = deps.nowMs ?? (() => performance.now());
   const secrets = [...Object.values(endpoint.headers), ...(input.diagnosticSecrets ?? [])].filter(Boolean);
   let phase: RuntimeProcessDiagnostic["phase"] = "create";
   let termination: RuntimeProcessDiagnostic["termination"] | undefined;
@@ -137,7 +140,7 @@ export async function openOpenSandboxPty(
     ...(serverError !== undefined ? { server_error: serverError } : {}),
     ...(serverErrorCode !== undefined ? { server_error_code: serverErrorCode } : {}),
     host_kill_requested: hostKillRequested, close_requested: closeRequested,
-    connection_lifetime_ms: connectionLifetimeMs(connectedAt, disconnectedAt),
+    connection_lifetime_ms: connectionLifetimeMs(connectedAt, disconnectedAt, nowMs()),
     ...(hostKillCaller ? { host_kill_caller: hostKillCaller } : {}),
   });
   const failure = (code?: string) => new RuntimeProcessFailure(
@@ -218,16 +221,17 @@ export async function openOpenSandboxPty(
     if (settleTimer) clearTimeout(settleTimer);
     for (const [type, listener] of listeners) ws.removeEventListener?.(type, listener);
     if (termination === "process_exit") chunks.push({ type: "exit", exitCode: exitFrame!.exit_code! });
-    // Freeze observations before local close; its event must not impersonate a peer close.
-    closeSocket();
+    // Freeze observations before local close. Disposal of a dead transport
+    // is not a host close request that caused the termination.
     finalDiagnostic = diagnostic();
+    closeSocket();
     wake();
     if (!opened) rejectOpen(failure());
   };
   const terminate = (source: RuntimeProcessDiagnostic["termination"]) => {
     if (done || termination) return;
     termination = source;
-    disconnectedAt ??= performance.now();
+    disconnectedAt ??= nowMs();
     if (connectTimer) clearTimeout(connectTimer);
     settleTimer = setTimeout(finish, PTY_TERMINATION_OBSERVATION_MS);
   };
@@ -273,7 +277,7 @@ export async function openOpenSandboxPty(
   listen("open", () => {
     if (done || termination || opened) return;
     opened = true;
-    connectedAt = performance.now();
+    connectedAt = nowMs();
     phase = "stream";
     if (connectTimer) clearTimeout(connectTimer);
     resolveOpen();

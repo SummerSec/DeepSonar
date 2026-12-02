@@ -131,6 +131,68 @@ if (!testDatabaseUrl) {
         const { runCredentialRefusalDispatchFixture } = await import("./dispatch-credential-refusal.fixture.js");
         await runCredentialRefusalDispatchFixture(sql, projectId, roleName, baselineSnapshot);
       });
+      await t.test("#1181 Management creation requires authenticated human consent and never grants effect replay", async () => {
+        const { issueUserSession, hashPassword } = await import("./users.js");
+        const { readPtyContinuationConsent } = await import("./domains/job-lifecycle/pty-continuation-consent.js");
+        const secret=hashPassword(randomUUID());
+        const [adminUser]=await sql`INSERT INTO users(username,password_hash,password_salt,role,status)
+          VALUES('pty-consent-admin',${secret.hash},${secret.salt},'admin','active') RETURNING id`;
+        const [operator]=await sql`INSERT INTO users(username,password_hash,password_salt,role,status)
+          VALUES('pty-consent-operator',${secret.hash},${secret.salt},'operator','active') RETURNING id`;
+        const adminSession=await issueUserSession(String(adminUser.id)), operatorSession=await issueUserSession(String(operator.id));
+        const body={project_id:projectId,type:"explore",title:"offline checkpoint consent fixture",
+          payload:{content:"Inspect only the supplied offline fixture.",network_policy:{allow_egress:false}},
+          pty_continuation:"checkpoint_once"};
+        const counts=async()=>({
+          jobs:(await sql`SELECT id FROM jobs WHERE project_id=${projectId}`).length,
+          canvases:(await sql`SELECT id FROM canvases WHERE project_id=${projectId}`).length,
+        });
+        const before=await counts();
+        for(const headers of [{},{authorization:"Bearer "+operatorSession.token}]) {
+          const denied=await app.inject({method:"POST",url:"/jobs",headers,payload:body});
+          assert.equal(denied.statusCode,403,denied.payload);
+          assert.equal(denied.json().error_code,"PTY_CONTINUATION_CONSENT_DENIED");
+          assert.deepEqual(await counts(),before);
+        }
+        const headers={authorization:"Bearer "+adminSession.token};
+        const denied=await app.inject({method:"POST",url:"/jobs",headers,payload:{...body,type:roleName}});
+        assert.equal(denied.statusCode,409,denied.payload);
+        assert.deepEqual(await counts(),before);
+        for(const key of ["runtime_evidence","runtime_activity","dispatched_prompt"]) {
+          const reserved=await app.inject({method:"POST",url:"/jobs",headers,
+            payload:{...body,payload:{...body.payload,[key]:"untrusted"}}});
+          assert.equal(reserved.statusCode,409,reserved.payload);
+          assert.equal(reserved.json().error_code,"PTY_CONTINUATION_CONSENT_DENIED");
+          assert.deepEqual(await counts(),before);
+        }
+        const [exploreConfig]=await sql`SELECT rc.id,rc.agent_cli,rc.model FROM role_configs rc JOIN agent_roles r ON r.id=rc.role_id
+          WHERE r.name='explore' AND rc.project_id IS NULL`;
+        assert.ok(exploreConfig);
+        try {
+          await sql`UPDATE role_configs SET agent_cli='claude-code',model='model-a' WHERE id=${exploreConfig.id}`;
+          const accepted=await app.inject({method:"POST",url:"/jobs",headers,payload:body});
+          assert.equal(accepted.statusCode,201,accepted.payload);
+          const id=String(accepted.json().id);
+          const consent=await readPtyContinuationConsent(sql,id);
+          assert.ok(consent);
+          assert.equal(consent.actor_user_id,String(adminUser.id));
+          const [created]=await sql`SELECT status,agent_snapshot_json FROM jobs WHERE id=${id}`;
+          assert.equal(created.status,"pending");
+          assert.equal(created.agent_snapshot_json.job_replay_policy.replay_policy,"never");
+          assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${id}`).length,0);
+          // Explicit successful rerun is not an automatic recovery; it must
+          // invalidate the original consent and never add an Attempt by itself.
+          await sql`UPDATE jobs SET status='failed',finished_at=now() WHERE id=${id}`;
+          const manual=await app.inject({method:"POST",url:"/jobs/"+id+"/rerun-current",headers});
+          assert.equal(manual.statusCode,200,manual.payload);
+          assert.equal(await readPtyContinuationConsent(sql,id),null);
+          assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${id}`).length,0);
+          await sql`UPDATE jobs SET status='cancelled',finished_at=now() WHERE id=${id}`;
+        } finally {
+          await sql`UPDATE role_configs SET agent_cli=${exploreConfig.agent_cli},model=${exploreConfig.model}
+            WHERE id=${exploreConfig.id}`;
+        }
+      });
       const attemptIdentity = (
         snapshot: Awaited<ReturnType<typeof currentSnapshot>>,
       ) => ({
@@ -424,6 +486,7 @@ if (!testDatabaseUrl) {
       // read-only: migration must use the explicit governed recovery operation.
       const legacySnapshot = { ...baselineSnapshot };
       delete legacySnapshot.gateway_provider_binding;
+      delete legacySnapshot.job_replay_policy;
       const legacyJob = await insertJob({ status: "failed", snapshot: legacySnapshot });
       const legacyRefused = await post(String(legacyJob.id), "resume");
       assert.equal(legacyRefused.statusCode, 409, legacyRefused.payload);
@@ -439,6 +502,9 @@ if (!testDatabaseUrl) {
       assert.equal(legacyReady.id, legacyJob.id);
       assert.equal(legacyReady.status, "pending");
       assert.deepEqual(legacyReady.agent_snapshot_json.gateway_provider_binding, baselineSnapshot.gateway_provider_binding);
+      assert.equal(legacyReady.agent_snapshot_json.job_replay_policy, undefined, "actual rerun-current cannot backfill historical replay authority");
+      assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${String(legacyJob.id)}`).length, 0);
+      assert.equal((await sql`SELECT id FROM job_tokens WHERE job_id=${String(legacyJob.id)}`).length, 0);
       // This fixture has never run and has no effects or repair receipts. It is
       // not evidence that an unknown-effect execution can safely be replayed.
       await sql`UPDATE jobs SET status='cancelled',finished_at=now() WHERE id=${String(legacyJob.id)}`;
@@ -603,9 +669,11 @@ if (!testDatabaseUrl) {
         SELECT status, phase, outcome_json, error, finished_at, updated_at
         FROM job_attempts WHERE id = ${String(oldAttempt.id)}`;
       await sql`UPDATE role_configs SET model = 'model-current', version = version + 1 WHERE id = ${roleConfigId}`;
+      const stateBeforeBlockedRerun = await recoveryState(rerunJobId);
       const blocked = await post(rerunJobId, "rerun-current");
       assert.equal(blocked.statusCode, 409, blocked.payload);
       assert.equal(blocked.json().error_code, "REPAIR_EFFECT_UNRESOLVED");
+      assert.deepEqual(await recoveryState(rerunJobId), stateBeforeBlockedRerun, "unknown-effect refusal must preserve original Job, budget and execution history");
       const { settleEffectByOperator } = await import("./domains/job-attempt/reconcile-effects-runner.js");
       const [unknownEffect] = await sql`SELECT id FROM job_attempt_effects
         WHERE attempt_id=${String(oldAttempt.id)} AND effect_id='agent-run'`;
@@ -628,6 +696,9 @@ if (!testDatabaseUrl) {
       assert.equal(rerunRow.canvas_id, canvasId);
       assert.deepEqual(rerunRow.payload_json, { marker: "keep-payload", related_finding_ids: [] });
       assert.equal(rerunRow.agent_snapshot_json.model, "model-current");
+      assert.deepEqual(rerunRow.agent_snapshot_json.job_replay_policy, baselineSnapshot.job_replay_policy,
+        "actual rerun preserves the creation declaration without upgrading it");
+      assert.equal(rerunRow.agent_snapshot_json.job_replay_policy?.replay_policy, "never");
       assert.notDeepEqual(rerunRow.agent_snapshot_json, baselineSnapshot);
       for (const field of [
         "sandbox_id",
@@ -680,6 +751,7 @@ if (!testDatabaseUrl) {
         WHERE job_id = ${rerunJobId} ORDER BY attempt_no`;
       assert.deepEqual(rerunAttempts.map((attempt) => Number(attempt.attempt_no)), [1, 2]);
       assert.deepEqual(rerunAttempts.map((attempt) => attempt.status), ["interrupted", "active"]);
+      assert.ok((await sql`SELECT replay_policy FROM job_attempts WHERE job_id=${rerunJobId}`).every(row => row.replay_policy === "never"));
       await attemptModule.settleAttemptTerminal(sql, rerunJobId, "succeeded", { reason: "fixture" });
       await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ${rerunJobId}`;
 

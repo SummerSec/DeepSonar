@@ -6,6 +6,7 @@ import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { recordJobSharedAssets } from "./domains/shared-assets/index.js";
 import { sha256 } from "./domains/project-knowledge/types.js";
 import { isolateKnowledgeJob } from "./domains/project-knowledge/job-isolation.js";
+import { recordPtyContinuationConsent } from "./domains/job-lifecycle/pty-continuation-consent.js";
 
 /** Shared insert primitive. The caller owns snapshot admission and the complete transaction. */
 export async function persistPreparedJob(
@@ -26,6 +27,9 @@ export async function persistPreparedJob(
     priority, payload_json: payload as never, timeout_sec: knobs.timeoutSec,
     followup_depth: input.followupDepth ?? 0, ingress_key: input.ingressKey ?? null,
   })} RETURNING *`;
+  if (input.ptyContinuationConsentActorId !== undefined) {
+    await recordPtyContinuationConsent(tx, created, input.ptyContinuationConsentActorId);
+  }
   await recordJobSharedAssets(tx, String(created.id), snapshotWithKnobs.shared_assets ?? []);
   return { created, snapshotWithKnobs };
 }

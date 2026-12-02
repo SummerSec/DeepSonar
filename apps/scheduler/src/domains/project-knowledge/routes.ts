@@ -4,7 +4,7 @@ import { TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import { audit } from "../../audit.js";
 import { actorHasScope, type Actor } from "../../auth.js";
 import { readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
-import { knowledgeEligibility, type Eligibility } from "./eligibility.js";
+import { knowledgeEligibility, resolveRetirementEffectiveAt, type Eligibility } from "./eligibility.js";
 import { sql } from "../../db.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
@@ -223,7 +223,7 @@ async function readVersionEligibility(db: Db, projectId: string,
   const out = new Map<string, KnowledgeEligibility>();
   if (!versionIds.length) return out;
   // 评审 r2：闲置从「启用日与版本落地日的较晚者」起算；版本落地时间单独取，旧条目上的新版本不继承旧年龄。
-  const [usageRows, versionRows] = await Promise.all([
+  const [usageRows, versionRows, settingsRows] = await Promise.all([
     db<Array<{ version_id: string; negative_tasks: number; last_success: Date | null; feedback_total: number }>>`
       SELECT u.version_id,
              count(DISTINCT COALESCE(j.budget_owner_job_id, u.job_id)) FILTER (
@@ -232,7 +232,12 @@ async function readVersionEligibility(db: Db, projectId: string,
                WHERE u.feedback_json->>'outcome'='failure'
                  AND u.feedback_json->>'next_action'='retire'
                  AND COALESCE(btrim(u.feedback_json->>'reason'), '') <> '')::int AS negative_tasks,
-             max(u.created_at) FILTER (WHERE u.feedback_json->>'outcome'='success') AS last_success,
+             -- #1321：只用反馈自身记录的时间，usages.created_at 是读取时间，不能当成功反馈时间；
+             -- 缺 recorded_at（旧记录）则视为没有可信时间，分析侧保持 unproven。
+             max(CASE WHEN u.feedback_json->>'outcome'='success'
+                       AND u.feedback_json->>'recorded_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+                       AND pg_input_is_valid(u.feedback_json->>'recorded_at', 'timestamptz')
+                      THEN (u.feedback_json->>'recorded_at')::timestamptz END) AS last_success,
              count(*) FILTER (WHERE u.feedback_json IS NOT NULL)::int AS feedback_total
       FROM project_knowledge_usages u
       JOIN jobs j ON j.id=u.job_id AND j.project_id=u.project_id
@@ -242,7 +247,14 @@ async function readVersionEligibility(db: Db, projectId: string,
     db<Array<{ id: string; created_at: Date }>>`
       SELECT id, created_at FROM project_knowledge_versions
       WHERE project_id=${projectId} AND id = ANY(${versionIds}::uuid[])`,
+    // #1321：启用日来自平台记录（global_settings.rules_json.knowledge_retirement_enabled_at）。
+    // 缺失或形状不对时 resolveRetirementEffectiveAt 回退常量并把结论标成未核实。
+    db<Array<{ rules_json: Record<string, unknown> | null }>>`
+      SELECT rules_json FROM global_settings WHERE id = 'global'`,
   ]);
+  const effectiveAt = resolveRetirementEffectiveAt(
+    settingsRows[0]?.rules_json?.knowledge_retirement_enabled_at,
+  );
   const created = new Map(versionRows.map(row => [String(row.id), new Date(row.created_at)]));
   const aggregated = new Map(usageRows.map(row => [String(row.version_id), row]));
   for (const versionId of versionIds) {
@@ -252,6 +264,7 @@ async function readVersionEligibility(db: Db, projectId: string,
       versionCreatedAt: created.get(versionId) ?? null,
       lastSuccessAt: row?.last_success ? new Date(row.last_success) : null,
       hasFeedback: Number(row?.feedback_total ?? 0) > 0,
+      effectiveAt,
     }));
   }
   return out;

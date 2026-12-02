@@ -85,6 +85,16 @@ export function runtimeProcessFailure(error: unknown, depth = 0): RuntimeProcess
   return undefined;
 }
 
+/** Only a typed, adapter-owned PTY failure can supply this stable primary code.
+ * Stderr and generic Error names/messages remain diagnostic, not retry authority. */
+export function ptyTransportFailureCode(error: unknown): "OPENSANDBOX_PTY_TRANSPORT_ERROR" | "OPENSANDBOX_PTY_TRANSPORT_CLOSED" | undefined {
+  const failure = runtimeProcessFailure(error);
+  if (failure?.diagnostic.source !== "opensandbox_pty" || failure.diagnostic.phase !== "stream") return undefined;
+  if (failure.diagnostic.termination === "transport_error" && failure.code === "OPENSANDBOX_PTY_TRANSPORT_ERROR") return failure.code;
+  if (failure.diagnostic.termination === "transport_closed" && failure.code === "OPENSANDBOX_PTY_TRANSPORT_CLOSED") return failure.code;
+  return undefined;
+}
+
 export function canRetainTerminalResult(
   error: unknown,
   terminalResult: { isError?: boolean } | undefined,
@@ -177,4 +187,29 @@ export function observeRuntimeProcesses(
       };
     },
   };
+}
+
+// First checkpoint cohort is text-only. An archive is not a substitute for
+// positive tool/terminal observations in the live host stream. Inspect before
+// normalization (which may drop partial tool frames or compact large records).
+// Absence of such observations is NOT a proof of effect idempotence.
+export function ptyCheckpointOutputBlocksCapture(record: Record<string, unknown>): boolean {
+  const obj = (v: unknown): Record<string, unknown> =>
+    v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+  const tool = (v: unknown) => /tool|function_call/i.test(String(v ?? ""));
+  const messageBlocks = (v: unknown): boolean => {
+    const m = obj(v);
+    return tool(m.role) || tool(m.stop_reason) || tool(m.stopReason) ||
+      (Array.isArray(m.content) && m.content.some(block => tool(obj(block).type)));
+  };
+  const type = String(record.type ?? "");
+  if (tool(type) || ["result", "agent_end", "agent_settled", "turn_end"].includes(type)) return true;
+  if (messageBlocks(record.message) || messageBlocks(record)) return true;
+  const event = obj(record.event);
+  const delta = obj(event.delta);
+  const assistantEvent = obj(record.assistantMessageEvent);
+  return tool(event.type) || tool(obj(event.content_block).type) || tool(delta.type) || delta.type === "input_json_delta" ||
+    tool(delta.stop_reason) || messageBlocks(event.message) ||
+    tool(assistantEvent.type) || assistantEvent.toolCall != null ||
+    messageBlocks(assistantEvent.message);
 }

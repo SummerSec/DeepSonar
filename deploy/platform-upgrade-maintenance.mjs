@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 
-const STEPS = ['prepareIdentity', 'pauseAndDrain', 'fence', 'backup', 'candidate', 'rebuild', 'configurePreparing', 'startPreparing', 'verifyPreparing', 'activate', 'verifyActive'];
+const STEPS = ['prepareIdentity', 'pauseAndDrain', 'fence', 'backup', 'candidate', 'rebuild', 'configurePreparing', 'startPreparing', 'verifyPreparing', 'activate', 'verifyActive', 'startActiveBackup'];
 const stable = value => JSON.stringify(value, (_key, item) => item && !Array.isArray(item) && typeof item === 'object' ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
 const fail = code => Object.assign(new Error(code), {code});
 const validPlan = plan => plan && typeof plan.plan_hash === 'string' && /^[a-f0-9]{64}$/.test(plan.plan_hash) && Array.isArray(plan.risks) && Array.isArray(plan.blocking_errors);
@@ -81,7 +81,9 @@ export async function runMaintenanceUpgrade(io, {action, target, approvedPlanHas
       await persist({status: 'active_repair', activation: actual, intent: 'verifyActive'});
       const receipt = await io.verifyActive(state);
       if (receipt?.ok !== true) throw fail('ACTIVE_VERIFICATION_FAILED');
-      await persist({status: 'complete', intent: null, receipts: {...state.receipts, verifyActive: receipt}});
+      await persist({intent: 'startActiveBackup', receipts: {...state.receipts, verifyActive: receipt}});
+      const backup = await io.startActiveBackup(state);
+      await persist({status: 'complete', intent: null, receipts: {...state.receipts, startActiveBackup: backup}});
       return {status: state.status, generation: state.generation, activation: actual};
     }
     // Even previously completed steps are re-entered: each actor must revalidate
