@@ -333,19 +333,50 @@ export async function sealPtyCheckpoint(db:typeof sql,input:Capture):Promise<boo
  * This is not a successor grant: the consumer must atomically claim a new
  * execution and revalidate that owner before uploading or importing anything. */
 export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner):Promise<Material|null> {
+  return loadPtyCheckpointMaterial(db,input,true);
+}
+
+/**
+ * #1181：同一份封存材料，但**不重跑旧终态谓词**。
+ *
+ * 为什么需要它：新 Attempt 领取后 `captureBoundary(...,true)` 必然为假
+ * （要求 attempt_no=1、无更新 Attempt、job.sandbox_id 为空），所以后继
+ * 无法用上面的入口读材料。这里改为只用不可变封存凭据 + 精确身份判定：
+ * 唯一一条 `PTY_CHECKPOINT_ACTION` 审计、manifest 摘要与
+ * `controlInputDigest(manifest)` 一致，且 manifest 里的
+ * job/attempt/sandbox/session 与调用方给的 Owner 逐项相等。
+ *
+ * 它**不是**后继授权：调用方仍必须先拿到独立的一次性后继许可，
+ * 才能据此落盘。
+ */
+export async function readPtyCheckpointSealed(db:typeof sql,input:Owner):Promise<Material|null> {
+  return loadPtyCheckpointMaterial(db,input,false);
+}
+
+async function sealedProjectId(db:typeof sql,input:Owner):Promise<string|null> {
+  const [row]=await db`SELECT project_id FROM jobs WHERE id=${input.jobId}`;
+  return row?.project_id?String(row.project_id):null;
+}
+
+async function loadPtyCheckpointMaterial(db:typeof sql,input:Owner,requireOldOwnerBoundary:boolean):Promise<Material|null> {
   try {
-    const current=await captureBoundary(db,input,true);
-    if(!current) return null;
-    const rows=await db`SELECT after_json FROM audit_logs WHERE project_id=${current.project_id}
+    const current=requireOldOwnerBoundary?await captureBoundary(db,input,true):null;
+    if(requireOldOwnerBoundary&&!current) return null;
+    const projectId=current?current.project_id:await sealedProjectId(db,input);
+    if(!projectId) return null;
+    const rows=await db`SELECT after_json FROM audit_logs WHERE project_id=${projectId}
       AND resource_type='job' AND resource_id=${input.jobId} AND action=${PTY_CHECKPOINT_ACTION}
       AND actor_type='system' AND actor_id='scheduler' AND result='ok' LIMIT 2`;
     if(rows.length!==1) return null;
     const receipt=rows[0].after_json,parsed=Manifest.safeParse(receipt?.manifest);
     if(!parsed.success||receipt.manifest_sha256!==controlInputDigest(parsed.data)) return null;
     const manifest=parsed.data;
-    for(const [key,value] of Object.entries(current)) {
-      if(manifest[key as keyof Manifest]!==value) return null;
-    }
+    if(current) {
+      for(const [key,value] of Object.entries(current)) {
+        if(manifest[key as keyof Manifest]!==value) return null;
+      }
+    } else if(manifest.job_id!==input.jobId||manifest.attempt_id!==input.attemptId
+      ||manifest.sandbox_id!==input.sandboxId||manifest.session_id!==input.sessionId) return null;
     const dir=directory(input.jobId,input.attemptId,manifest.checkpoint_id);
     const content=(await readBlob(dir,manifest.session)).toString("utf8");
     const projected=projectNativeHumanSession(manifest.cli,manifest.adapter_version,manifest.session_id,content);

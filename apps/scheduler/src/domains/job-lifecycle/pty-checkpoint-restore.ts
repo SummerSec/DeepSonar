@@ -1,7 +1,7 @@
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { createHash } from "node:crypto";
 
-import { readPtyCheckpointMaterial } from "./pty-checkpoint.js";
+import { readPtyCheckpointMaterial, readPtyCheckpointSealed } from "./pty-checkpoint.js";
 
 /**
  * #1181：把宿主封存的 PTY 断点还原成「新 Attempt 可以落盘的东西」。
@@ -110,7 +110,8 @@ export async function restorePtyCheckpoint(
   db: Parameters<typeof readPtyCheckpointMaterial>[0],
   input: Parameters<typeof readPtyCheckpointMaterial>[1],
 ): Promise<RestoredPtyCheckpoint | null> {
-  const material = await readPtyCheckpointMaterial(db, input).catch(() => null);
+  // 用不重跑旧终态谓词的读取：新 Attempt 领取后 captureBoundary(true) 必然为假。
+  const material = await readPtyCheckpointSealed(db, input).catch(() => null);
   if (!material) return null;
   // Material 的 manifest 字段多于还原所需；结构子类型直接可赋值，无需断言。
   return materializePtyCheckpoint(material);
