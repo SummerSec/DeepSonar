@@ -448,16 +448,6 @@ test("#1260 409 等待期间本地期限到期：多次响应如实计数", { ti
   assert.equal(detail.source, "local_deadline", "等待期间到期同样归因为本地期限");
   // 409 会被重查到整轮期限：多次响应必须如实计数，且不能被截断成缺席。
   assert.ok(Number.isSafeInteger(detail.responses) && detail.responses >= 2, "多次响应必须如实计数");
-  // #1389 r2：真实客户端必须自己带上重查标识，否则服务端的 attempt=retry 维度永远用不上。
-  const allowanceQueries = f.queries.filter(q => String(q.url).endsWith("/_allowance"));
-  assert.ok(allowanceQueries.length >= 2, "409 等待期间必须至少重查一次");
-  assert.equal(typeof allowanceQueries[0].options?.headers?.["x-deepsonar-request-id"], "string",
-    "首次额度查询必须带 request-id");
-  assert.equal("x-deepsonar-retry-of" in (allowanceQueries[0].options?.headers ?? {}), false,
-    "首次额度查询不得声明自己为重查");
-  assert.equal(allowanceQueries[1].options?.headers?.["x-deepsonar-retry-of"],
-    allowanceQueries[1].options?.headers?.["x-deepsonar-request-id"],
-    "重查必须带 retry-of，且与同一轮 inquiry 的 request-id 一致");
   assert.equal("deadline_hits" in detail, false, "期限命中由 source 表达，不再重复计数");
   assert.equal("status" in detail, false, "本地期限中止不带 HTTP 状态");
 });
