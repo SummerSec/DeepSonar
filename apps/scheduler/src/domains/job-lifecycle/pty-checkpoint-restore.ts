@@ -65,12 +65,13 @@ export function checkpointPathProblem(path: string): string | null {
   return null;
 }
 
-function pathConflict(paths: readonly string[]): boolean {
-  const sorted = [...paths].sort();
-  return sorted.some((path, index) => {
-    const next = sorted[index + 1];
-    return next !== undefined && next.startsWith(`${path}/`);
-  });
+function pathConflict(paths: ReadonlySet<string>): boolean {
+  for (const path of paths) {
+    for (let separator = path.indexOf("/"); separator !== -1; separator = path.indexOf("/", separator + 1)) {
+      if (paths.has(path.slice(0, separator))) return true;
+    }
+  }
+  return false;
 }
 
 const MAX_RESTORE_FILES = 512;
@@ -122,7 +123,7 @@ export async function materializePtyCheckpoint(source: CheckpointSource | null):
     files.push({ path: file.path, mode: file.mode, bytes });
   }
 
-  if (pathConflict(manifest.files.map((file) => file.path))) return null;
+  if (pathConflict(seen)) return null;
 
   return {
     checkpointId: manifest.checkpoint_id,

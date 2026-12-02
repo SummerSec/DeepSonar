@@ -11,12 +11,13 @@ function source(overrides: {
   sessionContent?: string;
   sessionCli?: string;
   manifestCli?: string;
+  paths?: string[];
   duplicatePath?: boolean;
   declaredBytes?: number;
 } = {}): CheckpointSource & { uploads: Array<{ path: string; bytes: Buffer }> } {
   const payloads = overrides.files ?? [Buffer.from("restored notes\n")];
   const manifestFiles: SourceManifestFile[] = payloads.map((bytes, index) => ({
-    path: overrides.duplicatePath ? "notes.txt" : `notes-${index}.txt`,
+    path: overrides.paths?.[index] ?? (overrides.duplicatePath ? "notes.txt" : `notes-${index}.txt`),
     bytes: overrides.declaredBytes ?? bytes.length,
     sha256: sha(bytes),
     mode: 0o600 as const,
@@ -87,16 +88,11 @@ test("#1181 清单路径必须规范：拒绝绝对路径、`.`、`..`、重复�
     assert.equal(checkpointPathProblem(bad), "PTY_CHECKPOINT_PATH_INVALID", `${bad} 必须判为非法`);
   }
   assert.equal(checkpointPathProblem("notes-0.txt"), null);
-  // 目录前缀冲突：一个文件路径是另一个的前缀目录。
-  const conflict = source({ files: [Buffer.from("a"), Buffer.from("b")] });
-  const patched = {
-    ...conflict,
-    manifest: { ...conflict.manifest, files: [
-      { path: "dir", bytes: 1, sha256: sha(Buffer.from("a")), mode: 0o600 as const },
-      { path: "dir/inner.txt", bytes: 1, sha256: sha(Buffer.from("b")), mode: 0o600 as const },
-    ] },
-  };
-  assert.equal(await materializePtyCheckpoint(patched), null, "目录/文件前缀冲突必须拒绝");
+  const files = [Buffer.from("a"), Buffer.from("b"), Buffer.from("c")];
+  const conflict = source({ files, paths: ["dir", "dir-other", "dir/inner.txt"] });
+  assert.equal(await materializePtyCheckpoint(conflict), null, "排序后不相邻的目录/文件冲突也必须拒绝");
+  const noConflict = source({ files, paths: ["dir.txt", "dir-other", "dir/inner.txt"] });
+  assert.ok(await materializePtyCheckpoint(noConflict), "合法的同名前缀必须通过");
 });
 
 test("#1181 清单 mode 只接受 0o600 / 0o700", async () => {
