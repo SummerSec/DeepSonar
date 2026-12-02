@@ -60,6 +60,11 @@ async function setup(context: TestContext, paginated = false) {
       after: null, has_more: false, next_cursor: null };
     },
     factsPage: async () => ({ items: [], has_more: false, next_cursor: null }),
+    factsSummary: async () => ({ canvas_id: "task-a", total: 0, verification_status: [], conflict_count: 0, latest_updated_at: null }),
+    projectFindingsSummary: async () => ({
+      project_id: "project-a", total: 0, project_total: 0, list_window: 500, truncated: false,
+      profiles: [], severity: [], verify_status: [], disposition: [], canvases: [],
+    }),
     projectReports: async () => ({ tasks: [] }),
   });
   const root = createRoot(dom.window.document.getElementById("root")!);

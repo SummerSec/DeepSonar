@@ -404,6 +404,35 @@ function startHarnessServer(state) {
       if (apiPath === `/canvases/${CANVAS_ID}/facts` || apiPath === "/jobs" || apiPath === "/findings") {
         return sendJson(res, 200, emptyPage());
       }
+      if (apiPath === `/canvases/${CANVAS_ID}/facts/summary`) {
+        return sendJson(res, 200, {
+          canvas_id: CANVAS_ID,
+          total: 1,
+          verification_status: [
+            { key: "unverified", count: 0 },
+            { key: "verifying", count: 0 },
+            { key: "verified", count: 1 },
+            { key: "rejected", count: 0 },
+            { key: "needs_human", count: 0 },
+          ],
+          conflict_count: 0,
+          latest_updated_at: NOW,
+        });
+      }
+      if (apiPath === `/projects/${PROJECT_ID}/findings/summary`) {
+        return sendJson(res, 200, {
+          project_id: PROJECT_ID,
+          total: 0,
+          project_total: 0,
+          list_window: 500,
+          truncated: false,
+          profiles: [],
+          severity: [],
+          verify_status: [],
+          disposition: [],
+          canvases: [],
+        });
+      }
       if (apiPath === `/canvases/${CANVAS_ID}/convergence`) {
         return sendJson(res, 200, {
           canvas_id: CANVAS_ID,

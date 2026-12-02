@@ -528,6 +528,149 @@ if (!testDatabaseUrl) {
       });
       assert.equal(hubDuplicateEvidence.statusCode, 409, hubDuplicateEvidence.payload);
       assert.equal(hubDuplicateEvidence.json().error_code, "ACTIVE_EVIDENCE_JOB_EXISTS");
+
+      // #1359 任务级 Fact 聚合统计：超过 50 条分页上限时仍返回精确任务总数、第 51 条状态变化与支持/反驳冲突数
+      const summaryCanvasId = randomUUID();
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES (${summaryCanvasId}, ${projectId}, 'Summary 51 facts canvas', ${sql.json({ network_policy: { allow_egress: false } })})`;
+      const conflictFinding = await createFinding({ title: "Conflict finding", severity: "high", canvas: summaryCanvasId });
+      const supportFactId = randomUUID();
+      const refuteFactId = randomUUID();
+      await sql`
+        INSERT INTO canvas_nodes (
+          id, canvas_id, job_id, node_type, title, body_json, status, verification_status, created_at
+        ) VALUES
+          (
+            ${supportFactId}, ${summaryCanvasId}, ${conflictFinding.originJobId}, 'fact', 'Support fact',
+            ${sql.json({
+              description: "支持证据",
+              verification: {
+                finding_id: conflictFinding.findingId,
+                evidence_kind: "review",
+                outcome: "supports",
+                subject_revision: "app@conflict",
+              },
+            })}, 'open', 'verified', '2026-08-15T00:00:01.000Z'
+          ),
+          (
+            ${refuteFactId}, ${summaryCanvasId}, ${conflictFinding.originJobId}, 'fact', 'Refute fact',
+            ${sql.json({
+              description: "反驳证据",
+              verification: {
+                finding_id: conflictFinding.findingId,
+                evidence_kind: "test",
+                outcome: "refutes",
+                subject_revision: "app@conflict",
+              },
+            })}, 'open', 'verified', '2026-08-15T00:00:02.000Z'
+          )`;
+      await sql`
+        INSERT INTO canvas_edges (canvas_id, from_node_id, to_node_id, edge_type)
+        VALUES
+          (${summaryCanvasId}, ${conflictFinding.nodeId}, ${supportFactId}, 'reviewed_by'),
+          (${summaryCanvasId}, ${conflictFinding.nodeId}, ${refuteFactId}, 'tested_by')`;
+      for (let index = 3; index <= 50; index += 1) {
+        const ts = new Date(Date.parse("2026-08-15T00:00:00.000Z") + index * 1000).toISOString();
+        await sql`
+          INSERT INTO canvas_nodes (
+            id, canvas_id, job_id, node_type, title, body_json, status, verification_status, created_at
+          ) VALUES (
+            ${randomUUID()}, ${summaryCanvasId}, ${conflictFinding.originJobId}, 'fact', ${`Plain fact ${index}`},
+            ${sql.json({ description: `事实 ${index}` })}, 'open', 'unverified', ${ts}
+          )`;
+      }
+      const fiftyFirstFactId = randomUUID();
+      await sql`
+        INSERT INTO canvas_nodes (
+          id, canvas_id, job_id, node_type, title, body_json, status, verification_status, created_at
+        ) VALUES (
+          ${fiftyFirstFactId}, ${summaryCanvasId}, ${conflictFinding.originJobId}, 'fact', 'Fact 51 needs human',
+          ${sql.json({ description: "第 51 条待人工事实（最旧，落在第 2 页）" })}, 'open', 'needs_human', '2026-08-14T23:59:00.000Z'
+        )`;
+
+      const summaryBefore = await app.inject({ method: "GET", url: `/canvases/${summaryCanvasId}/facts/summary` });
+      assert.equal(summaryBefore.statusCode, 200, summaryBefore.payload);
+      const summaryBeforeJson = summaryBefore.json();
+      assert.equal(summaryBeforeJson.canvas_id, summaryCanvasId);
+      assert.equal(summaryBeforeJson.total, 51);
+      assert.equal(summaryBeforeJson.conflict_count, 1);
+      assert.deepEqual(
+        Object.fromEntries(summaryBeforeJson.verification_status.map((b: { key: string; count: number }) => [b.key, b.count])),
+        { unverified: 48, verifying: 0, verified: 2, rejected: 0, needs_human: 1 },
+      );
+
+      // 将第 51 条改为 verified，任务级聚合立刻归零 needs_human 且不需要翻页
+      const resolveFiftyFirst = await app.inject({
+        method: "PATCH",
+        url: `/canvases/${summaryCanvasId}/facts/${fiftyFirstFactId}/verification`,
+        payload: { status: "verified", note: "人工复核通过" },
+      });
+      assert.equal(resolveFiftyFirst.statusCode, 200, resolveFiftyFirst.payload);
+      const summaryAfter = await app.inject({ method: "GET", url: `/canvases/${summaryCanvasId}/facts/summary` });
+      assert.equal(summaryAfter.statusCode, 200, summaryAfter.payload);
+      assert.deepEqual(
+        Object.fromEntries(summaryAfter.json().verification_status.map((b: { key: string; count: number }) => [b.key, b.count])),
+        { unverified: 48, verifying: 0, verified: 3, rejected: 0, needs_human: 0 },
+      );
+
+      // 不存在画布返回 404；显式凭证下缺少 tasks:read（鉴权开启时）、跨项目或已吊销 token 均拒绝且不泄露计数
+      assert.equal((await app.inject({ method: "GET", url: `/canvases/${randomUUID()}/facts/summary` })).statusCode, 404);
+      const [{ generateToken }, { config }] = await Promise.all([
+        import("../../auth.js"),
+        import("../../config.js"),
+      ]);
+      const otherProjectId = randomUUID();
+      await sql`INSERT INTO projects (id, name, config_json) VALUES (${otherProjectId}, 'Other project', ${sql.json({})})`;
+      const noScope = generateToken();
+      const wrongProject = generateToken();
+      const [noScopeRow] = await sql<{ id: string }[]>`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('no-tasks-read', ${projectId}, ${noScope.prefix}, ${noScope.hash}, ${["findings:read"]})
+        RETURNING id`;
+      const [wrongProjectRow] = await sql<{ id: string }[]>`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('wrong-project', ${otherProjectId}, ${wrongProject.prefix}, ${wrongProject.hash}, ${["tasks:read"]})
+        RETURNING id`;
+      const authConfig = config.auth as { required: boolean };
+      const prevAuthRequired = authConfig.required;
+      try {
+        authConfig.required = true;
+        const missingToken = await app.inject({
+          method: "GET",
+          url: `/canvases/${summaryCanvasId}/facts/summary`,
+        });
+        assert.equal(missingToken.statusCode, 401, missingToken.payload);
+        assert.equal("verification_status" in missingToken.json(), false);
+
+        const forbiddenScope = await app.inject({
+          method: "GET",
+          url: `/canvases/${summaryCanvasId}/facts/summary`,
+          headers: { authorization: `Bearer ${noScope.plaintext}` },
+        });
+        assert.equal(forbiddenScope.statusCode, 403, forbiddenScope.payload);
+        assert.equal("verification_status" in forbiddenScope.json(), false);
+
+        const forbiddenProject = await app.inject({
+          method: "GET",
+          url: `/canvases/${summaryCanvasId}/facts/summary`,
+          headers: { authorization: `Bearer ${wrongProject.plaintext}` },
+        });
+        assert.equal(forbiddenProject.statusCode, 403, forbiddenProject.payload);
+        assert.equal("verification_status" in forbiddenProject.json(), false);
+
+        await sql`UPDATE api_tokens SET revoked_at = now() WHERE id = ${wrongProjectRow.id}`;
+        const revoked = await app.inject({
+          method: "GET",
+          url: `/canvases/${summaryCanvasId}/facts/summary`,
+          headers: { authorization: `Bearer ${wrongProject.plaintext}` },
+        });
+        assert.equal(revoked.statusCode, 401, revoked.payload);
+        assert.equal("verification_status" in revoked.json(), false);
+      } finally {
+        authConfig.required = prevAuthRequired;
+        await sql`DELETE FROM api_tokens WHERE id = ANY(${[noScopeRow.id, wrongProjectRow.id]}::uuid[])`;
+      }
     } finally {
       if (closeApp) await closeApp().catch(() => undefined);
       if (endSql) await endSql().catch(() => undefined);

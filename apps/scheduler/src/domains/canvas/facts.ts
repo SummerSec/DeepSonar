@@ -9,6 +9,8 @@ import { cursorForRow, decodeCursor, page } from "../../pagination.js";
 import { evaluateFactVerificationTransition } from "./fact-verification.js";
 import { enrichFactUsageDetail, loadFactUsageBatch, type FactUsageInput } from "./fact-usage.js";
 import { FactListQuery, FactVerificationPatch } from "./fact-contract.js";
+import { fillCountBuckets } from "../finding-verification/project-findings-summary.js";
+import { FactVerificationStatus } from "@deepsonar/shared-types";
 
 type FactDatabase = typeof sql;
 
@@ -172,6 +174,80 @@ export function registerCanvasFactRoutes(app: FastifyInstance): void {
       hasMore,
       live: false,
     });
+  });
+
+  app.get("/canvases/:id/facts/summary", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const [canvas] = await sql`SELECT id, project_id FROM canvases WHERE id = ${id}`;
+    if (!canvas) {
+      return reply.code(404).send({ error: "canvas not found", error_code: "CANVAS_NOT_FOUND" });
+    }
+    const [statusRows, [conflictRow]] = await Promise.all([
+      sql<{ key: string; count: number }[]>`
+        SELECT n.verification_status AS key, COUNT(*)::int AS count
+        FROM canvas_nodes n
+        WHERE n.canvas_id = ${id}
+          AND n.node_type = 'fact'
+        GROUP BY n.verification_status`,
+      sql<{ conflict_count: number; latest_updated_at: string | Date | null }[]>`
+        WITH task_facts AS (
+          SELECT n.id, n.body_json, COALESCE(n.updated_at, n.created_at) AS activity_at, c.project_id
+          FROM canvas_nodes n
+          JOIN canvases c ON c.id = n.canvas_id
+          WHERE n.canvas_id = ${id}
+            AND n.node_type = 'fact'
+        ),
+        canonical_outcomes AS (
+          SELECT finding.id AS finding_id, tf.body_json->'verification'->>'outcome' AS outcome
+          FROM task_facts tf
+          JOIN findings finding
+            ON jsonb_typeof(tf.body_json->'verification') = 'object'
+           AND tf.body_json->'verification'->>'finding_id' = finding.id::text
+           AND tf.body_json->'verification'->>'evidence_kind' IN ('review','test')
+           AND tf.body_json->'verification'->>'outcome' IN ('supports','refutes')
+           AND char_length(trim(COALESCE(tf.body_json->'verification'->>'subject_revision', ''))) BETWEEN 1 AND 500
+           AND finding.project_id = tf.project_id
+          JOIN jobs origin
+            ON origin.id = finding.job_id
+           AND origin.project_id = tf.project_id
+           AND origin.canvas_id = ${id}
+          JOIN canvas_nodes source
+            ON source.id = finding.node_id
+           AND source.canvas_id = ${id}
+           AND source.node_type = 'finding'
+          WHERE EXISTS (
+            SELECT 1 FROM canvas_edges evidence_edge
+            WHERE evidence_edge.canvas_id = ${id}
+              AND evidence_edge.from_node_id = source.id
+              AND evidence_edge.to_node_id = tf.id
+              AND evidence_edge.edge_type = CASE tf.body_json->'verification'->>'evidence_kind'
+                WHEN 'review' THEN 'reviewed_by'
+                WHEN 'test' THEN 'tested_by'
+              END
+          )
+        ),
+        conflicts AS (
+          SELECT finding_id
+          FROM canonical_outcomes
+          GROUP BY finding_id
+          HAVING BOOL_OR(outcome = 'supports') AND BOOL_OR(outcome = 'refutes')
+        )
+        SELECT
+          (SELECT COUNT(*)::int FROM conflicts) AS conflict_count,
+          (SELECT MAX(activity_at) FROM task_facts) AS latest_updated_at`,
+    ]);
+    const verificationStatus = fillCountBuckets(FactVerificationStatus.options, statusRows);
+    const total = verificationStatus.reduce((sum, bucket) => sum + bucket.count, 0);
+    const latest = conflictRow?.latest_updated_at
+      ? new Date(conflictRow.latest_updated_at).toISOString()
+      : null;
+    return {
+      canvas_id: id,
+      total,
+      verification_status: verificationStatus,
+      conflict_count: Number(conflictRow?.conflict_count ?? 0),
+      latest_updated_at: latest,
+    };
   });
 
   app.get("/canvases/:id/facts/:nodeId", async (req, reply) => {

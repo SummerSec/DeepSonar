@@ -1232,6 +1232,39 @@ const OPS: Op[] = [
   },
   {
     method: "get",
+    path: "/canvases/{id}/facts/summary",
+    summary: "画布 Fact 任务级聚合统计（不受 50 条分页窗口截断）",
+    description: "只读统计该任务画布下全部 Fact 的 verification_status 分桶计数、canonical Finding 支持/反驳冲突数及最近事实更新时间；复用 tasks:read 与项目范围校验，不改写事实。",
+    scope: "tasks:read",
+    tags: ["Tasks"],
+    responses: {
+      "200": {
+        type: "object",
+        additionalProperties: false,
+        required: ["canvas_id", "total", "verification_status", "conflict_count", "latest_updated_at"],
+        properties: {
+          canvas_id: { type: "string", format: "uuid" },
+          total: { type: "integer", minimum: 0 },
+          verification_status: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["key", "count"],
+              properties: {
+                key: { type: "string" },
+                count: { type: "integer", minimum: 0 },
+              },
+            },
+          },
+          conflict_count: { type: "integer", minimum: 0 },
+          latest_updated_at: { type: "string", format: "date-time", nullable: true },
+        },
+      },
+    },
+  },
+  {
+    method: "get",
     path: "/canvases/{id}/facts/{nodeId}",
     summary: "画布 Fact 完整详情与直接证据链路",
     scope: "tasks:read",

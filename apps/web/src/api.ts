@@ -456,6 +456,14 @@ export interface FactSummary {
   } | null;
 }
 
+export interface CanvasFactsSummary {
+  canvas_id: string;
+  total: number;
+  verification_status: Array<{ key: string; count: number }>;
+  conflict_count: number;
+  latest_updated_at: string | null;
+}
+
 export interface FactTraceNode {
   id: string;
   node_type: string;
@@ -2519,6 +2527,8 @@ export const api = {
       limit: opts?.limit ? String(opts.limit) : undefined,
     })}`,
   ),
+  factsSummary: (canvasId: string) =>
+    get<CanvasFactsSummary>(`/canvases/${canvasId}/facts/summary`),
   fact: (canvasId: string, nodeId: string) =>
     get<FactDetail>(`/canvases/${canvasId}/facts/${nodeId}`),
   setFactVerification: (

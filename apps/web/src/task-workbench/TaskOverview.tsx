@@ -1,7 +1,7 @@
-import { ArrowRight, CaretDown } from "@phosphor-icons/react";
+import { ArrowRight, CaretDown, CheckCircle, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { FindingSummary } from "../api";
-import { EmptyState, relativeTime } from "../ui";
+import { SeverityBadge, relativeTime } from "../ui";
 import { TaskActionCard } from "./TaskActionCard";
 import type { TaskWorkbenchView } from "./task-workbench-tabs";
 import type { TaskAction, TaskOutcomeSummary, TaskTraceEntry } from "./types";
@@ -34,8 +34,59 @@ const TRACE_STATUS_LABEL: Record<string, string> = {
   draft: "草稿",
 };
 
+export type OverviewStatKind = "confirmed" | "pending" | "needs_human";
+
 function traceStatusLabel(status: string): string {
   return TRACE_STATUS_LABEL[status.toLowerCase()] ?? status;
+}
+
+function traceStatusTone(status: string): "live" | "warn" | "crit" | "muted" {
+  const key = status.toLowerCase();
+  if (key === "running" || key === "succeeded" || key === "ready" || key === "active" || key === "projected") {
+    return "live";
+  }
+  if (key === "waiting_human" || key === "provisioning" || key === "claimed" || key === "orphan") {
+    return "warn";
+  }
+  if (key === "failed" || key === "timeout" || key === "cancelled") {
+    return "crit";
+  }
+  return "muted";
+}
+
+function reportSummaryText(outcome: TaskOutcomeSummary): { heading: string; detail: string } {
+  if (outcome.current_report_version == null) {
+    return {
+      heading: "尚未生成",
+      detail: "达成验证与交付条件后生成报告，也可前往报告视图查看阻塞原因。",
+    };
+  }
+  const heading = `v${outcome.current_report_version}`;
+  const status = (outcome.current_report_status ?? "").toLowerCase();
+  if (status === "failed") {
+    return {
+      heading: `${heading}（生成失败）`,
+      detail: "该版本报告生成失败，请前往报告视图查看原因或重新生成。",
+    };
+  }
+  if (status === "pending" || status === "generating" || status === "running") {
+    return {
+      heading: `${heading}（生成中）`,
+      detail: "报告正在生成，完成后会同步最新汇总证据。",
+    };
+  }
+  if (status && status !== "succeeded") {
+    return {
+      heading: `${heading}（${traceStatusLabel(status)}）`,
+      detail: "当前版本尚未完成交付，请前往报告视图查看最新状态。",
+    };
+  }
+  return {
+    heading,
+    detail: outcome.report_stale
+      ? "已有新证据产出，当前版本已标记为过时。"
+      : "当前版本已与已汇总证据同步。",
+  };
 }
 
 export function TaskOverview({
@@ -46,6 +97,7 @@ export function TaskOverview({
   onOpenFinding,
   onOpenAction,
   onOpenView,
+  onOpenStat,
 }: {
   outcome: TaskOutcomeSummary;
   actions: readonly TaskAction[];
@@ -54,79 +106,148 @@ export function TaskOverview({
   onOpenFinding?: (findingId: string) => void;
   onOpenAction?: (action: TaskAction) => void;
   onOpenView?: (view: TaskWorkbenchView) => void;
+  onOpenStat?: (kind: OverviewStatKind) => void;
 }) {
   const [goalExpanded, setGoalExpanded] = useState(false);
   const [goalTruncated, setGoalTruncated] = useState(false);
   const goalRef = useRef<HTMLHeadingElement>(null);
 
+  useEffect(() => {
+    setGoalExpanded(false);
+  }, [outcome.objective]);
+
   // Goal 常是整段 markdown（取证步骤 / 包名 / 渠道…），默认只留 1 行。是否被截断用实测
-  // 判定（任何屏宽都准确），而不是字数阀值；展开态不再复测，否则 scrollHeight 等于
-  // clientHeight 会把自己“收起”入口也掉。
+  // 判定（任何屏宽都准确），并随容器宽度变化复测；展开态不再复测，否则 scrollHeight 等于
+  // clientHeight 会把自己“收起”入口也藏掉。
   useEffect(() => {
     if (goalExpanded) return;
     const node = goalRef.current;
     if (!node) return;
-    setGoalTruncated(node.scrollHeight > node.clientHeight + 1);
+    const measure = () => {
+      setGoalTruncated(node.scrollHeight > node.clientHeight + 1);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
   }, [goalExpanded, outcome.objective]);
 
-  const stages = trace.filter((item): item is TaskTraceEntry & { kind: Exclude<TaskTraceEntry["kind"], "intent"> } => item.kind !== "intent");
+  const stages = trace.filter(
+    (item): item is TaskTraceEntry & { kind: Exclude<TaskTraceEntry["kind"], "intent"> } => item.kind !== "intent",
+  );
+  const reportCopy = reportSummaryText(outcome);
+  const gapItems: string[] = [...outcome.uncovered_scope.slice(0, 8)];
+  if (outcome.uncovered_scope.length === 0 && outcome.pending_verification_count > 0) {
+    gapItems.push(`${outcome.pending_verification_count} 条发现仍在等待验证证据`);
+  }
+  if (outcome.conflict_count > 0) {
+    gapItems.push(`${outcome.conflict_count} 处支持/反驳冲突，需要先裁决`);
+  }
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col gap-6 overflow-x-hidden overflow-y-auto overscroll-contain p-4 sm:p-6">
-      <header className="max-w-5xl">
-        <div className="text-[11px] font-medium tracking-wide text-zinc-500">任务目标</div>
-        <h1
-          ref={goalRef}
-          className={`mt-1 max-w-[72ch] whitespace-pre-line text-[18px] font-medium leading-7 tracking-[-0.02em] text-zinc-100${goalExpanded ? "" : " line-clamp-1"}`}
-        >
-          {outcome.objective}
-        </h1>
-        {goalTruncated && (
-          <button
-            type="button"
-            aria-expanded={goalExpanded}
-            onClick={() => setGoalExpanded((value) => !value)}
-            className="mt-1 inline-flex items-center gap-1 rounded text-[11px] text-acc-300 hover:text-acc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-acc-300"
-          >
-            {goalExpanded ? "收起任务目标" : `展开完整目标（${outcome.objective.length} 字）`}
-            <CaretDown size={11} className={`transition-transform${goalExpanded ? " rotate-180" : ""}`} />
-          </button>
-        )}
-        <p className="mt-2 text-[13px] leading-6 text-zinc-400">{outcome.lifecycle_reason}</p>
-      </header>
-
-      <OverviewBlock
-        title={actions.length > 0 ? `当前需要处理（${actions.length}）` : "当前状态"}
-        action={actions.length > 0 && onOpenView ? <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink> : null}
-        className={actions.length > 0 ? "max-w-5xl border-l-2 border-amber-400/70" : "max-w-5xl"}
-      >
-        {actions.length === 0 ? (
-          <p className="text-[13px] leading-6 text-zinc-400">当前没有待处理事项。</p>
-        ) : (
-          <div className="grid max-w-5xl gap-3 lg:grid-cols-2">
-            {actions.slice(0, 4).map((action) => (
-              <TaskActionCard key={action.id} action={action} onOpen={onOpenAction} />
-            ))}
+    <div className="task-overview flex h-full min-h-0 min-w-0 flex-col gap-5 overflow-x-hidden overflow-y-auto overscroll-contain p-4 sm:p-6">
+      <div className="mx-auto flex w-full max-w-[1360px] flex-col gap-5">
+        <header className="task-overview-hero">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="task-overview-kicker">任务目标</span>
+            <span className="task-overview-timestamp">更新 {relativeTime(outcome.last_updated_at)}</span>
           </div>
-        )}
-        {actions.length > 4 && <p className="mt-3 text-[11px] text-zinc-500">按优先级显示前 4 项，共 {actions.length} 项待处理。</p>}
-      </OverviewBlock>
+          <h1
+            ref={goalRef}
+            className={`task-overview-title mt-1.5 whitespace-pre-line text-[17px] font-medium leading-7 tracking-[-0.02em] sm:text-[18px]${goalExpanded ? "" : " line-clamp-1"}`}
+          >
+            {outcome.objective}
+          </h1>
+          {goalTruncated && (
+            <button
+              type="button"
+              aria-expanded={goalExpanded}
+              onClick={() => setGoalExpanded((value) => !value)}
+              className="task-overview-link mt-1.5 inline-flex items-center gap-1 rounded text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            >
+              {goalExpanded ? "收起任务目标" : `展开完整目标（${outcome.objective.length} 字）`}
+              <CaretDown size={11} className={`transition-transform${goalExpanded ? " rotate-180" : ""}`} />
+            </button>
+          )}
+          <p className="task-overview-subtitle mt-2 text-[13px] leading-6">{outcome.lifecycle_reason}</p>
+        </header>
 
-      <section className="grid max-w-5xl gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="验证结果统计">
-        <OverviewStat label="已确认" value={outcome.confirmed_count} hint="证据成立的结论" />
-        <OverviewStat label="待验证" value={outcome.pending_verification_count} hint="还缺验证" />
-        <OverviewStat label="待人工" value={outcome.needs_human_count} hint="需要你判断" />
-        <OverviewStat label="冲突" value={outcome.conflict_count} hint="支持与反驳并存" />
-      </section>
+        <OverviewBlock
+          title={actions.length > 0 ? `当前需要处理（${actions.length}）` : "当前状态"}
+          action={
+            actions.length > 0 && onOpenView ? (
+              <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>
+            ) : null
+          }
+          compact={actions.length === 0}
+          className={actions.length > 0 ? "is-attention" : undefined}
+        >
+          {actions.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5">
+              <span className="inline-flex items-center gap-2 text-[var(--text-muted)]">
+                <CheckCircle size={15} className="shrink-0 text-[var(--live)]" />
+                当前没有待处理事项。
+              </span>
+              {onOpenView && <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>}
+            </div>
+          ) : (
+            <div className="grid gap-3 lg:grid-cols-2">
+              {actions.slice(0, 4).map((action) => (
+                <TaskActionCard key={action.id} action={action} onOpen={onOpenAction} />
+              ))}
+            </div>
+          )}
+          {actions.length > 4 && (
+            <p className="mt-3 text-[11px] text-[var(--text-muted)]">
+              按优先级显示前 4 项，共 {actions.length} 项待处理。
+            </p>
+          )}
+        </OverviewBlock>
 
-      {/* 两栏都放真实内容：过去这层网格只塞了一个子列，0.8fr 那一路永远空白。 */}
-      <div className="grid max-w-5xl gap-4 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
+        <section className="grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="验证结果统计">
+          <OverviewStat
+            label="已确认"
+            value={outcome.findings_stats_unavailable ? "暂不可用" : outcome.confirmed_count}
+            hint={outcome.findings_stats_unavailable ? "任务级发现统计读取失败" : "证据成立的结论"}
+            tone={!outcome.findings_stats_unavailable && outcome.confirmed_count > 0 ? "live" : "neutral"}
+            onClick={onOpenStat ? () => onOpenStat("confirmed") : undefined}
+          />
+          <OverviewStat
+            label="待验证"
+            value={outcome.findings_stats_unavailable ? "暂不可用" : outcome.pending_verification_count}
+            hint={outcome.findings_stats_unavailable ? "任务级发现统计读取失败" : "还缺验证"}
+            tone={!outcome.findings_stats_unavailable && outcome.pending_verification_count > 0 ? "accent" : "neutral"}
+            onClick={onOpenStat ? () => onOpenStat("pending") : undefined}
+          />
+          <OverviewStat
+            label="待人工"
+            value={outcome.facts_stats_unavailable ? "暂不可用" : outcome.needs_human_fact_count}
+            hint={outcome.facts_stats_unavailable ? "任务级事实统计读取失败" : "Facts 里等人工信任判定（任务级合计见状态）"}
+            tone={!outcome.facts_stats_unavailable && outcome.needs_human_fact_count > 0 ? "warn" : "neutral"}
+            onClick={onOpenStat ? () => onOpenStat("needs_human") : undefined}
+          />
+          <OverviewStat
+            label="冲突"
+            value={outcome.facts_stats_unavailable ? "暂不可用" : outcome.conflict_count}
+            hint={outcome.facts_stats_unavailable ? "任务级事实统计读取失败" : "支持与反驳并存（暂无可下钻的冲突视图）"}
+            tone={!outcome.facts_stats_unavailable && outcome.conflict_count > 0 ? "crit" : "neutral"}
+          />
+        </section>
+
+        {/* 两栏都放真实内容：过去这层网格只塞了一个子列，0.8fr 那一路永远空白。 */}
+        <div className="grid gap-4 lg:grid-cols-2">
           <OverviewBlock
             title="得到了什么"
             action={onOpenView ? <ViewLink onClick={() => onOpenView("findings")}>全部发现</ViewLink> : null}
           >
             {confirmedFindings.length === 0 ? (
-              <EmptyState title="还没有已确认结论" hint="待验证或冲突项会出现在证据缺口里" />
+              <div className="task-overview-empty">
+                <div className="text-[13px] font-medium text-[var(--text-strong)]">还没有已确认结论</div>
+                <p className="mt-1 text-[12px] leading-5 text-[var(--text-muted)]">
+                  待验证或冲突项会出现在右侧证据缺口里，验证通过后会汇总到此。
+                </p>
+              </div>
             ) : (
               <ul className="flex flex-col gap-2">
                 {confirmedFindings.slice(0, 8).map((finding) => (
@@ -134,11 +255,16 @@ export function TaskOverview({
                     <button
                       type="button"
                       onClick={() => onOpenFinding?.(finding.id)}
-                      className="w-full rounded-xl bg-white/[.03] px-3 py-2 text-left ring-1 ring-white/[.05] hover:bg-white/[.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-acc-300"
+                      className="task-overview-item w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                     >
-                      <div className="text-[13px] font-medium text-zinc-100">{finding.title}</div>
-                      <div className="mt-1 font-mono text-[10px] text-zinc-600">
-                        {[finding.profile, finding.severity, finding.location].filter(Boolean).join(" · ") || finding.id.slice(0, 8)}
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="min-w-0 flex-1 break-words text-[13px] font-medium leading-5 text-[var(--text-strong)]">
+                          {finding.title}
+                        </span>
+                        {finding.severity && <SeverityBadge severity={finding.severity} />}
+                      </div>
+                      <div className="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        {[finding.profile, finding.location].filter(Boolean).join(" · ") || finding.id.slice(0, 8)}
                       </div>
                     </button>
                   </li>
@@ -147,72 +273,153 @@ export function TaskOverview({
             )}
           </OverviewBlock>
 
-          <OverviewBlock title="还缺什么">
-            {outcome.uncovered_scope.length === 0 && outcome.pending_verification_count === 0 && outcome.conflict_count === 0 ? (
-              <p className="text-[13px] leading-6 text-zinc-500">当前没有明显的证据缺口。</p>
+          <OverviewBlock
+            title="还缺什么"
+            action={
+              gapItems.length > 0 && onOpenView ? (
+                <ViewLink onClick={() => onOpenView("facts")}>查看事实证据</ViewLink>
+              ) : null
+            }
+          >
+            {gapItems.length === 0 ? (
+              <div className="task-overview-empty">
+                <div className="text-[13px] font-medium text-[var(--text-strong)]">当前没有明显的证据缺口</div>
+                <p className="mt-1 text-[12px] leading-5 text-[var(--text-muted)]">
+                  未验证发现、待核查范围或支持/反驳冲突会实时汇总在这里。
+                </p>
+              </div>
             ) : (
-              <ul className="flex flex-col gap-1.5 text-[13px] leading-6 text-zinc-300">
-                {outcome.uncovered_scope.slice(0, 8).map((item) => (
-                  <li key={item}>{item}</li>
+              <ul className="flex flex-col gap-2 text-[13px] leading-6 text-[var(--text)]">
+                {gapItems.map((item) => (
+                  <li key={item} className="task-overview-gap-item">
+                    <WarningCircle size={14} className="mt-1 shrink-0 text-[var(--badge-warn)]" />
+                    <span className="min-w-0 flex-1 break-words">{item}</span>
+                  </li>
                 ))}
-                {outcome.conflict_count > 0 && <li>{outcome.conflict_count} 处支持/反驳冲突，需要先裁决</li>}
               </ul>
             )}
             {outcome.covered_scope.length > 0 && (
-              <p className="mt-3 font-mono text-[10px] leading-5 text-zinc-600">
+              <p className="mt-3 border-t border-[var(--line)] pt-2.5 font-mono text-[10px] leading-5 text-[var(--text-muted)]">
                 已覆盖 {outcome.covered_scope.slice(0, 6).join(" · ")}
               </p>
             )}
           </OverviewBlock>
-      </div>
+        </div>
 
-      <div className="grid max-w-5xl gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(18rem,0.8fr)]">
-        <OverviewBlock title="任务阶段" description="阶段状态汇总，不代表逐条运行事件。">
-          <ol className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-            {stages.map((item) => (
-              <li key={item.id} className="min-w-0 rounded-lg bg-white/[.025] px-3 py-2 ring-1 ring-white/[.05]">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-[11px] font-medium text-zinc-400">{TRACE_LABEL[item.kind]}</span>
-                  <span className="shrink-0 text-[11px] text-zinc-500">{traceStatusLabel(item.status)}</span>
-                </div>
-                <div className="mt-1 break-words text-[12px] leading-5 text-zinc-200">{item.title}</div>
-              </li>
-            ))}
-          </ol>
-        </OverviewBlock>
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(17rem,0.85fr)]">
+          <OverviewBlock title="任务阶段" description="阶段状态汇总，不代表逐条运行事件。">
+            <ol className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+              {stages.map((item, index) => {
+                const tone = traceStatusTone(item.status);
+                return (
+                  <li key={item.id} className="task-overview-stage min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                        <span className="task-overview-stage-index font-mono">{String(index + 1).padStart(2, "0")}</span>
+                        {TRACE_LABEL[item.kind]}
+                      </span>
+                      <span className={`task-overview-stage-status is-${tone}`}>
+                        <span className="task-overview-dot" aria-hidden="true" />
+                        {traceStatusLabel(item.status)}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 break-words text-[12px] leading-5 text-[var(--text)]">{item.title}</div>
+                  </li>
+                );
+              })}
+            </ol>
+          </OverviewBlock>
 
-        <OverviewBlock
-          title="报告"
-          action={onOpenView ? <ViewLink onClick={() => onOpenView("report")}>打开报告</ViewLink> : null}
-        >
-          <div className="flex flex-wrap items-baseline gap-3 text-[13px] text-zinc-300">
-            <strong>{outcome.current_report_version == null ? "尚未生成" : `v${outcome.current_report_version}`}</strong>
-            <span className="text-zinc-500">{outcome.report_stale ? "已被新证据标为过时" : "与当前证据一致或仍未交付"}</span>
-            <span className="font-mono text-[10px] text-zinc-600">更新 {relativeTime(outcome.last_updated_at)}</span>
-          </div>
-        </OverviewBlock>
+          <OverviewBlock
+            title="报告"
+            action={onOpenView ? <ViewLink onClick={() => onOpenView("report")}>打开报告</ViewLink> : null}
+          >
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--text-strong)]">
+                  {reportCopy.heading}
+                </strong>
+                <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                  更新 {relativeTime(outcome.last_updated_at)}
+                </span>
+              </div>
+              <p className="text-[12px] leading-5 text-[var(--text-muted)]">{reportCopy.detail}</p>
+            </div>
+          </OverviewBlock>
+        </div>
       </div>
     </div>
   );
 }
 
-function OverviewStat({ label, value, hint }: { label: string; value: number; hint: string }) {
-  return (
-    <div className="rounded-2xl bg-white/[.025] px-3 py-3 ring-1 ring-white/[.05]">
-      <div className="text-[11px] text-zinc-500">{label}</div>
-      <div className="mt-1 text-[22px] font-medium tracking-[-0.03em] text-zinc-100">{value}</div>
-      <div className="mt-1 text-[11px] text-zinc-600">{hint}</div>
-    </div>
+function OverviewStat({
+  label,
+  value,
+  hint,
+  tone,
+  onClick,
+}: {
+  label: string;
+  value: number | string;
+  hint: string;
+  tone: "neutral" | "live" | "accent" | "warn" | "crit";
+  onClick?: () => void;
+}) {
+  const valueClass = typeof value === "number"
+    ? "mt-1.5 font-mono text-[24px] font-semibold leading-none tracking-[-0.03em] text-[var(--text-strong)]"
+    : "mt-1.5 font-mono text-[15px] font-medium leading-6 text-[var(--text-muted)]";
+  const inner = (
+    <>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-[var(--text-muted)]">{label}</span>
+        <span className={`task-overview-stat-dot is-${tone}`} aria-hidden="true" />
+      </div>
+      <div className={valueClass}>
+        {value}
+      </div>
+      <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+        <span className="truncate" title={hint}>{hint}</span>
+        {onClick && <ArrowRight size={11} className="task-overview-stat-arrow shrink-0" />}
+      </div>
+    </>
   );
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        className={`task-overview-stat is-interactive is-${tone} text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]`}
+      >
+        {inner}
+      </button>
+    );
+  }
+  return <div className={`task-overview-stat is-${tone}`}>{inner}</div>;
 }
 
-function OverviewBlock({ title, description, action, className, children }: { title: string; description?: string; action?: ReactNode; className?: string; children: ReactNode }) {
+function OverviewBlock({
+  title,
+  description,
+  action,
+  compact = false,
+  className,
+  children,
+}: {
+  title: string;
+  description?: string;
+  action?: ReactNode;
+  compact?: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
   return (
-    <section className={`min-w-0 rounded-[20px] bg-white/[.02] p-4 ring-1 ring-white/[.05] ${className ?? ""}`}>
-      <div className="mb-3 flex items-center justify-between gap-3">
+    <section
+      className={`task-overview-card${compact ? " is-compact" : ""}${className ? ` ${className}` : ""}`}
+    >
+      <div className={`flex flex-wrap items-start justify-between gap-3${compact ? " mb-2" : " mb-3"}`}>
         <div className="min-w-0">
-          <h2 className="text-[14px] font-medium text-zinc-100">{title}</h2>
-          {description && <p className="mt-1 text-[11px] leading-5 text-zinc-500">{description}</p>}
+          <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-strong)]">{title}</h2>
+          {description && <p className="mt-0.5 text-[11px] leading-5 text-[var(--text-muted)]">{description}</p>}
         </div>
         {action}
       </div>
@@ -223,7 +430,11 @@ function OverviewBlock({ title, description, action, className, children }: { ti
 
 function ViewLink({ onClick, children }: { onClick: () => void; children: ReactNode }) {
   return (
-    <button type="button" onClick={onClick} className="inline-flex items-center gap-1 rounded text-[11px] text-acc-300 hover:text-acc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-acc-300">
+    <button
+      type="button"
+      onClick={onClick}
+      className="task-overview-link inline-flex shrink-0 items-center gap-1 rounded text-[11px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+    >
       {children}
       <ArrowRight size={11} />
     </button>

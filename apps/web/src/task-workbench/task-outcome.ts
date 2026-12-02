@@ -6,10 +6,12 @@ import type {
   TaskStatusLines,
 } from "./types";
 
-const PENDING_VERIFY = new Set(["pending", "verifying"]);
-const HUMAN_VERIFY = new Set(["needs_human"]);
+// 卡片计数与"点进去列出来的行"必须共用同一份状态集合，否则会出现"计入了却看不到"。
+export const PENDING_FINDING_STATUSES = ["pending", "verifying"] as const;
+const PENDING_VERIFY = new Set<string>(PENDING_FINDING_STATUSES);
 const CONFIRMED = new Set(["confirmed"]);
-const REFUTED = new Set(["false_positive", "rejected", "refuted"]);
+export const REFUTED_FINDING_STATUSES = ["false_positive", "rejected", "refuted"] as const;
+const REFUTED = new Set<string>(REFUTED_FINDING_STATUSES);
 
 export type OutcomeFinding = {
   id: string;
@@ -39,15 +41,43 @@ export type OutcomeReport = {
   created_at?: string;
 };
 
+export type TaskFindingsSummaryInput = {
+  verify_status: ReadonlyArray<{ key: string; count: number }>;
+};
+
+export type TaskFactsSummaryInput = {
+  verification_status: ReadonlyArray<{ key: string; count: number }>;
+  conflict_count: number;
+  latest_updated_at?: string | null;
+};
+
 export type TaskOutcomeInput = {
   objective: string;
   lifecycle: Pick<TaskLifecycleProjection, "status" | "label" | "activeCount">;
   findings?: readonly OutcomeFinding[];
   facts?: readonly OutcomeFact[];
+  findingsSummary?: TaskFindingsSummaryInput | null;
+  factsSummary?: TaskFactsSummaryInput | null;
+  findingsStatsUnavailable?: boolean;
+  factsStatsUnavailable?: boolean;
   report?: OutcomeReport | null;
   now?: string;
   canvasUpdatedAt?: string | null;
 };
+
+function bucketCount(
+  buckets: ReadonlyArray<{ key: string; count: number }> | null | undefined,
+  keys: ReadonlySet<string>,
+): number {
+  if (!Array.isArray(buckets)) return 0;
+  let sum = 0;
+  for (const bucket of buckets) {
+    if (typeof bucket?.key === "string" && keys.has(bucket.key.trim().toLowerCase())) {
+      sum += Math.max(0, Math.trunc(bucket.count || 0));
+    }
+  }
+  return sum;
+}
 
 export function findingVerifyStatus(finding: OutcomeFinding): string {
   return (finding.verify_status ?? "pending").trim().toLowerCase();
@@ -134,19 +164,23 @@ export function isReportStale(
   report: OutcomeReport | null | undefined,
   findings: readonly OutcomeFinding[] = [],
   facts: readonly OutcomeFact[] = [],
+  extraTimestamps: ReadonlyArray<string | null | undefined> = [],
 ): boolean {
   if (!report || report.status !== "succeeded") return false;
   const generatedAt = report.generated_at ?? report.updated_at ?? report.created_at;
   if (!generatedAt) return false;
   const generatedMs = Date.parse(generatedAt);
   if (!Number.isFinite(generatedMs)) return false;
-  const newer = [...findings, ...facts].some((row) => {
-    const stamp = row.updated_at ?? row.created_at;
+  const stamps = [
+    ...findings.map((row) => row.updated_at ?? row.created_at),
+    ...facts.map((row) => row.updated_at ?? row.created_at),
+    ...extraTimestamps,
+  ];
+  return stamps.some((stamp) => {
     if (!stamp) return false;
     const ms = Date.parse(stamp);
     return Number.isFinite(ms) && ms > generatedMs;
   });
-  return newer;
 }
 
 export function projectLifecycleReason(
@@ -218,20 +252,37 @@ export function projectTaskStatusLines(
 export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeSummary {
   const findings = input.findings ?? [];
   const facts = input.facts ?? [];
-  const conflicts = conflictFindingIds(facts);
-  const confirmed = findings.filter((finding) => CONFIRMED.has(findingVerifyStatus(finding)));
-  const pending = findings.filter((finding) => PENDING_VERIFY.has(findingVerifyStatus(finding)));
-  const humanFindings = findings.filter((finding) => HUMAN_VERIFY.has(findingVerifyStatus(finding)));
-  const humanFacts = facts.filter((fact) => fact.verification_status === "needs_human");
-  const refuted = findings.filter((finding) => REFUTED.has(findingVerifyStatus(finding)));
+  const confirmedCount = input.findingsSummary
+    ? bucketCount(input.findingsSummary.verify_status, CONFIRMED)
+    : findings.filter((finding) => CONFIRMED.has(findingVerifyStatus(finding))).length;
+  const pendingCount = input.findingsSummary
+    ? bucketCount(input.findingsSummary.verify_status, PENDING_VERIFY)
+    : findings.filter((finding) => PENDING_VERIFY.has(findingVerifyStatus(finding))).length;
+  const humanFindingsCount = input.findingsSummary
+    ? bucketCount(input.findingsSummary.verify_status, new Set(["needs_human"]))
+    : findings.filter((finding) => findingVerifyStatus(finding) === "needs_human").length;
+  const humanFactsCount = input.factsSummary
+    ? bucketCount(input.factsSummary.verification_status, new Set(["needs_human"]))
+    : facts.filter((fact) => fact.verification_status === "needs_human").length;
+  const conflictCount = input.factsSummary
+    ? Math.max(0, Math.trunc(input.factsSummary.conflict_count || 0))
+    : conflictFindingIds(facts).size;
   const covered_scope = projectCoveredScope(findings);
   const uncovered_scope = projectUncoveredScope(findings, covered_scope);
-  const report_stale = isReportStale(input.report, findings, facts);
+  const report_stale = isReportStale(
+    input.report,
+    findings,
+    facts,
+    [input.factsSummary?.latest_updated_at],
+  );
   const counts = {
-    confirmed_count: confirmed.length,
-    pending_verification_count: pending.length,
-    needs_human_count: humanFindings.length + humanFacts.length,
-    conflict_count: conflicts.size,
+    confirmed_count: confirmedCount,
+    pending_verification_count: pendingCount,
+    // 任务级合计必须两类都算：生命周期原因与状态判定都读它，漏掉 Finding 会漏报。
+    needs_human_count: humanFindingsCount + humanFactsCount,
+    // 卡片点进去是 facts 的"人工信任状态=needs_human"列表，所以卡片用这个独立计数。
+    needs_human_fact_count: humanFactsCount,
+    conflict_count: conflictCount,
     report_stale,
   };
   const now = input.now ?? new Date().toISOString();
@@ -240,15 +291,19 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
     lifecycle: input.lifecycle.status,
     lifecycle_reason: projectLifecycleReason(input.lifecycle, counts),
     ...counts,
+    findings_stats_unavailable: Boolean(input.findingsStatsUnavailable),
+    facts_stats_unavailable: Boolean(input.factsStatsUnavailable),
     covered_scope,
     uncovered_scope,
     current_report_version: input.report?.version ?? null,
+    current_report_status: input.report?.status ?? null,
     report_stale,
     last_updated_at: latestTimestamp(
       [
         input.canvasUpdatedAt,
         input.report?.updated_at,
         input.report?.generated_at,
+        input.factsSummary?.latest_updated_at,
         ...findings.map((row) => row.updated_at ?? row.created_at),
         ...facts.map((row) => row.updated_at ?? row.created_at),
       ],

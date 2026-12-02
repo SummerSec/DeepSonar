@@ -29,7 +29,7 @@ import {
   type TaskReport,
 } from "../api";
 import { useAuth } from "../auth";
-import { canEditTaskIntent, taskIntentContentFromTarget } from "../task-intent";
+import { canEditTaskIntent, taskIntentContentFromTarget, taskScopeEntriesFromTarget } from "../task-intent";
 import { CanvasView } from "../CanvasView";
 import { appendUniqueRows, initializePageProgress, mergeRefreshedPage, type PageProgress } from "../canvas-page-sync";
 import { useConfirmDialog } from "../components/ConfirmDialog";
@@ -68,12 +68,14 @@ import { readMultiSearchParam } from "../searchable-select-model";
 import { taskFindingQueryFilters, updateFindingQuery } from "../finding-query-state";
 import { FINDING_VERIFY_OPTIONS, FINDING_VERIFY_LABELS } from "../finding-verification";
 import { useFindingsQuery } from "../useFindingsQuery";
-import { TaskOverview } from "../task-workbench/TaskOverview";
+import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
+import { buildOverviewStatSearchParams, useTaskOverviewStats } from "../task-workbench/overview-projection";
 import {
+  REFUTED_FINDING_STATUSES,
   projectCognitionStatus,
   projectDeliveryStatus,
   projectTaskOutcomeSummary,
@@ -171,6 +173,7 @@ export function TaskCanvasPage() {
   const [nodes, setNodes] = useState<CanvasNode[]>([]);
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
+  const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError } = useTaskOverviewStats(projectId, canvasId);
   const [findingIndex, setFindingIndex] = useState<FindingSummary[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [findingIndexError, setFindingIndexError] = useState<string | null>(null);
@@ -664,29 +667,22 @@ export function TaskCanvasPage() {
     return () => document.removeEventListener("mousedown", onDoc);
   }, [moreOpen]);
 
-  const scopeEntries = useMemo(() => {
-    const t = meta?.target_json ?? {};
-    if (typeof t.content === "string" && t.content.trim()) {
-      return [["内容", t.content]] as [string, unknown][];
-    }
-    return Object.entries(t).filter(
-      ([k, v]) =>
-        k !== "convergence" &&
-        v !== null &&
-        v !== undefined &&
-        String(v).length > 0,
-    );
-  }, [meta]);
+  const scopeEntries = useMemo(() => taskScopeEntriesFromTarget(meta?.target_json), [meta]);
 
   /** 决策态文案：并入副标题，不用彩色 badge */
   const decisionLabel = useMemo(() => formatHubDecisionLabel(convergence), [convergence]);
 
   const findingsForProjection = findingIndex.length ? findingIndex : findings;
+  const factsForProjection = factFilterKey === "|||" ? facts : [];
   const outcome = useMemo(() => projectTaskOutcomeSummary({
     objective: taskIntentContentFromTarget(meta?.target_json) || meta?.title || "",
     lifecycle: taskLifecycle,
     findings: findingsForProjection,
-    facts,
+    facts: factsForProjection,
+    findingsSummary,
+    factsSummary,
+    findingsStatsUnavailable: Boolean(findingsSummaryError),
+    factsStatsUnavailable: Boolean(factsSummaryError),
     report: taskReport
       ? {
         version: taskReport.version,
@@ -697,11 +693,14 @@ export function TaskCanvasPage() {
       }
       : null,
     canvasUpdatedAt: meta?.created_at ?? null,
-  }), [facts, findingsForProjection, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport]);
+  }), [factsForProjection, factsSummary, factsSummaryError, findingsForProjection, findingsSummary, findingsSummaryError, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport]);
   const statusLines = useMemo(() => {
-    const refutedCount = findingsForProjection.filter((finding) => (
-      finding.verify_status === "false_positive" || finding.verify_status === "rejected"
-    )).length;
+    const refutedSet = new Set<string>(REFUTED_FINDING_STATUSES);
+    const refutedCount = findingsSummary
+      ? findingsSummary.verify_status
+        .filter((bucket) => refutedSet.has(bucket.key.trim().toLowerCase()))
+        .reduce((sum, bucket) => sum + bucket.count, 0)
+      : findingsForProjection.filter((finding) => refutedSet.has((finding.verify_status ?? "").trim().toLowerCase())).length;
     return projectTaskStatusLines(
       outcome.lifecycle,
       projectCognitionStatus({
@@ -713,10 +712,10 @@ export function TaskCanvasPage() {
       }),
       projectDeliveryStatus(taskReport, outcome.report_stale),
     );
-  }, [findingsForProjection, outcome, taskReport]);
+  }, [findingsForProjection, findingsSummary, outcome, taskReport]);
   const pendingActions = useMemo(() => projectTaskActions({
     findings: findingsForProjection,
-    facts,
+    facts: factsForProjection,
     jobs,
     interventions: humanInterventions.map((item) => ({
       id: item.node.id,
@@ -733,20 +732,24 @@ export function TaskCanvasPage() {
       subjectLabel: humanInterventionKindLabel(item.node),
     })),
     reportStale: outcome.report_stale,
-  }), [facts, findingsForProjection, humanInterventions, jobs, outcome.report_stale]);
+  }), [factsForProjection, findingsForProjection, humanInterventions, jobs, outcome.report_stale]);
   const trace = useMemo(() => projectTaskTrace({
     objective: outcome.objective,
     createdAt: meta?.created_at ?? outcome.last_updated_at,
     jobs,
-    facts,
+    facts: factsForProjection,
     findings: findingsForProjection,
     report: taskReport,
     lifecycleLabel: taskLifecycle.label,
     lifecycleReason: outcome.lifecycle_reason,
-  }), [facts, findingsForProjection, jobs, meta?.created_at, outcome.last_updated_at, outcome.lifecycle_reason, outcome.objective, taskLifecycle.label, taskReport]);
+  }), [factsForProjection, findingsForProjection, jobs, meta?.created_at, outcome.last_updated_at, outcome.lifecycle_reason, outcome.objective, taskLifecycle.label, taskReport]);
 
   const setTab = (next: TaskWorkbenchView) => {
     setSearchParams(writeTaskWorkbenchView(searchParams, next), { replace: true });
+  };
+
+  const openOverviewStat = (kind: OverviewStatKind) => {
+    setSearchParams(buildOverviewStatSearchParams(searchParams, kind), { replace: true });
   };
 
   const setQuery = (key: "finding" | "job" | "traceFinding" | "focusNode", value: string | null) => {
@@ -1061,12 +1064,12 @@ export function TaskCanvasPage() {
           >
             <Target size={13} className="shrink-0 text-acc-500" />
             <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-zinc-600">
-              {typeof meta?.target_json?.content === "string" ? "任务内容" : "本次审计范围"}
+              {scopeEntries[0]?.[0] === "内容" ? "任务内容" : "本次审计范围"}
             </span>
             {!scopeOpen && (
               <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-500">
                 {scopeEntries
-                  .map(([, v]) => (typeof v === "string" ? v : JSON.stringify(v)))
+                  .map(([, v]) => v)
                   .join(" · ")
                   .replace(/\s+/g, " ")}
               </span>
@@ -1141,9 +1144,7 @@ export function TaskCanvasPage() {
                       className="theme-chip inline-flex max-w-full items-baseline gap-1.5 rounded-full px-2.5 py-1 ring-1"
                     >
                       <span className="shrink-0 font-mono text-[9px] text-zinc-600">{k}</span>
-                      <span className="truncate text-[10px] text-zinc-300">
-                        {typeof v === "string" ? v : JSON.stringify(v)}
-                      </span>
+                      <span className="truncate text-[10px] text-zinc-300">{v}</span>
                     </span>
                   ),
                 )
@@ -1219,6 +1220,7 @@ export function TaskCanvasPage() {
               onOpenFinding={(findingId) => setQuery("finding", findingId)}
               onOpenAction={openAction}
               onOpenView={setTab}
+              onOpenStat={openOverviewStat}
             />
           </div>
         )}

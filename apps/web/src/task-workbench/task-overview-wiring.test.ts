@@ -30,7 +30,7 @@ test("overview pane height is constrained by h-full, not flex-1, so overflow-hid
 
   assert.match(
     overview,
-    /className="flex h-full min-h-0 min-w-0 flex-col gap-6 overflow-x-hidden overflow-y-auto overscroll-contain p-4 sm:p-6"/,
+    /className="task-overview flex h-full min-h-0 min-w-0 flex-col gap-5 overflow-x-hidden overflow-y-auto overscroll-contain p-4 sm:p-6"/,
   );
   assert.doesNotMatch(overview, /flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto/);
 
@@ -48,10 +48,18 @@ test("overview leads with actionable work and labels projected phases honestly",
 
   assert.ok(actionHeading >= 0 && actionHeading < stats && stats < findings);
   assert.match(overview, /title="任务阶段" description="阶段状态汇总，不代表逐条运行事件。"/);
-  assert.match(overview, /max-w-5xl grid|grid max-w-5xl/);
+  assert.match(overview, /max-w-\[1360px\]/);
   assert.match(overview, /succeeded: "成功"/);
   assert.match(overview, /TRACE_STATUS_LABEL\[status\.toLowerCase\(\)\] \?\? status/);
   assert.doesNotMatch(overview, /title="执行轨迹"|nextSteps/);
+  // 语义表面与浅色模式兼容：不得硬编码深色透明白底和低对比 text-acc-300
+  assert.doesNotMatch(overview, /bg-white\/\[\.025\]|bg-white\/\[\.03\]|ring-white\/\[\.05\]|text-acc-300/);
+  // 待验证计数 > 0 但 uncovered_scope 为空时，必须回退文案而不是渲染空 <ul>
+  assert.match(overview, /outcome\.uncovered_scope\.length === 0 && outcome\.pending_verification_count > 0/);
+  // 统计卡支持点击钻取对应视图
+  assert.match(overview, /onOpenStat\?: \(kind: OverviewStatKind\) => void/);
+  // 窄屏宽度变化时复测目标截断
+  assert.match(overview, /new ResizeObserver\(measure\)/);
 });
 
 test("长任务目标默认折叠为 1 行预览，并留有展开入口", () => {
@@ -78,4 +86,42 @@ test("长任务目标默认折叠为 1 行预览，并留有展开入口", () =>
 
   // 目标常是多行 markdown，保留换行才能按行阅读
   assert.match(overview, /whitespace-pre-line/);
+});
+
+test("target_json.intent 嵌套对象在顶部范围条中可读展示，不泄漏原始 JSON", async () => {
+  const { taskIntentContentFromTarget, taskScopeEntriesFromTarget } = await import("../task-intent");
+  assert.equal(
+    taskIntentContentFromTarget({ intent: { title: "T", content: "核查鉴权边界" } }),
+    "核查鉴权边界",
+  );
+  assert.deepEqual(
+    taskScopeEntriesFromTarget({ intent: { title: "T", content: "核查鉴权边界" } }),
+    [["内容", "核查鉴权边界"]],
+  );
+  assert.deepEqual(
+    taskScopeEntriesFromTarget({ intent: { title: "只填了标题" } }),
+    [["内容", "只填了标题"]],
+  );
+  assert.deepEqual(
+    taskScopeEntriesFromTarget({ content: "顶层正文", intent: { content: "旧值" } }),
+    [["内容", "顶层正文"]],
+  );
+  assert.deepEqual(
+    taskScopeEntriesFromTarget({ repo: "org/app", convergence: { hub_paused: false } }),
+    [["repo", "org/app"]],
+  );
+  assert.deepEqual(
+    taskScopeEntriesFromTarget({ goal: "只写了 goal" }),
+    [["内容", "只写了 goal"]],
+  );
+  assert.deepEqual(
+    taskScopeEntriesFromTarget({
+      target_environment: { software: "openharmony", version: "16.0" },
+      task_contract: { mode: "strict" },
+      network_policy: { allow_egress: false },
+      empty_meta: {},
+      repo: "org/app",
+    }),
+    [["目标环境", "openharmony 16.0"], ["repo", "org/app"]],
+  );
 });
