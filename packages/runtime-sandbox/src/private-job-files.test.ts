@@ -524,7 +524,11 @@ test("#1394 冷启动探活在预算内重试，宿主可用后照常写凭据",
   let writes = 0;
   const host = {
     // 前两次探活失败（execd 还没监听），第三次起可用。
-    run: async () => { probes += 1; if (probes <= 2) throw new Error("connection refused"); return { stdout: "" }; },
+    run: async () => {
+      probes += 1;
+      if (probes <= 2) throw new Error("connection refused");
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
     runAsync: async () => {
       writes += 1;
       // 完整 RuntimeProcess 形状：协议要写 stdin 才能走完 create。
@@ -564,4 +568,70 @@ test("#1394 探活持续失败按传输不可用失败，且一次 create 都不
     if (previous === undefined) delete process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
     else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = previous;
   }
+});
+
+// #1394 关单条件：超过期限还没就绪就必须停，且不写任何凭据。
+// 旧实现只在 catch 里看表，探活卡住时永远等不到结论；超期后才返回的成功还会继续写凭据。
+async function withProbeBudget<T>(timeoutMs: number, run: () => Promise<T>): Promise<T> {
+  const previous = process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+  process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = String(timeoutMs);
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+    else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = previous;
+  }
+}
+
+test("#1394 探活卡住时按期限停止，不无限等也不写凭据", async () => {
+  let writes = 0;
+  const startedAt = Date.now();
+  await withProbeBudget(300, async () => {
+    const host = {
+      run: () => new Promise<never>(() => {}),
+      runAsync: async () => { writes += 1; return (async function* () { yield { type: "exit", exitCode: 0 }; })(); },
+    };
+    await assert.rejects(
+      materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" }),
+      /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create detail=timeout_ms=300/u,
+    );
+  });
+  assert.equal(writes, 0, "探活没结论时不得尝试写凭据");
+  assert.ok(Date.now() - startedAt < 5_000, "探活卡住必须按期限返回，不能挂住任务");
+});
+
+test("#1394 探活超期后才成功也不算就绪，不写凭据", async () => {
+  let writes = 0;
+  await withProbeBudget(200, async () => {
+    const host = {
+      // 400ms 后才返回成功，但预算只有 200ms：迟到的成功不得改判为已就绪。
+      run: () => new Promise<never>(resolve => setTimeout(() => {
+        (resolve as unknown as (value: unknown) => void)({ exitCode: 0, stdout: "", stderr: "" });
+      }, 400)),
+      runAsync: async () => { writes += 1; return (async function* () { yield { type: "exit", exitCode: 0 }; })(); },
+    };
+    await assert.rejects(
+      materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" }),
+      /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create/u,
+    );
+  });
+  assert.equal(writes, 0, "超期后返回的成功不得继续写凭据");
+});
+
+test("#1394 探活退出码非零不算就绪，重试到零才写凭据", async () => {
+  let writes = 0;
+  let probes = 0;
+  const host = {
+    run: async () => {
+      probes += 1;
+      return { exitCode: probes <= 2 ? 1 : 0, stdout: "", stderr: "" };
+    },
+    runAsync: async () => {
+      writes += 1;
+      return (async function* () { yield { type: "stdout", chunk: "ok\n" }; yield { type: "exit", exitCode: 0 }; })();
+    },
+  };
+  await materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" });
+  assert.equal(probes, 3, "退出码非零属未就绪，必须重试");
+  assert.equal(writes, 1, "真正就绪后只发起一次 create");
 });

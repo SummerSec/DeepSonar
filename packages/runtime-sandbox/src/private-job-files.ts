@@ -297,32 +297,49 @@ async function runPrivateFileProtocol(
 // 不写任何文件），在同一个 15s 预算内退避重试，等宿主真正可用再写凭据。
 const READY_PROBE_BACKOFF_MS = [50, 100, 200, 400, 800, 1600, 3200] as const;
 
+/**
+ * #1394 关单口径：探活必须在预算内给出结论。单次探活卡住不能无限等，超期才返回的
+ * 「就绪」也不算数——超期就停，并保证 `create` 一次都不发起（不写任何凭据）。
+ */
 export async function waitForSandboxReady(
   host: RuntimeHost,
   deadlineMs: number = privateFilesDeadlineMs(),
 ): Promise<number> {
   // 旧夹具只实现 runAsync，没有 run：保持兼容，不做探活。
   if (typeof host.run !== "function") return 0;
-  const startedAt = Date.now();
+  const deadlineAt = Date.now() + deadlineMs;
+  const unavailable = (count: number): Error =>
+    privateFilesRejected("transport_unreachable", "create", { timeout_ms: deadlineMs, count });
   let attempts = 0;
-  for (const waitMs of READY_PROBE_BACKOFF_MS) {
-    if (attempts > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
-    attempts += 1;
-    try {
-      await host.run("true");
-      return attempts;
-    } catch (error) {
-      // 预算内不做结论：只有整个预算耗尽才算「宿主一直不可用」。
-      if (Date.now() - startedAt >= deadlineMs) {
-        throw privateFilesRejected("transport_unreachable", "create", {
-          timeout_ms: deadlineMs,
-          count: attempts,
-        });
-      }
-      if (error instanceof Error && error.message.includes("PRIVATE_JOB_FILES_REJECTED")) throw error;
+  for (let index = 0; index < READY_PROBE_BACKOFF_MS.length; index += 1) {
+    const budgetMs = deadlineAt - Date.now();
+    if (budgetMs <= 0) throw unavailable(attempts);
+    if (index > 0) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(READY_PROBE_BACKOFF_MS[index - 1]!, budgetMs)));
+      if (Date.now() >= deadlineAt) throw unavailable(attempts);
     }
+    attempts += 1;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // 单次探活与整体预算共用同一个截止时间：宿主握手卡住时到点即停。
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(privateFilesRejected("transport_unreachable", "create",
+        { timeout_ms: deadlineMs, count: attempts })), Math.max(deadlineAt - Date.now(), 0));
+    });
+    let ready = false;
+    try {
+      const probe = await Promise.race([host.run("true"), expired]);
+      // 成功必须发生在期限内：超期后迟到的成功不改判（否则会继续写凭据）。
+      ready = probe.exitCode === 0 && Date.now() < deadlineAt;
+    } catch (error) {
+      // 预算内的传输失败只说明还没就绪，继续退避；超期与自有错误直接上抛。
+      if (Date.now() >= deadlineAt) throw unavailable(attempts);
+      if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (ready) return attempts;
   }
-  throw privateFilesRejected("transport_unreachable", "create", { timeout_ms: deadlineMs, count: attempts });
+  throw unavailable(attempts);
 }
 
 export async function materializePrivateJobFiles(host: RuntimeHost, files: Record<string, string>): Promise<PrivateJobFiles> {
