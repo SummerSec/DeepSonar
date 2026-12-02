@@ -327,7 +327,9 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       // 不能在创建后改写 jobs.agent_snapshot_json（那会让创建期许可失效）。
       const { RUNTIME_IMAGE_CONTRACT }=await import("../../runtime-images.js");
       const fakeDigest="sha256:"+createHash("sha256").update("fake:deepsonar-base").digest("hex");
-      const snapshot={runtime_image:{image_key:"deepsonar-base",image_digest:fakeDigest,contract_version:RUNTIME_IMAGE_CONTRACT},shared_assets:[],platform_tools:["mark_job_done"],
+      // 预算准入要求快照声明 runtime_knobs（各字段可缺省）；缺这个键会被判 BUDGET_INVALID，
+      // 续做因此走不到入队。这里给空对象表示不设上限。
+      const snapshot={runtime_knobs:{},runtime_image:{image_key:"deepsonar-base",image_digest:fakeDigest,contract_version:RUNTIME_IMAGE_CONTRACT},shared_assets:[],platform_tools:["mark_job_done"],
         network_policy:{allow_egress:false},agent_cli:"pi",agent_runtime:pi} as unknown as import("../role-runtime-snapshot/index.js").AgentRuntimeSnapshot;
       const { created }=await db.begin(raw=>persistPreparedJob(raw as unknown as typeof db,
         {projectId:seed.projectId,canvasId:seed.canvasId,type:"explore",ptyContinuationConsentActorId:actorId},
