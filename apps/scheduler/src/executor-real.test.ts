@@ -653,6 +653,10 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, runnerErrorSource: "process",
     error: "agent CLI 退出码 1: DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED" }, true), false,
     "process 路径不得识别 DSH 终态包装");
+  // #1393 r2：共享正则带 /i，不能靠大小写排除；process 路径对小写 DSH 包装同样不识别。
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, runnerErrorSource: "process",
+    error: "agent CLI 退出码 1: dsh turn ended: error: completion_already_accepted" }, true), false,
+    "小写 DSH 包装在 process 路径同样不得算作已接受完成");
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal,
     error: "DSH turn ended: error: 409: COMPLETION_ALREADY_ACCEPTED" }, true), true);
   for (const error of [

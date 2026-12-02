@@ -297,7 +297,7 @@ export function isSemanticAgentRunError(result: {
 
 /** #913/#947/#1393: only a structured completion refusal may settle an already accepted done. */
 const ACCEPTED_COMPLETION_REFUSAL =
-  /^(?:(?:Pi message ended|DSH turn ended): error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
+  /^(?:Pi message ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
 
 /** Locally generated exit framing from resolveTerminalProcessOutcome; never provider text. */
 const LOCAL_PROCESS_EXIT_FRAMING = /^agent CLI 退出码 ([1-9][0-9]*): (.+)$/;
@@ -309,14 +309,14 @@ export function acceptedCompletionSupersedesRunnerFailure(
   if (!hasAcceptedTerminal) return false;
   if (!isFinalAgentRunnerError(result)) return false;
   if (typeof result.error !== "string") return false;
-  if (result.runnerErrorSource === "structured_terminal") return ACCEPTED_COMPLETION_REFUSAL.test(result.error);
+  if (result.runnerErrorSource === "structured_terminal") return ACCEPTED_COMPLETION_REFUSAL.test(result.error) || /^(?:DSH turn ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/iu.test(result.error);
   // #1045: a CLI that exits nonzero after the SDK's exact completion refusal cannot
   // undo a completion the host already durably accepted. Only an error carrying our
   // own exit framing qualifies; bare diagnostic text with process provenance stays a
   // failure (#1016), as do signal-style exits (>=128) and any contaminated remainder.
   if (result.runnerErrorSource !== "process") return false;
   const framed = LOCAL_PROCESS_EXIT_FRAMING.exec(result.error);
-  if (!framed || Number(framed[1]) >= 128 || /^DSH turn ended:/u.test(framed[2])) return false;
+  if (!framed || Number(framed[1]) >= 128) return false;
   return ACCEPTED_COMPLETION_REFUSAL.test(framed[2]);
 }
 
