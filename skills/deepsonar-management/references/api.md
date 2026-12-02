@@ -140,6 +140,7 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | GET | /jobs/:id/evidence/session | tasks:read | 会话证据：默认主 Session；`artifacts` 列出 main/subagent/vendor_export；`?path=` 切换。DSH 当前 live capture 是 `sessions/<project>/<sessionId>/session.v4.jsonl`，历史 viewer 仍可读旧代归档。在线预览 8 MiB |
 | GET | /jobs/:id/evidence/session/download | tasks:read | 下载所选 Session 归档全文；`?path=` 与查看接口相同 |
 | GET | /jobs/:id/evidence/stream | tasks:read | 证据流分页（`cursor/limit/tail`） |
+| GET | /jobs/:id/gateway-upstream-errors | tasks:read | #1346 上游失败的平台稳定码只读回读（最多 10 条）；按 `project_id + resource_id` 且 `at >= Job created_at` 过滤，token 属其他项目返回 404；仅含稳定码（`gateway_upstream_rejected`/`gateway_upstream_unavailable`）、HTTP 状态、`body_state`、`attempt_id`、`caller_request_id`（调用方提供，仅用于关联，不是可信归因）与观测时间，不含上游正文；扫描成本尚未实测，故由显式请求触发、不挂在 Job 详情轮询上 |
 | PATCH | /jobs/:id/priority | jobs:control | 仅 pending：`{priority}`；值必须匹配 Scheduler 根据 Job 类型/Finding 严重度计算的固定 priority class，不能任意改分 |
 | POST | /jobs/:id/cancel | jobs:control | 取消（可选 `{force,reason}`；running 回收沙箱） |
 | POST | /jobs/:id/effects/:effectId/settlement | admin | #1002 P1-9 单条历史效果结清，严格 `{outcome,evidence,operation_id}`；项目限定 admin 仍按 Job 归属隔离。只写人工书面依据与真实认证主体，不补未知用量、不重排 Job、不改 replay_policy；不是 Job-scoped Agent operation。协议及字段限制见[单条效果结清](../../../deploy/README.md#管理-api-的单条效果结清1002-p1-9)与 OpenAPI（核对 2026-11-08；最终 Actions 待验收） |
