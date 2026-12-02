@@ -88,6 +88,8 @@ async function probe(t, {row, runtimeExists = true, exists = true, table = true,
   const calls = [];
   const run = (args, input) => {
     calls.push({args, input});
+    // compose 重建/健康检查不会带 SQL；探针只关心它被调用过。
+    if (args.includes('up') || args.includes('restart') || args.includes('logs')) return Buffer.from('');
     if (args.includes('ps')) return Buffer.from('a'.repeat(64));
     const {sql} = JSON.parse(input);
     if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: claims}]));
@@ -204,7 +206,7 @@ test('#1372 数据库身份轮换后连 backup 一起重建，避免周期备份
   assert.match(source, /const databaseIdentityServices = \['backup'\]/u,
     '读取数据库身份的辅助服务必须显式列出');
   const recreate = source.match(/dc\(\['up', '-d', '--no-deps', [^\]]*\]\)/gu) ?? [];
-  assert.equal(recreate.length, 2, 'startPreparing 与 resumeRollback 两处都要重建');
+  assert.equal(recreate.length, 2, 'startPreparing 与 resumeRollback 两处重建；激活后重入只做验证，不重启服务');
   for (const call of recreate) assert.match(call, /\.\.\.databaseIdentityServices/u,
     `重建命令必须带上数据库身份服务：${call}`);
   assert.doesNotMatch(source, /dc\(\['up', '-d', '--no-deps', \.\.\.services\]\)/u,
