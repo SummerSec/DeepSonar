@@ -3,6 +3,7 @@ import { planJobTransition, type JobTransitionPlan } from "./transition-policy.j
 import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
 import { provisionCopyDue } from "./provision-copy-clock.js";
 import { hasPtyRecoveryReceipt, PTY_RECOVERY_EXECUTION_UNAUTHORIZED } from "./auto-recovery.js";
+import { PLATFORM_STATUS_SUMMARY } from "./platform-status-summary.js";
 
 export { archiveTerminalSnapshot };
 import type {
@@ -546,7 +547,7 @@ export function createSqlJobLifecycleApplication(
     async reconcileProvisioning() {
       return atomically(async (tx) => {
         const candidates = await tx`
-          SELECT j.id, j.status, j.sandbox_id, a.id AS attempt_id, a.phase,
+          SELECT j.id, j.type, j.status, j.sandbox_id, a.id AS attempt_id, a.phase,
                  EXISTS (
                    SELECT 1 FROM job_attempt_effects e
                     WHERE e.attempt_id = a.id
@@ -564,8 +565,11 @@ export function createSqlJobLifecycleApplication(
             && row.phase === "preparing"
             && row.has_effect === false
             && !row.sandbox_id;
-          const ptyRecoveryDenied = preparingWithoutEffects && await hasPtyRecoveryReceipt(tx, jobId, String(row.attempt_id));
-          if (preparingWithoutEffects && !ptyRecoveryDenied) {
+          const statusSummaryInterrupted = preparingWithoutEffects && row.type === PLATFORM_STATUS_SUMMARY;
+          const ptyRecoveryDenied = preparingWithoutEffects && !statusSummaryInterrupted
+            && await hasPtyRecoveryReceipt(tx, jobId, String(row.attempt_id));
+          const recoveryDenied = ptyRecoveryDenied || statusSummaryInterrupted;
+          if (preparingWithoutEffects && !recoveryDenied) {
             const [reset] = await tx`
               UPDATE jobs SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL
                WHERE id = ${jobId} AND status IN ('claimed','provisioning')
@@ -577,21 +581,24 @@ export function createSqlJobLifecycleApplication(
             continue;
           }
 
-          const error = ptyRecoveryDenied ? PTY_RECOVERY_EXECUTION_UNAUTHORIZED : "调度器重启（provision 外部效果状态未知）";
+          const error = statusSummaryInterrupted ? "PLATFORM_STATUS_SUMMARY_INTERRUPTED_AFTER_CLAIM"
+            : ptyRecoveryDenied ? PTY_RECOVERY_EXECUTION_UNAUTHORIZED : "调度器重启（provision 外部效果状态未知）";
+          const reason = statusSummaryInterrupted ? "platform_status_summary_interrupted_after_claim"
+            : ptyRecoveryDenied ? "pty_recovery_execution_unauthorized" : "provision_effect_unknown";
           const [orphaned] = await tx`
             UPDATE jobs SET status = 'orphan', finished_at = now(),
-              error = CASE WHEN ${ptyRecoveryDenied}::boolean THEN ${error} ELSE COALESCE(error, ${error}) END,
+              error = CASE WHEN ${recoveryDenied}::boolean THEN ${error} ELSE COALESCE(error, ${error}) END,
               claimed_at = NULL, lease_expires_at = NULL
              WHERE id = ${jobId} AND status IN ('claimed','provisioning')
              RETURNING id, status, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json,
-               ${ptyRecoveryDenied}::boolean AS pty_recovery_denied`;
+               ${recoveryDenied}::boolean AS recovery_denied`;
           if (orphaned) await archiveTerminalSnapshot(tx, String(orphaned.id));
           if (orphaned) {
             await settleAttemptTerminal(
               tx,
               jobId,
               "orphan",
-              { reason: ptyRecoveryDenied ? "pty_recovery_execution_unauthorized" : "provision_effect_unknown", phase: row.phase ?? "missing_attempt" },
+              { reason, phase: row.phase ?? "missing_attempt" },
               error,
             );
             orphanedRows.push(orphaned as Record<string, unknown>);
