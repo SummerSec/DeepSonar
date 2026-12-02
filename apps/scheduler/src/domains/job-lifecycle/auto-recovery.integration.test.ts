@@ -578,7 +578,12 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         +`consent=${facts?.continuationConsent} checkpoint=${facts?.checkpointVerified} `
         +`replay=${facts?.replayAuthorized} effects=${facts?.effectKindsAuthorized} `
         +`unknown=${facts?.unknownExternalEffect} exited=${facts?.oldExecutionExited} pty=${facts?.currentPty} eligible=${facts?.eligibleState}`);
-      assert.equal((await requeuePtyRecovery(tx,jobId,attemptId)).kind,"ok","首次续做必须入队");
+      const queued=await requeuePtyRecovery(tx,jobId,attemptId);
+      const queuedDetail=queued.kind==="ok"?"ok"
+        :`kind=${queued.kind} reason=${"reason" in queued?(queued.reason??"-"):"-"} `
+         +`error_code=${"error_code" in queued?(queued.error_code??"-"):"-"} `
+         +`missing=${"missing_fields" in queued?JSON.stringify(queued.missing_fields):"-"}`;
+      assert.equal(queued.kind,"ok",`首次续做必须入队：${queuedDetail}`);
       const after=(await db`SELECT status,sandbox_id,execution_deadline_at FROM jobs WHERE id=${jobId}`)[0]!;
       assert.equal(after.status,"pending","续做后回到待调度");
       assert.equal(after.sandbox_id,null,"续做必须释放旧沙箱句柄");
