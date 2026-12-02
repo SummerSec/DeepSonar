@@ -196,3 +196,17 @@ test('an unresolvable legacy target fails closed with the channel error, not a b
   assert.throws(() => resolvePlanValues(catalogTarget('0.6.4'), envValues(() => 'not-a-digest-ref')),
     error => error.code === 'UPGRADE_REGISTRY_CHANNEL_UNRESOLVED');
 });
+
+test('#1372 数据库身份轮换后连 backup 一起重建，避免周期备份沿用被撤销的角色', () => {
+  const source = readFileSync(new URL('./platform-upgrade-maintenance-host.mjs', import.meta.url), 'utf8');
+  // backup 的 PGUSER/PGPASSWORD/PGDATABASE 取自 DEEPSONAR_DATABASE_*，身份按代轮换后不重建就
+  // 会继续用被撤销的旧角色（现场 RestartCount 163、pg_dump FATAL role … is not permitted to log in）。
+  assert.match(source, /const databaseIdentityServices = \['backup'\]/u,
+    '读取数据库身份的辅助服务必须显式列出');
+  const recreate = source.match(/dc\(\['up', '-d', '--no-deps', [^\]]*\]\)/gu) ?? [];
+  assert.equal(recreate.length, 2, 'startPreparing 与 resumeRollback 两处都要重建');
+  for (const call of recreate) assert.match(call, /\.\.\.databaseIdentityServices/u,
+    `重建命令必须带上数据库身份服务：${call}`);
+  assert.doesNotMatch(source, /dc\(\['up', '-d', '--no-deps', \.\.\.services\]\)/u,
+    '不得只重建平台镜像服务');
+});

@@ -17,6 +17,11 @@ import {createMaintenanceTransport, durablePrivateWrite, readPrivateJson, assert
 import {PLATFORM_IMAGE_KEYS, platformImageKey, resolvePlatformImageValues} from './platform-release-catalog.mjs';
 
 const services = [...PLATFORM_IMAGE_KEYS];
+// #1372：backup 容器的 PGUSER/PGPASSWORD/PGDATABASE 取自 DEEPSONAR_DATABASE_*。升级在
+// configurePreparing 里轮换数据库身份并改写 .env，但 backup 不在平台镜像名单内，容器不会
+// 重建，于是继续用被撤销的旧角色，周期备份持续 `role … is not permitted to log in` 失败。
+// 因此在每次重建平台服务时把读取数据库身份的辅助服务一并重建（--no-deps，postgres 已在跑）。
+const databaseIdentityServices = ['backup'];
 const imageKeys = services.map(platformImageKey);
 const hash = value => createHash('sha256').update(value).digest('hex');
 // #845: image admission can leave scans claimed/running after its worker dies.
@@ -303,7 +308,7 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     // --wait` blocks until timeout even though /health is already green. Readiness is
     // asserted over HTTP afterwards (health + version + schema), which is the stronger
     // check; do not reintroduce --wait here.
-    dc(['up', '-d', '--no-deps', ...services]);
+    dc(['up', '-d', '--no-deps', ...services, ...databaseIdentityServices]);
       await (await nodesFor(state)).prepare({generation: state.generation, target: state.target, values: valuesFor(state.target), saved: await secrets(state)}); return {started: true};},
     async verifyPreparing(state) {
       const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
@@ -394,7 +399,7 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
     // --wait` blocks until timeout even though /health is already green. Readiness is
     // asserted over HTTP afterwards (health + version + schema), which is the stronger
     // check; do not reintroduce --wait here.
-    dc(['up', '-d', '--no-deps', ...services]);
+    dc(['up', '-d', '--no-deps', ...services, ...databaseIdentityServices]);
       };
       const waitSource = async preparing => {
         const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
