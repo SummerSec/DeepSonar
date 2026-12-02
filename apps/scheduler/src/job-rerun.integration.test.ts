@@ -1,7 +1,10 @@
 import type { MigrationConnection } from "./migration-runner.js";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import postgres from "postgres";
 import { z } from "zod";
 
@@ -356,24 +359,47 @@ if (!testDatabaseUrl) {
         const summaryProject = randomUUID();
         await sql`INSERT INTO projects(id,name) VALUES (${summaryProject},'只读摘要验收')`;
         const jobId = await enqueuePlatformStatusSummary(summaryProject);
-        assert.deepEqual((await dispatcherModule.claimPendingJobs()).map(job => job.id), [jobId]);
-        const oldAttempt = await attemptModule.getActiveAttempt(sql, jobId);
-        assert.ok(oldAttempt);
         const [counter] = await sql`INSERT INTO jobs(project_id,type,status,agent_snapshot_json)
-          VALUES (${summaryProject},'fixture','pending','{}') RETURNING id`;
-        await capturePlatformStatusSummary(jobId, String(oldAttempt.id));
-        const [before] = await sql`SELECT j.execution_deadline_at,c.budget_ms,c.used_ms
+          VALUES (${summaryProject},'fixture','cancelled','{}') RETURNING id`;
+        const child = (source: string) => promisify(execFile)(process.execPath,
+          ["--import", "tsx", "--input-type=module", "--eval", source], {
+            cwd: fileURLToPath(new URL("../", import.meta.url)), timeout: 30_000,
+            env: { ...process.env, DATABASE_URL: targetUrl.toString(), SUMMARY_JOB_ID: jobId, SUMMARY_COUNTER_ID: String(counter.id) },
+          });
+        await child(`
+          import assert from 'node:assert/strict';
+          import { sql } from './src/db.ts';
+          import { claimPendingJobs } from './src/dispatcher.ts';
+          import { getActiveAttempt } from './src/domains/job-attempt/index.ts';
+          import { capturePlatformStatusSummary } from './src/domains/job-lifecycle/platform-status-summary.ts';
+          const jobId = process.env.SUMMARY_JOB_ID;
+          assert.deepEqual((await claimPendingJobs()).map(job => job.id), [jobId]);
+          const attempt = await getActiveAttempt(sql, jobId);
+          assert.ok(attempt);
+          await sql\`UPDATE jobs SET status='pending' WHERE id=\${process.env.SUMMARY_COUNTER_ID}\`;
+          await capturePlatformStatusSummary(jobId, attempt.id);
+          process.exit(0);
+        `);
+        const [before] = await sql`SELECT j.status,j.execution_deadline_at,c.budget_ms,c.used_ms
           FROM jobs j JOIN job_execution_clocks c ON c.job_id=j.id WHERE j.id=${jobId}`;
+        assert.equal(before.status,"running");
         assert.ok(Number(before.used_ms)>0);
         await sql`UPDATE jobs SET status='cancelled' WHERE id=${String(counter.id)}`;
-        await Promise.all([reconcileOnBoot(),reconcileOnBoot()]);
-        const [pending] = await sql`SELECT status FROM jobs WHERE id=${jobId}`;
-        assert.equal(pending.status,"pending");
-        const received = await Promise.all([dispatcherModule.dispatchOnce(),dispatcherModule.dispatchOnce()]);
-        await dispatcherModule.drainInFlight();
-        assert.equal(received.reduce((total, count) => total+count,0),1);
-        await reconcileOnBoot();
-        assert.equal(await dispatcherModule.dispatchOnce(),0);
+        await child(`
+          import assert from 'node:assert/strict';
+          import { sql } from './src/db.ts';
+          import { dispatchOnce, drainInFlight } from './src/dispatcher.ts';
+          import { reconcileOnBoot } from './src/reconcile.ts';
+          await Promise.all([reconcileOnBoot(), reconcileOnBoot()]);
+          const [pending] = await sql\`SELECT status FROM jobs WHERE id=\${process.env.SUMMARY_JOB_ID}\`;
+          assert.equal(pending.status, 'pending');
+          const received = await Promise.all([dispatchOnce(), dispatchOnce()]);
+          await drainInFlight();
+          assert.equal(received.reduce((total, count) => total + count, 0), 1);
+          await reconcileOnBoot();
+          assert.equal(await dispatchOnce(), 0);
+          process.exit(0);
+        `);
         const [after] = await sql`SELECT j.status,j.execution_deadline_at,c.budget_ms,c.used_ms,c.attempt_id
           FROM jobs j JOIN job_execution_clocks c ON c.job_id=j.id WHERE j.id=${jobId}`;
         assert.equal(after.status,"succeeded");
