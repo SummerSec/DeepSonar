@@ -74,9 +74,10 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1" } : { PI_OFFLINE: "1" }) };
   const workspaceFiles: Record<string, string> = {};
   if (provider === "pi") {
-    const files = materializeProviderSettings({ agentCli: provider, overrides: { model }, settingsConfig: {
-      provider: "anthropic", baseUrl: MODEL_REQUEST_POLICY_BASE_URL, api: "anthropic-messages", models: [{ id: model }],
-    } });
+    const files = materializeProviderSettings({ agentCli: provider, overrides: { model, frozen_provider: "anthropic" },
+      settingsConfig: { providers: { anthropic: {
+        baseUrl: MODEL_REQUEST_POLICY_BASE_URL, api: "anthropic-messages", models: [{ id: model }],
+      } } } });
     for (const file of routeMaterializedProviderFilesThroughGateway({ agentCli: provider, files,
       gatewayBaseUrl: MODEL_REQUEST_POLICY_BASE_URL, jobToken: token.plaintext })) {
       workspaceFiles[`/workspace/.deepsonar-home/${file.path}`] = file.content;
