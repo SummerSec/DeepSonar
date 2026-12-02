@@ -649,6 +649,10 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
   assert.equal(acceptedCompletionSupersedesRunnerFailure(dshRefusal, true), true);
   assert.equal(acceptedCompletionSupersedesRunnerFailure(dshRefusal, false), false);
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...dshRefusal, runnerErrorSource: "process" }, true), false);
+  // 评审要求：带本地退出封装时，process 路径不得因为 DSH 包装而改判为接受（#1393）。
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, runnerErrorSource: "process",
+    error: "agent CLI 退出码 1: DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED" }, true), false,
+    "process 路径不得识别 DSH 终态包装");
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal,
     error: "DSH turn ended: error: 409: COMPLETION_ALREADY_ACCEPTED" }, true), true);
   for (const error of [
