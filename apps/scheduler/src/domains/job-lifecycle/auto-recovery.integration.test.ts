@@ -558,6 +558,13 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       assert.equal(material.nativeSession.sessionId,sessionId);
       assert.match(material.nativeSession.content,/The note is present/);
       assert.equal((await material.readFile(manifest.files[0]!)).toString(),bytes.toString());
+      const { materializePtyCheckpoint }=await import("./pty-checkpoint-restore.js");
+      const restored=await materializePtyCheckpoint(material);
+      assert.ok(restored,"actual sealed and cleaned material must reach the in-memory restore boundary");
+      const { controlInputDigest }=await import("../event-ingestion/control-receipt.js");
+      assert.equal(restored.manifestSha256,controlInputDigest(manifest));
+      assert.deepEqual(restored.session,material.nativeSession);
+      assert.deepEqual(restored.files.map(file=>({path:file.path,mode:file.mode,bytes:file.bytes})),[{path:"notes.txt",mode:0o600,bytes}]);
       await assert.rejects(material.readFile({...manifest.files[0]!,path:"foreign.txt"}),/PTY_CHECKPOINT_FILE_NOT_BOUND/);
       // Exercise the existing real Linux destination validation with the new
       // private checkpoint store; this is not a Dispatcher launch or an approval.
@@ -589,6 +596,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         assert.ok(await readPtyCheckpoint(tx,input));
       }
       await writeFile(file,"tampered");
+      assert.equal(await materializePtyCheckpoint(material),null,"changed private bytes cannot produce restore material");
       await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
       assert.equal(await readPtyCheckpoint(tx,input),null);
       assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
