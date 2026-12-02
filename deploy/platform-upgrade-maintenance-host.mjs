@@ -132,7 +132,17 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     const blocked = scanBlockMessage(scans, scanLeaseMinutes);
     if (blocked) throw new Error(blocked);
     return result;};
-  const stop = () => dc(['stop', ...services]);
+  const stop = () => dc(['stop', ...services, ...(rendered({}).services.backup ? ['backup'] : [])]);
+  const startPeriodicBackup = (identity, database) => {
+    const backup = rendered({}).services.backup;
+    if (!backup) return {configured: false};
+    const env = resolveComposeEnvironment(backup.environment);
+    if (env.PGUSER !== identity.role || env.PGPASSWORD !== identity.password || env.PGDATABASE !== database) {
+      throw new Error('periodic backup database identity mismatch');
+    }
+    dc(['up', '-d', '--no-deps', 'backup']);
+    return {configured: true};
+  };
   const patchEnv = async (base, replacements) => {
     let contents = base;
     for (const [key, value] of Object.entries(replacements)) {
@@ -361,6 +371,11 @@ UPDATE platform_upgrade_state SET phase='active' WHERE id='global'; COMMIT; SELE
       if (activated !== true) throw new Error('activation response invalid');
       return {active: true, generation: state.generation, receipt_id: state.generation};
     },
+    async startActiveBackup(state, side = 'target') {
+      const saved = await secrets(state);
+      return side === 'source' ? startPeriodicBackup(saved.rollbackRuntime, saved.source.database)
+        : startPeriodicBackup(saved.runtime, saved.candidateDatabase);
+    },
     async verifyActive(state) {
       const actual = await adapter.inspectActivation(state); if (actual.status !== 'active' || actual.source_resumed) throw new Error('target active generation missing; use resume-rollback for source repair');
       const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);
@@ -448,6 +463,7 @@ ${maintenance ? ",p.phase,p.generation,p.runtime_role,p.target_version FROM plat
           }
         },
         start: startSource,
+        startBackup: () => adapter.startActiveBackup(state, 'source'),
         verify: async () => {
           await waitSource(false);
           const deadline = Date.now() + (options.readyTimeoutMs ?? 180000);

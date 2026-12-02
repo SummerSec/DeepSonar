@@ -41,7 +41,11 @@ services:
     command:
       - |
         while true; do
-          pg_dump -h postgres | gzip > "/backups/deepsonar-$$(date +%Y%m%d-%H%M%S).sql.gz"
+          archive="/backups/deepsonar-$$(date +%Y%m%d-%H%M%S).sql.gz"
+          partial=$$(mktemp "$${archive}.partial.XXXXXX")
+          trap 'rm -f "$$partial"' EXIT
+          pg_dump -h postgres --format=plain --compress=6 > "$$partial"
+          mv "$$partial" "$$archive"
           echo "[backup] done $$(date)"
           find /backups -name 'deepsonar-*.sql.gz' -mtime +7 -delete
           sleep 86400
