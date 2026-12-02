@@ -18,9 +18,10 @@ try {
   assert.equal(received.reduce((total, value) => total + value, 0), 1);
   const lateId = randomUUID();
   const stale = await ingestEvent(jobId, { v: 1, event_id: lateId, type: "done",
-    payload: { summary: "旧进程不得发布" } }, predecessorId);
+    payload: { summary: "上一轮执行的迟到完成回执" } }, predecessorId);
   assert.equal(stale.deduped, true);
   assert.equal((await sql`SELECT event_id FROM events WHERE event_id=${lateId}`).length, 0);
+  assert.equal((await sql`SELECT event_id FROM event_dedup WHERE event_id=${lateId}`).length, 0);
   await drainInFlight(90_000);
   await reconcileOnBoot();
   assert.equal(await dispatchOnce(), 0);
