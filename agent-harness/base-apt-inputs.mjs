@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "nod
 import { resolve } from "node:path";
 import { rootCertificates } from "node:tls";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 
 const suites = ["bookworm", "bookworm-updates", "bookworm-security"];
 const archive = suite => suite === "bookworm-security" ? "debian-security" : "debian";
@@ -30,14 +31,25 @@ function verifyHash(input, suite, bytes) {
   if (hash !== input.inReleases[suite]) throw new Error(`APT_INRELEASE_IDENTITY_MISMATCH: ${suite}`);
 }
 
+async function fetchInRelease(input, suite, fetchImpl) {
+  const url = `${snapshotUrl(input, suite)}dists/${suite}/InRelease`;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
+      if (!response.ok) throw new Error(`APT_SNAPSHOT_UNAVAILABLE: ${suite} HTTP ${response.status}`);
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      const timedOut = error?.name === "TimeoutError" || error?.cause?.code === "UND_ERR_CONNECT_TIMEOUT";
+      if (!timedOut || attempt === 3) throw error;
+      await delay(1_000);
+    }
+  }
+}
+
 export async function verifyAptMetadata(input, fetchImpl = fetch) {
   aptSources(input);
   for (const suite of suites) {
-    const response = await fetchImpl(`${snapshotUrl(input, suite)}dists/${suite}/InRelease`, {
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) throw new Error(`APT_SNAPSHOT_UNAVAILABLE: ${suite} HTTP ${response.status}`);
-    verifyHash(input, suite, Buffer.from(await response.arrayBuffer()));
+    verifyHash(input, suite, await fetchInRelease(input, suite, fetchImpl));
   }
 }
 

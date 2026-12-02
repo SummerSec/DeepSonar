@@ -1,7 +1,7 @@
 # 11. 工程规范
 
 > 状态：**as-built（#741 PR 5 回填）**。本文记录当前仓库开发、验证和文档治理必须遵守的工程规则；实现冲突时以代码、schema、OpenAPI 和测试为准。
-> 同步日期：2026-11-27
+> 同步日期：2026-12-02
 
 本文是 DeepSonar 的开发规范视图。它把可重复的工程约束、测试分层、文档保鲜和发布前核查集中在一个位置；新架构事实以 [`docs/architecture/README.md`](README.md)、相关架构视图、追溯矩阵和 ADR 为准，`DESIGN.md`、`docs/README.md` 与其他专题文档提供摘要或专题证据。
 
@@ -95,6 +95,8 @@ Control API 的每个 operation 必须经过三层校验：
 运行时能力缺失返回结构化 `capability_unavailable` 或稳定准入错误，不通过包管理器、下载脚本或未登记命令静默安装。镜像目录、签名/扫描、版本引用和 pull/reconcile 的细则见 [ADR 0006](adr/0006-runtime-image-admission.md)。
 
 基础镜像的有效依赖按[冻结输入契约](../CI_COST_ACCEPTANCE_992.md#6-基础构建输入冻结992前置切片)与 [ADR 0018](adr/0018-frozen-base-build-inputs.md)维护：npm 全闭包、Debian 实际 signed InRelease、原生 fd 资产均有固定来源/摘要；失败不放开源。更改版本须同步锁与元数据，并在最终 SHA Actions 验证双架构原生安装及既有测试。输入冻结不是跨运行通过证据，PR→main 复用仍未实现，main 全部测试/smoke/汇总和发布门不得跳过。
+
+APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../agent-harness/base-apt-inputs.mjs)做有界重试。HTTP 拒绝或摘要不匹配时立即停止。APT 仍对实际下载的签名元数据做独立验证。
 
 ### 3.4 Pi 观测内存的条件准入（#815）
 
