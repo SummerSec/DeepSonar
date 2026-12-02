@@ -421,3 +421,51 @@ test("#1321 润色不清票、实质修订重置、并发修订保护、全局�
     setSharedAssetBlobStoreForTests(null);
   }
 });
+
+test("#1321 旧记录没有可核实评价时间时不计入下架票", {
+  skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
+}, async () => {
+  process.env.AGENT_MODE = "fake";
+  installMemoryBlobStore();
+  try {
+    await withKnowledgeDatabase(async (raw) => {
+      const db = raw as unknown as KnowledgeDb;
+      const seed = await seedKnowledgeJob(db);
+      const author = { projectId: seed.projectId, id: "op-legacy", name: "operator" };
+      const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "a".repeat(64) });
+      const created = await createHumanKnowledgeItem(db, author, {
+        kind: "memory", logical_key: "retire-legacy-time", title: "旧记录缺评价时间", keywords: ["ops"],
+        content: "旧脚本 B 的排障步骤",
+      });
+      const [v1] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${created.version_ref}`;
+      const v1Hash = String(v1!.content_sha256);
+
+      // 4 个独立根任务先各提交一条带理由的 retire 负评（写入口会自动补 recorded_at）。
+      for (let i = 0; i < 4; i += 1) {
+        const job = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+        await submitMemoryFeedback(knowledgeApp, job, seed.projectId, seed.canvasId, created.item_ref, 1, v1Hash, {
+          outcome: "failure", next_action: "retire", reason: `旧记录 ${i} 判为无用`,
+        });
+      }
+      const [beforeStrip] = await db`SELECT status FROM project_knowledge_items WHERE id=${created.item_ref}`;
+      assert.equal(beforeStrip!.status, "active", "4 票未达阈值");
+
+      // 模拟历史行：把这 4 条的 recorded_at 去掉（只读投影无法核实评价时间）。
+      await db`UPDATE project_knowledge_usages
+        SET feedback_json = feedback_json - 'recorded_at'
+        WHERE project_id=${seed.projectId} AND version_id=${created.version_ref} AND feedback_json IS NOT NULL`;
+
+      // 第 5 个独立根任务再提交一条：旧实现会拿阅读时间把前 4 条一起补票凑到 5 而立即下架；
+      // 新实现只认有可核实时间的票，因此仍是 1 票，条目保持 active。
+      const fifth = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+      await submitMemoryFeedback(knowledgeApp, fifth, seed.projectId, seed.canvasId, created.item_ref, 1, v1Hash, {
+        outcome: "failure", next_action: "retire", reason: "第 5 个根任务实测无用",
+      });
+      const [afterFifth] = await db`SELECT status, retired_reason FROM project_knowledge_items WHERE id=${created.item_ref}`;
+      assert.equal(afterFifth!.status, "active", "无可核实评价时间的旧记录不得补票触发下架");
+      assert.equal(afterFifth!.retired_reason, null);
+    });
+  } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
+});
