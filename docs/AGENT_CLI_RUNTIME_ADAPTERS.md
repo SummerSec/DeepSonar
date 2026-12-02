@@ -129,7 +129,10 @@ failures; the existing successful intentional-close rule is unchanged.
 `executeReal` may settle the original Hub/done bundle exactly once only when
 its done was already accepted and the final structured error is the exact
 Gateway `COMPLETION_ALREADY_ACCEPTED` refusal or either registered gate message
-(with the supported Pi error/HTTP status prefix). Stderr, arbitrary diagnostics,
+(with the supported Pi framing, the DSH `DSH turn ended: error: ` framing, or the
+`409: ` prefix). The DSH framing is recognised **only** for structured-terminal
+provenance; the process-exit path below deliberately does not accept it
+(case-insensitively), so a host-side exit wrapping a DSH refusal stays a failure. Stderr, arbitrary diagnostics,
 missing provenance, semantic errors and cancellation/timeout/lease/unknown-effect
 failures cannot activate this override. Original receipt, permission, lifecycle
 and ingestion gates remain authoritative; this does not retry a process or

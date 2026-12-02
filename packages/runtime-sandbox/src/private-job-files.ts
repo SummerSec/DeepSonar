@@ -292,6 +292,39 @@ async function runPrivateFileProtocol(
   }
 }
 
+// #1394：刚创建的沙箱里 execd 可能还没开始监听，此时 create 会以「没有 exit 帧」失败，
+// 被归因成 transport_unreachable 并直接报废任务。这里先做只读探活（执行 `true`，
+// 不写任何文件），在同一个 15s 预算内退避重试，等宿主真正可用再写凭据。
+const READY_PROBE_BACKOFF_MS = [50, 100, 200, 400, 800, 1600, 3200] as const;
+
+export async function waitForSandboxReady(
+  host: RuntimeHost,
+  deadlineMs: number = privateFilesDeadlineMs(),
+): Promise<number> {
+  // 旧夹具只实现 runAsync，没有 run：保持兼容，不做探活。
+  if (typeof host.run !== "function") return 0;
+  const startedAt = Date.now();
+  let attempts = 0;
+  for (const waitMs of READY_PROBE_BACKOFF_MS) {
+    if (attempts > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+    attempts += 1;
+    try {
+      await host.run("true");
+      return attempts;
+    } catch (error) {
+      // 预算内不做结论：只有整个预算耗尽才算「宿主一直不可用」。
+      if (Date.now() - startedAt >= deadlineMs) {
+        throw privateFilesRejected("transport_unreachable", "create", {
+          timeout_ms: deadlineMs,
+          count: attempts,
+        });
+      }
+      if (error instanceof Error && error.message.includes("PRIVATE_JOB_FILES_REJECTED")) throw error;
+    }
+  }
+  throw privateFilesRejected("transport_unreachable", "create", { timeout_ms: deadlineMs, count: attempts });
+}
+
 export async function materializePrivateJobFiles(host: RuntimeHost, files: Record<string, string>): Promise<PrivateJobFiles> {
   const names = Object.keys(files);
   if (!names.length || names.some(name => !PRIVATE_FILE_NAMES.has(name))) {
@@ -300,6 +333,9 @@ export async function materializePrivateJobFiles(host: RuntimeHost, files: Recor
   }
   const identity = randomUUID();
   const directory = `/workspace/.deepsonar-credentials-${identity}`;
+  // #1394：先等宿主真正可用（只读探活，不写文件），再写凭据；探活失败属预算内不可用，
+  // 与「写入结果未知」不同，不涉及重复写入。
+  await waitForSandboxReady(host);
   // #1394：缺 exit 帧只证明没收到结束通知，不能证明宿主未执行/未落盘；
   // create 在成功回执前已写凭据，因此不在未知写入结果后自动重试，只保留脱敏归因。
   await runPrivateFileProtocol(host, "create", identity, files);
