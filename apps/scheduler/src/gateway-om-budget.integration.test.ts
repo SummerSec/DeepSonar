@@ -6,7 +6,18 @@ import test from "node:test";
 import postgres from "postgres";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { anthropicUsageShapeCases } from "./gateway-usage-shape-fixture.js";
+import { privateJobFixture } from "./private-job.fixture.js";
+import type { AddressInfo } from "node:net";
 
+const streamDouble = `
+export function createAssistantMessageEventStream() {
+  const queue=[]; let ended=false,wake;
+  return { push(v){queue.push(v);wake?.();},end(){ended=true;wake?.();},
+    async *[Symbol.asyncIterator](){while(!ended||queue.length){
+      if(queue.length)yield queue.shift();else await new Promise(r=>{wake=r;});}} };
+}
+export function streamSimple(){throw new Error('controlled SDK delegate required');}
+`;
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
 test("OM Gateway enforces frozen workload quotas and durable attribution over offline HTTP", { skip: !databaseUrl, timeout: 120_000 }, async (t) => {
@@ -1590,32 +1601,63 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
     backgroundRelease = undefined;
   }
 
-  // #1260：能看见「超过 15 秒」不等于超时已修好。这条用真实 HTTP（非 app.inject）
-  // 并发压额度咨询：每个请求带客户端同款的 15s 期限，必须全部在期限内拿到额度结果。
-  await t.test("#1260 多任务并发走真实 HTTP，客户端 15s 期限前必须拿到额度结果", { timeout: 60_000 }, async () => {
-    await app.listen({ port: 0, host: "127.0.0.1" });
+  // #1260 最后一条证据：**实际 Pi 额度查询代码**经真实 HTTP 并发，8 个带 400KB 快照的 Job
+  // 都必须在客户端 15s 期限前拿到额度结果。普通 fetch 只能证明网关回得快，不覆盖客户端代码路径。
+  await t.test("#1260 真实 Pi 额度代码经真实 HTTP 并发 8 路（400KB 快照）15s 内取到结果", { timeout: 120_000 }, async () => {
+    const padding = incompressiblePadding(400_000, 0x9e3779b9);
+    const jobs = [];
+    for (let index = 0; index < 8; index += 1) {
+      const job = await createJob("running");
+      await sql`UPDATE jobs SET agent_snapshot_json = agent_snapshot_json || ${sql.json({ synthetic_padding: padding })}
+        WHERE id = ${job.jobId}`;
+      jobs.push(job);
+    }
+    const issued = await Promise.all(jobs.map((job) => mintJobToken({
+      jobId: job.jobId, projectId, credentialId, workload: "main", ttlSec: 3600,
+    })));
+    await app.listen({ host: "127.0.0.1", port: 0 });
     try {
-      const address = app.server.address();
-      assert.ok(address && typeof address === "object", "必须拿到监听端口");
-      const base = `http://127.0.0.1:${address.port}`;
-      const jobs = await Promise.all(Array.from({ length: 8 }, () => createJob("running")));
-      const tokens = await Promise.all(jobs.map((job) => issue(job.jobId, "main")));
+      const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}/gateway`;
+      const sourceModule = await import(
+        new URL("../../../packages/runtime-sandbox/src/pi-main-request-budget.ts", import.meta.url).href
+      ) as { PI_MAIN_REQUEST_BUDGET_SOURCE: string };
+      const sdk = `data:text/javascript;base64,${Buffer.from(streamDouble).toString("base64")}`;
+      const source = sourceModule.PI_MAIN_REQUEST_BUDGET_SOURCE
+        .replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdk));
+      const extension = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`) as {
+        createPiMainRequestBudgetExtension: (env: Record<string, string>, delegate: unknown) => (pi: unknown) => void;
+      };
       const startedAt = Date.now();
-      const responses = await Promise.all(tokens.map(async (issued) => {
-        const response = await fetch(`${base}/gateway/_allowance`, {
-          headers: { authorization: `Bearer ${issued.plaintext}` },
-          signal: AbortSignal.timeout(15_000),
+      const outcomes = await Promise.all(issued.map(async (token) => {
+        const privateAuth = privateJobFixture({ gateway: token.plaintext });
+        const hooks = new Map<string, (...args: never[]) => unknown>();
+        let streamSimple: ((model: unknown, context: unknown, options: unknown) => AsyncIterable<unknown>) | undefined;
+        let delegated = false;
+        extension.createPiMainRequestBudgetExtension(
+          { DEEPSONAR_REQUEST_POLICY_UPSTREAM: base, ...privateAuth.environment },
+          async function* () { delegated = true; yield { type: "start", partial: { content: [] } }; },
+        )({
+          on: (event: string, callback: (...args: never[]) => unknown) => hooks.set(event, callback),
+          registerProvider: (_name: string, config: { streamSimple: typeof streamSimple }) => { streamSimple = config.streamSimple; },
         });
-        const body = await response.json() as Record<string, unknown>;
-        return { status: response.status, body };
+        const model = { api: "openai-completions", provider: "openai", id: "main-model", baseUrl: base, maxTokens: 16, compat: {} };
+        hooks.get("session_start")!({} as never, { model, modelRegistry: { getAll: () => [] } } as never);
+        assert.ok(streamSimple, "扩展必须注册额度包装后的 streamSimple");
+        const events: Array<{ type?: string; error?: { errorMessage?: string } }> = [];
+        for await (const event of streamSimple!(model, { messages: [] }, { maxRetries: 0 })) {
+          events.push(event as never);
+        }
+        return { delegated, events };
       }));
       const elapsed = Date.now() - startedAt;
-      for (const response of responses) {
-        assert.equal(response.status, 200, "并发额度咨询必须成功：客户端不得在拿到额度结果前超时");
-        assert.ok("remaining_tokens" in response.body, "必须真的拿到额度结果，而不是空响应");
+      for (const outcome of outcomes) {
+        const failure = outcome.events.find((event) => event.type === "error");
+        assert.equal(failure, undefined,
+          `真实额度代码不得在拿到结果前失败：${failure?.error?.errorMessage ?? ""}`);
+        assert.equal(outcome.delegated, true, "额度查询成功后必须真的进入模型请求（delegate 被调用）");
       }
       assert.ok(elapsed < 15_000,
-        `并发额度咨询总耗时 ${elapsed}ms 必须小于客户端 15s 期限（本用例不代替生产 P95）`);
+        `8 路真实 Pi 额度并发总耗时 ${elapsed}ms 必须小于客户端 15s 期限（不代替生产 P95）`);
     } finally {
       await app.close();
     }
