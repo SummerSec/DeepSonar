@@ -9,7 +9,6 @@ import {
 } from "@deepsonar/runtime-sandbox";
 import { createNeedsLocalWorker, createWorkerPlaneOpenSandboxClient } from "./multiplex-client.js";
 import type { DispatchableWorker } from "./model.js";
-import { resetWorkerPtyCircuitForTests, workerPtyCircuit } from "./pty-circuit.js";
 
 function worker(id: string, extra: Partial<DispatchableWorker> = {}): DispatchableWorker {
   return {
