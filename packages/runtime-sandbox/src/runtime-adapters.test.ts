@@ -481,6 +481,35 @@ test("Pi RPC 固定启动参数、状态查询和精确 sessionFile 恢复", asy
   assert.equal(adapter.encodeFollowUp?.("后续消息"), '{"type":"follow_up","message":"后续消息"}\n');
 });
 
+test("只读会话新建和续接均关闭工具，拒绝 Pi 扩展和不支持的 CLI", async () => {
+  const sessionId = "0f1f605e-47ce-42ae-ab92-389d42c36569";
+  const sessionFile = `/workspace/.deepsonar-home/.pi/agent/sessions/--workspace--/${sessionId}.jsonl`;
+  const fake = fakeSandbox();
+  const context = { host: fake.host, env: {}, cwd: "/workspace", input: "生成只读状态摘要",
+    readOnlyConversation: true, mcpConfigPath: "/workspace/other-mcp.json" } as const;
+  const pi = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  await pi.start(context);
+  await pi.resume({ ...context, sessionId, sessionFile });
+  for (const command of fake.commands) {
+    assert.match(command, /--no-extensions --no-tools --no-skills --no-context-files --no-prompt-templates/u);
+  }
+  assert.ok(fake.commands[1]?.includes(`--session '${sessionFile}'`));
+  await assert.rejects(pi.start({ ...context, piExtensions: ["/workspace/.deepsonar-home/.pi/agent/extensions/user.js"] }),
+    /PI_READ_ONLY_EXTENSIONS_DENIED/u);
+
+  const claude = AGENT_CLI_RUNTIME_ADAPTERS["claude-code"];
+  await claude.start(context);
+  await claude.resume({ ...context, sessionId });
+  for (const command of fake.commands.slice(2)) {
+    assert.match(command, /--tools '' --strict-mcp-config --mcp-config '\{"mcpServers":\{\}\}'/u);
+    assert.match(command, /--setting-sources '' --disable-slash-commands/u);
+    assert.doesNotMatch(command, /other-mcp|bypassPermissions/u);
+  }
+  assert.ok(fake.commands[3]?.includes(`--resume '${sessionId}'`));
+  await assert.rejects(AGENT_CLI_RUNTIME_ADAPTERS.dsh.start(context), /DSH_READ_ONLY_CONVERSATION_UNSUPPORTED/u);
+  assert.equal(fake.commands.length, 4);
+});
+
 test("Pi 默认关闭扩展，受治理扩展才通过显式路径加载", async () => {
   const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
   const fake = fakeSandbox();

@@ -7,7 +7,7 @@ import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-war
 import { PiRpcDriver } from "./pi-rpc-driver.js";
 import type { RuntimeHost, RuntimeProcess, RuntimeProcessChunk } from "./runtime-host.js";
 import { createContextState, contextIdentity, contextTextDigest } from "./context-contract.js";
-import { nativeHumanSessionPath, type NativeHumanSession } from "./human-session-import.js";
+import { nativeHumanSessionPath, projectNativeHumanSession, type NativeHumanSession } from "./human-session-import.js";
 
 test("human native import uses the normal runner resume path with fresh execution inputs",async()=>{
   const id="75e625d4-ed23-46b3-a4ca-a82bdb1d6022";
@@ -117,6 +117,55 @@ function host(factory: (index: number) => PiProcess, nonempty = true) {
   };
   return { runtime, processes };
 }
+
+test("只读原生断点必须先校验，模型瞬时失败不得再次启动后继", async () => {
+  const id = "1a971a18-b36f-4ce3-817d-91df1621f2ee";
+  const source = [
+    { type: "session", version: 3, id, cwd: "/workspace" },
+    { type: "message", id: "user", parentId: null, message: { role: "user", content: "待处理 17，运行中 3。" } },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n";
+  const projection = projectNativeHumanSession("pi", "1.6.0", id, source);
+  assert.ok(projection.content);
+  const nativeCheckpointSession = { cli: "pi", version: "1.6.0", sessionId: id, content: projection.content } as const;
+  const file = nativeHumanSessionPath(nativeCheckpointSession);
+  const fixture = host(() => new PiProcess((command, process) => {
+    if (command.type === "get_state") process.emit({ type: "response", id: command.id, command: "get_state",
+      success: true, data: { sessionId: id, sessionFile: file, isStreaming: false, isCompacting: false,
+        pendingMessageCount: 0, messageCount: 1, autoCompactionEnabled: true } });
+    if (command.type === "prompt") turn(process, command, "HTTP 503 Service Unavailable");
+  }));
+  const spec = { provider: "pi" as const, env: {}, input: "读回原摘要", nativeCheckpointSession,
+    contextIdentity: contextIdentity(createContextState({ attempt_id: "summary-successor", adapter_id: "pi",
+      adapter_version: "1.6.0", runtime_identity: "sha256:" + "a".repeat(64), policy: "automatic",
+      input_digest: contextTextDigest("读回原摘要") })), onSessionIdentity() {} };
+  await assert.rejects(runRealAgent(fixture.runtime, spec), /READ_ONLY_CHECKPOINT_REQUIRED/u);
+  const readOnly = { ...spec, readOnlyConversation: true as const };
+  await assert.rejects(runRealAgent(fixture.runtime, { ...readOnly, privateCredentials: { controlToken: "fixture" } }),
+    /READ_ONLY_CONVERSATION_CONFIGURATION_DENIED/u);
+  await assert.rejects(runRealAgent(fixture.runtime, { ...readOnly,
+    nativeCheckpointSession: { ...nativeCheckpointSession, content: source } }), /PTY_CHECKPOINT_SESSION_CHANGED/u);
+  await assert.rejects(runRealAgent(fixture.runtime, { ...readOnly, secretValues: ["待处理 17"] }), /PTY_CHECKPOINT_SESSION_CHANGED/u);
+  assert.equal(fixture.processes.length, 0);
+  const result = await runRealAgent(fixture.runtime, readOnly);
+  assert.match(result.error ?? "", /HTTP 503/u);
+  assert.equal(fixture.processes.length, 1);
+  assert.equal(fixture.processes[0]?.commands.filter(command => command.type === "prompt").length, 1);
+});
+
+test("只读会话拒绝部分工具输出，不发布完成结果", async () => {
+  const fixture = host(() => new PiProcess((command, process) => {
+    if (command.type === "get_state") state(process, command);
+    if (command.type === "prompt") {
+      process.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+      process.emit({ type: "message_update", assistantMessageEvent: { type: "toolcall_start" } });
+      turn(process, command);
+    }
+  }));
+  const result = await runRealAgent(fixture.runtime, { provider: "pi", env: {}, input: "只读摘要", readOnlyConversation: true });
+  assert.match(result.error ?? "", /READ_ONLY_CONVERSATION_TOOL_OUTPUT/u);
+  assert.notEqual(result.terminalOutcome, "success");
+  assert.equal(fixture.processes.length, 1);
+});
 
 for (const outcome of ["success", "failure", "startup"] as const) {
   test(`#1032 credential cleanup failure preserves the original ${outcome} outcome`, async () => {

@@ -189,11 +189,8 @@ export function observeRuntimeProcesses(
   };
 }
 
-// First checkpoint cohort is text-only. An archive is not a substitute for
-// positive tool/terminal observations in the live host stream. Inspect before
-// normalization (which may drop partial tool frames or compact large records).
-// Absence of such observations is NOT a proof of effect idempotence.
-export function ptyCheckpointOutputBlocksCapture(record: Record<string, unknown>): boolean {
+/** 在运行时归一化之前识别部分工具帧。仅凭观察缺失不能证明效果幂等。 */
+export function runtimeOutputShowsToolActivity(record: Record<string, unknown>): boolean {
   const obj = (v: unknown): Record<string, unknown> =>
     v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
   const tool = (v: unknown) => /tool|function_call/i.test(String(v ?? ""));
@@ -203,8 +200,8 @@ export function ptyCheckpointOutputBlocksCapture(record: Record<string, unknown>
       (Array.isArray(m.content) && m.content.some(block => tool(obj(block).type)));
   };
   const type = String(record.type ?? "");
-  if (tool(type) || ["result", "agent_end", "agent_settled", "turn_end"].includes(type)) return true;
-  if (messageBlocks(record.message) || messageBlocks(record)) return true;
+  if (tool(type) || messageBlocks(record.message) || messageBlocks(record)
+    || (Array.isArray(record.messages) && record.messages.some(messageBlocks))) return true;
   const event = obj(record.event);
   const delta = obj(event.delta);
   const assistantEvent = obj(record.assistantMessageEvent);
@@ -212,4 +209,10 @@ export function ptyCheckpointOutputBlocksCapture(record: Record<string, unknown>
     tool(delta.stop_reason) || messageBlocks(event.message) ||
     tool(assistantEvent.type) || assistantEvent.toolCall != null ||
     messageBlocks(assistantEvent.message);
+}
+
+/** 原执行的完成帧或工具帧都会阻止继续采集断点。 */
+export function ptyCheckpointOutputBlocksCapture(record: Record<string, unknown>): boolean {
+  return ["result", "agent_end", "agent_settled", "turn_end"].includes(String(record.type ?? ""))
+    || runtimeOutputShowsToolActivity(record);
 }
