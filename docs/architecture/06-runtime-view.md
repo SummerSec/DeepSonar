@@ -388,6 +388,12 @@ PTY 断点封存的[采集时限](../../apps/scheduler/src/domains/job-lifecycle
 
 `job.recovery_resumed` 标识特定原 Attempt 的后继尝试。当前 Dispatcher 识别到该审计时，在分配执行凭据前及持有 provision 归属锁时以 `PTY_RECOVERY_EXECUTION_UNAUTHORIZED` 拒绝启动。启动对账将已领取但尚未产生效果的此类后继归入 `orphan`，保留审计绑定的 Attempt 编号。两条路径都保留原截止时间，并停止此次拒绝可能触发的 Plan 或 Hub 派生执行。真实 Dispatcher 与隔离 PostgreSQL 回归覆盖直接领取和调度器重启。正式续做消费协议仍待交付。[验证入口](../../apps/scheduler/src/job-rerun.integration.test.ts)
 
+### 内部平台状态摘要的断点续做（#1181）
+
+`platform_status_summary` 由 Scheduler 以项目 ID 注册。它只读取本项目的待处理和运行中 Job 数量。完成第一阶段时，计数和已用时间写入当前 Attempt 的系统审计。启动对账核验自己的注册、断点、原截止时间和累计预算，在同一事务内关闭旧 Attempt 并登记一次性后继。后继使用已封存的计数，同事务提交结果、累计时间和终态。已经领取的后继再次中断时进入 `orphan`。
+
+摘要入口不接收命令、目标或自由文本，执行 SQL 读取与本 Job 的状态和审计写入。隔离回归在第一个进程封存后退出，再由独立进程使用同一 PostgreSQL 运行启动对账和 Dispatcher。启动时最多检查 32 个候选，超过 5 秒不再启动新候选事务；候选查询及单条事务 SQL 设置语句时限，单条事务另设置锁等待时限。格式错误、重复断点、事务失败或未处理候选均交由既有启动对账保守进入 `orphan`，不会发布或重新入队。单条事务回滚不阻塞其余候选及常规启动对账；真实 PostgreSQL 触发器故障回归覆盖此边界。原生 PTY 会话恢复仍需独立验收。见[回归入口](../../apps/scheduler/src/job-rerun.integration.test.ts)。
+
 ## 普通文本凭据出口（#1032）
 
 DSH 的注册后 SDK 出口在认证身份核对后投影 context，再调用原 SDK，主调用和直接服务共用此入口。Claude 的 start/resume settings 注入 image-owned PostToolUse helper，沿原内容 hash 准入。成功工具的 tool_response 按原结构和类型递归精确替换 main、Control、OM 值，保留工具 ID 与认证并继续。失败工具、钩子失败和其他漏网值仍由现有本地请求准入在任何上游 I/O 前拒绝，不改已形成请求。投影不证明 telemetry 或原始本地历史已清除；成功续轮与拒绝反例须由固定 CLI 回归证明。具体源码、A1 验收映射与 Actions 接线集中在[Gateway 专题](../MODEL_GATEWAY_TRANSPARENCY.md#普通文本凭据出口1032)，最终 SHA 尚待验收。

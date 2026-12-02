@@ -1,7 +1,10 @@
 import type { MigrationConnection } from "./migration-runner.js";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import postgres from "postgres";
 import { z } from "zod";
 
@@ -348,6 +351,152 @@ if (!testDatabaseUrl) {
         assert.equal((await sql`SELECT id FROM job_tokens WHERE job_id=${jobId}`).length, 0);
         assert.equal((await sql`SELECT id FROM job_capability_tokens WHERE job_id=${jobId}`).length, 0);
         assert.equal(await dispatcherModule.dispatchOnce(), 0, "拒绝后不得重排或触发后继 Job");
+      });
+
+      await t.test("#1181 平台状态摘要在调度器重启后从已封存结果续做一次", async () => {
+        const { enqueuePlatformStatusSummary, capturePlatformStatusSummary } = await import("./domains/job-lifecycle/platform-status-summary.js");
+        const { reconcileOnBoot } = await import("./reconcile.js");
+        const summaryProject = randomUUID();
+        await sql`INSERT INTO projects(id,name) VALUES (${summaryProject},'只读摘要验收')`;
+        const jobId = await enqueuePlatformStatusSummary(summaryProject);
+        const [counter] = await sql`INSERT INTO jobs(project_id,type,status,agent_snapshot_json)
+          VALUES (${summaryProject},'fixture','cancelled','{}') RETURNING id`;
+        const child = (source: string) => promisify(execFile)(process.execPath,
+          ["--import", "tsx", "--input-type=module", "--eval", source], {
+            cwd: fileURLToPath(new URL("../", import.meta.url)), timeout: 30_000,
+            env: { ...process.env, DATABASE_URL: targetUrl.toString(), SUMMARY_JOB_ID: jobId, SUMMARY_COUNTER_ID: String(counter.id) },
+          });
+        await child(`
+          import assert from 'node:assert/strict';
+          import { sql } from './src/db.ts';
+          import { claimPendingJobs } from './src/dispatcher.ts';
+          import { getActiveAttempt } from './src/domains/job-attempt/index.ts';
+          import { capturePlatformStatusSummary } from './src/domains/job-lifecycle/platform-status-summary.ts';
+          const jobId = process.env.SUMMARY_JOB_ID;
+          assert.deepEqual((await claimPendingJobs()).map(job => job.id), [jobId]);
+          const attempt = await getActiveAttempt(sql, jobId);
+          assert.ok(attempt);
+          await sql\`UPDATE jobs SET status='pending' WHERE id=\${process.env.SUMMARY_COUNTER_ID}\`;
+          await capturePlatformStatusSummary(jobId, attempt.id);
+          process.exit(0);
+        `);
+        const [before] = await sql`SELECT j.status,j.execution_deadline_at,c.budget_ms,c.used_ms
+          FROM jobs j JOIN job_execution_clocks c ON c.job_id=j.id WHERE j.id=${jobId}`;
+        assert.equal(before.status,"running");
+        assert.ok(Number(before.used_ms)>0);
+        await sql`UPDATE jobs SET status='cancelled' WHERE id=${String(counter.id)}`;
+        await child(`
+          import assert from 'node:assert/strict';
+          import { sql } from './src/db.ts';
+          import { dispatchOnce, drainInFlight } from './src/dispatcher.ts';
+          import { reconcileOnBoot } from './src/reconcile.ts';
+          await Promise.all([reconcileOnBoot(), reconcileOnBoot()]);
+          const [pending] = await sql\`SELECT status FROM jobs WHERE id=\${process.env.SUMMARY_JOB_ID}\`;
+          assert.equal(pending.status, 'pending');
+          const received = await Promise.all([dispatchOnce(), dispatchOnce()]);
+          await drainInFlight();
+          assert.equal(received.reduce((total, count) => total + count, 0), 1);
+          await reconcileOnBoot();
+          assert.equal(await dispatchOnce(), 0);
+          process.exit(0);
+        `);
+        const [after] = await sql`SELECT j.status,j.execution_deadline_at,c.budget_ms,c.used_ms,c.attempt_id
+          FROM jobs j JOIN job_execution_clocks c ON c.job_id=j.id WHERE j.id=${jobId}`;
+        assert.equal(after.status,"succeeded");
+        assert.equal(String(after.execution_deadline_at),String(before.execution_deadline_at));
+        assert.equal(after.budget_ms,before.budget_ms);
+        assert.ok(Number(after.used_ms)>Number(before.used_ms));
+        const attempts = await sql`SELECT id,attempt_no,status,outcome_json FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no`;
+        assert.deepEqual(attempts.map(attempt => [attempt.attempt_no,attempt.status]),[[1,"interrupted"],[2,"succeeded"]]);
+        assert.equal(String(after.attempt_id),String(attempts[1]!.id));
+        const published = await sql`SELECT after_json FROM audit_logs WHERE resource_id=${jobId} AND action='job.platform_status_completed'`;
+        assert.equal(published.length,1);
+        assert.deepEqual(published[0]!.after_json, { attempt_id: attempts[1]!.id,
+          checkpoint_audit_id: attempts[1]!.outcome_json.checkpoint_audit_id,pending:1,running:0 });
+        assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${jobId} AND action='job.platform_status_resume'`).length,1);
+        assert.equal((await sql`SELECT id FROM job_attempt_effects WHERE job_id=${jobId}`).length,0);
+
+        const unregistered = randomUUID();
+        await sql`INSERT INTO jobs(id,project_id,type,agent_snapshot_json)
+          VALUES (${unregistered},${summaryProject},'platform_status_summary','{}')`;
+        assert.equal(await dispatcherModule.dispatchOnce(),1);
+        await dispatcherModule.drainInFlight();
+        const [rejected] = await sql`SELECT status,error FROM jobs WHERE id=${unregistered}`;
+        assert.equal(rejected.status,"failed");
+        assert.match(String(rejected.error),/PLATFORM_STATUS_SUMMARY_UNAUTHORIZED/u);
+        assert.equal((await sql`SELECT id FROM job_attempt_effects WHERE job_id=${unregistered}`).length,0);
+
+        const interrupted = await enqueuePlatformStatusSummary(summaryProject);
+        assert.deepEqual((await dispatcherModule.claimPendingJobs()).map(job => job.id), [interrupted]);
+        const original = await attemptModule.getActiveAttempt(sql, interrupted);
+        assert.ok(original);
+        await capturePlatformStatusSummary(interrupted, String(original.id));
+        await reconcileOnBoot();
+        assert.deepEqual((await dispatcherModule.claimPendingJobs()).map(job => job.id), [interrupted]);
+        await reconcileOnBoot();
+        assert.equal(await dispatcherModule.dispatchOnce(),0);
+        const [stopped] = await sql`SELECT status,error FROM jobs WHERE id=${interrupted}`;
+        assert.equal(stopped.status,"orphan");
+        assert.equal(stopped.error,"PLATFORM_STATUS_SUMMARY_INTERRUPTED_AFTER_CLAIM");
+        assert.equal((await sql`SELECT id FROM job_attempts WHERE job_id=${interrupted}`).length,2);
+        assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${interrupted} AND action='job.platform_status_completed'`).length,0);
+      });
+
+      await t.test("#1181 损坏摘要及真实事务回滚不阻塞其他任务或常规启动对账", async () => {
+        const { enqueuePlatformStatusSummary, capturePlatformStatusSummary } = await import("./domains/job-lifecycle/platform-status-summary.js");
+        const { reconcileOnBoot } = await import("./reconcile.js");
+        const summaryProject = randomUUID();
+        await sql`INSERT INTO projects(id,name) VALUES (${summaryProject},'摘要审计隔离验收')`;
+        const checkpointJob = async () => {
+          const id = await enqueuePlatformStatusSummary(summaryProject);
+          assert.deepEqual((await dispatcherModule.claimPendingJobs()).map(job => job.id), [id]);
+          const attempt = await attemptModule.getActiveAttempt(sql, id);
+          assert.ok(attempt);
+          await capturePlatformStatusSummary(id, String(attempt.id));
+          return id;
+        };
+        const damaged = await checkpointJob();
+        // 在隔离库追加损坏记录，保留原审计的只追加约束。
+        await sql`INSERT INTO audit_logs(actor_type,actor_id,action,project_id,resource_type,resource_id,result,after_json)
+          SELECT actor_type,actor_id,action,project_id,resource_type,resource_id,result,
+            after_json || '{"pending":"invalid"}'::jsonb
+          FROM audit_logs WHERE resource_id=${damaged} AND action='job.platform_status_checkpoint'`;
+        // The first valid candidate fails inside the resume transaction, after
+        // owner/state changes but before the durable receipt commits.
+        const [failed, intact] = [await checkpointJob(), await checkpointJob()].sort() as [string, string];
+        const [ordinary] = await sql`INSERT INTO jobs(project_id,type,status,agent_snapshot_json)
+          VALUES (${summaryProject},'fixture','running','{}') RETURNING id`;
+        await sql`CREATE SEQUENCE summary_resume_fault_seen`;
+        await sql`CREATE FUNCTION reject_summary_resume_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            PERFORM nextval('summary_resume_fault_seen');
+            RAISE EXCEPTION 'summary resume fixture failure';
+          END; $$`;
+        assert.match(failed,/^[0-9a-f-]{36}$/u);
+        await sql.unsafe(`CREATE TRIGGER reject_summary_resume_fixture BEFORE INSERT ON audit_logs
+          FOR EACH ROW WHEN (NEW.action='job.platform_status_resume' AND NEW.resource_id='${failed}')
+          EXECUTE FUNCTION reject_summary_resume_fixture()`);
+        try {
+          await reconcileOnBoot();
+        } finally {
+          await sql`DROP TRIGGER reject_summary_resume_fixture ON audit_logs`;
+          await sql`DROP FUNCTION reject_summary_resume_fixture()`;
+        }
+        const [seen] = await sql`SELECT is_called FROM summary_resume_fault_seen`;
+        assert.equal(seen.is_called,true, "must exercise a real PostgreSQL transaction failure");
+        await sql`DROP SEQUENCE summary_resume_fault_seen`;
+        assert.equal(await dispatcherModule.dispatchOnce(),1);
+        await dispatcherModule.drainInFlight();
+        const [good] = await sql`SELECT status FROM jobs WHERE id=${intact}`;
+        assert.equal(good.status,"succeeded");
+        for (const id of [damaged, failed, String(ordinary.id)]) {
+          const [bad] = await sql`SELECT status FROM jobs WHERE id=${id}`;
+          assert.equal(bad.status,"orphan");
+          assert.equal((await sql`SELECT id FROM audit_logs WHERE resource_id=${id}
+            AND action IN ('job.platform_status_resume','job.platform_status_completed')`).length,0);
+        }
+        const attempts = await sql`SELECT attempt_no,status FROM job_attempts WHERE job_id=${failed}`;
+        assert.deepEqual(attempts.map(a => [a.attempt_no,a.status]),[[1,"orphan"]]);
       });
 
       // Verify has a separate terminal recovery transaction. It must close its

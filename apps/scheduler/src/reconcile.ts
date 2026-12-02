@@ -17,6 +17,7 @@ import { config } from "./config.js";
 import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
 import { cleanupSharedAssetsForJob, cleanupScannedSharedAssetsForJob, cleanupSandboxResourceForJob } from "./shared-asset-lifecycle.js";
 import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
+import { recoverPlatformStatusSummaries } from "./domains/job-lifecycle/platform-status-summary.js";
 
 /**
  * 重启 reconcile（JOB-04）：进程重启后内存沙箱注册表清空，DB 与 docker 引擎可能不一致：
@@ -28,6 +29,7 @@ import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
  * 必须在 dispatcher/reaper 启动前执行完，避免新调度与旧残留交错。
  */
 export async function reconcileOnBoot(): Promise<void> {
+  await recoverPlatformStatusSummaries();
   const lifecycle = createSqlJobLifecycleApplication();
   const managesReal = config.runtime.agentMode === "real";
   const containers = managesReal
@@ -197,7 +199,7 @@ async function closeOrphanJob(
   options: { deferCanvasAdvance: boolean },
 ): Promise<void> {
   const jobId = String(job.id);
-  const ptyRecoveryDenied = job.pty_recovery_denied === true;
+  const recoveryDenied = job.recovery_denied === true;
   // #945: Report admission is SQL-only; token/resource IO remains outside this retry.
   await withOperationConflictRetry("close_orphan_job", () => sql.begin(async (txRaw) => {
     // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
@@ -210,20 +212,20 @@ async function closeOrphanJob(
     await tx`
       UPDATE canvas_nodes SET status = 'failed', updated_at = now()
       WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})`;
-    if (!ptyRecoveryDenied) await advancePlanTaskAfterTerminalJob(tx, jobId);
+    if (!recoveryDenied) await advancePlanTaskAfterTerminalJob(tx, jobId);
     if (job.type === "report") {
       await finalizeReportJob(tx, jobId, {
         failed: true,
         error: (job.error as string) ?? "orphan_reconcile",
       });
-    } else if (!ptyRecoveryDenied && job.canvas_id && job.type !== "report" && (!options.deferCanvasAdvance || Boolean((job.agent_snapshot_json as Record<string, unknown> | undefined)?.knowledge_assignment))) {
+    } else if (!recoveryDenied && job.canvas_id && job.type !== "report" && (!options.deferCanvasAdvance || Boolean((job.agent_snapshot_json as Record<string, unknown> | undefined)?.knowledge_assignment))) {
       await advanceCanvasAfterTerminalJob(tx, job, "orphan");
     }
   })).catch((error) => console.error(`[reconcile] terminal canvas advance failed:`, error));
   await revokeJobTokens(jobId, "orphan_reconcile").catch(() => {});
   await revokeJobCapabilityTokens(jobId, "orphan_reconcile").catch(() => {});
   if (job.type === "verify_finding") {
-    await recoverVerifyJobTerminal(jobId, "orphan", (job.error as string) ?? null, { deferHub: ptyRecoveryDenied }).catch((error) =>
+    await recoverVerifyJobTerminal(jobId, "orphan", (job.error as string) ?? null, { deferHub: recoveryDenied }).catch((error) =>
       console.error(`[reconcile] verify recovery failed:`, error),
     );
   }

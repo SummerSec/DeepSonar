@@ -4,6 +4,7 @@ import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
 import { humanExecutionStartedAt } from "./domains/job-control/human-continuation-clock.js";
 import { preflightHumanContinuation, assertContinuationExecutionOwner, hasHumanOrRepairBoundary, lockCurrentProvisioningAttempt } from "./domains/job-control/human-continuation-dispatch.js";
 import { assertPtyRecoveryExecutionAuthorized, UnauthorizedPtyRecoveryError } from "./domains/job-lifecycle/auto-recovery.js";
+import { runPlatformStatusSummary } from "./domains/job-lifecycle/platform-status-summary.js";
 import { frozenGatewayRequestBudget, GatewayRequestBudgetError } from "./gateway-request-policy.js";
 import { recordGatewaySnapshotNoStart } from "./gateway-snapshot-no-start.js";
 import { frozenTaskContract, taskContractPreflight, TaskContractBlockedError } from "./task-contract-preflight.js";
@@ -1000,9 +1001,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     activeAttempt = attempt;
     attemptId = String(attempt.id);
     await assertPtyRecoveryExecutionAuthorized(sql, jobId, attemptId);
-
-    // provisioning：起沙箱（real 模式注入 agent 凭据 + 放行 LLM 端点出网）
-    // provision 纳入同一异常保护 + 独立超时（§8.3：provision 异常不得让 job 永久卡住）
+    if (await runPlatformStatusSummary(job, attempt)) return;
+    // 沙箱启动走同一异常保护和独立超时。
     const useReal = config.runtime.agentMode === "real" && (await isRealType(job.type as string));
     const snapshot = job.agent_snapshot_json as AgentRuntimeSnapshot | null;
     if (!snapshot) throw new Error(`job ${jobId} 缺少冻结的 Agent 运行快照`);
