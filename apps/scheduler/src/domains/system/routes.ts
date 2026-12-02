@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { renderMetrics } from "../../metrics.js";
+import { observeQuantileBucketSeconds, observeThresholdCounts } from "../../metrics.js";
 import { buildOpenApiDocument, buildSchemaSummary, loadApiMarkdown } from "../../openapi.js";
 import { resolveGitRevision, resolveProductVersion } from "../../product-version.js";
 import {
@@ -109,6 +110,22 @@ export function registerSystemRoutes(
       },
       dispatcher,
       concurrency_limits: concurrencyLimits,
+      // #1260：网关 /_allowance 咨询耗时的服务端视图。桶上界近似，不是精确 P95：
+      // 10–30 秒桶内所有样本都读成 30 秒，判断 15 秒界线要看 allowance_over_15s / allowance_samples。
+      // 样本是进程启动以来累计；与「客户端 15s 期限是否命中」不是同一件事。
+      gateway: (() => {
+        const name = "deepsonar_gateway_allowance_duration_seconds";
+        const quantile = observeQuantileBucketSeconds(name);
+        const counts = observeThresholdCounts(name, 15);
+        return {
+          allowance_p95_bucket_ms:
+            quantile === null || quantile.overflow ? null : Math.round(quantile.bucketSeconds * 1000),
+          // 目标分位落进 +Inf 桶：不用 300 秒冒充，改为显式溢出标记。
+          allowance_p95_overflow: quantile !== null && quantile.overflow,
+          allowance_samples: counts.total,
+          allowance_over_15s: counts.total === 0 ? null : counts.above,
+        };
+      })(),
       opensandbox: {
         level: openSandbox.level,
         domain: openSandbox.domain,

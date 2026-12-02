@@ -33,6 +33,17 @@ interface ObserveSample {
 const observes = new Map<string, { name: string; labels?: Record<string, string>; sample: ObserveSample }>();
 
 /**
+ * 需要「精确」判定的时间界线（秒）。桶上界表达不了这些界线
+ * （10–30 秒桶会把 11s 与 27s 混在一起），因此在 observe() 时单独累计。
+ */
+const OBSERVE_THRESHOLDS: Record<string, readonly number[]> = {
+  deepsonar_gateway_allowance_duration_seconds: [15],
+};
+
+/** key: `${name}|${threshold}`；值是严格大于该阈值的样本数。 */
+const overThreshold = new Map<string, number>();
+
+/**
  * 记录一次耗时观测（秒），Prometheus histogram 语义（#1136：列表 P50/P95）。
  * 只允许低基数标签；进程内累计，重启清零，和既有 counter 口径一致。
  */
@@ -48,6 +59,66 @@ export function observe(name: string, seconds: number, labels?: Record<string, s
   sample.sum += seconds;
   sample.count += 1;
   observes.set(k, entry);
+  for (const threshold of OBSERVE_THRESHOLDS[name] ?? []) {
+    if (seconds > threshold) {
+      const t = `${name}|${threshold}`;
+      overThreshold.set(t, (overThreshold.get(t) ?? 0) + 1);
+    }
+  }
+}
+
+/**
+ * 读回进程内直方图的**桶上界近似**分位（不是精确 P95）：
+ * 返回「首个累计数量达到 q×count 的桶上界」。桶边界较粗（…5、10、30、60…），
+ * 因此 11s 与 27s 的样本都会读成 30s 桶——需要判断具体阈值时请用
+ * `observeThresholdCounts` 取原始计数，不要把本值当成精确分位。
+ * 目标分位落进 +Inf 桶时返回 `overflow`，**不**用最大桶 300s 冒充（否则低报尾部）。
+ * 无样本返回 null；样本是进程启动以来累计，重启清零，与其它进程内指标同口径。
+ */
+export type QuantileBucket =
+  | { bucketSeconds: number; overflow: false }
+  | { bucketSeconds: null; overflow: true }
+  | null;
+
+export function observeQuantileBucketSeconds(name: string, quantile = 0.95): QuantileBucket {
+  const merged = OBSERVE_BUCKETS.map(() => 0);
+  let count = 0;
+  for (const entry of observes.values()) {
+    if (entry.name !== name) continue;
+    entry.sample.counts.forEach((value, index) => { merged[index] = (merged[index] ?? 0) + value; });
+    count += entry.sample.count;
+  }
+  if (count === 0) return null;
+  const target = Math.min(Math.max(quantile, 0), 1) * count;
+  for (const [index, bound] of OBSERVE_BUCKETS.entries()) {
+    if ((merged[index] ?? 0) >= target) return { bucketSeconds: bound, overflow: false };
+  }
+  return { bucketSeconds: null, overflow: true };
+}
+
+/**
+ * 同名直方图里严格大于阈值的样本数与总数（跨 result 标签合并）。
+ * 用于判断「是否越过某个具体界线」（例如客户端 15s 期限）——桶边界本身表达不了这种判断。
+ */
+export function observeThresholdCounts(name: string, thresholdSeconds: number): { above: number; total: number } {
+  let total = 0;
+  for (const entry of observes.values()) if (entry.name === name) total += entry.sample.count;
+  if (total === 0) return { above: 0, total: 0 };
+  const registered = (OBSERVE_THRESHOLDS[name] ?? []).includes(thresholdSeconds);
+  if (registered) {
+    // 精确：observe() 时按真实秒数判定，不受桶边界影响。
+    return { above: overThreshold.get(`${name}|${thresholdSeconds}`) ?? 0, total };
+  }
+  // 未登记的阈值只能是桶近似：取「最后一个 ≤ 阈值 的桶」的累计数作为不超过阈值的样本数。
+  let lastWithin = -1;
+  OBSERVE_BUCKETS.forEach((bound, index) => { if (bound <= thresholdSeconds) lastWithin = index; });
+  let atOrBelow = 0;
+  if (lastWithin >= 0) {
+    for (const entry of observes.values()) {
+      if (entry.name === name) atOrBelow += entry.sample.counts[lastWithin] ?? 0;
+    }
+  }
+  return { above: Math.max(0, total - atOrBelow), total };
 }
 
 /** 更新由后台对账维护的进程内 gauge；抓取路径不得在这里访问 Docker 等外部系统。 */
