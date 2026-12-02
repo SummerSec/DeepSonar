@@ -538,6 +538,23 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const { readRecoveryFacts }=await import("./auto-recovery.js");
       assert.equal((await readRecoveryFacts(tx,jobId))?.checkpointVerified,true);
       const { requeuePtyRecovery }=await import("../job-control/rerun.js");
+      // #1181 的正向续做链放在本用例末尾（见下），避免影响上面的终态断言。
+      const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
+      if(process.platform!=="win32"){
+        const alias=join(root,"checkpoint-hardlink");
+        await link(file,alias);
+        await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
+        assert.equal(await readPtyCheckpoint(tx,input),null);
+        await unlink(alias);
+        assert.ok(await readPtyCheckpoint(tx,input));
+      }
+      await writeFile(file,"tampered");
+      await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
+      assert.equal(await readPtyCheckpoint(tx,input),null);
+      assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
+      assert.equal((await db`SELECT status FROM jobs WHERE id=${jobId}`)[0].status,"failed");
+      assert.equal((await db`SELECT replay_policy FROM job_attempts WHERE id=${attemptId}`)[0].replay_policy,"never");
+      // 续做会把 Job 置为 pending，因此放在终态断言之后。
       // #1181：许可与断点齐备、旧执行已结束、无未知外部效果时，允许接续一次。
       // 续做开启新 Attempt（旧效果不重放），并沿用原预算与截止时间。
       const before=(await db`SELECT status,sandbox_id,execution_deadline_at FROM jobs WHERE id=${jobId}`)[0]!;
@@ -565,21 +582,6 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const again=await requeuePtyRecovery(tx,jobId,attemptId);
       assert.equal(again.kind,"not_resumable","只能续做一次");
       if(again.kind==="not_resumable") assert.match(again.reason??"",/已接续过一次|不得再次重跑/u);
-      const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
-      if(process.platform!=="win32"){
-        const alias=join(root,"checkpoint-hardlink");
-        await link(file,alias);
-        await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
-        assert.equal(await readPtyCheckpoint(tx,input),null);
-        await unlink(alias);
-        assert.ok(await readPtyCheckpoint(tx,input));
-      }
-      await writeFile(file,"tampered");
-      await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
-      assert.equal(await readPtyCheckpoint(tx,input),null);
-      assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
-      assert.equal((await db`SELECT status FROM jobs WHERE id=${jobId}`)[0].status,"failed");
-      assert.equal((await db`SELECT replay_policy FROM job_attempts WHERE id=${attemptId}`)[0].replay_policy,"never");
     });
   } finally {Reflect.set(config.storage,"blobDir",old);await rm(root,{recursive:true,force:true});}
 });
