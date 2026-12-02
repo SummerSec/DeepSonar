@@ -186,6 +186,8 @@ const HELP: Record<string, string> = {
   deepsonar_skill_source_sync_failures_total: "Skill source sync failures by source; scheduled failures include a bounded safe reason code",
   deepsonar_skill_catalog_changed_total: "Skill source syncs whose catalog commit/content actually changed, by source",
   deepsonar_runtime_process_terminations_total: "Host-observed PTY terminations by fixed termination, actual caller and DELETE result; not an OOM diagnosis",
+  deepsonar_worker_pty_transport_failures_total: "Post-connect PTY stream transport failures separated by worker vs unknown host scope (#1339)",
+  deepsonar_worker_pty_circuit_trips_total: "Per-worker PTY transport circuit trips by trigger (window_threshold/half_open_failed); never triggered by unknown host (#1339)",
 };
 
 const OBSERVE_HELP: Record<string, string> = {

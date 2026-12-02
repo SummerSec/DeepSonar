@@ -1,5 +1,6 @@
 import type { OpenSandboxClient, OpenSandboxConnection, OpenSandboxCreateInput } from "@deepsonar/runtime-sandbox";
 import type { DispatchableWorker } from "./model.js";
+import { workerPtyCircuit } from "./pty-circuit.js";
 import {
   claimWorkerForDispatch,
   finalizeSandboxLease,
@@ -101,7 +102,10 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
         }
         return session;
       } finally {
-        if (reserved) await releaseLease(reserved).catch(() => {});
+        if (reserved) {
+          workerPtyCircuit.releaseHalfOpenProbe(claimed.id);
+          await releaseLease(reserved).catch(() => {});
+        }
       }
     },
     async connect(id) {

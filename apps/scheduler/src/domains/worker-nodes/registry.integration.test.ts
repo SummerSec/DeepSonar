@@ -23,26 +23,28 @@ if (!testDatabaseUrl) {
 
     const { migrate, sql } = await import("../../db.js");
     const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
-    const {
-      claimWorkerForDispatch,
-      clearWorkerApiKeysForTests,
-      applyLocalWorkerSeed,
-      workerApiKey,
-      heartbeatWorker,
-      recordSandboxLease,
-      registerRemoteWorker,
-      releaseOrphanSandboxLeases,
-    } = await import("./registry.js");
-    await migrate();
+      const {
+        claimWorkerForDispatch,
+        clearWorkerApiKeysForTests,
+        applyLocalWorkerSeed,
+        workerApiKey,
+        heartbeatWorker,
+        recordSandboxLease,
+        registerRemoteWorker,
+        releaseOrphanSandboxLeases,
+      } = await import("./registry.js");
+      const { resetWorkerPtyCircuitForTests, workerPtyCircuit } = await import("./pty-circuit.js");
+      await migrate();
 
-    const prefix = `wn-${randomUUID().slice(0, 8)}`;
-    const ids = [`${prefix}-b`, `${prefix}-a`];
-    const projectId = randomUUID();
-    const canvasId = `wn-lease-${randomUUID()}`;
-    const liveJobId = randomUUID();
-    const deadJobId = randomUUID();
-    try {
-      clearWorkerApiKeysForTests();
+      const prefix = `wn-${randomUUID().slice(0, 8)}`;
+      const ids = [`${prefix}-b`, `${prefix}-a`];
+      const projectId = randomUUID();
+      const canvasId = `wn-lease-${randomUUID()}`;
+      const liveJobId = randomUUID();
+      const deadJobId = randomUUID();
+      try {
+        clearWorkerApiKeysForTests();
+        resetWorkerPtyCircuitForTests();
       const first = await registerRemoteWorker({ ...identity,
         nodeId: ids[0]!,
         endpoint: "10.0.0.11:18081",
@@ -110,7 +112,31 @@ if (!testDatabaseUrl) {
       const remaining = await sql<{ sandbox_id: string }[]>`
         SELECT sandbox_id FROM worker_sandbox_leases WHERE sandbox_id LIKE ${`${prefix}%`} ORDER BY sandbox_id`;
       assert.deepEqual(remaining.map((row) => row.sandbox_id), [`${prefix}-live`]);
+
+      // #1339：单 worker PTY 熔断只跳过该 worker，健康对照 worker 继续接单。
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
+      const ptyFail = {
+        diagnostic: {
+          source: "opensandbox_pty" as const,
+          phase: "stream" as const,
+          termination: "transport_error" as const,
+          exit_frame: null,
+          websocket_close: { code: 1006, reason: "", was_clean: false },
+          websocket_error: null,
+          connection_lifetime_ms: 1500,
+          host_kill_requested: false,
+          close_requested: false,
+        },
+      };
+      const now = Date.now();
+      for (let i = 0; i < 3; i++) workerPtyCircuit.recordObservation(ids[0]!, ptyFail, now + i * 100);
+      assert.equal(workerPtyCircuit.statusFor(ids[0]!, now + 500).state, "open");
+      const isolatedPick = await claimWorkerForDispatch({ now: now + 500 });
+      assert.equal(isolatedPick?.id, ids[1], "熔断的 worker-b 必须被跳过，健康 worker-a 正常接单");
+      // 仅剩被熔断的 worker-b 时不再派发给它
+      assert.equal(await claimWorkerForDispatch({ now: now + 500 }), null);
     } finally {
+      resetWorkerPtyCircuitForTests();
       await sql`DELETE FROM jobs WHERE id = ANY(${[liveJobId, deadJobId]}::uuid[])`;
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);

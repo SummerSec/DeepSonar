@@ -444,7 +444,7 @@ FR-JOB-008 的手动恢复接口在人工等待期间优先返回当前请求的
 
 ## PTY 清理证据详情（#1143）
 
-GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项目归属权限，上限 64 条。它通过原 effect 的宿主审计引用读取精确进程终止、DELETE 与 sandbox 销毁结果。`host_kill_caller` 表示实际宿主调用来源，退出码未知保持 null。`connection_lifetime_ms` 记录 WebSocket 真正建立到**首次终止**的毫秒数：create/connect 阶段失败保持 null（不用 0 冒充），终止后的观察与清理等待不计入；落库只接受非负安全整数，其余（含旧记录、脏值）记 null（#1339）。字段与恢复限制见 [PTY 清理专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
+GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项目归属权限，上限 64 条。它通过原 effect 的宿主审计引用读取精确进程终止、DELETE 与 sandbox 销毁结果。`host_kill_caller` 表示实际宿主调用来源，退出码未知保持 null。`connection_lifetime_ms` 记录 WebSocket 真正建立到**首次终止**的毫秒数：create/connect 阶段失败保持 null（不用 0 冒充），终止后的观察与清理等待不计入；落库只接受非负安全整数，其余（含旧记录、脏值）记 null（#1339）。`worker_id` 仅在持久化 `worker_sandbox_leases` 存在精确归属且格式合法时记录平台分配的 worker 节点 ID，无租约或 Kubernetes 模式诚实记 null（不从代理/API URL 猜测）；当同一已识别 worker 在短时间窗内连续出现连接后 PTY 流传输中断时，worker-plane 仅跳过该 worker 的后续新派发（健康 worker 不受影响，未知宿主永不触发熔断，不改变已运行 Job 状态或重放规则）。字段与恢复限制见 [PTY 清理专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
 
 
 ## 模型用量待确认投影（#1082）

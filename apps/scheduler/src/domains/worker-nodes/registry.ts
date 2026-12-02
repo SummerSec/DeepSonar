@@ -4,6 +4,7 @@ import { workerAdmissionMatches, workerGenerationTokenMatches, WORKER_PROTOCOL_V
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
 import { parseRemoteWorkerEndpoint, type WorkerEndpointPolicy } from "./endpoint.js";
+import { workerPtyCircuit } from "./pty-circuit.js";
 import {
   fingerprintApiKey,
   generateWorkerNodeToken,
@@ -394,6 +395,7 @@ export async function forgetWorkerNode(id: string): Promise<DispatchableWorker |
     await tx`DELETE FROM worker_nodes WHERE id = ${id}`;
   });
   apiKeys.delete(id);
+  workerPtyCircuit.forget(id);
   return node;
 }
 
@@ -448,20 +450,33 @@ export async function claimWorkerForDispatch(
         skipped.push(row.id);
         continue;
       }
+      let claimedHalfOpen = false;
+      // #1339：仅跳过自身 PTY 熔断中的 worker，健康 worker 继续接单；
+      // 未知宿主（worker_id=null）从不进此状态，不会连坐任何节点。
+      if (!workerPtyCircuit.tryAcquireDispatch(row.id, now, occupied)) {
+        skipped.push(row.id);
+        continue;
+      }
+      claimedHalfOpen = workerPtyCircuit.statusFor(row.id, now).state === "half_open";
 
-      await tx`
-        INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
-        VALUES (${reservationId}, ${row.id}, ${jobId}, ${attemptId})`;
-      const [updated] = await tx<WorkerRow[]>`
-        UPDATE worker_nodes
-           SET last_dispatch_at = now(), updated_at = now()
-         WHERE id = ${row.id}
-        RETURNING *`;
-      return {
-        ...fromRow(updated ?? row, occupied + 1),
-        lastDispatchAt: now,
-        reservationId,
-      };
+      try {
+        await tx`
+          INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
+          VALUES (${reservationId}, ${row.id}, ${jobId}, ${attemptId})`;
+        const [updated] = await tx<WorkerRow[]>`
+          UPDATE worker_nodes
+             SET last_dispatch_at = now(), updated_at = now()
+           WHERE id = ${row.id}
+          RETURNING *`;
+        return {
+          ...fromRow(updated ?? row, occupied + 1),
+          lastDispatchAt: now,
+          reservationId,
+        };
+      } catch (error) {
+        if (claimedHalfOpen) workerPtyCircuit.releaseHalfOpenProbe(row.id);
+        throw error;
+      }
     }
   });
 }
@@ -508,7 +523,7 @@ export async function releaseSandboxLease(sandboxId: string): Promise<void> {
   // restarted Scheduler must never infer disappearance from a missing API key.
   // Boot may destroy before the explicit cleanup intent is prepared. New host
   // observations already require this owner to survive that release attempt.
-  await sql`DELETE FROM worker_sandbox_leases l WHERE l.sandbox_id = ${sandboxId}
+  const deleted = await sql<{ worker_id: string }[]>`DELETE FROM worker_sandbox_leases l WHERE l.sandbox_id = ${sandboxId}
     AND NOT EXISTS (SELECT 1 FROM jobs j JOIN job_attempt_effects e ON e.job_id=j.id
       WHERE ((j.status='waiting_human' AND e.status<>'settled')
           OR (e.intent_json->'host_cleanup'->>'schema'='deepsonar.runtime-cleanup/v1'
@@ -518,7 +533,11 @@ export async function releaseSandboxLease(sandboxId: string): Promise<void> {
             AND e.job_id::text=l.job_id AND e.attempt_id::text=l.attempt_id)) AND j.sandbox_id=l.sandbox_id
         AND e.effect_kind='agent_run'
         AND e.resource_identity_json->>'sandbox_id'=l.sandbox_id
-        AND (l.attempt_id IS NULL OR e.attempt_id::text=l.attempt_id))`;
+        AND (l.attempt_id IS NULL OR e.attempt_id::text=l.attempt_id))
+    RETURNING l.worker_id`;
+  for (const row of deleted) {
+    workerPtyCircuit.releaseHalfOpenProbe(row.worker_id);
+  }
 }
 
 /** Job statuses that may still hold a live sandbox and therefore a lease. */
@@ -535,7 +554,7 @@ export const SANDBOX_LEASE_HOLDING_JOB_STATUSES = [
  * (or a pre-#431 leak) permanently pin worker capacity.
  */
 export async function releaseOrphanSandboxLeases(): Promise<number> {
-  const rows = await sql<{ sandbox_id: string }[]>`
+  const rows = await sql<{ sandbox_id: string; worker_id: string }[]>`
     DELETE FROM worker_sandbox_leases l
      WHERE NOT EXISTS (SELECT 1 FROM job_attempt_effects e
        WHERE e.effect_kind='agent_run' AND e.resource_identity_json->>'sandbox_id'=l.sandbox_id
@@ -550,6 +569,9 @@ export async function releaseOrphanSandboxLeases(): Promise<number> {
             OR (j.sandbox_id IS NOT NULL AND j.sandbox_id = l.sandbox_id)
           )
      )
-    RETURNING sandbox_id`;
+    RETURNING sandbox_id, worker_id`;
+  for (const row of rows) {
+    workerPtyCircuit.releaseHalfOpenProbe(row.worker_id);
+  }
   return rows.length;
 }
