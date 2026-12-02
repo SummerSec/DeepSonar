@@ -514,21 +514,6 @@ function piMessageText(value: unknown): string | undefined {
   return text || undefined;
 }
 
-function piUsageTokens(value: unknown): { input: number; output: number } {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { input: 0, output: 0 };
-  const record = value as Record<string, unknown>;
-  const usage = record.usage && typeof record.usage === "object" && !Array.isArray(record.usage)
-    ? record.usage as Record<string, unknown>
-    : record;
-  const num = (key: string) => {
-    const raw = usage[key];
-    return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
-  };
-  return {
-    input: num("input") || num("inputTokens") || num("input_tokens"),
-    output: num("output") || num("outputTokens") || num("output_tokens"),
-  };
-}
 
 /** Pi 只有正文或工具调用才算有效输出；thinking 块与非零 usage 都不能证明有可用产出。 */
 function piMessageHasToolCall(message: unknown): boolean {
