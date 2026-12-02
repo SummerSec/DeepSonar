@@ -295,14 +295,9 @@ export function isSemanticAgentRunError(result: {
   return result.errorKind === "semantic" || result.error?.startsWith("语义事件处理失败:") === true;
 }
 
-/** #913/#947/#1393: only a structured completion refusal may settle an already accepted done.
- * Pi and DSH each wrap the same Gateway refusal in their own terminal framing. */
+/** #913/#947/#1393: only a structured completion refusal may settle an already accepted done. */
 const ACCEPTED_COMPLETION_REFUSAL =
-  /^(?:Pi message ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
-
-/** #1393：DSH 把同一个 Gateway 拒绝包成自己的终态框架，只认 structured_terminal 这一路。 */
-const DSH_STRUCTURED_COMPLETION_REFUSAL =
-  /^(?:DSH turn ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
+  /^(?:(?:Pi message ended|DSH turn ended): error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
 
 /** Locally generated exit framing from resolveTerminalProcessOutcome; never provider text. */
 const LOCAL_PROCESS_EXIT_FRAMING = /^agent CLI 退出码 ([1-9][0-9]*): (.+)$/;
@@ -314,17 +309,14 @@ export function acceptedCompletionSupersedesRunnerFailure(
   if (!hasAcceptedTerminal) return false;
   if (!isFinalAgentRunnerError(result)) return false;
   if (typeof result.error !== "string") return false;
-  if (result.runnerErrorSource === "structured_terminal") {
-    // #1393：Pi 与 DSH 各自的终态框架都算结构化终态；process 路径不认 DSH 包装（见下）。
-    return ACCEPTED_COMPLETION_REFUSAL.test(result.error) || DSH_STRUCTURED_COMPLETION_REFUSAL.test(result.error);
-  }
+  if (result.runnerErrorSource === "structured_terminal") return ACCEPTED_COMPLETION_REFUSAL.test(result.error);
   // #1045: a CLI that exits nonzero after the SDK's exact completion refusal cannot
   // undo a completion the host already durably accepted. Only an error carrying our
   // own exit framing qualifies; bare diagnostic text with process provenance stays a
   // failure (#1016), as do signal-style exits (>=128) and any contaminated remainder.
   if (result.runnerErrorSource !== "process") return false;
   const framed = LOCAL_PROCESS_EXIT_FRAMING.exec(result.error);
-  if (!framed || Number(framed[1]) >= 128) return false;
+  if (!framed || Number(framed[1]) >= 128 || /^DSH turn ended:/u.test(framed[2])) return false;
   return ACCEPTED_COMPLETION_REFUSAL.test(framed[2]);
 }
 
