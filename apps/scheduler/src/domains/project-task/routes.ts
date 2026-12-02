@@ -84,15 +84,23 @@ import { recordTargetAuthorizationGrant, targetAuthorizationRequired } from "../
 import { applyPlanObjectivePatch, PlanObjectivePatch, readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import { classifyRetryRetention, retryRetentionGuidance } from "./retry-retention.js";
 import { SharedAssetScopeError } from "../shared-assets/application.js";
+import { normalizeEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
+import { readProjectEnvironment } from "./project-environment.js";
 
 const CreateProjectBody = z.object({
   name: z.string().min(1),
   description: z.string().default(""),
 });
+const ProjectEnvironmentBody = z.object({
+  software: z.string().trim().min(1).max(80).optional(),
+  version: z.string().trim().min(1).max(80).optional(),
+}).strict();
 const PatchProjectBody = z.object({
   name: z.string().min(1).optional(),
   description: z.string().optional(),
   status: z.enum(["active", "archived"]).optional(),
+  // #1320：项目默认目标环境；显式 null 表示清除，回到"未声明"。
+  target_environment: ProjectEnvironmentBody.nullable().optional(),
 });
 const CreateTaskBody = z.object({
   title: z.string().trim().min(1).max(200),
@@ -307,6 +315,7 @@ async function withProjectJobQuota<T extends Record<string, unknown>>(
   });
 }
 
+
 export function registerProjectTaskRoutes(app: FastifyInstance): void {
   app.get("/projects", async (req) => {
     const actorProjectId = req.actor?.projectId ?? null;
@@ -340,7 +349,12 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     const [project] = await sql`SELECT * FROM projects WHERE id = ${id}`;
     if (!project) return reply.code(404).send({ error: "project not found" });
     const [decorated] = await withProjectJobQuota([project as Record<string, unknown>]);
-    return decorated;
+    // #1320：只读投影项目默认目标环境，供创建页显示"沿用"；未配置/非法为 null。
+    const config = (decorated as Record<string, unknown>).config_json;
+    const raw = config && typeof config === "object" && !Array.isArray(config)
+      ? (config as Record<string, unknown>).target_environment
+      : undefined;
+    return { ...decorated, target_environment: normalizeEnvironment(raw) };
   });
 
   app.patch("/projects/:id", async (req, reply) => {
@@ -352,6 +366,12 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
     if (body.status !== undefined) {
       sets.status = body.status;
       sets.archived_at = body.status === "archived" ? sql`now()` : null;
+    }
+    if (body.target_environment !== undefined) {
+      // 只动这一个键，其它项目配置保持原样；null 清除而不是写 null 值。
+      sets.config_json = body.target_environment === null
+        ? sql`COALESCE(config_json, '{}'::jsonb) - 'target_environment'`
+        : sql`COALESCE(config_json, '{}'::jsonb) || ${sql.json({ target_environment: body.target_environment })}`;
     }
     const [project] = await sql`
       UPDATE projects SET ${sql(sets as never)} WHERE id = ${id} RETURNING *`;
@@ -442,6 +462,19 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
 
     let createdJob: Awaited<ReturnType<typeof createJob>>;
     try {
+      // #1320：调用方未声明目标环境时，沿用项目默认环境；未配置才按未声明处理。
+      // 读取失败必须 fail closed——否则用户已配置默认值时会被悄悄创建成未声明任务。
+      let inheritedEnvironment: MergedEnvironment | null = null;
+      if (body.environment === undefined) {
+        const lookup = await readProjectEnvironment(sql, id);
+        if (lookup.state === "unavailable") {
+          return reply.code(503).send({
+            error: "项目默认目标环境读取失败，请稍后重试；不会按未声明创建任务",
+            error_code: "project_environment_unavailable",
+          });
+        }
+        if (lookup.state === "configured") inheritedEnvironment = lookup.value;
+      }
       const creationTarget = {
         title: body.title,
         content: body.content,
@@ -452,7 +485,11 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
         ...(body.finding_protocol ? { finding_protocol: body.finding_protocol } : {}),
         ...(body.allow_egress !== undefined ? { network_policy: { allow_egress: body.allow_egress } } : {}),
         ...(body.device !== undefined ? { device_requirement: body.device } : {}),
-        ...(body.environment !== undefined ? { target_environment: body.environment } : {}),
+        ...(body.environment !== undefined
+          ? { target_environment: body.environment }
+          : inheritedEnvironment
+            ? { target_environment: inheritedEnvironment }
+            : {}),
         ...(body.runtime_profile !== undefined ? { runtime_profile: body.runtime_profile } : {}),
         ...(schedule ? { schedule } : {}),
       } satisfies Record<string, unknown>;

@@ -27,9 +27,10 @@ if (!testDatabaseUrl) {
       process.env.DEEPSONAR_AUTH_REQUIRED = "true";
       process.env.DEEPSONAR_MASTER_KEY = "00".repeat(32);
       process.env.AGENT_MODE = "fake";
-      const [{ default: Fastify }, { default: websocket }, { migrate, sql }, { registerRoutes }, { generateToken }, { encryptSecret }, { taskContractPreflight }] = await Promise.all([
+      const [{ default: Fastify }, { default: websocket }, { migrate, sql }, { registerRoutes }, { generateToken }, { encryptSecret }, { taskContractPreflight }, { setProjectEnvironmentReaderForTests }] = await Promise.all([
         import("fastify"), import("@fastify/websocket"), import("./db.js"), import("./routes.js"),
         import("./auth.js"), import("./credentials.js"), import("./task-contract-preflight.js"),
+        import("./domains/project-task/project-environment.js"),
       ]);
       endSql = () => sql.end({ timeout: 5 });
       await migrate();
@@ -101,7 +102,7 @@ if (!testDatabaseUrl) {
 
       const token = generateToken();
       await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
-        VALUES ('contract writer', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read", "tasks:read", "tasks:write"]})`;
+        VALUES ('contract writer', ${projectId}, ${token.prefix}, ${token.hash}, ${["projects:read", "projects:write", "tasks:read", "tasks:write"]})`;
       const headers = { authorization: `Bearer ${token.plaintext}` };
       const counts = async () => {
         const [row] = await sql`SELECT (SELECT count(*)::int FROM canvases WHERE project_id = ${projectId}) AS canvases,
@@ -168,6 +169,110 @@ if (!testDatabaseUrl) {
           "创建期必须把目标环境写进 Canvas target");
         assert.deepEqual(job.agent_snapshot_json.environment, { software: "openharmony", version: "16.0" },
           "创建期必须把目标环境冻结进 Job 快照，普通任务才能拿到可信版本");
+      });
+      await t.test("#1320 未声明目标环境时沿用项目默认环境", async () => {
+        // 项目默认环境经 PATCH 项目接口设置；显式声明优先；未配置或清除后保持"未声明"。
+        const setDefault = async (targetProjectId: string, target_environment: unknown) =>
+          app.inject({ method: "PATCH", url: `/projects/${targetProjectId}`, headers,
+            payload: { target_environment } });
+        const createWith = async (targetProjectId: string, payload: Record<string, unknown>, useHeaders: Record<string, string> = headers) => {
+          const response = await app.inject({ method: "POST", url: `/projects/${targetProjectId}/tasks`, headers: useHeaders,
+            payload: { title: "继承目标环境任务", content: "验证未声明时是否沿用项目默认的目标环境。", ...payload } });
+          assert.equal(response.statusCode, 201, response.payload);
+          const created = response.json();
+          const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${created.job.id}`;
+          return job.agent_snapshot_json.environment;
+        };
+
+        const set = await setDefault(projectId, { software: "openharmony", version: "2.0" });
+        assert.equal(set.statusCode, 200, set.payload);
+        // 读侧投影：创建页要能显示"沿用：项目默认 …"。
+        const read = await app.inject({ method: "GET", url: `/projects/${projectId}`, headers });
+        assert.equal(read.statusCode, 200, read.payload);
+        assert.deepEqual(read.json().target_environment, { software: "openharmony", version: "2.0" },
+          "项目详情必须带出默认目标环境，供创建页显示沿用");
+        assert.deepEqual(await createWith(projectId, {}),
+          { software: "openharmony", version: "2.0" }, "未声明时应沿用项目默认环境");
+        assert.deepEqual(await createWith(projectId, { environment: { software: "openharmony", version: "1.0" } }),
+          { software: "openharmony", version: "1.0" }, "显式声明必须优先于项目默认");
+
+        // 非法形状在配置接口就被拒绝，脏值不可能被冻结进快照。
+        const invalid = await setDefault(projectId, { software: 16 });
+        assert.equal(invalid.statusCode, 400, invalid.payload);
+        assert.deepEqual(await createWith(projectId, {}),
+          { software: "openharmony", version: "2.0" }, "被拒绝的配置不得覆盖既有默认值");
+
+        // 串联：项目默认后来改变，既有 Job 的冻结快照不得被改写；新任务取新默认。
+        const createAndFrozen = async () => {
+          const response = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+            payload: { title: "默认改变前后对照", content: "验证项目默认变化不会改写既有快照。" } });
+          assert.equal(response.statusCode, 201, response.payload);
+          const created = response.json();
+          const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${created.job.id}`;
+          return { jobId: String(created.job.id), environment: job.agent_snapshot_json.environment };
+        };
+        const beforeDefaultChange = await createAndFrozen();
+        assert.deepEqual(beforeDefaultChange.environment,
+          { software: "openharmony", version: "2.0" }, "默认改变前创建的任务应冻结 2.0");
+        const updated = await setDefault(projectId, { software: "openharmony", version: "1.0" });
+        assert.equal(updated.statusCode, 200, updated.payload);
+        const [oldJob] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${beforeDefaultChange.jobId}`;
+        assert.deepEqual(oldJob.agent_snapshot_json.environment,
+          { software: "openharmony", version: "2.0" }, "改项目默认不得改写既有 Job 的冻结快照");
+        assert.deepEqual(await createWith(projectId, {}),
+          { software: "openharmony", version: "1.0" }, "默认改变后创建的任务应取新默认");
+
+        // 显式清除后回到"未声明"，判定侧仍应是未证实。
+        const cleared = await setDefault(projectId, null);
+        assert.equal(cleared.statusCode, 200, cleared.payload);
+        const readCleared = await app.inject({ method: "GET", url: `/projects/${projectId}`, headers });
+        assert.equal(readCleared.json().target_environment, null, "清除后读侧必须回到未声明");
+        assert.equal(await createWith(projectId, {}), undefined, "清除默认环境后必须按未声明处理");
+
+        // 只让默认环境读取失败：不改表结构、不动权限，路由与其余检查保持真实。
+        const [canvasBefore] = await sql`SELECT count(*)::int AS n FROM canvases WHERE project_id = ${projectId}`;
+        const [jobsBeforeSeam] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+        setProjectEnvironmentReaderForTests(async () => ({ state: "unavailable" }));
+        try {
+          const failed = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+            payload: { title: "读取失败（注入）", content: "默认环境读取失败时不得按未声明创建任务。" } });
+          assert.equal(failed.statusCode, 503, failed.payload);
+          assert.match(failed.payload, /project_environment_unavailable/u, "读取失败必须给出稳定错误码");
+        } finally {
+          setProjectEnvironmentReaderForTests(null);
+        }
+        const [canvasAfter] = await sql`SELECT count(*)::int AS n FROM canvases WHERE project_id = ${projectId}`;
+        const [jobsAfterSeam] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+        assert.equal(Number(canvasAfter.n), Number(canvasBefore.n), "读取失败不得新增 Canvas");
+        assert.equal(Number(jobsAfterSeam.n), Number(jobsBeforeSeam.n), "读取失败不得新增 Job");
+
+        // 读取失败必须 fail closed：临时让 config_json 读不到，断言 503 而不是按未声明创建。
+        const [jobsBefore] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+        await sql`ALTER TABLE projects RENAME COLUMN config_json TO config_json_probe_hidden`;
+        try {
+          const blocked = await app.inject({ method: "POST", url: `/projects/${projectId}/tasks`, headers,
+            payload: { title: "读取失败", content: "项目默认环境读不到时不得按未声明创建任务。" } });
+          // 列改名会让所有读 config_json 的路径一起失败，先撞上的可能是运行配置解析
+          // （409 SNAPSHOT_STALE）。核心断言是「读取失败必须明确拒绝、绝不静默按未声明创建」。
+          assert.notEqual(blocked.statusCode, 201, blocked.payload);
+          assert.match(blocked.payload, /project_environment_unavailable|SNAPSHOT_STALE/u,
+            "读取失败必须给出稳定错误码，不能当未声明继续");
+          const [jobsAfter] = await sql`SELECT count(*)::int AS n FROM jobs WHERE project_id = ${projectId} AND canvas_id IS NOT NULL`;
+          assert.equal(Number(jobsAfter.n), Number(jobsBefore.n), "读取失败不得留下任务");
+        } finally {
+          await sql`ALTER TABLE projects RENAME COLUMN config_json_probe_hidden TO config_json`;
+        }
+
+        const bareProjectId = randomUUID();
+        await sql`INSERT INTO projects (id, name, config_json)
+          VALUES (${bareProjectId}, ${`bare-${bareProjectId.slice(0, 8)}`}, ${sql.json({ enabled_credential_ids: [] })})`;
+        // token 是按项目限定的，第二个项目必须用它自己的 token，否则会 403 PROJECT_MISMATCH。
+        const bareToken = generateToken();
+        await sql`INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+          VALUES ('bare writer', ${bareProjectId}, ${bareToken.prefix}, ${bareToken.hash},
+            ${["projects:read", "projects:write", "tasks:read", "tasks:write"]})`;
+        assert.equal(await createWith(bareProjectId, {}, { authorization: `Bearer ${bareToken.plaintext}` }), undefined,
+          "项目未配置默认环境时保持未声明，判定侧仍是未证实");
       });
       await t.test("successful engineering creation freezes canonical contracts and preserves original prose", async () => {
         // Fake mode supports an explicitly empty provider allowlist. No model request,
