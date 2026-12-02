@@ -499,16 +499,15 @@ function sequencedHost(outputs: Array<Array<Record<string, unknown>>>): { host: 
   return { host, runs: () => runs };
 }
 
-test("#1394 create 阶段握手超时（无 stdout）会做一次有界重试并成功", async () => {
-  // 第一次：execd 未监听，流在没有 exit 帧的情况下结束 → transport_unreachable（可安全重试）。
-  // 第二次：协议正常。
-  const { host, runs } = sequencedHost([
-    [{ type: "stdout", chunk: '{"partial":1}\n' }],
-    [{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }],
-  ]);
-  const files = await materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" });
-  assert.match(files.directory, /^\.deepsonar-credentials-|\/workspace\/\.deepsonar-credentials-/u);
-  assert.equal(runs(), 2, "首次可安全重试的失败必须重试一次后成功");
+test("#1394 缺 exit 帧不重试：未知写入结果不得自动重复 create", async () => {
+  // 该合成帧只证明没收到结束通知，不证明宿主未执行或未落盘；create 在成功回执前已写凭据，
+  // 因此在未知写入结果后不自动重试，只保留脱敏归因。
+  const { host, runs } = sequencedHost([[{ type: "stdout", chunk: '{"partial":1}\n' }]]);
+  await assert.rejects(
+    materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" }),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create/u,
+  );
+  assert.equal(runs(), 1, "未知写入结果后不得自动重试");
 });
 
 test("#1394 有 exit 帧但输出不符属真实协议不符，不重试", async () => {
@@ -518,13 +517,4 @@ test("#1394 有 exit 帧但输出不符属真实协议不符，不重试", async
     /^Error: PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=create detail=exited=true/u,
   );
   assert.equal(runs(), 1, "协议不符不得被当成传输抖动重试");
-});
-
-test("#1394 连续三次可重试失败仍上报原始 reason，不无限重试", async () => {
-  const { host, runs } = sequencedHost([[{ type: "stdout", chunk: '{"partial":1}\n' }]]);
-  await assert.rejects(
-    materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" }),
-    /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create/u,
-  );
-  assert.equal(runs(), 3, "有界重试最多 3 次");
 });
