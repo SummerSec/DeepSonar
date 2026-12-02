@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -543,6 +543,14 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const before=(await db`SELECT status,sandbox_id,execution_deadline_at FROM jobs WHERE id=${jobId}`)[0]!;
       const fxBefore=Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId}`)[0]!.n);
       const settledBefore=Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId} AND status='settled'`)[0]!.n);
+      // fake 模式解析出的运行镜像身份（fakeSnapshot）必须与冻结快照一致，否则
+      // snapshotIdentityDrift 会让 resume-frozen 先因 SNAPSHOT_STALE 被拒；
+      // 这里把夹具快照的镜像身份对齐到与解析同源的取值。
+      const { RUNTIME_IMAGE_CONTRACT }=await import("../../runtime-images.js");
+      const fakeDigest="sha256:"+createHash("sha256").update("fake:deepsonar-base").digest("hex");
+      await db`UPDATE jobs SET agent_snapshot_json=${db.json({...snapshot,runtime_image:{
+        image_key:"deepsonar-base",image_digest:fakeDigest,contract_version:RUNTIME_IMAGE_CONTRACT}} as never)}
+        WHERE id=${jobId}`;
       const facts=await readRecoveryFacts(tx,jobId);
       assert.equal(facts?.oldExecutionExited,true,"旧执行必须有可信退出证据");
       assert.equal(facts?.unknownExternalEffect,false,"不得存在未知外部效果");
