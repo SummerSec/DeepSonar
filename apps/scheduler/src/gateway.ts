@@ -1412,12 +1412,12 @@ export function registerGateway(app: FastifyInstance): void {
             ? await readWorkloadTokenAllowance(sql, String(jt.job_id), workload, repair)
             : await readMainTokenAllowance(sql, String(jt.job_id), allowanceSnapshot(jt), repair);
           const remaining = total === null ? repair?.remaining_tokens ?? null : Math.min(total, repair?.remaining_tokens ?? total);
-          observe("deepsonar_gateway_allowance_duration_seconds", (performance.now() - allowanceStartedAt) / 1000, { result: "ok" });
+          observe("deepsonar_gateway_allowance_duration_seconds", (performance.now() - allowanceStartedAt) / 1000, { result: "ok", attempt: clientRetryOf ? "retry" : "first" });
           return { remaining_tokens: remaining, policy_required: repair !== null || remaining !== null };
         } catch (error) {
           const refusal = error instanceof GatewayRequestBudgetError || error instanceof RepairTokenBudgetError;
           const result = refusal ? "denied" : "error";
-          observe("deepsonar_gateway_allowance_duration_seconds", (performance.now() - allowanceStartedAt) / 1000, { result });
+          observe("deepsonar_gateway_allowance_duration_seconds", (performance.now() - allowanceStartedAt) / 1000, { result, attempt: clientRetryOf ? "retry" : "first" });
           // #1338：拒绝分布只按固定家族聚合，不写具体码之外的任何文本。
           inc("deepsonar_gateway_allowance_refusal_total", {
             group: refusal ? allowanceRefusalGroup(error.code) : "other",
