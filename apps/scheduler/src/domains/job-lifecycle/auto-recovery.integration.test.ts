@@ -569,7 +569,11 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const facts=await readRecoveryFacts(tx,jobId);
       assert.equal(facts?.oldExecutionExited,true,"旧执行必须有可信退出证据");
       assert.equal(facts?.unknownExternalEffect,false,"不得存在未知外部效果");
-      assert.equal(recoveryAdmission(facts,attemptId).action,"resume_once","许可与断点齐备时必须允许续做");
+      const admitted=recoveryAdmission(facts,attemptId);
+      assert.equal(admitted.action,"resume_once",`许可与断点齐备时必须允许续做：reason=${admitted.reason??"-"} `
+        +`consent=${facts?.continuationConsent} checkpoint=${facts?.checkpointVerified} `
+        +`replay=${facts?.replayAuthorized} effects=${facts?.effectKindsAuthorized} `
+        +`unknown=${facts?.unknownExternalEffect} exited=${facts?.oldExecutionExited} pty=${facts?.currentPty} eligible=${facts?.eligibleState}`);
       assert.equal((await requeuePtyRecovery(tx,jobId,attemptId)).kind,"ok","首次续做必须入队");
       const after=(await db`SELECT status,sandbox_id,execution_deadline_at FROM jobs WHERE id=${jobId}`)[0]!;
       assert.equal(after.status,"pending","续做后回到待调度");
