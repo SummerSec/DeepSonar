@@ -14,7 +14,7 @@ mock.module(new URL("./db.js", import.meta.url), {
     return [{ n: 0, paused: false }];
   } },
 });
-const { inc, observe, observeQuantileSeconds, renderMetrics } = await import("./metrics.js");
+const { inc, observe, observeQuantileBucketSeconds, observeThresholdCounts, renderMetrics } = await import("./metrics.js");
 
 test("Prometheus exports gateway database conflict counts with workload and SQLSTATE labels", async () => {
   const name = "deepsonar_gateway_db_conflict_retries_total";
@@ -101,12 +101,29 @@ test("Prometheus exports list query latency histogram with cumulative buckets (#
   assert.match(withError, /^deepsonar_api_list_query_seconds_sum\{endpoint="jobs",paginated="no",result="error"\} 705$/mu);
 });
 
-test("#1260 直方图分位按桶合并同名样本，无样本返回 null", () => {
+test("#1260 分位是桶上界近似：11s 与 27s 都落在 30s 桶，阈值计数才分得清", () => {
   const name = "deepsonar_gateway_allowance_duration_seconds";
-  assert.equal(observeQuantileSeconds(name), null, "无样本必须返回 null，不能冒充 0");
-  // 两档延迟各两条：0.2s×2（落在 0.25 桶）与 3s×2（落在 5 桶），共 4 条。
-  for (const seconds of [0.2, 0.2, 3, 3]) observe(name, seconds, { result: "ok" });
-  assert.equal(observeQuantileSeconds(name, 0.5), 0.25, "P50 取首个达到半数样本的桶上界");
-  assert.equal(observeQuantileSeconds(name, 0.95), 5, "P95 取尾部桶上界，覆盖所有 result 标签");
-  assert.equal(observeQuantileSeconds(name, 1), 5);
+  assert.equal(observeQuantileBucketSeconds(name), null, "无样本必须返回 null");
+  const empty = observeThresholdCounts(name, 15);
+  assert.deepEqual(empty, { above: 0, total: 0 }, "无样本时计数为 0，不得冒充未知");
+  for (const seconds of [0.2, 0.2, 11, 27]) observe(name, seconds, { result: "ok" });
+  const p50 = observeQuantileBucketSeconds(name, 0.5);
+  const p95 = observeQuantileBucketSeconds(name, 0.95);
+  assert.deepEqual(p95, { bucketSeconds: 30, overflow: false }, "27s 只能读到 30s 桶上界，不是精确值");
+  assert.deepEqual(p50, { bucketSeconds: 0.25, overflow: false });
+  assert.deepEqual(observeThresholdCounts(name, 15), { above: 1, total: 4 },
+    "越过 15 秒的样本数必须能分辨（11s 不算、27s 算）");
+  assert.deepEqual(observeThresholdCounts(name, 1), { above: 2, total: 4 });
+});
+
+test("#1260 分位落进 +Inf 桶时报溢出，不用 300 秒低报尾部", () => {
+  // 该直方图被本文件其他用例观测过，因此用增量断言而不是绝对值。
+  const name = "deepsonar_api_list_query_seconds";
+  const before = observeThresholdCounts(name, 300);
+  for (let i = 0; i < 100; i += 1) observe(name, 400);
+  const after = observeThresholdCounts(name, 300);
+  assert.equal(after.total - before.total, 100, "新观测 100 条必须全部计入总数");
+  assert.equal(after.above - before.above, 100, "超过 300 秒的样本必须逐条计入，不能被最大桶吸收");
+  // 95% 目标超过「≤300 秒」的累计数 → 只能报溢出，不能拿 300 秒冒充。
+  assert.deepEqual(observeQuantileBucketSeconds(name, 0.95), { bucketSeconds: null, overflow: true });
 });
