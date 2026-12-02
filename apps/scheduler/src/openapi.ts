@@ -1575,6 +1575,21 @@ const OPS: Op[] = [
               remaining_execution_ms: { type: "number", nullable: true, minimum: 0 },
             },
           },
+          completion_recovery: {
+            type: "object", nullable: true, additionalProperties: false,
+            description: "完成恢复的当前只读状态（无状态为 null）。白名单投影：状态码、唤醒上限与已用次数、截止时间、未结算效果计数与（最多 8 条）效果状态；不含原文错误、环境变量或凭据。wakes_used 为 0 只表示未派发，不等于原截止时间的收口失灵。",
+            properties: {
+              status: { type: "string", enum: ["needed", "awaiting_completion", "completion_accepted", "stop_requested", "closed"] },
+              code: { type: "string" },
+              recovery_revision: { type: "integer", minimum: 1 },
+              wake_limit: { type: "integer", minimum: 1, maximum: 100 },
+              wakes_used: { type: "integer", minimum: 0 },
+              deadline: { type: "string", format: "date-time" },
+              blocking: { type: "object", additionalProperties: false, properties: {
+                unknown: { type: "integer", minimum: 0 }, pending: { type: "integer", minimum: 0 } } },
+              truncated: { type: "boolean" }, remaining: { type: "integer", minimum: 0 },
+            },
+          },
           human_request: {
             type: "object", nullable: true, additionalProperties: false,
             required: ["event_id", "attempt_id", "created_at", "current", "payload"],

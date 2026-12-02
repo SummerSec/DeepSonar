@@ -4,6 +4,7 @@ import { observe } from "../../metrics.js";
 import { readCompletionExecutionState } from "../platform-api/completion-state.js";
 import { withWaitingExecutionStates } from "./list-execution-state.js";
 import { readHumanContinuation } from "./human-continuation-store.js";
+import { readCompletionRecoveryProjection } from "../job-attempt/recovery.js";
 import { readJobHumanRequest, redactJobHumanRequestText } from "./job-human-request.js";
 import { TaskGoalReviewRequest, normalizeTaskContract } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
@@ -611,6 +612,12 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       })
       .find((value) => value !== undefined);
     const contextDiagnostics = projectContextDiagnostics(runtimeEvidence.context ?? attemptContext ?? null);
+    // #1397：完成恢复的当前状态只读投影（严格白名单，未知/超限一律不出），
+    // 让「被阻拦未派发」与「已派发未完成」能从接口区分，而不是只能由 wakes_used=0 反推。
+    const latestAttemptId = typeof attempts[0]?.id === "string" ? String(attempts[0].id) : null;
+    const completionRecovery = latestAttemptId
+      ? await readCompletionRecoveryProjection(sql, String(job.id), latestAttemptId).catch(() => undefined)
+      : undefined;
     const canvas = canvases[0];
     const dispatchedPrompt = extractDispatchPrompt(
       String(job.type ?? ""),
@@ -625,6 +632,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       job: safeJob,
       human_request: await readJobHumanRequest(sql, String(job.id)),
       human_continuation:await readHumanContinuation(sql,String(job.id)),
+      completion_recovery: completionRecovery ?? null,
       dispatched_prompt: dispatchedPrompt || null,
       events: events.map((event) => ({
         ...event,
