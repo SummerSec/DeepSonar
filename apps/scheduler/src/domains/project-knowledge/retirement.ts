@@ -428,7 +428,7 @@ export async function sweepKnowledgeAutoRetirements(
   const startCursor = hasExplicitCursor
     ? (options.cursor && UUID_PATTERN.test(options.cursor) ? options.cursor : null)
     : (sweepCursorByScope.get(scopeKey) ?? null);
-  const policy = await readGlobalRetirementPolicy(db, now);
+  // 阈值不再在这里取全局策略：下面按项目分组后用 readRetirementPolicyForProject 解析（#1321 评审 r6）。
 
   let candidates = await db<Array<{ id: string; project_id: string; active_version_id: string }>>`
     SELECT id, project_id, active_version_id
