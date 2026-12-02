@@ -98,6 +98,13 @@ function requestDiagnostic(error, stage, signal, phase, flags) {
     else if (flags && flags.firstAbort === 'local') source = 'local_deadline';
   }
   const detailWithSource = source ? { ...detail, source } : detail;
+  // #1260: responses 计「本轮实际收到几次 /_allowance 响应」，不是发出次数——预取消与
+  // 连接失败没有响应，因此字段缺席；一旦 >=1 就写真实值，不设上限（15s 期限内天然有界），
+  // 避免「确认过多次响应」被截断成与「无响应」同形。
+  const counted = { ...detailWithSource };
+  if (flags && Number.isSafeInteger(flags.responses) && flags.responses >= 1) {
+    counted.responses = flags.responses;
+  }
   let transient = false;
   for (let current = detail; current; current = current.cause) {
     if (transientCodes.has(current.code) || ['TimeoutError','APIConnectionError','APIConnectionTimeoutError',
@@ -105,7 +112,7 @@ function requestDiagnostic(error, stage, signal, phase, flags) {
       || transientStatuses.has(current.status)) transient = true;
   }
   const prepared = ['identity','om-auth','prepare','clamp-load','clamp-call','thinking','headers','delegate'];
-  const detailWithPhase = stage === 'prepare' && prepared.includes(phase) ? { ...detailWithSource, phase } : detailWithSource;
+  const detailWithPhase = stage === 'prepare' && prepared.includes(phase) ? { ...counted, phase } : counted;
   return { version:1, stage, category:!incomplete && !permanentRequestDiagnostic(detail, signal) && transient
     ? 'transient_retryable' : 'permanent_failure', ...detailWithPhase };
 }
@@ -255,6 +262,9 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
     deadline.removeEventListener('abort', onLocalAbort);
     if (requestSignal) requestSignal.removeEventListener('abort', onCallerAbort);
   };
+  // #1260: 计数只服务失败诊断，不参与任何判定；计「收到响应」的次数。
+  let responses = 0;
+  const allowanceFlags = () => ({ firstAbort, responses });
   try {
     // 预先取消：一个请求都不发，也不把「没发出」写成有响应。
     if (requestSignal?.aborted) {
@@ -268,6 +278,8 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
       const response = await fetch(endpoint(baseUrl) + '/_allowance', {
         headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
       });
+      // 收到响应才算一次：预取消、连接失败都不加一。
+      responses += 1;
       const chunks = []; let size = 0;
       if (response.body) for await (const chunk of response.body) {
         size += chunk.length;
@@ -291,7 +303,7 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         rejection.status = response.status;
         if (type !== undefined) rejection.type = type;
         const permanentRefusal = type !== undefined && PERMANENT_ALLOWANCE_REFUSALS.has(type);
-        const detail = requestDiagnostic(rejection, 'allowance');
+        const detail = requestDiagnostic(rejection, 'allowance', undefined, undefined, allowanceFlags());
         // 明确拒绝不因 429/502 被记成瞬态：category 必须与 code 一致。
         if (permanentRefusal) detail.category = 'permanent_failure';
         const code = !permanentRefusal && transientStatuses.has(response.status)
@@ -307,7 +319,7 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         // 这里没有期限/取消证据，因此不写 source。
         const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
         rejection.status = response.status;
-        const detail = requestDiagnostic(rejection, 'allowance', signal, undefined, { localDeadline: deadline.aborted });
+        const detail = requestDiagnostic(rejection, 'allowance', undefined, undefined, allowanceFlags());
         hostFailures.set(rejection, 'PI_MAIN_BUDGET_ALLOWANCE_INVALID; diagnostic=' + JSON.stringify(detail));
         throw rejection;
       }
@@ -315,7 +327,7 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       return value;
     }
-  } catch (error) { failRequest(error, 'allowance', requestSignal, { firstAbort }); } finally { releaseAbortListeners(); }
+  } catch (error) { failRequest(error, 'allowance', requestSignal, allowanceFlags()); } finally { releaseAbortListeners(); }
 }
 
 // This authenticated, host-owned route never forwards a provider response. Error

@@ -386,6 +386,8 @@ test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成�
     assert.equal(payload.status, scenario.status, "空体/HTML 响应也必须保留 HTTP 状态");
     assert.equal(payload.category, scenario.category, `类别必须与拒绝语义一致：${scenario.expect}`);
     assert.doesNotMatch(message, /bad gateway/iu, "拒绝正文原文不得外泄（枚举 type 允许保留）");
+    // #1260：非 200 也是一次真实响应，计数按收到响应计。
+    assert.equal((payload as any).responses, 1, "一次真实响应即计一次，不因拒绝而丢失");
     assert.equal(f.calls.length, 0, "allowance 失败时不得进入 SDK 生成");
   }
 });
@@ -407,6 +409,8 @@ test("#1260 allowance 客户端 15s 期限到点即中止，诊断停在 allowan
     assert.equal("status" in detail, false, "本机期限中止不带 HTTP 状态，不能读成服务端拒绝");
     // #1262：只有「本地期限真的触发」这一条证据才给 local_deadline。
     assert.equal((detail as any).source, "local_deadline", "本地期限到期必须归类为 local_deadline");
+    // #1260：一次响应都没收到时字段必须缺席，而不是 0。
+    assert.equal("responses" in (detail as any), false, "未收到响应时不得写入 responses");
     assert.equal(events.some((e: any) => e.type === "done"), false, "不得把中止当成功");
     // 「没有 done」只能说明没成功；必须同时证明中止发生在调用模型之前。
     assert.equal(f.calls.length, 0, "客户端期限中止必须发生在调用模型之前");
@@ -431,6 +435,21 @@ test("#1262 200 但正文不可解析时保留 HTTP 状态", async () => {
   assert.match(message, /PI_MAIN_BUDGET_ALLOWANCE_INVALID/u, "解析失败必须有自己的稳定码");
   assert.match(message, /"status":200/u, "200 但不可解析也必须保留 HTTP 状态");
   assert.equal(/"source"/u.test(message), false, "解析失败不等于期限或取消，不得写来源");
+});
+
+test("#1260 409 等待期间本地期限到期：多次响应如实计数", { timeout: 45_000 }, async () => {
+  const f = await fixture({
+    allowanceStatus: 409,
+    allowanceBody: '{"error":{"type":"JOB_TOKEN_USAGE_PENDING"}}',
+  });
+  const events = await f.request();
+  const detail = diagnostic(events) as any;
+  assert.equal(detail.stage, "allowance");
+  assert.equal(detail.source, "local_deadline", "等待期间到期同样归因为本地期限");
+  // 409 会被重查到整轮期限：多次响应必须如实计数，且不能被截断成缺席。
+  assert.ok(Number.isSafeInteger(detail.responses) && detail.responses >= 2, "多次响应必须如实计数");
+  assert.equal("deadline_hits" in detail, false, "期限命中由 source 表达，不再重复计数");
+  assert.equal("status" in detail, false, "本地期限中止不带 HTTP 状态");
 });
 
 test("#1262 预先取消的信号一个请求都不发，也归因为 caller_abort", { timeout: 20_000 }, async () => {
