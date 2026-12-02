@@ -274,9 +274,12 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
       throw cancelled;
     }
     const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
+    // #1260：额度查询自身的标识；重查（409 等待/继续）带上 retry-of，服务端才能区分首次与重查。
+    const allowanceQueryId = randomUUID();
     for (;;) {
       const response = await fetch(endpoint(baseUrl) + '/_allowance', {
-        headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
+        headers: { authorization: 'Bearer ' + token, 'x-deepsonar-request-id': allowanceQueryId,
+          ...(responses > 0 ? { 'x-deepsonar-retry-of': allowanceQueryId } : {}) }, redirect: 'manual', signal,
       });
       // 收到响应才算一次：预取消、连接失败都不加一。
       responses += 1;

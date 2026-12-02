@@ -459,5 +459,10 @@ test("#1262 无 HTTP 状态时只投影有明确证据的来源枚举", () => {
   assert.ok(source.includes("flags.responses >= 1"), "没有真实响应时不得写 0");
   assert.equal(/flags\.responses <= /u.test(source), false, "计数字段不设上限，避免截断与缺席混淆");
   assert.ok(/const response = await fetch\([\s\S]{0,400}?responses \+= 1;/u.test(source), "计数必须在收到响应之后");
+  // #1389 r2：额度重查由客户端自己声明 retry-of，服务端 attempt=retry 维度才真正可用。
+  assert.ok(source.includes("const allowanceQueryId = randomUUID()"), "额度查询必须有稳定的本轮标识");
+  assert.ok(source.includes("'x-deepsonar-request-id': allowanceQueryId"), "首次查询要带 request-id");
+  assert.ok(source.includes("'x-deepsonar-retry-of': allowanceQueryId"), "重查要带 retry-of");
+  assert.ok(/responses > 0 \? \{ 'x-deepsonar-retry-of'/u.test(source), "只有重查才声明 retry-of");
   assert.ok(!source.includes("signal.aborted) source"), "不得按抓到的 aborted 快照猜来源");
 });
