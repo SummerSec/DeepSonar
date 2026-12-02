@@ -24,6 +24,8 @@ interface PageFixture {
   initialUrl?: string;
   factsSummaryError?: string | null;
   findingsSummaryError?: string | null;
+  onFactsSummary?: (canvasId: string) => Promise<CanvasFactsSummary>;
+  onFindingsSummary?: (projectId: string) => Promise<ProjectFindingsSummary>;
 }
 
 function summarizeFacts(canvasId: string, facts: readonly FactSummary[]): CanvasFactsSummary {
@@ -295,10 +297,12 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
       next_cursor: null,
     }),
     factsSummary: async (canvasId: string): Promise<CanvasFactsSummary> => {
+      if (fixture.onFactsSummary) return fixture.onFactsSummary(canvasId);
       if (fixture.factsSummaryError) throw new Error(fixture.factsSummaryError);
       return summarizeFacts(canvasId, fixture.facts);
     },
     projectFindingsSummary: async (projectId: string): Promise<ProjectFindingsSummary> => {
+      if (fixture.onFindingsSummary) return fixture.onFindingsSummary(projectId);
       if (fixture.findingsSummaryError) throw new Error(fixture.findingsSummaryError);
       return summarizeFindings(projectId, fixture.findings);
     },
@@ -511,6 +515,107 @@ test("#1359 顶部范围条不泄漏原始 JSON，且非 succeeded 报告不误�
     await env.flush();
     const expandedText = doc.body.textContent ?? "";
     assert.doesNotMatch(expandedText, /\{"software"|\{"required_checks"|\{"allow_egress"|\{\}/u, "展开范围条后仍不得泄漏原始 JSON");
+  } finally {
+    await env.cleanup();
+  }
+});
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("#1359 同任务并发轮询乱序返回：延迟的旧成功响应与旧失败异常均不得覆盖更新后的统计", async (context) => {
+  const facts: FactSummary[] = [makeFact("fact-01", { verification_status: "needs_human" })];
+  const findings: FindingSummary[] = [makeFinding("f1", { verify_status: "pending" })];
+
+  const factsQueue: Deferred<CanvasFactsSummary>[] = [];
+  const findingsQueue: Deferred<ProjectFindingsSummary>[] = [];
+  let factsCalls = 0;
+  let findingsCalls = 0;
+
+  const env = await mountTaskCanvasPage(context, {
+    findings,
+    facts,
+    onFactsSummary: (canvasId) => {
+      factsCalls += 1;
+      if (factsCalls === 1 || factsCalls === 3) {
+        const d = deferred<CanvasFactsSummary>();
+        factsQueue.push(d);
+        return d.promise;
+      }
+      return Promise.resolve(summarizeFacts(canvasId, facts));
+    },
+    onFindingsSummary: (projectId) => {
+      findingsCalls += 1;
+      if (findingsCalls === 1 || findingsCalls === 3) {
+        const d = deferred<ProjectFindingsSummary>();
+        findingsQueue.push(d);
+        return d.promise;
+      }
+      return Promise.resolve(summarizeFindings(projectId, findings));
+    },
+  });
+
+  try {
+    const doc = env.dom.window.document;
+    // 第 1 次请求挂起中；此时数据更新为 0，随后第 2 次轮询先成功返回 0
+    assert.equal(factsCalls, 1);
+    assert.equal(findingsCalls, 1);
+    const staleSuccessFacts = factsQueue[0];
+    const staleSuccessFindings = findingsQueue[0];
+
+    facts[0] = { ...facts[0], verification_status: "verified" };
+    findings[0] = { ...findings[0], verify_status: "confirmed" };
+    await env.tick();
+    assert.equal(factsCalls, 2);
+    assert.equal(findingsCalls, 2);
+    assert.equal(statValue(findStatCard(doc, "待人工")), "0", "较新的第 2 次响应应将待人工更新为 0");
+    assert.equal(statValue(findStatCard(doc, "待验证")), "0", "较新的第 2 次响应应将待验证更新为 0");
+    assert.equal(statValue(findStatCard(doc, "已确认")), "1", "较新的第 2 次响应应将已确认更新为 1");
+
+    // 延迟的第 1 次旧请求此时才返回旧的 1，不得把卡片回退为 1
+    await act(async () => {
+      staleSuccessFacts.resolve(summarizeFacts("task-a", [makeFact("fact-01", { verification_status: "needs_human" })]));
+      staleSuccessFindings.resolve(summarizeFindings("project-a", [makeFinding("f1", { verify_status: "pending" })]));
+    });
+    await env.flush();
+    assert.equal(statValue(findStatCard(doc, "待人工")), "0", "迟到的旧成功响应不得覆盖较新的待人工计数 0");
+    assert.equal(statValue(findStatCard(doc, "待验证")), "0", "迟到的旧成功响应不得覆盖较新的待验证计数 0");
+    assert.equal(statValue(findStatCard(doc, "已确认")), "1", "迟到的旧成功响应不得覆盖较新的已确认计数 1");
+
+    // 第 3 次请求挂起，第 4 次请求先返回最新成功值 0；之后第 3 次旧请求 reject，也不得把卡片打成「暂不可用」
+    await env.tick();
+    assert.equal(factsCalls, 3);
+    assert.equal(findingsCalls, 3);
+    const staleErrorFacts = factsQueue[1];
+    const staleErrorFindings = findingsQueue[1];
+
+    await env.tick();
+    assert.equal(factsCalls, 4);
+    assert.equal(findingsCalls, 4);
+    assert.equal(statValue(findStatCard(doc, "待人工")), "0");
+    assert.equal(statValue(findStatCard(doc, "待验证")), "0");
+
+    await act(async () => {
+      staleErrorFacts.reject(new Error("HTTP 504 stale timeout"));
+      staleErrorFindings.reject(new Error("HTTP 504 stale timeout"));
+    });
+    await env.flush();
+    assert.equal(statValue(findStatCard(doc, "待人工")), "0", "迟到的旧请求失败不得将已更新的待人工计数闪成暂不可用");
+    assert.equal(statValue(findStatCard(doc, "待验证")), "0", "迟到的旧请求失败不得将已更新的待验证计数闪成暂不可用");
+    assert.equal(statValue(findStatCard(doc, "已确认")), "1", "迟到的旧请求失败不得清空已确认计数");
   } finally {
     await env.cleanup();
   }

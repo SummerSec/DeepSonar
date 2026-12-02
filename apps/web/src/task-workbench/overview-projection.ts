@@ -19,30 +19,34 @@ export function useTaskOverviewStats(projectId: string | undefined, canvasId: st
   useEffect(() => {
     if (!projectId || !canvasId) return;
     let stop = false;
+    let factsSeq = 0;
+    let findingsSeq = 0;
     setFactsSummary(null);
     setFactsSummaryError(null);
     setFindingsSummary(null);
     setFindingsSummaryError(null);
     const tick = () => {
+      const fSeq = ++factsSeq;
       api.factsSummary(canvasId)
         .then((summary) => {
-          if (stop) return;
+          if (stop || fSeq !== factsSeq) return;
           setFactsSummary(summary);
           setFactsSummaryError(null);
         })
         .catch((e) => {
-          if (stop) return;
+          if (stop || fSeq !== factsSeq) return;
           setFactsSummary(null);
           setFactsSummaryError(e instanceof Error ? e.message : String(e));
         });
+      const dSeq = ++findingsSeq;
       api.projectFindingsSummary(projectId, { canvas_id: canvasId })
         .then((summary) => {
-          if (stop) return;
+          if (stop || dSeq !== findingsSeq) return;
           setFindingsSummary(summary);
           setFindingsSummaryError(null);
         })
         .catch((e) => {
-          if (stop) return;
+          if (stop || dSeq !== findingsSeq) return;
           setFindingsSummary(null);
           setFindingsSummaryError(e instanceof Error ? e.message : String(e));
         });
