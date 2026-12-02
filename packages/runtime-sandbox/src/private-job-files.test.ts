@@ -349,13 +349,13 @@ test("#1311 非法文件名只报个数，不把名字写进错误", async () =>
       && !error.message.includes("secret-name-xyz"));
 });
 
-test("#1311 宿主启动、写入与读流异常都归为协议异常，不带原始文本", async () => {
+test("#1311 宿主启动、写入与读流异常归为传输不可达，不带原始文本", async () => {
   const secret = "{{SECRET_x3j5vp7q}}";
   const protocolError = (message: string, operation: string) => ({
     message,
     check: (error: Error) => {
       assert.match(error.message,
-        new RegExp(`^PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=${operation} detail=exited=false,stderr_present=false$`, "u"));
+        new RegExp(`^PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=${operation} detail=exited=false,stderr_present=false$`, "u"));
       assert.ok(!error.message.includes(secret), "不得带出宿主原始文本");
       return true;
     },
@@ -481,4 +481,40 @@ test("#1311 截止时间只允许收紧，不接受放宽到 15 秒以上", () =
   assert.equal(privateFilesDeadlineMs({ DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS: "60000" }), 15_000);
   assert.equal(privateFilesDeadlineMs({ DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS: "100" }), 100);
   assert.equal(privateFilesDeadlineMs({}), 15_000);
+});
+
+/** #1394：按调用次序返回不同输出的宿主替身，并记录实际调用次数。 */
+function sequencedHost(outputs: Array<Array<Record<string, unknown>>>): { host: RuntimeHost; runs: () => number } {
+  let runs = 0;
+  // SAFETY: 只用到 runAsync 一个方法，测试替身无需实现 RuntimeHost 的其余能力。
+  const host = { runAsync: async () => {
+    const chunks = outputs[Math.min(runs, outputs.length - 1)]!;
+    runs += 1;
+    return {
+      async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk; },
+      write: async () => {},
+      kill: async () => {},
+    };
+  } } as unknown as RuntimeHost;
+  return { host, runs: () => runs };
+}
+
+test("#1394 缺 exit 帧不重试：未知写入结果不得自动重复 create", async () => {
+  // 该合成帧只证明没收到结束通知，不证明宿主未执行或未落盘；create 在成功回执前已写凭据，
+  // 因此在未知写入结果后不自动重试，只保留脱敏归因。
+  const { host, runs } = sequencedHost([[{ type: "stdout", chunk: '{"partial":1}\n' }]]);
+  await assert.rejects(
+    materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" }),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create/u,
+  );
+  assert.equal(runs(), 1, "未知写入结果后不得自动重试");
+});
+
+test("#1394 有 exit 帧但输出不符属真实协议不符，不重试", async () => {
+  const { host, runs } = sequencedHost([[{ type: "stdout", chunk: "not-ok\n" }, { type: "exit", exitCode: 0 }]]);
+  await assert.rejects(
+    materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" }),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=create detail=exited=true/u,
+  );
+  assert.equal(runs(), 1, "协议不符不得被当成传输抖动重试");
 });

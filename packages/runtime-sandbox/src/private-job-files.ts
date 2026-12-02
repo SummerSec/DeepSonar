@@ -184,7 +184,7 @@ export function privateCredentialEnvironment(
  * 按完整文件值替换挡不住片段化或结构化凭据，截断也不是脱敏。
  */
 function privateFilesRejected(
-  reason: "exit_nonzero" | "stdout_too_long" | "protocol_unexpected" | "timeout" | "invalid_names",
+  reason: "exit_nonzero" | "stdout_too_long" | "protocol_unexpected" | "transport_unreachable" | "timeout" | "invalid_names",
   operation: "create" | "check" | "cleanup" | "pi-auth",
   detail?: { exit?: number | null; length?: number; exited?: boolean; stderr_present?: boolean; timeout_ms?: number; count?: number },
 ): Error {
@@ -260,9 +260,15 @@ async function runPrivateFileProtocol(
             stderrSeen = true;
           }
         }
-        if (!exited || output !== "ok\n") {
+        // #1394：没有 exit 帧 = 宿主没跑完（冷启动握手超时/流提前结束），属传输类；
+        // 有 exit 帧但输出不符才是真正的协议不符。两者归因必须分开。
+        if (!exited) {
+          throw privateFilesRejected("transport_unreachable", operation,
+            { exited: false, stderr_present: stderrSeen });
+        }
+        if (output !== "ok\n") {
           throw privateFilesRejected("protocol_unexpected", operation,
-            { exited, stderr_present: stderrSeen });
+            { exited: true, stderr_present: stderrSeen });
         }
       })();
       await Promise.all([consume, process.write(`${JSON.stringify(files)}\n`)]);
@@ -277,7 +283,8 @@ async function runPrivateFileProtocol(
     void killOnce();
     // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
     if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
-    throw privateFilesRejected("protocol_unexpected", operation,
+    // 宿主启动失败、写入失败、读写流中断都在这里：同属传输类，不再冒充协议不符。
+    throw privateFilesRejected("transport_unreachable", operation,
       { exited: false, stderr_present: stderrSeen });
   } finally {
     settled = true;
@@ -293,6 +300,8 @@ export async function materializePrivateJobFiles(host: RuntimeHost, files: Recor
   }
   const identity = randomUUID();
   const directory = `/workspace/.deepsonar-credentials-${identity}`;
+  // #1394：缺 exit 帧只证明没收到结束通知，不能证明宿主未执行/未落盘；
+  // create 在成功回执前已写凭据，因此不在未知写入结果后自动重试，只保留脱敏归因。
   await runPrivateFileProtocol(host, "create", identity, files);
   const entries = Object.fromEntries(names.map(name => [name, ""]));
   return {
