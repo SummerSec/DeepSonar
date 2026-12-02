@@ -108,7 +108,7 @@ export const ReviewProjectKnowledgePayload = z.object({
 }).strict();
 export const RecordKnowledgeFeedbackPayload = z.object({
   usage_ref: uuid, outcome: z.enum(["success", "failure", "inapplicable"]), evidence_refs: z.array(KnowledgeSourceRef).min(1).max(20),
-  next_action: z.enum(["reuse", "reevaluate", "revise", "merge", "retire"]), reason: text(2000),
+  next_action: z.enum(["reuse", "reevaluate", "revise", "merge", "retire"]), reason: text(2000).regex(/\S/u),
 }).strict();
 export const GetKnowledgeReceiptPayload = z.object({ receipt_ref: uuid.optional(), idempotency_key: uuid.optional() }).strict()
   .refine((input) => Number(Boolean(input.receipt_ref)) + Number(Boolean(input.idempotency_key)) === 1, { message: "Exactly one receipt reference required" });

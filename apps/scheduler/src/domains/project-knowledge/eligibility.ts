@@ -19,6 +19,23 @@ export type EffectiveAt = { at: Date; provisional: boolean };
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 
+export const KNOWLEDGE_RETIRE_NEGATIVE_TASKS = 5;
+export const KNOWLEDGE_RETIRE_IDLE_DAYS = 365;
+export const KNOWLEDGE_RETIRE_GRACE_DAYS = 30;
+export const KNOWLEDGE_RETIRE_BOUNDS = Object.freeze({
+  negativeTasks: { min: 1, max: 1000, default: KNOWLEDGE_RETIRE_NEGATIVE_TASKS },
+  idleDays: { min: 1, max: 3650, default: KNOWLEDGE_RETIRE_IDLE_DAYS },
+  graceDays: { min: 1, max: 365, default: KNOWLEDGE_RETIRE_GRACE_DAYS },
+});
+
+export function isValidRetirementEffectiveAt(value: unknown, now: Date = new Date()): value is string {
+  if (typeof value !== "string" || !ISO_DATE.test(value.trim())) return false;
+  const text = value.trim();
+  const at = new Date(text);
+  // 回读一致才算合法：`2026-02-30` 这类值能被 Date 接受但会滚到 3 月，正则与非 NaN 都拦不住。
+  return !Number.isNaN(at.getTime()) && at.toISOString() === text && at.getTime() <= now.getTime();
+}
+
 /**
  * #1321：把「规则启用日」从写死的常量改成可核实的记录。
  *
@@ -27,24 +44,44 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
  * 未来时间不能当启用日，否则闲置天数会凭空变大。
  */
 export function resolveRetirementEffectiveAt(value: unknown, now: Date = new Date()): EffectiveAt {
-  if (typeof value === "string" && ISO_DATE.test(value.trim())) {
-    const text = value.trim();
-    const at = new Date(text);
-    // 回读一致才算合法：`2026-02-30` 这类值能被 Date 接受但会滚到 3 月，正则与非 NaN 都拦不住。
-    if (!Number.isNaN(at.getTime()) && at.toISOString() === text && at.getTime() <= now.getTime()) {
-      return { at, provisional: false };
-    }
+  if (isValidRetirementEffectiveAt(value, now)) {
+    return { at: new Date(value.trim()), provisional: false };
   }
   return { at: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT, provisional: true };
 }
-export const KNOWLEDGE_RETIRE_NEGATIVE_TASKS = 5;
-export const KNOWLEDGE_RETIRE_IDLE_DAYS = 365;
+
+export type RetirementPolicy = {
+  effectiveAt: EffectiveAt;
+  negativeTasksThreshold: number;
+  idleDaysThreshold: number;
+  graceDays: number;
+};
+
+function resolveBoundedInt(value: unknown, bound: { min: number; max: number; default: number }): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= bound.min && value <= bound.max
+    ? value
+    : bound.default;
+}
+
+/** #1321：从 `global_settings.rules_json` 解析全局淘汰策略，缺省或异常值 fail closed 回退默认值。 */
+export function resolveRetirementPolicy(
+  rulesJson: Record<string, unknown> | null | undefined,
+  now: Date = new Date(),
+): RetirementPolicy {
+  const rules = rulesJson && typeof rulesJson === "object" && !Array.isArray(rulesJson) ? rulesJson : {};
+  return {
+    effectiveAt: resolveRetirementEffectiveAt(rules.knowledge_retirement_enabled_at, now),
+    negativeTasksThreshold: resolveBoundedInt(rules.knowledge_retirement_negative_tasks, KNOWLEDGE_RETIRE_BOUNDS.negativeTasks),
+    idleDaysThreshold: resolveBoundedInt(rules.knowledge_retirement_idle_days, KNOWLEDGE_RETIRE_BOUNDS.idleDays),
+    graceDays: resolveBoundedInt(rules.knowledge_retirement_grace_days, KNOWLEDGE_RETIRE_BOUNDS.graceDays),
+  };
+}
 
 export type IdleStatus = "elapsed" | "not_elapsed" | "unproven";
 
 export type EligibilityInput = {
   negativeDistinctTasks: number;
-  /** 活跃版本的落地时间；缺失表示无法定位，按未证实处理。 */
+  /** 活跃版本（或其润色队列起点）的落地时间；缺失表示无法定位，按未证实处理。 */
   versionCreatedAt: Date | null;
   /**
    * 最近一次显式「成功」评价的**记录时间**（feedback_json.recorded_at，不是 usages.created_at
@@ -55,6 +92,10 @@ export type EligibilityInput = {
   hasFeedback: boolean;
   /** 启用日来源；缺省时回退常量并标未核实（见 resolveRetirementEffectiveAt）。 */
   effectiveAt?: EffectiveAt;
+  /** 全局闲置阈值（天）；缺省为 365。 */
+  idleDaysThreshold?: number;
+  /** 宽限期内最近一次恢复时间；把闲置起算点推后，避免恢复后立即被再次自动下架。 */
+  restoredAt?: Date | null;
   now?: Date;
 };
 
@@ -78,10 +119,12 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
     at: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT,
     provisional: KNOWLEDGE_RETIREMENT_EFFECTIVE_AT_PROVISIONAL,
   };
-  // 起算点必须纳入「最后一次显式成功评价」：昨天刚被成功使用的版本不能算闲置（评审 r5）。
+  const idleDaysThreshold = input.idleDaysThreshold ?? KNOWLEDGE_RETIRE_IDLE_DAYS;
+  // 起算点必须纳入「最后一次显式成功评价」与「最近一次恢复时间」：刚成功使用或刚恢复的版本不能算闲置。
   const candidates: number[] = [effective.at.getTime()];
   if (input.versionCreatedAt) candidates.push(input.versionCreatedAt.getTime());
   if (input.lastSuccessAt) candidates.push(input.lastSuccessAt.getTime());
+  if (input.restoredAt) candidates.push(input.restoredAt.getTime());
   const anchor = input.versionCreatedAt || input.lastSuccessAt
     ? new Date(Math.max(...candidates))
     : null;
@@ -91,13 +134,49 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
   const provisional = effective.provisional;
   // 门槛是「有显式成功评价」（采用证据），不是「有任何反馈」：只读过或只提过建议都不算采用（评审 r5）。
   const idleStatus: IdleStatus = provisional || anchor === null || input.lastSuccessAt === null
-    ? "unproven" : idleDays !== null && idleDays >= KNOWLEDGE_RETIRE_IDLE_DAYS ? "elapsed" : "not_elapsed";
+    ? "unproven" : idleDays !== null && idleDays >= idleDaysThreshold ? "elapsed" : "not_elapsed";
   return {
     negative_distinct_tasks: input.negativeDistinctTasks,
     last_success_feedback_at: input.lastSuccessAt ? input.lastSuccessAt.toISOString() : null,
     idle_status: idleStatus,
     idle_days: idleDays,
     idle_basis: effective.provisional ? "provisional" : "confirmed",
-
   };
+}
+
+export type GraceWindow = {
+  retired_at: string;
+  grace_days: number;
+  grace_until: string;
+  in_grace_period: boolean;
+};
+
+/** #1321：计算下架后的宽限期（默认 30 天）；仅用于保护期与可恢复性判定，不授权物理删除。 */
+export function computeGraceWindow(retiredAt: Date, graceDays: number = KNOWLEDGE_RETIRE_GRACE_DAYS, now: Date = new Date()): GraceWindow {
+  const safeDays = resolveBoundedInt(graceDays, KNOWLEDGE_RETIRE_BOUNDS.graceDays);
+  const until = new Date(retiredAt.getTime() + safeDays * DAY_MS);
+  return {
+    retired_at: retiredAt.toISOString(),
+    grace_days: safeDays,
+    grace_until: until.toISOString(),
+    in_grace_period: now.getTime() <= until.getTime(),
+  };
+}
+
+/**
+ * #1321：规范化知识实质正文，用于区分「仅润色（改标题/关键词/空白）」与「实质修订」。
+ * 润色不清空旧版本的负评票与闲置起点；实质修订开启新一轮版本评价。
+ */
+export function normalizeKnowledgeBody(candidate: {
+  kind: "memory" | "skill";
+  content?: string;
+  files?: Record<string, string>;
+}): string {
+  const collapse = (text: string) => text.replace(/\s+/gu, " ").trim();
+  if (candidate.kind === "memory") {
+    return JSON.stringify({ kind: "memory", content: collapse(candidate.content ?? "") });
+  }
+  const files = candidate.files ?? {};
+  const entries = Object.keys(files).sort().map((path) => [path, collapse(files[path] ?? "")]);
+  return JSON.stringify({ kind: "skill", files: entries });
 }

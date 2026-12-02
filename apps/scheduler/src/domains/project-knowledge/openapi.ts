@@ -21,10 +21,10 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
     type: "object", additionalProperties: false, required: ["candidate_ref"],
     properties: { candidate_ref: { type: "string", pattern: "^[a-f0-9]{64}$" } },
   }),
-  get(prefix, "项目知识目录（包含候选和历史状态，无人工激活入口；每项附带当前版本短文摘要 summary 与按该版本聚合的 feedback 计数，含 unrated，零记录时各计数为 0；每项另附只读 eligibility（挂在条目上、不在 versions 内）：negative_distinct_tasks=建议下架的独立根任务数（failure+next_action=retire+有效原因，按 budgets 根任务去重）、last_success_feedback_at=显式成功评价的记录时间（不是采用时间）、idle_status=unproven|not_elapsed|elapsed、idle_days、idle_basis=provisional|confirmed；本接口不产出下架结论、不写库）", { ...page, kind: { type: "string", enum: ["memory", "skill"] }, status: { type: "string", enum: ["draft", "active", "stale", "retired", "revoked"] }, query: { type: "string", maxLength: 200 } }),
+  get(prefix, "项目知识目录（包含候选和历史状态，无人工激活入口；每项附带当前版本短文摘要 summary 与按该版本聚合的 feedback 计数，含 unrated，零记录时各计数为 0；每项另附只读 eligibility（挂在条目上、不在 versions 内）：negative_distinct_tasks=建议下架的独立根任务数（failure+next_action=retire+有效原因，按 budgets 根任务去重，润色版本延续原票）、last_success_feedback_at=显式成功评价的记录时间、idle_status=unproven|not_elapsed|elapsed（受全局规则阈值控制）、idle_days、idle_basis=provisional|confirmed；GET 仅只读投影，不写库）", { ...page, kind: { type: "string", enum: ["memory", "skill"] }, status: { type: "string", enum: ["draft", "active", "stale", "retired", "revoked"] }, query: { type: "string", maxLength: 200 } }),
   { ...get(prefix + "/receipts", "按原 Job 读取持久操作回执，适用于终态与重启后", { ...page, job_id: { type: "string", format: "uuid" } }), requiredQuery: ["job_id"] },
   get(prefix + "/receipts/{receiptId}", "读取项目范围内持久回执"),
-  get(prefix + "/{itemId}", "知识详情、版本、来源、评测审查和使用记录；eligibility 挂在详情顶层（口径同目录接口：negative_distinct_tasks、last_success_feedback_at、idle_status、idle_days、idle_basis；只读、不产出下架结论），versions 每项不重复携带"),
+  get(prefix + "/{itemId}", "知识详情、版本、来源、评测审查和使用记录；eligibility 挂在详情顶层（口径同目录接口，只读不写库）；已下架条目另附只读 retirement 投影（retired_reason、宽限期 grace、restorable、protected_references 与 deletion_enabled=false）"),
   get(prefix + "/{itemId}/versions", "分页读取历史版本", page),
   get(version + "/feedback", "某版本的评价计数与明细（时间倒序；outcome=success|failure|inapplicable|unrated，unrated 表示读过但未分类评价；只有所属项目可读，来源引用保持不透明）", { ...page, outcome: { type: "string", enum: ["success", "failure", "inapplicable", "unrated"] } }),
   get(version, "读取知识精确版本（来源项目管理权限）"),
@@ -60,7 +60,10 @@ export const KNOWLEDGE_MANAGEMENT_OPERATIONS: Op[] = [
   post(prefix + "/{itemId}/archive", "项目操作员下架知识（retired + archived_by_user），不删除历史版本", {
     type: "object", additionalProperties: false, properties: {},
   }),
-  post(prefix + "/{itemId}/restore", "只恢复被用户下架的条目；评测淘汰与撤回不可恢复", {
-    type: "object", additionalProperties: false, properties: {},
+  post(prefix + "/{itemId}/restore", "恢复用户下架或在宽限期内的自动下架条目（写持久恢复审计并推进恢复锚点）；超宽限期、评测淘汰与安全撤回不可恢复", {
+    type: "object", additionalProperties: false,
+    properties: {
+      reason: { type: "string", minLength: 1, maxLength: 2000, description: "可选的恢复说明，写入持久审计" },
+    },
   }),
 ];

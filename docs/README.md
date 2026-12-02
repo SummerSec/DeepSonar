@@ -4,6 +4,7 @@
 #1219 第四阶段第 3 步（2026-11-27）：项目批量整理整链删除——业务 Job 终态不再登记来源，`automatic` / `collector` / `collector-sources` / `collection-policy` / `source-retry` 一并移除，活动页 `collection` 字段下线；`GET /projects/:id/knowledge/backfill` 保留为只读历史入口（不再判定资格、不触发整理），旧 `knowledge:project:` 批次不再派发新 Job（无 assignment 的按退役结束，已有 assignment 的由终态回调收尾），现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。详见 [项目知识专题](PROJECT_KNOWLEDGE.md#来源登记与项目批量整理已退役)。
 
 
+- 2026-12-02：项目知识落地按版本评价与自动下架（#1321）——全局阈值统一由 `global_settings.rules_json` 管理（默认 5 个独立根任务负评 / 365 天闲置 / 30 天宽限期，项目设置拒绝覆盖）；`record_knowledge_feedback` 拒绝缺失或纯空白 `reason` 并允许补交；润色不清空旧票、并发实质修订保护新版本不被旧版本负评误下架；宽限期与引用保护分离下架和物理清理（`deletion_enabled=false`），宽限期内支持受管恢复；详见 [项目知识](./PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
 - 2026-11-26：项目知识补齐人类维护入口（#1256）——操作员可直接新建/编辑/下架/恢复条目，人类版本用 `created_by_type=human` 记录作者，评测淘汰与安全撤回不可恢复；详见 [项目知识](./PROJECT_KNOWLEDGE.md#人类维护入口12562026-11-26)。schema 80 只把版本的 `creator_job_id/creator_attempt_id` 改成可空并新增作者列，非空库仍需受控重建。
 
 研究去重改为项目作用域（#1294）：同一漏洞在不同 canvas 重复上报会合并到同一 canonical / cluster，`finding_dedupe_clusters.canvas_id` 只作溯源；口径见 [Finding 来源身份](../docs/architecture/08-data-architecture.md#finding-来源身份770-a)。

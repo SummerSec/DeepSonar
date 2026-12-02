@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { KNOWLEDGE_RETIREMENT_EFFECTIVE_AT, knowledgeEligibility, resolveRetirementEffectiveAt } from "./eligibility.js";
+import { RecordKnowledgeFeedbackPayload } from "@deepsonar/shared-types";
+import {
+  computeGraceWindow,
+  KNOWLEDGE_RETIRE_GRACE_DAYS,
+  KNOWLEDGE_RETIRE_IDLE_DAYS,
+  KNOWLEDGE_RETIRE_NEGATIVE_TASKS,
+  KNOWLEDGE_RETIREMENT_EFFECTIVE_AT,
+  knowledgeEligibility,
+  normalizeKnowledgeBody,
+  resolveRetirementEffectiveAt,
+  resolveRetirementPolicy,
+} from "./eligibility.js";
 
 const day = 86_400_000;
 const at = (iso: string) => new Date(iso);
@@ -165,4 +176,95 @@ test("#1321 会滚到下个月的非法日期也必须回退", () => {
     const got = resolveRetirementEffectiveAt(bad, now);
     assert.equal(got.provisional, true, bad + " 不得被当成合法启用日");
   }
+});
+
+test("#1321 resolveRetirementPolicy 解析全局阈值并对非法/缺省值 fail closed 回退默认", () => {
+  const now = new Date("2027-06-01T00:00:00.000Z");
+  const defaults = resolveRetirementPolicy(null, now);
+  assert.equal(defaults.effectiveAt.provisional, true);
+  assert.equal(defaults.negativeTasksThreshold, KNOWLEDGE_RETIRE_NEGATIVE_TASKS);
+  assert.equal(defaults.idleDaysThreshold, KNOWLEDGE_RETIRE_IDLE_DAYS);
+  assert.equal(defaults.graceDays, KNOWLEDGE_RETIRE_GRACE_DAYS);
+
+  const custom = resolveRetirementPolicy({
+    knowledge_retirement_enabled_at: "2026-01-01T00:00:00.000Z",
+    knowledge_retirement_negative_tasks: 3,
+    knowledge_retirement_idle_days: 90,
+    knowledge_retirement_grace_days: 14,
+  }, now);
+  assert.equal(custom.effectiveAt.provisional, false);
+  assert.equal(custom.negativeTasksThreshold, 3);
+  assert.equal(custom.idleDaysThreshold, 90);
+  assert.equal(custom.graceDays, 14);
+
+  const invalid = resolveRetirementPolicy({
+    knowledge_retirement_enabled_at: "2099-01-01T00:00:00.000Z",
+    knowledge_retirement_negative_tasks: 0,
+    knowledge_retirement_idle_days: -5,
+    knowledge_retirement_grace_days: 9999,
+  }, now);
+  assert.equal(invalid.effectiveAt.provisional, true);
+  assert.equal(invalid.negativeTasksThreshold, 5);
+  assert.equal(invalid.idleDaysThreshold, 365);
+  assert.equal(invalid.graceDays, 30);
+});
+
+test("#1321 全局自定义闲置阈值与恢复锚点生效", () => {
+  const enabledAt = new Date("2026-01-01T00:00:00.000Z");
+  const effectiveAt = { at: enabledAt, provisional: false };
+  const base = {
+    negativeDistinctTasks: 0,
+    versionCreatedAt: enabledAt,
+    lastSuccessAt: enabledAt,
+    hasFeedback: true,
+    effectiveAt,
+    idleDaysThreshold: 30,
+  };
+  assert.equal(knowledgeEligibility({ ...base, now: new Date(enabledAt.getTime() + 29 * day) }).idle_status, "not_elapsed");
+  assert.equal(knowledgeEligibility({ ...base, now: new Date(enabledAt.getTime() + 30 * day) }).idle_status, "elapsed");
+  // 恢复后把闲置起算点推到 restoredAt，避免恢复后立即再次闲置下架。
+  const restored = knowledgeEligibility({
+    ...base,
+    restoredAt: new Date(enabledAt.getTime() + 25 * day),
+    now: new Date(enabledAt.getTime() + 30 * day),
+  });
+  assert.equal(restored.idle_days, 5);
+  assert.equal(restored.idle_status, "not_elapsed");
+});
+
+test("#1321 computeGraceWindow 与 normalizeKnowledgeBody 语义正确", () => {
+  const retiredAt = new Date("2027-01-01T00:00:00.000Z");
+  const inside = computeGraceWindow(retiredAt, 30, new Date(retiredAt.getTime() + 29 * day));
+  assert.equal(inside.in_grace_period, true);
+  assert.equal(inside.grace_days, 30);
+  const expired = computeGraceWindow(retiredAt, 30, new Date(retiredAt.getTime() + 30 * day + 1));
+  assert.equal(expired.in_grace_period, false);
+
+  assert.equal(
+    normalizeKnowledgeBody({ kind: "memory", content: "  A   line\n\tB  " }),
+    normalizeKnowledgeBody({ kind: "memory", content: "A line B" }),
+    "仅空白变化属于润色",
+  );
+  assert.notEqual(
+    normalizeKnowledgeBody({ kind: "memory", content: "结论 A" }),
+    normalizeKnowledgeBody({ kind: "memory", content: "结论 B" }),
+    "实质内容变化必须区分",
+  );
+  assert.equal(
+    normalizeKnowledgeBody({ kind: "skill", files: { "SKILL.md": "a  b", "references/x.md": "1\n2" } }),
+    normalizeKnowledgeBody({ kind: "skill", files: { "references/x.md": "1 2", "SKILL.md": "a b" } }),
+  );
+});
+
+test("#1321 RecordKnowledgeFeedbackPayload 拒绝缺失或纯空白 reason", () => {
+  const id = "00000000-0000-4000-8000-000000000001";
+  const base = {
+    usage_ref: id,
+    outcome: "failure" as const,
+    next_action: "retire" as const,
+    evidence_refs: [{ kind: "fact" as const, ref: id, content_hash: "a".repeat(64) }],
+  };
+  assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "" }).success, false);
+  assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "   \n\t  " }).success, false);
+  assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "实测与当前协议不符" }).success, true);
 });
