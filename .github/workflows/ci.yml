@@ -1081,7 +1081,16 @@ jobs:
           docker exec ds-native-summary-db pg_isready -U postgres
           sidecar="$(grep -oE 'docker\.io/opensandbox/egress@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)"
           docker pull "$sidecar"
-          docker compose -p ds-native-summary -f deploy/docker-compose.opensandbox.yml up -d
+          # 隔离 runner 的出口代理端口避开 Linux 常见的临时端口区间。
+          fixture_config="$RUNNER_TEMP/ds-native-summary-opensandbox.toml"
+          sed -E 's/^port_range_min = .*/port_range_min = 24000/; s/^port_range_max = .*/port_range_max = 24999/' \
+            deploy/opensandbox/config.toml > "$fixture_config"
+          docker compose -p ds-native-summary -f deploy/docker-compose.opensandbox.yml -f - up -d <<EOF
+          services:
+            opensandbox:
+              volumes:
+                - "${fixture_config}:/etc/opensandbox/config.toml:ro"
+          EOF
           for attempt in $(seq 1 30); do
             curl -fsS http://127.0.0.1:18081/health >/dev/null 2>&1 && break
             sleep 2

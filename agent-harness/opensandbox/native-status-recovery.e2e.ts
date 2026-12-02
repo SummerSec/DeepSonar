@@ -274,7 +274,9 @@ try {
     injectDrop = true;
     rejectCleanup = blocker === "cleanup";
     assert.equal(await dispatch(), 1);
-    assert.equal((await state(job.id)).status, "failed");
+    const interrupted = await state(job.id);
+    assert.equal(interrupted.status, "failed", String(interrupted.error));
+    assert.match(String(interrupted.error), /OPENSANDBOX_PTY_TRANSPORT_ERROR/u);
     if (blocker === "revoked" || blocker === "cancelled") {
       await reconcile.reconcileOnBoot();
       assert.equal((await state(job.id)).status, "pending");
