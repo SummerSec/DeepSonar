@@ -113,8 +113,9 @@ if (!testDatabaseUrl) {
         SELECT sandbox_id FROM worker_sandbox_leases WHERE sandbox_id LIKE ${`${prefix}%`} ORDER BY sandbox_id`;
       assert.deepEqual(remaining.map((row) => row.sandbox_id), [`${prefix}-live`]);
 
-      // #1339 评审：只保留只读归因——PTY 传输失败按 worker 记录，但**不改变派发**。
-      // 先清掉上面 seed 出的 `${prefix}-local` 节点，确保本对照只含 worker-b（有失败记录）与 worker-a。
+      // #1339 评审 r2/r3：只保留只读归因——PTY 传输失败按 worker 记录，但**不改变派发**。
+      // 清掉上面 seed 出的 `${prefix}-local` 节点，稍后还会删掉健康节点，让「有失败记录的 worker」
+      // 成为唯一符合分配条件的节点：若诊断被误当成隔离，这条断言必然领不到它。
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
       await sql`DELETE FROM worker_nodes WHERE id = ${seed.id}`;
       const ptyFail = {
@@ -133,8 +134,9 @@ if (!testDatabaseUrl) {
       const now = Date.now();
       for (let i = 0; i < 3; i++) workerPtyCircuit.recordObservation(ids[0]!, ptyFail, now + i * 100);
       assert.equal(workerPtyCircuit.statusFor(ids[0]!, now + 500).state, "open", "失败记录仍可读");
-      const unaffected = await claimWorkerForDispatch({ now: now + 500 });
-      assert.ok(unaffected, "有失败记录的 worker 仍必须能接单：派发行为不受只读归因影响");
+      await sql`DELETE FROM worker_nodes WHERE id = ${ids[1]!}`;
+      const claimed = await claimWorkerForDispatch({ now: now + 500 });
+      assert.equal(claimed?.id, ids[0], "有失败记录的 worker 是唯一可选节点时必须领到它：只读归因不得挡住派发");
     } finally {
       resetWorkerPtyCircuitForTests();
       await sql`DELETE FROM jobs WHERE id = ANY(${[liveJobId, deadJobId]}::uuid[])`;
