@@ -54,14 +54,21 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
 
     // 形状与真实入口 feedbackValue() 一致：{outcome, next_action, reason, evidence_refs}。
     // nextAction='retire' 才是「确认采用后评为无用」，revise/reevaluate 属一般失败。
+    // #1321：读取时间（created_at）与反馈时间（feedback_json.recorded_at）必须能分别控制——
+    // 前者是「什么时候读的」，后者才是「什么时候给出的成功反馈」，两者不能互相顶替。
     const usage = async (job: { jobId: string; attemptId: string }, outcome: string | null,
-      reason: string | null = "实测在该项目不适用", nextAction: string | null = "retire") => {
+      reason: string | null = "实测在该项目不适用", nextAction: string | null = "retire",
+      options: { recordedAt?: string | null; readDaysAgo?: number } = {}) => {
       const feedback = outcome === null ? null
-        : { outcome, ...(nextAction === null ? {} : { next_action: nextAction }), ...(reason === null ? {} : { reason }) };
+        : { outcome, ...(nextAction === null ? {} : { next_action: nextAction }), ...(reason === null ? {} : { reason }),
+            ...(options.recordedAt === undefined ? { recorded_at: new Date().toISOString() }
+              : options.recordedAt === null ? {} : { recorded_at: options.recordedAt }) };
+      const readDaysAgo = options.readDaysAgo ?? 0;
       await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
-        owner_project_id,version_id,feedback_json)
+        owner_project_id,version_id,feedback_json,created_at)
         VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${versionId},
-          ${feedback === null ? null : db.json(feedback as never)})`;
+          ${feedback === null ? null : db.json(feedback as never)},
+          now() - (${readDaysAgo}::int * interval '1 day'))`;
     };
 
     // 评审 r7：failure + next_action='revise'（建议修订）不是「确认无用」，不得计入淘汰负评。
@@ -140,6 +147,54 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     assert.equal(detailEligibility.negative_distinct_tasks, listRow.eligibility.negative_distinct_tasks,
       "详情与列表的独立任务负评数必须一致");
     assert.equal(detailEligibility.idle_status, listRow.eligibility.idle_status, "闲置三态也必须一致");
+    // #1321 r2：读取时间（created_at）不能当成功反馈时间。
+    // 造一个真有区分力的场景：启用日 500 天前、版本 400 天前落地、读取也发生在 400 天前，
+    // 但成功反馈是**昨天**写的。正确实现取反馈时间 → not_elapsed；若错用读取时间 → elapsed。
+    const longAgo = new Date(Date.now() - 500 * 86_400_000).toISOString();
+    const yesterday = new Date(Date.now() - 86_400_000).toISOString();
+    // 走 PATCH /global-settings 内部同一个生产合并函数（RulesPatch 是开放记录，scrub 只清理已废弃别名），
+    // 不用手拼 JSON —— 这样「平台受管规则补丁」这条路径本身也被覆盖到。
+    const { mergeGlobalRulesPatch } = await import("../../core.js");
+    const [settingsBefore] = await db<{ rules_json: Record<string, unknown> | null }[]>`
+      SELECT rules_json FROM global_settings WHERE id = 'global'`;
+    const mergedRules = mergeGlobalRulesPatch(settingsBefore?.rules_json ?? {}, {
+      knowledge_retirement_enabled_at: longAgo,
+    });
+    assert.ok("knowledge_retirement_enabled_at" in mergedRules, "受管规则合并不得擦掉启用日字段");
+    await db`UPDATE global_settings SET rules_json = ${db.json(mergedRules as never)} WHERE id = 'global'`;
+    // 评审 r5：要让「误用读取时间」真的产出 elapsed，版本必须在 INSERT 时就带历史 created_at
+    // （UPDATE 会被不可变触发器拒绝，INSERT 不受限）。这里用独立条目 + 独立版本：
+    // 启用日 500 天前、版本 400 天前落地、读取在 400 天前、成功反馈写在昨天。
+    const legacyItemId = randomUUID(), legacyVersionId = randomUUID();
+    await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+      VALUES(${legacyItemId},${projectId},'memory',${`legacy-${randomUUID()}`},'旧版本知识')`;
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash,created_at)
+      VALUES(${legacyVersionId},${projectId},${legacyItemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash},
+             now() - interval '400 days')`;
+    await db`UPDATE project_knowledge_items SET active_version_id=${legacyVersionId},status='active' WHERE id=${legacyItemId}`;
+    const legacyReader = await mkJob();
+    await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+      owner_project_id,version_id,feedback_json,created_at)
+      VALUES(${projectId},${legacyReader.jobId},${legacyReader.attemptId},${`s-${randomUUID()}`},${hash},
+             ${projectId},${legacyVersionId},
+             ${db.json({ outcome: "success", next_action: "reuse", recorded_at: yesterday } as never)},
+             now() - interval '400 days')`;
+    const historicRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    const historicRow = historicRes.json().items.find((entry: { id: string }) => entry.id === legacyItemId);
+    assert.equal(historicRow.eligibility.idle_basis, "confirmed");
+    assert.equal(historicRow.eligibility.idle_status, "not_elapsed",
+      "昨天刚被显式成功使用的旧版本不得判为闲置；若误用 400 天前的读取时间，这里会是 elapsed");
+    assert.ok(String(historicRow.eligibility.last_success_feedback_at).startsWith(yesterday.slice(0, 10)));
+
+    // 旧记录只有 feedback_json 没有 recorded_at：没有可信时间，结论必须回到未证实。
+    await db`UPDATE project_knowledge_usages SET feedback_json = ${db.json({ outcome: "success", next_action: "reuse" } as never)}
+      WHERE project_id = ${projectId} AND version_id = ${versionId} AND feedback_json->>'outcome' = 'success'`;
+    const legacyRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
+    const legacyRow = legacyRes.json().items.find((entry: { id: string }) => entry.id === itemId);
+    assert.equal(legacyRow.eligibility.last_success_feedback_at, null, "缺 recorded_at 时不得回显任何成功时间");
+    assert.equal(legacyRow.eligibility.idle_status, "unproven", "没有可信反馈时间时必须保持未证实");
+
     await app.close();
   });
 });
