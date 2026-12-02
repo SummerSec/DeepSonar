@@ -1,8 +1,10 @@
 # 运行时镜像发布（Issue #70 Slice B）
 
-> 状态：**运维 as-built；最新正式版 v0.6.28，于 2026-11-27 正式发布（release run 46030174352）；既有 tag 与镜像保持不可变**。
-> 同步日期：2026-11-27
+> 状态：**运维 as-built；最新正式版 v0.6.29，于 2026-12-02 正式发布（release run 46864606493）；既有 tag 与镜像保持不可变**。
+> 同步日期：2026-12-02
 >
+>
+> **v0.6.29 发布结果（2026-12-02）**。候选 base 为 v0.6.28 之后的 main，compare 为 `v0.6.28...v0.6.29`。注释 tag 对象 `8bbe29dc` 解引用到提交 `7c6cd16e`；发布准备为纯文档 PR #1366（已在 main 上），因此按流程在 `7c6cd16e` 上手动分发五条门禁并全部成功：ci `46846443757`、chrome-runtime `46846459402`、mobile-runtime `46846474312`、openharmony-runtime `46846491377`、reverse-runtime `46846506469`。Release 工作流 `46864606493` 第一次尝试即全部成功（此前的失败尝试 `46849219405` 因 openharmony 两个 job 的 registry 认证/写层失败而取消重建，tag 已按授权重建到同一提交 `7c6cd16e`），GitHub Release 于 2026-12-02T11:47:03Z 发布，附件 5 个（management-skill、reverse-evidence、platform-signature-evidence、两份 runtime-image-registry JSON）。schema 与 v0.6.28 同为 **81**（本版无 schema 变更，同基线镜像更新，无需再次受控重建）。平台 digest：base `sha256:7002d525…`、audit `sha256:85d5ec15…`、kali-minimal `sha256:f99959d5…`，均由发布产物 `runtime-image-registry.json` 记录（该文件 `platform.version` 为 0.6.29、`platform.commit_sha` 为 `7c6cd16e`、`platform.schema_version` 为 81）。清单回写为 bot PR #1390（`bot/sync-runtime-registry-v0.6.29`），合并后 `deploy/.env.example` 与 `deploy/runtime-image-registry.json` 均为 0.6.29。
 >
 > **v0.6.28 发布结果（2026-11-27）**。候选 base 为 v0.6.27 之后的 main，compare 为 `v0.6.27...v0.6.28`。注释 tag 对象解引用到提交 `42a03aee`；发布准备为纯文档 PR #1300，因此按流程在 `42a03aee` 上手动分发五条门禁并全部成功：ci `46026828198`、chrome-runtime `46026838267`、mobile-runtime `46026848472`、openharmony-runtime `46026860027`、reverse-runtime `46026870036`。Release 工作流 `46030174352` 第一次尝试在 assets-helper 镜像的「登录阿里云 ACR」步骤因 `dockerauth.cn-hangzhou.aliyuncs.com` 连接被重置而失败（同 SHA 的网络类故障，不是代码问题），`gh run rerun --failed` 启动第二次尝试后全部成功；GitHub Release 于 2026-11-27T17:47:34Z 发布，附件 5 个（management-skill、reverse-evidence、platform-signature-evidence、两份 runtime-image-registry JSON）。schema 由 79 升到 80（知识人类维护入口：`retired_reason`、作者列可空 + `created_by_type`/`created_by`/`revision_reason`），**非空库必须按 runbook 受控重建**，不会自动升级；#1292 已用 v0.6.27 的真实 schema 79 基线 + 真实 `rebuildSchemaOnReservedSession` 演练覆盖升级路径。平台 digest：scheduler `sha256:931f2bec…` 一类平台镜像与 base `sha256:1c8151cd…`、audit `sha256:c15bf34f…`、kali-minimal `sha256:ab4bad25…` 均由发布产物 `runtime-image-registry.json` 记录，三个通道 `github`/`dockerhub`/`aliyun-acr` 的 `inspect_digest` 与 manifest digest 一致（`build-push+inspect` / `cross-registry-copy+inspect`）。清单回写为 PR #1301（`bot/sync-runtime-registry-v0.6.28`），合并后 `deploy/.env.example` 与 `deploy/runtime-image-registry.json` 均为 0.6.28。
 >
