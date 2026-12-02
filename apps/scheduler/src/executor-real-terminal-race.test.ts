@@ -644,19 +644,55 @@ test("executeReal: late Hub preflight cannot replace the first accepted Hub", { 
   assert.deepEqual(terminals[0].payload, hub);
 });
 
-test("executeReal: completion during Hub preflight still permits the Hub decision", { timeout: 5000 }, async () => {
+test("executeReal: completion is rejected while the Hub decision preflight is still in flight", { timeout: 5000 }, async () => {
   const entered = barrier(), resume = barrier();
   const terminals = await runExecutor(async () => {
     setPreflight(async () => { entered.release(); await resume.promise; });
     const pendingHub = call("submit_hub_decision", hub);
     await entered.promise;
+    // 只读校验在等，但并没有已接受的 Hub 决策：此刻不算通过，完成提案必须被拒绝，
+    // 也不得写 accepted 回执（否则校验随后失败就会留下「完成已接纳、决策不存在」）。
+    for (const completionPhase of ["prepare", "commit"] as const) {
+      await assert.rejects(call("mark_job_done", done, { completionPhase }), (error: unknown) => {
+        if (!(error instanceof PlatformRuntimeHandlerError)) throw error;
+        // 外层码是统一的 OPERATION_REJECTED，具体控制码在 errorCode，可修正时为 422。
+        const shape = JSON.stringify({
+          code: error.code,
+          errorCode: (error as unknown as { errorCode?: unknown }).errorCode,
+          statusCode: (error as unknown as { statusCode?: unknown }).statusCode,
+          keys: Object.keys(error),
+          msg: error.message,
+        });
+        assert.equal(error.code, "OPERATION_REJECTED", shape);
+        assert.match(shape, /invalid_done|submit_hub_decision/u, shape);
+        return true;
+      });
+    }
+    assert.equal(completionReady(), false, "并发校验未完成时不得写下完成回执");
+    resume.release();
+    assert.equal((await pendingHub as { accepted: boolean }).accepted, true);
     const eventId = randomUUID();
     await call("mark_job_done", done, { eventId, completionPhase: "prepare" });
     await call("mark_job_done", done, { eventId, completionPhase: "commit" });
-    resume.release();
-    assert.equal((await pendingHub as { accepted: boolean }).accepted, true);
   }, "hub");
   assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
+});
+
+test("executeReal: failed Hub decision preflight blocks completion without an accepted receipt", { timeout: 5000 }, async () => {
+  // 预检失败 → 决策未被接受 → 完成提案被拒 → 运行结束没有任何完成回执，
+  // 执行器因此以 AGENT_COMPLETION_UNOBSERVED 收尾（这正是「不能冒充已完成」）。
+  await assert.rejects(runExecutor(async () => {
+    setPreflight(async () => { throw new Error("hub decision preflight offline"); });
+    await assert.rejects(call("submit_hub_decision", hub));
+    await assert.rejects(call("mark_job_done", done, { completionPhase: "prepare" }), (error: unknown) => {
+      if (!(error instanceof PlatformRuntimeHandlerError)) throw error;
+      const shape = JSON.stringify({ code: error.code, keys: Object.keys(error), msg: error.message });
+      assert.equal(error.code, "OPERATION_REJECTED", shape);
+      assert.match(shape, /invalid_done|submit_hub_decision/u, shape);
+      return true;
+    });
+    assert.equal(completionReady(), false, "校验失败后不得留下完成回执");
+  }, "hub"), /AGENT_COMPLETION_UNOBSERVED/u);
 });
 
 test("executeReal: runner failure unregisters a prepared handler and rejects late input", { timeout: 5000 }, async () => {

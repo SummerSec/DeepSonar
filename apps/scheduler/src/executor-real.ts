@@ -1411,7 +1411,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
 
   let findingCount = 0;
   let factCount = 0;
-  const semanticState: DeferredSemanticState = { done: null, hub: null, human: null }; let hubPreflight = false;
+  const semanticState: DeferredSemanticState = { done: null, hub: null, human: null };
   let completionReservation: string | null = null;
   let planReservation: {eventId:string;type:string} | null = null;
   const publishSharedAsset = createSharedAssetPublisher({
@@ -1534,7 +1534,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
           "submit_hub_decision 已成功接受一次；每个 Job 成功提交后只能一次。仅当上一次 HTTP 请求失败或参数校验失败时才可重试，不要在成功后为“补全参数”再次调用。",
         );
       }
-      if(!runtimeControl.planPhase || runtimeControl.planPhase==="validate") { hubPreflight = true; try { await preflightDeferredSemanticEvent(jobId, "hub_decision", event.payload); } finally { hubPreflight = false; } }
+      if(!runtimeControl.planPhase || runtimeControl.planPhase==="validate") await preflightDeferredSemanticEvent(jobId, "hub_decision", event.payload);
       // Other Control calls can be accepted while the read-only preflight awaits.
       assertSemanticTerminalExclusivity(semanticState, "hub_decision");
       if (semanticState.hub) throw toolBoundaryError("duplicateToolCall", "submit_hub_decision 已成功接受一次；每个 Job 只能成功提交一次。");
@@ -1552,7 +1552,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       const { verdict, missing_evidence: missingEvidence } = p;
       assertSemanticTerminalExclusivity(semanticState, "done");
       // #1373：Hub 缺决策且无 Plan 时必须先拒绝，别先接纳完成再在收尾判失败。
-      if (isHub && !semanticState.hub && !semanticState.executionPlan && !hubPreflight) throw invalidToolPayload("mark_job_done","Hub 需要先通过 submit_hub_decision 提交合法决策，再提交 mark_job_done。","payload");
+      if (isHub && !semanticState.hub && !semanticState.executionPlan) throw invalidToolPayload("mark_job_done","Hub 需要先通过 submit_hub_decision 提交合法决策，再提交 mark_job_done。","payload");
       if (runtimeControl.completionPhase === "prepare") { completionReservation = eventId; return; }
       recordFirstSemanticDone(semanticState, {
         eventId,
