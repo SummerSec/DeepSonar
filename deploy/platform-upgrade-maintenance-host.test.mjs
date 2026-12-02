@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, readdir, rm, writeFile} from 'node:fs/promises';
+import {spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -211,4 +212,19 @@ test('#1372 数据库身份轮换后连 backup 一起重建，避免周期备份
     `重建命令必须带上数据库身份服务：${call}`);
   assert.doesNotMatch(source, /dc\(\['up', '-d', '--no-deps', \.\.\.services\]\)/u,
     '不得只重建平台镜像服务');
+});
+
+test('#1372 a partial pg_dump cannot publish a periodic backup or report success', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'periodic-backup-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const compose = readFileSync(new URL('./docker-compose.prod.yml', import.meta.url), 'utf8');
+  const backup = compose.split('\n  backup:')[1].split('\n    depends_on:')[0];
+  const loop = backup.split('      - |')[1].replaceAll('$$', () => '$').replaceAll('/backups', '.');
+  // Stop at the first sleep if a regression lets the pipeline mask pg_dump's failure.
+  const script = 'pg_dump() { echo incomplete; return 17; }\nsleep() { exit 0; }\n' + loop;
+  const result = spawnSync('sh', ['-ec', script], {cwd: directory, encoding: 'utf8', timeout: 5000});
+  assert.ifError(result.error);
+  assert.equal(result.status, 17, result.stderr);
+  assert.doesNotMatch(result.stdout, /\[backup\] done/);
+  assert.deepEqual(await readdir(directory), []);
 });

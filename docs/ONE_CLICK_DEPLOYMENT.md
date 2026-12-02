@@ -283,6 +283,8 @@ curl -s http://127.0.0.1:8080/api/health
 
 ### 备份
 
+周期备份服务在维护升级准备和回滚恢复时随数据库连接配置一起重建。成功导出的压缩 SQL 才会以 `deepsonar-*.sql.gz` 出现在备份卷并记录 `[backup] done`。检查可恢复时间点时，将选定的备份解压并导入独立测试库，核对其中的数据。
+
 ```bash
 docker compose -p deepsonar --env-file deploy/.env \
   -f deploy/docker-compose.prod.yml exec -T postgres \
