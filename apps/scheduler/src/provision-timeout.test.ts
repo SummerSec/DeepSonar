@@ -91,6 +91,7 @@ test("source contract: calling runner.provision is uncertain even when no late h
   assert.match(source, /provisionAttempted = true;\s*handle = await withProvisionTimeout\(\s*runner\.provision\(provisionInput\)/);
   assert.match(source, /lateProvisionExternalUncertain = true/);
   // #1309 评审：not_applied 与错误文本都不是宿主端确认，本边界保持拒绝自动重跑。
-  assert.match(source, /if \(!provisionAttempted && !lateProvisionExternalUncertain\) await settleUnstartedProvisionEffect/);
-  assert.match(source, /else if \(hostVerifiedAbsent\) await settleHostVerifiedAbsentProvisionEffect/);
+  assert.match(source, /if \(provisionAttempted \|\| lateProvisionExternalUncertain\) \{/);
+  assert.match(source, /await settleUnstartedProvisionEffect\(tx, attemptId!, provisionEffectId!, error\);/);
+  assert.doesNotMatch(source, /settleHostVerifiedAbsentProvisionEffect/);
 });

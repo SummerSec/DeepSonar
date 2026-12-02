@@ -6,7 +6,6 @@ import {
   compactAttemptOutcome,
   canReplayEffect,
   effectCrashRecovery,
-  provisionHostVerifiedAbsentSettlement,
   provisionNeverStartedSettlement,
   sanitizeError,
   validateEffectDescriptor,
@@ -87,21 +86,6 @@ test("显式宿主 pre-call/no-start 证明可保留 never_started settlement", 
   assert.deepEqual(settlement.outcome, { result: "never_started", external_effect: false });
 });
 
-test("#1309 宿主 verifyAbsent 实查证明生成独立 host_verified_absent settlement", () => {
-  const settlement = provisionHostVerifiedAbsentSettlement(
-    new Error("Egress sidecar container failed to start. (500; DOCKER::SANDBOX_START_FAILED)"),
-    { stage: "create", http_status: 500, list_count: 0, cleaned_leftovers: 0 },
-  );
-  assert.equal(settlement.status, "settled");
-  assert.deepEqual(settlement.outcome, {
-    result: "host_verified_absent",
-    external_effect: false,
-    stage: "create",
-    http_status: 500,
-    list_count: 0,
-    cleaned_leftovers: 0,
-  });
-});
 
 test("sanitizeError 不把空 Error.message 收成空串", () => {
   assert.equal(sanitizeError("boom"), "boom");

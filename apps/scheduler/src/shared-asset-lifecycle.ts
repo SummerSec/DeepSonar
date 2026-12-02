@@ -146,7 +146,6 @@ async function acquireLock(scope: SharedAssetLifecycleScope, operation: Operatio
               WHERE e.job_id = j.id AND e.attempt_id = owned.id AND e.effect_kind = 'provision'
                 AND e.status = 'settled' AND e.settlement_json->>'sandbox_id' = ${resourceId}
                 AND e.settlement_json->>'result' IS DISTINCT FROM 'never_started'
-                AND e.settlement_json->>'result' IS DISTINCT FROM 'host_verified_absent'
                 AND e.settlement_json->'external_effect' IS DISTINCT FROM 'false'::jsonb
             )
           )))`;

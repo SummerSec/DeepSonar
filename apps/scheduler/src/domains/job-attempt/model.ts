@@ -125,23 +125,6 @@ export function provisionNeverStartedSettlement(error?: unknown): EffectSettleme
  * distinct from `never_started` (pre-call) and `reconcile`'s `outcome=not_applied` (local DB only).
  * Only produced when the runner confirmed via authoritative host `verifyAbsent` that zero sandboxes remain.
  */
-export function provisionHostVerifiedAbsentSettlement(
-  error: unknown,
-  proof: { stage: "create"; http_status: number; list_count: 0; cleaned_leftovers: number },
-): EffectSettlement {
-  return {
-    status: "settled",
-    error: sanitizeError(error),
-    outcome: {
-      result: "host_verified_absent",
-      external_effect: false,
-      stage: proof.stage,
-      http_status: proof.http_status,
-      list_count: 0,
-      cleaned_leftovers: proof.cleaned_leftovers,
-    },
-  };
-}
 
 export const EFFECT_CRASH_POINTS = [
   "before_intent",

@@ -13,7 +13,6 @@ import {
   assertBoundedJson,
   buildAttemptState,
   compactAttemptOutcome,
-  provisionHostVerifiedAbsentSettlement,
   provisionNeverStartedSettlement,
   sanitizeError,
   validateEffectDescriptor,
@@ -201,7 +200,7 @@ export async function settleEffect(
   }
   const noExternalProvision = settlement.status === "settled"
     && settlement.outcome
-    && (settlement.outcome.result === "never_started" || settlement.outcome.result === "host_verified_absent")
+    && settlement.outcome.result === "never_started"
     && settlement.outcome.external_effect === false;
   const nextPhase: AttemptPhase = effect.effect_kind === "provision" && settlement.status === "settled" && !noExternalProvision
     ? "provisioned"
@@ -235,17 +234,6 @@ export async function settleUnstartedProvisionEffect(
   error: unknown,
 ): Promise<AttemptRow | null> {
   return settleEffect(db, attemptId, effectId, provisionNeverStartedSettlement(error));
-}
-
-/** Authoritative host verifyAbsent proof after create-stage 5xx only (#1309). */
-export async function settleHostVerifiedAbsentProvisionEffect(
-  db: AttemptDatabase,
-  attemptId: string,
-  effectId: string,
-  error: unknown,
-  proof: { stage: "create"; http_status: number; list_count: 0; cleaned_leftovers: number },
-): Promise<AttemptRow | null> {
-  return settleEffect(db, attemptId, effectId, provisionHostVerifiedAbsentSettlement(error, proof));
 }
 
 export async function updateAttemptResource(

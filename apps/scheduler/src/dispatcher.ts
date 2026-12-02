@@ -65,7 +65,6 @@ import {
   markEffectUnknown,
   registerProvisionCancellation,
   settleEffect,
-  settleHostVerifiedAbsentProvisionEffect,
   settleUnstartedProvisionEffect,
   settleAttemptTerminal,
   updateAttemptResource,
@@ -1254,12 +1253,20 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
           await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
           // #1309：已发起创建后的失败要留一条可检索日志（只写代码定义的布尔/枚举，不写原始错误文本）。
           const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(String((error as { message?: unknown } | null)?.message ?? error));
-          const hostVerifiedAbsent = provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain && !handle;
-          const settledLabel = !provisionAttempted && !lateProvisionExternalUncertain ? "never_started" : hostVerifiedAbsent ? "host_verified_absent" : "unknown";
-          console.warn(`[dispatcher] provision_failed job=${jobId} sidecar_start=${sidecarStartFailure} settled=${settledLabel}`);
-          if (!provisionAttempted && !lateProvisionExternalUncertain) await settleUnstartedProvisionEffect(tx, attemptId!, provisionEffectId!, error);
-          else if (hostVerifiedAbsent) await settleHostVerifiedAbsentProvisionEffect(tx, attemptId!, provisionEffectId!, error, provisionHostVerifiedAbsent!);
-          else await markEffectUnknown(tx, attemptId!, provisionEffectId!, error);
+          console.warn(`[dispatcher] provision_failed job=${jobId} sidecar_start=${sidecarStartFailure}`
+            + ` settled=${provisionAttempted || lateProvisionExternalUncertain ? "unknown" : "never_started"}`);
+          // #1309 评审 r2：宿主 verifyAbsent 只留带时间点的观测，不改变结算结果与资产生命周期判定。
+          if (provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain && !handle) {
+            const absent = provisionHostVerifiedAbsent;
+            console.warn(`[dispatcher] provision_host_verified_absent job=${jobId} observed_at=${new Date().toISOString()}`
+              + ` stage=${absent.stage} http_status=${absent.http_status} list_count=${absent.list_count}`
+              + ` cleaned_leftovers=${absent.cleaned_leftovers} settled=unknown`);
+          }
+          if (provisionAttempted || lateProvisionExternalUncertain) {
+            await markEffectUnknown(tx, attemptId!, provisionEffectId!, error);
+          } else {
+            await settleUnstartedProvisionEffect(tx, attemptId!, provisionEffectId!, error);
+          }
         });
       } catch (settlementError) {
         console.error(`[dispatcher] provision effect settlement/fence failed ${jobId}:`, settlementError);

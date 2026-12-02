@@ -71,7 +71,7 @@ if (!testDatabaseUrl) {
       const { acquireSharedAssetPreparation, cleanupSharedAssetsForJob, cleanupSandboxResourceForJob,
         SharedAssetLifecycleConflictError } = await import("./shared-asset-lifecycle.js");
       const { beginEffect, createAttempt, markEffectUnknown, requestAttemptCancel, settleAttemptTerminal,
-        settleEffect, settleHostVerifiedAbsentProvisionEffect, settleUnstartedProvisionEffect, updateAttemptResource } = await import("./domains/job-attempt/index.js");
+        settleEffect, settleUnstartedProvisionEffect, updateAttemptResource } = await import("./domains/job-attempt/index.js");
       const control = postgres(targetUrl.toString(), { max: 2, connection: { statement_timeout: 10_000 } });
       controlClient = control;
       const projectId = randomUUID();
@@ -437,8 +437,8 @@ if (!testDatabaseUrl) {
         assert.equal(attempt!.phase, "preparing");
       });
 
-      for (const evidence of ["unknown", "pending", "settled-created", "settled-no-result", "not_applied", "result-only", "external-true", "external-null", "external-string-false", "host_verified_absent", "never_started", "none"] as const) {
-        await t.test(`actual retry wrapper admits only explicit no-create or host-verified absence evidence: ${evidence}`, async () => {
+      for (const evidence of ["unknown", "pending", "settled-created", "settled-no-result", "not_applied", "result-only", "external-true", "external-null", "external-string-false", "never_started", "none"] as const) {
+        await t.test(`actual retry wrapper admits only explicit no-create evidence: ${evidence}`, async () => {
           const scope = await fixture();
           if (evidence !== "none") await sql.begin(async (txRaw) => {
             const tx = txRaw as unknown as typeof sql;
@@ -449,10 +449,6 @@ if (!testDatabaseUrl) {
             });
             if (evidence === "unknown") await markEffectUnknown(tx, scope.newAttempt, "provision:2", new Error("opaque runner create failure"));
             else if (evidence === "never_started") await settleUnstartedProvisionEffect(tx, scope.newAttempt, "provision:2", "explicit pre-call failure");
-            else if (evidence === "host_verified_absent") await settleHostVerifiedAbsentProvisionEffect(
-              tx, scope.newAttempt, "provision:2", new Error("Egress sidecar container failed to start. (500; DOCKER::SANDBOX_START_FAILED)"),
-              { stage: "create", http_status: 500, list_count: 0, cleaned_leftovers: 0 },
-            );
             else if (evidence !== "pending") await settleEffect(tx, scope.newAttempt, "provision:2", {
               status: "settled", outcome: evidence === "settled-created" ? { sandbox_id: "known-created-sandbox" }
                 : evidence === "settled-no-result" ? {}
@@ -466,7 +462,7 @@ if (!testDatabaseUrl) {
             diagnostic: { stage: "create", session_observed: false, cancelled: false, http_status: 500,
               signals: { execd_distribution_failed: false, broken_pipe: false, connection_reset: false, timeout: false } } });
           const [attempt] = await sql`SELECT * FROM job_attempts WHERE id = ${scope.newAttempt}`;
-          // #1309 评审：host_verified_absent 只作归因，不构成自动重跑授权。
+          // #1309 评审 r2：宿主当日实查只作观测，不构成结算值，也不构成自动重跑授权。
           const admitted = evidence === "never_started" || evidence === "none";
           assert.equal(await retryProvisioningJob(scope.jobId, attempt!,
             "Failed to create directory /opt/opensandbox in sandbox: 500 Server Error"), admitted);

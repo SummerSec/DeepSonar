@@ -73,14 +73,16 @@ test("dispatcher provision retry budget is counted attempts, not attempt_no", ()
   assert.doesNotMatch(source, /attempt_no \?\? 0\) <= MAX_AUTOMATIC_PROVISION_RETRIES/);
 });
 
-test("source contract: opaque started failure stays unknown; retry requires current owner and explicit no-create or host-verified absence evidence", () => {
+test("source contract: opaque started failure stays unknown; retry requires current owner and explicit no-create evidence", () => {
   const source = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
   const failure = source.slice(source.indexOf("// Once runner.provision was invoked"), source.indexOf("// Job → Attempt: settlement"));
-  // #1309：未发起创建写 never_started；仅经宿主 verifyAbsent 实查确认零残留才写 host_verified_absent；
-  // 其余已发起失败（含超时/断连/迟到/无法查验）一律 unknown。
-  assert.match(failure, /if \(!provisionAttempted && !lateProvisionExternalUncertain\) await settleUnstartedProvisionEffect/);
-  assert.match(failure, /else if \(hostVerifiedAbsent\) await settleHostVerifiedAbsentProvisionEffect/);
-  assert.match(failure, /else await markEffectUnknown/);
+  // #1309 评审 r2：结算保持 main 的两分支（未发起创建写 never_started，其余一律 unknown），
+  // 宿主 verifyAbsent 只写带时间点的观测日志，不进入结算值。
+  assert.match(failure, /if \(provisionAttempted \|\| lateProvisionExternalUncertain\) \{/);
+  assert.match(failure, /await markEffectUnknown\(tx, attemptId!, provisionEffectId!, error\);/);
+  assert.match(failure, /\} else \{\s*await settleUnstartedProvisionEffect\(tx, attemptId!, provisionEffectId!, error\);/);
+  assert.match(failure, /provision_host_verified_absent job=\$\{jobId\} observed_at=/);
+  assert.doesNotMatch(failure, /settleHostVerifiedAbsentProvisionEffect/);
   assert.match(failure, /await lockCurrentProvisioningAttempt/);
   assert.match(failure, /throw new AggregateError\(\[error, settlementError\]/);
   assert.doesNotMatch(failure, /\.catch\(\(\) => \{\}\)/);
@@ -173,7 +175,7 @@ test("directory create 500 is circuit evidence without enlarging automatic repla
     "Failed to create directory /opt/opensandbox in sandbox: 500 Server Error")), false);
 });
 
-test("#1309 边界回归：本地 not_applied 与错误文本都不得触发自动重跑；仅宿主实查 host_verified_absent 可准入", () => {
+test("#1309 边界回归：本地 not_applied、错误文本与当日 host 实查都不得触发自动重跑", () => {
   const source = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
   // 1) reconcile 的 outcome=not_applied 只证明本地没记沙箱，不得替代宿主端确认进入授权。
   assert.doesNotMatch(source, /settlement_json @> '\{"outcome":"not_applied"\}'::jsonb/);
@@ -182,7 +184,7 @@ test("#1309 边界回归：本地 not_applied 与错误文本都不得触发自�
   assert.doesNotMatch(source, /provisionAttempted && !isDefiniteSandboxStartFailure\(error\)/);
   // 3) 闸 1 仍要求「未发起创建」，host_verified_absent 不得进入重试分支。
   assert.match(source, /if \(!provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
-  // 4) 重试准入仅限 never_started；host_verified_absent 只作结算归因，不作授权。
+  // 4) 重试准入仅限 never_started；host 实查只作观测，不作结算值也不作授权。
   assert.match(source, /settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb/);
   const retrySection = source.slice(source.indexOf("export async function retryProvisioningJob"), source.indexOf("async function retryTruncatedExecutionJob"));
   assert.doesNotMatch(retrySection, /host_verified_absent/);
