@@ -832,6 +832,19 @@ test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过�
         VALUES(${seed.projectId},${reviseJob.jobId},${reviseJob.attemptId},${`sel-rev-${b.itemId}`},${hash},
           ${seed.projectId},${b.versionId},
           ${db.json({ outcome: "failure", next_action: "revise", reason: "步骤需要补充环境差异",
+            adopted: true,
+            recorded_at: new Date(Date.now() - DAY_MS).toISOString() } as never)},
+          now() - interval '1 day')`;
+
+      // D. 对照：同样 400 天没用 + 昨天一次 revise，但没有「确认采用」证据 -> 仍必须闲置下架（r9）。
+      const d = await seedItem("revise-without-adoption", "未确认采用的修订", 400);
+      await seedSuccessUsage(d.itemId, d.versionId, 400);
+      const unconfirmedJob = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+        owner_project_id,version_id,feedback_json,created_at)
+        VALUES(${seed.projectId},${unconfirmedJob.jobId},${unconfirmedJob.attemptId},${`sel-rev2-${d.itemId}`},${hash},
+          ${seed.projectId},${d.versionId},
+          ${db.json({ outcome: "failure", next_action: "revise", reason: "只读过就想改写法",
             recorded_at: new Date(Date.now() - DAY_MS).toISOString() } as never)},
           now() - interval '1 day')`;
 
@@ -842,13 +855,15 @@ test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过�
       const sweep = await sweepKnowledgeAutoRetirements(db, { projectId: seed.projectId });
       const rows = await db<Array<{ id: string; status: string; retired_reason: string | null }>>`
         SELECT id, status, retired_reason FROM project_knowledge_items
-        WHERE id IN (${a.itemId},${b.itemId},${c.itemId})`;
+        WHERE id IN (${a.itemId},${b.itemId},${c.itemId},${d.itemId})`;
       const byId = new Map(rows.map(row => [String(row.id), row]));
       assert.equal(byId.get(a.itemId)!.status, "retired", "项目覆盖 30 天后 40 天没用必须下架");
       assert.equal(byId.get(a.itemId)!.retired_reason, AUTO_RETIRED_IDLE_REASON);
       assert.equal(byId.get(b.itemId)!.status, "active", "最近一次反馈是需要修订也不能按闲置下架");
+      assert.equal(byId.get(d.itemId)!.status, "retired", "未确认采用的修订不算最近用过，仍按闲置下架");
+      assert.equal(byId.get(d.itemId)!.retired_reason, AUTO_RETIRED_IDLE_REASON);
       assert.equal(byId.get(c.itemId)!.status, "retired", "没有近期反馈的对照必须按闲置下架");
-      assert.ok(sweep.retired_idle >= 2, "A 与 C 都应计入闲置下架");
+      assert.ok(sweep.retired_idle >= 3, "A、C、D 都应计入闲置下架");
     });
   } finally {
     setSharedAssetBlobStoreForTests(null);

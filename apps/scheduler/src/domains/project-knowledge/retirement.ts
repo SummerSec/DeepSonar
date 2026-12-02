@@ -292,15 +292,17 @@ export async function readVersionEligibilityMap(
     const negativeRoots = new Set<string>();
     const confirmedNegativeRoots = new Set<string>();
     let lastSuccessAt: Date | null = null;
-    // #1321 评审：最近一次实际使用（读取或任意反馈，含「需要修订」）也要推进闲置锚点。
+    // #1321 评审 r9：闲置只看「确认采用」的反馈——同一 next_action=revise，
+    // 确认采用过该精确版本的算最近用过，只读/未确认采用的建议修订不算。
+    // 采用证据取 `feedback_json.adopted = true`（与下架票的 confirmed 计数同源）。
     let lastUseAt: Date | null = null;
     let hasFeedback = false;
 
     for (const memberId of cohort.versionIds) {
       for (const row of rowsByVersion.get(memberId) ?? []) {
         if (row.has_feedback) hasFeedback = true;
-        // 只用「反馈的记录时间」：纯阅读不算使用（评审 r5），但任意反馈（含「需要修订」）都算用过。
-        if (row.recorded_at) {
+        // 只用「确认采用」的反馈记录时间：纯阅读不算使用（r5），未确认采用的建议修订也不算（r9）。
+        if (row.adopted_confirmed && row.recorded_at) {
           const ts = new Date(row.recorded_at);
           if (!lastUseAt || ts.getTime() > lastUseAt.getTime()) lastUseAt = ts;
         }
