@@ -530,16 +530,25 @@ function piUsageTokens(value: unknown): { input: number; output: number } {
   };
 }
 
+/** Pi 只有正文或工具调用才算有效输出；thinking 块与非零 usage 都不能证明有可用产出。 */
+function piMessageHasToolCall(message: unknown): boolean {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return false;
+  const content = (message as Record<string, unknown>).content;
+  if (!Array.isArray(content)) return false;
+  return content.some((block) => {
+    if (!block || typeof block !== "object" || Array.isArray(block)) return false;
+    const type = String((block as Record<string, unknown>).type ?? "");
+    return type === "toolCall" || type === "tool_use" || type === "tool-call";
+  });
+}
+
 function isEmptyPiModelResponse(message: unknown, state: AdapterRuntimeState): boolean {
   if (state.streamedText) return false;
-  const text = piMessageText(message);
-  if (text) return false;
-  if (message && typeof message === "object" && !Array.isArray(message)) {
-    const content = (message as Record<string, unknown>).content;
-    if (Array.isArray(content) && content.length > 0) return false;
-  }
-  const usage = piUsageTokens(message);
-  return usage.input === 0 && usage.output === 0;
+  if (piMessageText(message)) return false;
+  if (piMessageHasToolCall(message)) return false;
+  // #1375：仅 thinking 且 stopReason=stop 的响应曾因「content 非空」或「usage 非零」
+  // 逃过这里，随后走普通完成催交，3 轮后只剩 AGENT_COMPLETION_UNOBSERVED。
+  return true;
 }
 
 /** Pi 在 stopReason=error|aborted 时把上游失败写在 AssistantMessage.errorMessage。 */

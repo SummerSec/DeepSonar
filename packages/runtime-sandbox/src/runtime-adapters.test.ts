@@ -651,6 +651,54 @@ test("所有治理 CLI 都声明 interactiveTerminal", () => {
   }
 });
 
+test("#1375 仅 thinking 且 stop 的响应按空响应失败，即使 usage 非零", () => {
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  const failed = adapter.decodeOutput({
+    type: "message_end",
+    message: {
+      content: [{ type: "thinking", thinking: "只在心里想了一遍" }],
+      stopReason: "stop",
+      usage: { input: 12, output: 173 },
+    },
+  }, {});
+  assert.deepEqual(failed, [{ type: "result", subtype: "error", is_error: true, result: "PI_EMPTY_MODEL_RESPONSE" }]);
+});
+
+test("#1375 空正文但 usage 非零同样是空响应", () => {
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  assert.deepEqual(adapter.decodeOutput({
+    type: "message_end",
+    message: { content: [], stopReason: "stop", usage: { input: 40, output: 7 } },
+  }, {}), [{ type: "result", subtype: "error", is_error: true, result: "PI_EMPTY_MODEL_RESPONSE" }]);
+});
+
+test("#1375 上一轮有正文、本轮仅 thinking 时仍按空响应失败", () => {
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  const state = {};
+  const first = adapter.decodeOutput({
+    type: "message_end",
+    message: { content: [{ type: "text", text: "第一轮正文" }], stopReason: "stop", usage: { input: 9, output: 3 } },
+  }, state);
+  assert.equal(first.some(event => event.type === "assistant"), true, "首轮有正文时必须产出 assistant 事件");
+  const second = adapter.decodeOutput({
+    type: "message_end",
+    message: { content: [{ type: "thinking", thinking: "第二轮只想不说" }], stopReason: "stop", usage: { input: 5, output: 61 } },
+  }, {});
+  assert.deepEqual(second, [{ type: "result", subtype: "error", is_error: true, result: "PI_EMPTY_MODEL_RESPONSE" }]);
+});
+
+test("#1375 只有工具调用、没有正文的响应不算空响应", () => {
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
+  assert.deepEqual(adapter.decodeOutput({
+    type: "message_end",
+    message: {
+      content: [{ type: "toolCall", id: "call-1", name: "Read", arguments: { path: "/workspace/notes.txt" } }],
+      stopReason: "toolUse",
+      usage: { input: 11, output: 2 },
+    },
+  }, {}).filter(event => event.type === "result"), []);
+});
+
 test("Pi 空 content 且零 usage 的 message_end 按协议错误失败", () => {
   const adapter = AGENT_CLI_RUNTIME_ADAPTERS.pi;
   const failed = adapter.decodeOutput({
