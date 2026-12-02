@@ -41,9 +41,27 @@ services:
     command:
       - |
         while true; do
-          pg_dump -h postgres | gzip > "/backups/deepsonar-$$(date +%Y%m%d-%H%M%S).sql.gz"
-          echo "[backup] done $$(date)"
-          find /backups -name 'deepsonar-*.sql.gz' -mtime +7 -delete
+          # 只有平台处于已激活相位时才写正式备份并做保留清理（#1372 评审）：
+          # 升级 preparing 期间数据库身份已指向候选库，此时 dump 会以正式备份的名义
+          # 写入候选数据，并可能清理掉健康的历史备份。相位读不到时按未知处理，
+          # 宁可少一份当日备份，也不把候选数据当成品。
+          phase=$$(psql -h postgres -tAc "SELECT COALESCE(phase,'active') FROM platform_upgrade_state WHERE id='global'" 2>/dev/null || echo unknown)
+          if [ "$$phase" != "active" ]; then
+            echo "[backup] skip phase=$$phase $$(date)"
+            sleep 300
+            continue
+          fi
+          tmp="/backups/.deepsonar-$$(date +%Y%m%d-%H%M%S).sql.gz.part"
+          # 先写临时文件并校验可解压，成功后才改成正式名字：失败不会留下半截备份，
+          # 也不会记录成功。
+          if pg_dump -h postgres | gzip > "$$tmp" && gzip -t "$$tmp"; then
+            mv "$$tmp" "$${tmp%.part}"
+            echo "[backup] done $$(date)"
+            find /backups -name 'deepsonar-*.sql.gz' -mtime +7 -delete
+          else
+            rm -f "$$tmp"
+            echo "[backup] failed $$(date)"
+          fi
           sleep 86400
         done
     depends_on:
