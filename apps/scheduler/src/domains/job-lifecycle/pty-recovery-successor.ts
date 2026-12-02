@@ -1,4 +1,8 @@
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
+import type { sql } from "../../db.js";
+
+// 与仓库其它域模块一致：事务句柄用 typeof sql 收敛类型，调用方传 tx。
+type SuccessorDb = typeof sql;
 
 /**
  * #1181：独立后继恢复授权（successor authorization）。
@@ -65,10 +69,7 @@ export function ptySuccessorDigest(authorization: PtySuccessorAuthorization): st
  * - 该前驱尚未签发过后继授权（一次性）。
  */
 export async function issuePtySuccessorAuthorization(
-  tx: {
-    (strings: TemplateStringsArray, ...values: unknown[]): Promise<Array<Record<string, unknown>>>;
-    json: (value: unknown) => unknown;
-  },
+  tx: SuccessorDb,
   input: PtySuccessorAuthorization,
 ): Promise<{ authorization: PtySuccessorAuthorization; digest: string }> {
   const jobId = requiredUuid(input.job_id, "job_id");
@@ -147,7 +148,7 @@ export async function issuePtySuccessorAuthorization(
  * 读取某个后续 Attempt 的授权。只认唯一一条；歧义直接抛错，缺失返回 null。
  */
 export async function readPtySuccessorAuthorization(
-  db: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<Array<Record<string, unknown>>>,
+  db: SuccessorDb,
   input: { jobId: string; attemptNo: number },
 ): Promise<PtySuccessorAuthorization | null> {
   const rows = await db`
