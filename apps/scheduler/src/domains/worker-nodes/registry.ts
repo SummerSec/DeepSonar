@@ -450,33 +450,20 @@ export async function claimWorkerForDispatch(
         skipped.push(row.id);
         continue;
       }
-      let claimedHalfOpen = false;
-      // #1339：仅跳过自身 PTY 熔断中的 worker，健康 worker 继续接单；
-      // 未知宿主（worker_id=null）从不进此状态，不会连坐任何节点。
-      if (!workerPtyCircuit.tryAcquireDispatch(row.id, now, occupied)) {
-        skipped.push(row.id);
-        continue;
-      }
-      claimedHalfOpen = workerPtyCircuit.statusFor(row.id, now).state === "half_open";
-
-      try {
-        await tx`
-          INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
-          VALUES (${reservationId}, ${row.id}, ${jobId}, ${attemptId})`;
-        const [updated] = await tx<WorkerRow[]>`
-          UPDATE worker_nodes
-             SET last_dispatch_at = now(), updated_at = now()
-           WHERE id = ${row.id}
-          RETURNING *`;
-        return {
-          ...fromRow(updated ?? row, occupied + 1),
-          lastDispatchAt: now,
-          reservationId,
-        };
-      } catch (error) {
-        if (claimedHalfOpen) workerPtyCircuit.releaseHalfOpenProbe(row.id);
-        throw error;
-      }
+      // #1339 评审：本轮只做只读归因，派发路径保持原样（不因 PTY 熔断跳过 worker）。
+      await tx`
+        INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
+        VALUES (${reservationId}, ${row.id}, ${jobId}, ${attemptId})`;
+      const [updated] = await tx<WorkerRow[]>`
+        UPDATE worker_nodes
+           SET last_dispatch_at = now(), updated_at = now()
+         WHERE id = ${row.id}
+        RETURNING *`;
+      return {
+        ...fromRow(updated ?? row, occupied + 1),
+        lastDispatchAt: now,
+        reservationId,
+      };
     }
   });
 }
@@ -535,9 +522,6 @@ export async function releaseSandboxLease(sandboxId: string): Promise<void> {
         AND e.resource_identity_json->>'sandbox_id'=l.sandbox_id
         AND (l.attempt_id IS NULL OR e.attempt_id::text=l.attempt_id))
     RETURNING l.worker_id`;
-  for (const row of deleted) {
-    workerPtyCircuit.releaseHalfOpenProbe(row.worker_id);
-  }
 }
 
 /** Job statuses that may still hold a live sandbox and therefore a lease. */
@@ -570,8 +554,5 @@ export async function releaseOrphanSandboxLeases(): Promise<number> {
           )
      )
     RETURNING sandbox_id, worker_id`;
-  for (const row of rows) {
-    workerPtyCircuit.releaseHalfOpenProbe(row.worker_id);
-  }
   return rows.length;
 }
