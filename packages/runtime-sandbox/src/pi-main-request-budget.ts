@@ -236,6 +236,10 @@ const ALLOWANCE_REFUSAL_TYPES = new Set([
   'JOB_REQUEST_EXHAUSTED', 'JOB_TOKEN_USAGE_EXHAUSTED', 'JOB_TOKEN_USAGE_PENDING',
   'REPAIR_USAGE_PENDING', 'COMPLETION_ALREADY_ACCEPTED', 'credential_inactive',
   'invalid_provider_headers',
+  // repair-token-budget.ts 在 usage_status=unknown 时返回 409 REPAIR_USAGE_UNKNOWN。
+  // 这是稳定的策略拒绝类型，必须保留诊断名，否则与基础设施故障无法区分（#1397）。
+  // 刻意不进 PERMANENT_ALLOWANCE_REFUSALS：409 本身不是瞬态，判定语义不变。
+  'REPAIR_USAGE_UNKNOWN',
   // gateway.ts:1419 对任何以 EXHAUSTED 结尾的 RepairTokenBudgetError 返回 429；
   // 额度已耗尽不是瞬态抖动，必须按终态处理（#1338 评审 r7）。
   'JOB_TOKEN_EXHAUSTED', 'REPAIR_TOKEN_EXHAUSTED',

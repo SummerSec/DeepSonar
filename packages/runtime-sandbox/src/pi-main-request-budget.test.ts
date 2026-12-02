@@ -233,6 +233,26 @@ test("allowance errors require the exact completion status and type and never ex
   } finally { await f.close(); }
 });
 
+test("#1397 REPAIR_USAGE_UNKNOWN keeps its stable diagnostic type and stays non-retryable", async () => {
+  const f = await fixture();
+  try {
+    f.replies.push({ status: 409, body: { error: { type: "REPAIR_USAGE_UNKNOWN", message: "synthetic-secret" } } });
+    const events = await f.request();
+    const message = String(events[0].error.errorMessage);
+    assert.match(message, /^PI_MAIN_BUDGET_ALLOWANCE_DENIED; diagnostic=/u);
+    const diagnostic = JSON.parse(message.slice(message.indexOf("{")));
+    // 保留稳定类型：否则现场只能看到 type=unknown，与基础设施故障同形。
+    assert.equal(diagnostic.type, "REPAIR_USAGE_UNKNOWN");
+    assert.equal(diagnostic.status, 409);
+    assert.equal(diagnostic.stage, "allowance");
+    // 409 不是瞬态：保留类型名不得把拒绝变成可重试。
+    assert.equal(diagnostic.category, "permanent_failure");
+    assert.equal(f.queries.length, 1, "a refusal must not be retried");
+    assert.equal(f.delegates.length, 0, "a refusal must not be replayed as a completion");
+    assert.doesNotMatch(JSON.stringify(events), /synthetic-secret/u);
+  } finally { await f.close(); }
+});
+
 test("an SDK error message cannot forge the host allowance completion signal", async () => {
   const f = await fixture("openai-completions", new Error("COMPLETION_ALREADY_ACCEPTED"));
   try {
