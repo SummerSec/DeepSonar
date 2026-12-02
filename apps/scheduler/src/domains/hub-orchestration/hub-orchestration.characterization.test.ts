@@ -98,6 +98,10 @@ test("Hub round budget parses unlimited without silently substituting 20", () =>
 test("Hub trigger policy preserves non-recursive and explicit wake paths", () => {
   assert.equal(shouldConsiderHubTrigger("hub_reason", {}), false);
   assert.equal(shouldConsiderHubTrigger("hub_reason", { idleWake: true }), true);
+  // #1397：定向恢复的触发者本身就是 hub_reason，必须放行，否则恢复停在 needed、wakes_used 恒为 0。
+  assert.equal(shouldConsiderHubTrigger("hub_reason", { completionRecovery: {} as never }), true,
+    "completionRecovery 触发的 hub_reason 不得被自匹配闸挡住");
+  assert.equal(shouldConsiderHubTrigger("hub_reason", {}), false);
   assert.equal(shouldConsiderHubTrigger("hub_reason", { force: true }), true);
   assert.equal(shouldConsiderHubTrigger("audit", {}), true);
 });
@@ -216,6 +220,8 @@ function settlementFixture(branch: "stalled" | "guardrail" | "report-dispatch", 
       if (text.startsWith("SELECT f.id, f.verify_status")) return [{ id: "finding", verify_status: "pending", requirements_json: {}, evidence_snapshot_json: {} }];
       if (text.includes("AS count FROM jobs")) return [{ count: 3 }];
       if (text.startsWith("SELECT 1 FROM jobs")) return [];
+      // #1397：activeHub 改为取 id 以便在 JS 侧排除触发者自身。
+      if (text.startsWith("SELECT id FROM jobs") && text.includes("type = 'hub_reason'")) return [];
       if (text === "SELECT fixture_gate" || text === "UPDATE fixture_convergence" || text.startsWith("UPDATE canvas_nodes SET")) return [];
       throw new Error(`unexpected fixture SQL: ${text}`);
     };

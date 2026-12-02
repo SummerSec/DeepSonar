@@ -109,7 +109,9 @@ export function isHubRoundWithinBudget(succeededRounds: number, maxHubRounds: nu
 /** Hub itself must not recursively trigger a generic graph-progress wakeup. */
 export function shouldConsiderHubTrigger(
   jobType: unknown,
-  options: { idleWake?: boolean; manual?: boolean; force?: boolean },
+  options: { idleWake?: boolean; manual?: boolean; force?: boolean; completionRecovery?: unknown },
 ): boolean {
-  return !(jobType === "hub_reason" && !options.idleWake && !options.manual && !options.force);
+  // #1397：定向恢复的触发者本身就是 hub_reason，必须放行，否则恢复永远停在 needed。
+  return !(jobType === "hub_reason" && !options.idleWake && !options.manual && !options.force
+    && !options.completionRecovery);
 }

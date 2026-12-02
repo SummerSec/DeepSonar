@@ -426,12 +426,15 @@ export function createHubOrchestrationApplication(
       }
     }
 
-    const activeHub = await tx`
-      SELECT 1 FROM jobs
+    const activeHubs = await tx`
+      SELECT id FROM jobs
       WHERE canvas_id = ${canvasId} AND type = 'hub_reason'
         AND status IN ('pending', 'claimed', 'provisioning', 'running')
-      LIMIT 1`;
-    if (activeHub.length > 0) return;
+      LIMIT 2`;
+    // #1397：触发者自身可能就是 running 的 hub_reason，不能把它当成「已有 Hub」；
+    // 其它 active Hub 仍然照旧挡住（JS 侧排除，避免 uuid 参数的 SQL 重载问题）。
+    const selfJobId = typeof job.id === "string" ? job.id : null;
+    if (activeHubs.some((row) => String(row.id) !== selfJobId)) return;
 
     if (options.idleWake) {
       if (await hasActiveRunnableJobs(tx, canvasId, (job.id as string) ?? null)) return;
@@ -814,7 +817,8 @@ export function createHubOrchestrationApplication(
     if (!await completionRecoveryCanWake(tx, job, state)
       || await completionRecoveryVerifyBlocked(tx, canvasId, state.target_job_id)) return false;
     const [existingHub] = await tx`SELECT id FROM jobs WHERE canvas_id=${canvasId} AND type='hub_reason'
-      AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
+      AND status IN ('pending','claimed','provisioning','running','waiting_human')
+      AND id <> ${state.target_job_id}::uuid LIMIT 1`;
     if (existingHub) return false; // Leave this fingerprint unconsumed, including human-wait Hubs.
     const [foreignEffect] = await tx`SELECT e.id FROM job_attempt_effects e JOIN jobs owner ON owner.id=e.job_id
       WHERE owner.canvas_id=${canvasId} AND owner.project_id=${state.project_id}
