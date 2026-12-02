@@ -5,7 +5,7 @@ import {AUTO_POLICY_SCHEMA, validateAutoPolicy, inMaintenanceWindow, isPatchIncr
 
 const hash = 'a'.repeat(64), inWindow = new Date('2026-10-21T02:30:00Z'), outside = new Date('2026-10-21T04:00:00Z');
 const policy = {schema: AUTO_POLICY_SCHEMA, enabled: true, window: {timezone: 'Etc/UTC', days: [3], start: '02:00', end: '04:00'}, signature: {enabled: true}};
-const steps = ['prepareIdentity', 'pauseAndDrain', 'fence', 'backup', 'candidate', 'rebuild', 'configurePreparing', 'startPreparing', 'verifyPreparing', 'activate', 'verifyActive'];
+const steps = ['prepareIdentity', 'pauseAndDrain', 'fence', 'backup', 'candidate', 'rebuild', 'configurePreparing', 'startPreparing', 'verifyPreparing', 'activate', 'verifyActive', 'startActiveBackup'];
 function fixture() {
   const data = {journal: null, authorization: null, calls: [], active: false, source: '1.2.3', date: inWindow};
   const target = {version: '1.2.4', schema_version: 61};

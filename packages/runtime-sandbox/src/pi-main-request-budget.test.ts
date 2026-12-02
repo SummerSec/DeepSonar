@@ -436,7 +436,28 @@ test("#1338 拒绝分类先看状态，error.type 只认本地枚举", () => {
   assert.match(source, /ALLOWANCE_REFUSAL_TYPES\.has\(rawType\) \? rawType : 'unknown'/u);
   assert.match(source, /PERMANENT_ALLOWANCE_REFUSALS\.has\(type\)/u);
   assert.match(source, /!permanentRefusal && transientStatuses\.has\(response\.status\)/u);
-  assert.match(source, /if \(!parsed\) fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\);/u);
+  assert.match(source, /if \(!parsed\) \{[\s\S]{0,400}PI_MAIN_BUDGET_ALLOWANCE_INVALID/u,
+    "200 但正文不可解析必须保留状态与稳定码");
   // 旧实现（先解析再统一 fail）必须消失。
   assert.doesNotMatch(source, /catch \{ fail\('PI_MAIN_BUDGET_ALLOWANCE_INVALID'\); \}/u);
+});
+
+test("#1262 无 HTTP 状态时只投影有明确证据的来源枚举", () => {
+  const source = PI_MAIN_REQUEST_BUDGET_SOURCE;
+  for (const value of ["caller_abort", "local_deadline"]) {
+    assert.ok(source.includes(`source = '${value}'`), `必须能区分 ${value}`);
+  }
+  assert.ok(source.includes("if (detail.status === undefined)"), "有 HTTP 状态时不得追加来源字段");
+  // 证据不足时不给确定归因：不得按错误名/错误码猜期限或传输层。
+  assert.ok(!source.includes("detail.name === 'AbortError'"), "不得按错误名猜本地期限");
+  assert.ok(!source.includes("transientCodes.has(detail.code)) source"), "不得按错误码猜传输层");
+  assert.ok(!source.includes("'transport'") && !source.includes("'body'"), "不得凭空给出传输/正文归因");
+  assert.ok(source.includes("flags.firstAbort === 'local'"), "本地期限只能由先触发的信号标志给出");
+  assert.ok(source.includes("flags.firstAbort === 'caller'"), "调用方取消同样只看先触发");
+  // #1260：responses 计「收到响应」的次数，缺席代表一次也没收到；不设上限以免与缺席同形。
+  assert.ok(source.includes("Number.isSafeInteger(flags.responses)"), "responses 必须做整数校验");
+  assert.ok(source.includes("flags.responses >= 1"), "没有真实响应时不得写 0");
+  assert.equal(/flags\.responses <= /u.test(source), false, "计数字段不设上限，避免截断与缺席混淆");
+  assert.ok(/const response = await fetch\([\s\S]{0,400}?responses \+= 1;/u.test(source), "计数必须在收到响应之后");
+  assert.ok(!source.includes("signal.aborted) source"), "不得按抓到的 aborted 快照猜来源");
 });

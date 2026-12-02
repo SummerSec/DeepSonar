@@ -586,11 +586,14 @@ async function importTasks(
         original_status: arch.original_status,
       },
     };
+    // Imported historical snapshots are not a Scheduler-owned creation declaration.
+    const { job_replay_policy: _importedReplayPolicy, ...importedSnapshot } =
+      ((j.agent_snapshot_json as Record<string, unknown>) ?? { name: j.type, agent_cli: "claude-code" });
     // agent_snapshot_json 必填
     const snap = await freezeAgentSnapshotNetworkPolicy(
       tx as unknown as typeof sql,
       canvasId,
-      ((j.agent_snapshot_json as object) ?? { name: j.type, agent_cli: "claude-code" }),
+      importedSnapshot,
     );
     await tx`
       INSERT INTO jobs ${tx({

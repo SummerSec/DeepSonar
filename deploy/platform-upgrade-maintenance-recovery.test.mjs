@@ -10,7 +10,7 @@ function fixture() {
     rows: async ({sql}) => {calls.push('commit'); const match = sql.match(/IS '(\{.*\})'; COMMIT;/); comment = match[1];},
     saveJournal: async value => {calls.push(value.status); Object.assign(state, value);}, saveSecrets: async () => calls.push('saveSecrets'),
     configure: async () => calls.push('configure'), start: async () => calls.push('start'), verify: async () => calls.push('verify'),
-    inspectCandidate: async () => ({status: 'inactive'}),
+    startBackup: async () => calls.push('backup'), inspectCandidate: async () => ({status: 'inactive'}),
   };
   return {io, calls, getComment: () => comment};
 }

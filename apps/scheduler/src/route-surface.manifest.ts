@@ -120,6 +120,7 @@ GET /jobs/:id/evidence/runtime
 GET /jobs/:id/evidence/session
 GET /jobs/:id/evidence/session/download
 GET /jobs/:id/evidence/stream
+GET /jobs/:id/gateway-upstream-errors
 GET /jobs/:id/recovery-diagnostics
 GET /jobs/waiting-classification
 GET /metrics
@@ -384,6 +385,7 @@ GET /jobs/{id}/evidence/runtime
 GET /jobs/{id}/evidence/session
 GET /jobs/{id}/evidence/session/download
 GET /jobs/{id}/evidence/stream
+GET /jobs/{id}/gateway-upstream-errors
 GET /jobs/{id}/recovery-diagnostics
 GET /metrics
 GET /openapi.json

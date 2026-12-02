@@ -119,6 +119,17 @@ export async function persistJobRuntimeContext(
   });
 }
 
+/** Display/diagnostic projection only; never the original business input. */
+export async function persistJobDispatchEvidence(db: AttemptDatabase, jobId: string, input: {
+  runtime_evidence: Record<string, unknown>; dispatched_prompt: string;
+}): Promise<void> {
+  await db`
+    UPDATE jobs SET payload_json = payload_json || ${db.json({
+      runtime_evidence: input.runtime_evidence, dispatched_prompt: input.dispatched_prompt,
+    } as never)}
+    WHERE id = ${jobId}`;
+}
+
 export function applyRuntimeContextEvent(state: ContextState, value: Record<string, unknown>): ContextState {
   if (value.type === "context.compaction_unknown") {
     const source = value.source === "unsupported" ? "unsupported" : "unknown";
