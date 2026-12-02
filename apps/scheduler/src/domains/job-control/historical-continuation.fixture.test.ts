@@ -199,17 +199,36 @@ export async function historicalContinuationCases(context: TestContext, sql: typ
     const f = await failed(), payload = body(f);
     if (blocker === "clock") await sql`DELETE FROM job_execution_clocks WHERE job_id=${f.jobId}`;
     if (blocker === "policy") await sql`DELETE FROM events WHERE job_id=${f.jobId} AND payload_json->>'operation'='gateway_request_budget'`;
-    if (blocker === "expired") await sql`UPDATE human_requests SET checkpoint_expires_at=now()-interval '1 second' WHERE id=${f.requestId}`;
+    if (blocker === "expired") {
+      // 过期但**不写入任何存储码**：此时只有"日期优先"能产出 HUMAN_CHECKPOINT_EXPIRED。
+      await sql`UPDATE human_requests SET checkpoint_expires_at=now()-interval '1 second',
+        checkpoint_status='blocked', checkpoint_error_code=NULL WHERE id=${f.requestId}`;
+    }
     if (blocker === "usage") await sql`INSERT INTO job_attempt_effects(job_id,attempt_id,effect_id,effect_kind,status)
       VALUES(${f.jobId},${f.attemptId},'unsettled','gateway_model_request','unknown')`;
     const response = await app.inject({ method: "POST", url: `/jobs/${f.jobId}/continuations`, payload });
     assert.equal(response.statusCode, 409, response.body); assert.equal(response.json().reply_state, "reply_saved");
     const retry = await app.inject({ method: "POST", url: `/jobs/${f.jobId}/continuations`, payload });
     assert.equal(retry.statusCode, 409, retry.body); assert.equal(retry.json().error_code, response.json().error_code);
+    if (blocker === "expired") assert.equal(response.json().error_code, "HUMAN_CHECKPOINT_EXPIRED",
+      "已过期且没有任何存储码时，仍必须报过期");
     const [message] = await sql`SELECT body FROM human_messages WHERE id=${payload.reply.message_id}`;
     assert.equal(message.body, payload.reply.body);
     const [count] = await sql`SELECT count(*)::int AS n FROM job_continuations WHERE source_job_id=${f.jobId}`;
     assert.equal(count.n, 0);
+  });
+  await context.test("history blocked without expiry still reports not-ready and keeps the reply", async () => {
+    // 与上一条互为区分：未过期 + 普通 blocked（无存储码）必须报未就绪，证明不是"任何 blocked 都算过期"。
+    const f = await failed(), payload = body(f);
+    await sql`UPDATE human_requests SET checkpoint_status='blocked', checkpoint_error_code=NULL WHERE id=${f.requestId}`;
+    const response = await app.inject({ method: "POST", url: `/jobs/${f.jobId}/continuations`, payload });
+    assert.equal(response.statusCode, 409, response.body);
+    assert.equal(response.json().reply_state, "reply_saved");
+    assert.equal(response.json().error_code, "CONTINUATION_CHECKPOINT_NOT_READY", "未过期时不得报过期");
+    const [message] = await sql`SELECT body FROM human_messages WHERE id=${payload.reply.message_id}`;
+    assert.equal(message.body, payload.reply.body, "回复必须保留");
+    const [count] = await sql`SELECT count(*)::int AS n FROM job_continuations WHERE source_job_id=${f.jobId}`;
+    assert.equal(count.n, 0, "不得创建新 Job");
   });
   await context.test("history repair root has the same single and batch budget, revision and hard deadline", async () => {
     const f = await failed(), payload = body(f), receipt = randomUUID();
