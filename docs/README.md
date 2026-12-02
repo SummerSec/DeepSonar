@@ -1,5 +1,5 @@
 # DeepSonar 文档索引
-#1181 PTY 中断后的受治理恢复：本切片只做**记录**，不启用任何新执行权限——创建期按 Job 类型冻结 `job_replay_policy`（候选上限与有效 `never` 分离，历史快照不补声明、导入不采纳外部声明）、admin 用户显式创建期许可（仅冻结无共享资产候选；绑定 job/project/canvas/类型/快照与 payload 摘要/超时/首个 Attempt，手动 rerun 时失效）、宿主封存受限断点（私有目录 `0700/0600`、`wx`+fsync、拒绝符号链接与硬链接、拒绝原生工具块与已知密钥、拒绝未明确正常结束的原生 assistant turn、末条原生与投影非同一 assistant 的会话、七项摘要绑定审计；原 provision 精确匹配宿主归属/网络/结算且明确无共享资产 generation，Gateway 用量与结算来源和计数一致，拒绝矛盾 unknown）。内存 materializer 已接完整封存 schema、会话与文件摘要和隔离 PG 读回回归，但不写入沙箱；清理后自动续做、原子新 Attempt 与业务幂等边界仍未交付；准入保留全部既有拒绝边界，`replay_policy` 默认仍为 `never`。详见 [Agent CLI 运行时适配器](AGENT_CLI_RUNTIME_ADAPTERS.md)。
+#1181 的原生 PTY 续做实现限于 Scheduler 注册的内部只读状态摘要。真实 Dispatcher 和隔离 PostgreSQL 的完整验证已接入 GitHub Actions，最终提交结果待核对。见[运行时视图](architecture/06-runtime-view.md#内部只读原生会话续做1181)。
 
 #1181 的[启动前拒绝](architecture/06-runtime-view.md#pty-清理事实与精确对账1143)阻止仅有审计的后继按普通 Job 启动。
 

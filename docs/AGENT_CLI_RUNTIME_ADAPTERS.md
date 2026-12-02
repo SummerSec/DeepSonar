@@ -501,7 +501,7 @@ Pi 1.6.0 对 `assistant` / `user` / `toolResult` 都发顶层 `message_start`（
 
 ## PTY 清理事实与精确对账（#1143）
 
-[内部平台状态摘要](architecture/06-runtime-view.md#内部平台状态摘要的断点续做1181)使用 Scheduler 的 SQL 断点。PTY 会话恢复由原生适配器协议单独验收。
+[内部平台状态摘要](architecture/06-runtime-view.md#内部平台状态摘要的断点续做1181)使用 Scheduler 的 SQL 断点。[只读原生摘要](architecture/06-runtime-view.md#内部只读原生会话续做1181)使用独立授权、原生断点和冻结 CLI，并接真实 Dispatcher 端到端验收。
 
 PTY 后继仅具恢复审计时，Scheduler 在凭据和沙箱启动前拒绝，保留原截止时间。详见[运行时视图](architecture/06-runtime-view.md#pty-清理事实与精确对账1143)。
 

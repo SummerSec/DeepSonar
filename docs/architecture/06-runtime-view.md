@@ -386,7 +386,7 @@ OpenSandbox 创建熔断半开恢复独立限制为一个 claimed/provisioning �
 
 PTY 断点封存的[采集时限](../../apps/scheduler/src/domains/job-lifecycle/pty-checkpoint.ts)覆盖数据库锁等待和成功审计写入。写入前超时则拒绝封存。写入期间超时则回滚审计。隔离 PostgreSQL 回归验证超时后无成功回执，正常封存仍可通过。
 
-`job.recovery_resumed` 标识特定原 Attempt 的后继尝试。当前 Dispatcher 识别到该审计时，在分配执行凭据前及持有 provision 归属锁时以 `PTY_RECOVERY_EXECUTION_UNAUTHORIZED` 拒绝启动。启动对账将已领取但尚未产生效果的此类后继归入 `orphan`，保留审计绑定的 Attempt 编号。两条路径都保留原截止时间，并停止此次拒绝可能触发的 Plan 或 Hub 派生执行。真实 Dispatcher 与隔离 PostgreSQL 回归覆盖直接领取和调度器重启。正式续做消费协议仍待交付。[验证入口](../../apps/scheduler/src/job-rerun.integration.test.ts)
+`job.recovery_resumed` 标识特定原 Attempt 的后继尝试。Dispatcher 在分配执行凭据和启动沙箱前拒绝仅有审计的候选。启动对账将已领取但尚未产生效果的普通候选归入 `orphan`，保留原截止时间，并停止由此次拒绝触发的派生执行。隔离 PostgreSQL 回归覆盖直接领取和调度器重启。[验证入口](../../apps/scheduler/src/job-rerun.integration.test.ts)
 
 ### 内部平台状态摘要的断点续做（#1181）
 
@@ -395,6 +395,15 @@ PTY 断点封存的[采集时限](../../apps/scheduler/src/domains/job-lifecycle
 摘要入口不接收命令、目标或自由文本，执行 SQL 读取与本 Job 的状态和审计写入。隔离回归在第一个进程封存后退出，再由独立进程使用同一 PostgreSQL 运行启动对账和 Dispatcher。启动时最多检查 32 个候选，超过 5 秒不再启动新候选事务；候选查询及单条事务 SQL 设置语句时限，单条事务另设置锁等待时限。格式错误、重复断点、事务失败或未处理候选均交由既有启动对账保守进入 `orphan`，不会发布或重新入队。单条事务回滚不阻塞其余候选及常规启动对账；真实 PostgreSQL 触发器故障回归覆盖此边界。见[回归入口](../../apps/scheduler/src/job-rerun.integration.test.ts)。
 
 另有[原生 CLI 断点回归](../../agent-harness/native-pty-checkpoint.test.ts)。固定版本的 Pi 和 Claude Code 各执行一轮无工具的只读摘要。测试关闭实际 PTY 并等待旧进程退出，再经断点投影和字节校验启动独立进程。回环模型验证后继请求只带入一份原摘要。调度器授权、原预算和一次性后继的原生会话全链路仍待验收。
+
+
+### 内部只读原生会话续做（#1181）
+
+Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)限于 `platform_status_native_summary`。管理员在创建期许可。作业只读取本项目的待处理和运行中计数。执行器使用软件锁定的 Pi 或 Claude Code，关闭工具、MCP、额外技能、设备和外部目标网络。模型请求仅经过当前 Attempt 的 Gateway 凭据。公开 Job 创建接口拒绝该类型。
+
+原会话须有原生完整 assistant 回合和可信传输中断。清理确认后，启动对账核验旧沙箱销毁、凭据撤销、效果结清、原画布和原许可。断点每次校验原有字节，只读候选拒绝工作区文件。原内核生成的 Gateway 预算回执可以随该断点保留，回执须匹配原事件身份和冻结快照。后继领取后在同一事务消耗一次许可，保留原截止时间和累计预算。分配沙箱及实际启动前再次检查授权和归属。恢复后继再次中断时保留证据并停止。
+
+[完整验收入口](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)让实际 Dispatcher 和隔离 PostgreSQL 执行两款真实 CLI，使用回环模型和独立的重启进程。用例注入终态帧丢失，覆盖旧资源清理、原会话、单次发布、原预算、原截止时间和迟到回执。反例覆盖清理失败、授权撤销、取消和未知效果。最终 SHA 的 GitHub Actions 结果仍须核对。
 
 ## 普通文本凭据出口（#1032）
 
