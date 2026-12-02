@@ -82,7 +82,7 @@ if (testDatabaseUrl) {
       const secondAttemptId = randomUUID();
       await sql`
         INSERT INTO job_attempts (id, job_id, attempt_no, status, error, outcome_json, finished_at)
-        VALUES (${firstAttemptId}, ${leasedJobId}, 1, 'failed', 'device broker 拒绝：没有可用设备',
+        VALUES (${firstAttemptId}, ${leasedJobId}, 1, 'failed', 'device broker 租约失败（rig rig-1，HTTP 503）',
                 ${sql.json({ reason: "device_not_available" } as never)}, now())`;
       await sql`
         INSERT INTO job_attempts (id, job_id, attempt_no, status)
