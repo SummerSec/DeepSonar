@@ -524,7 +524,9 @@ test("#1339 墙钟跳变不影响存活时长：open 与首次终止用同一单
     await new Promise((resolve) => setTimeout(resolve, 150));
     emit("close", { code: 1006, reason: "peer lost" });
     await assert.rejects(async () => { for await (const _ of handle) { /* drain */ } });
-    const lifetime = handle.getTerminationDiagnostic!().connection_lifetime_ms;
+    const diagnostic = handle.getTerminationDiagnostic!();
+    assert.ok(diagnostic, "首次终止后必须能读到终止诊断");
+    const lifetime = diagnostic.connection_lifetime_ms;
     assert.equal(Number.isSafeInteger(lifetime), true,
       `持久化只接受安全整数，不能用小数：${lifetime}`);
     assert.ok(typeof lifetime === "number" && lifetime >= 100 && lifetime < 2_000,
