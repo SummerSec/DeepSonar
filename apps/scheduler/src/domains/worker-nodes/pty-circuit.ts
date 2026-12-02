@@ -1,18 +1,14 @@
 /**
- * Per-worker PTY stream transport circuit breaker (#1339).
+ * Per-worker PTY stream transport failure ATTRIBUTION (#1339, 只读归因).
  *
- * Isolation rules:
- * - State is keyed strictly by the platform-assigned worker node ID persisted in
- *   `worker_sandbox_leases` (never guessed from proxy/API URLs or error text).
- * - Unknown hosts (`workerId === null`, e.g. Kubernetes or missing lease) are counted
- *   in a separate read-only bucket and NEVER trip or block any worker or global dispatch.
- * - Only host-observed post-connect PTY stream transport terminations
- *   (`source="opensandbox_pty"`, `phase="stream"`, `termination="transport_error"|"transport_closed"`,
- *   `close_requested !== true`) increment a worker's failure window. Create/connect errors,
- *   normal `process_exit`, `host_kill`, and intentional host closes are ignored.
- * - Tripping a worker only skips THAT worker in `claimWorkerForDispatch` for future
- *   sandboxes; healthy workers keep serving normally and already-running Jobs are never
- *   killed, stopped, or replayed.
+ * 只做观测与归因，不做任何派发隔离：
+ * - 状态严格按 `worker_sandbox_leases` 里由平台分配的 worker 节点 ID 归集，
+ *   绝不从代理/API URL 或错误文本反推宿主身份；
+ * - 未知宿主（`workerId === null`，例如 K8s 或无租约）单独计数，永不归到任何 worker；
+ * - 只有宿主观测到的建连后 PTY 流失效（`source="opensandbox_pty"`、`phase="stream"`、
+ *   `termination="transport_error"|"transport_closed"`、`close_requested !== true`）进入失败窗口；
+ *   建连错误、正常 `process_exit`、`host_kill`、宿主主动关闭都不计入；
+ * - 越过观测阈值只写日志与内存状态（`state="open"`），**不跳过、不重试、不停止任何派发**。
  */
 import type { RuntimeProcessObservation } from "@deepsonar/runtime-sandbox";
 import { inc } from "../../metrics.js";
@@ -45,7 +41,6 @@ type WorkerCircuitEntry = {
   failureTimes: number[];
   openedAtMs: number | null;
   cooldownMs: number;
-  probeInFlight: boolean;
 };
 
 export function normalizeObservedWorkerId(raw: unknown): string | null {
@@ -95,7 +90,6 @@ export class WorkerPtyCircuitRegistry {
         failureTimes: [],
         openedAtMs: null,
         cooldownMs: this.baseCooldownMs,
-        probeInFlight: false,
       };
       this.entries.set(workerId, entry);
     }
@@ -136,18 +130,10 @@ export class WorkerPtyCircuitRegistry {
     entry.failureTimes = this.prune(entry.failureTimes, now);
     inc("deepsonar_worker_pty_transport_failures_total", { scope: "worker", termination: d.termination });
 
-    if (entry.state === "half_open") {
-      entry.cooldownMs = Math.min(this.maxCooldownMs, entry.cooldownMs * 2);
+    if (entry.state === "closed" && entry.failureTimes.length >= this.failuresToTrip) {
       entry.state = "open";
       entry.openedAtMs = now;
-      entry.probeInFlight = false;
-      inc("deepsonar_worker_pty_circuit_trips_total", { trigger: "half_open_failed" });
-      console.warn(`[worker-pty-circuit] reopened worker=${workerId} cooldown_ms=${entry.cooldownMs}`);
-    } else if (entry.state === "closed" && entry.failureTimes.length >= this.failuresToTrip) {
-      entry.state = "open";
-      entry.openedAtMs = now;
-      entry.probeInFlight = false;
-      inc("deepsonar_worker_pty_circuit_trips_total", { trigger: "window_threshold" });
+      inc("deepsonar_worker_pty_threshold_crossed_total", { trigger: "window_threshold" });
       console.warn(
         `[worker-pty-circuit] opened worker=${workerId} failures=${entry.failureTimes.length} cooldown_ms=${entry.cooldownMs}`,
       );
@@ -166,53 +152,6 @@ export class WorkerPtyCircuitRegistry {
     entry.failureTimes = [];
     entry.openedAtMs = null;
     entry.cooldownMs = this.baseCooldownMs;
-    entry.probeInFlight = false;
-  }
-
-  /** Read-only check used by worker selection (does not reserve a half-open probe seat). */
-  canDispatch(workerIdRaw: string, now = Date.now(), activeSandboxes = 0): boolean {
-    const workerId = normalizeObservedWorkerId(workerIdRaw);
-    if (!workerId) return true;
-    const entry = this.entries.get(workerId);
-    if (!entry || entry.state === "closed") return true;
-    if (entry.state === "open") {
-      if (entry.openedAtMs != null && now - entry.openedAtMs >= entry.cooldownMs) {
-        return activeSandboxes === 0 && !entry.probeInFlight;
-      }
-      return false;
-    }
-    // half_open: admit at most one probe sandbox on this worker.
-    return activeSandboxes === 0 && !entry.probeInFlight;
-  }
-
-  /**
-   * Called by `claimWorkerForDispatch` once a worker has been chosen for dispatch.
-   * Transitions an elapsed `open` circuit to `half_open` and marks the single probe seat occupied.
-   */
-  tryAcquireDispatch(workerIdRaw: string, now = Date.now(), activeSandboxes = 0): boolean {
-    const workerId = normalizeObservedWorkerId(workerIdRaw);
-    if (!workerId) return true;
-    const entry = this.entries.get(workerId);
-    if (!entry || entry.state === "closed") return true;
-    if (entry.state === "open") {
-      if (entry.openedAtMs == null || now - entry.openedAtMs < entry.cooldownMs) return false;
-      if (activeSandboxes > 0 || entry.probeInFlight) return false;
-      entry.state = "half_open";
-      entry.probeInFlight = true;
-      return true;
-    }
-    if (activeSandboxes > 0 || entry.probeInFlight) return false;
-    entry.probeInFlight = true;
-    return true;
-  }
-
-  /** Release a half-open probe seat if sandbox creation failed before starting PTY or lease was released. */
-  releaseHalfOpenProbe(workerIdRaw: string | null | undefined): void {
-    const workerId = normalizeObservedWorkerId(workerIdRaw);
-    if (!workerId) return;
-    const entry = this.entries.get(workerId);
-    if (!entry || entry.state !== "half_open") return;
-    entry.probeInFlight = false;
   }
 
   statusFor(workerIdRaw: string, now = Date.now()): WorkerPtyCircuitView {

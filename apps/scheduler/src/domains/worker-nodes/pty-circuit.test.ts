@@ -52,7 +52,7 @@ test("#1339 classifier accepts only post-connect unrequested PTY stream transpor
   assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "stream", termination: "protocol_error" })), false);
 });
 
-test("#1339 synthetic 2-worker isolation: tripping worker-a never blocks healthy worker-b", () => {
+test("#1339 阈值观测只记录归因：worker-a 越过阈值不改动 worker-b，也不代表任何隔离动作", () => {
   const circuit = new WorkerPtyCircuitRegistry({
     failuresToTrip: 3,
     windowMs: 60_000,
@@ -64,21 +64,19 @@ test("#1339 synthetic 2-worker isolation: tripping worker-a never blocks healthy
   circuit.recordObservation("worker-a", obs({ termination: "transport_error" }), now);
   now += 1_000;
   circuit.recordObservation("worker-a", obs({ termination: "transport_closed" }), now);
-  assert.equal(circuit.canDispatch("worker-a", now), true, "below threshold remains closed");
+  assert.equal(circuit.statusFor("worker-a", now).state, "closed", "阈值前保持 closed");
 
   now += 1_000;
   const tripped = circuit.recordObservation("worker-a", obs({ termination: "transport_error" }), now);
-  assert.equal(tripped?.state, "open");
-  assert.equal(circuit.canDispatch("worker-a", now), false, "tripped worker-a is skipped");
-  assert.equal(circuit.tryAcquireDispatch("worker-a", now), false);
+  assert.equal(tripped?.state, "open", "越过阈值只把归因状态标成 open");
+  assert.equal(tripped?.recent_failures, 3);
 
-  // Control domain: worker-b is completely unaffected.
+  // 对照 worker：完全不受影响，也不存在任何"跳过/隔离"接口可被调用。
   assert.equal(circuit.statusFor("worker-b", now).state, "closed");
-  assert.equal(circuit.canDispatch("worker-b", now), true);
-  assert.equal(circuit.tryAcquireDispatch("worker-b", now), true);
+  assert.equal(circuit.statusFor("worker-b", now).recent_failures, 0);
 });
 
-test("#1339 unknown host (worker_id=null) is observed read-only and NEVER trips any worker", () => {
+test("#1339 unknown host (worker_id=null) is observed read-only and NEVER attributed to any worker", () => {
   const circuit = new WorkerPtyCircuitRegistry({ failuresToTrip: 2, windowMs: 60_000, cooldownMs: 30_000 });
   let now = 1_000;
 
@@ -89,13 +87,11 @@ test("#1339 unknown host (worker_id=null) is observed read-only and NEVER trips 
   }
 
   assert.equal(circuit.unknownRecentFailures(now), 10);
-  assert.equal(circuit.canDispatch("worker-a", now), true);
-  assert.equal(circuit.canDispatch("local", now), true);
   assert.equal(circuit.statusFor("worker-a", now).state, "closed");
   assert.equal(circuit.statusFor("local", now).state, "closed");
 });
 
-test("#1339 cooldown -> single half-open probe -> recovery or doubled cooldown", () => {
+test("#1339 冷却期只体现为只读视图的 half_open，正常 process_exit 关闭归因", () => {
   const circuit = new WorkerPtyCircuitRegistry({
     failuresToTrip: 2,
     windowMs: 60_000,
@@ -107,30 +103,25 @@ test("#1339 cooldown -> single half-open probe -> recovery or doubled cooldown",
   circuit.recordObservation("worker-a", obs(), now);
   circuit.recordObservation("worker-a", obs(), now + 100);
   assert.equal(circuit.statusFor("worker-a", now + 100).state, "open");
-  assert.equal(circuit.tryAcquireDispatch("worker-a", now + 5_000), false);
 
-  // After cooldown: half-open admits exactly one probe when occupied=0.
+  // 冷却期结束后只读视图显示 half_open；没有探针座位、也没有任何派发决策。
   now += 10_200;
   assert.equal(circuit.statusFor("worker-a", now).state, "half_open");
-  assert.equal(circuit.tryAcquireDispatch("worker-a", now, 1), false, "occupied worker waits before probe");
-  assert.equal(circuit.tryAcquireDispatch("worker-a", now, 0), true, "first half-open probe admitted");
-  assert.equal(circuit.tryAcquireDispatch("worker-a", now, 0), false, "second concurrent probe blocked");
 
-  // Failed probe reopens with doubled cooldown (20s).
-  now += 1_000;
-  circuit.recordObservation("worker-a", obs({ termination: "transport_closed" }), now);
-  assert.equal(circuit.statusFor("worker-a", now).state, "open");
-  assert.equal(circuit.tryAcquireDispatch("worker-a", now + 15_000, 0), false, "doubled cooldown still open at 15s");
+  // 归因层不再有"半开探针失败翻倍冷却"这种熔断机制：冷却到期后再次失败，
+  // 视图仍按已过冷却期显示 half_open，cooldown_until 为 null（没有真实隔离窗口）。
+  circuit.recordObservation("worker-a", obs({ termination: "transport_closed" }), now + 1_000);
+  const afterExpiry = circuit.statusFor("worker-a", now + 1_000);
+  assert.equal(afterExpiry.state, "half_open", "冷却已过，视图不回到 open");
+  assert.equal(afterExpiry.cooldown_until, null, "half_open 没有冷却截止时间");
+  assert.equal(afterExpiry.recent_failures, 3, "失败仍如实计数");
 
-  // Next half-open probe succeeds via normal process_exit -> circuit closes.
-  now += 20_100;
-  assert.equal(circuit.tryAcquireDispatch("worker-a", now, 0), true);
-  circuit.recordObservation("worker-a", obs({ termination: "process_exit" }), now + 500);
-  assert.equal(circuit.statusFor("worker-a", now + 500).state, "closed");
-  assert.equal(circuit.tryAcquireDispatch("worker-a", now + 600, 0), true);
+  // 正常结束（process_exit）关闭归因。
+  circuit.recordObservation("worker-a", obs({ termination: "process_exit" }), now + 25_000);
+  assert.equal(circuit.statusFor("worker-a", now + 25_000).state, "closed");
 });
 
-test("#1339 sliding window prunes old failures so isolated glitches do not trip", () => {
+test("#1339 sliding window prunes old failures so isolated glitches do not reach the observation threshold", () => {
   const circuit = new WorkerPtyCircuitRegistry({ failuresToTrip: 3, windowMs: 10_000, cooldownMs: 30_000 });
   circuit.recordObservation("worker-a", obs(), 1_000);
   circuit.recordObservation("worker-a", obs(), 2_000);
@@ -140,11 +131,10 @@ test("#1339 sliding window prunes old failures so isolated glitches do not trip"
   assert.equal(circuit.statusFor("worker-a", 15_000).recent_failures, 1);
 });
 
-test("#1339 releaseHalfOpenProbe frees the probe seat when create fails before PTY starts", () => {
+test("#1339 移除的派发/探针接口不再存在：归因层没有任何跳过或重试入口", () => {
   const circuit = new WorkerPtyCircuitRegistry({ failuresToTrip: 1, windowMs: 60_000, cooldownMs: 5_000 });
   circuit.recordObservation("worker-a", obs(), 1_000);
-  assert.equal(circuit.tryAcquireDispatch("worker-a", 6_500, 0), true);
-  assert.equal(circuit.tryAcquireDispatch("worker-a", 6_500, 0), false);
-  circuit.releaseHalfOpenProbe("worker-a");
-  assert.equal(circuit.tryAcquireDispatch("worker-a", 6_600, 0), true);
+  for (const name of ["canDispatch", "tryAcquireDispatch", "releaseHalfOpenProbe"] as const) {
+    assert.equal(name in circuit, false, `${name} 必须已删除，避免被误当成隔离能力`);
+  }
 });
