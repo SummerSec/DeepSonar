@@ -466,7 +466,8 @@ if (!testDatabaseUrl) {
             diagnostic: { stage: "create", session_observed: false, cancelled: false, http_status: 500,
               signals: { execd_distribution_failed: false, broken_pipe: false, connection_reset: false, timeout: false } } });
           const [attempt] = await sql`SELECT * FROM job_attempts WHERE id = ${scope.newAttempt}`;
-          const admitted = evidence === "never_started" || evidence === "host_verified_absent" || evidence === "none";
+          // #1309 评审：host_verified_absent 只作归因，不构成自动重跑授权。
+          const admitted = evidence === "never_started" || evidence === "none";
           assert.equal(await retryProvisioningJob(scope.jobId, attempt!,
             "Failed to create directory /opt/opensandbox in sandbox: 500 Server Error"), admitted);
           const [job] = await sql`SELECT status FROM jobs WHERE id = ${scope.jobId}`;

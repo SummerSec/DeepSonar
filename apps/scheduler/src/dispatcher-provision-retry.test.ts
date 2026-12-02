@@ -88,8 +88,9 @@ test("source contract: opaque started failure stays unknown; retry requires curr
   assert.match(retry, /owner\.latest_attempt_id !== attempt\.id/);
   assert.match(retry, /typeof current\.id !== "string" \|\| current\.id !== attempt\.id/);
   assert.match(retry, /COALESCE\(settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb, false\)/);
-  assert.match(retry, /COALESCE\(settlement_json @> '\{"result":"host_verified_absent","external_effect":false\}'::jsonb, false\)/);
-  assert.match(source, /if \(\(!provisionAttempted \|\| \(provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain\)\)/);
+  // #1309 评审：host 实查「此刻没有沙箱」不得成为自动重跑授权，仍只认 never_started。
+  assert.doesNotMatch(retry, /host_verified_absent/);
+  assert.match(source, /if \(!provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
   const outboundFence = source.indexOf('if (provider === "opensandbox") assertOpenSandboxCreateAdmission(createProbe)');
   assert.ok(outboundFence > source.indexOf("await sharedAssetsPreparation?.assertCurrent()"));
   assert.ok(outboundFence < source.indexOf("provisionAttempted = true"));
@@ -179,11 +180,12 @@ test("#1309 边界回归：本地 not_applied 与错误文本都不得触发自�
   // 2) 不得用错误文本/错误码把「已发出创建请求的失败」改记为 never_started。
   assert.doesNotMatch(source, /isDefiniteSandboxStartFailure/);
   assert.doesNotMatch(source, /provisionAttempted && !isDefiniteSandboxStartFailure\(error\)/);
-  // 3) 闸 1 仅在「未发起创建」或「runner 实查确认 host_verified_absent 且无迟到不确定性」时进入重试。
-  assert.match(source, /if \(\(!provisionAttempted \|\| \(provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain\)\)/);
-  // 4) 准入仅限 never_started 或 host_verified_absent；拒绝时留下可检索日志。
+  // 3) 闸 1 仍要求「未发起创建」，host_verified_absent 不得进入重试分支。
+  assert.match(source, /if \(!provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
+  // 4) 重试准入仅限 never_started；host_verified_absent 只作结算归因，不作授权。
   assert.match(source, /settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb/);
-  assert.match(source, /settlement_json @> '\{"result":"host_verified_absent","external_effect":false\}'::jsonb/);
+  const retrySection = source.slice(source.indexOf("export async function retryProvisioningJob"), source.indexOf("async function retryTruncatedExecutionJob"));
+  assert.doesNotMatch(retrySection, /host_verified_absent/);
   assert.match(source, /provision_retry_denied reason=state_not_admissible/);
   // #1309：sidecar 启动失败要有可检索日志，且不得把原始错误文本写进日志行。
   assert.match(source, /provision_failed job=\$\{jobId\} sidecar_start=/);

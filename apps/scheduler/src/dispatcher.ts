@@ -870,12 +870,13 @@ export async function retryProvisioningJob(
     const current = await getActiveAttempt(tx, jobId, true);
     if (!owner || owner.canvas_id !== (locator?.canvas_id ?? null) || owner.latest_attempt_id !== attempt.id
       || !current || typeof current.id !== "string" || current.id !== attempt.id || current.cancel_requested !== false) return false;
-    // Error text/missing handle cannot authorize replay; only no effect, never_started, or host_verified_absent is admissible.
-    // #1309：reconcile 的 outcome=not_applied 只证本地无记录，不证宿主无遗留，仍拒绝自动重跑。
+    // Error text/missing handle cannot authorize replay. Only no effect or an
+    // explicit host never_started settlement is admissible under this owner lock.
+    // #1309 评审：host 实查「现在没有沙箱」只说明此刻查不到，不能证明上次创建不会迟到完成；
+    // 它与 reconcile 的 not_applied 一样，都不得作为自动重跑授权（诊断保留在结算与日志里）。
     const [blocked] = await tx`SELECT id FROM job_attempt_effects WHERE attempt_id = ${current.id}
       AND NOT (effect_kind = 'provision' AND status = 'settled'
-         AND (COALESCE(settlement_json @> '{"result":"never_started","external_effect":false}'::jsonb, false)
-           OR COALESCE(settlement_json @> '{"result":"host_verified_absent","external_effect":false}'::jsonb, false))) LIMIT 1`;
+         AND COALESCE(settlement_json @> '{"result":"never_started","external_effect":false}'::jsonb, false)) LIMIT 1`;
     if (blocked) {
       console.warn(`[dispatcher] provision_retry_denied reason=state_not_admissible job=${jobId}`);
       return false;
@@ -1376,8 +1377,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     // #1032 P1-3：终态失败以平台稳定错误码开头，不再以 CLI 进程退出文案收尾。
     if (classified.reason === CREDENTIAL_IN_BUSINESS_DATA_REASON) msg = classified.message;
     if (classified.reason === EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON) msg = classified.message;
-    if ((!provisionAttempted || (provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain))
-      && !handle && attemptId && activeAttempt && (isRetryableProvisionFailure(e) || e instanceof OpenSandboxCreateAdmissionExpiredError)) {
+    if (!provisionAttempted && !handle && attemptId && activeAttempt &&
+      (isRetryableProvisionFailure(e) || e instanceof OpenSandboxCreateAdmissionExpiredError)) {
       const reason = e instanceof OpenSandboxCreateAdmissionExpiredError ? "provision_admission_deferred" : "provision_retry";
       const retried = await retryProvisioningJob(jobId, activeAttempt, msg, reason).catch((retryError) => {
         console.error(`[dispatcher] provision retry scheduling failed for ${jobId}:`, retryError);
