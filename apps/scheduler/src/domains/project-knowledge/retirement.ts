@@ -13,6 +13,7 @@ import { recordDurableSystemAudit } from "../../audit.js";
 import {
   computeGraceWindow,
   knowledgeEligibility,
+  mergeRetirementRules,
   resolveRetirementPolicy,
   type Eligibility,
   type GraceWindow,
@@ -88,6 +89,22 @@ export function resetKnowledgeRetirementSweepCursorForTests(): void {
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+/**
+ * #1321：阈值允许按项目覆盖默认值（`projects.config_json.knowledge_retirement`），
+ * 缺省回退 `global_settings.rules_json`；两层都只认 `resolveBoundedInt` 白名单键。
+ */
+export async function readRetirementPolicyForProject(
+  db: KnowledgeDb,
+  projectId: string,
+  now: Date = new Date(),
+): Promise<RetirementPolicy> {
+  const [globalRow] = await db<Array<{ rules_json: Record<string, unknown> | null }>>`
+    SELECT rules_json FROM global_settings WHERE id = 'global'`;
+  const [projectRow] = await db<Array<{ config_json: unknown }>>`
+    SELECT config_json FROM projects WHERE id = ${projectId}`;
+  return resolveRetirementPolicy(mergeRetirementRules(globalRow?.rules_json, projectRow?.config_json), now);
+}
 
 export async function readGlobalRetirementPolicy(db: KnowledgeDb, now: Date = new Date()): Promise<RetirementPolicy> {
   const [row] = await db<Array<{ rules_json: Record<string, unknown> | null }>>`
@@ -215,7 +232,7 @@ export async function readVersionEligibilityMap(
   options: { now?: Date; policy?: RetirementPolicy } = {},
 ): Promise<{ policy: RetirementPolicy; eligibility: Map<string, Eligibility>; cohorts: Map<string, PolishCohort> }> {
   const now = options.now ?? new Date();
-  const policy = options.policy ?? await readGlobalRetirementPolicy(db, now);
+  const policy = options.policy ?? await readRetirementPolicyForProject(db, projectId, now);
   const eligibility = new Map<string, Eligibility>();
   const uniqueIds = [...new Set(versionIds)];
   if (!uniqueIds.length) return { policy, eligibility, cohorts: new Map() };
@@ -275,11 +292,18 @@ export async function readVersionEligibilityMap(
     const negativeRoots = new Set<string>();
     const confirmedNegativeRoots = new Set<string>();
     let lastSuccessAt: Date | null = null;
+    // #1321 评审：最近一次实际使用（读取或任意反馈，含「需要修订」）也要推进闲置锚点。
+    let lastUseAt: Date | null = null;
     let hasFeedback = false;
 
     for (const memberId of cohort.versionIds) {
       for (const row of rowsByVersion.get(memberId) ?? []) {
         if (row.has_feedback) hasFeedback = true;
+        // 只用「反馈的记录时间」：纯阅读不算使用（评审 r5），但任意反馈（含「需要修订」）都算用过。
+        if (row.recorded_at) {
+          const ts = new Date(row.recorded_at);
+          if (!lastUseAt || ts.getTime() > lastUseAt.getTime()) lastUseAt = ts;
+        }
         if (row.outcome === "success" && row.recorded_at) {
           const ts = new Date(row.recorded_at);
           if (!lastSuccessAt || ts.getTime() > lastSuccessAt.getTime()) lastSuccessAt = ts;
@@ -304,6 +328,7 @@ export async function readVersionEligibilityMap(
       confirmedNegativeDistinctTasks: confirmedNegativeRoots.size,
       versionCreatedAt: cohort.cohortCreatedAt,
       lastSuccessAt,
+      lastUseAt,
       hasFeedback,
       effectiveAt: policy.effectiveAt,
       idleDaysThreshold: policy.idleDaysThreshold,

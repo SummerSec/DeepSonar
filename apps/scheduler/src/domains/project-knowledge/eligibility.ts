@@ -77,6 +77,21 @@ export function resolveRetirementPolicy(
   };
 }
 
+/** #1321：把项目级 `config_json.knowledge_retirement` 覆盖合并到全局 rules 上（纯函数，便于单测）。 */
+export function mergeRetirementRules(
+  globalRules: Record<string, unknown> | null | undefined,
+  projectConfig: unknown,
+): Record<string, unknown> {
+  const global = globalRules && typeof globalRules === "object" && !Array.isArray(globalRules)
+    ? globalRules as Record<string, unknown> : {};
+  const config = projectConfig && typeof projectConfig === "object" && !Array.isArray(projectConfig)
+    ? projectConfig as Record<string, unknown> : {};
+  const overrides = config.knowledge_retirement && typeof config.knowledge_retirement === "object"
+    && !Array.isArray(config.knowledge_retirement)
+    ? config.knowledge_retirement as Record<string, unknown> : {};
+  return { ...global, ...overrides };
+}
+
 export type IdleStatus = "elapsed" | "not_elapsed" | "unproven";
 
 export type EligibilityInput = {
@@ -91,6 +106,11 @@ export type EligibilityInput = {
    * 的读取时间，也不是采用时间）。它把闲置起算点推后；缺失时结论保持未证实。
    */
   lastSuccessAt: Date | null;
+  /**
+   * 最近一次**实际使用**该版本的时间（读取记录或任意反馈，含「需要修订」）。
+   * #1321 评审：刚用过但只留了修订建议的条目，不能被当成闲置下架。
+   */
+  lastUseAt?: Date | null;
   /** 该版本是否存在任何显式评价（不是阅读/搜索记录）。 */
   hasFeedback: boolean;
   /** 启用日来源；缺省时回退常量并标未核实（见 resolveRetirementEffectiveAt）。 */
@@ -129,8 +149,9 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
   const candidates: number[] = [effective.at.getTime()];
   if (input.versionCreatedAt) candidates.push(input.versionCreatedAt.getTime());
   if (input.lastSuccessAt) candidates.push(input.lastSuccessAt.getTime());
+  if (input.lastUseAt) candidates.push(input.lastUseAt.getTime());
   if (input.restoredAt) candidates.push(input.restoredAt.getTime());
-  const anchor = input.versionCreatedAt || input.lastSuccessAt
+  const anchor = input.versionCreatedAt || input.lastSuccessAt || input.lastUseAt
     ? new Date(Math.max(...candidates))
     : null;
   const idleDays = anchor ? Math.floor((now.getTime() - anchor.getTime()) / DAY_MS) : null;
@@ -138,7 +159,9 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
   // 不据此产出「确定闲置」的结论，也不影响候选布尔值（评审 r4）。
   const provisional = effective.provisional;
   // 门槛是「有显式成功评价」（采用证据），不是「有任何反馈」：只读过或只提过建议都不算采用（评审 r5）。
-  const idleStatus: IdleStatus = provisional || anchor === null || input.lastSuccessAt === null
+  const idleStatus: IdleStatus = provisional || anchor === null
+    // 用 == null 同时覆盖 undefined：调用方通常不传 lastUseAt，漏掉它会误判成「有过近期使用」。
+    || (input.lastSuccessAt == null && input.lastUseAt == null)
     ? "unproven" : idleDays !== null && idleDays >= idleDaysThreshold ? "elapsed" : "not_elapsed";
   return {
     negative_distinct_tasks: input.negativeDistinctTasks,

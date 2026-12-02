@@ -8,6 +8,7 @@ import {
   KNOWLEDGE_RETIRE_NEGATIVE_TASKS,
   KNOWLEDGE_RETIREMENT_EFFECTIVE_AT,
   knowledgeEligibility,
+  mergeRetirementRules,
   normalizeKnowledgeBody,
   resolveRetirementEffectiveAt,
   resolveRetirementPolicy,
@@ -285,4 +286,70 @@ test("#1321 RecordKnowledgeFeedbackPayload 拒绝缺失或纯空白 reason 并�
   assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "已采用且实测无用", adopted: true }).success, true);
   assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "仅阅读建议", adopted: false }).success, true);
   assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "类型错误", adopted: "yes" }).success, false);
+});
+
+test("#1321 最近被用过但只留了修订建议的条目不算闲置", () => {
+  const now = new Date("2026-12-02T00:00:00.000Z");
+  const eligibility = knowledgeEligibility({
+    negativeDistinctTasks: 0,
+    versionCreatedAt: new Date(now.getTime() - 400 * 86_400_000),
+    // 只用过、没有「成功」评价：旧实现会判 unproven 或直接按 400 天算闲置。
+    lastSuccessAt: null,
+    lastUseAt: new Date(now.getTime() - 10 * 86_400_000),
+    hasFeedback: true,
+    effectiveAt: { at: new Date("2026-01-01T00:00:00.000Z"), provisional: false },
+    now,
+  });
+  assert.equal(eligibility.idle_days, 10, "闲置天数必须从最近一次实际使用起算");
+  assert.equal(eligibility.idle_status, "not_elapsed", "刚用过就不算闲置");
+  assert.equal(eligibility.last_success_feedback_at, null, "没有成功评价时不伪造时间");
+});
+
+test("#1321 项目 config_json.knowledge_retirement 覆盖全局阈值", () => {
+  const merged = mergeRetirementRules(
+    { knowledge_retirement_idle_days: 365, knowledge_retirement_negative_tasks: 5 },
+    { knowledge_retirement: { knowledge_retirement_idle_days: 30 } },
+  );
+  const policy = resolveRetirementPolicy(merged, new Date("2026-12-02T00:00:00.000Z"));
+  assert.equal(policy.idleDaysThreshold, 30, "项目覆盖必须生效");
+  assert.equal(policy.negativeTasksThreshold, KNOWLEDGE_RETIRE_NEGATIVE_TASKS, "未覆盖的键回退全局");
+});
+
+test("#1321 最近一次反馈是「需要修订」也算用过：不得判为闲置（评审 r6）", () => {
+  const day = 86_400_000;
+  const enabledAt = new Date("2026-01-01T00:00:00.000Z");
+  const now = new Date(enabledAt.getTime() + 400 * day);
+  const out = knowledgeEligibility({
+    negativeDistinctTasks: 0,
+    versionCreatedAt: enabledAt,
+    lastSuccessAt: null,
+    // 只提过「需要修订」，没有成功评价；但确实是最近用过的
+    lastUseAt: new Date(enabledAt.getTime() + 399 * day),
+    hasFeedback: true,
+    effectiveAt: { at: enabledAt, provisional: false },
+    now,
+  });
+  assert.equal(out.idle_days, 1, "闲置天数应从最近一次使用起算");
+  assert.equal(out.idle_status, "not_elapsed", "最近用过就不能算闲置");
+  const stale = knowledgeEligibility({
+    negativeDistinctTasks: 0,
+    versionCreatedAt: enabledAt,
+    lastSuccessAt: null,
+    lastUseAt: new Date(enabledAt.getTime() + 10 * day),
+    hasFeedback: true,
+    effectiveAt: { at: enabledAt, provisional: false },
+    now,
+  });
+  assert.equal(stale.idle_status, "elapsed", "很久没用时仍要判为闲置");
+});
+
+test("#1321 项目级阈值覆盖全局默认（评审 r6 第 1 点）", () => {
+  // mergeRetirementRules 返回扁平规则对象：全局规则与 project.config_json.knowledge_retirement 浅合并。
+  const merged = mergeRetirementRules({ negative_tasks: 5, idle_days: 365 }, { knowledge_retirement: { idle_days: 30 } });
+  assert.equal(merged.idle_days, 30, "项目配置必须覆盖全局");
+  assert.equal(merged.negative_tasks, 5, "未覆盖的键沿用全局");
+  const untouched = mergeRetirementRules({ idle_days: 365 }, {});
+  assert.deepEqual(untouched, { idle_days: 365 }, "没有项目配置时保持全局");
+  const nonObject = mergeRetirementRules({ idle_days: 365 }, { knowledge_retirement: [] });
+  assert.equal(nonObject.idle_days, 365, "非法项目配置不得清掉全局阈值");
 });
