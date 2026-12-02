@@ -31,6 +31,14 @@ Scheduler 侧补 `deepsonar_gateway_settlement_total{result}`（`settled`/`not_s
 
 `deepsonar_gateway_allowance_refusal_total{group,result}` 只统计**预算读取阶段**的 `/gateway/_allowance` 拒绝（`#1338`）：`group` 按拒绝码前缀归成固定四类（`job`/`repair`/`gateway`/`other`），`result` 只有 `denied`/`error`；凭据失效、绑定不匹配、workload 不匹配等在预算读取之前就返回，**不计入**该指标。它只回答"预算咨询被哪一族拒绝了多少次"，不代表拒绝率或任务失败率，也不改变允许/拒绝判定。
 
+`/health` 另给一份**服务端进程内**的咨询耗时视图（`#1260`）：`gateway.allowance_p95_bucket_ms` 是
+直方图桶上界的近似分位（桶边界 …5、10、30、60… 秒，10–30 秒桶内的 11s 与 27s 都读成 30s，
+**不是**精确 P95）；目标分位落进 `+Inf` 桶时 `gateway.allowance_p95_overflow` 为 `true` 且分位为 `null`，
+不用最大桶 300 秒低报尾部；判断 15 秒界线请看 `gateway.allowance_over_15s`（严格大于 15 秒的样本数，
+在观测时按真实秒数精确累计）与 `gateway.allowance_samples`（总数），二者无样本时为 `null`。
+样本是**进程启动以来累计**、重启清零，与"客户端 15 秒期限是否命中"不是同一件事，
+也不能替代客户端侧请求数与端到端 P95 的实测。
+
 **结算 404 不再是任务终态（#1262）**：Pi 侧询价探针拿到 404 时，既无法证明「这次请求没有落地」，也无法区分是 Scheduler 的 `{"status":"not_found"}` 还是代理/路由的默认 404 页面，因此按「没有证据」处理——不据此重试（避免重复外部效果），也**不把 404 变成 Job 的终态错误**；任务仍按原 SDK 结果收敛。这样一次代理侧 404 不会再让整份沙箱直接失败。
 
 **边界**：这两层各自说明「我收到了什么、我怎么回的」，但同一条请求无法跨层关联——代理日志不含 request id，Scheduler 日志不含客户端来源，Pi 侧诊断本轮未改。因此当怀疑请求没到达时，可以用两边的计数与模板判断「代理有没有收到这类请求」「Scheduler 有没有收到此类查询」，不能据此断定某个具体 Job 停在哪一层；跨层关联需要另加一个不泄露 URL/凭据/响应体的关联标识。
