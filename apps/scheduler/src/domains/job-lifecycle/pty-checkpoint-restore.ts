@@ -185,3 +185,39 @@ export async function applyPtyRecoveryRestore(
   }
   return restored.session;
 }
+
+/** 本次 Attempt 是否挂在一份 `job.recovery_resumed` 审计上（决定要不要还原）。 */
+export async function hasPtyRecoveryReceipt(
+  db: Parameters<typeof readPtyCheckpointMaterial>[0],
+  input: { jobId: string; attemptNo: number },
+): Promise<boolean> {
+  const rows = await db<Array<{ present: number }>>`
+    SELECT 1 AS present
+    FROM audit_logs
+    WHERE action = 'job.recovery_resumed' AND result = 'ok'
+      AND resource_type = 'job' AND resource_id = ${input.jobId}
+      AND after_json->>'target_attempt_no' ~ '^[0-9]{1,9}$'
+      AND (after_json->>'target_attempt_no')::int = ${input.attemptNo}
+    LIMIT 1
+  `;
+  return rows.length > 0;
+}
+
+/**
+ * 执行侧唯一入口：不是续做 Attempt 返回 null（照常新开现场）；
+ * 是续做但断点还原不出来则**抛错**——绝不退化成「从头再跑一遍」，
+ * 那正是 #1181 要禁止的重复执行。
+ */
+export async function restorePtyRecoverySession(
+  db: Parameters<typeof readPtyCheckpointMaterial>[0],
+  input: {
+    jobId: string;
+    attemptNo: number;
+    host: { run: (command: string) => Promise<unknown>; uploadFile: (bytes: Buffer, destPath: string) => Promise<void> };
+  },
+): Promise<RestoredCheckpointSession | null> {
+  if (!(await hasPtyRecoveryReceipt(db, input))) return null;
+  const restored = await resolvePtyRecoveryRestore(db, input);
+  if (!restored) throw new Error("PTY_RECOVERY_CHECKPOINT_UNUSABLE");
+  return applyPtyRecoveryRestore(restored, input.host);
+}
