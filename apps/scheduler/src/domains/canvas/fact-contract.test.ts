@@ -68,6 +68,7 @@ test("L0 从稳定列读取 Fact 验证态，并有界投影 human subject", () 
 
 test("Fact 路由 scopes 与管理动作分离", () => {
   assert.equal(requiredScopeForRoute("GET", "/canvases/:id/facts"), "tasks:read");
+  assert.equal(requiredScopeForRoute("GET", "/canvases/:id/facts/summary"), "tasks:read");
   assert.equal(requiredScopeForRoute("GET", "/canvases/:id/facts/:nodeId"), "tasks:read");
   assert.equal(requiredScopeForRoute("PATCH", "/canvases/:id/facts/:nodeId/verification"), "jobs:control");
   assert.equal(requiredScopeForRoute("POST", "/findings/:id/verify"), "jobs:control");

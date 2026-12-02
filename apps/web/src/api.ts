@@ -220,6 +220,8 @@ export interface Project {
   active_jobs?: number;
   max_concurrent_jobs?: number | null;
   max_concurrent_jobs_source?: "project" | "global";
+  /** #1320：项目默认目标环境（只读投影），创建页用来显示"沿用"。 */
+  target_environment?: { software?: string; version?: string } | null;
 }
 
 export interface SharedAsset {
@@ -452,6 +454,14 @@ export interface FactSummary {
     type: string;
     status: string;
   } | null;
+}
+
+export interface CanvasFactsSummary {
+  canvas_id: string;
+  total: number;
+  verification_status: Array<{ key: string; count: number }>;
+  conflict_count: number;
+  latest_updated_at: string | null;
 }
 
 export interface FactTraceNode {
@@ -2345,6 +2355,7 @@ export const api = {
     canvas_id: query.canvas_id,
   })}`),
   projects: () => get<Project[]>("/projects"),
+  project: (id: string) => get<Project>(`/projects/${id}`),
   createProject: (p: { name: string; description?: string }) =>
     send<Project>("POST", "/projects", p),
   updateProject: (id: string, p: { name?: string; description?: string; status?: "active" | "archived" }) =>
@@ -2375,6 +2386,8 @@ export const api = {
       content: string;
       task_contract?: TaskContract;
       device?: import("@deepsonar/shared-types").DeviceRequirement;
+      /** #1320：目标运行环境（软件与版本），创建期冻结进 Job 快照。 */
+      environment?: { software?: string; version?: string };
       /** 省略则继承项目设置；服务端在任务创建时冻结。 */
       allow_egress?: boolean;
       finding_protocol?: FindingProtocolConfig;
@@ -2514,6 +2527,8 @@ export const api = {
       limit: opts?.limit ? String(opts.limit) : undefined,
     })}`,
   ),
+  factsSummary: (canvasId: string) =>
+    get<CanvasFactsSummary>(`/canvases/${canvasId}/facts/summary`),
   fact: (canvasId: string, nodeId: string) =>
     get<FactDetail>(`/canvases/${canvasId}/facts/${nodeId}`),
   setFactVerification: (

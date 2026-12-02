@@ -359,6 +359,7 @@ jobs:
           echo "Pinned OpenSandbox server did not become healthy" >&2
           exit 1
       - name: Real dispatched REA Job, Evidence, Fact and independent Verify
+        id: rea-job-acceptance
         env:
           TEST_DATABASE_URL: postgres://deepsonar:deepsonar-ci-pass@127.0.0.1:5432/postgres
           OPEN_SANDBOX_API_KEY: reverse-ci-ephemeral-fixture-key
@@ -368,6 +369,13 @@ jobs:
           set -euo pipefail
           export REA_JOB_IMAGE="$(docker image inspect --format '{{.Id}}' deepsonar-reverse:native-ci)"
           pnpm ci:integration:rea-job
+      - name: Report OpenSandbox egress startup errors
+        if: ${{ failure() && steps.rea-job-acceptance.outcome == 'failure' }}
+        run: |
+          # 在清理服务前记录容器启动错误，只读取本次验收的服务日志。
+          timeout 15s docker logs --tail 400 deepsonar-opensandbox 2>&1 \
+            | grep -E 'action=(create|start|cleanup) egress sidecar .*\| error=|Egress sidecar did not become ready' \
+            | tail -n 30 || true
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:

@@ -4,7 +4,15 @@ import { registerHooks } from "node:module";
 import { act, createElement } from "react";
 import { JSDOM } from "jsdom";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
-import { api, type FactSummary, type FindingSummary, type PageEnvelope, type TaskReport } from "../api";
+import {
+  api,
+  type CanvasFactsSummary,
+  type FactSummary,
+  type FindingSummary,
+  type PageEnvelope,
+  type ProjectFindingsSummary,
+  type TaskReport,
+} from "../api";
 import { AuthProvider, RequireAuth } from "../auth";
 import { ConfirmDialogProvider } from "../components/ConfirmDialog";
 
@@ -14,6 +22,63 @@ interface PageFixture {
   targetJson?: Record<string, unknown>;
   report?: TaskReport | null;
   initialUrl?: string;
+  factsSummaryError?: string | null;
+  findingsSummaryError?: string | null;
+}
+
+function summarizeFacts(canvasId: string, facts: readonly FactSummary[]): CanvasFactsSummary {
+  const counts = new Map<string, number>([
+    ["unverified", 0],
+    ["verifying", 0],
+    ["verified", 0],
+    ["rejected", 0],
+    ["needs_human", 0],
+  ]);
+  const outcomesByFinding = new Map<string, Set<string>>();
+  let latest: string | null = null;
+  for (const fact of facts) {
+    counts.set(fact.verification_status, (counts.get(fact.verification_status) ?? 0) + 1);
+    const stamp = fact.updated_at ?? fact.created_at;
+    if (stamp && (!latest || Date.parse(stamp) > Date.parse(latest))) latest = stamp;
+    const findingId = fact.verification?.finding_id ?? fact.finding?.id;
+    const outcome = fact.verification?.outcome;
+    if (findingId && outcome) {
+      const bucket = outcomesByFinding.get(findingId) ?? new Set<string>();
+      bucket.add(outcome);
+      outcomesByFinding.set(findingId, bucket);
+    }
+  }
+  let conflictCount = 0;
+  for (const set of outcomesByFinding.values()) {
+    if (set.has("supports") && set.has("refutes")) conflictCount += 1;
+  }
+  return {
+    canvas_id: canvasId,
+    total: facts.length,
+    verification_status: [...counts.entries()].map(([key, count]) => ({ key, count })),
+    conflict_count: conflictCount,
+    latest_updated_at: latest,
+  };
+}
+
+function summarizeFindings(projectId: string, findings: readonly FindingSummary[]): ProjectFindingsSummary {
+  const verifyCounts = new Map<string, number>();
+  for (const finding of findings) {
+    const status = (finding.verify_status ?? "pending").trim().toLowerCase();
+    verifyCounts.set(status, (verifyCounts.get(status) ?? 0) + 1);
+  }
+  return {
+    project_id: projectId,
+    total: findings.length,
+    project_total: findings.length,
+    list_window: 500,
+    truncated: false,
+    profiles: [],
+    severity: [],
+    verify_status: [...verifyCounts.entries()].map(([key, count]) => ({ key, count })),
+    disposition: [],
+    canvases: [],
+  };
 }
 
 const DEFAULT_USAGE: FactSummary["usage"] = {
@@ -229,6 +294,14 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
       has_more: false,
       next_cursor: null,
     }),
+    factsSummary: async (canvasId: string): Promise<CanvasFactsSummary> => {
+      if (fixture.factsSummaryError) throw new Error(fixture.factsSummaryError);
+      return summarizeFacts(canvasId, fixture.facts);
+    },
+    projectFindingsSummary: async (projectId: string): Promise<ProjectFindingsSummary> => {
+      if (fixture.findingsSummaryError) throw new Error(fixture.findingsSummaryError);
+      return summarizeFindings(projectId, fixture.findings);
+    },
     projectReports: async () => ({
       tasks: fixture.report ? [{ canvas_id: "task-a", task_reports: [fixture.report] }] : [],
     }),
@@ -273,7 +346,12 @@ async function mountTaskCanvasPage(context: TestContext, fixture: PageFixture) {
     hooks.deregister();
   };
 
-  return { dom, router, flush, cleanup };
+  const tick = async () => {
+    await act(async () => { context.mock.timers.tick(5000); });
+    await flush();
+  };
+
+  return { dom, router, flush, tick, cleanup };
 }
 
 function findStatCard(doc: Document, label: string): HTMLElement {
@@ -362,6 +440,35 @@ test("#1359 51 条事实（第 51 条待人工 + 前页有冲突）：总览初�
     assert.equal(search.includes("profile="), false, "钻取待验证必须清空残留 profile");
     assert.match(doc.body.textContent ?? "", /待验证项一/u);
     assert.match(doc.body.textContent ?? "", /验证中项二/u);
+
+    // 回到总览，第 51 条事实状态改为 verified 后，无需翻页或手动刷新，下一轮独立聚合刷新后待人工卡自动归 0
+    const overviewTab3 = [...doc.querySelectorAll("button")].find((btn) => btn.textContent?.trim() === "总览") as HTMLButtonElement | undefined;
+    assert.ok(overviewTab3);
+    await act(async () => { overviewTab3.click(); });
+    await env.flush();
+    assert.equal(statValue(findStatCard(doc, "待人工")), "1");
+    facts[50] = { ...facts[50], verification_status: "verified", updated_at: "2026-01-02T00:00:00Z" };
+    await env.tick();
+    assert.equal(statValue(findStatCard(doc, "待人工")), "0", "第 51 条变为 verified 后，下一轮聚合刷新必须更新卡片为 0");
+    assert.equal(statValue(findStatCard(doc, "冲突")), "1", "冲突统计仍保持任务级准确值");
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("#1359 任务级统计查询失败或无权限时显示「暂不可用」，不误报为 0", async (context) => {
+  const env = await mountTaskCanvasPage(context, {
+    findings: [makeFinding("f1", { verify_status: "confirmed" })],
+    facts: [makeFact("fact-01", { verification_status: "needs_human" })],
+    factsSummaryError: "HTTP 403 Forbidden",
+    findingsSummaryError: "HTTP 500 stats failed",
+  });
+  try {
+    const doc = env.dom.window.document;
+    assert.equal(statValue(findStatCard(doc, "已确认")), "暂不可用", "发现统计失败不得显示假 0");
+    assert.equal(statValue(findStatCard(doc, "待验证")), "暂不可用", "发现统计失败不得显示假 0");
+    assert.equal(statValue(findStatCard(doc, "待人工")), "暂不可用", "事实统计无权或失败不得显示假 0");
+    assert.equal(statValue(findStatCard(doc, "冲突")), "暂不可用", "冲突统计无权或失败不得显示假 0");
   } finally {
     await env.cleanup();
   }

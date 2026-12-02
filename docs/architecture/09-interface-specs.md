@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-11-24
+> 同步日期：2026-12-02
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面和 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -9,7 +9,7 @@
 
 `GET /tasks/:canvasId/retry-availability` 是使用 `jobs:control` 和现有项目范围校验的只读入口。它检查归档、活动执行及历史保留引用，返回 `allowed`，阻塞时返回具体原因和既有保留分类。Web 列表及详情在清空确认前调用它，保留分类及下一步同时用于处理实际 POST 的 409。查询通过后，重试仍按原事务内的当前事实、设备和执行配置准入。使用任务工作台的「下达任务」另建任务时继续使用原创建权限和设备授权。回归接既有 recovery 和 web-facts Actions，最终候选另验。
 
-Fact 列表、详情和人工动作响应的只读 `usage` 投影分别描述用途、当前 Finding 实际引用及待处理原因（#1019）。列表采用有界范围查询，详情再读取既有留存证据与当前 Plan 判据；截断与无法确认明确呈现未知。投影不提供写入权限，人工信任、技术验证与完成判据仍走原契约。详见[证据追踪](../EVIDENCE_TRACE.md#事实用途与待处理投影1019)。
+Fact 列表、详情和人工动作响应的只读 `usage` 投影分别描述用途、当前 Finding 实际引用及待处理原因（#1019）。列表采用有界范围查询，详情再读取既有留存证据与当前 Plan 判据；截断与无法确认明确呈现未知。`GET /canvases/:id/facts/summary` 沿用 `tasks:read` 与项目范围校验，提供不受 50 条分页截断的任务级 Fact 状态分桶计数、canonical Finding 支持/反驳冲突数及最近事实更新时间，供任务工作台总览独立刷新（与 `GET /projects/:id/findings/summary?canvas_id=...` 配套；读取失败在界面显示「暂不可用」，不回退成假 0）。投影不提供写入权限，人工信任、技术验证与完成判据仍走原契约。详见[证据追踪](../EVIDENCE_TRACE.md#事实用途与待处理投影1019)。
 
 ## 任务发现的状态显示与筛选（#1199）
 
@@ -444,7 +444,7 @@ FR-JOB-008 的手动恢复接口在人工等待期间优先返回当前请求的
 
 ## PTY 清理证据详情（#1143）
 
-GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项目归属权限，上限 64 条。它通过原 effect 的宿主审计引用读取精确进程终止、DELETE 与 sandbox 销毁结果。`host_kill_caller` 表示实际宿主调用来源，退出码未知保持 null。字段与恢复限制见 [PTY 清理专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
+GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项目归属权限，上限 64 条。它通过原 effect 的宿主审计引用读取精确进程终止、DELETE 与 sandbox 销毁结果。`host_kill_caller` 表示实际宿主调用来源，退出码未知保持 null。`connection_lifetime_ms` 记录 WebSocket 真正建立到**首次终止**的毫秒数：create/connect 阶段失败保持 null（不用 0 冒充），终止后的观察与清理等待不计入；落库只接受非负安全整数，其余（含旧记录、脏值）记 null（#1339）。字段与恢复限制见 [PTY 清理专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
 
 
 ## 模型用量待确认投影（#1082）

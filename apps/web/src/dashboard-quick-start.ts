@@ -106,6 +106,8 @@ export interface QuickStartTaskPayload {
   content: string;
   task_contract?: TaskContract;
   device?: DeviceRequirement;
+  /** #1320：目标运行环境；只有真的填了软件或版本才出现。 */
+  environment?: { software?: string; version?: string };
   allow_egress?: boolean;
 }
 
@@ -123,6 +125,8 @@ export interface QuickStartInput {
   networkOverride: NetworkOverride;
   task_contract?: TaskContract;
   device?: DeviceRequirement;
+  /** #1320：目标运行环境；留空表示不声明，检索时按「未证实」处理。 */
+  environment?: { software?: string; version?: string };
 }
 
 export type QuickStartResult =
@@ -248,13 +252,20 @@ export function quickStartNetworkQuery(value: NetworkOverride): { allow_egress?:
   return allow_egress === undefined ? {} : { allow_egress };
 }
 
-export function quickStartTaskPayload(input: Pick<QuickStartInput, "title" | "goal" | "networkOverride" | "task_contract" | "device">): QuickStartTaskPayload {
+export function quickStartTaskPayload(input: Pick<QuickStartInput, "title" | "goal" | "networkOverride" | "task_contract" | "device"> & Pick<Partial<QuickStartInput>, "environment">): QuickStartTaskPayload {
   const allow_egress = networkOverrideValue(input.networkOverride);
+  // 只有真的填了软件或版本才声明环境；留空不写，避免把空对象冻结成「已声明」。
+  const software = input.environment?.software?.trim();
+  const version = input.environment?.version?.trim();
+  const environment = software || version
+    ? { ...(software ? { software } : {}), ...(version ? { version } : {}) }
+    : undefined;
   return {
     title: input.title.trim(),
     content: input.goal.trim(),
     ...(input.task_contract ? { task_contract: input.task_contract } : {}),
     ...(input.device ? { device: input.device } : {}),
+    ...(environment ? { environment } : {}),
     ...(allow_egress === undefined ? {} : { allow_egress }),
   };
 }
@@ -305,6 +316,9 @@ export async function runQuickStart(input: QuickStartInput, client: QuickStartAp
   const readiness = await client.readiness(project.id, quickStartNetworkQuery(input.networkOverride));
   if (!readiness.ready) return { kind: "readiness_failed", project, readiness };
 
-  const task = await client.createTask(project.id, quickStartTaskPayload({ title, goal, networkOverride: input.networkOverride, task_contract: input.task_contract, device: input.device }));
+  const task = await client.createTask(project.id, quickStartTaskPayload({
+    title, goal, networkOverride: input.networkOverride,
+    task_contract: input.task_contract, device: input.device, environment: input.environment,
+  }));
   return { kind: "success", project, task };
 }

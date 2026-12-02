@@ -1,4 +1,5 @@
-import { api, type FactSummary } from "../api";
+import { useEffect, useState } from "react";
+import { api, type CanvasFactsSummary, type ProjectFindingsSummary } from "../api";
 import { FACT_FILTER_KEYS, updateFactPageQuery } from "../fact-page-state";
 import { clearFindingQuery, updateFindingQuery } from "../finding-query-state";
 import { PENDING_FINDING_STATUSES } from "./task-outcome";
@@ -6,22 +7,55 @@ import { writeTaskWorkbenchView } from "./task-workbench-tabs";
 import type { OverviewStatKind } from "./TaskOverview";
 
 /**
- * 拉取任务全量 Facts 索引（独立于 Facts 页的 URL 筛选与 50 条分页），
- * 让总览计数、冲突判定与报告过时检查始终以任务级全集为准。
+ * 任务总览独立聚合刷新（服务端统计，不受 50 条分页或列表筛选影响）。
+ * 查询失败或无权时返回 error 且置空旧统计，由总览卡片显示「暂不可用」而非假 0。
  */
-export async function loadFactIndex(canvasId: string): Promise<FactSummary[]> {
-  const rows: FactSummary[] = [];
-  const seenCursors = new Set<string>();
-  let after: string | null = null;
-  for (let pageNumber = 0; pageNumber < 80; pageNumber += 1) {
-    const page = await api.factsPage(canvasId, { after, limit: 50 });
-    rows.push(...page.items);
-    if (!page.has_more || !page.next_cursor) return rows;
-    if (seenCursors.has(page.next_cursor)) throw new Error("Fact 索引游标没有前进");
-    seenCursors.add(page.next_cursor);
-    after = page.next_cursor;
-  }
-  throw new Error("Fact 索引超过 4000 条安全上限");
+export function useTaskOverviewStats(projectId: string | undefined, canvasId: string | undefined) {
+  const [factsSummary, setFactsSummary] = useState<CanvasFactsSummary | null>(null);
+  const [findingsSummary, setFindingsSummary] = useState<ProjectFindingsSummary | null>(null);
+  const [factsSummaryError, setFactsSummaryError] = useState<string | null>(null);
+  const [findingsSummaryError, setFindingsSummaryError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!projectId || !canvasId) return;
+    let stop = false;
+    setFactsSummary(null);
+    setFactsSummaryError(null);
+    setFindingsSummary(null);
+    setFindingsSummaryError(null);
+    const tick = () => {
+      api.factsSummary(canvasId)
+        .then((summary) => {
+          if (stop) return;
+          setFactsSummary(summary);
+          setFactsSummaryError(null);
+        })
+        .catch((e) => {
+          if (stop) return;
+          setFactsSummary(null);
+          setFactsSummaryError(e instanceof Error ? e.message : String(e));
+        });
+      api.projectFindingsSummary(projectId, { canvas_id: canvasId })
+        .then((summary) => {
+          if (stop) return;
+          setFindingsSummary(summary);
+          setFindingsSummaryError(null);
+        })
+        .catch((e) => {
+          if (stop) return;
+          setFindingsSummary(null);
+          setFindingsSummaryError(e instanceof Error ? e.message : String(e));
+        });
+    };
+    tick();
+    const timer = window.setInterval(tick, 5000);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+    };
+  }, [projectId, canvasId]);
+
+  return { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError };
 }
 
 /**

@@ -208,30 +208,30 @@ export function TaskOverview({
         <section className="grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="验证结果统计">
           <OverviewStat
             label="已确认"
-            value={outcome.confirmed_count}
-            hint="证据成立的结论"
-            tone={outcome.confirmed_count > 0 ? "live" : "neutral"}
+            value={outcome.findings_stats_unavailable ? "暂不可用" : outcome.confirmed_count}
+            hint={outcome.findings_stats_unavailable ? "任务级发现统计读取失败" : "证据成立的结论"}
+            tone={!outcome.findings_stats_unavailable && outcome.confirmed_count > 0 ? "live" : "neutral"}
             onClick={onOpenStat ? () => onOpenStat("confirmed") : undefined}
           />
           <OverviewStat
             label="待验证"
-            value={outcome.pending_verification_count}
-            hint="还缺验证"
-            tone={outcome.pending_verification_count > 0 ? "accent" : "neutral"}
+            value={outcome.findings_stats_unavailable ? "暂不可用" : outcome.pending_verification_count}
+            hint={outcome.findings_stats_unavailable ? "任务级发现统计读取失败" : "还缺验证"}
+            tone={!outcome.findings_stats_unavailable && outcome.pending_verification_count > 0 ? "accent" : "neutral"}
             onClick={onOpenStat ? () => onOpenStat("pending") : undefined}
           />
           <OverviewStat
             label="待人工"
-            value={outcome.needs_human_fact_count}
-            hint="Facts 里等人工信任判定（任务级合计见状态）"
-            tone={outcome.needs_human_fact_count > 0 ? "warn" : "neutral"}
+            value={outcome.facts_stats_unavailable ? "暂不可用" : outcome.needs_human_fact_count}
+            hint={outcome.facts_stats_unavailable ? "任务级事实统计读取失败" : "Facts 里等人工信任判定（任务级合计见状态）"}
+            tone={!outcome.facts_stats_unavailable && outcome.needs_human_fact_count > 0 ? "warn" : "neutral"}
             onClick={onOpenStat ? () => onOpenStat("needs_human") : undefined}
           />
           <OverviewStat
             label="冲突"
-            value={outcome.conflict_count}
-            hint="支持与反驳并存（暂无可下钻的冲突视图）"
-            tone={outcome.conflict_count > 0 ? "crit" : "neutral"}
+            value={outcome.facts_stats_unavailable ? "暂不可用" : outcome.conflict_count}
+            hint={outcome.facts_stats_unavailable ? "任务级事实统计读取失败" : "支持与反驳并存（暂无可下钻的冲突视图）"}
+            tone={!outcome.facts_stats_unavailable && outcome.conflict_count > 0 ? "crit" : "neutral"}
           />
         </section>
 
@@ -360,18 +360,21 @@ function OverviewStat({
   onClick,
 }: {
   label: string;
-  value: number;
+  value: number | string;
   hint: string;
   tone: "neutral" | "live" | "accent" | "warn" | "crit";
   onClick?: () => void;
 }) {
+  const valueClass = typeof value === "number"
+    ? "mt-1.5 font-mono text-[24px] font-semibold leading-none tracking-[-0.03em] text-[var(--text-strong)]"
+    : "mt-1.5 font-mono text-[15px] font-medium leading-6 text-[var(--text-muted)]";
   const inner = (
     <>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-[var(--text-muted)]">{label}</span>
         <span className={`task-overview-stat-dot is-${tone}`} aria-hidden="true" />
       </div>
-      <div className="mt-1.5 font-mono text-[24px] font-semibold leading-none tracking-[-0.03em] text-[var(--text-strong)]">
+      <div className={valueClass}>
         {value}
       </div>
       <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">

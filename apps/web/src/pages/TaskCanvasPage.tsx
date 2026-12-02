@@ -73,7 +73,7 @@ import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
-import { buildOverviewStatSearchParams, loadFactIndex } from "../task-workbench/overview-projection";
+import { buildOverviewStatSearchParams, useTaskOverviewStats } from "../task-workbench/overview-projection";
 import {
   REFUTED_FINDING_STATUSES,
   projectCognitionStatus,
@@ -173,10 +173,9 @@ export function TaskCanvasPage() {
   const [nodes, setNodes] = useState<CanvasNode[]>([]);
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
-  const [factIndex, setFactIndex] = useState<FactSummary[]>([]);
+  const { factsSummary, findingsSummary, factsSummaryError, findingsSummaryError } = useTaskOverviewStats(projectId, canvasId);
   const [findingIndex, setFindingIndex] = useState<FindingSummary[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
-  const [factIndexError, setFactIndexError] = useState<string | null>(null);
   const [findingIndexError, setFindingIndexError] = useState<string | null>(null);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsCursor, setJobsCursor] = useState<string | null>(null);
@@ -246,8 +245,6 @@ export function TaskCanvasPage() {
   useEffect(() => {
     if (!canvasId || !projectId) return;
     let stop = false;
-    setFactIndex([]);
-    setFactIndexError(null);
     setFindingIndex([]);
     setFindingIndexError(null);
     setJobsError(null);
@@ -273,13 +270,6 @@ export function TaskCanvasPage() {
       })
       .catch((e) => {
         if (!stop) setFindingIndexError(String(e));
-      });
-    loadFactIndex(canvasId)
-      .then((rows) => {
-        if (!stop) setFactIndex((before) => mergeRefreshedPage(before, rows));
-      })
-      .catch((e) => {
-        if (!stop) setFactIndexError(String(e));
       });
     const tick = () => {
       api.jobsPage({ canvas_id: canvasId, limit: 50 })
@@ -351,7 +341,6 @@ export function TaskCanvasPage() {
         });
         if (stop) return;
         setFacts((before) => mergeRefreshedPage(page.items, before));
-        if (page.items.length) setFactIndex((before) => mergeRefreshedPage(page.items, before));
         setFactsLoading(false);
         setFactsError(null);
         if (!paginationRef.current.facts) {
@@ -426,7 +415,6 @@ export function TaskCanvasPage() {
         limit: 50,
       });
       setFacts((before) => appendUniqueRows(before, next.items));
-      if (next.items.length) setFactIndex((before) => mergeRefreshedPage(next.items, before));
       paginationRef.current.facts = { cursor: next.next_cursor, hasMore: next.has_more };
       setFactsCursor(next.next_cursor);
       setFactsHasMore(next.has_more);
@@ -685,12 +673,16 @@ export function TaskCanvasPage() {
   const decisionLabel = useMemo(() => formatHubDecisionLabel(convergence), [convergence]);
 
   const findingsForProjection = findingIndex.length ? findingIndex : findings;
-  const factsForProjection = factIndex.length ? factIndex : (factFilterKey === "|||" ? facts : []);
+  const factsForProjection = factFilterKey === "|||" ? facts : [];
   const outcome = useMemo(() => projectTaskOutcomeSummary({
     objective: taskIntentContentFromTarget(meta?.target_json) || meta?.title || "",
     lifecycle: taskLifecycle,
     findings: findingsForProjection,
     facts: factsForProjection,
+    findingsSummary,
+    factsSummary,
+    findingsStatsUnavailable: Boolean(findingsSummaryError),
+    factsStatsUnavailable: Boolean(factsSummaryError),
     report: taskReport
       ? {
         version: taskReport.version,
@@ -701,10 +693,14 @@ export function TaskCanvasPage() {
       }
       : null,
     canvasUpdatedAt: meta?.created_at ?? null,
-  }), [factsForProjection, findingsForProjection, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport]);
+  }), [factsForProjection, factsSummary, factsSummaryError, findingsForProjection, findingsSummary, findingsSummaryError, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport]);
   const statusLines = useMemo(() => {
     const refutedSet = new Set<string>(REFUTED_FINDING_STATUSES);
-    const refutedCount = findingsForProjection.filter((finding) => refutedSet.has((finding.verify_status ?? "").trim().toLowerCase())).length;
+    const refutedCount = findingsSummary
+      ? findingsSummary.verify_status
+        .filter((bucket) => refutedSet.has(bucket.key.trim().toLowerCase()))
+        .reduce((sum, bucket) => sum + bucket.count, 0)
+      : findingsForProjection.filter((finding) => refutedSet.has((finding.verify_status ?? "").trim().toLowerCase())).length;
     return projectTaskStatusLines(
       outcome.lifecycle,
       projectCognitionStatus({
@@ -716,7 +712,7 @@ export function TaskCanvasPage() {
       }),
       projectDeliveryStatus(taskReport, outcome.report_stale),
     );
-  }, [findingsForProjection, outcome, taskReport]);
+  }, [findingsForProjection, findingsSummary, outcome, taskReport]);
   const pendingActions = useMemo(() => projectTaskActions({
     findings: findingsForProjection,
     facts: factsForProjection,
@@ -859,7 +855,7 @@ export function TaskCanvasPage() {
     }
   };
   const visibleFindings = findingList.rows;
-  const pageError = [error, findingIndexError, factIndexError, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
+  const pageError = [error, findingIndexError, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
   const profileOptions = Array.from(new Set([
     ...profiles,
     ...[...findingIndex, ...findings, ...visibleFindings].map(finding => finding.profile),

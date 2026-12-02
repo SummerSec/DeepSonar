@@ -295,7 +295,7 @@ test("#1181 无授权任务创建后仍是 never", { skip: databaseUrl ? false :
 
 test("#1181 host checkpoint captures guarded workspace/session and validates original bytes after cleanup", {
   skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
-}, async () => {
+}, async t => {
   process.env.AGENT_MODE="fake";
   const { withKnowledgeDatabase,seedKnowledgeJob }=await import("../project-knowledge/test-support.js");
   const { persistPreparedJob }=await import("../../job-creation.js");
@@ -491,6 +491,47 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         VALUES(${jobId},${attemptId},${effectId},'canvas_delivery','settled')`;
       assert.equal(await sealPtyCheckpoint(tx,input),false,"settled business delivery is still not eligible");
       await db`DELETE FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id=${effectId}`;
+      // 让封存事务跨过采集时限，不等待实际的 60 秒。数据库事务仍按生产路径执行。
+      const clock = t.mock.method(performance, "now", () => 0);
+      const originalBegin = tx.begin;
+      const begin = t.mock.method(tx, "begin", (...args: unknown[]) => {
+        clock.mock.mockImplementation(() => 60_001);
+        return Reflect.apply(originalBegin, tx, args);
+      });
+      try {
+        assert.equal(await sealPtyCheckpoint(tx, input), false, "超时后不得封存");
+        assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION}
+          AND resource_id=${jobId}`).length, 0, "超时后不得写入成功回执");
+      } finally {
+        begin.mock.restore();
+        clock.mock.restore();
+      }
+      // 等真实 INSERT 返回后才推进时钟。独立连接验证事务没有提交这条回执。
+      const observer = await db.reserve();
+      const writeClock = t.mock.method(performance, "now", () => 0);
+      let writtenAuditId: unknown;
+      const writeBegin = t.mock.method(tx, "begin", (run: (transaction: typeof tx) => Promise<unknown>) =>
+        originalBegin(raw => run(new Proxy(raw, {
+          apply(target, thisArg, args) {
+            const query = Reflect.apply(target, thisArg, args);
+            if (!Array.isArray(args[0]) || !args[0][0].includes("INSERT INTO audit_logs")) return query;
+            return Promise.resolve(query).then(rows => {
+              writtenAuditId = rows[0]?.id;
+              writeClock.mock.mockImplementation(() => 60_001);
+              return rows;
+            });
+          },
+        }) as unknown as typeof tx)));
+      try {
+        assert.equal(await sealPtyCheckpoint(tx, input), false, "审计写入期间超时必须回滚");
+        assert.ok(writtenAuditId, "必须实际执行审计 INSERT");
+        assert.equal((await observer`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION}
+          AND resource_id=${jobId}`).length, 0, "其他连接不得读到超时回执");
+      } finally {
+        writeBegin.mock.restore();
+        writeClock.mock.restore();
+        observer.release();
+      }
       assert.equal(await sealPtyCheckpoint(tx,input),true);
       assert.ok(reads>=2);
       assert.equal(await sealPtyCheckpoint(tx,input),false,"one seal per original Job");

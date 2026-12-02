@@ -39,6 +39,7 @@ export const QUERY_PLANE_CONTRACTS: readonly QueryPlaneContract[] = [
       "GET /canvases/:id",
       "GET /findings/:id",
       "GET /canvases/:id/finding-research",
+      "GET /canvases/:id/facts/summary",
       "GET /projects/:id/findings/summary",
       "GET /projects/:id/reports",
     ],

@@ -14,6 +14,7 @@ import { captureCheckpointFiles, CheckpointFiles, checkpointHash, HUMAN_CHECKPOI
 import { ptyCheckpointAdapter, readPtyContinuationConsent } from "./pty-continuation-consent.js";
 
 export const PTY_CHECKPOINT_ACTION = "job.pty_checkpoint_sealed";
+const CAPTURE_TIMEOUT_MS = 60_000;
 const Uuid=z.string().uuid();
 const Digest=z.string().regex(/^[a-f0-9]{64}$/u);
 const Bytes=z.object({bytes:z.number().int().min(1).max(HUMAN_CHECKPOINT_FILE_BYTES),sha256:Digest}).strict();
@@ -270,10 +271,12 @@ export async function sealPtyCheckpoint(db:typeof sql,input:Capture):Promise<boo
     AND resource_id=${input.jobId} AND action=${PTY_CHECKPOINT_ACTION} LIMIT 1`;
   if(prior.length) return false;
   const checkpointId=randomUUID(),dir=directory(input.jobId,input.attemptId,checkpointId);
+  const expiresAt=performance.now()+CAPTURE_TIMEOUT_MS;
   let expired=false,timer:ReturnType<typeof setTimeout>|undefined;
+  const captureExpired=()=>expired||performance.now()>=expiresAt;
   let session: z.infer<typeof Bytes>|undefined;
   const put=async(bytes:Buffer)=>{
-    if(expired) throw new Error("PTY_CHECKPOINT_TIMEOUT");
+    if(captureExpired()) throw new Error("PTY_CHECKPOINT_TIMEOUT");
     return putBlob(dir,bytes);
   };
   const work=captureCheckpointFiles(input.host,checkpointId,input.excludedPaths,input.secrets,input.processBaseline,{
@@ -288,9 +291,9 @@ export async function sealPtyCheckpoint(db:typeof sql,input:Capture):Promise<boo
   let sealed=false;
   try {
     const files=await Promise.race([work,new Promise<never>((_,reject)=>{
-      timer=setTimeout(()=>{expired=true;reject(new Error("PTY_CHECKPOINT_TIMEOUT"));},60_000);
+      timer=setTimeout(()=>{expired=true;reject(new Error("PTY_CHECKPOINT_TIMEOUT"));},CAPTURE_TIMEOUT_MS);
     })]);
-    if(expired||!session) return false;
+    if(captureExpired()||!session) return false;
     const manifest=Manifest.parse({schema:"deepsonar.pty-checkpoint/v1",checkpoint_id:checkpointId,...initial,session,files});
     sealed=await db.begin(async raw=>{
       const tx=raw as unknown as typeof sql;
@@ -312,8 +315,11 @@ export async function sealPtyCheckpoint(db:typeof sql,input:Capture):Promise<boo
           parent=path.dirname(parent);
         }
       }
+      if(captureExpired()) return false;
       await recordDurableSystemAudit({action:PTY_CHECKPOINT_ACTION,projectId:initial.project_id,
         resourceType:"job",resourceId:input.jobId,after:{manifest,manifest_sha256:controlInputDigest(manifest)}},tx);
+      // 审计写入期间也可能超时。抛错回滚，避免提交迟到的封存回执。
+      if(captureExpired()) throw new Error("PTY_CHECKPOINT_TIMEOUT");
       return true;
     });
     return sealed;

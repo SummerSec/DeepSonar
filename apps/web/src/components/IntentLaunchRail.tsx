@@ -1,5 +1,8 @@
 import { TaskContractEditor, TaskContractFeedbackView } from "./TaskContractEditor";
 import { EMPTY_TASK_DEVICE, parseTaskDevice, TaskDeviceEditor } from "./TaskDeviceEditor";
+import { TaskEnvironmentFields } from "../pages/TaskEnvironmentFields.js";
+import { taskEnvironmentPayload } from "../pages/task-environment-payload.js";
+import { useProjectDefault } from "../pages/use-project-default.js";
 import { SnapshotConfigurationNotice } from "./SnapshotConfigurationNotice";
 import { parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } from "../task-contract-editor";
 import { ApiRequestError } from "../login-error";
@@ -94,6 +97,9 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
   const [createdProjectId, setCreatedProjectId] = useState<string | null>(null);
   const [contractDraft, setContractDraft] = useState("");
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
+  // #1320：首页入口也支持声明目标环境；留空表示不声明（检索按「未证实」处理）。
+  const [targetSoftware, setTargetSoftware] = useState("");
+  const [targetVersion, setTargetVersion] = useState("");
   const parsedDevice = parseTaskDevice(deviceDraft);
   const [contractFeedback, setContractFeedback] = useState<TaskContractFeedback>({});
   const [failedProjectId, setFailedProjectId] = useState<string | null>(null);
@@ -116,6 +122,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
   const selectedProject = activeProjects.find((project) => project.id === selectedProjectId) ?? null;
   const configurationProjectId = selectedProject?.id ?? createdProjectId;
   const isCreatingProject = selectedProjectId === NEW_PROJECT || !activeProjects.length;
+  const projectDefault = useProjectDefault(isCreatingProject ? undefined : selectedProject?.id);
   const canStart = hasLaunchWritePermission(status, me, isCreatingProject);
   const permissionLoading = status === null && me === null;
 
@@ -144,6 +151,8 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
   const selectProject = (id: string) => {
     selectionTouchedRef.current = true;
     setSelectedProjectId(id);
+    setTargetSoftware("");
+    setTargetVersion("");
     setReadiness(null);
     setContractFeedback({});
     setFailedProjectId(null);
@@ -192,6 +201,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
           networkOverride,
           task_contract: parsedContract.contract,
           device: parsedDevice.device,
+          ...taskEnvironmentPayload(targetSoftware, targetVersion),
         },
         {
           createProject: async (input) => {
@@ -332,7 +342,19 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                   {(["inherit", "allow", "deny"] as NetworkOverride[]).map((value) => <label key={value} className={networkOverride === value ? "is-selected" : ""}><input type="radio" name={`quick-start-network-${instanceId}`} value={value} checked={networkOverride === value} onChange={() => setNetworkOverride(value)} /><span>{networkOverrideLabel(value)}</span></label>)}
                 </fieldset>
                 <p>默认继承项目设置。覆盖只写入本次任务快照，不能指定镜像、凭据或 Agent 角色。</p>
-                <TaskDeviceEditor value={deviceDraft} onChange={setDeviceDraft} />
+                <div className="intent-launch-advanced-section">
+                  <TaskDeviceEditor value={deviceDraft} onChange={setDeviceDraft} />
+                </div>
+                <div className="intent-launch-advanced-section">
+                  <TaskEnvironmentFields
+                    software={targetSoftware}
+                    version={targetVersion}
+                    onSoftware={setTargetSoftware}
+                    onVersion={setTargetVersion}
+                    projectDefault={projectDefault}
+                    disabled={busy || Boolean(createdTaskHref)}
+                  />
+                </div>
                 {isCreatingProject && <p>设备任务需要先选择已有项目，并在该项目设置中启用设备接入。</p>}
               </div>
             </details>

@@ -1,4 +1,5 @@
 import { TaskContractEditor, TaskContractFeedbackView } from "../components/TaskContractEditor";
+import { taskEnvironmentPayload } from "./task-environment-payload.js";
 import { EMPTY_TASK_DEVICE, parseTaskDevice, TaskDeviceEditor } from "../components/TaskDeviceEditor";
 import { TaskNetworkEditor } from "../components/TaskNetworkEditor";
 import { SnapshotConfigurationNotice } from "../components/SnapshotConfigurationNotice";
@@ -21,6 +22,8 @@ import { formatBeijingTime, nextBeijing8amLocalValue, parseDatetimeLocalToIso, s
 import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OPTIONS, filterComposeSeedCandidates, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
 import { useTaskRetry } from "../use-task-retry";
 import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge, formatDate, formatElapsed, formatTime, relativeTime } from "../ui";
+import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
+import { useProjectDefault } from "./use-project-default.js";
 
 type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
@@ -30,13 +33,16 @@ const inputCls =
 const labelCls = "mb-1.5 block font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500";
 
 function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
-  const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string }>({
+  const projectDefault = useProjectDefault(projectId);
+  const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string; targetSoftware: string; targetVersion: string }>({
     title: initialSeedIds.length ? "围绕选中 Finding 继续深挖" : "",
     content: initialSeedIds.length ? "只围绕选中 Finding 做确认、补证或组合链，不扩大资产范围。" : "",
     kind: initialSeedIds.length ? "compose" : "standard",
     network: "project",
     schedule: "immediate",
     startAtLocal: nextBeijing8amLocalValue(),
+    targetSoftware: "",
+    targetVersion: "",
   });
   const [contractDraft, setContractDraft] = useState("");
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
@@ -149,6 +155,8 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
               ...(form.network === "project" ? {} : { allow_egress: form.network === "allow" }),
               ...(findingProtocol ? { finding_protocol: findingProtocol } : {}),
               ...(scheduledStartAt ? { scheduled_start_at: scheduledStartAt } : {}),
+              // #1320：目标环境随创建一起提交，服务端冻结进 Job 快照；留空则不声明。
+              ...taskEnvironmentPayload(form.targetSoftware, form.targetVersion),
             });
             flash(
               result.scheduled_start_at
@@ -207,6 +215,14 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
               rows={5}
             />
           </label>
+
+          <TaskEnvironmentFields
+            software={form.targetSoftware}
+            version={form.targetVersion}
+            onSoftware={(value) => setForm((prev) => ({ ...prev, targetSoftware: value }))}
+            onVersion={(value) => setForm((prev) => ({ ...prev, targetVersion: value }))}
+            projectDefault={projectDefault}
+            disabled={submitting || Boolean(createdCanvasId)} />
 
           <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={submitting || Boolean(createdCanvasId)} />
           <TaskContractFeedbackView feedback={contractFeedback} />

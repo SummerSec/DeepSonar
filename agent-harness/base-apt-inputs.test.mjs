@@ -45,6 +45,30 @@ test("base APT checks all three actual InRelease byte hashes before configuratio
   assert.ok(requests[2].endsWith(`/archive/debian-security/${frozen.snapshot}/dists/bookworm-security/InRelease`));
 });
 
+test("APT 快照连接超时后重试同一个固定地址", async () => {
+  const requests = [];
+  await verifyAptMetadata(fixture(), async url => {
+    requests.push(url);
+    if (requests.length === 1) {
+      throw new TypeError("fetch failed", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+    }
+    return { ok: true, arrayBuffer: async () => body.buffer };
+  });
+  assert.equal(requests.length, 4);
+  assert.equal(requests[1], requests[0]);
+  assert.ok(requests.every(url => url.startsWith("https://snapshot.debian.org/") && url.includes(frozen.snapshot)));
+});
+
+test("APT 快照连续超时后停止重试", async () => {
+  let requests = 0;
+  const timeout = new DOMException("读取超时", "TimeoutError");
+  await assert.rejects(verifyAptMetadata(fixture(), async () => {
+    requests++;
+    return { ok: true, arrayBuffer: async () => { throw timeout; } };
+  }), error => error === timeout);
+  assert.equal(requests, 3);
+});
+
 test("base APT rejects changed or missing metadata actually consumed after a successful precheck", async () => {
   await verifyAptMetadata(fixture(), async () => ({ ok: true, arrayBuffer: async () => body.buffer }));
   const paths = [];

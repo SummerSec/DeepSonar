@@ -71,9 +71,9 @@ export function TaskWorkbenchHeader({
                   ? decisionLabel
                   : `${decisionLabel}（本任务已无活动执行）`
                 : null,
-              `已确认 ${outcome.confirmed_count}`,
-              `待验证 ${outcome.pending_verification_count}`,
-              `待人工 ${outcome.needs_human_count}`,
+              `已确认 ${outcome.findings_stats_unavailable ? "暂不可用" : outcome.confirmed_count}`,
+              `待验证 ${outcome.findings_stats_unavailable ? "暂不可用" : outcome.pending_verification_count}`,
+              `待人工 ${outcome.findings_stats_unavailable || outcome.facts_stats_unavailable ? "暂不可用" : outcome.needs_human_count}`,
               outcome.current_report_version == null ? "报告未生成" : `报告 v${outcome.current_report_version}`,
             ]
               .filter(Boolean)

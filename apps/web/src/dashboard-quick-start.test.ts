@@ -440,3 +440,42 @@ test("#969 real quick-start preflight shows safe model conflicts without creatin
     }
   }
 });
+
+// #1320：创建任务时可选声明目标软件/版本；留空不写，避免把空对象当成「已声明」。
+test("#1320 目标环境只在真的填写时提交", () => {
+  const base = { title: "t", goal: "g", networkOverride: "inherit" as const };
+  assert.equal(quickStartTaskPayload(base).environment, undefined, "留空不得写 environment");
+  assert.deepEqual(
+    quickStartTaskPayload({ ...base, environment: { software: "openharmony" } }).environment,
+    { software: "openharmony" },
+  );
+  assert.deepEqual(
+    quickStartTaskPayload({ ...base, environment: { software: " openharmony ", version: " 16.0 " } }).environment,
+    { software: "openharmony", version: "16.0" },
+    "两侧都要 trim",
+  );
+  assert.deepEqual(
+    quickStartTaskPayload({ ...base, environment: { software: "  ", version: "" } }).environment,
+    undefined,
+    "只有空白也不得写",
+  );
+});
+
+// #1320 评审：必须从真实创建入口验证，不能只测纯函数。
+test("#1320 首页快速开始也要带上目标环境", async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const project = { id: "p-1", name: "p" } as unknown as Project;
+  const client = {
+    createProject: async () => project,
+    readiness: async () => ({ ready: true, failures: [] }),
+    createTask: async (_id: string, payload: Record<string, unknown>) => {
+      calls.push(payload);
+      return { canvas_id: "c-1", job: { id: "j-1", status: "pending" } };
+    },
+  };
+  const base = { title: "t", goal: "g", project, networkOverride: "inherit" as const };
+  await runQuickStart({ ...base, environment: { software: "openharmony", version: "16.0" } }, client as never);
+  await runQuickStart({ ...base }, client as never);
+  assert.deepEqual(calls[0].environment, { software: "openharmony", version: "16.0" }, "首页入口必须透传 environment");
+  assert.equal(calls[1].environment, undefined, "未填写时不得写空对象");
+});
