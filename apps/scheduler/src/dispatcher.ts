@@ -1252,13 +1252,10 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
           // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
           const tx = txRaw as unknown as typeof sql;
           await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
-          // #1309：已发起创建后的失败要留一条可检索日志（只写代码定义的布尔/枚举，
-          // 不写原始错误文本），让 sidecar 启动失败这类现场能被直接定位。
-          const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(
-            String((error as { message?: unknown } | null)?.message ?? error));
+          // #1309：已发起创建后的失败要留一条可检索日志（只写代码定义的布尔/枚举，不写原始错误文本）。
+          const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(String((error as { message?: unknown } | null)?.message ?? error));
           const hostVerifiedAbsent = provisionHostVerifiedAbsent !== null && !lateProvisionExternalUncertain && !handle;
-          const settledLabel = !provisionAttempted && !lateProvisionExternalUncertain
-            ? "never_started" : hostVerifiedAbsent ? "host_verified_absent" : "unknown";
+          const settledLabel = !provisionAttempted && !lateProvisionExternalUncertain ? "never_started" : hostVerifiedAbsent ? "host_verified_absent" : "unknown";
           console.warn(`[dispatcher] provision_failed job=${jobId} sidecar_start=${sidecarStartFailure} settled=${settledLabel}`);
           if (!provisionAttempted && !lateProvisionExternalUncertain) await settleUnstartedProvisionEffect(tx, attemptId!, provisionEffectId!, error);
           else if (hostVerifiedAbsent) await settleHostVerifiedAbsentProvisionEffect(tx, attemptId!, provisionEffectId!, error, provisionHostVerifiedAbsent!);
