@@ -264,8 +264,10 @@ export async function readVersionEligibilityMap(
           const ts = new Date(row.recorded_at);
           if (!lastSuccessAt || ts.getTime() > lastSuccessAt.getTime()) lastSuccessAt = ts;
         }
-        if (row.outcome === "failure" && row.next_action === "retire" && row.has_reason) {
-          const voteTime = row.recorded_at ? new Date(row.recorded_at) : new Date(row.usage_created_at);
+        // 评审 r1：评价时间不可核实的旧记录不得用阅读时间补票。
+        // 没有 recorded_at 就无法证明该判定发生在恢复/启用之后，一律不计入下架票。
+        if (row.outcome === "failure" && row.next_action === "retire" && row.has_reason && row.recorded_at) {
+          const voteTime = new Date(row.recorded_at);
           if (!restoredAt || voteTime.getTime() > restoredAt.getTime()) {
             negativeRoots.add(String(row.root_job_id));
           }
