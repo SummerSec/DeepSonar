@@ -36,7 +36,7 @@ test('candidate rejection leaves the backup volume intact; active repair publish
   dc('up', '-d', 'postgres');
   let ready = false;
   for (let i=0; i<60 && !ready; i++) {
-    try {pg('pg_isready', '-U', 'postgres'); ready = true;} catch {await delay(500);}
+    try {pg('pg_isready', '-h', '127.0.0.1', '-U', 'postgres'); ready = true;} catch {await delay(500);}
   }
   assert.ok(ready);
   sql('postgres', "CREATE ROLE backup_reader LOGIN PASSWORD '" + password + "'");
