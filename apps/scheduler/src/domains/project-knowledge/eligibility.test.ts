@@ -102,13 +102,15 @@ test("#1321 只有阅读/搜索记录不算采用证据，闲置标为未证实"
   assert.equal(readsOnly.idle_basis, "provisional", "启用日还是代码里写死的值，结论必须标未核实");
 });
 
-test("#1321 建议下架计数如实透传，本片不产出候选结论", () => {
-  const four = knowledgeEligibility({ negativeDistinctTasks: 4, versionCreatedAt: at("2026-11-30T00:00:00.000Z"),
+test("#1321 建议下架计数与确认采用负评计数分离，本片不产出候选结论", () => {
+  const four = knowledgeEligibility({ negativeDistinctTasks: 4, confirmedNegativeDistinctTasks: 0, versionCreatedAt: at("2026-11-30T00:00:00.000Z"),
     lastSuccessAt: null, hasFeedback: true, now: at("2026-12-01T00:00:00.000Z") });
-  const five = knowledgeEligibility({ negativeDistinctTasks: 5, versionCreatedAt: at("2026-11-30T00:00:00.000Z"),
+  const five = knowledgeEligibility({ negativeDistinctTasks: 5, confirmedNegativeDistinctTasks: 2, versionCreatedAt: at("2026-11-30T00:00:00.000Z"),
     lastSuccessAt: null, hasFeedback: true, now: at("2026-12-01T00:00:00.000Z") });
   assert.equal(four.negative_distinct_tasks, 4);
+  assert.equal(four.confirmed_negative_distinct_tasks, 0);
   assert.equal(five.negative_distinct_tasks, 5);
+  assert.equal(five.confirmed_negative_distinct_tasks, 2);
   // 评审 r8：反馈里的 retire 只是建议，没有独立采用事件，因此不再输出「已确认资格」。
   assert.equal(Object.hasOwn(five, "retirement_candidate"), false, "不得输出候选结论");
 });
@@ -232,7 +234,7 @@ test("#1321 全局自定义闲置阈值与恢复锚点生效", () => {
   assert.equal(restored.idle_status, "not_elapsed");
 });
 
-test("#1321 computeGraceWindow 与 normalizeKnowledgeBody 语义正确", () => {
+test("#1321 computeGraceWindow 与 normalizeKnowledgeBody 保守语义正确", () => {
   const retiredAt = new Date("2027-01-01T00:00:00.000Z");
   const inside = computeGraceWindow(retiredAt, 30, new Date(retiredAt.getTime() + 29 * day));
   assert.equal(inside.in_grace_period, true);
@@ -240,23 +242,36 @@ test("#1321 computeGraceWindow 与 normalizeKnowledgeBody 语义正确", () => {
   const expired = computeGraceWindow(retiredAt, 30, new Date(retiredAt.getTime() + 30 * day + 1));
   assert.equal(expired.in_grace_period, false);
 
+  // 正文完全相同（只改标题/关键词）时规范化值一致；任何正文空白或缩进改动一律视为实质修订。
   assert.equal(
-    normalizeKnowledgeBody({ kind: "memory", content: "  A   line\n\tB  " }),
-    normalizeKnowledgeBody({ kind: "memory", content: "A line B" }),
-    "仅空白变化属于润色",
+    normalizeKnowledgeBody({ kind: "memory", content: "步骤一\n先查端口" }),
+    normalizeKnowledgeBody({ kind: "memory", content: "步骤一\n先查端口" }),
+    "正文逐字相同时属于仅元数据润色",
+  );
+  assert.notEqual(
+    normalizeKnowledgeBody({ kind: "memory", content: "if enabled:\n    run()" }),
+    normalizeKnowledgeBody({ kind: "memory", content: "if enabled:\nrun()" }),
+    "缩进变化可能改变语义，不得归为润色",
   );
   assert.notEqual(
     normalizeKnowledgeBody({ kind: "memory", content: "结论 A" }),
     normalizeKnowledgeBody({ kind: "memory", content: "结论 B" }),
     "实质内容变化必须区分",
   );
+  // Skill 文件键顺序不影响等价性，但文件内容（含 Python/YAML 缩进与换行）必须逐字一致。
   assert.equal(
-    normalizeKnowledgeBody({ kind: "skill", files: { "SKILL.md": "a  b", "references/x.md": "1\n2" } }),
-    normalizeKnowledgeBody({ kind: "skill", files: { "references/x.md": "1 2", "SKILL.md": "a b" } }),
+    normalizeKnowledgeBody({ kind: "skill", files: { "SKILL.md": "# s\n", "references/x.md": "if ok:\n    run()\n" } }),
+    normalizeKnowledgeBody({ kind: "skill", files: { "references/x.md": "if ok:\n    run()\n", "SKILL.md": "# s\n" } }),
+    "Skill 附件内容完全一致、仅文件键序不同或改标题时属于润色",
+  );
+  assert.notEqual(
+    normalizeKnowledgeBody({ kind: "skill", files: { "SKILL.md": "# s\n", "references/x.md": "if enabled:\n    run()\n" } }),
+    normalizeKnowledgeBody({ kind: "skill", files: { "SKILL.md": "# s\n", "references/x.md": "if enabled:\nrun()\n" } }),
+    "Skill 附件中的缩进变化不得归为润色",
   );
 });
 
-test("#1321 RecordKnowledgeFeedbackPayload 拒绝缺失或纯空白 reason", () => {
+test("#1321 RecordKnowledgeFeedbackPayload 拒绝缺失或纯空白 reason 并接受可选 adopted 布尔值", () => {
   const id = "00000000-0000-4000-8000-000000000001";
   const base = {
     usage_ref: id,
@@ -267,4 +282,7 @@ test("#1321 RecordKnowledgeFeedbackPayload 拒绝缺失或纯空白 reason", () 
   assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "" }).success, false);
   assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "   \n\t  " }).success, false);
   assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "实测与当前协议不符" }).success, true);
+  assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "已采用且实测无用", adopted: true }).success, true);
+  assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "仅阅读建议", adopted: false }).success, true);
+  assert.equal(RecordKnowledgeFeedbackPayload.safeParse({ ...base, reason: "类型错误", adopted: "yes" }).success, false);
 });

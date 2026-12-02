@@ -14,6 +14,7 @@ import {
   AUTO_RETIRED_NEGATIVE_REASON,
   KNOWLEDGE_AUDIT_AUTO_RETIRED,
   KNOWLEDGE_AUDIT_RESTORED,
+  resetKnowledgeRetirementSweepCursorForTests,
   sweepKnowledgeAutoRetirements,
 } from "./retirement.js";
 import { registerProjectKnowledgeRoutes } from "./routes.js";
@@ -49,7 +50,7 @@ async function createMemoryJobWithCatalog(
   const jobId = randomUUID();
   const attemptId = randomUUID();
   const catalog = await freezeProjectKnowledgeCatalog(db, projectId);
-  const tools = ["search_project_knowledge", "read_project_knowledge", "record_knowledge_feedback", "get_knowledge_receipt"];
+  const tools = ["search_project_knowledge", "read_project_knowledge", "pull_skill", "record_knowledge_feedback", "get_knowledge_receipt"];
   await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,lease_expires_at,agent_snapshot_json,budget_owner_job_id)
     VALUES(${jobId},${projectId},${canvasId},'explore','running',now()+interval '1 hour',
       ${db.json({ platform_tools: tools, project_knowledge_catalog: catalog } as never)},${rootJobId ?? null})`;
@@ -76,7 +77,7 @@ async function submitMemoryFeedback(
   itemRef: string,
   version: number,
   expectedHash: string,
-  feedback: { outcome: "success" | "failure" | "inapplicable"; next_action: "reuse" | "revise" | "retire"; reason: string },
+  feedback: { outcome: "success" | "failure" | "inapplicable"; next_action: "reuse" | "revise" | "retire"; reason: string; adopted?: boolean },
   idempotencyKey = randomUUID(),
 ) {
   const read = await app.invoke({
@@ -85,6 +86,7 @@ async function submitMemoryFeedback(
     eventId: randomUUID(), tokenId: "tok", idempotencyKey: null,
   });
   const usageRef = String(read.usage_ref);
+  const adopted = feedback.adopted ?? true;
   return {
     usageRef,
     result: await app.invoke({
@@ -95,6 +97,42 @@ async function submitMemoryFeedback(
         next_action: feedback.next_action,
         reason: feedback.reason,
         evidence_refs: [job.evidenceRef],
+        ...(adopted === undefined ? {} : { adopted }),
+      },
+      eventId: randomUUID(), tokenId: "tok", idempotencyKey,
+    }),
+  };
+}
+
+async function submitSkillFeedback(
+  db: KnowledgeDb,
+  app: ReturnType<typeof createProjectKnowledgeApplication>,
+  job: Awaited<ReturnType<typeof createMemoryJobWithCatalog>>,
+  projectId: string,
+  canvasId: string,
+  logicalKey: string,
+  versionId: string,
+  version: number,
+  expectedHash: string,
+  feedback: { outcome: "success" | "failure" | "inapplicable"; next_action: "reuse" | "revise" | "retire"; reason: string; adopted?: boolean },
+  idempotencyKey = randomUUID(),
+) {
+  const usageId = randomUUID();
+  const selector = `project:${projectId}:${logicalKey}:v${version}`;
+  await db`INSERT INTO project_knowledge_usages(id,project_id,job_id,attempt_id,selector,content_sha256,owner_project_id,version_id)
+    VALUES(${usageId},${projectId},${job.jobId},${job.attemptId},${selector},${expectedHash},${projectId},${versionId})`;
+  const adopted = feedback.adopted ?? true;
+  return {
+    usageRef: usageId,
+    result: await app.invoke({
+      jobId: job.jobId, projectId, canvasId, operationId: "record_knowledge_feedback",
+      input: {
+        usage_ref: usageId,
+        outcome: feedback.outcome,
+        next_action: feedback.next_action,
+        reason: feedback.reason,
+        evidence_refs: [job.evidenceRef],
+        ...(adopted === undefined ? {} : { adopted }),
       },
       eventId: randomUUID(), tokenId: "tok", idempotencyKey,
     }),
@@ -164,6 +202,7 @@ test("#1321 负评自动下架、缺因拒收补交、同任务去重、宽限�
         operationId: "record_knowledge_feedback",
         input: {
           usage_ref: usage2, outcome: "failure", next_action: "retire", reason: "补齐原因：命令在新版本已失效",
+          adopted: true,
           evidence_refs: [secondRoot.evidenceRef],
         },
         eventId: randomUUID(), tokenId: "tok", idempotencyKey: goodKey,
@@ -307,28 +346,28 @@ test("#1321 润色不清票、实质修订重置、并发修订保护、全局�
       const author = { projectId: seed.projectId, id: "op-2", name: "operator" };
       const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "b".repeat(64) });
 
-      // A. 润色不清票：v1 累积 4 个独立根任务负评 -> 仅改标题/空白润色为 v2 -> v2 再收 1 个独立负评即满 5 自动下架。
+      // A. 仅改标题/关键词的润色不清票：v1 累积 4 个独立根任务确认负评 -> 仅改标题与关键词（正文逐字不变）为 v2 -> v2 再收 1 个独立确认负评即满 5 自动下架。
       const polishItem = await createHumanKnowledgeItem(db, author, {
         kind: "memory", logical_key: "polish-keeps-votes", title: "原始标题", keywords: ["k1"],
-        content: "步骤一  先查端口",
+        content: "步骤一\n先查端口",
       });
       const [pv1] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${polishItem.version_ref}`;
       for (let i = 0; i < 4; i += 1) {
         const job = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
         await submitMemoryFeedback(knowledgeApp, job, seed.projectId, seed.canvasId, polishItem.item_ref, 1, String(pv1!.content_sha256), {
-          outcome: "failure", next_action: "retire", reason: `v1 负评 ${i + 1}`,
+          outcome: "failure", next_action: "retire", reason: `v1 负评 ${i + 1}`, adopted: true,
         });
       }
       const pv2 = await reviseHumanKnowledgeItem(db, author, polishItem.item_ref, 1, {
-        title: "润色后的标题", keywords: ["k1", "k2"], content: "  步骤一 先查端口  ",
+        title: "润色后的标题", keywords: ["k1", "k2"], content: "步骤一\n先查端口",
       });
       const [pv2Row] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${pv2.version_ref}`;
       const jobOnV2 = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
       await submitMemoryFeedback(knowledgeApp, jobOnV2, seed.projectId, seed.canvasId, polishItem.item_ref, 2, String(pv2Row!.content_sha256), {
-        outcome: "failure", next_action: "retire", reason: "v2 第 5 个独立根任务负评",
+        outcome: "failure", next_action: "retire", reason: "v2 第 5 个独立根任务负评", adopted: true,
       });
       const [polishedState] = await db`SELECT status, retired_reason FROM project_knowledge_items WHERE id=${polishItem.item_ref}`;
-      assert.equal(polishedState!.status, "retired", "润色不清空旧票，第 5 票必须触发自动下架");
+      assert.equal(polishedState!.status, "retired", "仅改标题/关键词不清空旧票，第 5 票必须触发自动下架");
       assert.equal(polishedState!.retired_reason, AUTO_RETIRED_NEGATIVE_REASON);
 
       // B. 并发实质修订保护：v1 已有 4 票，v2 实质修订发布后，发往 v1 的迟到第 5 票不得下架 v2。
@@ -466,6 +505,268 @@ test("#1321 旧记录没有可核实评价时间时不计入下架票", {
       assert.equal(afterFifth!.retired_reason, null);
     });
   } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
+});
+
+test("#1321 建议与确认采用负评分开：五个仅阅读/建议不下架，五个确认采用判无用才下架", {
+  skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
+}, async () => {
+  process.env.AGENT_MODE = "fake";
+  installMemoryBlobStore();
+  try {
+    await withKnowledgeDatabase(async (raw) => {
+      const db = raw as unknown as KnowledgeDb;
+      const seed = await seedKnowledgeJob(db);
+      const author = { projectId: seed.projectId, id: "op-adopt", name: "operator" };
+      const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "d".repeat(64) });
+
+      // 对照组 1：5 个独立根任务仅阅读并提交「建议下架」（未传 adopted 或 adopted=false）-> 绝不自动下架。
+      const suggestOnly = await createHumanKnowledgeItem(db, author, {
+        kind: "memory", logical_key: "suggest-only-no-retire", title: "仅建议不下架", keywords: ["ops"],
+        content: "先看日志再定位",
+      });
+      const [sv1] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${suggestOnly.version_ref}`;
+      const sv1Hash = String(sv1!.content_sha256);
+      for (let i = 0; i < 5; i += 1) {
+        const job = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+        const read = await knowledgeApp.invoke({
+          jobId: job.jobId, projectId: seed.projectId, canvasId: seed.canvasId,
+          operationId: "read_project_knowledge",
+          input: { item_ref: suggestOnly.item_ref, version: 1, expected_hash: sv1Hash },
+          eventId: randomUUID(), tokenId: "tok", idempotencyKey: null,
+        });
+        await knowledgeApp.invoke({
+          jobId: job.jobId, projectId: seed.projectId, canvasId: seed.canvasId,
+          operationId: "record_knowledge_feedback",
+          input: {
+            usage_ref: String(read.usage_ref),
+            outcome: "failure",
+            next_action: "retire",
+            reason: `根任务 ${i + 1} 仅阅读后建议下架`,
+            evidence_refs: [job.evidenceRef],
+            ...(i % 2 === 0 ? {} : { adopted: false }),
+          },
+          eventId: randomUUID(), tokenId: "tok", idempotencyKey: randomUUID(),
+        });
+      }
+      const [afterSuggest] = await db`SELECT status, retired_reason FROM project_knowledge_items WHERE id=${suggestOnly.item_ref}`;
+      assert.equal(afterSuggest!.status, "active", "五个仅阅读/建议下架的独立根任务不得触发自动下架");
+      assert.equal(afterSuggest!.retired_reason, null);
+      const sweepSuggest = await sweepKnowledgeAutoRetirements(db, { projectId: seed.projectId });
+      assert.equal(sweepSuggest.retired_item_ids.includes(suggestOnly.item_ref), false, "周期扫描同样不得因仅建议票而自动下架");
+
+      // 对照组 2：5 个独立根任务明确采用该精确版本（adopted=true）且带证据评为无用 -> 自动下架。
+      const adoptedItem = await createHumanKnowledgeItem(db, author, {
+        kind: "memory", logical_key: "adopted-retire", title: "确认采用后判无用", keywords: ["ops"],
+        content: "按旧步骤重建缓存",
+      });
+      const [av1] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${adoptedItem.version_ref}`;
+      const av1Hash = String(av1!.content_sha256);
+      for (let i = 0; i < 5; i += 1) {
+        const job = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+        await submitMemoryFeedback(knowledgeApp, job, seed.projectId, seed.canvasId, adoptedItem.item_ref, 1, av1Hash, {
+          outcome: "failure", next_action: "retire", reason: `根任务 ${i + 1} 实际采用后验证无用`, adopted: true,
+        });
+      }
+      const [afterAdopted] = await db`SELECT status, retired_reason FROM project_knowledge_items WHERE id=${adoptedItem.item_ref}`;
+      assert.equal(afterAdopted!.status, "retired", "五个独立根任务确认采用并判无用必须自动下架");
+      assert.equal(afterAdopted!.retired_reason, AUTO_RETIRED_NEGATIVE_REASON);
+    });
+  } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
+});
+
+test("#1321 Skill 缩进变化开启新票池且旧版迟到负评不下架新版，只改标题仍继承旧票", {
+  skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
+}, async () => {
+  process.env.AGENT_MODE = "fake";
+  installMemoryBlobStore();
+  try {
+    await withKnowledgeDatabase(async (raw) => {
+      const db = raw as unknown as KnowledgeDb;
+      const seed = await seedKnowledgeJob(db);
+      const author = { projectId: seed.projectId, id: "op-skill-polish", name: "operator" };
+      const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "e".repeat(64) });
+
+      // 对照组 1：Skill 附件里的 Python 代码块缩进发生变化（run() 移出 if enabled:）-> 实质修订，开启新票池，
+      // 旧版 v1 的迟到第 5 票与新版 v2 自己的第 1 票都不得下架 v2。
+      const indentSkill = await createHumanKnowledgeItem(db, author, {
+        kind: "skill",
+        logical_key: "skill-indent-revision",
+        title: "脚本检查 Skill",
+        keywords: ["python"],
+        files: {
+          "SKILL.md": "# 检查步骤\n\n```python\nif enabled:\n    run()\n```\n",
+          "references/check.md": "if enabled:\n    run()\n",
+        },
+      });
+      const [iv1] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${indentSkill.version_ref}`;
+      const iv1Hash = String(iv1!.content_sha256);
+      for (let i = 0; i < 4; i += 1) {
+        const job = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+        await submitSkillFeedback(db, knowledgeApp, job, seed.projectId, seed.canvasId, "skill-indent-revision", indentSkill.version_ref, 1, iv1Hash, {
+          outcome: "failure", next_action: "retire", reason: `v1 采用后无用 ${i + 1}`, adopted: true,
+        });
+      }
+      const lateV1Job = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+      // 仅改变缩进：把 run() 移出 if enabled: 分支。
+      const iv2 = await reviseHumanKnowledgeItem(db, author, indentSkill.item_ref, 1, {
+        title: "脚本检查 Skill",
+        files: {
+          "SKILL.md": "# 检查步骤\n\n```python\nif enabled:\n    run()\n```\n",
+          "references/check.md": "if enabled:\nrun()\n",
+        },
+      });
+      const [iv2Row] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${iv2.version_ref}`;
+      const iv2Hash = String(iv2Row!.content_sha256);
+      // 1) v1 迟到第 5 票不得下架 v2。
+      await submitSkillFeedback(db, knowledgeApp, lateV1Job, seed.projectId, seed.canvasId, "skill-indent-revision", indentSkill.version_ref, 1, iv1Hash, {
+        outcome: "failure", next_action: "retire", reason: "迟到的 v1 第 5 票", adopted: true,
+      });
+      // 2) v2 自己收到第 1 票也不得继承 v1 的 4 票而下架。
+      const v2Job1 = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+      await submitSkillFeedback(db, knowledgeApp, v2Job1, seed.projectId, seed.canvasId, "skill-indent-revision", iv2.version_ref, 2, iv2Hash, {
+        outcome: "failure", next_action: "retire", reason: "v2 第 1 票", adopted: true,
+      });
+      const [indentState] = await db`SELECT status, active_version_id FROM project_knowledge_items WHERE id=${indentSkill.item_ref}`;
+      assert.equal(indentState!.status, "active", "缩进变化后新版本不得继承旧票，旧版迟到负评也不得下架新版");
+      assert.equal(String(indentState!.active_version_id), iv2.version_ref);
+
+      // 对照组 2：Skill 只改标题（所有文件内容逐字相同）-> 仍属润色，继承旧票，第 5 票触发自动下架。
+      const titleOnlySkill = await createHumanKnowledgeItem(db, author, {
+        kind: "skill",
+        logical_key: "skill-title-only-polish",
+        title: "旧标题 Skill",
+        keywords: ["python"],
+        files: {
+          "SKILL.md": "# 固定步骤\n\n```python\nif enabled:\n    run()\n```\n",
+          "references/check.md": "if enabled:\n    run()\n",
+        },
+      });
+      const [tv1] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${titleOnlySkill.version_ref}`;
+      const tv1Hash = String(tv1!.content_sha256);
+      for (let i = 0; i < 4; i += 1) {
+        const job = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+        await submitSkillFeedback(db, knowledgeApp, job, seed.projectId, seed.canvasId, "skill-title-only-polish", titleOnlySkill.version_ref, 1, tv1Hash, {
+          outcome: "failure", next_action: "retire", reason: `v1 负评 ${i + 1}`, adopted: true,
+        });
+      }
+      const tv2 = await reviseHumanKnowledgeItem(db, author, titleOnlySkill.item_ref, 1, {
+        title: "新标题 Skill",
+        files: {
+          "SKILL.md": "# 固定步骤\n\n```python\nif enabled:\n    run()\n```\n",
+          "references/check.md": "if enabled:\n    run()\n",
+        },
+      });
+      const [tv2Row] = await db`SELECT content_sha256 FROM project_knowledge_versions WHERE id=${tv2.version_ref}`;
+      const tv2Job5 = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+      await submitSkillFeedback(db, knowledgeApp, tv2Job5, seed.projectId, seed.canvasId, "skill-title-only-polish", tv2.version_ref, 2, String(tv2Row!.content_sha256), {
+        outcome: "failure", next_action: "retire", reason: "只改标题后 v2 的第 5 票", adopted: true,
+      });
+      const [titleOnlyState] = await db`SELECT status, retired_reason FROM project_knowledge_items WHERE id=${titleOnlySkill.item_ref}`;
+      assert.equal(titleOnlyState!.status, "retired", "只改标题的 Skill 修订仍须继承旧票并触发自动下架");
+      assert.equal(titleOnlyState!.retired_reason, AUTO_RETIRED_NEGATIVE_REASON);
+    });
+  } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
+});
+
+test("#1321 有界周期扫描推进分页游标，前 50 条不达标不饿死跨项目第 51 条且不改写 updated_at", {
+  skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
+}, async () => {
+  process.env.AGENT_MODE = "fake";
+  installMemoryBlobStore();
+  resetKnowledgeRetirementSweepCursorForTests();
+  try {
+    await withKnowledgeDatabase(async (raw) => {
+      const db = raw as unknown as KnowledgeDb;
+      const seedA = await seedKnowledgeJob(db);
+      // 第二个项目 B，用于验证跨项目分页不被项目 A 的 50 条不达标条目饿死。
+      const projectB = randomUUID();
+      const canvasB = `canvas-b-${randomUUID()}`;
+      await db`INSERT INTO projects(id,name) VALUES(${projectB},'sweep-project-b')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvasB},${projectB},'sweep-b')`;
+      const jobB = await createMemoryJobWithCatalog(db, projectB, canvasB);
+
+      // 打开全局已核实启用日（500 天前）。
+      const [settingsRow] = await db<Array<{ rules_json: Record<string, unknown> | null }>>`
+        SELECT rules_json FROM global_settings WHERE id='global'`;
+      const confirmedRules = mergeGlobalRulesPatch(settingsRow?.rules_json ?? {}, {
+        knowledge_retirement_enabled_at: new Date(Date.now() - 500 * DAY_MS).toISOString(),
+        knowledge_retirement_idle_days: 365,
+      });
+      await db`UPDATE global_settings SET rules_json=${db.json(confirmedRules as never)} WHERE id='global'`;
+
+      const sharedHash = "f".repeat(64);
+      await db`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
+        VALUES(${sharedHash},2,'application/json',${`test://${sharedHash}`})`;
+
+      // 使用确定性递增 UUID，保证项目 A 的 50 条不达标条目全部排在项目 B 第 51 条之前。
+      const projectAIds: string[] = [];
+      const recentSuccessAt = new Date(Date.now() - 2 * DAY_MS).toISOString();
+      const fixedUpdatedAt = new Date("2025-01-01T00:00:00.000Z");
+      for (let i = 1; i <= 50; i += 1) {
+        const itemId = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+        const versionId = randomUUID();
+        projectAIds.push(itemId);
+        await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title,updated_at)
+          VALUES(${itemId},${seedA.projectId},'memory',${`healthy-${i}`},${`健康条目 ${i}`},${fixedUpdatedAt})`;
+        await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+          creator_job_id,creator_attempt_id,sources_json,governance_hash,created_at)
+          VALUES(${versionId},${seedA.projectId},${itemId},1,${sharedHash},${seedA.jobId},${seedA.attemptId},'[]',${sharedHash},
+            now() - interval '400 days')`;
+        await db`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active',updated_at=${fixedUpdatedAt} WHERE id=${itemId}`;
+        await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,owner_project_id,version_id,feedback_json,created_at)
+          VALUES(${seedA.projectId},${seedA.jobId},${seedA.attemptId},${`sel-a-${i}`},${sharedHash},${seedA.projectId},${versionId},
+            ${db.json({ outcome: "success", next_action: "reuse", reason: "近期仍有效", recorded_at: recentSuccessAt } as never)},
+            now() - interval '2 days')`;
+      }
+
+      // 第 51 条在项目 B：400 天前落地、370 天前最后一次成功评价 -> 已满 365 天闲置。
+      const targetBId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+      const targetBVersionId = randomUUID();
+      const staleSuccessAt = new Date(Date.now() - 370 * DAY_MS).toISOString();
+      await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+        VALUES(${targetBId},${projectB},'memory','stale-item-51','项目B第51条闲置知识')`;
+      await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+        creator_job_id,creator_attempt_id,sources_json,governance_hash,created_at)
+        VALUES(${targetBVersionId},${projectB},${targetBId},1,${sharedHash},${jobB.jobId},${jobB.attemptId},'[]',${sharedHash},
+          now() - interval '400 days')`;
+      await db`UPDATE project_knowledge_items SET active_version_id=${targetBVersionId},status='active' WHERE id=${targetBId}`;
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,owner_project_id,version_id,feedback_json,created_at)
+        VALUES(${projectB},${jobB.jobId},${jobB.attemptId},'sel-b-51',${sharedHash},${projectB},${targetBVersionId},
+          ${db.json({ outcome: "success", next_action: "reuse", reason: "一年前使用过", recorded_at: staleSuccessAt } as never)},
+          now() - interval '370 days')`;
+
+      // 有界 limit=50：第 1 轮扫项目 A 的 50 条（全不达标，推进游标）；第 2 轮扫到项目 B 的第 51 条并下架它。
+      const round1 = await sweepKnowledgeAutoRetirements(db, { limit: 50 });
+      assert.equal(round1.scanned, 50);
+      assert.equal(round1.retired_item_ids.length, 0);
+      assert.equal(round1.next_cursor, projectAIds[49]);
+
+      const round2 = await sweepKnowledgeAutoRetirements(db, { limit: 50 });
+      assert.equal(round2.scanned, 1);
+      assert.equal(round2.retired_idle, 1);
+      assert.deepEqual(round2.retired_item_ids, [targetBId]);
+      assert.equal(round2.next_cursor, null, "扫到末尾后游标回卷到开头");
+
+      // 项目 A 的 50 条全部保持 active，且 updated_at 原封未动（绝不靠改写 updated_at 轮转）。
+      const projectARows = await db<Array<{ id: string; status: string; updated_at: Date }>>`
+        SELECT id, status, updated_at FROM project_knowledge_items WHERE id = ANY(${projectAIds}::uuid[])`;
+      assert.equal(projectARows.length, 50);
+      for (const row of projectARows) {
+        assert.equal(row.status, "active");
+        assert.equal(new Date(row.updated_at).toISOString(), fixedUpdatedAt.toISOString(), "扫描轮转不得修改未下架条目的 updated_at");
+      }
+      const [targetBRow] = await db`SELECT status, retired_reason FROM project_knowledge_items WHERE id=${targetBId}`;
+      assert.equal(targetBRow!.status, "retired");
+      assert.equal(targetBRow!.retired_reason, AUTO_RETIRED_IDLE_REASON);
+    });
+  } finally {
+    resetKnowledgeRetirementSweepCursorForTests();
     setSharedAssetBlobStoreForTests(null);
   }
 });

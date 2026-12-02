@@ -3,7 +3,8 @@
  *
  * 设计红线：
  * - 全局阈值只读 `global_settings.rules_json`，不接受项目级覆盖；
- * - 润色（只改标题/关键词/空白）不清空负评与闲置起算点，实质修订开启新一轮版本评价；
+ * - 润色（只改标题/关键词，正文与附件逐字未变）不清空负评与闲置起算点；正文或附件任何变化（含缩进/空白）开启新一轮版本评价；
+ * - 建议下架（`negative_distinct_tasks`）与可触发自动下架的已确认采用负评（`confirmed_negative_distinct_tasks`）分离；
  * - 并发修订优先于旧版本下架：事务内重验 `status='active'` 与 `active_version_id` 所属润色队列；
  * - 下架只改状态（`status='retired'` + `retired_reason`）并写持久审计，绝不发起模型任务、
  *   绝不物理删除历史版本/反馈/审计/授权/冻结快照/共享字节。
@@ -75,6 +76,15 @@ export interface AutoRetireSweepResult {
   retired_negative: number;
   retired_idle: number;
   retired_item_ids: string[];
+  /** 下一轮扫描游标（`id` 主键键集分页）；到达末尾后归零为 `null` 并从头继续。 */
+  next_cursor: string | null;
+}
+
+const sweepCursorByScope = new Map<string, string | null>();
+
+/** 仅供测试重置自动下架周期扫描游标。 */
+export function resetKnowledgeRetirementSweepCursorForTests(): void {
+  sweepCursorByScope.clear();
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -215,12 +225,18 @@ export async function readVersionEligibilityMap(
   const allCohortVersionIds = [...new Set([...cohorts.values()].flatMap((c) => c.versionIds))];
 
   // 逐行读出该批队列的反馈聚合所需最小投影，再按队列合并（确保跨润色版本的同一根任务依然只计 1 票）。
+  // 区分两类计数：
+  // - negative_distinct_tasks：建议下架的独立根任务数（failure + next_action=retire + 非空原因 + 可核实时间）；
+  // - confirmed_negative_distinct_tasks：显式确认采用（adopted=true）且带至少一条证据的负评独立根任务数，
+  //   只有后者可以触发自动下架。
   const rows = await db<Array<{
     version_id: string;
     root_job_id: string;
     outcome: string | null;
     next_action: string | null;
     has_reason: boolean;
+    adopted_confirmed: boolean;
+    has_evidence: boolean;
     recorded_at: Date | null;
     usage_created_at: Date;
     has_feedback: boolean;
@@ -230,6 +246,9 @@ export async function readVersionEligibilityMap(
            u.feedback_json->>'outcome' AS outcome,
            u.feedback_json->>'next_action' AS next_action,
            COALESCE(btrim(u.feedback_json->>'reason'), '') <> '' AS has_reason,
+           (u.feedback_json->'adopted' = 'true'::jsonb) AS adopted_confirmed,
+           (jsonb_typeof(u.feedback_json->'evidence_refs') = 'array'
+             AND jsonb_array_length(u.feedback_json->'evidence_refs') > 0) AS has_evidence,
            CASE WHEN u.feedback_json->>'recorded_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
                  AND pg_input_is_valid(u.feedback_json->>'recorded_at', 'timestamptz')
                 THEN (u.feedback_json->>'recorded_at')::timestamptz
@@ -254,6 +273,7 @@ export async function readVersionEligibilityMap(
     const cohort = cohorts.get(head) ?? { versionIds: [head], cohortCreatedAt: null };
     const restoredAt = restoredAtMap.get(head) ?? null;
     const negativeRoots = new Set<string>();
+    const confirmedNegativeRoots = new Set<string>();
     let lastSuccessAt: Date | null = null;
     let hasFeedback = false;
 
@@ -269,7 +289,11 @@ export async function readVersionEligibilityMap(
         if (row.outcome === "failure" && row.next_action === "retire" && row.has_reason && row.recorded_at) {
           const voteTime = new Date(row.recorded_at);
           if (!restoredAt || voteTime.getTime() > restoredAt.getTime()) {
-            negativeRoots.add(String(row.root_job_id));
+            const rootId = String(row.root_job_id);
+            negativeRoots.add(rootId);
+            if (row.adopted_confirmed && row.has_evidence) {
+              confirmedNegativeRoots.add(rootId);
+            }
           }
         }
       }
@@ -277,6 +301,7 @@ export async function readVersionEligibilityMap(
 
     eligibility.set(head, knowledgeEligibility({
       negativeDistinctTasks: negativeRoots.size,
+      confirmedNegativeDistinctTasks: confirmedNegativeRoots.size,
       versionCreatedAt: cohort.cohortCreatedAt,
       lastSuccessAt,
       hasFeedback,
@@ -314,7 +339,7 @@ export async function autoRetireAfterNegativeFeedback(
   if (!cohort || !cohort.versionIds.includes(input.usageVersionId)) return { auto_retired: false };
 
   const stats = eligibility.get(activeVersionId);
-  if (!stats || stats.negative_distinct_tasks < policy.negativeTasksThreshold) return { auto_retired: false };
+  if (!stats || stats.confirmed_negative_distinct_tasks < policy.negativeTasksThreshold) return { auto_retired: false };
 
   const [updated] = await tx<Array<{ id: string; updated_at: Date }>>`
     UPDATE project_knowledge_items
@@ -344,6 +369,7 @@ export async function autoRetireAfterNegativeFeedback(
       active_version_id: activeVersionId,
       cohort_version_ids: cohort.versionIds,
       negative_distinct_tasks: stats.negative_distinct_tasks,
+      confirmed_negative_distinct_tasks: stats.confirmed_negative_distinct_tasks,
       threshold_negative_tasks: policy.negativeTasksThreshold,
       trigger_job_id: input.jobId,
       trigger_usage_ref: input.usageRef,
@@ -361,36 +387,65 @@ export async function autoRetireAfterNegativeFeedback(
 
 /**
  * 有界周期扫描：处理闲置到期（需已核实启用日）以及全局负评阈值下调后的自动下架。
- * 不启动任何模型 Job，不物理删除任何历史记录。
+ *
+ * 按稳定主键 `id ASC` 推进键集游标（不改写任何条目的 `updated_at`），每次最多扫描 `limit` 条，
+ * 扫到末尾后自动回到开头，确保跨项目任意数量活跃条目都在有限轮次内被覆盖，不会因前 `limit` 条
+ * 长期不达标而饿死后面的条目。不启动任何模型 Job，不物理删除任何历史记录。
  */
 export async function sweepKnowledgeAutoRetirements(
   db: KnowledgeDb,
-  options: { projectId?: string; now?: Date; limit?: number } = {},
+  options: { projectId?: string; now?: Date; limit?: number; cursor?: string | null } = {},
 ): Promise<AutoRetireSweepResult> {
   const now = options.now ?? new Date();
   const limit = Math.max(1, Math.min(options.limit ?? 50, 200));
+  const scopeKey = options.projectId ?? "__all__";
+  const hasExplicitCursor = Object.prototype.hasOwnProperty.call(options, "cursor");
+  const startCursor = hasExplicitCursor
+    ? (options.cursor && UUID_PATTERN.test(options.cursor) ? options.cursor : null)
+    : (sweepCursorByScope.get(scopeKey) ?? null);
   const policy = await readGlobalRetirementPolicy(db, now);
 
-  const candidates = await db<Array<{ id: string; project_id: string; active_version_id: string }>>`
+  let candidates = await db<Array<{ id: string; project_id: string; active_version_id: string }>>`
     SELECT id, project_id, active_version_id
     FROM project_knowledge_items
     WHERE status = 'active'
       AND active_version_id IS NOT NULL
       AND (${options.projectId ?? null}::uuid IS NULL OR project_id = ${options.projectId ?? null}::uuid)
-    ORDER BY updated_at ASC, id ASC
-    LIMIT ${limit}`;
+      AND (${startCursor}::uuid IS NULL OR id > ${startCursor}::uuid)
+    ORDER BY id ASC
+    LIMIT ${limit + 1}`;
+
+  // 若携带旧游标已越过最后一个活跃条目，则当轮直接回卷到开头扫描一次，避免空轮等待。
+  if (candidates.length === 0 && startCursor !== null) {
+    candidates = await db<Array<{ id: string; project_id: string; active_version_id: string }>>`
+      SELECT id, project_id, active_version_id
+      FROM project_knowledge_items
+      WHERE status = 'active'
+        AND active_version_id IS NOT NULL
+        AND (${options.projectId ?? null}::uuid IS NULL OR project_id = ${options.projectId ?? null}::uuid)
+      ORDER BY id ASC
+      LIMIT ${limit + 1}`;
+  }
+
+  const hasMore = candidates.length > limit;
+  const page = hasMore ? candidates.slice(0, limit) : candidates;
+  const nextCursor = hasMore ? String(page[page.length - 1]!.id) : null;
+  if (!hasExplicitCursor) {
+    sweepCursorByScope.set(scopeKey, nextCursor);
+  }
 
   const result: AutoRetireSweepResult = {
-    scanned: candidates.length,
+    scanned: page.length,
     retired_negative: 0,
     retired_idle: 0,
     retired_item_ids: [],
+    next_cursor: nextCursor,
   };
-  if (!candidates.length) return result;
+  if (!page.length) return result;
 
   // 按项目分组预筛，只在真正达标的条目上开短事务拿行锁。
   const byProject = new Map<string, Array<{ id: string; active_version_id: string }>>();
-  for (const row of candidates) {
+  for (const row of page) {
     const pid = String(row.project_id);
     const list = byProject.get(pid);
     if (list) list.push({ id: String(row.id), active_version_id: String(row.active_version_id) });
@@ -407,7 +462,7 @@ export async function sweepKnowledgeAutoRetirements(
     for (const item of items) {
       const pre = eligibility.get(item.active_version_id);
       if (!pre) continue;
-      const preNegative = pre.negative_distinct_tasks >= policy.negativeTasksThreshold;
+      const preNegative = pre.confirmed_negative_distinct_tasks >= policy.negativeTasksThreshold;
       const preIdle = !policy.effectiveAt.provisional && pre.idle_status === "elapsed";
       if (!preNegative && !preIdle) continue;
 
@@ -432,7 +487,7 @@ export async function sweepKnowledgeAutoRetirements(
         );
         const fresh = freshMap.get(item.active_version_id);
         if (!fresh) return null;
-        const reason = fresh.negative_distinct_tasks >= policy.negativeTasksThreshold
+        const reason = fresh.confirmed_negative_distinct_tasks >= policy.negativeTasksThreshold
           ? AUTO_RETIRED_NEGATIVE_REASON
           : (!policy.effectiveAt.provisional && fresh.idle_status === "elapsed" ? AUTO_RETIRED_IDLE_REASON : null);
         if (!reason) return null;
@@ -465,6 +520,7 @@ export async function sweepKnowledgeAutoRetirements(
             active_version_id: item.active_version_id,
             cohort_version_ids: cohorts.get(item.active_version_id)?.versionIds ?? [item.active_version_id],
             negative_distinct_tasks: fresh.negative_distinct_tasks,
+            confirmed_negative_distinct_tasks: fresh.confirmed_negative_distinct_tasks,
             threshold_negative_tasks: policy.negativeTasksThreshold,
             idle_days: fresh.idle_days,
             idle_status: fresh.idle_status,

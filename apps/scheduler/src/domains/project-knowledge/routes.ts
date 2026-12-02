@@ -219,8 +219,8 @@ type FeedbackCounts = { total: number; success: number; failure: number; inappli
 export { KNOWLEDGE_RETIRE_IDLE_DAYS, KNOWLEDGE_RETIRE_NEGATIVE_TASKS } from "./eligibility.js";
 export type KnowledgeEligibility = Eligibility;
 const EMPTY_ELIGIBILITY: KnowledgeEligibility = {
-  negative_distinct_tasks: 0, last_success_feedback_at: null, idle_status: "unproven", idle_days: null,
-  idle_basis: "provisional",
+  negative_distinct_tasks: 0, confirmed_negative_distinct_tasks: 0, last_success_feedback_at: null,
+  idle_status: "unproven", idle_days: null, idle_basis: "provisional",
 };
 const EMPTY_FEEDBACK: FeedbackCounts = { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 };
 const CARD_SUMMARY_READ_LIMIT = 50;

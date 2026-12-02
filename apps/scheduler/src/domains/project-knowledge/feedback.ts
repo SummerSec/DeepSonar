@@ -56,7 +56,8 @@ export async function prepareKnowledgeFeedback(db: KnowledgeDb, actor: Knowledge
   const payload = { schema: "deepsonar.knowledge-feedback/v1", usage_ref: input.usage_ref,
     selector: usage.selector, content_hash: usage.content_sha256, version_ref: usage.version_id,
     owner_project_id: usage.owner_project_id, target_input_ref: target[0]?.input_ref ?? null,
-    outcome: input.outcome, next_action: input.next_action, reason: input.reason, evidence_refs: input.evidence_refs };
+    outcome: input.outcome, next_action: input.next_action, reason: input.reason, evidence_refs: input.evidence_refs,
+    ...(input.adopted === undefined ? {} : { adopted: input.adopted }) };
   if (Buffer.byteLength(canonical(payload), "utf8") > KNOWLEDGE_LIMITS.bundleBytes)
     return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Feedback exceeds the bounded input budget");
   const blob = await writeKnowledgeBlob(db, payload);
@@ -73,6 +74,7 @@ export async function validateFeedbackUsage(db: KnowledgeDb, actor: KnowledgeAct
 
 const feedbackValue = (input: RecordKnowledgeFeedbackPayload) => ({ outcome: input.outcome, evidence_refs: input.evidence_refs,
   next_action: input.next_action, reason: input.reason,
+  ...(input.adopted === undefined ? {} : { adopted: input.adopted }),
   // #1321：记录「这条反馈是什么时候写的」。读取时间（usages.created_at）不是反馈时间，
   // 更不是采用时间；分析侧只用这个字段，缺它就保持未证实。
   recorded_at: new Date().toISOString() });
@@ -148,9 +150,13 @@ export async function validatePreparedKnowledgeFeedback(tx: KnowledgeDb, actor: 
 
 export async function recordKnowledgeFeedback(tx: KnowledgeDb, actor: KnowledgeActor, input: RecordKnowledgeFeedbackPayload,
   prepared?: PreparedKnowledgeFeedback): Promise<Record<string, unknown>> {
-  const qualifiesForAutoRetire = input.outcome === "failure"
+  // 只有显式确认已采用该精确版本（adopted === true）并带证据与非空理由的 retire 负评才可触发自动下架；
+  // 仅阅读或建议下架（未确认采用）只记录反馈，不参与自动下架。
+  const qualifiesForAutoRetire = input.adopted === true
+    && input.outcome === "failure"
     && input.next_action === "retire"
-    && input.reason.trim().length > 0;
+    && input.reason.trim().length > 0
+    && input.evidence_refs.length > 0;
   await validatePreparedKnowledgeFeedback(tx, actor, input, prepared, false, qualifiesForAutoRetire);
   const [updated] = await tx<Array<{ id: string; version_id: string | null; owner_project_id: string | null }>>`
     UPDATE project_knowledge_usages SET feedback_json=${tx.json(feedbackValue(input))}

@@ -95,7 +95,8 @@ export async function reviseHumanKnowledgeItem(
   if (snapshot.base_revoked_at) {
     throw new KnowledgeOperationError("KNOWLEDGE_REVOKED", "基准版本已被撤回，不能再基于它编辑", "permanent_failure", "停止基于这个版本编辑；需要新内容请新建条目。");
   }
-  // 读基准版本用于继承关键词与判断是否「仅润色」（改标题/关键词/空白不清空负评票与闲置起点）。
+  // 读基准版本用于继承关键词与判断是否「仅元数据润色」（只改标题/关键词不清空负评票与闲置起点；
+  // 正文或 Skill 附件发生任何字符/缩进变化一律按实质修订开启新一轮票池）。
   // 基准正文读失败必须让整笔编辑失败，不能静默清空关键词或把润色误判为实质修订。
   const baseCandidate = await readKnowledgeVersionContent(db, String(snapshot.active_version_id));
   const inherited = input.keywords ?? (Array.isArray(baseCandidate.keywords) ? baseCandidate.keywords : []);

@@ -80,7 +80,10 @@ export function resolveRetirementPolicy(
 export type IdleStatus = "elapsed" | "not_elapsed" | "unproven";
 
 export type EligibilityInput = {
+  /** 建议下架的独立根任务数（含仅阅读/未显式确认采用的建议）。 */
   negativeDistinctTasks: number;
+  /** 明确采用该版本后判为无用且带证据与可核实时间的独立根任务数（自动下架唯一依据）。 */
+  confirmedNegativeDistinctTasks?: number;
   /** 活跃版本（或其润色队列起点）的落地时间；缺失表示无法定位，按未证实处理。 */
   versionCreatedAt: Date | null;
   /**
@@ -100,8 +103,10 @@ export type EligibilityInput = {
 };
 
 export type Eligibility = {
-  /** 建议下架的独立根任务数（feedback: failure + next_action=retire + 有效原因）；不代表已确认采用。 */
+  /** 建议下架的独立根任务数（feedback: failure + next_action=retire + 有效原因 + 可核实时间）；不代表已确认采用。 */
   negative_distinct_tasks: number;
+  /** 已确认采用后判为无用的独立根任务数（adopted=true + 有效证据 + failure + next_action=retire + 有效原因 + 可核实时间）；可触发自动下架。 */
+  confirmed_negative_distinct_tasks: number;
   last_success_feedback_at: string | null;
   idle_status: IdleStatus;
   idle_days: number | null;
@@ -137,6 +142,7 @@ export function knowledgeEligibility(input: EligibilityInput): Eligibility {
     ? "unproven" : idleDays !== null && idleDays >= idleDaysThreshold ? "elapsed" : "not_elapsed";
   return {
     negative_distinct_tasks: input.negativeDistinctTasks,
+    confirmed_negative_distinct_tasks: input.confirmedNegativeDistinctTasks ?? 0,
     last_success_feedback_at: input.lastSuccessAt ? input.lastSuccessAt.toISOString() : null,
     idle_status: idleStatus,
     idle_days: idleDays,
@@ -164,19 +170,21 @@ export function computeGraceWindow(retiredAt: Date, graceDays: number = KNOWLEDG
 }
 
 /**
- * #1321：规范化知识实质正文，用于区分「仅润色（改标题/关键词/空白）」与「实质修订」。
- * 润色不清空旧版本的负评票与闲置起点；实质修订开启新一轮版本评价。
+ * #1321：规范化知识实质正文，保守区分「仅元数据调整（只改标题或关键词）」与「实质修订」。
+ *
+ * 严禁折叠正文或 Skill 附件中的空白与缩进（Python/YAML/Shell/Markdown 代码块的缩进与换行变化
+ * 都会改变可执行语义）：正文和附件只有逐字完全一致时才算润色并继承旧票；任何不能证明等价的
+ * 正文/附件变化一律开启新一轮版本票池。
  */
 export function normalizeKnowledgeBody(candidate: {
   kind: "memory" | "skill";
   content?: string;
   files?: Record<string, string>;
 }): string {
-  const collapse = (text: string) => text.replace(/\s+/gu, " ").trim();
   if (candidate.kind === "memory") {
-    return JSON.stringify({ kind: "memory", content: collapse(candidate.content ?? "") });
+    return JSON.stringify({ kind: "memory", content: candidate.content ?? "" });
   }
   const files = candidate.files ?? {};
-  const entries = Object.keys(files).sort().map((path) => [path, collapse(files[path] ?? "")]);
+  const entries = Object.keys(files).sort().map((path) => [path, files[path] ?? ""]);
   return JSON.stringify({ kind: "skill", files: entries });
 }
