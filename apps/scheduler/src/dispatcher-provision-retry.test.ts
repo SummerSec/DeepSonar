@@ -86,7 +86,7 @@ test("source contract: opaque started failure stays unknown; retry requires curr
   assert.match(retry, /owner\.latest_attempt_id !== attempt\.id/);
   assert.match(retry, /typeof current\.id !== "string" \|\| current\.id !== attempt\.id/);
   assert.match(retry, /COALESCE\(settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb, false\)/);
-  assert.match(source, /if \(!provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
+  assert.match(source, /if \(!nativeStatus && !provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
   const outboundFence = source.indexOf('if (provider === "opensandbox") assertOpenSandboxCreateAdmission(createProbe)');
   assert.ok(outboundFence > source.indexOf("await sharedAssetsPreparation?.assertCurrent()"));
   assert.ok(outboundFence < source.indexOf("provisionAttempted = true"));
@@ -95,7 +95,7 @@ test("source contract: opaque started failure stays unknown; retry requires curr
 
 test("dispatcher closes accepted human runs only through confirmed exact-sandbox cleanup", () => {
   const source = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
-  const cleanup = source.slice(source.indexOf("} finally {\n    stopLease?.();"), source.indexOf("export async function withProvisionTimeout"));
+  const cleanup = source.slice(source.indexOf("} finally {\n    stopLease?.();"), source.indexOf("export { withProvisionTimeout }"));
   assert.match(cleanup, /cleanupDispatcherSandbox\(sql, runner, \{ jobId, attemptId, sandboxId: h\.sandboxId \}\)/);
   assert.ok(cleanup.indexOf("cleanupDispatcherSandbox") < cleanup.indexOf("cleanupSharedAssetsForJob"));
 });
@@ -177,7 +177,7 @@ test("#1309 边界回归：本地 not_applied 与错误文本都不得触发自�
   assert.doesNotMatch(source, /isDefiniteSandboxStartFailure/);
   assert.doesNotMatch(source, /provisionAttempted && !isDefiniteSandboxStartFailure\(error\)/);
   // 3) 闸 1 必须继续要求「provision 已发起就不进重试分支」。
-  assert.match(source, /if \(!provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
+  assert.match(source, /if \(!nativeStatus && !provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
   // 4) 唯一准入仍是宿主端 never_started；拒绝时留下可检索日志。
   assert.match(source, /settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb/);
   assert.match(source, /provision_retry_denied reason=state_not_admissible/);

@@ -3,7 +3,7 @@ import { getAgentCliRuntimeAdapter } from "@deepsonar/runtime-sandbox";
 import type { Actor } from "../../auth.js";
 import type { sql } from "../../db.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
-import { readFrozenJobReplayPolicy, replayRuleFor } from "./replay-licence.js";
+import { NATIVE_PLATFORM_STATUS_SUMMARY, readFrozenJobReplayPolicy, replayRuleFor } from "./replay-licence.js";
 
 /**
  * #1181: independently recorded operator consent for one future checkpoint
@@ -134,12 +134,18 @@ export async function recordPtyContinuationConsent(tx: typeof sql, job: Job, act
  * receipt, manual rerun, disabled grantor or changed snapshot never qualifies.
  * A future consume transaction must also lock/recheck the grantor and the
  * independently verified checkpoint, live target permission, budgets/effects. */
-export async function readPtyContinuationConsent(db: typeof sql, jobId: string): Promise<Consent | null> {
+export async function readPtyContinuationConsent(db: typeof sql, jobId: string, successorAttemptId?: string): Promise<Consent | null> {
+  const successor = successorAttemptId ?? null;
   const [job] = await db`SELECT j.*,
     EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.attempt_no=1) AS has_source_attempt
     FROM jobs j JOIN canvases c ON c.id=j.canvas_id AND c.project_id=j.project_id
     JOIN projects p ON p.id=j.project_id AND p.status='active'
-    WHERE j.id=${jobId} AND NOT EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.attempt_no>1)`;
+    WHERE j.id=${jobId} AND c.status='active'
+    AND (${successor}::uuid IS NULL OR (j.type=${NATIVE_PLATFORM_STATUS_SUMMARY} AND j.status IN ('claimed','provisioning','running')
+      AND EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.id=${successor} AND a.attempt_no=2
+        AND a.status='active' AND NOT a.cancel_requested)))
+    AND NOT EXISTS(SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.attempt_no>1
+      AND a.id IS DISTINCT FROM ${successor}::uuid)`;
   if (!job || !eligibleJob(job) || (hasRuntimeProjection(job.payload_json) && job.has_source_attempt !== true)) return null;
   const rows = await db`SELECT a.after_json FROM audit_logs a
     JOIN users u ON u.id::text=a.after_json->>'actor_user_id' AND u.role='admin' AND u.status='active'
@@ -148,7 +154,7 @@ export async function readPtyContinuationConsent(db: typeof sql, jobId: string):
       AND NOT EXISTS(SELECT 1 FROM audit_logs r WHERE r.project_id=a.project_id AND r.resource_type='job'
         AND r.resource_id=a.resource_id AND r.actor_type='system' AND r.actor_id='scheduler' AND r.result='ok'
         AND r.action=${PTY_CONSENT_REVOKED})
-    ORDER BY a.id LIMIT 2`;
+    ORDER BY a.id LIMIT 2 ${successor ? db`FOR SHARE OF u` : db``}`;
   if (rows.length !== 1) return null;
   const parsed = Consent.safeParse(rows[0].after_json);
   if (!parsed.success) return null;

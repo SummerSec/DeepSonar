@@ -50,6 +50,8 @@ export interface RealAgentSpec {
   readOnlyConversation?: true;
   /** 调度器已验证的一次性原生断点，只允许只读回合使用。 */
   nativeCheckpointSession?: NativeHumanSession;
+  /** 导入现场后、启动进程前的调度器归属复核。 */
+  beforeNativeConversationStart?: () => Promise<void>;
   provider: "claude-code" | "dsh" | "pi";
   adapter?: AgentCliRuntimeSnapshot;
   /** Scheduler-frozen unified Provider/CLI launch contract (#613/#617). */
@@ -1105,7 +1107,9 @@ export function mapCliEvent(
 
 export async function runRealAgent(host: RuntimeHost, spec: RealAgentSpec): Promise<RealAgentResult> {
   const credentials = spec.privateCredentials;
-  if (spec.nativeCheckpointSession && !spec.readOnlyConversation) throw new Error("READ_ONLY_CHECKPOINT_REQUIRED");
+  if ((spec.nativeCheckpointSession || spec.beforeNativeConversationStart) && !spec.readOnlyConversation) {
+    throw new Error("READ_ONLY_CHECKPOINT_REQUIRED");
+  }
   if (spec.readOnlyConversation && (spec.provider === "dsh" || spec.humanSession || credentials?.controlToken
     || credentials?.observationalMemoryToken || spec.skills?.length || spec.commands?.length || spec.mcps?.length
     || spec.subAgents?.length || spec.piExtensions?.length || spec.onRunReady || spec.completionGate)) {
@@ -1276,6 +1280,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     await spec.onSessionIdentity({sessionId:importedSession.sessionId,
       ...(spec.provider === "pi" ? {sessionFile:importedSessionFile} : {})});
   }
+  await spec.beforeNativeConversationStart?.();
   let exec = importedSession ? await adapter.resume({...adapterContext, sessionId:importedSession.sessionId,sessionFile:importedSessionFile}) : await adapter.start(adapterContext);
   const adapterState: AdapterRuntimeState = {
     sessionId: importedSession?.sessionId ?? spec.contextIdentity?.session_id,

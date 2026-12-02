@@ -2,7 +2,8 @@ import { assertContinuationBudgetOwner, lockContinuationBudget } from "./continu
 import { getActiveAttempt } from "../job-attempt/index.js";
 import { SharedAssetLifecycleConflictError } from "../../shared-asset-lifecycle.js";
 import { sql } from "../../db.js";
-import { assertPtyRecoveryExecutionAuthorized } from "../job-lifecycle/auto-recovery.js";
+import { assertPtyRecoveryExecutionAuthorized, UnauthorizedPtyRecoveryError } from "../job-lifecycle/auto-recovery.js";
+import { canStartNativeStatusSummary, type NativeSummaryResume } from "../job-lifecycle/native-status-recovery.js";
 import { assertHumanContinuationOwner } from "./human-checkpoint.js";
 import { frozenSnapshotStaleDetail } from "./rerun.js";
 import { assertRepairExecutionOwner, readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
@@ -33,6 +34,7 @@ export async function preflightHumanContinuation(job:Record<string,unknown>,atte
 /** Job before Attempt; both provision admission and mount settlement fence the same owner. */
 export async function lockCurrentProvisioningAttempt(
   db: typeof sql, jobId: string, attemptId: string, phase: "preparing" | "provision.effect_pending",
+  nativeStatus?: { resume?: NativeSummaryResume },
 ): Promise<void> {
   await lockContinuationBudget(db, jobId);
   const [job] = await db`
@@ -43,5 +45,9 @@ export async function lockCurrentProvisioningAttempt(
     || attempt.cancel_requested !== false || attempt.phase !== phase) {
     throw new SharedAssetLifecycleConflictError("stale_attempt");
   }
-  await assertPtyRecoveryExecutionAuthorized(db, jobId, attemptId);
+  if (nativeStatus) {
+    if (!await canStartNativeStatusSummary(db, jobId, attemptId, nativeStatus.resume)) {
+      throw new UnauthorizedPtyRecoveryError();
+    }
+  } else await assertPtyRecoveryExecutionAuthorized(db, jobId, attemptId);
 }

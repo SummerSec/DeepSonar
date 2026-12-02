@@ -18,6 +18,8 @@ import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
 import { cleanupSharedAssetsForJob, cleanupScannedSharedAssetsForJob, cleanupSandboxResourceForJob } from "./shared-asset-lifecycle.js";
 import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
 import { recoverPlatformStatusSummaries } from "./domains/job-lifecycle/platform-status-summary.js";
+import { recoverNativeStatusSummariesOnBoot } from "./domains/job-lifecycle/native-status-recovery.js";
+import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
 
 /**
  * 重启 reconcile（JOB-04）：进程重启后内存沙箱注册表清空，DB 与 docker 引擎可能不一致：
@@ -147,6 +149,7 @@ export async function reconcileOnBoot(): Promise<void> {
     if (cleanup.removedContainers + cleanup.removedVolumes + cleanup.failures > 0) {
       console.log("[reconcile] desired-state cleanup:", cleanup);
     }
+    await recoverNativeStatusSummariesOnBoot(sql);
   }
 
   if (containers.length > 0 || provisionRecovery.requeued.length > 0 || provisionRecovery.orphaned.length > 0 || orphaned.length > 0) {
@@ -199,7 +202,7 @@ async function closeOrphanJob(
   options: { deferCanvasAdvance: boolean },
 ): Promise<void> {
   const jobId = String(job.id);
-  const recoveryDenied = job.recovery_denied === true;
+  const recoveryDenied = job.recovery_denied === true || job.type === NATIVE_PLATFORM_STATUS_SUMMARY;
   // #945: Report admission is SQL-only; token/resource IO remains outside this retry.
   await withOperationConflictRetry("close_orphan_job", () => sql.begin(async (txRaw) => {
     // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.

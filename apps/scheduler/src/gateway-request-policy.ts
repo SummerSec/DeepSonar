@@ -73,6 +73,16 @@ function eventIdentity(jobId: string, policy: GatewayRequestBudget): string {
   return `gateway-request-budget:${createHash("sha256").update(JSON.stringify([jobId, policy])).digest("hex")}`;
 }
 
+/** 只有绑定冻结快照与内核事件身份的预算回执可随只读断点保留。 */
+export function isFrozenGatewayRequestBudgetReceipt(jobId: string, snapshot: unknown, eventId: unknown, value: unknown): boolean {
+  try {
+    const payload = record(value);
+    return payload.v === 1 && payload.authority === "kernel" && payload.operation === "gateway_request_budget"
+      && payload.snapshot_sha256 === createHash("sha256").update(JSON.stringify(snapshot)).digest("hex")
+      && eventId === eventIdentity(jobId, parsePolicy(payload.policy));
+  } catch { return false; }
+}
+
 /** Validate historical authority independently of snapshot completeness. */
 async function inspectPolicyHistory(db: Database, jobId: string, initial: GatewayRequestBudget) {
   let policy = initial;

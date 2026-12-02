@@ -1,3 +1,4 @@
+import { withProvisionTimeout } from "./dispatcher-provision-timeout.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
 import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
@@ -5,6 +6,9 @@ import { humanExecutionStartedAt } from "./domains/job-control/human-continuatio
 import { preflightHumanContinuation, assertContinuationExecutionOwner, hasHumanOrRepairBoundary, lockCurrentProvisioningAttempt } from "./domains/job-control/human-continuation-dispatch.js";
 import { assertPtyRecoveryExecutionAuthorized, UnauthorizedPtyRecoveryError } from "./domains/job-lifecycle/auto-recovery.js";
 import { runPlatformStatusSummary } from "./domains/job-lifecycle/platform-status-summary.js";
+import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
+import { canStartNativeStatusSummary, consumeNativeStatusSummaryRecovery, type NativeSummaryResume } from "./domains/job-lifecycle/native-status-recovery.js";
+import { executeNativeStatusSummary } from "./executor-native-status-summary.js";
 import { frozenGatewayRequestBudget, GatewayRequestBudgetError } from "./gateway-request-policy.js";
 import { recordGatewaySnapshotNoStart } from "./gateway-snapshot-no-start.js";
 import { frozenTaskContract, taskContractPreflight, TaskContractBlockedError } from "./task-contract-preflight.js";
@@ -989,6 +993,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
   let provisionAttempted = false;
   let gatewaySnapshotPreflightRejected = false;
   let activeAttempt: Record<string, unknown> | null = null;
+  let nativeStatus: { resume?: NativeSummaryResume } | undefined;
   let platformCapability: PreparedPlatformCapability | null = null;
   /** 设备租约（#495）：申请到之后必须在 finally 释放，Reaper 兜底过期。 */
   let deviceLease: DeviceLeaseHandle | null = null;
@@ -1000,10 +1005,15 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (!attempt) throw new Error(`job ${jobId} 缺少持久 Attempt`);
     activeAttempt = attempt;
     attemptId = String(attempt.id);
-    await assertPtyRecoveryExecutionAuthorized(sql, jobId, attemptId);
+    if (job.type === NATIVE_PLATFORM_STATUS_SUMMARY) {
+      nativeStatus = {};
+      if (config.runtime.agentMode !== "real") throw new UnauthorizedPtyRecoveryError();
+      if (attempt.attempt_no === 2) nativeStatus.resume = (await consumeNativeStatusSummaryRecovery(sql, jobId, attemptId)) ?? undefined;
+      if (!await canStartNativeStatusSummary(sql, jobId, attemptId, nativeStatus.resume)) throw new UnauthorizedPtyRecoveryError();
+    } else await assertPtyRecoveryExecutionAuthorized(sql, jobId, attemptId);
     if (await runPlatformStatusSummary(job, attempt)) return;
     // 沙箱启动走同一异常保护和独立超时。
-    const useReal = config.runtime.agentMode === "real" && (await isRealType(job.type as string));
+    const useReal = config.runtime.agentMode === "real" && (nativeStatus !== undefined || await isRealType(job.type as string));
     const snapshot = job.agent_snapshot_json as AgentRuntimeSnapshot | null;
     if (!snapshot) throw new Error(`job ${jobId} 缺少冻结的 Agent 运行快照`);
     await preflightHumanContinuation(job,attemptId);
@@ -1110,7 +1120,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       });
     }
     await sharedAssetsPreparation?.assertCurrent();
-    if (useReal) {
+    if (useReal && !nativeStatus) {
       // For asset-bearing Jobs the old cleanup must finish before minting new
       // credentials. Authentication stays disabled until running; plaintext is
       // still ready before the runner creates immutable Config.Env.
@@ -1119,7 +1129,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     provisionEffectId = `provision:${String(attempt.attempt_no)}`;
     await sql.begin(async (tx) => {
       // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
-      await lockCurrentProvisioningAttempt(tx as unknown as typeof sql, jobId, attemptId!, "preparing");
+      await lockCurrentProvisioningAttempt(tx as unknown as typeof sql, jobId, attemptId!, "preparing", nativeStatus);
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       await assertContinuationExecutionOwner(tx as unknown as typeof sql, jobId, attemptId!);
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
@@ -1142,7 +1152,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       const provisionAbort = new AbortController();
       // 真实设备接入：快照声明了设备需求且本 Job 角色命中时才申请租约。
       // 授权在申请时重新校验；未授权 fail closed 且不进重试链。
-      if (useReal) {
+      if (useReal && !nativeStatus) {
         deviceLease = await acquireDeviceLeaseForJob({
           jobId,
           attemptId: attemptId!,
@@ -1160,7 +1170,8 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
         env: useReal
           ? {
               DEEPSONAR_ALLOW_EGRESS: allowEgress ? "1" : "0",
-              DEEPSONAR_API_BASE_URL: platformCapability!.env.DEEPSONAR_API_BASE_URL, DEEPSONAR_JOB_ID: jobId,
+              ...(platformCapability ? { DEEPSONAR_API_BASE_URL: platformCapability.env.DEEPSONAR_API_BASE_URL } : {}),
+              DEEPSONAR_JOB_ID: jobId,
               ...(deviceLease?.env ?? {}),
             }
           : undefined,
@@ -1277,7 +1288,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     await sql.begin(async (txRaw) => {
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const tx = txRaw as unknown as typeof sql;
-      await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
+      await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending", nativeStatus);
       await settleEffect(tx, attemptId!, provisionEffectId!, {
         status: "settled", outcome: { sandbox_id: handle?.sandboxId ?? null },
       });
@@ -1304,6 +1315,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       await lockContinuationBudget(tx as unknown as typeof sql, jobId);
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       await assertContinuationExecutionOwner(tx as unknown as typeof sql, jobId, attemptId!);
+      if (nativeStatus && !await canStartNativeStatusSummary(tx as unknown as typeof sql, jobId, attemptId!, nativeStatus.resume)) throw new UnauthorizedPtyRecoveryError();
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
       const started = await beginEffect(tx as unknown as typeof sql, attemptId!, {
         effectId: `agent_run:${String(attempt.attempt_no)}`,
@@ -1321,9 +1333,11 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     stopLease = leaseRenewals.start({ jobId, attemptId: attemptId!, sandboxId: handle.sandboxId });
 
     // 画布：job 节点（如不存在）——claim 时由任务路由建 root 之外的 job 节点
-    await ensureJobNode(jobId, job);
-
-    await execute(jobId, job.type, platformCapability);
+    if (nativeStatus) await executeNativeStatusSummary(job, attemptId, handle.sandboxId, nativeStatus.resume);
+    else {
+      await ensureJobNode(jobId, job);
+      await execute(jobId, job.type, platformCapability);
+    }
     // execute 内部通过 done 事件 finalize；若 type 未主动发送 done，这里兜底
     // finalizeJob 有 running 守卫：执行期间被 cancel 时这个兜底 done 会被安全忽略
     const [cur] = await sql`SELECT status FROM jobs WHERE id = ${jobId}`;
@@ -1378,7 +1392,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     // #1032 P1-3：终态失败以平台稳定错误码开头，不再以 CLI 进程退出文案收尾。
     if (classified.reason === CREDENTIAL_IN_BUSINESS_DATA_REASON) msg = classified.message;
     if (classified.reason === EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON) msg = classified.message;
-    if (!provisionAttempted && !handle && attemptId && activeAttempt &&
+    if (!nativeStatus && !provisionAttempted && !handle && attemptId && activeAttempt &&
       (isRetryableProvisionFailure(e) || e instanceof OpenSandboxCreateAdmissionExpiredError)) {
       const reason = e instanceof OpenSandboxCreateAdmissionExpiredError ? "provision_admission_deferred" : "provision_retry";
       const retried = await retryProvisioningJob(jobId, activeAttempt, msg, reason).catch((retryError) => {
@@ -1390,7 +1404,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
         return;
       }
     }
-    if (handle && attemptId && activeAttempt && isRetryablePiStreamTruncation(e)) {
+    if (!nativeStatus && handle && attemptId && activeAttempt && isRetryablePiStreamTruncation(e)) {
       const retried = await retryTruncatedExecutionJob(jobId, activeAttempt, msg).catch((retryError) => {
         console.error(`[dispatcher] pi stream truncation retry scheduling failed for ${jobId}:`, retryError);
         return false;
@@ -1403,7 +1417,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
     if (failureReason === CONTEXT_WINDOW_EXCEEDED_REASON) {
       inc("deepsonar_agent_context_window_exceeded_total");
     }
-    if (handle && attemptId && activeAttempt && isRetryableContextWindowExceeded(e)) {
+    if (!nativeStatus && handle && attemptId && activeAttempt && isRetryableContextWindowExceeded(e)) {
       const retried = await retryContextWindowExceededJob(jobId, activeAttempt, msg).catch((retryError) => {
         console.error(`[dispatcher] context window exceeded retry scheduling failed for ${jobId}:`, retryError);
         return false;
@@ -1521,9 +1535,9 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       await tx`
         UPDATE canvas_nodes SET status = 'failed', updated_at = now()
         WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]}) AND status IN ('running','pending')`;
-      if (row && !unauthorizedPtyRecovery) await advancePlanTaskAfterTerminalJob(tx, jobId);
+      if (row && !nativeStatus && !unauthorizedPtyRecovery) await advancePlanTaskAfterTerminalJob(tx, jobId);
       // 授权拒绝后保留终态，等待显式处置。
-      if (row && !gatewaySnapshotPreflightRejected && !unauthorizedPtyRecovery && row.type !== "report" && canvasId && locator) {
+      if (row && !nativeStatus && !gatewaySnapshotPreflightRejected && !unauthorizedPtyRecovery && row.type !== "report" && canvasId && locator) {
         await advanceCanvasAfterTerminalJob(
           tx,
           {
@@ -1584,35 +1598,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
   }
 }
 
-export async function withProvisionTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  message: string,
-  onTimeout: () => Promise<unknown>,
-  onLateResolve: (value: T) => Promise<unknown>,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const outcome = await Promise.race([
-    promise.then(
-      (value) => ({ kind: "resolved" as const, value }),
-      (error: unknown) => ({ kind: "rejected" as const, error }),
-    ),
-    new Promise<{ kind: "timeout" }>((resolve) => {
-      timer = setTimeout(() => resolve({ kind: "timeout" }), ms);
-    }),
-  ]);
-  if (timer) clearTimeout(timer);
-  if (outcome.kind === "resolved") return outcome.value;
-  if (outcome.kind === "rejected") throw outcome.error;
-
-  await onTimeout().catch(() => {});
-  const settled = await promise.then(
-    (value) => ({ kind: "resolved" as const, value }),
-    () => ({ kind: "rejected" as const }),
-  );
-  if (settled.kind === "resolved") await onLateResolve(settled.value).catch(() => {});
-  throw new Error(message);
-}
+export { withProvisionTimeout };
 
 /** 执行器路由：real 模式走 provider-neutral RuntimeHost；否则内置假 agent（联调/演示用） */
 async function execute(jobId: string, type: string, platformCapability: PreparedPlatformCapability | null) {
