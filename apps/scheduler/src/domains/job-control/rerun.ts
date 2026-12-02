@@ -485,9 +485,11 @@ async function requeueJobInternal(
     }
     await tx`SELECT id FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no FOR UPDATE`;
     const recoveryAttemptId = options?.recoveryAttemptId;
+    let recoveryFacts: Awaited<ReturnType<typeof readRecoveryFacts>> = null;
     if (recoveryAttemptId) {
       await tx`SELECT id FROM job_attempt_effects WHERE job_id=${jobId} ORDER BY id FOR UPDATE`;
-      const verdict = recoveryAdmission(await readRecoveryFacts(tx, jobId), recoveryAttemptId);
+      recoveryFacts = await readRecoveryFacts(tx, jobId);
+      const verdict = recoveryAdmission(recoveryFacts, recoveryAttemptId);
       if (verdict.action !== "resume_once") return {
         kind: "not_resumable" as const, status, provenance,
         error_code: "PTY_RECOVERY_NOT_AUTHORIZED", reason: verdict.reason,
@@ -549,7 +551,10 @@ async function requeueJobInternal(
 
     // A failed run may only resume an already sealed, owner-bound checkpoint.
     // Never treat a clean sandbox or a settled ledger as a checkpoint.
-    if (recoveryAttemptId && (!continuation?.request || continuation.blocker)) return {
+    // #1181：宿主侧的创建期许可 + 已校验断点本身就是「再执行一次」的授权来源，
+    // 因此这类续做不要求存在人工请求；其余路径仍必须通过人工断点与回复准入。
+    const hostGrantedResume = Boolean(recoveryFacts?.continuationConsent && recoveryFacts.checkpointVerified);
+    if (recoveryAttemptId && !hostGrantedResume && (!continuation?.request || continuation.blocker)) return {
       kind: "not_resumable" as const, status, provenance,
       error_code: "PTY_RECOVERY_CHECKPOINT_REQUIRED",
       reason: "自动恢复必须通过既有断点、回复及执行归属准入",
