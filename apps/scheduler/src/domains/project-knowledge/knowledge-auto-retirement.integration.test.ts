@@ -770,3 +770,83 @@ test("#1321 有界周期扫描推进分页游标，前 50 条不达标不饿死�
     setSharedAssetBlobStoreForTests(null);
   }
 });
+
+test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过，不按闲置下架", {
+  skip: databaseUrl ? false : "未设置 TEST_DATABASE_URL",
+}, async () => {
+  process.env.AGENT_MODE = "fake";
+  installMemoryBlobStore();
+  try {
+    await withKnowledgeDatabase(async (raw) => {
+      const db = raw as unknown as KnowledgeDb;
+      const seed = await seedKnowledgeJob(db);
+      const author = { projectId: seed.projectId, id: "op-3", name: "operator" };
+      const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "d".repeat(64) });
+      const hash = "d".repeat(64);
+      await db`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
+        VALUES(${hash},2,'application/json',${`test://${hash}`})`;
+
+      // 全局启用日核实到 500 天前；阈值仍用默认 365 天。
+      const [settingsRow] = await db<Array<{ rules_json: Record<string, unknown> | null }>>`
+        SELECT rules_json FROM global_settings WHERE id='global'`;
+      const rules = mergeGlobalRulesPatch(settingsRow?.rules_json ?? {}, {
+        knowledge_retirement_enabled_at: new Date(Date.now() - 500 * DAY_MS).toISOString(),
+      });
+      await db`UPDATE global_settings SET rules_json=${db.json(rules as never)} WHERE id='global'`;
+      // 项目把 idle_days 覆盖成 30 天。
+      await db`UPDATE projects SET config_json = COALESCE(config_json,'{}'::jsonb)
+        || ${db.json({ knowledge_retirement: { idle_days: 30 } } as never)} WHERE id=${seed.projectId}`;
+
+      const seedItem = async (key: string, title: string, versionDaysAgo: number) => {
+        const itemId = randomUUID();
+        const versionId = randomUUID();
+        await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+          VALUES(${itemId},${seed.projectId},'memory',${key},${title})`;
+        await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+          creator_job_id,creator_attempt_id,sources_json,governance_hash,created_at)
+          VALUES(${versionId},${seed.projectId},${itemId},1,${hash},${seed.jobId},${seed.attemptId},'[]',${hash},
+            now() - (${versionDaysAgo}::int * interval '1 day'))`;
+        await db`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active' WHERE id=${itemId}`;
+        return { itemId, versionId };
+      };
+      const seedSuccessUsage = async (itemId: string, versionId: string, daysAgo: number) => {
+        const job = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+        await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,owner_project_id,version_id,feedback_json,created_at)
+          VALUES(${seed.projectId},${job.jobId},${job.attemptId},${`sel-${itemId}`},${hash},${seed.projectId},${versionId},
+            ${db.json({ outcome: "success", next_action: "reuse", reason: "当时有效",
+              recorded_at: new Date(Date.now() - daysAgo * DAY_MS).toISOString() } as never)},
+            now() - (${daysAgo}::int * interval '1 day'))`;
+      };
+
+      // A. 项目阈值 30 天覆盖全局 365 天：40 天没用的条目必须下架（全局阈值下不会）。
+      const a = await seedItem("override-threshold", "项目阈值覆盖", 40);
+      await seedSuccessUsage(a.itemId, a.versionId, 40);
+
+      // B. 400 天前成功用过，但昨天有一次「需要修订」反馈：算最近用过，不得按闲置下架。
+      const b = await seedItem("revise-counts-as-use", "近期修订仍在使用", 400);
+      await seedSuccessUsage(b.itemId, b.versionId, 400);
+      const reviseJob = await createMemoryJobWithCatalog(db, seed.projectId, seed.canvasId);
+      await submitMemoryFeedback(knowledgeApp, reviseJob, seed.projectId, seed.canvasId,
+        // 同一 hash 下 version 1，非 adopted 的「需要修订」反馈
+        b.itemId, 1, hash,
+        { outcome: "failure", next_action: "revise", reason: "步骤需要补充环境差异" });
+
+      // C. 对照：同样 400 天没用、没有近期反馈 -> 必须按闲置下架。
+      const c = await seedItem("idle-control", "长期未用对照", 400);
+      await seedSuccessUsage(c.itemId, c.versionId, 400);
+
+      const sweep = await sweepKnowledgeAutoRetirements(db, { projectId: seed.projectId });
+      const rows = await db<Array<{ id: string; status: string; retired_reason: string | null }>>`
+        SELECT id, status, retired_reason FROM project_knowledge_items
+        WHERE id IN (${a.itemId},${b.itemId},${c.itemId})`;
+      const byId = new Map(rows.map(row => [String(row.id), row]));
+      assert.equal(byId.get(a.itemId)!.status, "retired", "项目覆盖 30 天后 40 天没用必须下架");
+      assert.equal(byId.get(a.itemId)!.retired_reason, AUTO_RETIRED_IDLE_REASON);
+      assert.equal(byId.get(b.itemId)!.status, "active", "最近一次反馈是需要修订也不能按闲置下架");
+      assert.equal(byId.get(c.itemId)!.status, "retired", "没有近期反馈的对照必须按闲置下架");
+      assert.ok(sweep.retired_idle >= 2, "A 与 C 都应计入闲置下架");
+    });
+  } finally {
+    setSharedAssetBlobStoreForTests(null);
+  }
+});
