@@ -721,7 +721,8 @@ test("#1321 有界周期扫描推进分页游标，前 50 条不达标不饿死�
         await db`UPDATE project_knowledge_items SET active_version_id=${versionId},status='active',updated_at=${fixedUpdatedAt} WHERE id=${itemId}`;
         await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,owner_project_id,version_id,feedback_json,created_at)
           VALUES(${seedA.projectId},${seedA.jobId},${seedA.attemptId},${`sel-a-${i}`},${sharedHash},${seedA.projectId},${versionId},
-            ${db.json({ outcome: "success", next_action: "reuse", reason: "近期仍有效", recorded_at: recentSuccessAt } as never)},
+            ${db.json({ outcome: "success", next_action: "reuse", reason: "近期仍有效",
+              adopted: true, evidence_refs: [`fact:${randomUUID()}`], recorded_at: recentSuccessAt } as never)},
             now() - interval '2 days')`;
       }
 

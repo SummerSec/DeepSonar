@@ -178,13 +178,14 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
       owner_project_id,version_id,feedback_json,created_at)
       VALUES(${projectId},${legacyReader.jobId},${legacyReader.attemptId},${`s-${randomUUID()}`},${hash},
              ${projectId},${legacyVersionId},
-             ${db.json({ outcome: "success", next_action: "reuse", recorded_at: yesterday } as never)},
+             ${db.json({ outcome: "success", next_action: "reuse", adopted: true,
+               evidence_refs: [`fact:${randomUUID()}`], recorded_at: yesterday } as never)},
              now() - interval '400 days')`;
     const historicRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     const historicRow = historicRes.json().items.find((entry: { id: string }) => entry.id === legacyItemId);
     assert.equal(historicRow.eligibility.idle_basis, "confirmed");
     assert.equal(historicRow.eligibility.idle_status, "not_elapsed",
-      "昨天刚被显式成功使用的旧版本不得判为闲置；若误用 400 天前的读取时间，这里会是 elapsed");
+      "昨天刚确认采用的旧版本不得判为闲置（评审 r10：仅成功评价不算，必须有采用证据）");
     assert.ok(String(historicRow.eligibility.last_success_feedback_at).startsWith(yesterday.slice(0, 10)));
 
     // 旧记录只有 feedback_json 没有 recorded_at：没有可信时间，结论必须回到未证实。
@@ -193,10 +194,10 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     const legacyRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=10` });
     const legacyRow = legacyRes.json().items.find((entry: { id: string }) => entry.id === itemId);
     assert.equal(legacyRow.eligibility.last_success_feedback_at, null, "缺 recorded_at 时不得回显任何成功时间");
-    // #1321 评审 r6：同一版本上仍有带 recorded_at 的负评反馈，属「近期确实用过」，
-    // 因此结论是 not_elapsed 而不是 unproven；成功时间本身仍不可核实（上一行已断言为 null）。
+    // 评审 r10：负评反馈不再充当「近期使用」，此处 not_elapsed 来自版本落地日仍新；
+    // 成功时间本身不可核实，已由上一行断言为 null。
     assert.equal(legacyRow.eligibility.idle_status, "not_elapsed",
-      "有近期反馈（含负评）即为近期使用，不因成功时间不可核实退回未证实");
+      "版本落地日仍新时保持 not_elapsed；成功时间不可核实不等于闲置");
 
     await app.close();
   });
