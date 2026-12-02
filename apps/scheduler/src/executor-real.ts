@@ -1,5 +1,6 @@
 import { registerRuntimeTerminalState } from "./domains/platform-api/registry.js";
 import { recordRuntimeProcessEvidence } from "./runtime-process-evidence.js";
+import { sealPtyCheckpoint } from "./domains/job-lifecycle/pty-checkpoint.js";
 import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWaitCheckpoint } from "./domains/job-control/human-checkpoint.js";
 import { taskContractPrompt } from "./task-contract-preflight.js";
 import { prepareCompletionPayload } from "./completion-payload.js";
@@ -141,10 +142,10 @@ import {
   applyRuntimeContextEvent,
   createJobRuntimeContext,
   persistJobRuntimeContext,
+  persistJobDispatchEvidence,
 } from "./domains/context/index.js";
 import { updateAttemptSession } from "./domains/job-attempt/application.js";
 import { operatorVisibleDispatchPrompt } from "./job-dispatch-prompt.js";
-
 function invalidToolPayload(
   tool: PlatformToolName,
   message: string,
@@ -153,7 +154,6 @@ function invalidToolPayload(
   const code = controlInputCodeForOperation(tool);
   return new ControlInputError(code, message, path);
 }
-
 export async function expandWorkspacePayloadFile(
   tool: "emit_fact" | "emit_finding" | "submit_hub_decision",
   value: unknown,
@@ -185,7 +185,6 @@ export async function expandWorkspacePayloadFile(
   }
   return expanded;
 }
-
 const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
   "asset_file_too_large",
   "asset_quota_exceeded",
@@ -200,7 +199,6 @@ const SHARED_ASSET_RETRYABLE_ERROR_CODES = new Set([
   "asset_content_version_exists",
   "shared_asset_path_conflict",
 ]);
-
 const SHARED_ASSET_UNIQUE_CONSTRAINTS = new Set([
   "shared_asset_versions_asset_id_content_sha256_key",
   "shared_asset_versions_asset_id_version_key",
@@ -208,7 +206,6 @@ const SHARED_ASSET_UNIQUE_CONSTRAINTS = new Set([
   "shared_assets_active_project_key_uniq",
   "shared_assets_active_finding_key_uniq",
 ]);
-
 /** source_path 读取失败统一返回固定文案，避免把沙箱路径或底层错误回显给 Agent。 */
 export function sharedAssetSourceReadControlError(_error: unknown): ControlInputError {
   return invalidToolPayload(
@@ -280,9 +277,12 @@ async function ingestSemanticEventBundle(
 /** 沙箱字符串结果越界后，只重建 Scheduler 管理的稳定错误结构。 */
 export function reconstructAgentRunError(
   message: string,
-  details?: { code?: unknown; metadata?: unknown },
+  details?: { code?: unknown; metadata?: unknown }, runnerErrorSource?: RealAgentResult["runnerErrorSource"],
 ): Error {
-  const error = new Error(`agent 运行失败: ${message}`);
+  // Preserve the stable process result through terminal persistence; the
+  // recovery admission still requires independent exact-owner host evidence.
+  const error = new Error(runnerErrorSource === "process" && /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)$/u.test(message)
+    ? message : `agent 运行失败: ${message}`);
   const normalized = normalizeRuntimeErrorDetails(details);
   if (normalized) Object.assign(error, normalized);
   return error;
@@ -1401,9 +1401,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       : {}),
     recorded_at: new Date().toISOString(),
   };
-  await sql`
-    UPDATE jobs SET payload_json = payload_json || ${sql.json({ runtime_evidence: runtimeEvidence, dispatched_prompt: dispatchedPrompt } as never)}
-    WHERE id = ${job.id as string}`;
+  await persistJobDispatchEvidence(sql, jobId, { runtime_evidence: runtimeEvidence, dispatched_prompt: dispatchedPrompt });
 
   await emit("progress", {
     message: `真实 agent 启动（${provider}${model ? ` / model=${model}` : ""}${reasoning ? ` / reasoning=${reasoning}` : ""} / role=${snapshot.name}）`,
@@ -1816,6 +1814,12 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       onProcessDiagnostic: async (observation) => {
         await recordRuntimeProcessEvidence(sql, { jobId, attemptId: evidenceAttemptId, sandboxId: String(job.sandbox_id) }, observation);
       },
+      onPtyCheckpoint: async ({ sessionId, readSession }) => {
+        if (semanticState.human || semanticState.done || semanticState.hub || completionReservation || planReservation) return;
+        await sealPtyCheckpoint(sql, { jobId, attemptId: evidenceAttemptId, sandboxId: String(job.sandbox_id), sessionId, host, readSession,
+          processBaseline: checkpointContext?.processBaseline, excludedPaths: Object.keys(workspaceFiles),
+          secrets: checkpointManagedSecrets(env, workspaceFiles, [platformToken,gatewayToken,observationalMemoryGatewayToken],provider) });
+      },
       onContextEvent: async (event) => {
         runtimeContext = applyRuntimeContextEvent(runtimeContext, event);
         await persistJobRuntimeContext(sql, jobId, runtimeContext);
@@ -1955,7 +1959,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   if (acceptedCompletionSupersedesRunnerFailure(result, Boolean(semanticState.done))) {
     // Fall through: the accepted terminal settles below, exactly once.
   } else if (isFinalAgentRunnerError(result)) {
-    throw reconstructAgentRunError(result.error!, result.errorDetails);
+    throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource);
   }
   if (!semanticState.done) throw completionDiagnostics.missingCompletionError();
 

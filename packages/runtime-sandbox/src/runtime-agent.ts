@@ -32,7 +32,7 @@ import { PiRpcChunkAssembler, isPiRpcChunkFrame, piRpcChunkingEnabled, type PiRp
 import { createStdinCloseKiller } from "./runtime-stdin-close.js";
 import { PiObservationalMemoryTextRedactor } from "./pi-observational-memory.js";
 import { redactPiObservationalMemory, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
-import { canRetainTerminalResult, observeRuntimeProcesses } from "./runtime-process-diagnostic.js";
+import { canRetainTerminalResult, observeRuntimeProcesses, ptyCheckpointOutputBlocksCapture, ptyTransportFailureCode } from "./runtime-process-diagnostic.js";
 import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 import { MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE } from "./model-request-policy.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
@@ -40,11 +40,9 @@ import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-war
 import { classifyCliSessionResumeError, runtimeErrorText } from "./runtime-error-classification.js";
 import { materializePrivateJobFiles, privateCredentialEnvironment } from "./private-job-files.js";
 import { nativeHumanSessionPath, projectNativeHumanSession, type NativeHumanSession } from "./human-session-import.js";
-
 export { classifyCliSessionResumeError, type CliSessionResumeReason } from "./runtime-error-classification.js";
 export type ReasoningEffort = string;
 export { createStdinCloseKiller, DEFAULT_STDIN_CLOSE_KILL_MS } from "./runtime-stdin-close.js";
-
 export interface RealAgentSpec {
   /** Scheduler-owned, bounded and filtered conversation from an acknowledged human checkpoint. */
   humanSession?: NativeHumanSession;
@@ -110,6 +108,8 @@ export interface RealAgentSpec {
   onEvent?: (event: Record<string, unknown>) => void;
   /** Trusted host observations. CLI output never invokes this callback. */
   onProcessDiagnostic?: (observation: import("./runtime-process-diagnostic.js").RuntimeProcessObservation) => Promise<void>;
+  /** Host-only checkpoint capture before runtime-home removal. Never retry the old process. */
+  onPtyCheckpoint?: (input: { sessionId:string; readSession:()=>Promise<SessionBundle> }) => Promise<void>;
   /** 上下文压缩摘要；不得携带原始 prompt 或 provider 原文。可返回更新后的身份。 */
   onContextEvent?: (event: Record<string, unknown>) => void | ContextIdentity | Promise<void | ContextIdentity>;
   /** 恢复前由调度器冻结的上下文身份。 */
@@ -133,7 +133,6 @@ export interface RealAgentSpec {
    */
   stdinCloseKillMs?: number;
 }
-
 export interface RealAgentResult {
   text: string;
   files: Record<string, string>;
@@ -150,7 +149,6 @@ export interface RealAgentResult {
   /** Scheduler 管理的语义失败详情；不携带任意 Error 字段。 */
   errorDetails?: RuntimeErrorDetails;
 }
-
 export interface RuntimeErrorDetails {
   code: "event_rate_limited";
   metadata?: {
@@ -160,7 +158,6 @@ export interface RuntimeErrorDetails {
     window_seconds?: number;
   };
 }
-
 export type ObservedSessionIdentity = { sessionId: string; sessionFile?: string };
 
 export function mergeObservedSessionIdentity(
@@ -1462,6 +1459,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     await disposeSource();
     throw error;
   }
+  let checkpointBlocked = false;
   let semanticError: string | undefined;
   const semanticToolState = createSemanticToolState();
   const runtimeWarnings = createRuntimeWarningReporter(adapter, spec.onWarning, value => redactSecretValues(value, secretValues));
@@ -1549,6 +1547,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     throw new Error(attemptTerminalResult.errorDetail);
   };
   const performPiRecovery = async (action: PiRecoveryAction): Promise<void> => {
+    checkpointBlocked = true;
     if (!piRecovery || !piDriver || piRecoveryStopped) return;
     const outcome = await piRecovery.perform(action, { guard: spec.recoveryGuard, completionGate: spec.completionGate,
       emit: recoveryEvent, state: () => piDriver!.queryState(),
@@ -1627,6 +1626,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             if (!line) continue;
             const parsedLine = piFramer ? { parsed: parsePiJsonlRecord(line, piFramer.limit) } : parseRuntimeLine(line);
             if (!parsedLine.parsed) {
+              checkpointBlocked = true;
               if (parsedLine.warning) spec.onWarning?.(parsedLine.warning);
               continue; // CLI 的非 JSON 噪音行；后续合法行继续处理
             }
@@ -1638,6 +1638,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               record = reassembled;
               recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
             }
+            if (spec.onPtyCheckpoint && ptyCheckpointOutputBlocksCapture(record)) checkpointBlocked = true;
             const rawParsed = piFramer && recordBytes > PI_RPC_INLINE_BYTES
               ? await piDriver!.whileCapturing(() => piOutput.prepare(record!, recordBytes))
               : record;
@@ -1698,6 +1699,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               }
               const outcome = mapCliEvent(parsed, (e) => {
                 const safeEvent = redactToolTelemetry(e, undefined, 0, secretValues) as Record<string, unknown>;
+                if (String(safeEvent.type).startsWith("tool.call.")) checkpointBlocked = true;
                 spec.onEvent?.(safeEvent);
                 if (safeEvent.type === "tool.call.started") {
                   const input = safeEvent.input && typeof safeEvent.input === "object" ? safeEvent.input as Record<string, unknown> : {};
@@ -1710,6 +1712,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                   progressBuffer += safeEvent.delta as string;
                 }
               }, semanticToolState, secretValues);
+              if (outcome.warnings.length || outcome.isError !== undefined) checkpointBlocked = true;
               for (const warning of outcome.warnings) runtimeWarnings.warn(warning, rawParsed);
               // 首次捕获后保持 session ID 不变；恢复进程只能继续原会话，不能把
               // 后续输出中的其他 ID 提升为新的恢复目标。
@@ -1806,7 +1809,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         };
       }
       const processErrorText = processError
-        ? [runtimeErrorText(processError), attemptStderrTail].filter(Boolean).join(": ")
+        ? ptyTransportFailureCode(processError) ?? [runtimeErrorText(processError), attemptStderrTail].filter(Boolean).join(": ")
         : undefined;
       const attemptOutcome: TerminalProcessOutcome = semanticError
         ? { observed: false }
@@ -1882,6 +1885,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
         }
       }
       if (!resumedExec) break;
+      checkpointBlocked = true;
       exec = resumedExec;
       if (spec.provider === "pi") {
         resetPiTurn();
@@ -1937,16 +1941,27 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       // 文件不存在 = agent 没写，容忍
     }
   }
+  // The host can seal the failed owner before runtime-home removal.
+  const readSession = () => CLI_SESSION_ADAPTERS[spec.provider].exportSession({
+    run: command => host.run(command, { timeoutMs: 20_000, env: cliEnv }),
+    readText: filePath => readSandboxFileText(host, filePath),
+  }, sessionId, sessionFile || undefined);
+  const termination = exec.getTerminationDiagnostic?.();
+  if (spec.onPtyCheckpoint && sessionId && !checkpointBlocked && !stdoutBuffer.length && !semanticError && !fatalOutputError
+    && runnerErrorSource === "process" && /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)/u.test(runError ?? "")
+    && termination?.source === "opensandbox_pty" && termination.phase === "stream"
+    && ["transport_error","transport_closed"].includes(termination.termination)
+    && !termination.host_kill_requested && !termination.close_requested && !termination.exit_frame?.valid) {
+    try {
+      await spec.onPtyCheckpoint({ sessionId, readSession });
+    } catch {
+      // A capture error must not replace the original transport failure.
+      spec.onEvent?.({ type: "runtime.diagnostic", code: "PTY_CHECKPOINT_CAPTURE_FAILED" });
+    }
+  }
   // 在沙箱销毁前按 CLI 专属规则归档原始 Session。捕获失败不覆盖 Agent 的主运行结果。
   const rawSession = sessionId
-    ? await CLI_SESSION_ADAPTERS[spec.provider].exportSession(
-        {
-          run: (command) => host.run(command, { timeoutMs: 20_000, env: cliEnv }),
-          readText: (filePath) => readSandboxFileText(host, filePath),
-        },
-        sessionId,
-        sessionFile || undefined,
-      ).catch((error) => ({
+    ? await readSession().catch((error) => ({
         cli: spec.provider,
         sessionId,
         artifacts: [],
