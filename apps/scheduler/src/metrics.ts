@@ -50,6 +50,27 @@ export function observe(name: string, seconds: number, labels?: Record<string, s
   observes.set(k, entry);
 }
 
+/**
+ * 读回进程内直方图的近似分位（秒）：把同名指标的所有标签样本合并后，
+ * 取「首个累计数量达到 q×count 的桶上界」。只读内存，不访问外部系统；
+ * 无样本返回 null（未知不冒充 0），与「缺评=未知」口径一致。
+ */
+export function observeQuantileSeconds(name: string, quantile = 0.95): number | null {
+  const merged = OBSERVE_BUCKETS.map(() => 0);
+  let count = 0;
+  for (const entry of observes.values()) {
+    if (entry.name !== name) continue;
+    entry.sample.counts.forEach((value, index) => { merged[index] = (merged[index] ?? 0) + value; });
+    count += entry.sample.count;
+  }
+  if (count === 0) return null;
+  const target = Math.min(Math.max(quantile, 0), 1) * count;
+  for (const [index, bound] of OBSERVE_BUCKETS.entries()) {
+    if ((merged[index] ?? 0) >= target) return bound;
+  }
+  return OBSERVE_BUCKETS[OBSERVE_BUCKETS.length - 1]!;
+}
+
 /** 更新由后台对账维护的进程内 gauge；抓取路径不得在这里访问 Docker 等外部系统。 */
 export function setGauge(name: string, value: number): void {
   if (!Number.isFinite(value) || value < 0) throw new Error(`无效的 gauge 值：${name}`);

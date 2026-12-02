@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { renderMetrics } from "../../metrics.js";
+import { observeQuantileSeconds } from "../../metrics.js";
 import { buildOpenApiDocument, buildSchemaSummary, loadApiMarkdown } from "../../openapi.js";
 import { resolveGitRevision, resolveProductVersion } from "../../product-version.js";
 import {
@@ -109,6 +110,14 @@ export function registerSystemRoutes(
       },
       dispatcher,
       concurrency_limits: concurrencyLimits,
+      // #1260：网关 /_allowance 咨询耗时 P95（毫秒）。样本只来自进程内直方图，
+      // 无样本时为 null（未知不冒充 0）；不代表客户端 15s 超时是否发生。
+      gateway: {
+        allowance_p95_ms: (() => {
+          const p95 = observeQuantileSeconds("deepsonar_gateway_allowance_duration_seconds");
+          return p95 === null ? null : Math.round(p95 * 1000);
+        })(),
+      },
       opensandbox: {
         level: openSandbox.level,
         domain: openSandbox.domain,

@@ -14,7 +14,7 @@ mock.module(new URL("./db.js", import.meta.url), {
     return [{ n: 0, paused: false }];
   } },
 });
-const { inc, observe, renderMetrics } = await import("./metrics.js");
+const { inc, observe, observeQuantileSeconds, renderMetrics } = await import("./metrics.js");
 
 test("Prometheus exports gateway database conflict counts with workload and SQLSTATE labels", async () => {
   const name = "deepsonar_gateway_db_conflict_retries_total";
@@ -99,4 +99,14 @@ test("Prometheus exports list query latency histogram with cumulative buckets (#
   assert.match(withError, /^deepsonar_api_list_query_seconds_bucket\{endpoint="jobs",paginated="no",result="error",le="\+Inf"\} 5$/mu);
   assert.match(withError, /^deepsonar_api_list_query_seconds_count\{endpoint="jobs",paginated="no",result="error"\} 5$/mu);
   assert.match(withError, /^deepsonar_api_list_query_seconds_sum\{endpoint="jobs",paginated="no",result="error"\} 705$/mu);
+});
+
+test("#1260 直方图分位按桶合并同名样本，无样本返回 null", () => {
+  const name = "deepsonar_gateway_allowance_duration_seconds";
+  assert.equal(observeQuantileSeconds(name), null, "无样本必须返回 null，不能冒充 0");
+  // 两档延迟各两条：0.2s×2（落在 0.25 桶）与 3s×2（落在 5 桶），共 4 条。
+  for (const seconds of [0.2, 0.2, 3, 3]) observe(name, seconds, { result: "ok" });
+  assert.equal(observeQuantileSeconds(name, 0.5), 0.25, "P50 取首个达到半数样本的桶上界");
+  assert.equal(observeQuantileSeconds(name, 0.95), 5, "P95 取尾部桶上界，覆盖所有 result 标签");
+  assert.equal(observeQuantileSeconds(name, 1), 5);
 });
