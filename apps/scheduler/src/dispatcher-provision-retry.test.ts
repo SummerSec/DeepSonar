@@ -81,7 +81,8 @@ test("source contract: opaque started failure stays unknown; retry requires curr
   assert.match(failure, /if \(provisionAttempted \|\| lateProvisionExternalUncertain\) \{/);
   assert.match(failure, /await markEffectUnknown\(tx, attemptId!, provisionEffectId!, error\);/);
   assert.match(failure, /\} else \{\s*await settleUnstartedProvisionEffect\(tx, attemptId!, provisionEffectId!, error\);/);
-  assert.match(failure, /provision_host_verified_absent job=\$\{jobId\} observed_at=/);
+  // 观测日志在 onHostVerifiedAbsent 回调里（不在结算切片内），因此按整份源码断言。
+  assert.match(source, /provision_host_verified_absent job=\$\{jobId\} observed_at=/);
   assert.doesNotMatch(failure, /settleHostVerifiedAbsentProvisionEffect/);
   assert.match(failure, /await lockCurrentProvisioningAttempt/);
   assert.match(failure, /throw new AggregateError\(\[error, settlementError\]/);
