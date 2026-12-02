@@ -1,8 +1,6 @@
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { createHash } from "node:crypto";
 
-import { readPtyCheckpointMaterial, readPtyCheckpointSealed } from "./pty-checkpoint.js";
-import { readPtySuccessorAuthorization } from "./pty-recovery-successor.js";
 
 /**
  * #1181：把宿主封存的 PTY 断点还原成「新 Attempt 可以落盘的东西」。
@@ -50,6 +48,31 @@ export type CheckpointSource = {
   readFile: (file: SourceManifestFile) => Promise<Buffer>;
 };
 
+const MODES = new Set([0o600, 0o700]);
+
+/**
+ * 清单里的路径必须是 /workspace 内的规范相对路径：
+ * 拒绝绝对路径、`.`/`..`/空段、尾随斜杠、重复段，且不得互为目录前缀
+ * （否则一次还原会把文件写到别人目录里或覆盖目录占位）。
+ */
+export function checkpointPathProblem(path: string): string | null {
+  if (!path || path.startsWith("/") || path.endsWith("/")) return "PTY_CHECKPOINT_PATH_INVALID";
+  const segments = path.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    return "PTY_CHECKPOINT_PATH_INVALID";
+  }
+  if (new Set(segments).size !== segments.length) return "PTY_CHECKPOINT_PATH_INVALID";
+  return null;
+}
+
+function pathConflict(paths: readonly string[]): boolean {
+  const sorted = [...paths].sort();
+  return sorted.some((path, index) => {
+    const next = sorted[index + 1];
+    return next !== undefined && next.startsWith(`${path}/`);
+  });
+}
+
 const MAX_RESTORE_FILES = 512;
 const MAX_RESTORE_BYTES = 16 * 1024 * 1024;
 
@@ -89,6 +112,8 @@ export async function materializePtyCheckpoint(source: CheckpointSource | null):
   const files: RestoredCheckpointFile[] = [];
   const seen = new Set<string>();
   for (const file of manifest.files) {
+    if (checkpointPathProblem(file.path) !== null) return null;
+    if (!MODES.has(file.mode)) return null;
     if (seen.has(file.path)) return null;
     seen.add(file.path);
     const bytes = await source.readFile(file).catch(() => null);
@@ -97,6 +122,8 @@ export async function materializePtyCheckpoint(source: CheckpointSource | null):
     files.push({ path: file.path, mode: file.mode, bytes });
   }
 
+  if (pathConflict(manifest.files.map((file) => file.path))) return null;
+
   return {
     checkpointId: manifest.checkpoint_id,
     // 与 #1371 写入 receipt 的摘要同源：canonical JSON，而不是 JSON.stringify。
@@ -104,186 +131,4 @@ export async function materializePtyCheckpoint(source: CheckpointSource | null):
     session,
     files,
   };
-}
-
-/** IO 薄封装：读回断点材料后交给纯判定；读不到就是 null（不是「空还原」）。 */
-export async function restorePtyCheckpoint(
-  db: Parameters<typeof readPtyCheckpointMaterial>[0],
-  input: Parameters<typeof readPtyCheckpointMaterial>[1],
-): Promise<RestoredPtyCheckpoint | null> {
-  // 用不重跑旧终态谓词的读取：新 Attempt 领取后 captureBoundary(true) 必然为假。
-  const material = await readPtyCheckpointSealed(db, input).catch(() => null);
-  if (!material) return null;
-  // Material 的 manifest 字段多于还原所需；结构子类型直接可赋值，无需断言。
-  return materializePtyCheckpoint(material);
-}
-/**
- * #1181：判定「本次 Attempt 是不是某次受治理续做」，并据此还原断点。
- *
- * 唯一的持久标记是 `#1371` 写入的 `job.recovery_resumed` 审计（`after_json` 里带
- * 前驱 `attempt_id` 与 `target_attempt_no`）。没有把 recoveryAttemptId 另存一列：
- * 审计本身就是不可变凭据，再造一个可写列会让二者可能不一致。
- */
-export async function resolvePtyRecoveryRestore(
-  db: Parameters<typeof readPtyCheckpointMaterial>[0],
-  input: { jobId: string; attemptNo: number },
-): Promise<RestoredPtyCheckpoint | null> {
-  const rows = await db<Array<{ predecessor: string | null; checkpoint_id: string | null }>>`
-    SELECT after_json->>'attempt_id' AS predecessor, after_json->>'checkpoint_id' AS checkpoint_id
-    FROM audit_logs
-    WHERE action = 'job.recovery_resumed' AND result = 'ok'
-      AND actor_type = 'system' AND actor_id = 'scheduler'
-      AND resource_type = 'job' AND resource_id = ${input.jobId}
-      AND after_json->>'schema' = 'deepsonar.pty-recovery/v1'
-      AND project_id = (SELECT project_id FROM jobs WHERE id = ${input.jobId})
-      AND after_json->>'target_attempt_no' ~ '^[0-9]{1,9}$'
-      AND (after_json->>'target_attempt_no')::int = ${input.attemptNo}
-    ORDER BY id DESC
-    LIMIT 2
-  `;
-  if (rows.length > 1) throw new Error("PTY_RECOVERY_RECEIPT_AMBIGUOUS");
-  const predecessor = rows[0]?.predecessor;
-  if (!predecessor) return null;
-  const [attempt] = await db<Array<{ sandbox_id: string | null; session_id: string | null }>>`
-    SELECT sandbox_id, session_id FROM job_attempts
-    WHERE id = ${predecessor} AND job_id = ${input.jobId}
-  `;
-  if (!attempt?.sandbox_id || !attempt.session_id) return null;
-  return restorePtyCheckpoint(db, {
-    jobId: input.jobId,
-    attemptId: predecessor,
-    sandboxId: attempt.sandbox_id,
-    sessionId: attempt.session_id,
-  });
-}
-
-/** 沙箱兜底命令：还原要 cos 目录/shell 引号安全，统一走 posix.quote。 */
-function quote(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
-}
-
-// 执行器在 provision 阶段写入的固定文件：断点不得覆盖它们。
-const RESERVED_WORKSPACE_PATHS: ReadonlySet<string> = new Set([
-  "/workspace/AGENTS.md",
-  "/workspace/.deeponar/runtime-manifest.json",
-]);
-
-function workspacePath(relativePath: string): string {
-  // 封存路径必须是 /workspace 内的相对路径：绝对路径或含 .. 一律拒绝，
-  // 不做「剥掉前导斜杠」的静默纠正（那会把 /etc/passwd 变成 /workspace/etc/passwd）。
-  if (!relativePath || relativePath.startsWith("/")) throw new Error("PTY_CHECKPOINT_PATH_INVALID");
-  const segments = relativePath.split("/");
-  if (segments.includes("..") || segments.includes("")) throw new Error("PTY_CHECKPOINT_PATH_INVALID");
-  return `/workspace/${relativePath}`;
-}
-
-/**
- * #1181 执行侧接线：把还原结果真正写进新沙箱。
- *
- * - 先建目录再上传，最后按清单 mode 收紧权限（0o600 / 0o700）；
- * - 任一文件写失败即抛出：调用方必须 fail closed（不带着半套现场启动 CLI）；
- * - 返回可交给 `spec.humanSession` 的会话（与封存身份一致，已由纯判定核过）。
- */
-export async function applyPtyRecoveryRestore(
-  restored: RestoredPtyCheckpoint,
-  host: { run: (command: string) => Promise<unknown>; uploadFile: (bytes: Buffer, destPath: string) => Promise<void> },
-): Promise<RestoredCheckpointSession> {
-  for (const file of restored.files) {
-    const target = workspacePath(file.path);
-    // 执行器自己的控制文件不许被断点覆盖：那是本次运行的授权与指令来源。
-    if (RESERVED_WORKSPACE_PATHS.has(target) || target.startsWith("/workspace/.deeponar/")
-      || target.startsWith("/workspace/.deeponar-home/")) {
-      throw new Error("PTY_CHECKPOINT_PATH_RESERVED");
-    }
-    const parent = target.slice(0, target.lastIndexOf("/"));
-    if (!parent) throw new Error("PTY_CHECKPOINT_PATH_INVALID");
-    await host.run(`mkdir -p -- ${quote(parent)}`);
-    // 落盘前探测：目标或其父目录是符号链接、或目标存在但不是普通文件，都不写。
-    const probe = String(await host.run(
-      `if [ -L ${quote(parent)} ] || [ -L ${quote(target)} ]; then echo link; `
-      + `elif [ -e ${quote(target)} ] && [ ! -f ${quote(target)} ]; then echo notfile; fi`,
-    )).trim();
-    if (probe === "link") throw new Error("PTY_CHECKPOINT_PATH_SYMLINK");
-    if (probe === "notfile") throw new Error("PTY_CHECKPOINT_PATH_NOT_FILE");
-    await host.uploadFile(file.bytes, target);
-    await host.run(`chmod ${file.mode.toString(8)} -- ${quote(target)}`);
-    // 写后回读：上传成功不等于字节正确（部分 host 会静默截断）。
-    const readBack = String(await host.run(`sha256sum -- ${quote(target)}`)).trim().split(/\s+/u)[0];
-    if (readBack !== digest(file.bytes)) throw new Error("PTY_CHECKPOINT_WRITE_MISMATCH");
-  }
-  return restored.session;
-}
-
-/**
- * 续做现场不可用：必须让 Job 失败并留下稳定 code，
- * 而不是退化成「从头再跑一遍」（#1181 要禁止的重复执行）。
- */
-export class PtyCheckpointRestoreError extends Error {
-  readonly code = "PTY_RECOVERY_CHECKPOINT_UNUSABLE";
-
-  constructor(reason: string) {
-    super(`PTY_RECOVERY_CHECKPOINT_UNUSABLE: ${reason}`);
-    this.name = "PtyCheckpointRestoreError";
-  }
-}
-
-/** 本次 Attempt 是否挂在一份 `job.recovery_resumed` 审计上（决定要不要还原）。 */
-export async function hasPtyRecoveryReceipt(
-  db: Parameters<typeof readPtyCheckpointMaterial>[0],
-  input: { jobId: string; attemptNo: number },
-): Promise<boolean> {
-  const rows = await db<Array<{ present: number }>>`
-    SELECT 1 AS present
-    FROM audit_logs
-    WHERE action = 'job.recovery_resumed' AND result = 'ok'
-      AND actor_type = 'system' AND actor_id = 'scheduler'
-      AND resource_type = 'job' AND resource_id = ${input.jobId}
-      -- 只认 #1371 的 pty-recovery 凭据；schema 不符的审计不当续做依据
-      AND after_json->>'schema' = 'deepsonar.pty-recovery/v1'
-      AND project_id = (SELECT project_id FROM jobs WHERE id = ${input.jobId})
-      AND after_json->>'target_attempt_no' ~ '^[0-9]{1,9}$'
-      AND (after_json->>'target_attempt_no')::int = ${input.attemptNo}
-    -- 同一 Attempt 出现多条续做凭据时视为歧义：不猜哪一条有效
-    LIMIT 2
-  `;
-  if (rows.length > 1) throw new Error("PTY_RECOVERY_RECEIPT_AMBIGUOUS");
-  return rows.length === 1;
-}
-
-/**
- * 执行侧唯一入口：只认**一次性后继授权**，不把「续做审计存在」当许可。
- *
- * - 没有后继授权 → 返回 null（这不是续做 Attempt，照常新开现场）；
- * - 有授权但封存材料读不出、或 checkpoint_id/摘要与授权不符 → 抛错；
- * - 成功则把文件与会话落进新沙箱，返回可交给 `spec.humanSession` 的会话。
- */
-export async function restorePtySuccessorSession(
-  db: Parameters<typeof readPtyCheckpointMaterial>[0],
-  input: {
-    jobId: string;
-    attemptNo: number;
-    host: { run: (command: string) => Promise<unknown>; uploadFile: (bytes: Buffer, destPath: string) => Promise<void> };
-  },
-): Promise<RestoredCheckpointSession | null> {
-  const authorization = await readPtySuccessorAuthorization(db, input).catch((error: unknown) => {
-    throw error instanceof Error ? error : new Error("PTY_SUCCESSOR_INVALID");
-  });
-  if (!authorization) return null;
-  const [attempt] = await db<Array<{ sandbox_id: string | null; session_id: string | null }>>`
-    SELECT sandbox_id, session_id FROM job_attempts
-    WHERE id = ${authorization.predecessor_attempt_id} AND job_id = ${input.jobId}
-  `;
-  if (!attempt?.sandbox_id || !attempt.session_id) throw new PtyCheckpointRestoreError("前驱 Attempt 缺少沙箱或会话");
-  const restored = await restorePtyCheckpoint(db, {
-    jobId: input.jobId,
-    attemptId: authorization.predecessor_attempt_id,
-    sandboxId: attempt.sandbox_id,
-    sessionId: attempt.session_id,
-  });
-  if (!restored) throw new PtyCheckpointRestoreError("断点封存不可读");
-  if (restored.checkpointId.toLowerCase() !== authorization.checkpoint_id
-    || restored.manifestSha256 !== authorization.checkpoint_sha256) {
-    throw new PtyCheckpointRestoreError("封存与后继授权不符");
-  }
-  return applyPtyRecoveryRestore(restored, input.host);
 }
