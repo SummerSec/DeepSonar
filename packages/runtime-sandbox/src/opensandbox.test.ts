@@ -1362,3 +1362,31 @@ test("#1309 onHostVerifiedAbsent fires ONLY on create-stage explicit 5xx when ho
     assert.equal(called, 0, `${item.name} must never emit onHostVerifiedAbsent`);
   }
 });
+
+test("#1309 慢/不返回的宿主 verifyAbsent 不拖住原始失败与清理（评审 r3）", async () => {
+  const jobId = "33333333-3333-4333-8333-333333333333";
+  const attemptId = "44444444-4444-4444-8444-444444444444";
+  const client = fakeClient();
+  let cleaned = 0;
+  let proofs = 0;
+  client.create = async () => {
+    throw Object.assign(new Error("Egress sidecar container failed to start."), {
+      code: "DOCKER::SANDBOX_START_FAILED",
+      statusCode: 500,
+    });
+  };
+  client.list = async () => { cleaned += 1; return []; };
+  // 宿主查询永不返回：诊断不能挡住失败返回，也不能挡住清理。
+  client.verifyAbsent = () => new Promise<boolean>(() => {});
+  const runner = new OpenSandboxRunner(client);
+  const startedAt = Date.now();
+  await assert.rejects(runner.provision({
+    jobId, attemptId, image: "img@sha256:" + "a".repeat(64), network: "none" as const, limits,
+    onFailure: async () => {},
+    onHostVerifiedAbsent: () => { proofs += 1; },
+  }), /Egress sidecar/);
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 1_000, `原始失败必须立即返回，实测 ${elapsedMs}ms`);
+  assert.equal(cleaned, 1, "原有清理必须照常执行，不依赖诊断查询");
+  assert.equal(proofs, 0, "未返回的查询不得凭空产生 host_verified_absent 观测");
+});

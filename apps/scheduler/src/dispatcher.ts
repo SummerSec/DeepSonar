@@ -984,7 +984,6 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
   let attemptId: string | null = null;
   let provisionEffectId: string | null = null;
   let provisionAttempted = false;
-  let provisionHostVerifiedAbsent: import("@deepsonar/runtime-sandbox").ProvisionHostAbsenceProof | null = null;
   let lateProvisionExternalUncertain = false;
   let gatewaySnapshotPreflightRejected = false;
   let activeAttempt: Record<string, unknown> | null = null;
@@ -1180,7 +1179,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
             jobId, projectId: job.project_id as string, attemptId: attemptId!, diagnostic,
           });
         },
-        onHostVerifiedAbsent: (proof: import("@deepsonar/runtime-sandbox").ProvisionHostAbsenceProof) => { provisionHostVerifiedAbsent = proof; },
+        onHostVerifiedAbsent: (proof: import("@deepsonar/runtime-sandbox").ProvisionHostAbsenceProof) => { console.warn(`[dispatcher] provision_host_verified_absent job=${jobId} observed_at=${new Date().toISOString()} stage=${proof.stage} http_status=${proof.http_status} list_count=${proof.list_count} cleaned_leftovers=${proof.cleaned_leftovers} settled=unknown`); },
       } as Parameters<typeof runner.provision>[0] & { signal?: AbortSignal };
       const cancellableRunner = runner as typeof runner & {
         cancelProvision?: (input: { jobId: string; attemptId: string }) => Promise<void>;
@@ -1254,8 +1253,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
           const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(String((error as { message?: unknown } | null)?.message ?? error));
           console.warn(`[dispatcher] provision_failed job=${jobId} sidecar_start=${sidecarStartFailure}`
             + ` settled=${provisionAttempted || lateProvisionExternalUncertain ? "unknown" : "never_started"}`);
-          // #1309 评审 r2：宿主 verifyAbsent 只写带时间点的观测，不改变结算与资产判定。
-          if (provisionHostVerifiedAbsent && !lateProvisionExternalUncertain && !handle) console.warn(`[dispatcher] provision_host_verified_absent job=${jobId} observed_at=${new Date().toISOString()} stage=${provisionHostVerifiedAbsent.stage} http_status=${provisionHostVerifiedAbsent.http_status} list_count=${provisionHostVerifiedAbsent.list_count} cleaned_leftovers=${provisionHostVerifiedAbsent.cleaned_leftovers} settled=unknown`);
+          // #1309 评审 r2/r3：宿主 verifyAbsent 只在回调里写带时间点的观测日志，不进入结算，也不延迟原始失败。
           if (provisionAttempted || lateProvisionExternalUncertain) {
             await markEffectUnknown(tx, attemptId!, provisionEffectId!, error);
           } else {

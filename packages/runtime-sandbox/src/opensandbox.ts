@@ -811,6 +811,11 @@ export class OpenSandboxRunner implements SandboxRunner {
         await this.destroyResource({ resourceId: session.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
       }
       const cleanedLeftovers = await this.destroyByLabels(input.jobId, input.attemptId).catch(() => -1);
+      // 先把迟到句柄的清理接上，保证它不依赖下面那条纯诊断查询（评审 r3）。
+      void created.then(async (late) => {
+        if (late.id === session?.id) return;
+        await this.destroyResource({ resourceId: late.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
+      }).catch(() => {});
       // #1309：只有在 create 阶段明确收到 5xx、未观察到 session、未被取消、无传输中断/超时信号，
       // 且通过宿主侧权威 verifyAbsent 实查确认零残留沙箱时，才向宿主上报 host_verified_absent。
       // 绝不凭错误文本、本地无句柄或部分列表推断无残留。
@@ -828,21 +833,19 @@ export class OpenSandboxRunner implements SandboxRunner {
         && !diagnostic.signals.connection_reset
         && cleanedLeftovers >= 0
       ) {
-        const absent = await this.client.verifyAbsent({ jobId: input.jobId, attemptId: input.attemptId }).catch(() => false);
-        if (absent === true) {
-          const proof: ProvisionHostAbsenceProof = {
-            stage: "create",
-            http_status: diagnostic.http_status,
-            list_count: 0,
-            cleaned_leftovers: cleanedLeftovers,
-          };
-          input.onHostVerifiedAbsent(proof);
-        }
+        // 纯诊断：不 await，慢/不返回的宿主查询不得拖住原始失败与上面的清理（评审 r3）。
+        const proof: ProvisionHostAbsenceProof = {
+          stage: "create",
+          http_status: diagnostic.http_status,
+          list_count: 0,
+          cleaned_leftovers: cleanedLeftovers,
+        };
+        void this.client.verifyAbsent({ jobId: input.jobId, attemptId: input.attemptId })
+          .then((absent) => {
+            if (absent === true) input.onHostVerifiedAbsent?.(proof);
+          })
+          .catch(() => {});
       }
-      void created.then(async (late) => {
-        if (late.id === session?.id) return;
-        await this.destroyResource({ resourceId: late.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
-      }).catch(() => {});
       throw error;
     } finally {
       this.provisioning.delete(key);
