@@ -1,6 +1,6 @@
 import { registerRuntimeTerminalState } from "./domains/platform-api/registry.js";
 import { recordRuntimeProcessEvidence } from "./runtime-process-evidence.js";
-import { sealPtyCheckpoint } from "./domains/job-lifecycle/pty-checkpoint.js"; import { restorePtyRecoverySession } from "./domains/job-lifecycle/pty-checkpoint-restore.js";
+import { sealPtyCheckpoint } from "./domains/job-lifecycle/pty-checkpoint.js";
 import { checkpointManagedSecrets, prepareHumanCheckpointContext, persistHumanWaitCheckpoint } from "./domains/job-control/human-checkpoint.js";
 import { taskContractPrompt } from "./task-contract-preflight.js";
 import { prepareCompletionPayload } from "./completion-payload.js";
@@ -1761,7 +1761,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   let checkpointContext: Awaited<ReturnType<typeof prepareHumanCheckpointContext>> | undefined;
   try {
     const host = await runner.ensureHost({ sandboxId: job.sandbox_id as string });
-    checkpointContext=await prepareHumanCheckpointContext({jobId,attemptNo:Number(activeAttempt.attempt_no),snapshot,host}); const recoverySession=checkpointContext.nativeSession?undefined:await restorePtyRecoverySession(sql,{jobId,attemptNo:Number(activeAttempt.attempt_no),host});
+    checkpointContext=await prepareHumanCheckpointContext({jobId,attemptNo:Number(activeAttempt.attempt_no),snapshot,host});
     if(checkpointContext.nativeStatus) {
       const diagnostic={type:"runtime.diagnostic",code:"HUMAN_CONTINUATION_SESSION_MODE",
         mode:checkpointContext.nativeSession ? "restricted_native" : "structured",
@@ -1775,7 +1775,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     {
       provider,
       adapter: snapshot.agent_runtime,
-      humanSession: checkpointContext.nativeSession ?? recoverySession ?? undefined,
+      humanSession: checkpointContext.nativeSession,
       agentRuntimeLaunch: snapshot.agent_runtime_launch,
       runtimeImageKey: snapshot.runtime_image.image_key,
       model: runtimeModel,

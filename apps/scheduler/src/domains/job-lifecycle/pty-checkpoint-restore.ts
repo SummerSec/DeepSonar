@@ -1,3 +1,4 @@
+import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { createHash } from "node:crypto";
 
 import { readPtyCheckpointMaterial } from "./pty-checkpoint.js";
@@ -97,7 +98,8 @@ export async function materializePtyCheckpoint(source: CheckpointSource | null):
 
   return {
     checkpointId: manifest.checkpoint_id,
-    manifestSha256: digest(Buffer.from(JSON.stringify(manifest), "utf8")),
+    // 与 #1371 写入 receipt 的摘要同源：canonical JSON，而不是 JSON.stringify。
+    manifestSha256: controlInputDigest(manifest),
     session,
     files,
   };
