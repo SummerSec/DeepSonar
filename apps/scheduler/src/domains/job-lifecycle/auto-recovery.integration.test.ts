@@ -551,6 +551,12 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         await link(file,alias);
         await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
         assert.equal(await readPtyCheckpoint(tx,input),null);
+        await unlink(alias);
+        assert.ok(await readPtyCheckpoint(tx,input));
+      }
+      await writeFile(file,"tampered");
+      await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
+      assert.equal(await readPtyCheckpoint(tx,input),null);
       // 篡改用例把检查点文件写坏了；续做需要有效断点，先恢复原始字节。
       await writeFile(file,bytes);
       assert.ok(await readPtyCheckpoint(tx,input),"恢复原始字节后断点应重新可用");
@@ -582,12 +588,6 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const again=await requeuePtyRecovery(tx,jobId,attemptId);
       assert.equal(again.kind,"not_resumable","只能续做一次");
       if(again.kind==="not_resumable") assert.match(again.reason??"",/已接续过一次|不得再次重跑/u);
-        await unlink(alias);
-        assert.ok(await readPtyCheckpoint(tx,input));
-      }
-      await writeFile(file,"tampered");
-      await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
-      assert.equal(await readPtyCheckpoint(tx,input),null);
       assert.equal((await db`SELECT id FROM audit_logs WHERE action=${PTY_CHECKPOINT_ACTION} AND resource_id=${jobId}`).length,1);
     });
   } finally {Reflect.set(config.storage,"blobDir",old);await rm(root,{recursive:true,force:true});}
