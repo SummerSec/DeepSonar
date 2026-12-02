@@ -41,7 +41,7 @@ function permanentRequestDiagnostic(detail, signal) {
   }
   return false;
 }
-function requestDiagnostic(error, stage, signal, phase) {
+function requestDiagnostic(error, stage, signal, phase, flags) {
   const seen = new Set();
   let incomplete = false;
   function project(value, depth) {
@@ -87,6 +87,17 @@ function requestDiagnostic(error, stage, signal, phase) {
     return result;
   }
   const detail = project(error, 0) ?? {};
+  // #1262: 只有拿到「这一层确实失败」的明确证据才归类，否则保留未知。
+  // caller_abort 来自调用方自己的 signal；local_deadline 由调用方在本地期限真的
+  // 到期时显式传入。不按错误名/错误码猜连接层，也不猜测响应体解析（证据不足即不写）。
+  let source;
+  if (detail.status === undefined) {
+    // 只看"本次请求里谁先触发"：本地期限先到记 local_deadline，调用方先取消记 caller_abort；
+    // 没有记录或先后不明时保留未知，不按抓到的 aborted 快照猜。
+    if (flags && flags.firstAbort === 'caller') source = 'caller_abort';
+    else if (flags && flags.firstAbort === 'local') source = 'local_deadline';
+  }
+  const detailWithSource = source ? { ...detail, source } : detail;
   let transient = false;
   for (let current = detail; current; current = current.cause) {
     if (transientCodes.has(current.code) || ['TimeoutError','APIConnectionError','APIConnectionTimeoutError',
@@ -94,19 +105,19 @@ function requestDiagnostic(error, stage, signal, phase) {
       || transientStatuses.has(current.status)) transient = true;
   }
   const prepared = ['identity','om-auth','prepare','clamp-load','clamp-call','thinking','headers','delegate'];
-  const detailWithPhase = stage === 'prepare' && prepared.includes(phase) ? { ...detail, phase } : detail;
+  const detailWithPhase = stage === 'prepare' && prepared.includes(phase) ? { ...detailWithSource, phase } : detailWithSource;
   return { version:1, stage, category:!incomplete && !permanentRequestDiagnostic(detail, signal) && transient
     ? 'transient_retryable' : 'permanent_failure', ...detailWithPhase };
 }
-function requestFailureMessage(error, stage, signal, phase) {
+function requestFailureMessage(error, stage, signal, phase, flags) {
   if (error === completionAlreadyAccepted) return 'COMPLETION_ALREADY_ACCEPTED';
   const hostCode = error && typeof error === 'object' ? hostFailures.get(error) : undefined;
-  return hostCode ?? 'PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=' + JSON.stringify(requestDiagnostic(error, stage, signal, phase));
+  return hostCode ?? 'PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=' + JSON.stringify(requestDiagnostic(error, stage, signal, phase, flags));
 }
-function failRequest(error, stage, signal) {
+function failRequest(error, stage, signal, flags) {
   // Host identities and already projected diagnostics survive shared-reader catches.
   if (error === completionAlreadyAccepted || error && typeof error === 'object' && hostFailures.has(error)) throw error;
-  fail(requestFailureMessage(error, stage, signal));
+  fail(requestFailureMessage(error, stage, signal, undefined, flags));
 }
 `;
 
@@ -232,8 +243,27 @@ const PERMANENT_ALLOWANCE_REFUSALS = new Set([
 ]);
 
 async function readMainAllowance(baseUrl, token, requestSignal) {
+  // 本地期限句柄必须在 try 之外，catch 里才能读它是否真的到期。
+  const deadline = AbortSignal.timeout(15_000);
+  let firstAbort;
+  const onLocalAbort = () => { if (!firstAbort) firstAbort = 'local'; };
+  const onCallerAbort = () => { if (!firstAbort) firstAbort = 'caller'; };
+  deadline.addEventListener('abort', onLocalAbort, { once: true });
+  if (requestSignal) requestSignal.addEventListener('abort', onCallerAbort, { once: true });
+  // 请求方的 signal 可能长期存活：结束时必须摘掉监听器，避免重试/复用累积。
+  const releaseAbortListeners = () => {
+    deadline.removeEventListener('abort', onLocalAbort);
+    if (requestSignal) requestSignal.removeEventListener('abort', onCallerAbort);
+  };
   try {
-    const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), AbortSignal.timeout(15_000)]);
+    // 预先取消：一个请求都不发，也不把「没发出」写成有响应。
+    if (requestSignal?.aborted) {
+      if (!firstAbort) firstAbort = 'caller';
+      const cancelled = new Error('PI_MAIN_BUDGET_ALLOWANCE_ABORTED');
+      cancelled.name = 'AbortError';
+      throw cancelled;
+    }
+    const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
     for (;;) {
       const response = await fetch(endpoint(baseUrl) + '/_allowance', {
         headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
@@ -272,12 +302,20 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         hostFailures.set(rejection, rejection.message);
         throw rejection;
       }
-      if (!parsed) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
+      if (!parsed) {
+        // #1262: 200 但正文不可解析也必须保留 HTTP 状态；来源只写「有明确证据」的那个，
+        // 这里没有期限/取消证据，因此不写 source。
+        const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
+        rejection.status = response.status;
+        const detail = requestDiagnostic(rejection, 'allowance', signal, undefined, { localDeadline: deadline.aborted });
+        hostFailures.set(rejection, 'PI_MAIN_BUDGET_ALLOWANCE_INVALID; diagnostic=' + JSON.stringify(detail));
+        throw rejection;
+      }
       if (typeof value?.policy_required !== 'boolean' || (value.remaining_tokens !== null
         && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
       return value;
     }
-  } catch (error) { failRequest(error, 'allowance', requestSignal); }
+  } catch (error) { failRequest(error, 'allowance', requestSignal, { firstAbort }); } finally { releaseAbortListeners(); }
 }
 
 // This authenticated, host-owned route never forwards a provider response. Error
@@ -341,8 +379,26 @@ async function settlementBodyHint(response) {
 }
 
 export async function readGatewayNoStart(baseUrl, token, requestId, requestSignal) {
-  const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), AbortSignal.timeout(15_000)]);
+  const deadline = AbortSignal.timeout(15_000);
+  let firstAbort;
+  const onLocalAbort = () => { if (!firstAbort) firstAbort = 'local'; };
+  const onCallerAbort = () => { if (!firstAbort) firstAbort = 'caller'; };
+  deadline.addEventListener('abort', onLocalAbort, { once: true });
+  if (requestSignal) requestSignal.addEventListener('abort', onCallerAbort, { once: true });
+  // 请求方的 signal 可能长期存活：结束时必须摘掉监听器，避免重试/复用累积。
+  const releaseAbortListeners = () => {
+    deadline.removeEventListener('abort', onLocalAbort);
+    if (requestSignal) requestSignal.removeEventListener('abort', onCallerAbort);
+  };
+  const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
   try {
+    // 预先取消：结算探测一个请求都不发。
+    if (requestSignal?.aborted) {
+      if (!firstAbort) firstAbort = 'caller';
+      const cancelled = new Error('PI_MAIN_BUDGET_SETTLEMENT_ABORTED');
+      cancelled.name = 'AbortError';
+      throw cancelled;
+    }
     const response = await fetch(endpoint(baseUrl) + '/_settlement/' + requestId, {
       headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
     });
@@ -366,9 +422,17 @@ export async function readGatewayNoStart(baseUrl, token, requestId, requestSigna
       if (size > 65536) { await response.body.cancel().catch(() => {}); throw new RangeError(); }
       chunks.push(chunk);
     }
-    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    let value;
+    try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {
+      // #1262: 200 但正文不可解析时保留已收到的 HTTP 状态，来源仍按先触发的信号判定。
+      const rejection = new Error('PI_MAIN_BUDGET_SETTLEMENT_INVALID');
+      rejection.status = response.status;
+      const detail = requestDiagnostic(rejection, 'settlement', signal, undefined, { firstAbort });
+      hostFailures.set(rejection, 'PI_MAIN_BUDGET_SETTLEMENT_INVALID; diagnostic=' + JSON.stringify(detail));
+      throw rejection;
+    }
     return value?.status === 'not_started' && value.reason === 'gateway_transient';
-  } catch (error) { failRequest(error, 'settlement', requestSignal); }
+  } catch (error) { failRequest(error, 'settlement', requestSignal, { firstAbort }); } finally { releaseAbortListeners(); }
 }
 
 /** SDK inputs only: no onPayload callback, fetch interception or serialized body editing. */
