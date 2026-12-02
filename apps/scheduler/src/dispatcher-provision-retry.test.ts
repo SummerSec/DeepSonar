@@ -78,9 +78,9 @@ test("source contract: opaque started failure stays unknown; retry requires curr
   const failure = source.slice(source.indexOf("// Once runner.provision was invoked"), source.indexOf("// Job → Attempt: settlement"));
   // #1309：未发起创建写 never_started；仅经宿主 verifyAbsent 实查确认零残留才写 host_verified_absent；
   // 其余已发起失败（含超时/断连/迟到/无法查验）一律 unknown。
-  assert.match(failure, /if \(!provisionAttempted && !lateProvisionExternalUncertain\)\s*\{\s*await settleUnstartedProvisionEffect/);
-  assert.match(failure, /else if \(hostVerifiedAbsent\)\s*\{\s*await settleHostVerifiedAbsentProvisionEffect/);
-  assert.match(failure, /else\s*\{\s*await markEffectUnknown/);
+  assert.match(failure, /if \(!provisionAttempted && !lateProvisionExternalUncertain\) await settleUnstartedProvisionEffect/);
+  assert.match(failure, /else if \(hostVerifiedAbsent\) await settleHostVerifiedAbsentProvisionEffect/);
+  assert.match(failure, /else await markEffectUnknown/);
   assert.match(failure, /await lockCurrentProvisioningAttempt/);
   assert.match(failure, /throw new AggregateError\(\[error, settlementError\]/);
   assert.doesNotMatch(failure, /\.catch\(\(\) => \{\}\)/);
