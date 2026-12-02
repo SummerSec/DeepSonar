@@ -198,6 +198,13 @@ export async function applyPtyRecoveryRestore(
     const parent = target.slice(0, target.lastIndexOf("/"));
     if (!parent) throw new Error("PTY_CHECKPOINT_PATH_INVALID");
     await host.run(`mkdir -p -- ${quote(parent)}`);
+    // 落盘前探测：目标或其父目录是符号链接、或目标存在但不是普通文件，都不写。
+    const probe = String(await host.run(
+      `if [ -L ${quote(parent)} ] || [ -L ${quote(target)} ]; then echo link; `
+      + `elif [ -e ${quote(target)} ] && [ ! -f ${quote(target)} ]; then echo notfile; fi`,
+    )).trim();
+    if (probe === "link") throw new Error("PTY_CHECKPOINT_PATH_SYMLINK");
+    if (probe === "notfile") throw new Error("PTY_CHECKPOINT_PATH_NOT_FILE");
     await host.uploadFile(file.bytes, target);
     await host.run(`chmod ${file.mode.toString(8)} -- ${quote(target)}`);
     // 写后回读：上传成功不等于字节正确（部分 host 会静默截断）。

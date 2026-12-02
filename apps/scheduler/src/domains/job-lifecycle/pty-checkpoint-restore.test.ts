@@ -105,14 +105,14 @@ test("#1181 还原结果按清单写入沙箱：建目录、上传字节、收�
   assert.deepEqual(uploads.map(upload => upload.destPath), ["/workspace/notes-0.txt", "/workspace/notes-1.txt"]);
   assert.deepEqual(uploads.map(upload => upload.bytes), ["a", "bb"]);
   // 先建父目录再上传、最后按 0o600 收紧；不接受默认权限。
-  assert.deepEqual(calls, [
+  assert.deepEqual(calls.filter(call => !call.startsWith("if [")), [
     "mkdir -p -- '/workspace'",
     "chmod 600 -- '/workspace/notes-0.txt'",
     "sha256sum -- '/workspace/notes-0.txt'",
     "mkdir -p -- '/workspace'",
     "chmod 600 -- '/workspace/notes-1.txt'",
     "sha256sum -- '/workspace/notes-1.txt'",
-  ], "先建目录、上传、收紧权限，最后回读摘要");
+  ], "先建目录、探测、上传、收紧权限，最后回读摘要");
 });
 
 test("#1181 还原时拒绝越权路径，不做静默跳过", async () => {
@@ -175,4 +175,21 @@ test("#1181 写后回读不符、或试图覆盖执行器控制文件时必须�
   await assert.rejects(applyPtyRecoveryRestore(reserved, host), /PTY_CHECKPOINT_PATH_RESERVED/u, "不许覆盖 AGENTS.md");
   const home = { ...restored, files: [{ path: ".deeponar-home/settings.json", mode: 0o600 as const, bytes: Buffer.from("x") }] };
   await assert.rejects(applyPtyRecoveryRestore(home, host), /PTY_CHECKPOINT_PATH_RESERVED/u, "不许写执行器 home");
+});
+
+test("#1181 目标是符号链接或非普通文件时不写入", async () => {
+  const restored = await materializePtyCheckpoint(source());
+  assert.ok(restored);
+  const linkHost = { run: async (command: string) => (command.startsWith("if [") ? "link" : ""), uploadFile: async () => {} };
+  await assert.rejects(applyPtyRecoveryRestore(restored, linkHost), /PTY_CHECKPOINT_PATH_SYMLINK/u);
+  const dirHost = { run: async (command: string) => (command.startsWith("if [") ? "notfile" : ""), uploadFile: async () => {} };
+  await assert.rejects(applyPtyRecoveryRestore(restored, dirHost), /PTY_CHECKPOINT_PATH_NOT_FILE/u);
+  // 探测为空才允许写：普通文件路径照常。
+  const uploads: string[] = [];
+  const okHost = {
+    run: async (command: string) => (command.startsWith("sha256sum") ? `${sha(Buffer.from("restored notes\n"))}  /workspace/notes-0.txt` : ""),
+    uploadFile: async (_bytes: Buffer, destPath: string) => { uploads.push(destPath); },
+  };
+  await applyPtyRecoveryRestore(restored, okHost);
+  assert.deepEqual(uploads, ["/workspace/notes-0.txt"]);
 });
