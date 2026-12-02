@@ -18,6 +18,7 @@ import {
   toWebSocketUrl,
   type WebSocketLike,
 } from "./opensandbox-pty.js";
+import { connectionLifetimeMs } from "./opensandbox-pty.js";
 
 type PtyEvent = { data?: unknown; message?: string; code?: number; reason?: string; wasClean?: boolean; error?: unknown };
 
@@ -26,6 +27,7 @@ async function ptyFixture(
   onOpen?: (emit: (type: string, event?: PtyEvent) => void) => void,
   diagnosticSecrets?: readonly string[],
   cleanupResponse?: () => Promise<Response>,
+  nowMs?: () => number,
 ) {
   const listeners = new Map<string, Array<(event: PtyEvent) => void>>();
   const emit = (type: string, event: PtyEvent = {}) => listeners.get(type)?.forEach(listener => listener(event));
@@ -41,7 +43,7 @@ async function ptyFixture(
     { httpUrl: "http://localhost:44772", headers: { "OPEN-SANDBOX-API-KEY": "endpoint-secret" } },
     { command: "pi --mode rpc", pty: false, diagnosticSecrets },
     { openWebSocket: () => ws, fetchImpl: async (_url, options) => options?.method === "DELETE" && cleanupResponse
-      ? cleanupResponse() : new Response(JSON.stringify({ session_id: "test-pty" })) },
+      ? cleanupResponse() : new Response(JSON.stringify({ session_id: "test-pty" })), nowMs },
   );
   return { handle, emit };
 }
@@ -483,6 +485,78 @@ test("OpenSandbox PTY client writes stdin, resizes, and surfaces exit", async ()
   assert.deepEqual(first.value, { type: "exit", exitCode: 0 });
   await handle.closeStdin();
   await assert.rejects(handle.write("late"), /stdin 已关闭|OPENSANDBOX_PTY_/);
+});
+
+test("#1339 诊断在未建立连接时把存活时长记为 null", async () => {
+  await assert.rejects(
+    openOpenSandboxPty(
+      { httpUrl: "http://localhost:44772", headers: { "OPEN-SANDBOX-API-KEY": "synthetic-pty-key" } },
+      { pty: true },
+      {
+        // 连接前就失败：没有任何 WebSocket 建立，存活时长必须是 null（不是 0）。
+        fetchImpl: async () => new Response("upstream unavailable", { status: 503 }),
+        openWebSocket: () => { throw new Error("websocket must not be opened before session creation"); },
+      },
+    ),
+    (error: unknown) => {
+      const failure = error as Error & { diagnostic?: { connection_lifetime_ms?: number | null; phase?: string } };
+      assert.equal(failure.diagnostic?.connection_lifetime_ms, null,
+        "未建立连接时必须记 null，不能用 0 冒充");
+      return true;
+    },
+  );
+});
+
+test("#1339 存活时长截止到首次终止，不把观察/清理等待算进去", () => {
+  // 已连接并终止：必须用终止时刻，而不是读取时刻（否则观察/清理等待会被算成连接时长）。
+  assert.equal(connectionLifetimeMs(1_000, 1_500, 9_000), 500,
+    "终止后必须取终止时刻，不能用到读取时刻");
+  // 仍在连接：用到当前时刻。
+  assert.equal(connectionLifetimeMs(1_000, null, 1_400), 400);
+  // 未建立连接：null，不能用 0 冒充。
+  assert.equal(connectionLifetimeMs(null, null, 5_000), null);
+  // 时钟回拨：夹到 0，不出现负数。
+  assert.equal(connectionLifetimeMs(2_000, 1_500, 3_000), 0);
+});
+
+test("#1339 墙钟跳变不影响存活时长：open 与首次终止用同一单调时钟", async () => {
+  const { handle, emit } = await ptyFixture();
+  const realNow = Date.now;
+  try {
+    // 墙钟向前跳 1 小时：如果两端读 Date.now，时长会被放大约 3_600_000ms。
+    Date.now = () => realNow() + 3_600_000;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    emit("close", { code: 1006, reason: "peer lost" });
+    await assert.rejects(async () => { for await (const _ of handle) { /* drain */ } });
+    const diagnostic = handle.getTerminationDiagnostic!();
+    assert.ok(diagnostic, "首次终止后必须能读到终止诊断");
+    const lifetime = diagnostic.connection_lifetime_ms;
+    assert.equal(Number.isSafeInteger(lifetime), true,
+      `持久化只接受安全整数，不能用小数：${lifetime}`);
+    assert.ok(typeof lifetime === "number" && lifetime >= 100 && lifetime < 2_000,
+      `时长必须是到首次终止的真实毫秒，不能被墙钟跳变放大：${lifetime}`);
+  } finally { Date.now = realNow; }
+});
+
+test("#1339 真实 PTY 路径冻结首次终止时刻：观察窗口与后续清理推进时钟也不增加时长", async () => {
+  let clock = 10_000.2;
+  const { handle, emit } = await ptyFixture(undefined, undefined, undefined, undefined, () => clock);
+  // open 时已读入 10_000.2；连接存活 123.4ms 后收到首次 close。
+  clock = 10_123.6;
+  emit("close", { code: 1006, reason: "peer lost" });
+  // 观察窗口（50ms）与清理期间把单调时钟大幅推进 5_000ms：
+  // 若未在 terminate() 冻结 disconnectedAt，而是在 finish()/读取时才采样，结果会变成 5123。
+  clock = 15_123.6;
+  await assert.rejects(async () => { for await (const _ of handle) { /* drain */ } });
+  const beforeCleanup = handle.getTerminationDiagnostic!();
+  assert.ok(beforeCleanup, "首次终止后必须能读到终止诊断");
+  assert.equal(beforeCleanup.connection_lifetime_ms, 123,
+    "观察窗口期间推进的时钟不得计入 connection_lifetime_ms");
+  clock = 25_123.6;
+  await handle.kill("transport_cleanup");
+  const afterCleanup = handle.getTerminationDiagnostic!();
+  assert.equal(afterCleanup?.connection_lifetime_ms, 123,
+    "后续清理与重复读取不得改变首次终止冻结的 connection_lifetime_ms");
 });
 
 // Exercise the actual Claude runner / PTY consumer, rather than the archive

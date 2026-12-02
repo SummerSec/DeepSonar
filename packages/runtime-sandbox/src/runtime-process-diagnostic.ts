@@ -34,6 +34,8 @@ export interface RuntimeProcessDiagnostic {
   host_kill_requested: boolean;
   host_kill_caller?: RuntimeKillCaller;
   close_requested: boolean;
+  /** #1339：连接真正建立到终止的毫秒数；未建立连接时为 null。 */
+  connection_lifetime_ms: number | null;
 }
 
 export function safeProcessDiagnosticText(value: unknown, secrets: readonly string[], maxBytes = 512): string {

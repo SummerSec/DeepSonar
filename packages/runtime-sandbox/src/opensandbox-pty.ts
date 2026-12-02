@@ -46,6 +46,8 @@ export interface WebSocketLike {
 export interface OpenSandboxPtyDeps {
   fetchImpl?: typeof fetch;
   openWebSocket?: (url: string, headers: Record<string, string>) => WebSocketLike;
+  /** 可注入单调时钟（默认 `performance.now`），供测试确定性验证观察窗口不计入连接时长。 */
+  nowMs?: () => number;
 }
 
 export function toWebSocketUrl(httpUrl: string): string {
@@ -91,6 +93,20 @@ function defaultOpenWebSocket(url: string, headers: Record<string, string>): Web
 }
 
 export const PTY_TERMINATION_OBSERVATION_MS = 50;
+
+// 连接存活时长：截止到「首次终止」时刻，不把终止后的观察/清理等待算进去；
+// 未建立连接返回 null（不能用 0 冒充），时钟回拨夹到 0。
+export function connectionLifetimeMs(
+  connectedAt: number | null,
+  disconnectedAt: number | null,
+  now: number = performance.now(),
+): number | null {
+  if (connectedAt === null) return null;
+  // 两端都用单调时钟（performance.now），墙钟跳变不会放大或压零诊断时长；
+  // 持久化只接受安全整数，所以这里取整，避免小数位被丢成 null。
+  return Math.max(0, Math.round((disconnectedAt ?? now) - connectedAt));
+}
+
 export const PTY_CONNECT_TIMEOUT_MS = 15_000;
 const PTY_CLEANUP_TIMEOUT_MS = 1_000;
 
@@ -100,6 +116,7 @@ export async function openOpenSandboxPty(
   deps: OpenSandboxPtyDeps = {},
 ): Promise<OpenSandboxExecHandle> {
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const nowMs = deps.nowMs ?? (() => performance.now());
   const secrets = [...Object.values(endpoint.headers), ...(input.diagnosticSecrets ?? [])].filter(Boolean);
   let phase: RuntimeProcessDiagnostic["phase"] = "create";
   let termination: RuntimeProcessDiagnostic["termination"] | undefined;
@@ -112,6 +129,10 @@ export async function openOpenSandboxPty(
   let hostKillCaller: RuntimeKillCaller | undefined;
   let cleanupDiagnostic: RuntimeCleanupDiagnostic | undefined;
   let closeRequested = false;
+  // #1339：只在 WebSocket 真正 open 之后起算，create/connect 阶段失败保持 null。
+  let connectedAt: number | null = null;
+  // #1339：连接时长到"开始收尾"为止，不把断开后的观察/清理等待算进去。
+  let disconnectedAt: number | null = null;
   let finalDiagnostic: RuntimeProcessDiagnostic | undefined;
   const diagnostic = (): RuntimeProcessDiagnostic => structuredClone<RuntimeProcessDiagnostic>(finalDiagnostic ?? {
     source: "opensandbox_pty", phase, termination: termination!, exit_frame: exitFrame,
@@ -119,6 +140,7 @@ export async function openOpenSandboxPty(
     ...(serverError !== undefined ? { server_error: serverError } : {}),
     ...(serverErrorCode !== undefined ? { server_error_code: serverErrorCode } : {}),
     host_kill_requested: hostKillRequested, close_requested: closeRequested,
+    connection_lifetime_ms: connectionLifetimeMs(connectedAt, disconnectedAt, nowMs()),
     ...(hostKillCaller ? { host_kill_caller: hostKillCaller } : {}),
   });
   const failure = (code?: string) => new RuntimeProcessFailure(
@@ -209,6 +231,7 @@ export async function openOpenSandboxPty(
   const terminate = (source: RuntimeProcessDiagnostic["termination"]) => {
     if (done || termination) return;
     termination = source;
+    disconnectedAt ??= nowMs();
     if (connectTimer) clearTimeout(connectTimer);
     settleTimer = setTimeout(finish, PTY_TERMINATION_OBSERVATION_MS);
   };
@@ -254,6 +277,7 @@ export async function openOpenSandboxPty(
   listen("open", () => {
     if (done || termination || opened) return;
     opened = true;
+    connectedAt = nowMs();
     phase = "stream";
     if (connectTimer) clearTimeout(connectTimer);
     resolveOpen();

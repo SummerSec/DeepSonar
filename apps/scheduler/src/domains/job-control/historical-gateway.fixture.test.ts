@@ -374,7 +374,7 @@ export async function historicalGatewayCases(context: TestContext, sql: typeof d
         const owner = { jobId: f.jobId, attemptId: f.attemptId, sandboxId: String(job.sandbox_id) };
         await recordRuntimeProcessEvidence(sql, owner, { process_sequence: 1, process_id: "late-usage-source",
           diagnostic: { source: "opensandbox_pty", phase: "stream", termination: "transport_closed", exit_frame: null,
-            websocket_close: null, websocket_error: null, host_kill_requested: false, close_requested: true }, cleanup: null });
+            websocket_close: null, websocket_error: null, connection_lifetime_ms: null, host_kill_requested: false, close_requested: true }, cleanup: null });
         await attempts.settleAttemptTerminal(sql, f.jobId, "failed");
         await sql`UPDATE jobs SET status='failed',finished_at=now() WHERE id=${f.jobId}`;
         assert.equal(await destroyObservedRuntime(sql, { destroy: async () => { throw new Error("controlled destroy failure"); } }, owner), false);

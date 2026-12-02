@@ -239,7 +239,7 @@ test("human continuation: durable seal, resource release, overdue, late reply, s
       await recordRuntimeProcessEvidence(sql, { jobId: fixture.jobId, attemptId: fixture.attemptId, sandboxId: owner.sandbox_id }, {
         process_sequence: 1, process_id: "human-wait-observed", diagnostic: { source: "opensandbox_pty", phase: "stream",
           termination: "process_exit", exit_frame: { type: "exit", exit_code: 0, valid: true, observed_after_termination: false }, websocket_close: null, websocket_error: null,
-          host_kill_requested: false, close_requested: true },
+          connection_lifetime_ms: null, host_kill_requested: false, close_requested: true },
         cleanup: { outcome: "http_error", http_status: 503, requested_at: new Date().toISOString(), completed_at: new Date().toISOString() },
       });
       const cleanupState = async () => (await sql`SELECT intent_json->'host_cleanup' AS cleanup FROM job_attempt_effects
