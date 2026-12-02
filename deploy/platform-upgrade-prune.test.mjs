@@ -78,14 +78,19 @@ test('official backup PGDATABASE protects a zero-session generation even when st
   // #1372 评审：候选未激活时不得写正式备份、也不得清理旧备份；失败轮不得留下半截文件。
   assert.match(backup, /platform_upgrade_state/u, '备份必须先读升级相位');
   assert.match(backup, /\[backup\] skip phase=/u, '非激活相位必须跳过并等待');
-  const partAt = backup.indexOf('.part');
-  const verifyAt = backup.indexOf('gzip -t');
-  const renameAt = backup.indexOf('mv \"$$' + 'tmp\"');
+  assert.equal(backup.includes('pg_dump -h postgres | gzip'), false,
+    '不得用管道判定 pg_dump 成败：gzip 会吃掉 dump 的失败退出码');
+  const dumpAt = backup.indexOf('if pg_dump -h postgres > "$$raw"');
+  const verifyAt = backup.indexOf('gzip -t "$$gz"');
+  const renameAt = backup.indexOf('mv "$$gz" "$$final"');
   const pruneAt = backup.indexOf('-mtime +7 -delete');
-  assert.ok(partAt > 0 && verifyAt > partAt, '先写临时文件再校验可解压');
-  assert.ok(renameAt > verifyAt, '校验通过才改成正式文件名');
+  assert.ok(dumpAt > 0, 'pg_dump 必须先落盘 raw，再用它自己的退出码判定');
+  assert.ok(verifyAt > dumpAt && renameAt > verifyAt, '校验通过才改成正式文件名');
   assert.ok(pruneAt > renameAt, '保留清理只能发生在成功落地之后');
-  assert.match(backup, /\[backup\] failed/u, '失败必须显式记录，不能当成成功');
+  assert.match(backup, /raw="\/backups\/\.tmp-\$/u, '临时 raw 必须避开正式命名空间');
+  assert.match(backup, /final="\/backups\/deepsonar-\$/u, '成品必须走 deepsonar-* 命名');
+  assert.match(backup, /\[backup\] failed \(dump\)/u, 'dump 失败必须显式记录');
+  assert.match(backup, /\[backup\] failed \(compress\)/u, '压缩失败必须显式记录');
   const snapshot = pruneFixture();
   assert.equal(planGenerationPrune(snapshot).candidates.length, 1, 'fixture is otherwise eligible');
   const id = 'a'.repeat(64);
