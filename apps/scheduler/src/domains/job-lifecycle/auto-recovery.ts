@@ -162,14 +162,23 @@ export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId
   if (!facts || facts.attemptId !== expectedAttemptId) return denied("执行归属已改变");
   if (!facts.currentPty) return denied("无法确认当前执行因 PTY 传输中断");
   if (!facts.eligibleState) return denied("任务状态、取消标记、资源或截止时间不允许恢复");
-  if (!facts.replayAuthorized) return denied("缺少持久重放许可（replay_policy=never 或未授权）");
+  // 续做不是「重放旧效果」：它开启一个新的 Attempt，旧效果不会被重新发出。
+  // 因此两条门禁分开判断：
+  //   ① 创建期许可（admin 用户显式同意）+ 已校验断点 = 宿主机授权的「再执行一次」；
+  //   ② 旧效果的安全界线由旧执行确实结束 + 无未结算/未知效果保证（见 oldExecutionExited
+  //      与 unknownExternalEffect，decideReplay 已逐条拒绝）。
+  // 效果种类白名单（SAFE_REPLAY_EFFECT_KINDS）只约束「同一 Attempt 内重发效果」，
+  // 不适用于新 Attempt，故在许可成立时不再以它拒绝。
+  const consentedResume = facts.continuationConsent && facts.checkpointVerified;
+  if (!consentedResume && !facts.replayAuthorized) {
+    return denied("缺少持久重放许可（replay_policy=never 或未授权）");
+  }
   const verdict = decideReplay(facts);
   if (verdict.action !== "resume_once") return verdict;
-  // A SQL row cannot override the effect-kind contract. In particular the
-  // current kernel does not declare agent_run safe, even if a fixture sets it.
+  if (consentedResume) {
+    return { action: "resume_once", reason: "创建期许可与已校验断点齐备，接续一次" };
+  }
   if (!facts.effectKindsAuthorized) return denied("效果类型未声明安全重放能力");
-  // Even matching type declarations and safe flags cannot authorize a new
-  // execution without a separate host-owned checkpoint/grant protocol.
   return denied(facts.jobReplayPolicyDenial);
 }
 

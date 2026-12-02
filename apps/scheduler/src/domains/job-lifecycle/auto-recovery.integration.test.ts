@@ -303,6 +303,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
   const { createSqlJobLifecycleApplication }=await import("./application.js");
   const { recordRuntimeProcessEvidence }=await import("../../runtime-process-evidence.js");
   const { sealPtyCheckpoint,readPtyCheckpoint,readPtyCheckpointMaterial,projectPtyCheckpointSession,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
+  const { readRecoveryFacts,recoveryAdmission }=await import("./auto-recovery.js");
   const { checkpointHash,restoreVerifiedCheckpointFiles }=await import("../job-control/human-checkpoint-files.js");
   const { checkpointGuardFixture }=await import("../job-control/human-checkpoint-fixture.js");
   const { destroyObservedRuntime }=await import("../../runtime-process-cleanup.js");
@@ -537,7 +538,25 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const { readRecoveryFacts }=await import("./auto-recovery.js");
       assert.equal((await readRecoveryFacts(tx,jobId))?.checkpointVerified,true);
       const { requeuePtyRecovery }=await import("../job-control/rerun.js");
-      assert.equal((await requeuePtyRecovery(tx,jobId,attemptId)).kind,"not_resumable","no execution authorization from checkpoint alone");
+      // #1181：许可与断点齐备、旧执行已结束、无未知外部效果时，允许接续一次。
+      // 续做开启新 Attempt（旧效果不重放），并沿用原预算与截止时间。
+      const before=(await db`SELECT status,sandbox_id,execution_deadline_at FROM jobs WHERE id=${jobId}`)[0]!;
+      const fxBefore=Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId}`)[0]!.n);
+      const settledBefore=Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId} AND status='settled'`)[0]!.n);
+      const facts=await readRecoveryFacts(tx,jobId);
+      assert.equal(facts?.oldExecutionExited,true,"旧执行必须有可信退出证据");
+      assert.equal(facts?.unknownExternalEffect,false,"不得存在未知外部效果");
+      assert.equal(recoveryAdmission(facts,attemptId).action,"resume_once","许可与断点齐备时必须允许续做");
+      assert.equal((await requeuePtyRecovery(tx,jobId,attemptId)).kind,"ok","首次续做必须入队");
+      const after=(await db`SELECT status,sandbox_id,execution_deadline_at FROM jobs WHERE id=${jobId}`)[0]!;
+      assert.equal(after.status,"pending","续做后回到待调度");
+      assert.equal(after.sandbox_id,null,"续做必须释放旧沙箱句柄");
+      assert.equal(new Date(after.execution_deadline_at).toISOString(),new Date(before.execution_deadline_at).toISOString(),"必须沿用原截止时间");
+      assert.equal(Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId}`)[0]!.n),fxBefore,"不得重放或新增旧效果");
+      assert.equal(Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId} AND status='settled'`)[0]!.n),settledBefore,"旧效果必须保持已结算");
+      const again=await requeuePtyRecovery(tx,jobId,attemptId);
+      assert.equal(again.kind,"not_resumable","只能续做一次");
+      if(again.kind==="not_resumable") assert.match(again.reason??"",/已接续过一次|不得再次重跑/u);
       const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
       if(process.platform!=="win32"){
         const alias=join(root,"checkpoint-hardlink");
