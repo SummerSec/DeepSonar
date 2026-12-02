@@ -370,9 +370,6 @@ async function readSandboxFileText(host: Pick<RuntimeHost, "run">, filePath: str
   }
   return res.stdout;
 }
-const RUNTIME_DIR = "/workspace/.deepsonar";
-const RUNTIME_HOME = "/workspace/.deepsonar-home";
-const CLAUDE_DIR = `${RUNTIME_HOME}/.claude`;
 
 /** 系统拥有的可写 CLI 环境；不依赖镜像继承的 HOME（非 root 镜像常仍错误指向 /root）。 */
 export function runtimeCliEnv(env: Record<string, string>): Record<string, string> {
@@ -428,146 +425,8 @@ function yamlScalar(value: string): string {
   return JSON.stringify(value);
 }
 
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-
-function safeComponentName(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`拒绝 ${label}：名称不能为空`);
-  }
-  if (CONTROL_CHAR_RE.test(value)) {
-    throw new Error(`拒绝 ${label}：名称含 NUL/control 字符`);
-  }
-  const slashed = value.replaceAll("\\", "/");
-  if (
-    slashed.startsWith("/") ||
-    path.posix.isAbsolute(slashed) ||
-    /^[A-Za-z]:/.test(slashed)
-  ) {
-    throw new Error(`拒绝 ${label}：名称不能是绝对路径`);
-  }
-  if (slashed.includes("/")) {
-    throw new Error(`拒绝 ${label}：名称不能包含路径分隔符`);
-  }
-  if (slashed === "." || slashed === "..") {
-    throw new Error(`拒绝 ${label}：名称不能是 . 或 ..`);
-  }
-  return slashed;
-}
-
-function safeRelativeSkillFile(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`拒绝 ${label}：文件路径不能为空`);
-  }
-  if (CONTROL_CHAR_RE.test(value)) {
-    throw new Error(`拒绝 ${label}：文件路径含 NUL/control 字符`);
-  }
-  const slashed = value.replaceAll("\\", "/");
-  if (slashed.startsWith("/") || path.posix.isAbsolute(slashed) || /^[A-Za-z]:/.test(slashed)) {
-    throw new Error(`拒绝 ${label}：文件路径不能是绝对路径`);
-  }
-  const segments = slashed.split("/");
-  if (segments.some((segment) => segment === "..")) {
-    throw new Error(`拒绝 ${label}：文件路径不得包含 ..`);
-  }
-  if (slashed.endsWith("/")) {
-    throw new Error(`拒绝 ${label}：文件路径不能指向目录`);
-  }
-  const normalized = path.posix.normalize(slashed);
-  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../")) {
-    throw new Error(`拒绝 ${label}：文件路径归一化后越界`);
-  }
-  return normalized;
-}
-
-function strictChildPath(parent: string, child: string, label: string): string {
-  const root = path.posix.resolve(parent);
-  const resolved = path.posix.resolve(child);
-  if (resolved === root || !resolved.startsWith(`${root}/`)) {
-    throw new Error(`拒绝 ${label}：归一化后不在 ${root} 子树内`);
-  }
-  return resolved;
-}
-
-function commandMaterializationPath(name: unknown): string {
-  const safeName = safeComponentName(name, "command.name");
-  return strictChildPath(
-    `${CLAUDE_DIR}/commands`,
-    path.posix.join(`${CLAUDE_DIR}/commands`, `${safeName}.md`),
-    "command.name",
-  );
-}
-
-function subAgentMaterializationPath(name: unknown): string {
-  const safeName = safeComponentName(name, "subAgent.name");
-  return strictChildPath(
-    `${CLAUDE_DIR}/agents`,
-    path.posix.join(`${CLAUDE_DIR}/agents`, `${safeName}.md`),
-    "subAgent.name",
-  );
-}
-
-export function skillMaterializationPath(
-  name: unknown,
-  rel: unknown,
-  provider: RealAgentSpec["provider"] = "claude-code",
-): string {
-  const safeName = safeComponentName(name, "embedded skill.name");
-  const skillsRoot = provider === "dsh"
-    ? `${RUNTIME_HOME}/.dsh/skills`
-    : provider === "pi"
-      ? `${RUNTIME_HOME}/.pi/agent/skills`
-      : `${CLAUDE_DIR}/skills`;
-  const root = strictChildPath(
-    skillsRoot,
-    path.posix.join(skillsRoot, safeName),
-    "embedded skill.name",
-  );
-  const safeRel = safeRelativeSkillFile(rel, "embedded skill file");
-  return strictChildPath(root, path.posix.join(root, safeRel), "embedded skill file");
-}
-
-function materializationPaths(
-  spec: Pick<RealAgentSpec, "commands" | "subAgents" | "skills"> &
-    Partial<Pick<RealAgentSpec, "provider">>,
-): string[] {
-  const provider = spec.provider ?? "claude-code";
-  const paths: string[] = [];
-  for (const command of spec.commands ?? []) {
-    paths.push(commandMaterializationPath(command.name));
-  }
-  for (const sub of spec.subAgents ?? []) {
-    paths.push(subAgentMaterializationPath(sub.name));
-  }
-  for (const skill of spec.skills ?? []) {
-    const safeName = safeComponentName(skill.name, "skill.name");
-    if (!("files" in skill)) continue; // repo skill is refused at materialize (#615)
-    if (!skill.files || typeof skill.files !== "object" || Array.isArray(skill.files)) {
-      throw new Error(`拒绝 embedded skill ${safeName}：files 必须是对象`);
-    }
-    for (const rel of Object.keys(skill.files)) {
-      paths.push(skillMaterializationPath(safeName, rel, provider));
-    }
-  }
-  return paths;
-}
-
-function duplicatePaths(paths: string[]): string[] {
-  const seen = new Set<string>();
-  const collisions = new Set<string>();
-  for (const target of paths) {
-    if (seen.has(target)) collisions.add(target);
-    seen.add(target);
-  }
-  return [...collisions].sort();
-}
-
-/** Return duplicate normalized local component paths before any upload happens. */
-export function materializationPathCollisions(
-  spec: Pick<RealAgentSpec, "commands" | "subAgents" | "skills"> &
-    Partial<Pick<RealAgentSpec, "provider">>,
-): string[] {
-  return duplicatePaths(materializationPaths(spec));
-}
+import { RUNTIME_DIR, RUNTIME_HOME, commandMaterializationPath, duplicatePaths, materializationPaths, skillMaterializationPath, subAgentMaterializationPath} from "./runtime-agent-paths.js";
+export { materializationPathCollisions, skillMaterializationPath } from "./runtime-agent-paths.js";
 
 /**
  * claude CLI 的本地组件文件（替代 SDK daemon setup 的产物上传）：
