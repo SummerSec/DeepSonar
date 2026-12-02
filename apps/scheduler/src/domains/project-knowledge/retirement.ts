@@ -478,6 +478,9 @@ export async function sweepKnowledgeAutoRetirements(
   }
 
   for (const [projectId, items] of byProject) {
+    // #1321 评审 r6：阈值按项目解析（项目可用 config_json.knowledge_retirement 覆盖全局默认），
+    // 这里遮蔽外层全局 policy，使该项目的下架判定与其可读侧口径一致。
+    const policy = await readRetirementPolicyForProject(db, projectId, now);
     const { eligibility } = await readVersionEligibilityMap(
       db,
       projectId,
