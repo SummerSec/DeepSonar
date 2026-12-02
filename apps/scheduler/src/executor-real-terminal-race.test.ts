@@ -6,7 +6,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { agentControlSkills, readFrozenResource, call, completionReady, completionDiagnosticEvidence, frozenRuntimeBudget, piRecoveryAllowed, jobId, attemptId, rootId, runExecutor, setPreflight, terminalBundleCalls, terminalEvents, setSharedAssetPublication, sharedAssetPublicationState, sharedAssetControlApp } from "./executor-real-terminal-race.fixture.js";
-import { getAgentCliRuntimeAdapter, resolveTerminalProcessOutcome, type RealAgentResult } from "@deepsonar/runtime-sandbox";
+import { formatDshTurnError, getAgentCliRuntimeAdapter, resolveTerminalProcessOutcome, type RealAgentResult } from "@deepsonar/runtime-sandbox";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 
 const privateAuth = privateJobFixture();
@@ -460,6 +460,8 @@ function piMessageFailure(errorMessage: string, state = {}): RealAgentResult {
       terminalResult: { isError: true, errorDetail: terminal.result } }) };
 }
 const piRefusal = piMessageFailure("409: Completion already accepted; reconcile its receipt");
+/** #1393：DSH turn 失败的文本由真实生产函数产出，不在测试里手抄一份。 */
+const dshTurnText = (message: string) => formatDshTurnError({ kind: "error", message });
 
 test("executeReal: Pi allowance completion refusal reaches the original accepted settlement", async () => {
   // Only the SDK stream container is a double. Run the generated host extension,
@@ -546,7 +548,7 @@ for (const [format, result] of [
   // #1393：DSH 自己包装的同一个拒绝码，在结构化终态来源下必须真的结算已接受完成，
   // 而不是只把文本识别出来却仍然判失败（也不得借此掩盖其它失败，反例见 rejectedResults）。
   ["DSH turn ended structured refusal", { text: "", files: {}, errorKind: "runner" as const,
-    error: "DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED",
+    error: dshTurnText("COMPLETION_ALREADY_ACCEPTED"),
     runnerErrorSource: "structured_terminal", terminalOutcome: "failure" }],
 ] as const) {
   test(`executeReal: ${format} refusal settles the original accepted Hub/done exactly once`, async () => {
@@ -594,10 +596,10 @@ const rejectedResults: Array<[string, RealAgentResult]> = [
   ["Pi colon refusal with semantic failure", { ...piRefusal, errorKind: "semantic" }],
   // #1393：DSH 包装不属于结构化终态来源时不得改判为接受；非完成码的 DSH 失败照常失败。
   ["DSH refusal with process provenance", { text: "", files: {}, errorKind: "runner",
-    error: "agent CLI 退出码 1: DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED",
-    runnerErrorSource: "process", terminalOutcome: "failure" }],
+    ...resolveTerminalProcessOutcome({ exitCode: 1,
+      terminalResult: { isError: true, errorDetail: dshTurnText("COMPLETION_ALREADY_ACCEPTED") } }) }],
   ["DSH unrelated structured failure", { text: "", files: {}, errorKind: "runner",
-    error: "DSH turn ended: error: RATE_LIMITED", runnerErrorSource: "structured_terminal",
+    error: dshTurnText("RATE_LIMITED"), runnerErrorSource: "structured_terminal",
     terminalOutcome: "failure" }],
   ["unrelated process failure after accepted completion", { text: "", files: {}, errorKind: "runner",
     error: "agent CLI 退出码 1: PI_MAIN_BUDGET_EXHAUSTED", runnerErrorSource: "process", terminalOutcome: "failure" }],
@@ -622,6 +624,36 @@ for (const [name, result] of rejectedResults) {
     assert.deepEqual(terminalEvents(), []);
   });
 }
+
+// #1393 收尾：把「DSH 解码 → 归类 → 结算」的接缝焊住——任何一环被改动，这条测试都会红。
+test("executeReal: DSH turn/end refusal decodes, classifies structured_terminal and settles the accepted Hub/done once", async () => {
+  const adapter = getAgentCliRuntimeAdapter("dsh");
+  assert.ok(adapter);
+  const sessionId = "session-completion-refusal";
+  const state = { sessionId };
+  assert.deepEqual(adapter.decodeOutput({ jsonrpc: "2.0", method: "session.event", params: {
+    sessionId, event: { type: "turn/end", data: { reason: { kind: "error", message: "COMPLETION_ALREADY_ACCEPTED" } } },
+  } }, state), [], "turn/end 只记录错误，等真实结算边界");
+  const [terminal] = adapter.decodeOutput({ jsonrpc: "2.0", method: "session.status", params: {
+    sessionId, status: "idle",
+  } }, state);
+  assert.deepEqual(terminal, { type: "result", subtype: "error", is_error: true,
+    result: dshTurnText("COMPLETION_ALREADY_ACCEPTED") }, "DECODE 产出的 result 事件不带 runnerErrorSource");
+  // 归类：runtime-agent 对无来源的结构化终态兜底 structured_terminal（与 resolveTerminalProcessOutcome 同一判定）。
+  const outcome = resolveTerminalProcessOutcome({ exitCode: 0,
+    terminalResult: { isError: true, errorDetail: String(terminal.result) } });
+  assert.equal(outcome.runnerErrorSource, "structured_terminal");
+  assert.equal(outcome.error, dshTurnText("COMPLETION_ALREADY_ACCEPTED"));
+  let ids: string[] = [];
+  const terminals = await runExecutor(async () => {
+    ids = await acceptHubAndDone();
+    return { text: "", files: {}, errorKind: "runner" as const, ...outcome };
+  }, "hub");
+  assert.equal(terminalBundleCalls(), 1);
+  assert.deepEqual(terminals.map(event => event.type), ["hub_decision", "done"]);
+  assert.deepEqual(terminals.map(event => event.event_id), ids);
+  assert.deepEqual(terminals.map(event => event.payload), [hub, done]);
+});
 
 test("executeReal: human accepted during Hub preflight rejects the late Hub", { timeout: 5000 }, async () => {
   const entered = barrier(), resume = barrier();

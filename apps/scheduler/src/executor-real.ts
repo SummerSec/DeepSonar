@@ -295,9 +295,10 @@ export function isSemanticAgentRunError(result: {
   return result.errorKind === "semantic" || result.error?.startsWith("语义事件处理失败:") === true;
 }
 
-/** #913/#947/#1393: only a structured completion refusal may settle an already accepted done. */
-const ACCEPTED_COMPLETION_REFUSAL =
-  /^(?:Pi message ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
+/** #913/#947/#1393：完成拒绝码全仓只定义这一份；各来源只声明允许包住它的外壳（空串=裸码，每层 ^…$ 锚定，多余前缀/尾随诊断判失败 #1016；process 只信任本地退出框架内层，不声明 DSH 终态外壳，由 executor-real.test.ts 断言）。 */
+const COMPLETION_REFUSAL_CODE = "(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)";
+const refusalPattern = (shells: readonly string[]): RegExp => new RegExp(`^(?:${shells.join("|")})${COMPLETION_REFUSAL_CODE}$`, "iu");
+const COMPLETION_REFUSAL_PATTERNS = { structured_terminal: refusalPattern(["", "Pi message ended: error: ", "DSH turn ended: error: "]), process: refusalPattern(["", "Pi message ended: error: "]) };
 
 /** Locally generated exit framing from resolveTerminalProcessOutcome; never provider text. */
 const LOCAL_PROCESS_EXIT_FRAMING = /^agent CLI 退出码 ([1-9][0-9]*): (.+)$/;
@@ -309,15 +310,14 @@ export function acceptedCompletionSupersedesRunnerFailure(
   if (!hasAcceptedTerminal) return false;
   if (!isFinalAgentRunnerError(result)) return false;
   if (typeof result.error !== "string") return false;
-  if (result.runnerErrorSource === "structured_terminal") return ACCEPTED_COMPLETION_REFUSAL.test(result.error) || /^(?:DSH turn ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/iu.test(result.error);
-  // #1045: a CLI that exits nonzero after the SDK's exact completion refusal cannot
-  // undo a completion the host already durably accepted. Only an error carrying our
-  // own exit framing qualifies; bare diagnostic text with process provenance stays a
-  // failure (#1016), as do signal-style exits (>=128) and any contaminated remainder.
+  if (result.runnerErrorSource === "structured_terminal") return COMPLETION_REFUSAL_PATTERNS.structured_terminal.test(result.error);
+  // #1045: only an error carrying our own exit framing qualifies; bare diagnostic text with
+  // process provenance stays a failure (#1016), as do signal-style exits (>=128) and any
+  // contaminated remainder.
   if (result.runnerErrorSource !== "process") return false;
   const framed = LOCAL_PROCESS_EXIT_FRAMING.exec(result.error);
   if (!framed || Number(framed[1]) >= 128) return false;
-  return ACCEPTED_COMPLETION_REFUSAL.test(framed[2]);
+  return COMPLETION_REFUSAL_PATTERNS.process.test(framed[2]);
 }
 
 export function isFinalAgentRunnerError(result: {
