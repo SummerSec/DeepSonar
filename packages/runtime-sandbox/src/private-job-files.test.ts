@@ -7,7 +7,7 @@ import path from "node:path";
 import { PRIVATE_JOB_FILES_SCRIPT, materializePrivateJobFiles, privateCredentialEnvironment, privateFilesDeadlineMs } from "./private-job-files.js";
 import { CLAUDE_PRIVATE_KEY_HELPER_SOURCE, PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
 import { privateJobFixture } from "./private-job-fixture.js";
-import type { RuntimeHost, RuntimeProcess } from "./runtime-host.js";
+import type { RuntimeHost, RuntimeProcess, RuntimeProcessChunk } from "./runtime-host.js";
 
 const identity = "11111111-1111-4111-8111-111111111111";
 const token = "ephemeral-fixture-token";
@@ -481,4 +481,57 @@ test("#1311 截止时间只允许收紧，不接受放宽到 15 秒以上", () =
   assert.equal(privateFilesDeadlineMs({ DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS: "60000" }), 15_000);
   assert.equal(privateFilesDeadlineMs({ DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS: "100" }), 100);
   assert.equal(privateFilesDeadlineMs({}), 15_000);
+});
+
+test("#1394 transport failure and protocol mismatch are indistinguishable in the protocol_unexpected frame", async () => {
+  // 离线合成帧：不启动宿主、不依赖 python3，只投影 RuntimeProcess 的 chunk 序列。
+  const frame = (chunks: RuntimeProcessChunk[], writeError?: Error) => {
+    let stdinClosed = false;
+    const process: RuntimeProcess = {
+      async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk; },
+      async write() { if (writeError) throw writeError; },
+      async closeStdin() { stdinClosed = true; },
+      async kill() {},
+      get stdinClosed() { return stdinClosed; },
+    };
+    return { runAsync: async () => process } as never;
+  };
+  const rejectMessage = async (host: never): Promise<string> => {
+    try {
+      await materializePrivateJobFiles(host, { "control-token": token });
+    } catch (error) {
+      return (error as Error).message;
+    }
+    assert.fail("protocol must reject");
+  };
+
+  // A. 真实协议输出不符：收到 exit 与 stdout，但内容不是 ok。
+  const mismatched = await rejectMessage(frame([
+    { type: "stdout", chunk: "not-ok\n" },
+    { type: "exit", exitCode: 0 },
+  ]));
+  // B. 传输连接失败：协议帧本身完好，写入阶段连接断开。
+  const transportWrite = await rejectMessage(frame([
+    { type: "stdout", chunk: "ok\n" },
+    { type: "exit", exitCode: 0 },
+  ], new Error("socket hang up ECONNRESET")));
+  // C. 宿主启动失败：runAsync 直接拒绝。
+  const transportStart = await rejectMessage({
+    runAsync: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:1"); },
+  } as never);
+  // D. 未收到 exit 帧：流提前结束。
+  const noExit = await rejectMessage(frame([{ type: "stdout", chunk: "ok\n" }]));
+
+  assert.equal(mismatched,
+    "PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=create detail=exited=true,stderr_present=false");
+  // 现场正是这一类：传输失败、启动失败、缺 exit 三者逐字节同形，无法分层归因。
+  const indistinguishable =
+    "PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=create detail=exited=false,stderr_present=false";
+  assert.equal(transportWrite, indistinguishable);
+  assert.equal(transportStart, indistinguishable);
+  assert.equal(noExit, indistinguishable);
+  for (const message of [transportWrite, transportStart, noExit]) {
+    assert.ok(!/socket hang up|ECONNRESET|ECONNREFUSED|127\.0\.0\.1/u.test(message),
+      "宿主原始传输信息不得进入协议错误");
+  }
 });
