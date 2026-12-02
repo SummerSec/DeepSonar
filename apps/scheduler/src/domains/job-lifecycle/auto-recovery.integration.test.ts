@@ -545,6 +545,15 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       assert.equal((await readRecoveryFacts(tx,jobId))?.checkpointVerified,true);
       const { requeuePtyRecovery }=await import("../job-control/rerun.js");
       // #1181 的正向续做链放在本用例末尾（见下），避免影响上面的终态断言。
+      const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
+      if(process.platform!=="win32"){
+        const alias=join(root,"checkpoint-hardlink");
+        await link(file,alias);
+        await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
+        assert.equal(await readPtyCheckpoint(tx,input),null);
+      // 篡改用例把检查点文件写坏了；续做需要有效断点，先恢复原始字节。
+      await writeFile(file,bytes);
+      assert.ok(await readPtyCheckpoint(tx,input),"恢复原始字节后断点应重新可用");
       // 终态断言必须在续做之前（续做会把 Job 置为 pending）。
       assert.equal((await db`SELECT status FROM jobs WHERE id=${jobId}`)[0].status,"failed");
       assert.equal((await db`SELECT replay_policy FROM job_attempts WHERE id=${attemptId}`)[0].replay_policy,"never");
@@ -573,12 +582,6 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const again=await requeuePtyRecovery(tx,jobId,attemptId);
       assert.equal(again.kind,"not_resumable","只能续做一次");
       if(again.kind==="not_resumable") assert.match(again.reason??"",/已接续过一次|不得再次重跑/u);
-      const file=join(root,"jobs",jobId,"attempts",attemptId,"pty-checkpoints",manifest.checkpoint_id,manifest.files[0]!.sha256);
-      if(process.platform!=="win32"){
-        const alias=join(root,"checkpoint-hardlink");
-        await link(file,alias);
-        await assert.rejects(material.readFile(manifest.files[0]!),/PTY_CHECKPOINT_BYTES_INVALID/);
-        assert.equal(await readPtyCheckpoint(tx,input),null);
         await unlink(alias);
         assert.ok(await readPtyCheckpoint(tx,input));
       }
