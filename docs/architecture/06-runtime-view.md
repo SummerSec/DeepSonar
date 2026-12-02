@@ -382,6 +382,8 @@ OpenSandbox 创建熔断半开恢复独立限制为一个 claimed/provisioning �
 
 PTY 断点封存的[采集时限](../../apps/scheduler/src/domains/job-lifecycle/pty-checkpoint.ts)覆盖数据库锁等待和成功审计写入。写入前超时则拒绝封存。写入期间超时则回滚审计。隔离 PostgreSQL 回归验证超时后无成功回执，正常封存仍可通过。
 
+`job.recovery_resumed` 标识特定原 Attempt 的后继尝试。当前 Dispatcher 识别到该审计时，在分配执行凭据前及持有 provision 归属锁时以 `PTY_RECOVERY_EXECUTION_UNAUTHORIZED` 拒绝启动。终态保留原截止时间，等待显式处置，停止由此次拒绝引起的 Plan 或 Hub 派生执行。真实 Dispatcher 与隔离 PostgreSQL 回归覆盖仅有审计的后继。正式续做消费协议仍待交付。[验证入口](../../apps/scheduler/src/job-rerun.integration.test.ts)
+
 ## 普通文本凭据出口（#1032）
 
 DSH 的注册后 SDK 出口在认证身份核对后投影 context，再调用原 SDK，主调用和直接服务共用此入口。Claude 的 start/resume settings 注入 image-owned PostToolUse helper，沿原内容 hash 准入。成功工具的 tool_response 按原结构和类型递归精确替换 main、Control、OM 值，保留工具 ID 与认证并继续。失败工具、钩子失败和其他漏网值仍由现有本地请求准入在任何上游 I/O 前拒绝，不改已形成请求。投影不证明 telemetry 或原始本地历史已清除；成功续轮与拒绝反例须由固定 CLI 回归证明。具体源码、A1 验收映射与 Actions 接线集中在[Gateway 专题](../MODEL_GATEWAY_TRANSPARENCY.md#普通文本凭据出口1032)，最终 SHA 尚待验收。
