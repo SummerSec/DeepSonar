@@ -93,17 +93,20 @@ export function mergeRetirementRules(
   // 项目侧允许写短名（idle_days / negative_tasks / grace_days / enabled_at），这里统一映射成前缀键，
   // 否则项目覆盖会被解析器忽略（曾导致 40 天没用的条目在 30 天阈值下不下架）。
   const PREFIX = "knowledge_retirement_";
-  // 只接收真正按项目生效的键：宽限期（grace_days）目前由
-  // `readKnowledgeRetirementProtection` 与恢复路径统一按全局规则读取，
-  // 项目覆盖不会生效，因此这里不接收，避免给出「配了却不管用」的错觉（#1321 评审 r8）。
-  const SHORT_KEYS: Record<string, string> = {
+  // 只允许这些键按项目覆盖（短名与全名共用同一允许列表，#1321 评审 r9）：
+  // 宽限期始终全局，因此 grace_days 及 knowledge_retirement_grace_days 都不在列表里，
+  // 用全名也绕不过过滤。
+  const ALLOWED: Record<string, string> = {
     idle_days: `${PREFIX}idle_days`,
     negative_tasks: `${PREFIX}negative_tasks`,
     enabled_at: `${PREFIX}enabled_at`,
+    [`${PREFIX}idle_days`]: `${PREFIX}idle_days`,
+    [`${PREFIX}negative_tasks`]: `${PREFIX}negative_tasks`,
+    [`${PREFIX}enabled_at`]: `${PREFIX}enabled_at`,
   };
   const mapped: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(overrides)) {
-    const target = key.startsWith(PREFIX) ? key : SHORT_KEYS[key];
+    const target = ALLOWED[key];
     if (target) mapped[target] = value;
   }
   return { ...global, ...mapped };

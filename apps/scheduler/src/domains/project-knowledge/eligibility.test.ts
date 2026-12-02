@@ -362,5 +362,10 @@ test("#1321 项目级阈值覆盖全局默认（评审 r6 第 1 点）", () => {
     { knowledge_retirement_grace_days: 30 },
     { knowledge_retirement: { grace_days: 1 } },
   );
-  assert.equal(grace.knowledge_retirement_grace_days, 30, "宽限期不按项目覆盖");
+  assert.equal(grace.knowledge_retirement_grace_days, 30, "宽限期不按项目覆盖（短名）");
+  const gracePrefixed = mergeRetirementRules(
+    { knowledge_retirement_grace_days: 30 },
+    { knowledge_retirement: { knowledge_retirement_grace_days: 1 } },
+  );
+  assert.equal(gracePrefixed.knowledge_retirement_grace_days, 30, "宽限期不按项目覆盖（全名也不能绕过）");
 });
