@@ -197,6 +197,7 @@ async function closeOrphanJob(
   options: { deferCanvasAdvance: boolean },
 ): Promise<void> {
   const jobId = String(job.id);
+  const ptyRecoveryDenied = job.pty_recovery_denied === true;
   // #945: Report admission is SQL-only; token/resource IO remains outside this retry.
   await withOperationConflictRetry("close_orphan_job", () => sql.begin(async (txRaw) => {
     // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
@@ -209,20 +210,20 @@ async function closeOrphanJob(
     await tx`
       UPDATE canvas_nodes SET status = 'failed', updated_at = now()
       WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})`;
-    await advancePlanTaskAfterTerminalJob(tx, jobId);
+    if (!ptyRecoveryDenied) await advancePlanTaskAfterTerminalJob(tx, jobId);
     if (job.type === "report") {
       await finalizeReportJob(tx, jobId, {
         failed: true,
         error: (job.error as string) ?? "orphan_reconcile",
       });
-    } else if (job.canvas_id && job.type !== "report" && (!options.deferCanvasAdvance || Boolean((job.agent_snapshot_json as Record<string, unknown> | undefined)?.knowledge_assignment))) {
+    } else if (!ptyRecoveryDenied && job.canvas_id && job.type !== "report" && (!options.deferCanvasAdvance || Boolean((job.agent_snapshot_json as Record<string, unknown> | undefined)?.knowledge_assignment))) {
       await advanceCanvasAfterTerminalJob(tx, job, "orphan");
     }
   })).catch((error) => console.error(`[reconcile] terminal canvas advance failed:`, error));
   await revokeJobTokens(jobId, "orphan_reconcile").catch(() => {});
   await revokeJobCapabilityTokens(jobId, "orphan_reconcile").catch(() => {});
   if (job.type === "verify_finding") {
-    await recoverVerifyJobTerminal(jobId, "orphan", (job.error as string) ?? null).catch((error) =>
+    await recoverVerifyJobTerminal(jobId, "orphan", (job.error as string) ?? null, { deferHub: ptyRecoveryDenied }).catch((error) =>
       console.error(`[reconcile] verify recovery failed:`, error),
     );
   }

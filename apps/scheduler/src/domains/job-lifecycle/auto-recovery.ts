@@ -11,6 +11,7 @@ import { readPtyCheckpoint } from "./pty-checkpoint.js";
 export const RECOVERY_RESUMED_ACTION = "job.recovery_resumed";
 export const RECOVERY_CLAIMED_ACTION = "job.recovery_claimed";
 export const RECOVERY_RELEASED_ACTION = "job.recovery_claim_released";
+export const PTY_RECOVERY_EXECUTION_UNAUTHORIZED = "PTY_RECOVERY_EXECUTION_UNAUTHORIZED";
 
 export interface RecoveryFacts {
   type: string;
@@ -191,12 +192,16 @@ async function readPtyRecoveryReceipt(db: typeof sql, jobId: string, attemptId: 
 }
 
 export class UnauthorizedPtyRecoveryError extends Error {
-  constructor() { super("PTY_RECOVERY_EXECUTION_UNAUTHORIZED"); }
+  constructor() { super(PTY_RECOVERY_EXECUTION_UNAUTHORIZED); }
+}
+
+export async function hasPtyRecoveryReceipt(db: typeof sql, jobId: string, attemptId: string): Promise<boolean> {
+  return Boolean(await readPtyRecoveryReceipt(db, jobId, attemptId));
 }
 
 /** 当前调度器缺少后继授权消费协议。恢复审计只能识别续做来源。 */
 export async function assertPtyRecoveryExecutionAuthorized(db: typeof sql, jobId: string, attemptId: string): Promise<void> {
-  if (await readPtyRecoveryReceipt(db, jobId, attemptId)) throw new UnauthorizedPtyRecoveryError();
+  if (await hasPtyRecoveryReceipt(db, jobId, attemptId)) throw new UnauthorizedPtyRecoveryError();
 }
 
 /** The durable receipt applies to one successor, not a future manual rerun. */

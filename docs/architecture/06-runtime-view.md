@@ -382,7 +382,7 @@ OpenSandbox 创建熔断半开恢复独立限制为一个 claimed/provisioning �
 
 PTY 断点封存的[采集时限](../../apps/scheduler/src/domains/job-lifecycle/pty-checkpoint.ts)覆盖数据库锁等待和成功审计写入。写入前超时则拒绝封存。写入期间超时则回滚审计。隔离 PostgreSQL 回归验证超时后无成功回执，正常封存仍可通过。
 
-`job.recovery_resumed` 标识特定原 Attempt 的后继尝试。当前 Dispatcher 识别到该审计时，在分配执行凭据前及持有 provision 归属锁时以 `PTY_RECOVERY_EXECUTION_UNAUTHORIZED` 拒绝启动。终态保留原截止时间，等待显式处置，停止由此次拒绝引起的 Plan 或 Hub 派生执行。真实 Dispatcher 与隔离 PostgreSQL 回归覆盖仅有审计的后继。正式续做消费协议仍待交付。[验证入口](../../apps/scheduler/src/job-rerun.integration.test.ts)
+`job.recovery_resumed` 标识特定原 Attempt 的后继尝试。当前 Dispatcher 识别到该审计时，在分配执行凭据前及持有 provision 归属锁时以 `PTY_RECOVERY_EXECUTION_UNAUTHORIZED` 拒绝启动。启动对账将已领取但尚未产生效果的此类后继归入 `orphan`，保留审计绑定的 Attempt 编号。两条路径都保留原截止时间，并停止此次拒绝可能触发的 Plan 或 Hub 派生执行。真实 Dispatcher 与隔离 PostgreSQL 回归覆盖直接领取和调度器重启。正式续做消费协议仍待交付。[验证入口](../../apps/scheduler/src/job-rerun.integration.test.ts)
 
 ## 普通文本凭据出口（#1032）
 
