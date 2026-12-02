@@ -570,6 +570,10 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       const before=(await db`SELECT status,sandbox_id,execution_deadline_at FROM jobs WHERE id=${jobId}`)[0]!;
       const fxBefore=Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId}`)[0]!.n);
       const settledBefore=Number((await db`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${jobId} AND status='settled'`)[0]!.n);
+      // 解析当前快照读的是画布 target_json；夹具画布没有 network_policy 时会被判
+      // current_snapshot_unresolvable，续做永远到不了入队。补齐合法 allow_egress。
+      await db`UPDATE canvases SET target_json = COALESCE(target_json,'{}'::jsonb)
+        || ${db.json({network_policy:{allow_egress:false}}) as never} WHERE id=${seed.canvasId}`;
       const facts=await readRecoveryFacts(tx,jobId);
       assert.equal(facts?.oldExecutionExited,true,"旧执行必须有可信退出证据");
       assert.equal(facts?.unknownExternalEffect,false,"不得存在未知外部效果");
