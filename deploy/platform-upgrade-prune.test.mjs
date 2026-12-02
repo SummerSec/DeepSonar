@@ -75,6 +75,17 @@ test('official backup PGDATABASE protects a zero-session generation even when st
   const backup = compose.split('\n  backup:')[1].split('\n  silo:')[0];
   assert.match(backup, /PGDATABASE: \$\{DEEPSONAR_DATABASE_NAME:-deepsonar\}/);
   assert.match(backup, /pg_dump -h postgres/);
+  // #1372 评审：候选未激活时不得写正式备份、也不得清理旧备份；失败轮不得留下半截文件。
+  assert.match(backup, /platform_upgrade_state/u, '备份必须先读升级相位');
+  assert.match(backup, /\[backup\] skip phase=/u, '非激活相位必须跳过并等待');
+  const partAt = backup.indexOf('.part');
+  const verifyAt = backup.indexOf('gzip -t');
+  const renameAt = backup.indexOf('mv \"$$' + 'tmp\"');
+  const pruneAt = backup.indexOf('-mtime +7 -delete');
+  assert.ok(partAt > 0 && verifyAt > partAt, '先写临时文件再校验可解压');
+  assert.ok(renameAt > verifyAt, '校验通过才改成正式文件名');
+  assert.ok(pruneAt > renameAt, '保留清理只能发生在成功落地之后');
+  assert.match(backup, /\[backup\] failed/u, '失败必须显式记录，不能当成成功');
   const snapshot = pruneFixture();
   assert.equal(planGenerationPrune(snapshot).candidates.length, 1, 'fixture is otherwise eligible');
   const id = 'a'.repeat(64);
