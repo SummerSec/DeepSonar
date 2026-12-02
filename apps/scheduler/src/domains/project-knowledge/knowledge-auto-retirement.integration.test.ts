@@ -833,6 +833,7 @@ test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过�
           ${seed.projectId},${b.versionId},
           ${db.json({ outcome: "failure", next_action: "revise", reason: "步骤需要补充环境差异",
             adopted: true,
+            evidence_refs: [`fact:${randomUUID()}`],
             recorded_at: new Date(Date.now() - DAY_MS).toISOString() } as never)},
           now() - interval '1 day')`;
 

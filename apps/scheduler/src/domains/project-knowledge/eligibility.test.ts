@@ -50,13 +50,14 @@ test("#1321 已核实启用日下，阅读不重置 365 天时钟：364 天未�
   const d364 = knowledgeEligibility({ ...base, now: new Date(enabledAt.getTime() + 364 * day) });
   assert.equal(d364.idle_days, 364);
   assert.equal(d364.idle_basis, "confirmed");
-  assert.equal(d364.idle_status, "unproven", "只有阅读、没有确认采用时只给天数，不给满期结论");
+  assert.equal(d364.idle_status, "not_elapsed", "证据只有阅读时，364 天仍未满期");
   const d365 = knowledgeEligibility({ ...base, now: new Date(enabledAt.getTime() + 365 * day) });
   assert.equal(d365.idle_days, 365);
-  assert.equal(d365.idle_status, "unproven", "没有成功评价证据时，满 365 天也不得判为确定闲置");
-  // 反向对照：一次显式成功评价会把时钟推到评价时间，之后重新计时。
+  // #1321 原文 + 评审 r10：没有可信最后使用时间的旧条目从启用日算，不再一直停在 unproven。
+  assert.equal(d365.idle_status, "elapsed", "没有采用证据的旧条目按启用日满期");
+  // 反向对照：一次「确认采用」的反馈会把时钟推到采用时间，之后重新计时。
   const recent = knowledgeEligibility({
-    ...base, lastSuccessAt: new Date(enabledAt.getTime() + 360 * day),
+    ...base, lastUseAt: new Date(enabledAt.getTime() + 360 * day),
     now: new Date(enabledAt.getTime() + 365 * day),
   });
   assert.equal(recent.idle_days, 5, "成功评价会重置时钟（5 天），而不是继续累计 365 天");
@@ -145,10 +146,22 @@ test("#1321 有已核实的启用日与显式成功评价时才会给出 elapsed
   assert.equal(knowledgeEligibility(base).idle_status, "unproven");
 });
 
-test("#1321 昨天刚被显式成功使用的版本不能算闲置", () => {
+test("#1321 昨天刚被确认采用的版本不能算闲置；仅成功评价不算采用", () => {
   const now = new Date("2027-06-01T00:00:00.000Z");
   const effectiveAt = { at: new Date("2026-01-01T00:00:00.000Z"), provisional: false };
-  const out = knowledgeEligibility({
+  const adopted = knowledgeEligibility({
+    negativeDistinctTasks: 0,
+    versionCreatedAt: new Date("2026-01-02T00:00:00.000Z"),
+    lastSuccessAt: new Date("2027-05-31T00:00:00.000Z"),
+    lastUseAt: new Date("2027-05-31T00:00:00.000Z"),
+    hasFeedback: true,
+    effectiveAt,
+    now,
+  });
+  assert.equal(adopted.idle_status, "not_elapsed", "确认采用时间必须把起算点推后");
+  assert.equal(adopted.idle_days, 1);
+  // 评审 r10：只有一条近期「成功评价」但没有确认采用证据时，不重置闲置计时。
+  const successOnly = knowledgeEligibility({
     negativeDistinctTasks: 0,
     versionCreatedAt: new Date("2026-01-02T00:00:00.000Z"),
     lastSuccessAt: new Date("2027-05-31T00:00:00.000Z"),
@@ -156,11 +169,11 @@ test("#1321 昨天刚被显式成功使用的版本不能算闲置", () => {
     effectiveAt,
     now,
   });
-  assert.equal(out.idle_status, "not_elapsed", "成功使用时间必须把起算点推后");
-  assert.equal(out.idle_days, 1);
+  assert.equal(successOnly.idle_status, "elapsed", "孤立成功评价不得推迟闲置下架");
+  assert.equal(successOnly.last_success_feedback_at, "2027-05-31T00:00:00.000Z", "展示字段仍保留最近成功评价时间");
 });
 
-test("#1321 只有一般反馈、没有显式成功评价时保持未证实", () => {
+test("#1321 只有一般反馈、没有采用证据时按启用日计时，不借阅读时间", () => {
   const now = new Date("2027-06-01T00:00:00.000Z");
   const out = knowledgeEligibility({
     negativeDistinctTasks: 0,
@@ -170,7 +183,18 @@ test("#1321 只有一般反馈、没有显式成功评价时保持未证实", ()
     effectiveAt: { at: new Date("2026-01-01T00:00:00.000Z"), provisional: false },
     now,
   });
-  assert.equal(out.idle_status, "unproven", "任何反馈不等于采用证据");
+  assert.equal(out.idle_status, "elapsed", "任何反馈不等于采用证据，按启用日满期");
+  assert.equal(out.last_success_feedback_at, null);
+  // 启用日未核实时仍只给天数、结论为未证实（不冒充确定闲置）。
+  const provisional = knowledgeEligibility({
+    negativeDistinctTasks: 0,
+    versionCreatedAt: new Date("2026-01-02T00:00:00.000Z"),
+    lastSuccessAt: null,
+    hasFeedback: true,
+    effectiveAt: { at: new Date("2026-01-01T00:00:00.000Z"), provisional: true },
+    now,
+  });
+  assert.equal(provisional.idle_status, "unproven");
 });
 
 test("#1321 会滚到下个月的非法日期也必须回退", () => {

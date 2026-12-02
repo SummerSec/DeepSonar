@@ -301,8 +301,9 @@ export async function readVersionEligibilityMap(
     for (const memberId of cohort.versionIds) {
       for (const row of rowsByVersion.get(memberId) ?? []) {
         if (row.has_feedback) hasFeedback = true;
-        // 只用「确认采用」的反馈记录时间：纯阅读不算使用（r5），未确认采用的建议修订也不算（r9）。
-        if (row.adopted_confirmed && row.recorded_at) {
+        // 只用「确认采用且有可核验依据」的反馈记录时间：纯阅读不算（r5），
+        // 未确认采用的建议修订不算（r9），孤立 adopted=true 也不算（r10 要求可核验依据）。
+        if (row.adopted_confirmed && row.has_evidence && row.recorded_at) {
           const ts = new Date(row.recorded_at);
           if (!lastUseAt || ts.getTime() > lastUseAt.getTime()) lastUseAt = ts;
         }
