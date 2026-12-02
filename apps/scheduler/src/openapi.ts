@@ -1577,8 +1577,11 @@ const OPS: Op[] = [
           },
           completion_recovery: {
             type: "object", nullable: true, additionalProperties: false,
-            description: "完成恢复的当前只读状态（无状态为 null）。白名单投影：状态码、唤醒上限与已用次数、截止时间、未结算效果计数与（最多 8 条）效果状态；不含原文错误、环境变量或凭据。wakes_used 为 0 只表示未派发，不等于原截止时间的收口失灵。",
+            required: ["state"],
+            description: "完成恢复的只读投影，三态：recorded（有状态）/ none（确实没有）/ unknown（读取失败或无 Attempt，reason 说明原因）。recorded 只含下列白名单字段，不含 effects、回执引用、证据摘要或任何 ID；wakes_used=0 只表示未派发，不等于原截止时间的收口失灵。",
             properties: {
+              state: { type: "string", enum: ["recorded", "none", "unknown"] },
+              reason: { type: "string", enum: ["no_attempt", "read_failed"], nullable: true },
               status: { type: "string", enum: ["needed", "awaiting_completion", "completion_accepted", "stop_requested", "closed"] },
               code: { type: "string" },
               recovery_revision: { type: "integer", minimum: 1 },

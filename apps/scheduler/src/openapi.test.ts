@@ -2,6 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildOpenApiDocument } from "./openapi.js";
 
+test("#1397 完成恢复投影的字段集与 OpenAPI 声明逐一对应", async () => {
+  const { JOB_COMPLETION_RECOVERY_FIELDS, jobCompletionRecoveryView } = await import("./domains/job-control/routes.js");
+  const document = buildOpenApiDocument() as Record<string, any>;
+  const schema = document.paths["/jobs/{id}"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema;
+  const declared = schema?.properties?.completion_recovery;
+  assert.ok(declared, "completion_recovery 必须声明");
+  assert.equal(declared.additionalProperties, false, "严格客户端要求 additionalProperties:false");
+  const view = jobCompletionRecoveryView({ status: "needed", code: "c", recovery_revision: 1, wake_limit: 3,
+    wakes_used: 0, deadline: new Date(0).toISOString(), blocking: { unknown: 0, pending: 0 }, truncated: false, remaining: 0 });
+  const viewKeys = Object.keys(view).filter((key) => key !== "state").sort();
+  assert.deepEqual(viewKeys, [...JOB_COMPLETION_RECOVERY_FIELDS].sort(), "白名单字段集必须与声明一致");
+  for (const key of JOB_COMPLETION_RECOVERY_FIELDS) {
+    assert.ok(declared.properties?.[key], `OpenAPI 缺少字段 ${key}`);
+  }
+  assert.ok(declared.properties?.state, "必须声明三态 state");
+});
+
 test("Job detail documents a nullable durable human request outside event paging", () => {
   const document = buildOpenApiDocument();
   const paths = document.paths as Record<string, Record<string, any>>;

@@ -615,9 +615,18 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     // #1397：完成恢复的当前状态只读投影（严格白名单，未知/超限一律不出），
     // 让「被阻拦未派发」与「已派发未完成」能从接口区分，而不是只能由 wakes_used=0 反推。
     const latestAttemptId = typeof attempts[0]?.id === "string" ? String(attempts[0].id) : null;
-    const completionRecovery = latestAttemptId
-      ? await readCompletionRecoveryProjection(sql, String(job.id), latestAttemptId).catch(() => undefined)
-      : undefined;
+    // 三态：recorded（有恢复状态）／none（确实没有）／unknown（读取失败或无 Attempt）。
+    // 只投影白名单字段，字段集由 jobCompletionRecoveryFields 定义并与 OpenAPI 声明逐一对照。
+    const completionRecovery = await (async () => {
+      if (!latestAttemptId) return { state: "unknown" as const, reason: "no_attempt" };
+      try {
+        const projection = await readCompletionRecoveryProjection(sql, String(job.id), latestAttemptId);
+        if (!projection) return { state: "none" as const };
+        return jobCompletionRecoveryView(projection);
+      } catch {
+        return { state: "unknown" as const, reason: "read_failed" };
+      }
+    })();
     const canvas = canvases[0];
     const dispatchedPrompt = extractDispatchPrompt(
       String(job.type ?? ""),
@@ -988,4 +997,25 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       message: "已按当前配置重冻快照并重新入队；画布与历史 Attempt/effect 保持不变",
     };
   });
+}
+
+export const JOB_COMPLETION_RECOVERY_FIELDS = ["status", "code", "recovery_revision", "wake_limit", "wakes_used", "deadline", "blocking", "truncated", "remaining"] as const;
+
+/** #1397：Job 详情只暴露最小可读字段；effects/凭据/回执引用等不出详情。 */
+export function jobCompletionRecoveryView(projection: {
+  status: string; code: string; recovery_revision: number; wake_limit: number; wakes_used: number;
+  deadline: string; blocking: { unknown: number; pending: number }; truncated: boolean; remaining: number;
+}) {
+  return {
+    state: "recorded" as const,
+    status: projection.status,
+    code: projection.code,
+    recovery_revision: projection.recovery_revision,
+    wake_limit: projection.wake_limit,
+    wakes_used: projection.wakes_used,
+    deadline: projection.deadline,
+    blocking: { unknown: projection.blocking.unknown, pending: projection.blocking.pending },
+    truncated: projection.truncated,
+    remaining: projection.remaining,
+  };
 }
