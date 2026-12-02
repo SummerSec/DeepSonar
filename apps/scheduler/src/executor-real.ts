@@ -1551,6 +1551,8 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       const p = prepareCompletionPayload(event.payload, isVerify);
       const { verdict, missing_evidence: missingEvidence } = p;
       assertSemanticTerminalExclusivity(semanticState, "done");
+      // #1373：Hub 缺决策且无 Plan 时必须先拒绝，别先接纳完成再在收尾判失败。
+      if (isHub && !semanticState.hub && !semanticState.executionPlan) throw invalidToolPayload("mark_job_done","Hub 需要先通过 submit_hub_decision 提交合法决策，再提交 mark_job_done。","payload");
       if (runtimeControl.completionPhase === "prepare") { completionReservation = eventId; return; }
       recordFirstSemanticDone(semanticState, {
         eventId,
