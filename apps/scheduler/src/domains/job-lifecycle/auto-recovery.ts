@@ -173,8 +173,7 @@ export function recoveryAdmission(facts: RecoveryFacts | null, expectedAttemptId
   return denied(facts.jobReplayPolicyDenial);
 }
 
-/** The durable receipt applies to one successor, not a future manual rerun. */
-export async function ptyRecoveryDeadline(db: typeof sql, jobId: string, attemptId: string): Promise<number | null> {
+async function readPtyRecoveryReceipt(db: typeof sql, jobId: string, attemptId: string) {
   const [receipt] = await db`
     SELECT l.after_json->>'deadline' AS deadline, j.execution_deadline_at
     FROM jobs j JOIN job_attempts a ON a.job_id=j.id AND a.id=${attemptId}
@@ -188,6 +187,21 @@ export async function ptyRecoveryDeadline(db: typeof sql, jobId: string, attempt
         AND predecessor.attempt_no=a.attempt_no-1 AND predecessor.id::text=l.after_json->>'attempt_id')
     WHERE j.id=${jobId}
     ORDER BY l.id DESC LIMIT 1`;
+  return receipt;
+}
+
+export class UnauthorizedPtyRecoveryError extends Error {
+  constructor() { super("PTY_RECOVERY_EXECUTION_UNAUTHORIZED"); }
+}
+
+/** 当前调度器缺少后继授权消费协议。恢复审计只能识别续做来源。 */
+export async function assertPtyRecoveryExecutionAuthorized(db: typeof sql, jobId: string, attemptId: string): Promise<void> {
+  if (await readPtyRecoveryReceipt(db, jobId, attemptId)) throw new UnauthorizedPtyRecoveryError();
+}
+
+/** The durable receipt applies to one successor, not a future manual rerun. */
+export async function ptyRecoveryDeadline(db: typeof sql, jobId: string, attemptId: string): Promise<number | null> {
+  const receipt = await readPtyRecoveryReceipt(db, jobId, attemptId);
   if (!receipt) return null;
   const deadline = Date.parse(String(receipt.deadline));
   const stored = receipt.execution_deadline_at ? new Date(receipt.execution_deadline_at).getTime() : NaN;
