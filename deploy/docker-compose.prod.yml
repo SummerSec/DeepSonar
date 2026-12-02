@@ -45,23 +45,36 @@ services:
           # 升级 preparing 期间数据库身份已指向候选库，此时 dump 会以正式备份的名义
           # 写入候选数据，并可能清理掉健康的历史备份。相位读不到时按未知处理，
           # 宁可少一份当日备份，也不把候选数据当成品。
-          phase=$$(psql -h postgres -tAc "SELECT COALESCE(phase,'active') FROM platform_upgrade_state WHERE id='global'" 2>/dev/null || echo unknown)
+          phase=$$(psql -h postgres -tAc "SELECT COALESCE(phase,'active') \
+            FROM platform_upgrade_state WHERE id='global'" \
+            2>/dev/null || echo unknown)
           if [ "$$phase" != "active" ]; then
             echo "[backup] skip phase=$$phase $$(date)"
             sleep 300
             continue
           fi
-          tmp="/backups/.deepsonar-$$(date +%Y%m%d-%H%M%S).sql.gz.part"
-          # 先写临时文件并校验可解压，成功后才改成正式名字：失败不会留下半截备份，
-          # 也不会记录成功。
-          if pg_dump -h postgres | gzip > "$$tmp" && gzip -t "$$tmp"; then
-            mv "$$tmp" "$${tmp%.part}"
-            echo "[backup] done $$(date)"
-            find /backups -name 'deepsonar-*.sql.gz' -mtime +7 -delete
+          stamp=$$(date +%Y%m%d-%H%M%S)
+          # 临时文件用 .tmp- 前缀：不会被 -name 'deepsonar-*.sql.gz' 误匹配，也避开旧清理。
+          raw="/backups/.tmp-${stamp}.sql"
+          gz="/backups/.tmp-${stamp}.sql.gz"
+          final="/backups/deepsonar-${stamp}.sql.gz"
+          # pg_dump 用自己的退出码判定：管道会吃掉它的失败（gzip 对输入零字节
+          # 仍可能给出合法空 .gz），所以 raw 必须先落盘再压缩。
+          if pg_dump -h postgres > "$$raw"; then
+            if gzip -c "$$raw" > "$$gz" && gzip -t "$$gz"; then
+              mv "$$gz" "$$final"
+              echo "[backup] done $$stamp"
+              find /backups -maxdepth 1 -type f \
+                -name 'deepsonar-*.sql.gz' \
+                -mtime +7 -delete
+            else
+              echo "[backup] failed (compress) $$(date)"
+              rm -f "$$gz"
+            fi
           else
-            rm -f "$$tmp"
-            echo "[backup] failed $$(date)"
+            echo "[backup] failed (dump) $$(date)"
           fi
+          rm -f "$$raw"
           sleep 86400
         done
     depends_on:
