@@ -93,10 +93,12 @@ export function mergeRetirementRules(
   // 项目侧允许写短名（idle_days / negative_tasks / grace_days / enabled_at），这里统一映射成前缀键，
   // 否则项目覆盖会被解析器忽略（曾导致 40 天没用的条目在 30 天阈值下不下架）。
   const PREFIX = "knowledge_retirement_";
+  // 只接收真正按项目生效的键：宽限期（grace_days）目前由
+  // `readKnowledgeRetirementProtection` 与恢复路径统一按全局规则读取，
+  // 项目覆盖不会生效，因此这里不接收，避免给出「配了却不管用」的错觉（#1321 评审 r8）。
   const SHORT_KEYS: Record<string, string> = {
     idle_days: `${PREFIX}idle_days`,
     negative_tasks: `${PREFIX}negative_tasks`,
-    grace_days: `${PREFIX}grace_days`,
     enabled_at: `${PREFIX}enabled_at`,
   };
   const mapped: Record<string, unknown> = {};

@@ -357,4 +357,10 @@ test("#1321 项目级阈值覆盖全局默认（评审 r6 第 1 点）", () => {
   assert.equal(nonObject.knowledge_retirement_idle_days, 365, "非法项目配置不得清掉全局阈值");
   const prefixed = mergeRetirementRules({}, { knowledge_retirement: { knowledge_retirement_idle_days: 7 } });
   assert.equal(prefixed.knowledge_retirement_idle_days, 7, "已带前缀的键原样保留");
+  // 宽限期只在全局生效：保护与恢复路径都按全局规则读，项目侧写 grace_days 不应被接收。
+  const grace = mergeRetirementRules(
+    { knowledge_retirement_grace_days: 30 },
+    { knowledge_retirement: { grace_days: 1 } },
+  );
+  assert.equal(grace.knowledge_retirement_grace_days, 30, "宽限期不按项目覆盖");
 });
