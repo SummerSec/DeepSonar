@@ -88,7 +88,16 @@ test("#1181 还原结果按清单写入沙箱：建目录、上传字节、收�
   const calls: string[] = [];
   const uploads: Array<{ bytes: string; destPath: string }> = [];
   const host = {
-    run: async (command: string) => { calls.push(command); },
+    run: async (command: string) => {
+      calls.push(command);
+      // 写后回读：把已上传的字节摘要回来，模拟真实 host 的 sha256sum 输出。
+      if (command.startsWith("sha256sum")) {
+        const target = command.match(/'([^']+)'/u)?.[1] ?? "";
+        const uploaded = uploads.find(entry => entry.destPath === target);
+        return `${sha(Buffer.from(uploaded?.bytes ?? ""))}  ${target}`;
+      }
+      return "";
+    },
     uploadFile: async (bytes: Buffer, destPath: string) => { uploads.push({ bytes: bytes.toString(), destPath }); },
   };
   const session = await applyPtyRecoveryRestore(restored, host);
@@ -99,9 +108,11 @@ test("#1181 还原结果按清单写入沙箱：建目录、上传字节、收�
   assert.deepEqual(calls, [
     "mkdir -p -- '/workspace'",
     "chmod 600 -- '/workspace/notes-0.txt'",
+    "sha256sum -- '/workspace/notes-0.txt'",
     "mkdir -p -- '/workspace'",
     "chmod 600 -- '/workspace/notes-1.txt'",
-  ]);
+    "sha256sum -- '/workspace/notes-1.txt'",
+  ], "先建目录、上传、收紧权限，最后回读摘要");
 });
 
 test("#1181 还原时拒绝越权路径，不做静默跳过", async () => {
@@ -148,4 +159,20 @@ test("#1181 执行侧只认后继授权：没有授权不还原，有授权但�
     (error: unknown) => error instanceof PtyCheckpointRestoreError,
     "有授权但封存材料不可用时必须抛错，绝不能退化成从头再跑",
   );
+});
+
+test("#1181 写后回读不符、或试图覆盖执行器控制文件时必须拒绝", async () => {
+  const restored = await materializePtyCheckpoint(source());
+  assert.ok(restored);
+  const lyingHost = {
+    run: async (command: string) => (command.startsWith("sha256sum") ? `${"0".repeat(64)}  /workspace/notes-0.txt` : ""),
+    uploadFile: async () => {},
+  };
+  await assert.rejects(applyPtyRecoveryRestore(restored, lyingHost), /PTY_CHECKPOINT_WRITE_MISMATCH/u, "回读字节不一致必须失败");
+
+  const reserved = { ...restored, files: [{ path: "AGENTS.md", mode: 0o600 as const, bytes: Buffer.from("x") }] };
+  const host = { run: async () => "", uploadFile: async () => {} };
+  await assert.rejects(applyPtyRecoveryRestore(reserved, host), /PTY_CHECKPOINT_PATH_RESERVED/u, "不许覆盖 AGENTS.md");
+  const home = { ...restored, files: [{ path: ".deeponar-home/settings.json", mode: 0o600 as const, bytes: Buffer.from("x") }] };
+  await assert.rejects(applyPtyRecoveryRestore(home, host), /PTY_CHECKPOINT_PATH_RESERVED/u, "不许写执行器 home");
 });

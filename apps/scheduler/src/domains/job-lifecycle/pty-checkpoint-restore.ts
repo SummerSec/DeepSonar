@@ -162,6 +162,12 @@ function quote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+// 执行器在 provision 阶段写入的固定文件：断点不得覆盖它们。
+const RESERVED_WORKSPACE_PATHS: ReadonlySet<string> = new Set([
+  "/workspace/AGENTS.md",
+  "/workspace/.deeponar/runtime-manifest.json",
+]);
+
 function workspacePath(relativePath: string): string {
   // 封存路径必须是 /workspace 内的相对路径：绝对路径或含 .. 一律拒绝，
   // 不做「剥掉前导斜杠」的静默纠正（那会把 /etc/passwd 变成 /workspace/etc/passwd）。
@@ -184,11 +190,19 @@ export async function applyPtyRecoveryRestore(
 ): Promise<RestoredCheckpointSession> {
   for (const file of restored.files) {
     const target = workspacePath(file.path);
+    // 执行器自己的控制文件不许被断点覆盖：那是本次运行的授权与指令来源。
+    if (RESERVED_WORKSPACE_PATHS.has(target) || target.startsWith("/workspace/.deeponar/")
+      || target.startsWith("/workspace/.deeponar-home/")) {
+      throw new Error("PTY_CHECKPOINT_PATH_RESERVED");
+    }
     const parent = target.slice(0, target.lastIndexOf("/"));
     if (!parent) throw new Error("PTY_CHECKPOINT_PATH_INVALID");
     await host.run(`mkdir -p -- ${quote(parent)}`);
     await host.uploadFile(file.bytes, target);
     await host.run(`chmod ${file.mode.toString(8)} -- ${quote(target)}`);
+    // 写后回读：上传成功不等于字节正确（部分 host 会静默截断）。
+    const readBack = String(await host.run(`sha256sum -- ${quote(target)}`)).trim().split(/\s+/u)[0];
+    if (readBack !== digest(file.bytes)) throw new Error("PTY_CHECKPOINT_WRITE_MISMATCH");
   }
   return restored.session;
 }
