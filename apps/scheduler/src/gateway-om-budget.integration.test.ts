@@ -1589,6 +1589,37 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
     backgroundEntered = undefined;
     backgroundRelease = undefined;
   }
+
+  // #1260：能看见「超过 15 秒」不等于超时已修好。这条用真实 HTTP（非 app.inject）
+  // 并发压额度咨询：每个请求带客户端同款的 15s 期限，必须全部在期限内拿到额度结果。
+  await t.test("#1260 多任务并发走真实 HTTP，客户端 15s 期限前必须拿到额度结果", { timeout: 60_000 }, async () => {
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    try {
+      const address = app.server.address();
+      assert.ok(address && typeof address === "object", "必须拿到监听端口");
+      const base = `http://127.0.0.1:${address.port}`;
+      const jobs = await Promise.all(Array.from({ length: 8 }, () => createJob("running")));
+      const tokens = await Promise.all(jobs.map((job) => issue(job.jobId, "main")));
+      const startedAt = Date.now();
+      const responses = await Promise.all(tokens.map(async (issued) => {
+        const response = await fetch(`${base}/gateway/_allowance`, {
+          headers: { authorization: `Bearer ${issued.plaintext}` },
+          signal: AbortSignal.timeout(15_000),
+        });
+        const body = await response.json() as Record<string, unknown>;
+        return { status: response.status, body };
+      }));
+      const elapsed = Date.now() - startedAt;
+      for (const response of responses) {
+        assert.equal(response.status, 200, "并发额度咨询必须成功：客户端不得在拿到额度结果前超时");
+        assert.ok("remaining_tokens" in response.body, "必须真的拿到额度结果，而不是空响应");
+      }
+      assert.ok(elapsed < 15_000,
+        `并发额度咨询总耗时 ${elapsed}ms 必须小于客户端 15s 期限（本用例不代替生产 P95）`);
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 /** 固定种子的低压缩率填充：base62 随机串，用于让快照存储体积真的达到量级。 */
