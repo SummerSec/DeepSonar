@@ -151,9 +151,16 @@ async function itemDetail(db: Db, projectId: string, itemId: string, actor?: Act
     : [];
   // 详情与列表共用同一口径：活跃版本的只读资格统计（#1321）。
   const activeId = item.active_version_id ? String(item.active_version_id) : null;
-  const eligibility = activeId
-    ? (await readVersionEligibility(db, projectId, [activeId])).get(activeId) ?? EMPTY_ELIGIBILITY
-    : EMPTY_ELIGIBILITY;
+  let eligibility: KnowledgeEligibility = EMPTY_ELIGIBILITY;
+  if (activeId) {
+    try {
+      eligibility = (await readVersionEligibility(db, projectId, [activeId])).get(activeId) ?? EMPTY_ELIGIBILITY;
+    } catch (error) {
+      // 详情同样降级：统计不可得时给空统计，而不是 500。
+      console.error(`[knowledge] eligibility projection failed: ${error instanceof Error ? error.message : "unknown"}`);
+      eligibility = EMPTY_ELIGIBILITY;
+    }
+  }
   const retirement = item.status === "retired"
     ? await assessKnowledgeRetirementProtection(db, projectId, itemId)
     : null;
@@ -239,7 +246,14 @@ async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promi
   if (!visible.length) return { summaries, feedback, eligibility: new Map() };
   for (const row of visible) feedback.set(String(row.active_version_id), { ...EMPTY_FEEDBACK });
   const versionIds = visible.map((row) => String(row.active_version_id));
-  const eligibility = await readVersionEligibility(db, projectId, versionIds);
+  // 资格统计是只读投影：它失败不得让整个列表 500（#1321 列表 500 的止血修复）。
+  let eligibility: Map<string, KnowledgeEligibility>;
+  try {
+    eligibility = await readVersionEligibility(db, projectId, versionIds);
+  } catch (error) {
+    console.error(`[knowledge] eligibility projection failed: ${error instanceof Error ? error.message : "unknown"}`);
+    eligibility = new Map();
+  }
   // 一页条目一次分组查询：口径绑定 (project, version_id, owner_project_id)，同 hash 不同版本互不串票。
   const grouped = await db<Array<{ version_id: string; outcome: string | null; count: number }>>`
     SELECT u.version_id, u.feedback_json->>'outcome' AS outcome, count(*)::int AS count
