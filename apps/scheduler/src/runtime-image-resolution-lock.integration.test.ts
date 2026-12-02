@@ -9,8 +9,10 @@ import { withKnowledgeDatabase } from "./domains/project-knowledge/test-support.
 import type { sql } from "./db.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
+// withKnowledgeDatabase 不设置 AGENT_MODE，配置默认是 real；这里必须在导入前显式设 fake。
+process.env.AGENT_MODE = "fake";
 
-test("#1314 建单用的全局共享锁会阻塞另一连接的游标写入",
+test("#1314 单行共享锁与写锁互斥（只证明锁对存在，不证明真实 resolver 取锁）",
   { skip: !databaseUrl, timeout: 60_000 }, async () => {
     await withKnowledgeDatabase(async (db) => {
       // SAFETY: withKnowledgeDatabase 的句柄与 db.js 的 sql 标签接口一致，仅用于本用例的连接操作。
@@ -40,7 +42,7 @@ test("#1314 建单用的全局共享锁会阻塞另一连接的游标写入",
     });
   });
 
-test("#1314 fake 模式的镜像解析完全不触库，因此看不到该锁",
+test("#1314 fake 模式的镜像解析完全不触库（因此看不到该锁）",
   { skip: !databaseUrl, timeout: 30_000 }, async () => {
     await withKnowledgeDatabase(async () => {
       const { resolveRuntimeImageForJob, defaultRuntimeImageKey } = await import("./runtime-images.js");
