@@ -3,6 +3,8 @@
 
 #1181 的[启动前拒绝](architecture/06-runtime-view.md#pty-清理事实与精确对账1143)阻止仅有审计的后继按普通 Job 启动。
 
+#1181 的[内部摘要续做验收](architecture/06-runtime-view.md#内部平台状态摘要的断点续做1181)覆盖真实 Dispatcher、重启及 PostgreSQL 中的单次后继。
+
 #1219 第四阶段第 3 步（2026-11-27）：项目批量整理整链删除——业务 Job 终态不再登记来源，`automatic` / `collector` / `collector-sources` / `collection-policy` / `source-retry` 一并移除，活动页 `collection` 字段下线；`GET /projects/:id/knowledge/backfill` 保留为只读历史入口（不再判定资格、不触发整理），旧 `knowledge:project:` 批次不再派发新 Job（无 assignment 的按退役结束，已有 assignment 的由终态回调收尾），现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。详见 [项目知识专题](PROJECT_KNOWLEDGE.md#来源登记与项目批量整理已退役)。
 
 
