@@ -84,6 +84,10 @@ export async function issuePtySuccessorAuthorization(
   const snapshotSha = requiredSha(input.snapshot_sha256, "snapshot_sha256");
   const payloadSha = requiredSha(input.payload_sha256, "payload_sha256");
 
+  // 同一 (job, 前驱) 上的签发必须串行：否则两个并发调用会各自通过「已存在」检查，
+  // 写出两条授权（read-then-write 竞态）。用事务级咨询锁，与仓库其它一次性语义一致。
+  await tx`SELECT pg_advisory_xact_lock(hashtext(${"pty-successor:" + jobId + ":" + predecessor}))`;
+
   const predecessorRows = await tx`
     SELECT a.attempt_no, a.status, j.project_id
     FROM job_attempts a JOIN jobs j ON j.id = a.job_id

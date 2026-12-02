@@ -71,6 +71,24 @@ test("#1181 后继授权在真实 PostgreSQL 上一次性签发、可复核，�
       /PTY_SUCCESSOR_ALREADY_ISSUED/u,
     );
 
+    // 并发：同一前驱同时签发两次，只能成功一次（咨询锁串行化）。
+    const concurrentAttempt = randomUUID();
+    await db`INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, sandbox_id, session_id, state_json)
+      VALUES (${concurrentAttempt}, ${jobId}, 2, 'failed', 'terminal', 'sandbox-2', 'session-2',
+        ${db.json({ version: 1, attempt_id: concurrentAttempt, job_id: jobId } as never)})`;
+    const concurrentInput = { ...input, predecessor_attempt_id: concurrentAttempt, successor_attempt_no: 3 };
+    const results = await Promise.allSettled([
+      db.begin((tx) => issuePtySuccessorAuthorization(tx as never, concurrentInput)),
+      db.begin((tx) => issuePtySuccessorAuthorization(tx as never, concurrentInput)),
+    ]);
+    const fulfilled = results.filter((entry) => entry.status === "fulfilled");
+    assert.equal(fulfilled.length, 1, "并发签发只能成功一次");
+    const rejected = results.filter((entry) => entry.status === "rejected") as PromiseRejectedResult[];
+    assert.match(String(rejected[0]?.reason), /PTY_SUCCESSOR_ALREADY_ISSUED|PTY_SUCCESSOR_PREDECESSOR_NOT_TERMINAL/u);
+    const rows = await db`SELECT count(*)::int AS n FROM audit_logs
+      WHERE action = 'job.pty_recovery_successor' AND resource_id = ${jobId}`;
+    assert.equal(Number(rows[0].n), 2, "一条前驱一条，各一份");
+
     // 读回：字段与摘要一致。
     const read = await readPtySuccessorAuthorization(db as never, { jobId, attemptNo: 2 });
     assert.ok(read, "授权必须可读回");
