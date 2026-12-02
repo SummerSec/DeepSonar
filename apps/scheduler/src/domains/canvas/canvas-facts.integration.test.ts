@@ -614,9 +614,12 @@ if (!testDatabaseUrl) {
         { unverified: 48, verifying: 0, verified: 3, rejected: 0, needs_human: 0 },
       );
 
-      // 不存在画布返回 404；显式凭证下缺少 tasks:read、跨项目或已吊销 token 均拒绝且不泄露计数
+      // 不存在画布返回 404；显式凭证下缺少 tasks:read（鉴权开启时）、跨项目或已吊销 token 均拒绝且不泄露计数
       assert.equal((await app.inject({ method: "GET", url: `/canvases/${randomUUID()}/facts/summary` })).statusCode, 404);
-      const { generateToken } = await import("../../auth.js");
+      const [{ generateToken }, { config }] = await Promise.all([
+        import("../../auth.js"),
+        import("../../config.js"),
+      ]);
       const otherProjectId = randomUUID();
       await sql`INSERT INTO projects (id, name, config_json) VALUES (${otherProjectId}, 'Other project', ${sql.json({})})`;
       const noScope = generateToken();
@@ -629,7 +632,17 @@ if (!testDatabaseUrl) {
         INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
         VALUES ('wrong-project', ${otherProjectId}, ${wrongProject.prefix}, ${wrongProject.hash}, ${["tasks:read"]})
         RETURNING id`;
+      const authConfig = config.auth as { required: boolean };
+      const prevAuthRequired = authConfig.required;
       try {
+        authConfig.required = true;
+        const missingToken = await app.inject({
+          method: "GET",
+          url: `/canvases/${summaryCanvasId}/facts/summary`,
+        });
+        assert.equal(missingToken.statusCode, 401, missingToken.payload);
+        assert.equal("verification_status" in missingToken.json(), false);
+
         const forbiddenScope = await app.inject({
           method: "GET",
           url: `/canvases/${summaryCanvasId}/facts/summary`,
@@ -655,6 +668,7 @@ if (!testDatabaseUrl) {
         assert.equal(revoked.statusCode, 401, revoked.payload);
         assert.equal("verification_status" in revoked.json(), false);
       } finally {
+        authConfig.required = prevAuthRequired;
         await sql`DELETE FROM api_tokens WHERE id = ANY(${[noScopeRow.id, wrongProjectRow.id]}::uuid[])`;
       }
     } finally {
