@@ -1605,12 +1605,20 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
   // 都必须在客户端 15s 期限前拿到额度结果。普通 fetch 只能证明网关回得快，不覆盖客户端代码路径。
   await t.test("#1260 真实 Pi 额度代码经真实 HTTP 并发 8 路（400KB 快照）15s 内取到结果", { timeout: 120_000 }, async () => {
     const padding = incompressiblePadding(400_000, 0x9e3779b9);
-    const jobs = [];
+    const [boundCredential] = await sql`SELECT * FROM credentials WHERE id = ${credentialId}`;
+    const jobs: Array<{ jobId: string; attemptId: string }> = [];
     for (let index = 0; index < 8; index += 1) {
-      const job = await createJob("running");
+      const jobId = randomUUID();
+      const snapshot = {
+        ...makeSnapshot(credentialId, {}),
+        gateway_provider_binding: freezeGatewayProviderBinding(boundCredential as never),
+      };
+      await sql`INSERT INTO jobs(id, project_id, type, status, agent_snapshot_json, started_at, timeout_sec, lease_expires_at)
+        VALUES (${jobId}, ${projectId}, 'audit', 'running', ${sql.json(snapshot)}, now(), 3600, now() + interval '1 hour')`;
       await sql`UPDATE jobs SET agent_snapshot_json = agent_snapshot_json || ${sql.json({ synthetic_padding: padding })}
-        WHERE id = ${job.jobId}`;
-      jobs.push(job);
+        WHERE id = ${jobId}`;
+      const attempt = await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, jobId));
+      jobs.push({ jobId, attemptId: String(attempt.id) });
     }
     const issued = await Promise.all(jobs.map((job) => mintJobToken({
       jobId: job.jobId, projectId, credentialId, workload: "main", ttlSec: 3600,
