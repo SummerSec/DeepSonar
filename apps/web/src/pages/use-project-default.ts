@@ -20,9 +20,14 @@ export function useProjectDefault(projectId: string | undefined): ProjectDefault
     setLoaded({ projectId, result: { state: "loading" } });
     api.project(projectId)
       .then((project) => {
-        const value = project.target_environment ?? null;
+        const raw = project?.target_environment ?? null;
+        const software = typeof raw?.software === "string" ? raw.software.trim() : "";
+        const version = typeof raw?.version === "string" ? raw.version.trim() : "";
         if (!active) return;
-        setLoaded({ projectId, result: value && (value.software || value.version) ? { state: "default", value } : { state: "absent" } });
+        const value = software || version
+          ? { ...(software ? { software } : {}), ...(version ? { version } : {}) }
+          : null;
+        setLoaded({ projectId, result: value ? { state: "default", value } : { state: "absent" } });
       })
       .catch(() => { if (active) setLoaded({ projectId, result: { state: "unavailable" } }); });
     return () => { active = false; };

@@ -219,8 +219,10 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
           <TaskEnvironmentFields
             software={form.targetSoftware}
             version={form.targetVersion}
-            onSoftware={(value) => setForm({ ...form, targetSoftware: value })} onVersion={(value) => setForm({ ...form, targetVersion: value })}
-            projectDefault={projectDefault} />
+            onSoftware={(value) => setForm((prev) => ({ ...prev, targetSoftware: value }))}
+            onVersion={(value) => setForm((prev) => ({ ...prev, targetVersion: value }))}
+            projectDefault={projectDefault}
+            disabled={submitting || Boolean(createdCanvasId)} />
 
           <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={submitting || Boolean(createdCanvasId)} />
           <TaskContractFeedbackView feedback={contractFeedback} />
