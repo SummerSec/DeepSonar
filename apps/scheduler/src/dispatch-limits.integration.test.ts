@@ -165,11 +165,32 @@ if (!testDatabaseUrl) {
         const health = await app.inject({ method: "GET", url: "/health" });
         assert.equal(health.statusCode, 200, health.body);
         assert.deepEqual(health.json().concurrency_limits, unlimited);
-        // #1260：/health 的咨询耗时视图在没有任何样本时只能给 null / 0，不得冒充延迟数字。
+        // #1260：/health 的咨询耗时视图在没有任何样本时只能给 null / 0，不得冒充延迟数字；
+        // 有 11s / 27s 样本时在响应层给出 30s 桶近似与精确 over_15s；目标分位落入 +Inf 时显式报 overflow 且 bucket 为 null。
         assert.deepEqual(
           (health.json() as { gateway: unknown }).gateway,
           { allowance_p95_bucket_ms: null, allowance_p95_overflow: false, allowance_samples: 0, allowance_over_15s: null },
           "无样本时 /health 不得报出任何延迟数字",
+        );
+        const { observe } = await import("./metrics.js");
+        observe("deepsonar_gateway_allowance_duration_seconds", 11, { result: "ok" });
+        observe("deepsonar_gateway_allowance_duration_seconds", 27, { result: "ok" });
+        const healthWithSamples = await app.inject({ method: "GET", url: "/health" });
+        assert.equal(healthWithSamples.statusCode, 200, healthWithSamples.body);
+        assert.deepEqual(
+          (healthWithSamples.json() as { gateway: unknown }).gateway,
+          { allowance_p95_bucket_ms: 30000, allowance_p95_overflow: false, allowance_samples: 2, allowance_over_15s: 1 },
+          "11s 与 27s 样本在 /health 响应层应返回 30s 桶近似与精确的 over_15s=1",
+        );
+        for (let i = 0; i < 40; i += 1) {
+          observe("deepsonar_gateway_allowance_duration_seconds", 400, { result: "ok" });
+        }
+        const healthOverflow = await app.inject({ method: "GET", url: "/health" });
+        assert.equal(healthOverflow.statusCode, 200, healthOverflow.body);
+        assert.deepEqual(
+          (healthOverflow.json() as { gateway: unknown }).gateway,
+          { allowance_p95_bucket_ms: null, allowance_p95_overflow: true, allowance_samples: 42, allowance_over_15s: 41 },
+          "分位落入 +Inf 时 /health 响应层必须报 overflow=true 且 bucket_ms=null，不得用 300000 低报尾部",
         );
         for (const key of Object.keys(unlimited)) {
           const rejected = await app.inject({ method: "PATCH", url: "/global-settings", payload: { rules: { [key]: 0 } } });

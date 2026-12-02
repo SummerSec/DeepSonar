@@ -617,22 +617,12 @@ test("#1260 allowance 咨询记耗时分布", async (t) => {
     return line ? Number(line.slice(prefix.length)) : 0;
   };
   const f = setup(t, "main", "40P01", 0);
-  const before = await metricValue("deepsonar_gateway_allowance_duration_seconds_count", '{result="ok",attempt="first"}');
+  const before = await metricValue("deepsonar_gateway_allowance_duration_seconds_count", '{result="ok"}');
   const response = await f.inject({ method: "GET", url: "/gateway/_allowance",
     headers: { authorization: `Bearer ${token}` } });
   assert.equal(response.statusCode, 200, response.body);
-  const after = await metricValue("deepsonar_gateway_allowance_duration_seconds_count", '{result="ok",attempt="first"}');
+  const after = await metricValue("deepsonar_gateway_allowance_duration_seconds_count", '{result="ok"}');
   assert.equal(after, before + 1, "成功的 allowance 咨询必须计入耗时分布");
-  // 带 x-deepsonar-retry-of 的咨询记到 retry 维度，首次与重试的 P95 才能分开（#1260）。
-  const retryBefore = await metricValue("deepsonar_gateway_allowance_duration_seconds_count", '{result="ok",attempt="retry"}');
-  const retried = await f.inject({ method: "GET", url: "/gateway/_allowance",
-    // 网关要求：带 x-deepsonar-retry-of 时必须同时提供合法的 x-deepsonar-request-id
-    // （gateway.ts 的 invalid_gateway_request_id 分支），两者都要是 UUID。
-    headers: { authorization: `Bearer ${token}`, "x-deepsonar-request-id": randomUUID(),
-      "x-deepsonar-retry-of": randomUUID() } });
-  assert.equal(retried.statusCode, 200, retried.body);
-  const retryAfter = await metricValue("deepsonar_gateway_allowance_duration_seconds_count", '{result="ok",attempt="retry"}');
-  assert.equal(retryAfter, retryBefore + 1, "重试请求必须记入 attempt=retry 维度");
   const metrics = await renderMetrics();
   assert.match(metrics, /# HELP deepsonar_gateway_allowance_duration_seconds /u);
 });
