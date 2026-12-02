@@ -349,13 +349,13 @@ test("#1311 非法文件名只报个数，不把名字写进错误", async () =>
       && !error.message.includes("secret-name-xyz"));
 });
 
-test("#1311 宿主启动、写入与读流异常都归为协议异常，不带原始文本", async () => {
+test("#1311 宿主启动、写入与读流异常归为传输不可达，不带原始文本", async () => {
   const secret = "{{SECRET_x3j5vp7q}}";
   const protocolError = (message: string, operation: string) => ({
     message,
     check: (error: Error) => {
       assert.match(error.message,
-        new RegExp(`^PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=${operation} detail=exited=false,stderr_present=false$`, "u"));
+        new RegExp(`^PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=${operation} detail=exited=false,stderr_present=false$`, "u"));
       assert.ok(!error.message.includes(secret), "不得带出宿主原始文本");
       return true;
     },
@@ -500,10 +500,10 @@ function sequencedHost(outputs: Array<Array<Record<string, unknown>>>): { host: 
 }
 
 test("#1394 create 阶段握手超时（无 stdout）会做一次有界重试并成功", async () => {
-  // 第一次：execd 未监听，宿主直接以 exit 0 结束、没有 ok 输出 → protocol_unexpected。
+  // 第一次：execd 未监听，流在没有 exit 帧的情况下结束 → transport_unreachable（可安全重试）。
   // 第二次：协议正常。
   const { host, runs } = sequencedHost([
-    [{ type: "exit", exitCode: 0 }],
+    [{ type: "stdout", chunk: '{"partial":1}\n' }],
     [{ type: "stdout", chunk: "ok\n" }, { type: "exit", exitCode: 0 }],
   ]);
   const files = await materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" });
@@ -511,11 +511,20 @@ test("#1394 create 阶段握手超时（无 stdout）会做一次有界重试并
   assert.equal(runs(), 2, "首次可安全重试的失败必须重试一次后成功");
 });
 
-test("#1394 连续三次可重试失败仍上报原始 reason，不无限重试", async () => {
-  const { host, runs } = sequencedHost([[{ type: "exit", exitCode: 0 }]]);
+test("#1394 有 exit 帧但输出不符属真实协议不符，不重试", async () => {
+  const { host, runs } = sequencedHost([[{ type: "stdout", chunk: "not-ok\n" }, { type: "exit", exitCode: 0 }]]);
   await assert.rejects(
     materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" }),
-    /^Error: PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=create/u,
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=protocol_unexpected operation=create detail=exited=true/u,
+  );
+  assert.equal(runs(), 1, "协议不符不得被当成传输抖动重试");
+});
+
+test("#1394 连续三次可重试失败仍上报原始 reason，不无限重试", async () => {
+  const { host, runs } = sequencedHost([[{ type: "stdout", chunk: '{"partial":1}\n' }]]);
+  await assert.rejects(
+    materializePrivateJobFiles(host, { "control-token": "synthetic-create-retry" }),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create/u,
   );
   assert.equal(runs(), 3, "有界重试最多 3 次");
 });

@@ -184,7 +184,7 @@ export function privateCredentialEnvironment(
  * 按完整文件值替换挡不住片段化或结构化凭据，截断也不是脱敏。
  */
 function privateFilesRejected(
-  reason: "exit_nonzero" | "stdout_too_long" | "protocol_unexpected" | "timeout" | "invalid_names",
+  reason: "exit_nonzero" | "stdout_too_long" | "protocol_unexpected" | "transport_unreachable" | "timeout" | "invalid_names",
   operation: "create" | "check" | "cleanup" | "pi-auth",
   detail?: { exit?: number | null; length?: number; exited?: boolean; stderr_present?: boolean; timeout_ms?: number; count?: number },
 ): Error {
@@ -260,9 +260,15 @@ async function runPrivateFileProtocol(
             stderrSeen = true;
           }
         }
-        if (!exited || output !== "ok\n") {
+        // #1394：没有 exit 帧 = 宿主没跑完（冷启动握手超时/流提前结束），属传输类；
+        // 有 exit 帧但输出不符才是真正的协议不符。两者归因必须分开。
+        if (!exited) {
+          throw privateFilesRejected("transport_unreachable", operation,
+            { exited: false, stderr_present: stderrSeen });
+        }
+        if (output !== "ok\n") {
           throw privateFilesRejected("protocol_unexpected", operation,
-            { exited, stderr_present: stderrSeen });
+            { exited: true, stderr_present: stderrSeen });
         }
       })();
       await Promise.all([consume, process.write(`${JSON.stringify(files)}\n`)]);
@@ -277,7 +283,8 @@ async function runPrivateFileProtocol(
     void killOnce();
     // 已带结构化标记的直接上抛（保留分支归因），其余一律兜底为协议异常。
     if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
-    throw privateFilesRejected("protocol_unexpected", operation,
+    // 宿主启动失败、写入失败、读写流中断都在这里：同属传输类，不再冒充协议不符。
+    throw privateFilesRejected("transport_unreachable", operation,
       { exited: false, stderr_present: stderrSeen });
   } finally {
     settled = true;
@@ -297,9 +304,10 @@ const CREATE_RETRY_ATTEMPTS = 3;
 function isRetryableCreateFailure(error: unknown): boolean {
   if (!(error instanceof Error) || !rejectedByProtocol.has(error)) return false;
   // 消息由本模块构造，只含代码定义的枚举值，不含外部文本。
-  // 只重试「协议输出不符」（#1394 的握手超时在本模块看来就是这一类）；
-  // 真正的 timeout 表示沙箱在预算内不可用，重试只会延长失败并重复清理，因此不重试。
-  return / reason=protocol_unexpected operation=create(?: detail=|$)/u.test(error.message);
+  // 只重试传输类（#1394：冷启动握手超时/流提前结束/启动失败）。
+  // 真正的协议不符（有 exit 帧但内容不符）、timeout 与其它显式失败都不重试，
+  // 避免把真实的协议缺陷或预算耗尽掩盖成瞬时抖动。
+  return / reason=transport_unreachable operation=create(?: detail=|$)/u.test(error.message);
 }
 
 async function createWithBoundedRetry(
