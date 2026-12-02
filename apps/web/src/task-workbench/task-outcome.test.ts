@@ -40,6 +40,7 @@ test("outcome counts, stale report and coverage come from findings and facts", (
   assert.equal(outcome.needs_human_fact_count, 1, "卡片只链接 Facts，用独立事实计数");
   assert.equal(outcome.conflict_count, 1);
   assert.equal(outcome.current_report_version, 2);
+  assert.equal(outcome.current_report_status, "succeeded");
   assert.equal(outcome.report_stale, true);
   assert.deepEqual(outcome.covered_scope, ["领域：security", "类别：auth", "位置：login.ts"]);
   assert.ok(outcome.uncovered_scope.some((item) => item.includes("验证码可重放")));

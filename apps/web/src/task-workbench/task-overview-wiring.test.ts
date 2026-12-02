@@ -110,4 +110,18 @@ test("target_json.intent 嵌套对象在顶部范围条中可读展示，不泄�
     taskScopeEntriesFromTarget({ repo: "org/app", convergence: { hub_paused: false } }),
     [["repo", "org/app"]],
   );
+  assert.deepEqual(
+    taskScopeEntriesFromTarget({ goal: "只写了 goal" }),
+    [["内容", "只写了 goal"]],
+  );
+  assert.deepEqual(
+    taskScopeEntriesFromTarget({
+      target_environment: { software: "openharmony", version: "16.0" },
+      task_contract: { mode: "strict" },
+      network_policy: { allow_egress: false },
+      empty_meta: {},
+      repo: "org/app",
+    }),
+    [["目标环境", "openharmony 16.0"], ["repo", "org/app"]],
+  );
 });

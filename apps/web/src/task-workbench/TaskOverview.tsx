@@ -34,7 +34,7 @@ const TRACE_STATUS_LABEL: Record<string, string> = {
   draft: "草稿",
 };
 
-export type OverviewStatKind = "confirmed" | "pending" | "needs_human" | "conflict";
+export type OverviewStatKind = "confirmed" | "pending" | "needs_human";
 
 function traceStatusLabel(status: string): string {
   return TRACE_STATUS_LABEL[status.toLowerCase()] ?? status;
@@ -61,8 +61,28 @@ function reportSummaryText(outcome: TaskOutcomeSummary): { heading: string; deta
       detail: "达成验证与交付条件后生成报告，也可前往报告视图查看阻塞原因。",
     };
   }
+  const heading = `v${outcome.current_report_version}`;
+  const status = (outcome.current_report_status ?? "").toLowerCase();
+  if (status === "failed") {
+    return {
+      heading: `${heading}（生成失败）`,
+      detail: "该版本报告生成失败，请前往报告视图查看原因或重新生成。",
+    };
+  }
+  if (status === "pending" || status === "generating" || status === "running") {
+    return {
+      heading: `${heading}（生成中）`,
+      detail: "报告正在生成，完成后会同步最新汇总证据。",
+    };
+  }
+  if (status && status !== "succeeded") {
+    return {
+      heading: `${heading}（${traceStatusLabel(status)}）`,
+      detail: "当前版本尚未完成交付，请前往报告视图查看最新状态。",
+    };
+  }
   return {
-    heading: `v${outcome.current_report_version}`,
+    heading,
     detail: outcome.report_stale
       ? "已有新证据产出，当前版本已标记为过时。"
       : "当前版本已与已汇总证据同步。",
@@ -91,6 +111,10 @@ export function TaskOverview({
   const [goalExpanded, setGoalExpanded] = useState(false);
   const [goalTruncated, setGoalTruncated] = useState(false);
   const goalRef = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    setGoalExpanded(false);
+  }, [outcome.objective]);
 
   // Goal 常是整段 markdown（取证步骤 / 包名 / 渠道…），默认只留 1 行。是否被截断用实测
   // 判定（任何屏宽都准确），并随容器宽度变化复测；展开态不再复测，否则 scrollHeight 等于
@@ -351,7 +375,7 @@ function OverviewStat({
         {value}
       </div>
       <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-        <span className="truncate">{hint}</span>
+        <span className="truncate" title={hint}>{hint}</span>
         {onClick && <ArrowRight size={11} className="task-overview-stat-arrow shrink-0" />}
       </div>
     </>

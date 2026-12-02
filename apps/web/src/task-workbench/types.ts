@@ -23,6 +23,7 @@ export type TaskOutcomeSummary = {
   covered_scope: string[];
   uncovered_scope: string[];
   current_report_version: number | null;
+  current_report_status: string | null;
   report_stale: boolean;
   last_updated_at: string;
 };

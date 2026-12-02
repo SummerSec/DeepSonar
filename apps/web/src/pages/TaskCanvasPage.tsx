@@ -73,8 +73,9 @@ import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
+import { buildOverviewStatSearchParams, loadFactIndex } from "../task-workbench/overview-projection";
 import {
-  PENDING_FINDING_STATUSES,
+  REFUTED_FINDING_STATUSES,
   projectCognitionStatus,
   projectDeliveryStatus,
   projectTaskOutcomeSummary,
@@ -172,8 +173,10 @@ export function TaskCanvasPage() {
   const [nodes, setNodes] = useState<CanvasNode[]>([]);
   const [nodesCanvasId, setNodesCanvasId] = useState<string | null>(null);
   const [facts, setFacts] = useState<FactSummary[]>([]);
+  const [factIndex, setFactIndex] = useState<FactSummary[]>([]);
   const [findingIndex, setFindingIndex] = useState<FindingSummary[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
+  const [factIndexError, setFactIndexError] = useState<string | null>(null);
   const [findingIndexError, setFindingIndexError] = useState<string | null>(null);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsCursor, setJobsCursor] = useState<string | null>(null);
@@ -243,6 +246,8 @@ export function TaskCanvasPage() {
   useEffect(() => {
     if (!canvasId || !projectId) return;
     let stop = false;
+    setFactIndex([]);
+    setFactIndexError(null);
     setFindingIndex([]);
     setFindingIndexError(null);
     setJobsError(null);
@@ -268,6 +273,13 @@ export function TaskCanvasPage() {
       })
       .catch((e) => {
         if (!stop) setFindingIndexError(String(e));
+      });
+    loadFactIndex(canvasId)
+      .then((rows) => {
+        if (!stop) setFactIndex((before) => mergeRefreshedPage(before, rows));
+      })
+      .catch((e) => {
+        if (!stop) setFactIndexError(String(e));
       });
     const tick = () => {
       api.jobsPage({ canvas_id: canvasId, limit: 50 })
@@ -339,6 +351,7 @@ export function TaskCanvasPage() {
         });
         if (stop) return;
         setFacts((before) => mergeRefreshedPage(page.items, before));
+        if (page.items.length) setFactIndex((before) => mergeRefreshedPage(page.items, before));
         setFactsLoading(false);
         setFactsError(null);
         if (!paginationRef.current.facts) {
@@ -413,6 +426,7 @@ export function TaskCanvasPage() {
         limit: 50,
       });
       setFacts((before) => appendUniqueRows(before, next.items));
+      if (next.items.length) setFactIndex((before) => mergeRefreshedPage(next.items, before));
       paginationRef.current.facts = { cursor: next.next_cursor, hasMore: next.has_more };
       setFactsCursor(next.next_cursor);
       setFactsHasMore(next.has_more);
@@ -671,11 +685,12 @@ export function TaskCanvasPage() {
   const decisionLabel = useMemo(() => formatHubDecisionLabel(convergence), [convergence]);
 
   const findingsForProjection = findingIndex.length ? findingIndex : findings;
+  const factsForProjection = factIndex.length ? factIndex : (factFilterKey === "|||" ? facts : []);
   const outcome = useMemo(() => projectTaskOutcomeSummary({
     objective: taskIntentContentFromTarget(meta?.target_json) || meta?.title || "",
     lifecycle: taskLifecycle,
     findings: findingsForProjection,
-    facts,
+    facts: factsForProjection,
     report: taskReport
       ? {
         version: taskReport.version,
@@ -686,11 +701,10 @@ export function TaskCanvasPage() {
       }
       : null,
     canvasUpdatedAt: meta?.created_at ?? null,
-  }), [facts, findingsForProjection, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport]);
+  }), [factsForProjection, findingsForProjection, meta?.created_at, meta?.target_json, meta?.title, taskLifecycle, taskReport]);
   const statusLines = useMemo(() => {
-    const refutedCount = findingsForProjection.filter((finding) => (
-      finding.verify_status === "false_positive" || finding.verify_status === "rejected"
-    )).length;
+    const refutedSet = new Set<string>(REFUTED_FINDING_STATUSES);
+    const refutedCount = findingsForProjection.filter((finding) => refutedSet.has((finding.verify_status ?? "").trim().toLowerCase())).length;
     return projectTaskStatusLines(
       outcome.lifecycle,
       projectCognitionStatus({
@@ -705,7 +719,7 @@ export function TaskCanvasPage() {
   }, [findingsForProjection, outcome, taskReport]);
   const pendingActions = useMemo(() => projectTaskActions({
     findings: findingsForProjection,
-    facts,
+    facts: factsForProjection,
     jobs,
     interventions: humanInterventions.map((item) => ({
       id: item.node.id,
@@ -722,38 +736,24 @@ export function TaskCanvasPage() {
       subjectLabel: humanInterventionKindLabel(item.node),
     })),
     reportStale: outcome.report_stale,
-  }), [facts, findingsForProjection, humanInterventions, jobs, outcome.report_stale]);
+  }), [factsForProjection, findingsForProjection, humanInterventions, jobs, outcome.report_stale]);
   const trace = useMemo(() => projectTaskTrace({
     objective: outcome.objective,
     createdAt: meta?.created_at ?? outcome.last_updated_at,
     jobs,
-    facts,
+    facts: factsForProjection,
     findings: findingsForProjection,
     report: taskReport,
     lifecycleLabel: taskLifecycle.label,
     lifecycleReason: outcome.lifecycle_reason,
-  }), [facts, findingsForProjection, jobs, meta?.created_at, outcome.last_updated_at, outcome.lifecycle_reason, outcome.objective, taskLifecycle.label, taskReport]);
+  }), [factsForProjection, findingsForProjection, jobs, meta?.created_at, outcome.last_updated_at, outcome.lifecycle_reason, outcome.objective, taskLifecycle.label, taskReport]);
 
   const setTab = (next: TaskWorkbenchView) => {
     setSearchParams(writeTaskWorkbenchView(searchParams, next), { replace: true });
   };
 
   const openOverviewStat = (kind: OverviewStatKind) => {
-    if (kind === "confirmed" || kind === "pending") {
-      const next = updateFindingQuery(
-        writeTaskWorkbenchView(searchParams, "findings"),
-        "verify",
-        kind === "confirmed" ? ["confirmed"] : [...PENDING_FINDING_STATUSES],
-      );
-      setSearchParams(next, { replace: true });
-      return;
-    }
-    const next = updateFactPageQuery(
-      writeTaskWorkbenchView(searchParams, "facts"),
-      "verification_status",
-      kind === "needs_human" ? ["needs_human"] : [],
-    );
-    setSearchParams(next, { replace: true });
+    setSearchParams(buildOverviewStatSearchParams(searchParams, kind), { replace: true });
   };
 
   const setQuery = (key: "finding" | "job" | "traceFinding" | "focusNode", value: string | null) => {
@@ -859,7 +859,7 @@ export function TaskCanvasPage() {
     }
   };
   const visibleFindings = findingList.rows;
-  const pageError = [error, findingIndexError, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
+  const pageError = [error, findingIndexError, factIndexError, jobsError, tab === "findings" ? null : findingHead.error].filter(Boolean).join("\n");
   const profileOptions = Array.from(new Set([
     ...profiles,
     ...[...findingIndex, ...findings, ...visibleFindings].map(finding => finding.profile),
@@ -1073,7 +1073,7 @@ export function TaskCanvasPage() {
             {!scopeOpen && (
               <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-500">
                 {scopeEntries
-                  .map(([, v]) => (typeof v === "string" ? v : JSON.stringify(v)))
+                  .map(([, v]) => v)
                   .join(" · ")
                   .replace(/\s+/g, " ")}
               </span>
@@ -1148,9 +1148,7 @@ export function TaskCanvasPage() {
                       className="theme-chip inline-flex max-w-full items-baseline gap-1.5 rounded-full px-2.5 py-1 ring-1"
                     >
                       <span className="shrink-0 font-mono text-[9px] text-zinc-600">{k}</span>
-                      <span className="truncate text-[10px] text-zinc-300">
-                        {typeof v === "string" ? v : JSON.stringify(v)}
-                      </span>
+                      <span className="truncate text-[10px] text-zinc-300">{v}</span>
                     </span>
                   ),
                 )

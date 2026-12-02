@@ -10,7 +10,8 @@ import type {
 export const PENDING_FINDING_STATUSES = ["pending", "verifying"] as const;
 const PENDING_VERIFY = new Set<string>(PENDING_FINDING_STATUSES);
 const CONFIRMED = new Set(["confirmed"]);
-const REFUTED = new Set(["false_positive", "rejected", "refuted"]);
+export const REFUTED_FINDING_STATUSES = ["false_positive", "rejected", "refuted"] as const;
+const REFUTED = new Set<string>(REFUTED_FINDING_STATUSES);
 
 export type OutcomeFinding = {
   id: string;
@@ -247,6 +248,7 @@ export function projectTaskOutcomeSummary(input: TaskOutcomeInput): TaskOutcomeS
     covered_scope,
     uncovered_scope,
     current_report_version: input.report?.version ?? null,
+    current_report_status: input.report?.status ?? null,
     report_stale,
     last_updated_at: latestTimestamp(
       [
