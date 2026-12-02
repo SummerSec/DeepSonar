@@ -164,6 +164,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "POST /jobs": "tasks:write",
   "GET /jobs": "tasks:read",
   "GET /jobs/:id": "tasks:read",
+  "GET /jobs/:id/gateway-upstream-errors": "tasks:read",
   "GET /jobs/:id/events": "tasks:read",
   "GET /jobs/:id/evidence": "tasks:read",
   "GET /jobs/:id/evidence/runtime": "tasks:read",

@@ -11,11 +11,11 @@ export async function readSourceActivation({state, saved, scalar}) {
 }
 // The DB comment is a durable activation receipt, committed with claims and the
 // source maintenance phase. A lost response must not authorize another rollback.
-export async function resumeRollback({state, saved, scalar, rows, saveJournal, saveSecrets, configure, start, verify, inspectCandidate}) {
+export async function resumeRollback({state, saved, scalar, rows, saveJournal, saveSecrets, configure, start, verify, startBackup, inspectCandidate}) {
   const existing = await readSourceActivation({state, saved, scalar});
   if (!existing && !['rolled_back', 'rollback_resuming'].includes(state.status)) throw new Error('only a verified paused rollback may be resumed');
   if (existing) {
-    await start(); await verify();
+    await start(); await verify(); await startBackup();
     await saveJournal({...state, status: 'rollback_resumed', source_activation: existing});
     return {status: 'rollback_resumed', generation: existing.generation};
   }
@@ -42,7 +42,7 @@ ${phase}
 UPDATE global_settings SET claims_paused=false,claims_pause_reason=NULL,claims_pause_note=NULL,claims_paused_by=NULL,claims_paused_at=NULL WHERE id='global';
 COMMENT ON DATABASE ${identifier(saved.source.database)} IS ${literal(JSON.stringify(receipt))}; COMMIT;`});
   await saveJournal({...state, status: 'rollback_resuming', source_activation: receipt, intent: 'startSource'});
-  await start(); await verify();
+  await start(); await verify(); await startBackup();
   await saveJournal({...state, status: 'rollback_resumed', source_activation: receipt, intent: null});
   return {status: 'rollback_resumed', generation: receipt.generation};
 }

@@ -908,6 +908,8 @@ export interface CreateJobInput {
   runtimeProfile?: import("@deepsonar/shared-types").RuntimeProfileOverridePayload | null;
   /** Secret-free Scheduler result from the trusted target authorization authority. */
   targetAuthorization?: TargetAuthorizationSnapshot;
+  /** Trusted Management user identity; never sourced from arbitrary Job payload. */
+  ptyContinuationConsentActorId?: string;
 }
 
 export const MAX_RELATED_FINDING_IDS = 8;

@@ -4,6 +4,7 @@ import type { AgentRuntimeSnapshot } from "./domains/role-runtime-snapshot/index
 import { freezeRuntimeKnobs, mergeRoleRuntimeKnobOverrides, resolveRuntimeKnobs } from "./runtime-knobs.js";
 import { buildAgentRuntimeLaunchSpecification } from "@deepsonar/runtime-sandbox";
 import { freezeAgentRuntimeProfile } from "./agent-runtime-profile.js";
+import { freezeJobReplayPolicy, readFrozenJobReplayPolicy } from "./domains/job-lifecycle/replay-licence.js";
 import { assertObservationalMemoryQuota, freezeObservationalMemoryQuotas,
   observationalMemoryConfig, parseFrozenPiExtensions } from "./pi-extensions.js";
 
@@ -11,7 +12,7 @@ import { assertObservationalMemoryQuota, freezeObservationalMemoryQuotas,
  * admitted before this step; only platform settings supply OM quota allocations. */
 export async function freezeJobRuntimeConfiguration(tx: typeof sql,
   input: Pick<CreateJobInput, "projectId" | "type" | "timeoutSec" | "stallSec" | "maxRequests">,
-  snapshot: AgentRuntimeSnapshot) {
+  snapshot: AgentRuntimeSnapshot, existing?: { snapshot: unknown }) {
   const [projectRow, globalRow] = await Promise.all([
     tx`SELECT config_json FROM projects WHERE id = ${input.projectId}`,
     tx`SELECT rules_json FROM global_settings WHERE id = 'global'`,
@@ -48,9 +49,12 @@ export async function freezeJobRuntimeConfiguration(tx: typeof sql,
       snapshot.runtime_image?.image_key ?? snapshot.runtime_image_key ?? "",
     );
   }
-  const { role_runtime_knobs: _roleKnobs, ...base } = snapshot;
+  // Ignore caller declarations; manual rerun cannot acquire a creation-time declaration.
+  const { role_runtime_knobs: _roleKnobs, job_replay_policy: _untrustedReplayPolicy, ...base } = snapshot;
+  const replayPolicy = existing ? readFrozenJobReplayPolicy(existing.snapshot, input.type) : freezeJobReplayPolicy(input.type);
   const snapshotWithKnobs = {
     ...base,
+    ...(replayPolicy ? { job_replay_policy: replayPolicy } : {}),
     pi_extensions: quotaFrozenPiExtensions,
     runtime_profile: runtimeProfile,
     agent_runtime_launch: agentRuntimeLaunch,

@@ -19,7 +19,7 @@ const CheckpointFile = z.object({
   path:SafeFilePath,bytes:z.number().int().min(0).max(HUMAN_CHECKPOINT_FILE_BYTES),
   sha256:z.string().regex(/^[a-f0-9]{64}$/),mode:z.union([z.literal(0o600),z.literal(0o700)]),
 }).strict();
-const CheckpointFiles = z.array(CheckpointFile).max(HUMAN_CHECKPOINT_MAX_FILES)
+export const CheckpointFiles = z.array(CheckpointFile).max(HUMAN_CHECKPOINT_MAX_FILES)
   .refine(files=>new Set(files.map(file=>file.path)).size===files.length
     && files.reduce((total,file)=>total+file.bytes,0)<=HUMAN_CHECKPOINT_MAX_BYTES);
 export const HumanCheckpointManifest = z.object({
@@ -57,7 +57,8 @@ export async function readCheckpointFile(requestId:string,file:{bytes:number;sha
   if(bytes.length!==file.bytes||checkpointHash(bytes)!==file.sha256) throw new Error("HUMAN_CHECKPOINT_HASH_MISMATCH");
   return bytes;
 }
-export async function captureCheckpointFiles(host:RuntimeHost,requestId:string,excludedPaths:readonly string[],secrets:readonly string[],processBaseline?:readonly string[]) {
+export async function captureCheckpointFiles(host:RuntimeHost,requestId:string,excludedPaths:readonly string[],secrets:readonly string[],processBaseline?:readonly string[],
+  options?: { putFile?: (bytes:Buffer)=>Promise<{bytes:number;sha256:string}>; whileQuiescent?: ()=>Promise<void> }) {
   if(!processBaseline) throw new Error("HUMAN_CHECKPOINT_PROCESS_BASELINE_UNAVAILABLE");
   const guard=await guardCheckpointMutations(host);
   try {
@@ -98,8 +99,10 @@ print(json.dumps(files))`;
       throw new Error("HUMAN_CHECKPOINT_SECRET_DETECTED");
     }
     if(files.reduce((total,entry)=>total+entry.bytes,0)+bytes.length>HUMAN_CHECKPOINT_MAX_BYTES) throw new Error("HUMAN_CHECKPOINT_SIZE_LIMIT");
-    files.push({path:file.path,mode:file.mode,...await putCheckpointFile(requestId,bytes)});
+    files.push({path:file.path,mode:file.mode,...await (options?.putFile ? options.putFile(bytes) : putCheckpointFile(requestId,bytes))});
   }
+  // Host-only extension: seal the session while the same process/file boundary is held.
+  await options?.whileQuiescent?.();
   await guard.assertUnchanged();
   return files;
   } finally {await guard.close();}
@@ -107,9 +110,20 @@ print(json.dumps(files))`;
 
 /** New sandbox only, before any Agent starts. Never applies modes to managed inputs or directories. */
 export async function restoreCheckpointFiles(host:RuntimeHost,requestId:string,input:HumanCheckpointManifest['files']) {
+  return restoreVerifiedCheckpointFiles(host,input,file=>readCheckpointFile(requestId,file));
+}
+
+/** Same bounded destination verification for different private blob stores.
+ * The caller owns the continuation/Attempt authorization and new sandbox. */
+export async function restoreVerifiedCheckpointFiles(host:RuntimeHost,input:HumanCheckpointManifest['files'],
+  read:(file:HumanCheckpointManifest['files'][number])=>Promise<Buffer>) {
   const files=CheckpointFiles.parse(input);
   const restored=[];
-  for(const file of files) restored.push({file,bytes:await readCheckpointFile(requestId,file)});
+  for(const file of files) {
+    const bytes=await read(file);
+    if(bytes.length!==file.bytes||checkpointHash(bytes)!==file.sha256) throw new Error("HUMAN_CHECKPOINT_HASH_MISMATCH");
+    restored.push({file,bytes});
+  }
   if(files.length===0) return restored;
   const script=`import os,sys,json,stat,hashlib
 files=json.loads(sys.argv[1])

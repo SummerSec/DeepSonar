@@ -1,5 +1,6 @@
 import { lockContinuationBudget } from "./continuation-budget.js";
 import { readRecoveryFacts, recoveryAdmission, RECOVERY_RESUMED_ACTION } from "../job-lifecycle/auto-recovery.js";
+import { revokePtyContinuationConsent } from "../job-lifecycle/pty-continuation-consent.js";
 
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
 import { freezeSnapshotEnvironment, readFrozenEnvironment, type FrozenEnvironment } from "../../snapshot-environment.js";
@@ -282,7 +283,7 @@ export async function resolveCurrentSnapshotForExistingJob(
   );
   const { snapshotWithKnobs: current } = await freezeJobRuntimeConfiguration(tx,
     { projectId: String(job.project_id), type: String(job.type),
-      ...(typeof job.timeout_sec === "number" ? { timeoutSec: job.timeout_sec } : {}) }, resolved);
+      ...(typeof job.timeout_sec === "number" ? { timeoutSec: job.timeout_sec } : {}) }, resolved, { snapshot: job.agent_snapshot_json });
   // #1320：换模型重跑会重建快照，不能因此丢掉创建期冻结的目标环境（否则 2.0 任务会搜到 1.0 的知识）。
   // 原快照里有就沿用；没有再从 Canvas target 重新冻结一次（与创建期同一来源）。
   const snapshotBefore = objectValue(job.agent_snapshot_json);
@@ -664,7 +665,10 @@ async function requeueJobInternal(
     });
     if (!transitioned) throw new RecoveryTransitionError(jobId, status, provenance);
     // #1181: only the explicit host recovery entry retains its original hard deadline.
-    if (!recoveryAttemptId) await tx`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${jobId}`;
+    if (!recoveryAttemptId) {
+      await revokePtyContinuationConsent(tx, jobId, String(job.project_id));
+      await tx`UPDATE jobs SET execution_deadline_at=NULL WHERE id=${jobId}`;
+    }
     if(continuation?.request) {
       const [latest]=await tx`SELECT id,attempt_no FROM job_attempts WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
       const generationId=randomUUID();

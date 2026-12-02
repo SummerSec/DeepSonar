@@ -29,6 +29,8 @@ scanner 正反例和真实 HTTP/PG 用量、额度读回、Pi 式完成即关闭
 
 Scheduler 侧补 `deepsonar_gateway_settlement_total{result}`（`settled`/`not_started`/`pending`/`unknown`/`not_found`），并在 `not_found` 时记 request id、job、是否仍有活动 Attempt 与 workload（不含 token/body）。
 
+`deepsonar_gateway_allowance_refusal_total{group,result}` 只统计**预算读取阶段**的 `/gateway/_allowance` 拒绝（`#1338`）：`group` 按拒绝码前缀归成固定四类（`job`/`repair`/`gateway`/`other`），`result` 只有 `denied`/`error`；凭据失效、绑定不匹配、workload 不匹配等在预算读取之前就返回，**不计入**该指标。它只回答"预算咨询被哪一族拒绝了多少次"，不代表拒绝率或任务失败率，也不改变允许/拒绝判定。
+
 **结算 404 不再是任务终态（#1262）**：Pi 侧询价探针拿到 404 时，既无法证明「这次请求没有落地」，也无法区分是 Scheduler 的 `{"status":"not_found"}` 还是代理/路由的默认 404 页面，因此按「没有证据」处理——不据此重试（避免重复外部效果），也**不把 404 变成 Job 的终态错误**；任务仍按原 SDK 结果收敛。这样一次代理侧 404 不会再让整份沙箱直接失败。
 
 **边界**：这两层各自说明「我收到了什么、我怎么回的」，但同一条请求无法跨层关联——代理日志不含 request id，Scheduler 日志不含客户端来源，Pi 侧诊断本轮未改。因此当怀疑请求没到达时，可以用两边的计数与模板判断「代理有没有收到这类请求」「Scheduler 有没有收到此类查询」，不能据此断定某个具体 Job 停在哪一层；跨层关联需要另加一个不泄露 URL/凭据/响应体的关联标识。
@@ -136,6 +138,12 @@ usage scanner 只观察副本，压缩响应仍按原压缩字节转发；无法
 保守 B 由真实 `createRepairUsageScanner` 执行。`message_start.usage` 只建立 input/output/cache 累计基线，缺 output 可暂缓为 0，但不能凭 start 的整数或 `message_stop` 确认最终成本。任何 Provider 经 `/messages` 返回的 SSE 都必须有合法、单调的 `message_delta.usage.output_tokens` 和完整 `message_stop`。真正缺省 usage 的 delta 贡献零份新证据，可出现在有效最终 delta 前后。显式 null、错误类型、缺 output、计数回退、未知事件、event/type 不符、最终 usage 后再次生成 content、截断和超限继续拒绝确认。start-only 即使没有 content 也保留未确认。
 
 普通成功交换无可信 usage 记 `not_reported`，OM 记 `unknown`。这些行里的 0 不是已知零成本，有限余额或 OM 后续请求仍受原准入阻断。可信最终累计值只记一次，保留 input/output/cache。HTTP 状态、响应字节、分块、压缩和既有秘密回显守卫继续走原传输入口。诊断不授权重试、对账或历史回填，也不证明 #1082 现场实际收到何种帧。
+
+### 上游 4xx/5xx 的平台稳定码审计
+
+上游 4xx/5xx 另记系统审计 action=`gateway.upstream_error`：只落**平台稳定码**（4xx→`gateway_upstream_rejected`，5xx→`gateway_upstream_unavailable`）、HTTP 状态、`body_bytes` 与 `body_state`（`observed`/`not_counted`/`incomplete`），归属沿用审计行的 project/Job 与 `after.attempt_id`。`caller_request_id` 取自调用方 `x-deepsonar-request-id`，只保留合法 UUID 形状、其余为 `null`，且**不是可信归因**。上游错误正文、`type`/`code`/`param`、`message`、请求头一律不读、不落日志、不落审计——即使字段长得像标识符也可能含敏感值。写入走既有尽力而为路径，审计失败不改变上游响应。
+
+**Job 维度回读（#1346）**：`GET /jobs/{id}/gateway-upstream-errors` 的 `items` 按 `project_id + resource_id` 且 `at >= Job 的 created_at` 投影上述审计行（最多 10 条；项目不一致的审计行与 Job 创建前的记录一律排除）；这些条件可利用 project/at 索引缩小候选范围，但实际扫描成本尚未实测，因此该回读由**显式只读端点**触发，不挂在 4 秒轮询的 Job 详情上，只返回平台稳定码、HTTP 状态、`body_state`、`attempt_id`、`caller_request_id`（由调用方提供、仅用于关联，不是可信归因）与观测时间；上游正文、`type`、`code`、`param` 与他们头都不出站，未知成因保持不出现而不是猜一个值。回读不改变任何重试或分类行为。
 
 无可信用量的已完成观察调用现有系统审计，action=`gateway.usage_unconfirmed`，宿主关联 project/Job/Attempt/token/effect/request_no/workload。`after_json` 序列化上限 2048 UTF-8 字节。scan 只有固定 protocol/reason、SSE 布尔、已观察字节、已扫描帧数、固定事件分类计数、usage-less delta 计数、有效最终 usage 是否出现、固定 usage 字段类型及形态 SHA-256。未知键、type 和 event 字符串统一丢弃或归入 `other`。哈希仅输入固定分类和字段形态，不输入原始帧、键名或字段值。计数饱和，解析失败后的统计是前缀并标 `stopped_early`。不保存 prompt/completion/tool 参数、URL、header、凭据、原文摘要或原文哈希。
 

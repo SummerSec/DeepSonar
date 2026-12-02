@@ -5,6 +5,9 @@ import {
   REPLAY_RESETS_BUDGET,
   decideReplay,
   replayRuleFor,
+  freezeJobReplayPolicy,
+  readFrozenJobReplayPolicy,
+  jobReplayPolicyDenial,
 } from "./replay-licence.js";
 
 test("#1181 已声明的类型只接续一次", () => {
@@ -59,5 +62,26 @@ test("#1181 重放保留原画布且不重置预算与截止时间", () => {
 test("malformed replay type fails closed", () => {
   for (const type of [null, undefined, {}, []]) {
     assert.equal(replayRuleFor(type as unknown as string), "never");
+  }
+});
+
+
+test("#1181 creation declaration separates type ceiling from effective permission", () => {
+  for (const type of ["explore", "analyze", "review", "audit", "hub_reason", "report", "custom", "__proto__"]) {
+    const policy = freezeJobReplayPolicy(type);
+    assert.deepEqual(policy, { v: 1, job_type: type, type_ceiling: replayRuleFor(type), replay_policy: "never" });
+    assert.deepEqual(readFrozenJobReplayPolicy({ job_replay_policy: policy }, type), policy);
+    assert.ok(jobReplayPolicyDenial({ job_replay_policy: policy }, type));
+  }
+  const policy = freezeJobReplayPolicy("explore");
+  assert.match(jobReplayPolicyDenial({ job_replay_policy: policy }, "explore"), /独立的自动续做授权/u);
+  for (const snapshot of [undefined, null, {}, { replay_policy: "once" },
+    { job_replay_policy: { ...policy, replay_policy: "safe" } },
+    { job_replay_policy: { ...policy, replay_policy: "once" } },
+    { job_replay_policy: { ...policy, checkpoint: "forged" } },
+    { job_replay_policy: { ...policy, job_type: "review" } },
+    { job_replay_policy: { ...policy, v: 2 } }]) {
+    assert.equal(readFrozenJobReplayPolicy(snapshot, "explore"), undefined);
+    assert.match(jobReplayPolicyDenial(snapshot, "explore"), /创建期恢复声明/u);
   }
 });

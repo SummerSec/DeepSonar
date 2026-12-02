@@ -197,6 +197,46 @@ function fakeRuntime(options: ConstructorParameters<typeof PiProcess>[0] = {}) {
   return { runtime, processes };
 }
 
+for (const [shape, content] of [
+  ["thinking_only", [{ type: "thinking", thinking: "private fixture" }]],
+  ["empty", []],
+] as const) {
+  for (const accepted of [false, true]) {
+    test(`#1375 Pi stop with ${shape} and nonzero usage, completion accepted=${accepted}`, async () => {
+      const { runtime, processes } = fakeRuntime({ turnFrames: [[
+        { type: "message_end", message: successMessage },
+        { type: "message_end", message: { role: "assistant", stopReason: "stop", content, usage: { input: 100, output: 40 } } },
+        { type: "agent_settled", aborted: false },
+      ]] });
+      const diagnostics: Record<string, unknown>[] = [];
+      const result = await runRealAgent(runtime, { provider: "pi", env: {}, input: "initial",
+        onEvent: event => { if (event.code === "PI_MODEL_RESPONSE_WITHOUT_OUTPUT") diagnostics.push(event); },
+        completionGate: () => accepted, nudgeMessage: "unexpected nudge" });
+      assert.deepEqual(diagnostics.map(event => [event.stop_reason, event.content_shape, event.completion_nudges_used]),
+        accepted ? [] : [["stop", shape, 0]]);
+      assert.equal(result.terminalOutcome, accepted ? "success" : "failure");
+      if (accepted) assert.equal(result.error, undefined);
+      else assert.equal(result.error, `PI_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=${shape}`);
+      assert.deepEqual(processes[0]!.commands.map(command => command.type), ["get_state", "prompt"]);
+    });
+  }
+}
+
+test("#1375 Pi preserves a valid streamed tool call and an earlier unresolved upstream error", () => {
+  const decode = AGENT_CLI_RUNTIME_ADAPTERS.pi.decodeOutput;
+  const empty = { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [], usage: { output: 40 } } };
+  const settled = { type: "agent_settled" };
+  const toolState: Parameters<typeof decode>[1] = {};
+  decode({ type: "message_update", assistantMessageEvent: { type: "toolcall_end", toolCall: { id: "id", name: "fixture" } } }, toolState);
+  decode(empty, toolState);
+  assert.equal(toolState.piMessageOutput?.stopWithoutOutput, undefined);
+  assert.equal(decode(settled, toolState)[0]?.type, "agent_settled");
+  const errorState = {};
+  decode({ type: "message_end", message: failedMessage }, errorState);
+  decode(empty, errorState);
+  assert.match(String(decode(settled, errorState)[0]?.result), /terminated/u);
+});
+
 for (const empty of [false, true]) {
   test(`#1073 runRealAgent 消息级回滚保留前序输出，空 retry 不借旧消息成功 empty=${empty}`, { timeout: 5_000 }, async () => {
     const { runtime, processes } = fakeRuntime({ turnFrames: [messageRetryFrames({ empty, starts: true })] });

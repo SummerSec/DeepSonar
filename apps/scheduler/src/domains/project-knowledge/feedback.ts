@@ -71,7 +71,22 @@ export async function validateFeedbackUsage(db: KnowledgeDb, actor: KnowledgeAct
 }
 
 const feedbackValue = (input: RecordKnowledgeFeedbackPayload) => ({ outcome: input.outcome, evidence_refs: input.evidence_refs,
-  next_action: input.next_action, reason: input.reason });
+  next_action: input.next_action, reason: input.reason,
+  // #1321：记录「这条反馈是什么时候写的」。读取时间（usages.created_at）不是反馈时间，
+  // 更不是采用时间；分析侧只用这个字段，缺它就保持未证实。
+  recorded_at: new Date().toISOString() });
+
+/**
+ * #1321 r3：`recorded_at` 是服务端写入时间，不参与幂等比较。
+ *
+ * 直接比整份 JSON 会让「同一份已接受反馈稍后重试或收集」被误判成冲突，也会把没有
+ * `recorded_at` 的历史记录一律判成不同内容。比较只看业务内容（结果/建议/原因/证据）。
+ */
+const businessContent = (value: unknown): string => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return canonical(value);
+  const { recorded_at: _ignored, ...rest } = value as Record<string, unknown>;
+  return canonical(rest);
+};
 
 /** Lock the whole batch before validating any source: usages, all versions, then all items.
  * Taking an item lock before a later version would invert version revocation's lock order. */
@@ -114,9 +129,9 @@ export async function validatePreparedKnowledgeFeedback(tx: KnowledgeDb, actor: 
   const feedback = feedbackValue(input);
   const [usage] = await tx`SELECT feedback_json FROM project_knowledge_usages WHERE id=${input.usage_ref}`;
   if (!usage) return reject("KNOWLEDGE_SCOPE_DENIED", "Usage is unavailable");
-  if (requireAccepted && (!usage.feedback_json || canonical(usage.feedback_json) !== canonical(feedback)))
+  if (requireAccepted && (!usage.feedback_json || businessContent(usage.feedback_json) !== businessContent(feedback)))
     return reject("KNOWLEDGE_BASE_CONFLICT", "Accepted feedback changed before collection");
-  if (usage.feedback_json && canonical(usage.feedback_json) !== canonical(feedback))
+  if (usage.feedback_json && businessContent(usage.feedback_json) !== businessContent(feedback))
     throw new KnowledgeOperationError("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "Usage already has different feedback", "permanent_failure", "Stop this feedback submission; this usage already has accepted feedback that cannot be overwritten. Preserve the original feedback and its request; this rejected request need not have a receipt. Do not change keys to replay or replace accepted feedback.");
 }
 

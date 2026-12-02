@@ -2,6 +2,7 @@ import { after } from "node:test";
 import { privateJobFixture } from "./private-job-fixture.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { getEventListeners } from "node:events";
 import test from "node:test";
 import { PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
 import { classifyCliSessionResumeError } from "./runtime-agent.js";
@@ -30,6 +31,7 @@ async function fixture(options: {
   allowanceBody?: string;
   /** 模拟服务端不回包：客户端只能等自己的 15s 期限中止。 */
   allowanceHang?: boolean;
+  allowanceHold?: boolean;
 } = {}) {
   const boundary = `
     // Isolate mutable boundary state between generated modules: ${fixtureId++}
@@ -38,9 +40,16 @@ async function fixture(options: {
     export function setTransportFailure(error) { transportFailure = error; }
     export function setSettlementFailure(error) { settlementFailure = error; }
     export const queries = [];
+    let allowanceRelease;
+    export function releaseAllowance() { allowanceRelease?.(); }
     export async function fetch(url, options) {
       queries.push({ url, options });
       if (transportFailure) throw transportFailure;
+      if (url.endsWith('/_allowance') && ${options.allowanceHold ? "true" : "false"}) {
+        return new Promise((_, reject) => {
+          allowanceRelease = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      }
       if (url.endsWith('/_allowance') && ${options.allowanceHang ? "true" : "false"}) {
         const signal = options?.signal;
         return new Promise((_, reject) => {
@@ -54,7 +63,7 @@ async function fixture(options: {
         ? { policy_required:true, remaining_tokens:100 }
         : { status:${JSON.stringify(options.settlement ?? "unknown")}, reason:'gateway_transient' };
       const allowanceStatus = ${options.allowanceStatus ?? 200};
-      if (url.endsWith('/_allowance') && allowanceStatus !== 200) {
+      if (url.endsWith('/_allowance') && (allowanceStatus !== 200 || ${options.allowanceBody !== undefined ? "true" : "false"})) {
         return new Response(${JSON.stringify(options.allowanceBody)} ?? '', { status: allowanceStatus });
       }
       return new Response(url.endsWith('/_allowance') ? JSON.stringify(body)
@@ -104,6 +113,7 @@ async function fixture(options: {
     registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
   start({}, { model, modelRegistry: { getAll: () => [] } });
   return { calls, queries: io.queries as Array<{ url: string; options: any }>,
+    releaseAllowance: io.releaseAllowance,
     async request(signal?: AbortSignal, overrides: Record<string, unknown> = {}, selected = model) {
       const events: any[] = [];
       for await (const event of stream(selected, { messages: [] }, { signal, ...overrides })) events.push(event);
@@ -111,11 +121,12 @@ async function fixture(options: {
     } };
 }
 
-function diagnostic(events: any[]) {
+function diagnostic(events: any[], prefix = /^PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=\{/u) {
   const errors = events.filter(event => event.type === "error");
   assert.equal(errors.length, 1, "publish one terminal diagnostic after internal recovery stops");
   const message = errors[0].error.errorMessage as string;
-  assert.match(message, /^PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=\{/u);
+  // 结算 200 不可解析有自己的稳定码；其余场景仍必须是请求级失败码。
+  assert.match(message, prefix);
   const detail = JSON.parse(message.slice(message.indexOf("; diagnostic=") + "; diagnostic=".length));
   assert.equal(detail.version, 1);
   assert.equal(classifyCliSessionResumeError(message), undefined,
@@ -291,11 +302,13 @@ test("#1083 settlement transport, HTTP and parsing failures retain their own saf
     }), category: "transient_retryable", name: "TypeError", status: undefined },
     { settlementStatus: 503, category: "transient_retryable", name: undefined, status: 503 },
     { settlementStatus: 403, category: "permanent_failure", name: undefined, status: 403 },
-    { settlementBody: "private malformed body synthetic-control-token", category: "permanent_failure", name: "SyntaxError", status: undefined },
+    { settlementBody: "private malformed body synthetic-control-token", category: "permanent_failure", name: "Error", status: 200 },
   ]) {
     const f = await fixture(scenario);
     const events = await f.request();
-    const detail = diagnostic(events);
+    const detail = scenario.settlementBody
+      ? diagnostic(events, /^PI_MAIN_BUDGET_SETTLEMENT_INVALID; diagnostic=\{/u)
+      : diagnostic(events);
     assert.equal(detail.stage, "settlement");
     assert.equal(detail.category, scenario.category);
     assert.equal(detail.name, scenario.name);
@@ -373,6 +386,8 @@ test("#1338 allowance 拒绝按状态分级，声明拒绝不被 429/502 拉成�
     assert.equal(payload.status, scenario.status, "空体/HTML 响应也必须保留 HTTP 状态");
     assert.equal(payload.category, scenario.category, `类别必须与拒绝语义一致：${scenario.expect}`);
     assert.doesNotMatch(message, /bad gateway/iu, "拒绝正文原文不得外泄（枚举 type 允许保留）");
+    // #1260：非 200 也是一次真实响应，计数按收到响应计。
+    assert.equal((payload as any).responses, 1, "一次真实响应即计一次，不因拒绝而丢失");
     assert.equal(f.calls.length, 0, "allowance 失败时不得进入 SDK 生成");
   }
 });
@@ -392,6 +407,10 @@ test("#1260 allowance 客户端 15s 期限到点即中止，诊断停在 allowan
     assert.ok(elapsed < 20_000, `期限不得被改大（实测 ${elapsed.toFixed(0)}ms，上界 20s）`);
     assert.equal(detail.stage, "allowance");
     assert.equal("status" in detail, false, "本机期限中止不带 HTTP 状态，不能读成服务端拒绝");
+    // #1262：只有「本地期限真的触发」这一条证据才给 local_deadline。
+    assert.equal((detail as any).source, "local_deadline", "本地期限到期必须归类为 local_deadline");
+    // #1260：一次响应都没收到时字段必须缺席，而不是 0。
+    assert.equal("responses" in (detail as any), false, "未收到响应时不得写入 responses");
     assert.equal(events.some((e: any) => e.type === "done"), false, "不得把中止当成功");
     // 「没有 done」只能说明没成功；必须同时证明中止发生在调用模型之前。
     assert.equal(f.calls.length, 0, "客户端期限中止必须发生在调用模型之前");
@@ -399,4 +418,108 @@ test("#1260 allowance 客户端 15s 期限到点即中止，诊断停在 allowan
     const modelQueries = f.queries.filter(q => !String(q.url).endsWith("/_allowance"));
     assert.equal(allowanceQueries.length, 1, "只允许一次 allowance 查询，不得重试");
     assert.equal(modelQueries.length, 0, "不得发出任何模型请求");
+  });
+
+test("#1262 传输层失败不猜来源，保留未知", async () => {
+  const f = await fixture({ allowanceFailure: new TypeError("fetch failed") });
+  const events = await f.request();
+  const detail = diagnostic(events);
+  assert.equal(detail.stage, "allowance");
+  assert.equal("source" in (detail as any), false, "没有期限或取消证据时不得给出确定归因");
+});
+
+test("#1262 200 但正文不可解析时保留 HTTP 状态", async () => {
+  const f = await fixture({ allowanceStatus: 200, allowanceBody: "not-json{" } as any);
+  const events = await f.request();
+  const message = String((events[0] as any)?.error?.errorMessage ?? "");
+  assert.match(message, /PI_MAIN_BUDGET_ALLOWANCE_INVALID/u, "解析失败必须有自己的稳定码");
+  assert.match(message, /"status":200/u, "200 但不可解析也必须保留 HTTP 状态");
+  assert.equal(/"source"/u.test(message), false, "解析失败不等于期限或取消，不得写来源");
+});
+
+test("#1260 409 等待期间本地期限到期：多次响应如实计数", { timeout: 45_000 }, async () => {
+  const f = await fixture({
+    allowanceStatus: 409,
+    allowanceBody: '{"error":{"type":"JOB_TOKEN_USAGE_PENDING"}}',
+  });
+  const events = await f.request();
+  const detail = diagnostic(events) as any;
+  assert.equal(detail.stage, "allowance");
+  assert.equal(detail.source, "local_deadline", "等待期间到期同样归因为本地期限");
+  // 409 会被重查到整轮期限：多次响应必须如实计数，且不能被截断成缺席。
+  assert.ok(Number.isSafeInteger(detail.responses) && detail.responses >= 2, "多次响应必须如实计数");
+  assert.equal("deadline_hits" in detail, false, "期限命中由 source 表达，不再重复计数");
+  assert.equal("status" in detail, false, "本地期限中止不带 HTTP 状态");
+});
+
+test("#1262 预先取消的信号一个请求都不发，也归因为 caller_abort", { timeout: 20_000 }, async () => {
+  const f = await fixture({ allowanceHang: true });
+  const controller = new AbortController();
+  controller.abort();
+  const events = await f.request(controller.signal);
+  const detail = diagnostic(events) as any;
+  assert.equal(detail.stage, "allowance");
+  assert.equal(detail.source, "caller_abort", "已取消的调用方必须归因为 caller_abort");
+  assert.equal("status" in detail, false, "没有发出请求时不得带 HTTP 状态");
+  // 预取消短路：模板不该尝试任何 fetch，否则「没发出」会被写成一次尝试。
+  assert.equal(f.queries.filter((q: any) => String(q.url).endsWith("/_allowance")).length, 0,
+    "预取消必须短路，不得发出 /_allowance 请求");
+});
+
+test("#1262 调用方中途取消归因为 caller_abort，且不必等满本地期限", { timeout: 20_000 }, async () => {
+  const f = await fixture({ allowanceHang: true });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 200);
+  try {
+    const startedAt = performance.now();
+    const events = await f.request(controller.signal);
+    const elapsed = performance.now() - startedAt;
+    const detail = diagnostic(events);
+    assert.equal(detail.stage, "allowance");
+    assert.equal((detail as any).source, "caller_abort", "调用方取消必须归因为 caller_abort");
+    assert.equal("status" in detail, false, "调用方取消不带 HTTP 状态");
+    assert.ok(elapsed < 5_000, `调用方取消应立即返回（实测 ${elapsed.toFixed(0)}ms），不得等满 15s 期限`);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+test("#1262 结算 200 但正文不可解析时保留 HTTP 状态", async () => {
+  const f = await fixture({ settlementStatus: 200, settlementBody: "not-json{" } as any);
+  const events = await f.request();
+  const message = String((events[0] as any)?.error?.errorMessage ?? "");
+  assert.match(message, /PI_MAIN_BUDGET_SETTLEMENT_INVALID/u, "解析失败必须有自己的稳定码");
+  assert.match(message, /"status":200/u, "200 但不可解析也必须保留 HTTP 状态");
+  assert.equal(/"source"/u.test(message), false, "没有先触发的信号证据时不得写来源");
+});
+
+test("#1262 同一信号连续请求后不残留中止监听", async () => {
+  const f = await fixture({ allowanceStatus: 500, allowanceBody: "" });
+  const controller = new AbortController();
+  for (let round = 1; round <= 3; round += 1) {
+    await f.request(controller.signal);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0,
+      `第 ${round} 次请求结束后不得残留 abort 监听`);
+  }
+});
+
+test("#1262 本地期限先到、调用方随后才取消、最后才放行：两者都发生且仍归因本地期限",
+  { timeout: 60_000 }, async () => {
+    // 夹具忽略 abort，只有显式 releaseAllowance 才让 fetch 失败——这样「本地期限」
+    // 与「调用方取消」都能真实发生，最后才返回异常，先后顺序才被真正验证。
+    const f = await fixture({ allowanceHold: true });
+    const controller = new AbortController();
+    const started = performance.now();
+    const pending = f.request(controller.signal);
+    await new Promise(resolve => setTimeout(resolve, 15_600));
+    assert.ok(performance.now() - started >= 15_000, "本地期限必须已经到期");
+    assert.equal(controller.signal.aborted, false, "此刻调用方尚未取消");
+    controller.abort();
+    assert.equal(controller.signal.aborted, true, "调用方取消必须真的发生");
+    f.releaseAllowance();
+    const events = await pending;
+    const detail = diagnostic(events) as any;
+    assert.equal(detail.stage, "allowance");
+    assert.equal(detail.source, "local_deadline", "两者都发生过，结论必须仍是本地期限");
+    assert.equal("status" in detail, false, "本地期限中止不带 HTTP 状态");
   });
