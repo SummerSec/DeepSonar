@@ -780,7 +780,6 @@ test("#1321 项目可覆盖默认阈值；「需要修订」也算近期用过�
     await withKnowledgeDatabase(async (raw) => {
       const db = raw as unknown as KnowledgeDb;
       const seed = await seedKnowledgeJob(db);
-      const author = { projectId: seed.projectId, id: "op-3", name: "operator" };
       const knowledgeApp = createProjectKnowledgeApplication({ db, governanceHash: "d".repeat(64) });
       const hash = "d".repeat(64);
       await db`INSERT INTO shared_asset_blobs(content_sha256,bytes,content_type,blob_uri)
