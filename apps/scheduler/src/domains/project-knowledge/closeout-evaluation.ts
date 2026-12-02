@@ -42,7 +42,9 @@ export async function requestCloseoutEvaluation(db: KnowledgeDb, req: FastifyReq
     const tx = raw as unknown as KnowledgeDb;
     await tx`SELECT id FROM canvases WHERE id=${owner.canvasId} AND project_id=${projectId} FOR UPDATE`;
     await tx`SELECT id FROM jobs WHERE id=${owner.jobId} AND project_id=${projectId} FOR UPDATE`;
-    const [project] = await tx`SELECT id FROM projects WHERE id=${projectId} AND status='active' FOR UPDATE`;
+    // #1314: closeout evaluation never updates projects.id; FOR NO KEY UPDATE
+    // preserves serialization with project updates without blocking FK FOR KEY SHARE.
+    const [project] = await tx`SELECT id FROM projects WHERE id=${projectId} AND status='active' FOR NO KEY UPDATE`;
     if (!project) return reject("KNOWLEDGE_CLOSEOUT_UNAVAILABLE", "Project is inactive");
     const current = await findTaskKnowledgeCandidate(tx, projectId, rootId, fingerprint);
     if (canonical(current) !== canonical(selected))

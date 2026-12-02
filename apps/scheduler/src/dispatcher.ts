@@ -759,9 +759,9 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
     const lockedCanvases = await tx<{ id: string }[]>`
       SELECT id FROM canvases WHERE id = ANY(${canvasIds}::text[])
       ORDER BY id FOR SHARE SKIP LOCKED`;
-    // Project settings also linearize before the authoritative Job re-read.
+    // #1314: FOR NO KEY UPDATE 仅更新非键列 dispatch_*，保持项目设置互斥且与外键 FOR KEY SHARE 兼容。
     const lockedProjects = await tx`SELECT id FROM projects WHERE id = ${project.id}::uuid AND status = 'active'
-      FOR UPDATE SKIP LOCKED`;
+      FOR NO KEY UPDATE SKIP LOCKED`;
     if (lockedProjects.length === 0) {
       skippedProjects.push(project.id);
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
