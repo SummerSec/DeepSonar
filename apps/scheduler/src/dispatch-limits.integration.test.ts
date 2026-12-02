@@ -165,6 +165,12 @@ if (!testDatabaseUrl) {
         const health = await app.inject({ method: "GET", url: "/health" });
         assert.equal(health.statusCode, 200, health.body);
         assert.deepEqual(health.json().concurrency_limits, unlimited);
+        // #1260：/health 的咨询耗时视图在没有任何样本时只能给 null / 0，不得冒充延迟数字。
+        assert.deepEqual(
+          (health.json() as { gateway: unknown }).gateway,
+          { allowance_p95_bucket_ms: null, allowance_p95_overflow: false, allowance_samples: 0, allowance_over_15s: null },
+          "无样本时 /health 不得报出任何延迟数字",
+        );
         for (const key of Object.keys(unlimited)) {
           const rejected = await app.inject({ method: "PATCH", url: "/global-settings", payload: { rules: { [key]: 0 } } });
           assert.equal(rejected.statusCode, 400, rejected.body);
