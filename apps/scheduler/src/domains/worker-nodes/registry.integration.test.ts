@@ -114,7 +114,9 @@ if (!testDatabaseUrl) {
       assert.deepEqual(remaining.map((row) => row.sandbox_id), [`${prefix}-live`]);
 
       // #1339：单 worker PTY 熔断只跳过该 worker，健康对照 worker 继续接单。
+      // 先清掉上面 seed 出的 `${prefix}-local` 节点，确保本对照只含 worker-b（熔断）与 worker-a（健康）。
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
+      await sql`DELETE FROM worker_nodes WHERE id = ${seed.id}`;
       const ptyFail = {
         diagnostic: {
           source: "opensandbox_pty" as const,
