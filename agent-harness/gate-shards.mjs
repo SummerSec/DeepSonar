@@ -28,6 +28,7 @@ export const GATE_SUITE_INVENTORY = Object.freeze([
   Object.freeze({ suite: "pnpm ci:unit:runtime-registry", shard: "gate-runtime" }),
   Object.freeze({ suite: "pnpm ci:integration:runtime-image-promotions", shard: "gate-db-core" }),
   Object.freeze({ suite: "pnpm ci:integration:request-budget-sdk", shard: "gate-runtime" }),
+  Object.freeze({ suite: "pnpm ci:integration:pty-native-checkpoint", shard: "gate-runtime" }),
   Object.freeze({ suite: "pnpm ci:integration:provider-headers-sdk", shard: "gate-runtime" }),
   Object.freeze({ suite: "pnpm ci:unit:platform-upgrade-preflight", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:unit:platform-upgrade-maintenance", shard: "gate-contract" }),

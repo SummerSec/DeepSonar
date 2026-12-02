@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+## [0.6.30] - 2026-12-02
+
+### 修复
+
+- 沙箱冷启动不再被当成传输失败：私有文件协议在 write 凭据之前先做只读探活（`true`，不写文件），在同一个 15s 预算内退避重试，预算耗尽才按 `transport_unreachable` 失败；create 之后的未知写入结果仍不自动重试（#1394）。
+- DSH 精确完成拒绝只在结构化终态来源下识别：`DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED` 按已接受完成结算一次，经 process 路径或非完成码时仍判失败，不会把其它失败掩盖成接受（#1393）。
+- 任务总览与发现列表：任务总览布局、主题对比度与下钻口径对齐，卡片计数与点击后列表使用同一判定集合（#1359）。
+- 恢复链收紧：拒绝超时的 PTY 断点封存、拒绝仅有审计的 PTY 后继启动（#1181）。
+
+### 新增
+
+- 创建任务时可声明目标软件与版本，未声明时沿用项目默认环境并冻结进 Job 快照（#1320）。
+- PTY 进程诊断补充连接存活时长：从建立连接到首次终止，未连接时记 `null`，不把观察/清理等待算进去（#1339）。
+
+### 测试与 CI
+
+- 新增真实 HTTP 并发查额度的回归：跑真实 Pi allowance 客户端，8 个并发任务各带 400KB 快照，断言 15s 客户端期限内拿到额度结果（#1260）。
+- 内部只读摘要断点续做一次、Pi 与 Claude 只读 PTY 断点续接的回归（#1181）。
+- 固定 APT 快照的元数据超时改为有界重试，镜像抖动不再让整轮 CI 变红（#1181）。
+
+### 文档与治理
+
+- `AGENTS.md` 规定 Issue 与 PR 的 `needs-human` 标签写法、撤回条件，并明确该标签不构成授权、评审通过或发布许可（#1388）。
+- 记录 v0.6.29 发布结果与真实取证（#1402）。
+
+### 升级与验收范围
+
+- `SCHEMA_VERSION` 保持 81，`database/schema.sql` 未改动；本版为同 schema 升级，非空数据库不需要受控重建。
+- 发布前按仓库口径在最终 SHA 上跑核心与专项门禁；本机无 PostgreSQL / 真实沙箱环境，相关行为以 GitHub Actions 结果为准。
+
 ## [0.6.29] - 2026-12-02
 
 ### 新增
@@ -1948,3 +1978,4 @@
 [0.6.27]: https://github.com/SummerSec/DeepSonar/compare/v0.6.26...v0.6.27
 [0.6.28]: https://github.com/SummerSec/DeepSonar/compare/v0.6.27...v0.6.28
 [0.6.29]: https://github.com/SummerSec/DeepSonar/compare/v0.6.28...v0.6.29
+[0.6.30]: https://github.com/SummerSec/DeepSonar/compare/v0.6.29...v0.6.30

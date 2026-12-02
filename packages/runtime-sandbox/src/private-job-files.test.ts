@@ -518,3 +518,50 @@ test("#1394 有 exit 帧但输出不符属真实协议不符，不重试", async
   );
   assert.equal(runs(), 1, "协议不符不得被当成传输抖动重试");
 });
+
+test("#1394 冷启动探活在预算内重试，宿主可用后照常写凭据", async () => {
+  let probes = 0;
+  let writes = 0;
+  const host = {
+    // 前两次探活失败（execd 还没监听），第三次起可用。
+    run: async () => { probes += 1; if (probes <= 2) throw new Error("connection refused"); return { stdout: "" }; },
+    runAsync: async () => {
+      writes += 1;
+      // 完整 RuntimeProcess 形状：协议要写 stdin 才能走完 create。
+      return {
+        stdinClosed: false,
+        write: async () => {},
+        closeStdin: async () => {},
+        kill: async () => {},
+        async *[Symbol.asyncIterator]() {
+          yield { type: "stdout", chunk: "ok\n" };
+          yield { type: "exit", exitCode: 0 };
+        },
+      };
+    },
+  };
+  const files = await materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" });
+  assert.equal(probes, 3, "探活必须重试到可用为止");
+  assert.equal(writes, 1, "可用后只发起一次 create");
+  assert.equal(files.paths["control-token"], `${files.directory}/control-token`);
+});
+
+test("#1394 探活持续失败按传输不可用失败，且一次 create 都不发起", async () => {
+  const previous = process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+  process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = "1000";
+  let writes = 0;
+  try {
+    const host = {
+      run: async () => { throw new Error("connection refused"); },
+      runAsync: async () => { writes += 1; return (async function* () { yield { type: "exit", exitCode: 0 }; })(); },
+    };
+    await assert.rejects(
+      materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" }),
+      /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create/u,
+    );
+    assert.equal(writes, 0, "宿主一直不可用时不得尝试写凭据");
+  } finally {
+    if (previous === undefined) delete process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS;
+    else process.env.DEEPSONAR_PRIVATE_FILES_TIMEOUT_MS = previous;
+  }
+});
