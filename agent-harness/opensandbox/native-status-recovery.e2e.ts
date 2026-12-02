@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { RuntimeHost, RuntimeProcess, RuntimeProcessDiagnostic } from "../../packages/runtime-sandbox/src/index.js";
+import type { AgentRuntimeSnapshot } from "../../apps/scheduler/src/domains/role-runtime-snapshot/index.js";
 import { RuntimeProcessFailure } from "../../packages/runtime-sandbox/dist/runtime-process-diagnostic.js";
 
 const requireScheduler = createRequire(new URL("../../apps/scheduler/package.json", import.meta.url));
@@ -178,7 +179,7 @@ try {
     VALUES(${actorId},'native-recovery-fixture','fixture','fixture','admin','active')`;
 
   async function enqueue(cli: "pi" | "claude-code") {
-    const id = randomUUID(), projectId = randomUUID(), canvasId = randomUUID(), credentialId = randomUUID();
+    const projectId = randomUUID(), canvasId = randomUUID(), credentialId = randomUUID();
     const encrypted = credentials.encryptSecret(modelSecret);
     await sql`INSERT INTO projects(id,name,config_json) VALUES(${projectId},'PTY 只读验收',${sql.json({ rules: { hubEnabled: false } })})`;
     await sql`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'内部状态',${sql.json({
@@ -206,12 +207,8 @@ try {
         tools_manifest_sha256: createHash("sha256").update(toolManifestBytes).digest("hex"),
         contract_version: "deepsonar.runtime.contract/v1" },
     };
-    await sql.begin(async raw => {
-      const tx = raw as unknown as typeof sql;
-      const [job] = await tx`INSERT INTO jobs(id,project_id,canvas_id,type,timeout_sec,agent_snapshot_json,payload_json)
-        VALUES(${id},${projectId},${canvasId},${type},240,${tx.json(snapshot)},${tx.json({ network_policy: { allow_egress: false } })}) RETURNING *`;
-      await consent.recordPtyContinuationConsent(tx, job!, actorId);
-      await recovery.registerNativeStatusSummary(tx, job!);
+    const id = await recovery.enqueueNativeStatusSummary(sql, {
+      projectId, canvasId, actorId, snapshot: snapshot as unknown as AgentRuntimeSnapshot, timeoutSec: 240,
     });
     return { id, projectId, canvasId };
   }

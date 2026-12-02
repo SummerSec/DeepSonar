@@ -1,5 +1,6 @@
 import { recordDurableSystemAudit } from "../../audit.js";
 import type { sql } from "../../db.js";
+import { persistPreparedJob } from "../../job-creation.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { createSqlJobLifecycleApplication } from "./application.js";
@@ -7,6 +8,7 @@ import { RECOVERY_RESUMED_ACTION, readRecoveryFacts } from "./auto-recovery.js";
 import { readPtyCheckpointMaterial } from "./pty-checkpoint.js";
 import { ptyCheckpointAdapter, readPtyContinuationConsent } from "./pty-continuation-consent.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./replay-licence.js";
+import type { AgentRuntimeSnapshot } from "../role-runtime-snapshot/index.js";
 import type { NativeHumanSession } from "@deepsonar/runtime-sandbox";
 
 const REGISTERED = "job.native_status_summary_registered";
@@ -47,7 +49,7 @@ function enrollment(job: Record<string, unknown>) {
 }
 
 /** 调度器的私有创建事务记录范围。角色同名无法生成这条记录。 */
-export async function registerNativeStatusSummary(tx: typeof sql, job: Record<string, unknown>) {
+async function registerNativeStatusSummary(tx: typeof sql, job: Record<string, unknown>) {
   if (job.status !== "pending" || !hasReadOnlyProfile(job) || !await readPtyContinuationConsent(tx, String(job.id))) {
     throw new Error("NATIVE_STATUS_SUMMARY_SCOPE_DENIED");
   }
@@ -55,6 +57,21 @@ export async function registerNativeStatusSummary(tx: typeof sql, job: Record<st
     action: REGISTERED, projectId: String(job.project_id), resourceType: "job", resourceId: String(job.id), after: enrollment(job),
   }, tx);
   await tx`INSERT INTO job_execution_clocks(job_id,budget_ms) VALUES (${String(job.id)}, ${Number(job.timeout_sec) * 1000})`;
+}
+
+/** 由内核使用已授权的管理员主体和冻结的内部摘要运行配置创建。 */
+export async function enqueueNativeStatusSummary(db: typeof sql, input: {
+  projectId: string; canvasId: string; actorId: string; snapshot: AgentRuntimeSnapshot; timeoutSec: number;
+}) {
+  return db.begin(async raw => {
+    const tx = raw as unknown as typeof sql;
+    const { created } = await persistPreparedJob(tx, {
+      projectId: input.projectId, canvasId: input.canvasId, type: NATIVE_PLATFORM_STATUS_SUMMARY,
+      timeoutSec: input.timeoutSec, ptyContinuationConsentActorId: input.actorId,
+    }, { snapshot: input.snapshot, payload: { network_policy: { allow_egress: false } }, priority: 0 });
+    await registerNativeStatusSummary(tx, created);
+    return String(created.id);
+  });
 }
 
 async function hasEnrollment(tx: typeof sql, job: Record<string, unknown>) {

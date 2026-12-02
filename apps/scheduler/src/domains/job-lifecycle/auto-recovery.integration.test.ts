@@ -638,32 +638,25 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
 
       await t.test("内部只读后继只消费一次，并重验清理、授权、预算和取消", async () => {
         const { NATIVE_PLATFORM_STATUS_SUMMARY: type } = await import("./replay-licence.js");
-        const { registerNativeStatusSummary, prepareNativeStatusSummaryRecovery, consumeNativeStatusSummaryRecovery, canStartNativeStatusSummary } =
+        const { enqueueNativeStatusSummary, prepareNativeStatusSummaryRecovery, consumeNativeStatusSummaryRecovery, canStartNativeStatusSummary } =
           await import("./native-status-recovery.js");
         const { revokePtyContinuationConsent } = await import("./pty-continuation-consent.js");
         const { ensureGatewayRequestBudget } = await import("../../gateway-request-policy.js");
         const lifecycle = createSqlJobLifecycleApplication(tx);
         async function firstAttempt() {
-          const { created } = await db.begin(async raw => {
-            const write = raw as unknown as typeof tx;
-            const persisted = await persistPreparedJob(write, {
-              projectId: seed.projectId, canvasId: seed.canvasId, type, ptyContinuationConsentActorId: actorId,
-            }, {
-              snapshot: { ...snapshot, name: type, role_kind: "system", platform_tools: [], skills: [], commands: [],
-                mcps: [], subagents: [], pi_extensions: [], env_keys: [], env_vars: {}, config_files: [] },
-              payload: { network_policy: { allow_egress: false } }, priority: 0,
-            });
-            await registerNativeStatusSummary(write, persisted.created);
-            return persisted;
+          const jobId = await enqueueNativeStatusSummary(tx, {
+            projectId: seed.projectId, canvasId: seed.canvasId, actorId, timeoutSec: 60,
+            snapshot: { ...snapshot, name: type, role_kind: "system", platform_tools: [], skills: [], commands: [],
+              mcps: [], subagents: [], pi_extensions: [], env_keys: [], env_vars: {}, config_files: [] },
           });
-          const jobId = String(created.id);
           const sandboxId = `internal-summary-${randomUUID()}`;
           const sessionId = randomUUID();
           const attemptId = String((await createAttempt(tx, jobId)).id);
           const firstDeadline = new Date(Date.now() + 180_000);
           await db`UPDATE jobs SET status='running',sandbox_id=${sandboxId},execution_deadline_at=${firstDeadline} WHERE id=${jobId}`;
           await db`UPDATE job_execution_clocks SET budget_ms=60000,used_ms=1100,attempt_id=${attemptId} WHERE job_id=${jobId}`;
-          await ensureGatewayRequestBudget(tx, jobId, created.agent_snapshot_json);
+          const [created] = await db`SELECT agent_snapshot_json FROM jobs WHERE id=${jobId}`;
+          await ensureGatewayRequestBudget(tx, jobId, created!.agent_snapshot_json);
           await beginEffect(tx, attemptId, { kind: "provision", effectId: "provision:1",
             resourceIdentity: { job_id: jobId, attempt_id: attemptId, shared_assets_generation: null }, intent: { network: "restricted" } });
           await settleEffect(tx, attemptId, "provision:1", { status: "settled", outcome: { sandbox_id: sandboxId } });
