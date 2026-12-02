@@ -295,9 +295,10 @@ export function isSemanticAgentRunError(result: {
   return result.errorKind === "semantic" || result.error?.startsWith("语义事件处理失败:") === true;
 }
 
-/** #913/#947: only a structured completion refusal may settle an already accepted done. */
+/** #913/#947/#1393: only a structured completion refusal may settle an already accepted done.
+ * Pi and DSH each wrap the same Gateway refusal in their own terminal framing. */
 const ACCEPTED_COMPLETION_REFUSAL =
-  /^(?:Pi message ended: error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
+  /^(?:(?:Pi message ended|DSH turn ended): error: )?(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)$/i;
 
 /** Locally generated exit framing from resolveTerminalProcessOutcome; never provider text. */
 const LOCAL_PROCESS_EXIT_FRAMING = /^agent CLI 退出码 ([1-9][0-9]*): (.+)$/;

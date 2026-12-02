@@ -644,6 +644,21 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
   assert.equal(acceptedCompletionSupersedesRunnerFailure(sdkRefusal, false), false);
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...sdkRefusal, runnerErrorSource: "process" }, true), false);
 
+  // #1393: DSH wraps the same Gateway refusal as "DSH turn ended: error: ...".
+  const dshRefusal = { ...refusal, error: "DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED" };
+  assert.equal(acceptedCompletionSupersedesRunnerFailure(dshRefusal, true), true);
+  assert.equal(acceptedCompletionSupersedesRunnerFailure(dshRefusal, false), false);
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...dshRefusal, runnerErrorSource: "process" }, true), false);
+  assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal,
+    error: "DSH turn ended: error: 409: COMPLETION_ALREADY_ACCEPTED" }, true), true);
+  for (const error of [
+    "DSH turn ended: aborted: COMPLETION_ALREADY_ACCEPTED",
+    "DSH turn ended: error: Gateway 429 rate limited",
+    "DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED; transport failed",
+  ]) {
+    assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, error }, true), false, error);
+  }
+
   // The branch must exist *before* the unconditional runner-failure throw, otherwise the
   // accepted terminal never reaches the settling block below it.
   const source = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
