@@ -1,7 +1,7 @@
 # 项目 Memory 与 Skill
 
-> 状态：#752 生命周期及项目采集/隔离评测沿用既有实现；2026-11-16 项目合批、间隔和停发的目标契约见 ADR 0024，本轮共享工作树整合与最终 SHA Actions 待验。历史候选验收只覆盖原提交，不表示本轮已修复或部署。代码、[schema 基线](../database/schema.sql)和测试是事实入口；模型效果不能由状态机夹具推定。
-> 同步日期：2026-11-16
+> 状态：#752 生命周期与 #1321 按版本评价及自动下架已落地当前代码；项目采集/自动来源登记已于 #1219 第四阶段第 3 步退役。代码、[schema 基线](../database/schema.sql)、OpenAPI 与隔离测试是事实入口；模型效果不能由状态机夹具推定。
+> 同步日期：2026-12-02
 
 项目知识分为 Memory（有来源的简短事实）和 Skill（触发条件、步骤、输入输出、不适用边界）。两者有稳定身份、不可变版本和 active 指针。草稿、候选和评测资料不进入普通 Job 目录。
 
@@ -205,16 +205,24 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 - 权限与可见性沿用既有规则：来源授权、受限版本剔除、分页前过滤都不因人类写入而放宽；Web 页面渲染是人类维护的后续切片。
 - 升级：schema 80 只把版本的 `creator_job_id/creator_attempt_id` 改为可空并新增作者与修订原因列，历史版本按默认 `created_by_type=job` 保留原 Job/Attempt 作者；非空库不会自动升级，必须按既有受控重建流程迁移。
 
-## 知识条目的只读资格统计（#1321 第一片，2026-12-01）
+## 按版本评价与自动下架（#1321，2026-12-02）
 
-知识列表按**版本**返回 `eligibility`，只是投影，不写库、不触发任何下架动作：
+知识条目按**版本**统计资格，并在满足全局阈值时由 Scheduler 内核自动下架（仅改状态与落持久审计，不拉起模型 Job、不恢复已退役的自动批量整理器、不执行物理删除）：
 
-- `negative_distinct_tasks`：**建议下架**的独立根任务数（反馈里的 `next_action='retire'` 只是建议，没有独立采用事件，因此它不是「已确认无用」）——条件是 `outcome='failure'` 且 `next_action='retire'` 且 `reason` 非空白，按 `count(DISTINCT COALESCE(jobs.budget_owner_job_id, usages.job_id))` 去重（同一根任务下的重试/续做只算一次）。一般失败、建议修订（`next_action='revise'`/`'reevaluate'`）与旧的无理由失败都**不计入**淘汰负评，只在反馈统计里可见；
-- `last_success_feedback_at`：最近一次显式 `success` 评价所关联**读记录**的时间（无则 `null`）。这是读记录时间，**不是采用时间**，不能当作「最后确认使用」；
-- `idle_days` / `idle_status` / `idle_basis`：闲置以 `max(规则启用日, 当前活动版本落地日)` 起算。规则启用日目前是本片常量 `KNOWLEDGE_RETIREMENT_EFFECTIVE_AT`，因此该期间 `idle_basis='provisional'`、`idle_status` 强制为 `unproven`；没有可靠的历史数据时**不做代理推断**（不用条目年龄或读记录时间顶替）；
-- 本片不产出「已确认资格/淘汰候选」结论：当前数据无法区分「只读过就建议下架」与「实际采用后确认无用」，采用证据可验证后再打开候选判定。阈值仍是内置常量（`KNOWLEDGE_RETIRE_NEGATIVE_TASKS` / `KNOWLEDGE_RETIRE_IDLE_DAYS`）。
+- **全局阈值配置（`global_settings.rules_json`）**：通过 `PATCH /global-settings` 统一配置，`PATCH /projects/:id/settings` 明确拒绝这些全局键；缺省或非法值 fail closed 回退默认值：
+  - `knowledge_retirement_enabled_at`：不晚于当前时间的 UTC ISO-8601 字符串（`null` 回退 `provisional` 未核实状态）；
+  - `knowledge_retirement_negative_tasks`：独立根任务负评门槛，整数 `1–1000`，默认 `5`；
+  - `knowledge_retirement_idle_days`：闲置天数门槛，整数 `1–3650`，默认 `365`；
+  - `knowledge_retirement_grace_days`：下架后的保护/恢复宽限期，整数 `1–365`，默认 `30`。
+- **按版本评价、缺因拒收与建议/确认分离**：`record_knowledge_feedback` 要求非空白 `reason`（纯空白或缺失按 `KNOWLEDGE_INPUT_INVALID` / `model_correctable` 拒收，不写反馈与回执，允许换新 key 补交；已接受反馈仍禁止换 key 改写），并支持可选 `adopted` 布尔字段显式确认「本任务实际采用了该精确版本」。只读资格统计区分建议下架的独立根任务数（`negative_distinct_tasks`：`outcome='failure'`、`next_action='retire'`、非空白 `reason` 且具可核实 `recorded_at`，按 `COALESCE(jobs.budget_owner_job_id, usages.job_id)` 去重；缺 `recorded_at` 的历史记录不拿阅读时间补票）与可触发自动下架的已确认采用负评数（`confirmed_negative_distinct_tasks`：额外要求 `adopted=true` 且至少有一条经核验的 `evidence_refs`）；仅阅读或仅提建议（省略 `adopted` 或 `adopted=false`）、一般失败或建议修订（`revise`/`reevaluate`）绝不触发自动下架。
+- **保守润色与实质修订**：人类维护或任务沉淀修订只有在正文及 Skill 全部附件逐字未变、仅修改标题或关键词时（`normalizeKnowledgeBody` 不折叠空白与缩进），才在事务内记录 `project_knowledge.version_polish` 审计并沿用上一版的负评队列与闲置起算点；正文或 Skill 附件发生任何不能证明等价的变化（含 Python/YAML/代码块缩进与换行）一律按实质修订开启新一轮版本票池，旧评价留在旧版本。
+- **自动下架与并发安全**：
+  - **负评达标**：在 `recordKnowledgeFeedback` 提交同事务内（锁序 `usages → versions → items FOR UPDATE`）评估当前活跃版本；只有当前反馈本身带有 `adopted=true`、当前 `active_version_id` 仍属于该反馈版本所在润色队列且 `confirmed_negative_distinct_tasks` 达到 `knowledge_retirement_negative_tasks` 时，才将条目置为 `status='retired'`、`retired_reason='auto_retired_negative_feedback'` 并写入 `project_knowledge.auto_retired` 持久审计。并发发布的实质新版本 `v2` 不会被发往 `v1` 的迟到负评误下架。
+  - **有界分页闲置/阈值扫描**：`projectKnowledgeScheduler.tick` 调用有界 `sweepKnowledgeAutoRetirements`（按稳定主键 `id ASC` 推进键集游标并到尾回卷，不改写未下架条目的 `updated_at`，确保跨项目超出单轮 `limit` 的条目不被饿死；锁序为先版本 `FOR SHARE` 再 `items FOR UPDATE SKIP LOCKED`），仅在 `idle_basis='confirmed'` 且 `idle_status='elapsed'`（自 `max(启用日, 版本/润色队列落地日, 最后一次显式成功评价 recorded_at, 最近恢复时间)` 起满阈值天数；只读/搜索不重置时钟）时置 `status='retired'`、`retired_reason='auto_retired_idle'` 并落盘持久审计；同时也按 `confirmed_negative_distinct_tasks` 处理全局负评阈值下调后的达标条目。
+  - **推荐停止与历史可读**：`freezeProjectKnowledgeCatalog` 只冻结 `status='active'` 条目，下架后立即停止向新任务推荐；授权用户仍可通过管理 API 查看条目详情、历史版本与反馈明细。`GET /projects/:id/knowledge` 与详情接口保持纯只读不写库。
+- **宽限期、引用保护与恢复**：下架与物理清理严格分离，`GET /projects/:id/knowledge/:itemId` 对已下架条目返回只读 `retirement` 投影（`retired_reason`、`grace` 宽限期、`restorable`、`protected_references` 计数与 `physical_purge_allowed: false` / `deletion_enabled: false`），审计日志、使用/反馈记录、授权、治理提案/分配、历史冻结 Job 快照与共享字节均保持保留。操作员可在宽限期内通过 `POST /projects/:id/knowledge/:itemId/restore`（可选 `reason`）恢复用户下架或自动下架条目并写入 `project_knowledge.restored` 持久审计（同时推进恢复锚点，避免恢复后旧票/旧闲置立即重复下架）；超过宽限期返回 `409 KNOWLEDGE_GRACE_EXPIRED`，评测淘汰（`retired_reason IS NULL`）与安全撤回（`revoked`）继续返回 `409 KNOWLEDGE_RESTORE_DENIED`。
 
-刻意没做：不自动改 `status`、不写审计、不做物理回收；`revoked`（安全撤回）与 `retired`（业务淘汰）的语义保持原样。
+源码见 [eligibility.ts](../apps/scheduler/src/domains/project-knowledge/eligibility.ts)、[retirement.ts](../apps/scheduler/src/domains/project-knowledge/retirement.ts)、[feedback.ts](../apps/scheduler/src/domains/project-knowledge/feedback.ts)、[human-knowledge.ts](../apps/scheduler/src/domains/project-knowledge/human-knowledge.ts) 与 [settings-validation.ts](../apps/scheduler/src/settings-validation.ts)；单元测试在 `pnpm ci:unit:project-knowledge` / `pnpm ci:unit:dispatch-limits`，PostgreSQL 合成集成回归在 `pnpm ci:integration:project-knowledge`（[knowledge-auto-retirement.integration.test.ts](../apps/scheduler/src/domains/project-knowledge/knowledge-auto-retirement.integration.test.ts)），工程验收以最终 SHA 的 GitHub Actions 为准。
 
 ## 验证与运维
 

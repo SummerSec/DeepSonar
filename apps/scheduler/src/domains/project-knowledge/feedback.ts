@@ -3,6 +3,7 @@ import type { KnowledgeActor } from "./inputs.js";
 import { canonical, KnowledgeOperationError, reject, sha256, type KnowledgeDb } from "./types.js";
 import { readKnowledgeVersionContent, writeKnowledgeBlob } from "./blobs.js";
 import { knowledgeEntryAvailable, type FrozenKnowledgeCatalog } from "./catalog-snapshot.js";
+import { autoRetireAfterNegativeFeedback } from "./retirement.js";
 
 async function feedbackUsage(db: KnowledgeDb, actor: KnowledgeActor, usageRef: string) {
   const [usage] = await db`SELECT u.id,u.selector,u.version_id,u.owner_project_id,u.content_sha256,
@@ -55,7 +56,8 @@ export async function prepareKnowledgeFeedback(db: KnowledgeDb, actor: Knowledge
   const payload = { schema: "deepsonar.knowledge-feedback/v1", usage_ref: input.usage_ref,
     selector: usage.selector, content_hash: usage.content_sha256, version_ref: usage.version_id,
     owner_project_id: usage.owner_project_id, target_input_ref: target[0]?.input_ref ?? null,
-    outcome: input.outcome, next_action: input.next_action, reason: input.reason, evidence_refs: input.evidence_refs };
+    outcome: input.outcome, next_action: input.next_action, reason: input.reason, evidence_refs: input.evidence_refs,
+    ...(input.adopted === undefined ? {} : { adopted: input.adopted }) };
   if (Buffer.byteLength(canonical(payload), "utf8") > KNOWLEDGE_LIMITS.bundleBytes)
     return reject("KNOWLEDGE_INPUT_TOO_LARGE", "Feedback exceeds the bounded input budget");
   const blob = await writeKnowledgeBlob(db, payload);
@@ -72,6 +74,7 @@ export async function validateFeedbackUsage(db: KnowledgeDb, actor: KnowledgeAct
 
 const feedbackValue = (input: RecordKnowledgeFeedbackPayload) => ({ outcome: input.outcome, evidence_refs: input.evidence_refs,
   next_action: input.next_action, reason: input.reason,
+  ...(input.adopted === undefined ? {} : { adopted: input.adopted }),
   // #1321：记录「这条反馈是什么时候写的」。读取时间（usages.created_at）不是反馈时间，
   // 更不是采用时间；分析侧只用这个字段，缺它就保持未证实。
   recorded_at: new Date().toISOString() });
@@ -90,7 +93,12 @@ const businessContent = (value: unknown): string => {
 
 /** Lock the whole batch before validating any source: usages, all versions, then all items.
  * Taking an item lock before a later version would invert version revocation's lock order. */
-export async function lockKnowledgeFeedbackBatch(tx: KnowledgeDb, projectId: string, usageRefs: readonly string[]): Promise<void> {
+export async function lockKnowledgeFeedbackBatch(
+  tx: KnowledgeDb,
+  projectId: string,
+  usageRefs: readonly string[],
+  lockItemsForUpdate = false,
+): Promise<void> {
   if (!usageRefs.length) return;
   const refs = [...new Set(usageRefs)];
   const usages = await tx`SELECT id FROM project_knowledge_usages
@@ -103,15 +111,20 @@ export async function lockKnowledgeFeedbackBatch(tx: KnowledgeDb, projectId: str
     ORDER BY v.id FOR SHARE OF v`;
   if (!versions.length) return;
   const itemIds = [...new Set(versions.map(version => String(version.item_id)))];
-  await tx`SELECT id FROM project_knowledge_items WHERE id IN ${tx(itemIds)} ORDER BY id FOR SHARE`;
+  if (lockItemsForUpdate) {
+    await tx`SELECT id FROM project_knowledge_items WHERE id IN ${tx(itemIds)} ORDER BY id FOR UPDATE`;
+  } else {
+    await tx`SELECT id FROM project_knowledge_items WHERE id IN ${tx(itemIds)} ORDER BY id FOR SHARE`;
+  }
 }
 
 /** SQL-only settlement validation. Locks keep usage identity and live grants stable until commit. */
 export async function validatePreparedKnowledgeFeedback(tx: KnowledgeDb, actor: KnowledgeActor,
-  input: RecordKnowledgeFeedbackPayload, prepared: PreparedKnowledgeFeedback | undefined, requireAccepted = false): Promise<void> {
+  input: RecordKnowledgeFeedbackPayload, prepared: PreparedKnowledgeFeedback | undefined,
+  requireAccepted = false, lockItemsForUpdate = false): Promise<void> {
   // Collectors must first call the helper with every usage in their transaction;
   // reacquiring these locks also gives a single-feedback caller the same order.
-  await lockKnowledgeFeedbackBatch(tx, actor.projectId, [input.usage_ref]);
+  await lockKnowledgeFeedbackBatch(tx, actor.projectId, [input.usage_ref], lockItemsForUpdate);
   const [owned] = await tx`SELECT id,version_id,owner_project_id,content_sha256 FROM project_knowledge_usages
     WHERE id=${input.usage_ref} AND project_id=${actor.projectId} AND job_id=${actor.jobId} AND attempt_id=${actor.attemptId}`;
   if (!owned) return reject("KNOWLEDGE_SCOPE_DENIED", "Usage is not owned by this Job and Attempt");
@@ -137,8 +150,25 @@ export async function validatePreparedKnowledgeFeedback(tx: KnowledgeDb, actor: 
 
 export async function recordKnowledgeFeedback(tx: KnowledgeDb, actor: KnowledgeActor, input: RecordKnowledgeFeedbackPayload,
   prepared?: PreparedKnowledgeFeedback): Promise<Record<string, unknown>> {
-  await validatePreparedKnowledgeFeedback(tx, actor, input, prepared);
-  await tx`UPDATE project_knowledge_usages SET feedback_json=${tx.json(feedbackValue(input))}
-    WHERE id=${input.usage_ref} AND feedback_json IS NULL`;
+  // 只有显式确认已采用该精确版本（adopted === true）并带证据与非空理由的 retire 负评才可触发自动下架；
+  // 仅阅读或建议下架（未确认采用）只记录反馈，不参与自动下架。
+  const qualifiesForAutoRetire = input.adopted === true
+    && input.outcome === "failure"
+    && input.next_action === "retire"
+    && input.reason.trim().length > 0
+    && input.evidence_refs.length > 0;
+  await validatePreparedKnowledgeFeedback(tx, actor, input, prepared, false, qualifiesForAutoRetire);
+  const [updated] = await tx<Array<{ id: string; version_id: string | null; owner_project_id: string | null }>>`
+    UPDATE project_knowledge_usages SET feedback_json=${tx.json(feedbackValue(input))}
+    WHERE id=${input.usage_ref} AND feedback_json IS NULL
+    RETURNING id, version_id, owner_project_id`;
+  if (qualifiesForAutoRetire && updated?.version_id && updated.owner_project_id === actor.projectId) {
+    await autoRetireAfterNegativeFeedback(tx, {
+      projectId: actor.projectId,
+      usageVersionId: String(updated.version_id),
+      jobId: actor.jobId,
+      usageRef: input.usage_ref,
+    });
+  }
   return { usage_ref: input.usage_ref, state: "recorded" };
 }
