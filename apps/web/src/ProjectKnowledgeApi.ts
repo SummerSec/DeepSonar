@@ -195,6 +195,9 @@ export const projectKnowledgeApi = {
     request<Page<KnowledgeVersion>>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions?offset=${offset}&limit=50`),
   version: (projectId: string, itemId: string, versionId: string) =>
     request<KnowledgeVersionDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}`),
+  versionFeedback: (projectId: string, itemId: string, versionId: string) =>
+    request<{ counts: { total: number; success: number; failure: number; inapplicable: number; unrated: number } }>(
+      `${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/feedback?limit=1`),
   grants: (projectId: string, itemId: string, versionId: string) =>
     request<KnowledgeGrant[]>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/grants`),
   grant: (projectId: string, itemId: string, versionId: string, granteeProjectId: string) =>

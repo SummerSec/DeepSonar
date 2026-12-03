@@ -71,6 +71,7 @@ test("knowledge maintenance keeps feedback visible, unique keys per draft and re
     archive: async () => { mutating.push("archive"); return { item_ref: item.id, status: "retired" }; },
     restore: async () => { mutating.push("restore"); return { item_ref: item.id, status: "active" }; },
   });
+  let releaseHistoricalFeedback: ((counts?: unknown) => void) | null = null;
   const root = createRoot(dom.window.document.getElementById("root")!);
   const flush = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
   const byText = (text: string | RegExp): HTMLElement | undefined =>
@@ -892,6 +893,142 @@ test("project A's late edit result never touches project B's own draft or save s
     await flush();
     assert.equal((field("编辑正文") as HTMLTextAreaElement | null)?.value, "B 保存期间的新输入", "A 的成功不得清掉 B 的草稿");
     assert.ok(byText(/project-b 的知识/u), "A 的成功不得把选择切回 A 的条目");
+  } finally {
+    Object.assign(api, originalApi);
+    Object.assign(projectKnowledgeApi, originalKnowledge);
+    await act(async () => { root.unmount(); });
+  }
+});
+
+test("historical version shows its own reads and adoptions, and unavailable stats never pose as zero", async (context) => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1" });
+  const globals = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  context.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete (globalThis as Record<string, unknown>)[key];
+    }
+  });
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  const { AuthProvider } = await import("../auth");
+  const { ProjectKnowledgePage } = await import("./ProjectKnowledgePage");
+  const originalApi = { ...api };
+  const originalKnowledge = { ...projectKnowledgeApi };
+  const item: KnowledgeItem = { id: "item-stats", project_id: "project-a", kind: "memory", logical_key: "human-stats",
+    title: "统计条目", keywords_json: [], status: "active", active_version_id: "version-a3", version: 3,
+    content_sha256: null, generation: 3, updated_at: "2026-11-26T00:00:00.000Z" };
+  const versionOf = (id: string, version: number, usage: KnowledgeVersion["usage"]): KnowledgeVersion => ({
+    id, version, content_sha256: "c".repeat(64), creator_job_id: null, created_by_type: "human",
+    created_by: "maintainer-a", revision_reason: null, sources_json: [], revoked_at: null, revoked_reason: null,
+    created_at: `2026-11-2${version}T00:00:00.000Z`, usage });
+  const active = versionOf("version-a3", 3, { available: true, reads: 20, adoptions: 9 });
+  const historical = versionOf("version-a2", 2, { available: true, reads: 3, adoptions: 1 });
+  const unavailable = versionOf("version-a1", 1, { available: false, reads: null, adoptions: null });
+  const byId: Record<string, KnowledgeVersion> = { [active.id]: active, [historical.id]: historical, [unavailable.id]: unavailable };
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => key === "deepsonar_api_token" ? "fixture-token" : null, setItem: () => undefined, removeItem: () => undefined,
+  } });
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: true }),
+    authMe: async () => ({ authenticated: true, auth_required: true,
+      actor: { type: "api_token", id: "maintainer", name: "maintainer", role: "operator", scopes: ["projects:read", "projects:write"] } }),
+    projects: async () => [], credentials: async () => [],
+  });
+  let releaseHistoricalFeedback: (() => void) | null = null;
+  let historicalFeedbackDelayed = false;
+  Object.assign(projectKnowledgeApi, {
+    list: async () => ({ items: [item], next_offset: null }),
+    detail: async () => ({ ...item, versions: [active], versions_next_offset: 0,
+      proposals: [], evaluations: [], usages: [] }) as never,
+    versions: async () => ({ items: [historical, unavailable], next_offset: null }),
+    version: async (_projectId: string, _itemId: string, versionId: string) => {
+      // 精确版本详情端点不返回 usage：页面必须从条目详情的 versions[] 取统计。
+      const { usage: _notProjected, ...withoutUsage } = byId[versionId]!;
+      return { ...withoutUsage,
+        item: { id: item.id, kind: "memory", title: item.title, logical_key: item.logical_key },
+        candidate: { kind: "memory", content: `${versionId} 正文` } } as never;
+    },
+    versionFeedback: async (_projectId: string, _itemId: string, versionId: string) => {
+      if (versionId !== historical.id) {
+        if (versionId === "version-a1") throw new Error("feedback unavailable");
+        return { counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 } } as never;
+      }
+      const counts = { total: 2, success: 1, failure: 1, inapplicable: 0, unrated: 0 };
+      // 只有第一次请求被挂住，用来证明迟到的旧版本回复不覆盖新选中版本。
+      if (!historicalFeedbackDelayed) {
+        historicalFeedbackDelayed = true;
+        return { counts: await new Promise<typeof counts>((resolve) => {
+          releaseHistoricalFeedback = () => resolve(counts);
+        }) } as never;
+      }
+      return { counts } as never;
+    },
+    grants: async () => [],
+    activity: async () => ({ items: [], next_offset: null,
+      collection: { state: "idle", pending_sources: 0, consecutive_failures: 0, next_collection_at: null },
+      summary: { registered_sources: 0, collected_sources: 0, skipped_sources: 0, pending_sources: 0,
+        active_memory: 0, active_skills: 0, draft_items: 0, completed_work: 0, blocked_work: 0,
+        usage_count: 0, feedback_count: 0, successful_feedback: 0 }, skipped_sources: [] }) as never,
+    backfill: async () => ({ items: [], next_offset: null }),
+    receipts: async () => ({ items: [], next_offset: null }),
+  });
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  const flush = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
+  const byText = (text: string | RegExp): HTMLElement | undefined =>
+    [...dom.window.document.querySelectorAll("button,p,span")].find((node) =>
+      (typeof text === "string" ? node.textContent === text : text.test(node.textContent ?? ""))) as HTMLElement | undefined;
+  const click = async (target: HTMLElement | undefined) => {
+    assert.ok(target, "期望的控件必须渲染出来");
+    await act(async () => { target!.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); });
+    await flush();
+  };
+  const statsLine = (): string => byText(/^本版本：/u)?.textContent ?? "";
+  try {
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/projects/project-a/knowledge"] },
+        createElement(AuthProvider, null,
+          createElement(Routes, null,
+            createElement(Route, { path: "/projects/:projectId/knowledge", element: createElement(ProjectKnowledgePage) })))));
+    });
+    await flush();
+    await click([...dom.window.document.querySelectorAll("button")].find((node) => (node.textContent ?? "").includes("统计条目")) as HTMLElement | undefined);
+    assert.match(statsLine(), /读取 20 次 · 确认采纳 9 次/u, "当前版本先显示自己的统计");
+    // 切到 v2：它只在第二页，必须先翻页；只能显示 v2 的数字，不得沿用 v3 的
+    await click(byText(/^加载更多版本$/u));
+    await click(byText(/^v2 · 人工维护 maintainer-a$/u));
+    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "历史版本必须显示该版自己的统计（来自 versions[]，不是精确版本详情）");
+    assert.doesNotMatch(statsLine(), /读取 20 次|确认采纳 9 次/u, "不得借用当前版本的统计");
+    // 评价请求还没回来：正文已经可读，不因评价慢而阻塞；加载中要写明，不能写成「暂无评价」
+    assert.match(statsLine(), /读取 3 次/u, "慢的评价请求不得阻塞正文");
+    assert.match(statsLine(), /评价加载中/u, "评价加载中要有自己的提示");
+    assert.doesNotMatch(statsLine(), /当前版本暂无评价|2 条阅读记录/u, "加载中不得写成暂无评价或旧内容");
+    // 切到统计不可用的 v1：先显示不可用，再让 v2 的迟到评价回来
+    await click(byText(/^v1 · 人工维护 maintainer-a$/u));
+    assert.match(statsLine(), /使用统计暂不可用/u, "统计不可用要如实标注");
+    assert.doesNotMatch(statsLine(), /读取 0 次|确认采纳 0 次/u, "不可用不得写成 0");
+    await act(async () => { releaseHistoricalFeedback?.(); });
+    await flush();
+    assert.match(statsLine(), /使用统计暂不可用/u, "旧版本的评价迟到不得覆盖当前版本");
+    assert.doesNotMatch(statsLine(), /2 条阅读记录/u, "旧版本的评价不得出现在新选中版本上");
+    // 回到 v2 才能看到它自己的评价明细
+    await click(byText(/^v2 · 人工维护 maintainer-a$/u));
+    await flush();
+    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次 · 2 条阅读记录：有用 1 · 不适用 0 · 无用 1/u, "选中该版本时才显示它的评价");
+    // 刷新会重载第一页版本列表，但当前正在看的旧版正文还在：统计与评价不得消失。
+    await click(byText(/^刷新$/u));
+    await flush();
+    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "刷新后旧版本统计仍在（来自版本统计缓存）");
+    assert.doesNotMatch(statsLine(), /读取 20 次|确认采纳 9 次/u, "刷新后不得改成别的版本的数字");
+    // 刷新后第一页不含 v2：再次翻页才能切到 v1
+    await click(byText(/^加载更多版本$/u));
+    // 评价读取失败要与「暂无评价」区分
+    await click(byText(/^v1 · 人工维护 maintainer-a$/u));
+    await flush();
+    assert.match(statsLine(), /评价暂时无法读取/u, "评价读取失败要单独写明");
+    assert.doesNotMatch(statsLine(), /当前版本暂无评价/u, "读取失败不得写成暂无评价");
   } finally {
     Object.assign(api, originalApi);
     Object.assign(projectKnowledgeApi, originalKnowledge);
