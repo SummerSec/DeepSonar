@@ -82,7 +82,7 @@ export async function recordCompletionProposal(input: {
 }): Promise<CompletionResult & { receipt?: CompletionReceipt }> {
   const db = input.db ?? sql;
   const digest = completionInputDigest(input.rawInput);
-  return db.begin(async transaction => {
+  return db.begin(async (transaction): Promise<CompletionResult & { receipt?: CompletionReceipt }> => {
     // SAFETY: postgres.js 事务回调的事务对象与 sql 标签函数同形，接收端只做结构化使用。
     const tx = transaction as unknown as typeof sql;
     const { jobIds } = await lockContinuationBudget(tx, input.jobId, false);
@@ -209,6 +209,5 @@ export async function recordCompletionProposal(input: {
     await tx`INSERT INTO events(job_id,event_id,job_seq,attempt_id,type,payload_json)
       VALUES(${input.jobId},${receiptRef},${next},${attempt.id},'control_receipt',${tx.json(scrubPostgresJson(receipt) as never)})`;
     return { ...result, receipt };
-    // SAFETY: db.begin 的返回类型不携带回调收窄信息；本函数返回值只按 CompletionResult 消费。
-  }) as unknown as Promise<CompletionResult & { receipt?: CompletionReceipt }>;
+  });
 }
