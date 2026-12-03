@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { ControlEventEnvelope, DonePayload, EventEnvelope, WORKSPACE_PAYLOAD_FILE_MAX_BYTES } from "@deepsonar/shared-types";
+import { formatDshTurnError } from "@deepsonar/runtime-sandbox";
 import {
   ingestFactSemanticEvent,
   assertSemanticTerminalExclusivity,
@@ -623,6 +624,33 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
     "only the accepted-completion refusal is superseded, not ordinary runner errors",
   );
 
+  // Pi 结构化终态同样保持 /i：长 s（ſ）不得因 Unicode 折叠被当成拒绝码；
+  // DSH 外壳仍按 /iu（它有独立的大小写形态），两条各测各的。
+  assert.equal(
+    acceptedCompletionSupersedesRunnerFailure(
+      { ...refusal, error: "Pi meſſage ended: error: COMPLETION_ALREADY_ACCEPTED" },
+      true,
+    ),
+    false,
+    "Pi structured terminal must not gain Unicode case folding",
+  );
+  assert.equal(
+    acceptedCompletionSupersedesRunnerFailure(
+      { ...refusal, error: "dsh turn ended: error: completion_already_accepted" },
+      true,
+    ),
+    true,
+    "DSH shell keeps its case-insensitive form",
+  );
+  // process 路径保持原有 /i：长 s（ſ）在 /iu 下会折叠成 s，被误当作拒绝码放行。
+  assert.equal(
+    acceptedCompletionSupersedesRunnerFailure(
+      { ...refusal, runnerErrorSource: "process" as const, error: "agent CLI 退出码 1: Pi meſſage ended: error: COMPLETION_ALREADY_ACCEPTED" },
+      true,
+    ),
+    false,
+    "process provenance must not gain Unicode case folding",
+  );
   for (const runnerErrorSource of [undefined, "process"] as const) {
     assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, runnerErrorSource }, true), false,
       "diagnostic text without structured terminal provenance cannot override a failure");
@@ -644,32 +672,32 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
   assert.equal(acceptedCompletionSupersedesRunnerFailure(sdkRefusal, false), false);
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...sdkRefusal, runnerErrorSource: "process" }, true), false);
 
-  // #1393: DSH wraps the same Gateway refusal as "DSH turn ended: error: ...".
-  const dshRefusal = { ...refusal, error: "DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED" };
+  // #1393: DSH wraps the same Gateway refusal as "DSH turn ended: error: ..."（文本由生产函数产出）。
+  const dshError = (kind: string, message: string) => formatDshTurnError({ kind, message });
+  const dshRefusal = { ...refusal, error: dshError("error", "COMPLETION_ALREADY_ACCEPTED") };
   assert.equal(acceptedCompletionSupersedesRunnerFailure(dshRefusal, true), true);
   assert.equal(acceptedCompletionSupersedesRunnerFailure(dshRefusal, false), false);
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...dshRefusal, runnerErrorSource: "process" }, true), false);
-  // 评审要求：带本地退出封装时，process 路径不得因为 DSH 包装而改判为接受（#1393）。
-  assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, runnerErrorSource: "process",
-    error: "agent CLI 退出码 1: DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED" }, true), false,
-    "process 路径不得识别 DSH 终态包装");
-  // #1393 r2：共享正则带 /i，不能靠大小写排除；process 路径对小写 DSH 包装同样不识别。
-  assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, runnerErrorSource: "process",
-    error: "agent CLI 退出码 1: dsh turn ended: error: completion_already_accepted" }, true), false,
-    "小写 DSH 包装在 process 路径同样不得算作已接受完成");
+  // 外壳策略是显式的：process 来源只声明本地退出框架内层，DSH 终态包装（含小写变体）
+  // 一律不得算作已接受完成；只靠共享正则的 /i 无法做到这一点。
+  for (const error of [`agent CLI 退出码 1: ${dshRefusal.error}`,
+    "agent CLI 退出码 1: dsh turn ended: error: completion_already_accepted"]) {
+    assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, runnerErrorSource: "process", error }, true),
+      false, "process 路径不得识别 DSH 终态包装（含大小写变体）");
+  }
   assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal,
-    error: "DSH turn ended: error: 409: COMPLETION_ALREADY_ACCEPTED" }, true), true);
-  for (const error of [
-    "DSH turn ended: aborted: COMPLETION_ALREADY_ACCEPTED",
-    "DSH turn ended: error: Gateway 429 rate limited",
-    "DSH turn ended: error: COMPLETION_ALREADY_ACCEPTED; transport failed",
-  ]) {
+    error: dshError("error", "409: COMPLETION_ALREADY_ACCEPTED") }, true), true);
+  for (const error of [dshError("aborted", "COMPLETION_ALREADY_ACCEPTED"),
+    dshError("error", "Gateway 429 rate limited"),
+    `${dshError("error", "COMPLETION_ALREADY_ACCEPTED")}; transport failed`]) {
     assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, error }, true), false, error);
   }
 
   // The branch must exist *before* the unconditional runner-failure throw, otherwise the
   // accepted terminal never reaches the settling block below it.
   const source = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
+  assert.equal(source.split("COMPLETION_ALREADY_ACCEPTED").length - 1, 1,
+    "拒绝码只能在共享码表里定义一次，不得再复制第二份");
   const override = source.indexOf("acceptedCompletionSupersedesRunnerFailure(result, Boolean(semanticState.done))");
   const throwSite = source.indexOf('throw reconstructAgentRunError(result.error!, result.errorDetails, result.runnerErrorSource)');
   assert.ok(override > 0, "the executor must consult the accepted-completion override");
