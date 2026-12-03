@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { usageLine } from "./project-knowledge-card.js";
 import test from "node:test";
 import { projectKnowledgeApi, type KnowledgeActivity } from "./ProjectKnowledgeApi";
 
@@ -291,4 +292,15 @@ test("history preview reads on demand, drops closed responses, and renders sugge
     }
     dom.window.close();
   }
+});
+
+test("#1321 使用统计行：零次、有计数、不可用三态分开显示", () => {
+  assert.equal(usageLine(undefined), "", "没有统计字段时不显示空行");
+  assert.equal(usageLine(null), "", "null 同样不显示");
+  assert.equal(usageLine({ available: true, reads: 0, adoptions: 0 }), "读取 0 次 · 确认采纳 0 次",
+    "真实零次要显示成 0，而不是隐藏");
+  assert.equal(usageLine({ available: true, reads: 5, adoptions: 1 }), "读取 5 次 · 确认采纳 1 次",
+    "读取与确认采纳是两个数字，不能混写");
+  assert.equal(usageLine({ available: false, reads: null, adoptions: null }), "使用统计暂不可用",
+    "统计失败必须如实显示不可用，不能冒充零次");
 });

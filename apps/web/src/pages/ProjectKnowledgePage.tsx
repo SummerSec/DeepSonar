@@ -6,7 +6,7 @@ import { canAccessAnyScope } from "../permissions";
 import { SearchableSelect } from "../SearchableSelect";
 import { useProjectKnowledgeMaintenance } from "./useProjectKnowledgeMaintenance";
 import { PageHeader } from "../ui";
-import { feedbackLine } from "../project-knowledge-card.js";
+import { feedbackLine, usageLine } from "../project-knowledge-card.js";
 import { ProjectKnowledgeActivity } from "./ProjectKnowledgeActivity";
 import { ProjectKnowledgeBackfill } from "./ProjectKnowledgeBackfill";
 import {
@@ -251,6 +251,7 @@ export function ProjectKnowledgePage() {
           <div className="mt-2 break-all font-mono text-[11px] text-zinc-600">{item.kind} · {item.logical_key}</div>
           {item.summary ? <p className="mt-2 text-xs leading-relaxed text-zinc-400">{item.summary}</p> : null}
           <div className="mt-2 text-[11px] text-zinc-600">{feedbackLine(item.feedback)}</div>
+          {usageLine(item.usage) ? <div className="mt-1 text-[11px] text-zinc-500">{usageLine(item.usage)}</div> : null}
           <div className="mt-1 text-[11px] text-zinc-600">v{item.version ?? "—"} · {date(item.updated_at)}</div>
         </button>)}
         <div className="flex justify-between gap-2">
