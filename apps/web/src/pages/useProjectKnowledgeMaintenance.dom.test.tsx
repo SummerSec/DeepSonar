@@ -898,3 +898,96 @@ test("project A's late edit result never touches project B's own draft or save s
     await act(async () => { root.unmount(); });
   }
 });
+
+test("historical version shows its own reads and adoptions, and unavailable stats never pose as zero", async (context) => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1" });
+  const globals = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  context.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete (globalThis as Record<string, unknown>)[key];
+    }
+  });
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  const { AuthProvider } = await import("../auth");
+  const { ProjectKnowledgePage } = await import("./ProjectKnowledgePage");
+  const originalApi = { ...api };
+  const originalKnowledge = { ...projectKnowledgeApi };
+  const item: KnowledgeItem = { id: "item-stats", project_id: "project-a", kind: "memory", logical_key: "human-stats",
+    title: "统计条目", keywords_json: [], status: "active", active_version_id: "version-a3", version: 3,
+    content_sha256: null, generation: 3, updated_at: "2026-11-26T00:00:00.000Z" };
+  const versionOf = (id: string, version: number, usage: KnowledgeVersion["usage"]): KnowledgeVersion => ({
+    id, version, content_sha256: "c".repeat(64), creator_job_id: null, created_by_type: "human",
+    created_by: "maintainer-a", revision_reason: null, sources_json: [], revoked_at: null, revoked_reason: null,
+    created_at: `2026-11-2${version}T00:00:00.000Z`, usage });
+  const active = versionOf("version-a3", 3, { available: true, reads: 20, adoptions: 9 });
+  const historical = versionOf("version-a2", 2, { available: true, reads: 3, adoptions: 1 });
+  const unavailable = versionOf("version-a1", 1, { available: false, reads: null, adoptions: null });
+  const byId: Record<string, KnowledgeVersion> = { [active.id]: active, [historical.id]: historical, [unavailable.id]: unavailable };
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => key === "deepsonar_api_token" ? "fixture-token" : null, setItem: () => undefined, removeItem: () => undefined,
+  } });
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: true }),
+    authMe: async () => ({ authenticated: true, auth_required: true,
+      actor: { type: "api_token", id: "maintainer", name: "maintainer", role: "operator", scopes: ["projects:read", "projects:write"] } }),
+    projects: async () => [], credentials: async () => [],
+  });
+  Object.assign(projectKnowledgeApi, {
+    list: async () => ({ items: [item], next_offset: null }),
+    detail: async () => ({ ...item, versions: [active, historical, unavailable], versions_next_offset: null,
+      proposals: [], evaluations: [], usages: [] }) as never,
+    version: async (_projectId: string, _itemId: string, versionId: string) => ({ ...byId[versionId]!,
+      item: { id: item.id, kind: "memory", title: item.title, logical_key: item.logical_key },
+      candidate: { kind: "memory", content: `${versionId} 正文` } }) as never,
+    versionFeedback: async (_projectId: string, _itemId: string, versionId: string) => ({ counts: versionId === historical.id
+      ? { total: 2, success: 1, failure: 1, inapplicable: 0, unrated: 0 }
+      : { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 } }) as never,
+    grants: async () => [],
+    activity: async () => ({ items: [], next_offset: null,
+      collection: { state: "idle", pending_sources: 0, consecutive_failures: 0, next_collection_at: null },
+      summary: { registered_sources: 0, collected_sources: 0, skipped_sources: 0, pending_sources: 0,
+        active_memory: 0, active_skills: 0, draft_items: 0, completed_work: 0, blocked_work: 0,
+        usage_count: 0, feedback_count: 0, successful_feedback: 0 }, skipped_sources: [] }) as never,
+    backfill: async () => ({ items: [], next_offset: null }),
+    receipts: async () => ({ items: [], next_offset: null }),
+  });
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  const flush = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
+  const byText = (text: string | RegExp): HTMLElement | undefined =>
+    [...dom.window.document.querySelectorAll("button,p,span")].find((node) =>
+      (typeof text === "string" ? node.textContent === text : text.test(node.textContent ?? ""))) as HTMLElement | undefined;
+  const click = async (target: HTMLElement | undefined) => {
+    assert.ok(target, "期望的控件必须渲染出来");
+    await act(async () => { target!.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); });
+    await flush();
+  };
+  const statsLine = (): string => byText(/^本版本：/u)?.textContent ?? "";
+  try {
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/projects/project-a/knowledge"] },
+        createElement(AuthProvider, null,
+          createElement(Routes, null,
+            createElement(Route, { path: "/projects/:projectId/knowledge", element: createElement(ProjectKnowledgePage) })))));
+    });
+    await flush();
+    await click([...dom.window.document.querySelectorAll("button")].find((node) => (node.textContent ?? "").includes("统计条目")) as HTMLElement | undefined);
+    assert.match(statsLine(), /读取 20 次 · 确认采纳 9 次/u, "当前版本先显示自己的统计");
+    // 切到 v2：只能显示 v2 的数字，不得沿用 v3 的
+    await click(byText(/^v2 · 人工维护 maintainer-a$/u));
+    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "历史版本必须显示该版自己的统计");
+    assert.doesNotMatch(statsLine(), /读取 20 次|确认采纳 9 次/u, "不得借用当前版本的统计");
+    assert.match(statsLine(), /2 条阅读记录：有用 1 · 不适用 0 · 无用 1/u, "历史版本的评价明细按该版返回");
+    // 统计不可用：显示不可用，绝不冒充 0
+    await click(byText(/^v1 · 人工维护 maintainer-a$/u));
+    assert.match(statsLine(), /使用统计暂不可用/u, "统计不可用要如实标注");
+    assert.doesNotMatch(statsLine(), /读取 0 次|确认采纳 0 次/u, "不可用不得写成 0");
+  } finally {
+    Object.assign(api, originalApi);
+    Object.assign(projectKnowledgeApi, originalKnowledge);
+    await act(async () => { root.unmount(); });
+  }
+});

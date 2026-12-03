@@ -88,6 +88,7 @@ export function ProjectKnowledgePage() {
   const [versions, setVersions] = useState<KnowledgeVersion[]>([]);
   const [nextVersionOffset, setNextVersionOffset] = useState<number | null>(null);
   const [versionId, setVersionId] = useState<string | null>(null);
+  const [versionFeedback, setVersionFeedback] = useState<{ total: number; success: number; failure: number; inapplicable: number; unrated: number } | null>(null);
   const versionIdRef = useRef<string | null>(null);
   versionIdRef.current = versionId;
   const [version, setVersion] = useState<KnowledgeVersionDetail | null>(null);
@@ -148,8 +149,9 @@ export function ProjectKnowledgePage() {
     Promise.all([
       projectKnowledgeApi.version(projectId, selectedId, versionId),
       projectKnowledgeApi.grants(projectId, selectedId, versionId),
-    ]).then(([detailVersion, versionGrants]) => {
-      if (active) { setVersion(detailVersion); setGrants(versionGrants); }
+      projectKnowledgeApi.versionFeedback(projectId, selectedId, versionId).catch(() => null),
+    ]).then(([detailVersion, versionGrants, versionFeedback]) => {
+      if (active) { setVersion(detailVersion); setGrants(versionGrants); setVersionFeedback(versionFeedback?.counts ?? null); }
     }).catch((error) => { if (active) setDetailError(error instanceof Error ? error.message : String(error)); });
     return () => { active = false; };
   }, [projectId, selectedId, versionId, canRead, refresh]);
@@ -308,6 +310,9 @@ export function ProjectKnowledgePage() {
           {version && <p className="px-1 text-[11px] text-zinc-500">
             {versionLabel(version)} · {date(version.created_at)}
             {version.revision_reason ? ` · 修订原因：${version.revision_reason}` : ""}
+          </p>}
+          {version && <p className="px-1 text-[11px] text-zinc-500">
+            本版本：{usageLine(version.usage)}{usageLine(version.usage) ? " · " : ""}{feedbackLine(versionFeedback)}
           </p>}
           {version && <VersionContent value={version} />}
           <div className="grid gap-4 lg:grid-cols-2">
