@@ -34,7 +34,8 @@ const bodySchema = z.strictObject({
 
 /** 直接冻结固定配置。项目目录提供模型和镜像，不提供指令或工具。 */
 async function freezeSnapshot(tx: typeof sql, projectId: string): Promise<AgentRuntimeSnapshot | null> {
-  const [project] = await tx`SELECT config_json FROM projects WHERE id=${projectId} AND status='active'`;
+  // 此事务只创建新画布和 Job。冻结前锁定项目，避免并发修改白名单。
+  const [project] = await tx`SELECT config_json FROM projects WHERE id=${projectId} AND status='active' FOR SHARE`;
   if (!project) return null;
   const allowlist = parseProjectAgentAllowlist(project.config_json);
   allowlist.enabled_agent_clis = allowlist.enabled_agent_clis.filter(cli => cli === "pi" || cli === "claude-code");
