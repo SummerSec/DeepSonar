@@ -90,6 +90,7 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
       assert.equal(response.statusCode, 200, response.payload);
       const [row] = response.json().process_diagnostics;
       assert.equal(row.observation.cleanup.http_status, 503);
+      assert.equal(row.observation.worker_id, null, "无 worker 租约时必须诚实记 null");
       assert.equal(row.observation.connection_lifetime_ms, 1234,
         "已连接的存活时长必须原样入审计");
       // 任意文本不得被当成时长写入审计：同一 process_id 再观测一次，注入非数字值。
@@ -187,6 +188,22 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
       await sql`INSERT INTO worker_nodes(id,endpoint,api_key_fingerprint,node_token_hash,node_token_prefix)
         VALUES(${workerId},'127.0.0.1:18081','controlled-fingerprint',${randomUUID()},'controlled')`;
       await workers.recordSandboxLease({ ...owner, workerId });
+      // #1339：租约存在后再写入的观测必须记录平台 worker_id，而不泄露 endpoint/URL。
+      await recordRuntimeProcessEvidence(sql, owner, {
+        process_sequence: 2, process_id: "controlled-pty",
+        diagnostic: { source: "opensandbox_pty", phase: "stream", termination: "transport_error",
+          exit_frame: null, websocket_close: { code: 1006, reason: "http://secret-proxy:8080", was_clean: false },
+          websocket_error: null, connection_lifetime_ms: 456, host_kill_requested: false, close_requested: false },
+        cleanup: null,
+      });
+      const leasedView = await app.inject({ method: "GET", url: `/jobs/${owner.jobId}`, headers });
+      assert.equal(leasedView.statusCode, 200, leasedView.payload);
+      const leasedObs = leasedView.json().process_diagnostics.find(
+        (item: { observation: { process_sequence: number } }) => item.observation.process_sequence === 2,
+      );
+      assert.equal(leasedObs?.observation.worker_id, workerId, "持久化租约存在时必须记录真实 worker_id");
+      assert.equal(JSON.stringify(leasedObs).includes("127.0.0.1:18081"), false, "不得把 worker endpoint 写入诊断");
+      assert.equal(JSON.stringify(leasedObs).includes("secret-proxy"), false, "不得把 close reason 写入诊断");
       let present = true, destroys = 0;
       const runner = new OpenSandboxRunner(createWorkerPlaneOpenSandboxClient({
         listWorkers: async () => { const node = await workers.getWorkerNode(workerId); return node ? [node] : []; },

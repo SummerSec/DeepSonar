@@ -19,4 +19,11 @@ export {
   WorkerNodeError,
 } from "./model.js";
 export { parseRemoteWorkerEndpoint } from "./endpoint.js";
+export {
+  isWorkerPtyStreamTransportFailure,
+  normalizeObservedWorkerId,
+  resetWorkerPtyCircuitForTests,
+  workerPtyCircuit,
+  WorkerPtyCircuitRegistry,
+} from "./pty-circuit.js";
 export { workerNodeHttpError } from "./routes.js";
