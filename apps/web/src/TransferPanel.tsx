@@ -20,7 +20,7 @@ import {
 
 const PLATFORM_MODULES = [
   { id: "global_rules", label: "全局规则", hint: "调度并发、网络边界、关注策略、Finding 协议等" },
-  { id: "agent_roles", label: "角色注册表", hint: "agent_roles：名称、标题、kind、内置标记" },
+  { id: "agent_roles", label: "角色注册表", hint: "角色名称、标题与是否内置" },
   { id: "global_role_configs", label: "全局 RoleConfig", hint: "全局缺省运行配置（指令 / 工具 / 模块）" },
   { id: "skill_sources", label: "模块源", hint: "Skill / 插件 Git 源登记与同步元数据" },
   { id: "credentials", label: "凭据元数据", hint: "仅名称 / provider / 指纹等，不含 Secret 明文" },
@@ -81,7 +81,6 @@ function ModulePicker<T extends string>({
               />
               <span className="min-w-0">
                 <span className="block text-[13px] text-zinc-200">{mod.label}</span>
-                <span className="block font-mono text-[10px] text-zinc-600">{mod.id}</span>
                 <span className="mt-0.5 block text-[11px] leading-4 text-zinc-600">{mod.hint}</span>
               </span>
             </label>
@@ -302,7 +301,7 @@ export function TransferPanel({
             ) : (
               <>
                 生成 <code>.deepsonarpack</code>。默认不含 Secret 明文、API Token 与 Job Token。
-                有活动 Job 时请用证据归档，或自定义勾选事件并显式允许；完整项目与任务/Finding 快照需等待任务结束。
+                有活动 Job 时请用证据归档；完整项目与任务/Finding 快照需等待任务结束。
               </>
             )}
           </HelpTip>
@@ -400,8 +399,8 @@ export function TransferPanel({
           导入
           <HelpTip>
             {isPlatform
-              ? "仅接受平台配置包（deepsonar-platform-export）。项目包请到项目 → 数据。"
-              : "仅接受本项目数据包（deepsonar-project-export）。平台包请到平台数据与调度。"}
+              ? "仅接受平台配置文件；项目数据请到「项目 → 数据」。"
+              : "仅接受本项目数据文件；平台配置请到「平台数据与调度」。"}
           </HelpTip>
         </div>
         <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-white/[.04] px-3 py-1.5 text-[13px] text-zinc-300 ring-1 ring-white/[.08] hover:bg-white/[.07]">
