@@ -8,6 +8,7 @@ import { ControlInputError } from "../../control-input.js";
 import { canvasExecutionIsPaused } from "../../task-execution-control.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
+import { gatewayUsageAwaitingVerification } from "./gateway-usage-evidence.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/index.js";
 
 // 2026-11-03: a root gets at most three directed wakes, including failed Hubs.
@@ -57,6 +58,7 @@ export interface CompletionRecoveryEvidence {
   sha256: string; blocking: CompletionRecoveryProjection["blocking"];
   effects: CompletionRecoveryProjection["effects"]; acceptedEffects: NonNullable<RepairFeedback["accepted_effects"]>;
   acceptedTotal: number; truncated: boolean; remaining: number;
+  completionBlockingUnknown: number;
   repairUsageStatus: "known" | "pending" | "unknown" | null;
 }
 
@@ -66,6 +68,7 @@ export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, a
   const active = attempt?.status === "active" && !attempt.cancel_requested;
   const [counts] = await db`SELECT
     count(*) FILTER (WHERE e.status='unknown')::int AS unknown,
+    count(*) FILTER (WHERE e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})::int AS completion_blocking_unknown,
     count(*) FILTER (WHERE e.status='effect_pending' AND NOT
       (${active} AND e.attempt_id=${attemptId} AND e.effect_kind IN ('agent_run','agent_resume')))::int AS pending,
     count(*) FILTER (WHERE e.status='settled')::int AS accepted,
@@ -91,6 +94,7 @@ export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, a
     acceptedEffects: accepted.map(row => ({ effect_id: String(row.id), status: String(row.status) })),
     acceptedTotal: Number(counts.accepted), truncated: size > rows.length, remaining: Math.max(0, size - rows.length),
     repairUsageStatus: repairBudget?.usage_status ?? null,
+    completionBlockingUnknown: Number(counts.completion_blocking_unknown),
   };
 }
 

@@ -29,6 +29,8 @@
 | [追溯矩阵](traceability.md) | 需求如何对应视图、决策、代码和验收？ |
 | [ADR 索引](adr/README.md) | 哪些取舍仍生效？哪些决定已被取代？ |
 
+平台故障隔离见 [NFR-REL-009](01-system-specification.md#nfr-rel-009-平台故障隔离)和[完成回执专题](../REPAIR_FEEDBACK_DONE_REPAIR.md)。
+
 ## 2. 权威归属与迁移表
 
 **代码、[schema](../../database/schema.sql)、[OpenAPI](../../apps/scheduler/src/openapi.ts) 与测试描述实现。已采纳 ADR 和规格描述要求。CI 运行与实测记录提供验证证据。** 文档描述错误时修文档；实现违反已采纳要求时登记缺陷，不改写要求迎合实现。

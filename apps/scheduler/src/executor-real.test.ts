@@ -112,7 +112,9 @@ test("completion diagnostic records persisted tool category and host rejection w
   const error = recorder.missingCompletionError();
   assert.match(error.message, /^AGENT_COMPLETION_UNOBSERVED:/);
   assert.match(error.message, /diagnostic=persisted/);
-  assert.match(error.message, /未观察到完成不等于没有提交/);
+  assert.match(error.message, /Scheduler 未观察到已接受的完成提交/);
+  assert.match(error.message, /检查原完成回执和 Job 证据/);
+  assert.match(error.message, /不得更换 key 重放或重置额度/);
 });
 
 test("completion diagnostic capture failure remains explicit and never authorizes replay", async () => {
@@ -493,8 +495,8 @@ test("deferred Hub terminal events preserve decision-before-done ordering", () =
   });
 
   assert.deepEqual(events.map((event) => event.type), ["hub_decision", "done"]);
-  assert.deepEqual((events[0]?.payload as { intents?: unknown[] }).intents, [intent]);
-  assert.equal((events[1]?.payload as { summary?: string }).summary, "Hub completed");
+  assert.deepEqual((events[0]?.payload as { intents?: unknown[] } | undefined)?.intents, [intent]);
+  assert.equal((events[1]?.payload as { summary?: string } | undefined)?.summary, "Hub completed");
 });
 
 test("deferred Hub and Worker terminal events preserve an exact 8192-byte summary", () => {
@@ -884,7 +886,7 @@ test("real fact ingress forwards Artifact input to Scheduler convergence", async
       accepted.push(event);
     },
   );
-  assert.deepEqual((accepted[0]?.payload as { artifact?: unknown }).artifact, artifact);
+  assert.deepEqual((accepted[0]?.payload as { artifact?: unknown } | undefined)?.artifact, artifact);
 });
 
 test("real fact ingress rejects malformed verification before convergence", async () => {

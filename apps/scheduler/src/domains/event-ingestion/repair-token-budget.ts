@@ -1,6 +1,7 @@
 import { continuationBudgetScope } from "../job-control/continuation-budget.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { readRepairGenerationOwner } from "../job-attempt/repair-generation.js";
 
 export type RepairTokenBudget = {
@@ -27,7 +28,7 @@ type RepairReceiptPayload = {
   execution_deadline?: string | null;
   attempt_id?: string;
 };
-type BudgetUsageRow = { status: string; settlement_status: string | null; total_tokens: unknown };
+type BudgetUsageRow = { status: string; settlement_status: string | null; total_tokens: unknown; accounting_pending?: boolean };
 type BudgetOwner = { attempt_id: string | null; generation_ref: string | null; deadline: string | null };
 
 /** Single composition point so the batch and single reads cannot drift apart. */
@@ -35,43 +36,62 @@ function composeRepairTokenBudget(
   receipt: BudgetReceipt,
   usageRows: readonly BudgetUsageRow[],
   owner: BudgetOwner,
-): RepairTokenBudget {
+): { budget: RepairTokenBudget; onlyAccountingPending: boolean } {
   const payload: RepairReceiptPayload = receipt.payload_json;
   const limit = payload.repair_token_limit;
   let known = 0;
   let state: RepairTokenBudget["usage_status"] = "known";
+  let hasOtherUnsettledUsage = false;
   for (const row of usageRows) {
     if (row.status === "effect_pending" && row.settlement_status == null) {
       if (state !== "unknown") state = "pending";
-    } else if (row.status !== "settled" || row.settlement_status !== "settled") state = "unknown";
+      hasOtherUnsettledUsage = true;
+    } else if (row.status !== "settled" || row.settlement_status !== "settled") {
+      state = "unknown";
+      hasOtherUnsettledUsage ||= row.accounting_pending !== true;
+    }
     if (row.settlement_status === "settled") {
       const count = Number(row.total_tokens);
-      if (!Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(known + count)) state = "unknown";
-      else known += count;
+      if (!Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(known + count)) {
+        state = "unknown";
+        hasOtherUnsettledUsage = true;
+      } else known += count;
     }
   }
   const cap = typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0 ? limit : null;
-  return { receipt_ref: String(receipt.event_id), attempt_id: owner.attempt_id ?? "",
+  const budget: RepairTokenBudget = { receipt_ref: String(receipt.event_id), attempt_id: owner.attempt_id ?? "",
     generation_ref: owner.generation_ref,
     deadline: owner.deadline && payload.execution_deadline
       ? new Date(Math.min(Date.parse(owner.deadline), Date.parse(payload.execution_deadline))).toISOString()
       : owner.deadline ?? payload.execution_deadline ?? null, limit_tokens: cap, known_tokens: known,
     remaining_tokens: state === "known" && cap !== null && cap > 0 ? Math.max(0, cap - known) : null, usage_status: state };
+  return { budget, onlyAccountingPending: state === "unknown" && !hasOtherUnsettledUsage };
 }
 
-/** Caller holds the Job lock. Costs are a projection of the existing ledger, never a second balance. */
-export async function readRepairTokenBudget(db: typeof sql, jobId: string): Promise<RepairTokenBudget | null> {
+/** 用量状态和余额始终反映真实账本。仅完成校验使用例外条件。 */
+async function readRepairTokenBudgetAssessment(db: typeof sql, jobId: string) {
   const { jobIds, rootId } = await continuationBudgetScope(db, jobId);
   const [first] = await db<BudgetReceipt[]>`SELECT event_id,payload_json FROM events WHERE job_id=ANY(${jobIds}::uuid[])
     AND type='control_receipt' AND payload_json->>'operation'='mark_job_done'
     AND payload_json->>'status'='rejected' ORDER BY created_at,id LIMIT 1`;
   if (!first) return null;
-  const rows = await db<BudgetUsageRow[]>`SELECT e.status,l.settlement_status,l.total_tokens FROM job_attempt_effects e
+  const rows = await db<BudgetUsageRow[]>`SELECT e.status,l.settlement_status,l.total_tokens,
+    (${gatewayUsageAwaitingVerification(db)} AND l.project_id=j.project_id) AS accounting_pending FROM job_attempt_effects e
+    JOIN jobs j ON j.id=e.job_id
     LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
     WHERE e.job_id=ANY(${jobIds}::uuid[]) AND e.effect_kind='gateway_model_request'
     AND e.intent_json->>'repair_receipt_ref'=${String(first.event_id)}`;
   const owner = await readRepairGenerationOwner(db, rootId, String(first.payload_json.attempt_id));
   return composeRepairTokenBudget(first, rows, owner);
+}
+
+/** 调用方持有 Job 锁。返回账本投影，不暴露完成例外。 */
+export async function readRepairTokenBudget(db: typeof sql, jobId: string): Promise<RepairTokenBudget | null> {
+  return (await readRepairTokenBudgetAssessment(db, jobId))?.budget ?? null;
+}
+
+export async function readCompletionRepairTokenBudget(db: typeof sql, jobId: string) {
+  return readRepairTokenBudgetAssessment(db, jobId);
 }
 
 /**
@@ -117,7 +137,7 @@ export async function readRepairTokenBudgets(db: typeof sql, jobIds: readonly st
     usages.filter(row => row.receipt_ref === receipt.event_id), {
       attempt_id: receipt.generation_ref ? receipt.owner_attempt_id : receipt.payload_json.attempt_id ?? null,
       generation_ref: receipt.generation_ref, deadline: receipt.generation_deadline,
-    })]));
+    }).budget]));
   for (const member of members) {
     const budget = byRoot.get(String(member.root_id));
     if (budget) budgets.set(String(member.requested_id), budget);
@@ -135,9 +155,14 @@ export function boundRepairOutput(body: unknown, path: string, remaining: number
     throw new RepairTokenBudgetError("REPAIR_PROTOCOL_UNSUPPORTED", "Repair requires a supported JSON model request");
   }
   const normalized = path.replace(/^\/?(?:v1\/)?/u, "");
-  const field = normalized === "messages" || normalized === "completions" ? "max_tokens"
-    : normalized === "chat/completions" ? "max_completion_tokens" : normalized === "responses" ? "max_output_tokens" : null;
-  if (!field) throw new RepairTokenBudgetError("REPAIR_PROTOCOL_UNSUPPORTED", "Repair usage is unsupported for this upstream protocol");
+  let field: string;
+  switch (normalized) {
+    case "messages":
+    case "completions": field = "max_tokens"; break;
+    case "chat/completions": field = "max_completion_tokens"; break;
+    case "responses": field = "max_output_tokens"; break;
+    default: throw new RepairTokenBudgetError("REPAIR_PROTOCOL_UNSUPPORTED", "Repair usage is unsupported for this upstream protocol");
+  }
   const input = body as Record<string, unknown>;
   if ((input.n !== undefined && input.n !== 1) || (input.best_of !== undefined && input.best_of !== 1)
     || (normalized === "completions" && typeof input.prompt !== "string")) {
@@ -166,16 +191,17 @@ export function boundRepairOutput(body: unknown, path: string, remaining: number
 }
 
 /** Pending effects reserve the entire remaining allowance until authoritative settlement. */
-export function assertRepairTokenBudget(budget: RepairTokenBudget | null, newRequest: boolean): void {
+export function assertRepairTokenBudget(budget: RepairTokenBudget | null, newRequest: boolean, onlyAccountingPending = false): void {
   if (!budget) return;
   if (budget.deadline && Date.parse(budget.deadline) <= Date.now()) throw new RepairTokenBudgetError(
     "REPAIR_DEADLINE_EXHAUSTED", "Original completion repair deadline exhausted; stop this execution", budget);
-  if (budget.usage_status !== "known") throw new RepairTokenBudgetError(
+  const completionAccountingException = !newRequest && onlyAccountingPending && budget.usage_status === "unknown";
+  if (budget.usage_status !== "known" && !completionAccountingException) throw new RepairTokenBudgetError(
     budget.usage_status === "pending" ? "REPAIR_USAGE_PENDING" : "REPAIR_USAGE_UNKNOWN",
     "Repair usage is not settled; reconcile the existing request before continuing", budget);
   if (newRequest && budget.limit_tokens === null) throw new RepairTokenBudgetError(
     "REPAIR_TOKEN_LIMIT_UNCONFIGURED", "The frozen repair policy does not permit model requests", budget);
-  if (budget.remaining_tokens === 0) throw new RepairTokenBudgetError(
+  if (budget.limit_tokens && budget.known_tokens >= budget.limit_tokens) throw new RepairTokenBudgetError(
     "REPAIR_TOKEN_EXHAUSTED", "Repair token allowance exhausted; stop and request human intervention", budget);
 }
 

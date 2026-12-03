@@ -3,7 +3,8 @@ import path from "node:path";
 import { validateContextState, type ContextState } from "@deepsonar/runtime-sandbox";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "../../control-input.js";
 import { sql } from "../../db.js";
-import { classifyEffect } from "./reconcile-effects.js";
+import { classifyEffect, type EffectEvidence } from "./reconcile-effects.js";
+import { SETTLED_GATEWAY_USAGE_COUNT_SQL } from "./gateway-usage-evidence.js";
 import {
   ATTEMPT_MAX_STATE_BYTES,
   ATTEMPT_MAX_ERROR_CHARS,
@@ -379,7 +380,7 @@ SELECT e.id::text AS id,
        e.effect_kind,
        a.status AS attempt_status,
        coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
-       (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id) AS usage_rows,
+       ${SETTLED_GATEWAY_USAGE_COUNT_SQL} AS usage_rows,
        (SELECT n.id::text FROM canvas_nodes n WHERE n.job_id = e.job_id ORDER BY n.id LIMIT 1) AS canvas_node_id
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
@@ -391,7 +392,7 @@ ORDER BY e.created_at, e.id`;
  * Settle only what the interrupt itself proves, and keep everything else `unknown`.
  *
  * Positive evidence only:
- *   - `gateway_model_request` with recorded usage rows — the upstream call happened;
+ *   - `gateway_model_request` with settled usage from the exact Job and Attempt;
  *   - `canvas_delivery` with a node that already exists — the write happened.
  *
  * Deliberately not settled here:
@@ -413,7 +414,7 @@ export async function settleInterruptedEffects(
     // Human-wait sandbox destruction does not stop a Scheduler-owned upstream
     // request. Its original writer can still settle it after the run exits.
     if(options.preservePendingGatewayRequests && row.effect_kind==='gateway_model_request') continue;
-    const evidence = {
+    const evidence: EffectEvidence = {
       id: String(row.id),
       effectKind: String(row.effect_kind),
       attemptStatus: row.attempt_status === null || row.attempt_status === undefined ? null : String(row.attempt_status),

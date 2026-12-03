@@ -4,6 +4,7 @@ import test from "node:test";
 import postgres from "postgres";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { MigrationConnection } from "./migration-runner.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 test("repair tokens use durable Gateway accounting across rejection, restart, concurrency and unknown outcomes", { skip: !databaseUrl }, async () => {
@@ -23,17 +24,21 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
   const { freezeGatewayProviderBinding } = await import("./gateway-provider-binding.js");
   const upstream = Fastify(), app = Fastify();
   let calls = 0, responseTokens = 6, responseStatus = 200, malformed = false;
-  let responseSequence: Array<{ status: number; tokens: number }> = [];
+  let disconnect = false;
   let lastOutputLimit: unknown;
   let entered: (() => void) | undefined, release: Promise<void> | undefined;
   upstream.post("/v1/chat/completions", async (req, reply) => {
     lastOutputLimit = (req.body as Record<string, unknown>).max_completion_tokens;
-    const response = responseSequence.shift() ?? { status: responseStatus, tokens: responseTokens };
-    reply.code(response.status);
+    reply.code(responseStatus);
     calls++; entered?.(); await release;
+    if (disconnect) {
+      reply.hijack();
+      reply.raw.destroy();
+      return;
+    }
     return malformed ? { choices: [{ message: { content: '{"usage":{"total_tokens":0}}' } }] }
       : { object: "chat.completion", choices: [{ index: 0, finish_reason: "stop", message: { content: "fixture" } }],
-        usage: { prompt_tokens: response.tokens, completion_tokens: 0, total_tokens: response.tokens } };
+        usage: { prompt_tokens: responseTokens, completion_tokens: 0, total_tokens: responseTokens } };
   });
   try {
     await migrate(); await upstream.listen({ port: 0, host: "127.0.0.1" });
@@ -257,6 +262,28 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     const beforeFailure = calls; await failed.request(); await failed.settle(1); responseStatus = 200;
     assert.equal(calls, beforeFailure + 1, "repair performs one upstream attempt, not hidden potentially billable retries");
     assert.equal((await failed.read())?.usage_status, "unknown");
+    assert.equal((await failed.request()).json().error.type, "REPAIR_USAGE_UNKNOWN");
+    assert.equal((await failed.propose(1, "valid completion after upstream error")).statusCode, 200);
+    assert.equal((await failed.read())?.usage_status, "unknown");
+
+    const unlimitedRepair = await setup(0); await unlimitedRepair.propose(0, "x".repeat(8193));
+    responseStatus = 503;
+    assert.equal((await unlimitedRepair.request()).statusCode, 503);
+    await unlimitedRepair.settle(1); responseStatus = 200;
+    assert.equal((await unlimitedRepair.read())?.usage_status, "unknown");
+    const beforeUnlimitedDenial = calls;
+    assert.equal((await unlimitedRepair.request()).json().error.type, "REPAIR_USAGE_UNKNOWN");
+    assert.equal(calls, beforeUnlimitedDenial, "不限额修正也不得绕过原有调用准入");
+
+    const { readCompletionRecoveryEvidence } = await import("./domains/job-attempt/recovery.js");
+    const readRecovery = async (fixture: typeof unlimitedRepair) => {
+      const [job] = await sql`SELECT * FROM jobs WHERE id=${fixture.jobId}`;
+      return readCompletionRecoveryEvidence(sql, job, String(fixture.attempt.id));
+    };
+    const pendingAccounting = await readRecovery(unlimitedRepair);
+    assert.equal(pendingAccounting.repairUsageStatus, "unknown");
+    assert.deepEqual(pendingAccounting.blocking, { unknown: 1, pending: 0 });
+    assert.equal((await unlimitedRepair.propose(1, "用量待核实，提交有效结果")).statusCode, 200);
 
     const finiteOrdinary = await setup(0, 10); responseStatus = 503;
     const beforeFiniteFailure = calls;
@@ -266,36 +293,53 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal((await finiteOrdinary.request()).json().error.type, "JOB_TOKEN_USAGE_UNKNOWN");
     assert.equal(calls, beforeFiniteFailure + 1, "unknown finite usage blocks further upstream calls");
 
-    // Ordinary Job: the original upstream error is observable and its unknown cost remains durable.
-    const ordinaryRetry = await setup();
-    responseSequence = [{ status: 503, tokens: 0 }, { status: 200, tokens: 6 }];
-    const beforeRetry = calls;
-    const businessSuccess = await ordinaryRetry.request(); await ordinaryRetry.settle(1);
-    assert.equal(businessSuccess.statusCode, 503);
-    assert.equal(businessSuccess.json().choices[0].message.content, "fixture");
-    assert.equal(calls, beforeRetry + 1, "ordinary requests never hide a retry behind the original upstream error");
-    assert.equal(responseSequence.length, 1, "the would-be successful retry was never invoked");
-    responseSequence = [];
-    const [uncertainCost] = await sql`SELECT l.total_tokens,l.settlement_status,e.status AS effect_status
+    const disconnected = await setup();
+    const beforeDisconnect = calls;
+    disconnect = true;
+    try { assert.equal((await disconnected.request()).statusCode, 502); }
+    finally { disconnect = false; }
+    await disconnected.settle(1);
+    assert.equal(calls, beforeDisconnect + 1, "网关不重发断线请求");
+    assert.equal((await disconnected.request()).statusCode, 200);
+    await disconnected.settle(2);
+    const readCost = () => sql`SELECT l.total_tokens,l.settlement_status,e.status AS effect_status
       FROM job_usage_ledger l JOIN job_attempt_effects e ON e.attempt_id=l.attempt_id AND e.effect_id=l.effect_id
-      WHERE l.job_id=${ordinaryRetry.jobId}`;
-    assert.equal(uncertainCost.total_tokens, "0", "retain observed usage without claiming an error response proves zero cost");
-    assert.equal(uncertainCost.settlement_status, "unknown"); assert.equal(uncertainCost.effect_status, "unknown");
-    const cannotSettle = await ordinaryRetry.propose(0, "business response received");
-    assert.equal(cannotSettle.json().error_code, "COMPLETION_EFFECT_UNKNOWN");
-    const [ordinaryJob] = await sql`SELECT status FROM jobs WHERE id=${ordinaryRetry.jobId}`;
-    assert.equal(ordinaryJob.status, "running", "uncertain cost does not overwrite business execution with failure or success");
-    const ordinaryRepairBudget = await ordinaryRetry.read();
-    assert.ok(ordinaryRepairBudget, "the governed completion refusal is durably recorded");
-    assert.equal(ordinaryRepairBudget.limit_tokens, 10);
-    assert.equal(ordinaryRepairBudget.known_tokens, 0, "earlier ordinary requests are not retroactively charged as repair");
-    assert.equal(ordinaryRepairBudget.remaining_tokens, 10);
-    assert.equal(ordinaryRepairBudget.usage_status, "known");
-    const [preservedCost] = await sql`SELECT l.total_tokens,l.settlement_status,e.status AS effect_status
-      FROM job_usage_ledger l JOIN job_attempt_effects e ON e.attempt_id=l.attempt_id AND e.effect_id=l.effect_id
-      WHERE l.job_id=${ordinaryRetry.jobId}`;
-    assert.deepEqual(preservedCost, uncertainCost, "recording a refusal never settles the earlier unknown effect or cost");
-    assert.equal(calls, beforeRetry + 1, "completion refusal and budget reads do not replay upstream requests");
+      WHERE l.job_id=${disconnected.jobId} ORDER BY l.request_no`;
+    const cost = await readCost();
+    assert.equal(cost[0].settlement_status, "unknown");
+    assert.equal(cost[0].effect_status, "unknown");
+    assert.equal(cost[1].settlement_status, "settled");
+    const summary = "后续模型请求成功，提交有效结果";
+    const key = randomUUID();
+    await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+      VALUES(${String(disconnected.attempt.id)},${disconnected.jobId},'fixture:delivery','canvas_delivery','unknown')`;
+    const mixed = await disconnected.propose(0, summary);
+    assert.equal(mixed.statusCode, 409, mixed.body);
+    assert.equal(mixed.json().error_code, "COMPLETION_EFFECT_UNKNOWN");
+    const mixedEvidence = await readRecovery(disconnected);
+    assert.deepEqual(mixedEvidence.blocking, { unknown: 2, pending: 0 });
+    assert.deepEqual(mixedEvidence.effects.map(effect => effect.effect_kind).sort(), ["canvas_delivery", "gateway_model_request"]);
+    await sql`UPDATE job_attempt_effects SET status='settled' WHERE job_id=${disconnected.jobId} AND effect_id='fixture:delivery'`;
+    const completed = await disconnected.propose(1, summary, key);
+    assert.equal(completed.statusCode, 200, completed.body);
+    assert.equal(completed.json().receipt_status, "persisted_deferred");
+    assert.deepEqual((await disconnected.propose(1, summary, key)).json(), completed.json());
+    const { completionDoneEventId } = await import("./domains/event-ingestion/completion-receipt.js");
+    const { createEventIngestionApplication } = await import("./domains/event-ingestion/application.js");
+    const ingestion = createEventIngestionApplication(sql, async () => {});
+    const done = { v: 1 as const, type: "done" as const, event_id: completionDoneEventId(disconnected.jobId, key), payload: { summary } };
+    assert.equal((await ingestion.ingestEvent(disconnected.jobId, done)).deduped, false);
+    assert.equal((await ingestion.ingestEvent(disconnected.jobId, done)).deduped, true);
+    const { settleAttemptTerminal } = await import("./domains/job-attempt/application.js");
+    await sql.begin(tx => settleAttemptTerminal(tx as unknown as typeof sql, disconnected.jobId, "succeeded", {}, "完成回归"));
+    const { reconcileJobEffects, runEffectReconcile } = await import("./domains/job-attempt/reconcile-effects-runner.js");
+    const migration = sql as unknown as MigrationConnection;
+    const reconcile = await reconcileJobEffects(migration, disconnected.jobId, "fixture:job");
+    assert.equal(reconcile.applied, 0);
+    assert.deepEqual(reconcile.remainingKinds, ["gateway_model_request"]);
+    await runEffectReconcile(migration, { action: "apply", operation_id: "fixture:global" });
+    assert.deepEqual(await readCost(), cost, "完成和后台对账均保留缺少证据的账目");
+    assert.equal(calls, beforeDisconnect + 2, "完成提交不会重发模型请求");
 
     const ordinaryZero = await setup(); responseTokens = 0;
     assert.equal((await ordinaryZero.request()).statusCode, 200); await ordinaryZero.settle(1);

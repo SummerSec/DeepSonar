@@ -29,6 +29,17 @@ test("repair freezes zero as unlimited and does not reinterpret historical close
   }
 });
 
+test("完成例外保留原用量状态、调用准入、已耗尽额度和截止时间", () => {
+  const unverified = budget({ usage_status: "unknown", known_tokens: 6, limit_tokens: 10 });
+  assert.doesNotThrow(() => assertRepairTokenBudget(unverified, false, true));
+  assert.equal(unverified.usage_status, "unknown");
+  assert.throws(() => assertRepairTokenBudget(unverified, false), { code: "REPAIR_USAGE_UNKNOWN" });
+  assert.throws(() => assertRepairTokenBudget(unverified, true, true), { code: "REPAIR_USAGE_UNKNOWN" });
+  assert.throws(() => assertRepairTokenBudget({ ...unverified, usage_status: "pending" }, false, true), { code: "REPAIR_USAGE_PENDING" });
+  assert.throws(() => assertRepairTokenBudget({ ...unverified, known_tokens: 10 }, false, true), { code: "REPAIR_TOKEN_EXHAUSTED" });
+  assert.throws(() => assertRepairTokenBudget({ ...unverified, deadline: "2000-01-01T00:00:00Z" }, false, true), { code: "REPAIR_DEADLINE_EXHAUSTED" });
+});
+
 test("unlimited output keeps caller caps and requests authoritative streaming usage", () => {
   const input = { messages: [], stream: true };
   assert.deepEqual(boundRepairOutput(input, "v1/chat/completions", null), {

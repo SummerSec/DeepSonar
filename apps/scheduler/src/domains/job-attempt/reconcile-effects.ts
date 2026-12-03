@@ -29,7 +29,7 @@ export interface EffectEvidence {
   readonly attemptStatus: string | null;
   /** `jobs.sandbox_id` (or the attempt's own sandbox id). */
   readonly sandboxId: string | null;
-  /** `job_usage_ledger` rows attributed to this attempt/effect. */
+  /** 同项目、Job、Attempt 和 effect 的已结算用量行数。 */
   readonly usageRows: number;
   /** Id of the canvas node delivered by this effect, when the platform recorded one. */
   readonly canvasNodeId: string | null;

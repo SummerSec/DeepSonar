@@ -62,7 +62,7 @@ test("unknown-effect feedback preserves key/revision/bounds and reports omitted 
     status: "needed", code: "COMPLETION_EFFECT_UNKNOWN", receipt_ref: project, first_observed_at: "2026-11-03T00:00:00.000Z",
     deadline: "2026-11-03T01:00:00.000Z", wake_limit: 3, wakes_used: 2, blocking: { unknown: 1, pending: 1 }, effects: [], truncated: true, remaining: 2 };
   const evidence: CompletionRecoveryEvidence = { sha256: sha, blocking: state.blocking, effects: [],
-    acceptedEffects: [{ effect_id: attempt, status: "settled" }], acceptedTotal: 40, truncated: true, remaining: 2, repairUsageStatus: "unknown" };
+    acceptedEffects: [{ effect_id: attempt, status: "settled" }], acceptedTotal: 40, truncated: true, remaining: 2, repairUsageStatus: "unknown", completionBlockingUnknown: 1 };
   const feedback = completionRecoveryFeedback({ key: job, revision: 4, repairAttempt: 5, remainingAttempts: 3,
     state, evidence, remainingTokens: null, remainingWallTime: 10 });
   assert.equal(feedback.category, "unknown_external_effect");
