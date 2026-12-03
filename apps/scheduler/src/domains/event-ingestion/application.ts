@@ -120,12 +120,17 @@ class RetryCanvasResolution extends Error {
 
 const MAX_INGEST_LOCK_ATTEMPTS = 3;
 
-/** Canvas hint drift plus Postgres lock conflicts are retryable; other errors fail closed. */
+/**
+ * Canvas hint drift plus Postgres lock/serialization conflicts are retryable; other errors fail closed.
+ *
+ * #1431：序列化失败（40001）与死锁（40P01）、锁不可用（55P03）同属 `isRetryableDatabaseConflict`
+ * 的可重试集合，本层是事件写入唯一的冲突重试层，必须与共享集合一致，否则 40001 会直接冒泡。
+ */
 export function isRetryableCanvasLockError(error: unknown): boolean {
   if (error instanceof RetryCanvasResolution) return true;
   if (!error || typeof error !== "object" || !("code" in error)) return false;
   const code = String((error as { code?: unknown }).code);
-  return code === "40P01" || code === "55P03";
+  return code === "40P01" || code === "55P03" || code === "40001";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
