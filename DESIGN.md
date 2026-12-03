@@ -1,7 +1,7 @@
 # DeepSonar Design
 
-> **状态**：当前主线 as-built 执行摘要与演进边界（实现状态、工程验收与未交付质量项严格分离）
-> **同步日期**：2026-11-27
+> 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
+> 同步日期：2026-12-03
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -81,7 +81,8 @@ Canvas  1 ── * Job
 Job     1 ── * Attempt / events / effects / artifacts / evidence
 Finding * ── 1 Project + Job + optional Canvas node + optional Artifact
 Finding 1 ── * verification rounds
-Canvas  1 ── * task reports / finding research runs / dedupe clusters
+Canvas  1 ── * task reports / finding research runs
+Project 1 ── * finding dedupe clusters
 ```
 
 | 实体 | 当前语义 |
@@ -118,9 +119,11 @@ Canvas  1 ── * task reports / finding research runs / dedupe clusters
 - **Capability Pack（`deepsonar.capability-pack/v1`）**：定义于 [`packages/shared-types/src/capability-pack.ts`](packages/shared-types/src/capability-pack.ts)，声明 `id`/版本/scope/不可变 `sha256`、输入输出 schema、`platform_tools`、出网、预算、`correctable`/replay 策略与可选 evaluator。已落地只读目录投影与 Job 级发现操作（`list_capabilities` / `search_capabilities` / `describe_capability` / `validate_composition` / `preview_materialization`）；`deepsonar-management` 亦可被发现。**发现不是授权**，模型不得借 Manifest 或 `pull_skill` 扩大工具、凭据、镜像、`allow_egress` 或项目范围。task/session Pack 持久化生命周期、评估晋升与跨任务推荐尚未落地。
 - **Language Server 模块（`deepsonar.language-server-capability/v1`）**：首期登记 `language-server.clangd`，经 Hub `language_server_capability_id` 提案并由 Scheduler 校验镜像与 `compile_commands.json` 前置后冻结进快照；受控有界适配器位于 `agent-harness/language-server-adapter.mjs`。禁止 Agent 任务内安装或静默回退 raw `clangd`，不可用返回 `capability_unavailable`。
 - **General CLI 模块（`deepsonar.cli-capability/v1`，#611 / #718）**：登记 `rg`/`jq`/`git`/`file`/`sha256sum`/`timeout`/`archive.extract` 等基础工具（`fd`/`yq`/`patch.diff` 默认不可用），以及 `deepsonar-reverse` 专属的 `binary.rea.cli`（钉死 REA CLI + Ghidra，CLI-only，见 [REA 专题](docs/REA_CLI_CAPABILITIES.md)）。Hub 通过 `cli_capability_ids` 提案，Scheduler 准入冻结；CLI 输出固定 `is_finding: false`，仅作 Evidence/Fact 输入。
-- **项目知识 Memory / Skill（#752 / #777 / #778 / #903 / #1197 / #1219 / #1283 / ADR 0024）**：
-  - 项目 Memory 与 Skill 具有不可变版本、独立 6×2 试验/审查与持久 receipt/work；项目 Skill 默认私有，来源项目仅可授权指定精确版本（不含来源 Memory/Evidence 或未来版本）。Job 冻结目录与实时撤销取交集，禁用后重启用不恢复旧 Job 权限。
-  - **显式沉淀与旧自动登记退役（#1197 / #1219 / #1283）**：自 [#1283](https://github.com/SummerSec/DeepSonar/pull/1283)（#1219 第四阶段第二步）起，**业务 Job 终态已停止自动登记知识来源**，不再向旧采集链产生新的 `project_knowledge_work`。当前普通知识通过任务会话收尾显式沉淀（授权业务 Agent 提交有证据的 Memory/Skill 建议，Memory 直接入库供后续任务按冻结目录检索，Skill 候选留在画布末尾节点由有写权限操作者择一送独立评测，见 [#1197](docs/PROJECT_KNOWLEDGE.md#任务会话收尾1197)）与用后必评（`record_knowledge_feedback` 仅记录持久反馈 `{usage_ref, state:"recorded"}`）流转。旧的批量整理与唤醒链（[ADR 0024](docs/architecture/adr/0024-project-knowledge-batching-admission.md)）**仅继续收尾切换前已登记的存量来源与在途 work**，待确认无消费方后按 #1219 第四阶段第三步整体移除（详见[自动来源登记的退役](docs/PROJECT_KNOWLEDGE.md#自动来源登记的退役1219-第四阶段第二步2026-11-25)）。
+- **项目知识 Memory / Skill**（[专题](docs/PROJECT_KNOWLEDGE.md)）：保存不可变版本和作者来源。独立试验、审查与持久回执管理候选。跨项目仅共享获准的精确 Skill 版本，不共享来源 Memory、Evidence 或未来版本。Job 冻结目录与实时撤销取交集；重新启用不恢复旧 Job 权限。
+  - **显式沉淀与采集退役（#1197 / #1219）**：授权业务 Agent 在[任务收尾](docs/PROJECT_KNOWLEDGE.md#任务会话收尾1197)提交有证据的建议。Memory 直接入库；Skill 留在任务候选中，由有权限的操作员选送独立评测。业务 Job 不再自动登记来源，旧批量整理、领取与唤醒链已删除。`GET /projects/:id/knowledge/backfill` 只读历史记录，不判定资格、不触发整理。
+  - **人类维护与卡片（#1256）**：持 `projects:write` 的操作员可直接新建、修订、下架与恢复符合条件的条目。版本记录真实作者和修订原因，不伪造 Job/Attempt。卡片接口投影版本摘要、反馈与资格，详见[维护入口](docs/PROJECT_KNOWLEDGE.md#人类维护入口12562026-11-26)与[卡片投影](docs/PROJECT_KNOWLEDGE.md#项目知识卡片投影12562026-11-24)。
+  - **环境与用后必评（#1308 / #1321）**：按 Job 冻结的目标软件与版本检索。明确不适用的条目不返回；无法确认时标 `applicability: unknown`，不当作通用知识。`record_knowledge_feedback` 仅登记精确版本的反馈回执，不启动整理。卡片、版本列表与版本详情的接口区分阅读和有证据的显式采纳；统计不可用时不报零。
+  - **可恢复自动下架（#1321）**：Scheduler 按全局阈值处理闲置或有证据的已采纳负评。仅阅读或建议下架不触发负评门。下架停止新任务推荐，保留历史和审计；符合条件的条目可在宽限期恢复。详见[按版本评价与自动下架](docs/PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
   - **条件建议与离线工具**：`suggest_project_skills` / `record_skill_choice` 提供当前项目 Skill 精确版本条件匹配与选择声明（[Skill 建议专题](docs/SKILL_SUGGESTIONS.md)）；离线能力证据审计见 [`agent-harness/capability-evidence/README.md`](agent-harness/capability-evidence/README.md)，离线适用 preflight 见 [`agent-harness/capability-applicability/README.md`](agent-harness/capability-applicability/README.md)，独立研究协议见 [`agent-harness/knowledge-live/STUDY.md`](agent-harness/knowledge-live/STUDY.md)。真实模型知识收益仍为 `unknown` / 未实测。详见 [PROJECT_KNOWLEDGE.md](docs/PROJECT_KNOWLEDGE.md)（含 [拒绝反馈切片](docs/PROJECT_KNOWLEDGE.md#knowledgeskill-拒绝反馈903-切片)）。
 
 ### 4.1.3 Agent Runtime Profile（#613）与 Pi 会话观测记忆（#815）
@@ -195,17 +198,21 @@ Task Report / Finding Report / SARIF 导出 / 人工处置
 - **证据留存追踪与用途投影（#1019）**：确认记录的 `fact_evidence_trace` 通过 Artifact `source_event` 精确绑定来源 Attempt 并核验留存真实字节（`execution_assurance:not_attested` / `retained_bytes_verified`，不执行命令，详见 [EVIDENCE_TRACE.md](docs/EVIDENCE_TRACE.md)）；Fact 展示区分过程观察、关联证据与实际采纳证据（[事实用途](docs/EVIDENCE_TRACE.md#事实用途与待处理投影1019)）。
 - **三独立状态机与收敛保护（#890 / #1133 / #1206）**：
   - Fact `verification_status`、Finding `verify_status` 与人工 `disposition` 相互独立；人工不可直接改 `confirmed` 或把 rejected Fact 升为 `verified`。人工 `disposition=duplicate` 须绑定同项目 `duplicate_of`，单列聚合不改写 `verify_status`（#1206）。
+  - **人工确认漏洞存在（#1264）**：有 `findings:write` 的操作员可记录 `confirmed_vuln`，无需平台技术验证先通过，也不改写 `verify_status`。处置与追加证据同事务记入审计；有 `tasks:read` 的读者才能查看逐次处置与对应证据。[接口规格](docs/architecture/09-interface-specs.md#人工确认漏洞存在1264)。
   - 具有 `findings:write` 权限的操作者可对 `needs_human` 的 Finding 以 CAS 显式记录无定论技术收口（新增终结轮次并同事务写审计，见[人工结束技术验证](docs/architecture/09-interface-specs.md#人工结束技术验证1133)）；补证入口复用画布设备要求冻结，无进展刹车尊重配置开关（[运行时规则](docs/architecture/06-runtime-view.md#verify-补证无进展开关1133)）。
   - Hub 证据唤醒按门禁指纹边沿触发（从未有过证据的 pending 必唤醒）；停滞未收口按原因分类收敛（#890）：预算/取消/停滞/陈旧/未知原因归 `inconclusive`（未知计入 `deepsonar_verify_policy_gap_total`），仅能力边界升级 `needs_human`，并写入 `paused_reason=verify_unclosed:…`，禁止静默停机。
 
 ### 6.2 Research
 
 - **假设循环与已知性（#579 / #581）**：`research.hypothesis_loop` v1 支持正向论据、替代解释、保护条件、反例与父命题派生；「未找到反证」≠ `confirmed`。known issue 在 pinned revision 仍受影响时不得自动降级；覆盖率须有可解释分母。
-- **只读辅助层**：Scheduler 按有界批次做语义聚类，维护 canonical anchor、重复关系、`dedupe_reason` 与相对 `priority_score`（注意力分配而非 severity），不改 `verify_status`、severity 或报告收敛。写失败须显式记录并用 savepoint 隔离，不得回滚主 Finding/Report 写入；读取入口 `GET /canvases/:id/finding-research`。
+- **项目级聚类（#1294 / #1318）**：同项目跨 Canvas 的重复 Finding 共用 canonical anchor，原始 Finding 与证据保留。画布接口 `GET /canvases/:id/finding-research` 只投影本画布成员引用的组。相似度保留 CJK 文本，按相邻双字切分（单字保留）。标题和摘要无共同词元时，同文件、同类别也不得单独触发合并。
+- **只读辅助层**：`dedupe_reason` 和相对 `priority_score` 用于研究排序，不改 severity、`verify_status` 或报告收敛。写失败须显式记录并用 savepoint 隔离，不回滚主 Finding/Report 写入。
 
 ### 6.3 Projection
 
 Finding 变为 `confirmed` 后生成冻结输入的 Finding Report，Canvas 收敛后生成版本化 Task Report；相同输入幂等、输入变化追加版本，失败不改写内部事实。Task Report 覆盖门逐项核对精确唯一 Finding ID 位于正确状态二级章节，缺项/错栏/重复/数值失真时由冻结输入生成确定性完整模板（不受模型 `summary` 字节上限限制）。
+
+**任务总报告先给结论，再给依据（#1250 / #1251）**：平台结果摘要、审计摘要、原始投影全部置于模型或外部正文之前。未知不写成失败。Markdown 下载与网页按同一正文顺序读取。不可信正文尾部未闭合时，不会吞掉前面的可信区块。见[接口规格](docs/architecture/09-interface-specs.md#任务总报告的读者口径125012512026-11-24)。
 
 ---
 
@@ -248,6 +255,8 @@ pending → claimed → provisioning → running → succeeded
 ### 8.1 配置优先级、提示词组合与凭据先行解析（#594 / #690 / #697 / #757 / #914 / #966 / #1002 / #1078）
 
 - **优先级与只收紧**：固定 **Job > 角色/项目 > 平台 > env 引导**；项目对 `sandbox_limits` / `platform_tools` / `runtime_knobs` 只取 min/AND 收紧，不放宽安全硬门（#697）。所有创建入口（含 retry、自动 Hub、Verify、补证、Report）统一冻结 `agent_snapshot_json`，缺损历史快照不自动回退当前配置，仅在可信无效果前提下允许显式 `rerun-current`（[#943/#948](docs/AGENT_REPAIR_LIFECYCLE.md#创建入口补齐与缺损快照诊断943--948)）。
+- **目标环境（#1320）**：创建任务时可声明目标软件与版本；显式值优先，否则使用项目默认值。目标环境冻结到 Canvas 与 Job 快照，供知识检索使用。无默认值时保留未声明；项目默认读取失败时拒绝创建，不用历史环境猜测。见[目标环境读取](apps/scheduler/src/domains/project-task/project-environment.ts)与[知识过滤](docs/PROJECT_KNOWLEDGE.md#按适用软件版本检索1219)。
+- **终态快照归档第一阶段（#1313）**：已接线的终态路径在状态事务内将 `jobs.agent_snapshot_json` 归档至 `job_snapshots`；仅在摘要变化时刷新归档。读路径仍使用 `jobs`，未回填历史终态。镜像自动撤销路径不写归档，归档不能当作完整终态历史。见[归档实现](apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts)与[数据库基线](database/schema.sql)。
 - **提示词组合（`prompt.composition` v1，#594）**：平台必需协议恒纳入不可覆盖；业务顺序为 **任务派发 → 项目 RoleConfig → 全局默认**；记录各层版本、摘要与注入通道（CLI 不支持则拒绝），自然语言不扩权。
 - **账号 × CLI 排他绑定与凭据先行解析（#690 / #757 / #1078）**：
   - `llm_provider` 必须声明排他 `agent_cli`（写入、项目目录、候选解析、快照/readiness 四层 fail closed）；`role_credentials` / `batch-bind` 已删。
@@ -259,6 +268,7 @@ pending → claimed → provisioning → running → succeeded
 ### 8.2 Model Gateway 透明传输与凭据防泄（#923 / #1032 / #1082 / #1097 / #1230 / #1252）
 
 - **透明原字节传输（#923 / ADR 0017）**：新 Job 冻结非秘密 provider 配置摘要（支持 secret-only 轮换，目标或业务头变更拒绝）；已授权请求保持原方法/路径/头/body，认证、目标、framing 与逐跳连接策略（[#1097](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的逐跳连接策略1097)）由内核控制，响应/SSE 原字节流式转发，usage 旁路观察。Pi 与 DSH 通过原生/锁版本 SDK hook 逐次协商预算；Claude Code 保留启动/resume 原生上限，运行中余额不足直接拒绝提示（用户已接受此限制）。
+- **额度咨询与结算探针（#1260 / #1262）**：`GET /gateway/_allowance` 只投影所需快照字段，不锁 Job/Attempt/token 行，也不预留额度。正式模型请求仍在锁内重新准入。Pi 结算探针收到 `404` 时按无证据处理：不得据此重试，也不将其转成 Job 终态错误。详见[Gateway 接口](docs/architecture/09-interface-specs.md#model-gateway)和[探针与日志](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的访问日志1262)。
 - **结算时序、用量诊断与同 Job 恢复（#1002 P1-9 / #1082 / #1230 / #1252）**：
   - 结算回执按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` 唯一持久身份查询（[#1230](docs/architecture/09-interface-specs.md#model-gateway)）；未压缩 Responses SSE 完成块有界暂存至上游结束与账本落盘（[#1252](docs/MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)）；最终用量与安全形态诊断保留 ≤2 KiB 无秘密摘要（[#1082](docs/MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)）。
   - Gateway 503 仅在内核证实未启动时允许降级；Pi 同 Job 失败恢复仅对无内容且具 scoped Kernel `no-start` 证明的失败消费创建期冻结恢复许可，不退额度、不改 `never` replay policy（[Job-scoped 模型恢复](docs/MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9)）。
@@ -269,17 +279,20 @@ pending → claimed → provisioning → running → succeeded
 - **三大 CLI 适配器边界（[`packages/runtime-sandbox`](packages/runtime-sandbox)）**：
   - 平台控制操作采用 HTTP bootstrap 消除与 CLI 原生工具的提示歧义（[#1094](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#平台-operation-的-http-bootstrap1094)）；运行器失败保留结构化终态与进程/传输来源，严禁因已接受完成吞掉真实非零失败（仅 #1045 精确完成拒绝退出码窄例外，见 [runner failure provenance](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#runner-failure-provenance-919)）。
   - **Pi**：目录 ID 路由歧义在 provision 前以 `PI_MODEL_UNAVAILABLE` 失败；单次模型错误先等进程内部重试并按消息回滚失败输出（[#1072](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#pi-单次模型失败与内部重试边界1072)）；请求失败保留脱敏阶段/原因分类（[#1083](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#pi-请求失败诊断与分类1083)）；截断恢复（`length`）走同 Session 有界查询/压缩/短反馈而非通用 nudge（[PI_MODEL_BUDGET_RECOVERY.md](docs/PI_MODEL_BUDGET_RECOVERY.md)）；大输出按预算脱敏落盘并在 manifest 确认后支持按 hash + JSON Pointer 回读（[PI_RPC_PAYLOAD_LIMITS.md](docs/PI_RPC_PAYLOAD_LIMITS.md)）。
-  - **DSH**：锁定 `@deepseek-ai/dsh@0.2.1-rc.2` 完整 npm closure，唯一入口 `dsh --profile`（`deepsonar` profile 禁用 spine/UI/遥测/外部发现，Standard 用 native tools，PTC 用 `run_code`）；仅归档 `session.v4.jsonl`（历史 v0–v3 只读兼容）；有活跃子代理时不提前触发完成门；跨进程持久 resume 不支持，返回 `CONTEXT_RESUME_UNSUPPORTED`。
-  - **OpenSandbox 与 PTY（#1002 / #1088 / #1092 / #1143）**：SDK 1.2 + `wakeRetryEnabled=false` 保留 Scheduler 恢复权，托管 Docker 资源预检由 init gate 核验（[OPENSANDBOX_1_2_UPGRADE.md](docs/OPENSANDBOX_1_2_UPGRADE.md)）；provision 失败在清理前写有界无秘密 `job.provision_failed` 审计；PTY 仅凭有效退出帧判定退出码、终止诊断在本地连接清理前冻结（不混淆远端传输失败与宿主主动关闭；typed transport 错误码跨 runner/executor 保持稳定，不以 stderr 或错误名替代首因）（[#1088](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#opensandbox-pty-退出诊断1088)），进度消费协作让出事件循环保障 WebSocket Pong（[#1092](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#进度消费与-websocket-保活1092)），PTY 清理先撤旧凭据再有界销毁重核（[#1143](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，创建期冻结 Job 类型候选上限与有效 never，类型不授予重放权；新建显式离线候选须冻结身份/版本匹配当前注册实现、支持持久会话捕获与恢复的 Pi/Claude Code adapter（DSH、缺失或不匹配拒绝），且冻结共享资产数组明确为空（独立卷 generation 清理凭据尚未实现），才可由已认证管理员独立记录一次 checkpoint 续做许可，原快照/业务输入/身份与期限绑定（仅排除三个宿主运行时投影，创建时禁止传入），手动重跑作废，不允许重放旧 effect；自动 checkpoint 首片封存工作区与受限原生会话、绑定原 owner/许可/账本；宿主原始流和归档独立拒绝工具证据（含 Claude tools-used/progress 元数据），且原生 assistant 记录必须明确为 Pi stop / Claude end_turn（拒绝缺失、截断、错误等，不能使用人工投影改写后的 stop 证明完成；原生末条会话消息须为同一条投影后仍保留的 assistant，拒绝仅有用户输入、末尾用户输入或被投影丢弃的空/纯思考 assistant）；仅成功宿主审计、原 never Attempt/agent_run 与精确 sandbox 归属可形成候选，终态、残帧、解析异常及同进程恢复也阻断首批封存，持久运行活动投影出现即拒绝；材料读取本身重核 confirmed 清理、撤权/租约、受限会话与私有字节，拒绝未证明业务幂等的事件/效果及孤立用量，原 provision 精确匹配 Dispatcher 结算归属并明确记录无共享资产 generation（JSON null），Gateway 结算来源/总数与账本一致且累计计数有效，矛盾 unknown 仍拒绝，复用既有目的端文件恢复 primitive；内存 materializer 重核完整封存 schema、会话与文件字节，不产生后继权限或目的端写入，尚不启动新执行；消费及正向恢复由 [#1181](https://github.com/SummerSec/DeepSonar/issues/1181) 跟踪）。
+  - **DSH**：锁定完整 npm 依赖闭包，版本以 [`agent-harness/runtime-images.json`](agent-harness/runtime-images.json) 为准，唯一入口 `dsh --profile`（`deepsonar` profile 禁用 spine/UI/遥测/外部发现，Standard 用 native tools，PTC 用 `run_code`）；仅归档 `session.v4.jsonl`（历史 v0–v3 只读兼容）；有活跃子代理时不提前触发完成门；跨进程持久 resume 不支持，返回 `CONTEXT_RESUME_UNSUPPORTED`。
+  - **PTY 退出与清理（#1088 / #1092 / #1143 / #1339）**：仅有效退出帧证明退出码；在本地连接清理前冻结失败来源和连接时长，区分远端中断与宿主主动关闭。进度消费须给 WebSocket 保活让出事件循环。先撤销旧凭据，再按原 Job/Attempt/Sandbox 归属有界销毁和对账。诊断和清理成功都不构成续做授权。见[PTY 退出诊断](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#opensandbox-pty-退出诊断1088)与[精确对账](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
+- **OpenSandbox 准入与沙箱探活（#1002 / #1394）**：SDK 不自行重试唤醒，Scheduler 保有恢复权；托管 Docker 资源由 init gate 核验，provision 失败先写脱敏 `job.provision_failed` 审计再清理。私有文件协议先做有界只读探活，超期不进入凭据写入。探活失败单列 `host_unavailable`；写入结果未知时不自动重试。见 [OpenSandbox 专题](docs/OPENSANDBOX_1_2_UPGRADE.md)和[私有文件协议实现](packages/runtime-sandbox/src/private-job-files.ts)。
 - **镜像准入、退休、手册与运维（#724 / #726 / #754 / #952 / #964 / #979 / #992）**：
   - 镜像须来自已准入市场、按不可变 digest 执行；第三方经 `apps/image-admission` 扫描批准。基础镜像 CLI/OM npm closure、Debian 快照与原生资产按固定摘要冻结构建（[ADR 0018](docs/architecture/adr/0018-frozen-base-build-inputs.md)）；DSH/Pi OM 启动前核对镜像内治理代码（[#979](docs/RUNTIME_IMAGE_GOVERNANCE_979.md)）。
   - 退休镜像由共享精确 key 策略阻断回流、登记、启用与新执行，历史快照不改写（[#952/#964](docs/DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)）。
   - 每个官方镜像须携带覆盖全部可见工具的离线手册 `/opt/deepsonar/manuals/index.json`（仅作操作资料，不扩权）；`deepsonar-mobile` 默认 `rust-asc` CLI（[RUNTIME_TEST_TOOLCHAINS.md](docs/RUNTIME_TEST_TOOLCHAINS.md)）。
   - `deploy.sh` / `deploy.ps1` 成功门须核对入口健康 JSON 的 `ok=true` 与 `ready=true`（#726）；镜像拉取与远端节点对账如实记录 `attempts` / `unsupported`（[runbook](docs/runbooks/runtime-image-pull-partial-failure.md)）。
 
-PTY 续做审计只标识后继来源。Dispatcher 在分配凭据和启动沙箱前拒绝缺少后继执行授权的任务。见[运行时视图](docs/architecture/06-runtime-view.md#pty-清理事实与精确对账1143)。
+**受治理断点续做（#1181）**：只写续做审计不能授权执行。Dispatcher 在分配凭据或启动沙箱前拒绝仅有审计的后继。
 
-宿主的内部平台状态摘要使用 [SQL 断点续做](docs/architecture/06-runtime-view.md#内部平台状态摘要的断点续做1181)。调度器按原预算和截止时间消费一次联合验证后的摘要。[固定只读原生摘要](docs/architecture/06-runtime-view.md#内部只读原生会话续做1181)要求已认证管理员通过 Management 接口显式授权。调度器冻结项目准入的 CLI、模型和镜像，绑定原授权与新归属。
+- [内部 SQL 摘要](docs/architecture/06-runtime-view.md#内部平台状态摘要的断点续做1181)由 Scheduler 注册，只统计当前项目的待处理与运行中 Job。启动对账核对审计断点与原预算，只登记一次后继。
+- [内部只读原生摘要](docs/architecture/06-runtime-view.md#内部只读原生会话续做1181)只支持 Pi 和 Claude Code，经 Management 由已认证管理员显式授权一次。创建时冻结项目准入的 CLI、模型、镜像与许可；没有工具或外部目标执行权限。仅在重验原生完整回合、封存字节、清理、撤权、效果与账本后，后继领取事务才消费许可。仍使用原预算与截止时间。
+- 不自动重跑普通业务 Job，不从断点推断旧效果可重放。后继再次中断时保留证据并停止。
 
 ---
 
@@ -330,8 +343,8 @@ PTY 续做审计只标识后继来源。Dispatcher 在分配凭据和启动沙�
 | Capability Pack（#447/#603/#611） | Manifest、Job 级发现、Skill 源候选审批、LSP/CLI 模块与快照冻结已落地 | live catalog 漂移门禁、task/session Pack 生命周期、评估晋升与推荐 |
 | Pi 会话观测记忆（#815） | 受审 wrapper、独立 workload 凭据、Gateway 归因/额度与脱敏预览已合入主线 | 真实模型质量与成本收益 `unknown` |
 | Plan v2（#443/#775） | 用户 objective CAS、lifetime 预算、多轮推进、留存输出核验与 Reaper 非成功出口已落地 | 模型规划收益 `unknown`；完成仍独立受操作员判据门控 |
-| 项目知识（#752/#1197/#1219/#1283） | 不可变版本、6×2 独立试验、条件建议、任务收尾显式沉淀（Memory 直接入库、Skill 保留送评）与用后必评已落地；#1283 已停止业务任务终态自动登记新来源，旧批量整理链仅收尾存量在途 work | 推进 #1219 第四阶段第三步移除旧采集/唤醒代码与 `backfill` 路由；真实模型闭环与知识复用收益未实测（`unknown`） |
-| Finding Research（#448/#770/#819） | 语义聚类、来源身份、项目筛选、可重建特征、词法候选与操作员身份/关系账本已落地 | 独立人工标注/留出质量门、Host 外部证据证书、CAS 晋升与公开强关系暂缓（`published=false`） |
+| 项目知识（#752 / #1219 / #1256 / #1308 / #1321） | 显式沉淀、人类维护、软件版本过滤、按版本反馈与可恢复下架已落地；旧批量整理已退役，只保留只读历史 | 真实模型闭环与知识复用收益未实测（`unknown`） |
+| Finding Research（#448/#770/#819） | 项目级语义聚类、来源身份、项目筛选、可重建特征、词法候选与操作员身份/关系账本已落地 | 独立人工标注/留出质量门、Host 外部证据证书、CAS 晋升与公开强关系暂缓（`published=false`） |
 | Quality / Replay（#445/#580） | 只读指标与 Hub replay 基线已落地；人工标签为质量真值 | Experience、成本感知计划与冻结基线对比 |
 | 任务与报告工作台（#449/#561） | 六视图工作台、「风险与报告」统一台、恢复面板与重试前检已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合 |
 | 平台升级与运维（#740/#1124） | 全局暂停、不可变 digest 契约、维护模式候选库重建、历史库回收与受管 SSH 已落地 | P3 Web 发起升级未实现；正式发布签名以对应 Release 证据为准 |
