@@ -941,8 +941,9 @@ test("historical version shows its own reads and adoptions, and unavailable stat
   let historicalFeedbackDelayed = false;
   Object.assign(projectKnowledgeApi, {
     list: async () => ({ items: [item], next_offset: null }),
-    detail: async () => ({ ...item, versions: [active, historical, unavailable], versions_next_offset: null,
+    detail: async () => ({ ...item, versions: [active], versions_next_offset: 0,
       proposals: [], evaluations: [], usages: [] }) as never,
+    versions: async () => ({ items: [historical, unavailable], next_offset: null }),
     version: async (_projectId: string, _itemId: string, versionId: string) => {
       // 精确版本详情端点不返回 usage：页面必须从条目详情的 versions[] 取统计。
       const { usage: _notProjected, ...withoutUsage } = byId[versionId]!;
@@ -995,7 +996,8 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     await flush();
     await click([...dom.window.document.querySelectorAll("button")].find((node) => (node.textContent ?? "").includes("统计条目")) as HTMLElement | undefined);
     assert.match(statsLine(), /读取 20 次 · 确认采纳 9 次/u, "当前版本先显示自己的统计");
-    // 切到 v2：只能显示 v2 的数字，不得沿用 v3 的
+    // 切到 v2：它只在第二页，必须先翻页；只能显示 v2 的数字，不得沿用 v3 的
+    await click(byText(/^加载更多版本$/u));
     await click(byText(/^v2 · 人工维护 maintainer-a$/u));
     assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "历史版本必须显示该版自己的统计（来自 versions[]，不是精确版本详情）");
     assert.doesNotMatch(statsLine(), /读取 20 次|确认采纳 9 次/u, "不得借用当前版本的统计");
@@ -1020,6 +1022,8 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     await flush();
     assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "刷新后旧版本统计仍在（来自版本统计缓存）");
     assert.doesNotMatch(statsLine(), /读取 20 次|确认采纳 9 次/u, "刷新后不得改成别的版本的数字");
+    // 刷新后第一页不含 v2：再次翻页才能切到 v1
+    await click(byText(/^加载更多版本$/u));
     // 评价读取失败要与「暂无评价」区分
     await click(byText(/^v1 · 人工维护 maintainer-a$/u));
     await flush();
