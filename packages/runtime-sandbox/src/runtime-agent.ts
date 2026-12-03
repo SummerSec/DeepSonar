@@ -32,7 +32,7 @@ import { PiRpcChunkAssembler, isPiRpcChunkFrame, piRpcChunkingEnabled, type PiRp
 import { createStdinCloseKiller } from "./runtime-stdin-close.js";
 import { PiObservationalMemoryTextRedactor } from "./pi-observational-memory.js";
 import { redactPiObservationalMemory, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
-import { canRetainTerminalResult, observeRuntimeProcesses, ptyCheckpointOutputBlocksCapture, ptyTransportFailureCode } from "./runtime-process-diagnostic.js";
+import { canRetainTerminalResult, observeRuntimeProcesses, ptyCheckpointOutputBlocksCapture, ptyTransportFailureCode, runtimeOutputShowsToolActivity } from "./runtime-process-diagnostic.js";
 import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 import { MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE } from "./model-request-policy.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
@@ -46,6 +46,12 @@ export { createStdinCloseKiller, DEFAULT_STDIN_CLOSE_KILL_MS } from "./runtime-s
 export interface RealAgentSpec {
   /** Scheduler-owned, bounded and filtered conversation from an acknowledged human checkpoint. */
   humanSession?: NativeHumanSession;
+  /** 可信调度器的只读文本回合。此标记不授予续做权限。 */
+  readOnlyConversation?: true;
+  /** 调度器已验证的一次性原生断点，只允许只读回合使用。 */
+  nativeCheckpointSession?: NativeHumanSession;
+  /** 导入现场后、启动进程前的调度器归属复核。 */
+  beforeNativeConversationStart?: () => Promise<void>;
   provider: "claude-code" | "dsh" | "pi";
   adapter?: AgentCliRuntimeSnapshot;
   /** Scheduler-frozen unified Provider/CLI launch contract (#613/#617). */
@@ -1101,6 +1107,14 @@ export function mapCliEvent(
 
 export async function runRealAgent(host: RuntimeHost, spec: RealAgentSpec): Promise<RealAgentResult> {
   const credentials = spec.privateCredentials;
+  if ((spec.nativeCheckpointSession || spec.beforeNativeConversationStart) && !spec.readOnlyConversation) {
+    throw new Error("READ_ONLY_CHECKPOINT_REQUIRED");
+  }
+  if (spec.readOnlyConversation && (spec.provider === "dsh" || spec.humanSession || credentials?.controlToken
+    || credentials?.observationalMemoryToken || spec.skills?.length || spec.commands?.length || spec.mcps?.length
+    || spec.subAgents?.length || spec.piExtensions?.length || spec.onRunReady || spec.completionGate)) {
+    throw new Error("READ_ONLY_CONVERSATION_CONFIGURATION_DENIED");
+  }
   const files: Record<string, string> = {};
   if (credentials?.controlToken) files["control-token"] = credentials.controlToken;
   if (credentials?.gatewayToken) files["gateway-token"] = credentials.gatewayToken;
@@ -1243,6 +1257,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     dshTaskMode: spec.dshTaskMode,
     input: spec.input,
     mcpConfigPath,
+    ...(spec.readOnlyConversation ? { readOnlyConversation: spec.readOnlyConversation } : {}),
     ...(systemPromptPath ? { systemPromptPath } : {}),
     ...(spec.contextIdentity ? { contextIdentity: spec.contextIdentity } : {}),
     // Runtime-owned protocol adapter, separate from optional frozen capability extensions.
@@ -1250,19 +1265,22 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
       piExtensions: [...(spec.piExtensions ?? []), ...(piMainBudgetEnabled ? [PI_MAIN_REQUEST_BUDGET_PATH] : [])],
     } : {}),
   };
-  const importedSession = spec.humanSession;
+  const importedSession = spec.nativeCheckpointSession ?? spec.humanSession;
   let importedSessionFile: string | undefined;
   if (importedSession) {
     if (!spec.contextIdentity || !spec.onSessionIdentity || importedSession.cli !== adapter.id || importedSession.version !== adapter.version)
       throw new Error("HUMAN_NATIVE_SESSION_IDENTITY");
     const checked = projectNativeHumanSession(importedSession.cli, importedSession.version, importedSession.sessionId, importedSession.content);
     if (checked.status !== "supported" || !checked.content) throw new Error("HUMAN_NATIVE_SESSION_FORMAT");
+    const safeContent = redactSecretValues(checked.content, secretValues);
+    if (spec.nativeCheckpointSession && safeContent !== importedSession.content) throw new Error("PTY_CHECKPOINT_SESSION_CHANGED");
     importedSessionFile = nativeHumanSessionPath(importedSession);
     await host.run(`mkdir -p -- ${shellQuote(path.posix.dirname(importedSessionFile))}`);
-    await host.uploadFile(redactSecretValues(checked.content, secretValues), importedSessionFile);
+    await host.uploadFile(safeContent, importedSessionFile);
     await spec.onSessionIdentity({sessionId:importedSession.sessionId,
       ...(spec.provider === "pi" ? {sessionFile:importedSessionFile} : {})});
   }
+  await spec.beforeNativeConversationStart?.();
   let exec = importedSession ? await adapter.resume({...adapterContext, sessionId:importedSession.sessionId,sessionFile:importedSessionFile}) : await adapter.start(adapterContext);
   const adapterState: AdapterRuntimeState = {
     sessionId: importedSession?.sessionId ?? spec.contextIdentity?.session_id,
@@ -1336,7 +1354,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   let semanticErrorDetails: RuntimeErrorDetails | undefined;
   const maxCompletionNudges = 3;
   let nudgesLeft = maxCompletionNudges;
-  const piRecovery = spec.provider === "pi" ? new PiLengthRecovery(spec.modelBudget,
+  const piRecovery = spec.provider === "pi" && !spec.readOnlyConversation ? new PiLengthRecovery(spec.modelBudget,
     value => redactToolTelemetry(redactRuntimeSecrets(value, secretValues), undefined, 0, secretValues)) : undefined;
   let piRecoveryStopped = false;
   let sessionResumeAttempts = 0;
@@ -1496,6 +1514,10 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
               if (!reassembled) continue; // still buffering this record
               record = reassembled;
               recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
+            }
+            if (spec.readOnlyConversation && runtimeOutputShowsToolActivity(record)) {
+              checkpointBlocked = true;
+              throw new Error("READ_ONLY_CONVERSATION_TOOL_OUTPUT");
             }
             if (spec.onPtyCheckpoint && ptyCheckpointOutputBlocksCapture(record)) checkpointBlocked = true;
             const rawParsed = piFramer && recordBytes > PI_RPC_INLINE_BYTES
@@ -1694,7 +1716,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
           ? "process"
           : attemptOutcome.runnerErrorSource;
       }
-      if (!resumedExec && !semanticError && !piRecoveryStopped && attemptOutcome.error) {
+      if (!spec.readOnlyConversation && !resumedExec && !semanticError && !piRecoveryStopped && attemptOutcome.error) {
         const reason = classifyCliSessionResumeError(attemptOutcome.error);
         if (reason === "context_window_exceeded") {
           const notice = "context_window_exceeded:compaction_required";

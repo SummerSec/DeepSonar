@@ -16,7 +16,7 @@ import { ensureGatewayRequestBudget, inspectGatewayRequestBudget, GatewayRequest
 import { finiteRequestCap, readHistoricalRequestBudget, resolveRequestBudget } from "./gateway-request-budget.js";
 import { persistNoEffectReceipt, readNoEffectReceipt, type GatewayNoEffectReason } from "./gateway-admission-receipt.js";
 import { createGatewayResponseGuard } from "./gateway-response-guard.js";
-import { assertGatewayRecoveryAllowed } from "./gateway-recovery-admission.js";
+import { assertGatewayRecoveryAllowed, canAdmitNativeSummaryRequest } from "./gateway-recovery-admission.js";
 import { assertGatewayProviderBinding, GatewayProviderBindingError } from "./gateway-provider-binding.js";
 import { gatewayEndToEndHeaders, appendGatewayHeaders, requestGatewayHttp } from "./gateway-transparent-http.js";
 import { assertGatewayOutputBudget, assertGatewayUnambiguousPolicyJson, gatewayObservationBytes, transparentGatewayUrl } from "./gateway-transparent-policy.js";
@@ -1130,8 +1130,8 @@ async function admitGatewayRequest(
   },
 ): Promise<GatewayRequestAdmission> {
   const { jobIds } = await lockContinuationBudget(tx, input.jobId);
-  const [job] = await tx`SELECT status, project_id, agent_snapshot_json FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
-  if (!job || !JOB_ACTIVE.includes(String(job.status))) {
+  const [job] = await tx`SELECT status, project_id, agent_snapshot_json, type FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
+  if (!job || !JOB_ACTIVE.includes(String(job.status)) || !await canAdmitNativeSummaryRequest(tx, job.type, input.jobId, input.attemptId)) {
     await tx`UPDATE job_tokens SET status='revoked', revoked_at=now(), revoke_reason=${`job_${String(job?.status ?? "missing")}`} WHERE job_id=${input.jobId} AND status='active'`;
     return { denied: "job_inactive" };
   }

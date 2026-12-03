@@ -12,8 +12,12 @@
 
 export type ReplayRule = "once" | "never";
 
+/** 固定的 Scheduler 内部文本摘要任务。普通角色不得借用此身份。 */
+export const NATIVE_PLATFORM_STATUS_SUMMARY = "platform_status_native_summary";
+
 /** 类型候选上限，不是 Job 授权；角色名称不能证明业务幂等或断点可用。 */
 const REPLAY_RULES: Readonly<Record<string, ReplayRule>> = Object.freeze({
+  [NATIVE_PLATFORM_STATUS_SUMMARY]: "once",
   explore: "once",
   analyze: "once",
   review: "once",

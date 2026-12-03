@@ -1,7 +1,7 @@
 # DeepSonar 需求追溯矩阵
 
 > 状态：**as-built + 追溯登记**。#871/#873/#874 的当前修复接线与历史验收分开；每行把规格编号接到视图、ADR、代码和可复验入口，测试命令不表示本次已执行通过。
-> 同步日期：2026-12-02
+> 同步日期：2026-12-03
 > **v0.6.3 本轮追溯口径（2026-11-01）**：强关系条目中的独立人工质量/隔离调参留出、后续质量门、Host 外部证据认证/当前证书、CAS 晋升及公开建议属于暂缓范围，不作本轮 PR 合并、工程 issue 收口或发布前置条件。原规格、需求行和 ADR 保留，现有工程测试/权限/CAS/发布抑制边界不减；最终 SHA 的现有 GitHub Actions 适用检查必须实际全绿，全部测试/构建/typecheck 仅在 Actions 执行。质量仍 `unknown` / `not_evaluated`、强关系 `published=false`；矩阵中的历史质量缺口不表示本轮追加卡点。见[最新范围决定](<../../AGENTS.md#豁免范围>)。
 
 矩阵首列是规格正文中定义的裸 ID，每个 ID 只出现一行。架构视图和 ADR 使用当前架构目录中的相对链接；代码入口直接复用规格正文来源；验收列复用同一编号的真实测试入口或人工核查。测试命令是入口，不代表当前文档同步重新执行或真实沙箱试验通过。
@@ -9,6 +9,8 @@
 [FR-JOB-014](01-system-specification.md#fr-job-014-重试创建新-attempt) 的 PTY 续做拒绝由 [Dispatcher 与 PostgreSQL 回归](../../apps/scheduler/src/job-rerun.integration.test.ts)覆盖。
 
 [FR-JOB-014](01-system-specification.md#fr-job-014-重试创建新-attempt) 的内部只读正向回归见[恢复入口](../../apps/scheduler/src/job-rerun.integration.test.ts)。它验证重启后续做一次、复用断点、保留期限和累计预算。
+
+FR-JOB-005 与 FR-JOB-014 的原生只读续做见[管理创建入口](../../apps/scheduler/src/domains/job-control/create-native-status-summary.ts)、[执行授权](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)和[Management HTTP 至 Dispatcher 端到端验收](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)。GitHub Actions 最终候选待核对。
 
 | 需求 ID | 架构视图 | ADR | 代码入口 | 测试或人工验收 |
 |---|---|---|---|---|

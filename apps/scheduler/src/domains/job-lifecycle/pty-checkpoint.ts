@@ -5,6 +5,7 @@ import { mkdir, lstat, open, rm } from "node:fs/promises";
 import path from "node:path";
 import { projectNativeHumanSession, type RuntimeHost, type SessionBundle, type NativeHumanSession } from "@deepsonar/runtime-sandbox";
 import { config } from "../../config.js";
+import { isFrozenGatewayRequestBudgetReceipt } from "../../gateway-request-policy.js";
 import type { sql } from "../../db.js";
 import { readRuntimeProcessEvidence } from "../../runtime-process-evidence.js";
 import { recordDurableSystemAudit } from "../../audit.js";
@@ -12,6 +13,7 @@ import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { captureCheckpointFiles, CheckpointFiles, checkpointHash, HUMAN_CHECKPOINT_FILE_BYTES } from "../job-control/human-checkpoint-files.js";
 import { ptyCheckpointAdapter, readPtyContinuationConsent } from "./pty-continuation-consent.js";
+import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./replay-licence.js";
 
 export const PTY_CHECKPOINT_ACTION = "job.pty_checkpoint_sealed";
 const CAPTURE_TIMEOUT_MS = 60_000;
@@ -140,19 +142,24 @@ export function projectPtyCheckpointSession(bundle:SessionBundle,sessionId:strin
   return Buffer.from(projected.content);
 }
 
-async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
-  const [row]=await db`SELECT j.id,j.project_id,j.canvas_id,j.agent_snapshot_json,j.payload_json,j.execution_deadline_at,
+async function captureBoundary(db:typeof sql,input:Owner,terminal=false,successorAttemptId?:string) {
+  const successor = successorAttemptId ?? null;
+  const [row]=await db`SELECT j.id,j.type,j.project_id,j.canvas_id,j.agent_snapshot_json,j.payload_json,j.execution_deadline_at,
     c.target_json,a.session_id,a.sandbox_id AS attempt_sandbox
     FROM jobs j JOIN canvases c ON c.id=j.canvas_id AND c.project_id=j.project_id
       JOIN job_attempts a ON a.job_id=j.id AND a.id=${input.attemptId}
-    WHERE j.id=${input.jobId} AND j.status=${terminal?"failed":"running"} AND c.status='active'
+    WHERE j.id=${input.jobId} AND j.status=${successor?"claimed":terminal?"failed":"running"} AND c.status='active'
       AND a.status=${terminal?"failed":"active"} AND a.attempt_no=1 AND NOT a.cancel_requested AND a.replay_policy='never'
       AND a.sandbox_id=${input.sandboxId} AND a.session_id=${input.sessionId}
       AND ((${terminal}::boolean AND j.sandbox_id IS NULL AND a.phase='terminal')
         OR (NOT ${terminal}::boolean AND j.sandbox_id=${input.sandboxId}))
       AND j.execution_deadline_at>clock_timestamp()
       AND NOT (j.payload_json ? 'runtime_activity')
-      AND NOT EXISTS(SELECT 1 FROM job_attempts newer WHERE newer.job_id=j.id AND newer.attempt_no>1)
+      AND (${successor}::uuid IS NULL OR (j.type=${NATIVE_PLATFORM_STATUS_SUMMARY}
+        AND EXISTS(SELECT 1 FROM job_attempts b WHERE b.job_id=j.id AND b.id=${successor} AND b.attempt_no=2
+          AND b.status='active' AND b.phase='preparing' AND NOT b.cancel_requested AND b.sandbox_id IS NULL)))
+      AND NOT EXISTS(SELECT 1 FROM job_attempts newer WHERE newer.job_id=j.id AND newer.attempt_no>1
+        AND newer.id IS DISTINCT FROM ${successor}::uuid)
       AND NOT EXISTS(SELECT 1 FROM human_requests h WHERE h.job_id=j.id)
       AND NOT EXISTS(SELECT 1 FROM job_continuations k WHERE k.target_job_id=j.id OR k.source_job_id=j.id)
       AND NOT EXISTS(SELECT 1 FROM device_leases d WHERE d.job_id=j.id AND d.state IN ('pending','active'))
@@ -201,7 +208,7 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
               AND e.settlement_json->>'outcome' IS NULL AND l.input_tokens=0 AND l.output_tokens=0 AND l.total_tokens=0
               AND l.cache_read_input_tokens=0 AND l.cache_creation_input_tokens=0 AND l.adjustment_tokens=0),false)))`;
   if(!row) return null;
-  const consent=await readPtyContinuationConsent(db,input.jobId);
+  const consent=await readPtyContinuationConsent(db,input.jobId,successorAttemptId);
   if(!consent) return null;
   const observations=(await readRuntimeProcessEvidence(db,input.jobId,String(row.project_id)))
     .filter(item=>item.observation.attempt_id===input.attemptId&&item.observation.sandbox_id===input.sandboxId);
@@ -247,14 +254,17 @@ async function captureBoundary(db:typeof sql,input:Owner,terminal=false) {
   const effects=await db`SELECT to_jsonb(e) AS row FROM job_attempt_effects e WHERE e.job_id=${input.jobId}
     AND NOT(e.attempt_id=${input.attemptId} AND e.effect_kind='agent_run' AND e.effect_id='agent_run:1') ORDER BY e.id LIMIT 4097`;
   const usage=await db`SELECT to_jsonb(l) AS row FROM job_usage_ledger l WHERE l.job_id=${input.jobId} ORDER BY l.id LIMIT 4097`;
-  const events=await db`SELECT event_id,attempt_id,type,job_seq FROM events WHERE job_id=${input.jobId}
+  const events=await db`SELECT event_id,attempt_id,type,job_seq,
+    CASE WHEN type='control_receipt' AND payload_json->>'operation'='gateway_request_budget' THEN payload_json END AS budget_receipt
+    FROM events WHERE job_id=${input.jobId}
     AND type<>'progress' ORDER BY job_seq LIMIT 4097`;
   if(effects.length>4096||usage.length>4096||events.length>4096) return null;
   // No accepted terminal or business submission is eligible for this first
   // checkpoint cohort. A complete effect ledger still is not replay authority.
   // No business event (including knowledge and control receipts) is yet
   // proved safe for this cohort. Unknown future event types also fail closed.
-  if(events.length!==0) return null;
+  if(events.some(event=>row.type!==NATIVE_PLATFORM_STATUS_SUMMARY||event.attempt_id!==null
+    || !isFrozenGatewayRequestBudgetReceipt(input.jobId,row.agent_snapshot_json,event.event_id,event.budget_receipt))) return null;
   return {job_id:input.jobId,attempt_id:input.attemptId,sandbox_id:input.sandboxId,session_id:input.sessionId,
     project_id:String(row.project_id),canvas_id:String(row.canvas_id),cli,adapter_version:version,
     snapshot_sha256:controlInputDigest(row.agent_snapshot_json),payload_sha256:controlInputDigest(row.payload_json),
@@ -337,12 +347,10 @@ export async function sealPtyCheckpoint(db:typeof sql,input:Capture):Promise<boo
   }
 }
 
-/** Read-only verified restoration material for the original failed owner.
- * This is not a successor grant: the consumer must atomically claim a new
- * execution and revalidate that owner before uploading or importing anything. */
-export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner):Promise<Material|null> {
+/** 只复核数据库中的旧执行、授权、清理和封存清单。 */
+export async function readPtyCheckpointManifest(db:typeof sql,input:Owner,successorAttemptId?:string):Promise<Manifest|null> {
   try {
-    const current=await captureBoundary(db,input,true);
+    const current=await captureBoundary(db,input,true,successorAttemptId);
     if(!current) return null;
     const rows=await db`SELECT after_json FROM audit_logs WHERE project_id=${current.project_id}
       AND resource_type='job' AND resource_id=${input.jobId} AND action=${PTY_CHECKPOINT_ACTION}
@@ -351,9 +359,21 @@ export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner):Promi
     const receipt=rows[0].after_json,parsed=Manifest.safeParse(receipt?.manifest);
     if(!parsed.success||receipt.manifest_sha256!==controlInputDigest(parsed.data)) return null;
     const manifest=parsed.data;
+    if(successorAttemptId&&manifest.files.length!==0) return null;
     for(const [key,value] of Object.entries(current)) {
       if(manifest[key as keyof Manifest]!==value) return null;
     }
+    return manifest;
+  } catch {return null;}
+}
+
+/** Read-only verified restoration material for the original failed owner.
+ * This is not a successor grant: the consumer must atomically claim a new
+ * execution and revalidate that owner before uploading or importing anything. */
+export async function readPtyCheckpointMaterial(db:typeof sql,input:Owner,successorAttemptId?:string):Promise<Material|null> {
+  try {
+    const manifest=await readPtyCheckpointManifest(db,input,successorAttemptId);
+    if(!manifest) return null;
     const dir=directory(input.jobId,input.attemptId,manifest.checkpoint_id);
     const content=(await readBlob(dir,manifest.session)).toString("utf8");
     const projected=projectNativeHumanSession(manifest.cli,manifest.adapter_version,manifest.session_id,content);

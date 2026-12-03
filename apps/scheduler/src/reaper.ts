@@ -24,6 +24,7 @@ import { settleAttemptTerminal } from "./domains/job-attempt/index.js";
 import { revokeJobTokensInTransaction } from "./gateway-token-revocation.js";
 import { triggerCompletionRecovery } from "./core.js";
 import { stopPlatformBlockedHubs } from "./domains/job-lifecycle/hub-platform-stop.js";
+import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
 
 /**
  * Reaper（§3.3 兜底）：调度器唯一可信的终局判定者
@@ -171,6 +172,7 @@ export async function reapOnce(recoveryCursor: string | null = null, platformSto
     console.error(`[reaper] human 节点收口失败:`, error instanceof Error ? error.message : error);
     return 0;
   });
+  if (config.runtime.agentMode === "real") await recoverNativeStatusSummaries(sql);
   if (expiredHumanNodes > 0) {
     console.warn(`[reaper] 收口 ${expiredHumanNodes} 个 dangling human 节点`);
   }

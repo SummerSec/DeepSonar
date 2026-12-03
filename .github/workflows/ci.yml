@@ -1056,6 +1056,72 @@ jobs:
       - name: Maven online package smoke
         if: ${{ matrix.toolset == 'kali-minimal' && steps.resolve.outputs.skip != 'true' }}
         run: node agent-harness/test-maven-package.mjs deepsonar-kali-minimal:ci
+      - uses: pnpm/action-setup@v4
+        if: ${{ matrix.toolset == 'base' }}
+      - uses: actions/setup-node@v4
+        if: ${{ matrix.toolset == 'base' }}
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Prepare immutable loopback image for native recovery
+        if: matrix.toolset == 'base'
+        run: |
+          set -euo pipefail
+          docker run -d --name ds-native-summary-registry -p 127.0.0.1:15000:5000 \
+            registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          node agent-harness/opensandbox/om-provider-headers-image.mjs deepsonar-base:ci native-summary-base NATIVE_STATUS_SUMMARY
+      - name: Dispatcher native PTY recovery with isolated PostgreSQL
+        id: native-pty-recovery
+        if: ${{ matrix.toolset == 'base' }}
+        env:
+          OPEN_SANDBOX_API_KEY: ci-native-summary-fixture
+          TEST_DATABASE_URL: postgres://postgres:fixture@127.0.0.1:15432/postgres
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter '@deepsonar/scheduler...' build
+          docker run -d --rm --name ds-native-summary-db -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD=fixture postgres:16
+          for attempt in $(seq 1 30); do
+            docker exec ds-native-summary-db pg_isready -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec ds-native-summary-db pg_isready -U postgres
+          sidecar="$(grep -oE 'docker\.io/opensandbox/egress@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)"
+          docker pull "$sidecar"
+          # 隔离 runner 的出口代理端口避开 Linux 常见的临时端口区间。
+          fixture_config="$RUNNER_TEMP/ds-native-summary-opensandbox.toml"
+          sed -E 's/^port_range_min = .*/port_range_min = 24000/; s/^port_range_max = .*/port_range_max = 24999/' \
+            deploy/opensandbox/config.toml > "$fixture_config"
+          docker compose -p ds-native-summary -f deploy/docker-compose.opensandbox.yml -f - up -d <<EOF
+          services:
+            opensandbox:
+              volumes:
+                - "${fixture_config}:/etc/opensandbox/config.toml:ro"
+          EOF
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:18081/health >/dev/null 2>&1 && break
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:18081/health
+          pnpm --filter @deepsonar/scheduler exec tsx ../../agent-harness/opensandbox/native-status-recovery.e2e.ts
+      - name: OpenSandbox logs for failed native recovery
+        if: ${{ failure() && steps.native-pty-recovery.conclusion == 'failure' }}
+        run: |
+          if docker container inspect deepsonar-opensandbox >/dev/null 2>&1; then
+            docker logs --tail 200 deepsonar-opensandbox
+          fi
+      - name: Clean isolated native recovery services
+        if: ${{ always() && matrix.toolset == 'base' }}
+        env:
+          OPEN_SANDBOX_API_KEY: ci-native-summary-fixture
+        run: |
+          docker compose -p ds-native-summary -f deploy/docker-compose.opensandbox.yml down -v
+          if docker container inspect ds-native-summary-db >/dev/null 2>&1; then
+            docker stop ds-native-summary-db
+          fi
+          if docker container inspect ds-native-summary-registry >/dev/null 2>&1; then
+            docker rm -f ds-native-summary-registry
+          fi
 
   # 在 PR/main 门禁保留 V8 arm64 交叉工具链回归。V8 使用固定的 x86_64 Clang
   # 编译，QEMU 只负责组装 arm64 运行时；真实 d8/libFuzzer 冒烟在依赖的 arm64 作业中原生执行。

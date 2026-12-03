@@ -424,8 +424,8 @@ test("real executor passes the reserved Skill to the sandbox without putting the
   assert.match(source, /DEEPSONAR_API_BASE_URL: baseUrl/);
   assert.match(source, /DEEPSONAR_API_TOKEN: grant\.token/);
   assert.match(source, /DEEPSONAR_JOB_ID: jobId/);
-  assert.match(dispatcher, /platformCapability = await preparePlatformCapability\(jobId, snapshot\)/);
-  assert.match(dispatcher, /DEEPSONAR_ALLOW_EGRESS:[\s\S]*DEEPSONAR_API_BASE_URL: platformCapability!\.env/);
+  assert.match(dispatcher, /if \(useReal && !nativeStatus\) \{[^}]*platformCapability = await preparePlatformCapability\(jobId, snapshot\)/);
+  assert.match(dispatcher, /DEEPSONAR_ALLOW_EGRESS: allowEgress \? "1" : "0",\s*\.\.\.\(platformCapability \? \{ DEEPSONAR_API_BASE_URL: platformCapability\.env\.DEEPSONAR_API_BASE_URL \} : \{\}\)/);
   assert.match(dispatcher, /transitionJob\(jobId, "running"[\s\S]*activateProvisionedJobCapabilityTokens\(jobId\)/);
   assert.match(dispatcher, /finally \{[\s\S]*revokeJobTokens\(jobId, "dispatcher_cleanup"\)/);
   assert.match(dispatcher, /finally \{[\s\S]*revokeJobCapabilityTokens\(jobId\)/);

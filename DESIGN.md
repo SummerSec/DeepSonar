@@ -279,7 +279,7 @@ pending → claimed → provisioning → running → succeeded
 
 PTY 续做审计只标识后继来源。Dispatcher 在分配凭据和启动沙箱前拒绝缺少后继执行授权的任务。见[运行时视图](docs/architecture/06-runtime-view.md#pty-清理事实与精确对账1143)。
 
-宿主的内部平台状态摘要使用 [SQL 断点续做](docs/architecture/06-runtime-view.md#内部平台状态摘要的断点续做1181)。调度器按原预算和截止时间消费一次联合验证后的摘要。
+宿主的内部平台状态摘要使用 [SQL 断点续做](docs/architecture/06-runtime-view.md#内部平台状态摘要的断点续做1181)。调度器按原预算和截止时间消费一次联合验证后的摘要。[固定只读原生摘要](docs/architecture/06-runtime-view.md#内部只读原生会话续做1181)要求已认证管理员通过 Management 接口显式授权。调度器冻结项目准入的 CLI、模型和镜像，绑定原授权与新归属。
 
 ---
 

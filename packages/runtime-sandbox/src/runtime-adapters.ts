@@ -8,6 +8,7 @@ import { PI_MEMORY_IMAGE_GUARD_SOURCE } from "./pi-memory-image-guard.js";
 import { isPiObservationalMemoryCustomType, redactPiObservationalMemoryText } from "@deepsonar/shared-types";
 import { isPiObservationalMemoryExpectedWorkerFailure } from "./pi-observational-memory.js";
 import { isCorrectablePiCompactionError } from "./pi-length-recovery.js";
+import { PI_MAIN_REQUEST_BUDGET_PATH } from "./pi-main-request-budget.js";
 import { modelRequestPolicyCommand } from "./model-request-policy.js";
 import { DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE } from "./dsh-runtime-image-guard.js";
 import { createHash } from "node:crypto";
@@ -103,6 +104,8 @@ export interface AdapterStartContext {
   input: string;
   mcpConfigPath: string;
   systemPromptPath?: string;
+  /** 可信宿主专用，只允许文本会话。不得从 Job 参数或模型输出派生。 */
+  readOnlyConversation?: true;
   /** Scheduler 冻结的上下文身份；适配器不得自行生成或替换。 */
   contextIdentity?: ContextIdentity;
   /** 仅允许加载已由 Scheduler 冻结的 Pi Extension 绝对路径。 */
@@ -412,7 +415,12 @@ async function sandboxClaude(
   // 建立后由 runner 向 stdin 写入恢复消息，因此固定命令只需携带 session ID。
   let command = `claude -p`;
   if (sessionId) command += ` --resume ${shellQuote(sessionId)}`;
-  command += ` --input-format stream-json --output-format stream-json --include-partial-messages --verbose --mcp-config ${shellQuote(context.mcpConfigPath)} --permission-mode bypassPermissions`;
+  command += " --input-format stream-json --output-format stream-json --include-partial-messages --verbose";
+  if (context.readOnlyConversation) {
+    command += ` --tools '' --strict-mcp-config --mcp-config ${shellQuote('{"mcpServers":{}}')} --setting-sources '' --disable-slash-commands`;
+  } else {
+    command += ` --mcp-config ${shellQuote(context.mcpConfigPath)} --permission-mode bypassPermissions`;
+  }
   if (context.model) command += ` --model ${shellQuote(context.model)}`;
   if (context.reasoning) command += ` --effort ${shellQuote(context.reasoning)}`;
   if (context.systemPromptPath) command += ` --append-system-prompt "$(cat ${shellQuote(context.systemPromptPath)})"`;
@@ -710,6 +718,8 @@ function decodePi(line: Record<string, unknown>, state: AdapterRuntimeState): Re
 
 async function sandboxPi(host: RuntimeHost, context: AdapterStartContext, sessionFile?: string): Promise<RuntimeProcess> {
   const extensionPaths = context.piExtensions ?? [];
+  if (context.readOnlyConversation && (extensionPaths.length > 1
+    || extensionPaths.some(path => path !== PI_MAIN_REQUEST_BUDGET_PATH))) throw new Error("PI_READ_ONLY_EXTENSIONS_DENIED");
   const extensions = extensionPaths.map((extension) => {
     if (!extension.startsWith("/workspace/.deepsonar-home/.pi/agent/extensions/") || extension.includes("/../") || extension.includes("\0")) {
       throw new Error("PI_EXTENSION_PATH_INVALID");
@@ -721,6 +731,7 @@ async function sandboxPi(host: RuntimeHost, context: AdapterStartContext, sessio
     if (checked.exitCode !== 0) throw new Error("PI_OM_RUNTIME_IMAGE_CONTENT_INVALID");
   }
   let command = `pi --mode rpc --no-approve --no-extensions${extensions}`;
+  if (context.readOnlyConversation) command += " --no-tools --no-skills --no-context-files --no-prompt-templates";
   if (sessionFile) command += ` --session ${shellQuote(sessionFile)}`;
   const launch = resolvePiCliLaunchFlags(context.model, context.modelProvider);
   if (launch.cliModel) command += ` --model ${shellQuote(launch.cliModel)}`;
@@ -769,6 +780,7 @@ function dshSystemPromptAssignment(systemPromptPath?: string, projectedPrompt?: 
 }
 
 async function sandboxDsh(host: RuntimeHost, context: AdapterStartContext): Promise<RuntimeProcess> {
+  if (context.readOnlyConversation) throw new Error("DSH_READ_ONLY_CONVERSATION_UNSUPPORTED");
   if (!context.dshProvider) throw new Error("DSH_PROVIDER_CONFIG_MISSING");
   if (context.env.DEEPSONAR_REQUEST_POLICY_UPSTREAM) {
     const checked = await host.run(`node -e ${shellQuote(DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE)}`, { timeoutMs: 10_000 });
