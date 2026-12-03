@@ -1,5 +1,5 @@
 import { normalizeTaskContract, TASK_CONTRACT_TEMPLATES, type TaskContract, type TaskOutcomeSpec, type TaskContractTemplateId } from "@deepsonar/shared-types";
-import { parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } from "../task-contract-editor";
+import { outcomeModeNotes, parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } from "../task-contract-editor";
 
 export function TaskContractFeedbackView({ feedback }: { feedback: TaskContractFeedback }) {
   const items = taskFeedbackItems(feedback);
@@ -37,17 +37,18 @@ export function TaskContractEditor({ value, onChange, disabled = false }: {
   disabled?: boolean;
 }) {
   const parsed = parseTaskContractDraft(value);
+  const modeNotes = outcomeModeNotes(parsed.contract?.outcome);
   return <details className="mt-4 rounded-lg border border-white/10 p-3">
     <summary className="cursor-pointer text-sm text-zinc-300">任务规格与前置条件（可选）</summary>
-    <p className="mt-2 text-xs leading-6 text-zinc-400">选择适用场景并补充 JSON。保留未知项，不填写密码、Token 或 Cookie；凭据只使用引用。声明权限不能授予权限，创建后仍会检查派发条件。未提供契约的旧输入仅标记为未评估，不代表符合任务下发标准。</p>
-    <p className="mt-2 text-xs leading-6 text-zinc-400">所有契约都必须明确目标 objective、目标资产 targets、范围 scope、完成标准 acceptance 和证据要求 evidence。缺项会阻止创建与派发；删除成果模式不能绕过检查。</p>
-    <p className="mt-2 text-xs leading-6 text-zinc-400">动作范围：read 为只读；workspace_write 仅用于隔离工作区内改代码、构建和测试；write 为目标业务系统写入，需额外核验；egress 为出网。allowed_actions 和 required_actions 均需明确填写。</p>
+    <p className="mt-2 text-xs leading-6 text-zinc-400">选择适用场景并补充 JSON。不要填写密码、Token 或 Cookie，凭据只用引用。声明权限不能授予权限，创建后仍会检查派发条件。</p>
+    <p className="mt-2 text-xs leading-6 text-zinc-400">契约要写清目标、资产、范围、完成标准和证据要求；缺项会阻止创建与派发。</p>
+    <p className="mt-2 text-xs leading-6 text-zinc-400">动作范围：read 只读；workspace_write 只在隔离工作区内改代码、构建和测试；write 会写入目标业务系统，需额外核验；egress 为出网。</p>
     <div className="my-3 flex flex-wrap gap-2" aria-label="任务规格模板">
       {Object.entries(TASK_CONTRACT_TEMPLATES).map(([id, template]) => <button key={id} type="button" disabled={disabled || Boolean(value.trim())} className="rounded border border-white/10 px-3 py-1 text-xs text-zinc-300 disabled:opacity-50" onClick={() => onChange(taskContractTemplateDraft(id as TaskContractTemplateId))}>{template.label}</button>)}
       <button type="button" disabled={disabled || !value} className="text-xs text-zinc-400" onClick={() => onChange("")}>清空契约</button>
     </div>
     {parsed.contract && <fieldset className="mb-3 border-0 p-0">
-      <legend className="text-xs text-zinc-300">成果模式（显式选择，不从任务关键词推断）</legend>
+      <legend className="text-xs text-zinc-300">成果模式（不会从任务描述自动推断）</legend>
       <div className="my-2 flex flex-wrap gap-2" role="radiogroup" aria-label="成果模式">
         {([
           { mode: undefined, label: "未指定" },
@@ -55,11 +56,13 @@ export function TaskContractEditor({ value, onChange, disabled = false }: {
           { mode: "bounty_submission", label: "赏金提交" },
         ] as const).map(({ mode, label }) => <button key={mode ?? "unspecified"} type="button" role="radio" aria-checked={parsed.contract?.outcome?.mode === mode} disabled={disabled} className="rounded border border-white/10 px-3 py-1 text-xs text-zinc-300 aria-checked:border-acc-400 disabled:opacity-50" onClick={() => onChange(taskContractWithOutcomeMode(parsed.contract!, mode))}>{label}</button>)}
       </div>
-      <p className="text-xs leading-6 text-zinc-400">所有新模板默认“任务自定”，使用通用任务下发标准。赏金程序规则只是额外前置筛选，所有通过准入的候选仍是研究候选，不是高置信提交成果。首次选择赏金模式时规则状态为 unknown，不自动填入项目规则。切换至任务自定或未指定会移除当前成果规则材料，请先保留需要的内容。赏金模式可在 JSON 的 outcome.rule_snapshot 中补充真实规则来源、版本、目标基线及要求；核对后将 rules_status 改为 supplied，仍只是创建者提供的材料。</p>
+      <p className="text-xs leading-6 text-zinc-400">{modeNotes.base}</p>
+      {modeNotes.bounty && <p className="mt-1 text-xs leading-6 text-zinc-400">{modeNotes.bounty}</p>}
+      {modeNotes.loss && <p className="mt-1 text-xs leading-6 text-zinc-400">{modeNotes.loss}</p>}
       {parsed.contract.outcome?.mode === "bounty_submission" && parsed.contract.outcome.rules_status === "unknown" && <p className="mt-1 text-xs leading-6 text-amber-200" role="status">成果规则未知：当前仅可观察和补证，不能计为 Finding 或声称已满足提交条件。</p>}
     </fieldset>}
     {parsed.contract && <div className="mb-3 text-xs leading-6 text-zinc-400">
-      <p>验收建议（请按实际任务填写，不会自动加入契约）：</p>
+      <p>验收建议（仅供参考，不会自动写入）：</p>
       <ul className="list-disc pl-5">{TASK_CONTRACT_TEMPLATES[parsed.contract.template_id].acceptance_suggestions.map((suggestion) => <li key={suggestion}>{suggestion}</li>)}</ul>
     </div>}
     <label className="block text-xs text-zinc-400">任务契约 JSON

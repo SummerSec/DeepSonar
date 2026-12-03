@@ -2,7 +2,7 @@ import { taskContractTemplateDraft, taskContractWithOutcomeMode } from "./compon
 import assert from "node:assert/strict";
 import test from "node:test";
 import { normalizeTaskContract, TASK_CONTRACT_TEMPLATE_IDS } from "@deepsonar/shared-types";
-import { parseTaskContractDraft, taskFeedbackItems } from "./task-contract-editor";
+import { outcomeModeNotes, parseTaskContractDraft, taskFeedbackItems } from "./task-contract-editor";
 import { quickStartTaskPayload } from "./dashboard-quick-start";
 import { ApiRequestError } from "./login-error";
 import { createElement } from "react";
@@ -143,4 +143,13 @@ test("complete generic task keeps goal and acceptance through the shared Web/API
   assert.deepEqual(payload.task_contract, contract);
   assert.deepEqual(payload.task_contract?.outcome, { mode: "task_defined" });
   assert.equal(payload.content, "原始需求");
+});
+test("#1438 成果模式说明按状态拆分：普通模式不读赏金段，有材料才提示会丢材料", () => {
+  assert.deepEqual(outcomeModeNotes({ mode: "task_defined" }), { base: "所有新模板默认「任务自定」，按通用任务标准创建。" });
+  const fresh = outcomeModeNotes({ mode: "bounty_submission", rules_status: "unknown" });
+  assert.match(fresh.bounty ?? "", /赏金规则只是额外前置筛选/u);
+  assert.equal(fresh.loss, undefined, "首次进入、尚无材料时不得提示会丢材料");
+  const withMaterial = outcomeModeNotes({ mode: "bounty_submission", rules_status: "supplied", rule_snapshot: { source: "项目规则" } });
+  assert.match(withMaterial.loss ?? "", /切回其它模式会移除已有规则材料/u);
+  assert.deepEqual(outcomeModeNotes(undefined).bounty, undefined);
 });
