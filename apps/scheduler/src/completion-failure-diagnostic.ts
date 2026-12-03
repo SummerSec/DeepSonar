@@ -111,7 +111,10 @@ export function createCompletionFailureDiagnostics(input: {
       } catch { captureState = "unavailable"; }
     },
     missingCompletionError() {
-      const error = new Error(`AGENT_COMPLETION_UNOBSERVED: Agent 未通过 mark_job_done 提交最终摘要；`
+      const rejected = lastHostRejection
+        ? `Agent 提交过最终完成，但被平台拒绝（${lastHostRejection.code} at ${lastHostRejection.observed_at}）；`
+        : "未观察到来自 Agent 的 mark_job_done 提交，也未看到平台拒绝回执；";
+      const error = new Error(`AGENT_COMPLETION_UNOBSERVED: ${rejected}`
         + `job=${input.jobId} attempt=${input.attemptId} diagnostic=${captureState}；`
         + "检查受权限保护的 Job 证据与原完成回执；未观察到完成不等于没有提交，不能换 key 重放或重置额度。");
       Object.assign(error, { code: "AGENT_COMPLETION_UNOBSERVED" });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CompletionRecoveryDecision, repairFeedbackFromControlRejection } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
-import { completionRecoveryFeedback, completionRecoveryIdentity, recoveryGrantForHub, recoveryUsageIsKnown,
+import { completionBlockingVerdict, completionRecoveryFeedback, completionRecoveryIdentity, recoveryGrantForHub, recoveryUsageIsKnown,
   type CompletionRecoveryEvidence, type CompletionRecoveryState } from "./recovery.js";
 
 const job = "11111111-1111-4111-8111-111111111111";
@@ -61,7 +61,7 @@ test("unknown-effect feedback preserves key/revision/bounds and reports omitted 
     ...grant, recovery_revision: 3, evidence_sha256: sha, target_job_id: job, target_attempt_id: attempt,
     status: "needed", code: "COMPLETION_EFFECT_UNKNOWN", receipt_ref: project, first_observed_at: "2026-11-03T00:00:00.000Z",
     deadline: "2026-11-03T01:00:00.000Z", wake_limit: 3, wakes_used: 2, blocking: { unknown: 1, pending: 1 }, effects: [], truncated: true, remaining: 2 };
-  const evidence: CompletionRecoveryEvidence = { sha256: sha, blocking: state.blocking, effects: [],
+  const evidence: CompletionRecoveryEvidence = { sha256: sha, blocking: state.blocking, usageBlocking: { unknown: 0, pending: 0 }, effects: [],
     acceptedEffects: [{ effect_id: attempt, status: "settled" }], acceptedTotal: 40, truncated: true, remaining: 2, repairUsageStatus: "unknown" };
   const feedback = completionRecoveryFeedback({ key: job, revision: 4, repairAttempt: 5, remainingAttempts: 3,
     state, evidence, remainingTokens: null, remainingWallTime: 10 });
@@ -84,4 +84,10 @@ test("stale recovery feedback permits only an original-grant withdrawal", () => 
   assert.match(feedback.next_action!, /原冻结 grant/);
   assert.deepEqual(recoveryGrantForHub(hub, { ...decision, action: "release_stale" }), grant);
   assert.throws(() => recoveryGrantForHub(hub, { ...decision, action: "release_stale", expected_recovery_revision: 4 }), /recovery_not_authorized/);
+});
+test("#1442 只有网关用量未核实时不阻塞完成，其它未知效果仍然阻塞", () => {
+  assert.deepEqual(completionBlockingVerdict({ unknown: 0, pending: 0 }, { unknown: 0, pending: 0 }), { blocked: false, other: 0, usageOnly: 0 });
+  assert.deepEqual(completionBlockingVerdict({ unknown: 2, pending: 1 }, { unknown: 2, pending: 1 }), { blocked: false, other: 0, usageOnly: 3 });
+  assert.deepEqual(completionBlockingVerdict({ unknown: 3, pending: 1 }, { unknown: 2, pending: 0 }), { blocked: true, other: 2, usageOnly: 2 });
+  assert.deepEqual(completionBlockingVerdict({ unknown: 1, pending: 0 }, { unknown: 0, pending: 0 }), { blocked: true, other: 1, usageOnly: 0 });
 });

@@ -7,7 +7,7 @@ import { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
 import { consumeEventRateLimit } from "./rate-limit.js";
 import { configuredRepairTokenLimit, readRepairTokenBudget, assertRepairTokenBudget, RepairTokenBudgetError } from "./repair-token-budget.js";
-import { readCompletionRecovery, readCompletionRecoveryEvidence, recordCompletionRecovery, recordCompletionRecoveryAccepted, completionRecoveryFeedback } from "../job-attempt/recovery.js";
+import { completionBlockingVerdict, readCompletionRecovery, readCompletionRecoveryEvidence, recordCompletionRecovery, recordCompletionRecoveryAccepted, completionRecoveryFeedback } from "../job-attempt/recovery.js";
 import { controlRuntimeRejection } from "../platform-api/repair.js";
 
 export const COMPLETION_REPAIR_LIMIT = 8;
@@ -154,7 +154,9 @@ export async function recordCompletionProposal(input: {
     if (history.filter(row => row.payload_json.input_digest === digest && row.payload_json.evidence_sha256 === evidence.sha256).length >= 2) {
       return reject("COMPLETION_NO_PROGRESS", "Repeated unchanged invalid completion and evidence; stop repair");
     }
-    if (!blockerCode && evidence.blocking.unknown + evidence.blocking.pending > 0) blockerCode = "COMPLETION_EFFECT_UNKNOWN";
+    // #1442：只有「网关用量待核实」阻塞时，任务仍可完成；用量保持未知并写入回执留审计。
+    const blocking = completionBlockingVerdict(evidence.blocking, evidence.usageBlocking);
+    if (!blockerCode && blocking.blocked) blockerCode = "COMPLETION_EFFECT_UNKNOWN";
     const receiptRef = completionReceiptId(input.jobId, input.key);
     const recoveryState = blockerCode
       ? await recordCompletionRecovery(tx, job, String(attempt.id), receiptRef, blockerCode, evidence) : undefined;
@@ -174,7 +176,8 @@ export async function recordCompletionProposal(input: {
       DonePayload.parse(input.rawInput);
       await recordCompletionRecoveryAccepted(tx, job, String(attempt.id), evidence);
       result = { statusCode: 200, body: { accepted: true, operation: "mark_job_done",
-        receipt_ref: receiptRef, receipt_status: "persisted_deferred", proposal_revision: input.revision } };
+        receipt_ref: receiptRef, receipt_status: "persisted_deferred", proposal_revision: input.revision,
+        ...(blocking.usageOnly > 0 ? { usage_unverified: true } : {}) } };
     } else if (result.body.repair && !recoveryState) {
       const repair = result.body.repair as RepairFeedback;
       const remainingTokens = tokenBudget ? tokenBudget.remaining_tokens : configuredRepairTokenLimit();
@@ -195,7 +198,8 @@ export async function recordCompletionProposal(input: {
       repair_token_limit: tokenBudget ? tokenBudget.limit_tokens : configuredRepairTokenLimit(),
       execution_deadline: tokenBudget?.deadline ?? (job.execution_deadline_at ? new Date(job.execution_deadline_at).toISOString()
         : new Date(new Date(job.started_at).getTime() + Number(job.timeout_sec) * 1000).toISOString()),
-      evidence_sha256: evidence.sha256, ...(recoveryState ? { recovery_ref: recoveryState.recovery_ref } : {}) };
+      evidence_sha256: evidence.sha256, ...(blocking.usageOnly > 0 ? { usage_unverified: true } : {}),
+      ...(recoveryState ? { recovery_ref: recoveryState.recovery_ref } : {}) };
     // Accepted completion must remain available when ordinary semantic output exhausts its bucket.
     // Rejected proposals stay bounded by the standard bucket and persistent repair limit.
     await consumeEventRateLimit(tx, input.jobId, accepted ? "done" : "control_receipt", new Date());

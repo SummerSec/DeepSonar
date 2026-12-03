@@ -53,8 +53,22 @@ export async function readCompletionRecoveryProjection(db: typeof sql, jobId: st
   return state ? projectCompletionRecovery(state) : undefined;
 }
 
+/** 只由平台对账处理的用量记录（gateway_model_request），不计入任务完成阻塞。 */
+export interface CompletionUsageBlocking { unknown: number; pending: number }
+
+/**
+ * 完成阻塞判定：#1442——只有「费用/用量待核实」阻塞时，任务仍可提交有效结果，
+ * 用量保持未知并留审计；其它未知或未结算的外部效果仍然阻塞。
+ */
+export function completionBlockingVerdict(blocking: CompletionRecoveryProjection["blocking"], usage: CompletionUsageBlocking) {
+  const usageOnly = Math.max(0, usage.unknown) + Math.max(0, usage.pending);
+  const total = Math.max(0, blocking.unknown) + Math.max(0, blocking.pending);
+  const other = Math.max(0, total - usageOnly);
+  return { blocked: other > 0, other, usageOnly };
+}
+
 export interface CompletionRecoveryEvidence {
-  sha256: string; blocking: CompletionRecoveryProjection["blocking"];
+  sha256: string; blocking: CompletionRecoveryProjection["blocking"]; usageBlocking: CompletionUsageBlocking;
   effects: CompletionRecoveryProjection["effects"]; acceptedEffects: NonNullable<RepairFeedback["accepted_effects"]>;
   acceptedTotal: number; truncated: boolean; remaining: number;
   repairUsageStatus: "known" | "pending" | "unknown" | null;
@@ -69,6 +83,8 @@ export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, a
     count(*) FILTER (WHERE e.status='effect_pending' AND NOT
       (${active} AND e.attempt_id=${attemptId} AND e.effect_kind IN ('agent_run','agent_resume')))::int AS pending,
     count(*) FILTER (WHERE e.status='settled')::int AS accepted,
+    count(*) FILTER (WHERE e.status='unknown' AND e.effect_kind='gateway_model_request')::int AS usage_unknown,
+    count(*) FILTER (WHERE e.status='effect_pending' AND e.effect_kind='gateway_model_request')::int AS usage_pending,
     encode(sha256(convert_to(COALESCE(string_agg(encode(sha256(convert_to(jsonb_build_array(e.id,e.attempt_id,e.effect_id,e.effect_kind,e.status,
       e.updated_at,e.settlement_json,l.id,l.settlement_status,l.input_tokens,l.output_tokens,l.total_tokens,
       l.cache_read_input_tokens,l.cache_creation_input_tokens,l.adjustment_tokens,l.source,l.observed_at)::text,'UTF8')),'hex'),
@@ -81,13 +97,14 @@ export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, a
   const accepted = await db`SELECT id,status FROM job_attempt_effects WHERE job_id=${String(job.id)} AND status='settled'
     ORDER BY id LIMIT ${COMPLETION_RECOVERY_EFFECT_LIMIT}`;
   const blocking = { unknown: Number(counts.unknown), pending: Number(counts.pending) };
+  const usageBlocking = { unknown: Number(counts.usage_unknown), pending: Number(counts.usage_pending) };
   const size = blocking.unknown + blocking.pending;
   const repairBudget = await readRepairTokenBudget(db, String(job.id));
   return {
     sha256: controlInputDigest({ effects: counts.effects_sha256, job_status: job.status, attempt_id: attemptId,
       attempt_status: attempt?.status, cancel_requested: attempt?.cancel_requested, repair_usage: repairBudget?.usage_status ?? "known",
       snapshot: controlInputDigest(job.agent_snapshot_json), started_at: job.started_at instanceof Date ? job.started_at.toISOString() : job.started_at, timeout_sec: job.timeout_sec }),
-    blocking, effects: rows.map(row => ({ effect_ref: String(row.id), effect_kind: String(row.effect_kind), status: row.status as "unknown" | "effect_pending" })),
+    blocking, usageBlocking, effects: rows.map(row => ({ effect_ref: String(row.id), effect_kind: String(row.effect_kind), status: row.status as "unknown" | "effect_pending" })),
     acceptedEffects: accepted.map(row => ({ effect_id: String(row.id), status: String(row.status) })),
     acceptedTotal: Number(counts.accepted), truncated: size > rows.length, remaining: Math.max(0, size - rows.length),
     repairUsageStatus: repairBudget?.usage_status ?? null,

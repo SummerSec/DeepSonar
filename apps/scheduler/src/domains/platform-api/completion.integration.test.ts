@@ -338,10 +338,22 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
     await sql`UPDATE job_attempts SET cancel_requested=true,cancel_requested_at=now() WHERE id=${e.attemptId}`;
     assert.equal((await e.post(randomUUID(), 0, { summary: "valid completion" })).json().error_code, "COMPLETION_ATTEMPT_INACTIVE");
     assert.equal(e.calls.prepare, 0);
+    // #1442：网关用量待核实由平台对账，不再阻塞任务完成；用量保持未知并留审计。
     for (const status of ["unknown", "effect_pending"]) {
       const f = await setup();
       await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
         VALUES(${f.attemptId},${f.jobId},'gateway:test','gateway_model_request',${status})`;
+      const done = await f.post(randomUUID(), 0, { summary: "valid completion" });
+      assert.equal(done.statusCode, 200, done.body);
+      assert.equal(done.json().accepted, true);
+      assert.equal(done.json().usage_unverified, true, "只有网关用量未核实时必须显式标记未知");
+      assert.equal(f.calls.prepare, 1, "费用待核实不得阻塞完成准备");
+    }
+    // 非网关的未知外部效果仍然阻塞完成。
+    for (const status of ["unknown", "effect_pending"]) {
+      const f = await setup();
+      await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+        VALUES(${f.attemptId},${f.jobId},'external:test','external_write',${status})`;
       assert.equal((await f.post(randomUUID(), 0, { summary: "valid completion" })).json().error_code, "COMPLETION_EFFECT_UNKNOWN");
       assert.equal(f.calls.prepare, 0);
     }
