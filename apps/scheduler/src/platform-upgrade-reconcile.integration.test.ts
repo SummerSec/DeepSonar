@@ -181,7 +181,7 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       const canvas = `bc-${job.slice(0, 8)}`;
       await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','failed','{}')`;
       await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'fixture broadcast canvas')`;
-      const [factNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title) VALUES(${randomUUID()},${canvas},'fact','事实') RETURNING id`;
+      const [factNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status) VALUES(${randomUUID()},${canvas},'fact','事实','unverified') RETURNING id`;
       const effectId = `n${String(factNode.id)}:${job}:1`;
       const attemptId = await db.begin(async (tx) => {
         const kernel = tx as unknown as AttemptDatabase;
