@@ -9,7 +9,7 @@ import postgres from "postgres";
 import { SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
 import { readUpgradePlan } from "./platform-upgrade-schema-plan.js";
 import { beginEffect, createAttempt, markAttemptInterrupted, settleEffect, type AttemptDatabase } from "./domains/job-attempt/application.js";
-import { countUnsettledEffects, DEFAULT_RECONCILE_LIMIT, runEffectReconcile, settleEffectByOperator } from "./domains/job-attempt/reconcile-effects-runner.js";
+import { countUnsettledEffects, DEFAULT_RECONCILE_LIMIT, reconcileJobEffects, runEffectReconcile, settleEffectByOperator } from "./domains/job-attempt/reconcile-effects-runner.js";
 import { RECONCILE_INPUT_SCHEMA, RECONCILE_RESULT_SCHEMA } from "./domains/job-attempt/reconcile-effects.js";
 import type { EffectKind } from "./domains/job-attempt/model.js";
 
@@ -97,6 +97,34 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
         }
       });
     }
+
+    await t.test("中断、单 Job 对账和全局对账只采用当前作用域内的已结算用量", async () => {
+      const foreignProject = randomUUID();
+      await db`INSERT INTO projects(id,name) VALUES(${foreignProject},'foreign usage fixture')`;
+      for (const path of ["interrupt", "job", "global"] as const) {
+        await reset();
+        for (const scenario of ["unknown", "not_reported", "settled", "foreign_job", "foreign_project"] as const) {
+          const f = await fixture("gateway_model_request", "effect_pending", path === "interrupt");
+          const ledgerJob = scenario === "foreign_job" ? (await fixture("gateway_model_request", "settled")).job : f.job;
+          const ledgerProject = scenario === "foreign_project" ? foreignProject : project;
+          const status = scenario === "unknown" || scenario === "not_reported" ? scenario : "settled";
+          const [ledger] = await db`INSERT INTO job_usage_ledger(job_id,project_id,attempt_id,effect_id,request_no,provider,settlement_status)
+            VALUES(${ledgerJob},${ledgerProject},${f.attempt},'fixture-effect',1,'offline',${status}) RETURNING *`;
+          if (path === "interrupt") await db.begin(tx => markAttemptInterrupted(tx as unknown as AttemptDatabase, f.job, "fixture interrupted"));
+          else if (path === "job") await reconcileJobEffects(migration, f.job, "fixture:job");
+          else await runEffectReconcile(migration, { action: "apply", operation_id: "fixture:global" });
+          const after = await effect(f.id);
+          if (scenario === "settled") {
+            assert.equal(after.status, "settled", path);
+            assert.equal(after.settlement_json.outcome, "applied_with_usage", path);
+          } else {
+            assert.equal(after.status, path === "interrupt" ? "unknown" : "effect_pending", `${path}/${scenario}`);
+            assert.deepEqual(after.settlement_json, {}, `${path}/${scenario}`);
+          }
+          assert.deepEqual((await db`SELECT * FROM job_usage_ledger WHERE id=${ledger.id}`)[0], ledger);
+        }
+      }
+    });
 
     await t.test("interrupted unknown stays blocked until one audited attestation; repeat and late kernel preserve evidence", async () => {
       await reset();

@@ -1,5 +1,10 @@
 import type { sql } from "../../db.js";
 
+/** 中断和后台对账共用。e 是效果，j 是所属 Job。 */
+export const SETTLED_GATEWAY_USAGE_COUNT_SQL = `(SELECT count(*)::int FROM job_usage_ledger l
+  WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id
+    AND l.job_id = e.job_id AND l.project_id = j.project_id AND l.settlement_status = 'settled')`;
+
 /** e 是效果，l 是网关账本。仅识别已返回失败且用量待核实的请求。 */
 export function gatewayUsageAwaitingVerification(db: typeof sql) {
   return db`COALESCE(e.status='unknown' AND e.effect_kind='gateway_model_request'
