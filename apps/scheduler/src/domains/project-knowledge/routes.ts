@@ -96,6 +96,27 @@ async function versionFor(db: Db, projectId: string, itemId: string, versionId: 
   return version as Row | undefined;
 }
 
+/** #1321：按版本聚合只读使用统计；失败时返回 available=false（不是零）。 */
+async function readVersionUsage(db: Db, projectId: string, versionIds: string[]): Promise<{
+  usage: Map<string, VersionUsage>; available: boolean;
+}> {
+  if (!versionIds.length) return { usage: new Map<string, VersionUsage>(), available: true };
+  try {
+    const rows = await db<Array<{ version_id: string; reads: number; adoptions: number }>>`
+      SELECT version_id::text AS version_id, count(*)::int AS reads,
+             count(*) FILTER (WHERE feedback_json->'adopted' = 'true'::jsonb
+               AND jsonb_array_length(CASE WHEN jsonb_typeof(feedback_json->'evidence_refs') = 'array'
+                 THEN feedback_json->'evidence_refs' ELSE '[]'::jsonb END) > 0)::int AS adoptions
+        FROM project_knowledge_usages
+       WHERE project_id=${projectId} AND owner_project_id=${projectId}
+         AND version_id = ANY(${versionIds}::uuid[])
+       GROUP BY version_id`;
+    return { usage: versionUsageFromRows(rows), available: true };
+  } catch {
+    return { usage: new Map<string, VersionUsage>(), available: false };
+  }
+}
+
 async function itemDetail(db: Db, projectId: string, itemId: string, actor?: Actor) {
   const item = await itemFor(db, projectId, itemId);
   if (!item) return null;
@@ -111,7 +132,13 @@ async function itemDetail(db: Db, projectId: string, itemId: string, actor?: Act
     FROM project_knowledge_versions v WHERE v.project_id=${projectId} AND v.item_id=${itemId} AND ${publicKnowledgeVersion(db)}
       AND ${readableVersionSources(db, keysText)}
     ORDER BY version DESC LIMIT 51`;
-  const visibleVersions = redactVersionSources(versions as Row[], actor);
+  const detailUsage = await readVersionUsage(db, projectId, (versions as Row[]).map((row) => String(row.id)));
+  const visibleVersions = redactVersionSources(versions as Row[], actor).map((row) => ({
+    ...row,
+    usage: detailUsage.available
+      ? detailUsage.usage.get(String(row.id)) ?? EMPTY_VERSION_USAGE
+      : UNAVAILABLE_VERSION_USAGE,
+  }));
   // #1286：关联信息同样以「通过授权的版本」为边界，不能从全部历史版本取数。
   const visibleIds = (versions as Row[]).map((row) => String(row.id)).join("\u0001");
   // 条目关联、候选与基线都在 SQL 里先过滤，再排序取页：较新的不可见提案不会挤掉较旧的可读提案。
@@ -250,24 +277,7 @@ async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promi
   if (!visible.length) return { summaries, feedback, eligibility: new Map(), usage: new Map(), usageAvailable: true };
   for (const row of visible) feedback.set(String(row.active_version_id), { ...EMPTY_FEEDBACK });
   const versionIds = visible.map((row) => String(row.active_version_id));
-  // #1321：每版本的阅读/采纳计数，一次批量聚合；读失败只影响这一块，不让列表 500，
-  // 但失败必须以 available=false 表达，不能伪装成「0 次使用」。
-  let usageRows: Array<{ version_id: string; reads: number; adoptions: number }> = [];
-  let usageAvailable = true;
-  try {
-    usageRows = await db<Array<{ version_id: string; reads: number; adoptions: number }>>`
-      SELECT version_id::text AS version_id, count(*)::int AS reads,
-             count(*) FILTER (WHERE feedback_json->'adopted' = 'true'::jsonb
-               AND jsonb_array_length(CASE WHEN jsonb_typeof(feedback_json->'evidence_refs') = 'array'
-                 THEN feedback_json->'evidence_refs' ELSE '[]'::jsonb END) > 0)::int AS adoptions
-        FROM project_knowledge_usages
-       WHERE project_id=${projectId} AND owner_project_id=${projectId}
-         AND version_id = ANY(${versionIds}::uuid[])
-       GROUP BY version_id`;
-  } catch {
-    usageAvailable = false;
-  }
-  const usage = usageAvailable ? versionUsageFromRows(usageRows) : new Map<string, VersionUsage>();
+  const { usage, available: usageAvailable } = await readVersionUsage(db, projectId, versionIds);
   // 资格统计是只读投影：它失败不得让整个列表 500（#1321 列表 500 的止血修复）。
   let eligibility: Map<string, KnowledgeEligibility>;
   try {
@@ -416,7 +426,12 @@ export function registerProjectKnowledgeRoutes(
         FROM project_knowledge_versions v WHERE v.project_id=${projectId} AND v.item_id=${itemId} AND ${publicKnowledgeVersion(db)}
           AND ${readableVersionSources(db, keysText)}
         ORDER BY version DESC LIMIT ${page.limit + 1} OFFSET ${page.offset}`;
-      return { items: redactVersionSources(rows.slice(0, page.limit) as Row[], req.actor),
+      const pageRows = rows.slice(0, page.limit) as Row[];
+      const listUsage = await readVersionUsage(db, projectId, pageRows.map((row) => String(row.id)));
+      return { items: redactVersionSources(pageRows, req.actor).map((row) => ({
+          ...row,
+          usage: listUsage.available ? listUsage.usage.get(String(row.id)) ?? EMPTY_VERSION_USAGE : UNAVAILABLE_VERSION_USAGE,
+        })),
         next_offset: rows.length > page.limit ? page.offset + page.limit : null };
     } catch (error) { return errorReply(reply, error); }
   });

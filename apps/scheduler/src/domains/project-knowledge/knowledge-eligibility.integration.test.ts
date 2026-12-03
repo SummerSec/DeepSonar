@@ -227,6 +227,54 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     assert.equal(usageRow.usage.reads, 3, "三次读取都要计入 reads");
     assert.equal(usageRow.usage.adoptions, 1,
       "只有布尔 adopted=true 且带证据的那一次算确认采纳（字符串 true 与无证据都不算）");
+    // 历史版本同样带同一口径的统计：详情与版本列表都要能读到，不是只有卡片有。
+    const usageDetail = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}` });
+    const detailVersion = usageDetail.json().versions[0];
+    assert.equal(detailVersion.usage.available, true, "详情里的版本同样给出可用统计");
+    assert.equal(detailVersion.usage.reads, 3, "详情里的 reads 与列表同源");
+    assert.equal(detailVersion.usage.adoptions, 1, "详情里的 adoptions 与列表同源");
+    const usageVersions = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}/versions?limit=10` });
+    const listedVersion = usageVersions.json().items[0];
+    assert.equal(listedVersion.usage.reads, 3, "分页版本列表同样带 reads");
+    assert.equal(listedVersion.usage.adoptions, 1, "分页版本列表同样带 adoptions");
+    // 评审：必须证明历史版本拿的是自己的数字，而不是当前版本的。给同一加 v2（2 次读取、0 采纳），
+    // 让 v2 成为活跃版本，再用版本 ID 核对详情、用 limit=1 翻到第二页核对 v1。
+    const usageV2Id = randomUUID();
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash)
+      VALUES(${usageV2Id},${projectId},${usageItemId},2,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
+    const usageV2Reader = async (feedback: Record<string, unknown>) => {
+      const job = await mkJob();
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+        owner_project_id,version_id,feedback_json)
+        VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${usageV2Id},
+          ${db.json(feedback as never)})`;
+    };
+    await usageV2Reader({ outcome: "success", adopted: true, evidence_refs: [`fact:${randomUUID()}`] });
+    await usageV2Reader({ outcome: "success", adopted: true, evidence_refs: [`fact:${randomUUID()}`] });
+    await db`UPDATE project_knowledge_items SET active_version_id=${usageV2Id} WHERE id=${usageItemId}`;
+
+    const twoRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
+    const twoRow = twoRes.json().items.find((entry: { id: string }) => entry.id === usageItemId);
+    assert.equal(twoRow.usage.reads, 2, "活跃版本换成 v2 后卡片给 v2 的 reads");
+    assert.equal(twoRow.usage.adoptions, 2, "v2 两次确认采纳");
+
+    const twoDetail = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}` });
+    const byId = new Map((twoDetail.json().versions as Array<{ id: string; usage: { reads: number; adoptions: number } }>)
+      .map((entry) => [entry.id, entry.usage]));
+    assert.deepEqual(byId.get(usageV2Id), { available: true, reads: 2, adoptions: 2 }, "详情里 v2 用自己的计数");
+    assert.deepEqual(byId.get(usageVersionId), { available: true, reads: 3, adoptions: 1 }, "详情里 v1 仍用自己的计数");
+
+    const pageOne = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}/versions?limit=1` });
+    const pageOneBody = pageOne.json() as { items: Array<{ id: string; usage: { reads: number } }>; next_offset: number | null };
+    assert.equal(pageOneBody.items[0]?.id, usageV2Id, "第一页是 v2");
+    assert.equal(pageOneBody.next_offset, 1, "还有第二页");
+    const pageTwo = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}/versions?limit=1&offset=1` });
+    const pageTwoBody = pageTwo.json() as { items: Array<{ id: string; usage: { reads: number; adoptions: number } }> };
+    assert.equal(pageTwoBody.items[0]?.id, usageVersionId, "第二页是 v1");
+    assert.deepEqual(pageTwoBody.items[0]?.usage, { available: true, reads: 3, adoptions: 1 }, "第二页的 v1 不得拿到 v2 的数字");
+
+
 
     // 评审：异常历史数据不得让整页统计不可用——标量 feedback_json、或 evidence_refs 不是数组，
     // 在只靠 AND 求值顺序的写法下会让 jsonb_array_length 抛错，整块统计退化成不可用。
@@ -242,9 +290,14 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     const abnormalRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
     const abnormalRow = abnormalRes.json().items.find((entry: { id: string }) => entry.id === usageItemId);
     assert.equal(abnormalRes.statusCode, 200, "异常历史数据不得让列表接口失败");
+    // 列表行对应活跃版本（v2），异常行写在 v1，所以可用性在列表上验、计数按版本 ID 验。
     assert.equal(abnormalRow.usage.available, true, "异常历史数据不得把统计降级成不可用");
-    assert.equal(abnormalRow.usage.reads, 5, "异常行仍是读取，计入 reads");
-    assert.equal(abnormalRow.usage.adoptions, 1, "异常行不得被算成确认采纳");
+    assert.equal(abnormalRow.usage.reads, 2, "v2 的读取数不受 v1 的异常行影响");
+    const abnormalDetail = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}` });
+    const v1Usage = (abnormalDetail.json().versions as Array<{ id: string; usage: { available: boolean; reads: number; adoptions: number } }>)
+      .find((entry) => entry.id === usageVersionId)?.usage;
+    assert.deepEqual(v1Usage, { available: true, reads: 5, adoptions: 1 },
+      "异常行只算读取、不算确认采纳，且不把该版本统计打成不可用");
 
     await app.close();
   });
