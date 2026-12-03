@@ -53,3 +53,26 @@ test("#1438 模块卡片只显示名称与一句用途，不再印英文模块 i
   assert.doesNotMatch(panel, />\s*\{mod\.id\}\s*</u, "卡片不得把模块 id 当可见文本渲染");
   assert.match(panel, /\{mod\.hint\}/u, "卡片仍需渲染用途说明");
 });
+
+/** 只取实际渲染的 JSX 文本：取标签之间的文字，跳过表达式与注释段。 */
+function renderedCopy(source: string): string {
+  const root = Math.max(source.indexOf("return ("), source.indexOf("return <"));
+  const jsx = source.slice(root < 0 ? 0 : root);
+  const text: string[] = [];
+  for (const match of jsx.matchAll(/>([^<>]+)</gu)) {
+    const value = match[1].trim();
+    if (!value || value.includes("{") || value.includes("}")) continue;
+    text.push(value);
+  }
+  return text.join("\n");
+}
+
+test("#1438 任务创建面板可见文案不含 Issue 号、数学符号与后端内部标识", () => {
+  const text = renderedCopy(read("components/TaskContractEditor.tsx"));
+  assert.ok(text.length > 0, "必须能取到渲染文案，扫不到内容不算通过");
+  assert.match(text, /不要填写密码/u, "说明文字必须被扫到（不是只扫到面板标题）");
+  assert.match(text, /成果规则未知/u, "状态提示必须被扫到");
+  for (const rule of BANNED) {
+    assert.doesNotMatch(text, rule.pattern, `任务创建面板可见文案含${rule.label}`);
+  }
+});
