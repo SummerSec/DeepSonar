@@ -13,6 +13,7 @@ const evidence = (overrides: Partial<EffectEvidence> = {}): EffectEvidence => ({
   attemptStatus: "failed",
   sandboxId: null,
   usageRows: 0,
+  usageSettledRows: 0,
   canvasNodeId: null,
   ...overrides,
 });
@@ -24,14 +25,19 @@ test("a terminal attempt cannot prove an agent_run process exited", () => {
   }
 });
 
-test("gateway_model_request is only settled when the usage ledger recorded the request", () => {
+test("gateway_model_request needs a SETTLED usage ledger row, not just any row", () => {
   assert.deepEqual(
-    classifyEffect(evidence({ effectKind: "gateway_model_request", usageRows: 3 })),
+    classifyEffect(evidence({ effectKind: "gateway_model_request", usageRows: 3, usageSettledRows: 2 })),
     { decision: "auto", rule: "usage_ledger_recorded", settlement: { outcome: "applied_with_usage", usage_rows: 3 } },
   );
   assert.deepEqual(
     classifyEffect(evidence({ effectKind: "gateway_model_request", usageRows: 0 })),
     { decision: "undecided", rule: "usage_ledger_missing", missing: ["job_usage_ledger_row"] },
+  );
+  // #1442：账本行存在但结算状态未知时，不得算作已用用量。
+  assert.deepEqual(
+    classifyEffect(evidence({ effectKind: "gateway_model_request", usageRows: 4, usageSettledRows: 0 })),
+    { decision: "undecided", rule: "usage_settlement_unconfirmed", missing: ["settled_job_usage_ledger_row"] },
   );
 });
 
@@ -64,7 +70,7 @@ test("canvas_delivery needs the delivered node, and unknown kinds are never gues
 test("the summary compresses hundreds of rows into few lines and lists only the residue", () => {
   const rows: EffectEvidence[] = [
     ...Array.from({ length: 250 }, (_, index) => evidence({ id: `agent-${index}`, attemptStatus: "failed" })),
-    ...Array.from({ length: 31 }, (_, index) => evidence({ id: `usage-${index}`, effectKind: "gateway_model_request", usageRows: 2 })),
+    ...Array.from({ length: 31 }, (_, index) => evidence({ id: `usage-${index}`, effectKind: "gateway_model_request", usageRows: 2, usageSettledRows: 2 })),
     ...Array.from({ length: 26 }, (_, index) => evidence({ id: `provision-${index}`, effectKind: "provision", sandboxId: null })),
     ...Array.from({ length: 15 }, (_, index) => evidence({ id: `canvas-${index}`, effectKind: "canvas_delivery", canvasNodeId: `node-${index}` })),
     evidence({ id: "undecided-usage", effectKind: "gateway_model_request", usageRows: 0 }),

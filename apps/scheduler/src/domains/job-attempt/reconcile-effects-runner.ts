@@ -52,6 +52,8 @@ SELECT e.id::text AS id,
        a.status AS attempt_status,
        coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
        (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id) AS usage_rows,
+       (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id
+          AND l.settlement_status = 'settled') AS usage_settled_rows,
        (SELECT n.id::text FROM canvas_nodes n WHERE n.job_id = e.job_id ORDER BY n.id LIMIT 1) AS canvas_node_id
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
@@ -70,6 +72,7 @@ interface EvidenceRow {
   attempt_status: string | null;
   sandbox_id: string | null;
   usage_rows: number | string | null;
+  usage_settled_rows: number | string | null;
   canvas_node_id: string | null;
 }
 
@@ -92,6 +95,7 @@ const toEvidence = (row: EvidenceRow): EffectEvidence => ({
   attemptStatus: row.attempt_status === null || row.attempt_status === undefined ? null : String(row.attempt_status),
   sandboxId: row.sandbox_id === null || row.sandbox_id === undefined ? null : String(row.sandbox_id),
   usageRows: Number(row.usage_rows ?? 0),
+  usageSettledRows: Number(row.usage_settled_rows ?? 0),
   canvasNodeId: row.canvas_node_id === null || row.canvas_node_id === undefined ? null : String(row.canvas_node_id),
 });
 
@@ -190,6 +194,8 @@ SELECT e.id::text AS id,
        a.status AS attempt_status,
        coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
        (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id) AS usage_rows,
+       (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id
+          AND l.settlement_status = 'settled') AS usage_settled_rows,
        (SELECT n.id::text FROM canvas_nodes n WHERE n.job_id = e.job_id ORDER BY n.id LIMIT 1) AS canvas_node_id
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id

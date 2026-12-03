@@ -7,7 +7,7 @@ import { DEFAULT_EFFECT_RECONCILE_LIMIT, startEffectReconcileLoop } from "./effe
 // A fake connection: the loop must run the real runner (scan + settle), so the
 // evidence query and the settlement UPDATE are both exercised.
 
-type Row = { id: string; effect_kind: string; attempt_status: string | null; sandbox_id: string | null; usage_rows: number; canvas_node_id: string | null };
+type Row = { id: string; effect_kind: string; attempt_status: string | null; sandbox_id: string | null; usage_rows: number; usage_settled_rows?: number; canvas_node_id: string | null };
 
 function fakeConnection(rows: Row[]) {
   const statements: string[] = [];

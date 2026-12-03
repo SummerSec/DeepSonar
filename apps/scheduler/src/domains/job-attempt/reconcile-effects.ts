@@ -31,6 +31,8 @@ export interface EffectEvidence {
   readonly sandboxId: string | null;
   /** `job_usage_ledger` rows attributed to this attempt/effect. */
   readonly usageRows: number;
+  /** Of those rows, the ones whose `settlement_status` is settled (#1442). */
+  readonly usageSettledRows: number;
   /** Id of the canvas node delivered by this effect, when the platform recorded one. */
   readonly canvasNodeId: string | null;
 }
@@ -67,10 +69,15 @@ export function classifyEffect(effect: EffectEvidence): EffectClassification {
     case "agent_run":
     case "agent_resume":
       return { decision: "undecided", rule: "run_exit_unproven", missing: ["exact_host_destroy_receipt"] };
-    case "gateway_model_request":
-      return Number.isSafeInteger(effect.usageRows) && effect.usageRows > 0
+    case "gateway_model_request": {
+      // #1442：有账本行只证明「有记录」，不证明「已结清」；未结清时不得算成 applied_with_usage。
+      if (!(Number.isSafeInteger(effect.usageRows) && effect.usageRows > 0)) {
+        return { decision: "undecided", rule: "usage_ledger_missing", missing: ["job_usage_ledger_row"] };
+      }
+      return Number.isSafeInteger(effect.usageSettledRows) && effect.usageSettledRows > 0
         ? { decision: "auto", rule: "usage_ledger_recorded", settlement: { outcome: "applied_with_usage", usage_rows: effect.usageRows } }
-        : { decision: "undecided", rule: "usage_ledger_missing", missing: ["job_usage_ledger_row"] };
+        : { decision: "undecided", rule: "usage_settlement_unconfirmed", missing: ["settled_job_usage_ledger_row"] };
+    }
     case "provision":
       // A recorded sandbox was created, so the effect reached the resource layer and the
       // resource is gone now; no sandbox id means it never got that far.
