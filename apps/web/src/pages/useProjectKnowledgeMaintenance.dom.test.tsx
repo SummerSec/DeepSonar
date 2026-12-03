@@ -952,6 +952,7 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     },
     versionFeedback: async (_projectId: string, _itemId: string, versionId: string) => {
       if (versionId !== historical.id) {
+        if (versionId === "version-a1") throw new Error("feedback unavailable");
         return { counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 } } as never;
       }
       const counts = { total: 2, success: 1, failure: 1, inapplicable: 0, unrated: 0 };
@@ -998,9 +999,10 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     await click(byText(/^v2 · 人工维护 maintainer-a$/u));
     assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "历史版本必须显示该版自己的统计（来自 versions[]，不是精确版本详情）");
     assert.doesNotMatch(statsLine(), /读取 20 次|确认采纳 9 次/u, "不得借用当前版本的统计");
-    // 评价请求还没回来：正文已经可读，不因评价慢而阻塞
+    // 评价请求还没回来：正文已经可读，不因评价慢而阻塞；加载中要写明，不能写成「暂无评价」
     assert.match(statsLine(), /读取 3 次/u, "慢的评价请求不得阻塞正文");
-    assert.doesNotMatch(statsLine(), /2 条阅读记录/u, "评价未返回前不显示旧内容");
+    assert.match(statsLine(), /评价加载中/u, "评价加载中要有自己的提示");
+    assert.doesNotMatch(statsLine(), /当前版本暂无评价|2 条阅读记录/u, "加载中不得写成暂无评价或旧内容");
     // 切到统计不可用的 v1：先显示不可用，再让 v2 的迟到评价回来
     await click(byText(/^v1 · 人工维护 maintainer-a$/u));
     assert.match(statsLine(), /使用统计暂不可用/u, "统计不可用要如实标注");
@@ -1013,6 +1015,16 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     await click(byText(/^v2 · 人工维护 maintainer-a$/u));
     await flush();
     assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次 · 2 条阅读记录：有用 1 · 不适用 0 · 无用 1/u, "选中该版本时才显示它的评价");
+    // 刷新会重载第一页版本列表，但当前正在看的旧版正文还在：统计与评价不得消失。
+    await click(byText(/^刷新$/u));
+    await flush();
+    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "刷新后旧版本统计仍在（来自版本统计缓存）");
+    assert.doesNotMatch(statsLine(), /读取 20 次|确认采纳 9 次/u, "刷新后不得改成别的版本的数字");
+    // 评价读取失败要与「暂无评价」区分
+    await click(byText(/^v1 · 人工维护 maintainer-a$/u));
+    await flush();
+    assert.match(statsLine(), /评价暂时无法读取/u, "评价读取失败要单独写明");
+    assert.doesNotMatch(statsLine(), /当前版本暂无评价/u, "读取失败不得写成暂无评价");
   } finally {
     Object.assign(api, originalApi);
     Object.assign(projectKnowledgeApi, originalKnowledge);

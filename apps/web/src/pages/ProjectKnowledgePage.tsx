@@ -88,8 +88,13 @@ export function ProjectKnowledgePage() {
   const [versions, setVersions] = useState<KnowledgeVersion[]>([]);
   const [nextVersionOffset, setNextVersionOffset] = useState<number | null>(null);
   const [versionId, setVersionId] = useState<string | null>(null);
-  const [versionFeedback, setVersionFeedback] = useState<{ total: number; success: number; failure: number; inapplicable: number; unrated: number } | null>(null);
-  const [versionFeedbackFor, setVersionFeedbackFor] = useState<string | null>(null);
+  // 评价三态：加载中 / 有数据（含零条）/ 读取失败。只有「成功返回零条」才写「暂无评价」。
+  const [versionFeedbackState, setVersionFeedbackState] = useState<{
+    versionId: string; status: "loading" | "ready" | "error";
+    counts: { total: number; success: number; failure: number; inapplicable: number; unrated: number } | null;
+  }>({ versionId: "", status: "loading", counts: null });
+  // 版本统计缓存：刷新会重载第一页，但用户正在看的旧版正文仍在，统计不该跟着消失。
+  const [usageIndex, setUsageIndex] = useState<Record<string, { available: boolean; reads: number | null; adoptions: number | null }>>({});
   const versionIdRef = useRef<string | null>(null);
   versionIdRef.current = versionId;
   const [version, setVersion] = useState<KnowledgeVersionDetail | null>(null);
@@ -125,6 +130,7 @@ export function ProjectKnowledgePage() {
         if (!active) return;
         setDetail(result);
         setVersions(result.versions);
+        rememberUsage(result.versions);
         setNextVersionOffset(result.versions_next_offset);
         setDetailLoading(false);
         const fallback = result.active_version_id ?? result.versions[0]?.id ?? null;
@@ -158,12 +164,13 @@ export function ProjectKnowledgePage() {
 
   // 评价明细单独加载：它慢不能拖住正文，且迟到的旧版本回复不得覆盖当前版本。
   useEffect(() => {
-    if (!projectId || !selectedId || !versionId || !canRead) { setVersionFeedback(null); setVersionFeedbackFor(null); return; }
+    if (!projectId || !selectedId || !versionId || !canRead) { setVersionFeedbackState({ versionId: "", status: "loading", counts: null }); return; }
     const wanted = versionId;
     let active = true;
+    setVersionFeedbackState({ versionId: wanted, status: "loading", counts: null });
     projectKnowledgeApi.versionFeedback(projectId, selectedId, wanted)
-      .then((result) => { if (active) { setVersionFeedback(result.counts); setVersionFeedbackFor(wanted); } })
-      .catch(() => { if (active) { setVersionFeedback(null); setVersionFeedbackFor(wanted); } });
+      .then((result) => { if (active) setVersionFeedbackState({ versionId: wanted, status: "ready", counts: result.counts }); })
+      .catch(() => { if (active) setVersionFeedbackState({ versionId: wanted, status: "error", counts: null }); });
     return () => { active = false; };
   }, [projectId, selectedId, versionId, canRead, refresh]);
 
@@ -174,8 +181,10 @@ export function ProjectKnowledgePage() {
 
   // 统计只认已授权的版本列表（条目详情 versions[] 与分页版本列表）；
   // 精确版本详情端点不返回 usage，不能拿它显示数字（评审 r1）。
-  const selectedVersionUsage = version ? versions.find((entry) => entry.id === version.id)?.usage ?? null : null;
-  const currentVersionFeedback = version && versionFeedbackFor === version.id ? versionFeedback : null;
+  const selectedVersionUsage = version
+    ? versions.find((entry) => entry.id === version.id)?.usage ?? usageIndex[version.id] ?? null
+    : null;
+  const currentFeedbackState = version && versionFeedbackState.versionId === version.id ? versionFeedbackState : null;
 
   const maintenance = useProjectKnowledgeMaintenance({
     projectId: projectId ?? "", selectedId, versionId, refreshKey: refresh,
@@ -208,10 +217,20 @@ export function ProjectKnowledgePage() {
     catch (error) { setReceiptError(error instanceof Error ? error.message : String(error)); }
   }
 
+  const rememberUsage = (rows: readonly KnowledgeVersion[]) => {
+    setUsageIndex((current) => {
+      const next = { ...current };
+      let changed = false;
+      for (const row of rows) if (row.usage) { next[row.id] = row.usage; changed = true; }
+      return changed ? next : current;
+    });
+  };
+
   async function loadMoreVersions() {
     if (!projectId || !selectedId || nextVersionOffset === null) return;
     try {
       const page = await projectKnowledgeApi.versions(projectId, selectedId, nextVersionOffset);
+      rememberUsage(page.items);
       setVersions((current) => [...current, ...page.items.filter((item) => !current.some((prior) => prior.id === item.id))]);
       setNextVersionOffset(page.next_offset);
     } catch (error) { setDetailError(error instanceof Error ? error.message : String(error)); }
@@ -328,7 +347,10 @@ export function ProjectKnowledgePage() {
             {version.revision_reason ? ` · 修订原因：${version.revision_reason}` : ""}
           </p>}
           {version && <p className="px-1 text-[11px] text-zinc-500">
-            本版本：{usageLine(selectedVersionUsage)}{usageLine(selectedVersionUsage) ? " · " : ""}{feedbackLine(currentVersionFeedback)}
+            本版本：{usageLine(selectedVersionUsage)}{usageLine(selectedVersionUsage) ? " · " : ""}
+            {currentFeedbackState?.status === "loading" ? "评价加载中"
+              : currentFeedbackState?.status === "error" ? "评价暂时无法读取"
+              : feedbackLine(currentFeedbackState?.counts ?? null)}
           </p>}
           {version && <VersionContent value={version} />}
           <div className="grid gap-4 lg:grid-cols-2">
