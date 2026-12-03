@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import postgres from "postgres";
 import { SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
 import { readUpgradePlan } from "./platform-upgrade-schema-plan.js";
-import { beginEffect, createAttempt, markAttemptInterrupted, settleEffect, type AttemptDatabase } from "./domains/job-attempt/application.js";
+import { beginEffect, createAttempt, markAttemptInterrupted, settleAttemptTerminal, settleEffect, type AttemptDatabase } from "./domains/job-attempt/application.js";
 import { countUnsettledEffects, DEFAULT_RECONCILE_LIMIT, reconcileJobEffects, runEffectReconcile, settleEffectByOperator } from "./domains/job-attempt/reconcile-effects-runner.js";
 import { RECONCILE_INPUT_SCHEMA, RECONCILE_RESULT_SCHEMA } from "./domains/job-attempt/reconcile-effects.js";
 import type { EffectKind } from "./domains/job-attempt/model.js";
@@ -142,6 +142,8 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
         const kernel = tx as unknown as AttemptDatabase;
         const row = await createAttempt(kernel, job);
         await tx`UPDATE job_attempts SET started_at=now() - interval '5 minutes' WHERE id=${String(row.id)}`;
+        // 让本轮 Attempt 走真实终态路径，否则全局对账会跳过 active Attempt，反例变成假通过。
+        await settleAttemptTerminal(kernel, job, "failed", { reason: "fixture terminal" });
         return String(row.id);
       });
       const message = randomUUID();
@@ -152,6 +154,8 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       await db`UPDATE job_attempt_effects SET status='unknown' WHERE attempt_id=${currentAttempt} AND effect_id=${effectId}`;
       const [row] = await db`SELECT id FROM job_attempt_effects WHERE attempt_id=${currentAttempt} AND effect_id=${effectId}`;
       const settle = async () => {
+        const scanned = await runEffectReconcile(db as unknown as MigrationConnection, { action: "scan", operation_id: `fixture-1446-scan-${message.slice(0, 8)}` });
+        assert.ok(scanned.summary.undecided_count >= 1, "反例必须真的被扫描到，而不是因夹具不合资格被跳过");
         await runEffectReconcile(db as unknown as MigrationConnection, { action: "apply", operation_id: `fixture-1446-${message.slice(0, 8)}` });
         return effect(String(row.id));
       };
