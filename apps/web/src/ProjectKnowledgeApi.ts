@@ -1,5 +1,12 @@
 import { getLocalToken } from "./api";
 
+/** #1321：每版本的只读使用统计；统计失败时 available=false 且两项为 null（不是零）。 */
+export interface KnowledgeUsage {
+  available: boolean;
+  reads: number | null;
+  adoptions: number | null;
+}
+
 export interface KnowledgeItem {
   id: string;
   project_id: string;
@@ -17,6 +24,8 @@ export interface KnowledgeItem {
   summary?: string | null;
   /** #1256：按本条当前版本聚合的评价计数；没有记录时各计数为 0。 */
   feedback?: { total: number; success: number; failure: number; inapplicable: number; unrated: number };
+  /** #1321：本条当前版本的读取/确认采纳计数。 */
+  usage?: KnowledgeUsage | null;
 }
 
 export interface KnowledgeVersion {
@@ -34,6 +43,8 @@ export interface KnowledgeVersion {
   revoked_at: string | null;
   revoked_reason: string | null;
   created_at: string;
+  /** #1321：该版本的读取/确认采纳计数（历史版本各自计数）。 */
+  usage?: KnowledgeUsage | null;
 }
 
 export interface KnowledgeGrant {
