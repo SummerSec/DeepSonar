@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-02
+> 同步日期：2026-12-03
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面和 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -452,5 +452,7 @@ GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项
 FR-CRED-003 / NFR-OBS-001 复用 `GET /dashboard/usage` 的项目权限、画布过滤与时间窗口。`models` 增加 `settled`、`unknown`、`not_reported` 计数，`unconfirmed_models` 按未确认请求数降序返回最多 8 个 Provider/model/workload 项。原 Token 排名与总计继续独立返回，零 Token 项可进入待确认表。字段、注意力成本与验收入口见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#模型用量待确认看板1082)，无数据库或写 API 变化。最终 SHA Actions 待验。
 
 ### 创建期 PTY 续做许可（#1181）
+
+固定只读摘要使用 `POST /jobs`，要求真实管理员用户和 `pty_continuation: "checkpoint_once"`。请求只接受 `project_id`、`type: "platform_status_native_summary"`、许可和可选空 `payload`。调用方不得提供提示、外部目标、模型、镜像、工具或运行预算。服务端从项目准入目录选用 Pi 或 Claude Code、Anthropic 模型和可信 base 镜像，冻结固定只读配置。成功返回 201、Job ID、项目、画布、类型和状态。权限不足返回 401 或 403，输入不符返回 400，准入条件缺失返回 409。拒绝不创建画布、Job 或许可。[隔离 HTTP 与 Dispatcher 验收](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)覆盖该入口。
 
 `POST /jobs` 可选 `pty_continuation: "checkpoint_once"`。仅真实认证的 admin 用户、新建显式 `network_policy.allow_egress=false` 的 explore/analyze/review 候选；冻结 shared_assets 须明确为空数组（缺失、畸形或存在共享资产均拒绝）；须冻结身份/版本匹配当前注册实现且支持持久会话捕获与恢复的 Pi/Claude Code adapter；DSH、缺失或不匹配的冻结 adapter 在创建事务内拒绝（409），不留下 Job/Canvas 或许可审计。内部调用、API token、其他角色、历史导入和任意 payload 字段不产生许可。显式 consent 的创建 payload 不得含顶层 `runtime_evidence`、`dispatched_prompt`、`runtime_activity`（409，创建前拒绝）；运行中宿主写入这些投影不影响原业务输入摘要。拒绝前不创建 Job/Canvas；事务内重新检查授权并把不可变许可审计与新 Job 原子提交。显式手动重跑作废原许可。adapter 升级后旧快照不再具备 PTY 续做准备；可按既有准入显式人工重跑或新建任务。该字段仅记录意图，不启动自动恢复；合法 checkpoint/生命周期消费仍待实现，原 effect `never` 不变。机器契约以 OpenAPI 和真实 HTTP/PG 回归为准，最终 SHA Actions 待验。

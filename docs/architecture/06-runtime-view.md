@@ -3,7 +3,7 @@
 #1211 的任务创建将画布、根节点、冻结目标和首个 Job 放在现有 `createJob` 的同一事务中，沿用有界数据库冲突重试。设备准入与快照冻结失败回滚完整创建，提交后的统计和 Provider 模型审计继续由公共入口处理。正常 HTTP 与拒绝后记录完整性回归接既有 device-lease Actions。
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-02
+> 同步日期：2026-12-03
 
 #1252 的[Responses 完成尾部与结算时序](../MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)在已验证完成后允许单个精确结束标记。未压缩 Responses SSE 暂存当前完成块至原流结束和 usage/effect 事务处理后再交付，原 deadline、取消、回显与未知效果规则继续生效。前序内容保持流式，现场尾帧与最终 SHA Actions 另验。
 
@@ -399,11 +399,11 @@ PTY 断点封存的[采集时限](../../apps/scheduler/src/domains/job-lifecycle
 
 ### 内部只读原生会话续做（#1181）
 
-Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)限于 `platform_status_native_summary`。管理员在创建期许可。作业只读取本项目的待处理和运行中计数。执行器使用软件锁定的 Pi 或 Claude Code，关闭工具、MCP、额外技能、设备和外部目标网络。模型请求仅经过当前 Attempt 的 Gateway 凭据。公开 Job 创建接口拒绝该类型。
+Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)限于 `platform_status_native_summary`。已认证管理员可通过既有 `POST /jobs` 显式授权。创建事务从项目准入目录冻结 Pi 或 Claude Code、Anthropic 模型和可信 base 镜像，同时保存画布、Job、原始预算和许可。作业只读取本项目的待处理和运行中计数。执行器关闭工具、MCP、额外技能、设备和外部目标网络。模型请求仅经过当前 Attempt 的 Gateway 凭据。
 
 原会话须有原生完整 assistant 回合和可信传输中断。启动对账和运行期 Reaper 共用有界准入。清理确认后，核验旧沙箱销毁、凭据撤销、效果结清、原画布和原许可。只读候选拒绝工作区文件。事务外读取封存会话并校验字节，事务内复核同一份封存清单。原内核生成的 Gateway 预算回执须匹配原事件身份和冻结快照。后继领取后在同一事务消耗一次许可，保留原截止时间和累计预算。分配沙箱、启动 CLI 和 Gateway 接受请求前均重核权限。恢复后继再次中断时保留证据并停止。
 
-[完整验收入口](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)让实际 Dispatcher 和隔离 PostgreSQL 执行两款真实 CLI，使用回环模型和独立的重启进程。用例注入终态帧丢失，覆盖旧资源清理、原会话、单次发布、原预算、原截止时间和迟到回执。反例覆盖清理失败、授权撤销、取消和未知效果。最终 SHA 的 GitHub Actions 结果仍须核对。
+[完整验收入口](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)从 Management HTTP 管理员请求创建 Job，再让实际 Dispatcher 和隔离 PostgreSQL 执行两款真实 CLI。夹具使用回环模型和独立的重启进程。用例注入终态帧丢失，覆盖旧资源清理、原会话、单次发布、原预算、原截止时间和迟到回执。反例覆盖未授权创建、指定提示与目标、清理失败、授权撤销、取消和未知效果。最终 SHA 的 GitHub Actions 结果仍须核对。
 
 ## 普通文本凭据出口（#1032）
 

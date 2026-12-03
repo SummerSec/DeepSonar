@@ -1,5 +1,5 @@
 # DeepSonar 文档索引
-#1181 的原生 PTY 续做实现限于 Scheduler 注册的内部只读状态摘要。真实 Dispatcher 和隔离 PostgreSQL 的完整验证已接入 GitHub Actions，最终提交结果待核对。见[运行时视图](architecture/06-runtime-view.md#内部只读原生会话续做1181)。
+#1181 的原生 PTY 续做限于 Scheduler 注册的内部只读状态摘要。已认证管理员通过既有 Management 接口显式授权。Management HTTP、真实 Dispatcher 和隔离 PostgreSQL 的验收已接入 GitHub Actions，最终提交结果待核对。见[运行时视图](architecture/06-runtime-view.md#内部只读原生会话续做1181)。
 
 #1181 的[启动前拒绝](architecture/06-runtime-view.md#pty-清理事实与精确对账1143)阻止仅有审计的后继按普通 Job 启动。
 
