@@ -3,24 +3,24 @@
  * 可选模块与 `apps/scheduler/src/transfer/modules.ts` 的 CUSTOM_EXPORT_MODULES 同步。
  */
 export const PROJECT_PRESETS = [
-  { id: "configuration" as const, label: "配置模板", hint: "规则 / 角色 / Skill / 环境（无任务历史）" },
-  { id: "project_full" as const, label: "完整项目", hint: "含任务、Finding、事件；要求无活动 Job，不可客户端豁免" },
-  { id: "evidence_archive" as const, label: "证据归档", hint: "允许活动 Job；含任务、Finding、事件与审计（一致快照）" },
-  { id: "custom" as const, label: "自定义模块", hint: "自选已实现模块；任务/Finding 需无活动 Job；仅勾选事件时可显式允许" },
+  { id: "configuration" as const, label: "配置模板", hint: "规则 / 角色 / 模块 / 环境，不含任务历史" },
+  { id: "project_full" as const, label: "完整项目", hint: "含任务、Finding 与事件；请等任务结束后再导出，或改用证据归档" },
+  { id: "evidence_archive" as const, label: "证据归档", hint: "含任务、Finding、事件与审计；活动任务可一并归档" },
+  { id: "custom" as const, label: "自定义模块", hint: "自选模块；导出事件时可包含活动任务" },
 ] as const;
 
 export type ProjectExportPreset = (typeof PROJECT_PRESETS)[number]["id"];
 
 export const PROJECT_EXPORT_MODULES = [
   { id: "rules", label: "规则", hint: "项目规则与协议覆盖" },
-  { id: "roles", label: "角色", hint: "角色注册与项目 RoleConfig" },
+  { id: "roles", label: "角色", hint: "角色注册与项目运行配置" },
   { id: "skills", label: "模块源", hint: "Skill / 插件源引用（导入后需重新审批）" },
   { id: "runtime_images", label: "运行镜像", hint: "平台目录缺省引用" },
-  { id: "environment", label: "环境变量", hint: "env_keys 与已脱敏值，不含 Secret" },
-  { id: "credentials", label: "凭据元数据", hint: "仅名称 / provider / 指纹，不含明文" },
-  { id: "tasks", label: "任务", hint: "画布、Job、节点；有活动 Job 时需改用证据归档" },
-  { id: "findings", label: "Finding", hint: "已提交 Finding；有活动 Job 时需改用证据归档" },
-  { id: "events", label: "事件", hint: "语义事件流；可显式允许活动 Job，达上限会标记截断" },
+  { id: "environment", label: "环境变量", hint: "变量键与脱敏值，不含密钥" },
+  { id: "credentials", label: "凭据元数据", hint: "仅名称、provider 与指纹，不含密钥" },
+  { id: "tasks", label: "任务", hint: "画布、任务与节点" },
+  { id: "findings", label: "Finding", hint: "已提交的 Finding" },
+  { id: "events", label: "事件", hint: "语义事件流；超出上限会标记截断" },
   { id: "audit_archive", label: "审计归档", hint: "项目审计日志（脱敏）" },
 ] as const;
 
