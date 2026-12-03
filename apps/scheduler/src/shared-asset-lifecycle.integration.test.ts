@@ -1016,6 +1016,18 @@ if (!testDatabaseUrl) {
         });
         await assertOrdinary(first, "claimed");
         assert.deepEqual(await readOrdinary(broken), beforeBroken);
+        // #1431 评审：前一页已提交的工作「仍且仅派发一次」——再次领取不得把已 claimed 的那条再交出去，
+        // 只允许交回尚未领取的那条，否则同一条工作会被派发两次。
+        const second = captureOutcome(claimPendingJobs(), () => {});
+        try {
+          const result = await bounded(second, "second claim after a partial-page fault did not settle");
+          if (result.status === "rejected") throw result.reason;
+          assert.ok(!result.value.some((job) => job.id === first.jobId),
+            "已提交且已 claimed 的前一页任务不得在再次领取时被重新交出（否则会派发两次）");
+          assert.deepEqual(result.value.map((job) => job.id), [broken.jobId],
+            "再次领取只应交回尚未领取的那条");
+        } finally { await Promise.allSettled([second]); }
+        await assertOrdinary(broken, "claimed");
       });
     } catch (error) {
       failed = true;
