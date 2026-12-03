@@ -71,6 +71,7 @@ test("knowledge maintenance keeps feedback visible, unique keys per draft and re
     archive: async () => { mutating.push("archive"); return { item_ref: item.id, status: "retired" }; },
     restore: async () => { mutating.push("restore"); return { item_ref: item.id, status: "active" }; },
   });
+  let releaseHistoricalFeedback: ((counts?: unknown) => void) | null = null;
   const root = createRoot(dom.window.document.getElementById("root")!);
   const flush = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
   const byText = (text: string | RegExp): HTMLElement | undefined =>
@@ -936,16 +937,33 @@ test("historical version shows its own reads and adoptions, and unavailable stat
       actor: { type: "api_token", id: "maintainer", name: "maintainer", role: "operator", scopes: ["projects:read", "projects:write"] } }),
     projects: async () => [], credentials: async () => [],
   });
+  let releaseHistoricalFeedback: (() => void) | null = null;
+  let historicalFeedbackDelayed = false;
   Object.assign(projectKnowledgeApi, {
     list: async () => ({ items: [item], next_offset: null }),
     detail: async () => ({ ...item, versions: [active, historical, unavailable], versions_next_offset: null,
       proposals: [], evaluations: [], usages: [] }) as never,
-    version: async (_projectId: string, _itemId: string, versionId: string) => ({ ...byId[versionId]!,
-      item: { id: item.id, kind: "memory", title: item.title, logical_key: item.logical_key },
-      candidate: { kind: "memory", content: `${versionId} 正文` } }) as never,
-    versionFeedback: async (_projectId: string, _itemId: string, versionId: string) => ({ counts: versionId === historical.id
-      ? { total: 2, success: 1, failure: 1, inapplicable: 0, unrated: 0 }
-      : { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 } }) as never,
+    version: async (_projectId: string, _itemId: string, versionId: string) => {
+      // 精确版本详情端点不返回 usage：页面必须从条目详情的 versions[] 取统计。
+      const { usage: _notProjected, ...withoutUsage } = byId[versionId]!;
+      return { ...withoutUsage,
+        item: { id: item.id, kind: "memory", title: item.title, logical_key: item.logical_key },
+        candidate: { kind: "memory", content: `${versionId} 正文` } } as never;
+    },
+    versionFeedback: async (_projectId: string, _itemId: string, versionId: string) => {
+      if (versionId !== historical.id) {
+        return { counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 } } as never;
+      }
+      const counts = { total: 2, success: 1, failure: 1, inapplicable: 0, unrated: 0 };
+      // 只有第一次请求被挂住，用来证明迟到的旧版本回复不覆盖新选中版本。
+      if (!historicalFeedbackDelayed) {
+        historicalFeedbackDelayed = true;
+        return { counts: await new Promise<typeof counts>((resolve) => {
+          releaseHistoricalFeedback = () => resolve(counts);
+        }) } as never;
+      }
+      return { counts } as never;
+    },
     grants: async () => [],
     activity: async () => ({ items: [], next_offset: null,
       collection: { state: "idle", pending_sources: 0, consecutive_failures: 0, next_collection_at: null },
@@ -978,13 +996,23 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     assert.match(statsLine(), /读取 20 次 · 确认采纳 9 次/u, "当前版本先显示自己的统计");
     // 切到 v2：只能显示 v2 的数字，不得沿用 v3 的
     await click(byText(/^v2 · 人工维护 maintainer-a$/u));
-    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "历史版本必须显示该版自己的统计");
+    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次/u, "历史版本必须显示该版自己的统计（来自 versions[]，不是精确版本详情）");
     assert.doesNotMatch(statsLine(), /读取 20 次|确认采纳 9 次/u, "不得借用当前版本的统计");
-    assert.match(statsLine(), /2 条阅读记录：有用 1 · 不适用 0 · 无用 1/u, "历史版本的评价明细按该版返回");
-    // 统计不可用：显示不可用，绝不冒充 0
+    // 评价请求还没回来：正文已经可读，不因评价慢而阻塞
+    assert.match(statsLine(), /读取 3 次/u, "慢的评价请求不得阻塞正文");
+    assert.doesNotMatch(statsLine(), /2 条阅读记录/u, "评价未返回前不显示旧内容");
+    // 切到统计不可用的 v1：先显示不可用，再让 v2 的迟到评价回来
     await click(byText(/^v1 · 人工维护 maintainer-a$/u));
     assert.match(statsLine(), /使用统计暂不可用/u, "统计不可用要如实标注");
     assert.doesNotMatch(statsLine(), /读取 0 次|确认采纳 0 次/u, "不可用不得写成 0");
+    await act(async () => { releaseHistoricalFeedback?.(); });
+    await flush();
+    assert.match(statsLine(), /使用统计暂不可用/u, "旧版本的评价迟到不得覆盖当前版本");
+    assert.doesNotMatch(statsLine(), /2 条阅读记录/u, "旧版本的评价不得出现在新选中版本上");
+    // 回到 v2 才能看到它自己的评价明细
+    await click(byText(/^v2 · 人工维护 maintainer-a$/u));
+    await flush();
+    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次 · 2 条阅读记录：有用 1 · 不适用 0 · 无用 1/u, "选中该版本时才显示它的评价");
   } finally {
     Object.assign(api, originalApi);
     Object.assign(projectKnowledgeApi, originalKnowledge);

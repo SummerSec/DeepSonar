@@ -89,6 +89,7 @@ export function ProjectKnowledgePage() {
   const [nextVersionOffset, setNextVersionOffset] = useState<number | null>(null);
   const [versionId, setVersionId] = useState<string | null>(null);
   const [versionFeedback, setVersionFeedback] = useState<{ total: number; success: number; failure: number; inapplicable: number; unrated: number } | null>(null);
+  const [versionFeedbackFor, setVersionFeedbackFor] = useState<string | null>(null);
   const versionIdRef = useRef<string | null>(null);
   versionIdRef.current = versionId;
   const [version, setVersion] = useState<KnowledgeVersionDetail | null>(null);
@@ -149,10 +150,20 @@ export function ProjectKnowledgePage() {
     Promise.all([
       projectKnowledgeApi.version(projectId, selectedId, versionId),
       projectKnowledgeApi.grants(projectId, selectedId, versionId),
-      projectKnowledgeApi.versionFeedback(projectId, selectedId, versionId).catch(() => null),
-    ]).then(([detailVersion, versionGrants, versionFeedback]) => {
-      if (active) { setVersion(detailVersion); setGrants(versionGrants); setVersionFeedback(versionFeedback?.counts ?? null); }
+    ]).then(([detailVersion, versionGrants]) => {
+      if (active) { setVersion(detailVersion); setGrants(versionGrants); }
     }).catch((error) => { if (active) setDetailError(error instanceof Error ? error.message : String(error)); });
+    return () => { active = false; };
+  }, [projectId, selectedId, versionId, canRead, refresh]);
+
+  // 评价明细单独加载：它慢不能拖住正文，且迟到的旧版本回复不得覆盖当前版本。
+  useEffect(() => {
+    if (!projectId || !selectedId || !versionId || !canRead) { setVersionFeedback(null); setVersionFeedbackFor(null); return; }
+    const wanted = versionId;
+    let active = true;
+    projectKnowledgeApi.versionFeedback(projectId, selectedId, wanted)
+      .then((result) => { if (active) { setVersionFeedback(result.counts); setVersionFeedbackFor(wanted); } })
+      .catch(() => { if (active) { setVersionFeedback(null); setVersionFeedbackFor(wanted); } });
     return () => { active = false; };
   }, [projectId, selectedId, versionId, canRead, refresh]);
 
@@ -160,6 +171,11 @@ export function ProjectKnowledgePage() {
     if (!canWrite) return;
     api.projects().then(setProjects).catch(() => setProjects([]));
   }, [canWrite]);
+
+  // 统计只认已授权的版本列表（条目详情 versions[] 与分页版本列表）；
+  // 精确版本详情端点不返回 usage，不能拿它显示数字（评审 r1）。
+  const selectedVersionUsage = version ? versions.find((entry) => entry.id === version.id)?.usage ?? null : null;
+  const currentVersionFeedback = version && versionFeedbackFor === version.id ? versionFeedback : null;
 
   const maintenance = useProjectKnowledgeMaintenance({
     projectId: projectId ?? "", selectedId, versionId, refreshKey: refresh,
@@ -312,7 +328,7 @@ export function ProjectKnowledgePage() {
             {version.revision_reason ? ` · 修订原因：${version.revision_reason}` : ""}
           </p>}
           {version && <p className="px-1 text-[11px] text-zinc-500">
-            本版本：{usageLine(version.usage)}{usageLine(version.usage) ? " · " : ""}{feedbackLine(versionFeedback)}
+            本版本：{usageLine(selectedVersionUsage)}{usageLine(selectedVersionUsage) ? " · " : ""}{feedbackLine(currentVersionFeedback)}
           </p>}
           {version && <VersionContent value={version} />}
           <div className="grid gap-4 lg:grid-cols-2">
