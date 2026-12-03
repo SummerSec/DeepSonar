@@ -24,7 +24,7 @@ while (Date.now() < deadline) {
   await new Promise(resolve => setTimeout(resolve, 500));
 }
 assert.ok(ready, "isolated loopback registry must become ready");
-execFileSync("docker", ["tag", built.Id, `${repository}:fixture`], { stdio: "inherit" });
+execFileSync("docker", ["tag", source, `${repository}:fixture`], { stdio: "inherit" });
 execFileSync("docker", ["push", `${repository}:fixture`], { stdio: "inherit", timeout: 600_000 });
 const readManifest = async ref => {
   const response = await fetch(`${origin}/v2/${name}/manifests/${ref}`, {
@@ -41,19 +41,23 @@ const readManifest = async ref => {
   return { digest, manifest: JSON.parse(bytes.toString("utf8")) };
 };
 let selected = await readManifest("fixture");
+const publishedDigest = selected.digest;
 if (Array.isArray(selected.manifest.manifests)) {
   const matches = selected.manifest.manifests.filter(entry => entry.platform?.os === "linux" && entry.platform?.architecture === built.Architecture);
   assert.equal(matches.length, 1, "one runnable native payload must match the inspected build");
   assert.match(matches[0].digest, /^sha256:[a-f0-9]{64}$/u);
   selected = await readManifest(matches[0].digest);
 }
-assert.equal(selected.manifest.config?.digest, built.Id, "actual manifest config must be the original locally built image");
+const configId = selected.manifest.config?.digest;
+assert.match(configId, /^sha256:[a-f0-9]{64}$/u);
+// Docker 的镜像 ID 可能是配置、平台 manifest 或多平台索引的摘要。
+assert.ok([configId, selected.digest, publishedDigest].includes(built.Id), "published manifest must identify the original local build");
 const imageRef = `${repository}@${selected.digest}`;
 execFileSync("docker", ["pull", imageRef], { stdio: "inherit", timeout: 600_000 });
 const pulled = inspect(imageRef);
-assert.equal(pulled.Id, built.Id, "immutable pull must retain exact build content");
+assert.ok([configId, selected.digest].includes(pulled.Id), "immutable pull must retain exact build content");
 assert.equal(pulled.Architecture, built.Architecture);
 assert.ok(pulled.RepoDigests.includes(imageRef), "Docker must record the genuine registry RepoDigest");
 assert.ok(process.env.GITHUB_ENV, "this preparation writes only the current Actions job environment");
-appendFileSync(process.env.GITHUB_ENV, `${envPrefix}_IMAGE=${imageRef}\n${envPrefix}_EXPECTED_CONFIG_ID=${built.Id}\n`);
-console.log(JSON.stringify({ loopback_registry_fixture: true, image_ref: imageRef, manifest_digest: selected.digest, config_id: built.Id, architecture: built.Architecture }));
+appendFileSync(process.env.GITHUB_ENV, `${envPrefix}_IMAGE=${imageRef}\n${envPrefix}_EXPECTED_CONFIG_ID=${configId}\n`);
+console.log(JSON.stringify({ loopback_registry_fixture: true, image_ref: imageRef, manifest_digest: selected.digest, config_id: configId, architecture: built.Architecture }));

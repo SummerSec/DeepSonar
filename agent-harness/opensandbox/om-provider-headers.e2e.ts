@@ -44,7 +44,7 @@ try {
   const expectedConfigId = process.env.OM_PROVIDER_HEADERS_EXPECTED_CONFIG_ID!.trim();
   assert.match(expectedConfigId, /^sha256:[a-f0-9]{64}$/u, "original locally built config identity is required");
   const image = JSON.parse(execFileSync("docker", ["image", "inspect", imageRef], { encoding: "utf8" }))[0];
-  assert.equal(image.Id, expectedConfigId, "pulled manifest must resolve to the originally built base config");
+  assert.ok([expectedConfigId, imageDigest].includes(image.Id), "pulled image must resolve to the verified config or manifest");
   assert.ok(Array.isArray(image.RepoDigests) && image.RepoDigests.includes(imageRef),
     "Docker must retain the exact pulled loopback repository manifest identity");
   assert.equal(image.Config.Labels["io.deepsonar.image-key"], "deepsonar-base", "base Docker image-key label");
@@ -69,7 +69,7 @@ try {
   const piVersion = execFileSync("docker", ["run", "--rm", "--network", "none", "--entrypoint", "pi", imageRef, "--version"], { encoding: "utf8" }).trim();
   // #1228: 候选分支要验证 Pi 1.6.1；稳定镜像仍是 1.5.2，两者都在已核验集合内。
   assert.match(piVersion, /\b(1\.5\.2|1\.6\.0|1\.6\.1)\b/u, "installed Pi CLI version must be a verified one");
-  report.image = { ref: imageRef, manifest_digest: imageDigest, config_id: image.Id, architecture: arch,
+  report.image = { ref: imageRef, manifest_digest: imageDigest, config_id: expectedConfigId, architecture: arch,
     catalog_fixture_version: declaredVersion, catalog_fixture_version_source: "current-om-contract-not-release-metadata",
     installed: { ...packageVersions, pi: piVersion } };
 
