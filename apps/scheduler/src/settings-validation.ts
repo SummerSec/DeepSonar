@@ -1,6 +1,10 @@
 import { FindingProtocolConfig } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { isProviderKnown, UNKNOWN_PROVIDER_ERROR } from "./credentials.js";
+import {
+  isValidRetirementEffectiveAt,
+  KNOWLEDGE_RETIRE_BOUNDS,
+} from "./domains/project-knowledge/eligibility.js";
 import { RUNTIME_KNOB_BOUNDS } from "./runtime-knobs.js";
 export const LEFTOVER_RULE_ALIAS_KEYS = ["autoVerifySeverities", "hubWaitSeverities", "AUTO_VERIFY_SEVERITIES"] as const;
 const RULE_CONCURRENCY_KEYS = new Set(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]);
@@ -11,6 +15,11 @@ const RUNTIME_KNOB_RULE_KEYS = {
   verifyTimeoutSec: RUNTIME_KNOB_BOUNDS.timeoutSec,
   provisionTimeoutSec: RUNTIME_KNOB_BOUNDS.provisionTimeoutSec,
 } as const;
+const KNOWLEDGE_RETIREMENT_INT_KEYS = {
+  knowledge_retirement_negative_tasks: KNOWLEDGE_RETIRE_BOUNDS.negativeTasks,
+  knowledge_retirement_idle_days: KNOWLEDGE_RETIRE_BOUNDS.idleDays,
+  knowledge_retirement_grace_days: KNOWLEDGE_RETIRE_BOUNDS.graceDays,
+} as const;
 const GLOBAL_ONLY_RULE_KEYS = new Set([
   "maxGlobalJobs",
   "maxJobsPerProject",
@@ -18,6 +27,10 @@ const GLOBAL_ONLY_RULE_KEYS = new Set([
   "maxConcurrentByProvider",
   "maxConcurrentByAgentCli",
   "provisionTimeoutSec",
+  "knowledge_retirement_enabled_at",
+  "knowledge_retirement_negative_tasks",
+  "knowledge_retirement_idle_days",
+  "knowledge_retirement_grace_days",
 ]);
 const CLI_CONCURRENCY_KEYS = new Set(["claude-code", "pi", "dsh"]);
 const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) => {
@@ -100,6 +113,27 @@ const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) =>
           ctx.addIssue({ code: "custom", path: ["maxConcurrentByAgentCli", cli], message: `${cli} 必须是 0-1000 的整数` });
         }
       }
+    }
+  }
+  if (Object.hasOwn(rules, "knowledge_retirement_enabled_at")) {
+    const value = rules.knowledge_retirement_enabled_at;
+    if (value !== null && !isValidRetirementEffectiveAt(value)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["knowledge_retirement_enabled_at"],
+        message: "knowledge_retirement_enabled_at 必须是 null 或不晚于当前时间的 UTC ISO-8601 时间串",
+      });
+    }
+  }
+  for (const [key, bound] of Object.entries(KNOWLEDGE_RETIREMENT_INT_KEYS)) {
+    if (!Object.hasOwn(rules, key)) continue;
+    const value = rules[key];
+    if (value !== null && (typeof value !== "number" || !Number.isInteger(value) || value < bound.min || value > bound.max)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [key],
+        message: `${key} 必须是 null（默认 ${bound.default}）或 ${bound.min}-${bound.max} 的整数`,
+      });
     }
   }
   if (!Object.hasOwn(rules, "maxConcurrentByProvider")) return;

@@ -145,3 +145,39 @@ test("全局三项并发拒绝零、小数和越界值并指出字段", async ()
     }
   } finally { await app.close(); }
 });
+
+test("#1321 知识淘汰阈值仅允许全局配置，项目设置拒绝且非法值被拦截", async () => {
+  const app = Fastify({ logger: false });
+  registerSettingsRoutes(app);
+  try {
+    for (const key of [
+      "knowledge_retirement_enabled_at",
+      "knowledge_retirement_negative_tasks",
+      "knowledge_retirement_idle_days",
+      "knowledge_retirement_grace_days",
+    ]) {
+      const value = key === "knowledge_retirement_enabled_at" ? "2026-01-01T00:00:00.000Z" : 10;
+      const proj = await app.inject({
+        method: "PATCH",
+        url: "/projects/11111111-1111-4111-8111-111111111111/settings",
+        payload: { rules: { [key]: value } },
+      });
+      assert.equal(proj.statusCode, 400, `${key} 禁止写在项目设置: ${proj.body}`);
+    }
+    for (const bad of [
+      { knowledge_retirement_enabled_at: "not-a-date" },
+      { knowledge_retirement_enabled_at: "2099-01-01T00:00:00.000Z" },
+      { knowledge_retirement_enabled_at: "2026-02-30T00:00:00.000Z" },
+      { knowledge_retirement_negative_tasks: 0 },
+      { knowledge_retirement_negative_tasks: 1001 },
+      { knowledge_retirement_negative_tasks: 2.5 },
+      { knowledge_retirement_idle_days: 0 },
+      { knowledge_retirement_idle_days: 3651 },
+      { knowledge_retirement_grace_days: 0 },
+      { knowledge_retirement_grace_days: 366 },
+    ]) {
+      const res = await app.inject({ method: "PATCH", url: "/global-settings", payload: { rules: bad } });
+      assert.equal(res.statusCode, 400, `非法全局淘汰配置应被拒绝: ${JSON.stringify(bad)} -> ${res.body}`);
+    }
+  } finally { await app.close(); }
+});

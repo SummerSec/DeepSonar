@@ -2,6 +2,7 @@ import type { RuntimeProcessObservation } from "@deepsonar/runtime-sandbox";
 import { recordDurableSystemAudit } from "./audit.js";
 import { sql } from "./db.js";
 import { assertBoundedJson } from "./domains/job-attempt/model.js";
+import { normalizeObservedWorkerId, workerPtyCircuit } from "./domains/worker-nodes/pty-circuit.js";
 import { inc } from "./metrics.js";
 
 export const PROCESS_OBSERVATION_SCHEMA = "deepsonar.runtime-process/v1";
@@ -53,11 +54,20 @@ export async function recordRuntimeProcessEvidence(db: typeof sql, scope: Scope,
     const previous = refs.find(ref => ref.sequence === observation.process_sequence);
     if (previous) {
       if (previous.process_id !== observation.process_id) throw new Error("RUNTIME_PROCESS_ID_CHANGED");
-      return false;
+      return { recorded: false as const, workerId: null as string | null };
     }
     if (refs.length >= 64) throw new Error("RUNTIME_PROCESS_OBSERVATION_LIMIT");
+    // #1339：唯一可信的宿主标识来自 worker-plane 持久化租约（worker_sandbox_leases.worker_id）。
+    // Kubernetes 或无租约场景诚实记 null，绝不从代理/API URL 猜测。
+    const [lease] = await tx<{ worker_id: string | null }[]>`
+      SELECT worker_id FROM worker_sandbox_leases
+       WHERE sandbox_id = ${scope.sandboxId}
+         AND (job_id IS NULL OR job_id = ${scope.jobId})
+         AND (attempt_id IS NULL OR attempt_id = ${scope.attemptId})
+       LIMIT 1`;
+    const workerId = normalizeObservedWorkerId(lease?.worker_id ?? null);
     const after = { schema: PROCESS_OBSERVATION_SCHEMA, job_id: scope.jobId, attempt_id: scope.attemptId,
-      sandbox_id: scope.sandboxId, effect_id: effect.effect_id, process_sequence: observation.process_sequence,
+      sandbox_id: scope.sandboxId, worker_id: workerId, effect_id: effect.effect_id, process_sequence: observation.process_sequence,
       process_id: observation.process_id, observed_at: new Date().toISOString(), ...diagnostic };
     assertBoundedJson(after, "runtime process evidence", 4096);
     const id = await recordDurableSystemAudit({ action: "job.runtime_process", projectId: String(job.project_id),
@@ -65,10 +75,13 @@ export async function recordRuntimeProcessEvidence(db: typeof sql, scope: Scope,
     await tx`UPDATE job_attempt_effects SET intent_json=intent_json || ${tx.json({ host_process_audits:
       [...refs, { sequence: observation.process_sequence, process_id: observation.process_id, audit_id: id }] } as never)},
       updated_at=clock_timestamp() WHERE id=${effect.id}`;
-    return true;
+    return { recorded: true as const, workerId };
   });
-  if (recorded) inc("deepsonar_runtime_process_terminations_total", { termination: d.termination,
-    caller: diagnostic.host_kill_caller ?? "none", cleanup: cleanup?.outcome ?? "unobserved" });
+  if (recorded.recorded) {
+    inc("deepsonar_runtime_process_terminations_total", { termination: d.termination,
+      caller: diagnostic.host_kill_caller ?? "none", cleanup: cleanup?.outcome ?? "unobserved" });
+    workerPtyCircuit.recordObservation(recorded.workerId, observation);
+  }
 }
 
 /** Read exact audit references through the owning effect, never scan untrusted stream text. */

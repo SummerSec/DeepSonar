@@ -318,3 +318,57 @@ test("OpenSandboxRunner provision then destroy returns worker-plane lease count 
   await runner.destroy(second);
   assert.equal(leases.size, 0);
 });
+
+test("#1309 worker-plane verifyAbsent queries ONLY the exact attempted worker and fails closed when unavailable", async () => {
+  const jobId = "11111111-1111-4111-8111-111111111111";
+  const attemptId = "22222222-2222-4222-8222-222222222222";
+  const w1 = worker("w1");
+  const w2 = worker("w2");
+  let w1HasLeftover = false;
+  let w1Key: string | undefined = "w1-key";
+  let w2Queried = 0;
+
+  const plane = createWorkerPlaneOpenSandboxClient({
+    createClient(connection) {
+      if (connection.domain === w1.endpoint) {
+        return {
+          create: async () => { throw Object.assign(new Error("Egress sidecar failed"), { statusCode: 500 }); },
+          connect: async () => undefined,
+          list: async () => w1HasLeftover ? [{ resourceId: "leftover-1", jobId, attemptId, state: "failed" }] : [],
+          verifyAbsent: async () => !w1HasLeftover,
+        };
+      }
+      return {
+        create: async () => fakeSession("w2-sb"),
+        connect: async () => undefined,
+        list: async () => { w2Queried += 1; return []; },
+      };
+    },
+    listWorkers: async () => [w1, w2],
+    claimWorker: async () => ({ ...w1, reservationId: "reserve-w1" }),
+    finalizeLease: async () => {},
+    recordLease: async () => {},
+    lookupLease: async () => null,
+    releaseLease: async () => {},
+    apiKeyOf: (id) => (id === "w1" ? w1Key : "w2-key"),
+  });
+
+  // Unknown (never attempted) job/attempt -> false
+  assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
+
+  // Attempt on w1 fails, w1 confirms absent -> true (w2 never queried)
+  await assert.rejects(() => plane.create(emptyCreate()), /Egress sidecar/);
+  assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), true);
+  assert.equal(w2Queried, 0);
+
+  // Attempt on w1 fails, w1 has a leftover -> false
+  w1HasLeftover = true;
+  await assert.rejects(() => plane.create(emptyCreate()), /Egress sidecar/);
+  assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
+
+  // Attempt on w1 fails, w1 API key disappears before verifyAbsent -> fail closed false
+  w1HasLeftover = false;
+  await assert.rejects(() => plane.create(emptyCreate()), /Egress sidecar/);
+  w1Key = undefined;
+  assert.equal(await plane.verifyAbsent!({ jobId, attemptId }), false);
+});

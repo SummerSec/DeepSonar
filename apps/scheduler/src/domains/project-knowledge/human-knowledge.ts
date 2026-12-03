@@ -1,5 +1,15 @@
 import { KnowledgeCandidate } from "@deepsonar/shared-types";
+import { recordDurableSystemAudit } from "../../audit.js";
 import { readKnowledgeVersionContent, registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
+import { computeGraceWindow, normalizeKnowledgeBody } from "./eligibility.js";
+import {
+  AUTO_RETIRED_REASONS,
+  KNOWLEDGE_AUDIT_RESTORED,
+  readGlobalRetirementPolicy,
+  readItemRetiredAt,
+  recordVersionPolishAudit,
+  RESTORABLE_RETIRED_REASONS,
+} from "./retirement.js";
 import { canonical, KnowledgeOperationError, sha256, type KnowledgeDb } from "./types.js";
 
 /** 人类（Web 操作员）在项目内维护知识时的身份；没有 Job/Attempt，因此单独记录作者。 */
@@ -85,13 +95,17 @@ export async function reviseHumanKnowledgeItem(
   if (snapshot.base_revoked_at) {
     throw new KnowledgeOperationError("KNOWLEDGE_REVOKED", "基准版本已被撤回，不能再基于它编辑", "permanent_failure", "停止基于这个版本编辑；需要新内容请新建条目。");
   }
-  // 关键词未传＝沿用基准版本；显式 [] 才清空。基准正文读失败必须让整笔编辑失败。
-  const inherited = input.keywords ?? await readVersionKeywords(db, String(snapshot.active_version_id));
+  // 读基准版本用于继承关键词与判断是否「仅元数据润色」（只改标题/关键词不清空负评票与闲置起点；
+  // 正文或 Skill 附件发生任何字符/缩进变化一律按实质修订开启新一轮票池）。
+  // 基准正文读失败必须让整笔编辑失败，不能静默清空关键词或把润色误判为实质修订。
+  const baseCandidate = await readKnowledgeVersionContent(db, String(snapshot.active_version_id));
+  const inherited = input.keywords ?? (Array.isArray(baseCandidate.keywords) ? baseCandidate.keywords : []);
   const candidate = KnowledgeCandidate.parse({
     kind: snapshot.kind, logical_key: snapshot.logical_key, title: input.title, keywords: inherited,
     ...(input.content === undefined ? {} : { content: input.content }),
     ...(input.files === undefined ? {} : { files: input.files }),
   });
+  const isPolish = normalizeKnowledgeBody(baseCandidate) === normalizeKnowledgeBody(candidate);
   // CAS 写在锁外完成；事务内只登记元数据并切换生效版本。
   const blob = await writeKnowledgeBlob(db, candidate);
   const version = expectedVersion + 1;
@@ -118,6 +132,15 @@ export async function reviseHumanKnowledgeItem(
     await registerKnowledgeBlob(blobDb, blob.hash, blob.bytes);
     const [created] = await tx`INSERT INTO project_knowledge_versions(project_id,item_id,version,content_sha256,created_by_type,created_by,revision_reason,sources_json,governance_hash)
       VALUES(${author.projectId},${itemId},${version},${blob.hash},'human',${author.id},${input.reason ?? null},'[]'::jsonb,${humanGovernanceHash({ projectId: author.projectId, itemId, version, contentHash: blob.hash })}) RETURNING id,version`;
+    if (isPolish) {
+      await recordVersionPolishAudit(blobDb, {
+        projectId: author.projectId,
+        itemId,
+        baseVersionId: String(snapshot.active_version_id),
+        newVersionId: String(created!.id),
+        actorId: `human:${author.id}`,
+      });
+    }
     await tx`UPDATE project_knowledge_items SET status='active',retired_reason=NULL,active_version_id=${String(created!.id)},title=${candidate.title},keywords_json=${tx.json(candidate.keywords ?? [])},generation=generation+1,updated_at=now() WHERE id=${itemId}`;
     return { item_ref: itemId, version_ref: String(created!.id), version: Number(created!.version) };
   });
@@ -132,28 +155,66 @@ export async function archiveHumanKnowledgeItem(db: KnowledgeDb, author: Knowled
     }
     if (item!.status === "retired") return { item_ref: itemId, status: "retired" as const };
     await tx`UPDATE project_knowledge_items SET status='retired',retired_reason='archived_by_user',generation=generation+1,updated_at=now() WHERE id=${itemId}`;
+    await recordDurableSystemAudit({
+      action: "project_knowledge.archived",
+      projectId: author.projectId,
+      resourceType: "project_knowledge_item",
+      resourceId: itemId,
+      actorId: `human:${author.id}`,
+      before: { status: String(item!.status) },
+      after: { status: "retired", retired_reason: "archived_by_user" },
+    }, tx as unknown as KnowledgeDb);
     return { item_ref: itemId, status: "retired" as const };
   });
 }
 
-export async function restoreHumanKnowledgeItem(db: KnowledgeDb, author: KnowledgeAuthor, itemId: string): Promise<{ item_ref: string; status: "active" }> {
-  return db.begin(async (tx) => {
-    const [item] = await tx`SELECT id,status,retired_reason,active_version_id FROM project_knowledge_items
+export async function restoreHumanKnowledgeItem(
+  db: KnowledgeDb,
+  author: KnowledgeAuthor,
+  itemId: string,
+  options: { reason?: string; now?: Date } = {},
+): Promise<{ item_ref: string; status: "active" }> {
+  const now = options.now ?? new Date();
+  return db.begin(async (txRaw) => {
+    const tx = txRaw as unknown as KnowledgeDb;
+    const [item] = await tx<Array<{
+      id: string; status: string; retired_reason: string | null; active_version_id: string | null; updated_at: Date;
+    }>>`SELECT id,status,retired_reason,active_version_id,updated_at FROM project_knowledge_items
       WHERE project_id=${author.projectId} AND id=${itemId} FOR UPDATE`;
     if (!item) notFound();
-    if (item!.status !== "retired" || item!.retired_reason !== "archived_by_user" || !item!.active_version_id) {
-      throw new KnowledgeOperationError("KNOWLEDGE_RESTORE_DENIED", "只有用户下架的条目可以恢复；评测淘汰或撤回的条目不能直接恢复", "permanent_failure", "不要通过恢复绕过评测淘汰或安全撤回；需要新内容请新建条目。");
+    if (item.status !== "retired" || !item.active_version_id
+      || !item.retired_reason || !RESTORABLE_RETIRED_REASONS.has(item.retired_reason)) {
+      throw new KnowledgeOperationError("KNOWLEDGE_RESTORE_DENIED", "只有用户下架或宽限期内自动下架的条目可以恢复；评测淘汰或撤回的条目不能直接恢复", "permanent_failure", "不要通过恢复绕过评测淘汰或安全撤回；需要新内容请新建条目。");
+    }
+    const [version] = await tx<Array<{ id: string; revoked_at: Date | null }>>`
+      SELECT id, revoked_at FROM project_knowledge_versions
+      WHERE project_id=${author.projectId} AND id=${item.active_version_id} FOR SHARE`;
+    if (!version || version.revoked_at) {
+      throw new KnowledgeOperationError("KNOWLEDGE_RESTORE_DENIED", "活跃版本已被撤回或不可用，无法恢复", "permanent_failure", "停止恢复这个条目；需要新内容请新建条目。");
+    }
+    if (AUTO_RETIRED_REASONS.has(item.retired_reason)) {
+      const policy = await readGlobalRetirementPolicy(tx, now);
+      const retiredAt = await readItemRetiredAt(tx, author.projectId, itemId, new Date(item.updated_at));
+      const grace = computeGraceWindow(retiredAt, policy.graceDays, now);
+      if (!grace.in_grace_period) {
+        throw new KnowledgeOperationError("KNOWLEDGE_GRACE_EXPIRED", "自动下架已超过宽限期，不能直接恢复", "permanent_failure", "宽限期已过；如需重新启用该知识请新建条目并经过正常评审。");
+      }
     }
     await tx`UPDATE project_knowledge_items SET status='active',retired_reason=NULL,generation=generation+1,updated_at=now() WHERE id=${itemId}`;
+    await recordDurableSystemAudit({
+      action: KNOWLEDGE_AUDIT_RESTORED,
+      projectId: author.projectId,
+      resourceType: "project_knowledge_item",
+      resourceId: itemId,
+      actorId: `human:${author.id}`,
+      before: { status: "retired", retired_reason: item.retired_reason, active_version_id: item.active_version_id },
+      after: {
+        status: "active",
+        previous_retired_reason: item.retired_reason,
+        active_version_id: item.active_version_id,
+        reason: options.reason ?? null,
+      },
+    }, tx);
     return { item_ref: itemId, status: "active" as const };
   });
-}
-
-/**
- * 读取基准版本的关键词。读取失败（版本被撤销、字节不可用）必须让整笔编辑失败，
- * 不能当成「没有关键词」继续写新版本——否则一次读取故障就会静默清空检索词。
- */
-async function readVersionKeywords(db: KnowledgeDb, versionId: string): Promise<string[]> {
-  const candidate = await readKnowledgeVersionContent(db, versionId);
-  return Array.isArray(candidate.keywords) ? candidate.keywords : [];
 }

@@ -108,7 +108,12 @@ export const ReviewProjectKnowledgePayload = z.object({
 }).strict();
 export const RecordKnowledgeFeedbackPayload = z.object({
   usage_ref: uuid, outcome: z.enum(["success", "failure", "inapplicable"]), evidence_refs: z.array(KnowledgeSourceRef).min(1).max(20),
-  next_action: z.enum(["reuse", "reevaluate", "revise", "merge", "retire"]), reason: text(2000),
+  next_action: z.enum(["reuse", "reevaluate", "revise", "merge", "retire"]), reason: text(2000).regex(/\S/u),
+  /**
+   * #1321：调用方显式确认「本任务确实采用了该精确版本」。
+   * 仅阅读或提交建议（省略或 false）不得计入自动下架确认票。
+   */
+  adopted: z.boolean().optional(),
 }).strict();
 export const GetKnowledgeReceiptPayload = z.object({ receipt_ref: uuid.optional(), idempotency_key: uuid.optional() }).strict()
   .refine((input) => Number(Boolean(input.receipt_ref)) + Number(Boolean(input.idempotency_key)) === 1, { message: "Exactly one receipt reference required" });

@@ -4,7 +4,8 @@ import { TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import { audit } from "../../audit.js";
 import { actorHasScope, type Actor } from "../../auth.js";
 import { readableVersionKeysJson, readableVersionSources } from "./version-visibility.js";
-import { knowledgeEligibility, resolveRetirementEffectiveAt, type Eligibility } from "./eligibility.js";
+import { type Eligibility } from "./eligibility.js";
+import { assessKnowledgeRetirementProtection, readVersionEligibilityMap } from "./retirement.js";
 import { sql } from "../../db.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
@@ -150,10 +151,20 @@ async function itemDetail(db: Db, projectId: string, itemId: string, actor?: Act
     : [];
   // 详情与列表共用同一口径：活跃版本的只读资格统计（#1321）。
   const activeId = item.active_version_id ? String(item.active_version_id) : null;
-  const eligibility = activeId
-    ? (await readVersionEligibility(db, projectId, [activeId])).get(activeId) ?? EMPTY_ELIGIBILITY
-    : EMPTY_ELIGIBILITY;
-  return { ...item, eligibility, versions: visibleVersions.slice(0, 50),
+  let eligibility: KnowledgeEligibility = EMPTY_ELIGIBILITY;
+  if (activeId) {
+    try {
+      eligibility = (await readVersionEligibility(db, projectId, [activeId])).get(activeId) ?? EMPTY_ELIGIBILITY;
+    } catch (error) {
+      // 详情同样降级：统计不可得时给空统计，而不是 500。
+      console.error(`[knowledge] eligibility projection failed: ${error instanceof Error ? error.message : "unknown"}`);
+      eligibility = EMPTY_ELIGIBILITY;
+    }
+  }
+  const retirement = item.status === "retired"
+    ? await assessKnowledgeRetirementProtection(db, projectId, itemId)
+    : null;
+  return { ...item, eligibility, retirement, versions: visibleVersions.slice(0, 50),
     versions_next_offset: versions.length > 50 ? 50 : null, proposals, evaluations, usages };
 }
 
@@ -208,66 +219,20 @@ type FeedbackCounts = { total: number; success: number; failure: number; inappli
 export { KNOWLEDGE_RETIRE_IDLE_DAYS, KNOWLEDGE_RETIRE_NEGATIVE_TASKS } from "./eligibility.js";
 export type KnowledgeEligibility = Eligibility;
 const EMPTY_ELIGIBILITY: KnowledgeEligibility = {
-  negative_distinct_tasks: 0, last_success_feedback_at: null, idle_status: "unproven", idle_days: null,
-  idle_basis: "provisional",
+  negative_distinct_tasks: 0, confirmed_negative_distinct_tasks: 0, last_success_feedback_at: null,
+  idle_status: "unproven", idle_days: null, idle_basis: "provisional",
 };
 const EMPTY_FEEDBACK: FeedbackCounts = { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 };
 const CARD_SUMMARY_READ_LIMIT = 50;
 
 /**
- * #1321：按版本聚合只读资格统计——独立任务口径的负评数、最后一次显式正面评价时间。
- * 只是投影，不写库、不触发下架；是否达到阈值由上层展示与人工决定。
+ * #1321：按版本（含润色队列与全局阈值）聚合只读资格统计——独立任务口径的负评数、最后一次显式正面评价时间。
+ * 只是投影，不写库、不触发下架。
  */
 async function readVersionEligibility(db: Db, projectId: string,
   versionIds: string[]): Promise<Map<string, KnowledgeEligibility>> {
-  const out = new Map<string, KnowledgeEligibility>();
-  if (!versionIds.length) return out;
-  // 评审 r2：闲置从「启用日与版本落地日的较晚者」起算；版本落地时间单独取，旧条目上的新版本不继承旧年龄。
-  const [usageRows, versionRows, settingsRows] = await Promise.all([
-    db<Array<{ version_id: string; negative_tasks: number; last_success: Date | null; feedback_total: number }>>`
-      SELECT u.version_id,
-             count(DISTINCT COALESCE(j.budget_owner_job_id, u.job_id)) FILTER (
-               -- 评审 r6/r7：只有「确认采用后评为无用」才计入淘汰负评——即 failure 且 next_action='retire'
-               -- 且有有效原因；一般失败/建议修订（revise/reevaluate）与旧的无理由失败都不计票。
-               WHERE u.feedback_json->>'outcome'='failure'
-                 AND u.feedback_json->>'next_action'='retire'
-                 AND COALESCE(btrim(u.feedback_json->>'reason'), '') <> '')::int AS negative_tasks,
-             -- #1321：只用反馈自身记录的时间，usages.created_at 是读取时间，不能当成功反馈时间；
-             -- 缺 recorded_at（旧记录）则视为没有可信时间，分析侧保持 unproven。
-             max(CASE WHEN u.feedback_json->>'outcome'='success'
-                       AND u.feedback_json->>'recorded_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
-                       AND pg_input_is_valid(u.feedback_json->>'recorded_at', 'timestamptz')
-                      THEN (u.feedback_json->>'recorded_at')::timestamptz END) AS last_success,
-             count(*) FILTER (WHERE u.feedback_json IS NOT NULL)::int AS feedback_total
-      FROM project_knowledge_usages u
-      JOIN jobs j ON j.id=u.job_id AND j.project_id=u.project_id
-      WHERE u.project_id=${projectId} AND u.owner_project_id=${projectId}
-        AND u.version_id = ANY(${versionIds}::uuid[])
-      GROUP BY u.version_id`,
-    db<Array<{ id: string; created_at: Date }>>`
-      SELECT id, created_at FROM project_knowledge_versions
-      WHERE project_id=${projectId} AND id = ANY(${versionIds}::uuid[])`,
-    // #1321：启用日来自平台记录（global_settings.rules_json.knowledge_retirement_enabled_at）。
-    // 缺失或形状不对时 resolveRetirementEffectiveAt 回退常量并把结论标成未核实。
-    db<Array<{ rules_json: Record<string, unknown> | null }>>`
-      SELECT rules_json FROM global_settings WHERE id = 'global'`,
-  ]);
-  const effectiveAt = resolveRetirementEffectiveAt(
-    settingsRows[0]?.rules_json?.knowledge_retirement_enabled_at,
-  );
-  const created = new Map(versionRows.map(row => [String(row.id), new Date(row.created_at)]));
-  const aggregated = new Map(usageRows.map(row => [String(row.version_id), row]));
-  for (const versionId of versionIds) {
-    const row = aggregated.get(versionId);
-    out.set(versionId, knowledgeEligibility({
-      negativeDistinctTasks: Number(row?.negative_tasks ?? 0),
-      versionCreatedAt: created.get(versionId) ?? null,
-      lastSuccessAt: row?.last_success ? new Date(row.last_success) : null,
-      hasFeedback: Number(row?.feedback_total ?? 0) > 0,
-      effectiveAt,
-    }));
-  }
-  return out;
+  const { eligibility } = await readVersionEligibilityMap(db, projectId, versionIds);
+  return eligibility;
 }
 
 async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promise<{
@@ -281,7 +246,14 @@ async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promi
   if (!visible.length) return { summaries, feedback, eligibility: new Map() };
   for (const row of visible) feedback.set(String(row.active_version_id), { ...EMPTY_FEEDBACK });
   const versionIds = visible.map((row) => String(row.active_version_id));
-  const eligibility = await readVersionEligibility(db, projectId, versionIds);
+  // 资格统计是只读投影：它失败不得让整个列表 500（#1321 列表 500 的止血修复）。
+  let eligibility: Map<string, KnowledgeEligibility>;
+  try {
+    eligibility = await readVersionEligibility(db, projectId, versionIds);
+  } catch (error) {
+    console.error(`[knowledge] eligibility projection failed: ${error instanceof Error ? error.message : "unknown"}`);
+    eligibility = new Map();
+  }
   // 一页条目一次分组查询：口径绑定 (project, version_id, owner_project_id)，同 hash 不同版本互不串票。
   const grouped = await db<Array<{ version_id: string; outcome: string | null; count: number }>>`
     SELECT u.version_id, u.feedback_json->>'outcome' AS outcome, count(*)::int AS count

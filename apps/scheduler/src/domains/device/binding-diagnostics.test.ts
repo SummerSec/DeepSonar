@@ -60,7 +60,7 @@ test("#1211 有 Attempt 但无租约时区分「未申请」与「已记录的�
     snapshot: snapshotWith(requirement),
     canvasTarget: {},
     roleName: "test",
-    attempts: [{ attempt_id: "attempt-2", attempt_no: 2, status: "failed", error: "device broker 拒绝", failure_reason: "device_not_available" }],
+    attempts: [{ attempt_id: "attempt-2", attempt_no: 2, status: "failed", error: "device broker 租约失败（rig rig-a，HTTP 503）", failure_reason: "device_not_available" }],
   });
   assert.equal(failed.state, "acquire_failed");
   assert.match(failed.reason, /终态原因是设备失败码 device_not_available/);
@@ -111,7 +111,7 @@ test("#1211 重试时顶层跟随最新 Attempt，历史失败不被合并掩盖
     roleName: "test",
     attempts: [
       { attempt_id: "attempt-2", attempt_no: 2, status: "active", error: null, failure_reason: null },
-      { attempt_id: "attempt-1", attempt_no: 1, status: "failed", error: "没有可用设备", failure_reason: "device_not_available" },
+      { attempt_id: "attempt-1", attempt_no: 1, status: "failed", error: "device broker 不可达（rig rig-a）：connect ECONNREFUSED", failure_reason: "device_not_available" },
     ],
     leaseCountsByAttempt: { "attempt-2": 1 },
     leases: [

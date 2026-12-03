@@ -1589,7 +1589,7 @@ const OPS: Op[] = [
           },
           process_diagnostics: {
             type: "array", maxItems: 64,
-            description: "精确绑定 Job/Attempt/Sandbox/Process/原 agent_run 的宿主审计。固定终止类别、实际宿主 kill caller、PTY DELETE 结果和已核验沙箱销毁结果，不含原始日志、命令、URL 或凭据。退出码未知保持 null，host_kill 不证明 OOM。失败或超时保留 unknown 与旧凭据撤销状态，无合法断点的自动整 Job 恢复尚未交付。",
+            description: "精确绑定 Job/Attempt/Sandbox/Process/原 agent_run 的宿主审计。固定终止类别、实际宿主 kill caller、连接存活时长、来自持久化 worker_sandbox_leases 的平台 worker_id（无租约或 Kubernetes 诚实记 null，不猜代理地址）、PTY DELETE 结果和已核验沙箱销毁结果，不含原始日志、命令、URL 或凭据。退出码未知保持 null，host_kill 不证明 OOM。失败或超时保留 unknown 与旧凭据撤销状态，无合法断点的自动整 Job 恢复尚未交付。",
             items: { type: "object", properties: {
               audit_id: { type: "string" }, observed_at: { type: "string", format: "date-time" },
               observation: { type: "object" }, sandbox_cleanup: { type: "object", nullable: true },
@@ -2179,9 +2179,15 @@ const OPS: Op[] = [
         rules: {
           type: "object",
           additionalProperties: true,
-          properties: Object.fromEntries(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]
-            .map(key => [key, { type: ["integer", "null"], minimum: 1, maximum: 1000 }])),
-          description: "全局规则。maxGlobalJobs / maxJobsPerProject / maxConcurrentProvisioning 为 null（不限）或 1–1000 整数，拒绝 0；缺省使用显式环境变量，无环境配置则不限；stallSec / jobTokenMaxRequests 为 0–上限（0=不限制）；auditTimeoutSec / verifyTimeoutSec / provisionTimeoutSec 为配置中心第一批；maxConcurrentJobs 只能写在项目设置。",
+          properties: {
+            ...Object.fromEntries(["maxGlobalJobs", "maxJobsPerProject", "maxConcurrentProvisioning"]
+              .map(key => [key, { type: ["integer", "null"], minimum: 1, maximum: 1000 }])),
+            knowledge_retirement_enabled_at: { type: ["string", "null"], description: "知识闲置自动下架的全局启用时间（UTC ISO-8601，不得晚于当前时间）；null 表示回到 provisional 未核实" },
+            knowledge_retirement_negative_tasks: { type: ["integer", "null"], minimum: 1, maximum: 1000, description: "知识按版本负评自动下架的独立根任务数阈值；null 回退默认 5" },
+            knowledge_retirement_idle_days: { type: ["integer", "null"], minimum: 1, maximum: 3650, description: "知识闲置自动下架天数阈值；null 回退默认 365" },
+            knowledge_retirement_grace_days: { type: ["integer", "null"], minimum: 1, maximum: 365, description: "知识自动下架后的保护/可恢复宽限期（天）；null 回退默认 30" },
+          },
+          description: "全局规则。maxGlobalJobs / maxJobsPerProject / maxConcurrentProvisioning 为 null（不限）或 1–1000 整数，拒绝 0；knowledge_retirement_* 仅限全局配置，项目设置拒绝；stallSec / jobTokenMaxRequests 为 0–上限（0=不限制）；auditTimeoutSec / verifyTimeoutSec / provisionTimeoutSec 为配置中心第一批；maxConcurrentJobs 只能写在项目设置。",
         },
       },
     },

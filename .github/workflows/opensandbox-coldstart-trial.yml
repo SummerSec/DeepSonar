@@ -1,0 +1,114 @@
+name: opensandbox-coldstart-trial
+
+# #1394 trial: start the pinned OpenSandbox on a clean runner and record what
+# the client observes while a fresh sandbox's execd is not reachable yet.
+# Publishes no image and touches no production environment.
+on:
+  push:
+    branches: [fix/1394-execd-coldstart-trial]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opensandbox-coldstart-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coldstart:
+    if: >-
+      github.ref == 'refs/heads/fix/1394-execd-coldstart-trial' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OPEN_SANDBOX_API_KEY: ci-coldstart-skateboard-trial
+      OPEN_SANDBOX_DOMAIN: 127.0.0.1:18081
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build runtime-sandbox packages
+        run: |
+          pnpm --filter @deepsonar/shared-types build
+          pnpm --filter @deepsonar/runtime-manual-contract build
+          pnpm --filter @deepsonar/runtime-sandbox build
+      - name: Pull approved immutable sandbox image
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const registry = require("./deploy/runtime-image-registry.json");
+            const base = registry.images
+              .find((entry) => entry.image_key === "deepsonar-base");
+            const ref = base?.versions?.[0]?.image_ref;
+            if (!ref) process.exit(1);
+            process.stdout.write(ref);
+          ' > coldstart-image.txt
+          ref="$(cat coldstart-image.txt)"
+          [[ "$ref" =~ @sha256:[a-f0-9]{64}$ ]]
+          docker pull "$ref"
+          printf 'EXECD_COLDSTART_IMAGE=%s\n' "$ref" >> "$GITHUB_ENV"
+      - name: Start pinned OpenSandbox on the clean runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/docker-compose.opensandbox.yml up -d
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18081/health; then exit 0; fi
+            echo "waiting for OpenSandbox health (${attempt})"
+            sleep 2
+          done
+          echo 'OpenSandbox did not become healthy' >&2
+          exit 1
+      - name: Cold-start attribution trial
+        id: trial
+        shell: bash
+        run: |
+          set +e
+          pnpm --filter @deepsonar/scheduler exec \
+            tsx ../../agent-harness/opensandbox/execd-coldstart.e2e.ts
+          echo "trial_status=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Record server error-path signature
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          mkdir -p coldstart-evidence
+          docker logs deepsonar-opensandbox \
+            > coldstart-evidence/server.log 2>&1
+          docker ps -a --format '{{.Names}} {{.Status}}' \
+            > coldstart-evidence/containers.txt
+          pattern='websocket proxy failure|transfer_data_task'
+          pattern="$pattern|transfer_data_exc|AttributeError|TimeoutError"
+          grep -nE "$pattern" coldstart-evidence/server.log \
+            > coldstart-evidence/signature.txt
+          echo '--- signature ---'
+          cat coldstart-evidence/signature.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opensandbox-coldstart-${{ github.sha }}
+          path: coldstart-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove disposable OpenSandbox resources
+        if: always()
+        run: |
+          docker ps -aq --filter 'name=^sandbox-' | xargs -r docker rm -f
+          docker compose -f deploy/docker-compose.opensandbox.yml down -v
+      - name: Fail when the trial regressed
+        if: always()
+        shell: bash
+        run: |
+          status="${{ steps.trial.outputs.trial_status }}"
+          echo "trial_status=${status:-missing}"
+          test "${status:-1}" = "0"

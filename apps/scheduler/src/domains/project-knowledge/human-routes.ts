@@ -29,6 +29,9 @@ const ReviseBody = z.object({
   files: z.unknown().optional(),
   reason: z.string().trim().min(1).max(2000).optional(),
 }).strict();
+const RestoreBody = z.object({
+  reason: z.string().trim().min(1).max(2000).optional(),
+}).strict();
 
 function access(req: FastifyRequest, reply: FastifyReply, projectId: string): boolean {
   if (!projectScopeAllows(req.actor?.projectId ?? null, projectId)
@@ -118,9 +121,12 @@ export function registerHumanKnowledgeRoutes(
     const parsedItem = Id.parse(itemId);
     if (!access(req, reply, projectId)) return reply;
     try {
-      const result = await restoreHumanKnowledgeItem(db, authorOf(req, projectId), parsedItem);
+      const body = RestoreBody.parse(req.body ?? {});
+      const result = await restoreHumanKnowledgeItem(db, authorOf(req, projectId), parsedItem, {
+        ...(body.reason === undefined ? {} : { reason: body.reason }),
+      });
       await recordAudit(req, { action: "project_knowledge.restore", projectId, resourceType: "project_knowledge_item",
-        resourceId: parsedItem, after: { status: result.status } });
+        resourceId: parsedItem, after: { status: result.status, reason: body.reason ?? null } });
       return result;
     } catch (error) { return reply_(reply, error); }
   });

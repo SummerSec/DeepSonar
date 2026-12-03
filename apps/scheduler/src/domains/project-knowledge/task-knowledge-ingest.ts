@@ -1,5 +1,7 @@
 import type { SubmitTaskKnowledgeSuggestionPayload } from "@deepsonar/shared-types";
-import { registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
+import { readKnowledgeVersionContent, registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
+import { normalizeKnowledgeBody } from "./eligibility.js";
+import { recordVersionPolishAudit } from "./retirement.js";
 import { canonicalDeclaration } from "./software-version.js";
 import { canonical, sha256, type KnowledgeDb } from "./types.js";
 
@@ -77,10 +79,28 @@ export async function ingestTaskKnowledgeSuggestions(
       continue;
     }
     const { itemId, itemKey, version, mode } = resolution;
+    let isPolish = false;
+    if (mode === "revised" && target) {
+      try {
+        const baseCandidate = await readKnowledgeVersionContent(tx, target.version_ref);
+        isPolish = normalizeKnowledgeBody(baseCandidate) === normalizeKnowledgeBody({ kind: "memory", content: item.content });
+      } catch {
+        isPolish = false;
+      }
+    }
     const [created] = await tx`INSERT INTO project_knowledge_versions
       (project_id,item_id,version,content_sha256,creator_job_id,creator_attempt_id,sources_json,governance_hash)
       VALUES(${owner.projectId},${itemId},${version},${blob.hash},${owner.jobId},${owner.attemptId},
         ${tx.json(sources)},${governanceHash}) RETURNING id`;
+    if (isPolish && target && created?.id) {
+      await recordVersionPolishAudit(tx, {
+        projectId: owner.projectId,
+        itemId,
+        baseVersionId: target.version_ref,
+        newVersionId: String(created.id),
+        actorId: `job:${owner.jobId}`,
+      });
+    }
     // 适用声明随活动版本一起换：目录从条目拿 keywords_json，不同步会把新正文配旧适用版本。
     // 已冻结的目录是历史快照，不回写。
     await tx`UPDATE project_knowledge_items SET active_version_id=${String(created?.id)},status='active',

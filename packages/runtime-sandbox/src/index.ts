@@ -46,6 +46,19 @@ export interface ProvisionInput {
   signal?: AbortSignal;
   /** Host-only diagnostic sink; never forwarded to the provider or Job snapshot. */
   onFailure?: (diagnostic: ProvisionFailureDiagnostic) => Promise<void>;
+  /**
+   * Host-only callback invoked ONLY after a create-stage explicit 5xx failure when the
+   * runner confirmed via authoritative host `verifyAbsent` that zero sandboxes remain for
+   * this `(jobId, attemptId)` (never inferred from error text or local DB absence).
+   */
+  onHostVerifiedAbsent?: (proof: ProvisionHostAbsenceProof) => void;
+}
+
+export interface ProvisionHostAbsenceProof {
+  stage: "create";
+  http_status: number;
+  list_count: 0;
+  cleaned_leftovers: number;
 }
 
 export interface ProvisionFailureDiagnostic {

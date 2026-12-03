@@ -4,6 +4,7 @@ import { workerAdmissionMatches, workerGenerationTokenMatches, WORKER_PROTOCOL_V
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
 import { parseRemoteWorkerEndpoint, type WorkerEndpointPolicy } from "./endpoint.js";
+import { workerPtyCircuit } from "./pty-circuit.js";
 import {
   fingerprintApiKey,
   generateWorkerNodeToken,
@@ -394,6 +395,7 @@ export async function forgetWorkerNode(id: string): Promise<DispatchableWorker |
     await tx`DELETE FROM worker_nodes WHERE id = ${id}`;
   });
   apiKeys.delete(id);
+  workerPtyCircuit.forget(id);
   return node;
 }
 
@@ -448,7 +450,7 @@ export async function claimWorkerForDispatch(
         skipped.push(row.id);
         continue;
       }
-
+      // #1339 评审：本轮只做只读归因，派发路径保持原样（不因 PTY 熔断跳过 worker）。
       await tx`
         INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
         VALUES (${reservationId}, ${row.id}, ${jobId}, ${attemptId})`;
@@ -518,7 +520,8 @@ export async function releaseSandboxLease(sandboxId: string): Promise<void> {
             AND e.job_id::text=l.job_id AND e.attempt_id::text=l.attempt_id)) AND j.sandbox_id=l.sandbox_id
         AND e.effect_kind='agent_run'
         AND e.resource_identity_json->>'sandbox_id'=l.sandbox_id
-        AND (l.attempt_id IS NULL OR e.attempt_id::text=l.attempt_id))`;
+        AND (l.attempt_id IS NULL OR e.attempt_id::text=l.attempt_id))
+    RETURNING l.worker_id`;
 }
 
 /** Job statuses that may still hold a live sandbox and therefore a lease. */
@@ -535,7 +538,7 @@ export const SANDBOX_LEASE_HOLDING_JOB_STATUSES = [
  * (or a pre-#431 leak) permanently pin worker capacity.
  */
 export async function releaseOrphanSandboxLeases(): Promise<number> {
-  const rows = await sql<{ sandbox_id: string }[]>`
+  const rows = await sql<{ sandbox_id: string; worker_id: string }[]>`
     DELETE FROM worker_sandbox_leases l
      WHERE NOT EXISTS (SELECT 1 FROM job_attempt_effects e
        WHERE e.effect_kind='agent_run' AND e.resource_identity_json->>'sandbox_id'=l.sandbox_id
@@ -550,6 +553,6 @@ export async function releaseOrphanSandboxLeases(): Promise<number> {
             OR (j.sandbox_id IS NOT NULL AND j.sandbox_id = l.sandbox_id)
           )
      )
-    RETURNING sandbox_id`;
+    RETURNING sandbox_id, worker_id`;
   return rows.length;
 }

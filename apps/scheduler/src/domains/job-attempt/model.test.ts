@@ -86,6 +86,7 @@ test("显式宿主 pre-call/no-start 证明可保留 never_started settlement", 
   assert.deepEqual(settlement.outcome, { result: "never_started", external_effect: false });
 });
 
+
 test("sanitizeError 不把空 Error.message 收成空串", () => {
   assert.equal(sanitizeError("boom"), "boom");
   assert.equal(sanitizeError(new Error("")), "Error");
