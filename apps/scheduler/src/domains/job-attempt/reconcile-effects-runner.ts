@@ -53,7 +53,23 @@ SELECT e.id::text AS id,
        a.status AS attempt_status,
        coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
        ${SETTLED_GATEWAY_USAGE_COUNT_SQL} AS usage_rows,
-       (SELECT n.id::text FROM canvas_nodes n WHERE n.job_id = e.job_id ORDER BY n.id LIMIT 1) AS canvas_node_id
+       coalesce(
+         (SELECT b.source_node_id::text FROM canvas_broadcasts b
+           WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id
+             AND b.attempt_id = e.attempt_id LIMIT 1),
+         (SELECT coalesce(m.target_node_id, m.human_node_id)::text FROM human_messages m
+           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id LIMIT 1)
+       ) AS canvas_node_id,
+       (EXISTS (SELECT 1 FROM canvas_broadcasts b
+          WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id)
+        OR EXISTS (SELECT 1 FROM human_messages m
+          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id)) AS canvas_receipt_present,
+       (EXISTS (SELECT 1 FROM canvas_broadcasts b
+          WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id
+            AND b.delivery_status = 'injected' AND b.delivered_at IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM human_messages m
+          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
+            AND m.delivery_status IN ('injected','acknowledged') AND m.delivered_at IS NOT NULL)) AS canvas_delivery_delivered
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
 JOIN jobs j ON j.id = e.job_id
@@ -72,6 +88,8 @@ interface EvidenceRow {
   sandbox_id: string | null;
   usage_rows: number | string | null;
   canvas_node_id: string | null;
+  canvas_receipt_present: boolean;
+  canvas_delivery_delivered: boolean | null;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -94,6 +112,8 @@ const toEvidence = (row: EvidenceRow): EffectEvidence => ({
   sandboxId: row.sandbox_id === null || row.sandbox_id === undefined ? null : String(row.sandbox_id),
   usageRows: Number(row.usage_rows ?? 0),
   canvasNodeId: row.canvas_node_id === null || row.canvas_node_id === undefined ? null : String(row.canvas_node_id),
+  canvasReceiptPresent: row.canvas_receipt_present === true,
+  canvasDeliveryDelivered: row.canvas_delivery_delivered === null || row.canvas_delivery_delivered === undefined ? null : row.canvas_delivery_delivered === true,
 });
 
 export interface ReconcileResult {
@@ -191,7 +211,23 @@ SELECT e.id::text AS id,
        a.status AS attempt_status,
        coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
        ${SETTLED_GATEWAY_USAGE_COUNT_SQL} AS usage_rows,
-       (SELECT n.id::text FROM canvas_nodes n WHERE n.job_id = e.job_id ORDER BY n.id LIMIT 1) AS canvas_node_id
+       coalesce(
+         (SELECT b.source_node_id::text FROM canvas_broadcasts b
+           WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id
+             AND b.attempt_id = e.attempt_id LIMIT 1),
+         (SELECT coalesce(m.target_node_id, m.human_node_id)::text FROM human_messages m
+           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id LIMIT 1)
+       ) AS canvas_node_id,
+       (EXISTS (SELECT 1 FROM canvas_broadcasts b
+          WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id)
+        OR EXISTS (SELECT 1 FROM human_messages m
+          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id)) AS canvas_receipt_present,
+       (EXISTS (SELECT 1 FROM canvas_broadcasts b
+          WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id
+            AND b.delivery_status = 'injected' AND b.delivered_at IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM human_messages m
+          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
+            AND m.delivery_status IN ('injected','acknowledged') AND m.delivered_at IS NOT NULL)) AS canvas_delivery_delivered
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
 JOIN jobs j ON j.id = e.job_id

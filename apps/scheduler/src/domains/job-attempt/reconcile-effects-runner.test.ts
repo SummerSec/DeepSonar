@@ -12,6 +12,8 @@ interface Row {
   sandbox_id: string | null;
   usage_rows: number;
   canvas_node_id: string | null;
+  canvas_receipt_present?: boolean;
+  canvas_delivery_delivered?: boolean | null;
 }
 
 function fakeDb(initial: Row[]) {
@@ -60,7 +62,7 @@ test("scan is read-only and reports the residue instead of hundreds of rows", as
 
 test("apply settles only provable effects, records audit fields and stays idempotent", async () => {
   const { db, statements, remaining } = fakeDb([
-    ...agentRuns(4).map(row => ({ ...row, effect_kind: "canvas_delivery", canvas_node_id: `node-${row.id}` })),
+    ...agentRuns(4).map(row => ({ ...row, effect_kind: "canvas_delivery", canvas_node_id: `node-${row.id}`, canvas_receipt_present: true, canvas_delivery_delivered: true })),
     { id: uuid(50), effect_kind: "gateway_model_request", attempt_status: "failed", sandbox_id: null, usage_rows: 2, canvas_node_id: null },
     { id: uuid(60), effect_kind: "gateway_model_request", attempt_status: "failed", sandbox_id: null, usage_rows: 0, canvas_node_id: null },
     ...agentRuns(2).map((row, index) => ({ ...row, id: uuid(70 + index) })),
