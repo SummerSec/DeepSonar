@@ -19,7 +19,7 @@ DeepSonar 是面向安全研究与工程任务的 **AI 可信执行平台**。�
 | **全链路可核查证据** | 持久化 Job、Attempt、Agent Session、工具调用与运行产物；每条 Finding 均可追溯至结构化 Fact、原始观察与验证轮次。 |
 | **发现、验证与处置分离** | 严格区分模型自述、独立技术验证（Verify）与人工处置（Disposition）；生成版本化任务报告、发现报告与 SARIF 导出。 |
 | **受治理的 Agent 与能力组合** | 接入 **Claude Code**、**Pi Coding Agent** 与 **DeepSeek Harness（DSH）**，组合受准入的 Skill、Capability Pack 与专项运行镜像（不同 CLI 能力边界以适配器文档为准）。 |
-| **版本化项目知识** | 管理带来源与不可变版本的 Memory 与 Skill，经独立评测/审查流转；跨项目共享仅授权指定 Skill 版本，不连带暴露来源数据与凭据。 |
+| **版本化项目知识** | 操作员可维护 Memory 与 Skill，使用方按精确版本反馈；跨项目共享仅授权指定 Skill 版本，不暴露来源数据与凭据。 |
 | **可观测与受控长任务** | 统一查看用量账本、预算、质量指标、决策回放与人工请求；通过六档并发限制、暂停、租约、对账与断点续做管理长任务。 |
 | **专项沙箱环境** | 按需启用审计、测试、移动端、二进制逆向、Chrome、OpenHarmony 等不可变 digest 镜像（镜像包含工具不等于输出已完成安全验证）。 |
 
@@ -53,9 +53,9 @@ Worker 在一次性隔离沙箱中执行（受控 Control API + Model Gateway）
 
 > 一次 Job 成功 ≠ 整个任务完成；Finding 的技术验证状态与人工处置意见是两个独立状态机。
 
----
-
 ## 快速开始
+
+只体验界面和流程，选 [fake](#方式一体验流程fake-模式不调用上游模型)；使用真实模型和沙箱，选 [real](#方式二启用真实执行real-模式)；修改源码，直接看[本地开发](#本地开发)。
 
 ### 前置条件
 
@@ -112,8 +112,6 @@ pwsh -NoProfile -File .\deploy\deploy.ps1 -Action up -Mode real -Source pull
 
 > HTTP 200 或容器 Running 仅代表进程存活，不代表平台已就绪可领取任务；就绪条件见 [部署指南](docs/ONE_CLICK_DEPLOYMENT.md)。
 
----
-
 ## 架构与执行边界
 
 DeepSonar 将 **模型提案** 与 **平台状态变更** 彻底分离：
@@ -142,8 +140,8 @@ DeepSonar 将 **模型提案** 与 **平台状态变更** 彻底分离：
 ### 项目知识（Memory & Skill）
 
 - **Memory**：带来源的简短事实；**Skill**：带触发条件、步骤、输入输出与不适用边界的可复用方法。
-- 所有知识具备不可变版本、评测/审查记录与使用反馈；普通 Job 仅读取冻结目录内已授权版本，草稿与候选不自动进入常规任务，安全撤销即时收紧在途权限。
-- 状态机与隔离测试已落地，但**真实模型生成质量与知识复用收益仍未独立验收**。详见 [项目 Memory 与 Skill](docs/PROJECT_KNOWLEDGE.md)。
+- 操作员可直接新建、修订、下架与恢复符合条件的条目。版本不可变，反馈按实际使用的版本记录。符合负评或闲置条件的条目自动下架，不删除历史。
+- 普通 Job 仅读取冻结目录内已授权版本；候选不自动进入常规任务，安全撤销即时收紧在途权限。**真实模型生成质量与知识复用收益仍未独立验收**。见[项目知识专题](docs/PROJECT_KNOWLEDGE.md)。
 
 ### 版本与维护升级
 
@@ -151,11 +149,9 @@ DeepSonar 将 **模型提案** 与 **平台状态变更** 彻底分离：
 - 跨数据库 schema 版本升级进入维护模式：停写排空 → 冻结源库并校验备份 → 重建候选库（无启动期隐式增量 ALTER）→ 核验后激活；激活前/后恢复边界不同，无人值守升级默认关闭。
 - 镜像签名与产物状态以对应 Release 的实际发布与验签证据为准。详见 [部署脚本与维护升级](deploy/README.md) 和 [升级演练](deploy/UPGRADE_REHEARSAL.md)。
 
----
-
 ## 本地开发
 
-环境要求：**Node.js 20+**（宿主维护升级工具另需 Node.js 22+；开发引擎建议见 `package.json`）、**pnpm**（版本见 `package.json`）、**Docker** 与 **PostgreSQL**。
+开发要求：**Node.js 24+** 和 **pnpm**（见 [`package.json`](package.json)），以及 **Docker** 与 **PostgreSQL**。[宿主维护升级工具](deploy/README.md)单独要求 **Node.js 22+**。
 
 ### 1. 安装依赖与配置环境变量
 
@@ -219,7 +215,7 @@ pnpm dev            # Scheduler: http://127.0.0.1:3100
 pnpm dev:web        # Web: http://127.0.0.1:5173
 ```
 
-`pnpm dev` / `pnpm dev:web` 会经 `predev` 自动构建 `shared-types`、`runtime-manual-contract` 与 `runtime-sandbox`。开发模板默认 `DEEPSONAR_AUTH_REQUIRED=false`，仅限本机联调，切勿对公网开放。
+`pnpm dev` 运行 `predev`，`pnpm dev:web` 运行 `predev:web`。两者都会自动构建 `shared-types`、`runtime-manual-contract` 与 `runtime-sandbox`。开发模板默认 `DEEPSONAR_AUTH_REQUIRED=false`，仅限本机联调，不得对公网开放。
 
 ### 3. 常用验证命令
 
