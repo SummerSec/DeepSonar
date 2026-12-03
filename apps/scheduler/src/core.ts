@@ -1200,7 +1200,10 @@ async function findingProtocolForJob(tx: Tx, job: Record<string, unknown>): Prom
 // ---------- 事件摄入（幂等 + job_seq + 按类型落地副作用） ----------
 
 export async function ingestEvent(jobId: string, envelope: EventEnvelopeInput, expectedAttemptId?: string): Promise<IngestResult> {
-  return eventIngestionApplication.ingestEvent(jobId, envelope, expectedAttemptId);
+  // #1431：事件写入是纯数据库事务（无外部效果），死锁/序列化失败应在本事务内有界重试，
+  // 而不是把整条控制输入判失败或重跑上层循环。
+  return withOperationConflictRetry("ingest_event",
+    () => eventIngestionApplication.ingestEvent(jobId, envelope, expectedAttemptId));
 }
 
 /**
@@ -1212,7 +1215,9 @@ export async function ingestEventBundle(
   jobId: string,
   envelopes: readonly EventEnvelopeInput[],
 ): Promise<IngestResult[]> {
-  return eventIngestionApplication.ingestEventBundle(jobId, envelopes);
+  // #1431：Hub 决策与对应 done 作为同一事务提交，冲突重试也只重跑这个未提交事务。
+  return withOperationConflictRetry("ingest_event_bundle",
+    () => eventIngestionApplication.ingestEventBundle(jobId, envelopes));
 }
 
 /** Composition root wiring for semantic event application; ownership lives in event-ingestion. */
