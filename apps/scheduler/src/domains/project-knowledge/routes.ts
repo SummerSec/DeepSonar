@@ -216,7 +216,9 @@ async function readVersionFeedbackCounts(db: Db, projectId: string, versionId: s
 type FeedbackCounts = { total: number; success: number; failure: number; inapplicable: number; unrated: number };
 
 /** #1321：只读资格统计。默认阈值与 issue 一致，项目级覆盖与自动下架动作另行评审。 */
-import { versionUsageFromRows, EMPTY_VERSION_USAGE, type VersionUsage } from "./version-usage.js";
+import {
+  EMPTY_VERSION_USAGE, UNAVAILABLE_VERSION_USAGE, versionUsageFromRows, type VersionUsage,
+} from "./version-usage.js";
 export { KNOWLEDGE_RETIRE_IDLE_DAYS, KNOWLEDGE_RETIRE_NEGATIVE_TASKS } from "./eligibility.js";
 export type KnowledgeEligibility = Eligibility;
 const EMPTY_ELIGIBILITY: KnowledgeEligibility = {
@@ -238,25 +240,34 @@ async function readVersionEligibility(db: Db, projectId: string,
 
 async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promise<{
   summaries: Map<string, string>; feedback: Map<string, FeedbackCounts>; eligibility: Map<string, KnowledgeEligibility>;
-  usage: Map<string, VersionUsage>;
+  usage: Map<string, VersionUsage>; usageAvailable: boolean;
 }> {
   const feedback = new Map<string, FeedbackCounts>();
   const summaries = new Map<string, string>();
   // 计票与摘要都只认可见的当前版本：join 已按 publicKnowledgeVersion 过滤，隐藏版本不会带 hash。
   const visible = rows.filter((row): row is Row & { active_version_id: string; content_sha256: string } =>
     typeof row.active_version_id === "string" && typeof row.content_sha256 === "string");
-  if (!visible.length) return { summaries, feedback, eligibility: new Map(), usage: new Map() };
+  if (!visible.length) return { summaries, feedback, eligibility: new Map(), usage: new Map(), usageAvailable: true };
   for (const row of visible) feedback.set(String(row.active_version_id), { ...EMPTY_FEEDBACK });
   const versionIds = visible.map((row) => String(row.active_version_id));
-  // #1321：每版本的阅读/采纳计数，一次批量聚合；读失败只影响这一块，不让列表 500。
-  const usageRows = await db<Array<{ version_id: string; reads: number; adoptions: number }>>`
-    SELECT version_id::text AS version_id, count(*)::int AS reads,
-           count(*) FILTER (WHERE feedback_json->>'adopted' = 'true')::int AS adoptions
-      FROM project_knowledge_usages
-     WHERE project_id=${projectId} AND owner_project_id=${projectId}
-       AND version_id = ANY(${versionIds}::uuid[])
-     GROUP BY version_id`.catch(() => []);
-  const usage = versionUsageFromRows(usageRows);
+  // #1321：每版本的阅读/采纳计数，一次批量聚合；读失败只影响这一块，不让列表 500，
+  // 但失败必须以 available=false 表达，不能伪装成「0 次使用」。
+  let usageRows: Array<{ version_id: string; reads: number; adoptions: number }> = [];
+  let usageAvailable = true;
+  try {
+    usageRows = await db<Array<{ version_id: string; reads: number; adoptions: number }>>`
+      SELECT version_id::text AS version_id, count(*)::int AS reads,
+             count(*) FILTER (WHERE feedback_json->'adopted' = 'true'::jsonb
+               AND jsonb_typeof(feedback_json->'evidence_refs') = 'array'
+               AND jsonb_array_length(feedback_json->'evidence_refs') > 0)::int AS adoptions
+        FROM project_knowledge_usages
+       WHERE project_id=${projectId} AND owner_project_id=${projectId}
+         AND version_id = ANY(${versionIds}::uuid[])
+       GROUP BY version_id`;
+  } catch {
+    usageAvailable = false;
+  }
+  const usage = usageAvailable ? versionUsageFromRows(usageRows) : new Map<string, VersionUsage>();
   // 资格统计是只读投影：它失败不得让整个列表 500（#1321 列表 500 的止血修复）。
   let eligibility: Map<string, KnowledgeEligibility>;
   try {
@@ -291,7 +302,7 @@ async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promi
       if (typeof content === "string") summaries.set(hash, content.replace(/\s+/gu, " ").trim().slice(0, 240));
     } catch { /* 摘要缺失不影响列表本身 */ }
   }
-  return { summaries, feedback, eligibility, usage };
+  return { summaries, feedback, eligibility, usage, usageAvailable };
 }
 
 /** Routes are locally scoped too; auth.ts must additionally register their route scopes. */
@@ -336,7 +347,11 @@ export function registerProjectKnowledgeRoutes(
           AND (${pattern}::text IS NULL OR i.title ILIKE ${pattern} ESCAPE '\\' OR i.logical_key ILIKE ${pattern} ESCAPE '\\')
         ORDER BY i.updated_at DESC,i.id DESC LIMIT ${input.limit + 1} OFFSET ${input.offset}`;
       const page = rows.slice(0, input.limit);
-      const { summaries, feedback, eligibility, usage } = await knowledgeCardFacts(db, projectId, page);
+      const { summaries, feedback, eligibility, usage, usageAvailable } = await knowledgeCardFacts(db, projectId, page);
+      const usageFor = (versionId: string | null): VersionUsage =>
+        !usageAvailable
+          ? UNAVAILABLE_VERSION_USAGE
+          : versionId ? usage.get(versionId) ?? EMPTY_VERSION_USAGE : EMPTY_VERSION_USAGE;
       const items = page.map((row) => ({
         ...row,
         summary: typeof row.content_sha256 === "string" ? summaries.get(row.content_sha256) ?? null : null,
@@ -344,7 +359,7 @@ export function registerProjectKnowledgeRoutes(
         // #1321：只读资格统计，缺省为零值（不写库、不触发下架）。
         eligibility: row.active_version_id ? eligibility.get(String(row.active_version_id)) ?? EMPTY_ELIGIBILITY : EMPTY_ELIGIBILITY,
         // #1321：阅读/采纳计数，缺省为零值（只读投影）。
-        usage: row.active_version_id ? usage.get(String(row.active_version_id)) ?? EMPTY_VERSION_USAGE : EMPTY_VERSION_USAGE,
+        usage: usageFor(typeof row.active_version_id === "string" ? String(row.active_version_id) : null),
       }));
       return { items, next_offset: rows.length > input.limit ? input.offset + input.limit : null };
     } catch (error) { return errorReply(reply, error); }
