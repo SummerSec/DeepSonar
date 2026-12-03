@@ -298,7 +298,7 @@ export function isSemanticAgentRunError(result: {
 /** #913/#947/#1393：完成拒绝码全仓只定义这一份；各来源只声明允许包住它的外壳（空串=裸码，每层 ^…$ 锚定，多余前缀/尾随诊断判失败 #1016；process 只信任本地退出框架内层，不声明 DSH 终态外壳，由 executor-real.test.ts 断言）。 */
 const COMPLETION_REFUSAL_CODE = "(?:409:? )?(?:COMPLETION_ALREADY_ACCEPTED|Completion already accepted; reconcile its receipt|A completion is already durably accepted; read its receipt)";
 const refusalPattern = (shells: readonly string[], flags: string = "iu"): RegExp => new RegExp(`^(?:${shells.join("|")})${COMPLETION_REFUSAL_CODE}$`, flags); // process 侧传 "i"：/iu 会引入 Unicode 折叠（如长 s U+017F）。
-const COMPLETION_REFUSAL_PATTERNS = { structured_terminal: refusalPattern(["", "Pi message ended: error: ", "DSH turn ended: error: "]), process: refusalPattern(["", "Pi message ended: error: "], "i") };
+const COMPLETION_REFUSAL_PATTERNS = { pi: refusalPattern(["", "Pi message ended: error: "], "i"), dsh: refusalPattern(["DSH turn ended: error: "]), process: refusalPattern(["", "Pi message ended: error: "], "i") };
 
 /** Locally generated exit framing from resolveTerminalProcessOutcome; never provider text. */
 const LOCAL_PROCESS_EXIT_FRAMING = /^agent CLI 退出码 ([1-9][0-9]*): (.+)$/;
@@ -310,7 +310,7 @@ export function acceptedCompletionSupersedesRunnerFailure(
   if (!hasAcceptedTerminal) return false;
   if (!isFinalAgentRunnerError(result)) return false;
   if (typeof result.error !== "string") return false;
-  if (result.runnerErrorSource === "structured_terminal") return COMPLETION_REFUSAL_PATTERNS.structured_terminal.test(result.error);
+  if (result.runnerErrorSource === "structured_terminal") return COMPLETION_REFUSAL_PATTERNS.pi.test(result.error) || COMPLETION_REFUSAL_PATTERNS.dsh.test(result.error);
   // #1045: only an error carrying our own exit framing qualifies; bare diagnostic text with
   // process provenance stays a failure (#1016), as do signal-style exits (>=128) and any
   // contaminated remainder.

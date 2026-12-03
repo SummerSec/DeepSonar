@@ -624,6 +624,24 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
     "only the accepted-completion refusal is superseded, not ordinary runner errors",
   );
 
+  // Pi 结构化终态同样保持 /i：长 s（ſ）不得因 Unicode 折叠被当成拒绝码；
+  // DSH 外壳仍按 /iu（它有独立的大小写形态），两条各测各的。
+  assert.equal(
+    acceptedCompletionSupersedesRunnerFailure(
+      { ...refusal, error: "Pi meſſage ended: error: COMPLETION_ALREADY_ACCEPTED" },
+      true,
+    ),
+    false,
+    "Pi structured terminal must not gain Unicode case folding",
+  );
+  assert.equal(
+    acceptedCompletionSupersedesRunnerFailure(
+      { ...refusal, error: "dsh turn ended: error: completion_already_accepted" },
+      true,
+    ),
+    true,
+    "DSH shell keeps its case-insensitive form",
+  );
   // process 路径保持原有 /i：长 s（ſ）在 /iu 下会折叠成 s，被误当作拒绝码放行。
   assert.equal(
     acceptedCompletionSupersedesRunnerFailure(
