@@ -537,6 +537,62 @@ if (!testDatabaseUrl) {
       const { runDispatchFairnessFixture } = await import("./dispatch-fairness.fixture.js");
       await runDispatchFairnessFixture(sql, claimPendingJobs, credentialId);
 
+      // #1314：创建侧持 global_settings FOR SHARE，真实领取侧并发推进游标；诊断版，把所有
+      // 前置失败与任意锁等待都写进断言消息，避免「观测点未出现」这种不可定位的失败。
+      await sql`UPDATE global_settings SET dispatch_scan_served = NULL, dispatch_scan_project_id = NULL WHERE id = 'global'`;
+      await setRules({ maxGlobalJobs: 4, maxJobsPerProject: 4, maxConcurrentProvisioning: 4 });
+      const diagJobId = await insertJob(projectIds[0]);
+      const diagCreatedId = randomUUID();
+      const creator = await sql.reserve();
+      let diagClaimError: unknown;
+      let diagClaimCount: number | null = null;
+      try {
+        await creator`BEGIN`;
+        await creator`SELECT runtime_registry_channel FROM global_settings WHERE id = 'global' FOR SHARE`;
+        const claimRun = claimPendingJobs().then(
+          (rows) => { diagClaimCount = rows.length; return rows; },
+          (error: unknown) => { diagClaimError = error; return []; },
+        );
+        let anyWait = 0;
+        let settingsWait = 0;
+        let waitDetail = "";
+        const waitDeadline = Date.now() + 12_000;
+        while (Date.now() < waitDeadline) {
+          const [counts] = await creator<{ any_wait: number; settings_wait: number; detail: string | null }[]>`
+            SELECT count(*)::int AS any_wait,
+                   count(*) FILTER (WHERE query LIKE '%global_settings%')::int AS settings_wait,
+                   string_agg(DISTINCT (wait_event_type || ':' || left(query, 60)), ' | ') AS detail
+              FROM pg_stat_activity
+             WHERE pid <> pg_backend_pid() AND wait_event_type IS NOT NULL`;
+          anyWait = Number(counts?.any_wait ?? 0);
+          settingsWait = Number(counts?.settings_wait ?? 0);
+          waitDetail = String(counts?.detail ?? "");
+          if (settingsWait > 0 || diagClaimError !== undefined) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        await creator`INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
+          VALUES (${diagCreatedId}, ${projectIds[0]}, ${canvasIds[0]}, 'audit', 'pending', 0, ${sql.json(snapshot as never)})`;
+        await creator`COMMIT`;
+        await Promise.race([
+          claimRun,
+          new Promise((_, reject) => setTimeout(() => reject(new Error("#1314 领取侧 12s 内未完成")), 12_000)),
+        ]);
+        const diag = `claimError=${diagClaimError instanceof Error ? diagClaimError.message : String(diagClaimError ?? "none")}`
+          + ` claimRows=${diagClaimCount ?? "null"} anyWait=${anyWait} settingsWait=${settingsWait}`
+          + ` waitDetail=${waitDetail}`;
+        assert.ifError(diagClaimError);
+        assert.ok(settingsWait > 0, `#1314 领取侧必须持项目锁并在等全局行（${diag}）`);
+        const [diagClaimed] = await sql`SELECT status FROM jobs WHERE id = ${diagJobId}`;
+        assert.equal(diagClaimed.status, "claimed", `#1314 并发期间必须领到 Job（${diag}）`);
+        const [diagScan] = await sql<{ project: string | null }[]>`
+          SELECT dispatch_scan_project_id::text AS project FROM global_settings WHERE id = 'global'`;
+        assert.equal(diagScan.project, projectIds[0], `#1314 游标必须推进到本项目（${diag}）`);
+      } finally {
+        await creator`ROLLBACK`.catch(() => {});
+        creator.release();
+        await sql`DELETE FROM jobs WHERE id = ANY(${[diagJobId, diagCreatedId]}::uuid[])`.catch(() => {});
+      }
+
       await setRules({ maxGlobalJobs: null, maxJobsPerProject: null, maxConcurrentProvisioning: null });
       const recoveryPending = await Promise.all(Array.from({ length: 6 }, () => insertJob(projectIds[0])));
       const { runUnlimitedCreateCircuitFixture } = await import("./dispatch-create-circuit.fixture.js");
