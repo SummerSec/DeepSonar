@@ -31,13 +31,13 @@ function clone<T>(value: T): T {
  */
 function fakeAttemptDatabase(initialState: AttemptState): {
   db: AttemptDatabase;
-  evidence: { usageRows: number; canvasNodeId: string | null };
+  evidence: { usageRows: number; usageSettledRows: number; canvasNodeId: string | null };
   read: () => { status: AttemptStatus; state: AttemptState; effect: FakeEffect | null };
 } {
   let state = clone(initialState);
   let status: AttemptStatus = "active";
   let effect: FakeEffect | null = null;
-  const evidence = { usageRows: 0, canvasNodeId: null as string | null };
+  const evidence = { usageRows: 0, usageSettledRows: 0, canvasNodeId: null as string | null };
   const row = () => ({
     id: state.attempt_id,
     job_id: state.job_id,
@@ -130,6 +130,7 @@ function fakeAttemptDatabase(initialState: AttemptState): {
           attempt_status: status,
           sandbox_id: state.sandbox_id ?? null,
           usage_rows: evidence.usageRows,
+          usage_settled_rows: evidence.usageSettledRows,
           canvas_node_id: evidence.canvasNodeId,
         }];
       },
@@ -276,6 +277,7 @@ test("重启中断在途 effect 时结清已可判定的项，不重放、不新
 test("中断路径保留真正无法判定的 effect 为 unknown（gateway 无 usage 行）", async () => {
   const { db, evidence, read } = fakeAttemptDatabase(attemptState());
   evidence.usageRows = 0;
+  evidence.usageSettledRows = 0;
   await beginEffect(db, "attempt-race-1", {
     effectId: "gateway:1",
     kind: "gateway_model_request",
@@ -288,6 +290,7 @@ test("中断路径保留真正无法判定的 effect 为 unknown（gateway 无 u
 test("中断路径按 usage 证据结清 gateway 请求（有 ledger 行）", async () => {
   const { db, evidence, read } = fakeAttemptDatabase(attemptState());
   evidence.usageRows = 2;
+  evidence.usageSettledRows = 2;
   await beginEffect(db, "attempt-race-1", {
     effectId: "gateway:2",
     kind: "gateway_model_request",
