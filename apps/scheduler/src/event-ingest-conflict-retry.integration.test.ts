@@ -14,7 +14,6 @@ if (testDatabaseUrl) {
 
     const { migrate, sql } = await import("./db.js");
     const { ingestEvent } = await import("./core.js");
-    const { DatabaseConflictExhaustedError } = await import("./db-conflict-retry.js");
     await migrate();
 
     const projectId = randomUUID();
@@ -35,7 +34,9 @@ if (testDatabaseUrl) {
       await sql.unsafe("CREATE SEQUENCE test_ingest_conflict_seq");
       await sql.unsafe(`CREATE FUNCTION test_ingest_conflict() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-          IF ${mode === "always" ? "TRUE" : "nextval('test_ingest_conflict_seq') = 1"} THEN
+          IF ${mode === "always"
+            ? "nextval('test_ingest_conflict_seq') >= 1"
+            : "nextval('test_ingest_conflict_seq') = 1"} THEN
             RAISE EXCEPTION USING ERRCODE='40001', MESSAGE='fixture serialization failure';
           END IF;
           RETURN NEW;
@@ -65,15 +66,20 @@ if (testDatabaseUrl) {
       assert.equal(Number.isSafeInteger(result.seq), true, "重试成功后必须落成本轮新事件（有 job_seq）");
       const landed = await sql`SELECT count(*)::int AS n FROM events WHERE job_id = ${jobId} AND type = 'progress'`;
       assert.equal(Number(landed[0]?.n ?? 0), 1, "重试成功后只允许落一条事件");
+      const tries = await sql`SELECT last_value::int AS n FROM test_ingest_conflict_seq`;
+      assert.equal(Number(tries[0]?.n ?? 0), 2, "一次冲突只应多一次尝试（内层单层重试）");
 
-      // 2) 持续冲突 → 耗尽时明确失败，且不留下半条事件。
+      // 2) 持续冲突 → 内层重试（MAX_INGEST_LOCK_ATTEMPTS = 3）耗尽后明确失败，
+      //    冲突次数必须恰好 3 次：证明只有一层重试，没有外层叠加放大。
       await installFault("always");
       const rejectedId = randomUUID();
       await assert.rejects(
         ingestEvent(jobId, { v: 1, event_id: rejectedId, type: "progress", payload: { message: "never lands" } }, attemptId),
-        (error: unknown) => error instanceof DatabaseConflictExhaustedError,
-        "耗尽时必须抛出可诊断的 DatabaseConflictExhaustedError",
+        (error: unknown) => (error as { code?: unknown })?.code === "40001",
+        "耗尽时必须把数据库冲突原样抛出（可诊断），而不是静默成功",
       );
+      const conflicts = await sql`SELECT last_value::int AS n FROM test_ingest_conflict_seq`;
+      assert.equal(Number(conflicts[0]?.n ?? 0), 3, "冲突次数必须恰好 3 次：重试只应有一层");
       const leaked = await sql`SELECT count(*)::int AS n FROM events WHERE job_id = ${jobId}`;
       assert.equal(Number(leaked[0]?.n ?? 0), 1, "耗尽失败后不得留下半条事件（仍只有前一条）");
       const status = await sql`SELECT status FROM jobs WHERE id = ${jobId}`;
