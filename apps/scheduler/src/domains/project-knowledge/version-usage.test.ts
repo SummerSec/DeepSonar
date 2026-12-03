@@ -1,0 +1,21 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { EMPTY_VERSION_USAGE, versionUsageFromRows } from "./version-usage.js";
+
+test("#1321 版本使用统计按行折叠，计数收敛为整数且采纳不超过阅读", () => {
+  const usage = versionUsageFromRows([
+    { version_id: "v-1", reads: 4, adoptions: 2 },
+    { version_id: "v-2", reads: "3", adoptions: "9" },
+    { version_id: "v-3", reads: -5, adoptions: 1 },
+    { version_id: "v-4", reads: 2.9, adoptions: 0 },
+    { version_id: "", reads: 1, adoptions: 1 },
+    { version_id: null, reads: 1, adoptions: 1 },
+  ]);
+  assert.deepEqual(usage.get("v-1"), { reads: 4, adoptions: 2 });
+  assert.deepEqual(usage.get("v-2"), { reads: 3, adoptions: 3 }, "采纳数不得超过阅读数");
+  assert.deepEqual(usage.get("v-3"), { reads: 0, adoptions: 0 }, "负数不得变成计数");
+  assert.deepEqual(usage.get("v-4"), { reads: 2, adoptions: 0 }, "小数向下取整");
+  assert.equal(usage.has(""), false);
+  assert.equal(usage.size, 4);
+  assert.deepEqual(EMPTY_VERSION_USAGE, { reads: 0, adoptions: 0 });
+});
