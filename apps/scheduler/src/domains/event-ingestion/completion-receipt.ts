@@ -6,7 +6,7 @@ import { DonePayload, projectCompletionRecovery, type RepairFeedback } from "@de
 import { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
 import { consumeEventRateLimit } from "./rate-limit.js";
-import { configuredRepairTokenLimit, readRepairTokenBudget, assertRepairTokenBudget, RepairTokenBudgetError } from "./repair-token-budget.js";
+import { configuredRepairTokenLimit, readCompletionRepairTokenBudget, assertRepairTokenBudget, RepairTokenBudgetError } from "./repair-token-budget.js";
 import { readCompletionRecovery, readCompletionRecoveryEvidence, recordCompletionRecovery, recordCompletionRecoveryAccepted, completionRecoveryFeedback } from "../job-attempt/recovery.js";
 import { controlRuntimeRejection } from "../platform-api/repair.js";
 
@@ -121,13 +121,14 @@ export async function recordCompletionProposal(input: {
     if (history.some(row => row.payload_json.status === "persisted_deferred")) {
       return reject("COMPLETION_ALREADY_ACCEPTED", "A completion is already durably accepted; read its receipt");
     }
-    const tokenBudget = await readRepairTokenBudget(tx, input.jobId, { ignorePendingAccounting: true });
+    const repairBudget = await readCompletionRepairTokenBudget(tx, input.jobId);
+    const tokenBudget = repairBudget?.budget ?? null;
     if (previous && (tokenBudget?.attempt_id ?? previous.attempt_id) !== attempt.id) return reject("COMPLETION_ATTEMPT_CHANGED", "No Scheduler repair generation authorizes this Attempt");
     if (history.length >= COMPLETION_REPAIR_LIMIT) return reject("COMPLETION_REPAIR_EXHAUSTED", "Completion repair budget exhausted; stop and request human intervention");
     const expectedRevision = previous ? previous.proposal_revision + 1 : 0;
     if (input.revision !== expectedRevision) return reject("COMPLETION_REVISION_CONFLICT", `Expected proposal revision ${expectedRevision}`);
     let blockerCode: string | undefined;
-    try { assertRepairTokenBudget(tokenBudget, false); }
+    try { assertRepairTokenBudget(tokenBudget, false, repairBudget?.onlyAccountingPending); }
     catch (error) {
       if (!(error instanceof RepairTokenBudgetError)) throw error;
       if (!["REPAIR_USAGE_UNKNOWN", "REPAIR_USAGE_PENDING"].includes(error.code)) {
@@ -154,7 +155,7 @@ export async function recordCompletionProposal(input: {
     if (history.filter(row => row.payload_json.input_digest === digest && row.payload_json.evidence_sha256 === evidence.sha256).length >= 2) {
       return reject("COMPLETION_NO_PROGRESS", "Repeated unchanged invalid completion and evidence; stop repair");
     }
-    if (!blockerCode && evidence.blocking.unknown + evidence.blocking.pending > 0) blockerCode = "COMPLETION_EFFECT_UNKNOWN";
+    if (!blockerCode && evidence.completionBlockingUnknown + evidence.blocking.pending > 0) blockerCode = "COMPLETION_EFFECT_UNKNOWN";
     const receiptRef = completionReceiptId(input.jobId, input.key);
     const recoveryState = blockerCode
       ? await recordCompletionRecovery(tx, job, String(attempt.id), receiptRef, blockerCode, evidence) : undefined;
@@ -178,14 +179,18 @@ export async function recordCompletionProposal(input: {
     } else if (result.body.repair && !recoveryState) {
       const repair = result.body.repair as RepairFeedback;
       const remainingTokens = tokenBudget ? tokenBudget.remaining_tokens : configuredRepairTokenLimit();
+      let nextAction = repair.next_action;
+      if (repair.category === "model_correctable") {
+        nextAction = history.length + 1 >= COMPLETION_REPAIR_LIMIT
+          ? "修正预算耗尽；停止提交并请求人工处理。"
+          : `读取当前回执；修正语义后用新的 Idempotency-Key 和 X-DeepSonar-Proposal-Revision: ${input.revision + 1} 提交。传输重试保持原 key/revision/payload。`;
+      }
       result = { ...result, body: { ...result.body, repair: { ...repair,
         proposal_revision: input.revision, repair_attempt: history.length + 1,
         remaining_budget: { attempts: COMPLETION_REPAIR_LIMIT - history.length - 1,
           ...(remainingTokens !== null && remainingTokens > 0 ? { tokens: remainingTokens } : {}) },
         current_state_ref: `/control/v1/jobs/${input.jobId}/operations/mark_job_done`,
-        next_action: repair.category !== "model_correctable" ? repair.next_action : history.length + 1 >= COMPLETION_REPAIR_LIMIT
-          ? "修正预算耗尽；停止提交并请求人工处理。"
-          : `读取当前回执；修正语义后用新的 Idempotency-Key 和 X-DeepSonar-Proposal-Revision: ${input.revision + 1} 提交。传输重试保持原 key/revision/payload。`,
+        next_action: nextAction,
       } } };
     }
     const receipt: CompletionReceipt = { v: 1, operation: "mark_job_done", idempotency_key: input.key,

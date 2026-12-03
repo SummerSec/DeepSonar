@@ -271,9 +271,19 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal((await unlimitedRepair.request()).statusCode, 503);
     await unlimitedRepair.settle(1); responseStatus = 200;
     assert.equal((await unlimitedRepair.read())?.usage_status, "unknown");
-    assert.equal((await unlimitedRepair.request()).statusCode, 200, "已结束的失败调用不阻塞不限额修正");
-    await unlimitedRepair.settle(2);
-    assert.equal((await unlimitedRepair.propose(1, "valid completion after another model call")).statusCode, 200);
+    const beforeUnlimitedDenial = calls;
+    assert.equal((await unlimitedRepair.request()).json().error.type, "REPAIR_USAGE_UNKNOWN");
+    assert.equal(calls, beforeUnlimitedDenial, "不限额修正也不得绕过原有调用准入");
+
+    const { readCompletionRecoveryEvidence } = await import("./domains/job-attempt/recovery.js");
+    const readRecovery = async (fixture: typeof unlimitedRepair) => {
+      const [job] = await sql`SELECT * FROM jobs WHERE id=${fixture.jobId}`;
+      return readCompletionRecoveryEvidence(sql, job, String(fixture.attempt.id));
+    };
+    const pendingAccounting = await readRecovery(unlimitedRepair);
+    assert.equal(pendingAccounting.repairUsageStatus, "unknown");
+    assert.deepEqual(pendingAccounting.blocking, { unknown: 1, pending: 0 });
+    assert.equal((await unlimitedRepair.propose(1, "用量待核实，提交有效结果")).statusCode, 200);
 
     const finiteOrdinary = await setup(0, 10); responseStatus = 503;
     const beforeFiniteFailure = calls;
@@ -301,10 +311,19 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal(cost[1].settlement_status, "settled");
     const summary = "后续模型请求成功，提交有效结果";
     const key = randomUUID();
-    const completed = await disconnected.propose(0, summary, key);
+    await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+      VALUES(${String(disconnected.attempt.id)},${disconnected.jobId},'fixture:delivery','canvas_delivery','unknown')`;
+    const mixed = await disconnected.propose(0, summary);
+    assert.equal(mixed.statusCode, 409, mixed.body);
+    assert.equal(mixed.json().error_code, "COMPLETION_EFFECT_UNKNOWN");
+    const mixedEvidence = await readRecovery(disconnected);
+    assert.deepEqual(mixedEvidence.blocking, { unknown: 2, pending: 0 });
+    assert.deepEqual(mixedEvidence.effects.map(effect => effect.effect_kind).sort(), ["canvas_delivery", "gateway_model_request"]);
+    await sql`UPDATE job_attempt_effects SET status='settled' WHERE job_id=${disconnected.jobId} AND effect_id='fixture:delivery'`;
+    const completed = await disconnected.propose(1, summary, key);
     assert.equal(completed.statusCode, 200, completed.body);
     assert.equal(completed.json().receipt_status, "persisted_deferred");
-    assert.deepEqual((await disconnected.propose(0, summary, key)).json(), completed.json());
+    assert.deepEqual((await disconnected.propose(1, summary, key)).json(), completed.json());
     const { completionDoneEventId } = await import("./domains/event-ingestion/completion-receipt.js");
     const { createEventIngestionApplication } = await import("./domains/event-ingestion/application.js");
     const ingestion = createEventIngestionApplication(sql, async () => {});
