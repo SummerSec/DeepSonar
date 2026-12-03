@@ -315,7 +315,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-CTRL-010 完成未知效果的受治理恢复
 
-- **规范要求**：`COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` 必须保留原负回执，并在同一 Job 事务持久化宿主恢复事实；恢复 Hub 只能处理 Scheduler 明确授予的 project/Canvas/Job/Attempt/快照引用，以 revision 与证据摘要 CAS 提交 `reconcile_effects` 或 `stop`；已启动 stale Hub 可用原 grant 提交无目标效果的 `release_stale` 并正常退出。恢复不得与 complete、intents、payload_file 或 plan_basis 混合。只能用精确 effect 的既有宿主证据纯数据库对账，禁止重放未知外部动作、复活终态或自动 succeeded；原活动 Attempt 修正后仍须通过原 Completion/Verify/Plan 门。
+- **规范要求**：`COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` 必须保留原负回执，并在同一 Job 事务持久化宿主恢复事实；恢复 Hub 只能处理 Scheduler 明确授予的 project/Canvas/Job/Attempt/快照引用，以 revision 与证据摘要 CAS 提交 `reconcile_effects` 或 `stop`；已启动 stale Hub 可用原 grant 提交无目标效果的 `release_stale` 并正常退出。恢复不得与 complete、intents、payload_file 或 plan_basis 混合。只能用精确 effect 的既有宿主证据纯数据库对账，禁止重放未知外部动作、复活终态或自动 succeeded；原活动 Attempt 修正后仍须通过原 Completion/Verify/Plan 门。仅网关失败请求用量待核实的完成准入见 [NFR-REL-009](#nfr-rel-009-平台故障隔离)。
 - **决策来源**：#874 将“终态不能提交”收敛为持久可观察、去重且有界的恢复过程，而不扩大模型的权限与副作用边界；见 [ADR-0015](adr/0015-governed-completion-recovery.md)。
 - **实现状态**：已合入主线实现 v1，main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。独立复核发现已排队但从未启动的恢复 Hub 可因迟到证据失效而阻塞后续恢复，已补严格持久绑定、无任何 Attempt/effect 的失效 Hub 收口源码，覆盖证据变化、原 deadline 与原执行关闭，PG 工程证据归属上述 main 验收基线；不会放宽旧 grant、重置原期限或额度。v1 不提供新执行；#903 通过 [ADR 0016](adr/0016-repair-execution-generations.md)增加显式准入的新执行代际，Gateway/完成门共享归属并保留原期限/累计预算。历史回执不授权恢复。
 - **代码入口**：[恢复 schema](../../packages/shared-types/src/completion-recovery.ts)、[恢复事实与泵](../../apps/scheduler/src/domains/job-attempt/recovery.ts)、[回执事务](../../apps/scheduler/src/domains/event-ingestion/completion-receipt.ts)、[Hub application](../../apps/scheduler/src/domains/hub-orchestration/application.ts)、[Reaper](../../apps/scheduler/src/reaper.ts)。
@@ -955,6 +955,12 @@ Web 在现有项目 Provider 面板补显式默认账号选择/更换/清除；�
 - **实现状态**：as-built；默认 replay policy 为 `never`。
 - **代码入口**：[Effect schema](../../database/schema.sql)、[Job recovery](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[recovery integration](../../apps/scheduler/src/recovery-issue186.integration.test.ts)。
 - **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`、`pnpm ci:smoke:opensandbox-reconcile`。
+
+### NFR-REL-009 平台故障隔离
+
+- **规范要求**：[平台责任原则](../../DESIGN.md#核心原则平台负责平台故障)适用于网关、对账和任务状态。平台必须保留有效结果，并在原授权和预算内继续工作。已结束的模型请求缺少确认用量时，Scheduler 保留待核实账目，并接收通过其余检查的完成提交。进行中的请求、其他未知外部效果和实际预算耗尽仍按原规则校验。
+- **实现范围**：#1442 覆盖网关故障后有效完成的接收和完成诊断。上游账单补查和跨阶段的故障恢复另行验证。
+- **验收入口**：`pnpm ci:integration:platform-api` 的网关用量回归。验证断线、后续调用成功、接收完成、原用量保持未知和原请求只执行一次。
 
 ### NFR-REL-004 Durable 事件、Evidence 和补读
 

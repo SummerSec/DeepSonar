@@ -43,6 +43,8 @@
 
 ### 运行、恢复和接口
 
+平台故障的职责与验收见 [NFR-REL-009](architecture/01-system-specification.md#nfr-rel-009-平台故障隔离)。
+
 | 文档 | 查什么 |
 | --- | --- |
 | [可信内核](AI_NATIVE_TRUSTED_KERNEL.md)、[Scheduler 领域边界](ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md) | 可信内核的现行边界、演进范围、领域所有权与数据库锁序。 |

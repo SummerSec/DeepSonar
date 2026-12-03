@@ -27,7 +27,7 @@ POST 原 `operations/mark_job_done` 需要 UUID `Idempotency-Key` 与 `X-DeepSon
 
 拒绝计数存于语义事件，进程内 Map 清空不重置。最多保存 8 次拒绝，首次拒绝也计入；耗尽后不能再提交新完成提案。重复旧 key 原结果不再消耗额度，同 key 改内容/revision、旧 revision、另一 Attempt 接续均拒绝。正常首次有效提交仍只需一次 HTTP。
 
-Job 状态、租约、时间预算、Attempt 取消与快照重新校验；未知外部效果须先对账，不得通过修正清空账本。合法完成的接受回执预留一次 terminal 额度；最终 done 在 Job 锁内核对宿主接受回执、Attempt、派生事件身份及规范化 payload 摘要后复用该名额，不重复计费；拒绝回执消耗 standard 额度，普通事件耗尽不能阻断合法完成。确定回滚的限流返回 429/退避，不能冒充未知提交。事件与请求数预算继续生效。独立 repair-token 的累计熔断见下节；跨 operation 的 accepted_effects 汇总未交付。接收回执不能授予新权限或修改镜像准入。
+Job 状态、租约、时间预算、Attempt 取消与快照重新校验；未知外部效果须先对账。对有确切网关失败记录且只有用量待核实的模型请求，完成门按 [NFR-REL-009](architecture/01-system-specification.md#nfr-rel-009-平台故障隔离)接收有效完成。账本保留原状态。合法完成的接受回执预留一次 terminal 额度；最终 done 在 Job 锁内核对宿主接受回执、Attempt、派生事件身份及规范化 payload 摘要后复用该名额，不重复计费；拒绝回执消耗 standard 额度，普通事件耗尽不能阻断合法完成。确定回滚的限流返回 429/退避，不能冒充未知提交。事件与请求数预算继续生效。独立 repair-token 的累计熔断见下节；跨 operation 的 accepted_effects 汇总未交付。接收回执不能授予新权限或修改镜像准入。
 
 本切片通过同一运行会话内的 Control HTTP 响应交付反馈，未引入新的 stdin、Shell 控制文件或通用重试引擎。跨进程查询持久回执不等于恢复原模型会话；DSH 不支持持久 resume 时仍明确停止。保留 #766 可信父子谱系和父等待子任务语义；不修改 #768 framing、控制事件保留或 evidence 保存失败的结论。
 
@@ -37,11 +37,11 @@ Job 状态、租约、时间预算、Attempt 取消与快照重新校验；未�
 
 归属规则是**首个拒绝提交之后，在 Job 锁内准入的 Gateway 请求**。触发拒绝的先前请求不追溯收费。宿主把 `repair_receipt_ref` 和当前剩余额度预留写入原 `gateway_model_request` effect 的 intent；聚合对应 `job_usage_ledger`，不新建收费表、不重复扣账。原管理 Job 详情中的 effect intent 与 usage ledger 可按 Attempt/effect 关联。此处成本单位是 token，不推导金额、费率或真实模型恢复率。
 
-Gateway 与拒绝/接受回执使用同一 Job 锁。一次修正请求占用剩余额度，未结算时不准入第二次请求；结算事务失败留下 pending，unknown、缺 usage、not_reported 不视为零。反馈投影提供 `usage_status`、`known_tokens` 与可空 `remaining_tokens`；未知或无限时不广告 `remaining_budget.tokens=0`；无限的 `limit_tokens=0`、`remaining_tokens=null`，用量仍照常记账。严格已知零用量仍可继续。额度耗尽、取消、租约/时间失效、完成已接受都会阻止继续调用；新完成提案也拒绝未结算/未知/耗尽的修正链，旧 key 仍读取原回执。
+Gateway 与拒绝/接受回执使用同一 Job 锁。一次修正请求占用剩余额度，进行中的请求仍占用额度。修正预算明确不限时，有持久失败证据且仅用量待核实的请求允许后续调用。有限 Job 总预算继续独立校验。结算事务失败留下 pending，unknown、缺 usage、not_reported 不视为零。反馈投影提供 `usage_status`、`known_tokens` 与可空 `remaining_tokens`；未知或无限时不广告 `remaining_budget.tokens=0`；无限的 `limit_tokens=0`、`remaining_tokens=null`，用量仍照常记账。严格已知零用量仍可继续。额度耗尽、取消、租约/时间失效、完成已接受都会阻止继续调用；进行中的请求、无法确认请求已结束的未知效果和已耗尽的修正预算仍阻塞完成。旧 key 仍读取原回执。
 
 只接受 OpenAI Chat/Completions、Responses、Anthropic Messages 协议根位置的完整 usage（JSON/SSE），不扫描 assistant/tool 正文或模型自报。缓存按协议处理：Anthropic 缓存另加，OpenAI 缓存已在 input 中。帧/JSON 超过 1MiB、总流超过 16MiB、截断、缺终态、非法计数、未知协议或错误结果均保留未知。原宽松解析 helper 不再用于 Gateway 持久用量；#923 透明路径不再执行内部上游重试，既有历史未知成本也不得归零。
 
-现有 Provider 配置入口 `INFERENCE_WIRE_PROTOCOLS` 的三种协议（anthropic-messages / openai-completions / openai-responses）均有严格解析夹具。自定义兼容服务若缺少协议根计数、结束事件或返回不支持的 envelope，响应仍可传回，但用量为未知，不能广告已结算。没有单独的 Provider“失败请求确定未收费”契约；普通请求遇到 503 时将原状态和正文交给客户端，不自动重试成 200；错误正文自报零不能证明无外部费用，effect 保持 unknown，首次完成受既有效果门约束，Job 不因此直接改成 failed。单次完整成功响应的权威零计数可结算并正常完成；准入前拒绝则没有发起新请求，不制造收费记录。这些区别由 loopback 回归覆盖；#923 最终 SHA 的 Actions 结果须单独核对。
+现有 Provider 配置入口 `INFERENCE_WIRE_PROTOCOLS` 的三种协议（anthropic-messages / openai-completions / openai-responses）均有严格解析夹具。自定义兼容服务若缺少协议根计数、结束事件或返回不支持的 envelope，响应仍可传回，但用量为未知，不能广告已结算。没有单独的 Provider“失败请求确定未收费”契约；普通请求遇到 503 时将原状态和正文交给客户端，不自动重试成 200；错误正文自报零不能证明无外部费用。网关失败及对应作用域内的持久用量记录齐全时，完成门允许提交有效结果。效果与用量继续保留 unknown。单次完整成功响应的权威零计数可结算并正常完成；准入前拒绝则没有发起新请求，不制造收费记录。这些区别由 loopback 回归覆盖；#923 最终 SHA 的 Actions 结果须单独核对。
 
 所有 Gateway 模型请求均只发起一次上游交换，不隐藏收费重试或重定向（#923）。受预算约束的请求必须由调用者显式提供剩余额度内的输出上限，以及协议要求的 terminal usage；缺失或需改写时以 `GATEWAY_OUTPUT_BUDGET_REQUIRED` 在出站前拒绝，Gateway 不补写 Chat SSE usage 或改变输出参数。既有 n/best_of 多候选与批量 prompt 预算检查仍在准入执行，详见[透明传输契约](MODEL_GATEWAY_TRANSPARENCY.md)。已有 `job_tokens.max_tokens` 若明确设置，则普通与修正准入均核对整个 Job 的原 usage ledger，未知总用量停止，较小总额度优先；Job 请求数、事件与时间上限仍有效。当前 executor 不自动设置 Job `max_tokens`；默认不限，显式正数才熔断，新 token 的 0 归一为 NULL，历史零额度不重写。
 
