@@ -126,6 +126,49 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       }
     });
 
+    await t.test("#1446 人类消息回执只认投递时绑定的 Attempt", async () => {
+      const job = randomUUID();
+      const canvas = `msg-${job.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','failed','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'fixture message canvas')`;
+      const [node] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title) VALUES(${randomUUID()},${canvas},'human','人类消息') RETURNING id`;
+      const oldAttempt = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, job);
+        await tx`UPDATE job_attempts SET status='failed', started_at=now() - interval '2 hours', finished_at=now() - interval '2 hours' WHERE id=${String(row.id)}`;
+        return String(row.id);
+      });
+      const currentAttempt = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, job);
+        await tx`UPDATE job_attempts SET started_at=now() - interval '5 minutes' WHERE id=${String(row.id)}`;
+        return String(row.id);
+      });
+      const message = randomUUID();
+      const effectId = `human_message:${message}`;
+      await db.begin(async (tx) => {
+        await beginEffect(tx as unknown as AttemptDatabase, currentAttempt, { effectId, kind: "canvas_delivery" });
+      });
+      await db`UPDATE job_attempt_effects SET status='unknown' WHERE attempt_id=${currentAttempt} AND effect_id=${effectId}`;
+      const [row] = await db`SELECT id FROM job_attempt_effects WHERE attempt_id=${currentAttempt} AND effect_id=${effectId}`;
+      const settle = async () => {
+        await runEffectReconcile(db as unknown as MigrationConnection, { action: "apply", operation_id: `fixture-1446-${message.slice(0, 8)}` });
+        return effect(String(row.id));
+      };
+      // 旧轮次绑定：即使回执晚写，也不能结算本轮
+      await db`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,delivery_status,delivered_at,attempt_id)
+        VALUES(${message},${canvas},${String(node.id)},'job',${job},'fixture body','injected',now(),${oldAttempt})`;
+      assert.equal((await settle()).status, "unknown", "旧轮次回执不得结算本轮");
+      // 无归属：保持未知，不重发
+      await db`UPDATE human_messages SET attempt_id=NULL WHERE id=${message}`;
+      assert.equal((await settle()).status, "unknown", "缺少归属证据时保持未知");
+      // 本轮正常送达：对照组必须结算
+      await db`UPDATE human_messages SET attempt_id=${currentAttempt} WHERE id=${message}`;
+      const settled = await settle();
+      assert.equal(settled.status, "settled", "本轮回执必须结算");
+      assert.equal(String(settled.settlement_json?.outcome), "delivered");
+    });
+
     await t.test("interrupted unknown stays blocked until one audited attestation; repeat and late kernel preserve evidence", async () => {
       await reset();
       const f = await fixture("agent_run", "unknown", false);
