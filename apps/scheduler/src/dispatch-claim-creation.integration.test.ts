@@ -5,14 +5,11 @@ import { deleteProjectsLeavingAuditShells } from "./test-project-teardown.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
-if (!testDatabaseUrl) {
-  test("dispatch claim against concurrent creation (set TEST_DATABASE_URL to run)", {
-    skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
-  }, () => {});
-} else {
-  // #1431 验收一：建单（项目外键 FOR KEY SHARE）与真实领取（项目行 FOR NO KEY UPDATE SKIP LOCKED）
-  // 并发时不产生 40P01，领取照常成功，被领取 Job 恰好一个 Attempt，游标前进。
-  test("#1431 成功领取与并发建单同时发生：两边都完成且只建一个 Attempt", { timeout: 120_000 }, async () => {
+if (testDatabaseUrl) {
+  // #1431 验收一：真实建单（持 global_settings 共享锁 + 项目外键 FOR KEY SHARE）与真实领取
+  //（项目行 FOR NO KEY UPDATE SKIP LOCKED，成功领取要写回全局服务序号）并发时不产生 40P01，
+  // 有界放行后领取照常完成：序号精确 +1、dispatch_last_served 等于该序号、只有一个 Attempt。
+  test("#1431 建单持全局共享锁时成功领取仍完成，序号精确 +1", { timeout: 120_000 }, async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
 
@@ -32,14 +29,14 @@ if (!testDatabaseUrl) {
     const rulesBefore = await sql`SELECT rules_json FROM global_settings WHERE id = 'global'`;
     const originalRules = rulesBefore[0]?.rules_json ?? {};
     const jobIds: string[] = [];
-    const claimed: Array<{ id: string }> = [];
     let creator: Awaited<ReturnType<typeof sql.reserve>> | undefined;
+    let creatorOpen = false;
 
-    const insertJob = async (status = "pending"): Promise<string> => {
+    const insertJob = async (): Promise<string> => {
       const id = randomUUID();
       await sql`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
-        VALUES (${id}, ${projectId}, ${canvasId}, 'audit', ${status}, 0, ${sql.json(snapshot as never)})`;
+        VALUES (${id}, ${projectId}, ${canvasId}, 'audit', 'pending', 0, ${sql.json(snapshot as never)})`;
       jobIds.push(id);
       return id;
     };
@@ -54,12 +51,18 @@ if (!testDatabaseUrl) {
       } as never)}, updated_at = now() WHERE id = 'global'`;
 
       const pendingId = await insertJob();
-      const before = await sql`SELECT COALESCE(dispatch_last_served, 0)::int AS served FROM projects WHERE id = ${projectId}`;
-      const servedBefore = Number(before[0]?.served ?? 0);
+      const before = await sql`SELECT dispatch_service_sequence::text AS seq, COALESCE(p.dispatch_last_served, 0)::text AS served
+        FROM global_settings g, projects p WHERE g.id = 'global' AND p.id = ${projectId}`;
+      const sequenceBefore = Number(before[0]?.seq ?? 0);
+      assert.ok(Number.isFinite(sequenceBefore), "全局服务序号必须可读");
 
-      // 并发建单：在同一项目内开启独立事务并插入 Job，持有项目行的 FOR KEY SHARE 外键锁。
+      // 真实建单侧：独立连接 BEGIN → 取 global_settings 共享锁（真实建单解析运行镜像时持此锁）
+      // → 插入 Job（项目外键 FOR KEY SHARE），保持未提交以与领取争用。
       creator = await sql.reserve();
       await creator`BEGIN`;
+      creatorOpen = true;
+      await creator`SELECT runtime_registry_channel FROM global_settings WHERE id = 'global' FOR SHARE`;
+      const creatorPid = Number((await creator`SELECT pg_backend_pid() AS pid`)[0]?.pid ?? 0);
       const concurrentId = randomUUID();
       await creator`
         INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
@@ -67,31 +70,58 @@ if (!testDatabaseUrl) {
           ${creator.json(snapshot as never)})`;
       jobIds.push(concurrentId);
 
-      // 建单事务尚未提交时，真实领取入口必须照常成功（FOR NO KEY UPDATE 与 FOR KEY SHARE 兼容）。
-      const claimedRows = await claimPendingJobs();
-      claimed.push(...claimedRows.map((row) => ({ id: String(row.id) })));
+      // 领取不 await：成功领取必须在项目锁与全局序号写回处排队，等建单侧放行。
+      const claimPromise = claimPendingJobs();
+      let claimedRows: Awaited<ReturnType<typeof claimPendingJobs>> | undefined;
+      let claimError: unknown;
+      const settled = claimPromise.then((rows) => { claimedRows = rows; }, (error) => { claimError = error; });
 
+      // 可观测点：本轮领取线程确实被本连接阻塞（wait_event_type='Lock'）。
+      let blockedByUs = 0;
+      for (let attempt = 0; attempt < 100 && blockedByUs === 0; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const blocked = await sql`SELECT count(*)::int AS n FROM pg_stat_activity a
+          WHERE a.pid <> pg_backend_pid() AND a.wait_event_type = 'Lock'
+            AND pg_blocking_pids(a.pid) @> ARRAY[${creatorPid}]::int[]`;
+        blockedByUs = Number(blocked[0]?.n ?? 0);
+      }
+
+      // 有界放行：提交建单，领取随后完成。
       await creator`COMMIT`;
+      creatorOpen = false;
       creator.release();
       creator = undefined;
+      await Promise.race([
+        settled,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("放行后领取仍未在 15s 内完成")), 15_000)),
+      ]);
 
-      assert.deepEqual(claimed.map((row) => row.id), [pendingId],
-        "建单未提交时只能领到已提交的那条：并发 Job 对本轮领取不可见");
+      assert.equal(claimError, undefined, `领取不得报错：${String(claimError)}`);
+      assert.deepEqual((claimedRows ?? []).map((row) => String(row.id)), [pendingId],
+        "只能领到已提交那条；并发建单的 Job 对本轮领取不可见");
       const attempts = await sql`SELECT count(*)::int AS n FROM job_attempts WHERE job_id = ${pendingId}`;
       assert.equal(Number(attempts[0]?.n ?? 0), 1, "被领取的 Job 必须恰好一个 Attempt");
       const concurrentAttempts = await sql`SELECT count(*)::int AS n FROM job_attempts WHERE job_id = ${concurrentId}`;
       assert.equal(Number(concurrentAttempts[0]?.n ?? 0), 0, "并发建单的 Job 本轮不得被领取");
-      const after = await sql`SELECT COALESCE(dispatch_last_served, 0)::int AS served FROM projects WHERE id = ${projectId}`;
-      assert.ok(Number(after[0]?.served ?? 0) > servedBefore, "成功领取必须让该项目的 dispatch_last_served 前进一步");
-      const statuses = await sql`SELECT id, status FROM jobs WHERE id = ANY(${[pendingId, concurrentId]}::uuid[]) ORDER BY id`;
-      assert.deepEqual(statuses.map((row) => String(row.status)).sort(), ["claimed", "pending"],
-        "一条被领取、一条保持 pending，两边都完成且不互相判死");
+
+      const after = await sql`SELECT dispatch_service_sequence::text AS seq, p.dispatch_last_served::text AS served
+        FROM global_settings g, projects p WHERE g.id = 'global' AND p.id = ${projectId}`;
+      const sequenceAfter = Number(after[0]?.seq ?? 0);
+      const servedAfter = Number(after[0]?.served ?? 0);
+      assert.equal(sequenceAfter, sequenceBefore + 1, "一次成功领取必须让全局服务序号精确 +1");
+      assert.equal(servedAfter, sequenceAfter, "该项目 dispatch_last_served 必须等于本轮写入的服务序号");
+      assert.ok(blockedByUs >= 1, "本轮领取必须真的被建单连接阻塞过，而不是被跳过");
     } finally {
+      if (creatorOpen && creator) await creator`ROLLBACK`.catch(() => undefined);
       creator?.release();
-      await sql`UPDATE global_settings SET rules_json = ${sql.json(originalRules as never)}, updated_at = now() WHERE id = 'global'`.catch(() => undefined);
       if (jobIds.length) await sql`DELETE FROM jobs WHERE id = ANY(${jobIds}::uuid[])`.catch(() => undefined);
+      await sql`UPDATE global_settings SET rules_json = ${sql.json(originalRules as never)}, updated_at = now() WHERE id = 'global'`.catch(() => undefined);
       await deleteProjectsLeavingAuditShells(sql as never, [projectId]).catch(() => undefined);
       await sql.end({ timeout: 5 });
     }
   });
+} else {
+  test("dispatch claim against concurrent creation (set TEST_DATABASE_URL to run)", {
+    skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
+  }, () => {});
 }
