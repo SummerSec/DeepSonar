@@ -30,7 +30,6 @@ test("#1314 创建侧持全局共享锁时，真实领取入口仍能推进游�
 
   const projectId = randomUUID();
   const canvasId = `lock-order-${randomUUID()}`;
-  const hubJobId = randomUUID();
   const pendingJobId = randomUUID();
   const createdJobId = randomUUID();
   const snapshot = { agent_cli: "claude-code", credential_id: null, credential_provider: null, model: null };
@@ -40,10 +39,7 @@ test("#1314 创建侧持全局共享锁时，真实领取入口仍能推进游�
     await sql`INSERT INTO projects (id, name, config_json) VALUES (${projectId}, ${`lock-order-${projectId}`}, ${sql.json({})})`;
     await sql`INSERT INTO canvases (id, project_id, title, target_json)
       VALUES (${canvasId}, ${projectId}, 'lock order', ${sql.json({})})`;
-    // 运行中的 hub 让该 canvas 上的其余 Job 本轮不可领取：领取侧拿到项目锁、却不领取任务，
-    // 随后仍要走同一套游标推进（正是报告里那条分支）。
-    await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
-      VALUES (${hubJobId}, ${projectId}, ${canvasId}, 'hub_reason', 'running', 0, ${sql.json(snapshot)})`;
+    // 一个可正常领取的 pending Job：领取侧会先拿项目行锁、随后更新全局游标。
     await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
       VALUES (${pendingJobId}, ${projectId}, ${canvasId}, 'audit', 'pending', 0, ${sql.json(snapshot)})`;
     await sql`UPDATE global_settings SET dispatch_scan_served = NULL, dispatch_scan_project_id = NULL WHERE id = 'global'`;
@@ -53,9 +49,8 @@ test("#1314 创建侧持全局共享锁时，真实领取入口仍能推进游�
     let claimError: unknown = null;
 
     await created`BEGIN`;
+    // 与创建期镜像解析完全同模：持全局共享锁。
     await created`SELECT runtime_registry_channel FROM global_settings WHERE id = 'global' FOR SHARE`;
-    await created`INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
-      VALUES (${createdJobId}, ${projectId}, ${canvasId}, 'explore', 'pending', 0, ${sql.json(snapshot)})`;
 
     // 领取侧：真实入口，独立连接。
     const claimPromise = claimPendingJobs().then(
@@ -75,6 +70,10 @@ test("#1314 创建侧持全局共享锁时，真实领取入口仍能推进游�
       assert.ok(Date.now() < deadline, "领取侧必须走到推进游标并等待全局行（观测点未出现）");
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    // 关键时刻：领取侧已持项目行锁并等全局行，此时创建侧才插入 Job（projects 外键 FOR KEY SHARE）。
+    // 锁模式仍是 FOR UPDATE 时，这里就是报告里的 40P01；修复后应当直接成功。
+    await created`INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
+      VALUES (${createdJobId}, ${projectId}, ${canvasId}, 'explore', 'pending', 0, ${sql.json(snapshot)})`;
     await created`COMMIT`;
     await Promise.race([
       claimPromise,
@@ -85,7 +84,10 @@ test("#1314 创建侧持全局共享锁时，真实领取入口仍能推进游�
     assert.ok(claim, "领取侧必须正常返回（本轮不领取该项目的 Job）");
 
     const [pendingRow] = await sql`SELECT status FROM jobs WHERE id = ${pendingJobId}`;
-    assert.equal(pendingRow?.status, "pending", "active hub 期间该 canvas 的 pending Job 本轮不得被领取");
+    assert.equal(pendingRow?.status, "claimed", "并发期间领取侧必须正常领到该 Job（不得因锁失败而跳过）");
+    const [attemptCount] = await sql<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM job_attempts WHERE job_id = ${pendingJobId}`;
+    assert.equal(Number(attemptCount?.n ?? 0), 1, "领取成功后必须只生成一个 Attempt");
     const createdRows = await sql`SELECT id::text AS id FROM jobs WHERE id = ${createdJobId}`;
     assert.equal(createdRows.length, 1, "创建侧插入的 Job 必须恰好一条（不得重复插入）");
     // 游标必须真的被这次扫描推进到本项目，而不是「全局行还在」这类空洞断言。
