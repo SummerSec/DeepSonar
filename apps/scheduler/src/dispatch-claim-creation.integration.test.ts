@@ -7,9 +7,11 @@ const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
 if (testDatabaseUrl) {
   // #1431 验收一：真实建单（持 global_settings 共享锁 + 项目外键 FOR KEY SHARE）与真实领取
-  //（项目行 FOR NO KEY UPDATE SKIP LOCKED，成功领取要写回全局服务序号）并发时不产生 40P01，
-  // 有界放行后领取照常完成：序号精确 +1、dispatch_last_served 等于该序号、只有一个 Attempt。
-  test("#1431 建单持全局共享锁时成功领取仍完成，序号精确 +1", { timeout: 120_000 }, async () => {
+  //（项目行 FOR NO KEY UPDATE SKIP LOCKED，成功领取要写回全局服务序号）并发时不产生 40P01。
+  // 有界放行后断言：本轮确实被阻塞过、领取完成、本项目 dispatch_last_served 落在
+  // (本轮前序号, 本轮后序号] 区间内且该序号独占、每个被领取 Job 恰好一个 Attempt。
+  // 注意不能假设「全库只 +1」：同一隔离库里其它可领取项目也会各写一个序号。
+  test("#1431 建单持全局共享锁时成功领取仍完成，本项目拿到本轮新分配的序号", { timeout: 120_000 }, async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
 
@@ -120,8 +122,8 @@ if (testDatabaseUrl) {
       // 所以「全局 +1」不是环境无关的事实。这里断言的是本项目确实被写入本轮序号：
       assert.ok(sequenceAfter > sequenceBefore, "成功领取必须推进全局服务序号");
       assert.ok(servedAfter > servedBefore, "该项目的 dispatch_last_served 必须前进一步");
-      assert.ok(servedAfter <= sequenceAfter,
-        "该项目的 dispatch_last_served 必须来自本轮写入的序号（不是只判断更大）");
+      assert.ok(sequenceBefore < servedAfter && servedAfter <= sequenceAfter,
+        "该项目的 dispatch_last_served 必须落在本轮新分配的序号区间 (前, 后] 内，而不是某个无人占用的旧序号");
       const holders = await sql`SELECT count(*)::int AS n FROM projects WHERE dispatch_last_served = ${servedAfter}::bigint`;
       assert.equal(Number(holders[0]?.n ?? 0), 1, "本轮序号只应归属一个项目，本项目拿到的必须是独占序号");
       assert.ok(blockedByUs >= 1, "本轮领取必须真的被建单连接阻塞过，而不是被跳过");
