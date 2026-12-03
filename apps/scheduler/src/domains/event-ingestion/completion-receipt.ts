@@ -121,7 +121,7 @@ export async function recordCompletionProposal(input: {
     if (history.some(row => row.payload_json.status === "persisted_deferred")) {
       return reject("COMPLETION_ALREADY_ACCEPTED", "A completion is already durably accepted; read its receipt");
     }
-    const tokenBudget = await readRepairTokenBudget(tx, input.jobId);
+    const tokenBudget = await readRepairTokenBudget(tx, input.jobId, { ignorePendingAccounting: true });
     if (previous && (tokenBudget?.attempt_id ?? previous.attempt_id) !== attempt.id) return reject("COMPLETION_ATTEMPT_CHANGED", "No Scheduler repair generation authorizes this Attempt");
     if (history.length >= COMPLETION_REPAIR_LIMIT) return reject("COMPLETION_REPAIR_EXHAUSTED", "Completion repair budget exhausted; stop and request human intervention");
     const expectedRevision = previous ? previous.proposal_revision + 1 : 0;

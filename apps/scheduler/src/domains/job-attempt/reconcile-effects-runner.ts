@@ -51,7 +51,8 @@ SELECT e.id::text AS id,
        e.effect_kind,
        a.status AS attempt_status,
        coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
-       (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id) AS usage_rows,
+       (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id
+         AND l.job_id = e.job_id AND l.project_id = j.project_id AND l.settlement_status = 'settled') AS usage_rows,
        (SELECT n.id::text FROM canvas_nodes n WHERE n.job_id = e.job_id ORDER BY n.id LIMIT 1) AS canvas_node_id
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
@@ -189,7 +190,8 @@ SELECT e.id::text AS id,
        e.effect_kind,
        a.status AS attempt_status,
        coalesce(j.sandbox_id, a.sandbox_id) AS sandbox_id,
-       (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id) AS usage_rows,
+       (SELECT count(*)::int FROM job_usage_ledger l WHERE l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id
+         AND l.job_id = e.job_id AND l.project_id = j.project_id AND l.settlement_status = 'settled') AS usage_rows,
        (SELECT n.id::text FROM canvas_nodes n WHERE n.job_id = e.job_id ORDER BY n.id LIMIT 1) AS canvas_node_id
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id

@@ -111,9 +111,9 @@ export function createCompletionFailureDiagnostics(input: {
       } catch { captureState = "unavailable"; }
     },
     missingCompletionError() {
-      const error = new Error(`AGENT_COMPLETION_UNOBSERVED: Agent 未通过 mark_job_done 提交最终摘要；`
-        + `job=${input.jobId} attempt=${input.attemptId} diagnostic=${captureState}；`
-        + "检查受权限保护的 Job 证据与原完成回执；未观察到完成不等于没有提交，不能换 key 重放或重置额度。");
+      const error = new Error(`AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交。 `
+        + `job=${input.jobId} attempt=${input.attemptId} diagnostic=${captureState}。 `
+        + "检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。");
       Object.assign(error, { code: "AGENT_COMPLETION_UNOBSERVED" });
       return error;
     },

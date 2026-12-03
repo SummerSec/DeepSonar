@@ -1,6 +1,7 @@
 import { continuationBudgetScope } from "../job-control/continuation-budget.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { readRepairGenerationOwner } from "../job-attempt/repair-generation.js";
 
 export type RepairTokenBudget = {
@@ -27,7 +28,7 @@ type RepairReceiptPayload = {
   execution_deadline?: string | null;
   attempt_id?: string;
 };
-type BudgetUsageRow = { status: string; settlement_status: string | null; total_tokens: unknown };
+type BudgetUsageRow = { status: string; settlement_status: string | null; total_tokens: unknown; accounting_pending?: boolean };
 type BudgetOwner = { attempt_id: string | null; generation_ref: string | null; deadline: string | null };
 
 /** Single composition point so the batch and single reads cannot drift apart. */
@@ -35,12 +36,14 @@ function composeRepairTokenBudget(
   receipt: BudgetReceipt,
   usageRows: readonly BudgetUsageRow[],
   owner: BudgetOwner,
+  ignorePendingAccounting = false,
 ): RepairTokenBudget {
   const payload: RepairReceiptPayload = receipt.payload_json;
   const limit = payload.repair_token_limit;
   let known = 0;
   let state: RepairTokenBudget["usage_status"] = "known";
   for (const row of usageRows) {
+    if (ignorePendingAccounting && row.accounting_pending) continue;
     if (row.status === "effect_pending" && row.settlement_status == null) {
       if (state !== "unknown") state = "pending";
     } else if (row.status !== "settled" || row.settlement_status !== "settled") state = "unknown";
@@ -60,18 +63,21 @@ function composeRepairTokenBudget(
 }
 
 /** Caller holds the Job lock. Costs are a projection of the existing ledger, never a second balance. */
-export async function readRepairTokenBudget(db: typeof sql, jobId: string): Promise<RepairTokenBudget | null> {
+export async function readRepairTokenBudget(db: typeof sql, jobId: string,
+  options: { ignorePendingAccounting?: boolean } = {}): Promise<RepairTokenBudget | null> {
   const { jobIds, rootId } = await continuationBudgetScope(db, jobId);
   const [first] = await db<BudgetReceipt[]>`SELECT event_id,payload_json FROM events WHERE job_id=ANY(${jobIds}::uuid[])
     AND type='control_receipt' AND payload_json->>'operation'='mark_job_done'
     AND payload_json->>'status'='rejected' ORDER BY created_at,id LIMIT 1`;
   if (!first) return null;
-  const rows = await db<BudgetUsageRow[]>`SELECT e.status,l.settlement_status,l.total_tokens FROM job_attempt_effects e
-    LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+  const rows = await db<BudgetUsageRow[]>`SELECT e.status,l.settlement_status,l.total_tokens,
+    ${gatewayUsageAwaitingVerification(db)} AS accounting_pending FROM job_attempt_effects e
+    JOIN jobs j ON j.id=e.job_id
+    LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.project_id=j.project_id
     WHERE e.job_id=ANY(${jobIds}::uuid[]) AND e.effect_kind='gateway_model_request'
     AND e.intent_json->>'repair_receipt_ref'=${String(first.event_id)}`;
   const owner = await readRepairGenerationOwner(db, rootId, String(first.payload_json.attempt_id));
-  return composeRepairTokenBudget(first, rows, owner);
+  return composeRepairTokenBudget(first, rows, owner, options.ignorePendingAccounting === true);
 }
 
 /**
@@ -135,9 +141,14 @@ export function boundRepairOutput(body: unknown, path: string, remaining: number
     throw new RepairTokenBudgetError("REPAIR_PROTOCOL_UNSUPPORTED", "Repair requires a supported JSON model request");
   }
   const normalized = path.replace(/^\/?(?:v1\/)?/u, "");
-  const field = normalized === "messages" || normalized === "completions" ? "max_tokens"
-    : normalized === "chat/completions" ? "max_completion_tokens" : normalized === "responses" ? "max_output_tokens" : null;
-  if (!field) throw new RepairTokenBudgetError("REPAIR_PROTOCOL_UNSUPPORTED", "Repair usage is unsupported for this upstream protocol");
+  let field: string;
+  switch (normalized) {
+    case "messages":
+    case "completions": field = "max_tokens"; break;
+    case "chat/completions": field = "max_completion_tokens"; break;
+    case "responses": field = "max_output_tokens"; break;
+    default: throw new RepairTokenBudgetError("REPAIR_PROTOCOL_UNSUPPORTED", "Repair usage is unsupported for this upstream protocol");
+  }
   const input = body as Record<string, unknown>;
   if ((input.n !== undefined && input.n !== 1) || (input.best_of !== undefined && input.best_of !== 1)
     || (normalized === "completions" && typeof input.prompt !== "string")) {
@@ -207,8 +218,12 @@ export async function admitGatewayRepair(db: typeof sql, jobId: string, attemptI
   const [accepted] = await db`SELECT event_id FROM events WHERE job_id=${jobId} AND type='control_receipt'
     AND payload_json->>'operation'='mark_job_done' AND payload_json->>'status'='persisted_deferred' LIMIT 1`;
   if (accepted) throw new RepairTokenBudgetError("COMPLETION_ALREADY_ACCEPTED", "Completion already accepted; reconcile its receipt", budget);
-  assertRepairTokenBudget(budget, true);
-  return budget;
+  // 只有明确不限的修正预算可以绕开已结束调用的用量核实。有限 Job 总预算仍由调用方独立校验。
+  const admissionBudget = budget.limit_tokens === 0 && budget.usage_status === "unknown"
+    ? await readRepairTokenBudget(db, jobId, { ignorePendingAccounting: true }) ?? budget
+    : budget;
+  assertRepairTokenBudget(admissionBudget, true);
+  return admissionBudget;
 }
 
 /** Caller holds the Job lock; an explicit total ceiling covers every model request and token rotation. */
