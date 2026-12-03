@@ -24,6 +24,7 @@ if (!testDatabaseUrl) {
     const projectId = randomUUID();
     const canvasId = `event-authority-${randomUUID()}`;
     const jobIds: string[] = [];
+const extraCanvasIds: string[] = [];
     const workerSnapshot = {
       name: "review",
       role_kind: "role",
@@ -434,6 +435,122 @@ if (!testDatabaseUrl) {
         FROM jobs WHERE id = ${sameTurnCloseJob}`;
       assert.deepEqual(sameTurnState, { status: "succeeded", events: 2 });
 
+      // #1431：Hub 决策与 done 作为同一事务提交；done 写入遇死锁（40P01）时整组重试，
+      // 重试成功只留一组终态；持续死锁时整组回滚，决策副作用（Canvas 根节点结论）一并回滚。
+      const clearDoneConflict = async () => {
+        await sql.unsafe("DROP TRIGGER IF EXISTS test_hub_bundle_conflict ON events").catch(() => undefined);
+        await sql.unsafe("DROP FUNCTION IF EXISTS test_hub_bundle_conflict()").catch(() => undefined);
+        await sql.unsafe("DROP SEQUENCE IF EXISTS test_hub_bundle_conflict_seq").catch(() => undefined);
+      };
+      // 非事务计数器（sequence）：回滚不会清零，所以「尝试次数」可核。
+      const installDoneConflict = async (mode: "once" | "always", targetJobId: string) => {
+        await clearDoneConflict();
+        await sql.unsafe("CREATE SEQUENCE test_hub_bundle_conflict_seq");
+        await sql.unsafe(`CREATE FUNCTION test_hub_bundle_conflict() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF NEW.type = 'done' AND NEW.job_id = '${targetJobId}'::uuid THEN
+              IF ${mode === "always"
+                ? "nextval('test_hub_bundle_conflict_seq') >= 1"
+                : "nextval('test_hub_bundle_conflict_seq') = 1"} THEN
+                RAISE EXCEPTION USING ERRCODE='40P01', MESSAGE='fixture deadlock on done';
+              END IF;
+            END IF;
+            RETURN NEW;
+          END; $$`);
+        await sql.unsafe("CREATE TRIGGER test_hub_bundle_conflict BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION test_hub_bundle_conflict()");
+      };
+      const bundleAttempts = async (): Promise<number> => {
+        const [row] = await sql<{ n: number }[]>`SELECT last_value::int AS n FROM test_hub_bundle_conflict_seq`;
+        return Number(row?.n ?? 0);
+      };
+      // 独立 Canvas + 根节点：Hub 的 complete 分支会改根节点 status 与 body_json.conclusion。
+      // 同时补一条同画布「已成功的普通角色 Job」，否则真实完成门会以 no_role_work 拒绝决策。
+      const makeBundleCanvasJob = async (): Promise<{ jobId: string; canvasId: string; rootId: string }> => {
+        const bundleCanvasId = `hub-bundle-${randomUUID()}`;
+        extraCanvasIds.push(bundleCanvasId);
+        const rootId = randomUUID();
+        const bundleJobId = randomUUID();
+        jobIds.push(bundleJobId);
+        // Hub 终态会派发 Report，冻结网络策略要求 canvas target_json 带 network_policy.allow_egress。
+        await sql`INSERT INTO canvases (id, project_id, title, target_json)
+          VALUES (${bundleCanvasId}, ${projectId}, 'Hub 成组终态',
+            ${sql.json({ network_policy: { allow_egress: false } } as never)})`;
+        await sql`INSERT INTO canvas_nodes (id, canvas_id, node_type, title, status, body_json)
+          VALUES (${rootId}, ${bundleCanvasId}, 'root', 'root', 'pending', '{}'::jsonb)`;
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+          VALUES (${bundleJobId}, ${projectId}, ${bundleCanvasId}, 'hub_reason', 'running',
+            ${sql.json(humanCloseSnapshot as never)}, ${sql.json({})})`;
+        const roleJobId = randomUUID();
+        jobIds.push(roleJobId);
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+          VALUES (${roleJobId}, ${projectId}, ${bundleCanvasId}, 'audit', 'succeeded',
+            ${sql.json(humanCloseSnapshot as never)}, ${sql.json({})})`;
+        return { jobId: bundleJobId, canvasId: bundleCanvasId, rootId };
+      };
+      const rootState = async (rootId: string) => {
+        const [row] = await sql<{ status: string; conclusion: string | null }[]>`
+          SELECT status, body_json->>'conclusion' AS conclusion FROM canvas_nodes WHERE id = ${rootId}`;
+        return row;
+      };
+      const jobState = async (jobId: string) => {
+        const [row] = await sql<{ status: string; events: number; attempt: string | null }[]>`
+          SELECT j.status,
+                 (SELECT COUNT(*)::int FROM events e WHERE e.job_id = j.id) AS events,
+                 (SELECT max(a.status) FROM job_attempts a WHERE a.job_id = j.id) AS attempt
+          FROM jobs j WHERE j.id = ${jobId}`;
+        return row;
+      };
+      try {
+        // 1) done 第一次写入死锁 ⇒ 整组重试成功（恰好 2 次尝试），根节点写入本用例独有的结论。
+        const retried = await makeBundleCanvasJob();
+        await createAttempt(sql, retried.jobId, { agent_cli: "claude-code" });
+        const retriedIds = { hub: randomUUID(), done: randomUUID() };
+        const retriedConclusion = `bundle deadlock conclusion ${retriedIds.hub}`;
+        await installDoneConflict("once", retried.jobId);
+        const retriedResults = await ingestEventBundle(retried.jobId, [
+          { v: 1, event_id: retriedIds.hub, type: "hub_decision", payload: { complete: { from: [], description: retriedConclusion } } },
+          { v: 1, event_id: retriedIds.done, type: "done", payload: { summary: "bundle deadlock fixture done" } },
+        ]);
+        assert.deepEqual(retriedResults.map((result) => result.deduped), [false, false], "整组重试后两条事件都必须落库");
+        assert.equal(await bundleAttempts(), 2, "一次死锁只应多一次尝试（单层重试）");
+        const [retriedCounts] = await sql<{ status: string; hub: number; done: number }[]>`
+          SELECT j.status,
+                 (SELECT COUNT(*)::int FROM events e WHERE e.job_id = j.id AND e.event_id = ${retriedIds.hub}) AS hub,
+                 (SELECT COUNT(*)::int FROM events e WHERE e.job_id = j.id AND e.event_id = ${retriedIds.done}) AS done
+          FROM jobs j WHERE j.id = ${retried.jobId}`;
+        assert.deepEqual(retriedCounts, { status: "succeeded", hub: 1, done: 1 }, "重试后每条事件各落一次，终态只有一组");
+        const retriedRoot = await rootState(retried.rootId);
+        assert.equal(retriedRoot?.conclusion, retriedConclusion, "重试成功后根节点必须写入本用例的结论");
+        // 终态后 Hub 会继续派发 Report，根节点状态会从 analysis_complete 推进到 reporting；
+        // 这里只断言「不再是 pending」，不锁死后续状态机。
+        assert.notEqual(retriedRoot?.status, "pending", "决策提交后根节点不得仍停留在 pending");
+
+        // 2) done 持续死锁 ⇒ 整组回滚（恰好 3 次尝试后明确抛错），根节点结论与状态保持注入前的值。
+        const rolledBack = await makeBundleCanvasJob();
+        await createAttempt(sql, rolledBack.jobId, { agent_cli: "claude-code" });
+        const beforeRoot = await rootState(rolledBack.rootId);
+        const beforeJob = await jobState(rolledBack.jobId);
+        const rollbackConclusion = `bundle rollback conclusion ${randomUUID()}`;
+        await installDoneConflict("always", rolledBack.jobId);
+        await assert.rejects(
+          ingestEventBundle(rolledBack.jobId, [
+            { v: 1, event_id: randomUUID(), type: "hub_decision", payload: { complete: { from: [], description: rollbackConclusion } } },
+            { v: 1, event_id: randomUUID(), type: "done", payload: { summary: "bundle rollback fixture done" } },
+          ]),
+          (error: unknown) => (error as { code?: unknown })?.code === "40P01",
+          "耗尽后必须把数据库死锁原样抛出",
+        );
+        assert.equal(await bundleAttempts(), 3, "持续死锁的尝试次数必须恰好 3 次（耗尽边界）");
+        assert.deepEqual(await rootState(rolledBack.rootId), beforeRoot,
+          "整组回滚后根节点状态与结论必须保持原样（决策副作用不得漏提交）");
+        assert.equal((await rootState(rolledBack.rootId))?.conclusion, null, "回滚后不得残留本次结论");
+        assert.deepEqual(await jobState(rolledBack.jobId), beforeJob,
+          "整组回滚后 Job 状态、事件与 Attempt 都必须保持原样");
+      } finally {
+        await clearDoneConflict();
+      }
+
+
       const doneFirstCloseJob = await makeJob("hub_reason", "running", humanCloseSnapshot);
       await createAttempt(sql, doneFirstCloseJob, { agent_cli: "claude-code" });
       const lateDoneId = randomUUID();
@@ -495,8 +612,9 @@ if (!testDatabaseUrl) {
       await sql`UPDATE jobs SET status = 'running' WHERE id = ${doneThenHubJob}`;
       await assertRejectedWithoutWrites(doneThenHubJob, "hub_decision", "duplicate_tool_call");
     } finally {
-      await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
-      await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
+      const allCanvasIds = [canvasId, ...extraCanvasIds];
+      await sql`DELETE FROM canvas_edges WHERE canvas_id = ANY(${allCanvasIds}::text[])`;
+      await sql`DELETE FROM canvas_nodes WHERE canvas_id = ANY(${allCanvasIds}::text[])`;
       await sql`DELETE FROM task_reports WHERE project_id = ${projectId}`;
       await sql`DELETE FROM finding_verification_rounds WHERE finding_id IN (SELECT id FROM findings WHERE project_id = ${projectId})`;
       await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
@@ -505,7 +623,7 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ${projectId})`;
       await sql`UPDATE jobs SET parent_job_id = NULL WHERE project_id = ${projectId}`;
       await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
-      await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
+      await sql`DELETE FROM canvases WHERE id = ANY(${allCanvasIds}::text[])`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
       await sql.end({ timeout: 5 });
     }
