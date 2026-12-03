@@ -58,18 +58,21 @@ SELECT e.id::text AS id,
            WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id
              AND b.attempt_id = e.attempt_id LIMIT 1),
          (SELECT coalesce(m.target_node_id, m.human_node_id)::text FROM human_messages m
-           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id LIMIT 1)
+           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
+             AND (a.started_at IS NULL OR m.delivered_at IS NULL OR m.delivered_at >= a.started_at) LIMIT 1)
        ) AS canvas_node_id,
        (EXISTS (SELECT 1 FROM canvas_broadcasts b
           WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id)
         OR EXISTS (SELECT 1 FROM human_messages m
-          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id)) AS canvas_receipt_present,
+          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
+            AND (a.started_at IS NULL OR m.delivered_at IS NULL OR m.delivered_at >= a.started_at))) AS canvas_receipt_present,
        (EXISTS (SELECT 1 FROM canvas_broadcasts b
           WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id
             AND b.delivery_status = 'injected' AND b.delivered_at IS NOT NULL)
         OR EXISTS (SELECT 1 FROM human_messages m
           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
-            AND m.delivery_status IN ('injected','acknowledged') AND m.delivered_at IS NOT NULL)) AS canvas_delivery_delivered
+            AND m.delivery_status IN ('injected','acknowledged') AND m.delivered_at IS NOT NULL
+            AND (a.started_at IS NULL OR m.delivered_at >= a.started_at))) AS canvas_delivery_delivered
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
 JOIN jobs j ON j.id = e.job_id
@@ -216,18 +219,21 @@ SELECT e.id::text AS id,
            WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id
              AND b.attempt_id = e.attempt_id LIMIT 1),
          (SELECT coalesce(m.target_node_id, m.human_node_id)::text FROM human_messages m
-           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id LIMIT 1)
+           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
+             AND (a.started_at IS NULL OR m.delivered_at IS NULL OR m.delivered_at >= a.started_at) LIMIT 1)
        ) AS canvas_node_id,
        (EXISTS (SELECT 1 FROM canvas_broadcasts b
           WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id)
         OR EXISTS (SELECT 1 FROM human_messages m
-          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id)) AS canvas_receipt_present,
+          WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
+            AND (a.started_at IS NULL OR m.delivered_at IS NULL OR m.delivered_at >= a.started_at))) AS canvas_receipt_present,
        (EXISTS (SELECT 1 FROM canvas_broadcasts b
           WHERE b.target_job_id = e.job_id AND b.effect_id = e.effect_id AND b.attempt_id = e.attempt_id
             AND b.delivery_status = 'injected' AND b.delivered_at IS NOT NULL)
         OR EXISTS (SELECT 1 FROM human_messages m
           WHERE m.target_job_id = e.job_id AND 'human_message:' || m.id::text = e.effect_id
-            AND m.delivery_status IN ('injected','acknowledged') AND m.delivered_at IS NOT NULL)) AS canvas_delivery_delivered
+            AND m.delivery_status IN ('injected','acknowledged') AND m.delivered_at IS NOT NULL
+            AND (a.started_at IS NULL OR m.delivered_at >= a.started_at))) AS canvas_delivery_delivered
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
 JOIN jobs j ON j.id = e.job_id
