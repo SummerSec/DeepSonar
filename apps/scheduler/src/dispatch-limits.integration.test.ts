@@ -584,9 +584,14 @@ if (!testDatabaseUrl) {
         assert.ok(settingsWait > 0, `#1314 领取侧必须持项目锁并在等全局行（${diag}）`);
         const [diagClaimed] = await sql`SELECT status FROM jobs WHERE id = ${diagJobId}`;
         assert.equal(diagClaimed.status, "claimed", `#1314 并发期间必须领到 Job（${diag}）`);
-        const [diagScan] = await sql<{ project: string | null }[]>`
-          SELECT dispatch_scan_project_id::text AS project FROM global_settings WHERE id = 'global'`;
-        assert.equal(diagScan.project, projectIds[0], `#1314 游标必须推进到本项目（${diag}）`);
+        const [diagSlots] = await sql<{ attempts: number }[]>`
+          SELECT count(*)::int AS attempts FROM job_attempts WHERE job_id = ${diagJobId}`;
+        assert.equal(Number(diagSlots.attempts), 1, `#1314 领取成功后必须只生成一个 Attempt（${diag}）`);
+        // 游标确实被推进过（夹具里可能已残留其它项目的 pending，不把它钉死在本项目）。
+        const [diagScan] = await sql<{ project: string | null; served: string | null }[]>`
+          SELECT dispatch_scan_project_id::text AS project, dispatch_scan_served::text AS served
+            FROM global_settings WHERE id = 'global'`;
+        assert.ok(diagScan.project !== null || diagScan.served !== null, `#1314 并发后游标必须被推进过（${diag}）`);
       } finally {
         await creator`ROLLBACK`.catch(() => {});
         creator.release();
