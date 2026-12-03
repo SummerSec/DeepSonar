@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { deleteProjectsLeavingAuditShells } from "./test-project-teardown.js";
 
 /**
  * #1314 并发回归：创建侧（读 registry channel 的 FOR SHARE + 插 Job 的 projects 外键）
@@ -100,6 +101,7 @@ test("#1314 创建侧持全局共享锁时，真实领取入口仍能推进游�
     await sql`DELETE FROM jobs WHERE project_id = ${projectId}`.catch(() => {});
     await sql`DELETE FROM canvases WHERE id = ${canvasId}`.catch(() => {});
     await sql`UPDATE global_settings SET dispatch_scan_served = NULL, dispatch_scan_project_id = NULL WHERE id = 'global'`.catch(() => {});
-    await sql`DELETE FROM projects WHERE id = ${projectId}`.catch(() => {});
+    // 仓库守卫：集成测试不得硬删 projects（audit_logs 可能引用），走统一 teardown。
+    await deleteProjectsLeavingAuditShells(sql, [projectId]).catch(() => {});
   }
 });
