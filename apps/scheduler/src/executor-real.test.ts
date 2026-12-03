@@ -624,6 +624,15 @@ test("an accepted completion supersedes the Gateway's already-accepted refusal",
     "only the accepted-completion refusal is superseded, not ordinary runner errors",
   );
 
+  // process 路径保持原有 /i：长 s（ſ）在 /iu 下会折叠成 s，被误当作拒绝码放行。
+  assert.equal(
+    acceptedCompletionSupersedesRunnerFailure(
+      { ...refusal, runnerErrorSource: "process" as const, error: "agent CLI 退出码 1: Pi meſſage ended: error: COMPLETION_ALREADY_ACCEPTED" },
+      true,
+    ),
+    false,
+    "process provenance must not gain Unicode case folding",
+  );
   for (const runnerErrorSource of [undefined, "process"] as const) {
     assert.equal(acceptedCompletionSupersedesRunnerFailure({ ...refusal, runnerErrorSource }, true), false,
       "diagnostic text without structured terminal provenance cannot override a failure");
