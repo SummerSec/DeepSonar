@@ -1494,7 +1494,7 @@ const OPS: Op[] = [
         type: {
           type: "string",
           description:
-            "Registered public role name. Public POST rejects scheduler-owned hub_reason, verify_finding, and report (409). leftover audit_module / hub aliases are not current identities. verify is compatibility-only for runtime-image smoke; its scheduling purpose cannot be spoofed. Canonical system jobs are created by the Scheduler.",
+            "已注册的公开角色名，或管理员专用的 platform_status_native_summary。该摘要只接受 project_id、type、pty_continuation=checkpoint_once 和可选空 payload。调度器从项目批准目录选择 Pi 或 Claude Code、Anthropic 模型和可信 base 镜像。其他系统任务类型仍由调度器创建。verify 仅用于现有运行镜像冒烟检查。",
         },
         title: { type: "string" },
         payload: { type: "object", additionalProperties: true, properties: {
@@ -1506,12 +1506,14 @@ const OPS: Op[] = [
         timeout_sec: { type: "integer" },
         stall_sec: { type: "integer", minimum: 0, description: "本 Job 产出停滞窗口；0 关闭。优先于角色/项目/平台。" },
         max_requests: { type: "integer", minimum: 0, description: "本 Job Token 请求上限；0 不限制。" },
-        pty_continuation: { type: "string", enum: ["checkpoint_once"], description: "Optional explicit authenticated admin-user consent for a new offline candidate Job, bound at creation. Requires an explicitly empty frozen shared_assets array and the frozen, registered Pi or Claude Code adapter with matching current identity/version and persistent session capture/resume support; DSH and missing, stale or incompatible adapter snapshots are denied. Adapter upgrades invalidate old PTY continuation eligibility; explicit manual rerun remains subject to its own admission. Payload must not contain reserved top-level runtime_evidence, dispatched_prompt or runtime_activity. Does not enable automatic execution before checkpoint and lifecycle admission ship; never replays prior effects. Missing field is deny." },
+        pty_continuation: { type: "string", enum: ["checkpoint_once"], description: "真实管理员用户在创建期显式授权一次 PTY 续做。固定只读摘要必须提供该字段。冻结快照须使用当前注册的 Pi 或 Claude Code 持久会话适配器，且共享资产数组为空。其他离线候选仅记录许可。旧效果保持禁止重放。" },
       },
     },
     responses: {
+      "400": { description: "固定只读摘要缺少显式许可，或包含额外输入。" },
+      "403": { description: "项目范围不匹配，或调用方不是已认证管理员用户。" },
       "409": {
-        description: "运行镜像尚未准备完成时返回稳定 runtime_image_not_ready，可轮询 pull-status；不是 500 HANDLER_FAILED",
+        description: "运行镜像尚未准备完成时可轮询 pull-status。固定只读摘要无法冻结项目、模型、真实沙箱或创建期许可时也返回 409。",
         content: {
           "application/json": {
             schema: {
@@ -1519,7 +1521,7 @@ const OPS: Op[] = [
               required: ["error", "error_code"],
               properties: {
                 error: { type: "string" },
-                error_code: { type: "string", enum: ["runtime_image_not_ready"] },
+                error_code: { type: "string", enum: ["runtime_image_not_ready", "NATIVE_STATUS_SUMMARY_UNAVAILABLE", "PTY_CONTINUATION_CONSENT_DENIED"] },
                 image_key: { type: "string", nullable: true },
                 readiness: { type: "string", enum: ["ready", "preparing", "unavailable", "error"] },
                 preparing: { type: "boolean" },

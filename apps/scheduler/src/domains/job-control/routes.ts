@@ -58,6 +58,7 @@ import {
 import { taskContractPreflight } from "../../task-contract-preflight.js";
 import { PTY_CONSENT_MODE, ptyConsentActorId, ptyConsentScopeEligible, PtyContinuationConsentError } from "../job-lifecycle/pty-continuation-consent.js";
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "../job-lifecycle/replay-licence.js";
+import { createNativeStatusSummary } from "./create-native-status-summary.js";
 import type { TargetAuthorizationSnapshot } from "../target-authorization/contract.js";
 
 const CreateJobBody = z.object({
@@ -152,6 +153,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       });
     }
     const projectId = scoped.projectId ?? body.project_id;
+    if (body.type === NATIVE_PLATFORM_STATUS_SUMMARY) return createNativeStatusSummary(req, reply, projectId);
     const consentActorId = body.pty_continuation ? ptyConsentActorId(req.actor, projectId) : null;
     if (body.pty_continuation && !consentActorId) return reply.code(403).send({ error: "PTY 续做许可需要已认证管理员用户", error_code: "PTY_CONTINUATION_CONSENT_DENIED" });
     if (body.pty_continuation && !ptyConsentScopeEligible(body.type, body.payload)) return reply.code(409).send({ error: "当前任务不属于显式离线续做候选", error_code: "PTY_CONTINUATION_CONSENT_DENIED" });

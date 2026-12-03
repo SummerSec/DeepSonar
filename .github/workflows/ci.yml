@@ -1063,6 +1063,13 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: Prepare immutable loopback image for native recovery
+        if: matrix.toolset == 'base'
+        run: |
+          set -euo pipefail
+          docker run -d --name ds-native-summary-registry -p 127.0.0.1:15000:5000 \
+            registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          node agent-harness/opensandbox/om-provider-headers-image.mjs deepsonar-base:ci native-summary-base NATIVE_STATUS_SUMMARY
       - name: Dispatcher native PTY recovery with isolated PostgreSQL
         id: native-pty-recovery
         if: ${{ matrix.toolset == 'base' }}
@@ -1096,7 +1103,6 @@ jobs:
             sleep 2
           done
           curl -fsS http://127.0.0.1:18081/health
-          export NATIVE_STATUS_SUMMARY_IMAGE="$(docker image inspect --format '{{.Id}}' deepsonar-base:ci)"
           pnpm --filter @deepsonar/scheduler exec tsx ../../agent-harness/opensandbox/native-status-recovery.e2e.ts
       - name: OpenSandbox logs for failed native recovery
         if: ${{ failure() && steps.native-pty-recovery.conclusion == 'failure' }}
@@ -1112,6 +1118,9 @@ jobs:
           docker compose -p ds-native-summary -f deploy/docker-compose.opensandbox.yml down -v
           if docker container inspect ds-native-summary-db >/dev/null 2>&1; then
             docker stop ds-native-summary-db
+          fi
+          if docker container inspect ds-native-summary-registry >/dev/null 2>&1; then
+            docker rm -f ds-native-summary-registry
           fi
 
   # 在 PR/main 门禁保留 V8 arm64 交叉工具链回归。V8 使用固定的 x86_64 Clang

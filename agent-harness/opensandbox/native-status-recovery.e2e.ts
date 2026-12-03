@@ -9,15 +9,18 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { RuntimeHost, RuntimeProcess, RuntimeProcessDiagnostic } from "../../packages/runtime-sandbox/src/index.js";
-import type { AgentRuntimeSnapshot } from "../../apps/scheduler/src/domains/role-runtime-snapshot/index.js";
 import { RuntimeProcessFailure } from "../../packages/runtime-sandbox/dist/runtime-process-diagnostic.js";
 
 const requireScheduler = createRequire(new URL("../../apps/scheduler/package.json", import.meta.url));
-const image = process.env.NATIVE_STATUS_SUMMARY_IMAGE;
+const image = process.env.NATIVE_STATUS_SUMMARY_IMAGE ?? "";
 const database = process.env.TEST_DATABASE_URL;
 assert.ok(database && process.env.OPEN_SANDBOX_API_KEY);
-assert.match(image ?? "", /^sha256:[a-f0-9]{64}$/u);
-const toolManifestBytes = execFileSync("docker", ["run", "--rm", "--network", "none", "--entrypoint", "cat", image!, "/opt/deepsonar/tool-manifest.json"]);
+assert.match(image, /^127\.0\.0\.1:15000\/native-summary-base@sha256:[a-f0-9]{64}$/u);
+const imageDigest = image.split("@")[1]!;
+const imageId = execFileSync("docker", ["image", "inspect", "--format", "{{.Id}}", image], { encoding: "utf8" }).trim();
+assert.match(imageId, /^sha256:[a-f0-9]{64}$/u);
+assert.equal(imageId, process.env.NATIVE_STATUS_SUMMARY_EXPECTED_CONFIG_ID);
+const toolManifestBytes = execFileSync("docker", ["run", "--rm", "--network", "none", "--entrypoint", "cat", image, "/opt/deepsonar/tool-manifest.json"]);
 const toolManifest = JSON.parse(toolManifestBytes.toString("utf8"));
 assert.equal(toolManifest.image_key ?? toolManifest.imageKey, "deepsonar-base");
 const sourceRoot = await mkdtemp(join(tmpdir(), "deepsonar-native-recovery-"));
@@ -83,17 +86,18 @@ Object.assign(process.env, {
   DEEPSONAR_GATEWAY_PROXY_UPSTREAM_URL: "http://host.docker.internal:3100/gateway",
   DEEPSONAR_GATEWAY_SANDBOX_URL: "http://deepsonar-gateway-proxy:3100/gateway",
   DEEPSONAR_HUB_ENABLED: "false",
+  DEEPSONAR_AUTH_REQUIRED: "true", DEEPSONAR_ADMIN_TOKEN: "native-summary-bootstrap-fixture",
 });
 
-const [databaseModule, runtime, dispatcher, gateway, credentials, worker, sandbox, binding, consent, recovery, replay, lifecycle, reconcile, reaper] = await Promise.all([
+const [databaseModule, runtime, dispatcher, gateway, credentials, worker, consent, routes, auth, users, replay, lifecycle, reconcile, reaper, images] = await Promise.all([
   import("../../apps/scheduler/src/db.js"), import("../../apps/scheduler/src/runtime.js"), import("../../apps/scheduler/src/dispatcher.js"),
   import("../../apps/scheduler/src/gateway.js"), import("../../apps/scheduler/src/credentials.js"),
-  import("../../apps/scheduler/src/domains/worker-nodes/index.js"), import(requireScheduler.resolve("@deepsonar/runtime-sandbox")),
-  import("../../apps/scheduler/src/gateway-provider-binding.js"), import("../../apps/scheduler/src/domains/job-lifecycle/pty-continuation-consent.js"),
-  import("../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.js"),
+  import("../../apps/scheduler/src/domains/worker-nodes/index.js"),
+  import("../../apps/scheduler/src/domains/job-lifecycle/pty-continuation-consent.js"),
+  import("../../apps/scheduler/src/domains/job-control/routes.js"), import("../../apps/scheduler/src/auth.js"), import("../../apps/scheduler/src/users.js"),
   import("../../apps/scheduler/src/domains/job-lifecycle/replay-licence.js"),
   import("../../apps/scheduler/src/domains/job-lifecycle/application.js"), import("../../apps/scheduler/src/reconcile.js"),
-  import("../../apps/scheduler/src/reaper.js"),
+  import("../../apps/scheduler/src/reaper.js"), import("../../apps/scheduler/src/runtime-images.js"),
 ]);
 const { sql } = databaseModule;
 const Fastify = (await import(requireScheduler.resolve("fastify"))).default;
@@ -173,44 +177,75 @@ runtime.runner.destroyResource = async input => {
 try {
   await databaseModule.migrate();
   assert.ok(await worker.seedLocalWorkerNode());
+  app.addHook("onRequest", auth.authHook);
+  routes.registerJobControlRoutes(app);
   gateway.registerGateway(app);
   await app.listen({ host: "0.0.0.0", port: 3100 });
-  const actorId = randomUUID();
+  const actorId = randomUUID(), operatorId = randomUUID();
   await sql`INSERT INTO users(id,username,password_hash,password_salt,role,status)
-    VALUES(${actorId},'native-recovery-fixture','fixture','fixture','admin','active')`;
+    VALUES(${actorId},'native-recovery-fixture','fixture','fixture','admin','active'),
+          (${operatorId},'native-recovery-operator','fixture','fixture','operator','active')`;
+  const adminToken = (await users.issueUserSession(actorId)).token;
+  const operatorToken = (await users.issueUserSession(operatorId)).token;
+  const type = replay.NATIVE_PLATFORM_STATUS_SUMMARY;
+  const [catalog] = await sql`SELECT id FROM runtime_images WHERE image_key='deepsonar-base'`;
+  assert.ok(catalog);
+  // 回环仓库是隔离项目镜像夹具，平台正式镜像的发布记录不参与测试。
+  await sql`UPDATE runtime_images SET official=false,source_kind='third_party',enabled=true WHERE id=${catalog.id}`;
+  await sql`UPDATE runtime_image_versions SET trust_status='disabled' WHERE runtime_image_id=${catalog.id}`;
+  await sql`INSERT INTO runtime_image_versions(runtime_image_id,version,image_ref,resolved_ref,digest,platforms_json,
+    trust_status,tools_manifest_sha256,scan_summary_json,promoted_at)
+    VALUES(${catalog.id},'999.0.0',${image},${image},${imageDigest},${sql.json([images.hostRuntimePlatform()])},'trusted',
+      ${createHash("sha256").update(toolManifestBytes).digest("hex")},${sql.json({ manual: toolManifest.manual })},now())`;
+  const request = (payload: Record<string, unknown>, token?: string) => app.inject({
+    method: "POST", url: "/jobs", payload, ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
+  });
+  let checkedAdmission = false;
 
   async function enqueue(cli: "pi" | "claude-code") {
-    const projectId = randomUUID(), canvasId = randomUUID(), credentialId = randomUUID();
+    const projectId = randomUUID(), credentialId = randomUUID();
     const encrypted = credentials.encryptSecret(modelSecret);
-    await sql`INSERT INTO projects(id,name,config_json) VALUES(${projectId},'PTY 只读验收',${sql.json({ rules: { hubEnabled: false } })})`;
-    await sql`INSERT INTO canvases(id,project_id,title,target_json) VALUES(${canvasId},${projectId},'内部状态',${sql.json({
-      network_policy: { allow_egress: false }, convergence: { hub_paused: true },
+    await sql`INSERT INTO projects(id,name,config_json) VALUES(${projectId},'PTY 只读验收',${sql.json({
+      enabled_agent_clis: [cli], enabled_credential_ids: [credentialId], default_agent_cli: cli,
+      default_credential_id: credentialId, default_model_ref: modelId, rules: { hubEnabled: false },
     })})`;
-    const [credential] = await sql`INSERT INTO credentials(id,name,kind,provider,project_id,ciphertext,nonce,auth_tag,
-      fingerprint,last4,status,agent_cli,public_metadata_json) VALUES(${credentialId},'隔离回环模型','llm_provider','anthropic',
+    await sql`UPDATE runtime_images SET visible_project_ids=array_append(visible_project_ids,${projectId}::uuid) WHERE id=${catalog.id}`;
+    await sql`INSERT INTO project_runtime_images(project_id,runtime_image_id,enabled) VALUES(${projectId},${catalog.id},true)`;
+    const settings = cli === "pi" ? { providers: { anthropic: { models: [{ id: modelId }] } } } :
+      { env: { ANTHROPIC_MODEL: modelId } };
+    await sql`INSERT INTO credentials(id,name,kind,provider,project_id,ciphertext,nonce,auth_tag,
+      fingerprint,last4,status,agent_cli,settings_config_json,public_metadata_json,model_catalog_json)
+      VALUES(${credentialId},'隔离回环模型','llm_provider','anthropic',
         ${projectId},${encrypted.ciphertext},${encrypted.nonce},${encrypted.auth_tag},${credentials.fingerprintOf(modelSecret)},
-        ${credentials.last4Of(modelSecret)},'active',${cli},${sql.json({ base_url: `http://127.0.0.1:${modelPort}` })}) RETURNING *`;
-    const type = replay.NATIVE_PLATFORM_STATUS_SUMMARY;
-    const snapshot = {
-      name: type, role_kind: "system", agent_cli: cli, agent_runtime: sandbox.freezeAgentCliRuntime(sandbox.AGENT_CLI_RUNTIME_ADAPTERS[cli]),
-      credential_id: credentialId, credential_provider: "anthropic", gateway_provider_binding: { ...binding.freezeGatewayProviderBinding({
-        id: credentialId, provider: "anthropic", agent_cli: cli, settings_config_json: credential!.settings_config_json,
-        public_metadata_json: credential!.public_metadata_json,
-      }) },
-      model: modelId, upstream_model: modelId, pi_provider: cli === "pi" ? "anthropic" : null,
-      runtime_knobs: { job_token_max_requests: 4, timeout_sec: 240, stall_sec: 120, provision_timeout_sec: 90, sources: {} },
-      env_vars: {}, env_keys: [], platform_tools: [], skills: [], commands: [], mcps: [], subagents: [], pi_extensions: [],
-      config_files: [], shared_assets: [], settings_config_json: {}, network_policy: { allow_egress: false },
-      job_replay_policy: { ...replay.freezeJobReplayPolicy(type) },
-      sandbox_limits: { cpu: 2, memoryMiB: 4096, pidsLimit: 512, capDropAll: true, noNewPrivileges: true },
-      runtime_image: { image_key: "deepsonar-base", image_ref: image, image_digest: image,
-        runtime_image_id: null, runtime_image_version_id: null, admission_scan_id: null, manual: toolManifest.manual,
-        tools_manifest_sha256: createHash("sha256").update(toolManifestBytes).digest("hex"),
-        contract_version: "deepsonar.runtime.contract/v1" },
-    };
-    const id = await recovery.enqueueNativeStatusSummary(sql, {
-      projectId, canvasId, actorId, snapshot: snapshot as unknown as AgentRuntimeSnapshot, timeoutSec: 240,
-    });
+        ${credentials.last4Of(modelSecret)},'active',${cli},${sql.json(settings)},
+        ${sql.json({ base_url: `http://127.0.0.1:${modelPort}` })},${sql.json([modelId])})`;
+    const body = { project_id: projectId, type, pty_continuation: "checkpoint_once" };
+    if (!checkedAdmission) {
+      assert.equal((await request(body)).statusCode, 401);
+      assert.equal((await request(body, operatorToken)).statusCode, 403);
+      assert.equal((await request(body, "native-summary-bootstrap-fixture")).statusCode, 403);
+      assert.equal((await request({ project_id: projectId, type }, adminToken)).statusCode, 400);
+      assert.equal((await request({ ...body, timeout_sec: 999 }, adminToken)).statusCode, 400);
+      assert.equal((await request({ ...body, payload: { prompt: "测试输入" } }, adminToken)).statusCode, 400);
+      assert.equal((await request({ ...body, payload: { target: "测试目标" } }, adminToken)).statusCode, 400);
+      await sql`UPDATE projects SET config_json=jsonb_set(config_json,'{enabled_credential_ids}','[]') WHERE id=${projectId}`;
+      assert.equal((await request(body, adminToken)).json().error_code, "NATIVE_STATUS_SUMMARY_UNAVAILABLE");
+      await sql`UPDATE projects SET config_json=jsonb_set(config_json,'{enabled_credential_ids}',${sql.json([credentialId])})
+        WHERE id=${projectId}`;
+      assert.equal((await sql`SELECT id FROM jobs WHERE project_id=${projectId}`).length, 0);
+      assert.equal((await sql`SELECT id FROM canvases WHERE project_id=${projectId}`).length, 0);
+      assert.equal((await sql`SELECT id FROM audit_logs WHERE project_id=${projectId}
+        AND action IN ('job.pty_continuation_consent','job.native_status_summary_registered')`).length, 0);
+      checkedAdmission = true;
+    }
+    const accepted = await request(body, adminToken);
+    assert.equal(accepted.statusCode, 201, accepted.body);
+    const { id, canvas_id: canvasId } = accepted.json() as { id: string; canvas_id: string };
+    const [job] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${id}`;
+    assert.equal(job?.agent_snapshot_json.agent_cli, cli);
+    assert.equal(job?.agent_snapshot_json.credential_id, credentialId);
+    assert.equal(job?.agent_snapshot_json.runtime_image.image_digest, imageDigest);
+    assert.equal((await consent.readPtyContinuationConsent(sql, id))?.actor_user_id, actorId);
     return { id, projectId, canvasId };
   }
 

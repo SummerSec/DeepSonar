@@ -5,10 +5,13 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 
-const repository = "127.0.0.1:15000/om-provider-base";
+const [source = "deepsonar-base:reverse-ci", name = "om-provider-base", envPrefix = "OM_PROVIDER_HEADERS"] = process.argv.slice(2);
+assert.match(name, /^[a-z][a-z0-9-]+$/u);
+assert.match(envPrefix, /^[A-Z][A-Z0-9_]+$/u);
+const repository = `127.0.0.1:15000/${name}`;
 const origin = "http://127.0.0.1:15000";
 const inspect = ref => JSON.parse(execFileSync("docker", ["image", "inspect", ref], { encoding: "utf8" }))[0];
-const built = inspect("deepsonar-base:reverse-ci");
+const built = inspect(source);
 assert.match(built.Id, /^sha256:[a-f0-9]{64}$/u);
 assert.equal(built.Os, "linux");
 assert.ok(["amd64", "arm64"].includes(built.Architecture));
@@ -24,7 +27,7 @@ assert.ok(ready, "isolated loopback registry must become ready");
 execFileSync("docker", ["tag", built.Id, `${repository}:fixture`], { stdio: "inherit" });
 execFileSync("docker", ["push", `${repository}:fixture`], { stdio: "inherit", timeout: 600_000 });
 const readManifest = async ref => {
-  const response = await fetch(`${origin}/v2/om-provider-base/manifests/${ref}`, {
+  const response = await fetch(`${origin}/v2/${name}/manifests/${ref}`, {
     redirect: "error", signal: AbortSignal.timeout(30_000), headers: { accept: [
       "application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
       "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.docker.distribution.manifest.v2+json",
@@ -52,5 +55,5 @@ assert.equal(pulled.Id, built.Id, "immutable pull must retain exact build conten
 assert.equal(pulled.Architecture, built.Architecture);
 assert.ok(pulled.RepoDigests.includes(imageRef), "Docker must record the genuine registry RepoDigest");
 assert.ok(process.env.GITHUB_ENV, "this preparation writes only the current Actions job environment");
-appendFileSync(process.env.GITHUB_ENV, `OM_PROVIDER_HEADERS_IMAGE=${imageRef}\nOM_PROVIDER_HEADERS_EXPECTED_CONFIG_ID=${built.Id}\n`);
+appendFileSync(process.env.GITHUB_ENV, `${envPrefix}_IMAGE=${imageRef}\n${envPrefix}_EXPECTED_CONFIG_ID=${built.Id}\n`);
 console.log(JSON.stringify({ loopback_registry_fixture: true, image_ref: imageRef, manifest_digest: selected.digest, config_id: built.Id, architecture: built.Architecture }));

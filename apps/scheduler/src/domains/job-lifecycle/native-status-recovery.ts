@@ -63,15 +63,19 @@ async function registerNativeStatusSummary(tx: typeof sql, job: Record<string, u
 export async function enqueueNativeStatusSummary(db: typeof sql, input: {
   projectId: string; canvasId: string; actorId: string; snapshot: AgentRuntimeSnapshot; timeoutSec: number;
 }) {
-  return db.begin(async raw => {
-    const tx = raw as unknown as typeof sql;
-    const { created } = await persistPreparedJob(tx, {
-      projectId: input.projectId, canvasId: input.canvasId, type: NATIVE_PLATFORM_STATUS_SUMMARY,
-      timeoutSec: input.timeoutSec, ptyContinuationConsentActorId: input.actorId,
-    }, { snapshot: input.snapshot, payload: { network_policy: { allow_egress: false } }, priority: 0 });
-    await registerNativeStatusSummary(tx, created);
-    return String(created.id);
-  });
+  return db.begin(async raw => String((await persistNativeStatusSummary(raw as unknown as typeof sql, input)).id));
+}
+
+/** 调用方在同一事务内冻结画布和运行配置。 */
+export async function persistNativeStatusSummary(tx: typeof sql, input: {
+  projectId: string; canvasId: string; actorId: string; snapshot: AgentRuntimeSnapshot; timeoutSec: number;
+}) {
+  const { created } = await persistPreparedJob(tx, {
+    projectId: input.projectId, canvasId: input.canvasId, type: NATIVE_PLATFORM_STATUS_SUMMARY,
+    timeoutSec: input.timeoutSec, maxRequests: 4, ptyContinuationConsentActorId: input.actorId,
+  }, { snapshot: input.snapshot, payload: { network_policy: { allow_egress: false } }, priority: 0 });
+  await registerNativeStatusSummary(tx, created);
+  return created;
 }
 
 async function hasEnrollment(tx: typeof sql, job: Record<string, unknown>) {
