@@ -4,22 +4,19 @@
 
 > `CLAUDE.md` 是指向本文件的 Git 符号链接（Windows 禁用符号链接时检出为目标路径文本，不另维护副本）。
 
----
-
 ## 快速导航（不可绕过红线）
 
 | 主题 | 核心要求 | 事实入口 |
 | --- | --- | --- |
 | 注意力与无人值守 | 在既有授权内先核实并完成；少打扰不靠隐瞒失败、扩权或降门 | [设计原则](#开发与设计依据) · [`DESIGN.md`](DESIGN.md#核心理念优化人的注意力) |
 | Superagent 协作 | 单账号 `SummerSec` + `/sumbot` 指令 + 披露与防回环标记 + 独立 worktree | [Superagent 规则](#superagent-单账号协作规则sumbot) |
+| 人类介入 | 只有下一步依赖人类时才添加 `needs-human`；写明动作和完成条件 | [Issue / PR 标记](#issue--pr-的人类介入标记) |
 | 分支命名（#931） | 仅允许 `feat/`、`fix/`、`docs/`、`refactor/`、`test/`、`chore/`；禁 AI 工具前缀 | [`branch-name-policy.mjs`](agent-harness/branch-name-policy.mjs) |
 | 文档同步（#741） | 功能/契约/Schema/安全变更必须执行文档同步 Skill | [`architecture-doc-sync`](.agents/skills/architecture-doc-sync/SKILL.md) |
 | 平台任务下发（#767） | 创建/拆分/重派 DeepSonar 平台任务必须加载管理 Skill | [`deepsonar-management`](skills/deepsonar-management/SKILL.md) |
 | CI 与验收 | 工程验收统一以最终 SHA 在 GitHub Actions 全绿为准；开发按需在本地或 Actions 做定向验证 | [CI gate](#ci-gate何时触发何时必须等) · [验收边界](#验收边界不要求生产测试部署2026-10-31) |
 | 架构与安全底线 | 模型只提案、内核拥有副作用、不向后兼容、未知外部效果禁止自动重放 | [架构与运行时纪律](#架构与运行时纪律) · [`DESIGN.md`](DESIGN.md) |
 | 发版硬门 | 改 `CHANGELOG.md` / 打 `v*` tag 前必须通过文档保鲜；正式 tag 不可变 | [发布前文档保鲜](#发布前的文档保鲜发版硬门) |
-
----
 
 ## 设计事实入口
 
@@ -33,16 +30,12 @@
 
 历史 `*_PLAN.md`、旧 Issue 或静态角色名称都不能单独证明能力尚未落地。改完结构性设计或安全边界，必须同步更新 `DESIGN.md`、对应架构视图、专题文档与状态索引。
 
----
-
 ## 开发与设计依据
 
 - **注意力原则**：需求、架构、交互与代码评审统一遵守 [DESIGN 的注意力原则](DESIGN.md#核心理念优化人的注意力)。既有授权内能自行核实或完成的事项先自行处理；必须询问时说明缺失输入、影响及具体决定，不重复索取仍有效的授权，也不隐瞒失败或扩大权限。新增界面、通知、配置、工作流和自动化行为按[工程评审问题与示例](docs/architecture/11-engineering-specs.md#11-注意力成本评审830)说明注意力成本；纯内部修改不强制增加表格。
 - **无人值守目标（#1182）**：设计常规只读检查、项目维护等已授权流程时，不把人工回复或确认按钮设为正常路径依赖；能从已授权信息得出可靠结论的，由系统完成并交付结果。缺少不可替代输入、必要授权或可核实证据时，保留已完成结果并明确结束为未完成/受阻：不无限等人、不把沉默当同意、不跳过安全门、不把停止报成成功；保留确需人工决策的独立授权与恢复通道。此项是设计与评审原则，不是运行时授权——不放宽仓库评审、合并、发布、生产部署、权限、凭据或高风险操作规则，不扩展到自动化攻防操作。
 - **系统功能变更文档同步（#741）**：涉及系统功能、领域规则、Control/Management API、数据库、状态机、运行时/镜像、安全权限或删除旧契约时，必须读取并执行 [文档同步与检查 Skill](.agents/skills/architecture-doc-sync/SKILL.md)（开发治理 Skill，非 Job 运行时业务能力）。同一 PR 核对受影响需求 ID、追溯矩阵、对应视图、专题文档及索引；重大取舍新增 ADR 或标记旧 ADR 被取代。交付摘要记录「变更面 → 文档/需求 → 验证结果」；确无需更新时写明范围和理由，不机械刷新日期。
 - **平台任务下发 Skill（#767）**：创建、拆分或重新下发 DeepSonar 平台任务前，必须加载并执行 [deepsonar-management](skills/deepsonar-management/SKILL.md)。普通仓库代码修改、代码评审和编码子任务委派不属于平台任务下发。
-
----
 
 ## Superagent 单账号协作规则（`/sumbot`）
 
@@ -81,16 +74,12 @@
 - **合并条件**：仅当 PR 非 Draft、最终 head SHA 的 `ci-summary` 与全部适用专项全绿、评审通过且无阻塞意见、且**非重大功能变更**（不涉及 API/schema 契约增删、安全与权限边界、运行时/镜像准入、发布流程、跨模块重构）时，主 Agent 可自主合并（bug 修复优先）；否则由用户人工合并。严禁无人值守 `--auto`、自动批准 PR、直推 `main` 或降级 ruleset / required check；合并须绑定全绿 head SHA 并留存 merged 证据。
 - **如实交付**：摘要必须区分已通过、失败和未执行的验证；无真实端到端证据时不宣称已实测；生产部署、发版及不可逆外部操作需各自明确授权。
 
----
-
 ## Issue / PR 的人类介入标记
 
 - **添加标签**：创建或更新 Issue / PR 时，若后续推进必须由人类补充输入、作出决定、授予权限或执行操作，必须添加 GitHub 标签 `needs-human`；仓库尚无该标签时，首次使用前创建同名标签。仅等待 CI 或 Agent 可以自行完成的工作不添加此标签。
 - **写清请求**：正文或评论必须写明介入原因、人类必须执行的具体动作和完成条件，不得只打标签而不说明下一步。
 - **撤回标签**：人类完成所需介入后，撤回 `needs-human` 标签；Agent 代为撤回前必须核对完成证据。仍有未完成的人工事项时保留标签；后续再次需要人类介入时重新添加。不得因等待超时、Agent 停止或缺少回复而撤回。
 - **权限不变**：标签仅表示等待人类介入，不代表授权、评审通过、CI 通过或允许合并、发布、生产部署。
-
----
 
 ## CI gate：何时触发，何时必须等
 
@@ -123,8 +112,6 @@
 - **构建缓存命名空间隔离（#961 P3）**：`image-build-fingerprint.mjs` 输出 `ci_src_tag`（`src-ci-<fp>`，仅 CI 读写）与 `release_src_tag`（`src-release-<fp>`，仅 release 读写）；`release.yml` 严禁查旧 `src-<fp>`（改动须同步 `agent-harness/image-cache-trust.test.mjs`）。
 - **四个专家工作流（Reverse / Chrome / Mobile / OpenHarmony）**：共用 `ci-run-plan.mjs`，仅 `mode == ready-full` 启动重活矩阵；`ci-summary` 不跨工作流聚合，合并前须逐项核对适用专项。Reverse 由 [`agent-harness/reverse-suite-plan.mjs`](agent-harness/reverse-suite-plan.mjs) 分流 `reverse`/`claude`/`pi-om` 及 shared/routing 保守输入（`package.json` 仅对「新增且不被专项消费的 `ci:unit:*` `--test` 脚本」判无影响；路由与输入覆盖由 `reverse-suite-plan.test.mjs` 守卫）。`vars.REVERSE_BASE_REUSE=on` 时才启用同 SHA base artifact 复用（默认关闭）。
 - **成本观测（#992）**：[`agent-harness/ci-run-cost.mjs`](agent-harness/ci-run-cost.mjs) 仅作只读观测，不替代结果检查；GitHub 原生重跑会给保留结果生成新 ID，需对比 attempt 时间/步骤而非按 ID 推算。验收证据见 [`docs/CI_COST_ACCEPTANCE_992.md`](docs/CI_COST_ACCEPTANCE_992.md)。修改分类器/汇总/路由本身属高风险改动，须独立评审与完整验收。
-
----
 
 ## 常用命令与定向测试
 
@@ -167,27 +154,21 @@ pnpm ci:images
 
 > `ci-test-hook.test.ts` 检查每个 `*.test.ts` 均有脚本引用（未接线名单见 `apps/scheduler/src/ci-test-hook.manifest.json`，只减不增），但**脚本是否已接入 `.github/workflows/ci.yml` 仍需人工确认**。
 
----
-
 ## 验收边界：不要求生产测试部署（2026-10-31）
-
-后续开发**不要求生产环境测试部署**。工程验收以 GitHub Actions 在最终 SHA 上实际通过的全部适用 CI 门禁为准，不因缺少生产重跑、生产数据验证或真实模型试验阻塞合并与 Issue 关闭。
 
 ### 豁免范围
 
-- **常规豁免（长期有效，仅限生产执行）**：不要求生产环境测试部署、生产重跑、生产数据验证或真实模型试验；工程验收以最终 SHA 在 GitHub Actions 全部适用检查通过为准。
+- **常规豁免（仅限生产执行）**：不要求生产部署、生产重跑、生产数据验证或真实模型试验。工程验收仍以 GitHub Actions 在最终 SHA 的全部适用检查通过为准。
 - **非模型质量验收原则上不豁免**：独立人工标注集、按问题家族/资产隔离的调参集与留出集、查看留出结果前冻结的质量阈值，以及需人工判定/独立复核/外部真实输入的验收项，仍按各自 Issue 条款执行。无法取得对应输入时必须记为**未交付或暂缓**，不得把「工程验收完成」写成「质量验收通过」。
-- **历史一次性范围决定（仅限 v0.6.3 并沿用至 v0.6.4，不构成后续 PR/发布的长期豁免）**：
-  - **v0.6.3 范围调整（2026-11-01，用户明确决定）**：为优先发布，该轮独立质量验证、脱敏独立人工标注与隔离调参/留出集及后续质量门建设暂缓，不作为该轮 PR 合并、工程 Issue 收口或发布前置条件；所有测试、构建和 typecheck 仅在 GitHub Actions 最终 SHA 全绿验收。质量效果仍记 `unknown` / `not_evaluated`，未交付的当前证书、晋升和公开强关系建议不得冒充已实现或通过；`#833`、`#834` 按用户要求忽略（不实现、不关闭、不作为该轮发布前置条件）。
-  - **v0.6.4 发布续接（2026-11-02，用户明确决定）**：保留失败的 `v0.6.3` tag 及既有镜像（不删除、不移动、不覆盖），改发 `v0.6.4`；上述 v0.6.3 范围及仅 GitHub Actions 验收约定沿用至 `v0.6.4`。版本比较与正式升级基线见 [发布前门禁](docs/RELEASE_RUNTIME_IMAGES.md#发布前门禁)。
+
+历史注记：v0.6.3 / v0.6.4 曾暂缓独立质量验收，只以 GitHub Actions 验收工程；该决定不适用于后续 PR 或发布。
+版本与范围见 [发布专题](docs/RELEASE_RUNTIME_IMAGES.md#发布前门禁)和[变更记录](CHANGELOG.md)。
 
 ### 证据口径
 
 - 始终区分 **规范要求 / 代码实现 / 工程 CI 证据 / 质量评测 / 生产实测**；未执行的生产验收、真实模型试验或人工标注须如实标注为未验证，不得写成已通过。
 - 离线、合成和替身证据可支撑工程行为验收，但质量收益、容量和 SLA 结论在缺少实测数据时保持 `unknown`。
 - 生产部署（`deploy/deploy.sh` / `deploy/deploy.ps1`）仍是独立运维动作，不因本节 CI 验收约定自动获得授权。
-
----
 
 ## 架构与运行时纪律
 
@@ -197,19 +178,12 @@ pnpm ci:images
 2. **不向后兼容**：只支持当前目标契约，删旧设计时同步删除旧 schema、API、UI 与运行时路径，不留双读双写、shim、legacy fallback 或自动迁移兼容窗口；旧配置不满足新契约时 fail closed。已创建 Job 的冻结快照、Evidence 与审计是不可变历史事实，不作新运行兼容输入。
 3. **能力发现与 Skill 拉取 ≠ 授权**：Capability Pack（`list_capabilities` / `search_capabilities` / `describe_capability` / `validate_composition` / `preview_materialization`）和业务 Skill 拉取（`list_available_skills` / `search_skills` / `pull_skill`）均须经 Scheduler 按 Job operation allowlist、trusted+enabled 源、镜像兼容性和网络策略重验；不得扩大 `platform_tools`、凭据、镜像、`allow_egress` 或项目范围。未落地的 task/session Pack 生命周期、评估晋升与跨任务推荐不得冒充 as-built。
 4. **Agent 只提案**：真实 Job 强制注入不可被 RoleConfig 同名覆盖的 `deepsonar-control` Skill，通过短期 Job capability token 调用 Control API（经 shared Zod schema、宿主 handler、event-ingestion 事务三层校验，默认拒绝未知字段）。语义事件不得来自普通 CLI 输出、伪造 MCP tool call、Shell 控制文件或管理 API 猜测；失败不得回退第二控制通道。`accepted` 仅表示建立 durable receipt，不代表效果结算或任务完成。
-5. **Agent 操作错误：先反馈，再由 Agent 修正（RepairFeedback）**：
-   沿用 [DESIGN 的失败分类](DESIGN.md#43-失败反馈与修正)（`model_correctable` / `transient_retryable` / `unknown_external_effect` / `permanent_failure`）、[可信内核同会话修复闭环](docs/AI_NATIVE_TRUSTED_KERNEL.md#62-同会话修复闭环)与[完成回执协议](docs/REPAIR_FEEDBACK_DONE_REPAIR.md)，不另建错误协议或控制通道：
-   - **拒绝错误但不误杀任务**：在授权、有效租约、时间与预算内的可修正输入错误，返回含 `category`、`code`、`operation`、`path`、脱敏 `message`、`expected`、形状化 `observed_shape`（禁回显凭据/Provider 原文/完整不可信输入/堆栈）、`current_state_ref`、`accepted_effects`、`idempotency_key`、`proposal_revision`、`repair_attempt`、`remaining_budget`、`next_action` 的版本化反馈，让当前 Agent 读取状态后修正重提；不得仅因单次可修正拒绝就冻结会话、结束 Job 或转人工。
-   - **事实与预算一致**：无法确认的状态/额度标为未知；修正次数、时间、token 与效果预算不得因重发回执、重启、换 key/token 或换 Attempt 重置。
-   - **先认已接受结果**：例如 `request_human` 与 `mark_job_done` 互斥，若其一已接受须遵守其生命周期，不得静默丢弃冲突输入或回滚已确认效果。
-   - **区分传输重试与新提案**：传输重试保原 Idempotency-Key / revision / payload 查原结果；修正内容用新 revision / key 提交并保留与原拒绝和预算的关联。
-   - **生命周期与身份感知**：可继续纠错 ≠ `waiting_human`；不删 attempt fencing、不改冻结快照、不重绑历史回执；不支持跨 Attempt 续接时明确停止。
-   - **不盲目重放**：`transient_retryable` 仅按已证安全策略有界退避；权限/版本/快照/租约失效 fail closed；`effect_pending` / `unknown` / `replay_policy=never` 严禁降格为模型错误自动重放。验收须覆盖「拒绝 → 反馈可读 → 修正提交 → 接受/明确停止」完整闭环，不只断言 4xx。
+5. **Agent 操作错误：先拒绝，再修正**。复用 [RepairFeedback](DESIGN.md#43-失败反馈与修正)、[同会话修复闭环](docs/AI_NATIVE_TRUSTED_KERNEL.md#62-同会话修复闭环)与[完成回执协议](docs/REPAIR_FEEDBACK_DONE_REPAIR.md)，不另建通道。在授权、租约、时限和预算内返回脱敏反馈。单次可修正拒绝不得冻结会话、结束 Job 或转人工。
+   - 传输重试保留原 key、revision 和 payload；修正提案换新 key 和 revision，不重置预算、不改冻结快照或重绑历史回执。不得静默丢弃冲突输入或回滚已确认效果；`request_human` 与 `mark_job_done` 互斥。
+   - 只按已证安全策略有界重试；权限、版本、快照或租约失效时拒绝。不支持跨 Attempt 续接时停止；未知事实不可猜测，`effect_pending`、`unknown` 和 `replay_policy=never` 不得自动重放。测试必须覆盖「拒绝 → 反馈 → 修正 → 接受或停止」，不只断言 4xx。
 6. **Artifact / Finding / Verify / Research / Report 分层**：Artifact 为内部写入真相，Finding 为对外风险投影，Fact 为独立观察/验证证据；Fact `verification_status`、Finding `verify_status`、人工 `disposition` 三机分离。Verify 不读 maker 文本自述；Research 只做语义聚类与相对优先级，不改 severity/verify 门，与主写入同事务时须用 savepoint 隔离；Report 为冻结输入后的幂等/追加版本 Projection，失败不改内部事实。
 7. **Job / Attempt 与恢复**：状态由 Scheduler 判定（`pending → claimed → provisioning → running → succeeded | failed | timeout | cancelled | orphan`，及 `running → waiting_human → pending`）。外部效果先写 `job_attempt_effects`（`effect_pending`）再写 settlement；`unknown` 或 `replay_policy=never` 禁止自动重放；启动 reconcile 仅对「尚未开始且无效果」准备阶段回 `pending`，未知效果入 `orphan`/对账。Lease、Reaper、取消、超时、迟到回调与清理必须幂等。
 8. **配置、运行时与快照**：优先级固定 **Job > 角色/项目 > 平台 > env 引导**；执行只认 `agent_snapshot_json`，不回退最新 RoleConfig。当前新 Job 治理 CLI 为 **Claude Code、Pi、DSH**（历史 Codex/OpenCode 只读归档）；新增 CLI 须同步 runtime adapter、Session archive adapter、Web viewer parser、测试和原始归档下载。镜像须来自准入市场（第三方先经 `apps/image-admission` 扫描批准启用），以不可变 digest 执行，Agent/Hub 不可提交任意 OCI 地址。真实模型请求经 Scheduler-owned Model Gateway，长期密钥不进快照、沙箱或 evidence。
-
----
 
 ## 数据库与迁移纪律
 
@@ -219,39 +193,19 @@ pnpm ci:images
 - `events` 仅存语义事件；原始过程流进 evidence 冷存储；`stream-bus` 仅作非权威实时投递。过程流补读只认可见 `BLOB_DIR`，跨副本无共享卷返回 `visibility=unavailable` / WS `4415`（#388）。
 - API Token、Job token、Provider secret、Session artifact 与 `.deepsonarpack` 导入导出遵守各自脱敏、权限与 provenance 规则。
 
----
-
 ## Web、体验与动效纪律
 
-- **前端事实**：React 19 + `@xyflow/react` + elkjs + Tailwind 4。任务工作台固定 6 个一级视图（总览、研究地图、事实证据、任务发现、任务运行、报告）；URL `tab` 为当前视图真相，后台刷新不得抢切。Canvas 只读（elkjs 布局，超阈值/失败退固定列；服务端 `x/y` 仅 hint，全图服务端布局按 #148 暂缓）。`injected` 仅表示写入 Agent 输入，ACK 须来自显式受治理 operation。
-- **用户体验优先（「复杂留给系统」）**：沿真实用户任务流审查页面、交互、文案与恢复；发现问题先修系统判断与流程，再改界面与文案：
-  - 系统在既有权限和可靠证据内能判断、能安全自动做的直接做并告知；不可逆/高风险/越权动作不代做、不默认同意。
-  - 首屏只放结果、状态与可行动下一步，低频项与诊断按需展开，但不藏必要风险、权限与未确认结论。
-  - 同一状态/操作全站统一名称、入口、视觉与反馈；操作立即回应，可逆支持撤销，长操作按真实能力支持取消，不伪造不可逆撤销。
-  - 保留焦点、滚动、输入与上下文，非紧急提示就地/合并呈现；高频路径短，危险操作隔离并说明对象、后果及能否恢复；文案自解释，不要求懂内部协议。
-- **按状态变化审查动效**：不解释状态的动效不做；统一项目时长/缓动，高频更短、不挡输入；拖拽/缩放跟手且可打断反向；优先非重排属性，长内容与重复操作须实测帧耗时/掉帧/布局偏移；适配手机/窄窗/宽屏与浅深主题，尊重 `prefers-reduced-motion` 并保留状态与键盘可访问性。
-- **体验复核**：实现者在隔离开发/预览环境亲手走过空态、错误、取消/撤销与快速重复操作；重大或跨页面改动安排独立复核，提交说明区分实测范围与未验证项。
-
----
+- **界面边界**：六视图、URL `tab`、只读 Canvas 和布局限制见 [前端信息架构](DESIGN.md#10-前端信息架构)。后台刷新不得切换视图。`injected` 仅表示写入 Agent 输入，ACK 必须来自受治理操作。
+- **用户体验**：按[注意力成本评审](docs/architecture/11-engineering-specs.md#11-注意力成本评审830)走完整任务流。首屏保留结果、状态与下一步，不隐藏风险和权限。统一名称和反馈，保留焦点与上下文。危险操作与常用操作分开；不得默认同意不可逆或越权动作。可逆操作提供撤销，有真实支持才提供取消。
+- **动效与验证**：只用动效解释状态。复用时长与缓动，拖拽跟手且可中断，优先不触发布局重排。保留键盘与 `prefers-reduced-motion` 的状态反馈；核对不同窗口、主题和意外滚动。长内容与重复操作实测帧耗时、掉帧和布局偏移。
+- **体验复核**：在隔离环境实测空态、错误、取消或撤销、快速重复操作；重大或跨页面改动安排独立复核。交付时区分实测与未验证范围。
 
 ## 开发与变更检查清单
 
-**提交实现前**：
-1. 核对 `DESIGN.md`、`docs/architecture` 归属表与视图、schema、OpenAPI 与现有测试事实；
-2. 复用既有领域、`shared-types`、`runtime-sandbox` 与成熟依赖；
-3. 补齐权限、项目 scope、快照、幂等、失败反馈与未知效果路径；
-4. 涉及结构性边界或功能契约时执行文档同步 Skill 并更新对应文档；
-5. 覆盖合法、非法、重复、冲突、超时、取消、重启与跨项目测试；
-6. 涉及用户关注/设置/决策时按注意力成本评审核对必要性与可见性。
-
-**提交验证后**：
-- `git diff --check`；
-- 与改动面匹配的 `ci:unit:*` / `ci:integration:*` / `ci:smoke:*`（Web/路由改动补跑 `ci:unit:searchable-selects`、`ci:unit:file-size`、`ci:unit:bounded-contexts` 等门禁守则）；
-- 运行时/镜像改动跑 `pnpm ci:images` 与相应 sandbox smoke；
-- UI 改动核对 URL、空态、错误态、刷新与权限边界；
-- 文档变更跑 `pnpm ci:unit:docs-freshness`（改 `AGENTS.md` 或路由另跑 `pnpm ci:unit:ci-routing`）。
-
----
+- **实现前**：核对设计归属、schema、OpenAPI 与测试，复用既有领域、契约和成熟依赖。涉及功能或边界时执行文档同步；涉及用户决策时评审注意力成本。
+- **行为验证**：按影响覆盖权限、项目 scope、快照、幂等、错误恢复和未知效果。测试合法、非法、重复、冲突、超时、取消、重启及跨项目路径。
+- **提交前**：运行 `git diff --check` 及适用单测、集成和冒烟。Web/路由检查可搜索下拉、文件体量、领域归属及 URL、空态、错误、刷新与权限；运行时/镜像改动跑 `pnpm ci:images` 与相应 sandbox smoke。
+- **文档**：运行 `pnpm ci:unit:docs-freshness`。改 `AGENTS.md` 或 CI 路由时，另跑 `pnpm ci:unit:ci-routing`。
 
 ## 发布前的文档保鲜（发版硬门）
 
@@ -283,8 +237,6 @@ pnpm ci:images
 5. **核对新 run 源码**：推送 `v*` 触发 `.github/workflows/release.yml` 后核对新 run 的 `head_sha`、checkout SHA 与 tag 解引用 SHA 一致；直接 rerun 旧 run 仍用旧 ref/SHA，不等于应用了新脚本。
 6. **Git tag 与镜像分离处理**：删 tag 不删 GHCR / ACR / Docker Hub 镜像，勿默认清空 registry。Reverse 已有 index/payload 与本轮双架构 runnable manifest 完全匹配时保留原 index bytes/digest 仅补缺通道；不匹配或 digest 冲突时 fail closed 并协调新版本，严禁覆盖不可变镜像。
 7. **完整闭环收口**：新 Release workflow 须实际成功并取得真实 `reverse.json`、各通道 descriptor/inspect 证据、通过双平台 catalog 门禁，完成回写与正式 GitHub Release/附件；部分成功须如实保留为阻塞。
-
----
 
 ## 工程原则
 
