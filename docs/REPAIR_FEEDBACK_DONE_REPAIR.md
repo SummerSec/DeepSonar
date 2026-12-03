@@ -37,7 +37,7 @@ Job 状态、租约、时间预算、Attempt 取消与快照重新校验；未�
 
 归属规则是**首个拒绝提交之后，在 Job 锁内准入的 Gateway 请求**。触发拒绝的先前请求不追溯收费。宿主把 `repair_receipt_ref` 和当前剩余额度预留写入原 `gateway_model_request` effect 的 intent；聚合对应 `job_usage_ledger`，不新建收费表、不重复扣账。原管理 Job 详情中的 effect intent 与 usage ledger 可按 Attempt/effect 关联。此处成本单位是 token，不推导金额、费率或真实模型恢复率。
 
-Gateway 与拒绝/接受回执使用同一 Job 锁。一次修正请求占用剩余额度，进行中的请求仍占用额度。修正预算明确不限时，有持久失败证据且仅用量待核实的请求允许后续调用。有限 Job 总预算继续独立校验。结算事务失败留下 pending，unknown、缺 usage、not_reported 不视为零。反馈投影提供 `usage_status`、`known_tokens` 与可空 `remaining_tokens`；未知或无限时不广告 `remaining_budget.tokens=0`；无限的 `limit_tokens=0`、`remaining_tokens=null`，用量仍照常记账。严格已知零用量仍可继续。额度耗尽、取消、租约/时间失效、完成已接受都会阻止继续调用；进行中的请求、无法确认请求已结束的未知效果和已耗尽的修正预算仍阻塞完成。旧 key 仍读取原回执。
+Gateway 与拒绝/接受回执使用同一 Job 锁。一次修正请求占用剩余额度。修正用量待核实时，Gateway 继续拒绝新的修正模型调用，包括修正预算不限的情况。有限 Job 总预算继续独立校验。完成校验读取待核实的证据来判断是否接收提交。恢复与用量查询保留真实状态。结算事务失败留下 pending，unknown、缺 usage、not_reported 不视为零。反馈投影提供 `usage_status`、`known_tokens` 与可空 `remaining_tokens`；未知或无限时不广告 `remaining_budget.tokens=0`；无限的 `limit_tokens=0`、`remaining_tokens=null`，用量仍照常记账。严格已知零用量仍可继续。额度耗尽、取消、租约/时间失效、完成已接受都会阻止继续调用；进行中的请求、无法确认请求已结束的未知效果和已耗尽的修正预算仍阻塞完成。旧 key 仍读取原回执。
 
 只接受 OpenAI Chat/Completions、Responses、Anthropic Messages 协议根位置的完整 usage（JSON/SSE），不扫描 assistant/tool 正文或模型自报。缓存按协议处理：Anthropic 缓存另加，OpenAI 缓存已在 input 中。帧/JSON 超过 1MiB、总流超过 16MiB、截断、缺终态、非法计数、未知协议或错误结果均保留未知。原宽松解析 helper 不再用于 Gateway 持久用量；#923 透明路径不再执行内部上游重试，既有历史未知成本也不得归零。
 
