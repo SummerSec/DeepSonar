@@ -176,6 +176,39 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       assert.equal(String(settled.settlement_json?.outcome), "delivered");
     });
 
+    await t.test("#1446 广播回执要求本次 Attempt 绑定与送达证据", async () => {
+      const job = randomUUID();
+      const canvas = `bc-${job.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','failed','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'fixture broadcast canvas')`;
+      const [factNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title) VALUES(${randomUUID()},${canvas},'fact','事实') RETURNING id`;
+      const effectId = `n${String(factNode.id)}:${job}:1`;
+      const attemptId = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, job);
+        await tx`UPDATE job_attempts SET started_at=now() - interval '5 minutes' WHERE id=${String(row.id)}`;
+        assert.ok(await beginEffect(kernel, String(row.id), { effectId, kind: "canvas_delivery" }), "广播效果必须登记成功");
+        await settleAttemptTerminal(kernel, job, "failed", { reason: "fixture terminal" });
+        return String(row.id);
+      });
+      const [effectRow] = await db`SELECT id FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id=${effectId}`;
+      assert.ok(effectRow?.id, "本轮必须存在待查的广播效果");
+      const effectPk = String(effectRow.id);
+      const apply = async () => {
+        await runEffectReconcile(db as unknown as MigrationConnection, { action: "apply", operation_id: `fixture-1446-bc-${job.slice(0, 8)}` });
+        return effect(effectPk);
+      };
+      // 节点还在，但这轮广播尚未送达：不得结算
+      await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,payload_sha256)
+        VALUES(${randomUUID()},${canvas},${job},${String(factNode.id)},${job},${attemptId},${effectId},'fact','planned',repeat('a',64))`;
+      assert.equal((await apply()).status, "unknown", "节点存在但本次广播未送达不得结算");
+      // 送达证据到位（injected + delivered_at）才结算
+      await db`UPDATE canvas_broadcasts SET delivery_status='injected', delivered_at=now() WHERE effect_id=${effectId} AND attempt_id=${attemptId}`;
+      const settled = await apply();
+      assert.equal(settled.status, "settled", "本次广播已送达必须结算");
+      assert.equal(String(settled.settlement_json?.outcome), "delivered");
+    });
+
     await t.test("interrupted unknown stays blocked until one audited attestation; repeat and late kernel preserve evidence", async () => {
       await reset();
       const f = await fixture("agent_run", "unknown", false);
