@@ -19,7 +19,7 @@ import {
 } from "./runtime-shared.js";
 import { docker } from "./runtime-docker.js";
 import type { RuntimeProcessDiagnostic } from "./runtime-process-diagnostic.js";
-import type { ProvisionFailureDiagnostic, ProvisionInput, RunHandle, SandboxLimits, SandboxRunner, SandboxTerminalSession, TerminalOpenInput } from "./index.js";
+import type { ProvisionFailureDiagnostic, ProvisionHostAbsenceProof, ProvisionInput, RunHandle, SandboxLimits, SandboxRunner, SandboxTerminalSession, TerminalOpenInput } from "./index.js";
 import { isManagedRuntimeResource, OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, type OpenSandboxPin } from "./opensandbox-version.js";
 import {
   assertWorkspaceWritePath,
@@ -131,6 +131,12 @@ export interface OpenSandboxClient {
   connect(id: string): Promise<OpenSandboxSession | undefined>;
   list(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
   destroy?(id: string): Promise<void>;
+  /**
+   * Authoritative host/control-plane check confirming zero sandboxes exist for `(jobId, attemptId)`.
+   * Implementations MUST return `false` when the target host cannot be queried completely
+   * (e.g. missing worker API key or unknown create target); never treat a partial list as absence.
+   */
+  verifyAbsent?(filter: { jobId: string; attemptId: string }): Promise<boolean>;
 }
 
 export const OPENSANDBOX_ALIVE_PROBE_ATTEMPTS = 3;
@@ -794,8 +800,9 @@ export class OpenSandboxRunner implements SandboxRunner {
       }
       return { sandboxId: live.id };
     } catch (error) {
+      const diagnostic = describeProvisionFailure(error, stage, Boolean(session), input.signal?.aborted === true);
       try {
-        await input.onFailure?.(describeProvisionFailure(error, stage, Boolean(session), input.signal?.aborted === true));
+        await input.onFailure?.(diagnostic);
       } catch {
         // A failed diagnostic must not mask the original failure or retain credential-bearing resources.
         console.error("[opensandbox] provision failure diagnostic persistence failed");
@@ -803,11 +810,42 @@ export class OpenSandboxRunner implements SandboxRunner {
       if (session) {
         await this.destroyResource({ resourceId: session.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
       }
-      await this.destroyByLabels(input.jobId, input.attemptId).catch(() => {});
+      const cleanedLeftovers = await this.destroyByLabels(input.jobId, input.attemptId).catch(() => -1);
+      // 先把迟到句柄的清理接上，保证它不依赖下面那条纯诊断查询（评审 r3）。
       void created.then(async (late) => {
         if (late.id === session?.id) return;
         await this.destroyResource({ resourceId: late.id, jobId: input.jobId, attemptId: input.attemptId }).catch(() => {});
       }).catch(() => {});
+      // #1309：只有在 create 阶段明确收到 5xx、未观察到 session、未被取消、无传输中断/超时信号，
+      // 且通过宿主侧权威 verifyAbsent 实查确认零残留沙箱时，才向宿主上报 host_verified_absent。
+      // 绝不凭错误文本、本地无句柄或部分列表推断无残留。
+      if (
+        input.onHostVerifiedAbsent
+        && this.client.verifyAbsent
+        && stage === "create"
+        && !session
+        && !diagnostic.cancelled
+        && diagnostic.http_status !== null
+        && diagnostic.http_status >= 500
+        && diagnostic.http_status <= 599
+        && !diagnostic.signals.timeout
+        && !diagnostic.signals.broken_pipe
+        && !diagnostic.signals.connection_reset
+        && cleanedLeftovers >= 0
+      ) {
+        // 纯诊断：不 await，慢/不返回的宿主查询不得拖住原始失败与上面的清理（评审 r3）。
+        const proof: ProvisionHostAbsenceProof = {
+          stage: "create",
+          http_status: diagnostic.http_status,
+          list_count: 0,
+          cleaned_leftovers: cleanedLeftovers,
+        };
+        void this.client.verifyAbsent({ jobId: input.jobId, attemptId: input.attemptId })
+          .then((absent) => {
+            if (absent === true) input.onHostVerifiedAbsent?.(proof);
+          })
+          .catch(() => {});
+      }
       throw error;
     } finally {
       this.provisioning.delete(key);
@@ -935,11 +973,12 @@ export class OpenSandboxRunner implements SandboxRunner {
     return session;
   }
 
-  private async destroyByLabels(jobId: string, attemptId: string): Promise<void> {
+  private async destroyByLabels(jobId: string, attemptId: string): Promise<number> {
     const leftovers = await this.client.list({ jobId, attemptId });
     for (const resource of leftovers) {
       await this.destroyResource(resource);
     }
+    return leftovers.length;
   }
 
   private async waitUntilGone(resourceId: string, timeoutMs = 20_000): Promise<void> {

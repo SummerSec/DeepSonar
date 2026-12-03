@@ -437,7 +437,7 @@ if (!testDatabaseUrl) {
         assert.equal(attempt!.phase, "preparing");
       });
 
-      for (const evidence of ["unknown", "pending", "settled-created", "settled-no-result", "result-only", "external-true", "external-null", "external-string-false", "never_started", "none"] as const) {
+      for (const evidence of ["unknown", "pending", "settled-created", "settled-no-result", "not_applied", "result-only", "external-true", "external-null", "external-string-false", "never_started", "none"] as const) {
         await t.test(`actual retry wrapper admits only explicit no-create evidence: ${evidence}`, async () => {
           const scope = await fixture();
           if (evidence !== "none") await sql.begin(async (txRaw) => {
@@ -452,6 +452,7 @@ if (!testDatabaseUrl) {
             else if (evidence !== "pending") await settleEffect(tx, scope.newAttempt, "provision:2", {
               status: "settled", outcome: evidence === "settled-created" ? { sandbox_id: "known-created-sandbox" }
                 : evidence === "settled-no-result" ? {}
+                : evidence === "not_applied" ? { outcome: "not_applied", reconciled_by: "reconcile-effects" }
                 : { result: "never_started", ...(evidence === "result-only" ? {} : {
                   external_effect: evidence === "external-true" ? true : evidence === "external-null" ? null : "false",
                 }) },
@@ -461,6 +462,7 @@ if (!testDatabaseUrl) {
             diagnostic: { stage: "create", session_observed: false, cancelled: false, http_status: 500,
               signals: { execd_distribution_failed: false, broken_pipe: false, connection_reset: false, timeout: false } } });
           const [attempt] = await sql`SELECT * FROM job_attempts WHERE id = ${scope.newAttempt}`;
+          // #1309 评审 r2：宿主当日实查只作观测，不构成结算值，也不构成自动重跑授权。
           const admitted = evidence === "never_started" || evidence === "none";
           assert.equal(await retryProvisioningJob(scope.jobId, attempt!,
             "Failed to create directory /opt/opensandbox in sandbox: 500 Server Error"), admitted);

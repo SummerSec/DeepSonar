@@ -76,9 +76,14 @@ test("dispatcher provision retry budget is counted attempts, not attempt_no", ()
 test("source contract: opaque started failure stays unknown; retry requires current owner and explicit no-create evidence", () => {
   const source = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
   const failure = source.slice(source.indexOf("// Once runner.provision was invoked"), source.indexOf("// Job → Attempt: settlement"));
-  // #1309 评审：已发起创建后的失败一律 unknown，错误文本/错误码不得改判 never_started。
-  assert.match(failure, /if \(provisionAttempted \|\| lateProvisionExternalUncertain\)\s*\{\s*await markEffectUnknown/);
-  assert.match(failure, /else\s*\{\s*await settleUnstartedProvisionEffect/);
+  // #1309 评审 r2：结算保持 main 的两分支（未发起创建写 never_started，其余一律 unknown），
+  // 宿主 verifyAbsent 只写带时间点的观测日志，不进入结算值。
+  assert.match(failure, /if \(provisionAttempted \|\| lateProvisionExternalUncertain\) \{/);
+  assert.match(failure, /await markEffectUnknown\(tx, attemptId!, provisionEffectId!, error\);/);
+  assert.match(failure, /\} else \{\s*await settleUnstartedProvisionEffect\(tx, attemptId!, provisionEffectId!, error\);/);
+  // 观测日志在 onHostVerifiedAbsent 回调里（不在结算切片内），因此按整份源码断言。
+  assert.match(source, /provision_host_verified_absent job=\$\{jobId\} observed_at=/);
+  assert.doesNotMatch(failure, /settleHostVerifiedAbsentProvisionEffect/);
   assert.match(failure, /await lockCurrentProvisioningAttempt/);
   assert.match(failure, /throw new AggregateError\(\[error, settlementError\]/);
   assert.doesNotMatch(failure, /\.catch\(\(\) => \{\}\)/);
@@ -86,6 +91,8 @@ test("source contract: opaque started failure stays unknown; retry requires curr
   assert.match(retry, /owner\.latest_attempt_id !== attempt\.id/);
   assert.match(retry, /typeof current\.id !== "string" \|\| current\.id !== attempt\.id/);
   assert.match(retry, /COALESCE\(settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb, false\)/);
+  // #1309 评审：host 实查「此刻没有沙箱」不得成为自动重跑授权，仍只认 never_started。
+  assert.doesNotMatch(retry, /host_verified_absent/);
   assert.match(source, /if \(!provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
   const outboundFence = source.indexOf('if (provider === "opensandbox") assertOpenSandboxCreateAdmission(createProbe)');
   assert.ok(outboundFence > source.indexOf("await sharedAssetsPreparation?.assertCurrent()"));
@@ -169,17 +176,19 @@ test("directory create 500 is circuit evidence without enlarging automatic repla
     "Failed to create directory /opt/opensandbox in sandbox: 500 Server Error")), false);
 });
 
-test("#1309 边界回归：本地 not_applied 与错误文本都不得触发自动重跑", () => {
+test("#1309 边界回归：本地 not_applied、错误文本与当日 host 实查都不得触发自动重跑", () => {
   const source = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
   // 1) reconcile 的 outcome=not_applied 只证明本地没记沙箱，不得替代宿主端确认进入授权。
   assert.doesNotMatch(source, /settlement_json @> '\{"outcome":"not_applied"\}'::jsonb/);
   // 2) 不得用错误文本/错误码把「已发出创建请求的失败」改记为 never_started。
   assert.doesNotMatch(source, /isDefiniteSandboxStartFailure/);
   assert.doesNotMatch(source, /provisionAttempted && !isDefiniteSandboxStartFailure\(error\)/);
-  // 3) 闸 1 必须继续要求「provision 已发起就不进重试分支」。
+  // 3) 闸 1 仍要求「未发起创建」，host_verified_absent 不得进入重试分支。
   assert.match(source, /if \(!provisionAttempted && !handle && attemptId && activeAttempt &&\s*\(isRetryableProvisionFailure\(e\) \|\| e instanceof OpenSandboxCreateAdmissionExpiredError\)\)/);
-  // 4) 唯一准入仍是宿主端 never_started；拒绝时留下可检索日志。
+  // 4) 重试准入仅限 never_started；host 实查只作观测，不作结算值也不作授权。
   assert.match(source, /settlement_json @> '\{"result":"never_started","external_effect":false\}'::jsonb/);
+  const retrySection = source.slice(source.indexOf("export async function retryProvisioningJob"), source.indexOf("async function retryTruncatedExecutionJob"));
+  assert.doesNotMatch(retrySection, /host_verified_absent/);
   assert.match(source, /provision_retry_denied reason=state_not_admissible/);
   // #1309：sidecar 启动失败要有可检索日志，且不得把原始错误文本写进日志行。
   assert.match(source, /provision_failed job=\$\{jobId\} sidecar_start=/);

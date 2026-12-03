@@ -198,10 +198,11 @@ export async function settleEffect(
   if (effect.effect_kind === "canvas_delivery" || effect.effect_kind === "gateway_model_request") {
     return getActiveAttempt(db, String((await db`SELECT job_id FROM job_attempts WHERE id = ${attemptId}`)[0]?.job_id ?? ""));
   }
-  const neverStarted = settlement.status === "settled"
+  const noExternalProvision = settlement.status === "settled"
     && settlement.outcome
-    && settlement.outcome.result === "never_started";
-  const nextPhase: AttemptPhase = effect.effect_kind === "provision" && settlement.status === "settled" && !neverStarted
+    && settlement.outcome.result === "never_started"
+    && settlement.outcome.external_effect === false;
+  const nextPhase: AttemptPhase = effect.effect_kind === "provision" && settlement.status === "settled" && !noExternalProvision
     ? "provisioned"
     : settlement.status === "unknown"
       ? "unknown"

@@ -194,9 +194,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **代码入口**：[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[reconcile](../../apps/scheduler/src/reconcile.ts)、[Effect schema](../../database/schema.sql)、[工作台重试投影](../../apps/web/src)。
 - **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`、`pnpm ci:smoke:opensandbox-reconcile`；人工核对 unknown 不提示安全重放；#1002 Management 的真实 HTTP 权限/跨项目/Job、精确重试/竞争/原生锁忙及 unknown 用量/已耗预算不变接 recovery（最终 SHA 待验）；#1036 投影矩阵（分类优先级、脱敏边界）接 `pnpm ci:unit:recovery`，等待分类/单 Job 诊断与权限拒绝回归接 `pnpm ci:integration:canvas-facts`（最终 SHA 待验）；#899 实际 CLI、active 拒绝/内核结算、竞争与 plan gate 的隔离 PostgreSQL 回归见 `pnpm ci:integration:platform-upgrade`，最终 SHA Actions 结果另计。
 
-### FR-JOB-006 provision never_started 结算
+### FR-JOB-006 provision never_started 与宿主确认零残留结算
 
-- **规范要求**：provision 只有在明确宿主证据证明外部创建未开始时，才可显式记为 `settled` 且 outcome 为 `never_started`。`sandbox_id` 缺失/存在、没有日志或未看到迟到句柄均不能单独证明未开始/已停止；无法证明的 pending provision 在终态收口后仍为 unknown，已显式结算的真实 never_started 不改写。
+- **规范要求**：provision 只有在明确宿主证据证明外部创建未开始时，才可显式记为 `settled` 且 outcome 为 `never_started`；对于 create 阶段明确返回 HTTP 5xx、未观察到 session、未被取消且无超时/断连信号（`timeout`/`broken_pipe`/`connection_reset`）的失败，若 runner 在清理之后通过宿主权威 `verifyAbsent`（worker-plane 按本次 create 命中的精确 worker 实查，缺 key 或查验失败一律 fail closed）查到 `(jobId, attemptId)` 零残留沙箱，**只写一条带时间点的观测日志**（stage / http_status / list_count / cleaned_leftovers），结算仍按上面的规则落 `unknown`，既不写 `external_effect: false`，也不构成自动重跑的授权、不改变资产生命周期判断（#1309 评审 r2：此刻查不到沙箱不能排除旧请求迟到完成）。`sandbox_id` 缺失/存在、错误文本、`reconcile-effects` 的本地 `outcome=not_applied`、没有日志或未看到迟到句柄均不能单独证明未开始/无残留；无法证明的 pending provision 在终态收口后仍为 unknown，已显式结算的真实 never_started / host_verified_absent 不改写。
 - **决策来源**：只有明确证明没有外部后果才能安全结束；#874 按 [ADR-0015](adr/0015-governed-completion-recovery.md)收窄历史的无 sandbox 推断，保留迟到 handle、timeout/cancel/orphan 的未知语义。
 - **实现状态**：已合入主线去除终态 helper 的无 sandbox 自动结算；main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
 - **代码入口**：[Attempt model](../../apps/scheduler/src/domains/job-attempt/model.ts)、[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[Attempt PostgreSQL 回归](../../apps/scheduler/src/domains/job-attempt/application.integration.test.ts)。

@@ -120,6 +120,12 @@ export function provisionNeverStartedSettlement(error?: unknown): EffectSettleme
   };
 }
 
+/**
+ * Host-verified absence after a create-stage 5xx failure (#1309):
+ * distinct from `never_started` (pre-call) and `reconcile`'s `outcome=not_applied` (local DB only).
+ * Only produced when the runner confirmed via authoritative host `verifyAbsent` that zero sandboxes remain.
+ */
+
 export const EFFECT_CRASH_POINTS = [
   "before_intent",
   "after_intent_before_external",

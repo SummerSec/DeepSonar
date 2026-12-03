@@ -873,8 +873,7 @@ export async function retryProvisioningJob(
       || !current || typeof current.id !== "string" || current.id !== attempt.id || current.cancel_requested !== false) return false;
     // Error text/missing handle cannot authorize replay. Only no effect or an
     // explicit host never_started settlement is admissible under this owner lock.
-    // #1309 评审：reconcile 的 outcome=not_applied 只证明「本地没记沙箱」，不足以
-    // 证明宿主端没有遗留资源，不得作为自动重跑授权；保持本边界的拒绝路径并留日志。
+    // #1309 评审：host 实查只说明此刻查不到，不能证明上次创建不会迟到完成，不得授权重跑。
     const [blocked] = await tx`SELECT id FROM job_attempt_effects WHERE attempt_id = ${current.id}
       AND NOT (effect_kind = 'provision' AND status = 'settled'
          AND COALESCE(settlement_json @> '{"result":"never_started","external_effect":false}'::jsonb, false)) LIMIT 1`;
@@ -987,6 +986,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
   let attemptId: string | null = null;
   let provisionEffectId: string | null = null;
   let provisionAttempted = false;
+  let lateProvisionExternalUncertain = false;
   let gatewaySnapshotPreflightRejected = false;
   let activeAttempt: Record<string, unknown> | null = null;
   let platformCapability: PreparedPlatformCapability | null = null;
@@ -1136,8 +1136,6 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       });
       if (!admitted) throw new SharedAssetLifecycleConflictError("stale_attempt");
     });
-    // 超时路径若观察到迟到沙箱（或 late destroy 失败），不得再标 never_started。
-    let lateProvisionExternalUncertain = false;
     try {
       const provisionAbort = new AbortController();
       // 真实设备接入：快照声明了设备需求且本 Job 角色命中时才申请租约。
@@ -1183,6 +1181,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
             jobId, projectId: job.project_id as string, attemptId: attemptId!, diagnostic,
           });
         },
+        onHostVerifiedAbsent: (proof: import("@deepsonar/runtime-sandbox").ProvisionHostAbsenceProof) => { console.warn(`[dispatcher] provision_host_verified_absent job=${jobId} observed_at=${new Date().toISOString()} stage=${proof.stage} http_status=${proof.http_status} list_count=${proof.list_count} cleaned_leftovers=${proof.cleaned_leftovers} settled=unknown`); },
       } as Parameters<typeof runner.provision>[0] & { signal?: AbortSignal };
       const cancellableRunner = runner as typeof runner & {
         cancelProvision?: (input: { jobId: string; attemptId: string }) => Promise<void>;
@@ -1253,12 +1252,10 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
           // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
           const tx = txRaw as unknown as typeof sql;
           await lockCurrentProvisioningAttempt(tx, jobId, attemptId!, "provision.effect_pending");
-          // #1309：已发起创建后的失败要留一条可检索日志（只写代码定义的布尔/枚举，
-          // 不写原始错误文本），让 sidecar 启动失败这类现场能被直接定位。
-          const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(
-            String((error as { message?: unknown } | null)?.message ?? error));
+          const sidecarStartFailure = /SANDBOX_START_FAILED|CONTAINER_START_FAILED|Egress sidecar/u.test(String((error as { message?: unknown } | null)?.message ?? error));
           console.warn(`[dispatcher] provision_failed job=${jobId} sidecar_start=${sidecarStartFailure}`
             + ` settled=${provisionAttempted || lateProvisionExternalUncertain ? "unknown" : "never_started"}`);
+          // #1309 评审 r2/r3：宿主 verifyAbsent 只在回调里写带时间点的观测日志，不进入结算，也不延迟原始失败。
           if (provisionAttempted || lateProvisionExternalUncertain) {
             await markEffectUnknown(tx, attemptId!, provisionEffectId!, error);
           } else {
