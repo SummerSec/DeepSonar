@@ -537,6 +537,59 @@ if (!testDatabaseUrl) {
       const { runDispatchFairnessFixture } = await import("./dispatch-fairness.fixture.js");
       await runDispatchFairnessFixture(sql, claimPendingJobs, credentialId);
 
+      // #1314：创建侧（持 global_settings FOR SHARE + 插 Job 的 projects 外键）与领取侧
+      // （真实 claimPendingJobs：持项目行锁后推进全局游标）并发，不得退化为 40P01。
+      await sql`UPDATE global_settings SET dispatch_scan_served = NULL, dispatch_scan_project_id = NULL WHERE id = 'global'`;
+      await setRules({ maxGlobalJobs: 4, maxJobsPerProject: 4, maxConcurrentProvisioning: 4 });
+      const racedJobId = await insertJob(projectIds[0]);
+      const createdJobId = randomUUID();
+      const creator = await sql.reserve();
+      let claimError: unknown;
+      try {
+        await creator`BEGIN`;
+        // 与创建期镜像解析完全同模：持全局共享锁。
+        await creator`SELECT runtime_registry_channel FROM global_settings WHERE id = 'global' FOR SHARE`;
+        const claimPromise = claimPendingJobs().then(
+          (rows) => rows,
+          (error: unknown) => { claimError = error; return []; },
+        );
+        // 观测同步点：等领取侧持项目行锁并在等 global_settings 行。
+        let waiting = 0;
+        const waitDeadline = Date.now() + 10_000;
+        while (Date.now() < waitDeadline) {
+          const [row] = await creator<{ n: number }[]>`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock' AND query LIKE '%global_settings%'`;
+          waiting = Number(row?.n ?? 0);
+          if (waiting > 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok(waiting > 0, "#1314 领取侧必须持项目锁并在等全局行（否则没有复现锁对）");
+        // 此刻创建侧才插入 Job：projects 外键 FOR KEY SHARE。锁模式仍是 FOR UPDATE 时这里就是 40P01。
+        await creator`INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
+          VALUES (${createdJobId}, ${projectIds[0]}, ${canvasIds[0]}, 'audit', 'pending', 0, ${sql.json(snapshot as never)})`;
+        await creator`COMMIT`;
+        await Promise.race([
+          claimPromise,
+          new Promise((_, reject) => setTimeout(() => reject(new Error("#1314 领取侧 10s 内未完成")), 10_000)),
+        ]);
+        assert.ifError(claimError);
+        const [raced] = await sql`SELECT status FROM jobs WHERE id = ${racedJobId}`;
+        assert.equal(raced.status, "claimed", "#1314 并发期间领取侧必须正常领到 Job（不得因锁失败而跳过）");
+        const [attemptRows] = await sql<{ n: number }[]>`
+          SELECT count(*)::int AS n FROM job_attempts WHERE job_id = ${racedJobId}`;
+        assert.equal(Number(attemptRows.n), 1, "#1314 领取成功后必须只生成一个 Attempt");
+        const [scanRow] = await sql<{ project: string | null }[]>`
+          SELECT dispatch_scan_project_id::text AS project FROM global_settings WHERE id = 'global'`;
+        assert.equal(scanRow.project, projectIds[0], "#1314 游标必须推进到本轮扫描的项目");
+        const [created] = await sql`SELECT status FROM jobs WHERE id = ${createdJobId}`;
+        assert.ok(created, "#1314 创建侧插入的 Job 必须存在");
+      } finally {
+        await creator`ROLLBACK`.catch(() => {});
+        creator.release();
+        await sql`DELETE FROM jobs WHERE id = ANY(${[racedJobId, createdJobId]}::uuid[])`.catch(() => {});
+      }
+
       await setRules({ maxGlobalJobs: null, maxJobsPerProject: null, maxConcurrentProvisioning: null });
       const recoveryPending = await Promise.all(Array.from({ length: 6 }, () => insertJob(projectIds[0])));
       const { runUnlimitedCreateCircuitFixture } = await import("./dispatch-create-circuit.fixture.js");
