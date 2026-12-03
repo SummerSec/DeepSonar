@@ -258,8 +258,8 @@ async function knowledgeCardFacts(db: Db, projectId: string, rows: Row[]): Promi
     usageRows = await db<Array<{ version_id: string; reads: number; adoptions: number }>>`
       SELECT version_id::text AS version_id, count(*)::int AS reads,
              count(*) FILTER (WHERE feedback_json->'adopted' = 'true'::jsonb
-               AND jsonb_typeof(feedback_json->'evidence_refs') = 'array'
-               AND jsonb_array_length(feedback_json->'evidence_refs') > 0)::int AS adoptions
+               AND jsonb_array_length(CASE WHEN jsonb_typeof(feedback_json->'evidence_refs') = 'array'
+                 THEN feedback_json->'evidence_refs' ELSE '[]'::jsonb END) > 0)::int AS adoptions
         FROM project_knowledge_usages
        WHERE project_id=${projectId} AND owner_project_id=${projectId}
          AND version_id = ANY(${versionIds}::uuid[])

@@ -264,8 +264,10 @@ export async function readVersionEligibilityMap(
            u.feedback_json->>'next_action' AS next_action,
            COALESCE(btrim(u.feedback_json->>'reason'), '') <> '' AS has_reason,
            (u.feedback_json->'adopted' = 'true'::jsonb) AS adopted_confirmed,
-           (jsonb_typeof(u.feedback_json->'evidence_refs') = 'array'
-             AND jsonb_array_length(u.feedback_json->'evidence_refs') > 0) AS has_evidence,
+           -- #1321：历史异常 feedback_json（标量、或 evidence_refs 非数组）不得让整条查询报错，
+           -- 用 CASE 守卫而不是靠 AND 的求值顺序。
+           jsonb_array_length(CASE WHEN jsonb_typeof(u.feedback_json->'evidence_refs') = 'array'
+             THEN u.feedback_json->'evidence_refs' ELSE '[]'::jsonb END) > 0 AS has_evidence,
            CASE WHEN u.feedback_json->>'recorded_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
                  AND pg_input_is_valid(u.feedback_json->>'recorded_at', 'timestamptz')
                 THEN (u.feedback_json->>'recorded_at')::timestamptz
