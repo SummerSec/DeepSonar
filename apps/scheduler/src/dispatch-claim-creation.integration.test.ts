@@ -54,7 +54,9 @@ if (testDatabaseUrl) {
       const before = await sql`SELECT dispatch_service_sequence::text AS seq, COALESCE(p.dispatch_last_served, 0)::text AS served
         FROM global_settings g, projects p WHERE g.id = 'global' AND p.id = ${projectId}`;
       const sequenceBefore = Number(before[0]?.seq ?? 0);
+      const servedBefore = Number(before[0]?.served ?? 0);
       assert.ok(Number.isFinite(sequenceBefore), "全局服务序号必须可读");
+      assert.ok(Number.isFinite(servedBefore), "该项目的 dispatch_last_served 必须可读");
 
       // 真实建单侧：独立连接 BEGIN → 取 global_settings 共享锁（真实建单解析运行镜像时持此锁）
       // → 插入 Job（项目外键 FOR KEY SHARE），保持未提交以与领取争用。
@@ -114,8 +116,14 @@ if (testDatabaseUrl) {
         FROM global_settings g, projects p WHERE g.id = 'global' AND p.id = ${projectId}`;
       const sequenceAfter = Number(after[0]?.seq ?? 0);
       const servedAfter = Number(after[0]?.served ?? 0);
-      assert.equal(sequenceAfter, sequenceBefore + 1, "一次成功领取必须让全局服务序号精确 +1");
-      assert.equal(servedAfter, sequenceAfter, "该项目 dispatch_last_served 必须等于本轮写入的服务序号");
+      // 同一隔离库里可能还有别的可领取项目，一轮扫描会为每个项目各写一个序号，
+      // 所以「全局 +1」不是环境无关的事实。这里断言的是本项目确实被写入本轮序号：
+      assert.ok(sequenceAfter > sequenceBefore, "成功领取必须推进全局服务序号");
+      assert.ok(servedAfter > servedBefore, "该项目的 dispatch_last_served 必须前进一步");
+      assert.ok(servedAfter <= sequenceAfter,
+        "该项目的 dispatch_last_served 必须来自本轮写入的序号（不是只判断更大）");
+      const holders = await sql`SELECT count(*)::int AS n FROM projects WHERE dispatch_last_served = ${servedAfter}::bigint`;
+      assert.equal(Number(holders[0]?.n ?? 0), 1, "本轮序号只应归属一个项目，本项目拿到的必须是独占序号");
       assert.ok(blockedByUs >= 1, "本轮领取必须真的被建单连接阻塞过，而不是被跳过");
     } finally {
       if (creatorOpen && creator) await creator`ROLLBACK`.catch(() => undefined);
