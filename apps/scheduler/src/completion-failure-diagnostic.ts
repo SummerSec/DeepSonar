@@ -113,7 +113,7 @@ export function createCompletionFailureDiagnostics(input: {
     missingCompletionError() {
       const error = new Error(`AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交。 `
         + `job=${input.jobId} attempt=${input.attemptId} diagnostic=${captureState}。 `
-        + "检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。");
+        + "检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。不得更换 key 重放或重置额度。");
       Object.assign(error, { code: "AGENT_COMPLETION_UNOBSERVED" });
       return error;
     },
