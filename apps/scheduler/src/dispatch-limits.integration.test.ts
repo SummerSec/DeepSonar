@@ -537,10 +537,12 @@ if (!testDatabaseUrl) {
       const { runDispatchFairnessFixture } = await import("./dispatch-fairness.fixture.js");
       await runDispatchFairnessFixture(sql, claimPendingJobs, credentialId);
 
-      // #1314：创建侧持 global_settings FOR SHARE，真实领取侧并发推进游标；诊断版，把所有
-      // 前置失败与任意锁等待都写进断言消息，避免「观测点未出现」这种不可定位的失败。
+      // #1314：创建侧持 global_settings FOR SHARE，真实领取侧并发推进游标。
+      // 锁对证据必须满足：等待者是另一连接、wait_event_type='Lock'、且阻塞者就是本次创建连接。
       await sql`UPDATE global_settings SET dispatch_scan_served = NULL, dispatch_scan_project_id = NULL WHERE id = 'global'`;
       await setRules({ maxGlobalJobs: 4, maxJobsPerProject: 4, maxConcurrentProvisioning: 4 });
+      const [servedBefore] = await sql<{ served: number }[]>`
+        SELECT COALESCE(dispatch_last_served, 0)::int AS served FROM projects WHERE id = ${projectIds[0]}`;
       const diagJobId = await insertJob(projectIds[0]);
       const diagCreatedId = randomUUID();
       const creator = await sql.reserve();
@@ -553,21 +555,21 @@ if (!testDatabaseUrl) {
           (rows) => { diagClaimCount = rows.length; return rows; },
           (error: unknown) => { diagClaimError = error; return []; },
         );
-        let anyWait = 0;
-        let settingsWait = 0;
+        let blockedByUs = 0;
         let waitDetail = "";
         const waitDeadline = Date.now() + 12_000;
         while (Date.now() < waitDeadline) {
-          const [counts] = await creator<{ any_wait: number; settings_wait: number; detail: string | null }[]>`
-            SELECT count(*)::int AS any_wait,
-                   count(*) FILTER (WHERE query LIKE '%global_settings%')::int AS settings_wait,
-                   string_agg(DISTINCT (wait_event_type || ':' || left(query, 60)), ' | ') AS detail
-              FROM pg_stat_activity
-             WHERE pid <> pg_backend_pid() AND wait_event_type IS NOT NULL`;
-          anyWait = Number(counts?.any_wait ?? 0);
-          settingsWait = Number(counts?.settings_wait ?? 0);
-          waitDetail = String(counts?.detail ?? "");
-          if (settingsWait > 0 || diagClaimError !== undefined) break;
+          const [row] = await creator<{ n: number; detail: string | null }[]>`
+            SELECT count(*)::int AS n,
+                   string_agg(DISTINCT left(a.query, 70), ' | ') AS detail
+              FROM pg_stat_activity a
+             WHERE a.pid <> pg_backend_pid()
+               AND a.wait_event_type = 'Lock'
+               AND pg_blocking_pids(a.pid) @> ARRAY[pg_backend_pid()]
+               AND a.query LIKE '%global_settings%'`;
+          blockedByUs = Number(row?.n ?? 0);
+          waitDetail = String(row?.detail ?? "");
+          if (blockedByUs > 0 || diagClaimError !== undefined) break;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
         await creator`INSERT INTO jobs (id, project_id, canvas_id, type, status, priority, agent_snapshot_json)
@@ -578,20 +580,19 @@ if (!testDatabaseUrl) {
           new Promise((_, reject) => setTimeout(() => reject(new Error("#1314 领取侧 12s 内未完成")), 12_000)),
         ]);
         const diag = `claimError=${diagClaimError instanceof Error ? diagClaimError.message : String(diagClaimError ?? "none")}`
-          + ` claimRows=${diagClaimCount ?? "null"} anyWait=${anyWait} settingsWait=${settingsWait}`
-          + ` waitDetail=${waitDetail}`;
+          + ` claimRows=${diagClaimCount ?? "null"} blockedByUs=${blockedByUs} waitDetail=${waitDetail}`;
         assert.ifError(diagClaimError);
-        assert.ok(settingsWait > 0, `#1314 领取侧必须持项目锁并在等全局行（${diag}）`);
+        // 唯一成立的锁对证据：本次创建连接确实阻塞了另一条连接上的 global_settings 语句。
+        assert.ok(blockedByUs > 0, `#1314 本次创建连接必须阻塞领取连接在 global_settings 上（${diag}）`);
         const [diagClaimed] = await sql`SELECT status FROM jobs WHERE id = ${diagJobId}`;
-        assert.equal(diagClaimed.status, "claimed", `#1314 并发期间必须领到 Job（${diag}）`);
-        const [diagSlots] = await sql<{ attempts: number }[]>`
+        assert.equal(diagClaimed.status, "claimed", `#1314 并发期间必须领到该项目的 Job（${diag}）`);
+        const [diagAttempts] = await sql<{ attempts: number }[]>`
           SELECT count(*)::int AS attempts FROM job_attempts WHERE job_id = ${diagJobId}`;
-        assert.equal(Number(diagSlots.attempts), 1, `#1314 领取成功后必须只生成一个 Attempt（${diag}）`);
-        // 游标确实被推进过（夹具里可能已残留其它项目的 pending，不把它钉死在本项目）。
-        const [diagScan] = await sql<{ project: string | null; served: string | null }[]>`
-          SELECT dispatch_scan_project_id::text AS project, dispatch_scan_served::text AS served
-            FROM global_settings WHERE id = 'global'`;
-        assert.ok(diagScan.project !== null || diagScan.served !== null, `#1314 并发后游标必须被推进过（${diag}）`);
+        assert.equal(Number(diagAttempts.attempts), 1, `#1314 领取成功后必须只生成一个 Attempt（${diag}）`);
+        // 用本项目的扫描计数证明它确实被本轮扫过（不在别的项目上收尾）。
+        const [servedAfter] = await sql<{ served: number }[]>`
+          SELECT COALESCE(dispatch_last_served, 0)::int AS served FROM projects WHERE id = ${projectIds[0]}`;
+        assert.ok(Number(servedAfter.served) > Number(servedBefore.served), `#1314 本项目必须被本轮扫描到（${diag}）`);
       } finally {
         await creator`ROLLBACK`.catch(() => {});
         creator.release();
