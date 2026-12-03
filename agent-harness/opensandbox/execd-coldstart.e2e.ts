@@ -26,8 +26,8 @@ const READINESS_DEADLINE_MS = 15_000;
 const DELAYED_READY_AFTER_MS = 4_000;
 
 interface Fact {
-  phase: "baseline" | "delayed_ready" | "never_ready";
-  outcome: "ok" | "transport_unreachable" | "protocol_unexpected" | "other_error";
+  phase: "baseline" | "delayed_ready" | "never_ready" | "protocol_interrupted";
+  outcome: "ok" | "transport_unreachable" | "protocol_unexpected" | "host_unavailable" | "other_error";
   duration_ms: number;
   credential_dirs: number | null;
   leaked_secret: boolean;
@@ -69,9 +69,11 @@ async function credentialDirs(): Promise<number | null> {
   }
 }
 
-async function attempt(phase: Fact["phase"], unpauseAfterMs?: number): Promise<Fact> {
+async function attempt(phase: Fact["phase"], unpauseAfterMs?: number, killAfterMs?: number): Promise<Fact> {
   const resume = unpauseAfterMs === undefined ? undefined
     : (async () => { await sleep(unpauseAfterMs); docker(["unpause", container]); })();
+  const killer = killAfterMs === undefined ? undefined
+    : (async () => { await sleep(killAfterMs); docker(["kill", container]); })();
   const started = Date.now();
   try {
     const materialized = await privateFiles.materializePrivateJobFiles(host, files);
@@ -80,13 +82,16 @@ async function attempt(phase: Fact["phase"], unpauseAfterMs?: number): Promise<F
     await materialized.cleanup().catch(() => undefined);
     if (resume) await resume;
     docker(["unpause", container]);
+    if (killer) await killer;
     return { phase, outcome: "ok", duration_ms: Date.now() - started, credential_dirs: written, leaked_secret: false };
   } catch (error) {
     if (resume) await resume;
     docker(["unpause", container]);
+    if (killer) await killer;
     const message = error instanceof Error ? error.message : String(error);
     const reason = /reason=([a-z_]+)/u.exec(message)?.[1];
-    const outcome = reason === "transport_unreachable" || reason === "protocol_unexpected" ? reason : "other_error";
+    const outcome = reason === "transport_unreachable" || reason === "protocol_unexpected" || reason === "host_unavailable"
+      ? reason : "other_error";
     return { phase, outcome, duration_ms: Date.now() - started, credential_dirs: await credentialDirs(),
       leaked_secret: message.includes(token), message };
   }
@@ -103,6 +108,9 @@ try {
   // B. 一直不就绪：暂停后不再恢复，期限到就必须停住且不写凭据。
   if (docker(["pause", container]) !== 0) throw new Error(`无法暂停 ${container}`);
   facts.push(await attempt("never_ready"));
+
+  // C. 进入协议阶段后断线：已开始写凭据时被杀，必须仍按传输不可用归因，且不得自动重试（至多一个凭据目录）。
+  facts.push(await attempt("protocol_interrupted", undefined, 60));
 } finally {
   console.log(JSON.stringify({ sandbox_id: sandbox.id, container, facts }, null, 2));
   await sandbox.kill().catch(() => undefined);
@@ -112,14 +120,17 @@ try {
 const baseline = facts.find(fact => fact.phase === "baseline");
 const delayed = facts.find(fact => fact.phase === "delayed_ready");
 const never = facts.find(fact => fact.phase === "never_ready");
+const interrupted = facts.find(fact => fact.phase === "protocol_interrupted");
 const problems: string[] = [];
 if (baseline?.outcome !== "ok" || (baseline?.credential_dirs ?? 0) < 1) problems.push("基线：就绪沙箱未写入凭据");
 if (delayed?.outcome !== "ok") problems.push(`A 晚一点就绪未成功启动：${delayed?.outcome}`);
 if ((delayed?.duration_ms ?? 0) < DELAYED_READY_AFTER_MS) problems.push("A 未真的等到宿主就绪（耗时短于暂停窗口）");
 if ((delayed?.credential_dirs ?? 0) < 1) problems.push("A 就绪后没有写入凭据");
-if (never?.outcome !== "transport_unreachable") problems.push(`B 未按传输不可用停下：${never?.outcome}`);
+if (never?.outcome !== "host_unavailable") problems.push(`B 未按宿主未就绪归因：${never?.outcome}`);
 if ((never?.duration_ms ?? Infinity) > READINESS_DEADLINE_MS + 5_000) problems.push("B 未在期限内停止");
 if ((never?.credential_dirs ?? 1) !== 0) problems.push("B 超期仍写入了凭据");
+if (interrupted?.outcome !== "transport_unreachable") problems.push(`C 协议阶段断线未按传输不可用归因：${interrupted?.outcome}`);
+if ((interrupted?.credential_dirs ?? 0) > 1) problems.push("C 断线后发生了自动重试（出现多个凭据目录）");
 if (facts.some(fact => fact.leaked_secret)) problems.push("错误文本回显了凭据值");
 
 if (problems.length) {

@@ -561,7 +561,7 @@ test("#1394 探活持续失败按传输不可用失败，且一次 create 都不
     };
     await assert.rejects(
       materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" }),
-      /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create/u,
+      /^Error: PRIVATE_JOB_FILES_REJECTED reason=host_unavailable operation=create/u,
     );
     assert.equal(writes, 0, "宿主一直不可用时不得尝试写凭据");
   } finally {
@@ -593,7 +593,7 @@ test("#1394 探活卡住时按期限停止，不无限等也不写凭据", async
     };
     await assert.rejects(
       materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" }),
-      /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create detail=timeout_ms=300/u,
+      /^Error: PRIVATE_JOB_FILES_REJECTED reason=host_unavailable operation=create detail=timeout_ms=300/u,
     );
   });
   assert.equal(writes, 0, "探活没结论时不得尝试写凭据");
@@ -612,7 +612,7 @@ test("#1394 探活超期后才成功也不算就绪，不写凭据", async () =>
     };
     await assert.rejects(
       materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" }),
-      /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create/u,
+      /^Error: PRIVATE_JOB_FILES_REJECTED reason=host_unavailable operation=create/u,
     );
   });
   assert.equal(writes, 0, "超期后返回的成功不得继续写凭据");

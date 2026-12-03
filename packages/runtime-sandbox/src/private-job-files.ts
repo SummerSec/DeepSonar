@@ -184,7 +184,14 @@ export function privateCredentialEnvironment(
  * 按完整文件值替换挡不住片段化或结构化凭据，截断也不是脱敏。
  */
 function privateFilesRejected(
-  reason: "exit_nonzero" | "stdout_too_long" | "protocol_unexpected" | "transport_unreachable" | "timeout" | "invalid_names",
+  reason:
+    | "exit_nonzero"
+    | "stdout_too_long"
+    | "protocol_unexpected"
+    | "transport_unreachable"
+    | "host_unavailable"
+    | "timeout"
+    | "invalid_names",
   operation: "create" | "check" | "cleanup" | "pi-auth",
   detail?: { exit?: number | null; length?: number; exited?: boolean; stderr_present?: boolean; timeout_ms?: number; count?: number },
 ): Error {
@@ -309,7 +316,7 @@ export async function waitForSandboxReady(
   if (typeof host.run !== "function") return 0;
   const deadlineAt = Date.now() + deadlineMs;
   const unavailable = (count: number): Error =>
-    privateFilesRejected("transport_unreachable", "create", { timeout_ms: deadlineMs, count });
+    privateFilesRejected("host_unavailable", "create", { timeout_ms: deadlineMs, count });
   let attempts = 0;
   for (let index = 0; index < READY_PROBE_BACKOFF_MS.length; index += 1) {
     const budgetMs = deadlineAt - Date.now();
@@ -322,7 +329,7 @@ export async function waitForSandboxReady(
     let timer: ReturnType<typeof setTimeout> | undefined;
     // 单次探活与整体预算共用同一个截止时间：宿主握手卡住时到点即停。
     const expired = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(privateFilesRejected("transport_unreachable", "create",
+      timer = setTimeout(() => reject(privateFilesRejected("host_unavailable", "create",
         { timeout_ms: deadlineMs, count: attempts })), Math.max(deadlineAt - Date.now(), 0));
     });
     let ready = false;
