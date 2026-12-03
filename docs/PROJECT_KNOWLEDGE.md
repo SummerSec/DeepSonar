@@ -92,6 +92,7 @@ project、Job、Attempt、actor 和 assignment 均由平台推导，不接受请
 
 - `summary`：**可见**当前生效版本的 `content` 截断 240 字；版本被撤权或受限、或没有正文（纯 Skill）时为 `null`。摘要读取按内容哈希去重，单页最多读 50 份。
 - `feedback`：一次分组查询按 **版本 id** 聚合（`project_id` + `version_id` + `owner_project_id = 本项目`），分 `success` / `failure` / `inapplicable` / `unrated` 与 `total`。同一 `content_sha256` 被多个条目或多个版本引用时各归各，绝不串票；没有记录时各计数为 0。
+- `usage`：`{available, reads, adoptions}`，同样是按**版本 id** 的只读计数。`reads` 是本项目自己的 `project_knowledge_usages` 记录数（消费方的行不计）；`adoptions` 只统计「确认采纳」——`feedback_json.adopted` 必须是布尔 `true`（JSON 字符串 `"true"` 不算）且 `evidence_refs` 为非空数组，与自动下架的 `confirmed_negative_distinct_tasks` 同源。统计读取失败时返回 `available:false`、两项计数为 `null`（统计不可用），与真实零次的 `available:true, reads:0, adoptions:0` 明确区分，列表本身照常返回。
 
 页面语义：
 - 没有记录写「当前版本暂无评价」；有阅读但都没评价写「N 条阅读记录，均未评价」；

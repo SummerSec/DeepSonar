@@ -199,6 +199,53 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     assert.equal(legacyRow.eligibility.idle_status, "not_elapsed",
       "版本落地日仍新时保持 not_elapsed；成功时间不可核实不等于闲置");
 
+    // #1321 评审：列表投影的「确认采纳」必须与下架统计同源——布尔 true 且带非空证据；
+    // JSON 字符串 "true"、或布尔 true 但无证据，都不算采纳。
+    const usageItemId = randomUUID(), usageVersionId = randomUUID();
+    await db`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+      VALUES(${usageItemId},${projectId},'memory','usage-stats','使用统计条目')`;
+    await db`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,
+      creator_job_id,creator_attempt_id,sources_json,governance_hash)
+      VALUES(${usageVersionId},${projectId},${usageItemId},1,${hash},${owner.jobId},${owner.attemptId},'[]',${hash})`;
+    await db`UPDATE project_knowledge_items SET active_version_id=${usageVersionId},status='active' WHERE id=${usageItemId}`;
+    const usageReader = async (feedback: Record<string, unknown>) => {
+      const job = await mkJob();
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+        owner_project_id,version_id,feedback_json)
+        VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${usageVersionId},
+          ${db.json(feedback as never)})`;
+    };
+    // 1) JSON 字符串 "true"：形状像采纳，但不是布尔 true，不得计数。
+    await usageReader({ outcome: "success", adopted: "true", evidence_refs: [`fact:${randomUUID()}`] });
+    // 2) 布尔 true 但没有证据：不得计数（孤立 adopted 不算确认采纳）。
+    await usageReader({ outcome: "success", adopted: true });
+    // 3) 布尔 true + 证据：唯一应计入的一次采纳。
+    await usageReader({ outcome: "success", adopted: true, evidence_refs: [`fact:${randomUUID()}`] });
+    const usageRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
+    const usageRow = usageRes.json().items.find((entry: { id: string }) => entry.id === usageItemId);
+    assert.equal(usageRow.usage.available, true, "统计成功时必须明确可用");
+    assert.equal(usageRow.usage.reads, 3, "三次读取都要计入 reads");
+    assert.equal(usageRow.usage.adoptions, 1,
+      "只有布尔 adopted=true 且带证据的那一次算确认采纳（字符串 true 与无证据都不算）");
+
+    // 评审：异常历史数据不得让整页统计不可用——标量 feedback_json、或 evidence_refs 不是数组，
+    // 在只靠 AND 求值顺序的写法下会让 jsonb_array_length 抛错，整块统计退化成不可用。
+    const abnormal = async (feedback: unknown) => {
+      const job = await mkJob();
+      await db`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,
+        owner_project_id,version_id,feedback_json)
+        VALUES(${projectId},${job.jobId},${job.attemptId},${`s-${randomUUID()}`},${hash},${projectId},${usageVersionId},
+          ${db.json(feedback as never)})`;
+    };
+    await abnormal("oops");                                   // 标量字符串
+    await abnormal({ adopted: true, evidence_refs: "nope" }); // 证据字段不是数组
+    const abnormalRes = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge?limit=20` });
+    const abnormalRow = abnormalRes.json().items.find((entry: { id: string }) => entry.id === usageItemId);
+    assert.equal(abnormalRes.statusCode, 200, "异常历史数据不得让列表接口失败");
+    assert.equal(abnormalRow.usage.available, true, "异常历史数据不得把统计降级成不可用");
+    assert.equal(abnormalRow.usage.reads, 5, "异常行仍是读取，计入 reads");
+    assert.equal(abnormalRow.usage.adoptions, 1, "异常行不得被算成确认采纳");
+
     await app.close();
   });
 });
