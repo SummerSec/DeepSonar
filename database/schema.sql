@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 81);
+INSERT INTO schema_meta (id, version) VALUES ('global', 82);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1235,6 +1235,7 @@ CREATE TABLE human_messages (
   target_job_id uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   body text NOT NULL,
   delivery_status text NOT NULL DEFAULT 'planned',
+  attempt_id uuid REFERENCES job_attempts(id) ON DELETE SET NULL,
   error text,
   planned_at timestamptz NOT NULL DEFAULT now(),
   delivery_started_at timestamptz,

@@ -123,7 +123,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     sendAttempted = true;
     await activeControl.sendMessage(deliveryText(message, attachments));
     await sql.begin(async (tx) => {
-      await tx`UPDATE human_messages SET delivery_status='injected', delivered_at=now(), updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
+      await tx`UPDATE human_messages SET delivery_status='injected', delivered_at=now(), attempt_id=COALESCE(attempt_id, ${attemptId ?? null}::uuid), updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
       await tx`UPDATE canvas_nodes SET status='injected', updated_at=now() WHERE id=${String(message!.human_node_id)}`;
       await settleEffect(tx as unknown as typeof sql, attemptId!, effectId!, { status: "settled", outcome: { delivery_status: "injected" } });
     });
