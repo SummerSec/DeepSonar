@@ -11,6 +11,7 @@ import { readUpgradePlan } from "./platform-upgrade-schema-plan.js";
 import { beginEffect, createAttempt, markAttemptInterrupted, settleAttemptTerminal, settleEffect, type AttemptDatabase } from "./domains/job-attempt/application.js";
 import { countUnsettledEffects, DEFAULT_RECONCILE_LIMIT, reconcileJobEffects, runEffectReconcile, settleEffectByOperator } from "./domains/job-attempt/reconcile-effects-runner.js";
 import { RECONCILE_INPUT_SCHEMA, RECONCILE_RESULT_SCHEMA } from "./domains/job-attempt/reconcile-effects.js";
+import { createHumanMessage, registerHumanMessageRuntime } from "./domains/canvas/human-messages.js";
 import type { EffectKind } from "./domains/job-attempt/model.js";
 
 const url = process.env.UPGRADE_SCHEMA_TEST_DATABASE_URL;
@@ -174,6 +175,39 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       const settled = await apply();
       assert.equal(settled.status, "settled", "本轮回执必须结算");
       assert.equal(String(settled.settlement_json?.outcome), "delivered");
+    });
+
+    await t.test("#1446 轮次归属由生产投递写入端产生", async () => {
+      const job = randomUUID();
+      const canvas = `hm-${job.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','running','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'fixture production canvas')`;
+      const [node] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title) VALUES(${randomUUID()},${canvas},'human','人类消息') RETURNING id`;
+      const attemptId = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        return String((await createAttempt(kernel, job)).id);
+      });
+      const message = randomUUID();
+      await createHumanMessage({
+        id: message,
+        canvasId: canvas,
+        target: { kind: "job", node_id: String(node.id) },
+        body: "生产投递入口写入轮次绑定",
+        attachmentVersionIds: [],
+      });
+      const sent: string[] = [];
+      const unregister = await registerHumanMessageRuntime(job, {
+        sendMessage: async (content) => { sent.push(content); },
+        writeWorkspaceFile: async () => {},
+      }, attemptId);
+      try {
+        const [row] = await db`SELECT delivery_status, attempt_id FROM human_messages WHERE id=${message}`;
+        assert.equal(String(row.delivery_status), "injected", "生产投递必须完成注入");
+        assert.equal(String(row.attempt_id ?? ""), attemptId, "轮次归属必须由生产投递写入端产生");
+        assert.equal(sent.length, 1, "投递必须真的调用一次发送");
+      } finally {
+        unregister();
+      }
     });
 
     await t.test("#1446 广播回执要求本次 Attempt 绑定与送达证据", async () => {
