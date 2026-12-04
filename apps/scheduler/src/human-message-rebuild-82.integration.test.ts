@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
 import type { MigrationConnection } from "./migration-runner.js";
+import { restoreFindingSourceBackup } from "./schema-rebuild-finding-fixture.js";
 import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 
 const baseUrl = process.env.UPGRADE_SCHEMA_TEST_DATABASE_URL;
@@ -22,6 +24,13 @@ test(
     url.pathname = `/${name}`;
     // rebuildSchemaOnReservedSession 会持有保留连接，池上限必须是 1（否则 postgres.js 抛 UNSAFE_TRANSACTION）。
     const legacy = postgres(url.toString(), { max: 1 });
+    // 还原到第二个临时库：真实 dump 必须能 pg_restore --exit-on-error 成功，
+    // 且还原副本仍是 v81（未重建前的历史状态）。
+    const backupName = `ds_v81_restore_${randomBytes(8).toString("hex")}`;
+    await admin`CREATE DATABASE ${admin(backupName)}`;
+    const backupUrl = new URL(baseUrl!);
+    backupUrl.pathname = `/${backupName}`;
+    const backup = postgres(backupUrl.toString(), { max: 1 });
     try {
       const legacySql = execFileSync("git", ["show", "v0.7.1:database/schema.sql"], {
         encoding: "utf8",
@@ -61,9 +70,26 @@ test(
 
       const result = await rebuildSchemaOnReservedSession(
         () => legacy.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
-        { dump: false },
+        { dump: true, keepStaging: true },
       );
       assert.equal(result.applied, true, "受控重建必须真正执行");
+      // 备份/还原证据：真实 pg_dump 产物必须存在，并能原样还原到第二个临时库（仍是 v81）。
+      assert.ok(result.dumpPath, "受控重建必须产出真实备份文件");
+      assert.equal(readFileSync(result.dumpPath).subarray(0, 5).toString(), "PGDMP", "备份文件必须是 pg_dump 归档");
+      restoreFindingSourceBackup(backupUrl, result.dumpPath);
+      const [restoredMeta] = await backup`SELECT version FROM schema_meta WHERE id='global'`;
+      assert.equal(Number(restoredMeta?.version), 81, "还原副本必须仍是 v81 历史基线");
+      const [restored] = await backup`
+        SELECT id::text, body, delivery_status, ack_summary, delivered_at, acknowledged_at
+        FROM human_messages WHERE id=${message}`;
+      assert.equal(String(restored?.body), "历史正文", "还原副本必须保留正文");
+      assert.equal(String(restored?.delivery_status), "acknowledged", "还原副本必须保留送达状态");
+      assert.equal(String(restored?.ack_summary), "已读", "还原副本必须保留确认摘要");
+      assert.equal(new Date(String(restored?.delivered_at)).toISOString(), deliveredAt, "还原副本必须保留送达时间");
+      assert.equal(new Date(String(restored?.acknowledged_at)).toISOString(), acknowledgedAt, "还原副本必须保留确认时间");
+      const [restoredAttachment] = await backup`
+        SELECT version_id::text FROM human_message_attachments WHERE message_id=${message}`;
+      assert.equal(String(restoredAttachment?.version_id), attachmentVersion, "还原副本必须保留附件引用");
 
       const [after] = await legacy`SELECT version FROM schema_meta WHERE id='global'`;
       assert.equal(Number(after?.version), 82, "重建后基线必须是 v82");
@@ -86,8 +112,10 @@ test(
         SELECT version_id::text FROM human_message_attachments WHERE message_id=${message}`;
       assert.equal(String(attachment?.version_id), attachmentVersion, "附件行必须保留");
     } finally {
+      await backup.end({ timeout: 5 }).catch(() => undefined);
       await legacy.end({ timeout: 5 }).catch(() => undefined);
       await admin`DROP DATABASE ${admin(name)} WITH (FORCE)`;
+      await admin`DROP DATABASE ${admin(backupName)} WITH (FORCE)`;
       await admin.end({ timeout: 5 });
     }
   },
