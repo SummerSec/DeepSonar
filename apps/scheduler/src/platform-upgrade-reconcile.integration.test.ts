@@ -216,7 +216,7 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
         attemptId,
         { preservePendingGatewayRequests: true },
       );
-      assert.ok(interrupted.unknown >= 1, "中断入口必须把未送达的投递留在未知");
+      assert.equal(interrupted.settled, 0, "中断入口不得凭节点存在性结算投递");
       assert.equal((await effect(effectPk)).status, "unknown", "中断入口不得用节点存在性结算");
 
       await db`UPDATE canvas_broadcasts SET delivery_status='injected', delivered_at=now() WHERE effect_id=${effectId} AND attempt_id=${attemptId}`;
