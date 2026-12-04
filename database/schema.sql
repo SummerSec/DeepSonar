@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 82);
+INSERT INTO schema_meta (id, version) VALUES ('global', 83);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3099,5 +3099,36 @@ CREATE TABLE job_snapshots (
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT job_snapshots_sha256_check CHECK (sha256 ~ '^[a-f0-9]{64}$')
 );
+
+
+-- #1321：搜索命中记账。只记「本次实际返回给调用方」的那一页条目，按精确版本归属；
+-- 命中不是读取、不是采纳，也不延长闲置期，因此单独成表，不写 project_knowledge_usages。
+-- 查询原文不落库，只存 canonical 绑定的 sha256。
+CREATE TABLE project_knowledge_search_hits (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id),
+  owner_project_id uuid NOT NULL,
+  job_id uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  attempt_id uuid NOT NULL REFERENCES job_attempts(id) ON DELETE CASCADE,
+  item_id uuid NOT NULL,
+  version_id uuid NOT NULL,
+  version integer NOT NULL,
+  kind text NOT NULL,
+  page_offset integer NOT NULL,
+  ordinal integer NOT NULL,
+  query_sha256 text NOT NULL CHECK (query_sha256 ~ '^[a-f0-9]{64}$'),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT project_knowledge_search_hits_page_offset_check CHECK (page_offset >= 0),
+  CONSTRAINT project_knowledge_search_hits_ordinal_check CHECK (ordinal >= 0),
+  CONSTRAINT project_knowledge_search_hits_item_fk FOREIGN KEY (owner_project_id, item_id)
+    REFERENCES project_knowledge_items (project_id, id),
+  CONSTRAINT project_knowledge_search_hits_version_fk FOREIGN KEY (owner_project_id, version_id)
+    REFERENCES project_knowledge_versions (project_id, id),
+  -- 同一 Attempt 内重试同一查询不重复计数（同一精确版本只记一次）
+  UNIQUE (job_id, attempt_id, query_sha256, version_id)
+);
+CREATE INDEX project_knowledge_search_hits_project_idx ON project_knowledge_search_hits (project_id, created_at DESC);
+CREATE INDEX project_knowledge_search_hits_version_idx ON project_knowledge_search_hits (project_id, version_id);
+CREATE INDEX project_knowledge_search_hits_item_idx ON project_knowledge_search_hits (project_id, item_id);
 
 COMMIT;

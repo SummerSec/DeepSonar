@@ -92,7 +92,7 @@ project、Job、Attempt、actor 和 assignment 均由平台推导，不接受请
 
 - `summary`：**可见**当前生效版本的 `content` 截断 240 字；版本被撤权或受限、或没有正文（纯 Skill）时为 `null`。摘要读取按内容哈希去重，单页最多读 50 份。
 - `feedback`：一次分组查询按 **版本 id** 聚合（`project_id` + `version_id` + `owner_project_id = 本项目`），分 `success` / `failure` / `inapplicable` / `unrated` 与 `total`。同一 `content_sha256` 被多个条目或多个版本引用时各归各，绝不串票；没有记录时各计数为 0。
-- `usage`：`{available, reads, adoptions}`，同样是按**版本 id** 的只读计数。`reads` 是本项目自己的 `project_knowledge_usages` 记录数（消费方的行不计）；`adoptions` 只统计「确认采纳」——`feedback_json.adopted` 必须是布尔 `true`（JSON 字符串 `"true"` 不算）且 `evidence_refs` 为非空数组，与自动下架的 `confirmed_negative_distinct_tasks` 同源。统计读取失败时返回 `available:false`、两项计数为 `null`（统计不可用），与真实零次的 `available:true, reads:0, adoptions:0` 明确区分，列表本身照常返回。同一 `usage` 也挂在**版本列表与条目详情的每个版本**上（同一口径、同一次批量聚合），所以历史版本能按版本核对阅读与采纳，而不是只有卡片第一屏能看。
+- `usage`：`{available, reads, adoptions, hits}`，同样是按**版本 id** 的只读计数。`hits` 是搜索命中记账（`project_knowledge_search_hits`，按调用方项目 + 精确版本计数，只记当页真实返回项、重试不重复）；命中**不是**阅读也不是采纳，三者分列；统计不可用时三类计数一并置空（`{available:false, reads:null, adoptions:null, hits:null}`），不得把失败报成 0。统计口径只覆盖**本项目的自有知识**：详情与版本列表本身按 `version.project_id = 请求项目` 取版本，授权来源的外部知识不在这段投影内，不宣称可从这些接口读到外部知识的统计；需要外部知识统计时应另走既有授权可见路径并携带授权/撤权对照。`reads` 是本项目自己的 `project_knowledge_usages` 记录数（消费方的行不计）；`adoptions` 只统计「确认采纳」——`feedback_json.adopted` 必须是布尔 `true`（JSON 字符串 `"true"` 不算）且 `evidence_refs` 为非空数组，与自动下架的 `confirmed_negative_distinct_tasks` 同源。统计读取失败时返回 `available:false`、两项计数为 `null`（统计不可用），与真实零次的 `available:true, reads:0, adoptions:0` 明确区分，列表本身照常返回。同一 `usage` 也挂在**版本列表与条目详情的每个版本**上（同一口径、同一次批量聚合），所以历史版本能按版本核对阅读与采纳，而不是只有卡片第一屏能看。
 
 页面语义：
 - 没有记录写「当前版本暂无评价」；有阅读但都没评价写「N 条阅读记录，均未评价」；

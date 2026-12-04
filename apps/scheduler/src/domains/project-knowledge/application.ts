@@ -1,4 +1,5 @@
 import { evaluateApplicability, type ApplicabilityContext } from "./software-version.js";
+import { recordSearchHits } from "./search-hits.js";
 import { CLOSEOUT_EVALUATION_PREFIX } from "./closeout-evaluation-key.js";
 import { actorMayReadGovernanceSources, resolveSourceOwners } from "./source-scope.js";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
@@ -151,6 +152,17 @@ async function readOnly(db: KnowledgeDb, actor: KnowledgeActor, operation: Knowl
     if (!Number.isSafeInteger(start) || start < 0) return reject("KNOWLEDGE_CURSOR_INVALID", "Invalid knowledge cursor");
     const page = filtered.slice(start, start + Number(input.limit ?? 10)).map((entry) =>
       applicabilityOf(entry) === "unknown" ? { ...entry, applicability: "unknown" as const } : entry);
+    // #1321：只对本次返回页记账；失败不影响搜索本身（命中统计是旁路观测）。
+    const hitAttemptId = typeof actor.attemptId === "string" && actor.attemptId.length > 0 ? actor.attemptId : null;
+    if (page.length > 0 && hitAttemptId) {
+      await recordSearchHits(db, {
+        projectId: String(actor.projectId),
+        jobId: String(actor.jobId),
+        attemptId: hitAttemptId,
+        querySha256: sha256(binding),
+        pageOffset: start,
+      }, page).catch(() => 0);
+    }
     const next = start + page.length;
     return { items: page, next_cursor: next < filtered.length ? Buffer.from(JSON.stringify([next, sign(next)])).toString("base64url") : null, catalog_hash: catalog.hash };
   }

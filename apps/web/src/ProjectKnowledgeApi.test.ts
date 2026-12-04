@@ -303,4 +303,10 @@ test("#1321 使用统计行：零次、有计数、不可用三态分开显示",
     "读取与确认采纳是两个数字，不能混写");
   assert.equal(usageLine({ available: false, reads: null, adoptions: null }), "使用统计暂不可用",
     "统计失败必须如实显示不可用，不能冒充零次");
+  assert.equal(usageLine({ available: true, reads: 0, adoptions: 0, hits: 0 }),
+    "读取 0 次 · 确认采纳 0 次 · 搜索命中 0 次", "命中为真零时也要显示 0，不能省略成没有命中");
+  assert.equal(usageLine({ available: true, reads: 0, adoptions: 0, hits: 3 }),
+    "读取 0 次 · 确认采纳 0 次 · 搜索命中 3 次", "只被搜索命中、没被打开时，读取为 0 而命中为 3");
+  assert.equal(usageLine({ available: true, reads: 0, adoptions: 0, hits: null }), "使用统计暂不可用",
+    "命中数缺失/未知时整体按不可用展示，不能默认成 0");
 });

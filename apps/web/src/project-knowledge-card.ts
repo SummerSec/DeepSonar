@@ -26,11 +26,20 @@ export function feedbackLine(feedback?: KnowledgeFeedbackCounts | null): string 
  * #1321：使用统计行。读取与「确认采纳」是两个不同数字，不能用同一个词混写；
  * 统计不可用（available=false）必须如实显示不可用，不能显示成 0 次。
  */
-export type KnowledgeUsageView = { available: boolean; reads: number | null; adoptions: number | null };
+export type KnowledgeUsageView = {
+  available: boolean;
+  reads: number | null;
+  adoptions: number | null;
+  /** 搜索命中：命中不是阅读也不是采纳，单独一列；字段缺失或统计不可用时为 null。 */
+  hits?: number | null;
+};
 
 export function usageLine(usage?: KnowledgeUsageView | null): string {
   if (!usage) return "";
   if (!usage.available) return "使用统计暂不可用";
   if (usage.reads === null || usage.adoptions === null) return "使用统计暂不可用";
-  return `读取 ${usage.reads} 次 · 确认采纳 ${usage.adoptions} 次`;
+  if (usage.hits === null) return "使用统计暂不可用";
+  const base = `读取 ${usage.reads} 次 · 确认采纳 ${usage.adoptions} 次`;
+  // 命中数是独立统计，只有服务端真的给出数字时才显示，避免把旧响应补成假的 0。
+  return typeof usage.hits === "number" ? `${base} · 搜索命中 ${usage.hits} 次` : base;
 }

@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from "./schema-version.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -12,14 +13,12 @@ import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 
 const baseUrl = process.env.UPGRADE_SCHEMA_TEST_DATABASE_URL;
 
-// #1446 收口③：用 v0.7.1 正式版的非空 v81 库演练受控重建到 v82，
-// 确认历史消息、时间戳与附件都保留，且新列只对后续写入生效。
-test(
-  "controlled rebuild from the v0.7.1 v81 baseline preserves human message history",
-  async () => {
+// #1446 收口③ / #1321 评审 r9：用正式版基线（v0.7.1 的 v81、v0.7.2 的 v82）各自演练受控重建，
+// 确认历史消息、时间戳与附件都保留，且重建后基线等于当前 SCHEMA_VERSION（不写死版本号）。
+async function runControlledRebuildDrill(baselineTag: string, baselineVersion: number) {
     // 缺失测试库地址必须失败而不是跳过：#1446 收口③ 不允许静默不跑。
     assert.ok(baseUrl, "UPGRADE_SCHEMA_TEST_DATABASE_URL 未设置，重建演练不得跳过");
-    const name = `ds_v82_drill_${randomBytes(8).toString("hex")}`;
+    const name = `ds_rebuild_drill_${randomBytes(8).toString("hex")}`;
     const admin = postgres(baseUrl!, { max: 1 });
     await admin`CREATE DATABASE ${admin(name)}`;
     const url = new URL(baseUrl!);
@@ -27,8 +26,8 @@ test(
     // rebuildSchemaOnReservedSession 会持有保留连接，池上限必须是 1（否则 postgres.js 抛 UNSAFE_TRANSACTION）。
     const legacy = postgres(url.toString(), { max: 1 });
     // 还原到第二个临时库：真实 dump 必须能 pg_restore --exit-on-error 成功，
-    // 且还原副本仍是 v81（未重建前的历史状态）。
-    const backupName = `ds_v81_restore_${randomBytes(8).toString("hex")}`;
+    // 且还原副本仍是演练用的正式版基线（未重建前的历史状态）。
+    const backupName = `ds_rebuild_restore_${randomBytes(8).toString("hex")}`;
     await admin`CREATE DATABASE ${admin(backupName)}`;
     const backupUrl = new URL(baseUrl!);
     backupUrl.pathname = `/${backupName}`;
@@ -36,13 +35,13 @@ test(
     // finally 里要恢复，所以必须在 try 之外声明
     const previousDatabaseUrl = process.env.DATABASE_URL;
     try {
-      const legacySql = execFileSync("git", ["show", "v0.7.1:database/schema.sql"], {
+      const legacySql = execFileSync("git", ["show", `${baselineTag}:database/schema.sql`], {
         encoding: "utf8",
         maxBuffer: 32 * 1024 * 1024,
       });
       await legacy.unsafe(legacySql);
       const [before] = await legacy`SELECT version FROM schema_meta WHERE id='global'`;
-      assert.equal(Number(before?.version), 81, "标签基线必须是 v81");
+      assert.equal(Number(before?.version), baselineVersion, `标签基线必须是 v${baselineVersion}`);
 
       const project = randomUUID();
       const job = randomUUID();
@@ -72,6 +71,26 @@ test(
       await legacy`INSERT INTO human_message_attachments(message_id,version_id,filename,workspace_path,content_sha256,bytes)
         VALUES(${message},${attachmentVersion},'a.txt',${`/workspace/.deepsonar/inbox/${message}/a.txt`}::text,${sha},12)`;
 
+      // #1321 评审 r11：v82 已交付的数据不得在升 v83 时回退。
+      // (1) 一条已有正确 attempt_id 的消息，重建后必须仍归原轮次（现有夹具全是 NULL，
+      //     即使重建误清 v82 已归属的回执也会绿）。
+      const boundMessage = randomUUID();
+      if (baselineVersion >= 82) {
+        await legacy`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,delivery_status,delivered_at,attempt_id)
+          VALUES(${boundMessage},${canvas},${String(node.id)},'job',${job},'已归属正文','injected',${deliveredAt}::timestamptz,${attempt}::uuid)`;
+      }
+      // (2) 至少一条旧版本的知识读取记录，重建后仍在，且绝不能被当成新表的搜索命中。
+      const knowledgeItem = randomUUID();
+      const knowledgeVersion = randomUUID();
+      if (baselineVersion >= 82) {
+        await legacy`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+          VALUES(${knowledgeItem},${project},'memory','drill/knowledge','演练知识')`;
+        await legacy`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,creator_job_id,creator_attempt_id,sources_json,governance_hash)
+          VALUES(${knowledgeVersion},${project},${knowledgeItem},1,${sha},${job},${attempt},'[]'::jsonb,${"c".repeat(64)})`;
+        await legacy`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,owner_project_id,version_id)
+          VALUES(${project},${job},${attempt},${`project-memory:${knowledgeItem}@1`}::text,${sha},${project},${knowledgeVersion})`;
+      }
+
       // pg_dump 走 DATABASE_URL（见 #770 演练），必须指向本次演练库，否则备份会是外层库（已是最新基线）
       process.env.DATABASE_URL = url.toString();
       const result = await rebuildSchemaOnReservedSession(
@@ -81,12 +100,12 @@ test(
         { mode: "apply", dumpDir: mkdtempSync(join(tmpdir(), "ds-v82-dump-")), keepStaging: true },
       );
       assert.equal(result.applied, true, "受控重建必须真正执行");
-      // 备份/还原证据：真实 pg_dump 产物必须存在，并能原样还原到第二个临时库（仍是 v81）。
+      // 备份/还原证据：真实 pg_dump 产物必须存在，并能原样还原到第二个临时库（仍是演练基线）。
       assert.ok(result.dumpPath, "受控重建必须产出真实备份文件");
       assert.equal(readFileSync(result.dumpPath).subarray(0, 5).toString(), "PGDMP", "备份文件必须是 pg_dump 归档");
       restoreFindingSourceBackup(backupUrl, result.dumpPath);
       const [restoredMeta] = await backup`SELECT version FROM schema_meta WHERE id='global'`;
-      assert.equal(Number(restoredMeta?.version), 81, `还原副本必须仍是 v81 历史基线（实际 ${restoredMeta?.version ?? "无 schema_meta 行"}）`);
+      assert.equal(Number(restoredMeta?.version), baselineVersion, `还原副本必须仍是 v${baselineVersion} 历史基线（实际 ${restoredMeta?.version ?? "无 schema_meta 行"}）`);
       const [restored] = await backup`
         SELECT id::text, body, delivery_status, ack_summary, delivered_at, acknowledged_at
         FROM human_messages WHERE id=${message}`;
@@ -100,7 +119,8 @@ test(
       assert.equal(String(restoredAttachment?.version_id), attachmentVersion, "还原副本必须保留附件引用");
 
       const [after] = await legacy`SELECT version FROM schema_meta WHERE id='global'`;
-      assert.equal(Number(after?.version), 82, "重建后基线必须是 v82");
+      // 基线随主线移动：断言 SCHEMA_VERSION，而不是把某个版本号写死。
+      assert.equal(Number(after?.version), SCHEMA_VERSION, "重建后基线必须是当前 SCHEMA_VERSION");
       const [row] = await legacy`
         SELECT id::text, body, delivery_status, ack_summary, attempt_id,
                delivered_at::text AS delivered_at, acknowledged_at::text AS acknowledged_at
@@ -119,6 +139,21 @@ test(
       const [attachment] = await legacy`
         SELECT version_id::text FROM human_message_attachments WHERE message_id=${message}`;
       assert.equal(String(attachment?.version_id), attachmentVersion, "附件行必须保留");
+      if (baselineVersion >= 82) {
+        // r11(1)：已归属轮次的消息在重建后仍指回原 Attempt。
+        const [bound] = await legacy`
+          SELECT attempt_id::text AS attempt_id, delivery_status FROM human_messages WHERE id=${boundMessage}`;
+        assert.equal(String(bound?.attempt_id), attempt, "v82 已归属轮次的消息重建后必须仍归原 Attempt");
+        assert.equal(String(bound?.delivery_status), "injected", "v82 已归属轮次的消息送达状态必须保留");
+        // r11(2)：旧版本的读取记录仍在，且不被计作搜索命中。
+        const [readBack] = await legacy`
+          SELECT version_id::text AS version_id FROM project_knowledge_usages
+          WHERE project_id=${project} AND selector=${`project-memory:${knowledgeItem}@1`}::text`;
+        assert.equal(String(readBack?.version_id), knowledgeVersion, "v82 旧版本读取记录重建后必须保留");
+        const [hits] = await legacy`
+          SELECT count(*)::int AS n FROM project_knowledge_search_hits WHERE project_id=${project}`;
+        assert.equal(Number(hits?.n), 0, "旧版本读取不得被当成搜索命中");
+      }
     } finally {
       if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
       else process.env.DATABASE_URL = previousDatabaseUrl;
@@ -128,5 +163,13 @@ test(
       await admin`DROP DATABASE ${admin(backupName)} WITH (FORCE)`;
       await admin.end({ timeout: 5 });
     }
-  },
-);
+}
+
+// 两条正式基线各跑一次：v0.7.1 是 v81，v0.7.2 是 v82，都必须能受控重建到当前 SCHEMA_VERSION。
+test("controlled rebuild from the v0.7.1 v81 baseline preserves human message history", async () => {
+  await runControlledRebuildDrill("v0.7.1", 81);
+});
+
+test("controlled rebuild from the v0.7.2 v82 baseline preserves human message history", async () => {
+  await runControlledRebuildDrill("v0.7.2", 82);
+});
