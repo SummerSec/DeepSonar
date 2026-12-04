@@ -71,10 +71,12 @@ test(
         VALUES(${message},${attachmentVersion},'a.txt',${`/workspace/.deepsonar/inbox/${message}/a.txt`}::text,${sha},12)`;
 
       // pg_dump 走 DATABASE_URL（见 #770 演练），必须指向本次演练库，否则备份会是外层库（已是最新基线）
+      const previousDatabaseUrl = process.env.DATABASE_URL;
       process.env.DATABASE_URL = url.toString();
       const result = await rebuildSchemaOnReservedSession(
         () => legacy.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
-        // 与 #770 演练一致：dumpDir 让备份在破坏性重建之前落盘（dump:true 会在重建之后取，还原就不是 v81 了）
+        // dumpDir 只决定备份文件放哪里，不改变备份时间与来源：maybeDump 在移动旧表、重建之前先跑，
+        // 备份源是 process.env.DATABASE_URL（上面已指向本演练的 v81 库）。
         { mode: "apply", dumpDir: mkdtempSync(join(tmpdir(), "ds-v82-dump-")), keepStaging: true },
       );
       assert.equal(result.applied, true, "受控重建必须真正执行");
@@ -117,6 +119,8 @@ test(
         SELECT version_id::text FROM human_message_attachments WHERE message_id=${message}`;
       assert.equal(String(attachment?.version_id), attachmentVersion, "附件行必须保留");
     } finally {
+      if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = previousDatabaseUrl;
       await backup.end({ timeout: 5 }).catch(() => undefined);
       await legacy.end({ timeout: 5 }).catch(() => undefined);
       await admin`DROP DATABASE ${admin(name)} WITH (FORCE)`;
