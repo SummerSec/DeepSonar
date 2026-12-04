@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import postgres from "postgres";
 import { SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
 import { readUpgradePlan } from "./platform-upgrade-schema-plan.js";
-import { beginEffect, createAttempt, markAttemptInterrupted, settleAttemptTerminal, settleEffect, type AttemptDatabase } from "./domains/job-attempt/application.js";
+import { beginEffect, createAttempt, markAttemptInterrupted, settleAttemptTerminal, settleEffect, settleInterruptedEffects, type AttemptDatabase } from "./domains/job-attempt/application.js";
 import { countUnsettledEffects, DEFAULT_RECONCILE_LIMIT, reconcileJobEffects, runEffectReconcile, settleEffectByOperator } from "./domains/job-attempt/reconcile-effects-runner.js";
 import { RECONCILE_INPUT_SCHEMA, RECONCILE_RESULT_SCHEMA } from "./domains/job-attempt/reconcile-effects.js";
 import type { EffectKind } from "./domains/job-attempt/model.js";
@@ -210,7 +210,15 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       // 反例同样要在单 Job 入口成立：只看本次广播的送达回执，不看节点存在性
       await reconcileJobEffects(migration, job, "fixture-1446-bc-single");
       assert.equal((await effect(effectPk)).status, "unknown", "单 Job 入口也不得用节点存在性结算");
-      // 送达证据到位（injected + delivered_at）才结算
+      // 送达证据到位（injected + delivered_at）才结算      // 在线中断入口同样只用本次广播的送达回执：未送达时不得结算
+      const interrupted = await settleInterruptedEffects(
+        migration as unknown as AttemptDatabase,
+        currentAttempt,
+        { preservePendingGatewayRequests: true },
+      );
+      assert.ok(interrupted.unknown >= 1, "中断入口必须把未送达的投递留在未知");
+      assert.equal((await effect(effectPk)).status, "unknown", "中断入口不得用节点存在性结算");
+
       await db`UPDATE canvas_broadcasts SET delivery_status='injected', delivered_at=now() WHERE effect_id=${effectId} AND attempt_id=${attemptId}`;
       const settled = await apply();
       assert.equal(settled.status, "settled", "本次广播已送达必须结算");
