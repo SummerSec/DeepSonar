@@ -60,13 +60,11 @@ async function loadAttachments(messageId: string): Promise<HumanMessageAttachmen
 }
 
 export async function deliverHumanMessage(messageId: string, control?: HumanMessageRuntimeControl): Promise<HumanMessageStatus> {
-  let message: Record<string, unknown> | undefined;
-  let attemptId: string | undefined;
-  let effectId: string | undefined;
-  let sendAttempted = false;
+  const effectId = `human_message:${messageId}`;
+  let sendingAttemptId: string | undefined;
   try {
-    [message] = await sql`
-      SELECT m.*, a.id AS attempt_id,a.attempt_no,r.target_attempt_no,r.resumed_at
+    const [message] = await sql`
+      SELECT m.*, a.id AS active_attempt_id,a.attempt_no,r.target_attempt_no,r.resumed_at
       FROM human_messages m
       JOIN jobs j ON j.id = m.target_job_id
       LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
@@ -87,12 +85,12 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
         return current?.delivery_status ?? "unknown";
       });
     }
-    const registered=runtimeControls.get(String(message.target_job_id));
+    const attemptId = message.active_attempt_id;
+    if (typeof attemptId !== "string" || !attemptId) return "planned";
+    const registered = runtimeControls.get(String(message.target_job_id));
     const activeControl = control ?? registered?.control;
-    if (!activeControl || !message.attempt_id || ((!control || message.request_id) && registered?.attemptId!==String(message.attempt_id))) return "planned";
+    if (!activeControl || ((!control || message.request_id) && registered?.attemptId !== attemptId)) return "planned";
     if(message.request_id&&(!message.resumed_at||message.attempt_no!==message.target_attempt_no)) return "planned";
-    attemptId = String(message.attempt_id);
-    effectId = `human_message:${messageId}`;
     const attachments = await loadAttachments(messageId);
     const inputDigest = createHash("sha256")
       .update(JSON.stringify({ id: messageId, body: message.body, attachments: attachments.map(({ version_id, content_sha256, bytes }) => ({ version_id, content_sha256, bytes })) }))
@@ -117,12 +115,12 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
         WHERE id=${messageId} AND delivery_status='planned' AND delivery_started_at IS NULL
         RETURNING id`;
       if (claimed.length === 0) return false;
-      const attempt = await beginEffect(tx as unknown as typeof sql, attemptId!, {
-        effectId: effectId!,
+      const attempt = await beginEffect(tx as unknown as typeof sql, attemptId, {
+        effectId,
         kind: "canvas_delivery",
         replayPolicy: "never",
         inputDigest,
-        resourceIdentity: { canvas_id: String(message!.canvas_id), message_id: messageId, target_job_id: String(message!.target_job_id) },
+        resourceIdentity: { canvas_id: String(message.canvas_id), message_id: messageId, target_job_id: String(message.target_job_id) },
         intent: { kind: "human_message", attachment_count: attachments.length },
       });
       if (!attempt) throw new Error("目标 Job 的活动 Attempt 已结束");
@@ -130,23 +128,23 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
     });
     if (!started) return "planned";
 
-    sendAttempted = true;
+    sendingAttemptId = attemptId;
     await activeControl.sendMessage(deliveryText(message, attachments));
     return await sql.begin(async (tx) => {
       const [receipt] = await tx`UPDATE human_messages SET delivery_status='injected', delivered_at=now(),
-        attempt_id=${attemptId!}::uuid, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'
-        AND (attempt_id IS NULL OR attempt_id=${attemptId!}::uuid) RETURNING human_node_id`;
+        attempt_id=${attemptId}::uuid, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'
+        AND (attempt_id IS NULL OR attempt_id=${attemptId}::uuid) RETURNING human_node_id`;
       if (!receipt) {
-        await markEffectUnknown(tx as unknown as typeof sql, attemptId!, effectId!, "delivery receipt unavailable for sending attempt");
+        await markEffectUnknown(tx as unknown as typeof sql, attemptId, effectId, "delivery receipt unavailable for sending attempt");
         return "unknown" as const;
       }
       await tx`UPDATE canvas_nodes SET status='injected', updated_at=now() WHERE id=${receipt.human_node_id}`;
-      await settleEffect(tx as unknown as typeof sql, attemptId!, effectId!, { status: "settled", outcome: { delivery_status: "injected" } });
+      await settleEffect(tx as unknown as typeof sql, attemptId, effectId, { status: "settled", outcome: { delivery_status: "injected" } });
       return "injected" as const;
     });
   } catch (error) {
     const safeError = boundedError(error);
-    const status: HumanMessageStatus = sendAttempted ? "unknown" : "failed";
+    const status: HumanMessageStatus = sendingAttemptId ? "unknown" : "failed";
     try {
       await sql.begin(async (tx) => {
         const [current] = await tx`SELECT human_node_id FROM human_messages WHERE id=${messageId} AND delivery_status='planned' FOR UPDATE`;
@@ -154,7 +152,7 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
           await tx`UPDATE human_messages SET delivery_status=${status}, error=${safeError}, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
           await tx`UPDATE canvas_nodes SET status=${status}, updated_at=now() WHERE id=${String(current.human_node_id)}`;
         }
-        if (sendAttempted && attemptId && effectId) await markEffectUnknown(tx as unknown as typeof sql, attemptId, effectId, safeError);
+        if (sendingAttemptId) await markEffectUnknown(tx as unknown as typeof sql, sendingAttemptId, effectId, safeError);
       });
     } catch (settlementError) {
       console.error(`[human-message] delivery settlement failed message=${messageId}:`, boundedError(settlementError));

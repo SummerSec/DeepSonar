@@ -34,10 +34,6 @@ test(
       await sql`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'binding canvas')`;
       const [node] = await sql`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id)
         VALUES(${randomUUID()},${canvas},'job','投递目标节点',${job}) RETURNING id`;
-      const attemptId = await sql.begin(async (tx) => {
-        const kernel = tx as unknown as typeof sql;
-        return String((await createAttempt(kernel, job)).id);
-      });
       const message = randomUUID();
       await createHumanMessage({
         id: message,
@@ -47,6 +43,21 @@ test(
         attachmentVersionIds: [],
       });
       const sent: string[] = [];
+      const withoutAttempt = await deliverHumanMessage(message, {
+        sendMessage: async content => { sent.push(content); },
+        writeWorkspaceFile: async () => assert.fail("unexpected attachment write"),
+      });
+      assert.equal(withoutAttempt, "planned");
+      assert.equal(sent.length, 0);
+      const [waiting] = await sql`SELECT delivery_status, delivery_started_at, delivered_at, attempt_id
+        FROM human_messages WHERE id=${message}`;
+      assert.deepEqual({ ...waiting }, {
+        delivery_status: "planned", delivery_started_at: null, delivered_at: null, attempt_id: null,
+      });
+      const attemptId = await sql.begin(async (tx) => {
+        const kernel = tx as unknown as typeof sql;
+        return String((await createAttempt(kernel, job)).id);
+      });
       const unregister = await registerHumanMessageRuntime(
         job,
         {
