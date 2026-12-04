@@ -262,8 +262,9 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     const twoDetail = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}` });
     const byId = new Map((twoDetail.json().versions as Array<{ id: string; usage: { reads: number; adoptions: number } }>)
       .map((entry) => [entry.id, entry.usage]));
-    assert.deepEqual(byId.get(usageV2Id), { available: true, reads: 2, adoptions: 2 }, "详情里 v2 用自己的计数");
-    assert.deepEqual(byId.get(usageVersionId), { available: true, reads: 3, adoptions: 1 }, "详情里 v1 仍用自己的计数");
+    // 该夹具没有搜索命中记录，hits 必须是已知的 0（不是 null）——命中与阅读/采纳分列。
+    assert.deepEqual(byId.get(usageV2Id), { available: true, reads: 2, adoptions: 2, hits: 0 }, "详情里 v2 用自己的计数");
+    assert.deepEqual(byId.get(usageVersionId), { available: true, reads: 3, adoptions: 1, hits: 0 }, "详情里 v1 仍用自己的计数");
 
     const pageOne = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}/versions?limit=1` });
     const pageOneBody = pageOne.json() as { items: Array<{ id: string; usage: { reads: number } }>; next_offset: number | null };
@@ -272,7 +273,7 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     const pageTwo = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}/versions?limit=1&offset=1` });
     const pageTwoBody = pageTwo.json() as { items: Array<{ id: string; usage: { reads: number; adoptions: number } }> };
     assert.equal(pageTwoBody.items[0]?.id, usageVersionId, "第二页是 v1");
-    assert.deepEqual(pageTwoBody.items[0]?.usage, { available: true, reads: 3, adoptions: 1 }, "第二页的 v1 不得拿到 v2 的数字");
+    assert.deepEqual(pageTwoBody.items[0]?.usage, { available: true, reads: 3, adoptions: 1, hits: 0 }, "第二页的 v1 不得拿到 v2 的数字");
 
 
 
@@ -296,7 +297,7 @@ test("#1321 资格统计按独立任务计负评，且不写库", { skip: databa
     const abnormalDetail = await app.inject({ method: "GET", url: `/projects/${projectId}/knowledge/${usageItemId}` });
     const v1Usage = (abnormalDetail.json().versions as Array<{ id: string; usage: { available: boolean; reads: number; adoptions: number } }>)
       .find((entry) => entry.id === usageVersionId)?.usage;
-    assert.deepEqual(v1Usage, { available: true, reads: 5, adoptions: 1 },
+    assert.deepEqual(v1Usage, { available: true, reads: 5, adoptions: 1, hits: 0 },
       "异常行只算读取、不算确认采纳，且不把该版本统计打成不可用");
 
     await app.close();
