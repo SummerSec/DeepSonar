@@ -74,6 +74,12 @@ for (const [status, done, expected] of [["rejected", false, "rejected"], ["persi
     const fixture = diagnosticDatabase({ receipt: diagnosticReceipt(status), done });
     const result = await readCompletionFailureDiagnostic(diagnosticInput, fixture.db);
     assert.equal(result.completion_state, expected);
+    const recorder = createCompletionFailureDiagnostics({ ...diagnosticInput, database: fixture.db,
+      writer: { async appendNormalized() { return 1; } } });
+    await recorder.capture({ phase: "completion_missing", host_done_observed: false });
+    const message = recorder.missingCompletionError().message;
+    if (status === "rejected") assert.match(message, /拒绝回执/);
+    else assert.match(message, done ? /已写入完成事件/ : /已接受完成提案，当前执行尚无对应的完成事件/);
     assert.match(JSON.stringify(result.references), /receipt_key=00000000-0000-4000-8000-000000000103/);
     assert.doesNotMatch(JSON.stringify(result), /never expose summary|succeeded/);
   });
@@ -112,7 +118,7 @@ test("completion diagnostic records persisted tool category and host rejection w
   const error = recorder.missingCompletionError();
   assert.match(error.message, /^AGENT_COMPLETION_UNOBSERVED:/);
   assert.match(error.message, /diagnostic=persisted/);
-  assert.match(error.message, /Scheduler 未观察到已接受的完成提交/);
+  assert.match(error.message, /当前执行未查到持久完成回执/);
   assert.match(error.message, /检查原完成回执和 Job 证据/);
   assert.match(error.message, /不得更换 key 重放或重置额度/);
 });

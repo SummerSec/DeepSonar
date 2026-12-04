@@ -4,21 +4,23 @@ import { readJobHumanRequest } from "../job-control/job-human-request.js";
 import { readHumanContinuation } from "../job-control/human-continuation-store.js";
 import { sql } from "../../db.js";
 import { COMPLETION_REPAIR_LIMIT } from "../event-ingestion/completion-receipt.js";
-import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
+import { hasCompletionBlockingEffect } from "../job-attempt/gateway-usage-evidence.js";
+import { readCompletionRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import { listRuntimeHandlers, readRuntimeTerminalState, readRuntimeHumanSubject } from "./registry.js";
 
 /** Read-only advice, never a grant. Every write rechecks authorization and lifecycle. */
-export async function readCompletionExecutionState(db: typeof sql, jobId: string) {
+export async function readCompletionExecutionState(db: typeof sql, jobId: string, purpose: "completion" | "recovery" = "completion") {
   return db.begin(async transaction => {
     const tx = transaction as unknown as typeof sql;
-    const [job] = await tx`SELECT id,status,lease_expires_at>clock_timestamp() AS leased,
+    const [job] = await tx`SELECT id,status,lease_expires_at>clock_timestamp() AS leased,project_id,
       COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second')>clock_timestamp() AS within_time
       FROM jobs WHERE id=${jobId} FOR SHARE`;
     if (!job) return null;
     jobId = String(job.id);
     const [attempt] = await tx`SELECT id,status,cancel_requested FROM job_attempts
       WHERE job_id=${jobId} ORDER BY attempt_no DESC LIMIT 1`;
-    const budget = await readRepairTokenBudget(tx, jobId);
+    const assessment = await readCompletionRepairTokenBudget(tx, jobId);
+    const budget = assessment?.budget;
     const { jobIds } = await continuationBudgetScope(tx, jobId);
     const [history] = await tx`SELECT COUNT(*)::int AS count,MAX((payload_json->>'proposal_revision')::int) AS revision
       FROM events WHERE job_id=ANY(${jobIds}::uuid[]) AND type='control_receipt' AND payload_json->>'operation'='mark_job_done'`;
@@ -28,9 +30,6 @@ export async function readCompletionExecutionState(db: typeof sql, jobId: string
       ORDER BY CASE WHEN type='human' THEN 1 ELSE 0 END,job_seq DESC LIMIT 1`;
     const humanRequest = await readJobHumanRequest(tx, jobId);
     const continuation=await readHumanContinuation(tx,jobId);
-    const [effects] = await tx`SELECT COUNT(*)::int AS count FROM job_attempt_effects WHERE job_id=${jobId}
-      AND (status='unknown' OR (status='effect_pending' AND NOT
-        (attempt_id=${attempt?.id ?? null} AND effect_kind IN ('agent_run','agent_resume') AND ${job.status === "running"})))`;
     const stopped = ["failed", "timeout", "orphan", "waiting_human"].includes(job.status);
     const admission = stopped ? await readRepairRequeueAdmission(tx, jobId) : null;
     const actions: string[] = [];
@@ -51,14 +50,22 @@ export async function readCompletionExecutionState(db: typeof sql, jobId: string
         ? String(subject.kind) : "unknown";
     const platformWait = humanWaitKind === "authorization" || humanWaitKind === "credential";
     const decisionWait = humanWaitKind === "finding" || humanWaitKind === "high_risk_action" || humanWaitKind === "business_decision";
-    if (Number(effects.count) > 0 || (budget && budget.usage_status !== "known")) blocker = "effects_require_reconciliation";
+    // 只有活动完成提交可以使用用量例外。恢复新调用、人工等待和终态仍读取全部未结效果。
+    const completionOnly = purpose === "completion" && liveAttempt && job.status === "running"
+      && job.leased && job.within_time && acceptedTerminal !== "human";
+    const [effects] = completionOnly
+      ? await tx`SELECT ${hasCompletionBlockingEffect(tx, jobId, String(job.project_id), String(attempt.id))}::int AS count`
+      : await tx`SELECT COUNT(*)::int AS count FROM job_attempt_effects WHERE job_id=${jobId}
+          AND (status='unknown' OR (status='effect_pending' AND NOT
+            (attempt_id IS NOT DISTINCT FROM ${liveAttempt && job.status === "running" ? attempt.id : null}::uuid AND effect_kind IN ('agent_run','agent_resume'))))`;
+    if (Number(effects.count) > 0 || (budget && budget.usage_status !== "known" && !(completionOnly && assessment?.onlyAccountingPending))) blocker = "effects_require_reconciliation";
     else if (acceptedTerminal === "done") blocker = "completion_already_accepted";
     else if (acceptedTerminal === "human" && !currentHuman) blocker = "human_request_closed";
     else if(acceptedTerminal==='human'&&continuation?.status==='answered') blocker=continuation.resume_error_code??"human_reply_saved";
     else if (acceptedTerminal === "human") blocker = platformWait ? "platform_blocker_accepted" : decisionWait ? "human_already_accepted" : "wait_subject_unknown";
     else if (admission?.blocker) blocker = admission.blocker.code;
     else if (budget?.deadline && Date.parse(budget.deadline) <= Date.now()) blocker = "repair_deadline_exhausted";
-    else if (history.count >= COMPLETION_REPAIR_LIMIT || budget?.remaining_tokens === 0) blocker = "repair_budget_exhausted";
+    else if (history.count >= COMPLETION_REPAIR_LIMIT || (budget?.limit_tokens && budget.known_tokens >= budget.limit_tokens)) blocker = "repair_budget_exhausted";
     else if (job.status !== "running" || !job.leased || !job.within_time || attempt?.status !== "active" || attempt.cancel_requested) blocker = "execution_inactive";
     else if (budget && budget.attempt_id !== attempt.id) blocker = "repair_generation_not_owned";
     else if (!(listRuntimeHandlers(jobId) as readonly string[]).some(op => op === "*" || op === "mark_job_done")) blocker = "runtime_unavailable";

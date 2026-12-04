@@ -8,7 +8,7 @@ import { ControlInputError } from "../../control-input.js";
 import { canvasExecutionIsPaused } from "../../task-execution-control.js";
 import { controlInputDigest } from "../event-ingestion/control-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
-import { gatewayUsageAwaitingVerification } from "./gateway-usage-evidence.js";
+import { completionEffectFilters } from "./gateway-usage-evidence.js";
 import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/index.js";
 
 // 2026-11-03: a root gets at most three directed wakes, including failed Hubs.
@@ -66,11 +66,11 @@ export interface CompletionRecoveryEvidence {
 export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, attemptId: string): Promise<CompletionRecoveryEvidence> {
   const [attempt] = await db`SELECT status,cancel_requested FROM job_attempts WHERE job_id=${String(job.id)} AND id=${attemptId}`;
   const active = attempt?.status === "active" && !attempt.cancel_requested;
+  const filters = completionEffectFilters(db, active ? attemptId : null);
   const [counts] = await db`SELECT
     count(*) FILTER (WHERE e.status='unknown')::int AS unknown,
-    count(*) FILTER (WHERE e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})::int AS completion_blocking_unknown,
-    count(*) FILTER (WHERE e.status='effect_pending' AND NOT
-      (${active} AND e.attempt_id=${attemptId} AND e.effect_kind IN ('agent_run','agent_resume')))::int AS pending,
+    count(*) FILTER (WHERE ${filters.unknown})::int AS completion_blocking_unknown,
+    count(*) FILTER (WHERE ${filters.pending})::int AS pending,
     count(*) FILTER (WHERE e.status='settled')::int AS accepted,
     encode(sha256(convert_to(COALESCE(string_agg(encode(sha256(convert_to(jsonb_build_array(e.id,e.attempt_id,e.effect_id,e.effect_kind,e.status,
       e.updated_at,e.settlement_json,l.id,l.settlement_status,l.input_tokens,l.output_tokens,l.total_tokens,
@@ -78,9 +78,8 @@ export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, a
       '' ORDER BY e.id),''),'UTF8')),'hex') AS effects_sha256
     FROM job_attempt_effects e LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
       AND l.job_id=e.job_id AND l.project_id=${String(job.project_id)} WHERE e.job_id=${String(job.id)}`;
-  const rows = await db`SELECT id,effect_kind,status FROM job_attempt_effects WHERE job_id=${String(job.id)}
-    AND (status='unknown' OR (status='effect_pending' AND NOT
-      (${active} AND attempt_id=${attemptId} AND effect_kind IN ('agent_run','agent_resume')))) ORDER BY id LIMIT 8`;
+  const rows = await db`SELECT id,effect_kind,status FROM job_attempt_effects e WHERE job_id=${String(job.id)}
+    AND (e.status='unknown' OR ${filters.pending}) ORDER BY id LIMIT 8`;
   const accepted = await db`SELECT id,status FROM job_attempt_effects WHERE job_id=${String(job.id)} AND status='settled'
     ORDER BY id LIMIT ${COMPLETION_RECOVERY_EFFECT_LIMIT}`;
   const blocking = { unknown: Number(counts.unknown), pending: Number(counts.pending) };

@@ -34,7 +34,7 @@ export function createPiRuntimeRecoveryGuard(
     const terminal = local();
     if (terminal) return terminal;
     if (!attemptId.trim()) return { allowed: false, reason: "attempt_identity_missing" };
-    const state = await readCompletionExecutionState(db, jobId);
+    const state = await readCompletionExecutionState(db, jobId, "recovery");
     // A terminal callback may have committed while the SQL projection was read.
     return local() ?? piRecoveryPermission(state, attemptId);
   };

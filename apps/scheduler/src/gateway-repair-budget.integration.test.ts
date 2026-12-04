@@ -64,6 +64,8 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
       const propose = (revision: number, summary: string, key = randomUUID()) => app.inject({ method: "POST",
         url: `/control/v1/jobs/${jobId}/operations/mark_job_done`, headers: { authorization: `Bearer ${grant.token}`,
           "idempotency-key": key, "x-deepsonar-proposal-revision": String(revision) }, payload: { summary } });
+      const state = async () => (await app.inject({ method: "GET", url: `/control/v1/jobs/${jobId}/operations/mark_job_done`,
+        headers: { authorization: `Bearer ${grant.token}` } })).json().execution_state;
       const request = (extra: Record<string, unknown> = {}, path = "v1/chat/completions") => app.inject({ method: "POST", url: `/gateway/${path}`,
         headers: { authorization: `Bearer ${token.plaintext}` }, payload: { model: "offline", messages: [], repair_tokens: 0, max_completion_tokens: 1, ...extra } });
       const read = () => sql.begin(tx => budgetApi.readRepairTokenBudget(tx as unknown as typeof sql, jobId));
@@ -75,7 +77,7 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
         }
         assert.fail("Gateway ledger settlement did not complete within the bounded fixture wait");
       };
-      return { jobId, attempt, propose, request, read, settle, rotate: async () => { token = await mint(); return token.plaintext; } };
+      return { jobId, attempt, propose, state, request, read, settle, rotate: async () => { token = await mint(); return token.plaintext; } };
     };
     const validation = { jobId: randomUUID(), projectId, credentialId };
     for (const value of [-1, 0.5, NaN, Infinity]) {
@@ -283,6 +285,11 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     const pendingAccounting = await readRecovery(unlimitedRepair);
     assert.equal(pendingAccounting.repairUsageStatus, "unknown");
     assert.deepEqual(pendingAccounting.blocking, { unknown: 1, pending: 0 });
+    assert.deepEqual((await unlimitedRepair.state()).allowed_actions, ["correct_proposal"]);
+    const { createPiRuntimeRecoveryGuard } = await import("./pi-runtime-recovery-guard.js");
+    const recover = createPiRuntimeRecoveryGuard(sql, unlimitedRepair.jobId, String(unlimitedRepair.attempt.id),
+      () => ({ done: null, human: null, prepared: false }));
+    assert.deepEqual(await recover(), { allowed: false, reason: "unknown_external_effect" });
     assert.equal((await unlimitedRepair.propose(1, "用量待核实，提交有效结果")).statusCode, 200);
 
     const finiteOrdinary = await setup(0, 10); responseStatus = 503;
@@ -296,42 +303,63 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     const disconnected = await setup();
     const beforeDisconnect = calls;
     disconnect = true;
-    try { assert.equal((await disconnected.request()).statusCode, 502); }
-    finally { disconnect = false; }
-    await disconnected.settle(1);
-    assert.equal(calls, beforeDisconnect + 1, "网关不重发断线请求");
+    try {
+      for (let n = 1; n <= 4; n++) {
+        assert.equal((await disconnected.request()).statusCode, 502);
+        await disconnected.settle(n);
+      }
+    } finally { disconnect = false; }
+    assert.equal(calls, beforeDisconnect + 4, "每笔断线请求只出网一次");
     assert.equal((await disconnected.request()).statusCode, 200);
-    await disconnected.settle(2);
+    await disconnected.settle(5);
     const readCost = () => sql`SELECT l.total_tokens,l.settlement_status,e.status AS effect_status
       FROM job_usage_ledger l JOIN job_attempt_effects e ON e.attempt_id=l.attempt_id AND e.effect_id=l.effect_id
       WHERE l.job_id=${disconnected.jobId} ORDER BY l.request_no`;
     const cost = await readCost();
-    assert.equal(cost[0].settlement_status, "unknown");
-    assert.equal(cost[0].effect_status, "unknown");
-    assert.equal(cost[1].settlement_status, "settled");
+    assert.equal(cost.length, 5);
+    assert.ok(cost.slice(0, 4).every(row => row.settlement_status === "unknown" && row.effect_status === "unknown"));
+    assert.equal(cost[4].settlement_status, "settled");
     const summary = "后续模型请求成功，提交有效结果";
     const key = randomUUID();
     await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
       VALUES(${String(disconnected.attempt.id)},${disconnected.jobId},'fixture:delivery','canvas_delivery','unknown')`;
+    assert.equal((await disconnected.state()).blocker, "effects_require_reconciliation");
     const mixed = await disconnected.propose(0, summary);
     assert.equal(mixed.statusCode, 409, mixed.body);
     assert.equal(mixed.json().error_code, "COMPLETION_EFFECT_UNKNOWN");
     const mixedEvidence = await readRecovery(disconnected);
-    assert.deepEqual(mixedEvidence.blocking, { unknown: 2, pending: 0 });
-    assert.deepEqual(mixedEvidence.effects.map(effect => effect.effect_kind).sort(), ["canvas_delivery", "gateway_model_request"]);
+    assert.deepEqual(mixedEvidence.blocking, { unknown: 5, pending: 0 });
+    assert.deepEqual(mixedEvidence.effects.map(effect => effect.effect_kind).sort(), ["canvas_delivery", ...Array(4).fill("gateway_model_request")]);
     await sql`UPDATE job_attempt_effects SET status='settled' WHERE job_id=${disconnected.jobId} AND effect_id='fixture:delivery'`;
+    const { ingestEvent } = await import("./core.js");
+    const deferred: Parameters<typeof ingestEvent>[1][] = [];
+    api.registerRuntimeHandler(disconnected.jobId, context => {
+      if (context.completionPhase === "prepare") return { completion_prepared: true };
+      if (context.completionPhase === "commit") {
+        deferred.push({ v: 1, type: "done", event_id: context.eventId, payload: context.input });
+      }
+      return {};
+    }, ["mark_job_done"]);
     const completed = await disconnected.propose(1, summary, key);
     assert.equal(completed.statusCode, 200, completed.body);
     assert.equal(completed.json().receipt_status, "persisted_deferred");
+    assert.equal(deferred.length, 1, "首次接受必须送达原执行器");
+    // 接受后证据可能改变。同键读取仍返回原回执，但不能交付身份不符的效果。
+    await sql`UPDATE job_usage_ledger SET request_no=6 WHERE job_id=${disconnected.jobId} AND request_no=1`;
+    assert.equal((await disconnected.state()).blocker, "effects_require_reconciliation");
     assert.deepEqual((await disconnected.propose(1, summary, key)).json(), completed.json());
-    const { completionDoneEventId } = await import("./domains/event-ingestion/completion-receipt.js");
-    const { createEventIngestionApplication } = await import("./domains/event-ingestion/application.js");
-    const ingestion = createEventIngestionApplication(sql, async () => {});
-    const done = { v: 1 as const, type: "done" as const, event_id: completionDoneEventId(disconnected.jobId, key), payload: { summary } };
-    assert.equal((await ingestion.ingestEvent(disconnected.jobId, done)).deduped, false);
-    assert.equal((await ingestion.ingestEvent(disconnected.jobId, done)).deduped, true);
-    const { settleAttemptTerminal } = await import("./domains/job-attempt/application.js");
-    await sql.begin(tx => settleAttemptTerminal(tx as unknown as typeof sql, disconnected.jobId, "succeeded", {}, "完成回归"));
+    assert.equal(deferred.length, 1);
+    await sql`UPDATE job_usage_ledger SET request_no=1 WHERE job_id=${disconnected.jobId} AND request_no=6`;
+    assert.deepEqual((await disconnected.propose(1, summary, key)).json(), completed.json());
+    assert.equal(deferred.length, 2, "原证据恢复一致后，同键重试须再次把原完成交给当前执行器");
+    assert.deepEqual(deferred[1], deferred[0]);
+    assert.deepEqual((await disconnected.state()).allowed_actions, ["read_receipt", "wait_for_settlement"]);
+    assert.equal((await ingestEvent(disconnected.jobId, deferred[0], String(disconnected.attempt.id))).deduped, false);
+    assert.equal((await ingestEvent(disconnected.jobId, deferred[1], String(disconnected.attempt.id))).deduped, true);
+    const [terminal] = await sql`SELECT j.status AS job, a.status AS attempt,
+      (SELECT count(*)::int FROM events WHERE job_id=j.id AND attempt_id=a.id AND type='done') AS done
+      FROM jobs j JOIN job_attempts a ON a.job_id=j.id WHERE a.id=${String(disconnected.attempt.id)}`;
+    assert.deepEqual({ ...terminal }, { job: "succeeded", attempt: "succeeded", done: 1 });
     const { reconcileJobEffects, runEffectReconcile } = await import("./domains/job-attempt/reconcile-effects-runner.js");
     const migration = sql as unknown as MigrationConnection;
     const reconcile = await reconcileJobEffects(migration, disconnected.jobId, "fixture:job");
@@ -339,7 +367,7 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.deepEqual(reconcile.remainingKinds, ["gateway_model_request"]);
     await runEffectReconcile(migration, { action: "apply", operation_id: "fixture:global" });
     assert.deepEqual(await readCost(), cost, "完成和后台对账均保留缺少证据的账目");
-    assert.equal(calls, beforeDisconnect + 2, "完成提交不会重发模型请求");
+    assert.equal(calls, beforeDisconnect + 5, "完成提交不会重发模型请求");
 
     const ordinaryZero = await setup(); responseTokens = 0;
     assert.equal((await ordinaryZero.request()).statusCode, 200); await ordinaryZero.settle(1);

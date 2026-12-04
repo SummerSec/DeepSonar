@@ -15,3 +15,20 @@ export function gatewayUsageAwaitingVerification(db: typeof sql) {
     AND l.request_no::text=e.resource_identity_json->>'request_no'
     AND l.workload=e.intent_json->>'workload',false)`;
 }
+
+/** 完成只豁免本次活动执行自身的运行效果和有匹配账本的待核实用量。 */
+export function completionEffectFilters(db: typeof sql, activeAttemptId: string | null) {
+  return {
+    unknown: db`(e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})`,
+    pending: db`(e.status='effect_pending' AND (e.attempt_id IS DISTINCT FROM ${activeAttemptId}::uuid
+      OR e.effect_kind NOT IN ('agent_run','agent_resume')))`,
+  };
+}
+
+export function hasCompletionBlockingEffect(db: typeof sql, jobId: string, projectId: string, activeAttemptId: string) {
+  const filters = completionEffectFilters(db, activeAttemptId);
+  return db`EXISTS (SELECT 1 FROM job_attempt_effects e
+    LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+      AND l.job_id=e.job_id AND l.project_id=${projectId}
+    WHERE e.job_id=${jobId} AND (${filters.unknown} OR ${filters.pending}))`;
+}

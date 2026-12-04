@@ -19,10 +19,20 @@ const count = (value: unknown): number | null => {
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 };
 
+const completionObservation = {
+  no_durable_receipt_observed: "当前执行未查到持久完成回执。",
+  rejected: "平台收到完成提案，并留下了拒绝回执。",
+  accepted_awaiting_settlement: "平台已接受完成提案，当前执行尚无对应的完成事件。",
+  done_event_persisted: "平台已写入完成事件，执行器本地状态与持久记录不一致。",
+  unknown: "平台未能核实当前执行的完成状态。",
+};
+
+type CompletionObservation = keyof typeof completionObservation;
+
 /** Read-only observations, not completion/settlement authority or permission to replay. */
 export async function readCompletionFailureDiagnostic(input: {
   jobId: string; attemptId: string; snapshot: unknown;
-}, database: typeof sql = sql): Promise<Record<string, unknown>> {
+}, database: typeof sql = sql): Promise<Record<string, unknown> & { completion_state: CompletionObservation }> {
   const references = { job: `/jobs/${input.jobId}`, evidence: `/jobs/${input.jobId}/evidence`,
     completion: `/control/v1/jobs/${input.jobId}/operations/mark_job_done` };
   const base = { job_id: input.jobId, attempt_id: input.attemptId, references,
@@ -80,6 +90,7 @@ export function createCompletionFailureDiagnostics(input: {
 }) {
   let lastTool: Record<string, unknown> | null = null;
   let lastHostRejection: Record<string, unknown> | null = null;
+  let observation: CompletionObservation = "unknown";
   let captureState: "not_attempted" | "persisted" | "unavailable" = "not_attempted";
   return {
     observePersisted(event: Record<string, unknown>, evidenceSeq: number) {
@@ -104,6 +115,7 @@ export function createCompletionFailureDiagnostics(input: {
     async capture(reason: { phase: "runner_exception" | "runtime_failure" | "completion_missing";
       host_done_observed: boolean; error_kind?: RealAgentResult["errorKind"]; runner_error_source?: RealAgentResult["runnerErrorSource"] }) {
       const diagnostic = await readCompletionFailureDiagnostic(input, input.database);
+      observation = diagnostic.completion_state;
       try {
         await input.writer.appendNormalized({ type: "run.completion_diagnostic", v: 1, ...diagnostic,
           reason, last_persisted_tool: lastTool, last_host_rejection: lastHostRejection });
@@ -111,9 +123,9 @@ export function createCompletionFailureDiagnostics(input: {
       } catch { captureState = "unavailable"; }
     },
     missingCompletionError() {
-      const error = new Error(`AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交。 `
+      const error = new Error(`AGENT_COMPLETION_UNOBSERVED: ${completionObservation[observation]} `
         + `job=${input.jobId} attempt=${input.attemptId} diagnostic=${captureState}。 `
-        + "检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。不得更换 key 重放或重置额度。");
+        + "检查原完成回执和 Job 证据。不得更换 key 重放或重置额度。");
       Object.assign(error, { code: "AGENT_COMPLETION_UNOBSERVED" });
       return error;
     },
