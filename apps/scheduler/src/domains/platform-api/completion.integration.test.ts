@@ -16,6 +16,7 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
     import("fastify"), import("../../db.js"), import("./index.js"),
   ]);
   const { createAttempt } = await import("../job-attempt/application.js");
+  const { ingestEvent } = await import("../../core.js");
   const { completionReceiptId, completionDoneEventId } = await import("../event-ingestion/completion-receipt.js");
   const { EventEnvelope, ControlEventEnvelope } = await import("@deepsonar/shared-types");
   const app = Fastify();
@@ -48,6 +49,75 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       const get = (key: string) => app.inject({ method: "GET", url: `${endpoint}?receipt_key=${key}`, headers });
       return { grant, jobId, attemptId: String(attempt.id), calls, post, get, endpoint, headers };
     };
+    // #1457：用量待核实的 gateway 请求不阻塞 commit；其他 unknown effect 仍然阻塞。
+    // 使用替身交付完成提案，由真实事件入口结算，再验证旧凭据被拒绝及原回执仍在。
+    await t.test("#1457 用量待核实放行 commit 阶段，真实未知效果仍然阻塞", async () => {
+      const usageRunner = await setup();
+      // job_tokens_credential_check：无 credential 的行必须是 revoked；本用例不调用网关，只借 token id 做身份对齐。
+      const [token] = await sql`INSERT INTO job_tokens(job_id,project_id,token_prefix,token_hash,max_requests,expires_at,status)
+        VALUES(${usageRunner.jobId},${projectId},${"fixture-" + randomUUID()},${"hash-" + randomUUID()},10,now()+interval '1 hour','revoked') RETURNING id`;
+      const effectId = "gateway_model_request:1";
+      await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status,
+          resource_identity_json,intent_json,settlement_json)
+        VALUES(${usageRunner.attemptId},${usageRunner.jobId},${effectId},'gateway_model_request','unknown',
+          ${sql.json({ job_token_id: String(token.id), request_no: 1 })},${sql.json({ workload: "main" })},
+          ${sql.json({ result: "unknown_effect" })})`;
+      await sql`INSERT INTO job_usage_ledger(job_id,project_id,attempt_id,job_token_id,effect_id,request_no,
+          provider,settlement_status,source,workload)
+        VALUES(${usageRunner.jobId},${projectId},${usageRunner.attemptId},${token.id},${effectId},1,
+          'openai','unknown','gateway_error','main')`;
+      // commit 阶段用真实 ingestEvent 落库 handler 交付的 eventId 与已接受提案摘要；
+      // 断言因此落在持久事件与回执绑定上，而不是布尔标记。
+      const key = randomUUID(), expectedEventId = completionDoneEventId(usageRunner.jobId, key);
+      const delivered: { eventId?: string; summary?: string } = {};
+      api.registerRuntimeHandler(usageRunner.jobId, async context => {
+        if (context.completionPhase === "prepare") return { completion_prepared: true };
+        if (context.completionPhase === "commit") {
+          usageRunner.calls.commit++;
+          const input = context.input as { summary?: string } | null;
+          delivered.eventId = context.eventId;
+          delivered.summary = input?.summary;
+          await ingestEvent(usageRunner.jobId, { v: 1, event_id: context.eventId, type: "done",
+            payload: { summary: input?.summary ?? "" } }, usageRunner.attemptId);
+          return {};
+        }
+        return {};
+      }, ["mark_job_done"]);
+      const accepted = await usageRunner.post(key, 0, { summary: "用量待核实，等待对账完成" });
+      assert.equal(accepted.statusCode, 200, accepted.body);
+      assert.equal(accepted.json().accepted, true, accepted.body);
+      assert.equal(usageRunner.calls.commit, 1, "已接受回执后必须执行 commit 阶段以落地 done 事件");
+      assert.equal(delivered.eventId, expectedEventId, "handler 交付的事件号必须与回执绑定的事件号一致");
+      assert.equal(delivered.summary, "用量待核实，等待对账完成", "落库摘要必须是已接受提案的摘要");
+      const doneRows = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
+      assert.deepEqual(doneRows.map(row => String(row.event_id)), [expectedEventId], "done 事件必须唯一且绑定该回执");
+      const replay = await usageRunner.post(key, 0, { summary: "用量待核实，等待对账完成" });
+      assert.equal(replay.statusCode, 401, replay.body);
+      assert.equal(replay.json().error_code, "CAPABILITY_TOKEN_REVOKED");
+      assert.equal(usageRunner.calls.commit, 1, "撤权后的请求不得再次交付");
+      const receipts = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='control_receipt'`;
+      assert.deepEqual(receipts.map(row => String(row.event_id)), [accepted.json().receipt_ref], "终态保留首次接受的唯一回执");
+      const afterReplay = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
+      assert.equal(afterReplay.length, 1, "同 key 重放不得再写 done 事件");
+      const [usageRow] = await sql`SELECT settlement_status FROM job_usage_ledger
+        WHERE job_id=${usageRunner.jobId} AND effect_id=${effectId}`;
+      assert.equal(usageRow.settlement_status, "unknown", "完成放行不得改写用量待核实状态");
+      // 不手动结算：真实 done 分支已经在同一事务里 finalizeJob（side-effects 的 done 处理），
+      // 手动再结算会掩盖「记了事件但没自然结算」的回归，所以只断言自然结算后的持久终态。
+      const [settledJob] = await sql`SELECT status FROM jobs WHERE id=${usageRunner.jobId}`;
+      const [settledAttempt] = await sql`SELECT status FROM job_attempts WHERE id=${usageRunner.attemptId}`;
+      assert.equal(settledJob.status, "succeeded", "结算后 Job 必须是 succeeded");
+      assert.equal(settledAttempt.status, "succeeded", "结算后对应 Attempt 必须是 succeeded");
+
+      const blockedRunner = await setup();
+      await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+        VALUES(${blockedRunner.attemptId},${blockedRunner.jobId},'external_write:1','external_write','unknown')`;
+      const blocked = await blockedRunner.post(randomUUID(), 0, { summary: "真实未知效果，需人工核对" });
+      assert.notEqual(blocked.statusCode, 200, blocked.body);
+      assert.equal(blocked.json().error_code, "COMPLETION_EFFECT_UNKNOWN", blocked.body);
+      assert.equal(blockedRunner.calls.commit, 0, "真实未知效果不得落地 done 事件");
+    });
+
     await t.test("HTTP input errors share actionable feedback and current state stays separate from immutable receipts", async () => {
       const runner = await setup();
       for (const headers of [runner.headers, { ...runner.headers, "idempotency-key": "invalid" },

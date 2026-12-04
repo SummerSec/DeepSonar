@@ -5,6 +5,8 @@ export interface KnowledgeUsage {
   available: boolean;
   reads: number | null;
   adoptions: number | null;
+  /** #1321：该精确版本的搜索命中次数；命中不是阅读也不是采纳，统计不可用时为 null。 */
+  hits?: number | null;
 }
 
 export interface KnowledgeItem {

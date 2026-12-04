@@ -97,20 +97,36 @@ async function versionFor(db: Db, projectId: string, itemId: string, versionId: 
 }
 
 /** #1321：按版本聚合只读使用统计；失败时返回 available=false（不是零）。 */
-async function readVersionUsage(db: Db, projectId: string, versionIds: string[]): Promise<{
+export async function readVersionUsage(db: Db, projectId: string, versionIds: string[]): Promise<{
   usage: Map<string, VersionUsage>; available: boolean;
 }> {
   if (!versionIds.length) return { usage: new Map<string, VersionUsage>(), available: true };
   try {
-    const rows = await db<Array<{ version_id: string; reads: number; adoptions: number }>>`
-      SELECT version_id::text AS version_id, count(*)::int AS reads,
-             count(*) FILTER (WHERE feedback_json->'adopted' = 'true'::jsonb
-               AND jsonb_array_length(CASE WHEN jsonb_typeof(feedback_json->'evidence_refs') = 'array'
-                 THEN feedback_json->'evidence_refs' ELSE '[]'::jsonb END) > 0)::int AS adoptions
-        FROM project_knowledge_usages
-       WHERE project_id=${projectId} AND owner_project_id=${projectId}
-         AND version_id = ANY(${versionIds}::uuid[])
-       GROUP BY version_id`;
+    // 以「已授权版本」为基表，两侧分别按精确版本聚合后左连接：
+    // 只被搜索命中、从未打开过的版本没有 usages 行，若从 usages 分组就会漏掉并回落成 0。
+    const rows = await db<Array<{ version_id: string; reads: number; adoptions: number; hits: number }>>`
+      WITH ids AS (SELECT unnest(${versionIds}::uuid[]) AS version_id),
+      reads AS (
+        SELECT version_id, count(*)::int AS reads,
+               count(*) FILTER (WHERE feedback_json->'adopted' = 'true'::jsonb
+                 AND jsonb_array_length(CASE WHEN jsonb_typeof(feedback_json->'evidence_refs') = 'array'
+                   THEN feedback_json->'evidence_refs' ELSE '[]'::jsonb END) > 0)::int AS adoptions
+          FROM project_knowledge_usages
+         WHERE project_id=${projectId}
+           AND version_id = ANY(${versionIds}::uuid[])
+         GROUP BY version_id),
+      hits AS (
+        SELECT version_id, count(*)::int AS hits
+          FROM project_knowledge_search_hits
+         WHERE project_id=${projectId} AND version_id = ANY(${versionIds}::uuid[])
+         GROUP BY version_id)
+      SELECT ids.version_id::text AS version_id,
+             COALESCE(reads.reads, 0) AS reads,
+             COALESCE(reads.adoptions, 0) AS adoptions,
+             COALESCE(hits.hits, 0) AS hits
+        FROM ids
+        LEFT JOIN reads ON reads.version_id = ids.version_id
+        LEFT JOIN hits ON hits.version_id = ids.version_id`;
     return { usage: versionUsageFromRows(rows), available: true };
   } catch {
     return { usage: new Map<string, VersionUsage>(), available: false };
