@@ -31,8 +31,8 @@ test(
       await sql`INSERT INTO projects(id,name) VALUES(${project},'binding project') ON CONFLICT (id) DO NOTHING`;
       await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','running','{}')`;
       await sql`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'binding canvas')`;
-      const [node] = await sql`INSERT INTO canvas_nodes(id,canvas_id,node_type,title)
-        VALUES(${randomUUID()},${canvas},'human','人类消息') RETURNING id`;
+      const [node] = await sql`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id)
+        VALUES(${randomUUID()},${canvas},'job','投递目标节点',${job}) RETURNING id`;
       const attemptId = await sql.begin(async (tx) => {
         const kernel = tx as unknown as typeof sql;
         return String((await createAttempt(kernel, job)).id);
