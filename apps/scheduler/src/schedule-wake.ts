@@ -100,8 +100,7 @@ export function noteScheduleWakeAt(at: Date | number | string | null | undefined
   const ms = typeof at === "number" ? at : typeof at === "string" ? Date.parse(at) : at.getTime();
   if (!Number.isFinite(ms)) return;
   const now = Date.now();
-  if (ms <= now + WAKE_SLACK_MS) {
-    clearArmedTimer();
+  if (ms <= now) {
     fireKick();
     return;
   }
@@ -113,11 +112,11 @@ export function clearScheduleWake(): void {
   clearArmedTimer();
 }
 
-function scanTaskDeadlines(rows: { target_json?: unknown }[], now: number): { nearest: number | null; hasDue: boolean } {
+function scanTaskDeadlines(rows: { start_at: unknown }[], now: number): { nearest: number | null; hasDue: boolean } {
   let nearest: number | null = null;
   let hasDue = false;
   for (const row of rows) {
-    const start = readScheduleStartAt(row.target_json);
+    const start = readScheduleStartAt({ schedule: row });
     if (!start) continue;
     const ms = start.getTime();
     if (ms <= now) { hasDue = true; continue; }
@@ -141,16 +140,13 @@ async function refreshTaskDeadlines(db: typeof sql): Promise<void> {
   if (taskRefreshInFlight) return taskRefreshInFlight;
   taskRefreshInFlight = (async () => {
     try {
-      const rows = await db`
-        SELECT c.target_json
-        FROM jobs j
-        INNER JOIN canvases c ON c.id = j.canvas_id
-        WHERE j.status = 'pending'
-          AND c.status = 'active'
-          AND c.target_json->'schedule'->>'start_at' IS NOT NULL
-        LIMIT 500`;
+      // 定时开始属于画布。一个画布里的大量 Job 不能遮住其他画布的期限。
+      const rows = await db<{ start_at: unknown }[]>`
+        SELECT DISTINCT c.target_json #> '{schedule,start_at}' AS start_at
+        FROM canvases c WHERE c.status='active' AND c.target_json->'schedule'->>'start_at' IS NOT NULL
+          AND EXISTS (SELECT 1 FROM jobs j WHERE j.canvas_id=c.id AND j.status='pending')`;
       const now = Date.now();
-      const tasks = scanTaskDeadlines(rows as { target_json?: unknown }[], now);
+      const tasks = scanTaskDeadlines(rows, now);
       // 已经过去的 armedUntilMs 视为没有定时器，避免挡住新装的时间。
       const armed = armedUntilMs != null && armedUntilMs > now ? armedUntilMs : null;
       const merged = earlierDeadline(armed, tasks.nearest);

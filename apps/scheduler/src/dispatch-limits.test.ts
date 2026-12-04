@@ -21,7 +21,7 @@ import {
   type DispatchCounts,
 } from "./dispatcher.js";
 import { sql } from "./db.js";
-import { bindScheduleWake, clearScheduleWake, noteClaimContentionWake, noteCredentialCapacityWake, noteScheduleWakeAt, unbindScheduleWake } from "./schedule-wake.js";
+import { armedUntilForTests, bindScheduleWake, clearScheduleWake, noteClaimContentionWake, noteCredentialCapacityWake, noteScheduleWakeAt, unbindScheduleWake } from "./schedule-wake.js";
 import { parseConcurrencyRulesPatch } from "./domains/settings/routes.js";
 
 function emptyCounts(): DispatchCounts {
@@ -33,6 +33,22 @@ function emptyCounts(): DispatchCounts {
     cli: new Map(),
   };
 }
+
+test("已到期任务保留后续定时器，临近到期的任务按原时间唤起", t => {
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now });
+  let wakes = 0;
+  bindScheduleWake(() => { wakes++; });
+  try {
+    noteScheduleWakeAt(now + 60_000);
+    noteScheduleWakeAt(now);
+    assert.equal(wakes, 1);
+    assert.equal(armedUntilForTests(), now + 60_000);
+    noteScheduleWakeAt(now + 10);
+    assert.equal(wakes, 1);
+    assert.equal(armedUntilForTests(), now + 10);
+  } finally { unbindScheduleWake(); }
+});
 
 test("claim contention wake coalesces, stays separate from schedules and stops with Dispatcher", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
