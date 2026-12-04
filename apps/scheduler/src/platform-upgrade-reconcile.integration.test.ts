@@ -292,10 +292,19 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
         await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'human message canvas')`;
         const [node] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id)
           VALUES(${randomUUID()},${canvas},'human','人工消息',${job}) RETURNING id`;
+        // 跨轮用例需要一个真实存在的旧 Attempt（attempt_id 有外键）
+        let boundAttempt = bindOtherAttempt;
+        if (bindOtherAttempt === "other") {
+          const otherJob = randomUUID();
+          await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${otherJob},${project},'explore','failed','{}')`;
+          const otherAttempt = randomUUID();
+          await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase) VALUES(${otherAttempt},${otherJob},1,'failed','terminal')`;
+          boundAttempt = otherAttempt;
+        }
         const message = randomUUID();
         await db`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,delivery_status,delivered_at,attempt_id)
           VALUES(${message},${canvas},${String(node.id)},'job',${job},'直接消息正文',${status},
-            ${status === "planned" ? null : new Date()},${bindOtherAttempt})`;
+            ${status === "planned" ? null : new Date()},${boundAttempt})`;
         const effectId = `human_message:${message}`;
         let effectPk = "";
         const attemptId = await db.begin(async (tx) => {
@@ -329,7 +338,7 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       assert.equal(overdueResult.settled, 0, "没有回执的直接消息不得结算");
       assert.equal((await effect(overdue.effectPk)).status, "unknown", "缺回执必须保持未知");
 
-      const cross = await seedMessage("injected", randomUUID());
+      const cross = await seedMessage("injected", "other");
       const crossResult = await settleInterruptedEffects(migration as unknown as AttemptDatabase, cross.attemptId, {
         preservePendingGatewayRequests: true,
       });
