@@ -7,7 +7,7 @@ import { DEFAULT_EFFECT_RECONCILE_LIMIT, startEffectReconcileLoop } from "./effe
 // A fake connection: the loop must run the real runner (scan + settle), so the
 // evidence query and the settlement UPDATE are both exercised.
 
-type Row = { id: string; effect_kind: string; attempt_status: string | null; sandbox_id: string | null; usage_rows: number; canvas_node_id: string | null };
+type Row = { id: string; effect_kind: string; attempt_status: string | null; sandbox_id: string | null; usage_rows: number; canvas_node_id: string | null; canvas_receipt_present?: boolean; canvas_delivery_delivered?: boolean | null };
 
 function fakeConnection(rows: Row[]) {
   const statements: string[] = [];
@@ -39,7 +39,7 @@ function fakeConnection(rows: Row[]) {
 test("the loop settles provable effects without any operator action", async () => {
   const { db, statements, unsettled } = fakeConnection([
     { id: "11111111-1111-1111-1111-111111111111", effect_kind: "canvas_delivery", attempt_status: "failed",
-      sandbox_id: null, usage_rows: 0, canvas_node_id: "delivered-node" },
+      sandbox_id: null, usage_rows: 0, canvas_node_id: "delivered-node", canvas_receipt_present: true, canvas_delivery_delivered: true },
   ]);
   const results: Array<{ applied: number; remaining: number }> = [];
   const loop = startEffectReconcileLoop({
@@ -65,7 +65,7 @@ test("the loop settles provable effects without any operator action", async () =
 test("undecided effects are left unknown and never replay anything", async () => {
   const { db, statements } = fakeConnection([
     { id: "22222222-2222-2222-2222-222222222222", effect_kind: "gateway_model_request", attempt_status: "failed",
-      sandbox_id: null, usage_rows: 0, canvas_node_id: null },
+      sandbox_id: null, usage_rows: 0, canvas_node_id: null, canvas_receipt_present: false },
   ]);
   const loop = startEffectReconcileLoop({ db, intervalMs: 60_000, nextOperationId: () => "runtime-reconcile:test:2" });
   try {

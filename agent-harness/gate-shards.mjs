@@ -46,6 +46,7 @@ export const GATE_SUITE_INVENTORY = Object.freeze([
   Object.freeze({ suite: "pnpm ci:unit:device-lease", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:integration:device-lease", shard: "gate-db-core" }),
   Object.freeze({ suite: "pnpm ci:integration:recovery", shard: "gate-db-core" }),
+  Object.freeze({ suite: "pnpm ci:integration:human-message-binding", shard: "gate-db-core" }),
   Object.freeze({ suite: "pnpm ci:unit:scheduler-characterization", shard: "gate-contract" }),
   Object.freeze({ suite: "pnpm ci:unit:bounded-contexts", shard: "gate-db-core" }),
   Object.freeze({ suite: "pnpm ci:unit:ci-test-hook", shard: "gate-contract" }),

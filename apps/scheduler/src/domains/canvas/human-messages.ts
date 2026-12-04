@@ -74,8 +74,18 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
       WHERE m.id = ${messageId}`;
     if (!message || message.delivery_status !== "planned") return (message?.delivery_status ?? "failed") as HumanMessageStatus;
     if (message.delivery_started_at) {
-      await sql`UPDATE human_messages SET delivery_status='unknown', error='delivery settlement missing; never replayed', updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
-      return "unknown";
+      return await sql.begin(async tx => {
+        const [changed] = await tx`UPDATE human_messages SET delivery_status='unknown',
+          error='delivery settlement missing; never replayed', updated_at=now()
+          WHERE id=${messageId} AND delivery_status='planned' RETURNING human_node_id`;
+        if (changed) {
+          await tx`UPDATE canvas_nodes SET status='unknown', updated_at=now() WHERE id=${changed.human_node_id}`;
+          return "unknown" as const;
+        }
+        const [current] = await tx<{ delivery_status: HumanMessageStatus }[]>`
+          SELECT delivery_status FROM human_messages WHERE id=${messageId}`;
+        return current?.delivery_status ?? "unknown";
+      });
     }
     const registered=runtimeControls.get(String(message.target_job_id));
     const activeControl = control ?? registered?.control;
@@ -122,21 +132,28 @@ export async function deliverHumanMessage(messageId: string, control?: HumanMess
 
     sendAttempted = true;
     await activeControl.sendMessage(deliveryText(message, attachments));
-    await sql.begin(async (tx) => {
-      await tx`UPDATE human_messages SET delivery_status='injected', delivered_at=now(), updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
-      await tx`UPDATE canvas_nodes SET status='injected', updated_at=now() WHERE id=${String(message!.human_node_id)}`;
+    return await sql.begin(async (tx) => {
+      const [receipt] = await tx`UPDATE human_messages SET delivery_status='injected', delivered_at=now(),
+        attempt_id=${attemptId!}::uuid, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'
+        AND (attempt_id IS NULL OR attempt_id=${attemptId!}::uuid) RETURNING human_node_id`;
+      if (!receipt) {
+        await markEffectUnknown(tx as unknown as typeof sql, attemptId!, effectId!, "delivery receipt unavailable for sending attempt");
+        return "unknown" as const;
+      }
+      await tx`UPDATE canvas_nodes SET status='injected', updated_at=now() WHERE id=${receipt.human_node_id}`;
       await settleEffect(tx as unknown as typeof sql, attemptId!, effectId!, { status: "settled", outcome: { delivery_status: "injected" } });
+      return "injected" as const;
     });
-    return "injected";
   } catch (error) {
     const safeError = boundedError(error);
     const status: HumanMessageStatus = sendAttempted ? "unknown" : "failed";
     try {
       await sql.begin(async (tx) => {
         const [current] = await tx`SELECT human_node_id FROM human_messages WHERE id=${messageId} AND delivery_status='planned' FOR UPDATE`;
-        if (!current) return;
-        await tx`UPDATE human_messages SET delivery_status=${status}, error=${safeError}, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
-        await tx`UPDATE canvas_nodes SET status=${status}, updated_at=now() WHERE id=${String(current.human_node_id)}`;
+        if (current) {
+          await tx`UPDATE human_messages SET delivery_status=${status}, error=${safeError}, updated_at=now() WHERE id=${messageId} AND delivery_status='planned'`;
+          await tx`UPDATE canvas_nodes SET status=${status}, updated_at=now() WHERE id=${String(current.human_node_id)}`;
+        }
         if (sendAttempted && attemptId && effectId) await markEffectUnknown(tx as unknown as typeof sql, attemptId, effectId, safeError);
       });
     } catch (settlementError) {

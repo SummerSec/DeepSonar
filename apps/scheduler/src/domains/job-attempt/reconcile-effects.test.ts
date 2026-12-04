@@ -12,6 +12,8 @@ const evidence = (overrides: Partial<EffectEvidence> = {}): EffectEvidence => ({
   effectKind: "agent_run",
   attemptStatus: "failed",
   sandboxId: null,
+  canvasReceiptPresent: true,
+  canvasDeliveryDelivered: null,
   usageRows: 0,
   canvasNodeId: null,
   ...overrides,
@@ -51,10 +53,10 @@ test("provision is decided by whether a sandbox identity was ever recorded", () 
 
 test("canvas_delivery needs the delivered node, and unknown kinds are never guessed", () => {
   assert.deepEqual(
-    classifyEffect(evidence({ effectKind: "canvas_delivery", canvasNodeId: "node-7" })),
-    { decision: "auto", rule: "canvas_node_present", settlement: { outcome: "delivered", canvas_node_id: "node-7" } },
+    classifyEffect(evidence({ effectKind: "canvas_delivery", canvasReceiptPresent: true, canvasDeliveryDelivered: true, canvasNodeId: "node-7" })),
+    { decision: "auto", rule: "canvas_delivery_delivered", settlement: { outcome: "delivered", canvas_node_id: "node-7" } },
   );
-  assert.equal(classifyEffect(evidence({ effectKind: "canvas_delivery", canvasNodeId: null })).decision, "undecided");
+  assert.equal(classifyEffect(evidence({ effectKind: "canvas_delivery", canvasReceiptPresent: true, canvasDeliveryDelivered: true, canvasNodeId: null })).decision, "undecided");
   assert.deepEqual(
     classifyEffect(evidence({ effectKind: "provider_upload", attemptStatus: "failed" })),
     { decision: "undecided", rule: "unclassified_effect_kind", missing: ["evidence_rule_for:provider_upload"] },
@@ -66,7 +68,7 @@ test("the summary compresses hundreds of rows into few lines and lists only the 
     ...Array.from({ length: 250 }, (_, index) => evidence({ id: `agent-${index}`, attemptStatus: "failed" })),
     ...Array.from({ length: 31 }, (_, index) => evidence({ id: `usage-${index}`, effectKind: "gateway_model_request", usageRows: 2 })),
     ...Array.from({ length: 26 }, (_, index) => evidence({ id: `provision-${index}`, effectKind: "provision", sandboxId: null })),
-    ...Array.from({ length: 15 }, (_, index) => evidence({ id: `canvas-${index}`, effectKind: "canvas_delivery", canvasNodeId: `node-${index}` })),
+    ...Array.from({ length: 15 }, (_, index) => evidence({ id: `canvas-${index}`, effectKind: "canvas_delivery", canvasReceiptPresent: true, canvasDeliveryDelivered: true, canvasNodeId: `node-${index}` })),
     evidence({ id: "undecided-usage", effectKind: "gateway_model_request", usageRows: 0 }),
     evidence({ id: "undecided-kind", effectKind: "provider_upload" }),
   ];

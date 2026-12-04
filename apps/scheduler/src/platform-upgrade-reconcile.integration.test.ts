@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import postgres from "postgres";
 import { SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
 import { readUpgradePlan } from "./platform-upgrade-schema-plan.js";
-import { beginEffect, createAttempt, markAttemptInterrupted, settleEffect, type AttemptDatabase } from "./domains/job-attempt/application.js";
+import { beginEffect, createAttempt, markAttemptInterrupted, settleAttemptTerminal, settleEffect, settleInterruptedEffects, type AttemptDatabase } from "./domains/job-attempt/application.js";
 import { countUnsettledEffects, DEFAULT_RECONCILE_LIMIT, reconcileJobEffects, runEffectReconcile, settleEffectByOperator } from "./domains/job-attempt/reconcile-effects-runner.js";
 import { RECONCILE_INPUT_SCHEMA, RECONCILE_RESULT_SCHEMA } from "./domains/job-attempt/reconcile-effects.js";
 import type { EffectKind } from "./domains/job-attempt/model.js";
@@ -45,13 +45,17 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
   }
   const effect = async (id: string) => ({ ...(await db`SELECT * FROM job_attempt_effects WHERE id=${id}`)[0] });
   const attemptRow = async (id: string) => ({ ...(await db`SELECT * FROM job_attempts WHERE id=${id}`)[0] });
-  async function reset() { await db`DELETE FROM jobs WHERE project_id=${project}`; }
+  async function reset() {
+    // 反例夹具会把节点归属到本 Job（canvas_nodes.job_id），先解开引用再删 Job，避免外键阻塞清理。
+    await db`UPDATE canvas_nodes SET job_id=NULL WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id=${project})`;
+    await db`DELETE FROM jobs WHERE project_id=${project}`;
+  }
   const kernelSettle = (connection: AttemptDatabase, attempt: string) => settleEffect(connection, attempt, "fixture-effect", {
     status: "settled", outcome: { result: "kernel-observed-exit" }, evidenceRef: "fixture:kernel-evidence",
   });
   const connection = { host: parsed.hostname, port: Number(parsed.port || 5432), username: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password), database: name };
   function cli(fields: Record<string, unknown>) {
-    const loader = fileURLToPath(new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url));
+    const loader = new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url).href;
     const entry = fileURLToPath(new URL("./platform-upgrade-reconcile-cli.ts", import.meta.url));
     const run = spawnSync(process.execPath, ["--import", loader, entry], {
       input: JSON.stringify({ schema: RECONCILE_INPUT_SCHEMA, action: "settle", connection, ...fields }), encoding: "utf8", timeout: 20000,
@@ -124,6 +128,222 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
           assert.deepEqual((await db`SELECT * FROM job_usage_ledger WHERE id=${ledger.id}`)[0], ledger);
         }
       }
+    });
+
+    await t.test("#1446 人类消息回执只认投递时绑定的 Attempt", async () => {
+      const job = randomUUID();
+      const canvas = `msg-${job.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','failed','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'fixture message canvas')`;
+      const [node] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title) VALUES(${randomUUID()},${canvas},'human','人类消息') RETURNING id`;
+      const endAttempt = async (attempt: string, offset: string) => {
+        await db`UPDATE job_attempts SET started_at=now() - ${offset}::interval WHERE id=${attempt}`;
+        await db.begin(tx => settleAttemptTerminal(tx as unknown as AttemptDatabase, job, "failed", { reason: "fixture terminal" }));
+      };
+      const oldAttempt = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        return String((await createAttempt(kernel, job)).id);
+      });
+      await endAttempt(oldAttempt, "2 hours");
+      const message = randomUUID();
+      const effectId = `human_message:${message}`;
+      const currentAttempt = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, job);
+        await tx`UPDATE job_attempts SET started_at=now() - interval '5 minutes' WHERE id=${String(row.id)}`;
+        // 先在 active 期间登记投递效果，再走真实终态；终态会把未结算投递标成 unknown。
+        assert.ok(await beginEffect(kernel, String(row.id), { effectId, kind: "canvas_delivery" }), "投递效果必须登记成功");
+        await settleAttemptTerminal(kernel, job, "failed", { reason: "fixture terminal" });
+        return String(row.id);
+      });
+      const [effectRow] = await db`SELECT id FROM job_attempt_effects WHERE attempt_id=${currentAttempt} AND effect_id=${effectId}`;
+      assert.ok(effectRow?.id, "本轮必须存在待查的投递效果");
+      const effectIdRow = String(effectRow.id);
+      const apply = async () => {
+        await runEffectReconcile(db as unknown as MigrationConnection, { action: "apply", operation_id: `fixture-1446-${message.slice(0, 8)}` });
+        return effect(effectIdRow);
+      };
+      const scanned = async () => {
+        const result = await runEffectReconcile(db as unknown as MigrationConnection, { action: "scan", operation_id: `fixture-1446-scan-${message.slice(0, 8)}` });
+        assert.ok(result.summary.unknown_total >= 1, "反例必须真的参与扫描");
+      };
+      await db`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,delivery_status,delivered_at,attempt_id)
+        VALUES(${message},${canvas},${String(node.id)},'job',${job},'fixture body','injected',now(),${oldAttempt})`;
+      await scanned();
+      assert.equal((await apply()).status, "unknown", "旧轮次回执不得结算本轮");
+      await db`UPDATE human_messages SET attempt_id=NULL WHERE id=${message}`;
+      await scanned();
+      assert.equal((await apply()).status, "unknown", "缺少归属证据时保持未知");
+      await db`UPDATE human_messages SET attempt_id=${currentAttempt} WHERE id=${message}`;
+      // #1446 收口②：只调用单 Job 入口，前置必须仍为未结算；读回只用只读 effect()，避免 apply() 的全局写入掩盖这一入口。
+      assert.equal((await effect(effectIdRow)).status, "unknown", "单 Job 入口前必须仍为未结算");
+      await reconcileJobEffects(migration, job, "fixture-1446-single-job");
+      const settled = await effect(effectIdRow);
+      assert.equal(settled.status, "settled", "单 Job 入口必须按本轮回执结算");
+      assert.equal(String(settled.settlement_json?.outcome), "delivered");
+    });
+
+    await t.test("#1446 广播回执要求本次 Attempt 绑定与送达证据", async () => {
+      const job = randomUUID();
+      const canvas = `bc-${job.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','failed','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'fixture broadcast canvas')`;
+      const [factNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status) VALUES(${randomUUID()},${canvas},'fact','事实','unverified') RETURNING id`;
+      const effectId = `n${String(factNode.id)}:${job}:1`;
+      const attemptId = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, job);
+        await tx`UPDATE job_attempts SET started_at=now() - interval '5 minutes' WHERE id=${String(row.id)}`;
+        assert.ok(await beginEffect(kernel, String(row.id), { effectId, kind: "canvas_delivery" }), "广播效果必须登记成功");
+        await settleAttemptTerminal(kernel, job, "failed", { reason: "fixture terminal" });
+        return String(row.id);
+      });
+      // 旧判定前提：本 Job 自己的节点确实存在（这样旧规则才会判成已送达）
+      await db`UPDATE canvas_nodes SET job_id=${job} WHERE id=${factNode.id}`;
+      const [effectRow] = await db`SELECT id FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id=${effectId}`;
+      assert.ok(effectRow?.id, "本轮必须存在待查的广播效果");
+      const effectPk = String(effectRow.id);
+      const apply = async () => {
+        await runEffectReconcile(db as unknown as MigrationConnection, { action: "apply", operation_id: `fixture-1446-bc-${job.slice(0, 8)}` });
+        return effect(effectPk);
+      };
+      // 节点还在，但这轮广播尚未送达：不得结算
+      await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,payload_sha256)
+        VALUES(${randomUUID()},${canvas},${job},${String(factNode.id)},${job},${attemptId},${effectId},'fact','planned',repeat('a',64))`;
+      assert.equal((await apply()).status, "unknown", "节点存在但本次广播未送达不得结算");
+      // 反例同样要在单 Job 入口成立：只看本次广播的送达回执，不看节点存在性
+      await reconcileJobEffects(migration, job, "fixture-1446-bc-single");
+      assert.equal((await effect(effectPk)).status, "unknown", "单 Job 入口也不得用节点存在性结算");
+      // 送达证据到位（injected + delivered_at）才结算      // 在线中断入口用「另建的仍 active 的 pending 投递」验证 pending → unknown，
+      // 不能用上面终态后的记录串验（那样即使中断入口什么都没处理也会通过）。
+      const interruptJob = randomUUID();
+      const interruptCanvas = `ic-${interruptJob.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${interruptJob},${project},'explore','running','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${interruptCanvas},${project},'interrupt canvas')`;
+      const [interruptNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status,job_id)
+        VALUES(${randomUUID()},${interruptCanvas},'fact','事实','unverified',${interruptJob}) RETURNING id`;
+      const interruptEffectId = `n${String(interruptNode.id)}:${interruptJob}:1`;
+      let interruptEffectPk = "";
+      const interruptAttempt = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, interruptJob);
+        assert.ok(
+          await beginEffect(kernel, String(row.id), { effectId: interruptEffectId, kind: "canvas_delivery" }),
+          "中断用例的投递效果必须登记成功",
+        );
+        const [pending] = await tx`SELECT id, status FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${interruptEffectId}`;
+        assert.equal(String(pending?.status), "effect_pending", "调用中断入口之前必须仍未结算");
+        interruptEffectPk = String(pending.id);
+        return String(row.id);
+      });
+      const interrupted = await settleInterruptedEffects(
+        migration as unknown as AttemptDatabase,
+        interruptAttempt,
+        { preservePendingGatewayRequests: true },
+      );
+      assert.ok(interrupted.unknown >= 1, "中断入口必须实际处理到这条待结算投递");
+      assert.equal((await effect(interruptEffectPk)).status, "unknown", "中断入口不得凭节点存在性结算");
+
+      // 对照：同一条中断入口，在有本轮送达回执时必须结算为 delivered。
+      const deliveredJob = randomUUID();
+      const deliveredCanvas = `dc-${deliveredJob.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${deliveredJob},${project},'explore','running','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${deliveredCanvas},${project},'delivered canvas')`;
+      const [deliveredNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status,job_id)
+        VALUES(${randomUUID()},${deliveredCanvas},'fact','事实','unverified',${deliveredJob}) RETURNING id`;
+      const deliveredEffectId = `n${String(deliveredNode.id)}:${deliveredJob}:1`;
+      let deliveredEffectPk = "";
+      const deliveredAttempt = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, deliveredJob);
+        assert.ok(
+          await beginEffect(kernel, String(row.id), { effectId: deliveredEffectId, kind: "canvas_delivery" }),
+          "对照用例的投递效果必须登记成功",
+        );
+        const [pending] = await tx`SELECT id FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${deliveredEffectId}`;
+        deliveredEffectPk = String(pending.id);
+        await tx`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,delivered_at,payload_sha256)
+          VALUES(${randomUUID()},${deliveredCanvas},${deliveredJob},${String(deliveredNode.id)},${deliveredJob},${String(row.id)},${deliveredEffectId},'fact','injected',now(),${"a".repeat(64)})`;
+        return String(row.id);
+      });
+      const delivered = await settleInterruptedEffects(
+        migration as unknown as AttemptDatabase,
+        deliveredAttempt,
+        { preservePendingGatewayRequests: true },
+      );
+      assert.ok(delivered.settled >= 1, "有本轮回执时中断入口必须结算");
+      const deliveredAfter = await effect(deliveredEffectPk);
+      assert.equal(deliveredAfter.status, "settled", "有回执的投递必须结算为 settled");
+      assert.equal(String(deliveredAfter.settlement_json?.outcome), "delivered");
+
+      await db`UPDATE canvas_broadcasts SET delivery_status='injected', delivered_at=now() WHERE effect_id=${effectId} AND attempt_id=${attemptId}`;
+      const settled = await apply();
+      assert.equal(settled.status, "settled", "本次广播已送达必须结算");
+      assert.equal(String(settled.settlement_json?.outcome), "delivered");
+    });
+
+    // #1446 r26：直接消息（human_message:<id>）也要有独立的在线中断真库用例——
+    // 本轮回执才结算，缺回执或跨轮回执都保持未知（injected ≠ 已读，也不能跨轮串验）。
+    await t.test("#1446 直接消息：本轮回执才结算，缺回执或跨轮回执保持未知", async () => {
+      const seedMessage = async (status: string, bindOtherAttempt: string | null) => {
+        const job = randomUUID();
+        const canvas = `hm-${job.slice(0, 8)}`;
+        await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','running','{}')`;
+        await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'human message canvas')`;
+        const [node] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id)
+          VALUES(${randomUUID()},${canvas},'human','人工消息',${job}) RETURNING id`;
+        // 跨轮用例需要一个真实存在的旧 Attempt（attempt_id 有外键）
+        let boundAttempt = bindOtherAttempt;
+        if (bindOtherAttempt === "other") {
+          const otherJob = randomUUID();
+          await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${otherJob},${project},'explore','failed','{}')`;
+          const otherAttempt = randomUUID();
+          await db`INSERT INTO job_attempts(id,job_id,attempt_no,status,phase) VALUES(${otherAttempt},${otherJob},1,'failed','terminal')`;
+          boundAttempt = otherAttempt;
+        }
+        const message = randomUUID();
+        await db`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,delivery_status,delivered_at,attempt_id)
+          VALUES(${message},${canvas},${String(node.id)},'job',${job},'直接消息正文',${status},
+            ${status === "planned" ? null : new Date()},${boundAttempt})`;
+        const effectId = `human_message:${message}`;
+        let effectPk = "";
+        const attemptId = await db.begin(async (tx) => {
+          const kernel = tx as unknown as AttemptDatabase;
+          const row = await createAttempt(kernel, job);
+          assert.ok(await beginEffect(kernel, String(row.id), { effectId, kind: "canvas_delivery" }), "直接消息效果必须登记成功");
+          const [pending] = await tx`SELECT id, status FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${effectId}`;
+          assert.equal(String(pending?.status), "effect_pending", "调用中断入口之前必须仍未结算");
+          effectPk = String(pending.id);
+          if (status !== "planned" && bindOtherAttempt === null) {
+            await tx`UPDATE human_messages SET attempt_id=${String(row.id)} WHERE id=${message}`;
+          }
+          return String(row.id);
+        });
+        return { attemptId, effectPk };
+      };
+
+      const bound = await seedMessage("injected", null);
+      const boundResult = await settleInterruptedEffects(migration as unknown as AttemptDatabase, bound.attemptId, {
+        preservePendingGatewayRequests: true,
+      });
+      assert.ok(boundResult.settled >= 1, "本轮已送达的直接消息必须结算");
+      const boundAfter = await effect(bound.effectPk);
+      assert.equal(boundAfter.status, "settled", "有回执的直接消息必须 settled");
+      assert.equal(String(boundAfter.settlement_json?.outcome), "delivered");
+
+      const overdue = await seedMessage("planned", null);
+      const overdueResult = await settleInterruptedEffects(migration as unknown as AttemptDatabase, overdue.attemptId, {
+        preservePendingGatewayRequests: true,
+      });
+      assert.equal(overdueResult.settled, 0, "没有回执的直接消息不得结算");
+      assert.equal((await effect(overdue.effectPk)).status, "unknown", "缺回执必须保持未知");
+
+      const cross = await seedMessage("injected", "other");
+      const crossResult = await settleInterruptedEffects(migration as unknown as AttemptDatabase, cross.attemptId, {
+        preservePendingGatewayRequests: true,
+      });
+      assert.equal(crossResult.settled, 0, "跨轮回执不得结算本轮投递");
+      assert.equal((await effect(cross.effectPk)).status, "unknown", "跨轮回执必须保持未知");
     });
 
     await t.test("interrupted unknown stays blocked until one audited attestation; repeat and late kernel preserve evidence", async () => {

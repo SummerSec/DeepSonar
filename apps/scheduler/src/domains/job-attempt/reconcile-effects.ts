@@ -31,8 +31,12 @@ export interface EffectEvidence {
   readonly sandboxId: string | null;
   /** 同项目、Job、Attempt 和 effect 的已结算用量行数。 */
   readonly usageRows: number;
-  /** Id of the canvas node delivered by this effect, when the platform recorded one. */
+  /** 本 effect 自己的目标节点（广播回执 source_node_id 或人类消息回执 target/human_node_id）。 */
   readonly canvasNodeId: string | null;
+  /** 是否存在绑定本次 Attempt 的投递回执（广播或人类消息）。 */
+  readonly canvasReceiptPresent: boolean;
+  /** 该回执是否证明已注入送达（injected / acknowledged 且有 delivered_at）。 */
+  readonly canvasDeliveryDelivered: boolean | null;
 }
 
 export type EffectSettlement =
@@ -78,9 +82,12 @@ export function classifyEffect(effect: EffectEvidence): EffectClassification {
         ? { decision: "auto", rule: "sandbox_identity_recorded", settlement: { outcome: "applied_resource_absent" } }
         : { decision: "auto", rule: "sandbox_identity_absent", settlement: { outcome: "not_applied" } };
     case "canvas_delivery":
-      return hasText(effect.canvasNodeId)
-        ? { decision: "auto", rule: "canvas_node_present", settlement: { outcome: "delivered", canvas_node_id: effect.canvasNodeId as string } }
-        : { decision: "undecided", rule: "canvas_node_missing", missing: ["canvas_node_row"] };
+      if (!effect.canvasReceiptPresent || !hasText(effect.canvasNodeId)) {
+        return { decision: "undecided", rule: "canvas_receipt_missing", missing: ["canvas_delivery_receipt"] };
+      }
+      return effect.canvasDeliveryDelivered === true
+        ? { decision: "auto", rule: "canvas_delivery_delivered", settlement: { outcome: "delivered", canvas_node_id: effect.canvasNodeId as string } }
+        : { decision: "undecided", rule: "canvas_delivery_undelivered", missing: ["canvas_delivery_delivered_at"] };
     default:
       return { decision: "undecided", rule: "unclassified_effect_kind", missing: [`evidence_rule_for:${effect.effectKind}`] };
   }

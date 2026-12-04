@@ -607,6 +607,10 @@ jobs:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
           DEEPSONAR_HUB_ENABLED: "true"
         run: pnpm ci:integration:recovery
+      - name: Human message delivery binding PostgreSQL integration
+        env:
+          TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: pnpm ci:integration:human-message-binding
       - name: Scheduler bounded-context ownership guardrails
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}

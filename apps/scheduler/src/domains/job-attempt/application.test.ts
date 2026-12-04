@@ -31,13 +31,13 @@ function clone<T>(value: T): T {
  */
 function fakeAttemptDatabase(initialState: AttemptState): {
   db: AttemptDatabase;
-  evidence: { usageRows: number; canvasNodeId: string | null };
+  evidence: { usageRows: number; canvasNodeId: string | null; canvasReceiptPresent: boolean; canvasDeliveryDelivered: boolean | null };
   read: () => { status: AttemptStatus; state: AttemptState; effect: FakeEffect | null };
 } {
   let state = clone(initialState);
   let status: AttemptStatus = "active";
   let effect: FakeEffect | null = null;
-  const evidence = { usageRows: 0, canvasNodeId: null as string | null };
+  const evidence = { usageRows: 0, canvasNodeId: null as string | null, canvasReceiptPresent: true, canvasDeliveryDelivered: null };
   const row = () => ({
     id: state.attempt_id,
     job_id: state.job_id,
@@ -131,6 +131,8 @@ function fakeAttemptDatabase(initialState: AttemptState): {
           sandbox_id: state.sandbox_id ?? null,
           usage_rows: evidence.usageRows,
           canvas_node_id: evidence.canvasNodeId,
+          canvas_receipt_present: evidence.canvasReceiptPresent,
+          canvas_delivery_delivered: evidence.canvasDeliveryDelivered,
         }];
       },
     },
@@ -314,6 +316,7 @@ test("中断路径不把数据库状态当作 runner 已退出的证据", async 
 test("中断路径结清已有正面证据的 canvas 投递", async () => {
   const { db, evidence, read } = fakeAttemptDatabase(attemptState());
   evidence.canvasNodeId = "node-1";
+  evidence.canvasDeliveryDelivered = true;
   await beginEffect(db, "attempt-race-1", {
     effectId: "canvas:1",
     kind: "canvas_delivery",
