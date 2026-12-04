@@ -119,27 +119,34 @@ test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试�
     try {
       const maker = await seedKnowledgeJob(db, undefined, []);
       const reader = await seedKnowledgeJob(db, maker.projectId, ["search_project_knowledge", "read_project_knowledge"]);
-      const seedItem = async (logicalKey: string, title: string) => {
-        const content = { kind: "memory", logical_key: logicalKey, title, keywords: ["hits-entry"], content: `${title} 正文` };
+      const seedItem = async (logicalKey: string, title: string, keywords: string[] = ["hits-entry"]) => {
+        const content = { kind: "memory", logical_key: logicalKey, title, keywords, content: `${title} 正文` };
         const blob = await writeKnowledgeBlob(db as never, content);
         await registerKnowledgeBlob(db as never, blob.hash, blob.bytes);
         const [item] = await db`INSERT INTO project_knowledge_items(project_id,kind,logical_key,title,keywords_json)
-          VALUES(${maker.projectId},'memory',${logicalKey},${title},${db.json(["hits-entry"])}) RETURNING id`;
+          VALUES(${maker.projectId},'memory',${logicalKey},${title},${db.json(keywords)}) RETURNING id`;
         const [version] = await db`INSERT INTO project_knowledge_versions(project_id,item_id,version,content_sha256,creator_job_id,creator_attempt_id,sources_json,governance_hash)
           VALUES(${maker.projectId},${item!.id},1,${blob.hash},${maker.jobId},${maker.attemptId},'[]'::jsonb,${H}) RETURNING id`;
         await db`UPDATE project_knowledge_items SET status='active',active_version_id=${version!.id},generation=1 WHERE id=${item!.id}`;
-        return { itemId: String(item!.id), versionId: String(version!.id), hash: blob.hash, title };
+        return { itemId: String(item!.id), versionId: String(version!.id), hash: blob.hash, title, logicalKey, keywords };
       };
+
       const first = await seedItem("hits/first", "命中一");
       const second = await seedItem("hits/second", "命中二");
-      // #1321 评审 r11：目录里没有授权的条目（重建/撤销/受限来源都会落到这一层）
-      // 不会被返回，因此绝不能被记成命中——这是「命中只记录真的返回给调用方的条目」的对照。
-      const invisible = await seedItem("hits/invisible", "命中未授权");
-      const entries = [first, second].map((entry, index) => ({ item_id: entry.itemId, owner_project_id: maker.projectId,
-        version_id: entry.versionId, version: 1, kind: "memory", hash: entry.hash, title: entry.title,
-        logical_key: index === 0 ? "hits/first" : "hits/second", keywords: ["hits-entry"] }));
+      // #1321 评审 r12：两条对照必须落在同一份 hash 正确的目录里，才会真的经过
+      // visibleEntry() 与适用性判断——否则即使删掉这两条过滤，用例也不会红。
+      const revoked = await seedItem("hits/revoked", "命中已撤销");
+      const mismatched = await seedItem("hits/mismatched", "命中版本不匹配", ["hits-entry", "sw:openharmony:16.0"]);
+      // 快照生成之后再撤销：目录里仍有它、内容 hash 也对，只有版本撤销这一条能拦住。
+      await db`UPDATE project_knowledge_versions SET revoked_at=now(), revoked_reason='演练撤销' WHERE id=${revoked.versionId}::uuid`;
+      const entries = [first, second, revoked, mismatched].map((entry) => ({ item_id: entry.itemId,
+        owner_project_id: maker.projectId, version_id: entry.versionId, version: 1, kind: "memory",
+        hash: entry.hash, title: entry.title, logical_key: entry.logicalKey, keywords: entry.keywords }));
+      // 冻结的目标环境是 Android 16：声明 sw:openharmony:16.0 的条目按「已知软件不同 ⇒ 不适用」被过滤。
       await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge"],
+        environment: { software: "android", version: "16.0" },
         project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) } })} WHERE id=${reader.jobId}`;
+
       const app = createProjectKnowledgeApplication({ db, governanceHash: H });
       const base = { jobId: reader.jobId, projectId: reader.projectId, canvasId: reader.canvasId } as const;
       const search = async (cursor?: string) => (await app.invoke({ ...base, operationId: "search_project_knowledge",
@@ -170,7 +177,8 @@ test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试�
           WHERE project_id=${maker.projectId} AND version_id=${versionId}::uuid`;
         return Number(row?.n ?? 0);
       };
-      assert.equal(await hitsFor(invisible.versionId), 0, "未进入授权目录的条目不得被记成命中");
+      assert.equal(await hitsFor(revoked.versionId), 0, "快照生成后撤销的版本不得被返回，也不得记成命中");
+      assert.equal(await hitsFor(mismatched.versionId), 0, "冻结环境不匹配的条目不得被返回，也不得记成命中");
       const [hitTotal] = await db`SELECT count(*)::int AS n FROM project_knowledge_search_hits
         WHERE project_id=${maker.projectId}`;
       assert.equal(Number(hitTotal?.n ?? 0), 2, "两页各一条：命中记录总数必须仍为 2");
