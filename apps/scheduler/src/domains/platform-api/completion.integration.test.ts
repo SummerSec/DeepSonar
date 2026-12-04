@@ -16,7 +16,7 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
     import("fastify"), import("../../db.js"), import("./index.js"),
   ]);
   const { createAttempt } = await import("../job-attempt/application.js");
-  const { ingestEvent } = await import("../../core.js");
+  const { finalizeJob, ingestEvent } = await import("../../core.js");
   const { completionReceiptId, completionDoneEventId } = await import("../event-ingestion/completion-receipt.js");
   const { EventEnvelope, ControlEventEnvelope } = await import("@deepsonar/shared-types");
   const app = Fastify();
@@ -93,23 +93,26 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       const doneRows = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
       assert.deepEqual(doneRows.map(row => String(row.event_id)), [expectedEventId], "done 事件必须唯一且绑定该回执");
       const replay = await usageRunner.post(key, 0, { summary: "用量待核实，等待对账完成" });
-      assert.equal(replay.json(), accepted.json(), "同 key 重放返回同一回执");
+      assert.deepEqual(replay.json(), accepted.json(), "同 key 重放返回同一回执");
       const afterReplay = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
       assert.equal(afterReplay.length, 1, "同 key 重放不得再写 done 事件");
       const [usageRow] = await sql`SELECT settlement_status FROM job_usage_ledger
         WHERE job_id=${usageRunner.jobId} AND effect_id=${effectId}`;
       assert.equal(usageRow.settlement_status, "unknown", "完成放行不得改写用量待核实状态");
-      const [observedJob] = await sql`SELECT status FROM jobs WHERE id=${usageRunner.jobId}`;
-      const [observedAttempt] = await sql`SELECT status FROM job_attempts WHERE id=${usageRunner.attemptId}`;
-      assert.equal(["succeeded", "failed", "timeout", "cancelled", "orphan"].includes(String(observedJob.status)),
-        ["succeeded", "failed", "timeout", "cancelled", "orphan"].includes(String(observedAttempt.status)),
-        "Job 与 Attempt 终态必须一致：" + String(observedJob.status) + "/" + String(observedAttempt.status));
+      // 边界拆开说清：事件写入后走真实结算入口，Job 与对应 Attempt 都必须 succeeded。
+      await sql.begin(tx => finalizeJob(tx as unknown as typeof sql, usageRunner.jobId, "succeeded",
+        { summary: "用量待核实，等待对账完成" }));
+      const [settledJob] = await sql`SELECT status FROM jobs WHERE id=${usageRunner.jobId}`;
+      const [settledAttempt] = await sql`SELECT status FROM job_attempts WHERE id=${usageRunner.attemptId}`;
+      assert.equal(settledJob.status, "succeeded", "结算后 Job 必须是 succeeded");
+      assert.equal(settledAttempt.status, "succeeded", "结算后对应 Attempt 必须是 succeeded");
 
       const blockedRunner = await setup();
       await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
         VALUES(${blockedRunner.attemptId},${blockedRunner.jobId},'external_write:1','external_write','unknown')`;
       const blocked = await blockedRunner.post(randomUUID(), 0, { summary: "真实未知效果，需人工核对" });
       assert.notEqual(blocked.statusCode, 200, blocked.body);
+      assert.equal(blocked.json().error_code, "COMPLETION_EFFECT_UNKNOWN", blocked.body);
       assert.equal(blockedRunner.calls.commit, 0, "真实未知效果不得落地 done 事件");
     });
 
