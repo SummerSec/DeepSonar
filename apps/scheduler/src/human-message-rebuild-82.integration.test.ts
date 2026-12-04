@@ -20,7 +20,8 @@ test(
     await admin`CREATE DATABASE ${admin(name)}`;
     const url = new URL(baseUrl!);
     url.pathname = `/${name}`;
-    const legacy = postgres(url.toString(), { max: 2 });
+    // rebuildSchemaOnReservedSession 会持有保留连接，池上限必须是 1（否则 postgres.js 抛 UNSAFE_TRANSACTION）。
+    const legacy = postgres(url.toString(), { max: 1 });
     try {
       const legacySql = execFileSync("git", ["show", "v0.7.1:database/schema.sql"], {
         encoding: "utf8",
