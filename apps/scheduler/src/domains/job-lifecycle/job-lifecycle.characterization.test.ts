@@ -119,7 +119,11 @@ test("legacy recovery exceptions are modeled behind the lifecycle application se
   assert.match(lifecycleSource, /lease_expires_at\s*=\s*NULL/);
   assert.match(reconcileSource, /createSqlJobLifecycleApplication\(\)/);
   assert.doesNotMatch(reconcileSource, /UPDATE\s+jobs\s+SET\s+status/);
-  assert.match(dispatcherSource, /createSqlJobLifecycleApplication\(\)/);
+  assert.match(
+    dispatcherSource,
+    /if \(!await lockActiveExecution\((\w+), jobId, attemptId\)\) return null;\s*return createSqlJobLifecycleApplication\(\1\)\.transitionJob\(jobId, "provisioning"\)/,
+    "Dispatcher 必须在同一事务内核对当前 Attempt，再将 Job 转为 provisioning",
+  );
   assert.doesNotMatch(dispatcherSource, /UPDATE\s+jobs\s+SET\s+status/);
   assert.match(dispatcherSource, /planAutomaticProvisionRetry/);
   assert.match(dispatcherSource, /countConsumedProvisionRetries/);
