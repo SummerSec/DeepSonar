@@ -470,10 +470,10 @@ export async function mintJobToken(input: {
 }
 
 /** Job 终态吊销（succeeded/failed/cancelled/timeout/orphan 全部调用点走这里） */
-export async function revokeJobTokens(jobId: string, reason: string): Promise<void> {
+export async function revokeJobTokens(jobId: string, reason: string, tokenId?: string): Promise<void> {
   // SAFETY: the revoker uses only tagged queries and json; TransactionSql
   // implements both. The shared executor type also includes pool-only methods.
-  await sql.begin((tx) => revokeJobTokensInTransaction(tx as unknown as typeof sql, jobId, reason));
+  await sql.begin((tx) => revokeJobTokensInTransaction(tx as unknown as typeof sql, jobId, reason, tokenId));
 }
 
 /**
@@ -1340,7 +1340,7 @@ export function registerGateway(app: FastifyInstance): void {
       }
       // 容器残留防护：job 不在活跃状态，token 立即不可用（并顺手吊销）
       if (!JOB_ACTIVE.includes(jt.job_status as string)) {
-        await revokeJobTokens(jt.job_id as string, `job_${jt.job_status}`);
+        await revokeJobTokens(jt.job_id as string, `job_${jt.job_status}`, String(jt.id));
         void auditGateway(req, {
           action: "gateway.denied",
           projectId: jt.project_id as string,

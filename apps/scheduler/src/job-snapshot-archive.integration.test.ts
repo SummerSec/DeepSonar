@@ -79,6 +79,8 @@ if (!testDatabaseUrl) {
       assert.equal(after?.status, "running", "归档失败时状态必须一起回滚，不能出现已终态却无归档");
       assert.equal((await archived())?.sha256, hashJobSnapshot(second), "回滚不得破坏既有归档");
 
+      const { createAttempt } = await import("./domains/job-attempt/index.js");
+      const owner = await createAttempt(sql, jobId);
       // D：默认适配器的 failExecution 自己开事务（调用方不外包 sql.begin），同样不得半截落库。
       await sql`UPDATE jobs SET status = 'running', finished_at = NULL, error = NULL WHERE id = ${jobId}`;
       await sql`CREATE OR REPLACE FUNCTION fixture_fail_snapshot() RETURNS trigger AS $$
@@ -87,7 +89,7 @@ if (!testDatabaseUrl) {
         FOR EACH ROW EXECUTE FUNCTION fixture_fail_snapshot()`;
       try {
         await assert.rejects(
-          app.failExecution(jobId, "fixture failure"),
+          app.failExecution(jobId, String(owner.id), "fixture failure", { reason: "exception" }),
           /archive write blocked/u,
           "默认 failExecution 的归档失败必须向上抛出",
         );
@@ -95,10 +97,39 @@ if (!testDatabaseUrl) {
         await sql`DROP TRIGGER fixture_fail_snapshot ON job_snapshots`;
         await sql`DROP FUNCTION fixture_fail_snapshot()`;
       }
+      const [afterAttempt] = await sql`SELECT status,finished_at FROM job_attempts WHERE id=${String(owner.id)}`;
+      assert.equal(afterAttempt.status, "active");
+      assert.equal(afterAttempt.finished_at, null);
       const [afterFail] = await sql<{ status: string; error: string | null }[]>`SELECT status, error FROM jobs WHERE id = ${jobId}`;
       assert.equal(afterFail?.status, "running", "failExecution 归档失败时状态必须一起回滚");
       assert.equal(afterFail?.error, null, "回滚不得留下失败原因");
       assert.equal((await archived())?.sha256, hashJobSnapshot(second), "failExecution 回滚不得破坏既有归档");
+
+      // 凭据 CAS 与 Job 共享事务。最后一步故障不能使网关和控制凭据归属分裂。
+      const credentialId = randomUUID(), presented = randomUUID(), current = randomUUID();
+      await sql`INSERT INTO credentials(id,name,kind,provider,ciphertext,nonce,auth_tag,fingerprint,last4)
+        VALUES(${credentialId},'测试','llm_provider','openai','test','test','test','test','test')`;
+      for (const id of [presented, current]) {
+        await sql`INSERT INTO job_tokens(id,job_id,project_id,credential_id,token_prefix,token_hash,max_requests,expires_at)
+          VALUES(${id},${jobId},${projectId},${credentialId},${id},'test',1,now()+interval '1 hour')`;
+      }
+      await sql`INSERT INTO job_capability_tokens(job_id,project_id,role_name,snapshot_sha256,token_prefix,token_hash,operation_ids,expires_at)
+        VALUES(${jobId},${projectId},'report','test',${randomUUID()},'test',ARRAY['mark_job_done'],now()+interval '1 hour')`;
+      await sql`CREATE FUNCTION fixture_fail_revoke() RETURNS trigger AS $$
+        BEGIN RAISE EXCEPTION '测试撤权中断'; END $$ LANGUAGE plpgsql`;
+      await sql`CREATE TRIGGER fixture_fail_revoke BEFORE UPDATE ON job_capability_tokens
+        FOR EACH ROW EXECUTE FUNCTION fixture_fail_revoke()`;
+      await assert.rejects(app.failExecution(jobId, String(owner.id), "异常", { reason: "exception" }), /测试撤权中断/u);
+      const [rollback] = await sql`SELECT j.status AS job,a.status AS attempt,
+        (SELECT count(*)::int FROM job_tokens WHERE job_id=j.id AND status='active') AS active_tokens,
+        (SELECT count(*)::int FROM job_capability_tokens WHERE job_id=j.id AND revoked_at IS NULL) AS active_grants
+        FROM jobs j JOIN job_attempts a ON a.job_id=j.id WHERE j.id=${jobId}`;
+      assert.deepEqual({ ...rollback }, { job: "running", attempt: "active", active_tokens: 2, active_grants: 1 });
+      await sql`DROP TRIGGER fixture_fail_revoke ON job_capability_tokens`;
+      const { revokeJobTokens } = await import("./gateway.js");
+      await revokeJobTokens(jobId, "job_failed", presented);
+      const active = await sql`SELECT id FROM job_tokens WHERE job_id=${jobId} AND status='active'`;
+      assert.deepEqual(active.map(row => row.id), [current], "旧请求只撤销它持有的那枚凭据");
 
       // E：drain-priority 取消也是终态，状态与归档必须同事务写入。
       const drainJobId = randomUUID();

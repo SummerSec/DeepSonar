@@ -10,8 +10,6 @@ import {
   lockCanvasForConvergence,
   recoverVerifyJobTerminal,
 } from "./core.js";
-import { revokeJobTokens } from "./gateway.js";
-import { revokeJobCapabilityTokens } from "./domains/platform-api/tokens.js";
 import { finalizeReportJob } from "./report.js";
 import { config } from "./config.js";
 import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
@@ -203,7 +201,7 @@ async function closeOrphanJob(
 ): Promise<void> {
   const jobId = String(job.id);
   const recoveryDenied = job.recovery_denied === true || job.type === NATIVE_PLATFORM_STATUS_SUMMARY;
-  // #945: Report admission is SQL-only; token/resource IO remains outside this retry.
+  // 终态事务已吊销凭据。这里按已提交的状态推进画布。
   await withOperationConflictRetry("close_orphan_job", () => sql.begin(async (txRaw) => {
     // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
     const tx = txRaw as unknown as typeof sql;
@@ -225,8 +223,6 @@ async function closeOrphanJob(
       await advanceCanvasAfterTerminalJob(tx, job, "orphan");
     }
   })).catch((error) => console.error(`[reconcile] terminal canvas advance failed:`, error));
-  await revokeJobTokens(jobId, "orphan_reconcile").catch(() => {});
-  await revokeJobCapabilityTokens(jobId, "orphan_reconcile").catch(() => {});
   if (job.type === "verify_finding") {
     await recoverVerifyJobTerminal(jobId, "orphan", (job.error as string) ?? null, { deferHub: recoveryDenied }).catch((error) =>
       console.error(`[reconcile] verify recovery failed:`, error),

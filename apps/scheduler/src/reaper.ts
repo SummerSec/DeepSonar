@@ -10,8 +10,6 @@ import {
   lockCanvasForConvergence,
   recoverVerifyJobTerminal,
 } from "./core.js";
-import { revokeJobTokens } from "./gateway.js";
-import { revokeJobCapabilityTokens } from "./domains/platform-api/tokens.js";
 import { finalizeReportJob } from "./report.js";
 import { cleanupManagedResourcesOnce, shouldCleanupManagedResources } from "./resource-cleanup.js";
 import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
@@ -20,8 +18,6 @@ import { expireDanglingHumanNodes, reapExpiredHumanNodes } from "./domains/canva
 import { recoverTaskKnowledgeCloseouts } from "./domains/canvas/task-knowledge-closeout.js";
 import { cleanupSharedAssetsForJob } from "./shared-asset-lifecycle.js";
 import { pumpCompletionRecoveries } from "./domains/job-attempt/recovery.js";
-import { settleAttemptTerminal } from "./domains/job-attempt/index.js";
-import { revokeJobTokensInTransaction } from "./gateway-token-revocation.js";
 import { triggerCompletionRecovery } from "./core.js";
 import { stopPlatformBlockedHubs } from "./domains/job-lifecycle/hub-platform-stop.js";
 import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
@@ -30,7 +26,7 @@ import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-sta
  * Reaper（§3.3 兜底）：调度器唯一可信的终局判定者
  * - 超时：started_at + timeout_sec 到期 → timeout
  * - 孤儿：lease 过期 → orphan（沙箱可能已死/调度器崩溃后恢复）
- * - waiting_human：最近一次 human 事件超过独立预算且无未结清效果/本轮对账进展 → failed(human_timeout)
+ * - waiting_human：人工答复到期只登记 overdue，保留答复入口
  * - dangling human 投影：无类型/无目标/无处理入口的 open 节点 → expired
  */
 
@@ -54,13 +50,9 @@ export async function reapOnce(recoveryCursor: string | null = null, platformSto
       // The pump already owns Canvas → Job → current Attempt and revalidates
       // scope/deadline. Reuse lifecycle/effect/token truth in this transaction;
       // pending effects become unknown, never a guessed safe settlement.
-      const stopped = await createSqlJobLifecycleApplication(tx).failExecution(request.jobId, request.reason);
+      const stopped = await createSqlJobLifecycleApplication(tx).failExecution(request.jobId, request.attemptId, request.reason,
+        { reason: request.reason, recovery_ref: request.recoveryRef });
       if (!stopped) return null;
-      await settleAttemptTerminal(tx, request.jobId, "failed", {
-        reason: request.reason, recovery_ref: request.recoveryRef,
-      }, request.reason);
-      await revokeJobTokensInTransaction(tx, request.jobId, request.reason);
-      await revokeJobCapabilityTokens(request.jobId, request.reason, tx);
       return { ...job, ...stopped, status: "failed", error: request.reason };
     },
   });
@@ -106,9 +98,6 @@ export async function reapOnce(recoveryCursor: string | null = null, platformSto
     else if (isStalled) inc("deepsonar_jobs_failed_total", { reason: "stalled" });
     else if (isHumanTimeout) inc("deepsonar_jobs_failed_total", { reason: "human_timeout" });
     else inc("deepsonar_jobs_orphan_total");
-    // §6.3：终局判定即吊销短期模型 Token
-    await revokeJobTokens(jobId, "reaper").catch(() => {});
-    await revokeJobCapabilityTokens(jobId, "reaper").catch(() => {});
     const terminalStatus = isTimeout ? "timeout" : isProvision || isStalled || isHumanTimeout || isRecoveryStop || isPlatformStop ? "failed" : "orphan";
     const [meta] = await sql<{
       id: string;
@@ -121,6 +110,9 @@ export async function reapOnce(recoveryCursor: string | null = null, platformSto
     await sql.begin(async (txRaw) => {
       const tx = txRaw as unknown as typeof sql;
       await lockCanvasForConvergence(tx, meta?.canvas_id ?? null);
+      const [current] = await tx`SELECT id FROM jobs WHERE id=${jobId} AND status=${terminalStatus}
+        AND EXTRACT(EPOCH FROM finished_at)::text=${String(j.terminal_at)} AND canvas_id IS NOT DISTINCT FROM ${meta?.canvas_id ?? null} FOR UPDATE`;
+      if (!current) return;
       await tx`
         UPDATE canvas_nodes SET status = 'failed', updated_at = now()
         WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]})`;

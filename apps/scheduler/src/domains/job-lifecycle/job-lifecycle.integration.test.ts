@@ -73,7 +73,25 @@ if (!testDatabaseUrl) {
       assert.equal(running?.status, "running");
       assert.equal(await app.transitionJob(claimId, "running"), null, "duplicate transition is a no-op");
 
-      const failed = await app.failExecution(claimId, "executor fixture failure");
+      const failure = { reason: "executor_error" };
+      const old = await createAttempt(sql, claimId);
+      await sql`UPDATE job_attempts SET status='interrupted',phase='interrupted',finished_at=now() WHERE id=${String(old.id)}`;
+      const owner = await createAttempt(sql, claimId);
+      const prefix = randomUUID();
+      await sql`INSERT INTO job_capability_tokens(job_id,project_id,role_name,snapshot_sha256,token_prefix,token_hash,operation_ids,expires_at)
+        VALUES(${claimId},${projectId},'report','fixture',${prefix},'fixture',ARRAY['mark_job_done'],now()+interval '1 hour')`;
+      assert.equal(await app.failExecution(claimId, String(old.id), "迟到异常", failure), null);
+      const [liveToken] = await sql`SELECT revoked_at FROM job_capability_tokens WHERE token_prefix=${prefix}`;
+      assert.equal(liveToken.revoked_at, null, "旧执行的失败不得吊销当前凭据");
+      const [untouched] = await sql`SELECT status,error FROM jobs WHERE id=${claimId}`;
+      assert.deepEqual({ status: untouched.status, error: untouched.error }, { status: "running", error: null });
+      const failed = await app.failExecution(claimId, String(owner.id), "executor fixture failure", failure);
+      const [settled] = await sql`SELECT status,outcome_json FROM job_attempts WHERE id=${String(owner.id)}`;
+      assert.equal(settled.status, "failed");
+      assert.deepEqual(settled.outcome_json, failure);
+      const [revoked] = await sql`SELECT revoke_reason FROM job_capability_tokens WHERE token_prefix=${prefix}`;
+      assert.equal(revoked.revoke_reason, failure.reason);
+      assert.equal(await app.failExecution(claimId, String(owner.id), "重复异常", failure), null);
       assert.equal(failed?.id, claimId);
       const [failedRow] = await sql`SELECT status, finished_at, error FROM jobs WHERE id = ${claimId}`;
       assert.deepEqual(

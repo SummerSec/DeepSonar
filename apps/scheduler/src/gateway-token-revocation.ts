@@ -5,11 +5,13 @@ export async function revokeJobTokensInTransaction(
   tx: typeof sql,
   jobId: string,
   reason: string,
+  tokenId?: string,
 ): Promise<void> {
   await tx`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`;
   const revoked = await tx`
     UPDATE job_tokens SET status = 'revoked', revoked_at = now(), revoke_reason = ${reason}
     WHERE job_id = ${jobId} AND status = 'active'
+      AND (${tokenId ?? null}::uuid IS NULL OR id=${tokenId ?? null}::uuid)
     RETURNING id, project_id`;
   for (const token of revoked) {
     await tx`

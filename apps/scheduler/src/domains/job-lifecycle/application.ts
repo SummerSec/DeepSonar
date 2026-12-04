@@ -1,3 +1,5 @@
+import { revokeJobTokensInTransaction } from "../../gateway-token-revocation.js";
+import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
 import { sql } from "../../db.js";
 import { planJobTransition, type JobTransitionPlan } from "./transition-policy.js";
 import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
@@ -15,6 +17,7 @@ import type {
   ProvisionReconcileResult,
 } from "./ports.js";
 import {
+  getActiveAttempt,
   interruptProvision,
   createAttempt,
   markAttemptInterrupted,
@@ -104,6 +107,24 @@ export function createJobLifecycleApplication(
     cancelJobsOnCanvas: requireOperation("cancelJobsOnCanvas"),
     cancelJobsForRuntimeImageVersion: requireOperation("cancelJobsForRuntimeImageVersion"),
   };
+}
+
+/** 事务先锁 Job，再锁活动 Attempt。换代或收到取消后，旧执行不能推进状态。 */
+export async function lockActiveExecution(tx: JobLifecycleDatabase, jobId: string, attemptId: string): Promise<boolean> {
+  const [job] = await tx`SELECT id FROM jobs WHERE id=${jobId}
+    AND status IN ('claimed','provisioning','running') FOR UPDATE`;
+  if (!job) return false;
+  const attempt = await getActiveAttempt(tx, jobId, true);
+  return attempt?.id === attemptId && attempt.cancel_requested === false;
+}
+
+/** 调用者已锁定并更改 Job 状态。短期凭据在同一事务撤销，迟到的清理不能影响下一轮。 */
+async function settleStoppedJob(tx: JobLifecycleDatabase, jobId: string, status: "failed" | "timeout" | "orphan" | "cancelled",
+  outcome: Record<string, unknown>, error: string, revokeReason: string) {
+  await settleAttemptTerminal(tx, jobId, status, outcome, error);
+  await archiveTerminalSnapshot(tx, jobId);
+  await revokeJobTokensInTransaction(tx, jobId, revokeReason);
+  await revokeJobCapabilityTokens(jobId, revokeReason, tx);
 }
 
 function rows(value: readonly JobLifecycleRow[]): JobLifecycleRow[] {
@@ -232,17 +253,15 @@ export function createSqlJobLifecycleApplication(
       });
     },
 
-    /** Executor 异常：只有活动执行状态允许进入 failed。空串不能当失败原因。 */
-    async failExecution(jobId, error) {
+    /** 持有当前执行的失败才能结算 Job、Attempt 与效果，三者共享提交边界。 */
+    async failExecution(jobId, attemptId, error, outcome) {
       const persistedError = error.trim() || "exception";
       // 与 transitionJob 同一契约：状态更新与终态归档同事务，归档失败要连带回滚状态。
       return atomically(async (tx) => {
-        const [row] = await tx`
-          UPDATE jobs SET status = 'failed', finished_at = now(), error = ${persistedError}
-          WHERE id = ${jobId} AND status IN ('claimed','provisioning','running')
-          RETURNING id, type`;
-        if (!row) return null;
-        await archiveTerminalSnapshot(tx, String(row.id));
+        if (!await lockActiveExecution(tx, jobId, attemptId)) return null;
+        const [row] = await tx`UPDATE jobs SET status='failed', finished_at=now(), error=${persistedError}
+          WHERE id=${jobId} RETURNING id,type,EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+        await settleStoppedJob(tx, jobId, "failed", outcome, persistedError, outcome.reason);
         return row as JobLifecycleRow;
       });
     },
@@ -256,10 +275,9 @@ export function createSqlJobLifecycleApplication(
           WHERE status IN ('claimed','provisioning','running')
             AND started_at IS NOT NULL
             AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
-          RETURNING id, sandbox_id`;
+          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
-          await archiveTerminalSnapshot(tx, String(row.id));
-          await settleAttemptTerminal(tx, String(row.id), "timeout", { reason: "reaper_timeout" }, "超时（Reaper 判定）");
+          await settleStoppedJob(tx, String(row.id), "timeout", { reason: "reaper_timeout" }, "超时（Reaper 判定）", "reaper");
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -346,10 +364,9 @@ export function createSqlJobLifecycleApplication(
           UPDATE jobs SET status = 'failed', finished_at = now(),
                           error = COALESCE(error, '') || 'provision 超时（Reaper 判定）'
           WHERE id = ANY(${dueIds}::uuid[]) AND status IN ('claimed','provisioning')
-          RETURNING id, sandbox_id`;
+          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
-          await archiveTerminalSnapshot(tx, String(row.id));
-          await settleAttemptTerminal(tx, String(row.id), "failed", { reason: "provision_timeout" }, "provision 超时（Reaper 判定）");
+          await settleStoppedJob(tx, String(row.id), "failed", { reason: "provision_timeout" }, "provision 超时（Reaper 判定）", "reaper");
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -375,10 +392,9 @@ export function createSqlJobLifecycleApplication(
               (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
               '-infinity'::timestamptz
             ) < lease_expires_at
-          RETURNING id, sandbox_id`;
+          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
-          await archiveTerminalSnapshot(tx, String(row.id));
-          await settleAttemptTerminal(tx, String(row.id), "orphan", { reason: "lease_expired" }, "lease 过期（Reaper 判定孤儿）");
+          await settleStoppedJob(tx, String(row.id), "orphan", { reason: "lease_expired" }, "lease 过期（Reaper 判定孤儿）", "reaper");
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -497,11 +513,13 @@ export function createSqlJobLifecycleApplication(
             -- 否则一次心跳/新工具启动就会被误记成确认超时（评审 r6）。
             AND ${trustedMarkerAt} + ${inflightBudget} < now()
             AND ${lastActivity} + ${inflightBudget} < now()
-          RETURNING id, sandbox_id`;
+          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
+            EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`;
         for (const row of inflightStalled) {
-          await archiveTerminalSnapshot(tx, String(row.id));
-          await settleAttemptTerminal(tx, String(row.id), "failed",
-            { reason: INFLIGHT_TOOL_STALL_REASON }, INFLIGHT_TOOL_STALL_ERROR);
+          await settleStoppedJob(tx, String(row.id), "failed",
+            { reason: INFLIGHT_TOOL_STALL_REASON, signal_at: row.signal_at.toISOString(),
+              last_activity_at: row.last_activity_at.toISOString(), budget_sec: row.budget_sec,
+              process_liveness: "unknown" }, INFLIGHT_TOOL_STALL_ERROR, "reaper");
         }
         const result = await tx`
           UPDATE jobs SET status = 'failed', finished_at = now(),
@@ -514,10 +532,9 @@ export function createSqlJobLifecycleApplication(
             -- 未超预算由上面的分支继续等，超预算由上一段记成工具超时；租约过期/为空但留下
             -- 旧信号的行没有 owner 可等，必须由普通停滞兜底，否则永远没人清理。
             AND NOT (${leaseLive} AND ${inflightSignalFresh})
-          RETURNING id, sandbox_id`;
+          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
-          await archiveTerminalSnapshot(tx, String(row.id));
-          await settleAttemptTerminal(tx, String(row.id), "failed", { reason: "reaper_stall" }, "产出停滞（Reaper 判定）");
+          await settleStoppedJob(tx, String(row.id), "failed", { reason: "reaper_stall" }, "产出停滞（Reaper 判定）", "reaper");
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
@@ -592,14 +609,13 @@ export function createSqlJobLifecycleApplication(
              WHERE id = ${jobId} AND status IN ('claimed','provisioning')
              RETURNING id, status, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json,
                ${recoveryDenied}::boolean AS recovery_denied`;
-          if (orphaned) await archiveTerminalSnapshot(tx, String(orphaned.id));
           if (orphaned) {
-            await settleAttemptTerminal(
+            await settleStoppedJob(
               tx,
               jobId,
               "orphan",
               { reason, phase: row.phase ?? "missing_attempt" },
-              error,
+              error, "orphan_reconcile",
             );
             orphanedRows.push(orphaned as Record<string, unknown>);
           }
@@ -620,13 +636,12 @@ export function createSqlJobLifecycleApplication(
           WHERE status = 'running'
           RETURNING id, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
         for (const row of result) {
-          await archiveTerminalSnapshot(tx, String(row.id));
-          await settleAttemptTerminal(
+          await settleStoppedJob(
             tx,
             String(row.id),
             "orphan",
             { reason: "scheduler_restart", result: "执行上下文丢失" },
-            "调度器重启（执行中断）",
+            "调度器重启（执行中断）", "orphan_reconcile",
           );
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
@@ -645,8 +660,7 @@ export function createSqlJobLifecycleApplication(
           WHERE id = ${jobId} AND status IN ('pending','claimed','provisioning','running','waiting_human')
           RETURNING id, status, sandbox_id, project_id, type, canvas_id`;
         if (row) {
-          await settleAttemptTerminal(tx, jobId, "cancelled", { reason: error }, error);
-          await archiveTerminalSnapshot(tx, jobId);
+          await settleStoppedJob(tx, jobId, "cancelled", { reason: error }, error, "cancelled");
         }
         return row ? (row as JobLifecycleRow) : null;
       });
@@ -688,9 +702,8 @@ export function createSqlJobLifecycleApplication(
                 AND status IN ('pending','claimed','provisioning','running','waiting_human')
               RETURNING id, status, sandbox_id, project_id, type, canvas_id`;
         for (const row of result) {
-          await archiveTerminalSnapshot(tx, String(row.id));
           await requestAttemptCancel(tx, String(row.id), error);
-          await settleAttemptTerminal(tx, String(row.id), "cancelled", { reason: error }, error);
+          await settleStoppedJob(tx, String(row.id), "cancelled", { reason: error }, error, "cancelled");
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -712,9 +725,8 @@ export function createSqlJobLifecycleApplication(
             AND status IN ('pending','claimed','provisioning','running','waiting_human')
           RETURNING id, sandbox_id`;
         for (const row of result) {
-          await archiveTerminalSnapshot(tx, String(row.id));
           await requestAttemptCancel(tx, String(row.id), error);
-          await settleAttemptTerminal(tx, String(row.id), "cancelled", { reason: error }, error);
+          await settleStoppedJob(tx, String(row.id), "cancelled", { reason: error }, error, "runtime_image_revoked");
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);

@@ -138,8 +138,8 @@ test("application seam exposes explicit recovery and bulk ports without bypassin
       calls.push(`truncate:${id}:${error}`);
       return { id, status: "pending", error };
     },
-    failExecution: async (id, error) => {
-      calls.push(`fail:${id}:${error}`);
+    failExecution: async (id, attempt, error, outcome) => {
+      calls.push(`fail:${id}:${attempt}:${error}:${outcome.reason}`);
       return { id, status: "failed", error };
     },
     reapExecutionTimeout: async () => {
@@ -186,7 +186,7 @@ test("application seam exposes explicit recovery and bulk ports without bypassin
 
   assert.equal((await app.claimPendingJob("claim"))?.status, "claimed");
   assert.equal((await app.retryTruncatedExecution("truncate", "stream cut", {}, {}))?.status, "pending");
-  assert.equal((await app.failExecution("fail", "boom"))?.status, "failed");
+  assert.equal((await app.failExecution("fail", "owner", "boom", { reason: "exception" }))?.status, "failed");
   assert.deepEqual(await app.reapExecutionTimeout(), [{ id: "timeout" }]);
   assert.deepEqual(await app.reapProvisionTimeout(7), [{ id: "provision" }]);
   assert.deepEqual(await app.reapLeaseOrphans(), [{ id: "orphan" }]);
@@ -200,7 +200,7 @@ test("application seam exposes explicit recovery and bulk ports without bypassin
   assert.deepEqual(calls, [
     "claim:claim",
     "truncate:truncate:stream cut",
-    "fail:fail:boom",
+    "fail:fail:owner:boom:exception",
     "reap-timeout",
     "reap-provision:7",
     "reap-orphan",

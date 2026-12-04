@@ -7,8 +7,6 @@ import { isProjectScopedActor, PROJECT_SCOPE_FORBIDDEN } from "../../project-sco
 import { projectCredentialMetadata } from "../../credentials.js";
 import { sql } from "../../db.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
-import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
-import { revokeJobTokens } from "../../gateway.js";
 import { runner } from "../../runtime.js";
 import { activateRuntimeImageConfiguration } from "../../runtime-image-config-activation.js";
 import {
@@ -953,8 +951,6 @@ export function registerRuntimeImageRoutes(app: FastifyInstance): void {
             WHERE job_id = ${job.id as string} AND node_type = ANY(${["job", "intent", "report"]})`;
           await advancePlanTaskAfterTerminalJob(tx, job.id as string);
         });
-        await revokeJobTokens(job.id as string, "runtime_image_revoked").catch(() => {});
-        await revokeJobCapabilityTokens(job.id as string, "runtime_image_revoked").catch(() => {});
         if (job.sandbox_id) await runner.destroy({ sandboxId: job.sandbox_id as string }).catch(() => {});
       }
     }

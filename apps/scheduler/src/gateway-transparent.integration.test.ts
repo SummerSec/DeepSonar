@@ -774,6 +774,31 @@ test("transparent Gateway preserves admitted HTTP requests and responses", { ski
       assert.match(response, /^HTTP\/1\.1 400/u);
       assert.equal(captured.length, before);
     });
+    await t.test("Job 结束时上一轮凭据的迟到请求被拒绝，且不误撤新一轮凭据", async () => {
+      const staleJobId = randomUUID();
+      await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec)
+        VALUES(${staleJobId},${projectId},'audit','running',${sql.json({
+          name: "audit", agent_cli: "claude-code", credential_id: credentialId, credential_provider: "openai",
+          gateway_provider_binding: binding,
+          runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} },
+        })},now(),3600)`;
+      // 两枚凭据都在 Job 活跃时铸造：一枚属于上一轮（迟到者），一枚属于新一轮。
+      const stale = await gateway.mintJobToken({ jobId: staleJobId, projectId, credentialId, maxRequests: 0, maxTokens: 0 });
+      const fresh = await gateway.mintJobToken({ jobId: staleJobId, projectId, credentialId, maxRequests: 0, maxTokens: 0 });
+      // 停止已发生但只结算到 Job 与 Attempt：这里不预先吊销任何凭据，交给网关拒绝路径处理。
+      await sql`UPDATE jobs SET status='failed', finished_at=now(), error='执行已结束' WHERE id=${staleJobId}`;
+      const before = captured.length;
+      const denied = await send(gatewayPort, "/gateway/v1/messages", "POST",
+        ["authorization", `Bearer ${stale.plaintext}`, "content-type", "application/json"],
+        [Buffer.from('{"model":"gpt-4o","max_tokens":8,"messages":[]}')]);
+      assert.equal(denied.status, 401, "Job 已结束时旧凭据的迟到请求必须被拒绝");
+      assert.equal(captured.length, before, "被拒绝的迟到请求不得转发到上游");
+      const rows = await sql`SELECT id,status,revoke_reason FROM job_tokens WHERE job_id=${staleJobId}`;
+      const byId = new Map(rows.map(row => [String(row.id), row]));
+      assert.equal(byId.get(stale.id)?.status, "revoked", "迟到请求持有的凭据应当场吊销");
+      assert.equal(byId.get(stale.id)?.revoke_reason, "job_failed", "吊销原因按 Job 终态记录");
+      assert.equal(byId.get(fresh.id)?.status, "active", "迟到请求只能吊销它自己那枚，不能误撤新一轮凭据");
+    });
   } finally {
     finishSse?.();
     finishEcho?.();

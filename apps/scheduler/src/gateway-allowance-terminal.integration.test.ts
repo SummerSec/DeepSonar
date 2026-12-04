@@ -42,7 +42,7 @@ test(
       await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, 'terminal', ${sql.json({})})`;
       await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json)
         VALUES (${jobId}, ${projectId}, ${canvasId}, 'audit', 'running', ${sql.json({})}, ${sql.json({ name: "audit" })})`;
-      await attempts.createAttempt(sql, jobId, { agent_cli: "pi" } as never);
+      const owner = await attempts.createAttempt(sql, jobId, { agent_cli: "pi" } as never);
 
       // 与 CLI 端一致的合成拒绝：HTTP 429 + 明确的额度耗尽原因。
       const raw = new Error(
@@ -54,11 +54,8 @@ test(
       assert.match(msg, /"status":429/u, "终态文案必须保留 HTTP 状态");
       assert.match(msg, /JOB_REQUEST_EXHAUSTED/u, "终态文案必须保留拒绝码");
 
-      await sql.begin(async (tx) => {
-        await attempts.settleAttemptTerminal(tx as never, jobId, "failed", { reason: "exception" }, msg);
-      });
       const app = lifecycle.createSqlJobLifecycleApplication(sql);
-      await app.failExecution(jobId, msg);
+      assert.ok(await app.failExecution(jobId, String(owner.id), msg, { reason: "exception" }));
 
       // 第二层：落盘之后仍然可读，且不夹带上游正文。
       const [job] = await sql<{ status: string; error: string | null }[]>`
