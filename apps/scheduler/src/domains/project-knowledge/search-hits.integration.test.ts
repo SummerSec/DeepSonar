@@ -137,8 +137,6 @@ test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试�
       // visibleEntry() 与适用性判断——否则即使删掉这两条过滤，用例也不会红。
       const revoked = await seedItem("hits/revoked", "命中已撤销");
       const mismatched = await seedItem("hits/mismatched", "命中版本不匹配", ["hits-entry", "sw:openharmony:16.0"]);
-      // 快照生成之后再撤销：目录里仍有它、内容 hash 也对，只有版本撤销这一条能拦住。
-      await db`UPDATE project_knowledge_versions SET revoked_at=now(), revoked_reason='演练撤销' WHERE id=${revoked.versionId}::uuid`;
       const entries = [first, second, revoked, mismatched].map((entry) => ({ item_id: entry.itemId,
         owner_project_id: maker.projectId, version_id: entry.versionId, version: 1, kind: "memory",
         hash: entry.hash, title: entry.title, logical_key: entry.logicalKey, keywords: entry.keywords }));
@@ -146,6 +144,9 @@ test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试�
       await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge"],
         environment: { software: "android", version: "16.0" },
         project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) } })} WHERE id=${reader.jobId}`;
+      // #1321 评审 r13：撤销必须在目录快照生成之后（本语句之前目录已含该条目且 hash 正确），
+      // 否则「公告里说快照后撤销、实际先撤销」会让用例只证明「冻结时就不含它」。
+      await db`UPDATE project_knowledge_versions SET revoked_at=now(), revoked_reason='演练撤销' WHERE id=${revoked.versionId}::uuid`;
 
       const app = createProjectKnowledgeApplication({ db, governanceHash: H });
       const base = { jobId: reader.jobId, projectId: reader.projectId, canvasId: reader.canvasId } as const;
@@ -163,6 +164,11 @@ test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试�
 
       const page2 = await search(String(page1.next_cursor));
       assert.equal(page2.items.length, 1, "翻页返回第二条");
+      // #1321 评审 r13：只取前两页时，若过滤失效、坏条目刚好排到第三页，
+      // 前两页的计数与「坏条目零记录」都会通过——必须断言第二页之后没有下一页。
+      assert.equal(page2.next_cursor, null, "只有两条可见条目：第二页之后不得再有下一页");
+      const returned = [...page1.items, ...page2.items].map((item) => String((item as { version_id?: string }).version_id)).sort();
+      assert.deepEqual(returned, [first.versionId, second.versionId].sort(), "两页返回的正是两条可见版本，没有第三条");
       snapshot = await usage();
       assert.deepEqual({ first: snapshot.get(first.versionId)?.hits, second: snapshot.get(second.versionId)?.hits },
         { first: 1, second: 1 }, "翻页只计当页：两条各命中一次");
