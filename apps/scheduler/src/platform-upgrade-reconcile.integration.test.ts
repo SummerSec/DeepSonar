@@ -194,6 +194,8 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
         await settleAttemptTerminal(kernel, job, "failed", { reason: "fixture terminal" });
         return String(row.id);
       });
+      // 旧判定前提：本 Job 自己的节点确实存在（这样旧规则才会判成已送达）
+      await db`UPDATE canvas_nodes SET job_id=${job} WHERE id=${factNode.id}`;
       const [effectRow] = await db`SELECT id FROM job_attempt_effects WHERE attempt_id=${attemptId} AND effect_id=${effectId}`;
       assert.ok(effectRow?.id, "本轮必须存在待查的广播效果");
       const effectPk = String(effectRow.id);
@@ -205,19 +207,70 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,payload_sha256)
         VALUES(${randomUUID()},${canvas},${job},${String(factNode.id)},${job},${attemptId},${effectId},'fact','planned',repeat('a',64))`;
       assert.equal((await apply()).status, "unknown", "节点存在但本次广播未送达不得结算");
-      // 旧判定前提：本 Job 自己的节点确实存在（这样旧规则才会判成已送达）
-      await db`UPDATE canvas_nodes SET job_id=${job} WHERE id=${factNode.id}`;
       // 反例同样要在单 Job 入口成立：只看本次广播的送达回执，不看节点存在性
       await reconcileJobEffects(migration, job, "fixture-1446-bc-single");
       assert.equal((await effect(effectPk)).status, "unknown", "单 Job 入口也不得用节点存在性结算");
-      // 送达证据到位（injected + delivered_at）才结算      // 在线中断入口同样只用本次广播的送达回执：未送达时不得结算
+      // 送达证据到位（injected + delivered_at）才结算      // 在线中断入口用「另建的仍 active 的 pending 投递」验证 pending → unknown，
+      // 不能用上面终态后的记录串验（那样即使中断入口什么都没处理也会通过）。
+      const interruptJob = randomUUID();
+      const interruptCanvas = `ic-${interruptJob.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${interruptJob},${project},'explore','running','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${interruptCanvas},${project},'interrupt canvas')`;
+      const [interruptNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status,job_id)
+        VALUES(${randomUUID()},${interruptCanvas},'fact','事实','unverified',${interruptJob}) RETURNING id`;
+      const interruptEffectId = `n${String(interruptNode.id)}:${interruptJob}:1`;
+      let interruptEffectPk = "";
+      const interruptAttempt = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, interruptJob);
+        assert.ok(
+          await beginEffect(kernel, String(row.id), { effectId: interruptEffectId, kind: "canvas_delivery" }),
+          "中断用例的投递效果必须登记成功",
+        );
+        const [pending] = await db`SELECT id, status FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${interruptEffectId}`;
+        assert.equal(String(pending?.status), "effect_pending", "调用中断入口之前必须仍未结算");
+        interruptEffectPk = String(pending.id);
+        return String(row.id);
+      });
       const interrupted = await settleInterruptedEffects(
         migration as unknown as AttemptDatabase,
-        attemptId,
+        interruptAttempt,
         { preservePendingGatewayRequests: true },
       );
-      assert.equal(interrupted.settled, 0, "中断入口不得凭节点存在性结算投递");
-      assert.equal((await effect(effectPk)).status, "unknown", "中断入口不得用节点存在性结算");
+      assert.ok(interrupted.unknown >= 1, "中断入口必须实际处理到这条待结算投递");
+      assert.equal((await effect(interruptEffectPk)).status, "unknown", "中断入口不得凭节点存在性结算");
+
+      // 对照：同一条中断入口，在有本轮送达回执时必须结算为 delivered。
+      const deliveredJob = randomUUID();
+      const deliveredCanvas = `dc-${deliveredJob.slice(0, 8)}`;
+      await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${deliveredJob},${project},'explore','running','{}')`;
+      await db`INSERT INTO canvases(id,project_id,title) VALUES(${deliveredCanvas},${project},'delivered canvas')`;
+      const [deliveredNode] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,verification_status,job_id)
+        VALUES(${randomUUID()},${deliveredCanvas},'fact','事实','unverified',${deliveredJob}) RETURNING id`;
+      const deliveredEffectId = `n${String(deliveredNode.id)}:${deliveredJob}:1`;
+      let deliveredEffectPk = "";
+      const deliveredAttempt = await db.begin(async (tx) => {
+        const kernel = tx as unknown as AttemptDatabase;
+        const row = await createAttempt(kernel, deliveredJob);
+        assert.ok(
+          await beginEffect(kernel, String(row.id), { effectId: deliveredEffectId, kind: "canvas_delivery" }),
+          "对照用例的投递效果必须登记成功",
+        );
+        const [pending] = await db`SELECT id FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${deliveredEffectId}`;
+        deliveredEffectPk = String(pending.id);
+        await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,delivered_at,payload_sha256)
+          VALUES(${randomUUID()},${deliveredCanvas},${deliveredJob},${String(deliveredNode.id)},${deliveredJob},${String(row.id)},${deliveredEffectId},'fact','injected',now(),${"a".repeat(64)})`;
+        return String(row.id);
+      });
+      const delivered = await settleInterruptedEffects(
+        migration as unknown as AttemptDatabase,
+        deliveredAttempt,
+        { preservePendingGatewayRequests: true },
+      );
+      assert.ok(delivered.settled >= 1, "有本轮回执时中断入口必须结算");
+      const deliveredAfter = await effect(deliveredEffectPk);
+      assert.equal(deliveredAfter.status, "settled", "有回执的投递必须结算为 settled");
+      assert.equal(String(deliveredAfter.settlement_json?.outcome), "delivered");
 
       await db`UPDATE canvas_broadcasts SET delivery_status='injected', delivered_at=now() WHERE effect_id=${effectId} AND attempt_id=${attemptId}`;
       const settled = await apply();
