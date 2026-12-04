@@ -287,6 +287,16 @@ Gateway 的请求次数额度在 Job 锁内跨 token/Attempt 累计；撤销/过
 
 `GET /jobs/:id/evidence/runtime` 是 Management 只读接口，沿用 `tasks:read` 和项目/Job 鉴权，不新增 Control operation。严格 query 选择 `path/attempt_id/sha256`、可选 RFC 6901 `pointer` 和返回值 `bytes` 校验；仅读取该 Job manifest 的对应 Attempt RPC 文件。先校验不可变源长度/hash，再完整脱敏、选值；`value` 保持类型，`source` 与返回值 hash/字节范围明确分离。未知字段、源冲突、Pointer/字节/预算/本地可见性错误返回稳定 `PI_RPC_*`，忙返回可审查拒绝，不以预览降级成成功。既有证据列表/下载按需访问，无新开关、通知或自动大输入。完整字段见 [OpenAPI](../../apps/scheduler/src/openapi.ts) 和 [Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)，最终 SHA Actions 待验。
 
+### 完成的 commit 阶段与接受判定同源（#1457）
+
+`mark_job_done` 的接受判定与 `done` 事件落地的 commit 门槛必须用同一份「什么算完成阻塞」谓词：
+`gateway_model_request` 且 `settlement_json.result='unknown_effect'`、用量账本 `settlement_status='unknown'`、
+`source IN ('gateway_error','gateway_response','gateway_stream')` 且 token/request_no/workload 与效果资源身份一致时，
+属**用量待核实**，不构成完成阻塞；其它 `status='unknown'` 的效果仍然阻塞，接受与关卡两侧都不放行。
+
+只接受不落地（回执 `persisted_deferred` 但没有 `done` 事件）与「没有回执」是两种不同失败：诊断措辞必须区分，
+前者指向 commit 阶段未执行及其证据，后者才说未观察到完成提交；两种情况都不得更换幂等键重放或重置额度。
+
 ## 稳定错误和 RepairFeedback
 
 #951 候选在实际 `executeReal` 运行结束后的本地缺 done 路径使用 `AGENT_COMPLETION_UNOBSERVED`；原 runner/语义错误仍保留原错误对象/分类。诊断写入现有 Job Evidence stream，由既有项目/Job 权限读取，不增加公开 transcript/工具输入或新恢复接口。原控制回执按 Job/Attempt/snapshot/receipt identity 验证后只投影元数据；接纳或 done 事件存在不表示最终 Job 成功，读取不可用不表示无提案、零用量或可重放。终态 token 失效后应由有权用户通过既有 Job 详情/证据检查，不建议猜测新 token/key。详细字段及候选待验范围见[完成失败诊断](../AGENT_REPAIR_LIFECYCLE.md#完成失败诊断候选951)。

@@ -48,6 +48,34 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       const get = (key: string) => app.inject({ method: "GET", url: `${endpoint}?receipt_key=${key}`, headers });
       return { grant, jobId, attemptId: String(attempt.id), calls, post, get, endpoint, headers };
     };
+    // #1457：用量待核实的 gateway 请求不阻塞 done 事件提交；其他 unknown effect 仍然阻塞。
+    await t.test("#1457 用量待核实不阻塞 commit，真实未知效果仍然阻塞", async () => {
+      const usageRunner = await setup();
+      const [token] = await sql`INSERT INTO job_tokens(job_id,project_id,token_prefix,token_hash,max_requests,expires_at)
+        VALUES(${usageRunner.jobId},${projectId},${"fixture-" + randomUUID()},${"hash-" + randomUUID()},10,now()+interval '1 hour') RETURNING id`;
+      const effectId = "gateway_model_request:1";
+      await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status,
+          resource_identity_json,intent_json,settlement_json)
+        VALUES(${usageRunner.attemptId},${usageRunner.jobId},${effectId},'gateway_model_request','unknown',
+          ${sql.json({ job_token_id: String(token.id), request_no: 1 })},${sql.json({ workload: "main" })},
+          ${sql.json({ result: "unknown_effect" })})`;
+      await sql`INSERT INTO job_usage_ledger(job_id,project_id,attempt_id,job_token_id,effect_id,request_no,
+          provider,settlement_status,source,workload)
+        VALUES(${usageRunner.jobId},${projectId},${usageRunner.attemptId},${token.id},${effectId},1,
+          'openai','unknown','gateway_error','main')`;
+      const accepted = await usageRunner.post(randomUUID(), 0, { summary: "用量待核实" });
+      assert.equal(accepted.statusCode, 200, accepted.body);
+      assert.equal(accepted.json().accepted, true, accepted.body);
+      assert.equal(usageRunner.calls.commit, 1, "已接受回执后必须执行 commit 阶段以落地 done 事件");
+
+      const blockedRunner = await setup();
+      await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+        VALUES(${blockedRunner.attemptId},${blockedRunner.jobId},'external_write:1','external_write','unknown')`;
+      const blocked = await blockedRunner.post(randomUUID(), 0, { summary: "真实未知效果" });
+      assert.notEqual(blocked.statusCode, 200, blocked.body);
+      assert.equal(blockedRunner.calls.commit, 0, "真实未知效果不得落地 done 事件");
+    });
+
     await t.test("HTTP input errors share actionable feedback and current state stays separate from immutable receipts", async () => {
       const runner = await setup();
       for (const headers of [runner.headers, { ...runner.headers, "idempotency-key": "invalid" },
