@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from "./schema-version.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -100,7 +101,8 @@ test(
       assert.equal(String(restoredAttachment?.version_id), attachmentVersion, "还原副本必须保留附件引用");
 
       const [after] = await legacy`SELECT version FROM schema_meta WHERE id='global'`;
-      assert.equal(Number(after?.version), 82, "重建后基线必须是 v82");
+      // 基线随主线移动：断言 SCHEMA_VERSION，而不是把某个版本号写死。
+      assert.equal(Number(after?.version), SCHEMA_VERSION, "重建后基线必须是当前 SCHEMA_VERSION");
       const [row] = await legacy`
         SELECT id::text, body, delivery_status, ack_summary, attempt_id,
                delivered_at::text AS delivered_at, acknowledged_at::text AS acknowledged_at
