@@ -1,9 +1,11 @@
 # 运行时镜像发布（Issue #70 Slice B）
 
-> 状态：**运维 as-built；最新正式版 v0.7.1，于 2026-12-03 正式发布（release run 47033610112）；既有 tag 与镜像保持不可变**。
-> 同步日期：2026-12-03
+> 状态：**运维 as-built；最新正式版 v0.7.2，于 2026-12-04 正式发布（release run 47311299859）；既有 tag 与镜像保持不可变**。
+> 同步日期：2026-12-04
 >
 >
+>
+> **v0.7.2 发布结果（2026-12-04）**。候选 base 为 v0.7.1 之后的 main，compare 为 `v0.7.1...v0.7.2`。注释 tag 对象 `5d61dbd0` 解引用到提交 `98f82e58`；发布准备为纯文档 PR #1452（已在 main 上），因此按流程在 `98f82e58` 上手动分发五条门禁并全部成功：ci `47306764604`、chrome-runtime `47306549906`、mobile-runtime `47306564907`、openharmony-runtime `47306579411`、reverse-runtime `47306594024`（首次失败于 egress sidecar `DOCKER::SANDBOX_START_FAILED`，属运行环境抖动，同 SHA 重跑 attempt 2 成功）。Release run `47311299859` 首次尝试即完成发布，GitHub Release 于 `2026-12-04T10:38:41Z` 发布并带 5 个附件（management-skill、reverse-evidence、platform-signature-evidence、两份 runtime-image-registry）。回写 PR #1455 合并为 `86b9c552`，`deploy/.env.example` 读回 `0.7.2`，`deploy/runtime-image-registry.json` 的 platform 为 `0.7.2` / `98f82e58` / schema `82`。schema 由 81 升至 82，非空数据库不会自动迁移，须先备份、验证可还原再按现有手册执行受控重建。
 >
 > **v0.7.1 发布结果（2026-12-03）**。候选 base 为 v0.6.30 之后的 main，compare 为 `v0.6.30...v0.7.1`。注释 tag 对象 `04efefa9` 解引用到提交 `5359de20`；发布准备为纯文档 PR #1426（已在 main 上），因此按流程在 `5359de20` 上手动分发五条门禁并全部成功：ci `47024987666`、chrome-runtime `47025001362`、mobile-runtime `47025014898`、openharmony-runtime `47025032087`、reverse-runtime `47025044956`。Release 工作流 `47033610112` 第一次尝试即完成发布（除该 run 的 `release-writeback` 长尾作业失败外，其余作业全部成功）并发布 GitHub Release（2026-12-03T04:43:04Z，附件 5 个：management-skill、reverse-evidence、platform-signature-evidence、两份 runtime-image-registry JSON）；该 run 的 `release-writeback` job 失败（长尾作业，不参与 run 结论），回写 PR #1428（`bot/sync-runtime-registry-v0.7.1`）经人工批准 ci 后合并为 `38aa5743`，`deploy/.env.example` 与 `deploy/runtime-image-registry.json` 因此变为 0.7.1。schema 与 v0.6.30 同为 **81**（本版无 schema 变更，同基线镜像更新，无需受控重建）。本版主要内容：管理员显式许可的中断后续做（固定内部只读摘要，#1181/#1414）、项目知识按版本评价与可恢复下架（#1321/#1391）、沙箱探活期限内结束且超期成功不写凭据（#1394/#1416）、PTY 断线宿主归因与沙箱创建失败的异步观测（#1339/#1398/#1309/#1400）、调度领取与建单外键的项目行锁兼容回归（#1314/#1399/#1419/#1423）。
 >
