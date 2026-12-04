@@ -16,6 +16,7 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
     import("fastify"), import("../../db.js"), import("./index.js"),
   ]);
   const { createAttempt } = await import("../job-attempt/application.js");
+  const { ingestEvent } = await import("../../core.js");
   const { completionReceiptId, completionDoneEventId } = await import("../event-ingestion/completion-receipt.js");
   const { EventEnvelope, ControlEventEnvelope } = await import("@deepsonar/shared-types");
   const app = Fastify();
@@ -66,10 +67,27 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
           provider,settlement_status,source,workload)
         VALUES(${usageRunner.jobId},${projectId},${usageRunner.attemptId},${token.id},${effectId},1,
           'openai','unknown','gateway_error','main')`;
-      const accepted = await usageRunner.post(randomUUID(), 0, { summary: "用量待核实，等待对账完成" });
+      // 用真实事件写入替身：commit 阶段确实把 done 事件落库，断言因此落在持久行而不是布尔标记上。
+      // 仍不主张 Job 终态：终态由执行器 settle 后判定（executor-real-terminal-race.test.ts 覆盖）。
+      const key = randomUUID(), expectedEventId = completionDoneEventId(key, key);
+      api.registerRuntimeHandler(usageRunner.jobId, async context => {
+        if (context.completionPhase === "prepare") return { completion_prepared: true };
+        if (context.completionPhase === "commit") {
+          usageRunner.calls.commit++;
+          await ingestEvent(usageRunner.jobId, { v: 1, event_id: expectedEventId, type: "done",
+            payload: { summary: "用量待核实后仍落地完成事件" } }, usageRunner.attemptId);
+          return {};
+        }
+        return {};
+      }, ["mark_job_done"]);
+      const accepted = await usageRunner.post(key, 0, { summary: "用量待核实，等待对账完成" });
       assert.equal(accepted.statusCode, 200, accepted.body);
       assert.equal(accepted.json().accepted, true, accepted.body);
       assert.equal(usageRunner.calls.commit, 1, "已接受回执后必须执行 commit 阶段以落地 done 事件");
+      const doneRows = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
+      assert.deepEqual(doneRows.map(row => String(row.event_id)), [expectedEventId], "commit 阶段必须把 done 事件唯一落库");
+      const [partialJob] = await sql`SELECT status FROM jobs WHERE id=${usageRunner.jobId}`;
+      assert.equal(partialJob.status, "running", "回执阶段不负责 Job 终态：终态由执行器 settle 后判定");
 
       const blockedRunner = await setup();
       await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
