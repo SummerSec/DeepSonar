@@ -780,6 +780,7 @@ test("transparent Gateway preserves admitted HTTP requests and responses", { ski
         VALUES(${staleJobId},${projectId},'audit','running',${sql.json({
           name: "audit", agent_cli: "claude-code", credential_id: credentialId, credential_provider: "openai",
           gateway_provider_binding: binding,
+          runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} },
         })},now(),3600)`;
       // 两枚凭据都在 Job 活跃时铸造：一枚属于上一轮（迟到者），一枚属于新一轮。
       const stale = await gateway.mintJobToken({ jobId: staleJobId, projectId, credentialId, maxRequests: 0, maxTokens: 0 });
