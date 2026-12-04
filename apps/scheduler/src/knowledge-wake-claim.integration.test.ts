@@ -180,8 +180,26 @@ if (!testDatabaseUrl) {
       assert.equal(statuses.get(cancelledJob), "cancelled", "已取消的 Job 不能被重新启动");
       assert.equal(statuses.get(unknownJob), "claimed", "结果不明的 Job 保持原状态，不能开新一轮");
 
+      // 撤权：活动画布上原本有资格的到期 Job，冻结的运行镜像被撤销后取消，重连后的定时不得再启动它。
+      const revokedJob = await addJob({ status: "pending" });
+      const revokedVersion = randomUUID();
+      await sql`UPDATE jobs SET agent_snapshot_json = ${sql.json({
+        ...snapshot, runtime_image: { runtime_image_version_id: revokedVersion },
+      })} WHERE id = ${revokedJob}`;
+      const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/index.js");
+      const cancelledByRevocation = await createSqlJobLifecycleApplication(sql)
+        .cancelJobsForRuntimeImageVersion(revokedVersion, "运行镜像已撤销");
+      assert.equal(cancelledByRevocation.length, 1, "撤销必须取消冻结在这版镜像上的 pending Job");
+      clearScheduleWake();
+      await refreshScheduleWakeFromDb({ kickDueTasks: true });
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      const [revokedRow] = await sql`SELECT status FROM jobs WHERE id = ${revokedJob}`;
+      assert.equal(revokedRow?.status, "cancelled", "撤销后的 Job 不能被重连的定时重新启动");
+      const revokedAttempts = await sql`SELECT id FROM job_attempts WHERE job_id = ${revokedJob}`;
+      assert.equal(revokedAttempts.length, 0, "被撤销的 Job 不得产生 Attempt");
+
       const attempts = await sql`SELECT id,job_id FROM job_attempts
-        WHERE job_id = ANY(${sql.array([...guarded, eligibleJob])}::uuid[])`;
+        WHERE job_id = ANY(${sql.array([...guarded, revokedJob, eligibleJob])}::uuid[])`;
       assert.equal(attempts.filter((row) => String(row.job_id) === unknownJob).length, 1,
         "结果不明的 Job 只能有原来那一个 Attempt");
       for (const row of attempts) {
