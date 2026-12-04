@@ -1649,11 +1649,15 @@ export async function drainNonGateVerifies(
         AND f.id = j.finding_id
         AND NOT (lower(f.severity) = ANY(${gate}))
       RETURNING j.id, j.finding_id`;
-    for (const row of cancelled) await archiveTerminalSnapshot(tx as unknown as typeof sql, String(row.id));
+    for (const row of cancelled) {
+      const owner = tx as unknown as typeof sql;
+      await archiveTerminalSnapshot(owner, String(row.id));
+      await revokeJobTokensInTransaction(owner, String(row.id), "drain-priority");
+      await revokeJobCapabilityTokens(String(row.id), "drain-priority", owner);
+    }
     return cancelled;
   });
   for (const row of rows) {
-    await revokeJobCapabilityTokens(row.id as string, "drain-priority").catch(() => {});
     await db`
       UPDATE canvas_nodes SET status = 'cancelled', updated_at = now()
       WHERE job_id = ${row.id as string} AND node_type = ANY(${["job", "intent"]})`;

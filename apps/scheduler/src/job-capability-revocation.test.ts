@@ -16,34 +16,9 @@ test("terminal paths revoke gateway and platform capability tokens together", as
       capability: "revokeJobCapabilityTokens(jobId, `job_${status}`, tx)",
     },
     {
-      file: "./reaper.ts",
-      gateway: 'revokeJobTokens(jobId, "reaper")',
-      capability: 'revokeJobCapabilityTokens(jobId, "reaper")',
-    },
-    {
-      file: "./reconcile.ts",
-      gateway: 'revokeJobTokens(jobId, "orphan_reconcile")',
-      capability: 'revokeJobCapabilityTokens(jobId, "orphan_reconcile")',
-    },
-    {
-      file: "./domains/job-control/routes.ts",
-      gateway: 'revokeJobTokens(id, "cancelled")',
-      capability: 'revokeJobCapabilityTokens(id, "cancelled")',
-    },
-    {
-      file: "./domains/job-control/routes.ts",
-      gateway: 'revokeJobTokens(jobId, "cancelled")',
-      capability: 'revokeJobCapabilityTokens(jobId, "cancelled")',
-    },
-    {
-      file: "./domains/project-task/routes.ts",
-      gateway: 'revokeJobTokens(id, "cancelled")',
-      capability: 'revokeJobCapabilityTokens(id, "cancelled")',
-    },
-    {
-      file: "./domains/runtime-image/routes.ts",
-      gateway: 'revokeJobTokens(job.id as string, "runtime_image_revoked")',
-      capability: 'revokeJobCapabilityTokens(job.id as string, "runtime_image_revoked")',
+      file: "./domains/job-lifecycle/application.ts",
+      gateway: "revokeJobTokensInTransaction(tx, jobId, revokeReason)",
+      capability: "revokeJobCapabilityTokens(jobId, revokeReason, tx)",
     },
     {
       file: "./dispatcher.ts",
@@ -59,10 +34,16 @@ test("terminal paths revoke gateway and platform capability tokens together", as
   }
 });
 
+test("终态凭据由事务所有者吊销，异步清理不能按 Job 误撤下一轮", async () => {
+  const adapters = ["./reaper.ts", "./reconcile.ts", "./domains/job-control/routes.ts",
+    "./domains/project-task/routes.ts", "./domains/runtime-image/routes.ts"];
+  for (const file of adapters) assert.doesNotMatch(await source(file), /revokeJob(?:Capability)?Tokens\(/u, file);
+});
+
 test("priority-drain cancellation revokes platform capability tokens", async () => {
   const body = await source("./core.ts");
   assert.ok(body.includes("UPDATE jobs j SET status = 'cancelled'"));
-  assert.ok(body.includes('revokeJobCapabilityTokens(row.id as string, "drain-priority")'));
+  assert.ok(body.includes('revokeJobCapabilityTokens(String(row.id), "drain-priority", owner)'));
 });
 
 test("dispatcher finally revokes gateway and platform capability tokens together", async () => {

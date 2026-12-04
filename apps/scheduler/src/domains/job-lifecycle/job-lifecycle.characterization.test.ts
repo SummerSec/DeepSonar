@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import test from "node:test";
 import {
   allowedSourcesForTarget,
@@ -38,6 +40,24 @@ test("characterization fixtures preserve claim, execution, recovery, and termina
   for (const status of recoveryStatuses) {
     assert.deepEqual(allowedSourcesForTarget("pending").includes(status), true);
   }
+});
+
+test("Scheduler 的 Job 状态写入只属于已登记的领域", () => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const writers = new Set<string>();
+  const assignments = /\bUPDATE\s+(?:public\.)?jobs(?:\s+(?:AS\s+)?\w+)?\s+SET\s+([\s\S]*?)(?=\bWHERE\b|\bFROM\b|\bRETURNING\b|\x60|;|$)/giu;
+  for (const relative of readdirSync(root, { recursive: true, encoding: "utf8" })) {
+    if (!relative.endsWith(".ts") || /(?:test|fixture)/iu.test(relative)) continue;
+    const source = readFileSync(join(root, relative), "utf8");
+    for (const [, set] of source.matchAll(assignments)) {
+      if (/(?:^|,)\s*status\s*=|^\$\{(?:tx|sql|db)\(/iu.test(set!)) writers.add(relative.replaceAll("\\", "/"));
+    }
+  }
+  // 语义终态与优先级取消、人工等待、过期且未领取的恢复请求、生命周期各有独立准入。
+  assert.deepEqual([...writers].sort(), [
+    "core.ts", "domains/event-ingestion/side-effects.ts", "domains/job-attempt/recovery.ts",
+    "domains/job-lifecycle/application.ts",
+  ], "新增直接写状态的模块需要登记归属，并提供对应的故障与竞态回归");
 });
 
 test("legacy recovery exceptions are modeled behind the lifecycle application seam", () => {

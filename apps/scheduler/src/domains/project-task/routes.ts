@@ -23,7 +23,6 @@ import {
 } from "../../core.js";
 import { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
-import { revokeJobTokens } from "../../gateway.js";
 import { runner } from "../../runtime.js";
 import { recoverCancelledDerivedJob } from "../job-control/recovery.js";
 import {
@@ -49,7 +48,6 @@ import {
 } from "../device/index.js";
 import { freezeSnapshotEnvironment } from "../../snapshot-environment.js";
 import { recordJobSharedAssets } from "../shared-assets/index.js";
-import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
 import { runtimeImageHttpError } from "../../runtime-images.js";
 import { projectJobProviderFields, projectJobSnapshot } from "../credential/projection.js";
 import {
@@ -263,7 +261,7 @@ async function cancelCanvasJobsInTransaction(tx: any, canvasId: string): Promise
 }
 
 /**
- * Sandbox destroy, token revocation, device lease release and derived-job recovery are
+ * Sandbox destroy, device lease release and derived-job recovery are
  * external effects, not rows: a rollback cannot undo them. They run only after the
  * caller's transaction committed, so a refused delete never tears down a runner first.
  */
@@ -274,8 +272,6 @@ async function settleCancelledCanvasJobs(cancelled: JobLifecycleRow[]): Promise<
     if (job.sandbox_id) {
       await runner.destroy({ sandboxId: job.sandbox_id as string }).catch(() => {});
     }
-    await revokeJobTokens(id, "cancelled").catch(() => {});
-    await revokeJobCapabilityTokens(id, "cancelled").catch(() => {});
     await releaseDeviceLeasesForJobQuietly(id, "cancelled");
     await recoverCancelledDerivedJob(job, "task archived/deleted").catch(() => {});
   }
