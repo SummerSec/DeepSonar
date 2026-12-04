@@ -16,7 +16,7 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
     import("fastify"), import("../../db.js"), import("./index.js"),
   ]);
   const { createAttempt } = await import("../job-attempt/application.js");
-  const { finalizeJob, ingestEvent } = await import("../../core.js");
+  const { ingestEvent } = await import("../../core.js");
   const { completionReceiptId, completionDoneEventId } = await import("../event-ingestion/completion-receipt.js");
   const { EventEnvelope, ControlEventEnvelope } = await import("@deepsonar/shared-types");
   const app = Fastify();
@@ -99,9 +99,8 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       const [usageRow] = await sql`SELECT settlement_status FROM job_usage_ledger
         WHERE job_id=${usageRunner.jobId} AND effect_id=${effectId}`;
       assert.equal(usageRow.settlement_status, "unknown", "完成放行不得改写用量待核实状态");
-      // 边界拆开说清：事件写入后走真实结算入口，Job 与对应 Attempt 都必须 succeeded。
-      await sql.begin(tx => finalizeJob(tx as unknown as typeof sql, usageRunner.jobId, "succeeded",
-        { summary: "用量待核实，等待对账完成" }));
+      // 不手动结算：真实 done 分支已经在同一事务里 finalizeJob（side-effects 的 done 处理），
+      // 手动再结算会掩盖「记了事件但没自然结算」的回归，所以只断言自然结算后的持久终态。
       const [settledJob] = await sql`SELECT status FROM jobs WHERE id=${usageRunner.jobId}`;
       const [settledAttempt] = await sql`SELECT status FROM job_attempts WHERE id=${usageRunner.attemptId}`;
       assert.equal(settledJob.status, "succeeded", "结算后 Job 必须是 succeeded");
