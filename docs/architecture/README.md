@@ -29,7 +29,7 @@
 | [追溯矩阵](traceability.md) | 需求如何对应视图、决策、代码和验收？ |
 | [ADR 索引](adr/README.md) | 哪些取舍仍生效？哪些决定已被取代？ |
 
-平台故障隔离见 [NFR-REL-009](01-system-specification.md#nfr-rel-009-平台故障隔离)和[完成回执专题](../REPAIR_FEEDBACK_DONE_REPAIR.md)。
+平台停止与唤起的决定权见[故障隔离矩阵](03-constraints-and-principles.md#谁能停止执行谁负责再次唤起)，平台故障隔离需求见 [NFR-REL-009](01-system-specification.md#nfr-rel-009-平台故障隔离)和[完成回执专题](../REPAIR_FEEDBACK_DONE_REPAIR.md)。
 
 ## 2. 权威归属与迁移表
 
