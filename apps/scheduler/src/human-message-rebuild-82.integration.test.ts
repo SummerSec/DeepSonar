@@ -33,6 +33,8 @@ test(
     const backupUrl = new URL(baseUrl!);
     backupUrl.pathname = `/${backupName}`;
     const backup = postgres(backupUrl.toString(), { max: 1 });
+    // finally 里要恢复，所以必须在 try 之外声明
+    const previousDatabaseUrl = process.env.DATABASE_URL;
     try {
       const legacySql = execFileSync("git", ["show", "v0.7.1:database/schema.sql"], {
         encoding: "utf8",
@@ -71,7 +73,6 @@ test(
         VALUES(${message},${attachmentVersion},'a.txt',${`/workspace/.deepsonar/inbox/${message}/a.txt`}::text,${sha},12)`;
 
       // pg_dump 走 DATABASE_URL（见 #770 演练），必须指向本次演练库，否则备份会是外层库（已是最新基线）
-      const previousDatabaseUrl = process.env.DATABASE_URL;
       process.env.DATABASE_URL = url.toString();
       const result = await rebuildSchemaOnReservedSession(
         () => legacy.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
