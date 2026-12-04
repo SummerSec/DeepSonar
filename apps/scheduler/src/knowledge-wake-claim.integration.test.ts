@@ -10,6 +10,49 @@ if (!testDatabaseUrl) {
     skip: "TEST_DATABASE_URL is not set; refusing to use the scheduler default database",
   }, () => {});
 } else {
+  test("通知连接重建后从数据库恢复提前的定时，不依赖另一条通知", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    const { migrate, sql } = await import("./db.js");
+    const postgres = (await import("postgres")).default;
+    const { armedUntilForTests, bindScheduleWake, listenForJobSchedules, unbindScheduleWake } = await import("./schedule-wake.js");
+    await migrate();
+    const name = "wake-" + randomUUID();
+    const db = postgres(testDatabaseUrl, { connection: { application_name: name } });
+    const project = randomUUID();
+    const canvas = randomUUID();
+    const later = Date.now() + 120_000, earlier = later - 60_000;
+    const schedule = (timestamp: number) => db.json({ schedule: { start_at: new Date(timestamp).toISOString() } });
+    const waitFor = async (predicate: () => boolean) => {
+      const end = Date.now() + 10_000;
+      while (!predicate() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(predicate(), "在期限内应重新装好已持久化的定时器");
+    };
+    let stopListening: (() => Promise<unknown>) | undefined;
+    bindScheduleWake(() => {});
+    try {
+      await db`INSERT INTO projects(id,name) VALUES(${project},'定时重连')`;
+      await db`INSERT INTO canvases(id,project_id,title,target_json,status) VALUES(${canvas},${project},'定时重连',${schedule(later)},'active')`;
+      await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json) VALUES(${randomUUID()},${project},${canvas},'report','pending','{}')`;
+      let registrations = 0;
+      stopListening = listenForJobSchedules(db, () => { registrations++; });
+      await waitFor(() => armedUntilForTests() === later);
+      const [listener] = await db`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+        AND application_name=${name} AND lower(query) LIKE 'listen %'`;
+      assert.ok(listener?.pid, "只中断本用例独享的 LISTEN 连接");
+      await db`UPDATE canvases SET target_json=${schedule(earlier)} WHERE id=${canvas}`;
+      assert.equal(armedUntilForTests(), later);
+      await db`SELECT pg_terminate_backend(${listener.pid})`;
+      await waitFor(() => registrations >= 2 && armedUntilForTests() === earlier);
+    } finally {
+      await stopListening?.();
+      unbindScheduleWake();
+      await db`DELETE FROM jobs WHERE project_id=${project}`;
+      await db`DELETE FROM canvases WHERE project_id=${project}`;
+      await deleteProjectsLeavingAuditShells(sql, [project]);
+      await db.end({ timeout: 2 });
+    }
+  });
+
   test("#1287 知识探测挂住时，两个未来普通任务仍按各自时间被真实领取", async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
@@ -37,10 +80,14 @@ if (!testDatabaseUrl) {
       await schedule(1_000);
       await schedule(2_000);
       const claimed: string[] = [];
+      const owners = new Map<string, string>();
       bindScheduleWake(() => {
         void (async () => {
           try {
-            for (const row of await claimPendingJobs()) claimed.push(row.id);
+            for (const row of await claimPendingJobs()) {
+              claimed.push(row.id);
+              owners.set(row.id, row.attemptId);
+            }
           } catch { /* 领取失败会让下面的断言暴露 */ }
         })();
       });
@@ -58,6 +105,9 @@ if (!testDatabaseUrl) {
       }
       const rows = await sql`SELECT id,status FROM jobs WHERE id = ANY(${sql.array(jobIds)}::uuid[])`;
       for (const row of rows) assert.notEqual(row.status, "pending", `Job ${String(row.id)} 不能还是 pending`);
+      const attempts = await sql`SELECT id,job_id FROM job_attempts WHERE job_id=ANY(${jobIds}::uuid[]) AND status=\'active\'`;
+      assert.equal(attempts.length, jobIds.length);
+      for (const row of attempts) assert.equal(owners.get(String(row.job_id)), row.id);
     } finally {
       setKnowledgeWakeProbeForTests(null);
       clearScheduleWake();

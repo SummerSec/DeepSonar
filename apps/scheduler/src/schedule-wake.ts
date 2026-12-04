@@ -22,6 +22,15 @@ let claimContentionTimer: ReturnType<typeof setTimeout> | null = null;
 let credentialCapacityTimer: ReturnType<typeof setTimeout> | null = null;
 let armedUntilMs: number | null = null;
 let refreshRequestsDueKick = false;
+let dispatcherEpoch = 0;
+let readRetry: ReturnType<typeof setTimeout> | null = null;
+let readRetryMs = 1_000;
+
+function clearReadRetry(): void {
+  if (readRetry) clearTimeout(readRetry);
+  readRetry = null;
+  readRetryMs = 1_000;
+}
 let kick: (() => void) | null = null;
 
 /** #1287：知识唤醒的集合策略查询很重，按最小间隔回库，不再每次刷新都重跑。 */
@@ -54,6 +63,22 @@ export function noteKnowledgeWakeChange(): void {
   refreshGeneration += 1;
 }
 
+/** LISTEN 每次注册后用持久队列重建调度时钟，包括断线期间没有收到通知的期限。 */
+export function listenForJobSchedules(db: typeof sql, onWake: () => void) {
+  let stopped = false;
+  const notify = () => { if (!stopped) onWake(); };
+  const subscription = db.listen("deepsonar_jobs", notify, () => {
+    if (stopped) return;
+    onWake();
+    void refreshScheduleWakeFromDb(undefined, db);
+  });
+  void subscription.catch(error => console.error("[dispatcher] 无法订阅任务通知", error));
+  return () => {
+    stopped = true;
+    return subscription.then(listener => listener.unlisten()).catch(() => {});
+  };
+}
+
 /** Wire the dispatcher kick once at boot to avoid a module cycle. */
 export function bindScheduleWake(kickDispatcher: () => void): void {
   kick = kickDispatcher;
@@ -62,6 +87,11 @@ export function bindScheduleWake(kickDispatcher: () => void): void {
 /** Freeze must also prevent an in-flight refresh from rearming the timer. */
 export function unbindScheduleWake(): void {
   kick = null;
+  dispatcherEpoch++;
+  refreshRequestsDueKick = false;
+  taskRefreshInFlight = knowledgeProbeInFlight = null;
+  noteKnowledgeWakeChange();
+  clearReadRetry();
   clearArmedTimer();
   if (claimContentionTimer) clearTimeout(claimContentionTimer);
   claimContentionTimer = null;
@@ -138,6 +168,7 @@ let knowledgeProbeInFlight: Promise<void> | null = null;
 
 async function refreshTaskDeadlines(db: typeof sql): Promise<void> {
   if (taskRefreshInFlight) return taskRefreshInFlight;
+  const epoch = dispatcherEpoch;
   taskRefreshInFlight = (async () => {
     try {
       // 定时开始属于画布。一个画布里的大量 Job 不能遮住其他画布的期限。
@@ -145,6 +176,8 @@ async function refreshTaskDeadlines(db: typeof sql): Promise<void> {
         SELECT DISTINCT c.target_json #> '{schedule,start_at}' AS start_at
         FROM canvases c WHERE c.status='active' AND c.target_json->'schedule'->>'start_at' IS NOT NULL
           AND EXISTS (SELECT 1 FROM jobs j WHERE j.canvas_id=c.id AND j.status='pending')`;
+      if (epoch !== dispatcherEpoch) return;
+      clearReadRetry();
       const now = Date.now();
       const tasks = scanTaskDeadlines(rows, now);
       // 已经过去的 armedUntilMs 视为没有定时器，避免挡住新装的时间。
@@ -156,9 +189,16 @@ async function refreshTaskDeadlines(db: typeof sql): Promise<void> {
       refreshRequestsDueKick = false;
       if (dueKick) fireKick();
     } catch (error) {
-      console.error("[schedule-wake] task scan failed:", error);
+      if (epoch !== dispatcherEpoch) return;
+      console.error("[schedule-wake] 读取定时任务失败", error);
+      if (kick && !readRetry) {
+        // 只重读持久期限，连续失败逐步降低读频率，成功或停机即撤表。
+        readRetry = setTimeout(() => { readRetry = null; void refreshTaskDeadlines(db); }, readRetryMs);
+        readRetry.unref?.();
+        readRetryMs = Math.min(readRetryMs * 2, 30_000);
+      }
     } finally {
-      taskRefreshInFlight = null;
+      if (epoch === dispatcherEpoch) taskRefreshInFlight = null;
     }
   })();
   return taskRefreshInFlight;
@@ -166,12 +206,14 @@ async function refreshTaskDeadlines(db: typeof sql): Promise<void> {
 
 async function refreshKnowledgeDeadline(): Promise<void> {
   if (knowledgeProbeInFlight) return knowledgeProbeInFlight;
+  const epoch = dispatcherEpoch;
   const generation = refreshGeneration;
   knowledgeProbeInFlight = (async () => {
     let stale = false;
     try {
       const now = Date.now();
       const knowledge = await probeKnowledgeDeadline(now, generation);
+      if (epoch !== dispatcherEpoch) return;
       stale = knowledge.stale;
       const armed = armedUntilMs != null && armedUntilMs > now ? armedUntilMs : null;
       const merged = earlierDeadline(armed, knowledge.nearest);
@@ -180,8 +222,10 @@ async function refreshKnowledgeDeadline(): Promise<void> {
     } catch (error) {
       console.error("[schedule-wake] knowledge probe failed:", error);
     } finally {
-      knowledgeProbeInFlight = null;
-      if (stale || refreshGeneration !== generation) void refreshKnowledgeDeadline();
+      if (epoch === dispatcherEpoch) {
+        knowledgeProbeInFlight = null;
+        if (stale || refreshGeneration !== generation) void refreshKnowledgeDeadline();
+      }
     }
   })();
   return knowledgeProbeInFlight;
@@ -208,9 +252,11 @@ async function probeKnowledgeDeadline(now: number, generation: number):
 /** Scan pending task and knowledge schedules and arm their nearest durable deadline. */
 export async function refreshScheduleWakeFromDb(options?: { kickDueTasks?: boolean },
   db: typeof sql = sql): Promise<void> {
+  const epoch = dispatcherEpoch;
   if (options?.kickDueTasks !== false) refreshRequestsDueKick = true;
   // 普通扫描先跑并且可以独立完成：知识探测再慢也不会挡住下一次普通挂表。
   await refreshTaskDeadlines(db);
+  if (epoch !== dispatcherEpoch) return;
   if (options?.kickDueTasks !== false) {
     // 定时器触发的路径需要尽快返回；知识探测在后台单飞，结果只用于把定时器提前。
     void refreshKnowledgeDeadline();

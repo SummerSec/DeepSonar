@@ -21,7 +21,7 @@ import {
   type DispatchCounts,
 } from "./dispatcher.js";
 import { sql } from "./db.js";
-import { armedUntilForTests, bindScheduleWake, clearScheduleWake, noteClaimContentionWake, noteCredentialCapacityWake, noteScheduleWakeAt, unbindScheduleWake } from "./schedule-wake.js";
+import { armedUntilForTests, bindScheduleWake, clearScheduleWake, noteClaimContentionWake, noteCredentialCapacityWake, noteScheduleWakeAt, refreshScheduleWakeFromDb, setKnowledgeWakeProbeForTests, unbindScheduleWake } from "./schedule-wake.js";
 import { parseConcurrencyRulesPatch } from "./domains/settings/routes.js";
 
 function emptyCounts(): DispatchCounts {
@@ -48,6 +48,54 @@ test("已到期任务保留后续定时器，临近到期的任务按原时间�
     assert.equal(wakes, 1);
     assert.equal(armedUntilForTests(), now + 10);
   } finally { unbindScheduleWake(); }
+});
+
+test("读取定时失败只重读数据库，成功或停机后停止退避", async t => {
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now });
+  let reads = 0, wakes = 0;
+  const db = (async () => {
+    if (++reads < 3) throw new Error("测试读取中断");
+    return [{ start_at: new Date(now - 1).toISOString() }];
+  }) as unknown as typeof sql;
+  bindScheduleWake(() => { wakes++; });
+  setKnowledgeWakeProbeForTests(async () => null);
+  try {
+    await refreshScheduleWakeFromDb(undefined, db);
+    assert.equal(wakes, 0);
+    t.mock.timers.tick(1_000);
+    await new Promise<void>(r => setImmediate(r));
+    assert.equal(reads, 2);
+    t.mock.timers.tick(2_000);
+    await new Promise<void>(r => setImmediate(r));
+    assert.deepEqual([reads, wakes], [3, 1]);
+    t.mock.timers.tick(60_000);
+    assert.equal(reads, 3);
+    reads = 0;
+    await refreshScheduleWakeFromDb(undefined, db);
+    unbindScheduleWake();
+    t.mock.timers.tick(60_000);
+    assert.equal(reads, 1);
+  } finally { unbindScheduleWake(); setKnowledgeWakeProbeForTests(null); }
+});
+
+test("换了 Dispatcher 后，旧查询无法覆盖新时钟", async () => {
+  let resolveOld!: (rows: { start_at: string }[]) => void;
+  const oldRead = new Promise<{ start_at: string }[]>(resolve => { resolveOld = resolve; });
+  const later = Date.now() + 90_000;
+  let wakes = 0;
+  bindScheduleWake(() => {});
+  setKnowledgeWakeProbeForTests(async () => null);
+  try {
+    const stale = refreshScheduleWakeFromDb(undefined, (() => oldRead) as unknown as typeof sql);
+    unbindScheduleWake();
+    bindScheduleWake(() => { wakes++; });
+    await refreshScheduleWakeFromDb(undefined, fakeDb([{ start_at: new Date(later).toISOString() }]));
+    resolveOld([{ start_at: new Date(0).toISOString() }]);
+    await stale;
+    assert.equal(armedUntilForTests(), later);
+    assert.equal(wakes, 0);
+  } finally { unbindScheduleWake(); setKnowledgeWakeProbeForTests(null); }
 });
 
 test("claim contention wake coalesces, stays separate from schedules and stops with Dispatcher", t => {
