@@ -227,7 +227,7 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
           await beginEffect(kernel, String(row.id), { effectId: interruptEffectId, kind: "canvas_delivery" }),
           "中断用例的投递效果必须登记成功",
         );
-        const [pending] = await db`SELECT id, status FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${interruptEffectId}`;
+        const [pending] = await tx`SELECT id, status FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${interruptEffectId}`;
         assert.equal(String(pending?.status), "effect_pending", "调用中断入口之前必须仍未结算");
         interruptEffectPk = String(pending.id);
         return String(row.id);
@@ -256,9 +256,9 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
           await beginEffect(kernel, String(row.id), { effectId: deliveredEffectId, kind: "canvas_delivery" }),
           "对照用例的投递效果必须登记成功",
         );
-        const [pending] = await db`SELECT id FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${deliveredEffectId}`;
+        const [pending] = await tx`SELECT id FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${deliveredEffectId}`;
         deliveredEffectPk = String(pending.id);
-        await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,delivered_at,payload_sha256)
+        await tx`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,delivered_at,payload_sha256)
           VALUES(${randomUUID()},${deliveredCanvas},${deliveredJob},${String(deliveredNode.id)},${deliveredJob},${String(row.id)},${deliveredEffectId},'fact','injected',now(),${"a".repeat(64)})`;
         return String(row.id);
       });
