@@ -185,7 +185,7 @@ if (!testDatabaseUrl) {
       assert.equal(attempts.filter((row) => String(row.job_id) === unknownJob).length, 1,
         "结果不明的 Job 只能有原来那一个 Attempt");
       for (const row of attempts) {
-        assert.ok([unknownJob, eligibleJob].includes(String(row.job_id)),
+        assert.ok(([unknownJob, eligibleJob] as string[]).includes(String(row.job_id)),
           `只有结果不明与有资格的 Job 允许有 Attempt，实际出现 ${String(row.job_id)}`);
       }
     } finally {
