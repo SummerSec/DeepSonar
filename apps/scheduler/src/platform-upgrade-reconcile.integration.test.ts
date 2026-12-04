@@ -171,12 +171,12 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       await scanned();
       assert.equal((await apply()).status, "unknown", "缺少归属证据时保持未知");
       await db`UPDATE human_messages SET attempt_id=${currentAttempt} WHERE id=${message}`;
-      const settled = await apply();
-      assert.equal(settled.status, "settled", "本轮回执必须结算");
-      assert.equal(String(settled.settlement_json?.outcome), "delivered");
-      // #1446 收口②：单 Job 入口与全局入口同口径——已送达回执不得被判成未结算
+      // #1446 收口②：只调用单 Job 入口，前置必须仍为未结算；读回只用只读 effect()，避免 apply() 的全局写入掩盖这一入口。
+      assert.equal((await effect(effectIdRow)).status, "unknown", "单 Job 入口前必须仍为未结算");
       await reconcileJobEffects(migration, job, "fixture-1446-single-job");
-      assert.equal((await apply()).status, "settled", "单 Job 入口不得把已送达回执判成未结算");
+      const settled = await effect(effectIdRow);
+      assert.equal(settled.status, "settled", "单 Job 入口必须按本轮回执结算");
+      assert.equal(String(settled.settlement_json?.outcome), "delivered");
     });
 
     await t.test("#1446 广播回执要求本次 Attempt 绑定与送达证据", async () => {
