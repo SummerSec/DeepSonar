@@ -55,7 +55,7 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
   });
   const connection = { host: parsed.hostname, port: Number(parsed.port || 5432), username: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password), database: name };
   function cli(fields: Record<string, unknown>) {
-    const loader = fileURLToPath(new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url));
+    const loader = new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url).href;
     const entry = fileURLToPath(new URL("./platform-upgrade-reconcile-cli.ts", import.meta.url));
     const run = spawnSync(process.execPath, ["--import", loader, entry], {
       input: JSON.stringify({ schema: RECONCILE_INPUT_SCHEMA, action: "settle", connection, ...fields }), encoding: "utf8", timeout: 20000,
