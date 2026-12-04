@@ -84,7 +84,7 @@ export interface HubOrchestrationApplication {
     job: HubJobRecord,
     terminalStatus: HubCanvasJobTerminalStatus,
     opts?: Pick<HubTriggerOptions, "sourceNodeIds" | "trigger">,
-  ): Promise<"report" | "hub" | "noop">;
+  ): Promise<void>;
   triggerHubFromHumanComment(input: HubHumanCommentInput): Promise<HubHumanCommentResult>;
   triggerCompletionRecovery(tx: HubOrchestrationTransaction, job: HubJobRecord, state: CompletionRecoveryState): Promise<boolean>;
 }
@@ -634,10 +634,10 @@ export function createHubOrchestrationApplication(
     job: HubJobRecord,
     terminalStatus: HubCanvasJobTerminalStatus,
     opts: Pick<HubTriggerOptions, "sourceNodeIds" | "trigger"> = {},
-  ): Promise<"report" | "hub" | "noop"> {
+  ): Promise<void> {
     const canvasId = (job.canvas_id as string | null) ?? null;
-    if (!canvasId || job.type === "report") return "noop";
-    if (!(await ports.lockCanvasForConvergence(tx, canvasId))) return "noop";
+    if (!canvasId || job.type === "report") return;
+    if (!(await ports.lockCanvasForConvergence(tx, canvasId))) return;
 
     // SAFETY: terminal callers pass an open postgres.js TransactionSql from
     // begin/savepoint; the domain's query-handle alias omits its savepoint API.
@@ -646,14 +646,14 @@ export function createHubOrchestrationApplication(
     };
     try {
       // Follow-on admission cannot undo the predecessor's terminal result.
-      return await transaction.savepoint(async (nested) => {
+      await transaction.savepoint(async (nested) => {
         const [root] = await nested`
           SELECT status FROM canvas_nodes
           WHERE canvas_id = ${canvasId} AND node_type = 'root' LIMIT 1`;
-        if (root?.status === "report_failed") return "noop" as const;
+        if (root?.status === "report_failed") return;
         if (root?.status === "analysis_complete" || root?.status === "reporting") {
           await ports.maybeDispatchReport(nested, canvasId);
-          return "report" as const;
+          return;
         }
 
         if (job.type === "hub_reason" && terminalStatus !== "succeeded") {
@@ -666,7 +666,7 @@ export function createHubOrchestrationApplication(
               AND origin.canvas_id = ${canvasId}
               AND r.status = 'pending'
               AND r.requirements_json->>'eligibility' = 'waiting_evidence'`;
-          return "noop" as const;
+          return;
         }
 
         await maybeTriggerHub(nested, job, {
@@ -680,7 +680,6 @@ export function createHubOrchestrationApplication(
           },
           idleWake: true,
         });
-        return "hub" as const;
       });
     } catch (error) {
       if (!(error instanceof ControlInputError) || error.code !== "target_authorization_grant_invalid") throw error;
@@ -690,7 +689,6 @@ export function createHubOrchestrationApplication(
         paused_reason: error.code,
         paused_at: new Date().toISOString(),
       });
-      return "noop";
     }
   }
 
