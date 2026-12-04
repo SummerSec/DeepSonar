@@ -213,7 +213,7 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       // 送达证据到位（injected + delivered_at）才结算      // 在线中断入口同样只用本次广播的送达回执：未送达时不得结算
       const interrupted = await settleInterruptedEffects(
         migration as unknown as AttemptDatabase,
-        currentAttempt,
+        attemptId,
         { preservePendingGatewayRequests: true },
       );
       assert.ok(interrupted.unknown >= 1, "中断入口必须把未送达的投递留在未知");
