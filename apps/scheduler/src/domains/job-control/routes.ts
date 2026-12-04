@@ -32,7 +32,6 @@ import { sql } from "../../db.js";
 import { FINDING_DISPOSITIONS } from "../../finding-disposition.js";
 import { jobProvenance } from "../../import-provenance.js";
 import { readEvidenceManifestOrInflight, readNormalizedStreamPage, readSessionArtifact, SESSION_VIEW_MAX_BYTES } from "../../evidence.js";
-import { revokeJobTokens } from "../../gateway.js";
 import { releaseDeviceLeasesForJobQuietly } from "../device/index.js";
 import { readDeviceBindingDiagnostics } from "../device/binding-diagnostics.js";
 import { readGatewayUpstreamErrors } from "../../gateway-upstream-job-errors.js";
@@ -43,7 +42,6 @@ import { TaskSeedInputError } from "../../task-compose.js";
 import { createSqlJobLifecycleApplication } from "../job-lifecycle/index.js";
 import { recoverCancelledDerivedJob } from "./recovery.js";
 import { projectJobProviderFields, projectJobSnapshot } from "../credential/projection.js";
-import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
 import { projectContextDiagnostics } from "../context/index.js";
 import { readProvisionFailureEvidence } from "../../provision-failure-evidence.js";
 import { readRuntimeProcessEvidence } from "../../runtime-process-evidence.js";
@@ -853,9 +851,6 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         console.error(`[cancel] 沙箱回收失败 ${job.sandbox_id}:`, e);
       });
     }
-    // §6.3：取消即吊销短期模型 Token
-    await revokeJobTokens(id, "cancelled").catch(() => {});
-    await revokeJobCapabilityTokens(id, "cancelled").catch(() => {});
     // 设备租约（#495）：取消即释放，不让设备被终态 Job 占着。
     await releaseDeviceLeasesForJobQuietly(id, "cancelled");
     await sql.begin(async (txRaw) => {
@@ -911,8 +906,6 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       if (job.sandbox_id) {
         await runner.destroy({ sandboxId: job.sandbox_id as string }).catch(() => {});
       }
-      await revokeJobTokens(jobId, "cancelled").catch(() => {});
-      await revokeJobCapabilityTokens(jobId, "cancelled").catch(() => {});
       await releaseDeviceLeasesForJobQuietly(jobId, "cancelled");
       await recoverCancelledDerivedJob(job, reason).catch(() => {});
     }

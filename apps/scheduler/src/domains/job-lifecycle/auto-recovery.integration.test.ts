@@ -332,7 +332,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
   process.env.AGENT_MODE="fake";
   const { withKnowledgeDatabase,seedKnowledgeJob }=await import("../project-knowledge/test-support.js");
   const { persistPreparedJob }=await import("../../job-creation.js");
-  const { createAttempt,beginEffect,settleEffect,updateAttemptSession,updateAttemptResource,settleAttemptTerminal }=await import("../job-attempt/application.js");
+  const { createAttempt,beginEffect,settleEffect,updateAttemptSession,updateAttemptResource }=await import("../job-attempt/application.js");
   const { createSqlJobLifecycleApplication }=await import("./application.js");
   const { recordRuntimeProcessEvidence }=await import("../../runtime-process-evidence.js");
   const { sealPtyCheckpoint,readPtyCheckpoint,readPtyCheckpointMaterial,projectPtyCheckpointSession,PTY_CHECKPOINT_ACTION }=await import("./pty-checkpoint.js");
@@ -572,8 +572,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       // Actual lifecycle terminal writers, not hand-authored successful cleanup.
       await db.begin(async raw=>{
         const locked=raw as unknown as typeof tx;
-        assert.ok(await createSqlJobLifecycleApplication(locked).failExecution(jobId,PTY));
-        assert.ok(await settleAttemptTerminal(locked,jobId,"failed",{reason:"transport"},PTY));
+        assert.ok(await createSqlJobLifecycleApplication(locked).failExecution(jobId,attemptId,PTY,{reason:"transport"}));
       });
       assert.equal(await readPtyCheckpointMaterial(tx,input),null,"terminal label alone is not cleanup");
       assert.equal(await destroyObservedRuntime(tx,{destroy:async()=>{throw new Error("destroy failed");}},{jobId,attemptId,sandboxId}),false);
@@ -674,8 +673,7 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
           }));
           await db.begin(async raw => {
             const write = raw as unknown as typeof tx;
-            assert.ok(await createSqlJobLifecycleApplication(write).failExecution(jobId, PTY));
-            assert.ok(await settleAttemptTerminal(write, jobId, "failed", { reason: "transport" }, PTY));
+            assert.ok(await createSqlJobLifecycleApplication(write).failExecution(jobId, attemptId, PTY, { reason: "transport" }));
           });
           return { jobId, attemptId, sandboxId, sessionId, firstDeadline };
         }

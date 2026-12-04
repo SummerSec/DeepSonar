@@ -1,8 +1,5 @@
 import { sql } from "../../db.js";
 import { patchCanvasConvergence } from "../../core.js";
-import { revokeJobTokensInTransaction } from "../../gateway-token-revocation.js";
-import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
-import { settleAttemptTerminal } from "../job-attempt/application.js";
 import { COMPLETION_REPAIR_LIMIT, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import { createSqlJobLifecycleApplication } from "./application.js";
@@ -85,13 +82,11 @@ export async function stopPlatformBlockedHubs(input: {
         if (accepted.length) return null;
         const code = await readStopCode(tx, String(candidate.id), attemptId, canvas.target_json ?? {});
         if (!code) return null;
-        const stopped = await createSqlJobLifecycleApplication(tx).failExecution(String(candidate.id), code);
+        const stopped = await createSqlJobLifecycleApplication(tx).failExecution(String(candidate.id), attemptId, code,
+          { reason: code, authority: "scheduler" });
         if (!stopped) return null;
         // Normal interruption semantics retain pending/unknown effects as
         // unknown. Resource cleanup below is not provider usage evidence.
-        await settleAttemptTerminal(tx, String(candidate.id), "failed", { reason: code, authority: "scheduler" }, code);
-        await revokeJobTokensInTransaction(tx, String(candidate.id), code);
-        await revokeJobCapabilityTokens(String(candidate.id), code, tx);
         const stop = { authority: "scheduler", code, outcome: "inconclusive", job_id: String(candidate.id), attempt_id: attemptId,
           next_action: code === "plan_objective_stopped" ? "review_objective" : "review_frozen_repair_budget_and_receipts" };
         const [root] = await tx`SELECT id,status FROM canvas_nodes WHERE canvas_id=${candidate.canvas_id} AND node_type='root' FOR UPDATE`;

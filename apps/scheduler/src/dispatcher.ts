@@ -51,7 +51,7 @@ import {
 import { isOfficialRuntimeImageKey, RuntimeImageNotReadyError } from "./runtime-images.js";
 import { noteCopyMarker as noteCopyMarkerForJob } from "./copy-progress-marker.js";
 import { runWithCopyMarkers } from "./copy-progress-wiring.js";
-import { createSqlJobLifecycleApplication } from "./domains/job-lifecycle/index.js";
+import { createSqlJobLifecycleApplication, lockActiveExecution } from "./domains/job-lifecycle/index.js";
 import { pendingCompletionRecoveryClaimTarget } from "./domains/job-attempt/recovery.js";
 import { createAttemptLeaseRenewals, renewCurrentAttemptLease } from "./attempt-lease.js";
 import {
@@ -72,7 +72,6 @@ import {
   registerProvisionCancellation,
   settleEffect,
   settleUnstartedProvisionEffect,
-  settleAttemptTerminal,
   updateAttemptResource,
 } from "./domains/job-attempt/index.js";
 
@@ -604,7 +603,9 @@ function logPlatformClaimsPaused(reason: string | null): void {
  */
 import { nextFairProject, finishFairProjectVisit, advanceFairProjectScan, FAIR_PROJECT_VISITS_PER_TICK, FAIR_PENDING_PAGE_SIZE } from "./dispatch-fairness.js";
 import { logClaimSkip, logClaimStarved } from "./dispatch-claim-diagnostics.js";
-export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCircuitProbe | null }[]> {
+type ClaimedJob = { id: string; attemptId: string };
+
+export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateCircuitProbe | null })[]> {
   let createProbe: CreateCircuitProbe | null = null; // claim-time half-open probe identity
   if (managesHostDockerRuntime()) {
     const disk = await refreshHostDiskPressure();
@@ -654,9 +655,9 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
     }
     createProbe = createCircuitProbeFor(createAdmission); // bound here, not sampled at outcome time
   }
-  type ClaimPage = { claimed: { id: string }[]; more: boolean };
+  type ClaimPage = { claimed: ClaimedJob[]; more: boolean };
   const skippedProjects: string[] = [];
-  const claimedJobs: { id: string; probe: CreateCircuitProbe | null }[] = [];
+  const claimedJobs: (ClaimedJob & { probe: CreateCircuitProbe | null })[] = [];
 
   // Each bounded page commits before discovering another Canvas. Only actual
   // claims consume quota; skipped busy rows cannot reserve the remaining slots.
@@ -722,7 +723,7 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       id: string; priority: number; created_at_key: string;
       canvas_project_id: string | null; canvas_status: string | null;
     };
-    const claimed: { id: string }[] = [];
+    const claimed: ClaimedJob[] = [];
     const projection = tx`
       SELECT j.id, j.project_id, j.canvas_id, j.finding_id, j.type, j.payload_json,
              j.priority, j.created_at::text AS created_at_key, j.agent_snapshot_json,
@@ -801,7 +802,7 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
       if (!(await eligible(job, graphBatch))) continue;
       const row = await lifecycle.claimPendingJob(job.id);
       if (!row) continue;
-      await createOrGetActiveAttempt(
+      const attempt = await createOrGetActiveAttempt(
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         tx as unknown as typeof sql, job.id, attemptSnapshotIdentity(job.agent_snapshot_json), { "deepsonar.job": job.id },
       );
@@ -810,7 +811,7 @@ export async function claimPendingJobs(): Promise<{ id: string; probe: CreateCir
         await tx`UPDATE finding_reports SET status = 'generating', updated_at = now()
           WHERE report_job_id = ${row.id as string} AND status = 'pending'`;
       }
-      claimed.push({ id: row.id as string });
+      claimed.push({ id: row.id as string, attemptId: String(attempt.id) });
       accumulateDispatchCounts([{ ...job, count: 1 }], counts);
     }
     // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
@@ -845,7 +846,7 @@ export async function dispatchOnce(): Promise<number> {
   const stopped = () => dispatcherStopped || dispatcherGeneration !== generation;
   const claimedJobs = await claimPendingJobs();
   for (const job of claimedJobs) {
-    const p = runJob(job.id, job.probe).catch((e) => console.error(`[dispatcher] job ${job.id} 异常:`, e));
+    const p = runJob(job.id, job.attemptId, job.probe).catch((e) => console.error(`[dispatcher] job ${job.id} 异常:`, e));
     inFlight.add(p);
     void p.finally(() => inFlight.delete(p));
   }
@@ -981,13 +982,12 @@ async function retryContextWindowExceededJob(
   return Boolean(retried);
 }
 
-async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = null) {
+async function runJob(jobId: string, attemptId: string, createProbe: CreateCircuitProbe | null = null) {
   let stopLease: (() => void) | null = null;
   let handle: { sandboxId: string } | null = null;
   let sharedAssetsVolumeName: string | null = null;
   let sharedAssetsGeneration: string | undefined;
   let sharedAssetsPreparation: SharedAssetPreparationLease | null = null;
-  let attemptId: string | null = null;
   let provisionEffectId: string | null = null;
   let provisionAttempted = false;
   let lateProvisionExternalUncertain = false;
@@ -997,14 +997,12 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
   let platformCapability: PreparedPlatformCapability | null = null;
   /** 设备租约（#495）：申请到之后必须在 finally 释放，Reaper 兜底过期。 */
   let deviceLease: DeviceLeaseHandle | null = null;
-  const lifecycle = createSqlJobLifecycleApplication();
   try {
     const [job] = await sql`SELECT * FROM jobs WHERE id = ${jobId}`;
     if (!job) return;
     const attempt = await getActiveAttempt(sql, jobId);
-    if (!attempt) throw new Error(`job ${jobId} 缺少持久 Attempt`);
+    if (attempt?.id !== attemptId || attempt.cancel_requested) return;
     activeAttempt = attempt;
-    attemptId = String(attempt.id);
     if (job.type === NATIVE_PLATFORM_STATUS_SUMMARY) {
       nativeStatus = {};
       if (config.runtime.agentMode !== "real") throw new UnauthorizedPtyRecoveryError();
@@ -1080,7 +1078,12 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
         throw createOpenSandboxUploadCircuitError();
       }
     }
-    if (!(await lifecycle.transitionJob(jobId, "provisioning"))) return; // 竞态：已被 cancel/reap
+    const provisioning = await sql.begin(async transaction => {
+      const tx = transaction as unknown as typeof sql;
+      if (!await lockActiveExecution(tx, jobId, attemptId)) return null;
+      return createSqlJobLifecycleApplication(tx).transitionJob(jobId, "provisioning");
+    });
+    if (!provisioning) return;
     const frozenAssets = snapshot.shared_assets ?? [];
     if (useReal && frozenAssets.length > 0) {
       // 拷贝可能远超 provision 预算：只认专用进度标记（普通心跳不得重起预算，#1315）。
@@ -1360,7 +1363,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       SELECT j.status, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
       FROM jobs j WHERE j.id = ${jobId}`;
     const unauthorizedPtyRecovery = e instanceof UnauthorizedPtyRecoveryError;
-    if ((attemptId && current?.latest_attempt_id !== attemptId)
+    if ((current?.latest_attempt_id !== attemptId)
       || (e instanceof SharedAssetLifecycleConflictError && e.reason === "stale_attempt")
       || (e instanceof AggregateError && e.errors.some((error) => error instanceof SharedAssetLifecycleConflictError && error.reason === "stale_attempt"))) {
       if (e instanceof AggregateError) throw e; // Keep failed fencing/settlement visible without writing the newer owner.
@@ -1505,7 +1508,6 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
         },
       });
     }
-    inc("deepsonar_jobs_failed_total", { reason: failureReason });
     // Canvas-first：先锁画布再 fail Job / 写节点 / 推进 Hub，避免和 ingest 交叉成 40P01。
     const failedRow = await sql.begin(async (txRaw) => {
       // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
@@ -1524,18 +1526,16 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
         SELECT j.canvas_id, j.project_id, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
         FROM jobs j WHERE j.id = ${jobId} FOR UPDATE OF j`;
       if (!owner || owner.canvas_id !== canvasId || owner.project_id !== locator?.project_id
-        || (attemptId && owner.latest_attempt_id !== attemptId)) return null;
+        || owner.latest_attempt_id !== attemptId) return null;
       const txLifecycle = createSqlJobLifecycleApplication(tx);
-      const row = await txLifecycle.failExecution(jobId, msg);
-      if (row) {
-        await settleAttemptTerminal(tx, jobId, "failed", { reason: failureReason }, msg);
-      }
+      const row = await txLifecycle.failExecution(jobId, attemptId, msg, { reason: failureReason });
+      if (!row) return null;
       await tx`
         UPDATE canvas_nodes SET status = 'failed', updated_at = now()
         WHERE job_id = ${jobId} AND node_type = ANY(${["job", "intent", "report"]}) AND status IN ('running','pending')`;
-      if (row && !nativeStatus && !unauthorizedPtyRecovery) await advancePlanTaskAfterTerminalJob(tx, jobId);
+      if (!nativeStatus && !unauthorizedPtyRecovery) await advancePlanTaskAfterTerminalJob(tx, jobId);
       // 授权拒绝后保留终态，等待显式处置。
-      if (row && !nativeStatus && !gatewaySnapshotPreflightRejected && !unauthorizedPtyRecovery && row.type !== "report" && canvasId && locator) {
+      if (!nativeStatus && !gatewaySnapshotPreflightRejected && !unauthorizedPtyRecovery && row.type !== "report" && canvasId && locator) {
         await advanceCanvasAfterTerminalJob(
           tx,
           {
@@ -1550,6 +1550,7 @@ async function runJob(jobId: string, createProbe: CreateCircuitProbe | null = nu
       }
       return row;
     });
+    if (failedRow) inc("deepsonar_jobs_failed_total", { reason: failureReason });
     const failed = failedRow ? [failedRow] : [];
     if (failed[0]?.type === "verify_finding") {
       await recoverVerifyJobTerminal(jobId, "failed", msg, { deferHub: gatewaySnapshotPreflightRejected || unauthorizedPtyRecovery }).catch((err) =>
