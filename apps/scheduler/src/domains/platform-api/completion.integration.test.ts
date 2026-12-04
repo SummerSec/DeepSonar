@@ -67,15 +67,19 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
           provider,settlement_status,source,workload)
         VALUES(${usageRunner.jobId},${projectId},${usageRunner.attemptId},${token.id},${effectId},1,
           'openai','unknown','gateway_error','main')`;
-      // 用真实事件写入替身：commit 阶段确实把 done 事件落库，断言因此落在持久行而不是布尔标记上。
-      // 仍不主张 Job 终态：终态由执行器 settle 后判定（executor-real-terminal-race.test.ts 覆盖）。
-      const key = randomUUID(), expectedEventId = completionDoneEventId(key, key);
+      // commit 阶段用真实 ingestEvent 落库 handler 交付的 eventId 与已接受提案摘要；
+      // 断言因此落在持久事件与回执绑定上，而不是布尔标记。
+      const key = randomUUID(), expectedEventId = completionDoneEventId(usageRunner.jobId, key);
+      const delivered: { eventId?: string; summary?: string } = {};
       api.registerRuntimeHandler(usageRunner.jobId, async context => {
         if (context.completionPhase === "prepare") return { completion_prepared: true };
         if (context.completionPhase === "commit") {
           usageRunner.calls.commit++;
-          await ingestEvent(usageRunner.jobId, { v: 1, event_id: expectedEventId, type: "done",
-            payload: { summary: "用量待核实后仍落地完成事件" } }, usageRunner.attemptId);
+          const input = context.input as { summary?: string } | null;
+          delivered.eventId = context.eventId;
+          delivered.summary = input?.summary;
+          await ingestEvent(usageRunner.jobId, { v: 1, event_id: context.eventId, type: "done",
+            payload: { summary: input?.summary ?? "" } }, usageRunner.attemptId);
           return {};
         }
         return {};
@@ -84,10 +88,22 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       assert.equal(accepted.statusCode, 200, accepted.body);
       assert.equal(accepted.json().accepted, true, accepted.body);
       assert.equal(usageRunner.calls.commit, 1, "已接受回执后必须执行 commit 阶段以落地 done 事件");
+      assert.equal(delivered.eventId, expectedEventId, "handler 交付的事件号必须与回执绑定的事件号一致");
+      assert.equal(delivered.summary, "用量待核实，等待对账完成", "落库摘要必须是已接受提案的摘要");
       const doneRows = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
-      assert.deepEqual(doneRows.map(row => String(row.event_id)), [expectedEventId], "commit 阶段必须把 done 事件唯一落库");
-      const [partialJob] = await sql`SELECT status FROM jobs WHERE id=${usageRunner.jobId}`;
-      assert.equal(partialJob.status, "running", "回执阶段不负责 Job 终态：终态由执行器 settle 后判定");
+      assert.deepEqual(doneRows.map(row => String(row.event_id)), [expectedEventId], "done 事件必须唯一且绑定该回执");
+      const replay = await usageRunner.post(key, 0, { summary: "用量待核实，等待对账完成" });
+      assert.equal(replay.json(), accepted.json(), "同 key 重放返回同一回执");
+      const afterReplay = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
+      assert.equal(afterReplay.length, 1, "同 key 重放不得再写 done 事件");
+      const [usageRow] = await sql`SELECT settlement_status FROM job_usage_ledger
+        WHERE job_id=${usageRunner.jobId} AND effect_id=${effectId}`;
+      assert.equal(usageRow.settlement_status, "unknown", "完成放行不得改写用量待核实状态");
+      const [observedJob] = await sql`SELECT status FROM jobs WHERE id=${usageRunner.jobId}`;
+      const [observedAttempt] = await sql`SELECT status FROM job_attempts WHERE id=${usageRunner.attemptId}`;
+      assert.equal(["succeeded", "failed", "timeout", "cancelled", "orphan"].includes(String(observedJob.status)),
+        ["succeeded", "failed", "timeout", "cancelled", "orphan"].includes(String(observedAttempt.status)),
+        "Job 与 Attempt 终态必须一致：" + String(observedJob.status) + "/" + String(observedAttempt.status));
 
       const blockedRunner = await setup();
       await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
