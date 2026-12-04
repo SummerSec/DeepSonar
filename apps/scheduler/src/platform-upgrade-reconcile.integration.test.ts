@@ -282,6 +282,61 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       assert.equal(String(settled.settlement_json?.outcome), "delivered");
     });
 
+    // #1446 r26：直接消息（human_message:<id>）也要有独立的在线中断真库用例——
+    // 本轮回执才结算，缺回执或跨轮回执都保持未知（injected ≠ 已读，也不能跨轮串验）。
+    await t.test("#1446 直接消息：本轮回执才结算，缺回执或跨轮回执保持未知", async () => {
+      const seedMessage = async (status: string, bindOtherAttempt: string | null) => {
+        const job = randomUUID();
+        const canvas = `hm-${job.slice(0, 8)}`;
+        await db`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json) VALUES(${job},${project},'explore','running','{}')`;
+        await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvas},${project},'human message canvas')`;
+        const [node] = await db`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id)
+          VALUES(${randomUUID()},${canvas},'human','人工消息',${job}) RETURNING id`;
+        const message = randomUUID();
+        await db`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,delivery_status,delivered_at,attempt_id)
+          VALUES(${message},${canvas},${String(node.id)},'job',${job},'直接消息正文',${status},
+            ${status === "planned" ? null : new Date()},${bindOtherAttempt})`;
+        const effectId = `human_message:${message}`;
+        let effectPk = "";
+        const attemptId = await db.begin(async (tx) => {
+          const kernel = tx as unknown as AttemptDatabase;
+          const row = await createAttempt(kernel, job);
+          assert.ok(await beginEffect(kernel, String(row.id), { effectId, kind: "canvas_delivery" }), "直接消息效果必须登记成功");
+          const [pending] = await tx`SELECT id, status FROM job_attempt_effects WHERE attempt_id=${String(row.id)} AND effect_id=${effectId}`;
+          assert.equal(String(pending?.status), "effect_pending", "调用中断入口之前必须仍未结算");
+          effectPk = String(pending.id);
+          if (status !== "planned" && bindOtherAttempt === null) {
+            await tx`UPDATE human_messages SET attempt_id=${String(row.id)} WHERE id=${message}`;
+          }
+          return String(row.id);
+        });
+        return { attemptId, effectPk };
+      };
+
+      const bound = await seedMessage("injected", null);
+      const boundResult = await settleInterruptedEffects(migration as unknown as AttemptDatabase, bound.attemptId, {
+        preservePendingGatewayRequests: true,
+      });
+      assert.ok(boundResult.settled >= 1, "本轮已送达的直接消息必须结算");
+      const boundAfter = await effect(bound.effectPk);
+      assert.equal(boundAfter.status, "settled", "有回执的直接消息必须 settled");
+      assert.equal(String(boundAfter.settlement_json?.outcome), "delivered");
+
+      const overdue = await seedMessage("planned", null);
+      const overdueResult = await settleInterruptedEffects(migration as unknown as AttemptDatabase, overdue.attemptId, {
+        preservePendingGatewayRequests: true,
+      });
+      assert.equal(overdueResult.settled, 0, "没有回执的直接消息不得结算");
+      assert.equal((await effect(overdue.effectPk)).status, "unknown", "缺回执必须保持未知");
+
+      const cross = await seedMessage("injected", randomUUID());
+      const crossResult = await settleInterruptedEffects(migration as unknown as AttemptDatabase, cross.attemptId, {
+        preservePendingGatewayRequests: true,
+      });
+      assert.equal(crossResult.settled, 0, "跨轮回执不得结算本轮投递");
+      assert.equal((await effect(cross.effectPk)).status, "unknown", "跨轮回执必须保持未知");
+    });
+
     await t.test("interrupted unknown stays blocked until one audited attestation; repeat and late kernel preserve evidence", async () => {
       await reset();
       const f = await fixture("agent_run", "unknown", false);
