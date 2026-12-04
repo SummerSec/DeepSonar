@@ -174,6 +174,9 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       const settled = await apply();
       assert.equal(settled.status, "settled", "本轮回执必须结算");
       assert.equal(String(settled.settlement_json?.outcome), "delivered");
+      // #1446 收口②：单 Job 入口与全局入口同口径——已送达回执不得被判成未结算
+      await reconcileJobEffects(migration, job, "fixture-1446-single-job");
+      assert.equal((await effect(effectPk)).status, "settled", "单 Job 入口不得把已送达回执判成未结算");
     });
 
     await t.test("#1446 广播回执要求本次 Attempt 绑定与送达证据", async () => {
