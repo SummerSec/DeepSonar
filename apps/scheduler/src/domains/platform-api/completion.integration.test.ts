@@ -51,8 +51,9 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
     // #1457：用量待核实的 gateway 请求不阻塞 done 事件提交；其他 unknown effect 仍然阻塞。
     await t.test("#1457 用量待核实不阻塞 commit，真实未知效果仍然阻塞", async () => {
       const usageRunner = await setup();
-      const [token] = await sql`INSERT INTO job_tokens(job_id,project_id,token_prefix,token_hash,max_requests,expires_at)
-        VALUES(${usageRunner.jobId},${projectId},${"fixture-" + randomUUID()},${"hash-" + randomUUID()},10,now()+interval '1 hour') RETURNING id`;
+      // job_tokens_credential_check：无 credential 的行必须是 revoked；本用例不调用网关，只借 token id 做身份对齐。
+      const [token] = await sql`INSERT INTO job_tokens(job_id,project_id,token_prefix,token_hash,max_requests,expires_at,status)
+        VALUES(${usageRunner.jobId},${projectId},${"fixture-" + randomUUID()},${"hash-" + randomUUID()},10,now()+interval '1 hour','revoked') RETURNING id`;
       const effectId = "gateway_model_request:1";
       await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status,
           resource_identity_json,intent_json,settlement_json)
