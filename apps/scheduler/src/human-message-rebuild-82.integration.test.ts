@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import postgres from "postgres";
@@ -70,7 +72,8 @@ test(
 
       const result = await rebuildSchemaOnReservedSession(
         () => legacy.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
-        { dump: true, keepStaging: true },
+        // 与 #770 演练一致：dumpDir 让备份在破坏性重建之前落盘（dump:true 会在重建之后取，还原就不是 v81 了）
+        { mode: "apply", dumpDir: mkdtempSync(join(tmpdir(), "ds-v82-dump-")), keepStaging: true },
       );
       assert.equal(result.applied, true, "受控重建必须真正执行");
       // 备份/还原证据：真实 pg_dump 产物必须存在，并能原样还原到第二个临时库（仍是 v81）。
@@ -78,7 +81,7 @@ test(
       assert.equal(readFileSync(result.dumpPath).subarray(0, 5).toString(), "PGDMP", "备份文件必须是 pg_dump 归档");
       restoreFindingSourceBackup(backupUrl, result.dumpPath);
       const [restoredMeta] = await backup`SELECT version FROM schema_meta WHERE id='global'`;
-      assert.equal(Number(restoredMeta?.version), 81, "还原副本必须仍是 v81 历史基线");
+      assert.equal(Number(restoredMeta?.version), 81, `还原副本必须仍是 v81 历史基线（实际 ${restoredMeta?.version ?? "无 schema_meta 行"}）`);
       const [restored] = await backup`
         SELECT id::text, body, delivery_status, ack_summary, delivered_at, acknowledged_at
         FROM human_messages WHERE id=${message}`;
