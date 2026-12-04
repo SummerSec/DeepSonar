@@ -50,8 +50,7 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       return { grant, jobId, attemptId: String(attempt.id), calls, post, get, endpoint, headers };
     };
     // #1457：用量待核实的 gateway 请求不阻塞 commit；其他 unknown effect 仍然阻塞。
-    // 本用例的 handler 是替身，只证明「commit 阶段被调用」；`done` 事件的唯一持久化落盘由真实执行器验收
-    // （executor-real-terminal-race.test.ts 与 #1459 的完成专项对照），不用替身在这里冒充端到端。
+    // 使用替身交付完成提案，由真实事件入口结算，再验证旧凭据被拒绝及原回执仍在。
     await t.test("#1457 用量待核实放行 commit 阶段，真实未知效果仍然阻塞", async () => {
       const usageRunner = await setup();
       // job_tokens_credential_check：无 credential 的行必须是 revoked；本用例不调用网关，只借 token id 做身份对齐。
@@ -93,7 +92,11 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       const doneRows = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
       assert.deepEqual(doneRows.map(row => String(row.event_id)), [expectedEventId], "done 事件必须唯一且绑定该回执");
       const replay = await usageRunner.post(key, 0, { summary: "用量待核实，等待对账完成" });
-      assert.deepEqual(replay.json(), accepted.json(), "同 key 重放返回同一回执");
+      assert.equal(replay.statusCode, 401, replay.body);
+      assert.equal(replay.json().error_code, "CAPABILITY_TOKEN_REVOKED");
+      assert.equal(usageRunner.calls.commit, 1, "撤权后的请求不得再次交付");
+      const receipts = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='control_receipt'`;
+      assert.deepEqual(receipts.map(row => String(row.event_id)), [accepted.json().receipt_ref], "终态保留首次接受的唯一回执");
       const afterReplay = await sql`SELECT event_id FROM events WHERE job_id=${usageRunner.jobId} AND type='done'`;
       assert.equal(afterReplay.length, 1, "同 key 重放不得再写 done 事件");
       const [usageRow] = await sql`SELECT settlement_status FROM job_usage_ledger
