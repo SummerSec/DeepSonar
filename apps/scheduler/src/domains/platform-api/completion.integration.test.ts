@@ -64,7 +64,7 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
           provider,settlement_status,source,workload)
         VALUES(${usageRunner.jobId},${projectId},${usageRunner.attemptId},${token.id},${effectId},1,
           'openai','unknown','gateway_error','main')`;
-      const accepted = await usageRunner.post(randomUUID(), 0, { summary: "用量待核实" });
+      const accepted = await usageRunner.post(randomUUID(), 0, { summary: "用量待核实，等待对账完成" });
       assert.equal(accepted.statusCode, 200, accepted.body);
       assert.equal(accepted.json().accepted, true, accepted.body);
       assert.equal(usageRunner.calls.commit, 1, "已接受回执后必须执行 commit 阶段以落地 done 事件");
@@ -72,7 +72,7 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       const blockedRunner = await setup();
       await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
         VALUES(${blockedRunner.attemptId},${blockedRunner.jobId},'external_write:1','external_write','unknown')`;
-      const blocked = await blockedRunner.post(randomUUID(), 0, { summary: "真实未知效果" });
+      const blocked = await blockedRunner.post(randomUUID(), 0, { summary: "真实未知效果，需人工核对" });
       assert.notEqual(blocked.statusCode, 200, blocked.body);
       assert.equal(blockedRunner.calls.commit, 0, "真实未知效果不得落地 done 事件");
     });
