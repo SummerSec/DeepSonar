@@ -1,6 +1,7 @@
 import type { CapabilityPrincipal } from "./tokens.js";
 import { sql } from "../../db.js";
 import { EventRateLimitError } from "../event-ingestion/rate-limit.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { PlatformRuntimeHandlerError, invokeRuntimeHandler } from "./registry.js";
 import { controlPlatformFailure, controlRuntimeRejection } from "./repair.js";
 import { recordCompletionProposal, readCompletionReceipt, completionInputDigest, completionDoneEventId, type CompletionResult } from "../event-ingestion/completion-receipt.js";
@@ -77,8 +78,12 @@ export async function invokeDurableCompletion(input: {
       WHERE a.id=${result.receipt.attempt_id} AND a.job_id=${principal.jobId} AND a.status='active'
       AND NOT a.cancel_requested AND j.status='running' AND j.lease_expires_at>clock_timestamp()
       AND COALESCE(j.execution_deadline_at,j.started_at+j.timeout_sec*interval '1 second')>clock_timestamp()
-      AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e WHERE e.job_id=j.id AND (e.status='unknown'
-        OR (e.status='effect_pending' AND NOT (e.attempt_id=a.id AND e.effect_kind IN ('agent_run','agent_resume')))))`;
+      -- #1457：commit 门槛与接受判定同源；用量待核实的 gateway 请求不构成完成阻塞。
+      AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e
+        LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+          AND l.job_id=e.job_id AND l.project_id=j.project_id
+        WHERE e.job_id=j.id AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(database)})
+          OR (e.status='effect_pending' AND NOT (e.attempt_id=a.id AND e.effect_kind IN ('agent_run','agent_resume')))))`;
     if (active) {
       await invokeRuntimeHandler({ ...context, completionPhase: "commit", completionAttemptId: String(active.id) }).catch(() => {
         // Durable acceptance is not settlement or proof that the original model processed it.

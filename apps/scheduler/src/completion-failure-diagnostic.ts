@@ -4,6 +4,7 @@ import { sql } from "./db.js";
 import type { JobEvidenceWriter } from "./evidence.js";
 import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from "./domains/platform-api/registry.js";
 import { completionDoneEventId, completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
+import { completionUnobservedMessage } from "./completion-unobserved-message.js";
 
 const receiptShape = z.object({
   v: z.literal(1), operation: z.literal("mark_job_done"), idempotency_key: z.string().uuid(),
@@ -80,6 +81,7 @@ export function createCompletionFailureDiagnostics(input: {
 }) {
   let lastTool: Record<string, unknown> | null = null;
   let lastHostRejection: Record<string, unknown> | null = null;
+  let acceptedReceiptEventId: string | null = null;
   let captureState: "not_attempted" | "persisted" | "unavailable" = "not_attempted";
   return {
     observePersisted(event: Record<string, unknown>, evidenceSeq: number) {
@@ -104,6 +106,15 @@ export function createCompletionFailureDiagnostics(input: {
     async capture(reason: { phase: "runner_exception" | "runtime_failure" | "completion_missing";
       host_done_observed: boolean; error_kind?: RealAgentResult["errorKind"]; runner_error_source?: RealAgentResult["runnerErrorSource"] }) {
       const diagnostic = await readCompletionFailureDiagnostic(input, input.database);
+      // #1457：把「回执已接受」与「没有回执」分开，措辞必须与真实证据一致。
+      const acceptanceDb = input.database ?? sql;
+      try {
+        const [accepted] = await acceptanceDb`SELECT event_id FROM events
+          WHERE job_id=${input.jobId} AND attempt_id=${input.attemptId} AND type='control_receipt'
+            AND payload_json->>'operation'='mark_job_done' AND payload_json->>'status'='persisted_deferred'
+          ORDER BY id DESC LIMIT 1`;
+        acceptedReceiptEventId = typeof accepted?.event_id === "string" ? accepted.event_id : null;
+      } catch { acceptedReceiptEventId = null; }
       try {
         await input.writer.appendNormalized({ type: "run.completion_diagnostic", v: 1, ...diagnostic,
           reason, last_persisted_tool: lastTool, last_host_rejection: lastHostRejection });
@@ -111,9 +122,8 @@ export function createCompletionFailureDiagnostics(input: {
       } catch { captureState = "unavailable"; }
     },
     missingCompletionError() {
-      const error = new Error(`AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交。 `
-        + `job=${input.jobId} attempt=${input.attemptId} diagnostic=${captureState}。 `
-        + "检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。不得更换 key 重放或重置额度。");
+      const error = new Error(completionUnobservedMessage({ jobId: input.jobId, attemptId: input.attemptId,
+        diagnostic: captureState, acceptedReceiptEventId }));
       Object.assign(error, { code: "AGENT_COMPLETION_UNOBSERVED" });
       return error;
     },
