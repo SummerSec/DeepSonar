@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { withKnowledgeDatabase } from "./test-support.js";
+import { LocalBlobStore, setSharedAssetBlobStoreForTests } from "../../blob-store/index.js";
+import { createProjectKnowledgeApplication } from "./application.js";
+import { registerKnowledgeBlob, writeKnowledgeBlob } from "./blobs.js";
+import { canonical, sha256 } from "./types.js";
+import { seedKnowledgeJob, withKnowledgeDatabase } from "./test-support.js";
 import { readVersionUsage } from "./routes.js";
 import { recordSearchHits } from "./search-hits.js";
+
+const H = "a".repeat(64);
 
 // #1321：命中记账的真库语义——按精确版本计数、重试不重复、同名不同来源各自计数、旧版本单独回查。
 test("#1321 命中记账按精确版本计数，重试不重复，同名不同来源各自成条", { skip: process.env.TEST_DATABASE_URL ? false : "TEST_DATABASE_URL unset" }, async () => {
@@ -98,5 +107,70 @@ test("#1321 命中记账按精确版本计数，重试不重复，同名不同�
       "外部来源版本即便有权搜索也不计入本投影读取");
     assert.deepEqual(afterRead.usage.get(b1.version_id), { available: true, reads: 0, adoptions: 0, hits: 1 },
       "另一版本仍不串计");
+  });
+});
+
+// #1321 验收：走真实检索/阅读入口（与 Control HTTP 同一个 handler），
+// 只搜到没打开不算阅读；翻页只计当页；同一页重试不重复计数。
+test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试不重复", { skip: process.env.TEST_DATABASE_URL ? false : "TEST_DATABASE_URL unset" }, async () => {
+  await withKnowledgeDatabase(async (db) => {
+    const folder = await mkdtemp(join(tmpdir(), "hits-entry-"));
+    setSharedAssetBlobStoreForTests(new LocalBlobStore(folder));
+    try {
+      const maker = await seedKnowledgeJob(db, undefined, []);
+      const reader = await seedKnowledgeJob(db, maker.projectId, ["search_project_knowledge", "read_project_knowledge"]);
+      const seedItem = async (logicalKey: string, title: string) => {
+        const content = { kind: "memory", logical_key: logicalKey, title, keywords: ["hits-entry"], content: `${title} 正文` };
+        const blob = await writeKnowledgeBlob(db as never, content);
+        await registerKnowledgeBlob(db as never, blob.hash, blob.bytes);
+        const [item] = await db`INSERT INTO project_knowledge_items(project_id,kind,logical_key,title,keywords_json)
+          VALUES(${maker.projectId},'memory',${logicalKey},${title},${db.json(["hits-entry"])}) RETURNING id`;
+        const [version] = await db`INSERT INTO project_knowledge_versions(project_id,item_id,version,content_sha256,creator_job_id,creator_attempt_id,sources_json,governance_hash)
+          VALUES(${maker.projectId},${item!.id},1,${blob.hash},${maker.jobId},${maker.attemptId},'[]'::jsonb,${H}) RETURNING id`;
+        await db`UPDATE project_knowledge_items SET status='active',active_version_id=${version!.id},generation=1 WHERE id=${item!.id}`;
+        return { itemId: String(item!.id), versionId: String(version!.id), hash: blob.hash, title };
+      };
+      const first = await seedItem("hits/first", "命中一");
+      const second = await seedItem("hits/second", "命中二");
+      const entries = [first, second].map((entry, index) => ({ item_id: entry.itemId, owner_project_id: maker.projectId,
+        version_id: entry.versionId, version: 1, kind: "memory", hash: entry.hash, title: entry.title,
+        logical_key: index === 0 ? "hits/first" : "hits/second", keywords: ["hits-entry"] }));
+      await db`UPDATE jobs SET agent_snapshot_json=${db.json({ platform_tools: ["search_project_knowledge", "read_project_knowledge"],
+        project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) } })} WHERE id=${reader.jobId}`;
+      const app = createProjectKnowledgeApplication({ db, governanceHash: H });
+      const base = { jobId: reader.jobId, projectId: reader.projectId, canvasId: reader.canvasId } as const;
+      const search = async (cursor?: string) => app.invoke({ ...base, operationId: "search_project_knowledge",
+        input: { query: "命中", limit: 1, ...(cursor ? { cursor } : {}) },
+        eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+      const usage = async () => (await readVersionUsage(db as never, maker.projectId, [first.versionId, second.versionId])).usage;
+
+      const page1 = await search();
+      assert.equal(page1.items.length, 1, "limit=1 时第一页只返回一条");
+      let snapshot = await usage();
+      const hitFirst = snapshot.get(first.versionId);
+      assert.deepEqual({ reads: hitFirst?.reads, hits: hitFirst?.hits }, { reads: 0, hits: 1 },
+        "只被搜到、没打开：命中 1 次且读取仍为 0");
+
+      const page2 = await search(String(page1.next_cursor));
+      assert.equal(page2.items.length, 1, "翻页返回第二条");
+      snapshot = await usage();
+      assert.deepEqual({ first: snapshot.get(first.versionId)?.hits, second: snapshot.get(second.versionId)?.hits },
+        { first: 1, second: 1 }, "翻页只计当页：两条各命中一次");
+
+      await search(String(page1.next_cursor));
+      snapshot = await usage();
+      assert.deepEqual({ first: snapshot.get(first.versionId)?.hits, second: snapshot.get(second.versionId)?.hits },
+        { first: 1, second: 1 }, "同一页重试不重复计数");
+
+      await app.invoke({ ...base, operationId: "read_project_knowledge",
+        input: { item_ref: first.itemId, version: 1, expected_hash: first.hash },
+        eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+      snapshot = await usage();
+      assert.deepEqual({ reads: snapshot.get(first.versionId)?.reads, hits: snapshot.get(first.versionId)?.hits },
+        { reads: 1, hits: 1 }, "真正打开一次后 reads=1，命中数不因阅读而增加");
+    } finally {
+      setSharedAssetBlobStoreForTests(null);
+      await rm(folder, { recursive: true, force: true });
+    }
   });
 });
