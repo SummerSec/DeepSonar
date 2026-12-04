@@ -205,6 +205,8 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,payload_sha256)
         VALUES(${randomUUID()},${canvas},${job},${String(factNode.id)},${job},${attemptId},${effectId},'fact','planned',repeat('a',64))`;
       assert.equal((await apply()).status, "unknown", "节点存在但本次广播未送达不得结算");
+      // 旧判定前提：本 Job 自己的节点确实存在（这样旧规则才会判成已送达）
+      await db`UPDATE canvas_nodes SET job_id=${job} WHERE id=${factNode.id}`;
       // 反例同样要在单 Job 入口成立：只看本次广播的送达回执，不看节点存在性
       await reconcileJobEffects(migration, job, "fixture-1446-bc-single");
       assert.equal((await effect(effectPk)).status, "unknown", "单 Job 入口也不得用节点存在性结算");

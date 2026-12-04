@@ -12,8 +12,9 @@ const baseUrl = process.env.UPGRADE_SCHEMA_TEST_DATABASE_URL;
 // 确认历史消息、时间戳与附件都保留，且新列只对后续写入生效。
 test(
   "controlled rebuild from the v0.7.1 v81 baseline preserves human message history",
-  { skip: baseUrl ? false : "UPGRADE_SCHEMA_TEST_DATABASE_URL unset" },
   async () => {
+    // 缺失测试库地址必须失败而不是跳过：#1446 收口③ 不允许静默不跑。
+    assert.ok(baseUrl, "UPGRADE_SCHEMA_TEST_DATABASE_URL 未设置，重建演练不得跳过");
     const name = `ds_v82_drill_${randomBytes(8).toString("hex")}`;
     const admin = postgres(baseUrl!, { max: 1 });
     await admin`CREATE DATABASE ${admin(name)}`;
