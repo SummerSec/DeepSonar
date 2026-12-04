@@ -48,8 +48,10 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
       const get = (key: string) => app.inject({ method: "GET", url: `${endpoint}?receipt_key=${key}`, headers });
       return { grant, jobId, attemptId: String(attempt.id), calls, post, get, endpoint, headers };
     };
-    // #1457：用量待核实的 gateway 请求不阻塞 done 事件提交；其他 unknown effect 仍然阻塞。
-    await t.test("#1457 用量待核实不阻塞 commit，真实未知效果仍然阻塞", async () => {
+    // #1457：用量待核实的 gateway 请求不阻塞 commit；其他 unknown effect 仍然阻塞。
+    // 本用例的 handler 是替身，只证明「commit 阶段被调用」；`done` 事件的唯一持久化落盘由真实执行器验收
+    // （executor-real-terminal-race.test.ts 与 #1459 的完成专项对照），不用替身在这里冒充端到端。
+    await t.test("#1457 用量待核实放行 commit 阶段，真实未知效果仍然阻塞", async () => {
       const usageRunner = await setup();
       // job_tokens_credential_check：无 credential 的行必须是 revoked；本用例不调用网关，只借 token id 做身份对齐。
       const [token] = await sql`INSERT INTO job_tokens(job_id,project_id,token_prefix,token_hash,max_requests,expires_at,status)

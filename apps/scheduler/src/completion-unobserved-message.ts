@@ -13,9 +13,9 @@ export interface CompletionUnobservedInput {
 export function completionUnobservedMessage(input: CompletionUnobservedInput): string {
   const head = `job=${input.jobId} attempt=${input.attemptId} diagnostic=${input.diagnostic}`;
   if (input.acceptedReceiptEventId) {
-    return `AGENT_COMPLETION_UNOBSERVED: Scheduler 已接受完成回执，但 done 事件未落地（commit 阶段未执行）。 ${head}`
+    return `AGENT_COMPLETION_UNOBSERVED: Scheduler 已接受完成回执，但未观察到 done 事件落地。 ${head}`
       + ` receipt_event=${input.acceptedReceiptEventId}。`
-      + "读取该回执并核对 commit 阶段为何未执行（拒绝原因、effect 证据、租约或时间预算）；不得更换 key 重放或重置额度。";
+      + "读取该回执，核对 commit 阶段是否被调用、done 事件是否写入以及 Job 持久终态；不得更换 key 重放或重置额度。";
   }
   return `AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交。 ${head}。`
     + "检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。不得更换 key 重放或重置额度。";
