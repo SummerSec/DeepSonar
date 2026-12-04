@@ -132,6 +132,9 @@ test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试�
       };
       const first = await seedItem("hits/first", "命中一");
       const second = await seedItem("hits/second", "命中二");
+      // #1321 评审 r11：目录里没有授权的条目（重建/撤销/受限来源都会落到这一层）
+      // 不会被返回，因此绝不能被记成命中——这是「命中只记录真的返回给调用方的条目」的对照。
+      const invisible = await seedItem("hits/invisible", "命中未授权");
       const entries = [first, second].map((entry, index) => ({ item_id: entry.itemId, owner_project_id: maker.projectId,
         version_id: entry.versionId, version: 1, kind: "memory", hash: entry.hash, title: entry.title,
         logical_key: index === 0 ? "hits/first" : "hits/second", keywords: ["hits-entry"] }));
@@ -161,6 +164,16 @@ test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试�
       snapshot = await usage();
       assert.deepEqual({ first: snapshot.get(first.versionId)?.hits, second: snapshot.get(second.versionId)?.hits },
         { first: 1, second: 1 }, "同一页重试不重复计数");
+
+      const hitsFor = async (versionId: string) => {
+        const [row] = await db`SELECT count(*)::int AS n FROM project_knowledge_search_hits
+          WHERE project_id=${maker.projectId} AND version_id=${versionId}::uuid`;
+        return Number(row?.n ?? 0);
+      };
+      assert.equal(await hitsFor(invisible.versionId), 0, "未进入授权目录的条目不得被记成命中");
+      const [hitTotal] = await db`SELECT count(*)::int AS n FROM project_knowledge_search_hits
+        WHERE project_id=${maker.projectId}`;
+      assert.equal(Number(hitTotal?.n ?? 0), 2, "两页各一条：命中记录总数必须仍为 2");
 
       await app.invoke({ ...base, operationId: "read_project_knowledge",
         input: { item_ref: first.itemId, version: 1, expected_hash: first.hash },
