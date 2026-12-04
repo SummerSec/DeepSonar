@@ -20,7 +20,6 @@ test(
     const url = new URL(baseUrl!);
     url.pathname = `/${name}`;
     const legacy = postgres(url.toString(), { max: 2 });
-    let reserved: Awaited<ReturnType<typeof legacy.reserve>> | null = null;
     try {
       const legacySql = execFileSync("git", ["show", "v0.7.1:database/schema.sql"], {
         encoding: "utf8",
@@ -85,7 +84,6 @@ test(
         SELECT version_id::text FROM human_message_attachments WHERE message_id=${message}`;
       assert.equal(String(attachment?.version_id), attachmentVersion, "附件行必须保留");
     } finally {
-      if (reserved) await reserved.release().catch(() => undefined);
       await legacy.end({ timeout: 5 }).catch(() => undefined);
       await admin`DROP DATABASE ${admin(name)} WITH (FORCE)`;
       await admin.end({ timeout: 5 });
