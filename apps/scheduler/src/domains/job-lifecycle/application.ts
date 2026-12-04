@@ -387,7 +387,7 @@ export function createSqlJobLifecycleApplication(
 
     /**
      * running 但语义事件停摆：lease 心跳单独不能证明 Agent 还在干活。
-     * 在飞 tool.call（payload 或最近一条 tool.call.started 进度）且 lease 仍有效时不判停滞；
+     * 工具标记时间可信且租约有效时，标记与最后一次活动分别检查工具预算；
      * chrome-audit/test/fuzz 另有 per-image stall 下限，避免单条长工具超过全局 900s。
      */
     async reapStalledExecution(stallSec) {
@@ -440,10 +440,6 @@ export function createSqlJobLifecycleApplication(
         // #1304：只认权威信号。payload 的 runtime_activity 由两相无节流写入，而
         // 「最后一条 tool.call.* 事件是否 started」是派生信号：completed 曾被 20s
         // 节流吞掉，97.7% 的 Job 因此被永久判成「有工具在飞」，普通停滞收口 14 天 0 次。
-        // 清理资格与原因归类分开（#1306 评审）：工具超时分支要求有效租约 + 存在工具信号
-        // + 信号自身已超预算；不满足时由普通停滞兜底，旧信号不会让任务永久无人清理。
-        // 时间字段可能来自历史脏数据：用 pg_input_is_valid 校验后再转换，坏值视为
-        // 「没有可信时间」退回 started_at，绝不让整个清理事务因一条坏行回滚。
         // 信号是否存在（不看年龄）：用于把「工具一直没结束」与「完全没产出」分开计数。
         const inflightSignal = tx`(
                 NULLIF(payload_json #>> '{runtime_activity,inflight_tool}', '') IS NOT NULL
@@ -467,17 +463,9 @@ export function createSqlJobLifecycleApplication(
                   WHEN ${parsedMarkerAt} BETWEEN started_at AND now() THEN ${parsedMarkerAt}
                 END
               )`;
-        // 「是否延长等待」：只有 marker 存在 + 可信时间且该时间仍在 in-flight 预算内的行，
-        // 才准许比普通停滞阈值再多等一轮。旧标记（可信但已过预算）或坏值/缺时间一律不延长。
-        const inflightSignalFresh = tx`(
-                ${inflightSignal}
-                AND ${trustedMarkerAt} IS NOT NULL
-                AND ${trustedMarkerAt} + ${inflightBudget} > now()
-              )`;
-        // 先收口挂死工具（独立稳定原因），再走普通停滞判定；已 failed 的行不会在
-        // 第二条 UPDATE 里再次匹配 status='running'。
-        // #1304 跟进：判据从「信号未过预算」改成「信号存在」。信号过期或不可信只说明
-        // 我们不知道它何时停止，仍然是「工具有始无终」，不能被记成普通停滞。
+        // 有归属的工具只走工具预算。普通停滞分支不能用较短的阈值提前结束同一执行。
+        const trackedTool = tx`(${leaseLive} AND ${inflightSignal} AND ${trustedMarkerAt} IS NOT NULL)`;
+        // 两个时钟都超出预算才按工具超时收口。事件静默不能证明进程已经停止。
         const inflightStalled = await tx`
           UPDATE jobs SET status = 'failed', finished_at = now(),
                           error = COALESCE(NULLIF(error, ''), '')
@@ -488,20 +476,19 @@ export function createSqlJobLifecycleApplication(
           WHERE status = 'running'
             AND started_at IS NOT NULL
             AND ${configuredSec}::int > 0
-            AND ${leaseLive}
-            AND ${inflightSignal}
-            -- 「能否确认是工具超时」必须由可信标记时间证明；坏值/缺时间不得写成
-            -- 「已确认工具超时」（#1306 评审）。
-            AND ${trustedMarkerAt} IS NOT NULL
+            AND ${trackedTool}
             -- 刚写入的标记不能立刻算成「工具超时」：标记自身也要超过预算，
             -- 否则一次心跳/新工具启动就会被误记成确认超时（评审 r6）。
             AND ${trustedMarkerAt} + ${inflightBudget} < now()
             AND ${lastActivity} + ${inflightBudget} < now()
-          RETURNING id, sandbox_id`;
+          RETURNING id, sandbox_id, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
+            EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`;
         for (const row of inflightStalled) {
           await archiveTerminalSnapshot(tx, String(row.id));
           await settleAttemptTerminal(tx, String(row.id), "failed",
-            { reason: INFLIGHT_TOOL_STALL_REASON }, INFLIGHT_TOOL_STALL_ERROR);
+            { reason: INFLIGHT_TOOL_STALL_REASON, signal_at: row.signal_at.toISOString(),
+              last_activity_at: row.last_activity_at.toISOString(), budget_sec: row.budget_sec,
+              process_liveness: "unknown" }, INFLIGHT_TOOL_STALL_ERROR);
         }
         const result = await tx`
           UPDATE jobs SET status = 'failed', finished_at = now(),
@@ -513,7 +500,7 @@ export function createSqlJobLifecycleApplication(
             -- #1304 评审：清理资格与原因归类分开。有效租约 + 有工具信号的行属于「工具在飞」：
             -- 未超预算由上面的分支继续等，超预算由上一段记成工具超时；租约过期/为空但留下
             -- 旧信号的行没有 owner 可等，必须由普通停滞兜底，否则永远没人清理。
-            AND NOT (${leaseLive} AND ${inflightSignalFresh})
+            AND NOT ${trackedTool}
           RETURNING id, sandbox_id`;
         for (const row of result) {
           await archiveTerminalSnapshot(tx, String(row.id));

@@ -65,7 +65,8 @@ test("legacy recovery exceptions are modeled behind the lifecycle application se
   assert.match(lifecycleSource, /deepsonar-chrome-fuzz/);
   assert.match(lifecycleSource, /HUB_JOB_STALL_SEC/);
   assert.match(lifecycleSource, /WHEN 'hub_reason'/);
-  assert.match(lifecycleSource, /tool\.call\.started/);
+  // 工具归属取自执行期持久标记，普通停滞须排除已由工具预算接管的行。
+  assert.match(lifecycleSource, /AND NOT \$\{trackedTool\}/);
   assert.match(
     lifecycleSource,
     /GREATEST\([\s\S]*\$\{platformStall\}::int[\s\S]*?\)::int\s*\*\s*interval '1 second'/,

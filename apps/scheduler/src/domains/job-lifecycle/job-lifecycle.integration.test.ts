@@ -463,7 +463,17 @@ if (!testDatabaseUrl) {
       });
       await sql`UPDATE jobs SET started_at = now() - interval '4000 seconds' WHERE id = ${freshMarkerOldSilence}`;
       await createAttempt(sql, freshMarkerOldSilence, { agent_cli: "claude-code" });
+      const progressAfterStart = await insertRunning(null, {
+        payload: { runtime_activity: { inflight_tool: "build", phase: "started", at: new Date(Date.now() - 3900_000).toISOString() } },
+      });
+      await sql`UPDATE jobs SET started_at=now()-interval '4000 seconds' WHERE id=${progressAfterStart}`;
+      const progressAttempt = await createAttempt(sql, progressAfterStart, { agent_cli: "claude-code" });
+      await sql`INSERT INTO events(job_id,attempt_id,event_id,job_seq,type,payload_json,created_at)
+        VALUES(${progressAfterStart},${String(progressAttempt.id)},${randomUUID()},1,'progress','{}',now()-interval '1000 seconds')`;
       const freshReaped = await app.reapStalledExecution(900);
+      assert.ok(!freshReaped.some(row => row.id === progressAfterStart), "工具仍在预算内，普通停滞检查不得提前收口");
+      await sql`UPDATE events SET created_at=now()-interval '3800 seconds' WHERE job_id=${progressAfterStart}`;
+      assert.ok((await app.reapStalledExecution(900)).some(row => row.id === progressAfterStart), "两项时钟都超出预算后必须收口");
       assert.equal(new Set(freshReaped.map((row) => row.id)).has(freshMarkerOldSilence), false,
         "标记时钟仍在预算内（尽管最后一次活动已超预算）时必须继续等待，不能记成工具超时");
       const [freshAttempt] = await sql`SELECT status FROM job_attempts WHERE job_id = ${freshMarkerOldSilence}
@@ -511,10 +521,16 @@ if (!testDatabaseUrl) {
       // 工具超时与普通停滞必须是两个可区分的原因：这条有信号，落工具超时。
       assert.match(String(hungRow.error), /in-flight tool 超出预算/);
       assert.match(String(hungRow.error), /tool=Bash/);
-      const [hungAttempt] = await sql`SELECT status, outcome_json->>'reason' AS reason
+      assert.match(String(hungRow.error), /进程活性未知/);
+      const [hungAttempt] = await sql`SELECT status, outcome_json, outcome_json->>'reason' AS reason
         FROM job_attempts WHERE job_id = ${hungToolAudit} ORDER BY attempt_no DESC LIMIT 1`;
       assert.deepEqual({ status: hungAttempt.status, reason: hungAttempt.reason },
         { status: "failed", reason: "reaper_inflight_tool_stalled" });
+      assert.equal(hungAttempt.outcome_json.process_liveness, "unknown");
+      assert.equal(hungAttempt.outcome_json.budget_sec, 3600);
+      for (const time of [hungAttempt.outcome_json.signal_at, hungAttempt.outcome_json.last_activity_at]) {
+        assert.ok(Date.parse(time) < Date.now() - 3_600_000);
+      }
       // 真的没有工具信号的 Job 才是普通停滞。
       const [independentAttempt] = await sql`SELECT outcome_json->>'reason' AS reason
         FROM job_attempts WHERE job_id = ${independentAudit} ORDER BY attempt_no DESC LIMIT 1`;
