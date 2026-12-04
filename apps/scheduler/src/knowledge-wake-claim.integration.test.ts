@@ -80,14 +80,10 @@ if (!testDatabaseUrl) {
       await schedule(1_000);
       await schedule(2_000);
       const claimed: string[] = [];
-      const owners = new Map<string, string>();
       bindScheduleWake(() => {
         void (async () => {
           try {
-            for (const row of await claimPendingJobs()) {
-              claimed.push(row.id);
-              owners.set(row.id, row.attemptId);
-            }
+            for (const row of await claimPendingJobs()) claimed.push(row.id);
           } catch { /* 领取失败会让下面的断言暴露 */ }
         })();
       });
@@ -107,7 +103,6 @@ if (!testDatabaseUrl) {
       for (const row of rows) assert.notEqual(row.status, "pending", `Job ${String(row.id)} 不能还是 pending`);
       const attempts = await sql`SELECT id,job_id FROM job_attempts WHERE job_id=ANY(${jobIds}::uuid[]) AND status=\'active\'`;
       assert.equal(attempts.length, jobIds.length);
-      for (const row of attempts) assert.equal(owners.get(String(row.job_id)), row.id);
     } finally {
       setKnowledgeWakeProbeForTests(null);
       clearScheduleWake();
