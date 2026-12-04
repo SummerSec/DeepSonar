@@ -205,6 +205,9 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
       await db`INSERT INTO canvas_broadcasts(id,canvas_id,source_job_id,source_node_id,target_job_id,attempt_id,effect_id,source_node_type,delivery_status,payload_sha256)
         VALUES(${randomUUID()},${canvas},${job},${String(factNode.id)},${job},${attemptId},${effectId},'fact','planned',repeat('a',64))`;
       assert.equal((await apply()).status, "unknown", "节点存在但本次广播未送达不得结算");
+      // 反例同样要在单 Job 入口成立：只看本次广播的送达回执，不看节点存在性
+      await reconcileJobEffects(migration, job, "fixture-1446-bc-single");
+      assert.equal((await effect(effectPk)).status, "unknown", "单 Job 入口也不得用节点存在性结算");
       // 送达证据到位（injected + delivered_at）才结算
       await db`UPDATE canvas_broadcasts SET delivery_status='injected', delivered_at=now() WHERE effect_id=${effectId} AND attempt_id=${attemptId}`;
       const settled = await apply();
