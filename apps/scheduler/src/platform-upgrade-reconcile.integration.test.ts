@@ -45,7 +45,11 @@ test("operator settlement: real PostgreSQL, kernel ownership, CLI and upgrade ga
   }
   const effect = async (id: string) => ({ ...(await db`SELECT * FROM job_attempt_effects WHERE id=${id}`)[0] });
   const attemptRow = async (id: string) => ({ ...(await db`SELECT * FROM job_attempts WHERE id=${id}`)[0] });
-  async function reset() { await db`DELETE FROM jobs WHERE project_id=${project}`; }
+  async function reset() {
+    // 反例夹具会把节点归属到本 Job（canvas_nodes.job_id），先解开引用再删 Job，避免外键阻塞清理。
+    await db`UPDATE canvas_nodes SET job_id=NULL WHERE canvas_id IN (SELECT id FROM canvases WHERE project_id=${project})`;
+    await db`DELETE FROM jobs WHERE project_id=${project}`;
+  }
   const kernelSettle = (connection: AttemptDatabase, attempt: string) => settleEffect(connection, attempt, "fixture-effect", {
     status: "settled", outcome: { result: "kernel-observed-exit" }, evidenceRef: "fixture:kernel-evidence",
   });
