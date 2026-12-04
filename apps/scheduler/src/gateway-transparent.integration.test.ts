@@ -776,11 +776,14 @@ test("transparent Gateway preserves admitted HTTP requests and responses", { ski
     });
     await t.test("Job 结束时上一轮凭据的迟到请求被拒绝，且不误撤新一轮凭据", async () => {
       const staleJobId = randomUUID();
-      await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,finished_at,error,timeout_sec)
-        VALUES(${staleJobId},${projectId},'audit','failed',${sql.json({ name: "audit", agent_cli: "claude-code" })},
-          now(),now(),'执行已结束',3600)`;
+      await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec)
+        VALUES(${staleJobId},${projectId},'audit','running',${sql.json({ name: "audit", agent_cli: "claude-code" })},
+          now(),3600)`;
+      // 两枚凭据都在 Job 活跃时铸造：一枚属于上一轮（迟到者），一枚属于新一轮。
       const stale = await gateway.mintJobToken({ jobId: staleJobId, projectId, credentialId, maxRequests: 0, maxTokens: 0 });
       const fresh = await gateway.mintJobToken({ jobId: staleJobId, projectId, credentialId, maxRequests: 0, maxTokens: 0 });
+      // 停止已发生但只结算到 Job 与 Attempt：这里不预先吊销任何凭据，交给网关拒绝路径处理。
+      await sql`UPDATE jobs SET status='failed', finished_at=now(), error='执行已结束' WHERE id=${staleJobId}`;
       const before = captured.length;
       const denied = await send(gatewayPort, "/gateway/v1/messages", "POST",
         ["authorization", `Bearer ${stale.plaintext}`, "content-type", "application/json"],
