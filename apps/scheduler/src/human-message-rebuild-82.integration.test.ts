@@ -71,6 +71,26 @@ async function runControlledRebuildDrill(baselineTag: string, baselineVersion: n
       await legacy`INSERT INTO human_message_attachments(message_id,version_id,filename,workspace_path,content_sha256,bytes)
         VALUES(${message},${attachmentVersion},'a.txt',${`/workspace/.deepsonar/inbox/${message}/a.txt`}::text,${sha},12)`;
 
+      // #1321 评审 r11：v82 已交付的数据不得在升 v83 时回退。
+      // (1) 一条已有正确 attempt_id 的消息，重建后必须仍归原轮次（现有夹具全是 NULL，
+      //     即使重建误清 v82 已归属的回执也会绿）。
+      const boundMessage = randomUUID();
+      if (baselineVersion >= 82) {
+        await legacy`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body,delivery_status,delivered_at,attempt_id)
+          VALUES(${boundMessage},${canvas},${String(node.id)},'job',${job},'已归属正文','injected',${deliveredAt}::timestamptz,${attempt}::uuid)`;
+      }
+      // (2) 至少一条旧版本的知识读取记录，重建后仍在，且绝不能被当成新表的搜索命中。
+      const knowledgeItem = randomUUID();
+      const knowledgeVersion = randomUUID();
+      if (baselineVersion >= 82) {
+        await legacy`INSERT INTO project_knowledge_items(id,project_id,kind,logical_key,title)
+          VALUES(${knowledgeItem},${project},'memory','drill/knowledge','演练知识')`;
+        await legacy`INSERT INTO project_knowledge_versions(id,project_id,item_id,version,content_sha256,creator_job_id,creator_attempt_id,sources_json,governance_hash)
+          VALUES(${knowledgeVersion},${project},${knowledgeItem},1,${sha},${job},${attempt},'[]'::jsonb,${"c".repeat(64)})`;
+        await legacy`INSERT INTO project_knowledge_usages(project_id,job_id,attempt_id,selector,content_sha256,owner_project_id,version_id)
+          VALUES(${project},${job},${attempt},${`project-memory:${knowledgeItem}@1`}::text,${sha},${project},${knowledgeVersion})`;
+      }
+
       // pg_dump 走 DATABASE_URL（见 #770 演练），必须指向本次演练库，否则备份会是外层库（已是最新基线）
       process.env.DATABASE_URL = url.toString();
       const result = await rebuildSchemaOnReservedSession(
@@ -119,6 +139,21 @@ async function runControlledRebuildDrill(baselineTag: string, baselineVersion: n
       const [attachment] = await legacy`
         SELECT version_id::text FROM human_message_attachments WHERE message_id=${message}`;
       assert.equal(String(attachment?.version_id), attachmentVersion, "附件行必须保留");
+      if (baselineVersion >= 82) {
+        // r11(1)：已归属轮次的消息在重建后仍指回原 Attempt。
+        const [bound] = await legacy`
+          SELECT attempt_id::text AS attempt_id, delivery_status FROM human_messages WHERE id=${boundMessage}`;
+        assert.equal(String(bound?.attempt_id), attempt, "v82 已归属轮次的消息重建后必须仍归原 Attempt");
+        assert.equal(String(bound?.delivery_status), "injected", "v82 已归属轮次的消息送达状态必须保留");
+        // r11(2)：旧版本的读取记录仍在，且不被计作搜索命中。
+        const [readBack] = await legacy`
+          SELECT version_id::text AS version_id FROM project_knowledge_usages
+          WHERE project_id=${project} AND selector=${`project-memory:${knowledgeItem}@1`}::text`;
+        assert.equal(String(readBack?.version_id), knowledgeVersion, "v82 旧版本读取记录重建后必须保留");
+        const [hits] = await legacy`
+          SELECT count(*)::int AS n FROM project_knowledge_search_hits WHERE project_id=${project}`;
+        assert.equal(Number(hits?.n), 0, "旧版本读取不得被当成搜索命中");
+      }
     } finally {
       if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
       else process.env.DATABASE_URL = previousDatabaseUrl;
