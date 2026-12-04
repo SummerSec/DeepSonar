@@ -1605,8 +1605,8 @@ export async function advanceCanvasAfterTerminalJob(
   job: HubJobRecord,
   terminalStatus: CanvasJobTerminalStatus,
   opts: { sourceNodeIds?: string[]; trigger?: Record<string, unknown> } = {},
-): Promise<"report" | "hub" | "noop"> {
-  if (await onKnowledgeJobTerminal(tx as unknown as typeof sql, job as { id: unknown }, terminalStatus)) return "noop";
+): Promise<void> {
+  if (await onKnowledgeJobTerminal(tx as unknown as typeof sql, job as { id: unknown }, terminalStatus)) return;
   return hubOrchestrationApplication.advanceCanvasAfterTerminalJob(tx, job, terminalStatus, opts);
 }
 

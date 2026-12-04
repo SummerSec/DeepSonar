@@ -83,7 +83,13 @@ test("#1287 知识探测挂住时不挡普通挂表，且 kick 请求按批次�
       await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,payload_json,agent_snapshot_json)
         VALUES(${randomUUID()},${owner.projectId},${canvasId},'explore','pending','{}'::jsonb,'{}'::jsonb)`;
     };
-    await scheduled(new Date(Date.now() + 60 * 60 * 1000).toISOString());
+    const far = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    await scheduled(far);
+    await db`INSERT INTO jobs(project_id,canvas_id,type,status,agent_snapshot_json)
+      SELECT c.project_id,c.id,'audit','pending','{}'::jsonb FROM canvases c CROSS JOIN generate_series(1,500)
+      WHERE c.project_id=${owner.projectId} AND c.target_json->'schedule'->>'start_at'=${far}`;
+    const nearest = new Date(Date.now() + 120_000);
+    await scheduled(nearest.toISOString());
 
     let kicks = 0;
     bindScheduleWake(() => { kicks += 1; });
@@ -100,6 +106,7 @@ test("#1287 知识探测挂住时不挡普通挂表，且 kick 请求按批次�
       // 定时器触发的路径（kickDueTasks: true）只把知识探测放到后台，不等它返回。
       await refreshScheduleWakeFromDb({ kickDueTasks: true }, db as never);
       assert.ok(Date.now() - startedAt < 1000, "普通扫描不能等知识探测返回");
+      assert.equal(armedUntilForTests(), nearest.getTime(), "同一画布的 501 个 Job 不能遮住另一画布更早的开始时间");
       await refreshScheduleWakeFromDb({ kickDueTasks: true }, db as never);
       assert.equal(probes, 1, "知识探测单飞：在途时不会发起第二次");
       // 正向情形：挂住探测 → 写入新的知识工作并显式失效 → 放行旧空结果后必须补查并挂上新期限。

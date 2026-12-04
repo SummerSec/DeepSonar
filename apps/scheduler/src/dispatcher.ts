@@ -170,7 +170,7 @@ import {
   assertChromeRuntimeEgressAllowed,
   requireFrozenSnapshotAllowEgress,
 } from "./domains/role-runtime-snapshot/index.js";
-import { bindScheduleWake, unbindScheduleWake, refreshScheduleWakeFromDb, noteClaimContentionWake, noteCredentialCapacityWake } from "./schedule-wake.js";
+import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimContentionWake, noteCredentialCapacityWake } from "./schedule-wake.js";
 import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
@@ -1956,16 +1956,7 @@ export function startDispatcher() {
   // Wire schedule wake before any kick so future start_at can re-arm safely.
   bindScheduleWake(() => { if (!stopped) kickDispatcher(); });
 
-  // 事件源：DB LISTEN/NOTIFY（0005_job_events.sql；NOTIFY 提交后投递，与事务可见性一致）
-  const listenPromise = sql.listen("deepsonar_jobs", () => { if (!stopped) kickDispatcher(); });
-  // 启动补跑： scheduler 停机期间堆积的 pending job 不会产生新事件，先清一次
-  void listenPromise
-    .then(() => {
-      if (stopped) return;
-      kickDispatcher();
-      void refreshScheduleWakeFromDb();
-    })
-    .catch((e) => console.error("[dispatcher] LISTEN 失败:", e));
+  const stopListening = listenForJobSchedules(sql, kickDispatcher);
 
   // 兜底轮询默认关闭；DEEPSONAR_DISPATCH_POLL_SEC>0 显式开启（调试/极端场景用）
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -1980,6 +1971,6 @@ export function startDispatcher() {
     kickAgain = false;
     unbindScheduleWake();
     if (timer) clearInterval(timer);
-    void listenPromise.then((l) => l.unlisten()).catch(() => {});
+    void stopListening();
   };
 }
