@@ -13,14 +13,12 @@ import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 
 const baseUrl = process.env.UPGRADE_SCHEMA_TEST_DATABASE_URL;
 
-// #1446 收口③：用 v0.7.1 正式版的非空 v81 库演练受控重建到 v82，
-// 确认历史消息、时间戳与附件都保留，且新列只对后续写入生效。
-test(
-  "controlled rebuild from the v0.7.1 v81 baseline preserves human message history",
-  async () => {
+// #1446 收口③ / #1321 评审 r9：用正式版基线（v0.7.1 的 v81、v0.7.2 的 v82）各自演练受控重建，
+// 确认历史消息、时间戳与附件都保留，且重建后基线等于当前 SCHEMA_VERSION（不写死版本号）。
+async function runControlledRebuildDrill(baselineTag: string, baselineVersion: number) {
     // 缺失测试库地址必须失败而不是跳过：#1446 收口③ 不允许静默不跑。
     assert.ok(baseUrl, "UPGRADE_SCHEMA_TEST_DATABASE_URL 未设置，重建演练不得跳过");
-    const name = `ds_v82_drill_${randomBytes(8).toString("hex")}`;
+    const name = `ds_rebuild_drill_${randomBytes(8).toString("hex")}`;
     const admin = postgres(baseUrl!, { max: 1 });
     await admin`CREATE DATABASE ${admin(name)}`;
     const url = new URL(baseUrl!);
@@ -28,8 +26,8 @@ test(
     // rebuildSchemaOnReservedSession 会持有保留连接，池上限必须是 1（否则 postgres.js 抛 UNSAFE_TRANSACTION）。
     const legacy = postgres(url.toString(), { max: 1 });
     // 还原到第二个临时库：真实 dump 必须能 pg_restore --exit-on-error 成功，
-    // 且还原副本仍是 v81（未重建前的历史状态）。
-    const backupName = `ds_v81_restore_${randomBytes(8).toString("hex")}`;
+    // 且还原副本仍是演练用的正式版基线（未重建前的历史状态）。
+    const backupName = `ds_rebuild_restore_${randomBytes(8).toString("hex")}`;
     await admin`CREATE DATABASE ${admin(backupName)}`;
     const backupUrl = new URL(baseUrl!);
     backupUrl.pathname = `/${backupName}`;
@@ -37,13 +35,13 @@ test(
     // finally 里要恢复，所以必须在 try 之外声明
     const previousDatabaseUrl = process.env.DATABASE_URL;
     try {
-      const legacySql = execFileSync("git", ["show", "v0.7.1:database/schema.sql"], {
+      const legacySql = execFileSync("git", ["show", `${baselineTag}:database/schema.sql`], {
         encoding: "utf8",
         maxBuffer: 32 * 1024 * 1024,
       });
       await legacy.unsafe(legacySql);
       const [before] = await legacy`SELECT version FROM schema_meta WHERE id='global'`;
-      assert.equal(Number(before?.version), 81, "标签基线必须是 v81");
+      assert.equal(Number(before?.version), baselineVersion, `标签基线必须是 v${baselineVersion}`);
 
       const project = randomUUID();
       const job = randomUUID();
@@ -82,12 +80,12 @@ test(
         { mode: "apply", dumpDir: mkdtempSync(join(tmpdir(), "ds-v82-dump-")), keepStaging: true },
       );
       assert.equal(result.applied, true, "受控重建必须真正执行");
-      // 备份/还原证据：真实 pg_dump 产物必须存在，并能原样还原到第二个临时库（仍是 v81）。
+      // 备份/还原证据：真实 pg_dump 产物必须存在，并能原样还原到第二个临时库（仍是演练基线）。
       assert.ok(result.dumpPath, "受控重建必须产出真实备份文件");
       assert.equal(readFileSync(result.dumpPath).subarray(0, 5).toString(), "PGDMP", "备份文件必须是 pg_dump 归档");
       restoreFindingSourceBackup(backupUrl, result.dumpPath);
       const [restoredMeta] = await backup`SELECT version FROM schema_meta WHERE id='global'`;
-      assert.equal(Number(restoredMeta?.version), 81, `还原副本必须仍是 v81 历史基线（实际 ${restoredMeta?.version ?? "无 schema_meta 行"}）`);
+      assert.equal(Number(restoredMeta?.version), baselineVersion, `还原副本必须仍是 v${baselineVersion} 历史基线（实际 ${restoredMeta?.version ?? "无 schema_meta 行"}）`);
       const [restored] = await backup`
         SELECT id::text, body, delivery_status, ack_summary, delivered_at, acknowledged_at
         FROM human_messages WHERE id=${message}`;
@@ -130,5 +128,13 @@ test(
       await admin`DROP DATABASE ${admin(backupName)} WITH (FORCE)`;
       await admin.end({ timeout: 5 });
     }
-  },
-);
+}
+
+// 两条正式基线各跑一次：v0.7.1 是 v81，v0.7.2 是 v82，都必须能受控重建到当前 SCHEMA_VERSION。
+test("controlled rebuild from the v0.7.1 v81 baseline preserves human message history", async () => {
+  await runControlledRebuildDrill("v0.7.1", 81);
+});
+
+test("controlled rebuild from the v0.7.2 v82 baseline preserves human message history", async () => {
+  await runControlledRebuildDrill("v0.7.2", 82);
+});
