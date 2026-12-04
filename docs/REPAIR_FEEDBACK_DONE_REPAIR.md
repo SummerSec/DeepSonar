@@ -1,7 +1,7 @@
 # mark_job_done 持久修正回执（#776 B）
 
 > 状态：#776 B/C 为 as-built；#874 受治理恢复 v1 在当前修复分支实现，以最终 SHA 的 GitHub Actions 和评审为工程验收依据。真实模型理解质量未评测。
-> 同步日期：2026-11-19
+> 同步日期：2026-12-04
 
 B 切片只处理 `mark_job_done`，复用 Control HTTP、语义 `events`、Job/Attempt 与既有效果边界。没有第二执行通道，没有新表或 schema bump，不自动重跑 Job。A 的冻结矩阵见 #776 对应 A PR；C0/C1 的限定扩展见下文，原 issue 收口范围见 [验收矩阵](REPAIR_FEEDBACK_ACCEPTANCE.md)。
 
@@ -27,7 +27,7 @@ POST 原 `operations/mark_job_done` 需要 UUID `Idempotency-Key` 与 `X-DeepSon
 
 拒绝计数存于语义事件，进程内 Map 清空不重置。最多保存 8 次拒绝，首次拒绝也计入；耗尽后不能再提交新完成提案。重复旧 key 原结果不再消耗额度，同 key 改内容/revision、旧 revision、另一 Attempt 接续均拒绝。正常首次有效提交仍只需一次 HTTP。
 
-Job 状态、租约、时间预算、Attempt 取消与快照重新校验；未知外部效果须先对账。对有确切网关失败记录且只有用量待核实的模型请求，完成门按 [NFR-REL-009](architecture/01-system-specification.md#nfr-rel-009-平台故障隔离)接收有效完成。账本保留原状态。合法完成的接受回执预留一次 terminal 额度；最终 done 在 Job 锁内核对宿主接受回执、Attempt、派生事件身份及规范化 payload 摘要后复用该名额，不重复计费；拒绝回执消耗 standard 额度，普通事件耗尽不能阻断合法完成。确定回滚的限流返回 429/退避，不能冒充未知提交。事件与请求数预算继续生效。独立 repair-token 的累计熔断见下节；跨 operation 的 accepted_effects 汇总未交付。接收回执不能授予新权限或修改镜像准入。
+Job 状态、租约、时间预算、Attempt 取消与快照重新校验；未知外部效果须先对账。对有确切网关失败记录且只有用量待核实的模型请求，完成门按 [NFR-REL-009](architecture/01-system-specification.md#nfr-rel-009-平台故障隔离)接收有效完成。状态查询、提案接受和交付原执行器共用完成效果判据。交付前重新读取当前证据。同键重试读取原回执，若出现其他未知效果则停止交付。修正模型调用和恢复仍检查原账本。合法完成的接受回执预留一次 terminal 额度；最终 done 在 Job 锁内核对宿主接受回执、Attempt、派生事件身份及规范化 payload 摘要后复用该名额，不重复计费；拒绝回执消耗 standard 额度，普通事件耗尽不能阻断合法完成。确定回滚的限流返回 429/退避，不能冒充未知提交。事件与请求数预算继续生效。独立 repair-token 的累计熔断见下节；跨 operation 的 accepted_effects 汇总未交付。接收回执不能授予新权限或修改镜像准入。
 
 本切片通过同一运行会话内的 Control HTTP 响应交付反馈，未引入新的 stdin、Shell 控制文件或通用重试引擎。跨进程查询持久回执不等于恢复原模型会话；DSH 不支持持久 resume 时仍明确停止。保留 #766 可信父子谱系和父等待子任务语义；不修改 #768 framing、控制事件保留或 evidence 保存失败的结论。
 

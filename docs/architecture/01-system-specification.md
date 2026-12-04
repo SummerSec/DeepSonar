@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741 PR 2）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-03
+> 同步日期：2026-12-04
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -914,7 +914,7 @@ Web 在现有项目 Provider 面板补显式默认账号选择/更换/清除；�
 - **决策来源**：实时唤醒减少无界轮询，Lease 判定必须由平台掌握。
 - **实现状态**：as-built；notify/lease 路径已接线。认领 `SKIP LOCKED` 跳过候选时合并延后唤醒，解锁后无新通知也能重新核验；停止清理，不开启全局轮询。见[行锁竞争唤醒](06-runtime-view.md#行锁竞争后的认领唤醒)。默认值不等于可用性或恢复时间目标。
 - **代码入口**：[Scheduler 配置](../../apps/scheduler/src/config.ts)（`LEASE_TTL_SEC`、`DEEPSONAR_DISPATCH_POLL_SEC`）、[Dispatcher](../../apps/scheduler/src/dispatcher.ts)、[Job lifecycle](../../apps/scheduler/src/domains/job-lifecycle/application.ts)。
-- **验证证据**：`pnpm ci:unit:dispatch-limits`、`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`；覆盖 Canvas/Job 解锁无通知时的认领、其他画布进展、停止与定时器合并；核心 API 冒烟保留原完整断言，最终 SHA Actions 另验。
+- **验证证据**：`pnpm ci:unit:dispatch-limits`、`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`；覆盖 Canvas/Job 解锁无通知时的认领、其他画布进展、停止与定时器合并。定时开始覆盖同画布多 Job、已到期通知与临近到期通知。核心 API 冒烟保留原完整断言，最终 SHA Actions 另验。
 
 ### NFR-REL-006 写操作幂等与去重
 
@@ -959,8 +959,8 @@ Web 在现有项目 Provider 面板补显式默认账号选择/更换/清除；�
 ### NFR-REL-009 平台故障隔离
 
 - **规范要求**：[平台责任原则](../../DESIGN.md#核心原则平台负责平台故障)适用于网关、对账和任务状态。平台必须保留有效结果，并在原授权和预算内继续工作。已结束的模型请求缺少确认用量时，Scheduler 保留待核实账目，并接收通过其余检查的完成提交。完成例外仅用于判定该次提交。账本和恢复逻辑保留真实的待核实状态。模型调用准入继续校验原有预算。进行中的请求、其他未知外部效果和实际预算耗尽仍按原规则校验。
-- **实现范围**：#1442 覆盖网关故障后有效完成的接收和完成诊断。#1445 统一中断处理、单 Job 对账和全局对账的账本证据。上游账单补查和跨阶段的故障恢复另行验证。
-- **验收入口**：`pnpm ci:integration:platform-api` 的网关用量回归验证断线、后续调用成功、接收完成、用量及恢复证据保留未知状态、原请求只执行一次。该回归还验证在途请求和其他未知外部效果阻塞完成，待核实的修正用量继续阻塞新修正调用。`pnpm ci:integration:platform-upgrade` 验证三条对账路径只采用同作用域的已结算用量。
+- **实现范围**：#1442 与 #1457 共用完成效果判据，覆盖状态查询、接受回执和交付原执行器。完成诊断分别报告无回执、已拒绝、已接受待落地、完成事件已落地或无法核实。#1445 统一中断处理、单 Job 对账和全局对账的账本证据。上游账单补查和跨阶段的故障恢复另行验证。
+- **验收入口**：`pnpm ci:integration:platform-api` 的网关用量回归验证连续断线后提交有效结果、执行器收到原完成、同键重试只落一个完成事件、Job 与 Attempt 成功、断线用量仍待核实。该回归还验证在途请求和其他未知外部效果阻塞完成，待核实的修正用量继续阻塞新修正调用。`pnpm ci:integration:platform-upgrade` 验证三条对账路径只采用同作用域的已结算用量。
 
 ### NFR-REL-004 Durable 事件、Evidence 和补读
 
@@ -1073,7 +1073,7 @@ Web 在现有项目 Provider 面板补显式默认账号选择/更换/清除；�
 
 - **规范要求**：Reaper、Lease、provision、Job、waiting_human 和 stall 必须使用可配置且有边界的秒数，数值入口为[config](../../apps/scheduler/src/config.ts)与[runtime knobs](../../apps/scheduler/src/runtime-knobs.ts)；没有源码/配置依据的延迟、吞吐和 SLA 不得写入规格。
 - **决策来源**：运维调节需要真实配置出处，避免把未验证的 SLA 当承诺。
-- **实现状态**：as-built；超时和停滞条件由 Scheduler 判定，实际环境负载不在本文宣称范围。
+- **实现状态**：as-built；Scheduler 单独判断执行总时限和工具事件静默。工具启动标记可信且租约有效时，标记与最近事件均超过工具预算才按停滞收口。Attempt 保存两个时间和本次预算，进程活性记为未知。
 - **代码入口**：[config](../../apps/scheduler/src/config.ts)、[runtime knobs](../../apps/scheduler/src/runtime-knobs.ts)、[stall policy](../../apps/scheduler/src/domains/job-lifecycle/stall-policy.ts)。
 - **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:dispatch-limits`、`pnpm ci:unit:runtime-cleanup`；人工对照部署 env。
 
