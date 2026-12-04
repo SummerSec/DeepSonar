@@ -139,9 +139,9 @@ test("#1321 真实入口：只命中不算阅读，翻页只计当页，重试�
         project_knowledge_catalog: { entries, hash: sha256(canonical(entries)) } })} WHERE id=${reader.jobId}`;
       const app = createProjectKnowledgeApplication({ db, governanceHash: H });
       const base = { jobId: reader.jobId, projectId: reader.projectId, canvasId: reader.canvasId } as const;
-      const search = async (cursor?: string) => app.invoke({ ...base, operationId: "search_project_knowledge",
+      const search = async (cursor?: string) => (await app.invoke({ ...base, operationId: "search_project_knowledge",
         input: { query: "命中", limit: 1, ...(cursor ? { cursor } : {}) },
-        eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null });
+        eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null })) as { items: unknown[]; next_cursor: string | null };
       const usage = async () => (await readVersionUsage(db as never, maker.projectId, [first.versionId, second.versionId])).usage;
 
       const page1 = await search();
