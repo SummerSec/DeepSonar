@@ -18,7 +18,7 @@ export const INFLIGHT_TOOL_BUDGET_MULTIPLIER = 2;
 export const INFLIGHT_TOOL_BUDGET_MIN_SEC = 3_600;
 /** 结算与审计可追溯的稳定原因码：in-flight tool 超出预算。 */
 export const INFLIGHT_TOOL_STALL_REASON = "reaper_inflight_tool_stalled";
-export const INFLIGHT_TOOL_STALL_ERROR = "产出停滞（Reaper 判定：in-flight tool 超出预算）";
+export const INFLIGHT_TOOL_STALL_ERROR = "in-flight tool 超出预算：工具未报告完成，事件静默超过时限。进程活性未知。";
 
 const SPECIALIST_JOB_STALL_SEC = Object.freeze({
   ...CHROME_JOB_STALL_SEC,
