@@ -70,6 +70,8 @@ test(
       await legacy`INSERT INTO human_message_attachments(message_id,version_id,filename,workspace_path,content_sha256,bytes)
         VALUES(${message},${attachmentVersion},'a.txt',${`/workspace/.deepsonar/inbox/${message}/a.txt`}::text,${sha},12)`;
 
+      // pg_dump 走 DATABASE_URL（见 #770 演练），必须指向本次演练库，否则备份会是外层库（已是最新基线）
+      process.env.DATABASE_URL = url.toString();
       const result = await rebuildSchemaOnReservedSession(
         () => legacy.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
         // 与 #770 演练一致：dumpDir 让备份在破坏性重建之前落盘（dump:true 会在重建之后取，还原就不是 v81 了）
