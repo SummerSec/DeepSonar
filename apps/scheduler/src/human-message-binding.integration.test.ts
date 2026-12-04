@@ -21,8 +21,9 @@ test(
     const { sql, migrate } = await import("./db.js");
     try {
       await migrate();
-      const { createAttempt } = await import("./domains/job-attempt/application.js");
-      const { createHumanMessage, registerHumanMessageRuntime } = await import(
+      const { beginEffect, createAttempt, settleAttemptTerminal, settleInterruptedEffects } =
+        await import("./domains/job-attempt/application.js");
+      const { createHumanMessage, deliverHumanMessage, registerHumanMessageRuntime } = await import(
         "./domains/canvas/human-messages.js"
       );
       const project = randomUUID();
@@ -68,6 +69,53 @@ test(
       } finally {
         unregister();
       }
+
+      // Deliver the duplicate while the first send is still in flight.
+      for (const sendRejects of [false, true]) {
+        const contested = randomUUID();
+        const humanNode = randomUUID();
+        await sql`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,status)
+          VALUES(${humanNode},${canvas},'human','并发投递','planned')`;
+        await sql`INSERT INTO human_messages(id,canvas_id,human_node_id,target_kind,target_job_id,body)
+          VALUES(${contested},${canvas},${humanNode},'job',${job},'并发投递')`;
+        let sends = 0;
+        let duplicateStatus: string | undefined;
+        const status = await deliverHumanMessage(contested, {
+          sendMessage: async () => {
+            sends++;
+            duplicateStatus = await deliverHumanMessage(contested);
+            if (sendRejects) throw new Error("fixture send result unavailable");
+          },
+          writeWorkspaceFile: async () => {},
+        });
+        assert.equal(sends, 1);
+        assert.equal(duplicateStatus, "unknown");
+        assert.equal(status, "unknown", "a late send must not manufacture a receipt");
+        const [ledger] = await sql`SELECT m.delivery_status, m.delivered_at, m.attempt_id,
+            n.status AS node_status, e.status AS effect_status
+          FROM human_messages m JOIN canvas_nodes n ON n.id=m.human_node_id
+          JOIN job_attempt_effects e ON e.attempt_id=${attemptId} AND e.effect_id='human_message:' || m.id::text
+          WHERE m.id=${contested}`;
+        assert.deepEqual({ ...ledger }, {
+          delivery_status: "unknown", delivered_at: null, attempt_id: null,
+          node_status: "unknown", effect_status: "unknown",
+        });
+      }
+
+      // Keep the genuine first-round receipt and reuse its effect ID on round two.
+      const effectId = `human_message:${message}`;
+      await sql.begin(async tx => {
+        const kernel = tx as unknown as typeof sql;
+        await settleAttemptTerminal(kernel, job, "failed");
+        const next = await createAttempt(kernel, job);
+        assert.equal(next.attempt_no, 2);
+        assert.ok(await beginEffect(kernel, String(next.id), { kind: "canvas_delivery", effectId }));
+        assert.deepEqual(await settleInterruptedEffects(kernel, String(next.id)), { settled: 0, unknown: 1 });
+        const rows = await tx`SELECT a.id, e.status FROM job_attempts a
+          JOIN job_attempt_effects e ON e.attempt_id=a.id AND e.effect_id=${effectId}
+          WHERE a.job_id=${job} ORDER BY a.attempt_no`;
+        assert.deepEqual(rows.map(r => [r.id, r.status]), [[attemptId, "settled"], [next.id, "unknown"]]);
+      });
     } finally {
       await sql.end({ timeout: 5 });
       await admin`DROP DATABASE ${admin(name)} WITH (FORCE)`;
