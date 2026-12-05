@@ -51,7 +51,8 @@ async function fixture(api = "openai-completions", delegateFailure?: Error) {
   const ctx = { model, modelRegistry: { getRegisteredProviderConfig: () => registrations.at(-1)?.config,
     getAll: () => [{ ...model, provider: "__deepsonar_observational_memory" }],
     getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "synthetic-om-token" }) } };
-  module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: url, ...privateAuth.environment },
+  // #1476：重试次数可配置，这里钉成 3 次，避免默认 30 次把失败用例拖长。
+  module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: url, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
     async function* (selected: any, context: any, options: any) {
       delegates.push({ model: selected, context, options });
       if (delegateFailure) throw delegateFailure;
@@ -335,7 +336,7 @@ test("main recovery buffers only an empty failed generation and requires the aut
       const headers = { "X-Deepsonar-Request-Id": "cannot-override", "x-custom": "preserved" };
       const calls: any[] = []; const context = { messages: [] };
       let start: any, stream: any, sdkContext: unknown;
-      module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, ...privateAuth.environment },
+      module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
         async function* (_model: any, ctx: any, options: any) {
           assert.deepEqual(ctx, context);
           if (calls.length) assert.equal(ctx, sdkContext, "recovery reuses the same safe context projection");
