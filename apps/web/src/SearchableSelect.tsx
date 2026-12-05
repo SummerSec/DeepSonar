@@ -25,6 +25,24 @@ interface SearchableMultiSelectProps extends BaseProps {
   onChange: (value: string[]) => void;
 }
 
+const TAB_FOCUSABLE = "a[href], button, input, select, textarea, [tabindex]";
+
+function tabFocusable(): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>(TAB_FOCUSABLE)].filter((element) =>
+    !element.hasAttribute("disabled")
+    && !element.hasAttribute("hidden")
+    && element.getAttribute("aria-hidden") !== "true"
+    && element.getAttribute("tabindex") !== "-1");
+}
+
+/** Move focus to the control after (or before) the trigger in document order. */
+function moveFocusFrom(anchor: HTMLElement, direction: 1 | -1): void {
+  const targets = tabFocusable();
+  const index = targets.indexOf(anchor);
+  const next = index >= 0 ? targets[index + direction] : undefined;
+  (next ?? anchor).focus();
+}
+
 function SelectPopup({ options, selected, multiple, clearable, searchable, onSelect, onClear, onClose, anchor, popupId, emptyText }: {
   options: readonly SelectOption[];
   selected: readonly string[];
@@ -97,6 +115,14 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
         event.preventDefault();
         onClose();
         anchor.focus();
+        return;
+      }
+      // Tab 关闭弹层并接着走页面的焦点顺序：弹层是 body 末尾的 portal，
+      // 交给浏览器默认行为会把焦点带到文档开头。
+      if (event.key === "Tab") {
+        event.preventDefault();
+        onClose();
+        moveFocusFrom(anchor, event.shiftKey ? -1 : 1);
       }
     };
     window.addEventListener("resize", reposition);

@@ -58,6 +58,40 @@ test("keyboard moves and applies a searchless select", { timeout: 4000 }, async 
   teardown(dom, root);
 });
 
+function NeighborsHarness() {
+  const [value, setValue] = useState("");
+  return createElement("div", null,
+    createElement("button", { id: "before" }, "上一个"),
+    createElement(SearchableSelect, {
+      ariaLabel: "知识类型", searchable: false, value, onChange: setValue, placeholder: "全部类型",
+      options: [{ value: "memory", label: "记忆" }, { value: "skill", label: "Skill" }],
+    }),
+    createElement("button", { id: "after" }, "下一个"));
+}
+
+test("Tab closes the popup and keeps the page focus order", { timeout: 4000 }, async () => {
+  const { dom, root } = setup();
+  await act(async () => { root.render(createElement(NeighborsHarness)); });
+  const trigger = dom.window.document.querySelector("[aria-label='知识类型']") as HTMLButtonElement;
+  await act(async () => { trigger.click(); });
+  const list = dom.window.document.querySelector("[role='listbox']") as HTMLElement;
+  assert.equal(dom.window.document.activeElement, list);
+  await act(async () => { key(dom, list, "Tab"); });
+  assert.equal(dom.window.document.querySelector("[role='listbox']"), null, "Tab 后菜单必须关闭");
+  assert.equal(dom.window.document.activeElement?.id, "after", "Tab 应到触发按钮后面的控件");
+
+  // Shift+Tab 反向：回到触发按钮前面的控件。
+  await act(async () => { trigger.click(); });
+  assert.ok(dom.window.document.querySelector("[role='listbox']"));
+  const reopened = dom.window.document.querySelector("[role='listbox']") as HTMLElement;
+  await act(async () => {
+    reopened.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+  });
+  assert.equal(dom.window.document.querySelector("[role='listbox']"), null, "Shift+Tab 后菜单必须关闭");
+  assert.equal(dom.window.document.activeElement?.id, "before", "Shift+Tab 应到触发按钮前面的控件");
+  teardown(dom, root);
+});
+
 test("escape closes a searchless select and returns focus", { timeout: 4000 }, async () => {
   const { dom, root } = setup();
   await act(async () => { root.render(createElement(Harness)); });
