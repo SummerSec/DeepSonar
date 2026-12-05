@@ -123,4 +123,4 @@ ADR 记录**已定案**的架构决策及其理由，让「为什么这样建」
 - [0021：只登记成功来源并预览历史资格](0021-knowledge-source-preview.md)（历史决定保留；项目批处理暂缓限制由0023取代，其余边界保留）。
 - [0023：持久来源审计驱动有界项目批次和隔离评测](0023-project-knowledge-collection.md)（来源数量/自动准入由 0024 替代，历史决定保留）。
 - [0024：持久工作历史驱动项目合批、间隔与连续无产出停发](0024-project-knowledge-batching-admission.md)（已采纳；最终 SHA Actions 待验，无真实模型收益结论）。
-- [0027：修复窗口内未知用量的对账路径](0027-repair-usage-unknown-reconciliation.md)（提案，未采纳；等 A 封顶入账 / B 对账探测口径确认）。
+- [0027：修复窗口内未知用量的对账路径](0027-repair-usage-unknown-reconciliation.md)（提案，未采纳；等「A 保守预留 + 准入规则」或「B 只读凭证核对 + 回填」口径确认）。
