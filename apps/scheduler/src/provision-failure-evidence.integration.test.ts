@@ -274,8 +274,10 @@ test("provision diagnostics commit before cleanup and read back only through the
     }), "absent");
     const [stillUnknown] = await sql`SELECT sandbox_id FROM jobs WHERE id = ${missingJob.jobId}`;
     assert.equal(stillUnknown.sandbox_id, null, "查不到就保持未知，不重试创建");
+    // 采纳写的是持续审计，项目只能留壳，不能硬删（gate-contract 棘轮）。
+    const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
     await sql`DELETE FROM jobs WHERE project_id = ${adoptionProject}`;
-    await sql`DELETE FROM projects WHERE id = ${adoptionProject}`;
+    await deleteProjectsLeavingAuditShells(sql, [adoptionProject]);
   } finally {
     await close(); await admin.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`); await admin.end({ timeout: 5 });
   }
