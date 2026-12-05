@@ -1,46 +1,53 @@
 /**
- * Per-worker PTY stream transport failure ATTRIBUTION (#1339, 只读归因).
+ * Per-worker PTY stream transport failure ATTRIBUTION 与宿主隔离（#1339）。
  *
- * 只做观测与归因，不做任何派发隔离：
+ * 归因口径：
  * - 状态严格按 `worker_sandbox_leases` 里由平台分配的 worker 节点 ID 归集，
  *   绝不从代理/API URL 或错误文本反推宿主身份；
- * - 未知宿主（`workerId === null`，例如 K8s 或无租约）单独计数，永不归到任何 worker；
+ * - 未知宿主（`workerId === null`，例如 K8s 或无租约）单独计数，永不归到任何 worker，
+ *   也永不触发任何停派；
  * - 只有宿主观测到的建连后 PTY 流失效（`source="opensandbox_pty"`、`phase="stream"`、
- *   `termination="transport_error"|"transport_closed"`、`close_requested !== true`）进入失败窗口；
- *   建连错误、正常 `process_exit`、`host_kill`、宿主主动关闭都不计入；
- * - 越过观测阈值只写日志与内存状态（`state="open"`），**不跳过、不重试、不停止任何派发**。
+ *   `termination="transport_error"|"transport_closed"`、`close_requested !== true`、
+ *   `host_kill_requested !== true`）进入失败窗口；
+ *   建连错误、正常 `process_exit`、`host_kill`、宿主主动关闭都不计入。
+ *
+ * 隔离口径：
+ * - 只有**同一宿主**在窗口内出现**多个不同任务**的断连，才进入「待独立健康检查」；
+ *   单个任务反复失败、归属不明都不触发；
+ * - 健康检查失败才**暂停向该宿主派新任务**；已运行的 Job、已建立的会话一律不动；
+ * - 只有独立健康检查连续通过设定次数才恢复接单：任务正常退出、旧任务的普通结束都不解除暂停。
  */
 import type { RuntimeProcessObservation } from "@deepsonar/runtime-sandbox";
 import { inc } from "../../metrics.js";
 
-export const WORKER_PTY_CIRCUIT_FAILURES_TO_TRIP = 3;
+/** 触发独立健康检查所需的「不同任务」数（同一 Job 反复断连不计数）。 */
+export const WORKER_PTY_CIRCUIT_DISTINCT_JOBS_TO_CHECK = 2;
 export const WORKER_PTY_CIRCUIT_WINDOW_MS = 60_000;
-export const WORKER_PTY_CIRCUIT_COOLDOWN_MS = 60_000;
-export const WORKER_PTY_CIRCUIT_MAX_COOLDOWN_MS = 300_000;
+/** 恢复前需要的连续通过次数。 */
+export const WORKER_PTY_CIRCUIT_RESUME_PASSES = 2;
 
 const WORKER_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/u;
 
-export type WorkerPtyCircuitState = "closed" | "open" | "half_open";
+export type WorkerPtyCircuitState = "closed" | "pending_check";
 
 export type WorkerPtyCircuitConfig = {
-  failuresToTrip?: number;
+  distinctJobsToCheck?: number;
   windowMs?: number;
-  cooldownMs?: number;
-  maxCooldownMs?: number;
 };
 
 export type WorkerPtyCircuitView = {
   state: WorkerPtyCircuitState;
+  /** 窗口内的失败观测数（同一 Job 多次也各计一次）。 */
   recent_failures: number;
-  opened_at: string | null;
-  cooldown_until: string | null;
+  /** 窗口内出现过的不同任务数，只有它达到阈值才触发健康检查。 */
+  recent_distinct_jobs: number;
 };
+
+type WorkerFailure = { at: number; jobId: string | null };
 
 type WorkerCircuitEntry = {
   state: WorkerPtyCircuitState;
-  failureTimes: number[];
-  openedAtMs: number | null;
-  cooldownMs: number;
+  failures: WorkerFailure[];
 };
 
 export function normalizeObservedWorkerId(raw: unknown): string | null {
@@ -60,124 +67,95 @@ export function isWorkerPtyStreamTransportFailure(
   return d.source === "opensandbox_pty"
     && d.phase === "stream"
     && (d.termination === "transport_error" || d.termination === "transport_closed")
-    && d.close_requested !== true;
+    && d.close_requested !== true
+    && d.host_kill_requested !== true;
 }
 
 export class WorkerPtyCircuitRegistry {
   private readonly entries = new Map<string, WorkerCircuitEntry>();
   private unknownFailureTimes: number[] = [];
-  private readonly failuresToTrip: number;
+  private readonly distinctJobsToCheck: number;
   private readonly windowMs: number;
-  private readonly baseCooldownMs: number;
-  private readonly maxCooldownMs: number;
 
   constructor(config: WorkerPtyCircuitConfig = {}) {
-    this.failuresToTrip = Math.max(1, Math.trunc(config.failuresToTrip ?? WORKER_PTY_CIRCUIT_FAILURES_TO_TRIP));
+    this.distinctJobsToCheck = Math.max(2, Math.trunc(config.distinctJobsToCheck ?? WORKER_PTY_CIRCUIT_DISTINCT_JOBS_TO_CHECK));
     this.windowMs = Math.max(1_000, Math.trunc(config.windowMs ?? WORKER_PTY_CIRCUIT_WINDOW_MS));
-    this.baseCooldownMs = Math.max(1_000, Math.trunc(config.cooldownMs ?? WORKER_PTY_CIRCUIT_COOLDOWN_MS));
-    this.maxCooldownMs = Math.max(this.baseCooldownMs, Math.trunc(config.maxCooldownMs ?? WORKER_PTY_CIRCUIT_MAX_COOLDOWN_MS));
   }
 
-  private prune(times: number[], now: number): number[] {
-    return times.filter((at) => now - at <= this.windowMs);
+  private prune(failures: WorkerFailure[], now: number): WorkerFailure[] {
+    return failures.filter((failure) => now - failure.at <= this.windowMs);
   }
 
   private getOrCreate(workerId: string): WorkerCircuitEntry {
     let entry = this.entries.get(workerId);
     if (!entry) {
-      entry = {
-        state: "closed",
-        failureTimes: [],
-        openedAtMs: null,
-        cooldownMs: this.baseCooldownMs,
-      };
+      entry = { state: "closed", failures: [] };
       this.entries.set(workerId, entry);
     }
     return entry;
   }
 
+  private distinctJobs(entry: WorkerCircuitEntry): number {
+    return new Set(entry.failures.map((failure) => failure.jobId).filter((id): id is string => id !== null)).size;
+  }
+
   /**
-   * Record a host-observed PTY termination. Returns the updated state for a known worker,
-   * or `null` when ignored or attributed to an unknown host (which never trips any worker).
+   * Record a host-observed PTY termination. Returns the updated view for a known worker,
+   * or `null` when ignored or attributed to an unknown host (which never pauses anything).
    */
   recordObservation(
     workerIdRaw: string | null | undefined,
     observation: Pick<RuntimeProcessObservation, "diagnostic">,
     now = Date.now(),
+    jobId?: string | null,
   ): WorkerPtyCircuitView | null {
     const workerId = normalizeObservedWorkerId(workerIdRaw);
     const d = observation.diagnostic;
     if (d.source !== "opensandbox_pty") return null;
 
-    // A clean process_exit after connecting proves this worker's PTY stream completed normally.
-    if (d.phase === "stream" && d.termination === "process_exit") {
-      if (workerId) this.recordSuccess(workerId);
-      return workerId ? this.statusFor(workerId, now) : null;
-    }
-
     if (!isWorkerPtyStreamTransportFailure(observation)) return null;
 
     if (!workerId) {
-      // Unknown host is tracked strictly as read-only observation; NEVER trips any worker.
       this.unknownFailureTimes.push(now);
-      this.unknownFailureTimes = this.prune(this.unknownFailureTimes, now);
+      this.unknownFailureTimes = this.unknownFailureTimes.filter((at) => now - at <= this.windowMs);
       inc("deepsonar_worker_pty_transport_failures_total", { scope: "unknown", termination: d.termination });
       return null;
     }
 
-    const entry = this.getOrCreate(workerId);
-    entry.failureTimes.push(now);
-    entry.failureTimes = this.prune(entry.failureTimes, now);
     inc("deepsonar_worker_pty_transport_failures_total", { scope: "worker", termination: d.termination });
-
-    if (entry.state === "closed" && entry.failureTimes.length >= this.failuresToTrip) {
-      entry.state = "open";
-      entry.openedAtMs = now;
-      inc("deepsonar_worker_pty_threshold_crossed_total", { trigger: "window_threshold" });
-      console.warn(
-        `[worker-pty-circuit] opened worker=${workerId} failures=${entry.failureTimes.length} cooldown_ms=${entry.cooldownMs}`,
-      );
+    const entry = this.getOrCreate(workerId);
+    entry.failures = this.prune([...entry.failures, { at: now, jobId: jobId ?? null }], now);
+    if (entry.state === "closed" && this.distinctJobs(entry) >= this.distinctJobsToCheck) {
+      entry.state = "pending_check";
+      inc("deepsonar_worker_pty_health_check_requested_total");
+      console.warn(`[worker-pty-circuit] health check requested worker=${workerId} distinct_jobs=${this.distinctJobs(entry)}`);
     }
-
     return this.statusFor(workerId, now);
   }
 
-  /** Close a half-open or recovering worker circuit after a confirmed healthy PTY run. */
-  recordSuccess(workerIdRaw: string | null | undefined): void {
-    const workerId = normalizeObservedWorkerId(workerIdRaw);
-    if (!workerId) return;
-    const entry = this.entries.get(workerId);
-    if (!entry) return;
-    entry.state = "closed";
-    entry.failureTimes = [];
-    entry.openedAtMs = null;
-    entry.cooldownMs = this.baseCooldownMs;
+  /** 待独立健康检查（或已暂停后仍在复检）的 worker。 */
+  workersNeedingHealthCheck(): string[] {
+    return [...this.entries.entries()]
+      .filter(([, entry]) => entry.state !== "closed")
+      .map(([workerId]) => workerId);
   }
 
   statusFor(workerIdRaw: string, now = Date.now()): WorkerPtyCircuitView {
     const workerId = normalizeObservedWorkerId(workerIdRaw);
     const entry = workerId ? this.entries.get(workerId) : undefined;
     if (!entry) {
-      return { state: "closed", recent_failures: 0, opened_at: null, cooldown_until: null };
+      return { state: "closed", recent_failures: 0, recent_distinct_jobs: 0 };
     }
-    entry.failureTimes = this.prune(entry.failureTimes, now);
-    const effectiveState: WorkerPtyCircuitState = entry.state === "open"
-      && entry.openedAtMs != null && now - entry.openedAtMs >= entry.cooldownMs
-      ? "half_open"
-      : entry.state;
-    const cooldownUntilMs = effectiveState === "open" && entry.openedAtMs != null
-      ? entry.openedAtMs + entry.cooldownMs
-      : null;
+    entry.failures = this.prune(entry.failures, now);
     return {
-      state: effectiveState,
-      recent_failures: entry.failureTimes.length,
-      opened_at: entry.openedAtMs != null ? new Date(entry.openedAtMs).toISOString() : null,
-      cooldown_until: cooldownUntilMs != null ? new Date(cooldownUntilMs).toISOString() : null,
+      state: entry.state,
+      recent_failures: entry.failures.length,
+      recent_distinct_jobs: this.distinctJobs(entry),
     };
   }
 
   unknownRecentFailures(now = Date.now()): number {
-    this.unknownFailureTimes = this.prune(this.unknownFailureTimes, now);
+    this.unknownFailureTimes = this.unknownFailureTimes.filter((at) => now - at <= this.windowMs);
     return this.unknownFailureTimes.length;
   }
 
