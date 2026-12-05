@@ -595,6 +595,20 @@ $openSandboxOverlay = $false
 if ($Mode -eq "real" -and $sandboxProvider -eq "opensandbox") {
   $ComposeArgs += @("-f", $OpenSandboxComposeFile)
   $openSandboxOverlay = $true
+  # #349: Windows reserves dynamic port blocks for Hyper-V/WinNAT and moves them
+  # on every boot, so the committed port_range goes stale. Derive a free range
+  # from the live exclusion list; non-Windows hosts and failed detection keep
+  # the committed config.toml untouched.
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if ($node) {
+    $runtimeConfig = Join-Path $DeployDir "opensandbox/config.runtime.toml"
+    if (Test-Path $runtimeConfig) { Remove-Item $runtimeConfig -Force }
+    & $node.Source (Join-Path $DeployDir "opensandbox/resolve-port-range.mjs") `
+      --config (Join-Path $DeployDir "opensandbox/config.toml") --output $runtimeConfig
+    if ((Test-Path $runtimeConfig) -and $?) {
+      $env:OPENSANDBOX_CONFIG_FILE = $runtimeConfig
+    }
+  }
 }
 if (Should-UseStartedDepends) {
   Write-Host "[deploy] using service_started depends_on overlay (runtime=$(Get-ContainerRuntimeHint))"

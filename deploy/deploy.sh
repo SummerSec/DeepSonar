@@ -232,6 +232,21 @@ else
   if [ "$MODE" = "real" ] && [ "${SANDBOX_PROVIDER:-opensandbox}" = "opensandbox" ]; then
     set -- "$@" -f "$OPENSANDBOX_COMPOSE_FILE"
     opensandbox_overlay=1
+    # #349: Windows reserves dynamic port blocks for Hyper-V/WinNAT and moves them
+    # on every boot, so the committed port_range goes stale. Derive a free range
+    # from the live exclusion list; non-Windows hosts and failed detection keep
+    # the committed config.toml untouched.
+    if command -v node >/dev/null 2>&1; then
+      _os_runtime="$SCRIPT_DIR/opensandbox/config.runtime.toml"
+      rm -f "$_os_runtime"
+      if node "$SCRIPT_DIR/opensandbox/resolve-port-range.mjs" \
+        --config "$SCRIPT_DIR/opensandbox/config.toml" --output "$_os_runtime"; then
+        if [ -f "$_os_runtime" ]; then
+          OPENSANDBOX_CONFIG_FILE="$_os_runtime"
+          export OPENSANDBOX_CONFIG_FILE
+        fi
+      fi
+    fi
   fi
   # Podman / stuck-healthcheck: optional service_started overlay (#726). Final probes still gate success.
   # Process env wins; otherwise adopt deploy/.env (overrides bounded-wait.sh defaults).

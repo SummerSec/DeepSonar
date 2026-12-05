@@ -31,7 +31,7 @@ services:
       OPENSANDBOX_PROBE_PORT: "8080"
     volumes:
       - ${DEEPSONAR_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
-      - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
+      - ${OPENSANDBOX_CONFIG_FILE:-./opensandbox/config.toml}:/etc/opensandbox/config.toml:ro
       - ./opensandbox/management-health.py:/etc/opensandbox/management-health.py:ro
       # Official server only checks /.dockerenv; Podman needs this marker (#422).
       - ./opensandbox/dockerenv:/.dockerenv:ro
