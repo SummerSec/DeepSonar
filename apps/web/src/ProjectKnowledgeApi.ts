@@ -1,12 +1,58 @@
 import { getLocalToken } from "./api";
 
-/** #1321：每版本的只读使用统计；统计失败时 available=false 且两项为 null（不是零）。 */
+/** #1321：每版本的只读使用统计；统计失败时 available=false 且各项为 null（不是零）。 */
 export interface KnowledgeUsage {
   available: boolean;
   reads: number | null;
   adoptions: number | null;
   /** #1321：该精确版本的搜索命中次数；命中不是阅读也不是采纳，统计不可用时为 null。 */
   hits?: number | null;
+}
+
+export interface KnowledgeFeedbackCounts {
+  total: number;
+  success: number;
+  failure: number;
+  inapplicable: number;
+  unrated: number;
+}
+
+export type KnowledgeFeedbackOutcome = "success" | "failure" | "inapplicable" | "unrated";
+
+export interface KnowledgeFeedbackItem {
+  id: string;
+  created_at: string;
+  outcome: "success" | "failure" | "inapplicable" | null;
+  reason: string | null;
+  job_id: string | null;
+}
+
+export interface KnowledgeFeedbackPage {
+  counts: KnowledgeFeedbackCounts;
+  items?: KnowledgeFeedbackItem[];
+  next_offset?: number | null;
+}
+
+export interface KnowledgeEligibility {
+  negative_distinct_tasks: number;
+  confirmed_negative_distinct_tasks: number;
+  last_success_feedback_at: string | null;
+  idle_status: "elapsed" | "not_elapsed" | "unproven";
+  idle_days: number | null;
+  idle_basis: "provisional" | "confirmed";
+}
+
+export interface KnowledgeRetirementProtection {
+  status: string;
+  retired_reason: string | null;
+  grace: {
+    retired_at: string;
+    grace_days: number;
+    grace_until: string;
+    in_grace_period: boolean;
+  } | null;
+  restorable: boolean;
+  restore_block_reason: string | null;
 }
 
 export interface KnowledgeItem {
@@ -22,12 +68,14 @@ export interface KnowledgeItem {
   content_sha256: string | null;
   generation: number;
   updated_at: string;
-  /** #1256：当前生效版本的一句话短文（服务端截断），没有正文或非 memory 时为 null。 */
+  /** 当前生效版本的一句话短文（服务端截断），没有正文或非 memory 时为 null。 */
   summary?: string | null;
-  /** #1256：按本条当前版本聚合的评价计数；没有记录时各计数为 0。 */
-  feedback?: { total: number; success: number; failure: number; inapplicable: number; unrated: number };
-  /** #1321：本条当前版本的读取/确认采纳计数。 */
+  /** 按本条当前版本聚合的评价计数；没有记录时各计数为 0。 */
+  feedback?: KnowledgeFeedbackCounts;
+  /** 本条当前版本的读取/确认采纳/搜索命中计数。 */
   usage?: KnowledgeUsage | null;
+  /** 活跃版本的只读淘汰风险统计。 */
+  eligibility?: KnowledgeEligibility | null;
 }
 
 export interface KnowledgeVersion {
@@ -45,7 +93,7 @@ export interface KnowledgeVersion {
   revoked_at: string | null;
   revoked_reason: string | null;
   created_at: string;
-  /** #1321：该版本的读取/确认采纳计数（历史版本各自计数）。 */
+  /** 该版本的读取/确认采纳/搜索命中计数（历史版本各自计数）。 */
   usage?: KnowledgeUsage | null;
 }
 
@@ -58,6 +106,8 @@ export interface KnowledgeGrant {
 }
 
 export interface KnowledgeDetail extends KnowledgeItem {
+  retired_reason?: string | null;
+  retirement?: KnowledgeRetirementProtection | null;
   versions: KnowledgeVersion[];
   versions_next_offset: number | null;
   proposals: Array<{ id: string; action: string; state: string; revision: number; reason: string; created_at: string }>;
@@ -99,25 +149,6 @@ export interface KnowledgeCloseout {
   next_offset: number | null;
 }
 
-
-export interface KnowledgeBackfillRow {
-  job_id: string;
-  canvas_id?: string | null;
-  job_status: string;
-  finished_at: string | null;
-  /** 历史结论：已采集 / 当时跳过 / 仅登记（旧批量整理已下线） / 无登记。 */
-  status: "collected" | "skipped" | "registered_retired" | "no_history";
-  reason?: string;
-  closeout_status: KnowledgeCloseoutStatus | "legacy_preview";
-  closeout_root_ref: string | null;
-  history?: {
-    registered_at: string | null;
-    collected_at: string | null;
-    skipped_at: string | null;
-    collection: "collected" | "skipped" | "retired" | "none";
-  };
-}
-
 export interface KnowledgeActivityWork {
   id: string;
   state: string;
@@ -134,13 +165,6 @@ export interface KnowledgeActivityWork {
 }
 
 export interface KnowledgeActivity extends Page<KnowledgeActivityWork> {
-  /** 旧的项目批量整理状态。#1219 第四阶段第 3 步后服务端不再返回，保留可选定义供历史读取。 */
-  collection?: {
-    state: "idle" | "busy" | "accumulating" | "cooldown" | "ready" | "halted";
-    pending_sources: number;
-    consecutive_failures: number;
-    next_collection_at: string | null;
-  };
   summary: {
     registered_sources: number;
     collected_sources: number;
@@ -176,30 +200,42 @@ export const projectKnowledgeApi = {
   evaluateCloseout: (projectId: string, rootId: string, candidateRef: string) =>
     request<{ work_ref: string }>(`${base(projectId)}/closeout/${encodeURIComponent(rootId)}/evaluate`,
       "POST", { candidate_ref: candidateRef }),
-  backfill: (projectId: string, offset: number, signal?: AbortSignal) =>
-    request<Page<KnowledgeBackfillRow>>(`${base(projectId)}/backfill?limit=10&offset=${offset}`,
-      "GET", undefined, { cache: "no-store", signal }),
   closeout: (projectId: string, rootId: string, offset: number, signal?: AbortSignal) =>
     request<KnowledgeCloseout>(`${base(projectId)}/closeout/${encodeURIComponent(rootId)}?limit=10&offset=${offset}`,
       "GET", undefined, { cache: "no-store", signal }),
   activity: (projectId: string, input: { limit?: number; offset?: number } = {}) =>
     request<KnowledgeActivity>(`${base(projectId)}/activity?limit=${input.limit ?? 10}&offset=${input.offset ?? 0}`),
-  list: (projectId: string, input: { kind?: string; status?: string; query?: string; offset?: number }) => {
+  list: (
+    projectId: string,
+    input: { kind?: string; status?: string; query?: string; offset?: number; limit?: number },
+    signal?: AbortSignal,
+  ) => {
     const params = new URLSearchParams();
     if (input.kind) params.set("kind", input.kind);
     if (input.status) params.set("status", input.status);
     if (input.query) params.set("query", input.query);
     params.set("offset", String(input.offset ?? 0));
-    return request<Page<KnowledgeItem>>(`${base(projectId)}?${params}`);
+    params.set("limit", String(input.limit ?? 20));
+    return request<Page<KnowledgeItem>>(`${base(projectId)}?${params}`, "GET", undefined, { signal });
   },
   detail: (projectId: string, itemId: string) => request<KnowledgeDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}`),
   versions: (projectId: string, itemId: string, offset: number) =>
     request<Page<KnowledgeVersion>>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions?offset=${offset}&limit=50`),
   version: (projectId: string, itemId: string, versionId: string) =>
     request<KnowledgeVersionDetail>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}`),
-  versionFeedback: (projectId: string, itemId: string, versionId: string) =>
-    request<{ counts: { total: number; success: number; failure: number; inapplicable: number; unrated: number } }>(
-      `${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/feedback?limit=1`),
+  versionFeedback: (
+    projectId: string,
+    itemId: string,
+    versionId: string,
+    input: { outcome?: KnowledgeFeedbackOutcome; limit?: number; offset?: number } = {},
+  ) => {
+    const params = new URLSearchParams();
+    params.set("limit", String(input.limit ?? 10));
+    if (input.offset) params.set("offset", String(input.offset));
+    if (input.outcome) params.set("outcome", input.outcome);
+    return request<KnowledgeFeedbackPage>(
+      `${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/feedback?${params}`);
+  },
   grants: (projectId: string, itemId: string, versionId: string) =>
     request<KnowledgeGrant[]>(`${base(projectId)}/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(versionId)}/grants`),
   grant: (projectId: string, itemId: string, versionId: string, granteeProjectId: string) =>
