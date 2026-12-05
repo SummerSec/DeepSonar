@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 86);
+INSERT INTO schema_meta (id, version) VALUES ('global', 87);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2771,6 +2771,8 @@ CREATE TABLE worker_nodes (
   dispatch_resume_passes integer NOT NULL DEFAULT 0 CHECK (dispatch_resume_passes >= 0),
   -- #1339：检查轮次令牌。检查开始时读它，写回时用它做 CAS：期间任何状态变化都会让旧结果作废。
   dispatch_check_token bigint NOT NULL DEFAULT 0 CHECK (dispatch_check_token >= 0),
+  -- #1339：探针租约。领取成功才允许建探测沙箱；租约过期后别的副本可以接手。
+  dispatch_probe_started_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT worker_nodes_id_check CHECK (id ~ '^[a-zA-Z0-9._:-]{1,64}$'),

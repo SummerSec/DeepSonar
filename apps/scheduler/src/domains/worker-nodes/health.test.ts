@@ -119,7 +119,7 @@ test("#1339 创建结果未知后进入冷却，调度循环不再滚动发探�
   const count = await runPendingWorkerHealthChecks({
     probe: async () => { probed += 1; return { healthy: true, verifiable: true, reason: "ok" }; },
     listPaused: async () => ["worker-a"],
-    readRound: async () => ({ token: "t", paused: true }),
+    claimProbe: async () => ({ token: "t", paused: true }),
     apply: async () => "counted",
   });
   assert.equal(probed, 0, "结果未知的宿主在冷却期内不得再发探针");
@@ -143,7 +143,7 @@ test("#1339 同一宿主同时只允许一个探针在飞", async () => {
   const deps = {
     probe,
     listPaused: async () => ["worker-a"],
-    readRound: async () => ({ token: "t", paused: true }),
+    claimProbe: async () => ({ token: "t", paused: true }),
     apply: async () => "counted" as const,
   };
   const first = runPendingWorkerHealthChecks(deps);

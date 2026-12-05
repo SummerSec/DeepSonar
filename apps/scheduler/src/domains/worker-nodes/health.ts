@@ -14,9 +14,9 @@ import { inc } from "../../metrics.js";
 import { workerPtyCircuit, WORKER_PTY_CIRCUIT_RESUME_PASSES } from "./pty-circuit.js";
 import {
   applyWorkerHealthCheck,
+  claimWorkerHealthProbe,
   listDispatchPausedWorkerIds,
   listWorkerNodes,
-  readWorkerHealthRound,
   workerApiKey,
   type WorkerHealthOutcome,
   type WorkerHealthRound,
@@ -32,6 +32,8 @@ export function resetWorkerHealthProbeStateForTests(): void {
   probesInFlight.clear();
   probeCooldownUntil.clear();
 }
+/** 探针租约：领取到才建探测沙箱；超时未回写则允许别的副本接手。 */
+export const WORKER_HEALTH_PROBE_LEASE_MS = 2 * WORKER_HEALTH_PROBE_TTL_SECONDS * 1_000;
 /** 同一宿主同时只允许一个探针，避免调度循环把探针堆起来。 */
 const probesInFlight = new Set<string>();
 const probeCooldownUntil = new Map<string, number>();
@@ -149,7 +151,7 @@ export async function runPendingWorkerHealthChecks(deps: {
   circuit?: Pick<typeof workerPtyCircuit, "workersNeedingHealthCheck" | "forget">;
   listPaused?: () => Promise<string[]>;
   apply?: (workerId: string, healthy: boolean, round: WorkerHealthRound, resumePasses: number) => Promise<WorkerHealthOutcome>;
-  readRound?: (workerId: string) => Promise<WorkerHealthRound | null>;
+  claimProbe?: (workerId: string, leaseMs: number) => Promise<WorkerHealthRound | null>;
   /** 测试钩子：清空单飞与冷却状态。 */
   resetProbeState?: () => void;
   resumePasses?: number;
@@ -158,7 +160,7 @@ export async function runPendingWorkerHealthChecks(deps: {
   const circuit = deps.circuit ?? workerPtyCircuit;
   const listPaused = deps.listPaused ?? listDispatchPausedWorkerIds;
   const apply = deps.apply ?? applyWorkerHealthCheck;
-  const readRound = deps.readRound ?? readWorkerHealthRound;
+  const claimProbe = deps.claimProbe ?? claimWorkerHealthProbe;
   const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
   const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
   let verified = 0;
@@ -172,7 +174,7 @@ export async function runPendingWorkerHealthChecks(deps: {
     let result: WorkerHealthProbe;
     let round: WorkerHealthRound | null;
     try {
-      round = await readRound(workerId);
+      round = await claimProbe(workerId, WORKER_HEALTH_PROBE_LEASE_MS);
       if (!round) continue;
       verified += 1;
       result = await probe(workerId);
@@ -185,8 +187,9 @@ export async function runPendingWorkerHealthChecks(deps: {
       continue;
     }
     const outcome = await apply(workerId, result.healthy, round, resumePasses);
-    // 只有真正解除停派才清掉进程内的待检查标记；否则下一轮继续复检同一台。
-    if (outcome === "resumed") circuit.forget(workerId);
+    // 健康宿主检查完就停：这一轮验证通过后不再重复探它（已停派的仍会由 listPaused 带回来复检）。
+    if (result.healthy) circuit.forget(workerId);
+    else if (outcome === "resumed") circuit.forget(workerId);
     inc("deepsonar_worker_pty_health_check_total", { result: result.healthy ? "healthy" : "unhealthy" });
   }
   return verified;

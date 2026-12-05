@@ -543,12 +543,23 @@ export async function listDispatchPausedWorkerIds(): Promise<string[]> {
 
 export type WorkerHealthOutcome = "paused" | "resumed" | "counted" | "stale";
 
-/** 检查开始时读到的停派状态与轮次令牌；写回时用同一个令牌做 CAS。 */
+/** 检查轮次：令牌用于写回 CAS，paused 表示领到时该宿主是否已停派。 */
 export type WorkerHealthRound = { token: string; paused: boolean };
 
-export async function readWorkerHealthRound(workerId: string): Promise<WorkerHealthRound | null> {
+/**
+ * 领取一次探针租约（#1339）。多调度器同时看到同一台宿主时只有一台能领到，
+ * 避免重复建探测沙箱；租约过期（探针崩溃/被杀）后别的副本可以接手。
+ */
+export async function claimWorkerHealthProbe(workerId: string, leaseMs: number): Promise<WorkerHealthRound | null> {
   const [row] = await sql<{ dispatch_check_token: string; dispatch_paused_at: Date | null }[]>`
-    SELECT dispatch_check_token, dispatch_paused_at FROM worker_nodes WHERE id = ${workerId}`;
+    UPDATE worker_nodes
+       SET dispatch_probe_started_at = now(),
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId}
+       AND (dispatch_probe_started_at IS NULL
+            OR dispatch_probe_started_at < now() - (${Math.max(1, Math.trunc(leaseMs))} * interval '1 millisecond'))
+    RETURNING dispatch_check_token, dispatch_paused_at`;
   if (!row) return null;
   return { token: String(row.dispatch_check_token), paused: row.dispatch_paused_at !== null };
 }
@@ -576,6 +587,7 @@ export async function applyWorkerHealthCheck(
              dispatch_pause_reason = '宿主级 PTY 检查未通过，暂停向该宿主派新任务',
              dispatch_resume_passes = 0,
              dispatch_check_token = dispatch_check_token + 1,
+             dispatch_probe_started_at = NULL,
              updated_at = now()
        WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
       RETURNING id`;
@@ -587,6 +599,7 @@ export async function applyWorkerHealthCheck(
            dispatch_paused_at = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_paused_at END,
            dispatch_pause_reason = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_pause_reason END,
            dispatch_check_token = dispatch_check_token + 1,
+           dispatch_probe_started_at = NULL,
            updated_at = now()
      WHERE id = ${workerId}
        AND dispatch_check_token = ${round.token}

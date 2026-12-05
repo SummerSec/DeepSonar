@@ -86,7 +86,7 @@ test("#1339 检查失败才停派，一次通过不恢复，连续两次才接�
     circuit,
     resumePasses: 2,
     listPaused: async () => [...pausedAt.keys()],
-    readRound: async (workerId: string) => ({ token: "round-token", paused: pausedAt.has(workerId) }),
+    claimProbe: async (workerId: string) => ({ token: "round-token", paused: pausedAt.has(workerId) }),
     apply: async (workerId: string, healthy: boolean) => {
       if (!healthy) {
         pausedAt.set(workerId, clock);
@@ -126,7 +126,7 @@ test("#1339 调度器重启后仍按库里的停派记录复检，并带上检�
     circuit,
     probe: async (workerId: string) => { checked.push(workerId); return { healthy: true, verifiable: true, reason: "ok" }; },
     listPaused: async () => ["worker-paused"],
-    readRound: async () => ({ token: "round-token", paused: true }),
+    claimProbe: async () => ({ token: "round-token", paused: true }),
     apply: async (workerId: string, healthy: boolean, round: { token: string }) => {
       calls.push({ workerId, healthy, token: round.token });
       return "counted" as const;
@@ -146,7 +146,7 @@ test("#1339 这一轮无法验证时如实跳过，不改写停派状态", async
     circuit,
     probe: async () => ({ healthy: false, verifiable: false, reason: "没有探测镜像" }),
     listPaused: async () => ["worker-paused"],
-    readRound: async () => ({ token: "round-token", paused: true }),
+    claimProbe: async () => ({ token: "round-token", paused: true }),
     apply: async (workerId: string) => { applied.push(workerId); return "paused" as const; },
   });
   assert.equal(count, 0, "无法验证不计入已检查");
