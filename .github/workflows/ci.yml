@@ -372,6 +372,8 @@ jobs:
         run: pnpm ci:unit:web-facts
       - name: Research Map browser regression (hidden tab -> delta & 320px ledger bounds)
         run: pnpm ci:browser:canvas
+      - name: Knowledge page browser regression (real Tab/Shift+Tab, scroll restore, 375px)
+        run: pnpm ci:browser:knowledge
       - name: Agent Session viewer web unit
         run: pnpm ci:unit:web-session-viewer
       - name: Report download OpenAPI unit
