@@ -42,6 +42,11 @@ export type WorkerHealthProbe = {
   healthy: boolean;
   /** false = 这一轮没有可用的验证手段，结果不得改写停派状态。 */
   verifiable: boolean;
+  /**
+   * 创建结果未知（宿主可能已受理但客户端没拿到句柄）。此时不能清掉库里的探针租约，
+   * 否则另一个调度器会立刻再建一个探针；让租约自然过期更安全。
+   */
+  outcomeUnknown?: boolean;
   reason: string;
 };
 
@@ -121,11 +126,12 @@ export async function probeWorkerHealth(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // 创建结果未知（超时/取消）时宿主可能已经受理：先冷却，别让调度循环反复堆探针。
-    if (!session && /TIMEOUT|abort/iu.test(message)) {
+    const outcomeUnknown = !session && /TIMEOUT|abort/iu.test(message);
+    if (outcomeUnknown) {
       probeCooldownUntil.set(workerId, Date.now() + WORKER_HEALTH_UNKNOWN_COOLDOWN_MS);
       console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; cooling down ${WORKER_HEALTH_UNKNOWN_COOLDOWN_MS}ms`);
     }
-    return { healthy: false, verifiable: true, reason: `pty probe failed: ${message}` };
+    return { healthy: false, verifiable: true, outcomeUnknown, reason: `pty probe failed: ${message}` };
   } finally {
     clearTimeout(timer);
     if (session) {
@@ -184,6 +190,11 @@ export async function runPendingWorkerHealthChecks(deps: {
     if (!result.verifiable) {
       verified -= 1;
       console.warn(`[worker-pty-circuit] health check unverifiable worker=${workerId}: ${result.reason}`);
+      continue;
+    }
+    if (result.outcomeUnknown) {
+      // 结果未知：保留探针租约（不能被别的副本立刻重复创建），也不改写停派状态。
+      console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; keeping lease until it expires`);
       continue;
     }
     const outcome = await apply(workerId, result.healthy, round, resumePasses);

@@ -69,7 +69,7 @@ test("#1339 归属不明的断连永不停派，宿主主动关闭与正常退�
 });
 
 test("#1339 检查失败才停派，一次通过不恢复，连续两次才接回", async () => {
-  const { runPendingWorkerHealthChecks } = await import("./health.js");
+  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
   const circuit = new WorkerPtyCircuitRegistry();
   const now = 4_000_000;
   // 坏宿主：两个不同任务断连 → 请求检查。好宿主：只有一个任务失败 → 不请求。
@@ -117,7 +117,7 @@ test("#1339 检查失败才停派，一次通过不恢复，连续两次才接�
 });
 
 test("#1339 调度器重启后仍按库里的停派记录复检，并带上检查开始时间做 fencing", async () => {
-  const { runPendingWorkerHealthChecks } = await import("./health.js");
+  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
   // 新进程：内存里没有任何待检查记录，只有库里的停派状态。
   const circuit = new WorkerPtyCircuitRegistry();
   const checked: string[] = [];
@@ -139,7 +139,7 @@ test("#1339 调度器重启后仍按库里的停派记录复检，并带上检�
 });
 
 test("#1339 这一轮无法验证时如实跳过，不改写停派状态", async () => {
-  const { runPendingWorkerHealthChecks } = await import("./health.js");
+  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
   const circuit = new WorkerPtyCircuitRegistry();
   const applied: string[] = [];
   const count = await runPendingWorkerHealthChecks({
@@ -151,4 +151,20 @@ test("#1339 这一轮无法验证时如实跳过，不改写停派状态", async
   });
   assert.equal(count, 0, "无法验证不计入已检查");
   assert.deepEqual(applied, [], "无样本时不得写入或解除停派");
+});
+
+test("#1339 创建结果未知时保留探针租约，不改写停派状态", async () => {
+  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
+  const circuit = new WorkerPtyCircuitRegistry();
+  const applied: string[] = [];
+  const count = await runPendingWorkerHealthChecks({
+    circuit,
+    probe: async () => ({ healthy: false, verifiable: true, outcomeUnknown: true, reason: "WORKER_HEALTH_CREATE_TIMEOUT" }),
+    listPaused: async () => ["worker-a"],
+    claimProbe: async () => ({ token: "round-token", paused: true }),
+    apply: async (workerId: string) => { applied.push(workerId); return "paused" as const; },
+  });
+  assert.equal(count, 1, "这一轮确实发过探针");
+  assert.deepEqual(applied, [], "结果未知不得写入停派、也不得清掉探针租约");
+  resetWorkerHealthProbeStateForTests();
 });

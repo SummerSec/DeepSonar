@@ -92,6 +92,7 @@ test("#1339 创建失败与超时都判失败，并且照样回收", async () =>
   const timedOut = await probeWorkerHealth("worker-a", 50, { ...baseDeps, createClient: () => hanging.client });
   assert.equal(timedOut.healthy, false);
   assert.match(timedOut.reason, /TIMEOUT/u);
+  assert.equal(timedOut.outcomeUnknown, true, "创建超时属于结果未知，调用方不能把探针租约清掉");
 });
 
 test("#1339 没配置探测镜像时如实回无法验证，不伪造健康结论", async () => {
