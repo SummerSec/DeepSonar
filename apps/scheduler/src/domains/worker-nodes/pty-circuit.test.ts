@@ -37,104 +37,87 @@ test("#1339 normalizeObservedWorkerId accepts platform worker IDs and rejects UR
   assert.equal(normalizeObservedWorkerId("a".repeat(65)), null);
 });
 
-test("#1339 classifier accepts only post-connect unrequested PTY stream transport terminations", () => {
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "stream", termination: "transport_error", close_requested: false })), true);
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "stream", termination: "transport_closed", close_requested: false })), true);
-  // Intentional host close must NOT count as a worker transport failure.
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "stream", termination: "transport_closed", close_requested: true })), false);
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "stream", termination: "transport_error", close_requested: true })), false);
-  // Pre-connect / create errors, normal exits, host kills, and protocol errors are excluded.
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "create", termination: "create_error" })), false);
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "connect", termination: "connect_timeout" })), false);
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "connect", termination: "transport_error" })), false);
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "stream", termination: "process_exit" })), false);
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "stream", termination: "host_kill" })), false);
-  assert.equal(isWorkerPtyStreamTransportFailure(obs({ phase: "stream", termination: "protocol_error" })), false);
+test("#1339 单个任务反复断连不触发停派，只有同一宿主的多个不同任务才请求健康检查", () => {
+  const circuit = new WorkerPtyCircuitRegistry({ windowMs: 60_000 });
+  const now = 1_000_000;
+  // 同一个 Job 连续三次断连：只计观测，不请求检查、不暂停。
+  for (let i = 0; i < 3; i++) circuit.recordObservation("worker-a", obs(), now + i * 100, "job-1");
+  assert.equal(circuit.statusFor("worker-a", now + 500).state, "closed");
+  assert.deepEqual(circuit.workersNeedingHealthCheck(), []);
+  assert.deepEqual(circuit.pausedWorkerIds(), []);
+
+  // 第二个不同任务断连才进入待检查，仍未暂停派发。
+  circuit.recordObservation("worker-a", obs({ termination: "transport_closed" }), now + 600, "job-2");
+  const pending = circuit.statusFor("worker-a", now + 700);
+  assert.equal(pending.state, "pending_check");
+  assert.equal(pending.recent_distinct_jobs, 2);
+  assert.equal(pending.recent_failures, 4);
+  assert.deepEqual(circuit.workersNeedingHealthCheck(), ["worker-a"]);
+  assert.deepEqual(circuit.pausedWorkerIds(), [], "请求检查不等于停派");
 });
 
-test("#1339 阈值观测只记录归因：worker-a 越过阈值不改动 worker-b，也不代表任何隔离动作", () => {
-  const circuit = new WorkerPtyCircuitRegistry({
-    failuresToTrip: 3,
-    windowMs: 60_000,
-    cooldownMs: 30_000,
-    maxCooldownMs: 120_000,
-  });
-  let now = 10_000;
+test("#1339 健康检查失败才暂停派发，连续通过后自动恢复", () => {
+  const circuit = new WorkerPtyCircuitRegistry({ resumePasses: 2 });
+  const now = 2_000_000;
+  circuit.recordObservation("worker-a", obs(), now, "job-1");
+  circuit.recordObservation("worker-a", obs(), now + 10, "job-2");
+  assert.equal(circuit.statusFor("worker-a", now + 20).state, "pending_check");
 
-  circuit.recordObservation("worker-a", obs({ termination: "transport_error" }), now);
-  now += 1_000;
-  circuit.recordObservation("worker-a", obs({ termination: "transport_closed" }), now);
-  assert.equal(circuit.statusFor("worker-a", now).state, "closed", "阈值前保持 closed");
+  const paused = circuit.applyHealthCheck("worker-a", false, now + 30);
+  assert.equal(paused?.state, "paused");
+  assert.ok(paused?.paused_at);
+  assert.deepEqual(circuit.pausedWorkerIds(), ["worker-a"]);
 
-  now += 1_000;
-  const tripped = circuit.recordObservation("worker-a", obs({ termination: "transport_error" }), now);
-  assert.equal(tripped?.state, "open", "越过阈值只把归因状态标成 open");
-  assert.equal(tripped?.recent_failures, 3);
-
-  // 对照 worker：完全不受影响，也不存在任何"跳过/隔离"接口可被调用。
-  assert.equal(circuit.statusFor("worker-b", now).state, "closed");
-  assert.equal(circuit.statusFor("worker-b", now).recent_failures, 0);
+  // 只通过一次还不恢复。
+  circuit.applyHealthCheck("worker-a", true, now + 40);
+  assert.deepEqual(circuit.pausedWorkerIds(), ["worker-a"], "一次通过不足以恢复");
+  // 连续第二次通过后恢复接单，并把失败窗口清空。
+  const resumed = circuit.applyHealthCheck("worker-a", true, now + 50);
+  assert.equal(resumed?.state, "closed");
+  assert.equal(resumed?.recent_failures, 0);
+  assert.deepEqual(circuit.pausedWorkerIds(), []);
 });
 
-test("#1339 unknown host (worker_id=null) is observed read-only and NEVER attributed to any worker", () => {
-  const circuit = new WorkerPtyCircuitRegistry({ failuresToTrip: 2, windowMs: 60_000, cooldownMs: 30_000 });
-  let now = 1_000;
-
-  for (let i = 0; i < 5; i++) {
-    assert.equal(circuit.recordObservation(null, obs({ termination: "transport_error" }), now), null);
-    assert.equal(circuit.recordObservation("http://proxy:8080/sandboxes", obs({ termination: "transport_closed" }), now), null);
-    now += 500;
+test("#1339 归属不明的断连永不停派，宿主主动关闭与正常退出都不计入", () => {
+  const circuit = new WorkerPtyCircuitRegistry();
+  const now = 3_000_000;
+  for (const jobId of ["job-1", "job-2", "job-3"]) {
+    assert.equal(circuit.recordObservation(null, obs(), now, jobId), null, "未知宿主不归到任何 worker");
+    assert.equal(circuit.recordObservation("http://proxy:8080/sandboxes", obs(), now, jobId), null);
   }
+  assert.deepEqual(circuit.workersNeedingHealthCheck(), []);
+  assert.deepEqual(circuit.pausedWorkerIds(), []);
+  assert.equal(circuit.unknownRecentFailures(now), 6);
 
-  assert.equal(circuit.unknownRecentFailures(now), 10);
-  assert.equal(circuit.statusFor("worker-a", now).state, "closed");
-  assert.equal(circuit.statusFor("local", now).state, "closed");
+  circuit.recordObservation("worker-b", obs(), now, "job-1");
+  circuit.recordObservation("worker-b", obs({ close_requested: true }), now + 1, "job-2");
+  circuit.recordObservation("worker-b", obs({ host_kill_requested: true, host_kill_caller: "terminal_close" }), now + 2, "job-3");
+  circuit.recordObservation("worker-b", obs({ phase: "connect", termination: "connect_timeout" }), now + 3, "job-4");
+  assert.equal(circuit.statusFor("worker-b", now + 4).state, "closed", "只有流阶段且非主动关闭才算失败");
 });
 
-test("#1339 冷却期只体现为只读视图的 half_open，正常 process_exit 关闭归因", () => {
-  const circuit = new WorkerPtyCircuitRegistry({
-    failuresToTrip: 2,
-    windowMs: 60_000,
-    cooldownMs: 10_000,
-    maxCooldownMs: 40_000,
-  });
-  let now = 100_000;
+test("#1339 两台宿主：坏的那台暂停派发、好的照常接单，恢复后自动接回", async () => {
+  const { runPendingWorkerHealthChecks } = await import("./health.js");
+  const circuit = new WorkerPtyCircuitRegistry({ resumePasses: 2 });
+  const now = 4_000_000;
+  // 坏宿主：两个不同任务断连 → 请求检查。好宿主：只有一个任务失败 → 不请求。
+  circuit.recordObservation("worker-bad", obs(), now, "job-1");
+  circuit.recordObservation("worker-bad", obs(), now + 1, "job-2");
+  circuit.recordObservation("worker-good", obs(), now + 2, "job-1");
 
-  circuit.recordObservation("worker-a", obs(), now);
-  circuit.recordObservation("worker-a", obs(), now + 100);
-  assert.equal(circuit.statusFor("worker-a", now + 100).state, "open");
+  const checked: string[] = [];
+  const failing = async (workerId: string) => { checked.push(workerId); return false; };
+  assert.equal(await runPendingWorkerHealthChecks({ probe: failing, circuit }), 1);
+  assert.deepEqual(checked, ["worker-bad"], "只检查请求过的那台，健康宿主不被牵连");
+  assert.deepEqual(circuit.pausedWorkerIds(), ["worker-bad"], "检查失败才暂停，且只暂停这台");
+  assert.equal(circuit.statusFor("worker-good", now + 5).state, "closed");
 
-  // 冷却期结束后只读视图显示 half_open；没有探针座位、也没有任何派发决策。
-  now += 10_200;
-  assert.equal(circuit.statusFor("worker-a", now).state, "half_open");
-
-  // 归因层不再有"半开探针失败翻倍冷却"这种熔断机制：冷却到期后再次失败，
-  // 视图仍按已过冷却期显示 half_open，cooldown_until 为 null（没有真实隔离窗口）。
-  circuit.recordObservation("worker-a", obs({ termination: "transport_closed" }), now + 1_000);
-  const afterExpiry = circuit.statusFor("worker-a", now + 1_000);
-  assert.equal(afterExpiry.state, "half_open", "冷却已过，视图不回到 open");
-  assert.equal(afterExpiry.cooldown_until, null, "half_open 没有冷却截止时间");
-  assert.equal(afterExpiry.recent_failures, 3, "失败仍如实计数");
-
-  // 正常结束（process_exit）关闭归因。
-  circuit.recordObservation("worker-a", obs({ termination: "process_exit" }), now + 25_000);
-  assert.equal(circuit.statusFor("worker-a", now + 25_000).state, "closed");
+  // 恢复：连续两次检查通过后自动接回。
+  const healthy = async (workerId: string) => { checked.push(workerId); return true; };
+  await runPendingWorkerHealthChecks({ probe: healthy, circuit });
+  assert.deepEqual(circuit.pausedWorkerIds(), ["worker-bad"], "一次通过还不恢复");
+  await runPendingWorkerHealthChecks({ probe: healthy, circuit });
+  assert.deepEqual(circuit.pausedWorkerIds(), [], "连续通过后自动恢复接单");
+  assert.ok(checked.length >= 3);
 });
 
-test("#1339 sliding window prunes old failures so isolated glitches do not reach the observation threshold", () => {
-  const circuit = new WorkerPtyCircuitRegistry({ failuresToTrip: 3, windowMs: 10_000, cooldownMs: 30_000 });
-  circuit.recordObservation("worker-a", obs(), 1_000);
-  circuit.recordObservation("worker-a", obs(), 2_000);
-  // Third failure occurs after the first two expired out of the 10s window.
-  circuit.recordObservation("worker-a", obs(), 15_000);
-  assert.equal(circuit.statusFor("worker-a", 15_000).state, "closed");
-  assert.equal(circuit.statusFor("worker-a", 15_000).recent_failures, 1);
-});
-
-test("#1339 移除的派发/探针接口不再存在：归因层没有任何跳过或重试入口", () => {
-  const circuit = new WorkerPtyCircuitRegistry({ failuresToTrip: 1, windowMs: 60_000, cooldownMs: 5_000 });
-  circuit.recordObservation("worker-a", obs(), 1_000);
-  for (const name of ["canDispatch", "tryAcquireDispatch", "releaseHalfOpenProbe"] as const) {
-    assert.equal(name in circuit, false, `${name} 必须已删除，避免被误当成隔离能力`);
-  }
-});

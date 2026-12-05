@@ -412,6 +412,8 @@ export async function claimWorkerForDispatch(
   const jobId = options.jobId ?? null;
   const attemptId = options.attemptId ?? null;
 
+  // #1339：已因宿主级检查失败而暂停的 worker 不再参与新任务派发；已在跑的 Job 不受影响。
+  const paused = workerPtyCircuit.pausedWorkerIds();
   return sql.begin(async (tx) => {
     const [state] = await tx<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global' FOR SHARE`;
     const serverVersion = resolveProductVersion();
@@ -428,6 +430,7 @@ export async function claimWorkerForDispatch(
            AND (${requireLocal} = false OR w.kind = 'local')
            AND (w.kind = 'local' OR w.last_heartbeat_at > ${staleCutoff})
            AND (${skipped.length} = 0 OR NOT (w.id = ANY(${skipped})))
+           AND (${paused.length} = 0 OR NOT (w.id = ANY(${paused})))
            AND (
              SELECT count(*) FROM worker_sandbox_leases l WHERE l.worker_id = w.id
            ) < coalesce((w.capacity_json->>'max_sandboxes')::int, 8)
