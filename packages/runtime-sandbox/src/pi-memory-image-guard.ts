@@ -10,7 +10,7 @@ import {
 export const PI_MEMORY_GOVERNED_WRAPPER_SHA256 = "4a5451eac7ab4dfbe9c00dc56bc7af04368eef3f11eefe77a3da0cce24f9b0f2";
 // OM imports this image-owned SDK context policy; bind its bytes as well as the wrapper.
 // #1262: rotated with the bodyHint diagnostic projection in pi-main-request-budget.ts.
-export const PI_MEMORY_CONTEXT_POLICY_SHA256 = "17bc9ffb067aac601857eb3c558c6e4d150aadd40f33cc7b80e843a0c171af38";
+export const PI_MEMORY_CONTEXT_POLICY_SHA256 = "482f2c4e82e9ad649c7cbf262efb55e7f812540e4adb1364dc0c7dcef3832c37";
 
 /** Runs inside the selected image before Pi can receive a prompt. */
 export const PI_MEMORY_IMAGE_GUARD_SOURCE = `
