@@ -213,10 +213,24 @@ import { pathToFileURL } from 'node:url';
 ${PRIVATE_CREDENTIAL_READER_SOURCE}
 ${PI_ANTHROPIC_THINKING_POLICY_SOURCE}
 ${PI_REQUEST_ERROR_DIAGNOSTIC_SOURCE}
-// #1476：重试次数的唯一实现在模块顶层，这里按源码注入，保证生成的扩展自包含。
-${readModelRetryPolicy.toString()}
-const MODEL_RETRY_DEFAULT_ATTEMPTS = ${MODEL_RETRY_DEFAULT_ATTEMPTS};
-const MODEL_RETRY_MAX_ATTEMPTS_CAP = ${MODEL_RETRY_MAX_ATTEMPTS_CAP};
+// #1476：重试次数读取。模板必须字面包含这段实现，不能用函数源码插值注入：
+// 镜像用 stripTypeScriptTypes 取原始源码，编译产物由 tsc 转译，两者拼出来的字节不一致。
+// 与模块顶层导出的 readModelRetryPolicy 保持同步（单测同时覆盖两份行为）。
+const MODEL_RETRY_DEFAULT_ATTEMPTS = 30;
+const MODEL_RETRY_MAX_ATTEMPTS_CAP = 100;
+function readModelRetryPolicy(env = process.env, warn = (message) => console.warn(message)) {
+  const raw = env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS;
+  if (raw === undefined || raw.trim() === '') return { maxAttempts: MODEL_RETRY_DEFAULT_ATTEMPTS, invalid: false };
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > MODEL_RETRY_MAX_ATTEMPTS_CAP) {
+    const value = String(JSON.stringify(raw));
+    warn('[model-retry] DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS=' + value
+      + ' 不是 0-' + String(MODEL_RETRY_MAX_ATTEMPTS_CAP) + ' 的整数，按默认 '
+      + String(MODEL_RETRY_DEFAULT_ATTEMPTS) + ' 次处理');
+    return { maxAttempts: MODEL_RETRY_DEFAULT_ATTEMPTS, invalid: true };
+  }
+  return { maxAttempts: parsed, invalid: false };
+}
 
 // Resolve the SDK's declared public export from the fixed, lockfile-installed runtime.
 // createRequire.resolve cannot resolve this package's import-only export conditions.

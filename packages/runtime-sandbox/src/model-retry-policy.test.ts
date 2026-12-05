@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readModelRetryPolicy, retriesForAttempts, MODEL_RETRY_DEFAULT_ATTEMPTS } from "./model-retry-policy.js";
+import { PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
 
 test("#1476 未配置时默认 30 次尝试", () => {
   const warnings: string[] = [];
@@ -37,4 +38,11 @@ test("#1476 DSH 的 maxRetries 不含第一次", () => {
   assert.equal(retriesForAttempts(30), 29);
   assert.equal(retriesForAttempts(1), 0);
   assert.equal(retriesForAttempts(0), 0);
+});
+test("#1476 生成的扩展源码自带同一份重试读取逻辑", () => {
+  // 模板里必须字面包含实现（不能用函数源码插值，否则镜像与编译产物字节不一致）。
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS"), "扩展源码要读同一个环境变量");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("MODEL_RETRY_DEFAULT_ATTEMPTS = 30"), "默认值必须写死成 30");
+  assert.ok(PI_MAIN_REQUEST_BUDGET_SOURCE.includes("retries < maxAttempts"), "重试循环按配置次数走");
+  assert.ok(!PI_MAIN_REQUEST_BUDGET_SOURCE.includes("readModelRetryPolicy.toString"), "不得再用源码插值");
 });
