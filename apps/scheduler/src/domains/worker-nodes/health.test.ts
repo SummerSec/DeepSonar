@@ -37,7 +37,7 @@ test("#1339 只有 PTY 进程正常退出才算恢复", async () => {
   const result = await probeWorkerHealth("worker-a", 1_000, {
     ...workerDeps,
     findSandbox: async () => "sandbox-1",
-    createClient: fakeClient(async () => session(async () => ptyHandle("process_exit"))),
+    createClient: () => fakeClient(async () => session(async () => ptyHandle("process_exit"))),
   });
   assert.equal(result.healthy, true);
   assert.match(result.reason, /pty round-trip ok/u);
@@ -47,7 +47,7 @@ test("#1339 传输失效与建连失败都不算恢复", async () => {
   const transport = await probeWorkerHealth("worker-a", 1_000, {
     ...workerDeps,
     findSandbox: async () => "sandbox-1",
-    createClient: fakeClient(async () => session(async () => ptyHandle("transport_error"))),
+    createClient: () => fakeClient(async () => session(async () => ptyHandle("transport_error"))),
   });
   assert.equal(transport.healthy, false);
   assert.match(transport.reason, /transport_error/u);
@@ -55,7 +55,7 @@ test("#1339 传输失效与建连失败都不算恢复", async () => {
   const gone = await probeWorkerHealth("worker-a", 1_000, {
     ...workerDeps,
     findSandbox: async () => "sandbox-1",
-    createClient: fakeClient(async () => undefined),
+    createClient: () => fakeClient(async () => undefined),
   });
   assert.equal(gone.healthy, false);
   assert.match(gone.reason, /gone/u);
@@ -65,7 +65,7 @@ test("#1339 PTY 卡住按超时判失败，不把悬空连接当健康", async (
   const result = await probeWorkerHealth("worker-a", 50, {
     ...workerDeps,
     findSandbox: async () => "sandbox-1",
-    createClient: fakeClient(async () => session(async () => ({
+    createClient: () => fakeClient(async () => session(async () => ({
       getTerminationDiagnostic: () => undefined,
       [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => undefined) }),
     }))),
