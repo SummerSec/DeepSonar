@@ -230,13 +230,21 @@ export function ProjectKnowledgePage() {
     if (selectedId) setSeenId(selectedId);
   }, [selectedId]);
 
+  // 从正文返回目录只恢复一次：同一条目留在刷新结果里时，后续列表更新不得再把焦点抢回条目。
+  const returnIntent = useRef(false);
   useLayoutEffect(() => {
-    if (selectedId || !seenId) return;
+    if (selectedId) { returnIntent.current = true; return; }
+    if (!returnIntent.current || !seenId) return;
+    const row = seenRow.current;
+    if (!row) { if (!listLoading) returnIntent.current = false; return; }
     const node = scrollerRef.current;
     if (node) node.scrollTop = catalogScroll.current;
-    seenRow.current?.focus({ preventScroll: true });
+    const tag = document.activeElement?.tagName;
+    const typing = tag === "INPUT" || tag === "TEXTAREA";
+    if (!typing) row.focus({ preventScroll: true });
     if (node) node.scrollTop = catalogScroll.current;
-  }, [selectedId, seenId, items]);
+    returnIntent.current = false;
+  }, [selectedId, seenId, items, listLoading]);
 
   async function loadMoreVersions() {
     if (!projectId || !selectedId || nextVersionOffset === null) return;
