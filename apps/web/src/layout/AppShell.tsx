@@ -1,4 +1,4 @@
-import { Bug, CaretLeft, CaretRight, ChartBar, Check, Crosshair, Cube, Database, DeviceMobile, Folder, Gear, Key, MagnifyingGlass, Moon, Palette, Queue, Receipt, Robot, ShieldCheck, SignOut, Storefront, Sun, User, X } from "@phosphor-icons/react";
+import { BookOpen, Bug, CaretLeft, CaretRight, ChartBar, Check, Crosshair, Cube, Database, DeviceMobile, Folder, Gear, Key, MagnifyingGlass, Moon, Palette, Queue, Receipt, Robot, ShieldCheck, SignOut, Storefront, Sun, User, X } from "@phosphor-icons/react";
 import type { Icon } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
@@ -33,11 +33,12 @@ const SECONDARY_COMMANDS = [
   { label: "跨项目运行", caption: "调度与恢复队列", to: "/jobs", icon: Queue, group: "跨项目检索" },
 ];
 const PROJECT_TABS: { seg: string; label: string; caption: string; icon: Icon }[] = [
-  { seg: "tasks", label: "任务工作台", caption: "意图与交付闭环", icon: Crosshair },
-  { seg: "usage", label: "项目账本", caption: "用量与缓存命中", icon: Receipt },
-  { seg: "findings", label: "风险与报告", caption: "风险发现与交付结论", icon: Bug },
-  { seg: "data", label: "项目数据", caption: "导入与导出", icon: Folder },
-  { seg: "settings", label: "项目策略", caption: "角色与规则覆盖", icon: Gear },
+  { seg: "tasks", label: "任务", caption: "意图与交付闭环", icon: Crosshair },
+  { seg: "usage", label: "账本", caption: "用量与缓存命中", icon: Receipt },
+  { seg: "findings", label: "风险报告", caption: "风险发现与交付结论", icon: Bug },
+  { seg: "data", label: "数据", caption: "导入与导出", icon: Folder },
+  { seg: "knowledge", label: "知识", caption: "记忆与 Skill", icon: BookOpen },
+  { seg: "settings", label: "设置", caption: "角色与规则覆盖", icon: Gear },
 ];
 
 function initialAccentTheme(): AccentTheme {
@@ -70,10 +71,10 @@ export function consumeAppShellEscape(
   return false;
 }
 
-function MainNav({ projectId, onNavigate }: { projectId?: string; onNavigate?: () => void }) {
+function MainNav({ onNavigate }: { onNavigate?: () => void }) {
   const { me } = useAuth();
   const capabilityNav = CAPABILITY_NAV.filter((item) => canAccessAnyScope(me, item.scopes));
-  return <nav className="app-nav" aria-label="主导航"><div className="nav-group-label">WORKSPACE</div>{WORKSPACE_NAV.map((item) => <NavLink key={item.to} to={item.to} end={item.end} onClick={onNavigate} title={item.label} className={({ isActive }) => `nav-item ${isActive ? "is-active" : ""}`}><span className="nav-icon"><item.icon size={17} weight="light" /></span><span className="nav-copy"><strong>{item.label}</strong><small>{item.caption}</small></span><i aria-hidden="true" /></NavLink>)}{capabilityNav.length > 0 && <div className="project-nav"><div className="nav-group-label">CAPABILITY</div>{capabilityNav.map((item) => <NavLink key={item.to} to={item.to} end={item.end} onClick={onNavigate} title={item.label} className={({ isActive }) => `nav-item ${isActive ? "is-active" : ""}`}><span className="nav-icon"><item.icon size={17} weight="light" /></span><span className="nav-copy"><strong>{item.label}</strong><small>{item.caption}</small></span><i aria-hidden="true" /></NavLink>)}</div>}{projectId && <div className="project-nav"><div className="nav-group-label">CURRENT PROJECT</div>{PROJECT_TABS.map((item) => <NavLink key={item.seg} to={`/projects/${projectId}/${item.seg}`} onClick={onNavigate} title={item.label} className={({ isActive }) => `nav-item compact ${isActive ? "is-active" : ""}`}><span className="nav-icon"><item.icon size={16} weight="light" /></span><span className="nav-copy"><strong>{item.label}</strong><small>{item.caption}</small></span><i aria-hidden="true" /></NavLink>)}</div>}</nav>;
+  return <nav className="app-nav" aria-label="主导航"><div className="nav-group-label">WORKSPACE</div>{WORKSPACE_NAV.map((item) => <NavLink key={item.to} to={item.to} end={item.end} onClick={onNavigate} title={item.label} className={({ isActive }) => `nav-item ${isActive ? "is-active" : ""}`}><span className="nav-icon"><item.icon size={17} weight="light" /></span><span className="nav-copy"><strong>{item.label}</strong><small>{item.caption}</small></span><i aria-hidden="true" /></NavLink>)}{capabilityNav.length > 0 && <div className="project-nav"><div className="nav-group-label">CAPABILITY</div>{capabilityNav.map((item) => <NavLink key={item.to} to={item.to} end={item.end} onClick={onNavigate} title={item.label} className={({ isActive }) => `nav-item ${isActive ? "is-active" : ""}`}><span className="nav-icon"><item.icon size={17} weight="light" /></span><span className="nav-copy"><strong>{item.label}</strong><small>{item.caption}</small></span><i aria-hidden="true" /></NavLink>)}</div>}</nav>;
 }
 
 function useSchedulerHealth() {
@@ -240,7 +241,7 @@ export function AppShell() {
   }, []);
 
   return <div className="app-frame">
-    <a href="#main-content" className="skip-link">跳到主要内容</a><div className="ambient-field" aria-hidden="true" />
+    <a href="#main-content" className="skip-link">跳到主要内容</a>
     <aside className={`desktop-rail surface-shell ${collapsed ? "is-collapsed" : ""}`}>
       <div className="rail-core surface-core">
         <div className="brand-lockup">
@@ -256,7 +257,7 @@ export function AppShell() {
           <span>搜索与跳转</span>
           <kbd>⌘ K</kbd>
         </button>
-        <MainNav projectId={projectId} />
+        <MainNav />
         <UserRailFooter collapsed={collapsed} />
         <div className={`rail-status${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}>
           <span className="deepsonar-live-dot" />
@@ -280,7 +281,7 @@ export function AppShell() {
     </aside>
 
     <header className="mobile-island"><div className="brand-lockup compact"><div className="brand-mark"><DeepSonarMark /></div><div className="brand-copy"><strong>DeepSonar</strong><span>深流循迹</span></div></div><button className="mobile-search" onClick={() => setCommandOpen(true)} aria-label="搜索与跳转"><MagnifyingGlass size={17} weight="light" /></button><button className={`menu-trigger ${menuOpen ? "is-open" : ""}`} onClick={() => setMenuOpen((value) => !value)} aria-label={menuOpen ? "关闭导航" : "打开导航"} aria-expanded={menuOpen}><span /><span /></button></header>
-    <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen}><div className="mobile-menu-head"><span>CONTROL PLANE</span><button onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav projectId={projectId} onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
+    <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen}><div className="mobile-menu-head"><span>CONTROL PLANE</span><button onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
     {commandOpen && <CommandMenu projectId={projectId} onClose={() => setCommandOpen(false)} onNavigate={(to) => { navigate(to); setCommandOpen(false); }} />}
     <main id="main-content" className="app-stage"><PlatformClaimsBannerView status={platformClaims} /><PlatformUpdatePromptView status={platformUpdates} /><Outlet /></main>
   </div>;
