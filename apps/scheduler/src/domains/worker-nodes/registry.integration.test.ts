@@ -496,4 +496,49 @@ if (!testDatabaseUrl) {
     }
   });
 
+  test("#1339 停派状态落库：重启后仍生效，旧检查不能解除新隔离", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("../../db.js");
+    const {
+      claimWorkerForDispatch,
+      clearWorkerApiKeysForTests,
+      clearWorkerDispatchPause,
+      listDispatchPausedWorkerIds,
+      pauseWorkerDispatch,
+      registerRemoteWorker,
+    } = await import("./registry.js");
+    await migrate();
+    const nodeId = `wn-pause-${randomUUID().slice(0, 8)}`;
+    try {
+      clearWorkerApiKeysForTests();
+      await registerRemoteWorker({ ...identity,
+        nodeId, endpoint: "10.0.0.31:18081", apiKey: "pause-key",
+        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
+      });
+      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "未停派时可以领单");
+      // 另一个调度器/上一进程写下的停派记录：本进程内存里没有任何状态。
+      await pauseWorkerDispatch(nodeId, "宿主级 PTY 检查未通过");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId]);
+      assert.equal(await claimWorkerForDispatch(), null, "库里有停派记录就不能再派新任务");
+
+      // 早于这次暂停开始的检查结果不算证据。
+      assert.equal(await clearWorkerDispatchPause(nodeId, new Date(Date.now() - 60_000)), false);
+      assert.equal(await claimWorkerForDispatch(), null, "旧检查不得解除新的停派");
+
+      // 晚于暂停时间的检查通过才解除。
+      assert.equal(await clearWorkerDispatchPause(nodeId, new Date(Date.now() + 60_000)), true);
+      assert.deepEqual(await listDispatchPausedWorkerIds(), []);
+      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "解除后恢复接单");
+      // 心跳不会清除停派记录：再暂停一次后，心跳仍保持停派。
+      await pauseWorkerDispatch(nodeId, "再次失败");
+      await sql`UPDATE worker_nodes SET last_heartbeat_at = now() WHERE id = ${nodeId}`;
+      assert.equal(await claimWorkerForDispatch(), null, "心跳不得让停派失效");
+    } finally {
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
+      await sql`DELETE FROM worker_nodes WHERE id = ${nodeId}`;
+      clearWorkerApiKeysForTests();
+    }
+  });
+
 }

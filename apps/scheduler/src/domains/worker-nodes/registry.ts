@@ -412,8 +412,7 @@ export async function claimWorkerForDispatch(
   const jobId = options.jobId ?? null;
   const attemptId = options.attemptId ?? null;
 
-  // #1339：已因宿主级检查失败而暂停的 worker 不再参与新任务派发；已在跑的 Job 不受影响。
-  const paused = workerPtyCircuit.pausedWorkerIds();
+  // #1339：停派状态以库里的 dispatch_paused_at 为准，重启或另一个调度器都读同一份记录。
   return sql.begin(async (tx) => {
     const [state] = await tx<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global' FOR SHARE`;
     const serverVersion = resolveProductVersion();
@@ -430,7 +429,7 @@ export async function claimWorkerForDispatch(
            AND (${requireLocal} = false OR w.kind = 'local')
            AND (w.kind = 'local' OR w.last_heartbeat_at > ${staleCutoff})
            AND (${skipped.length} = 0 OR NOT (w.id = ANY(${skipped})))
-           AND (${paused.length} = 0 OR NOT (w.id = ANY(${paused})))
+           AND w.dispatch_paused_at IS NULL
            AND (
              SELECT count(*) FROM worker_sandbox_leases l WHERE l.worker_id = w.id
            ) < coalesce((w.capacity_json->>'max_sandboxes')::int, 8)
@@ -534,6 +533,36 @@ export const SANDBOX_LEASE_HOLDING_JOB_STATUSES = [
   "running",
   "waiting_human",
 ] as const;
+
+/** #1339：哪些宿主当前被停派（库里的持久状态，不是进程内名单）。 */
+export async function listDispatchPausedWorkerIds(): Promise<string[]> {
+  const rows = await sql<{ id: string }[]>`
+    SELECT id FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL ORDER BY id`;
+  return rows.map((row) => row.id);
+}
+
+/** 暂停向该宿主派新任务；已在跑的 Job 与租约不动。 */
+export async function pauseWorkerDispatch(workerId: string, reason: string): Promise<void> {
+  await sql`
+    UPDATE worker_nodes
+       SET dispatch_paused_at = now(), dispatch_pause_reason = ${reason}, updated_at = now()
+     WHERE id = ${workerId}`;
+}
+
+/**
+ * 解除停派。`checkedAt` 是这次健康检查的开始时间：只有它晚于暂停时间才算证据，
+ * 旧检查的迟到结果不能解除新产生的隔离。
+ */
+export async function clearWorkerDispatchPause(workerId: string, checkedAt: Date): Promise<boolean> {
+  const rows = await sql<{ id: string }[]>`
+    UPDATE worker_nodes
+       SET dispatch_paused_at = NULL, dispatch_pause_reason = NULL, updated_at = now()
+     WHERE id = ${workerId}
+       AND dispatch_paused_at IS NOT NULL
+       AND dispatch_paused_at < ${checkedAt}
+    RETURNING id`;
+  return rows.length > 0;
+}
 
 /**
  * 该宿主上仍可用的沙箱：#1339 的 PTY 探针只能对着真实沙箱验证终端通路，

@@ -2763,6 +2763,10 @@ CREATE TABLE worker_nodes (
   labels_json jsonb NOT NULL DEFAULT '{}'::jsonb,
   last_heartbeat_at timestamptz NOT NULL DEFAULT now(),
   last_dispatch_at timestamptz,
+  -- #1339：宿主级 PTY 检查失败暂停派发的持久状态。心跳不得清除它，
+  -- 只有「开始时间晚于这次暂停」的健康检查通过才能解除（见 health.ts 的 fencing）。
+  dispatch_paused_at timestamptz,
+  dispatch_pause_reason text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT worker_nodes_id_check CHECK (id ~ '^[a-zA-Z0-9._:-]{1,64}$'),

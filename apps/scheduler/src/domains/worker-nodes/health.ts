@@ -7,7 +7,14 @@
 import { createSdkOpenSandboxClient } from "@deepsonar/runtime-sandbox";
 import { inc } from "../../metrics.js";
 import { workerPtyCircuit } from "./pty-circuit.js";
-import { listWorkerNodes, liveSandboxOnWorker, workerApiKey } from "./registry.js";
+import {
+  clearWorkerDispatchPause,
+  listDispatchPausedWorkerIds,
+  listWorkerNodes,
+  liveSandboxOnWorker,
+  pauseWorkerDispatch,
+  workerApiKey,
+} from "./registry.js";
 
 export const WORKER_HEALTH_TIMEOUT_MS = 5_000;
 
@@ -79,16 +86,32 @@ export async function probeWorkerHealth(
   }
 }
 
-/** 处理当前所有待检查或已暂停的 worker；返回本轮实际检查的数量。 */
+/**
+ * 处理当前所有待检查或已暂停的 worker；返回本轮实际检查的数量。
+ *
+ * 待检查名单 = 进程内的 pending_check ∪ 库里已暂停的宿主：调度器重启不会忘记停派，
+ * 重启后仍会对这些宿主做检查，只有晚于暂停时间的一次检查通过才解除。
+ */
 export async function runPendingWorkerHealthChecks(deps: {
   probe?: (workerId: string) => Promise<boolean>;
   circuit?: Pick<typeof workerPtyCircuit, "workersNeedingHealthCheck" | "applyHealthCheck">;
+  listPaused?: () => Promise<string[]>;
+  pause?: (workerId: string, reason: string) => Promise<void>;
+  clearPause?: (workerId: string, checkedAt: Date) => Promise<boolean>;
+  now?: () => Date;
 } = {}): Promise<number> {
   const probe = deps.probe ?? (async (workerId: string) => (await probeWorkerHealth(workerId)).healthy);
   const circuit = deps.circuit ?? workerPtyCircuit;
-  const workers = circuit.workersNeedingHealthCheck();
+  const listPaused = deps.listPaused ?? listDispatchPausedWorkerIds;
+  const pause = deps.pause ?? pauseWorkerDispatch;
+  const clearPause = deps.clearPause ?? clearWorkerDispatchPause;
+  const now = deps.now ?? (() => new Date());
+  const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
   for (const workerId of workers) {
+    const startedAt = now();
     const healthy = await probe(workerId);
+    if (healthy) await clearPause(workerId, startedAt);
+    else await pause(workerId, "宿主级 PTY 检查未通过，暂停向该宿主派新任务");
     circuit.applyHealthCheck(workerId, healthy);
     inc("deepsonar_worker_pty_health_check_total", { result: healthy ? "healthy" : "unhealthy" });
   }

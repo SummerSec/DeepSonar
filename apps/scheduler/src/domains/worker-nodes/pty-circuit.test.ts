@@ -105,17 +105,49 @@ test("#1339 两台宿主：坏的那台暂停派发、好的照常接单，恢�
   circuit.recordObservation("worker-good", obs(), now + 2, "job-1");
 
   const checked: string[] = [];
+  // 停派状态在库里：用内存替身记下暂停记录，验证「重启后仍记得」与 fencing 口径。
+  const paused = new Set<string>();
+  let clock = now;
+  const deps = {
+    circuit,
+    listPaused: async () => [...paused],
+    pause: async (workerId: string) => { paused.add(workerId); },
+    clearPause: async (workerId: string) => { paused.delete(workerId); return true; },
+    now: () => new Date(clock),
+  };
   const failing = async (workerId: string) => { checked.push(workerId); return false; };
-  assert.equal(await runPendingWorkerHealthChecks({ probe: failing, circuit }), 1);
+  assert.equal(await runPendingWorkerHealthChecks({ ...deps, probe: failing }), 1);
   assert.deepEqual(checked, ["worker-bad"], "只检查请求过的那台，健康宿主不被牵连");
-  assert.deepEqual(circuit.pausedWorkerIds(), ["worker-bad"], "检查失败才暂停，且只暂停这台");
+  assert.deepEqual([...paused], ["worker-bad"], "检查失败才暂停，且只暂停这台");
   assert.equal(circuit.statusFor("worker-good", now + 5).state, "closed");
 
   // 恢复：连续两次检查通过后自动接回。
   const healthy = async (workerId: string) => { checked.push(workerId); return true; };
-  await runPendingWorkerHealthChecks({ probe: healthy, circuit });
+  clock += 1_000;
+  await runPendingWorkerHealthChecks({ ...deps, probe: healthy });
   assert.deepEqual(circuit.pausedWorkerIds(), ["worker-bad"], "一次通过还不恢复");
-  await runPendingWorkerHealthChecks({ probe: healthy, circuit });
+  clock += 1_000;
+  await runPendingWorkerHealthChecks({ ...deps, probe: healthy });
   assert.deepEqual(circuit.pausedWorkerIds(), [], "连续通过后自动恢复接单");
-  assert.ok(checked.length >= 3);
+  assert.deepEqual([...paused], [], "库里的暂停记录也要被清掉");
+});
+
+test("#1339 调度器重启后仍按库里的暂停记录继续检查，不会忘记停派", async () => {
+  const { runPendingWorkerHealthChecks } = await import("./health.js");
+  // 新进程：内存里没有任何待检查记录，只有库里的暂停状态。
+  const circuit = new WorkerPtyCircuitRegistry();
+  const checked: string[] = [];
+  const calls: Array<{ workerId: string; startedAt: Date }> = [];
+  const count = await runPendingWorkerHealthChecks({
+    circuit,
+    probe: async (workerId: string) => { checked.push(workerId); return true; },
+    listPaused: async () => ["worker-paused"],
+    pause: async () => { throw new Error("健康时不应再暂停"); },
+    clearPause: async (workerId: string, startedAt: Date) => { calls.push({ workerId, startedAt }); return true; },
+    now: () => new Date("2026-12-05T00:00:00.000Z"),
+  });
+  assert.equal(count, 1);
+  assert.deepEqual(checked, ["worker-paused"], "重启后仍要检查已暂停的宿主");
+  assert.equal(calls[0]?.workerId, "worker-paused");
+  assert.equal(calls[0]?.startedAt.toISOString(), "2026-12-05T00:00:00.000Z", "解除停派必须带上检查开始时间做 fencing");
 });
