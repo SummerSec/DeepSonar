@@ -59,6 +59,38 @@ export function DashboardPage() {
     <div className="page-scroll">
       <PageHeader title="运行态势" eyebrow="CONTROL PLANE / LIVE" />
 
+      <div className="mb-4 grid grid-cols-1 gap-4 xl:grid-cols-12">
+        <section className="surface-shell deepsonar-reveal xl:col-span-7" style={{ animationDelay: "180ms" }}>
+          <div className="surface-core min-h-[350px] p-5 sm:p-6">
+            <div className="flex items-start justify-between gap-4"><div><div className="eyebrow"><span style={{ background: attentionCount ? "#e8bd70" : "#65e6b4" }} />ATTENTION QUEUE</div><h2 className="mt-4 text-xl font-medium tracking-[-0.03em] text-zinc-100">{attentionCount ? "优先处理这些事项" : "当前没有阻塞项"}</h2><p className="mt-1 text-[12px] text-zinc-500">关注队列仍是处置入口，只展示会影响风险闭环或任务推进的事件</p></div><SectionLink to="/projects">进入项目工作台</SectionLink></div>
+            {focusItems.length ? (
+              <div className="mt-6 flex flex-col gap-2">
+                {focusItems.map((item) => <TaskActionCard key={item.id} action={item} />)}
+              </div>
+            ) : <div className="flex min-h-[210px] items-center justify-center"><div className="text-center"><div className="mx-auto grid size-14 place-items-center rounded-full bg-acc-500/[.07] text-acc-300 ring-1 ring-acc-300/10"><Pulse size={23} weight="light" /></div><p className="mt-4 text-[13px] text-zinc-300">系统运行平稳</p><p className="mt-1 text-[11px] text-zinc-600">异常或人工决策会自动汇总到这里</p></div></div>}
+          </div>
+        </section>
+
+        <section className="surface-shell deepsonar-reveal xl:col-span-5" style={{ animationDelay: "240ms" }}>
+          <div className="surface-core min-h-[350px] p-5 sm:p-6">
+            <div className="flex items-start justify-between"><div><div className="eyebrow"><span style={{ background: "#6fbbe8" }} />ACTIVITY</div><h2 className="mt-4 text-xl font-medium tracking-[-0.03em] text-zinc-100">最近活动</h2></div><Waveform size={21} weight="light" className="text-run-400" /></div>
+            {overview?.recent_activity.length ? (
+              <div className="mt-5 flex flex-col">
+                {overview.recent_activity.map((item) => (
+                  <Link key={`${item.kind}-${item.id}`} to={activityHref(item)} className="group flex items-center gap-3 border-b border-[var(--line)] py-3 last:border-0">
+                    <span className="min-w-0 flex-1">
+                      <strong className="block truncate text-[12px] font-medium text-zinc-300 transition-colors group-hover:text-[var(--text)]">{item.title}</strong>
+                      <small className="block truncate font-mono text-[9px] text-zinc-600">{activityKindLabel(item.kind)} · {item.project_name} · {relativeTime(item.at)}</small>
+                    </span>
+                    {item.status ? <StatusBadge status={item.status} /> : null}
+                  </Link>
+                ))}
+              </div>
+            ) : <div className="flex min-h-[230px] items-center justify-center text-[12px] text-zinc-600">创建任务后，活动会按时间出现在这里</div>}
+          </div>
+        </section>
+      </div>
+
       {overview && (
         <>
           <div className="metrics-strip">
@@ -101,38 +133,6 @@ export function DashboardPage() {
           )}
         </>
       )}
-
-      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <section className="surface-shell deepsonar-reveal xl:col-span-7" style={{ animationDelay: "180ms" }}>
-          <div className="surface-core min-h-[350px] p-5 sm:p-6">
-            <div className="flex items-start justify-between gap-4"><div><div className="eyebrow"><span style={{ background: attentionCount ? "#e8bd70" : "#65e6b4" }} />ATTENTION QUEUE</div><h2 className="mt-4 text-xl font-medium tracking-[-0.03em] text-zinc-100">{attentionCount ? "优先处理这些事项" : "当前没有阻塞项"}</h2><p className="mt-1 text-[12px] text-zinc-500">关注队列仍是处置入口，只展示会影响风险闭环或任务推进的事件</p></div><SectionLink to="/projects">进入项目工作台</SectionLink></div>
-            {focusItems.length ? (
-              <div className="mt-6 flex flex-col gap-2">
-                {focusItems.map((item) => <TaskActionCard key={item.id} action={item} />)}
-              </div>
-            ) : <div className="flex min-h-[210px] items-center justify-center"><div className="text-center"><div className="mx-auto grid size-14 place-items-center rounded-full bg-acc-500/[.07] text-acc-300 ring-1 ring-acc-300/10"><Pulse size={23} weight="light" /></div><p className="mt-4 text-[13px] text-zinc-300">系统运行平稳</p><p className="mt-1 text-[11px] text-zinc-600">异常或人工决策会自动汇总到这里</p></div></div>}
-          </div>
-        </section>
-
-        <section className="surface-shell deepsonar-reveal xl:col-span-5" style={{ animationDelay: "240ms" }}>
-          <div className="surface-core min-h-[350px] p-5 sm:p-6">
-            <div className="flex items-start justify-between"><div><div className="eyebrow"><span style={{ background: "#6fbbe8" }} />ACTIVITY</div><h2 className="mt-4 text-xl font-medium tracking-[-0.03em] text-zinc-100">最近活动</h2></div><Waveform size={21} weight="light" className="text-run-400" /></div>
-            {overview?.recent_activity.length ? (
-              <div className="mt-5 flex flex-col">
-                {overview.recent_activity.map((item) => (
-                  <Link key={`${item.kind}-${item.id}`} to={activityHref(item)} className="group flex items-center gap-3 border-b border-[var(--line)] py-3 last:border-0">
-                    <span className="min-w-0 flex-1">
-                      <strong className="block truncate text-[12px] font-medium text-zinc-300 transition-colors group-hover:text-[var(--text)]">{item.title}</strong>
-                      <small className="block truncate font-mono text-[9px] text-zinc-600">{activityKindLabel(item.kind)} · {item.project_name} · {relativeTime(item.at)}</small>
-                    </span>
-                    {item.status ? <StatusBadge status={item.status} /> : null}
-                  </Link>
-                ))}
-              </div>
-            ) : <div className="flex min-h-[230px] items-center justify-center text-[12px] text-zinc-600">创建任务后，活动会按时间出现在这里</div>}
-          </div>
-        </section>
-      </div>
 
       {overview && emptyKind === "none" && (
         <>

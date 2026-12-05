@@ -20,6 +20,19 @@ export function filterSelectOptions(options: readonly SelectOption[], query: str
   return options.filter((option) => searchableText(option).includes(needle));
 }
 
+export function selectKeyAction(
+  key: string,
+  options: readonly SelectOption[],
+  activeIndex: number,
+): { type: "move"; index: number } | { type: "choose"; value: string } | null {
+  if (key === "ArrowDown") return { type: "move", index: options.length ? (activeIndex + 1) % options.length : 0 };
+  if (key === "ArrowUp") return { type: "move", index: options.length ? (activeIndex - 1 + options.length) % options.length : 0 };
+  if (key !== "Enter") return null;
+  const option = options[activeIndex];
+  if (!option || option.disabled) return null;
+  return { type: "choose", value: option.value };
+}
+
 export function toggleMultiValue(values: readonly string[], value: string): string[] {
   return values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
 }
