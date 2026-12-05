@@ -1,3 +1,4 @@
+import { readModelRetryPolicy, retriesForAttempts } from './model-retry-policy.js';
 import { CONTEXT_WINDOW_TOKENS_MAX, CONTEXT_WINDOW_TOKENS_MIN, DSH_REASONING_EFFORTS, isDshReasoningEffort } from "@deepsonar/shared-types";
 import { parseDocument, stringify } from "yaml";
 import { hasInvalidProviderHeaders, sanitizeProviderCustomHeaders } from "./provider-header-policy.js";
@@ -287,6 +288,8 @@ export function buildDshPiAiRuntimeProjection(input: {
   contextWindowTokens?: number | null;
   reasoning?: string | null;
   platformSystemPrompt?: string | null;
+  /** #1476：重试次数与 Pi 同源，默认读 process.env 的 DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS。 */
+  env?: Record<string, string | undefined>;
 }): DshPiAiRuntimeProjection {
   const parsed = parseDshPiAiSettings(input.settingsConfig, input.credentialProvider);
   const selectedModel = input.model?.trim() || parsed.modelIds[0]!;
@@ -295,7 +298,11 @@ export function buildDshPiAiRuntimeProjection(input: {
   profile.baseURL = canonicalUrl(input.gatewayBaseUrl);
   profile.apiKeyEnv = DSH_GATEWAY_KEY_ENV;
   profile.transport = "sse";
-  profile.retryPolicy = { mode: "normal", maxRetries: 0 };
+  // #1476：与 Pi 扩展同一个来源；DSH 的 maxRetries 不含第一次。
+  profile.retryPolicy = {
+    mode: "normal",
+    maxRetries: retriesForAttempts(readModelRetryPolicy(input.env ?? process.env).maxAttempts),
+  };
   profile.streamIdleTimeoutMs = 300_000;
   const reasoning = input.reasoning?.trim() || parsed.reasoning;
   if (reasoning && !isDshReasoningEffort(reasoning)) throw new Error(`DSH runtime reasoning 必须是 ${DSH_REASONING_EFFORTS.join(" | ")}`);

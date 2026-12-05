@@ -268,6 +268,11 @@ export const config = {
   gateway: {
     /** Opt-in repair allowance; absent/0 is unlimited. Frozen on first rejection. */
     repairMaxTokens: usageLimit("DEEPSONAR_REPAIR_MAX_TOKENS", 2_000_000),
+    /**
+     * #1476：注入沙箱的模型请求重试次数（含第一次）。Pi 与 DSH 同源读取；
+     * 非法值由沙箱侧按默认 30 处理并记告警，不阻塞执行。
+     */
+    modelRetryMaxAttempts: str("DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS", "30"),
     /** Endpoint injected into every real sandbox CLI configuration. */
     sandboxUrl: str(
       "DEEPSONAR_GATEWAY_SANDBOX_URL",

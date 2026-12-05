@@ -1,3 +1,4 @@
+import { readModelRetryPolicy } from './model-retry-policy.js';
 import { PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
 
 /** Embedded in both generated Pi and DSH policies; never serializes error prose. */
@@ -474,6 +475,8 @@ export function preparePiMainSdkRequest(model, options, allowance) {
 }
 
 export function createPiMainRequestBudgetExtension(env = process.env, delegate = sdkStreamSimple) {
+  // #1476：次数只从唯一配置读；SDK 自身的重试保持关闭，让每次尝试都重新走 /_allowance 计费。
+  const maxAttempts = Math.max(1, readModelRetryPolicy(env).maxAttempts);
   const gateway = endpoint(env.DEEPSONAR_REQUEST_POLICY_UPSTREAM);
   const token = readPrivateCredential(env.DEEPSONAR_GATEWAY_TOKEN_FILE);
   if (typeof token !== 'string' || !token) fail('PI_MAIN_BUDGET_TOKEN_MISSING');
@@ -519,7 +522,8 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
             let retryOf;
             // Local loop bound is not a grant: admission enforces the original
             // frozen Job-wide cap across requests, tokens and Attempts.
-            for (let retries = 0; retries <= 2; retries++) {
+            // #1476：重试次数来自 DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS（默认 30，含第一次）。
+            for (let retries = 0; retries < maxAttempts; retries++) {
               stage = 'allowance';
               const allowance = await readMainAllowance(gateway, token, options?.signal);
               stage = 'prepare';
@@ -588,7 +592,7 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
                 failure = failureEvent(error);
               }
               if (!failure) { if (pendingStart) output.push(pendingStart); break; }
-              if (visible || retries >= 2 || options?.signal?.aborted
+              if (visible || retries >= maxAttempts - 1 || options?.signal?.aborted
                 || thrownDiagnostic && thrownDiagnostic.category !== 'transient_retryable'
                 || failure.reason === 'aborted' || failure.error?.stopReason === 'aborted'
                 || permanentRequestDiagnostic(requestDiagnostic(failure.error, 'sdk', options?.signal), options?.signal)

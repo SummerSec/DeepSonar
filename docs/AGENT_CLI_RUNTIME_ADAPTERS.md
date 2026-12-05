@@ -27,6 +27,8 @@ DSH 0.2.1-rc.2 的 `subagent` 立即返回 activation，父会话首次 idle 不
 
 ## 运行镜像内治理代码检查（#979）
 
+模型请求重试次数由 `DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS` 统一配置（默认 30 次尝试，含第一次；合法范围 0-100）。Scheduler 在启动执行时把它注入沙箱 env，Pi 扩展与 DSH profile 都从这一处读取，不允许各自读各自的环境：Pi 侧的重试仍在扩展内循环，每次尝试都重新走 `/_allowance` 计费，只有「尚未产生可见输出、错误分类为可重试瞬态」且网关确认没有开始时才重试；DSH 用同一个值填 `retryPolicy.maxRetries`（比尝试数少一）。值非法（负数、非整数、超过上限）时按默认处理并打印一次告警，不阻塞执行。改这个值不放宽幂等与预算校验，也不改网关自身的重试次数（#1476）。
+
 DSH 的受治理插件固化在镜像内。设置 `DEEPSONAR_REQUEST_POLICY_UPSTREAM` 时，启动前检查插件 manifest、vendor/artifact/helper 字节和 SDK 版本，helper 必须匹配当前 Scheduler 的请求预算源，artifact 必须匹配 Scheduler 固定的治理入口摘要，不能由镜像自身 manifest 选择可执行代码；缺失或陈旧返回 `DSH_REQUEST_BUDGET_IMAGE_CONTENT_INVALID`，不让 Cordis 吞掉加载错误后报 provider 未注册。无 Gateway 的独立 CLI 路径不因此新增检查，受治理路径不回退原始 adapter。
 
 Pi 主请求预算扩展及 Claude 请求包装仍由 `runtime-agent` 每次启动上传。Pi 可选 OM 则是镜像内 wrapper：新 Job 最低运行镜像保持 `0.6.3`（下限不得高于随仓库 catalog 实际发布的版本，否则 OM 准入会把所有新 Job 挡在创建阶段），启动/恢复前校验当前 wrapper 的精确 SHA-256，陈旧 wrapper 由内容守卫拒绝；旧冻结 Job 不重新写入快照，仍由内容守卫拒绝。npm 包版本和非空文件不能证明存在 request-id/allowance/settlement 契约。源码、真实 OCI 核验与发布/运维边界见 [#979 诊断与恢复](RUNTIME_IMAGE_GOVERNANCE_979.md)。新增回归待最终 SHA Actions，未执行真实模型或生产任务。

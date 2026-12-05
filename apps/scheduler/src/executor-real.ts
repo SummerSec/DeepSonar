@@ -853,6 +853,8 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
       registerJobEvidenceSecrets(jobId, [observationalMemoryGatewayToken]);
     }
     env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl;
+    // #1476：与上面同一条注入路径，Pi 与 DSH 都从这里读重试次数。
+    env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = config.gateway.modelRetryMaxAttempts;
     if (provider === "pi" && !materializedProviderConfig) {
       runtimeConfigFiles = materializeProviderSettings({
         agentCli: "pi",
