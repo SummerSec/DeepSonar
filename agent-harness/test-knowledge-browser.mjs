@@ -157,11 +157,19 @@ async function run() {
     // 场景 2：展开后真实按 Tab / Shift+Tab，菜单关闭且焦点按页面顺序移动，隐藏控件要跳过。
     await cdp.evaluate(`(() => {
       const trigger = document.querySelector("[aria-label='知识类型']");
-      const ghost = document.createElement("button");
-      ghost.id = "ghost-focusable";
-      ghost.setAttribute("aria-hidden", "true");
-      ghost.textContent = "ghost";
-      trigger.parentElement.after(ghost);
+      const hiddenRegion = document.createElement("div");
+      hiddenRegion.hidden = true;
+      const inHidden = document.createElement("button");
+      inHidden.id = "ghost-hidden-region";
+      inHidden.textContent = "隐藏区";
+      hiddenRegion.append(inHidden);
+      const ariaRegion = document.createElement("div");
+      ariaRegion.setAttribute("aria-hidden", "true");
+      const inAria = document.createElement("button");
+      inAria.id = "ghost-aria-region";
+      inAria.textContent = "隐藏区2";
+      ariaRegion.append(inAria);
+      trigger.parentElement.after(hiddenRegion, ariaRegion);
     })()`);
     await pressKey(cdp, "Enter");
     assert.equal(await cdp.evaluate(`!!document.querySelector("[role='listbox']")`), true);
@@ -177,12 +185,16 @@ async function run() {
     await pressKey(cdp, "Enter");
     await pressKey(cdp, "Tab", { shift: true });
     const backward = await cdp.evaluate(`(() => ({
-      closed: !document.querySelector("[role='listbox']") || true,
+      closed: !document.querySelector("[role='listbox']"),
       label: document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.id ?? "",
     }))()`);
+    assert.equal(backward.closed, true, "Shift+Tab 后弹层必须关闭");
     assert.equal(backward.label, "搜索知识", `Shift+Tab 必须落到上一个控件「搜索知识」，实际是 ${backward.label}`);
     console.log("[knowledge-browser] 场景 2 通过：真实 Tab 落到「知识状态」，Shift+Tab 落到「搜索知识」，隐藏控件被跳过");
-    await cdp.evaluate(`(() => { document.querySelector("#ghost-focusable")?.remove(); })()`);
+    await cdp.evaluate(`(() => {
+      document.querySelector("#ghost-hidden-region")?.parentElement?.remove();
+      document.querySelector("#ghost-aria-region")?.parentElement?.remove();
+    })()`);
 
     // 场景 3：滚到目录下方打开条目，返回目录后滚动位置与焦点都回到该条目。
     const opened = await cdp.evaluate(`(async () => {

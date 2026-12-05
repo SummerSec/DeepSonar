@@ -58,6 +58,20 @@ test("keyboard moves and applies a searchless select", { timeout: 4000 }, async 
   teardown(dom, root);
 });
 
+function HiddenNeighborsHarness() {
+  const [value, setValue] = useState("");
+  return createElement("div", null,
+    createElement("button", { id: "before" }, "上一个"),
+    createElement(SearchableSelect, {
+      ariaLabel: "知识类型", searchable: false, value, onChange: setValue, placeholder: "全部类型",
+      options: [{ value: "memory", label: "记忆" }, { value: "skill", label: "Skill" }],
+    }),
+    // 隐藏区域里的按钮：Tab 必须跳过它们。
+    createElement("div", { hidden: true }, createElement("button", { id: "hidden-container" }, "隐藏区")),
+    createElement("div", { "aria-hidden": "true" }, createElement("button", { id: "aria-hidden-container" }, "隐藏区2")),
+    createElement("button", { id: "after" }, "下一个"));
+}
+
 function NeighborsHarness() {
   const [value, setValue] = useState("");
   return createElement("div", null,
@@ -89,6 +103,25 @@ test("Tab closes the popup and keeps the page focus order", { timeout: 4000 }, a
   });
   assert.equal(dom.window.document.querySelector("[role='listbox']"), null, "Shift+Tab 后菜单必须关闭");
   assert.equal(dom.window.document.activeElement?.id, "before", "Shift+Tab 应到触发按钮前面的控件");
+  teardown(dom, root);
+});
+
+test("Tab skips controls inside hidden regions", { timeout: 4000 }, async () => {
+  const { dom, root } = setup();
+  await act(async () => { root.render(createElement(HiddenNeighborsHarness)); });
+  const trigger = dom.window.document.querySelector("[aria-label='知识类型']") as HTMLButtonElement;
+  await act(async () => { trigger.click(); });
+  const list = dom.window.document.querySelector("[role='listbox']") as HTMLElement;
+  await act(async () => { key(dom, list, "Tab"); });
+  assert.equal(dom.window.document.activeElement?.id, "after", "隐藏区域里的按钮必须被跳过");
+
+  await act(async () => { trigger.click(); });
+  const reopened = dom.window.document.querySelector("[role='listbox']") as HTMLElement;
+  await act(async () => {
+    reopened.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+  });
+  assert.equal(dom.window.document.querySelector("[role='listbox']"), null, "Shift+Tab 也要关闭菜单");
+  assert.equal(dom.window.document.activeElement?.id, "before", "Shift+Tab 跳过隐藏区落到前一个控件");
   teardown(dom, root);
 });
 

@@ -30,8 +30,8 @@ const TAB_FOCUSABLE = "a[href], button, input, select, textarea, [tabindex]";
 function tabFocusable(): HTMLElement[] {
   return [...document.querySelectorAll<HTMLElement>(TAB_FOCUSABLE)].filter((element) =>
     !element.hasAttribute("disabled")
-    && !element.hasAttribute("hidden")
-    && element.getAttribute("aria-hidden") !== "true"
+    // 隐藏区域里的控件不能成为焦点目标：元素本身或任一祖先被隐藏都跳过。
+    && element.closest("[hidden], [aria-hidden='true'], [inert]") === null
     && element.getAttribute("tabindex") !== "-1");
 }
 
