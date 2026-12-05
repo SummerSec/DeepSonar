@@ -234,6 +234,8 @@ export function ProjectKnowledgePage() {
     if (selectedId || !seenId) return;
     const node = scrollerRef.current;
     if (node) node.scrollTop = catalogScroll.current;
+    seenRow.current?.focus({ preventScroll: true });
+    if (node) node.scrollTop = catalogScroll.current;
   }, [selectedId, seenId, items]);
 
   async function loadMoreVersions() {
