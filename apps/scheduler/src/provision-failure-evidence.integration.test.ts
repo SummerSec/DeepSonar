@@ -274,6 +274,24 @@ test("provision diagnostics commit before cleanup and read back only through the
     }), "absent");
     const [stillUnknown] = await sql`SELECT sandbox_id FROM jobs WHERE id = ${missingJob.jobId}`;
     assert.equal(stillUnknown.sandbox_id, null, "查不到就保持未知，不重试创建");
+    // 拒绝写回：Job 已不是 provisioning 时两边都不动，效果仍是未知。
+    const refusedJob = await adoptJob();
+    await sql.begin(tx => attempts.beginEffect(tx as unknown as typeof sql, refusedJob.attemptId, {
+      effectId: "provision:1", kind: "provision", step: 1, replayPolicy: "never",
+      resourceIdentity: { job_id: refusedJob.jobId, attempt_id: refusedJob.attemptId },
+    }));
+    await sql`UPDATE jobs SET status = 'cancelled', finished_at = now(), error = '测试取消' WHERE id = ${refusedJob.jobId}`;
+    assert.equal(await adoption.adoptUnknownProvisionSandbox({
+      runner: adoptionRunner([{ resourceId: "sbx-c", ...refusedJob }]),
+      jobId: refusedJob.jobId, attemptId: refusedJob.attemptId, projectId: adoptionProject,
+    }), "not_recorded");
+    const [refused] = await sql`SELECT j.status AS job, j.sandbox_id AS job_sandbox, a.sandbox_id AS attempt_sandbox
+      FROM jobs j JOIN job_attempts a ON a.job_id = j.id WHERE j.id = ${refusedJob.jobId}`;
+    assert.deepEqual({ ...refused }, { job: "cancelled", job_sandbox: null, attempt_sandbox: null },
+      "拒绝写回时 Job 与 Attempt 都不得改动");
+    const [refusedEffect] = await sql`SELECT status FROM job_attempt_effects WHERE attempt_id = ${refusedJob.attemptId}`;
+    assert.equal(refusedEffect.status, "effect_pending", "拒绝写回不得改动效果状态");
+
     // 采纳写的是持续审计，项目只能留壳，不能硬删（gate-contract 棘轮）。
     const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
     await sql`DELETE FROM jobs WHERE project_id = ${adoptionProject}`;

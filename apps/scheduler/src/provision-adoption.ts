@@ -58,20 +58,31 @@ export async function adoptUnknownProvisionSandbox(input: {
   }
   if (verdict.outcome === "absent") return "absent";
 
-  // 只把 ID 记回这次 Attempt。phase 与任何效果结算都不动，所以不会因此恢复执行。
+  // 只把 ID 记回这次 Attempt。锁序与生命周期一致（先 Job 再 Attempt），并且先核对
+  // 「仍是同一活动轮次、未取消、两边都还没有沙箱」；任何一项不成立就两边都不动，
+  // 不让采纳只写进去一半。phase 与效果结算一律不改，所以不会因此恢复执行。
   const recorded = await db.begin(async (txRaw) => {
     // SAFETY: the transaction handle exposes the same tagged-template interface as sql.
     const tx = txRaw as unknown as typeof sql;
-    const [attempt] = await tx<{ id: string; status: string; sandbox_id: string | null }[]>`
-      SELECT id, status, sandbox_id FROM job_attempts WHERE id = ${input.attemptId} AND job_id = ${input.jobId} FOR UPDATE`;
+    const [job] = await tx<{ id: string; status: string; sandbox_id: string | null }[]>`
+      SELECT id, status, sandbox_id FROM jobs WHERE id = ${input.jobId} FOR UPDATE`;
+    if (!job) return { recorded: false as const, reason: "job_missing" };
+    if (String(job.status) !== "provisioning") return { recorded: false as const, reason: "job_not_provisioning" };
+    if (job.sandbox_id) return { recorded: false as const, reason: "job_already_bound" };
+    const [attempt] = await tx<{ id: string; status: string; sandbox_id: string | null; cancel_requested: boolean | null }[]>`
+      SELECT id, status, sandbox_id, cancel_requested FROM job_attempts
+       WHERE id = ${input.attemptId} AND job_id = ${input.jobId} FOR UPDATE`;
     if (!attempt) return { recorded: false as const, reason: "attempt_missing" };
     if (String(attempt.status) !== "active") return { recorded: false as const, reason: "attempt_not_active" };
+    if (attempt.cancel_requested === true) return { recorded: false as const, reason: "attempt_cancelled" };
     if (attempt.sandbox_id) return { recorded: false as const, reason: "attempt_already_bound" };
-    await tx`UPDATE job_attempts SET sandbox_id = ${verdict.resourceId}, updated_at = clock_timestamp()
-      WHERE id = ${input.attemptId} AND sandbox_id IS NULL`;
-    const [job] = await tx`UPDATE jobs SET sandbox_id = ${verdict.resourceId}
+    const [bound] = await tx`UPDATE jobs SET sandbox_id = ${verdict.resourceId}
       WHERE id = ${input.jobId} AND status = 'provisioning' AND sandbox_id IS NULL RETURNING id`;
-    return job ? { recorded: true as const, reason: "recorded" } : { recorded: false as const, reason: "job_not_provisioning" };
+    if (!bound) return { recorded: false as const, reason: "job_not_provisioning" };
+    const [boundAttempt] = await tx`UPDATE job_attempts SET sandbox_id = ${verdict.resourceId}, updated_at = clock_timestamp()
+      WHERE id = ${input.attemptId} AND status = 'active' AND sandbox_id IS NULL RETURNING id`;
+    if (!boundAttempt) throw new Error("PROVISION_ADOPTION_ATTEMPT_CHANGED");
+    return { recorded: true as const, reason: "recorded" };
   });
   await recordDurableSystemAudit({
     action: "job.provision_adopted",
