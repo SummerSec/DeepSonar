@@ -92,7 +92,8 @@ test("#1339 创建失败与超时都判失败，并且照样回收", async () =>
   const timedOut = await probeWorkerHealth("worker-a", 50, { ...baseDeps, createClient: () => hanging.client });
   assert.equal(timedOut.healthy, false);
   assert.match(timedOut.reason, /TIMEOUT/u);
-  assert.equal(timedOut.outcomeUnknown, true, "创建超时属于结果未知，调用方不能把探针租约清掉");
+  // 这里 create 已经返回、拿到句柄并在 finally 里 kill：超时是确定的失败，不是「结果未知」。
+  assert.notEqual(timedOut.outcomeUnknown, true);
 });
 
 test("#1339 没配置探测镜像时如实回无法验证，不伪造健康结论", async () => {
@@ -116,6 +117,7 @@ test("#1339 创建结果未知后进入冷却，调度循环不再滚动发探�
   });
   const first = await probeWorkerHealth("worker-a", 30, { ...baseDeps, createClient: () => hanging.client });
   assert.equal(first.healthy, false, "拿不到句柄不能算健康");
+  assert.equal(first.outcomeUnknown, true, "创建超时：宿主可能已受理，调用方不能清探针租约");
   let probed = 0;
   const count = await runPendingWorkerHealthChecks({
     probe: async () => { probed += 1; return { healthy: true, verifiable: true, reason: "ok" }; },
