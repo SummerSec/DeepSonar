@@ -118,6 +118,8 @@ export interface SandboxRunner {
   /** Reconnect a persisted provider resource so Scheduler restart can resume exec/PTY. */
   ensureHost(handle: RunHandle): Promise<RuntimeHost>;
   listResources(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]>;
+  /** #1309: host-scoped lookup for one create attempt; `null` when the create host is unknown. */
+  listOnCreateHost?(filter: { jobId: string; attemptId: string }): Promise<RuntimeResource[] | null>;
   destroyResource(resource: RuntimeResource): Promise<void>;
 }
 

@@ -155,6 +155,19 @@ export function createWorkerPlaneOpenSandboxClient(options: WorkerPlaneDeps): Op
       }
       return items;
     },
+    /**
+     * #1309：只查本次 create 命中的那台 worker。宿主未知（没有记录、节点已下线、
+     * 缺 API key）一律返回 null，调用方不得据此在任何其它宿主上采纳匹配。
+     */
+    async listOnCreateHost(filter) {
+      const workerId = attemptedCreateWorkers.get(`${filter.jobId}:${filter.attemptId}`);
+      if (!workerId) return null;
+      const node = (await listWorkers()).find((item) => item.id === workerId);
+      if (!node) return null;
+      const client = clientFor(node);
+      if (!client) return null;
+      return client.list(filter);
+    },
     async verifyAbsent(filter) {
       const key = `${filter.jobId}:${filter.attemptId}`;
       const workerId = attemptedCreateWorkers.get(key);

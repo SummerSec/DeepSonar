@@ -137,6 +137,12 @@ export interface OpenSandboxClient {
    * (e.g. missing worker API key or unknown create target); never treat a partial list as absence.
    */
   verifyAbsent?(filter: { jobId: string; attemptId: string }): Promise<boolean>;
+  /**
+   * #1309: list sandboxes for `(jobId, attemptId)` **only on the host the create attempt hit**.
+   * Return `null` when that host cannot be identified or queried, so callers never adopt a
+   * match observed on another host; an empty array means that host itself reports none.
+   */
+  listOnCreateHost?(filter: { jobId: string; attemptId: string }): Promise<RuntimeResource[] | null>;
 }
 
 export const OPENSANDBOX_ALIVE_PROBE_ATTEMPTS = 3;
@@ -943,6 +949,14 @@ export class OpenSandboxRunner implements SandboxRunner {
 
   async listResources(filter?: { jobId?: string; attemptId?: string }): Promise<RuntimeResource[]> {
     return (await this.client.list(filter)).filter(isManagedRuntimeResource);
+  }
+
+  /** #1309：只查本次 create 命中的那台宿主；无法确认宿主时返回 null。 */
+  async listOnCreateHost(filter: { jobId: string; attemptId: string }): Promise<RuntimeResource[] | null> {
+    const list = this.client.listOnCreateHost;
+    if (!list) return null;
+    const resources = await list.call(this.client, filter);
+    return resources === null ? null : resources.filter(isManagedRuntimeResource);
   }
 
   async destroyResource(resource: RuntimeResource): Promise<void> {
