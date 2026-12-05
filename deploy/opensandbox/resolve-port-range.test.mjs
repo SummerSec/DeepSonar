@@ -169,6 +169,9 @@ test("DOCKER_CONTEXT wins over a local DOCKER_HOST", () => {
 
 test("an unresolvable endpoint is treated as remote instead of guessing", () => {
   assert.equal(targetsRemoteDockerHost({}, { run: () => { throw new Error("spawn docker ENOENT"); } }), true);
+  // 选中的 context 答不上端点时也不许当成本机。
+  assert.equal(targetsRemoteDockerHost({ DOCKER_CONTEXT: "remote-ssh" }, { run: () => "" }), true);
+  assert.equal(targetsRemoteDockerHost({}, { run: (args) => (args[1] === "show" ? "remote-ssh" : "not json") }), true);
 });
 
 test("non-Windows hosts are skipped and never write", () => {

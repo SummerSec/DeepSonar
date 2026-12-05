@@ -140,13 +140,20 @@ export function effectiveDockerEndpoint(env = process.env, deps = {}) {
   const run = deps.run ?? runDockerCli;
   const selected = String(env.DOCKER_CONTEXT ?? "").trim();
   if (selected && selected !== "default") {
-    return parseDockerEndpoint(run(["context", "inspect", selected, "--format", "{{json .Endpoints.docker.Host}}"]));
+    return requireContextEndpoint(selected, run);
   }
   const current = String(run(["context", "show"]) ?? "").trim();
   if (current && current !== "default") {
-    return parseDockerEndpoint(run(["context", "inspect", current, "--format", "{{json .Endpoints.docker.Host}}"]));
+    return requireContextEndpoint(current, run);
   }
   return String(env.DOCKER_HOST ?? "").trim();
+}
+
+/** A named context we cannot read is not evidence of a local daemon: fail closed. */
+function requireContextEndpoint(context, run) {
+  const endpoint = parseDockerEndpoint(run(["context", "inspect", context, "--format", "{{json .Endpoints.docker.Host}}"]));
+  if (!endpoint) throw new Error(`docker context ${context} did not report an endpoint`);
+  return endpoint;
 }
 
 /**
