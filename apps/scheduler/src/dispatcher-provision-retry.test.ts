@@ -4,6 +4,7 @@ import test from "node:test";
 import { classifyDispatcherFailure, formatDispatcherFailureMessage, isRetryableProvisionFailure } from "./dispatcher.js";
 import { countConsumedProvisionRetries, planAutomaticProvisionRetry } from "./provision-retry-budget.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
+import { classifyProvisionAdoption } from "./provision-adoption.js";
 
 test("OpenSandbox container startup errors retain nested provider details", () => {
   const error = Object.assign(new Error("Egress sidecar container failed to start."), {
@@ -193,4 +194,28 @@ test("#1309 边界回归：本地 not_applied、错误文本与当日 host 实�
   // #1309：sidecar 启动失败要有可检索日志，且不得把原始错误文本写进日志行。
   assert.match(source, /provision_failed job=\$\{jobId\} sidecar_start=/);
   assert.doesNotMatch(source, /provision_failed[^`]*\$\{error/);
+});
+
+test("#1309 adopt only exact Job/Attempt ownership, and never guess on duplicates", () => {
+  const job = "job-1", attempt = "attempt-1";
+  assert.deepEqual(classifyProvisionAdoption([], job, attempt), { outcome: "absent", resourceId: null, matched: 0 });
+  assert.deepEqual(
+    classifyProvisionAdoption([{ resourceId: "sbx-1", jobId: job, attemptId: attempt }], job, attempt),
+    { outcome: "adopted", resourceId: "sbx-1", matched: 1 },
+  );
+  const duplicates = classifyProvisionAdoption([
+    { resourceId: "sbx-1", jobId: job, attemptId: attempt },
+    { resourceId: "sbx-2", jobId: job, attemptId: attempt },
+  ], job, attempt);
+  assert.equal(duplicates.outcome, "duplicate", "查到多个只能上报重复");
+  assert.equal(duplicates.resourceId, null, "重复时不得挑一个当成结论");
+  assert.equal(duplicates.matched, 2);
+  // 列出过滤条件不可单独当作归属证明：归属不符或缺失都必须当成没查到。
+  for (const foreign of [
+    { resourceId: "x", jobId: job, attemptId: "other" },
+    { resourceId: "x", jobId: "other", attemptId: attempt },
+    { resourceId: "x", jobId: "", attemptId: "" },
+  ]) {
+    assert.equal(classifyProvisionAdoption([foreign], job, attempt).outcome, "absent");
+  }
 });

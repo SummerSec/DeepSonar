@@ -226,6 +226,7 @@ const HELP: Record<string, string> = {
   deepsonar_agent_context_window_exceeded_total: "Agent runs that hit provider context window limits (Prompt is too long)",
   deepsonar_context_window_exceeded_retry_total: "Automatic Job retries after context_window_exceeded with prompt compaction",
   deepsonar_sandbox_cleanup_failed_total: "Sandbox destroy/cleanup failures",
+  deepsonar_provision_duplicate_sandboxes_total: "Same-attempt provision lookups that found more than one sandbox (#1309; report only, never retried or deleted)",
   deepsonar_shared_assets_cleanup_failed_total: "共享资产卷清理失败次数",
   deepsonar_shared_assets_lifecycle_conflicts_total: "Shared asset lifecycle conflicts, by operation and reason",
   deepsonar_shared_assets_lifecycle_lock_wait_seconds_sum: "Sum of shared asset lifecycle lock wait durations in seconds, by operation",
