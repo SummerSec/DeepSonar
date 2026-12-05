@@ -51,14 +51,14 @@ test("DSH accepts an arbitrary llm-pi-ai provider route from settings YAML", () 
 
 test("#1476 DSH 的重试次数与 Pi 同源，来自 DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS", () => {
   const base = { settingsConfig: thirdPartySettings, credentialProvider: "openai", gatewayBaseUrl: "http://deepsonar-gateway:3100/gateway", model: "gpt-5.6" };
-  const defaults = buildDshPiAiRuntimeProjection({ ...base, env: {} });
-  assert.equal(defaults.config.providers.xxxx!.retryPolicy.maxRetries, 29, "默认 30 次尝试 = 29 次重试");
-
-  const custom = buildDshPiAiRuntimeProjection({ ...base, env: { DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "5" } });
-  assert.equal(custom.config.providers.xxxx!.retryPolicy.maxRetries, 4);
-
-  const invalid = buildDshPiAiRuntimeProjection({ ...base, env: { DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "-3" } });
-  assert.equal(invalid.config.providers.xxxx!.retryPolicy.maxRetries, 29, "非法值回落到默认");
+  const retries = (env: Record<string, string>) => {
+    const runtime = buildDshPiAiRuntimeProjection({ ...base, env });
+    const profile = runtime.config.providers.xxxx as { retryPolicy: { maxRetries: number } };
+    return profile.retryPolicy.maxRetries;
+  };
+  assert.equal(retries({}), 29, "默认 30 次尝试 = 29 次重试");
+  assert.equal(retries({ DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "5" }), 4);
+  assert.equal(retries({ DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "-3" }), 29, "非法值回落到默认");
 });
 
 test("DSH runtime projection routes third-party profiles through the Job Gateway", () => {
