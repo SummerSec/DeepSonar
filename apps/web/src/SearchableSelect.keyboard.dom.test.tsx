@@ -54,6 +54,7 @@ test("keyboard moves and applies a searchless select", { timeout: 4000 }, async 
   await act(async () => { key(dom, list, "Enter"); });
   assert.equal(trigger.textContent?.includes("Skill"), true);
   assert.equal(dom.window.document.querySelector("[role='listbox']"), null);
+  assert.equal(dom.window.document.activeElement, trigger, "Enter 应用后焦点必须回到触发按钮，才能继续 Tab");
   teardown(dom, root);
 });
 

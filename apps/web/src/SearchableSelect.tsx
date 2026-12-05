@@ -64,12 +64,18 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
     setPosition((current) => current.top === next.top && current.left === next.left && current.width === next.width && current.above === next.above ? current : next);
   }, [anchor, options.length, searchable]);
 
+  // 单选选中后弹层会被卸载，焦点必须回到触发按钮；否则键盘用户停在已消失的弹层上，无法继续 Tab。
+  const select = (value: string) => {
+    onSelect(value);
+    if (!multiple) anchor.focus();
+  };
+
   const onOptionKey = (event: { key: string; preventDefault: () => void }) => {
     const action = selectKeyAction(event.key, visible, activeIndex);
     if (!action) return;
     event.preventDefault();
     if (action.type === "move") setActiveIndex(action.index);
-    else onSelect(action.value);
+    else select(action.value);
   };
 
   useLayoutEffect(() => {
@@ -134,7 +140,7 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
           const shape = multiple ? "rounded" : "rounded-full";
           const markTone = checked ? "border-acc-400/50 bg-acc-500/20 text-acc-400" : "border-[var(--line-strong)] text-transparent";
           const markClass = `grid size-4 shrink-0 place-items-center border mt-0.5 ${shape} ${markTone}`;
-          return <button id={`${popupId}-option-${index}`} key={option.value} type="button" role="option" aria-selected={checked} disabled={option.disabled} title={optionTitle(option)} onMouseEnter={() => setActiveIndex(index)} onClick={() => onSelect(option.value)} className={rowClass}>
+          return <button id={`${popupId}-option-${index}`} key={option.value} type="button" role="option" aria-selected={checked} disabled={option.disabled} title={optionTitle(option)} onMouseEnter={() => setActiveIndex(index)} onClick={() => select(option.value)} className={rowClass}>
             <span className={markClass}><Check size={10} weight="bold" /></span>
             <span className="min-w-0 flex-1">
               <span className="block whitespace-normal break-words">{option.label}</span>
