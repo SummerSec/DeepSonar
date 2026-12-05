@@ -136,11 +136,39 @@ test("a config without the keys is rejected instead of silently patched", () => 
     /missing port_range_min\/port_range_max/u);
 });
 
+// Fake docker CLI: `context show` answers with the active context, `context inspect`
+// answers with that context's endpoint. Keeps the unit tests off a real daemon.
+const localContext = () => ({ run: (args) => (args[1] === "show" ? "desktop-linux" : '"npipe:////./pipe/dockerDesktopLinuxEngine"') });
+const remoteContext = (endpoint) => ({
+  run: (args) => (args[1] === "show" ? "remote-ssh" : JSON.stringify(endpoint)),
+});
+const defaultContext = () => ({ run: (args) => (args[1] === "show" ? "default" : "") });
+
 test("remote DOCKER_HOST is not our port table", () => {
-  assert.equal(targetsRemoteDockerHost({}), false);
-  assert.equal(targetsRemoteDockerHost({ DOCKER_HOST: "npipe:////./pipe/docker_engine" }), false);
-  assert.equal(targetsRemoteDockerHost({ DOCKER_HOST: "unix:///var/run/docker.sock" }), false);
-  assert.equal(targetsRemoteDockerHost({ DOCKER_HOST: "tcp://10.0.0.5:2375" }), true);
+  assert.equal(targetsRemoteDockerHost({}, defaultContext()), false);
+  assert.equal(targetsRemoteDockerHost({ DOCKER_HOST: "npipe:////./pipe/docker_engine" }, defaultContext()), false);
+  assert.equal(targetsRemoteDockerHost({ DOCKER_HOST: "unix:///var/run/docker.sock" }, defaultContext()), false);
+  assert.equal(targetsRemoteDockerHost({ DOCKER_HOST: "tcp://10.0.0.5:2375" }, defaultContext()), true);
+});
+
+test("a local context resolves to this host's pipe and keeps the table", () => {
+  assert.equal(targetsRemoteDockerHost({}, localContext()), false);
+});
+
+test("a selected remote context without DOCKER_HOST is not our port table", () => {
+  assert.equal(targetsRemoteDockerHost({}, remoteContext("ssh://deploy@10.0.0.9")), true);
+  assert.equal(targetsRemoteDockerHost({}, remoteContext("tcp://10.0.0.5:2375")), true);
+});
+
+test("DOCKER_CONTEXT wins over a local DOCKER_HOST", () => {
+  const env = { DOCKER_CONTEXT: "remote-ssh", DOCKER_HOST: "npipe:////./pipe/docker_engine" };
+  assert.equal(targetsRemoteDockerHost(env, remoteContext("ssh://deploy@10.0.0.9")), true);
+  // 同一个 env 指向本机 pipe 时仍然是本机。
+  assert.equal(targetsRemoteDockerHost(env, { run: (args) => (args[1] === "show" ? "" : '"npipe:////./pipe/docker_engine"') }), false);
+});
+
+test("an unresolvable endpoint is treated as remote instead of guessing", () => {
+  assert.equal(targetsRemoteDockerHost({}, { run: () => { throw new Error("spawn docker ENOENT"); } }), true);
 });
 
 test("non-Windows hosts are skipped and never write", () => {
@@ -154,7 +182,7 @@ test("non-Windows hosts are skipped and never write", () => {
 test("a hung netsh falls back instead of stalling the deploy", () => {
   withTempConfig(({ configPath, outputPath }) => {
     const result = resolveRuntimeConfig({
-      configPath, outputPath, platform: "win32", env: {},
+      configPath, outputPath, platform: "win32", env: {}, dockerRun: defaultContext().run,
       readRanges: () => { throw new Error(`spawnSync netsh ETIMEDOUT after ${NETSH_TIMEOUT_MS}ms`); },
     });
     assert.equal(result.status, "skipped");
@@ -166,7 +194,7 @@ test("a hung netsh falls back instead of stalling the deploy", () => {
 test("an unrecognized table falls back instead of emitting the static window", () => {
   withTempConfig(({ configPath, outputPath }) => {
     const result = resolveRuntimeConfig({
-      configPath, outputPath, platform: "win32", env: {},
+      configPath, outputPath, platform: "win32", env: {}, dockerRun: defaultContext().run,
       readRanges: () => parseExclusionTable("Access is denied."),
     });
     assert.equal(result.status, "skipped");
@@ -193,10 +221,10 @@ test("a remote daemon is skipped even on win32", () => {
   withTempConfig(({ configPath, outputPath }) => {
     const result = resolveRuntimeConfig({
       configPath, outputPath, platform: "win32", env: { DOCKER_HOST: "tcp://10.0.0.5:2375" },
-      readRanges: () => ({ recognized: true, ranges: OBSERVED_RANGES }),
+      readRanges: () => ({ recognized: true, ranges: OBSERVED_RANGES }), dockerRun: defaultContext().run,
     });
     assert.equal(result.status, "skipped");
-    assert.match(result.reason, /remote daemon/u);
+    assert.match(result.reason, /not this host/u);
     assert.equal(existsSync(outputPath), false);
   });
 });
@@ -204,7 +232,7 @@ test("a remote daemon is skipped even on win32", () => {
 test("a recognized table with a usable gap writes the runtime config", () => {
   withTempConfig(({ configPath, outputPath }) => {
     const result = resolveRuntimeConfig({
-      configPath, outputPath, platform: "win32", env: {},
+      configPath, outputPath, platform: "win32", env: {}, dockerRun: defaultContext().run,
       readRanges: () => ({ recognized: true, ranges: OBSERVED_RANGES }),
     });
     assert.equal(result.status, "written");

@@ -16,8 +16,9 @@
  * config.toml: non-Windows hosts and failed detection keep the committed file.
  *
  * Scope: the table belongs to the machine running `netsh`, which is the host
- * whose ports Docker binds. When DOCKER_HOST points at a remote daemon the
- * local table says nothing about that host, so detection is skipped.
+ * whose ports Docker binds. When the docker CLI in use talks to another host
+ * (`DOCKER_HOST`, or a selected remote `DOCKER_CONTEXT` which takes priority)
+ * the local table says nothing about that host, so detection is skipped.
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -103,11 +104,65 @@ export function rewritePortRange(toml, min, max) {
     .replace(/^port_range_max\s*=.*$/mu, `port_range_max = ${max}`);
 }
 
-/** A remote daemon binds on its own host; the local table is not evidence. */
-export function targetsRemoteDockerHost(env = process.env) {
-  const host = String(env.DOCKER_HOST ?? "").trim();
-  if (!host) return false;
-  return !/^(npipe|unix):\/\//iu.test(host);
+/** Local daemons are reachable over a named pipe or a unix socket; anything else is another host. */
+export const LOCAL_DOCKER_ENDPOINT_RE = /^(npipe|unix):\/\//iu;
+/** `docker context show/inspect` answers instantly; a hung CLI must not stall the deploy. */
+export const DOCKER_CLI_TIMEOUT_MS = 5000;
+
+function runDockerCli(args, timeoutMs = DOCKER_CLI_TIMEOUT_MS) {
+  return execFileSync("docker", args, {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+  });
+}
+
+/** `--format '{{json .Endpoints.docker.Host}}'` prints a JSON string; tolerate raw text too. */
+export function parseDockerEndpoint(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed === "string" ? parsed.trim() : "";
+  } catch {
+    return raw.replace(/^"|"$/gu, "").trim();
+  }
+}
+
+/**
+ * The endpoint the deploy's docker CLI actually talks to.
+ *
+ * `DOCKER_CONTEXT` wins over `DOCKER_HOST`, and a selected remote context works
+ * without `DOCKER_HOST` at all, so reading the env alone is not enough.
+ */
+export function effectiveDockerEndpoint(env = process.env, deps = {}) {
+  const run = deps.run ?? runDockerCli;
+  const selected = String(env.DOCKER_CONTEXT ?? "").trim();
+  if (selected && selected !== "default") {
+    return parseDockerEndpoint(run(["context", "inspect", selected, "--format", "{{json .Endpoints.docker.Host}}"]));
+  }
+  const current = String(run(["context", "show"]) ?? "").trim();
+  if (current && current !== "default") {
+    return parseDockerEndpoint(run(["context", "inspect", current, "--format", "{{json .Endpoints.docker.Host}}"]));
+  }
+  return String(env.DOCKER_HOST ?? "").trim();
+}
+
+/**
+ * A remote daemon binds on its own host; the local table is not evidence.
+ * An endpoint we cannot resolve counts as remote: skipping detection keeps the
+ * committed config, running netsh would apply this machine's table to another.
+ */
+export function targetsRemoteDockerHost(env = process.env, deps = {}) {
+  let endpoint;
+  try {
+    endpoint = effectiveDockerEndpoint(env, deps);
+  } catch {
+    return true;
+  }
+  if (!endpoint) return false;
+  return !LOCAL_DOCKER_ENDPOINT_RE.test(endpoint);
 }
 
 /** Read the live Windows exclusion list. Throws when netsh is unavailable. */
@@ -129,10 +184,10 @@ export function readWindowsExcludedRanges(timeoutMs = NETSH_TIMEOUT_MS) {
  * touching the committed file.
  */
 export function resolveRuntimeConfig(input) {
-  const { configPath, outputPath, platform = process.platform, env = process.env, readRanges } = input;
+  const { configPath, outputPath, platform = process.platform, env = process.env, readRanges, dockerRun } = input;
   if (platform !== "win32") return { status: "skipped", reason: "host is not win32" };
-  if (targetsRemoteDockerHost(env)) {
-    return { status: "skipped", reason: `DOCKER_HOST=${env.DOCKER_HOST} points at a remote daemon` };
+  if (targetsRemoteDockerHost(env, { run: dockerRun })) {
+    return { status: "skipped", reason: "the docker endpoint in use is not this host, so its port table is not evidence" };
   }
   let table;
   try {
