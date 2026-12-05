@@ -14,8 +14,11 @@ export async function installDshRequestBudget(installRoot, sourceRoot) {
   const privateModule = stripTypeScriptTypes(await readFile(resolve(sourceRoot, 'private-credential-reader.ts'), 'utf8'));
   const privateUrl = dataModule(privateModule);
   const privateArtifacts = await import(privateUrl);
+  // #1476：重试次数配置是独立模块，镜像里同样内联成 data module，保持运行时自包含。
+  const retryPolicyUrl = dataModule(stripTypeScriptTypes(await readFile(resolve(sourceRoot, 'model-retry-policy.ts'), 'utf8')));
   const shared = stripTypeScriptTypes(await readFile(resolve(sourceRoot, 'pi-main-request-budget.ts'), 'utf8'))
-    .replace('"./private-credential-reader.js"', JSON.stringify(privateUrl));
+    .replace('"./private-credential-reader.js"', JSON.stringify(privateUrl))
+    .replace('"./model-retry-policy.js"', JSON.stringify(retryPolicyUrl));
   const policy = stripTypeScriptTypes(await readFile(resolve(sourceRoot, 'dsh-request-budget.ts'), 'utf8'))
     .replace('"./pi-main-request-budget.js"', JSON.stringify(dataModule(shared)));
   const { DSH_REQUEST_BUDGET_SOURCE: helper, DSH_REQUEST_BUDGET_VENDOR_SHA256: expected } = await import(dataModule(policy));
