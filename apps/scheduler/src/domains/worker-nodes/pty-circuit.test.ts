@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { RuntimeProcessObservation } from "@deepsonar/runtime-sandbox";
 import {
-  isWorkerPtyStreamTransportFailure,
   normalizeObservedWorkerId,
   WorkerPtyCircuitRegistry,
 } from "./pty-circuit.js";
@@ -120,4 +119,3 @@ test("#1339 两台宿主：坏的那台暂停派发、好的照常接单，恢�
   assert.deepEqual(circuit.pausedWorkerIds(), [], "连续通过后自动恢复接单");
   assert.ok(checked.length >= 3);
 });
-
