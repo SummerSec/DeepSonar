@@ -364,8 +364,12 @@ export async function settleAttemptTerminal(
   // #1339：PTY 传输失败若还没留下宿主归属，就在收口这一刻补一次「当时确认的 Worker ID」，
   // 供事后核对故障是否集中在同一台；归属只写进这次失败记录，不改变任何派发或重试决定。
   if (status !== "succeeded" && outcome.worker_id === undefined && PTY_TRANSPORT_FAILURE.test(safeError ?? "")) {
-    outcome = { ...outcome, worker_id: await settleWorkerId(db, jobId, attempt as AttemptRow) };
-    assertBoundedJson(compactAttemptOutcome(outcome), "attempt outcome", ATTEMPT_MAX_OUTCOME_BYTES);
+    const attributed = { ...outcome, worker_id: await settleWorkerId(db, jobId, attempt as AttemptRow) };
+    // 归属是诊断补记，不能因为它撑破终态 JSON 上限而阻断原本能提交的失败结算。
+    try {
+      assertBoundedJson(compactAttemptOutcome(attributed), "attempt outcome", ATTEMPT_MAX_OUTCOME_BYTES);
+      outcome = attributed;
+    } catch { /* 保留原始 outcome，照常收口 */ }
   }
   const current = stateFromRow(attempt as AttemptRow);
   const nextStatus = status;

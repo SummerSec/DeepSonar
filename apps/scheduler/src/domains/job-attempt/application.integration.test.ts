@@ -201,6 +201,16 @@ if (!testDatabaseUrl) {
       const [unknownWorker] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${unlinked.attemptId}`;
       assert.equal(unknownWorker.outcome_json.worker_id, null, "没有租约就记 null，不从地址或文本反推");
 
+      // 错绑反例：同 sandbox 的租约指向另一轮 Attempt 时不得归到那台宿主。
+      const misbound = await ptyJob(`sbx-${randomUUID()}`);
+      const [misboundRow] = await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${misbound.attemptId}`;
+      await sql`INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
+        VALUES (${String(misboundRow.sandbox_id)}, ${ptyWorkerId}, ${misbound.jobId}, ${randomUUID()})`;
+      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, misbound.jobId, "failed",
+        { reason: "OPENSANDBOX_PTY_TRANSPORT_ERROR" }, "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset"));
+      const [misboundOutcome] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${misbound.attemptId}`;
+      assert.equal(misboundOutcome.outcome_json.worker_id, null, "租约属于另一轮 Attempt 时不得写宿主归属");
+
       const otherFailure = await ptyJob(`sbx-${randomUUID()}`);
       await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, otherFailure.jobId, "failed",
         { reason: "sandbox_start_failed" }, "DOCKER::SANDBOX_START_FAILED"));
