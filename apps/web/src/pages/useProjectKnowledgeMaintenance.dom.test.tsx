@@ -890,7 +890,6 @@ test("project A's late edit result never touches project B's own draft or save s
     // A 迟到成功：不得改 B 的草稿、提示或选择
     await act(async () => { releaseA?.({ item_ref: "item-project-a", version_ref: "version-a2", version: 2 }); });
     await flush();
-    console.error("[dbg-after]", dom.window.document.body.textContent);
     assert.equal((field("编辑正文") as HTMLTextAreaElement | null)?.value, "B 保存期间的新输入", "A 的成功不得清掉 B 的草稿");
     assert.ok(byText(/project-b 的知识/u), "A 的成功不得把选择切回 A 的条目");
   } finally {
