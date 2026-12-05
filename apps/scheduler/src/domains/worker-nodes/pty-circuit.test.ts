@@ -69,7 +69,7 @@ test("#1339 归属不明的断连永不停派，宿主主动关闭与正常退�
 });
 
 test("#1339 检查失败才停派，一次通过不恢复，连续两次才接回", async () => {
-  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
+const { runPendingWorkerHealthChecks } = await import("./health.js");
   const circuit = new WorkerPtyCircuitRegistry();
   const now = 4_000_000;
   // 坏宿主：两个不同任务断连 → 请求检查。好宿主：只有一个任务失败 → 不请求。
@@ -117,7 +117,7 @@ test("#1339 检查失败才停派，一次通过不恢复，连续两次才接�
 });
 
 test("#1339 调度器重启后仍按库里的停派记录复检，并带上检查开始时间做 fencing", async () => {
-  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
+const { runPendingWorkerHealthChecks } = await import("./health.js");
   // 新进程：内存里没有任何待检查记录，只有库里的停派状态。
   const circuit = new WorkerPtyCircuitRegistry();
   const checked: string[] = [];
