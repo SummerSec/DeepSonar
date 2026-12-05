@@ -164,15 +164,17 @@ export async function runPendingWorkerHealthChecks(deps: {
   let verified = 0;
   for (const workerId of workers) {
     // 单飞 + 结果未知后的冷却：同一宿主不会同时有两个探针，也不会在被受理后反复重发。
+    // 占坑必须发生在任何 await 之前，否则两个并发的调度循环都会进到这里。
     if (probesInFlight.has(workerId)) continue;
     const cooldownUntil = probeCooldownUntil.get(workerId) ?? 0;
     if (cooldownUntil > Date.now()) continue;
-    const round = await readRound(workerId);
-    if (!round) continue;
-    verified += 1;
-    let result: WorkerHealthProbe;
     probesInFlight.add(workerId);
+    let result: WorkerHealthProbe;
+    let round: WorkerHealthRound | null;
     try {
+      round = await readRound(workerId);
+      if (!round) continue;
+      verified += 1;
       result = await probe(workerId);
     } finally {
       probesInFlight.delete(workerId);

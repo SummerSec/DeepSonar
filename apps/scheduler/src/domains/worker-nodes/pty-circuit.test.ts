@@ -146,6 +146,7 @@ test("#1339 这一轮无法验证时如实跳过，不改写停派状态", async
     circuit,
     probe: async () => ({ healthy: false, verifiable: false, reason: "没有探测镜像" }),
     listPaused: async () => ["worker-paused"],
+    readRound: async () => ({ token: "round-token", paused: true }),
     apply: async (workerId: string) => { applied.push(workerId); return "paused" as const; },
   });
   assert.equal(count, 0, "无法验证不计入已检查");
