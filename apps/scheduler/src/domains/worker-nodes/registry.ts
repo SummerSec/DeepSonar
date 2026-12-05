@@ -572,12 +572,15 @@ export async function liveSandboxOnWorker(workerId: string): Promise<string | nu
   const [row] = await sql<{ sandbox_id: string }[]>`
     SELECT l.sandbox_id
       FROM worker_sandbox_leases l
-      JOIN jobs j ON (
-        (l.job_id IS NOT NULL AND j.id::text = l.job_id)
-        OR (j.sandbox_id IS NOT NULL AND j.sandbox_id = l.sandbox_id)
-      )
+      JOIN jobs j ON j.id::text = l.job_id
+      JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
      WHERE l.worker_id = ${workerId}
        AND j.status = ANY(${SANDBOX_LEASE_HOLDING_JOB_STATUSES as unknown as string[]})
+       -- 只认真正绑定到 sandbox 的租约：领取时写的 reserve:… 占位符不是沙箱。
+       AND l.sandbox_id NOT LIKE 'reserve:%'
+       AND j.sandbox_id = l.sandbox_id
+       -- 租约必须属于 Job 当前这一轮 Attempt，旧 Attempt 的租约不能当探针目标。
+       AND (l.attempt_id IS NULL OR l.attempt_id = a.id::text)
      ORDER BY l.created_at DESC, l.sandbox_id
      LIMIT 1`;
   return row?.sandbox_id ?? null;

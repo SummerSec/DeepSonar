@@ -496,6 +496,59 @@ if (!testDatabaseUrl) {
     }
   });
 
+  test("#1339 健康探针只挑绑定到当前 Attempt 的真实沙箱", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("../../db.js");
+    const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
+    const {
+      clearWorkerApiKeysForTests,
+      liveSandboxOnWorker,
+      recordSandboxLease,
+      registerRemoteWorker,
+    } = await import("./registry.js");
+    await migrate();
+    const nodeId = `wn-probe-${randomUUID().slice(0, 8)}`;
+    const projectId = randomUUID();
+    const canvasId = `wn-probe-${randomUUID()}`;
+    const jobId = randomUUID();
+    const activeAttempt = randomUUID();
+    const oldAttempt = randomUUID();
+    const snapshot = { agent_cli: "pi", credential_id: null, credential_provider: null, model: null };
+    try {
+      clearWorkerApiKeysForTests();
+      await registerRemoteWorker({ ...identity,
+        nodeId, endpoint: "10.0.0.41:18081", apiKey: "probe-key",
+        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
+      });
+      await sql`INSERT INTO projects (id, name, config_json) VALUES (${projectId}, ${`wn-probe-${projectId}`}, ${sql.json({})})`;
+      await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, 'probe target', ${sql.json({})})`;
+      // 当前 Attempt 已经绑定 sandbox-probe-bound；上一轮 Attempt 的 sandbox-probe-old 仍留着租约。
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, sandbox_id, agent_snapshot_json)
+        VALUES (${jobId}, ${projectId}, ${canvasId}, 'explore', 'running', ${"sandbox-probe-bound"}, ${sql.json(snapshot)})`;
+      await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, sandbox_id)
+        VALUES (${activeAttempt}, ${jobId}, 2, 'active', ${"sandbox-probe-bound"}),
+               (${oldAttempt}, ${jobId}, 1, 'failed', ${"sandbox-probe-old"})`;
+      await recordSandboxLease({ sandboxId: "sandbox-probe-old", workerId: nodeId, jobId, attemptId: oldAttempt });
+      await recordSandboxLease({ sandboxId: "sandbox-probe-bound", workerId: nodeId, jobId, attemptId: activeAttempt });
+      // 领取时写下的占位符租约更新，且 Job ID 能对上，但根本不是沙箱。
+      await recordSandboxLease({ sandboxId: `reserve:${randomUUID()}`, workerId: nodeId, jobId, attemptId: activeAttempt });
+      assert.equal(await liveSandboxOnWorker(nodeId), "sandbox-probe-bound",
+        "新占位符与旧 Attempt 租约都不能盖过当前 Attempt 已绑定的沙箱");
+
+      await sql`UPDATE job_attempts SET status = 'failed' WHERE id = ${activeAttempt}`;
+      assert.equal(await liveSandboxOnWorker(nodeId), null, "没有活动 Attempt 时不能拿旧租约当探针目标");
+    } finally {
+      await sql`DELETE FROM job_attempts WHERE job_id = ${jobId}`;
+      await sql`DELETE FROM jobs WHERE id = ${jobId}`;
+      await deleteProjectsLeavingAuditShells(sql, [projectId]);
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
+      await sql`DELETE FROM worker_nodes WHERE id = ${nodeId}`;
+      clearWorkerApiKeysForTests();
+    }
+  });
+
   test("#1339 停派状态落库：重启后仍生效，旧检查不能解除新隔离", async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
