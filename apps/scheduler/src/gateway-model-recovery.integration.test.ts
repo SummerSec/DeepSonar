@@ -95,7 +95,8 @@ test("Job-scoped model recovery uses durable no-start proof without replaying th
       let sdkContext: unknown;
       const privateAuth = privateJobFixture({ gateway: token });
       try {
-      extension.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base, ...privateAuth.environment },
+      // #1476：重试次数可配置，这个用例验的是「no-start 证据」而不是默认次数，钉成 3 次。
+      extension.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
         async function* (_model: unknown, ctx: unknown, options: any) {
           assert.deepEqual(ctx, context, "the safe projection preserves non-secret context");
           if (ids.length) assert.equal(ctx, sdkContext, "recovery reuses the same projection without restarting/replaying the session");
