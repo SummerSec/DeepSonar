@@ -536,6 +536,25 @@ export const SANDBOX_LEASE_HOLDING_JOB_STATUSES = [
 ] as const;
 
 /**
+ * 该宿主上仍可用的沙箱：#1339 的 PTY 探针只能对着真实沙箱验证终端通路，
+ * 没有在跑沙箱时无从验证，探针必须如实回「无法确认」而不是看列表充数。
+ */
+export async function liveSandboxOnWorker(workerId: string): Promise<string | null> {
+  const [row] = await sql<{ sandbox_id: string }[]>`
+    SELECT l.sandbox_id
+      FROM worker_sandbox_leases l
+      JOIN jobs j ON (
+        (l.job_id IS NOT NULL AND j.id::text = l.job_id)
+        OR (j.sandbox_id IS NOT NULL AND j.sandbox_id = l.sandbox_id)
+      )
+     WHERE l.worker_id = ${workerId}
+       AND j.status = ANY(${SANDBOX_LEASE_HOLDING_JOB_STATUSES as unknown as string[]})
+     ORDER BY l.created_at DESC, l.sandbox_id
+     LIMIT 1`;
+  return row?.sandbox_id ?? null;
+}
+
+/**
  * Drop leases whose Job is gone or no longer holding a sandbox.
  * Desired state is the jobs table; leftover rows after a successful destroy
  * (or a pre-#431 leak) permanently pin worker capacity.
