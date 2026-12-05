@@ -12,7 +12,7 @@ import { inc } from "./metrics.js";
 
 export const PROVISION_ADOPTION_SCHEMA = "deepsonar.provision-adoption/v1";
 
-export type ProvisionAdoptionOutcome = "adopted" | "duplicate" | "absent" | "not_recorded";
+export type ProvisionAdoptionOutcome = "adopted" | "duplicate" | "absent" | "not_recorded" | "unconfirmed";
 
 export type ProvisionAdoptionVerdict =
   | { outcome: "absent"; resourceId: null; matched: 0 }
@@ -32,15 +32,31 @@ export function classifyProvisionAdoption(
 }
 
 export async function adoptUnknownProvisionSandbox(input: {
-  runner: Pick<SandboxRunner, "listResources">;
+  /** #1309：必须能只查本次 create 命中的宿主；缺这项能力时不得采纳。 */
+  runner: Pick<SandboxRunner, "listOnCreateHost">;
   jobId: string;
   attemptId: string;
   projectId: string;
   db?: typeof sql;
 }): Promise<ProvisionAdoptionOutcome> {
   const db = input.db ?? sql;
-  const resources = await input.runner.listResources({ jobId: input.jobId, attemptId: input.attemptId });
-  const verdict = classifyProvisionAdoption(resources, input.jobId, input.attemptId);
+  // 只在原创建宿主上查。宿主未知、节点已下线或缺凭据时返回 null：此时不采纳，
+  // 即使别处恰好只看到一个匹配也不算确认。
+  const scoped = await input.runner.listOnCreateHost?.({ jobId: input.jobId, attemptId: input.attemptId });
+  if (scoped === null || scoped === undefined) {
+    await recordDurableSystemAudit({
+      action: "job.provision_adopted",
+      projectId: input.projectId,
+      resourceType: "job",
+      resourceId: input.jobId,
+      after: {
+        schema: PROVISION_ADOPTION_SCHEMA, job_id: input.jobId, attempt_id: input.attemptId,
+        outcome: "unconfirmed", reason: "create_host_unknown",
+      },
+    }, db).catch((error) => console.error(`[provision-adoption] unconfirmed audit failed ${input.jobId}:`, error));
+    return "unconfirmed";
+  }
+  const verdict = classifyProvisionAdoption(scoped, input.jobId, input.attemptId);
   if (verdict.outcome === "duplicate") {
     inc("deepsonar_provision_duplicate_sandboxes_total");
     console.warn(`[provision-adoption] duplicate job=${input.jobId} attempt=${input.attemptId} count=${verdict.matched}`);
