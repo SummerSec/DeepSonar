@@ -568,18 +568,29 @@ function Initialize-OpenSandboxRuntimeConfig {
   if ($Mode -ne "real") { return }
   $node = Get-Command node -ErrorAction SilentlyContinue
   if (-not $node) { return }
-  $runtimeConfig = Join-Path $DeployDir "opensandbox/config.runtime.toml"
-  # Write to a temp file and replace atomically: a skipped probe must not remove
-  # the file a running container still mounts.
-  $nextConfig = "$runtimeConfig.next.$PID"
-  if (Test-Path $nextConfig) { Remove-Item $nextConfig -Force }
-  & $node.Source (Join-Path $DeployDir "opensandbox/resolve-port-range.mjs") `
-    --config (Join-Path $DeployDir "opensandbox/config.toml") --output $nextConfig
-  if ((Test-Path $nextConfig) -and $?) {
-    Move-Item -Force $nextConfig $runtimeConfig
-    $env:OPENSANDBOX_CONFIG_FILE = $runtimeConfig
+  # #1474: the file name carries the port range, so Compose only recreates the
+  # OpenSandbox container when the range really changed. The script refuses to
+  # touch the range while sandboxes are still leased.
+  $out = & $node.Source (Join-Path $DeployDir "opensandbox/apply-port-range.mjs") prepare `
+    --config (Join-Path $DeployDir "opensandbox/config.toml") `
+    --output-dir (Join-Path $DeployDir "opensandbox") --project deepsonar
+  $lines = @($out | Where-Object { $_ -like "*config.runtime-*.toml" })
+  if ($lines.Count -gt 0 -and (Test-Path $lines[-1].Trim())) {
+    $script:OpenSandboxRangeConfig = $lines[-1].Trim()
+    $env:OPENSANDBOX_CONFIG_FILE = $script:OpenSandboxRangeConfig
   }
-  if (Test-Path $nextConfig) { Remove-Item $nextConfig -Force }
+}
+
+# #1474: prove the running container mounts the new file and reads the new range.
+function Test-OpenSandboxPortRange {
+  if (-not $script:OpenSandboxRangeConfig) { return }
+  if (-not (Test-Path $script:OpenSandboxRangeConfig)) { return }
+  $name = Split-Path $script:OpenSandboxRangeConfig -Leaf
+  if ($name -notmatch '^config\.runtime-(\d+)-(\d+)\.toml$') { return }
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) { return }
+  & $node.Source (Join-Path $DeployDir "opensandbox/apply-port-range.mjs") verify `
+    --path $script:OpenSandboxRangeConfig --min $Matches[1] --max $Matches[2]
 }
 
 function Pull-AppImages {
@@ -705,6 +716,7 @@ try {
         Write-DeployDiagnostics -ComposeArgs $ComposeArgs
         throw "Required scheduler/web containers are not running"
       }
+      Test-OpenSandboxPortRange
       Write-Host "[deploy] DeepSonar is ready: http://127.0.0.1:$port" -ForegroundColor Green
       if ($Source -eq "build") {
         Write-Host "[deploy] Platform images: local build *:$LocalBuildTag (DEEPSONAR_VERSION=$(Get-EffectiveEnvValue 'DEEPSONAR_VERSION'))"

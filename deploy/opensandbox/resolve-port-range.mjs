@@ -183,15 +183,9 @@ export function readWindowsExcludedRanges(timeoutMs = NETSH_TIMEOUT_MS) {
   return parseExclusionTable(output);
 }
 
-/**
- * Decide and (optionally) write the runtime config.
- *
- * Injected dependencies keep the deploy-entry tests honest: they can prove a
- * timeout, an unrecognized table and a missing gap all fall back without
- * touching the committed file.
- */
-export function resolveRuntimeConfig(input) {
-  const { configPath, outputPath, platform = process.platform, env = process.env, readRanges, dockerRun } = input;
+/** 只做判定，不写文件：给上层（apply-port-range）决定写到哪里。 */
+export function decidePortRange(input) {
+  const { platform = process.platform, env = process.env, readRanges, dockerRun } = input;
   if (platform !== "win32") return { status: "skipped", reason: "host is not win32" };
   if (targetsRemoteDockerHost(env, { run: dockerRun })) {
     return { status: "skipped", reason: "the docker endpoint in use is not this host, so its port table is not evidence" };
@@ -212,9 +206,24 @@ export function resolveRuntimeConfig(input) {
       reason: `widest gap ${gap ? `${gap.min}-${gap.max} (${gap.size})` : "none"} is below ${MIN_GAP_PORTS} ports`,
     };
   }
+  return { status: "decided", gap, excluded: table.ranges };
+}
+
+/**
+ * Decide and (optionally) write the runtime config.
+ *
+ * Injected dependencies keep the deploy-entry tests honest: they can prove a
+ * timeout, an unrecognized table and a missing gap all fall back without
+ * touching the committed file.
+ */
+export function resolveRuntimeConfig(input) {
+  const { configPath, outputPath } = input;
+  const decision = decidePortRange(input);
+  if (decision.status !== "decided") return decision;
+  const { gap, excluded } = decision;
   const rewritten = rewritePortRange(readFileSync(configPath, "utf8"), gap.min, gap.max);
   writeFileSync(outputPath, rewritten, "utf8");
-  return { status: "written", gap, excluded: table.ranges };
+  return { status: "written", gap, excluded };
 }
 
 function main(argv) {

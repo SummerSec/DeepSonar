@@ -1,0 +1,115 @@
+// #1474 评审：新端口范围要「安全应用」并能证明运行中的容器真的用了它。
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { preparePortRange, rangeConfigPath, verifyAppliedPortRange } from "./apply-port-range.mjs";
+import { CANDIDATE_MAX, parseExclusionTable } from "./resolve-port-range.mjs";
+
+const OBSERVED = parseExclusionTable([
+  "Protocol tcp Port Exclusion Ranges",
+  "----------    --------",
+  "     40100       43492",
+].join("\n"));
+const CONFIG = [
+  "[docker]",
+  "# keep me",
+  "port_range_min = 40000",
+  "port_range_max = 49000",
+].join("\n");
+
+function withDir(body) {
+  const dir = mkdtempSync(join(tmpdir(), "ds-apply-range-"));
+  const configPath = join(dir, "config.toml");
+  writeFileSync(configPath, CONFIG, "utf8");
+  try {
+    return body({ dir, configPath });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const decided = (overrides = {}) => ({
+  platform: "win32",
+  env: {},
+  readRanges: () => OBSERVED,
+  dockerRun: (args) => (args[1] === "show" ? "default" : ""),
+  ...overrides,
+});
+
+test("没有沙箱在用时写到带范围的文件名，Compose 才会重建", () => {
+  withDir(({ dir, configPath }) => {
+    const written = [];
+    const run = (args) => {
+      if (args.includes("psql")) return "0\n";
+      written.push(args);
+      return "";
+    };
+    const result = preparePortRange({ ...decided(), configPath, outputDir: dir, run });
+    assert.equal(result.status, "written");
+    assert.equal(result.min, 43493, "范围取自实测空隙（40100-43492 段之后的空隙）");
+    assert.equal(result.path, rangeConfigPath(dir, result.min, result.max));
+    assert.ok(existsSync(result.path));
+    const text = readFileSync(result.path, "utf8");
+    assert.match(text, new RegExp(`^port_range_min = ${result.min}$`, "mu"));
+    assert.match(text, new RegExp(`^port_range_max = ${result.max}$`, "mu"));
+    assert.match(text, /# keep me/u, "注释必须保留");
+    assert.equal(result.max, CANDIDATE_MAX);
+  });
+});
+
+test("有沙箱在用时拒绝改范围，保持现状", () => {
+  withDir(({ dir, configPath }) => {
+    const run = (args) => (args.includes("psql") ? "3\n" : "");
+    const result = preparePortRange({ ...decided(), configPath, outputDir: dir, run });
+    assert.equal(result.status, "skipped");
+    assert.match(result.reason, /3 个沙箱/u);
+    assert.equal(readFileSync(configPath, "utf8"), CONFIG, "已提交的配置不被改写");
+    assert.equal(existsSync(rangeConfigPath(dir, 43493, CANDIDATE_MAX)), false, "不预先生成带范围的文件");
+  });
+});
+
+test("查不出沙箱数量时不猜，直接跳过", () => {
+  withDir(({ dir, configPath }) => {
+    const run = () => { throw new Error("postgres unavailable"); };
+    const result = preparePortRange({ ...decided(), configPath, outputDir: dir, run });
+    assert.equal(result.status, "skipped");
+    assert.match(result.reason, /无法确认/u);
+  });
+});
+
+test("非 Windows 或无法判定宿主时同样跳过", () => {
+  withDir(({ dir, configPath }) => {
+    const linux = preparePortRange({ ...decided({ platform: "linux" }), configPath, outputDir: dir, run: () => "0\n" });
+    assert.equal(linux.status, "skipped");
+    const remote = preparePortRange({
+      ...decided({ env: { DOCKER_HOST: "tcp://10.0.0.5:2375" } }),
+      configPath, outputDir: dir, run: () => "0\n",
+    });
+    assert.equal(remote.status, "skipped");
+  });
+});
+
+test("verify 只有在容器真的挂载并读到新范围时才通过", () => {
+  const mountsOk = (args) => (args[0] === "inspect"
+    ? "/srv/deploy/opensandbox/config.runtime-43493-49000.toml "
+    : "[docker]\nport_range_min = 43493\nport_range_max = 49000\n");
+  const ok = verifyAppliedPortRange({ expectedPath: "/srv/deploy/opensandbox/config.runtime-43493-49000.toml", min: 43493, max: 49000, run: mountsOk });
+  assert.equal(ok.ok, true);
+
+  const wrongMount = verifyAppliedPortRange({
+    expectedPath: "/srv/deploy/opensandbox/config.runtime-43493-49000.toml", min: 43493, max: 49000,
+    run: (args) => (args[0] === "inspect" ? "/srv/deploy/opensandbox/config.toml " : ""),
+  });
+  assert.equal(wrongMount.ok, false, "还挂旧文件就是没生效");
+
+  const staleInside = verifyAppliedPortRange({
+    expectedPath: "/srv/deploy/opensandbox/config.runtime-43493-49000.toml", min: 43493, max: 49000,
+    run: (args) => (args[0] === "inspect"
+      ? "/srv/deploy/opensandbox/config.runtime-43493-49000.toml "
+      : "[docker]\nport_range_min = 40000\nport_range_max = 49000\n"),
+  });
+  assert.equal(staleInside.ok, false, "容器里还是旧范围就不算应用");
+  assert.match(staleInside.reason, /40000-49000/u);
+});
