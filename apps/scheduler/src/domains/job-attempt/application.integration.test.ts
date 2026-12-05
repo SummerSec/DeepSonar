@@ -173,6 +173,51 @@ if (!testDatabaseUrl) {
         else assert.equal(observed.settlement_json.result, undefined, "a bound resource is not exit evidence either");
         await sql`DELETE FROM jobs WHERE id=${id}`;
       }
+      // #1339：PTY 传输失败收口时补一次宿主归属；非 PTY 失败不写。
+      // 与主用例同一个连接与库：另一个 test 收尾会 sql.end()，分成两个用例会撞 CONNECTION_ENDED。
+      const ptyWorkerId = `w${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      await sql`INSERT INTO worker_nodes (id, endpoint, api_key_fingerprint, node_token_hash, node_token_prefix)
+        VALUES (${ptyWorkerId}, 'worker-pty-attribution.example', 'fp', 'hash', 'prefix')`;
+      const ptyJob = async (sandboxId: string) => {
+        const ptyJobId = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${ptyJobId}, ${projectId}, ${canvasId}, 'audit', 'running', ${sql.json({ agent_cli: "claude-code" } as never)})`;
+        const ptyAttempt = await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, ptyJobId, { agent_cli: "claude-code" }));
+        await sql.begin((tx) => updateAttemptResource(tx as unknown as typeof sql, String(ptyAttempt.id), { sandboxId }));
+        return { jobId: ptyJobId, attemptId: String(ptyAttempt.id) };
+      };
+      const linked = await ptyJob(`sbx-${randomUUID()}`);
+      const [linkedRow] = await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${linked.attemptId}`;
+      await sql`INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
+        VALUES (${String(linkedRow.sandbox_id)}, ${ptyWorkerId}, ${linked.jobId}, ${linked.attemptId})`;
+      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, linked.jobId, "failed",
+        { reason: "OPENSANDBOX_PTY_TRANSPORT_ERROR" }, "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset"));
+      const [attributed] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${linked.attemptId}`;
+      assert.equal(attributed.outcome_json.worker_id, ptyWorkerId, "失败当时有租约就必须留下宿主归属");
+
+      const unlinked = await ptyJob(`sbx-${randomUUID()}`);
+      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, unlinked.jobId, "failed",
+        { reason: "OPENSANDBOX_PTY_TRANSPORT_ERROR" }, "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset"));
+      const [unknownWorker] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${unlinked.attemptId}`;
+      assert.equal(unknownWorker.outcome_json.worker_id, null, "没有租约就记 null，不从地址或文本反推");
+
+      // 错绑反例：同 sandbox 的租约指向另一轮 Attempt 时不得归到那台宿主。
+      const misbound = await ptyJob(`sbx-${randomUUID()}`);
+      const [misboundRow] = await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${misbound.attemptId}`;
+      await sql`INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
+        VALUES (${String(misboundRow.sandbox_id)}, ${ptyWorkerId}, ${misbound.jobId}, ${randomUUID()})`;
+      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, misbound.jobId, "failed",
+        { reason: "OPENSANDBOX_PTY_TRANSPORT_ERROR" }, "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset"));
+      const [misboundOutcome] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${misbound.attemptId}`;
+      assert.equal(misboundOutcome.outcome_json.worker_id, null, "租约属于另一轮 Attempt 时不得写宿主归属");
+
+      const otherFailure = await ptyJob(`sbx-${randomUUID()}`);
+      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, otherFailure.jobId, "failed",
+        { reason: "sandbox_start_failed" }, "DOCKER::SANDBOX_START_FAILED"));
+      const [other] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${otherFailure.attemptId}`;
+      assert.equal("worker_id" in (other.outcome_json as Record<string, unknown>), false, "非 PTY 传输失败不写宿主归属");
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${ptyWorkerId}`;
+      await sql`DELETE FROM worker_nodes WHERE id = ${ptyWorkerId}`;
     } finally {
       await sql`DELETE FROM jobs WHERE project_id=${projectId} AND canvas_id=${canvasId}`;
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;

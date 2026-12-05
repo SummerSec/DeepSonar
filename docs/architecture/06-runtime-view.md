@@ -57,6 +57,8 @@ runner `onEvent` 进入现有 normalized Evidence，关闭码缺失明确未知�
 该变更补齐 IR-001 工程诊断，不新增 Job 状态、控制 API、权限或效果结算通道；
 最终 SHA Actions 待验，历史现场原因仍未知。
 
+**#1339 宿主归属**：PTY 传输失败（`OPENSANDBOX_PTY_TRANSPORT_ERROR` / `OPENSANDBOX_PTY_TRANSPORT_CLOSED`）收口时，若这次失败记录还没有宿主归属，按**当时仍存在的** worker-plane 租约（`worker_sandbox_leases`）补一次 `worker_id`，写进该次 Attempt 的 `outcome_json`；租约已释放或本就没有租约时诚实写 `null`，不从代理地址、API URL 或错误文本反推，也不回溯历史记录。该归属只用于事后核对「故障是否集中在同一台宿主」，不改变派发、重试或隔离决定；隔离本身（异常宿主停派、健康宿主不受影响）尚未实现。
+
 **#1181 宿主主动终止**：FR-JOB-005 独立核对旧执行清理和传输中断。只有匹配当前 Attempt、沙箱与效果的宿主审计能确认主动终止。主动终止阻止自动恢复，迟到的传输观察不能改写这一结论。确认沙箱销毁、撤权、租约释放和精确结算后，仍保留旧执行已退出的事实。单独的 `HOST_KILL` 错误文字不能证明终止或清理。隔离 PostgreSQL 回归覆盖这些分支。
 
 ## 人工等待后的新执行（#1074）
