@@ -371,8 +371,9 @@ export function ProjectKnowledgePage() {
           {version && <p className="text-[12px] text-zinc-500">
             {versionLabel(version)} · {date(version.created_at)}
             {version.revision_reason ? ` · 修订原因：${version.revision_reason}` : ""}
-            {" · "}
-            {usageLine(selectedVersionUsage)}{usageLine(selectedVersionUsage) ? " · " : ""}
+          </p>}
+          {version && <p className="text-[12px] text-zinc-500">
+            本版本：{usageLine(selectedVersionUsage)}{usageLine(selectedVersionUsage) ? " · " : ""}
             {feedbackText(currentFeedbackState)}
           </p>}
           {version && <VersionContent value={version} />}

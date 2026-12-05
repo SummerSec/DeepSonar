@@ -35,7 +35,7 @@ const SECONDARY_COMMANDS = [
 const PROJECT_TABS: { seg: string; label: string; caption: string; icon: Icon }[] = [
   { seg: "tasks", label: "任务", caption: "意图与交付闭环", icon: Crosshair },
   { seg: "usage", label: "账本", caption: "用量与缓存命中", icon: Receipt },
-  { seg: "findings", label: "风险报告", caption: "风险发现与交付结论", icon: Bug },
+  { seg: "findings", label: "风险与报告", caption: "风险发现与交付结论", icon: Bug },
   { seg: "data", label: "数据", caption: "导入与导出", icon: Folder },
   { seg: "knowledge", label: "知识", caption: "记忆与 Skill", icon: BookOpen },
   { seg: "settings", label: "设置", caption: "角色与规则覆盖", icon: Gear },

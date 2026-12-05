@@ -844,7 +844,7 @@ test("project A's late edit result never touches project B's own draft or save s
   const root = createRoot(dom.window.document.getElementById("root")!);
   const flush = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
   const byText = (text: string | RegExp): HTMLElement | undefined =>
-    [...dom.window.document.querySelectorAll("button,p,span")].find((node) =>
+    [...dom.window.document.querySelectorAll("button,p,span,h1")].find((node) =>
       (typeof text === "string" ? node.textContent === text : text.test(node.textContent ?? ""))) as HTMLElement | undefined;
   const click = async (target: HTMLElement | undefined, label = "") => {
     assert.ok(target, `期望的控件必须渲染出来 ${label}`);
@@ -890,6 +890,7 @@ test("project A's late edit result never touches project B's own draft or save s
     // A 迟到成功：不得改 B 的草稿、提示或选择
     await act(async () => { releaseA?.({ item_ref: "item-project-a", version_ref: "version-a2", version: 2 }); });
     await flush();
+    console.error("[dbg-after]", dom.window.document.body.textContent);
     assert.equal((field("编辑正文") as HTMLTextAreaElement | null)?.value, "B 保存期间的新输入", "A 的成功不得清掉 B 的草稿");
     assert.ok(byText(/project-b 的知识/u), "A 的成功不得把选择切回 A 的条目");
   } finally {
