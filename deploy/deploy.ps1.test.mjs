@@ -37,18 +37,22 @@ test("only `up` rewrites the OpenSandbox runtime config (#1474 review)", () => {
   assert.ok(upIndex > 0, "up branch exists");
   const callIndex = text.indexOf("Initialize-OpenSandboxRuntimeConfig\n");
   assert.ok(callIndex > upIndex, "the call sits inside the up branch");
-  // 旧实现会先删掉正在被容器挂载的文件；现在只走临时文件再原子替换。
+  // 旧实现会先删掉正在被容器挂载的文件；现在交给 apply-port-range 写带范围的新文件。
   assert.doesNotMatch(text, /Remove-Item \$runtimeConfig/);
-  assert.match(text, /Move-Item -Force \$nextConfig \$runtimeConfig/);
+  assert.match(text, /opensandbox\/apply-port-range\.mjs\"\) prepare/);
+  assert.match(text, /Test-OpenSandboxPortRange/);
+  assert.match(text, /\$env:OPENSANDBOX_CONFIG_FILE = \$script:OpenSandboxRangeConfig/);
 
-  // deploy.sh 同一契约：生成只在 up 分支调用，临时文件原子替换，不再 rm 正在使用的文件。
+  // deploy.sh 同一契约：生成只在 up 分支调用，并复用同一个脚本做应用与核对。
   const sh = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "deploy.sh"), "utf8");
   assert.equal((sh.match(/prepare_opensandbox_runtime_config/g) ?? []).length, 2, "one definition + one call");
   const shUp = sh.indexOf("  up)");
   assert.ok(shUp > 0, "up branch exists");
   assert.ok(sh.indexOf("prepare_opensandbox_runtime_config\n") > shUp, "the call sits inside the up branch");
   assert.doesNotMatch(sh, /rm -f "\$_os_runtime"/);
-  assert.match(sh, /mv -f "\$_os_next" "\$_os_runtime"/);
+  assert.match(sh, /apply-port-range\.mjs" prepare/);
+  assert.match(sh, /apply-port-range\.mjs" verify/);
+  assert.match(sh, /OPENSANDBOX_CONFIG_FILE="\$_os_path"/);
 });
 
 test("deploy.ps1 pins platform images by digest and never derives a platform tag (#740)", () => {
