@@ -137,7 +137,9 @@ if (!testDatabaseUrl) {
       const afterFailures = workerPtyCircuit.statusFor(ids[0]!, now + 500);
       assert.equal(afterFailures.state, "pending_check", "不同任务的断连只请求健康检查");
       assert.equal(afterFailures.recent_failures, 2, "失败记录仍可读");
-      assert.deepEqual(workerPtyCircuit.pausedWorkerIds(), [], "请求检查不等于暂停派发");
+      const [{ paused: pausedRows }] = await sql<{ paused: number }[]>`
+        SELECT count(*)::int AS paused FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL`;
+      assert.equal(pausedRows, 0, "请求检查不等于暂停派发");
       await sql`DELETE FROM worker_nodes WHERE id = ${ids[1]!}`;
       const claimed = await claimWorkerForDispatch({ now: now + 500 });
       assert.equal(claimed?.id, ids[0], "已请求检查但未判定不健康时仍要能领单：请求检查不得挡住派发");
@@ -496,74 +498,21 @@ if (!testDatabaseUrl) {
     }
   });
 
-  test("#1339 健康探针只挑绑定到当前 Attempt 的真实沙箱", async () => {
-    process.env.DATABASE_URL = testDatabaseUrl;
-    process.env.AGENT_MODE = "fake";
-    const { migrate, sql } = await import("../../db.js");
-    const { deleteProjectsLeavingAuditShells } = await import("../../test-project-teardown.js");
-    const {
-      clearWorkerApiKeysForTests,
-      liveSandboxOnWorker,
-      recordSandboxLease,
-      registerRemoteWorker,
-    } = await import("./registry.js");
-    await migrate();
-    const nodeId = `wn-probe-${randomUUID().slice(0, 8)}`;
-    const projectId = randomUUID();
-    const canvasId = `wn-probe-${randomUUID()}`;
-    const jobId = randomUUID();
-    const activeAttempt = randomUUID();
-    const oldAttempt = randomUUID();
-    const snapshot = { agent_cli: "pi", credential_id: null, credential_provider: null, model: null };
-    try {
-      clearWorkerApiKeysForTests();
-      await registerRemoteWorker({ ...identity,
-        nodeId, endpoint: "10.0.0.41:18081", apiKey: "probe-key",
-        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
-      });
-      await sql`INSERT INTO projects (id, name, config_json) VALUES (${projectId}, ${`wn-probe-${projectId}`}, ${sql.json({})})`;
-      await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, 'probe target', ${sql.json({})})`;
-      // 当前 Attempt 已经绑定 sandbox-probe-bound；上一轮 Attempt 的 sandbox-probe-old 仍留着租约。
-      await sql`
-        INSERT INTO jobs (id, project_id, canvas_id, type, status, sandbox_id, agent_snapshot_json)
-        VALUES (${jobId}, ${projectId}, ${canvasId}, 'explore', 'running', ${"sandbox-probe-bound"}, ${sql.json(snapshot)})`;
-      await sql`INSERT INTO job_attempts (id, job_id, attempt_no, status, sandbox_id)
-        VALUES (${activeAttempt}, ${jobId}, 2, 'active', ${"sandbox-probe-bound"}),
-               (${oldAttempt}, ${jobId}, 1, 'failed', ${"sandbox-probe-old"})`;
-      await recordSandboxLease({ sandboxId: "sandbox-probe-old", workerId: nodeId, jobId, attemptId: oldAttempt });
-      await recordSandboxLease({ sandboxId: "sandbox-probe-bound", workerId: nodeId, jobId, attemptId: activeAttempt });
-      // 领取时写下的占位符租约更新，且 Job ID 能对上，但根本不是沙箱。
-      await recordSandboxLease({ sandboxId: `reserve:${randomUUID()}`, workerId: nodeId, jobId, attemptId: activeAttempt });
-      assert.equal(await liveSandboxOnWorker(nodeId), "sandbox-probe-bound",
-        "新占位符与旧 Attempt 租约都不能盖过当前 Attempt 已绑定的沙箱");
-
-      await sql`UPDATE job_attempts SET status = 'failed' WHERE id = ${activeAttempt}`;
-      assert.equal(await liveSandboxOnWorker(nodeId), null, "没有活动 Attempt 时不能拿旧租约当探针目标");
-    } finally {
-      await sql`DELETE FROM job_attempts WHERE job_id = ${jobId}`;
-      await sql`DELETE FROM jobs WHERE id = ${jobId}`;
-      await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
-      await deleteProjectsLeavingAuditShells(sql, [projectId]);
-      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
-      await sql`DELETE FROM worker_nodes WHERE id = ${nodeId}`;
-      clearWorkerApiKeysForTests();
-    }
-  });
-
-  test("#1339 停派状态落库：重启后仍生效，旧检查不能解除新隔离", async () => {
+  test("#1339 停派落库：一次通过不恢复、失败重计、陈旧结果不改写隔离", async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
     const { migrate, sql } = await import("../../db.js");
     const {
+      applyWorkerHealthCheck,
       claimWorkerForDispatch,
       clearWorkerApiKeysForTests,
-      clearWorkerDispatchPause,
       listDispatchPausedWorkerIds,
-      pauseWorkerDispatch,
       registerRemoteWorker,
     } = await import("./registry.js");
     await migrate();
     const nodeId = `wn-pause-${randomUUID().slice(0, 8)}`;
+    const past = () => new Date(Date.now() - 60_000);
+    const future = () => new Date(Date.now() + 60_000);
     try {
       clearWorkerApiKeysForTests();
       await registerRemoteWorker({ ...identity,
@@ -571,23 +520,36 @@ if (!testDatabaseUrl) {
         capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
       });
       assert.equal((await claimWorkerForDispatch())?.id, nodeId, "未停派时可以领单");
-      // 另一个调度器/上一进程写下的停派记录：本进程内存里没有任何状态。
-      await pauseWorkerDispatch(nodeId, "宿主级 PTY 检查未通过");
+
+      // 不健康：写入停派（这就是「另一个调度器/上一进程」看到的状态）。
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, new Date(), 2), "paused");
       assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId]);
       assert.equal(await claimWorkerForDispatch(), null, "库里有停派记录就不能再派新任务");
 
-      // 早于这次暂停开始的检查结果不算证据。
-      assert.equal(await clearWorkerDispatchPause(nodeId, new Date(Date.now() - 60_000)), false);
-      assert.equal(await claimWorkerForDispatch(), null, "旧检查不得解除新的停派");
+      // 一次通过只计数，从真实领取入口看仍然领不到。
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, new Date(), 2), "counted");
+      assert.equal(await claimWorkerForDispatch(), null, "一次通过不得恢复接单");
 
-      // 晚于暂停时间的检查通过才解除。
-      assert.equal(await clearWorkerDispatchPause(nodeId, new Date(Date.now() + 60_000)), true);
+      // 夹一次失败要重计：这一次通过又不能顶数。
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, new Date(), 2), "paused");
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, new Date(), 2), "counted");
+      assert.equal(await claimWorkerForDispatch(), null, "失败之后的第一次通过不算连续通过");
+
+      // 连续第二次通过才解除接单。
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, new Date(), 2), "resumed");
       assert.deepEqual(await listDispatchPausedWorkerIds(), []);
-      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "解除后恢复接单");
-      // 心跳不会清除停派记录：再暂停一次后，心跳仍保持停派。
-      await pauseWorkerDispatch(nodeId, "再次失败");
+      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "连续通过后恢复接单");
+
+      // 陈旧结果：早于当前停派时间的失败与成功都不能改写这一轮隔离。
+      await sql`UPDATE worker_nodes SET dispatch_paused_at = now() WHERE id = ${nodeId}`;
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, past(), 2), "stale", "迟到的失败不得续期停派");
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, past(), 2), "stale", "迟到的成功不得解除停派");
+      assert.equal(await claimWorkerForDispatch(), null, "陈旧结果不改变停派");
+
+      // 心跳不会清除停派。
       await sql`UPDATE worker_nodes SET last_heartbeat_at = now() WHERE id = ${nodeId}`;
       assert.equal(await claimWorkerForDispatch(), null, "心跳不得让停派失效");
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, future(), 2), "counted");
     } finally {
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
       await sql`DELETE FROM worker_nodes WHERE id = ${nodeId}`;

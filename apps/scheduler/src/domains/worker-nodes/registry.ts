@@ -541,49 +541,50 @@ export async function listDispatchPausedWorkerIds(): Promise<string[]> {
   return rows.map((row) => row.id);
 }
 
-/** 暂停向该宿主派新任务；已在跑的 Job 与租约不动。 */
-export async function pauseWorkerDispatch(workerId: string, reason: string): Promise<void> {
-  await sql`
-    UPDATE worker_nodes
-       SET dispatch_paused_at = now(), dispatch_pause_reason = ${reason}, updated_at = now()
-     WHERE id = ${workerId}`;
-}
+export type WorkerHealthOutcome = "paused" | "resumed" | "counted" | "stale";
 
 /**
- * 解除停派。`checkedAt` 是这次健康检查的开始时间：只有它晚于暂停时间才算证据，
- * 旧检查的迟到结果不能解除新产生的隔离。
+ * 记录一次宿主健康检查结果（#1339）。
+ *
+ * `checkedAt` 是这次检查的开始时间，用来做 fencing：
+ * - 不健康：只有晚于当前停派时间的检查才能写入或续期停派，并按「同一轮顺序」清零连续通过计数；
+ *   迟到的旧失败不能重写新一轮的隔离。
+ * - 健康：只有同样新鲜的检查才计数，连续通过 `resumePasses` 次才解除停派；
+ *   迟到的旧成功不能解除新的停派。
  */
-export async function clearWorkerDispatchPause(workerId: string, checkedAt: Date): Promise<boolean> {
-  const rows = await sql<{ id: string }[]>`
+export async function applyWorkerHealthCheck(
+  workerId: string,
+  healthy: boolean,
+  checkedAt: Date,
+  resumePasses: number,
+): Promise<WorkerHealthOutcome> {
+  if (!healthy) {
+    const rows = await sql<{ id: string }[]>`
+      UPDATE worker_nodes
+         SET dispatch_paused_at = now(),
+             dispatch_pause_reason = '宿主级 PTY 检查未通过，暂停向该宿主派新任务',
+             dispatch_resume_passes = 0,
+             updated_at = now()
+       WHERE id = ${workerId}
+         AND (dispatch_paused_at IS NULL OR dispatch_paused_at < ${checkedAt})
+      RETURNING id`;
+    return rows.length > 0 ? "paused" : "stale";
+  }
+  const [bumped] = await sql<{ dispatch_resume_passes: number }[]>`
     UPDATE worker_nodes
-       SET dispatch_paused_at = NULL, dispatch_pause_reason = NULL, updated_at = now()
+       SET dispatch_resume_passes = dispatch_resume_passes + 1, updated_at = now()
      WHERE id = ${workerId}
        AND dispatch_paused_at IS NOT NULL
        AND dispatch_paused_at < ${checkedAt}
-    RETURNING id`;
-  return rows.length > 0;
-}
-
-/**
- * 该宿主上仍可用的沙箱：#1339 的 PTY 探针只能对着真实沙箱验证终端通路，
- * 没有在跑沙箱时无从验证，探针必须如实回「无法确认」而不是看列表充数。
- */
-export async function liveSandboxOnWorker(workerId: string): Promise<string | null> {
-  const [row] = await sql<{ sandbox_id: string }[]>`
-    SELECT l.sandbox_id
-      FROM worker_sandbox_leases l
-      JOIN jobs j ON j.id::text = l.job_id
-      JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
-     WHERE l.worker_id = ${workerId}
-       AND j.status = ANY(${SANDBOX_LEASE_HOLDING_JOB_STATUSES as unknown as string[]})
-       -- 只认真正绑定到 sandbox 的租约：领取时写的 reserve:… 占位符不是沙箱。
-       AND l.sandbox_id NOT LIKE 'reserve:%'
-       AND j.sandbox_id = l.sandbox_id
-       -- 租约必须属于 Job 当前这一轮 Attempt，旧 Attempt 的租约不能当探针目标。
-       AND (l.attempt_id IS NULL OR l.attempt_id = a.id::text)
-     ORDER BY l.created_at DESC, l.sandbox_id
-     LIMIT 1`;
-  return row?.sandbox_id ?? null;
+    RETURNING dispatch_resume_passes`;
+  if (!bumped) return "stale";
+  if (Number(bumped.dispatch_resume_passes) < Math.max(1, resumePasses)) return "counted";
+  await sql`
+    UPDATE worker_nodes
+       SET dispatch_paused_at = NULL, dispatch_pause_reason = NULL,
+           dispatch_resume_passes = 0, updated_at = now()
+     WHERE id = ${workerId}`;
+  return "resumed";
 }
 
 /**

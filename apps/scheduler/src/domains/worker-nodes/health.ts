@@ -1,24 +1,33 @@
 /**
  * #1339：单台 worker 的独立健康检查。
  *
- * 在该宿主正在跑的沙箱上开一次真实 PTY 往返来判定终端通路是否恢复；检查失败才允许
- * 继续暂停向该 worker 派新任务，检查本身不动任何已运行 Job，也不删除或重建沙箱。
+ * 探针不借用任何业务沙箱、也不看沙箱列表：在该宿主上起一个一次性探测沙箱，跑一次
+ * `pty=true` 的往返，然后销毁。宿主空闲（最后一个业务任务已结束）时也能独立验证并恢复接单；
+ * 探测过程不碰已运行 Job、不改任何租约。
+ *
+ * 判定只看 PTY 进程是否正常退出；轮次/连续通过次数与停派状态都在库里（见 registry），
+ * 迟到的旧结果不能改写新一轮的隔离状态。
  */
-import { createSdkOpenSandboxClient } from "@deepsonar/runtime-sandbox";
+import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, createSdkOpenSandboxClient } from "@deepsonar/runtime-sandbox";
+import { config } from "../../config.js";
 import { inc } from "../../metrics.js";
-import { workerPtyCircuit } from "./pty-circuit.js";
+import { workerPtyCircuit, WORKER_PTY_CIRCUIT_RESUME_PASSES } from "./pty-circuit.js";
 import {
-  clearWorkerDispatchPause,
+  applyWorkerHealthCheck,
   listDispatchPausedWorkerIds,
   listWorkerNodes,
-  liveSandboxOnWorker,
-  pauseWorkerDispatch,
   workerApiKey,
+  type WorkerHealthOutcome,
 } from "./registry.js";
 
 export const WORKER_HEALTH_TIMEOUT_MS = 5_000;
 
-export type WorkerHealthProbe = { healthy: boolean; reason: string };
+export type WorkerHealthProbe = {
+  healthy: boolean;
+  /** false = 这一轮没有可用的验证手段，结果不得改写停派状态。 */
+  verifiable: boolean;
+  reason: string;
+};
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return Promise.race([
@@ -37,29 +46,30 @@ async function drainPty(handle: AsyncIterable<unknown>): Promise<void> {
 }
 
 /**
- * 检查宿主能否重新接单：在它正在跑的沙箱上开一次真实 PTY 往返。
+ * 检查宿主能否重新接单：在该宿主上起一个一次性探测沙箱，跑一次真实 PTY 往返。
  *
- * 不读沙箱列表充数——列表正常不代表 execd 的终端通路正常（#1339 评审 r4）。
- * 宿主上没有活着的沙箱时无从验证，如实回不健康，让暂停继续生效。
+ * - 不读沙箱列表、不借用业务沙箱：空宿主（最后一个任务已结束）同样能验证；
+ * - 超时会中止创建并销毁探测沙箱，失败也一定回收，不留下多余沙箱；
+ * - 没配置探测镜像时如实回「无法验证」，不改动任何停派状态。
  */
 export async function probeWorkerHealth(
   workerId: string,
   timeoutMs = WORKER_HEALTH_TIMEOUT_MS,
   deps: {
-    findSandbox?: (workerId: string) => Promise<string | null>;
     createClient?: typeof createSdkOpenSandboxClient;
     findWorker?: (workerId: string) => Promise<{ id: string; endpoint: string; protocol: "http" | "https" } | undefined>;
     apiKey?: (workerId: string) => string | undefined;
+    probeImage?: string;
   } = {},
 ): Promise<WorkerHealthProbe> {
   const node = deps.findWorker
     ? await deps.findWorker(workerId)
     : (await listWorkerNodes()).find((item) => item.id === workerId);
   const apiKey = (deps.apiKey ?? workerApiKey)(workerId);
-  if (!node || !apiKey) return { healthy: false, reason: "worker endpoint or api key unavailable" };
-  const sandboxId = await (deps.findSandbox ?? liveSandboxOnWorker)(workerId);
-  if (!sandboxId) {
-    return { healthy: false, reason: "no live sandbox on this worker; the PTY path cannot be verified" };
+  if (!node || !apiKey) return { healthy: false, verifiable: false, reason: "worker endpoint or api key unavailable" };
+  const image = (deps.probeImage ?? config.runtime.openSandbox.uploadProbeImage ?? "").trim();
+  if (!image) {
+    return { healthy: false, verifiable: false, reason: "DEEPSONAR_OPENSANDBOX_UPLOAD_PROBE_IMAGE 未配置，无法验证 PTY 通路" };
   }
   const client = (deps.createClient ?? createSdkOpenSandboxClient)({
     domain: node.endpoint,
@@ -67,53 +77,81 @@ export async function probeWorkerHealth(
     protocol: node.protocol,
     useServerProxy: true,
   });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let session: Awaited<ReturnType<typeof client.create>> | undefined;
   try {
-    const session = await withTimeout(client.connect(sandboxId), timeoutMs, "WORKER_HEALTH_CONNECT");
-    if (!session) return { healthy: false, reason: `sandbox ${sandboxId} is gone` };
-    try {
-      const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
-      await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
-      const termination = handle.getTerminationDiagnostic?.()?.termination;
-      if (termination !== "process_exit") {
-        return { healthy: false, reason: `pty terminated by ${termination ?? "unknown"}` };
-      }
-      return { healthy: true, reason: `pty round-trip ok on ${sandboxId}` };
-    } finally {
+    session = await withTimeout(client.create({
+      image,
+      env: {},
+      metadata: {
+        "deepsonar.probe": "pty-health",
+        [OPENSANDBOX_JOB_META]: "pty-health-probe",
+        [OPENSANDBOX_ATTEMPT_META]: "pty-health-probe",
+      },
+      resource: { cpu: "500m", memory: "256Mi" },
+      timeoutSeconds: null,
+      networkPolicy: { defaultAction: "deny", egress: [] },
+      volumes: [],
+      signal: controller.signal,
+    }), timeoutMs, "WORKER_HEALTH_CREATE");
+    const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
+    await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
+    const termination = handle.getTerminationDiagnostic?.()?.termination;
+    if (termination !== "process_exit") {
+      return { healthy: false, verifiable: true, reason: `pty terminated by ${termination ?? "unknown"}` };
+    }
+    return { healthy: true, verifiable: true, reason: `pty probe ok on ${workerId}` };
+  } catch (error) {
+    return { healthy: false, verifiable: true, reason: `pty probe failed: ${error instanceof Error ? error.message : String(error)}` };
+  } finally {
+    clearTimeout(timer);
+    if (session) {
+      // 无论成功、失败还是超时都销毁探测沙箱，避免探针自己制造残留。
+      await session.kill().catch(() => undefined);
       await session.close().catch(() => undefined);
     }
-  } catch (error) {
-    return { healthy: false, reason: `pty probe failed: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
 
 /**
- * 处理当前所有待检查或已暂停的 worker；返回本轮实际检查的数量。
+ * 处理当前所有待检查或已暂停的 worker；返回本轮真正验证过的数量。
  *
  * 待检查名单 = 进程内的 pending_check ∪ 库里已暂停的宿主：调度器重启不会忘记停派，
- * 重启后仍会对这些宿主做检查，只有晚于暂停时间的一次检查通过才解除。
+ * 重启后仍会复检这些宿主。
+ * 停派与恢复都以库里的记录为准（registry.applyWorkerHealthCheck）：
+ * - 不健康：只有晚于当前停派时间的检查才能写入/续期，迟到旧失败不改写新隔离；
+ * - 健康：只有同样新鲜的检查才计数，连续通过 resumePasses 次才解除；
+ * - 无法验证（如未配置探测镜像）：如实跳过，不改动停派状态。
  */
 export async function runPendingWorkerHealthChecks(deps: {
-  probe?: (workerId: string) => Promise<boolean>;
-  circuit?: Pick<typeof workerPtyCircuit, "workersNeedingHealthCheck" | "applyHealthCheck">;
+  probe?: (workerId: string) => Promise<WorkerHealthProbe>;
+  circuit?: Pick<typeof workerPtyCircuit, "workersNeedingHealthCheck" | "forget">;
   listPaused?: () => Promise<string[]>;
-  pause?: (workerId: string, reason: string) => Promise<void>;
-  clearPause?: (workerId: string, checkedAt: Date) => Promise<boolean>;
+  apply?: (workerId: string, healthy: boolean, checkedAt: Date, resumePasses: number) => Promise<WorkerHealthOutcome>;
+  resumePasses?: number;
   now?: () => Date;
 } = {}): Promise<number> {
-  const probe = deps.probe ?? (async (workerId: string) => (await probeWorkerHealth(workerId)).healthy);
+  const probe = deps.probe ?? probeWorkerHealth;
   const circuit = deps.circuit ?? workerPtyCircuit;
   const listPaused = deps.listPaused ?? listDispatchPausedWorkerIds;
-  const pause = deps.pause ?? pauseWorkerDispatch;
-  const clearPause = deps.clearPause ?? clearWorkerDispatchPause;
+  const apply = deps.apply ?? applyWorkerHealthCheck;
+  const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
   const now = deps.now ?? (() => new Date());
   const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
+  let verified = 0;
   for (const workerId of workers) {
     const startedAt = now();
-    const healthy = await probe(workerId);
-    if (healthy) await clearPause(workerId, startedAt);
-    else await pause(workerId, "宿主级 PTY 检查未通过，暂停向该宿主派新任务");
-    circuit.applyHealthCheck(workerId, healthy);
-    inc("deepsonar_worker_pty_health_check_total", { result: healthy ? "healthy" : "unhealthy" });
+    const result = await probe(workerId);
+    if (!result.verifiable) {
+      console.warn(`[worker-pty-circuit] health check unverifiable worker=${workerId}: ${result.reason}`);
+      continue;
+    }
+    verified += 1;
+    const outcome = await apply(workerId, result.healthy, startedAt, resumePasses);
+    // 只有真正解除停派才清掉进程内的待检查标记；否则下一轮继续复检同一台。
+    if (outcome === "resumed") circuit.forget(workerId);
+    inc("deepsonar_worker_pty_health_check_total", { result: result.healthy ? "healthy" : "unhealthy" });
   }
-  return workers.length;
+  return verified;
 }

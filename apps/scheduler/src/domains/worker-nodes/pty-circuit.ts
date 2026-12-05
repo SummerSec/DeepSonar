@@ -11,7 +11,7 @@
  *   `host_kill_requested !== true`）进入失败窗口；
  *   建连错误、正常 `process_exit`、`host_kill`、宿主主动关闭都不计入。
  *
- * 隔离口径（首版）：
+ * 隔离口径：
  * - 只有**同一宿主**在窗口内出现**多个不同任务**的断连，才进入「待独立健康检查」；
  *   单个任务反复失败、归属不明都不触发；
  * - 健康检查失败才**暂停向该宿主派新任务**；已运行的 Job、已建立的会话一律不动；
@@ -28,12 +28,11 @@ export const WORKER_PTY_CIRCUIT_RESUME_PASSES = 2;
 
 const WORKER_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/u;
 
-export type WorkerPtyCircuitState = "closed" | "pending_check" | "paused";
+export type WorkerPtyCircuitState = "closed" | "pending_check";
 
 export type WorkerPtyCircuitConfig = {
   distinctJobsToCheck?: number;
   windowMs?: number;
-  resumePasses?: number;
 };
 
 export type WorkerPtyCircuitView = {
@@ -42,8 +41,6 @@ export type WorkerPtyCircuitView = {
   recent_failures: number;
   /** 窗口内出现过的不同任务数，只有它达到阈值才触发健康检查。 */
   recent_distinct_jobs: number;
-  paused_at: string | null;
-  consecutive_passes: number;
 };
 
 type WorkerFailure = { at: number; jobId: string | null };
@@ -51,8 +48,6 @@ type WorkerFailure = { at: number; jobId: string | null };
 type WorkerCircuitEntry = {
   state: WorkerPtyCircuitState;
   failures: WorkerFailure[];
-  pausedAtMs: number | null;
-  consecutivePasses: number;
 };
 
 export function normalizeObservedWorkerId(raw: unknown): string | null {
@@ -81,12 +76,10 @@ export class WorkerPtyCircuitRegistry {
   private unknownFailureTimes: number[] = [];
   private readonly distinctJobsToCheck: number;
   private readonly windowMs: number;
-  private readonly resumePasses: number;
 
   constructor(config: WorkerPtyCircuitConfig = {}) {
     this.distinctJobsToCheck = Math.max(2, Math.trunc(config.distinctJobsToCheck ?? WORKER_PTY_CIRCUIT_DISTINCT_JOBS_TO_CHECK));
     this.windowMs = Math.max(1_000, Math.trunc(config.windowMs ?? WORKER_PTY_CIRCUIT_WINDOW_MS));
-    this.resumePasses = Math.max(1, Math.trunc(config.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES));
   }
 
   private prune(failures: WorkerFailure[], now: number): WorkerFailure[] {
@@ -96,7 +89,7 @@ export class WorkerPtyCircuitRegistry {
   private getOrCreate(workerId: string): WorkerCircuitEntry {
     let entry = this.entries.get(workerId);
     if (!entry) {
-      entry = { state: "closed", failures: [], pausedAtMs: null, consecutivePasses: 0 };
+      entry = { state: "closed", failures: [] };
       this.entries.set(workerId, entry);
     }
     return entry;
@@ -132,7 +125,6 @@ export class WorkerPtyCircuitRegistry {
     inc("deepsonar_worker_pty_transport_failures_total", { scope: "worker", termination: d.termination });
     const entry = this.getOrCreate(workerId);
     entry.failures = this.prune([...entry.failures, { at: now, jobId: jobId ?? null }], now);
-    entry.consecutivePasses = 0;
     if (entry.state === "closed" && this.distinctJobs(entry) >= this.distinctJobsToCheck) {
       entry.state = "pending_check";
       inc("deepsonar_worker_pty_health_check_requested_total");
@@ -148,50 +140,17 @@ export class WorkerPtyCircuitRegistry {
       .map(([workerId]) => workerId);
   }
 
-  /** 已暂停派发新任务的 worker（调用方用于排除候选）。 */
-  pausedWorkerIds(): string[] {
-    return [...this.entries.entries()].filter(([, entry]) => entry.state === "paused").map(([workerId]) => workerId);
-  }
-
-  /**
-   * Apply one independent health check result.
-   * 失败立即暂停；通过则累计，达到设定次数后自动恢复；待检查状态下通过即取消请求。
-   */
-  applyHealthCheck(workerIdRaw: string, healthy: boolean, now = Date.now()): WorkerPtyCircuitView | null {
-    const workerId = normalizeObservedWorkerId(workerIdRaw);
-    if (!workerId) return null;
-    const entry = this.getOrCreate(workerId);
-    if (!healthy) {
-      entry.state = "paused";
-      entry.pausedAtMs = now;
-      entry.consecutivePasses = 0;
-      inc("deepsonar_worker_pty_paused_total");
-      console.warn(`[worker-pty-circuit] paused worker=${workerId} distinct_jobs=${this.distinctJobs(entry)}`);
-      return this.statusFor(workerId, now);
-    }
-    entry.consecutivePasses += 1;
-    if (entry.state === "pending_check" || (entry.state === "paused" && entry.consecutivePasses >= this.resumePasses)) {
-      entry.state = "closed";
-      entry.failures = [];
-      entry.pausedAtMs = null;
-      entry.consecutivePasses = 0;
-    }
-    return this.statusFor(workerId, now);
-  }
-
   statusFor(workerIdRaw: string, now = Date.now()): WorkerPtyCircuitView {
     const workerId = normalizeObservedWorkerId(workerIdRaw);
     const entry = workerId ? this.entries.get(workerId) : undefined;
     if (!entry) {
-      return { state: "closed", recent_failures: 0, recent_distinct_jobs: 0, paused_at: null, consecutive_passes: 0 };
+      return { state: "closed", recent_failures: 0, recent_distinct_jobs: 0 };
     }
     entry.failures = this.prune(entry.failures, now);
     return {
       state: entry.state,
       recent_failures: entry.failures.length,
       recent_distinct_jobs: this.distinctJobs(entry),
-      paused_at: entry.pausedAtMs != null ? new Date(entry.pausedAtMs).toISOString() : null,
-      consecutive_passes: entry.consecutivePasses,
     };
   }
 
