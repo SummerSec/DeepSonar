@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Pick a host port range for the OpenSandbox egress sidecar that Windows will
- * actually let us bind (#349).
+ * actually let us bind (#349, #1473).
  *
  * Windows reserves dynamic port blocks for Hyper-V / WinNAT. The reserved
  * blocks are recomputed on every boot, so a hard-coded range in config.toml
@@ -14,6 +14,10 @@
  * This script reads the live exclusion list, finds the widest gap inside the
  * candidate window, and writes a runtime config. It never mutates the tracked
  * config.toml: non-Windows hosts and failed detection keep the committed file.
+ *
+ * Scope: the table belongs to the machine running `netsh`, which is the host
+ * whose ports Docker binds. When DOCKER_HOST points at a remote daemon the
+ * local table says nothing about that host, so detection is skipped.
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -25,6 +29,8 @@ export const CANDIDATE_MIN = 40000;
 export const CANDIDATE_MAX = 49000;
 /** Below this many free ports, a busy project would exhaust the range. */
 export const MIN_GAP_PORTS = 500;
+/** netsh answers instantly; a hung call must not stall the deploy. */
+export const NETSH_TIMEOUT_MS = 5000;
 
 /**
  * Parse `netsh interface ipv4 show excludedportrange protocol=tcp`.
@@ -43,6 +49,23 @@ export function parseExcludedRanges(text) {
     ranges.push([start, end]);
   }
   return ranges;
+}
+
+/**
+ * A parsed table plus whether the text actually looked like one.
+ *
+ * An empty range list is a legitimate answer ("nothing is excluded"), but so
+ * is a truncated command, a different tool on PATH, or a future netsh format.
+ * Treating those as "nothing excluded" would emit the whole static window and
+ * reintroduce #349 silently, so recognition is reported separately and the
+ * caller falls back when it is false.
+ */
+export function parseExclusionTable(text) {
+  const source = String(text ?? "");
+  // Header wording is localized; the dashed separator plus the words that stay
+  // stable across the zh/en tables are the reliable signal.
+  const recognized = /-{3,}/u.test(source) && /(Port Exclusion|端口排除)/iu.test(source);
+  return { recognized, ranges: parseExcludedRanges(source) };
 }
 
 /** Widest contiguous free gap inside [lo, hi], or null when nothing fits. */
@@ -80,13 +103,56 @@ export function rewritePortRange(toml, min, max) {
     .replace(/^port_range_max\s*=.*$/mu, `port_range_max = ${max}`);
 }
 
+/** A remote daemon binds on its own host; the local table is not evidence. */
+export function targetsRemoteDockerHost(env = process.env) {
+  const host = String(env.DOCKER_HOST ?? "").trim();
+  if (!host) return false;
+  return !/^(npipe|unix):\/\//iu.test(host);
+}
+
 /** Read the live Windows exclusion list. Throws when netsh is unavailable. */
-export function readWindowsExcludedRanges() {
+export function readWindowsExcludedRanges(timeoutMs = NETSH_TIMEOUT_MS) {
   const output = execFileSync("netsh", ["interface", "ipv4", "show", "excludedportrange", "protocol=tcp"], {
     encoding: "utf8",
     windowsHide: true,
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
   });
-  return parseExcludedRanges(output);
+  return parseExclusionTable(output);
+}
+
+/**
+ * Decide and (optionally) write the runtime config.
+ *
+ * Injected dependencies keep the deploy-entry tests honest: they can prove a
+ * timeout, an unrecognized table and a missing gap all fall back without
+ * touching the committed file.
+ */
+export function resolveRuntimeConfig(input) {
+  const { configPath, outputPath, platform = process.platform, env = process.env, readRanges } = input;
+  if (platform !== "win32") return { status: "skipped", reason: "host is not win32" };
+  if (targetsRemoteDockerHost(env)) {
+    return { status: "skipped", reason: `DOCKER_HOST=${env.DOCKER_HOST} points at a remote daemon` };
+  }
+  let table;
+  try {
+    table = readRanges ? readRanges() : readWindowsExcludedRanges();
+  } catch (error) {
+    return { status: "skipped", reason: `netsh failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (!table || table.recognized !== true) {
+    return { status: "skipped", reason: "netsh output was not a recognizable exclusion table" };
+  }
+  const gap = pickWidestGap(table.ranges);
+  if (!gap || gap.size < MIN_GAP_PORTS) {
+    return {
+      status: "skipped",
+      reason: `widest gap ${gap ? `${gap.min}-${gap.max} (${gap.size})` : "none"} is below ${MIN_GAP_PORTS} ports`,
+    };
+  }
+  const rewritten = rewritePortRange(readFileSync(configPath, "utf8"), gap.min, gap.max);
+  writeFileSync(outputPath, rewritten, "utf8");
+  return { status: "written", gap, excluded: table.ranges };
 }
 
 function main(argv) {
@@ -102,31 +168,20 @@ function main(argv) {
       index += 1;
     }
   }
-  const source = args.get("config");
-  const output = args.get("output");
-  if (!source || !output) {
+  const configPath = args.get("config");
+  const outputPath = args.get("output");
+  if (!configPath || !outputPath) {
     throw new Error("usage: resolve-port-range.mjs --config <config.toml> --output <config.runtime.toml>");
   }
-  if (process.platform !== "win32") {
-    // Not our platform: leave the committed config in charge.
-    process.stdout.write("[port-range] skipped: host is not win32\n");
-    return 0;
-  }
-  const excluded = readWindowsExcludedRanges();
-  const gap = pickWidestGap(excluded);
-  if (!gap || gap.size < MIN_GAP_PORTS) {
-    // Fail open on detection: a too-small range would break more than it fixes.
+  const result = resolveRuntimeConfig({ configPath, outputPath });
+  if (result.status === "written") {
     process.stdout.write(
-      `[port-range] skipped: widest gap ${gap ? `${gap.min}-${gap.max} (${gap.size})` : "none"}`
-      + ` is below ${MIN_GAP_PORTS} ports; keeping committed config\n`,
+      `[port-range] ${result.gap.min}-${result.gap.max} (${result.gap.size} ports);`
+      + ` excluded=${result.excluded.map(([a, b]) => `${a}-${b}`).join(",") || "none"}\n`,
     );
-    return 0;
+  } else {
+    process.stdout.write(`[port-range] skipped: ${result.reason}; keeping committed config\n`);
   }
-  const rewritten = rewritePortRange(readFileSync(source, "utf8"), gap.min, gap.max);
-  writeFileSync(output, rewritten, "utf8");
-  process.stdout.write(
-    `[port-range] ${gap.min}-${gap.max} (${gap.size} ports); excluded=${excluded.map(([a, b]) => `${a}-${b}`).join(",") || "none"}\n`,
-  );
   return 0;
 }
 
