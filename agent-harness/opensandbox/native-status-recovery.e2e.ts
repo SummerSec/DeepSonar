@@ -314,6 +314,7 @@ try {
   }
 
   for (const blocker of ["revoked", "cancelled", "unknown", "cleanup"] as const) {
+    await resetWorkerIsolation();
     const job = await enqueue("pi");
     injectDrop = true;
     rejectCleanup = blocker === "cleanup";
