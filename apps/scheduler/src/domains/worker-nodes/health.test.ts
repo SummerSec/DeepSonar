@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { probeWorkerHealth } from "./health.js";
+import {
+  probeWorkerHealth,
+  resetWorkerHealthProbeStateForTests,
+  runPendingWorkerHealthChecks,
+  WORKER_HEALTH_PROBE_TTL_SECONDS,
+} from "./health.js";
 
 // 依赖注入：不碰真实 docker/execd，只验证「用什么样本、按什么判定」。
 const worker = { id: "worker-a", endpoint: "10.0.0.7", protocol: "http" as const };
@@ -94,4 +99,59 @@ test("#1339 没配置探测镜像时如实回无法验证，不伪造健康结�
   assert.equal(result.healthy, false);
   assert.equal(result.verifiable, false, "没有样本时不得声称已验证");
   assert.match(result.reason, /无法验证/u);
+});
+test("#1339 探测沙箱带服务端有限租期，客户端拿不到句柄时宿主也会回收", async () => {
+  const fake = fakeClient({});
+  await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => fake.client });
+  const input = fake.created[0] as { timeoutSeconds: number | null };
+  assert.equal(input.timeoutSeconds, WORKER_HEALTH_PROBE_TTL_SECONDS, "探针沙箱必须给有限 TTL");
+  assert.ok(WORKER_HEALTH_PROBE_TTL_SECONDS > 0 && WORKER_HEALTH_PROBE_TTL_SECONDS < 3_600);
+});
+
+test("#1339 创建结果未知后进入冷却，调度循环不再滚动发探针", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const hanging = fakeClient({
+    create: async () => new Promise(() => undefined),
+  });
+  const first = await probeWorkerHealth("worker-a", 30, { ...baseDeps, createClient: () => hanging.client });
+  assert.equal(first.healthy, false, "拿不到句柄不能算健康");
+  let probed = 0;
+  const count = await runPendingWorkerHealthChecks({
+    probe: async () => { probed += 1; return { healthy: true, verifiable: true, reason: "ok" }; },
+    listPaused: async () => ["worker-a"],
+    readRound: async () => ({ token: "t", paused: true }),
+    apply: async () => "counted",
+  });
+  assert.equal(probed, 0, "结果未知的宿主在冷却期内不得再发探针");
+  assert.equal(count, 0);
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 同一宿主同时只允许一个探针在飞", async () => {
+  resetWorkerHealthProbeStateForTests();
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const probe = async () => {
+    concurrent += 1;
+    maxConcurrent = Math.max(maxConcurrent, concurrent);
+    await gate;
+    concurrent -= 1;
+    return { healthy: true, verifiable: true, reason: "ok" };
+  };
+  const deps = {
+    probe,
+    listPaused: async () => ["worker-a"],
+    readRound: async () => ({ token: "t", paused: true }),
+    apply: async () => "counted" as const,
+  };
+  const first = runPendingWorkerHealthChecks(deps);
+  const second = runPendingWorkerHealthChecks(deps);
+  await new Promise((r) => setTimeout(r, 20));
+  release?.();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(maxConcurrent, 1, "同宿主不得并发探针");
+  assert.equal(a + b, 1, "第二次调用跳过在飞的宿主");
+  resetWorkerHealthProbeStateForTests();
 });

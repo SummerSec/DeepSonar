@@ -498,7 +498,7 @@ if (!testDatabaseUrl) {
     }
   });
 
-  test("#1339 停派落库：一次通过不恢复、失败重计、陈旧结果不改写隔离", async () => {
+  test("#1339 停派落库：一次通过不恢复、失败重计、并发交错结果作废", async () => {
     process.env.DATABASE_URL = testDatabaseUrl;
     process.env.AGENT_MODE = "fake";
     const { migrate, sql } = await import("../../db.js");
@@ -507,12 +507,13 @@ if (!testDatabaseUrl) {
       claimWorkerForDispatch,
       clearWorkerApiKeysForTests,
       listDispatchPausedWorkerIds,
+      readWorkerHealthRound,
       registerRemoteWorker,
     } = await import("./registry.js");
     await migrate();
     const nodeId = `wn-pause-${randomUUID().slice(0, 8)}`;
-    const past = () => new Date(Date.now() - 60_000);
-    const future = () => new Date(Date.now() + 60_000);
+    // 第二条独立连接：模拟另一个调度器副本在同一时间改状态。
+    const otherDb = (await import("postgres")).default(testDatabaseUrl, { max: 1 });
     try {
       clearWorkerApiKeysForTests();
       await registerRemoteWorker({ ...identity,
@@ -521,36 +522,66 @@ if (!testDatabaseUrl) {
       });
       assert.equal((await claimWorkerForDispatch())?.id, nodeId, "未停派时可以领单");
 
-      // 不健康：写入停派（这就是「另一个调度器/上一进程」看到的状态）。
-      assert.equal(await applyWorkerHealthCheck(nodeId, false, new Date(), 2), "paused");
+      // 不健康：写入停派（这就是另一个调度器/上一进程看到的状态）。
+      const round0 = await readWorkerHealthRound(nodeId);
+      assert.ok(round0);
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, round0, 2), "paused");
       assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId]);
       assert.equal(await claimWorkerForDispatch(), null, "库里有停派记录就不能再派新任务");
 
       // 一次通过只计数，从真实领取入口看仍然领不到。
-      assert.equal(await applyWorkerHealthCheck(nodeId, true, new Date(), 2), "counted");
+      const round1 = await readWorkerHealthRound(nodeId);
+      assert.ok(round1);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round1, 2), "counted");
       assert.equal(await claimWorkerForDispatch(), null, "一次通过不得恢复接单");
 
       // 夹一次失败要重计：这一次通过又不能顶数。
-      assert.equal(await applyWorkerHealthCheck(nodeId, false, new Date(), 2), "paused");
-      assert.equal(await applyWorkerHealthCheck(nodeId, true, new Date(), 2), "counted");
+      const round2 = await readWorkerHealthRound(nodeId);
+      assert.ok(round2);
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, round2, 2), "paused");
+      const round3 = await readWorkerHealthRound(nodeId);
+      assert.ok(round3);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round3, 2), "counted");
       assert.equal(await claimWorkerForDispatch(), null, "失败之后的第一次通过不算连续通过");
 
       // 连续第二次通过才解除接单。
-      assert.equal(await applyWorkerHealthCheck(nodeId, true, new Date(), 2), "resumed");
+      const round4 = await readWorkerHealthRound(nodeId);
+      assert.ok(round4);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round4, 2), "resumed");
       assert.deepEqual(await listDispatchPausedWorkerIds(), []);
       assert.equal((await claimWorkerForDispatch())?.id, nodeId, "连续通过后恢复接单");
 
-      // 陈旧结果：早于当前停派时间的失败与成功都不能改写这一轮隔离。
-      await sql`UPDATE worker_nodes SET dispatch_paused_at = now() WHERE id = ${nodeId}`;
-      assert.equal(await applyWorkerHealthCheck(nodeId, false, past(), 2), "stale", "迟到的失败不得续期停派");
-      assert.equal(await applyWorkerHealthCheck(nodeId, true, past(), 2), "stale", "迟到的成功不得解除停派");
-      assert.equal(await claimWorkerForDispatch(), null, "陈旧结果不改变停派");
+      // 并发交错 1：检查 A 读到轮次后，副本 B 先写入新失败；A 的「通过」必须作废，
+      // 不能只按 id 把 B 刚写的停派清掉。
+      const roundA = await readWorkerHealthRound(nodeId);
+      assert.ok(roundA);
+      await otherDb`
+        UPDATE worker_nodes SET dispatch_paused_at = now(), dispatch_resume_passes = 0,
+          dispatch_check_token = dispatch_check_token + 1 WHERE id = ${nodeId}`;
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundA, 2), "stale", "A 的旧轮次结果不得清除 B 的新停派");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId], "B 写的停派必须保留");
+      assert.equal(await claimWorkerForDispatch(), null);
+
+      // 并发交错 2：恢复之后，恢复前那一轮的失败结果不得再把宿主停派。
+      const roundBeforeRecovery = await readWorkerHealthRound(nodeId);
+      assert.ok(roundBeforeRecovery);
+      const roundPass1 = await readWorkerHealthRound(nodeId);
+      assert.ok(roundPass1);
+      await applyWorkerHealthCheck(nodeId, true, roundPass1, 2);
+      const roundPass2 = await readWorkerHealthRound(nodeId);
+      assert.ok(roundPass2);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass2, 2), "resumed");
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, roundBeforeRecovery, 2), "stale", "恢复前的失败结果不得重新停派");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), []);
 
       // 心跳不会清除停派。
+      const round5 = await readWorkerHealthRound(nodeId);
+      assert.ok(round5);
+      await applyWorkerHealthCheck(nodeId, false, round5, 2);
       await sql`UPDATE worker_nodes SET last_heartbeat_at = now() WHERE id = ${nodeId}`;
       assert.equal(await claimWorkerForDispatch(), null, "心跳不得让停派失效");
-      assert.equal(await applyWorkerHealthCheck(nodeId, true, future(), 2), "counted");
     } finally {
+      await otherDb.end({ timeout: 5 });
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
       await sql`DELETE FROM worker_nodes WHERE id = ${nodeId}`;
       clearWorkerApiKeysForTests();

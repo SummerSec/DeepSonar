@@ -86,9 +86,10 @@ test("#1339 检查失败才停派，一次通过不恢复，连续两次才接�
     circuit,
     resumePasses: 2,
     listPaused: async () => [...pausedAt.keys()],
-    apply: async (workerId: string, healthy: boolean, checkedAt: Date) => {
+    readRound: async (workerId: string) => ({ token: "round-token", paused: pausedAt.has(workerId) }),
+    apply: async (workerId: string, healthy: boolean) => {
       if (!healthy) {
-        pausedAt.set(workerId, checkedAt);
+        pausedAt.set(workerId, clock);
         passes = 0;
         return "paused" as const;
       }
@@ -98,7 +99,6 @@ test("#1339 检查失败才停派，一次通过不恢复，连续两次才接�
       passes = 0;
       return "resumed" as const;
     },
-    now: () => clock,
   };
   const failing = async (workerId: string) => { checked.push(workerId); return { healthy: false, verifiable: true, reason: "boom" }; };
   assert.equal(await runPendingWorkerHealthChecks({ ...deps, probe: failing }), 1);
@@ -121,21 +121,21 @@ test("#1339 调度器重启后仍按库里的停派记录复检，并带上检�
   // 新进程：内存里没有任何待检查记录，只有库里的停派状态。
   const circuit = new WorkerPtyCircuitRegistry();
   const checked: string[] = [];
-  const calls: Array<{ workerId: string; healthy: boolean; startedAt: Date }> = [];
+  const calls: Array<{ workerId: string; healthy: boolean; token: string }> = [];
   const count = await runPendingWorkerHealthChecks({
     circuit,
     probe: async (workerId: string) => { checked.push(workerId); return { healthy: true, verifiable: true, reason: "ok" }; },
     listPaused: async () => ["worker-paused"],
-    apply: async (workerId: string, healthy: boolean, startedAt: Date) => {
-      calls.push({ workerId, healthy, startedAt });
+    readRound: async () => ({ token: "round-token", paused: true }),
+    apply: async (workerId: string, healthy: boolean, round: { token: string }) => {
+      calls.push({ workerId, healthy, token: round.token });
       return "counted" as const;
     },
-    now: () => new Date("2026-12-05T00:00:00.000Z"),
   });
   assert.equal(count, 1);
   assert.deepEqual(checked, ["worker-paused"], "重启后仍要复检已停派的宿主");
   assert.equal(calls[0]?.workerId, "worker-paused");
-  assert.equal(calls[0]?.startedAt.toISOString(), "2026-12-05T00:00:00.000Z", "结果必须带检查开始时间做 fencing");
+  assert.equal(calls[0]?.token, "round-token", "结果必须带回检查开始时读到的轮次令牌做 CAS");
 });
 
 test("#1339 这一轮无法验证时如实跳过，不改写停派状态", async () => {

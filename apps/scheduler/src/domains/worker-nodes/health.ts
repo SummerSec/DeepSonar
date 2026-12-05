@@ -16,11 +16,25 @@ import {
   applyWorkerHealthCheck,
   listDispatchPausedWorkerIds,
   listWorkerNodes,
+  readWorkerHealthRound,
   workerApiKey,
   type WorkerHealthOutcome,
+  type WorkerHealthRound,
 } from "./registry.js";
 
 export const WORKER_HEALTH_TIMEOUT_MS = 5_000;
+/** 探测沙箱的服务端有限租期：客户端拿不到句柄时宿主也会自己回收。 */
+export const WORKER_HEALTH_PROBE_TTL_SECONDS = 120;
+/** 创建结果未知（受理后响应丢失/超时）后多久不再对该宿主发起新探针。 */
+export const WORKER_HEALTH_UNKNOWN_COOLDOWN_MS = 5 * 60_000;
+/** 测试钩子：清空单飞与冷却状态，避免用例之间互相影响。 */
+export function resetWorkerHealthProbeStateForTests(): void {
+  probesInFlight.clear();
+  probeCooldownUntil.clear();
+}
+/** 同一宿主同时只允许一个探针，避免调度循环把探针堆起来。 */
+const probesInFlight = new Set<string>();
+const probeCooldownUntil = new Map<string, number>();
 
 export type WorkerHealthProbe = {
   healthy: boolean;
@@ -67,9 +81,9 @@ export async function probeWorkerHealth(
     : (await listWorkerNodes()).find((item) => item.id === workerId);
   const apiKey = (deps.apiKey ?? workerApiKey)(workerId);
   if (!node || !apiKey) return { healthy: false, verifiable: false, reason: "worker endpoint or api key unavailable" };
-  const image = (deps.probeImage ?? config.runtime.openSandbox.uploadProbeImage ?? "").trim();
+  const image = (deps.probeImage ?? config.runtime.openSandbox.ptyProbeImage ?? "").trim();
   if (!image) {
-    return { healthy: false, verifiable: false, reason: "DEEPSONAR_OPENSANDBOX_UPLOAD_PROBE_IMAGE 未配置，无法验证 PTY 通路" };
+    return { healthy: false, verifiable: false, reason: "DEEPSONAR_OPENSANDBOX_PTY_PROBE_IMAGE 为空，无法验证 PTY 通路" };
   }
   const client = (deps.createClient ?? createSdkOpenSandboxClient)({
     domain: node.endpoint,
@@ -90,7 +104,7 @@ export async function probeWorkerHealth(
         [OPENSANDBOX_ATTEMPT_META]: "pty-health-probe",
       },
       resource: { cpu: "500m", memory: "256Mi" },
-      timeoutSeconds: null,
+      timeoutSeconds: WORKER_HEALTH_PROBE_TTL_SECONDS,
       networkPolicy: { defaultAction: "deny", egress: [] },
       volumes: [],
       signal: controller.signal,
@@ -103,7 +117,13 @@ export async function probeWorkerHealth(
     }
     return { healthy: true, verifiable: true, reason: `pty probe ok on ${workerId}` };
   } catch (error) {
-    return { healthy: false, verifiable: true, reason: `pty probe failed: ${error instanceof Error ? error.message : String(error)}` };
+    const message = error instanceof Error ? error.message : String(error);
+    // 创建结果未知（超时/取消）时宿主可能已经受理：先冷却，别让调度循环反复堆探针。
+    if (!session && /TIMEOUT|abort/iu.test(message)) {
+      probeCooldownUntil.set(workerId, Date.now() + WORKER_HEALTH_UNKNOWN_COOLDOWN_MS);
+      console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; cooling down ${WORKER_HEALTH_UNKNOWN_COOLDOWN_MS}ms`);
+    }
+    return { healthy: false, verifiable: true, reason: `pty probe failed: ${message}` };
   } finally {
     clearTimeout(timer);
     if (session) {
@@ -128,27 +148,41 @@ export async function runPendingWorkerHealthChecks(deps: {
   probe?: (workerId: string) => Promise<WorkerHealthProbe>;
   circuit?: Pick<typeof workerPtyCircuit, "workersNeedingHealthCheck" | "forget">;
   listPaused?: () => Promise<string[]>;
-  apply?: (workerId: string, healthy: boolean, checkedAt: Date, resumePasses: number) => Promise<WorkerHealthOutcome>;
+  apply?: (workerId: string, healthy: boolean, round: WorkerHealthRound, resumePasses: number) => Promise<WorkerHealthOutcome>;
+  readRound?: (workerId: string) => Promise<WorkerHealthRound | null>;
+  /** 测试钩子：清空单飞与冷却状态。 */
+  resetProbeState?: () => void;
   resumePasses?: number;
-  now?: () => Date;
 } = {}): Promise<number> {
   const probe = deps.probe ?? probeWorkerHealth;
   const circuit = deps.circuit ?? workerPtyCircuit;
   const listPaused = deps.listPaused ?? listDispatchPausedWorkerIds;
   const apply = deps.apply ?? applyWorkerHealthCheck;
+  const readRound = deps.readRound ?? readWorkerHealthRound;
   const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
-  const now = deps.now ?? (() => new Date());
   const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
   let verified = 0;
   for (const workerId of workers) {
-    const startedAt = now();
-    const result = await probe(workerId);
+    // 单飞 + 结果未知后的冷却：同一宿主不会同时有两个探针，也不会在被受理后反复重发。
+    if (probesInFlight.has(workerId)) continue;
+    const cooldownUntil = probeCooldownUntil.get(workerId) ?? 0;
+    if (cooldownUntil > Date.now()) continue;
+    const round = await readRound(workerId);
+    if (!round) continue;
+    verified += 1;
+    let result: WorkerHealthProbe;
+    probesInFlight.add(workerId);
+    try {
+      result = await probe(workerId);
+    } finally {
+      probesInFlight.delete(workerId);
+    }
     if (!result.verifiable) {
+      verified -= 1;
       console.warn(`[worker-pty-circuit] health check unverifiable worker=${workerId}: ${result.reason}`);
       continue;
     }
-    verified += 1;
-    const outcome = await apply(workerId, result.healthy, startedAt, resumePasses);
+    const outcome = await apply(workerId, result.healthy, round, resumePasses);
     // 只有真正解除停派才清掉进程内的待检查标记；否则下一轮继续复检同一台。
     if (outcome === "resumed") circuit.forget(workerId);
     inc("deepsonar_worker_pty_health_check_total", { result: result.healthy ? "healthy" : "unhealthy" });

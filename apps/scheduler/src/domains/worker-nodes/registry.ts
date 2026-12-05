@@ -543,48 +543,59 @@ export async function listDispatchPausedWorkerIds(): Promise<string[]> {
 
 export type WorkerHealthOutcome = "paused" | "resumed" | "counted" | "stale";
 
+/** 检查开始时读到的停派状态与轮次令牌；写回时用同一个令牌做 CAS。 */
+export type WorkerHealthRound = { token: string; paused: boolean };
+
+export async function readWorkerHealthRound(workerId: string): Promise<WorkerHealthRound | null> {
+  const [row] = await sql<{ dispatch_check_token: string; dispatch_paused_at: Date | null }[]>`
+    SELECT dispatch_check_token, dispatch_paused_at FROM worker_nodes WHERE id = ${workerId}`;
+  if (!row) return null;
+  return { token: String(row.dispatch_check_token), paused: row.dispatch_paused_at !== null };
+}
+
 /**
  * 记录一次宿主健康检查结果（#1339）。
  *
- * `checkedAt` 是这次检查的开始时间，用来做 fencing：
- * - 不健康：只有晚于当前停派时间的检查才能写入或续期停派，并按「同一轮顺序」清零连续通过计数；
- *   迟到的旧失败不能重写新一轮的隔离。
- * - 健康：只有同样新鲜的检查才计数，连续通过 `resumePasses` 次才解除停派；
- *   迟到的旧成功不能解除新的停派。
+ * 计数、解除与写入是**一条**原子 UPDATE，并用检查开始时读到的轮次令牌做 CAS：
+ * - 期间任何其它副本改了状态（新的失败、恢复、又一轮检查），令牌就变了，这次结果作废；
+ * - 因此「先计数、再被别的副本写失败、最后只按 id 清空」这种交错不可能发生，
+ *   也不会出现「恢复之后旧失败又把宿主停派」。
+ * 健康时要连续通过 `resumePasses` 次才解除，被一次失败打断就清零。
  */
 export async function applyWorkerHealthCheck(
   workerId: string,
   healthy: boolean,
-  checkedAt: Date,
+  round: WorkerHealthRound,
   resumePasses: number,
 ): Promise<WorkerHealthOutcome> {
+  const need = Math.max(1, Math.trunc(resumePasses));
   if (!healthy) {
     const rows = await sql<{ id: string }[]>`
       UPDATE worker_nodes
          SET dispatch_paused_at = now(),
              dispatch_pause_reason = '宿主级 PTY 检查未通过，暂停向该宿主派新任务',
              dispatch_resume_passes = 0,
+             dispatch_check_token = dispatch_check_token + 1,
              updated_at = now()
-       WHERE id = ${workerId}
-         AND (dispatch_paused_at IS NULL OR dispatch_paused_at < ${checkedAt})
+       WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
       RETURNING id`;
     return rows.length > 0 ? "paused" : "stale";
   }
-  const [bumped] = await sql<{ dispatch_resume_passes: number }[]>`
+  const rows = await sql<{ resumed: boolean }[]>`
     UPDATE worker_nodes
-       SET dispatch_resume_passes = dispatch_resume_passes + 1, updated_at = now()
+       SET dispatch_resume_passes = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN 0 ELSE dispatch_resume_passes + 1 END,
+           dispatch_paused_at = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_paused_at END,
+           dispatch_pause_reason = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_pause_reason END,
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
      WHERE id = ${workerId}
+       AND dispatch_check_token = ${round.token}
        AND dispatch_paused_at IS NOT NULL
-       AND dispatch_paused_at < ${checkedAt}
-    RETURNING dispatch_resume_passes`;
-  if (!bumped) return "stale";
-  if (Number(bumped.dispatch_resume_passes) < Math.max(1, resumePasses)) return "counted";
-  await sql`
-    UPDATE worker_nodes
-       SET dispatch_paused_at = NULL, dispatch_pause_reason = NULL,
-           dispatch_resume_passes = 0, updated_at = now()
-     WHERE id = ${workerId}`;
-  return "resumed";
+       AND dispatch_resume_passes + 1 <= ${need}
+    RETURNING dispatch_paused_at IS NULL AS resumed`;
+  const row = rows[0];
+  if (!row) return "stale";
+  return row.resumed ? "resumed" : "counted";
 }
 
 /**
