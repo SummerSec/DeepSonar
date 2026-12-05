@@ -80,7 +80,8 @@ export async function recordRuntimeProcessEvidence(db: typeof sql, scope: Scope,
   if (recorded.recorded) {
     inc("deepsonar_runtime_process_terminations_total", { termination: d.termination,
       caller: diagnostic.host_kill_caller ?? "none", cleanup: cleanup?.outcome ?? "unobserved" });
-    workerPtyCircuit.recordObservation(recorded.workerId, observation);
+    // #1339：带上本次观测的 Job，才能按「不同任务」计数；同一任务反复断连不请求检查。
+    workerPtyCircuit.recordObservation(recorded.workerId, observation, Date.now(), scope.jobId);
   }
 }
 

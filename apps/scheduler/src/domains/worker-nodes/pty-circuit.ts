@@ -7,14 +7,15 @@
  * - 未知宿主（`workerId === null`，例如 K8s 或无租约）单独计数，永不归到任何 worker，
  *   也永不触发任何停派；
  * - 只有宿主观测到的建连后 PTY 流失效（`source="opensandbox_pty"`、`phase="stream"`、
- *   `termination="transport_error"|"transport_closed"`、`close_requested !== true`）进入失败窗口；
+ *   `termination="transport_error"|"transport_closed"`、`close_requested !== true`、
+ *   `host_kill_requested !== true`）进入失败窗口；
  *   建连错误、正常 `process_exit`、`host_kill`、宿主主动关闭都不计入。
  *
  * 隔离口径（首版）：
  * - 只有**同一宿主**在窗口内出现**多个不同任务**的断连，才进入「待独立健康检查」；
  *   单个任务反复失败、归属不明都不触发；
  * - 健康检查失败才**暂停向该宿主派新任务**；已运行的 Job、已建立的会话一律不动；
- * - 检查连续通过设定次数后自动恢复接单。
+ * - 只有独立健康检查连续通过设定次数才恢复接单：任务正常退出、旧任务的普通结束都不解除暂停。
  */
 import type { RuntimeProcessObservation } from "@deepsonar/runtime-sandbox";
 import { inc } from "../../metrics.js";
@@ -71,7 +72,8 @@ export function isWorkerPtyStreamTransportFailure(
   return d.source === "opensandbox_pty"
     && d.phase === "stream"
     && (d.termination === "transport_error" || d.termination === "transport_closed")
-    && d.close_requested !== true;
+    && d.close_requested !== true
+    && d.host_kill_requested !== true;
 }
 
 export class WorkerPtyCircuitRegistry {
@@ -117,18 +119,6 @@ export class WorkerPtyCircuitRegistry {
     const workerId = normalizeObservedWorkerId(workerIdRaw);
     const d = observation.diagnostic;
     if (d.source !== "opensandbox_pty") return null;
-
-    if (d.phase === "stream" && d.termination === "process_exit") {
-      if (!workerId) return null;
-      const entry = this.getOrCreate(workerId);
-      entry.consecutivePasses += 1;
-      if (entry.state !== "closed" && entry.consecutivePasses >= this.resumePasses) {
-        entry.state = "closed";
-        entry.failures = [];
-        entry.pausedAtMs = null;
-      }
-      return this.statusFor(workerId, now);
-    }
 
     if (!isWorkerPtyStreamTransportFailure(observation)) return null;
 
