@@ -28,6 +28,29 @@ test("deploy.ps1 stays ASCII-only (no smart quotes or fullwidth punctuation)", (
   assert.equal(hit, null, hit ? `fragile punctuation at index ${hit.index}: ${JSON.stringify(hit[0])}` : "");
 });
 
+test("only `up` rewrites the OpenSandbox runtime config (#1474 review)", () => {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(3));
+  // 生成函数只允许在 up 分支被调用；查询/停机命令不得改写磁盘上的运行配置。
+  const calls = text.match(/Initialize-OpenSandboxRuntimeConfig/g) ?? [];
+  assert.equal(calls.length, 2, "one definition + one call inside the up branch");
+  const upIndex = text.indexOf('"up" {');
+  assert.ok(upIndex > 0, "up branch exists");
+  const callIndex = text.indexOf("Initialize-OpenSandboxRuntimeConfig\n");
+  assert.ok(callIndex > upIndex, "the call sits inside the up branch");
+  // 旧实现会先删掉正在被容器挂载的文件；现在只走临时文件再原子替换。
+  assert.doesNotMatch(text, /Remove-Item \$runtimeConfig/);
+  assert.match(text, /Move-Item -Force \$nextConfig \$runtimeConfig/);
+
+  // deploy.sh 同一契约：生成只在 up 分支调用，临时文件原子替换，不再 rm 正在使用的文件。
+  const sh = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "deploy.sh"), "utf8");
+  assert.equal((sh.match(/prepare_opensandbox_runtime_config/g) ?? []).length, 2, "one definition + one call");
+  const shUp = sh.indexOf("  up)");
+  assert.ok(shUp > 0, "up branch exists");
+  assert.ok(sh.indexOf("prepare_opensandbox_runtime_config\n") > shUp, "the call sits inside the up branch");
+  assert.doesNotMatch(sh, /rm -f "\$_os_runtime"/);
+  assert.match(sh, /mv -f "\$_os_next" "\$_os_runtime"/);
+});
+
 test("deploy.ps1 pins platform images by digest and never derives a platform tag (#740)", () => {
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(3));
   for (const key of ["DEEPSONAR_SCHEDULER_IMAGE", "DEEPSONAR_WEB_IMAGE", "DEEPSONAR_IMAGE_ADMISSION_IMAGE"]) {

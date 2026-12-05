@@ -236,17 +236,6 @@ else
     # on every boot, so the committed port_range goes stale. Derive a free range
     # from the live exclusion list; non-Windows hosts and failed detection keep
     # the committed config.toml untouched.
-    if command -v node >/dev/null 2>&1; then
-      _os_runtime="$SCRIPT_DIR/opensandbox/config.runtime.toml"
-      rm -f "$_os_runtime"
-      if node "$SCRIPT_DIR/opensandbox/resolve-port-range.mjs" \
-        --config "$SCRIPT_DIR/opensandbox/config.toml" --output "$_os_runtime"; then
-        if [ -f "$_os_runtime" ]; then
-          OPENSANDBOX_CONFIG_FILE="$_os_runtime"
-          export OPENSANDBOX_CONFIG_FILE
-        fi
-      fi
-    fi
   fi
   # Podman / stuck-healthcheck: optional service_started overlay (#726). Final probes still gate success.
   # Process env wins; otherwise adopt deploy/.env (overrides bounded-wait.sh defaults).
@@ -401,6 +390,27 @@ pull_official_silo() {
   docker pull "$SILO_IMAGE"
 }
 
+# #349：只有 up 会重写 OpenSandbox 的运行配置。status/logs/check/down 是查询或停机命令，
+# 它们读的是运行中的 compose 项目，绝不改动磁盘上的 config.runtime.toml。
+prepare_opensandbox_runtime_config() {
+  [ "$opensandbox_overlay" = "1" ] || return 0
+  [ "$MODE" = "real" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+  _os_runtime="$SCRIPT_DIR/opensandbox/config.runtime.toml"
+  # 先写临时文件再原子替换：探测失败或跳过时不碰正在被容器挂载的旧文件。
+  _os_next="$_os_runtime.next.$$"
+  rm -f "$_os_next"
+  if node "$SCRIPT_DIR/opensandbox/resolve-port-range.mjs" \
+    --config "$SCRIPT_DIR/opensandbox/config.toml" --output "$_os_next"; then
+    if [ -f "$_os_next" ]; then
+      mv -f "$_os_next" "$_os_runtime"
+      OPENSANDBOX_CONFIG_FILE="$_os_runtime"
+      export OPENSANDBOX_CONFIG_FILE
+    fi
+  fi
+  rm -f "$_os_next"
+}
+
 case "$ACTION" in
   check)
     "$@" config --quiet
@@ -430,6 +440,7 @@ case "$ACTION" in
     ;;
   up)
     relax_bridge_forward
+    prepare_opensandbox_runtime_config
     "$@" config --quiet
     if [ "$MODE" = "worker-join" ]; then
       if [ "$SOURCE" = "build" ]; then

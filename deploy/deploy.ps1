@@ -561,6 +561,27 @@ function Pull-OfficialSilo {
   if ($LASTEXITCODE -ne 0) { throw "Failed to pull SILO_IMAGE: $fallback" }
 }
 
+# #349: only `up` rewrites the OpenSandbox runtime config. status/logs/check/down are
+# read-only or stop commands and must never touch config.runtime.toml on disk.
+function Initialize-OpenSandboxRuntimeConfig {
+  if (-not $openSandboxOverlay) { return }
+  if ($Mode -ne "real") { return }
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) { return }
+  $runtimeConfig = Join-Path $DeployDir "opensandbox/config.runtime.toml"
+  # Write to a temp file and replace atomically: a skipped probe must not remove
+  # the file a running container still mounts.
+  $nextConfig = "$runtimeConfig.next.$PID"
+  if (Test-Path $nextConfig) { Remove-Item $nextConfig -Force }
+  & $node.Source (Join-Path $DeployDir "opensandbox/resolve-port-range.mjs") `
+    --config (Join-Path $DeployDir "opensandbox/config.toml") --output $nextConfig
+  if ((Test-Path $nextConfig) -and $?) {
+    Move-Item -Force $nextConfig $runtimeConfig
+    $env:OPENSANDBOX_CONFIG_FILE = $runtimeConfig
+  }
+  if (Test-Path $nextConfig) { Remove-Item $nextConfig -Force }
+}
+
 function Pull-AppImages {
   Write-Host "[deploy] Pulling platform images by immutable digest (DEEPSONAR_VERSION=$(Get-EffectiveEnvValue 'DEEPSONAR_VERSION'))"
   foreach ($ref in (Get-PlatformImageRefs)) {
@@ -595,20 +616,6 @@ $openSandboxOverlay = $false
 if ($Mode -eq "real" -and $sandboxProvider -eq "opensandbox") {
   $ComposeArgs += @("-f", $OpenSandboxComposeFile)
   $openSandboxOverlay = $true
-  # #349: Windows reserves dynamic port blocks for Hyper-V/WinNAT and moves them
-  # on every boot, so the committed port_range goes stale. Derive a free range
-  # from the live exclusion list; non-Windows hosts and failed detection keep
-  # the committed config.toml untouched.
-  $node = Get-Command node -ErrorAction SilentlyContinue
-  if ($node) {
-    $runtimeConfig = Join-Path $DeployDir "opensandbox/config.runtime.toml"
-    if (Test-Path $runtimeConfig) { Remove-Item $runtimeConfig -Force }
-    & $node.Source (Join-Path $DeployDir "opensandbox/resolve-port-range.mjs") `
-      --config (Join-Path $DeployDir "opensandbox/config.toml") --output $runtimeConfig
-    if ((Test-Path $runtimeConfig) -and $?) {
-      $env:OPENSANDBOX_CONFIG_FILE = $runtimeConfig
-    }
-  }
 }
 if (Should-UseStartedDepends) {
   Write-Host "[deploy] using service_started depends_on overlay (runtime=$(Get-ContainerRuntimeHint))"
@@ -647,6 +654,7 @@ try {
       Write-Host "[deploy] Services stopped; database and blob volumes were preserved." -ForegroundColor Yellow
     }
     "up" {
+      Initialize-OpenSandboxRuntimeConfig
       & docker @ComposeArgs config --quiet
       if ($LASTEXITCODE -ne 0) { throw "Docker Compose validation failed" }
       $upTimeout = Get-DeployTuningInt "DEEPSONAR_COMPOSE_UP_TIMEOUT_SEC" 600
