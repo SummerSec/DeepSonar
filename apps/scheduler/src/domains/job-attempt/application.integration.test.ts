@@ -173,6 +173,41 @@ if (!testDatabaseUrl) {
         else assert.equal(observed.settlement_json.result, undefined, "a bound resource is not exit evidence either");
         await sql`DELETE FROM jobs WHERE id=${id}`;
       }
+      // #1339：PTY 传输失败收口时补一次宿主归属；非 PTY 失败不写。
+      // 与主用例同一个连接与库：另一个 test 收尾会 sql.end()，分成两个用例会撞 CONNECTION_ENDED。
+      const ptyWorkerId = `w${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      await sql`INSERT INTO worker_nodes (id, endpoint, api_key_fingerprint, node_token_hash, node_token_prefix)
+        VALUES (${ptyWorkerId}, 'worker-pty-attribution.example', 'fp', 'hash', 'prefix')`;
+      const ptyJob = async (sandboxId: string) => {
+        const ptyJobId = randomUUID();
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${ptyJobId}, ${projectId}, ${canvasId}, 'audit', 'running', ${sql.json({ agent_cli: "claude-code" } as never)})`;
+        const ptyAttempt = await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, ptyJobId, { agent_cli: "claude-code" }));
+        await sql.begin((tx) => updateAttemptResource(tx as unknown as typeof sql, String(ptyAttempt.id), { sandboxId }));
+        return { jobId: ptyJobId, attemptId: String(ptyAttempt.id) };
+      };
+      const linked = await ptyJob(`sbx-${randomUUID()}`);
+      const [linkedRow] = await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${linked.attemptId}`;
+      await sql`INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
+        VALUES (${String(linkedRow.sandbox_id)}, ${ptyWorkerId}, ${linked.jobId}, ${linked.attemptId})`;
+      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, linked.jobId, "failed",
+        { reason: "OPENSANDBOX_PTY_TRANSPORT_ERROR" }, "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset"));
+      const [attributed] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${linked.attemptId}`;
+      assert.equal(attributed.outcome_json.worker_id, ptyWorkerId, "失败当时有租约就必须留下宿主归属");
+
+      const unlinked = await ptyJob(`sbx-${randomUUID()}`);
+      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, unlinked.jobId, "failed",
+        { reason: "OPENSANDBOX_PTY_TRANSPORT_ERROR" }, "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset"));
+      const [unknownWorker] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${unlinked.attemptId}`;
+      assert.equal(unknownWorker.outcome_json.worker_id, null, "没有租约就记 null，不从地址或文本反推");
+
+      const otherFailure = await ptyJob(`sbx-${randomUUID()}`);
+      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, otherFailure.jobId, "failed",
+        { reason: "sandbox_start_failed" }, "DOCKER::SANDBOX_START_FAILED"));
+      const [other] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${otherFailure.attemptId}`;
+      assert.equal("worker_id" in (other.outcome_json as Record<string, unknown>), false, "非 PTY 传输失败不写宿主归属");
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${ptyWorkerId}`;
+      await sql`DELETE FROM worker_nodes WHERE id = ${ptyWorkerId}`;
     } finally {
       await sql`DELETE FROM jobs WHERE project_id=${projectId} AND canvas_id=${canvasId}`;
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
@@ -180,62 +215,4 @@ if (!testDatabaseUrl) {
       await sql.end({ timeout: 5 }).catch(() => {});
     }
   });
-
-  test("PTY 传输失败收口时补一次宿主归属，其它失败不写（#1339）", async () => {
-    process.env.DATABASE_URL = testDatabaseUrl;
-    process.env.AGENT_MODE = "fake";
-    const { migrate, sql } = await import("../../db.js");
-    const { createAttempt, settleAttemptTerminal, updateAttemptResource } = await import("./application.js");
-    await migrate();
-    const projectId = randomUUID();
-    const canvasId = `pty-attribution-${randomUUID()}`;
-    const workerId = `w${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-    const setup = async (sandboxId: string) => {
-      const jobId = randomUUID();
-      await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
-        VALUES (${jobId}, ${projectId}, ${canvasId}, 'audit', 'running', ${sql.json({ agent_cli: "claude-code" } as never)})`;
-      const attempt = await sql.begin((tx) => createAttempt(tx as unknown as typeof sql, jobId, { agent_cli: "claude-code" }));
-      await sql.begin((tx) => updateAttemptResource(tx as unknown as typeof sql, String(attempt.id), { sandboxId }));
-      return { jobId, attemptId: String(attempt.id) };
-    };
-    try {
-      await sql`INSERT INTO projects (id, name) VALUES (${projectId}, 'PTY 归属测试')`;
-      await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasId}, ${projectId}, 'PTY 归属测试')`;
-      await sql`INSERT INTO worker_nodes (id, endpoint, api_key_fingerprint, node_token_hash, node_token_prefix)
-        VALUES (${workerId}, 'worker-pty-attribution.example', 'fp', 'hash', 'prefix')`;
-
-      // A：失败当时仍有租约 → 把当时确认的 Worker ID 写进这次失败记录。
-      const linked = await setup(`sbx-${randomUUID()}`);
-      const [sandboxRow] = await sql`SELECT sandbox_id FROM job_attempts WHERE id = ${linked.attemptId}`;
-      await sql`INSERT INTO worker_sandbox_leases (sandbox_id, worker_id, job_id, attempt_id)
-        VALUES (${String(sandboxRow.sandbox_id)}, ${workerId}, ${linked.jobId}, ${linked.attemptId})`;
-      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, linked.jobId, "failed",
-        { reason: "OPENSANDBOX_PTY_TRANSPORT_ERROR" }, "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset"));
-      const [attributed] = await sql`SELECT status, outcome_json FROM job_attempts WHERE id = ${linked.attemptId}`;
-      assert.equal(attributed.status, "failed");
-      assert.equal(attributed.outcome_json.worker_id, workerId, "失败当时有租约就必须留下宿主归属");
-
-      // B：失败当时没有租约（已释放或本就没有） → 诚实写 null，不猜。
-      const unlinked = await setup(`sbx-${randomUUID()}`);
-      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, unlinked.jobId, "failed",
-        { reason: "OPENSANDBOX_PTY_TRANSPORT_ERROR" }, "OPENSANDBOX_PTY_TRANSPORT_ERROR: transport reset"));
-      const [unknownWorker] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${unlinked.attemptId}`;
-      assert.equal(unknownWorker.outcome_json.worker_id, null, "没有租约就记 null，不从地址或文本反推");
-
-      // C：非 PTY 失败不写宿主归属，避免把无关失败也算到某台宿主头上。
-      const otherFailure = await setup(`sbx-${randomUUID()}`);
-      await sql.begin((tx) => settleAttemptTerminal(tx as unknown as typeof sql, otherFailure.jobId, "failed",
-        { reason: "sandbox_start_failed" }, "DOCKER::SANDBOX_START_FAILED"));
-      const [other] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${otherFailure.attemptId}`;
-      assert.equal("worker_id" in (other.outcome_json as Record<string, unknown>), false,
-        "非 PTY 传输失败不写宿主归属");
-    } finally {
-      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${workerId}`;
-      await sql`DELETE FROM jobs WHERE project_id = ${projectId}`;
-      await sql`DELETE FROM canvases WHERE project_id = ${projectId}`;
-      await deleteProjectsLeavingAuditShells(sql, [projectId]);
-      await sql`DELETE FROM worker_nodes WHERE id = ${workerId}`;
-    }
-  });
-
 }
