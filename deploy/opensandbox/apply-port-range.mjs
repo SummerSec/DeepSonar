@@ -11,7 +11,7 @@
  * 2. verify：部署后核对运行中的容器确实挂载了新文件、容器里读到的就是新范围。
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { decidePortRange } from "./resolve-port-range.mjs";
@@ -33,6 +33,22 @@ function defaultRun(args, timeoutMs = DOCKER_TIMEOUT_MS) {
     timeout: timeoutMs,
     killSignal: "SIGKILL",
   });
+}
+
+/**
+ * 上一轮已经生成的范围文件。忙时不能改范围，但也**不能**让挂载源回落到默认
+ * opensandbox/config.toml：挂载源一变，Compose 会重建正在服务任务的 opensandbox。
+ */
+export function retainedRangeConfig(outputDir) {
+  try {
+    const names = readdirSync(outputDir)
+      .filter((name) => /^config\.runtime-\d+-\d+\.toml$/u.test(name))
+      .sort((a, b) => a.localeCompare(b));
+    const last = names.at(-1);
+    return last ? path.join(outputDir, last) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** 运行中的沙箱数量。查不出来就返回 null：调用方据此拒绝重建，不猜。 */
@@ -131,7 +147,10 @@ function main(argv) {
       process.stdout.write(`[port-range] ${result.min}-${result.max}\n${result.path}\n`);
       return 0;
     }
+    const retained = retainedRangeConfig(args.get("output-dir"));
     process.stdout.write(`[port-range] skipped: ${result.reason}; keeping current range\n`);
+    // 保留上一轮的范围文件：忙时跳过也要让挂载源保持稳定，不能回落到默认文件。
+    if (retained) process.stdout.write(`${retained}\n`);
     return 0;
   }
   if (command === "verify") {

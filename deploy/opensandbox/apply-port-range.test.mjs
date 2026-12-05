@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { preparePortRange, rangeConfigPath, verifyAppliedPortRange } from "./apply-port-range.mjs";
+import { preparePortRange, rangeConfigPath, retainedRangeConfig, verifyAppliedPortRange } from "./apply-port-range.mjs";
 import { CANDIDATE_MAX, parseExclusionTable } from "./resolve-port-range.mjs";
 
 const OBSERVED = parseExclusionTable([
@@ -112,4 +112,20 @@ test("verify 只有在容器真的挂载并读到新范围时才通过", () => {
   });
   assert.equal(staleInside.ok, false, "容器里还是旧范围就不算应用");
   assert.match(staleInside.reason, /40000-49000/u);
+});
+test("忙时跳过也要保留上一轮的范围文件，挂载源不能回落默认 config.toml", () => {
+  withDir(({ dir, configPath }) => {
+    const previous = rangeConfigPath(dir, 44000, 45000);
+    writeFileSync(previous, CONFIG, "utf8");
+    const result = preparePortRange({ ...decided(), configPath, outputDir: dir, run: (args) => (args.includes("psql") ? "2\n" : "") });
+    assert.equal(result.status, "skipped");
+    assert.equal(retainedRangeConfig(dir), previous, "保留上一次的文件");
+    assert.equal(existsSync(rangeConfigPath(dir, 43493, CANDIDATE_MAX)), false, "本轮不生成新范围文件");
+  });
+});
+
+test("没有历史范围文件时不保留任何路径", () => {
+  withDir(({ dir }) => {
+    assert.equal(retainedRangeConfig(dir), null);
+  });
 });
