@@ -118,7 +118,12 @@ test("RoleConfig seed prompts point Agents to self-service Skill pulling", () =>
   const seedStart = schemaSql.indexOf("INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)");
   const seedEnd = schemaSql.indexOf(") AS templates(name, instructions) ON templates.name = r.name", seedStart);
   const rolePromptSeed = schemaSql.slice(seedStart, seedEnd);
-  assert.equal((rolePromptSeed.match(/Job-scoped API operation/g) ?? []).length, 9);
+  // 平台机制说明由 executor 按本 Job 实际授权注入，种子不再逐角色复制。
+  assert.equal((rolePromptSeed.match(/Job-scoped API operation/g) ?? []).length, 0);
+  assert.doesNotMatch(rolePromptSeed, /平台控制、Skill 拉取/);
+  assert.doesNotMatch(rolePromptSeed, /可行动人工请求/);
+  assert.doesNotMatch(rolePromptSeed, /单 Job 最多/);
+  assert.doesNotMatch(rolePromptSeed, /完整画布/);
   assert.doesNotMatch(rolePromptSeed, /deepsonar-control/);
   assert.match(rolePromptSeed, /list_available_skills/);
   assert.match(rolePromptSeed, /search_skills/);
@@ -296,4 +301,15 @@ test("#1094 receipt guidance preserves governed exact retries without inventing 
   assert.match(guide, /文件输入保持原路径与内容/);
   assert.match(guide, /原样传输恢复不授权继续业务/);
   assert.doesNotMatch(guide, /结果未知先查原回执|已接受的决策或人工请求不得重提/);
+});
+
+test("规则文件标题按角色 kind 区分，普通角色保持 Worker", () => {
+  const base = {
+    role: "audit", roleDescription: "审计", allowEgress: false,
+    contract: "c", toolGuide: "g", enabledTools: [], disabledTools: [],
+  };
+  assert.match(instructionDocument(base), /^# DeepSonar Worker/);
+  assert.match(instructionDocument({ ...base, role: "hub_reason", roleKind: "hub" }), /^# DeepSonar Hub/);
+  assert.match(instructionDocument({ ...base, role: "verify_finding", roleKind: "system" }), /^# DeepSonar 系统角色/);
+  assert.match(instructionDocument({ ...base, roleKind: "role" }), /^# DeepSonar Worker/);
 });
