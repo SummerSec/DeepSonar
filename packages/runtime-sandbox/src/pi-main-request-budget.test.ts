@@ -170,6 +170,21 @@ test("pending settlement polls only allowance; unknown usage and mismatched iden
   } finally { await f.close(); }
 });
 
+test("#1475 用量未知用独立码，能与额度真实拒绝区分开", async () => {
+  const f = await fixture();
+  try {
+    f.replies.push({ status: 409, body: { error: { type: "REPAIR_USAGE_UNKNOWN" } } });
+    const unknown = await f.request();
+    assert.match(unknown[0].error.errorMessage, /PI_MAIN_BUDGET_ALLOWANCE_UNKNOWN_USAGE/u, "未知用量有自己的码");
+    assert.doesNotMatch(unknown[0].error.errorMessage, /PI_MAIN_BUDGET_ALLOWANCE_DENIED/u, "不要再与策略拒绝混在一起");
+    assert.equal(f.delegates.length, 0, "用量未知时不发模型请求");
+
+    f.replies.push({ status: 429, body: { error: { type: "REPAIR_TOKEN_EXHAUSTED" } } });
+    const exhausted = await f.request();
+    assert.match(exhausted[0].error.errorMessage, /PI_MAIN_BUDGET_ALLOWANCE_DENIED/u, "额度耗尽仍是原码");
+  } finally { await f.close(); }
+});
+
 test("accepted completion allowance preserves the fixed stop code without generating an SDK request", async () => {
   const f = await fixture();
   try {

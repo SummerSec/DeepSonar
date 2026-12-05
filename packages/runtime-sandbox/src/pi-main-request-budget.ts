@@ -310,8 +310,13 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
         const detail = requestDiagnostic(rejection, 'allowance', undefined, undefined, allowanceFlags());
         // 明确拒绝不因 429/502 被记成瞬态：category 必须与 code 一致。
         if (permanentRefusal) detail.category = 'permanent_failure';
-        const code = !permanentRefusal && transientStatuses.has(response.status)
-          ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
+        // #1475：修复窗口里「上游中断导致用量未知」与「额度真实拒绝」不能都表现成
+        // ALLOWANCE_DENIED，否则日志与 Job 结论分不清是平台要对账还是真的没额度。
+        // 判定语义不变（仍按拒绝结束），只把类型名分开。
+        const unknownUsageRefusal = type === 'REPAIR_USAGE_UNKNOWN';
+        const code = unknownUsageRefusal ? 'PI_MAIN_BUDGET_ALLOWANCE_UNKNOWN_USAGE'
+          : !permanentRefusal && transientStatuses.has(response.status)
+            ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
         // failRequest 会把已登记的错误对象原样抛出，所以消息必须自带 code 与诊断，
         // 否则外部只能看到 PI_MAIN_BUDGET_ALLOWANCE_REJECTED（丢失 status）。
         rejection.message = code + '; diagnostic=' + JSON.stringify(detail);
