@@ -232,6 +232,10 @@ else
   if [ "$MODE" = "real" ] && [ "${SANDBOX_PROVIDER:-opensandbox}" = "opensandbox" ]; then
     set -- "$@" -f "$OPENSANDBOX_COMPOSE_FILE"
     opensandbox_overlay=1
+    # #349: Windows reserves dynamic port blocks for Hyper-V/WinNAT and moves them
+    # on every boot, so the committed port_range goes stale. Derive a free range
+    # from the live exclusion list; non-Windows hosts and failed detection keep
+    # the committed config.toml untouched.
   fi
   # Podman / stuck-healthcheck: optional service_started overlay (#726). Final probes still gate success.
   # Process env wins; otherwise adopt deploy/.env (overrides bounded-wait.sh defaults).
@@ -386,6 +390,33 @@ pull_official_silo() {
   docker pull "$SILO_IMAGE"
 }
 
+# #349 / #1474：只有 up 会重写 OpenSandbox 的运行配置。status/logs/check/down 是查询或
+# 停机命令，它们读的是运行中的 compose 项目，绝不改动磁盘上的运行配置。
+# 文件名带范围：挂载源随范围变化，Compose 才会重建 opensandbox；有沙箱在用时脚本拒绝改。
+OS_RANGE_PATH=""
+prepare_opensandbox_runtime_config() {
+  [ "$opensandbox_overlay" = "1" ] || return 0
+  [ "$MODE" = "real" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+  _os_out=$(node "$SCRIPT_DIR/opensandbox/apply-port-range.mjs" prepare \
+    --config "$SCRIPT_DIR/opensandbox/config.toml" --output-dir "$SCRIPT_DIR/opensandbox" --project deepsonar)
+  _os_path=$(printf '%s\n' "$_os_out" | tail -n 1)
+  if [ -f "$_os_path" ]; then
+    OS_RANGE_PATH="$_os_path"
+    OPENSANDBOX_CONFIG_FILE="$_os_path"
+    export OPENSANDBOX_CONFIG_FILE
+  fi
+}
+
+# 部署后核对运行中的容器确实挂了新文件、容器里读到的就是新范围。
+verify_opensandbox_port_range() {
+  [ -n "$OS_RANGE_PATH" ] || return 0
+  _os_min=$(basename "$OS_RANGE_PATH" | sed -n 's/^config\.runtime-\([0-9][0-9]*\)-[0-9][0-9]*\.toml$/\1/p')
+  _os_max=$(basename "$OS_RANGE_PATH" | sed -n 's/^config\.runtime-[0-9][0-9]*-\([0-9][0-9]*\)\.toml$/\1/p')
+  node "$SCRIPT_DIR/opensandbox/apply-port-range.mjs" verify \
+    --path "$OS_RANGE_PATH" --min "$_os_min" --max "$_os_max" || true
+}
+
 case "$ACTION" in
   check)
     "$@" config --quiet
@@ -415,6 +446,7 @@ case "$ACTION" in
     ;;
   up)
     relax_bridge_forward
+    prepare_opensandbox_runtime_config
     "$@" config --quiet
     if [ "$MODE" = "worker-join" ]; then
       if [ "$SOURCE" = "build" ]; then
@@ -522,6 +554,7 @@ case "$ACTION" in
         echo "[deploy] SANDBOX_PROVIDER=opensandbox overlay enabled (docker-compose.opensandbox.prod.yml)"
       fi
     fi
+    verify_opensandbox_port_range
     echo "[deploy] Scheduler is ready; /api/health reports ready=true (runtime images and Dispatcher ready)"
     fi
     ;;
