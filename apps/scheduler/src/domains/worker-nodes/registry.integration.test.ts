@@ -555,23 +555,23 @@ if (!testDatabaseUrl) {
       // 不能只按 id 把 B 刚写的停派清掉。
       const roundA = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(roundA);
+      // 另一副本写新失败，并在自己的检查结束后释放探针租约。
       await otherDb`
         UPDATE worker_nodes SET dispatch_paused_at = now(), dispatch_resume_passes = 0,
-          dispatch_check_token = dispatch_check_token + 1 WHERE id = ${nodeId}`;
+          dispatch_check_token = dispatch_check_token + 1, dispatch_probe_started_at = NULL
+        WHERE id = ${nodeId}`;
       assert.equal(await applyWorkerHealthCheck(nodeId, true, roundA, 2), "stale", "A 的旧轮次结果不得清除 B 的新停派");
       assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId], "B 写的停派必须保留");
       assert.equal(await claimWorkerForDispatch(), null);
 
       // 并发交错 2：恢复之后，恢复前那一轮的失败结果不得再把宿主停派。
-      const roundBeforeRecovery = await claimWorkerHealthProbe(nodeId, 60_000);
-      assert.ok(roundBeforeRecovery);
       const roundPass1 = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(roundPass1);
-      await applyWorkerHealthCheck(nodeId, true, roundPass1, 2);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass1, 2), "counted");
       const roundPass2 = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(roundPass2);
       assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass2, 2), "resumed");
-      assert.equal(await applyWorkerHealthCheck(nodeId, false, roundBeforeRecovery, 2), "stale", "恢复前的失败结果不得重新停派");
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, roundPass1, 2), "stale", "恢复前的失败结果不得重新停派");
       assert.deepEqual(await listDispatchPausedWorkerIds(), []);
 
       // 心跳不会清除停派。
