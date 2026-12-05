@@ -118,8 +118,8 @@ test("RoleConfig seed prompts point Agents to self-service Skill pulling", () =>
   const seedStart = schemaSql.indexOf("INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)");
   const seedEnd = schemaSql.indexOf(") AS templates(name, instructions) ON templates.name = r.name", seedStart);
   const rolePromptSeed = schemaSql.slice(seedStart, seedEnd);
-  // 平台机制说明由 executor 按本 Job 实际授权注入，种子不再逐角色复制。
-  assert.equal((rolePromptSeed.match(/Job-scoped API operation/g) ?? []).length, 0);
+  // 平台机制正文由 executor 按本 Job 实际授权注入；种子只留一句指向它的短指针。
+  assert.equal((rolePromptSeed.match(/「动态系统工具与结果契约」/g) ?? []).length, 9);
   assert.doesNotMatch(rolePromptSeed, /平台控制、Skill 拉取/);
   assert.doesNotMatch(rolePromptSeed, /可行动人工请求/);
   assert.doesNotMatch(rolePromptSeed, /单 Job 最多/);

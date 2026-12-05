@@ -85,7 +85,7 @@ import { publishStream } from "./stream-bus.js";
 import { CONTROL_MCP_NAME, CONTROL_SEMANTIC_EVENT_TYPES } from "./platform-control.js";
 import { subscribeCanvasUpdates } from "./canvas-updates.js";
 import { persistJobToolProgress } from "./domains/canvas/job-tool-progress.js";
-import { platformControlNudge, platformControlPrompt, platformToolGuide, PLATFORM_CONTROL_CALLING_RULES } from "./platform-tools.js";
+import { platformControlNudge, platformControlPrompt, platformToolGuide, roleInstructionHeading, PLATFORM_CONTROL_CALLING_RULES } from "./platform-tools.js";
 import {
   filterFrozenSharedAssets,
   frozenPlatformOperations,
@@ -572,14 +572,8 @@ function componentNames(items: unknown[]): string[] {
 /** 短指针：完整调用规则见 PLATFORM_CONTROL_CALLING_RULES / deepsonar-control Skill。 */
 const CONTROL_TRANSPORT_POINTER = "控制传输与调用规则见下文「调用规则」及 deepsonar-control Skill；本 Job 仅声明并注入 Job-scoped control API，Runtime Adapter 不代发 HTTP。";
 
-const ROLE_KIND_HEADING: Record<string, string> = {
-  hub: "# DeepSonar Hub",
-  system: "# DeepSonar 系统角色",
-};
-
 export function instructionDocument(input: {
-  role: string;
-  roleKind?: string | null;
+  role: string; roleKind?: string | null;
   roleDescription: string;
   customInstructions?: string | null;
   allowEgress: boolean;
@@ -590,8 +584,7 @@ export function instructionDocument(input: {
   composeScope?: boolean;
 }): string {
   const custom = input.customInstructions?.trim() ?? "";
-  const heading = ROLE_KIND_HEADING[input.roleKind ?? ""] ?? "# DeepSonar Worker";
-  return `${heading}
+  return `${roleInstructionHeading(input.roleKind)}
 
 ## 角色
 
@@ -1181,8 +1174,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
 
   const roleDescription = snapshot.role_description;
   const instructions = instructionDocument({
-    role: type,
-    roleKind: snapshot.role_kind,
+    role: type, roleKind: snapshot.role_kind,
     roleDescription,
     customInstructions: snapshot.instructions_markdown,
     allowEgress,
