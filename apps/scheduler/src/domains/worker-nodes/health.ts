@@ -99,7 +99,9 @@ export async function probeWorkerHealth(
     useServerProxy: true,
   });
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // 计时器自己记一笔：靠错误文案判断「是否超时」不可靠（AbortError 文案随运行时变化）。
+  let createTimedOut = false;
+  const timer = setTimeout(() => { createTimedOut = true; controller.abort(); }, timeoutMs);
   let session: Awaited<ReturnType<typeof client.create>> | undefined;
   try {
     session = await withTimeout(client.create({
@@ -126,7 +128,7 @@ export async function probeWorkerHealth(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // 创建结果未知（超时/取消）时宿主可能已经受理：先冷却，别让调度循环反复堆探针。
-    const outcomeUnknown = !session && /TIMEOUT|abort/iu.test(message);
+    const outcomeUnknown = !session && (createTimedOut || /TIMEOUT|aborted/iu.test(message));
     if (outcomeUnknown) {
       probeCooldownUntil.set(workerId, Date.now() + WORKER_HEALTH_UNKNOWN_COOLDOWN_MS);
       console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; cooling down ${WORKER_HEALTH_UNKNOWN_COOLDOWN_MS}ms`);
