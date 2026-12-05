@@ -235,7 +235,7 @@ function createSyntheticState() {
   };
 }
 
-function sendJson(res, statusCode, body) {
+export function sendJson(res, statusCode, body) {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
@@ -464,11 +464,11 @@ function startHarnessServer(state) {
   });
 }
 
-async function sleep(ms) {
+export async function sleep(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitFor(predicate, { timeoutMs = 15000, intervalMs = 120, label = "condition" } = {}) {
+export async function waitFor(predicate, { timeoutMs = 15000, intervalMs = 120, label = "condition" } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastValue;
   while (Date.now() < deadline) {
@@ -479,7 +479,7 @@ async function waitFor(predicate, { timeoutMs = 15000, intervalMs = 120, label =
   throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label} (last=${JSON.stringify(lastValue)})`);
 }
 
-class CdpClient {
+export class CdpClient {
   constructor(wsUrl) {
     this.wsUrl = wsUrl;
     this.nextId = 1;
@@ -535,7 +535,7 @@ class CdpClient {
   }
 }
 
-async function launchBrowser() {
+export async function launchBrowser() {
   const binary = findBrowserBinary();
   const userDataDir = mkdtempSync(path.join(tmpdir(), "deepsonar-canvas-cdp-"));
   const stderrChunks = [];
