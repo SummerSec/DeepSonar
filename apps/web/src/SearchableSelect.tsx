@@ -32,7 +32,11 @@ function tabFocusable(): HTMLElement[] {
     !element.hasAttribute("disabled")
     // 隐藏区域里的控件不能成为焦点目标：元素本身或任一祖先被隐藏都跳过。
     && element.closest("[hidden], [aria-hidden='true'], [inert]") === null
-    && element.getAttribute("tabindex") !== "-1");
+    && element.getAttribute("tabindex") !== "-1"
+    // 只用样式隐藏（display:none 等）的区域同样要跳过；浏览器用 checkVisibility，
+    // jsdom 没有这个方法，退回到上面的属性判断。
+    && (typeof element.checkVisibility !== "function"
+      || element.checkVisibility({ checkVisibilityCSS: true })));
 }
 
 /** Move focus to the control after (or before) the trigger in document order. */

@@ -163,13 +163,20 @@ async function run() {
       inHidden.id = "ghost-hidden-region";
       inHidden.textContent = "隐藏区";
       hiddenRegion.append(inHidden);
+      // 只用样式隐藏的父节点：属性上看不出来，候选过滤要靠真实可聚焦性。
+      const cssRegion = document.createElement("div");
+      cssRegion.style.display = "none";
+      const inCss = document.createElement("button");
+      inCss.id = "ghost-css-region";
+      inCss.textContent = "隐藏区3";
+      cssRegion.append(inCss);
       const ariaRegion = document.createElement("div");
       ariaRegion.setAttribute("aria-hidden", "true");
       const inAria = document.createElement("button");
       inAria.id = "ghost-aria-region";
       inAria.textContent = "隐藏区2";
       ariaRegion.append(inAria);
-      trigger.parentElement.after(hiddenRegion, ariaRegion);
+      trigger.parentElement.after(hiddenRegion, cssRegion, ariaRegion);
     })()`);
     await pressKey(cdp, "Enter");
     assert.equal(await cdp.evaluate(`!!document.querySelector("[role='listbox']")`), true);
@@ -193,6 +200,7 @@ async function run() {
     console.log("[knowledge-browser] 场景 2 通过：真实 Tab 落到「知识状态」，Shift+Tab 落到「搜索知识」，隐藏控件被跳过");
     await cdp.evaluate(`(() => {
       document.querySelector("#ghost-hidden-region")?.parentElement?.remove();
+      document.querySelector("#ghost-css-region")?.parentElement?.remove();
       document.querySelector("#ghost-aria-region")?.parentElement?.remove();
     })()`);
 
