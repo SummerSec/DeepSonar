@@ -542,6 +542,7 @@ if (!testDatabaseUrl) {
     } finally {
       await sql`DELETE FROM job_attempts WHERE job_id = ${jobId}`;
       await sql`DELETE FROM jobs WHERE id = ${jobId}`;
+      await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
       await sql`DELETE FROM worker_nodes WHERE id = ${nodeId}`;
