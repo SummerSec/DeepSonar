@@ -1,4 +1,5 @@
 import { withProvisionTimeout } from "./dispatcher-provision-timeout.js";
+import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
 import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
@@ -1280,6 +1281,20 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       } catch (settlementError) {
         console.error(`[dispatcher] provision effect settlement/fence failed ${jobId}:`, settlementError);
         throw new AggregateError([error, settlementError], "provision failed and its Attempt effect could not be settled", { cause: error });
+      }
+      // #1309：创建已发起但没有句柄时，按创建标记去原宿主查一次。找到唯一且归属正确的沙箱就把
+      // 它的 ID 记回本次 Attempt（采纳），多个只上报重复，查不到保持未知。
+      // 不重试创建、不销毁沙箱、不恢复执行，也不改变上面已经写下的 unknown 结算。
+      if ((provisionAttempted || lateProvisionExternalUncertain)
+        && config.runtime.agentMode === "real" && config.runtime.provider === "opensandbox") {
+        try {
+          const adopted = await adoptUnknownProvisionSandbox({
+            runner, jobId, attemptId: attemptId!, projectId: String(job.project_id),
+          });
+          console.warn(`[dispatcher] provision_adoption job=${jobId} outcome=${adopted}`);
+        } catch (adoptionError) {
+          console.error(`[dispatcher] provision adoption lookup failed ${jobId}:`, adoptionError);
+        }
       }
       throw error;
     }

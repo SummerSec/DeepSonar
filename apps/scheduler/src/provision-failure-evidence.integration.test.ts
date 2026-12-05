@@ -17,10 +17,10 @@ test("provision diagnostics commit before cleanup and read back only through the
   process.env.DEEPSONAR_AUTH_REQUIRED = "false"; process.env.DEEPSONAR_MASTER_KEY = "44".repeat(32);
   let close = async () => {};
   try {
-    const [fastify, websocket, db, routes, attempts, evidence, audit, lifecycle] = await Promise.all([
+    const [fastify, websocket, db, routes, attempts, evidence, audit, lifecycle, adoption] = await Promise.all([
       import("fastify"), import("@fastify/websocket"), import("./db.js"), import("./routes.js"),
       import("./domains/job-attempt/application.js"), import("./provision-failure-evidence.js"), import("./audit.js"),
-      import("./domains/job-lifecycle/application.js"),
+      import("./domains/job-lifecycle/application.js"), import("./provision-adoption.js"),
     ]);
     const { sql } = db;
     await db.migrate();
@@ -230,6 +230,72 @@ test("provision diagnostics commit before cleanup and read back only through the
     assert.equal(cancelledData.cancelled, true); assert.equal(cancelledData.signals.timeout, true);
     const [pending] = await sql`SELECT status,replay_policy FROM job_attempt_effects WHERE attempt_id=${cancelled.attemptId}`;
     assert.deepEqual(pending, { status: "effect_pending", replay_policy: "never" });
+
+    // #1309：创建响应丢失后按标记反查，只采纳唯一且归属完全匹配的沙箱。
+    const adoptionProject = randomUUID();
+    await sql`INSERT INTO projects(id,name) VALUES(${adoptionProject},'provision adoption')`;
+    const adoptJob = async () => {
+      const adoptionJobId = randomUUID();
+      await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at)
+        VALUES(${adoptionJobId},${adoptionProject},'audit','provisioning',${sql.json({ agent_cli: "pi" })},now())`;
+      const adoptionAttempt = await sql.begin(tx => attempts.createAttempt(tx as unknown as typeof sql, adoptionJobId));
+      return { jobId: adoptionJobId, attemptId: String(adoptionAttempt.id) };
+    };
+    const adoptionRunner = (items: { resourceId: string; jobId: string; attemptId: string }[]) => ({
+      listResources: async (filter?: { jobId?: string; attemptId?: string }) => items.filter((resource) =>
+        (!filter?.jobId || resource.jobId === filter.jobId)
+        && (!filter?.attemptId || resource.attemptId === filter.attemptId)),
+    }) as unknown as Parameters<typeof adoption.adoptUnknownProvisionSandbox>[0]["runner"];
+
+    const uniqueJob = await adoptJob();
+    assert.equal(await adoption.adoptUnknownProvisionSandbox({
+      runner: adoptionRunner([{ resourceId: "sbx-a", ...uniqueJob }]),
+      jobId: uniqueJob.jobId, attemptId: uniqueJob.attemptId, projectId: adoptionProject,
+    }), "adopted");
+    const [bound] = await sql`SELECT j.status AS job, j.sandbox_id AS job_sandbox, a.sandbox_id AS attempt_sandbox
+      FROM jobs j JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active' WHERE j.id = ${uniqueJob.jobId}`;
+    assert.deepEqual({ ...bound }, { job: "provisioning", job_sandbox: "sbx-a", attempt_sandbox: "sbx-a" },
+      "采纳只补归属：Job 仍是 provisioning，不恢复执行");
+    const [adoptionAudit] = await sql`SELECT after_json FROM audit_logs
+      WHERE action = 'job.provision_adopted' AND resource_id = ${uniqueJob.jobId}`;
+    assert.equal(adoptionAudit.after_json.outcome, "adopted");
+
+    const duplicatedJob = await adoptJob();
+    assert.equal(await adoption.adoptUnknownProvisionSandbox({
+      runner: adoptionRunner([{ resourceId: "sbx-b1", ...duplicatedJob }, { resourceId: "sbx-b2", ...duplicatedJob }]),
+      jobId: duplicatedJob.jobId, attemptId: duplicatedJob.attemptId, projectId: adoptionProject,
+    }), "duplicate");
+    const [untouched] = await sql`SELECT sandbox_id FROM jobs WHERE id = ${duplicatedJob.jobId}`;
+    assert.equal(untouched.sandbox_id, null, "查到多个不得挑一个写成结论");
+
+    const missingJob = await adoptJob();
+    assert.equal(await adoption.adoptUnknownProvisionSandbox({
+      runner: adoptionRunner([]), jobId: missingJob.jobId, attemptId: missingJob.attemptId, projectId: adoptionProject,
+    }), "absent");
+    const [stillUnknown] = await sql`SELECT sandbox_id FROM jobs WHERE id = ${missingJob.jobId}`;
+    assert.equal(stillUnknown.sandbox_id, null, "查不到就保持未知，不重试创建");
+    // 拒绝写回：Job 已不是 provisioning 时两边都不动，效果仍是未知。
+    const refusedJob = await adoptJob();
+    await sql.begin(tx => attempts.beginEffect(tx as unknown as typeof sql, refusedJob.attemptId, {
+      effectId: "provision:1", kind: "provision", step: 1, replayPolicy: "never",
+      resourceIdentity: { job_id: refusedJob.jobId, attempt_id: refusedJob.attemptId },
+    }));
+    await sql`UPDATE jobs SET status = 'cancelled', finished_at = now(), error = '测试取消' WHERE id = ${refusedJob.jobId}`;
+    assert.equal(await adoption.adoptUnknownProvisionSandbox({
+      runner: adoptionRunner([{ resourceId: "sbx-c", ...refusedJob }]),
+      jobId: refusedJob.jobId, attemptId: refusedJob.attemptId, projectId: adoptionProject,
+    }), "not_recorded");
+    const [refused] = await sql`SELECT j.status AS job, j.sandbox_id AS job_sandbox, a.sandbox_id AS attempt_sandbox
+      FROM jobs j JOIN job_attempts a ON a.job_id = j.id WHERE j.id = ${refusedJob.jobId}`;
+    assert.deepEqual({ ...refused }, { job: "cancelled", job_sandbox: null, attempt_sandbox: null },
+      "拒绝写回时 Job 与 Attempt 都不得改动");
+    const [refusedEffect] = await sql`SELECT status FROM job_attempt_effects WHERE attempt_id = ${refusedJob.attemptId}`;
+    assert.equal(refusedEffect.status, "effect_pending", "拒绝写回不得改动效果状态");
+
+    // 采纳写的是持续审计，项目只能留壳，不能硬删（gate-contract 棘轮）。
+    const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
+    await sql`DELETE FROM jobs WHERE project_id = ${adoptionProject}`;
+    await deleteProjectsLeavingAuditShells(sql, [adoptionProject]);
   } finally {
     await close(); await admin.unsafe(`DROP DATABASE "${name}" WITH (FORCE)`); await admin.end({ timeout: 5 });
   }
