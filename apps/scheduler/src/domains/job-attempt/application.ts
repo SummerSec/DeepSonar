@@ -315,6 +315,28 @@ export async function requestAttemptCancel(
   return updated ? (updated as AttemptRow) : null;
 }
 
+/** #1339：宿主侧 PTY 传输失败码；只有这两个码代表「连上之后流失效」。 */
+const PTY_TRANSPORT_FAILURE = /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)(:|$)/u;
+/** 与 worker-plane 归一化规则一致：只接受可打印的节点 ID 形状，其余记 null。 */
+const OBSERVED_WORKER_ID = /^[a-zA-Z0-9._:-]{1,64}$/u;
+
+/**
+ * #1339：失败当时仍存在的租约才能证明这次执行跑在哪台宿主。
+ * 只做一次读取：不保留租约历史、不从代理地址或错误文本反推，取不到就诚实写 null。
+ */
+async function settleWorkerId(db: AttemptDatabase, jobId: string, attempt: AttemptRow): Promise<string | null> {
+  const sandboxId = typeof attempt.sandbox_id === "string" ? attempt.sandbox_id : "";
+  if (!sandboxId) return null;
+  const [lease] = await db<{ worker_id: string | null }[]>`
+    SELECT worker_id FROM worker_sandbox_leases
+     WHERE sandbox_id = ${sandboxId}
+       AND (job_id IS NULL OR job_id = ${jobId})
+       AND (attempt_id IS NULL OR attempt_id = ${String(attempt.id)})
+     LIMIT 1`;
+  const raw = typeof lease?.worker_id === "string" ? lease.worker_id.trim() : "";
+  return OBSERVED_WORKER_ID.test(raw) ? raw : null;
+}
+
 export async function settleAttemptTerminal(
   db: AttemptDatabase,
   jobId: string,
@@ -339,6 +361,12 @@ export async function settleAttemptTerminal(
   const safeError = error ? sanitizeError(error) : null;
   const [attempt] = await db`SELECT * FROM job_attempts WHERE job_id = ${jobId} AND status = 'active' ORDER BY attempt_no DESC LIMIT 1 FOR UPDATE`;
   if (!attempt) return null;
+  // #1339：PTY 传输失败若还没留下宿主归属，就在收口这一刻补一次「当时确认的 Worker ID」，
+  // 供事后核对故障是否集中在同一台；归属只写进这次失败记录，不改变任何派发或重试决定。
+  if (status !== "succeeded" && outcome.worker_id === undefined && PTY_TRANSPORT_FAILURE.test(safeError ?? "")) {
+    outcome = { ...outcome, worker_id: await settleWorkerId(db, jobId, attempt as AttemptRow) };
+    assertBoundedJson(compactAttemptOutcome(outcome), "attempt outcome", ATTEMPT_MAX_OUTCOME_BYTES);
+  }
   const current = stateFromRow(attempt as AttemptRow);
   const nextStatus = status;
   const next = {
