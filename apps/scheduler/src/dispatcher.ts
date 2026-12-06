@@ -111,8 +111,29 @@ export function classifyDispatcherFailure(error: unknown): { reason: string; mes
   // #1032 P1-3：凭据守卫拒绝是平台永久失败，早于 fallback，且不被任何自动重试路径消费。
   if (isCredentialInBusinessDataMessage(message)) return { reason: CREDENTIAL_IN_BUSINESS_DATA_REASON, message: formatCredentialInBusinessDataMessage(message) };
   // #1066：事件载荷 NUL 导致的 PG 输入拒绝是确定性输入错误，错误文本不得回显 DB 原文。
-  if (isPgInputErrorMessage(message)) return { reason: EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON, message: EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE };
+  if (isPgInputErrorMessage(message)) return { reason: EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON, message };
+  // #1473 第二部分：沙箱起不来时不要都落成 "exception"，否则按原因聚合和
+  // 「必须人工介入才恢复」的比例都算不出来。端口冲突只在文本里真的有 bind 证据时才算。
+  const sandboxFailure = classifySandboxStartFailure(message);
+  if (sandboxFailure) return { reason: sandboxFailure, message };
   return { reason: "exception", message };
+}
+
+/**
+ * #1473：从 provision 失败文本里派生稳定的失败码。
+ *
+ * - `egress_port_conflict`：有 `SANDBOX_START_FAILED` 之类的起沙箱失败，并且文本里
+ *   带着端口绑定被拒的证据（`bind:` / `ports are not available` / forbidden）；
+ * - `sandbox_start_failed`：只有起沙箱失败，没有端口证据（细节可能只在 server 日志里）。
+ *
+ * 认不出来就返回 null，交给调用方的通用 `exception`，不猜。
+ */
+export function classifySandboxStartFailure(message: string): "egress_port_conflict" | "sandbox_start_failed" | null {
+  const text = String(message ?? "");
+  const startFailed = /SANDBOX_START_FAILED|egress sidecar container failed to start/iu.test(text);
+  if (!startFailed) return null;
+  const portEvidence = /ports are not available|bind:.*(?:forbidden|access permissions)|address already in use/iu.test(text);
+  return portEvidence ? "egress_port_conflict" : "sandbox_start_failed";
 }
 
 /** Strip NUL/control bytes before failure text hits Postgres (22P05) (#548). */
