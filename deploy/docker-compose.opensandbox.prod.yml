@@ -31,7 +31,13 @@ services:
       OPENSANDBOX_PROBE_PORT: "8080"
     volumes:
       - ${DEEPSONAR_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
-      - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
+      # Long syntax on purpose: a short bind path without ./ would parse as a
+      # named volume, and the mount-staging contract test walks the short
+      # entries — a variable default must not leak into its file list (#1474).
+      - type: bind
+        source: ${OPENSANDBOX_CONFIG_FILE:-./opensandbox/config.toml}
+        target: /etc/opensandbox/config.toml
+        read_only: true
       - ./opensandbox/management-health.py:/etc/opensandbox/management-health.py:ro
       # Official server only checks /.dockerenv; Podman needs this marker (#422).
       - ./opensandbox/dockerenv:/.dockerenv:ro
