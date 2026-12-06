@@ -15,7 +15,11 @@ export const SCHEMA = "deepsonar.official-skill-catalog/1";
 export const PUBLISHER = "DeepSonar-Skills";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
-const ROOTS = ["skills", ".agents/skills"];
+/**
+ * 只收面向使用者的技能目录：`.agents/skills/` 是仓库自身的维护用指令
+ * （文档同步、发布检查等），不属于随发行版交付的能力，不进官方目录。
+ */
+const ROOTS = ["skills"];
 
 function walk(dir, base, out = []) {
   for (const name of readdirSync(dir).sort()) {
