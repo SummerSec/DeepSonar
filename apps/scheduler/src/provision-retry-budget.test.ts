@@ -43,16 +43,21 @@ test("active attempts and non-provision outcomes are not counted", () => {
   );
 });
 
-test("#1473 失败后的恢复方式：自动重试 / 人工 rerun / 没人接手", () => {
+test("#1473 失败后的恢复方式：自动重试 / 人工 rerun / 无法证明 / 没人接手", () => {
   assert.equal(
     describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "provision_retry" } }, 1),
     "auto_provision_retry",
     "平台自动重试过的 attempt 记成自动恢复",
   );
   assert.equal(
-    describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2),
+    describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2, { manualRerun: true }),
     "manual_rerun",
-    "之后还有 Attempt 但不是自动重试，就是人工 rerun",
+    "有 job.rerun_current 审计才算人工 rerun",
+  );
+  assert.equal(
+    describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2),
+    "unknown",
+    "之后还有 Attempt 但没有人工证据：可能是别的自动重排路径，不能记成人工",
   );
   assert.equal(
     describeAttemptRecovery({ attempt_no: 2, outcome_json: { reason: "egress_port_conflict" } }, 2),

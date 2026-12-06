@@ -622,6 +622,10 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         : undefined,
     );
     const latestAttemptNo = attempts.reduce((max, attempt) => Math.max(max, Number(attempt.attempt_no ?? 0)), 0);
+    // #1473：只有查到人工 rerun 的审计，才把「之后还有 Attempt」说成人工恢复；否则如实标 unknown。
+    const [rerun] = await sql<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM audit_logs
+      WHERE resource_id = ${String(job.id)} AND action = 'job.rerun_current'`;
     return {
       query_plane: "current",
       provenance: jobProvenance(String(job.status), job.payload_json),
@@ -656,7 +660,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
           error: (attempt.error as string | null) ?? null,
           failure_reason: readAttemptFailureReason(attempt.outcome_json),
           // #1473：这次失败后来是自动重试、人工 rerun 还是没人接手。
-          recovery: describeAttemptRecovery(attempt, latestAttemptNo),
+          recovery: describeAttemptRecovery(attempt, latestAttemptNo, { manualRerun: (rerun?.n ?? 0) > 0 }),
         })),
       }),
     };
