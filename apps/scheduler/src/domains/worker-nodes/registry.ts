@@ -412,6 +412,7 @@ export async function claimWorkerForDispatch(
   const jobId = options.jobId ?? null;
   const attemptId = options.attemptId ?? null;
 
+  // #1339：停派状态以库里的 dispatch_paused_at 为准，重启或另一个调度器都读同一份记录。
   return sql.begin(async (tx) => {
     const [state] = await tx<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global' FOR SHARE`;
     const serverVersion = resolveProductVersion();
@@ -428,6 +429,7 @@ export async function claimWorkerForDispatch(
            AND (${requireLocal} = false OR w.kind = 'local')
            AND (w.kind = 'local' OR w.last_heartbeat_at > ${staleCutoff})
            AND (${skipped.length} = 0 OR NOT (w.id = ANY(${skipped})))
+           AND w.dispatch_paused_at IS NULL
            AND (
              SELECT count(*) FROM worker_sandbox_leases l WHERE l.worker_id = w.id
            ) < coalesce((w.capacity_json->>'max_sandboxes')::int, 8)
@@ -531,6 +533,83 @@ export const SANDBOX_LEASE_HOLDING_JOB_STATUSES = [
   "running",
   "waiting_human",
 ] as const;
+
+/** #1339：哪些宿主当前被停派（库里的持久状态，不是进程内名单）。 */
+export async function listDispatchPausedWorkerIds(): Promise<string[]> {
+  const rows = await sql<{ id: string }[]>`
+    SELECT id FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL ORDER BY id`;
+  return rows.map((row) => row.id);
+}
+
+export type WorkerHealthOutcome = "paused" | "resumed" | "counted" | "stale";
+
+/** 检查轮次：令牌用于写回 CAS，paused 表示领到时该宿主是否已停派。 */
+export type WorkerHealthRound = { token: string; paused: boolean };
+
+/**
+ * 领取一次探针租约（#1339）。多调度器同时看到同一台宿主时只有一台能领到，
+ * 避免重复建探测沙箱；租约过期（探针崩溃/被杀）后别的副本可以接手。
+ */
+export async function claimWorkerHealthProbe(workerId: string, leaseMs: number): Promise<WorkerHealthRound | null> {
+  const [row] = await sql<{ dispatch_check_token: string; dispatch_paused_at: Date | null }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_started_at = now(),
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId}
+       AND (dispatch_probe_started_at IS NULL
+            OR dispatch_probe_started_at < now() - (${Math.max(1, Math.trunc(leaseMs))} * interval '1 millisecond'))
+    RETURNING dispatch_check_token, dispatch_paused_at`;
+  if (!row) return null;
+  return { token: String(row.dispatch_check_token), paused: row.dispatch_paused_at !== null };
+}
+
+/**
+ * 记录一次宿主健康检查结果（#1339）。
+ *
+ * 计数、解除与写入是**一条**原子 UPDATE，并用检查开始时读到的轮次令牌做 CAS：
+ * - 期间任何其它副本改了状态（新的失败、恢复、又一轮检查），令牌就变了，这次结果作废；
+ * - 因此「先计数、再被别的副本写失败、最后只按 id 清空」这种交错不可能发生，
+ *   也不会出现「恢复之后旧失败又把宿主停派」。
+ * 健康时要连续通过 `resumePasses` 次才解除，被一次失败打断就清零。
+ */
+export async function applyWorkerHealthCheck(
+  workerId: string,
+  healthy: boolean,
+  round: WorkerHealthRound,
+  resumePasses: number,
+): Promise<WorkerHealthOutcome> {
+  const need = Math.max(1, Math.trunc(resumePasses));
+  if (!healthy) {
+    const rows = await sql<{ id: string }[]>`
+      UPDATE worker_nodes
+         SET dispatch_paused_at = now(),
+             dispatch_pause_reason = '宿主级 PTY 检查未通过，暂停向该宿主派新任务',
+             dispatch_resume_passes = 0,
+             dispatch_check_token = dispatch_check_token + 1,
+             dispatch_probe_started_at = NULL,
+             updated_at = now()
+       WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
+      RETURNING id`;
+    return rows.length > 0 ? "paused" : "stale";
+  }
+  const rows = await sql<{ resumed: boolean }[]>`
+    UPDATE worker_nodes
+       SET dispatch_resume_passes = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN 0 ELSE dispatch_resume_passes + 1 END,
+           dispatch_paused_at = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_paused_at END,
+           dispatch_pause_reason = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_pause_reason END,
+           dispatch_check_token = dispatch_check_token + 1,
+           dispatch_probe_started_at = NULL,
+           updated_at = now()
+     WHERE id = ${workerId}
+       AND dispatch_check_token = ${round.token}
+       AND dispatch_paused_at IS NOT NULL
+       AND dispatch_resume_passes + 1 <= ${need}
+    RETURNING dispatch_paused_at IS NULL AS resumed`;
+  const row = rows[0];
+  if (!row) return "stale";
+  return row.resumed ? "resumed" : "counted";
+}
 
 /**
  * Drop leases whose Job is gone or no longer holding a sandbox.

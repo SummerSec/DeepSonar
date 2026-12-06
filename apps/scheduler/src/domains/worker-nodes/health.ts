@@ -1,0 +1,217 @@
+/**
+ * #1339：单台 worker 的独立健康检查。
+ *
+ * 探针不借用任何业务沙箱、也不看沙箱列表：在该宿主上起一个一次性探测沙箱，跑一次
+ * `pty=true` 的往返，然后销毁。宿主空闲（最后一个业务任务已结束）时也能独立验证并恢复接单；
+ * 探测过程不碰已运行 Job、不改任何租约。
+ *
+ * 判定只看 PTY 进程是否正常退出；轮次/连续通过次数与停派状态都在库里（见 registry），
+ * 迟到的旧结果不能改写新一轮的隔离状态。
+ */
+import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, createSdkOpenSandboxClient } from "@deepsonar/runtime-sandbox";
+import { config } from "../../config.js";
+import { inc } from "../../metrics.js";
+import { workerPtyCircuit, WORKER_PTY_CIRCUIT_RESUME_PASSES } from "./pty-circuit.js";
+import {
+  applyWorkerHealthCheck,
+  claimWorkerHealthProbe,
+  listDispatchPausedWorkerIds,
+  listWorkerNodes,
+  workerApiKey,
+  type WorkerHealthOutcome,
+  type WorkerHealthRound,
+} from "./registry.js";
+
+export const WORKER_HEALTH_TIMEOUT_MS = 5_000;
+/** 探测沙箱的服务端有限租期：客户端拿不到句柄时宿主也会自己回收。 */
+export const WORKER_HEALTH_PROBE_TTL_SECONDS = 120;
+/** 创建结果未知（受理后响应丢失/超时）后多久不再对该宿主发起新探针。 */
+export const WORKER_HEALTH_UNKNOWN_COOLDOWN_MS = 5 * 60_000;
+/** 测试钩子：清空单飞与冷却状态，避免用例之间互相影响。 */
+export function resetWorkerHealthProbeStateForTests(): void {
+  probesInFlight.clear();
+  probeCooldownUntil.clear();
+}
+/** 探针租约：领取到才建探测沙箱；超时未回写则允许别的副本接手。 */
+export const WORKER_HEALTH_PROBE_LEASE_MS = 2 * WORKER_HEALTH_PROBE_TTL_SECONDS * 1_000;
+/** 同一宿主同时只允许一个探针，避免调度循环把探针堆起来。 */
+const probesInFlight = new Set<string>();
+const probeCooldownUntil = new Map<string, number>();
+
+export type WorkerHealthProbe = {
+  healthy: boolean;
+  /** false = 这一轮没有可用的验证手段，结果不得改写停派状态。 */
+  verifiable: boolean;
+  /**
+   * 创建结果未知（宿主可能已受理但客户端没拿到句柄）。此时不能清掉库里的探针租约，
+   * 否则另一个调度器会立刻再建一个探针；让租约自然过期更安全。
+   */
+  outcomeUnknown?: boolean;
+  reason: string;
+};
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label}_TIMEOUT`)), timeoutMs);
+      timer.unref?.();
+    }),
+  ]);
+}
+
+/** 消费到进程退出：PTY 通路的失败正是建连后读流失效，只看列表看不出来。 */
+async function drainPty(handle: AsyncIterable<unknown>): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  for await (const _chunk of handle) { /* PTY 输出不参与健康判定 */ }
+}
+
+/**
+ * 检查宿主能否重新接单：在该宿主上起一个一次性探测沙箱，跑一次真实 PTY 往返。
+ *
+ * - 不读沙箱列表、不借用业务沙箱：空宿主（最后一个任务已结束）同样能验证；
+ * - 超时会中止创建并销毁探测沙箱，失败也一定回收，不留下多余沙箱；
+ * - 没配置探测镜像时如实回「无法验证」，不改动任何停派状态。
+ */
+export async function probeWorkerHealth(
+  workerId: string,
+  timeoutMs = WORKER_HEALTH_TIMEOUT_MS,
+  deps: {
+    createClient?: typeof createSdkOpenSandboxClient;
+    findWorker?: (workerId: string) => Promise<{ id: string; endpoint: string; protocol: "http" | "https" } | undefined>;
+    apiKey?: (workerId: string) => string | undefined;
+    probeImage?: string;
+  } = {},
+): Promise<WorkerHealthProbe> {
+  const node = deps.findWorker
+    ? await deps.findWorker(workerId)
+    : (await listWorkerNodes()).find((item) => item.id === workerId);
+  const apiKey = (deps.apiKey ?? workerApiKey)(workerId);
+  if (!node || !apiKey) return { healthy: false, verifiable: false, reason: "worker endpoint or api key unavailable" };
+  const image = (deps.probeImage ?? config.runtime.openSandbox.ptyProbeImage ?? "").trim();
+  if (!image) {
+    return { healthy: false, verifiable: false, reason: "DEEPSONAR_OPENSANDBOX_PTY_PROBE_IMAGE 为空，无法验证 PTY 通路" };
+  }
+  const client = (deps.createClient ?? createSdkOpenSandboxClient)({
+    domain: node.endpoint,
+    apiKey,
+    protocol: node.protocol,
+    useServerProxy: true,
+  });
+  const controller = new AbortController();
+  // 计时器自己记一笔：靠错误文案判断「是否超时」不可靠（AbortError 文案随运行时变化）。
+  let createTimedOut = false;
+  const timer = setTimeout(() => { createTimedOut = true; controller.abort(); }, timeoutMs);
+  let session: Awaited<ReturnType<typeof client.create>> | undefined;
+  let cleanupFailed = false;
+  let outcome: WorkerHealthProbe;
+  try {
+    session = await withTimeout(client.create({
+      image,
+      env: {},
+      metadata: {
+        "deepsonar.probe": "pty-health",
+        [OPENSANDBOX_JOB_META]: "pty-health-probe",
+        [OPENSANDBOX_ATTEMPT_META]: "pty-health-probe",
+      },
+      resource: { cpu: "500m", memory: "256Mi" },
+      timeoutSeconds: WORKER_HEALTH_PROBE_TTL_SECONDS,
+      networkPolicy: { defaultAction: "deny", egress: [] },
+      volumes: [],
+      signal: controller.signal,
+    }), timeoutMs, "WORKER_HEALTH_CREATE");
+    const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
+    await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
+    const termination = handle.getTerminationDiagnostic?.()?.termination;
+    outcome = termination !== "process_exit"
+      ? { healthy: false, verifiable: true, reason: `pty terminated by ${termination ?? "unknown"}` }
+      : { healthy: true, verifiable: true, reason: `pty probe ok on ${workerId}` };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // 创建结果未知（超时/取消）时宿主可能已经受理：先冷却，别让调度循环反复堆探针。
+    const outcomeUnknown = !session && (createTimedOut || /TIMEOUT|aborted/iu.test(message));
+    if (outcomeUnknown) {
+      probeCooldownUntil.set(workerId, Date.now() + WORKER_HEALTH_UNKNOWN_COOLDOWN_MS);
+      console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; cooling down ${WORKER_HEALTH_UNKNOWN_COOLDOWN_MS}ms`);
+    }
+    outcome = { healthy: false, verifiable: true, outcomeUnknown, reason: `pty probe failed: ${message}` };
+  } finally {
+    clearTimeout(timer);
+    if (session) {
+      // 无论成功、失败还是超时都销毁探测沙箱，避免探针自己制造残留。
+      // 清理失败时不回写：保留探针租约，免得别的调度器在残留沙箱还在时又建一个。
+      cleanupFailed = await session.kill().then(() => false, () => true);
+      if (!cleanupFailed) cleanupFailed = await session.close().then(() => false, () => true);
+      else await session.close().catch(() => undefined);
+    }
+  }
+  // 探针沙箱没清掉时不能回写：保留租约，等它到期再让别人接手，别在残留沙箱旁边再建一个。
+  if (cleanupFailed) {
+    return { ...outcome, outcomeUnknown: true, reason: `${outcome.reason} (probe sandbox cleanup failed)` };
+  }
+  return outcome;
+}
+
+/**
+ * 处理当前所有待检查或已暂停的 worker；返回本轮真正验证过的数量。
+ *
+ * 待检查名单 = 进程内的 pending_check ∪ 库里已暂停的宿主：调度器重启不会忘记停派，
+ * 重启后仍会复检这些宿主。
+ * 停派与恢复都以库里的记录为准（registry.applyWorkerHealthCheck）：
+ * - 不健康：只有晚于当前停派时间的检查才能写入/续期，迟到旧失败不改写新隔离；
+ * - 健康：只有同样新鲜的检查才计数，连续通过 resumePasses 次才解除；
+ * - 无法验证（如未配置探测镜像）：如实跳过，不改动停派状态。
+ */
+export async function runPendingWorkerHealthChecks(deps: {
+  probe?: (workerId: string) => Promise<WorkerHealthProbe>;
+  circuit?: Pick<typeof workerPtyCircuit, "workersNeedingHealthCheck" | "forget">;
+  listPaused?: () => Promise<string[]>;
+  apply?: (workerId: string, healthy: boolean, round: WorkerHealthRound, resumePasses: number) => Promise<WorkerHealthOutcome>;
+  claimProbe?: (workerId: string, leaseMs: number) => Promise<WorkerHealthRound | null>;
+  /** 测试钩子：清空单飞与冷却状态。 */
+  resetProbeState?: () => void;
+  resumePasses?: number;
+} = {}): Promise<number> {
+  const probe = deps.probe ?? probeWorkerHealth;
+  const circuit = deps.circuit ?? workerPtyCircuit;
+  const listPaused = deps.listPaused ?? listDispatchPausedWorkerIds;
+  const apply = deps.apply ?? applyWorkerHealthCheck;
+  const claimProbe = deps.claimProbe ?? claimWorkerHealthProbe;
+  const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
+  const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
+  let verified = 0;
+  for (const workerId of workers) {
+    // 单飞 + 结果未知后的冷却：同一宿主不会同时有两个探针，也不会在被受理后反复重发。
+    // 占坑必须发生在任何 await 之前，否则两个并发的调度循环都会进到这里。
+    if (probesInFlight.has(workerId)) continue;
+    const cooldownUntil = probeCooldownUntil.get(workerId) ?? 0;
+    if (cooldownUntil > Date.now()) continue;
+    probesInFlight.add(workerId);
+    let result: WorkerHealthProbe;
+    let round: WorkerHealthRound | null;
+    try {
+      round = await claimProbe(workerId, WORKER_HEALTH_PROBE_LEASE_MS);
+      if (!round) continue;
+      verified += 1;
+      result = await probe(workerId);
+    } finally {
+      probesInFlight.delete(workerId);
+    }
+    if (!result.verifiable) {
+      verified -= 1;
+      console.warn(`[worker-pty-circuit] health check unverifiable worker=${workerId}: ${result.reason}`);
+      continue;
+    }
+    if (result.outcomeUnknown) {
+      // 结果未知：保留探针租约（不能被别的副本立刻重复创建），也不改写停派状态。
+      console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; keeping lease until it expires`);
+      continue;
+    }
+    const outcome = await apply(workerId, result.healthy, round, resumePasses);
+    // 健康宿主检查完就停：这一轮验证通过后不再重复探它（已停派的仍会由 listPaused 带回来复检）。
+    if (result.healthy) circuit.forget(workerId);
+    else if (outcome === "resumed") circuit.forget(workerId);
+    inc("deepsonar_worker_pty_health_check_total", { result: result.healthy ? "healthy" : "unhealthy" });
+  }
+  return verified;
+}

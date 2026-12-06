@@ -389,6 +389,12 @@ export const config = {
       ),
       /** 可选：派发前 1KB 上传探针镜像；未设置则跳过主动探针，仍走失败路径熔断。探针是健康信号；根因在 client-pool。 */
       uploadProbeImage: str("DEEPSONAR_OPENSANDBOX_UPLOAD_PROBE_IMAGE", ""),
+      /**
+       * #1339 宿主健康探针镜像。默认用仓库已固定摘要的 busybox（和 shared-assets
+       * 助手同一个 pin），这样常规部署也能真正跑探针；显式设为空串可关闭探针
+       * （此时停派的宿主只能靠人工/后续版本恢复）。
+       */
+      ptyProbeImage: str("DEEPSONAR_OPENSANDBOX_PTY_PROBE_IMAGE", DEFAULT_SHARED_ASSETS_HELPER_IMAGE),
       /** OpenSandbox compose 容器名（运维/文档；#609 起不再作为上传熔断自愈目标）。 */
       containerName: str("OPEN_SANDBOX_CONTAINER_NAME", "deepsonar-opensandbox"),
       /** 上传熔断进程级自愈目标：scheduler 容器（清空 undici 池）。 */

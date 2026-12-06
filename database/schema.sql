@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 83);
+INSERT INTO schema_meta (id, version) VALUES ('global', 84);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2763,6 +2763,16 @@ CREATE TABLE worker_nodes (
   labels_json jsonb NOT NULL DEFAULT '{}'::jsonb,
   last_heartbeat_at timestamptz NOT NULL DEFAULT now(),
   last_dispatch_at timestamptz,
+  -- #1339：宿主级 PTY 检查失败暂停派发的持久状态。心跳不得清除它，
+  -- 只有「开始时间晚于这次暂停」的健康检查通过才能解除（见 health.ts 的 fencing）。
+  dispatch_paused_at timestamptz,
+  dispatch_pause_reason text,
+  -- #1339：解除停派需要连续通过的次数；被一次失败打断就清零。
+  dispatch_resume_passes integer NOT NULL DEFAULT 0 CHECK (dispatch_resume_passes >= 0),
+  -- #1339：检查轮次令牌。检查开始时读它，写回时用它做 CAS：期间任何状态变化都会让旧结果作废。
+  dispatch_check_token bigint NOT NULL DEFAULT 0 CHECK (dispatch_check_token >= 0),
+  -- #1339：探针租约。领取成功才允许建探测沙箱；租约过期后别的副本可以接手。
+  dispatch_probe_started_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT worker_nodes_id_check CHECK (id ~ '^[a-zA-Z0-9._:-]{1,64}$'),

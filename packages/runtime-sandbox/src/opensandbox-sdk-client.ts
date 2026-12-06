@@ -284,7 +284,7 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
         env: input.env,
         metadata: input.metadata,
         resource: input.resource,
-        timeoutSeconds: null,
+        timeoutSeconds: input.timeoutSeconds ?? null,
         networkPolicy: input.networkPolicy,
         volumes: input.volumes,
         ...(input.platform ? { platform: input.platform } : {}),

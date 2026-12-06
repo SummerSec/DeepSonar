@@ -1,5 +1,6 @@
 import { withProvisionTimeout } from "./dispatcher-provision-timeout.js";
 import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
+import { runPendingWorkerHealthChecks } from "./domains/worker-nodes/health.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
 import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
@@ -845,6 +846,8 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
 export async function dispatchOnce(): Promise<number> {
   const generation = dispatcherGeneration;
   const stopped = () => dispatcherStopped || dispatcherGeneration !== generation;
+  // #1339：只对待检查/已暂停的 worker 做独立健康检查；检查失败才暂停派发，已在跑的 Job 不动。
+  void runPendingWorkerHealthChecks().catch((error) => console.error("[dispatcher] worker health check failed:", error));
   const claimedJobs = await claimPendingJobs();
   for (const job of claimedJobs) {
     const p = runJob(job.id, job.attemptId, job.probe).catch((e) => console.error(`[dispatcher] job ${job.id} 异常:`, e));

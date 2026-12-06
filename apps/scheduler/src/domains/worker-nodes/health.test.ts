@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  probeWorkerHealth,
+  resetWorkerHealthProbeStateForTests,
+  runPendingWorkerHealthChecks,
+  WORKER_HEALTH_PROBE_TTL_SECONDS,
+} from "./health.js";
+
+// 依赖注入：不碰真实 docker/execd，只验证「用什么样本、按什么判定」。
+const worker = { id: "worker-a", endpoint: "10.0.0.7", protocol: "http" as const };
+const baseDeps = { findWorker: async () => worker, apiKey: () => "test-key", probeImage: "docker.io/library/busybox@sha256:test" };
+
+function ptyHandle(termination: string) {
+  return {
+    getTerminationDiagnostic: () => ({ termination }),
+    async *[Symbol.asyncIterator]() { yield { type: "stdout", chunk: "ok" }; },
+  };
+}
+
+function fakeClient(overrides: {
+  create?: (input: unknown) => Promise<unknown>;
+}) {
+  const created: unknown[] = [];
+  const destroyed: string[] = [];
+  const client = {
+    list: async () => { throw new Error("探针不得看沙箱列表"); },
+    connect: async () => { throw new Error("探针不得借用业务沙箱"); },
+    create: overrides.create ?? (async (input: unknown) => {
+      created.push(input);
+      return {
+        runAsync: async () => ptyHandle("process_exit"),
+        kill: async () => { destroyed.push("killed"); },
+        close: async () => undefined,
+      };
+    }),
+  };
+  return { client: client as never, created, destroyed };
+}
+
+test("#1339 探针自己起一次性沙箱，跑 PTY 往返后销毁，不碰业务沙箱与列表", async () => {
+  const fake = fakeClient({});
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => fake.client });
+  assert.equal(result.healthy, true);
+  assert.equal(result.verifiable, true);
+  assert.equal(fake.created.length, 1, "必须自己创建探测沙箱");
+  assert.deepEqual(fake.destroyed, ["killed"], "探测沙箱必须回收");
+  const input = fake.created[0] as { image: string; metadata: Record<string, string>; volumes: unknown[] };
+  assert.equal(input.image, "docker.io/library/busybox@sha256:test");
+  assert.equal(input.metadata["deepsonar.probe"], "pty-health");
+  assert.deepEqual(input.volumes, [], "探测沙箱不挂业务卷");
+});
+
+test("#1339 宿主空闲（没有业务沙箱）时也能独立验证并恢复", async () => {
+  // 没有任何租约可借：create/connect 之外的路径都会抛错，能通过说明样本独立于业务沙箱。
+  const fake = fakeClient({});
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => fake.client });
+  assert.equal(result.healthy, true);
+});
+
+test("#1339 只有 PTY 进程正常退出才算恢复", async () => {
+  const fake = fakeClient({
+    create: async () => ({
+      runAsync: async () => ptyHandle("transport_error"),
+      kill: async () => undefined,
+      close: async () => undefined,
+    }),
+  });
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => fake.client });
+  assert.equal(result.healthy, false);
+  assert.match(result.reason, /transport_error/u);
+});
+
+test("#1339 创建失败与超时都判失败，并且照样回收", async () => {
+  const failed = await probeWorkerHealth("worker-a", 1_000, {
+    ...baseDeps,
+    createClient: () => fakeClient({ create: async () => { throw new Error("host unreachable"); } }).client,
+  });
+  assert.equal(failed.healthy, false);
+  assert.match(failed.reason, /host unreachable/u);
+
+  const hanging = fakeClient({
+    create: async () => ({
+      runAsync: async () => ({
+        getTerminationDiagnostic: () => undefined,
+        [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => undefined) }),
+      }),
+      kill: async () => undefined,
+      close: async () => undefined,
+    }),
+  });
+  const timedOut = await probeWorkerHealth("worker-a", 50, { ...baseDeps, createClient: () => hanging.client });
+  assert.equal(timedOut.healthy, false);
+  assert.match(timedOut.reason, /TIMEOUT/u);
+  // 这里 create 已经返回、拿到句柄并在 finally 里 kill：超时是确定的失败，不是「结果未知」。
+  assert.notEqual(timedOut.outcomeUnknown, true);
+});
+
+test("#1339 没配置探测镜像时如实回无法验证，不伪造健康结论", async () => {
+  const result = await probeWorkerHealth("worker-a", 200, { ...baseDeps, probeImage: "" });
+  assert.equal(result.healthy, false);
+  assert.equal(result.verifiable, false, "没有样本时不得声称已验证");
+  assert.match(result.reason, /无法验证/u);
+});
+test("#1339 探测沙箱带服务端有限租期，客户端拿不到句柄时宿主也会回收", async () => {
+  const fake = fakeClient({});
+  await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => fake.client });
+  const input = fake.created[0] as { timeoutSeconds: number | null };
+  assert.equal(input.timeoutSeconds, WORKER_HEALTH_PROBE_TTL_SECONDS, "探针沙箱必须给有限 TTL");
+  assert.ok(WORKER_HEALTH_PROBE_TTL_SECONDS > 0 && WORKER_HEALTH_PROBE_TTL_SECONDS < 3_600);
+});
+
+test("#1339 创建结果未知后进入冷却，调度循环不再滚动发探针", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const hanging = fakeClient({
+    create: async () => new Promise(() => undefined),
+  });
+  const first = await probeWorkerHealth("worker-a", 30, { ...baseDeps, createClient: () => hanging.client });
+  assert.equal(first.healthy, false, "拿不到句柄不能算健康");
+  assert.equal(first.outcomeUnknown, true, "创建超时：宿主可能已受理，调用方不能清探针租约");
+  let probed = 0;
+  const count = await runPendingWorkerHealthChecks({
+    probe: async () => { probed += 1; return { healthy: true, verifiable: true, reason: "ok" }; },
+    listPaused: async () => ["worker-a"],
+    claimProbe: async () => ({ token: "t", paused: true }),
+    apply: async () => "counted",
+  });
+  assert.equal(probed, 0, "结果未知的宿主在冷却期内不得再发探针");
+  assert.equal(count, 0);
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 同一宿主同时只允许一个探针在飞", async () => {
+  resetWorkerHealthProbeStateForTests();
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const probe = async () => {
+    concurrent += 1;
+    maxConcurrent = Math.max(maxConcurrent, concurrent);
+    await gate;
+    concurrent -= 1;
+    return { healthy: true, verifiable: true, reason: "ok" };
+  };
+  const deps = {
+    probe,
+    listPaused: async () => ["worker-a"],
+    claimProbe: async () => ({ token: "t", paused: true }),
+    apply: async () => "counted" as const,
+  };
+  const first = runPendingWorkerHealthChecks(deps);
+  const second = runPendingWorkerHealthChecks(deps);
+  await new Promise((r) => setTimeout(r, 20));
+  release?.();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(maxConcurrent, 1, "同宿主不得并发探针");
+  assert.equal(a + b, 1, "第二次调用跳过在飞的宿主");
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 探针沙箱清理失败时保留租约，不让别的调度器接着建探针", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const client = {
+    create: async () => ({
+      runAsync: async () => ptyHandle("process_exit"),
+      kill: async () => { throw new Error("destroy failed"); },
+      close: async () => undefined,
+    }),
+  };
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => client as never });
+  assert.equal(result.healthy, true, "PTY 往返本身是通过的");
+  assert.equal(result.outcomeUnknown, true, "清理失败属于结果未知：调用方不得回写、不得清探针租约");
+  assert.match(result.reason, /cleanup failed/u);
+  resetWorkerHealthProbeStateForTests();
+});

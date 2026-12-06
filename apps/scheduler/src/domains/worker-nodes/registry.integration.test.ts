@@ -113,9 +113,9 @@ if (!testDatabaseUrl) {
         SELECT sandbox_id FROM worker_sandbox_leases WHERE sandbox_id LIKE ${`${prefix}%`} ORDER BY sandbox_id`;
       assert.deepEqual(remaining.map((row) => row.sandbox_id), [`${prefix}-live`]);
 
-      // #1339 评审 r2/r3：只保留只读归因——PTY 传输失败按 worker 记录，但**不改变派发**。
-      // 清掉上面 seed 出的 `${prefix}-local` 节点，稍后还会删掉健康节点，让「有失败记录的 worker」
-      // 成为唯一符合分配条件的节点：若诊断被误当成隔离，这条断言必然领不到它。
+      // #1339：不同任务断连只请求独立健康检查，**不直接改变派发**；检查失败才暂停。
+      // 清掉上面 seed 出的 `${prefix}-local` 节点，稍后还会删掉健康节点，让「已请求检查的 worker」
+      // 成为唯一符合分配条件的节点：若请求检查被误当成隔离，这条断言必然领不到它。
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
       await sql`DELETE FROM worker_nodes WHERE id = ${seed.id}`;
       const ptyFail = {
@@ -132,11 +132,17 @@ if (!testDatabaseUrl) {
         },
       };
       const now = Date.now();
-      for (let i = 0; i < 3; i++) workerPtyCircuit.recordObservation(ids[0]!, ptyFail, now + i * 100);
-      assert.equal(workerPtyCircuit.statusFor(ids[0]!, now + 500).state, "open", "失败记录仍可读");
+      workerPtyCircuit.recordObservation(ids[0]!, ptyFail, now, randomUUID());
+      workerPtyCircuit.recordObservation(ids[0]!, ptyFail, now + 100, randomUUID());
+      const afterFailures = workerPtyCircuit.statusFor(ids[0]!, now + 500);
+      assert.equal(afterFailures.state, "pending_check", "不同任务的断连只请求健康检查");
+      assert.equal(afterFailures.recent_failures, 2, "失败记录仍可读");
+      const [{ paused: pausedRows }] = await sql<{ paused: number }[]>`
+        SELECT count(*)::int AS paused FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL`;
+      assert.equal(pausedRows, 0, "请求检查不等于暂停派发");
       await sql`DELETE FROM worker_nodes WHERE id = ${ids[1]!}`;
       const claimed = await claimWorkerForDispatch({ now: now + 500 });
-      assert.equal(claimed?.id, ids[0], "有失败记录的 worker 是唯一可选节点时必须领到它：只读归因不得挡住派发");
+      assert.equal(claimed?.id, ids[0], "已请求检查但未判定不健康时仍要能领单：请求检查不得挡住派发");
     } finally {
       resetWorkerPtyCircuitForTests();
       await sql`DELETE FROM jobs WHERE id = ANY(${[liveJobId, deadJobId]}::uuid[])`;
@@ -488,6 +494,96 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM worker_nodes WHERE id LIKE ${`${nodeId}%`}`;
       await sql`UPDATE platform_upgrade_state SET generation = '', runtime_role = '', target_version = '', phase = 'active', worker_generation_token_hash = '' WHERE id = 'global'`;
       process.env.DEEPSONAR_VERSION = "0.5.6";
+      clearWorkerApiKeysForTests();
+    }
+  });
+
+  test("#1339 停派落库：一次通过不恢复、失败重计、并发交错结果作废", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("../../db.js");
+    const {
+      applyWorkerHealthCheck,
+      claimWorkerForDispatch,
+      clearWorkerApiKeysForTests,
+      listDispatchPausedWorkerIds,
+      claimWorkerHealthProbe,
+      registerRemoteWorker,
+    } = await import("./registry.js");
+    await migrate();
+    const nodeId = `wn-pause-${randomUUID().slice(0, 8)}`;
+    // 第二条独立连接：模拟另一个调度器副本在同一时间改状态。
+    const otherDb = (await import("postgres")).default(testDatabaseUrl, { max: 1 });
+    try {
+      clearWorkerApiKeysForTests();
+      await registerRemoteWorker({ ...identity,
+        nodeId, endpoint: "10.0.0.31:18081", apiKey: "pause-key",
+        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
+      });
+      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "未停派时可以领单");
+
+      // 不健康：写入停派（这就是另一个调度器/上一进程看到的状态）。
+      const round0 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round0);
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, round0, 2), "paused");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId]);
+      assert.equal(await claimWorkerForDispatch(), null, "库里有停派记录就不能再派新任务");
+
+      // 一次通过只计数，从真实领取入口看仍然领不到。
+      const round1 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round1);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round1, 2), "counted");
+      assert.equal(await claimWorkerForDispatch(), null, "一次通过不得恢复接单");
+
+      // 夹一次失败要重计：这一次通过又不能顶数。
+      const round2 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round2);
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, round2, 2), "paused");
+      const round3 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round3);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round3, 2), "counted");
+      assert.equal(await claimWorkerForDispatch(), null, "失败之后的第一次通过不算连续通过");
+
+      // 连续第二次通过才解除接单。
+      const round4 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round4);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round4, 2), "resumed");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), []);
+      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "连续通过后恢复接单");
+
+      // 并发交错 1：检查 A 读到轮次后，副本 B 先写入新失败；A 的「通过」必须作废，
+      // 不能只按 id 把 B 刚写的停派清掉。
+      const roundA = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundA);
+      // 另一副本写新失败，并在自己的检查结束后释放探针租约。
+      await otherDb`
+        UPDATE worker_nodes SET dispatch_paused_at = now(), dispatch_resume_passes = 0,
+          dispatch_check_token = dispatch_check_token + 1, dispatch_probe_started_at = NULL
+        WHERE id = ${nodeId}`;
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundA, 2), "stale", "A 的旧轮次结果不得清除 B 的新停派");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId], "B 写的停派必须保留");
+      assert.equal(await claimWorkerForDispatch(), null);
+
+      // 并发交错 2：恢复之后，恢复前那一轮的失败结果不得再把宿主停派。
+      const roundPass1 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundPass1);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass1, 2), "counted");
+      const roundPass2 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundPass2);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass2, 2), "resumed");
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, roundPass1, 2), "stale", "恢复前的失败结果不得重新停派");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), []);
+
+      // 心跳不会清除停派。
+      const round5 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round5);
+      await applyWorkerHealthCheck(nodeId, false, round5, 2);
+      await sql`UPDATE worker_nodes SET last_heartbeat_at = now() WHERE id = ${nodeId}`;
+      assert.equal(await claimWorkerForDispatch(), null, "心跳不得让停派失效");
+    } finally {
+      await otherDb.end({ timeout: 5 });
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
+      await sql`DELETE FROM worker_nodes WHERE id = ${nodeId}`;
       clearWorkerApiKeysForTests();
     }
   });
