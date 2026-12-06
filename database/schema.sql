@@ -2327,7 +2327,7 @@ JOIN (VALUES
 - 正常结束：所有事实已提交后只调用一次 `mark_job_done`，例如 `{"summary":"完成材料与版本梳理，提交 4 条事实；仍缺少部署配置。"}`。
 - 人工阻塞：仅缺少必要授权、凭据或必须执行高风险动作时调用 `request_human`，例如 `{"reason":"需要人工提供只读制品访问权；已完成公开材料核对。","guidance":{"question":"请确认是否能够提供本请求列明的测试条件？","required_action":"请逐项核对本请求缺失的授权、账号或资源；仅使用已确认的安全配置方式，位置未知先说明未知，不在回复中粘贴秘密。","reply_instructions":"请回复“条件已备齐”并附非秘密引用，或回复“暂不提供，请说明可完成范围”。","after_reply":"收到回复后复核原授权与条件，再决定继续或记录阻塞；回复不扩权，不等于 ACK 或任务完成。"},"subject":{"type":"platform_blocker","kind":"authorization"}}`；调用后停止，不再调用 `mark_job_done`。`subject` 必填；目标为 canonical Finding 时改用 `{"type":"finding","finding_id":"<uuid>","subject_revision":"<版本或提交>"}`。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
   ('analyze', $instructions$
 ### 长期职责
@@ -2349,7 +2349,7 @@ $instructions$),
 - 正常收尾只调用一次 `mark_job_done({"summary":"已提交哪些事实、覆盖范围和剩余缺口"})`。
 - 只有人工权限/凭据或高风险动作阻塞时调用 `request_human({"reason":"阻塞点、已完成工作、所需人工动作","guidance":{"question":"请确认是否能够提供本请求列明的测试条件？","required_action":"请逐项核对本请求缺失的授权、账号或资源；仅使用已确认的安全配置方式，位置未知先说明未知，不在回复中粘贴秘密。","reply_instructions":"请回复“条件已备齐”并附非秘密引用，或回复“暂不提供，请说明可完成范围”。","after_reply":"收到回复后复核原授权与条件，再决定继续或记录阻塞；回复不扩权，不等于 ACK 或任务完成。"},"subject":{"type":"platform_blocker","kind":"authorization"}})` 并停止，不再调用 `mark_job_done`。`subject` 必填；不得从 reason 推断 Finding。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
   ('review', $instructions$
 ### 长期职责
@@ -2376,7 +2376,7 @@ $instructions$),
 - 完成时只调用一次 `mark_job_done({"summary":"复核范围、已提交事实/证据和未解决问题"})`。
 - 只有需要人工权限、凭据或高风险操作时调用 `request_human` 并停止，参数必须同时包含 `reason` 与 `subject`；Finding 阻塞使用 `{"type":"finding","finding_id":"<uuid>","subject_revision":"<版本或提交>"}`，平台阻塞使用 `{"type":"platform_blocker","kind":"authorization|credential|high_risk_action|business_decision"}`。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
   ('test', $instructions$
 ### 长期职责
@@ -2408,7 +2408,7 @@ Scheduler 会为 Test Job 冻结可信的预构建运行时。开始动态测试
 - 全部测试事实提交后只调用一次 `mark_job_done({"summary":"执行项、结论、未执行项和原因"})`。
 - 需要生产授权、真实凭据或高风险动作时调用 `request_human` 并停止，并显式传 `subject`；Finding 阻塞使用 finding_id + subject_revision，平台阻塞使用受限的 platform_blocker kind，不得只传 reason。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
   ('code', $instructions$
 ### 长期职责
@@ -2430,7 +2430,7 @@ $instructions$),
 - 正常结束只调用一次 `mark_job_done({"summary":"修改文件、行为变化、验证结果及工作区销毁后的复现方法"})`。
 - 缺少写权限、部署授权、密钥或必须执行高风险操作时调用 `request_human({"reason":"阻塞点、当前补丁状态、所需人工动作","guidance":{"question":"请确认是否能够提供本请求列明的测试条件？","required_action":"请逐项核对本请求缺失的授权、账号或资源；仅使用已确认的安全配置方式，位置未知先说明未知，不在回复中粘贴秘密。","reply_instructions":"请回复“条件已备齐”并附非秘密引用，或回复“暂不提供，请说明可完成范围”。","after_reply":"收到回复后复核原授权与条件，再决定继续或记录阻塞；回复不扩权，不等于 ACK 或任务完成。"},"subject":{"type":"platform_blocker","kind":"authorization"}})` 并停止；凭据阻塞应将 kind 改为 `credential`。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
   ('audit', $instructions$
 ### 长期职责
@@ -2453,7 +2453,7 @@ $instructions$),
 - 全部 Finding 已提交后只调用一次 `mark_job_done({"summary":"审计范围、方法、Finding 数量和未覆盖面"})`，不要只在摘要里描述 Finding。
 - 缺少必要授权/凭据或验证动作风险过高时调用 `request_human({"reason":"阻塞点、已有证据和所需人工动作","guidance":{"question":"请确认是否能够提供本请求列明的测试条件？","required_action":"请逐项核对本请求缺失的授权、账号或资源；仅使用已确认的安全配置方式，位置未知先说明未知，不在回复中粘贴秘密。","reply_instructions":"请回复“条件已备齐”并附非秘密引用，或回复“暂不提供，请说明可完成范围”。","after_reply":"收到回复后复核原授权与条件，再决定继续或记录阻塞；回复不扩权，不等于 ACK 或任务完成。"},"subject":{"type":"finding","finding_id":"<canonical-finding-uuid>","subject_revision":"<版本或提交>"}})` 并停止；与 Finding 无关的平台阻塞才使用 platform_blocker。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
   ('hub_reason', $instructions$
 ### 长期职责
@@ -2494,7 +2494,7 @@ $instructions$),
 - 提交决策后只调用一次 `mark_job_done({"summary":"本轮判断依据与派发/完成摘要"})`。
 - 若决策必须依赖人工授权或缺失的关键业务判断，调用 `request_human` 并停止；必须显式传 `reason` 与 `subject`，Finding 目标使用 finding_id + subject_revision，非 Finding 业务判断使用 `{"type":"platform_blocker","kind":"business_decision"}`。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
   ('verify', $instructions$
 ### 长期职责
@@ -2524,7 +2524,7 @@ $instructions$),
   - 人工：`{"summary":"需要生产只读账号才能复现","verdict":"needs_human"}`
 - verify 不使用 `request_human`：遇到必要人工授权、凭据、业务判断或高风险阻塞时，调用 `mark_job_done({"summary":"阻塞点、已有证据和所需人工动作","verdict":"needs_human"})` 收口 Finding。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
   ('report', $instructions$
 ### 长期职责
@@ -2550,7 +2550,7 @@ $instructions$),
 - 报告完成后只调用一次 `mark_job_done`，`summary` 最多 8192 UTF-8 字节。能容纳时提交完整 Markdown 正文，使用「已确认」「已排除」「未证实」「待人工确认」「未自动验证（严重度策略）」二级标题，保留精确 Finding ID；不能容纳时提交有界摘要，由 Scheduler 生成完整确定性模板，保留全部 Finding 与数值口径。
 - 输入中的业务背景或披露口径不足时，在报告中如实列为限制；report 不使用 `request_human`，也不因此改变 Finding 状态。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$)
 ) AS templates(name, instructions) ON templates.name = r.name
 WHERE r.builtin = true;
