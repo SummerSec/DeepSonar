@@ -44,3 +44,25 @@ export function planAutomaticProvisionRetry(consumedProvisionRetries: number): A
   }
   return { retry: false, nextRetryCount: consumed };
 }
+
+/**
+ * #1473 第二部分：这次失败后来是怎么恢复的。
+ *
+ * - `auto_provision_retry`：平台自动重试过（该 attempt 的 outcome 记为 provision_retry）；
+ * - `manual_rerun`：本 Job 之后还有 Attempt，但不是自动重试（人工 rerun-current 或人工重派）；
+ * - `none`：之后没有 Attempt，没人接手。
+ *
+ * 只读已记录事实，不看错误文本，也不推测「以后会不会恢复」。
+ */
+export type AttemptRecovery = "auto_provision_retry" | "manual_rerun" | "none";
+
+export function describeAttemptRecovery(
+  attempt: { attempt_no?: unknown; outcome_json?: unknown; state_json?: unknown },
+  latestAttemptNo: number,
+): AttemptRecovery {
+  if (isConsumedProvisionRetry(attempt)) return "auto_provision_retry";
+  const attemptNo = Number(attempt.attempt_no);
+  const latest = Number(latestAttemptNo);
+  if (Number.isFinite(attemptNo) && Number.isFinite(latest) && attemptNo < latest) return "manual_rerun";
+  return "none";
+}

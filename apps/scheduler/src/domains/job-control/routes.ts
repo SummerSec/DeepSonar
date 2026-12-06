@@ -1,4 +1,5 @@
 import { registerHistoricalContinuationRoutes } from "./historical-continuation-routes.js";
+import { describeAttemptRecovery } from "../../provision-retry-budget.js";
 
 import { observe } from "../../metrics.js";
 import { readCompletionExecutionState } from "../platform-api/completion-state.js";
@@ -620,6 +621,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         ? { title: canvas.title, ...parseJsonRecord(canvas.target_json) }
         : undefined,
     );
+    const latestAttemptNo = attempts.reduce((max, attempt) => Math.max(max, Number(attempt.attempt_no ?? 0)), 0);
     return {
       query_plane: "current",
       provenance: jobProvenance(String(job.status), job.payload_json),
@@ -641,7 +643,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       usage,
       missing_modules: missingModules,
       context_diagnostics: contextDiagnostics,
-      // #1211：只投影平台已记录的事实（需求是否冻结、有无租约），不推测设备是否连通。
+      // #1473：恢复方式要看本 Job 最后一个 Attempt 的序号。
       device_binding: await readDeviceBindingDiagnostics(sql, {
         jobId: String(job.id),
         snapshot,
@@ -653,6 +655,8 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
           status: String(attempt.status),
           error: (attempt.error as string | null) ?? null,
           failure_reason: readAttemptFailureReason(attempt.outcome_json),
+          // #1473：这次失败后来是自动重试、人工 rerun 还是没人接手。
+          recovery: describeAttemptRecovery(attempt, latestAttemptNo),
         })),
       }),
     };
