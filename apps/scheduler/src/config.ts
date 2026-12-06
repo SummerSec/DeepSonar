@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { allDeviceRigs, defaultDeviceRig, parseDeviceRigs } from "./device-rigs.js";
 import path from "node:path";
+import { RUNTIME_IMAGE_REGISTRY_DEFAULT_SYNC_SEC, RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC } from "./runtime-image-registry-timing.js";
 
 const DEFAULT_SHARED_ASSETS_HELPER_IMAGE =
   "docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23";
@@ -563,7 +564,7 @@ export const config = {
     registryGithubToken: str("DEEPSONAR_RUNTIME_REGISTRY_GITHUB_TOKEN"),
     /** #761：清单拉取尝试次数（包含首次），夹到 1–5；1 等于关闭重试。 */
     registryFetchAttempts: boundedInt("DEEPSONAR_RUNTIME_REGISTRY_FETCH_ATTEMPTS", 3, 5),
-    registrySyncSec: int("DEEPSONAR_RUNTIME_REGISTRY_SYNC_SEC", 3600),
+    registrySyncSec: boundedInt("DEEPSONAR_RUNTIME_REGISTRY_SYNC_SEC", RUNTIME_IMAGE_REGISTRY_DEFAULT_SYNC_SEC, RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC),
     /** 0 disables safe DB-known runtime image GC. */
     gcIntervalSec: boundedNonNegativeInt(
       "DEEPSONAR_RUNTIME_IMAGE_GC_INTERVAL_SEC",

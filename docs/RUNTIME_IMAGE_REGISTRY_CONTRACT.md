@@ -1,7 +1,7 @@
 # Official runtime-image registry contract (Issue #70, Slices A+B+C)
 
 > 状态：as-built；#964 当前产品投影与退休拒绝已落盘，最终 SHA Actions 待验。
-> 同步日期：2026-11-07
+> 同步日期：2026-12-06
 
 > **Status: as-built (2026-10-15); v0.5.5 shipped and wrote Reverse `0.5.5` back to the bundled registry with three-channel inspect evidence. v0.5.6 is in release preparation (#736 / #730 / #734); its tag-triggered Release evidence is still the hard gate.**
 > Index: [`README.md`](README.md). Release procedure:
@@ -17,6 +17,24 @@ evidence for the same canonical digest; the resulting local image is checked
 against that frozen digest. This transport fallback does not change the global
 channel, selected version, or historical Job snapshot. A missing digest or
 unverified/different-digest reference cannot use this fallback and fails closed.
+
+## Scheduler refresh timing
+
+`DEEPSONAR_RUNTIME_REGISTRY_SYNC_SEC` must be a positive whole number of seconds
+whose millisecond value fits a Node timer. Bounds and the default are owned by
+[`runtime-image-registry-timing.ts`](../apps/scheduler/src/runtime-image-registry-timing.ts)
+(verified 2026-12-06). Missing/empty input uses the default. Explicit zero,
+negative, fractional, non-finite or overflowing input uses that same safe default
+and records the field in `configInputErrors` for offline preflight; zero does
+**not** disable synchronization. Zero already used the default before this fix.
+
+The timer boundary independently normalizes unsafe millisecond inputs before
+calculating either the ordinary refresh delay or the shorter fallback retry.
+This prevents Node from turning an overflowing or tiny delay into a rapid loop.
+The startup check and failure retry keep the existing bounded retry schedule;
+refreshing while offline does not grant network access or change catalog trust.
+Regression coverage is wired into `pnpm ci:unit:runtime-images`; final-SHA
+Actions results must be checked separately from local tests.
 
 ## Current-product retirement projection (#964)
 

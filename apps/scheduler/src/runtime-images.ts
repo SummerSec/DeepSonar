@@ -10,6 +10,8 @@ import {
   warnToolsManifestSha256Overwrite,
 } from "./runtime-image-manifest-hash.js";
 import { config } from "./config.js";
+import { runtimeImageRegistryNextSyncDelayMs } from "./runtime-image-registry-timing.js";
+export { runtimeImageRegistryNextSyncDelayMs };
 import { sql } from "./db.js";
 import {
   interruptInFlightRuntimeImagePullTasks,
@@ -117,7 +119,6 @@ export const RUNTIME_IMAGE_CONTRACT = "deepsonar.runtime.contract/v1";
 /** Legacy schema constant retained for existing callers; v2 is accepted by the parser. */
 export const RUNTIME_IMAGE_REGISTRY_SCHEMA = RUNTIME_IMAGE_REGISTRY_SCHEMA_V1;
 const RUNTIME_IMAGE_REGISTRY_CACHE_MS = 5 * 60_000;
-const RUNTIME_IMAGE_REGISTRY_RETRY_MS = 60_000;
 /** #761：连续失败到此阈值才真降级到 bundled，避免单次瞬时失败翻状态。 */
 const RUNTIME_IMAGE_REGISTRY_STALE_FAILURE_LIMIT = 3;
 
@@ -149,10 +150,6 @@ export function shouldReconcileRuntimeImagePromotions(registry: RuntimeImageRegi
 /** Fallback catalogs may insert missing official rows; they must not rename or overwrite existing trust. */
 export function officialCatalogWriteMode(registry: RuntimeImageRegistry): "authoritative" | "insert-only" {
   return registry.fallback === true ? "insert-only" : "authoritative";
-}
-
-export function runtimeImageRegistryNextSyncDelayMs(syncIntervalMs: number, fallback: boolean): number {
-  return fallback ? Math.min(syncIntervalMs, RUNTIME_IMAGE_REGISTRY_RETRY_MS) : syncIntervalMs;
 }
 
 export type {
