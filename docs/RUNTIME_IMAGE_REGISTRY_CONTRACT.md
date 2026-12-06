@@ -25,15 +25,23 @@ whose millisecond value fits a Node timer. Bounds and the default are owned by
 [`runtime-image-registry-timing.ts`](../apps/scheduler/src/runtime-image-registry-timing.ts)
 (verified 2026-12-06). Missing/empty input uses the default. Explicit zero,
 negative, fractional, non-finite or overflowing input uses that same safe default
-and records the field in `configInputErrors` for offline preflight; zero does
-**not** disable synchronization. Zero already used the default before this fix.
+and records the field in `configInputErrors`. This fallback describes ordinary
+startup only: the controlled-upgrade preflight CLI reports
+`INVALID_BOOTSTRAP_VALUE` at `environment.DEEPSONAR_RUNTIME_REGISTRY_SYNC_SEC`
+and blocks the upgrade rather than accepting the fallback. Zero does **not**
+disable synchronization and already blocked upgrade preflight before this fix.
+Previously accepted fractional or oversized positive values now also block
+preflight. Before upgrading, remove the key from deployment/process environments
+to use the default, or replace it with a valid integer. See the
+[controlled-upgrade deployment instructions](../deploy/README.md#受控升级与中断恢复740).
 
 The timer boundary independently normalizes unsafe millisecond inputs before
 calculating either the ordinary refresh delay or the shorter fallback retry.
 This prevents Node from turning an overflowing or tiny delay into a rapid loop.
 The startup check and failure retry keep the existing bounded retry schedule;
 refreshing while offline does not grant network access or change catalog trust.
-Regression coverage is wired into `pnpm ci:unit:runtime-images`; final-SHA
+Regression pairs normal-startup parsing with the actual preflight CLI for each
+valid/invalid input, and is wired into `pnpm ci:unit:runtime-images`; final-SHA
 Actions results must be checked separately from local tests.
 
 ## Current-product retirement projection (#964)

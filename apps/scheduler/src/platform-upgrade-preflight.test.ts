@@ -213,7 +213,7 @@ const cli = fileURLToPath(new URL("./platform-upgrade-preflight-cli.ts", import.
 const scheduler = fileURLToPath(new URL("..", import.meta.url));
 function runCli(input: string, cwd = scheduler) {
   // Resolve tsx from the Scheduler workspace, even when testing .env isolation.
-  const loader = fileURLToPath(new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url));
+  const loader = new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url).href;
   return spawnSync(process.execPath, ["--import", loader, cli], { cwd, input, encoding: "utf8", timeout: 30_000 });
 }
 test("CLI is JSON-only, nonzero on invalid config, and suppresses raw bootstrap warnings", () => {

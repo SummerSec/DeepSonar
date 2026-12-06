@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { PREFLIGHT_SCHEMA, type PreflightResult } from "./platform-upgrade-preflight-contract.js";
+import { SCHEMA_VERSION } from "./schema-version.js";
 import {
   RUNTIME_IMAGE_REGISTRY_MAX_DELAY_MS,
   RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC,
@@ -12,7 +15,8 @@ const configKey = "DEEPSONAR_RUNTIME_REGISTRY_SYNC_SEC";
 const loader = new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url).href;
 
 function readInterval(raw?: string) {
-  const env: NodeJS.ProcessEnv = { ...process.env, DEEPSONAR_OFFLINE_PREFLIGHT: "1" };
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.DEEPSONAR_OFFLINE_PREFLIGHT;
   delete env[configKey];
   if (raw !== undefined) env[configKey] = raw;
   const child = spawnSync(process.execPath, ["--import", loader, "--input-type=module", "-e", `
@@ -23,17 +27,45 @@ function readInterval(raw?: string) {
   return JSON.parse(child.stdout) as { seconds: number; invalid: boolean };
 }
 
+function assertPreflight(raw: string | undefined, invalid: boolean) {
+  const environment: Record<string, string> = { AGENT_MODE: "fake" };
+  if (raw !== undefined) environment[configKey] = raw;
+  const snapshot = {
+    schema: PREFLIGHT_SCHEMA, database_schema_version: SCHEMA_VERSION, target_schema_version: SCHEMA_VERSION,
+    environment, global_settings: [{ id: "global", rules_json: {}, runtime_registry_channel: "github" }],
+    projects: [], agent_roles: [], role_configs: [], role_config_files: [],
+    runtime_images: [], runtime_image_versions: [], credentials: [],
+  };
+  const cli = fileURLToPath(new URL("./platform-upgrade-preflight-cli.ts", import.meta.url));
+  const child = spawnSync(process.execPath, ["--import", loader, cli], {
+    input: JSON.stringify(snapshot), cwd: tmpdir(), encoding: "utf8", timeout: 30000,
+  });
+  assert.equal(child.status, invalid ? 1 : 0, child.stderr || child.stdout);
+  assert.equal(child.stderr, "");
+  const result = JSON.parse(child.stdout) as PreflightResult;
+  assert.equal(result.ok, !invalid);
+  assert.deepEqual(result.blocking_errors.map(({ code, location }) => ({ code, location })), invalid
+    ? [{ code: "INVALID_BOOTSTRAP_VALUE", location: `environment.${configKey}` }]
+    : []);
+  if (raw === "invalid-value") assert.equal(child.stdout.includes(raw), false);
+}
+
 test("registry interval defaults and valid whole seconds remain unchanged", () => {
-  for (const raw of [undefined, ""]) assert.deepEqual(readInterval(raw), { seconds: 3600, invalid: false });
+  for (const raw of [undefined, ""]) {
+    assert.deepEqual(readInterval(raw), { seconds: 3600, invalid: false });
+    assertPreflight(raw, false);
+  }
   for (const seconds of [1, 30, 3600, RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC]) {
     assert.deepEqual(readInterval(String(seconds)), { seconds, invalid: false });
+    assertPreflight(String(seconds), false);
   }
 });
 
-test("zero, fractional and overflowing registry intervals use the safe default and record the field", () => {
+test("invalid registry intervals fall back at normal startup but block the actual upgrade preflight CLI", () => {
   for (const raw of ["0", "-1", "0.000001", "1.5", String(RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC + 1),
     "1e100", "Infinity", "NaN", "invalid-value"]) {
     assert.deepEqual(readInterval(raw), { seconds: 3600, invalid: true }, raw);
+    assertPreflight(raw, true);
   }
 });
 
