@@ -14,4 +14,3 @@ export function classifySandboxStartFailure(message: string): "egress_port_confl
   const portEvidence = /ports are not available|bind:.*(?:forbidden|access permissions)|address already in use/iu.test(text);
   return portEvidence ? "egress_port_conflict" : "sandbox_start_failed";
 }
-
