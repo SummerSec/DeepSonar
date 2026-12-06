@@ -287,6 +287,8 @@ export function buildDshPiAiRuntimeProjection(input: {
   contextWindowTokens?: number | null;
   reasoning?: string | null;
   platformSystemPrompt?: string | null;
+  /** #1476：重试次数与 Pi 同源，默认读 process.env 的 DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS。 */
+  env?: Record<string, string | undefined>;
 }): DshPiAiRuntimeProjection {
   const parsed = parseDshPiAiSettings(input.settingsConfig, input.credentialProvider);
   const selectedModel = input.model?.trim() || parsed.modelIds[0]!;
@@ -295,6 +297,8 @@ export function buildDshPiAiRuntimeProjection(input: {
   profile.baseURL = canonicalUrl(input.gatewayBaseUrl);
   profile.apiKeyEnv = DSH_GATEWAY_KEY_ENV;
   profile.transport = "sse";
+  // #1476：DSH 的重试发生在它自己的 provider 层，不会重新进平台的 /_allowance 准入，
+  // 请求结果未知时也无法证明它会停手。所以这里保持 0 次重试；配置项只对 Pi 生效。
   profile.retryPolicy = { mode: "normal", maxRetries: 0 };
   profile.streamIdleTimeoutMs = 300_000;
   const reasoning = input.reasoning?.trim() || parsed.reasoning;

@@ -33,6 +33,7 @@
         "agent-harness/dsh-request-budget-install.mjs",
         "packages/runtime-sandbox/src/dsh-request-budget.ts",
         "packages/runtime-sandbox/src/pi-main-request-budget.ts",
+        "packages/runtime-sandbox/src/model-retry-policy.ts",
         "deploy/Dockerfile.agent",
         "agent-harness/write-tool-manifest.mjs",
         "agent-harness/pi-observational-memory-governed.ts"
@@ -2212,6 +2213,7 @@
         "agent-harness/dsh-request-budget-install.mjs",
         "packages/runtime-sandbox/src/dsh-request-budget.ts",
         "packages/runtime-sandbox/src/pi-main-request-budget.ts",
+        "packages/runtime-sandbox/src/model-retry-policy.ts",
         "deploy/Dockerfile.agent",
         "agent-harness/write-tool-manifest.mjs",
         "agent-harness/pi-observational-memory-governed.ts",
@@ -4492,6 +4494,7 @@
         "agent-harness/dsh-request-budget-install.mjs",
         "packages/runtime-sandbox/src/dsh-request-budget.ts",
         "packages/runtime-sandbox/src/pi-main-request-budget.ts",
+        "packages/runtime-sandbox/src/model-retry-policy.ts",
         "deploy/Dockerfile.agent-kali-minimal",
         "agent-harness/pi-observational-memory-governed.ts"
       ],

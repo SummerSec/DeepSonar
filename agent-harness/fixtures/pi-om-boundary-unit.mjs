@@ -53,8 +53,12 @@ export async function loadGovernedBoundary() {
   const readerUrl = `data:text/javascript;base64,${Buffer.from(readerSource).toString("base64")}`;
   const { PRIVATE_CREDENTIAL_READER_SOURCE } = await import(readerUrl);
   const runtimeReaderUrl = `data:text/javascript;base64,${Buffer.from(PRIVATE_CREDENTIAL_READER_SOURCE).toString("base64")}`;
+  // #1476：重试次数配置是独立模块，这里同样内联，避免相对导入在 data: 模块里无法解析。
+  const retrySource = stripTypeScriptTypes(readFileSync(new URL("../../packages/runtime-sandbox/src/model-retry-policy.ts", import.meta.url), "utf8"));
+  const retryUrl = `data:text/javascript;base64,${Buffer.from(retrySource).toString("base64")}`;
   const contextSource = stripTypeScriptTypes(readFileSync(new URL("../../packages/runtime-sandbox/src/pi-main-request-budget.ts", import.meta.url), "utf8"))
-    .replace('"./private-credential-reader.js"', JSON.stringify(readerUrl));
+    .replace('"./private-credential-reader.js"', JSON.stringify(readerUrl))
+    .replace('"./model-retry-policy.js"', JSON.stringify(retryUrl));
   const contextUrl = `data:text/javascript;base64,${Buffer.from(contextSource).toString("base64")}`;
   let source = readFileSync(new URL("../pi-observational-memory-governed.ts", import.meta.url), "utf8");
   source = source.replace('"/opt/deepsonar/pi-extensions/node_modules/pi-observational-memory/src/index.ts"', JSON.stringify(doubleUrl))
