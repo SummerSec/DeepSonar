@@ -103,6 +103,8 @@ export async function probeWorkerHealth(
   let createTimedOut = false;
   const timer = setTimeout(() => { createTimedOut = true; controller.abort(); }, timeoutMs);
   let session: Awaited<ReturnType<typeof client.create>> | undefined;
+  let cleanupFailed = false;
+  let outcome: WorkerHealthProbe;
   try {
     session = await withTimeout(client.create({
       image,
@@ -121,10 +123,9 @@ export async function probeWorkerHealth(
     const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
     await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
     const termination = handle.getTerminationDiagnostic?.()?.termination;
-    if (termination !== "process_exit") {
-      return { healthy: false, verifiable: true, reason: `pty terminated by ${termination ?? "unknown"}` };
-    }
-    return { healthy: true, verifiable: true, reason: `pty probe ok on ${workerId}` };
+    outcome = termination !== "process_exit"
+      ? { healthy: false, verifiable: true, reason: `pty terminated by ${termination ?? "unknown"}` }
+      : { healthy: true, verifiable: true, reason: `pty probe ok on ${workerId}` };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // 创建结果未知（超时/取消）时宿主可能已经受理：先冷却，别让调度循环反复堆探针。
@@ -133,15 +134,22 @@ export async function probeWorkerHealth(
       probeCooldownUntil.set(workerId, Date.now() + WORKER_HEALTH_UNKNOWN_COOLDOWN_MS);
       console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; cooling down ${WORKER_HEALTH_UNKNOWN_COOLDOWN_MS}ms`);
     }
-    return { healthy: false, verifiable: true, outcomeUnknown, reason: `pty probe failed: ${message}` };
+    outcome = { healthy: false, verifiable: true, outcomeUnknown, reason: `pty probe failed: ${message}` };
   } finally {
     clearTimeout(timer);
     if (session) {
       // 无论成功、失败还是超时都销毁探测沙箱，避免探针自己制造残留。
-      await session.kill().catch(() => undefined);
-      await session.close().catch(() => undefined);
+      // 清理失败时不回写：保留探针租约，免得别的调度器在残留沙箱还在时又建一个。
+      cleanupFailed = await session.kill().then(() => false, () => true);
+      if (!cleanupFailed) cleanupFailed = await session.close().then(() => false, () => true);
+      else await session.close().catch(() => undefined);
     }
   }
+  // 探针沙箱没清掉时不能回写：保留租约，等它到期再让别人接手，别在残留沙箱旁边再建一个。
+  if (cleanupFailed) {
+    return { ...outcome, outcomeUnknown: true, reason: `${outcome.reason} (probe sandbox cleanup failed)` };
+  }
+  return outcome;
 }
 
 /**

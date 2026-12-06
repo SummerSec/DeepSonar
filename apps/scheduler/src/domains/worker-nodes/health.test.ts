@@ -158,3 +158,19 @@ test("#1339 同一宿主同时只允许一个探针在飞", async () => {
   assert.equal(a + b, 1, "第二次调用跳过在飞的宿主");
   resetWorkerHealthProbeStateForTests();
 });
+
+test("#1339 探针沙箱清理失败时保留租约，不让别的调度器接着建探针", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const client = {
+    create: async () => ({
+      runAsync: async () => ptyHandle("process_exit"),
+      kill: async () => { throw new Error("destroy failed"); },
+      close: async () => undefined,
+    }),
+  };
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => client as never });
+  assert.equal(result.healthy, true, "PTY 往返本身是通过的");
+  assert.equal(result.outcomeUnknown, true, "清理失败属于结果未知：调用方不得回写、不得清探针租约");
+  assert.match(result.reason, /cleanup failed/u);
+  resetWorkerHealthProbeStateForTests();
+});
