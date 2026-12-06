@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyDispatcherFailure, classifySandboxStartFailure } from "./dispatcher.js";
+import { classifyDispatcherFailure } from "./dispatcher.js";
+import { classifySandboxStartFailure } from "./sandbox-start-failure.js";
 
 test("#1473 端口证据齐全时归为 egress_port_conflict", () => {
   const observed = 'Egress sidecar container failed to start. (500; DOCKER::SANDBOX_START_FAILED) '

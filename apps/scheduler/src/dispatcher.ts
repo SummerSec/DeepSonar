@@ -119,23 +119,6 @@ export function classifyDispatcherFailure(error: unknown): { reason: string; mes
   return { reason: "exception", message };
 }
 
-/**
- * #1473：从 provision 失败文本里派生稳定的失败码。
- *
- * - `egress_port_conflict`：有 `SANDBOX_START_FAILED` 之类的起沙箱失败，并且文本里
- *   带着端口绑定被拒的证据（`bind:` / `ports are not available` / forbidden）；
- * - `sandbox_start_failed`：只有起沙箱失败，没有端口证据（细节可能只在 server 日志里）。
- *
- * 认不出来就返回 null，交给调用方的通用 `exception`，不猜。
- */
-export function classifySandboxStartFailure(message: string): "egress_port_conflict" | "sandbox_start_failed" | null {
-  const text = String(message ?? "");
-  const startFailed = /SANDBOX_START_FAILED|egress sidecar container failed to start/iu.test(text);
-  if (!startFailed) return null;
-  const portEvidence = /ports are not available|bind:.*(?:forbidden|access permissions)|address already in use/iu.test(text);
-  return portEvidence ? "egress_port_conflict" : "sandbox_start_failed";
-}
-
 /** Strip NUL/control bytes before failure text hits Postgres (22P05) (#548). */
 function scrubDispatcherText(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f]/gu, " ");
@@ -235,6 +218,7 @@ import {
 } from "./context-window-exceeded.js";
 import { CREDENTIAL_IN_BUSINESS_DATA_REASON, formatCredentialInBusinessDataMessage, isCredentialInBusinessDataMessage } from "./credential-refusal.js";
 import { EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE, EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON, isPgInputErrorMessage } from "./pg-input-error.js";
+import { classifySandboxStartFailure } from "./sandbox-start-failure.js";
 import { recordSystemAudit } from "./audit.js";
 import { recordProvisionFailureEvidence } from "./provision-failure-evidence.js";
 
