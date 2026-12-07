@@ -17,9 +17,15 @@ test("#1473 只有起沙箱失败、没有端口证据时归为 sandbox_start_fa
   assert.equal(classifyDispatcherFailure(new Error(observed)).reason, "sandbox_start_failed");
 });
 
-test("#1473 端口已被占用也算端口冲突证据", () => {
-  const observed = "create sandbox failed: SANDBOX_START_FAILED; listen tcp4 0.0.0.0:43397: bind: address already in use";
+test("#1473 出站端口暴露被占也算端口冲突证据", () => {
+  const observed = "create sandbox failed: SANDBOX_START_FAILED; exposing port TCP 0.0.0.0:43397; "
+    + "listen tcp4 0.0.0.0:43397: bind: address already in use";
   assert.equal(classifySandboxStartFailure(observed), "egress_port_conflict");
+});
+
+test("#1473 没有出站上下文的监听冲突不算 egress 端口冲突", () => {
+  const observed = "create sandbox failed: SANDBOX_START_FAILED; listen tcp4 0.0.0.0:43397: bind: address already in use";
+  assert.equal(classifySandboxStartFailure(observed), "sandbox_start_failed", "业务容器的监听冲突不能指向 egress 恢复方式");
 });
 
 test("#1473 认不出来的错误仍是通用 exception，不猜", () => {
