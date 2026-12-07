@@ -50,9 +50,14 @@ test("#1473 失败后的恢复方式：自动重试 / 人工 rerun / 无法证�
     "平台自动重试过的 attempt 记成自动恢复",
   );
   assert.equal(
-    describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2, { manualRerun: true }),
+    describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2, { manualRerunAfter: true }),
     "manual_rerun",
-    "有 job.rerun_current 审计才算人工 rerun",
+    "这次失败与下一个 Attempt 之间有 job.rerun_current 审计才算人工 rerun",
+  );
+  assert.equal(
+    describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2, { manualRerunAfter: false }),
+    "unknown",
+    "同一个 Job 里别处有过人工 rerun 也不能给这次失败算人工：必须按次绑定",
   );
   assert.equal(
     describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2),

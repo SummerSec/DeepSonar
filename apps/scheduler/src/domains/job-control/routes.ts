@@ -622,10 +622,23 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         : undefined,
     );
     const latestAttemptNo = attempts.reduce((max, attempt) => Math.max(max, Number(attempt.attempt_no ?? 0)), 0);
-    // #1473：只有查到人工 rerun 的审计，才把「之后还有 Attempt」说成人工恢复；否则如实标 unknown。
-    const [rerun] = await sql<{ n: number }[]>`
-      SELECT COUNT(*)::int AS n FROM audit_logs
-      WHERE resource_id = ${String(job.id)} AND action = 'job.rerun_current'`;
+    // #1473：人工 rerun 要按次绑定：一次 rerun 只解释它之后新建的那个 Attempt，
+    // 不能把整个 Job 的「有过人工 rerun」广播给每个 Attempt。
+    const reruns = await sql<{ created_at: Date }[]>`
+      SELECT created_at FROM audit_logs
+      WHERE resource_id = ${String(job.id)} AND action = 'job.rerun_current'
+      ORDER BY created_at`;
+    const rerunTimes = reruns.map((row) => new Date(row.created_at).getTime());
+    const manualRerunAfter = new Map<string, boolean>();
+    const ascending = [...attempts].sort((left, right) => Number(left.attempt_no) - Number(right.attempt_no));
+    for (const [index, attempt] of ascending.slice(0, -1).entries()) {
+      const next = ascending[index + 1]!;
+      const from = new Date((attempt.finished_at ?? attempt.created_at) as string).getTime();
+      const to = new Date(next.created_at as string).getTime();
+      manualRerunAfter.set(String(attempt.id), rerunTimes.some((time) => time > from && time <= to));
+    }
+    // 只有失败终态的 Attempt 才谈「后来怎么恢复的」；成功/在跑的不得被标成失败后恢复。
+    const failedAttemptStatuses = new Set(["failed", "timeout", "cancelled", "orphan", "interrupted", "unknown"]);
     return {
       query_plane: "current",
       provenance: jobProvenance(String(job.status), job.payload_json),
@@ -647,7 +660,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       usage,
       missing_modules: missingModules,
       context_diagnostics: contextDiagnostics,
-      // #1473：恢复方式要看本 Job 最后一个 Attempt 的序号。
+      // #1211：设备绑定诊断。
       device_binding: await readDeviceBindingDiagnostics(sql, {
         jobId: String(job.id),
         snapshot,
@@ -659,8 +672,10 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
           status: String(attempt.status),
           error: (attempt.error as string | null) ?? null,
           failure_reason: readAttemptFailureReason(attempt.outcome_json),
-          // #1473：这次失败后来是自动重试、人工 rerun 还是没人接手。
-          recovery: describeAttemptRecovery(attempt, latestAttemptNo, { manualRerun: (rerun?.n ?? 0) > 0 }),
+          // #1473：这次失败后来是自动重试、人工 rerun 还是没人接手；非失败 Attempt 不判定。
+          recovery: failedAttemptStatuses.has(String(attempt.status))
+            ? describeAttemptRecovery(attempt, latestAttemptNo, { manualRerunAfter: manualRerunAfter.get(String(attempt.id)) === true })
+            : null,
         })),
       }),
     };
