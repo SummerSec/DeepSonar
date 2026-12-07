@@ -11,7 +11,7 @@
  * 2. verify：部署后核对运行中的容器确实挂载了新文件、容器里读到的就是新范围。
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { decidePortRange } from "./resolve-port-range.mjs";
@@ -19,7 +19,14 @@ import { decidePortRange } from "./resolve-port-range.mjs";
 export const DOCKER_TIMEOUT_MS = 10_000;
 export const OPEN_SANDBOX_CONTAINER = "deepsonar-opensandbox";
 
-const LEASE_QUERY = "select count(*) from worker_sandbox_leases";
+/**
+ * 这台宿主上还有没有沙箱在用。只数**本地** worker 的租约：远程 Worker 的租约不代表本机忙。
+ * 另外把「provision 效果还没结算或未知」也算进来：创建回执丢失时 reservation 已经释放，
+ * 但宿主可能已经建出了沙箱，只查租约表会漏掉这种情况。
+ */
+const LOCAL_SANDBOX_QUERY = `select
+  (select count(*) from worker_sandbox_leases l join worker_nodes w on w.id = l.worker_id where w.kind = 'local')
++ (select count(*) from job_attempt_effects where effect_kind = 'provision' and status in ('effect_pending', 'unknown'))`;
 
 /** 文件名带范围：Compose 靠挂载源变化识别「需要重建」。 */
 export function rangeConfigPath(outputDir, min, max) {
@@ -36,26 +43,35 @@ function defaultRun(args, timeoutMs = DOCKER_TIMEOUT_MS) {
 }
 
 /**
- * 上一轮已经生成的范围文件。忙时不能改范围，但也**不能**让挂载源回落到默认
- * opensandbox/config.toml：挂载源一变，Compose 会重建正在服务任务的 opensandbox。
+ * 运行中容器**实际挂载**的配置路径。忙时保留的就是这一份：不能按目录里的文件名排序猜，
+ * 历史残留文件会让挂载源被换成另一份，Compose 随即重建正在服务任务的容器。
+ * - `absent`：容器不存在，这台宿主没有运行中的 OpenSandbox，改挂载不会打断任何沙箱；
+ * - `unknown`：读不到或没挂载配置，调用方必须放弃本轮，不触碰 OpenSandbox。
  */
-export function retainedRangeConfig(outputDir) {
+export function currentConfigMountSource(run = defaultRun, container = OPEN_SANDBOX_CONTAINER) {
+  let out;
   try {
-    const names = readdirSync(outputDir)
-      .filter((name) => /^config\.runtime-\d+-\d+\.toml$/u.test(name))
-      .sort((a, b) => a.localeCompare(b));
-    const last = names.at(-1);
-    return last ? path.join(outputDir, last) : null;
-  } catch {
-    return null;
+    out = run(["inspect", "--format", "{{range .Mounts}}{{.Destination}}={{.Source}}\n{{end}}", container]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/no such (?:object|container)|not found/iu.test(message)) return { state: "absent" };
+    return { state: "unknown", reason: message };
   }
+  for (const line of String(out ?? "").split("\n")) {
+    const index = line.indexOf("=");
+    if (index <= 0) continue;
+    const destination = line.slice(0, index).trim();
+    const source = line.slice(index + 1).trim();
+    if (destination === "/etc/opensandbox/config.toml" && source) return { state: "mounted", source };
+  }
+  return { state: "unknown", reason: `${container} 没有挂载 /etc/opensandbox/config.toml` };
 }
 
-/** 运行中的沙箱数量。查不出来就返回 null：调用方据此拒绝重建，不猜。 */
+/** 本机在用沙箱数量。查不出来就返回 null：调用方据此拒绝重建，不猜。 */
 export function countActiveLeases(run, project = "deepsonar") {
   try {
     const out = run(["compose", "-p", project, "exec", "-T", "postgres",
-      "psql", "-U", "deepsonar", "-d", "deepsonar", "-tAc", LEASE_QUERY]);
+      "psql", "-U", "deepsonar", "-d", "deepsonar", "-tAc", LOCAL_SANDBOX_QUERY]);
     const value = Number.parseInt(String(out ?? "").trim(), 10);
     return Number.isFinite(value) ? value : null;
   } catch {
@@ -71,12 +87,20 @@ export function preparePortRange(input) {
   const decision = decidePortRange({ platform: input.platform, env, readRanges, dockerRun: input.dockerRun });
   if (decision.status !== "decided") return { status: "skipped", reason: decision.reason };
   const { min, max } = decision.gap;
+  const mount = currentConfigMountSource(run);
+  if (mount.state === "unknown") {
+    return { status: "skipped", reason: `无法确认运行中容器挂载的配置（${mount.reason}），本轮不触碰 OpenSandbox` };
+  }
   const active = countActiveLeases(run, project);
   if (active === null) {
     return { status: "skipped", reason: "无法确认运行中的沙箱数量（数据库查询失败），本轮不改端口范围" };
   }
   if (active > 0) {
-    return { status: "skipped", reason: `${active} 个沙箱仍在使用该宿主，本轮不改端口范围；它们结束后重跑 up` };
+    return {
+      status: "skipped",
+      retained: mount.state === "mounted" ? mount.source : null,
+      reason: `${active} 个沙箱仍在使用该宿主，本轮不改端口范围；它们结束后重跑 up`,
+    };
   }
   const target = rangeConfigPath(outputDir, min, max);
   const rewritten = rewrite(readFileSync(configPath, "utf8"), min, max);
@@ -147,10 +171,9 @@ function main(argv) {
       process.stdout.write(`[port-range] ${result.min}-${result.max}\n${result.path}\n`);
       return 0;
     }
-    const retained = retainedRangeConfig(args.get("output-dir"));
     process.stdout.write(`[port-range] skipped: ${result.reason}; keeping current range\n`);
-    // 保留上一轮的范围文件：忙时跳过也要让挂载源保持稳定，不能回落到默认文件。
-    if (retained) process.stdout.write(`${retained}\n`);
+    // 忙时跳过要沿用容器实际挂着的那一份，挂载源不变，Compose 才不会重建。
+    if (result.retained) process.stdout.write(`${result.retained}\n`);
     return 0;
   }
   if (command === "verify") {

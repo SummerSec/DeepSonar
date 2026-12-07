@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { preparePortRange, rangeConfigPath, retainedRangeConfig, verifyAppliedPortRange } from "./apply-port-range.mjs";
+import { currentConfigMountSource, preparePortRange, rangeConfigPath, verifyAppliedPortRange } from "./apply-port-range.mjs";
 import { CANDIDATE_MAX, parseExclusionTable } from "./resolve-port-range.mjs";
 
 const OBSERVED = parseExclusionTable([
@@ -38,10 +38,54 @@ const decided = (overrides = {}) => ({
   ...overrides,
 });
 
+/** 运行中容器的挂载：destination=source，一行一个。 */
+const mountedAt = (source) => `/etc/opensandbox/config.toml=${source}\n`;
+
+test("忙时保留的是运行中容器实际挂载的配置，不是目录里排序最靠后的历史文件", () => {
+  const source = "/srv/deploy/opensandbox/config.runtime-43000-49000.toml";
+  const run = (args) => {
+    if (args[0] === "inspect") return mountedAt(source);
+    if (args.includes("psql")) return "1\n";
+    return "";
+  };
+  assert.deepEqual(currentConfigMountSource(run), { state: "mounted", source });
+  // 磁盘上另有一份「排序更靠后」的历史文件：不能拿它当保留路径。
+  const dir = mkdtempSync(join(tmpdir(), "ds-apply-range-"));
+  try {
+    writeFileSync(join(dir, "config.runtime-45000-49000.toml"), CONFIG, "utf8");
+    const result = preparePortRange({ ...decided(), configPath: join(dir, "config.toml"), outputDir: dir, run });
+    assert.equal(result.status, "skipped");
+    assert.equal(result.retained, source, "忙时保留运行中容器挂的这份");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("容器不存在视为本机没有运行中的 OpenSandbox，读不到挂载时放弃本轮", () => {
+  assert.deepEqual(currentConfigMountSource(() => { throw new Error("Error: No such object: deepsonar-opensandbox"); }), { state: "absent" });
+  assert.equal(currentConfigMountSource(() => "")?.state, "unknown", "空输出不能当成没有挂载");
+  assert.equal(currentConfigMountSource(() => { throw new Error("Cannot connect to the Docker daemon"); }).state, "unknown");
+});
+
+test("读不到运行中容器的挂载时整轮跳过，不写新文件", () => {
+  withDir(({ dir, configPath }) => {
+    const run = (args) => {
+      if (args[0] === "inspect") throw new Error("Cannot connect to the Docker daemon");
+      if (args.includes("psql")) return "0\n";
+      return "";
+    };
+    const result = preparePortRange({ ...decided(), configPath, outputDir: dir, run });
+    assert.equal(result.status, "skipped");
+    assert.match(result.reason, /不触碰 OpenSandbox/u);
+    assert.equal(existsSync(rangeConfigPath(dir, 43493, CANDIDATE_MAX)), false);
+  });
+});
+
 test("没有沙箱在用时写到带范围的文件名，Compose 才会重建", () => {
   withDir(({ dir, configPath }) => {
     const written = [];
     const run = (args) => {
+      if (args[0] === "inspect") return mountedAt(join(dir, "config.runtime-44000-45000.toml"));
       if (args.includes("psql")) return "0\n";
       written.push(args);
       return "";
@@ -61,7 +105,9 @@ test("没有沙箱在用时写到带范围的文件名，Compose 才会重建", 
 
 test("有沙箱在用时拒绝改范围，保持现状", () => {
   withDir(({ dir, configPath }) => {
-    const run = (args) => (args.includes("psql") ? "3\n" : "");
+    const run = (args) => (args[0] === "inspect"
+      ? mountedAt(join(dir, "config.runtime-44000-45000.toml"))
+      : (args.includes("psql") ? "3\n" : ""));
     const result = preparePortRange({ ...decided(), configPath, outputDir: dir, run });
     assert.equal(result.status, "skipped");
     assert.match(result.reason, /3 个沙箱/u);
@@ -113,19 +159,16 @@ test("verify 只有在容器真的挂载并读到新范围时才通过", () => {
   assert.equal(staleInside.ok, false, "容器里还是旧范围就不算应用");
   assert.match(staleInside.reason, /40000-49000/u);
 });
-test("忙时跳过也要保留上一轮的范围文件，挂载源不能回落默认 config.toml", () => {
+test("忙时跳过也要保留运行中容器的挂载，挂载源不能回落默认 config.toml", () => {
   withDir(({ dir, configPath }) => {
     const previous = rangeConfigPath(dir, 44000, 45000);
     writeFileSync(previous, CONFIG, "utf8");
-    const result = preparePortRange({ ...decided(), configPath, outputDir: dir, run: (args) => (args.includes("psql") ? "2\n" : "") });
+    const result = preparePortRange({
+      ...decided(), configPath, outputDir: dir,
+      run: (args) => (args[0] === "inspect" ? mountedAt(previous) : (args.includes("psql") ? "2\n" : "")),
+    });
     assert.equal(result.status, "skipped");
-    assert.equal(retainedRangeConfig(dir), previous, "保留上一次的文件");
+    assert.equal(result.retained, previous, "保留容器实际挂着的那份");
     assert.equal(existsSync(rangeConfigPath(dir, 43493, CANDIDATE_MAX)), false, "本轮不生成新范围文件");
-  });
-});
-
-test("没有历史范围文件时不保留任何路径", () => {
-  withDir(({ dir }) => {
-    assert.equal(retainedRangeConfig(dir), null);
   });
 });
