@@ -622,22 +622,9 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         : undefined,
     );
     const latestAttemptNo = attempts.reduce((max, attempt) => Math.max(max, Number(attempt.attempt_no ?? 0)), 0);
-    // #1473：人工 rerun 要按次绑定：一次 rerun 只解释它之后新建的那个 Attempt，
-    // 不能把整个 Job 的「有过人工 rerun」广播给每个 Attempt。
-    const reruns = await sql<{ at: Date }[]>`
-      SELECT at FROM audit_logs
-      WHERE resource_id = ${String(job.id)} AND action = 'job.rerun_current'
-      ORDER BY at`;
-    const rerunTimes = reruns.map((row) => new Date(row.at).getTime());
-    const manualRerunAfter = new Map<string, boolean>();
-    const ascending = [...attempts].sort((left, right) => Number(left.attempt_no) - Number(right.attempt_no));
-    for (const [index, attempt] of ascending.slice(0, -1).entries()) {
-      const next = ascending[index + 1]!;
-      const from = new Date((attempt.finished_at ?? attempt.created_at) as string).getTime();
-      const to = new Date(next.created_at as string).getTime();
-      manualRerunAfter.set(String(attempt.id), rerunTimes.some((time) => time > from && time <= to));
-    }
     // 只有失败终态的 Attempt 才谈「后来怎么恢复的」；成功/在跑的不得被标成失败后恢复。
+    // 没有任何按次证据能把 rerun 审计绑到某一次失败（audit 只记 Job 级状态），
+    // 所以不做时间窗猜测：之后还有 Attempt 但无按次证据时如实留 unknown。
     const failedAttemptStatuses = new Set(["failed", "timeout", "cancelled", "orphan", "interrupted", "unknown"]);
     return {
       query_plane: "current",
@@ -674,7 +661,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
           failure_reason: readAttemptFailureReason(attempt.outcome_json),
           // #1473：这次失败后来是自动重试、人工 rerun 还是没人接手；非失败 Attempt 不判定。
           recovery: failedAttemptStatuses.has(String(attempt.status))
-            ? describeAttemptRecovery(attempt, latestAttemptNo, { manualRerunAfter: manualRerunAfter.get(String(attempt.id)) === true })
+            ? describeAttemptRecovery(attempt, latestAttemptNo)
             : null,
         })),
       }),
