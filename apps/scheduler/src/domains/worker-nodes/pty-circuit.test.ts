@@ -166,8 +166,9 @@ test("#1339 创建结果未知时保留探针租约，不改写停派状态", as
     listPaused: async () => ["worker-a"],
     claimProbe: async () => ({ token: "round-token", paused: true }),
     apply: async (workerId: string) => { applied.push(workerId); return "paused" as const; },
+    markUnknown: async () => true,
   });
   assert.equal(count, 1, "这一轮确实发过探针");
-  assert.deepEqual(applied, [], "结果未知不得写入停派、也不得清掉探针租约");
+  assert.deepEqual(applied, [], "结果未知不得写入停派");
   resetWorkerHealthProbeStateForTests();
 });

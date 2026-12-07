@@ -2720,6 +2720,9 @@ CREATE TABLE worker_nodes (
   dispatch_check_token bigint NOT NULL DEFAULT 0 CHECK (dispatch_check_token >= 0),
   -- #1339：探针租约。领取成功才允许建探测沙箱；租约过期后别的副本可以接手。
   dispatch_probe_started_at timestamptz,
+  -- #1339：创建结果未知（回执丢失、复查失败）后置位。宿主给出结束证据前不再自动建探针，
+  -- 跨副本、跨重启可见；清空需要人工/维护流程显式操作（clearWorkerProbeUnknown）。
+  dispatch_probe_unknown_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT worker_nodes_id_check CHECK (id ~ '^[a-zA-Z0-9._:-]{1,64}$'),

@@ -557,6 +557,7 @@ export async function claimWorkerHealthProbe(workerId: string, leaseMs: number):
            dispatch_check_token = dispatch_check_token + 1,
            updated_at = now()
      WHERE id = ${workerId}
+       AND dispatch_probe_unknown_at IS NULL
        AND (dispatch_probe_started_at IS NULL
             OR dispatch_probe_started_at < now() - (${Math.max(1, Math.trunc(leaseMs))} * interval '1 millisecond'))
     RETURNING dispatch_check_token, dispatch_paused_at`;
@@ -614,6 +615,38 @@ export async function applyWorkerHealthCheck(
   const row = rows[0];
   if (!row) return "stale";
   return row.resumed ? "resumed" : "counted";
+}
+
+/**
+ * 记下一次「创建结果未知」的探针轮次（#1339）。
+ *
+ * 未知不等于失败：宿主可能已经建出探针沙箱，而我们没有句柄。这时既不能判健康，
+ * 也不能判坏，更不能让下一个副本在租约过期后假设「旧探针已经没了」。所以把未知
+ * 记成宿主级持久状态：之后谁都不自动建探针，直到人工确认宿主已结束那一次创建。
+ */
+export async function markWorkerProbeUnknown(workerId: string, round: WorkerHealthRound): Promise<boolean> {
+  const rows = await sql<{ id: string }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_unknown_at = now(),
+           dispatch_probe_started_at = NULL,
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
+    RETURNING id`;
+  return rows.length > 0;
+}
+
+/**
+ * 清掉「探针结果未知」标记（#1339）。只能由人工/维护流程在确认宿主侧已没有遗留探针后调用。
+ */
+export async function clearWorkerProbeUnknown(workerId: string): Promise<void> {
+  await sql`
+    UPDATE worker_nodes
+       SET dispatch_probe_unknown_at = NULL,
+           dispatch_probe_started_at = NULL,
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId} AND dispatch_probe_unknown_at IS NOT NULL`;
 }
 
 /**

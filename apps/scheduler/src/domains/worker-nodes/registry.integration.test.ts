@@ -591,6 +591,18 @@ if (!testDatabaseUrl) {
       await applyWorkerHealthCheck(nodeId, false, round5, 2);
       await sql`UPDATE worker_nodes SET last_heartbeat_at = now() WHERE id = ${nodeId}`;
       assert.equal(await claimWorkerForDispatch(), null, "心跳不得让停派失效");
+
+      // 探针结果未知：宿主级未知标记挡住自动领取，人工清除后才恢复。
+      const roundUnknown = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundUnknown);
+      const { markWorkerProbeUnknown, clearWorkerProbeUnknown } = await import("./registry.js");
+      assert.equal(await markWorkerProbeUnknown(nodeId, roundUnknown), true);
+      assert.equal(
+        await claimWorkerHealthProbe(nodeId, 60_000), null,
+        "结果未知后谁都不自动建探针，直到人工确认宿主已结束那次创建",
+      );
+      await clearWorkerProbeUnknown(nodeId);
+      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "人工清除后恢复自动检查");
     } finally {
       await otherDb.end({ timeout: 5 });
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;

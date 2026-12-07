@@ -255,9 +255,10 @@ test("#1339 宿主还有残留探针时不还租约：调度层也要挡住重�
     claimProbe: async () => ({ token: "t", paused: false }),
     apply: async (workerId) => { applied.push(workerId); return "verified"; },
     releaseProbe: async (workerId) => { released.push(workerId); return true; },
+    markUnknown: async () => true,
   });
   assert.equal(count, 0, "没发起检查不计入已验证");
-  assert.deepEqual(released, [], "结果未知必须保留租约，不能因为 verifiable=false 就还掉");
+  assert.deepEqual(released, [], "结果未知不能因为 verifiable=false 就还租约");
   assert.deepEqual(applied, [], "不得改写停派状态");
   resetWorkerHealthProbeStateForTests();
 });
@@ -300,5 +301,23 @@ test("#1339 建完后的复查失败按结果未知处理，不当成 PTY 失败
   assert.equal(result.healthy, false);
   assert.equal(result.outcomeUnknown, true, "查不出重叠就不能说健康宿主坏了");
   assert.equal(result.verifiable, false, "也不得让调度器把这次写成确定失败");
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 结果未知记成宿主级状态，之后不再自动建探针", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const marked: string[] = [];
+  const released: string[] = [];
+  await runPendingWorkerHealthChecks({
+    circuit: { workersNeedingHealthCheck: () => ["worker-a"], forget: () => undefined },
+    probe: async () => ({ healthy: false, verifiable: true, outcomeUnknown: true, reason: "recv reset" }),
+    listPaused: async () => [],
+    claimProbe: async () => ({ token: "t", paused: false }),
+    apply: async () => { throw new Error("结果未知不得写停派"); },
+    releaseProbe: async (workerId) => { released.push(workerId); return true; },
+    markUnknown: async (workerId) => { marked.push(workerId); return true; },
+  });
+  assert.deepEqual(marked, ["worker-a"], "未知必须留成宿主级状态");
+  assert.deepEqual(released, [], "未知不是不可验证，不能顺手还租约");
   resetWorkerHealthProbeStateForTests();
 });

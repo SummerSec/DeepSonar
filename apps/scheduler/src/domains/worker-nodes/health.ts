@@ -17,6 +17,7 @@ import {
   claimWorkerHealthProbe,
   listDispatchPausedWorkerIds,
   listWorkerNodes,
+  markWorkerProbeUnknown,
   releaseWorkerHealthProbe,
   workerApiKey,
   type WorkerHealthOutcome,
@@ -210,6 +211,8 @@ export async function runPendingWorkerHealthChecks(deps: {
   claimProbe?: (workerId: string, leaseMs: number) => Promise<WorkerHealthRound | null>;
   /** 释放本轮探针租约（不改停派状态）。 */
   releaseProbe?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
+  /** 把「创建结果未知」记成宿主级持久状态，宿主给出结束证据前不再自动建探针。 */
+  markUnknown?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
   /** 测试钩子：清空单飞与冷却状态。 */
   resetProbeState?: () => void;
   resumePasses?: number;
@@ -220,6 +223,7 @@ export async function runPendingWorkerHealthChecks(deps: {
   const apply = deps.apply ?? applyWorkerHealthCheck;
   const claimProbe = deps.claimProbe ?? claimWorkerHealthProbe;
   const releaseProbe = deps.releaseProbe ?? releaseWorkerHealthProbe;
+  const markUnknown = deps.markUnknown ?? markWorkerProbeUnknown;
   const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
   const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
   let verified = 0;
@@ -245,7 +249,10 @@ export async function runPendingWorkerHealthChecks(deps: {
     if (result.outcomeUnknown) {
       // 没发起检查（宿主持有残留探针）就不算这一轮验证过；发起但结果未知仍算发过。
       if (!result.verifiable) verified -= 1;
-      console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; keeping lease until it expires`);
+      // 结果未知时既不能判健康也不能判坏：记成宿主级未知，之后不再自动建探针，
+      // 直到人工确认宿主侧已没有那次遗留的探针（clearWorkerProbeUnknown）。
+      const marked = await markUnknown(workerId, round);
+      console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; marked=${marked}（等待人工确认后再恢复自动检查）`);
       continue;
     }
     if (!result.verifiable) {
