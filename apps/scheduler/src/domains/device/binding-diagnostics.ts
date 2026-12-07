@@ -74,6 +74,8 @@ export interface DeviceBindingAttempt {
   status: string;
   state: DeviceBindingState;
   reason: string;
+  /** 失败终态后来怎么恢复的（#1473）；非失败 Attempt 与没有证据时为 null。 */
+  recovery: string | null;
   /** 该 Attempt 的租约显示行（有界窗口内的部分）；分档判定用计数，不用显示窗口。 */
   leases: DeviceBindingLease[];
 }
@@ -114,6 +116,8 @@ export interface DeviceBindingAttemptRow {
   error: string | null;
   /** job_attempts.outcome_json.reason：调度器分类后的终态原因，设备失败码才代表真的调用过 broker。 */
   failure_reason: string | null;
+  /** #1473：这次失败后来是自动重试、人工 rerun 还是没人接手；非失败 Attempt 为 null。 */
+  recovery?: string | null;
 }
 
 function readCanvasRequirement(target: unknown): DeviceRequirement | null {
@@ -272,6 +276,8 @@ export function deriveDeviceBinding(input: DeviceBindingInputs): DeviceBindingDi
       attempt_no: attempt.attempt_no,
       status: attempt.status,
       ...verdict,
+      // 投影要保留调用方算好的恢复来源；不传就如实记 null。
+      recovery: attempt.recovery ?? null,
       leases: display,
     };
   });
