@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   probeWorkerHealth,
+  WORKER_HEALTH_PROBE_LEASE_MS,
+  WORKER_HEALTH_TIMEOUT_MS,
   resetWorkerHealthProbeStateForTests,
   runPendingWorkerHealthChecks,
   WORKER_HEALTH_PROBE_TTL_SECONDS,
@@ -205,4 +207,12 @@ test("#1339 探针沙箱清理失败时保留租约，不让别的调度器接�
   assert.equal(result.outcomeUnknown, true, "清理失败属于结果未知：调用方不得回写、不得清探针租约");
   assert.match(result.reason, /cleanup failed/u);
   resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 探针租约严格长于建沙箱超时加宿主侧沙箱硬期限", () => {
+  const lowerBound = WORKER_HEALTH_TIMEOUT_MS + WORKER_HEALTH_PROBE_TTL_SECONDS * 1_000;
+  assert.ok(
+    WORKER_HEALTH_PROBE_LEASE_MS > lowerBound,
+    `租约 ${WORKER_HEALTH_PROBE_LEASE_MS}ms 必须大于超时加 TTL ${lowerBound}ms：否则租约过期时首个探针可能还在`,
+  );
 });

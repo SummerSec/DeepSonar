@@ -33,7 +33,13 @@ export function resetWorkerHealthProbeStateForTests(): void {
   probesInFlight.clear();
   probeCooldownUntil.clear();
 }
-/** 探针租约：领取到才建探测沙箱；超时未回写则允许别的副本接手。 */
+/**
+ * 探针租约：领取到才建探测沙箱；超时未回写则允许别的副本接手。
+ *
+ * 租约必须**严格大于**「客户端建沙箱超时 + 宿主侧沙箱硬期限」：结果未知时我们保留租约，
+ * 靠的就是这个不等式——接手时最早那个探针沙箱已被宿主按 TTL 回收，不会与新的探针重叠。
+ * 反过来，如果租约比这个下界短，过期就不证明首个探针已消失，不能据此接手。
+ */
 export const WORKER_HEALTH_PROBE_LEASE_MS = 2 * WORKER_HEALTH_PROBE_TTL_SECONDS * 1_000;
 /** 同一宿主同时只允许一个探针，避免调度循环把探针堆起来。 */
 const probesInFlight = new Set<string>();
