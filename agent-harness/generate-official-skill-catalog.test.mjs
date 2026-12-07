@@ -1,0 +1,40 @@
+// #1478：官方目录生成器的打包范围与符号链接拒绝。
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { buildCatalog } from "./generate-official-skill-catalog.mjs";
+
+test("只打包显式登记的模块与 Markdown 文档", () => {
+  const repo = mkdtempSync(join(tmpdir(), "official-catalog-"));
+  const write = (rel, body) => {
+    const full = join(repo, rel);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, body);
+  };
+  try {
+    write("skills/deepsonar-management/SKILL.md", "---\nname: management\n---\n");
+    write("skills/deepsonar-management/references/api.md", "api\n");
+    write("skills/deepsonar-management/scripts/run.py", "print('not bundled')\n");
+    write("skills/unlisted/SKILL.md", "---\nname: unlisted\n---\n");
+    write("skills/deepsonar-rea-cli/SKILL.md", "---\nname: rea\n---\n");
+    const catalog = buildCatalog(repo);
+    assert.deepEqual(catalog.modules.map((module) => module.id), ["skills/deepsonar-management", "skills/deepsonar-rea-cli"], "未登记模块不得进目录");
+    assert.deepEqual(Object.keys(catalog.modules[0].files), ["SKILL.md", "references/api.md"], "脚本等非文档内容不随目录分发");
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("拒绝符号链接", () => {
+  const repo = mkdtempSync(join(tmpdir(), "official-catalog-"));
+  try {
+    mkdirSync(join(repo, "skills/deepsonar-rea-cli"), { recursive: true });
+    writeFileSync(join(repo, "skills/deepsonar-rea-cli/SKILL.md"), "---\nname: rea\n---\n");
+    symlinkSync(join(repo, "skills/deepsonar-rea-cli/SKILL.md"), join(repo, "skills/deepsonar-rea-cli/references-link.md"));
+    assert.throws(() => buildCatalog(repo), /符号链接/u);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
