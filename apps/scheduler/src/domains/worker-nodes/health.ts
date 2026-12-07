@@ -17,6 +17,7 @@ import {
   claimWorkerHealthProbe,
   listDispatchPausedWorkerIds,
   listWorkerNodes,
+  releaseWorkerHealthProbe,
   workerApiKey,
   type WorkerHealthOutcome,
   type WorkerHealthRound,
@@ -128,8 +129,10 @@ export async function probeWorkerHealth(
       : { healthy: true, verifiable: true, reason: `pty probe ok on ${workerId}` };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    // 创建结果未知（超时/取消）时宿主可能已经受理：先冷却，别让调度循环反复堆探针。
-    const outcomeUnknown = !session && (createTimedOut || /TIMEOUT|aborted/iu.test(message));
+    // 没拿到句柄时默认按「结果未知」处理：只有能证明宿主压根没受理的错误才当确定失败。
+    // 连接被重置、响应中途断开（ECONNRESET / socket hang up）都无法证明宿主没建出沙箱。
+    const hostRejected = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN/iu.test(message);
+    const outcomeUnknown = !session && (createTimedOut || !hostRejected);
     if (outcomeUnknown) {
       probeCooldownUntil.set(workerId, Date.now() + WORKER_HEALTH_UNKNOWN_COOLDOWN_MS);
       console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; cooling down ${WORKER_HEALTH_UNKNOWN_COOLDOWN_MS}ms`);
@@ -168,6 +171,8 @@ export async function runPendingWorkerHealthChecks(deps: {
   listPaused?: () => Promise<string[]>;
   apply?: (workerId: string, healthy: boolean, round: WorkerHealthRound, resumePasses: number) => Promise<WorkerHealthOutcome>;
   claimProbe?: (workerId: string, leaseMs: number) => Promise<WorkerHealthRound | null>;
+  /** 释放本轮探针租约（不改停派状态）。 */
+  releaseProbe?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
   /** 测试钩子：清空单飞与冷却状态。 */
   resetProbeState?: () => void;
   resumePasses?: number;
@@ -177,6 +182,7 @@ export async function runPendingWorkerHealthChecks(deps: {
   const listPaused = deps.listPaused ?? listDispatchPausedWorkerIds;
   const apply = deps.apply ?? applyWorkerHealthCheck;
   const claimProbe = deps.claimProbe ?? claimWorkerHealthProbe;
+  const releaseProbe = deps.releaseProbe ?? releaseWorkerHealthProbe;
   const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
   const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
   let verified = 0;
@@ -200,6 +206,8 @@ export async function runPendingWorkerHealthChecks(deps: {
     if (!result.verifiable) {
       verified -= 1;
       console.warn(`[worker-pty-circuit] health check unverifiable worker=${workerId}: ${result.reason}`);
+      // 检查没发起也要还租约，否则这台宿主在本轮窗口内领不到下一次复查。
+      await releaseProbe(workerId, round);
       continue;
     }
     if (result.outcomeUnknown) {

@@ -522,6 +522,14 @@ if (!testDatabaseUrl) {
       });
       assert.equal((await claimWorkerForDispatch())?.id, nodeId, "未停派时可以领单");
 
+      // 未停派的宿主验证通过：只算「验证过了」，并立即释放探针租约，
+      // 否则这台宿主接下来一整个租约窗口都领不到下一次复查。
+      const roundOk = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundOk);
+      assert.equal(roundOk.paused, false);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundOk, 2), "verified");
+      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "未停派宿主验证健康后应能立即再领探针租约");
+
       // 不健康：写入停派（这就是另一个调度器/上一进程看到的状态）。
       const round0 = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(round0);

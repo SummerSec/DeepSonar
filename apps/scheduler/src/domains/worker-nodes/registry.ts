@@ -541,7 +541,7 @@ export async function listDispatchPausedWorkerIds(): Promise<string[]> {
   return rows.map((row) => row.id);
 }
 
-export type WorkerHealthOutcome = "paused" | "resumed" | "counted" | "stale";
+export type WorkerHealthOutcome = "paused" | "resumed" | "counted" | "verified" | "stale";
 
 /** 检查轮次：令牌用于写回 CAS，paused 表示领到时该宿主是否已停派。 */
 export type WorkerHealthRound = { token: string; paused: boolean };
@@ -593,6 +593,11 @@ export async function applyWorkerHealthCheck(
       RETURNING id`;
     return rows.length > 0 ? "paused" : "stale";
   }
+  // 领租约时还没停派：这次通过只算「验证过了」，没有可解除的停派状态。
+  // 也必须清回探针租约，否则该宿主接下来一整个租约窗口都领不到复查。
+  if (!round.paused) {
+    return (await releaseWorkerHealthProbe(workerId, round)) ? "verified" : "stale";
+  }
   const rows = await sql<{ resumed: boolean }[]>`
     UPDATE worker_nodes
        SET dispatch_resume_passes = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN 0 ELSE dispatch_resume_passes + 1 END,
@@ -605,10 +610,27 @@ export async function applyWorkerHealthCheck(
        AND dispatch_check_token = ${round.token}
        AND dispatch_paused_at IS NOT NULL
        AND dispatch_resume_passes + 1 <= ${need}
-    RETURNING dispatch_paused_at IS NULL AS resumed`;
+     RETURNING dispatch_paused_at IS NULL AS resumed`;
   const row = rows[0];
   if (!row) return "stale";
   return row.resumed ? "resumed" : "counted";
+}
+
+/**
+ * 释放本轮探针租约而不改动停派状态（#1339）。
+ *
+ * 用于两种情况：检查没发起（无法验证）、以及宿主本来就没停派却验证通过了。
+ * 不释放的话这台宿主在租约到期前领不到下一次复查。令牌 CAS 保证不会清掉别人领的租约。
+ */
+export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHealthRound): Promise<boolean> {
+  const rows = await sql<{ id: string }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_started_at = NULL,
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
+    RETURNING id`;
+  return rows.length > 0;
 }
 
 /**

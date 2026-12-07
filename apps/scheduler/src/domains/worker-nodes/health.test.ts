@@ -96,6 +96,38 @@ test("#1339 创建失败与超时都判失败，并且照样回收", async () =>
   assert.notEqual(timedOut.outcomeUnknown, true);
 });
 
+test("#1339 没有句柄时只有明确未被受理的错误才算确定失败", async () => {
+  // 响应途中连接被重置：宿主可能已经建出探针沙箱，客户端却拿不到句柄。
+  const reset = await probeWorkerHealth("worker-a", 1_000, {
+    ...baseDeps,
+    createClient: () => fakeClient({ create: async () => { throw new Error("read ECONNRESET"); } }).client,
+  });
+  assert.equal(reset.outcomeUnknown, true, "连接被重置不能当确定失败，调用方不得清探针租约");
+
+  // 连接被拒：请求没被受理，是确定失败，可以立即回写。
+  const refused = await probeWorkerHealth("worker-a", 1_000, {
+    ...baseDeps,
+    createClient: () => fakeClient({ create: async () => { throw new Error("connect ECONNREFUSED 10.0.0.7:18081"); } }).client,
+  });
+  assert.equal(refused.outcomeUnknown, false, "明确未被受理：可以立即回写失败");
+  assert.equal(refused.healthy, false);
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 无法验证时释放本轮探针租约", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const released: string[] = [];
+  await runPendingWorkerHealthChecks({
+    probe: async () => ({ healthy: false, verifiable: false, reason: "no probe image" }),
+    listPaused: async () => ["worker-a"],
+    claimProbe: async () => ({ token: "t", paused: true }),
+    apply: async () => { throw new Error("无法验证不得回写停派状态"); },
+    releaseProbe: async (workerId) => { released.push(workerId); return true; },
+  });
+  assert.deepEqual(released, ["worker-a"], "检查没发起也要还租约，否则这台宿主本轮领不到复查");
+  resetWorkerHealthProbeStateForTests();
+});
+
 test("#1339 没配置探测镜像时如实回无法验证，不伪造健康结论", async () => {
   const result = await probeWorkerHealth("worker-a", 200, { ...baseDeps, probeImage: "" });
   assert.equal(result.healthy, false);
