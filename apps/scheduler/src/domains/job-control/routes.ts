@@ -624,11 +624,11 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const latestAttemptNo = attempts.reduce((max, attempt) => Math.max(max, Number(attempt.attempt_no ?? 0)), 0);
     // #1473：人工 rerun 要按次绑定：一次 rerun 只解释它之后新建的那个 Attempt，
     // 不能把整个 Job 的「有过人工 rerun」广播给每个 Attempt。
-    const reruns = await sql<{ created_at: Date }[]>`
-      SELECT created_at FROM audit_logs
+    const reruns = await sql<{ at: Date }[]>`
+      SELECT at FROM audit_logs
       WHERE resource_id = ${String(job.id)} AND action = 'job.rerun_current'
-      ORDER BY created_at`;
-    const rerunTimes = reruns.map((row) => new Date(row.created_at).getTime());
+      ORDER BY at`;
+    const rerunTimes = reruns.map((row) => new Date(row.at).getTime());
     const manualRerunAfter = new Map<string, boolean>();
     const ascending = [...attempts].sort((left, right) => Number(left.attempt_no) - Number(right.attempt_no));
     for (const [index, attempt] of ascending.slice(0, -1).entries()) {
