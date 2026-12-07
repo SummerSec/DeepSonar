@@ -77,7 +77,9 @@ if (testDatabaseUrl) {
         method: "GET", url: `/jobs/${jobId}`, headers: { authorization: `Bearer ${token.plaintext}` },
       });
       assert.equal(response.statusCode, 200);
-      const attempts = (response.json().attempts as Array<Record<string, unknown>>)
+      // recovery 是 device_binding 下的按 Attempt 投影；顶层 attempts 是原始行，没有这个字段。
+      const payload = response.json() as { device_binding?: { attempts?: Array<Record<string, unknown>> } };
+      const attempts = (payload.device_binding?.attempts ?? [])
         .map((attempt) => [Number(attempt.attempt_no), attempt.status, attempt.recovery])
         .sort((left, right) => Number(left[0]) - Number(right[0]));
       assert.deepEqual(attempts, [
