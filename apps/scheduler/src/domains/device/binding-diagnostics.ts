@@ -350,6 +350,8 @@ export async function readDeviceBindingDiagnostics(
       status: string;
       error: string | null;
       failure_reason: string | null;
+      /** #1473：调用方算好的恢复来源，投影要原样带出去。 */
+      recovery?: string | null;
     }>;
   },
 ): Promise<DeviceBindingDiagnostics> {
@@ -376,6 +378,7 @@ export async function readDeviceBindingDiagnostics(
       status: attempt.status,
       error: attempt.error,
       failure_reason: attempt.failure_reason,
+      recovery: attempt.recovery ?? null,
     }))
     .slice(0, DEVICE_BINDING_ATTEMPT_CAP);
   // 分档判定按 Attempt 计数：全量 GROUP BY，不受 32 条显示窗口取舍影响。
