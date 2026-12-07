@@ -663,6 +663,38 @@ export async function markWorkerProbeUnknown(workerId: string, round: WorkerHeal
   return true;
 }
 
+/** 只读：这台宿主的探针轮次状态，供维护者判断卡在哪一轮（#1339）。 */
+export async function readWorkerProbeState(workerId: string): Promise<{
+  worker_id: string;
+  check_token: string;
+  probe_started_at: Date | null;
+  probe_attempted_at: Date | null;
+  probe_unknown_at: Date | null;
+  paused_at: Date | null;
+  pause_reason: string | null;
+  resume_passes: number;
+} | null> {
+  const [row] = await sql<{
+    id: string; dispatch_check_token: string; dispatch_probe_started_at: Date | null;
+    dispatch_probe_attempted_at: Date | null; dispatch_probe_unknown_at: Date | null;
+    dispatch_paused_at: Date | null; dispatch_pause_reason: string | null; dispatch_resume_passes: number;
+  }[]>`
+    SELECT id, dispatch_check_token, dispatch_probe_started_at, dispatch_probe_attempted_at,
+           dispatch_probe_unknown_at, dispatch_paused_at, dispatch_pause_reason, dispatch_resume_passes
+      FROM worker_nodes WHERE id = ${workerId}`;
+  if (!row) return null;
+  return {
+    worker_id: row.id,
+    check_token: String(row.dispatch_check_token),
+    probe_started_at: row.dispatch_probe_started_at,
+    probe_attempted_at: row.dispatch_probe_attempted_at,
+    probe_unknown_at: row.dispatch_probe_unknown_at,
+    paused_at: row.dispatch_paused_at,
+    pause_reason: row.dispatch_pause_reason,
+    resume_passes: row.dispatch_resume_passes,
+  };
+}
+
 /**
  * 清掉滞留的探针轮次（#1339）：结果未知，或创建已发出但进程崩了、连未知都没来得及写。
  * 只能由人工/维护流程在确认宿主侧已没有遗留探针后调用。

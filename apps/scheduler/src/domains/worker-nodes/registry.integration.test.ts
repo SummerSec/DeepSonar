@@ -616,6 +616,14 @@ if (!testDatabaseUrl) {
       );
       // 进程崩在 create 之后、写未知之前：只有 attempted 有值，维护流程也必须能看见并处理。
       assert.equal(await clearWorkerProbeUnknown(nodeId, "999999"), false);
+      // 只读入口要能看到卡在哪一轮，维护者据此判断能否清理。
+      const { readWorkerProbeState } = await import("./registry.js");
+      const stuck = await readWorkerProbeState(nodeId);
+      assert.ok(stuck, "worker 存在时必须返回状态");
+      assert.ok(stuck!.probe_attempted_at, "已发起未写回的轮次必须可见");
+      assert.equal(stuck!.probe_unknown_at, null);
+      assert.equal(stuck!.check_token, roundSent.token);
+      assert.equal(await readWorkerProbeState("wn-missing"), null);
       assert.equal(await clearWorkerProbeUnknown(nodeId, roundSent.token), true);
       assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "确认宿主已结束之后恢复自动检查");
     } finally {
