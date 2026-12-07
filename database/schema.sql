@@ -2524,7 +2524,7 @@ $instructions$),
   - 人工：`{"summary":"需要生产只读账号才能复现","verdict":"needs_human"}`
 - verify 不使用 `request_human`：遇到必要人工授权、凭据、业务判断或高风险阻塞时，调用 `mark_job_done({"summary":"阻塞点、已有证据和所需人工动作","verdict":"needs_human"})` 收口 Finding。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
 $instructions$),
   ('report', $instructions$
 ### 长期职责
@@ -2550,7 +2550,7 @@ $instructions$),
 - 报告完成后只调用一次 `mark_job_done`，`summary` 最多 8192 UTF-8 字节。能容纳时提交完整 Markdown 正文，使用「已确认」「已排除」「未证实」「待人工确认」「未自动验证（严重度策略）」二级标题，保留精确 Finding ID；不能容纳时提交有界摘要，由 Scheduler 生成完整确定性模板，保留全部 Finding 与数值口径。
 - 输入中的业务背景或披露口径不足时，在报告中如实列为限制；report 不使用 `request_human`，也不因此改变 Finding 状态。
 
-平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
+平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。
 $instructions$)
 ) AS templates(name, instructions) ON templates.name = r.name
 WHERE r.builtin = true;
