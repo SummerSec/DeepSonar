@@ -664,8 +664,9 @@ export async function markWorkerProbeUnknown(workerId: string, round: WorkerHeal
 }
 
 /**
- * 清掉「探针结果未知」标记（#1339）。只能由人工/维护流程在确认宿主侧已没有遗留探针后调用。
- * 必须带上人工核对时的轮次令牌：迟到的旧清除不能抹掉下一轮未知。
+ * 清掉滞留的探针轮次（#1339）：结果未知，或创建已发出但进程崩了、连未知都没来得及写。
+ * 只能由人工/维护流程在确认宿主侧已没有遗留探针后调用。
+ * 必须带上人工核对时的轮次令牌：迟到的旧清除不能抹掉下一轮。
  */
 export async function clearWorkerProbeUnknown(workerId: string, expectedToken: string): Promise<boolean> {
   const rows = await sql<{ id: string }[]>`
@@ -676,7 +677,7 @@ export async function clearWorkerProbeUnknown(workerId: string, expectedToken: s
            dispatch_check_token = dispatch_check_token + 1,
            updated_at = now()
      WHERE id = ${workerId}
-       AND dispatch_probe_unknown_at IS NOT NULL
+       AND (dispatch_probe_unknown_at IS NOT NULL OR dispatch_probe_attempted_at IS NOT NULL)
        AND dispatch_check_token = ${expectedToken}
     RETURNING id`;
   return rows.length > 0;

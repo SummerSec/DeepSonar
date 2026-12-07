@@ -614,8 +614,10 @@ if (!testDatabaseUrl) {
         await claimWorkerHealthProbe(nodeId, 1), null,
         "已发出的创建请求过期后不证明宿主没有沙箱，必须人工确认",
       );
-      assert.equal(await markWorkerProbeUnknown(nodeId, roundSent), true);
+      // 进程崩在 create 之后、写未知之前：只有 attempted 有值，维护流程也必须能看见并处理。
+      assert.equal(await clearWorkerProbeUnknown(nodeId, "999999"), false);
       assert.equal(await clearWorkerProbeUnknown(nodeId, roundSent.token), true);
+      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "确认宿主已结束之后恢复自动检查");
     } finally {
       await otherDb.end({ timeout: 5 });
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
