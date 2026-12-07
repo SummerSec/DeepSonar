@@ -169,6 +169,7 @@ GET /terminal-ws
 GET /tokens
 GET /users
 GET /workers
+GET /workers/:id/probe-state
 GET /ws
 HEAD /gateway/*
 OPTIONS /gateway/*
@@ -430,6 +431,7 @@ GET /skill-sources/{id}
 GET /tokens
 GET /users
 GET /workers
+GET /workers/{id}/probe-state
 PATCH /agent-roles/{id}
 PATCH /canvases/{id}/facts/{nodeId}/verification
 PATCH /credentials/{id}

@@ -452,6 +452,13 @@ const OPS: Op[] = [
     tags: ["Runtime"],
   },
   {
+    method: "get",
+    path: "/workers/{id}/probe-state",
+    summary: "只读：该宿主探针轮次状态（当前令牌、已发起/未知时刻、停派状态），用于人工确认是否可解锁",
+    scope: "admin",
+    tags: ["Runtime"],
+  },
+  {
     method: "post",
     path: "/workers/register",
     summary: "Worker 持 bootstrap 与升级准入凭据注册；同 identity 重登记必须验证原节点 token 并保留租约",
