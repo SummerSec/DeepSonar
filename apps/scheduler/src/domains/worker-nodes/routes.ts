@@ -131,6 +131,13 @@ export function registerWorkerNodeRoutes(app: FastifyInstance): void {
   // #1339：只读。维护者要能看到这台宿主卡在哪一轮（未知/已发起未写回/停派），
   // 才有办法判断是否该清理；清理入口是另一个决定，不在这里顺手开放。
   app.get("/workers/:id/probe-state", async (req, reply) => {
+    // 宿主是平台级资源：项目限定 token 即使带 admin scope 也不能读（否则相当于越出项目边界）。
+    if (req.actor?.projectId) {
+      return reply.code(403).send({
+        error: "该接口只对未绑定项目的运维管理员开放",
+        error_code: "PLATFORM_ADMIN_REQUIRED",
+      });
+    }
     const { id } = req.params as { id: string };
     const state = await readWorkerProbeState(id);
     if (!state) return reply.code(404).send({ error: "worker not found", error_code: "WORKER_NOT_FOUND" });
