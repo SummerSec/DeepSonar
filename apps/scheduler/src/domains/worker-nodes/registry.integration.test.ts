@@ -528,7 +528,10 @@ if (!testDatabaseUrl) {
       assert.ok(roundOk);
       assert.equal(roundOk.paused, false);
       assert.equal(await applyWorkerHealthCheck(nodeId, true, roundOk, 2), "verified");
-      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "未停派宿主验证健康后应能立即再领探针租约");
+      const roundAgain = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundAgain, "未停派宿主验证健康后应能立即再领探针租约");
+      // 再用一次健康结果把这份租约还回去，后面的用例才能接着领。
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundAgain, 2), "verified");
 
       // 不健康：写入停派（这就是另一个调度器/上一进程看到的状态）。
       const round0 = await claimWorkerHealthProbe(nodeId, 60_000);
