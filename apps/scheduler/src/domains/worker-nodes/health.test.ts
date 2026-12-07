@@ -243,3 +243,40 @@ test("#1339 查不出宿主上是否还有探针时同样不新建", async () =>
   assert.equal(result.outcomeUnknown, true, "无法确认结束就不能当已结束");
   resetWorkerHealthProbeStateForTests();
 });
+
+test("#1339 宿主还有残留探针时不还租约：调度层也要挡住重复新建", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const released: string[] = [];
+  const applied: string[] = [];
+  const count = await runPendingWorkerHealthChecks({
+    circuit: { workersNeedingHealthCheck: () => ["worker-a"], forget: () => undefined },
+    probe: async () => ({ healthy: false, verifiable: false, outcomeUnknown: true, reason: "宿主上仍有 1 个未结束的探针沙箱" }),
+    listPaused: async () => [],
+    claimProbe: async () => ({ token: "t", paused: false }),
+    apply: async (workerId) => { applied.push(workerId); return "verified"; },
+    releaseProbe: async (workerId) => { released.push(workerId); return true; },
+  });
+  assert.equal(count, 0, "没发起检查不计入已验证");
+  assert.deepEqual(released, [], "结果未知必须保留租约，不能因为 verifiable=false 就还掉");
+  assert.deepEqual(applied, [], "不得改写停派状态");
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 建完之后发现多个探针沙箱：有更早请求迟到，不据此判定", async () => {
+  resetWorkerHealthProbeStateForTests();
+  let calls = 0;
+  const client = {
+    list: async () => {
+      calls += 1;
+      return calls === 1 ? [] : [{ resourceId: "a" }, { resourceId: "b" }];
+    },
+    create: async () => ({
+      runAsync: async () => ptyHandle("process_exit"),
+      kill: async () => undefined,
+      close: async () => undefined,
+    }),
+  };
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => client as never });
+  assert.equal(result.outcomeUnknown, true, "重叠时必须保留租约、不写停派");
+  resetWorkerHealthProbeStateForTests();
+});

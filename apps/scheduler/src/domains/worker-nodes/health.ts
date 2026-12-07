@@ -124,6 +124,8 @@ export async function probeWorkerHealth(
   const timer = setTimeout(() => { createTimedOut = true; controller.abort(); }, timeoutMs);
   let session: Awaited<ReturnType<typeof client.create>> | undefined;
   let cleanupFailed = false;
+  /** 建完后发现宿主上有多个探针沙箱：说明有更早的请求迟到了。 */
+  let overlappingProbes = 0;
   let outcome: WorkerHealthProbe;
   try {
     session = await withTimeout(client.create({
@@ -140,6 +142,9 @@ export async function probeWorkerHealth(
       volumes: [],
       signal: controller.signal,
     }), timeoutMs, "WORKER_HEALTH_CREATE");
+    // 建完之后再数一次：旧请求若在我们查空之后才落地，这里会看到两个探针沙箱。
+    const live = await withTimeout(client.list({ jobId: PROBE_JOB_META }), timeoutMs, "WORKER_HEALTH_RELIST");
+    overlappingProbes = live.length > 1 ? live.length : 0;
     const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
     await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
     const termination = handle.getTerminationDiagnostic?.()?.termination;
@@ -170,6 +175,9 @@ export async function probeWorkerHealth(
   // 探针沙箱没清掉时不能回写：保留租约，等它到期再让别人接手，别在残留沙箱旁边再建一个。
   if (cleanupFailed) {
     return { ...outcome, outcomeUnknown: true, reason: `${outcome.reason} (probe sandbox cleanup failed)` };
+  }
+  if (overlappingProbes > 1) {
+    return { healthy: false, verifiable: false, outcomeUnknown: true, reason: `宿主上出现 ${overlappingProbes} 个探针沙箱：有更早的请求迟到了，本轮不据此判定` };
   }
   return outcome;
 }
@@ -222,16 +230,19 @@ export async function runPendingWorkerHealthChecks(deps: {
     } finally {
       probesInFlight.delete(workerId);
     }
+    // 顺序要紧：outcomeUnknown 先判。宿主可能还有未结束的探针时，这一轮**没发起**检查
+    // （verifiable=false），但租约必须保留——先走不可验证分支会把租约还掉，别的副本立刻重试。
+    if (result.outcomeUnknown) {
+      // 没发起检查（宿主持有残留探针）就不算这一轮验证过；发起但结果未知仍算发过。
+      if (!result.verifiable) verified -= 1;
+      console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; keeping lease until it expires`);
+      continue;
+    }
     if (!result.verifiable) {
       verified -= 1;
       console.warn(`[worker-pty-circuit] health check unverifiable worker=${workerId}: ${result.reason}`);
       // 检查没发起也要还租约，否则这台宿主在本轮窗口内领不到下一次复查。
       await releaseProbe(workerId, round);
-      continue;
-    }
-    if (result.outcomeUnknown) {
-      // 结果未知：保留探针租约（不能被别的副本立刻重复创建），也不改写停派状态。
-      console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; keeping lease until it expires`);
       continue;
     }
     const outcome = await apply(workerId, result.healthy, round, resumePasses);
