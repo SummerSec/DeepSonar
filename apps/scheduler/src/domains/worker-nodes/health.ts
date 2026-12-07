@@ -43,6 +43,8 @@ export function resetWorkerHealthProbeStateForTests(): void {
 export const WORKER_HEALTH_PROBE_LEASE_MS = 2 * WORKER_HEALTH_PROBE_TTL_SECONDS * 1_000;
 /** 同一宿主同时只允许一个探针，避免调度循环把探针堆起来。 */
 const probesInFlight = new Set<string>();
+/** 探针沙箱的宿主侧标记值：按它反查残留探针。 */
+const PROBE_JOB_META = "pty-health-probe";
 const probeCooldownUntil = new Map<string, number>();
 
 export type WorkerHealthProbe = {
@@ -105,6 +107,17 @@ export async function probeWorkerHealth(
     protocol: node.protocol,
     useServerProxy: true,
   });
+  // 宿主侧终态证据：建之前先看这台宿主上还有没有没结束的探针沙箱（上一轮超时后残留、
+  // 或别的副本刚建的）。有就不建第二个；查不出来也一样不建——「没确认结束」不能当「已结束」。
+  try {
+    const leftovers = await withTimeout(client.list({ jobId: PROBE_JOB_META }), timeoutMs, "WORKER_HEALTH_LIST");
+    if (leftovers.length > 0) {
+      return { healthy: false, verifiable: false, outcomeUnknown: true, reason: `宿主上仍有 ${leftovers.length} 个未结束的探针沙箱，本轮不新建` };
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { healthy: false, verifiable: false, outcomeUnknown: true, reason: `无法确认宿主上是否仍有探针沙箱：${message}` };
+  }
   const controller = new AbortController();
   // 计时器自己记一笔：靠错误文案判断「是否超时」不可靠（AbortError 文案随运行时变化）。
   let createTimedOut = false;
@@ -118,8 +131,8 @@ export async function probeWorkerHealth(
       env: {},
       metadata: {
         "deepsonar.probe": "pty-health",
-        [OPENSANDBOX_JOB_META]: "pty-health-probe",
-        [OPENSANDBOX_ATTEMPT_META]: "pty-health-probe",
+        [OPENSANDBOX_JOB_META]: PROBE_JOB_META,
+        [OPENSANDBOX_ATTEMPT_META]: PROBE_JOB_META,
       },
       resource: { cpu: "500m", memory: "256Mi" },
       timeoutSeconds: WORKER_HEALTH_PROBE_TTL_SECONDS,

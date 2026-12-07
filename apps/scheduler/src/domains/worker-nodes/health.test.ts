@@ -26,7 +26,7 @@ function fakeClient(overrides: {
   const created: unknown[] = [];
   const destroyed: string[] = [];
   const client = {
-    list: async () => { throw new Error("探针不得看沙箱列表"); },
+    list: async () => [] as unknown[],
     connect: async () => { throw new Error("探针不得借用业务沙箱"); },
     create: overrides.create ?? (async (input: unknown) => {
       created.push(input);
@@ -196,6 +196,7 @@ test("#1339 同一宿主同时只允许一个探针在飞", async () => {
 test("#1339 探针沙箱清理失败时保留租约，不让别的调度器接着建探针", async () => {
   resetWorkerHealthProbeStateForTests();
   const client = {
+    list: async () => [] as unknown[],
     create: async () => ({
       runAsync: async () => ptyHandle("process_exit"),
       kill: async () => { throw new Error("destroy failed"); },
@@ -215,4 +216,30 @@ test("#1339 探针租约严格长于建沙箱超时加宿主侧沙箱硬期限",
     WORKER_HEALTH_PROBE_LEASE_MS > lowerBound,
     `租约 ${WORKER_HEALTH_PROBE_LEASE_MS}ms 必须大于超时加 TTL ${lowerBound}ms：否则租约过期时首个探针可能还在`,
   );
+});
+
+test("#1339 宿主上还有未结束的探针沙箱时不新建第二个", async () => {
+  resetWorkerHealthProbeStateForTests();
+  let created = 0;
+  const client = {
+    list: async () => [{ resourceId: "sandbox-old", jobId: "pty-health-probe", attemptId: "pty-health-probe", state: "running" }],
+    create: async () => { created += 1; throw new Error("不该走到这里"); },
+  };
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => client as never });
+  assert.equal(created, 0, "宿主还没确认结束就不能再建探针");
+  assert.equal(result.outcomeUnknown, true, "保留租约，等宿主自己回收");
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 查不出宿主上是否还有探针时同样不新建", async () => {
+  resetWorkerHealthProbeStateForTests();
+  let created = 0;
+  const client = {
+    list: async () => { throw new Error("list unavailable"); },
+    create: async () => { created += 1; throw new Error("不该走到这里"); },
+  };
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => client as never });
+  assert.equal(created, 0);
+  assert.equal(result.outcomeUnknown, true, "无法确认结束就不能当已结束");
+  resetWorkerHealthProbeStateForTests();
 });
