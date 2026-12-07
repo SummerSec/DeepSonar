@@ -1,18 +1,19 @@
 /**
- * #1478：随发行版携带的官方 Skill 目录的格式与完整性校验。
+ * #1478：随发行版携带的官方 Skill 目录的格式与内容摘要校验。
  *
- * 只做「这份目录能不能被信任为本次发行的一部分」：
- * - schema / publisher / channel 必须是固定的发行口径（不接受 main、可编辑 URL、同名仓库自称）；
- * - 每个模块的文件内容重新求摘要，必须与模块 sha256 一致；
- * - 整份目录的 content_hash 必须与模块列表一致。
+ * 这里只证明**结构与摘要自洽**：schema/publisher/channel 是固定的发行口径字符串，
+ * 每个模块的文件内容与元数据能对上 sha256，整份目录能对上 content_hash。它**不能**
+ * 证明这份目录真的来自官方发布渠道——任意伪造但自洽的 JSON 同样能通过；来源证明要靠
+ * 随已验证镜像打包的只读产物或发布清单摘要，本片不提供。
  *
- * 是否允许自动发布、要不要覆盖已有停用/撤销状态，不在这里判断：
- * 那属于 skill_sources 的生命周期，必须尊重既有 trust/revocation 状态。
+ * 「内容没被改过」与「来自官方发布」是两个结论，调用方不得把前者当成后者。
+ * 是否允许自动发布、要不要覆盖已有停用/撤销状态，也不在这里判断：那属于
+ * skill_sources 的生命周期，必须尊重既有 trust/revocation 状态。
  */
 import { createHash } from "node:crypto";
 
 export const OFFICIAL_CATALOG_SCHEMA = "deepsonar.official-skill-catalog/1";
-/** 只有这个发布者带着 release 渠道才算官方目录。 */
+/** 目录自报的发布方；只是格式字段，不是签名。 */
 export const OFFICIAL_CATALOG_PUBLISHER = "DeepSonar-Skills";
 
 export interface OfficialCatalogModule {
@@ -40,15 +41,37 @@ export type OfficialCatalogResult =
 
 const SHA256 = /^[0-9a-f]{64}$/u;
 
-export function moduleDigest(files: Record<string, string>): string {
-  const canonical = Object.keys(files).sort().map((path) => `${path}\u0000${files[path]}`).join("\u0000");
+/** 模块摘要覆盖影响解释的元数据与文件内容；只算内容会让篡改 kind/name 逃过校验。 */
+export function moduleDigest(module: Pick<OfficialCatalogModule, "id" | "kind" | "plugin" | "name" | "description" | "files">): string {
+  const canonical = [
+    module.id,
+    module.kind,
+    module.plugin,
+    module.name,
+    module.description,
+    ...Object.keys(module.files).sort().map((path) => `${path}\u0000${module.files[path]}`),
+  ].join("\u0000");
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-function catalogDigest(modules: readonly OfficialCatalogModule[]): string {
-  return createHash("sha256")
-    .update(modules.map((module) => `${module.id}\u0000${module.sha256}`).join("\u0000"))
-    .digest("hex");
+/** 目录摘要覆盖 schema/publisher/channel/version 与每个模块的元数据和摘要。 */
+function catalogDigest(catalog: Pick<OfficialCatalog, "schema" | "publisher" | "channel" | "version" | "modules">): string {
+  const canonical = [
+    catalog.schema,
+    catalog.publisher,
+    catalog.channel,
+    String(catalog.version),
+    ...catalog.modules.map((module) =>
+      [module.id, module.kind, module.plugin, module.name, module.description, module.sha256].join("\u0000")),
+  ].join("\u0000");
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+/** 文件键必须是模块内相对路径：拒绝空串、绝对路径、反斜杠、NUL 与 `..` 穿越。 */
+function safeRelativePath(path: string): boolean {
+  if (!path || path.length > 256 || path.includes("\\") || path.includes("\u0000")) return false;
+  if (path.startsWith("/") || /^[a-z]:/iu.test(path)) return false;
+  return path.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
 export function parseOfficialCatalog(value: unknown): OfficialCatalogResult {
@@ -78,12 +101,11 @@ export function parseOfficialCatalog(value: unknown): OfficialCatalogResult {
     const files = module.files as Record<string, unknown>;
     const contents: Record<string, string> = {};
     for (const [path, content] of Object.entries(files)) {
+      if (!safeRelativePath(path)) return { ok: false, reason: "module_file_path_unsafe" };
       if (typeof content !== "string") return { ok: false, reason: "module_file_not_text" };
       contents[path] = content;
     }
-    // 内容被改过就与摘要对不上：不接受「摘要正确但文件被替换」的目录。
-    if (moduleDigest(contents) !== module.sha256) return { ok: false, reason: "module_digest_mismatch" };
-    modules.push({
+    const parsed: OfficialCatalogModule = {
       id: module.id,
       kind: module.kind,
       plugin: typeof module.plugin === "string" ? module.plugin : "(root)",
@@ -91,18 +113,19 @@ export function parseOfficialCatalog(value: unknown): OfficialCatalogResult {
       description: typeof module.description === "string" ? module.description : "",
       files: contents,
       sha256: module.sha256,
-    });
+    };
+    // 内容或元数据被改过就与摘要对不上：不接受「摘要正确但文件/字段被替换」的目录。
+    if (moduleDigest(parsed) !== parsed.sha256) return { ok: false, reason: "module_digest_mismatch" };
+    modules.push(parsed);
   }
-  if (catalogDigest(modules) !== catalog.content_hash) return { ok: false, reason: "catalog_digest_mismatch" };
-  return {
-    ok: true,
-    catalog: {
-      schema: OFFICIAL_CATALOG_SCHEMA,
-      publisher: OFFICIAL_CATALOG_PUBLISHER,
-      channel: "release",
-      version: Number(catalog.version),
-      content_hash: catalog.content_hash,
-      modules,
-    },
+  const parsedCatalog: OfficialCatalog = {
+    schema: OFFICIAL_CATALOG_SCHEMA,
+    publisher: OFFICIAL_CATALOG_PUBLISHER,
+    channel: "release",
+    version: Number(catalog.version),
+    content_hash: catalog.content_hash,
+    modules,
   };
+  if (catalogDigest(parsedCatalog) !== parsedCatalog.content_hash) return { ok: false, reason: "catalog_digest_mismatch" };
+  return { ok: true, catalog: parsedCatalog };
 }

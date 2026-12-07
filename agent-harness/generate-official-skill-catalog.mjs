@@ -2,12 +2,17 @@
 /**
  * #1478 第一片：生成随发行版携带的官方 Skill 目录。
  *
- * 目录内容取自本仓库自带的 skills/ 与 .agents/skills/（发布审核过的低风险内容），
- * 每个模块带文件内容与 sha256，整份目录再带一个 content_hash。校验逻辑在
- * apps/scheduler/src/domains/skill-source/official-catalog.ts，两边必须一致。
+ * 这一片只交付「格式 + 内容摘要自洽」：目录能证明文件没被改过，**不能**证明它来自
+ * 官方发布渠道（publisher/channel 是静态字符串，不是签名或发布记录）。目录也还没打进
+ * Scheduler 镜像，运行时读不到它。
+ *
+ * 打包范围是显式白名单：只收 {@link MODULES} 里登记的模块目录，且每个模块只收
+ * {@link BUNDLED} 匹配的文档（`SKILL.md` 与 `references/*.md`）。脚本等可执行内容
+ * 不随目录分发，要分发得单独审核后走发行产物。
+ * 校验逻辑在 apps/scheduler/src/domains/skill-source/official-catalog.ts，两边必须一致。
  */
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,69 +20,80 @@ export const SCHEMA = "deepsonar.official-skill-catalog/1";
 export const PUBLISHER = "DeepSonar-Skills";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
-/**
- * 只收面向使用者的技能目录：`.agents/skills/` 是仓库自身的维护用指令
- * （文档同步、发布检查等），不属于随发行版交付的能力，不进官方目录。
- */
-const ROOTS = ["skills"];
+/** 进入官方目录的模块目录（相对仓库根）。新增模块必须在这里显式登记。 */
+const MODULES = ["skills/deepsonar-management", "skills/deepsonar-rea-cli"];
+/** 每个模块只收这些文件：Markdown 文档，不含脚本。 */
+const BUNDLED = /^(?:SKILL\.md|references\/[A-Za-z0-9._-]+\.md)$/u;
 
 function walk(dir, base, out = []) {
   for (const name of readdirSync(dir).sort()) {
     const full = join(dir, name);
-    if (statSync(full).isDirectory()) walk(full, base, out);
+    const stat = lstatSync(full);
+    if (stat.isSymbolicLink()) throw new Error(`官方目录不接受符号链接：${relative(base, full)}`);
+    if (stat.isDirectory()) walk(full, base, out);
     else out.push(relative(base, full).replaceAll("\\", "/"));
   }
   return out;
 }
 
-/** 一个模块内所有文件按路径排序后的规范化文本；摘要只依赖内容与路径。 */
-export function moduleDigest(files) {
-  const canonical = Object.keys(files).sort().map((path) => `${path}\u0000${files[path]}`).join("\u0000");
+/** 模块摘要覆盖影响解释的元数据与全部文件内容；只依赖内容不够，篡改 kind/name 也得被发现。 */
+export function moduleDigest(module) {
+  const canonical = [
+    module.id,
+    module.kind,
+    module.plugin,
+    module.name,
+    module.description,
+    ...Object.keys(module.files).sort().map((path) => `${path}\u0000${module.files[path]}`),
+  ].join("\u0000");
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+/** 目录摘要覆盖 schema/publisher/channel/version 与每个模块的元数据和摘要。 */
+export function catalogDigest(catalog) {
+  const canonical = [
+    catalog.schema,
+    catalog.publisher,
+    catalog.channel,
+    String(catalog.version),
+    ...catalog.modules.map((module) =>
+      [module.id, module.kind, module.plugin, module.name, module.description, module.sha256].join("\u0000")),
+  ].join("\u0000");
   return createHash("sha256").update(canonical).digest("hex");
 }
 
 export function buildCatalog(repo = REPO) {
   const modules = [];
-  for (const root of ROOTS) {
-    const absRoot = join(repo, root);
-    let entries;
+  for (const id of MODULES) {
+    const dir = join(repo, id);
+    let stat;
     try {
-      entries = readdirSync(absRoot).sort();
+      stat = lstatSync(dir);
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      const dir = join(absRoot, entry);
-      if (!statSync(dir).isDirectory()) continue;
-      const files = {};
-      for (const rel of walk(dir, dir)) files[rel] = readFileSync(join(dir, rel), "utf8");
-      if (!files["SKILL.md"]) continue;
-      const head = files["SKILL.md"];
-      const name = /^name:\s*(.+)$/mu.exec(head)?.[1]?.trim() ?? entry;
-      const description = /^description:\s*(.+)$/mu.exec(head)?.[1]?.trim() ?? "";
-      modules.push({
-        id: `${root}/${entry}`,
-        kind: "skill",
-        plugin: "(root)",
-        name,
-        description,
-        files,
-        sha256: moduleDigest(files),
-      });
+    if (stat.isSymbolicLink()) throw new Error(`官方目录不接受符号链接：${id}`);
+    if (!stat.isDirectory()) continue;
+    const files = {};
+    for (const rel of walk(dir, dir)) {
+      if (!BUNDLED.test(rel)) continue;
+      files[rel] = readFileSync(join(dir, rel), "utf8");
     }
+    if (!files["SKILL.md"]) continue;
+    const head = files["SKILL.md"];
+    const module = {
+      id,
+      kind: "skill",
+      plugin: "(root)",
+      name: /^name:\s*(.+)$/mu.exec(head)?.[1]?.trim() ?? id,
+      description: /^description:\s*(.+)$/mu.exec(head)?.[1]?.trim() ?? "",
+      files,
+    };
+    modules.push({ ...module, sha256: moduleDigest(module) });
   }
   modules.sort((left, right) => left.id.localeCompare(right.id));
-  const contentHash = createHash("sha256")
-    .update(modules.map((module) => `${module.id}\u0000${module.sha256}`).join("\u0000"))
-    .digest("hex");
-  return {
-    schema: SCHEMA,
-    publisher: PUBLISHER,
-    channel: "release",
-    version: 1,
-    content_hash: contentHash,
-    modules,
-  };
+  const catalog = { schema: SCHEMA, publisher: PUBLISHER, channel: "release", version: 1, modules };
+  return { ...catalog, content_hash: catalogDigest(catalog) };
 }
 
 const invokedDirectly = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
