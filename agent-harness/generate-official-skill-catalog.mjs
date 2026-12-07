@@ -36,29 +36,33 @@ function walk(dir, base, out = []) {
   return out;
 }
 
-/** 模块摘要覆盖影响解释的元数据与全部文件内容；只依赖内容不够，篡改 kind/name 也得被发现。 */
+/**
+ * 摘要的规范编码：结构化 JSON，字段顺序固定；不能改成 NUL 拼接（自由文本可含 NUL，
+ * 拼接后字段边界不唯一）。apps/scheduler/src/domains/skill-source/official-catalog.ts
+ * 必须有逐字节一致的实现。
+ */
 export function moduleDigest(module) {
-  const canonical = [
+  const canonical = JSON.stringify([
     module.id,
     module.kind,
     module.plugin,
     module.name,
     module.description,
-    ...Object.keys(module.files).sort().map((path) => `${path}\u0000${module.files[path]}`),
-  ].join("\u0000");
+    Object.keys(module.files).sort().map((path) => [path, module.files[path]]),
+  ]);
   return createHash("sha256").update(canonical).digest("hex");
 }
 
 /** 目录摘要覆盖 schema/publisher/channel/version 与每个模块的元数据和摘要。 */
 export function catalogDigest(catalog) {
-  const canonical = [
+  const canonical = JSON.stringify([
     catalog.schema,
     catalog.publisher,
     catalog.channel,
-    String(catalog.version),
-    ...catalog.modules.map((module) =>
-      [module.id, module.kind, module.plugin, module.name, module.description, module.sha256].join("\u0000")),
-  ].join("\u0000");
+    catalog.version,
+    catalog.modules.map((module) =>
+      [module.id, module.kind, module.plugin, module.name, module.description, module.sha256]),
+  ]);
   return createHash("sha256").update(canonical).digest("hex");
 }
 

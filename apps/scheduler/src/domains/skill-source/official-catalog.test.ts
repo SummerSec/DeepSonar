@@ -80,3 +80,16 @@ test("#1478 文件键必须是模块内相对路径", () => {
     assert.equal(result.reason, "module_file_path_unsafe", path);
   }
 });
+
+test("#1478 摘要编码不接受字段边界混用：自由文本里的 NUL 不能让两份不同内容算出同一摘要", () => {
+  const base = { id: "m", kind: "skill" as const, plugin: "(root)", name: "n", description: "d" };
+  const left = moduleDigest({ ...base, files: { "a.md": "x\u0000b.md\u0000y" } });
+  const right = moduleDigest({ ...base, files: { "a.md": "x", "b.md": "y" } });
+  assert.notEqual(left, right, "NUL 拼接会把这两份不同内容算成同一份字节");
+  const catalog = bundled();
+  catalog.modules[0]!.files["SKILL.md"] = `${catalog.modules[0]!.files["SKILL.md"]}\u0000`;
+  const result = parseOfficialCatalog(catalog);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.reason, "module_digest_mismatch");
+});

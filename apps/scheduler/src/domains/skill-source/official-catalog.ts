@@ -41,29 +41,33 @@ export type OfficialCatalogResult =
 
 const SHA256 = /^[0-9a-f]{64}$/u;
 
-/** 模块摘要覆盖影响解释的元数据与文件内容；只算内容会让篡改 kind/name 逃过校验。 */
+/**
+ * 摘要的规范编码：结构化 JSON，字段顺序固定。
+ * 不用 NUL 拼接：自由文本里本身就可能有 NUL，拼接后字段边界不唯一，不同内容会算出同一份待哈希字节。
+ * 生成器 agent-harness/generate-official-skill-catalog.mjs 必须有逐字节一致的实现。
+ */
 export function moduleDigest(module: Pick<OfficialCatalogModule, "id" | "kind" | "plugin" | "name" | "description" | "files">): string {
-  const canonical = [
+  const canonical = JSON.stringify([
     module.id,
     module.kind,
     module.plugin,
     module.name,
     module.description,
-    ...Object.keys(module.files).sort().map((path) => `${path}\u0000${module.files[path]}`),
-  ].join("\u0000");
+    Object.keys(module.files).sort().map((path) => [path, module.files[path]]),
+  ]);
   return createHash("sha256").update(canonical).digest("hex");
 }
 
 /** 目录摘要覆盖 schema/publisher/channel/version 与每个模块的元数据和摘要。 */
 function catalogDigest(catalog: Pick<OfficialCatalog, "schema" | "publisher" | "channel" | "version" | "modules">): string {
-  const canonical = [
+  const canonical = JSON.stringify([
     catalog.schema,
     catalog.publisher,
     catalog.channel,
-    String(catalog.version),
-    ...catalog.modules.map((module) =>
-      [module.id, module.kind, module.plugin, module.name, module.description, module.sha256].join("\u0000")),
-  ].join("\u0000");
+    catalog.version,
+    catalog.modules.map((module) =>
+      [module.id, module.kind, module.plugin, module.name, module.description, module.sha256]),
+  ]);
   return createHash("sha256").update(canonical).digest("hex");
 }
 
