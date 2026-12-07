@@ -558,8 +558,15 @@ export async function claimWorkerHealthProbe(workerId: string, leaseMs: number):
            updated_at = now()
      WHERE id = ${workerId}
        AND dispatch_probe_unknown_at IS NULL
-       AND (dispatch_probe_started_at IS NULL
-            OR dispatch_probe_started_at < now() - (${Math.max(1, Math.trunc(leaseMs))} * interval '1 millisecond'))
+       AND (
+         dispatch_probe_started_at IS NULL
+         OR (
+           -- 只接过「领了租约但从没发出创建请求」的轮次。已经发出去的轮次，
+           -- 过期不证明宿主侧没有沙箱，必须人工确认。
+           dispatch_probe_attempted_at IS NULL
+           AND dispatch_probe_started_at < now() - (${Math.max(1, Math.trunc(leaseMs))} * interval '1 millisecond')
+         )
+       )
     RETURNING dispatch_check_token, dispatch_paused_at`;
   if (!row) return null;
   return { token: String(row.dispatch_check_token), paused: row.dispatch_paused_at !== null };
@@ -589,6 +596,7 @@ export async function applyWorkerHealthCheck(
              dispatch_resume_passes = 0,
              dispatch_check_token = dispatch_check_token + 1,
              dispatch_probe_started_at = NULL,
+             dispatch_probe_attempted_at = NULL,
              updated_at = now()
        WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
       RETURNING id`;
@@ -606,6 +614,7 @@ export async function applyWorkerHealthCheck(
            dispatch_pause_reason = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_pause_reason END,
            dispatch_check_token = dispatch_check_token + 1,
            dispatch_probe_started_at = NULL,
+           dispatch_probe_attempted_at = NULL,
            updated_at = now()
      WHERE id = ${workerId}
        AND dispatch_check_token = ${round.token}
@@ -624,29 +633,53 @@ export async function applyWorkerHealthCheck(
  * 也不能判坏，更不能让下一个副本在租约过期后假设「旧探针已经没了」。所以把未知
  * 记成宿主级持久状态：之后谁都不自动建探针，直到人工确认宿主已结束那一次创建。
  */
+export async function markWorkerProbeAttempted(workerId: string, round: WorkerHealthRound): Promise<boolean> {
+  const rows = await sql<{ id: string }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_attempted_at = now(),
+           dispatch_probe_started_at = now(),
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
+    RETURNING id`;
+  if (rows.length === 0) return false;
+  // 令牌变了：后续写回必须用新令牌，否则 CAS 永远不命中。
+  round.token = String(Number(round.token) + 1);
+  return true;
+}
+
 export async function markWorkerProbeUnknown(workerId: string, round: WorkerHealthRound): Promise<boolean> {
   const rows = await sql<{ id: string }[]>`
     UPDATE worker_nodes
        SET dispatch_probe_unknown_at = now(),
            dispatch_probe_started_at = NULL,
+           dispatch_probe_attempted_at = NULL,
            dispatch_check_token = dispatch_check_token + 1,
            updated_at = now()
      WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
     RETURNING id`;
-  return rows.length > 0;
+  if (rows.length === 0) return false;
+  round.token = String(Number(round.token) + 1);
+  return true;
 }
 
 /**
  * 清掉「探针结果未知」标记（#1339）。只能由人工/维护流程在确认宿主侧已没有遗留探针后调用。
+ * 必须带上人工核对时的轮次令牌：迟到的旧清除不能抹掉下一轮未知。
  */
-export async function clearWorkerProbeUnknown(workerId: string): Promise<void> {
-  await sql`
+export async function clearWorkerProbeUnknown(workerId: string, expectedToken: string): Promise<boolean> {
+  const rows = await sql<{ id: string }[]>`
     UPDATE worker_nodes
        SET dispatch_probe_unknown_at = NULL,
            dispatch_probe_started_at = NULL,
+           dispatch_probe_attempted_at = NULL,
            dispatch_check_token = dispatch_check_token + 1,
            updated_at = now()
-     WHERE id = ${workerId} AND dispatch_probe_unknown_at IS NOT NULL`;
+     WHERE id = ${workerId}
+       AND dispatch_probe_unknown_at IS NOT NULL
+       AND dispatch_check_token = ${expectedToken}
+    RETURNING id`;
+  return rows.length > 0;
 }
 
 /**
@@ -659,6 +692,7 @@ export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHe
   const rows = await sql<{ id: string }[]>`
     UPDATE worker_nodes
        SET dispatch_probe_started_at = NULL,
+           dispatch_probe_attempted_at = NULL,
            dispatch_check_token = dispatch_check_token + 1,
            updated_at = now()
      WHERE id = ${workerId} AND dispatch_check_token = ${round.token}

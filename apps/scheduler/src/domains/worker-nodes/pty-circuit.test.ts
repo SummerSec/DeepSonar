@@ -87,6 +87,7 @@ const { runPendingWorkerHealthChecks } = await import("./health.js");
     resumePasses: 2,
     listPaused: async () => [...pausedAt.keys()],
     claimProbe: async (workerId: string) => ({ token: "round-token", paused: pausedAt.has(workerId) }),
+    markAttempted: async () => true,
     apply: async (workerId: string, healthy: boolean) => {
       if (!healthy) {
         pausedAt.set(workerId, clock);
@@ -127,6 +128,7 @@ const { runPendingWorkerHealthChecks } = await import("./health.js");
     probe: async (workerId: string) => { checked.push(workerId); return { healthy: true, verifiable: true, reason: "ok" }; },
     listPaused: async () => ["worker-paused"],
     claimProbe: async () => ({ token: "round-token", paused: true }),
+    markAttempted: async () => true,
     apply: async (workerId: string, healthy: boolean, round: { token: string }) => {
       calls.push({ workerId, healthy, token: round.token });
       return "counted" as const;
@@ -148,6 +150,7 @@ test("#1339 这一轮无法验证时如实跳过，不改写停派状态", async
     probe: async () => ({ healthy: false, verifiable: false, reason: "没有探测镜像" }),
     listPaused: async () => ["worker-paused"],
     claimProbe: async () => ({ token: "round-token", paused: true }),
+    markAttempted: async () => true,
     apply: async (workerId: string) => { applied.push(workerId); return "paused" as const; },
     releaseProbe: async (workerId: string) => { released.push(workerId); return true; },
   });
@@ -165,6 +168,7 @@ test("#1339 创建结果未知时保留探针租约，不改写停派状态", as
     probe: async () => ({ healthy: false, verifiable: true, outcomeUnknown: true, reason: "WORKER_HEALTH_CREATE_TIMEOUT" }),
     listPaused: async () => ["worker-a"],
     claimProbe: async () => ({ token: "round-token", paused: true }),
+    markAttempted: async () => true,
     apply: async (workerId: string) => { applied.push(workerId); return "paused" as const; },
     markUnknown: async () => true,
   });

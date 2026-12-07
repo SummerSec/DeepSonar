@@ -17,6 +17,7 @@ import {
   claimWorkerHealthProbe,
   listDispatchPausedWorkerIds,
   listWorkerNodes,
+  markWorkerProbeAttempted,
   markWorkerProbeUnknown,
   releaseWorkerHealthProbe,
   workerApiKey,
@@ -213,6 +214,8 @@ export async function runPendingWorkerHealthChecks(deps: {
   releaseProbe?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
   /** 把「创建结果未知」记成宿主级持久状态，宿主给出结束证据前不再自动建探针。 */
   markUnknown?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
+  /** 外部创建前先落「已发起」：发出去就崩的副本不能让别的副本按租约过期接手。 */
+  markAttempted?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
   /** 测试钩子：清空单飞与冷却状态。 */
   resetProbeState?: () => void;
   resumePasses?: number;
@@ -224,6 +227,7 @@ export async function runPendingWorkerHealthChecks(deps: {
   const claimProbe = deps.claimProbe ?? claimWorkerHealthProbe;
   const releaseProbe = deps.releaseProbe ?? releaseWorkerHealthProbe;
   const markUnknown = deps.markUnknown ?? markWorkerProbeUnknown;
+  const markAttempted = deps.markAttempted ?? markWorkerProbeAttempted;
   const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
   const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
   let verified = 0;
@@ -240,6 +244,12 @@ export async function runPendingWorkerHealthChecks(deps: {
       round = await claimProbe(workerId, WORKER_HEALTH_PROBE_LEASE_MS);
       if (!round) continue;
       verified += 1;
+      // 外部创建前必须先把「已发起」写进库：否则本进程崩在 create 与写回之间，
+      // 别的副本会在租约过期后当成「没发过」再建一只。
+      if (!(await markAttempted(workerId, round))) {
+        verified -= 1;
+        continue;
+      }
       result = await probe(workerId);
     } finally {
       probesInFlight.delete(workerId);

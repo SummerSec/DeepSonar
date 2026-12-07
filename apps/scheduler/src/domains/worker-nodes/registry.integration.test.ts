@@ -595,14 +595,27 @@ if (!testDatabaseUrl) {
       // 探针结果未知：宿主级未知标记挡住自动领取，人工清除后才恢复。
       const roundUnknown = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(roundUnknown);
-      const { markWorkerProbeUnknown, clearWorkerProbeUnknown } = await import("./registry.js");
+      const { markWorkerProbeUnknown, markWorkerProbeAttempted, clearWorkerProbeUnknown } = await import("./registry.js");
       assert.equal(await markWorkerProbeUnknown(nodeId, roundUnknown), true);
       assert.equal(
         await claimWorkerHealthProbe(nodeId, 60_000), null,
         "结果未知后谁都不自动建探针，直到人工确认宿主已结束那次创建",
       );
-      await clearWorkerProbeUnknown(nodeId);
-      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "人工清除后恢复自动检查");
+      assert.equal(await clearWorkerProbeUnknown(nodeId, "999999"), false, "迟到的旧清除不能抹掉下一轮未知");
+      assert.equal(await clearWorkerProbeUnknown(nodeId, roundUnknown.token), true);
+      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "人工按轮次令牌清除后恢复自动检查");
+
+      // 已发起但没写回就退出（A 崩溃）：租约过期也不允许 B 接手。
+      const roundSent = await claimWorkerHealthProbe(nodeId, 1);
+      assert.ok(roundSent);
+      assert.equal(await markWorkerProbeAttempted(nodeId, roundSent), true);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(
+        await claimWorkerHealthProbe(nodeId, 1), null,
+        "已发出的创建请求过期后不证明宿主没有沙箱，必须人工确认",
+      );
+      assert.equal(await markWorkerProbeUnknown(nodeId, roundSent), true);
+      assert.equal(await clearWorkerProbeUnknown(nodeId, roundSent.token), true);
     } finally {
       await otherDb.end({ timeout: 5 });
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;

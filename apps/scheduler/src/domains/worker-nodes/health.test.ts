@@ -123,6 +123,7 @@ test("#1339 无法验证时释放本轮探针租约", async () => {
     probe: async () => ({ healthy: false, verifiable: false, reason: "no probe image" }),
     listPaused: async () => ["worker-a"],
     claimProbe: async () => ({ token: "t", paused: true }),
+    markAttempted: async () => true,
     apply: async () => { throw new Error("无法验证不得回写停派状态"); },
     releaseProbe: async (workerId) => { released.push(workerId); return true; },
   });
@@ -157,6 +158,7 @@ test("#1339 创建结果未知后进入冷却，调度循环不再滚动发探�
     probe: async () => { probed += 1; return { healthy: true, verifiable: true, reason: "ok" }; },
     listPaused: async () => ["worker-a"],
     claimProbe: async () => ({ token: "t", paused: true }),
+    markAttempted: async () => true,
     apply: async () => "counted",
   });
   assert.equal(probed, 0, "结果未知的宿主在冷却期内不得再发探针");
@@ -181,6 +183,7 @@ test("#1339 同一宿主同时只允许一个探针在飞", async () => {
     probe,
     listPaused: async () => ["worker-a"],
     claimProbe: async () => ({ token: "t", paused: true }),
+    markAttempted: async () => true,
     apply: async () => "counted" as const,
   };
   const first = runPendingWorkerHealthChecks(deps);
@@ -253,6 +256,7 @@ test("#1339 宿主还有残留探针时不还租约：调度层也要挡住重�
     probe: async () => ({ healthy: false, verifiable: false, outcomeUnknown: true, reason: "宿主上仍有 1 个未结束的探针沙箱" }),
     listPaused: async () => [],
     claimProbe: async () => ({ token: "t", paused: false }),
+    markAttempted: async () => true,
     apply: async (workerId) => { applied.push(workerId); return "verified"; },
     releaseProbe: async (workerId) => { released.push(workerId); return true; },
     markUnknown: async () => true,
@@ -313,6 +317,7 @@ test("#1339 结果未知记成宿主级状态，之后不再自动建探针", as
     probe: async () => ({ healthy: false, verifiable: true, outcomeUnknown: true, reason: "recv reset" }),
     listPaused: async () => [],
     claimProbe: async () => ({ token: "t", paused: false }),
+    markAttempted: async () => true,
     apply: async () => { throw new Error("结果未知不得写停派"); },
     releaseProbe: async (workerId) => { released.push(workerId); return true; },
     markUnknown: async (workerId) => { marked.push(workerId); return true; },
