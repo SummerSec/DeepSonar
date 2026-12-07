@@ -126,6 +126,8 @@ export async function probeWorkerHealth(
   let cleanupFailed = false;
   /** 建完后发现宿主上有多个探针沙箱：说明有更早的请求迟到了。 */
   let overlappingProbes = 0;
+  /** 建完后的复查没拿到结果：不知道有没有重叠，按结果未知处理。 */
+  let relistUnconfirmed = false;
   let outcome: WorkerHealthProbe;
   try {
     session = await withTimeout(client.create({
@@ -143,8 +145,13 @@ export async function probeWorkerHealth(
       signal: controller.signal,
     }), timeoutMs, "WORKER_HEALTH_CREATE");
     // 建完之后再数一次：旧请求若在我们查空之后才落地，这里会看到两个探针沙箱。
-    const live = await withTimeout(client.list({ jobId: PROBE_JOB_META }), timeoutMs, "WORKER_HEALTH_RELIST");
-    overlappingProbes = live.length > 1 ? live.length : 0;
+    // 这次查询失败只说明「不知道」，不能落进外层 catch 当成确定失败去停派健康宿主。
+    try {
+      const live = await withTimeout(client.list({ jobId: PROBE_JOB_META }), timeoutMs, "WORKER_HEALTH_RELIST");
+      overlappingProbes = live.length > 1 ? live.length : 0;
+    } catch {
+      relistUnconfirmed = true;
+    }
     const handle = await withTimeout(session.runAsync("true", { pty: true }), timeoutMs, "WORKER_HEALTH_PTY");
     await withTimeout(drainPty(handle), timeoutMs, "WORKER_HEALTH_PTY");
     const termination = handle.getTerminationDiagnostic?.()?.termination;
@@ -175,6 +182,9 @@ export async function probeWorkerHealth(
   // 探针沙箱没清掉时不能回写：保留租约，等它到期再让别人接手，别在残留沙箱旁边再建一个。
   if (cleanupFailed) {
     return { ...outcome, outcomeUnknown: true, reason: `${outcome.reason} (probe sandbox cleanup failed)` };
+  }
+  if (relistUnconfirmed) {
+    return { healthy: false, verifiable: false, outcomeUnknown: true, reason: "建完探针后无法确认宿主上的探针数量，不据此判定" };
   }
   if (overlappingProbes > 1) {
     return { healthy: false, verifiable: false, outcomeUnknown: true, reason: `宿主上出现 ${overlappingProbes} 个探针沙箱：有更早的请求迟到了，本轮不据此判定` };

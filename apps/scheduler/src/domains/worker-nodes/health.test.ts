@@ -280,3 +280,25 @@ test("#1339 建完之后发现多个探针沙箱：有更早请求迟到，不�
   assert.equal(result.outcomeUnknown, true, "重叠时必须保留租约、不写停派");
   resetWorkerHealthProbeStateForTests();
 });
+
+test("#1339 建完后的复查失败按结果未知处理，不当成 PTY 失败", async () => {
+  resetWorkerHealthProbeStateForTests();
+  let calls = 0;
+  const client = {
+    list: async () => {
+      calls += 1;
+      if (calls === 1) return [];
+      throw new Error("list unavailable after create");
+    },
+    create: async () => ({
+      runAsync: async () => ptyHandle("process_exit"),
+      kill: async () => undefined,
+      close: async () => undefined,
+    }),
+  };
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => client as never });
+  assert.equal(result.healthy, false);
+  assert.equal(result.outcomeUnknown, true, "查不出重叠就不能说健康宿主坏了");
+  assert.equal(result.verifiable, false, "也不得让调度器把这次写成确定失败");
+  resetWorkerHealthProbeStateForTests();
+});
