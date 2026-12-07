@@ -241,10 +241,11 @@ test("provision diagnostics commit before cleanup and read back only through the
       const adoptionAttempt = await sql.begin(tx => attempts.createAttempt(tx as unknown as typeof sql, adoptionJobId));
       return { jobId: adoptionJobId, attemptId: String(adoptionAttempt.id) };
     };
+    // 只提供「原创建宿主」这一条查询：listResources 一旦被调用就失败，证明不存在跨宿主兜底。
     const adoptionRunner = (items: { resourceId: string; jobId: string; attemptId: string }[]) => ({
-      listResources: async (filter?: { jobId?: string; attemptId?: string }) => items.filter((resource) =>
-        (!filter?.jobId || resource.jobId === filter.jobId)
-        && (!filter?.attemptId || resource.attemptId === filter.attemptId)),
+      listOnCreateHost: async (filter: { jobId: string; attemptId: string }) => items.filter((resource) =>
+        resource.jobId === filter.jobId && resource.attemptId === filter.attemptId),
+      listResources: async () => { throw new Error("不得回退到跨宿主列表"); },
     }) as unknown as Parameters<typeof adoption.adoptUnknownProvisionSandbox>[0]["runner"];
 
     const uniqueJob = await adoptJob();
@@ -274,6 +275,17 @@ test("provision diagnostics commit before cleanup and read back only through the
     }), "absent");
     const [stillUnknown] = await sql`SELECT sandbox_id FROM jobs WHERE id = ${missingJob.jobId}`;
     assert.equal(stillUnknown.sandbox_id, null, "查不到就保持未知，不重试创建");
+    // 原宿主无法确认（没有该能力 / 无法定位宿主）→ 不写归属，也不看别处是否只有一个匹配。
+    const unconfirmedJob = await adoptJob();
+    assert.equal(await adoption.adoptUnknownProvisionSandbox({
+      runner: { listResources: async () => { throw new Error("不得回退到跨宿主列表"); } } as never,
+      jobId: unconfirmedJob.jobId, attemptId: unconfirmedJob.attemptId, projectId: adoptionProject,
+    }), "unconfirmed");
+    const [unconfirmedRow] = await sql`SELECT j.sandbox_id AS job_sandbox, a.sandbox_id AS attempt_sandbox
+      FROM jobs j JOIN job_attempts a ON a.job_id = j.id WHERE j.id = ${unconfirmedJob.jobId}`;
+    assert.deepEqual({ ...unconfirmedRow }, { job_sandbox: null, attempt_sandbox: null },
+      "原宿主无法确认时不得写入沙箱归属");
+
     // 拒绝写回：Job 已不是 provisioning 时两边都不动，效果仍是未知。
     const refusedJob = await adoptJob();
     await sql.begin(tx => attempts.beginEffect(tx as unknown as typeof sql, refusedJob.attemptId, {

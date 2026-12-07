@@ -130,8 +130,13 @@ export async function runNativePiMainRecovery() {
     // source. Pi's real loader resolves the public compat SDK import itself.
     const policyModule = path.join(root, "policy.mjs");
     const readerModule = path.join(root, "private-credential-reader.mjs");
+    // #1476：重试配置模块也要落盘，否则 policy.mjs 的相对导入找不到文件。
+    const retryModule = path.join(root, "model-retry-policy.mjs");
     writeFileSync(readerModule, stripTypeScriptTypes(readFileSync("/opt/deepsonar/request-budget-source/private-credential-reader.ts", "utf8")));
-    writeFileSync(policyModule, stripTypeScriptTypes(source, { mode: "transform" }).replace('"./private-credential-reader.js"', JSON.stringify(pathToFileURL(readerModule).href)));
+    writeFileSync(retryModule, stripTypeScriptTypes(readFileSync("/opt/deepsonar/request-budget-source/model-retry-policy.ts", "utf8")));
+    writeFileSync(policyModule, stripTypeScriptTypes(source, { mode: "transform" })
+      .replace('"./private-credential-reader.js"', JSON.stringify(pathToFileURL(readerModule).href))
+      .replace('"./model-retry-policy.js"', JSON.stringify(pathToFileURL(retryModule).href)));
     const { PI_MAIN_REQUEST_BUDGET_SOURCE } = await import(pathToFileURL(policyModule).href);
     const extension = path.join(root, "main-request-budget.mjs");
     writeFileSync(extension, PI_MAIN_REQUEST_BUDGET_SOURCE);

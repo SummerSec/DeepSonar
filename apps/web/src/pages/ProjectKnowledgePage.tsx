@@ -1,14 +1,11 @@
-import { useEffect, useMemo, useState, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState, useRef } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { api, type Project } from "../api";
 import { useAuth } from "../auth";
 import { canAccessAnyScope } from "../permissions";
 import { SearchableSelect } from "../SearchableSelect";
 import { useProjectKnowledgeMaintenance } from "./useProjectKnowledgeMaintenance";
-import { PageHeader } from "../ui";
-import { feedbackLine, usageLine } from "../project-knowledge-card.js";
-import { ProjectKnowledgeActivity } from "./ProjectKnowledgeActivity";
-import { ProjectKnowledgeBackfill } from "./ProjectKnowledgeBackfill";
+import { KNOWLEDGE_STATUS_OPTIONS, feedbackLine, knowledgeKindLabel, knowledgeStatusLabel, usageLine } from "../project-knowledge-card.js";
 import {
   projectKnowledgeApi,
   type KnowledgeDetail,
@@ -21,8 +18,16 @@ import {
 const field = "rounded-lg border border-white/10 bg-white/[.03] px-3 py-2 text-sm text-zinc-200 outline-none focus:border-acc-400/50";
 const button = "rounded-lg border border-white/10 px-3 py-2 text-xs text-zinc-300 hover:bg-white/[.06] disabled:cursor-not-allowed disabled:opacity-40";
 
-const card = "rounded-xl border border-white/[.07] bg-white/[.025] p-4";
+const card = "rounded-lg border border-white/[.07] bg-white/[.025] p-3";
+
+
 const UUID_LIKE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+function feedbackText(state: { status: string; counts: Parameters<typeof feedbackLine>[0] } | null): string {
+  if (state?.status === "loading") return "评价加载中";
+  if (state?.status === "error") return "评价暂时无法读取";
+  return feedbackLine(state?.counts ?? null);
+}
+
 const versionAuthor = (value: KnowledgeVersion): string => {
   if (value.created_by_type !== "human") return "Job";
   const name = value.created_by && !UUID_LIKE.test(value.created_by) ? value.created_by : null;
@@ -75,6 +80,11 @@ export function ProjectKnowledgePage() {
   const [items, setItems] = useState<KnowledgeItem[]>([]);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [offset, setOffset] = useState(0);
+  const [pageSize, setPageSize] = useState(20);
+  const [seenId, setSeenId] = useState<string | null>(null);
+  const seenRow = useRef<HTMLButtonElement | null>(null);
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const catalogScroll = useRef(0);
   const [kind, setKind] = useState("");
   const [status, setStatus] = useState("");
   const [query, setQuery] = useState("");
@@ -103,20 +113,17 @@ export function ProjectKnowledgePage() {
   const [granteeId, setGranteeId] = useState("");
   const [revokeReason, setRevokeReason] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
-  const [receipts, setReceipts] = useState<Array<{ id: string; operation: string; result_json: Record<string, unknown>; created_at: string }>>([]);
-  const [receiptJobId, setReceiptJobId] = useState("");
-  const [receiptError, setReceiptError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!projectId || !canRead) return;
     let active = true;
     setListError(null);
     setListLoading(true);
-    projectKnowledgeApi.list(projectId, { kind: kind || undefined, status: status || undefined, query: query || undefined, offset })
+    projectKnowledgeApi.list(projectId, { kind: kind || undefined, status: status || undefined, query: query || undefined, offset, limit: pageSize })
       .then((result) => { if (active) { setItems(result.items); setNextOffset(result.next_offset); setListLoading(false); } })
       .catch((error) => { if (active) { setListError(error instanceof Error ? error.message : String(error)); setListLoading(false); } });
     return () => { active = false; };
-  }, [projectId, canRead, kind, status, query, offset, refresh]);
+  }, [projectId, canRead, kind, status, query, offset, pageSize, refresh]);
 
   useEffect(() => {
     if (!projectId || !selectedId || !canRead) { setDetail(null); return; }
@@ -210,13 +217,6 @@ export function ProjectKnowledgePage() {
     finally { setBusy(false); }
   }
 
-  async function loadReceipts() {
-    if (!projectId || !receiptJobId) return;
-    setReceiptError(null);
-    try { setReceipts((await projectKnowledgeApi.receipts(projectId, receiptJobId)).items); }
-    catch (error) { setReceiptError(error instanceof Error ? error.message : String(error)); }
-  }
-
   const rememberUsage = (rows: readonly KnowledgeVersion[]) => {
     setUsageIndex((current) => {
       const next = { ...current };
@@ -225,6 +225,26 @@ export function ProjectKnowledgePage() {
       return changed ? next : current;
     });
   };
+
+  useEffect(() => {
+    if (selectedId) setSeenId(selectedId);
+  }, [selectedId]);
+
+  // 从正文返回目录只恢复一次：同一条目留在刷新结果里时，后续列表更新不得再把焦点抢回条目。
+  const returnIntent = useRef(false);
+  useLayoutEffect(() => {
+    if (selectedId) { returnIntent.current = true; return; }
+    if (!returnIntent.current || !seenId) return;
+    const row = seenRow.current;
+    if (!row) { if (!listLoading) returnIntent.current = false; return; }
+    const node = scrollerRef.current;
+    if (node) node.scrollTop = catalogScroll.current;
+    const tag = document.activeElement?.tagName;
+    const typing = tag === "INPUT" || tag === "TEXTAREA";
+    if (!typing) row.focus({ preventScroll: true });
+    if (node) node.scrollTop = catalogScroll.current;
+    returnIntent.current = false;
+  }, [selectedId, seenId, items, listLoading]);
 
   async function loadMoreVersions() {
     if (!projectId || !selectedId || nextVersionOffset === null) return;
@@ -238,148 +258,158 @@ export function ProjectKnowledgePage() {
 
   if (!projectId) return null;
   if (!canRead) return <div className="p-8 text-sm text-zinc-400">没有项目知识读取权限。</div>;
-  return <div className="h-full overflow-y-auto px-5 pb-10 pt-7 sm:px-9 sm:pt-9">
-    <PageHeader title="项目知识" eyebrow="PROJECT KNOWLEDGE" />
-    <p className="mb-6 text-sm text-zinc-500">只读查看 Agent 沉淀的记忆与 Skill。版本晋升由受治理的评测和审查流程完成。</p>
-    <ProjectKnowledgeBackfill projectId={projectId} />
-      <ProjectKnowledgeActivity key={projectId} projectId={projectId} refresh={refresh}
-      onRefresh={() => setRefresh((value) => value + 1)} />
-    <div className="grid gap-5 xl:grid-cols-[minmax(280px,360px)_minmax(0,1fr)]">
-      <section className="space-y-3" aria-label="知识目录">
-        <div className={card + " space-y-3"}>
-          <input aria-label="搜索知识" value={query} onChange={(event) => { setQuery(event.target.value); setOffset(0); }}
-            placeholder="搜索标题或逻辑键" className={field + " w-full"} />
-          <div className="grid grid-cols-2 gap-2">
-            <SearchableSelect ariaLabel="知识类型" value={kind} onChange={(value) => { setKind(value); setOffset(0); }}
-              placeholder="全部类型" options={[{ value: "memory", label: "记忆" }, { value: "skill", label: "Skill" }]} />
-            <SearchableSelect ariaLabel="知识状态" value={status} onChange={(value) => { setStatus(value); setOffset(0); }}
-              placeholder="全部状态" options={["draft", "active", "stale", "retired", "revoked"]
-                .map((value) => ({ value, label: value }))} />
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" className={button} onClick={() => setRefresh((value) => value + 1)}>刷新</button>
-            {canWrite && <button type="button" className={button} aria-expanded={createOpen}
-              onClick={() => setCreateOpen(!createOpen)}>新建知识</button>}
-          </div>
-          {canWrite && createOpen && <div className="space-y-2 border-t border-white/[.06] pt-3">
-            <input aria-label="知识标题" value={draftTitle} onChange={(event) => setDraftTitle(event.target.value)}
-              placeholder="标题" className={field + " w-full"} />
-            <p className="text-[11px] text-zinc-600">逻辑键由系统生成：{draftKey}</p>
-            <textarea aria-label="知识正文" value={draftContent} rows={5}
-              onChange={(event) => setDraftContent(event.target.value)}
-              placeholder="正文（≤12288 字节）" className={field + " w-full font-mono text-xs"} />
-            <button type="button" className={button} disabled={createBusy || !draftTitle.trim()} onClick={submitCreate}>
-              {createBusy ? "提交中…" : "提交新建"}
-            </button>
-            {createError && <p role="alert" className="text-xs text-rose-300/80">{createError}</p>}
-          </div>}
-          {createNotice && <p role="status" className="text-xs text-emerald-300/80">{createNotice}</p>}
-        </div>
-        {listError && <ErrorBox message={listError} onRetry={() => setRefresh((value) => value + 1)} />}
-        {listLoading && <p className={card + " text-sm text-zinc-500"}>正在加载知识目录…</p>}
-        {!listLoading && !listError && items.length === 0 && <p className={card + " text-sm text-zinc-500"}>当前筛选条件下没有项目知识。</p>}
-        {items.map((item) => <button key={item.id} type="button"
-          onClick={() => setParams((current) => { const next = new URLSearchParams(current); next.set("item", item.id); return next; })}
-          className={card + " w-full text-left transition hover:border-acc-400/30 " + (selectedId === item.id ? "border-acc-400/40" : "")}>
-          <div className="flex items-start justify-between gap-3">
-            <strong className="text-sm font-medium text-zinc-200">{item.title}</strong>
-            <span className="rounded bg-white/[.05] px-2 py-1 font-mono text-[10px] text-zinc-400">{item.status}</span>
-          </div>
-          <div className="mt-2 break-all font-mono text-[11px] text-zinc-600">{item.kind} · {item.logical_key}</div>
-          {item.summary ? <p className="mt-2 text-xs leading-relaxed text-zinc-400">{item.summary}</p> : null}
-          <div className="mt-2 text-[11px] text-zinc-600">{feedbackLine(item.feedback)}</div>
-          {usageLine(item.usage) ? <div className="mt-1 text-[11px] text-zinc-500">{usageLine(item.usage)}</div> : null}
-          <div className="mt-1 text-[11px] text-zinc-600">v{item.version ?? "—"} · {date(item.updated_at)}</div>
+  const openItem = (itemId: string) => {
+    catalogScroll.current = scrollerRef.current?.scrollTop ?? 0;
+    setParams((current) => {
+      const next = new URLSearchParams(current);
+      next.set("item", itemId);
+      return next;
+    });
+  };
+  const closeItem = () => setParams((current) => {
+    const next = new URLSearchParams(current);
+    next.delete("item");
+    return next;
+  });
+  const showPager = offset > 0 || nextOffset !== null;
+  return <div ref={scrollerRef} className="h-full overflow-y-auto">
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-5 py-5">
+    <div className="flex flex-wrap items-center gap-2">
+      {selectedId && <button type="button" className={`${button} shrink-0`} onClick={closeItem}>返回目录</button>}
+      <input aria-label="搜索知识" value={query} onChange={(event) => { setQuery(event.target.value); setOffset(0); }}
+        placeholder="搜索标题" className={`${field} min-w-48 flex-1 py-1.5`} />
+      <div className="shrink-0">
+        <SearchableSelect ariaLabel="知识类型" searchable={false} value={kind} onChange={(value) => { setKind(value); setOffset(0); }}
+          placeholder="全部类型" options={[{ value: "memory", label: "记忆" }, { value: "skill", label: "Skill" }]} />
+      </div>
+      <div className="shrink-0">
+        <SearchableSelect ariaLabel="知识状态" searchable={false} value={status} onChange={(value) => { setStatus(value); setOffset(0); }}
+          placeholder="全部状态" options={[...KNOWLEDGE_STATUS_OPTIONS]} />
+      </div>
+      <div className="shrink-0">
+        <SearchableSelect ariaLabel="每页条数" searchable={false} clearable={false} value={String(pageSize)}
+          onChange={(value) => { setPageSize(Number(value)); setOffset(0); }}
+          placeholder="每页 20 条" options={[{ value: "10", label: "每页 10 条" }, { value: "20", label: "每页 20 条" }]} />
+      </div>
+      <button type="button" className={`${button} shrink-0`} onClick={() => setRefresh((value) => value + 1)}>刷新</button>
+      {canWrite && <button type="button" className={`${button} shrink-0`} aria-expanded={createOpen}
+        onClick={() => setCreateOpen(!createOpen)}>新建知识</button>}
+    </div>
+    {canWrite && createOpen && <div className="shrink-0 space-y-2 border-b border-white/10 px-4 py-3">
+      <input aria-label="知识标题" value={draftTitle} onChange={(event) => setDraftTitle(event.target.value)}
+        placeholder="标题" className={`${field} w-full`} />
+      <p className="text-[11px] text-zinc-600">逻辑键由系统生成：{draftKey}</p>
+      <textarea aria-label="知识正文" value={draftContent} rows={4}
+        onChange={(event) => setDraftContent(event.target.value)}
+        placeholder="正文（≤12288 字节）" className={`${field} w-full font-mono text-xs`} />
+      <button type="button" className={button} disabled={createBusy || !draftTitle.trim()} onClick={submitCreate}>
+        {createBusy ? "提交中…" : "提交新建"}
+      </button>
+      {createError && <p role="alert" className="text-xs text-rose-300/80">{createError}</p>}
+    </div>}
+    {createNotice && <p role="status" className="shrink-0 px-4 py-2 text-xs text-emerald-300/80">{createNotice}</p>}
+      {!selectedId && <section aria-label="知识目录" className="overflow-hidden rounded-2xl bg-white/[.025] ring-1 ring-white/[.06]">
+        {listError && <div className="p-3"><ErrorBox message={listError} onRetry={() => setRefresh((value) => value + 1)} /></div>}
+        {listLoading && <p className="px-4 py-6 text-sm text-zinc-500">正在加载知识目录…</p>}
+        {!listLoading && !listError && items.length === 0 && <p className="px-4 py-6 text-sm text-zinc-500">当前筛选条件下没有项目知识。</p>}
+        {items.map((item) => <button key={item.id} type="button" onClick={() => openItem(item.id)}
+          ref={item.id === seenId ? seenRow : undefined}
+          aria-current={item.id === seenId ? "true" : undefined}
+          className={`block w-full border-b border-white/[.06] px-4 py-4 text-left last:border-b-0 hover:bg-white/[.04] ${
+            item.id === seenId ? "bg-white/[.06]" : ""
+          }`}>
+          <span className="flex items-baseline justify-between gap-4">
+            <strong className="min-w-0 text-[15px] font-medium text-zinc-100">{item.title}</strong>
+            <span className="shrink-0 text-[12px] text-zinc-500">{knowledgeKindLabel(item.kind)} · {knowledgeStatusLabel(item.status)} · v{item.version ?? "—"}</span>
+          </span>
+          {item.summary ? <span className="mt-1.5 block text-[13px] leading-6 text-zinc-400">{item.summary}</span> : null}
         </button>)}
-        <div className="flex justify-between gap-2">
+        {showPager && <div className="flex justify-between gap-2 border-t border-white/[.06] px-4 py-3">
           <button type="button" className={button} disabled={offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - 20))}>上一页</button>
+            onClick={() => setOffset(Math.max(0, offset - pageSize))}>上一页</button>
           <button type="button" className={button} disabled={nextOffset === null}
             onClick={() => setOffset(nextOffset ?? offset)}>下一页</button>
-        </div>
-      </section>
-      <section aria-label="知识详情" className="min-w-0 space-y-4">
-        {!selectedId && <div className={card + " text-sm text-zinc-500"}>选择左侧知识查看版本、来源、评测和反馈。</div>}
-        {selectedId && detailLoading && <div className={card + " text-sm text-zinc-500"}>正在加载知识详情…</div>}
+        </div>}
+      </section>}
+      {selectedId && <section aria-label="知识详情" className="space-y-3">
+        {detailLoading && <p className="text-sm text-zinc-500">正在加载知识详情…</p>}
         {detailError && <ErrorBox message={detailError} onRetry={() => setRefresh((value) => value + 1)} />}
-        {detail && <><div className={card}>
-          <h2 className="text-lg font-medium text-zinc-100">{detail.title}</h2>
-          <p className="mt-1 break-all font-mono text-xs text-zinc-500">{detail.logical_key}</p>
-          <p className="mt-3 text-xs text-zinc-500">状态 {detail.status} · 世代 {detail.generation} · {detail.kind === "memory" ? "项目私有记忆" : "版本化 Skill"}</p>
-          <div className="mt-4 flex flex-wrap gap-2">
-            {versions.map((entry) => <button key={entry.id} type="button"
-              onClick={() => setVersionId(entry.id)}
-              className={button + " " + (versionId === entry.id ? "border-acc-400/50 text-acc-300" : "")}>
-              v{entry.version} · {versionAuthor(entry)}{entry.revoked_at ? " · 已撤销" : ""}
-            </button>)}
-            {nextVersionOffset !== null && <button type="button" className={button} onClick={loadMoreVersions}>加载更多版本</button>}
-            {canWrite && version && version.candidate.kind === "memory" && (!editActive || editDraft?.versionId !== version.id) &&
-              <button type="button" className={button} onClick={() => openEdit({
-                itemId: detail.id, versionId: version.id, expectedVersion: version.version,
-                title: version.item.title, content: version.candidate.content ?? "",
-              })}>编辑正文（基于 v{version.version}）</button>}
-            {canWrite && editActive && <button type="button" className={button} onClick={() => setEditDraft(null)}>取消编辑</button>}
-            {canWrite && detail.status !== "revoked" && !canUndoArchive(detail.id) &&
-              <button type="button" className={button} disabled={undoBusy} onClick={() => archiveItem(detail.id)}>下架知识</button>}
-            {canWrite && canUndoArchive(detail.id) &&
-              <button type="button" className={button} disabled={undoBusy} onClick={() => undoArchive(detail.id)}>撤销下架</button>}
+        {detail && <>
+          <div>
+            <h1 className="text-xl font-medium text-zinc-100">{detail.title}</h1>
+            <p className="mt-1 text-[12px] text-zinc-500">
+              {knowledgeKindLabel(detail.kind)} · {knowledgeStatusLabel(detail.status)} · 世代 {detail.generation}
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {versions.map((entry) => <button key={entry.id} type="button"
+                onClick={() => setVersionId(entry.id)}
+                className={`${button} ${versionId === entry.id ? "border-acc-400/50 text-acc-300" : ""}`}>
+                v{entry.version} · {versionAuthor(entry)}{entry.revoked_at ? " · 已撤销" : ""}
+              </button>)}
+              {nextVersionOffset !== null && <button type="button" className={button} onClick={loadMoreVersions}>加载更多版本</button>}
+              {canWrite && version && version.candidate.kind === "memory" && (!editActive || editDraft?.versionId !== version.id) &&
+                <button type="button" className={button} onClick={() => openEdit({
+                  itemId: detail.id, versionId: version.id, expectedVersion: version.version,
+                  title: version.item.title, content: version.candidate.content ?? "",
+                })}>编辑正文（基于 v{version.version}）</button>}
+              {canWrite && editActive && <button type="button" className={button} onClick={() => setEditDraft(null)}>取消编辑</button>}
+              {canWrite && detail.status !== "revoked" && !canUndoArchive(detail.id) &&
+                <button type="button" className={button} disabled={undoBusy} onClick={() => archiveItem(detail.id)}>下架知识</button>}
+              {canWrite && canUndoArchive(detail.id) &&
+                <button type="button" className={button} disabled={undoBusy} onClick={() => undoArchive(detail.id)}>撤销下架</button>}
+            </div>
+            {editNotice && <p role="status" className="mt-3 text-xs text-emerald-300/80">{editNotice}</p>}
+            {editError && <p role="alert" className="mt-3 text-xs text-rose-300/80">{editError}</p>}
+            {createError && !createOpen && <p role="alert" className="mt-3 text-xs text-rose-300/80">{createError}</p>}
+            {canWrite && editActive && editDraft && <div className="mt-3 space-y-2 border-t border-white/[.06] pt-3">
+              <p className="text-[11px] text-zinc-600">正在编辑 v{editDraft.expectedVersion} 的草稿；切换到其他条目或版本会作废这份草稿。</p>
+              <input aria-label="编辑标题" value={editDraft.title}
+                onChange={(event) => setEditDraft({ ...editDraft, title: event.target.value })} className={`${field} w-full`} />
+              <textarea aria-label="编辑正文" value={editDraft.content} rows={6}
+                onChange={(event) => setEditDraft({ ...editDraft, content: event.target.value })}
+                className={`${field} w-full font-mono text-xs`} />
+              <input aria-label="修订原因" value={editDraft.reason ?? ""} placeholder="修订原因（可选）"
+                onChange={(event) => setEditDraft({ ...editDraft, reason: event.target.value })}
+                className={`${field} w-full`} />
+              <button type="button" className={button} disabled={editBusy || !editDraft.title.trim()} onClick={submitEdit}>
+                {editBusy ? "保存中…" : `保存为新版本（v${editDraft.expectedVersion + 1}）`}
+              </button>
+            </div>}
           </div>
-          {editNotice && <p role="status" className="mt-3 text-xs text-emerald-300/80">{editNotice}</p>}
-          {editError && <p role="alert" className="mt-3 text-xs text-rose-300/80">{editError}</p>}
-          {createError && !createOpen && <p role="alert" className="mt-3 text-xs text-rose-300/80">{createError}</p>}
-          {canWrite && editActive && editDraft && <div className="mt-3 space-y-2 border-t border-white/[.06] pt-3">
-            <p className="text-[11px] text-zinc-600">正在编辑 v{editDraft.expectedVersion} 的草稿；切换到其他条目或版本会作废这份草稿。</p>
-            <input aria-label="编辑标题" value={editDraft.title}
-              onChange={(event) => setEditDraft({ ...editDraft, title: event.target.value })} className={field + " w-full"} />
-            <textarea aria-label="编辑正文" value={editDraft.content} rows={6}
-              onChange={(event) => setEditDraft({ ...editDraft, content: event.target.value })}
-              className={field + " w-full font-mono text-xs"} />
-            <input aria-label="修订原因" value={editDraft.reason ?? ""} placeholder="修订原因（可选）"
-              onChange={(event) => setEditDraft({ ...editDraft, reason: event.target.value })}
-              className={field + " w-full"} />
-            <button type="button" className={button} disabled={editBusy || !editDraft.title.trim()} onClick={submitEdit}>
-              {editBusy ? "保存中…" : `保存为新版本（v${editDraft.expectedVersion + 1}）`}
-            </button>
-          </div>}
-        </div>
-          {version && <p className="px-1 text-[11px] text-zinc-500">
+          {version && <p className="text-[12px] text-zinc-500">
             {versionLabel(version)} · {date(version.created_at)}
             {version.revision_reason ? ` · 修订原因：${version.revision_reason}` : ""}
           </p>}
-          {version && <p className="px-1 text-[11px] text-zinc-500">
+          {version && <p className="text-[12px] text-zinc-500">
             本版本：{usageLine(selectedVersionUsage)}{usageLine(selectedVersionUsage) ? " · " : ""}
-            {currentFeedbackState?.status === "loading" ? "评价加载中"
-              : currentFeedbackState?.status === "error" ? "评价暂时无法读取"
-              : feedbackLine(currentFeedbackState?.counts ?? null)}
+            {feedbackText(currentFeedbackState)}
           </p>}
           {version && <VersionContent value={version} />}
-          <div className="grid gap-4 lg:grid-cols-2">
-            <section className={card}><h3 className="mb-3 text-sm text-zinc-200">提案与审查</h3>
-              {detail.proposals.length === 0 && <p className="text-xs text-zinc-600">暂无提案记录</p>}
-              {detail.proposals.map((entry) => <div key={entry.id} className="mb-3 border-b border-white/[.06] pb-3 text-xs text-zinc-400">
-                <div>{entry.action} · {entry.state} · 第 {entry.revision} 轮</div>
-                <div className="mt-1 text-zinc-500">{entry.reason}</div>
-                <div className="mt-1 text-zinc-600">{date(entry.created_at)}</div>
-              </div>)}
-              {detail.evaluations.map((entry) => <div key={entry.id} className="mb-3 border-b border-white/[.06] pb-3 text-xs text-zinc-400">
-                <div>评测 / 审查 · {entry.kind} · {date(entry.created_at)}</div>
-                <pre className="mt-1 max-h-36 overflow-auto whitespace-pre-wrap break-words text-zinc-500">{JSON.stringify(entry.result_json, null, 2)}</pre>
-              </div>)}
-            </section>
-            <section className={card}><h3 className="mb-3 text-sm text-zinc-200">使用反馈</h3>
-              {detail.usages.length === 0 && <p className="text-xs text-zinc-600">暂无使用记录</p>}
-              {detail.usages.map((entry) => <div key={entry.id} className="mb-3 border-b border-white/[.06] pb-3 text-xs text-zinc-400">
-                <div>{entry.selector} · Job {short(entry.job_id)}</div>
-                <div className="mt-1 text-zinc-500">{entry.feedback_json
-                  ? JSON.stringify(entry.feedback_json) : "尚无反馈"}</div>
-                <div className="mt-1 text-zinc-600">{date(entry.created_at)}</div>
-              </div>)}
-            </section>
-          </div>
-          {version && detail.kind === "skill" && <section className={card}>
-            <h3 className="mb-3 text-sm text-zinc-200">精确版本授权</h3>
-            {grants.length === 0 && <p className="text-xs text-zinc-600">此版本没有跨项目授权；默认仅来源项目可见。</p>}
-            {grants.map((entry) => <div key={entry.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[.06] py-2 text-xs text-zinc-400">
+          <details className={card}>
+            <summary className="cursor-pointer text-sm text-zinc-300">提案与审查</summary>
+            {detail.proposals.length === 0 && <p className="mt-3 text-xs text-zinc-600">暂无提案记录</p>}
+            {detail.proposals.map((entry) => <div key={entry.id} className="mt-3 border-t border-white/[.06] pt-3 text-xs text-zinc-400">
+              <div>{entry.action} · {entry.state} · 第 {entry.revision} 轮</div>
+              <div className="mt-1 text-zinc-500">{entry.reason}</div>
+              <div className="mt-1 text-zinc-600">{date(entry.created_at)}</div>
+            </div>)}
+            {detail.evaluations.map((entry) => <div key={entry.id} className="mt-3 border-t border-white/[.06] pt-3 text-xs text-zinc-400">
+              <div>评测 / 审查 · {entry.kind} · {date(entry.created_at)}</div>
+            </div>)}
+          </details>
+          <details className={card}>
+            <summary className="cursor-pointer text-sm text-zinc-300">使用反馈</summary>
+            {detail.usages.length === 0 && <p className="mt-3 text-xs text-zinc-600">暂无使用记录</p>}
+            {detail.usages.map((entry) => <div key={entry.id} className="mt-3 border-t border-white/[.06] pt-3 text-xs text-zinc-400">
+              <div>{entry.selector} · Job {short(entry.job_id)}</div>
+              <div className="mt-1 text-zinc-500">{entry.feedback_json ? "已记录反馈" : "尚无反馈"}</div>
+              <div className="mt-1 text-zinc-600">{date(entry.created_at)}</div>
+            </div>)}
+          </details>
+          {version && detail.kind === "skill" && <details className={card}>
+            <summary className="cursor-pointer text-sm text-zinc-300">精确版本授权</summary>
+            {grants.length === 0 && <p className="mt-3 text-xs text-zinc-600">此版本没有跨项目授权；默认仅来源项目可见。</p>}
+            {grants.map((entry) => <div key={entry.id} className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/[.06] pt-3 text-xs text-zinc-400">
               <span className="break-all">{entry.grantee_project_id} · {entry.revoked_at ? "已撤销" : "有效"}</span>
               {canWrite && !entry.revoked_at && <button type="button" disabled={busy} className={button}
                 onClick={() => act(() => projectKnowledgeApi.revokeGrant(projectId, entry.id))}>撤销授权</button>}
@@ -388,35 +418,21 @@ export function ProjectKnowledgePage() {
               <div className="min-w-56 flex-1"><SearchableSelect ariaLabel="授权项目" value={granteeId}
                 onChange={setGranteeId} placeholder="选择受权项目" options={granteeOptions} />
                 <input aria-label="受权项目 UUID" value={granteeId} onChange={(event) => setGranteeId(event.target.value.trim())}
-                  placeholder="或输入受权项目 UUID" className={field + " mt-2 w-full"} />
+                  placeholder="或输入受权项目 UUID" className={`${field} mt-2 w-full`} />
               </div>
               <button type="button" disabled={busy || !uuid.test(granteeId)} className={button}
                 onClick={() => act(() => projectKnowledgeApi.grant(projectId, detail.id, version.id, granteeId))}>授权此版本</button>
             </div>}
-            {canWrite && !version.revoked_at && <div className="mt-5 flex flex-wrap gap-2 border-t border-white/[.06] pt-4">
+            {canWrite && !version.revoked_at && <div className="mt-4 flex flex-wrap gap-2 border-t border-white/[.06] pt-3">
               <input aria-label="版本撤销原因" value={revokeReason} onChange={(event) => setRevokeReason(event.target.value)}
-                placeholder="撤销此版本的原因" className={field + " min-w-56 flex-1"} />
+                placeholder="撤销此版本的原因" className={`${field} min-w-56 flex-1`} />
               <button type="button" disabled={busy || !revokeReason.trim()} className={button}
                 onClick={() => act(() => projectKnowledgeApi.revokeVersion(projectId, detail.id, version.id, revokeReason.trim()))}>撤销版本</button>
             </div>}
             {actionError && <p role="alert" className="mt-3 text-xs text-red-300">{actionError}</p>}
-          </section>}
+          </details>}
         </>}
-        <section className={card}>
-          <h3 className="mb-2 text-sm text-zinc-200">历史操作回执</h3>
-          <p className="mb-3 text-xs text-zinc-600">仅查询此项目 Job 的持久回执；不恢复执行令牌。</p>
-          <div className="flex flex-wrap gap-2">
-            <input aria-label="回执 Job ID" value={receiptJobId} onChange={(event) => setReceiptJobId(event.target.value)}
-              placeholder="输入 Job UUID" className={field + " min-w-60 flex-1"} />
-            <button type="button" className={button} disabled={!receiptJobId} onClick={loadReceipts}>查询</button>
-          </div>
-          {receiptError && <p role="alert" className="mt-3 text-xs text-red-300">{receiptError}</p>}
-          {receipts.map((entry) => <div key={entry.id} className="mt-3 border-t border-white/[.06] pt-3 text-xs text-zinc-400">
-            <div>{entry.operation} · {date(entry.created_at)}</div>
-            <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words text-zinc-500">{JSON.stringify(entry.result_json, null, 2)}</pre>
-          </div>)}
-        </section>
-      </section>
+      </section>}
     </div>
   </div>;
 }

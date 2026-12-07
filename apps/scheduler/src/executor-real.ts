@@ -85,7 +85,7 @@ import { publishStream } from "./stream-bus.js";
 import { CONTROL_MCP_NAME, CONTROL_SEMANTIC_EVENT_TYPES } from "./platform-control.js";
 import { subscribeCanvasUpdates } from "./canvas-updates.js";
 import { persistJobToolProgress } from "./domains/canvas/job-tool-progress.js";
-import { platformControlNudge, platformControlPrompt, platformToolGuide, PLATFORM_CONTROL_CALLING_RULES } from "./platform-tools.js";
+import { platformControlNudge, platformControlPrompt, platformToolGuide, roleInstructionHeading, PLATFORM_CONTROL_CALLING_RULES } from "./platform-tools.js";
 import {
   filterFrozenSharedAssets,
   frozenPlatformOperations,
@@ -573,7 +573,7 @@ function componentNames(items: unknown[]): string[] {
 const CONTROL_TRANSPORT_POINTER = "控制传输与调用规则见下文「调用规则」及 deepsonar-control Skill；本 Job 仅声明并注入 Job-scoped control API，Runtime Adapter 不代发 HTTP。";
 
 export function instructionDocument(input: {
-  role: string;
+  role: string; roleKind?: string | null;
   roleDescription: string;
   customInstructions?: string | null;
   allowEgress: boolean;
@@ -584,7 +584,7 @@ export function instructionDocument(input: {
   composeScope?: boolean;
 }): string {
   const custom = input.customInstructions?.trim() ?? "";
-  return `# DeepSonar Worker
+  return `${roleInstructionHeading(input.roleKind)}
 
 ## 角色
 
@@ -852,7 +852,7 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
       observationalMemoryGatewayToken = omToken.plaintext;
       registerJobEvidenceSecrets(jobId, [observationalMemoryGatewayToken]);
     }
-    env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl;
+    env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl; env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = config.gateway.modelRetryMaxAttempts; // #1476 同一注入路径
     if (provider === "pi" && !materializedProviderConfig) {
       runtimeConfigFiles = materializeProviderSettings({
         agentCli: "pi",
@@ -1174,7 +1174,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
 
   const roleDescription = snapshot.role_description;
   const instructions = instructionDocument({
-    role: type,
+    role: type, roleKind: snapshot.role_kind,
     roleDescription,
     customInstructions: snapshot.instructions_markdown,
     allowEgress,

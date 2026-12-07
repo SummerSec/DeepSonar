@@ -169,6 +169,39 @@ export function assertPiAnthropicThinkingBudget(model, options, effectiveMaxToke
  */
 export const PI_MAIN_BUDGET_SDK_VERSIONS = Object.freeze(['1.6.1', '1.6.0', '1.5.2']);
 
+/**
+ * #1476：模型请求重试次数（含第一次）。默认 30；非法值回落默认并告警一次。
+ *
+ * 实现在这个文件里而不是独立模块：镜像把本文件原样复制进 runtime 并内联成 data 模块，
+ * 任何相对导入在运行时都解析不了。model-retry-policy.ts 只把它转出去给 DSH 和测试用，
+ * 两边永远是同一份实现。
+ */
+export const MODEL_RETRY_DEFAULT_ATTEMPTS = 30;
+export const MODEL_RETRY_MAX_ATTEMPTS_CAP = 100;
+
+export function readModelRetryPolicy(
+  env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = (message) => console.warn(message),
+): { maxAttempts: number; invalid: boolean } {
+  const raw = env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS;
+  if (raw === undefined || raw.trim() === "") return { maxAttempts: MODEL_RETRY_DEFAULT_ATTEMPTS, invalid: false };
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > MODEL_RETRY_MAX_ATTEMPTS_CAP) {
+    // 不用模板字符串：这个文件被 String.raw 模板自包含，反引号会截断外层模板。
+    const value = String(JSON.stringify(raw));
+    warn('[model-retry] DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS=' + value
+      + ' 不是 0-' + String(MODEL_RETRY_MAX_ATTEMPTS_CAP) + ' 的整数，按默认 '
+      + String(MODEL_RETRY_DEFAULT_ATTEMPTS) + ' 次处理');
+    return { maxAttempts: MODEL_RETRY_DEFAULT_ATTEMPTS, invalid: true };
+  }
+  return { maxAttempts: parsed, invalid: false };
+}
+
+/** DSH 的 retryPolicy.maxRetries 是「重试次数」，不含第一次。 */
+export function retriesForAttempts(maxAttempts: number): number {
+  return Math.max(0, Math.trunc(maxAttempts) - 1);
+}
+
 /** Pi 1.6.0's public provider streamSimple extension runs before SDK HTTP generation. */
 export const PI_MAIN_REQUEST_BUDGET_SOURCE = String.raw`
 import { createAssistantMessageEventStream, streamSimple as sdkStreamSimple } from '@earendil-works/pi-ai/compat';
@@ -180,6 +213,24 @@ import { pathToFileURL } from 'node:url';
 ${PRIVATE_CREDENTIAL_READER_SOURCE}
 ${PI_ANTHROPIC_THINKING_POLICY_SOURCE}
 ${PI_REQUEST_ERROR_DIAGNOSTIC_SOURCE}
+// #1476：重试次数读取。模板必须字面包含这段实现，不能用函数源码插值注入：
+// 镜像用 stripTypeScriptTypes 取原始源码，编译产物由 tsc 转译，两者拼出来的字节不一致。
+// 与模块顶层导出的 readModelRetryPolicy 保持同步（单测同时覆盖两份行为）。
+const MODEL_RETRY_DEFAULT_ATTEMPTS = 30;
+const MODEL_RETRY_MAX_ATTEMPTS_CAP = 100;
+function readModelRetryPolicy(env = process.env, warn = (message) => console.warn(message)) {
+  const raw = env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS;
+  if (raw === undefined || raw.trim() === '') return { maxAttempts: MODEL_RETRY_DEFAULT_ATTEMPTS, invalid: false };
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > MODEL_RETRY_MAX_ATTEMPTS_CAP) {
+    const value = String(JSON.stringify(raw));
+    warn('[model-retry] DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS=' + value
+      + ' 不是 0-' + String(MODEL_RETRY_MAX_ATTEMPTS_CAP) + ' 的整数，按默认 '
+      + String(MODEL_RETRY_DEFAULT_ATTEMPTS) + ' 次处理');
+    return { maxAttempts: MODEL_RETRY_DEFAULT_ATTEMPTS, invalid: true };
+  }
+  return { maxAttempts: parsed, invalid: false };
+}
 
 // Resolve the SDK's declared public export from the fixed, lockfile-installed runtime.
 // createRequire.resolve cannot resolve this package's import-only export conditions.
@@ -473,7 +524,10 @@ export function preparePiMainSdkRequest(model, options, allowance) {
   return { model: selected, options: { ...options, maxTokens: limit, maxRetries: 0 } };
 }
 
+
 export function createPiMainRequestBudgetExtension(env = process.env, delegate = sdkStreamSimple) {
+  // #1476：次数只从唯一配置读；SDK 自身的重试保持关闭，让每次尝试都重新走 /_allowance 计费。
+  const maxAttempts = Math.max(1, readModelRetryPolicy(env).maxAttempts);
   const gateway = endpoint(env.DEEPSONAR_REQUEST_POLICY_UPSTREAM);
   const token = readPrivateCredential(env.DEEPSONAR_GATEWAY_TOKEN_FILE);
   if (typeof token !== 'string' || !token) fail('PI_MAIN_BUDGET_TOKEN_MISSING');
@@ -519,7 +573,8 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
             let retryOf;
             // Local loop bound is not a grant: admission enforces the original
             // frozen Job-wide cap across requests, tokens and Attempts.
-            for (let retries = 0; retries <= 2; retries++) {
+            // #1476：重试次数来自 DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS（默认 30，含第一次）。
+            for (let retries = 0; retries < maxAttempts; retries++) {
               stage = 'allowance';
               const allowance = await readMainAllowance(gateway, token, options?.signal);
               stage = 'prepare';
@@ -588,7 +643,7 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
                 failure = failureEvent(error);
               }
               if (!failure) { if (pendingStart) output.push(pendingStart); break; }
-              if (visible || retries >= 2 || options?.signal?.aborted
+              if (visible || retries >= maxAttempts - 1 || options?.signal?.aborted
                 || thrownDiagnostic && thrownDiagnostic.category !== 'transient_retryable'
                 || failure.reason === 'aborted' || failure.error?.stopReason === 'aborted'
                 || permanentRequestDiagnostic(requestDiagnostic(failure.error, 'sdk', options?.signal), options?.signal)

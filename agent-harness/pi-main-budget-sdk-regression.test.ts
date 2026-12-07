@@ -53,7 +53,7 @@ async function fixture(compat: Record<string, unknown> = {}) {
     reasoning: true, input: ["text"], maxTokens: 8192, contextWindow: 1000000,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, compat };
   let start: any, wrapped: any;
-  module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base + "/gateway", ...privateAuth.environment })({
+  module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base + "/gateway", DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment })({
     on(name: string, handler: any) { assert.equal(name, "session_start"); start = handler; },
     registerProvider(_name: string, config: any) { wrapped = config.streamSimple; },
   });
@@ -142,7 +142,7 @@ test("#958 real pi-ai preserves both OpenAI output fields and exposes the one-to
       baseUrl: base + "/v1", reasoning: false, input: ["text"], contextWindow: 1_000_000, maxTokens: 64_000,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, compat: { maxTokensField: field } };
     let start: any, wrapped: any;
-    module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base + "/gateway", ...privateAuth.environment })({
+    module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: base + "/gateway", DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment })({
       on(_name: string, handler: any) { start = handler; },
       registerProvider(_name: string, config: any) { wrapped = config.streamSimple; },
     });

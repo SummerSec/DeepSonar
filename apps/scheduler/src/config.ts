@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { allDeviceRigs, defaultDeviceRig, parseDeviceRigs } from "./device-rigs.js";
 import path from "node:path";
+import { RUNTIME_IMAGE_REGISTRY_DEFAULT_SYNC_SEC, RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC } from "./runtime-image-registry-timing.js";
 
 const DEFAULT_SHARED_ASSETS_HELPER_IMAGE =
   "docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23";
@@ -268,6 +269,11 @@ export const config = {
   gateway: {
     /** Opt-in repair allowance; absent/0 is unlimited. Frozen on first rejection. */
     repairMaxTokens: usageLimit("DEEPSONAR_REPAIR_MAX_TOKENS", 2_000_000),
+    /**
+     * #1476：注入沙箱的模型请求重试次数（含第一次）。Pi 与 DSH 同源读取；
+     * 非法值由沙箱侧按默认 30 处理并记告警，不阻塞执行。
+     */
+    modelRetryMaxAttempts: str("DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS", "30"),
     /** Endpoint injected into every real sandbox CLI configuration. */
     sandboxUrl: str(
       "DEEPSONAR_GATEWAY_SANDBOX_URL",
@@ -569,7 +575,7 @@ export const config = {
     registryGithubToken: str("DEEPSONAR_RUNTIME_REGISTRY_GITHUB_TOKEN"),
     /** #761：清单拉取尝试次数（包含首次），夹到 1–5；1 等于关闭重试。 */
     registryFetchAttempts: boundedInt("DEEPSONAR_RUNTIME_REGISTRY_FETCH_ATTEMPTS", 3, 5),
-    registrySyncSec: int("DEEPSONAR_RUNTIME_REGISTRY_SYNC_SEC", 3600),
+    registrySyncSec: boundedInt("DEEPSONAR_RUNTIME_REGISTRY_SYNC_SEC", RUNTIME_IMAGE_REGISTRY_DEFAULT_SYNC_SEC, RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC),
     /** 0 disables safe DB-known runtime image GC. */
     gcIntervalSec: boundedNonNegativeInt(
       "DEEPSONAR_RUNTIME_IMAGE_GC_INTERVAL_SEC",
