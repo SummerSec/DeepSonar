@@ -273,8 +273,11 @@ const OBSERVE_HELP: Record<string, string> = {
 };
 
 const PROCESS_GAUGE_HELP: Record<string, string> = {
-  deepsonar_shared_assets_orphan_volumes: "对应 Job 已非活跃状态的受管共享资产卷数量",
-  deepsonar_shared_assets_orphan_volume_age_seconds: "对应 Job 已非活跃状态的受管共享资产卷最大年龄秒数",
+  deepsonar_shared_assets_orphan_volumes: "对应 Job 已非活跃状态的受管共享资产卷数量（两类的合计）",
+  deepsonar_shared_assets_orphan_volume_age_seconds: "有分配回执、可自动回收的孤儿卷最大年龄秒数；告警口径看这个",
+  deepsonar_shared_assets_orphan_volumes_reclaimable: "有分配回执、可按回执回收的孤儿卷数量",
+  deepsonar_shared_assets_orphan_volumes_untracked: "没有本库分配回执、只能人工核对的孤儿卷数量",
+  deepsonar_shared_assets_orphan_untracked_age_seconds: "没有分配回执的孤儿卷最大年龄秒数；刻意保留的历史卷会顶住这个数，不参与回收告警",
   deepsonar_cleanup_residual_containers: "Desired-state cleanup 后残留的非活跃受管容器数量",
   deepsonar_cleanup_residual_volumes: "Desired-state cleanup 后残留的非活跃受管卷数量",
   deepsonar_cleanup_skipped_volumes: "最近一轮因活跃执行、归属/回执冲突或生命周期检查跳过的受管卷数量",

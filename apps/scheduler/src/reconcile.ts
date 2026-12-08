@@ -163,14 +163,21 @@ async function refreshSharedAssetsOrphanMetrics(): Promise<void> {
   const remainingOrphans = (await sharedAssetsVolumeManager.listManaged())
     .filter((volume) => !activeJobIds.has(volume.jobId.toLowerCase()));
   const now = Date.now();
-  const oldestAgeSeconds = remainingOrphans.reduce((maximum, volume) => {
+  const oldestAgeSeconds = (volumes: Array<{ createdAt?: string }>) => volumes.reduce((maximum, volume) => {
     if (!volume.createdAt) return maximum;
     const createdAt = Date.parse(volume.createdAt);
     if (!Number.isFinite(createdAt)) return maximum;
     return Math.max(maximum, (now - createdAt) / 1_000);
   }, 0);
+  // 有回执的才可能自动回收；没有回执的只能人工核对（刻意保留的历史卷会一直在这里）。
+  // 两类分开计数与计时，回收告警不会被旧的历史卷一直顶住。
+  const reclaimable = remainingOrphans.filter((volume) => volume.allocationReceipt !== undefined);
+  const untracked = remainingOrphans.filter((volume) => volume.allocationReceipt === undefined);
   setGauge("deepsonar_shared_assets_orphan_volumes", remainingOrphans.length);
-  setGauge("deepsonar_shared_assets_orphan_volume_age_seconds", Math.max(0, oldestAgeSeconds));
+  setGauge("deepsonar_shared_assets_orphan_volumes_reclaimable", reclaimable.length);
+  setGauge("deepsonar_shared_assets_orphan_volumes_untracked", untracked.length);
+  setGauge("deepsonar_shared_assets_orphan_volume_age_seconds", Math.max(0, oldestAgeSeconds(reclaimable)));
+  setGauge("deepsonar_shared_assets_orphan_untracked_age_seconds", Math.max(0, oldestAgeSeconds(untracked)));
 }
 
 /**
