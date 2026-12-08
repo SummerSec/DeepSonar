@@ -170,17 +170,28 @@ test("a selected remote context without DOCKER_HOST is not our port table", () =
   assert.equal(targetsRemoteDockerHost({}, remoteContext("tcp://10.0.0.5:2375")), true);
 });
 
-test("DOCKER_CONTEXT wins over a local DOCKER_HOST", () => {
+test("两者同时设置时以 Docker CLI 的实际优先级为准：DOCKER_HOST 先于 DOCKER_CONTEXT", () => {
+  // Docker CLI v29.1.0 的实测源码（cli/command/cli.go:439-457）：未传显式参数时
+  // 先看 DOCKER_HOST，再（仅当 DOCKER_HOST 未设置时）走 DOCKER_CONTEXT。
+  const env = { DOCKER_CONTEXT: "remote-ssh", DOCKER_HOST: "tcp://10.0.0.5:2375" };
+  assert.equal(targetsRemoteDockerHost(env, remoteContext("ssh://deploy@10.0.0.9")), true,
+    "HOST 是远程 → 即使 context 写成本机（假装）也不许拿本机端口表套到远程 daemon");
+  const envLocalHost = { DOCKER_CONTEXT: "remote-ssh", DOCKER_HOST: "npipe:////./pipe/docker_engine" };
+  assert.equal(targetsRemoteDockerHost(envLocalHost, remoteContext("ssh://deploy@10.0.0.9")), false,
+    "HOST 明确指本机 pipe → 本机（context 被忽略，与 CLI 实测一致）");
+});
+
+test("旧版语义已删除：HOST 未设置时 context 只有一条链，而不是优先于 HOST", () => {
+  // HOST 设置时被优先读取；未设置时查 context show（没有第二条「显式 DOCKER_CONTEXT 直接取胜」分支）。
   const env = { DOCKER_CONTEXT: "remote-ssh", DOCKER_HOST: "npipe:////./pipe/docker_engine" };
-  assert.equal(targetsRemoteDockerHost(env, remoteContext("ssh://deploy@10.0.0.9")), true);
-  // 同一个 env 指向本机 pipe 时仍然是本机。
-  assert.equal(targetsRemoteDockerHost(env, { run: (args) => (args[1] === "show" ? "" : '"npipe:////./pipe/docker_engine"') }), false);
+  assert.equal(targetsRemoteDockerHost(env, remoteContext("ssh://deploy@10.0.0.9")), false,
+    "HOST 指本机 pipe → 本机（context 被忽略，与 CLI 实测一致）");
 });
 
 test("an unresolvable endpoint is treated as remote instead of guessing", () => {
   assert.equal(targetsRemoteDockerHost({}, { run: () => { throw new Error("spawn docker ENOENT"); } }), true);
-  // 选中的 context 答不上端点时也不许当成本机。
-  assert.equal(targetsRemoteDockerHost({ DOCKER_CONTEXT: "remote-ssh" }, { run: () => "" }), true);
+  // 选中的 context（show 结果非 default 但 DOCKER_HOST 未设置）答不上端点时也不许当成本机。
+  assert.equal(targetsRemoteDockerHost({ DOCKER_CONTEXT: "remote-ssh" }, { run: (args) => (args[1] === "show" ? "remote-ssh" : "") }), true);
   assert.equal(targetsRemoteDockerHost({}, { run: (args) => (args[1] === "show" ? "remote-ssh" : "not json") }), true);
 });
 
@@ -256,4 +267,14 @@ test("a recognized table with a usable gap writes the runtime config", () => {
     // The committed file is never touched.
     assert.match(readFileSync(configPath, "utf8"), /^port_range_min = 40000$/mu);
   });
+});
+
+test("CRLF 与行尾空格/注释的 port_range 行也能匹配", () => {
+  const crlf = "[docker]\r\nport_range_min = 43493\r\nport_range_max = 49000\r\n";
+  const spaces = "[docker]\r\nport_range_min =  43493\r\nport_range_max = 49000\r\n";
+  const comments = "[docker]\r\nport_range_min = 43493 # measured\r\nport_range_max = 49000\r\n";
+  assert.doesNotThrow(() => rewritePortRange(crlf, 43493, 49000));
+  assert.doesNotThrow(() => rewritePortRange(spaces, 43493, 49000));
+  assert.doesNotThrow(() => rewritePortRange(comments, 43493, 49000));
+  assert.ok(rewritePortRange(crlf, 43493, 49000).includes("port_range_min = 43493"));
 });

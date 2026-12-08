@@ -133,20 +133,21 @@ export function parseDockerEndpoint(text) {
 /**
  * The endpoint the deploy's docker CLI actually talks to.
  *
- * `DOCKER_CONTEXT` wins over `DOCKER_HOST`, and a selected remote context works
- * without `DOCKER_HOST` at all, so reading the env alone is not enough.
+ * Docker CLI（实测 v29.1.0 源码 cli/command/cli.go:439-457）的实际优先级：
+ * DOCKER_HOST 先于 DOCKER_CONTEXT——只有 DOCKER_HOST 未设置时才走 context 解析链。
+ * 之前的实现把顺序写反了，本函数按 CLI 实测修正。
  */
 export function effectiveDockerEndpoint(env = process.env, deps = {}) {
   const run = deps.run ?? runDockerCli;
-  const selected = String(env.DOCKER_CONTEXT ?? "").trim();
-  if (selected && selected !== "default") {
-    return requireContextEndpoint(selected, run);
-  }
+  const host = String(env.DOCKER_HOST ?? "").trim();
+  if (host) return host;
+  // DOCKER_HOST 未设置：CLI 走项目默认链（context.yaml）⇒ 显式 DOCKER_CONTEXT 不再有
+  // 特殊优先级；读 `context show` 的结果即可，与 CLI 实测一致。
   const current = String(run(["context", "show"]) ?? "").trim();
   if (current && current !== "default") {
     return requireContextEndpoint(current, run);
   }
-  return String(env.DOCKER_HOST ?? "").trim();
+  return "";
 }
 
 /** A named context we cannot read is not evidence of a local daemon: fail closed. */
