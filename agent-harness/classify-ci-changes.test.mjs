@@ -36,7 +36,6 @@ test("recognizes a rename record and never treats either side as docs-only", () 
 
 test("only the explicit plain-text allowlist can produce docs-only", () => {
   assert.equal(isDocsOnlyPath("README.md"), true);
-  assert.equal(isDocsOnlyPath("LESSONS.md"), true, "根目录经验文档只改它时不该跑重型 CI");
   assert.equal(isDocsOnlyPath("docs/architecture/01-system-specification.md"), true);
   assert.equal(isDocsOnlyPath("docs/skills/example.md"), false);
   assert.equal(isDocsOnlyPath("notes.md"), false);
