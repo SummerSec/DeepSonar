@@ -1293,7 +1293,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
           });
           console.warn(`[dispatcher] provision_adoption job=${jobId} outcome=${adopted}`);
         } catch (adoptionError) {
-          console.error(`[dispatcher] provision adoption lookup failed ${jobId}:`, adoptionError);
+          console.error(`[dispatcher] provision adoption failed ${jobId}:`, adoptionError);
         }
       }
       throw error;

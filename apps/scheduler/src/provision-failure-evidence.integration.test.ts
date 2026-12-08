@@ -248,6 +248,24 @@ test("provision diagnostics commit before cleanup and read back only through the
       listResources: async () => { throw new Error("不得回退到跨宿主列表"); },
     }) as unknown as Parameters<typeof adoption.adoptUnknownProvisionSandbox>[0]["runner"];
 
+    const unaudited = await adoptJob();
+    await sql`ALTER TABLE audit_logs ADD CONSTRAINT test_reject_adoption
+      CHECK (action <> 'job.provision_adopted' OR after_json->>'outcome' <> 'adopted') NOT VALID`;
+    try {
+      await assert.rejects(adoption.adoptUnknownProvisionSandbox({
+        runner: adoptionRunner([{ resourceId: "fixture-sandbox", ...unaudited }]),
+        ...unaudited, projectId: adoptionProject,
+      }), (error: { code?: string }) => error.code === "23514");
+      const [pointers] = await sql`SELECT j.sandbox_id AS job, a.sandbox_id AS attempt
+        FROM jobs j JOIN job_attempts a ON a.job_id=j.id WHERE a.id=${unaudited.attemptId}`;
+      assert.deepEqual(pointers, { job: null, attempt: null });
+      const unauditedAudits = await sql`SELECT id FROM audit_logs
+        WHERE resource_id = ${unaudited.jobId} AND action = 'job.provision_adopted'`;
+      assert.equal(unauditedAudits.length, 0);
+    } finally {
+      await sql`ALTER TABLE audit_logs DROP CONSTRAINT test_reject_adoption`;
+    }
+
     const uniqueJob = await adoptJob();
     assert.equal(await adoption.adoptUnknownProvisionSandbox({
       runner: adoptionRunner([{ resourceId: "sbx-a", ...uniqueJob }]),
@@ -260,6 +278,8 @@ test("provision diagnostics commit before cleanup and read back only through the
     const [adoptionAudit] = await sql`SELECT after_json FROM audit_logs
       WHERE action = 'job.provision_adopted' AND resource_id = ${uniqueJob.jobId}`;
     assert.equal(adoptionAudit.after_json.outcome, "adopted");
+    assert.equal(adoptionAudit.after_json.sandbox_id, "sbx-a");
+    assert.equal(adoptionAudit.after_json.attempt_id, uniqueJob.attemptId);
 
     const duplicatedJob = await adoptJob();
     assert.equal(await adoption.adoptUnknownProvisionSandbox({
@@ -303,6 +323,17 @@ test("provision diagnostics commit before cleanup and read back only through the
       "拒绝写回时 Job 与 Attempt 都不得改动");
     const [refusedEffect] = await sql`SELECT status FROM job_attempt_effects WHERE attempt_id = ${refusedJob.attemptId}`;
     assert.equal(refusedEffect.status, "effect_pending", "拒绝写回不得改动效果状态");
+
+    const mismatchedJob = await adoptJob();
+    await assert.rejects(adoption.adoptUnknownProvisionSandbox({
+      runner: adoptionRunner([{ resourceId: "sbx-mismatch", ...mismatchedJob }]),
+      ...mismatchedJob, projectId: otherProjectId,
+    }), /PROVISION_ADOPTION_PROJECT_MISMATCH/);
+    const [mismatched] = await sql`SELECT j.sandbox_id AS job_sandbox, a.sandbox_id AS attempt_sandbox
+      FROM jobs j JOIN job_attempts a ON a.job_id = j.id WHERE j.id = ${mismatchedJob.jobId}`;
+    assert.deepEqual({ ...mismatched }, { job_sandbox: null, attempt_sandbox: null });
+    assert.equal((await sql`SELECT id FROM audit_logs
+      WHERE resource_id = ${mismatchedJob.jobId} AND action = 'job.provision_adopted'`).length, 0);
 
     // 采纳写的是持续审计，项目只能留壳，不能硬删（gate-contract 棘轮）。
     const { deleteProjectsLeavingAuditShells } = await import("./test-project-teardown.js");
