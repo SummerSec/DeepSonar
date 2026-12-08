@@ -54,6 +54,11 @@ export type WorkerHealthProbe = {
   /** false = 这一轮没有可用的验证手段，结果不得改写停派状态。 */
   verifiable: boolean;
   /**
+   * true = 一次 create 都没发出（前置检查/配置失败）。此时调用方不需要写 attempted，
+   * 也不应该把这次记为「已发起」。该轮失败按「有效失败」计：宿主停派状态保持原样。
+   */
+  notStarted?: boolean;
+  /**
    * 创建结果未知（宿主可能已受理但客户端没拿到句柄）。此时不能清掉库里的探针租约，
    * 否则另一个调度器会立刻再建一个探针；让租约自然过期更安全。
    */
@@ -110,7 +115,9 @@ export async function probeWorkerHealth(
     useServerProxy: true,
   });
   // 宿主侧终态证据：建之前先看这台宿主上还有没有没结束的探针沙箱（上一轮超时后残留、
-  // 或别的副本刚建的）。有就不建第二个；查不出来也一样不建——「没确认结束」不能当「已结束」。
+  // 或别的副本刚建的）。有就不建第二个：
+  //   仍能确认「没发出去过」-> 只返回 not_reachable（结果可定，调用方按失败处理或还原轮次）；
+  //   列表本身失败 -> 连接成疑问，如实标 verifiable=false，绝不能算「发起后结果未知」。
   try {
     const leftovers = await withTimeout(client.list({ jobId: PROBE_JOB_META }), timeoutMs, "WORKER_HEALTH_LIST");
     if (leftovers.length > 0) {
@@ -118,7 +125,9 @@ export async function probeWorkerHealth(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { healthy: false, verifiable: false, outcomeUnknown: true, reason: `无法确认宿主上是否仍有探针沙箱：${message}` };
+    // 前置 list 失败：一次 create 都没发出。它与「已发出但没拿到回执」是两种状态，必须区分：
+    // 让调度循环按「未发起的有效失败」处理（不标 attempted），并继续去检查其它宿主。
+    return { healthy: false, verifiable: false, notStarted: true, reason: `无法确认宿主上是否仍有探针沙箱（前置检查失败）：${message}` };
   }
   const controller = new AbortController();
   // 计时器自己记一笔：靠错误文案判断「是否超时」不可靠（AbortError 文案随运行时变化）。
@@ -243,19 +252,28 @@ export async function runPendingWorkerHealthChecks(deps: {
     try {
       round = await claimProbe(workerId, WORKER_HEALTH_PROBE_LEASE_MS);
       if (!round) continue;
-      verified += 1;
+      result = await probe(workerId);
       // 外部创建前必须先把「已发起」写进库：否则本进程崩在 create 与写回之间，
-      // 别的副本会在租约过期后当成「没发过」再建一只。
-      if (!(await markAttempted(workerId, round))) {
-        verified -= 1;
+      // 别的副本会在租约过期后当成「没发过」再建一只。真正要发 create 的轮次才标。
+      if (!result.notStarted && !(await markAttempted(workerId, round))) {
         continue;
       }
-      result = await probe(workerId);
+      verified += 1;
     } finally {
       probesInFlight.delete(workerId);
     }
-    // 顺序要紧：outcomeUnknown 先判。宿主可能还有未结束的探针时，这一轮**没发起**检查
-    // （verifiable=false），但租约必须保留——先走不可验证分支会把租约还掉，别的副本立刻重试。
+    // 顺序要紧：
+    // 1) notStarted（一次 create 都没发出去）→ 还租约，不给这台宿主写「已发起」，
+    //    也不让它占着「检查过一轮」的预算——它根本没验证，下一轮还要再试。
+    // 2) outcomeUnknown（已发起、结果没拿到）→ 保留租约，并记成宿主级持久状态，
+    //    防止其它副本在租约过期后把它当「没发过」而重复建探针。
+    // 3) verifiable=false 但没有上述两类（如未配置探针镜像）→ 同样还租约，下一轮再试。
+    if (result.notStarted) {
+      verified -= 1;
+      console.warn(`[worker-pty-circuit] health check not started worker=${workerId}: ${result.reason}`);
+      await releaseProbe(workerId, round);
+      continue;
+    }
     if (result.outcomeUnknown) {
       // 没发起检查（宿主持有残留探针）就不算这一轮验证过；发起但结果未知仍算发过。
       if (!result.verifiable) verified -= 1;

@@ -234,7 +234,7 @@ test("#1339 宿主上还有未结束的探针沙箱时不新建第二个", async
   resetWorkerHealthProbeStateForTests();
 });
 
-test("#1339 查不出宿主上是否还有探针时同样不新建", async () => {
+test("#1339 查不出宿主上是否还有探针时同样不新建（notStarted，不是 outcomeUnknown）", async () => {
   resetWorkerHealthProbeStateForTests();
   let created = 0;
   const client = {
@@ -243,7 +243,8 @@ test("#1339 查不出宿主上是否还有探针时同样不新建", async () =>
   };
   const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => client as never });
   assert.equal(created, 0);
-  assert.equal(result.outcomeUnknown, true, "无法确认结束就不能当已结束");
+  assert.equal(result.notStarted, true, "一次 create 都没发出去，must != outcome unknown");
+  assert.equal(result.outcomeUnknown, undefined, "不能与「已发出未确认」混为一谈");
   resetWorkerHealthProbeStateForTests();
 });
 
@@ -324,5 +325,69 @@ test("#1339 结果未知记成宿主级状态，之后不再自动建探针", as
   });
   assert.deepEqual(marked, ["worker-a"], "未知必须留成宿主级状态");
   assert.deepEqual(released, [], "未知不是不可验证，不能顺手还租约");
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 前置 checked 失败时不发探针，也不占用该轮预算", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const markedAttempted: string[] = [];
+  const markedUnknown: string[] = [];
+  const released: string[] = [];
+  const applied: string[] = [];
+  const created: string[] = [];
+  let listFails = true;
+  const probe = async (_workerId: string) => {
+    // 模拟真实 probeWorkerHealth 的前置 list 失败路径：
+    if (listFails) {
+      return { healthy: false, verifiable: false, notStarted: true, reason: "前置 list 失败：宿主连不上" };
+    }
+    created.push(_workerId);
+    return { healthy: true, verifiable: true, reason: "ok" };
+  };
+  let releasedOnce = false;
+  await runPendingWorkerHealthChecks({
+    probe,
+    circuit: { workersNeedingHealthCheck: () => ["A"], forget: () => undefined },
+    listPaused: async () => [],
+    claimProbe: async () => ({ token: "t", paused: false }),
+    apply: async (workerId) => { applied.push(workerId); return "paused"; },
+    releaseProbe: async (workerId) => { released.push(workerId); releasedOnce = true; return true; },
+    markAttempted: async (workerId) => { markedAttempted.push(workerId); return true; },
+    markUnknown: async (workerId) => { markedUnknown.push(workerId); return true; },
+  });
+  assert.equal(releasedOnce, true, "没发 create 就得还租约");
+  assert.deepEqual(markedAttempted, [], "前置失败不得标「已发起」");
+  assert.deepEqual(markedUnknown, [], "前置失败也不是「结果未知」");
+  assert.deepEqual(created, [], "更不能真的去建探针沙箱");
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 notStarted 不拖停后面的宿主检查", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const applied: string[] = [];
+  const released: string[] = [];
+  const markedAttempted: string[] = [];
+  const healthyChecked: string[] = [];
+  let listFails = true;
+  const probe = async (workerId: string) => {
+    if (listFails && workerId === "A") {
+      return { healthy: false, verifiable: false, notStarted: true, reason: "A 前置 list 失败" };
+    }
+    healthyChecked.push(workerId);
+    return { healthy: true, verifiable: true, reason: "ok" };
+  };
+  await runPendingWorkerHealthChecks({
+    probe,
+    circuit: { workersNeedingHealthCheck: () => ["A", "B"], forget: () => undefined },
+    listPaused: async () => [],
+    claimProbe: async () => ({ token: "t", paused: false }),
+    apply: async (workerId) => { applied.push(workerId); return "verified"; },
+    releaseProbe: async (workerId) => { released.push(workerId); return true; },
+    markAttempted: async (workerId) => { markedAttempted.push(workerId); return true; },
+    markUnknown: async () => true,
+  });
+  assert.deepEqual(released, ["A"], "A 没发 create，租约立即还回");
+  assert.deepEqual(markedAttempted, ["B"], "B 照常发起探针");
+  assert.deepEqual(healthyChecked, ["B"], "B 不被 A 的前置失败牵连");
   resetWorkerHealthProbeStateForTests();
 });
