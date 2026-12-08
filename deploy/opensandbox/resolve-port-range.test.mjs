@@ -4,7 +4,7 @@
 // review — every fallback that must leave the committed config alone.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -148,11 +148,11 @@ test("a config without the keys is rejected instead of silently patched", () => 
 
 // Fake docker CLI: `context show` answers with the active context, `context inspect`
 // answers with that context's endpoint. Keeps the unit tests off a real daemon.
-const localContext = () => ({ run: (args) => (args[1] === "show" ? "desktop-linux" : '"npipe:////./pipe/dockerDesktopLinuxEngine"') });
+const localContext = () => ({ run: (args) => (args[1] === "show" ? "desktop-linux\n" : '"npipe:////./pipe/dockerDesktopLinuxEngine"') });
 const remoteContext = (endpoint) => ({
-  run: (args) => (args[1] === "show" ? "remote-ssh" : JSON.stringify(endpoint)),
+  run: (args) => (args[1] === "show" ? "remote-ssh\n" : JSON.stringify(endpoint)),
 });
-const defaultContext = () => ({ run: (args) => (args[1] === "show" ? "default" : "") });
+const defaultContext = () => ({ run: (args) => (args[1] === "show" ? "default\n" : "") });
 
 test("remote DOCKER_HOST is not our port table", () => {
   assert.equal(targetsRemoteDockerHost({}, defaultContext()), false);
@@ -170,29 +170,47 @@ test("a selected remote context without DOCKER_HOST is not our port table", () =
   assert.equal(targetsRemoteDockerHost({}, remoteContext("tcp://10.0.0.5:2375")), true);
 });
 
-test("两者同时设置时以 Docker CLI 的实际优先级为准：DOCKER_HOST 先于 DOCKER_CONTEXT", () => {
-  // Docker CLI v29.1.0 的实测源码（cli/command/cli.go:439-457）：未传显式参数时
-  // 先看 DOCKER_HOST，再（仅当 DOCKER_HOST 未设置时）走 DOCKER_CONTEXT。
-  const env = { DOCKER_CONTEXT: "remote-ssh", DOCKER_HOST: "tcp://10.0.0.5:2375" };
-  assert.equal(targetsRemoteDockerHost(env, remoteContext("ssh://deploy@10.0.0.9")), true,
-    "HOST 是远程 → 即使 context 写成本机（假装）也不许拿本机端口表套到远程 daemon");
-  const envLocalHost = { DOCKER_CONTEXT: "remote-ssh", DOCKER_HOST: "npipe:////./pipe/docker_engine" };
-  assert.equal(targetsRemoteDockerHost(envLocalHost, remoteContext("ssh://deploy@10.0.0.9")), false,
-    "HOST 明确指本机 pipe → 本机（context 被忽略，与 CLI 实测一致）");
+test("DOCKER_HOST wins over DOCKER_CONTEXT, and DOCKER_CONTEXT wins over context show", () => {
+  // DOCKER_HOST 远程 + DOCKER_CONTEXT 本机同时设置时必须判为远程。
+  assert.equal(
+    targetsRemoteDockerHost({ DOCKER_HOST: "tcp://10.0.0.5:2375", DOCKER_CONTEXT: "desktop-linux" }, localContext()),
+    true,
+  );
+  assert.equal(
+    targetsRemoteDockerHost({ DOCKER_HOST: "ssh://deploy@10.0.0.9", DOCKER_CONTEXT: "default" }, defaultContext()),
+    true,
+  );
+  // DOCKER_HOST 本机覆盖远程 DOCKER_CONTEXT。
+  assert.equal(
+    targetsRemoteDockerHost(
+      { DOCKER_HOST: "npipe:////./pipe/docker_engine", DOCKER_CONTEXT: "remote-ssh" },
+      remoteContext("ssh://deploy@10.0.0.9"),
+    ),
+    false,
+  );
+  // 未设 DOCKER_HOST 时，DOCKER_CONTEXT 覆盖 docker context show。
+  assert.equal(
+    targetsRemoteDockerHost({ DOCKER_CONTEXT: "default" }, remoteContext("ssh://deploy@10.0.0.9")),
+    false,
+  );
+  assert.equal(
+    targetsRemoteDockerHost({ DOCKER_CONTEXT: "remote-ssh" }, remoteContext("ssh://deploy@10.0.0.9")),
+    true,
+  );
+  assert.equal(
+    targetsRemoteDockerHost({ DOCKER_CONTEXT: "desktop-linux" }, localContext()),
+    false,
+  );
 });
 
-test("旧版语义已删除：HOST 未设置时 context 只有一条链，而不是优先于 HOST", () => {
-  // HOST 设置时被优先读取；未设置时查 context show（没有第二条「显式 DOCKER_CONTEXT 直接取胜」分支）。
-  const env = { DOCKER_CONTEXT: "remote-ssh", DOCKER_HOST: "npipe:////./pipe/docker_engine" };
-  assert.equal(targetsRemoteDockerHost(env, remoteContext("ssh://deploy@10.0.0.9")), false,
-    "HOST 指本机 pipe → 本机（context 被忽略，与 CLI 实测一致）");
-});
-
-test("an unresolvable endpoint is treated as remote instead of guessing", () => {
+test("an unresolvable endpoint or empty context show is treated as remote instead of guessing", () => {
   assert.equal(targetsRemoteDockerHost({}, { run: () => { throw new Error("spawn docker ENOENT"); } }), true);
-  // 选中的 context（show 结果非 default 但 DOCKER_HOST 未设置）答不上端点时也不许当成本机。
-  assert.equal(targetsRemoteDockerHost({ DOCKER_CONTEXT: "remote-ssh" }, { run: (args) => (args[1] === "show" ? "remote-ssh" : "") }), true);
-  assert.equal(targetsRemoteDockerHost({}, { run: (args) => (args[1] === "show" ? "remote-ssh" : "not json") }), true);
+  // docker context show 返回空输出时 fail-closed 判为远程。
+  assert.equal(targetsRemoteDockerHost({}, { run: () => "" }), true);
+  assert.equal(targetsRemoteDockerHost({}, { run: () => "   \n" }), true);
+  // 选中的 context 答不上端点时也不许当成本机。
+  assert.equal(targetsRemoteDockerHost({ DOCKER_CONTEXT: "remote-ssh" }, { run: () => "" }), true);
+  assert.equal(targetsRemoteDockerHost({}, { run: (args) => (args[1] === "show" ? "remote-ssh\n" : "not json") }), true);
 });
 
 test("non-Windows hosts are skipped and never write", () => {
@@ -254,7 +272,7 @@ test("a remote daemon is skipped even on win32", () => {
 });
 
 test("a recognized table with a usable gap writes the runtime config", () => {
-  withTempConfig(({ configPath, outputPath }) => {
+  withTempConfig(({ dir, configPath, outputPath }) => {
     const result = resolveRuntimeConfig({
       configPath, outputPath, platform: "win32", env: {}, dockerRun: defaultContext().run,
       readRanges: () => ({ recognized: true, ranges: OBSERVED_RANGES }),
@@ -266,6 +284,7 @@ test("a recognized table with a usable gap writes the runtime config", () => {
     assert.match(written, /^port_range_max = 49000$/mu);
     // The committed file is never touched.
     assert.match(readFileSync(configPath, "utf8"), /^port_range_min = 40000$/mu);
+    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
   });
 });
 

@@ -14,6 +14,6 @@ export function classifySandboxStartFailure(message: string): "egress_port_confl
   const startFailed = /SANDBOX_START_FAILED|egress sidecar container failed to start/iu.test(text);
   if (!startFailed) return null;
   const egressContext = /egress|sidecar|exposing port|port_range|port range/iu.test(text);
-  const portEvidence = /ports are not available|exposing port|bind:.*(?:forbidden|access permissions)|address already in use/iu.test(text);
+  const portEvidence = /ports are not available|bind:.*(?:forbidden|access permissions)|address already in use/iu.test(text);
   return egressContext && portEvidence ? "egress_port_conflict" : "sandbox_start_failed";
 }

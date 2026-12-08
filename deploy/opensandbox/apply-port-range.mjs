@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /** Negotiate a bind mount before Compose runs. An existing container always keeps its source. */
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { decidePortRange, rewritePortRange, targetsRemoteDockerHost } from "./resolve-port-range.mjs";
+import { decidePortRange, rewritePortRange, targetsRemoteDockerHost, writeFileAtomic } from "./resolve-port-range.mjs";
 
 export const DOCKER_TIMEOUT_MS = 10_000;
 export const OPEN_SANDBOX_CONTAINER = "deepsonar-opensandbox";
@@ -23,6 +23,13 @@ function defaultRun(args, timeoutMs = DOCKER_TIMEOUT_MS) {
   });
 }
 
+const ABSENT_CONTAINER_PREFIXES = [
+  "error: no such object: ",
+  "error: no such container: ",
+  "error response from daemon: no such container: ",
+  "error response from daemon: no such object: ",
+];
+
 /**
  * 运行中容器**实际挂载**的配置路径。忙时保留的就是这一份：不能按目录里的文件名排序猜，
  * 历史残留文件会让挂载源被换成另一份，Compose 随即重建正在服务任务的容器。
@@ -32,15 +39,21 @@ function defaultRun(args, timeoutMs = DOCKER_TIMEOUT_MS) {
 export function currentConfigMountSource(run = defaultRun, container = OPEN_SANDBOX_CONTAINER) {
   let out;
   try {
-    out = run(["inspect", "--format", '{{range .Mounts}}{{if eq .Type "bind"}}{{.Destination}}={{.Source}}\n{{end}}{{end}}', container]);
+    out = run(["container", "inspect", "--format", '{{range .Mounts}}{{if eq .Type "bind"}}{{.Destination}}={{.Source}}\n{{end}}{{end}}', container]);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const diagnostic = String(error?.stderr ?? message).trim().toLowerCase();
-    const absent = ["error: no such object: ", "error: no such container: ", "error response from daemon: no such container: "];
-    if (absent.some(prefix => diagnostic === prefix + container.toLowerCase())) return { state: "absent" };
+    const rawDiagnostic = error?.stderr != null && String(error.stderr).trim() ? String(error.stderr) : message;
+    const lines = rawDiagnostic
+      .split(/\r?\n/u)
+      .map((line) => line.trim().toLowerCase())
+      .filter((line) => line && !line.startsWith("warning:"));
+    const target = container.toLowerCase();
+    if (lines.length === 1 && ABSENT_CONTAINER_PREFIXES.some((prefix) => lines[0] === prefix + target)) {
+      return { state: "absent" };
+    }
     return { state: "unknown", reason: message };
   }
-  for (const line of String(out ?? "").split("\n")) {
+  for (const line of String(out ?? "").split(/\r?\n/u)) {
     const index = line.indexOf("=");
     if (index <= 0) continue;
     const destination = line.slice(0, index).trim();
@@ -53,7 +66,9 @@ export function currentConfigMountSource(run = defaultRun, container = OPEN_SAND
 // Docker Desktop reports daemon-side drive paths. Compose needs the same client-side bind source.
 function clientPath(source, platform) {
   if (platform !== "win32") return source;
-  return source.replace(/^\/(?:run\/desktop\/mnt\/host|host_mnt)\/([a-z])\//iu, (_, drive) => drive + ":/");
+  const match = /^\/(?:run\/desktop\/mnt\/host|host_mnt)\/([a-z])\/(.*)$/iu.exec(source);
+  if (!match) return source;
+  return path.win32.normalize(`${match[1].toUpperCase()}:\\${match[2]}`);
 }
 
 export function preparePortRange(input) {
@@ -78,16 +93,24 @@ export function preparePortRange(input) {
   const { min, max } = decision.gap;
   const target = rangeConfigPath(outputDir, min, max);
   const rewritten = rewritePortRange(readFileSync(configPath, "utf8"), min, max);
-  writeFileSync(target, rewritten, "utf8");
+  writeFileAtomic(target, rewritten);
   return { status: "written", path: target, min, max };
 }
 
 
 /** 部署后核对：容器挂载的是新文件，容器里读到的就是新范围。 */
 export function verifyAppliedPortRange(input) {
-  const { expectedPath, min, max, container = OPEN_SANDBOX_CONTAINER, run = defaultRun } = input;
+  const {
+    expectedPath,
+    min,
+    max,
+    container = OPEN_SANDBOX_CONTAINER,
+    platform = process.platform,
+    run = defaultRun,
+  } = input;
+  const pathApi = platform === "win32" ? path.win32 : path;
   const mount = currentConfigMountSource(run, container);
-  if (mount.state !== "mounted" || path.relative(clientPath(mount.source, process.platform), expectedPath) !== "") {
+  if (mount.state !== "mounted" || pathApi.relative(clientPath(mount.source, platform), expectedPath) !== "") {
     return { ok: false, reason: `${container} 的配置挂载与部署选定的文件不符` };
   }
   if (min === undefined && max === undefined) return { ok: true };
@@ -97,8 +120,8 @@ export function verifyAppliedPortRange(input) {
   } catch (error) {
     return { ok: false, reason: `无法读取容器内配置：${error instanceof Error ? error.message : String(error)}` };
   }
-  const minMatch = /^port_range_min\s*=\s*(\d+)$/mu.exec(String(inside ?? ""));
-  const maxMatch = /^port_range_max\s*=\s*(\d+)$/mu.exec(String(inside ?? ""));
+  const minMatch = /^port_range_min\s*=\s*(\d+)\s*(?:#.*)?$/mu.exec(String(inside ?? ""));
+  const maxMatch = /^port_range_max\s*=\s*(\d+)\s*(?:#.*)?$/mu.exec(String(inside ?? ""));
   if (!minMatch || !maxMatch || Number(minMatch[1]) !== min || Number(maxMatch[1]) !== max) {
     return { ok: false, reason: `容器内范围是 ${minMatch?.[1] ?? "?"}-${maxMatch?.[1] ?? "?"}，期望 ${min}-${max}` };
   }

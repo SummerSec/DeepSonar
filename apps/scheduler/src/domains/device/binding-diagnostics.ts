@@ -3,6 +3,7 @@ import {
   DEVICE_LEASE_ERROR_CODES,
   DeviceRequirement as DeviceRequirementSchema,
 } from "@deepsonar/shared-types";
+import type { AttemptRecovery } from "../../provision-retry-budget.js";
 
 /** Dispatcher 只在真实设备失败路径写入这两个稳定失败码（见 classifyDispatcherFailure）。 */
 const DEVICE_FAILURE_REASONS = new Set<string>(Object.values(DEVICE_LEASE_ERROR_CODES));
@@ -75,7 +76,7 @@ export interface DeviceBindingAttempt {
   state: DeviceBindingState;
   reason: string;
   /** 失败终态后来怎么恢复的（#1473）；非失败 Attempt 与没有证据时为 null。 */
-  recovery: string | null;
+  recovery: AttemptRecovery | null;
   /** 该 Attempt 的租约显示行（有界窗口内的部分）；分档判定用计数，不用显示窗口。 */
   leases: DeviceBindingLease[];
 }
@@ -117,7 +118,7 @@ export interface DeviceBindingAttemptRow {
   /** job_attempts.outcome_json.reason：调度器分类后的终态原因，设备失败码才代表真的调用过 broker。 */
   failure_reason: string | null;
   /** #1473：这次失败后来是自动重试、人工 rerun 还是没人接手；非失败 Attempt 为 null。 */
-  recovery?: string | null;
+  recovery?: AttemptRecovery | null;
 }
 
 function readCanvasRequirement(target: unknown): DeviceRequirement | null {
@@ -351,7 +352,7 @@ export async function readDeviceBindingDiagnostics(
       error: string | null;
       failure_reason: string | null;
       /** #1473：调用方算好的恢复来源，投影要原样带出去。 */
-      recovery?: string | null;
+      recovery?: AttemptRecovery | null;
     }>;
   },
 ): Promise<DeviceBindingDiagnostics> {

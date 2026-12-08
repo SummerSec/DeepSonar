@@ -17,11 +17,13 @@
  *
  * Scope: the table belongs to the machine running `netsh`, which is the host
  * whose ports Docker binds. When the docker CLI in use talks to another host
- * (`DOCKER_HOST`, or a selected remote `DOCKER_CONTEXT` which takes priority)
- * the local table says nothing about that host, so detection is skipped.
+ * (`DOCKER_HOST`, which takes priority over `DOCKER_CONTEXT`, or the active
+ * `docker context show` context) the local table says nothing about that host,
+ * so detection is skipped.
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -130,24 +132,45 @@ export function parseDockerEndpoint(text) {
   }
 }
 
+/** Write via a sibling temp file + rename so readers never observe a half-written TOML. */
+export function writeFileAtomic(targetPath, content) {
+  const tempPath = path.join(
+    path.dirname(targetPath),
+    `.${path.basename(targetPath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    writeFileSync(tempPath, content, "utf8");
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    try {
+      rmSync(tempPath, { force: true });
+    } catch {
+      // Preserve the original write/rename failure.
+    }
+    throw error;
+  }
+}
+
 /**
  * The endpoint the deploy's docker CLI actually talks to.
  *
- * Docker CLI（实测 v29.1.0 源码 cli/command/cli.go:439-457）的实际优先级：
- * DOCKER_HOST 先于 DOCKER_CONTEXT——只有 DOCKER_HOST 未设置时才走 context 解析链。
- * 之前的实现把顺序写反了，本函数按 CLI 实测修正。
+ * Follows Docker CLI precedence: `DOCKER_HOST` overrides `DOCKER_CONTEXT`,
+ * which overrides the active context reported by `docker context show`.
+ * An empty `docker context show` output fails closed instead of assuming local.
  */
 export function effectiveDockerEndpoint(env = process.env, deps = {}) {
-  const run = deps.run ?? runDockerCli;
   const host = String(env.DOCKER_HOST ?? "").trim();
   if (host) return host;
-  // DOCKER_HOST 未设置：CLI 走项目默认链（context.yaml）⇒ 显式 DOCKER_CONTEXT 不再有
-  // 特殊优先级；读 `context show` 的结果即可，与 CLI 实测一致。
-  const current = String(run(["context", "show"]) ?? "").trim();
-  if (current && current !== "default") {
-    return requireContextEndpoint(current, run);
+  const run = deps.run ?? runDockerCli;
+  const selected = String(env.DOCKER_CONTEXT ?? "").trim();
+  if (selected) {
+    if (selected === "default") return "";
+    return requireContextEndpoint(selected, run);
   }
-  return "";
+  const current = String(run(["context", "show"]) ?? "").trim();
+  if (!current) throw new Error("docker context show did not report a context");
+  if (current === "default") return "";
+  return requireContextEndpoint(current, run);
 }
 
 /** A named context we cannot read is not evidence of a local daemon: fail closed. */
@@ -229,7 +252,7 @@ export function resolveRuntimeConfig(input) {
   if (decision.status !== "decided") return decision;
   const { gap, excluded } = decision;
   const rewritten = rewritePortRange(readFileSync(configPath, "utf8"), gap.min, gap.max);
-  writeFileSync(outputPath, rewritten, "utf8");
+  writeFileAtomic(outputPath, rewritten);
   return { status: "written", gap, excluded };
 }
 
