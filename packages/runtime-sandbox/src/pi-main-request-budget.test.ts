@@ -367,7 +367,7 @@ test("main recovery buffers only an empty failed generation and requires the aut
       const headers = { "X-Deepsonar-Request-Id": "cannot-override", "x-custom": "preserved" };
       const calls: any[] = []; const context = { messages: [] };
       let start: any, stream: any, sdkContext: unknown;
-      module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: options.maxAttempts ?? "3", ...privateAuth.environment },
+      module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
         async function* (_model: any, ctx: any, options: any) {
           assert.deepEqual(ctx, context);
           if (calls.length) assert.equal(ctx, sdkContext, "recovery reuses the same safe context projection");
