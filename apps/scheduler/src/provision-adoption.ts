@@ -77,6 +77,14 @@ export async function adoptUnknownProvisionSandbox(input: {
   // 只把 ID 记回这次 Attempt。锁序与生命周期一致（先 Job 再 Attempt），并且先核对
   // 「仍是同一活动轮次、未取消、两边都还没有沙箱」；任何一项不成立就两边都不动，
   // 不让采纳只写进去一半。phase 与效果结算一律不改，所以不会因此恢复执行。
+  const auditDecision = (connection: typeof sql, outcome: "adopted" | "not_recorded", reason: string) =>
+    recordDurableSystemAudit({
+      action: "job.provision_adopted", projectId: input.projectId, resourceType: "job", resourceId: input.jobId,
+      after: {
+        schema: PROVISION_ADOPTION_SCHEMA, job_id: input.jobId, attempt_id: input.attemptId,
+        sandbox_id: outcome === "adopted" ? verdict.resourceId : null, outcome, reason,
+      },
+    }, connection);
   const recorded = await db.begin(async (txRaw) => {
     // SAFETY: the transaction handle exposes the same tagged-template interface as sql.
     const tx = txRaw as unknown as typeof sql;
@@ -98,18 +106,11 @@ export async function adoptUnknownProvisionSandbox(input: {
     const [boundAttempt] = await tx`UPDATE job_attempts SET sandbox_id = ${verdict.resourceId}, updated_at = clock_timestamp()
       WHERE id = ${input.attemptId} AND status = 'active' AND sandbox_id IS NULL RETURNING id`;
     if (!boundAttempt) throw new Error("PROVISION_ADOPTION_ATTEMPT_CHANGED");
+    await auditDecision(tx, "adopted", "recorded");
     return { recorded: true as const, reason: "recorded" };
   });
-  await recordDurableSystemAudit({
-    action: "job.provision_adopted",
-    projectId: input.projectId,
-    resourceType: "job",
-    resourceId: input.jobId,
-    after: {
-      schema: PROVISION_ADOPTION_SCHEMA, job_id: input.jobId, attempt_id: input.attemptId,
-      sandbox_id: recorded.recorded ? verdict.resourceId : null,
-      outcome: recorded.recorded ? "adopted" : "not_recorded", reason: recorded.reason,
-    },
-  }, db).catch((error) => console.error(`[provision-adoption] audit failed ${input.jobId}:`, error));
-  return recorded.recorded ? "adopted" : "not_recorded";
+  if (recorded.recorded) return "adopted";
+  await auditDecision(db, "not_recorded", recorded.reason)
+    .catch((error) => console.error(`[provision-adoption] audit failed ${input.jobId}:`, error));
+  return "not_recorded";
 }

@@ -248,6 +248,21 @@ test("provision diagnostics commit before cleanup and read back only through the
       listResources: async () => { throw new Error("不得回退到跨宿主列表"); },
     }) as unknown as Parameters<typeof adoption.adoptUnknownProvisionSandbox>[0]["runner"];
 
+    const unaudited = await adoptJob();
+    await sql`ALTER TABLE audit_logs ADD CONSTRAINT test_reject_adoption
+      CHECK (action <> 'job.provision_adopted' OR after_json->>'outcome' <> 'adopted') NOT VALID`;
+    try {
+      await assert.rejects(adoption.adoptUnknownProvisionSandbox({
+        runner: adoptionRunner([{ resourceId: "fixture-sandbox", ...unaudited }]),
+        ...unaudited, projectId: adoptionProject,
+      }), (error: { code?: string }) => error.code === "23514");
+      const [pointers] = await sql`SELECT j.sandbox_id AS job, a.sandbox_id AS attempt
+        FROM jobs j JOIN job_attempts a ON a.job_id=j.id WHERE a.id=${unaudited.attemptId}`;
+      assert.deepEqual(pointers, { job: null, attempt: null });
+    } finally {
+      await sql`ALTER TABLE audit_logs DROP CONSTRAINT test_reject_adoption`;
+    }
+
     const uniqueJob = await adoptJob();
     assert.equal(await adoption.adoptUnknownProvisionSandbox({
       runner: adoptionRunner([{ resourceId: "sbx-a", ...uniqueJob }]),
