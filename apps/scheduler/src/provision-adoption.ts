@@ -88,9 +88,10 @@ export async function adoptUnknownProvisionSandbox(input: {
   const recorded = await db.begin(async (txRaw) => {
     // SAFETY: the transaction handle exposes the same tagged-template interface as sql.
     const tx = txRaw as unknown as typeof sql;
-    const [job] = await tx<{ id: string; status: string; sandbox_id: string | null }[]>`
-      SELECT id, status, sandbox_id FROM jobs WHERE id = ${input.jobId} FOR UPDATE`;
+    const [job] = await tx<{ id: string; project_id: string; status: string; sandbox_id: string | null }[]>`
+      SELECT id, project_id, status, sandbox_id FROM jobs WHERE id = ${input.jobId} FOR UPDATE`;
     if (!job) return { recorded: false as const, reason: "job_missing" };
+    if (String(job.project_id) !== input.projectId) throw new Error("PROVISION_ADOPTION_PROJECT_MISMATCH");
     if (String(job.status) !== "provisioning") return { recorded: false as const, reason: "job_not_provisioning" };
     if (job.sandbox_id) return { recorded: false as const, reason: "job_already_bound" };
     const [attempt] = await tx<{ id: string; status: string; sandbox_id: string | null; cancel_requested: boolean | null }[]>`
@@ -104,7 +105,8 @@ export async function adoptUnknownProvisionSandbox(input: {
       WHERE id = ${input.jobId} AND status = 'provisioning' AND sandbox_id IS NULL RETURNING id`;
     if (!bound) return { recorded: false as const, reason: "job_not_provisioning" };
     const [boundAttempt] = await tx`UPDATE job_attempts SET sandbox_id = ${verdict.resourceId}, updated_at = clock_timestamp()
-      WHERE id = ${input.attemptId} AND status = 'active' AND sandbox_id IS NULL RETURNING id`;
+      WHERE id = ${input.attemptId} AND job_id = ${input.jobId} AND status = 'active'
+        AND cancel_requested = false AND sandbox_id IS NULL RETURNING id`;
     if (!boundAttempt) throw new Error("PROVISION_ADOPTION_ATTEMPT_CHANGED");
     await auditDecision(tx, "adopted", "recorded");
     return { recorded: true as const, reason: "recorded" };
