@@ -273,11 +273,11 @@ const OBSERVE_HELP: Record<string, string> = {
 };
 
 const PROCESS_GAUGE_HELP: Record<string, string> = {
-  deepsonar_shared_assets_orphan_volumes: "对应 Job 已非活跃状态的受管共享资产卷数量（已核验可回收、无回执、回执冲突三类的合计）",
-  deepsonar_shared_assets_orphan_volume_age_seconds: "经本库归属核验可自动回收的孤儿卷最大年龄秒数；回收告警口径看这个（不含无回执历史卷与回执冲突卷）",
-  deepsonar_shared_assets_orphan_volumes_reclaimable: "经本库归属核验（本库 Job 仍在或本库分配回执匹配）可自动回收的孤儿卷数量",
-  deepsonar_shared_assets_orphan_volumes_untracked: "Job 已不存在且缺少本库分配回执、只能人工核对的孤儿卷数量",
-  deepsonar_shared_assets_orphan_untracked_age_seconds: "Job 已不存在且缺少本库分配回执的孤儿卷最大年龄秒数；刻意保留的历史卷会顶住这个数，不参与回收告警",
+  deepsonar_shared_assets_orphan_volumes: "启动对账快照：对应 Job 已非活跃状态的受管共享资产卷数量（已核验可回收、无回执、回执冲突三类合计）；运行期积压看 deepsonar_cleanup_*",
+  deepsonar_shared_assets_orphan_volume_age_seconds: "启动对账快照：经本库归属核验可自动回收的孤儿卷最大年龄秒数（不含无回执历史卷与回执冲突卷）；只在启动时刷新，不是运行期实时值",
+  deepsonar_shared_assets_orphan_volumes_reclaimable: "启动对账快照：经本库归属核验（本库 Job 仍在或本库分配回执匹配）可自动回收的孤儿卷数量",
+  deepsonar_shared_assets_orphan_volumes_untracked: "启动对账快照：Job 已不存在且缺少本库分配回执、只能人工核对的孤儿卷数量",
+  deepsonar_shared_assets_orphan_untracked_age_seconds: "启动对账快照：Job 已不存在且缺少本库分配回执的孤儿卷最大年龄秒数；刻意保留的历史卷会顶住这个数，不参与回收告警",
   deepsonar_shared_assets_orphan_volumes_conflict: "携带分配回执标签但与本库 audit_logs 不匹配或查不到的孤儿卷数量（归属冲突，清理入口拒绝删除）",
   deepsonar_shared_assets_orphan_conflict_age_seconds: "携带回执标签但本库核验冲突的孤儿卷最大年龄秒数；不参与已核验回收告警",
   deepsonar_cleanup_residual_containers: "Desired-state cleanup 后残留的非活跃受管容器数量",

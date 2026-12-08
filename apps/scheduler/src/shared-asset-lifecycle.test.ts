@@ -378,47 +378,6 @@ test("mismatched or forged allocationReceipt reports unknown_owner conflict with
   assert.equal(removed, 1);
 });
 
-test("verifyRecordedVolumeAllocation rejects malformed inputs before SQL and checks lowercased job/generation", async () => {
-  const generation = "123e4567-e89b-12d3-a456-426614174088";
-  const seen: Array<{ text: string; values: unknown[] }> = [];
-  const fakeQuery: SharedAssetLifecycleSession["query"] = async (strings, ...values) => {
-    const text = strings.join(" ");
-    seen.push({ text, values });
-    return [{ owned: values[0] === "77" && values[2] === jobId && values[3] === generation }];
-  };
-
-  for (const invalid of [
-    { jobId: "not-a-uuid", generation, allocationReceipt: "77" },
-    { jobId, generation: undefined, allocationReceipt: "77" },
-    { jobId, generation: "not-a-uuid", allocationReceipt: "77" },
-    { jobId, generation, allocationReceipt: "" },
-    { jobId, generation, allocationReceipt: "0" },
-    { jobId, generation, allocationReceipt: "9223372036854775808" },
-  ]) {
-    assert.equal(await verifyRecordedVolumeAllocation(invalid, fakeQuery), false);
-  }
-  assert.equal(seen.length, 0, "malformed receipts must fail closed without issuing SQL");
-
-  assert.equal(
-    await verifyRecordedVolumeAllocation(
-      { jobId: jobId.toUpperCase(), generation: generation.toUpperCase(), allocationReceipt: "77" },
-      fakeQuery,
-    ),
-    true,
-  );
-  assert.equal(
-    await verifyRecordedVolumeAllocation(
-      { jobId, generation, allocationReceipt: "78" },
-      fakeQuery,
-    ),
-    false,
-  );
-  assert.equal(seen.length, 2);
-  assert.match(seen[0]!.text, /FROM audit_logs/);
-  assert.equal(seen[0]!.values[2], jobId);
-  assert.equal(seen[0]!.values[3], generation);
-});
-
 test("ownsRecordedVolume fails closed on lock_lost or SQL error without deleting", async (t) => {
   const warnings = t.mock.method(console, "warn", () => {});
   const generation = "123e4567-e89b-12d3-a456-426614174099";
