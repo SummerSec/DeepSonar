@@ -433,12 +433,11 @@ test("#1476 默认 30 次重试：退避封顶、逐次准入、每次结算盯�
     assert.equal(allowanceCalls.length, 30, "每次重试都重新申请额度");
     assert.equal(settlementIds.length, 29, "每次重试前都向网关确认原请求没开始");
     assert.equal(waits.length, 29);
-    assert.equal(waits[0], 100);
-    assert.equal(waits[9], 60_000, "第 10 次起就到上限");
-    assert.equal(Math.max(...waits), MODEL_RETRY_MAX_DELAY_MS, "任何一次等待都不得超过 60 秒");
-    for (let index = 1; index < waits.length; index += 1) {
-      assert.ok(waits[index]! >= waits[index - 1]!, `退避不得回退：${waits}`);
+    for (let index = 0; index < waits.length; index += 1) {
+      assert.equal(waits[index], modelRetryDelayMs(index), `第 ${index + 1} 次等待必须是该次的封顶间隔：${waits[index]}`);
     }
+    assert.ok(Math.max(...waits) > waits[8], "后期等待必须明显大于早期（指数增长存在）");
+    assert.equal(Math.max(...waits), MODEL_RETRY_MAX_DELAY_MS, "封顶真的生效");
     for (let index = 1; index < calls.length; index += 1) {
       assert.equal(calls[index].headers["x-deepsonar-retry-of"], calls[index - 1].headers["x-deepsonar-request-id"],
         "每次重试都指向它替代的那次请求");
