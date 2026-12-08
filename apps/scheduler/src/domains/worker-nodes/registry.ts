@@ -574,17 +574,15 @@ export async function claimWorkerHealthProbe(workerId: string, leaseMs: number):
 }
 
 /**
- * 写入最早可复检时刻（#1339）。只放在本进程会漏掉跨副本：另一台调度器自己的计时器
- * 可以立刻领到下一轮，两次通过之间就没有最小间隔了。
+ * 释放租约与写入最早可复检时刻必须在**同一条** UPDATE 里（#1339 评审 f8b39af2）：
+ * 分成两条 SQL 时，另一个副本能在中间领到检查，最小间隔就形同不存在。
+ * `reprobeMs <= 0` 表示不设窗口。
  */
-export async function setWorkerReprobeAfter(workerId: string, delayMs: number): Promise<void> {
-  const ms = Math.max(0, Math.trunc(delayMs));
-  if (ms <= 0) return;
-  await sql`
-    UPDATE worker_nodes
-       SET dispatch_reprobe_after = now() + (${ms} * interval '1 millisecond'),
-           updated_at = now()
-     WHERE id = ${workerId}`;
+function reprobeWindowSql(reprobeMs: number) {
+  const ms = Math.max(0, Math.trunc(reprobeMs));
+  return ms > 0
+    ? sql`now() + (${ms} * interval '1 millisecond')`
+    : sql`dispatch_reprobe_after`;
 }
 
 /**
@@ -601,6 +599,7 @@ export async function applyWorkerHealthCheck(
   healthy: boolean,
   round: WorkerHealthRound,
   resumePasses: number,
+  reprobeMs = 0,
 ): Promise<WorkerHealthOutcome> {
   const need = Math.max(1, Math.trunc(resumePasses));
   if (!healthy) {
@@ -611,6 +610,7 @@ export async function applyWorkerHealthCheck(
              dispatch_resume_passes = 0,
              dispatch_check_token = dispatch_check_token + 1,
              dispatch_probe_started_at = NULL,
+             dispatch_reprobe_after = ${reprobeWindowSql(reprobeMs)},
              dispatch_probe_attempted_at = NULL,
              updated_at = now()
        WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
@@ -620,7 +620,7 @@ export async function applyWorkerHealthCheck(
   // 领租约时还没停派：这次通过只算「验证过了」，没有可解除的停派状态。
   // 也必须清回探针租约，否则该宿主接下来一整个租约窗口都领不到复查。
   if (!round.paused) {
-    return (await releaseWorkerHealthProbe(workerId, round)) ? "verified" : "stale";
+    return (await releaseWorkerHealthProbe(workerId, round, reprobeMs)) ? "verified" : "stale";
   }
   const rows = await sql<{ resumed: boolean }[]>`
     UPDATE worker_nodes
@@ -662,13 +662,14 @@ export async function markWorkerProbeAttempted(workerId: string, round: WorkerHe
   return true;
 }
 
-export async function markWorkerProbeUnknown(workerId: string, round: WorkerHealthRound): Promise<boolean> {
+export async function markWorkerProbeUnknown(workerId: string, round: WorkerHealthRound, reprobeMs = 0): Promise<boolean> {
   const rows = await sql<{ dispatch_check_token: string }[]>`
     UPDATE worker_nodes
        SET dispatch_probe_unknown_at = now(),
            dispatch_probe_started_at = NULL,
            dispatch_probe_attempted_at = NULL,
            dispatch_check_token = dispatch_check_token + 1,
+           dispatch_reprobe_after = ${reprobeWindowSql(reprobeMs)},
            updated_at = now()
      WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
     RETURNING dispatch_check_token`;
@@ -735,12 +736,13 @@ export async function clearWorkerProbeUnknown(workerId: string, expectedToken: s
  * 用于两种情况：检查没发起（无法验证）、以及宿主本来就没停派却验证通过了。
  * 不释放的话这台宿主在租约到期前领不到下一次复查。令牌 CAS 保证不会清掉别人领的租约。
  */
-export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHealthRound): Promise<boolean> {
+export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHealthRound, reprobeMs = 0): Promise<boolean> {
   const rows = await sql<{ id: string }[]>`
     UPDATE worker_nodes
        SET dispatch_probe_started_at = NULL,
            dispatch_probe_attempted_at = NULL,
            dispatch_check_token = dispatch_check_token + 1,
+           dispatch_reprobe_after = ${reprobeWindowSql(reprobeMs)},
            updated_at = now()
      WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
     RETURNING id`;

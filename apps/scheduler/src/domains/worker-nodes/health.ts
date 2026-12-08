@@ -21,7 +21,6 @@ import {
   markWorkerProbeAttempted,
   markWorkerProbeUnknown,
   releaseWorkerHealthProbe,
-  setWorkerReprobeAfter,
   workerApiKey,
   type WorkerHealthOutcome,
   type WorkerHealthRound,
@@ -302,14 +301,12 @@ export async function runPendingWorkerHealthChecks(deps: {
   probe?: (workerId: string, options?: WorkerHealthProbeOptions) => Promise<WorkerHealthProbe>;
   circuit?: Pick<typeof workerPtyCircuit, "workersNeedingHealthCheck" | "forget">;
   listPaused?: () => Promise<string[]>;
-  apply?: (workerId: string, healthy: boolean, round: WorkerHealthRound, resumePasses: number) => Promise<WorkerHealthOutcome>;
+  apply?: (workerId: string, healthy: boolean, round: WorkerHealthRound, resumePasses: number, reprobeMs?: number) => Promise<WorkerHealthOutcome>;
   claimProbe?: (workerId: string, leaseMs: number) => Promise<WorkerHealthRound | null>;
   /** 释放本轮探针租约（不改停派状态）。 */
-  releaseProbe?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
-  /** 把最早可复检时刻写进库（跨副本生效）。 */
-  saveReprobeAfter?: (workerId: string, delayMs: number) => Promise<void>;
+  releaseProbe?: (workerId: string, round: WorkerHealthRound, reprobeMs?: number) => Promise<boolean>;
   /** 把「创建结果未知」记成宿主级持久状态，宿主给出结束证据前不再自动建探针。 */
-  markUnknown?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
+  markUnknown?: (workerId: string, round: WorkerHealthRound, reprobeMs?: number) => Promise<boolean>;
   /** 外部创建前先落「已发起」：发出去就崩的副本不能让别的副本按租约过期接手。 */
   markAttempted?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
   resumePasses?: number;
@@ -329,7 +326,6 @@ export async function runPendingWorkerHealthChecks(deps: {
   const markAttempted = deps.markAttempted ?? markWorkerProbeAttempted;
   const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
   const minReprobeIntervalMs = deps.minReprobeIntervalMs ?? WORKER_HEALTH_REPROBE_INTERVAL_MS;
-  const saveReprobeAfter = deps.saveReprobeAfter ?? setWorkerReprobeAfter;
   const now = deps.now ?? Date.now;
   const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
   let verified = 0;
@@ -366,19 +362,19 @@ export async function runPendingWorkerHealthChecks(deps: {
         }
         // 结果未知时既不能判健康也不能判坏：记成宿主级未知，之后不再自动建探针，
         // 直到人工确认宿主侧已没有那次遗留的探针（clearWorkerProbeUnknown）。
-        const marked = await markUnknown(workerId, claimedRound);
+        const marked = await markUnknown(workerId, claimedRound, minReprobeIntervalMs);
         console.warn(`[worker-pty-circuit] probe outcome unknown worker=${workerId}; marked=${marked}（等待人工确认后再恢复自动检查）`);
         continue;
       }
       if (!result.verifiable) {
         console.warn(`[worker-pty-circuit] health check unverifiable worker=${workerId}: ${result.reason}`);
         // 检查没发起也要还租约，否则这台宿主在本轮窗口内领不到下一次复查。
-        await releaseProbe(workerId, claimedRound);
+        await releaseProbe(workerId, claimedRound, minReprobeIntervalMs);
         continue;
       }
       verified += 1;
       countedVerified = true;
-      const outcome = await apply(workerId, result.healthy, claimedRound, resumePasses);
+      const outcome = await apply(workerId, result.healthy, claimedRound, resumePasses, minReprobeIntervalMs);
       // 明确落地结果（验证健康、已恢复或已落库停派）后清理内存待检标记，
       // 已停派宿主后续由库里的 listPaused 驱动复检；counted/stale 保持原状。
       if (outcome === "verified" || outcome === "resumed" || outcome === "paused") {
@@ -390,17 +386,15 @@ export async function runPendingWorkerHealthChecks(deps: {
       console.error(`[worker-pty-circuit] health check failed for worker=${workerId}:`, error);
       // 仅在尚未进入创建阶段时尽力释放本轮租约；已落 attempted 时保留现场，防多副本误接手。
       if (round && !attempted) {
-        await releaseProbe(workerId, round).catch((releaseError) => {
+        await releaseProbe(workerId, round, minReprobeIntervalMs).catch((releaseError) => {
           console.error(`[worker-pty-circuit] failed to release probe lease worker=${workerId}:`, releaseError);
         });
       }
     } finally {
       if (round && minReprobeIntervalMs > 0) {
+        // 跨副本的最小间隔由写回语句自己落库（租约释放与窗口同一条 UPDATE），
+        // 这里只记进程内的时间戳，省掉一次查询。
         nextReprobeAt.set(workerId, now() + minReprobeIntervalMs);
-        // 跨副本也要生效：只放在本进程里，另一台调度器自己的计时器能立刻再探一次。
-        await saveReprobeAfter(workerId, minReprobeIntervalMs).catch((error) => {
-          console.error(`[worker-pty-circuit] failed to persist reprobe window worker=${workerId}:`, error);
-        });
       }
       probesInFlight.delete(workerId);
     }
