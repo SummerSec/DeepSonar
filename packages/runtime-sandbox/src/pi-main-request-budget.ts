@@ -197,6 +197,18 @@ export function readModelRetryPolicy(
   return { maxAttempts: parsed, invalid: false };
 }
 
+/**
+ * #1476：退避间隔要有单次上限。指数退避不封顶时，第 20 次重试要等约 29 小时，
+ * 已经远超 Job 截止时间——重试就变成静默挂起。上限取 60 秒，与本机 CLI 的退避一致。
+ */
+export const MODEL_RETRY_MAX_DELAY_MS = 60_000;
+
+/** 第 `retries` 次重试前的等待（0 基），指数退避且单次封顶。 */
+export function modelRetryDelayMs(retries: number): number {
+  const attempt = Number.isFinite(retries) ? Math.max(0, Math.trunc(retries)) : 0;
+  return Math.min(MODEL_RETRY_MAX_DELAY_MS, 100 * (2 ** attempt));
+}
+
 /** DSH 的 retryPolicy.maxRetries 是「重试次数」，不含第一次。 */
 export function retriesForAttempts(maxAttempts: number): number {
   return Math.max(0, Math.trunc(maxAttempts) - 1);
@@ -218,6 +230,12 @@ ${PI_REQUEST_ERROR_DIAGNOSTIC_SOURCE}
 // 与模块顶层导出的 readModelRetryPolicy 保持同步（单测同时覆盖两份行为）。
 const MODEL_RETRY_DEFAULT_ATTEMPTS = 30;
 const MODEL_RETRY_MAX_ATTEMPTS_CAP = 100;
+// #1476：退避单次上限，与模块顶层的 modelRetryDelayMs 保持一致（镜像复制这段源码）。
+const MODEL_RETRY_MAX_DELAY_MS = 60_000;
+function modelRetryDelayMs(retries) {
+  const attempt = Number.isFinite(retries) ? Math.max(0, Math.trunc(retries)) : 0;
+  return Math.min(MODEL_RETRY_MAX_DELAY_MS, 100 * (2 ** attempt));
+}
 function readModelRetryPolicy(env = process.env, warn = (message) => console.warn(message)) {
   const raw = env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS;
   if (raw === undefined || raw.trim() === '') return { maxAttempts: MODEL_RETRY_DEFAULT_ATTEMPTS, invalid: false };
@@ -653,7 +671,7 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
               }
               // Do not publish a second message_start for a generation that never ran.
               retryOf = requestId;
-              await delay(100 * (2 ** retries), undefined, { signal: options?.signal });
+              await delay(modelRetryDelayMs(retries), undefined, { signal: options?.signal });
             }
           } catch (error) {
             output.push(failureEvent(error));

@@ -5,6 +5,8 @@
 export {
   MODEL_RETRY_DEFAULT_ATTEMPTS,
   MODEL_RETRY_MAX_ATTEMPTS_CAP,
+  MODEL_RETRY_MAX_DELAY_MS,
+  modelRetryDelayMs,
   readModelRetryPolicy,
   retriesForAttempts,
 } from "./pi-main-request-budget.js";
