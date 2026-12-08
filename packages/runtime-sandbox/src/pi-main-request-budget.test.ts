@@ -489,15 +489,21 @@ test("#1476 退避等待期间取消就不再发下一次请求", async () => {
     // 等到真的进入退避等待（假定时器已被调用且还没放行）。
     for (let i = 0; i < 50 && retryWaits.length - before === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(retryWaits.length - before, 1, "第一次失败后应进入一次退避等待");
+    // 闸门保持关闭时取消：只有生产代码把 signal 传进等待，流才会自己结束。
     controller.abort();
-    for (const done of gates.splice(0)) done();
-    await request;
+    const settled = await Promise.race([
+      request.then(() => "ended" as const),
+      new Promise((resolve) => setTimeout(resolve, 2000)).then(() => "hung" as const),
+    ]);
+    assert.equal(settled, "ended", "取消必须真的打断退避等待，而不是等闸门放行");
 
     assert.equal(calls.length, 1, "等待期间取消，不得再发第二次请求");
     assert.equal(allowanceCalls.length, 1, "也不该再申请一次额度");
     assert.equal(events.filter((event: any) => event.type === "error").length, 1, "只上报一个终态错误");
   } finally {
     delete (globalThis as any).__deepsonarRetryGate;
+    // 残留闸门必须放行，否则 pending 的等待会让用例进程挂着不退出。
+    for (const done of gates.splice(0)) done();
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
