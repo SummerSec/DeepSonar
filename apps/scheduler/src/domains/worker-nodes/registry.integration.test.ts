@@ -625,20 +625,20 @@ if (!testDatabaseUrl) {
 
       // 已停派宿主的「通过计数」也要写入复检窗口：否则副本 A 记下第一次通过后，
       // 副本 B 能立刻领到第二次并恢复派单。
-      const roundPassA = await claimWorkerHealthProbe(nodeId, 60_000);
-      assert.ok(roundPassA);
-      assert.equal(await applyWorkerHealthCheck(nodeId, false, roundPassA, 2), "paused");
-      const roundPass1 = await claimWorkerHealthProbe(nodeId, 60_000);
-      assert.ok(roundPass1);
-      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass1, 2, 30_000), "counted");
+      const roundWindowPause = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundWindowPause);
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, roundWindowPause, 2), "paused");
+      const roundWindowFirst = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundWindowFirst);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundWindowFirst, 2, 30_000), "counted");
       assert.equal(
         await claimWorkerHealthProbe(nodeId, 60_000), null,
         "通过计数这一条 UPDATE 也必须写复检窗口，B 不能立刻领第二次",
       );
       await sql`UPDATE worker_nodes SET dispatch_reprobe_after = now() - interval '1 second' WHERE id = ${nodeId}`;
-      const roundPass2 = await claimWorkerHealthProbe(nodeId, 60_000);
-      assert.ok(roundPass2);
-      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass2, 2, 30_000), "resumed", "窗口到期后第二次通过才恢复派单");
+      const roundWindowSecond = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundWindowSecond);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundWindowSecond, 2, 30_000), "resumed", "窗口到期后第二次通过才恢复派单");
 
       // 已发起但没写回就退出（A 崩溃）：租约过期也不允许 B 接手。
       const roundSent = await claimWorkerHealthProbe(nodeId, 1);
