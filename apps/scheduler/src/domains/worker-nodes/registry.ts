@@ -412,6 +412,7 @@ export async function claimWorkerForDispatch(
   const jobId = options.jobId ?? null;
   const attemptId = options.attemptId ?? null;
 
+  // #1339：停派状态以库里的 dispatch_paused_at 为准，重启或另一个调度器都读同一份记录。
   return sql.begin(async (tx) => {
     const [state] = await tx<WorkerUpgradeState[]>`SELECT * FROM platform_upgrade_state WHERE id = 'global' FOR SHARE`;
     const serverVersion = resolveProductVersion();
@@ -428,6 +429,7 @@ export async function claimWorkerForDispatch(
            AND (${requireLocal} = false OR w.kind = 'local')
            AND (w.kind = 'local' OR w.last_heartbeat_at > ${staleCutoff})
            AND (${skipped.length} = 0 OR NOT (w.id = ANY(${skipped})))
+           AND w.dispatch_paused_at IS NULL
            AND (
              SELECT count(*) FROM worker_sandbox_leases l WHERE l.worker_id = w.id
            ) < coalesce((w.capacity_json->>'max_sandboxes')::int, 8)
@@ -531,6 +533,222 @@ export const SANDBOX_LEASE_HOLDING_JOB_STATUSES = [
   "running",
   "waiting_human",
 ] as const;
+
+/** #1339：哪些宿主当前被停派（库里的持久状态，不是进程内名单）。 */
+export async function listDispatchPausedWorkerIds(): Promise<string[]> {
+  const rows = await sql<{ id: string }[]>`
+    SELECT id FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL ORDER BY id`;
+  return rows.map((row) => row.id);
+}
+
+export type WorkerHealthOutcome = "paused" | "resumed" | "counted" | "verified" | "stale";
+
+/** 检查轮次：令牌用于写回 CAS，paused 表示领到时该宿主是否已停派。 */
+export type WorkerHealthRound = { token: string; paused: boolean };
+
+/**
+ * 领取一次探针租约（#1339）。多调度器同时看到同一台宿主时只有一台能领到，
+ * 避免重复建探测沙箱；租约过期（探针崩溃/被杀）后别的副本可以接手。
+ */
+export async function claimWorkerHealthProbe(workerId: string, leaseMs: number): Promise<WorkerHealthRound | null> {
+  const [row] = await sql<{ dispatch_check_token: string; dispatch_paused_at: Date | null }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_started_at = now(),
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId}
+       AND dispatch_probe_unknown_at IS NULL
+       AND (dispatch_reprobe_after IS NULL OR dispatch_reprobe_after <= now())
+       AND (
+         dispatch_probe_started_at IS NULL
+         OR (
+           -- 只接过「领了租约但从没发出创建请求」的轮次。已经发出去的轮次，
+           -- 过期不证明宿主侧没有沙箱，必须人工确认。
+           dispatch_probe_attempted_at IS NULL
+           AND dispatch_probe_started_at < now() - (${Math.max(1, Math.trunc(leaseMs))} * interval '1 millisecond')
+         )
+       )
+    RETURNING dispatch_check_token, dispatch_paused_at`;
+  if (!row) return null;
+  return { token: String(row.dispatch_check_token), paused: row.dispatch_paused_at !== null };
+}
+
+/**
+ * 释放租约与写入最早可复检时刻必须在**同一条** UPDATE 里（#1339 评审 f8b39af2）：
+ * 分成两条 SQL 时，另一个副本能在中间领到检查，最小间隔就形同不存在。
+ * `reprobeMs <= 0` 表示不设窗口。
+ */
+function reprobeWindowSql(reprobeMs: number) {
+  const ms = Math.max(0, Math.trunc(reprobeMs));
+  return ms > 0
+    ? sql`now() + (${ms} * interval '1 millisecond')`
+    : sql`dispatch_reprobe_after`;
+}
+
+/**
+ * 记录一次宿主健康检查结果（#1339）。
+ *
+ * 计数、解除与写入是**一条**原子 UPDATE，并用检查开始时读到的轮次令牌做 CAS：
+ * - 期间任何其它副本改了状态（新的失败、恢复、又一轮检查），令牌就变了，这次结果作废；
+ * - 因此「先计数、再被别的副本写失败、最后只按 id 清空」这种交错不可能发生，
+ *   也不会出现「恢复之后旧失败又把宿主停派」。
+ * 健康时要连续通过 `resumePasses` 次才解除，被一次失败打断就清零。
+ */
+export async function applyWorkerHealthCheck(
+  workerId: string,
+  healthy: boolean,
+  round: WorkerHealthRound,
+  resumePasses: number,
+  reprobeMs = 0,
+): Promise<WorkerHealthOutcome> {
+  const need = Math.max(1, Math.trunc(resumePasses));
+  if (!healthy) {
+    const rows = await sql<{ id: string }[]>`
+      UPDATE worker_nodes
+         SET dispatch_paused_at = now(),
+             dispatch_pause_reason = '宿主级 PTY 检查未通过，暂停向该宿主派新任务',
+             dispatch_resume_passes = 0,
+             dispatch_check_token = dispatch_check_token + 1,
+             dispatch_probe_started_at = NULL,
+             dispatch_reprobe_after = ${reprobeWindowSql(reprobeMs)},
+             dispatch_probe_attempted_at = NULL,
+             updated_at = now()
+       WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
+      RETURNING id`;
+    return rows.length > 0 ? "paused" : "stale";
+  }
+  // 领租约时还没停派：这次通过只算「验证过了」，没有可解除的停派状态。
+  // 也必须清回探针租约，否则该宿主接下来一整个租约窗口都领不到复查。
+  if (!round.paused) {
+    return (await releaseWorkerHealthProbe(workerId, round, reprobeMs)) ? "verified" : "stale";
+  }
+  const rows = await sql<{ resumed: boolean }[]>`
+    UPDATE worker_nodes
+       SET dispatch_resume_passes = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN 0 ELSE dispatch_resume_passes + 1 END,
+           dispatch_paused_at = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_paused_at END,
+           dispatch_pause_reason = CASE WHEN dispatch_resume_passes + 1 >= ${need} THEN NULL ELSE dispatch_pause_reason END,
+           dispatch_check_token = dispatch_check_token + 1,
+           dispatch_probe_started_at = NULL,
+           dispatch_probe_attempted_at = NULL,
+           dispatch_reprobe_after = ${reprobeWindowSql(reprobeMs)},
+           updated_at = now()
+     WHERE id = ${workerId}
+       AND dispatch_check_token = ${round.token}
+       AND dispatch_paused_at IS NOT NULL
+     RETURNING dispatch_paused_at IS NULL AS resumed`;
+  const row = rows[0];
+  if (!row) return "stale";
+  return row.resumed ? "resumed" : "counted";
+}
+
+/**
+ * 记下一次「创建结果未知」的探针轮次（#1339）。
+ *
+ * 未知不等于失败：宿主可能已经建出探针沙箱，而我们没有句柄。这时既不能判健康，
+ * 也不能判坏，更不能让下一个副本在租约过期后假设「旧探针已经没了」。所以把未知
+ * 记成宿主级持久状态：之后谁都不自动建探针，直到人工确认宿主已结束那一次创建。
+ */
+export async function markWorkerProbeAttempted(workerId: string, round: WorkerHealthRound): Promise<boolean> {
+  const rows = await sql<{ dispatch_check_token: string }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_attempted_at = now(),
+           dispatch_probe_started_at = now(),
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
+    RETURNING dispatch_check_token`;
+  if (rows.length === 0) return false;
+  // 令牌变了：后续写回必须用数据库返回的新令牌（bigint 文本），否则 CAS 永远不命中。
+  round.token = String(rows[0]!.dispatch_check_token);
+  return true;
+}
+
+export async function markWorkerProbeUnknown(workerId: string, round: WorkerHealthRound, reprobeMs = 0): Promise<boolean> {
+  const rows = await sql<{ dispatch_check_token: string }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_unknown_at = now(),
+           dispatch_probe_started_at = NULL,
+           dispatch_probe_attempted_at = NULL,
+           dispatch_check_token = dispatch_check_token + 1,
+           dispatch_reprobe_after = ${reprobeWindowSql(reprobeMs)},
+           updated_at = now()
+     WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
+    RETURNING dispatch_check_token`;
+  if (rows.length === 0) return false;
+  round.token = String(rows[0]!.dispatch_check_token);
+  return true;
+}
+
+/** 只读：这台宿主的探针轮次状态，供维护者判断卡在哪一轮（#1339）。 */
+export async function readWorkerProbeState(workerId: string): Promise<{
+  worker_id: string;
+  check_token: string;
+  probe_started_at: Date | null;
+  probe_attempted_at: Date | null;
+  probe_unknown_at: Date | null;
+  paused_at: Date | null;
+  pause_reason: string | null;
+  resume_passes: number;
+} | null> {
+  const [row] = await sql<{
+    id: string; dispatch_check_token: string; dispatch_probe_started_at: Date | null;
+    dispatch_probe_attempted_at: Date | null; dispatch_probe_unknown_at: Date | null;
+    dispatch_paused_at: Date | null; dispatch_pause_reason: string | null; dispatch_resume_passes: number;
+  }[]>`
+    SELECT id, dispatch_check_token, dispatch_probe_started_at, dispatch_probe_attempted_at,
+           dispatch_probe_unknown_at, dispatch_paused_at, dispatch_pause_reason, dispatch_resume_passes
+      FROM worker_nodes WHERE id = ${workerId}`;
+  if (!row) return null;
+  return {
+    worker_id: row.id,
+    check_token: String(row.dispatch_check_token),
+    probe_started_at: row.dispatch_probe_started_at,
+    probe_attempted_at: row.dispatch_probe_attempted_at,
+    probe_unknown_at: row.dispatch_probe_unknown_at,
+    paused_at: row.dispatch_paused_at,
+    pause_reason: row.dispatch_pause_reason,
+    resume_passes: row.dispatch_resume_passes,
+  };
+}
+
+/**
+ * 清掉滞留的探针轮次（#1339）：结果未知，或创建已发出但进程崩了、连未知都没来得及写。
+ * 只能由人工/维护流程在确认宿主侧已没有遗留探针后调用。
+ * 必须带上人工核对时的轮次令牌：迟到的旧清除不能抹掉下一轮。
+ */
+export async function clearWorkerProbeUnknown(workerId: string, expectedToken: string): Promise<boolean> {
+  const rows = await sql<{ id: string }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_unknown_at = NULL,
+           dispatch_probe_started_at = NULL,
+           dispatch_probe_attempted_at = NULL,
+           dispatch_check_token = dispatch_check_token + 1,
+           updated_at = now()
+     WHERE id = ${workerId}
+       AND (dispatch_probe_unknown_at IS NOT NULL OR dispatch_probe_attempted_at IS NOT NULL)
+       AND dispatch_check_token = ${expectedToken}
+    RETURNING id`;
+  return rows.length > 0;
+}
+
+/**
+ * 释放本轮探针租约而不改动停派状态（#1339）。
+ *
+ * 用于两种情况：检查没发起（无法验证）、以及宿主本来就没停派却验证通过了。
+ * 不释放的话这台宿主在租约到期前领不到下一次复查。令牌 CAS 保证不会清掉别人领的租约。
+ */
+export async function releaseWorkerHealthProbe(workerId: string, round: WorkerHealthRound, reprobeMs = 0): Promise<boolean> {
+  const rows = await sql<{ id: string }[]>`
+    UPDATE worker_nodes
+       SET dispatch_probe_started_at = NULL,
+           dispatch_probe_attempted_at = NULL,
+           dispatch_check_token = dispatch_check_token + 1,
+           dispatch_reprobe_after = ${reprobeWindowSql(reprobeMs)},
+           updated_at = now()
+     WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
+    RETURNING id`;
+  return rows.length > 0;
+}
 
 /**
  * Drop leases whose Job is gone or no longer holding a sandbox.

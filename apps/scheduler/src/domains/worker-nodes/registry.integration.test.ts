@@ -113,9 +113,9 @@ if (!testDatabaseUrl) {
         SELECT sandbox_id FROM worker_sandbox_leases WHERE sandbox_id LIKE ${`${prefix}%`} ORDER BY sandbox_id`;
       assert.deepEqual(remaining.map((row) => row.sandbox_id), [`${prefix}-live`]);
 
-      // #1339 评审 r2/r3：只保留只读归因——PTY 传输失败按 worker 记录，但**不改变派发**。
-      // 清掉上面 seed 出的 `${prefix}-local` 节点，稍后还会删掉健康节点，让「有失败记录的 worker」
-      // 成为唯一符合分配条件的节点：若诊断被误当成隔离，这条断言必然领不到它。
+      // #1339：不同任务断连只请求独立健康检查，**不直接改变派发**；检查失败才暂停。
+      // 清掉上面 seed 出的 `${prefix}-local` 节点，稍后还会删掉健康节点，让「已请求检查的 worker」
+      // 成为唯一符合分配条件的节点：若请求检查被误当成隔离，这条断言必然领不到它。
       await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
       await sql`DELETE FROM worker_nodes WHERE id = ${seed.id}`;
       const ptyFail = {
@@ -132,11 +132,17 @@ if (!testDatabaseUrl) {
         },
       };
       const now = Date.now();
-      for (let i = 0; i < 3; i++) workerPtyCircuit.recordObservation(ids[0]!, ptyFail, now + i * 100);
-      assert.equal(workerPtyCircuit.statusFor(ids[0]!, now + 500).state, "open", "失败记录仍可读");
+      workerPtyCircuit.recordObservation(ids[0]!, ptyFail, now, randomUUID());
+      workerPtyCircuit.recordObservation(ids[0]!, ptyFail, now + 100, randomUUID());
+      const afterFailures = workerPtyCircuit.statusFor(ids[0]!, now + 500);
+      assert.equal(afterFailures.state, "pending_check", "不同任务的断连只请求健康检查");
+      assert.equal(afterFailures.recent_failures, 2, "失败记录仍可读");
+      const [{ paused: pausedRows }] = await sql<{ paused: number }[]>`
+        SELECT count(*)::int AS paused FROM worker_nodes WHERE dispatch_paused_at IS NOT NULL`;
+      assert.equal(pausedRows, 0, "请求检查不等于暂停派发");
       await sql`DELETE FROM worker_nodes WHERE id = ${ids[1]!}`;
       const claimed = await claimWorkerForDispatch({ now: now + 500 });
-      assert.equal(claimed?.id, ids[0], "有失败记录的 worker 是唯一可选节点时必须领到它：只读归因不得挡住派发");
+      assert.equal(claimed?.id, ids[0], "已请求检查但未判定不健康时仍要能领单：请求检查不得挡住派发");
     } finally {
       resetWorkerPtyCircuitForTests();
       await sql`DELETE FROM jobs WHERE id = ANY(${[liveJobId, deadJobId]}::uuid[])`;
@@ -488,6 +494,323 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM worker_nodes WHERE id LIKE ${`${nodeId}%`}`;
       await sql`UPDATE platform_upgrade_state SET generation = '', runtime_role = '', target_version = '', phase = 'active', worker_generation_token_hash = '' WHERE id = 'global'`;
       process.env.DEEPSONAR_VERSION = "0.5.6";
+      clearWorkerApiKeysForTests();
+    }
+  });
+
+  test("#1339 停派落库：一次通过不恢复、失败重计、并发交错结果作废", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("../../db.js");
+    const {
+      applyWorkerHealthCheck,
+      claimWorkerForDispatch,
+      clearWorkerApiKeysForTests,
+      listDispatchPausedWorkerIds,
+      claimWorkerHealthProbe,
+      registerRemoteWorker,
+    } = await import("./registry.js");
+    await migrate();
+    const nodeId = `wn-pause-${randomUUID().slice(0, 8)}`;
+    // 第二条独立连接：模拟另一个调度器副本在同一时间改状态。
+    const otherDb = (await import("postgres")).default(testDatabaseUrl, { max: 1 });
+    try {
+      clearWorkerApiKeysForTests();
+      await registerRemoteWorker({ ...identity,
+        nodeId, endpoint: "10.0.0.31:18081", apiKey: "pause-key",
+        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
+      });
+      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "未停派时可以领单");
+
+      // 未停派的宿主验证通过：只算「验证过了」，并立即释放探针租约，
+      // 否则这台宿主接下来一整个租约窗口都领不到下一次复查。
+      const roundOk = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundOk);
+      assert.equal(roundOk.paused, false);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundOk, 2), "verified");
+      const roundAgain = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundAgain, "未停派宿主验证健康后应能立即再领探针租约");
+      // 再用一次健康结果把这份租约还回去，后面的用例才能接着领。
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundAgain, 2), "verified");
+
+      // 不健康：写入停派（这就是另一个调度器/上一进程看到的状态）。
+      const round0 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round0);
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, round0, 2), "paused");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId]);
+      assert.equal(await claimWorkerForDispatch(), null, "库里有停派记录就不能再派新任务");
+
+      // 一次通过只计数，从真实领取入口看仍然领不到。
+      const round1 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round1);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round1, 2), "counted");
+      assert.equal(await claimWorkerForDispatch(), null, "一次通过不得恢复接单");
+
+      // 夹一次失败要重计：这一次通过又不能顶数。
+      const round2 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round2);
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, round2, 2), "paused");
+      const round3 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round3);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round3, 2), "counted");
+      assert.equal(await claimWorkerForDispatch(), null, "失败之后的第一次通过不算连续通过");
+
+      // 连续第二次通过才解除接单。
+      const round4 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round4);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, round4, 2), "resumed");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), []);
+      assert.equal((await claimWorkerForDispatch())?.id, nodeId, "连续通过后恢复接单");
+
+      // 并发交错 1：检查 A 读到轮次后，副本 B 先写入新失败；A 的「通过」必须作废，
+      // 不能只按 id 把 B 刚写的停派清掉。
+      const roundA = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundA);
+      // 另一副本写新失败，并在自己的检查结束后释放探针租约。
+      await otherDb`
+        UPDATE worker_nodes SET dispatch_paused_at = now(), dispatch_resume_passes = 0,
+          dispatch_check_token = dispatch_check_token + 1, dispatch_probe_started_at = NULL
+        WHERE id = ${nodeId}`;
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundA, 2), "stale", "A 的旧轮次结果不得清除 B 的新停派");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), [nodeId], "B 写的停派必须保留");
+      assert.equal(await claimWorkerForDispatch(), null);
+
+      // 并发交错 2：恢复之后，恢复前那一轮的失败结果不得再把宿主停派。
+      const roundPass1 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundPass1);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass1, 2), "counted");
+      const roundPass2 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundPass2);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundPass2, 2), "resumed");
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, roundPass1, 2), "stale", "恢复前的失败结果不得重新停派");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), []);
+
+      // 心跳不会清除停派。
+      const round5 = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(round5);
+      await applyWorkerHealthCheck(nodeId, false, round5, 2);
+      await sql`UPDATE worker_nodes SET last_heartbeat_at = now() WHERE id = ${nodeId}`;
+      assert.equal(await claimWorkerForDispatch(), null, "心跳不得让停派失效");
+
+      // 探针结果未知：宿主级未知标记挡住自动领取，人工清除后才恢复。
+      const roundUnknown = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundUnknown);
+      const { markWorkerProbeUnknown, markWorkerProbeAttempted, clearWorkerProbeUnknown } = await import("./registry.js");
+      assert.equal(await markWorkerProbeUnknown(nodeId, roundUnknown), true);
+      assert.equal(
+        await claimWorkerHealthProbe(nodeId, 60_000), null,
+        "结果未知后谁都不自动建探针，直到人工确认宿主已结束那次创建",
+      );
+      assert.equal(await clearWorkerProbeUnknown(nodeId, "999999"), false, "迟到的旧清除不能抹掉下一轮未知");
+      assert.equal(await clearWorkerProbeUnknown(nodeId, roundUnknown.token), true);
+      const resumed = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(resumed, "人工按轮次令牌清除后恢复自动检查");
+      // 先把这份租约还掉，后面才有「未持租约」的干净起点。
+      const { releaseWorkerHealthProbe } = await import("./registry.js");
+      await releaseWorkerHealthProbe(nodeId, resumed);
+
+      // 最小复检间隔必须落库：另一台调度器自己的计时器不能立刻再领一次。
+      // 释放租约与写入复检窗口是同一条 UPDATE：另一副本不能在中间领到。
+      const roundWindow = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundWindow);
+      assert.equal(await releaseWorkerHealthProbe(nodeId, roundWindow, 60_000), true);
+      assert.equal(
+        await claimWorkerHealthProbe(nodeId, 60_000), null,
+        "最小复检窗口写在库上，跨副本也要生效",
+      );
+      await sql`UPDATE worker_nodes SET dispatch_reprobe_after = now() - interval '1 second' WHERE id = ${nodeId}`;
+      const afterWindow = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(afterWindow, "窗口过去后才允许再领");
+      await releaseWorkerHealthProbe(nodeId, afterWindow);
+
+      // 已停派宿主的「通过计数」也要写入复检窗口：否则副本 A 记下第一次通过后，
+      // 副本 B 能立刻领到第二次并恢复派单。
+      const roundWindowPause = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundWindowPause);
+      assert.equal(await applyWorkerHealthCheck(nodeId, false, roundWindowPause, 2), "paused");
+      const roundWindowFirst = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundWindowFirst);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundWindowFirst, 2, 30_000), "counted");
+      assert.equal(
+        await claimWorkerHealthProbe(nodeId, 60_000), null,
+        "通过计数这一条 UPDATE 也必须写复检窗口，B 不能立刻领第二次",
+      );
+      await sql`UPDATE worker_nodes SET dispatch_reprobe_after = now() - interval '1 second' WHERE id = ${nodeId}`;
+      const roundWindowSecond = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(roundWindowSecond);
+      assert.equal(await applyWorkerHealthCheck(nodeId, true, roundWindowSecond, 2, 30_000), "resumed", "窗口到期后第二次通过才恢复派单");
+      // 这段用例验证的是复检窗口，清掉它，后面的「创建后崩溃」用例才能按 1ms 租约领取。
+      await sql`UPDATE worker_nodes SET dispatch_reprobe_after = NULL WHERE id = ${nodeId}`;
+
+      // 已发起但没写回就退出（A 崩溃）：租约过期也不允许 B 接手。
+      const roundSent = await claimWorkerHealthProbe(nodeId, 1);
+      assert.ok(roundSent);
+      assert.equal(await markWorkerProbeAttempted(nodeId, roundSent), true);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(
+        await claimWorkerHealthProbe(nodeId, 1), null,
+        "已发出的创建请求过期后不证明宿主没有沙箱，必须人工确认",
+      );
+      // 进程崩在 create 之后、写未知之前：只有 attempted 有值，维护流程也必须能看见并处理。
+      assert.equal(await clearWorkerProbeUnknown(nodeId, "999999"), false);
+      // 只读入口要能看到卡在哪一轮，维护者据此判断能否清理。
+      const { readWorkerProbeState } = await import("./registry.js");
+      const stuck = await readWorkerProbeState(nodeId);
+      assert.ok(stuck, "worker 存在时必须返回状态");
+      assert.ok(stuck!.probe_attempted_at, "已发起未写回的轮次必须可见");
+      assert.equal(stuck!.probe_unknown_at, null);
+      assert.equal(stuck!.check_token, roundSent.token);
+      assert.equal(await readWorkerProbeState("wn-missing"), null);
+      assert.equal(await clearWorkerProbeUnknown(nodeId, roundSent.token), true);
+      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "确认宿主已结束之后恢复自动检查");
+    } finally {
+      await otherDb.end({ timeout: 5 });
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id = ${nodeId}`;
+      await sql`DELETE FROM worker_nodes WHERE id = ${nodeId}`;
+      clearWorkerApiKeysForTests();
+    }
+  });
+
+  test("#1339 真实 PG 双宿主：A 前置 list 报 ECONNREFUSED 停派且不锁 unknown，期间稳定选 B，空闲定时复检两次通过后恢复 A", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("../../db.js");
+    const {
+      claimWorkerForDispatch,
+      clearWorkerApiKeysForTests,
+      listDispatchPausedWorkerIds,
+      readWorkerProbeState,
+      registerRemoteWorker,
+    } = await import("./registry.js");
+    const { resetWorkerPtyCircuitForTests, workerPtyCircuit } = await import("./pty-circuit.js");
+    const {
+      probeWorkerHealth,
+      resetWorkerHealthProbeStateForTests,
+      runPendingWorkerHealthChecks,
+      startWorkerHealthCheckLoop,
+    } = await import("./health.js");
+    await migrate();
+    const prefix = `wn-dual-${randomUUID().slice(0, 8)}`;
+    const workerA = `${prefix}-a`;
+    const workerB = `${prefix}-b`;
+    let stopLoop: (() => void) | null = null;
+    try {
+      clearWorkerApiKeysForTests();
+      resetWorkerPtyCircuitForTests();
+      resetWorkerHealthProbeStateForTests();
+      await registerRemoteWorker({
+        ...identity,
+        nodeId: workerA,
+        endpoint: "10.0.0.41:18081",
+        apiKey: "dual-key-a",
+        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
+      });
+      await registerRemoteWorker({
+        ...identity,
+        nodeId: workerB,
+        endpoint: "10.0.0.42:18081",
+        apiKey: "dual-key-b",
+        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
+      });
+
+      const ptyFail = {
+        diagnostic: {
+          source: "opensandbox_pty" as const,
+          phase: "stream" as const,
+          termination: "transport_error" as const,
+          exit_frame: null,
+          websocket_close: { code: 1006, reason: "", was_clean: false },
+          websocket_error: null,
+          connection_lifetime_ms: 1500,
+          host_kill_requested: false,
+          close_requested: false,
+        },
+      };
+      const now = Date.now();
+      workerPtyCircuit.recordObservation(workerA, ptyFail, now, randomUUID());
+      workerPtyCircuit.recordObservation(workerA, ptyFail, now + 50, randomUUID());
+
+      let hostARefused = true;
+      let createCalls = 0;
+      const liveProbesA: Array<{ resourceId: string }> = [];
+      const createClient = () => ({
+        list: async () => {
+          if (hostARefused) throw new Error("connect ECONNREFUSED 10.0.0.41:18081");
+          return [...liveProbesA];
+        },
+        create: async () => {
+          createCalls += 1;
+          const id = `probe-${createCalls}`;
+          liveProbesA.push({ resourceId: id });
+          return {
+            runAsync: async () => ({
+              getTerminationDiagnostic: () => ({ termination: "process_exit" }),
+              async *[Symbol.asyncIterator]() { yield { type: "stdout", chunk: "ok" }; },
+            }),
+            kill: async () => {
+              const idx = liveProbesA.findIndex((item) => item.resourceId === id);
+              if (idx >= 0) liveProbesA.splice(idx, 1);
+            },
+            close: async () => undefined,
+          };
+        },
+      }) as never;
+
+      const runCheck = () => runPendingWorkerHealthChecks({
+        probe: (workerId, options) => probeWorkerHealth(workerId, 1_000, {
+          createClient,
+          probeImage: "docker.io/library/busybox@sha256:test",
+          beforeCreate: options?.beforeCreate,
+        }),
+        minReprobeIntervalMs: 10,
+      });
+
+      assert.equal(await runCheck(), 1, "A 应完成首轮检查并停派");
+      assert.equal(createCalls, 0, "前置 list() 报 ECONNREFUSED 时不得调用 create()");
+      const pausedState = await readWorkerProbeState(workerA);
+      assert.ok(pausedState?.paused_at, "A 应已落库停派");
+      assert.equal(pausedState?.probe_attempted_at, null, "未进入 create() 时 attempted 保持 NULL");
+      assert.equal(pausedState?.probe_unknown_at, null, "明确不可达不得误锁 unknown");
+      assert.equal(pausedState?.probe_started_at, null, "停派写回后租约已清");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), [workerA]);
+      assert.deepEqual(workerPtyCircuit.workersNeedingHealthCheck(), [], "落库停派后应清掉内存待检标记");
+
+      // A 停派期间，连续领取任务稳定落在 B。
+      const claim1 = await claimWorkerForDispatch();
+      const claim2 = await claimWorkerForDispatch();
+      assert.equal(claim1?.id, workerB, "A 停派后应稳定选 B");
+      assert.equal(claim2?.id, workerB, "A 停派后第二次领取仍应选 B");
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
+
+      // A 恢复：无新任务事件，仅靠定时复检循环连续两次通过后自动恢复接单。
+      hostARefused = false;
+      stopLoop = startWorkerHealthCheckLoop({ intervalMs: 15, run: runCheck });
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        const current = await readWorkerProbeState(workerA);
+        if (current && current.paused_at === null) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      stopLoop();
+      stopLoop = null;
+
+      const resumedState = await readWorkerProbeState(workerA);
+      assert.equal(resumedState?.paused_at, null, "空闲定时复检两次通过后 A 应自动解除停派");
+      assert.equal(resumedState?.resume_passes, 0);
+      assert.equal(resumedState?.probe_attempted_at, null);
+      assert.equal(resumedState?.probe_unknown_at, null);
+      assert.equal(createCalls, 2, "恢复需要精确连续两次探针通过");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), []);
+
+      const afterResume1 = await claimWorkerForDispatch();
+      const afterResume2 = await claimWorkerForDispatch();
+      assert.deepEqual([afterResume1?.id, afterResume2?.id].sort(), [workerA, workerB].sort(), "A 恢复后应重新参与轮询接单");
+    } finally {
+      if (stopLoop) stopLoop();
+      resetWorkerHealthProbeStateForTests();
+      resetWorkerPtyCircuitForTests();
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
+      await sql`DELETE FROM worker_nodes WHERE id LIKE ${`${prefix}%`}`;
       clearWorkerApiKeysForTests();
     }
   });

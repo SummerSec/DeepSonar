@@ -91,6 +91,15 @@ async function runControlledRebuildDrill(baselineTag: string, baselineVersion: n
           VALUES(${project},${job},${attempt},${`project-memory:${knowledgeItem}@1`}::text,${sha},${project},${knowledgeVersion})`;
       }
 
+      const workerId = "worker-rebuild-1339";
+      if (baselineVersion === 83) {
+        await legacy`INSERT INTO worker_nodes
+          (id, endpoint, status, api_key_fingerprint, node_token_hash, node_token_prefix, last_dispatch_at)
+          VALUES (${workerId}, '127.0.0.1:8080', 'unavailable', 'fixture', 'fixture', 'fixture', ${deliveredAt})`;
+        await legacy`INSERT INTO worker_sandbox_leases(sandbox_id, worker_id, job_id, attempt_id)
+          VALUES ('fixture-sandbox', ${workerId}, ${job}, ${attempt})`;
+      }
+
       // pg_dump 走 DATABASE_URL（见 #770 演练），必须指向本次演练库，否则备份会是外层库（已是最新基线）
       process.env.DATABASE_URL = url.toString();
       const result = await rebuildSchemaOnReservedSession(
@@ -117,6 +126,20 @@ async function runControlledRebuildDrill(baselineTag: string, baselineVersion: n
       const [restoredAttachment] = await backup`
         SELECT version_id::text FROM human_message_attachments WHERE message_id=${message}`;
       assert.equal(String(restoredAttachment?.version_id), attachmentVersion, "还原副本必须保留附件引用");
+
+      if (baselineVersion === 83) {
+        for (const db of [backup, legacy]) {
+          const rows = await db`SELECT w.status, w.endpoint, w.last_dispatch_at, l.sandbox_id, l.job_id, l.attempt_id
+            FROM worker_nodes w JOIN worker_sandbox_leases l ON l.worker_id = w.id WHERE w.id = ${workerId}`;
+          assert.deepEqual([...rows], [{ status: "unavailable", endpoint: "127.0.0.1:8080",
+            last_dispatch_at: new Date(deliveredAt), sandbox_id: "fixture-sandbox", job_id: job, attempt_id: attempt }]);
+        }
+        const [state] = await legacy`SELECT dispatch_paused_at, dispatch_pause_reason, dispatch_resume_passes,
+          dispatch_check_token::text, dispatch_probe_started_at, dispatch_probe_attempted_at, dispatch_probe_unknown_at
+          FROM worker_nodes WHERE id = ${workerId}`;
+        assert.deepEqual(state, { dispatch_paused_at: null, dispatch_pause_reason: null, dispatch_resume_passes: 0,
+          dispatch_check_token: "0", dispatch_probe_started_at: null, dispatch_probe_attempted_at: null, dispatch_probe_unknown_at: null });
+      }
 
       const [after] = await legacy`SELECT version FROM schema_meta WHERE id='global'`;
       // 基线随主线移动：断言 SCHEMA_VERSION，而不是把某个版本号写死。
@@ -165,11 +188,15 @@ async function runControlledRebuildDrill(baselineTag: string, baselineVersion: n
     }
 }
 
-// 两条正式基线各跑一次：v0.7.1 是 v81，v0.7.2 是 v82，都必须能受控重建到当前 SCHEMA_VERSION。
+// 从正式 tag 取源基线，再按当前 SCHEMA_VERSION 验证受控重建。
 test("controlled rebuild from the v0.7.1 v81 baseline preserves human message history", async () => {
   await runControlledRebuildDrill("v0.7.1", 81);
 });
 
 test("controlled rebuild from the v0.7.2 v82 baseline preserves human message history", async () => {
   await runControlledRebuildDrill("v0.7.2", 82);
+});
+
+test("v0.7.4 worker and lease survive backup, restore and controlled rebuild with no invented health checks", async () => {
+  await runControlledRebuildDrill("v0.7.4", 83);
 });
