@@ -41,7 +41,7 @@ export const NETSH_TIMEOUT_MS = 5000;
 export function parseExcludedRanges(text) {
   const ranges = [];
   for (const line of String(text ?? "").split(/\r?\n/)) {
-    const match = line.match(/^\s*(\d{2,5})\s+(\d{2,5})\s*\*?\s*$/u);
+    const match = line.match(/^\s*(\d{1,5})\s+(\d{1,5})\s*\*?\s*$/u);
     if (!match) continue;
     const start = Number(match[1]);
     const end = Number(match[2]);
@@ -172,15 +172,21 @@ export function targetsRemoteDockerHost(env = process.env, deps = {}) {
   return !LOCAL_DOCKER_ENDPOINT_RE.test(endpoint);
 }
 
+/** netsh may write the local Windows code page when its output is redirected. */
+export function parseWindowsExclusionOutput(bytes) {
+  const table = parseExclusionTable(bytes.toString("utf8"));
+  if (table.recognized) return table;
+  return parseExclusionTable(new TextDecoder("gbk").decode(bytes));
+}
+
 /** Read the live Windows exclusion list. Throws when netsh is unavailable. */
 export function readWindowsExcludedRanges(timeoutMs = NETSH_TIMEOUT_MS) {
   const output = execFileSync("netsh", ["interface", "ipv4", "show", "excludedportrange", "protocol=tcp"], {
-    encoding: "utf8",
     windowsHide: true,
     timeout: timeoutMs,
     killSignal: "SIGKILL",
   });
-  return parseExclusionTable(output);
+  return parseWindowsExclusionOutput(output);
 }
 
 /** 只做判定，不写文件：给上层（apply-port-range）决定写到哪里。 */

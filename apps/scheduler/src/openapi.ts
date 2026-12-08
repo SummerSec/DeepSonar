@@ -1578,6 +1578,8 @@ const OPS: Op[] = [
                 items: { type: "object", properties: {
                   attempt_id: { type: "string", format: "uuid" },
                   attempt_no: { type: "integer", nullable: true },
+                  recovery: { type: "string", nullable: true, enum: ["auto_provision_retry", "manual_rerun", "none", "unknown", null],
+                    description: "失败轮次的恢复来源。后续已有轮次但缺少按次证据时为 unknown，非失败轮次为 null。" },
                   state: { type: "string", enum: ["not_declared", "not_attempted", "not_applying", "attempted_no_lease", "acquire_failed", "lease_unrecorded", "lease_recorded_unverified"] },
                   reason: { type: "string" },
                   leases: { type: "array", maxItems: 32, items: { type: "object" } },

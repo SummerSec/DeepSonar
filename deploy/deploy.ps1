@@ -567,16 +567,21 @@ function Initialize-OpenSandboxRuntimeConfig {
   if (-not $openSandboxOverlay) { return }
   if ($Mode -ne "real") { return }
   $node = Get-Command node -ErrorAction SilentlyContinue
-  if (-not $node) { return }
-  # #1474: the file name carries the port range, so Compose only recreates the
-  # OpenSandbox container when the range really changed. The script refuses to
-  # touch the range while sandboxes are still leased.
+  if (-not $node) {
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { throw "OpenSandbox config check requires Node.js" }
+    return
+  }
+  $script:OpenSandboxContainer = Get-EffectiveEnvValue "OPEN_SANDBOX_CONTAINER_NAME"
+  if (-not $script:OpenSandboxContainer) { $script:OpenSandboxContainer = "deepsonar-opensandbox" }
   $out = & $node.Source (Join-Path $DeployDir "opensandbox/apply-port-range.mjs") prepare `
     --config (Join-Path $DeployDir "opensandbox/config.toml") `
-    --output-dir (Join-Path $DeployDir "opensandbox") --project deepsonar
-  $lines = @($out | Where-Object { $_ -like "*config.runtime-*.toml" })
-  if ($lines.Count -gt 0 -and (Test-Path $lines[-1].Trim())) {
-    $script:OpenSandboxRangeConfig = $lines[-1].Trim()
+    --output-dir (Join-Path $DeployDir "opensandbox") --container $script:OpenSandboxContainer
+  if ($LASTEXITCODE -ne 0) { throw "OpenSandbox config mount check failed" }
+  if ($out) {
+    $script:OpenSandboxRangeConfig = ([string]$out).Trim()
+    if (-not (Test-Path -LiteralPath $script:OpenSandboxRangeConfig -PathType Leaf)) {
+      throw "Cannot reuse OpenSandbox bind source: $script:OpenSandboxRangeConfig"
+    }
     $env:OPENSANDBOX_CONFIG_FILE = $script:OpenSandboxRangeConfig
   }
 }
@@ -584,13 +589,12 @@ function Initialize-OpenSandboxRuntimeConfig {
 # #1474: prove the running container mounts the new file and reads the new range.
 function Test-OpenSandboxPortRange {
   if (-not $script:OpenSandboxRangeConfig) { return }
-  if (-not (Test-Path $script:OpenSandboxRangeConfig)) { return }
-  $name = Split-Path $script:OpenSandboxRangeConfig -Leaf
-  if ($name -notmatch '^config\.runtime-(\d+)-(\d+)\.toml$') { return }
+  if (-not (Test-Path -LiteralPath $script:OpenSandboxRangeConfig -PathType Leaf)) { throw "OpenSandbox bind source disappeared" }
   $node = Get-Command node -ErrorAction SilentlyContinue
-  if (-not $node) { return }
+  if (-not $node) { throw "OpenSandbox config verification requires Node.js" }
   & $node.Source (Join-Path $DeployDir "opensandbox/apply-port-range.mjs") verify `
-    --path $script:OpenSandboxRangeConfig --min $Matches[1] --max $Matches[2]
+    --path $script:OpenSandboxRangeConfig --container $script:OpenSandboxContainer
+  if ($LASTEXITCODE -ne 0) { throw "OpenSandbox port range verification failed" }
 }
 
 function Pull-AppImages {

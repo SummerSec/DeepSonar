@@ -52,7 +52,7 @@ test("#1473 失败后的恢复方式：自动重试 / 人工 rerun / 无法证�
   assert.equal(
     describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2, { manualRerunAfter: true }),
     "manual_rerun",
-    "这次失败与下一个 Attempt 之间有 job.rerun_current 审计才算人工 rerun",
+    "人工 rerun 需要能关联到本次失败 Attempt 的证据",
   );
   assert.equal(
     describeAttemptRecovery({ attempt_no: 1, outcome_json: { reason: "sandbox_start_failed" } }, 2, { manualRerunAfter: false }),

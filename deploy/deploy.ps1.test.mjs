@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { findPowerShell as firstPwsh, spawnPowerShellSync as spawnSync } from "./powershell-test-host.mjs";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -35,7 +35,7 @@ test("only `up` rewrites the OpenSandbox runtime config (#1474 review)", () => {
   assert.equal(calls.length, 2, "one definition + one call inside the up branch");
   const upIndex = text.indexOf('"up" {');
   assert.ok(upIndex > 0, "up branch exists");
-  const callIndex = text.indexOf("Initialize-OpenSandboxRuntimeConfig\n");
+  const callIndex = text.search(/Initialize-OpenSandboxRuntimeConfig\r?\n/u);
   assert.ok(callIndex > upIndex, "the call sits inside the up branch");
   // 旧实现会先删掉正在被容器挂载的文件；现在交给 apply-port-range 写带范围的新文件。
   assert.doesNotMatch(text, /Remove-Item \$runtimeConfig/);
@@ -48,7 +48,7 @@ test("only `up` rewrites the OpenSandbox runtime config (#1474 review)", () => {
   assert.equal((sh.match(/prepare_opensandbox_runtime_config/g) ?? []).length, 2, "one definition + one call");
   const shUp = sh.indexOf("  up)");
   assert.ok(shUp > 0, "up branch exists");
-  assert.ok(sh.indexOf("prepare_opensandbox_runtime_config\n") > shUp, "the call sits inside the up branch");
+  assert.ok(sh.search(/prepare_opensandbox_runtime_config\r?\n/u) > shUp, "the call sits inside the up branch");
   assert.doesNotMatch(sh, /rm -f "\$_os_runtime"/);
   assert.match(sh, /apply-port-range\.mjs" prepare/);
   assert.match(sh, /apply-port-range\.mjs" verify/);
@@ -129,6 +129,36 @@ $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.Fun
   assert.equal(result.status, 0, result.stdout + result.stderr + String(result.error ?? ""));
   return result;
 }
+
+test("PowerShell up stops on an unknown mount and keeps an existing custom bind source verbatim", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-range-entry-"));
+  try {
+    mkdirSync(join(dir, "opensandbox"));
+    const retained = join(dir, "custom config.toml");
+    writeFileSync(retained, "");
+    writeFileSync(join(dir, "opensandbox", "apply-port-range.mjs"), `
+      if (process.env.DS_RANGE_FAIL === "1") process.exit(1);
+      console.log(process.env.DS_RANGE_PATH);
+    `);
+    runFunctions(t, `
+$DeployDir=$env:DS_RANGE_DIR
+$EnvFile=Join-Path $DeployDir ".env"
+$openSandboxOverlay=$true
+$Mode="real"
+$env:DS_RANGE_FAIL="1"
+$blocked=$false
+try { Initialize-OpenSandboxRuntimeConfig } catch { $blocked=$true }
+if (-not $blocked) { throw "compose would have continued after a failed inspection" }
+$env:DS_RANGE_FAIL="0"
+Initialize-OpenSandboxRuntimeConfig
+if ($env:OPENSANDBOX_CONFIG_FILE -ne $env:DS_RANGE_PATH) { throw "existing bind source lost" }
+$env:DS_RANGE_FAIL="1"
+$blocked=$false
+try { Test-OpenSandboxPortRange } catch { $blocked=$true }
+if (-not $blocked) { throw "custom mount verification failure ignored" }
+`, { env: { ...process.env, DS_RANGE_DIR: dir, DS_RANGE_PATH: retained } });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("PowerShell entry rejects live-only, malformed and string-valued readiness", (t) => {
   runFunctions(t, `
@@ -288,11 +318,16 @@ test("deploy.ps1 forwards -RegistryChannel to the Node upgrade CLI", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ds-pwsh-registry-"));
   const capture = join(dir, "node args.bin");
   try {
-    writeFileSync(join(dir, "node"), `#!/bin/sh
+    if (process.platform === "win32") {
+      writeFileSync(join(dir, "capture.cjs"), 'require("node:fs").writeFileSync(process.env.ARG_CAPTURE_FILE, process.argv.slice(2).join("\\0") + "\\0");');
+      writeFileSync(join(dir, "node.cmd"), `@"${process.execPath}" "%~dp0capture.cjs" %*\r\n`);
+    } else {
+      writeFileSync(join(dir, "node"), `#!/bin/sh
 printf '%s\\0' "$@" > "$ARG_CAPTURE_FILE"
 exit 0
 `, { mode: 0o755 });
-    const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, ARG_CAPTURE_FILE: capture };
+    }
+    const env = { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, ARG_CAPTURE_FILE: capture };
     const run = extra => spawnSync(pwsh, ["-NoProfile", "-File", scriptPath, "upgrade", "check", ...extra], { env, encoding: "utf8", timeout: 30_000 });
 
     const explicit = run(["-RegistryChannel", "dockerhub"]);

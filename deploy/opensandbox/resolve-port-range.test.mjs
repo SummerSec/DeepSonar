@@ -15,6 +15,7 @@ import {
   NETSH_TIMEOUT_MS,
   parseExcludedRanges,
   parseExclusionTable,
+  parseWindowsExclusionOutput,
   pickWidestGap,
   resolveRuntimeConfig,
   rewritePortRange,
@@ -67,6 +68,7 @@ function withTempConfig(run) {
 test("parses the localized netsh table by shape, not by header text", () => {
   assert.deepEqual(parseExcludedRanges(CHINESE_TABLE), [[1462, 1462], [31061, 31160], [50000, 50059]]);
   assert.deepEqual(parseExcludedRanges(ENGLISH_TABLE), [[42993, 43092]]);
+  assert.deepEqual(parseExcludedRanges(" 1   40010  *"), [[1, 40010]]);
 });
 
 test("ignores header rows, separators and malformed bounds", () => {
@@ -84,6 +86,14 @@ test("ignores header rows, separators and malformed bounds", () => {
 test("recognizes real tables in both languages", () => {
   assert.equal(parseExclusionTable(CHINESE_TABLE).recognized, true);
   assert.equal(parseExclusionTable(ENGLISH_TABLE).recognized, true);
+});
+
+test("redirected Chinese Windows netsh output retains excluded ranges", () => {
+  // CP936 bytes for 端口排除范围, followed by the same numeric table as the UTF-8 fixture.
+  const bytes = Buffer.concat([Buffer.from("b6cbbfdac5c5b3fdb7b6cea7", "hex"),
+    Buffer.from("\r\n----------    --------\r\n     40100       43492\r\n")]);
+  assert.deepEqual(parseWindowsExclusionOutput(bytes), { recognized: true, ranges: [[40100, 43492]] });
+  assert.equal(parseWindowsExclusionOutput(Buffer.from("unrecognized")).recognized, false);
 });
 
 test("an empty but valid table is recognized as 'nothing excluded'", () => {
@@ -209,7 +219,7 @@ test("an unrecognized table falls back instead of emitting the static window", (
 test("a gap below the floor falls back rather than shipping a tiny range", () => {
   withTempConfig(({ configPath, outputPath }) => {
     const result = resolveRuntimeConfig({
-      configPath, outputPath, platform: "win32", env: {},
+      configPath, outputPath, platform: "win32", env: {}, dockerRun: defaultContext().run,
       // Leaves only 100 free ports inside the window.
       readRanges: () => parseExclusionTable(
         ["Protocol tcp Port Exclusion Ranges", "----------    --------", "     40100       49000"].join("\n")),
