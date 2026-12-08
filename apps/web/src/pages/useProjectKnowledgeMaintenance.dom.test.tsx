@@ -71,7 +71,6 @@ test("knowledge maintenance keeps feedback visible, unique keys per draft and re
     archive: async () => { mutating.push("archive"); return { item_ref: item.id, status: "retired" }; },
     restore: async () => { mutating.push("restore"); return { item_ref: item.id, status: "active" }; },
   });
-  let releaseHistoricalFeedback: ((counts?: unknown) => void) | null = null;
   const root = createRoot(dom.window.document.getElementById("root")!);
   const flush = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
   const byText = (text: string | RegExp): HTMLElement | undefined =>
@@ -845,7 +844,7 @@ test("project A's late edit result never touches project B's own draft or save s
   const root = createRoot(dom.window.document.getElementById("root")!);
   const flush = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
   const byText = (text: string | RegExp): HTMLElement | undefined =>
-    [...dom.window.document.querySelectorAll("button,p,span")].find((node) =>
+    [...dom.window.document.querySelectorAll("button,p,span,h1")].find((node) =>
       (typeof text === "string" ? node.textContent === text : text.test(node.textContent ?? ""))) as HTMLElement | undefined;
   const click = async (target: HTMLElement | undefined, label = "") => {
     assert.ok(target, `期望的控件必须渲染出来 ${label}`);
@@ -1004,7 +1003,7 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     // 评价请求还没回来：正文已经可读，不因评价慢而阻塞；加载中要写明，不能写成「暂无评价」
     assert.match(statsLine(), /读取 3 次/u, "慢的评价请求不得阻塞正文");
     assert.match(statsLine(), /评价加载中/u, "评价加载中要有自己的提示");
-    assert.doesNotMatch(statsLine(), /当前版本暂无评价|2 条阅读记录/u, "加载中不得写成暂无评价或旧内容");
+    assert.doesNotMatch(statsLine(), /暂无评价|有用 1/u, "加载中不得写成暂无评价或旧内容");
     // 切到统计不可用的 v1：先显示不可用，再让 v2 的迟到评价回来
     await click(byText(/^v1 · 人工维护 maintainer-a$/u));
     assert.match(statsLine(), /使用统计暂不可用/u, "统计不可用要如实标注");
@@ -1012,11 +1011,11 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     await act(async () => { releaseHistoricalFeedback?.(); });
     await flush();
     assert.match(statsLine(), /使用统计暂不可用/u, "旧版本的评价迟到不得覆盖当前版本");
-    assert.doesNotMatch(statsLine(), /2 条阅读记录/u, "旧版本的评价不得出现在新选中版本上");
+    assert.doesNotMatch(statsLine(), /有用 1 · 不适用 0 · 无用 1/u, "旧版本的评价不得出现在新选中版本上");
     // 回到 v2 才能看到它自己的评价明细
     await click(byText(/^v2 · 人工维护 maintainer-a$/u));
     await flush();
-    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次 · 2 条阅读记录：有用 1 · 不适用 0 · 无用 1/u, "选中该版本时才显示它的评价");
+    assert.match(statsLine(), /读取 3 次 · 确认采纳 1 次 · 有用 1 · 不适用 0 · 无用 1/u, "选中该版本时才显示它的评价");
     // 刷新会重载第一页版本列表，但当前正在看的旧版正文还在：统计与评价不得消失。
     await click(byText(/^刷新$/u));
     await flush();
@@ -1028,7 +1027,96 @@ test("historical version shows its own reads and adoptions, and unavailable stat
     await click(byText(/^v1 · 人工维护 maintainer-a$/u));
     await flush();
     assert.match(statsLine(), /评价暂时无法读取/u, "评价读取失败要单独写明");
-    assert.doesNotMatch(statsLine(), /当前版本暂无评价/u, "读取失败不得写成暂无评价");
+    assert.doesNotMatch(statsLine(), /暂无评价/u, "读取失败不得写成暂无评价");
+  } finally {
+    Object.assign(api, originalApi);
+    Object.assign(projectKnowledgeApi, originalKnowledge);
+    await act(async () => { root.unmount(); });
+  }
+});
+
+test("returning from the body restores the catalog once and never steals focus back later", async (context) => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1" });
+  const globals = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  context.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete (globalThis as Record<string, unknown>)[key];
+    }
+  });
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+  const { AuthProvider } = await import("../auth");
+  const { ProjectKnowledgePage } = await import("./ProjectKnowledgePage");
+  const originalApi = { ...api };
+  const originalKnowledge = { ...projectKnowledgeApi };
+  const item: KnowledgeItem = { id: "item-a", project_id: "project-a", kind: "memory", logical_key: "human-a",
+    title: "可返回的条目", keywords_json: [], status: "active", active_version_id: "version-a1", version: 1,
+    content_sha256: null, generation: 1, updated_at: "2026-11-26T00:00:00.000Z" };
+  const version: KnowledgeVersion = { id: "version-a1", version: 1, content_sha256: "c".repeat(64),
+    creator_job_id: null, created_by_type: "human", created_by: "maintainer-a", revision_reason: null,
+    sources_json: [], revoked_at: null, revoked_reason: null, created_at: "2026-11-21T00:00:00.000Z",
+    usage: { available: true, reads: 1, adoptions: 0 } };
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => key === "deepsonar_api_token" ? "fixture-token" : null, setItem: () => undefined, removeItem: () => undefined,
+  } });
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: true }),
+    authMe: async () => ({ authenticated: true, auth_required: true,
+      actor: { type: "api_token", id: "maintainer", name: "maintainer", role: "operator", scopes: ["projects:read", "projects:write"] } }),
+    projects: async () => [], credentials: async () => [],
+  });
+  Object.assign(projectKnowledgeApi, {
+    // 每次列表请求都返回新数组：模拟刷新/搜索响应更新列表，用来验证焦点不会被抢回条目。
+    list: async () => ({ items: [{ ...item }], next_offset: null }),
+    detail: async () => ({ ...item, versions: [{ ...version }], versions_next_offset: null,
+      proposals: [], evaluations: [], usages: [] }) as never,
+    versions: async () => ({ items: [{ ...version }], next_offset: null }),
+    version: async () => ({ ...version,
+      item: { id: item.id, kind: "memory", title: item.title, logical_key: item.logical_key },
+      candidate: { kind: "memory", content: "正文" } }) as never,
+    versionFeedback: async () => ({ counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 } }) as never,
+  });
+  const root = createRoot(dom.window.document.getElementById("root")!);
+  const flush = async () => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
+  const byText = (text: string | RegExp): HTMLElement | undefined =>
+    [...dom.window.document.querySelectorAll("button,p,span,h1")].find((node) =>
+      (typeof text === "string" ? node.textContent === text : text.test(node.textContent ?? ""))) as HTMLElement | undefined;
+  const click = async (target: HTMLElement | undefined) => {
+    assert.ok(target, "期望的控件必须渲染出来");
+    await act(async () => { target!.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); });
+    await flush();
+  };
+  try {
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/projects/project-a/knowledge"] },
+        createElement(AuthProvider, null,
+          createElement(Routes, null,
+            createElement(Route, { path: "/projects/:projectId/knowledge", element: createElement(ProjectKnowledgePage) })))));
+    });
+    await flush();
+    const row = () => [...dom.window.document.querySelectorAll("button")]
+      .find((node) => (node.textContent ?? "").includes("可返回的条目")) as HTMLButtonElement | undefined;
+    await click(row());
+    assert.equal(dom.window.document.querySelector("h1")?.textContent, "可返回的条目", "点开条目后应进入正文");
+    // 返回目录：滚动与焦点回到刚看过的条目，只消费一次。
+    await click(byText(/^返回目录$/u));
+    await flush();
+    assert.equal(dom.window.document.activeElement, row(), "返回目录后焦点回到刚看过的条目");
+    // 用户接着在搜索框输入：列表响应更新后不得把焦点抢回条目。
+    const search = dom.window.document.querySelector("[aria-label='搜索知识']") as HTMLInputElement;
+    assert.ok(search, "搜索框必须存在");
+    await act(async () => { search.focus(); });
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(search), "value")!.set!;
+      setter.call(search, "可返回");
+      search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    await flush();
+    await flush();
+    assert.equal(dom.window.document.activeElement, search, "列表更新不得把正在输入的焦点拉回条目");
   } finally {
     Object.assign(api, originalApi);
     Object.assign(projectKnowledgeApi, originalKnowledge);

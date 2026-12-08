@@ -94,7 +94,7 @@ async function fixture(options: {
     cause: Object.assign(new Error("private socket detail"), { code: "ECONNRESET" }),
   });
   extension.createPiMainRequestBudgetExtension({
-    DEEPSONAR_REQUEST_POLICY_UPSTREAM: model.baseUrl,
+    DEEPSONAR_REQUEST_POLICY_UPSTREAM: model.baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3",
     ...privateAuth.environment,
   }, (_model: any, context: any, sdkOptions: any) => {
     calls.push({ context, options: sdkOptions });

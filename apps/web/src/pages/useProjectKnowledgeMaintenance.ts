@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { projectKnowledgeApi } from "../ProjectKnowledgeApi";
+import { formatKnowledgeError } from "../project-knowledge-card.js";
 
 /** 保存成功后决定编辑草稿的去留：内容没再变就收起，变了就挪到新版本上继续写。 */
 export function rebaseEditDraft(current: EditDraft | null, snapshot: EditDraft,
@@ -51,7 +52,7 @@ export interface MaintenanceInput {
 }
 
 export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
-  const { projectId, selectedId, versionId, refreshKey, onSelectItem, onSelectVersion, onRefresh } = input;
+  const { projectId, selectedId, versionId, onSelectItem, onSelectVersion, onRefresh } = input;
   // 新建草稿按项目隔离：切到别的项目不会带着上一个项目的正文，回到原项目还能接着写。
   interface CreateDraft { open: boolean; title: string; content: string; suffix: string }
   const [drafts, setDrafts] = useState<Record<string, CreateDraft>>({});
@@ -72,7 +73,8 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const draftContent = draft.content;
   const setDraftContent = useCallback((value: string) => updateDraft({ content: value }), [updateDraft]);
   const draftSuffix = draft.suffix;
-  // 提交状态与反馈也按项目隔离：A 的进行中/失败不影响 B 的按钮与提示。
+
+  // 新建提交状态与反馈按项目隔离：A 的进行中/失败不影响 B 的按钮与提示。
   interface SubmitState { busy: boolean; notice: string | null; error: string | null }
   const [submits, setSubmits] = useState<Record<string, SubmitState>>({});
   const submitState = submits[projectId] ?? { busy: false, notice: null, error: null };
@@ -85,6 +87,7 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const createBusy = submitState.busy;
   const createNotice = submitState.notice;
   const createError = submitState.error;
+
   const [editDraft, setEditDraft] = useState<EditDraft | null>(null);
   const editDraftRef = useRef<EditDraft | null>(null);
   editDraftRef.current = editDraft;
@@ -92,18 +95,23 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const [busyEdits, setBusyEdits] = useState<Record<string, true>>({});
   const [editNotice, setEditNotice] = useState<string | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
-  // 一次下架对应一张可消费回执：撤销后回执消失，允许再次下架与再次撤销。
-  const [archiveReceipts, setArchiveReceipts] = useState<Record<string, { receiptId: string }>>({});
-  const [undoBusy, setUndoBusy] = useState(false);
 
-  const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+  // 下架/恢复反馈独立存放，不借用 createError，避免报错跑到新建表单里。
+  const [archiveReceipts, setArchiveReceipts] = useState<Record<string, { receiptId: string }>>({});
+  const [itemActionBusy, setItemActionBusy] = useState(false);
+  const [itemActionNotice, setItemActionNotice] = useState<string | null>(null);
+  const [itemActionError, setItemActionError] = useState<string | null>(null);
+
   // 切条目或切版本后旧草稿一律作废：草稿只属于打开它时的「项目+条目+基准版本」。
   // 例外：保存成功后草稿已经挪到新版本上（versionId 等于当前版本），此时要保留它继续写。
   const noticeScope = useRef({ projectId, selectedId });
   useEffect(() => {
     if (noticeScope.current.projectId !== projectId || noticeScope.current.selectedId !== selectedId) {
       noticeScope.current = { projectId, selectedId };
-      setEditNotice(null); setEditError(null);
+      setEditNotice(null);
+      setEditError(null);
+      setItemActionNotice(null);
+      setItemActionError(null);
     }
     const keepRebased = keepRebasedDraft.current;
     keepRebasedDraft.current = false;
@@ -111,19 +119,17 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   }, [selectedId, versionId, projectId]);
 
   const editActive = Boolean(editDraft && editDraft.itemId === selectedId && editDraft.versionId === versionId);
-  // 忙碌按「项目 + 条目」分开：A 在途不显示成 B 的保存中，也不拦 B 的保存。
   const busyKey = (project: string, itemId: string | null | undefined) => `${project}:${itemId ?? ""}`;
   const editBusy = Boolean(busyEdits[busyKey(projectId, editDraft?.itemId ?? selectedId)]);
   const draftKey = useMemo(() => generatedLogicalKey(draftTitle, draftSuffix), [draftTitle, draftSuffix]);
   const canUndoArchive = useCallback((itemId: string) => Boolean(archiveReceipts[itemId]), [archiveReceipts]);
 
   const currentProject = useRef(projectId);
-  const requestProjectRef = useRef(projectId);
   const selectedIdRef = useRef(selectedId);
-  requestProjectRef.current = projectId;
   selectedIdRef.current = selectedId;
   currentProject.current = projectId;
-  // 提交成功后的处理抽成独立函数：判断草稿是否被继续编辑过、必要时保留草稿并换新标识。
+
+  // 提交成功后的处理：判断草稿是否被继续编辑过、必要时保留草稿并换新标识。
   const settleCreate = useCallback((requestProject: string, snapshot: { title: string; content: string },
     itemRef: string, suffixAfterSubmit: string): void => {
     const current = draftsRef.current[requestProject];
@@ -139,7 +145,7 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
       return { ...map, [requestProject]: { ...kept, suffix: suffixAfterSubmit } };
     });
     if (currentProject.current !== requestProject) {
-      patchSubmit(requestProject, { busy: false, notice: "新建知识成功（在其它项目完成）" });
+      patchSubmit(requestProject, { busy: false, notice: "新建知识成功（已在对应项目保存）" });
       return;
     }
     if (!unchanged) {
@@ -152,28 +158,23 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   }, [patchSubmit, onSelectItem, onRefresh]);
 
   const submitCreate = useCallback(() => {
-    // 请求与草稿都绑定打开表单时的项目；迟到的回调只更新它自己的项目。
     const requestProject = projectId;
     const snapshot = { title: draftTitle, content: draftContent };
     patchSubmit(requestProject, { busy: true, notice: null, error: null });
     projectKnowledgeApi.create(requestProject, {
       kind: "memory", logical_key: draftKey, title: draftTitle.trim(), content: draftContent,
     }).then((result) => settleCreate(requestProject, snapshot, result.item_ref, newSuffix()))
-      .catch((error) => patchSubmit(requestProject, { busy: false, error: message(error) }));
+      .catch((error) => patchSubmit(requestProject, { busy: false, error: formatKnowledgeError(error) }));
   }, [projectId, draftTitle, draftContent, draftKey, patchSubmit, settleCreate]);
 
-  // 编辑保存后的结算抽成独立函数：内容与快照一致才收起，否则挪到新版本上继续写。
   const editRequest = useRef<{ requestId: number; projectId: string; itemId: string } | null>(null);
   const settleEdit = useCallback((snapshot: EditDraft, requestId: number, result: { version: number; version_ref: string }): void => {
-    // 回执只对「这次请求 + 当前项目与条目」生效：切到别的项目/条目后，迟到的成功或失败都不能改当前编辑。
     const request = editRequest.current;
     if (request?.requestId !== requestId) return;
     editRequest.current = null;
     editBusyRef.current = false;
     setBusyEdits((map) => { const next = { ...map }; delete next[busyKey(request.projectId, request.itemId)]; return next; });
-    // 用「提交时刻」的项目与条目判断回执归属：A 的结果不能改 B 的草稿、提示与选择。
     if (currentProject.current !== request.projectId || selectedIdRef.current !== request.itemId) return;
-    // 同步算出草稿去留：setState 的更新函数是渲染期才执行，不能在里面取结果。
     const next = rebaseEditDraft(editDraftRef.current, snapshot, result);
     const keptDraft = Boolean(next && next !== editDraftRef.current);
     keepRebasedDraft.current = keptDraft;
@@ -181,7 +182,7 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
     if (keptDraft) onSelectVersion?.(result.version_ref);
     setEditNotice(`已生成 v${result.version}`);
     onRefresh();
-  }, [onRefresh]);
+  }, [onRefresh, onSelectVersion]);
 
   const editBusyRef = useRef(false);
   const failEdit = useCallback((requestId: number, error: unknown): void => {
@@ -191,11 +192,11 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
     editBusyRef.current = false;
     setBusyEdits((map) => { const next = { ...map }; delete next[busyKey(request.projectId, request.itemId)]; return next; });
     if (currentProject.current !== request.projectId || selectedIdRef.current !== request.itemId) return;
-    setEditError(message(error));
+    setEditError(formatKnowledgeError(error));
   }, []);
+
   const submitEdit = useCallback(() => {
     if (!editDraft) return;
-    // 在途保护只作用于「同一项目 + 同一条目」的同一份草稿；别的条目/项目可以并行保存。
     if (editBusyRef.current && editRequest.current
       && editRequest.current.projectId === projectId && editRequest.current.itemId === editDraft.itemId) return;
     const snapshot = editDraft;
@@ -213,30 +214,60 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   }, [projectId, editDraft, settleEdit, failEdit]);
 
   const archiveItem = useCallback((itemId: string) => {
-    setUndoBusy(true); patchSubmit(projectId, { error: null });
-    projectKnowledgeApi.archive(projectId, itemId)
-      .then(() => { setArchiveReceipts((map) => ({ ...map, [itemId]: { receiptId: `${itemId}:${Date.now()}` } })); onRefresh(); })
-      .catch((error) => patchSubmit(projectId, { error: message(error) }))
-      .finally(() => setUndoBusy(false));
-  }, [projectId, onRefresh, patchSubmit]);
+    const requestProject = projectId;
+    setItemActionBusy(true);
+    setItemActionNotice(null);
+    setItemActionError(null);
+    projectKnowledgeApi.archive(requestProject, itemId)
+      .then(() => {
+        setArchiveReceipts((map) => ({ ...map, [itemId]: { receiptId: `${itemId}:${Date.now()}` } }));
+        if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
+          setEditDraft(null);
+          setItemActionNotice("已下架该条目，可随时恢复生效。");
+        }
+        onRefresh();
+      })
+      .catch((error) => {
+        if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
+          setItemActionError(formatKnowledgeError(error));
+        }
+      })
+      .finally(() => setItemActionBusy(false));
+  }, [projectId, onRefresh]);
 
-  const undoArchive = useCallback((itemId: string) => {
-    setUndoBusy(true); patchSubmit(projectId, { error: null });
-    projectKnowledgeApi.restore(projectId, itemId)
-      .then(() => { setArchiveReceipts((map) => { const next = { ...map }; delete next[itemId]; return next; }); onRefresh(); })
-      .catch((error) => patchSubmit(projectId, { error: message(error) }))
-      .finally(() => setUndoBusy(false));
-  }, [projectId, onRefresh, patchSubmit]);
+  const restoreItem = useCallback((itemId: string) => {
+    const requestProject = projectId;
+    setItemActionBusy(true);
+    setItemActionNotice(null);
+    setItemActionError(null);
+    projectKnowledgeApi.restore(requestProject, itemId)
+      .then(() => {
+        setArchiveReceipts((map) => { const next = { ...map }; delete next[itemId]; return next; });
+        if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
+          setItemActionNotice("已恢复生效。");
+        }
+        onRefresh();
+      })
+      .catch((error) => {
+        if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
+          setItemActionError(formatKnowledgeError(error));
+        }
+      })
+      .finally(() => setItemActionBusy(false));
+  }, [projectId, onRefresh]);
 
-  const openEdit = useCallback((draft: EditDraft) => {
-    setEditDraft(draft); setEditNotice(null); setEditError(null);
+  const openEdit = useCallback((draftToOpen: EditDraft) => {
+    setEditDraft(draftToOpen);
+    setEditNotice(null);
+    setEditError(null);
   }, []);
-
 
   return {
     createOpen, setCreateOpen, draftTitle, setDraftTitle, draftContent, setDraftContent, draftKey,
     createBusy, createNotice, createError, submitCreate,
     editDraft, setEditDraft, editActive, editBusy, editNotice, editError, submitEdit, openEdit,
-    archiveReceipts, canUndoArchive, undoBusy, archiveItem, undoArchive,
+    archiveReceipts, canUndoArchive,
+    undoBusy: itemActionBusy, itemActionBusy, itemActionNotice, itemActionError,
+    archiveItem, restoreItem, undoArchive: restoreItem,
   };
 }

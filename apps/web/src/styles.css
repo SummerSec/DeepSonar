@@ -289,32 +289,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   isolation: isolate;
   background: var(--bg);
 }
-.app-frame::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: 80;
-  pointer-events: none;
-  opacity: .105;
-  background: repeating-linear-gradient(0deg, transparent 0, transparent 3px, rgba(255,255,255,.045) 4px);
-  mix-blend-mode: soft-light;
-}
-.app-frame::after {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: 81;
-  pointer-events: none;
-  opacity: .025;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-}
-.ambient-field {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: .3;
-  background-image: url("data:image/svg+xml,%3Csvg width='40' height='40' viewBox='0 0 40 40' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M40 0H0V40' fill='none' stroke='%23dbe7eb' stroke-opacity='.08'/%3E%3C/svg%3E");
-}
 .desktop-rail {
   position: relative;
   z-index: 20;
@@ -324,17 +298,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   overflow: visible;
   border-right: 1px solid var(--line-strong);
   background: var(--surface-control);
-}
-.desktop-rail::after {
-  content: "NAV // 01";
-  position: absolute;
-  right: -1px;
-  bottom: 16px;
-  padding: 2px 6px;
-  color: #08090a;
-  background: #697278;
-  font: 500 8px var(--font-mono);
-  letter-spacing: .16em;
 }
 .desktop-rail.is-collapsed { width: 68px; }
 .desktop-rail.is-collapsed .rail-core { padding-inline: 6px; }
@@ -360,32 +323,11 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   overflow: hidden;
   background: rgba(7, 8, 9, .93);
 }
-.app-stage::after {
-  content: "DEEPSONAR / LOCAL TRUTH / DISPATCH CONTROL";
-  position: absolute;
-  right: 18px;
-  bottom: 5px;
-  z-index: 1;
-  color: #343a3e;
-  font: 500 8px var(--font-mono);
-  letter-spacing: .16em;
-  pointer-events: none;
-}
 .surface-shell {
   position: relative;
   padding: 1px;
   border: 0;
   background: var(--line);
-}
-.surface-shell::before {
-  content: "";
-  position: absolute;
-  top: -1px;
-  left: -1px;
-  z-index: 2;
-  width: 14px;
-  height: 2px;
-  background: #596268;
 }
 .surface-core { height: 100%; background: rgba(11, 13, 14, .97); }
 .brand-lockup {
@@ -1723,11 +1665,8 @@ html[data-accent-theme="coral"] {
 }
 button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline-color: var(--accent); }
 ::selection { color: var(--accent-ink); background: var(--accent-bright); }
-.app-frame::before { opacity: .035; }
-.ambient-field { opacity: .14; }
 .surface-shell, .surface-core, .role-card, .table-shell, .data-table, .command-panel, .selector-popover, .module-picker { border-radius: var(--ui-radius) !important; }
 .surface-shell { padding: 1px; background: var(--line); }
-.surface-shell::before { display: none; }
 .surface-core { overflow: hidden; background: color-mix(in srgb, var(--panel-raised) 96%, transparent); }
 .brand-mark { border-color: rgb(var(--accent-rgb) / .28); color: var(--accent); background: rgb(var(--accent-rgb) / .06); border-radius: 10px; }
 .command-trigger, .nav-item, .nav-icon, .rail-status, .theme-trigger, .secondary-button, .filter-control, .filter-control select, input:not([type="checkbox"]):not([type="radio"]), textarea, select { border-radius: 8px !important; }
@@ -3305,7 +3244,6 @@ html[data-color-scheme="light"] ::-webkit-scrollbar-thumb { background: #b4bac3;
 html[data-color-scheme="light"] ::-webkit-scrollbar-thumb:hover { background: #939aa5; }
 html[data-color-scheme="light"] .app-frame::before { opacity: .014; background: repeating-linear-gradient(0deg, transparent 0, transparent 3px, rgba(28,36,48,.09) 4px); mix-blend-mode: multiply; }
 html[data-color-scheme="light"] .app-frame::after { opacity: .014; mix-blend-mode: multiply; }
-html[data-color-scheme="light"] .ambient-field { opacity: .42; background-image: linear-gradient(rgba(28,40,55,.03) 1px, transparent 1px), linear-gradient(90deg, rgba(28,40,55,.03) 1px, transparent 1px); background-size: 40px 40px; }
 html[data-color-scheme="light"] .desktop-rail { background: #e2e5ea; }
 html[data-color-scheme="light"] .rail-core,
 html[data-color-scheme="light"] .surface-core { background: color-mix(in srgb, var(--panel-raised) 98%, white); }

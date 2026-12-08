@@ -5,6 +5,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { PI_MAIN_REQUEST_BUDGET_SOURCE, redactPiContextSecrets } from "./pi-main-request-budget.js";
+import { modelRetryDelayMs, MODEL_RETRY_MAX_DELAY_MS } from "./model-retry-policy.js";
 
 const privateAuth = privateJobFixture();
 after(() => privateAuth.close());
@@ -20,9 +21,27 @@ export function createAssistantMessageEventStream() {
 export function streamSimple() { throw new Error('test must supply a pre-generation SDK delegate'); }
 `;
 
+// #1476：只替换生成源码里的定时器 import，用来记录退避等待的毫秒数（生产扩展签名不动）。
+const retryWaits: number[] = [];
+const timersDouble = `
+export function setTimeout(ms, value, options) {
+  globalThis.__deepsonarRetryWaits?.push(ms);
+  if (options?.signal?.aborted) {
+    const error = new Error('aborted');
+    error.name = 'AbortError';
+    return Promise.reject(error);
+  }
+  return Promise.resolve(value);
+}
+`;
+
 async function load() {
   const sdkUrl = `data:text/javascript;base64,${Buffer.from(streamDouble).toString("base64")}`;
-  const source = PI_MAIN_REQUEST_BUDGET_SOURCE.replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdkUrl));
+  const timersUrl = `data:text/javascript;base64,${Buffer.from(timersDouble).toString("base64")}`;
+  const source = PI_MAIN_REQUEST_BUDGET_SOURCE
+    .replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdkUrl))
+    .replace("'node:timers/promises'", JSON.stringify(timersUrl));
+  (globalThis as any).__deepsonarRetryWaits = retryWaits;
   return await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 }
 
@@ -51,7 +70,8 @@ async function fixture(api = "openai-completions", delegateFailure?: Error) {
   const ctx = { model, modelRegistry: { getRegisteredProviderConfig: () => registrations.at(-1)?.config,
     getAll: () => [{ ...model, provider: "__deepsonar_observational_memory" }],
     getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "synthetic-om-token" }) } };
-  module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: url, ...privateAuth.environment },
+  // #1476：重试次数可配置，这里钉成 3 次，避免默认 30 次把失败用例拖长。
+  module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: url, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
     async function* (selected: any, context: any, options: any) {
       delegates.push({ model: selected, context, options });
       if (delegateFailure) throw delegateFailure;
@@ -334,8 +354,9 @@ test("main recovery buffers only an empty failed generation and requires the aut
       const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
       const headers = { "X-Deepsonar-Request-Id": "cannot-override", "x-custom": "preserved" };
       const calls: any[] = []; const context = { messages: [] };
+      const before = retryWaits.length;
       let start: any, stream: any, sdkContext: unknown;
-      module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, ...privateAuth.environment },
+      module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
         async function* (_model: any, ctx: any, options: any) {
           assert.deepEqual(ctx, context);
           if (calls.length) assert.equal(ctx, sdkContext, "recovery reuses the same safe context projection");
@@ -359,13 +380,80 @@ test("main recovery buffers only an empty failed generation and requires the aut
       assert.match(calls[0].headers["x-deepsonar-request-id"], /^[0-9a-f-]{36}$/u);
       assert.equal(calls[0].headers["X-Deepsonar-Request-Id"], undefined);
       assert.deepEqual(headers, { "X-Deepsonar-Request-Id": "cannot-override", "x-custom": "preserved" });
+      const waits = retryWaits.slice(before);
       if (mode === "safe") {
         assert.notEqual(calls[1].headers["x-deepsonar-request-id"], calls[0].headers["x-deepsonar-request-id"]);
         assert.equal(calls[1].headers["x-deepsonar-retry-of"], calls[0].headers["x-deepsonar-request-id"]);
+        // #1476：这次重试前的等待必须是封顶后的间隔（第一次重试 100ms），不是零等待。
+        assert.deepEqual(waits, [modelRetryDelayMs(0)], "重试前要走封顶后的退避");
+        assert.ok(Math.max(...waits) <= MODEL_RETRY_MAX_DELAY_MS);
+      } else {
+        assert.deepEqual(waits, [], "不重试就没有退避等待");
       }
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
   }
 });
+test("#1476 显式配置 30 次总尝试：退避封顶、逐次准入、结算请求 ID 全链唯一且逐次指向前一次", async () => {
+  const module = await load();
+  const allowanceCalls: string[] = [];
+  const settlementIds: string[] = [];
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
+    if (req.url === "/gateway/_allowance") {
+      allowanceCalls.push(req.url);
+      res.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ remaining_tokens: 100, policy_required: true }));
+      return;
+    }
+    const match = /^\/gateway\/_settlement\/([0-9a-f-]{36})$/u.exec(req.url ?? "");
+    assert.ok(match, `结算探测必须带前一个请求 ID，实际 ${req.url}`);
+    settlementIds.push(match![1]!);
+    res.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ status: "not_started", reason: "gateway_transient" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+    const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
+    const calls: any[] = []; const context = { messages: [] };
+    const before = retryWaits.length;
+    let start: any, stream: any;
+    module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "30", ...privateAuth.environment },
+      // 显式配置 30 次总尝试（不是「未配置即默认」——该口径由 model-retry-policy.test.ts 单测覆盖）。
+      async function* (_model: any, _ctx: any, options: any) {
+        calls.push(options);
+        yield { type: "start", partial: { content: [] } };
+        yield { type: "error", reason: "error", error: { errorMessage: "upstream 502 unreachable", content: [] } };
+      })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
+    start({}, { model, modelRegistry: { getAll: () => [] } });
+    const events: any[] = [];
+    for await (const event of stream(model, context, { headers: {} })) events.push(event);
+
+    const waits = retryWaits.slice(before);
+    assert.equal(calls.length, 30, "配置 30 次尝试就发 30 次请求");
+    assert.equal(allowanceCalls.length, 30, "每次重试都重新申请额度");
+    assert.equal(settlementIds.length, 29, "每次重试前都向网关确认原请求没开始");
+    assert.equal(waits.length, 29);
+    for (let index = 0; index < waits.length; index += 1) {
+      assert.equal(waits[index], modelRetryDelayMs(index), `第 ${index + 1} 次等待必须是该次的封顶间隔：${waits[index]}`);
+    }
+    assert.ok(Math.max(...waits) > waits[8], "后期等待必须明显大于早期（指数增长存在）");
+    assert.equal(Math.max(...waits), MODEL_RETRY_MAX_DELAY_MS, "封顶真的生效");
+    for (let index = 1; index < calls.length; index += 1) {
+      assert.equal(calls[index].headers["x-deepsonar-retry-of"], calls[index - 1].headers["x-deepsonar-request-id"],
+        "每次重试都指向它替代的那次请求");
+    }
+    // 全链唯一：A→B→A 在相邻比较里会漏掉。
+    const requestIds = new Set(calls.map((call: any) => call.headers["x-deepsonar-request-id"]));
+    assert.equal(requestIds.size, calls.length, "每个请求的 ID 必须全链唯一");
+    for (let index = 0; index < settlementIds.length; index += 1) {
+      assert.equal(settlementIds[index], calls[index].headers["x-deepsonar-request-id"],
+        "结算探测必须盯住刚刚失败的那次请求");
+    }
+    assert.equal(events.filter(event => event.type === "error").length, 1, "最终只上报一个终态错误");
+  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
 test("clamp 解析按镜像布局选择 pi-ai 根：kali 嵌套优先、base 平铺兜底（#1069 评审 P1）", async () => {
   const source = PI_MAIN_REQUEST_BUDGET_SOURCE;
   const snippet = source.slice(source.indexOf("// Resolve the SDK's declared public export"), source.indexOf("let contextClamp;"));

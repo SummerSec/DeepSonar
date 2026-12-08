@@ -78,6 +78,7 @@ if (process.argv.includes("--inside")) {
     "-v", `${path.join(repo, "packages/runtime-sandbox/src/runtime-adapters.ts")}:/tmp/deepsonar-runtime/runtime-adapters.ts:ro`,
     "-v", `${path.join(repo, "packages/runtime-sandbox/src/pi-rpc-output.ts")}:/tmp/deepsonar-runtime/pi-rpc-output.ts:ro`,
     "-v", `${path.join(repo, "packages/runtime-sandbox/src/pi-main-request-budget.ts")}:/tmp/deepsonar-runtime/pi-main-request-budget.ts:ro`,
+    "-v", `${path.join(repo, "packages/runtime-sandbox/src/model-retry-policy.ts")}:/tmp/deepsonar-runtime/model-retry-policy.ts:ro`,
     "-v", `${path.join(repo, "packages/runtime-sandbox/src/human-session-import.ts")}:/tmp/deepsonar-runtime/human-session-import.ts:ro`,
     "-e", "DEEPSONAR_PI_IMAGE_PROOF=1",
     "-e", "DEEPSONAR_PI_IMAGE_SOURCE_ROOT=/tmp/deepsonar-tests",

@@ -142,7 +142,7 @@ test("project usage lives on its own tab and not the task workbench", () => {
   assert.match(app, /path="usage"/);
   assert.match(app, /ProjectUsagePage/);
   assert.match(shell, /seg: "usage"/);
-  assert.match(shell, /项目账本/);
+  assert.match(shell, /seg: "usage", label: "账本"/);
   assert.match(layout, /to: "usage"/);
   assert.match(page, /UsageLedgerBoard scope="project"/);
   assert.doesNotMatch(tasks, /UsageLedgerBoard/);

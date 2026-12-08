@@ -116,7 +116,8 @@ jobs:
             agent-harness/ci-run-cost.test.mjs \
             agent-harness/reverse-base-identity.test.mjs \
             agent-harness/reverse-suite-plan.test.mjs \
-            agent-harness/image-cache-trust.test.mjs
+            agent-harness/image-cache-trust.test.mjs \
+            agent-harness/generate-official-skill-catalog.test.mjs
 
       - uses: pnpm/action-setup@v4
 
@@ -372,6 +373,8 @@ jobs:
         run: pnpm ci:unit:web-facts
       - name: Research Map browser regression (hidden tab -> delta & 320px ledger bounds)
         run: pnpm ci:browser:canvas
+      - name: Knowledge page browser regression (real Tab/Shift+Tab, scroll restore, 375px)
+        run: pnpm ci:browser:knowledge
       - name: Agent Session viewer web unit
         run: pnpm ci:unit:web-session-viewer
       - name: Report download OpenAPI unit

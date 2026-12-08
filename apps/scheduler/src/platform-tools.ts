@@ -1,6 +1,10 @@
 import { SHARED_ASSETS_READONLY_ROOT } from "./domains/shared-assets/catalog.js";
 import { HUMAN_RESOURCE_PREFLIGHT_GUIDANCE, PLATFORM_CONTROL_HTTP_BOOTSTRAP } from "./platform-control-skill.js";
 
+export function roleInstructionHeading(roleKind: string | null | undefined): string {
+  return roleKind === "hub" ? "# DeepSonar Hub" : roleKind === "system" ? "# DeepSonar 系统角色" : "# DeepSonar Worker";
+}
+
 const PLATFORM_TOOL_USAGE: Record<string, string> = {
   submit_task_knowledge_suggestion: [
     "### `submit_task_knowledge_suggestion` — 登记本轮可复用的项目知识建议",
