@@ -1,4 +1,4 @@
-import { isManagedRuntimeResource } from "@deepsonar/runtime-sandbox";
+import { isManagedRuntimeResource, type ManagedSharedAssetVolume } from "@deepsonar/runtime-sandbox";
 import { sharedAssetsVolumeManager, runner } from "./runtime.js";
 import { sql } from "./db.js";
 import { withOperationConflictRetry } from "./db-conflict-retry.js";
@@ -13,7 +13,13 @@ import {
 import { finalizeReportJob } from "./report.js";
 import { config } from "./config.js";
 import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
-import { cleanupSharedAssetsForJob, cleanupScannedSharedAssetsForJob, cleanupSandboxResourceForJob } from "./shared-asset-lifecycle.js";
+import {
+  cleanupSharedAssetsForJob,
+  cleanupScannedSharedAssetsForJob,
+  cleanupSandboxResourceForJob,
+  isCanonicalSharedAssetId,
+  verifyRecordedVolumeAllocation,
+} from "./shared-asset-lifecycle.js";
 import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
 import { recoverPlatformStatusSummaries } from "./domains/job-lifecycle/platform-status-summary.js";
 import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
@@ -47,8 +53,8 @@ export async function reconcileOnBoot(): Promise<void> {
       FROM jobs j
       LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
      WHERE j.status IN ('claimed','provisioning','running')`;
-  const activeJobIds = new Set(activeJobs.map((j) => j.id as string));
-  const activeAttemptIds = new Map(activeJobs.map((j) => [String(j.id), j.attempt_id ? String(j.attempt_id) : null]));
+  const activeJobIds = new Set(activeJobs.map((j) => String(j.id).toLowerCase()));
+  const activeAttemptIds = new Map(activeJobs.map((j) => [String(j.id).toLowerCase(), j.attempt_id ? String(j.attempt_id).toLowerCase() : null]));
   const destroyOwned = async (resourceId: string, jobId: string, attemptId?: string) =>
     cleanupSandboxResourceForJob({ jobId, attemptId, resourceId }, async (assertCurrent) => {
       await assertCurrent();
@@ -71,9 +77,9 @@ export async function reconcileOnBoot(): Promise<void> {
   };
 
   for (const volume of await sharedAssetsVolumeManager.listManaged()) {
-    if (activeJobIds.has(volume.jobId)) continue;
-    await cleanupScannedSharedAssetsForJob({ jobId: volume.jobId },
-      (assertCurrent) => sharedAssetsVolumeManager.removeForJob(volume.jobId, volume.generation, assertCurrent))
+    if (activeJobIds.has(volume.jobId.toLowerCase())) continue;
+    await cleanupScannedSharedAssetsForJob({ jobId: volume.jobId, generation: volume.generation, allocationReceipt: volume.allocationReceipt },
+      (assertCurrent) => sharedAssetsVolumeManager.removeForJob(volume.jobId, volume.generation, assertCurrent, volume.allocationReceipt))
       .then((removed) => { if (removed) console.warn(`[reconcile] 回收孤儿共享资产卷 ${volume.volumeName}`); })
       .catch((e) => {
         inc("deepsonar_shared_assets_cleanup_failed_total");
@@ -83,7 +89,7 @@ export async function reconcileOnBoot(): Promise<void> {
 
   // 1. 孤儿容器（标签指向的 job 已非活动）
   for (const c of containers) {
-    if (activeJobIds.has(c.jobId) && activeAttemptIds.get(c.jobId) === c.attemptId) continue;
+    if (activeJobIds.has(c.jobId.toLowerCase()) && activeAttemptIds.get(c.jobId.toLowerCase()) === c.attemptId.toLowerCase()) continue;
     await destroyOwned(c.containerId, c.jobId, c.attemptId)
       .then((removed) => { if (removed) console.warn(`[reconcile] 回收本库孤儿容器 ${c.containerId}`); })
       .catch((e) => console.error(`[reconcile] 容器回收失败 ${c.containerId}:`, e instanceof Error ? e.message : e));
@@ -155,22 +161,96 @@ export async function reconcileOnBoot(): Promise<void> {
   }
 }
 
-async function refreshSharedAssetsOrphanMetrics(): Promise<void> {
-  const activeJobs = await sql<Array<{ id: string }>>`
-    SELECT id FROM jobs
-     WHERE status IN ('pending','claimed','provisioning','running','waiting_human')`;
-  const activeJobIds = new Set(activeJobs.map((job) => String(job.id)));
-  const remainingOrphans = (await sharedAssetsVolumeManager.listManaged())
-    .filter((volume) => !activeJobIds.has(volume.jobId));
-  const now = Date.now();
-  const oldestAgeSeconds = remainingOrphans.reduce((maximum, volume) => {
+export interface SharedAssetsOrphanMetricsDependencies {
+  loadActiveJobIds: () => Promise<Set<string>>;
+  listManagedVolumes: () => Promise<ManagedSharedAssetVolume[]>;
+  hasJobRow: (jobId: string) => Promise<boolean>;
+  verifyVolumeReceipt: (volume: { jobId: string; generation?: string; allocationReceipt?: string }) => Promise<boolean>;
+  now?: () => number;
+}
+
+export interface SharedAssetsOrphanMetricsSummary {
+  total: number;
+  reclaimable: number;
+  untracked: number;
+  conflict: number;
+  reclaimableAgeSeconds: number;
+  untrackedAgeSeconds: number;
+  conflictAgeSeconds: number;
+}
+
+function defaultOrphanMetricsDependencies(): SharedAssetsOrphanMetricsDependencies {
+  return {
+    loadActiveJobIds: async () => {
+      const activeJobs = await sql<Array<{ id: string }>>`
+        SELECT id FROM jobs
+         WHERE status IN ('pending','claimed','provisioning','running','waiting_human')`;
+      return new Set(activeJobs.map((job) => String(job.id).toLowerCase()));
+    },
+    listManagedVolumes: () => sharedAssetsVolumeManager.listManaged(),
+    hasJobRow: async (jobId) => {
+      if (!isCanonicalSharedAssetId(jobId)) return false;
+      const [row] = await sql<Array<{ exists: boolean }>>`
+        SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ${jobId.toLowerCase()}::uuid) AS exists`;
+      return row?.exists === true;
+    },
+    verifyVolumeReceipt: (volume) => verifyRecordedVolumeAllocation(volume),
+    now: () => Date.now(),
+  };
+}
+
+/**
+ * Refresh orphan shared-assets volume gauges using the same read-only DB ownership
+ * checks as scanned cleanup:
+ * - `reclaimable`: verified local allocation receipt in `audit_logs`, or absent receipt with a local non-active `jobs` row
+ * - `untracked`: absent receipt and absent `jobs` row (legacy/external volumes retained for manual inspection)
+ * - `conflict`: carries an allocation receipt label that fails local `audit_logs` verification (rejected by cleanup)
+ */
+export async function refreshSharedAssetsOrphanMetrics(
+  dependencies: SharedAssetsOrphanMetricsDependencies = defaultOrphanMetricsDependencies(),
+): Promise<SharedAssetsOrphanMetricsSummary> {
+  const activeJobIds = await dependencies.loadActiveJobIds();
+  const remainingOrphans = (await dependencies.listManagedVolumes())
+    .filter((volume) => !activeJobIds.has(volume.jobId.toLowerCase()));
+  const now = (dependencies.now ?? Date.now)();
+  const oldestAgeSeconds = (volumes: Array<{ createdAt?: string }>) => volumes.reduce((maximum, volume) => {
     if (!volume.createdAt) return maximum;
     const createdAt = Date.parse(volume.createdAt);
     if (!Number.isFinite(createdAt)) return maximum;
     return Math.max(maximum, (now - createdAt) / 1_000);
   }, 0);
+  const reclaimable: ManagedSharedAssetVolume[] = [];
+  const untracked: ManagedSharedAssetVolume[] = [];
+  const conflict: ManagedSharedAssetVolume[] = [];
+  for (const volume of remainingOrphans) {
+    if (volume.allocationReceipt !== undefined) {
+      if (await dependencies.verifyVolumeReceipt(volume)) reclaimable.push(volume);
+      else conflict.push(volume);
+    } else if (await dependencies.hasJobRow(volume.jobId)) {
+      reclaimable.push(volume);
+    } else {
+      untracked.push(volume);
+    }
+  }
+  const reclaimableAgeSeconds = Math.max(0, oldestAgeSeconds(reclaimable));
+  const untrackedAgeSeconds = Math.max(0, oldestAgeSeconds(untracked));
+  const conflictAgeSeconds = Math.max(0, oldestAgeSeconds(conflict));
   setGauge("deepsonar_shared_assets_orphan_volumes", remainingOrphans.length);
-  setGauge("deepsonar_shared_assets_orphan_volume_age_seconds", Math.max(0, oldestAgeSeconds));
+  setGauge("deepsonar_shared_assets_orphan_volumes_reclaimable", reclaimable.length);
+  setGauge("deepsonar_shared_assets_orphan_volumes_untracked", untracked.length);
+  setGauge("deepsonar_shared_assets_orphan_volumes_conflict", conflict.length);
+  setGauge("deepsonar_shared_assets_orphan_volume_age_seconds", reclaimableAgeSeconds);
+  setGauge("deepsonar_shared_assets_orphan_untracked_age_seconds", untrackedAgeSeconds);
+  setGauge("deepsonar_shared_assets_orphan_conflict_age_seconds", conflictAgeSeconds);
+  return {
+    total: remainingOrphans.length,
+    reclaimable: reclaimable.length,
+    untracked: untracked.length,
+    conflict: conflict.length,
+    reclaimableAgeSeconds,
+    untrackedAgeSeconds,
+    conflictAgeSeconds,
+  };
 }
 
 /**

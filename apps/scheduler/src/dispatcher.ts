@@ -47,7 +47,7 @@ import { executeReal, preparePlatformCapability, type PreparedPlatformCapability
 import { inc } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager } from "./runtime.js";
 import {
-  acquireSharedAssetPreparation, cleanupSharedAssetsForJob, SharedAssetLifecycleConflictError,
+  acquireSharedAssetPreparation, cleanupSharedAssetsForJob, recordDockerVolumeAllocation, SharedAssetLifecycleConflictError,
   type SharedAssetPreparationLease,
 } from "./shared-asset-lifecycle.js";
 import { isOfficialRuntimeImageKey, RuntimeImageNotReadyError } from "./runtime-images.js";
@@ -991,6 +991,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
   let handle: { sandboxId: string } | null = null;
   let sharedAssetsVolumeName: string | null = null;
   let sharedAssetsGeneration: string | undefined;
+  let allocationReceipt: string | undefined;
   let sharedAssetsPreparation: SharedAssetPreparationLease | null = null;
   let provisionEffectId: string | null = null;
   let provisionAttempted = false;
@@ -1108,6 +1109,8 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       // below stays reserved through helper prepare, runner mount and binding.
       sharedAssetsGeneration = randomUUID();
       sharedAssetsPreparation = await acquireSharedAssetPreparation({ jobId, attemptId: attemptId!, canvasId: job.canvas_id as string | null });
+      allocationReceipt = config.runtime.openSandbox.kubernetes ? undefined
+        : await recordDockerVolumeAllocation(jobId, attemptId!, sharedAssetsGeneration);
       // 标记编排交给 runWithCopyMarkers：started 仍由真实 copy_started 回调触发，
       // 返回/抛错前把已排队写入等齐；失败只清理不写进度（#1315 r17）。
       sharedAssetsVolumeName = await runWithCopyMarkers({
@@ -1115,6 +1118,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         run: (onProgress) => sharedAssetsVolumeManager.prepare({
           jobId,
           generation: sharedAssetsGeneration,
+          allocationReceipt,
           assertCurrent: sharedAssetsPreparation!.assertCurrent,
           files,
           catalog: buildJobSharedAssetCatalog({
@@ -1605,7 +1609,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       if (deviceLease) await releaseDeviceLeasesForJobQuietly(jobId, "attempt_terminal").catch(() => {});
       await revokeJobTokens(jobId, "dispatcher_cleanup").catch(() => {});
       if (platformCapability) await revokeJobCapabilityTokens(jobId).catch(() => {});
-      if (sharedAssetsVolumeName) await sharedAssetsVolumeManager.removeForJob(jobId, sharedAssetsGeneration, assertCurrent);
+      if (sharedAssetsVolumeName) await sharedAssetsVolumeManager.removeForJob(jobId, sharedAssetsGeneration, assertCurrent, allocationReceipt);
     }).catch((e) => {
       inc("deepsonar_shared_assets_cleanup_failed_total");
       console.error(`[dispatcher] 共享资产卷/生命周期回收失败 ${jobId}:`, e);

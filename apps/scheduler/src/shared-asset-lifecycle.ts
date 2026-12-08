@@ -1,11 +1,60 @@
 import postgres from "postgres";
 import { config } from "./config.js";
 import { inc } from "./metrics.js";
+import { sql } from "./db.js";
+
+const DOCKER_ALLOCATION_ACTION = "shared_assets.allocate_docker_volume";
+type ScannedVolume = { generation?: string; allocationReceipt?: string };
 
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RECEIPT_ID_RE = /^[1-9]\d{0,18}$/;
+const MAX_PG_BIGINT = 9223372036854775807n;
+
+export function isCanonicalSharedAssetId(value: string): boolean {
+  return ID_RE.test(value);
+}
+
+function normalizeRecordedVolumeReceipt(
+  jobId: string,
+  volume: ScannedVolume,
+): { jobId: string; generation: string; allocationReceipt: string } | null {
+  const { generation, allocationReceipt } = volume;
+  if (!ID_RE.test(jobId) || !generation || !ID_RE.test(generation)
+    || !allocationReceipt || !RECEIPT_ID_RE.test(allocationReceipt)
+    || BigInt(allocationReceipt) > MAX_PG_BIGINT) {
+    return null;
+  }
+  return {
+    jobId: jobId.toLowerCase(),
+    generation: generation.toLowerCase(),
+    allocationReceipt,
+  };
+}
+
+/**
+ * Read-only receipt ownership verification shared by metrics classification and
+ * aligned with locked `ownsRecordedVolume` semantics (never authorizes deletion alone).
+ */
+export async function verifyRecordedVolumeAllocation(
+  input: { jobId: string; generation?: string; allocationReceipt?: string },
+  // SAFETY: postgres.js sql exposes the same tagged-template query interface.
+  query: SharedAssetLifecycleSession["query"] = sql as unknown as SharedAssetLifecycleSession["query"],
+): Promise<boolean> {
+  const normalized = normalizeRecordedVolumeReceipt(input.jobId, input);
+  if (!normalized) return false;
+  const [row] = await query`
+    SELECT EXISTS (
+      SELECT 1 FROM audit_logs WHERE id = ${normalized.allocationReceipt}::bigint
+        AND actor_type = 'internal' AND actor_id = 'scheduler' AND action = ${DOCKER_ALLOCATION_ACTION}
+        AND result = 'ok' AND resource_type = 'job' AND resource_id = ${normalized.jobId}
+        AND after_json->>'generation' = ${normalized.generation}
+    ) AS owned`;
+  return row?.owned === true;
+}
 export const SHARED_ASSET_LOCK_TIMEOUT_MS = 60_000;
 type Operation = "prepare" | "cleanup";
 type Conflict = "lock_timeout" | "lock_lost" | "stale_attempt" | "active_attempt" | "unknown_owner";
+export type ScannedSharedAssetCleanupOutcome = "removed" | "skipped" | "untracked";
 
 export interface SharedAssetLifecycleScope {
   jobId: string;
@@ -59,11 +108,40 @@ async function openSession(): Promise<SharedAssetLifecycleSession> {
   }
 }
 
+function canonicalId(value: string, label = "Job/Attempt id"): string {
+  if (!ID_RE.test(value)) throw new Error(`invalid shared-assets ${label}`);
+  return value.toLowerCase();
+}
+
+/** Called under the preparation lease, before Docker can create this generation. */
+export async function recordDockerVolumeAllocation(
+  jobId: string,
+  attemptId: string,
+  generation: string,
+  // SAFETY: postgres.js sql exposes the same tagged-template query interface.
+  query: SharedAssetLifecycleSession["query"] = sql as unknown as SharedAssetLifecycleSession["query"],
+): Promise<string> {
+  const canonicalJobId = canonicalId(jobId);
+  const canonicalAttemptId = canonicalId(attemptId);
+  const canonicalGeneration = canonicalId(generation, "generation");
+  const [receipt] = await query`
+    INSERT INTO audit_logs (actor_type, actor_id, action, project_id, resource_type, resource_id, after_json)
+    SELECT 'internal', 'scheduler', ${DOCKER_ALLOCATION_ACTION}, j.project_id, 'job', j.id::text,
+           jsonb_build_object('generation', ${canonicalGeneration}::text, 'attempt_id', a.id)
+      FROM jobs j JOIN job_attempts a ON a.job_id = j.id
+     WHERE j.id = ${canonicalJobId} AND j.status = 'provisioning' AND a.id = ${canonicalAttemptId}
+       AND a.status = 'active' AND a.phase = 'preparing' AND NOT a.cancel_requested
+    RETURNING id::text`;
+  if (!receipt) throw new SharedAssetLifecycleConflictError("stale_attempt");
+  return String(receipt.id);
+}
+
 function canonicalScope(scope: SharedAssetLifecycleScope): SharedAssetLifecycleScope {
-  if (!ID_RE.test(scope.jobId) || (scope.attemptId != null && !ID_RE.test(scope.attemptId))) {
-    throw new Error("invalid shared-assets Job/Attempt id");
-  }
-  return { ...scope, jobId: scope.jobId.toLowerCase(), attemptId: scope.attemptId?.toLowerCase() };
+  return {
+    ...scope,
+    jobId: canonicalId(scope.jobId),
+    attemptId: scope.attemptId != null ? canonicalId(scope.attemptId) : undefined,
+  };
 }
 
 function conflict(scope: SharedAssetLifecycleScope, operation: Operation, reason: Conflict, state?: Record<string, unknown>): void {
@@ -124,6 +202,26 @@ async function acquireLock(scope: SharedAssetLifecycleScope, operation: Operatio
         throw new SharedAssetLifecycleConflictError("lock_lost");
       }
       return state;
+    },
+    async ownsRecordedVolume(volume: ScannedVolume): Promise<boolean> {
+      if (released) {
+        conflict(scope, operation, "lock_lost");
+        throw new SharedAssetLifecycleConflictError("lock_lost");
+      }
+      const normalized = normalizeRecordedVolumeReceipt(scope.jobId, volume);
+      if (!normalized) return false;
+      const [row] = await session.query`
+        SELECT pg_backend_pid() AS backend_pid, EXISTS (
+          SELECT 1 FROM audit_logs WHERE id = ${normalized.allocationReceipt}::bigint
+            AND actor_type = 'internal' AND actor_id = 'scheduler' AND action = ${DOCKER_ALLOCATION_ACTION}
+            AND result = 'ok' AND resource_type = 'job' AND resource_id = ${normalized.jobId}
+            AND after_json->>'generation' = ${normalized.generation}
+        ) AS owned`;
+      if (!row || row.backend_pid !== backendPid) {
+        conflict(scope, operation, "lock_lost");
+        throw new SharedAssetLifecycleConflictError("lock_lost");
+      }
+      return row.owned === true;
     },
     async sandboxState(resourceId: string): Promise<Record<string, unknown>> {
       if (released) throw new SharedAssetLifecycleConflictError("lock_lost");
@@ -226,36 +324,56 @@ export async function cleanupSharedAssetsForJob(
   remove: (assertCurrent: () => Promise<void>) => Promise<void>,
   connect: OpenSession = openSession,
 ): Promise<boolean> {
-  return cleanupSharedAssets(input, remove, connect, false);
+  return (await cleanupSharedAssets(input, remove, connect)) === "removed";
+}
+
+/** Inventory labels are untrusted; distinguishes active/conflict skips from untracked legacy/external volumes. */
+export async function cleanupScannedSharedAssetsForJobOutcome(
+  input: SharedAssetLifecycleScope & ScannedVolume,
+  remove: (assertCurrent: () => Promise<void>) => Promise<void>,
+  connect: OpenSession = openSession,
+): Promise<ScannedSharedAssetCleanupOutcome> {
+  return cleanupSharedAssets(input, remove, connect, input);
 }
 
 /** Inventory labels are untrusted; unlike an explicit lifecycle callback, absence is not ownership. */
 export async function cleanupScannedSharedAssetsForJob(
-  input: SharedAssetLifecycleScope,
+  input: SharedAssetLifecycleScope & ScannedVolume,
   remove: (assertCurrent: () => Promise<void>) => Promise<void>,
   connect: OpenSession = openSession,
 ): Promise<boolean> {
-  return cleanupSharedAssets(input, remove, connect, true);
+  return (await cleanupScannedSharedAssetsForJobOutcome(input, remove, connect)) === "removed";
 }
 
 async function cleanupSharedAssets(
   input: SharedAssetLifecycleScope,
   remove: (assertCurrent: () => Promise<void>) => Promise<void>,
   connect: OpenSession,
-  requireKnownJob: boolean,
-): Promise<boolean> {
+  scanned?: ScannedVolume,
+): Promise<ScannedSharedAssetCleanupOutcome> {
   const scope = canonicalScope(input);
   return withCleanupLock(scope, connect, async (lock) => {
     const state = await lock.state();
     let reason: Conflict | undefined;
-    if (requireKnownJob && state.job_id !== scope.jobId) reason = "unknown_owner";
-    else if (scope.canvasId !== undefined && state.canvas_id !== scope.canvasId) reason = "unknown_owner";
-    else if (scope.attemptId && state.latest_attempt_id !== scope.attemptId) reason = "stale_attempt";
-    else if (state.active_attempt_id) reason = "active_attempt";
-    else if (["claimed", "provisioning", "running", "waiting_human"].includes(String(state.job_status))) reason = "unknown_owner";
+    if (scanned) {
+      if (scanned.allocationReceipt !== undefined) {
+        if (!(await lock.ownsRecordedVolume(scanned))) reason = "unknown_owner";
+      } else if (state.job_id === null) {
+        // An absent Job without a local allocation receipt is expected for legacy/external
+        // volumes; retain silently without emitting conflict warnings on every scan.
+        return "untracked";
+      }
+    }
+    if (!reason) {
+      if (scanned && state.job_id !== null && state.job_id !== scope.jobId) reason = "unknown_owner";
+      else if (scope.canvasId !== undefined && state.canvas_id !== scope.canvasId) reason = "unknown_owner";
+      else if (scope.attemptId && state.latest_attempt_id !== scope.attemptId) reason = "stale_attempt";
+      else if (state.active_attempt_id) reason = "active_attempt";
+      else if (["claimed", "provisioning", "running", "waiting_human"].includes(String(state.job_status))) reason = "unknown_owner";
+    }
     if (reason) {
       conflict(scope, "cleanup", reason, state);
-      return false;
+      return "skipped";
     }
     await remove(async () => {
       const current = await lock.state();
@@ -266,7 +384,7 @@ async function cleanupSharedAssets(
         throw new SharedAssetLifecycleConflictError("stale_attempt");
       }
     });
-    return true;
+    return "removed";
   });
 }
 
@@ -303,11 +421,11 @@ export async function cleanupSandboxResourceForJob(
   });
 }
 
-async function withCleanupLock(
+async function withCleanupLock<T>(
   scope: SharedAssetLifecycleScope,
   connect: OpenSession,
-  run: (lock: Awaited<ReturnType<typeof acquireLock>>) => Promise<boolean>,
-): Promise<boolean> {
+  run: (lock: Awaited<ReturnType<typeof acquireLock>>) => Promise<T>,
+): Promise<T> {
   const lock = await acquireLock(scope, "cleanup", connect);
   let failed = false;
   let failure: unknown;

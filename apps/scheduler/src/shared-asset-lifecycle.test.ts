@@ -5,8 +5,11 @@ import {
   acquireSharedAssetPreparation,
   cleanupSharedAssetsForJob,
   cleanupScannedSharedAssetsForJob,
+  cleanupScannedSharedAssetsForJobOutcome,
   cleanupSandboxResourceForJob,
+  recordDockerVolumeAllocation,
   SharedAssetLifecycleConflictError,
+  verifyRecordedVolumeAllocation,
   type SharedAssetLifecycleSession,
 } from "./shared-asset-lifecycle.js";
 
@@ -274,14 +277,173 @@ test("terminal current Attempt and deleted Job allow precise idempotent cleanup"
   assert.equal(removes, 2);
 });
 
-test("inventory cleanup refuses a missing Job without changing explicit lifecycle cleanup", async () => {
+test("repeated scans skip a missing Job without conflict warnings while explicit cleanup remains available", async (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
   const db = sessions(terminal());
   db.states.delete(jobId);
   let removed = 0;
-  assert.equal(await cleanupScannedSharedAssetsForJob({ jobId }, async () => { removed += 1; }, db.connect), false);
+  for (let scan = 0; scan < 2; scan++) {
+    assert.equal(await cleanupScannedSharedAssetsForJobOutcome({ jobId }, async () => { removed += 1; }, db.connect), "untracked");
+    assert.equal(await cleanupScannedSharedAssetsForJob({ jobId }, async () => { removed += 1; }, db.connect), false);
+  }
+  assert.equal(warnings.mock.callCount(), 0);
   assert.equal(removed, 0);
   assert.equal(await cleanupSharedAssetsForJob({ jobId }, async () => { removed += 1; }, db.connect), true);
   assert.equal(removed, 1);
+});
+
+test("verifyRecordedVolumeAllocation rejects malformed inputs before SQL and checks lowercased job/generation", async () => {
+  const generation = "123e4567-e89b-12d3-a456-426614174088";
+  const seen: Array<{ text: string; values: unknown[] }> = [];
+  const fakeQuery: SharedAssetLifecycleSession["query"] = async (strings, ...values) => {
+    const text = strings.join(" ");
+    seen.push({ text, values });
+    return [{ owned: values[0] === "77" && values[2] === jobId && values[3] === generation }];
+  };
+
+  for (const invalid of [
+    { jobId: "not-a-uuid", generation, allocationReceipt: "77" },
+    { jobId, generation: undefined, allocationReceipt: "77" },
+    { jobId, generation: "not-a-uuid", allocationReceipt: "77" },
+    { jobId, generation, allocationReceipt: "" },
+    { jobId, generation, allocationReceipt: "0" },
+    { jobId, generation, allocationReceipt: "9223372036854775808" },
+  ]) {
+    assert.equal(await verifyRecordedVolumeAllocation(invalid, fakeQuery), false);
+  }
+  assert.equal(seen.length, 0, "malformed receipts must fail closed without issuing SQL");
+
+  assert.equal(
+    await verifyRecordedVolumeAllocation(
+      { jobId: jobId.toUpperCase(), generation: generation.toUpperCase(), allocationReceipt: "77" },
+      fakeQuery,
+    ),
+    true,
+  );
+  assert.equal(
+    await verifyRecordedVolumeAllocation(
+      { jobId, generation, allocationReceipt: "78" },
+      fakeQuery,
+    ),
+    false,
+  );
+  assert.equal(seen.length, 2);
+  assert.match(seen[0]!.text, /FROM audit_logs/);
+  assert.equal(seen[0]!.values[2], jobId);
+  assert.equal(seen[0]!.values[3], generation);
+});
+
+test("mismatched or forged allocationReceipt reports unknown_owner conflict without deleting", async (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  const generation = "123e4567-e89b-12d3-a456-426614174099";
+  for (const jobExists of [false, true]) {
+    for (const allocationReceipt of ["", "bogus", "-1", "9223372036854775808", "42"]) {
+      warnings.mock.resetCalls();
+      const db = sessions(terminal());
+      if (!jobExists) db.states.delete(jobId);
+      db.before = (query) => query.text.includes("FROM audit_logs")
+        ? [{ backend_pid: query.pid, owned: false }] : undefined;
+      let removed = 0;
+      const outcome = await cleanupScannedSharedAssetsForJobOutcome(
+        { jobId, generation: generation.toUpperCase(), allocationReceipt },
+        async () => { removed += 1; },
+        db.connect,
+      );
+      assert.equal(outcome, "skipped");
+      assert.equal(removed, 0);
+      assert.equal(warnings.mock.callCount(), 1, `expected unknown_owner warning for receipt=${JSON.stringify(allocationReceipt)}`);
+      const payload = warnings.mock.calls[0]?.arguments[1] as Record<string, unknown> | undefined;
+      assert.equal(payload?.operation, "cleanup");
+      assert.equal(payload?.reason, "unknown_owner");
+      if (allocationReceipt === "42") {
+        const auditQuery = db.queries.find((query) => query.text.includes("FROM audit_logs"));
+        assert.ok(auditQuery);
+        assert.equal(auditQuery.values[3], generation, "ownsRecordedVolume must compare lowercased generation");
+      }
+    }
+  }
+  const matched = sessions(terminal());
+  matched.states.delete(jobId);
+  matched.before = (query) => query.text.includes("FROM audit_logs")
+    ? [{ backend_pid: query.pid, owned: true }] : undefined;
+  let removed = 0;
+  assert.equal(
+    await cleanupScannedSharedAssetsForJobOutcome(
+      { jobId, generation: generation.toUpperCase(), allocationReceipt: "42" },
+      async () => { removed += 1; },
+      matched.connect,
+    ),
+    "removed",
+  );
+  assert.equal(removed, 1);
+});
+
+test("ownsRecordedVolume fails closed on lock_lost or SQL error without deleting", async (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  const generation = "123e4567-e89b-12d3-a456-426614174099";
+
+  const lostLockDb = sessions(terminal());
+  lostLockDb.states.delete(jobId);
+  lostLockDb.before = (query) => query.text.includes("FROM audit_logs")
+    ? [{ backend_pid: query.pid + 1, owned: true }] : undefined;
+  let removed = 0;
+  await assert.rejects(
+    cleanupScannedSharedAssetsForJob({ jobId, generation, allocationReceipt: "42" }, async () => { removed += 1; }, lostLockDb.connect),
+    conflict("lock_lost"),
+  );
+  assert.equal(removed, 0);
+  assert.equal(lostLockDb.closed.length, 1);
+  assert.equal(lostLockDb.owners.size, 0);
+  assert.equal(warnings.mock.callCount(), 1);
+  assert.equal((warnings.mock.calls[0]?.arguments[1] as Record<string, unknown> | undefined)?.reason, "lock_lost");
+
+  const sqlFailure = new Error("audit_logs query unavailable");
+  const failingDb = sessions(terminal());
+  failingDb.states.delete(jobId);
+  failingDb.before = (query) => { if (query.text.includes("FROM audit_logs")) throw sqlFailure; };
+  await assert.rejects(
+    cleanupScannedSharedAssetsForJob({ jobId, generation, allocationReceipt: "42" }, async () => { removed += 1; }, failingDb.connect),
+    (error: unknown) => error === sqlFailure,
+  );
+  assert.equal(removed, 0);
+  assert.equal(failingDb.closed.length, 1);
+  assert.equal(failingDb.owners.size, 0);
+});
+
+test("recordDockerVolumeAllocation validates and lowercases jobId, attemptId, and generation", async () => {
+  const calls: unknown[][] = [];
+  const spyQuery: SharedAssetLifecycleSession["query"] = async (_strings, ...values) => {
+    calls.push(values);
+    return [{ id: "77" }];
+  };
+  for (const [badJob, badAttempt, badGen] of [
+    ["invalid-job", newAttempt, "123e4567-e89b-12d3-a456-426614174099"],
+    [jobId, "invalid-attempt", "123e4567-e89b-12d3-a456-426614174099"],
+    [jobId, newAttempt, "invalid-generation"],
+    [jobId, newAttempt, ""],
+  ] as const) {
+    await assert.rejects(
+      recordDockerVolumeAllocation(badJob, badAttempt, badGen, spyQuery),
+      /invalid shared-assets/,
+    );
+  }
+  assert.equal(calls.length, 0, "invalid inputs must fail closed before querying SQL");
+
+  const generation = "123e4567-e89b-12d3-a456-426614174099";
+  const receipt = await recordDockerVolumeAllocation(
+    jobId.toUpperCase(),
+    newAttempt.toUpperCase(),
+    generation.toUpperCase(),
+    spyQuery,
+  );
+  assert.equal(receipt, "77");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]?.slice(1), [generation, jobId, newAttempt]);
+
+  await assert.rejects(
+    recordDockerVolumeAllocation(jobId, newAttempt, generation, async () => []),
+    conflict("stale_attempt"),
+  );
 });
 
 test("inventory cleanup checks Job existence again immediately before removal", async () => {
@@ -490,6 +652,6 @@ test("Dispatcher contract: private preparation permit survives runner handoff an
   assert.ok(run.indexOf('transitionJob(jobId, "running"', provision) < release);
   const cleanup = run.indexOf("await cleanupSharedAssetsForJob({ jobId, attemptId }");
   assert.ok(cleanup > release);
-  assert.match(run.slice(cleanup), /removeForJob\(jobId, sharedAssetsGeneration, assertCurrent\)/);
+  assert.match(run.slice(cleanup), /removeForJob\(jobId, sharedAssetsGeneration, assertCurrent, allocationReceipt\)/);
   assert.ok(run.indexOf("await runner.destroy(h)") < run.indexOf("await sharedAssetsPreparation.release()"));
 });

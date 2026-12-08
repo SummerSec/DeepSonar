@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { getProcessGauge } from "./metrics.js";
 import {
   cleanupManagedResourcesOnce,
   resetResourceCleanupStateForTests,
   shouldCleanupManagedResources,
   type DesiredStateCleanupDependencies,
 } from "./resource-cleanup.js";
+import { refreshSharedAssetsOrphanMetrics } from "./reconcile.js";
 
 const activeJob = "11111111-1111-4111-8111-111111111111";
 const activeAttempt = "22222222-2222-4222-8222-222222222222";
@@ -55,6 +57,7 @@ test("desired-state cleanup preserves only exact active Job/Attempt resources", 
     removedVolumes: 1,
     skippedContainers: 0,
     skippedVolumes: 0,
+    untrackedVolumes: 0,
     residualContainers: 0,
     residualVolumes: 0,
     failures: 0,
@@ -121,7 +124,45 @@ test("desired-state cleanup reports ownership-fenced skips rather than removals"
   assert.equal(result.removedContainers + result.removedVolumes, 0);
   assert.equal(result.skippedContainers, 1);
   assert.equal(result.skippedVolumes, 1);
+  assert.equal(result.untrackedVolumes, 0);
   assert.equal(result.failures + result.residualContainers + result.residualVolumes, 0);
+});
+
+test("desired-state cleanup forwards allocationReceipt and separates skipped vs untracked volume gauges", async () => {
+  resetResourceCleanupStateForTests();
+  const removedGen = "55555555-5555-4555-8555-555555555551";
+  const conflictGen = "55555555-5555-4555-8555-555555555552";
+  const legacyGen = "55555555-5555-4555-8555-555555555553";
+  const foreignJob = "66666666-6666-4666-8666-666666666666";
+  const seen: Array<[string, string | undefined, string | undefined]> = [];
+  const result = await cleanupManagedResourcesOnce(dependencies({
+    loadActiveResources: async () => [],
+    listContainers: async () => [],
+    listVolumes: async () => [
+      { volumeName: `deepsonar-assets-g${removedGen.replaceAll("-", "")}`, jobId: terminalJob, generation: removedGen, allocationReceipt: "101" },
+      { volumeName: `deepsonar-assets-g${conflictGen.replaceAll("-", "")}`, jobId: terminalJob, generation: conflictGen, allocationReceipt: "999" },
+      { volumeName: `deepsonar-assets-g${legacyGen.replaceAll("-", "")}`, jobId: foreignJob, generation: legacyGen },
+      { volumeName: `deepsonar-assets-${foreignJob}`, jobId: foreignJob },
+    ],
+    removeVolumeForJob: async (jobId, expectedGeneration, allocationReceipt) => {
+      seen.push([jobId, expectedGeneration, allocationReceipt]);
+      if (allocationReceipt === "101") return "removed";
+      if (allocationReceipt === "999") return "skipped";
+      return "untracked";
+    },
+  }));
+  assert.deepEqual(seen, [
+    [terminalJob, removedGen, "101"],
+    [terminalJob, conflictGen, "999"],
+    [foreignJob, legacyGen, undefined],
+    [foreignJob, undefined, undefined],
+  ]);
+  assert.equal(result.removedVolumes, 1);
+  assert.equal(result.skippedVolumes, 1);
+  assert.equal(result.untrackedVolumes, 2);
+  assert.equal(result.failures, 0);
+  assert.equal(getProcessGauge("deepsonar_cleanup_skipped_volumes"), 1);
+  assert.equal(getProcessGauge("deepsonar_cleanup_untracked_volumes"), 2);
 });
 
 test("desired-state cleanup preserves volume failures and the observed generation", async () => {
@@ -166,4 +207,77 @@ test("desired-state cleanup is non-reentrant", async () => {
   assert.equal(overlapping.skipped, true);
   release();
   await first;
+});
+
+test("#1489 orphan volume metrics separate DB-verified reclaimable, untracked, and mismatched receipt conflicts", async () => {
+  const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
+  const deletedVerifiedJob = "55555555-5555-4555-8555-555555555551";
+  const terminalExistingJob = "55555555-5555-4555-8555-555555555552";
+  const mismatchedReceiptJob = "55555555-5555-4555-8555-555555555553";
+  const legacyDeletedJob = "55555555-5555-4555-8555-555555555554";
+  const verifiedGen = "66666666-6666-4666-8666-666666666661";
+  const conflictGen = "66666666-6666-4666-8666-666666666662";
+
+  const summary = await refreshSharedAssetsOrphanMetrics({
+    now: () => nowMs,
+    loadActiveJobIds: async () => new Set([activeJob]),
+    listManagedVolumes: async () => [
+      // Active job volume: ignored by orphan metrics
+      {
+        volumeName: `deepsonar-assets-${activeJob}`,
+        jobId: activeJob,
+        createdAt: new Date(nowMs - 999_000).toISOString(),
+      },
+      // Verified local receipt for deleted job: reclaimable (120s)
+      {
+        volumeName: `deepsonar-assets-g${verifiedGen.replaceAll("-", "")}`,
+        jobId: deletedVerifiedJob,
+        generation: verifiedGen,
+        allocationReceipt: "101",
+        createdAt: new Date(nowMs - 120_000).toISOString(),
+      },
+      // Existing terminal job without receipt: reclaimable via local jobs row (60s)
+      {
+        volumeName: `deepsonar-assets-${terminalExistingJob}`,
+        jobId: terminalExistingJob,
+        createdAt: new Date(nowMs - 60_000).toISOString(),
+      },
+      // Very old (24h) volume with receipt label that fails local DB verification: conflict, MUST NOT inflate reclaimable age
+      {
+        volumeName: `deepsonar-assets-g${conflictGen.replaceAll("-", "")}`,
+        jobId: mismatchedReceiptJob,
+        generation: conflictGen,
+        allocationReceipt: "999",
+        createdAt: new Date(nowMs - 86_400_000).toISOString(),
+      },
+      // Very old (48h) legacy volume without receipt and absent job: untracked, MUST NOT inflate reclaimable age
+      {
+        volumeName: `deepsonar-assets-${legacyDeletedJob}`,
+        jobId: legacyDeletedJob,
+        createdAt: new Date(nowMs - 172_800_000).toISOString(),
+      },
+    ],
+    hasJobRow: async (jobId) => jobId.toLowerCase() === terminalExistingJob,
+    verifyVolumeReceipt: async (volume) =>
+      volume.jobId.toLowerCase() === deletedVerifiedJob
+      && volume.generation?.toLowerCase() === verifiedGen
+      && volume.allocationReceipt === "101",
+  });
+
+  assert.deepEqual(summary, {
+    total: 4,
+    reclaimable: 2,
+    untracked: 1,
+    conflict: 1,
+    reclaimableAgeSeconds: 120,
+    untrackedAgeSeconds: 172_800,
+    conflictAgeSeconds: 86_400,
+  });
+  assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volumes"), 4);
+  assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volumes_reclaimable"), 2);
+  assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volumes_untracked"), 1);
+  assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volumes_conflict"), 1);
+  assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volume_age_seconds"), 120);
+  assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_untracked_age_seconds"), 172_800);
+  assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_conflict_age_seconds"), 86_400);
 });

@@ -69,7 +69,7 @@ if (!testDatabaseUrl) {
       const { claimPendingJobs, lockCurrentProvisioningAttempt, retryProvisioningJob } = await import("./dispatcher.js");
       const { recordProvisionFailureEvidence } = await import("./provision-failure-evidence.js");
       const { acquireSharedAssetPreparation, cleanupSharedAssetsForJob, cleanupSandboxResourceForJob,
-        SharedAssetLifecycleConflictError } = await import("./shared-asset-lifecycle.js");
+        recordDockerVolumeAllocation, cleanupScannedSharedAssetsForJob, SharedAssetLifecycleConflictError } = await import("./shared-asset-lifecycle.js");
       const { beginEffect, createAttempt, markEffectUnknown, requestAttemptCancel, settleAttemptTerminal,
         settleEffect, settleUnstartedProvisionEffect, updateAttemptResource } = await import("./domains/job-attempt/index.js");
       const control = postgres(targetUrl.toString(), { max: 2, connection: { statement_timeout: 10_000 } });
@@ -150,6 +150,10 @@ if (!testDatabaseUrl) {
           volumes: sharedAssetsVolumeManager.listManaged, remove: sharedAssetsVolumeManager.removeForJob,
           mode: config.runtime.agentMode };
         const foreignJob = randomUUID();
+        const wiped = await fixture();
+        const generation = randomUUID();
+        const allocationReceipt = await recordDockerVolumeAllocation(wiped.jobId, wiped.newAttempt, generation);
+        await sql`DELETE FROM jobs WHERE id = ${wiped.jobId}`;
         try {
           assert.equal(Reflect.set(config.runtime, "agentMode", "real"), true);
           for (const run of [() => cleanupManagedResourcesOnce(), reconcileOnBoot]) {
@@ -167,17 +171,30 @@ if (!testDatabaseUrl) {
               destroyed.push(resource.resourceId);
               resources = resources.filter(item => item.resourceId !== resource.resourceId);
             };
-            sharedAssetsVolumeManager.listManaged = async () => [
+            let inventory = [
+              { volumeName: "wiped-owned", jobId: wiped.jobId, generation, allocationReceipt },
+              { volumeName: "wrong-generation", jobId: wiped.jobId, generation: randomUUID(), allocationReceipt },
+              { volumeName: "wrong-job", jobId: foreignJob, generation, allocationReceipt },
+              { volumeName: "foreign-receipt", jobId: scope.jobId, generation, allocationReceipt },
               { volumeName: `deepsonar-assets-${foreignJob}`, jobId: foreignJob },
               { volumeName: `deepsonar-assets-${scope.jobId}`, jobId: scope.jobId },
             ];
-            sharedAssetsVolumeManager.removeForJob = async (id, _generation, assertCurrent) => {
+            sharedAssetsVolumeManager.listManaged = async () => inventory;
+            sharedAssetsVolumeManager.removeForJob = async (id, gen, assertCurrent, receipt) => {
               await assertCurrent?.();
-              removedVolumes.push(id);
+              const matches = inventory.filter(v => v.jobId === id && v.generation === gen && v.allocationReceipt === receipt);
+              removedVolumes.push(...matches.map(v => v.volumeName));
+              inventory = inventory.filter(v => !matches.includes(v));
             };
-            await run();
+            const outcome = await run();
+            if (outcome) {
+              assert.equal(outcome.removedVolumes, 2);
+              assert.equal(outcome.skippedVolumes, 3);
+              assert.equal(outcome.untrackedVolumes, 1);
+            }
             assert.deepEqual([...new Set(destroyed)].sort(), ["owned-next", "owned-old", "owned-terminal"]);
-            assert.deepEqual([...new Set(removedVolumes)], [scope.jobId]);
+            assert.deepEqual(removedVolumes.sort(), [`deepsonar-assets-${scope.jobId}`, "wiped-owned"]);
+            assert.equal(inventory.length, 4);
             assert.ok(!destroyed.some(id => ["foreign", "copied-labels", "wrong-attempt"].includes(id)));
           }
         } finally {
@@ -187,6 +204,26 @@ if (!testDatabaseUrl) {
           sharedAssetsVolumeManager.removeForJob = original.remove;
           assert.equal(Reflect.set(config.runtime, "agentMode", original.mode), true);
         }
+      });
+
+      await t.test("deleted Job receipt cannot override a returning owner or an active Attempt", async () => {
+        const scope = await fixture();
+        const generation = randomUUID();
+        await assert.rejects(recordDockerVolumeAllocation(scope.jobId, scope.oldAttempt, generation), /stale_attempt/);
+        const allocationReceipt = await recordDockerVolumeAllocation(scope.jobId, scope.newAttempt, generation);
+        const volume = { jobId: scope.jobId, generation, allocationReceipt };
+        const unexpected = async () => assert.fail("must not remove");
+        assert.equal(await cleanupScannedSharedAssetsForJob(volume, unexpected), false);
+        await sql`DELETE FROM jobs WHERE id = ${scope.jobId}`;
+        for (const invalid of ["-1", "9223372036854775808", "bogus", undefined]) {
+          assert.equal(await cleanupScannedSharedAssetsForJob({ ...volume, allocationReceipt: invalid }, unexpected), false);
+        }
+        await assert.rejects(cleanupScannedSharedAssetsForJob(volume, async assertCurrent => {
+          await sql`INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
+            VALUES (${scope.jobId}, ${projectId}, 'audit', 'failed', ${sql.json(snapshot as never)})`;
+          await assertCurrent();
+          assert.fail("must not remove after Job reappeared");
+        }), /stale_attempt/);
       });
 
       await t.test("settled provision proves the exact leftover even before Attempt sandbox binding", async () => {
@@ -1030,6 +1067,94 @@ if (!testDatabaseUrl) {
         assert.equal(Number(attemptsAfter[0]?.n ?? 0), Number(attemptsBefore[0]?.n ?? 0),
           "前一页任务的 Attempt 数不得因再次领取而变化");
         await assertOrdinary(broken, "claimed");
+      });
+
+      await t.test("#1489 refreshSharedAssetsOrphanMetrics verifies receipts against PostgreSQL audit_logs and isolates old conflicts", async () => {
+        const { recordDockerVolumeAllocation, verifyRecordedVolumeAllocation } = await import("./shared-asset-lifecycle.js");
+        const { refreshSharedAssetsOrphanMetrics } = await import("./reconcile.js");
+        const { getProcessGauge } = await import("./metrics.js");
+
+        const scope = await fixture(true);
+        const verifiedGen = randomUUID();
+        const wrongGen = randomUUID();
+        const receipt = await recordDockerVolumeAllocation(scope.jobId, scope.newAttempt, verifiedGen);
+        await sql`DELETE FROM jobs WHERE id = ${scope.jobId}`;
+
+        const terminalScope = await fixture(false);
+        const absentLegacyJob = randomUUID();
+        const crossDbJob = randomUUID();
+        const crossDbGen = randomUUID();
+        const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
+
+        const summary = await refreshSharedAssetsOrphanMetrics({
+          now: () => nowMs,
+          loadActiveJobIds: async () => {
+            const rows = await sql<Array<{ id: string }>>`
+              SELECT id FROM jobs
+               WHERE status IN ('pending','claimed','provisioning','running','waiting_human')`;
+            return new Set(rows.map((row) => String(row.id).toLowerCase()));
+          },
+          listManagedVolumes: async () => [
+            // Verified deleted-Job receipt volume: reclaimable (120s)
+            {
+              volumeName: `deepsonar-assets-g${verifiedGen.replaceAll("-", "")}`,
+              jobId: scope.jobId,
+              generation: verifiedGen,
+              allocationReceipt: receipt,
+              createdAt: new Date(nowMs - 120_000).toISOString(),
+            },
+            // Existing terminal Job without receipt: reclaimable (60s)
+            {
+              volumeName: `deepsonar-assets-${terminalScope.jobId}`,
+              jobId: terminalScope.jobId,
+              createdAt: new Date(nowMs - 60_000).toISOString(),
+            },
+            // Very old (48h) volume carrying valid DB receipt ID but wrong generation: conflict
+            {
+              volumeName: `deepsonar-assets-g${wrongGen.replaceAll("-", "")}`,
+              jobId: scope.jobId,
+              generation: wrongGen,
+              allocationReceipt: receipt,
+              createdAt: new Date(nowMs - 172_800_000).toISOString(),
+            },
+            // Very old (72h) switched-DB volume carrying nonexistent receipt ID: conflict
+            {
+              volumeName: `deepsonar-assets-g${crossDbGen.replaceAll("-", "")}`,
+              jobId: crossDbJob,
+              generation: crossDbGen,
+              allocationReceipt: "999999999",
+              createdAt: new Date(nowMs - 259_200_000).toISOString(),
+            },
+            // Very old (96h) legacy volume without receipt and absent Job: untracked
+            {
+              volumeName: `deepsonar-assets-${absentLegacyJob}`,
+              jobId: absentLegacyJob,
+              createdAt: new Date(nowMs - 345_600_000).toISOString(),
+            },
+          ],
+          hasJobRow: async (candidateJobId) => {
+            const [row] = await sql<Array<{ exists: boolean }>>`
+              SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ${candidateJobId.toLowerCase()}::uuid) AS exists`;
+            return row?.exists === true;
+          },
+          verifyVolumeReceipt: (volume) => verifyRecordedVolumeAllocation(volume),
+        });
+
+        assert.deepEqual(summary, {
+          total: 5,
+          reclaimable: 2,
+          untracked: 1,
+          conflict: 2,
+          reclaimableAgeSeconds: 120,
+          untrackedAgeSeconds: 345_600,
+          conflictAgeSeconds: 259_200,
+        });
+        assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volume_age_seconds"), 120);
+        assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volumes_reclaimable"), 2);
+        assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volumes_conflict"), 2);
+        assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_conflict_age_seconds"), 259_200);
+        assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volumes_untracked"), 1);
+        assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_untracked_age_seconds"), 345_600);
       });
     } catch (error) {
       failed = true;
