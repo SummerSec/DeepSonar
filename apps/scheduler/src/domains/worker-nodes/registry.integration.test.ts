@@ -603,7 +603,11 @@ if (!testDatabaseUrl) {
       );
       assert.equal(await clearWorkerProbeUnknown(nodeId, "999999"), false, "迟到的旧清除不能抹掉下一轮未知");
       assert.equal(await clearWorkerProbeUnknown(nodeId, roundUnknown.token), true);
-      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "人工按轮次令牌清除后恢复自动检查");
+      const resumed = await claimWorkerHealthProbe(nodeId, 60_000);
+      assert.ok(resumed, "人工按轮次令牌清除后恢复自动检查");
+      // 先把这份租约还掉，后面才有「未持租约」的干净起点。
+      const { releaseWorkerHealthProbe } = await import("./registry.js");
+      await releaseWorkerHealthProbe(nodeId, resumed);
 
       // 最小复检间隔必须落库：另一台调度器自己的计时器不能立刻再领一次。
       const { setWorkerReprobeAfter } = await import("./registry.js");
