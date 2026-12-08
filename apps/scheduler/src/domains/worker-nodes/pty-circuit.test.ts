@@ -69,7 +69,8 @@ test("#1339 归属不明的断连永不停派，宿主主动关闭与正常退�
 });
 
 test("#1339 检查失败才停派，一次通过不恢复，连续两次才接回", async () => {
-const { runPendingWorkerHealthChecks } = await import("./health.js");
+  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
+  resetWorkerHealthProbeStateForTests();
   const circuit = new WorkerPtyCircuitRegistry();
   const now = 4_000_000;
   // 坏宿主：两个不同任务断连 → 请求检查。好宿主：只有一个任务失败 → 不请求。
@@ -85,6 +86,7 @@ const { runPendingWorkerHealthChecks } = await import("./health.js");
   const deps = {
     circuit,
     resumePasses: 2,
+    minReprobeIntervalMs: 0,
     listPaused: async () => [...pausedAt.keys()],
     claimProbe: async (workerId: string) => ({ token: "round-token", paused: pausedAt.has(workerId) }),
     markAttempted: async () => true,
@@ -105,6 +107,7 @@ const { runPendingWorkerHealthChecks } = await import("./health.js");
   assert.equal(await runPendingWorkerHealthChecks({ ...deps, probe: failing }), 1);
   assert.deepEqual(checked, ["worker-bad"], "只检查请求过的那台，健康宿主不被牵连");
   assert.deepEqual([...pausedAt.keys()], ["worker-bad"], "检查失败才停派，且只停这台");
+  assert.deepEqual(circuit.workersNeedingHealthCheck(), [], "落库停派后应清理内存 pending_check，由 listPaused 接管");
   assert.equal(circuit.statusFor("worker-good", now + 5).state, "closed");
 
   const healthy = async (workerId: string) => { checked.push(workerId); return { healthy: true, verifiable: true, reason: "ok" }; };
@@ -115,10 +118,12 @@ const { runPendingWorkerHealthChecks } = await import("./health.js");
   await runPendingWorkerHealthChecks({ ...deps, probe: healthy });
   assert.deepEqual([...pausedAt.keys()], [], "连续通过两次才恢复");
   assert.deepEqual(checked.filter((id) => id === "worker-good"), [], "健康宿主全程不被牵连");
+  resetWorkerHealthProbeStateForTests();
 });
 
 test("#1339 调度器重启后仍按库里的停派记录复检，并带上检查开始时间做 fencing", async () => {
-const { runPendingWorkerHealthChecks } = await import("./health.js");
+  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
+  resetWorkerHealthProbeStateForTests();
   // 新进程：内存里没有任何待检查记录，只有库里的停派状态。
   const circuit = new WorkerPtyCircuitRegistry();
   const checked: string[] = [];
@@ -138,10 +143,12 @@ const { runPendingWorkerHealthChecks } = await import("./health.js");
   assert.deepEqual(checked, ["worker-paused"], "重启后仍要复检已停派的宿主");
   assert.equal(calls[0]?.workerId, "worker-paused");
   assert.equal(calls[0]?.token, "round-token", "结果必须带回检查开始时读到的轮次令牌做 CAS");
+  resetWorkerHealthProbeStateForTests();
 });
 
 test("#1339 这一轮无法验证时如实跳过，不改写停派状态", async () => {
   const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
+  resetWorkerHealthProbeStateForTests();
   const circuit = new WorkerPtyCircuitRegistry();
   const applied: string[] = [];
   const released: string[] = [];
@@ -157,10 +164,12 @@ test("#1339 这一轮无法验证时如实跳过，不改写停派状态", async
   assert.equal(count, 0, "无法验证不计入已检查");
   assert.deepEqual(applied, [], "无样本时不得写入或解除停派");
   assert.deepEqual(released, ["worker-paused"], "检查没发起也要还探针租约，否则本轮领不到下一次复查");
+  resetWorkerHealthProbeStateForTests();
 });
 
 test("#1339 创建结果未知时保留探针租约，不改写停派状态", async () => {
   const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
+  resetWorkerHealthProbeStateForTests();
   const circuit = new WorkerPtyCircuitRegistry();
   const applied: string[] = [];
   const count = await runPendingWorkerHealthChecks({
@@ -174,5 +183,117 @@ test("#1339 创建结果未知时保留探针租约，不改写停派状态", as
   });
   assert.equal(count, 1, "这一轮确实发过探针");
   assert.deepEqual(applied, [], "结果未知不得写入停派");
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 单台宿主查库或探针异常不拖停后续宿主，未落 attempted 时尽力归还租约", async () => {
+  const { runPendingWorkerHealthChecks, resetWorkerHealthProbeStateForTests } = await import("./health.js");
+  resetWorkerHealthProbeStateForTests();
+  const circuit = new WorkerPtyCircuitRegistry();
+
+  // 1) claimProbe 抛错：隔离单台，后续宿主照常检查。
+  const appliedClaim: string[] = [];
+  const countClaim = await runPendingWorkerHealthChecks({
+    circuit,
+    listPaused: async () => ["worker-boom", "worker-ok"],
+    claimProbe: async (workerId) => {
+      if (workerId === "worker-boom") throw new Error("transient pg error");
+      return { token: "1", paused: true };
+    },
+    probe: async () => ({ healthy: true, verifiable: true, reason: "ok" }),
+    apply: async (workerId) => { appliedClaim.push(workerId); return "counted" as const; },
+    minReprobeIntervalMs: 0,
+  });
+  assert.equal(countClaim, 1);
+  assert.deepEqual(appliedClaim, ["worker-ok"]);
+
+  // 2) probe 在 beforeCreate 之前抛错：未落 attempted，应尽力 releaseProbe，并继续检查后续宿主。
+  const releasedBefore: string[] = [];
+  const appliedBefore: string[] = [];
+  const countBefore = await runPendingWorkerHealthChecks({
+    circuit,
+    listPaused: async () => ["worker-boom", "worker-ok"],
+    claimProbe: async () => ({ token: "1", paused: true }),
+    releaseProbe: async (workerId) => { releasedBefore.push(workerId); return true; },
+    probe: async (workerId) => {
+      if (workerId === "worker-boom") throw new Error("createClient boom");
+      return { healthy: true, verifiable: true, reason: "ok" };
+    },
+    apply: async (workerId) => { appliedBefore.push(workerId); return "counted" as const; },
+    minReprobeIntervalMs: 0,
+  });
+  assert.equal(countBefore, 1);
+  assert.deepEqual(releasedBefore, ["worker-boom"]);
+  assert.deepEqual(appliedBefore, ["worker-ok"]);
+
+  // 3) probe 在 beforeCreate 落库 attempted 之后抛错：不得释放租约，避免别的副本误接手；但仍继续检查后续宿主。
+  const releasedAfter: string[] = [];
+  const appliedAfter: string[] = [];
+  const countAfter = await runPendingWorkerHealthChecks({
+    circuit,
+    listPaused: async () => ["worker-boom", "worker-ok"],
+    claimProbe: async () => ({ token: "1", paused: true }),
+    markAttempted: async () => true,
+    releaseProbe: async (workerId) => { releasedAfter.push(workerId); return true; },
+    probe: async (workerId, options) => {
+      if (workerId === "worker-boom") {
+        await options?.beforeCreate?.();
+        throw new Error("unexpected post-attempt crash");
+      }
+      return { healthy: true, verifiable: true, reason: "ok" };
+    },
+    apply: async (workerId) => { appliedAfter.push(workerId); return "counted" as const; },
+    minReprobeIntervalMs: 0,
+  });
+  assert.equal(countAfter, 1);
+  assert.deepEqual(releasedAfter, [], "已落 attempted 后抛错不得释放租约");
+  assert.deepEqual(appliedAfter, ["worker-ok"]);
+  resetWorkerHealthProbeStateForTests();
+});
+
+test("#1339 最小复检间隔与定时复检循环：冷却期内跳过，到期与循环触发后继续", async () => {
+  const {
+    runPendingWorkerHealthChecks,
+    resetWorkerHealthProbeStateForTests,
+    startWorkerHealthCheckLoop,
+    WORKER_HEALTH_REPROBE_INTERVAL_MS,
+  } = await import("./health.js");
+  resetWorkerHealthProbeStateForTests();
+  const circuit = new WorkerPtyCircuitRegistry();
+  let fakeNow = 10_000;
+  let probed = 0;
+  const runOnce = () => runPendingWorkerHealthChecks({
+    circuit,
+    listPaused: async () => ["worker-paused"],
+    claimProbe: async () => ({ token: "1", paused: true }),
+    probe: async () => { probed += 1; return { healthy: true, verifiable: true, reason: "ok" }; },
+    apply: async () => "counted" as const,
+    minReprobeIntervalMs: WORKER_HEALTH_REPROBE_INTERVAL_MS,
+    now: () => fakeNow,
+  });
+
+  assert.equal(await runOnce(), 1);
+  fakeNow += WORKER_HEALTH_REPROBE_INTERVAL_MS - 1;
+  assert.equal(await runOnce(), 0, "最小复检间隔内不得重复复检");
+  assert.equal(probed, 1);
+  fakeNow += 1;
+  assert.equal(await runOnce(), 1, "间隔到期后允许下一次复检");
+  assert.equal(probed, 2);
+
+  // 定时复检循环：无外部事件也能自动触发，stop 后立即停止。
+  let ticks = 0;
+  const stop = startWorkerHealthCheckLoop({
+    intervalMs: 15,
+    run: async () => { ticks += 1; return 0; },
+  });
+  const deadline = Date.now() + 1_000;
+  while (ticks < 2 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  stop();
+  const afterStop = ticks;
+  assert.ok(afterStop >= 2, `定时循环应在空闲期自动触发（实际 ${afterStop} 次）`);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(ticks, afterStop, "停止循环后不得再触发");
   resetWorkerHealthProbeStateForTests();
 });

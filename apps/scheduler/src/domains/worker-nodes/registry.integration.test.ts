@@ -634,4 +634,148 @@ if (!testDatabaseUrl) {
     }
   });
 
+  test("#1339 真实 PG 双宿主：A 前置 list 报 ECONNREFUSED 停派且不锁 unknown，期间稳定选 B，空闲定时复检两次通过后恢复 A", async () => {
+    process.env.DATABASE_URL = testDatabaseUrl;
+    process.env.AGENT_MODE = "fake";
+    const { migrate, sql } = await import("../../db.js");
+    const {
+      claimWorkerForDispatch,
+      clearWorkerApiKeysForTests,
+      listDispatchPausedWorkerIds,
+      readWorkerProbeState,
+      registerRemoteWorker,
+    } = await import("./registry.js");
+    const { resetWorkerPtyCircuitForTests, workerPtyCircuit } = await import("./pty-circuit.js");
+    const {
+      probeWorkerHealth,
+      resetWorkerHealthProbeStateForTests,
+      runPendingWorkerHealthChecks,
+      startWorkerHealthCheckLoop,
+    } = await import("./health.js");
+    await migrate();
+    const prefix = `wn-dual-${randomUUID().slice(0, 8)}`;
+    const workerA = `${prefix}-a`;
+    const workerB = `${prefix}-b`;
+    let stopLoop: (() => void) | null = null;
+    try {
+      clearWorkerApiKeysForTests();
+      resetWorkerPtyCircuitForTests();
+      resetWorkerHealthProbeStateForTests();
+      await registerRemoteWorker({
+        ...identity,
+        nodeId: workerA,
+        endpoint: "10.0.0.41:18081",
+        apiKey: "dual-key-a",
+        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
+      });
+      await registerRemoteWorker({
+        ...identity,
+        nodeId: workerB,
+        endpoint: "10.0.0.42:18081",
+        apiKey: "dual-key-b",
+        capacity: { maxSandboxes: 2, memoryMib: 1024, cpu: 1 },
+      });
+
+      const ptyFail = {
+        diagnostic: {
+          source: "opensandbox_pty" as const,
+          phase: "stream" as const,
+          termination: "transport_error" as const,
+          exit_frame: null,
+          websocket_close: { code: 1006, reason: "", was_clean: false },
+          websocket_error: null,
+          connection_lifetime_ms: 1500,
+          host_kill_requested: false,
+          close_requested: false,
+        },
+      };
+      const now = Date.now();
+      workerPtyCircuit.recordObservation(workerA, ptyFail, now, randomUUID());
+      workerPtyCircuit.recordObservation(workerA, ptyFail, now + 50, randomUUID());
+
+      let hostARefused = true;
+      let createCalls = 0;
+      const liveProbesA: Array<{ resourceId: string }> = [];
+      const createClient = () => ({
+        list: async () => {
+          if (hostARefused) throw new Error("connect ECONNREFUSED 10.0.0.41:18081");
+          return [...liveProbesA];
+        },
+        create: async () => {
+          createCalls += 1;
+          const id = `probe-${createCalls}`;
+          liveProbesA.push({ resourceId: id });
+          return {
+            runAsync: async () => ({
+              getTerminationDiagnostic: () => ({ termination: "process_exit" }),
+              async *[Symbol.asyncIterator]() { yield { type: "stdout", chunk: "ok" }; },
+            }),
+            kill: async () => {
+              const idx = liveProbesA.findIndex((item) => item.resourceId === id);
+              if (idx >= 0) liveProbesA.splice(idx, 1);
+            },
+            close: async () => undefined,
+          };
+        },
+      }) as never;
+
+      const runCheck = () => runPendingWorkerHealthChecks({
+        probe: (workerId, options) => probeWorkerHealth(workerId, 1_000, {
+          createClient,
+          probeImage: "docker.io/library/busybox@sha256:test",
+          beforeCreate: options?.beforeCreate,
+        }),
+        minReprobeIntervalMs: 10,
+      });
+
+      assert.equal(await runCheck(), 1, "A 应完成首轮检查并停派");
+      assert.equal(createCalls, 0, "前置 list() 报 ECONNREFUSED 时不得调用 create()");
+      const pausedState = await readWorkerProbeState(workerA);
+      assert.ok(pausedState?.paused_at, "A 应已落库停派");
+      assert.equal(pausedState?.probe_attempted_at, null, "未进入 create() 时 attempted 保持 NULL");
+      assert.equal(pausedState?.probe_unknown_at, null, "明确不可达不得误锁 unknown");
+      assert.equal(pausedState?.probe_started_at, null, "停派写回后租约已清");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), [workerA]);
+      assert.deepEqual(workerPtyCircuit.workersNeedingHealthCheck(), [], "落库停派后应清掉内存待检标记");
+
+      // A 停派期间，连续领取任务稳定落在 B。
+      const claim1 = await claimWorkerForDispatch();
+      const claim2 = await claimWorkerForDispatch();
+      assert.equal(claim1?.id, workerB, "A 停派后应稳定选 B");
+      assert.equal(claim2?.id, workerB, "A 停派后第二次领取仍应选 B");
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
+
+      // A 恢复：无新任务事件，仅靠定时复检循环连续两次通过后自动恢复接单。
+      hostARefused = false;
+      stopLoop = startWorkerHealthCheckLoop({ intervalMs: 15, run: runCheck });
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        const current = await readWorkerProbeState(workerA);
+        if (current && current.paused_at === null) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      stopLoop();
+      stopLoop = null;
+
+      const resumedState = await readWorkerProbeState(workerA);
+      assert.equal(resumedState?.paused_at, null, "空闲定时复检两次通过后 A 应自动解除停派");
+      assert.equal(resumedState?.resume_passes, 0);
+      assert.equal(resumedState?.probe_attempted_at, null);
+      assert.equal(resumedState?.probe_unknown_at, null);
+      assert.equal(createCalls, 2, "恢复需要精确连续两次探针通过");
+      assert.deepEqual(await listDispatchPausedWorkerIds(), []);
+
+      const afterResume1 = await claimWorkerForDispatch();
+      const afterResume2 = await claimWorkerForDispatch();
+      assert.deepEqual([afterResume1?.id, afterResume2?.id].sort(), [workerA, workerB].sort(), "A 恢复后应重新参与轮询接单");
+    } finally {
+      if (stopLoop) stopLoop();
+      resetWorkerHealthProbeStateForTests();
+      resetWorkerPtyCircuitForTests();
+      await sql`DELETE FROM worker_sandbox_leases WHERE worker_id LIKE ${`${prefix}%`}`;
+      await sql`DELETE FROM worker_nodes WHERE id LIKE ${`${prefix}%`}`;
+      clearWorkerApiKeysForTests();
+    }
+  });
+
 }

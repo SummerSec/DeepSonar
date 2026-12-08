@@ -619,7 +619,6 @@ export async function applyWorkerHealthCheck(
      WHERE id = ${workerId}
        AND dispatch_check_token = ${round.token}
        AND dispatch_paused_at IS NOT NULL
-       AND dispatch_resume_passes + 1 <= ${need}
      RETURNING dispatch_paused_at IS NULL AS resumed`;
   const row = rows[0];
   if (!row) return "stale";
@@ -634,22 +633,22 @@ export async function applyWorkerHealthCheck(
  * 记成宿主级持久状态：之后谁都不自动建探针，直到人工确认宿主已结束那一次创建。
  */
 export async function markWorkerProbeAttempted(workerId: string, round: WorkerHealthRound): Promise<boolean> {
-  const rows = await sql<{ id: string }[]>`
+  const rows = await sql<{ dispatch_check_token: string }[]>`
     UPDATE worker_nodes
        SET dispatch_probe_attempted_at = now(),
            dispatch_probe_started_at = now(),
            dispatch_check_token = dispatch_check_token + 1,
            updated_at = now()
      WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
-    RETURNING id`;
+    RETURNING dispatch_check_token`;
   if (rows.length === 0) return false;
-  // 令牌变了：后续写回必须用新令牌，否则 CAS 永远不命中。
-  round.token = String(Number(round.token) + 1);
+  // 令牌变了：后续写回必须用数据库返回的新令牌（bigint 文本），否则 CAS 永远不命中。
+  round.token = String(rows[0]!.dispatch_check_token);
   return true;
 }
 
 export async function markWorkerProbeUnknown(workerId: string, round: WorkerHealthRound): Promise<boolean> {
-  const rows = await sql<{ id: string }[]>`
+  const rows = await sql<{ dispatch_check_token: string }[]>`
     UPDATE worker_nodes
        SET dispatch_probe_unknown_at = now(),
            dispatch_probe_started_at = NULL,
@@ -657,9 +656,9 @@ export async function markWorkerProbeUnknown(workerId: string, round: WorkerHeal
            dispatch_check_token = dispatch_check_token + 1,
            updated_at = now()
      WHERE id = ${workerId} AND dispatch_check_token = ${round.token}
-    RETURNING id`;
+    RETURNING dispatch_check_token`;
   if (rows.length === 0) return false;
-  round.token = String(Number(round.token) + 1);
+  round.token = String(rows[0]!.dispatch_check_token);
   return true;
 }
 

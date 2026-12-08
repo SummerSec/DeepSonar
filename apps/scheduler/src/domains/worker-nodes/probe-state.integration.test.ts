@@ -6,8 +6,9 @@ import postgres from "postgres";
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
 /**
- * #1339：宿主是平台级资源，探针轮次状态不能给项目限定 token 看。
- * 这里在真实 PG + 真实 HTTP 上验证三种结果：项目管理员 403、平台管理员 200、宿主不存在 404。
+ * #1339：宿主是平台级资源，探针轮次状态不能给项目限定 token 或非 admin 看。
+ * 这里在真实 PG + 真实 HTTP 上验证：无 token 401、非 admin 403、项目管理员 403 + 拒绝审计、
+ * 平台管理员 200、宿主不存在 404。
  */
 if (testDatabaseUrl) {
   test("probe-state 只对未绑定项目的管理员开放", async () => {
@@ -55,6 +56,10 @@ if (testDatabaseUrl) {
            SET dispatch_probe_attempted_at = now(), dispatch_check_token = dispatch_check_token + 1
          WHERE id = ${nodeId}`;
 
+      const readerToken = generateToken();
+      await sql`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES ('只读操作员', ${null}, ${readerToken.prefix}, ${readerToken.hash}, ${["tasks:read"]})`;
       const projectToken = generateToken();
       await sql`
         INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
@@ -69,15 +74,32 @@ if (testDatabaseUrl) {
       routesModule.registerRoutes(app);
       closeApp = () => app.close();
 
-      const read = (token: string, id: string) => app.inject({
+      const read = (token: string | null, id: string) => app.inject({
         method: "GET",
         url: `/workers/${id}/probe-state`,
-        headers: { authorization: `Bearer ${token}` },
+        headers: token ? { authorization: `Bearer ${token}` } : {},
       });
+
+      const unauth = await read(null, nodeId);
+      assert.equal(unauth.statusCode, 401, "未认证请求必须返回 401");
+
+      const nonAdmin = await read(readerToken.plaintext, nodeId);
+      assert.equal(nonAdmin.statusCode, 403, "非 admin scope 不得读取宿主探针状态");
 
       const denied = await read(projectToken.plaintext, nodeId);
       assert.equal(denied.statusCode, 403, "项目限定管理员不得读取平台级宿主状态");
-      assert.equal(denied.json<{ error_code: string }>().error_code, "PLATFORM_ADMIN_REQUIRED");
+      assert.equal(denied.json<{ error_code: string }>().error_code, "PROJECT_SCOPE_FORBIDDEN");
+      const [deniedAudit] = await sql<{ action: string; resource_id: string | null; result: string; error_code: string | null }[]>`
+        SELECT action, resource_id, result, error_code
+          FROM audit_logs
+         WHERE action = 'worker.probe_state' AND resource_id = ${nodeId}
+         ORDER BY id DESC LIMIT 1`;
+      assert.deepEqual(deniedAudit, {
+        action: "worker.probe_state",
+        resource_id: nodeId,
+        result: "denied",
+        error_code: "PROJECT_SCOPE_FORBIDDEN",
+      }, "项目限定 token 越权访问探针状态必须留存拒绝审计");
 
       const allowed = await read(platformToken.plaintext, nodeId);
       assert.equal(allowed.statusCode, 200);

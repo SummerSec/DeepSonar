@@ -1,6 +1,6 @@
 import { withProvisionTimeout } from "./dispatcher-provision-timeout.js";
 import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
-import { runPendingWorkerHealthChecks } from "./domains/worker-nodes/health.js";
+import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
 import { sanitizeTerminalMessage } from "./db-conflict-retry.js";
 import { cleanupDispatcherSandbox } from "./dispatcher-human-wait.js";
@@ -1975,6 +1975,7 @@ export function startDispatcher() {
   bindScheduleWake(() => { if (!stopped) kickDispatcher(); });
 
   const stopListening = listenForJobSchedules(sql, kickDispatcher);
+  const stopWorkerHealthLoop = startWorkerHealthCheckLoop();
 
   // 兜底轮询默认关闭；DEEPSONAR_DISPATCH_POLL_SEC>0 显式开启（调试/极端场景用）
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -1989,6 +1990,7 @@ export function startDispatcher() {
     kickAgain = false;
     unbindScheduleWake();
     if (timer) clearInterval(timer);
+    stopWorkerHealthLoop();
     void stopListening();
   };
 }
