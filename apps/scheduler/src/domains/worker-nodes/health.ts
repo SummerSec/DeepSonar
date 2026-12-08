@@ -21,6 +21,7 @@ import {
   markWorkerProbeAttempted,
   markWorkerProbeUnknown,
   releaseWorkerHealthProbe,
+  setWorkerReprobeAfter,
   workerApiKey,
   type WorkerHealthOutcome,
   type WorkerHealthRound,
@@ -50,6 +51,24 @@ const probeCooldownUntil = new Map<string, number>();
 const nextReprobeAt = new Map<string, number>();
 /** 明确证明请求未被宿主受理的连接层错误（未建立远端沙箱）。 */
 const HOST_REJECTED_RE = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN/iu;
+
+/**
+ * 沿 `cause`/`errors` 链收集错误码与消息：SDK 常把真正的连接错误包一层
+ * （`Error: fetch failed` + `cause: AggregateError [ECONNREFUSED]`），只看顶层 message 会误判成「瞬态」。
+ */
+export function connectionFailureEvidence(error: unknown, depth = 0): string {
+  if (depth > 4 || error === null || error === undefined) return "";
+  if (typeof error !== "object") return String(error);
+  const record = error as { message?: unknown; code?: unknown; cause?: unknown; errors?: unknown };
+  const parts: string[] = [];
+  if (typeof record.message === "string") parts.push(record.message);
+  if (typeof record.code === "string") parts.push(record.code);
+  if (Array.isArray(record.errors)) {
+    for (const nested of record.errors.slice(0, 4)) parts.push(connectionFailureEvidence(nested, depth + 1));
+  }
+  if (record.cause !== undefined) parts.push(connectionFailureEvidence(record.cause, depth + 1));
+  return parts.filter(Boolean).join(" | ");
+}
 
 /** 测试钩子：清空单飞、冷却与最小复检间隔状态，避免用例之间互相影响。 */
 export function resetWorkerHealthProbeStateForTests(): void {
@@ -144,12 +163,13 @@ export async function probeWorkerHealth(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (HOST_REJECTED_RE.test(message)) {
+    const evidence = connectionFailureEvidence(error);
+    if (HOST_REJECTED_RE.test(evidence)) {
       return {
         healthy: false,
         verifiable: true,
         outcomeUnknown: false,
-        reason: `前置探针列表检查确认宿主不可达：${message}`,
+        reason: `前置探针列表检查确认宿主不可达：${evidence || message}`,
       };
     }
     return {
@@ -286,6 +306,8 @@ export async function runPendingWorkerHealthChecks(deps: {
   claimProbe?: (workerId: string, leaseMs: number) => Promise<WorkerHealthRound | null>;
   /** 释放本轮探针租约（不改停派状态）。 */
   releaseProbe?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
+  /** 把最早可复检时刻写进库（跨副本生效）。 */
+  saveReprobeAfter?: (workerId: string, delayMs: number) => Promise<void>;
   /** 把「创建结果未知」记成宿主级持久状态，宿主给出结束证据前不再自动建探针。 */
   markUnknown?: (workerId: string, round: WorkerHealthRound) => Promise<boolean>;
   /** 外部创建前先落「已发起」：发出去就崩的副本不能让别的副本按租约过期接手。 */
@@ -307,6 +329,7 @@ export async function runPendingWorkerHealthChecks(deps: {
   const markAttempted = deps.markAttempted ?? markWorkerProbeAttempted;
   const resumePasses = deps.resumePasses ?? WORKER_PTY_CIRCUIT_RESUME_PASSES;
   const minReprobeIntervalMs = deps.minReprobeIntervalMs ?? WORKER_HEALTH_REPROBE_INTERVAL_MS;
+  const saveReprobeAfter = deps.saveReprobeAfter ?? setWorkerReprobeAfter;
   const now = deps.now ?? Date.now;
   const workers = [...new Set([...circuit.workersNeedingHealthCheck(), ...await listPaused()])];
   let verified = 0;
@@ -374,6 +397,10 @@ export async function runPendingWorkerHealthChecks(deps: {
     } finally {
       if (round && minReprobeIntervalMs > 0) {
         nextReprobeAt.set(workerId, now() + minReprobeIntervalMs);
+        // 跨副本也要生效：只放在本进程里，另一台调度器自己的计时器能立刻再探一次。
+        await saveReprobeAfter(workerId, minReprobeIntervalMs).catch((error) => {
+          console.error(`[worker-pty-circuit] failed to persist reprobe window worker=${workerId}:`, error);
+        });
       }
       probesInFlight.delete(workerId);
     }

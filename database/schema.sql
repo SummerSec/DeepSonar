@@ -2726,6 +2726,9 @@ CREATE TABLE worker_nodes (
   -- #1339：创建结果未知（回执丢失、复查失败）后置位。宿主给出结束证据前不再自动建探针，
   -- 跨副本、跨重启可见；清空需要人工/维护流程按轮次令牌显式操作（clearWorkerProbeUnknown）。
   dispatch_probe_unknown_at timestamptz,
+  -- #1339：最早允许下一次复检的时刻。写入后由领取条件强制，跨副本、跨重启可见：
+  -- 连续两次通过之间至少隔一个最小复检间隔，不会被另一个副本的计时器立刻再探一次。
+  dispatch_reprobe_after timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT worker_nodes_id_check CHECK (id ~ '^[a-zA-Z0-9._:-]{1,64}$'),

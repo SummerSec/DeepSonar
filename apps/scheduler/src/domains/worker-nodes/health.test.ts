@@ -463,3 +463,16 @@ test("#1339 结果未知记成宿主级状态，之后不再自动建探针", as
   assert.deepEqual(released, [], "未知不是不可验证，不能顺手还租约");
   resetWorkerHealthProbeStateForTests();
 });
+
+test("#1339 前置列表的错误码在 cause 里同样能证明宿主不可达", async () => {
+  resetWorkerHealthProbeStateForTests();
+  const wrapped = new TypeError("fetch failed", {
+    cause: new AggregateError([Object.assign(new Error("connect ECONNREFUSED 10.0.0.7:18081"), { code: "ECONNREFUSED" })]),
+  });
+  const client = { list: async () => { throw wrapped; }, create: async () => { throw new Error("不该走到 create"); } };
+  const result = await probeWorkerHealth("worker-a", 1_000, { ...baseDeps, createClient: () => client as never });
+  assert.equal(result.verifiable, true, "包装错误里的确定不可达要判成有效失败，不能当不可验证");
+  assert.equal(result.outcomeUnknown, false);
+  assert.match(result.reason, /不可达/u);
+  resetWorkerHealthProbeStateForTests();
+});

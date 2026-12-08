@@ -605,6 +605,16 @@ if (!testDatabaseUrl) {
       assert.equal(await clearWorkerProbeUnknown(nodeId, roundUnknown.token), true);
       assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "人工按轮次令牌清除后恢复自动检查");
 
+      // 最小复检间隔必须落库：另一台调度器自己的计时器不能立刻再领一次。
+      const { setWorkerReprobeAfter } = await import("./registry.js");
+      await setWorkerReprobeAfter(nodeId, 60_000);
+      assert.equal(
+        await claimWorkerHealthProbe(nodeId, 60_000), null,
+        "最小复检窗口写在库上，跨副本也要生效",
+      );
+      await sql`UPDATE worker_nodes SET dispatch_reprobe_after = now() - interval '1 second' WHERE id = ${nodeId}`;
+      assert.ok(await claimWorkerHealthProbe(nodeId, 60_000), "窗口过去后才允许再领");
+
       // 已发起但没写回就退出（A 崩溃）：租约过期也不允许 B 接手。
       const roundSent = await claimWorkerHealthProbe(nodeId, 1);
       assert.ok(roundSent);

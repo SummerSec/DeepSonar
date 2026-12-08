@@ -558,6 +558,7 @@ export async function claimWorkerHealthProbe(workerId: string, leaseMs: number):
            updated_at = now()
      WHERE id = ${workerId}
        AND dispatch_probe_unknown_at IS NULL
+       AND (dispatch_reprobe_after IS NULL OR dispatch_reprobe_after <= now())
        AND (
          dispatch_probe_started_at IS NULL
          OR (
@@ -570,6 +571,20 @@ export async function claimWorkerHealthProbe(workerId: string, leaseMs: number):
     RETURNING dispatch_check_token, dispatch_paused_at`;
   if (!row) return null;
   return { token: String(row.dispatch_check_token), paused: row.dispatch_paused_at !== null };
+}
+
+/**
+ * 写入最早可复检时刻（#1339）。只放在本进程会漏掉跨副本：另一台调度器自己的计时器
+ * 可以立刻领到下一轮，两次通过之间就没有最小间隔了。
+ */
+export async function setWorkerReprobeAfter(workerId: string, delayMs: number): Promise<void> {
+  const ms = Math.max(0, Math.trunc(delayMs));
+  if (ms <= 0) return;
+  await sql`
+    UPDATE worker_nodes
+       SET dispatch_reprobe_after = now() + (${ms} * interval '1 millisecond'),
+           updated_at = now()
+     WHERE id = ${workerId}`;
 }
 
 /**
