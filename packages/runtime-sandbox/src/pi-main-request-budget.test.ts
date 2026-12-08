@@ -393,7 +393,7 @@ test("main recovery buffers only an empty failed generation and requires the aut
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
   }
 });
-test("#1476 第二次准入拒绝后不再发送第三次请求", async () => {
+test("#1476 第二次失败后拿不到「原请求未开始」的证据就停手，不发第三次", async () => {
   const module = await load();
   const allowanceCalls: string[] = [];
   const settlementIds: string[] = [];
@@ -432,9 +432,11 @@ test("#1476 第二次准入拒绝后不再发送第三次请求", async () => {
     const events: any[] = [];
     for await (const event of stream(model, context, { headers: {} })) events.push(event);
 
-    assert.equal(calls.length, 2, "第二次准入拿到 unknown 就必须停手，不能发第三次");
+    assert.equal(calls.length, 2, "第二次结算拿不到「原请求未开始」就必须停手，不能发第三次");
     assert.equal(allowanceCalls.length, 2, "两次发送各自申请一次额度");
     assert.equal(settlementIds.length, 2, "两次失败各做一次结算探测");
+    assert.equal(settlementIds[0], calls[0]!.headers["x-deepsonar-request-id"], "第一次探测盯住第一次发送");
+    assert.equal(settlementIds[1], calls[1]!.headers["x-deepsonar-request-id"], "第二次探测必须盯住第二次发送，不能沿用上一轮");
     assert.equal(retryWaits.slice(before).length, 1, "只有第一次失败后允许退避");
     assert.equal(events.filter((event: any) => event.type === "error").length, 1, "只上报一个终态错误");
   } finally {
