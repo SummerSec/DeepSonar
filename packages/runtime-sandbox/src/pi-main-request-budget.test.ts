@@ -5,6 +5,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { PI_MAIN_REQUEST_BUDGET_SOURCE, redactPiContextSecrets } from "./pi-main-request-budget.js";
+import { modelRetryDelayMs, MODEL_RETRY_MAX_DELAY_MS } from "./model-retry-policy.js";
 
 const privateAuth = privateJobFixture();
 after(() => privateAuth.close());
@@ -20,9 +21,27 @@ export function createAssistantMessageEventStream() {
 export function streamSimple() { throw new Error('test must supply a pre-generation SDK delegate'); }
 `;
 
+// #1476：只替换生成源码里的定时器 import，用来记录退避等待的毫秒数（生产扩展签名不动）。
+const retryWaits: number[] = [];
+const timersDouble = `
+export function setTimeout(ms, value, options) {
+  globalThis.__deepsonarRetryWaits?.push(ms);
+  if (options?.signal?.aborted) {
+    const error = new Error('aborted');
+    error.name = 'AbortError';
+    return Promise.reject(error);
+  }
+  return Promise.resolve(value);
+}
+`;
+
 async function load() {
   const sdkUrl = `data:text/javascript;base64,${Buffer.from(streamDouble).toString("base64")}`;
-  const source = PI_MAIN_REQUEST_BUDGET_SOURCE.replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdkUrl));
+  const timersUrl = `data:text/javascript;base64,${Buffer.from(timersDouble).toString("base64")}`;
+  const source = PI_MAIN_REQUEST_BUDGET_SOURCE
+    .replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdkUrl))
+    .replace("'node:timers/promises'", JSON.stringify(timersUrl));
+  (globalThis as any).__deepsonarRetryWaits = retryWaits;
   return await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 }
 
@@ -335,6 +354,7 @@ test("main recovery buffers only an empty failed generation and requires the aut
       const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
       const headers = { "X-Deepsonar-Request-Id": "cannot-override", "x-custom": "preserved" };
       const calls: any[] = []; const context = { messages: [] };
+      const before = retryWaits.length;
       let start: any, stream: any, sdkContext: unknown;
       module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
         async function* (_model: any, ctx: any, options: any) {
@@ -360,9 +380,15 @@ test("main recovery buffers only an empty failed generation and requires the aut
       assert.match(calls[0].headers["x-deepsonar-request-id"], /^[0-9a-f-]{36}$/u);
       assert.equal(calls[0].headers["X-Deepsonar-Request-Id"], undefined);
       assert.deepEqual(headers, { "X-Deepsonar-Request-Id": "cannot-override", "x-custom": "preserved" });
+      const waits = retryWaits.slice(before);
       if (mode === "safe") {
         assert.notEqual(calls[1].headers["x-deepsonar-request-id"], calls[0].headers["x-deepsonar-request-id"]);
         assert.equal(calls[1].headers["x-deepsonar-retry-of"], calls[0].headers["x-deepsonar-request-id"]);
+        // #1476：这次重试前的等待必须是封顶后的间隔（第一次重试 100ms），不是零等待。
+        assert.deepEqual(waits, [modelRetryDelayMs(0)], "重试前要走封顶后的退避");
+        assert.ok(Math.max(...waits) <= MODEL_RETRY_MAX_DELAY_MS);
+      } else {
+        assert.deepEqual(waits, [], "不重试就没有退避等待");
       }
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
   }
