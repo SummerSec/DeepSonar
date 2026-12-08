@@ -20,20 +20,48 @@ export function createAssistantMessageEventStream() {
 export function streamSimple() { throw new Error('test must supply a pre-generation SDK delegate'); }
 `;
 
+// #1476：退避用假定时器——记录每次等待的毫秒数并遵守取消信号。
+// 只替换测试里生成源码的定时器 import，生产扩展签名不动（评审 ef58e85 的建议）。
+const retryDelays: number[] = [];
+const timersDouble = `
+export function setTimeout(ms, value, options) {
+  globalThis.__deepsonarRetryDelays?.push(ms);
+  if (options?.signal?.aborted) {
+    const error = new Error('aborted');
+    error.name = 'AbortError';
+    return Promise.reject(error);
+  }
+  return Promise.resolve(value);
+}
+`;
+
 async function load() {
   const sdkUrl = `data:text/javascript;base64,${Buffer.from(streamDouble).toString("base64")}`;
-  const source = PI_MAIN_REQUEST_BUDGET_SOURCE.replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdkUrl));
+  const timersUrl = `data:text/javascript;base64,${Buffer.from(timersDouble).toString("base64")}`;
+  const source = PI_MAIN_REQUEST_BUDGET_SOURCE
+    .replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdkUrl))
+    .replace("'node:timers/promises'", JSON.stringify(timersUrl));
+  (globalThis as any).__deepsonarRetryDelays = retryDelays;
   return await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 }
 
-async function fixture(api = "openai-completions", delegateFailure?: Error) {
+async function fixture(api = "openai-completions", delegateFailure?: Error, options: { maxAttempts?: string } = {}) {
   const module = await load();
   const queries: string[] = [];
   const delegates: Array<{ model: any; context: any; options: any }> = [];
   const replies: Array<{ status: number; body: unknown }> = [];
   let remaining: number | null = 100;
   let required = true;
+  // #1476：重试前的结算探测；只有网关明确「没开始」才允许重试。
+  let settlementTransient = true;
+  let settlements = 0;
   const server = http.createServer((req, res) => {
+    if (req.url!.startsWith("/gateway/_settlement/")) {
+      settlements += 1;
+      res.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify(settlementTransient ? { status: "not_started", reason: "gateway_transient" } : { status: "unknown" }));
+      return;
+    }
     queries.push(req.url!);
     assert.equal(req.url, "/gateway/_allowance");
     assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
@@ -52,7 +80,7 @@ async function fixture(api = "openai-completions", delegateFailure?: Error) {
     getAll: () => [{ ...model, provider: "__deepsonar_observational_memory" }],
     getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "synthetic-om-token" }) } };
   // #1476：重试次数可配置，这里钉成 3 次，避免默认 30 次把失败用例拖长。
-  module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: url, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
+  module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: url, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: options.maxAttempts ?? "3", ...privateAuth.environment },
     async function* (selected: any, context: any, options: any) {
       delegates.push({ model: selected, context, options });
       if (delegateFailure) throw delegateFailure;
@@ -60,6 +88,9 @@ async function fixture(api = "openai-completions", delegateFailure?: Error) {
     })(pi);
   hooks.get("session_start")!({}, ctx);
   return { module, hooks, registrations, ctx, model, delegates, queries, replies,
+    settlements: () => settlements,
+    settlementTransient(on: boolean) { settlementTransient = on; },
+    retryDelays,
     allowance(value: number | null, policy = true) { remaining = value; required = policy; },
     async request(options: any = {}, selected = model, context: any = { messages: [] }) {
       const events = [];
@@ -336,7 +367,7 @@ test("main recovery buffers only an empty failed generation and requires the aut
       const headers = { "X-Deepsonar-Request-Id": "cannot-override", "x-custom": "preserved" };
       const calls: any[] = []; const context = { messages: [] };
       let start: any, stream: any, sdkContext: unknown;
-      module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3", ...privateAuth.environment },
+      module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: options.maxAttempts ?? "3", ...privateAuth.environment },
         async function* (_model: any, ctx: any, options: any) {
           assert.deepEqual(ctx, context);
           if (calls.length) assert.equal(ctx, sdkContext, "recovery reuses the same safe context projection");
@@ -481,4 +512,31 @@ test("#1262 无 HTTP 状态时只投影有明确证据的来源枚举", () => {
   assert.equal(/flags\.responses <= /u.test(source), false, "计数字段不设上限，避免截断与缺席混淆");
   assert.ok(/const response = await fetch\([\s\S]{0,400}?responses \+= 1;/u.test(source), "计数必须在收到响应之后");
   assert.ok(!source.includes("signal.aborted) source"), "不得按抓到的 aborted 快照猜来源");
+});
+
+test("#1476 退避逐次增长、单次不超过 60 秒，且每次重试都重新申请额度与结算探测", async () => {
+  const before = retryDelays.length;
+  const f = await fixture("openai-completions", new Error("upstream 502 unreachable"), { maxAttempts: "30" });
+  try {
+    await f.request({});
+    const waits = retryDelays.slice(before);
+    assert.equal(waits.length, 29, "30 次尝试之间是 29 次退避");
+    assert.equal(waits[0], 100);
+    assert.equal(waits[9], 60_000, "第 10 次退避起就到上限");
+    assert.equal(Math.max(...waits), 60_000, "任何一次等待都不得超过 60 秒");
+    assert.equal(f.delegates.length, 30, "每次重试都是一次独立请求");
+    assert.equal(f.queries.length, 30, "每次重试都重新申请额度");
+    assert.equal(f.settlements(), 29, "每次重试前都向网关确认原请求没开始");
+  } finally { await f.close(); }
+});
+
+test("#1476 没有「原请求未开始」的证据时不重试", async () => {
+  const before = retryDelays.length;
+  const f = await fixture("openai-completions", new Error("upstream 502 unreachable"), { maxAttempts: "5" });
+  try {
+    f.settlementTransient(false);
+    await f.request({});
+    assert.equal(f.delegates.length, 1, "没有证据就按原错误结束");
+    assert.equal(retryDelays.length, before, "也不做任何退避等待");
+  } finally { await f.close(); }
 });
