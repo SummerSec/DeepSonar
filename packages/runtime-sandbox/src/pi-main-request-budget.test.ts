@@ -393,7 +393,7 @@ test("main recovery buffers only an empty failed generation and requires the aut
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
   }
 });
-test("#1476 默认 30 次重试：退避封顶、逐次准入、每次结算盯住前一个请求 ID", async () => {
+test("#1476 显式配置 30 次总尝试：退避封顶、逐次准入、结算请求 ID 全链唯一且逐次指向前一次", async () => {
   const module = await load();
   const allowanceCalls: string[] = [];
   const settlementIds: string[] = [];
@@ -419,6 +419,7 @@ test("#1476 默认 30 次重试：退避封顶、逐次准入、每次结算盯�
     const before = retryWaits.length;
     let start: any, stream: any;
     module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "30", ...privateAuth.environment },
+      // 显式配置 30 次总尝试（不是「未配置即默认」——该口径由 model-retry-policy.test.ts 单测覆盖）。
       async function* (_model: any, _ctx: any, options: any) {
         calls.push(options);
         yield { type: "start", partial: { content: [] } };
@@ -441,8 +442,10 @@ test("#1476 默认 30 次重试：退避封顶、逐次准入、每次结算盯�
     for (let index = 1; index < calls.length; index += 1) {
       assert.equal(calls[index].headers["x-deepsonar-retry-of"], calls[index - 1].headers["x-deepsonar-request-id"],
         "每次重试都指向它替代的那次请求");
-      assert.notEqual(calls[index].headers["x-deepsonar-request-id"], calls[index - 1].headers["x-deepsonar-request-id"]);
     }
+    // 全链唯一：A→B→A 在相邻比较里会漏掉。
+    const requestIds = new Set(calls.map((call: any) => call.headers["x-deepsonar-request-id"]));
+    assert.equal(requestIds.size, calls.length, "每个请求的 ID 必须全链唯一");
     for (let index = 0; index < settlementIds.length; index += 1) {
       assert.equal(settlementIds[index], calls[index].headers["x-deepsonar-request-id"],
         "结算探测必须盯住刚刚失败的那次请求");
