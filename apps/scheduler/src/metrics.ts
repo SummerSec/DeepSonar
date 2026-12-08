@@ -272,6 +272,7 @@ const PROCESS_GAUGE_HELP: Record<string, string> = {
   deepsonar_shared_assets_orphan_volume_age_seconds: "对应 Job 已非活跃状态的受管共享资产卷最大年龄秒数",
   deepsonar_cleanup_residual_containers: "Desired-state cleanup 后残留的非活跃受管容器数量",
   deepsonar_cleanup_residual_volumes: "Desired-state cleanup 后残留的非活跃受管卷数量",
+  deepsonar_cleanup_skipped_volumes: "最近一轮因归属或生命周期检查跳过的受管卷数量",
   deepsonar_cleanup_consecutive_failures: "Desired-state cleanup 连续失败轮次",
   deepsonar_runtime_image_gc_candidates: "最近一次安全 GC 判定的可删除 runtime image 版本数量",
   deepsonar_runtime_image_gc_retained_in_use: "最近一次安全 GC 因容器引用而保留的版本数量",

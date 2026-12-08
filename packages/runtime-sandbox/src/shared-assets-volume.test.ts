@@ -157,6 +157,22 @@ async function withSource(run: (sourcePath: string) => Promise<void>): Promise<v
   }
 }
 
+test("Docker inventory carries the allocation receipt and cleanup refuses a replacement", async () => {
+  await withSource(async source => {
+    const state = daemon();
+    const volumes = manager(state);
+    await volumes.prepare({ ...prepareInput(source), allocationReceipt: "42" });
+    assert.deepEqual(await volumes.listManaged(), [{ volumeName, jobId, generation, allocationReceipt: "42" }]);
+    state.helper = helperInspection();
+    await assert.rejects(volumes.removeForJob(jobId, generation, undefined, "42"), /helper is not owned/);
+    assert.ok(state.helper);
+    state.helper = null;
+    state.volume = volumeInspection();
+    await assert.rejects(volumes.removeForJob(jobId, generation, undefined, "42"), /receipt changed/);
+    assert.ok(state.volume);
+  });
+});
+
 function prepareInput(sourcePath: string, value = generation) {
   return { jobId, generation: value, files: [{ sourcePath, relativePath: "fixture.txt" }], catalog: { version: 1 } };
 }

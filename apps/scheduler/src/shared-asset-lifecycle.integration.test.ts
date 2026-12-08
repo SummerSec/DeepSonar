@@ -69,7 +69,7 @@ if (!testDatabaseUrl) {
       const { claimPendingJobs, lockCurrentProvisioningAttempt, retryProvisioningJob } = await import("./dispatcher.js");
       const { recordProvisionFailureEvidence } = await import("./provision-failure-evidence.js");
       const { acquireSharedAssetPreparation, cleanupSharedAssetsForJob, cleanupSandboxResourceForJob,
-        SharedAssetLifecycleConflictError } = await import("./shared-asset-lifecycle.js");
+        recordDockerVolumeAllocation, cleanupScannedSharedAssetsForJob, SharedAssetLifecycleConflictError } = await import("./shared-asset-lifecycle.js");
       const { beginEffect, createAttempt, markEffectUnknown, requestAttemptCancel, settleAttemptTerminal,
         settleEffect, settleUnstartedProvisionEffect, updateAttemptResource } = await import("./domains/job-attempt/index.js");
       const control = postgres(targetUrl.toString(), { max: 2, connection: { statement_timeout: 10_000 } });
@@ -150,6 +150,10 @@ if (!testDatabaseUrl) {
           volumes: sharedAssetsVolumeManager.listManaged, remove: sharedAssetsVolumeManager.removeForJob,
           mode: config.runtime.agentMode };
         const foreignJob = randomUUID();
+        const wiped = await fixture();
+        const generation = randomUUID();
+        const allocationReceipt = await recordDockerVolumeAllocation(wiped.jobId, wiped.newAttempt, generation);
+        await sql`DELETE FROM jobs WHERE id = ${wiped.jobId}`;
         try {
           assert.equal(Reflect.set(config.runtime, "agentMode", "real"), true);
           for (const run of [() => cleanupManagedResourcesOnce(), reconcileOnBoot]) {
@@ -167,17 +171,25 @@ if (!testDatabaseUrl) {
               destroyed.push(resource.resourceId);
               resources = resources.filter(item => item.resourceId !== resource.resourceId);
             };
-            sharedAssetsVolumeManager.listManaged = async () => [
+            let inventory = [
+              { volumeName: "wiped-owned", jobId: wiped.jobId, generation, allocationReceipt },
+              { volumeName: "wrong-generation", jobId: wiped.jobId, generation: randomUUID(), allocationReceipt },
+              { volumeName: "wrong-job", jobId: foreignJob, generation, allocationReceipt },
+              { volumeName: "foreign-receipt", jobId: scope.jobId, generation, allocationReceipt },
               { volumeName: `deepsonar-assets-${foreignJob}`, jobId: foreignJob },
               { volumeName: `deepsonar-assets-${scope.jobId}`, jobId: scope.jobId },
             ];
-            sharedAssetsVolumeManager.removeForJob = async (id, _generation, assertCurrent) => {
+            sharedAssetsVolumeManager.listManaged = async () => inventory;
+            sharedAssetsVolumeManager.removeForJob = async (id, gen, assertCurrent, receipt) => {
               await assertCurrent?.();
-              removedVolumes.push(id);
+              const matches = inventory.filter(v => v.jobId === id && v.generation === gen && v.allocationReceipt === receipt);
+              removedVolumes.push(...matches.map(v => v.volumeName));
+              inventory = inventory.filter(v => !matches.includes(v));
             };
             await run();
             assert.deepEqual([...new Set(destroyed)].sort(), ["owned-next", "owned-old", "owned-terminal"]);
-            assert.deepEqual([...new Set(removedVolumes)], [scope.jobId]);
+            assert.deepEqual(removedVolumes.sort(), [`deepsonar-assets-${scope.jobId}`, "wiped-owned"]);
+            assert.equal(inventory.length, 4);
             assert.ok(!destroyed.some(id => ["foreign", "copied-labels", "wrong-attempt"].includes(id)));
           }
         } finally {
@@ -187,6 +199,26 @@ if (!testDatabaseUrl) {
           sharedAssetsVolumeManager.removeForJob = original.remove;
           assert.equal(Reflect.set(config.runtime, "agentMode", original.mode), true);
         }
+      });
+
+      await t.test("deleted Job receipt cannot override a returning owner or an active Attempt", async () => {
+        const scope = await fixture();
+        const generation = randomUUID();
+        await assert.rejects(recordDockerVolumeAllocation(scope.jobId, scope.oldAttempt, generation), /stale_attempt/);
+        const allocationReceipt = await recordDockerVolumeAllocation(scope.jobId, scope.newAttempt, generation);
+        const volume = { jobId: scope.jobId, generation, allocationReceipt };
+        const unexpected = async () => assert.fail("must not remove");
+        assert.equal(await cleanupScannedSharedAssetsForJob(volume, unexpected), false);
+        await sql`DELETE FROM jobs WHERE id = ${scope.jobId}`;
+        for (const invalid of ["-1", "9223372036854775808", "bogus", undefined]) {
+          assert.equal(await cleanupScannedSharedAssetsForJob({ ...volume, allocationReceipt: invalid }, unexpected), false);
+        }
+        await assert.rejects(cleanupScannedSharedAssetsForJob(volume, async assertCurrent => {
+          await sql`INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
+            VALUES (${scope.jobId}, ${projectId}, 'audit', 'failed', ${sql.json(snapshot as never)})`;
+          await assertCurrent();
+          assert.fail("must not remove after Job reappeared");
+        }), /stale_attempt/);
       });
 
       await t.test("settled provision proves the exact leftover even before Attempt sandbox binding", async () => {

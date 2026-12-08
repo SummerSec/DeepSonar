@@ -18,6 +18,7 @@ export function sharedAssetsCopyTimeoutMs(env: NodeJS.ProcessEnv = process.env):
   return Number.isSafeInteger(value) && value >= 1_000 && value <= 3_600_000 ? value : DEFAULT_SHARED_ASSETS_COPY_TIMEOUT_MS;
 }
 export const SHARED_ASSETS_GENERATION_LABEL = "deepsonar.shared_assets.generation";
+const ALLOCATION_RECEIPT_LABEL = "deepsonar.shared_assets.allocation_receipt";
 const OCI_NAME_COMPONENT_RE = "[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?";
 const IMMUTABLE_OCI_REF_RE = new RegExp(
   `^(?:${OCI_NAME_COMPONENT_RE}(?::[0-9]+)?/)*${OCI_NAME_COMPONENT_RE}(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$`,
@@ -222,6 +223,7 @@ interface PreparationInput {
   files: SharedAssetVolumeFile[];
   catalog: unknown;
   generation?: string;
+  allocationReceipt?: string;
   assertCurrent?: AssertCurrent;
   /**
    * #1333：真实复制进度。只有实际搬运字节的那一次 docker cp 前后各回调一次，
@@ -230,10 +232,18 @@ interface PreparationInput {
   onProgress?: (phase: "copy_started" | "copy_completed") => void;
 }
 
+export interface ManagedSharedAssetVolume {
+  volumeName: string;
+  jobId: string;
+  createdAt?: string;
+  generation?: string;
+  allocationReceipt?: string;
+}
+
 export interface SharedAssetsVolumeManager {
   prepare(input: PreparationInput): Promise<string | null>;
-  removeForJob(jobId: string, expectedGeneration?: string, assertCurrent?: AssertCurrent): Promise<void>;
-  listManaged(): Promise<Array<{ volumeName: string; jobId: string; createdAt?: string; generation?: string }>>;
+  removeForJob(jobId: string, expectedGeneration?: string, assertCurrent?: AssertCurrent, allocationReceipt?: string): Promise<void>;
+  listManaged(): Promise<ManagedSharedAssetVolume[]>;
 }
 
 export function managedSharedAssetsVolumeName(jobId: string): string {
@@ -360,6 +370,8 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       "--label", `${SHARED_ASSETS_JOB_LABEL}=${canonicalJobId}`,
       "--label", `${SHARED_ASSETS_GENERATION_LABEL}=${generation}`,
     ];
+    const receipt = input.allocationReceipt;
+    if (receipt !== undefined) labels.push("--label", `${ALLOCATION_RECEIPT_LABEL}=${receipt}`);
     // Stage bytes before creating a volume that a helper could implicitly recreate.
     const staging = await mkdtemp(path.join(os.tmpdir(), "deepsonar-assets-"));
     let helperCleanupRequired = false;
@@ -379,7 +391,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       await permit?.();
       volumeCleanupRequired = true; // A timed-out create can still have created our labeled volume.
       await this.executeDocker("volume", "create", "--driver", "local", ...labels, name);
-      await this.requireVolume(name, canonicalJobId, generation);
+      await this.requireVolume(name, canonicalJobId, generation, receipt);
       await permit?.();
       helperCleanupRequired = true;
       await this.executeDocker(
@@ -387,23 +399,23 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
         "--security-opt", "no-new-privileges", "--read-only", "-v", `${name}:/assets`,
         this.helperImage,
       );
-      const writer = await this.inspectHelper(canonicalJobId, generation);
+      const writer = await this.inspectHelper(canonicalJobId, generation, receipt);
       if (!writer) throw new Error("shared assets helper disappeared during prepare");
       // Reject an implicit, unlabeled replacement before copying any bytes.
-      await this.requireVolume(name, canonicalJobId, generation);
+      await this.requireVolume(name, canonicalJobId, generation, receipt);
       await permit?.();
       // 进度只来自真实拷贝：发起前与完成后各一次，中途失败不回调完成。
       input.onProgress?.("copy_started");
       await this.executeCopy("cp", `${staging}${path.sep}.`, `${writer.id}:/assets`);
       input.onProgress?.("copy_completed");
-      await this.requireVolume(name, canonicalJobId, generation);
+      await this.requireVolume(name, canonicalJobId, generation, receipt);
     } catch (error) {
       primaryFailed = true;
       primaryError = error;
     }
     if (helperCleanupRequired) {
       try {
-        await this.removeHelper(canonicalJobId, generation, permit);
+        await this.removeHelper(canonicalJobId, generation, permit, receipt);
       } catch (error) {
         cleanupFailed = true;
         cleanupError = error;
@@ -412,7 +424,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     }
     if (!primaryFailed && !cleanupFailed) {
       try {
-        await this.requireVolume(name, canonicalJobId, generation);
+        await this.requireVolume(name, canonicalJobId, generation, receipt);
         await permit?.();
         volumeCleanupRequired = false;
       } catch (error) {
@@ -422,7 +434,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     }
     if (volumeCleanupRequired) {
       try {
-        await this.removeVolumeWithRetry(name, canonicalJobId, generation, permit);
+        await this.removeVolumeWithRetry(name, canonicalJobId, generation, permit, receipt);
       } catch (error) {
         if (!cleanupFailed) {
           cleanupFailed = true;
@@ -447,23 +459,23 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
   }
 
   /** Scheduler callers must hold the Job lifecycle lock and re-check the Attempt first. */
-  async removeForJob(jobId: string, expectedGeneration?: string, assertCurrent?: AssertCurrent): Promise<void> {
+  async removeForJob(jobId: string, expectedGeneration?: string, assertCurrent?: AssertCurrent, allocationReceipt?: string): Promise<void> {
     managedSharedAssetsVolumeName(jobId);
     const canonicalJobId = jobId.toLowerCase();
     // Freeze names before checking the permit. Never adopt generations discovered after lock loss.
     const resources = expectedGeneration === undefined
       ? (await this.listManaged()).filter((item) => item.jobId === canonicalJobId)
-      : [{ volumeName: volumeName(expectedGeneration), generation: expectedGeneration.toLowerCase() }];
+      : [{ volumeName: volumeName(expectedGeneration), generation: expectedGeneration.toLowerCase(), allocationReceipt }];
     await assertCurrent?.();
     for (const resource of resources) {
       const generation = resource.generation!;
-      const inspected = await this.inspectOwnedVolume(resource.volumeName, canonicalJobId, generation);
-      await this.removeHelper(canonicalJobId, generation, assertCurrent);
-      if (inspected) await this.removeVolumeWithRetry(resource.volumeName, canonicalJobId, generation, assertCurrent);
+      const inspected = await this.inspectOwnedVolume(resource.volumeName, canonicalJobId, generation, resource.allocationReceipt);
+      await this.removeHelper(canonicalJobId, generation, assertCurrent, resource.allocationReceipt);
+      if (inspected) await this.removeVolumeWithRetry(resource.volumeName, canonicalJobId, generation, assertCurrent, resource.allocationReceipt);
     }
   }
 
-  private async inspectOwnedVolume(name: string, jobId: string, generation?: string): Promise<Record<string, unknown> | null> {
+  private async inspectOwnedVolume(name: string, jobId: string, generation?: string, receipt?: string): Promise<Record<string, unknown> | null> {
     const inspected = await this.inspectVolumeWithRetry(name);
     if (!inspected) return null;
     if (!isManagedInspection(inspected, name, jobId)) {
@@ -472,16 +484,19 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     if (generation !== undefined && generationOf(inspected.Labels) !== generation) {
       throw new Error("shared assets volume generation changed");
     }
+    if (receipt !== undefined && (inspected.Labels as Record<string, unknown>)[ALLOCATION_RECEIPT_LABEL] !== receipt) {
+      throw new Error("shared assets volume allocation receipt changed");
+    }
     return inspected;
   }
 
-  private async requireVolume(name: string, jobId: string, generation: string): Promise<void> {
-    if (!(await this.inspectOwnedVolume(name, jobId, generation))) {
+  private async requireVolume(name: string, jobId: string, generation: string, receipt?: string): Promise<void> {
+    if (!(await this.inspectOwnedVolume(name, jobId, generation, receipt))) {
       throw new Error("shared assets volume disappeared during prepare");
     }
   }
 
-  private async inspectHelper(jobId: string, generation: string): Promise<{ id: string } | null> {
+  private async inspectHelper(jobId: string, generation: string, receipt?: string): Promise<{ id: string } | null> {
     const helper = helperName(generation);
     const inspected = await this.inspectResourceWithRetry("container", helper);
     if (!inspected) return null;
@@ -490,14 +505,15 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     if (typeof inspected.Id !== "string" || !/^[0-9a-f]{64}$/i.test(inspected.Id)
       || (inspected.Name !== helper && inspected.Name !== `/${helper}`)
       || labels?.[SHARED_ASSETS_VOLUME_LABEL] !== "true" || labels?.[SHARED_ASSETS_JOB_LABEL] !== jobId
+      || (receipt !== undefined && labels[ALLOCATION_RECEIPT_LABEL] !== receipt)
       || !observedGeneration || (generation !== undefined && generation !== observedGeneration)) {
       throw new Error("shared assets helper is not owned by this Job/generation");
     }
     return { id: inspected.Id };
   }
 
-  private async removeHelper(jobId: string, generation: string, assertCurrent?: AssertCurrent): Promise<void> {
-    const helper = await this.inspectHelper(jobId, generation);
+  private async removeHelper(jobId: string, generation: string, assertCurrent?: AssertCurrent, receipt?: string): Promise<void> {
+    const helper = await this.inspectHelper(jobId, generation, receipt);
     // Delete by daemon identity, never a name that could now identify a replacement.
     if (!helper) return;
     await assertCurrent?.();
@@ -508,7 +524,7 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     }
   }
 
-  async listManaged(): Promise<Array<{ volumeName: string; jobId: string; createdAt?: string; generation?: string }>> {
+  async listManaged(): Promise<ManagedSharedAssetVolume[]> {
     const [labeledNames, prefixedNames] = await Promise.all([
       this.executeDocker("volume", "ls", "--filter", `label=${SHARED_ASSETS_VOLUME_LABEL}=true`, "--format", "{{.Name}}"),
       this.executeDocker("volume", "ls", "--filter", "name=deepsonar-assets-", "--format", "{{.Name}}"),
@@ -517,14 +533,16 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       ...labeledNames.split(/\r?\n/).filter(Boolean),
       ...prefixedNames.split(/\r?\n/).filter(Boolean),
     ]);
-    const result: Array<{ volumeName: string; jobId: string; createdAt?: string; generation?: string }> = [];
+    const result: ManagedSharedAssetVolume[] = [];
     for (const name of names) {
       if (!MANAGED_VOLUME_NAME_RE.test(name)) continue;
       const inspected = await this.inspectVolumeWithRetry(name);
       const jobId = (inspected?.Labels as Record<string, unknown> | undefined)?.[SHARED_ASSETS_JOB_LABEL];
       if (typeof jobId !== "string" || !JOB_ID_RE.test(jobId)
         || !inspected || !isManagedInspection(inspected, name, jobId)) continue;
+      const receipt = (inspected.Labels as Record<string, unknown>)[ALLOCATION_RECEIPT_LABEL];
       result.push({
+        ...(typeof receipt === "string" ? { allocationReceipt: receipt } : {}),
         volumeName: name,
         jobId,
         generation: generationOf(inspected.Labels)!,
@@ -534,11 +552,11 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     return result;
   }
 
-  private async removeVolumeWithRetry(name: string, jobId: string, generation: string, assertCurrent?: AssertCurrent): Promise<void> {
+  private async removeVolumeWithRetry(name: string, jobId: string, generation: string, assertCurrent?: AssertCurrent, receipt?: string): Promise<void> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= VOLUME_REMOVE_MAX_ATTEMPTS; attempt += 1) {
       // Ownership is re-read before EVERY remove, including retries after a busy volume.
-      if (!(await this.inspectOwnedVolume(name, jobId, generation))) return;
+      if (!(await this.inspectOwnedVolume(name, jobId, generation, receipt))) return;
       await assertCurrent?.();
       try {
         await this.executeDocker("volume", "rm", name); // Never force-detach a mounted volume.

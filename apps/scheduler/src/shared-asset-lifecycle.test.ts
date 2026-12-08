@@ -274,11 +274,15 @@ test("terminal current Attempt and deleted Job allow precise idempotent cleanup"
   assert.equal(removes, 2);
 });
 
-test("inventory cleanup refuses a missing Job without changing explicit lifecycle cleanup", async () => {
+test("repeated scans skip a missing Job without conflict warnings while explicit cleanup remains available", async (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
   const db = sessions(terminal());
   db.states.delete(jobId);
   let removed = 0;
-  assert.equal(await cleanupScannedSharedAssetsForJob({ jobId }, async () => { removed += 1; }, db.connect), false);
+  for (let scan = 0; scan < 2; scan++) {
+    assert.equal(await cleanupScannedSharedAssetsForJob({ jobId }, async () => { removed += 1; }, db.connect), false);
+  }
+  assert.equal(warnings.mock.callCount(), 0);
   assert.equal(removed, 0);
   assert.equal(await cleanupSharedAssetsForJob({ jobId }, async () => { removed += 1; }, db.connect), true);
   assert.equal(removed, 1);
@@ -490,6 +494,6 @@ test("Dispatcher contract: private preparation permit survives runner handoff an
   assert.ok(run.indexOf('transitionJob(jobId, "running"', provision) < release);
   const cleanup = run.indexOf("await cleanupSharedAssetsForJob({ jobId, attemptId }");
   assert.ok(cleanup > release);
-  assert.match(run.slice(cleanup), /removeForJob\(jobId, sharedAssetsGeneration, assertCurrent\)/);
+  assert.match(run.slice(cleanup), /removeForJob\(jobId, sharedAssetsGeneration, assertCurrent, allocationReceipt\)/);
   assert.ok(run.indexOf("await runner.destroy(h)") < run.indexOf("await sharedAssetsPreparation.release()"));
 });

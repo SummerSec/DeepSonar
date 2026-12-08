@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-03
+> 同步日期：2026-12-08
 
 #1082 的[用量形态诊断](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)只投影固定分类、字段类型和有界计数，未知键及 event/type 原值丢弃，SHA-256 仅计算该非秘密投影。原始帧、业务文本、header、URL、秘密及其原文哈希不得持久化。诊断不授予用量可信度或重放权限，main/OM 真实 SQL/HTTP 回归由最终 SHA Actions 验收。
 
@@ -104,7 +104,7 @@ The 2026-11-01 upgrade preserves Scheduler authority: [connectionConfig](../../p
 
 #1002 P2-10 的 [provision 诊断读回](09-interface-specs.md#job-provision-诊断读回1002-p2-10)只提供有界、固定字段的宿主失败事实。来源引用与 append-only 审计同事务，读回仍逐一核 scheduler/schema/项目/Job/Attempt；有引用不等于可信，坏/外来引用拒绝，不扩大 audit 权限或采集不归属的 Engine 日志。无 handle、空日志、诊断或 cleanup 尝试都不证明 no-start；不改变 unknown/replay policy、预算和执行终态。SQL/HTTP/受控 Provider 回归已接线，最终 SHA Actions 待验。
 
-资源标签只用于发现，不授予销毁权限。扫描沙箱清理须核对本库 Job/Attempt 与 sandbox 绑定，缺失、冲突或查询失败均不删除；扫描卷须有本库 Job 并沿用卷归属校验，未知外部资源保留对账。显式生命周期中的精确共享资产清理保留既有语义，不供扫描追认未知归属。共享资产 guest 探针要求唯一的只读挂载，不能以目录存在或可写挂载冒充已落实冻结的 read-only 约束；此探针不认证远端来源。
+资源标签只用于发现，不授予销毁权限。扫描沙箱清理须核对本库 Job/Attempt 与 sandbox 绑定，缺失、冲突或查询失败均不删除；带分配回执的 Docker 卷须匹配本库 Scheduler 对该 Job 和 generation 的分配记录，即使 Job 已删除也可核验；其余卷须有本库 Job。未知归属保留对账。显式生命周期中的精确共享资产清理保留既有语义，不供扫描追认未知归属。共享资产 guest 探针要求唯一的只读挂载，不能以目录存在或可写挂载冒充已落实冻结的 read-only 约束；此探针不认证远端来源。
 
 OCI 镜像导入在创建扫描的事务内校验并锁定凭据，与删除互斥；凭据检查通过但未提交的导入不能在删除之后留下悬空扫描引用。既有活动扫描阻止删除，导入失去凭据时原子回滚，不依赖 JSON 引用存在外键，也不扩大准入权限。
 

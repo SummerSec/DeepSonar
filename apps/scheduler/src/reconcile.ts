@@ -72,8 +72,8 @@ export async function reconcileOnBoot(): Promise<void> {
 
   for (const volume of await sharedAssetsVolumeManager.listManaged()) {
     if (activeJobIds.has(volume.jobId)) continue;
-    await cleanupScannedSharedAssetsForJob({ jobId: volume.jobId },
-      (assertCurrent) => sharedAssetsVolumeManager.removeForJob(volume.jobId, volume.generation, assertCurrent))
+    await cleanupScannedSharedAssetsForJob({ jobId: volume.jobId, generation: volume.generation, allocationReceipt: volume.allocationReceipt },
+      (assertCurrent) => sharedAssetsVolumeManager.removeForJob(volume.jobId, volume.generation, assertCurrent, volume.allocationReceipt))
       .then((removed) => { if (removed) console.warn(`[reconcile] 回收孤儿共享资产卷 ${volume.volumeName}`); })
       .catch((e) => {
         inc("deepsonar_shared_assets_cleanup_failed_total");
