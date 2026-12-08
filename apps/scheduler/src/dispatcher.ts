@@ -113,8 +113,7 @@ export function classifyDispatcherFailure(error: unknown): { reason: string; mes
   if (isCredentialInBusinessDataMessage(message)) return { reason: CREDENTIAL_IN_BUSINESS_DATA_REASON, message: formatCredentialInBusinessDataMessage(message) };
   // #1066：事件载荷 NUL 导致的 PG 输入拒绝是确定性输入错误，错误文本不得回显 DB 原文。
   if (isPgInputErrorMessage(message)) return { reason: EVENT_PAYLOAD_CONTROL_CHARACTERS_REASON, message: EVENT_PAYLOAD_CONTROL_CHARACTERS_MESSAGE };
-  // #1473 第二部分：沙箱起不来时不要都落成 "exception"，否则按原因聚合和
-  // 「必须人工介入才恢复」的比例都算不出来。端口冲突只在文本里真的有 bind 证据时才算。
+  // #1473：沙箱起不来不要一律落成 "exception"，否则按原因聚合算不出来。
   const sandboxFailure = classifySandboxStartFailure(message);
   if (sandboxFailure) return { reason: sandboxFailure, message };
   return { reason: "exception", message };
