@@ -5,7 +5,9 @@ import {
   acquireSharedAssetPreparation,
   cleanupSharedAssetsForJob,
   cleanupScannedSharedAssetsForJob,
+  cleanupScannedSharedAssetsForJobOutcome,
   cleanupSandboxResourceForJob,
+  recordDockerVolumeAllocation,
   SharedAssetLifecycleConflictError,
   type SharedAssetLifecycleSession,
 } from "./shared-asset-lifecycle.js";
@@ -280,12 +282,126 @@ test("repeated scans skip a missing Job without conflict warnings while explicit
   db.states.delete(jobId);
   let removed = 0;
   for (let scan = 0; scan < 2; scan++) {
+    assert.equal(await cleanupScannedSharedAssetsForJobOutcome({ jobId }, async () => { removed += 1; }, db.connect), "untracked");
     assert.equal(await cleanupScannedSharedAssetsForJob({ jobId }, async () => { removed += 1; }, db.connect), false);
   }
   assert.equal(warnings.mock.callCount(), 0);
   assert.equal(removed, 0);
   assert.equal(await cleanupSharedAssetsForJob({ jobId }, async () => { removed += 1; }, db.connect), true);
   assert.equal(removed, 1);
+});
+
+test("mismatched or forged allocationReceipt reports unknown_owner conflict without deleting", async (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  const generation = "123e4567-e89b-12d3-a456-426614174099";
+  for (const jobExists of [false, true]) {
+    for (const allocationReceipt of ["", "bogus", "-1", "9223372036854775808", "42"]) {
+      warnings.mock.resetCalls();
+      const db = sessions(terminal());
+      if (!jobExists) db.states.delete(jobId);
+      db.before = (query) => query.text.includes("FROM audit_logs")
+        ? [{ backend_pid: query.pid, owned: false }] : undefined;
+      let removed = 0;
+      const outcome = await cleanupScannedSharedAssetsForJobOutcome(
+        { jobId, generation: generation.toUpperCase(), allocationReceipt },
+        async () => { removed += 1; },
+        db.connect,
+      );
+      assert.equal(outcome, "skipped");
+      assert.equal(removed, 0);
+      assert.equal(warnings.mock.callCount(), 1, `expected unknown_owner warning for receipt=${JSON.stringify(allocationReceipt)}`);
+      const payload = warnings.mock.calls[0]?.arguments[1] as Record<string, unknown> | undefined;
+      assert.equal(payload?.operation, "cleanup");
+      assert.equal(payload?.reason, "unknown_owner");
+      if (allocationReceipt === "42") {
+        const auditQuery = db.queries.find((query) => query.text.includes("FROM audit_logs"));
+        assert.ok(auditQuery);
+        assert.equal(auditQuery.values[3], generation, "ownsRecordedVolume must compare lowercased generation");
+      }
+    }
+  }
+  const matched = sessions(terminal());
+  matched.states.delete(jobId);
+  matched.before = (query) => query.text.includes("FROM audit_logs")
+    ? [{ backend_pid: query.pid, owned: true }] : undefined;
+  let removed = 0;
+  assert.equal(
+    await cleanupScannedSharedAssetsForJobOutcome(
+      { jobId, generation: generation.toUpperCase(), allocationReceipt: "42" },
+      async () => { removed += 1; },
+      matched.connect,
+    ),
+    "removed",
+  );
+  assert.equal(removed, 1);
+});
+
+test("ownsRecordedVolume fails closed on lock_lost or SQL error without deleting", async (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  const generation = "123e4567-e89b-12d3-a456-426614174099";
+
+  const lostLockDb = sessions(terminal());
+  lostLockDb.states.delete(jobId);
+  lostLockDb.before = (query) => query.text.includes("FROM audit_logs")
+    ? [{ backend_pid: query.pid + 1, owned: true }] : undefined;
+  let removed = 0;
+  await assert.rejects(
+    cleanupScannedSharedAssetsForJob({ jobId, generation, allocationReceipt: "42" }, async () => { removed += 1; }, lostLockDb.connect),
+    conflict("lock_lost"),
+  );
+  assert.equal(removed, 0);
+  assert.equal(lostLockDb.closed.length, 1);
+  assert.equal(lostLockDb.owners.size, 0);
+  assert.equal(warnings.mock.callCount(), 1);
+  assert.equal((warnings.mock.calls[0]?.arguments[1] as Record<string, unknown> | undefined)?.reason, "lock_lost");
+
+  const sqlFailure = new Error("audit_logs query unavailable");
+  const failingDb = sessions(terminal());
+  failingDb.states.delete(jobId);
+  failingDb.before = (query) => { if (query.text.includes("FROM audit_logs")) throw sqlFailure; };
+  await assert.rejects(
+    cleanupScannedSharedAssetsForJob({ jobId, generation, allocationReceipt: "42" }, async () => { removed += 1; }, failingDb.connect),
+    (error: unknown) => error === sqlFailure,
+  );
+  assert.equal(removed, 0);
+  assert.equal(failingDb.closed.length, 1);
+  assert.equal(failingDb.owners.size, 0);
+});
+
+test("recordDockerVolumeAllocation validates and lowercases jobId, attemptId, and generation", async () => {
+  const calls: unknown[][] = [];
+  const spyQuery: SharedAssetLifecycleSession["query"] = async (_strings, ...values) => {
+    calls.push(values);
+    return [{ id: "77" }];
+  };
+  for (const [badJob, badAttempt, badGen] of [
+    ["invalid-job", newAttempt, "123e4567-e89b-12d3-a456-426614174099"],
+    [jobId, "invalid-attempt", "123e4567-e89b-12d3-a456-426614174099"],
+    [jobId, newAttempt, "invalid-generation"],
+    [jobId, newAttempt, ""],
+  ] as const) {
+    await assert.rejects(
+      recordDockerVolumeAllocation(badJob, badAttempt, badGen, spyQuery),
+      /invalid shared-assets/,
+    );
+  }
+  assert.equal(calls.length, 0, "invalid inputs must fail closed before querying SQL");
+
+  const generation = "123e4567-e89b-12d3-a456-426614174099";
+  const receipt = await recordDockerVolumeAllocation(
+    jobId.toUpperCase(),
+    newAttempt.toUpperCase(),
+    generation.toUpperCase(),
+    spyQuery,
+  );
+  assert.equal(receipt, "77");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]?.slice(1), [generation, jobId, newAttempt]);
+
+  await assert.rejects(
+    recordDockerVolumeAllocation(jobId, newAttempt, generation, async () => []),
+    conflict("stale_attempt"),
+  );
 });
 
 test("inventory cleanup checks Job existence again immediately before removal", async () => {

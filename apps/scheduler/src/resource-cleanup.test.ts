@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { getProcessGauge } from "./metrics.js";
 import {
   cleanupManagedResourcesOnce,
   resetResourceCleanupStateForTests,
@@ -55,6 +56,7 @@ test("desired-state cleanup preserves only exact active Job/Attempt resources", 
     removedVolumes: 1,
     skippedContainers: 0,
     skippedVolumes: 0,
+    untrackedVolumes: 0,
     residualContainers: 0,
     residualVolumes: 0,
     failures: 0,
@@ -121,7 +123,45 @@ test("desired-state cleanup reports ownership-fenced skips rather than removals"
   assert.equal(result.removedContainers + result.removedVolumes, 0);
   assert.equal(result.skippedContainers, 1);
   assert.equal(result.skippedVolumes, 1);
+  assert.equal(result.untrackedVolumes, 0);
   assert.equal(result.failures + result.residualContainers + result.residualVolumes, 0);
+});
+
+test("desired-state cleanup forwards allocationReceipt and separates skipped vs untracked volume gauges", async () => {
+  resetResourceCleanupStateForTests();
+  const removedGen = "55555555-5555-4555-8555-555555555551";
+  const conflictGen = "55555555-5555-4555-8555-555555555552";
+  const legacyGen = "55555555-5555-4555-8555-555555555553";
+  const foreignJob = "66666666-6666-4666-8666-666666666666";
+  const seen: Array<[string, string | undefined, string | undefined]> = [];
+  const result = await cleanupManagedResourcesOnce(dependencies({
+    loadActiveResources: async () => [],
+    listContainers: async () => [],
+    listVolumes: async () => [
+      { volumeName: `deepsonar-assets-g${removedGen.replaceAll("-", "")}`, jobId: terminalJob, generation: removedGen, allocationReceipt: "101" },
+      { volumeName: `deepsonar-assets-g${conflictGen.replaceAll("-", "")}`, jobId: terminalJob, generation: conflictGen, allocationReceipt: "999" },
+      { volumeName: `deepsonar-assets-g${legacyGen.replaceAll("-", "")}`, jobId: foreignJob, generation: legacyGen },
+      { volumeName: `deepsonar-assets-${foreignJob}`, jobId: foreignJob },
+    ],
+    removeVolumeForJob: async (jobId, expectedGeneration, allocationReceipt) => {
+      seen.push([jobId, expectedGeneration, allocationReceipt]);
+      if (allocationReceipt === "101") return "removed";
+      if (allocationReceipt === "999") return "skipped";
+      return "untracked";
+    },
+  }));
+  assert.deepEqual(seen, [
+    [terminalJob, removedGen, "101"],
+    [terminalJob, conflictGen, "999"],
+    [foreignJob, legacyGen, undefined],
+    [foreignJob, undefined, undefined],
+  ]);
+  assert.equal(result.removedVolumes, 1);
+  assert.equal(result.skippedVolumes, 1);
+  assert.equal(result.untrackedVolumes, 2);
+  assert.equal(result.failures, 0);
+  assert.equal(getProcessGauge("deepsonar_cleanup_skipped_volumes"), 1);
+  assert.equal(getProcessGauge("deepsonar_cleanup_untracked_volumes"), 2);
 });
 
 test("desired-state cleanup preserves volume failures and the observed generation", async () => {

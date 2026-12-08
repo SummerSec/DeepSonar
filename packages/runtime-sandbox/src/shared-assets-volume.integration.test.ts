@@ -6,7 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
-import { DEFAULT_SHARED_ASSETS_HELPER_IMAGE, DockerSharedAssetsVolumeManager } from "./shared-assets-volume.js";
+import {
+  DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+  DockerSharedAssetsVolumeManager,
+  SHARED_ASSETS_GENERATION_LABEL,
+} from "./shared-assets-volume.js";
+import { SHARED_ASSETS_JOB_LABEL, SHARED_ASSETS_VOLUME_LABEL } from "./runtime-shared.js";
 import { readDockerWorkspaceFile } from "./runtime-docker.js";
 
 const execFileP = promisify(execFile);
@@ -90,5 +95,100 @@ test("Docker Agent publish reads one bounded regular-file descriptor", { skip: e
     await assert.rejects(readDockerWorkspaceFile(containerId, "/workspace/link.txt", 32), /shared_asset_source_not_regular_file|shared_asset_source_path_forbidden/);
   } finally {
     if (containerId) await execFileP("docker", ["rm", "-f", containerId]).catch(() => undefined);
+  }
+});
+
+test("Docker allocation receipt protects mounted volumes, rejects mismatches/replacements, and reclaims idempotently", { skip: enabled ? false : "set RUN_DOCKER_SHARED_ASSETS_TEST=1" }, async () => {
+  await execFileP("docker", ["pull", DEFAULT_SHARED_ASSETS_HELPER_IMAGE]);
+  const manager = new DockerSharedAssetsVolumeManager(DEFAULT_SHARED_ASSETS_HELPER_IMAGE);
+  const jobId = randomUUID();
+  const generation = randomUUID();
+  const allocationReceipt = "1489001";
+  const wrongReceipt = "1489002";
+  const expectedName = `deepsonar-assets-g${generation.replaceAll("-", "")}`;
+  const temp = await mkdtemp(path.join(os.tmpdir(), "deepsonar-assets-receipt-"));
+  const sourcePath = path.join(temp, "fixture.txt");
+  await writeFile(sourcePath, "receipt-protected\n", "utf8");
+  let containerId = "";
+  try {
+    // 1. prepare 写入标签后，真实 listManaged() 准确读回 allocationReceipt、jobId、generation
+    const prepared = await manager.prepare({
+      jobId,
+      generation,
+      allocationReceipt,
+      files: [{ sourcePath, relativePath: "project/fixture.txt" }],
+      catalog: { version: 1, readonly: true },
+    });
+    assert.equal(prepared, expectedName);
+    const found = (await manager.listManaged()).find((item) => item.volumeName === expectedName);
+    assert.ok(found, "prepared volume must appear in real Docker listManaged()");
+    assert.equal(found.jobId, jobId);
+    assert.equal(found.generation, generation);
+    assert.equal(found.allocationReceipt, allocationReceipt);
+
+    // 2. 真实容器只读挂载该卷期间，removeForJob 必须失败（非强制 docker volume rm 保护已挂载卷）且卷仍然存在
+    const { stdout: cid } = await execFileP("docker", [
+      "run", "--pull=never", "-d", "--network", "none",
+      "-v", `${expectedName}:/workspace/.deepsonar/shared:ro`,
+      "--entrypoint", "/bin/sh",
+      DEFAULT_SHARED_ASSETS_HELPER_IMAGE,
+      "-c", "sleep 120",
+    ]);
+    containerId = cid.trim();
+    let assertCalls = 0;
+    await assert.rejects(
+      manager.removeForJob(jobId, generation, async () => { assertCalls += 1; }, allocationReceipt),
+    );
+    assert.ok(assertCalls >= 1);
+    await execFileP("docker", ["volume", "inspect", expectedName]);
+
+    // 3. 容器销毁卸载后，传入错误 allocationReceipt 时 removeForJob 抛错拒绝删除且卷仍存在
+    await execFileP("docker", ["rm", "-f", containerId]);
+    containerId = "";
+    await assert.rejects(
+      manager.removeForJob(jobId, generation, async () => {}, wrongReceipt),
+      /allocation receipt changed/,
+    );
+    await execFileP("docker", ["volume", "inspect", expectedName]);
+
+    // 4. 传入匹配 allocationReceipt 时 removeForJob 成功回收卷，再次调用幂等成功
+    await manager.removeForJob(jobId, generation, async () => {}, allocationReceipt);
+    await assert.rejects(execFileP("docker", ["volume", "inspect", expectedName]));
+    await manager.removeForJob(jobId, generation, async () => {}, allocationReceipt);
+
+    // 5. 创建无回执或不同回执的同代替换卷时，凭原 allocationReceipt 调用 removeForJob 拒绝删除并保留替换卷
+    await execFileP("docker", [
+      "volume", "create", "--driver", "local",
+      "--label", `${SHARED_ASSETS_VOLUME_LABEL}=true`,
+      "--label", `${SHARED_ASSETS_JOB_LABEL}=${jobId}`,
+      "--label", `${SHARED_ASSETS_GENERATION_LABEL}=${generation}`,
+      expectedName,
+    ]);
+    const unlabeledReplacement = (await manager.listManaged()).find((item) => item.volumeName === expectedName);
+    assert.ok(unlabeledReplacement);
+    assert.equal(unlabeledReplacement.allocationReceipt, undefined);
+    await assert.rejects(
+      manager.removeForJob(jobId, generation, async () => {}, allocationReceipt),
+      /allocation receipt changed/,
+    );
+    await execFileP("docker", ["volume", "inspect", expectedName]);
+
+    await execFileP("docker", ["volume", "rm", expectedName]);
+    await manager.prepare({
+      jobId,
+      generation,
+      allocationReceipt: wrongReceipt,
+      files: [{ sourcePath, relativePath: "project/fixture.txt" }],
+      catalog: { version: 1, readonly: true },
+    });
+    await assert.rejects(
+      manager.removeForJob(jobId, generation, async () => {}, allocationReceipt),
+      /allocation receipt changed/,
+    );
+    await execFileP("docker", ["volume", "inspect", expectedName]);
+  } finally {
+    if (containerId) await execFileP("docker", ["rm", "-f", containerId]).catch(() => undefined);
+    await execFileP("docker", ["volume", "rm", expectedName]).catch(() => undefined);
+    await rm(temp, { recursive: true, force: true });
   }
 });

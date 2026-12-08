@@ -173,6 +173,84 @@ test("Docker inventory carries the allocation receipt and cleanup refuses a repl
   });
 });
 
+test("带 allocationReceipt 的卷可正常删除且重复删除幂等；缺 generation 时拒绝仅传回执", async () => {
+  await withSource(async (source) => {
+    const state = daemon();
+    const volumes = manager(state);
+    await volumes.prepare({ ...prepareInput(source), allocationReceipt: "42" });
+    await assert.rejects(
+      volumes.removeForJob(jobId, undefined, undefined, "42"),
+      /requires an explicit shared-assets generation/,
+    );
+    assert.ok(state.volume, "拒绝缺少 generation 的删除不得删卷");
+    await volumes.removeForJob(jobId, generation, undefined, "42");
+    assert.equal(state.volume, null);
+    assert.deepEqual(await volumes.listManaged(), []);
+    const callsAfterFirstRemove = state.calls.length;
+    await volumes.removeForJob(jobId, generation, undefined, "42");
+    assert.equal(
+      state.calls.slice(callsAfterFirstRemove).some((args) => args[0] === "volume" && args[1] === "rm"),
+      false,
+      "重复删除不存在的卷必须幂等成功且不触发 volume rm",
+    );
+  });
+});
+
+test("prepare 在任何 Docker 副作用之前拒绝非法 allocationReceipt，并接受 int64 上界", async () => {
+  await withSource(async (source) => {
+    for (const invalid of ["", "0", "-1", "042", "abc", "42\nextra", "9223372036854775808"]) {
+      const state = daemon();
+      await assert.rejects(
+        manager(state).prepare({ ...prepareInput(source), allocationReceipt: invalid }),
+        /invalid shared-assets allocation receipt/,
+      );
+      assert.deepEqual(state.calls, [], `非法回执 ${JSON.stringify(invalid)} 必须在任何 docker 调用前拒绝`);
+    }
+    const validState = daemon();
+    const volumes = manager(validState);
+    const maxInt64 = "9223372036854775807";
+    await volumes.prepare({ ...prepareInput(source), allocationReceipt: maxInt64 });
+    assert.deepEqual(await volumes.listManaged(), [{ volumeName, jobId, generation, allocationReceipt: maxInt64 }]);
+  });
+});
+
+test("带 allocationReceipt 的 prepare 中途失败时按回执回滚，且不误删被替换的卷", async () => {
+  await withSource(async (source) => {
+    const state = daemon();
+    const copyError = new Error("copy failed mid-prepare");
+    state.before = (args) => { if (args[0] === "cp") throw copyError; };
+    await assert.rejects(
+      manager(state).prepare({ ...prepareInput(source), allocationReceipt: "42" }),
+      (error: unknown) => error === copyError,
+    );
+    assert.equal(state.helper, null);
+    assert.equal(state.volume, null);
+    assert.equal(state.calls.filter((args) => args[0] === "volume" && args[1] === "rm").length, 1);
+
+    // 若拷贝失败后卷已被不同回执的同代卷替换，回滚必须拒绝删除替换卷。
+    const replaced = daemon();
+    replaced.before = (args) => {
+      if (args[0] === "cp") {
+        replaced.volume = volumeInspection({
+          ...ownedLabels(),
+          "deepsonar.shared_assets.allocation_receipt": "43",
+        });
+        throw copyError;
+      }
+    };
+    await assert.rejects(
+      manager(replaced).prepare({ ...prepareInput(source), allocationReceipt: "42" }),
+      /shared assets preparation and cleanup failed/,
+    );
+    assert.equal(replaced.helper, null);
+    assert.equal(
+      (replaced.volume?.Labels as Record<string, string> | undefined)?.["deepsonar.shared_assets.allocation_receipt"],
+      "43",
+    );
+    assert.equal(replaced.calls.some((args) => args[0] === "volume" && args[1] === "rm"), false);
+  });
+});
+
 function prepareInput(sourcePath: string, value = generation) {
   return { jobId, generation: value, files: [{ sourcePath, relativePath: "fixture.txt" }], catalog: { version: 1 } };
 }

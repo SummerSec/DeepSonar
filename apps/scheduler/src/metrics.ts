@@ -127,6 +127,11 @@ export function setGauge(name: string, value: number): void {
   processGauges.set(name, value);
 }
 
+/** 读取由后台对账维护的进程内 gauge 当前值（未设置时返回 0，与 Prometheus 导出一致）。 */
+export function getProcessGauge(name: string): number {
+  return processGauges.get(name) ?? 0;
+}
+
 interface Gauge {
   help: string;
   query: () => Promise<number>;
@@ -272,7 +277,8 @@ const PROCESS_GAUGE_HELP: Record<string, string> = {
   deepsonar_shared_assets_orphan_volume_age_seconds: "对应 Job 已非活跃状态的受管共享资产卷最大年龄秒数",
   deepsonar_cleanup_residual_containers: "Desired-state cleanup 后残留的非活跃受管容器数量",
   deepsonar_cleanup_residual_volumes: "Desired-state cleanup 后残留的非活跃受管卷数量",
-  deepsonar_cleanup_skipped_volumes: "最近一轮因归属或生命周期检查跳过的受管卷数量",
+  deepsonar_cleanup_skipped_volumes: "最近一轮因活跃执行、归属/回执冲突或生命周期检查跳过的受管卷数量",
+  deepsonar_cleanup_untracked_volumes: "最近一轮因 Job 已不存在且缺少本库分配回执而保留的受管卷数量（历史存量卷或异库卷）",
   deepsonar_cleanup_consecutive_failures: "Desired-state cleanup 连续失败轮次",
   deepsonar_runtime_image_gc_candidates: "最近一次安全 GC 判定的可删除 runtime image 版本数量",
   deepsonar_runtime_image_gc_retained_in_use: "最近一次安全 GC 因容器引用而保留的版本数量",

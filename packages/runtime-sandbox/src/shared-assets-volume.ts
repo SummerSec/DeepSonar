@@ -19,6 +19,14 @@ export function sharedAssetsCopyTimeoutMs(env: NodeJS.ProcessEnv = process.env):
 }
 export const SHARED_ASSETS_GENERATION_LABEL = "deepsonar.shared_assets.generation";
 const ALLOCATION_RECEIPT_LABEL = "deepsonar.shared_assets.allocation_receipt";
+const ALLOCATION_RECEIPT_RE = /^[1-9]\d{0,18}$/;
+const MAX_ALLOCATION_RECEIPT = 9223372036854775807n;
+
+function assertValidAllocationReceipt(receipt: string): void {
+  if (!ALLOCATION_RECEIPT_RE.test(receipt) || BigInt(receipt) > MAX_ALLOCATION_RECEIPT) {
+    throw new Error("invalid shared-assets allocation receipt");
+  }
+}
 const OCI_NAME_COMPONENT_RE = "[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?";
 const IMMUTABLE_OCI_REF_RE = new RegExp(
   `^(?:${OCI_NAME_COMPONENT_RE}(?::[0-9]+)?/)*${OCI_NAME_COMPONENT_RE}(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$`,
@@ -361,6 +369,8 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
     const name = volumeName(generation);
     managedSharedAssetsVolumeName(input.jobId); // Validate Job identity without using it as a Docker resource name.
     const canonicalJobId = input.jobId.toLowerCase();
+    const receipt = input.allocationReceipt;
+    if (receipt !== undefined) assertValidAllocationReceipt(receipt);
     const helper = helperName(generation);
     const permit = input.assertCurrent;
     await this.executeDocker("image", "inspect", this.helperImage);
@@ -370,7 +380,6 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
       "--label", `${SHARED_ASSETS_JOB_LABEL}=${canonicalJobId}`,
       "--label", `${SHARED_ASSETS_GENERATION_LABEL}=${generation}`,
     ];
-    const receipt = input.allocationReceipt;
     if (receipt !== undefined) labels.push("--label", `${ALLOCATION_RECEIPT_LABEL}=${receipt}`);
     // Stage bytes before creating a volume that a helper could implicitly recreate.
     const staging = await mkdtemp(path.join(os.tmpdir(), "deepsonar-assets-"));
@@ -461,6 +470,9 @@ export class DockerSharedAssetsVolumeManager implements SharedAssetsVolumeManage
   /** Scheduler callers must hold the Job lifecycle lock and re-check the Attempt first. */
   async removeForJob(jobId: string, expectedGeneration?: string, assertCurrent?: AssertCurrent, allocationReceipt?: string): Promise<void> {
     managedSharedAssetsVolumeName(jobId);
+    if (expectedGeneration === undefined && allocationReceipt !== undefined) {
+      throw new Error("allocation receipt requires an explicit shared-assets generation");
+    }
     const canonicalJobId = jobId.toLowerCase();
     // Freeze names before checking the permit. Never adopt generations discovered after lock loss.
     const resources = expectedGeneration === undefined

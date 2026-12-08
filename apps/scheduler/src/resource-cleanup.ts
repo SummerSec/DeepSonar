@@ -1,29 +1,29 @@
 import {
   type DeepSonarContainer,
+  type ManagedSharedAssetVolume,
   type SharedAssetsVolumeManager,
   isManagedRuntimeResource,
 } from "@deepsonar/runtime-sandbox";
 import { sql } from "./db.js";
 import { inc, setGauge } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager } from "./runtime.js";
-import { cleanupSandboxResourceForJob, cleanupScannedSharedAssetsForJob } from "./shared-asset-lifecycle.js";
+import {
+  cleanupSandboxResourceForJob,
+  cleanupScannedSharedAssetsForJobOutcome,
+  type ScannedSharedAssetCleanupOutcome,
+} from "./shared-asset-lifecycle.js";
 
 const ACTIVE_JOB_STATUSES = ["claimed", "provisioning", "running", "waiting_human"] as const;
 
-export interface ManagedVolume {
-  volumeName: string;
-  jobId: string;
-  createdAt?: string;
-  generation?: string;
-  allocationReceipt?: string;
-}
+export type ManagedVolume = ManagedSharedAssetVolume;
+export type VolumeCleanupResult = ScannedSharedAssetCleanupOutcome | boolean | void;
 
 export interface DesiredStateCleanupDependencies {
   loadActiveResources: () => Promise<Array<{ jobId: string; attemptId: string | null }>>;
   listContainers: () => Promise<DeepSonarContainer[]>;
   removeContainer: (containerId: string, jobId: string, attemptId: string) => Promise<boolean | void>;
   listVolumes: () => Promise<ManagedVolume[]>;
-  removeVolumeForJob: (jobId: string, expectedGeneration?: string, allocationReceipt?: string) => Promise<boolean | void>;
+  removeVolumeForJob: (jobId: string, expectedGeneration?: string, allocationReceipt?: string) => Promise<VolumeCleanupResult>;
 }
 
 export interface DesiredStateCleanupResult {
@@ -32,6 +32,7 @@ export interface DesiredStateCleanupResult {
   removedVolumes: number;
   skippedContainers: number;
   skippedVolumes: number;
+  untrackedVolumes: number;
   residualContainers: number;
   residualVolumes: number;
   failures: number;
@@ -68,7 +69,7 @@ function defaultDependencies(volumeManager: SharedAssetsVolumeManager): DesiredS
         await runner.destroyResource({ resourceId: containerId, jobId, attemptId });
       }),
     listVolumes: () => volumeManager.listManaged(),
-    removeVolumeForJob: (jobId, generation, allocationReceipt) => cleanupScannedSharedAssetsForJob({ jobId, generation, allocationReceipt },
+    removeVolumeForJob: (jobId, generation, allocationReceipt) => cleanupScannedSharedAssetsForJobOutcome({ jobId, generation, allocationReceipt },
       (assertCurrent) => volumeManager.removeForJob(jobId, generation, assertCurrent, allocationReceipt)),
   };
 }
@@ -90,6 +91,7 @@ export async function cleanupManagedResourcesOnce(
       removedVolumes: 0,
       skippedContainers: 0,
       skippedVolumes: 0,
+      untrackedVolumes: 0,
       residualContainers: 0,
       residualVolumes: 0,
       failures: 0,
@@ -119,6 +121,7 @@ export async function cleanupManagedResourcesOnce(
     let removedVolumes = 0;
     let skippedContainers = 0;
     let skippedVolumes = 0;
+    let untrackedVolumes = 0;
     let containerFailures = 0;
     let volumeFailures = 0;
     for (const container of orphanContainers) {
@@ -138,8 +141,9 @@ export async function cleanupManagedResourcesOnce(
     }
     for (const volume of orphanVolumes) {
       try {
-        const removed = await dependencies.removeVolumeForJob(volume.jobId, volume.generation, volume.allocationReceipt);
-        if (removed === false) { skippedVolumes += 1; continue; }
+        const outcome = await dependencies.removeVolumeForJob(volume.jobId, volume.generation, volume.allocationReceipt);
+        if (outcome === "untracked") { untrackedVolumes += 1; continue; }
+        if (outcome === false || outcome === "skipped") { skippedVolumes += 1; continue; }
         removedVolumes += 1;
       } catch (error) {
         volumeFailures += 1;
@@ -157,6 +161,7 @@ export async function cleanupManagedResourcesOnce(
     setGauge("deepsonar_cleanup_residual_containers", containerFailures);
     setGauge("deepsonar_cleanup_residual_volumes", volumeFailures);
     setGauge("deepsonar_cleanup_skipped_volumes", skippedVolumes);
+    setGauge("deepsonar_cleanup_untracked_volumes", untrackedVolumes);
     setGauge("deepsonar_cleanup_consecutive_failures", consecutiveFailures);
     return {
       skipped: false,
@@ -164,6 +169,7 @@ export async function cleanupManagedResourcesOnce(
       removedVolumes,
       skippedContainers,
       skippedVolumes,
+      untrackedVolumes,
       residualContainers: containerFailures,
       residualVolumes: volumeFailures,
       failures,

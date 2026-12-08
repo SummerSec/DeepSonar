@@ -186,7 +186,12 @@ if (!testDatabaseUrl) {
               removedVolumes.push(...matches.map(v => v.volumeName));
               inventory = inventory.filter(v => !matches.includes(v));
             };
-            await run();
+            const outcome = await run();
+            if (outcome) {
+              assert.equal(outcome.removedVolumes, 2);
+              assert.equal(outcome.skippedVolumes, 3);
+              assert.equal(outcome.untrackedVolumes, 1);
+            }
             assert.deepEqual([...new Set(destroyed)].sort(), ["owned-next", "owned-old", "owned-terminal"]);
             assert.deepEqual(removedVolumes.sort(), [`deepsonar-assets-${scope.jobId}`, "wiped-owned"]);
             assert.equal(inventory.length, 4);

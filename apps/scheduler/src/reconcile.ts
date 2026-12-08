@@ -47,8 +47,8 @@ export async function reconcileOnBoot(): Promise<void> {
       FROM jobs j
       LEFT JOIN job_attempts a ON a.job_id = j.id AND a.status = 'active'
      WHERE j.status IN ('claimed','provisioning','running')`;
-  const activeJobIds = new Set(activeJobs.map((j) => j.id as string));
-  const activeAttemptIds = new Map(activeJobs.map((j) => [String(j.id), j.attempt_id ? String(j.attempt_id) : null]));
+  const activeJobIds = new Set(activeJobs.map((j) => String(j.id).toLowerCase()));
+  const activeAttemptIds = new Map(activeJobs.map((j) => [String(j.id).toLowerCase(), j.attempt_id ? String(j.attempt_id).toLowerCase() : null]));
   const destroyOwned = async (resourceId: string, jobId: string, attemptId?: string) =>
     cleanupSandboxResourceForJob({ jobId, attemptId, resourceId }, async (assertCurrent) => {
       await assertCurrent();
@@ -71,7 +71,7 @@ export async function reconcileOnBoot(): Promise<void> {
   };
 
   for (const volume of await sharedAssetsVolumeManager.listManaged()) {
-    if (activeJobIds.has(volume.jobId)) continue;
+    if (activeJobIds.has(volume.jobId.toLowerCase())) continue;
     await cleanupScannedSharedAssetsForJob({ jobId: volume.jobId, generation: volume.generation, allocationReceipt: volume.allocationReceipt },
       (assertCurrent) => sharedAssetsVolumeManager.removeForJob(volume.jobId, volume.generation, assertCurrent, volume.allocationReceipt))
       .then((removed) => { if (removed) console.warn(`[reconcile] 回收孤儿共享资产卷 ${volume.volumeName}`); })
@@ -83,7 +83,7 @@ export async function reconcileOnBoot(): Promise<void> {
 
   // 1. 孤儿容器（标签指向的 job 已非活动）
   for (const c of containers) {
-    if (activeJobIds.has(c.jobId) && activeAttemptIds.get(c.jobId) === c.attemptId) continue;
+    if (activeJobIds.has(c.jobId.toLowerCase()) && activeAttemptIds.get(c.jobId.toLowerCase()) === c.attemptId.toLowerCase()) continue;
     await destroyOwned(c.containerId, c.jobId, c.attemptId)
       .then((removed) => { if (removed) console.warn(`[reconcile] 回收本库孤儿容器 ${c.containerId}`); })
       .catch((e) => console.error(`[reconcile] 容器回收失败 ${c.containerId}:`, e instanceof Error ? e.message : e));
@@ -159,9 +159,9 @@ async function refreshSharedAssetsOrphanMetrics(): Promise<void> {
   const activeJobs = await sql<Array<{ id: string }>>`
     SELECT id FROM jobs
      WHERE status IN ('pending','claimed','provisioning','running','waiting_human')`;
-  const activeJobIds = new Set(activeJobs.map((job) => String(job.id)));
+  const activeJobIds = new Set(activeJobs.map((job) => String(job.id).toLowerCase()));
   const remainingOrphans = (await sharedAssetsVolumeManager.listManaged())
-    .filter((volume) => !activeJobIds.has(volume.jobId));
+    .filter((volume) => !activeJobIds.has(volume.jobId.toLowerCase()));
   const now = Date.now();
   const oldestAgeSeconds = remainingOrphans.reduce((maximum, volume) => {
     if (!volume.createdAt) return maximum;
