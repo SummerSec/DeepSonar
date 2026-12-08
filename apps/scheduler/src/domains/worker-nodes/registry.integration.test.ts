@@ -639,6 +639,8 @@ if (!testDatabaseUrl) {
       const roundWindowSecond = await claimWorkerHealthProbe(nodeId, 60_000);
       assert.ok(roundWindowSecond);
       assert.equal(await applyWorkerHealthCheck(nodeId, true, roundWindowSecond, 2, 30_000), "resumed", "窗口到期后第二次通过才恢复派单");
+      // 这段用例验证的是复检窗口，清掉它，后面的「创建后崩溃」用例才能按 1ms 租约领取。
+      await sql`UPDATE worker_nodes SET dispatch_reprobe_after = NULL WHERE id = ${nodeId}`;
 
       // 已发起但没写回就退出（A 崩溃）：租约过期也不允许 B 接手。
       const roundSent = await claimWorkerHealthProbe(nodeId, 1);
