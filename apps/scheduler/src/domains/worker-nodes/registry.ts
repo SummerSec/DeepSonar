@@ -630,6 +630,7 @@ export async function applyWorkerHealthCheck(
            dispatch_check_token = dispatch_check_token + 1,
            dispatch_probe_started_at = NULL,
            dispatch_probe_attempted_at = NULL,
+           dispatch_reprobe_after = ${reprobeWindowSql(reprobeMs)},
            updated_at = now()
      WHERE id = ${workerId}
        AND dispatch_check_token = ${round.token}
