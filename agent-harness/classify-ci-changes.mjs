@@ -49,6 +49,7 @@ export const DOCS_ONLY_PATHS = Object.freeze([
   "AGENTS.md",
   "CHANGELOG.md",
   "DESIGN.md",
+  "LESSONS.md",
   "LICENSE",
   "README.md",
   "THIRD_PARTY_NOTICES.md",
