@@ -26,12 +26,16 @@ const retryWaits: number[] = [];
 const timersDouble = `
 export function setTimeout(ms, value, options) {
   globalThis.__deepsonarRetryWaits?.push(ms);
-  if (options?.signal?.aborted) {
-    const error = new Error('aborted');
-    error.name = 'AbortError';
-    return Promise.reject(error);
-  }
-  return Promise.resolve(value);
+  const signal = options?.signal;
+  const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+  if (signal?.aborted) return Promise.reject(aborted());
+  // 默认立刻完成；测试可以装一个闸门，把「等待中取消」的时序控制住。
+  const gate = globalThis.__deepsonarRetryGate;
+  return new Promise((resolve, reject) => {
+    signal?.addEventListener?.('abort', () => reject(aborted()), { once: true });
+    const done = () => resolve(value);
+    if (gate) gate(done); else queueMicrotask(done);
+  });
 }
 `;
 
@@ -440,6 +444,66 @@ test("#1476 第二次失败后拿不到「原请求未开始」的证据就停�
     assert.equal(retryWaits.slice(before).length, 1, "只有第一次失败后允许退避");
     assert.equal(events.filter((event: any) => event.type === "error").length, 1, "只上报一个终态错误");
   } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test("#1476 退避等待期间取消就不再发下一次请求", async () => {
+  const module = await load();
+  const allowanceCalls: string[] = [];
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
+    if (req.url === "/gateway/_allowance") {
+      allowanceCalls.push(req.url);
+      res.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ remaining_tokens: 100, policy_required: true }));
+      return;
+    }
+    assert.match(req.url ?? "", /^\/gateway\/_settlement\//u);
+    // 网关证明原请求没开始：允许重试，于是会进入退避等待。
+    res.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ status: "not_started", reason: "gateway_transient" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const gates: Array<() => void> = [];
+  (globalThis as any).__deepsonarRetryGate = (done: () => void) => gates.push(done);
+  try {
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+    const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
+    const calls: any[] = []; const context = { messages: [] };
+    const before = retryWaits.length;
+    const controller = new AbortController();
+    let start: any, stream: any;
+    module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "5", ...privateAuth.environment },
+      async function* (_model: any, _ctx: any, options: any) {
+        calls.push(options);
+        yield { type: "start", partial: { content: [] } };
+        yield { type: "error", reason: "error", error: { errorMessage: "upstream 502 unreachable", content: [] } };
+      })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
+    start({}, { model, modelRegistry: { getAll: () => [] } });
+    const events: any[] = [];
+    const request = (async () => {
+      for await (const event of stream(model, context, { headers: {}, signal: controller.signal })) events.push(event);
+    })();
+    // 等到真的进入退避等待（假定时器已被调用且还没放行）。
+    for (let i = 0; i < 50 && retryWaits.length - before === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(retryWaits.length - before, 1, "第一次失败后应进入一次退避等待");
+    // 闸门保持关闭时取消：只有生产代码把 signal 传进等待，流才会自己结束。
+    controller.abort();
+    const settled = await Promise.race([
+      request.then(() => "ended" as const),
+      new Promise((resolve) => setTimeout(resolve, 2000)).then(() => "hung" as const),
+    ]);
+    assert.equal(settled, "ended", "取消必须真的打断退避等待，而不是等闸门放行");
+
+    assert.equal(calls.length, 1, "等待期间取消，不得再发第二次请求");
+    assert.equal(allowanceCalls.length, 1, "也不该再申请一次额度");
+    assert.equal(events.filter((event: any) => event.type === "error").length, 1, "只上报一个终态错误");
+  } finally {
+    delete (globalThis as any).__deepsonarRetryGate;
+    // 残留闸门必须放行，否则 pending 的等待会让用例进程挂着不退出。
+    for (const done of gates.splice(0)) done();
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
