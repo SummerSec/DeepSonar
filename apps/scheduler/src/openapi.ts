@@ -452,6 +452,14 @@ const OPS: Op[] = [
     tags: ["Runtime"],
   },
   {
+    method: "get",
+    path: "/workers/{id}/probe-state",
+    summary: "只读：该宿主探针轮次状态（当前令牌、已发起/未知时刻、停派状态），用于人工确认是否可解锁",
+    description: "仅未绑定项目的平台级 admin actor 可读取；项目限定 token 返回 403 PROJECT_SCOPE_FORBIDDEN 并写拒绝审计，宿主不存在返回 404 WORKER_NOT_FOUND。",
+    scope: "admin",
+    tags: ["Runtime"],
+  },
+  {
     method: "post",
     path: "/workers/register",
     summary: "Worker 持 bootstrap 与升级准入凭据注册；同 identity 重登记必须验证原节点 token 并保留租约",

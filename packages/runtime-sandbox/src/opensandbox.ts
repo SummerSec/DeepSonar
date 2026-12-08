@@ -70,7 +70,11 @@ export interface OpenSandboxCreateInput {
   env: Record<string, string>;
   metadata: Record<string, string>;
   resource: { cpu: string; memory: string; pids?: string };
-  timeoutSeconds: null;
+  /**
+   * 有限租期（秒）。业务沙箱传 null（由平台自己结算生命周期）；
+   * 探针必须给有限值，否则客户端拿不到句柄时宿主上的沙箱会一直留着。
+   */
+  timeoutSeconds: null | number;
   networkPolicy: { defaultAction: "deny" | "allow"; egress: Array<{ action: "allow" | "deny"; target: string }> };
   volumes: Array<{
     name: string;

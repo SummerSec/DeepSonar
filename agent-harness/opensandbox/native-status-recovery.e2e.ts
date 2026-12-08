@@ -257,7 +257,25 @@ try {
     await dispatcher.drainInFlight(90_000);
     return n;
   };
+  // #1339：注入的传输丢帧会按「不同任务」累计到宿主隔离里，上一轮的失败会暂停派发，
+  // 让下一轮拿不到容量。本 e2e 验证的是原生状态恢复，不是隔离口径，每轮开始前复位归因与停派。
+  const resetWorkerIsolation = async () => {
+    worker.resetWorkerPtyCircuitForTests();
+    await sql`UPDATE worker_nodes
+      SET dispatch_paused_at = NULL,
+          dispatch_pause_reason = NULL,
+          dispatch_resume_passes = 0,
+          dispatch_probe_started_at = NULL,
+          dispatch_probe_attempted_at = NULL,
+          dispatch_probe_unknown_at = NULL
+      WHERE dispatch_paused_at IS NOT NULL
+         OR dispatch_resume_passes <> 0
+         OR dispatch_probe_started_at IS NOT NULL
+         OR dispatch_probe_attempted_at IS NOT NULL
+         OR dispatch_probe_unknown_at IS NOT NULL`;
+  };
   for (const [cli, trigger] of [["pi", "重启"], ["claude-code", "重启"], ["pi", "运行期回收"]] as const) {
+    await resetWorkerIsolation();
     const job = await enqueue(cli);
     const start = modelCalls.length;
     injectDrop = true;
@@ -306,6 +324,7 @@ try {
   }
 
   for (const blocker of ["revoked", "cancelled", "unknown", "cleanup"] as const) {
+    await resetWorkerIsolation();
     const job = await enqueue("pi");
     injectDrop = true;
     rejectCleanup = blocker === "cleanup";

@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-05
+> 同步日期：2026-12-08
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面和 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -45,7 +45,7 @@ Fact 列表、详情和人工动作响应的只读 `usage` 投影分别描述用
 
 ## Management API
 
-Management API 面向用户、Web 和受信任自动化，包含项目/任务、Canvas、Job 控制、Finding/报告、设置、镜像、凭据、设备、Worker、导入导出、平台 claim、只读平台版本发现和审计等入口。管理员只读 `GET /platform/updates` 读取 catalog 同步路径最近一次写入的当前部署与 `platform` 信息比较结果；它不触发新的比较，也不执行升级、apply 或 rollback，项目 token 不能调用。管理 API token 以 hash/prefix 存储，明文只在创建或轮换时返回；token scope 与 path project scope 同时校验。Provider credential 与平台 API token 分离，凭据密文使用 nonce/auth tag 存储，常规 credential projection 不含 ciphertext；现有设置编辑契约允许特定 `settings_config` 字段携带账户配置值，因此该响应仍受管理 scope、审计和脱敏规则约束。Job snapshot 投影不携带长期 secret。
+Management API 面向用户、Web 和受信任自动化，包含项目/任务、Canvas、Job 控制、Finding/报告、设置、镜像、凭据、设备、Worker、导入导出、平台 claim、只读平台版本发现和审计等入口。管理员只读 `GET /platform/updates` 读取 catalog 同步路径最近一次写入的当前部署与 `platform` 信息比较结果；它不触发新的比较，也不执行升级、apply 或 rollback，项目 token 不能调用。管理员只读 `GET /workers/:id/probe-state`（#1339）返回指定宿主的探针轮次状态（`worker_id`、`check_token`、`probe_started_at`、`probe_attempted_at`、`probe_unknown_at`、`paused_at`、`pause_reason`、`resume_passes`），仅对未绑定项目的平台级 `admin` 开放：项目限定 token（即使持有 `admin` scope）返回 `403 PROJECT_SCOPE_FORBIDDEN` 并写入 `worker.probe_state` 拒绝审计，宿主不存在返回 `404 WORKER_NOT_FOUND`，且接口不提供解锁写入或凭据。管理 API token 以 hash/prefix 存储，明文只在创建或轮换时返回；token scope 与 path project scope 同时校验。Provider credential 与平台 API token 分离，凭据密文使用 nonce/auth tag 存储，常规 credential projection 不含 ciphertext；现有设置编辑契约允许特定 `settings_config` 字段携带账户配置值，因此该响应仍受管理 scope、审计和脱敏规则约束。Job snapshot 投影不携带长期 secret。
 
 项目 RoleConfig 写入拒绝 `agent_cli` / `model`，读取不暴露这两个字段；全局 CLI 接受 NULL 表示未指定偏好。项目 RoleConfig 导出不含这两项，导入含这两项（即使为 NULL）也拒绝；全局导入未指定 CLI 保持 NULL。项目 Agent 设置分别表达 CLI 和凭据白名单是否显式收紧，`credential_ids_configured` 区分未配置与空名单，设置读取不持久化凭据 ID。readiness 的检查项可携带与 Job 解析同源的 RepairFeedback；悬空/停用白名单要求管理员修复，不能通过 Agent 提交账号 ID 或 OCI 地址绕过（#757）。
 
@@ -455,7 +455,7 @@ FR-JOB-008 的手动恢复接口在人工等待期间优先返回当前请求的
 
 ## PTY 清理证据详情（#1143）
 
-GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项目归属权限，上限 64 条。它通过原 effect 的宿主审计引用读取精确进程终止、DELETE 与 sandbox 销毁结果。`host_kill_caller` 表示实际宿主调用来源，退出码未知保持 null。`connection_lifetime_ms` 记录 WebSocket 真正建立到**首次终止**的毫秒数：create/connect 阶段失败保持 null（不用 0 冒充），终止后的观察与清理等待不计入；落库只接受非负安全整数，其余（含旧记录、脏值）记 null（#1339）。`worker_id` 仅在持久化 `worker_sandbox_leases` 存在精确归属且格式合法时记录平台分配的 worker 节点 ID，无租约或 Kubernetes 模式诚实记 null（不从代理/API URL 猜测）；当同一已识别 worker 在短时间窗内连续出现连接后 PTY 流传输中断时，只做**按 worker 的归因与观测**：越过阈值仅在内存视图里标成 `open` 并写日志与指标，**不跳过、不重试、不隔离任何派发**（健康 worker 与未知宿主都不受影响，不改变已运行 Job 状态、放置或重放规则）；该指标只表示内存观测阈值被越过，不代表发生了真实隔离。字段与恢复限制见 [PTY 清理专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
+GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项目归属权限，上限 64 条。它通过原 effect 的宿主审计引用读取精确进程终止、DELETE 与 sandbox 销毁结果。`host_kill_caller` 表示实际宿主调用来源，退出码未知保持 null。`connection_lifetime_ms` 记录 WebSocket 真正建立到**首次终止**的毫秒数：create/connect 阶段失败保持 null（不用 0 冒充），终止后的观察与清理等待不计入；落库只接受非负安全整数，其余（含旧记录、脏值）记 null（#1339）。`worker_id` 仅在持久化 `worker_sandbox_leases` 存在精确归属且格式合法时记录平台分配的 worker 节点 ID，无租约或 Kubernetes 模式诚实记 null（不从代理/API URL 猜测）；当同一已识别 worker 在短时间窗内出现多个不同任务的连接后 PTY 流传输中断时，先在内存登记 `pending_check` 请求独立健康检查（不直接跳过派发，健康 worker 与未知宿主都不受影响，也不改变已运行 Job 状态、放置或重放规则），仅独立健康检查失败后才通过 `worker_nodes.dispatch_paused_at` 暂停向该宿主派新任务，详见[运行时视图](06-runtime-view.md#opensandbox-pty-退出与传输中断1088)。字段与恢复限制见 [PTY 清理专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
 
 
 ## 模型用量待确认投影（#1082）

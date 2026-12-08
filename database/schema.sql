@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 83);
+INSERT INTO schema_meta (id, version) VALUES ('global', 84);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2710,6 +2710,25 @@ CREATE TABLE worker_nodes (
   labels_json jsonb NOT NULL DEFAULT '{}'::jsonb,
   last_heartbeat_at timestamptz NOT NULL DEFAULT now(),
   last_dispatch_at timestamptz,
+  -- #1339：宿主级 PTY 检查失败暂停派发的持久状态。心跳不得清除它，
+  -- 只有连续通过且轮次令牌仍匹配的健康检查才能解除（见 registry.applyWorkerHealthCheck 的令牌 CAS）。
+  dispatch_paused_at timestamptz,
+  dispatch_pause_reason text,
+  -- #1339：解除停派需要连续通过的次数；被一次失败打断就清零。
+  dispatch_resume_passes integer NOT NULL DEFAULT 0 CHECK (dispatch_resume_passes >= 0),
+  -- #1339：检查轮次令牌。检查开始时读它，写回时用它做 CAS：期间任何状态变化都会让旧结果作废。
+  dispatch_check_token bigint NOT NULL DEFAULT 0 CHECK (dispatch_check_token >= 0),
+  -- #1339：探针租约。领取成功才允许建探测沙箱；租约过期后别的副本可以接手。
+  dispatch_probe_started_at timestamptz,
+  -- #1339：已发出创建请求的时刻（建沙箱前先落这笔，才挡得住「发出去就崩」的副本切换）。
+  -- 有值且没有终态，租约过期也不允许别的副本接手。
+  dispatch_probe_attempted_at timestamptz,
+  -- #1339：创建结果未知（回执丢失、复查失败）后置位。宿主给出结束证据前不再自动建探针，
+  -- 跨副本、跨重启可见；清空需要人工/维护流程按轮次令牌显式操作（clearWorkerProbeUnknown）。
+  dispatch_probe_unknown_at timestamptz,
+  -- #1339：最早允许下一次复检的时刻。写入后由领取条件强制，跨副本、跨重启可见：
+  -- 连续两次通过之间至少隔一个最小复检间隔，不会被另一个副本的计时器立刻再探一次。
+  dispatch_reprobe_after timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT worker_nodes_id_check CHECK (id ~ '^[a-zA-Z0-9._:-]{1,64}$'),

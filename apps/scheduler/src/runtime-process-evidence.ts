@@ -70,6 +70,7 @@ export async function recordRuntimeProcessEvidence(db: typeof sql, scope: Scope,
       sandbox_id: scope.sandboxId, worker_id: workerId, effect_id: effect.effect_id, process_sequence: observation.process_sequence,
       process_id: observation.process_id, observed_at: new Date().toISOString(), ...diagnostic };
     assertBoundedJson(after, "runtime process evidence", 4096);
+    // SAFETY: tx 是 postgres.js 在同一连接上开启的事务句柄，签名等价于 sql；强转只为复用同一事务写审计。
     const id = await recordDurableSystemAudit({ action: "job.runtime_process", projectId: String(job.project_id),
       resourceType: "job", resourceId: scope.jobId, after }, tx as unknown as typeof sql);
     await tx`UPDATE job_attempt_effects SET intent_json=intent_json || ${tx.json({ host_process_audits:
@@ -80,7 +81,8 @@ export async function recordRuntimeProcessEvidence(db: typeof sql, scope: Scope,
   if (recorded.recorded) {
     inc("deepsonar_runtime_process_terminations_total", { termination: d.termination,
       caller: diagnostic.host_kill_caller ?? "none", cleanup: cleanup?.outcome ?? "unobserved" });
-    workerPtyCircuit.recordObservation(recorded.workerId, observation);
+    // #1339：带上本次观测的 Job，才能按「不同任务」计数；同一任务反复断连不请求检查。
+    workerPtyCircuit.recordObservation(recorded.workerId, observation, Date.now(), scope.jobId);
   }
 }
 
