@@ -509,6 +509,55 @@ test("#1476 退避等待期间取消就不再发下一次请求", async () => {
   }
 });
 
+test("#1476 第二次准入被拒时不再发出第二次请求", async () => {
+  const module = await load();
+  let allowanceCalls = 0;
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
+    if (req.url === "/gateway/_allowance") {
+      allowanceCalls += 1;
+      if (allowanceCalls === 1) {
+        res.writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ remaining_tokens: 100, policy_required: true }));
+        return;
+      }
+      // 第二次准入：额度已耗尽，属终态拒绝。
+      res.writeHead(429, { "content-type": "application/json" })
+        .end(JSON.stringify({ error: { type: "JOB_TOKEN_EXHAUSTED" } }));
+      return;
+    }
+    assert.match(req.url ?? "", /^\/gateway\/_settlement\//u);
+    // 第一次失败后网关证明原请求没开始，因此允许尝试重试；重试卡在准入门。
+    res.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ status: "not_started", reason: "gateway_transient" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+    const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
+    const calls: any[] = []; const context = { messages: [] };
+    const before = retryWaits.length;
+    let start: any, stream: any;
+    module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "5", ...privateAuth.environment },
+      async function* (_model: any, _ctx: any, options: any) {
+        calls.push(options);
+        yield { type: "start", partial: { content: [] } };
+        yield { type: "error", reason: "error", error: { errorMessage: "upstream 502 unreachable", content: [] } };
+      })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
+    start({}, { model, modelRegistry: { getAll: () => [] } });
+    const events: any[] = [];
+    for await (const event of stream(model, context, { headers: {} })) events.push(event);
+
+    assert.equal(calls.length, 1, "第二次准入被拒，SDK 只发送过一次");
+    assert.equal(allowanceCalls, 2, "第一次发送前申请一次，重试前再申请一次");
+    assert.equal(retryWaits.length - before, 1, "第一次失败后进入过一次退避");
+    assert.equal(events.filter((event: any) => event.type === "error").length, 1, "只上报一个终态错误");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 test("#1476 显式配置 30 次总尝试：退避封顶、逐次准入、结算请求 ID 全链唯一且逐次指向前一次", async () => {
   const module = await load();
   const allowanceCalls: string[] = [];
