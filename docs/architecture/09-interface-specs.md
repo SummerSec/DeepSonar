@@ -455,7 +455,7 @@ FR-JOB-008 的手动恢复接口在人工等待期间优先返回当前请求的
 
 ## PTY 清理证据详情（#1143）
 
-GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项目归属权限，上限 64 条。它通过原 effect 的宿主审计引用读取精确进程终止、DELETE 与 sandbox 销毁结果。`host_kill_caller` 表示实际宿主调用来源，退出码未知保持 null。`connection_lifetime_ms` 记录 WebSocket 真正建立到**首次终止**的毫秒数：create/connect 阶段失败保持 null（不用 0 冒充），终止后的观察与清理等待不计入；落库只接受非负安全整数，其余（含旧记录、脏值）记 null（#1339）。`worker_id` 仅在持久化 `worker_sandbox_leases` 存在精确归属且格式合法时记录平台分配的 worker 节点 ID，无租约或 Kubernetes 模式诚实记 null（不从代理/API URL 猜测）；当同一已识别 worker 在短时间窗内连续出现连接后 PTY 流传输中断时，只做**按 worker 的归因与观测**：越过阈值仅在内存视图里标成 `open` 并写日志与指标，**不跳过、不重试、不隔离任何派发**（健康 worker 与未知宿主都不受影响，不改变已运行 Job 状态、放置或重放规则）；该指标只表示内存观测阈值被越过，不代表发生了真实隔离。字段与恢复限制见 [PTY 清理专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
+GET `/jobs/{id}` 增加可选 `process_diagnostics`，沿用 `tasks:read` 与项目归属权限，上限 64 条。它通过原 effect 的宿主审计引用读取精确进程终止、DELETE 与 sandbox 销毁结果。`host_kill_caller` 表示实际宿主调用来源，退出码未知保持 null。`connection_lifetime_ms` 记录 WebSocket 真正建立到**首次终止**的毫秒数：create/connect 阶段失败保持 null（不用 0 冒充），终止后的观察与清理等待不计入；落库只接受非负安全整数，其余（含旧记录、脏值）记 null（#1339）。`worker_id` 仅在持久化 `worker_sandbox_leases` 存在精确归属且格式合法时记录平台分配的 worker 节点 ID，无租约或 Kubernetes 模式诚实记 null（不从代理/API URL 猜测）；当同一已识别 worker 在短时间窗内出现多个不同任务的连接后 PTY 流传输中断时，先在内存登记 `pending_check` 请求独立健康检查（不直接跳过派发，健康 worker 与未知宿主都不受影响，也不改变已运行 Job 状态、放置或重放规则），仅独立健康检查失败后才通过 `worker_nodes.dispatch_paused_at` 暂停向该宿主派新任务，详见[运行时视图](06-runtime-view.md#opensandbox-pty-退出与传输中断1088)。字段与恢复限制见 [PTY 清理专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)，最终 SHA Actions 待验。
 
 
 ## 模型用量待确认投影（#1082）
