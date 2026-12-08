@@ -393,6 +393,65 @@ test("main recovery buffers only an empty failed generation and requires the aut
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
   }
 });
+test("#1476 默认 30 次重试：退避封顶、逐次准入、每次结算盯住前一个请求 ID", async () => {
+  const module = await load();
+  const allowanceCalls: string[] = [];
+  const settlementIds: string[] = [];
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
+    if (req.url === "/gateway/_allowance") {
+      allowanceCalls.push(req.url);
+      res.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ remaining_tokens: 100, policy_required: true }));
+      return;
+    }
+    const match = /^\/gateway\/_settlement\/([0-9a-f-]{36})$/u.exec(req.url ?? "");
+    assert.ok(match, `结算探测必须带前一个请求 ID，实际 ${req.url}`);
+    settlementIds.push(match![1]!);
+    res.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ status: "not_started", reason: "gateway_transient" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+    const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
+    const calls: any[] = []; const context = { messages: [] };
+    const before = retryWaits.length;
+    let start: any, stream: any;
+    module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "30", ...privateAuth.environment },
+      async function* (_model: any, _ctx: any, options: any) {
+        calls.push(options);
+        yield { type: "start", partial: { content: [] } };
+        yield { type: "error", reason: "error", error: { errorMessage: "upstream 502 unreachable", content: [] } };
+      })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
+    start({}, { model, modelRegistry: { getAll: () => [] } });
+    const events: any[] = [];
+    for await (const event of stream(model, context, { headers: {} })) events.push(event);
+
+    const waits = retryWaits.slice(before);
+    assert.equal(calls.length, 30, "配置 30 次尝试就发 30 次请求");
+    assert.equal(allowanceCalls.length, 30, "每次重试都重新申请额度");
+    assert.equal(settlementIds.length, 29, "每次重试前都向网关确认原请求没开始");
+    assert.equal(waits.length, 29);
+    assert.equal(waits[0], 100);
+    assert.equal(waits[9], 60_000, "第 10 次起就到上限");
+    assert.equal(Math.max(...waits), MODEL_RETRY_MAX_DELAY_MS, "任何一次等待都不得超过 60 秒");
+    for (let index = 1; index < waits.length; index += 1) {
+      assert.ok(waits[index]! >= waits[index - 1]!, `退避不得回退：${waits}`);
+    }
+    for (let index = 1; index < calls.length; index += 1) {
+      assert.equal(calls[index].headers["x-deepsonar-retry-of"], calls[index - 1].headers["x-deepsonar-request-id"],
+        "每次重试都指向它替代的那次请求");
+      assert.notEqual(calls[index].headers["x-deepsonar-request-id"], calls[index - 1].headers["x-deepsonar-request-id"]);
+    }
+    for (let index = 0; index < settlementIds.length; index += 1) {
+      assert.equal(settlementIds[index], calls[index].headers["x-deepsonar-request-id"],
+        "结算探测必须盯住刚刚失败的那次请求");
+    }
+    assert.equal(events.filter(event => event.type === "error").length, 1, "最终只上报一个终态错误");
+  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
 test("clamp 解析按镜像布局选择 pi-ai 根：kali 嵌套优先、base 平铺兜底（#1069 评审 P1）", async () => {
   const source = PI_MAIN_REQUEST_BUDGET_SOURCE;
   const snippet = source.slice(source.indexOf("// Resolve the SDK's declared public export"), source.indexOf("let contextClamp;"));
