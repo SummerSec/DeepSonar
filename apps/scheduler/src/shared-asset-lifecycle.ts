@@ -7,6 +7,50 @@ const DOCKER_ALLOCATION_ACTION = "shared_assets.allocate_docker_volume";
 type ScannedVolume = { generation?: string; allocationReceipt?: string };
 
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RECEIPT_ID_RE = /^[1-9]\d{0,18}$/;
+const MAX_PG_BIGINT = 9223372036854775807n;
+
+export function isCanonicalSharedAssetId(value: string): boolean {
+  return ID_RE.test(value);
+}
+
+function normalizeRecordedVolumeReceipt(
+  jobId: string,
+  volume: ScannedVolume,
+): { jobId: string; generation: string; allocationReceipt: string } | null {
+  const { generation, allocationReceipt } = volume;
+  if (!ID_RE.test(jobId) || !generation || !ID_RE.test(generation)
+    || !allocationReceipt || !RECEIPT_ID_RE.test(allocationReceipt)
+    || BigInt(allocationReceipt) > MAX_PG_BIGINT) {
+    return null;
+  }
+  return {
+    jobId: jobId.toLowerCase(),
+    generation: generation.toLowerCase(),
+    allocationReceipt,
+  };
+}
+
+/**
+ * Read-only receipt ownership verification shared by metrics classification and
+ * aligned with locked `ownsRecordedVolume` semantics (never authorizes deletion alone).
+ */
+export async function verifyRecordedVolumeAllocation(
+  input: { jobId: string; generation?: string; allocationReceipt?: string },
+  // SAFETY: postgres.js sql exposes the same tagged-template query interface.
+  query: SharedAssetLifecycleSession["query"] = sql as unknown as SharedAssetLifecycleSession["query"],
+): Promise<boolean> {
+  const normalized = normalizeRecordedVolumeReceipt(input.jobId, input);
+  if (!normalized) return false;
+  const [row] = await query`
+    SELECT EXISTS (
+      SELECT 1 FROM audit_logs WHERE id = ${normalized.allocationReceipt}::bigint
+        AND actor_type = 'internal' AND actor_id = 'scheduler' AND action = ${DOCKER_ALLOCATION_ACTION}
+        AND result = 'ok' AND resource_type = 'job' AND resource_id = ${normalized.jobId}
+        AND after_json->>'generation' = ${normalized.generation}
+    ) AS owned`;
+  return row?.owned === true;
+}
 export const SHARED_ASSET_LOCK_TIMEOUT_MS = 60_000;
 type Operation = "prepare" | "cleanup";
 type Conflict = "lock_timeout" | "lock_lost" | "stale_attempt" | "active_attempt" | "unknown_owner";
@@ -164,16 +208,14 @@ async function acquireLock(scope: SharedAssetLifecycleScope, operation: Operatio
         conflict(scope, operation, "lock_lost");
         throw new SharedAssetLifecycleConflictError("lock_lost");
       }
-      const { generation, allocationReceipt } = volume;
-      if (!generation || !ID_RE.test(generation) || !allocationReceipt || !/^[1-9]\d{0,18}$/.test(allocationReceipt)
-        || BigInt(allocationReceipt) > 9223372036854775807n) return false;
-      const canonicalGeneration = generation.toLowerCase();
+      const normalized = normalizeRecordedVolumeReceipt(scope.jobId, volume);
+      if (!normalized) return false;
       const [row] = await session.query`
         SELECT pg_backend_pid() AS backend_pid, EXISTS (
-          SELECT 1 FROM audit_logs WHERE id = ${allocationReceipt}::bigint
+          SELECT 1 FROM audit_logs WHERE id = ${normalized.allocationReceipt}::bigint
             AND actor_type = 'internal' AND actor_id = 'scheduler' AND action = ${DOCKER_ALLOCATION_ACTION}
-            AND result = 'ok' AND resource_type = 'job' AND resource_id = ${scope.jobId}
-            AND after_json->>'generation' = ${canonicalGeneration}
+            AND result = 'ok' AND resource_type = 'job' AND resource_id = ${normalized.jobId}
+            AND after_json->>'generation' = ${normalized.generation}
         ) AS owned`;
       if (!row || row.backend_pid !== backendPid) {
         conflict(scope, operation, "lock_lost");

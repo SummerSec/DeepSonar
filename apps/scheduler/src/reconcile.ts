@@ -1,4 +1,4 @@
-import { isManagedRuntimeResource } from "@deepsonar/runtime-sandbox";
+import { isManagedRuntimeResource, type ManagedSharedAssetVolume } from "@deepsonar/runtime-sandbox";
 import { sharedAssetsVolumeManager, runner } from "./runtime.js";
 import { sql } from "./db.js";
 import { withOperationConflictRetry } from "./db-conflict-retry.js";
@@ -13,7 +13,13 @@ import {
 import { finalizeReportJob } from "./report.js";
 import { config } from "./config.js";
 import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
-import { cleanupSharedAssetsForJob, cleanupScannedSharedAssetsForJob, cleanupSandboxResourceForJob } from "./shared-asset-lifecycle.js";
+import {
+  cleanupSharedAssetsForJob,
+  cleanupScannedSharedAssetsForJob,
+  cleanupSandboxResourceForJob,
+  isCanonicalSharedAssetId,
+  verifyRecordedVolumeAllocation,
+} from "./shared-asset-lifecycle.js";
 import { releaseOrphanSandboxLeases } from "./domains/worker-nodes/registry.js";
 import { recoverPlatformStatusSummaries } from "./domains/job-lifecycle/platform-status-summary.js";
 import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-status-recovery.js";
@@ -155,29 +161,96 @@ export async function reconcileOnBoot(): Promise<void> {
   }
 }
 
-async function refreshSharedAssetsOrphanMetrics(): Promise<void> {
-  const activeJobs = await sql<Array<{ id: string }>>`
-    SELECT id FROM jobs
-     WHERE status IN ('pending','claimed','provisioning','running','waiting_human')`;
-  const activeJobIds = new Set(activeJobs.map((job) => String(job.id).toLowerCase()));
-  const remainingOrphans = (await sharedAssetsVolumeManager.listManaged())
+export interface SharedAssetsOrphanMetricsDependencies {
+  loadActiveJobIds: () => Promise<Set<string>>;
+  listManagedVolumes: () => Promise<ManagedSharedAssetVolume[]>;
+  hasJobRow: (jobId: string) => Promise<boolean>;
+  verifyVolumeReceipt: (volume: { jobId: string; generation?: string; allocationReceipt?: string }) => Promise<boolean>;
+  now?: () => number;
+}
+
+export interface SharedAssetsOrphanMetricsSummary {
+  total: number;
+  reclaimable: number;
+  untracked: number;
+  conflict: number;
+  reclaimableAgeSeconds: number;
+  untrackedAgeSeconds: number;
+  conflictAgeSeconds: number;
+}
+
+function defaultOrphanMetricsDependencies(): SharedAssetsOrphanMetricsDependencies {
+  return {
+    loadActiveJobIds: async () => {
+      const activeJobs = await sql<Array<{ id: string }>>`
+        SELECT id FROM jobs
+         WHERE status IN ('pending','claimed','provisioning','running','waiting_human')`;
+      return new Set(activeJobs.map((job) => String(job.id).toLowerCase()));
+    },
+    listManagedVolumes: () => sharedAssetsVolumeManager.listManaged(),
+    hasJobRow: async (jobId) => {
+      if (!isCanonicalSharedAssetId(jobId)) return false;
+      const [row] = await sql<Array<{ exists: boolean }>>`
+        SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ${jobId.toLowerCase()}::uuid) AS exists`;
+      return row?.exists === true;
+    },
+    verifyVolumeReceipt: (volume) => verifyRecordedVolumeAllocation(volume),
+    now: () => Date.now(),
+  };
+}
+
+/**
+ * Refresh orphan shared-assets volume gauges using the same read-only DB ownership
+ * checks as scanned cleanup:
+ * - `reclaimable`: verified local allocation receipt in `audit_logs`, or absent receipt with a local non-active `jobs` row
+ * - `untracked`: absent receipt and absent `jobs` row (legacy/external volumes retained for manual inspection)
+ * - `conflict`: carries an allocation receipt label that fails local `audit_logs` verification (rejected by cleanup)
+ */
+export async function refreshSharedAssetsOrphanMetrics(
+  dependencies: SharedAssetsOrphanMetricsDependencies = defaultOrphanMetricsDependencies(),
+): Promise<SharedAssetsOrphanMetricsSummary> {
+  const activeJobIds = await dependencies.loadActiveJobIds();
+  const remainingOrphans = (await dependencies.listManagedVolumes())
     .filter((volume) => !activeJobIds.has(volume.jobId.toLowerCase()));
-  const now = Date.now();
+  const now = (dependencies.now ?? Date.now)();
   const oldestAgeSeconds = (volumes: Array<{ createdAt?: string }>) => volumes.reduce((maximum, volume) => {
     if (!volume.createdAt) return maximum;
     const createdAt = Date.parse(volume.createdAt);
     if (!Number.isFinite(createdAt)) return maximum;
     return Math.max(maximum, (now - createdAt) / 1_000);
   }, 0);
-  // 有回执的才可能自动回收；没有回执的只能人工核对（刻意保留的历史卷会一直在这里）。
-  // 两类分开计数与计时，回收告警不会被旧的历史卷一直顶住。
-  const reclaimable = remainingOrphans.filter((volume) => volume.allocationReceipt !== undefined);
-  const untracked = remainingOrphans.filter((volume) => volume.allocationReceipt === undefined);
+  const reclaimable: ManagedSharedAssetVolume[] = [];
+  const untracked: ManagedSharedAssetVolume[] = [];
+  const conflict: ManagedSharedAssetVolume[] = [];
+  for (const volume of remainingOrphans) {
+    if (volume.allocationReceipt !== undefined) {
+      if (await dependencies.verifyVolumeReceipt(volume)) reclaimable.push(volume);
+      else conflict.push(volume);
+    } else if (await dependencies.hasJobRow(volume.jobId)) {
+      reclaimable.push(volume);
+    } else {
+      untracked.push(volume);
+    }
+  }
+  const reclaimableAgeSeconds = Math.max(0, oldestAgeSeconds(reclaimable));
+  const untrackedAgeSeconds = Math.max(0, oldestAgeSeconds(untracked));
+  const conflictAgeSeconds = Math.max(0, oldestAgeSeconds(conflict));
   setGauge("deepsonar_shared_assets_orphan_volumes", remainingOrphans.length);
   setGauge("deepsonar_shared_assets_orphan_volumes_reclaimable", reclaimable.length);
   setGauge("deepsonar_shared_assets_orphan_volumes_untracked", untracked.length);
-  setGauge("deepsonar_shared_assets_orphan_volume_age_seconds", Math.max(0, oldestAgeSeconds(reclaimable)));
-  setGauge("deepsonar_shared_assets_orphan_untracked_age_seconds", Math.max(0, oldestAgeSeconds(untracked)));
+  setGauge("deepsonar_shared_assets_orphan_volumes_conflict", conflict.length);
+  setGauge("deepsonar_shared_assets_orphan_volume_age_seconds", reclaimableAgeSeconds);
+  setGauge("deepsonar_shared_assets_orphan_untracked_age_seconds", untrackedAgeSeconds);
+  setGauge("deepsonar_shared_assets_orphan_conflict_age_seconds", conflictAgeSeconds);
+  return {
+    total: remainingOrphans.length,
+    reclaimable: reclaimable.length,
+    untracked: untracked.length,
+    conflict: conflict.length,
+    reclaimableAgeSeconds,
+    untrackedAgeSeconds,
+    conflictAgeSeconds,
+  };
 }
 
 /**
