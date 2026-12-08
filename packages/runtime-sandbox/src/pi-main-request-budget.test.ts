@@ -393,6 +393,58 @@ test("main recovery buffers only an empty failed generation and requires the aut
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
   }
 });
+test("#1476 第二次失败后拿不到「原请求未开始」的证据就停手，不发第三次", async () => {
+  const module = await load();
+  const allowanceCalls: string[] = [];
+  const settlementIds: string[] = [];
+  let settlementRounds = 0;
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
+    if (req.url === "/gateway/_allowance") {
+      allowanceCalls.push(req.url);
+      res.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ remaining_tokens: 100, policy_required: true }));
+      return;
+    }
+    const match = /^\/gateway\/_settlement\/([0-9a-f-]{36})$/u.exec(req.url ?? "");
+    assert.ok(match, `结算探测必须带前一个请求 ID，实际 ${req.url}`);
+    settlementIds.push(match![1]!);
+    settlementRounds += 1;
+    // 第 1 次：网关证明原请求没开始 → 允许重试；第 2 次：没有证据 → 必须停手。
+    const transient = settlementRounds === 1;
+    res.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify(transient ? { status: "not_started", reason: "gateway_transient" } : { status: "unknown" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+    const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
+    const calls: any[] = []; const context = { messages: [] };
+    const before = retryWaits.length;
+    let start: any, stream: any;
+    module.createPiMainRequestBudgetExtension({ DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "5", ...privateAuth.environment },
+      async function* (_model: any, _ctx: any, options: any) {
+        calls.push(options);
+        yield { type: "start", partial: { content: [] } };
+        yield { type: "error", reason: "error", error: { errorMessage: "upstream 502 unreachable", content: [] } };
+      })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
+    start({}, { model, modelRegistry: { getAll: () => [] } });
+    const events: any[] = [];
+    for await (const event of stream(model, context, { headers: {} })) events.push(event);
+
+    assert.equal(calls.length, 2, "第二次结算拿不到「原请求未开始」就必须停手，不能发第三次");
+    assert.equal(allowanceCalls.length, 2, "两次发送各自申请一次额度");
+    assert.equal(settlementIds.length, 2, "两次失败各做一次结算探测");
+    assert.equal(settlementIds[0], calls[0]!.headers["x-deepsonar-request-id"], "第一次探测盯住第一次发送");
+    assert.equal(settlementIds[1], calls[1]!.headers["x-deepsonar-request-id"], "第二次探测必须盯住第二次发送，不能沿用上一轮");
+    assert.equal(retryWaits.slice(before).length, 1, "只有第一次失败后允许退避");
+    assert.equal(events.filter((event: any) => event.type === "error").length, 1, "只上报一个终态错误");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 test("#1476 显式配置 30 次总尝试：退避封顶、逐次准入、结算请求 ID 全链唯一且逐次指向前一次", async () => {
   const module = await load();
   const allowanceCalls: string[] = [];
