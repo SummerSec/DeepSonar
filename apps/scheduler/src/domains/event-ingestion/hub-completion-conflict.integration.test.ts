@@ -77,7 +77,9 @@ if (!testDatabaseUrl) {
         }),
         (error: unknown) => error instanceof ControlInputError
           && error.code === "invalid_payload"
-          && error.path === "intents.0.prompt",
+          // apply 阶段和其他 intent 校验一致，用 intents.<field>（preflight 才带下标）。
+          && error.path === "intents.prompt"
+          && /完成信号/u.test(error.message),
       );
       assert.equal(await workerCount(conflicted), 0, "拒绝冲突指令后不得创建 Worker");
 
@@ -91,6 +93,7 @@ if (!testDatabaseUrl) {
           && error.code === "invalid_payload"
           && error.path === "intents.0.role_prompt",
       );
+      assert.equal(await workerCount(roleConflicted), 0, "role_prompt 冲突同样不得创建 Worker");
 
       // 3) 正常指令（包括「禁止跳过完成信号」这类要求正常完成的句子）照常创建 Worker。
       const normal = await makeHubJob();
