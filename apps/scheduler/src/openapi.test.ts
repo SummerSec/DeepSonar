@@ -21,6 +21,14 @@ test("Job detail documents a nullable durable human request outside event paging
   assert.match(operation.description, /首批 50 条事件/);
 });
 
+test("Job detail declares the nullable per-attempt recovery values returned by the device projection", () => {
+  const paths = buildOpenApiDocument().paths as Record<string, Record<string, any>>;
+  const detail = paths["/jobs/{id}"].get.responses["200"].content["application/json"].schema;
+  const recovery = detail.properties.device_binding.properties.attempts.items.properties.recovery;
+  assert.equal(recovery.nullable, true);
+  assert.deepEqual(recovery.enum, ["auto_provision_retry", "manual_rerun", "none", "unknown", null]);
+});
+
 test("canvas delta OpenAPI exposes a required since query parameter", () => {
   const document = buildOpenApiDocument();
   const operation = (document.paths as Record<string, Record<string, unknown>>)["/canvases/{id}/delta"]?.get as Record<string, unknown>;

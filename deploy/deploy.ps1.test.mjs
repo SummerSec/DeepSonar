@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { findPowerShell as firstPwsh, spawnPowerShellSync as spawnSync } from "./powershell-test-host.mjs";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,33 @@ test("deploy.ps1 stays ASCII-only (no smart quotes or fullwidth punctuation)", (
   assert.match(text, /^[\t\n\r\x20-\x7e]+$/, "deploy.ps1 body must be ASCII so code pages cannot break parsing");
   const hit = SMART_OR_FULLWIDTH.exec(text);
   assert.equal(hit, null, hit ? `fragile punctuation at index ${hit.index}: ${JSON.stringify(hit[0])}` : "");
+});
+
+test("only `up` rewrites the OpenSandbox runtime config (#1474 review)", () => {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(3));
+  // 生成函数只允许在 up 分支被调用；查询/停机命令不得改写磁盘上的运行配置。
+  const calls = text.match(/Initialize-OpenSandboxRuntimeConfig/g) ?? [];
+  assert.equal(calls.length, 2, "one definition + one call inside the up branch");
+  const upIndex = text.indexOf('"up" {');
+  assert.ok(upIndex > 0, "up branch exists");
+  const callIndex = text.search(/Initialize-OpenSandboxRuntimeConfig\r?\n/u);
+  assert.ok(callIndex > upIndex, "the call sits inside the up branch");
+  // 旧实现会先删掉正在被容器挂载的文件；现在交给 apply-port-range 写带范围的新文件。
+  assert.doesNotMatch(text, /Remove-Item \$runtimeConfig/);
+  assert.match(text, /opensandbox\/apply-port-range\.mjs\"\) prepare/);
+  assert.match(text, /Test-OpenSandboxPortRange/);
+  assert.match(text, /\$env:OPENSANDBOX_CONFIG_FILE = \$script:OpenSandboxRangeConfig/);
+
+  // deploy.sh 同一契约：生成只在 up 分支调用，并复用同一个脚本做应用与核对。
+  const sh = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "deploy.sh"), "utf8");
+  assert.equal((sh.match(/prepare_opensandbox_runtime_config/g) ?? []).length, 2, "one definition + one call");
+  const shUp = sh.indexOf("  up)");
+  assert.ok(shUp > 0, "up branch exists");
+  assert.ok(sh.search(/prepare_opensandbox_runtime_config\r?\n/u) > shUp, "the call sits inside the up branch");
+  assert.doesNotMatch(sh, /rm -f "\$_os_runtime"/);
+  assert.match(sh, /apply-port-range\.mjs" prepare/);
+  assert.match(sh, /apply-port-range\.mjs" verify/);
+  assert.match(sh, /OPENSANDBOX_CONFIG_FILE="\$_os_path"/);
 });
 
 test("deploy.ps1 pins platform images by digest and never derives a platform tag (#740)", () => {
@@ -102,6 +129,36 @@ $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.Fun
   assert.equal(result.status, 0, result.stdout + result.stderr + String(result.error ?? ""));
   return result;
 }
+
+test("PowerShell up stops on an unknown mount and keeps an existing custom bind source verbatim", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-range-entry-"));
+  try {
+    mkdirSync(join(dir, "opensandbox"));
+    const retained = join(dir, "custom config.toml");
+    writeFileSync(retained, "");
+    writeFileSync(join(dir, "opensandbox", "apply-port-range.mjs"), `
+      if (process.env.DS_RANGE_FAIL === "1") process.exit(1);
+      console.log(process.env.DS_RANGE_PATH);
+    `);
+    runFunctions(t, `
+$DeployDir=$env:DS_RANGE_DIR
+$EnvFile=Join-Path $DeployDir ".env"
+$openSandboxOverlay=$true
+$Mode="real"
+$env:DS_RANGE_FAIL="1"
+$blocked=$false
+try { Initialize-OpenSandboxRuntimeConfig } catch { $blocked=$true }
+if (-not $blocked) { throw "compose would have continued after a failed inspection" }
+$env:DS_RANGE_FAIL="0"
+Initialize-OpenSandboxRuntimeConfig
+if ($env:OPENSANDBOX_CONFIG_FILE -ne $env:DS_RANGE_PATH) { throw "existing bind source lost" }
+$env:DS_RANGE_FAIL="1"
+$blocked=$false
+try { Test-OpenSandboxPortRange } catch { $blocked=$true }
+if (-not $blocked) { throw "custom mount verification failure ignored" }
+`, { env: { ...process.env, DS_RANGE_DIR: dir, DS_RANGE_PATH: retained } });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("PowerShell entry rejects live-only, malformed and string-valued readiness", (t) => {
   runFunctions(t, `
@@ -261,11 +318,16 @@ test("deploy.ps1 forwards -RegistryChannel to the Node upgrade CLI", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ds-pwsh-registry-"));
   const capture = join(dir, "node args.bin");
   try {
-    writeFileSync(join(dir, "node"), `#!/bin/sh
+    if (process.platform === "win32") {
+      writeFileSync(join(dir, "capture.cjs"), 'require("node:fs").writeFileSync(process.env.ARG_CAPTURE_FILE, process.argv.slice(2).join("\\0") + "\\0");');
+      writeFileSync(join(dir, "node.cmd"), `@"${process.execPath}" "%~dp0capture.cjs" %*\r\n`);
+    } else {
+      writeFileSync(join(dir, "node"), `#!/bin/sh
 printf '%s\\0' "$@" > "$ARG_CAPTURE_FILE"
 exit 0
 `, { mode: 0o755 });
-    const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, ARG_CAPTURE_FILE: capture };
+    }
+    const env = { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, ARG_CAPTURE_FILE: capture };
     const run = extra => spawnSync(pwsh, ["-NoProfile", "-File", scriptPath, "upgrade", "check", ...extra], { env, encoding: "utf8", timeout: 30_000 });
 
     const explicit = run(["-RegistryChannel", "dockerhub"]);

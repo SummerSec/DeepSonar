@@ -27,3 +27,7 @@ agent-harness/dsh-runtime/deepsonar-private-reader.mjs
 
 # 依赖目录；同时覆盖被误提交的 node_modules 符号链接（不带斜杠才匹配文件/链接）
 node_modules
+
+# Generated per-host: Windows egress port range (#349).
+deploy/opensandbox/config.runtime.toml
+deploy/opensandbox/config.runtime-*.toml

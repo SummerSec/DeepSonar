@@ -561,6 +561,42 @@ function Pull-OfficialSilo {
   if ($LASTEXITCODE -ne 0) { throw "Failed to pull SILO_IMAGE: $fallback" }
 }
 
+# #349: only `up` rewrites the OpenSandbox runtime config. status/logs/check/down are
+# read-only or stop commands and must never touch config.runtime.toml on disk.
+function Initialize-OpenSandboxRuntimeConfig {
+  if (-not $openSandboxOverlay) { return }
+  if ($Mode -ne "real") { return }
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) {
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { throw "OpenSandbox config check requires Node.js" }
+    return
+  }
+  $script:OpenSandboxContainer = Get-EffectiveEnvValue "OPEN_SANDBOX_CONTAINER_NAME"
+  if (-not $script:OpenSandboxContainer) { $script:OpenSandboxContainer = "deepsonar-opensandbox" }
+  $out = & $node.Source (Join-Path $DeployDir "opensandbox/apply-port-range.mjs") prepare `
+    --config (Join-Path $DeployDir "opensandbox/config.toml") `
+    --output-dir (Join-Path $DeployDir "opensandbox") --container $script:OpenSandboxContainer
+  if ($LASTEXITCODE -ne 0) { throw "OpenSandbox config mount check failed" }
+  if ($out) {
+    $script:OpenSandboxRangeConfig = ([string]$out).Trim()
+    if (-not (Test-Path -LiteralPath $script:OpenSandboxRangeConfig -PathType Leaf)) {
+      throw "Cannot reuse OpenSandbox bind source: $script:OpenSandboxRangeConfig"
+    }
+    $env:OPENSANDBOX_CONFIG_FILE = $script:OpenSandboxRangeConfig
+  }
+}
+
+# #1474: prove the running container mounts the new file and reads the new range.
+function Test-OpenSandboxPortRange {
+  if (-not $script:OpenSandboxRangeConfig) { return }
+  if (-not (Test-Path -LiteralPath $script:OpenSandboxRangeConfig -PathType Leaf)) { throw "OpenSandbox bind source disappeared" }
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) { throw "OpenSandbox config verification requires Node.js" }
+  & $node.Source (Join-Path $DeployDir "opensandbox/apply-port-range.mjs") verify `
+    --path $script:OpenSandboxRangeConfig --container $script:OpenSandboxContainer
+  if ($LASTEXITCODE -ne 0) { throw "OpenSandbox port range verification failed" }
+}
+
 function Pull-AppImages {
   Write-Host "[deploy] Pulling platform images by immutable digest (DEEPSONAR_VERSION=$(Get-EffectiveEnvValue 'DEEPSONAR_VERSION'))"
   foreach ($ref in (Get-PlatformImageRefs)) {
@@ -633,6 +669,7 @@ try {
       Write-Host "[deploy] Services stopped; database and blob volumes were preserved." -ForegroundColor Yellow
     }
     "up" {
+      Initialize-OpenSandboxRuntimeConfig
       & docker @ComposeArgs config --quiet
       if ($LASTEXITCODE -ne 0) { throw "Docker Compose validation failed" }
       $upTimeout = Get-DeployTuningInt "DEEPSONAR_COMPOSE_UP_TIMEOUT_SEC" 600
@@ -683,6 +720,7 @@ try {
         Write-DeployDiagnostics -ComposeArgs $ComposeArgs
         throw "Required scheduler/web containers are not running"
       }
+      Test-OpenSandboxPortRange
       Write-Host "[deploy] DeepSonar is ready: http://127.0.0.1:$port" -ForegroundColor Green
       if ($Source -eq "build") {
         Write-Host "[deploy] Platform images: local build *:$LocalBuildTag (DEEPSONAR_VERSION=$(Get-EffectiveEnvValue 'DEEPSONAR_VERSION'))"
