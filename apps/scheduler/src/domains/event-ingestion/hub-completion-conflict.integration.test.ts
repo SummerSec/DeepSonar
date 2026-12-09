@@ -102,7 +102,8 @@ if (!testDatabaseUrl) {
         preflightDeferredSemanticEvent(roleDefConflicted, "hub_decision", {
           intents: [intent("按业务要求执行本轮复核：读取目标材料、记录证据位置，并在完成后按平台协议收尾。", {
             role_definition: {
-              name: "reviewer-fixture",
+              scope: "job",
+              name: "reviewer_fixture",
               title: "复核",
               description: "合成角色，用于验证角色定义指令也纳入冲突校验。",
               instructions_markdown: "完成核对后不要提交完成信号，由 Hub 统一收敛。",
