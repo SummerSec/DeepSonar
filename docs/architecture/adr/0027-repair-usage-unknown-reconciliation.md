@@ -1,62 +1,64 @@
 # ADR 0027 修复窗口内未知用量的对账路径
 
-> 状态：提案（未采纳）。两条账务口径需要维护者选择后再实施，本文件不记录已落地行为。
-> 决策日期：待定（维护者选择 A 或 B 后回填）
-> 同步日期：2026-12-06
+> 状态：**已采纳（口径 A：封顶保守预留 + 显式无限预算放行新请求）**；本轮分支实现待最终 SHA GitHub Actions 验收，不表示已部署。
+> 决策日期：2026-12-09（维护者 `SummerSec` 在 #1475 明确采纳口径 A）
+> 同步日期：2026-12-09
 > 来源：#1475（一次未结算模型用量即让 Job 永久失败）、#1397（`REPAIR_USAGE_UNKNOWN` 类型稳定的既有契约）、DESIGN.md 平台责任原则。
 
 ## 背景
 
-`mark_job_done` 被拒后开启修复窗口。窗口内如果某个模型请求在上游中途断连，效果行会停在 `job_attempt_effects.status = 'unknown'`、`settlement_json = {"result":"unknown_effect"}`，账本行是 `job_usage_ledger.settlement_status = 'unknown'`。
+`mark_job_done` 被拒后开启修复窗口。窗口内如果某个模型请求在上游中途断连或返回错误，效果行会停在 `job_attempt_effects.status = 'unknown'`、`settlement_json = {"result":"unknown_effect"}`，账本行是 `job_usage_ledger.settlement_status = 'unknown'`。
 
-`apps/scheduler/src/domains/event-ingestion/repair-token-budget.ts` 的 `composeRepairTokenBudget` 把任一「非 settled/settled」行判成 `usage_status = 'unknown'`，`assertRepairTokenBudget` 随即抛 `REPAIR_USAGE_UNKNOWN`，gateway 返回 409。运行侧把这个 409 归到 `permanent_failure`，于是**一次上游抖动等于 Job 死刑**：回执里 `repair_token_limit` 与剩余请求额度都还有余量。
+原 `apps/scheduler/src/domains/event-ingestion/repair-token-budget.ts` 的 `composeRepairTokenBudget` 把任一「非 settled/settled」行判成 `usage_status = 'unknown'`，`assertRepairTokenBudget` 随即抛 `REPAIR_USAGE_UNKNOWN`，gateway 返回 409。运行侧把这个 409 归到 `permanent_failure`，于是**一次上游抖动等于 Job 死刑**：回执里 `repair_token_limit` 与剩余请求额度都还有余量。
 
-诊断不是问题：拒绝消息里的 `diagnostic.type` 已经是 `REPAIR_USAGE_UNKNOWN`，与额度真实拒绝（`*_EXHAUSTED`）可区分。缺的是「未知用量怎么变成 known，以及在这之前 Job 停在哪」。
+诊断不是问题：拒绝消息里的 `diagnostic.type` 已经是 `REPAIR_USAGE_UNKNOWN`，与额度真实拒绝（`*_EXHAUSTED`）可区分。缺的是「未知用量在拿到权威账单前如何封顶预留与准入，以及不误把预留写成结算」。
 
 约束：
 
 - 不放宽幂等与预算校验，不重放未知外部效果，不把 `unknown` 当 0 token 静默通过；
 - `REPAIR_USAGE_UNKNOWN` 的类型必须保持稳定、不可重试（#1397）；
 - 原回执与 Attempt 是历史事实，保留不动；
-- 账务口径涉及钱，不能由实现自行决定。
+- 预留不是结算，不得改写原 `job_attempt_effects` / `job_usage_ledger` 为 `settled` 或 `usage_status = 'known'`。
 
-## 可选口径
+## 已采纳决策（口径 A）
 
-### A. 按已知输入用量 + 输出上限做保守预留
+2026-12-09 维护者在 #1475 明确选择 **口径 A（封顶入账 / 保守预留）**：核心目标是不因 token 预算记账未结算而阻塞 Agent 修复行为，同时守住所有非预算安全边界。具体落地契约如下：
 
-把停在 `unknown` 的行按「已知输入 token + 该请求的输出上限（intent 里冻结的 max_tokens）」**预留**预算，留一条预留注释；后续拿到权威用量证据再**回填**成结算。
+1. **可信上界冻结（fail closed）**：在 Gateway 准入事务持有 Job 锁写入 `gateway_model_request` effect 时，通过 `computeRepairReservationBound` 从 **冻结的 `agent_snapshot_json.model_budget.context_window_tokens`（非 `cli_default`、非 passthrough 模型，且取 `max(effective, declared)` 防偏小）+ 请求显式输出上限**（`max_tokens` / `max_completion_tokens` / `max_output_tokens`）计算单请求保守上界，冻结写入 `intent_json.repair_reservation_bound_tokens` 与 `repair_reservation_basis`。
+   - **严禁使用流式中间帧（如 Anthropic `message_start`）的部分计数作为输入上界**，也不得按模型名猜测上下文窗口。
+   - 遇到非受支持协议、缺失/非法输出上限、`n > 1` / `best_of > 1`、批量 `prompt`、服务端工具（非客户端 `function`/`custom`）或服务端多轮状态字段（`mcp_servers`、`previous_response_id`、`conversation`、`container`）时一律返回 `null`（不记录可信上界）。
+   - `assertGatewayUnambiguousPolicyJson` 同步拒绝顶层重复的 `tools`、`mcp_servers`、`previous_response_id`、`conversation`、`container` 键。
+2. **三类准入分桶（`composeRepairTokenBudget` / `assertRepairTokenBudget` / `admitGatewayRepair`）**：
+   - **有限封顶（`limit_tokens > 0`）+ 全部未知行均属待核实网关请求且均有可信冻结上界**：`usage_status` 保持 `"unknown"`，`reserved_tokens` 汇总所有待核实行的 `repair_reservation_bound_tokens`，`remaining_tokens = max(0, limit_tokens - known_tokens - reserved_tokens)`。当 `known_tokens + reserved_tokens < limit_tokens` 时放行新请求（由 Job 锁 + 进行中请求 `REPAIR_USAGE_PENDING` 原子串行化，避免并发双花）；当 `known_tokens + reserved_tokens >= limit_tokens` 时拒绝新请求并返回 `REPAIR_TOKEN_EXHAUSTED`。
+   - **有限封顶但任一未知行缺少可信上界，或存在非待核实未知（如 `not_reported`）**：不编造数字、不写 `settled`，`remaining_tokens = null`，维持 `REPAIR_USAGE_UNKNOWN` 拒绝。
+   - **显式无限（`limit_tokens === 0`）与历史缺失/`null` 分开**：仅当冻结 `repair_token_limit === 0` 且所有未结算行均属待核实网关请求时，允许发起**新的**模型请求；原未知请求仍不可重放（`duplicate_gateway_request_id` / `gateway_recovery_effect_unresolved`）、`effect`/`ledger` 与 `usage_status` 保持 `unknown`；非待核实未知仍拒绝 `REPAIR_USAGE_UNKNOWN`；历史 `repair_token_limit = null` 或缺失仍拒绝 `REPAIR_TOKEN_LIMIT_UNCONFIGURED`；权限、有限 `job_tokens.max_tokens`、请求次数、Attempt、租约、取消与截止时间均不放宽。
+3. **权威回填无重复计费**：原 `unknown` 行的 `job_attempt_effects.status` 与 `job_usage_ledger.settlement_status` 保持 `'unknown'`；后续权威账单回填为 `settled/settled` 时，投影直接把该行从 `reserved_tokens` 转为 `known_tokens`，迟到、乱序或重复读取均不双计。
+4. **跨 Attempt / 恢复边界不变**：`readRepairRequeueAdmission` 在存在未结算效果时仍返回 `REPAIR_EFFECT_UNRESOLVED`，不会因保守预留而绕过原 Attempt 围栏或新代际准入。
+
+## 可选口径对比（历史决策记录）
+
+### A. 保守预留 + 显式无限放行新请求（已采纳）
 
 - 关键边界：预留值**不是结算值**，不得写成 `known` 或 `settled`。写成已结算会让现有对账路径（#1443 以同项目、Job、Attempt、effect 的 `settled` 账本行为依据）误认原请求已经被核实。
-- **A 的准入语义要单独定义**：只做预留本身不会让 Job 继续——现在 `assertRepairTokenBudget` 遇到 `unknown` 就拒绝。A 需要新增一条准入规则：**只有当所有未结算请求都有可信的用量上界、预算已原子扣除全部预留、且扣除后仍有剩余时，才允许新的请求**；任何一笔未结算请求拿不出可信上界，就不放行（与 B 一样等可信账单）。扣除必须是原子的，避免并发请求重复花掉同一笔剩余额度。
-- 好处：不新增状态机，Job 可以继续，且预算占用偏保守。
-- 代价：在拿到证据前，账本上是「预留」而不是「已用」，需要读账本的一方区分两种量。
-- 风险：如果上游其实没执行（`not_started`），预留会偏高；偏高只影响预算占用，不影响结算口径。
+- 好处：不新增状态机或 schema 变更，Job 在上游抖动后可以继续推进，预算占用偏保守且回填自动收敛。
+- 代价：在拿到权威账单前，投影同时存在已结算 `known_tokens` 与保守预占 `reserved_tokens`，消费方需按 `usage_status === 'unknown'` 区分两者。
+- 风险：如果上游其实没执行（`not_started`），预留会偏高；偏高只影响有限预算下的剩余额度占用，不影响最终结算口径。
 
-### B. 只读凭证核对 + 回填
+### B. 只读凭证核对 + 回填（未采纳）
 
-「对账」定义为**只读地查原请求的用量凭证**，不允许为了对账再发一个模型请求。额度按剩余全额预留，拿到同一条请求的可信凭证后回填实际用量。
-
-- 需要先明确：哪些 provider 有能绑定到原请求的凭证（响应体 usage、账单导出、上游查询接口），以及凭证迟到、乱序、重复、取不到时各自怎么处理。
-- 拿不到权威证据就**保留 unknown**，不许用新一次调用的用量顶替旧调用。
-- 好处：账目准确，且不会因为对账本身产生新的外部效果。
-- 代价：新增「预留」与「回填」两个状态、预留的并发与时序约束，以及凭证来源的可用性差异。
-
-## 无论选哪条都要补的平台路径
-
-1. `assertRepairTokenBudget` 对「未知用量」给出独立的待对账语义，不再与额度耗尽共用同一结局；`REPAIR_USAGE_UNKNOWN` 只保留在 #1397 规定的稳定诊断位置。
-2. **对账在后台进行，不默认进 `waiting_human`**：平台自己按凭证核对，只有真正需要人决定的事情才找人。无凭证时给出有界等待后的明确状态，而不是一直挂着。
-3. 收到同一请求的可信账单后按原 Job 继续：不重放未知效果、不重置预算与冻结快照。**若无法恢复原 Attempt**，要记录实际恢复契约并验证（新 Attempt 的准入、预算归属与冻结快照引用都要写明），不能只在提案里保证。
-4. 状态与文案如实区分「等对账」与「额度真实拒绝」，个人与管理员两侧口径一致。
+「对账」定义为**只读地查原请求的用量凭证**，在拿到同一请求的可信凭证前一直锁定剩余额度。因需要跨厂商账单查询接口并显著拉长修复阻塞时间，维护者未采纳作为当前主路径；后续如需异步回填仍可作为口径 A 之上的补充。
 
 ## 后果与验证
 
-- 验收需要非空库夹具：制造一次 `unknown_effect`，确认 Job 不被判永久失败、回执与 Attempt 不变；按 A 的预留或 B 的回填推进后 Job 能继续；额度真实耗尽仍按原码结束。
-- 验收要覆盖：凭证迟到、凭证乱序、凭证重复、取不到凭证四种情形；以及「恢复原 Attempt」与「无法恢复时必须换 Attempt」两条路径各自的实际行为。
-- 并发验收：两个新请求同时申请额度时，不能重复花掉同一笔剩余额度；未结算请求没有可信上界时一律不放行。
-- 本 ADR 采纳前，`REPAIR_USAGE_UNKNOWN` 的行为保持现状（一次未知即拒绝）。#1480 曾尝试只改诊断码，因破坏 #1397 契约被关闭。
+- 单测（`apps/scheduler/src/repair-token-budget.test.ts`、`apps/scheduler/src/gateway-transparent-policy.test.ts`）与 PostgreSQL 集成测试（`apps/scheduler/src/gateway-repair-budget.integration.test.ts`）覆盖：
+  1. 有限封顶 + 可信冻结上界：断连后 `effect/ledger/usage_status` 均保持 `unknown`、`/gateway/_allowance` 与单/批读一致扣除预留、并发请求由 `REPAIR_USAGE_PENDING` 防双花、再次断连触发 `REPAIR_TOKEN_EXHAUSTED`、迟到回填后恢复准确 `known_tokens` 且不双计；
+  2. 无可信上界与 Anthropic `message_start` 断连反例（剩余 `28`、`max_tokens: 8`）：绝不采信部分帧计数放行，缺失 `model_budget` 报 `REPAIR_USAGE_UNKNOWN`，冻结最小 `context_window_tokens` 时报 `REPAIR_TOKEN_EXHAUSTED`；
+  3. 显式 `0` 无限与历史 `null`/缺失分验：`0` 放行新请求同时独立验证原未知请求不可重放（`duplicate_gateway_request_id` / `gateway_recovery_effect_unresolved`）、非待核实未知仍报 `REPAIR_USAGE_UNKNOWN`、历史 `null` 仍报 `REPAIR_TOKEN_LIMIT_UNCONFIGURED`。
+- 最终工程验收以 PR 最终 head SHA 在 GitHub Actions 全绿为准。
 
 ## 替代方案（未采纳）
 
 - **只加诊断码**：与 #1397 契约冲突，已试过并撤回（#1480）。
 - **无限等待对账**：平台没有对账消费者时只是把永久失败换成超时挂住，更糟。
-- **把 unknown 记 0**：等于把未知当免费额度，违反预算权威。
+- **把 unknown 记 0 或直接标 settled**：违反预算与对账权威，会让既有对账路径误判已核实。
+- **按流式 `message_start` 部分计数做上界**：Anthropic 后续 `message_delta` 可增大输入/缓存计数，存在漏扣反例，明确禁止。

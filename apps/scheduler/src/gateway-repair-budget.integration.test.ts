@@ -40,6 +40,14 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
       : { object: "chat.completion", choices: [{ index: 0, finish_reason: "stop", message: { content: "fixture" } }],
         usage: { prompt_tokens: responseTokens, completion_tokens: 0, total_tokens: responseTokens } };
   });
+  upstream.post("/v1/messages", async (_req, reply) => {
+    calls++; entered?.(); await release;
+    reply.hijack();
+    reply.raw.writeHead(200, { "content-type": "text/event-stream" });
+    reply.raw.write('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":4,"cache_read_input_tokens":3,"output_tokens":1}}}\n\n', () => {
+      setTimeout(() => reply.raw.destroy(), 30);
+    });
+  });
   try {
     await migrate(); await upstream.listen({ port: 0, host: "127.0.0.1" });
     gateway.registerGateway(app); api.registerPlatformControlRoutes(app); await app.ready();
@@ -51,11 +59,11 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
       'offline','only',${sql.json({ base_url: `http://127.0.0.1:${address.port}` })})`;
     const [boundCredential] = await sql`SELECT * FROM credentials WHERE id=${credentialId}`;
     const binding = freezeGatewayProviderBinding(boundCredential as never);
-    const setup = async (cap = 10, maxTokens?: number, maxRequests = 100) => {
+    const setup = async (cap = 10, maxTokens?: number, maxRequests = 100, snapshotExtra: Record<string, unknown> = {}) => {
       Object.assign(config.gateway, { repairMaxTokens: cap });
       const jobId = randomUUID();
       await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec,lease_expires_at)
-        VALUES(${jobId},${projectId},'audit','running',${sql.json({ name: "audit", agent_cli: "claude-code", runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} }, platform_tools: ["mark_job_done"], credential_id: credentialId, credential_provider: "openai", settings_config_json: {}, gateway_provider_binding: binding })},now(),3600,now()+interval '1 hour')`;
+        VALUES(${jobId},${projectId},'audit','running',${sql.json({ name: "audit", agent_cli: "claude-code", runtime_knobs: { job_token_max_requests: 0, gateway_model_retries: 1, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} }, platform_tools: ["mark_job_done"], credential_id: credentialId, credential_provider: "openai", settings_config_json: {}, gateway_provider_binding: binding, ...snapshotExtra })},now(),3600,now()+interval '1 hour')`;
       const attempt = await sql.begin(tx => createAttempt(tx as unknown as typeof sql, jobId));
       const grant = await api.mintJobCapabilityToken(jobId);
       const mint = () => gateway.mintJobToken({ jobId, projectId, credentialId, maxRequests, maxTokens });
@@ -64,8 +72,9 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
       const propose = (revision: number, summary: string, key = randomUUID()) => app.inject({ method: "POST",
         url: `/control/v1/jobs/${jobId}/operations/mark_job_done`, headers: { authorization: `Bearer ${grant.token}`,
           "idempotency-key": key, "x-deepsonar-proposal-revision": String(revision) }, payload: { summary } });
-      const request = (extra: Record<string, unknown> = {}, path = "v1/chat/completions") => app.inject({ method: "POST", url: `/gateway/${path}`,
-        headers: { authorization: `Bearer ${token.plaintext}` }, payload: { model: "offline", messages: [], repair_tokens: 0, max_completion_tokens: 1, ...extra } });
+      const request = (extra: Record<string, unknown> = {}, path = "v1/chat/completions", extraHeaders: Record<string, string> = {}) => app.inject({ method: "POST", url: `/gateway/${path}`,
+        headers: { authorization: `Bearer ${token.plaintext}`, ...extraHeaders }, payload: { model: "offline", messages: [], repair_tokens: 0, max_completion_tokens: 1, ...extra } });
+      const allowance = () => app.inject({ method: "GET", url: "/gateway/_allowance", headers: { authorization: `Bearer ${token.plaintext}` } });
       const read = () => sql.begin(tx => budgetApi.readRepairTokenBudget(tx as unknown as typeof sql, jobId));
       const settle = async (count: number) => {
         for (let i = 0; i < 100; i++) {
@@ -75,7 +84,7 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
         }
         assert.fail("Gateway ledger settlement did not complete within the bounded fixture wait");
       };
-      return { jobId, attempt, propose, request, read, settle, rotate: async () => { token = await mint(); return token.plaintext; } };
+      return { jobId, attempt, propose, request, allowance, read, settle, rotate: async () => { token = await mint(); return token.plaintext; } };
     };
     const validation = { jobId: randomUUID(), projectId, credentialId };
     for (const value of [-1, 0.5, NaN, Infinity]) {
@@ -266,14 +275,146 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal((await failed.propose(1, "valid completion after upstream error")).statusCode, 200);
     assert.equal((await failed.read())?.usage_status, "unknown");
 
+    // Bucket 3 (ADR 0027 Option A): explicit 0 (unlimited) permits a new request after accounting-pending unknown,
+    // while keeping the original request unknown, unreplayable, and preserving non-accounting / historical-null / deadline gates.
     const unlimitedRepair = await setup(0); await unlimitedRepair.propose(0, "x".repeat(8193));
+    const unknownReqId = randomUUID();
     responseStatus = 503;
-    assert.equal((await unlimitedRepair.request()).statusCode, 503);
+    assert.equal((await unlimitedRepair.request({}, "v1/chat/completions", { "x-deepsonar-request-id": unknownReqId })).statusCode, 503);
     await unlimitedRepair.settle(1); responseStatus = 200;
     assert.equal((await unlimitedRepair.read())?.usage_status, "unknown");
-    const beforeUnlimitedDenial = calls;
-    assert.equal((await unlimitedRepair.request()).json().error.type, "REPAIR_USAGE_UNKNOWN");
-    assert.equal(calls, beforeUnlimitedDenial, "不限额修正也不得绕过原有调用准入");
+    const beforeReplayDenial = calls;
+    const dupReplay = await unlimitedRepair.request({}, "v1/chat/completions", { "x-deepsonar-request-id": unknownReqId });
+    assert.equal(dupReplay.statusCode, 403);
+    assert.equal(dupReplay.json().error.type, "duplicate_gateway_request_id");
+    const recoveryReplay = await unlimitedRepair.request({}, "v1/chat/completions", {
+      "x-deepsonar-request-id": randomUUID(), "x-deepsonar-retry-of": unknownReqId,
+    });
+    assert.equal(recoveryReplay.statusCode, 403);
+    assert.equal(recoveryReplay.json().error.type, "gateway_recovery_effect_unresolved");
+    assert.equal(calls, beforeReplayDenial, "原未知请求不得被重放或走无启动恢复通道");
+    responseTokens = 7;
+    assert.equal((await unlimitedRepair.request({}, "v1/chat/completions", { "x-deepsonar-request-id": randomUUID() })).statusCode, 200);
+    await unlimitedRepair.settle(2);
+    assert.equal((await unlimitedRepair.read())?.usage_status, "unknown", "新请求成功不得把原未知用量改写成 known");
+    assert.equal((await unlimitedRepair.read())?.known_tokens, 7);
+    const unlimitedRows = await sql`SELECT e.status AS effect_status, l.settlement_status
+      FROM job_attempt_effects e JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+      WHERE e.job_id=${unlimitedRepair.jobId} ORDER BY l.request_no`;
+    assert.equal(unlimitedRows[0].effect_status, "unknown");
+    assert.equal(unlimitedRows[0].settlement_status, "unknown");
+    assert.equal(unlimitedRows[1].effect_status, "settled");
+    assert.equal(unlimitedRows[1].settlement_status, "settled");
+
+    // Explicit 0 still rejects non-accounting unknown (e.g. 200 without usage) and historical null stays closed even on unknown.
+    const unlimitedNotReported = await setup(0); await unlimitedNotReported.propose(0, "x".repeat(8193));
+    malformed = true;
+    await unlimitedNotReported.request(); await unlimitedNotReported.settle(1); malformed = false;
+    assert.equal((await unlimitedNotReported.request()).json().error.type, "REPAIR_USAGE_UNKNOWN");
+    const historicalUnknown = await setup(0); await historicalUnknown.propose(0, "x".repeat(8193));
+    responseStatus = 503; await historicalUnknown.request(); await historicalUnknown.settle(1); responseStatus = 200;
+    await sql`UPDATE events SET payload_json=jsonb_set(payload_json,'{repair_token_limit}','null'::jsonb)
+      WHERE job_id=${historicalUnknown.jobId} AND type='control_receipt'`;
+    assert.equal((await historicalUnknown.request()).json().error.type, "REPAIR_TOKEN_LIMIT_UNCONFIGURED");
+
+    // Bucket 1 (ADR 0027 Option A): finite cap + trustworthy frozen bound reserves atomically without settling,
+    // prevents concurrent double-spend, exhausts conservatively, and releases reservation cleanly on late backfill.
+    const frozenBudgetSnapshot = {
+      model_budget: {
+        context_window_tokens: { configured: null, declared: 1024, effective: 1024, source: "provider_declared" },
+        max_output_tokens: { configured: null, declared: 1024, effective: 1024, source: "provider_declared" },
+        catalog_revision: "2026-12-09T00:00:00Z",
+      },
+    };
+    const bounded = await setup(3000, undefined, 100, frozenBudgetSnapshot);
+    await bounded.propose(0, "x".repeat(8193));
+    disconnect = true;
+    try { assert.equal((await bounded.request({ max_completion_tokens: 100 })).statusCode, 502); }
+    finally { disconnect = false; }
+    await bounded.settle(1);
+    const afterFirstDisconnect = await bounded.read();
+    assert.equal(afterFirstDisconnect?.usage_status, "unknown");
+    assert.equal(afterFirstDisconnect?.known_tokens, 0);
+    assert.equal(afterFirstDisconnect?.reserved_tokens, 1124);
+    assert.equal(afterFirstDisconnect?.remaining_tokens, 1876);
+    assert.deepEqual((await budgetApi.readRepairTokenBudgets(sql, [bounded.jobId])).get(bounded.jobId), afterFirstDisconnect);
+    const allowanceAfterDisconnect = await bounded.allowance();
+    assert.equal(allowanceAfterDisconnect.statusCode, 200);
+    assert.deepEqual(allowanceAfterDisconnect.json(), { remaining_tokens: 1876, policy_required: true });
+
+    // Concurrent requests under bounded reservation cannot double-spend the remaining allowance.
+    let unblockBounded!: () => void;
+    release = new Promise(resolve => { unblockBounded = resolve; });
+    const reachedBounded = new Promise<void>(resolve => { entered = resolve; });
+    responseTokens = 200;
+    const inFlightBounded = bounded.request({ max_completion_tokens: 100 });
+    try {
+      await reachedBounded;
+      assert.equal((await bounded.request({ max_completion_tokens: 100 })).json().error.type, "REPAIR_USAGE_PENDING");
+      unblockBounded();
+      assert.equal((await inFlightBounded).statusCode, 200);
+      await bounded.settle(2);
+    } finally {
+      unblockBounded();
+      try { await inFlightBounded; } finally { entered = undefined; release = undefined; }
+    }
+    const afterSettledSecond = await bounded.read();
+    assert.equal(afterSettledSecond?.usage_status, "unknown");
+    assert.equal(afterSettledSecond?.known_tokens, 200);
+    assert.equal(afterSettledSecond?.reserved_tokens, 1124);
+    assert.equal(afterSettledSecond?.remaining_tokens, 1676);
+
+    // Second disconnect pushes known + reserved past 3000 -> REPAIR_TOKEN_EXHAUSTED (not REPAIR_USAGE_UNKNOWN).
+    disconnect = true;
+    try { assert.equal((await bounded.request({ max_completion_tokens: 700 })).statusCode, 502); }
+    finally { disconnect = false; }
+    await bounded.settle(3);
+    const afterExhaustion = await bounded.read();
+    assert.equal(afterExhaustion?.usage_status, "unknown");
+    assert.equal(afterExhaustion?.reserved_tokens, 2848);
+    assert.equal(afterExhaustion?.remaining_tokens, 0);
+    const beforeBoundedExhaust = calls;
+    assert.equal((await bounded.request({ max_completion_tokens: 1 })).json().error.type, "REPAIR_TOKEN_EXHAUSTED");
+    assert.equal(calls, beforeBoundedExhaust);
+
+    // Late authoritative backfill replaces conservative reservations with actual tokens (no double-counting).
+    await sql`UPDATE job_attempt_effects SET status='settled', settlement_json=jsonb_build_object('result','settled','backfilled',true)
+      WHERE job_id=${bounded.jobId} AND status='unknown'`;
+    await sql`UPDATE job_usage_ledger SET settlement_status='settled', total_tokens=CASE WHEN request_no=1 THEN 50 ELSE 150 END
+      WHERE job_id=${bounded.jobId} AND settlement_status='unknown'`;
+    const afterBackfill = await bounded.read();
+    assert.equal(afterBackfill?.usage_status, "known");
+    assert.equal(afterBackfill?.known_tokens, 400);
+    assert.equal(afterBackfill?.reserved_tokens, undefined);
+    assert.equal(afterBackfill?.remaining_tokens, 2600);
+    responseTokens = 10;
+    assert.equal((await bounded.request({ max_completion_tokens: 100 })).statusCode, 200);
+    await bounded.settle(4);
+
+    // Bucket 2 (ADR 0027 Option A): Anthropic message_start disconnect counterexample (remaining 28, max_tokens 8)
+    // MUST NEVER trust partial message_start usage (17 + 8 = 25 < 28) to admit a follow-up request.
+    const msgStartNoModelBudget = await setup(28);
+    await msgStartNoModelBudget.propose(0, "x".repeat(8193));
+    await msgStartNoModelBudget.request({ max_completion_tokens: undefined, max_tokens: 8 }, "v1/messages").catch(() => undefined);
+    await msgStartNoModelBudget.settle(1);
+    const [msgStartNoBudgetRow] = await sql`SELECT e.status AS effect_status, l.settlement_status, l.source
+      FROM job_attempt_effects e JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+      WHERE e.job_id=${msgStartNoModelBudget.jobId}`;
+    assert.deepEqual(msgStartNoBudgetRow, { effect_status: "unknown", settlement_status: "unknown", source: "gateway_stream" });
+    assert.equal((await msgStartNoModelBudget.read())?.usage_status, "unknown");
+    assert.equal((await msgStartNoModelBudget.request({ max_completion_tokens: undefined, max_tokens: 8 }, "v1/messages")).json().error.type, "REPAIR_USAGE_UNKNOWN");
+
+    const msgStartWithModelBudget = await setup(28, undefined, 100, frozenBudgetSnapshot);
+    await msgStartWithModelBudget.propose(0, "x".repeat(8193));
+    await msgStartWithModelBudget.request({ max_completion_tokens: undefined, max_tokens: 8 }, "v1/messages").catch(() => undefined);
+    await msgStartWithModelBudget.settle(1);
+    const [msgStartWithBudgetRow] = await sql`SELECT e.status AS effect_status, l.settlement_status, l.source
+      FROM job_attempt_effects e JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+      WHERE e.job_id=${msgStartWithModelBudget.jobId}`;
+    assert.deepEqual(msgStartWithBudgetRow, { effect_status: "unknown", settlement_status: "unknown", source: "gateway_stream" });
+    assert.equal((await msgStartWithModelBudget.read())?.usage_status, "unknown");
+    assert.equal((await msgStartWithModelBudget.read())?.remaining_tokens, 0);
+    assert.equal((await msgStartWithModelBudget.request({ max_completion_tokens: undefined, max_tokens: 8 }, "v1/messages")).json().error.type, "REPAIR_TOKEN_EXHAUSTED");
 
     const { readCompletionRecoveryEvidence } = await import("./domains/job-attempt/recovery.js");
     const readRecovery = async (fixture: typeof unlimitedRepair) => {

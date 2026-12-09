@@ -349,7 +349,7 @@ Control graph_query 新增 plan_gap 分页只读类型；submit_hub_decision/req
 
 ### 修正模型请求额度（#776）
 
-Gateway 在 Job 锁内按首个完成拒绝回执识别修正请求，并复用 Attempt effect / usage ledger 累计。`REPAIR_USAGE_PENDING`、`REPAIR_USAGE_UNKNOWN`、`REPAIR_TOKEN_LIMIT_UNCONFIGURED`、`REPAIR_TOKEN_EXHAUSTED` 返回 409 与有界预算投影，不转发模型请求；未知用量的 remaining_tokens 为 null。显式配置、调用前成本限制和恢复行为见 [修正预算](../REPAIR_FEEDBACK_DONE_REPAIR.md#独立修正-token-用量与额度)。
+Gateway 在 Job 锁内按首个完成拒绝回执识别修正请求，并复用 Attempt effect / usage ledger 累计。`REPAIR_USAGE_PENDING`、`REPAIR_USAGE_UNKNOWN`、`REPAIR_TOKEN_LIMIT_UNCONFIGURED`、`REPAIR_TOKEN_EXHAUSTED` 返回 409 与有界预算投影，不转发模型请求；按 [ADR 0027 口径 A](adr/0027-repair-usage-unknown-reconciliation.md)（#1475），仅待核实未知用量在具备冻结可信上界时扣减 `reserved_tokens` 并返回剩余 `remaining_tokens`（扣满报 `REPAIR_TOKEN_EXHAUSTED`），无上界或非待核实未知的 `remaining_tokens` 为 `null`（报 `REPAIR_USAGE_UNKNOWN`），显式 `0` 无限预算允许新请求但原未知请求不可重放且状态维持 `unknown`。显式配置、调用前成本限制和恢复行为见 [修正预算](../REPAIR_FEEDBACK_DONE_REPAIR.md#独立修正-token-用量与额度)。
 
 带 plan_basis 的 submit_hub_decision/request_human（含 payload_file）返回 persisted_deferred 接纳回执；GET receipt_key 只读原响应，完全相同 POST 仅尝试恢复原活动 Attempt。changed input/operation 返回409；权限仍受原 Job capability 限制。 详见 [持久化边界](../PLAN_BOUNDED_INTENT_DESIGN.md#持久化与原子性)。
 

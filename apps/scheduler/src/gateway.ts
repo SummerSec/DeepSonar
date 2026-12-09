@@ -50,7 +50,7 @@ import {
 } from "./domains/provider-adapter/index.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
 import { readMainTokenAllowance, readWorkloadTokenAllowance } from "./domains/event-ingestion/model-token-allowance.js";
-import { admitGatewayRepair, RepairTokenBudgetError } from "./domains/event-ingestion/repair-token-budget.js";
+import { admitGatewayRepair, repairEffectIntent, RepairTokenBudgetError } from "./domains/event-ingestion/repair-token-budget.js";
 import { formatUpstreamError, safeCallerRequestId, stableUpstreamCode } from "./gateway-upstream-error.js";
 import { createRepairUsageScanner } from "./gateway-repair-usage.js";
 import {
@@ -1122,7 +1122,7 @@ async function admitGatewayRequest(
     provider: string;
     model: string;
     upstreamPath: string;
-    method: string;
+    method: string; requestBody?: unknown;
     gatewayInputDigest: () => string;
     clientRequestId?: string;
     clientRetryOf?: string;
@@ -1256,7 +1256,7 @@ async function admitGatewayRequest(
       workload: input.workload,
       ...(input.clientRetryOf ? { gateway_retry_of: input.clientRetryOf } : {}),
       ...(input.clientRequestId ? { gateway_request_id: input.clientRequestId } : {}),
-      ...(repairBudget ? { repair_receipt_ref: repairBudget.receipt_ref, repair_reserved_tokens: repairBudget.remaining_tokens } : {}),
+      ...(repairBudget ? repairEffectIntent(repairBudget, input.requestBody, input.upstreamPath, snapshot) : {}),
     },
   });
   if (!effectStarted) throw new Error("Job Attempt is no longer active");
@@ -1710,7 +1710,7 @@ export function registerGateway(app: FastifyInstance): void {
           provider: safeProvider,
           model,
           upstreamPath,
-          method: req.method,
+          method: req.method, requestBody: outboundBody,
           // Repair output may be bounded by onRepairBody.  Hash the final
           // outbound bytes so the effect records the request actually sent.
           clientRequestId: clientRequestId || undefined,

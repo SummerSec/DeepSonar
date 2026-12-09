@@ -89,6 +89,11 @@ test("Gateway rejects duplicate policy members even when the last value passes a
     '{"stream":false,"stream":true}',
     '{"stream_options":{"include_usage":false},"stream_options":{"include_usage":true}}',
     '{"stream_options":{"include_usage":false,"include_usage":true}}',
+    '{"tools":[{"type":"web_search"}],"tools":[]}',
+    '{"mcp_servers":[{"name":"a"}],"mcp_servers":[]}',
+    '{"previous_response_id":"resp_1","previous_response_id":null}',
+    '{"conversation":"conv_1","conversation":null}',
+    '{"container":"cntr_1","container":null}',
     String.raw`{"max_\u0074okens":9999,"max_tokens":3}`,
     String.raw`{"stream_\u006fptions":{"include_\u0075sage":false,"include_usage":true}}`,
   ]) {
