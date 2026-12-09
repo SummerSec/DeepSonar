@@ -604,14 +604,13 @@ export function createEventIngestionSideEffectApplication(
       }
       // #1498：Worker 提示词要求「不要提交完成信号」与平台控制协议互斥。
       // 在创建 Worker 之前就拒绝，避免执行完才记成 Agent 未提交。
-      const completionProhibition = findCompletionProhibition(
-        `${intent.prompt ?? ""}\n${intent.role_prompt ?? ""}`,
-      );
+      const completionProhibition = findCompletionProhibition(intent.prompt, intent.role_prompt);
       if (completionProhibition) {
+        const field = completionProhibition.field === "role_prompt" ? "role_prompt" : "prompt";
         throw new ControlInputError(
           "invalid_payload",
-          `Worker 提示词与平台控制协议冲突：命中「${completionProhibition}」。Worker 执行结束后必须调用 mark_job_done；「由 Hub 收敛决策」不等于「不提交完成信号」。请改写该句后重新提交。`,
-          phase === "preflight" ? `intents.${index}.prompt` : "intents.prompt",
+          `intents.${index}.${field} 与平台控制协议冲突：命中「${completionProhibition.matched}」。Worker 执行结束后必须调用 mark_job_done；「由 Hub 收敛决策」不等于「不提交完成信号」。请改写该句后重新提交。`,
+          phase === "preflight" ? `intents.${index}.${field}` : `intents.${field}`,
         );
       }
     }

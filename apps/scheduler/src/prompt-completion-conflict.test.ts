@@ -13,6 +13,11 @@ test("#1498 识别要求 Worker 不提交完成信号的业务指令", () => {
   for (const prompt of cases) {
     assert.ok(findCompletionProhibition(prompt), `应命中：${prompt}`);
   }
+  // 命中 role_prompt 时字段要指对，不要一律指向 prompt。
+  assert.deepEqual(findCompletionProhibition("照常执行。", "不要提交完成信号。"), {
+    matched: "不要提交完成信号",
+    field: "role_prompt",
+  });
 });
 
 test("#1498 不把普通指令或反向引用误判成冲突", () => {
@@ -23,6 +28,9 @@ test("#1498 不把普通指令或反向引用误判成冲突", () => {
     "不要说 Worker 不能提交完成信号。",
     "本 Job 已关闭 emit_finding；不要尝试提交 Finding。",
     "不要等到最后才批量上报事实。",
+    "禁止跳过完成信号。",
+    "不要等待 Hub 收敛，执行结束后提交完成信号。",
+    "无需省略完成回执，按正常流程提交。",
     "",
   ];
   for (const prompt of cases) {

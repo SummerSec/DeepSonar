@@ -6,27 +6,51 @@
  *
  * 这里只做**创建 Worker 之前**的显式冲突识别：命中才算冲突，普通预检失败不得
  * 归为这一类。不改完成门、权限与回执语义。
+ *
+ * 判定要求「否定词 + 提交类动作 + 完成对象」连续出现，而不是只看两个关键词同句：
+ * 「禁止跳过完成信号」「不要等待 Hub 收敛，执行结束后提交完成信号」这类是要求或
+ * 允许正常完成，不能判成冲突。
  */
-const PROHIBITION_VERB = /(?:不要|不需要|不用|无需|不得|禁止|请勿)/u;
-const COMPLETION_NOUN = /(?:完成信号|完成请求|完成回执|完成提案|mark_job_done)/iu;
+const PROHIBITION = "(?:不要|不需要|不用|无需|不得|禁止|请勿)";
+/** 允许的极短副词；不含「跳过/等待/依赖/省略」这类会把否定指向别的动作的词。 */
+const ADVERB = "(?:再|尝试|直接|自行|重复)?";
+const SUBMIT_ACTION = "(?:提交|调用|发送|上报|回传)";
+const COMPLETION_OBJECT = "(?:完成信号|完成请求|完成回执|完成提案|mark_job_done)";
+const PROHIBITED_SUBMISSION = new RegExp(
+  `${PROHIBITION}${ADVERB}${SUBMIT_ACTION}[^。；\\n]{0,8}?${COMPLETION_OBJECT}`,
+  "iu",
+);
+const META_CUE = /(?:说|写|提到|声称)|[「“"]|把/u;
 
-/** 命中时返回被识别到的片段，便于反馈里指出要改哪一句；未命中返回 null。 */
-export function findCompletionProhibition(prompt: string): string | null {
-  const text = String(prompt ?? "");
-  if (!text) return null;
-  for (const sentence of text.split(/[。；\n]/u)) {
-    if (!PROHIBITION_VERB.test(sentence)) continue;
-    if (!COMPLETION_NOUN.test(sentence)) continue;
-    // 「不要说不要提交完成信号」这类引用/否定套娃不算禁止：动词前允许 8 个字，
-    // 再往前若出现「不」「别」的引用语境就跳过，宁可不报也不误伤。
-    const match = /(?:不要|不需要|不用|无需|不得|禁止|请勿)[^。；\n]{0,24}?(?:完成信号|完成请求|完成回执|完成提案|mark_job_done)/iu.exec(sentence);
-    if (!match) continue;
-    const before = sentence.slice(0, match.index);
-    if (/(?:不是|并非|而不是)/u.test(before)) continue;
-    // 元话语不算禁止：不要「说/写/提」这件事、把整句放进引号里引用、或者前面带否定
-    // （「不要说 Worker 不能提交完成信号」）。宁可不报也不误伤。
-    if (/(?:说|写|提到|声称)|[「“"]|把/u.test(match[0])) continue;
-    return match[0].trim();
+export interface CompletionProhibition {
+  /** 命中的原文片段，供反馈里指出要改哪一句。 */
+  matched: string;
+  /** 命中的字段：worker prompt 还是 role_prompt。 */
+  field: "prompt" | "role_prompt";
+}
+
+/** 命中时返回被识别到的片段与字段；未命中返回 null。 */
+export function findCompletionProhibition(
+  prompt: string,
+  rolePrompt?: string | null,
+): CompletionProhibition | null {
+  const fields: Array<["prompt" | "role_prompt", string]> = [
+    ["prompt", String(prompt ?? "")],
+    ["role_prompt", String(rolePrompt ?? "")],
+  ];
+  for (const [field, text] of fields) {
+    if (!text) continue;
+    for (const sentence of text.split(/[。；\n]/u)) {
+      const match = PROHIBITED_SUBMISSION.exec(sentence);
+      if (!match) continue;
+      // 元话语不算禁止：不要「说/写」这件事、把整句放进引号里引用。
+      if (META_CUE.test(match[0])) continue;
+      const before = sentence.slice(0, match.index);
+      if (/(?:不是|并非|而不是)/u.test(before)) continue;
+      // 引号里引用别人的话不算本条指令：`把「不要提交完成信号」写进…`。
+      if (/[「“"]\s*$/u.test(before)) continue;
+      return { matched: match[0].trim(), field };
+    }
   }
   return null;
 }
