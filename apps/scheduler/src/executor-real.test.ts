@@ -20,6 +20,7 @@ import {
   expandWorkspacePayloadFile,
   sharedAssetPublishControlError,
   sharedAssetSourceReadControlError,
+  applyJobDeadlineEnv,
 } from "./executor-real.js";
 import { ControlInputError } from "./control-input.js";
 import { expandModules } from "./skill-sources.js";
@@ -1028,4 +1029,19 @@ test("all executor roles preserve the frozen task contract independently of retr
   assert.match(commonInput, /initialInput = contextWindowCompactMeta\.prompt;/);
   assert.match(commonInput, /if \(!compactRetry\) initialInput \+= taskContractPrompt\(snapshot\);/);
   assert.equal((source.match(/initialInput \+= taskContractPrompt\(snapshot\)/g) ?? []).length, 1);
+});
+
+test("#1476 applyJobDeadlineEnv strips user env spoofing and mirrors Gateway deadline source", () => {
+  const spoofed: Record<string, string> = { DEEPSONAR_JOB_DEADLINE_AT: "2099-01-01T00:00:00.000Z", OTHER: "1" };
+  applyJobDeadlineEnv({ execution_deadline_at: null, started_at: null, timeout_sec: null }, spoofed);
+  assert.equal("DEEPSONAR_JOB_DEADLINE_AT" in spoofed, false);
+  assert.equal(spoofed.OTHER, "1");
+
+  const explicit: Record<string, string> = { DEEPSONAR_JOB_DEADLINE_AT: "2099-01-01T00:00:00.000Z" };
+  applyJobDeadlineEnv({ execution_deadline_at: "2026-12-09T12:30:00.000Z", started_at: "2026-12-09T12:00:00.000Z", timeout_sec: 3600 }, explicit);
+  assert.equal(explicit.DEEPSONAR_JOB_DEADLINE_AT, "2026-12-09T12:30:00.000Z");
+
+  const fallback: Record<string, string> = { DEEPSONAR_JOB_DEADLINE_AT: "2099-01-01T00:00:00.000Z" };
+  applyJobDeadlineEnv({ execution_deadline_at: null, started_at: "2026-12-09T12:00:00.000Z", timeout_sec: 1800 }, fallback);
+  assert.equal(fallback.DEEPSONAR_JOB_DEADLINE_AT, "2026-12-09T12:30:00.000Z");
 });

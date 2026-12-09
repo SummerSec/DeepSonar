@@ -202,11 +202,21 @@ export function readModelRetryPolicy(
  * 已经远超 Job 截止时间——重试就变成静默挂起。上限取 60 秒，与本机 CLI 的退避一致。
  */
 export const MODEL_RETRY_MAX_DELAY_MS = 60_000;
-
 /** 第 `retries` 次重试前的等待（0 基），指数退避且单次封顶。 */
 export function modelRetryDelayMs(retries: number): number {
   const attempt = Number.isFinite(retries) ? Math.max(0, Math.trunc(retries)) : 0;
   return Math.min(MODEL_RETRY_MAX_DELAY_MS, 100 * (2 ** attempt));
+}
+
+/**
+ * #1476：Job 的绝对执行截止时间（`jobs.execution_deadline_at`，由 Scheduler 注入）。
+ * 用它判断「还来不来得及再等一次退避」；不按 Attempt 启动时间重算，也不为退避再发额度请求。
+ */
+export function readJobDeadlineMs(env: Record<string, string | undefined> = process.env): number | null {
+  const raw = env.DEEPSONAR_JOB_DEADLINE_AT;
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 /** DSH 的 retryPolicy.maxRetries 是「重试次数」，不含第一次。 */
@@ -232,6 +242,13 @@ const MODEL_RETRY_DEFAULT_ATTEMPTS = 30;
 const MODEL_RETRY_MAX_ATTEMPTS_CAP = 100;
 // #1476：退避单次上限，与模块顶层的 modelRetryDelayMs 保持一致（镜像复制这段源码）。
 const MODEL_RETRY_MAX_DELAY_MS = 60_000;
+// #1476：Job 绝对截止时间；读不到就不设限，读到才算。
+function readJobDeadlineMs(env) {
+  const raw = env && env.DEEPSONAR_JOB_DEADLINE_AT;
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
 function modelRetryDelayMs(retries) {
   const attempt = Number.isFinite(retries) ? Math.max(0, Math.trunc(retries)) : 0;
   return Math.min(MODEL_RETRY_MAX_DELAY_MS, 100 * (2 ** attempt));
@@ -669,9 +686,21 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
                 if (pendingStart) output.push(pendingStart);
                 output.push(failure); break;
               }
+              // #1476：剩下的时间不够这次退避就停手——不等待、不再申请额度、不发下一次。
+              const waitMs = modelRetryDelayMs(retries);
+              const deadlineMs = readJobDeadlineMs(env);
+              if (deadlineMs !== null && deadlineMs - Date.now() <= waitMs) {
+                if (pendingStart) output.push(pendingStart);
+                output.push(failure); break;
+              }
               // Do not publish a second message_start for a generation that never ran.
               retryOf = requestId;
-              await delay(modelRetryDelayMs(retries), undefined, { signal: options?.signal });
+              await delay(waitMs, undefined, { signal: options?.signal });
+              // 等待醒来后若已到达/超过绝对截止时间，立即按原失败结束，不再进入下一轮 _allowance。
+              if (deadlineMs !== null && Date.now() >= deadlineMs) {
+                if (pendingStart) output.push(pendingStart);
+                output.push(failure); break;
+              }
             }
           } catch (error) {
             output.push(failureEvent(error));
