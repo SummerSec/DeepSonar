@@ -19,17 +19,24 @@
 
 ## 3. 可见性：谁看得到
 
-- **按项目与操作者 scope 过滤**：审计与证据读取沿用既有 `tasks:read` / `jobs:control` 等项目范围校验，不因持有 admin 而绕过项目边界（见[接口边界](architecture/09-interface-specs.md)的项目范围段落）。
+**审计列表与 Job 证据是两条不同的读取路径，权限不同，不能合并描述。**
+
+- **审计列表 `GET /audit-logs`**：注册在 `admin` scope 下（`apps/scheduler/src/auth.ts`），`project_id` 是**可选筛选**而不是强制限制在调用者的某个项目（`apps/scheduler/src/domains/audit/routes.ts`）。现状是「管理员可跨项目查询、可按项目过滤去收窄」。
+- **Job 证据与 Job 详情**：沿用 `tasks:read` 等项目/Job 范围校验（见[接口边界](architecture/09-interface-specs.md)），非项目成员的请求走既有项目范围拒绝。
 - **管理端只读投影**：Job 详情、设备绑定诊断、探针状态等投影都只读平台已记录事实，不反推、不重放（例如 `device_binding` 的 `connection_result_recorded` 当前恒为 `false`）。
-- **脱敏先于落盘**：错误正文、凭据与控制字节在写入审计/证据前脱敏；审计只记稳定码与归属（见 `apps/scheduler/src` 中 `pg-input-error`、`credential-refusal` 等分类模块）。
+- **脱敏是分类模块的局部保证，不是全局落盘契约**：`audit_logs.before_json/after_json` 由各调用方自行构造；已知的稳定码与归属投影来自 `pg-input-error`、`credential-refusal` 等分类模块，读取端也只对 credential 类做特定投影（`domains/audit/routes.ts`）。因此本文只声明「已覆盖的路径」，不声称所有调用方都先脱敏。
 
 ## 4. 已知边界（不是缺陷声明，是当前事实）
 
-- **没有保留期与删除入口**：审计 append-only、evidence 无清理 API；删除只能由运维直接操作存储，且不属于平台契约。
+- **未确认通用的到期清理策略或专用删除 API**：审计由触发器强制 append-only；本轮检索（`cleanupEvidence|purgeEvidence|evidence_retention`）没有命中，但这只说明**未找到**，不等于所有路径都不存在。要断言「无保留期」，需要按存储与表逐项核对。
 - **跨副本证据可见性取决于共享卷**：多副本且无共享 `BLOB_DIR` 时，非持有副本返回 `visibility=unavailable`；共享卷已证明时才允许任意副本补读。
 - **「未采集」不等于「没有」**：`unavailable` / `unpersisted` 必须如实呈现，不能显示为空列表。
 - **审计不含业务正文副本**：`before_json`/`after_json` 只存投影后的字段，不是完整请求体；需要正文复核时读原始证据，且受上述可见性约束。
 
 ## 5. 与 #1484 的关系
 
-本文件只做**现状整理**，不启用 mitmproxy 采集、不改部署、不改权限。要交付「授权审计范围内自动启用出站流量证据」，仍需先确定：采集的授权范围、证据的保留期与删除责任、以及 mitmproxy 材料在 `BLOB_DIR` 下的存取与可见性规则。这些都在 #1484 正文的待定项里。
+本文件只做**现状整理**，不启用 mitmproxy 采集、不改部署、不改权限，也不关闭 #1484。
+
+按 #1484 已更正的边界：受管且已授权环境内的出站连接应当可见，**不逐域名决定留不留痕**；平台调用不保存可用凭据，也不因此要求对已授权工程师默认遮蔽目标原文。
+
+仍未交付：采集的具体实现、证据保留期与删除责任、以及 mitmproxy 材料在 `BLOB_DIR` 下的存取与可见性规则。
