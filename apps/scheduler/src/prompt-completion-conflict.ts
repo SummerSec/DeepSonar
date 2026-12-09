@@ -12,14 +12,17 @@
  * 允许正常完成，不能判成冲突。
  */
 const PROHIBITION = "(?:不要|不需要|不用|无需|不得|禁止|请勿)";
-/** 允许的极短副词；不含「跳过/等待/依赖/省略」这类会把否定指向别的动作的词。 */
-const ADVERB = "(?:再|尝试|直接|自行)?";
+/**
+ * 允许的极短副词；不含「跳过/等待/依赖/省略/直接」这类会把否定指向别的动作或顺序的词
+ * （「不要直接提交完成信号，先保存摘要」限制的是顺序，不是禁止提交）。
+ */
+const ADVERB = "(?:再|尝试|自行)?";
 const SUBMIT_ACTION = "(?:提交|调用|发送|上报|回传)";
 const COMPLETION_OBJECT = "(?:完成信号|完成请求|完成回执|完成提案|mark_job_done)";
 // 否定的是「提交一次」这件事本身：动作与完成对象之间不得跨逗号/顿号/分号，
 // 否则「不要提交发现，完成信号照常提交」会被误判。
 const PROHIBITED_SUBMISSION = new RegExp(
-  `${PROHIBITION}${ADVERB}${SUBMIT_ACTION}[^。；，、\\n]{0,8}?${COMPLETION_OBJECT}`,
+  `${PROHIBITION}${ADVERB}${SUBMIT_ACTION}[^。；，、,;；:\\n]{0,8}?${COMPLETION_OBJECT}`,
   "iu",
 );
 /** 「不要重复提交完成信号」= 只需一次，不是禁止提交；「不要再次/多次提交」同理。 */
