@@ -9,10 +9,17 @@ test("#1498 识别要求 Worker 不提交完成信号的业务指令", () => {
     "你不需要提交 mark_job_done，Hub 会收敛。",
     "禁止调用 mark_job_done。",
     "无需提交完成提案。",
+    // 前面的否认说的是别的事，不能压掉后面独立的禁止提交。
+    "该接口并非高危漏洞，只做核对，不要提交完成信号。",
   ];
   for (const prompt of cases) {
     assert.ok(findCompletionProhibition(prompt), `应命中：${prompt}`);
   }
+  // Hub 合成的角色定义指令同样要查。
+  assert.deepEqual(findCompletionProhibition("照常执行。", null, "不要提交完成信号，由平台收敛。"), {
+    matched: "不要提交完成信号",
+    field: "role_definition.instructions_markdown",
+  });
   // 命中 role_prompt 时字段要指对，不要一律指向 prompt。
   assert.deepEqual(findCompletionProhibition("照常执行。", "不要提交完成信号。"), {
     matched: "不要提交完成信号",
@@ -37,6 +44,8 @@ test("#1498 不把普通指令或反向引用误判成冲突", () => {
     // 半角逗号与「��接」顺序限制同样不能判成禁止提交。
     "不要提交发现, 完成信号照常提交。",
     "不要直接提交完成信号，先保存本轮摘要，再提交完成信号。",
+    // 条件/顺序限制：核对完成前不要提交，完毕后再提交——不是禁止提交。
+    "在证据核对完成前不要提交完成信号，核对完毕后再调用 mark_job_done。",
     "",
   ];
   for (const prompt of cases) {

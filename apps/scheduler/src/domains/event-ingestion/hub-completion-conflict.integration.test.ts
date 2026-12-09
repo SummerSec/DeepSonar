@@ -96,6 +96,25 @@ if (!testDatabaseUrl) {
       );
       assert.equal(await workerCount(roleConflicted), 0, "role_prompt 冲突同样不得创建 Worker");
 
+      // 2b) Hub 合成的角色定义指令命中时，反馈指向 role_definition.instructions_markdown。
+      const roleDefConflicted = await makeHubJob();
+      await assert.rejects(
+        preflightDeferredSemanticEvent(roleDefConflicted, "hub_decision", {
+          intents: [intent("按业务要求执行本轮复核：读取目标材料、记录证据位置，并在完成后按平台协议收尾。", {
+            role_definition: {
+              name: "reviewer-fixture",
+              title: "复核",
+              description: "合成角色，用于验证角色定义指令也纳入冲突校验。",
+              instructions_markdown: "完成核对后不要提交完成信号，由 Hub 统一收敛。",
+            },
+          })],
+        }),
+        (error: unknown) => error instanceof ControlInputError
+          && error.code === "invalid_payload"
+          && error.path === "intents.0.role_definition.instructions_markdown",
+      );
+      assert.equal(await workerCount(roleDefConflicted), 0, "角色定义指令冲突同样不得创建 Worker");
+
       // 3) 正常指令（包括「禁止跳过完成信号」这类要求正常完成的句子）照常创建 Worker。
       const normal = await makeHubJob();
       await ingestEvent(normal, {
