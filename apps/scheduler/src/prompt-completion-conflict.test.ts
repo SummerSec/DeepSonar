@@ -1,0 +1,31 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { findCompletionProhibition } from "./prompt-completion-conflict.js";
+
+test("#1498 识别要求 Worker 不提交完成信号的业务指令", () => {
+  const cases = [
+    "不要提交 emit_finding；不要提交 Hub 决策或完成信号，由 Hub 收敛。",
+    "先提交事实，别提交完成信号。不要提交完成回执。",
+    "你不需要提交 mark_job_done，Hub 会收敛。",
+    "禁止调用 mark_job_done。",
+    "无需提交完成提案。",
+  ];
+  for (const prompt of cases) {
+    assert.ok(findCompletionProhibition(prompt), `应命中：${prompt}`);
+  }
+});
+
+test("#1498 不把普通指令或反向引用误判成冲突", () => {
+  const cases = [
+    "执行结束后调用 mark_job_done 提交本轮摘要。",
+    "提交事实后再提交完成信号。",
+    "不要把「不要提交完成信号」写进 Worker 提示词，Worker 必须提交 mark_job_done。",
+    "不要说 Worker 不能提交完成信号。",
+    "本 Job 已关闭 emit_finding；不要尝试提交 Finding。",
+    "不要等到最后才批量上报事实。",
+    "",
+  ];
+  for (const prompt of cases) {
+    assert.equal(findCompletionProhibition(prompt), null, `不应命中：${prompt}`);
+  }
+});
