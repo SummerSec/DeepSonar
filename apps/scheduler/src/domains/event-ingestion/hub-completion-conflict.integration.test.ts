@@ -120,6 +120,8 @@ if (!testDatabaseUrl) {
       );
     } finally {
       // canvas_nodes 与 events 都用外键引用 jobs，必须先清；attempts/effects 随 jobs 级联。
+      // canvas_edges 与 canvas_nodes、events 之间都有引用：edges 必须最先清。
+      await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
       await sql`DELETE FROM jobs WHERE canvas_id = ${canvasId}`;
