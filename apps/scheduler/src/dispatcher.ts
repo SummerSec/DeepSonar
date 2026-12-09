@@ -665,8 +665,7 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
   const skippedProjects: string[] = [];
   const claimedJobs: (ClaimedJob & { probe: CreateCircuitProbe | null })[] = [];
 
-  // Each bounded page commits before discovering another Canvas. Only actual
-  // claims consume quota; skipped busy rows cannot reserve the remaining slots.
+  // Each bounded page commits before discovering another Canvas; only actual claims consume quota.
   const claimPage = (): Promise<ClaimPage> => sql.begin(async (tx): Promise<ClaimPage> => {
     const stop: ClaimPage = { claimed: [], more: false };
     await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
@@ -680,8 +679,7 @@ export async function claimPendingJobs(): Promise<(ClaimedJob & { probe: CreateC
     platformClaimsPauseLogged = null;
     // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
     const lifecycle = createSqlJobLifecycleApplication(tx as unknown as typeof sql);
-    // global_settings is the scheduler-wide hard cap; per-project
-    // maxConcurrentJobs may only tighten maxJobsPerProject at claim time.
+    // global_settings is the scheduler-wide hard cap; per-project maxConcurrentJobs may only tighten it.
     // SAFETY: postgres.js transaction handle exposes the same tagged-template interface as sql.
     const rules = await globalRules(tx as unknown as typeof sql);
     const active = await tx`
@@ -884,8 +882,7 @@ export async function retryProvisioningJob(
     const current = await getActiveAttempt(tx, jobId, true);
     if (!owner || owner.canvas_id !== (locator?.canvas_id ?? null) || owner.latest_attempt_id !== attempt.id
       || !current || typeof current.id !== "string" || current.id !== attempt.id || current.cancel_requested !== false) return false;
-    // Error text/missing handle cannot authorize replay. Only no effect or an
-    // explicit host never_started settlement is admissible under this owner lock.
+    // Error text/missing handle cannot authorize replay; only certified never_started may.
     // #1309 评审：host 实查只说明此刻查不到，不能证明上次创建不会迟到完成，不得授权重跑。
     const [blocked] = await tx`SELECT id FROM job_attempt_effects WHERE attempt_id = ${current.id}
       AND NOT (effect_kind = 'provision' AND status = 'settled'
@@ -894,8 +891,7 @@ export async function retryProvisioningJob(
       console.warn(`[dispatcher] provision_retry_denied reason=state_not_admissible job=${jobId}`);
       return false;
     }
-    // A repair-bearing Job needs explicit safe generation admission; ordinary
-    // automatic retries must not strand it on an unauthorized successor Attempt.
+    // A repair-bearing Job needs explicit safe generation admission; auto retries must not strand it.
     await tx`SELECT id FROM jobs WHERE id=${jobId} FOR UPDATE`;
     if (await hasHumanOrRepairBoundary(tx, jobId)) return false;
     const previous = await tx<{ status: string; outcome_json: unknown; state_json: unknown }[]>`
