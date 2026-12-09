@@ -1222,8 +1222,8 @@ async function admitGatewayRequest(
     : backgroundRemaining;
   const remaining = totalRemaining === null ? repairBudget?.remaining_tokens ?? null
     : Math.min(totalRemaining, repairBudget?.remaining_tokens ?? totalRemaining);
-  if (repairBudget) repairBudget.remaining_tokens = remaining;
-  input.onRepairBody(remaining, repairBudget);
+  if (repairBudget) repairBudget.remaining_tokens = remaining; input.onRepairBody(remaining, repairBudget);
+  const repairIntent = repairBudget ? repairEffectIntent(repairBudget, input.requestBody, input.upstreamPath, snapshot) : undefined;
   if (input.clientRetryOf) {
     if (input.workload !== "main" || !input.clientRequestId) {
       throw new GatewayWorkloadPolicyError("gateway_recovery_scope_invalid", "Recovery requires a main-workload request identity");
@@ -1256,7 +1256,7 @@ async function admitGatewayRequest(
       workload: input.workload,
       ...(input.clientRetryOf ? { gateway_retry_of: input.clientRetryOf } : {}),
       ...(input.clientRequestId ? { gateway_request_id: input.clientRequestId } : {}),
-      ...(repairBudget ? repairEffectIntent(repairBudget, input.requestBody, input.upstreamPath, snapshot) : {}),
+      ...(repairIntent ?? {}),
     },
   });
   if (!effectStarted) throw new Error("Job Attempt is no longer active");

@@ -364,14 +364,34 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal(afterSettledSecond?.reserved_tokens, 1124);
     assert.equal(afterSettledSecond?.remaining_tokens, 1676);
 
-    // Second disconnect pushes known + reserved past 3000 -> REPAIR_TOKEN_EXHAUSTED (not REPAIR_USAGE_UNKNOWN).
+    // Pre-flight bound check under finite cap + unknown usage:
+    // remaining (1676) < incoming bound (1024 + 653 = 1677) -> REPAIR_TOKEN_EXHAUSTED before incrementing quota, writing effect, or calling upstream.
+    const beforeOverBoundCalls = calls;
+    const [beforeOverBoundCounter] = await sql`SELECT used_requests FROM job_tokens WHERE job_id=${bounded.jobId}`;
+    const [beforeOverBoundEffects] = await sql`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${bounded.jobId}`;
+    const overBound = await bounded.request({ max_completion_tokens: 653 });
+    assert.equal(overBound.statusCode, 409);
+    assert.equal(overBound.json().error.type, "REPAIR_TOKEN_EXHAUSTED");
+    assert.equal(calls, beforeOverBoundCalls, "remaining < bound must reject before upstream");
+    const [afterOverBoundCounter] = await sql`SELECT used_requests FROM job_tokens WHERE job_id=${bounded.jobId}`;
+    const [afterOverBoundEffects] = await sql`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${bounded.jobId}`;
+    assert.equal(afterOverBoundCounter.used_requests, beforeOverBoundCounter.used_requests);
+    assert.equal(afterOverBoundEffects.n, beforeOverBoundEffects.n);
+    // Unbounded incoming request (e.g. server tool) under finite cap + unknown usage -> REPAIR_USAGE_UNKNOWN before upstream.
+    const unboundedIncoming = await bounded.request({ max_completion_tokens: 100, tools: [{ type: "web_search" }] });
+    assert.equal(unboundedIncoming.statusCode, 409);
+    assert.equal(unboundedIncoming.json().error.type, "REPAIR_USAGE_UNKNOWN");
+    assert.equal(calls, beforeOverBoundCalls, "unbounded incoming request must reject before upstream");
+
+    // Exact boundary: remaining (1676) === incoming bound (1024 + 652 = 1676) is admitted; disconnect exhausts cap exactly at 3000.
     disconnect = true;
-    try { assert.equal((await bounded.request({ max_completion_tokens: 700 })).statusCode, 502); }
+    try { assert.equal((await bounded.request({ max_completion_tokens: 652 })).statusCode, 502); }
     finally { disconnect = false; }
     await bounded.settle(3);
+    assert.equal(calls, beforeOverBoundCalls + 1, "remaining === bound is admitted exactly once");
     const afterExhaustion = await bounded.read();
     assert.equal(afterExhaustion?.usage_status, "unknown");
-    assert.equal(afterExhaustion?.reserved_tokens, 2848);
+    assert.equal(afterExhaustion?.reserved_tokens, 2800);
     assert.equal(afterExhaustion?.remaining_tokens, 0);
     const beforeBoundedExhaust = calls;
     assert.equal((await bounded.request({ max_completion_tokens: 1 })).json().error.type, "REPAIR_TOKEN_EXHAUSTED");
@@ -390,6 +410,34 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     responseTokens = 10;
     assert.equal((await bounded.request({ max_completion_tokens: 100 })).statusCode, 200);
     await bounded.settle(4);
+
+    // Pure client-configured context_window_tokens (declared === null) is NOT an upstream bound -> REPAIR_USAGE_UNKNOWN.
+    const clientOnlyBudget = await setup(3000, undefined, 100, {
+      model_budget: {
+        context_window_tokens: { configured: 1024, declared: null, effective: 1024, source: "role_config" },
+        max_output_tokens: { configured: 1024, declared: null, effective: 1024, source: "role_config" },
+        catalog_revision: null,
+      },
+    });
+    await clientOnlyBudget.propose(0, "x".repeat(8193));
+    disconnect = true;
+    try { assert.equal((await clientOnlyBudget.request({ max_completion_tokens: 100 })).statusCode, 502); }
+    finally { disconnect = false; }
+    await clientOnlyBudget.settle(1);
+    const beforeClientOnlyDenial = calls;
+    assert.equal((await clientOnlyBudget.request({ max_completion_tokens: 100 })).json().error.type, "REPAIR_USAGE_UNKNOWN");
+    assert.equal(calls, beforeClientOnlyDenial, "client-only configured window cannot authorize conservative reservation");
+
+    // Finite Job-wide ceiling (job_tokens.max_tokens) remains independent and never widened by repair reservation.
+    const finiteJobWithBoundedRepair = await setup(3000, 2000, 100, frozenBudgetSnapshot);
+    await finiteJobWithBoundedRepair.propose(0, "x".repeat(8193));
+    disconnect = true;
+    try { assert.equal((await finiteJobWithBoundedRepair.request({ max_completion_tokens: 100 })).statusCode, 502); }
+    finally { disconnect = false; }
+    await finiteJobWithBoundedRepair.settle(1);
+    const beforeFiniteJobDenial = calls;
+    assert.equal((await finiteJobWithBoundedRepair.request({ max_completion_tokens: 100 })).json().error.type, "JOB_TOKEN_USAGE_UNKNOWN");
+    assert.equal(calls, beforeFiniteJobDenial, "finite job_tokens.max_tokens stays closed on unknown usage");
 
     // Bucket 2 (ADR 0027 Option A): Anthropic message_start disconnect counterexample (remaining 28, max_tokens 8)
     // MUST NEVER trust partial message_start usage (17 + 8 = 25 < 28) to admit a follow-up request.

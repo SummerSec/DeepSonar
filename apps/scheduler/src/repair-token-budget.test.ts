@@ -94,13 +94,21 @@ test("ADR 0027 Option A: conservative reservation bound requires frozen context 
   };
   assert.equal(computeRepairReservationBound({ max_tokens: 1000 }, "v1/messages", configuredSmaller)?.boundTokens, 201_000);
 
-  // Fail closed when context window is missing, cli_default, or model is passthrough.
+  // Fail closed when context window is missing, cli_default, pure client-configured (declared === null), or model is passthrough.
   assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {}), null);
   assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
     model_budget: frozenModelBudget({ configured: null, declared: null, effective: null, source: "cli_default" }),
   }), null);
+  for (const clientSource of ["job", "role_config", "credential_settings"] as const) {
+    assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+      model_budget: frozenModelBudget({ configured: 16_384, declared: null, effective: 16_384, source: clientSource }),
+    }), null, `pure client-configured ${clientSource} without declared window must fail closed`);
+  }
   assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
     ...snapshot, provider_model: { passthrough: true },
+  }), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+    ...snapshot, provider_model: { passthrough: false, health_status: "passthrough_allowed" },
   }), null);
 
   // Fail closed when output cap is missing/invalid, amplification is present, or server-side tools/state exist.
@@ -128,6 +136,20 @@ test("ADR 0027 Option A: conservative reservation bound requires frozen context 
   assert.equal(intent.repair_reserved_tokens, 400_000);
   assert.equal(intent.repair_reservation_bound_tokens, 204_096);
   assert.ok(intent.repair_reservation_basis);
+
+  // Pre-flight admission check on finite cap + unknown usage: remaining < bound fails closed, remaining === bound succeeds, unbounded fails closed.
+  assert.throws(
+    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 204_095, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", snapshot),
+    { code: "REPAIR_TOKEN_EXHAUSTED" },
+  );
+  assert.equal(
+    repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 204_096, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", snapshot).repair_reservation_bound_tokens,
+    204_096,
+  );
+  assert.throws(
+    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000, usage_status: "unknown" }), { max_tokens: 4096, tools: [{ type: "web_search_20250305", name: "web_search" }] }, "v1/messages", snapshot),
+    { code: "REPAIR_USAGE_UNKNOWN" },
+  );
 });
 
 test("ADR 0027 Option A: three admission buckets (finite bounded, unbounded/message_start, explicit 0 vs historical null)", () => {

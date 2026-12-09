@@ -23,7 +23,7 @@ export type RepairReservationBound = {
     schema: "deepsonar.repair-reservation-bound/v1";
     protocol: "messages" | "chat/completions" | "completions" | "responses";
     context_window_tokens: number;
-    context_window_source: Exclude<ModelTokenBudget["context_window_tokens"]["source"], "cli_default">;
+    context_window_source: "provider_declared";
     output_cap_tokens: number;
   };
 };
@@ -109,13 +109,17 @@ export function computeRepairReservationBound(
 
   const frozen = snapshot as Record<string, unknown>;
   const providerModel = frozen.provider_model;
-  if (providerModel && typeof providerModel === "object" && !Array.isArray(providerModel)
-    && (providerModel as Record<string, unknown>).passthrough === true) return null;
+  if (providerModel !== undefined && providerModel !== null) {
+    if (typeof providerModel !== "object" || Array.isArray(providerModel)) return null;
+    const pm = providerModel as Record<string, unknown>;
+    if (pm.passthrough === true || pm.health_status === "passthrough_allowed") return null;
+  }
   const parsedBudget = ModelTokenBudget.safeParse(frozen.model_budget);
   if (!parsedBudget.success) return null;
   const ctx = parsedBudget.data.context_window_tokens;
-  if (ctx.source === "cli_default" || ctx.effective === null) return null;
-  const contextWindow = ctx.declared !== null ? Math.max(ctx.effective, ctx.declared) : ctx.effective;
+  // Pure client-configured budgets (declared === null) are not upstream capacity bounds.
+  if (ctx.declared === null) return null;
+  const contextWindow = ctx.effective !== null ? Math.max(ctx.effective, ctx.declared) : ctx.declared;
   if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0) return null;
   const boundTokens = contextWindow + outputCap;
   if (!Number.isSafeInteger(boundTokens) || boundTokens <= 0) return null;
@@ -125,13 +129,16 @@ export function computeRepairReservationBound(
       schema: "deepsonar.repair-reservation-bound/v1",
       protocol: normalized,
       context_window_tokens: contextWindow,
-      context_window_source: ctx.source,
+      context_window_source: "provider_declared",
       output_cap_tokens: outputCap,
     },
   };
 }
 
-/** Freeze repair receipt reference and optional conservative reservation bound into effect intent. */
+/**
+ * Validate incoming request against remaining conservative budget (for finite caps with
+ * unsettled accounting-pending usage) and freeze repair receipt + bound into effect intent.
+ */
 export function repairEffectIntent(
   repairBudget: RepairTokenBudget,
   body: unknown,
@@ -139,6 +146,22 @@ export function repairEffectIntent(
   snapshot: unknown,
 ): Record<string, unknown> {
   const bound = computeRepairReservationBound(body, upstreamPath, snapshot);
+  if (repairBudget.limit_tokens !== null && repairBudget.limit_tokens > 0 && repairBudget.usage_status === "unknown") {
+    if (!bound) {
+      throw new RepairTokenBudgetError(
+        "REPAIR_USAGE_UNKNOWN",
+        "Repair usage is not settled; incoming request lacks a trustworthy provider-declared upper bound",
+        repairBudget,
+      );
+    }
+    if (repairBudget.remaining_tokens === null || bound.boundTokens > repairBudget.remaining_tokens) {
+      throw new RepairTokenBudgetError(
+        "REPAIR_TOKEN_EXHAUSTED",
+        "Repair token allowance cannot cover the incoming request conservative upper bound; stop and request human intervention",
+        repairBudget,
+      );
+    }
+  }
   return {
     repair_receipt_ref: repairBudget.receipt_ref,
     repair_reserved_tokens: repairBudget.remaining_tokens,

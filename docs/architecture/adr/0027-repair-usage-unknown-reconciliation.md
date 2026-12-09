@@ -24,12 +24,12 @@
 
 2026-12-09 维护者在 #1475 明确选择 **口径 A（封顶入账 / 保守预留）**：核心目标是不因 token 预算记账未结算而阻塞 Agent 修复行为，同时守住所有非预算安全边界。具体落地契约如下：
 
-1. **可信上界冻结（fail closed）**：在 Gateway 准入事务持有 Job 锁写入 `gateway_model_request` effect 时，通过 `computeRepairReservationBound` 从 **冻结的 `agent_snapshot_json.model_budget.context_window_tokens`（非 `cli_default`、非 passthrough 模型，且取 `max(effective, declared)` 防偏小）+ 请求显式输出上限**（`max_tokens` / `max_completion_tokens` / `max_output_tokens`）计算单请求保守上界，冻结写入 `intent_json.repair_reservation_bound_tokens` 与 `repair_reservation_basis`。
-   - **严禁使用流式中间帧（如 Anthropic `message_start`）的部分计数作为输入上界**，也不得按模型名猜测上下文窗口。
+1. **可信上界冻结（fail closed）**：在 Gateway 准入事务持有 Job 锁写入 `gateway_model_request` effect 时，通过 `computeRepairReservationBound` 从 **冻结的 provider 声明上下文窗口（`agent_snapshot_json.model_budget.context_window_tokens.declared !== null`，非 passthrough 模型，且取 `max(effective, declared)` 防偏小）+ 请求显式输出上限**（`max_tokens` / `max_completion_tokens` / `max_output_tokens`）计算单请求保守上界，冻结写入 `intent_json.repair_reservation_bound_tokens` 与 `repair_reservation_basis`。
+   - **纯客户端配置窗口（`declared === null`，包括 `cli_default`、`job`、`role_config`、`credential_settings` 无声明）不得作为有限预算的上游上界**；**严禁使用流式中间帧（如 Anthropic `message_start`）的部分计数**，也不得按模型名猜测上下文窗口。
    - 遇到非受支持协议、缺失/非法输出上限、`n > 1` / `best_of > 1`、批量 `prompt`、服务端工具（非客户端 `function`/`custom`）或服务端多轮状态字段（`mcp_servers`、`previous_response_id`、`conversation`、`container`）时一律返回 `null`（不记录可信上界）。
    - `assertGatewayUnambiguousPolicyJson` 同步拒绝顶层重复的 `tools`、`mcp_servers`、`previous_response_id`、`conversation`、`container` 键。
-2. **三类准入分桶（`composeRepairTokenBudget` / `assertRepairTokenBudget` / `admitGatewayRepair`）**：
-   - **有限封顶（`limit_tokens > 0`）+ 全部未知行均属待核实网关请求且均有可信冻结上界**：`usage_status` 保持 `"unknown"`，`reserved_tokens` 汇总所有待核实行的 `repair_reservation_bound_tokens`，`remaining_tokens = max(0, limit_tokens - known_tokens - reserved_tokens)`。当 `known_tokens + reserved_tokens < limit_tokens` 时放行新请求（由 Job 锁 + 进行中请求 `REPAIR_USAGE_PENDING` 原子串行化，避免并发双花）；当 `known_tokens + reserved_tokens >= limit_tokens` 时拒绝新请求并返回 `REPAIR_TOKEN_EXHAUSTED`。
+2. **三类准入分桶（`composeRepairTokenBudget` / `assertRepairTokenBudget` / `admitGatewayRepair` / `repairEffectIntent`）**：
+   - **有限封顶（`limit_tokens > 0`）+ 全部未知行均属待核实网关请求且均有可信冻结上界**：`usage_status` 保持 `"unknown"`，`reserved_tokens` 汇总所有待核实行的 `repair_reservation_bound_tokens`，`remaining_tokens = max(0, limit_tokens - known_tokens - reserved_tokens)`。放行新请求前在同一 Job 锁事务校验**待发请求自身的可信上界 `<= remaining_tokens`**（否则在写 `used_requests` / `effect` 及出站前以 `REPAIR_TOKEN_EXHAUSTED` 或 `REPAIR_USAGE_UNKNOWN` 拒绝）；在途请求由 `REPAIR_USAGE_PENDING` 原子串行化，避免并发双花或单次超额。
    - **有限封顶但任一未知行缺少可信上界，或存在非待核实未知（如 `not_reported`）**：不编造数字、不写 `settled`，`remaining_tokens = null`，维持 `REPAIR_USAGE_UNKNOWN` 拒绝。
    - **显式无限（`limit_tokens === 0`）与历史缺失/`null` 分开**：仅当冻结 `repair_token_limit === 0` 且所有未结算行均属待核实网关请求时，允许发起**新的**模型请求；原未知请求仍不可重放（`duplicate_gateway_request_id` / `gateway_recovery_effect_unresolved`）、`effect`/`ledger` 与 `usage_status` 保持 `unknown`；非待核实未知仍拒绝 `REPAIR_USAGE_UNKNOWN`；历史 `repair_token_limit = null` 或缺失仍拒绝 `REPAIR_TOKEN_LIMIT_UNCONFIGURED`；权限、有限 `job_tokens.max_tokens`、请求次数、Attempt、租约、取消与截止时间均不放宽。
 3. **权威回填无重复计费**：原 `unknown` 行的 `job_attempt_effects.status` 与 `job_usage_ledger.settlement_status` 保持 `'unknown'`；后续权威账单回填为 `settled/settled` 时，投影直接把该行从 `reserved_tokens` 转为 `known_tokens`，迟到、乱序或重复读取均不双计。
