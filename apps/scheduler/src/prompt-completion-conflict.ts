@@ -11,16 +11,18 @@
  * 但条件式与顺序式限制（「在核对完成前不要提交…，完毕后再提交」）不算冲突。
  */
 const PROHIBITION = "(?:不要|不需要|不用|无需|不得|禁止|请勿)";
-/** 允许的极短副词；「跳过/等待/依赖/省略/直接/重复」都会改变否定范围，不作硬拒绝依据。 */
-const ADVERB = "(?:再|尝试|自行)?";
+/** 允许的极短副词；「再/跳过/等待/依赖/省略/直接/重复」都会改变否定范围（如限次/顺序），不作硬拒绝依据。 */
+const ADVERB = "(?:尝试|自行)?";
 const SUBMIT_ACTION = "(?:提交|调用|发送|上报|回传)";
 const COMPLETION_OBJECT = "(?:完成信号|完成请求|完成回执|完成提案|mark_job_done)";
 const PROHIBITED_SUBMISSION = new RegExp(
-  `${PROHIBITION}${ADVERB}${SUBMIT_ACTION}[^。；，、,;:\\\\n]{0,8}?${COMPLETION_OBJECT}`,
+  `${PROHIBITION}${ADVERB}${SUBMIT_ACTION}([^。；，、,;:\\n]{0,8}?)${COMPLETION_OBJECT}`,
   "iu",
 );
 /** 只限制「重复/多次」的同义改写：只需一次，不是禁止提交。 */
 const REPEAT_ONLY = /(?:重复|再次|多次|反复)$/u;
+/** 修饰完成内容质量的定语（「不要提交空的完成信号」是质量要求，不是禁止完成）。 */
+const QUALITY_MODIFIER = /(?:空|空白|无效|不完整|未验证|未核实|无证据|缺证据|虚假|伪造|错误|占位|重复|多余|草率)的/u;
 /** 引用/元话语：把别人的话写进提示词、或讨论「不要说这件事」。 */
 const META_CUE = /(?:说|写|提到|声称)|[「“"]/u;
 /** 条件或顺序：这类限制不是禁止提交，只是要求先后顺序或前置条件满足后仍要提交。 */
@@ -53,6 +55,8 @@ export function findCompletionProhibition(
       if (META_CUE.test(clause)) continue;
       // 「在…之前」这类条件/顺序限制：不禁止提交，只要求顺序。
       if (CONDITIONAL_CUE.test(clause)) continue;
+      // 「不要提交空的完成信号」限制的是内容质量，不是禁止提交完成。
+      if (QUALITY_MODIFIER.test(match[1] ?? "")) continue;
       const before = clause.slice(0, match.index);
       // 同一子句内的否认直接否掉这个动作（「不是不要提交完成信号」）。
       if (/(?:不是|并非|而不是)/u.test(before)) continue;
