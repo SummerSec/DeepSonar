@@ -37,6 +37,7 @@
 | [Plan v2](PLAN_GAP_PROJECTION.md)、[任务判据评审](TASK_GOAL_REVIEW.md) | 操作员目标、累计预算、留存输出与完成门。离线回放见 [Plan replay](../agent-harness/plan-replay/README.md)。 |
 | [项目知识](PROJECT_KNOWLEDGE.md) | 任务收尾显式沉淀、人类维护和卡片、软件版本过滤、按版本反馈及阅读/采纳。自动下架可在符合条件时恢复；旧批量整理退役，`backfill` 只读历史。 |
 | [Skill 条件建议](SKILL_SUGGESTIONS.md)、[能力证据检查](../agent-harness/capability-evidence/README.md)、[适用证据检查](../agent-harness/capability-applicability/README.md) | 精确版本匹配和选择回执；离线工具不证明真实模型收益。 |
+| [审计范围、证据可见性与留存](AUDIT_EVIDENCE_RETENTION.md) | 审计写入与 append-only、证据可见性（`BLOB_DIR` / 4415）、人工续做封存限制与已知边界（#1484 现状整理）。 |
 | [Finding 查询与研究](PROJECT_FINDING_RESEARCH.md)、[去重实现](../apps/scheduler/src/domains/finding-research/policy.ts)、[离线评估](PROJECT_FINDING_EVALUATION.md) | 项目级聚类与 CJK 分词护栏；来源、独立技术验证与人工处置不合并。独立质量与公开强关系不由工程验收证明。 |
 | [人工确认漏洞](architecture/09-interface-specs.md#人工确认漏洞存在1264)、[证据追踪](EVIDENCE_TRACE.md)、[程序资格](PROGRAM_ELIGIBILITY.md) | 人工 `confirmed_vuln`、逐次处置证据、Fact 用途和 Artifact 字节来源；三者不代替平台技术验证。 |
 | [任务总报告](architecture/09-interface-specs.md#任务总报告的读者口径125012512026-11-24)、[任务结果声明](TASK_OUTCOME_REPORT.md) | 先给平台结论，再给审计和原始投影；可信区块全部置于不可信正文之前。 |
