@@ -119,6 +119,8 @@ if (!testDatabaseUrl) {
           && !/完成信号|完成协议/u.test(error.message),
       );
     } finally {
+      // events 以 job_id 外键引用 jobs，必须先清；attempts/effects 随 jobs 级联。
+      await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
       await sql`DELETE FROM jobs WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
