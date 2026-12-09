@@ -112,10 +112,17 @@ if (!testDatabaseUrl) {
       const invalidRole = await makeHubJob();
       await assert.rejects(
         preflightDeferredSemanticEvent(invalidRole, "hub_decision", {
-          intents: [{ from: [root.id], role: "no-such-role", description: "dispatch", prompt: "执行结束后提交 mark_job_done。" }],
+          intents: [{
+            from: [root.id],
+            role: "no-such-role",
+            // description ≥8、prompt ≥32：先过 shape 校验，才轮到角色校验。
+            description: "验证未知角色仍走原有分类，而不是被当成指令冲突。",
+            prompt: "按业务要求执行本轮复核：读取目标材料、记录证据位置，并在完成后按平台协议收尾。",
+          }],
         }),
         (error: unknown) => error instanceof ControlInputError
-          && error.code === "invalid_payload"
+          && error.code === "invalid_role"
+          && error.path === "intents.0.role"
           && !/完成信号|完成协议/u.test(error.message),
       );
     } finally {
