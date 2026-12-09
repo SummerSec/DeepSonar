@@ -88,6 +88,33 @@ test("docs-only changes plan a docs run with no heavy or specialist work", () =>
   assert.equal(plan.status, PLAN_STATUSES.OK);
 });
 
+test("#1496 只改 LESSONS.md 走文档快检，混改代码/符号链接/删除改名仍走完整检查", () => {
+  // 正例：仅修改普通文件 LESSONS.md → 文档模式，且文档保鲜仍在。
+  for (const document of [["M", "LESSONS.md"], ["A", "LESSONS.md"]]) {
+    const plan = buildRunPlan({ ...pr, draft: false, suitePaths: SUITE_PATHS, diffBytes: diff(document) });
+    assert.equal(plan.mode, RUN_MODES.DOCS, `${document[0]} LESSONS.md 必须走文档快检`);
+    assert.equal(plan.docsOnly, true);
+    assert.deepEqual(plan.requiredSuites, [], "不得拉起重型套件");
+  }
+  // 反例 1：与代码混改 → 完整检查。
+  const mixed = buildRunPlan({
+    ...pr, draft: false, suitePaths: SUITE_PATHS,
+    diffBytes: diff(["M", "LESSONS.md"], ["M", "apps/scheduler/src/dispatcher.ts"]),
+  });
+  assert.notEqual(mixed.mode, RUN_MODES.DOCS, "混改代码不能走文档快检");
+  // 反例 2：改成符号链接（非 100644 blob）→ 完整检查。
+  const symlinkDiff = Buffer.from([
+    ":100644 120000 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 M",
+    "LESSONS.md",
+  ].join("\0") + "\0", "utf8");
+  assert.notEqual(buildRunPlan({ ...pr, draft: false, suitePaths: SUITE_PATHS, diffBytes: symlinkDiff }).mode, RUN_MODES.DOCS, "符号链接必须走完整检查");
+  // 反例 3：删除或改名 → 完整检查。
+  for (const record of [["D", "LESSONS.md"], ["R100", "LESSONS.md", "LESSONS-old.md"]]) {
+    const plan = buildRunPlan({ ...pr, draft: false, suitePaths: SUITE_PATHS, diffBytes: diff(record) });
+    assert.notEqual(plan.mode, RUN_MODES.DOCS, `${record[0]} 必须走完整检查`);
+  }
+});
+
 test("#992 #994 documents drive the actual classifier-to-plan path without heavy jobs", () => {
   const documents = [change("CHANGELOG.md"), change("docs/PI_RPC_PAYLOAD_LIMITS.md")];
   for (const draft of [false, true]) {
