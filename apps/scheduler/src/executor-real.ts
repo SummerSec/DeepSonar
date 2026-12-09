@@ -853,6 +853,9 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
       registerJobEvidenceSecrets(jobId, [observationalMemoryGatewayToken]);
     }
     env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl; env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = config.gateway.modelRetryMaxAttempts; // #1476 同一注入路径
+    // #1476：同一个绝对截止时间（jobs.execution_deadline_at）随运行配置注入，
+    // 沙箱侧据此判断「还来不来得及再等一次退避」，不按 Attempt 启动时间重算。
+    if (job.execution_deadline_at) env.DEEPSONAR_JOB_DEADLINE_AT = new Date(job.execution_deadline_at as string | Date).toISOString();
     if (provider === "pi" && !materializedProviderConfig) {
       runtimeConfigFiles = materializeProviderSettings({
         agentCli: "pi",

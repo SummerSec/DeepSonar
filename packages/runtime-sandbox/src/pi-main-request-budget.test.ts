@@ -509,6 +509,54 @@ test("#1476 退避等待期间取消就不再发下一次请求", async () => {
   }
 });
 
+test("#1476 剩余时间不够这次退避就不再等待、不再发下一次", async () => {
+  const module = await load();
+  const allowanceCalls: string[] = [];
+  const server = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
+    if (req.url === "/gateway/_allowance") {
+      allowanceCalls.push(req.url);
+      res.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ remaining_tokens: 100, policy_required: true }));
+      return;
+    }
+    assert.match(req.url ?? "", /^\/gateway\/_settlement\//u);
+    // 网关证明原请求没开始：本来可以重试，但截止时间不够这次退避。
+    res.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ status: "not_started", reason: "gateway_transient" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+    const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
+    const calls: any[] = []; const context = { messages: [] };
+    const before = retryWaits.length;
+    let start: any, stream: any;
+    module.createPiMainRequestBudgetExtension({
+      DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl,
+      DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "5",
+      // 比首次退避（100ms）更近的绝对截止时间。
+      DEEPSONAR_JOB_DEADLINE_AT: new Date(Date.now() + 40).toISOString(),
+      ...privateAuth.environment,
+    }, async function* (_model: any, _ctx: any, options: any) {
+      calls.push(options);
+      yield { type: "start", partial: { content: [] } };
+      yield { type: "error", reason: "error", error: { errorMessage: "upstream 502 unreachable", content: [] } };
+    })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
+    start({}, { model, modelRegistry: { getAll: () => [] } });
+    const events: any[] = [];
+    for await (const event of stream(model, context, { headers: {} })) events.push(event);
+
+    assert.equal(retryWaits.length - before, 0, "剩余时间不够退避时不得等待");
+    assert.equal(calls.length, 1, "也不得再发下一次请求");
+    assert.equal(allowanceCalls.length, 1, "更不该再申请额度");
+    assert.equal(events.filter((event: any) => event.type === "error").length, 1, "只上报一个终态错误");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 test("#1476 第二次准入被拒时不再发出第二次请求", async () => {
   const module = await load();
   let allowanceCalls = 0;
