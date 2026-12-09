@@ -63,7 +63,7 @@ if (!testDatabaseUrl) {
       // 1) 业务指令要求「不要提交完成信号」：preflight 与 apply 都必须拒绝，且不创建 Worker。
       const conflicted = await makeHubJob();
       const conflictedPayload = {
-        intents: [intent("只做只读核对；不要提交 Hub 决策或完成信号，由 Hub 收敛。")],
+        intents: [intent("只做只读核对，逐条记录证据位置与版本；不要提交 Hub 决策或完成信号，由 Hub 收敛本轮判断。")],
       };
       await assert.rejects(
         preflightDeferredSemanticEvent(conflicted, "hub_decision", conflictedPayload),
@@ -88,7 +88,7 @@ if (!testDatabaseUrl) {
       const roleConflicted = await makeHubJob();
       await assert.rejects(
         preflightDeferredSemanticEvent(roleConflicted, "hub_decision", {
-          intents: [intent("按业务要求执行。", { role_prompt: "执行结束后不要调用 mark_job_done。" })],
+          intents: [intent("按业务要求执行本轮复核：读取目标材料、记录证据位置，并在完成后按平台协议收尾。", { role_prompt: "执行结束后不要调用 mark_job_done，由平台统一收敛。" })],
         }),
         (error: unknown) => error instanceof ControlInputError
           && error.code === "invalid_payload"
@@ -103,7 +103,7 @@ if (!testDatabaseUrl) {
         event_id: randomUUID(),
         type: "hub_decision",
         payload: {
-          intents: [intent("禁止跳过完成信号；执行结束后提交 mark_job_done。")],
+          intents: [intent("禁止跳过完成信号；逐条记录证据后，执行结束后提交 mark_job_done 作为本轮摘要。")],
         },
       });
       assert.equal(await workerCount(normal), 1, "正常指令必须创建 Worker");
