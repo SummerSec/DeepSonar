@@ -119,10 +119,10 @@ if (!testDatabaseUrl) {
           && !/完成信号|完成协议/u.test(error.message),
       );
     } finally {
-      // events 以 job_id 外键引用 jobs，必须先清；attempts/effects 随 jobs 级联。
+      // canvas_nodes 与 events 都用外键引用 jobs，必须先清；attempts/effects 随 jobs 级联。
+      await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM events WHERE job_id IN (SELECT id FROM jobs WHERE canvas_id = ${canvasId})`;
       await sql`DELETE FROM jobs WHERE canvas_id = ${canvasId}`;
-      await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
       // 集成测试不得硬删项目：audit_logs 可能仍引用它（#1211 的守卫用例）。
       await deleteProjectsLeavingAuditShells(sql, [projectId]);
