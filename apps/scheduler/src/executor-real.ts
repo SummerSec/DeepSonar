@@ -261,9 +261,8 @@ async function ingestSemanticEventObserved(
   jobId: string,
   event: EventEnvelopeInput,
 ): Promise<void> {
-  // The authoritative ingestion application records rate-limit metrics for
-  // every caller (real, fake, recovery, and direct); this wrapper only keeps
-  // the real-agent call sites uniform across semantic event types.
+  // The authoritative ingestion application records rate-limit metrics for every caller
+  // (real, fake, recovery, and direct); this wrapper only keeps real-agent call sites uniform.
   await ingestEvent(jobId, event);
 }
 
@@ -279,8 +278,8 @@ export function reconstructAgentRunError(
   message: string,
   details?: { code?: unknown; metadata?: unknown }, runnerErrorSource?: RealAgentResult["runnerErrorSource"],
 ): Error {
-  // Preserve the stable process result through terminal persistence; the
-  // recovery admission still requires independent exact-owner host evidence.
+  // Preserve the stable process result through terminal persistence; recovery admission
+  // still requires independent exact-owner host evidence.
   const error = new Error(runnerErrorSource === "process" && /^OPENSANDBOX_PTY_TRANSPORT_(ERROR|CLOSED)$/u.test(message)
     ? message : `agent 运行失败: ${message}`);
   const normalized = normalizeRuntimeErrorDetails(details);
@@ -312,8 +311,7 @@ export function acceptedCompletionSupersedesRunnerFailure(
   if (typeof result.error !== "string") return false;
   if (result.runnerErrorSource === "structured_terminal") return COMPLETION_REFUSAL_PATTERNS.pi.test(result.error) || COMPLETION_REFUSAL_PATTERNS.dsh.test(result.error);
   // #1045: only an error carrying our own exit framing qualifies; bare diagnostic text with
-  // process provenance stays a failure (#1016), as do signal-style exits (>=128) and any
-  // contaminated remainder.
+  // process provenance stays a failure (#1016), as do signal-style exits (>=128) and contamination.
   if (result.runnerErrorSource !== "process") return false;
   const framed = LOCAL_PROCESS_EXIT_FRAMING.exec(result.error);
   if (!framed || Number(framed[1]) >= 128) return false;
@@ -853,8 +851,7 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
       registerJobEvidenceSecrets(jobId, [observationalMemoryGatewayToken]);
     }
     env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl; env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = config.gateway.modelRetryMaxAttempts; // #1476 同一注入路径
-    // #1476：同一个绝对截止时间（jobs.execution_deadline_at）随运行配置注入，
-    // 沙箱侧据此判断「还来不来得及再等一次退避」，不按 Attempt 启动时间重算。
+    // #1476：注入同一个绝对截止时间，沙箱侧据此判断是否还值得再等一次退避。
     if (job.execution_deadline_at) env.DEEPSONAR_JOB_DEADLINE_AT = new Date(job.execution_deadline_at as string | Date).toISOString();
     if (provider === "pi" && !materializedProviderConfig) {
       runtimeConfigFiles = materializeProviderSettings({
