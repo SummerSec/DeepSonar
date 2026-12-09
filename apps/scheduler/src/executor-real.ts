@@ -687,6 +687,7 @@ export async function preparePlatformCapability(
   };
 }
 
+export function applyJobDeadlineEnv(job: { execution_deadline_at?: unknown; started_at?: unknown; timeout_sec?: unknown }, env: Record<string, string>): void { delete env.DEEPSONAR_JOB_DEADLINE_AT; const d = job.execution_deadline_at ? new Date(job.execution_deadline_at as string | Date) : job.started_at && Number(job.timeout_sec) > 0 ? new Date(new Date(job.started_at as string | Date).getTime() + Number(job.timeout_sec) * 1000) : null; if (d && Number.isFinite(d.getTime())) env.DEEPSONAR_JOB_DEADLINE_AT = d.toISOString(); }
 export async function executeReal(
   jobId: string,
   type: string,
@@ -788,7 +789,7 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
 
   // settings_config_json 只保存无密钥的 CLI 结构；所有 Credential 模型请求
   // 都经 Scheduler Gateway，沙箱只持当前 Job token。
-  const env: Record<string, string> = { ...snapshot.env_vars };
+  const env: Record<string, string> = { ...snapshot.env_vars }; delete env.DEEPSONAR_JOB_DEADLINE_AT;
   const materializedProviderConfig = hasMaterializedProviderConfig(snapshot.settings_config_json);
   let runtimeConfigFiles = snapshot.config_files.map((item) => ({ ...item }));
   let runtimeGatewayRouted = false;
@@ -851,8 +852,7 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
       registerJobEvidenceSecrets(jobId, [observationalMemoryGatewayToken]);
     }
     env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl; env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = config.gateway.modelRetryMaxAttempts; // #1476 同一注入路径
-    // #1476：注入同一个绝对截止时间，沙箱侧据此判断是否还值得再等一次退避。
-    if (job.execution_deadline_at) env.DEEPSONAR_JOB_DEADLINE_AT = new Date(job.execution_deadline_at as string | Date).toISOString();
+    applyJobDeadlineEnv(job, env);
     if (provider === "pi" && !materializedProviderConfig) {
       runtimeConfigFiles = materializeProviderSettings({
         agentCli: "pi",

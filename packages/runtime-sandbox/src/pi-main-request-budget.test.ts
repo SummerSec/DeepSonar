@@ -509,52 +509,97 @@ test("#1476 退避等待期间取消就不再发下一次请求", async () => {
   }
 });
 
-test("#1476 剩余时间不够这次退避就不再等待、不再发下一次", async () => {
+test("#1476 固定时钟对照：剩 99/100ms 停手，剩 101ms 退避重试，等待后超时不再查额度", async (t) => {
   const module = await load();
-  const allowanceCalls: string[] = [];
-  const server = http.createServer((req, res) => {
-    assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
-    if (req.url === "/gateway/_allowance") {
-      allowanceCalls.push(req.url);
+  const baseNow = Date.parse("2026-12-09T12:00:00.000Z");
+  let now = baseNow;
+  t.mock.method(Date, "now", () => now);
+  const runCase = async (remainingMs: number, sleepAdvanceMs: number) => {
+    now = baseNow;
+    const allowanceCalls: string[] = [];
+    const settlementCalls: string[] = [];
+    const server = http.createServer((req, res) => {
+      assert.equal(req.headers.authorization, "Bearer synthetic-main-token");
+      if (req.url === "/gateway/_allowance") {
+        allowanceCalls.push(req.url);
+        res.writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ remaining_tokens: 100, policy_required: true }));
+        return;
+      }
+      assert.match(req.url ?? "", /^\/gateway\/_settlement\//u);
+      settlementCalls.push(req.url!);
       res.writeHead(200, { "content-type": "application/json" })
-        .end(JSON.stringify({ remaining_tokens: 100, policy_required: true }));
-      return;
+        .end(JSON.stringify({ status: "not_started", reason: "gateway_transient" }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const prevGate = (globalThis as any).__deepsonarRetryGate;
+    (globalThis as any).__deepsonarRetryGate = (done: () => void) => {
+      now += sleepAdvanceMs;
+      queueMicrotask(done);
+    };
+    try {
+      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
+      const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
+      const calls: any[] = []; const context = { messages: [] };
+      const before = retryWaits.length;
+      let start: any, stream: any;
+      module.createPiMainRequestBudgetExtension({
+        DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl,
+        DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "5",
+        DEEPSONAR_JOB_DEADLINE_AT: new Date(baseNow + remainingMs).toISOString(),
+        ...privateAuth.environment,
+      }, async function* (_model: any, _ctx: any, options: any) {
+        calls.push(options);
+        if (calls.length === 1) {
+          yield { type: "start", partial: { content: [] } };
+          yield { type: "error", reason: "error", error: { errorMessage: "upstream 502 unreachable", content: [] } };
+          return;
+        }
+        yield { type: "done", reason: "stop", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } };
+      })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
+      start({}, { model, modelRegistry: { getAll: () => [] } });
+      const events: any[] = [];
+      for await (const event of stream(model, context, { headers: {} })) events.push(event);
+      return {
+        waits: retryWaits.slice(before),
+        calls: calls.length,
+        allowanceCalls: allowanceCalls.length,
+        settlementCalls: settlementCalls.length,
+        events,
+      };
+    } finally {
+      (globalThis as any).__deepsonarRetryGate = prevGate;
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
     }
-    assert.match(req.url ?? "", /^\/gateway\/_settlement\//u);
-    // 网关证明原请求没开始：本来可以重试，但截止时间不够这次退避。
-    res.writeHead(200, { "content-type": "application/json" })
-      .end(JSON.stringify({ status: "not_started", reason: "gateway_transient" }));
-  });
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  try {
-    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/gateway`;
-    const model = { provider: "fixture", id: "model", api: "openai-completions", baseUrl, maxTokens: 256, compat: {} };
-    const calls: any[] = []; const context = { messages: [] };
-    const before = retryWaits.length;
-    let start: any, stream: any;
-    module.createPiMainRequestBudgetExtension({
-      DEEPSONAR_REQUEST_POLICY_UPSTREAM: baseUrl,
-      DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "5",
-      // 比首次退避（100ms）更近的绝对截止时间。
-      DEEPSONAR_JOB_DEADLINE_AT: new Date(Date.now() + 40).toISOString(),
-      ...privateAuth.environment,
-    }, async function* (_model: any, _ctx: any, options: any) {
-      calls.push(options);
-      yield { type: "start", partial: { content: [] } };
-      yield { type: "error", reason: "error", error: { errorMessage: "upstream 502 unreachable", content: [] } };
-    })({ on: (_event: string, callback: any) => { start = callback; }, registerProvider: (_provider: string, config: any) => { stream = config.streamSimple; } });
-    start({}, { model, modelRegistry: { getAll: () => [] } });
-    const events: any[] = [];
-    for await (const event of stream(model, context, { headers: {} })) events.push(event);
+  };
 
-    assert.equal(retryWaits.length - before, 0, "剩余时间不够退避时不得等待");
-    assert.equal(calls.length, 1, "也不得再发下一次请求");
-    assert.equal(allowanceCalls.length, 1, "更不该再申请额度");
-    assert.equal(events.filter((event: any) => event.type === "error").length, 1, "只上报一个终态错误");
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+  for (const remainingMs of [99, 100]) {
+    const stopped = await runCase(remainingMs, 100);
+    assert.equal(stopped.settlementCalls, 1, `剩 ${remainingMs}ms 必须实际核对到 not_started 回执`);
+    assert.deepEqual(stopped.waits, [], `剩 ${remainingMs}ms 不够 100ms 退避时不得等待`);
+    assert.equal(stopped.calls, 1, `剩 ${remainingMs}ms 不得再发下一次请求`);
+    assert.equal(stopped.allowanceCalls, 1, `剩 ${remainingMs}ms 不得再查额度`);
+    const errors = stopped.events.filter((event: any) => event.type === "error");
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].error.errorMessage, "upstream 502 unreachable");
   }
+
+  const retried = await runCase(101, 100);
+  assert.equal(retried.settlementCalls, 1);
+  assert.deepEqual(retried.waits, [100], "剩 101ms 来得及完成 100ms 退避");
+  assert.equal(retried.allowanceCalls, 2);
+  assert.equal(retried.calls, 2);
+  assert.equal(retried.events.some((event: any) => event.type === "done"), true);
+
+  const expiredDuringSleep = await runCase(101, 105);
+  assert.equal(expiredDuringSleep.settlementCalls, 1);
+  assert.deepEqual(expiredDuringSleep.waits, [100]);
+  assert.equal(expiredDuringSleep.allowanceCalls, 1, "等待超时醒来后不得再查下轮 _allowance");
+  assert.equal(expiredDuringSleep.calls, 1, "等待超时醒来后不得再发下一次请求");
+  const expiredErrors = expiredDuringSleep.events.filter((event: any) => event.type === "error");
+  assert.equal(expiredErrors.length, 1);
+  assert.equal(expiredErrors[0].error.errorMessage, "upstream 502 unreachable");
 });
 
 test("#1476 第二次准入被拒时不再发出第二次请求", async () => {

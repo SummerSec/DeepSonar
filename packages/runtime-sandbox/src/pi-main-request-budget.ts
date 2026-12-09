@@ -696,6 +696,11 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
               // Do not publish a second message_start for a generation that never ran.
               retryOf = requestId;
               await delay(waitMs, undefined, { signal: options?.signal });
+              // 等待醒来后若已到达/超过绝对截止时间，立即按原失败结束，不再进入下一轮 _allowance。
+              if (deadlineMs !== null && Date.now() >= deadlineMs) {
+                if (pendingStart) output.push(pendingStart);
+                output.push(failure); break;
+              }
             }
           } catch (error) {
             output.push(failureEvent(error));

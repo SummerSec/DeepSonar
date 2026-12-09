@@ -10,8 +10,8 @@ import {
 export const PI_MEMORY_GOVERNED_WRAPPER_SHA256 = "4a5451eac7ab4dfbe9c00dc56bc7af04368eef3f11eefe77a3da0cce24f9b0f2";
 // OM imports this image-owned SDK context policy; bind its bytes as well as the wrapper.
 // #1262: rotated with the bodyHint diagnostic projection in pi-main-request-budget.ts.
-// #1476: 再次轮换——退避上限（MODEL_RETRY_MAX_DELAY_MS / modelRetryDelayMs）改了这个文件的字节。
-export const PI_MEMORY_CONTEXT_POLICY_SHA256 = "69dd280edc300b65ece09be1eeaecb6c695087b101349245ca6f9cdf63dc9fc6";
+// #1476: 再次轮换——退避上限与绝对截止时间守卫（readJobDeadlineMs / 等待前后复核）改了这个文件的字节。
+export const PI_MEMORY_CONTEXT_POLICY_SHA256 = "4d850ac0ce14d62ee3327cc3d068212f741370a141a4446fb84deb4aa2073a75";
 
 /** Runs inside the selected image before Pi can receive a prompt. */
 export const PI_MEMORY_IMAGE_GUARD_SOURCE = `
