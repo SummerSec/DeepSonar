@@ -11,6 +11,7 @@ cleanup() {
   docker ps -a --format '{{.Names}} {{.Status}}' > "$evidence/containers.txt"
   docker ps -aq --filter 'name=^sandbox-' | xargs -r docker rm -f
   "${compose[@]}" down -v
+  if [[ -n ${trial_volume:-} ]]; then docker volume rm "$trial_volume"; fi
 }
 trap cleanup EXIT
 script=packages/runtime-sandbox/src/opensandbox-version.ts
@@ -35,6 +36,22 @@ for image in "${refs[@]}" "$OPENSANDBOX_TRIAL_GUEST"; do
   docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$image" \
     | tee -a "$evidence/images.txt"
 done
+if [[ $OPENSANDBOX_TRIAL_SDK == 1.3.0 ]]; then
+  baseline=$(git show "HEAD:$script" | grep -oE 'docker.io/opensandbox/server@sha256:[a-f0-9]{64}')
+  fixture="$PWD/agent-harness/opensandbox/opensandbox-upgrade-sqlite.py"
+  docker pull --platform "$platform" "$baseline"
+  trial_volume=$(docker volume create)
+  run_db_phase() {
+    docker run --rm --network=none \
+      -v "$trial_volume:/db" -v "$fixture:/sqlite-fixture.py:ro" \
+      --entrypoint /app/.venv/bin/python3 "$1" /sqlite-fixture.py "$2"
+  }
+  {
+    run_db_phase "$baseline" seed
+    run_db_phase "$OPENSANDBOX_SERVER_IMAGE" upgrade
+    run_db_phase "$baseline" readback
+  } | tee "$evidence/sqlite.txt"
+fi
 OPENSANDBOX_TRIAL_BRIDGE=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
 export OPENSANDBOX_TRIAL_BRIDGE
 OPENSANDBOX_SCHEMA_GATE_REQUIRED=1 pnpm --filter @deepsonar/scheduler exec tsx --test \
