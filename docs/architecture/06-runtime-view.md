@@ -231,6 +231,8 @@ Verify 终态恢复与 orphan 收口由此成为纯 SQL 边界，复用现有 `w
 
 ## OpenSandbox upgrade and recovery boundary (IR-001/003)
 
+**#1485**：SDK 1.3.0 拒绝未收到终态的前台输出。Scheduler 的未知创建结果仍不自动重做。见[正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
+
 The 2026-11-01 [SDK binding](../../packages/runtime-sandbox/src/opensandbox-sdk-client.ts) explicitly disables SDK 1.2 implicit wake retry. Historical local installed-constructor create/connect/clone/ownership regressions are verified: `withTransportIfMissing()` clones and initializes an uninitialized config for SDK-owned closure, while an initialized config is borrowed and stays caller-owned. The client singleton stays uninitialized; upload recycling closes the previous local transport and passes a genuinely new uninitialized config to `Sandbox.connect`, without killing the remote sandbox. This does not delegate Job/Attempt/effect recovery to the SDK or prove live execution. Unknown/pending effects remain Scheduler-owned and are not replayable merely because an upstream wake marker appears. PTY/hosts mapping, frozen resources/network/volume input and create TTL remain unchanged; detailed source gates, scoped pinned-server parsing evidence and remaining live/native/final-combination boundaries are owned by the [upgrade record](../OPENSANDBOX_1_2_UPGRADE.md).
 
 ## 有界读取和语义事件
