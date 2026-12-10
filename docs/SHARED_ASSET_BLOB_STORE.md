@@ -148,6 +148,24 @@ Dispatcher、Reaper、reconcile 与 managed resource cleanup 均走同一 fence�
 
 回归入口为 `pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:unit:runtime-sandbox` 与 `pnpm ci:integration:shared-assets-volume`；现有 Actions 实际调用这些脚本。新源码覆盖两种 old-finally/new-prepare 交错、持锁 mount handoff、独立物理 backend 与业务池隔离、stale/cancelled/latest fence、strict Docker identity/generation 和 retry proof。本轮最终 SHA 的 PG/Docker/完整 Actions 尚待执行验收，不从替身或源码断言推导运行成功。
 
+### 历史 Docker 卷只读归属核对（#1489）
+
+使用 real Docker 部署的 Compose 项目和配置，在现有 Scheduler 容器中运行归属核对。命令只读取受管卷元数据和本库记录。
+
+```bash
+docker compose exec -T scheduler node /app/apps/scheduler/dist/shared-asset-ownership-cli.js
+```
+
+JSON 逐卷列出卷名、Job ID、generation、已有标签回执及 `ownership`。清单仅包含扫描时未关联活跃 Job 的受管卷。
+
+| `ownership` | 当前归属证据 |
+| --- | --- |
+| `untracked` | 标签无回执且本库无 Job。卷待核实保留。可以用旧部署的记录继续核对归属。 |
+| `conflict` | 标签有回执，但本库核验不匹配。 |
+| `reclaimable` | 回执匹配，或无回执且本库仍有 Job。删除仍须持锁复核当前 Job/Attempt 与卷身份。 |
+
+数据库或 daemon 查询失败时，命令以非零状态退出。`unknown_owner` 为零不证明卷已清理。周期扫描用 `deepsonar_cleanup_untracked_volumes` 报告待核实保留数量。`deepsonar_cleanup_residual_volumes` 统计上轮逐卷报错。整轮失败不刷新这些数量。回收结果以实际卷清单为准。
+
 ### 精确不存在诊断（#1039）
 
 2026-11-09 核对：共享 Docker/Podman 分类器补充 `Error response from daemon: no container with name or ID "<expected-name-or-id>" found: no such container`，并保留 `Error:` 方言。必须整条诊断匹配本次操作的精确资源类型和名称/不可变 ID；有 stderr 时优先核对 stderr。helper inspect 的明确缺失不退避，removeHelper 直接结束后继续重核并非 force 删除遗留卷；inspect 后按旧 ID 删除时已不存在也保持幂等。后继扫描从 daemon 重新枚举卷，清理成功的卷不会留在该枚举中，不新增或清理第二张容器清单。
