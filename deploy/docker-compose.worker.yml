@@ -10,7 +10,7 @@
 # Do not invent overlay networking; sandbox exec/PTY stays on OPEN_SANDBOX_USE_SERVER_PROXY.
 services:
   opensandbox-resource-preflight:
-    image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:25bebdcf1cf7724eb923faecbdbbf82d4038c6ab35c736151574726d14006f30}
+    image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160}  # yamllint disable-line rule:line-length
     restart: "no"
     network_mode: none
     read_only: true
@@ -26,7 +26,7 @@ services:
     depends_on:
       opensandbox-resource-preflight:
         condition: service_completed_successfully
-    image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:25bebdcf1cf7724eb923faecbdbbf82d4038c6ab35c736151574726d14006f30}
+    image: ${OPENSANDBOX_SERVER_IMAGE:-docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160}  # yamllint disable-line rule:line-length
     container_name: ${OPEN_SANDBOX_CONTAINER_NAME:-deepsonar-worker-opensandbox}
     restart: unless-stopped
     extra_hosts:

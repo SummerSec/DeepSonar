@@ -9,7 +9,7 @@ level = "INFO"
 
 [runtime]
 type = "kubernetes"
-execd_image = "docker.io/opensandbox/execd@sha256:c75836c46ef4302afccec182d5d7339eb2f905f51e3d73b7aa17bb76c832526c"
+execd_image = "docker.io/opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167"
 
 [kubernetes]
 namespace = "deepsonar-opensandbox"

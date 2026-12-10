@@ -11,7 +11,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@alibaba-group/opensandbox": "1.2.0",
+    "@alibaba-group/opensandbox": "1.3.0",
     "@deepsonar/runtime-manual-contract": "workspace:*",
     "@deepsonar/shared-types": "workspace:*",
     "undici": "^7.30.2",

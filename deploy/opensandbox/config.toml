@@ -10,8 +10,9 @@ max_sandbox_timeout_seconds = 86400
 level = "INFO"
 
 [runtime]
+execd_run_as_init = false
 type = "docker"
-execd_image = "docker.io/opensandbox/execd@sha256:c75836c46ef4302afccec182d5d7339eb2f905f51e3d73b7aa17bb76c832526c"
+execd_image = "docker.io/opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167"
 
 [docker]
 network_mode = "bridge"
@@ -36,7 +37,7 @@ pids_limit = 4096
 mode = "direct"
 
 [egress]
-image = "docker.io/opensandbox/egress@sha256:a3d30246e557525f3fa44d16226258268cea175532e652822bd1eb4e83e0f54d"
+image = "docker.io/opensandbox/egress@sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d"
 mode = "dns"
 disable_ipv6 = true
 readiness_timeout_seconds = 30.0

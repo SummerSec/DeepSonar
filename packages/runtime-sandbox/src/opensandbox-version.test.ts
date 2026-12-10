@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   OPENSANDBOX_EGRESS_IMAGE,
@@ -12,7 +13,7 @@ import {
 import { AGENT_CLI_RUNTIME_ADAPTERS } from "./runtime-adapters.js";
 
 test("OpenSandbox upgrades only accept pinned SDK and digest refs", () => {
-  assert.equal(assertOpenSandboxSdkVersion(OPENSANDBOX_SDK_VERSION), "1.2.0");
+  assert.equal(assertOpenSandboxSdkVersion(OPENSANDBOX_SDK_VERSION), "1.3.0");
   assert.throws(() => assertOpenSandboxSdkVersion("latest"), /OPENSANDBOX_SDK_UNPINNED/);
   assert.throws(() => assertOpenSandboxImmutableRef("opensandbox:latest", "server"), /OPENSANDBOX_PIN_UNPINNED/);
   assert.equal(
@@ -22,11 +23,19 @@ test("OpenSandbox upgrades only accept pinned SDK and digest refs", () => {
     ),
     "example.com/opensandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   );
-  const pin = readOpenSandboxPin({ sdk: "1.2.0" });
+  const pin = readOpenSandboxPin({ sdk: "1.3.0" });
   assert.equal(pin.schema, "deepsonar.opensandbox/v1");
   assert.equal(pin.serverImage, OPENSANDBOX_SERVER_IMAGE);
   assert.equal(pin.execdImage, OPENSANDBOX_EXECD_IMAGE);
   assert.equal(pin.egressImage, OPENSANDBOX_EGRESS_IMAGE);
+});
+
+test("OpenSandbox 1.3 deployments explicitly retain the 1.2 process topology", () => {
+  for (const profile of ["config.toml", "config.k8s.toml", "config.k8s.external.toml"]) {
+    const toml = readFileSync(new URL(`../../../deploy/opensandbox/${profile}`, import.meta.url), "utf8");
+    const runtime = toml.split(/^\[/m).find(section => section.startsWith("runtime]\n"));
+    assert.match(runtime ?? "", /^execd_run_as_init\s*=\s*false$/m, profile);
+  }
 });
 
 test("OpenSandbox RuntimeHost is CLI-agnostic and includes Pi and DSH", () => {
