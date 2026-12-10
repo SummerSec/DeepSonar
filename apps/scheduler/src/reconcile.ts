@@ -15,6 +15,7 @@ import { config } from "./config.js";
 import { cleanupManagedResourcesOnce } from "./resource-cleanup.js";
 import {
   cleanupSharedAssetsForJob,
+  classifyScannedSharedAssetOwnership,
   cleanupScannedSharedAssetsForJob,
   cleanupSandboxResourceForJob,
   isCanonicalSharedAssetId,
@@ -166,7 +167,6 @@ export interface SharedAssetsOrphanMetricsDependencies {
   listManagedVolumes: () => Promise<ManagedSharedAssetVolume[]>;
   hasJobRow: (jobId: string) => Promise<boolean>;
   verifyVolumeReceipt: (volume: { jobId: string; generation?: string; allocationReceipt?: string }) => Promise<boolean>;
-  now?: () => number;
 }
 
 export interface SharedAssetsOrphanMetricsSummary {
@@ -195,43 +195,42 @@ function defaultOrphanMetricsDependencies(): SharedAssetsOrphanMetricsDependenci
       return row?.exists === true;
     },
     verifyVolumeReceipt: (volume) => verifyRecordedVolumeAllocation(volume),
-    now: () => Date.now(),
   };
 }
 
-/**
- * Refresh orphan shared-assets volume gauges using the same read-only DB ownership
- * checks as scanned cleanup:
- * - `reclaimable`: verified local allocation receipt in `audit_logs`, or absent receipt with a local non-active `jobs` row
- * - `untracked`: absent receipt and absent `jobs` row (legacy/external volumes retained for manual inspection)
- * - `conflict`: carries an allocation receipt label that fails local `audit_logs` verification (rejected by cleanup)
- */
+type OrphanVolumeOwnership = "reclaimable" | "untracked" | "conflict";
+
+/** 逐卷核对 daemon 清单和本库归属。结果是快照，不能授权删除。 */
+export async function inspectSharedAssetsOrphanVolumes(
+  dependencies: SharedAssetsOrphanMetricsDependencies = defaultOrphanMetricsDependencies(),
+): Promise<Array<ManagedSharedAssetVolume & { ownership: OrphanVolumeOwnership }>> {
+  const activeJobIds = await dependencies.loadActiveJobIds();
+  const inventory: Array<ManagedSharedAssetVolume & { ownership: OrphanVolumeOwnership }> = [];
+  for (const volume of await dependencies.listManagedVolumes()) {
+    if (activeJobIds.has(volume.jobId.toLowerCase())) continue;
+    const ownership = await classifyScannedSharedAssetOwnership(volume,
+      () => dependencies.hasJobRow(volume.jobId), () => dependencies.verifyVolumeReceipt(volume));
+    inventory.push({ ...volume, ownership: ownership === "owned" ? "reclaimable" : ownership });
+  }
+  return inventory;
+}
+
+/** 启动对账复用只读清单。运行期积压由周期扫描独立统计。 */
 export async function refreshSharedAssetsOrphanMetrics(
   dependencies: SharedAssetsOrphanMetricsDependencies = defaultOrphanMetricsDependencies(),
+  clock: () => number = Date.now,
 ): Promise<SharedAssetsOrphanMetricsSummary> {
-  const activeJobIds = await dependencies.loadActiveJobIds();
-  const remainingOrphans = (await dependencies.listManagedVolumes())
-    .filter((volume) => !activeJobIds.has(volume.jobId.toLowerCase()));
-  const now = (dependencies.now ?? Date.now)();
+  const remainingOrphans = await inspectSharedAssetsOrphanVolumes(dependencies);
+  const now = clock();
   const oldestAgeSeconds = (volumes: Array<{ createdAt?: string }>) => volumes.reduce((maximum, volume) => {
     if (!volume.createdAt) return maximum;
     const createdAt = Date.parse(volume.createdAt);
     if (!Number.isFinite(createdAt)) return maximum;
     return Math.max(maximum, (now - createdAt) / 1_000);
   }, 0);
-  const reclaimable: ManagedSharedAssetVolume[] = [];
-  const untracked: ManagedSharedAssetVolume[] = [];
-  const conflict: ManagedSharedAssetVolume[] = [];
-  for (const volume of remainingOrphans) {
-    if (volume.allocationReceipt !== undefined) {
-      if (await dependencies.verifyVolumeReceipt(volume)) reclaimable.push(volume);
-      else conflict.push(volume);
-    } else if (await dependencies.hasJobRow(volume.jobId)) {
-      reclaimable.push(volume);
-    } else {
-      untracked.push(volume);
-    }
-  }
+  const reclaimable = remainingOrphans.filter((volume) => volume.ownership === "reclaimable");
+  const untracked = remainingOrphans.filter((volume) => volume.ownership === "untracked");
+  const conflict = remainingOrphans.filter((volume) => volume.ownership === "conflict");
   const reclaimableAgeSeconds = Math.max(0, oldestAgeSeconds(reclaimable));
   const untrackedAgeSeconds = Math.max(0, oldestAgeSeconds(untracked));
   const conflictAgeSeconds = Math.max(0, oldestAgeSeconds(conflict));

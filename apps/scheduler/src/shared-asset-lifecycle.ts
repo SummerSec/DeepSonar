@@ -6,6 +6,18 @@ import { sql } from "./db.js";
 const DOCKER_ALLOCATION_ACTION = "shared_assets.allocate_docker_volume";
 type ScannedVolume = { generation?: string; allocationReceipt?: string };
 
+type ScannedVolumeOwnership = "owned" | "untracked" | "conflict";
+
+/** 只分类归属证据，不授予删除许可。带回执时不得回退到 Job 记录。 */
+export async function classifyScannedSharedAssetOwnership(
+  volume: ScannedVolume,
+  hasLocalJob: () => boolean | Promise<boolean>,
+  ownsReceipt: () => Promise<boolean>,
+): Promise<ScannedVolumeOwnership> {
+  if (volume.allocationReceipt !== undefined) return await ownsReceipt() ? "owned" : "conflict";
+  return await hasLocalJob() ? "owned" : "untracked";
+}
+
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RECEIPT_ID_RE = /^[1-9]\d{0,18}$/;
 const MAX_PG_BIGINT = 9223372036854775807n;
@@ -356,13 +368,11 @@ async function cleanupSharedAssets(
     const state = await lock.state();
     let reason: Conflict | undefined;
     if (scanned) {
-      if (scanned.allocationReceipt !== undefined) {
-        if (!(await lock.ownsRecordedVolume(scanned))) reason = "unknown_owner";
-      } else if (state.job_id === null) {
-        // An absent Job without a local allocation receipt is expected for legacy/external
-        // volumes; retain silently without emitting conflict warnings on every scan.
-        return "untracked";
-      }
+      const ownership = await classifyScannedSharedAssetOwnership(scanned,
+        () => state.job_id !== null, () => lock.ownsRecordedVolume(scanned));
+      // 没有本库归属证据的卷待核实保留，不按扫描轮次累计冲突。
+      if (ownership === "untracked") return "untracked";
+      if (ownership === "conflict") reason = "unknown_owner";
     }
     if (!reason) {
       if (scanned && state.job_id !== null && state.job_id !== scope.jobId) reason = "unknown_owner";
