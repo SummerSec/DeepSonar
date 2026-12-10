@@ -50,9 +50,9 @@ if (budgetSdk.name !== '@earendil-works/pi-ai' || !${JSON.stringify(SDK_VERSIONS
     assertDshSdkIdentity(model, options, identity);
     return profile.piProvider.streamSimple(model, redactDshContext(context, identity), options);
   } });`;
-  const patched = "import { prepareSdkCall, frozenDshIdentity, assertDshSdkIdentity, redactDshContext } from './deepsonar-request-budget.mjs';\n" + verification
-    + original.replace(register, registration).replace(start, 'const sdkCall = await prepareSdkCall({ model, context, signal: watchdog.signal, frozenIdentity: frozenDshIdentity(), piAiRoot: ' + JSON.stringify(piAiRoot) + ', options: {')
-      .replace(end, '} });\n\t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(sdkCall.model, context, sdkCall.options), model.contextWindow, options.signal, model.id)[Symbol.asyncIterator]();');
+  const patched = "import { streamDshSdkCall, frozenDshIdentity, assertDshSdkIdentity, redactDshContext } from './deepsonar-request-budget.mjs';\n" + verification
+    + original.replace(register, registration).replace(start, 'const iterator = toStreamChunks(streamDshSdkCall({ model, context, frozenIdentity: frozenDshIdentity(), piAiRoot: ' + JSON.stringify(piAiRoot) + ', delegate: (model, context, options) => snapshot.models.streamSimple(model, context, options), options: {')
+      .replace(end, '} }), model.contextWindow, options.signal, model.id)[Symbol.asyncIterator]();');
   const output = root + '/lib/deepsonar-index.js';
   await writeFile(root + '/lib/deepsonar-request-budget.mjs', helper);
   await writeFile(resolve(installRoot, 'node_modules/@deepseek-ai/dsh-credentials/deepsonar-job-credentials.mjs'), privateArtifacts.DSH_PRIVATE_CREDENTIALS_SOURCE);

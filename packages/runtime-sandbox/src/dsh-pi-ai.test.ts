@@ -49,13 +49,10 @@ test("DSH accepts an arbitrary llm-pi-ai provider route from settings YAML", () 
   assert.deepEqual(model.reasoningEfforts, { low: "low", high: "high", max: "thinking-v2.5" });
 });
 
-test("#1476 DSH 不跟随重试配置：它的重试不进平台准入，未知结果无法证明会停手", () => {
-  const base = { settingsConfig: thirdPartySettings, credentialProvider: "openai", gatewayBaseUrl: "http://deepsonar-gateway:3100/gateway", model: "gpt-5.6" };
-  for (const env of [{}, { DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "30" }, { DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "bogus" }]) {
-    const runtime = buildDshPiAiRuntimeProjection({ ...base, env });
-    const profile = runtime.config.providers.xxxx as { retryPolicy: { maxRetries: number } };
-    assert.equal(profile.retryPolicy.maxRetries, 0, "DSH 始终不重试");
-  }
+test("#1476 平台包装层独占 DSH 重试，原生重试保持关闭", () => {
+  const runtime = buildDshPiAiRuntimeProjection({ settingsConfig: thirdPartySettings, credentialProvider: "openai",
+    gatewayBaseUrl: "http://deepsonar-gateway:3100/gateway", model: "gpt-5.6" });
+  assert.deepEqual(runtime.config.providers.xxxx?.retryPolicy, { mode: "normal", maxRetries: 0 });
 });
 
 test("DSH runtime projection routes third-party profiles through the Job Gateway", () => {

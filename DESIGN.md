@@ -277,7 +277,7 @@ pending → claimed → provisioning → running → succeeded
 - **额度咨询与结算探针（#1260 / #1262）**：`GET /gateway/_allowance` 只投影所需快照字段，不锁 Job/Attempt/token 行，也不预留额度。正式模型请求仍在锁内重新准入。Pi 结算探针收到 `404` 时按无证据处理：不得据此重试，也不将其转成 Job 终态错误。详见[Gateway 接口](docs/architecture/09-interface-specs.md#model-gateway)和[探针与日志](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的访问日志1262)。
 - **结算时序、用量诊断与同 Job 恢复（#1002 P1-9 / #1082 / #1230 / #1252）**：
   - 结算回执按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` 唯一持久身份查询（[#1230](docs/architecture/09-interface-specs.md#model-gateway)）；未压缩 Responses SSE 完成块有界暂存至上游结束与账本落盘（[#1252](docs/MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)）；最终用量与安全形态诊断保留 ≤2 KiB 无秘密摘要（[#1082](docs/MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)）。
-  - Gateway 503 仅在内核证实未启动时允许降级；Pi 同 Job 失败恢复仅对无内容且具 scoped Kernel `no-start` 证明的失败消费创建期冻结恢复许可，不退额度、不改 `never` replay policy（[Job-scoped 模型恢复](docs/MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9)）。
+  - Gateway 503 仅在内核证实未启动时允许降级；Pi 与 DSH 的同 Job 模型失败恢复仅对无内容且具 scoped Kernel `no-start` 证明的失败消费创建期冻结恢复许可，不退额度、不改 `never` replay policy（[Job-scoped 模型恢复](docs/MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9)）。
 - **凭据出口替换（#1032）**：Pi 主执行/OM 与 DSH 在 SDK 出口及 Claude PostToolUse 对已登记受管凭据做精确替换，Gateway 原字节守卫与拒绝审计继续兜底（[普通文本凭据出口](docs/MODEL_GATEWAY_TRANSPARENCY.md#普通文本凭据出口1032)）。详见 [MODEL_GATEWAY_TRANSPARENCY.md](docs/MODEL_GATEWAY_TRANSPARENCY.md) 与 [ADR 0017](docs/architecture/adr/0017-transparent-gateway-settlement.md)。
 
 ### 8.3 运行时适配器、沙箱与镜像治理

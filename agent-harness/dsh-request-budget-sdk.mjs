@@ -26,6 +26,10 @@ const api = openAICompletionsApi();
 let remaining = 80;
 const requests = [];
 let allowanceCount = 0;
+let nextFailure;
+let noStartRequest;
+const retryHeaders = [];
+const settlementIds = [];
 const server = http.createServer(async (request, response) => {
   assert.equal(request.headers.authorization, 'Bearer synthetic-dsh-token');
   if (request.url === '/gateway/_allowance') {
@@ -33,7 +37,15 @@ const server = http.createServer(async (request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ remaining_tokens: remaining, policy_required: true }));
     return;
   }
+  if (request.url.startsWith('/gateway/_settlement/')) {
+    const id = request.url.split('/').at(-1);
+    settlementIds.push(id);
+    const receipt = id === noStartRequest ? { status: 'not_started', reason: 'gateway_transient' } : { status: 'unknown' };
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(receipt));
+    return;
+  }
   assert.equal(request.url, '/gateway/chat/completions');
+  retryHeaders.push([request.headers['x-deepsonar-request-id'], request.headers['x-deepsonar-retry-of']]);
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks));
@@ -45,6 +57,13 @@ const server = http.createServer(async (request, response) => {
   assert.equal(body.model, 'synthetic-model');
   assert.equal(body.stream_options.include_usage, true);
   assert.equal(body.max_tokens ?? body.max_completion_tokens, remaining);
+  if (nextFailure) {
+    const { status, type } = nextFailure;
+    nextFailure = undefined;
+    noStartRequest = request.headers['x-deepsonar-request-id'];
+    response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { type, message: type } }));
+    return;
+  }
   response.writeHead(200, { 'content-type': 'text/event-stream' });
   response.write('data: ' + JSON.stringify({ id: 'synthetic', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta: { role: 'assistant', content: 'synthetic reply' }, finish_reason: null }] }) + '\n\n');
   response.write('data: ' + JSON.stringify({ id: 'synthetic', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 2, total_tokens: 4 } }) + '\n\n');
@@ -65,6 +84,7 @@ process.env.DEEPSONAR_OM_GATEWAY_TOKEN_FILE = join(credentialDirectory, 'om-toke
 writeFileSync(process.env.DEEPSONAR_CONTROL_TOKEN_FILE, 'synthetic-dsh-control', { mode: 0o600 });
 writeFileSync(process.env.DEEPSONAR_OM_GATEWAY_TOKEN_FILE, 'synthetic-dsh-om', { mode: 0o600 });
 process.env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = baseUrl;
+process.env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = '2';
 const provider = { id: model.provider, name: model.provider, baseUrl, getModels: () => [model],
   auth: { apiKey: { name: 'synthetic', resolve: async ({ credential }) => ({ auth: { apiKey: credential.key }, source: 'synthetic' }) } },
   stream: (m, c, o) => api.stream(m, c, o), streamSimple: (m, c, o) => api.streamSimple(m, c, o) };
@@ -109,7 +129,30 @@ try {
   for await (const chunk of ctx.llm.stream(options)) denied.push(chunk);
   assert.equal(requests.length, 2);
   assert.ok(denied.some(chunk => JSON.stringify(chunk).includes('BUDGET_EXHAUSTED')), JSON.stringify(denied));
-  console.log('DSH registered main/direct service requests passed real SDK synthetic-upstream checks');
+
+  remaining = 32;
+  const allowanceBeforeRetry = allowanceCount;
+  nextFailure = { status: 502, type: 'upstream_unreachable' };
+  await consume(ctx.llm.stream(options));
+  assert.equal(requests.length, 4);
+  assert.equal(allowanceCount, allowanceBeforeRetry + 2);
+  const [[first, firstRetryOf], [second, secondRetryOf]] = retryHeaders.slice(-2);
+  assert.match(first, /^[0-9a-f-]{36}$/u);
+  assert.match(second, /^[0-9a-f-]{36}$/u);
+  assert.notEqual(first, second);
+  assert.equal(firstRetryOf, undefined);
+  assert.equal(secondRetryOf, first);
+  assert.deepEqual(settlementIds, [first]);
+
+  nextFailure = { status: 403, type: 'credential_inactive' };
+  const preparedForbidden = await ctx.llm.prepareCall({ provider: options.provider, model: options.model, maxTokens: options.maxTokens });
+  const forbidden = [];
+  for await (const chunk of preparedForbidden.stream({ ...options, ...preparedForbidden.config })) forbidden.push(chunk);
+  assert.equal(requests.length, 5);
+  assert.equal(allowanceCount, allowanceBeforeRetry + 3);
+  assert.deepEqual(settlementIds, [first]);
+  assert.ok(forbidden.some(chunk => JSON.stringify(chunk).includes('credential_inactive')), JSON.stringify(forbidden));
+  console.log('DSH 主调用和直接服务通过固定 SDK 的合成网关检查');
 } finally {
   rmSync(credentialRoot, { recursive: true, force: true });
   await ctx.fiber.dispose();
