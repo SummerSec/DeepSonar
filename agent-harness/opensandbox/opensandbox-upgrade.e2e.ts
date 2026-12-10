@@ -124,7 +124,7 @@ async function proveLiveBehavior() {
       const name = openSandboxDockerContainerName(session.id);
       try {
         assert.equal((await session.getState()).toLowerCase(), "running");
-        const info = await fetch(`http://${domain}/v1/sandboxes/${session.id}`, { headers: { "OPEN-SANDBOX-API-KEY": apiKey } });
+        const info: Response = await fetch(`http://${domain}/v1/sandboxes/${session.id}`, { headers: { "OPEN-SANDBOX-API-KEY": apiKey } });
         assert(info.ok);
         assert.equal((await info.json() as { expiresAt: string | null }).expiresAt ?? null, null);
         const result = await session.run(probe, { timeoutMs: 10_000 });
@@ -146,7 +146,9 @@ async function proveLiveBehavior() {
           const exited = await collectPty(normal);
           assert.match(exited.text, /pty-complete/);
           assert.equal(exited.exitCode, 7);
-          const pty = await session.runAsync("python3 -u -c 'import time; print(\"interrupt-ready\"); time.sleep(60)'", { cwd: "/tmp", pty: true });
+          // execd 对信号终止的退出码是 -1；由夹具捕获 SIGINT 来区分是哪一种信号。
+          const signalProbe = "import signal, sys, time; signal.signal(signal.SIGINT, lambda *_: sys.exit(130)); print('interrupt-ready'); time.sleep(60)";
+          const pty = await session.runAsync(`python3 -u -c ${shellQuote(signalProbe)}`, { cwd: "/tmp", pty: true });
           const ready = Promise.withResolvers<void>();
           const collected = collectPty(pty, ready.resolve);
           try {
