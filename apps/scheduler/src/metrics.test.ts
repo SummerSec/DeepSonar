@@ -127,3 +127,23 @@ test("#1260 分位落进 +Inf 桶时报溢出，不用 300 秒低报尾部", () 
   // 95% 目标超过「≤300 秒」的累计数 → 只能报溢出，不能拿 300 秒冒充。
   assert.deepEqual(observeQuantileBucketSeconds(name, 0.95), { bucketSeconds: null, overflow: true });
 });
+
+test("#1508 Prometheus exports Reaper tick, step failure, skipped tick, and health gauges", async () => {
+  const { setGauge } = await import("./metrics.js");
+  inc("deepsonar_reaper_ticks_total", { result: "partial_error" });
+  inc("deepsonar_reaper_step_failures_total", { step: "execution_timeout", reason: "lock_timeout" });
+  inc("deepsonar_reaper_skipped_ticks_total");
+  setGauge("deepsonar_reaper_consecutive_failures", 2);
+  setGauge("deepsonar_reaper_last_tick_timestamp_seconds", 1_700_000_030);
+  setGauge("deepsonar_reaper_last_success_timestamp_seconds", 1_700_000_000);
+  setGauge("deepsonar_reaper_in_flight", 0);
+
+  const output = await renderMetrics();
+  assert.match(output, /^deepsonar_reaper_ticks_total\{result="partial_error"\} 1$/mu);
+  assert.match(output, /^deepsonar_reaper_step_failures_total\{step="execution_timeout",reason="lock_timeout"\} 1$/mu);
+  assert.match(output, /^deepsonar_reaper_skipped_ticks_total 1$/mu);
+  assert.match(output, /^deepsonar_reaper_consecutive_failures 2$/mu);
+  assert.match(output, /^deepsonar_reaper_last_tick_timestamp_seconds 1700000030$/mu);
+  assert.match(output, /^deepsonar_reaper_last_success_timestamp_seconds 1700000000$/mu);
+  assert.match(output, /^deepsonar_reaper_in_flight 0$/mu);
+});

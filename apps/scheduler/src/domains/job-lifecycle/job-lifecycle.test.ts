@@ -327,6 +327,83 @@ test("reapStalledExecution casts interpolated stall seconds to int before * inte
   );
 });
 
+test("#1508 Reaper SQL queries use bounded FOR UPDATE SKIP LOCKED batches to prevent single-row lock starvation", async () => {
+  const queries: string[] = [];
+  const db = Object.assign(
+    ((strings: TemplateStringsArray) => {
+      const query = strings.join(" ").replace(/\s+/gu, " ").trim();
+      queries.push(query);
+      return [];
+    }) as unknown as typeof sql,
+    { json: (value: unknown) => value },
+  );
+  const app = createSqlJobLifecycleApplication(db);
+  await app.reapExecutionTimeout();
+  await app.reapProvisionTimeout(300);
+  await app.reapLeaseOrphans();
+  await app.reapStalledExecution(900);
+
+  const timeoutSql = queries.find((q) => q.includes("超时（Reaper 判定）"));
+  const orphanSql = queries.find((q) => q.includes("lease 过期（Reaper 判定孤儿）"));
+  const stallSql = queries.find((q) => q.includes("产出停滞（Reaper 判定）"));
+  const provisionSelects = queries.filter((q) => q.includes("SELECT j.id") && q.includes("claimed_at"));
+  assert.ok(timeoutSql && /FOR UPDATE OF jobs SKIP LOCKED/i.test(timeoutSql) && /LIMIT/i.test(timeoutSql));
+  assert.ok(orphanSql && /FOR UPDATE OF jobs SKIP LOCKED/i.test(orphanSql) && /LIMIT/i.test(orphanSql));
+  assert.ok(stallSql && /FOR UPDATE OF jobs SKIP LOCKED/i.test(stallSql) && /LIMIT/i.test(stallSql));
+  assert.ok(provisionSelects.length >= 2 && provisionSelects.every((q) => /FOR UPDATE OF j SKIP LOCKED/i.test(q)));
+});
+
+test("#1508 reconcileRunning records unsettled persisted_deferred completion receipt without fabricating succeeded", async () => {
+  const receiptEventId = "92676922-1111-5222-a333-444444444444";
+  const jobId = "94ca0d9c-1111-4222-8333-444444444444";
+  const attemptId = "aaaaaaaa-1111-4222-8333-444444444444";
+  let updatedError: string | null = null;
+  let attemptOutcome: Record<string, unknown> | null = null;
+
+  const db = Object.assign(
+    ((strings: TemplateStringsArray, ...values: unknown[]) => {
+      const query = strings.join("?").replace(/\s+/gu, " ").trim();
+      if (query.includes("UPDATE jobs SET status = 'orphan'")) {
+        return [{ id: jobId, sandbox_id: null, type: "audit", canvas_id: null, project_id: "p1", priority: 0, error: "调度器重启（执行中断）", agent_snapshot_json: {} }];
+      }
+      if (query.includes("FROM events WHERE job_id = ? AND type = 'done'")) return [];
+      if (query.includes("payload_json->>'status' = 'persisted_deferred'")) {
+        return [{ event_id: receiptEventId, attempt_id: attemptId }];
+      }
+      if (query.includes("UPDATE jobs SET error = COALESCE(error, '') || ?")) {
+        updatedError = `调度器重启（执行中断）${String(values[0])}`;
+        return [{ error: updatedError }];
+      }
+      if (query.includes("SELECT * FROM job_attempts WHERE job_id = ? AND status = 'active'")) {
+        return [{
+          id: attemptId, job_id: jobId, attempt_no: 1, status: "active", phase: "agent.effect_pending",
+          sandbox_id: null, session_id: null, state_json: { version: 1, attempt_id: attemptId, job_id: jobId, attempt_no: 1, phase: "agent.effect_pending", replay_policy: "never", cancel_requested: false, current_effect_id: "run-1", sandbox_id: null, session_id: null, session_file: null, resource_labels: {}, snapshot_identity: {}, outcome: {} },
+        }];
+      }
+      if (query.includes("UPDATE job_attempts SET status = ?")) {
+        attemptOutcome = values[3] as Record<string, unknown>;
+        return [{ id: attemptId, status: "orphan" }];
+      }
+      return [];
+    }) as unknown as typeof sql,
+    { json: (value: unknown) => value },
+  );
+
+  const app = createSqlJobLifecycleApplication(db);
+  const rows = await app.reconcileRunning();
+  assert.equal(rows.length, 1);
+  assert.match(String(updatedError), /完成回执已接受但结算未完成/);
+  assert.match(String(updatedError), new RegExp(receiptEventId));
+  assert.equal(rows[0]?.error, updatedError);
+  assert.deepEqual(attemptOutcome, {
+    reason: "scheduler_restart",
+    result: "执行上下文丢失",
+    completion_receipt_accepted: true,
+    completion_settlement_status: "unsettled",
+    accepted_completion_receipt_ref: receiptEventId,
+  });
+});
+
 test("lock-order contract keeps Canvas-aware event ingress out of Job-first transactions", () => {
   assert.match(architectureDoc, /Event ingress \(Job-only\).*job-only side effects.*commit/s);
   assert.match(architectureDoc, /never acquire Canvas under an already-held Job lock/i);

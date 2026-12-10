@@ -118,6 +118,9 @@ export async function lockActiveExecution(tx: JobLifecycleDatabase, jobId: strin
   return attempt?.id === attemptId && attempt.cancel_requested === false;
 }
 
+const REAPER_BATCH_LIMIT = 200;
+const ACCEPTED_UNSETTLED_COMPLETION_NOTE = "；完成回执已接受但结算未完成";
+
 /** 调用者已锁定并更改 Job 状态。短期凭据在同一事务撤销，迟到的清理不能影响下一轮。 */
 async function settleStoppedJob(tx: JobLifecycleDatabase, jobId: string, status: "failed" | "timeout" | "orphan" | "cancelled",
   outcome: Record<string, unknown>, error: string, revokeReason: string) {
@@ -125,6 +128,68 @@ async function settleStoppedJob(tx: JobLifecycleDatabase, jobId: string, status:
   await archiveTerminalSnapshot(tx, jobId);
   await revokeJobTokensInTransaction(tx, jobId, revokeReason);
   await revokeJobCapabilityTokens(jobId, revokeReason, tx);
+}
+
+/**
+ * #1508：若 Job 已持久接受 mark_job_done（persisted_deferred）但尚未写入 done 语义事件，
+ * 终态停机（boot reconcile / Reaper）不得伪造 succeeded，也不得丢弃该事实，
+ * 而是返回受核验的回执引用，供外层在同事务内显式记入 jobs.error 与 job_attempts.outcome_json。
+ */
+async function findAcceptedUnsettledCompletionReceipt(
+  tx: JobLifecycleDatabase,
+  jobId: string,
+): Promise<{ receiptRef: string; attemptId: string | null } | null> {
+  const [done] = await tx`SELECT 1 AS present FROM events WHERE job_id = ${jobId} AND type = 'done' LIMIT 1`;
+  if (done) return null;
+  const [receipt] = await tx`
+    SELECT event_id, attempt_id
+      FROM events
+     WHERE job_id = ${jobId}
+       AND type = 'control_receipt'
+       AND payload_json->>'operation' = 'mark_job_done'
+       AND payload_json->>'status' = 'persisted_deferred'
+     ORDER BY job_seq DESC
+     LIMIT 1`;
+  if (!receipt?.event_id) return null;
+  return {
+    receiptRef: String(receipt.event_id),
+    attemptId: receipt.attempt_id ? String(receipt.attempt_id) : null,
+  };
+}
+
+async function settleStoppedJobWithCompletionEvidence(
+  tx: JobLifecycleDatabase,
+  row: Record<string, unknown>,
+  status: "failed" | "timeout" | "orphan",
+  baseOutcome: Record<string, unknown>,
+  baseError: string,
+  revokeReason: string,
+): Promise<void> {
+  const jobId = String(row.id);
+  const accepted = await findAcceptedUnsettledCompletionReceipt(tx, jobId);
+  if (accepted) {
+    const note = `${ACCEPTED_UNSETTLED_COMPLETION_NOTE}（receipt_ref=${accepted.receiptRef}）`;
+    const [updated] = await tx`
+      UPDATE jobs SET error = COALESCE(error, '') || ${note}
+      WHERE id = ${jobId}
+      RETURNING error`;
+    if (updated?.error !== undefined) row.error = updated.error;
+    await settleStoppedJob(
+      tx,
+      jobId,
+      status,
+      {
+        ...baseOutcome,
+        completion_receipt_accepted: true,
+        completion_settlement_status: "unsettled",
+        accepted_completion_receipt_ref: accepted.receiptRef,
+      },
+      `${baseError}${note}`,
+      revokeReason,
+    );
+    return;
+  }
+  await settleStoppedJob(tx, jobId, status, baseOutcome, baseError, revokeReason);
 }
 
 function rows(value: readonly JobLifecycleRow[]): JobLifecycleRow[] {
@@ -269,15 +334,31 @@ export function createSqlJobLifecycleApplication(
     /** Reaper 执行超时（多来源恢复操作）。 */
     async reapExecutionTimeout() {
       return atomically(async (tx) => {
+        if (db === sql) await tx`SET LOCAL lock_timeout = '5000ms'`;
         const result = await tx`
+          WITH due(due_id) AS (
+            SELECT id FROM jobs
+            WHERE status IN ('claimed','provisioning','running')
+              AND started_at IS NOT NULL
+              AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+            ORDER BY COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') ASC, id ASC
+            LIMIT ${REAPER_BATCH_LIMIT}
+            FOR UPDATE OF jobs SKIP LOCKED
+          )
           UPDATE jobs SET status = 'timeout', finished_at = now(),
                           error = COALESCE(error, '') || '超时（Reaper 判定）'
-          WHERE status IN ('claimed','provisioning','running')
-            AND started_at IS NOT NULL
-            AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+          FROM due
+          WHERE jobs.id = due.due_id
           RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
-          await settleStoppedJob(tx, String(row.id), "timeout", { reason: "reaper_timeout" }, "超时（Reaper 判定）", "reaper");
+          await settleStoppedJobWithCompletionEvidence(
+            tx,
+            row as Record<string, unknown>,
+            "timeout",
+            { reason: "reaper_timeout" },
+            "超时（Reaper 判定）",
+            "reaper",
+          );
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -291,6 +372,7 @@ export function createSqlJobLifecycleApplication(
       // 所以这里把单事务锁住的「基础截止已过但可能仍在复制」的行数限制在 600 以内（评审 r23）。
       const PAGE = 200, MAX_PAGES = 3;
       const timedOut = await atomically(async (tx) => {
+        if (db === sql) await tx`SET LOCAL lock_timeout = '5000ms'`;
         const now = new Date();
         const dueIds: string[] = [];
         const collect = (ids: string[]) => {
@@ -307,7 +389,7 @@ export function createSqlJobLifecycleApplication(
                        ${fallback}::int) * interval '1 second') <= now()
           ORDER BY j.claimed_at ASC, j.id ASC
           LIMIT ${PAGE}
-          FOR UPDATE OF j`;
+          FOR UPDATE OF j SKIP LOCKED`;
         collect(capped.map((row) => String(row.id)));
         // 第二遍：只扫描「基础截止已过」的候选（未过基础截止的还不该被锁），分页取锁后重读判定。
         let afterClaimed: string | null = null;
@@ -323,7 +405,7 @@ export function createSqlJobLifecycleApplication(
                              ${fallback}::int) * interval '1 second') <= now()
                 ORDER BY j.claimed_at ASC, j.id ASC
                 LIMIT ${PAGE}
-                FOR UPDATE OF j`
+                FOR UPDATE OF j SKIP LOCKED`
             : await tx`
                 SELECT j.id, j.claimed_at::text AS claimed_at
                 FROM jobs j
@@ -334,7 +416,7 @@ export function createSqlJobLifecycleApplication(
                              ${fallback}::int) * interval '1 second') <= now()
                 ORDER BY j.claimed_at ASC, j.id ASC
                 LIMIT ${PAGE}
-                FOR UPDATE OF j`;
+                FOR UPDATE OF j SKIP LOCKED`;
           if (!locked.length) break;
           const last = locked[locked.length - 1]!;
           afterClaimed = String(last.claimed_at);
@@ -381,20 +463,36 @@ export function createSqlJobLifecycleApplication(
      */
     async reapLeaseOrphans() {
       return atomically(async (tx) => {
+        if (db === sql) await tx`SET LOCAL lock_timeout = '5000ms'`;
         const result = await tx`
+          WITH due(due_id) AS (
+            SELECT id FROM jobs
+            WHERE status = 'running'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at < now()
+              AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
+              AND COALESCE(
+                (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
+                '-infinity'::timestamptz
+              ) < lease_expires_at
+            ORDER BY lease_expires_at ASC, id ASC
+            LIMIT ${REAPER_BATCH_LIMIT}
+            FOR UPDATE OF jobs SKIP LOCKED
+          )
           UPDATE jobs SET status = 'orphan', finished_at = now(),
                           error = COALESCE(error, '') || 'lease 过期（Reaper 判定孤儿）'
-          WHERE status = 'running'
-            AND lease_expires_at IS NOT NULL
-            AND lease_expires_at < now()
-            AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
-            AND COALESCE(
-              (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
-              '-infinity'::timestamptz
-            ) < lease_expires_at
+          FROM due
+          WHERE jobs.id = due.due_id
           RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
-          await settleStoppedJob(tx, String(row.id), "orphan", { reason: "lease_expired" }, "lease 过期（Reaper 判定孤儿）", "reaper");
+          await settleStoppedJobWithCompletionEvidence(
+            tx,
+            row as Record<string, unknown>,
+            "orphan",
+            { reason: "lease_expired" },
+            "lease 过期（Reaper 判定孤儿）",
+            "reaper",
+          );
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -415,6 +513,7 @@ export function createSqlJobLifecycleApplication(
       const inflightMin = INFLIGHT_TOOL_BUDGET_MIN_SEC;
       const inflightMultiplier = INFLIGHT_TOOL_BUDGET_MULTIPLIER;
       return atomically(async (tx) => {
+        if (db === sql) await tx`SET LOCAL lock_timeout = '5000ms'`;
         // #1086：stall 下限与 in-flight tool 预算共用同一 floor 表达式，避免第二套阈值漂移。
         // 开关语义只看未叠加 floor 的配置值：runtime_knobs.stall_sec=0（或平台默认 0）
         // 仍明确关闭 watchdog，Chrome/Hub floor 不越权打开（评审 P1，SQL 与 TS 对齐）。
@@ -495,46 +594,75 @@ export function createSqlJobLifecycleApplication(
         // #1304 跟进：判据从「信号未过预算」改成「信号存在」。信号过期或不可信只说明
         // 我们不知道它何时停止，仍然是「工具有始无终」，不能被记成普通停滞。
         const inflightStalled = await tx`
+          WITH due(due_id) AS (
+            SELECT id FROM jobs
+            WHERE status = 'running'
+              AND started_at IS NOT NULL
+              AND ${configuredSec}::int > 0
+              AND ${leaseLive}
+              AND ${inflightSignal}
+              -- 「能否确认是工具超时」必须由可信标记时间证明；坏值/缺时间不得写成
+              -- 「已确认工具超时」（#1306 评审）。
+              AND ${trustedMarkerAt} IS NOT NULL
+              -- 刚写入的标记不能立刻算成「工具超时」：标记自身也要超过预算，
+              -- 否则一次心跳/新工具启动就会被误记成确认超时（评审 r6）。
+              AND ${trustedMarkerAt} + ${inflightBudget} < now()
+              AND ${lastActivity} + ${inflightBudget} < now()
+            ORDER BY started_at ASC, id ASC
+            LIMIT ${REAPER_BATCH_LIMIT}
+            FOR UPDATE OF jobs SKIP LOCKED
+          )
           UPDATE jobs SET status = 'failed', finished_at = now(),
                           error = COALESCE(NULLIF(error, ''), '')
                             || CASE WHEN COALESCE(NULLIF(error, ''), '') = '' THEN '' ELSE E'\n' END
                             || ${INFLIGHT_TOOL_STALL_ERROR}
                             || '；tool=' || COALESCE(NULLIF(payload_json #>> '{runtime_activity,inflight_tool}', ''), 'unknown')
                             || '；signal_at=' || COALESCE(payload_json #>> '{runtime_activity,at}', 'unknown')
-          WHERE status = 'running'
-            AND started_at IS NOT NULL
-            AND ${configuredSec}::int > 0
-            AND ${leaseLive}
-            AND ${inflightSignal}
-            -- 「能否确认是工具超时」必须由可信标记时间证明；坏值/缺时间不得写成
-            -- 「已确认工具超时」（#1306 评审）。
-            AND ${trustedMarkerAt} IS NOT NULL
-            -- 刚写入的标记不能立刻算成「工具超时」：标记自身也要超过预算，
-            -- 否则一次心跳/新工具启动就会被误记成确认超时（评审 r6）。
-            AND ${trustedMarkerAt} + ${inflightBudget} < now()
-            AND ${lastActivity} + ${inflightBudget} < now()
+          FROM due
+          WHERE jobs.id = due.due_id
           RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
             EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`;
         for (const row of inflightStalled) {
-          await settleStoppedJob(tx, String(row.id), "failed",
+          await settleStoppedJobWithCompletionEvidence(
+            tx,
+            row as Record<string, unknown>,
+            "failed",
             { reason: INFLIGHT_TOOL_STALL_REASON, signal_at: row.signal_at.toISOString(),
               last_activity_at: row.last_activity_at.toISOString(), budget_sec: row.budget_sec,
-              process_liveness: "unknown" }, INFLIGHT_TOOL_STALL_ERROR, "reaper");
+              process_liveness: "unknown" },
+            INFLIGHT_TOOL_STALL_ERROR,
+            "reaper",
+          );
         }
         const result = await tx`
+          WITH due(due_id) AS (
+            SELECT id FROM jobs
+            WHERE status = 'running'
+              AND started_at IS NOT NULL
+              AND ${configuredSec}::int > 0
+              AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
+              -- #1304 评审：清理资格与原因归类分开。有效租约 + 有工具信号的行属于「工具在飞」：
+              -- 未超预算由上面的分支继续等，超预算由上一段记成工具超时；租约过期/为空但留下
+              -- 旧信号的行没有 owner 可等，必须由普通停滞兜底，否则永远没人清理。
+              AND NOT (${leaseLive} AND ${inflightSignalFresh})
+            ORDER BY started_at ASC, id ASC
+            LIMIT ${REAPER_BATCH_LIMIT}
+            FOR UPDATE OF jobs SKIP LOCKED
+          )
           UPDATE jobs SET status = 'failed', finished_at = now(),
                           error = COALESCE(error, '') || '产出停滞（Reaper 判定）'
-          WHERE status = 'running'
-            AND started_at IS NOT NULL
-            AND ${configuredSec}::int > 0
-            AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
-            -- #1304 评审：清理资格与原因归类分开。有效租约 + 有工具信号的行属于「工具在飞」：
-            -- 未超预算由上面的分支继续等，超预算由上一段记成工具超时；租约过期/为空但留下
-            -- 旧信号的行没有 owner 可等，必须由普通停滞兜底，否则永远没人清理。
-            AND NOT (${leaseLive} AND ${inflightSignalFresh})
+          FROM due
+          WHERE jobs.id = due.due_id
           RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
-          await settleStoppedJob(tx, String(row.id), "failed", { reason: "reaper_stall" }, "产出停滞（Reaper 判定）", "reaper");
+          await settleStoppedJobWithCompletionEvidence(
+            tx,
+            row as Record<string, unknown>,
+            "failed",
+            { reason: "reaper_stall" },
+            "产出停滞（Reaper 判定）",
+            "reaper",
+          );
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
@@ -627,7 +755,7 @@ export function createSqlJobLifecycleApplication(
       });
     },
 
-    /** 启动对账恢复：running -> orphan，并记录重启证据。 */
+    /** 启动对账恢复：running -> orphan，并记录重启证据与未结算完成回执。 */
     async reconcileRunning() {
       return atomically(async (tx) => {
         const result = await tx`
@@ -636,12 +764,13 @@ export function createSqlJobLifecycleApplication(
           WHERE status = 'running'
           RETURNING id, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
         for (const row of result) {
-          await settleStoppedJob(
+          await settleStoppedJobWithCompletionEvidence(
             tx,
-            String(row.id),
+            row as Record<string, unknown>,
             "orphan",
             { reason: "scheduler_restart", result: "执行上下文丢失" },
-            "调度器重启（执行中断）", "orphan_reconcile",
+            "调度器重启（执行中断）",
+            "orphan_reconcile",
           );
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。

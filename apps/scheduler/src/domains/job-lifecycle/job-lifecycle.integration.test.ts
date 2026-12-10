@@ -18,7 +18,7 @@ if (!testDatabaseUrl) {
 
     const { migrate, sql } = await import("../../db.js");
     const { createSqlJobLifecycleApplication } = await import("./application.js");
-    const { createAttempt } = await import("../job-attempt/application.js");
+    const { beginEffect, createAttempt } = await import("../job-attempt/application.js");
     await migrate();
 
     const projectId = randomUUID();
@@ -596,6 +596,101 @@ if (!testDatabaseUrl) {
       assert.deepEqual(statuses[ignoredId], { status: "ignored", reason: null });
       const [liveFinding] = await sql`SELECT verify_status FROM findings WHERE id = ${liveFindingId}`;
       assert.equal(liveFinding.verify_status, "needs_human");
+
+      // #1508：单行被并发事务持锁时，Reaper 必须跳过被锁行并立即收口其他已到期 Job，绝不整批阻塞/回滚。
+      const lockedTimeoutId = await insertJob("running");
+      const unlockedTimeoutId = await insertJob("running");
+      await sql`
+        UPDATE jobs
+           SET started_at = now() - interval '20 seconds', timeout_sec = 1
+         WHERE id = ANY(${[lockedTimeoutId, unlockedTimeoutId]}::uuid[])`;
+      await createAttempt(sql, lockedTimeoutId, { agent_cli: "claude-code" });
+      await createAttempt(sql, unlockedTimeoutId, { agent_cli: "claude-code" });
+
+      let releaseRowLock!: () => void;
+      let lockTxDone!: Promise<unknown>;
+      const rowLockHeld = new Promise<void>((resolve) => {
+        lockTxDone = sql.begin(async (lockTxRaw) => {
+          const lockTx = lockTxRaw as unknown as typeof sql;
+          await lockTx`SELECT id FROM jobs WHERE id = ${lockedTimeoutId} FOR UPDATE`;
+          resolve();
+          await new Promise<void>((done) => { releaseRowLock = done; });
+        });
+      });
+      await rowLockHeld;
+      try {
+        const reapedWhileLocked = await app.reapExecutionTimeout();
+        const reapedWhileLockedIds = new Set(reapedWhileLocked.map((row) => String(row.id)));
+        assert.equal(reapedWhileLockedIds.has(unlockedTimeoutId), true,
+          "未锁定的到期 Job 必须在持锁并发下立即收口");
+        assert.equal(reapedWhileLockedIds.has(lockedTimeoutId), false,
+          "被并发事务持锁的 Job 必须被 SKIP LOCKED 跳过而非拖死整批");
+      } finally {
+        releaseRowLock();
+        await lockTxDone;
+      }
+      // 释放锁后下一轮立刻收口原本被锁的 Job。
+      const reapedAfterUnlock = await app.reapExecutionTimeout();
+      assert.equal(reapedAfterUnlock.some((row) => String(row.id) === lockedTimeoutId), true,
+        "释放行锁后下一轮必须立即收口该到期 Job");
+
+      // #1508：已持久接受 mark_job_done（persisted_deferred）但尚未写入 done 的 running Job
+      // 遭遇 boot reconcile 时，不伪造 succeeded、不绕过未知外部效果保护，但必须显式记录
+      // 「完成回执已接受但结算未完成」及 receipt_ref，普通中断 Job 不带该标记。
+      const deferredReconcileId = await insertJob("running");
+      const plainReconcileId = await insertJob("running");
+      const deferredAttempt = await createAttempt(sql, deferredReconcileId, { agent_cli: "claude-code" });
+      const deferredAttemptId = String(deferredAttempt.id);
+      await createAttempt(sql, plainReconcileId, { agent_cli: "claude-code" });
+      await beginEffect(sql, deferredAttemptId, { effectId: "agent-run-1508", kind: "agent_run", replayPolicy: "never" });
+      await beginEffect(sql, deferredAttemptId, { effectId: "gw-req-1508", kind: "gateway_model_request", replayPolicy: "never" });
+      const deferredReceiptId = randomUUID();
+      await sql`
+        INSERT INTO events (job_id, attempt_id, event_id, job_seq, type, payload_json)
+        VALUES (
+          ${deferredReconcileId},
+          ${deferredAttemptId},
+          ${deferredReceiptId},
+          1,
+          'control_receipt',
+          ${sql.json({
+            v: 1,
+            operation: "mark_job_done",
+            status: "persisted_deferred",
+            idempotency_key: randomUUID(),
+            proposal_revision: 0,
+            attempt_id: deferredAttemptId,
+          } as never)}
+        )`;
+
+      const reconciled = await app.reconcileRunning();
+      assert.equal(reconciled.some((row) => String(row.id) === deferredReconcileId), true);
+      assert.equal(reconciled.some((row) => String(row.id) === plainReconcileId), true);
+
+      const [deferredJobRow] = await sql`SELECT status, error FROM jobs WHERE id = ${deferredReconcileId}`;
+      assert.equal(deferredJobRow.status, "orphan", "persisted_deferred 不得被 boot reconcile 伪造成 succeeded");
+      assert.match(String(deferredJobRow.error), /完成回执已接受但结算未完成/);
+      assert.match(String(deferredJobRow.error), new RegExp(deferredReceiptId));
+
+      const [deferredAttemptRow] = await sql`SELECT status, outcome_json FROM job_attempts WHERE id = ${deferredAttemptId}`;
+      assert.equal(deferredAttemptRow.status, "orphan");
+      assert.equal((deferredAttemptRow.outcome_json as Record<string, unknown>).completion_receipt_accepted, true);
+      assert.equal((deferredAttemptRow.outcome_json as Record<string, unknown>).completion_settlement_status, "unsettled");
+      assert.equal((deferredAttemptRow.outcome_json as Record<string, unknown>).accepted_completion_receipt_ref, deferredReceiptId);
+
+      const deferredEffects = await sql`SELECT effect_kind, status FROM job_attempt_effects WHERE attempt_id = ${deferredAttemptId} ORDER BY effect_kind`;
+      assert.deepEqual(
+        deferredEffects.map((row) => ({ kind: row.effect_kind, status: row.status })),
+        [
+          { kind: "agent_run", status: "unknown" },
+          { kind: "gateway_model_request", status: "unknown" },
+        ],
+        "未结算的外部效果必须保持 unknown，不得因 persisted_deferred 跳过未知效果保护",
+      );
+
+      const [plainJobRow] = await sql`SELECT status, error FROM jobs WHERE id = ${plainReconcileId}`;
+      assert.equal(plainJobRow.status, "orphan");
+      assert.equal(plainJobRow.error, "调度器重启（执行中断）");
     } finally {
       await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;

@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createJobLifecycleApplication } from "./domains/job-lifecycle/application.js";
+import { getProcessGauge } from "./metrics.js";
+import {
+  classifyReaperError,
+  reapOnce,
+  reaperRuntimeStatus,
+  resetReaperRuntimeStatusForTest,
+  startReaper,
+  type ReaperDependencies,
+} from "./reaper.js";
+
+function noopLifecycle(overrides: Partial<Parameters<typeof createJobLifecycleApplication>[0]> = {}) {
+  return createJobLifecycleApplication({
+    transitionJob: async () => null,
+    reapExecutionTimeout: async () => [],
+    reapProvisionTimeout: async () => [],
+    reapLeaseOrphans: async () => [],
+    reapStalledExecution: async () => [],
+    reapWaitingHumanTimeout: async () => [],
+    ...overrides,
+  });
+}
+
+function baseDeps(overrides: Partial<ReaperDependencies> = {}): ReaperDependencies {
+  return {
+    pumpCompletionRecoveries: async () => ({ cursor: null, scanned: 0, woken: 0, failed: 0, stoppedJobs: [] }),
+    createLifecycle: () => noopLifecycle(),
+    loadGlobalRules: async () => ({ provisionTimeoutSec: 300, stallSec: 900 }),
+    stopPlatformBlockedHubs: async () => ({ stoppedJobs: [], nextJobId: null }),
+    destroySandbox: async () => {},
+    cleanupSharedAssets: async () => {},
+    convergeTerminalJob: async () => {},
+    releaseOrphanSandboxLeases: async () => 0,
+    reapExpiredDeviceLeases: async () => 0,
+    reapExpiredHumanNodes: async () => 0,
+    recoverNativeStatusSummaries: async () => {},
+    agentMode: "fake",
+    waitingHumanSec: 1800,
+    cleanupTimeoutMs: 500,
+    ...overrides,
+  };
+}
+
+test("#1508 classifyReaperError maps lock, statement timeout, deadlock, and pool errors to low-cardinality reasons", () => {
+  assert.equal(classifyReaperError(Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" })), "lock_timeout");
+  assert.equal(classifyReaperError(new Error("could not obtain lock on row in relation jobs")), "lock_timeout");
+  assert.equal(classifyReaperError(Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" })), "statement_timeout");
+  assert.equal(classifyReaperError(Object.assign(new Error("deadlock detected"), { code: "40P01" })), "deadlock");
+  assert.equal(classifyReaperError(Object.assign(new Error("too many clients already"), { code: "53300" })), "pool_or_connection");
+  assert.equal(classifyReaperError(Object.assign(new Error("connection lost"), { code: "08006" })), "pool_or_connection");
+  assert.equal(classifyReaperError(Object.assign(new Error("connect failed"), { code: "CONNECT_TIMEOUT" })), "pool_or_connection");
+  assert.equal(classifyReaperError(new Error("unexpected domain error")), "error");
+});
+
+test("#1508 step failures in earlier phases do not starve execution timeout, lease orphan, or stall reaping", async () => {
+  resetReaperRuntimeStatusForTest();
+  let tickTime = 1_700_000_000_000;
+  const converged: Array<{ id: string; status: string }> = [];
+
+  const first = await reapOnce(
+    "42",
+    "cursor-1",
+    baseDeps({
+      now: () => tickTime,
+      pumpCompletionRecoveries: async () => {
+        throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      },
+      createLifecycle: () => noopLifecycle({
+        reapExecutionTimeout: async () => [{ id: "job-timeout", sandbox_id: null, terminal_at: "1" }],
+        reapProvisionTimeout: async () => {
+          throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
+        },
+        reapLeaseOrphans: async () => [{ id: "job-orphan", sandbox_id: null, terminal_at: "2" }],
+        reapStalledExecution: async () => [{ id: "job-stalled", sandbox_id: null, terminal_at: "3" }],
+      }),
+      convergeTerminalJob: async (job, status) => {
+        converged.push({ id: String(job.id), status });
+      },
+    }),
+  );
+
+  assert.equal(first.timeouts, 1);
+  assert.equal(first.orphans, 1);
+  assert.equal(first.stalled, 1);
+  assert.equal(first.provisionStuck, 0);
+  assert.equal(first.recoveryCursor, "42", "failed recovery pump preserves prior cursor");
+  assert.deepEqual(first.failedSteps, [
+    { step: "completion_recovery", reason: "statement_timeout" },
+    { step: "provision_timeout", reason: "lock_timeout" },
+  ]);
+  assert.deepEqual(converged, [
+    { id: "job-timeout", status: "timeout" },
+    { id: "job-orphan", status: "orphan" },
+    { id: "job-stalled", status: "failed" },
+  ]);
+  assert.equal(getProcessGauge("deepsonar_reaper_consecutive_failures"), 1);
+  assert.equal(getProcessGauge("deepsonar_reaper_in_flight"), 0);
+  assert.equal(getProcessGauge("deepsonar_reaper_last_tick_timestamp_seconds"), 1_700_000_000);
+  assert.equal(getProcessGauge("deepsonar_reaper_last_success_timestamp_seconds"), 0);
+  assert.equal(reaperRuntimeStatus().lastFailure?.step, "provision_timeout");
+  assert.equal(reaperRuntimeStatus().lastFailure?.reason, "lock_timeout");
+
+  tickTime = 1_700_000_030_000;
+  const second = await reapOnce(null, null, baseDeps({ now: () => tickTime }));
+  assert.deepEqual(second.failedSteps, []);
+  assert.equal(getProcessGauge("deepsonar_reaper_consecutive_failures"), 0);
+  assert.equal(getProcessGauge("deepsonar_reaper_last_success_timestamp_seconds"), 1_700_000_030);
+});
+
+test("#1508 global_rules failure fails closed for rule-dependent steps while still reaping timeouts and lease orphans", async () => {
+  resetReaperRuntimeStatusForTest();
+  let provisionCalled = false;
+  let stallCalled = false;
+  let timeoutCalled = false;
+  let orphanCalled = false;
+
+  const result = await reapOnce(
+    null,
+    null,
+    baseDeps({
+      loadGlobalRules: async () => {
+        throw Object.assign(new Error("too many clients already"), { code: "53300" });
+      },
+      createLifecycle: () => noopLifecycle({
+        reapExecutionTimeout: async () => { timeoutCalled = true; return [{ id: "job-t", sandbox_id: null, terminal_at: "1" }]; },
+        reapProvisionTimeout: async () => { provisionCalled = true; return []; },
+        reapLeaseOrphans: async () => { orphanCalled = true; return [{ id: "job-o", sandbox_id: null, terminal_at: "2" }]; },
+        reapStalledExecution: async () => { stallCalled = true; return []; },
+      }),
+    }),
+  );
+
+  assert.equal(timeoutCalled, true);
+  assert.equal(orphanCalled, true);
+  assert.equal(provisionCalled, false, "must fail closed when persisted global_settings cannot be read");
+  assert.equal(stallCalled, false, "must not invent a fallback stallSec when persisted stallSec may be 0");
+  assert.deepEqual(result.failedSteps, [{ step: "global_rules", reason: "pool_or_connection" }]);
+  assert.equal(result.timeouts, 1);
+  assert.equal(result.orphans, 1);
+});
+
+test("#1508 hung sandbox destroy times out within cleanupTimeoutMs and still converges terminal jobs", async () => {
+  resetReaperRuntimeStatusForTest();
+  const converged: string[] = [];
+
+  const startedAt = Date.now();
+  const result = await reapOnce(
+    null,
+    null,
+    baseDeps({
+      cleanupTimeoutMs: 25,
+      createLifecycle: () => noopLifecycle({
+        reapLeaseOrphans: async () => [{ id: "job-hung-destroy", sandbox_id: "sbx-hung", terminal_at: "10" }],
+      }),
+      destroySandbox: () => new Promise<void>(() => {
+        // Deliberately never resolves to simulate a stalled worker/OpenSandbox API call.
+      }),
+      convergeTerminalJob: async (job) => {
+        converged.push(String(job.id));
+      },
+    }),
+  );
+
+  assert.equal(result.orphans, 1);
+  assert.deepEqual(converged, ["job-hung-destroy"]);
+  assert.equal(getProcessGauge("deepsonar_reaper_in_flight"), 0);
+  assert.ok(Date.now() - startedAt < 2_000, "reapOnce must return promptly when sandbox destroy hangs");
+});
+
+test("#1508 startReaper decouples hung managed resource cleanup from scheduled reapOnce ticks", async () => {
+  resetReaperRuntimeStatusForTest();
+  let reapCalls = 0;
+  let cleanupCalls = 0;
+
+  const stop = startReaper({
+    intervalMs: 15,
+    shouldCleanup: () => true,
+    cleanupResources: () => {
+      cleanupCalls += 1;
+      return new Promise(() => {
+        // Deliberately hangs forever; must never block reapOnce ticks.
+      });
+    },
+    recoverKnowledgeCloseouts: async (cursor) => ({ nextCursor: cursor }),
+    reap: async (recoveryCursor, platformStopCursor) => {
+      reapCalls += 1;
+      return {
+        timeouts: 0,
+        orphans: 0,
+        provisionStuck: 0,
+        stalled: 0,
+        humanTimeouts: 0,
+        expiredHumanNodes: 0,
+        recoveryStops: 0,
+        recoveryWakes: 0,
+        recoveryCursor: recoveryCursor ?? null,
+        platformStops: 0,
+        platformStopCursor: platformStopCursor ?? null,
+        failedSteps: [],
+      };
+    },
+  });
+
+  try {
+    for (let i = 0; i < 40 && reapCalls < 3; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(reapCalls >= 3, `expected >= 3 reap ticks while cleanup is hung, got ${reapCalls}`);
+    assert.equal(cleanupCalls, 1, "cleanup must remain guarded against concurrent re-entry");
+  } finally {
+    stop();
+  }
+});
