@@ -1,11 +1,18 @@
 import { revokeJobTokensInTransaction } from "../../gateway-token-revocation.js";
 import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
 import { sql } from "../../db.js";
+import { inc } from "../../metrics.js";
+import {
+  completionDoneEventId,
+  completionReceiptId,
+  type CompletionReceipt,
+} from "../event-ingestion/completion-receipt.js";
 import { planJobTransition, type JobTransitionPlan } from "./transition-policy.js";
 import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
 import { provisionCopyDue } from "./provision-copy-clock.js";
 import { hasPtyRecoveryReceipt, PTY_RECOVERY_EXECUTION_UNAUTHORIZED } from "./auto-recovery.js";
 import { PLATFORM_STATUS_SUMMARY } from "./platform-status-summary.js";
+import { recordPendingTerminalCloseout, type ReaperCloseoutReason } from "./reaper-closeout.js";
 
 export { archiveTerminalSnapshot };
 import type {
@@ -118,6 +125,87 @@ export async function lockActiveExecution(tx: JobLifecycleDatabase, jobId: strin
   return attempt?.id === attemptId && attempt.cancel_requested === false;
 }
 
+const REAPER_BATCH_LIMIT = 200;
+const DEFAULT_REAPER_LOCK_TIMEOUT_MS = 5_000;
+const ACCEPTED_UNSETTLED_COMPLETION_NOTE = "；完成回执已接受但结算未完成";
+
+type SavepointDatabase = JobLifecycleDatabase & {
+  savepoint?<T>(callback: (tx: JobLifecycleDatabase) => Promise<T>): Promise<T>;
+};
+
+function classifyRowLockError(error: unknown): "lock_timeout" | "statement_timeout" | "deadlock" | "pool_or_connection" | "error" {
+  const record = error && typeof error === "object" ? (error as Record<string, unknown>) : null;
+  const code = typeof record?.code === "string" ? record.code : "";
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (code === "55P03" || /lock timeout|could not obtain lock/iu.test(message)) return "lock_timeout";
+  if (code === "57014" || /statement timeout|canceling statement due to/iu.test(message)) return "statement_timeout";
+  if (code === "40P01" || /deadlock detected/iu.test(message)) return "deadlock";
+  if (code.startsWith("08") || code === "53300") return "pool_or_connection";
+  return "error";
+}
+
+async function applyReaperLockTimeout(tx: JobLifecycleDatabase, timeoutMs: number | undefined): Promise<void> {
+  if (timeoutMs === undefined) return;
+  const clamped = Math.max(50, Math.min(60_000, Math.trunc(timeoutMs)));
+  await tx`SELECT set_config('lock_timeout', ${`${clamped}ms`}, true)`;
+}
+
+/**
+ * #1508：批次收口优先走单语句 CTE；若因某一行 Attempt/effect 持锁等原因整批回滚且批次大于 1 行，
+ * 则跳过已知失败行、对剩余健康行逐行 savepoint 原子收口，避免单个异常行反复拖死健康行。
+ */
+async function executeIsolatedReapBatch<T extends Record<string, unknown>>(
+  tx: JobLifecycleDatabase,
+  step: "execution_timeout" | "lease_orphans" | "stalled_execution",
+  runBatch: (dbTx: JobLifecycleDatabase) => Promise<T[]>,
+  runSingle: (dbTx: JobLifecycleDatabase, id: string) => Promise<T | null>,
+  settle: (dbTx: JobLifecycleDatabase, row: T) => Promise<void>,
+): Promise<T[]> {
+  const spTx = tx as SavepointDatabase;
+  if (typeof spTx.savepoint !== "function") {
+    const batch = await runBatch(tx);
+    for (const row of batch) await settle(tx, row);
+    return batch;
+  }
+  let candidateIds: string[] = [];
+  let failedId: string | null = null;
+  try {
+    return await spTx.savepoint(async (batchSp) => {
+      const batch = await runBatch(batchSp);
+      candidateIds = batch.map((row) => String(row.id));
+      for (const row of batch) {
+        failedId = String(row.id);
+        await settle(batchSp, row);
+      }
+      failedId = null;
+      return batch;
+    });
+  } catch (error) {
+    if (candidateIds.length <= 1) throw error;
+    const reason = classifyRowLockError(error);
+    inc("deepsonar_reaper_step_failures_total", { step, reason });
+    console.error(`[reaper] isolated row failure in ${step} job=${failedId ?? "unknown"} reason=${reason}:`, error instanceof Error ? error.message : error);
+    const recovered: T[] = [];
+    for (const id of candidateIds) {
+      if (id === failedId) continue;
+      try {
+        const row = await spTx.savepoint(async (rowSp) => {
+          const updated = await runSingle(rowSp, id);
+          if (!updated) return null;
+          await settle(rowSp, updated);
+          return updated;
+        });
+        if (row) recovered.push(row);
+      } catch (rowError) {
+        const rowReason = classifyRowLockError(rowError);
+        inc("deepsonar_reaper_step_failures_total", { step, reason: rowReason });
+        console.error(`[reaper] isolated row failure in ${step} job=${id} reason=${rowReason}:`, rowError instanceof Error ? rowError.message : rowError);
+      }
+    }
+    return recovered;
+  }
+}
+
 /** 调用者已锁定并更改 Job 状态。短期凭据在同一事务撤销，迟到的清理不能影响下一轮。 */
 async function settleStoppedJob(tx: JobLifecycleDatabase, jobId: string, status: "failed" | "timeout" | "orphan" | "cancelled",
   outcome: Record<string, unknown>, error: string, revokeReason: string) {
@@ -125,6 +213,111 @@ async function settleStoppedJob(tx: JobLifecycleDatabase, jobId: string, status:
   await archiveTerminalSnapshot(tx, jobId);
   await revokeJobTokensInTransaction(tx, jobId, revokeReason);
   await revokeJobCapabilityTokens(jobId, revokeReason, tx);
+}
+
+/**
+ * #1508：在同一事务内按被收口的当前 active Attempt 核验权威 mark_job_done 回执（persisted_deferred）。
+ * 复用 hasPrepaidCompletion 的同源身份与接受结果校验，且仅在当前 Attempt 尚无对应 done 时返回，
+ * 避免旧 Attempt 回执串标到新 Attempt，或把无效/伪造事件当成已接受完成。
+ */
+async function findAcceptedUnsettledCompletionReceipt(
+  tx: JobLifecycleDatabase,
+  jobId: string,
+): Promise<{ receiptRef: string; attemptId: string } | null> {
+  const [activeAttempt] = await tx`
+    SELECT id FROM job_attempts
+     WHERE job_id = ${jobId} AND status = 'active'
+     ORDER BY attempt_no DESC
+     LIMIT 1
+     FOR UPDATE`;
+  if (!activeAttempt?.id) return null;
+  const activeAttemptId = String(activeAttempt.id);
+  const [receiptRow] = await tx`
+    SELECT e.event_id, e.attempt_id, e.payload_json
+      FROM events e
+      JOIN event_dedup d ON d.event_id = e.event_id AND d.job_id = e.job_id
+     WHERE e.job_id = ${jobId}
+       AND e.attempt_id = ${activeAttemptId}
+       AND e.type = 'control_receipt'
+       AND e.payload_json->>'operation' = 'mark_job_done'
+       AND e.payload_json->>'status' = 'persisted_deferred'
+     ORDER BY e.job_seq DESC
+     LIMIT 1`;
+  const receipt = receiptRow?.payload_json as CompletionReceipt | undefined;
+  if (
+    !receiptRow?.event_id
+    || !receipt
+    || receipt.v !== 1
+    || receipt.operation !== "mark_job_done"
+    || receipt.status !== "persisted_deferred"
+    || receipt.attempt_id !== activeAttemptId
+    || typeof receipt.idempotency_key !== "string"
+    || !receipt.idempotency_key
+    || receipt.result?.statusCode !== 200
+    || receipt.result?.body?.accepted !== true
+    || String(receiptRow.event_id) !== completionReceiptId(jobId, receipt.idempotency_key)
+  ) {
+    return null;
+  }
+  const doneEventId = completionDoneEventId(jobId, receipt.idempotency_key);
+  const [done] = await tx`
+    SELECT 1 AS present
+      FROM events
+     WHERE job_id = ${jobId}
+       AND type = 'done'
+       AND (attempt_id = ${activeAttemptId} OR event_id = ${doneEventId})
+     LIMIT 1`;
+  if (done) return null;
+  return {
+    receiptRef: String(receiptRow.event_id),
+    attemptId: activeAttemptId,
+  };
+}
+
+async function settleStoppedJobWithCompletionEvidence(
+  tx: JobLifecycleDatabase,
+  row: Record<string, unknown>,
+  status: "failed" | "timeout" | "orphan",
+  baseOutcome: Record<string, unknown>,
+  baseError: string,
+  revokeReason: string,
+  closeoutReason?: ReaperCloseoutReason,
+): Promise<void> {
+  const jobId = String(row.id);
+  const accepted = await findAcceptedUnsettledCompletionReceipt(tx, jobId);
+  if (accepted) {
+    const note = `${ACCEPTED_UNSETTLED_COMPLETION_NOTE}（receipt_ref=${accepted.receiptRef}）`;
+    const [updated] = await tx`
+      UPDATE jobs SET error = COALESCE(error, '') || ${note}
+      WHERE id = ${jobId}
+      RETURNING error`;
+    if (updated?.error !== undefined) row.error = updated.error;
+    await settleStoppedJob(
+      tx,
+      jobId,
+      status,
+      {
+        ...baseOutcome,
+        completion_receipt_accepted: true,
+        completion_settlement_status: "unsettled",
+        accepted_completion_receipt_ref: accepted.receiptRef,
+      },
+      `${baseError}${note}`,
+      revokeReason,
+    );
+  } else {
+    await settleStoppedJob(tx, jobId, status, baseOutcome, baseError, revokeReason);
+  }
+  if (closeoutReason) {
+    await recordPendingTerminalCloseout(tx, {
+      jobId,
+      terminalStatus: status,
+      terminalAt: String(row.terminal_at ?? ""),
+      reason: closeoutReason,
+      isPlatformStop: false,
+      sandboxId: row.sandbox_id ? String(row.sandbox_id) : null,
+    });
+  }
 }
 
 function rows(value: readonly JobLifecycleRow[]): JobLifecycleRow[] {
@@ -142,8 +335,9 @@ function rows(value: readonly JobLifecycleRow[]): JobLifecycleRow[] {
  */
 export function createSqlJobLifecycleApplication(
   db: JobLifecycleDatabase = sql,
-  options: { deferProvisionInterruption?: boolean } = {},
+  options: { deferProvisionInterruption?: boolean; reaperLockTimeoutMs?: number } = {},
 ): JobLifecycleApplication {
+  const reaperLockTimeoutMs = options.reaperLockTimeoutMs ?? (db === sql ? DEFAULT_REAPER_LOCK_TIMEOUT_MS : undefined);
   const atomically = async <T>(work: (tx: JobLifecycleDatabase) => Promise<T>): Promise<T> => {
     // 默认适配器自行开启事务；调用方已经提供事务客户端时直接复用，
     // 避免在同一连接上嵌套事务造成错误的收口边界。
@@ -269,16 +463,82 @@ export function createSqlJobLifecycleApplication(
     /** Reaper 执行超时（多来源恢复操作）。 */
     async reapExecutionTimeout() {
       return atomically(async (tx) => {
-        const result = await tx`
-          UPDATE jobs SET status = 'timeout', finished_at = now(),
-                          error = COALESCE(error, '') || '超时（Reaper 判定）'
-          WHERE status IN ('claimed','provisioning','running')
-            AND started_at IS NOT NULL
-            AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
-          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
-        for (const row of result) {
-          await settleStoppedJob(tx, String(row.id), "timeout", { reason: "reaper_timeout" }, "超时（Reaper 判定）", "reaper");
-        }
+        await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
+        // 正在进行受治理 completion_recovery（最新 state 尚未 closed）的 Job 由恢复泵按
+        // platform_recovery_deadline / platform_recovery_stop 权威收口，普通超时扫描不得抢先改写。
+        const result = await executeIsolatedReapBatch(
+          tx,
+          "execution_timeout",
+          async (batchTx) => (await batchTx`
+            WITH due(due_id) AS (
+              SELECT id FROM jobs
+              WHERE status IN ('claimed','provisioning','running')
+                AND started_at IS NOT NULL
+                AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                AND NOT EXISTS (
+                  SELECT 1 FROM (
+                    SELECT payload_json->>'status' AS recovery_status
+                      FROM events e
+                     WHERE e.job_id = jobs.id
+                       AND e.type = 'control_receipt'
+                       AND e.payload_json->>'authority' = 'scheduler'
+                       AND e.payload_json->>'subtype' = 'completion_recovery'
+                       AND e.payload_json->>'kind' = 'state'
+                     ORDER BY e.id DESC
+                     LIMIT 1
+                  ) latest_recovery
+                  WHERE latest_recovery.recovery_status <> 'closed'
+                )
+              ORDER BY COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') ASC, id ASC
+              LIMIT ${REAPER_BATCH_LIMIT}
+              FOR UPDATE OF jobs SKIP LOCKED
+            )
+            UPDATE jobs SET status = 'timeout', finished_at = now(),
+                            error = COALESCE(error, '') || '超时（Reaper 判定）'
+            FROM due
+            WHERE jobs.id = due.due_id
+            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+          async (rowTx, id) => {
+            const [row] = await rowTx`
+              WITH due(due_id) AS (
+                SELECT id FROM jobs
+                WHERE id = ${id}
+                  AND status IN ('claimed','provisioning','running')
+                  AND started_at IS NOT NULL
+                  AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                  AND NOT EXISTS (
+                    SELECT 1 FROM (
+                      SELECT payload_json->>'status' AS recovery_status
+                        FROM events e
+                       WHERE e.job_id = jobs.id
+                         AND e.type = 'control_receipt'
+                         AND e.payload_json->>'authority' = 'scheduler'
+                         AND e.payload_json->>'subtype' = 'completion_recovery'
+                         AND e.payload_json->>'kind' = 'state'
+                       ORDER BY e.id DESC
+                       LIMIT 1
+                    ) latest_recovery
+                    WHERE latest_recovery.recovery_status <> 'closed'
+                  )
+                FOR UPDATE OF jobs SKIP LOCKED
+              )
+              UPDATE jobs SET status = 'timeout', finished_at = now(),
+                              error = COALESCE(error, '') || '超时（Reaper 判定）'
+              FROM due
+              WHERE jobs.id = due.due_id
+              RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+            return (row as Record<string, unknown> | undefined) ?? null;
+          },
+          (settleTx, row) => settleStoppedJobWithCompletionEvidence(
+            settleTx,
+            row,
+            "timeout",
+            { reason: "reaper_timeout" },
+            "超时（Reaper 判定）",
+            "reaper",
+            "timeout",
+          ),
+        );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
@@ -291,6 +551,7 @@ export function createSqlJobLifecycleApplication(
       // 所以这里把单事务锁住的「基础截止已过但可能仍在复制」的行数限制在 600 以内（评审 r23）。
       const PAGE = 200, MAX_PAGES = 3;
       const timedOut = await atomically(async (tx) => {
+        await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
         const now = new Date();
         const dueIds: string[] = [];
         const collect = (ids: string[]) => {
@@ -298,6 +559,7 @@ export function createSqlJobLifecycleApplication(
         };
         // 第一遍：已过 2× 硬截止的任务无条件到期，独占优先级进入本批——它们不会再被任何
         // 「可延时但未到期」的任务挡住（评审 r22/r23）。这一步只按 claimed_at/预算 判定，不读 Attempt。
+        // 保留 FOR UPDATE OF j（不加 SKIP LOCKED）以满足 #1315 等锁重读拷贝进度的不变量，同时受 lock_timeout 约束。
         const capped = await tx`
           SELECT j.id
           FROM jobs j
@@ -367,6 +629,14 @@ export function createSqlJobLifecycleApplication(
           RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
           await settleStoppedJob(tx, String(row.id), "failed", { reason: "provision_timeout" }, "provision 超时（Reaper 判定）", "reaper");
+          await recordPendingTerminalCloseout(tx, {
+            jobId: String(row.id),
+            terminalStatus: "failed",
+            terminalAt: String(row.terminal_at ?? ""),
+            reason: "provision_stuck",
+            isPlatformStop: false,
+            sandboxId: row.sandbox_id ? String(row.sandbox_id) : null,
+          });
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -381,21 +651,62 @@ export function createSqlJobLifecycleApplication(
      */
     async reapLeaseOrphans() {
       return atomically(async (tx) => {
-        const result = await tx`
-          UPDATE jobs SET status = 'orphan', finished_at = now(),
-                          error = COALESCE(error, '') || 'lease 过期（Reaper 判定孤儿）'
-          WHERE status = 'running'
-            AND lease_expires_at IS NOT NULL
-            AND lease_expires_at < now()
-            AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
-            AND COALESCE(
-              (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
-              '-infinity'::timestamptz
-            ) < lease_expires_at
-          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
-        for (const row of result) {
-          await settleStoppedJob(tx, String(row.id), "orphan", { reason: "lease_expired" }, "lease 过期（Reaper 判定孤儿）", "reaper");
-        }
+        await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
+        const result = await executeIsolatedReapBatch(
+          tx,
+          "lease_orphans",
+          async (batchTx) => (await batchTx`
+            WITH due(due_id) AS (
+              SELECT id FROM jobs
+              WHERE status = 'running'
+                AND lease_expires_at IS NOT NULL
+                AND lease_expires_at < now()
+                AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
+                AND COALESCE(
+                  (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
+                  '-infinity'::timestamptz
+                ) < lease_expires_at
+              ORDER BY lease_expires_at ASC, id ASC
+              LIMIT ${REAPER_BATCH_LIMIT}
+              FOR UPDATE OF jobs SKIP LOCKED
+            )
+            UPDATE jobs SET status = 'orphan', finished_at = now(),
+                            error = COALESCE(error, '') || 'lease 过期（Reaper 判定孤儿）'
+            FROM due
+            WHERE jobs.id = due.due_id
+            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+          async (rowTx, id) => {
+            const [row] = await rowTx`
+              WITH due(due_id) AS (
+                SELECT id FROM jobs
+                WHERE id = ${id}
+                  AND status = 'running'
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at < now()
+                  AND COALESCE(heartbeat_at, '-infinity'::timestamptz) < lease_expires_at
+                  AND COALESCE(
+                    (SELECT max(e.created_at) FROM events e WHERE e.job_id = jobs.id),
+                    '-infinity'::timestamptz
+                  ) < lease_expires_at
+                FOR UPDATE OF jobs SKIP LOCKED
+              )
+              UPDATE jobs SET status = 'orphan', finished_at = now(),
+                              error = COALESCE(error, '') || 'lease 过期（Reaper 判定孤儿）'
+              FROM due
+              WHERE jobs.id = due.due_id
+              RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+            return (row as Record<string, unknown> | undefined) ?? null;
+          },
+          (settleTx, row) => settleStoppedJobWithCompletionEvidence(
+            settleTx,
+            row,
+            "orphan",
+            { reason: "lease_expired" },
+            "lease 过期（Reaper 判定孤儿）",
+            "reaper",
+            "orphan",
+          ),
+        );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
       });
@@ -415,6 +726,7 @@ export function createSqlJobLifecycleApplication(
       const inflightMin = INFLIGHT_TOOL_BUDGET_MIN_SEC;
       const inflightMultiplier = INFLIGHT_TOOL_BUDGET_MULTIPLIER;
       return atomically(async (tx) => {
+        await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
         // #1086：stall 下限与 in-flight tool 预算共用同一 floor 表达式，避免第二套阈值漂移。
         // 开关语义只看未叠加 floor 的配置值：runtime_knobs.stall_sec=0（或平台默认 0）
         // 仍明确关闭 watchdog，Chrome/Hub floor 不越权打开（评审 P1，SQL 与 TS 对齐）。
@@ -494,48 +806,129 @@ export function createSqlJobLifecycleApplication(
         // 第二条 UPDATE 里再次匹配 status='running'。
         // #1304 跟进：判据从「信号未过预算」改成「信号存在」。信号过期或不可信只说明
         // 我们不知道它何时停止，仍然是「工具有始无终」，不能被记成普通停滞。
-        const inflightStalled = await tx`
-          UPDATE jobs SET status = 'failed', finished_at = now(),
-                          error = COALESCE(NULLIF(error, ''), '')
-                            || CASE WHEN COALESCE(NULLIF(error, ''), '') = '' THEN '' ELSE E'\n' END
-                            || ${INFLIGHT_TOOL_STALL_ERROR}
-                            || '；tool=' || COALESCE(NULLIF(payload_json #>> '{runtime_activity,inflight_tool}', ''), 'unknown')
-                            || '；signal_at=' || COALESCE(payload_json #>> '{runtime_activity,at}', 'unknown')
-          WHERE status = 'running'
-            AND started_at IS NOT NULL
-            AND ${configuredSec}::int > 0
-            AND ${leaseLive}
-            AND ${inflightSignal}
-            -- 「能否确认是工具超时」必须由可信标记时间证明；坏值/缺时间不得写成
-            -- 「已确认工具超时」（#1306 评审）。
-            AND ${trustedMarkerAt} IS NOT NULL
-            -- 刚写入的标记不能立刻算成「工具超时」：标记自身也要超过预算，
-            -- 否则一次心跳/新工具启动就会被误记成确认超时（评审 r6）。
-            AND ${trustedMarkerAt} + ${inflightBudget} < now()
-            AND ${lastActivity} + ${inflightBudget} < now()
-          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
-            EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`;
-        for (const row of inflightStalled) {
-          await settleStoppedJob(tx, String(row.id), "failed",
-            { reason: INFLIGHT_TOOL_STALL_REASON, signal_at: row.signal_at.toISOString(),
-              last_activity_at: row.last_activity_at.toISOString(), budget_sec: row.budget_sec,
-              process_liveness: "unknown" }, INFLIGHT_TOOL_STALL_ERROR, "reaper");
-        }
-        const result = await tx`
-          UPDATE jobs SET status = 'failed', finished_at = now(),
-                          error = COALESCE(error, '') || '产出停滞（Reaper 判定）'
-          WHERE status = 'running'
-            AND started_at IS NOT NULL
-            AND ${configuredSec}::int > 0
-            AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
-            -- #1304 评审：清理资格与原因归类分开。有效租约 + 有工具信号的行属于「工具在飞」：
-            -- 未超预算由上面的分支继续等，超预算由上一段记成工具超时；租约过期/为空但留下
-            -- 旧信号的行没有 owner 可等，必须由普通停滞兜底，否则永远没人清理。
-            AND NOT (${leaseLive} AND ${inflightSignalFresh})
-          RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
-        for (const row of result) {
-          await settleStoppedJob(tx, String(row.id), "failed", { reason: "reaper_stall" }, "产出停滞（Reaper 判定）", "reaper");
-        }
+        const inflightStalled = await executeIsolatedReapBatch(
+          tx,
+          "stalled_execution",
+          async (batchTx) => (await batchTx`
+            WITH due(due_id) AS (
+              SELECT id FROM jobs
+              WHERE status = 'running'
+                AND started_at IS NOT NULL
+                AND ${configuredSec}::int > 0
+                AND ${leaseLive}
+                AND ${inflightSignal}
+                -- 「能否确认是工具超时」必须由可信标记时间证明；坏值/缺时间不得写成
+                -- 「已确认工具超时」（#1306 评审）。
+                AND ${trustedMarkerAt} IS NOT NULL
+                -- 刚写入的标记不能立刻算成「工具超时」：标记自身也要超过预算，
+                -- 否则一次心跳/新工具启动就会被误记成确认超时（评审 r6）。
+                AND ${trustedMarkerAt} + ${inflightBudget} < now()
+                AND ${lastActivity} + ${inflightBudget} < now()
+              ORDER BY started_at ASC, id ASC
+              LIMIT ${REAPER_BATCH_LIMIT}
+              FOR UPDATE OF jobs SKIP LOCKED
+            )
+            UPDATE jobs SET status = 'failed', finished_at = now(),
+                            error = COALESCE(NULLIF(error, ''), '')
+                              || CASE WHEN COALESCE(NULLIF(error, ''), '') = '' THEN '' ELSE E'\n' END
+                              || ${INFLIGHT_TOOL_STALL_ERROR}
+                              || '；tool=' || COALESCE(NULLIF(payload_json #>> '{runtime_activity,inflight_tool}', ''), 'unknown')
+                              || '；signal_at=' || COALESCE(payload_json #>> '{runtime_activity,at}', 'unknown')
+            FROM due
+            WHERE jobs.id = due.due_id
+            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
+              EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`) as unknown as Record<string, unknown>[],
+          async (rowTx, id) => {
+            const [row] = await rowTx`
+              WITH due(due_id) AS (
+                SELECT id FROM jobs
+                WHERE id = ${id}
+                  AND status = 'running'
+                  AND started_at IS NOT NULL
+                  AND ${configuredSec}::int > 0
+                  AND ${leaseLive}
+                  AND ${inflightSignal}
+                  AND ${trustedMarkerAt} IS NOT NULL
+                  AND ${trustedMarkerAt} + ${inflightBudget} < now()
+                  AND ${lastActivity} + ${inflightBudget} < now()
+                FOR UPDATE OF jobs SKIP LOCKED
+              )
+              UPDATE jobs SET status = 'failed', finished_at = now(),
+                              error = COALESCE(NULLIF(error, ''), '')
+                                || CASE WHEN COALESCE(NULLIF(error, ''), '') = '' THEN '' ELSE E'\n' END
+                                || ${INFLIGHT_TOOL_STALL_ERROR}
+                                || '；tool=' || COALESCE(NULLIF(payload_json #>> '{runtime_activity,inflight_tool}', ''), 'unknown')
+                                || '；signal_at=' || COALESCE(payload_json #>> '{runtime_activity,at}', 'unknown')
+              FROM due
+              WHERE jobs.id = due.due_id
+              RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at, ${trustedMarkerAt} AS signal_at, ${lastActivity} AS last_activity_at,
+                EXTRACT(EPOCH FROM ${inflightBudget})::int AS budget_sec`;
+            return (row as Record<string, unknown> | undefined) ?? null;
+          },
+          (settleTx, row) => settleStoppedJobWithCompletionEvidence(
+            settleTx,
+            row,
+            "failed",
+            { reason: INFLIGHT_TOOL_STALL_REASON, signal_at: (row.signal_at as Date).toISOString(),
+              last_activity_at: (row.last_activity_at as Date).toISOString(), budget_sec: row.budget_sec,
+              process_liveness: "unknown" },
+            INFLIGHT_TOOL_STALL_ERROR,
+            "reaper",
+            "stalled",
+          ),
+        );
+        const result = await executeIsolatedReapBatch(
+          tx,
+          "stalled_execution",
+          async (batchTx) => (await batchTx`
+            WITH due(due_id) AS (
+              SELECT id FROM jobs
+              WHERE status = 'running'
+                AND started_at IS NOT NULL
+                AND ${configuredSec}::int > 0
+                AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
+                -- #1304 评审：清理资格与原因归类分开。有效租约 + 有工具信号的行属于「工具在飞」：
+                -- 未超预算由上面的分支继续等，超预算由上一段记成工具超时；租约过期/为空但留下
+                -- 旧信号的行没有 owner 可等，必须由普通停滞兜底，否则永远没人清理。
+                AND NOT (${leaseLive} AND ${inflightSignalFresh})
+              ORDER BY started_at ASC, id ASC
+              LIMIT ${REAPER_BATCH_LIMIT}
+              FOR UPDATE OF jobs SKIP LOCKED
+            )
+            UPDATE jobs SET status = 'failed', finished_at = now(),
+                            error = COALESCE(error, '') || '产出停滞（Reaper 判定）'
+            FROM due
+            WHERE jobs.id = due.due_id
+            RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`) as unknown as Record<string, unknown>[],
+          async (rowTx, id) => {
+            const [row] = await rowTx`
+              WITH due(due_id) AS (
+                SELECT id FROM jobs
+                WHERE id = ${id}
+                  AND status = 'running'
+                  AND started_at IS NOT NULL
+                  AND ${configuredSec}::int > 0
+                  AND ${lastActivity} + ${floorSec}::int * interval '1 second' < now()
+                  AND NOT (${leaseLive} AND ${inflightSignalFresh})
+                FOR UPDATE OF jobs SKIP LOCKED
+              )
+              UPDATE jobs SET status = 'failed', finished_at = now(),
+                              error = COALESCE(error, '') || '产出停滞（Reaper 判定）'
+              FROM due
+              WHERE jobs.id = due.due_id
+              RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
+            return (row as Record<string, unknown> | undefined) ?? null;
+          },
+          (settleTx, row) => settleStoppedJobWithCompletionEvidence(
+            settleTx,
+            row,
+            "failed",
+            { reason: "reaper_stall" },
+            "产出停滞（Reaper 判定）",
+            "reaper",
+            "stalled",
+          ),
+        );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
       });
@@ -627,7 +1020,7 @@ export function createSqlJobLifecycleApplication(
       });
     },
 
-    /** 启动对账恢复：running -> orphan，并记录重启证据。 */
+    /** 启动对账恢复：running -> orphan，并记录重启证据与未结算完成回执。 */
     async reconcileRunning() {
       return atomically(async (tx) => {
         const result = await tx`
@@ -636,12 +1029,13 @@ export function createSqlJobLifecycleApplication(
           WHERE status = 'running'
           RETURNING id, sandbox_id, type, canvas_id, project_id, priority, error, agent_snapshot_json`;
         for (const row of result) {
-          await settleStoppedJob(
+          await settleStoppedJobWithCompletionEvidence(
             tx,
-            String(row.id),
+            row as Record<string, unknown>,
             "orphan",
             { reason: "scheduler_restart", result: "执行上下文丢失" },
-            "调度器重启（执行中断）", "orphan_reconcile",
+            "调度器重启（执行中断）",
+            "orphan_reconcile",
           );
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。

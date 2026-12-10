@@ -3,6 +3,7 @@ import { patchCanvasConvergence } from "../../core.js";
 import { COMPLETION_REPAIR_LIMIT, completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import { readRepairTokenBudget } from "../event-ingestion/repair-token-budget.js";
 import { createSqlJobLifecycleApplication } from "./application.js";
+import { recordPendingTerminalCloseout } from "./reaper-closeout.js";
 import { readPersistedPlanObjective } from "../plan-protocol/objective.js";
 
 type StopCode = "plan_objective_stopped" | "completion_repair_exhausted" | "repair_token_exhausted" | "repair_deadline_exhausted";
@@ -103,6 +104,14 @@ export async function stopPlatformBlockedHubs(input: {
         }
         await tx`UPDATE canvas_nodes SET status='failed',body_json=body_json || ${tx.json({ platform_stop: stop })},updated_at=now()
           WHERE canvas_id=${candidate.canvas_id} AND job_id=${candidate.id} AND node_type IN ('job','intent')`;
+        await recordPendingTerminalCloseout(tx, {
+          jobId: String(candidate.id),
+          terminalStatus: "failed",
+          terminalAt: String(stopped.terminal_at ?? ""),
+          reason: "platform_stop",
+          isPlatformStop: true,
+          sandboxId: job.sandbox_id ? String(job.sandbox_id) : null,
+        });
         return { ...job, ...stopped, status: "failed", error: code };
       });
       if (stopped) stoppedJobs.push(stopped);

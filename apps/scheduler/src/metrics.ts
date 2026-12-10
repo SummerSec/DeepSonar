@@ -267,6 +267,9 @@ const HELP: Record<string, string> = {
   deepsonar_runtime_process_terminations_total: "Host-observed PTY terminations by fixed termination, actual caller and DELETE result; not an OOM diagnosis",
   deepsonar_worker_pty_transport_failures_total: "Post-connect PTY stream transport failures separated by worker vs unknown host scope (#1339)",
   deepsonar_worker_pty_threshold_crossed_total: "Per-worker PTY transport failure observation threshold crossings (window_threshold); 仅内存观测，不代表任何派发隔离或重试，unknown host 从不计入 (#1339)",
+  deepsonar_reaper_ticks_total: "Reaper ticks completed, by result (ok/partial_error/error) (#1508)",
+  deepsonar_reaper_step_failures_total: "Reaper step failures by step and classified reason (lock_timeout/statement_timeout/deadlock/pool_or_connection/error) (#1508)",
+  deepsonar_reaper_skipped_ticks_total: "Reaper scheduled ticks skipped because a previous tick was still in flight (#1508)",
 };
 
 const OBSERVE_HELP: Record<string, string> = {
@@ -292,6 +295,14 @@ const PROCESS_GAUGE_HELP: Record<string, string> = {
   deepsonar_host_disk_used_percent: "Scheduler 监控的宿主文件系统已用百分比",
   deepsonar_host_disk_pressure: "宿主文件系统水位：0=ok, 1=warning, 2=error/unknown",
   deepsonar_opensandbox_upload_circuit_open: "OpenSandbox upload circuit state: 0=closed, 1=half_open, 2=open",
+  deepsonar_reaper_consecutive_failures: "Reaper 连续出现步骤失败的轮次数（成功一轮归零，#1508）",
+  deepsonar_reaper_last_success_timestamp_seconds: "最近一次全部核心步骤成功的 Reaper 轮次 Unix 秒时间戳（尚未成功为 0，#1508）",
+  deepsonar_reaper_last_tick_timestamp_seconds: "最近一次结束的 Reaper 轮次 Unix 秒时间戳（尚未运行为 0，#1508）",
+  deepsonar_reaper_in_flight: "Reaper 当前是否有轮次正在执行：1=执行中，0=空闲（#1508）",
+  deepsonar_reaper_execution_timeout_last_success_timestamp_seconds: "Reaper 执行截止扫描最近一次成功（含空批）的 Unix 秒时间戳（#1508）",
+  deepsonar_reaper_lease_orphans_last_success_timestamp_seconds: "Reaper 租约孤儿扫描最近一次成功（含空批）的 Unix 秒时间戳（#1508）",
+  deepsonar_reaper_stalled_execution_last_success_timestamp_seconds: "Reaper 语义停摆扫描最近一次成功（含空批）的 Unix 秒时间戳（#1508）",
+  deepsonar_reaper_provision_timeout_last_success_timestamp_seconds: "Reaper provision 超时扫描最近一次成功（含空批）的 Unix 秒时间戳（#1508）",
 };
 
 /** Prometheus text exposition */
