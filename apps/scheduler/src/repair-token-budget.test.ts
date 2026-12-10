@@ -1,11 +1,39 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { ModelTokenBudget } from "@deepsonar/shared-types";
 import { config } from "./config.js";
-import { assertRepairTokenBudget, boundRepairOutput, configuredRepairTokenLimit, type RepairTokenBudget } from "./domains/event-ingestion/repair-token-budget.js";
+import {
+  assertRepairTokenBudget,
+  boundRepairOutput,
+  composeRepairTokenBudget,
+  computeRepairReservationBound,
+  configuredRepairTokenLimit,
+  repairEffectIntent,
+  type RepairTokenBudget,
+} from "./domains/event-ingestion/repair-token-budget.js";
 
 const budget = (overrides: Partial<RepairTokenBudget> = {}): RepairTokenBudget => ({
   receipt_ref: "fixture", attempt_id: "fixture", limit_tokens: 0,
   known_tokens: 4_000_002, remaining_tokens: null, usage_status: "known", ...overrides,
+});
+
+const frozenModelBudget = (
+  overrides: Partial<ModelTokenBudget["context_window_tokens"]> = {},
+): ModelTokenBudget => ({
+  context_window_tokens: {
+    configured: null,
+    declared: 200_000,
+    effective: 200_000,
+    source: "provider_declared",
+    ...overrides,
+  },
+  max_output_tokens: {
+    configured: null,
+    declared: 8_192,
+    effective: 8_192,
+    source: "provider_declared",
+  },
+  catalog_revision: "2026-12-09T00:00:00Z",
 });
 
 test("repair freezes zero as unlimited and does not reinterpret historical closed policy", () => {
@@ -38,6 +66,265 @@ test("完成例外保留原用量状态、调用准入、已耗尽额度和截�
   assert.throws(() => assertRepairTokenBudget({ ...unverified, usage_status: "pending" }, false, true), { code: "REPAIR_USAGE_PENDING" });
   assert.throws(() => assertRepairTokenBudget({ ...unverified, known_tokens: 10 }, false, true), { code: "REPAIR_TOKEN_EXHAUSTED" });
   assert.throws(() => assertRepairTokenBudget({ ...unverified, deadline: "2000-01-01T00:00:00Z" }, false, true), { code: "REPAIR_DEADLINE_EXHAUSTED" });
+});
+
+test("ADR 0027 Option A: conservative reservation bound requires verified endpoint/model/protocol upper bound, explicit output cap and no server amplification", () => {
+  const verifiedContract = (overrides: Record<string, unknown> = {}) => ({
+    schema: "deepsonar.verified-billing-upper-bound/v1",
+    verification_source: "platform_verified_endpoint_contract",
+    provider: "anthropic",
+    model: "claude",
+    protocol: "messages",
+    endpoint_origin: "http://127.0.0.1:4100",
+    max_input_and_cache_tokens: 200_000,
+    ...overrides,
+  });
+  const binding = { provider: "anthropic", model: "claude", upstreamOrigin: "http://127.0.0.1:4100" };
+  const snapshot = {
+    provider_model: { passthrough: false, health_status: "verified" },
+    model_budget: frozenModelBudget(),
+    repair_billing_upper_bound: verifiedContract(),
+  };
+  assert.deepEqual(
+    computeRepairReservationBound({ model: "claude", max_tokens: 4096, tools: [{ name: "read", input_schema: {} }, { type: "custom", name: "edit", input_schema: {} }], mcp_servers: [] }, "v1/messages", snapshot, binding),
+    {
+      boundTokens: 204_096,
+      basis: {
+        schema: "deepsonar.repair-reservation-bound/v1",
+        protocol: "messages",
+        provider: "anthropic",
+        model: "claude",
+        endpoint_origin: "http://127.0.0.1:4100",
+        max_input_and_cache_tokens: 200_000,
+        upper_bound_source: "platform_verified_endpoint_contract",
+        output_cap_tokens: 4096,
+      },
+    },
+  );
+  const chatSnapshot = { ...snapshot, repair_billing_upper_bound: verifiedContract({ protocol: "chat/completions" }) };
+  assert.equal(computeRepairReservationBound({ max_completion_tokens: 1024, tools: [{ type: "function", function: { name: "f" } }] }, "v1/chat/completions", chatSnapshot, binding)?.boundTokens, 201_024);
+  assert.equal(computeRepairReservationBound({ max_tokens: 512, max_completion_tokens: 1024 }, "chat/completions", chatSnapshot, binding)?.boundTokens, 200_512);
+  const compSnapshot = { ...snapshot, repair_billing_upper_bound: verifiedContract({ protocol: "completions" }) };
+  assert.equal(computeRepairReservationBound({ max_tokens: 512, prompt: "hi" }, "v1/completions", compSnapshot, binding)?.boundTokens, 200_512);
+  const respSnapshot = { ...snapshot, repair_billing_upper_bound: verifiedContract({ protocol: "responses" }) };
+  assert.equal(computeRepairReservationBound({ max_output_tokens: 2048 }, "v1/responses", respSnapshot, binding)?.boundTokens, 202_048);
+
+  // Conservative rule: a smaller configured hint never under-reserves below verified upper bound or declared window.
+  const configuredSmaller = {
+    ...snapshot,
+    model_budget: frozenModelBudget({ configured: 16_384, declared: 200_000, effective: 16_384, source: "role_config" }),
+  };
+  assert.equal(computeRepairReservationBound({ max_tokens: 1000 }, "v1/messages", configuredSmaller, binding)?.boundTokens, 201_000);
+
+  // Fail closed when ONLY /models catalog declaration is present (even non-passthrough!), or client-only, or passthrough, or binding/source mismatches.
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {}, binding), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+    provider_model: { passthrough: false, health_status: "verified" },
+    model_budget: frozenModelBudget(),
+  }, binding), null, "non-passthrough /models declaration without verified endpoint contract must fail closed");
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+    ...snapshot,
+    repair_billing_upper_bound: verifiedContract({ verification_source: "models_endpoint" }),
+  }, binding), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", snapshot), null, "missing runtime binding fails closed");
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", snapshot, { ...binding, provider: "openai" }), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", snapshot, { ...binding, model: "other-model" }), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", snapshot, { ...binding, upstreamOrigin: "http://127.0.0.1:4101" }), null);
+  assert.equal(computeRepairReservationBound({ max_completion_tokens: 100 }, "v1/chat/completions", snapshot, binding), null, "protocol mismatch fails closed");
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+    model_budget: frozenModelBudget({ configured: null, declared: null, effective: null, source: "cli_default" }),
+  }, binding), null);
+  for (const clientSource of ["job", "role_config", "credential_settings"] as const) {
+    assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+      model_budget: frozenModelBudget({ configured: 16_384, declared: null, effective: 16_384, source: clientSource }),
+    }, binding), null, `pure client-configured ${clientSource} without verified contract must fail closed`);
+  }
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+    ...snapshot, provider_model: { passthrough: true },
+  }, binding), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+    ...snapshot, provider_model: { passthrough: false, health_status: "passthrough_allowed" },
+  }, binding), null);
+
+  // Fail closed when output cap is missing/invalid, amplification is present, or server-side tools/state exist.
+  for (const [path, body, snap] of [
+    ["v1/messages", { model: "claude" }, snapshot],
+    ["v1/chat/completions", { messages: [] }, chatSnapshot],
+    ["v1/responses", { input: "hi" }, respSnapshot],
+    ["v1/completions", { max_tokens: 100, prompt: ["a", "b"] }, compSnapshot],
+    ["v1/messages", { max_tokens: 0 }, snapshot],
+    ["v1/chat/completions", { max_completion_tokens: 100, n: 2 }, chatSnapshot],
+    ["v1/chat/completions", { max_completion_tokens: 100, best_of: 2 }, chatSnapshot],
+    ["v1/messages", { max_tokens: 100, tools: [{ type: "web_search_20250305", name: "web_search" }] }, snapshot],
+    ["v1/responses", { max_output_tokens: 100, tools: [{ type: "web_search" }] }, respSnapshot],
+    ["v1/messages", { max_tokens: 100, mcp_servers: [{ name: "remote", url: "https://example.invalid" }] }, snapshot],
+    ["v1/responses", { max_output_tokens: 100, previous_response_id: "resp_123" }, respSnapshot],
+    ["v1/responses", { max_output_tokens: 100, conversation: "conv_123" }, respSnapshot],
+    ["v1/messages", { max_tokens: 100, container: "cntr_123" }, snapshot],
+    ["v1/unknown", { max_tokens: 100 }, snapshot],
+  ] as const) {
+    assert.equal(computeRepairReservationBound(body, path, snap, binding), null, `expected fail-closed null for ${path} ${JSON.stringify(body)}`);
+  }
+
+  const intent = repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000 }), { max_tokens: 4096 }, "v1/messages", snapshot, binding);
+  assert.equal(intent.repair_receipt_ref, "fixture");
+  assert.equal(intent.repair_reserved_tokens, 400_000);
+  assert.equal(intent.repair_reservation_bound_tokens, 204_096);
+  assert.ok(intent.repair_reservation_basis);
+
+  // Pre-flight admission check on finite cap + unknown usage: remaining < bound fails closed, remaining === bound succeeds, unbounded fails closed.
+  assert.throws(
+    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 204_095, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", snapshot, binding),
+    { code: "REPAIR_TOKEN_EXHAUSTED" },
+  );
+  assert.equal(
+    repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 204_096, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", snapshot, binding).repair_reservation_bound_tokens,
+    204_096,
+  );
+  assert.throws(
+    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000, usage_status: "unknown" }), { max_tokens: 4096, tools: [{ type: "web_search_20250305", name: "web_search" }] }, "v1/messages", snapshot, binding),
+    { code: "REPAIR_USAGE_UNKNOWN" },
+  );
+  assert.throws(
+    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", {
+      provider_model: { passthrough: false, health_status: "verified" },
+      model_budget: frozenModelBudget(),
+    }, binding),
+    { code: "REPAIR_USAGE_UNKNOWN" },
+  );
+});
+
+test("ADR 0027 Option A: three admission buckets (finite bounded, unbounded/message_start, explicit 0 vs historical null)", () => {
+  const receipt = (limit: number | null | undefined) => ({
+    event_id: "receipt-1",
+    payload_json: limit === undefined ? { attempt_id: "att-1" } : { attempt_id: "att-1", repair_token_limit: limit },
+  });
+  const owner = { attempt_id: "att-1", generation_ref: null, deadline: null };
+
+  // Bucket 1: finite cap + trustworthy frozen bound -> stays unknown, reserves conservatively, admits while remaining > 0.
+  const bounded = composeRepairTokenBudget(receipt(10_000), [
+    { status: "settled", settlement_status: "settled", total_tokens: "500" },
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: "2000" },
+  ], owner);
+  assert.equal(bounded.budget.usage_status, "unknown");
+  assert.equal(bounded.budget.known_tokens, 500);
+  assert.equal(bounded.budget.reserved_tokens, 2000);
+  assert.equal(bounded.budget.remaining_tokens, 7500);
+  assert.equal(bounded.onlyAccountingPending, true);
+  assert.equal(bounded.allUnknownBounded, true);
+  assert.equal(bounded.reservedTokens, 2000);
+  assert.doesNotThrow(() => assertRepairTokenBudget(bounded.budget, true, bounded.onlyAccountingPending, {
+    reservedTokens: bounded.reservedTokens, allUnknownBounded: bounded.allUnknownBounded,
+  }));
+
+  // Subsequent bounded reservations exhaust the finite cap -> REPAIR_TOKEN_EXHAUSTED for new requests, completion still allowed while settled known < limit.
+  const exhausted = composeRepairTokenBudget(receipt(10_000), [
+    { status: "settled", settlement_status: "settled", total_tokens: "500" },
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: "5000" },
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: "4500" },
+  ], owner);
+  assert.equal(exhausted.budget.usage_status, "unknown");
+  assert.equal(exhausted.budget.reserved_tokens, 9500);
+  assert.equal(exhausted.budget.remaining_tokens, 0);
+  assert.throws(() => assertRepairTokenBudget(exhausted.budget, true, exhausted.onlyAccountingPending, {
+    reservedTokens: exhausted.reservedTokens, allUnknownBounded: exhausted.allUnknownBounded,
+  }), { code: "REPAIR_TOKEN_EXHAUSTED" });
+  assert.doesNotThrow(() => assertRepairTokenBudget(exhausted.budget, false, exhausted.onlyAccountingPending));
+
+  // Authoritative late / out-of-order backfill replaces reservation with actual settled usage without double-counting.
+  const backfilled = composeRepairTokenBudget(receipt(10_000), [
+    { status: "settled", settlement_status: "settled", total_tokens: "500" },
+    { status: "settled", settlement_status: "settled", total_tokens: "120", accounting_pending: false, reservation_bound_tokens: "2000" },
+  ], owner);
+  assert.equal(backfilled.budget.usage_status, "known");
+  assert.equal(backfilled.budget.known_tokens, 620);
+  assert.equal(backfilled.budget.reserved_tokens, undefined);
+  assert.equal(backfilled.budget.remaining_tokens, 9380);
+
+  // Bucket 2: missing or invalid upper bound fails closed with REPAIR_USAGE_UNKNOWN; never fabricates settled.
+  const unbounded = composeRepairTokenBudget(receipt(10_000), [
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: "2000" },
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: null },
+  ], owner);
+  assert.equal(unbounded.budget.usage_status, "unknown");
+  assert.equal(unbounded.budget.remaining_tokens, null);
+  assert.equal(unbounded.budget.reserved_tokens, undefined);
+  assert.equal(unbounded.allUnknownBounded, false);
+  assert.throws(() => assertRepairTokenBudget(unbounded.budget, true, unbounded.onlyAccountingPending, {
+    reservedTokens: unbounded.reservedTokens, allUnknownBounded: unbounded.allUnknownBounded,
+  }), { code: "REPAIR_USAGE_UNKNOWN" });
+
+  // Counterexample (gateway-repair-usage.test.ts:189-194): partial message_start (10+4+3=17) with remaining 28 & max_tokens 8
+  // MUST NOT be treated as a trustworthy upper bound (25 < 28): either null (REPAIR_USAGE_UNKNOWN) or >= 1032 (REPAIR_TOKEN_EXHAUSTED).
+  const msgBinding = { provider: "anthropic", model: "claude", upstreamOrigin: "http://127.0.0.1:4100" };
+  assert.equal(computeRepairReservationBound({ max_tokens: 8 }, "v1/messages", {}, msgBinding), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 8 }, "v1/messages", {
+    provider_model: { passthrough: false, health_status: "verified" },
+    model_budget: frozenModelBudget({ declared: 1024, effective: 1024 }),
+  }, msgBinding), null);
+  const minCtxBound = computeRepairReservationBound({ max_tokens: 8 }, "v1/messages", {
+    provider_model: { passthrough: false, health_status: "verified" },
+    model_budget: frozenModelBudget({ declared: 1024, effective: 1024 }),
+    repair_billing_upper_bound: {
+      schema: "deepsonar.verified-billing-upper-bound/v1",
+      verification_source: "platform_verified_endpoint_contract",
+      provider: "anthropic",
+      model: "claude",
+      protocol: "messages",
+      endpoint_origin: "http://127.0.0.1:4100",
+      max_input_and_cache_tokens: 1024,
+    },
+  }, msgBinding);
+  assert.equal(minCtxBound?.boundTokens, 1032);
+  const messageStartBlocked = composeRepairTokenBudget(receipt(28), [
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: String(minCtxBound!.boundTokens) },
+  ], owner);
+  assert.throws(() => assertRepairTokenBudget(messageStartBlocked.budget, true, messageStartBlocked.onlyAccountingPending, {
+    reservedTokens: messageStartBlocked.reservedTokens, allUnknownBounded: messageStartBlocked.allUnknownBounded,
+  }), { code: "REPAIR_TOKEN_EXHAUSTED" });
+
+  // Concurrent in-flight request still blocks with REPAIR_USAGE_PENDING even when prior unknown rows are bounded.
+  const pendingMixed = composeRepairTokenBudget(receipt(10_000), [
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: "2000" },
+    { status: "effect_pending", settlement_status: null, total_tokens: null },
+  ], owner);
+  assert.equal(pendingMixed.budget.usage_status, "unknown");
+  assert.equal(pendingMixed.hasPending, true);
+  assert.equal(pendingMixed.onlyAccountingPending, false);
+  assert.throws(() => assertRepairTokenBudget(pendingMixed.budget, true, pendingMixed.onlyAccountingPending, {
+    reservedTokens: pendingMixed.reservedTokens, allUnknownBounded: pendingMixed.allUnknownBounded, hasPending: pendingMixed.hasPending,
+  }), { code: "REPAIR_USAGE_PENDING" });
+  assert.throws(() => assertRepairTokenBudget(pendingMixed.budget, false, pendingMixed.onlyAccountingPending, {
+    hasPending: pendingMixed.hasPending,
+  }), { code: "REPAIR_USAGE_PENDING" });
+
+  // Bucket 3: explicit 0 (unlimited) allows new requests on accounting-pending unknown while staying unknown,
+  // whereas non-accounting unknown stays REPAIR_USAGE_UNKNOWN and historical null/missing stays REPAIR_TOKEN_LIMIT_UNCONFIGURED.
+  const unlimitedAccounting = composeRepairTokenBudget(receipt(0), [
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: null },
+  ], owner);
+  assert.equal(unlimitedAccounting.budget.usage_status, "unknown");
+  assert.equal(unlimitedAccounting.budget.limit_tokens, 0);
+  assert.doesNotThrow(() => assertRepairTokenBudget(unlimitedAccounting.budget, true, unlimitedAccounting.onlyAccountingPending));
+  assert.throws(() => assertRepairTokenBudget({ ...unlimitedAccounting.budget, deadline: "2000-01-01T00:00:00Z" }, true, true), {
+    code: "REPAIR_DEADLINE_EXHAUSTED",
+  });
+
+  const unlimitedNonAccounting = composeRepairTokenBudget(receipt(0), [
+    { status: "settled", settlement_status: "not_reported", total_tokens: "0", accounting_pending: false },
+  ], owner);
+  assert.throws(() => assertRepairTokenBudget(unlimitedNonAccounting.budget, true, unlimitedNonAccounting.onlyAccountingPending), {
+    code: "REPAIR_USAGE_UNKNOWN",
+  });
+
+  for (const missingLimit of [null, undefined] as const) {
+    const historical = composeRepairTokenBudget(receipt(missingLimit), [
+      { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: "2000" },
+    ], owner);
+    assert.throws(() => assertRepairTokenBudget(historical.budget, true, historical.onlyAccountingPending, {
+      reservedTokens: historical.reservedTokens, allUnknownBounded: historical.allUnknownBounded,
+    }), { code: "REPAIR_TOKEN_LIMIT_UNCONFIGURED" });
+  }
 });
 
 test("unlimited output keeps caller caps and requests authoritative streaming usage", () => {

@@ -7,7 +7,11 @@ export function assertGatewayUnambiguousPolicyJson(bytes: Buffer): void {
   let parsed: unknown;
   try { parsed = JSON.parse(source); } catch { return; }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-  const policy = new Set(["model", "max_tokens", "max_completion_tokens", "max_output_tokens", "n", "best_of", "stream", "stream_options"]);
+  const policy = new Set([
+    "model", "max_tokens", "max_completion_tokens", "max_output_tokens",
+    "n", "best_of", "stream", "stream_options",
+    "tools", "mcp_servers", "previous_response_id", "conversation", "container",
+  ]);
   const skipWhitespace = (offset: number): number => {
     while (offset < source.length && /\s/u.test(source[offset]!)) offset++;
     return offset;

@@ -128,7 +128,7 @@ export async function recordCompletionProposal(input: {
     const expectedRevision = previous ? previous.proposal_revision + 1 : 0;
     if (input.revision !== expectedRevision) return reject("COMPLETION_REVISION_CONFLICT", `Expected proposal revision ${expectedRevision}`);
     let blockerCode: string | undefined;
-    try { assertRepairTokenBudget(tokenBudget, false, repairBudget?.onlyAccountingPending); }
+    try { assertRepairTokenBudget(tokenBudget, false, repairBudget?.onlyAccountingPending, { hasPending: repairBudget?.hasPending }); }
     catch (error) {
       if (!(error instanceof RepairTokenBudgetError)) throw error;
       if (!["REPAIR_USAGE_UNKNOWN", "REPAIR_USAGE_PENDING"].includes(error.code)) {

@@ -50,7 +50,7 @@ import {
 } from "./domains/provider-adapter/index.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "./domains/job-attempt/index.js";
 import { readMainTokenAllowance, readWorkloadTokenAllowance } from "./domains/event-ingestion/model-token-allowance.js";
-import { admitGatewayRepair, RepairTokenBudgetError } from "./domains/event-ingestion/repair-token-budget.js";
+import { admitGatewayRepair, repairEffectIntent, RepairTokenBudgetError } from "./domains/event-ingestion/repair-token-budget.js";
 import { formatUpstreamError, safeCallerRequestId, stableUpstreamCode } from "./gateway-upstream-error.js";
 import { createRepairUsageScanner } from "./gateway-repair-usage.js";
 import {
@@ -1121,8 +1121,8 @@ async function admitGatewayRequest(
     attemptId: string;
     provider: string;
     model: string;
-    upstreamPath: string;
-    method: string;
+    upstreamPath: string; upstreamOrigin?: string;
+    method: string; requestBody?: unknown;
     gatewayInputDigest: () => string;
     clientRequestId?: string;
     clientRetryOf?: string;
@@ -1222,8 +1222,8 @@ async function admitGatewayRequest(
     : backgroundRemaining;
   const remaining = totalRemaining === null ? repairBudget?.remaining_tokens ?? null
     : Math.min(totalRemaining, repairBudget?.remaining_tokens ?? totalRemaining);
-  if (repairBudget) repairBudget.remaining_tokens = remaining;
-  input.onRepairBody(remaining, repairBudget);
+  if (repairBudget) repairBudget.remaining_tokens = remaining; input.onRepairBody(remaining, repairBudget);
+  const repairIntent = repairBudget ? repairEffectIntent(repairBudget, input.requestBody, input.upstreamPath, snapshot, { provider: input.provider, model: input.model, upstreamOrigin: input.upstreamOrigin }) : undefined;
   if (input.clientRetryOf) {
     if (input.workload !== "main" || !input.clientRequestId) {
       throw new GatewayWorkloadPolicyError("gateway_recovery_scope_invalid", "Recovery requires a main-workload request identity");
@@ -1256,7 +1256,7 @@ async function admitGatewayRequest(
       workload: input.workload,
       ...(input.clientRetryOf ? { gateway_retry_of: input.clientRetryOf } : {}),
       ...(input.clientRequestId ? { gateway_request_id: input.clientRequestId } : {}),
-      ...(repairBudget ? { repair_receipt_ref: repairBudget.receipt_ref, repair_reserved_tokens: repairBudget.remaining_tokens } : {}),
+      ...(repairIntent ?? {}),
     },
   });
   if (!effectStarted) throw new Error("Job Attempt is no longer active");
@@ -1709,8 +1709,8 @@ export function registerGateway(app: FastifyInstance): void {
           attemptId: gatewayAttemptId,
           provider: safeProvider,
           model,
-          upstreamPath,
-          method: req.method,
+          upstreamPath, upstreamOrigin: new URL(url).origin,
+          method: req.method, requestBody: outboundBody,
           // Repair output may be bounded by onRepairBody.  Hash the final
           // outbound bytes so the effect records the request actually sent.
           clientRequestId: clientRequestId || undefined,
