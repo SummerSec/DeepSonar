@@ -14,15 +14,24 @@ const PROHIBITION = "(?:不要|不需要|不用|无需|不得|禁止|请勿)";
 /** 允许的极短副词；「再/跳过/等待/依赖/省略/直接/重复」都会改变否定范围（如限次/顺序），不作硬拒绝依据。 */
 const ADVERB = "(?:尝试|自行)?";
 const SUBMIT_ACTION = "(?:提交|调用|发送|上报|回传)";
+/** 仅允许不改变否定对象的指示限定词，绝不用宽泛通配吞掉「包含/带有/空的」等修饰语。 */
+const DIRECT_PREFIX = "(?:(?:本轮|当前|最终|任何|该|此)(?:的)?)?";
+/** 明确的并列对象前缀（如「Hub 决策或完成信号」），排除「包含/带有/关于」等介词修饰。 */
+const COORD_ITEM = "(?:Hub\\s*决策|emit_finding|emit_fact|submit_hub_decision|发现|事实|报告|结果|决策|Artifact|Finding)";
+const COORD_JOIN = "\\s*(?:或者|以及|或|及|与|和|、|/)\\s*";
+const OBJECT_PREFIX = `(?:${COORD_ITEM}${COORD_JOIN})?${DIRECT_PREFIX}`;
 const COMPLETION_OBJECT = "(?:完成信号|完成请求|完成回执|完成提案|mark_job_done)";
+/**
+ * 完成对象必须处于宾语短语末尾：允许后接子句结束、括号补充、句末语气词，或继续并列另一个明确对象；
+ * 若后接「的截图」「日志」「字段」等中心语，说明禁止的是附件/日志而非完成动作，必须放行。
+ */
+const OBJECT_END = `(?=$|\\s*(?:[（(【\\[）)】\\]！？!?]|(?:即可|就行|就好|吧|了)(?=$|\\s|[（(！？!?])|${COORD_JOIN}${COORD_ITEM}(?=$|\\s|[（(！？!?])))`;
 const PROHIBITED_SUBMISSION = new RegExp(
-  `${PROHIBITION}${ADVERB}${SUBMIT_ACTION}([^。；，、,;:\\n]{0,8}?)${COMPLETION_OBJECT}`,
+  `${PROHIBITION}${ADVERB}${SUBMIT_ACTION}\\s*${OBJECT_PREFIX}${COMPLETION_OBJECT}${OBJECT_END}`,
   "iu",
 );
 /** 只限制「重复/多次」的同义改写：只需一次，不是禁止提交。 */
 const REPEAT_ONLY = /(?:重复|再次|多次|反复)$/u;
-/** 修饰完成内容质量的定语（「不要提交空的完成信号」是质量要求，不是禁止完成）。 */
-const QUALITY_MODIFIER = /(?:空|空白|无效|不完整|未验证|未核实|无证据|缺证据|虚假|伪造|错误|占位|重复|多余|草率)的/u;
 /** 引用/元话语：把别人的话写进提示词、或讨论「不要说这件事」。 */
 const META_CUE = /(?:说|写|提到|声称)|[「“"]/u;
 /** 条件或顺序：这类限制不是禁止提交，只是要求先后顺序或前置条件满足后仍要提交。 */
@@ -55,8 +64,6 @@ export function findCompletionProhibition(
       if (META_CUE.test(clause)) continue;
       // 「在…之前」这类条件/顺序限制：不禁止提交，只要求顺序。
       if (CONDITIONAL_CUE.test(clause)) continue;
-      // 「不要提交空的完成信号」限制的是内容质量，不是禁止提交完成。
-      if (QUALITY_MODIFIER.test(match[1] ?? "")) continue;
       const before = clause.slice(0, match.index);
       // 同一子句内的否认直接否掉这个动作（「不是不要提交完成信号」）。
       if (/(?:不是|并非|而不是)/u.test(before)) continue;
