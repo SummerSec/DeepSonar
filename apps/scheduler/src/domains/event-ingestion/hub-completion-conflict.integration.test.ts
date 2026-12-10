@@ -145,6 +145,90 @@ if (!testDatabaseUrl) {
           && error.path === "intents.0.role"
           && !/完成信号|完成协议/u.test(error.message),
       );
+      // 5) #1498：同 Attempt 合成回执在真实 PostgreSQL 中验证用户可见诊断能区分
+      //    「未观察到持久回执」「提交被拒绝」「已接受但未结算」以及「不可信回执未知兜底」，且只读不改主状态。
+      const { createCompletionFailureDiagnostics } = await import("../../completion-failure-diagnostic.js");
+      const { completionInputDigest, completionReceiptId } = await import("./completion-receipt.js");
+      const { createAttempt } = await import("../job-attempt/index.js");
+      const diagSnapshot = { agent_cli: "pi", name: "review", role_kind: "worker" };
+      const diagJobId = randomUUID();
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+        VALUES (${diagJobId}, ${projectId}, ${canvasId}, 'review', 'running', ${sql.json(diagSnapshot)}, ${sql.json({})})`;
+      const diagAttempt = await createAttempt(sql, diagJobId, {
+        agent_cli: "pi",
+        runtime_image_ref: "ghcr.io/example/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        snapshot_sha256: completionInputDigest(diagSnapshot),
+      });
+      const diagAttemptId = String(diagAttempt.id);
+      const beforeDiagJob = [...await sql`SELECT * FROM jobs WHERE id = ${diagJobId}`];
+      const beforeDiagAttempts = [...await sql`SELECT * FROM job_attempts WHERE job_id = ${diagJobId}`];
+      const captureUserMessage = async () => {
+        const evidenceRows: Record<string, unknown>[] = [];
+        const recorder = createCompletionFailureDiagnostics({
+          jobId: diagJobId,
+          attemptId: diagAttemptId,
+          snapshot: diagSnapshot,
+          database: sql,
+          writer: { async appendNormalized(row) { evidenceRows.push(row); return evidenceRows.length; } },
+        });
+        await recorder.capture({ phase: "completion_missing", host_done_observed: false });
+        return { evidence: evidenceRows[0], message: recorder.missingCompletionError().message };
+      };
+      const appendReceipt = async (key: string, payload: Record<string, unknown>) => {
+        const [{ seq }] = await sql<{ seq: number }[]>`SELECT COALESCE(MAX(job_seq), 0)::int + 1 AS seq FROM events WHERE job_id = ${diagJobId}`;
+        await sql`
+          INSERT INTO events (job_id, attempt_id, event_id, job_seq, type, payload_json)
+          VALUES (${diagJobId}, ${diagAttemptId}, ${completionReceiptId(diagJobId, key)}, ${seq}, 'control_receipt', ${sql.json(payload as never)})`;
+      };
+
+      const noReceipt = await captureUserMessage();
+      assert.equal(noReceipt.evidence.completion_state, "no_durable_receipt_observed");
+      assert.match(noReceipt.message, /Scheduler 未观察到已接受的完成提交/);
+      assert.match(noReceipt.message, /completion_state=no_durable_receipt_observed/);
+      assert.doesNotMatch(noReceipt.message, /receipt_event=|已收到完成提交但已拒绝|已接受完成回执/);
+
+      const rejectedKey = randomUUID();
+      await appendReceipt(rejectedKey, {
+        v: 1, operation: "mark_job_done", idempotency_key: rejectedKey, proposal_revision: 0,
+        attempt_id: diagAttemptId, snapshot_digest: completionInputDigest(diagSnapshot), status: "rejected",
+        result: { statusCode: 409, body: { accepted: false, error_code: "invalid_done", summary: "private-summary-must-not-leak" } },
+      });
+      const rejectedDiag = await captureUserMessage();
+      assert.equal(rejectedDiag.evidence.completion_state, "rejected");
+      assert.match(rejectedDiag.message, /Scheduler 已收到完成提交但已拒绝/);
+      assert.match(rejectedDiag.message, /completion_state=rejected/);
+      assert.match(rejectedDiag.message, new RegExp(`receipt_event=${completionReceiptId(diagJobId, rejectedKey)}`));
+      assert.match(rejectedDiag.message, /rejection_code=invalid_done/);
+      assert.doesNotMatch(rejectedDiag.message, /private-summary-must-not-leak|已接受完成回执|未观察到已接受的完成提交/);
+
+      const acceptedKey = randomUUID();
+      await appendReceipt(acceptedKey, {
+        v: 1, operation: "mark_job_done", idempotency_key: acceptedKey, proposal_revision: 1,
+        attempt_id: diagAttemptId, snapshot_digest: completionInputDigest(diagSnapshot), status: "persisted_deferred",
+        result: { statusCode: 200, body: { accepted: true, summary: "private-summary-must-not-leak" } },
+      });
+      const awaitingDiag = await captureUserMessage();
+      assert.equal(awaitingDiag.evidence.completion_state, "accepted_awaiting_settlement");
+      assert.match(awaitingDiag.message, /Scheduler 已接受完成回执，但未观察到 done 事件落地/);
+      assert.match(awaitingDiag.message, /completion_state=accepted_awaiting_settlement/);
+      assert.match(awaitingDiag.message, new RegExp(`receipt_event=${completionReceiptId(diagJobId, acceptedKey)}`));
+      assert.doesNotMatch(awaitingDiag.message, /private-summary-must-not-leak|已收到完成提交但已拒绝|未观察到已接受的完成提交/);
+
+      const forgedKey = randomUUID();
+      await appendReceipt(forgedKey, {
+        v: 1, operation: "mark_job_done", idempotency_key: forgedKey, proposal_revision: 2,
+        attempt_id: diagAttemptId, snapshot_digest: "forged-digest", status: "persisted_deferred",
+        result: { statusCode: 200, body: { accepted: true } },
+      });
+      const unknownDiag = await captureUserMessage();
+      assert.equal(unknownDiag.evidence.completion_state, "unknown");
+      assert.match(unknownDiag.message, /Scheduler 未能核验完成回执状态/);
+      assert.match(unknownDiag.message, /completion_state=unknown/);
+      assert.doesNotMatch(unknownDiag.message, /receipt_event=|已接受完成回执|已收到完成提交但已拒绝/);
+
+      assert.deepEqual([...await sql`SELECT * FROM jobs WHERE id = ${diagJobId}`], beforeDiagJob, "诊断读取不得改写 jobs");
+      assert.deepEqual([...await sql`SELECT * FROM job_attempts WHERE job_id = ${diagJobId}`], beforeDiagAttempts, "诊断读取不得改写 job_attempts");
     } finally {
       // canvas_nodes 与 events 都用外键引用 jobs，必须先清；attempts/effects 随 jobs 级联。
       // canvas_edges 与 canvas_nodes、events 之间都有引用：edges 必须最先清。
