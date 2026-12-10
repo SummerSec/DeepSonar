@@ -2,11 +2,12 @@
 
 import sqlite3
 import sys
+from importlib import import_module
 from pathlib import Path
 
-# 依赖仅由固定发布镜像提供。
-from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository  # pyright: ignore[reportMissingImports]
-from opensandbox_server.services.snapshot_models import SnapshotRecord  # pyright: ignore[reportMissingImports]
+# 从服务入口先加载模型，避免基线镜像的直接仓库导入循环。
+SnapshotRecord = import_module("opensandbox_server.services.snapshot_models").SnapshotRecord
+SQLiteSnapshotRepository = import_module("opensandbox_server.repositories.snapshots.sqlite").SQLiteSnapshotRepository
 
 phase = sys.argv[1]
 assert phase in {"seed", "upgrade", "readback"}
