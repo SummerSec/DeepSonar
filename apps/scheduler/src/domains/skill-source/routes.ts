@@ -7,6 +7,8 @@ import { validationHttpError } from "../../http-validation-error.js";
 import { skillSourceAgeSeconds } from "../../skill-freshness.js";
 import { approveSkillSourceCandidate, syncSkillSource } from "../../skill-sources.js";
 import { SkillSourceCandidateError } from "../../skill-source-catalog-lifecycle.js";
+import { isOfficialSkillSource } from "./official-catalog.js";
+import { bootstrapOfficialSkillCatalog } from "./official-catalog-publication.js";
 import { skillSourceMetadata, sourceVersionMatches, skillSourcePolicyReply } from "./metadata.js";
 import { registerSkillSource, SkillSourceRegistrationError } from "./registration.js";
 import { listProjectSkillSourceBindings, setProjectSkillSourceEnabled } from "../project-skill-allowlist/index.js";
@@ -24,9 +26,6 @@ const TrustBody = z.object({
   expected_instance_id: z.string().uuid(),
   candidate_hash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 }).strict().superRefine((body, context) => {
-  if (body.trust_status === "trusted" && !body.candidate_hash) {
-    context.addIssue({ code: "custom", path: ["candidate_hash"], message: "批准必须引用已同步的精确候选 hash" });
-  }
   if (body.trust_status !== "trusted" && body.enabled === true) {
     context.addIssue({ code: "custom", path: ["enabled"], message: "隔离或禁用状态不能启用下发" });
   }
@@ -101,7 +100,7 @@ export function registerSkillSourceRoutes(app: FastifyInstance, synchronize: typ
       const mapped = validationHttpError(error);
       if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
       return reply.code(502).send({ error_code: "SKILL_SOURCE_SYNC_FAILED",
-        error: "候选同步失败；请核对仓库访问、分支与平台检查状态，当前已批准目录未被替换。" });
+        error: "目录检查失败。请查看最近检查结果。当前目录未变更。" });
     }
   });
 
@@ -110,20 +109,31 @@ export function registerSkillSourceRoutes(app: FastifyInstance, synchronize: typ
     const { id } = SourceParams.parse(req.params);
     const body = TrustBody.parse(req.body);
     try {
-      if (body.trust_status === "trusted") {
+      if (body.trust_status === "trusted" && body.candidate_hash) {
         await approveSkillSourceCandidate({ sourceId: id, candidateHash: body.candidate_hash!,
           expectedEpoch: body.expected_epoch, expectedSourceInstanceId: body.expected_instance_id,
           actorId: req.actor?.name ?? "scheduler", enabled: body.enabled });
       } else {
-        await sql.begin(async (tx) => {
+        const accepted = await sql.begin(async (tx) => {
           const [source] = await tx`SELECT * FROM skill_sources WHERE id = ${id} FOR UPDATE`;
           if (!source || !sourceVersionMatches(source, body.expected_instance_id, body.expected_epoch)) {
             throw new SkillSourceCandidateError("SKILL_SOURCE_CANDIDATE_CONFLICT");
           }
-          await tx`UPDATE skill_sources SET trust_status = ${body.trust_status}, enabled = false WHERE id = ${id}`;
+          const enableOfficial = body.trust_status === "trusted" && isOfficialSkillSource(source) && body.enabled === true;
+          if (body.trust_status === "trusted" && !enableOfficial) return false;
+          if (enableOfficial && source.official_catalog_version == null) {
+            await tx`UPDATE skill_sources SET catalog_json='[]', catalog_snapshot_hash=NULL,
+              last_commit_sha=NULL, last_content_hash=NULL, synced_at=NULL, synced_by=NULL,
+              candidate_hash=NULL, candidate_json=NULL WHERE id=${id}`;
+          }
+          await tx`UPDATE skill_sources SET trust_status = ${body.trust_status}, enabled = ${enableOfficial} WHERE id = ${id}`;
+          // SAFETY: 审计只使用事务的查询与插入接口。
           await recordSystemAudit({ actorId: req.actor?.name, action: "skill_source.trust", resourceType: "skill_source", resourceId: id,
-            after: { trust_status: body.trust_status, enabled: false, source_instance_id: body.expected_instance_id } }, tx as unknown as typeof sql);
+            after: { trust_status: body.trust_status, enabled: enableOfficial, source_instance_id: body.expected_instance_id } }, tx as unknown as typeof sql);
+          return true;
         });
+        if (!accepted) return reply.code(400).send({ error: "批准第三方源必须引用已同步的精确候选 hash。" });
+        if (body.trust_status === "trusted") await bootstrapOfficialSkillCatalog();
       }
       const [row] = await sql`SELECT * FROM skill_sources WHERE id = ${id}`;
       await audit(req, { action: "skill_source.trust_request", resourceType: "skill_source", resourceId: id,

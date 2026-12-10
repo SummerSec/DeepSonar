@@ -777,6 +777,22 @@ jobs:
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: pnpm ci:integration:platform-api
+      - name: 验证生产 Scheduler 镜像的离线官方 Skill
+        run: |
+          docker build -f deploy/Dockerfile.scheduler -t scheduler-official-skill-test .
+          docker network create --internal official-skill-test
+          trap 'docker rm -f official-skill-db >/dev/null 2>&1 || true; docker network rm official-skill-test >/dev/null' EXIT
+          docker run -d --name official-skill-db --network official-skill-test \
+            -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=deepsonar postgres:16-alpine
+          for attempt in {1..30}; do
+            if docker exec official-skill-db pg_isready -h 127.0.0.1 -U deepsonar; then break; fi
+            if [[ "$attempt" == 30 ]]; then exit 1; fi
+            sleep 1
+          done
+          docker run --rm --network official-skill-test -e AGENT_MODE=fake \
+            -e TEST_DATABASE_URL=postgres://deepsonar@official-skill-db/postgres \
+            scheduler-official-skill-test node --test --test-name-pattern='断网空库首条' \
+            apps/scheduler/dist/official-skill-catalog.integration.test.js
       - name: Token, job, image, and transfer authorization Postgres integration
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}

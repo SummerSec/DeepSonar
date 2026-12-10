@@ -1,20 +1,22 @@
 /**
  * #1478：随发行版携带的官方 Skill 目录的格式与内容摘要校验。
  *
- * 这里只证明**结构与摘要自洽**：schema/publisher/channel 是固定的发行口径字符串，
- * 每个模块的文件内容与元数据能对上 sha256，整份目录能对上 content_hash。它**不能**
- * 证明这份目录真的来自官方发布渠道——任意伪造但自洽的 JSON 同样能通过；来源证明要靠
- * 随已验证镜像打包的只读产物或发布清单摘要，本片不提供。
- *
- * 「内容没被改过」与「来自官方发布」是两个结论，调用方不得把前者当成后者。
- * 是否允许自动发布、要不要覆盖已有停用/撤销状态，也不在这里判断：那属于
- * skill_sources 的生命周期，必须尊重既有 trust/revocation 状态。
+ * 这里只校验格式和摘要。来源证明由随包固定摘要或正式发布记录提供。
  */
 import { createHash } from "node:crypto";
 
 export const OFFICIAL_CATALOG_SCHEMA = "deepsonar.official-skill-catalog/1";
 /** 目录自报的发布方；只是格式字段，不是签名。 */
 export const OFFICIAL_CATALOG_PUBLISHER = "DeepSonar-Skills";
+
+export const OFFICIAL_SKILL_SOURCE_ID = "f150e774-d237-57e4-847c-4800722f88ee";
+
+export function isOfficialSkillSource(source: { id?: unknown; repo_url?: unknown; branch?: unknown }): boolean {
+  return source.id === OFFICIAL_SKILL_SOURCE_ID
+    && source.repo_url === "https://github.com/SummerSec/DeepSonar-Skills.git" && source.branch === "main";
+}
+
+const DOC_PATH = /^(?:SKILL\.md|references\/[A-Za-z0-9._-]+\.md)$/u;
 
 export interface OfficialCatalogModule {
   id: string;
@@ -93,31 +95,32 @@ export function parseOfficialCatalog(value: unknown): OfficialCatalogResult {
 
   const modules: OfficialCatalogModule[] = [];
   const seen = new Set<string>();
+  const names = new Set<string>();
   for (const raw of catalog.modules) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, reason: "module_not_object" };
     const module = raw as Record<string, unknown>;
     if (typeof module.id !== "string" || !module.id.trim()) return { ok: false, reason: "module_id_missing" };
     if (seen.has(module.id)) return { ok: false, reason: "module_id_duplicated" };
     seen.add(module.id);
-    if (module.kind !== "skill" && module.kind !== "command") return { ok: false, reason: "module_kind_unsupported" };
+    if (!/^skills\/[a-z0-9][a-z0-9-]*$/u.test(module.id)) return { ok: false, reason: "module_id_unsafe" };
+    if (module.kind !== "skill" || module.plugin !== "(root)"
+      || typeof module.name !== "string" || !/^[a-z0-9][a-z0-9-]*$/u.test(module.name)
+      || typeof module.description !== "string" || module.description.includes("\u0000")) return { ok: false, reason: "module_metadata_invalid" };
+    if (names.has(module.name)) return { ok: false, reason: "module_name_duplicated" };
+    names.add(module.name);
     if (typeof module.sha256 !== "string" || !SHA256.test(module.sha256)) return { ok: false, reason: "module_sha256_malformed" };
     if (!module.files || typeof module.files !== "object" || Array.isArray(module.files)) return { ok: false, reason: "module_files_missing" };
     const files = module.files as Record<string, unknown>;
     const contents: Record<string, string> = {};
     for (const [path, content] of Object.entries(files)) {
       if (!safeRelativePath(path)) return { ok: false, reason: "module_file_path_unsafe" };
+      if (!DOC_PATH.test(path)) return { ok: false, reason: "module_file_not_document" };
       if (typeof content !== "string") return { ok: false, reason: "module_file_not_text" };
       contents[path] = content;
     }
-    const parsed: OfficialCatalogModule = {
-      id: module.id,
-      kind: module.kind,
-      plugin: typeof module.plugin === "string" ? module.plugin : "(root)",
-      name: typeof module.name === "string" ? module.name : module.id,
-      description: typeof module.description === "string" ? module.description : "",
-      files: contents,
-      sha256: module.sha256,
-    };
+    if (!contents["SKILL.md"]?.trim()) return { ok: false, reason: "module_skill_missing" };
+    const parsed: OfficialCatalogModule = { id: module.id, kind: module.kind, plugin: module.plugin,
+      name: module.name, description: module.description, files: contents, sha256: module.sha256 };
     // 内容或元数据被改过就与摘要对不上：不接受「摘要正确但文件/字段被替换」的目录。
     if (moduleDigest(parsed) !== parsed.sha256) return { ok: false, reason: "module_digest_mismatch" };
     modules.push(parsed);

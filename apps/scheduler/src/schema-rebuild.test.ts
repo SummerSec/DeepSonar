@@ -56,10 +56,10 @@ test("copy INSERT quotes identifiers and overrides identity columns", () => {
 test("official catalog backfill overwrites builtin prompts and keeps project role_configs", async () => {
   const body = await readFile(SCHEMA_FILE, "utf8");
   const statements = officialCatalogBackfillSql(body);
-  assert.equal(statements.length, 5);
-  assert.match(statements[0] ?? "", /ON CONFLICT \(name\) DO NOTHING/);
-  assert.match(statements[1] ?? "", /ON CONFLICT \(image_key\) DO NOTHING/);
-  assert.match(statements[3] ?? "", /ON CONFLICT \(name\) DO NOTHING/);
+  assert.equal(statements.length, 4);
+  assert.ok(statements.every(statement => !statement.includes("INSERT INTO skill_sources")));
+  assert.match(statements[0] ?? "", /ON CONFLICT \(image_key\) DO NOTHING/);
+  assert.match(statements[2] ?? "", /ON CONFLICT \(name\) DO NOTHING/);
   const roleStatements = roleConfigBackfillSql(body);
   assert.equal(roleStatements.length, 2);
   const [overwrite, insertMissing] = roleStatements;

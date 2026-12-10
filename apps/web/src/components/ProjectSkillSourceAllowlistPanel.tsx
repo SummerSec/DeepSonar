@@ -251,6 +251,10 @@ export function ProjectSkillSourceAllowlistPanel({
                       source={{
                         id: source.skill_source_id,
                         name: source.name,
+                        official: source.official,
+                        official_catalog_version: source.official_catalog_version,
+                        last_checked_at: source.last_checked_at,
+                        last_sync_error: source.last_sync_error,
                         trust_status: source.trust_status,
                         enabled: source.source_enabled,
                         source_instance_id: source.source_instance_id,

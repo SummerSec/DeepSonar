@@ -1,3 +1,4 @@
+import { isOfficialSkillSource } from "../skill-source/official-catalog.js";
 import { safeSkillSourceCandidate } from "../skill-source/metadata.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { loadJobSkillCatalog, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
@@ -114,6 +115,8 @@ export async function loadProjectSkillAllowlist(
 
 export interface ProjectSkillSourceBindingView {
   skill_source_id: string;
+  official?: boolean;
+  official_catalog_version?: number | null;
   name: string;
   repo_url: string;
   branch: string;
@@ -142,7 +145,7 @@ export async function listProjectSkillSourceBindings(
 
   const rows = await db`
     SELECT ss.id, ss.name, ss.repo_url, ss.branch, ss.trust_status, ss.enabled,
-           ss.last_commit_sha, ss.last_content_hash, ss.synced_at,
+           ss.last_commit_sha, ss.last_content_hash, ss.synced_at, ss.official_catalog_version,
             ss.source_instance_id, ss.revocation_epoch::text, ss.catalog_snapshot_hash,
             ss.candidate_hash, ss.candidate_json, ss.last_checked_at, ss.last_sync_error,
             (pss.enabled IS DISTINCT FROM false) AS project_selected,
@@ -164,11 +167,14 @@ export async function listProjectSkillSourceBindings(
     candidate_hash?: string | null; candidate_json?: unknown;
     last_checked_at?: string | Date | null; last_sync_error?: string | null;
     project_selected?: boolean;
+    official_catalog_version?: number | string | null;
   }>;
   return {
     configured: allowlist.configured,
     sources: rows.map((row) => ({
       skill_source_id: row.id,
+      official: isOfficialSkillSource(row),
+      official_catalog_version: row.official_catalog_version == null ? null : Number(row.official_catalog_version),
       name: row.name,
       repo_url: row.repo_url,
       branch: row.branch,
@@ -198,7 +204,7 @@ export async function setProjectSkillSourceEnabled(
   if (!isSkillSourceUuid(skillSourceId)) throw new Error("skill_source_id 必须是 UUID");
   const [src] = await db`
     SELECT id, name, repo_url, branch, trust_status, enabled,
-           last_commit_sha, last_content_hash, synced_at,
+           last_commit_sha, last_content_hash, synced_at, official_catalog_version,
             source_instance_id, revocation_epoch::text, catalog_snapshot_hash,
             candidate_hash, candidate_json, last_checked_at, last_sync_error,
            jsonb_array_length(catalog_json) AS module_count
@@ -216,7 +222,7 @@ export async function setProjectSkillSourceEnabled(
     source_instance_id?: string; revocation_epoch?: string; catalog_snapshot_hash?: string | null;
     candidate_hash?: string | null; candidate_json?: unknown;
     last_checked_at?: string | Date | null; last_sync_error?: string | null;
-    project_selected?: boolean;
+    official_catalog_version?: number | string | null;
   }>;
   if (!src) throw new Error("skill source not found");
 
@@ -244,6 +250,8 @@ export async function setProjectSkillSourceEnabled(
   // Confirm the persisted choice, not whether the platform currently grants this source.
   return {
     skill_source_id: src.id,
+    official: isOfficialSkillSource(src),
+    official_catalog_version: src.official_catalog_version == null ? null : Number(src.official_catalog_version),
     name: src.name,
     repo_url: src.repo_url,
     branch: src.branch,

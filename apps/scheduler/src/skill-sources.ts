@@ -16,6 +16,7 @@ import {
   validateModuleSelectors,
 } from "@deepsonar/shared-types";
 import { config } from "./config.js";
+import { isOfficialSkillSource } from "./domains/skill-source/official-catalog.js";
 import { sql } from "./db.js";
 import { persistSkillSourceManifest } from "./job-skill-catalog.js";
 import { probeSkillSourceRemoteHead } from "./skill-source-drift.js";
@@ -747,7 +748,7 @@ export function skillSourceCatalogChanged(input: {
     || (input.previousContentHash ?? "") !== (input.lastContentHash ?? "");
 }
 
-/** All entry points stage candidates under the same cross-instance session lock. */
+/** 所有同步入口使用同一跨实例锁。第三方只登记候选，官方校验发布。 */
 export async function syncSkillSource(
   sourceId: string,
   syncedBy?: string | null,
@@ -759,6 +760,7 @@ export async function syncSkillSource(
     db?: typeof sql;
     databaseUrl?: string;
     execFile?: GitExecFile;
+    fetchOfficial?: typeof fetch;
   } = {},
 ): Promise<SkillSourceSyncResult> {
   const db = options.db ?? sql;
@@ -766,6 +768,10 @@ export async function syncSkillSource(
   return await withSkillSourceSyncLock(sourceId, signal, async (assertLock) => {
     const [src] = await db`SELECT * FROM skill_sources WHERE id = ${sourceId}` as SkillSourceState[];
     if (!src) throw new Error("Skill source not found");
+    if (isOfficialSkillSource(src)) {
+      const { syncOfficialSkillCatalog } = await import("./domains/skill-source/official-catalog-publication.js");
+      return syncOfficialSkillCatalog(src, syncedBy ?? "scheduler", signal, assertLock, db, options.fetchOfficial);
+    }
     if (src.trust_status === "disabled") throw new Error("Skill source disabled");
     const previousCandidate = parseSkillSourceCandidate(src.candidate_json);
     const currentCandidate = src.candidate_hash && previousCandidate

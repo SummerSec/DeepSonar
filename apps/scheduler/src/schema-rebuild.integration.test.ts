@@ -130,6 +130,8 @@ if (!testDatabaseUrl) {
     try {
       await withReserved(db, (conn) => runMigrations(conn));
       const { jobId } = await seedHighIdHistory(db);
+      await db`UPDATE skill_sources SET enabled=false,trust_status='disabled' WHERE name='DeepSonar-Skills'`;
+      const [beforeSkillSource] = await db`SELECT id,source_instance_id,enabled,trust_status,revocation_epoch FROM skill_sources`;
 
       const result = await rebuildSchemaOnReservedSession(
         () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void | Promise<void> }>,
@@ -144,6 +146,8 @@ if (!testDatabaseUrl) {
       assert.equal(result.applied, true);
       assert.ok(result.copiedTables.includes("audit_logs"));
       assert.ok(result.copiedTables.includes("events"));
+      const [afterSkillSource] = await db`SELECT id,source_instance_id,enabled,trust_status,revocation_epoch FROM skill_sources`;
+      assert.deepEqual(afterSkillSource, beforeSkillSource);
 
       await withReserved(db, async (conn) => {
         await assertSequenceReady(conn, "audit_logs", AUDIT_ID);

@@ -73,7 +73,7 @@ export const SKILL_SOURCE_FAILURE_ALERT_THRESHOLD = 3;
 const SAFE_SYNC_ERRORS = new Set(["sync_failed", "sync_cancelled", "source_changed", "source_disabled", "manifest_invalid", "lock_lost"]);
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
-  if (SAFE_SYNC_ERRORS.has(message)) return message;
+  if (SAFE_SYNC_ERRORS.has(message) || /^official_(release_unverified|download_failed|digest_invalid|format_invalid|version_conflict|check_timeout)$/.test(message)) return message;
   if (/ 在 [0-9]+ms 后超时$/.test(message)) return "sync_timeout";
   return "sync_failed";
 }
@@ -129,7 +129,7 @@ async function refreshOneSource(
       const catalogState = typeof settled.candidate_hash === "string" ? "candidate_pending"
         : settled.candidate_hash === null ? "live_verified" : "unknown";
       console.log(
-        `[skills] scheduled sync source=${source.name} status=${status} catalog=${catalogState} live_publication_changed=false modules=${settled.modules} attempts=${attempts}`,
+        `[skills] scheduled sync source=${source.name} status=${status} catalog=${catalogState} live_publication_changed=${settled.changed && settled.candidate_hash === null} modules=${settled.modules} attempts=${attempts}`,
       );
       return {
         source_id: source.id,
