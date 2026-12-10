@@ -53,7 +53,7 @@
 | [人工断点续做](HUMAN_CONTINUATION.md)、[Job 修复与生命周期](AGENT_REPAIR_LIFECYCLE.md) | 人工请求、等待、晚回复、清理、授权和恢复；与内部只读摘要的续做分开。 |
 | [PTY 清理](AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)、[内部原生摘要续做](architecture/06-runtime-view.md#内部只读原生会话续做1181) | PTY 退出和清理证据不授予续做权；Pi/Claude 固定内部只读摘要须经管理员显式授权一次。 |
 | [完成修正回执](REPAIR_FEEDBACK_DONE_REPAIR.md)、[验收边界](REPAIR_FEEDBACK_ACCEPTANCE.md)、[CLI 回归矩阵](REPAIR_FEEDBACK_CLI_MATRIX.md) | Control 拒绝、持久回执、修正预算与下一步；回执不等于效果或完成。 |
-| [凭据与模型契约](PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md)、[用量限制](USAGE_LIMITS.md)、[Gateway 透明传输](MODEL_GATEWAY_TRANSPARENCY.md) | 模型及凭据准入、额度与结算。额度查询无锁且不预留；Pi 结算探针 `404` 不证明请求未开始。 |
+| [凭据与模型契约](PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md)、[用量限制](USAGE_LIMITS.md)、[Gateway 透明传输](MODEL_GATEWAY_TRANSPARENCY.md) | 模型及凭据准入、额度与结算。额度查询无锁且不预留；Pi 与 DSH 的结算探针 `404` 不证明请求未开始。 |
 | [Pi 模型预算与截断恢复](PI_MODEL_BUDGET_RECOVERY.md)、[Pi RPC 大载荷](PI_RPC_PAYLOAD_LIMITS.md) | 冻结预算、截断恢复、归档与受权限保护的回读。 |
 | [Pi 观测记忆集成](PI_OBSERVATIONAL_MEMORY_INTEGRATION.md)、[Gateway 结算](PI_OBSERVATIONAL_MEMORY_GATEWAY.md)、[RPC](PI_OBSERVATIONAL_MEMORY_RPC.md) | 独立 workload 的准入、额度、脱敏和镜像验收；会话记忆不是项目知识或完成证据。 |
 | [语言服务器](LANGUAGE_SERVER_CAPABILITIES.md)、[通用 CLI](CLI_CAPABILITIES.md)、[REA CLI](REA_CLI_CAPABILITIES.md) | 能力发现、镜像依赖、准入与失败边界；发现不授予权限。 |

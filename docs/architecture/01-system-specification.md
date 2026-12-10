@@ -740,6 +740,8 @@ Web 在现有项目 Provider 面板补显式默认账号选择/更换/清除；�
 
 #1002 P1-9 补同存活 Job 的 Pi 模型失败恢复：只有未产生内容且有原 scoped Kernel no-start 证明，才以新关联 UUID 重新准入模型生成；原 Job/Session/Attempt、已接受效果、修正根与累计额度不变。冻结恢复许可与现有 effect intent 计数跨 token/Attempt 保留，旧历史不补造。Provider 错误/partial/unknown/期限/owner/重复引用拒绝，Gateway 保持单次透明交换，不重启 CLI 或自动重放。源码与真实 SQL/HTTP、受控 SDK 回归接 `pnpm ci:integration:platform-api` / `pnpm ci:unit:runtime-sandbox`，最终 SHA Actions 待验，细则见[契约](../MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9)。这是模型生成前的失败恢复，不改变 FR-JOB-014 重新运行 Job 时须新 Attempt 的要求。
 
+#1476 将同一模型恢复准入接入 DSH。Pi 和 DSH 读取同源的运行配置与 Job 截止时间。DSH 的瞬态错误必须通过原请求未开始的核验，且有足够时间完成退避。验证入口为 `pnpm ci:unit:runtime-sandbox` 和 `pnpm ci:integration:request-budget-sdk`。
+
 ### FR-CRED-005 Agent CLI 适配器边界
 
 - **规范要求**：新 Job 只能使用当前登记的治理 CLI adapter（Claude Code、Pi、DSH）及其受支持配置；每个 adapter 必须有 runtime、session archive、Web parser、测试和原始归档路径，不支持的 CLI/config 必须 fail closed。

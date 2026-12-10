@@ -27,7 +27,9 @@ DSH 0.2.1-rc.2 的 `subagent` 立即返回 activation，父会话首次 idle 不
 
 ## 运行镜像内治理代码检查（#979）
 
-模型请求重试次数由 `DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS` 配置（默认 **30 次总尝试**，含第一次；`0` 与 `1` 等价，都是「只发第一次请求、不追加重试」；合法范围 0-100），本片只对 **Pi** 生效：Scheduler 在启动执行时把它注入沙箱 env，Pi 扩展的循环按它决定最多尝试几次，每次尝试都重新走 `/_allowance` 计费，只有「尚未产生可见输出、错误分类为可重试瞬态」且网关确认没有开始时才重试。**DSH 不在本次范围**：它的重试发生在 provider 层、不会重新进平台 `/_allowance` 准入，请求结果未知时也无法证明会停手，所以 `retryPolicy.maxRetries` 保持 0；将来若有独立的准入证据再单独评估。值非法（负数、非整数、超过上限）时按默认处理并打印一次告警，不阻塞执行。改这个值不放宽幂等与预算校验，也不改网关自身的重试次数（#1476）。
+Pi 与 DSH 从 Scheduler 注入的 `DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS` 读取总尝试上限（默认 **30 次**，含第一次，合法范围 0–100，`0` 和 `1` 都只发送第一次）。非法值回退默认值并在读取时告警。两者使用同一 Job 绝对截止时间 `DEEPSONAR_JOB_DEADLINE_AT`。剩余时间不足以覆盖下次退避时，立即结束。每次尝试都重新查询 `/_allowance`，Gateway 在发送前核验请求额度、Token 额度和内核冻结的恢复许可。
+
+DSH 只对网络错误、超时和 HTTP 502/503/504 尝试恢复。恢复前必须确认本次请求没有可见输出，且网关按本次请求 ID 证明请求未开始。取消、永久错误、额度拒绝和未知用量均终止请求链。DSH 原生重试和 SDK 内部重试均关闭。回归见 [DSH vendor 产物与 SDK 验收](MODEL_GATEWAY_TRANSPARENCY.md#dsh-vendor-产物与-sdk-验收)（#1476）。
 
 DSH 的受治理插件固化在镜像内。设置 `DEEPSONAR_REQUEST_POLICY_UPSTREAM` 时，启动前检查插件 manifest、vendor/artifact/helper 字节和 SDK 版本，helper 必须匹配当前 Scheduler 的请求预算源，artifact 必须匹配 Scheduler 固定的治理入口摘要，不能由镜像自身 manifest 选择可执行代码；缺失或陈旧返回 `DSH_REQUEST_BUDGET_IMAGE_CONTENT_INVALID`，不让 Cordis 吞掉加载错误后报 provider 未注册。无 Gateway 的独立 CLI 路径不因此新增检查，受治理路径不回退原始 adapter。
 
