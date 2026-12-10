@@ -111,6 +111,7 @@ export const PRESETS = {
       "packages",
       "database",
       "agent-harness/demo-repo",
+      "agent-harness/official-skill-catalog.json",
       "deploy/runtime-image-registry.json",
     ],
     platforms: "linux/amd64",

@@ -1,3 +1,4 @@
+import { isOfficialSkillSource } from "./official-catalog.js";
 import { parseSkillSourceCandidate } from "../../skill-source-catalog-lifecycle.js";
 
 /** A management projection, never a way to read candidate module contents. */
@@ -5,6 +6,8 @@ export function skillSourceMetadata(row: Record<string, unknown>): Record<string
   const candidate = parseSkillSourceCandidate(row.candidate_json);
   return {
     id: row.id, name: row.name, repo_url: row.repo_url, branch: row.branch,
+    official: isOfficialSkillSource(row),
+    official_catalog_version: row.official_catalog_version == null ? null : Number(row.official_catalog_version),
     synced_at: row.synced_at, created_at: row.created_at,
     trust_status: row.trust_status, enabled: row.enabled,
     last_commit_sha: row.last_commit_sha, last_content_hash: row.last_content_hash,

@@ -1,4 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import postgres from "postgres";
@@ -6,6 +11,7 @@ import { MIGRATE_LOCK_ID, runMigrations, type MigrationConnection } from "./migr
 import { readOwnedSequenceState } from "./owned-sequences.js";
 import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
+import { OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -315,5 +321,92 @@ if (testDatabaseUrl) {
   test("#1180 queue retirement preserves stops, active ownership and historical rows", async () => {
     const { runQueueRetirementFixture } = await import("./schema-rebuild-queue-fixture.js");
     await runQueueRetirementFixture(testDatabaseUrl);
+  });
+
+  test("#1478 schema 84 → 85 保留 Skill 源的停用、撤销和删除", async t => {
+    // PR #1515 开发前的真实基线。从本地 Git 对象取固定提交，不访问远端。
+    const baseline84 = execFileSync("git", ["show", "72f1c3b438136617078b3c4a4e1246531873cb1f:database/schema.sql"], {
+      cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8",
+    });
+    // 放在旧夹具之后，避免提前按默认 DATABASE_URL 初始化 Scheduler。
+    const [{ LocalBlobStore, setSharedAssetBlobStoreForTests }, { bootstrapOfficialSkillCatalog }, { freezeJobSkillCatalog }] = await Promise.all([
+      import("./blob-store/index.js"), import("./domains/skill-source/official-catalog-publication.js"), import("./job-skill-catalog.js"),
+    ]);
+    const adminUrl = new URL(testDatabaseUrl);
+    adminUrl.pathname = "/postgres";
+    const admin = postgres(adminUrl.toString(), { max: 1 });
+    const blobDir = await mkdtemp(join(tmpdir(), "official-skill-rebuild-"));
+    setSharedAssetBlobStoreForTests(new LocalBlobStore(blobDir));
+    try {
+      for (const scenario of ["平台停用", "项目停用", "官方源已删除"]) {
+        await t.test(scenario, async () => {
+          const target = await createDatabase(admin);
+          const db = postgres(target.url, { max: 1 });
+          try {
+            await db.unsafe(baseline84);
+            const sourceId = OFFICIAL_SKILL_SOURCE_ID, projectId = randomUUID();
+            await db`INSERT INTO projects(id,name) VALUES(${projectId}, '官方目录升级验收')`;
+            if (scenario === "官方源已删除") {
+              const deleted = await db`DELETE FROM skill_sources WHERE id=${sourceId} RETURNING id`;
+              assert.equal(deleted.length, 1);
+              assert.equal((await db`SELECT id FROM skill_sources`).length, 0);
+            } else {
+              await db`INSERT INTO project_skill_sources(project_id,skill_source_id,enabled) VALUES(${projectId},${sourceId},false)`;
+              await db`UPDATE skill_sources SET enabled=false,trust_status='disabled' WHERE id=${sourceId}`;
+              if (scenario === "项目停用") {
+                await db`UPDATE skill_sources SET enabled=true,trust_status='trusted' WHERE id=${sourceId}`;
+              }
+            }
+            const platformState = () => db`SELECT source_instance_id,enabled,trust_status,revocation_epoch::text FROM skill_sources WHERE id=${sourceId}`;
+            const projectState = () => db`SELECT enabled,revocation_epoch::text FROM project_skill_sources WHERE project_id=${projectId} AND skill_source_id=${sourceId}`;
+            const beforePlatform = await platformState(), beforeProject = await projectState();
+            if (scenario !== "官方源已删除") {
+              assert.equal(beforePlatform[0]?.enabled, scenario === "项目停用");
+              assert.equal(beforePlatform[0]?.trust_status, scenario === "项目停用" ? "trusted" : "disabled");
+              assert.equal(beforePlatform[0]?.revocation_epoch, "1");
+              assert.deepEqual([...beforeProject], [{ enabled: false, revocation_epoch: "1" }]);
+            }
+
+            const result = await rebuildSchemaOnReservedSession(
+              // SAFETY: 保留连接提供重建入口使用的标签查询和 release 方法。
+              () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
+              { mode: "apply", dump: false, terminateScheduler: false },
+            );
+            assert.equal(result.plan.currentVersion, 84);
+            assert.equal(result.plan.targetVersion, 85);
+            assert.equal(result.applied, true);
+            const sourcePlan = result.plan.tables.find(table => table.table === "skill_sources");
+            assert.equal(sourcePlan?.action, "copy");
+            assert.deepEqual(sourcePlan?.added, ["official_catalog_version"]);
+            await withReserved(db, conn => runMigrations(conn));
+            assert.equal((await db`SELECT version FROM schema_meta WHERE id='global'`)[0]?.version, 85);
+            assert.deepEqual(await platformState(), beforePlatform);
+            assert.deepEqual(await projectState(), beforeProject);
+
+            await bootstrapOfficialSkillCatalog(db);
+            assert.deepEqual(await platformState(), beforePlatform);
+            assert.deepEqual(await projectState(), beforeProject);
+            const catalog = await db`SELECT official_catalog_version,catalog_snapshot_hash FROM skill_sources WHERE id=${sourceId}`;
+            if (scenario === "项目停用") {
+              assert.ok(Number(catalog[0]?.official_catalog_version) > 0);
+              assert.match(catalog[0]?.catalog_snapshot_hash, /^[0-9a-f]{64}$/);
+            } else if (scenario === "平台停用") {
+              assert.deepEqual([...catalog], [{ official_catalog_version: null, catalog_snapshot_hash: null }]);
+            } else {
+              assert.deepEqual([...catalog], []);
+            }
+            // SAFETY: 冻结目录只使用此隔离数据库的标签查询接口。
+            assert.deepEqual((await freezeJobSkillCatalog(db as never, projectId)).sources, []);
+          } finally {
+            await db.end();
+            await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
+          }
+        });
+      }
+    } finally {
+      setSharedAssetBlobStoreForTests(null);
+      await rm(blobDir, { recursive: true, force: true });
+      await admin.end();
+    }
   });
 }

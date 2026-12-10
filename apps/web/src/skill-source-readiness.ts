@@ -25,7 +25,7 @@ export function describeSkillSourceReadiness({ source, projectEnabled }: SkillSo
   if (source.trust_status === "disabled") {
     blockers.push("平台已禁用该源（不能同步，也不能下发）");
   } else if (source.trust_status !== "trusted") {
-    blockers.push("待平台信任：登记成功不等于已审核，需要批准后才能下发");
+    blockers.push(source.official ? "平台已隔离官方源" : "待平台信任：登记成功不等于已审核，需要批准后才能下发");
   }
   if (source.trust_status !== "disabled" && !source.source_enabled) {
     blockers.push("平台未启用该源，Job 不会读取它的目录");
@@ -39,6 +39,8 @@ export function describeSkillSourceReadiness({ source, projectEnabled }: SkillSo
   const usable = blockers.length === 0;
   const pending = projectEnabled !== source.project_enabled;
   const nextStep = (() => {
+    if (source.official && !source.source_enabled) return "由平台管理员启用官方源";
+    if (source.official && !hasUsableCatalog(source)) return "由平台管理员检查官方目录状态";
     if (source.trust_status === "disabled") return "由平台管理员恢复该源并重新同步审批";
     if (!hasUsableCatalog(source)) return "由有平台级 skills:write 权限的账号同步候选，检查 SKILL.md 后批准目录";
     if (source.trust_status !== "trusted") return "由有平台级 skills:write 权限的账号批准信任";
@@ -47,14 +49,15 @@ export function describeSkillSourceReadiness({ source, projectEnabled }: SkillSo
     if (!source.project_enabled) return "勾选本项目启用并保存（仅影响之后创建的 Job）";
     return null;
   })();
-  const label = usable ? "本项目可用"
-    : source.trust_status === "disabled" ? "平台已禁用"
-      : source.trust_status !== "trusted" ? "待平台信任"
-        : !source.source_enabled ? "平台未启用"
-          : !hasUsableCatalog(source) ? "无可用 Skill"
-            : "本项目已停用";
+  let label = "本项目已停用";
+  if (usable) label = "本项目可用";
+  else if (source.trust_status === "disabled") label = "平台已禁用";
+  else if (source.trust_status !== "trusted") label = source.official ? "平台已隔离" : "待平台信任";
+  else if (!source.source_enabled) label = "平台未启用";
+  else if (!hasUsableCatalog(source)) label = "无可用 Skill";
+  const unavailableTone = source.trust_status === "disabled" ? "blocked" : "pending";
   return {
-    tone: usable ? "ready" : source.trust_status === "disabled" ? "blocked" : "pending",
+    tone: usable ? "ready" : unavailableTone,
     label, blockers, nextStep, usable,
   };
 }
@@ -67,6 +70,8 @@ export function skillSourceWritePermissionHint(canProjectWrite: boolean, canMana
 
 export function skillSourceRegisteredHint(source: Pick<SkillSource, "name" | "trust_status" | "enabled">): string {
   const trust = source.trust_status === "quarantined" ? "仍是隔离状态" : source.trust_status ?? "信任状态未知";
-  const enabled = source.enabled === true ? "平台已启用" : source.enabled === false ? "平台未启用" : "平台启用状态未知";
+  let enabled = "平台启用状态未知";
+  if (source.enabled === true) enabled = "平台已启用";
+  else if (source.enabled === false) enabled = "平台未启用";
   return `已登记「${source.name}」（${trust}，${enabled}）。需要有效已批准目录与平台信任并启用；届时所有未显式停用该源的项目未来新 Job 可见，登记本身不授权。`;
 }

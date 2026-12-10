@@ -1155,10 +1155,11 @@ Web 在现有项目 Provider 面板补显式默认账号选择/更换/清除；�
 
 ### IR-007 Git Skill Source
 
-- **规范要求**：Skill source 同步必须由 Scheduler 受控浅克隆、扫描和缓存 `SKILL.md`/commands；新内容只能暂存候选，由全局管理主体精确确认候选 hash 与当前 epoch 后原子发布，不得在 trusted 源上因自动同步隐式发布。运行 Job 只能读取已冻结且 trusted+enabled 范围内的 selector/content hash，不得在任务执行时任意访问 Git 网络。
+- **规范要求**：第三方 Skill source 同步必须由 Scheduler 受控浅克隆、扫描和缓存 `SKILL.md`/commands；新内容只能暂存候选，由全局管理主体精确确认候选 hash 与当前 epoch 后原子发布，不得在 trusted 源上因自动同步隐式发布。运行 Job 只能读取已冻结且 trusted+enabled 范围内的 selector/content hash，不得在任务执行时任意访问 Git 网络。
+- **官方发行目录（#1478）**：随包目录必须支持断开 GitHub 的空库首条 Job。自动更新限定官方发行渠道、固定目录版本及摘要和审核过的文档型 Skill。发布必须先验证运行时清单，再原子更新新 Job 的目录版本。失败保留上一个有效版本。平台和项目停用、撤销及已建 Job 冻结版本优先。
 - **决策来源**：Skill 源是外部供应链，运行期网络访问会破坏快照和审计。
 - **实现状态**：as-built；内容在 sync 时缓存，Job 内拉取不重新访问 Git。
-- **保鲜与发布隔离（#954/#960）**：周期检查与 boot/manual 共用跨实例同源 session advisory lock，网络 clone 不持业务行锁；仅原完整 ref 的 SHA 匹配且 CAS 原字节/hash/source/commit/count/content 健康时可 skip。不同内容只保存候选，不能改 live/trust/enabled/epoch/RoleConfig。全局管理员显式提交候选 hash、expected epoch 与所见 source instance，短事务精确重验实例/repo/branch/epoch/CAS，原子发布、heal 和审计；已有 live 授权不自动迁移或重造历史审批，旧 Job 不改写。
+- **第三方保鲜与发布隔离（#954/#960）**：周期检查与 boot/manual 共用跨实例同源 session advisory lock，网络 clone 不持业务行锁；仅原完整 ref 的 SHA 匹配且 CAS 原字节/hash/source/commit/count/content 健康时可 skip。不同内容只保存候选，不能改 live/trust/enabled/epoch/RoleConfig。全局管理员显式提交候选 hash、expected epoch 与所见 source instance，短事务精确重验实例/repo/branch/epoch/CAS，原子发布、heal 和审计；已有 live 授权不自动迁移或重造历史审批，旧 Job 不改写。
 - **观察而非权限**：只有当前有效 live 同 hash 健康核验可推进 `synced_at`，候选 B 不给 A 续鲜；从未成功时 API/Job 年龄保留 null、Prometheus 输出合法 `+Inf`，不回退创建时间。年龄、阈值及 `source_update_pending` 排除 `catalog_hash`，旧冻结 hash 不变。陈旧/待审 warning 更新当前画布已有 Job/Intent 节点单一正文键，不重复建节点，不覆盖其它正文/终态或变成准入门。周期结果明确候选暂存而非已发布，错误仅有限安全码。配置/告警阈值只按 [config](../../apps/scheduler/src/config.ts) 和 [freshness](../../apps/scheduler/src/skill-freshness.ts) 核对；schema68 元数据与审批细则见[数据](08-data-architecture.md#skill-源已批准目录与候选960)及[接口](09-interface-specs.md#全局-skill-源候选审批960)。本次回归仅编写和静态接线核对，最终 Actions 待验。
 - **代码入口**：[skill source routes](../../apps/scheduler/src/domains/skill-source/routes.ts)、[周期刷新](../../apps/scheduler/src/skill-source-refresh.ts)、[新鲜度口径](../../apps/scheduler/src/skill-freshness.ts)、[Job 快照冻结](../../apps/scheduler/src/job-skill-catalog.ts)、[skill source tests](../../apps/scheduler/src/skill-source-sync.test.ts)、[schema](../../database/schema.sql)。
 - **验证证据**：`pnpm ci:unit:startup-gate`、`pnpm ci:unit:capability-pack`、`pnpm ci:unit:project-knowledge`、`pnpm ci:integration:platform-api`。

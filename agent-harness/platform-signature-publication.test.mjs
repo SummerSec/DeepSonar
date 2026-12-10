@@ -18,6 +18,7 @@ test('publisher requires actual stable tag workflow identity and matching checko
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'signature-publication-'));
   await mkdir(join(directory, 'deploy'));
+  await mkdir(join(directory, 'agent-harness'));
   const digest = `sha256:${'1'.repeat(64)}`;
   const platform = {...releaseIdentity(env), schema_version: 62, images: {}};
   for (const service of ['scheduler', 'web', 'image-admission']) {
@@ -29,7 +30,7 @@ async function fixture() {
   }
   const catalog = JSON.stringify({platform_version: '0.6.0', platform});
   for (const path of ['deploy/runtime-image-registry.json', 'runtime-image-registry-v2.json']) await writeFile(join(directory, path), catalog);
-  for (const path of ['release-body.md', 'deepsonar-reverse-evidence-0.6.0.tar.gz', 'deepsonar-management-skill-0.6.0.tar.gz']) await writeFile(join(directory, path), 'fixture');
+  for (const path of ['agent-harness/official-skill-catalog.json', 'release-body.md', 'deepsonar-reverse-evidence-0.6.0.tar.gz', 'deepsonar-management-skill-0.6.0.tar.gz']) await writeFile(join(directory, path), 'fixture');
   return directory;
 }
 test('frozen publication binds all assets and exact catalog release metadata', async () => {

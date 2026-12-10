@@ -2901,7 +2901,7 @@ const OPS: Op[] = [
       },
     },
   },
-  { method: "post", path: "/skill-sources/{id}/sync", summary: "同步模块源（浅克隆；返回 changed 与新旧 commit）", scope: "skills:write", tags: ["Skills"] },
+  { method: "post", path: "/skill-sources/{id}/sync", summary: "检查官方发行目录或同步第三方候选目录", scope: "skills:write", tags: ["Skills"] },
   {
     method: "post",
     path: "/skill-sources/{id}/trust",

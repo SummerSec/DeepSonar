@@ -1110,19 +1110,19 @@ export function SettingsPanel({
                   </span>
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[12px] text-zinc-600">{s.repo_url}</div>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-700">
+                {!s.official && <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-700">
                   {s.last_commit_sha ? `commit ${s.last_commit_sha.slice(0, 10)}` : "无 commit 记录"}
                   {s.last_content_hash ? ` · hash ${s.last_content_hash.slice(0, 10)}` : ""}
                   {s.synced_by ? ` · by ${s.synced_by}` : ""}
-                </div>
-                <div className="mt-1 font-mono text-[11px] text-zinc-500">
+                </div>}
+                {!s.official && <div className="mt-1 font-mono text-[11px] text-zinc-500">
                   最近检查：{s.last_checked_at ? new Date(s.last_checked_at).toLocaleString() : "未知"}
                   {s.last_sync_error && <span className="text-amber-300"> · {s.last_sync_error}</span>}
-                </div>
+                </div>}
                 <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-[12px] text-zinc-600">
+                  {!s.official && <span className="font-mono text-[12px] text-zinc-600">
                     {`${s.synced_at ? `live 核验于 ${new Date(s.synced_at).toLocaleString()}` : "live 未核验"}${s.age_seconds === undefined ? " · 新鲜度未知" : s.age_seconds === null ? " · 从未成功核验" : ` · ${s.stale === undefined ? "状态未知" : s.stale ? "陈旧" : "新鲜"}（${Math.floor(s.age_seconds / 3600)}h）`}`}
-                  </span>
+                  </span>}
                   <div className="ml-auto flex items-center gap-1.5">
                     <SkillSourceCatalogActions source={s} scopeKey={projectId ?? globalSection}
                       onChanged={async () => {

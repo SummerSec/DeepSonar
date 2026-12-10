@@ -55,7 +55,8 @@ flowchart LR
 | 用户/Web → Management | token hash/prefix、scope、项目 path、请求 schema、审计；Web 不挂载 DB/Blob | 认证/授权拒绝，不产生领域副作用 |
 | Agent/模型 → Control | capability token、Job/Canvas/project 绑定、snapshot hash、operation allowlist、严格 shared schema、引用可见性、预算、幂等 | 401/403/409/422/429 或 RepairFeedback；不接受普通文本伪造事件 |
 | Scheduler → Trusted target authority | 仅使用 Scheduler 宿主配置的 URL、authority ID、secret 引用和动作链；请求绑定项目/目标/认证主体/tenant/role/resource、必需前置条件、内容与契约 SHA、派生 revision 和 freshness；response 严格复核作用域、精确动作、前置条件、authority revision 与 expiry | deny、撤权、过期、配置漂移、binding/前置条件不匹配、超时、重定向、secret 缺失或响应越界均 fail closed；secret 不进 Job snapshot、audit、feedback 或 Evidence，authority 不执行目标动作 |
-| Git Skill 源 → 已批准全局目录 | 全局管理授权；sync 只stage，审批精确绑定候选 hash、epoch、调用者期望实例及 source instance/repo/branch，并校验原 CAS bytes、来源、commit、模块数量与内容 hash；发布/heal/审计同事务 | SHA 未变但缺损不能报健康；旧审批、配置漂移、取消、disabled 或跨来源候选 fail closed；全局 enabled 不得由项目受限主体修改 |
+| 第三方 Git Skill 源 → 已批准全局目录 | 全局管理授权；sync 只stage，审批精确绑定候选 hash、epoch、调用者期望实例及 source instance/repo/branch，并校验原 CAS bytes、来源、commit、模块数量与内容 hash；发布/heal/审计同事务 | SHA 未变但缺损不能报健康；旧审批、配置漂移、取消、disabled 或跨来源候选 fail closed；全局 enabled 不得由项目受限主体修改 |
+| 官方发行 → 全局 Skill 目录 | 固定随包摘要或固定仓库及发布工作流证明，校验提交字节、发行摘要、版本与文档清单。发布前重验源实例和授权。 | 异常保留上版，停用和撤销优先。 |
 | 项目知识/跨项目 Skill → Job | #752 分支只冻结本项目 active 或精确获授且已审批的 Skill 版本；读取再验版本、grant、source instance 与撤销 epoch；候选与来源 Memory/Evidence 均不继承授权 | 撤销后拒读；新 grant/重新启用不扩张旧 Job；试验 arm/audience 越界拒绝 |
 | Scheduler → Provider | Provider 目录、凭据解密投递、模型/网络快照、响应脱敏、用量 ledger | 受限重试或失败；原文不进控制事件，不暴露长期密钥 |
 | Scheduler → OpenSandbox | 镜像摘要、资源、网络 egress、凭据短期注入、Attempt effect、lease、清理回执 | 已知无效果失败可按策略处理；未知效果标记 unknown/orphan，禁止自动重放 |

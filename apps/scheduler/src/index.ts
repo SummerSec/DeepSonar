@@ -30,6 +30,7 @@ import {
 } from "@deepsonar/runtime-sandbox";
 import { relayTargetHost, startGatewayUpstreamSocket } from "./gateway-upstream-socket.js";
 import { startRuntimeImageWarmupOnBoot, prepareRuntimeImageWarmupForMaintenance } from "./runtime-image-warmup.js";
+import { bootstrapOfficialSkillCatalog } from "./domains/skill-source/official-catalog-publication.js";
 import { startSkillSourceBootSync } from "./skill-sources.js";
 import { startSkillSourceRefreshLoop, warnIfSkillSourcesNeverRefresh } from "./skill-source-refresh.js";
 import { dispatcherRuntimeStatus, markDispatcherEnabled } from "./startup-status.js";
@@ -112,6 +113,7 @@ async function main() {
   });
   await maintenance.refresh();
   if (!maintenance.identityMatches()) throw new Error("platform upgrade state does not authorize this runtime");
+  await bootstrapOfficialSkillCatalog();
   const bootstrapAdmin = await ensureBootstrapAdmin();
   if (bootstrapAdmin.created) console.log("[boot] 已通过部署秘密初始化管理员账号");
   const localWorker = await seedLocalWorkerNode();

@@ -54,7 +54,7 @@
 | Pi 模型预算与观测记忆 | FR-CAP-009 / FR-JOB-009 / FR-JOB-013 / FR-JOB-014；[Pi 预算与恢复](../PI_MODEL_BUDGET_RECOVERY.md)、[观测记忆](../PI_OBSERVATIONAL_MEMORY_INTEGRATION.md)、[ADR 0013](adr/0013-governed-pi-memory.md) | 冻结预算、独立 workload 与脱敏；模型和成本收益须独立验证。 |
 | 镜像与部署 | FR-IMG-001 / FR-IMG-002 / FR-IMG-003；07；[镜像目录](../RUNTIME_IMAGE_REGISTRY_CONTRACT.md)、[部署](../ONE_CLICK_DEPLOYMENT.md)、[发布](../RELEASE_RUNTIME_IMAGES.md)、[退役](../DEPRECATIONS.md) | 不可变 digest、准入和退休；目录或源码状态不代表正式产物可用。 |
 | OpenSandbox 与安全资源 | IR-001 / IR-003；06 / 07 / 10；[SDK 与资源](../OPENSANDBOX_1_2_UPGRADE.md)、[设备](../DEVICE_ACCESS.md)、[共享资产](../SHARED_ASSET_BLOB_STORE.md) | 资源 init、鉴权和创建熔断分开；只读探活先于凭据写入，未知写入不重试。 |
-| 全局 Git Skill 源 | IR-007 / FR-CAP-003 / FR-KNOW-002；[候选数据](08-data-architecture.md#skill-源已批准目录与候选960)、[审批接口](09-interface-specs.md#全局-skill-源候选审批960) | 同步只生成候选；按精确 hash 和 epoch 批准，旧 Job 不改。 |
+| 全局 Git Skill 源 | IR-007 / FR-CAP-003 / FR-KNOW-002；[候选数据](08-data-architecture.md#skill-源已批准目录与候选960)、[审批接口](09-interface-specs.md#全局-skill-源候选审批960) | 官方发行目录自动发布。第三方沿用精确候选审批。旧 Job 保留冻结版本。 |
 | 项目 Memory / Skill | FR-KNOW-001 / FR-KNOW-002；06 / 08 / 09 / 10；[项目知识](../PROJECT_KNOWLEDGE.md) | 显式沉淀、人类维护、软件版本过滤、按版本反馈及可恢复下架。旧采集和批量整理退役，`backfill` 只读历史；[ADR 0023](adr/0023-project-knowledge-collection.md)和 [ADR 0024](adr/0024-project-knowledge-batching-admission.md)记录历史批量路径。 |
 | 可信目标与评审 | FR-TASK-006 / FR-TASK-007 / FR-FIND-008；[目标授权](adr/0011-trusted-target-authorization.md)、[任务下发](../TASK_DISPATCH_ACCEPTANCE.md)、[程序资格](../PROGRAM_ELIGIBILITY.md) | 只读 authority、目标 grant、技术 Verify 与提交资格互不替代。 |
 | Plan v2 | FR-CAP-006 / FR-HUB-002 / FR-HUB-003 / FR-HUB-004 / FR-HUB-005；[ADR 0012](adr/0012-plan-v2-execution.md)、[Plan 专题](../PLAN_GAP_PROJECTION.md) | 目标 CAS、原累计预算、依赖和完成门；旧写入契约仅作历史。 |

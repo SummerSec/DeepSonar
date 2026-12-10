@@ -63,7 +63,7 @@ test("#1478 空目录与重复模块 id 都被拒绝", () => {
 
 test("#1478 只改元数据不改内容同样被拒", () => {
   const catalog = bundled();
-  catalog.modules[0]!.name = "被篡改的名字";
+  catalog.modules[0]!.name = "changed-name";
   const result = parseOfficialCatalog(catalog);
   assert.equal(result.ok, false);
   if (result.ok) return;

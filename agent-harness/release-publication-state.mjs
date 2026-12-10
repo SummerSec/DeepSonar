@@ -50,7 +50,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const version = process.env.VERSION;
     const files = [join(payload, `deepsonar-reverse-evidence-${version}.tar.gz`),
       join(payload, `deepsonar-management-skill-${version}.tar.gz`), join(payload, 'deploy/runtime-image-registry.json'),
-      join(payload, 'runtime-image-registry-v2.json'), join(signatures, 'platform-signature-evidence.json')];
+      join(payload, 'runtime-image-registry-v2.json'), join(payload, 'agent-harness/official-skill-catalog.json'),
+      join(signatures, 'platform-signature-evidence.json')];
     const expected = Object.fromEntries(files.map(file => [basename(file), `sha256:${sha256(readFileSync(file))}`]));
     console.log(publicationState(version, process.env.GITHUB_REPOSITORY, undefined, expected));
   }

@@ -31,7 +31,7 @@ mark_job_done 修正回执复用 events 的宿主 control_receipt 语义事件�
 
 #1082 未确认用量诊断沿用 `audit_logs.after_json`。宿主绑定 Job/Attempt/token/effect，固定形态及形态哈希总计最多 2 KiB，权限复用原审计入口。诊断与账本独立、尽力写入，不作为用量证明或重试授权，数据边界见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。最终 SHA Actions 待验。
 
-[`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v84 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。改表必须先改基线、同步版本、执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
+[`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v85 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。改表必须先改基线、同步版本、执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
 
 
 ### 直接重建的授权保全（#1002 P2-13）
@@ -68,7 +68,7 @@ mark_job_done 修正回执复用 events 的宿主 control_receipt 语义事件�
 
 本批从已发布 v0.6.2 的基线推进一次集成基线，纳入身份 manifest、mapping、关系计算及质量协议/观察账本；最终编号与 DDL 只按 [`SCHEMA_VERSION`](../../apps/scheduler/src/schema-version.ts) 和 [`database/schema.sql`](../../database/schema.sql)核对，不为并行未发布编号建立增量迁移链。#831 合入的工程基线 `fdb55a01` 已在 [Actions CI](https://github.com/SummerSec/DeepSonar/actions/runs/41298113058) 完成真实 schema67 rebuild、PGDMP 备份/pg_restore 恢复及 Finding-quality PostgreSQL/HTTP/worker 验收；历史本地结果见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)，不能代替后续 SHA 的检查。
 
-保鲜门禁的单处编号核对：当前 schema v84，#1180 已删除项目任务队列全部专属结构，保留历史 schema 77 的公平领取、人工请求、累计时钟与预算链，以及 #1206 在 schema 78 引入的 Finding 重复处置字段与约束。版本与 DDL 以源码为准；既有备份、列交集回填、序列校准与受控重建保持，不自动升级非空库，不改写历史用量或冻结快照。历史 Actions 仅证明对应历史切片，不能代替删除与重建安全的最终 SHA 验收；本机未执行 rebuild、测试、构建或 typecheck。
+保鲜门禁的单处编号核对：当前 schema v85，#1180 已删除项目任务队列全部专属结构，保留历史 schema 77 的公平领取、人工请求、累计时钟与预算链，以及 #1206 在 schema 78 引入的 Finding 重复处置字段与约束。版本与 DDL 以源码为准；既有备份、列交集回填、序列校准与受控重建保持，不自动升级非空库，不改写历史用量或冻结快照。历史 Actions 仅证明对应历史切片，不能代替删除与重建安全的最终 SHA 验收；本机未执行 rebuild、测试、构建或 typecheck。
 
 
 ### Canvas 节点引用索引（#1002 P1-6）
@@ -84,6 +84,8 @@ mark_job_done 修正回执复用 events 的宿主 control_receipt 语义事件�
 ### Skill 源已批准目录与候选（#960）
 
 `skill_sources.catalog_json/catalog_snapshot_hash/last_commit_sha/last_content_hash/synced_at` 始终描述当前已发布目录 A；承认既有控制面 live 授权事实，不自动复制旧值到候选，不重造历史批准。schema68 仅增加默认 NULL 的 `candidate_hash`（FK 指向 `shared_asset_blobs`）、`candidate_json`、`last_checked_at`、`last_sync_error`，不增加增量 ALTER。已有非空库须遵守基线版本/结构 fail-closed 与受控重建纪律；本次未在本地重建数据库。
+
+#1478 在基线新增 `official_catalog_version`。官方目录指针、版本及审计在同一事务提交，发布前先写入并读回原 CAS 字节。数据库重建保留来源表中的明确停用或删除，启动不重新插入已删除的官方源。[隔离回归](../../apps/scheduler/src/schema-rebuild.integration.test.ts)从固定提交 `72f1c3b4` 的真实 schema 84 建库，验证重建到 85 后的平台与项目停用、撤销代数，以及空来源表不补种已删除的官方源。
 
 候选描述符为 `deepsonar.skill-source-candidate/v1`，仅保存 `source_instance_id`、`repo_url`、`branch`、字符串 `revocation_epoch`、`commit_sha`、`content_hash`、`module_count`、`synced_at`、`synced_by` 元数据。完整模块及文件文本仍在现有不可变 CAS manifest；校验原始 manifest bytes 的 hash，不对 JSONB 再编码后与原 hash 比较。live 与 candidate 指针都作为[只读可达性审计](../../apps/scheduler/src/domains/project-knowledge/reachability.ts)的 `skill_source` 保留根；候选覆盖、批准清除或删除 source 后仅移除该引用，历史 Job/版本等其它根仍可保留原字节。当前 planner 的 `deletion_enabled=false`，不启用自动 GC；保留候选字节不等于给 Job 授权。候选 B 的暂存或健康检查不能改 A 的正文、指针、commit、hash、信任、启用或 RoleConfig；仅有效 live 同 hash 的健康核验允许前移 A 的 `synced_at`。检查成功/失败时间与安全有限错误码单独存列，不能保存 Git stderr、凭据或 URL 查询。
 

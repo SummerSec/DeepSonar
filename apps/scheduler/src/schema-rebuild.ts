@@ -16,7 +16,6 @@ export const REBUILD_STAGING_SCHEMA = "deepsonar_rebuild_src";
 /** Official catalog tables that schema.sql seeds. Empty sources keep the new baseline. */
 export const CATALOG_TABLES = new Set([
   "agent_roles",
-  "skill_sources",
   "runtime_images",
   "runtime_data_layers",
   "global_settings",
@@ -339,11 +338,6 @@ function extractStatement(schemaSql: string, startMarker: string, endMarker: str
 
 export function officialCatalogBackfillSql(schemaSql: string): string[] {
   return [
-    extractStatement(
-      schemaSql,
-      "INSERT INTO skill_sources (id, name, repo_url, branch, trust_status, enabled) VALUES",
-      "ON CONFLICT (name) DO NOTHING;",
-    ),
     extractStatement(
       schemaSql,
       "INSERT INTO runtime_images (image_key, name, description, publisher, source_url, source_kind, official, project_opt_in, enabled) VALUES",

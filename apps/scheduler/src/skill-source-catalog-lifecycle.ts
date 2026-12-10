@@ -1,4 +1,5 @@
 import postgres from "postgres";
+import { isOfficialSkillSource } from "./domains/skill-source/official-catalog.js";
 import { config } from "./config.js";
 import { sql } from "./db.js";
 import { recordSystemAudit } from "./audit.js";
@@ -32,6 +33,7 @@ export interface SkillSourceState {
   trust_status: string;
   catalog_json: SourceModule[];
   catalog_snapshot_hash: string | null;
+  official_catalog_version?: number | string | null;
   last_commit_sha: string | null;
   last_content_hash: string | null;
   candidate_hash: string | null;
@@ -225,7 +227,7 @@ export async function approveSkillSourceCandidate(input: {
       || source.candidate_hash !== input.candidateHash || String(source.revocation_epoch) !== input.expectedEpoch) {
       throw new SkillSourceCandidateError("SKILL_SOURCE_CANDIDATE_CONFLICT");
     }
-    if (source.trust_status === "disabled") throw new SkillSourceCandidateError("SKILL_SOURCE_DISABLED");
+    if (source.trust_status === "disabled" || isOfficialSkillSource(source)) throw new SkillSourceCandidateError("SKILL_SOURCE_DISABLED");
     const c = parseSkillSourceCandidate(source.candidate_json);
     if (!c || !candidateMatchesSource(c, source)) throw new SkillSourceCandidateError("SKILL_SOURCE_CANDIDATE_CONFLICT");
     let catalog: SourceModule[];

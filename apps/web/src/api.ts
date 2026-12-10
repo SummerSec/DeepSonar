@@ -852,6 +852,8 @@ export interface SkillSourceCandidate {
 
 export interface SkillSource {
   id: string;
+  official?: boolean;
+  official_catalog_version?: number | null;
   name: string;
   repo_url: string;
   branch: string;
@@ -879,6 +881,8 @@ export interface SkillSource {
 
 export interface ProjectSkillSourceBinding {
   skill_source_id: string;
+  official?: boolean;
+  official_catalog_version?: number | null;
   name: string;
   repo_url: string;
   branch: string;

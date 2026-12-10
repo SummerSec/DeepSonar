@@ -3175,6 +3175,8 @@ jobs:
             cat release-changelog/release-notes.md
             printf '\n[Full Changelog](https://github.com/SummerSec/DeepSonar/compare/v%s...v%s)\n' "$PREVIOUS_VERSION" "$VERSION"
           } > release-body.md
+      - name: 核对随包官方 Skill 目录
+        run: node agent-harness/generate-official-skill-catalog.mjs --check
       - id: freeze
         name: Freeze exact validated release payload
         run: node agent-harness/platform-signature-publication.mjs freeze .
@@ -3183,6 +3185,7 @@ jobs:
           name: platform-release-payload
           path: |
             platform-release-freeze.json
+            agent-harness/official-skill-catalog.json
             deploy/runtime-image-registry.json
             runtime-image-registry-v2.json
             release-body.md
