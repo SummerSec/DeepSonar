@@ -7,6 +7,23 @@ Verification baseline: the 2026-11-01 integration worktree, not a released or na
 
 Independent SDK provenance (historical): sibling worktree `DeepSonar-opensandbox-1.2`, branch `agent/opensandbox-1.2-upgrade`, clean main base `e219b53f1e4101b1b64fc97537c15f8eb582d87f` (2026-11-01). Only SDK/pin/config/tests/OpenSandbox documentation hunks were ported there from mixed source commit `7f9241f2373bb25f73f230ab7580eab19803678d`; no earlier ancestry, Plan, Finding research, authorization or Pi packaging changes were imported into that independent worktree. This does not describe the later integrated tree's scope.
 
+## 正式版 1.3.0 兼容性验收（#1485）
+
+[1.2.0 固定基线](https://github.com/SummerSec/DeepSonar/commit/33987c979e381979a3fc0cec83a2d7f0348f2d2c)和[正式版 1.3.0 发布清单](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.3.0/docs/releases/1.3.0.yaml)成组对照。[SDK 依赖](../packages/runtime-sandbox/package.json)与[锁文件](../pnpm-lock.yaml)固定安装版本及完整性。[版本定义](../packages/runtime-sandbox/src/opensandbox-version.ts)固定 server、execd、egress 的 OCI 索引摘要。[Actions 对照](https://github.com/SummerSec/DeepSonar/actions/runs/48560771026)绑定试验提交 `470cf944c161a8154d7269f779553d340a75b519`，作业日志记录实际架构、平台镜像摘要与结果。
+
+| 独立对照 | Linux amd64 | Linux arm64 |
+| --- | --- | --- |
+| 1.2.0 | 通过 | 通过 |
+| 1.3.0 | 通过 | 通过 |
+
+四组均用隔离 Docker Compose、自有 HTTP 服务和合成域名，验证鉴权 List、创建与就绪、空 TTL、普通命令退出、PTY 正常退出与 Ctrl-C、2 MiB 文件往返、DNS 策略拒绝和销毁无残留。两版镜像均通过 Docker 与 Kubernetes 配置解析，但未运行 Kubernetes/Kata 集群。DNS 模式验收不证明 IP 层过滤。未验证 Windows、Podman、生产部署、真实模型、DNS sidecar 就绪超时边界及非空 SQLite 原地降级。
+
+实际收益是 [SDK #2914](https://github.com/opensandbox-group/OpenSandbox/pull/2914)：合成服务只返回部分输出且无终态时，1.2.0 的前台调用误报成功，1.3.0 拒绝。两版各只发送一次命令；合成未确认创建请求也各发送一次。调度器仍不自动重做未知创建结果。默认部署没有启用 secure-access 签名、Fast Sandbox 或流量录制。#1309、#1432、#1473 的缺口不随本次关闭。
+
+1.3.0 的上游默认值会让 execd 成为 init。三个部署配置显式设为 `execd_run_as_init = false`，保持原进程行为。现有 direct ingress、DNS egress、权限与历史 Job 快照不改写。
+
+**回退条件**：就绪、PTY、文件往返、DNS 策略、回收或未知效果守卫出现回归时，停止推进。回退前必须停领并排空受影响工作，单独对账未知创建；保留原配置、原 SDK 与三个原镜像摘要，并验证升级前 SQLite 一致性备份可以恢复。1.3.0 会给上游快照表增加 `mode` 字段。未验证 1.2.0 可以直接复用升级后的非空库。不得把只换镜像、清库或改写 Job 快照视为回退。对照试验不代替最终 PR 的全量门禁，也不授权部署。
+
 ## 创建熔断与鉴权管理探测（#1119 / #1046）
 
 Dispatcher 在真实 provision 的失败出口独立记录服务故障。受控诊断中的 `stage=create`、未取消的 HTTP 5xx，以及 `Failed to create directory /opt/opensandbox in sandbox: 500 ...` 错误形状会计入现有 create 熔断。目录故障和结构化服务故障分别投影为固定码 `SANDBOX_CREATE_DIRECTORY_FAILED`、`SANDBOX_CREATE_SERVER_ERROR`，状态、指标与暂停日志只保存固定分类。正常 Job 错误和既有诊断审计继续通过原入口读取。

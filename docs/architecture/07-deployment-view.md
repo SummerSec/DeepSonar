@@ -74,6 +74,8 @@ OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契
 
 ## OpenSandbox upgrade deployment baseline (IR-001/003)
 
+**#1485**：三个部署配置显式保留原 execd 进程行为。入口、出站模式与权限不变。双架构对照和回退条件见[正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
+
 2026-11-01: installed SDK and server/execd/egress indices are pinned by [version facts](../../packages/runtime-sandbox/src/opensandbox-version.ts), with [package](../../packages/runtime-sandbox/package.json)/[lockfile](../../pnpm-lock.yaml), Compose/config and fixtures upgraded together. All deployed Docker/Kubernetes/external-cluster TOMLs remain direct; a pin upgrade does not opt into gateway. Future gateway changes need nested ingress.gateway/route preflight and independent target-backend validation, not an obsolete unsupported-backend claim. Existing capabilities/no-new-privileges/resources, create TTL null, renewfalse, DNS/IPv6 and Kata/PVC policy are unchanged. Artifact descriptor inspection and local units do not prove pinned-server parsing, native/live/actual PTY or exact-SHA CI; see the [single upgrade record](../OPENSANDBOX_1_2_UPGRADE.md).
 
 ## 受管 Docker 资源声明预检（#1002 P2-11）

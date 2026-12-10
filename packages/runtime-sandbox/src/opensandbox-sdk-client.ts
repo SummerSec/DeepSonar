@@ -273,7 +273,7 @@ function wrapSandbox(sandbox: Sandbox, connection: OpenSandboxConnection): OpenS
 export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): OpenSandboxClient {
   const pin = assertOpenSandboxSdkPin(connection.pin?.sdk ?? OPENSANDBOX_SDK_VERSION);
   void pin;
-  // Keep the singleton uninitialized: SDK 1.2 clones/owns each operation transport.
+  // 保持单例未初始化，由 SDK 克隆并持有每次操作的传输对象。
   // Pre-initializing it would make create/connect/manager borrow a caller-owned pool.
   const config = connectionConfig(connection);
   return {
