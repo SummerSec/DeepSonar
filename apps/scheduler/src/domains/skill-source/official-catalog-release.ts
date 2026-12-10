@@ -61,7 +61,7 @@ const releaseShape = z.object({ tag_name: z.string().regex(/^v(?:0|[1-9]\d*)\.(?
 const runShape = z.object({
   id: z.number().int().positive(), run_attempt: z.number().int().positive(), workflow_id: z.literal(WORKFLOW_ID), path: z.literal(".github/workflows/release.yml"),
   event: z.enum(["push", "workflow_dispatch"]), head_branch: z.string(), head_sha: z.string().regex(/^[a-f0-9]{40}$/),
-  conclusion: z.literal("success"), repository: z.object({ id: z.literal(REPO_ID) }), head_repository: z.object({ id: z.literal(REPO_ID) }),
+  status: z.literal("completed"), repository: z.object({ id: z.literal(REPO_ID) }), head_repository: z.object({ id: z.literal(REPO_ID) }),
 });
 
 /** GitHub 的正式发布记录证明来源。只按已成功发布的固定提交取字节，谢绝分支、跳转与可替换附件。 */
@@ -80,7 +80,7 @@ export async function fetchOfficialCatalog(signal?: AbortSignal, get: typeof fet
   if (!ref.success) throw new OfficialCatalogError("official_release_unverified");
   const commit = ref.data.sha;
   const runs = z.object({ workflow_runs: z.array(z.unknown()) }).safeParse(await json(
-    `/actions/workflows/${WORKFLOW_ID}/runs?branch=${tag}&head_sha=${commit}&status=success&per_page=10`,
+    `/actions/workflows/${WORKFLOW_ID}/runs?branch=${tag}&head_sha=${commit}&status=completed&per_page=10`,
   ));
   const run = runs.success && runs.data.workflow_runs.map(value => runShape.safeParse(value))
     .find(result => result.success && result.data.head_sha === commit && result.data.head_branch === tag);
@@ -90,9 +90,12 @@ export async function fetchOfficialCatalog(signal?: AbortSignal, get: typeof fet
   const jobs = z.object({ jobs: z.array(jobShape) }).safeParse(await json(
     `/actions/runs/${run.data.id}/attempts/${run.data.run_attempt}/jobs?per_page=100`,
   ));
-  if (!jobs.success || !jobs.data.jobs.some(job => job.name === "release-publish" && job.head_sha === commit
-    && job.conclusion === "success" && job.steps?.some(step => step.conclusion === "success"
-      && step.name === "校验签名载荷并创建 Release（#893 P4，与回写解耦）"))) {
+  if (!jobs.success) throw new OfficialCatalogError("official_release_unverified");
+  const completedStep = (name: string, stepName: string) => jobs.data.jobs.some(job => job.name === name
+    && job.head_sha === commit && job.conclusion === "success" && job.steps?.some(step => step.conclusion === "success" && step.name === stepName));
+  // 恢复流程也要用已经冻结、签名的原产物创建正式 Release。
+  if (!completedStep("prepare-release", "Freeze exact validated release payload")
+    || !completedStep("platform-signatures", "Sign frozen GHCR indexes and verify positive and tampered metadata")) {
     throw new OfficialCatalogError("official_release_unverified");
   }
   const bytes = await download(`https://raw.githubusercontent.com/${REPO}/${commit}/${CATALOG_PATH}`, get, signal);

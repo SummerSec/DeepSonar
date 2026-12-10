@@ -9,7 +9,7 @@
 
 正式发布工作流核对[目录文件](../../agent-harness/official-skill-catalog.json)能从受审清单重建，并将同一份 JSON 放入冻结发布载荷。Scheduler 镜像将这一文件放入只读层。启动时用代码中的固定 SHA-256 校验该文件，并在对外接收 Job 前引导官方源。
 
-在线检查只信任固定 GitHub 仓库及正式发布工作流。Scheduler 核对 Release 发布者、稳定 tag、成功的发布步骤与对应固定提交。它从固定提交读取目录，以发行附件摘要核对字节，再验证目录格式和单调版本。GitHub 不可达或校验失败时保留上版。文档型内容经过发布审核，只分发 `SKILL.md` 和限定路径的 Markdown 参考文件。
+在线检查只信任固定 GitHub 仓库及正式发布工作流。Scheduler 核对 Release 发布者、稳定 tag、成功的冻结和签名步骤及对应固定提交。它从固定提交读取目录，以发行附件摘要核对字节，再验证目录格式和单调版本。GitHub 不可达或校验失败时保留上版。文档型内容经过发布审核，只分发 `SKILL.md` 和限定路径的 Markdown 参考文件。
 
 更新目录时必须递增版本，重新生成 JSON，并更新 Scheduler 内的随包 SHA-256。发布检查复用现有 Skill 源启动和周期配置。生产镜像 CI 用无外网容器和隔离 PostgreSQL 验证首条合成 Job 读取目录。最终结果以 PR 对应提交的 Actions 为准。
 

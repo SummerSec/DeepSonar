@@ -36,7 +36,7 @@ async function fixtureCatalog(version: number, removed = false): Promise<string>
   return JSON.stringify(catalog);
 }
 
-function releaseFetch(bytes: string, error?: "digest" | "publisher" | "workflow" | "download" | "format") : typeof fetch {
+function releaseFetch(bytes: string, error?: "digest" | "publisher" | "workflow" | "signature" | "download" | "format") : typeof fetch {
   return async (input, init) => {
     assert.equal(init?.redirect, "error");
     const url = new URL(String(input));
@@ -54,9 +54,13 @@ function releaseFetch(bytes: string, error?: "digest" | "publisher" | "workflow"
       case `/commits/refs%2Ftags%2F${tag}`: return Response.json({ sha: commit });
       case "/actions/workflows/325183280/runs": return Response.json({ workflow_runs: [{ id: 12, run_attempt: 1,
         workflow_id: 325183280, path: ".github/workflows/release.yml", event: "push", head_branch: error === "workflow" ? "main" : tag,
-        head_sha: commit, conclusion: "success", repository: { id: 1242501120 }, head_repository: { id: 1242501120 } }] });
-      case "/actions/runs/12/attempts/1/jobs": return Response.json({ jobs: [{ name: "release-publish", head_sha: commit,
-        conclusion: "success", steps: [{ name: "校验签名载荷并创建 Release（#893 P4，与回写解耦）", conclusion: "success" }] }] });
+        head_sha: commit, status: "completed", conclusion: "failure", repository: { id: 1242501120 }, head_repository: { id: 1242501120 } }] });
+      case "/actions/runs/12/attempts/1/jobs": return Response.json({ jobs: [
+        { name: "prepare-release", head_sha: commit, conclusion: "success",
+          steps: [{ name: "Freeze exact validated release payload", conclusion: "success" }] },
+        { name: "platform-signatures", head_sha: commit, conclusion: error === "signature" ? "failure" : "success",
+          steps: [{ name: "Sign frozen GHCR indexes and verify positive and tampered metadata", conclusion: "success" }] },
+      ] });
       default: throw new Error(`意外地址 ${path}`);
     }
   };
@@ -147,7 +151,7 @@ test("下载、来源、格式、摘要和超时失败保留上一版", options,
     const initial = await f.source();
     const bytes = await fixtureCatalog(2);
     for (const [reason, error] of [["official_download_failed", "download"], ["official_release_unverified", "publisher"],
-      ["official_release_unverified", "workflow"], ["official_format_invalid", "format"], ["official_digest_invalid", "digest"]] as const) {
+      ["official_release_unverified", "workflow"], ["official_release_unverified", "signature"], ["official_format_invalid", "format"], ["official_digest_invalid", "digest"]] as const) {
       await assert.rejects(f.sync(releaseFetch(bytes, error)), new RegExp(reason));
       assert.equal((await f.source()).last_sync_error, reason);
     }
