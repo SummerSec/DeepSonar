@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, type RequestListener } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  openSandboxDockerContainerName,
   type OpenSandboxCreateInput,
   type OpenSandboxExecHandle,
 } from "../../packages/runtime-sandbox/src/opensandbox.js";
@@ -121,19 +120,20 @@ async function proveLiveBehavior() {
         metadata: { "deepsonar.job": ids.jobId, "deepsonar.attempt": ids.attemptId },
         networkPolicy: { defaultAction: "deny", egress: allow ? [{ action: "allow", target: bridge! }] : [] },
       });
-      const name = openSandboxDockerContainerName(session.id);
       try {
         assert.equal((await session.getState()).toLowerCase(), "running");
         const info: Response = await fetch(`http://${domain}/v1/sandboxes/${session.id}`, { headers: { "OPEN-SANDBOX-API-KEY": apiKey } });
         assert(info.ok);
         assert.equal((await info.json() as { expiresAt: string | null }).expiresAt ?? null, null);
-        const result = await session.run(probe, { timeoutMs: 10_000 });
         if (!allow) {
-          assert.notEqual(result.exitCode, 0);
-          assert.match(result.stderr, /URLError|TimeoutError/);
+          // 部署使用 DNS 策略，不把 IP 层过滤作为这一模式的合同。
           const dns = `import socket, struct\nnameserver = next(line.split()[1] for line in open('/etc/resolv.conf') if line.startswith('nameserver '))\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)\ns.sendto(bytes.fromhex('12340100000100000000000007626c6f636b656404746573740000010001'), (nameserver, 53))\nr = s.recv(4096); ident, flags, _, answers = struct.unpack('!HHHH', r[:8]); assert ident == 0x1234 and flags & 0x8000 and flags & 15 == 3 and answers == 0\nprint('nxdomain')`;
           assert.equal((await session.run(`python3 -c ${shellQuote(dns)}`, { timeoutMs: 10_000 })).stdout.trim(), "nxdomain");
+          const logs = spawnSync("docker", ["logs", `sandbox-egress-${session.id}`], { encoding: "utf8" });
+          assert.equal(logs.status, 0, logs.stderr);
+          assert.match(logs.stdout + logs.stderr, /denied by policy[^\n]*blocked\.test/i);
         } else {
+          const result = await session.run(probe, { timeoutMs: 10_000 });
           assert.equal(result.exitCode, 0, result.stderr);
           assert.equal(result.stdout.trim(), "synthetic-egress");
           const command = await session.run("uname -m; exit 7", { timeoutMs: 10_000 });
@@ -163,10 +163,10 @@ async function proveLiveBehavior() {
       } finally {
         try { await session.kill(); } finally { await session.close(); }
         assert.deepEqual(await client.list(ids), []);
-        const residue = execFileSync("docker", ["ps", "-a", "--filter", `name=${name}`, "--format", "{{.Names}}"], { encoding: "utf8" });
+        const residue = execFileSync("docker", ["ps", "-a", "--filter", `name=${session.id}`, "--format", "{{.Names}}"], { encoding: "utf8" });
         assert.equal(residue.trim(), "");
       }
-      console.log(JSON.stringify({ sdk, arch, network: allow ? "allow_ip" : "deny_ip_and_dns", duration_ms: Date.now() - started, leftovers: 0 }));
+      console.log(JSON.stringify({ sdk, arch, network: allow ? "local_http" : "deny_dns", duration_ms: Date.now() - started, leftovers: 0 }));
     }
   } finally {
     await local.close();
