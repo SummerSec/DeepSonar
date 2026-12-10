@@ -34,7 +34,9 @@ export function frozenDshIdentity(env = process.env) {
   let identity;
   try { identity = JSON.parse(env.DEEPSONAR_DSH_FROZEN_IDENTITY); } catch { fail('DSH_BUDGET_IDENTITY_MISSING'); }
   if (!identity || !['provider','id','api','baseUrl'].every(key => typeof identity[key] === 'string' && identity[key])) fail('DSH_BUDGET_IDENTITY_INVALID');
-  return launchIdentity = Object.freeze({ ...identity, baseUrl: endpoint(identity.baseUrl), gatewayRoot: endpoint(env.DEEPSONAR_REQUEST_POLICY_UPSTREAM), token: readPrivateCredential(env.DEEPSONAR_GATEWAY_TOKEN_FILE) });
+  return launchIdentity = Object.freeze({ ...identity, baseUrl: endpoint(identity.baseUrl),
+    gatewayRoot: endpoint(env.DEEPSONAR_REQUEST_POLICY_UPSTREAM), token: readPrivateCredential(env.DEEPSONAR_GATEWAY_TOKEN_FILE),
+    maxAttempts: Math.max(1, readModelRetryPolicy(env).maxAttempts), deadlineMs: readJobDeadlineMs(env) });
 }
 export function assertDshSdkIdentity(model, options, identity) {
   if (!identity || model.provider !== identity.provider || model.id !== identity.id || model.api !== identity.api
@@ -52,5 +54,86 @@ export async function prepareSdkCall({ model, options, context, signal, frozenId
     assertPiAnthropicThinkingBudget(prepared.model, prepared.options, clamp(prepared.model, context, prepared.options.maxTokens));
   }
   return prepared;
+}
+
+export async function* streamDshSdkCall({ model, context, options, frozenIdentity, piAiRoot, delegate }) {
+  const { deadlineMs, maxAttempts, gatewayRoot, token } = frozenIdentity;
+  const remainingMs = deadlineMs === null ? Infinity : deadlineMs - Date.now();
+  if (remainingMs <= 0) fail('DSH_BUDGET_DEADLINE_EXHAUSTED');
+  const deadlineSignal = remainingMs <= 2_147_483_647 ? AbortSignal.timeout(remainingMs) : undefined;
+  const signal = deadlineSignal && options.signal ? AbortSignal.any([deadlineSignal, options.signal]) : deadlineSignal ?? options.signal;
+  const expired = () => deadlineMs !== null && Date.now() >= deadlineMs;
+  let retryOf;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    signal?.throwIfAborted();
+    if (expired()) fail('DSH_BUDGET_DEADLINE_EXHAUSTED');
+    const prepared = await prepareSdkCall({ model, context, options, signal, frozenIdentity, piAiRoot });
+    const requestId = randomUUID();
+    const headers = Object.fromEntries(Object.entries(prepared.options?.headers ?? {})
+      .filter(([name]) => !['x-deepsonar-request-id','x-deepsonar-retry-of'].includes(name.toLowerCase())));
+    headers['x-deepsonar-request-id'] = requestId;
+    if (retryOf) headers['x-deepsonar-retry-of'] = retryOf;
+    let transient = false;
+    let visible = false;
+    let failure;
+    // 锁定的 SDK 只在终态事件中给出错误文本。用公开 fetch 入口观察状态和连接错误，保留原始响应。
+    const observeFetch = async (input, init) => {
+      signal?.throwIfAborted();
+      if (expired()) fail('DSH_BUDGET_DEADLINE_EXHAUSTED');
+      try {
+        const response = await fetch(input, init);
+        transient = [502, 503, 504].includes(response.status);
+        return response;
+      } catch (error) {
+        const diagnostic = requestDiagnostic(error, 'sdk', signal);
+        transient = error instanceof DOMException && error.name === 'TimeoutError';
+        if (diagnostic.category === 'transient_retryable') {
+          for (let cause = diagnostic; cause; cause = cause.cause) {
+            if (transientCodes.has(cause.code) || ['TimeoutError', 'APIConnectionError', 'APIConnectionTimeoutError'].includes(cause.name)) {
+              transient = true;
+              break;
+            }
+          }
+        }
+        throw error;
+      }
+    };
+    signal?.throwIfAborted();
+    if (expired()) fail('DSH_BUDGET_DEADLINE_EXHAUSTED');
+    for await (const event of delegate(prepared.model, context,
+      { ...prepared.options, signal, headers, maxRetries: 0, fetch: observeFetch })) {
+      if (event.type === 'error' && !visible && !failure) {
+        failure = event;
+        continue;
+      }
+      if (failure) { yield failure; failure = undefined; }
+      if (event.type !== 'start' || event.partial?.content?.length) visible = true;
+      yield event;
+    }
+    if (!failure) return;
+    const waitMs = modelRetryDelayMs(attempt);
+    const cannotWait = () => deadlineMs !== null && deadlineMs - Date.now() <= waitMs;
+    // 文本只能阻止重试。允许重试仍须由网关证明本次请求未开始。
+    const refusal = /\b(?:[a-z0-9_]+_(?:exhausted|usage_unknown|budget_exceeded|quota_exceeded)|credential_inactive|invalid_provider_headers|protocol_unsupported)\b/iu;
+    if (!transient || visible || failure.error?.content?.length || attempt >= maxAttempts - 1
+      || signal?.aborted || failure.reason === 'aborted' || failure.error?.stopReason === 'aborted'
+      || refusal.test(failure.error?.errorMessage ?? '') || cannotWait()) {
+      yield failure;
+      return;
+    }
+    try {
+      if (!await readGatewayNoStart(gatewayRoot, token, requestId, signal) || cannotWait()) {
+        yield failure;
+        return;
+      }
+      await delay(waitMs, undefined, { signal });
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      yield failure;
+      return;
+    }
+    if (expired()) { yield failure; return; }
+    retryOf = requestId;
+  }
 }
 `;

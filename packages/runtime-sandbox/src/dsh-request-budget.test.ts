@@ -1,10 +1,11 @@
-import { DSH_PRIVATE_CREDENTIALS_SOURCE } from "./private-credential-reader.js";
+import { DSH_PRIVATE_CREDENTIALS_SOURCE, PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
+import { readModelRetryPolicy } from "./model-retry-policy.js";
 import { privateJobFixture } from "./private-job-fixture.js";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { runInNewContext } from "node:vm";
@@ -89,6 +90,190 @@ test("DSH image preflight rejects old, incomplete and mismatched governed plugin
   assert.equal(check(stale).exitCode, 78);
   const oldImage = new Map([[root + "/package.json", valid.get(root + "/package.json")!], [root + "/lib/index.js", vendor]]);
   assert.deepEqual(check(oldImage), { stdout: "", stderr: "DSH_REQUEST_BUDGET_IMAGE_CONTENT_INVALID\n", exitCode: 78 });
+});
+
+async function retryFixture(raw?: string, remainingMs = 10_000, api = "openai-completions") {
+  const now = 1_800_000_000_000;
+  const source = DSH_REQUEST_BUDGET_SOURCE
+    .replace(DSH_RETRY_DELAY_IMPORT, `
+      export const fixture = { now: ${now}, allowances: [], requests: [], settlements: [], waits: [],
+        failures: [], remaining: 64, receipt: 'not_started', duringWait: undefined, secondDenial: undefined };
+      const Date = { now: () => fixture.now, parse: globalThis.Date.parse };
+      const delay = async (ms, _value, { signal } = {}) => {
+        fixture.waits.push(ms);
+        await fixture.duringWait?.(signal);
+        signal?.throwIfAborted();
+      };
+      const fetch = async (url, { headers } = {}) => {
+        if (url.endsWith('/_allowance')) {
+          fixture.allowances.push(url);
+          if (fixture.allowances.length === 2 && fixture.secondDenial) return Response.json({
+            error: { type: fixture.secondDenial },
+          }, { status: fixture.secondDenial.endsWith('_USAGE_UNKNOWN') ? 409 : 429 });
+          return Response.json({ remaining_tokens: fixture.allowances.length === 1 ? 64 : fixture.remaining, policy_required: true });
+        }
+        if (url.includes('/_settlement/')) {
+          fixture.settlements.push(url.split('/').at(-1));
+          return Response.json({ status: fixture.receipt, reason: 'gateway_transient' });
+        }
+        fixture.requests.push(headers);
+        const outcome = fixture.failures.shift();
+        if (outcome instanceof Error) throw outcome;
+        return Response.json({ error: { type: outcome?.code } }, { status: outcome?.status ?? 200 });
+      };
+    `)
+    .replace(PRIVATE_CREDENTIAL_READER_SOURCE, "const readPrivateCredential = () => 'synthetic-token';")
+    + `\n// fixture ${randomUUID()}`;
+  const policy = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+  const model = { provider: "fixture", id: "model", api, maxTokens: 256,
+    baseUrl: "http://127.0.0.1:3100/gateway" };
+  const env = { DEEPSONAR_DSH_FROZEN_IDENTITY: JSON.stringify(model), DEEPSONAR_REQUEST_POLICY_UPSTREAM: model.baseUrl,
+    DEEPSONAR_JOB_DEADLINE_AT: new Date(now + remainingMs).toISOString(), DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: raw };
+  const frozenIdentity = policy.frozenDshIdentity(env);
+  const controller = new AbortController();
+  const events: Array<{ type: string; error?: { errorMessage: string } }> = [];
+  const limits: number[] = [];
+  const run = async () => {
+    async function* delegate(_model: unknown, _context: unknown, options: {
+      maxTokens: number; maxRetries: number; fetch: typeof fetch; headers: Record<string, string>;
+    }) {
+      limits.push(options.maxTokens);
+      assert.equal(options.maxRetries, 0);
+      try {
+        const response = await options.fetch(model.baseUrl + "/chat/completions", { headers: options.headers });
+        if (response.ok) { yield { type: "done" }; return; }
+        const { error } = await response.json() as { error: { type?: string } };
+        yield { type: "error", reason: "error", error: { errorMessage: error.type ?? String(response.status) } };
+      } catch (error) {
+        yield { type: "error", reason: "error", error: { errorMessage: String(error) } };
+      }
+    }
+    for await (const event of policy.streamDshSdkCall({ model, context: { messages: [] }, delegate,
+      options: { apiKey: frozenIdentity.token, signal: controller.signal }, frozenIdentity })) events.push(event);
+  };
+  return { ...policy, frozenIdentity, env, now, run, events, controller, limits };
+}
+
+const DSH_RETRY_DELAY_IMPORT = "import { setTimeout as delay } from 'node:timers/promises';";
+
+test("#1476 DSH 冻结与 Pi 同源的配置和绝对截止时间，非法值只告警一次", async context => {
+  const warn = context.mock.method(console, "warn", () => {});
+  for (const raw of [undefined, "-1", "2.5", "101", "0", "1", "4"]) {
+    const f = await retryFixture(raw);
+    const expected = readModelRetryPolicy(f.env, () => {});
+    assert.equal(f.frozenIdentity.maxAttempts, Math.max(1, expected.maxAttempts));
+    assert.equal(f.frozenIdentity.deadlineMs, f.now + 10_000);
+    f.env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = "99";
+    f.env.DEEPSONAR_JOB_DEADLINE_AT = new Date(f.now + 1).toISOString();
+    assert.strictEqual(f.frozenDshIdentity(f.env), f.frozenIdentity);
+  }
+  assert.equal(warn.mock.callCount(), 3);
+  assert.ok(warn.mock.calls.every(call => String(call.arguments[0]).includes("DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS")));
+});
+
+test("#1476 连接失败、超时和网关瞬态状态在逐次准入后重试", async () => {
+  for (const failure of [{ status: 502 }, { status: 503 }, { status: 504 },
+    new Error("连接故障", { cause: Object.assign(new Error(), { code: "ECONNRESET" }) }), new DOMException("超时", "TimeoutError")]) {
+    const f = await retryFixture("2");
+    f.fixture.failures.push(failure);
+    f.fixture.remaining = 32;
+    await f.run();
+    assert.deepEqual(f.events, [{ type: "done" }]);
+    assert.deepEqual(f.fixture.waits, [100]);
+    assert.deepEqual(f.limits, [64, 32]);
+    assert.equal(f.fixture.allowances.length, 2);
+    const [first, second] = f.fixture.requests;
+    assert.deepEqual(f.fixture.settlements, [first["x-deepsonar-request-id"]]);
+    assert.equal(second["x-deepsonar-retry-of"], first["x-deepsonar-request-id"]);
+    assert.notEqual(second["x-deepsonar-request-id"], first["x-deepsonar-request-id"]);
+  }
+});
+
+test("#1476 DSH 停在冻结的总尝试上限", async () => {
+  for (const [raw, attempts] of [["0", 1], ["1", 1], ["2", 2]] as const) {
+    const f = await retryFixture(raw);
+    f.fixture.failures.push(...Array.from({ length: 3 }, () => ({ status: 502 })));
+    await f.run();
+    assert.equal(f.fixture.requests.length, attempts);
+    assert.equal(f.fixture.allowances.length, attempts);
+    assert.equal(f.fixture.waits.length, attempts - 1);
+    assert.equal(f.events.length, 1);
+    assert.equal(f.events[0]?.error?.errorMessage, "502");
+  }
+});
+
+test("#1476 DSH 对永久错误或缺少未开始凭证的请求停手", async () => {
+  const failures = [401, 403, 404, 408, 429, 500].map(status => ({ status }));
+  for (const failure of [...failures, { status: 502, code: "JOB_TOKEN_EXHAUSTED" },
+    { status: 502, code: "REPAIR_USAGE_UNKNOWN" }]) {
+    const f = await retryFixture("2");
+    f.fixture.failures.push(failure);
+    await f.run();
+    assert.equal(f.events[0]?.type, "error");
+    assert.equal(f.events.length, 1);
+    assert.equal(f.fixture.requests.length, 1);
+    assert.equal(f.fixture.allowances.length, 1);
+    assert.deepEqual(f.fixture.waits, []);
+    assert.deepEqual(f.fixture.settlements, []);
+  }
+  const f = await retryFixture("2");
+  f.fixture.failures.push({ status: 502 });
+  f.fixture.receipt = "unknown";
+  await f.run();
+  assert.equal(f.events[0]?.error?.errorMessage, "502");
+  assert.equal(f.fixture.requests.length, 1);
+  assert.equal(f.fixture.allowances.length, 1);
+  assert.equal(f.fixture.settlements.length, 1);
+  assert.deepEqual(f.fixture.waits, []);
+});
+
+test("#1476 协议不受支持时不发送模型请求", async () => {
+  const f = await retryFixture("2", 10_000, "unsupported");
+  await assert.rejects(f.run(), /PI_MAIN_BUDGET_PROTOCOL_UNSUPPORTED/u);
+  assert.deepEqual(f.fixture.requests, []);
+});
+
+test("#1476 第二次请求或 token 准入被拒后停止发送", async () => {
+  for (const denial of ["JOB_REQUEST_EXHAUSTED", "JOB_TOKEN_EXHAUSTED", "REPAIR_USAGE_UNKNOWN", undefined]) {
+    const f = await retryFixture("3");
+    f.fixture.failures.push({ status: 502 });
+    f.fixture.secondDenial = denial;
+    f.fixture.remaining = 0;
+    await assert.rejects(f.run(), denial ? /PI_MAIN_BUDGET_ALLOWANCE_DENIED/u : /PI_MAIN_BUDGET_EXHAUSTED/u);
+    assert.equal(f.fixture.allowances.length, 2);
+    assert.equal(f.fixture.requests.length, 1);
+  }
+});
+
+test("#1476 DSH 退避中取消后不再申请额度或发送", { timeout: 2000 }, async () => {
+  const f = await retryFixture("3");
+  f.fixture.failures.push({ status: 502 });
+  let enter!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  f.fixture.duringWait = (signal: AbortSignal) => new Promise((_resolve, reject) => {
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    enter();
+  });
+  const run = f.run();
+  await Promise.race([entered, run]);
+  f.controller.abort();
+  await assert.rejects(run, { name: "AbortError" });
+  assert.equal(f.fixture.allowances.length, 1);
+  assert.equal(f.fixture.requests.length, 1);
+});
+
+test("#1476 DSH 剩余时间不足时不等待，退避跨过截止时间时不再准入", async () => {
+  for (const [remainingMs, waits] of [[100, []], [101, [100]]] as const) {
+    const f = await retryFixture("3", remainingMs);
+    f.fixture.failures.push({ status: 502 });
+    f.fixture.duringWait = () => { f.fixture.now += remainingMs; };
+    await f.run();
+    assert.deepEqual(f.fixture.waits, waits);
+    assert.equal(f.events[0]?.error?.errorMessage, "502");
+    assert.equal(f.events.length, 1);
+    assert.equal(f.fixture.allowances.length, 1);
+    assert.equal(f.fixture.requests.length, 1);
+  }
 });
 
 async function policyFixture() {
