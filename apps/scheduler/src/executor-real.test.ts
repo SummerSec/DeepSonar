@@ -122,8 +122,45 @@ test("completion diagnostic capture failure remains explicit and never authorize
   const recorder = createCompletionFailureDiagnostics({ ...diagnosticInput, database: diagnosticDatabase({ fail: true }).db,
     writer: { async appendNormalized() { throw new Error("private storage error"); } } });
   await recorder.capture({ phase: "runner_exception", host_done_observed: false, runner_error_source: "process" });
-  assert.match(recorder.missingCompletionError().message, /diagnostic=unavailable/);
-  assert.doesNotMatch(recorder.missingCompletionError().message, /private storage error/);
+  const message = recorder.missingCompletionError().message;
+  assert.match(message, /diagnostic=unavailable/);
+  assert.match(message, /completion_state=unknown/);
+  assert.doesNotMatch(message, /private storage error|receipt_event=/);
+});
+
+test("#1498 completion diagnostic missingCompletionError distinguishes unobserved, rejected, accepted_awaiting_settlement, and unverified receipts", async () => {
+  const expectedReceiptId = completionReceiptId(diagnosticInput.jobId, diagnosticKey);
+  const runCase = async (options: Parameters<typeof diagnosticDatabase>[0]) => {
+    const rows: Record<string, unknown>[] = [];
+    const recorder = createCompletionFailureDiagnostics({
+      ...diagnosticInput,
+      database: diagnosticDatabase(options).db,
+      writer: { async appendNormalized(row) { rows.push(row); return rows.length; } },
+    });
+    await recorder.capture({ phase: "completion_missing", host_done_observed: false });
+    return { row: rows[0], message: recorder.missingCompletionError().message };
+  };
+
+  const rejected = await runCase({ receipt: diagnosticReceipt("rejected") });
+  assert.equal(rejected.row.completion_state, "rejected");
+  assert.match(rejected.message, /Scheduler 已收到完成提交但已拒绝/);
+  assert.match(rejected.message, /completion_state=rejected/);
+  assert.match(rejected.message, new RegExp(`receipt_event=${expectedReceiptId}`));
+  assert.match(rejected.message, /rejection_code=invalid_done/);
+  assert.doesNotMatch(rejected.message, /never expose summary|已接受完成回执|未观察到已接受的完成提交/);
+
+  const accepted = await runCase({ receipt: diagnosticReceipt("persisted_deferred"), done: false });
+  assert.equal(accepted.row.completion_state, "accepted_awaiting_settlement");
+  assert.match(accepted.message, /Scheduler 已接受完成回执，但未观察到 done 事件落地/);
+  assert.match(accepted.message, /completion_state=accepted_awaiting_settlement/);
+  assert.match(accepted.message, new RegExp(`receipt_event=${expectedReceiptId}`));
+  assert.doesNotMatch(accepted.message, /已收到完成提交但已拒绝|未观察到已接受的完成提交/);
+
+  const forged = await runCase({ receipt: { ...diagnosticReceipt("persisted_deferred"), snapshot_digest: "foreign" } });
+  assert.equal(forged.row.completion_state, "unknown");
+  assert.match(forged.message, /Scheduler 未能核验完成回执状态/);
+  assert.match(forged.message, /completion_state=unknown/);
+  assert.doesNotMatch(forged.message, /receipt_event=|已接受完成回执|已收到完成提交但已拒绝/);
 });
 
 test("payload_file expansion uses the semantic byte ceiling and returns stable retryable input errors", async () => {
