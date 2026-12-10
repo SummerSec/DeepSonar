@@ -219,7 +219,6 @@ test("#1489 orphan volume metrics separate DB-verified reclaimable, untracked, a
   const conflictGen = "66666666-6666-4666-8666-666666666662";
 
   const summary = await refreshSharedAssetsOrphanMetrics({
-    now: () => nowMs,
     loadActiveJobIds: async () => new Set([activeJob]),
     listManagedVolumes: async () => [
       // Active job volume: ignored by orphan metrics
@@ -262,7 +261,7 @@ test("#1489 orphan volume metrics separate DB-verified reclaimable, untracked, a
       volume.jobId.toLowerCase() === deletedVerifiedJob
       && volume.generation?.toLowerCase() === verifiedGen
       && volume.allocationReceipt === "101",
-  });
+  }, () => nowMs);
 
   assert.deepEqual(summary, {
     total: 4,

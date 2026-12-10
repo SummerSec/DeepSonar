@@ -1069,10 +1069,15 @@ if (!testDatabaseUrl) {
         await assertOrdinary(broken, "claimed");
       });
 
-      await t.test("#1489 refreshSharedAssetsOrphanMetrics verifies receipts against PostgreSQL audit_logs and isolates old conflicts", async () => {
-        const { recordDockerVolumeAllocation, verifyRecordedVolumeAllocation } = await import("./shared-asset-lifecycle.js");
-        const { refreshSharedAssetsOrphanMetrics } = await import("./reconcile.js");
-        const { getProcessGauge } = await import("./metrics.js");
+      await t.test("#1489 只读核对逐卷归属，连续清理仅累计回执冲突", async (caseTest) => {
+        const { recordDockerVolumeAllocation } = await import("./shared-asset-lifecycle.js");
+        const { inspectSharedAssetsOrphanVolumes, refreshSharedAssetsOrphanMetrics } = await import("./reconcile.js");
+        const { cleanupManagedResourcesOnce } = await import("./resource-cleanup.js");
+        const { getProcessGauge, renderMetrics } = await import("./metrics.js");
+        const { runner, sharedAssetsVolumeManager } = await import("./runtime.js");
+        const countConflicts = async () => Number((await renderMetrics()).match(
+          /^deepsonar_shared_assets_lifecycle_conflicts_total\{operation="cleanup",reason="unknown_owner"\} (\d+)$/m,
+        )?.[1] ?? 0);
 
         const scope = await fixture(true);
         const verifiedGen = randomUUID();
@@ -1086,59 +1091,64 @@ if (!testDatabaseUrl) {
         const crossDbGen = randomUUID();
         const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
 
-        const summary = await refreshSharedAssetsOrphanMetrics({
-          now: () => nowMs,
-          loadActiveJobIds: async () => {
-            const rows = await sql<Array<{ id: string }>>`
-              SELECT id FROM jobs
-               WHERE status IN ('pending','claimed','provisioning','running','waiting_human')`;
-            return new Set(rows.map((row) => String(row.id).toLowerCase()));
+        const legacyGen = randomUUID();
+        const inventory = [
+          {
+            volumeName: `deepsonar-assets-g${verifiedGen.replaceAll("-", "")}`,
+            jobId: scope.jobId,
+            generation: verifiedGen,
+            allocationReceipt: receipt,
+            createdAt: new Date(nowMs - 120_000).toISOString(),
           },
-          listManagedVolumes: async () => [
-            // Verified deleted-Job receipt volume: reclaimable (120s)
-            {
-              volumeName: `deepsonar-assets-g${verifiedGen.replaceAll("-", "")}`,
-              jobId: scope.jobId,
-              generation: verifiedGen,
-              allocationReceipt: receipt,
-              createdAt: new Date(nowMs - 120_000).toISOString(),
-            },
-            // Existing terminal Job without receipt: reclaimable (60s)
-            {
-              volumeName: `deepsonar-assets-${terminalScope.jobId}`,
-              jobId: terminalScope.jobId,
-              createdAt: new Date(nowMs - 60_000).toISOString(),
-            },
-            // Very old (48h) volume carrying valid DB receipt ID but wrong generation: conflict
-            {
-              volumeName: `deepsonar-assets-g${wrongGen.replaceAll("-", "")}`,
-              jobId: scope.jobId,
-              generation: wrongGen,
-              allocationReceipt: receipt,
-              createdAt: new Date(nowMs - 172_800_000).toISOString(),
-            },
-            // Very old (72h) switched-DB volume carrying nonexistent receipt ID: conflict
-            {
-              volumeName: `deepsonar-assets-g${crossDbGen.replaceAll("-", "")}`,
-              jobId: crossDbJob,
-              generation: crossDbGen,
-              allocationReceipt: "999999999",
-              createdAt: new Date(nowMs - 259_200_000).toISOString(),
-            },
-            // Very old (96h) legacy volume without receipt and absent Job: untracked
-            {
-              volumeName: `deepsonar-assets-${absentLegacyJob}`,
-              jobId: absentLegacyJob,
-              createdAt: new Date(nowMs - 345_600_000).toISOString(),
-            },
-          ],
-          hasJobRow: async (candidateJobId) => {
-            const [row] = await sql<Array<{ exists: boolean }>>`
-              SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ${candidateJobId.toLowerCase()}::uuid) AS exists`;
-            return row?.exists === true;
+          {
+            volumeName: `deepsonar-assets-${terminalScope.jobId}`,
+            jobId: terminalScope.jobId,
+            createdAt: new Date(nowMs - 60_000).toISOString(),
           },
-          verifyVolumeReceipt: (volume) => verifyRecordedVolumeAllocation(volume),
+          {
+            volumeName: `deepsonar-assets-g${wrongGen.replaceAll("-", "")}`,
+            jobId: scope.jobId,
+            generation: wrongGen,
+            allocationReceipt: receipt,
+            createdAt: new Date(nowMs - 172_800_000).toISOString(),
+          },
+          {
+            volumeName: `deepsonar-assets-g${crossDbGen.replaceAll("-", "")}`,
+            jobId: crossDbJob,
+            generation: crossDbGen,
+            allocationReceipt: "999999999",
+            createdAt: new Date(nowMs - 259_200_000).toISOString(),
+          },
+          {
+            volumeName: `deepsonar-assets-g${legacyGen.replaceAll("-", "")}`,
+            jobId: absentLegacyJob,
+            generation: legacyGen,
+            createdAt: new Date(nowMs - 345_600_000).toISOString(),
+          },
+        ];
+        let volumes = inventory.slice();
+        caseTest.mock.method(runner, "listResources", async () => []);
+        caseTest.mock.method(sharedAssetsVolumeManager, "listManaged", async () => volumes);
+        const remove = caseTest.mock.method(sharedAssetsVolumeManager, "removeForJob", async (
+          jobId: string, generation?: string, assertCurrent?: () => Promise<void>, allocationReceipt?: string,
+        ) => {
+          await assertCurrent?.();
+          const matches = volumes.filter(v => v.jobId === jobId && v.generation === generation && v.allocationReceipt === allocationReceipt);
+          assert.equal(matches.length, 1);
+          volumes = volumes.filter(v => !matches.includes(v));
         });
+
+        const before = await countConflicts();
+        assert.deepEqual(await inspectSharedAssetsOrphanVolumes(), [
+          { ...inventory[0], ownership: "reclaimable" },
+          { ...inventory[1], ownership: "reclaimable" },
+          { ...inventory[2], ownership: "conflict" },
+          { ...inventory[3], ownership: "conflict" },
+          { ...inventory[4], ownership: "untracked" },
+        ]);
+        assert.equal(remove.mock.callCount(), 0);
+        assert.equal(await countConflicts(), before);
+        const summary = await refreshSharedAssetsOrphanMetrics(undefined, () => nowMs);
 
         assert.deepEqual(summary, {
           total: 5,
@@ -1155,6 +1165,18 @@ if (!testDatabaseUrl) {
         assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_conflict_age_seconds"), 259_200);
         assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_volumes_untracked"), 1);
         assert.equal(getProcessGauge("deepsonar_shared_assets_orphan_untracked_age_seconds"), 345_600);
+
+        for (let cycle = 1; cycle <= 2; cycle += 1) {
+          const result = await cleanupManagedResourcesOnce();
+          assert.equal(result.untrackedVolumes, 1);
+          assert.equal(getProcessGauge("deepsonar_cleanup_untracked_volumes"), 1);
+          assert.equal(result.skippedVolumes, 2);
+          assert.equal(result.removedVolumes, cycle === 1 ? 2 : 0);
+          assert.equal(result.failures, 0);
+          assert.deepEqual(volumes, inventory.slice(2));
+          assert.equal(await countConflicts(), before + cycle * 2);
+          assert.equal(remove.mock.callCount(), 2);
+        }
       });
     } catch (error) {
       failed = true;

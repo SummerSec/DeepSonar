@@ -333,7 +333,7 @@ pending → claimed → provisioning → running → succeeded
 - **凭据与 Token 分离**：API Token、Job capability token、Model Gateway token、Provider 凭据四类分离；Token 仅存 hash，Job 终态同事务撤销。
 - **三层严格校验**：Control API 经 shared Zod schema、宿主 handler、event-ingestion 事务三层校验；未知字段默认拒绝，不 strip 后部分写入；节点 UUID、Finding 绑定、镜像 key、项目 scope、状态与预算均在当前 Job/Canvas 重验。
 - **单一受控通道**：不写 Agent 可写控制文件，不从普通 CLI 输出或伪造 MCP tool call 推断语义事件；镜像、sandbox、Gateway、Provider 与事件流均 fail closed；未知外部效果禁止自动重放。
-- **沙箱清理与共享资产边界**：自动清理须以本库 Job/Attempt 与 sandbox 绑定证明归属；共享资产 guest 挂载唯一且显式只读（[运行时视图](docs/architecture/06-runtime-view.md#自动清理归属与共享资产只读探针307-评审补齐)）。
+- **沙箱清理与共享资产边界**：自动清理须以本库 Job/Attempt 与 sandbox 绑定证明归属；共享资产 guest 挂载唯一且显式只读（[运行时视图](docs/architecture/06-runtime-view.md#自动清理归属与共享资产只读探针307-评审补齐)）。历史 Docker 卷归属待核实时保留，可用[逐卷只读核对](docs/SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)查看本库证据。
 - **审计与脱敏**：审计日志 append-only；过程流、Session、产物与错误反馈禁泄长期密钥或完整 Provider 响应。
 - **物理设备接入**：走 broker 网络端点（沙箱不直连设备），租约绑定 Attempt 并受 Reaper 回收；rig 端点与入站凭据仅来自平台配置（`DEEPSONAR_DEVICE_BROKER_URL` / `DEEPSONAR_DEVICE_RIGS`），`devices.rig_id` 仅存归属标识。任务工作台与快捷创建均复用设备需求冻结与按角色重授权（[#1211](docs/DEVICE_ACCESS.md#1-现状代码事实)）。详见 [DEVICE_ACCESS.md](docs/DEVICE_ACCESS.md)。
 

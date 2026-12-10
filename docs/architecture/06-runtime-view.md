@@ -31,6 +31,8 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 双 canonical UUID 标签只用于定位资源，不能证明资源属于当前部署。扫描沙箱清理必须以本库 Job/Attempt 与已记录的 sandbox 绑定核验归属；缺失、冲突或查询失败时不执行删除。Docker 卷创建前由 Scheduler 记录 `jobId` 与 `generation` 的分配回执（`shared_assets.allocate_docker_volume`）。扫描时按卷标签里的回执编号查询本库 `audit_logs` 主键，核对写入方、操作、`jobId` 和 `generation`：新分配的带回执卷在 Job 行已删除时可自动回收精确卷；错配或伪造回执触发 `unknown_owner` 冲突拒绝并计入 `deepsonar_cleanup_skipped_volumes`。该机制的前提是单个 Docker daemon 由单一数据库谱系独占管理；与原库共享同一 Docker daemon 的克隆/恢复库不会被区分成独立安装，未额外绑定安装/宿主作用域前禁止共享同一 daemon 自动回收。缺少本库回执的历史存量卷（如 #1489 现场既有旧卷）在 Job 不存在时永久保留、绝不自动删除（需人工核对后手动清理），独立计入 `deepsonar_cleanup_untracked_volumes` 而不刷冲突告警；Job 仍在库中的无回执卷仍须按本库 Job 生命周期核验。启动与周期扫描保留同一归属边界，本库已知终态资源仍按原生命周期锁和重核规则回收，不以当前库中不存在为删除授权。已由管理或执行生命周期确认的精确共享资产清理保留原语义，不能由扫描路径借用该入口追认未知归属。
 
+[历史 Docker 卷只读归属核对](../SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)逐卷输出本库归属证据。启动指标复用同一清单逻辑。周期清理持锁复用归属分类，`untracked` 不增加 `unknown_owner`。
+
 共享资产的 guest 探针要求冻结挂载路径唯一、选项明确包含 `ro` 且不含 `rw`；失败进入既有 provision 清理。此探针只证明 guest 观察到的只读状态，不认证远端挂载来源，也不以 Scheduler 本地 inspect 代替执行端证明。Kubernetes 逐容器资源强制证明仍按 [D-10](12-risks-and-tech-debt.md#2-当前实现债务)记录，不由本修复推定解决。
 
 行为回归沿用 runtime-cleanup、job-lifecycle、dispatch-limits 与 runtime-sandbox 的现有 Actions 入口；最终 SHA 待验，未执行生产清理或真实模型任务。
