@@ -22,10 +22,19 @@ export type RepairReservationBound = {
   basis: {
     schema: "deepsonar.repair-reservation-bound/v1";
     protocol: "messages" | "chat/completions" | "completions" | "responses";
-    context_window_tokens: number;
-    context_window_source: "provider_declared";
+    provider: string;
+    model: string;
+    endpoint_origin: string;
+    max_input_and_cache_tokens: number;
+    upper_bound_source: "platform_verified_endpoint_contract";
     output_cap_tokens: number;
   };
+};
+
+export type RepairRequestBinding = {
+  provider?: string | null;
+  model?: string | null;
+  upstreamOrigin?: string | null;
 };
 
 export type RepairTokenBudgetAssertionOptions = {
@@ -51,6 +60,23 @@ function parseStoredPositiveInt(value: unknown): number | null {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+function normalizeHttpOrigin(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = new URL(value.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function nonEmptyTrimmed(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function hasOnlyClientTools(tools: unknown, protocol: RepairReservationBound["basis"]["protocol"]): boolean {
   if (tools === undefined) return true;
   if (!Array.isArray(tools)) return false;
@@ -67,14 +93,17 @@ function hasOnlyClientTools(tools: unknown, protocol: RepairReservationBound["ba
 }
 
 /**
- * Compute a conservative single-request token upper bound from frozen Job metadata
- * plus explicit request output cap. Never uses partial streaming usage or model-name guesses;
- * returns null on any missing/unpinned/server-amplified input (fail closed).
+ * Compute a conservative single-request token upper bound ONLY when the frozen Job
+ * snapshot carries a platform-verified billing upper bound matching the exact bound
+ * provider, model, protocol and upstream endpoint origin, plus an explicit request
+ * output cap. Never treats /models catalog self-declarations, client-configured hints,
+ * partial streaming usage, or model-name guesses as trustworthy upper bounds (fail closed).
  */
 export function computeRepairReservationBound(
   body: unknown,
   upstreamPath: string,
   snapshot: unknown,
+  binding?: RepairRequestBinding,
 ): RepairReservationBound | null {
   if (!body || typeof body !== "object" || Array.isArray(body) || Buffer.isBuffer(body)) return null;
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
@@ -107,6 +136,11 @@ export function computeRepairReservationBound(
   }
   if (outputCap === null) return null;
 
+  const boundProvider = nonEmptyTrimmed(binding?.provider);
+  const boundModel = nonEmptyTrimmed(binding?.model ?? input.model);
+  const boundOrigin = normalizeHttpOrigin(binding?.upstreamOrigin);
+  if (!boundProvider || !boundModel || !boundOrigin) return null;
+
   const frozen = snapshot as Record<string, unknown>;
   const providerModel = frozen.provider_model;
   if (providerModel !== undefined && providerModel !== null) {
@@ -114,22 +148,40 @@ export function computeRepairReservationBound(
     const pm = providerModel as Record<string, unknown>;
     if (pm.passthrough === true || pm.health_status === "passthrough_allowed") return null;
   }
+
+  // /models catalog self-declarations (`model_budget.context_window_tokens.declared`) do not
+  // prove endpoint-enforced input+cache+output billing caps; require an explicit verified contract.
+  const contractRaw = frozen.repair_billing_upper_bound;
+  if (!contractRaw || typeof contractRaw !== "object" || Array.isArray(contractRaw)) return null;
+  const contract = contractRaw as Record<string, unknown>;
+  if (contract.schema !== "deepsonar.verified-billing-upper-bound/v1") return null;
+  if (contract.verification_source !== "platform_verified_endpoint_contract") return null;
+  const contractProvider = nonEmptyTrimmed(contract.provider);
+  const contractModel = nonEmptyTrimmed(contract.model);
+  const contractOrigin = normalizeHttpOrigin(contract.endpoint_origin);
+  if (contractProvider !== boundProvider || contractModel !== boundModel || contractOrigin !== boundOrigin) return null;
+  if (contract.protocol !== normalized) return null;
+  const maxInputAndCache = positiveSafeInt(contract.max_input_and_cache_tokens);
+  if (maxInputAndCache === null) return null;
+
   const parsedBudget = ModelTokenBudget.safeParse(frozen.model_budget);
-  if (!parsedBudget.success) return null;
-  const ctx = parsedBudget.data.context_window_tokens;
-  // Pure client-configured budgets (declared === null) are not upstream capacity bounds.
-  if (ctx.declared === null) return null;
-  const contextWindow = ctx.effective !== null ? Math.max(ctx.effective, ctx.declared) : ctx.declared;
-  if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0) return null;
-  const boundTokens = contextWindow + outputCap;
+  const declaredFloor = parsedBudget.success ? (parsedBudget.data.context_window_tokens.declared ?? 0) : 0;
+  const effectiveFloor = parsedBudget.success ? (parsedBudget.data.context_window_tokens.effective ?? 0) : 0;
+  const conservativeInputCap = Math.max(maxInputAndCache, declaredFloor, effectiveFloor);
+  if (!Number.isSafeInteger(conservativeInputCap) || conservativeInputCap <= 0) return null;
+
+  const boundTokens = conservativeInputCap + outputCap;
   if (!Number.isSafeInteger(boundTokens) || boundTokens <= 0) return null;
   return {
     boundTokens,
     basis: {
       schema: "deepsonar.repair-reservation-bound/v1",
       protocol: normalized,
-      context_window_tokens: contextWindow,
-      context_window_source: "provider_declared",
+      provider: contractProvider,
+      model: contractModel,
+      endpoint_origin: contractOrigin,
+      max_input_and_cache_tokens: conservativeInputCap,
+      upper_bound_source: "platform_verified_endpoint_contract",
       output_cap_tokens: outputCap,
     },
   };
@@ -144,13 +196,14 @@ export function repairEffectIntent(
   body: unknown,
   upstreamPath: string,
   snapshot: unknown,
+  binding?: RepairRequestBinding,
 ): Record<string, unknown> {
-  const bound = computeRepairReservationBound(body, upstreamPath, snapshot);
+  const bound = computeRepairReservationBound(body, upstreamPath, snapshot, binding);
   if (repairBudget.limit_tokens !== null && repairBudget.limit_tokens > 0 && repairBudget.usage_status === "unknown") {
     if (!bound) {
       throw new RepairTokenBudgetError(
         "REPAIR_USAGE_UNKNOWN",
-        "Repair usage is not settled; incoming request lacks a trustworthy provider-declared upper bound",
+        "Repair usage is not settled; incoming request lacks a verified endpoint/model/protocol billing upper bound",
         repairBudget,
       );
     }

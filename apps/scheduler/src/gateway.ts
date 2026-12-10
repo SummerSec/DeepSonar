@@ -1121,7 +1121,7 @@ async function admitGatewayRequest(
     attemptId: string;
     provider: string;
     model: string;
-    upstreamPath: string;
+    upstreamPath: string; upstreamOrigin?: string;
     method: string; requestBody?: unknown;
     gatewayInputDigest: () => string;
     clientRequestId?: string;
@@ -1223,7 +1223,7 @@ async function admitGatewayRequest(
   const remaining = totalRemaining === null ? repairBudget?.remaining_tokens ?? null
     : Math.min(totalRemaining, repairBudget?.remaining_tokens ?? totalRemaining);
   if (repairBudget) repairBudget.remaining_tokens = remaining; input.onRepairBody(remaining, repairBudget);
-  const repairIntent = repairBudget ? repairEffectIntent(repairBudget, input.requestBody, input.upstreamPath, snapshot) : undefined;
+  const repairIntent = repairBudget ? repairEffectIntent(repairBudget, input.requestBody, input.upstreamPath, snapshot, { provider: input.provider, model: input.model, upstreamOrigin: input.upstreamOrigin }) : undefined;
   if (input.clientRetryOf) {
     if (input.workload !== "main" || !input.clientRequestId) {
       throw new GatewayWorkloadPolicyError("gateway_recovery_scope_invalid", "Recovery requires a main-workload request identity");
@@ -1709,7 +1709,7 @@ export function registerGateway(app: FastifyInstance): void {
           attemptId: gatewayAttemptId,
           provider: safeProvider,
           model,
-          upstreamPath,
+          upstreamPath, upstreamOrigin: new URL(url).origin,
           method: req.method, requestBody: outboundBody,
           // Repair output may be bounded by onRepairBody.  Hash the final
           // outbound bytes so the effect records the request actually sent.

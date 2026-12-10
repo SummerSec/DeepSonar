@@ -317,15 +317,26 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
       WHERE job_id=${historicalUnknown.jobId} AND type='control_receipt'`;
     assert.equal((await historicalUnknown.request()).json().error.type, "REPAIR_TOKEN_LIMIT_UNCONFIGURED");
 
-    // Bucket 1 (ADR 0027 Option A): finite cap + trustworthy frozen bound reserves atomically without settling,
-    // prevents concurrent double-spend, exhausts conservatively, and releases reservation cleanly on late backfill.
-    const frozenBudgetSnapshot = {
+    // Bucket 1 (ADR 0027 Option A): finite cap + verified endpoint/model/protocol upper bound reserves atomically
+    // without settling, prevents concurrent double-spend, exhausts conservatively, and releases cleanly on late backfill.
+    const verifiedBoundSnapshot = (protocol: "chat/completions" | "messages") => ({
+      provider_model: { passthrough: false, health_status: "verified" },
       model_budget: {
         context_window_tokens: { configured: null, declared: 1024, effective: 1024, source: "provider_declared" },
         max_output_tokens: { configured: null, declared: 1024, effective: 1024, source: "provider_declared" },
         catalog_revision: "2026-12-09T00:00:00Z",
       },
-    };
+      repair_billing_upper_bound: {
+        schema: "deepsonar.verified-billing-upper-bound/v1",
+        verification_source: "platform_verified_endpoint_contract",
+        provider: "openai",
+        model: "offline",
+        protocol,
+        endpoint_origin: `http://127.0.0.1:${address.port}`,
+        max_input_and_cache_tokens: 1024,
+      },
+    });
+    const frozenBudgetSnapshot = verifiedBoundSnapshot("chat/completions");
     const bounded = await setup(3000, undefined, 100, frozenBudgetSnapshot);
     await bounded.propose(0, "x".repeat(8193));
     disconnect = true;
@@ -411,6 +422,37 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal((await bounded.request({ max_completion_tokens: 100 })).statusCode, 200);
     await bounded.settle(4);
 
+    // Non-passthrough /models catalog declaration ONLY (without verified endpoint/model/protocol upper bound)
+    // MUST stay REPAIR_USAGE_UNKNOWN under finite cap without incrementing used_requests, writing effect, or calling upstream.
+    const modelsDeclaredOnly = await setup(3000, undefined, 100, {
+      provider_model: { passthrough: false, health_status: "verified" },
+      model_budget: {
+        context_window_tokens: { configured: null, declared: 1024, effective: 1024, source: "provider_declared" },
+        max_output_tokens: { configured: null, declared: 1024, effective: 1024, source: "provider_declared" },
+        catalog_revision: "2026-12-09T00:00:00Z",
+      },
+    });
+    await modelsDeclaredOnly.propose(0, "x".repeat(8193));
+    disconnect = true;
+    try { assert.equal((await modelsDeclaredOnly.request({ max_completion_tokens: 100 })).statusCode, 502); }
+    finally { disconnect = false; }
+    await modelsDeclaredOnly.settle(1);
+    const afterModelsOnlyDisconnect = await modelsDeclaredOnly.read();
+    assert.equal(afterModelsOnlyDisconnect?.usage_status, "unknown");
+    assert.equal(afterModelsOnlyDisconnect?.reserved_tokens, undefined);
+    assert.equal(afterModelsOnlyDisconnect?.remaining_tokens, null);
+    const beforeModelsOnlyCalls = calls;
+    const [beforeModelsOnlyCounter] = await sql`SELECT used_requests FROM job_tokens WHERE job_id=${modelsDeclaredOnly.jobId}`;
+    const [beforeModelsOnlyEffects] = await sql`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${modelsDeclaredOnly.jobId}`;
+    const modelsOnlyDenied = await modelsDeclaredOnly.request({ max_completion_tokens: 100 });
+    assert.equal(modelsOnlyDenied.statusCode, 409);
+    assert.equal(modelsOnlyDenied.json().error.type, "REPAIR_USAGE_UNKNOWN");
+    const [afterModelsOnlyCounter] = await sql`SELECT used_requests FROM job_tokens WHERE job_id=${modelsDeclaredOnly.jobId}`;
+    const [afterModelsOnlyEffects] = await sql`SELECT count(*)::int AS n FROM job_attempt_effects WHERE job_id=${modelsDeclaredOnly.jobId}`;
+    assert.equal(afterModelsOnlyCounter.used_requests, beforeModelsOnlyCounter.used_requests, "/models declaration only must not increment request counter");
+    assert.equal(afterModelsOnlyEffects.n, beforeModelsOnlyEffects.n, "/models declaration only must not create a new effect");
+    assert.equal(calls, beforeModelsOnlyCalls, "/models declaration only must not issue a follow-up upstream request");
+
     // Pure client-configured context_window_tokens (declared === null) is NOT an upstream bound -> REPAIR_USAGE_UNKNOWN.
     const clientOnlyBudget = await setup(3000, undefined, 100, {
       model_budget: {
@@ -452,7 +494,7 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal((await msgStartNoModelBudget.read())?.usage_status, "unknown");
     assert.equal((await msgStartNoModelBudget.request({ max_completion_tokens: undefined, max_tokens: 8 }, "v1/messages")).json().error.type, "REPAIR_USAGE_UNKNOWN");
 
-    const msgStartWithModelBudget = await setup(28, undefined, 100, frozenBudgetSnapshot);
+    const msgStartWithModelBudget = await setup(28, undefined, 100, verifiedBoundSnapshot("messages"));
     await msgStartWithModelBudget.propose(0, "x".repeat(8193));
     await msgStartWithModelBudget.request({ max_completion_tokens: undefined, max_tokens: 8 }, "v1/messages").catch(() => undefined);
     await msgStartWithModelBudget.settle(1);

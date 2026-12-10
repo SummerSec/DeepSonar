@@ -68,70 +68,105 @@ test("完成例外保留原用量状态、调用准入、已耗尽额度和截�
   assert.throws(() => assertRepairTokenBudget({ ...unverified, deadline: "2000-01-01T00:00:00Z" }, false, true), { code: "REPAIR_DEADLINE_EXHAUSTED" });
 });
 
-test("ADR 0027 Option A: conservative reservation bound requires frozen context window, explicit output cap and no server amplification", () => {
-  const snapshot = { model_budget: frozenModelBudget() };
+test("ADR 0027 Option A: conservative reservation bound requires verified endpoint/model/protocol upper bound, explicit output cap and no server amplification", () => {
+  const verifiedContract = (overrides: Record<string, unknown> = {}) => ({
+    schema: "deepsonar.verified-billing-upper-bound/v1",
+    verification_source: "platform_verified_endpoint_contract",
+    provider: "anthropic",
+    model: "claude",
+    protocol: "messages",
+    endpoint_origin: "http://127.0.0.1:4100",
+    max_input_and_cache_tokens: 200_000,
+    ...overrides,
+  });
+  const binding = { provider: "anthropic", model: "claude", upstreamOrigin: "http://127.0.0.1:4100" };
+  const snapshot = {
+    provider_model: { passthrough: false, health_status: "verified" },
+    model_budget: frozenModelBudget(),
+    repair_billing_upper_bound: verifiedContract(),
+  };
   assert.deepEqual(
-    computeRepairReservationBound({ model: "claude", max_tokens: 4096, tools: [{ name: "read", input_schema: {} }, { type: "custom", name: "edit", input_schema: {} }], mcp_servers: [] }, "v1/messages", snapshot),
+    computeRepairReservationBound({ model: "claude", max_tokens: 4096, tools: [{ name: "read", input_schema: {} }, { type: "custom", name: "edit", input_schema: {} }], mcp_servers: [] }, "v1/messages", snapshot, binding),
     {
       boundTokens: 204_096,
       basis: {
         schema: "deepsonar.repair-reservation-bound/v1",
         protocol: "messages",
-        context_window_tokens: 200_000,
-        context_window_source: "provider_declared",
+        provider: "anthropic",
+        model: "claude",
+        endpoint_origin: "http://127.0.0.1:4100",
+        max_input_and_cache_tokens: 200_000,
+        upper_bound_source: "platform_verified_endpoint_contract",
         output_cap_tokens: 4096,
       },
     },
   );
-  assert.equal(computeRepairReservationBound({ max_completion_tokens: 1024, tools: [{ type: "function", function: { name: "f" } }] }, "v1/chat/completions", snapshot)?.boundTokens, 201_024);
-  assert.equal(computeRepairReservationBound({ max_tokens: 512, max_completion_tokens: 1024 }, "chat/completions", snapshot)?.boundTokens, 200_512);
-  assert.equal(computeRepairReservationBound({ max_tokens: 512, prompt: "hi" }, "v1/completions", snapshot)?.boundTokens, 200_512);
-  assert.equal(computeRepairReservationBound({ max_output_tokens: 2048 }, "v1/responses", snapshot)?.boundTokens, 202_048);
+  const chatSnapshot = { ...snapshot, repair_billing_upper_bound: verifiedContract({ protocol: "chat/completions" }) };
+  assert.equal(computeRepairReservationBound({ max_completion_tokens: 1024, tools: [{ type: "function", function: { name: "f" } }] }, "v1/chat/completions", chatSnapshot, binding)?.boundTokens, 201_024);
+  assert.equal(computeRepairReservationBound({ max_tokens: 512, max_completion_tokens: 1024 }, "chat/completions", chatSnapshot, binding)?.boundTokens, 200_512);
+  const compSnapshot = { ...snapshot, repair_billing_upper_bound: verifiedContract({ protocol: "completions" }) };
+  assert.equal(computeRepairReservationBound({ max_tokens: 512, prompt: "hi" }, "v1/completions", compSnapshot, binding)?.boundTokens, 200_512);
+  const respSnapshot = { ...snapshot, repair_billing_upper_bound: verifiedContract({ protocol: "responses" }) };
+  assert.equal(computeRepairReservationBound({ max_output_tokens: 2048 }, "v1/responses", respSnapshot, binding)?.boundTokens, 202_048);
 
-  // Conservative rule: a smaller configured hint never under-reserves below provider-declared context window.
+  // Conservative rule: a smaller configured hint never under-reserves below verified upper bound or declared window.
   const configuredSmaller = {
+    ...snapshot,
     model_budget: frozenModelBudget({ configured: 16_384, declared: 200_000, effective: 16_384, source: "role_config" }),
   };
-  assert.equal(computeRepairReservationBound({ max_tokens: 1000 }, "v1/messages", configuredSmaller)?.boundTokens, 201_000);
+  assert.equal(computeRepairReservationBound({ max_tokens: 1000 }, "v1/messages", configuredSmaller, binding)?.boundTokens, 201_000);
 
-  // Fail closed when context window is missing, cli_default, pure client-configured (declared === null), or model is passthrough.
-  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {}), null);
+  // Fail closed when ONLY /models catalog declaration is present (even non-passthrough!), or client-only, or passthrough, or binding/source mismatches.
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {}, binding), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+    provider_model: { passthrough: false, health_status: "verified" },
+    model_budget: frozenModelBudget(),
+  }, binding), null, "non-passthrough /models declaration without verified endpoint contract must fail closed");
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
+    ...snapshot,
+    repair_billing_upper_bound: verifiedContract({ verification_source: "models_endpoint" }),
+  }, binding), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", snapshot), null, "missing runtime binding fails closed");
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", snapshot, { ...binding, provider: "openai" }), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", snapshot, { ...binding, model: "other-model" }), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", snapshot, { ...binding, upstreamOrigin: "http://127.0.0.1:4101" }), null);
+  assert.equal(computeRepairReservationBound({ max_completion_tokens: 100 }, "v1/chat/completions", snapshot, binding), null, "protocol mismatch fails closed");
   assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
     model_budget: frozenModelBudget({ configured: null, declared: null, effective: null, source: "cli_default" }),
-  }), null);
+  }, binding), null);
   for (const clientSource of ["job", "role_config", "credential_settings"] as const) {
     assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
       model_budget: frozenModelBudget({ configured: 16_384, declared: null, effective: 16_384, source: clientSource }),
-    }), null, `pure client-configured ${clientSource} without declared window must fail closed`);
+    }, binding), null, `pure client-configured ${clientSource} without verified contract must fail closed`);
   }
   assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
     ...snapshot, provider_model: { passthrough: true },
-  }), null);
+  }, binding), null);
   assert.equal(computeRepairReservationBound({ max_tokens: 100 }, "v1/messages", {
     ...snapshot, provider_model: { passthrough: false, health_status: "passthrough_allowed" },
-  }), null);
+  }, binding), null);
 
   // Fail closed when output cap is missing/invalid, amplification is present, or server-side tools/state exist.
-  for (const [path, body] of [
-    ["v1/messages", { model: "claude" }],
-    ["v1/chat/completions", { messages: [] }],
-    ["v1/responses", { input: "hi" }],
-    ["v1/completions", { max_tokens: 100, prompt: ["a", "b"] }],
-    ["v1/messages", { max_tokens: 0 }],
-    ["v1/chat/completions", { max_completion_tokens: 100, n: 2 }],
-    ["v1/chat/completions", { max_completion_tokens: 100, best_of: 2 }],
-    ["v1/messages", { max_tokens: 100, tools: [{ type: "web_search_20250305", name: "web_search" }] }],
-    ["v1/responses", { max_output_tokens: 100, tools: [{ type: "web_search" }] }],
-    ["v1/messages", { max_tokens: 100, mcp_servers: [{ name: "remote", url: "https://example.invalid" }] }],
-    ["v1/responses", { max_output_tokens: 100, previous_response_id: "resp_123" }],
-    ["v1/responses", { max_output_tokens: 100, conversation: "conv_123" }],
-    ["v1/messages", { max_tokens: 100, container: "cntr_123" }],
-    ["v1/unknown", { max_tokens: 100 }],
+  for (const [path, body, snap] of [
+    ["v1/messages", { model: "claude" }, snapshot],
+    ["v1/chat/completions", { messages: [] }, chatSnapshot],
+    ["v1/responses", { input: "hi" }, respSnapshot],
+    ["v1/completions", { max_tokens: 100, prompt: ["a", "b"] }, compSnapshot],
+    ["v1/messages", { max_tokens: 0 }, snapshot],
+    ["v1/chat/completions", { max_completion_tokens: 100, n: 2 }, chatSnapshot],
+    ["v1/chat/completions", { max_completion_tokens: 100, best_of: 2 }, chatSnapshot],
+    ["v1/messages", { max_tokens: 100, tools: [{ type: "web_search_20250305", name: "web_search" }] }, snapshot],
+    ["v1/responses", { max_output_tokens: 100, tools: [{ type: "web_search" }] }, respSnapshot],
+    ["v1/messages", { max_tokens: 100, mcp_servers: [{ name: "remote", url: "https://example.invalid" }] }, snapshot],
+    ["v1/responses", { max_output_tokens: 100, previous_response_id: "resp_123" }, respSnapshot],
+    ["v1/responses", { max_output_tokens: 100, conversation: "conv_123" }, respSnapshot],
+    ["v1/messages", { max_tokens: 100, container: "cntr_123" }, snapshot],
+    ["v1/unknown", { max_tokens: 100 }, snapshot],
   ] as const) {
-    assert.equal(computeRepairReservationBound(body, path, snapshot), null, `expected fail-closed null for ${path} ${JSON.stringify(body)}`);
+    assert.equal(computeRepairReservationBound(body, path, snap, binding), null, `expected fail-closed null for ${path} ${JSON.stringify(body)}`);
   }
 
-  const intent = repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000 }), { max_tokens: 4096 }, "v1/messages", snapshot);
+  const intent = repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000 }), { max_tokens: 4096 }, "v1/messages", snapshot, binding);
   assert.equal(intent.repair_receipt_ref, "fixture");
   assert.equal(intent.repair_reserved_tokens, 400_000);
   assert.equal(intent.repair_reservation_bound_tokens, 204_096);
@@ -139,15 +174,22 @@ test("ADR 0027 Option A: conservative reservation bound requires frozen context 
 
   // Pre-flight admission check on finite cap + unknown usage: remaining < bound fails closed, remaining === bound succeeds, unbounded fails closed.
   assert.throws(
-    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 204_095, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", snapshot),
+    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 204_095, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", snapshot, binding),
     { code: "REPAIR_TOKEN_EXHAUSTED" },
   );
   assert.equal(
-    repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 204_096, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", snapshot).repair_reservation_bound_tokens,
+    repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 204_096, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", snapshot, binding).repair_reservation_bound_tokens,
     204_096,
   );
   assert.throws(
-    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000, usage_status: "unknown" }), { max_tokens: 4096, tools: [{ type: "web_search_20250305", name: "web_search" }] }, "v1/messages", snapshot),
+    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000, usage_status: "unknown" }), { max_tokens: 4096, tools: [{ type: "web_search_20250305", name: "web_search" }] }, "v1/messages", snapshot, binding),
+    { code: "REPAIR_USAGE_UNKNOWN" },
+  );
+  assert.throws(
+    () => repairEffectIntent(budget({ limit_tokens: 500_000, remaining_tokens: 400_000, usage_status: "unknown" }), { max_tokens: 4096 }, "v1/messages", {
+      provider_model: { passthrough: false, health_status: "verified" },
+      model_budget: frozenModelBudget(),
+    }, binding),
     { code: "REPAIR_USAGE_UNKNOWN" },
   );
 });
@@ -214,10 +256,25 @@ test("ADR 0027 Option A: three admission buckets (finite bounded, unbounded/mess
 
   // Counterexample (gateway-repair-usage.test.ts:189-194): partial message_start (10+4+3=17) with remaining 28 & max_tokens 8
   // MUST NOT be treated as a trustworthy upper bound (25 < 28): either null (REPAIR_USAGE_UNKNOWN) or >= 1032 (REPAIR_TOKEN_EXHAUSTED).
-  assert.equal(computeRepairReservationBound({ max_tokens: 8 }, "v1/messages", {}), null);
-  const minCtxBound = computeRepairReservationBound({ max_tokens: 8 }, "v1/messages", {
+  const msgBinding = { provider: "anthropic", model: "claude", upstreamOrigin: "http://127.0.0.1:4100" };
+  assert.equal(computeRepairReservationBound({ max_tokens: 8 }, "v1/messages", {}, msgBinding), null);
+  assert.equal(computeRepairReservationBound({ max_tokens: 8 }, "v1/messages", {
+    provider_model: { passthrough: false, health_status: "verified" },
     model_budget: frozenModelBudget({ declared: 1024, effective: 1024 }),
-  });
+  }, msgBinding), null);
+  const minCtxBound = computeRepairReservationBound({ max_tokens: 8 }, "v1/messages", {
+    provider_model: { passthrough: false, health_status: "verified" },
+    model_budget: frozenModelBudget({ declared: 1024, effective: 1024 }),
+    repair_billing_upper_bound: {
+      schema: "deepsonar.verified-billing-upper-bound/v1",
+      verification_source: "platform_verified_endpoint_contract",
+      provider: "anthropic",
+      model: "claude",
+      protocol: "messages",
+      endpoint_origin: "http://127.0.0.1:4100",
+      max_input_and_cache_tokens: 1024,
+    },
+  }, msgBinding);
   assert.equal(minCtxBound?.boundTokens, 1032);
   const messageStartBlocked = composeRepairTokenBudget(receipt(28), [
     { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: String(minCtxBound!.boundTokens) },
