@@ -22,7 +22,7 @@ export function releaseIdentity(env, head = env.GITHUB_SHA, tag = head) {
       (env.INPUT_REF && ![env.GITHUB_REF, `v${match[1]}`, head].includes(env.INPUT_REF))) signatureError('signature_release_identity_invalid');
   return {version: match[1], commit_sha: head};
 }
-const files = version => ['deploy/runtime-image-registry.json', 'runtime-image-registry-v2.json', 'release-body.md',
+const files = version => ['deploy/runtime-image-registry.json', 'runtime-image-registry-v2.json', 'release-body.md', 'agent-harness/official-skill-catalog.json',
   `deepsonar-reverse-evidence-${version}.tar.gz`, `deepsonar-management-skill-${version}.tar.gz`];
 export async function freezePublication(directory, identity) {
   const catalog = JSON.parse(await readFile(join(directory, files(identity.version)[0]), 'utf8'));

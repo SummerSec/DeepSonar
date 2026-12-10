@@ -73,6 +73,7 @@ async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'resume-test-'));
   const payload = join(root, 'payload'); const signatures = join(root, 'proof');
   await mkdir(join(payload, 'deploy'), {recursive: true}); await mkdir(signatures);
+  await mkdir(join(payload, 'agent-harness'));
   const digest = `sha256:${'1'.repeat(64)}`;
   const platform = {version: '0.6.0', commit_sha: commit, schema_version: 62, images: {}};
   for (const service of ['scheduler', 'web', 'image-admission']) {
@@ -84,7 +85,7 @@ async function fixture() {
   }
   const catalog = JSON.stringify({platform_version: '0.6.0', platform});
   for (const path of ['deploy/runtime-image-registry.json', 'runtime-image-registry-v2.json']) await writeFile(join(payload, path), catalog);
-  for (const path of ['release-body.md', 'deepsonar-reverse-evidence-0.6.0.tar.gz', 'deepsonar-management-skill-0.6.0.tar.gz']) await writeFile(join(payload, path), 'fixture');
+  for (const path of ['agent-harness/official-skill-catalog.json', 'release-body.md', 'deepsonar-reverse-evidence-0.6.0.tar.gz', 'deepsonar-management-skill-0.6.0.tar.gz']) await writeFile(join(payload, path), 'fixture');
   const freeze = await freezePublication(payload, {version: '0.6.0', commit_sha: commit});
   const bytes = JSON.stringify(freeze);
   await writeFile(join(payload, 'platform-release-freeze.json'), bytes);

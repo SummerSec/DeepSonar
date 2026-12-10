@@ -1,10 +1,7 @@
 #!/usr/bin/env node
 /**
- * #1478 第一片：生成随发行版携带的官方 Skill 目录。
- *
- * 这一片只交付「格式 + 内容摘要自洽」：目录能证明文件没被改过，**不能**证明它来自
- * 官方发布渠道（publisher/channel 是静态字符串，不是签名或发布记录）。目录也还没打进
- * Scheduler 镜像，运行时读不到它。
+ * 生成随 Scheduler 镜像交付的目录。正式发布工作流验证本文件与源码一致。
+ * 内容摘要证明完整性，运行时另行验证随包摘要或正式发布来源。
  *
  * 打包范围是显式白名单：只收 {@link MODULES} 里登记的模块目录，且每个模块只收
  * {@link BUNDLED} 匹配的文档（`SKILL.md` 与 `references/*.md`）。脚本等可执行内容
@@ -21,7 +18,9 @@ export const PUBLISHER = "DeepSonar-Skills";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 /** 进入官方目录的模块目录（相对仓库根）。新增模块必须在这里显式登记。 */
-const MODULES = ["skills/deepsonar-management", "skills/deepsonar-rea-cli"];
+const MODULES = ["skills/deepsonar-report-summary"];
+// 内容更新必须递增版本。已交付版本的目录不得重新编号或复用版本号。
+const VERSION = 1;
 /** 每个模块只收这些文件：Markdown 文档，不含脚本。 */
 const BUNDLED = /^(?:SKILL\.md|references\/[A-Za-z0-9._-]+\.md)$/u;
 
@@ -96,13 +95,19 @@ export function buildCatalog(repo = REPO) {
     modules.push({ ...module, sha256: moduleDigest(module) });
   }
   modules.sort((left, right) => left.id.localeCompare(right.id));
-  const catalog = { schema: SCHEMA, publisher: PUBLISHER, channel: "release", version: 1, modules };
+  const catalog = { schema: SCHEMA, publisher: PUBLISHER, channel: "release", version: VERSION, modules };
   return { ...catalog, content_hash: catalogDigest(catalog) };
 }
 
 const invokedDirectly = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (invokedDirectly) {
   const catalog = buildCatalog();
-  writeFileSync(join(REPO, "agent-harness/official-skill-catalog.json"), `${JSON.stringify(catalog, null, 2)}\n`, "utf8");
+  const path = join(REPO, "agent-harness/official-skill-catalog.json");
+  const bytes = `${JSON.stringify(catalog, null, 2)}\n`;
+  if (process.argv.includes("--check")) {
+    if (!catalog.modules.length || readFileSync(path, "utf8") !== bytes) throw new Error("官方目录与登记的源文件不一致");
+  } else {
+    writeFileSync(path, bytes, "utf8");
+  }
   process.stdout.write(`[official-skill-catalog] ${catalog.modules.length} 个模块，content_hash=${catalog.content_hash}\n`);
 }

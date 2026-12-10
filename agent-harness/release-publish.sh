@@ -27,5 +27,6 @@ gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" --verify-tag --gener
   "$payload_dir/deepsonar-management-skill-${VERSION}.tar.gz" \
   "$payload_dir/deploy/runtime-image-registry.json" \
   "$payload_dir/runtime-image-registry-v2.json" \
+  "$payload_dir/agent-harness/official-skill-catalog.json" \
   "$signature_dir/platform-signature-evidence.json"
 echo "Published Release v${VERSION}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

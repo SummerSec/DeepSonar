@@ -30,6 +30,7 @@ COPY apps/scheduler apps/scheduler
 COPY packages packages
 COPY database database
 COPY agent-harness/demo-repo agent-harness/demo-repo
+COPY --chmod=0444 agent-harness/official-skill-catalog.json agent-harness/official-skill-catalog.json
 # docs-freshness.test.ts 与 apps/web 的文档守卫共用这个 .mjs（含类型声明）
 COPY agent-harness/doc-copy-guard.mjs agent-harness/doc-copy-guard.d.mts agent-harness/
 COPY deploy/runtime-image-registry.json deploy/runtime-image-registry.json
@@ -37,6 +38,7 @@ COPY deploy/worker-register.mjs deploy/worker-register-contract.mjs deploy/
 
 # 生产制品（§12.1）：workspace 包 main/exports 指向 dist；start 先加载质量源码捕获 preload，再运行编译后的 index（不用 tsx）
 RUN pnpm -r --filter @deepsonar/shared-types --filter @deepsonar/runtime-manual-contract --filter @deepsonar/runtime-sandbox --filter @deepsonar/scheduler build
+RUN node --input-type=module -e 'await (await import("./apps/scheduler/dist/domains/skill-source/official-catalog-release.js")).readBundledOfficialCatalog()'
 
 
 ARG GIT_REVISION=

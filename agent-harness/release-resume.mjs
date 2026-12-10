@@ -101,7 +101,7 @@ export async function unpackArtifact(artifact, destination, paths, download = id
     const members = command('unzip', ['-Z1', zip]).toString().trim().split('\n');
     const files = members.filter(path => !path.endsWith('/'));
     if (new Set(members).size !== members.length || files.length !== paths.length || files.some(path => !paths.includes(path)) ||
-        members.some(path => path.endsWith('/') && path !== 'deploy/')) fail('archive_members_invalid');
+        members.some(path => path.endsWith('/') && !['deploy/', 'agent-harness/'].includes(path))) fail('archive_members_invalid');
     for (const path of paths) {
       const target = join(destination, path);
       await mkdir(resolve(target, '..'), {recursive: true});
@@ -118,7 +118,7 @@ export async function verifiedResume(env, payload, signatures, {request = api, d
     const frozenDir = join(temp, 'payload');
     const signatureDir = join(temp, 'signatures');
     const paths = ['platform-release-freeze.json', 'deploy/runtime-image-registry.json', 'runtime-image-registry-v2.json',
-      'release-body.md', `deepsonar-reverse-evidence-${env.VERSION}.tar.gz`, `deepsonar-management-skill-${env.VERSION}.tar.gz`];
+      'release-body.md', 'agent-harness/official-skill-catalog.json', `deepsonar-reverse-evidence-${env.VERSION}.tar.gz`, `deepsonar-management-skill-${env.VERSION}.tar.gz`];
     await unpackArtifact(evidence.selected['platform-release-payload'], frozenDir, paths, download);
     await unpackArtifact(evidence.selected['platform-signature-evidence'], signatureDir, ['platform-signature-evidence.json'], download);
     // Hashes are trusted only AFTER both archive bytes match authenticated GitHub digests.
