@@ -5,7 +5,9 @@ name: opensandbox-coldstart-trial
 # Publishes no image and touches no production environment.
 on:
   push:
-    branches: [fix/1394-execd-coldstart-trial]
+    branches:
+      - fix/1394-execd-coldstart-trial
+      - chore/1485-opensandbox-trial
   workflow_dispatch:
 
 permissions:
@@ -16,10 +18,59 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  upgrade-comparison:
+    if: github.ref == 'refs/heads/chore/1485-opensandbox-trial'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['1.2.0', '1.3.0']
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      OPEN_SANDBOX_API_KEY: ci-1485-disposable-fixture
+      OPENSANDBOX_TRIAL_SDK: ${{ matrix.sdk }}
+      OPENSANDBOX_TRIAL_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: 配置正式版对照（只修改隔离 runner 文件）
+        if: matrix.sdk == '1.3.0'
+        run: python3 agent-harness/opensandbox/opensandbox-upgrade-pins.py
+      - run: pnpm install --frozen-lockfile
+      - name: 构建工作区依赖
+        run: pnpm --filter '@deepsonar/runtime-sandbox...' build
+      - name: 验证 SDK 的终态与未知结果
+        working-directory: apps/scheduler
+        run: |
+          trial=../../agent-harness/opensandbox/opensandbox-upgrade.e2e.ts
+          pnpm exec tsx "$trial" --fixture-only
+          pnpm exec tsx --test src/dispatcher-provision-retry.test.ts
+      - name: 验证真实沙箱生命周期和本地 DNS 出站
+        run: bash agent-harness/opensandbox/opensandbox-upgrade.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opensandbox-${{ matrix.sdk }}-${{ matrix.arch }}
+          path: upgrade-evidence/
+          retention-days: 14
+
   coldstart:
     if: >-
       github.ref == 'refs/heads/fix/1394-execd-coldstart-trial' ||
-      github.event_name == 'workflow_dispatch'
+      (github.event_name == 'workflow_dispatch' &&
+      github.ref != 'refs/heads/chore/1485-opensandbox-trial')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
