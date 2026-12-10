@@ -29,6 +29,7 @@ function baseDeps(overrides: Partial<ReaperDependencies> = {}): ReaperDependenci
     createLifecycle: () => noopLifecycle(),
     loadGlobalRules: async () => ({ provisionTimeoutSec: 300, stallSec: 900 }),
     stopPlatformBlockedHubs: async () => ({ stoppedJobs: [], nextJobId: null }),
+    listPendingCloseouts: async () => [],
     destroySandbox: async () => {},
     cleanupSharedAssets: async () => {},
     convergeTerminalJob: async () => {},
@@ -88,8 +89,8 @@ test("#1508 step failures in other phases do not starve execution timeout, lease
   assert.equal(first.provisionStuck, 0);
   assert.equal(first.recoveryCursor, "42", "failed recovery pump preserves prior cursor");
   assert.deepEqual(first.failedSteps, [
-    { step: "provision_timeout", reason: "lock_timeout" },
     { step: "completion_recovery", reason: "statement_timeout" },
+    { step: "provision_timeout", reason: "lock_timeout" },
   ]);
   assert.deepEqual(converged, [
     { id: "job-timeout", status: "timeout" },
@@ -105,8 +106,8 @@ test("#1508 step failures in other phases do not starve execution timeout, lease
   assert.equal(getProcessGauge("deepsonar_reaper_lease_orphans_last_success_timestamp_seconds"), 1_700_000_000);
   assert.equal(getProcessGauge("deepsonar_reaper_stalled_execution_last_success_timestamp_seconds"), 1_700_000_000);
   assert.equal(getProcessGauge("deepsonar_reaper_provision_timeout_last_success_timestamp_seconds"), 0);
-  assert.equal(reaperRuntimeStatus().lastFailure?.step, "completion_recovery");
-  assert.equal(reaperRuntimeStatus().lastFailure?.reason, "statement_timeout");
+  assert.equal(reaperRuntimeStatus().lastFailure?.step, "provision_timeout");
+  assert.equal(reaperRuntimeStatus().lastFailure?.reason, "lock_timeout");
 
   // Empty successful tick advances all per-scan freshness timestamps and resets consecutive failures.
   tickTime = 1_700_000_030_000;
@@ -298,6 +299,169 @@ test("#1508 startReaper drains slow post-reap batches across ticks under postRea
     assert.equal(new Set(converged).size, 4, "no reaped job may be converged twice");
     assert.deepEqual([...converged].sort(), ["later-4", "slow-1", "slow-2", "slow-3"]);
     assert.equal(new Set(destroyed).size, 4, "each sandbox destroy runs at most once");
+  } finally {
+    stop();
+  }
+});
+
+test("#1508 startReaper isolates hung global_rules and hung core scans so remaining due scans keep advancing without re-entering hung transactions", async () => {
+  resetReaperRuntimeStatusForTest();
+  let rulesCalls = 0;
+  let timeoutScanCalls = 0;
+  let leaseScanCalls = 0;
+  let waitingHumanCalls = 0;
+  let provisionScanCalls = 0;
+  let stallScanCalls = 0;
+
+  // Scenario A: global_rules + execution_timeout both hang; lease_orphans & waiting_human_timeout keep running without re-entering either hung lane.
+  const stopA = startReaper({
+    ...baseDeps({
+      loadGlobalRules: () => {
+        rulesCalls += 1;
+        return new Promise(() => {
+          // Deliberately hung rules query; must neither re-enter nor block lease/waiting_human scans.
+        });
+      },
+      createLifecycle: () => noopLifecycle({
+        reapExecutionTimeout: () => {
+          timeoutScanCalls += 1;
+          return new Promise(() => {
+            // Deliberately hung execution_timeout scan; must not re-enter or block peer core scans.
+          });
+        },
+        reapLeaseOrphans: async () => {
+          leaseScanCalls += 1;
+          return [];
+        },
+        reapWaitingHumanTimeout: async () => {
+          waitingHumanCalls += 1;
+          return [];
+        },
+        reapProvisionTimeout: async () => {
+          provisionScanCalls += 1;
+          return [];
+        },
+        reapStalledExecution: async () => {
+          stallScanCalls += 1;
+          return [];
+        },
+      }),
+    }),
+    intervalMs: 15,
+    recoverKnowledgeCloseouts: async (cursor) => ({ nextCursor: cursor }),
+    shouldCleanup: () => false,
+  });
+
+  try {
+    for (let i = 0; i < 40 && leaseScanCalls < 3; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(leaseScanCalls >= 3, `lease_orphans must keep advancing while global_rules & execution_timeout hang, got ${leaseScanCalls}`);
+    assert.ok(waitingHumanCalls >= 3, `waiting_human_timeout must keep advancing, got ${waitingHumanCalls}`);
+    assert.equal(rulesCalls, 1, "hung global_rules must not re-enter");
+    assert.equal(timeoutScanCalls, 1, "hung execution_timeout must not re-enter");
+    assert.equal(provisionScanCalls, 0, "provision_timeout stays fail-closed while global_rules hangs");
+    assert.equal(stallScanCalls, 0, "stalled_execution stays fail-closed while global_rules hangs");
+  } finally {
+    stopA();
+  }
+
+  // Scenario B: provision_timeout hangs while global_rules succeeds; stalled_execution & execution_timeout keep advancing and provision_timeout does not re-enter.
+  let bProvisionCalls = 0;
+  let bStallCalls = 0;
+  let bTimeoutCalls = 0;
+  const stopB = startReaper({
+    ...baseDeps({
+      createLifecycle: () => noopLifecycle({
+        reapProvisionTimeout: () => {
+          bProvisionCalls += 1;
+          return new Promise(() => {
+            // Deliberately hung provision scan (e.g., waiting on row lock).
+          });
+        },
+        reapStalledExecution: async () => {
+          bStallCalls += 1;
+          return [];
+        },
+        reapExecutionTimeout: async () => {
+          bTimeoutCalls += 1;
+          return [];
+        },
+      }),
+    }),
+    intervalMs: 15,
+    recoverKnowledgeCloseouts: async (cursor) => ({ nextCursor: cursor }),
+    shouldCleanup: () => false,
+  });
+
+  try {
+    for (let i = 0; i < 40 && bStallCalls < 3; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(bStallCalls >= 3, `stalled_execution must keep advancing while provision_timeout hangs, got ${bStallCalls}`);
+    assert.ok(bTimeoutCalls >= 3, `execution_timeout must keep advancing while provision_timeout hangs, got ${bTimeoutCalls}`);
+    assert.equal(bProvisionCalls, 1, "hung provision_timeout must not re-enter");
+  } finally {
+    stopB();
+  }
+});
+
+test("#1508 startReaper retries failed terminal closeout transactions and recovers persisted closeouts after restart without dropping work", async () => {
+  resetReaperRuntimeStatusForTest();
+  // Simulated durable store of pending closeout receipts that survives scheduler restart.
+  const durablePending = new Map<string, {
+    jobId: string;
+    terminalStatus: "timeout" | "failed" | "orphan";
+    terminalAt: string;
+    reason: "timeout" | "orphan";
+    isPlatformStop: boolean;
+    sandboxId: string | null;
+  }>();
+  const completed: string[] = [];
+
+  // Process 1: commits terminal timeout + pending closeout receipt, then restarts BEFORE drain can run.
+  durablePending.set("restart-job:timeout:500", {
+    jobId: "restart-job",
+    terminalStatus: "timeout",
+    terminalAt: "500",
+    reason: "timeout",
+    isPlatformStop: false,
+    sandboxId: null,
+  });
+
+  // Process 2 (fresh startReaper with empty in-memory queue):
+  // - rebuilds restart-job from durable store;
+  // - first convergence attempt fails transiently, MUST NOT drop or mark completed;
+  // - subsequent tick retries and succeeds, marking durable receipt completed once.
+  let attempts = 0;
+  const stop = startReaper({
+    ...baseDeps({
+      listPendingCloseouts: async () => [...durablePending.values()],
+      markCloseoutCompleted: async (record) => {
+        durablePending.delete(`${record.jobId}:${record.terminalStatus}:${record.terminalAt}`);
+      },
+      convergeTerminalJob: async (job) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
+        }
+        completed.push(String(job.id));
+      },
+    }),
+    intervalMs: 15,
+    recoverKnowledgeCloseouts: async (cursor) => ({ nextCursor: cursor }),
+    shouldCleanup: () => false,
+  });
+
+  try {
+    for (let i = 0; i < 50 && completed.length < 1; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    // Wait two more ticks to confirm completed closeout is not re-executed.
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(attempts, 2, "first failed closeout transaction must be retried on a later tick and succeed once");
+    assert.deepEqual(completed, ["restart-job"]);
+    assert.equal(durablePending.size, 0, "durable closeout receipt is cleared only after convergence succeeds");
   } finally {
     stop();
   }

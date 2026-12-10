@@ -12,6 +12,7 @@ import { archiveTerminalSnapshot } from "./terminal-snapshot.js";
 import { provisionCopyDue } from "./provision-copy-clock.js";
 import { hasPtyRecoveryReceipt, PTY_RECOVERY_EXECUTION_UNAUTHORIZED } from "./auto-recovery.js";
 import { PLATFORM_STATUS_SUMMARY } from "./platform-status-summary.js";
+import { recordPendingTerminalCloseout, type ReaperCloseoutReason } from "./reaper-closeout.js";
 
 export { archiveTerminalSnapshot };
 import type {
@@ -280,6 +281,7 @@ async function settleStoppedJobWithCompletionEvidence(
   baseOutcome: Record<string, unknown>,
   baseError: string,
   revokeReason: string,
+  closeoutReason?: ReaperCloseoutReason,
 ): Promise<void> {
   const jobId = String(row.id);
   const accepted = await findAcceptedUnsettledCompletionReceipt(tx, jobId);
@@ -303,9 +305,19 @@ async function settleStoppedJobWithCompletionEvidence(
       `${baseError}${note}`,
       revokeReason,
     );
-    return;
+  } else {
+    await settleStoppedJob(tx, jobId, status, baseOutcome, baseError, revokeReason);
   }
-  await settleStoppedJob(tx, jobId, status, baseOutcome, baseError, revokeReason);
+  if (closeoutReason) {
+    await recordPendingTerminalCloseout(tx, {
+      jobId,
+      terminalStatus: status,
+      terminalAt: String(row.terminal_at ?? ""),
+      reason: closeoutReason,
+      isPlatformStop: false,
+      sandboxId: row.sandbox_id ? String(row.sandbox_id) : null,
+    });
+  }
 }
 
 function rows(value: readonly JobLifecycleRow[]): JobLifecycleRow[] {
@@ -452,6 +464,8 @@ export function createSqlJobLifecycleApplication(
     async reapExecutionTimeout() {
       return atomically(async (tx) => {
         await applyReaperLockTimeout(tx, reaperLockTimeoutMs);
+        // 正在进行受治理 completion_recovery（最新 state 尚未 closed）的 Job 由恢复泵按
+        // platform_recovery_deadline / platform_recovery_stop 权威收口，普通超时扫描不得抢先改写。
         const result = await executeIsolatedReapBatch(
           tx,
           "execution_timeout",
@@ -461,6 +475,20 @@ export function createSqlJobLifecycleApplication(
               WHERE status IN ('claimed','provisioning','running')
                 AND started_at IS NOT NULL
                 AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                AND NOT EXISTS (
+                  SELECT 1 FROM (
+                    SELECT payload_json->>'status' AS recovery_status
+                      FROM events e
+                     WHERE e.job_id = jobs.id
+                       AND e.type = 'control_receipt'
+                       AND e.payload_json->>'authority' = 'scheduler'
+                       AND e.payload_json->>'subtype' = 'completion_recovery'
+                       AND e.payload_json->>'kind' = 'state'
+                     ORDER BY e.id DESC
+                     LIMIT 1
+                  ) latest_recovery
+                  WHERE latest_recovery.recovery_status <> 'closed'
+                )
               ORDER BY COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') ASC, id ASC
               LIMIT ${REAPER_BATCH_LIMIT}
               FOR UPDATE OF jobs SKIP LOCKED
@@ -478,6 +506,20 @@ export function createSqlJobLifecycleApplication(
                   AND status IN ('claimed','provisioning','running')
                   AND started_at IS NOT NULL
                   AND COALESCE(execution_deadline_at,started_at+timeout_sec*interval '1 second') < now()
+                  AND NOT EXISTS (
+                    SELECT 1 FROM (
+                      SELECT payload_json->>'status' AS recovery_status
+                        FROM events e
+                       WHERE e.job_id = jobs.id
+                         AND e.type = 'control_receipt'
+                         AND e.payload_json->>'authority' = 'scheduler'
+                         AND e.payload_json->>'subtype' = 'completion_recovery'
+                         AND e.payload_json->>'kind' = 'state'
+                       ORDER BY e.id DESC
+                       LIMIT 1
+                    ) latest_recovery
+                    WHERE latest_recovery.recovery_status <> 'closed'
+                  )
                 FOR UPDATE OF jobs SKIP LOCKED
               )
               UPDATE jobs SET status = 'timeout', finished_at = now(),
@@ -494,6 +536,7 @@ export function createSqlJobLifecycleApplication(
             { reason: "reaper_timeout" },
             "超时（Reaper 判定）",
             "reaper",
+            "timeout",
           ),
         );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
@@ -586,6 +629,14 @@ export function createSqlJobLifecycleApplication(
           RETURNING id, sandbox_id, EXTRACT(EPOCH FROM finished_at)::text AS terminal_at`;
         for (const row of result) {
           await settleStoppedJob(tx, String(row.id), "failed", { reason: "provision_timeout" }, "provision 超时（Reaper 判定）", "reaper");
+          await recordPendingTerminalCloseout(tx, {
+            jobId: String(row.id),
+            terminalStatus: "failed",
+            terminalAt: String(row.terminal_at ?? ""),
+            reason: "provision_stuck",
+            isPlatformStop: false,
+            sandboxId: row.sandbox_id ? String(row.sandbox_id) : null,
+          });
         }
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
         return rows(result as unknown as JobLifecycleRow[]);
@@ -653,6 +704,7 @@ export function createSqlJobLifecycleApplication(
             { reason: "lease_expired" },
             "lease 过期（Reaper 判定孤儿）",
             "reaper",
+            "orphan",
           ),
         );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
@@ -822,6 +874,7 @@ export function createSqlJobLifecycleApplication(
               process_liveness: "unknown" },
             INFLIGHT_TOOL_STALL_ERROR,
             "reaper",
+            "stalled",
           ),
         );
         const result = await executeIsolatedReapBatch(
@@ -873,6 +926,7 @@ export function createSqlJobLifecycleApplication(
             { reason: "reaper_stall" },
             "产出停滞（Reaper 判定）",
             "reaper",
+            "stalled",
           ),
         );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。

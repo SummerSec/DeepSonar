@@ -832,6 +832,78 @@ if (!testDatabaseUrl) {
       const [plainJobRow] = await sql`SELECT status, error FROM jobs WHERE id = ${plainReconcileId}`;
       assert.equal(plainJobRow.status, "orphan");
       assert.equal(plainJobRow.error, "调度器重启（执行中断）");
+
+      // 用例 6（#1508 评审 P1）：提交终态后、排空前重启 + 第一次收尾事务失败后仍能从持久凭证收口，且绝不重放未知外部效果。
+      const { listPendingTerminalCloseouts } = await import("./reaper-closeout.js");
+      const { defaultConvergeTerminalJob, reapOnce } = await import("../../reaper.js");
+      const closeoutJobId = await insertJob("running");
+      const closeoutAttempt = await createAttempt(sql, closeoutJobId, { agent_cli: "claude-code" });
+      await beginEffect(sql, String(closeoutAttempt.id), { effectId: "gw-unknown-closeout-1508", kind: "gateway_model_request", replayPolicy: "never" });
+      await sql`UPDATE jobs SET started_at = now() - interval '2 hours', timeout_sec = 60, lease_expires_at = now() + interval '1 hour' WHERE id = ${closeoutJobId}`;
+      await sql`
+        INSERT INTO canvas_nodes (canvas_id, node_type, job_id, title, status, body_json)
+        VALUES (${canvasId}, 'job', ${closeoutJobId}, 'closeout-fixture', 'running', ${sql.json({})})`;
+
+      // 仅执行终态提交（不触发内存排空），模拟提交终态后、收尾前调度器重启。
+      const reapedCloseout = await app.reapExecutionTimeout();
+      const closeoutRow = reapedCloseout.find((row) => String(row.id) === closeoutJobId);
+      assert.ok(closeoutRow, "expired job must be reaped to timeout");
+      const pendingBeforeDrain = await listPendingTerminalCloseouts(sql);
+      const pendingRecord = pendingBeforeDrain.find((item) => item.jobId === closeoutJobId);
+      assert.ok(pendingRecord, "pending terminal closeout receipt must be persisted atomically with timeout status");
+      assert.equal(pendingRecord.terminalStatus, "timeout");
+      assert.equal(pendingRecord.terminalAt, String(closeoutRow.terminal_at));
+
+      // 模拟重启后首次收尾事务失败：凭据不被删除、画布节点仍未收口。
+      const failedCloseoutTick = await reapOnce(null, null, {
+        pumpCompletionRecoveries: async () => ({ cursor: null, scanned: 0, woken: 0, failed: 0, stoppedJobs: [] }),
+        stopPlatformBlockedHubs: async () => ({ stoppedJobs: [], nextJobId: null }),
+        destroySandbox: async () => {},
+        cleanupSharedAssets: async () => {},
+        releaseOrphanSandboxLeases: async () => 0,
+        reapExpiredDeviceLeases: async () => 0,
+        reapExpiredHumanNodes: async () => 0,
+        convergeTerminalJob: async () => {
+          throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
+        },
+      });
+      assert.ok(failedCloseoutTick.failedSteps.some((step) => step.step === "post_reap_closeout"));
+      assert.ok((await listPendingTerminalCloseouts(sql)).some((item) => item.jobId === closeoutJobId),
+        "failed convergence must leave durable pending closeout intact for retry");
+
+      // 下一次收尾使用真实数据库收敛事务：画布节点标 failed、持久待收尾凭证清除、未知外部效果保持 unknown 不重放。
+      await defaultConvergeTerminalJob(
+        { id: pendingRecord.jobId, sandbox_id: pendingRecord.sandboxId, terminal_at: pendingRecord.terminalAt },
+        pendingRecord.terminalStatus,
+        pendingRecord.isPlatformStop,
+        pendingRecord.reason,
+      );
+      const [closedNode] = await sql`SELECT status FROM canvas_nodes WHERE canvas_id = ${canvasId} AND job_id = ${closeoutJobId}`;
+      assert.equal(closedNode?.status, "failed", "persisted closeout recovery must advance canvas_nodes to failed");
+      assert.equal((await listPendingTerminalCloseouts(sql)).some((item) => item.jobId === closeoutJobId), false,
+        "completed closeout receipt must remove job from pending closeouts");
+      const [unknownEffect] = await sql`SELECT status FROM job_attempt_effects WHERE attempt_id = ${String(closeoutAttempt.id)} AND effect_id = 'gw-unknown-closeout-1508'`;
+      assert.equal(unknownEffect?.status, "unknown", "closeout recovery must never replay or clear unknown external effects");
+
+      // 用例 7（#1508 竞态回归）：带有未关闭 completion_recovery 的超时 Job 不得被 reapExecutionTimeout 抢先标成 timeout。
+      const guardedRecoveryJobId = await insertJob("running");
+      const guardedAttempt = await createAttempt(sql, guardedRecoveryJobId, { agent_cli: "claude-code" });
+      await sql`UPDATE jobs SET started_at = now() - interval '2 hours', timeout_sec = 60, lease_expires_at = now() + interval '1 hour' WHERE id = ${guardedRecoveryJobId}`;
+      await sql`
+        INSERT INTO events (job_id, attempt_id, event_id, job_seq, type, payload_json)
+        VALUES (
+          ${guardedRecoveryJobId},
+          ${String(guardedAttempt.id)},
+          ${randomUUID()},
+          1,
+          'control_receipt',
+          ${sql.json({ v: 1, authority: "scheduler", subtype: "completion_recovery", kind: "state", status: "needed", target_job_id: guardedRecoveryJobId, target_attempt_id: String(guardedAttempt.id) } as never)}
+        )`;
+      const skippedByTimeout = await app.reapExecutionTimeout();
+      assert.equal(skippedByTimeout.some((row) => String(row.id) === guardedRecoveryJobId), false,
+        "reapExecutionTimeout must not preempt an open completion_recovery execution");
+      const [guardedJobRow] = await sql`SELECT status FROM jobs WHERE id = ${guardedRecoveryJobId}`;
+      assert.equal(guardedJobRow?.status, "running");
     } finally {
       await sql`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
