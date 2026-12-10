@@ -137,6 +137,10 @@ test("#1508 Prometheus exports Reaper tick, step failure, skipped tick, and heal
   setGauge("deepsonar_reaper_last_tick_timestamp_seconds", 1_700_000_030);
   setGauge("deepsonar_reaper_last_success_timestamp_seconds", 1_700_000_000);
   setGauge("deepsonar_reaper_in_flight", 0);
+  setGauge("deepsonar_reaper_execution_timeout_last_success_timestamp_seconds", 1_700_000_030);
+  setGauge("deepsonar_reaper_lease_orphans_last_success_timestamp_seconds", 1_700_000_030);
+  setGauge("deepsonar_reaper_stalled_execution_last_success_timestamp_seconds", 1_700_000_000);
+  setGauge("deepsonar_reaper_provision_timeout_last_success_timestamp_seconds", 1_700_000_000);
 
   const output = await renderMetrics();
   assert.match(output, /^deepsonar_reaper_ticks_total\{result="partial_error"\} 1$/mu);
@@ -146,4 +150,8 @@ test("#1508 Prometheus exports Reaper tick, step failure, skipped tick, and heal
   assert.match(output, /^deepsonar_reaper_last_tick_timestamp_seconds 1700000030$/mu);
   assert.match(output, /^deepsonar_reaper_last_success_timestamp_seconds 1700000000$/mu);
   assert.match(output, /^deepsonar_reaper_in_flight 0$/mu);
+  assert.match(output, /^deepsonar_reaper_execution_timeout_last_success_timestamp_seconds 1700000030$/mu);
+  assert.match(output, /^deepsonar_reaper_lease_orphans_last_success_timestamp_seconds 1700000030$/mu);
+  assert.match(output, /^deepsonar_reaper_stalled_execution_last_success_timestamp_seconds 1700000000$/mu);
+  assert.match(output, /^deepsonar_reaper_provision_timeout_last_success_timestamp_seconds 1700000000$/mu);
 });

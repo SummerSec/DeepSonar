@@ -19,6 +19,7 @@ if (!testDatabaseUrl) {
     const { migrate, sql } = await import("../../db.js");
     const { createSqlJobLifecycleApplication } = await import("./application.js");
     const { beginEffect, createAttempt } = await import("../job-attempt/application.js");
+    const { completionDoneEventId, completionReceiptId } = await import("../event-ingestion/completion-receipt.js");
     await migrate();
 
     const projectId = randomUUID();
@@ -634,38 +635,166 @@ if (!testDatabaseUrl) {
       assert.equal(reapedAfterUnlock.some((row) => String(row.id) === lockedTimeoutId), true,
         "释放行锁后下一轮必须立即收口该到期 Job");
 
-      // #1508：已持久接受 mark_job_done（persisted_deferred）但尚未写入 done 的 running Job
-      // 遭遇 boot reconcile 时，不伪造 succeeded、不绕过未知外部效果保护，但必须显式记录
-      // 「完成回执已接受但结算未完成」及 receipt_ref，普通中断 Job 不带该标记。
+      // #1508：租约孤儿扫描同样在单行持锁下跳过被锁 Job，立即收口未锁定的过期租约 Job。
+      const lockedLeaseId = await insertJob("running");
+      const unlockedLeaseId = await insertJob("running");
+      await sql`
+        UPDATE jobs
+           SET lease_expires_at = now() - interval '20 seconds',
+               heartbeat_at = now() - interval '30 seconds'
+         WHERE id = ANY(${[lockedLeaseId, unlockedLeaseId]}::uuid[])`;
+      await createAttempt(sql, lockedLeaseId, { agent_cli: "claude-code" });
+      await createAttempt(sql, unlockedLeaseId, { agent_cli: "claude-code" });
+      let releaseLeaseLock!: () => void;
+      let leaseLockTxDone!: Promise<unknown>;
+      const leaseLockHeld = new Promise<void>((resolve) => {
+        leaseLockTxDone = sql.begin(async (lockTxRaw) => {
+          const lockTx = lockTxRaw as unknown as typeof sql;
+          await lockTx`SELECT id FROM jobs WHERE id = ${lockedLeaseId} FOR UPDATE`;
+          resolve();
+          await new Promise<void>((done) => { releaseLeaseLock = done; });
+        });
+      });
+      await leaseLockHeld;
+      try {
+        const reapedLeaseWhileLocked = await app.reapLeaseOrphans();
+        const reapedLeaseIds = new Set(reapedLeaseWhileLocked.map((row) => String(row.id)));
+        assert.equal(reapedLeaseIds.has(unlockedLeaseId), true,
+          "租约扫描必须在单行持锁并发下立即收口未锁定的过期租约 Job");
+        assert.equal(reapedLeaseIds.has(lockedLeaseId), false,
+          "租约扫描必须跳过持锁 Job 行而非整批阻塞");
+      } finally {
+        releaseLeaseLock();
+        await leaseLockTxDone;
+      }
+      const reapedLeaseAfterUnlock = await app.reapLeaseOrphans();
+      assert.equal(reapedLeaseAfterUnlock.some((row) => String(row.id) === lockedLeaseId), true,
+        "释放租约行锁后下一轮必须立即收口该孤儿 Job");
+
+      // #1508：若持锁的是收尾 Attempt 行（而非 Job 行），批次 savepoint 隔离必须让健康同伴仍能提交，
+      // 不会因为单个被锁 Attempt 反复整批回滚健康 Job。
+      const attemptLockedJobId = await insertJob("running");
+      const healthySiblingJobId = await insertJob("running");
+      await sql`
+        UPDATE jobs
+           SET started_at = now() - interval '20 seconds', timeout_sec = 1
+         WHERE id = ANY(${[attemptLockedJobId, healthySiblingJobId]}::uuid[])`;
+      const lockedAttemptRow = await createAttempt(sql, attemptLockedJobId, { agent_cli: "claude-code" });
+      const lockedAttemptId = String(lockedAttemptRow.id);
+      await createAttempt(sql, healthySiblingJobId, { agent_cli: "claude-code" });
+      const shortLockApp = createSqlJobLifecycleApplication(sql, { reaperLockTimeoutMs: 250 });
+
+      let releaseAttemptLock!: () => void;
+      let attemptLockTxDone!: Promise<unknown>;
+      const attemptLockHeld = new Promise<void>((resolve) => {
+        attemptLockTxDone = sql.begin(async (lockTxRaw) => {
+          const lockTx = lockTxRaw as unknown as typeof sql;
+          await lockTx`SELECT id FROM job_attempts WHERE id = ${lockedAttemptId} FOR UPDATE`;
+          resolve();
+          await new Promise<void>((done) => { releaseAttemptLock = done; });
+        });
+      });
+      await attemptLockHeld;
+      try {
+        const isolated = await shortLockApp.reapExecutionTimeout();
+        const isolatedIds = new Set(isolated.map((row) => String(row.id)));
+        assert.equal(isolatedIds.has(healthySiblingJobId), true,
+          "单行 Attempt 锁超时不得回滚同批健康 Job");
+        assert.equal(isolatedIds.has(attemptLockedJobId), false,
+          "Attempt 被持锁的 Job 本轮应回滚到 savepoint 保持 running");
+        const [stillRunning] = await sql`SELECT status FROM jobs WHERE id = ${attemptLockedJobId}`;
+        const [healthyTimedOut] = await sql`SELECT status FROM jobs WHERE id = ${healthySiblingJobId}`;
+        assert.equal(stillRunning.status, "running");
+        assert.equal(healthyTimedOut.status, "timeout");
+      } finally {
+        releaseAttemptLock();
+        await attemptLockTxDone;
+      }
+      const attemptRecovered = await shortLockApp.reapExecutionTimeout();
+      assert.equal(attemptRecovered.some((row) => String(row.id) === attemptLockedJobId), true,
+        "Attempt 锁释放后下一轮必须正常收口该 Job");
+
+      // #1508：权威 Attempt 级 mark_job_done（persisted_deferred）核验 + A/B 轮次隔离 + 无效回执负例。
+      const insertAuthoritativeReceipt = async (
+        targetJobId: string,
+        targetAttemptId: string,
+        seq: number,
+        overrides: { eventId?: string; withDedup?: boolean; result?: Record<string, unknown> | null } = {},
+      ) => {
+        const key = randomUUID();
+        const eventId = overrides.eventId ?? completionReceiptId(targetJobId, key);
+        if (overrides.withDedup !== false) {
+          await sql`INSERT INTO event_dedup (event_id, job_id) VALUES (${eventId}, ${targetJobId})`;
+        }
+        const payload: Record<string, unknown> = {
+          v: 1,
+          operation: "mark_job_done",
+          status: "persisted_deferred",
+          idempotency_key: key,
+          proposal_revision: 0,
+          attempt_id: targetAttemptId,
+          ...(overrides.result === null ? {} : {
+            result: overrides.result ?? {
+              statusCode: 200,
+              body: {
+                accepted: true,
+                operation: "mark_job_done",
+                receipt_ref: eventId,
+                receipt_status: "persisted_deferred",
+                proposal_revision: 0,
+              },
+            },
+          }),
+        };
+        await sql`
+          INSERT INTO events (job_id, attempt_id, event_id, job_seq, type, payload_json)
+          VALUES (${targetJobId}, ${targetAttemptId}, ${eventId}, ${seq}, 'control_receipt', ${sql.json(payload as never)})`;
+        return { key, eventId };
+      };
+
+      // 用例 1：当前 active Attempt 有权威未结算回执 → 保持 orphan 与 unknown 效果，显式补标。
       const deferredReconcileId = await insertJob("running");
-      const plainReconcileId = await insertJob("running");
       const deferredAttempt = await createAttempt(sql, deferredReconcileId, { agent_cli: "claude-code" });
       const deferredAttemptId = String(deferredAttempt.id);
-      await createAttempt(sql, plainReconcileId, { agent_cli: "claude-code" });
       await beginEffect(sql, deferredAttemptId, { effectId: "agent-run-1508", kind: "agent_run", replayPolicy: "never" });
       await beginEffect(sql, deferredAttemptId, { effectId: "gw-req-1508", kind: "gateway_model_request", replayPolicy: "never" });
-      const deferredReceiptId = randomUUID();
+      const { eventId: deferredReceiptId } = await insertAuthoritativeReceipt(deferredReconcileId, deferredAttemptId, 1);
+
+      // 用例 2：A/B 轮次隔离——旧 Attempt A 有有效回执，新 active Attempt B 未提交完成 → B 不得被补标。
+      const crossAttemptJobId = await insertJob("running");
+      const attemptA = await createAttempt(sql, crossAttemptJobId, { agent_cli: "claude-code" });
+      const attemptAId = String(attemptA.id);
+      await insertAuthoritativeReceipt(crossAttemptJobId, attemptAId, 1);
+      await sql`UPDATE job_attempts SET status = 'interrupted', phase = 'interrupted' WHERE id = ${attemptAId}`;
+      const attemptB = await createAttempt(sql, crossAttemptJobId, { agent_cli: "claude-code" });
+      const attemptBId = String(attemptB.id);
+
+      // 用例 3：无效回执负例（缺少接受结果 / 非确定性 event_id）→ 不得补标。
+      const invalidReceiptJobId = await insertJob("running");
+      const invalidAttempt = await createAttempt(sql, invalidReceiptJobId, { agent_cli: "claude-code" });
+      const invalidAttemptId = String(invalidAttempt.id);
+      await insertAuthoritativeReceipt(invalidReceiptJobId, invalidAttemptId, 1, { result: null });
+      await insertAuthoritativeReceipt(invalidReceiptJobId, invalidAttemptId, 2, { eventId: randomUUID() });
+
+      // 用例 4：同一 Attempt 已有对应 done 事件 → 已结算，不得再标「结算未完成」。
+      const settledDoneJobId = await insertJob("running");
+      const settledAttempt = await createAttempt(sql, settledDoneJobId, { agent_cli: "claude-code" });
+      const settledAttemptId = String(settledAttempt.id);
+      const { key: settledKey } = await insertAuthoritativeReceipt(settledDoneJobId, settledAttemptId, 1);
+      const settledDoneEventId = completionDoneEventId(settledDoneJobId, settledKey);
+      await sql`INSERT INTO event_dedup (event_id, job_id) VALUES (${settledDoneEventId}, ${settledDoneJobId})`;
       await sql`
         INSERT INTO events (job_id, attempt_id, event_id, job_seq, type, payload_json)
-        VALUES (
-          ${deferredReconcileId},
-          ${deferredAttemptId},
-          ${deferredReceiptId},
-          1,
-          'control_receipt',
-          ${sql.json({
-            v: 1,
-            operation: "mark_job_done",
-            status: "persisted_deferred",
-            idempotency_key: randomUUID(),
-            proposal_revision: 0,
-            attempt_id: deferredAttemptId,
-          } as never)}
-        )`;
+        VALUES (${settledDoneJobId}, ${settledAttemptId}, ${settledDoneEventId}, 2, 'done', ${sql.json({ summary: "settled" } as never)})`;
+
+      // 用例 5：普通 running Job（无完成回执）→ 保持原错误文案与 outcome。
+      const plainReconcileId = await insertJob("running");
+      await createAttempt(sql, plainReconcileId, { agent_cli: "claude-code" });
 
       const reconciled = await app.reconcileRunning();
-      assert.equal(reconciled.some((row) => String(row.id) === deferredReconcileId), true);
-      assert.equal(reconciled.some((row) => String(row.id) === plainReconcileId), true);
+      for (const id of [deferredReconcileId, crossAttemptJobId, invalidReceiptJobId, settledDoneJobId, plainReconcileId]) {
+        assert.equal(reconciled.some((row) => String(row.id) === id), true);
+      }
 
       const [deferredJobRow] = await sql`SELECT status, error FROM jobs WHERE id = ${deferredReconcileId}`;
       assert.equal(deferredJobRow.status, "orphan", "persisted_deferred 不得被 boot reconcile 伪造成 succeeded");
@@ -688,6 +817,18 @@ if (!testDatabaseUrl) {
         "未结算的外部效果必须保持 unknown，不得因 persisted_deferred 跳过未知效果保护",
       );
 
+      for (const [label, targetJobId, targetAttemptId] of [
+        ["cross-attempt B", crossAttemptJobId, attemptBId],
+        ["invalid receipt", invalidReceiptJobId, invalidAttemptId],
+        ["settled done", settledDoneJobId, settledAttemptId],
+      ] as const) {
+        const [jobRow] = await sql`SELECT status, error FROM jobs WHERE id = ${targetJobId}`;
+        assert.equal(jobRow.status, "orphan", `${label} must be orphan`);
+        assert.equal(jobRow.error, "调度器重启（执行中断）", `${label} must not be annotated as unsettled accepted completion`);
+        const [attemptRow] = await sql`SELECT outcome_json FROM job_attempts WHERE id = ${targetAttemptId}`;
+        assert.equal((attemptRow.outcome_json as Record<string, unknown>).completion_receipt_accepted, undefined, `${label} outcome must not set completion_receipt_accepted`);
+      }
+
       const [plainJobRow] = await sql`SELECT status, error FROM jobs WHERE id = ${plainReconcileId}`;
       assert.equal(plainJobRow.status, "orphan");
       assert.equal(plainJobRow.error, "调度器重启（执行中断）");
@@ -696,6 +837,7 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
       await sql`DELETE FROM findings WHERE project_id = ${projectId}`;
       await sql`DELETE FROM events WHERE job_id = ANY(${jobIds})`;
+      await sql`DELETE FROM event_dedup WHERE job_id = ANY(${jobIds})`;
       await sql`DELETE FROM jobs WHERE id = ANY(${jobIds})`;
       await sql`DELETE FROM canvases WHERE id = ${canvasId}`;
       await deleteProjectsLeavingAuditShells(sql, [projectId]);

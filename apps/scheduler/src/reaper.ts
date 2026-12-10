@@ -29,8 +29,11 @@ import { recoverNativeStatusSummaries } from "./domains/job-lifecycle/native-sta
  * - waiting_human：人工答复到期只登记 overdue，保留答复入口
  * - dangling human 投影：无类型/无目标/无处理入口的 open 节点 → expired
  *
- * #1508：各独立步骤做故障隔离，外置资源清理与 Reaper 主循环解耦，避免单步锁/超时/慢清理
- * 拖死整个收口循环；每步失败通过低基数 Prometheus 指标持续暴露。
+ * #1508：
+ * - 关键生命周期扫描（执行截止、租约孤儿、语义停摆、provision 超时）在独立守卫泳道运行，
+ *   不被挂起的前置恢复泵、慢清理队列、知识收口或容器/卷清理拖死，且不借 Promise.race 重入旧事务。
+ * - 后置单 Job 清理与画布收口按总时限分批推进，并按 jobId:terminal_at 去重，避免重复结算。
+ * - 每个关键扫描成功（含空批）独立刷新最近成功时间指标，失败按低基数原因暴露。
  */
 
 export type ReaperErrorReason = "lock_timeout" | "statement_timeout" | "deadlock" | "pool_or_connection" | "error";
@@ -64,7 +67,9 @@ export interface ReaperRuntimeStatus {
   lastFailure: { step: ReaperStepName; reason: ReaperErrorReason; atMs: number } | null;
 }
 
-const DEFAULT_REAPER_CLEANUP_TIMEOUT_MS = 30_000;
+const DEFAULT_REAPER_CLEANUP_TIMEOUT_MS = 5_000;
+const DEFAULT_REAPER_POST_REAP_BUDGET_MS = 15_000;
+const MAX_PROCESSED_POST_REAP_KEYS = 4_096;
 
 let reaperInFlight = false;
 let reaperConsecutiveFailures = 0;
@@ -92,6 +97,10 @@ export function resetReaperRuntimeStatusForTest(): void {
   setGauge("deepsonar_reaper_consecutive_failures", 0);
   setGauge("deepsonar_reaper_last_tick_timestamp_seconds", 0);
   setGauge("deepsonar_reaper_last_success_timestamp_seconds", 0);
+  setGauge("deepsonar_reaper_execution_timeout_last_success_timestamp_seconds", 0);
+  setGauge("deepsonar_reaper_lease_orphans_last_success_timestamp_seconds", 0);
+  setGauge("deepsonar_reaper_stalled_execution_last_success_timestamp_seconds", 0);
+  setGauge("deepsonar_reaper_provision_timeout_last_success_timestamp_seconds", 0);
 }
 
 /** 将 Reaper 内部错误归类为固定低基数枚举，供指标与告警使用（不透传原始错误文本）。 */
@@ -136,6 +145,17 @@ async function withReaperTimeout<T>(work: Promise<T>, timeoutMs: number, label: 
   }
 }
 
+export type ReaperTerminalStatus = "timeout" | "failed" | "orphan";
+type ReaperTerminalReason = "platform_stop" | "recovery_stop" | "timeout" | "provision_stuck" | "stalled" | "human_timeout" | "orphan";
+
+export interface PostReapWorkItem {
+  key: string;
+  job: Record<string, unknown>;
+  terminalStatus: ReaperTerminalStatus;
+  reason: ReaperTerminalReason;
+  isPlatformStop: boolean;
+}
+
 export interface ReaperDependencies {
   pumpCompletionRecoveries?: typeof pumpCompletionRecoveries;
   createLifecycle?: typeof createSqlJobLifecycleApplication;
@@ -143,7 +163,7 @@ export interface ReaperDependencies {
   stopPlatformBlockedHubs?: typeof stopPlatformBlockedHubs;
   destroySandbox?: (sandboxId: string) => Promise<void>;
   cleanupSharedAssets?: (jobId: string) => Promise<unknown>;
-  convergeTerminalJob?: (job: Record<string, unknown>, terminalStatus: "timeout" | "failed" | "orphan", isPlatformStop: boolean) => Promise<void>;
+  convergeTerminalJob?: (job: Record<string, unknown>, terminalStatus: ReaperTerminalStatus, isPlatformStop: boolean) => Promise<void>;
   releaseOrphanSandboxLeases?: typeof releaseOrphanSandboxLeases;
   reapExpiredDeviceLeases?: typeof reapExpiredDeviceLeases;
   reapExpiredHumanNodes?: typeof reapExpiredHumanNodes;
@@ -151,12 +171,13 @@ export interface ReaperDependencies {
   agentMode?: string;
   waitingHumanSec?: number;
   cleanupTimeoutMs?: number;
+  postReapBudgetMs?: number;
   now?: () => number;
 }
 
 async function defaultConvergeTerminalJob(
   j: Record<string, unknown>,
-  terminalStatus: "timeout" | "failed" | "orphan",
+  terminalStatus: ReaperTerminalStatus,
   isPlatformStop: boolean,
 ): Promise<void> {
   const jobId = j.id as string;
@@ -205,6 +226,194 @@ async function defaultConvergeTerminalJob(
   }
 }
 
+function makePostReapItem(
+  job: Record<string, unknown>,
+  terminalStatus: ReaperTerminalStatus,
+  reason: ReaperTerminalReason,
+  isPlatformStop: boolean,
+): PostReapWorkItem {
+  const jobId = String(job.id);
+  const terminalAt = String(job.terminal_at ?? "");
+  return {
+    key: `${jobId}:${terminalStatus}:${terminalAt}`,
+    job,
+    terminalStatus,
+    reason,
+    isPlatformStop,
+  };
+}
+
+function recordTerminalMetric(reason: ReaperTerminalReason): void {
+  if (reason === "orphan") inc("deepsonar_jobs_orphan_total");
+  else inc("deepsonar_jobs_failed_total", { reason });
+}
+
+function createStepRunner(now: () => number, failedSteps: ReaperStepFailure[]) {
+  return async <T>(
+    step: ReaperStepName,
+    work: () => Promise<T>,
+    fallback: T,
+    successGauge?: string,
+  ): Promise<T> => {
+    try {
+      const value = await work();
+      if (successGauge) setGauge(successGauge, Math.floor(now() / 1000));
+      return value;
+    } catch (error) {
+      const reason = classifyReaperError(error);
+      failedSteps.push({ step, reason });
+      reaperLastFailure = { step, reason, atMs: now() };
+      inc("deepsonar_reaper_step_failures_total", { step, reason });
+      console.error(`[reaper] step=${step} reason=${reason}:`, error instanceof Error ? error.message : error);
+      return fallback;
+    }
+  };
+}
+
+async function processPostReapItem(
+  item: PostReapWorkItem,
+  deps: {
+    destroySandbox: (sandboxId: string) => Promise<void>;
+    cleanupSharedAssets: (jobId: string) => Promise<unknown>;
+    convergeTerminalJob: (job: Record<string, unknown>, terminalStatus: ReaperTerminalStatus, isPlatformStop: boolean) => Promise<void>;
+    cleanupTimeoutMs: number;
+    skipExternalCleanup?: boolean;
+  },
+): Promise<void> {
+  const jobId = String(item.job.id);
+  const sandboxId = item.job.sandbox_id as string | null | undefined;
+  if (!deps.skipExternalCleanup) {
+    if (sandboxId) {
+      await withReaperTimeout(deps.destroySandbox(sandboxId), deps.cleanupTimeoutMs, `sandbox destroy ${sandboxId}`).catch((e) => {
+        inc("deepsonar_sandbox_cleanup_failed_total");
+        console.error(`[reaper] 沙箱回收失败 ${sandboxId}:`, e);
+      });
+    }
+    await withReaperTimeout(deps.cleanupSharedAssets(jobId), deps.cleanupTimeoutMs, `shared assets cleanup ${jobId}`).catch((e) => {
+      inc("deepsonar_shared_assets_cleanup_failed_total");
+      console.error(`[reaper] 共享资产卷回收失败 ${jobId}:`, e);
+    });
+  }
+  await deps.convergeTerminalJob(item.job, item.terminalStatus, item.isPlatformStop).catch((e) =>
+    console.error(`[reaper] terminal convergence failed for ${jobId}:`, e),
+  );
+}
+
+function recordCoreTickOutcome(now: () => number, failedSteps: ReaperStepFailure[]): void {
+  const finishedAtMs = now();
+  const finishedAtSec = Math.floor(finishedAtMs / 1000);
+  reaperLastTickAtMs = finishedAtMs;
+  setGauge("deepsonar_reaper_last_tick_timestamp_seconds", finishedAtSec);
+  if (failedSteps.length === 0) {
+    reaperConsecutiveFailures = 0;
+    reaperLastSuccessAtMs = finishedAtMs;
+    setGauge("deepsonar_reaper_consecutive_failures", 0);
+    setGauge("deepsonar_reaper_last_success_timestamp_seconds", finishedAtSec);
+    inc("deepsonar_reaper_ticks_total", { result: "ok" });
+  } else {
+    reaperConsecutiveFailures += 1;
+    setGauge("deepsonar_reaper_consecutive_failures", reaperConsecutiveFailures);
+    inc("deepsonar_reaper_ticks_total", { result: "partial_error" });
+    console.error("[reaper] tick finished with step failures", {
+      consecutiveFailures: reaperConsecutiveFailures,
+      failedSteps,
+    });
+  }
+}
+
+async function runCoreLifecycleScan(deps: ReaperDependencies = {}): Promise<{
+  timeouts: number;
+  orphans: number;
+  provisionStuck: number;
+  stalled: number;
+  humanTimeouts: number;
+  items: PostReapWorkItem[];
+  failedSteps: ReaperStepFailure[];
+}> {
+  const now = deps.now ?? Date.now;
+  const failedSteps: ReaperStepFailure[] = [];
+  const runStep = createStepRunner(now, failedSteps);
+  const lifecycle = deps.createLifecycle ? deps.createLifecycle() : createSqlJobLifecycleApplication();
+
+  const timedOut = await runStep(
+    "execution_timeout",
+    () => lifecycle.reapExecutionTimeout(),
+    [],
+    "deepsonar_reaper_execution_timeout_last_success_timestamp_seconds",
+  );
+  const orphaned = await runStep(
+    "lease_orphans",
+    () => lifecycle.reapLeaseOrphans(),
+    [],
+    "deepsonar_reaper_lease_orphans_last_success_timestamp_seconds",
+  );
+  const liveRules = await runStep(
+    "global_rules",
+    () => (deps.loadGlobalRules ? deps.loadGlobalRules() : globalRules(sql)),
+    null,
+  );
+  // provision 卡死（§8.3）与停滞扫描依赖 global_settings；读取失败时 fail-closed 跳过，
+  // 不伪造默认 stallSec，也不阻断已独立完成的执行截止与租约孤儿扫描。
+  const provisionStuck = liveRules
+    ? await runStep(
+      "provision_timeout",
+      () => lifecycle.reapProvisionTimeout(liveRules.provisionTimeoutSec),
+      [],
+      "deepsonar_reaper_provision_timeout_last_success_timestamp_seconds",
+    )
+    : [];
+  // #1181: whole-Job replay remains disabled until atomic Dispatcher admission is proven.
+  const stalled = liveRules
+    ? await runStep(
+      "stalled_execution",
+      () => lifecycle.reapStalledExecution(liveRules.stallSec),
+      [],
+      "deepsonar_reaper_stalled_execution_last_success_timestamp_seconds",
+    )
+    : [];
+  const waitingHumanSec = deps.waitingHumanSec ?? config.timeouts.waitingHumanSec;
+  const waitingHumanTimedOut = await runStep(
+    "waiting_human_timeout",
+    () => lifecycle.reapWaitingHumanTimeout(waitingHumanSec),
+    [],
+  );
+
+  const items: PostReapWorkItem[] = [
+    ...timedOut.map((j) => makePostReapItem(j as Record<string, unknown>, "timeout", "timeout", false)),
+    ...provisionStuck.map((j) => makePostReapItem(j as Record<string, unknown>, "failed", "provision_stuck", false)),
+    ...orphaned.map((j) => makePostReapItem(j as Record<string, unknown>, "orphan", "orphan", false)),
+    ...stalled.map((j) => makePostReapItem(j as Record<string, unknown>, "failed", "stalled", false)),
+    ...waitingHumanTimedOut.map((j) => makePostReapItem(j as Record<string, unknown>, "failed", "human_timeout", false)),
+  ];
+  for (const item of items) recordTerminalMetric(item.reason);
+
+  return {
+    timeouts: timedOut.length,
+    orphans: orphaned.length,
+    provisionStuck: provisionStuck.length,
+    stalled: stalled.length,
+    humanTimeouts: waitingHumanTimedOut.length,
+    items,
+    failedSteps,
+  };
+}
+
+function defaultCompletionRecoveryPumpArgs(recoveryCursor: string | null) {
+  return {
+    cursor: recoveryCursor,
+    wake: triggerCompletionRecovery,
+    stop: async (tx: typeof sql, job: Record<string, unknown>, request: { jobId: string; attemptId: string; reason: string; recoveryRef: string }) => {
+      // The pump already owns Canvas → Job → current Attempt and revalidates
+      // scope/deadline. Reuse lifecycle/effect/token truth in this transaction;
+      // pending effects become unknown, never a guessed safe settlement.
+      const stopped = await createSqlJobLifecycleApplication(tx).failExecution(request.jobId, request.attemptId, request.reason,
+        { reason: request.reason, recovery_ref: request.recoveryRef });
+      if (!stopped) return null;
+      return { ...job, ...stopped, status: "failed", error: request.reason };
+    },
+  };
+}
+
 export async function reapOnce(
   recoveryCursor: string | null = null,
   platformStopCursor: string | null = null,
@@ -225,66 +434,21 @@ export async function reapOnce(
 }> {
   const now = deps.now ?? Date.now;
   const failedSteps: ReaperStepFailure[] = [];
-  const runStep = async <T>(step: ReaperStepName, work: () => Promise<T>, fallback: T): Promise<T> => {
-    try {
-      return await work();
-    } catch (error) {
-      const reason = classifyReaperError(error);
-      failedSteps.push({ step, reason });
-      reaperLastFailure = { step, reason, atMs: now() };
-      inc("deepsonar_reaper_step_failures_total", { step, reason });
-      console.error(`[reaper] step=${step} reason=${reason}:`, error instanceof Error ? error.message : error);
-      return fallback;
-    }
-  };
+  const runStep = createStepRunner(now, failedSteps);
 
   reaperInFlight = true;
   setGauge("deepsonar_reaper_in_flight", 1);
   try {
+    const core = await runCoreLifecycleScan(deps);
+    failedSteps.push(...core.failedSteps);
+
     const runRecoveryPump = deps.pumpCompletionRecoveries ?? pumpCompletionRecoveries;
     const recovery = await runStep(
       "completion_recovery",
-      () => runRecoveryPump({
-        cursor: recoveryCursor,
-        wake: triggerCompletionRecovery,
-        stop: async (tx, job, request) => {
-          // The pump already owns Canvas → Job → current Attempt and revalidates
-          // scope/deadline. Reuse lifecycle/effect/token truth in this transaction;
-          // pending effects become unknown, never a guessed safe settlement.
-          const stopped = await createSqlJobLifecycleApplication(tx).failExecution(request.jobId, request.attemptId, request.reason,
-            { reason: request.reason, recovery_ref: request.recoveryRef });
-          if (!stopped) return null;
-          return { ...job, ...stopped, status: "failed", error: request.reason };
-        },
-      }),
+      () => runRecoveryPump(defaultCompletionRecoveryPumpArgs(recoveryCursor) as Parameters<typeof pumpCompletionRecoveries>[0]),
       { cursor: recoveryCursor, scanned: 0, woken: 0, failed: 0, stoppedJobs: [] as Record<string, unknown>[] },
     );
 
-    const lifecycle = deps.createLifecycle ? deps.createLifecycle() : createSqlJobLifecycleApplication();
-    const timedOut = await runStep("execution_timeout", () => lifecycle.reapExecutionTimeout(), []);
-    const liveRules = await runStep(
-      "global_rules",
-      () => (deps.loadGlobalRules ? deps.loadGlobalRules() : globalRules(sql)),
-      null,
-    );
-
-    // provision 卡死（§8.3）：claimed/provisioning 超过 provision 独立超时 → failed
-    // global_settings 读取失败时 fail-closed 跳过依赖规则的项，不阻断不依赖规则的租约/截止收口。
-    const provisionStuck = liveRules
-      ? await runStep("provision_timeout", () => lifecycle.reapProvisionTimeout(liveRules.provisionTimeoutSec), [])
-      : [];
-
-    const orphaned = await runStep("lease_orphans", () => lifecycle.reapLeaseOrphans(), []);
-    // #1181: whole-Job replay remains disabled until atomic Dispatcher admission is proven.
-    const stalled = liveRules
-      ? await runStep("stalled_execution", () => lifecycle.reapStalledExecution(liveRules.stallSec), [])
-      : [];
-    const waitingHumanSec = deps.waitingHumanSec ?? config.timeouts.waitingHumanSec;
-    const waitingHumanTimedOut = await runStep(
-      "waiting_human_timeout",
-      () => lifecycle.reapWaitingHumanTimeout(waitingHumanSec),
-      [],
-    );
     const runPlatformStops = deps.stopPlatformBlockedHubs ?? stopPlatformBlockedHubs;
     const platformStops = await runStep(
       "platform_blocked_hubs",
@@ -292,50 +456,39 @@ export async function reapOnce(
       { stoppedJobs: [] as Record<string, unknown>[], nextJobId: platformStopCursor },
     );
 
+    const recoveryItems = recovery.stoppedJobs.map((j) => makePostReapItem(j, "failed", "recovery_stop", false));
+    const platformItems = platformStops.stoppedJobs.map((j) => makePostReapItem(j, "failed", "platform_stop", true));
+    for (const item of [...recoveryItems, ...platformItems]) recordTerminalMetric(item.reason);
+
     const cleanupTimeoutMs = deps.cleanupTimeoutMs ?? DEFAULT_REAPER_CLEANUP_TIMEOUT_MS;
+    const postReapBudgetMs = deps.postReapBudgetMs ?? DEFAULT_REAPER_POST_REAP_BUDGET_MS;
     const destroySandbox = deps.destroySandbox ?? ((sandboxId: string) => runner.destroy({ sandboxId }));
     const cleanupSharedAssets = deps.cleanupSharedAssets
       ?? ((jobId: string) => cleanupSharedAssetsForJob({ jobId }, (assertCurrent) => sharedAssetsVolumeManager.removeForJob(jobId, undefined, assertCurrent)));
     const convergeTerminalJob = deps.convergeTerminalJob ?? defaultConvergeTerminalJob;
 
-    const recoveryStoppedIds = new Set(recovery.stoppedJobs.map((job) => String(job.id)));
-    const platformStoppedIds = new Set(platformStops.stoppedJobs.map((job) => String(job.id)));
-    for (const j of [...timedOut, ...provisionStuck, ...orphaned, ...stalled, ...waitingHumanTimedOut, ...recovery.stoppedJobs, ...platformStops.stoppedJobs]) {
-      const jobId = j.id as string;
-      const sandboxId = j.sandbox_id as string | null | undefined;
-      if (sandboxId) {
-        await withReaperTimeout(destroySandbox(sandboxId), cleanupTimeoutMs, `sandbox destroy ${sandboxId}`).catch((e) => {
-          inc("deepsonar_sandbox_cleanup_failed_total");
-          console.error(`[reaper] 沙箱回收失败 ${sandboxId}:`, e);
-        });
-      }
-      await withReaperTimeout(cleanupSharedAssets(jobId), cleanupTimeoutMs, `shared assets cleanup ${jobId}`).catch((e) => {
-        inc("deepsonar_shared_assets_cleanup_failed_total");
-        console.error(`[reaper] 共享资产卷回收失败 ${jobId}:`, e);
+    const postReapDeadline = Number.isFinite(postReapBudgetMs) && postReapBudgetMs > 0
+      ? now() + postReapBudgetMs
+      : Number.POSITIVE_INFINITY;
+    const seenKeys = new Set<string>();
+    for (const item of [...core.items, ...recoveryItems, ...platformItems]) {
+      if (seenKeys.has(item.key)) continue;
+      seenKeys.add(item.key);
+      const remainingMs = postReapDeadline - now();
+      const skipExternalCleanup = remainingMs <= 0;
+      const itemTimeoutMs = skipExternalCleanup ? 0 : Math.min(cleanupTimeoutMs, Math.max(1, remainingMs));
+      await processPostReapItem(item, {
+        destroySandbox,
+        cleanupSharedAssets,
+        convergeTerminalJob,
+        cleanupTimeoutMs: itemTimeoutMs,
+        skipExternalCleanup,
       });
-      // §13.1 指标：终局原因计数
-      const isTimeout = timedOut.some((x) => x.id === jobId);
-      const isProvision = provisionStuck.some((x) => x.id === jobId);
-      const isStalled = stalled.some((x) => x.id === jobId);
-      const isHumanTimeout = waitingHumanTimedOut.some((x) => x.id === jobId);
-      const isRecoveryStop = recoveryStoppedIds.has(jobId);
-      const isPlatformStop = platformStoppedIds.has(jobId);
-      if (isPlatformStop) inc("deepsonar_jobs_failed_total", { reason: "platform_stop" });
-      else if (isRecoveryStop) inc("deepsonar_jobs_failed_total", { reason: "recovery_stop" });
-      else if (isTimeout) inc("deepsonar_jobs_failed_total", { reason: "timeout" });
-      else if (isProvision) inc("deepsonar_jobs_failed_total", { reason: "provision_stuck" });
-      else if (isStalled) inc("deepsonar_jobs_failed_total", { reason: "stalled" });
-      else if (isHumanTimeout) inc("deepsonar_jobs_failed_total", { reason: "human_timeout" });
-      else inc("deepsonar_jobs_orphan_total");
-      const terminalStatus = isTimeout ? "timeout" : isProvision || isStalled || isHumanTimeout || isRecoveryStop || isPlatformStop ? "failed" : "orphan";
-      await convergeTerminalJob(j as Record<string, unknown>, terminalStatus, isPlatformStop).catch((e) =>
-        console.error(`[reaper] terminal convergence failed for ${jobId}:`, e),
-      );
     }
 
     const releasedLeases = await runStep(
       "orphan_sandbox_leases",
-      () => (deps.releaseOrphanSandboxLeases ?? releaseOrphanSandboxLeases)(),
+      () => (deps.releaseOrphanSandboxLeases ? deps.releaseOrphanSandboxLeases() : releaseOrphanSandboxLeases()),
       0,
     );
     if (releasedLeases > 0) {
@@ -346,7 +499,7 @@ export async function reapOnce(
     // 由 broker 自身租约 TTL 与下一次 reap 继续收敛。
     const expiredDeviceLeases = await runStep(
       "device_leases",
-      () => (deps.reapExpiredDeviceLeases ?? reapExpiredDeviceLeases)(),
+      () => (deps.reapExpiredDeviceLeases ? deps.reapExpiredDeviceLeases() : reapExpiredDeviceLeases()),
       0,
     );
     if (expiredDeviceLeases > 0) {
@@ -355,7 +508,7 @@ export async function reapOnce(
 
     const expiredHumanNodes = await runStep(
       "human_nodes",
-      () => (deps.reapExpiredHumanNodes ?? reapExpiredHumanNodes)(),
+      () => (deps.reapExpiredHumanNodes ? deps.reapExpiredHumanNodes() : reapExpiredHumanNodes()),
       0,
     );
     if ((deps.agentMode ?? config.runtime.agentMode) === "real") {
@@ -369,32 +522,14 @@ export async function reapOnce(
       console.warn(`[reaper] 收口 ${expiredHumanNodes} 个 dangling human 节点`);
     }
 
-    const finishedAtMs = now();
-    const finishedAtSec = Math.floor(finishedAtMs / 1000);
-    reaperLastTickAtMs = finishedAtMs;
-    setGauge("deepsonar_reaper_last_tick_timestamp_seconds", finishedAtSec);
-    if (failedSteps.length === 0) {
-      reaperConsecutiveFailures = 0;
-      reaperLastSuccessAtMs = finishedAtMs;
-      setGauge("deepsonar_reaper_consecutive_failures", 0);
-      setGauge("deepsonar_reaper_last_success_timestamp_seconds", finishedAtSec);
-      inc("deepsonar_reaper_ticks_total", { result: "ok" });
-    } else {
-      reaperConsecutiveFailures += 1;
-      setGauge("deepsonar_reaper_consecutive_failures", reaperConsecutiveFailures);
-      inc("deepsonar_reaper_ticks_total", { result: "partial_error" });
-      console.error("[reaper] tick finished with step failures", {
-        consecutiveFailures: reaperConsecutiveFailures,
-        failedSteps,
-      });
-    }
+    recordCoreTickOutcome(now, failedSteps);
 
     return {
-      timeouts: timedOut.length,
-      orphans: orphaned.length,
-      provisionStuck: provisionStuck.length,
-      stalled: stalled.length,
-      humanTimeouts: waitingHumanTimedOut.length,
+      timeouts: core.timeouts,
+      orphans: core.orphans,
+      provisionStuck: core.provisionStuck,
+      stalled: core.stalled,
+      humanTimeouts: core.humanTimeouts,
       expiredHumanNodes,
       recoveryStops: recovery.stoppedJobs.length,
       recoveryWakes: recovery.woken,
@@ -409,31 +544,213 @@ export async function reapOnce(
   }
 }
 
-export interface StartReaperDependencies {
+export interface StartReaperDependencies extends ReaperDependencies {
   intervalMs?: number;
-  reap?: typeof reapOnce;
   recoverKnowledgeCloseouts?: (cursor: string | null) => Promise<{ nextCursor: string | null }>;
   shouldCleanup?: () => boolean;
   cleanupResources?: typeof cleanupManagedResourcesOnce;
 }
 
 export function startReaper(deps: StartReaperDependencies = {}) {
-  let reapRunning = false;
+  let coreScanRunning = false;
+  let postReapRunning = false;
+  let recoveryPumpRunning = false;
+  let auxiliaryRunning = false;
   let cleanupRunning = false;
   let stopped = false;
+
   let recoveryCursor: string | null = null;
   let platformStopCursor: string | null = null;
   let knowledgeCloseoutCursor: string | null = null;
-  const runReap = deps.reap ?? reapOnce;
+
+  const pendingPostReap = new Map<string, PostReapWorkItem>();
+  const completedPostReapKeys = new Set<string>();
+
+  const now = deps.now ?? Date.now;
+  const cleanupTimeoutMs = deps.cleanupTimeoutMs ?? DEFAULT_REAPER_CLEANUP_TIMEOUT_MS;
+  const postReapBudgetMs = deps.postReapBudgetMs ?? DEFAULT_REAPER_POST_REAP_BUDGET_MS;
+  const destroySandbox = deps.destroySandbox ?? ((sandboxId: string) => runner.destroy({ sandboxId }));
+  const cleanupSharedAssets = deps.cleanupSharedAssets
+    ?? ((jobId: string) => cleanupSharedAssetsForJob({ jobId }, (assertCurrent) => sharedAssetsVolumeManager.removeForJob(jobId, undefined, assertCurrent)));
+  const convergeTerminalJob = deps.convergeTerminalJob ?? defaultConvergeTerminalJob;
+  const runRecoveryPump = deps.pumpCompletionRecoveries ?? pumpCompletionRecoveries;
+  const runPlatformStops = deps.stopPlatformBlockedHubs ?? stopPlatformBlockedHubs;
   const runKnowledgeCloseouts = deps.recoverKnowledgeCloseouts
     ?? ((cursor: string | null) => recoverTaskKnowledgeCloseouts(sql, cursor));
   const shouldCleanup = deps.shouldCleanup ?? (() => shouldCleanupManagedResources(config.runtime));
   const runCleanup = deps.cleanupResources ?? cleanupManagedResourcesOnce;
   const intervalMs = deps.intervalMs ?? config.timeouts.reaperIntervalSec * 1000;
 
+  const enqueuePostReap = (items: readonly PostReapWorkItem[]) => {
+    for (const item of items) {
+      if (completedPostReapKeys.has(item.key) || pendingPostReap.has(item.key)) continue;
+      pendingPostReap.set(item.key, item);
+    }
+  };
+
+  const rememberCompletedPostReap = (key: string) => {
+    completedPostReapKeys.add(key);
+    if (completedPostReapKeys.size > MAX_PROCESSED_POST_REAP_KEYS) {
+      const oldest = completedPostReapKeys.values().next().value;
+      if (oldest !== undefined) completedPostReapKeys.delete(oldest);
+    }
+  };
+
+  const kickPostReapDrain = () => {
+    if (stopped || postReapRunning || pendingPostReap.size === 0) return;
+    postReapRunning = true;
+    void (async () => {
+      const deadline = Number.isFinite(postReapBudgetMs) && postReapBudgetMs > 0
+        ? now() + postReapBudgetMs
+        : Number.POSITIVE_INFINITY;
+      while (!stopped && pendingPostReap.size > 0) {
+        const remainingMs = deadline - now();
+        if (remainingMs <= 0) break;
+        const first = pendingPostReap.entries().next().value as [string, PostReapWorkItem] | undefined;
+        if (!first) break;
+        const [key, item] = first;
+        pendingPostReap.delete(key);
+        rememberCompletedPostReap(key);
+        const itemTimeoutMs = Math.min(cleanupTimeoutMs, Math.max(1, remainingMs));
+        await processPostReapItem(item, {
+          destroySandbox,
+          cleanupSharedAssets,
+          convergeTerminalJob,
+          cleanupTimeoutMs: itemTimeoutMs,
+        });
+      }
+    })()
+      .catch((e) => console.error("[reaper] post-reap drain failed:", e))
+      .finally(() => {
+        postReapRunning = false;
+      });
+  };
+
   const timer = setInterval(() => {
     if (stopped) return;
-    // #1508：容器/卷清理在独立并发守卫下运行，绝不占住 reapRunning 锁导致超时/租约收口饿死。
+
+    // 泳道 1（最高优先）：关键生命周期扫描，绝不被前置恢复泵、慢清理队列或知识收口阻断。
+    if (coreScanRunning) {
+      inc("deepsonar_reaper_skipped_ticks_total");
+      console.warn("[reaper] previous core scan still in flight; skipping scheduled core scan");
+    } else {
+      coreScanRunning = true;
+      reaperInFlight = true;
+      setGauge("deepsonar_reaper_in_flight", 1);
+      void (async () => {
+        const core = await runCoreLifecycleScan(deps);
+        enqueuePostReap(core.items);
+        kickPostReapDrain();
+        recordCoreTickOutcome(now, core.failedSteps);
+        if (core.timeouts + core.orphans + core.provisionStuck + core.stalled + core.humanTimeouts > 0) {
+          console.log("[reaper]", {
+            timeouts: core.timeouts,
+            orphans: core.orphans,
+            provisionStuck: core.provisionStuck,
+            stalled: core.stalled,
+            humanTimeouts: core.humanTimeouts,
+          });
+        }
+      })()
+        .catch((e) => {
+          const reason = classifyReaperError(e);
+          reaperConsecutiveFailures += 1;
+          setGauge("deepsonar_reaper_consecutive_failures", reaperConsecutiveFailures);
+          inc("deepsonar_reaper_step_failures_total", { step: "tick", reason });
+          inc("deepsonar_reaper_ticks_total", { result: "error" });
+          console.error(`[reaper] core scan failed (reason=${reason}):`, e);
+        })
+        .finally(() => {
+          coreScanRunning = false;
+          reaperInFlight = false;
+          setGauge("deepsonar_reaper_in_flight", 0);
+        });
+    }
+
+    // 泳道 2：有界总时限的后置清理与画布收口队列（跨 tick 分批推进，不阻塞核心扫描）。
+    kickPostReapDrain();
+
+    // 泳道 3：完成恢复泵（独立守卫；挂起时不重入自身，也不阻断泳道 1 的截止/租约/停摆扫描）。
+    if (!recoveryPumpRunning) {
+      recoveryPumpRunning = true;
+      void (async () => {
+        const recovery = await runRecoveryPump(defaultCompletionRecoveryPumpArgs(recoveryCursor) as Parameters<typeof pumpCompletionRecoveries>[0]);
+        recoveryCursor = recovery.cursor;
+        const recoveryItems = recovery.stoppedJobs.map((j) => makePostReapItem(j, "failed", "recovery_stop", false));
+        for (const item of recoveryItems) recordTerminalMetric(item.reason);
+        enqueuePostReap(recoveryItems);
+        kickPostReapDrain();
+      })()
+        .catch((e) => {
+          const reason = classifyReaperError(e);
+          reaperLastFailure = { step: "completion_recovery", reason, atMs: now() };
+          inc("deepsonar_reaper_step_failures_total", { step: "completion_recovery", reason });
+          console.error(`[reaper] step=completion_recovery reason=${reason}:`, e instanceof Error ? e.message : e);
+        })
+        .finally(() => {
+          recoveryPumpRunning = false;
+        });
+    }
+
+    // 泳道 4：平台阻断 Hub、租约/设备/human 节点巡检、原生摘要恢复与任务知识收口（独立守卫）。
+    if (!auxiliaryRunning) {
+      auxiliaryRunning = true;
+      void (async () => {
+        const auxFailures: ReaperStepFailure[] = [];
+        const runAux = createStepRunner(now, auxFailures);
+        const platformStops = await runAux(
+          "platform_blocked_hubs",
+          () => runPlatformStops({ afterJobId: platformStopCursor }),
+          { stoppedJobs: [] as Record<string, unknown>[], nextJobId: platformStopCursor },
+        );
+        platformStopCursor = platformStops.nextJobId;
+        const platformItems = platformStops.stoppedJobs.map((j) => makePostReapItem(j, "failed", "platform_stop", true));
+        for (const item of platformItems) recordTerminalMetric(item.reason);
+        enqueuePostReap(platformItems);
+        kickPostReapDrain();
+
+        const releasedLeases = await runAux(
+          "orphan_sandbox_leases",
+          () => (deps.releaseOrphanSandboxLeases ? deps.releaseOrphanSandboxLeases() : releaseOrphanSandboxLeases()),
+          0,
+        );
+        if (releasedLeases > 0) console.warn(`[reaper] 回收 ${releasedLeases} 条终态/缺失 Job 的沙箱租约`);
+
+        const expiredDeviceLeases = await runAux(
+          "device_leases",
+          () => (deps.reapExpiredDeviceLeases ? deps.reapExpiredDeviceLeases() : reapExpiredDeviceLeases()),
+          0,
+        );
+        if (expiredDeviceLeases > 0) console.warn(`[reaper] 回收 ${expiredDeviceLeases} 条过期设备租约`);
+
+        const expiredHumanNodes = await runAux(
+          "human_nodes",
+          () => (deps.reapExpiredHumanNodes ? deps.reapExpiredHumanNodes() : reapExpiredHumanNodes()),
+          0,
+        );
+        if (expiredHumanNodes > 0) console.warn(`[reaper] 收口 ${expiredHumanNodes} 个 dangling human 节点`);
+
+        if ((deps.agentMode ?? config.runtime.agentMode) === "real") {
+          await runAux(
+            "native_status_recovery",
+            () => (deps.recoverNativeStatusSummaries ? deps.recoverNativeStatusSummaries() : recoverNativeStatusSummaries(sql)),
+            undefined,
+          );
+        }
+
+        const closeout = await runAux(
+          "knowledge_closeout",
+          () => runKnowledgeCloseouts(knowledgeCloseoutCursor),
+          { nextCursor: knowledgeCloseoutCursor },
+        );
+        knowledgeCloseoutCursor = closeout.nextCursor;
+      })()
+        .finally(() => {
+          auxiliaryRunning = false;
+        });
+    }
+
+    // 泳道 5：容器/卷期望状态清理（独立并发守卫）。
     if (shouldCleanup() && !cleanupRunning) {
       cleanupRunning = true;
       void runCleanup()
@@ -447,40 +764,6 @@ export function startReaper(deps: StartReaperDependencies = {}) {
           cleanupRunning = false;
         });
     }
-
-    if (reapRunning) {
-      inc("deepsonar_reaper_skipped_ticks_total");
-      console.warn("[reaper] previous tick still in flight; skipping scheduled tick");
-      return;
-    }
-    reapRunning = true;
-    void (async () => {
-      const result = await runReap(recoveryCursor, platformStopCursor);
-      recoveryCursor = result.recoveryCursor;
-      platformStopCursor = result.platformStopCursor;
-      knowledgeCloseoutCursor = await runKnowledgeCloseouts(knowledgeCloseoutCursor)
-        .then((batch) => batch.nextCursor)
-        .catch((e) => {
-          const reason = classifyReaperError(e);
-          inc("deepsonar_reaper_step_failures_total", { step: "knowledge_closeout", reason });
-          console.warn(`[task-knowledge-closeout] recovery scan deferred (reason=${reason})`);
-          return knowledgeCloseoutCursor;
-        });
-      if (result.timeouts + result.orphans + result.provisionStuck + result.stalled + result.humanTimeouts + result.expiredHumanNodes + result.recoveryStops + result.recoveryWakes + result.platformStops > 0) {
-        console.log("[reaper]", result);
-      }
-    })()
-      .catch((e) => {
-        const reason = classifyReaperError(e);
-        reaperConsecutiveFailures += 1;
-        setGauge("deepsonar_reaper_consecutive_failures", reaperConsecutiveFailures);
-        inc("deepsonar_reaper_step_failures_total", { step: "tick", reason });
-        inc("deepsonar_reaper_ticks_total", { result: "error" });
-        console.error(`[reaper] tick failed (reason=${reason}):`, e);
-      })
-      .finally(() => {
-        reapRunning = false;
-      });
   }, intervalMs);
   return () => {
     stopped = true;

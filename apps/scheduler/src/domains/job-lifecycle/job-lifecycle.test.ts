@@ -7,6 +7,7 @@ import {
   createSqlJobLifecycleApplication,
   type JobTransitionRequest,
 } from "./application.js";
+import { completionReceiptId } from "../event-ingestion/completion-receipt.js";
 import { registerProvisionCancellation } from "../job-attempt/index.js";
 import {
   JOB_STATUSES,
@@ -327,7 +328,7 @@ test("reapStalledExecution casts interpolated stall seconds to int before * inte
   );
 });
 
-test("#1508 Reaper SQL queries use bounded FOR UPDATE SKIP LOCKED batches to prevent single-row lock starvation", async () => {
+test("#1508 Reaper SQL queries use bounded FOR UPDATE SKIP LOCKED batches on execution/lease/stall while keeping #1315 lock wait on provision", async () => {
   const queries: string[] = [];
   const db = Object.assign(
     ((strings: TemplateStringsArray) => {
@@ -350,58 +351,138 @@ test("#1508 Reaper SQL queries use bounded FOR UPDATE SKIP LOCKED batches to pre
   assert.ok(timeoutSql && /FOR UPDATE OF jobs SKIP LOCKED/i.test(timeoutSql) && /LIMIT/i.test(timeoutSql));
   assert.ok(orphanSql && /FOR UPDATE OF jobs SKIP LOCKED/i.test(orphanSql) && /LIMIT/i.test(orphanSql));
   assert.ok(stallSql && /FOR UPDATE OF jobs SKIP LOCKED/i.test(stallSql) && /LIMIT/i.test(stallSql));
-  assert.ok(provisionSelects.length >= 2 && provisionSelects.every((q) => /FOR UPDATE OF j SKIP LOCKED/i.test(q)));
+  assert.ok(provisionSelects.length >= 2 && provisionSelects.every((q) => /FOR UPDATE OF j\b/i.test(q) && !/SKIP LOCKED/i.test(q)));
 });
 
-test("#1508 reconcileRunning records unsettled persisted_deferred completion receipt without fabricating succeeded", async () => {
-  const receiptEventId = "92676922-1111-5222-a333-444444444444";
+test("#1508 reconcileRunning validates Attempt-scoped authoritative persisted_deferred receipt and rejects forged/settled receipts", async () => {
   const jobId = "94ca0d9c-1111-4222-8333-444444444444";
   const attemptId = "aaaaaaaa-1111-4222-8333-444444444444";
-  let updatedError: string | null = null;
-  let attemptOutcome: Record<string, unknown> | null = null;
+  const idempotencyKey = "bbbbbbbb-1111-4222-8333-444444444444";
+  const validReceiptId = completionReceiptId(jobId, idempotencyKey);
 
-  const db = Object.assign(
-    ((strings: TemplateStringsArray, ...values: unknown[]) => {
-      const query = strings.join("?").replace(/\s+/gu, " ").trim();
-      if (query.includes("UPDATE jobs SET status = 'orphan'")) {
-        return [{ id: jobId, sandbox_id: null, type: "audit", canvas_id: null, project_id: "p1", priority: 0, error: "调度器重启（执行中断）", agent_snapshot_json: {} }];
-      }
-      if (query.includes("FROM events WHERE job_id = ? AND type = 'done'")) return [];
-      if (query.includes("payload_json->>'status' = 'persisted_deferred'")) {
-        return [{ event_id: receiptEventId, attempt_id: attemptId }];
-      }
-      if (query.includes("UPDATE jobs SET error = COALESCE(error, '') || ?")) {
-        updatedError = `调度器重启（执行中断）${String(values[0])}`;
-        return [{ error: updatedError }];
-      }
-      if (query.includes("SELECT * FROM job_attempts WHERE job_id = ? AND status = 'active'")) {
-        return [{
-          id: attemptId, job_id: jobId, attempt_no: 1, status: "active", phase: "agent.effect_pending",
-          sandbox_id: null, session_id: null, state_json: { version: 1, attempt_id: attemptId, job_id: jobId, attempt_no: 1, phase: "agent.effect_pending", replay_policy: "never", cancel_requested: false, current_effect_id: "run-1", sandbox_id: null, session_id: null, session_file: null, resource_labels: {}, snapshot_identity: {}, outcome: {} },
-        }];
-      }
-      if (query.includes("UPDATE job_attempts SET status = ?")) {
-        attemptOutcome = values[3] as Record<string, unknown>;
-        return [{ id: attemptId, status: "orphan" }];
-      }
-      return [];
-    }) as unknown as typeof sql,
-    { json: (value: unknown) => value },
-  );
+  const runCase = async (scenario: {
+    receiptRow: Record<string, unknown> | null;
+    doneExists?: boolean;
+  }) => {
+    let updatedError: string | null = null;
+    let attemptOutcome: Record<string, unknown> | null = null;
+    const db = Object.assign(
+      ((strings: TemplateStringsArray, ...values: unknown[]) => {
+        const query = strings.join("?").replace(/\s+/gu, " ").trim();
+        if (query.includes("UPDATE jobs SET status = 'orphan'")) {
+          return [{ id: jobId, sandbox_id: null, type: "audit", canvas_id: null, project_id: "p1", priority: 0, error: "调度器重启（执行中断）", agent_snapshot_json: {} }];
+        }
+        if (query.includes("SELECT id FROM job_attempts WHERE job_id = ? AND status = 'active'")) {
+          return [{ id: attemptId }];
+        }
+        if (query.includes("JOIN event_dedup d ON d.event_id = e.event_id")) {
+          return scenario.receiptRow ? [scenario.receiptRow] : [];
+        }
+        if (query.includes("FROM events WHERE job_id = ? AND type = 'done'")) {
+          return scenario.doneExists ? [{ present: 1 }] : [];
+        }
+        if (query.includes("UPDATE jobs SET error = COALESCE(error, '') || ?")) {
+          updatedError = `调度器重启（执行中断）${String(values[0])}`;
+          return [{ error: updatedError }];
+        }
+        if (query.includes("SELECT * FROM job_attempts WHERE job_id = ? AND status = 'active'")) {
+          return [{
+            id: attemptId, job_id: jobId, attempt_no: 1, status: "active", phase: "agent.effect_pending",
+            sandbox_id: null, session_id: null, state_json: { version: 1, attempt_id: attemptId, job_id: jobId, attempt_no: 1, phase: "agent.effect_pending", replay_policy: "never", cancel_requested: false, current_effect_id: "run-1", sandbox_id: null, session_id: null, session_file: null, resource_labels: {}, snapshot_identity: {}, outcome: {} },
+          }];
+        }
+        if (query.includes("UPDATE job_attempts SET status = ?")) {
+          // values: [nextStatus, state_json, outcome_json, safeError, attempt.id]
+          attemptOutcome = values[2] as Record<string, unknown>;
+          return [{ id: attemptId, status: "orphan" }];
+        }
+        return [];
+      }) as unknown as typeof sql,
+      { json: (value: unknown) => value },
+    );
+    const rows = await createSqlJobLifecycleApplication(db).reconcileRunning();
+    return { rows, updatedError, attemptOutcome };
+  };
 
-  const app = createSqlJobLifecycleApplication(db);
-  const rows = await app.reconcileRunning();
-  assert.equal(rows.length, 1);
-  assert.match(String(updatedError), /完成回执已接受但结算未完成/);
-  assert.match(String(updatedError), new RegExp(receiptEventId));
-  assert.equal(rows[0]?.error, updatedError);
-  assert.deepEqual(attemptOutcome, {
+  // 1. Valid authoritative receipt bound to active Attempt -> annotated without fabricating succeeded.
+  const valid = await runCase({
+    receiptRow: {
+      event_id: validReceiptId,
+      attempt_id: attemptId,
+      payload_json: {
+        v: 1,
+        operation: "mark_job_done",
+        idempotency_key: idempotencyKey,
+        status: "persisted_deferred",
+        attempt_id: attemptId,
+        result: { statusCode: 200, body: { accepted: true } },
+      },
+    },
+  });
+  assert.equal(valid.rows.length, 1);
+  assert.match(String(valid.updatedError), /完成回执已接受但结算未完成/);
+  assert.match(String(valid.updatedError), new RegExp(validReceiptId));
+  assert.equal(valid.rows[0]?.error, valid.updatedError);
+  assert.deepEqual(valid.attemptOutcome, {
     reason: "scheduler_restart",
     result: "执行上下文丢失",
     completion_receipt_accepted: true,
     completion_settlement_status: "unsettled",
-    accepted_completion_receipt_ref: receiptEventId,
+    accepted_completion_receipt_ref: validReceiptId,
   });
+
+  // 2. Forged/non-deterministic event_id or missing accepted result -> ignored.
+  const forgedId = await runCase({
+    receiptRow: {
+      event_id: "99999999-1111-4222-8333-444444444444",
+      attempt_id: attemptId,
+      payload_json: {
+        v: 1,
+        operation: "mark_job_done",
+        idempotency_key: idempotencyKey,
+        status: "persisted_deferred",
+        attempt_id: attemptId,
+        result: { statusCode: 200, body: { accepted: true } },
+      },
+    },
+  });
+  assert.equal(forgedId.updatedError, null);
+  assert.deepEqual(forgedId.attemptOutcome, { reason: "scheduler_restart", result: "执行上下文丢失" });
+
+  const missingResult = await runCase({
+    receiptRow: {
+      event_id: validReceiptId,
+      attempt_id: attemptId,
+      payload_json: {
+        v: 1,
+        operation: "mark_job_done",
+        idempotency_key: idempotencyKey,
+        status: "persisted_deferred",
+        attempt_id: attemptId,
+      },
+    },
+  });
+  assert.equal(missingResult.updatedError, null);
+  assert.deepEqual(missingResult.attemptOutcome, { reason: "scheduler_restart", result: "执行上下文丢失" });
+
+  // 3. Same Attempt already has a done event -> not marked unsettled.
+  const settled = await runCase({
+    doneExists: true,
+    receiptRow: {
+      event_id: validReceiptId,
+      attempt_id: attemptId,
+      payload_json: {
+        v: 1,
+        operation: "mark_job_done",
+        idempotency_key: idempotencyKey,
+        status: "persisted_deferred",
+        attempt_id: attemptId,
+        result: { statusCode: 200, body: { accepted: true } },
+      },
+    },
+  });
+  assert.equal(settled.updatedError, null);
+  assert.deepEqual(settled.attemptOutcome, { reason: "scheduler_restart", result: "执行上下文丢失" });
 });
 
 test("lock-order contract keeps Canvas-aware event ingress out of Job-first transactions", () => {

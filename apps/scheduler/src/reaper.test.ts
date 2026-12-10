@@ -39,6 +39,7 @@ function baseDeps(overrides: Partial<ReaperDependencies> = {}): ReaperDependenci
     agentMode: "fake",
     waitingHumanSec: 1800,
     cleanupTimeoutMs: 500,
+    postReapBudgetMs: 5_000,
     ...overrides,
   };
 }
@@ -54,7 +55,7 @@ test("#1508 classifyReaperError maps lock, statement timeout, deadlock, and pool
   assert.equal(classifyReaperError(new Error("unexpected domain error")), "error");
 });
 
-test("#1508 step failures in earlier phases do not starve execution timeout, lease orphan, or stall reaping", async () => {
+test("#1508 step failures in other phases do not starve execution timeout, lease orphan, or stall reaping and track per-scan freshness", async () => {
   resetReaperRuntimeStatusForTest();
   let tickTime = 1_700_000_000_000;
   const converged: Array<{ id: string; status: string }> = [];
@@ -87,8 +88,8 @@ test("#1508 step failures in earlier phases do not starve execution timeout, lea
   assert.equal(first.provisionStuck, 0);
   assert.equal(first.recoveryCursor, "42", "failed recovery pump preserves prior cursor");
   assert.deepEqual(first.failedSteps, [
-    { step: "completion_recovery", reason: "statement_timeout" },
     { step: "provision_timeout", reason: "lock_timeout" },
+    { step: "completion_recovery", reason: "statement_timeout" },
   ]);
   assert.deepEqual(converged, [
     { id: "job-timeout", status: "timeout" },
@@ -99,18 +100,29 @@ test("#1508 step failures in earlier phases do not starve execution timeout, lea
   assert.equal(getProcessGauge("deepsonar_reaper_in_flight"), 0);
   assert.equal(getProcessGauge("deepsonar_reaper_last_tick_timestamp_seconds"), 1_700_000_000);
   assert.equal(getProcessGauge("deepsonar_reaper_last_success_timestamp_seconds"), 0);
-  assert.equal(reaperRuntimeStatus().lastFailure?.step, "provision_timeout");
-  assert.equal(reaperRuntimeStatus().lastFailure?.reason, "lock_timeout");
+  // Succeeded scans record freshness; failed provision scan remains 0.
+  assert.equal(getProcessGauge("deepsonar_reaper_execution_timeout_last_success_timestamp_seconds"), 1_700_000_000);
+  assert.equal(getProcessGauge("deepsonar_reaper_lease_orphans_last_success_timestamp_seconds"), 1_700_000_000);
+  assert.equal(getProcessGauge("deepsonar_reaper_stalled_execution_last_success_timestamp_seconds"), 1_700_000_000);
+  assert.equal(getProcessGauge("deepsonar_reaper_provision_timeout_last_success_timestamp_seconds"), 0);
+  assert.equal(reaperRuntimeStatus().lastFailure?.step, "completion_recovery");
+  assert.equal(reaperRuntimeStatus().lastFailure?.reason, "statement_timeout");
 
+  // Empty successful tick advances all per-scan freshness timestamps and resets consecutive failures.
   tickTime = 1_700_000_030_000;
   const second = await reapOnce(null, null, baseDeps({ now: () => tickTime }));
   assert.deepEqual(second.failedSteps, []);
   assert.equal(getProcessGauge("deepsonar_reaper_consecutive_failures"), 0);
   assert.equal(getProcessGauge("deepsonar_reaper_last_success_timestamp_seconds"), 1_700_000_030);
+  assert.equal(getProcessGauge("deepsonar_reaper_execution_timeout_last_success_timestamp_seconds"), 1_700_000_030);
+  assert.equal(getProcessGauge("deepsonar_reaper_lease_orphans_last_success_timestamp_seconds"), 1_700_000_030);
+  assert.equal(getProcessGauge("deepsonar_reaper_stalled_execution_last_success_timestamp_seconds"), 1_700_000_030);
+  assert.equal(getProcessGauge("deepsonar_reaper_provision_timeout_last_success_timestamp_seconds"), 1_700_000_030);
 });
 
 test("#1508 global_rules failure fails closed for rule-dependent steps while still reaping timeouts and lease orphans", async () => {
   resetReaperRuntimeStatusForTest();
+  const tickTime = 1_700_000_100_000;
   let provisionCalled = false;
   let stallCalled = false;
   let timeoutCalled = false;
@@ -120,6 +132,7 @@ test("#1508 global_rules failure fails closed for rule-dependent steps while sti
     null,
     null,
     baseDeps({
+      now: () => tickTime,
       loadGlobalRules: async () => {
         throw Object.assign(new Error("too many clients already"), { code: "53300" });
       },
@@ -139,6 +152,10 @@ test("#1508 global_rules failure fails closed for rule-dependent steps while sti
   assert.deepEqual(result.failedSteps, [{ step: "global_rules", reason: "pool_or_connection" }]);
   assert.equal(result.timeouts, 1);
   assert.equal(result.orphans, 1);
+  assert.equal(getProcessGauge("deepsonar_reaper_execution_timeout_last_success_timestamp_seconds"), 1_700_000_100);
+  assert.equal(getProcessGauge("deepsonar_reaper_lease_orphans_last_success_timestamp_seconds"), 1_700_000_100);
+  assert.equal(getProcessGauge("deepsonar_reaper_provision_timeout_last_success_timestamp_seconds"), 0, "skipped scan must not report fresh");
+  assert.equal(getProcessGauge("deepsonar_reaper_stalled_execution_last_success_timestamp_seconds"), 0, "skipped scan must not report fresh");
 });
 
 test("#1508 hung sandbox destroy times out within cleanupTimeoutMs and still converges terminal jobs", async () => {
@@ -169,46 +186,118 @@ test("#1508 hung sandbox destroy times out within cleanupTimeoutMs and still con
   assert.ok(Date.now() - startedAt < 2_000, "reapOnce must return promptly when sandbox destroy hangs");
 });
 
-test("#1508 startReaper decouples hung managed resource cleanup from scheduled reapOnce ticks", async () => {
+test("#1508 startReaper keeps core deadline/lease scans running when recovery pump, knowledge closeout, and resource cleanup hang without re-entering hung lanes", async () => {
   resetReaperRuntimeStatusForTest();
-  let reapCalls = 0;
+  let timeoutScanCalls = 0;
+  let leaseScanCalls = 0;
+  let recoveryPumpCalls = 0;
+  let knowledgeCloseoutCalls = 0;
   let cleanupCalls = 0;
+  const converged: string[] = [];
 
   const stop = startReaper({
+    ...baseDeps({
+      createLifecycle: () => noopLifecycle({
+        reapExecutionTimeout: async () => {
+          timeoutScanCalls += 1;
+          return timeoutScanCalls <= 3
+            ? [{ id: `job-timeout-${timeoutScanCalls}`, sandbox_id: null, terminal_at: String(timeoutScanCalls) }]
+            : [];
+        },
+        reapLeaseOrphans: async () => {
+          leaseScanCalls += 1;
+          return [];
+        },
+      }),
+      pumpCompletionRecoveries: () => {
+        recoveryPumpCalls += 1;
+        return new Promise(() => {
+          // Deliberately hung recovery pump; must neither block core scans nor re-enter.
+        });
+      },
+      convergeTerminalJob: async (job) => {
+        converged.push(String(job.id));
+      },
+    }),
     intervalMs: 15,
+    recoverKnowledgeCloseouts: () => {
+      knowledgeCloseoutCalls += 1;
+      return new Promise(() => {
+        // Deliberately hung knowledge closeout; must neither block core scans nor re-enter.
+      });
+    },
     shouldCleanup: () => true,
     cleanupResources: () => {
       cleanupCalls += 1;
       return new Promise(() => {
-        // Deliberately hangs forever; must never block reapOnce ticks.
+        // Deliberately hung managed resource cleanup.
       });
-    },
-    recoverKnowledgeCloseouts: async (cursor) => ({ nextCursor: cursor }),
-    reap: async (recoveryCursor, platformStopCursor) => {
-      reapCalls += 1;
-      return {
-        timeouts: 0,
-        orphans: 0,
-        provisionStuck: 0,
-        stalled: 0,
-        humanTimeouts: 0,
-        expiredHumanNodes: 0,
-        recoveryStops: 0,
-        recoveryWakes: 0,
-        recoveryCursor: recoveryCursor ?? null,
-        platformStops: 0,
-        platformStopCursor: platformStopCursor ?? null,
-        failedSteps: [],
-      };
     },
   });
 
   try {
-    for (let i = 0; i < 40 && reapCalls < 3; i += 1) {
+    for (let i = 0; i < 60 && converged.length < 3; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
-    assert.ok(reapCalls >= 3, `expected >= 3 reap ticks while cleanup is hung, got ${reapCalls}`);
-    assert.equal(cleanupCalls, 1, "cleanup must remain guarded against concurrent re-entry");
+    assert.ok(timeoutScanCalls >= 3, `expected >= 3 timeout scans while auxiliary lanes hang, got ${timeoutScanCalls}`);
+    assert.ok(leaseScanCalls >= 3, `expected >= 3 lease scans while auxiliary lanes hang, got ${leaseScanCalls}`);
+    assert.equal(recoveryPumpCalls, 1, "hung recovery pump must remain guarded against re-entry");
+    assert.equal(knowledgeCloseoutCalls, 1, "hung knowledge closeout must remain guarded against re-entry");
+    assert.equal(cleanupCalls, 1, "hung resource cleanup must remain guarded against re-entry");
+    assert.deepEqual(converged, ["job-timeout-1", "job-timeout-2", "job-timeout-3"]);
+  } finally {
+    stop();
+  }
+});
+
+test("#1508 startReaper drains slow post-reap batches across ticks under postReapBudgetMs while reaping later expired jobs without duplicate settlement", async () => {
+  resetReaperRuntimeStatusForTest();
+  let scanRound = 0;
+  const converged: string[] = [];
+  const destroyed: string[] = [];
+
+  const stop = startReaper({
+    ...baseDeps({
+      cleanupTimeoutMs: 500,
+      postReapBudgetMs: 25,
+      createLifecycle: () => noopLifecycle({
+        reapExecutionTimeout: async () => {
+          scanRound += 1;
+          if (scanRound === 1) {
+            return [
+              { id: "slow-1", sandbox_id: "sbx-1", terminal_at: "101" },
+              { id: "slow-2", sandbox_id: "sbx-2", terminal_at: "102" },
+              { id: "slow-3", sandbox_id: "sbx-3", terminal_at: "103" },
+            ];
+          }
+          if (scanRound === 2) {
+            return [{ id: "later-4", sandbox_id: "sbx-4", terminal_at: "104" }];
+          }
+          return [];
+        },
+      }),
+      destroySandbox: async (sandboxId) => {
+        destroyed.push(sandboxId);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      },
+      convergeTerminalJob: async (job) => {
+        converged.push(String(job.id));
+      },
+    }),
+    intervalMs: 15,
+    recoverKnowledgeCloseouts: async (cursor) => ({ nextCursor: cursor }),
+    shouldCleanup: () => false,
+  });
+
+  try {
+    for (let i = 0; i < 80 && converged.length < 4; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(scanRound >= 2, `subsequent core scan must run even while earlier slow batch drains, got ${scanRound}`);
+    assert.equal(converged.length, 4, `expected all 4 jobs converged once, got ${JSON.stringify(converged)}`);
+    assert.equal(new Set(converged).size, 4, "no reaped job may be converged twice");
+    assert.deepEqual([...converged].sort(), ["later-4", "slow-1", "slow-2", "slow-3"]);
+    assert.equal(new Set(destroyed).size, 4, "each sandbox destroy runs at most once");
   } finally {
     stop();
   }
