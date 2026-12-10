@@ -86,7 +86,9 @@ export async function* streamDshSdkCall({ model, context, options, frozenIdentit
         return response;
       } catch (error) {
         const diagnostic = requestDiagnostic(error, 'sdk', signal);
-        transient = error instanceof DOMException && error.name === 'TimeoutError';
+        // SDK 单次请求超时会取消其 fetch 信号，但不会取消 Job 或调用方信号。
+        transient = error instanceof DOMException && (error.name === 'TimeoutError'
+          || error.name === 'AbortError' && init?.signal?.aborted && !signal?.aborted);
         if (diagnostic.category === 'transient_retryable') {
           for (let cause = diagnostic; cause; cause = cause.cause) {
             if (transientCodes.has(cause.code) || ['TimeoutError', 'APIConnectionError', 'APIConnectionTimeoutError'].includes(cause.name)) {

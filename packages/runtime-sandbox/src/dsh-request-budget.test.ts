@@ -104,7 +104,7 @@ async function retryFixture(raw?: string, remainingMs = 10_000, api = "openai-co
         await fixture.duringWait?.(signal);
         signal?.throwIfAborted();
       };
-      const fetch = async (url, { headers } = {}) => {
+      const fetch = async (url, { headers, signal } = {}) => {
         if (url.endsWith('/_allowance')) {
           fixture.allowances.push(url);
           if (fixture.allowances.length === 2 && fixture.secondDenial) return Response.json({
@@ -118,6 +118,7 @@ async function retryFixture(raw?: string, remainingMs = 10_000, api = "openai-co
         }
         fixture.requests.push(headers);
         const outcome = fixture.failures.shift();
+        if (outcome?.sdkTimeout) signal.throwIfAborted();
         if (outcome instanceof Error) throw outcome;
         return Response.json({ error: { type: outcome?.code } }, { status: outcome?.status ?? 200 });
       };
@@ -140,7 +141,10 @@ async function retryFixture(raw?: string, remainingMs = 10_000, api = "openai-co
       limits.push(options.maxTokens);
       assert.equal(options.maxRetries, 0);
       try {
-        const response = await options.fetch(model.baseUrl + "/chat/completions", { headers: options.headers });
+        const sdkTimeout = policy.fixture.failures[0]?.sdkTimeout;
+        const response = await options.fetch(model.baseUrl + "/chat/completions", {
+          headers: options.headers, ...(sdkTimeout ? { signal: AbortSignal.abort() } : {}),
+        });
         if (response.ok) { yield { type: "done" }; return; }
         const { error } = await response.json() as { error: { type?: string } };
         yield { type: "error", reason: "error", error: { errorMessage: error.type ?? String(response.status) } };
@@ -173,7 +177,8 @@ test("#1476 DSH 冻结与 Pi 同源的配置和绝对截止时间，非法值只
 
 test("#1476 连接失败、超时和网关瞬态状态在逐次准入后重试", async () => {
   for (const failure of [{ status: 502 }, { status: 503 }, { status: 504 },
-    new Error("连接故障", { cause: Object.assign(new Error(), { code: "ECONNRESET" }) }), new DOMException("超时", "TimeoutError")]) {
+    new Error("连接故障", { cause: Object.assign(new Error(), { code: "ECONNRESET" }) }),
+    new DOMException("超时", "TimeoutError"), { sdkTimeout: true }]) {
     const f = await retryFixture("2");
     f.fixture.failures.push(failure);
     f.fixture.remaining = 32;
