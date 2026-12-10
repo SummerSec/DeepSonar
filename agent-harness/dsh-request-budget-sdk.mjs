@@ -145,8 +145,9 @@ try {
   assert.deepEqual(settlementIds, [first]);
 
   nextFailure = { status: 403, type: 'credential_inactive' };
+  const preparedForbidden = await ctx.llm.prepareCall({ provider: options.provider, model: options.model, maxTokens: options.maxTokens });
   const forbidden = [];
-  for await (const chunk of prepared.stream({ ...options, ...prepared.config })) forbidden.push(chunk);
+  for await (const chunk of preparedForbidden.stream({ ...options, ...preparedForbidden.config })) forbidden.push(chunk);
   assert.equal(requests.length, 5);
   assert.equal(allowanceCount, allowanceBeforeRetry + 3);
   assert.deepEqual(settlementIds, [first]);
