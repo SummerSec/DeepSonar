@@ -5,6 +5,14 @@
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略了环境变量值、镜像摘要和密钥，只保留拓扑和连接方向。当前 Compose 的 Scheduler、Web、image-admission 平台服务各由一个 Release 同步的完整不可变引用选择（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:...`，#740 P1 第 3 片），部署版本由显式 `DEEPSONAR_VERSION` 声明；`DEEPSONAR_IMAGE_TAG` 已删除，`deploy.sh` / `deploy.ps1` 对旧变量与非 digest 引用 fail closed。OpenSandbox/Worker 的基础服务同样由 Compose 使用摘要固定。Job runtime image 则必须经过准入并在快照中保存解析后的不可变 digest，二者不能混为一谈。#745 的 `platform` catalog 用于版本发现；发布路径还提供经 inspect 校验的平台 digest，宿主升级据此选择目标。原同 schema 路径保留，维护升级的身份隔离、候选库和受管节点路径已接线，不能由模块存在推定真实部署验收通过。平台镜像的 registry 通道由 `deploy/platform-release-catalog.mjs` 单点定义，升级沿用当前部署通道而不静默迁移，签名验证固定 GHCR（#842）。
 
+## 官方 Skill 发行目录（#1478）
+
+正式发布工作流核对[目录文件](../../agent-harness/official-skill-catalog.json)能从受审清单重建，并将同一份 JSON 放入冻结发布载荷。Scheduler 镜像将这一文件放入只读层。启动时用代码中的固定 SHA-256 校验该文件，并在对外接收 Job 前引导官方源。
+
+在线检查只信任固定 GitHub 仓库及正式发布工作流。Scheduler 核对 Release 发布者、稳定 tag、成功的发布步骤与对应固定提交。它从固定提交读取目录，以发行附件摘要核对字节，再验证目录格式和单调版本。GitHub 不可达或校验失败时保留上版。文档型内容经过发布审核，只分发 `SKILL.md` 和限定路径的 Markdown 参考文件。
+
+更新目录时必须递增版本，重新生成 JSON，并更新 Scheduler 内的随包 SHA-256。发布检查复用现有 Skill 源启动和周期配置。生产镜像 CI 用无外网容器和隔离 PostgreSQL 验证首条合成 Job 读取目录。最终结果以 PR 对应提交的 Actions 为准。
+
 ## 生产 Compose 拓扑
 
 #1119/#1046 的生产、远程 Worker 及外置 Kubernetes OpenSandbox healthcheck 共用只读 Python 脚本，以容器环境中的管理 key 请求 `/v1/sandboxes?page=1&pageSize=1`。`OPENSANDBOX_PROBE_PORT` 对齐各自 server TOML 的管理端口并核验范围，超时、认证、重定向及响应格式失败返回固定码，响应字节受限。隔离 smoke 复制该脚本，试运行包同时携带管理探针与资源预检脚本并绑定摘要；#1176 的 Kubernetes 覆盖与部署说明由此统一。List 就绪与实际 create 成功分别观测。Podman `service_started` overlay 沿用原配置，部署成功仍受最终 readiness 检查约束。契约、接线及 Actions 验收入口见[OpenSandbox 专题](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。

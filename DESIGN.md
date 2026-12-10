@@ -113,10 +113,11 @@ Project 1 ── * finding dedupe clusters
 ### 4.0 Skill 与模块源控制面（#603 / #691 / #953 / #954 / #960）
 
 - **平台控制面**：平台 `trusted + enabled` Skill 源默认进入项目 Job 快照可见集合；`project_skill_sources` 只保留显式停用这类收紧。CLI × Provider × 平台镜像 × Skill 从信任基线自由组合（已移除 `image_strategy` / `role_runtime_images`）。官方镜像平台默认可用（`deepsonar-base` 永不可停用）；第三方镜像经平台绑定 `visible_project_ids` 后项目可启用。
+- **官方发行目录（#1478）**：Scheduler 从随生产镜像交付的固定摘要目录引导空库。启动和周期检查可原子发布经验证的正式发行版本。停用、撤销、旧 Job 冻结版本和人工选择保持原样。见[发行目录](docs/architecture/07-deployment-view.md#官方-skill-发行目录1478)。
 - **平台控制 Skill 隔离**：`deepsonar-control` 对真实 Job **强制注入**，不可被 RoleConfig 同名覆盖，不计入项目 Skill 白名单。
 - **运行时自主拉取与快照冻结**：业务 Skill 不因 RoleConfig 为空而默认注入；Agent 在 Job 内调用 `list_available_skills` / `search_skills` / `pull_skill` 按需拉取，受当前 Job token、预算、网络和审计边界约束。Job 创建时冻结 `module_selectors`、digest、模块内容 hash 与 missing；后续源同步不影响在途 Job。RoleConfig `modules_json` 为过渡态缺省建议，候选必须 ⊆ 项目白名单。
 - **源保鲜、候选审批与就地登记（#953 / #954 / #960）**：
-  - 手动/启动/周期同步共用跨实例 session advisory lock，clone/scan/CAS 后仅暂存候选，不直接改 live 目录、trust/enabled、撤销 epoch 或 RoleConfig；仅当前 `trusted+enabled` 的同一 live hash 健康核验可前移 `synced_at`。
+  - 手动/启动/周期同步共用跨实例 session advisory lock。第三方源 clone/scan/CAS 后仅暂存候选，不直接改 live 目录、trust/enabled、撤销 epoch 或 RoleConfig；仅当前 `trusted+enabled` 的同一 live hash 健康核验可前移 `synced_at`。
   - 全局管理员按精确候选 hash、expected epoch 与 source instance 审批后原子发布并写审计；批准并启用对所有未显式停用该源的项目生效。项目限定令牌仅可改本项目启停。
   - 新鲜度以已批准目录 `synced_at` 为准（[`skill-freshness.ts`](apps/scheduler/src/skill-freshness.ts)）；未成功核验时 API 为 `null`、Prometheus 为 `+Inf`。陈旧/候选提示与 `source_update_pending` 不进 `catalog_hash`，不改变权限。详见[数据](docs/architecture/08-data-architecture.md#skill-源已批准目录与候选960)、[接口](docs/architecture/09-interface-specs.md#全局-skill-源候选审批960)、[IR-007](docs/architecture/01-system-specification.md#ir-007-git-skill-source) 与[前端状态推导](apps/web/src/skill-source-readiness.ts)。
 

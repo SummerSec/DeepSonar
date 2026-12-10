@@ -113,7 +113,9 @@ Protocol freeze/declaration precede separately committed raw holdout exposure; l
 
 ## Skill 源检查、审批与 Job 观察（#954/#960）
 
-[同步服务](../../apps/scheduler/src/skill-sources.ts)由手动、启动和周期入口共用；同源跨实例 session advisory lock 覆盖 probe→clone→scan→CAS→stage，业务 source 行事务仅用于最终暂存。探针只接受配置 branch 的完整 ref，SHA 未变也必须有匹配且健康的 CAS 证据才 skip；否则重 clone 或明确失败，不自动切默认 branch。stage 复核当前实例/repo/branch/epoch、非 disabled 和取消信号；信任/启用变化不等待网络 clone。新内容只是 pending candidate，周期 `updated`/`unchanged` 及日志明确区分候选暂存与 live 核验，不代表发布。失败重试有界，错误结果/日志/指标仅输出安全有限类别。
+[同步服务](../../apps/scheduler/src/skill-sources.ts)由手动、启动和周期入口共用；第三方同源跨实例 session advisory lock 覆盖 probe→clone→scan→CAS→stage，业务 source 行事务仅用于最终暂存。探针只接受配置 branch 的完整 ref，SHA 未变也必须有匹配且健康的 CAS 证据才 skip；否则重 clone 或明确失败，不自动切默认 branch。stage 复核当前实例/repo/branch/epoch、非 disabled 和取消信号；信任/启用变化不等待网络 clone。新内容只是 pending candidate，周期 `updated`/`unchanged` 及日志明确区分候选暂存与 live 核验，不代表发布。失败重试有界，错误结果/日志/指标仅输出安全有限类别。
+
+官方启动引导在 Scheduler 对外服务前完成。在线检查复用启动、手动和周期入口。官方发布锁定源行，核对实例、仓库、分支、撤销 epoch 和授权，再更新目录指针及审计。版本已发布时只刷新检查状态。旧 Job 仍读其冻结的清单，平台或项目撤销优先。角色选择原样保留，缺失模块由已有 Job 快照诊断呈现。见[离线与自动同步回归](../../apps/scheduler/src/official-skill-catalog.integration.test.ts)。
 
 只有有效 live 同 hash 的健康核验可推进 `synced_at`。候选 B 不给 A 续鲜；[Job 冻结](../../apps/scheduler/src/job-skill-catalog.ts)仍取 A 的 CAS 身份，并将年龄及 `source_update_pending` 作为不进 `catalog_hash` 的创建期观察。[Dispatcher](../../apps/scheduler/src/dispatcher.ts)对当前 canvas_id+job_id 的既有 Job/Intent 节点更新 `body_json.skill_catalog_warning`，保留其它 body 与原生命周期处理，不重复补节点/边，不覆盖其它类型或画布，也不把 warning 当权限门。显式审批 B 的原子发布及旧 Job/撤销规则见[接口](09-interface-specs.md#全局-skill-源候选审批960)和[数据](08-data-architecture.md#skill-源已批准目录与候选960)。
 
