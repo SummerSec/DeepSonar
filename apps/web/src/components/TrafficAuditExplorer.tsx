@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { SearchableSelect } from "../SearchableSelect";
 import {
@@ -223,28 +223,27 @@ export function TrafficAuditExplorer({
       )}
 
       {/* Filter Bar */}
-      <div className="theme-surface flex flex-wrap items-end gap-2 rounded-xl p-3 ring-1 ring-white/[.07]">
-        <div className="w-36">
-          <SearchableSelect label="协议" placeholder="全部协议" value={protocol} onChange={setProtocol} options={PROTOCOL_OPTIONS} />
-        </div>
-        <div className="w-40">
-          <SearchableSelect label="采集状态" placeholder="全部状态" value={captureStatus} onChange={setCaptureStatus} options={CAPTURE_STATUS_OPTIONS} />
-        </div>
-        <div className="w-36">
-          <SearchableSelect label="流量类型" placeholder="全部类型" value={trafficClass} onChange={setTrafficClass} options={TRAFFIC_CLASS_OPTIONS} />
-        </div>
-        <input value={targetHost} onChange={(e) => setTargetHost(e.target.value)} placeholder="目标域名" className="theme-input-surface h-9 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={proxyOrEgressIp} onChange={(e) => setProxyOrEgressIp(e.target.value)} placeholder="代理 / 出口 IP" className="theme-input-surface h-9 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={jobFilter} onChange={(e) => setJobFilter(e.target.value)} placeholder="Job UUID" className="theme-input-surface h-9 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={attemptFilter} onChange={(e) => setAttemptFilter(e.target.value)} placeholder="Attempt UUID" className="theme-input-surface h-9 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)} placeholder="Agent（__unknown__）" className="theme-input-surface h-9 w-40 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={fromTime} onChange={(e) => setFromTime(e.target.value)} placeholder="起始 ISO 时间" className="theme-input-surface h-9 w-40 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={toTime} onChange={(e) => setToTime(e.target.value)} placeholder="结束 ISO 时间" className="theme-input-surface h-9 w-40 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="搜索路径 / 证据 ID" className="theme-input-surface h-9 min-w-[160px] flex-1 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <button type="button" onClick={resetFilters} className="h-9 rounded-lg bg-white/[.05] px-3 text-[11px] text-zinc-300 hover:bg-white/[.1]">
+      <div className="theme-surface flex flex-wrap items-center gap-2 rounded-xl p-3 ring-1 ring-white/[.07]">
+        <SearchableSelect label="协议" placeholder="全部协议" value={protocol} onChange={setProtocol} options={PROTOCOL_OPTIONS} />
+        <SearchableSelect label="采集状态" placeholder="全部状态" value={captureStatus} onChange={setCaptureStatus} options={CAPTURE_STATUS_OPTIONS} />
+        <SearchableSelect label="流量类型" placeholder="全部类型" value={trafficClass} onChange={setTrafficClass} options={TRAFFIC_CLASS_OPTIONS} />
+        <input value={targetHost} onChange={(e) => setTargetHost(e.target.value)} placeholder="目标域名" className="theme-input-surface h-8 w-32 rounded-lg px-2.5 text-[12px] text-zinc-200" />
+        <input value={proxyOrEgressIp} onChange={(e) => setProxyOrEgressIp(e.target.value)} placeholder="代理 / 出口 IP" className="theme-input-surface h-8 w-32 rounded-lg px-2.5 text-[12px] text-zinc-200" />
+        <input value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)} placeholder="Agent / __unknown__" className="theme-input-surface h-8 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
+        <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="搜索路径 / Job / 证据 ID" className="theme-input-surface h-8 min-w-[160px] flex-1 rounded-lg px-2.5 text-[12px] text-zinc-200" />
+        <details className="contents">
+          <summary className="cursor-pointer list-none rounded-lg bg-white/[.05] px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-white/[.1]">
+            高级筛选
+          </summary>
+          <input value={jobFilter} onChange={(e) => setJobFilter(e.target.value)} placeholder="Job UUID" className="theme-input-surface h-8 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
+          <input value={attemptFilter} onChange={(e) => setAttemptFilter(e.target.value)} placeholder="Attempt UUID" className="theme-input-surface h-8 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
+          <input value={fromTime} onChange={(e) => setFromTime(e.target.value)} placeholder="起始 ISO 时间" className="theme-input-surface h-8 w-40 rounded-lg px-2.5 text-[12px] text-zinc-200" />
+          <input value={toTime} onChange={(e) => setToTime(e.target.value)} placeholder="结束 ISO 时间" className="theme-input-surface h-8 w-40 rounded-lg px-2.5 text-[12px] text-zinc-200" />
+        </details>
+        <button type="button" onClick={resetFilters} className="h-8 rounded-lg bg-white/[.05] px-3 text-[11px] text-zinc-300 hover:bg-white/[.1]">
           重置
         </button>
-        <button type="button" onClick={loadList} className="h-9 rounded-lg bg-white/[.05] px-3 text-[11px] text-zinc-300 hover:bg-white/[.1]">
+        <button type="button" onClick={loadList} className="h-8 rounded-lg bg-white/[.05] px-3 text-[11px] text-zinc-300 hover:bg-white/[.1]">
           刷新
         </button>
       </div>
@@ -265,69 +264,89 @@ export function TrafficAuditExplorer({
             <table className="w-full border-collapse text-left text-[12px]">
               <thead className="bg-white/[.03] font-mono text-[10px] uppercase text-zinc-500">
                 <tr>
-                  <th className="px-3 py-2">时间</th>
-                  <th className="px-3 py-2">协议 / 类型</th>
-                  <th className="px-3 py-2">请求目标</th>
-                  <th className="px-3 py-2">状态</th>
-                  <th className="px-3 py-2">归属（Job / Agent）</th>
-                  <th className="px-3 py-2">采集状态</th>
-                  <th className="px-3 py-2">路径（目标 IP → 出口 IP）</th>
-                  <th className="px-3 py-2">操作</th>
+                  <th className="px-2.5 py-2">时间</th>
+                  <th className="px-2.5 py-2">协议</th>
+                  <th className="px-2.5 py-2">请求目标</th>
+                  <th className="px-2.5 py-2">状态</th>
+                  <th className="px-2.5 py-2">归属</th>
+                  <th className="px-2.5 py-2">采集</th>
+                  <th className="px-2.5 py-2">路径（目标 → 出口）</th>
+                  <th className="px-2.5 py-2">任务</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[.05]">
                 {data.items.map((item) => {
                   const active = selectedId === item.id;
                   return (
-                    <tr
-                      key={item.id}
-                      onClick={() => setSelectedId(active ? null : item.id)}
-                      className={`cursor-pointer transition-colors ${active ? "bg-white/[.07]" : "hover:bg-white/[.03]"}`}
-                    >
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-zinc-400">
-                        {item.observed_at.replace("T", " ").slice(0, 19)}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px]">
-                        <span className="rounded bg-white/[.06] px-1.5 py-0.5 text-zinc-200">{item.protocol.toUpperCase()}</span>
-                        <span className="ml-1.5 text-[10px] text-zinc-500">{item.traffic_class}</span>
-                      </td>
-                      <td className="max-w-[280px] truncate px-3 py-2 font-mono text-[11px] text-zinc-200">
-                        {item.method ? `${item.method} ` : ""}
-                        {item.target_host ?? "—"}
-                        {item.target_port ? `:${item.target_port}` : ""}
-                        {item.path_query ? item.path_query : ""}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-zinc-300">
-                        {item.status_code ?? (item.dns_evidence ? String(item.dns_evidence.rcode ?? "—") : "—")}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
-                        <div>job:{item.job_id.slice(0, 8)} / att:{item.attempt_id.slice(0, 8)}</div>
-                        <div className={`text-[10px] ${item.attribution_status === "unknown" ? "text-amber-300" : "text-zinc-500"}`}>
-                          {item.agent_instance_id ? `${item.agent_instance_id} (${item.attribution_status})` : "归属未知"}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px]">
-                        <span className={item.capture_status === "complete" ? "text-emerald-300" : "text-amber-300"}>
-                          {item.capture_status}
-                        </span>
-                        {item.visibility_reason && <div className="max-w-[160px] truncate text-[10px] text-zinc-500">{item.visibility_reason}</div>}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-zinc-400">
-                        <span className={item.observed_target_ip === "unknown" ? "text-amber-300" : ""}>
-                          {item.observed_target_ip}
-                        </span>
-                        {" → "}
-                        {item.observed_egress_ip}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-[11px]" onClick={(e) => e.stopPropagation()}>
-                        <Link
-                          to={buildTrafficEvidenceTaskLink(item.project_id, item.canvas_id, item.id)}
-                          className="text-acc-300 hover:underline"
+                    <Fragment key={item.id}>
+                      <tr
+                        onClick={() => setSelectedId(active ? null : item.id)}
+                        className={`cursor-pointer transition-colors ${active ? "bg-white/[.07]" : "hover:bg-white/[.03]"}`}
+                      >
+                        <td title={item.observed_at} className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-400">
+                          {item.observed_at.slice(11, 19)}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px]">
+                          <span className="rounded bg-white/[.06] px-1.5 py-0.5 text-zinc-200">{item.protocol.toUpperCase()}</span>
+                          <div className="mt-0.5 text-[10px] text-zinc-500">{item.traffic_class}</div>
+                        </td>
+                        <td
+                          title={`${item.method ? `${item.method} ` : ""}${item.target_host ?? ""}${item.target_port ? `:${item.target_port}` : ""}${item.path_query ?? ""}`}
+                          className="max-w-[210px] truncate px-2.5 py-2 font-mono text-[11px] text-zinc-200"
                         >
-                          来源任务
-                        </Link>
-                      </td>
-                    </tr>
+                          {item.method ? `${item.method} ` : ""}
+                          {item.target_host ?? "—"}
+                          {item.target_port ? `:${item.target_port}` : ""}
+                          {item.path_query ? item.path_query : ""}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-300">
+                          {item.status_code ?? (item.dns_evidence ? String(item.dns_evidence.rcode ?? "—") : "—")}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-400">
+                          <div className={item.attribution_status === "unknown" ? "text-amber-300" : "text-zinc-200"}>
+                            {item.agent_instance_id ?? "归属未知"}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            {item.job_id.slice(0, 8)}/{item.attempt_id.slice(0, 6)}
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px]">
+                          <span className={item.capture_status === "complete" ? "text-emerald-300" : "text-amber-300"}>
+                            {item.capture_status}
+                          </span>
+                          {item.visibility_reason && <div className="max-w-[130px] truncate text-[10px] text-zinc-500">{item.visibility_reason}</div>}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-400">
+                          <span className={item.observed_target_ip === "unknown" ? "text-amber-300" : ""}>
+                            {item.observed_target_ip}
+                          </span>
+                          {" → "}
+                          {item.observed_egress_ip}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-2 text-[11px]" onClick={(e) => e.stopPropagation()}>
+                          <Link
+                            to={buildTrafficEvidenceTaskLink(item.project_id, item.canvas_id, item.id)}
+                            className="text-acc-300 hover:underline"
+                          >
+                            打开
+                          </Link>
+                        </td>
+                      </tr>
+                      {active && (
+                        <tr>
+                          <td colSpan={8} className="p-3">
+                            <TrafficEvidenceDetailPane
+                              detail={detail}
+                              rawPayload={rawPayload}
+                              rawLoading={rawLoading}
+                              rawError={rawError}
+                              onClose={() => setSelectedId(null)}
+                              onDeleted={loadList}
+                            />
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -348,7 +367,7 @@ export function TrafficAuditExplorer({
         </>
       )}
 
-      {selectedId && (
+      {selectedId && (!data || !data.items.some((i) => i.id === selectedId)) && (
         <TrafficEvidenceDetailPane
           detail={detail}
           rawPayload={rawPayload}
