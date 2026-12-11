@@ -62,6 +62,8 @@ test("Burp-aligned query parameters serialize cleanly for regex, negative search
     status_classes: "2xx,4xx",
     mime_types: "json",
     hide_extensions: "css,js,png",
+    target_ips: "10.20.0.11,__unknown__",
+    egress_ips: "172.20.0.5,172.20.0.6",
     q: "ORD-\\d+",
     search_in: "req_headers,req_body,resp_body",
     regex: true,
@@ -72,6 +74,8 @@ test("Burp-aligned query parameters serialize cleanly for regex, negative search
   assert.match(url, /in_scope_only=true/);
   assert.match(url, /methods=POST%2CPUT/);
   assert.match(url, /status_classes=2xx%2C4xx/);
+  assert.match(url, /target_ips=10\.20\.0\.11%2C__unknown__/);
+  assert.match(url, /egress_ips=172\.20\.0\.5%2C172\.20\.0\.6/);
   assert.match(url, /search_in=req_headers%2Creq_body%2Cresp_body/);
   assert.match(url, /regex=true/);
   assert.match(url, /case_sensitive=true/);

@@ -28,6 +28,13 @@ export interface BurpFilterInput {
   mimeTypes?: readonly BurpMimeType[];
   showExtensions?: readonly string[];
   hideExtensions?: readonly string[];
+  targetIps?: readonly string[];
+  egressIps?: readonly string[];
+  targetHosts?: readonly string[];
+  protocols?: readonly string[];
+  captureStatuses?: readonly string[];
+  trafficClasses?: readonly string[];
+  agentInstanceIds?: readonly string[];
   q?: string;
   searchIn?: readonly BurpSearchLocation[];
   regex?: boolean;
@@ -223,6 +230,50 @@ export function evaluateBurpFilters(
     if (!allowed.has(statusCodeClass(record.status_code))) {
       return { matched: false, matchedIn: [] };
     }
+  }
+
+  if (filters.targetIps && filters.targetIps.length > 0) {
+    const allowed = new Set(filters.targetIps);
+    const key = record.observed_target_ip === "unknown" ? "__unknown__" : record.observed_target_ip;
+    if (!allowed.has(key) && !(key === "__unknown__" && allowed.has("unknown"))) {
+      return { matched: false, matchedIn: [] };
+    }
+  }
+
+  if (filters.egressIps && filters.egressIps.length > 0) {
+    const allowed = new Set(filters.egressIps);
+    const key = record.observed_egress_ip === "unknown" ? "__unknown__" : record.observed_egress_ip;
+    if (!allowed.has(key) && !(key === "__unknown__" && allowed.has("unknown"))) {
+      return { matched: false, matchedIn: [] };
+    }
+  }
+
+  if (filters.targetHosts && filters.targetHosts.length > 0) {
+    const allowed = new Set(filters.targetHosts.map((h) => h.toLowerCase()));
+    if (!record.target_host || !allowed.has(record.target_host.toLowerCase())) {
+      return { matched: false, matchedIn: [] };
+    }
+  }
+
+  if (filters.protocols && filters.protocols.length > 0) {
+    const allowed = new Set(filters.protocols);
+    if (!allowed.has(record.protocol)) return { matched: false, matchedIn: [] };
+  }
+
+  if (filters.captureStatuses && filters.captureStatuses.length > 0) {
+    const allowed = new Set(filters.captureStatuses);
+    if (!allowed.has(record.capture_status)) return { matched: false, matchedIn: [] };
+  }
+
+  if (filters.trafficClasses && filters.trafficClasses.length > 0) {
+    const allowed = new Set(filters.trafficClasses);
+    if (!allowed.has(record.traffic_class)) return { matched: false, matchedIn: [] };
+  }
+
+  if (filters.agentInstanceIds && filters.agentInstanceIds.length > 0) {
+    const allowed = new Set(filters.agentInstanceIds);
+    const key = record.agent_instance_id ?? "__unknown__";
+    if (!allowed.has(key)) return { matched: false, matchedIn: [] };
   }
 
   const ext = extractPathExtension(record.path_query);

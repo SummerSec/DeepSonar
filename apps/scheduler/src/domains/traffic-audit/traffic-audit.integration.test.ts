@@ -342,6 +342,21 @@ if (!testDatabaseUrl) {
       assert.equal(badRegex.statusCode, 400);
       assert.equal(badRegex.json().error_code, "INVALID_REGEX");
 
+      // Multi-select target_ips (including __unknown__ for proxy-chained) + scoped facets isolation
+      const multiTargetIps = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?target_ips=127.0.0.1,__unknown__`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(multiTargetIps.statusCode, 200);
+      assert.ok(multiTargetIps.json().items.some((i: { id: string }) => i.id === recA1Main.id));
+      assert.ok(multiTargetIps.json().items.some((i: { id: string }) => i.id === recA1Sub.id));
+      assert.ok(!multiTargetIps.json().items.some((i: { id: string }) => i.id === recProjectB.id));
+      assert.ok(Array.isArray(multiTargetIps.json().facets.target_ips));
+      assert.ok(multiTargetIps.json().facets.target_ips.includes("127.0.0.1"));
+      assert.ok(multiTargetIps.json().facets.target_ips.includes("__unknown__"));
+      assert.ok(!multiTargetIps.json().facets.target_hosts.includes("secret-project-b.internal"));
+
       // Cross-project direct links & raw downloads MUST fail with 403
       for (const forbiddenUrl of [
         `/projects/${projectB}/traffic`,

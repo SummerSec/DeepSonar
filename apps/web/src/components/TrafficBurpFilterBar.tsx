@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { SearchableSelect } from "../SearchableSelect";
+import { SearchableMultiSelect, SearchableSelect } from "../SearchableSelect";
+import type { TrafficQueryFacets } from "../traffic-audit-api";
 
 export type BurpHistoryTab = "all" | "http" | "websocket" | "dns" | "other";
 export type BurpSearchLocation = "url" | "req_headers" | "req_body" | "resp_headers" | "resp_body";
@@ -19,12 +20,13 @@ export interface BurpFilterState {
   regex: boolean;
   caseSensitive: boolean;
   negativeSearch: boolean;
-  protocol: string;
-  captureStatus: string;
-  trafficClass: string;
-  targetHost: string;
-  proxyOrEgressIp: string;
-  agentFilter: string;
+  protocols: string[];
+  captureStatuses: string[];
+  trafficClasses: string[];
+  targetHosts: string[];
+  targetIps: string[];
+  egressIps: string[];
+  agentInstanceIds: string[];
   jobFilter: string;
   attemptFilter: string;
   fromTime: string;
@@ -48,12 +50,13 @@ export const INITIAL_BURP_FILTER: BurpFilterState = {
   regex: false,
   caseSensitive: false,
   negativeSearch: false,
-  protocol: "",
-  captureStatus: "",
-  trafficClass: "",
-  targetHost: "",
-  proxyOrEgressIp: "",
-  agentFilter: "",
+  protocols: [],
+  captureStatuses: [],
+  trafficClasses: [],
+  targetHosts: [],
+  targetIps: [],
+  egressIps: [],
+  agentInstanceIds: [],
   jobFilter: "",
   attemptFilter: "",
   fromTime: "",
@@ -96,7 +99,6 @@ const SEARCH_IN_LIST: Array<{ id: BurpSearchLocation; label: string }> = [
 ];
 
 const PROTOCOL_OPTIONS = [
-  { value: "", label: "全部协议" },
   { value: "http", label: "HTTP" },
   { value: "https", label: "HTTPS" },
   { value: "sse", label: "SSE" },
@@ -109,7 +111,6 @@ const PROTOCOL_OPTIONS = [
 ];
 
 const CAPTURE_STATUS_OPTIONS = [
-  { value: "", label: "全部采集状态" },
   { value: "complete", label: "完整 (complete)" },
   { value: "truncated", label: "截断 (truncated)" },
   { value: "interrupted", label: "中断 (interrupted)" },
@@ -120,7 +121,6 @@ const CAPTURE_STATUS_OPTIONS = [
 ];
 
 const TRAFFIC_CLASS_OPTIONS = [
-  { value: "", label: "全部流量类型" },
   { value: "target", label: "目标流量" },
   { value: "platform_control", label: "平台控制面" },
   { value: "model_gateway", label: "模型网关" },
@@ -130,6 +130,14 @@ const TRAFFIC_CLASS_OPTIONS = [
 
 function toggleArrayItem<T>(list: readonly T[], item: T): T[] {
   return list.includes(item) ? list.filter((x) => x !== item) : [...list, item];
+}
+
+function ipOptionLabel(ip: string): string {
+  return ip === "__unknown__" ? "未知（代理代连）" : ip;
+}
+
+function agentOptionLabel(agent: string): string {
+  return agent === "__unknown__" ? "归属未知" : agent;
 }
 
 export function summarizeBurpFilter(f: BurpFilterState): string[] {
@@ -146,16 +154,21 @@ export function summarizeBurpFilter(f: BurpFilterState): string[] {
     const flags = [f.regex ? "正则" : "", f.caseSensitive ? "大小写" : "", f.negativeSearch ? "反选" : ""].filter(Boolean).join(",");
     chips.push(`搜索: "${f.q.trim()}"${flags ? ` [${flags}]` : ""}`);
   }
-  if (f.protocol) chips.push(`协议: ${f.protocol}`);
-  if (f.captureStatus) chips.push(`采集: ${f.captureStatus}`);
-  if (f.trafficClass) chips.push(`类型: ${f.trafficClass}`);
-  if (f.targetHost.trim()) chips.push(`Host: ${f.targetHost.trim()}`);
-  if (f.agentFilter.trim()) chips.push(`Agent: ${f.agentFilter.trim()}`);
+  if (f.targetIps.length) chips.push(`目标 IP: ${f.targetIps.map(ipOptionLabel).join(", ")}`);
+  if (f.egressIps.length) chips.push(`出口 IP: ${f.egressIps.map(ipOptionLabel).join(", ")}`);
+  if (f.targetHosts.length) chips.push(`目标域名: ${f.targetHosts.join(", ")}`);
+  if (f.protocols.length) chips.push(`协议: ${f.protocols.join("/")}`);
+  if (f.captureStatuses.length) chips.push(`采集: ${f.captureStatuses.join("/")}`);
+  if (f.trafficClasses.length) chips.push(`类型: ${f.trafficClasses.join("/")}`);
+  if (f.agentInstanceIds.length) chips.push(`Agent: ${f.agentInstanceIds.map(agentOptionLabel).join(", ")}`);
+  if (f.jobFilter) chips.push(`Job: ${f.jobFilter.slice(0, 8)}`);
+  if (f.attemptFilter) chips.push(`Attempt: ${f.attemptFilter.slice(0, 8)}`);
   return chips;
 }
 
 export interface TrafficBurpFilterBarProps {
   value: BurpFilterState;
+  facets?: TrafficQueryFacets;
   onChange: (next: BurpFilterState) => void;
   onReset: () => void;
   onRefresh: () => void;
@@ -164,6 +177,7 @@ export interface TrafficBurpFilterBarProps {
 
 export function TrafficBurpFilterBar({
   value,
+  facets,
   onChange,
   onReset,
   onRefresh,
@@ -172,6 +186,45 @@ export function TrafficBurpFilterBar({
   const [expanded, setExpanded] = useState(false);
   const patch = (partial: Partial<BurpFilterState>) => onChange({ ...value, ...partial });
   const activeChips = summarizeBurpFilter(value);
+
+  const mergeSelected = (fromServer: readonly string[] | undefined, selected: readonly string[]) =>
+    [...new Set([...(fromServer ?? []), ...selected])];
+
+  const targetIpOptions = mergeSelected(facets?.target_ips, value.targetIps).map((ip) => ({
+    value: ip,
+    label: ipOptionLabel(ip),
+    keywords: ip === "__unknown__" ? ["unknown", "未知", "代理"] : [ip],
+  }));
+  const egressIpOptions = mergeSelected(facets?.egress_ips, value.egressIps).map((ip) => ({
+    value: ip,
+    label: ipOptionLabel(ip),
+    keywords: ip === "__unknown__" ? ["unknown", "未知"] : [ip],
+  }));
+  const targetHostOptions = mergeSelected(facets?.target_hosts, value.targetHosts).map((host) => ({
+    value: host,
+    label: host,
+  }));
+  const agentOptions = mergeSelected(facets?.agent_instance_ids, value.agentInstanceIds).map((agent) => ({
+    value: agent,
+    label: agentOptionLabel(agent),
+    keywords: agent === "__unknown__" ? ["unknown", "未知"] : [agent],
+  }));
+  const jobOptions = [
+    { value: "", label: "全部 Job" },
+    ...mergeSelected(facets?.job_ids, value.jobFilter ? [value.jobFilter] : []).map((id) => ({
+      value: id,
+      label: id.slice(0, 8),
+      hint: id,
+    })),
+  ];
+  const attemptOptions = [
+    { value: "", label: "全部 Attempt" },
+    ...mergeSelected(facets?.attempt_ids, value.attemptFilter ? [value.attemptFilter] : []).map((id) => ({
+      value: id,
+      label: id.slice(0, 8),
+      hint: id,
+    })),
+  ];
 
   return (
     <div className="theme-surface flex flex-col gap-2.5 rounded-xl p-3 ring-1 ring-white/[.08]">
@@ -208,9 +261,9 @@ export function TrafficBurpFilterBar({
         </div>
       </div>
 
-      {/* Row 2: Burp Search Bar (Keyword / Regex / Case / Negative / Search-In) + Filter Drawer Toggle */}
+      {/* Row 2: Burp Search Bar + Multi-select Target IP shortcut + Filter Drawer Toggle */}
       <div className="flex flex-wrap items-center gap-2">
-        <div className="theme-input-surface flex h-9 min-w-[260px] flex-1 items-center gap-1 rounded-lg px-2 ring-1 ring-white/[.08]">
+        <div className="theme-input-surface flex h-9 min-w-[240px] flex-1 items-center gap-1 rounded-lg px-2 ring-1 ring-white/[.08]">
           <input
             value={value.q}
             onChange={(e) => patch({ q: e.target.value })}
@@ -242,6 +295,16 @@ export function TrafficBurpFilterBar({
             反选
           </button>
         </div>
+
+        <SearchableMultiSelect
+          label="目标 IP"
+          placeholder="全部目标 IP"
+          searchable
+          clearable
+          value={value.targetIps}
+          onChange={(targetIps) => patch({ targetIps })}
+          options={targetIpOptions}
+        />
 
         <div className="flex flex-wrap items-center gap-1 text-[10px]">
           <span className="text-zinc-500">搜位置:</span>
@@ -282,7 +345,7 @@ export function TrafficBurpFilterBar({
         </button>
       </div>
 
-      {/* Active Filter Summary Strip (Burp-style clickable bar) */}
+      {/* Active Filter Summary Strip */}
       {activeChips.length > 0 && (
         <div
           onClick={() => setExpanded((v) => !v)}
@@ -297,7 +360,7 @@ export function TrafficBurpFilterBar({
         </div>
       )}
 
-      {/* Expanded Burp 4-Section Filter Panel */}
+      {/* Expanded Burp 4-Section Filter Panel with SearchableMultiSelect */}
       {expanded && (
         <div className="grid gap-3 border-t border-white/[.07] pt-3 lg:grid-cols-2">
           {/* 1. Request Method & Status Code */}
@@ -369,29 +432,27 @@ export function TrafficBurpFilterBar({
             </div>
           </div>
 
-          {/* 3. Protocol, Traffic Class & Capture Status */}
+          {/* 3. Protocol, Traffic Class & Capture Status (Multi-Select) */}
           <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.06]">
-            <div className="mb-2 text-[11px] font-medium text-zinc-300">协议、流量类型与采集完整度</div>
+            <div className="mb-2 text-[11px] font-medium text-zinc-300">协议、流量类型与采集完整度（多选）</div>
             <div className="flex flex-wrap items-center gap-2">
-              <SearchableSelect label="协议" placeholder="全部协议" value={value.protocol} onChange={(protocol) => patch({ protocol })} options={PROTOCOL_OPTIONS} />
-              <SearchableSelect label="采集状态" placeholder="全部状态" value={value.captureStatus} onChange={(captureStatus) => patch({ captureStatus })} options={CAPTURE_STATUS_OPTIONS} />
-              <SearchableSelect label="流量类型" placeholder="全部类型" value={value.trafficClass} onChange={(trafficClass) => patch({ trafficClass })} options={TRAFFIC_CLASS_OPTIONS} />
+              <SearchableMultiSelect label="协议" placeholder="全部协议" searchable clearable value={value.protocols} onChange={(protocols) => patch({ protocols })} options={PROTOCOL_OPTIONS} />
+              <SearchableMultiSelect label="采集状态" placeholder="全部状态" searchable clearable value={value.captureStatuses} onChange={(captureStatuses) => patch({ captureStatuses })} options={CAPTURE_STATUS_OPTIONS} />
+              <SearchableMultiSelect label="流量类型" placeholder="全部类型" searchable clearable value={value.trafficClasses} onChange={(trafficClasses) => patch({ trafficClasses })} options={TRAFFIC_CLASS_OPTIONS} />
             </div>
           </div>
 
-          {/* 4. Host, Proxy/Egress IP, Attribution & Time Range */}
+          {/* 4. Target IP / Egress IP / Host / Agent / Job / Attempt (Searchable Multi-Select) */}
           <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.06]">
-            <div className="mb-2 text-[11px] font-medium text-zinc-300">目标、路径、归属与时间范围</div>
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              <input value={value.targetHost} onChange={(e) => patch({ targetHost: e.target.value })} placeholder="目标域名" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
-              <input value={value.proxyOrEgressIp} onChange={(e) => patch({ proxyOrEgressIp: e.target.value })} placeholder="代理 / 出口 IP" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
-              <input value={value.agentFilter} onChange={(e) => patch({ agentFilter: e.target.value })} placeholder="Agent / __unknown__" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
-              <input value={value.jobFilter} onChange={(e) => patch({ jobFilter: e.target.value })} placeholder="Job UUID" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
-              <input value={value.attemptFilter} onChange={(e) => patch({ attemptFilter: e.target.value })} placeholder="Attempt UUID" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
-              <div className="flex gap-1.5">
-                <input value={value.fromTime} onChange={(e) => patch({ fromTime: e.target.value })} placeholder="起始 ISO" className="theme-input-surface h-8 min-w-0 flex-1 rounded-md px-2 text-[11px] text-zinc-200" />
-                <input value={value.toTime} onChange={(e) => patch({ toTime: e.target.value })} placeholder="结束 ISO" className="theme-input-surface h-8 min-w-0 flex-1 rounded-md px-2 text-[11px] text-zinc-200" />
-              </div>
+            <div className="mb-2 text-[11px] font-medium text-zinc-300">目标 IP、域名、出口、归属与时间（多选搜索）</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <SearchableMultiSelect label="目标域名" placeholder="全部域名" searchable clearable value={value.targetHosts} onChange={(targetHosts) => patch({ targetHosts })} options={targetHostOptions} />
+              <SearchableMultiSelect label="出口 IP" placeholder="全部出口 IP" searchable clearable value={value.egressIps} onChange={(egressIps) => patch({ egressIps })} options={egressIpOptions} />
+              <SearchableMultiSelect label="Agent" placeholder="全部 Agent" searchable clearable value={value.agentInstanceIds} onChange={(agentInstanceIds) => patch({ agentInstanceIds })} options={agentOptions} />
+              <SearchableSelect label="Job" placeholder="全部 Job" searchable value={value.jobFilter} onChange={(jobFilter) => patch({ jobFilter })} options={jobOptions} />
+              <SearchableSelect label="Attempt" placeholder="全部 Attempt" searchable value={value.attemptFilter} onChange={(attemptFilter) => patch({ attemptFilter })} options={attemptOptions} />
+              <input value={value.fromTime} onChange={(e) => patch({ fromTime: e.target.value })} placeholder="起始 ISO 时间" className="theme-input-surface h-8 w-36 rounded-md px-2 text-[11px] text-zinc-200" />
+              <input value={value.toTime} onChange={(e) => patch({ toTime: e.target.value })} placeholder="结束 ISO 时间" className="theme-input-surface h-8 w-36 rounded-md px-2 text-[11px] text-zinc-200" />
             </div>
           </div>
         </div>

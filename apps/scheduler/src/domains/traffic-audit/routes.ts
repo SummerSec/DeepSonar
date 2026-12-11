@@ -30,11 +30,18 @@ type TrafficQueryParams = {
   job_id?: string;
   attempt_id?: string;
   agent_instance_id?: string;
+  agent_instance_ids?: string;
   attribution_status?: string;
   traffic_class?: string;
+  traffic_classes?: string;
   protocol?: string;
+  protocols?: string;
   capture_status?: string;
+  capture_statuses?: string;
   target_host?: string;
+  target_hosts?: string;
+  target_ips?: string;
+  egress_ips?: string;
   proxy_or_egress_ip?: string;
   history_tab?: string;
   in_scope_only?: string;
@@ -88,11 +95,18 @@ function buildBurpQueryFields(q: TrafficQueryParams): Partial<TrafficQueryFilter
     jobId: q.job_id || undefined,
     attemptId: q.attempt_id || undefined,
     agentInstanceId: q.agent_instance_id || undefined,
+    agentInstanceIds: parseCsvParam(q.agent_instance_ids),
     attributionStatus: q.attribution_status || undefined,
     trafficClass: q.traffic_class || undefined,
+    trafficClasses: parseCsvParam(q.traffic_classes),
     protocol: q.protocol || undefined,
+    protocols: parseCsvParam(q.protocols),
     captureStatus: q.capture_status || undefined,
+    captureStatuses: parseCsvParam(q.capture_statuses),
     targetHost: q.target_host || undefined,
+    targetHosts: parseCsvParam(q.target_hosts),
+    targetIps: parseCsvParam(q.target_ips),
+    egressIps: parseCsvParam(q.egress_ips),
     proxyOrEgressIp: q.proxy_or_egress_ip || undefined,
     historyTab,
     inScopeOnly: parseBoolParam(q.in_scope_only),

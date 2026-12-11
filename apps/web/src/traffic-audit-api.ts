@@ -85,12 +85,23 @@ export interface TrafficEvidenceRecord {
   matched_in?: Array<"url" | "req_headers" | "req_body" | "resp_headers" | "resp_body">;
 }
 
+export interface TrafficQueryFacets {
+  target_ips: string[];
+  egress_ips: string[];
+  proxy_entries: string[];
+  target_hosts: string[];
+  agent_instance_ids: string[];
+  job_ids: string[];
+  attempt_ids: string[];
+}
+
 export interface TrafficQueryResponse {
   items: TrafficEvidenceRecord[];
   total: number;
   has_more: boolean;
   capture_state: "observed" | "no_traffic_observed" | "not_attached" | "incomplete" | "failed";
   sessions: TrafficCaptureSessionItem[];
+  facets?: TrafficQueryFacets;
 }
 
 export interface TrafficRawPayloadResponse {
@@ -127,10 +138,17 @@ export interface TrafficQueryParams {
   job_id?: string;
   attempt_id?: string;
   agent_instance_id?: string;
+  agent_instance_ids?: string;
   protocol?: string;
+  protocols?: string;
   capture_status?: string;
+  capture_statuses?: string;
   traffic_class?: string;
+  traffic_classes?: string;
   target_host?: string;
+  target_hosts?: string;
+  target_ips?: string;
+  egress_ips?: string;
   proxy_or_egress_ip?: string;
   history_tab?: "all" | "http" | "websocket" | "dns" | "other";
   in_scope_only?: boolean;

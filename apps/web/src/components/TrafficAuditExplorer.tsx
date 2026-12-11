@@ -80,14 +80,15 @@ export function TrafficAuditExplorer({
         regex: filter.q.trim() && filter.regex ? true : undefined,
         case_sensitive: filter.q.trim() && filter.caseSensitive ? true : undefined,
         negative_search: filter.q.trim() && filter.negativeSearch ? true : undefined,
-        protocol: filter.protocol || undefined,
-        capture_status: filter.captureStatus || undefined,
-        traffic_class: filter.trafficClass || undefined,
-        target_host: filter.targetHost.trim() || undefined,
-        proxy_or_egress_ip: filter.proxyOrEgressIp.trim() || undefined,
+        protocols: filter.protocols.length ? filter.protocols.join(",") : undefined,
+        capture_statuses: filter.captureStatuses.length ? filter.captureStatuses.join(",") : undefined,
+        traffic_classes: filter.trafficClasses.length ? filter.trafficClasses.join(",") : undefined,
+        target_hosts: filter.targetHosts.length ? filter.targetHosts.join(",") : undefined,
+        target_ips: filter.targetIps.length ? filter.targetIps.join(",") : undefined,
+        egress_ips: filter.egressIps.length ? filter.egressIps.join(",") : undefined,
+        agent_instance_ids: filter.agentInstanceIds.length ? filter.agentInstanceIds.join(",") : undefined,
         job_id: filter.jobFilter.trim() || undefined,
         attempt_id: filter.attemptFilter.trim() || undefined,
-        agent_instance_id: filter.agentFilter.trim() || undefined,
         from: filter.fromTime.trim() || undefined,
         to: filter.toTime.trim() || undefined,
         limit,
@@ -202,6 +203,7 @@ export function TrafficAuditExplorer({
       {/* Burp-Aligned Filter & Search Bar */}
       <TrafficBurpFilterBar
         value={filter}
+        facets={data?.facets}
         onChange={setFilter}
         onReset={resetFilters}
         onRefresh={loadList}

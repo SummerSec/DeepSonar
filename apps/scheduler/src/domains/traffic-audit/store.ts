@@ -117,9 +117,16 @@ export interface TrafficQueryFilters {
   agentInstanceId?: string;
   attributionStatus?: string;
   trafficClass?: string;
+  trafficClasses?: string[];
   protocol?: string;
+  protocols?: string[];
   captureStatus?: string;
+  captureStatuses?: string[];
   targetHost?: string;
+  targetHosts?: string[];
+  targetIps?: string[];
+  egressIps?: string[];
+  agentInstanceIds?: string[];
   proxyOrEgressIp?: string;
   historyTab?: BurpHistoryTab;
   inScopeOnly?: boolean;
@@ -147,12 +154,23 @@ export type TaskTrafficCaptureState =
   | "incomplete"
   | "failed";
 
+export interface TrafficQueryFacets {
+  target_ips: string[];
+  egress_ips: string[];
+  proxy_entries: string[];
+  target_hosts: string[];
+  agent_instance_ids: string[];
+  job_ids: string[];
+  attempt_ids: string[];
+}
+
 export interface TrafficQueryResult {
   items: TrafficEvidenceSummary[];
   total: number;
   has_more: boolean;
   capture_state: TaskTrafficCaptureState;
   sessions: TrafficCaptureSessionRecord[];
+  facets: TrafficQueryFacets;
 }
 
 function defaultPolicy(projectId: string): TrafficAuditPolicy {
@@ -623,7 +641,14 @@ export async function queryTrafficEvidence(
     || (filters.statusClasses && filters.statusClasses.length > 0)
     || (filters.mimeTypes && filters.mimeTypes.length > 0)
     || (filters.showExtensions && filters.showExtensions.length > 0)
-    || (filters.hideExtensions && filters.hideExtensions.length > 0),
+    || (filters.hideExtensions && filters.hideExtensions.length > 0)
+    || (filters.targetIps && filters.targetIps.length > 0)
+    || (filters.egressIps && filters.egressIps.length > 0)
+    || (filters.targetHosts && filters.targetHosts.length > 0)
+    || (filters.protocols && filters.protocols.length > 0)
+    || (filters.captureStatuses && filters.captureStatuses.length > 0)
+    || (filters.trafficClasses && filters.trafficClasses.length > 0)
+    || (filters.agentInstanceIds && filters.agentInstanceIds.length > 0),
   );
   const fetchLimit = hasBurpPostFilter ? 500 : limit;
   const fetchOffset = hasBurpPostFilter ? 0 : offset;
@@ -722,6 +747,13 @@ export async function queryTrafficEvidence(
           mimeTypes: filters.mimeTypes,
           showExtensions: filters.showExtensions,
           hideExtensions: filters.hideExtensions,
+          targetIps: filters.targetIps,
+          egressIps: filters.egressIps,
+          targetHosts: filters.targetHosts,
+          protocols: filters.protocols,
+          captureStatuses: filters.captureStatuses,
+          trafficClasses: filters.trafficClasses,
+          agentInstanceIds: filters.agentInstanceIds,
           q: filters.q,
           searchIn: filters.searchIn,
           regex: filters.regex,
@@ -756,12 +788,46 @@ export async function queryTrafficEvidence(
     LIMIT 100`;
   const sessions = sessionRows.map((row) => mapSessionRow(row as Record<string, unknown>));
 
+  const facetRows = await db`
+    SELECT DISTINCT
+      COALESCE(r.observed_target_ip, '__unknown__') AS target_ip,
+      COALESCE(r.observed_egress_ip, '__unknown__') AS egress_ip,
+      r.observed_proxy_entry AS proxy_entry,
+      r.target_host AS target_host,
+      COALESCE(r.agent_instance_id, '__unknown__') AS agent_instance_id,
+      r.job_id::text AS job_id,
+      r.attempt_id::text AS attempt_id
+    FROM traffic_evidence_records r
+    WHERE (${effectiveProjectId}::uuid IS NULL OR r.project_id = ${effectiveProjectId}::uuid)
+      AND (
+        ${filters.canvasId ?? null}::text IS NULL
+        OR r.canvas_id = ${filters.canvasId ?? null}
+        OR r.job_id IN (
+          SELECT child.id FROM jobs child
+          JOIN jobs parent ON parent.id = child.parent_job_id
+          WHERE parent.canvas_id = ${filters.canvasId ?? null}
+        )
+      )
+    LIMIT 500`;
+  const collectUnique = (key: string) =>
+    [...new Set(facetRows.map((r) => (r as Record<string, unknown>)[key]).filter((v): v is string => typeof v === "string" && v.length > 0))].sort();
+  const facets: TrafficQueryFacets = {
+    target_ips: collectUnique("target_ip"),
+    egress_ips: collectUnique("egress_ip"),
+    proxy_entries: collectUnique("proxy_entry"),
+    target_hosts: collectUnique("target_host"),
+    agent_instance_ids: collectUnique("agent_instance_id"),
+    job_ids: collectUnique("job_id"),
+    attempt_ids: collectUnique("attempt_id"),
+  };
+
   return {
     items,
     total,
     has_more: offset + items.length < total,
     capture_state: computeCaptureState(total, sessions),
     sessions,
+    facets,
   };
 }
 
