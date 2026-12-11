@@ -68,11 +68,17 @@ never scraped.
 
 ### Pi 单次模型失败与内部重试边界（#1072）
 
-Pi 的模型消息失败与整个 RPC 执行结束是两个边界。`message_update` 中结构化 assistant 错误和 `message_end(stopReason=error)` 只保留当前模型消息失败，等待同一进程的重试结果和 `agent_settled`，不能据此关闭 stdin 或提前返回执行失败。原生重试只回滚失败消息贡献的文本，保留此前已完成消息的合法输出；文本与思考去重按消息隔离，空响应判定只使用当前消息，不能因历史成功文本非空而放行。正常 stop 但本轮仅有思考，或有用量却没有正文和工具调用时，未接纳完成的执行以 `PI_MODEL_RESPONSE_WITHOUT_OUTPUT` 结束，记录响应形状并停止催交。DSH 侧（#1521）按末尾 step 隔离追踪文本、推理与工具调用输出，正常完成但仅有思考或空响应且未接纳完成时同样记录 `runtime.diagnostic` 并以 `DSH_MODEL_RESPONSE_WITHOUT_OUTPUT` 结束、停止催交，同时保留有效工具调用、上游 turn 错误与 `max-tokens` 停止语义。新 RPC turn 清除消息基线；原始 Session/Evidence 不改写。后续成功 assistant 消息才能清除这笔待判定错误；仅 `auto_retry_end(success=true)`、`context_edit` 删除失败消息或新请求已发出都不能证明恢复成功。
+Pi 的模型消息失败与整个 RPC 执行结束是两个边界。`message_update` 中结构化 assistant 错误和 `message_end(stopReason=error)` 只保留当前模型消息失败，等待同一进程的重试结果和 `agent_settled`，不能据此关闭 stdin 或提前返回执行失败。原生重试只回滚失败消息贡献的文本，保留此前已完成消息的合法输出；文本与思考去重按消息隔离，空响应判定只使用当前消息，不能因历史成功文本非空而放行。正常 stop 但本轮仅有思考，或有用量却没有正文和工具调用时，未接纳完成的执行以 `PI_MODEL_RESPONSE_WITHOUT_OUTPUT` 结束，记录响应形状并停止催交。新 RPC turn 清除消息基线；原始 Session/Evidence 不改写。后续成功 assistant 消息才能清除这笔待判定错误；仅 `auto_retry_end(success=true)`、`context_edit` 删除失败消息或新请求已发出都不能证明恢复成功。
 
 `agent_settled` 时仍有待判定错误则失败；重试耗尽、aborted、RPC/扩展错误以及进程非零退出或传输中断继续失败，后续模型成功不能清除独立进程/协议错误。恢复后的运行仍经过原完成门，只有 Scheduler 接受的 durable receipt 决定业务完成；原 Session/Attempt、累计预算、lease/deadline 与未知效果边界不变。本修复不新增模型请求、持久会话重启或 Job 自动重跑，也不将裸 `terminated` 认定为无条件可重试错误。
 
 现场 Job `c76115f3-3d90-4c11-a56a-f2efe2b82a73` 的原始会话记录 `terminated`，随后可见新的模型请求，宿主却在该请求返回前结束执行；单次消息被提前终态化的适配缺陷已定位。镜像内 Pi 1.4.0 使用 Undici；其响应体异常终止产生 `TypeError("terminated", { cause })`，但 Pi-AI provider 错误转换只保留 message/status/body，丢弃嵌套 cause/code。故已保存记录无法区分本次 body 空闲超时与 socket 断链，不能把约 595 秒当作特定超时的证明。HTTP 200 收尾和历史用量结算均不证明响应完整交付。回归覆盖实际 runner 的 decode/driver/map 路径、stdin 保持及成功/失败与完成门；最终 SHA 的 GitHub Actions 结果另行记录，未重跑现场 Job、未做生产部署。
+
+### DSH 模型空响应诊断（#1521）
+
+DSH 按模型步骤记录正文、思考和结构化工具调用。父会话正常结束时，如果只含思考或没有输出，且完成回执尚未获接纳，宿主记录 `runtime.diagnostic`，以 `DSH_MODEL_RESPONSE_WITHOUT_OUTPUT` 结束并停止催交。锁定的 DSH 0.2.2-rc.1 会把无内容的正常 `stop` 写成 `turn/end` 的 `reason.error.code=EMPTY_RESPONSE`。适配器在当前模型步骤确实无内容时沿用同一诊断。其他 SDK 错误、取消和 `max-tokens` 保留原分类。
+
+工具结果保留同一步的调用记录。排队输入保留旧轮的输出和错误。只有实际的 `turn/start` 或 `step/start` 才重置对应状态。完成回执和子会话仍按原规则结算。行为验证见 [runner 回归](../packages/runtime-sandbox/src/runtime-dsh-recovery.test.ts)和[锁定 SDK 回归](../agent-harness/dsh-request-budget-cli.mjs)。
 
 ### 进度消费与 WebSocket 保活（#1092）
 

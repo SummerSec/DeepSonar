@@ -186,7 +186,7 @@ class ScriptedDshProcess extends DshProcess {
 const dshSpecBase = {
   provider: "dsh" as const,
   env: {},
-  input: "inspect target",
+  input: "合成模型响应",
   model: "smoke",
   contextIdentity: {
     context_id: "ctx_dsh_empty_stop",
@@ -234,20 +234,7 @@ for (const [label, shape, finalStepEvents] of [
       },
     }),
   ]],
-  ["empty assistant/message", "empty", (sid: string) => [
-    dshSessionEvent(sid, {
-      type: "assistant/message",
-      data: {
-        turn: 1,
-        step: 2,
-        message: {
-          role: "assistant",
-          content: [],
-          source: { kind: "model", replayState: { response: { stopReason: "stop" } } },
-        },
-      },
-    }),
-  ]],
+  ["SDK EMPTY_RESPONSE", "empty", (_sid: string) => []],
 ] as const) {
   for (const accepted of [false, true]) {
     test(`#1521 DSH stop with ${label} (${shape}), completion accepted=${accepted}`, async () => {
@@ -270,9 +257,15 @@ for (const [label, shape, finalStepEvents] of [
           },
         }),
         dshSessionEvent(sid, { type: "tool/call", data: { callId: "call-1", name: "bash", arguments: "{\"command\":\"pwd\"}" } }),
-        dshSessionEvent(sid, { type: "tool/result", data: { callId: "call-1", message: { content: [{ type: "text", text: "/workspace" }], isError: false } } }),
+        dshSessionEvent(sid, { type: "tool/result", data: { callId: "call-1", message: { content: [{ type: "text", text: "合成工具结果" }], isError: false } } }),
+        dshSessionEvent(sid, { type: "step/end", data: { turn: 1, step: 1 } }),
+        dshSessionEvent(sid, { type: "step/start", data: { turn: 1, step: 2 } }),
         ...finalStepEvents(sid),
-        dshSessionEvent(sid, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } }),
+        ...(shape === "empty" ? [dshSessionEvent(sid, { type: "assistant/attempt", data: { turn: 1, step: 2 } })] : []),
+        dshSessionEvent(sid, { type: "step/end", data: { turn: 1, step: 2 } }),
+        dshSessionEvent(sid, { type: "turn/end", data: { turn: 1, reason: shape === "empty"
+          ? { kind: "error", error: { code: "EMPTY_RESPONSE", message: 'model "smoke" returned a completed response with no content' } }
+          : { kind: "completed" } } }),
         { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } },
       ]]);
       const diagnostics: Record<string, unknown>[] = [];
@@ -356,7 +349,8 @@ test("#1521 DSH preserves tool calls, upstream turn errors, and max-tokens stops
   const toolState: Parameters<typeof decode>[1] = { sessionId: sid };
   decode(dshSessionEvent(sid, { type: "turn/start", data: { turn: 1 } }), toolState);
   decode(dshSessionEvent(sid, { type: "assistant/message", data: { message: { role: "assistant", content: [] } } }), toolState);
-  decode(dshSessionEvent(sid, { type: "tool/call", data: { callId: "t1", name: "bash", arguments: "{}" } }), toolState);
+  decode(dshSessionEvent(sid, { type: "tool/call", data: { callId: "t1", name: "synthetic_finish", arguments: "{}" } }), toolState);
+  decode(dshSessionEvent(sid, { type: "tool/result", data: { message: { toolCallId: "t1", content: [{ type: "text", text: "合成结果" }], isError: false } } }), toolState);
   decode(dshSessionEvent(sid, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } }), toolState);
   const toolSettled = decode({ jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } }, toolState);
   assert.equal(toolSettled[0]?.type, "agent_settled");
@@ -379,3 +373,41 @@ test("#1521 DSH preserves tool calls, upstream turn errors, and max-tokens stops
   assert.equal(maxTokensSettled[0]?.type, "agent_settled");
   assert.equal(maxTokensState.dshStepOutput?.stopWithoutOutput, undefined);
 });
+
+for (const reason of [
+  { kind: "completed" },
+  { kind: "error", error: { code: "PI_AI_ERROR", message: "EMPTY_RESPONSE in upstream text" } },
+  { kind: "error", error: { code: "EMPTY_RESPONSE", message: "原 SDK 错误" } },
+  { kind: "aborted", reason: { kind: "user" } },
+] as const) {
+  test(`DSH 排队输入保留上一轮 ${reason.kind === "error" ? reason.error.code : reason.kind} 终态，下一轮开始才重置`, () => {
+    const { decodeOutput: decode, encodeSteer, encodeFollowUp } = AGENT_CLI_RUNTIME_ADAPTERS.dsh;
+    const sessionId = "session-queued-prompt";
+    const state: Parameters<typeof decode>[1] = { sessionId };
+    const event = (type: string, data: Record<string, unknown>) => decode(dshSessionEvent(sessionId, { type, data }), state);
+    const idle = () => decode({ jsonrpc: "2.0", method: "session.status", params: { sessionId, status: "idle" } }, state)[0];
+    event("turn/start", { turn: 1 });
+    event("step/start", { turn: 1, step: 1 });
+    event("assistant/message", { message: { role: "assistant", content: [{ type: "text", text: "上一轮输出" }] } });
+    assert.equal(JSON.parse(encodeSteer!("排队的输入", state)).method, "session/prompt");
+    event("user/message", { role: "user", content: [{ type: "text", text: "排队的输入" }] });
+    event("turn/end", { turn: 1, reason });
+    if (reason.kind !== "completed") assert.equal(JSON.parse(encodeFollowUp!("另一条排队输入", state)).method, "session/prompt");
+    const settled = idle();
+    if (reason.kind === "completed") {
+      assert.equal(settled?.type, "agent_settled");
+      assert.equal(settled?.result, "上一轮输出");
+    } else {
+      assert.equal(settled?.type, "result");
+      assert.equal(settled?.is_error, true);
+      assert.equal(settled?.result, reason.kind === "aborted" ? "DSH turn ended: aborted" : `DSH turn ended: error: ${reason.error.message}`);
+    }
+    assert.equal(state.dshStepOutput?.stopWithoutOutput, undefined);
+
+    event("turn/start", { turn: 2 });
+    event("step/start", { turn: 2, step: 1 });
+    event("turn/end", { turn: 2, reason: { kind: "completed" } });
+    assert.equal(idle()?.type, "agent_settled");
+    assert.equal(state.dshStepOutput?.stopWithoutOutput, "empty");
+  });
+}
