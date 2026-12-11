@@ -6,6 +6,20 @@
 import type { RuntimeHost, RuntimeResource } from "./runtime-host.js";
 export type { RuntimeProcessObservation, RuntimeProcessDiagnostic, RuntimeCleanupDiagnostic, RuntimeKillCaller } from "./runtime-process-diagnostic.js";
 
+export interface TrafficAuditProvisionConfig {
+  enabled: boolean;
+  /** Explicit TLS decryption consent; registering scope alone keeps this false. */
+  allowTlsDecryption: boolean;
+  /** Hard byte ceiling for captured raw evidence in this Attempt. */
+  maxBytes: number;
+  /** Passive mitmproxy addon script path mounted in the egress sidecar. */
+  addonScriptPath?: string;
+  /** Optional platform control / gateway hostnames whose credentials are never retained. */
+  platformHosts?: string[];
+  agentInstanceId?: string | null;
+  agentRole?: string;
+}
+
 export interface ProvisionInput {
   jobId: string;
   /** Scheduler 持久 Attempt 的稳定标识，所有外部资源必须带上该标签。 */
@@ -18,6 +32,8 @@ export interface ProvisionInput {
   sharedAssetsMount?: SharedAssetsMount;
   /** none=完全断网；restricted=仅平台必要通道；egress=允许 Worker 自主访问外网。 */
   network: "none" | "restricted" | "egress";
+  /** 受管授权环境下的被动网络流量审计配置（#1484）；绝不扩大网络权限。 */
+  trafficAudit?: TrafficAuditProvisionConfig;
   /** restricted 模式由固定目标 sidecar 代理的调度器模型 Gateway。 */
   gatewayUpstreamUrl?: string;
   /** 市场准入时冻结的镜像契约与工具清单摘要；provision 后再次复核。 */
