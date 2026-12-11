@@ -82,6 +82,7 @@ export interface TrafficEvidenceRecord {
   deletion_reason: string | null;
   observed_at: string;
   raw_visibility?: "available" | "unavailable" | "expired" | "deleted" | "metadata_only";
+  matched_in?: Array<"url" | "req_headers" | "req_body" | "resp_headers" | "resp_body">;
 }
 
 export interface TrafficQueryResponse {
@@ -131,7 +132,19 @@ export interface TrafficQueryParams {
   traffic_class?: string;
   target_host?: string;
   proxy_or_egress_ip?: string;
+  history_tab?: "all" | "http" | "websocket" | "dns" | "other";
+  in_scope_only?: boolean;
+  has_params?: boolean;
+  methods?: string;
+  status_classes?: string;
+  mime_types?: string;
+  show_extensions?: string;
+  hide_extensions?: string;
   q?: string;
+  search_in?: string;
+  regex?: boolean;
+  case_sensitive?: boolean;
+  negative_search?: boolean;
   from?: string;
   to?: string;
   limit?: number;

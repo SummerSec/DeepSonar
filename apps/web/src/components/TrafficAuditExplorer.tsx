@@ -1,6 +1,5 @@
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { SearchableSelect } from "../SearchableSelect";
 import {
   CAPTURE_STATE_COPY,
   buildTrafficEvidenceTaskLink,
@@ -10,40 +9,21 @@ import {
   type TrafficQueryResponse,
   type TrafficRawPayloadResponse,
 } from "../traffic-audit-api";
+import {
+  INITIAL_BURP_FILTER,
+  STATIC_EXTENSIONS_CSV,
+  TrafficBurpFilterBar,
+  type BurpFilterState,
+} from "./TrafficBurpFilterBar";
 import { TrafficEvidenceDetailPane } from "./TrafficEvidenceDetailPane";
 
-const PROTOCOL_OPTIONS = [
-  { value: "", label: "全部协议" },
-  { value: "http", label: "HTTP" },
-  { value: "https", label: "HTTPS" },
-  { value: "sse", label: "SSE" },
-  { value: "ws", label: "WS" },
-  { value: "wss", label: "WSS" },
-  { value: "dns_udp", label: "DNS (UDP)" },
-  { value: "dns_tcp", label: "DNS (TCP)" },
-  { value: "doh_dot", label: "DoH / DoT" },
-  { value: "unknown", label: "未知协议" },
-];
-
-const CAPTURE_STATUS_OPTIONS = [
-  { value: "", label: "全部采集状态" },
-  { value: "complete", label: "完整 (complete)" },
-  { value: "truncated", label: "截断 (truncated)" },
-  { value: "interrupted", label: "中断 (interrupted)" },
-  { value: "plaintext_unavailable", label: "明文不可见" },
-  { value: "capture_failed", label: "采集失败" },
-  { value: "expired", label: "已过期" },
-  { value: "deleted", label: "已删除" },
-];
-
-const TRAFFIC_CLASS_OPTIONS = [
-  { value: "", label: "全部流量类型" },
-  { value: "target", label: "目标流量" },
-  { value: "platform_control", label: "平台控制面" },
-  { value: "model_gateway", label: "模型网关" },
-  { value: "dns", label: "DNS" },
-  { value: "other", label: "其他" },
-];
+const MATCH_LOCATION_LABEL: Record<string, string> = {
+  url: "URL",
+  req_headers: "请求头",
+  req_body: "请求体",
+  resp_headers: "响应头",
+  resp_body: "响应体",
+};
 
 export interface TrafficAuditExplorerProps {
   scope: "task" | "project" | "global";
@@ -58,17 +38,7 @@ export function TrafficAuditExplorer({
   canvasId,
   initialEvidenceId,
 }: TrafficAuditExplorerProps) {
-  const [protocol, setProtocol] = useState("");
-  const [captureStatus, setCaptureStatus] = useState("");
-  const [trafficClass, setTrafficClass] = useState("");
-  const [targetHost, setTargetHost] = useState("");
-  const [proxyOrEgressIp, setProxyOrEgressIp] = useState("");
-  const [jobFilter, setJobFilter] = useState("");
-  const [attemptFilter, setAttemptFilter] = useState("");
-  const [agentFilter, setAgentFilter] = useState("");
-  const [fromTime, setFromTime] = useState("");
-  const [toTime, setToTime] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
+  const [filter, setFilter] = useState<BurpFilterState>(INITIAL_BURP_FILTER);
   const [limit, setLimit] = useState(50);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -90,19 +60,36 @@ export function TrafficAuditExplorer({
     let cancelled = false;
     setLoading(true);
     setError(null);
+    const mergedHideExt = [
+      filter.hideStatic ? STATIC_EXTENSIONS_CSV : "",
+      filter.hideExtensions.trim(),
+    ].filter(Boolean).join(",");
+
     trafficAuditApi
       .list(scope, { projectId, canvasId }, {
-        protocol: protocol || undefined,
-        capture_status: captureStatus || undefined,
-        traffic_class: trafficClass || undefined,
-        target_host: targetHost || undefined,
-        proxy_or_egress_ip: proxyOrEgressIp || undefined,
-        job_id: jobFilter || undefined,
-        attempt_id: attemptFilter || undefined,
-        agent_instance_id: agentFilter || undefined,
-        from: fromTime || undefined,
-        to: toTime || undefined,
-        q: searchQuery || undefined,
+        history_tab: filter.historyTab !== "all" ? filter.historyTab : undefined,
+        in_scope_only: filter.inScopeOnly || undefined,
+        has_params: filter.hasParams || undefined,
+        methods: filter.methods.length ? filter.methods.join(",") : undefined,
+        status_classes: filter.statusClasses.length ? filter.statusClasses.join(",") : undefined,
+        mime_types: filter.mimeTypes.length ? filter.mimeTypes.join(",") : undefined,
+        show_extensions: filter.showExtensions.trim() || undefined,
+        hide_extensions: mergedHideExt || undefined,
+        q: filter.q.trim() || undefined,
+        search_in: filter.q.trim() ? filter.searchIn.join(",") : undefined,
+        regex: filter.q.trim() && filter.regex ? true : undefined,
+        case_sensitive: filter.q.trim() && filter.caseSensitive ? true : undefined,
+        negative_search: filter.q.trim() && filter.negativeSearch ? true : undefined,
+        protocol: filter.protocol || undefined,
+        capture_status: filter.captureStatus || undefined,
+        traffic_class: filter.trafficClass || undefined,
+        target_host: filter.targetHost.trim() || undefined,
+        proxy_or_egress_ip: filter.proxyOrEgressIp.trim() || undefined,
+        job_id: filter.jobFilter.trim() || undefined,
+        attempt_id: filter.attemptFilter.trim() || undefined,
+        agent_instance_id: filter.agentFilter.trim() || undefined,
+        from: filter.fromTime.trim() || undefined,
+        to: filter.toTime.trim() || undefined,
         limit,
       })
       .then((res) => {
@@ -117,7 +104,7 @@ export function TrafficAuditExplorer({
     return () => {
       cancelled = true;
     };
-  }, [scope, projectId, canvasId, protocol, captureStatus, trafficClass, targetHost, proxyOrEgressIp, jobFilter, attemptFilter, agentFilter, fromTime, toTime, searchQuery, limit, refreshTick]);
+  }, [scope, projectId, canvasId, filter, limit, refreshTick]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -156,17 +143,7 @@ export function TrafficAuditExplorer({
   }, [selectedId, refreshTick]);
 
   const resetFilters = () => {
-    setProtocol("");
-    setCaptureStatus("");
-    setTrafficClass("");
-    setTargetHost("");
-    setProxyOrEgressIp("");
-    setJobFilter("");
-    setAttemptFilter("");
-    setAgentFilter("");
-    setFromTime("");
-    setToTime("");
-    setSearchQuery("");
+    setFilter(INITIAL_BURP_FILTER);
     setLimit(50);
   };
 
@@ -222,31 +199,14 @@ export function TrafficAuditExplorer({
         </div>
       )}
 
-      {/* Filter Bar */}
-      <div className="theme-surface flex flex-wrap items-center gap-2 rounded-xl p-3 ring-1 ring-white/[.07]">
-        <SearchableSelect label="协议" placeholder="全部协议" value={protocol} onChange={setProtocol} options={PROTOCOL_OPTIONS} />
-        <SearchableSelect label="采集状态" placeholder="全部状态" value={captureStatus} onChange={setCaptureStatus} options={CAPTURE_STATUS_OPTIONS} />
-        <SearchableSelect label="流量类型" placeholder="全部类型" value={trafficClass} onChange={setTrafficClass} options={TRAFFIC_CLASS_OPTIONS} />
-        <input value={targetHost} onChange={(e) => setTargetHost(e.target.value)} placeholder="目标域名" className="theme-input-surface h-8 w-32 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={proxyOrEgressIp} onChange={(e) => setProxyOrEgressIp(e.target.value)} placeholder="代理 / 出口 IP" className="theme-input-surface h-8 w-32 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)} placeholder="Agent / __unknown__" className="theme-input-surface h-8 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="搜索路径 / Job / 证据 ID" className="theme-input-surface h-8 min-w-[160px] flex-1 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        <details className="contents">
-          <summary className="cursor-pointer list-none rounded-lg bg-white/[.05] px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-white/[.1]">
-            高级筛选
-          </summary>
-          <input value={jobFilter} onChange={(e) => setJobFilter(e.target.value)} placeholder="Job UUID" className="theme-input-surface h-8 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-          <input value={attemptFilter} onChange={(e) => setAttemptFilter(e.target.value)} placeholder="Attempt UUID" className="theme-input-surface h-8 w-36 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-          <input value={fromTime} onChange={(e) => setFromTime(e.target.value)} placeholder="起始 ISO 时间" className="theme-input-surface h-8 w-40 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-          <input value={toTime} onChange={(e) => setToTime(e.target.value)} placeholder="结束 ISO 时间" className="theme-input-surface h-8 w-40 rounded-lg px-2.5 text-[12px] text-zinc-200" />
-        </details>
-        <button type="button" onClick={resetFilters} className="h-8 rounded-lg bg-white/[.05] px-3 text-[11px] text-zinc-300 hover:bg-white/[.1]">
-          重置
-        </button>
-        <button type="button" onClick={loadList} className="h-8 rounded-lg bg-white/[.05] px-3 text-[11px] text-zinc-300 hover:bg-white/[.1]">
-          刷新
-        </button>
-      </div>
+      {/* Burp-Aligned Filter & Search Bar */}
+      <TrafficBurpFilterBar
+        value={filter}
+        onChange={setFilter}
+        onReset={resetFilters}
+        onRefresh={loadList}
+        total={data?.total ?? null}
+      />
 
       {error ? (
         <div className="rounded-xl bg-red-500/10 p-4 text-[12px] text-red-300 ring-1 ring-red-500/25">
@@ -292,12 +252,23 @@ export function TrafficAuditExplorer({
                         </td>
                         <td
                           title={`${item.method ? `${item.method} ` : ""}${item.target_host ?? ""}${item.target_port ? `:${item.target_port}` : ""}${item.path_query ?? ""}`}
-                          className="max-w-[210px] truncate px-2.5 py-2 font-mono text-[11px] text-zinc-200"
+                          className="max-w-[230px] px-2.5 py-2 font-mono text-[11px] text-zinc-200"
                         >
-                          {item.method ? `${item.method} ` : ""}
-                          {item.target_host ?? "—"}
-                          {item.target_port ? `:${item.target_port}` : ""}
-                          {item.path_query ? item.path_query : ""}
+                          <div className="truncate">
+                            {item.method ? `${item.method} ` : ""}
+                            {item.target_host ?? "—"}
+                            {item.target_port ? `:${item.target_port}` : ""}
+                            {item.path_query ? item.path_query : ""}
+                          </div>
+                          {item.matched_in && item.matched_in.length > 0 && (
+                            <div className="mt-0.5 flex flex-wrap gap-1">
+                              {item.matched_in.map((loc) => (
+                                <span key={loc} className="rounded bg-acc-400/20 px-1 py-0.5 text-[9px] text-acc-300">
+                                  命中:{MATCH_LOCATION_LABEL[loc] ?? loc}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-300">
                           {item.status_code ?? (item.dns_evidence ? String(item.dns_evidence.rcode ?? "—") : "—")}

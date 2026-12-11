@@ -52,3 +52,27 @@ test("base64 decoder formats JSON UTF-8 and binary hex safely", () => {
   assert.equal(formatBytesCompact(512), "512 B");
   assert.equal(formatBytesCompact(2048), "2.0 KiB");
 });
+
+test("Burp-aligned query parameters serialize cleanly for regex, negative search, and search_in", () => {
+  const url = buildTrafficListEndpoint("global", {}, {
+    history_tab: "http",
+    in_scope_only: true,
+    has_params: true,
+    methods: "POST,PUT",
+    status_classes: "2xx,4xx",
+    mime_types: "json",
+    hide_extensions: "css,js,png",
+    q: "ORD-\\d+",
+    search_in: "req_headers,req_body,resp_body",
+    regex: true,
+    case_sensitive: true,
+    negative_search: false,
+  });
+  assert.match(url, /history_tab=http/);
+  assert.match(url, /in_scope_only=true/);
+  assert.match(url, /methods=POST%2CPUT/);
+  assert.match(url, /status_classes=2xx%2C4xx/);
+  assert.match(url, /search_in=req_headers%2Creq_body%2Cresp_body/);
+  assert.match(url, /regex=true/);
+  assert.match(url, /case_sensitive=true/);
+});

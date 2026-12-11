@@ -1,0 +1,401 @@
+import { useState } from "react";
+import { SearchableSelect } from "../SearchableSelect";
+
+export type BurpHistoryTab = "all" | "http" | "websocket" | "dns" | "other";
+export type BurpSearchLocation = "url" | "req_headers" | "req_body" | "resp_headers" | "resp_body";
+
+export interface BurpFilterState {
+  historyTab: BurpHistoryTab;
+  inScopeOnly: boolean;
+  hasParams: boolean;
+  hideStatic: boolean;
+  methods: string[];
+  statusClasses: string[];
+  mimeTypes: string[];
+  showExtensions: string;
+  hideExtensions: string;
+  q: string;
+  searchIn: BurpSearchLocation[];
+  regex: boolean;
+  caseSensitive: boolean;
+  negativeSearch: boolean;
+  protocol: string;
+  captureStatus: string;
+  trafficClass: string;
+  targetHost: string;
+  proxyOrEgressIp: string;
+  agentFilter: string;
+  jobFilter: string;
+  attemptFilter: string;
+  fromTime: string;
+  toTime: string;
+}
+
+export const STATIC_EXTENSIONS_CSV = "css,js,mjs,map,png,jpg,jpeg,gif,svg,ico,webp,woff,woff2,ttf,eot";
+
+export const INITIAL_BURP_FILTER: BurpFilterState = {
+  historyTab: "all",
+  inScopeOnly: false,
+  hasParams: false,
+  hideStatic: false,
+  methods: [],
+  statusClasses: [],
+  mimeTypes: [],
+  showExtensions: "",
+  hideExtensions: "",
+  q: "",
+  searchIn: ["url", "req_headers", "req_body", "resp_headers", "resp_body"],
+  regex: false,
+  caseSensitive: false,
+  negativeSearch: false,
+  protocol: "",
+  captureStatus: "",
+  trafficClass: "",
+  targetHost: "",
+  proxyOrEgressIp: "",
+  agentFilter: "",
+  jobFilter: "",
+  attemptFilter: "",
+  fromTime: "",
+  toTime: "",
+};
+
+const HISTORY_TABS: Array<{ id: BurpHistoryTab; label: string }> = [
+  { id: "all", label: "全部流量" },
+  { id: "http", label: "HTTP 历史" },
+  { id: "websocket", label: "WebSocket 历史" },
+  { id: "dns", label: "DNS 记录" },
+  { id: "other", label: "未知与传输层" },
+];
+
+const METHOD_LIST = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"];
+const STATUS_LIST = [
+  { id: "2xx", label: "2xx 成功" },
+  { id: "3xx", label: "3xx 重定向" },
+  { id: "4xx", label: "4xx 客户端错" },
+  { id: "5xx", label: "5xx 服务端错" },
+  { id: "other", label: "无状态 / DNS" },
+];
+const MIME_LIST = [
+  { id: "json", label: "JSON" },
+  { id: "html", label: "HTML" },
+  { id: "xml", label: "XML" },
+  { id: "script", label: "Script" },
+  { id: "css", label: "CSS" },
+  { id: "image", label: "Image" },
+  { id: "sse", label: "SSE" },
+  { id: "binary", label: "Binary" },
+  { id: "other", label: "Other" },
+];
+const SEARCH_IN_LIST: Array<{ id: BurpSearchLocation; label: string }> = [
+  { id: "url", label: "URL" },
+  { id: "req_headers", label: "请求头" },
+  { id: "req_body", label: "请求体" },
+  { id: "resp_headers", label: "响应头" },
+  { id: "resp_body", label: "响应体" },
+];
+
+const PROTOCOL_OPTIONS = [
+  { value: "", label: "全部协议" },
+  { value: "http", label: "HTTP" },
+  { value: "https", label: "HTTPS" },
+  { value: "sse", label: "SSE" },
+  { value: "ws", label: "WS" },
+  { value: "wss", label: "WSS" },
+  { value: "dns_udp", label: "DNS (UDP)" },
+  { value: "dns_tcp", label: "DNS (TCP)" },
+  { value: "doh_dot", label: "DoH / DoT" },
+  { value: "unknown", label: "未知协议" },
+];
+
+const CAPTURE_STATUS_OPTIONS = [
+  { value: "", label: "全部采集状态" },
+  { value: "complete", label: "完整 (complete)" },
+  { value: "truncated", label: "截断 (truncated)" },
+  { value: "interrupted", label: "中断 (interrupted)" },
+  { value: "plaintext_unavailable", label: "明文不可见" },
+  { value: "capture_failed", label: "采集失败" },
+  { value: "expired", label: "已过期" },
+  { value: "deleted", label: "已删除" },
+];
+
+const TRAFFIC_CLASS_OPTIONS = [
+  { value: "", label: "全部流量类型" },
+  { value: "target", label: "目标流量" },
+  { value: "platform_control", label: "平台控制面" },
+  { value: "model_gateway", label: "模型网关" },
+  { value: "dns", label: "DNS" },
+  { value: "other", label: "其他" },
+];
+
+function toggleArrayItem<T>(list: readonly T[], item: T): T[] {
+  return list.includes(item) ? list.filter((x) => x !== item) : [...list, item];
+}
+
+export function summarizeBurpFilter(f: BurpFilterState): string[] {
+  const chips: string[] = [];
+  if (f.inScopeOnly) chips.push("仅范围内目标");
+  if (f.hasParams) chips.push("仅带参数");
+  if (f.hideStatic) chips.push("隐藏静态资源");
+  if (f.methods.length) chips.push(`方法: ${f.methods.join("/")}`);
+  if (f.statusClasses.length) chips.push(`状态: ${f.statusClasses.join("/")}`);
+  if (f.mimeTypes.length) chips.push(`MIME: ${f.mimeTypes.join("/")}`);
+  if (f.showExtensions.trim()) chips.push(`仅后缀: ${f.showExtensions.trim()}`);
+  if (f.hideExtensions.trim()) chips.push(`隐藏后缀: ${f.hideExtensions.trim()}`);
+  if (f.q.trim()) {
+    const flags = [f.regex ? "正则" : "", f.caseSensitive ? "大小写" : "", f.negativeSearch ? "反选" : ""].filter(Boolean).join(",");
+    chips.push(`搜索: "${f.q.trim()}"${flags ? ` [${flags}]` : ""}`);
+  }
+  if (f.protocol) chips.push(`协议: ${f.protocol}`);
+  if (f.captureStatus) chips.push(`采集: ${f.captureStatus}`);
+  if (f.trafficClass) chips.push(`类型: ${f.trafficClass}`);
+  if (f.targetHost.trim()) chips.push(`Host: ${f.targetHost.trim()}`);
+  if (f.agentFilter.trim()) chips.push(`Agent: ${f.agentFilter.trim()}`);
+  return chips;
+}
+
+export interface TrafficBurpFilterBarProps {
+  value: BurpFilterState;
+  onChange: (next: BurpFilterState) => void;
+  onReset: () => void;
+  onRefresh: () => void;
+  total: number | null;
+}
+
+export function TrafficBurpFilterBar({
+  value,
+  onChange,
+  onReset,
+  onRefresh,
+  total,
+}: TrafficBurpFilterBarProps) {
+  const [expanded, setExpanded] = useState(false);
+  const patch = (partial: Partial<BurpFilterState>) => onChange({ ...value, ...partial });
+  const activeChips = summarizeBurpFilter(value);
+
+  return (
+    <div className="theme-surface flex flex-col gap-2.5 rounded-xl p-3 ring-1 ring-white/[.08]">
+      {/* Row 1: Burp History Tabs + Quick Toggle Checkboxes */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1 rounded-full bg-white/[.03] p-0.5 ring-1 ring-white/[.06]">
+          {HISTORY_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => patch({ historyTab: tab.id })}
+              className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
+                value.historyTab === tab.id ? "theme-chip text-zinc-100" : "text-zinc-500 hover:text-zinc-200"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-300">
+          <label className="flex cursor-pointer items-center gap-1.5">
+            <input type="checkbox" checked={value.inScopeOnly} onChange={(e) => patch({ inScopeOnly: e.target.checked })} />
+            仅范围内目标
+          </label>
+          <label className="flex cursor-pointer items-center gap-1.5">
+            <input type="checkbox" checked={value.hasParams} onChange={(e) => patch({ hasParams: e.target.checked })} />
+            仅带参数请求
+          </label>
+          <label className="flex cursor-pointer items-center gap-1.5">
+            <input type="checkbox" checked={value.hideStatic} onChange={(e) => patch({ hideStatic: e.target.checked })} />
+            隐藏静态资源
+          </label>
+        </div>
+      </div>
+
+      {/* Row 2: Burp Search Bar (Keyword / Regex / Case / Negative / Search-In) + Filter Drawer Toggle */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="theme-input-surface flex h-9 min-w-[260px] flex-1 items-center gap-1 rounded-lg px-2 ring-1 ring-white/[.08]">
+          <input
+            value={value.q}
+            onChange={(e) => patch({ q: e.target.value })}
+            placeholder="Burp 风格搜索：URL / 请求头 / 请求体 / 响应头 / 响应体 / WS / SSE（支持正则）"
+            className="h-full min-w-0 flex-1 bg-transparent px-1 text-[12px] text-zinc-100 outline-none placeholder:text-zinc-500"
+          />
+          <button
+            type="button"
+            title="正则表达式（Regex）"
+            onClick={() => patch({ regex: !value.regex })}
+            className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${value.regex ? "bg-acc-400/25 text-acc-300 ring-1 ring-acc-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
+          >
+            .*
+          </button>
+          <button
+            type="button"
+            title="区分大小写（Case sensitive）"
+            onClick={() => patch({ caseSensitive: !value.caseSensitive })}
+            className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${value.caseSensitive ? "bg-acc-400/25 text-acc-300 ring-1 ring-acc-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            title="反选排除匹配项（Negative search）"
+            onClick={() => patch({ negativeSearch: !value.negativeSearch })}
+            className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${value.negativeSearch ? "bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
+          >
+            反选
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1 text-[10px]">
+          <span className="text-zinc-500">搜位置:</span>
+          {SEARCH_IN_LIST.map((loc) => {
+            const on = value.searchIn.includes(loc.id);
+            return (
+              <button
+                key={loc.id}
+                type="button"
+                onClick={() => {
+                  const next = toggleArrayItem(value.searchIn, loc.id);
+                  if (next.length > 0) patch({ searchIn: next });
+                }}
+                className={`rounded-md px-2 py-1 ${on ? "bg-white/[.1] text-zinc-100" : "bg-white/[.02] text-zinc-500 hover:text-zinc-300"}`}
+              >
+                {loc.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className={`h-9 rounded-lg px-3 text-[11px] ring-1 ${
+            expanded || activeChips.length > 0
+              ? "bg-acc-400/15 text-acc-300 ring-acc-400/35"
+              : "bg-white/[.05] text-zinc-300 ring-white/[.08] hover:bg-white/[.1]"
+          }`}
+        >
+          {expanded ? "收起过滤器" : `完整过滤器${activeChips.length > 0 ? ` (${activeChips.length})` : ""}`}
+        </button>
+        <button type="button" onClick={onReset} className="h-9 rounded-lg bg-white/[.05] px-2.5 text-[11px] text-zinc-300 hover:bg-white/[.1]">
+          重置
+        </button>
+        <button type="button" onClick={onRefresh} className="h-9 rounded-lg bg-white/[.05] px-2.5 text-[11px] text-zinc-300 hover:bg-white/[.1]">
+          刷新
+        </button>
+      </div>
+
+      {/* Active Filter Summary Strip (Burp-style clickable bar) */}
+      {activeChips.length > 0 && (
+        <div
+          onClick={() => setExpanded((v) => !v)}
+          className="flex cursor-pointer flex-wrap items-center gap-1.5 rounded-lg bg-white/[.025] px-2.5 py-1.5 text-[11px] ring-1 ring-white/[.05]"
+        >
+          <span className="font-mono text-[10px] text-zinc-500">FILTER ({total ?? "…"}):</span>
+          {activeChips.map((chip) => (
+            <span key={chip} className="rounded bg-white/[.07] px-2 py-0.5 font-mono text-[10px] text-zinc-200">
+              {chip}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Expanded Burp 4-Section Filter Panel */}
+      {expanded && (
+        <div className="grid gap-3 border-t border-white/[.07] pt-3 lg:grid-cols-2">
+          {/* 1. Request Method & Status Code */}
+          <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.06]">
+            <div className="mb-2 text-[11px] font-medium text-zinc-300">请求方法与状态码</div>
+            <div className="flex flex-wrap gap-1.5">
+              {METHOD_LIST.map((m) => {
+                const on = value.methods.includes(m);
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => patch({ methods: toggleArrayItem(value.methods, m) })}
+                    className={`rounded-md px-2 py-1 font-mono text-[11px] ${on ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40" : "bg-white/[.04] text-zinc-400 hover:text-zinc-200"}`}
+                  >
+                    {m}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {STATUS_LIST.map((s) => {
+                const on = value.statusClasses.includes(s.id);
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => patch({ statusClasses: toggleArrayItem(value.statusClasses, s.id) })}
+                    className={`rounded-md px-2 py-1 font-mono text-[11px] ${on ? "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40" : "bg-white/[.04] text-zinc-400 hover:text-zinc-200"}`}
+                  >
+                    {s.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 2. MIME Type & File Extension */}
+          <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.06]">
+            <div className="mb-2 text-[11px] font-medium text-zinc-300">MIME 类型与文件后缀</div>
+            <div className="flex flex-wrap gap-1.5">
+              {MIME_LIST.map((m) => {
+                const on = value.mimeTypes.includes(m.id);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => patch({ mimeTypes: toggleArrayItem(value.mimeTypes, m.id) })}
+                    className={`rounded-md px-2 py-1 font-mono text-[11px] ${on ? "bg-acc-400/20 text-acc-300 ring-1 ring-acc-400/40" : "bg-white/[.04] text-zinc-400 hover:text-zinc-200"}`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+              <input
+                value={value.showExtensions}
+                onChange={(e) => patch({ showExtensions: e.target.value })}
+                placeholder="仅显示后缀（如 json,php,jsp）"
+                className="theme-input-surface h-8 rounded-md px-2.5 font-mono text-[11px] text-zinc-200"
+              />
+              <input
+                value={value.hideExtensions}
+                onChange={(e) => patch({ hideExtensions: e.target.value })}
+                placeholder="隐藏后缀（如 css,js,png,svg）"
+                className="theme-input-surface h-8 rounded-md px-2.5 font-mono text-[11px] text-zinc-200"
+              />
+            </div>
+          </div>
+
+          {/* 3. Protocol, Traffic Class & Capture Status */}
+          <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.06]">
+            <div className="mb-2 text-[11px] font-medium text-zinc-300">协议、流量类型与采集完整度</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <SearchableSelect label="协议" placeholder="全部协议" value={value.protocol} onChange={(protocol) => patch({ protocol })} options={PROTOCOL_OPTIONS} />
+              <SearchableSelect label="采集状态" placeholder="全部状态" value={value.captureStatus} onChange={(captureStatus) => patch({ captureStatus })} options={CAPTURE_STATUS_OPTIONS} />
+              <SearchableSelect label="流量类型" placeholder="全部类型" value={value.trafficClass} onChange={(trafficClass) => patch({ trafficClass })} options={TRAFFIC_CLASS_OPTIONS} />
+            </div>
+          </div>
+
+          {/* 4. Host, Proxy/Egress IP, Attribution & Time Range */}
+          <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.06]">
+            <div className="mb-2 text-[11px] font-medium text-zinc-300">目标、路径、归属与时间范围</div>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <input value={value.targetHost} onChange={(e) => patch({ targetHost: e.target.value })} placeholder="目标域名" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
+              <input value={value.proxyOrEgressIp} onChange={(e) => patch({ proxyOrEgressIp: e.target.value })} placeholder="代理 / 出口 IP" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
+              <input value={value.agentFilter} onChange={(e) => patch({ agentFilter: e.target.value })} placeholder="Agent / __unknown__" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
+              <input value={value.jobFilter} onChange={(e) => patch({ jobFilter: e.target.value })} placeholder="Job UUID" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
+              <input value={value.attemptFilter} onChange={(e) => patch({ attemptFilter: e.target.value })} placeholder="Attempt UUID" className="theme-input-surface h-8 rounded-md px-2.5 text-[11px] text-zinc-200" />
+              <div className="flex gap-1.5">
+                <input value={value.fromTime} onChange={(e) => patch({ fromTime: e.target.value })} placeholder="起始 ISO" className="theme-input-surface h-8 min-w-0 flex-1 rounded-md px-2 text-[11px] text-zinc-200" />
+                <input value={value.toTime} onChange={(e) => patch({ toTime: e.target.value })} placeholder="结束 ISO" className="theme-input-surface h-8 min-w-0 flex-1 rounded-md px-2 text-[11px] text-zinc-200" />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
