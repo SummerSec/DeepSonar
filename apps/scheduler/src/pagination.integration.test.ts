@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { encodeCursor } from "./pagination.js";
+import { decodeCursor, encodeCursor } from "./pagination.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -65,20 +65,21 @@ if (!testDatabaseUrl) {
 
       const baseSnapshot = { name: "audit", role_kind: "role", platform_tools: ["emit_finding", "mark_job_done"] };
 
-      // Timestamps sharing the same millisecond (different non-zero microseconds) and same microsecond (different IDs).
+      // 故意打乱时间与 ID 的顺序，同微秒记录用 ID 决定先后。
       const jobFixtures = [
-        { id: "00000000-0000-4000-8000-000000000001", created_at: "2026-08-04T12:00:00.501123Z" },
+        { id: "00000000-0000-4000-8000-000000000001", created_at: "2026-08-04T12:00:00.502789Z" },
         { id: "00000000-0000-4000-8000-000000000002", created_at: "2026-08-04T12:00:00.501456Z" },
         { id: "00000000-0000-4000-8000-000000000003", created_at: "2026-08-04T12:00:00.501456Z" },
         { id: "00000000-0000-4000-8000-000000000004", created_at: "2026-08-04T12:00:00.501923Z" },
-        { id: "00000000-0000-4000-8000-000000000005", created_at: "2026-08-04T12:00:00.502789Z" },
+        { id: "00000000-0000-4000-8000-000000000005", created_at: "2026-08-04T12:00:00.501123Z" },
       ];
+      // 先绑定文本，避免 postgres.js 把 timestamptz 参数转成毫秒精度的 Date。
       for (const fixture of jobFixtures) {
         await sql`
           INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json, created_at)
           VALUES (
             ${fixture.id}::uuid, ${projectId}::uuid, ${canvasId}::uuid, 'audit', 'succeeded',
-            ${sql.json(baseSnapshot)}, ${sql.json({})}, ${fixture.created_at}::timestamptz
+            ${sql.json(baseSnapshot)}, ${sql.json({})}, ${fixture.created_at}::text::timestamptz
           )`;
       }
 
@@ -96,7 +97,7 @@ if (!testDatabaseUrl) {
           INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, status, verification_status, body_json, created_at)
           VALUES (
             ${fixture.id}::uuid, ${canvasId}::uuid, ${originJobId}::uuid, 'fact', ${`Fact ${index + 1}`},
-            'open', 'unverified', ${sql.json({ description: `Fact ${index + 1}` })}, ${fixture.created_at}::timestamptz
+            'open', 'unverified', ${sql.json({ description: `Fact ${index + 1}` })}, ${fixture.created_at}::text::timestamptz
           )`;
       }
 
@@ -111,7 +112,7 @@ if (!testDatabaseUrl) {
       for (const [index, stamp] of eventTimestamps.entries()) {
         const [row] = await sql<{ id: string }[]>`
           INSERT INTO events (event_id, job_id, job_seq, type, payload_json, created_at)
-          VALUES (${randomUUID()}::uuid, ${originJobId}::uuid, ${index + 1}, 'progress', ${sql.json({ step: index + 1 })}, ${stamp}::timestamptz)
+          VALUES (${randomUUID()}::uuid, ${originJobId}::uuid, ${index + 1}, 'progress', ${sql.json({ step: index + 1 })}, ${stamp}::text::timestamptz)
           RETURNING id::text AS id`;
         insertedEventIds.push(row.id);
       }
@@ -133,93 +134,60 @@ if (!testDatabaseUrl) {
           VALUES (
             ${fixture.id}::uuid, ${projectId}::uuid, ${originJobId}::uuid, ${node.id}::uuid,
             ${`fp-${index + 1}`}, ${`Finding ${index + 1}`}, 'high', 'security.vulnerability',
-            ${fixture.created_at}::timestamptz
+            ${fixture.created_at}::text::timestamptz
           )`;
       }
 
-      async function walkPages(baseUrl: string, limit: number, maxPages = 20): Promise<Array<Record<string, unknown>>> {
-        const collected: Array<Record<string, unknown>> = [];
-        let cursor: string | null = null;
-        let pages = 0;
-        do {
-          assert.ok(++pages <= maxPages, `pagination for ${baseUrl} exceeded ${maxPages} pages (possible loop)`);
-          const sep = baseUrl.includes("?") ? "&" : "?";
-          const url: string = `${baseUrl}${sep}limit=${limit}${cursor ? `&after=${encodeURIComponent(cursor)}` : ""}`;
-          const res = await app.inject({ method: "GET", url });
-          assert.equal(res.statusCode, 200, `${url} returned ${res.statusCode}: ${res.body}`);
-          const body = res.json() as PageResponse<Record<string, unknown>>;
-          for (const item of body.items) {
-            assert.equal("cursor_created_at" in item, false, `cursor_created_at must be stripped from ${baseUrl}`);
-          }
-          collected.push(...body.items);
-          if (body.has_more) {
-            assert.ok(body.next_cursor, `${url} has_more=true must return next_cursor`);
-          } else {
-            assert.equal(body.next_cursor, null, `${url} has_more=false must return next_cursor=null`);
-          }
-          cursor = body.next_cursor;
-        } while (cursor);
-        return collected;
-      }
-
-      // 1. Jobs DESC: limit=1 and limit=2 must match exact order without skipping same-ms rows.
-      const expectedJobIds = [...jobFixtures].reverse().map((item) => item.id);
-      for (const limit of [1, 2]) {
-        const walked = await walkPages(`/jobs?canvas_id=${canvasId}`, limit);
-        assert.deepEqual(walked.map((row) => row.id), expectedJobIds, `jobs limit=${limit}`);
-      }
-
-      // 2. Facts DESC: limit=1 and limit=2.
-      const expectedFactIds = [...factFixtures].reverse().map((item) => item.id);
-      for (const limit of [1, 2]) {
-        const walked = await walkPages(`/canvases/${canvasId}/facts`, limit);
-        assert.deepEqual(walked.map((row) => row.id), expectedFactIds, `facts limit=${limit}`);
-      }
-
-      // 3. Events ASC: limit=1 must strictly advance and terminate with exact IDs.
-      for (const limit of [1, 2]) {
-        const walked = await walkPages(`/jobs/${originJobId}/events`, limit);
-        assert.deepEqual(walked.map((row) => String(row.id)), insertedEventIds, `events limit=${limit}`);
-      }
-
-      // 4. Findings DESC: limit=1 and limit=2.
-      const expectedFindingIds = [...findingFixtures].reverse().map((item) => item.id);
-      for (const limit of [1, 2]) {
-        const walked = await walkPages(`/findings?canvas_id=${canvasId}`, limit);
-        assert.deepEqual(walked.map((row) => row.id), expectedFindingIds, `findings limit=${limit}`);
-      }
-
-      // 5. Legacy 3-digit millisecond cursors must deterministically fail closed with 400 INVALID_CURSOR.
-      const legacyCases = [
-        {
-          name: "jobs",
-          url: `/jobs?canvas_id=${canvasId}&limit=1&after=${encodeURIComponent(
-            encodeCursor({ kind: "jobs", id: jobFixtures[3].id, created_at: "2026-08-04T12:00:00.501Z" }),
-          )}`,
-        },
-        {
-          name: "facts",
-          url: `/canvases/${canvasId}/facts?limit=1&after=${encodeURIComponent(
-            encodeCursor({ kind: "facts", id: factFixtures[3].id, created_at: "2026-08-04T12:01:00.501Z" }),
-          )}`,
-        },
-        {
-          name: "events",
-          url: `/jobs/${originJobId}/events?limit=1&after=${encodeURIComponent(
-            encodeCursor({ kind: "events", id: insertedEventIds[0], created_at: "2026-08-04T12:02:00.501Z" }),
-          )}`,
-        },
-        {
-          name: "findings",
-          url: `/findings?canvas_id=${canvasId}&limit=1&after=${encodeURIComponent(
-            encodeCursor({ kind: "findings", id: findingFixtures[3].id, created_at: "2026-08-04T12:03:00.501Z" }),
-          )}`,
-        },
+      type Fixture = { id: string; created_at: string };
+      // 不使用分页路由或游标计算来确定顺序。回读文本也避开 Date 的毫秒精度。
+      const stamp = sql`to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+      const cases = [
+        { kind: "jobs", url: `/jobs?canvas_id=${canvasId}`, fixtures: jobFixtures, sorted: await sql<Fixture[]>`
+          SELECT id, ${stamp} AS created_at FROM jobs WHERE canvas_id = ${canvasId} ORDER BY jobs.created_at DESC, id DESC` },
+        { kind: "facts", url: `/canvases/${canvasId}/facts`, fixtures: factFixtures, sorted: await sql<Fixture[]>`
+          SELECT id, ${stamp} AS created_at FROM canvas_nodes WHERE canvas_id = ${canvasId} AND node_type = 'fact'
+          ORDER BY canvas_nodes.created_at DESC, id DESC` },
+        { kind: "events", url: `/jobs/${originJobId}/events`, fixtures: eventTimestamps.map((created_at, i) => ({ id: insertedEventIds[i], created_at })), sorted: await sql<Fixture[]>`
+          SELECT id::text AS id, ${stamp} AS created_at FROM events WHERE job_id = ${originJobId}
+          ORDER BY events.created_at ASC, events.id ASC` },
+        { kind: "findings", url: `/findings?canvas_id=${canvasId}`, fixtures: findingFixtures, sorted: await sql<Fixture[]>`
+          SELECT id, ${stamp} AS created_at FROM findings WHERE project_id = ${projectId} ORDER BY findings.created_at DESC, id DESC` },
       ];
-      for (const legacy of legacyCases) {
-        const res = await app.inject({ method: "GET", url: legacy.url });
-        assert.equal(res.statusCode, 400, `${legacy.name} legacy 3-digit ms cursor must return 400`);
-        assert.equal((res.json() as { error_code?: string }).error_code, "INVALID_CURSOR", `${legacy.name} error_code`);
+      for (const { kind, url, fixtures, sorted } of cases) {
+        const stampsById = (rows: Fixture[]) => new Map(rows.map((row) => [row.id, row.created_at]));
+        assert.deepEqual(stampsById(sorted), stampsById(fixtures), `${kind} stored timestamps retain all six digits`);
+        for (const limit of [1, 2]) {
+          const ids: string[] = [];
+          let cursor: string | null = null;
+          const separator = url.includes("?") ? "&" : "?";
+          do {
+            assert.ok(ids.length < sorted.length, `${kind} cursor did not terminate`);
+            const pageUrl: string = `${url}${separator}limit=${limit}${cursor ? `&after=${encodeURIComponent(cursor)}` : ""}`;
+            const res = await app.inject({ method: "GET", url: pageUrl });
+            assert.equal(res.statusCode, 200, `${pageUrl} returned ${res.statusCode}: ${res.body}`);
+            const body = res.json() as PageResponse<Record<string, unknown>>;
+            const expected = sorted.slice(ids.length, ids.length + limit);
+            assert.deepEqual(body.items.map((item) => String(item.id)), expected.map((item) => item.id), `${kind} limit=${limit} boundary`);
+            for (const item of body.items) assert.equal("cursor_created_at" in item, false, kind);
+            ids.push(...body.items.map((item) => String(item.id)));
+            assert.equal(body.has_more, ids.length < sorted.length, kind);
+            if (body.has_more) {
+              const last = expected.at(-1)!;
+              assert.deepEqual(decodeCursor(body.next_cursor, kind), { v: 1, kind, ...last }, `${kind} cursor preserves time and ID`);
+            } else {
+              assert.equal(body.next_cursor, null, kind);
+            }
+            cursor = body.next_cursor;
+          } while (cursor);
+          assert.deepEqual(ids, sorted.map((item) => item.id), `${kind} limit=${limit}`);
+        }
+
+        const first = fixtures[0];
+        const legacyCursor = encodeCursor({ kind, id: first.id, created_at: first.created_at.replace(/\d{3}Z$/, "Z") });
+        const separator = url.includes("?") ? "&" : "?";
+        const res = await app.inject({ method: "GET", url: `${url}${separator}limit=1&after=${encodeURIComponent(legacyCursor)}` });
+        assert.equal(res.statusCode, 400, `${kind} legacy 3-digit ms cursor must return 400`);
+        assert.equal((res.json() as { error_code?: string }).error_code, "INVALID_CURSOR", `${kind} error_code`);
       }
     } finally {
       if (closeApp) await closeApp().catch(() => {});
