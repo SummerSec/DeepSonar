@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { AGENT_CLI_RUNTIME_ADAPTERS } from "./runtime-adapters.js";
 import { runRealAgent } from "./runtime-agent.js";
 import type { RuntimeHost, RuntimeProcess, RuntimeProcessChunk } from "./runtime-host.js";
 
@@ -161,3 +162,220 @@ for (const interruption of ["job cancelled", "runtime deadline timeout"]) {
     assert.equal(process.prompts, 1);
   });
 }
+
+class ScriptedDshProcess extends DshProcess {
+  shutdowns = 0;
+  constructor(private readonly turns: Array<(sessionId: string) => Record<string, unknown>[]>) {
+    super();
+  }
+  async write(input: string) {
+    const command = JSON.parse(input);
+    if (command.method === "initialize") return super.write(input);
+    if (command.method === "shutdown") {
+      this.shutdowns++;
+      return super.write(input);
+    }
+    assert.equal(command.method, "session/prompt");
+    const turn = this.turns[this.prompts++];
+    assert.ok(turn, `unexpected prompt #${this.prompts}`);
+    this.emit({ jsonrpc: "2.0", id: command.id, result: { messageId: `msg-${this.prompts}` } });
+    for (const record of turn(command.params.sessionId)) this.emit(record);
+  }
+}
+
+const dshSpecBase = {
+  provider: "dsh" as const,
+  env: {},
+  input: "inspect target",
+  model: "smoke",
+  contextIdentity: {
+    context_id: "ctx_dsh_empty_stop",
+    context_revision: 0,
+    adapter_id: "dsh" as const,
+    adapter_version: "0.2.2-rc.1",
+    runtime_identity: "runtime",
+    transform_chain_digest: `sha256:${"b".repeat(64)}`,
+  },
+  dshProvider: {
+    provider: "gateway",
+    model: "smoke",
+    config: {
+      providers: {
+        gateway: {
+          api: "openai-completions" as const,
+          apiKeyEnv: "DEEPSONAR_JOB_GATEWAY",
+          baseURL: "http://127.0.0.1:1",
+          models: [{ id: "smoke" }],
+        },
+      },
+    },
+  },
+};
+
+function dshSessionEvent(sessionId: string, event: Record<string, unknown>): Record<string, unknown> {
+  return { jsonrpc: "2.0", method: "session.event", params: { sessionId, event } };
+}
+
+for (const [label, shape, finalStepEvents] of [
+  ["reasoning-delta chunk after tool call", "thinking_only", (sid: string) => [
+    dshSessionEvent(sid, { type: "assistant/chunk", data: { chunk: { type: "reasoning-delta", text: "<dots_function_call><invoke name=\"bash\"/></dots_function_call>" } } }),
+  ]],
+  ["reasoning-only assistant/message", "thinking_only", (sid: string) => [
+    dshSessionEvent(sid, {
+      type: "assistant/message",
+      data: {
+        turn: 1,
+        step: 2,
+        message: {
+          role: "assistant",
+          content: [{ type: "reasoning", text: "private fixture reasoning" }],
+          source: { kind: "model", replayState: { response: { stopReason: "stop" } } },
+        },
+      },
+    }),
+  ]],
+  ["empty assistant/message", "empty", (sid: string) => [
+    dshSessionEvent(sid, {
+      type: "assistant/message",
+      data: {
+        turn: 1,
+        step: 2,
+        message: {
+          role: "assistant",
+          content: [],
+          source: { kind: "model", replayState: { response: { stopReason: "stop" } } },
+        },
+      },
+    }),
+  ]],
+] as const) {
+  for (const accepted of [false, true]) {
+    test(`#1521 DSH stop with ${label} (${shape}), completion accepted=${accepted}`, async () => {
+      const process = new ScriptedDshProcess([(sid) => [
+        { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "running" } },
+        dshSessionEvent(sid, { type: "turn/start", data: { turn: 1 } }),
+        dshSessionEvent(sid, {
+          type: "assistant/message",
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              role: "assistant",
+              content: [
+                { type: "text", text: "earlier step text must not mask empty final step" },
+                { type: "tool-call", id: "call-1", name: "bash", arguments: "{\"command\":\"pwd\"}" },
+              ],
+              source: { kind: "model", replayState: { response: { stopReason: "toolUse" } } },
+            },
+          },
+        }),
+        dshSessionEvent(sid, { type: "tool/call", data: { callId: "call-1", name: "bash", arguments: "{\"command\":\"pwd\"}" } }),
+        dshSessionEvent(sid, { type: "tool/result", data: { callId: "call-1", message: { content: [{ type: "text", text: "/workspace" }], isError: false } } }),
+        ...finalStepEvents(sid),
+        dshSessionEvent(sid, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } }),
+        { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } },
+      ]]);
+      const diagnostics: Record<string, unknown>[] = [];
+      const host: RuntimeHost = {
+        run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+        runAsync: async () => process,
+        uploadFile: async () => {},
+        readWorkspaceFile: async () => Buffer.from(""),
+        writeHumanInboxFile: async () => {},
+      };
+      const result = await runRealAgent(host, {
+        ...dshSpecBase,
+        onEvent: (event) => {
+          if (event.type === "runtime.diagnostic" && event.code === "DSH_MODEL_RESPONSE_WITHOUT_OUTPUT") {
+            diagnostics.push(event);
+          }
+        },
+        completionGate: () => accepted,
+        nudgeMessage: "unexpected nudge",
+      });
+      assert.deepEqual(
+        diagnostics.map((event) => [event.stop_reason, event.content_shape, event.completion_nudges_used]),
+        accepted ? [] : [["stop", shape, 0]],
+      );
+      assert.equal(result.terminalOutcome, accepted ? "success" : "failure");
+      if (accepted) assert.equal(result.error, undefined);
+      else assert.equal(result.error, `DSH_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=${shape}`);
+      assert.equal(process.prompts, 1);
+      assert.equal(process.shutdowns, 1);
+    });
+  }
+}
+
+test("#1521 DSH nudge turn ending with thinking-only stop records nudges used and stops without further nudges", async () => {
+  const process = new ScriptedDshProcess([
+    (sid) => [
+      { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "running" } },
+      dshSessionEvent(sid, { type: "turn/start", data: { turn: 1 } }),
+      dshSessionEvent(sid, {
+        type: "assistant/message",
+        data: { turn: 1, step: 1, message: { role: "assistant", content: [{ type: "text", text: "still working" }] } },
+      }),
+      dshSessionEvent(sid, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } }),
+      { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } },
+    ],
+    (sid) => [
+      { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "running" } },
+      dshSessionEvent(sid, { type: "turn/start", data: { turn: 2 } }),
+      dshSessionEvent(sid, { type: "assistant/chunk", data: { chunk: { type: "reasoning-delta", text: "only thinking after nudge" } } }),
+      dshSessionEvent(sid, { type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } }),
+      { jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } },
+    ],
+  ]);
+  const diagnostics: Record<string, unknown>[] = [];
+  const host: RuntimeHost = {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async () => process,
+    uploadFile: async () => {},
+    readWorkspaceFile: async () => Buffer.from(""),
+    writeHumanInboxFile: async () => {},
+  };
+  const result = await runRealAgent(host, {
+    ...dshSpecBase,
+    onEvent: (event) => {
+      if (event.type === "runtime.diagnostic" && event.code === "DSH_MODEL_RESPONSE_WITHOUT_OUTPUT") diagnostics.push(event);
+    },
+    completionGate: () => false,
+    nudgeMessage: "please call mark_job_done",
+  });
+  assert.deepEqual(diagnostics.map((event) => [event.stop_reason, event.content_shape, event.completion_nudges_used]), [["stop", "thinking_only", 1]]);
+  assert.equal(result.terminalOutcome, "failure");
+  assert.equal(result.error, "DSH_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=thinking_only");
+  assert.equal(process.prompts, 2);
+  assert.equal(process.shutdowns, 1);
+});
+
+test("#1521 DSH preserves tool calls, upstream turn errors, and max-tokens stops", () => {
+  const decode = AGENT_CLI_RUNTIME_ADAPTERS.dsh.decodeOutput;
+  const sid = "session-guard-check";
+
+  const toolState: Parameters<typeof decode>[1] = { sessionId: sid };
+  decode(dshSessionEvent(sid, { type: "turn/start", data: { turn: 1 } }), toolState);
+  decode(dshSessionEvent(sid, { type: "assistant/message", data: { message: { role: "assistant", content: [] } } }), toolState);
+  decode(dshSessionEvent(sid, { type: "tool/call", data: { callId: "t1", name: "bash", arguments: "{}" } }), toolState);
+  decode(dshSessionEvent(sid, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } }), toolState);
+  const toolSettled = decode({ jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } }, toolState);
+  assert.equal(toolSettled[0]?.type, "agent_settled");
+  assert.equal(toolState.dshStepOutput?.stopWithoutOutput, undefined);
+
+  const errorState: Parameters<typeof decode>[1] = { sessionId: sid };
+  decode(dshSessionEvent(sid, { type: "turn/start", data: { turn: 1 } }), errorState);
+  decode(dshSessionEvent(sid, { type: "assistant/chunk", data: { chunk: { type: "reasoning-delta", text: "partial reasoning" } } }), errorState);
+  decode(dshSessionEvent(sid, { type: "turn/end", data: { turn: 1, reason: { kind: "error", message: "HTTP 502 upstream error" } } }), errorState);
+  const errorSettled = decode({ jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } }, errorState);
+  assert.equal(errorSettled[0]?.type, "result");
+  assert.equal(errorSettled[0]?.is_error, true);
+  assert.match(String(errorSettled[0]?.result), /HTTP 502 upstream error/u);
+
+  const maxTokensState: Parameters<typeof decode>[1] = { sessionId: sid };
+  decode(dshSessionEvent(sid, { type: "turn/start", data: { turn: 1 } }), maxTokensState);
+  decode(dshSessionEvent(sid, { type: "assistant/chunk", data: { chunk: { type: "reasoning-delta", text: "truncated thinking" } } }), maxTokensState);
+  decode(dshSessionEvent(sid, { type: "turn/end", data: { turn: 1, reason: { kind: "max-tokens" } } }), maxTokensState);
+  const maxTokensSettled = decode({ jsonrpc: "2.0", method: "session.status", params: { sessionId: sid, status: "idle" } }, maxTokensState);
+  assert.equal(maxTokensSettled[0]?.type, "agent_settled");
+  assert.equal(maxTokensState.dshStepOutput?.stopWithoutOutput, undefined);
+});

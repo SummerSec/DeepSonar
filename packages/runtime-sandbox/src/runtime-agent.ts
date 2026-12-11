@@ -1539,9 +1539,13 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
             }
             for (const event of decodedEvents) {
               let parsed = event;
-              const emptyStop = event.type === "agent_settled" && adapterState.piMessageOutput?.stopWithoutOutput;
+              const emptyStop = event.type === "agent_settled" && (
+                adapter.id === "dsh"
+                  ? adapterState.dshStepOutput?.stopWithoutOutput
+                  : adapterState.piMessageOutput?.stopWithoutOutput
+              );
               if (emptyStop && spec.completionGate?.() !== true) {
-                const code = "PI_MODEL_RESPONSE_WITHOUT_OUTPUT";
+                const code = adapter.id === "dsh" ? "DSH_MODEL_RESPONSE_WITHOUT_OUTPUT" : "PI_MODEL_RESPONSE_WITHOUT_OUTPUT";
                 recoveryEvent(code, { stop_reason: "stop", content_shape: emptyStop, completion_nudges_used: maxCompletionNudges - nudgesLeft });
                 parsed = { type: "result", subtype: "error", is_error: true, result: `${code}: stop_reason=stop content=${emptyStop}` };
               }
