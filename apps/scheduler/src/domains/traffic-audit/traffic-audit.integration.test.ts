@@ -306,6 +306,42 @@ if (!testDatabaseUrl) {
       assert.equal(globalSearchBFromA.statusCode, 200);
       assert.equal(globalSearchBFromA.json().total, 0);
 
+      // Burp-aligned search across request body + regex + negative search + method/status/in_scope + invalid regex 400
+      const burpBodyRegex = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?q=${encodeURIComponent("target-raw-body-[a-z]+")}&regex=true&search_in=req_body&methods=POST&status_classes=2xx&in_scope_only=true&has_params=true`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(burpBodyRegex.statusCode, 200);
+      assert.equal(burpBodyRegex.json().total, 1);
+      assert.equal(burpBodyRegex.json().items[0].id, recA1Main.id);
+      assert.deepEqual(burpBodyRegex.json().items[0].matched_in, ["req_body"]);
+
+      const burpNegative = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?q=target-raw-body-alpha&negative_search=true&search_in=req_body`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(burpNegative.statusCode, 200);
+      assert.ok(!burpNegative.json().items.some((i: { id: string }) => i.id === recA1Main.id));
+
+      // Cross-project body search must NEVER match Project B's raw body!
+      const crossProjectBodySearch = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?q=project-b-raw&search_in=resp_body`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(crossProjectBodySearch.statusCode, 200);
+      assert.equal(crossProjectBodySearch.json().total, 0);
+
+      const badRegex = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?q=${encodeURIComponent("[bad-regex")}&regex=true`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(badRegex.statusCode, 400);
+      assert.equal(badRegex.json().error_code, "INVALID_REGEX");
+
       // Cross-project direct links & raw downloads MUST fail with 403
       for (const forbiddenUrl of [
         `/projects/${projectB}/traffic`,

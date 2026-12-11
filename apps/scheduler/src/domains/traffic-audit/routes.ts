@@ -1,6 +1,17 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { sql } from "../../db.js";
 import { isUuid, PROJECT_MISMATCH, resolveActorProjectId } from "../../project-scope.js";
+import {
+  BURP_HISTORY_TABS,
+  BURP_MIME_TYPES,
+  BURP_SEARCH_LOCATIONS,
+  BURP_STATUS_CLASSES,
+  InvalidTrafficFilterError,
+  type BurpHistoryTab,
+  type BurpMimeType,
+  type BurpSearchLocation,
+  type BurpStatusClass,
+} from "./burp-filter.js";
 import { TrafficAuditPolicyPatchSchema, TrafficDeleteBodySchema } from "./contract.js";
 import {
   deleteTrafficEvidence,
@@ -10,6 +21,7 @@ import {
   queryTrafficEvidence,
   readTrafficEvidenceRaw,
   upsertProjectTrafficAuditPolicy,
+  type TrafficQueryFilters,
 } from "./store.js";
 
 type TrafficQueryParams = {
@@ -24,7 +36,19 @@ type TrafficQueryParams = {
   capture_status?: string;
   target_host?: string;
   proxy_or_egress_ip?: string;
+  history_tab?: string;
+  in_scope_only?: string;
+  has_params?: string;
+  methods?: string;
+  status_classes?: string;
+  mime_types?: string;
+  show_extensions?: string;
+  hide_extensions?: string;
   q?: string;
+  search_in?: string;
+  regex?: string;
+  case_sensitive?: string;
+  negative_search?: string;
   from?: string;
   to?: string;
   limit?: string;
@@ -35,6 +59,70 @@ function parseOptionalInt(raw: string | undefined): number | undefined {
   if (!raw) return undefined;
   const n = Number(raw);
   return Number.isFinite(n) ? Math.trunc(n) : undefined;
+}
+
+function parseBoolParam(raw: string | undefined): boolean | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  return raw === "true" || raw === "1";
+}
+
+function parseCsvParam(raw: string | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  const values = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  return values.length > 0 ? values : undefined;
+}
+
+function parseEnumCsv<T extends string>(raw: string | undefined, allowed: readonly T[]): T[] | undefined {
+  const values = parseCsvParam(raw);
+  if (!values) return undefined;
+  const set = new Set<string>(allowed);
+  const filtered = values.filter((v): v is T => set.has(v));
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+function buildBurpQueryFields(q: TrafficQueryParams): Partial<TrafficQueryFilters> {
+  const historyTab = q.history_tab && (BURP_HISTORY_TABS as readonly string[]).includes(q.history_tab)
+    ? (q.history_tab as BurpHistoryTab)
+    : undefined;
+  return {
+    jobId: q.job_id || undefined,
+    attemptId: q.attempt_id || undefined,
+    agentInstanceId: q.agent_instance_id || undefined,
+    attributionStatus: q.attribution_status || undefined,
+    trafficClass: q.traffic_class || undefined,
+    protocol: q.protocol || undefined,
+    captureStatus: q.capture_status || undefined,
+    targetHost: q.target_host || undefined,
+    proxyOrEgressIp: q.proxy_or_egress_ip || undefined,
+    historyTab,
+    inScopeOnly: parseBoolParam(q.in_scope_only),
+    hasParams: parseBoolParam(q.has_params),
+    methods: parseCsvParam(q.methods)?.map((m) => m.toUpperCase()),
+    statusClasses: parseEnumCsv<BurpStatusClass>(q.status_classes, BURP_STATUS_CLASSES),
+    mimeTypes: parseEnumCsv<BurpMimeType>(q.mime_types, BURP_MIME_TYPES),
+    showExtensions: parseCsvParam(q.show_extensions),
+    hideExtensions: parseCsvParam(q.hide_extensions),
+    q: q.q || undefined,
+    searchIn: parseEnumCsv<BurpSearchLocation>(q.search_in, BURP_SEARCH_LOCATIONS),
+    regex: parseBoolParam(q.regex),
+    caseSensitive: parseBoolParam(q.case_sensitive),
+    negativeSearch: parseBoolParam(q.negative_search),
+    from: q.from || undefined,
+    to: q.to || undefined,
+    limit: parseOptionalInt(q.limit),
+    offset: parseOptionalInt(q.offset),
+  };
+}
+
+async function runQueryOrReplyError(reply: FastifyReply, filters: TrafficQueryFilters) {
+  try {
+    return await queryTrafficEvidence(filters);
+  } catch (error) {
+    if (error instanceof InvalidTrafficFilterError) {
+      return reply.code(error.statusCode).send({ error: error.message, error_code: error.code });
+    }
+    throw error;
+  }
 }
 
 function validateOptionalUuid(value: string | undefined): boolean {
@@ -88,24 +176,11 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     if (!validateOptionalUuid(q.job_id) || !validateOptionalUuid(q.attempt_id)) {
       return reply.code(400).send({ error: "invalid filter uuid", error_code: "INVALID_ID" });
     }
-    return queryTrafficEvidence({
+    return runQueryOrReplyError(reply, {
       actorProjectId: req.actor?.projectId,
       projectId: String(canvas.project_id),
       canvasId,
-      jobId: q.job_id || undefined,
-      attemptId: q.attempt_id || undefined,
-      agentInstanceId: q.agent_instance_id || undefined,
-      attributionStatus: q.attribution_status || undefined,
-      trafficClass: q.traffic_class || undefined,
-      protocol: q.protocol || undefined,
-      captureStatus: q.capture_status || undefined,
-      targetHost: q.target_host || undefined,
-      proxyOrEgressIp: q.proxy_or_egress_ip || undefined,
-      q: q.q || undefined,
-      from: q.from || undefined,
-      to: q.to || undefined,
-      limit: parseOptionalInt(q.limit),
-      offset: parseOptionalInt(q.offset),
+      ...buildBurpQueryFields(q),
     });
   });
 
@@ -124,24 +199,11 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
         return reply.code(403).send({ error: "canvas project mismatch", error_code: PROJECT_MISMATCH });
       }
     }
-    return queryTrafficEvidence({
+    return runQueryOrReplyError(reply, {
       actorProjectId: req.actor?.projectId,
       projectId,
       canvasId: q.canvas_id || undefined,
-      jobId: q.job_id || undefined,
-      attemptId: q.attempt_id || undefined,
-      agentInstanceId: q.agent_instance_id || undefined,
-      attributionStatus: q.attribution_status || undefined,
-      trafficClass: q.traffic_class || undefined,
-      protocol: q.protocol || undefined,
-      captureStatus: q.capture_status || undefined,
-      targetHost: q.target_host || undefined,
-      proxyOrEgressIp: q.proxy_or_egress_ip || undefined,
-      q: q.q || undefined,
-      from: q.from || undefined,
-      to: q.to || undefined,
-      limit: parseOptionalInt(q.limit),
-      offset: parseOptionalInt(q.offset),
+      ...buildBurpQueryFields(q),
     });
   });
 
@@ -166,24 +228,11 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
         return reply.code(403).send({ error: "canvas project mismatch", error_code: PROJECT_MISMATCH });
       }
     }
-    return queryTrafficEvidence({
+    return runQueryOrReplyError(reply, {
       actorProjectId: req.actor?.projectId,
       projectId: resolved.projectId ?? undefined,
       canvasId: q.canvas_id || undefined,
-      jobId: q.job_id || undefined,
-      attemptId: q.attempt_id || undefined,
-      agentInstanceId: q.agent_instance_id || undefined,
-      attributionStatus: q.attribution_status || undefined,
-      trafficClass: q.traffic_class || undefined,
-      protocol: q.protocol || undefined,
-      captureStatus: q.capture_status || undefined,
-      targetHost: q.target_host || undefined,
-      proxyOrEgressIp: q.proxy_or_egress_ip || undefined,
-      q: q.q || undefined,
-      from: q.from || undefined,
-      to: q.to || undefined,
-      limit: parseOptionalInt(q.limit),
-      offset: parseOptionalInt(q.offset),
+      ...buildBurpQueryFields(q),
     });
   });
 

@@ -9,6 +9,18 @@ import {
 import { sql as defaultSql } from "../../db.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import {
+  classifyMimeCategory,
+  compileSearchMatcher,
+  detectHasParams,
+  evaluateBurpFilters,
+  extractResponseContentType,
+  needsPayloadForBurpFilter,
+  type BurpHistoryTab,
+  type BurpMimeType,
+  type BurpSearchLocation,
+  type BurpStatusClass,
+} from "./burp-filter.js";
+import {
   DEFAULT_MAX_BYTES_PER_ATTEMPT,
   DEFAULT_MAX_BYTES_PER_PROJECT,
   DEFAULT_RETENTION_DAYS,
@@ -88,6 +100,8 @@ export interface TrafficEvidenceSummary {
   deletion_reason: string | null;
   observed_at: string;
   created_at: string;
+  /** Non-empty when a Burp search query matched specific sections (url, req_headers, req_body, resp_headers, resp_body). */
+  matched_in?: BurpSearchLocation[];
 }
 
 export interface TrafficEvidenceDetail extends TrafficEvidenceSummary {
@@ -107,7 +121,19 @@ export interface TrafficQueryFilters {
   captureStatus?: string;
   targetHost?: string;
   proxyOrEgressIp?: string;
+  historyTab?: BurpHistoryTab;
+  inScopeOnly?: boolean;
+  hasParams?: boolean;
+  methods?: string[];
+  statusClasses?: BurpStatusClass[];
+  mimeTypes?: BurpMimeType[];
+  showExtensions?: string[];
+  hideExtensions?: string[];
   q?: string;
+  searchIn?: BurpSearchLocation[];
+  regex?: boolean;
+  caseSensitive?: boolean;
+  negativeSearch?: boolean;
   from?: string;
   to?: string;
   limit?: number;
@@ -440,6 +466,12 @@ export async function ingestTrafficRecord(
   const scrubbedSummary = scrubJsonValue(input.summary ?? {}, extraSecrets) as Record<string, unknown>;
   const scrubbedDns = input.dnsEvidence ? (scrubJsonValue(input.dnsEvidence, extraSecrets) as Record<string, unknown>) : null;
   const scrubbedPayload: RawTrafficPayload | null = scrubRawPayload(input.rawPayload, input.trafficClass, extraSecrets);
+  scrubbedSummary.response_mime = classifyMimeCategory(
+    extractResponseContentType(scrubbedPayload),
+    input.protocol,
+    cleanedPathQuery,
+  );
+  scrubbedSummary.has_params = detectHasParams(cleanedPathQuery, scrubbedSummary, scrubbedPayload);
 
   // Check bounded storage quota before writing blob bytes.
   const [usage] = await db`
@@ -565,16 +597,36 @@ function computeCaptureState(
 export async function queryTrafficEvidence(
   filters: TrafficQueryFilters,
   db: Db = defaultSql,
+  blobStore?: BlobStore,
 ): Promise<TrafficQueryResult> {
   const limit = Math.min(200, Math.max(1, filters.limit ?? 50));
   const offset = Math.max(0, filters.offset ?? 0);
+  // Compile & validate regex before querying so malformed patterns fail fast with 400.
+  const searchMatcher = compileSearchMatcher({
+    q: filters.q,
+    regex: filters.regex,
+    caseSensitive: filters.caseSensitive,
+  });
   // Project-scoped actors are strictly confined to their own project; never trust query projectId.
   const effectiveProjectId = filters.actorProjectId ?? filters.projectId ?? null;
-  const searchPattern = filters.q?.trim() ? `%${filters.q.trim()}%` : null;
   const targetHostPattern = filters.targetHost?.trim() ? `%${filters.targetHost.trim()}%` : null;
   const ipFilter = filters.proxyOrEgressIp?.trim() || null;
   const fromTs = filters.from ? new Date(filters.from) : null;
   const toTs = filters.to ? new Date(filters.to) : null;
+
+  const hasBurpPostFilter = Boolean(
+    searchMatcher
+    || (filters.historyTab && filters.historyTab !== "all")
+    || filters.inScopeOnly
+    || filters.hasParams
+    || (filters.methods && filters.methods.length > 0)
+    || (filters.statusClasses && filters.statusClasses.length > 0)
+    || (filters.mimeTypes && filters.mimeTypes.length > 0)
+    || (filters.showExtensions && filters.showExtensions.length > 0)
+    || (filters.hideExtensions && filters.hideExtensions.length > 0),
+  );
+  const fetchLimit = hasBurpPostFilter ? 500 : limit;
+  const fetchOffset = hasBurpPostFilter ? 0 : offset;
 
   // Task view covers the canvas itself plus any jobs whose parent_job_id belongs to this canvas.
   const rows = await db`
@@ -608,21 +660,83 @@ export async function queryTrafficEvidence(
         OR r.observed_egress_ip = ${ipFilter}
         OR r.observed_target_ip = ${ipFilter}
       )
-      AND (
-        ${searchPattern}::text IS NULL
-        OR r.target_host ILIKE ${searchPattern}
-        OR r.path_query ILIKE ${searchPattern}
-        OR COALESCE(r.agent_instance_id, '') ILIKE ${searchPattern}
-        OR r.protocol ILIKE ${searchPattern}
-        OR r.id::text ILIKE ${searchPattern}
-      )
       AND (${fromTs}::timestamptz IS NULL OR r.observed_at >= ${fromTs})
       AND (${toTs}::timestamptz IS NULL OR r.observed_at <= ${toTs})
     ORDER BY r.observed_at DESC, r.seq DESC, r.id DESC
-    LIMIT ${limit} OFFSET ${offset}`;
+    LIMIT ${fetchLimit} OFFSET ${fetchOffset}`;
 
-  const total = rows.length > 0 ? Number((rows[0] as Record<string, unknown>)._total ?? 0) : 0;
-  const items = rows.map((row) => mapEvidenceRow(row as Record<string, unknown>));
+  let total: number;
+  let items: TrafficEvidenceSummary[];
+
+  if (!hasBurpPostFilter) {
+    total = rows.length > 0 ? Number((rows[0] as Record<string, unknown>)._total ?? 0) : 0;
+    items = rows.map((row) => mapEvidenceRow(row as Record<string, unknown>));
+  } else {
+    const scopeTargetsByProject = new Map<string, string[]>();
+    if (filters.inScopeOnly) {
+      const projectIds = [...new Set(rows.map((r) => String(r.project_id)))];
+      if (projectIds.length > 0) {
+        const policies = await db`
+          SELECT project_id, authorized_scope_json
+          FROM project_traffic_audit_policies
+          WHERE project_id = ANY(${projectIds}::uuid[])`;
+        for (const p of policies) {
+          const targets = (p.authorized_scope_json as { targets?: unknown } | null)?.targets;
+          if (Array.isArray(targets)) {
+            scopeTargetsByProject.set(String(p.project_id), targets.filter((t): t is string => typeof t === "string"));
+          }
+        }
+      }
+    }
+
+    const needPayload = needsPayloadForBurpFilter({
+      q: filters.q,
+      searchIn: filters.searchIn,
+      mimeTypes: filters.mimeTypes,
+    });
+    const store = needPayload ? (blobStore ?? getTrafficEvidenceBlobStore()) : null;
+    const matched: TrafficEvidenceSummary[] = [];
+
+    for (const rawRow of rows) {
+      const row = rawRow as Record<string, unknown>;
+      const mapped = mapEvidenceRow(row);
+      let payload: RawTrafficPayload | null = null;
+      if (store && mapped.has_raw_payload && row.blob_key) {
+        try {
+          const bytes = await store.get(String(row.blob_key));
+          payload = JSON.parse(bytes.toString("utf8")) as RawTrafficPayload;
+        } catch {
+          payload = null;
+        }
+      }
+      const verdict = evaluateBurpFilters(
+        mapped,
+        payload,
+        {
+          historyTab: filters.historyTab,
+          inScopeOnly: filters.inScopeOnly,
+          authorizedTargets: scopeTargetsByProject.get(mapped.project_id),
+          hasParams: filters.hasParams,
+          methods: filters.methods,
+          statusClasses: filters.statusClasses,
+          mimeTypes: filters.mimeTypes,
+          showExtensions: filters.showExtensions,
+          hideExtensions: filters.hideExtensions,
+          q: filters.q,
+          searchIn: filters.searchIn,
+          regex: filters.regex,
+          caseSensitive: filters.caseSensitive,
+          negativeSearch: filters.negativeSearch,
+        },
+        searchMatcher,
+      );
+      if (verdict.matched) {
+        matched.push(verdict.matchedIn.length > 0 ? { ...mapped, matched_in: verdict.matchedIn } : mapped);
+      }
+    }
+    total = matched.length;
+    items = matched.slice(offset, offset + limit);
+  }
 
   const sessionRows = await db`
     SELECT * FROM traffic_capture_sessions s
