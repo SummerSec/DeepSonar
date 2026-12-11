@@ -181,26 +181,25 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
       await reached;
       const competing = await concurrent.request();
       assert.equal(competing.json().error.type, "REPAIR_USAGE_PENDING");
+      const pendingAllowance = await concurrent.allowance();
+      assert.equal(pendingAllowance.statusCode, 409, pendingAllowance.body);
+      assert.equal(pendingAllowance.json().error.type, "REPAIR_USAGE_PENDING");
       assert.equal((await concurrent.read())?.remaining_tokens, null, "in-flight is not zero usage");
       const pendingKey = randomUUID(), summary = "valid completion";
       const pendingProposal = await concurrent.propose(1, summary, pendingKey);
       assert.equal(pendingProposal.statusCode, 409, pendingProposal.body);
-      assert.equal(pendingProposal.json().error_code, "REPAIR_USAGE_PENDING");
-      assert.equal(pendingProposal.json().repair.proposal_revision, 1);
+      assert.equal(pendingProposal.json().error_code, "COMPLETION_GATEWAY_REQUEST_INFLIGHT");
+      assert.equal(pendingProposal.json().retryable, true);
+      assert.equal(pendingProposal.json().repair.category, "transient_retryable");
       unblock(); await active; await concurrent.settle(1);
       const settledBudget = await concurrent.read();
       assert.equal(settledBudget?.known_tokens, 4);
       assert.equal(settledBudget?.remaining_tokens, 6);
-      const replay = await concurrent.propose(1, summary, pendingKey);
-      assert.equal(replay.statusCode, 409, replay.body);
-      assert.deepEqual(replay.json(), pendingProposal.json(), "settlement never rewrites the original negative receipt");
-      const staleRevision = await concurrent.propose(1, summary);
-      assert.equal(staleRevision.statusCode, 409, staleRevision.body);
-      assert.equal(staleRevision.json().error_code, "COMPLETION_REVISION_CONFLICT", staleRevision.body);
-      assert.deepEqual(await concurrent.read(), settledBudget, "receipt replay and revision conflict do not reset repair cost");
-      const completed = await concurrent.propose(2, summary);
+      const completed = await concurrent.propose(1, summary, pendingKey);
       assert.equal(completed.statusCode, 200, completed.body);
       assert.equal(completed.json().receipt_status, "persisted_deferred");
+      assert.deepEqual((await concurrent.propose(1, summary, pendingKey)).json(), completed.json());
+      assert.deepEqual(await concurrent.read(), settledBudget, "completion retry and replay do not reset repair cost");
       assert.equal((await concurrent.request()).json().error.type, "COMPLETION_ALREADY_ACCEPTED");
     } finally {
       unblock();
@@ -212,7 +211,28 @@ test("repair tokens use durable Gateway accounting across rejection, restart, co
     assert.equal((await unknown.read())?.usage_status, "unknown");
     assert.equal((await unknown.read())?.remaining_tokens, null);
     assert.equal((await unknown.request()).json().error.type, "REPAIR_USAGE_UNKNOWN");
-    assert.equal((await unknown.propose(1, "valid completion")).json().error_code, "REPAIR_USAGE_UNKNOWN");
+    const unknownKey = randomUUID(), unknownSummary = "valid completion";
+    const unknownProposal = await unknown.propose(1, unknownSummary, unknownKey);
+    assert.equal(unknownProposal.statusCode, 409, unknownProposal.body);
+    assert.equal(unknownProposal.json().error_code, "REPAIR_USAGE_UNKNOWN");
+    assert.equal(unknownProposal.json().repair.proposal_revision, 1);
+    await sql`UPDATE job_attempt_effects SET status='settled', settlement_json=jsonb_build_object('result','settled','backfilled',true)
+      WHERE job_id=${unknown.jobId} AND status!='settled'`;
+    await sql`UPDATE job_usage_ledger SET settlement_status='settled', total_tokens=4
+      WHERE job_id=${unknown.jobId} AND settlement_status!='settled'`;
+    const unknownSettledBudget = await unknown.read();
+    assert.equal(unknownSettledBudget?.known_tokens, 4);
+    assert.equal(unknownSettledBudget?.remaining_tokens, 6);
+    const replay = await unknown.propose(1, unknownSummary, unknownKey);
+    assert.equal(replay.statusCode, 409, replay.body);
+    assert.deepEqual(replay.json(), unknownProposal.json(), "settlement never rewrites the original negative receipt");
+    const staleRevision = await unknown.propose(1, unknownSummary);
+    assert.equal(staleRevision.statusCode, 409, staleRevision.body);
+    assert.equal(staleRevision.json().error_code, "COMPLETION_REVISION_CONFLICT", staleRevision.body);
+    assert.deepEqual(await unknown.read(), unknownSettledBudget, "receipt replay and revision conflict do not reset repair cost");
+    const unknownCompleted = await unknown.propose(2, unknownSummary);
+    assert.equal(unknownCompleted.statusCode, 200, unknownCompleted.body);
+    assert.equal(unknownCompleted.json().receipt_status, "persisted_deferred");
 
     const zero = await setup(); await zero.propose(0, "x".repeat(8193)); responseTokens = 0;
     const beforeAmplification = calls;

@@ -59,10 +59,11 @@ export interface CompletionRecoveryEvidence {
   effects: CompletionRecoveryProjection["effects"]; acceptedEffects: NonNullable<RepairFeedback["accepted_effects"]>;
   acceptedTotal: number; truncated: boolean; remaining: number;
   completionBlockingUnknown: number;
+  inflightGatewayPending: number;
   repairUsageStatus: "known" | "pending" | "unknown" | null;
 }
 
-/** Hash ALL scoped evidence in PostgreSQL; only bounded secret-free samples leave it. */
+/** Hash ALL scoped recovery-relevant evidence in PostgreSQL; only bounded secret-free samples leave it. */
 export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, attemptId: string): Promise<CompletionRecoveryEvidence> {
   const [attempt] = await db`SELECT status,cancel_requested FROM job_attempts WHERE job_id=${String(job.id)} AND id=${attemptId}`;
   const active = attempt?.status === "active" && !attempt.cancel_requested;
@@ -70,17 +71,20 @@ export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, a
     count(*) FILTER (WHERE e.status='unknown')::int AS unknown,
     count(*) FILTER (WHERE e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})::int AS completion_blocking_unknown,
     count(*) FILTER (WHERE e.status='effect_pending' AND NOT
-      (${active} AND e.attempt_id=${attemptId} AND e.effect_kind IN ('agent_run','agent_resume')))::int AS pending,
+      (${active} AND e.attempt_id=${attemptId} AND e.effect_kind IN ('agent_run','agent_resume','gateway_model_request')))::int AS pending,
+    count(*) FILTER (WHERE e.status='effect_pending'
+      AND ${active} AND e.attempt_id=${attemptId} AND e.effect_kind='gateway_model_request')::int AS inflight_gateway_pending,
     count(*) FILTER (WHERE e.status='settled')::int AS accepted,
     encode(sha256(convert_to(COALESCE(string_agg(encode(sha256(convert_to(jsonb_build_array(e.id,e.attempt_id,e.effect_id,e.effect_kind,e.status,
       e.updated_at,e.settlement_json,l.id,l.settlement_status,l.input_tokens,l.output_tokens,l.total_tokens,
       l.cache_read_input_tokens,l.cache_creation_input_tokens,l.adjustment_tokens,l.source,l.observed_at)::text,'UTF8')),'hex'),
-      '' ORDER BY e.id),''),'UTF8')),'hex') AS effects_sha256
+      '' ORDER BY e.id) FILTER (WHERE e.status='unknown' OR (e.status='effect_pending' AND NOT
+        (${active} AND e.attempt_id=${attemptId} AND e.effect_kind IN ('agent_run','agent_resume','gateway_model_request')))),''),'UTF8')),'hex') AS effects_sha256
     FROM job_attempt_effects e LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
       AND l.job_id=e.job_id AND l.project_id=${String(job.project_id)} WHERE e.job_id=${String(job.id)}`;
   const rows = await db`SELECT id,effect_kind,status FROM job_attempt_effects WHERE job_id=${String(job.id)}
     AND (status='unknown' OR (status='effect_pending' AND NOT
-      (${active} AND attempt_id=${attemptId} AND effect_kind IN ('agent_run','agent_resume')))) ORDER BY id LIMIT 8`;
+      (${active} AND attempt_id=${attemptId} AND effect_kind IN ('agent_run','agent_resume','gateway_model_request')))) ORDER BY id LIMIT 8`;
   const accepted = await db`SELECT id,status FROM job_attempt_effects WHERE job_id=${String(job.id)} AND status='settled'
     ORDER BY id LIMIT ${COMPLETION_RECOVERY_EFFECT_LIMIT}`;
   const blocking = { unknown: Number(counts.unknown), pending: Number(counts.pending) };
@@ -88,13 +92,15 @@ export async function readCompletionRecoveryEvidence(db: typeof sql, job: Job, a
   const repairBudget = await readRepairTokenBudget(db, String(job.id));
   return {
     sha256: controlInputDigest({ effects: counts.effects_sha256, job_status: job.status, attempt_id: attemptId,
-      attempt_status: attempt?.status, cancel_requested: attempt?.cancel_requested, repair_usage: repairBudget?.usage_status ?? "known",
+      attempt_status: attempt?.status, cancel_requested: attempt?.cancel_requested,
+      repair_usage: repairBudget?.usage_status === "unknown" ? "unknown" : "known",
       snapshot: controlInputDigest(job.agent_snapshot_json), started_at: job.started_at instanceof Date ? job.started_at.toISOString() : job.started_at, timeout_sec: job.timeout_sec }),
     blocking, effects: rows.map(row => ({ effect_ref: String(row.id), effect_kind: String(row.effect_kind), status: row.status as "unknown" | "effect_pending" })),
     acceptedEffects: accepted.map(row => ({ effect_id: String(row.id), status: String(row.status) })),
     acceptedTotal: Number(counts.accepted), truncated: size > rows.length, remaining: Math.max(0, size - rows.length),
     repairUsageStatus: repairBudget?.usage_status ?? null,
     completionBlockingUnknown: Number(counts.completion_blocking_unknown),
+    inflightGatewayPending: Number(counts.inflight_gateway_pending),
   };
 }
 
@@ -134,7 +140,7 @@ export async function recordCompletionRecovery(db: typeof sql, job: Job, attempt
     target_job_id: String(job.id), target_attempt_id: attemptId, project_id: String(job.project_id),
     canvas_id: (job.canvas_id as string | null) ?? null, snapshot_sha256: controlInputDigest(job.agent_snapshot_json),
     recovery_revision: prior?.recovery_revision ?? 1, evidence_sha256: evidence.sha256,
-    status: evidence.blocking.unknown + evidence.blocking.pending > 0 || (evidence.repairUsageStatus !== null && evidence.repairUsageStatus !== "known")
+    status: evidence.blocking.unknown + evidence.blocking.pending > 0 || evidence.repairUsageStatus === "unknown"
       ? "needed" : "awaiting_completion",
     code, receipt_ref: prior?.receipt_ref ?? receiptRef, first_observed_at: prior?.first_observed_at ?? new Date(observed_at).toISOString(),
     deadline: prior?.deadline ?? new Date(deadline).toISOString(), wake_limit: prior?.wake_limit ?? COMPLETION_RECOVERY_WAKE_LIMIT,

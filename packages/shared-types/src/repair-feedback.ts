@@ -107,6 +107,7 @@ export function describeObservedShape(value: unknown): Record<string, unknown> {
 const TRANSIENT_CONTROL_CODES = new Set([
   "event_rate_limited",
   "HANDLER_UNAVAILABLE",
+  "COMPLETION_GATEWAY_REQUEST_INFLIGHT",
 ]);
 
 export function repairCategoryForControlFailure(input: {
