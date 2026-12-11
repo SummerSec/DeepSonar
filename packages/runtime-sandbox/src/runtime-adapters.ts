@@ -136,7 +136,6 @@ export interface AdapterRuntimeState {
   dshTurnStopKind?: string;
   /** Step-local output ledger for DSH empty/thinking-only stop detection (#1521). */
   dshStepOutput?: {
-    complete: boolean;
     hasText: boolean;
     hasToolCall: boolean;
     hasReasoning: boolean;
@@ -854,7 +853,6 @@ function dshRequest(method: string, params: Record<string, unknown>, state?: Ada
 }
 
 function dshPrompt(content: string, state?: AdapterRuntimeState): string {
-  if (state) resetDshTurnState(state);
   return dshRequest("session/prompt", {
     sessionId: dshSessionId(state),
     contentBlocks: [{ type: "text", text: content }],
@@ -907,11 +905,8 @@ function resetDshTurnState(state: AdapterRuntimeState): void {
   state.dshStepOutput = undefined;
 }
 
-function beginDshStepOutput(state: AdapterRuntimeState): NonNullable<AdapterRuntimeState["dshStepOutput"]> {
-  if (!state.dshStepOutput || state.dshStepOutput.complete) {
-    state.dshStepOutput = { complete: false, hasText: false, hasToolCall: false, hasReasoning: false, hasOtherContent: false };
-  }
-  return state.dshStepOutput;
+function dshStepOutput(state: AdapterRuntimeState): NonNullable<AdapterRuntimeState["dshStepOutput"]> {
+  return state.dshStepOutput ??= { hasText: false, hasToolCall: false, hasReasoning: false, hasOtherContent: false };
 }
 
 function dshMessageStopReason(data: Record<string, unknown>, message: Record<string, unknown>): string | undefined {
@@ -928,13 +923,16 @@ function dshMessageStopReason(data: Record<string, unknown>, message: Record<str
   return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 }
 
-function dshStopWithoutOutput(state: AdapterRuntimeState): "thinking_only" | "empty" | undefined {
-  if (state.dshTurnStopKind && state.dshTurnStopKind !== "completed") return undefined;
-  const step = state.dshStepOutput;
-  if (!step) return state.dshTurnStopKind === "completed" ? "empty" : undefined;
+function dshStepWithoutOutput(step: NonNullable<AdapterRuntimeState["dshStepOutput"]>): "thinking_only" | "empty" | undefined {
   if (step.stopReason && step.stopReason !== "stop") return undefined;
   if (step.hasText || step.hasToolCall || step.hasOtherContent) return undefined;
   return step.hasReasoning ? "thinking_only" : "empty";
+}
+
+function dshStopWithoutOutput(state: AdapterRuntimeState): "thinking_only" | "empty" | undefined {
+  if (state.dshTurnStopKind && state.dshTurnStopKind !== "completed") return undefined;
+  if (state.dshStepOutput) return dshStepWithoutOutput(state.dshStepOutput);
+  return state.dshTurnStopKind === "completed" ? "empty" : undefined;
 }
 
 function decodeDsh(line: Record<string, unknown>, state: AdapterRuntimeState): Record<string, unknown>[] {
@@ -1002,17 +1000,18 @@ function decodeDsh(line: Record<string, unknown>, state: AdapterRuntimeState): R
     }
     if (event.type === "step/start") {
       state.dshStepOutput = undefined;
+      dshStepOutput(state);
       return unknownRuntimeEvent();
     }
     if (event.type === "assistant/chunk") {
       const chunk = data.chunk && typeof data.chunk === "object" && !Array.isArray(data.chunk) ? data.chunk as Record<string, unknown> : {};
       if (chunk.type === "text-delta" && typeof chunk.text === "string") {
-        const step = beginDshStepOutput(state);
+        const step = dshStepOutput(state);
         if (chunk.text.trim()) step.hasText = true;
         return [{ type: "assistant", message: { content: [{ type: "text", text: chunk.text }] } }];
       }
       if (chunk.type === "reasoning-delta" && typeof chunk.text === "string") {
-        beginDshStepOutput(state).hasReasoning = true;
+        dshStepOutput(state).hasReasoning = true;
         return [{ type: "assistant", message: { content: [{ type: "thinking", thinking: chunk.text }] } }];
       }
       return chunk.type ? unknownRuntimeEvent() : [];
@@ -1027,7 +1026,7 @@ function decodeDsh(line: Record<string, unknown>, state: AdapterRuntimeState): R
         return block;
       });
       if (event.type === "assistant/message") {
-        const step = beginDshStepOutput(state);
+        const step = dshStepOutput(state);
         for (const block of content) {
           if (block.type === "text") {
             if (typeof (block as Record<string, unknown>).text === "string" && String((block as Record<string, unknown>).text).trim()) step.hasText = true;
@@ -1040,18 +1039,16 @@ function decodeDsh(line: Record<string, unknown>, state: AdapterRuntimeState): R
           }
         }
         step.stopReason = dshMessageStopReason(data, message) ?? step.stopReason;
-        step.complete = true;
         state.finalText = content.filter((block) => block.type === "text" && typeof (block as Record<string, unknown>).text === "string").map((block) => String((block as Record<string, unknown>).text)).join("") || state.finalText;
         return [{ type: "assistant", message: { id: message.id, content } }];
       }
-      state.dshStepOutput = undefined;
       return [{ type: "user", message: { id: message.id, content } }];
     }
     if (event.type === "tool/call") {
       const id = dshToolCallId(data);
       const name = String(data.name ?? data.toolName ?? "");
       if (id && name) {
-        const step = state.dshStepOutput ?? beginDshStepOutput(state);
+        const step = dshStepOutput(state);
         step.hasToolCall = true;
         step.stopWithoutOutput = undefined;
         return [{ type: "assistant", message: { content: [{ type: "tool_use", id, name, input: dshToolInput(data.arguments ?? data.input) }] } }];
@@ -1061,7 +1058,6 @@ function decodeDsh(line: Record<string, unknown>, state: AdapterRuntimeState): R
     if (event.type === "tool/result") {
       const id = dshToolCallId(data);
       if (!id) return unknownRuntimeEvent();
-      state.dshStepOutput = undefined;
       const isError = (data.error != null && !(typeof data.error === "string" && !data.error.trim()))
         || data.isError === true
         || data.is_error === true
@@ -1071,16 +1067,15 @@ function decodeDsh(line: Record<string, unknown>, state: AdapterRuntimeState): R
     if (event.type === "turn/end") {
       const reason = data.reason && typeof data.reason === "object" && !Array.isArray(data.reason) ? data.reason as Record<string, unknown> : {};
       const kind = typeof reason.kind === "string" ? reason.kind : undefined;
-      state.dshTurnStopKind = kind;
-      if (kind !== "completed" && kind !== "max-tokens") state.dshTurnError = formatDshTurnError(reason);
+      // 锁定的 Pi AI 适配器把零内容的正常 stop 转成这个结构化错误。
+      const emptyStop = kind === "error" && (reason.error as Record<string, unknown> | undefined)?.code === "EMPTY_RESPONSE"
+        && state.dshStepOutput && dshStepWithoutOutput(state.dshStepOutput) === "empty";
+      state.dshTurnStopKind = emptyStop ? "completed" : kind;
+      if (!emptyStop && kind !== "completed" && kind !== "max-tokens") state.dshTurnError = formatDshTurnError(reason);
     }
     return DSH_SILENT_SESSION_EVENTS.has(String(event.type ?? "")) ? [] : unknownRuntimeEvent();
   }
   if (method === "session.status") {
-    if (params.status === "running") {
-      resetDshTurnState(state);
-      return [];
-    }
     if (params.status === "idle") {
       if (state.dshTurnError) return [{ type: "result", subtype: "error", is_error: true, result: state.dshTurnError }];
       // Parent idle is a pause while descendants run, not a completion-gate
@@ -1088,7 +1083,7 @@ function decodeDsh(line: Record<string, unknown>, state: AdapterRuntimeState): R
       if (state.dshActiveChildren?.size) return [];
       const stopWithoutOutput = dshStopWithoutOutput(state);
       if (stopWithoutOutput) {
-        (state.dshStepOutput ??= { complete: true, hasText: false, hasToolCall: false, hasReasoning: false, hasOtherContent: false }).stopWithoutOutput = stopWithoutOutput;
+        dshStepOutput(state).stopWithoutOutput = stopWithoutOutput;
       } else if (state.dshStepOutput) {
         state.dshStepOutput.stopWithoutOutput = undefined;
       }

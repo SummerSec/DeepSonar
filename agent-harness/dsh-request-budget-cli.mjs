@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { shellQuote } from '../packages/runtime-sandbox/src/runtime-host.ts';
-import { buildDshProfilePatch, DSH_PROFILE, DSH_PROFILE_MANIFEST } from '../packages/runtime-sandbox/src/dsh-profile.ts';
+import { buildDshProfilePatch, DSH_PROFILE, DSH_PROFILE_MANIFEST, DSH_VERSION } from '../packages/runtime-sandbox/src/dsh-profile.ts';
+import { AGENT_CLI_RUNTIME_ADAPTERS } from '../packages/runtime-sandbox/src/runtime-adapters.ts';
 import { DSH_REQUEST_BUDGET_PLUGIN } from '../packages/runtime-sandbox/src/dsh-request-budget.ts';
 import { DSH_REQUEST_BUDGET_SOURCE as compiledHelper } from '../packages/runtime-sandbox/dist/dsh-request-budget.js';
 import { DSH_REQUEST_BUDGET_ARTIFACT_SHA256, DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE } from '../packages/runtime-sandbox/src/dsh-runtime-image-guard.ts';
@@ -19,7 +20,7 @@ const privateFixtures = [];
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const installRoot = resolve(process.env.DSH_REQUEST_BUDGET_INSTALL_ROOT ?? join(repository, 'agent-harness/dsh-runtime'));
 const bin = join(installRoot, 'node_modules/@deepseek-ai/dsh/lib/bin.js');
-assert.equal(JSON.parse(await readFile(join(installRoot, 'node_modules/@deepseek-ai/dsh/package.json'), 'utf8')).version, '0.2.2-rc.1');
+assert.equal(JSON.parse(await readFile(join(installRoot, 'node_modules/@deepseek-ai/dsh/package.json'), 'utf8')).version, DSH_VERSION);
 const artifact = await installDshRequestBudget(installRoot, join(repository, 'packages/runtime-sandbox/src'));
 assert.equal(await readFile(join(dirname(artifact), 'deepsonar-request-budget.mjs'), 'utf8'), compiledHelper,
   'raw TypeScript image installer and compiled Scheduler must produce identical helper bytes');
@@ -130,11 +131,17 @@ const server = createServer(async (req, res) => {
       } }));
       return;
     }
+    if (phase === 'model-error') {
+      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: {
+        message: 'synthetic invalid request', type: 'invalid_request_error',
+      } }));
+      return;
+    }
     if (child) await childGate;
-    const tool = !summary && !child && ['tools', 'subagent'].includes(phase) && count++ === 0;
+    const tool = phase === 'tool-stop' || phase === 'tool-cancel' || (!summary && !child && ['tools', 'subagent'].includes(phase) && count++ === 0);
     let delta;
     if (tool) {
-      const name = phase === 'tools' ? 'bash' : 'subagent';
+      const name = phase === 'tools' ? 'bash' : phase === 'subagent' ? 'subagent' : 'synthetic_finish';
       check = 'tool-availability';
       assert.ok(body.tools.some(value => value.function.name === name));
       // Native DSH scrubs inherited names containing TOKEN, including *_TOKEN_FILE.
@@ -143,7 +150,7 @@ const server = createServer(async (req, res) => {
       const readCredentials = `for (const file of ${JSON.stringify(credentialPaths)}) console.log(require('node:fs').readFileSync(file,'utf8')); console.log('synthetic-tool-completed')`;
       const args = phase === 'tools'
         ? { command: `${shellQuote(process.execPath)} -e ${shellQuote(readCredentials)}`, description: 'Read synthetic Job credential files' }
-        : { description: 'Verify governed child request', prompt: 'synthetic-child-request' };
+        : phase === 'subagent' ? { description: 'Verify governed child request', prompt: 'synthetic-child-request' } : { cancel: phase === 'tool-cancel' };
       delta = { role: 'assistant', tool_calls: [{ index: 0, id: `synthetic-${phase}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] };
     } else {
       if (phase === 'tools') {
@@ -152,12 +159,14 @@ const server = createServer(async (req, res) => {
         check = 'tool-redaction';
         assert.ok(body.messages.some(message => message.role === 'tool' && JSON.stringify(message.content).includes('[REDACTED]')));
       }
-      delta = { role: 'assistant', content: summary ? '## Primary Request and Intent\n- Continue synthetic verification.\n## Current Work\n- Tools completed.\n## Next Step\n- Answer the user.' : child ? 'synthetic-child-completed' : `synthetic-${phase}-completed` };
+      delta = phase === 'empty-stop' ? { role: 'assistant' }
+        : phase === 'thinking-stop' || phase === 'length-stop' ? { role: 'assistant', reasoning_content: 'synthetic reasoning' }
+        : { role: 'assistant', content: summary ? '## Primary Request and Intent\n- Continue synthetic verification.\n## Current Work\n- Tools completed.\n## Next Step\n- Answer the user.' : child ? 'synthetic-child-completed' : `synthetic-${phase}-completed` };
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const packet = { id: 'synthetic-cli', object: 'chat.completion.chunk', created: 1, model, choices: [{ index: 0, delta, finish_reason: null }] };
     res.write(`data: ${JSON.stringify(packet)}\n\n`);
-    packet.choices = [{ index: 0, delta: {}, finish_reason: tool ? 'tool_calls' : 'stop' }];
+    packet.choices = [{ index: 0, delta: {}, finish_reason: tool ? 'tool_calls' : phase === 'length-stop' ? 'length' : 'stop' }];
     packet.usage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 };
     res.write(`data: ${JSON.stringify(packet)}\n\n`);
     res.end('data: [DONE]\n\n');
@@ -178,13 +187,34 @@ async function launch(baseUrl, label) {
   privateFixtures.push(privateAuth);
   const patch = buildDshProfilePatch({ cwd, home, governedRequestBudget: true, privateCredentialPath: privateAuth.environment.DEEPSONAR_GATEWAY_TOKEN_FILE, credentialProvider: provider, providerConfig: { providers: {
     [provider]: { api: 'openai-completions', apiKeyEnv: 'DEEPSONAR_JOB_GATEWAY', baseURL: baseUrl,
+      retryPolicy: { mode: 'normal', maxRetries: 0 },
       models: [{ id: model, contextWindow: 100000, maxTokens: 4096, reasoningEfforts: false }] },
   } } });
+  const syntheticTool = join(profile, 'synthetic-finish.mjs');
+  if (label === 'synthetic-stop-session') {
+    await writeFile(syntheticTool, `
+      export const inject = ['tools'];
+      export function apply(ctx) {
+        ctx.tools.register({ name: 'synthetic_finish', description: '结束合成测试',
+          parameters: { type: 'object', properties: { cancel: { type: 'boolean' } }, additionalProperties: false },
+          output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+          async execute({ cancel }, exec) {
+            if (cancel) exec.agent.cancel({ kind: 'user' });
+            else exec.concludeTurn();
+            return 'synthetic-finish-completed';
+          },
+        });
+      }
+    `);
+  }
   assert.equal(patch.split(DSH_REQUEST_BUDGET_PLUGIN).length, 2);
-  // The only profile change is installation-root relocation; the production plugin tree/config is identical.
+  // 仅重定位安装目录，并为模型终态测试附加无副作用的工具替身。
   const relocated = patch.replaceAll('/opt/deepsonar/dsh/', installRoot + '/');
   assert.equal(relocated.replaceAll(installRoot + '/', '/opt/deepsonar/dsh/'), patch);
-  await writeFile(join(profile, 'cordis.patch.yml'), relocated);
+  const toolPatch = label === 'synthetic-stop-session'
+    ? `    - id: synthetic-finish\n      name: ${JSON.stringify(syntheticTool)}\n      inject:\n        - tools\n`
+    : '';
+  await writeFile(join(profile, 'cordis.patch.yml'), relocated + toolPatch);
   await writeFile(join(home, 'cordis.patch.yml'), '[]\n');
   const processChild = spawn(process.execPath, [bin, '--profile', DSH_PROFILE], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: {
     PATH: process.env.PATH, HOME: home, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1',
@@ -206,7 +236,8 @@ async function launch(baseUrl, label) {
         const record = JSON.parse(line); records.push(record); seen.push(record);
         if (record.id && pending.has(record.id)) {
           const item = pending.get(record.id); pending.delete(record.id);
-          record.error ? item.reject(new Error(JSON.stringify(record.error))) : item.resolve(record.result);
+          if (record.error) item.reject(new Error(JSON.stringify(record.error)));
+          else item.resolve(record.result);
         }
         if (record.method === 'subagent.started') { children.add(record.params.childSessionId); active.add(record.params.childSessionId); }
         if (record.method === 'subagent.finished') { assert.equal(record.params.status, 'ok'); active.delete(record.params.childSessionId); }
@@ -220,7 +251,11 @@ async function launch(baseUrl, label) {
   });
   const exit = new Promise((resolve, reject) => {
     processChild.on('error', reject);
-    processChild.on('close', code => { closedOrder = ++lifecycleOrder; code === 0 ? resolve() : reject(new Error(`DSH CLI exit ${code}: ${stderr}`)); });
+    processChild.on('close', code => {
+      closedOrder = ++lifecycleOrder;
+      if (code === 0) resolve();
+      else reject(new Error(`DSH CLI exit ${code}: ${stderr}`));
+    });
   });
   exit.catch(finishError);
   const timeout = setTimeout(() => { finishError(new Error(`DSH CLI timeout: ${stderr}`)); processChild.kill('SIGKILL'); }, 60000);
@@ -279,6 +314,46 @@ try {
   assert.equal(childMessages.length, 1, 'real child must publish its own SDK usage');
   childMessages.forEach(assertUsage);
   await runtime.shutdown(); runtime = undefined;
+  runtime = await launch(baseUrl, 'synthetic-stop-session');
+  const adapter = AGENT_CLI_RUNTIME_ADAPTERS.dsh;
+  const state = { sessionId: 'synthetic-stop-session' };
+  for (const [scenario, kind, shape] of [
+    ['tool-stop', 'completed', undefined],
+    ['thinking-stop', 'completed', 'thinking_only'],
+    ['length-stop', 'max-tokens', undefined],
+    ['tool-cancel', 'aborted', undefined],
+    ['model-error', 'error', undefined],
+    ['empty-stop', 'error', 'empty'],
+  ]) {
+    phase = scenario;
+    const start = runtime.seen.length, before = requests.length;
+    await runtime.prompt(scenario);
+    const rows = runtime.seen.slice(start);
+    const events = rows.filter(row => row.method === 'session.event').map(row => row.params.event);
+    const reason = events.find(event => event.type === 'turn/end')?.data.reason;
+    assert.equal(reason?.kind, kind, scenario);
+    if (scenario === 'empty-stop') {
+      assert.equal(reason.error.code, 'EMPTY_RESPONSE');
+      assert.ok(events.some(event => event.type === 'assistant/attempt'));
+      assert.ok(!events.some(event => event.type === 'assistant/message'));
+    }
+    if (scenario === 'tool-stop') {
+      const types = events.map(event => event.type);
+      assert.deepEqual(types.filter(type => ['step/start', 'assistant/message', 'tool/call', 'tool/result', 'step/end', 'turn/end'].includes(type)),
+        ['step/start', 'assistant/message', 'tool/call', 'tool/result', 'step/end', 'turn/end']);
+      assert.match(JSON.stringify(events.find(event => event.type === 'tool/result')), /synthetic-finish-completed/);
+    }
+    const decoded = rows.flatMap(row => adapter.decodeOutput(row, state));
+    if (scenario === 'tool-stop') {
+      assert.ok(decoded.some(event => event.type === 'user' && event.message.content.some(block => block.type === 'tool_result' && block.is_error === false)));
+    }
+    assert.equal(decoded.at(-1)?.type, kind === 'aborted' || scenario === 'model-error' ? 'result' : 'agent_settled', scenario);
+    if (kind === 'aborted') assert.equal(decoded.at(-1)?.result, 'DSH turn ended: aborted');
+    if (scenario === 'model-error') assert.match(decoded.at(-1)?.result, /synthetic invalid request/);
+    assert.equal(state.dshStepOutput?.stopWithoutOutput, shape, scenario);
+    assert.equal(requests.length - before, 1, scenario);
+  }
+  await runtime.shutdown(); runtime = undefined;
   assert.ok(grants.every(value => value.consumed), 'allowance did not reach corresponding SDK request');
   assert.ok(grants.every((value, index) => index === 0 || value.cap < grants[index - 1].cap), 'allowance grants did not decrease');
   const sequential = requests.filter(value => value.phase !== 'subagent');
@@ -300,7 +375,7 @@ try {
   cancelling = undefined;
   assert.equal(requests.length, before, 'cancelled admission sent provider HTTP');
   assert.deepEqual(errors, []);
-  console.log(`DSH real CLI production profile passed: tools, continuation, followup, native overflow compaction, child call, native shutdown cleanup (${requests.length} SDK HTTP requests)`);
+  console.log(`DSH real CLI passed: tools, followup, compaction, child call, empty/thinking stops, tool settlement, upstream error, length limit, cancellation, shutdown cleanup (${requests.length} SDK HTTP requests)`);
 } finally {
   runtime?.kill(); cancelling?.kill(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
   for (const fixture of privateFixtures) fixture.close();
