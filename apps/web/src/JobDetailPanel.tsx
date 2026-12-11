@@ -10,6 +10,8 @@ import { LiveStream, StreamView, recordsToStreamBlocks } from "./LiveStream";
 import { LiveTerminalWorkspace } from "./LiveTerminalWorkspace";
 import { JobUsageLedgerView } from "./UsageLedgerBoard";
 import { appendUniqueRows, loadNextPageWithCursorRecovery, mergeRefreshedPage } from "./canvas-page-sync";
+import { useCursorPageLoad } from "./useCursorPageLoad";
+import { CursorPageControls } from "./components/CursorPageControls";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import { MarkdownView } from "./MarkdownView";
 import { HumanEventSummary } from "./HumanEventSummary";
@@ -186,7 +188,8 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
   const [jobEvents, setJobEvents] = useState<JobEvent[]>([]);
   const [eventsCursor, setEventsCursor] = useState<string | null>(null);
   const [eventsHasMore, setEventsHasMore] = useState(false);
-  const eventsGenRef = useRef(0);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  const eventsPage = useCursorPageLoad(jobId);
   const [session, setSession] = useState<JobSession | null>(null);
   const [sessionLoad, setSessionLoad] = useState<"loading" | "ready" | "missing" | "error">("loading");
   const [sessionError, setSessionError] = useState<string | null>(null);
@@ -230,6 +233,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
     setJobEvents([]);
     setEventsCursor(null);
     setEventsHasMore(false);
+    setEventsError(null);
     setSession(null);
     setSessionLoad("loading");
     setSessionError(null);
@@ -344,7 +348,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
     }, 4000);
 
     return () => {
-      alive = false; eventsGenRef.current += 1;
+      alive = false;
       clearInterval(poll);
     };
   }, [jobId]);
@@ -484,16 +488,20 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
     ]
     : undefined;
   const loadMoreEvents = async () => {
-    if (!eventsHasMore || !eventsCursor) return;
-    const generation = eventsGenRef.current;
-    await loadNextPageWithCursorRecovery({
-      after: eventsCursor, isCurrent: () => eventsGenRef.current === generation,
-      fetchPage: (after) => api.jobEventsPage(jobId, after ? { after, limit: 50 } : { limit: 50 }),
-      onAppend: (next) => { setJobEvents((before) => appendUniqueRows(before, next.items)); setEventsCursor(next.next_cursor); setEventsHasMore(next.has_more); },
-      onReplace: (first) => { setJobEvents(first.items); setEventsCursor(first.next_cursor); setEventsHasMore(first.has_more); setError(null); },
-      onClearCursor: () => { setEventsCursor(null); setEventsHasMore(false); },
-      onError: (e) => setError(e instanceof Error ? e.message : String(e)),
-    });
+    if (!eventsHasMore) return;
+    const applyPage = (page: { next_cursor: string | null; has_more: boolean }) => {
+      setEventsCursor(page.next_cursor);
+      setEventsHasMore(page.has_more);
+      setEventsError(null);
+    };
+    await eventsPage.run((isCurrent) => loadNextPageWithCursorRecovery({
+      after: eventsCursor, isCurrent,
+      fetchPage: (after) => api.jobEventsPage(jobId, { after, limit: 50 }),
+      onAppend: (next) => { setJobEvents((before) => appendUniqueRows(before, next.items)); applyPage(next); },
+      onReplace: (first) => { setJobEvents(first.items); applyPage(first); },
+      onClearCursor: () => setEventsCursor(null),
+      onError: (e) => setEventsError(e instanceof Error ? e.message : String(e)),
+    }));
   };
   const credentialLabel = useMemo(() => {
     if (!snapshot) return "—";
@@ -1002,15 +1010,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
                     ))}
                   </ol>
                 )}
-                {eventsHasMore && (
-                  <button
-                    type="button"
-                    onClick={() => void loadMoreEvents()}
-                    className="mt-4 rounded-full px-3 py-1.5 font-mono text-[10px] text-acc-300 ring-1 ring-acc-400/25 hover:bg-acc-400/[.08]"
-                  >
-                    加载更多事件
-                  </button>
-                )}
+                <CursorPageControls kind="事件" hasMore={eventsHasMore} loading={eventsPage.loading} error={eventsError} onLoad={() => void loadMoreEvents()} />
               </div>
             </div>
           )}
