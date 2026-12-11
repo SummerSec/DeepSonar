@@ -155,8 +155,12 @@ export async function recordCompletionProposal(input: {
     if (history.filter(row => row.payload_json.input_digest === digest && row.payload_json.evidence_sha256 === evidence.sha256).length >= 2) {
       return reject("COMPLETION_NO_PROGRESS", "Repeated unchanged invalid completion and evidence; stop repair");
     }
+    const onlyInflightGatewayPending =
+      evidence.completionBlockingUnknown + evidence.blocking.pending === 0
+      && evidence.inflightGatewayPending > 0
+      && (!blockerCode || (blockerCode === "REPAIR_USAGE_PENDING" && evidence.repairUsageStatus === "pending"));
     if (!blockerCode && evidence.completionBlockingUnknown + evidence.blocking.pending > 0) blockerCode = "COMPLETION_EFFECT_UNKNOWN";
-    if (!blockerCode && evidence.inflightGatewayPending > 0) {
+    if (onlyInflightGatewayPending) {
       return {
         statusCode: 409,
         body: {
