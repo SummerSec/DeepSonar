@@ -161,7 +161,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   mark_job_done: {
     summary: "Mark the current Job done",
-    description: "Submit the final Job summary and optional verification verdict with X-DeepSonar-Proposal-Revision (initial 0). Corrected semantics require a new key and next revision; transport retries retain key/revision/payload. Acceptance returns a durable persisted_deferred receipt, not settlement. GET this operation without receipt_key returns execution_state (Scheduler current advice, not a grant); GET receipt_key returns immutable history. History never authorizes continued execution. Requests still require an active Job capability.",
+    description: "Submit the final Job summary (only summary is accepted for non-verify Jobs; verify Jobs require verdict) with X-DeepSonar-Proposal-Revision (initial 0). Corrected semantics require a new key and next revision; transport retries retain key/revision/payload. Acceptance returns a durable persisted_deferred receipt, not settlement. GET this operation without receipt_key returns execution_state (Scheduler current advice, not a grant); GET receipt_key returns immutable history. History never authorizes continued execution. Requests still require an active Job capability.",
     readOnly: false,
     eventType: "done",
   },
@@ -214,13 +214,76 @@ export const PLATFORM_OPERATION_REGISTRY: Readonly<Record<string, PlatformOperat
 
 export const PLATFORM_OPERATION_IDS = Object.freeze(Object.keys(PLATFORM_OPERATION_REGISTRY));
 
-export function getPlatformOperation(operationId: string): PlatformOperationDefinition | null {
+const MARK_JOB_DONE_RECEIPT_GUIDANCE =
+  "with X-DeepSonar-Proposal-Revision (initial 0). Corrected semantics require a new key and next revision; transport retries retain key/revision/payload. Acceptance returns a durable persisted_deferred receipt, not settlement. GET this operation without receipt_key returns execution_state (Scheduler current advice, not a grant); GET receipt_key returns immutable history. History never authorizes continued execution. Requests still require an active Job capability.";
+
+const MARK_JOB_DONE_NON_VERIFY_DESCRIPTION =
+  `Submit the final Job summary (only summary is accepted for non-verify Jobs; do not provide verdict or missing_evidence) ${MARK_JOB_DONE_RECEIPT_GUIDANCE}`;
+
+const MARK_JOB_DONE_VERIFY_DESCRIPTION =
+  `Submit the final verification summary and required verdict (include non-empty missing_evidence only when verdict is "rework"; omit missing_evidence for other verdicts) ${MARK_JOB_DONE_RECEIPT_GUIDANCE}`;
+
+export function isVerifyJobType(jobType?: string | null): boolean {
+  return jobType === "verify_finding" || jobType === "verify";
+}
+
+function projectMarkJobDoneOperation(
+  definition: PlatformOperationDefinition,
+  jobType?: string | null,
+): PlatformOperationDefinition {
+  const inputSchema = cloneSchema(definition.inputSchema);
+  const rawProps = inputSchema.properties;
+  const properties = rawProps && typeof rawProps === "object" && !Array.isArray(rawProps)
+    ? { ...(rawProps as Record<string, unknown>) }
+    : {};
+  const rawRequired = Array.isArray(inputSchema.required)
+    ? inputSchema.required.filter((item): item is string => typeof item === "string")
+    : [];
+
+  if (isVerifyJobType(jobType)) {
+    const missingEvidence = properties.missing_evidence;
+    if (missingEvidence && typeof missingEvidence === "object" && !Array.isArray(missingEvidence)) {
+      properties.missing_evidence = {
+        ...(missingEvidence as Record<string, unknown>),
+        minItems: 1,
+        description: "Required non-empty array only when verdict is \"rework\"; omit for other verdicts.",
+      };
+    }
+    inputSchema.properties = properties;
+    inputSchema.required = rawRequired.includes("verdict") ? rawRequired : [...rawRequired, "verdict"];
+    inputSchema.additionalProperties = false;
+    return {
+      ...definition,
+      description: MARK_JOB_DONE_VERIFY_DESCRIPTION,
+      inputSchema,
+    };
+  }
+
+  delete properties.verdict;
+  delete properties.missing_evidence;
+  inputSchema.properties = properties;
+  inputSchema.required = rawRequired.filter((field) => field !== "verdict" && field !== "missing_evidence");
+  inputSchema.additionalProperties = false;
+  return {
+    ...definition,
+    description: MARK_JOB_DONE_NON_VERIFY_DESCRIPTION,
+    inputSchema,
+  };
+}
+
+export function getPlatformOperation(
+  operationId: string,
+  options?: { jobType?: string | null },
+): PlatformOperationDefinition | null {
   const definition = PLATFORM_OPERATION_REGISTRY[operationId];
   if (!definition) return null;
-  return {
+  const cloned: PlatformOperationDefinition = {
     ...definition,
     inputSchema: cloneSchema(definition.inputSchema),
   };
+  return operationId === "mark_job_done"
+    ? projectMarkJobDoneOperation(cloned, options?.jobType)
+    : cloned;
 }
 
 export function isReadOnlyPlatformOperation(operationId: string): boolean {
@@ -300,6 +363,7 @@ function operationSummarySchema() {
 
 export function buildCapabilitiesProjection(input: {
   jobId: string;
+  jobType?: string | null;
   projectId: string;
   canvasId: string | null;
   expiresAt: Date | string;
@@ -307,7 +371,7 @@ export function buildCapabilitiesProjection(input: {
 }): PlatformCapabilitiesProjection {
   const base = `/control/v1/jobs/${encodeURIComponent(input.jobId)}`;
   const operations = input.operationIds
-    .map((operationId) => getPlatformOperation(operationId))
+    .map((operationId) => getPlatformOperation(operationId, { jobType: input.jobType }))
     .filter((definition): definition is PlatformOperationDefinition => definition !== null)
     .map((definition) => ({
       operation_id: definition.operationId,
@@ -332,10 +396,11 @@ export function buildCapabilitiesProjection(input: {
 
 export function buildPlatformOpenApiDocument(input: {
   jobId: string;
+  jobType?: string | null;
   operationIds: readonly string[];
 }): Record<string, unknown> {
   const allowed = input.operationIds
-    .map((operationId) => getPlatformOperation(operationId))
+    .map((operationId) => getPlatformOperation(operationId, { jobType: input.jobType }))
     .filter((definition): definition is PlatformOperationDefinition => definition !== null);
   const operationSchemas = Object.fromEntries(
     allowed.map((definition) => [definition.operationId, definition.inputSchema]),
