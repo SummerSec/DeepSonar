@@ -9,7 +9,7 @@ import { FrozenProviderModelHealthSection } from "./FrozenProviderModelHealth";
 import { LiveStream, StreamView, recordsToStreamBlocks } from "./LiveStream";
 import { LiveTerminalWorkspace } from "./LiveTerminalWorkspace";
 import { JobUsageLedgerView } from "./UsageLedgerBoard";
-import { appendUniqueRows, mergeRefreshedPage } from "./canvas-page-sync";
+import { appendUniqueRows, loadNextPageWithCursorRecovery, mergeRefreshedPage } from "./canvas-page-sync";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import { MarkdownView } from "./MarkdownView";
 import { HumanEventSummary } from "./HumanEventSummary";
@@ -186,6 +186,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
   const [jobEvents, setJobEvents] = useState<JobEvent[]>([]);
   const [eventsCursor, setEventsCursor] = useState<string | null>(null);
   const [eventsHasMore, setEventsHasMore] = useState(false);
+  const eventsGenRef = useRef(0);
   const [session, setSession] = useState<JobSession | null>(null);
   const [sessionLoad, setSessionLoad] = useState<"loading" | "ready" | "missing" | "error">("loading");
   const [sessionError, setSessionError] = useState<string | null>(null);
@@ -343,7 +344,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
     }, 4000);
 
     return () => {
-      alive = false;
+      alive = false; eventsGenRef.current += 1;
       clearInterval(poll);
     };
   }, [jobId]);
@@ -484,14 +485,15 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
     : undefined;
   const loadMoreEvents = async () => {
     if (!eventsHasMore || !eventsCursor) return;
-    try {
-      const next = await api.jobEventsPage(jobId, { after: eventsCursor, limit: 50 });
-      setJobEvents((before) => appendUniqueRows(before, next.items));
-      setEventsCursor(next.next_cursor);
-      setEventsHasMore(next.has_more);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+    const generation = eventsGenRef.current;
+    await loadNextPageWithCursorRecovery({
+      after: eventsCursor, isCurrent: () => eventsGenRef.current === generation,
+      fetchPage: (after) => api.jobEventsPage(jobId, after ? { after, limit: 50 } : { limit: 50 }),
+      onAppend: (next) => { setJobEvents((before) => appendUniqueRows(before, next.items)); setEventsCursor(next.next_cursor); setEventsHasMore(next.has_more); },
+      onReplace: (first) => { setJobEvents(first.items); setEventsCursor(first.next_cursor); setEventsHasMore(first.has_more); setError(null); },
+      onClearCursor: () => { setEventsCursor(null); setEventsHasMore(false); },
+      onError: (e) => setError(e instanceof Error ? e.message : String(e)),
+    });
   };
   const credentialLabel = useMemo(() => {
     if (!snapshot) return "—";

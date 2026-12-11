@@ -13,7 +13,7 @@ import {
   rulesForProject,
 } from "../../core.js";
 import { sql } from "../../db.js";
-import { cursorForRow, decodeCursor, page, pageLimit, parseBoundedLimit } from "../../pagination.js";
+import { page, pageLimit, parseBoundedLimit } from "../../pagination.js";
 import { buildCanvasDelta, cursorGap, parseCanvasRevision } from "../../canvas-delta.js";
 import { parseCanvasBroadcastLimit } from "./broadcast-contract.js";
 import { createHumanMessage, HumanInterventionError, ignoreHumanIntervention, listHumanMessages } from "./human-messages.js";

@@ -1,3 +1,5 @@
+import { ApiRequestError } from "./login-error";
+
 export interface IdentifiedRow {
   id: string;
 }
@@ -5,6 +7,55 @@ export interface IdentifiedRow {
 export interface PageProgress {
   cursor: string | null;
   hasMore: boolean;
+}
+
+export interface CursorPage<T> {
+  items: T[];
+  next_cursor: string | null;
+  has_more: boolean;
+}
+
+export function isInvalidCursorError(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.errorCode === "INVALID_CURSOR";
+}
+
+/**
+ * Load the next keyset page; on explicit `INVALID_CURSOR`, discard the stale
+ * cursor, reload page 1 under the same scope/filters, and replace the list.
+ * Late responses after a scope/filter/Job switch are ignored via `isCurrent`.
+ */
+export async function loadNextPageWithCursorRecovery<T>(options: {
+  after: string;
+  isCurrent: () => boolean;
+  fetchPage: (after: string | null) => Promise<CursorPage<T>>;
+  onAppend: (page: CursorPage<T>) => void;
+  onReplace: (page: CursorPage<T>) => void;
+  onClearCursor: () => void;
+  onError: (error: unknown) => void;
+}): Promise<"appended" | "recovered" | "ignored" | "error"> {
+  try {
+    const next = await options.fetchPage(options.after);
+    if (!options.isCurrent()) return "ignored";
+    options.onAppend(next);
+    return "appended";
+  } catch (error) {
+    if (!options.isCurrent()) return "ignored";
+    if (!isInvalidCursorError(error)) {
+      options.onError(error);
+      return "error";
+    }
+    options.onClearCursor();
+    try {
+      const firstPage = await options.fetchPage(null);
+      if (!options.isCurrent()) return "ignored";
+      options.onReplace(firstPage);
+      return "recovered";
+    } catch (reloadError) {
+      if (!options.isCurrent()) return "ignored";
+      options.onError(reloadError);
+      return "error";
+    }
+  }
 }
 
 /** Initialize keyset progress once; subsequent polls must not rewind it. */

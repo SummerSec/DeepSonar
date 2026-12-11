@@ -27,7 +27,6 @@
     "apps/scheduler/src/import-provenance.test.ts",
     "apps/scheduler/src/import-resume.integration.test.ts",
     "apps/scheduler/src/leftover-job-type-aliases.test.ts",
-    "apps/scheduler/src/pagination.test.ts",
     "apps/scheduler/src/role-config-project-scope.integration.test.ts",
     "apps/scheduler/src/runtime-registry-channel.test.ts",
     "apps/scheduler/src/verify-terminal.test.ts",

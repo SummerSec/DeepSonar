@@ -137,18 +137,21 @@ export function decodeCursor(raw: unknown, kind: string): CursorPayload | null {
     // SQL keyset endpoints interpolate these fields into explicit PostgreSQL
     // casts.  Validate the exact wire shape before a query is constructed so
     // malformed-but-decodable cursors become a deterministic 400 rather than
-    // a database cast error (500).
-    if (!canonicalTimestamp(value.created_at) && !(kind === "findings" && postgresTimestamp(value.created_at))) return null;
+    // a database cast error (500).  All four SQL keyset kinds require 6-digit
+    // PostgreSQL microsecond timestamps so legacy 3-digit ms cursors fail closed.
     if (kind === "jobs" || kind === "findings" || kind === "facts") {
+      if (!postgresTimestamp(value.created_at)) return null;
       if (typeof value.id !== "string" || !UUID_RE.test(value.id)) return null;
       return value as CursorPayload;
     }
     if (kind === "events") {
+      if (!postgresTimestamp(value.created_at)) return null;
       const id = positiveBigIntString(value.id);
       if (!id) return null;
       return { ...value, id } as CursorPayload;
     }
 
+    if (!canonicalTimestamp(value.created_at)) return null;
     if (value.id !== undefined && (typeof value.id !== "string" || value.id.length > 128)) return null;
     if (value.attempt_id !== undefined && (typeof value.attempt_id !== "string" || value.attempt_id.length > 128)) return null;
     if (value.seq !== undefined && (!Number.isSafeInteger(value.seq) || value.seq < 0)) return null;
@@ -166,7 +169,7 @@ function canonicalTimestamp(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString() === value;
 }
 
-// Finding keysets preserve PostgreSQL microseconds; Date truncation could skip rows.
+// SQL keysets preserve PostgreSQL microseconds; Date truncation could skip or repeat rows.
 function postgresTimestamp(value: unknown): value is string {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(value)) return false;
   return canonicalTimestamp(value.slice(0, 23) + "Z");
@@ -216,9 +219,4 @@ export function page<T>(
     ...(options.visibility ? { visibility: options.visibility } : {}),
     ...(options.unpersisted ? { unpersisted: true } : {}),
   };
-}
-
-export function cursorForRow(kind: string, row: { id: string; created_at: string | Date }): string {
-  const created = row.created_at instanceof Date ? row.created_at.toISOString() : new Date(row.created_at).toISOString();
-  return encodeCursor({ kind, id: String(row.id), created_at: created });
 }

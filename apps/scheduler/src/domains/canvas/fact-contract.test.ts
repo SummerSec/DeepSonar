@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeCursor, cursorForRow } from "../../pagination.js";
+import { decodeCursor, encodeCursor } from "../../pagination.js";
 import { boundedCanvasBody, projectCanvasNode } from "../../canvas-delta.js";
 import { requiredScopeForRoute } from "../../auth.js";
 import { FactListQuery, FactVerificationPatch } from "./fact-contract.js";
@@ -24,18 +24,25 @@ test("Fact 查询和人工验证契约严格拒绝非法输入", () => {
   assert.equal(FactVerificationPatch.safeParse({ status: "verified", note: "x".repeat(2001) }).success, false);
 });
 
-test("facts keyset 游标只接受 canonical UUID 和时间戳", () => {
-  const cursor = cursorForRow("facts", {
+test("facts keyset 游标只接受 canonical UUID 和 6 位微秒时间戳并拒绝旧 3 位毫秒游标", () => {
+  const cursor = encodeCursor({
+    kind: "facts",
     id: "00000000-0000-4000-8000-000000000001",
-    created_at: new Date("2026-08-14T00:00:00.000Z"),
+    created_at: "2026-08-14T00:00:00.123456Z",
   });
   assert.deepEqual(decodeCursor(cursor, "facts"), {
     v: 1,
     kind: "facts",
     id: "00000000-0000-4000-8000-000000000001",
-    created_at: "2026-08-14T00:00:00.000Z",
+    created_at: "2026-08-14T00:00:00.123456Z",
   });
   assert.equal(decodeCursor(cursor, "findings"), null);
+  const legacyMsCursor = encodeCursor({
+    kind: "facts",
+    id: "00000000-0000-4000-8000-000000000001",
+    created_at: "2026-08-14T00:00:00.123Z",
+  });
+  assert.equal(decodeCursor(legacyMsCursor, "facts"), null);
 });
 
 test("L0 从稳定列读取 Fact 验证态，并有界投影 human subject", () => {

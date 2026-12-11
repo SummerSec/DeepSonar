@@ -11,6 +11,7 @@ import { FindingDispositionEditor } from "./FindingDispositionEditor";
 import { FINDING_VERIFY_OPTIONS } from "./finding-verification";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
 import { FindingsPage } from "./pages/FindingsPage";
+import { ApiRequestError } from "./login-error";
 import { useFindingsQuery } from "./useFindingsQuery";
 
 function deferred<T>() {
@@ -406,5 +407,88 @@ test("Finding detail keeps one candidate entry and its state across conditional 
     await env.cleanup();
     Object.assign(api, original);
     console.error = originalError;
+  }
+});
+
+test("FindingsPage resets INVALID_CURSOR to page 1 while preserving filters and ignores non-INVALID_CURSOR errors", async () => {
+  const env = setup();
+  const router = createMemoryRouter([{ path: "/projects/:projectId/findings", element: <FindingsPage scope="project" /> }], {
+    initialEntries: ["/projects/project-a/findings?panel=risk&severity=high&cursor=legacy-ms-cursor"],
+  });
+  try {
+    await act(async () => env.root.render(<Profiler id="findings-invalid-cursor" onRender={env.onRender}><RouterProvider router={router} /></Profiler>));
+    assert.equal(env.requests.length, 1);
+    assert.equal(env.requests[0].options?.after, "legacy-ms-cursor");
+    assert.equal(env.requests[0].options?.severity, "high");
+
+    // Explicit INVALID_CURSOR must clear cursor, preserve filters, and reload page 1.
+    await act(async () => env.requests[0].pending.reject(new ApiRequestError({
+      method: "GET", path: "/findings", status: 400, errorCode: "INVALID_CURSOR", serverMessage: "invalid findings cursor",
+    })));
+    assert.equal(router.state.location.search.includes("cursor="), false, "invalid cursor must be stripped from URL");
+    assert.equal(router.state.location.search.includes("severity=high"), true, "filters must be preserved");
+    assert.equal(router.state.location.search.includes("panel=risk"), true, "panel param must be preserved");
+    assert.equal(env.requests.length, 2, "reset to page 1 must trigger fresh page-1 query");
+    assert.equal(env.requests[1].options?.after, null);
+    assert.equal(env.requests[1].options?.severity, "high");
+
+    await act(async () => env.requests[1].pending.resolve(page("recovered-page-1", "micro-cursor-2")));
+    assert.ok(env.container.textContent?.includes("recovered-page-1"));
+
+    // Navigate to page 2 and trigger a non-INVALID_CURSOR error: cursor must NOT reset.
+    const next = Array.from(env.container.querySelectorAll("button")).find((button) => button.textContent === "下一页")!;
+    await act(async () => next.click());
+    assert.equal(router.state.location.search.includes("cursor=micro-cursor-2"), true);
+    assert.equal(env.requests.length, 3);
+    await act(async () => env.requests[2].pending.reject(new ApiRequestError({
+      method: "GET", path: "/findings", status: 500, errorCode: "INTERNAL_ERROR", serverMessage: "db busy",
+    })));
+    assert.equal(router.state.location.search.includes("cursor=micro-cursor-2"), true, "non-INVALID_CURSOR error must keep cursor");
+    assert.equal(env.requests.length, 3, "non-INVALID_CURSOR error must not immediately reset to page 1");
+  } finally {
+    router.dispose();
+    await env.cleanup();
+  }
+});
+
+test("useFindingsQuery stops 5s polling on INVALID_CURSOR and ignores stale INVALID_CURSOR after filter switch", async () => {
+  const env = setup();
+  const originalSetTimeout = globalThis.setTimeout;
+  const scheduled: Array<number> = [];
+  globalThis.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+    if (delay === 5000) scheduled.push(delay);
+    return originalSetTimeout(fn, delay, ...args);
+  }) as typeof setTimeout;
+  let invalidCursorCalls = 0;
+  function Probe({ severity, after }: { severity: string; after: string | null }) {
+    const query = useFindingsQuery(
+      "project", "project-a", { project_id: "project-a", severity }, after, true,
+      () => { invalidCursorCalls += 1; },
+    );
+    return <span>{query.error ?? query.rows.map((r) => r.title).join(",")}</span>;
+  }
+  try {
+    await act(async () => env.root.render(<Probe severity="high" after="legacy-ms" />));
+    assert.equal(env.requests.length, 1);
+    await act(async () => env.requests[0].pending.reject(new ApiRequestError({
+      method: "GET", path: "/findings", status: 400, errorCode: "INVALID_CURSOR",
+    })));
+    assert.equal(invalidCursorCalls, 1);
+    assert.deepEqual(scheduled, [], "INVALID_CURSOR must stop scheduling 5s polls");
+
+    // Stale INVALID_CURSOR after filter switch must not trigger onInvalidCursor.
+    await act(async () => env.root.render(<Probe severity="medium" after="stale-cursor" />));
+    assert.equal(env.requests.length, 2);
+    await act(async () => env.root.render(<Probe severity="low" after={null} />));
+    assert.equal(env.requests.length, 3);
+    await act(async () => env.requests[1].pending.reject(new ApiRequestError({
+      method: "GET", path: "/findings", status: 400, errorCode: "INVALID_CURSOR",
+    })));
+    assert.equal(invalidCursorCalls, 1, "superseded INVALID_CURSOR must not invoke callback");
+    await act(async () => env.requests[2].pending.resolve(page("low-page-1")));
+    assert.equal(env.container.textContent, "low-page-1");
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    await env.cleanup();
   }
 });
