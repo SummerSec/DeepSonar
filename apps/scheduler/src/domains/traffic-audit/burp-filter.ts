@@ -146,6 +146,9 @@ export function hostMatchesScopeTargets(host: string | null | undefined, targets
   });
 }
 
+const REGEX_TEST_BUDGET_MS = 50;
+
+/** User regex runs only on a length-capped slice and a wall-clock budget, so a nested quantifier cannot stall the event loop. */
 export function compileSearchMatcher(input: {
   q?: string;
   regex?: boolean;
@@ -154,18 +157,33 @@ export function compileSearchMatcher(input: {
   const query = input.q?.trim();
   if (!query) return null;
   if (input.regex) {
-    if (query.length > 256) {
-      throw new InvalidTrafficFilterError("INVALID_REGEX", "正则表达式长度不能超过 256 个字符");
+    if (query.length > 128) {
+      throw new InvalidTrafficFilterError("INVALID_REGEX", "正则表达式长度不能超过 128 个字符");
     }
+    if (/\([^)]*[+*][^)]*\)[+*]|\([^)]*\)[+*]\+|\\[1-9]\d*\{/.test(query)) {
+      throw new InvalidTrafficFilterError("INVALID_REGEX", "正则包含不受支持的嵌套量词");
+    }
+    let re: RegExp;
     try {
-      const re = new RegExp(query, input.caseSensitive ? "" : "i");
-      return (text: string) => re.test(text);
+      re = new RegExp(query, input.caseSensitive ? "" : "i");
     } catch (error) {
       throw new InvalidTrafficFilterError(
         "INVALID_REGEX",
         `非法正则表达式：${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    return (text: string) => {
+      const sample = text.length > 8192 ? text.slice(0, 8192) : text;
+      const started = Date.now();
+      let last = 0;
+      re.lastIndex = 0;
+      const hit = re.test(sample);
+      last = Date.now() - started;
+      if (last > REGEX_TEST_BUDGET_MS) {
+        throw new InvalidTrafficFilterError("REGEX_TIMEOUT", "正则匹配超时，请缩小表达式或搜索范围");
+      }
+      return hit;
+    };
   }
   const needle = input.caseSensitive ? query : query.toLowerCase();
   return (text: string) => (input.caseSensitive ? text.includes(needle) : text.toLowerCase().includes(needle));

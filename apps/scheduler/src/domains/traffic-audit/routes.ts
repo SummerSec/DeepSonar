@@ -143,6 +143,12 @@ function validateOptionalUuid(value: string | undefined): boolean {
   return value === undefined || value === "" || isUuid(value);
 }
 
+/** canvases.id is text, not uuid. Reject empty-looking junk but do not require UUID shape. */
+function validateOptionalCanvasId(value: string | undefined): boolean {
+  if (value === undefined || value === "") return true;
+  return value.length <= 200 && !/[\u0000/\\]/.test(value);
+}
+
 export function registerTrafficAuditRoutes(app: FastifyInstance): void {
   app.get("/projects/:id/traffic-audit-policy", async (req, reply) => {
     const { id } = req.params as { id: string };
@@ -203,8 +209,8 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     const [project] = await sql`SELECT id FROM projects WHERE id = ${projectId}`;
     if (!project) return reply.code(404).send({ error: "project not found", error_code: "NOT_FOUND" });
     const q = (req.query ?? {}) as TrafficQueryParams;
-    if (!validateOptionalUuid(q.canvas_id) || !validateOptionalUuid(q.job_id) || !validateOptionalUuid(q.attempt_id)) {
-      return reply.code(400).send({ error: "invalid filter uuid", error_code: "INVALID_ID" });
+    if (!validateOptionalCanvasId(q.canvas_id) || !validateOptionalUuid(q.job_id) || !validateOptionalUuid(q.attempt_id)) {
+      return reply.code(400).send({ error: "invalid filter id", error_code: "INVALID_ID" });
     }
     if (q.canvas_id) {
       const [canvas] = await sql`SELECT project_id FROM canvases WHERE id = ${q.canvas_id}`;
@@ -225,11 +231,11 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     const q = (req.query ?? {}) as TrafficQueryParams;
     if (
       !validateOptionalUuid(q.project_id)
-      || !validateOptionalUuid(q.canvas_id)
+      || !validateOptionalCanvasId(q.canvas_id)
       || !validateOptionalUuid(q.job_id)
       || !validateOptionalUuid(q.attempt_id)
     ) {
-      return reply.code(400).send({ error: "invalid filter uuid", error_code: "INVALID_ID" });
+      return reply.code(400).send({ error: "invalid filter id", error_code: "INVALID_ID" });
     }
     const resolved = resolveActorProjectId(req.actor?.projectId, q.project_id || undefined);
     if (!resolved.ok) {
@@ -305,7 +311,14 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     return { id: result.record.id, capture_status: result.record.capture_status, blob_deleted: result.blobDeleted };
   });
 
-  app.post("/traffic-audit/cleanup", async (req) => {
+  app.post("/traffic-audit/cleanup", async (req, reply) => {
+    // Project-scoped tokens must not sweep another project's blobs, even with admin scope.
+    if (req.actor?.projectId) {
+      return reply.code(403).send({
+        error: "project-scoped token cannot purge platform traffic evidence",
+        error_code: PROJECT_MISMATCH,
+      });
+    }
     const body = (req.body ?? {}) as { limit?: number };
     return purgeExpiredTrafficEvidence({
       limit: typeof body.limit === "number" ? body.limit : 200,

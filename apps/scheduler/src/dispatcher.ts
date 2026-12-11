@@ -1184,7 +1184,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
               ...(deviceLease?.env ?? {}),
             }
           : undefined,
-        network: useReal ? (allowEgress ? "egress" : "restricted") : "none", trafficAudit: useReal ? await prepareAttemptTrafficAudit({ projectId: job.project_id as string, canvasId: job.canvas_id as string, jobId, attemptId: attemptId!, allowEgress, agentRole: String(snapshot.name ?? job.type ?? "unknown") }) : undefined,
+        network: useReal ? (allowEgress ? "egress" : "restricted") : "none", trafficAudit: useReal ? await prepareAttemptTrafficAudit({ projectId: job.project_id as string, canvasId: typeof job.canvas_id === "string" && job.canvas_id ? job.canvas_id : null, jobId, attemptId: attemptId!, allowEgress, agentRole: String(snapshot.name ?? job.type ?? "unknown") }) : undefined,
         gatewayUpstreamUrl: useReal ? config.gateway.proxyUpstreamUrl : undefined,
         expectedContract: snapshot.runtime_image.contract_version,
         expectedToolsManifestSha256: snapshot.runtime_image.tools_manifest_sha256,
