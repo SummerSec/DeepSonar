@@ -2059,3 +2059,4 @@
 [0.7.2]: https://github.com/SummerSec/DeepSonar/compare/v0.7.1...v0.7.2
 [0.7.3]: https://github.com/SummerSec/DeepSonar/compare/v0.7.2...v0.7.3
 [0.7.4]: https://github.com/SummerSec/DeepSonar/compare/v0.7.3...v0.7.4
+[0.7.5]: https://github.com/SummerSec/DeepSonar/compare/v0.7.4...v0.7.5
