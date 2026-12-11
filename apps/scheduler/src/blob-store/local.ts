@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { assertSharedAssetBlobUri } from "./keys.js";
+import { assertManagedBlobUri } from "./keys.js";
 import type { BlobPutOptions, BlobStore } from "./types.js";
 
 function absolutePath(root: string, key: string): string {
-  const safe = assertSharedAssetBlobUri(key);
+  const safe = assertManagedBlobUri(key);
   const absolute = path.resolve(root, ...safe.split("/"));
   const rootResolved = path.resolve(root) + path.sep;
   if (!absolute.startsWith(rootResolved) && absolute !== path.resolve(root)) {
@@ -56,6 +56,14 @@ export class LocalBlobStore implements BlobStore {
   async exists(key: string): Promise<boolean> {
     const st = await stat(absolutePath(this.rootDir, key)).catch(() => null);
     return Boolean(st?.isFile());
+  }
+
+  async delete(key: string): Promise<boolean> {
+    const absolute = absolutePath(this.rootDir, key);
+    const existed = await stat(absolute).then((s) => s.isFile()).catch(() => false);
+    if (!existed) return false;
+    await rm(absolute, { force: true });
+    return true;
   }
 
   async materializeLocal(key: string): Promise<string> {
