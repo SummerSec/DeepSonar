@@ -1,0 +1,399 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
+
+if (!testDatabaseUrl) {
+  test("#1484 traffic audit integration requires TEST_DATABASE_URL (skipped)", {
+    skip: "TEST_DATABASE_URL is not set",
+  }, () => {});
+} else {
+  test("#1484 end-to-end: capture attribution, concurrency/retry, 3 entry points, project isolation, revocation, retention & credential firewall", async () => {
+    const adminUrl = new URL(testDatabaseUrl);
+    adminUrl.pathname = "/postgres";
+    adminUrl.search = "";
+    const admin = (await import("postgres")).default(adminUrl.toString(), { max: 1 });
+    const databaseName = `deepsonar_traffic_${process.pid}_${Date.now()}_${randomUUID().slice(0, 8)}`;
+    const targetUrl = new URL(testDatabaseUrl);
+    targetUrl.pathname = `/${databaseName}`;
+    targetUrl.search = "";
+    const blobDir = await mkdtemp(path.join(tmpdir(), "traffic-audit-blob-"));
+    let databaseCreated = false;
+    let closeApp: (() => Promise<unknown>) | null = null;
+    let endSql: (() => Promise<unknown>) | null = null;
+
+    // Isolated local target HTTP server on 127.0.0.1
+    const targetServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, path: req.url, body: Buffer.concat(chunks).toString("utf8") }));
+      });
+    });
+    await new Promise<void>((resolve) => targetServer.listen(0, "127.0.0.1", resolve));
+    const targetPort = (targetServer.address() as net.AddressInfo).port;
+
+    try {
+      await admin.unsafe(`CREATE DATABASE "${databaseName}"`);
+      databaseCreated = true;
+      process.env.DATABASE_URL = targetUrl.toString();
+      process.env.DEEPSONAR_AUTH_REQUIRED = "true";
+      process.env.DEEPSONAR_MASTER_KEY = "00".repeat(32);
+      process.env.AGENT_MODE = "fake";
+      process.env.BLOB_STORE = "fs";
+      process.env.BLOB_DIR = blobDir;
+
+      const [fastifyMod, wsMod, dbMod, routesMod, authMod, blobMod, trafficMod] = await Promise.all([
+        import("fastify"),
+        import("@fastify/websocket"),
+        import("../../db.js"),
+        import("../../routes.js"),
+        import("../../auth.js"),
+        import("../../blob-store/index.js"),
+        import("./index.js"),
+      ]);
+
+      const { default: Fastify } = fastifyMod;
+      const { default: websocket } = wsMod;
+      const { migrate, sql } = dbMod;
+      const { registerRoutes } = routesMod;
+      const { generateToken } = authMod;
+      const { LocalBlobStore, setTrafficEvidenceBlobStoreForTests, resetTrafficEvidenceBlobStoreForTests } = blobMod;
+      const {
+        ingestTrafficRecord,
+        observeHttpExchange,
+        openTrafficCaptureSession,
+        purgeExpiredTrafficEvidence,
+        recordTrafficCaptureAlert,
+      } = trafficMod;
+
+      endSql = () => sql.end({ timeout: 5 });
+      await migrate();
+      const blobStore = new LocalBlobStore(blobDir);
+      setTrafficEvidenceBlobStoreForTests(blobStore);
+
+      const app = Fastify({ logger: false });
+      await app.register(websocket);
+      registerRoutes(app);
+      await app.ready();
+      closeApp = async () => {
+        resetTrafficEvidenceBlobStoreForTests();
+        await app.close();
+      };
+
+      const projectA = randomUUID();
+      const projectB = randomUUID();
+      const canvasA1 = randomUUID();
+      const canvasA2 = randomUUID();
+      const canvasB1 = randomUUID();
+      const jobA1 = randomUUID();
+      const jobA2 = randomUUID();
+      const jobA2Canvas2 = randomUUID();
+      const jobB1 = randomUUID();
+      const attA1_1 = randomUUID();
+      const attA1_2 = randomUUID(); // retry attempt of jobA1
+      const attA2_1 = randomUUID(); // concurrent job in same canvasA1
+      const attA2C2 = randomUUID(); // second task in projectA
+      const attB1 = randomUUID();
+
+      await sql`INSERT INTO projects (id, name) VALUES (${projectA}, 'Project A'), (${projectB}, 'Project B')`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json) VALUES
+          (${canvasA1}, ${projectA}, 'Task A1', ${sql.json({ network_policy: { allow_egress: true } })}),
+          (${canvasA2}, ${projectA}, 'Task A2', ${sql.json({ network_policy: { allow_egress: true } })}),
+          (${canvasB1}, ${projectB}, 'Task B1', ${sql.json({ network_policy: { allow_egress: true } })})`;
+
+      const frozenSnapA1 = { name: "audit", role_kind: "role", network_policy: { allow_egress: true }, marker: "immutable-v1" };
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
+          (${jobA1}, ${projectA}, ${canvasA1}, 'audit', 'running', ${sql.json(frozenSnapA1)}),
+          (${jobA2}, ${projectA}, ${canvasA1}, 'verify', 'running', ${sql.json({ name: "verify", role_kind: "role", network_policy: { allow_egress: true } })}),
+          (${jobA2Canvas2}, ${projectA}, ${canvasA2}, 'audit', 'running', ${sql.json({ name: "audit", role_kind: "role", network_policy: { allow_egress: true } })}),
+          (${jobB1}, ${projectB}, ${canvasB1}, 'audit', 'running', ${sql.json({ name: "audit", role_kind: "role", network_policy: { allow_egress: true } })})`;
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, phase) VALUES
+          (${attA1_1}, ${jobA1}, 1, 'failed', 'terminal'),
+          (${attA1_2}, ${jobA1}, 2, 'active', 'agent.ready'),
+          (${attA2_1}, ${jobA2}, 1, 'active', 'agent.ready'),
+          (${attA2C2}, ${jobA2Canvas2}, 1, 'active', 'agent.ready'),
+          (${attB1}, ${jobB1}, 1, 'active', 'agent.ready')`;
+
+      const createToken = async (name: string, scopes: string[], projectId: string | null) => {
+        const tok = generateToken();
+        const [row] = await sql`
+          INSERT INTO api_tokens (name, token_prefix, token_hash, project_id, scopes)
+          VALUES (${name}, ${tok.prefix}, ${tok.hash}, ${projectId}, ${scopes})
+          RETURNING id`;
+        return { id: String(row.id), header: `Bearer ${tok.plaintext}` };
+      };
+
+      const adminTok = await createToken("admin-tok", ["admin"], null);
+      const tokenA = await createToken("proj-a-reader", ["projects:read", "projects:write", "tasks:read"], projectA);
+      const tokenB = await createToken("proj-b-reader", ["projects:read", "tasks:read"], projectB);
+
+      // 1. Policy update: registering scope without allow_tls_decryption keeps decryption off; audit logged.
+      const policyPatch1 = await app.inject({
+        method: "PATCH",
+        url: `/projects/${projectA}/traffic-audit-policy`,
+        headers: { authorization: tokenA.header },
+        payload: {
+          enabled: true,
+          authorized_scope: { environment_label: "lab-isolated", targets: ["127.0.0.1"] },
+          retention_days: 7,
+          max_bytes_per_attempt: 4096,
+        },
+      });
+      assert.equal(policyPatch1.statusCode, 200);
+      assert.equal(policyPatch1.json().allow_tls_decryption, false);
+
+      // Explicit TLS decryption consent
+      const policyPatch2 = await app.inject({
+        method: "PATCH",
+        url: `/projects/${projectA}/traffic-audit-policy`,
+        headers: { authorization: tokenA.header },
+        payload: { allow_tls_decryption: true },
+      });
+      assert.equal(policyPatch2.statusCode, 200);
+      assert.equal(policyPatch2.json().allow_tls_decryption, true);
+
+      // 2. Real isolated HTTP traffic + concurrent Jobs + multi-Agent + retry + unknown attribution + platform cred firewall
+      const liveObs = await observeHttpExchange({
+        url: `http://127.0.0.1:${targetPort}/target-alpha`,
+        method: "POST",
+        headers: { Authorization: "Bearer target-original-secret" },
+        body: "target-raw-body-alpha",
+      });
+      const platformJobSecret = "ds_job_ephemeral_secret_do_not_leak_999";
+
+      const recA1Main = await ingestTrafficRecord({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: attA1_1, seq: 1,
+        agentInstanceId: "hub-agent-1", agentRole: "hub",
+        ...liveObs.event,
+        platformSecrets: [platformJobSecret],
+      }, { db: sql, blobStore });
+
+      // Subagent in same Job + Attempt (distinct agent_instance_id) + unknown attribution record (no guessing!)
+      const recA1Sub = await ingestTrafficRecord({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: attA1_1, seq: 2,
+        agentInstanceId: "subagent-worker-2", agentRole: "subagent",
+        trafficClass: "target", protocol: "https", captureStatus: "complete",
+        method: "GET", scheme: "https", targetHost: "api.target.local", targetPort: 443, pathQuery: "/sub", statusCode: 200,
+        pathEvidence: { target_host: "api.target.local", target_port: 443, via_upstream_proxy: true, target_ip_verified: false, observed_proxy_entry: "127.0.0.1:8888" },
+        rawPayload: { kind: "https", request: { method: "GET", url: "https://api.target.local/sub" }, response: { status_code: 200, body_base64: Buffer.from("sub-ok").toString("base64") } },
+      }, { db: sql, blobStore });
+
+      const recA1Unknown = await ingestTrafficRecord({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: attA1_1, seq: 3,
+        agentInstanceId: null, agentRole: "unknown",
+        trafficClass: "model_gateway", protocol: "http", captureStatus: "complete",
+        method: "POST", scheme: "http", targetHost: "deepsonar-gateway-proxy", targetPort: 8080,
+        pathQuery: `/gateway/v1/messages?token=${platformJobSecret}`, statusCode: 200,
+        rawPayload: {
+          kind: "http",
+          request: {
+            method: "POST",
+            url: `http://deepsonar-gateway-proxy:8080/gateway/v1/messages?token=${platformJobSecret}`,
+            headers: [["Authorization", `Bearer ${platformJobSecret}`]],
+            body_base64: Buffer.from(`secret=${platformJobSecret}`).toString("base64"),
+          },
+          response: { status_code: 200, body_base64: Buffer.from("resp").toString("base64") },
+        },
+        platformSecrets: [platformJobSecret],
+      }, { db: sql, blobStore });
+
+      // Retry Attempt (attempt_no=2) on jobA1 must NOT overwrite attempt_no=1 history
+      const recA1Retry = await ingestTrafficRecord({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: attA1_2, seq: 1,
+        agentInstanceId: "hub-agent-1", agentRole: "hub",
+        trafficClass: "target", protocol: "https", captureStatus: "complete",
+        method: "GET", scheme: "https", targetHost: "retry.target.local", targetPort: 443, pathQuery: "/retry", statusCode: 200,
+      }, { db: sql, blobStore });
+
+      // Concurrent Job (jobA2) in same task canvasA1 + second task (canvasA2) in projectA + Project B record
+      const recA2Concurrent = await ingestTrafficRecord({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA2, attemptId: attA2_1, seq: 1,
+        agentInstanceId: "verify-agent-1", agentRole: "verify",
+        trafficClass: "target", protocol: "https", captureStatus: "complete",
+        method: "GET", scheme: "https", targetHost: "concurrent.target.local", targetPort: 443, pathQuery: "/c", statusCode: 200,
+      }, { db: sql, blobStore });
+
+      const recA2OtherTask = await ingestTrafficRecord({
+        projectId: projectA, canvasId: canvasA2, jobId: jobA2Canvas2, attemptId: attA2C2, seq: 1,
+        agentInstanceId: "task2-agent", agentRole: "audit",
+        trafficClass: "target", protocol: "https", captureStatus: "complete",
+        method: "GET", scheme: "https", targetHost: "task2.target.local", targetPort: 443, pathQuery: "/t2", statusCode: 200,
+      }, { db: sql, blobStore });
+
+      const recProjectB = await ingestTrafficRecord({
+        projectId: projectB, canvasId: canvasB1, jobId: jobB1, attemptId: attB1, seq: 1,
+        agentInstanceId: "proj-b-agent", agentRole: "audit",
+        trafficClass: "target", protocol: "https", captureStatus: "complete",
+        method: "GET", scheme: "https", targetHost: "secret-project-b.internal", targetPort: 443, pathQuery: "/b", statusCode: 200,
+        rawPayload: { kind: "https", request: { method: "GET", url: "https://secret-project-b.internal/b" }, response: { status_code: 200, body_base64: Buffer.from("project-b-raw").toString("base64") } },
+      }, { db: sql, blobStore });
+
+      // Quota exhaustion test: oversized payload on attA1_2 -> truncated + storage_full session status
+      const recQuotaHit = await ingestTrafficRecord({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: attA1_2, seq: 2,
+        agentInstanceId: "hub-agent-1", agentRole: "hub",
+        trafficClass: "target", protocol: "http", captureStatus: "complete",
+        method: "POST", scheme: "http", targetHost: "large.target.local", targetPort: 80, pathQuery: "/big", statusCode: 200,
+        rawPayload: { kind: "http", response: { status_code: 200, body_base64: Buffer.alloc(6000, 65).toString("base64") } },
+      }, { db: sql, blobStore });
+      assert.equal(recQuotaHit.capture_status, "truncated");
+      assert.equal(recQuotaHit.visibility_reason, "attempt_storage_quota_exceeded");
+
+      // Verify existing Job frozen snapshot was NOT mutated!
+      const [jobSnapRow] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id = ${jobA1}`;
+      assert.deepEqual(jobSnapRow.agent_snapshot_json, frozenSnapA1);
+
+      // 3. Task, Project, and Global perspectives open the EXACT SAME canonical Evidence ID
+      const taskRes = await app.inject({ method: "GET", url: `/canvases/${canvasA1}/traffic`, headers: { authorization: tokenA.header } });
+      assert.equal(taskRes.statusCode, 200);
+      const taskBody = taskRes.json();
+      assert.equal(taskBody.total, 6); // 3 from attA1_1 + 2 from attA1_2 + 1 from jobA2
+      assert.equal(taskBody.capture_state, "incomplete"); // quota exceeded on attA1_2 -> never silently complete!
+      assert.ok(taskBody.items.some((i: { id: string }) => i.id === recA1Main.id));
+      assert.ok(taskBody.items.some((i: { id: string }) => i.id === recA1Retry.id));
+      assert.ok(taskBody.items.some((i: { id: string }) => i.id === recA2Concurrent.id));
+      assert.ok(!taskBody.items.some((i: { id: string }) => i.id === recA2OtherTask.id));
+
+      // Filter by single Agent & by unknown attribution
+      const subOnly = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?agent_instance_id=subagent-worker-2`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(subOnly.json().total, 1);
+      assert.equal(subOnly.json().items[0].id, recA1Sub.id);
+      assert.equal(subOnly.json().items[0].observed_target_ip, "unknown");
+
+      const unknownAgent = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?agent_instance_id=__unknown__`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(unknownAgent.json().total, 1);
+      assert.equal(unknownAgent.json().items[0].id, recA1Unknown.id);
+      assert.equal(unknownAgent.json().items[0].attribution_status, "unknown");
+
+      // Project perspective aggregates canvasA1 + canvasA2, never mixes projectB
+      const projARes = await app.inject({ method: "GET", url: `/projects/${projectA}/traffic`, headers: { authorization: tokenA.header } });
+      assert.equal(projARes.statusCode, 200);
+      assert.equal(projARes.json().total, 7);
+      assert.ok(projARes.json().items.some((i: { id: string }) => i.id === recA1Main.id));
+      assert.ok(projARes.json().items.some((i: { id: string }) => i.id === recA2OtherTask.id));
+      assert.ok(!projARes.json().items.some((i: { id: string }) => i.id === recProjectB.id));
+
+      // Global perspective enforces project boundaries on list, search, AND total count
+      const globalA = await app.inject({ method: "GET", url: `/traffic-audit`, headers: { authorization: tokenA.header } });
+      assert.equal(globalA.statusCode, 200);
+      assert.equal(globalA.json().total, 7);
+      assert.ok(globalA.json().items.some((i: { id: string }) => i.id === recA1Main.id));
+
+      const globalSearchBFromA = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?q=secret-project-b`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(globalSearchBFromA.statusCode, 200);
+      assert.equal(globalSearchBFromA.json().total, 0);
+
+      // Cross-project direct links & raw downloads MUST fail with 403
+      for (const forbiddenUrl of [
+        `/projects/${projectB}/traffic`,
+        `/traffic-audit?project_id=${projectB}`,
+        `/traffic-audit/${recProjectB.id}`,
+        `/traffic-audit/${recProjectB.id}/raw`,
+      ]) {
+        const res = await app.inject({ method: "GET", url: forbiddenUrl, headers: { authorization: tokenA.header } });
+        assert.equal(res.statusCode, 403, `expected 403 for ${forbiddenUrl}`);
+      }
+
+      // Authorized reader sees unredacted target raw payload
+      const rawA1 = await app.inject({ method: "GET", url: `/traffic-audit/${recA1Main.id}/raw`, headers: { authorization: tokenA.header } });
+      assert.equal(rawA1.statusCode, 200);
+      assert.deepEqual(rawA1.json().payload.request.headers, [["Authorization", "Bearer target-original-secret"]]);
+      assert.equal(Buffer.from(rawA1.json().payload.request.body_base64, "base64").toString("utf8"), "target-raw-body-alpha");
+
+      // Platform gateway record contains ZERO platform credentials in DB or raw blob
+      const rawGw = await app.inject({ method: "GET", url: `/traffic-audit/${recA1Unknown.id}/raw`, headers: { authorization: tokenA.header } });
+      assert.equal(rawGw.statusCode, 200);
+      assert.ok(!rawGw.payload.includes(platformJobSecret));
+      assert.equal(rawGw.json().payload.request.body_base64, null);
+
+      // 4. Token revocation immediately blocks subsequent re-reads!
+      await sql`UPDATE api_tokens SET revoked_at = now() WHERE id = ${tokenB.id}`;
+      const revokedRead = await app.inject({
+        method: "GET",
+        url: `/traffic-audit/${recProjectB.id}/raw`,
+        headers: { authorization: tokenB.header },
+      });
+      assert.equal(revokedRead.statusCode, 401);
+
+      // 5. Explicit authorized deletion removes blob, marks deleted tombstone, writes audit_logs
+      const delRes = await app.inject({
+        method: "DELETE",
+        url: `/traffic-audit/${recA1Sub.id}`,
+        headers: { authorization: tokenA.header },
+        payload: { reason: "compliance_erasure_request" },
+      });
+      assert.equal(delRes.statusCode, 200);
+      assert.equal(delRes.json().blob_deleted, true);
+
+      const deletedRaw = await app.inject({
+        method: "GET",
+        url: `/traffic-audit/${recA1Sub.id}/raw`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(deletedRaw.statusCode, 410);
+      assert.equal(deletedRaw.json().visibility, "deleted");
+
+      const [delAudit] = await sql`
+        SELECT action, resource_id FROM audit_logs
+        WHERE action = 'traffic_audit.evidence.delete' AND resource_id = ${recA1Sub.id}`;
+      assert.ok(delAudit, "deletion must record durable audit_logs entry");
+
+      // 6. Retention expiry purge deletes blob & blocks subsequent raw reads
+      await sql`UPDATE traffic_evidence_records SET expires_at = now() - interval '1 hour' WHERE id = ${recA1Main.id}`;
+      const purge = await purgeExpiredTrafficEvidence({ db: sql, blobStore });
+      assert.equal(purge.expiredCount, 1);
+      assert.equal(purge.blobsDeleted, 1);
+
+      const expiredRaw = await app.inject({
+        method: "GET",
+        url: `/traffic-audit/${recA1Main.id}/raw`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(expiredRaw.statusCode, 410);
+      assert.equal(expiredRaw.json().visibility, "expired");
+
+      // 7. Capture session restart alert + not_attached distinction
+      await openTrafficCaptureSession({
+        projectId: projectB, canvasId: canvasB1, jobId: jobB1, attemptId: attB1,
+        captureMode: "mitmproxy_transparent", decryptionAuthorized: true,
+      }, sql);
+      const alerted = await recordTrafficCaptureAlert({
+        jobId: jobB1, attemptId: attB1, status: "restarted",
+        alertCode: "mitmproxy_restarted", alertMessage: "mitmdump restarted mid-attempt", recordsDroppedDelta: 2,
+      }, sql);
+      assert.equal(alerted?.status, "restarted");
+      const projBAdmin = await app.inject({ method: "GET", url: `/projects/${projectB}/traffic`, headers: { authorization: adminTok.header } });
+      assert.equal(projBAdmin.json().capture_state, "incomplete");
+    } finally {
+      targetServer.close();
+      if (closeApp) await closeApp();
+      if (endSql) await endSql();
+      if (databaseCreated) await admin.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      await admin.end({ timeout: 5 });
+      await rm(blobDir, { recursive: true, force: true });
+    }
+  });
+}

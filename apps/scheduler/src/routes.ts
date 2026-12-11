@@ -30,6 +30,7 @@ import { registerPlatformClaimsRoutes } from "./domains/platform-claims/index.js
 import { registerPlatformUpdateRoutes } from "./domains/platform-updates/index.js";
 import { registerDeviceRoutes } from "./domains/device/routes.js";
 import { registerProjectKnowledgeRoutes } from "./domains/project-knowledge/routes.js";
+import { registerTrafficAuditRoutes } from "./domains/traffic-audit/routes.js";
 import { validationHttpError } from "./http-validation-error.js";
 import { runtimeImageHttpError } from "./runtime-images.js";
 
@@ -86,6 +87,7 @@ export function registerRoutes(app: FastifyInstance) {
   registerCredentialRoutes(app);
 
   registerAuditRoutes(app);
+  registerTrafficAuditRoutes(app);
   registerTransferRoutes(app);
   registerSystemRoutes(app);
   registerWorkerNodeRoutes(app);

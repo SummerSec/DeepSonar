@@ -1,0 +1,57 @@
+import type { TrafficAuditProvisionConfig } from "@deepsonar/runtime-sandbox";
+import { config } from "../../config.js";
+import { sql } from "../../db.js";
+import { freezeTrafficAuditPolicyForProject, openTrafficCaptureSession } from "./store.js";
+
+/**
+ * Resolve the project's traffic-audit policy for a single Attempt at provision time
+ * and record its durable capture session without mutating the Job's frozen snapshot.
+ */
+export async function prepareAttemptTrafficAudit(input: {
+  projectId: string;
+  canvasId: string;
+  jobId: string;
+  attemptId: string;
+  allowEgress: boolean;
+  agentRole: string;
+}): Promise<TrafficAuditProvisionConfig | undefined> {
+  const frozen = await freezeTrafficAuditPolicyForProject(input.projectId, input.allowEgress, sql);
+  const agentInstanceId = `${input.agentRole}:${input.jobId.slice(0, 8)}:${input.attemptId.slice(0, 8)}`;
+  await openTrafficCaptureSession({
+    projectId: input.projectId,
+    canvasId: input.canvasId,
+    jobId: input.jobId,
+    attemptId: input.attemptId,
+    agentInstanceId,
+    agentRole: input.agentRole,
+    captureMode: !frozen.enabled
+      ? "disabled"
+      : frozen.allow_tls_decryption
+        ? "mitmproxy_transparent"
+        : "metadata_only",
+    status: frozen.enabled ? "active" : "not_attached",
+    decryptionAuthorized: frozen.allow_tls_decryption,
+    bytesLimit: frozen.max_bytes_per_attempt,
+    policySnapshot: frozen as unknown as Record<string, unknown>,
+  }, sql);
+
+  if (!frozen.enabled) return undefined;
+  const platformHosts: string[] = ["deepsonar-gateway-proxy"];
+  for (const rawUrl of [config.gateway.proxyUpstreamUrl, process.env.DEEPSONAR_API_BASE_URL]) {
+    if (!rawUrl) continue;
+    try {
+      const host = new URL(rawUrl).hostname;
+      if (host && !platformHosts.includes(host)) platformHosts.push(host);
+    } catch {
+      // ignore invalid optional URL
+    }
+  }
+  return {
+    enabled: true,
+    allowTlsDecryption: frozen.allow_tls_decryption,
+    maxBytes: frozen.max_bytes_per_attempt,
+    platformHosts,
+    agentInstanceId,
+    agentRole: input.agentRole,
+  };
+}

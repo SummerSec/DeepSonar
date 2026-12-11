@@ -1,0 +1,803 @@
+import { createHash } from "node:crypto";
+import type { FastifyRequest } from "fastify";
+import { recordDurableAudit, recordDurableSystemAudit } from "../../audit.js";
+import {
+  getTrafficEvidenceBlobStore,
+  trafficEvidenceBlobUri,
+  type BlobStore,
+} from "../../blob-store/index.js";
+import { sql as defaultSql } from "../../db.js";
+import { projectScopeAllows } from "../../project-scope.js";
+import {
+  DEFAULT_MAX_BYTES_PER_ATTEMPT,
+  DEFAULT_MAX_BYTES_PER_PROJECT,
+  DEFAULT_RETENTION_DAYS,
+  normalizePathEvidence,
+  resolveAttribution,
+  scrubJsonValue,
+  scrubRawPayload,
+  stripPlatformSecretsFromText,
+  type CaptureMode,
+  type CaptureSessionStatus,
+  type CaptureStatus,
+  type FrozenTrafficAuditSnapshot,
+  type IngestTrafficRecordInput,
+  type PathEvidence,
+  type RawTrafficPayload,
+  type TrafficAuditPolicy,
+  type TrafficClass,
+  type TrafficProtocol,
+} from "./contract.js";
+
+type Db = typeof defaultSql;
+
+export interface TrafficCaptureSessionRecord {
+  id: string;
+  project_id: string;
+  canvas_id: string;
+  job_id: string;
+  attempt_id: string;
+  agent_instance_id: string | null;
+  agent_role: string;
+  capture_mode: CaptureMode;
+  status: CaptureSessionStatus;
+  decryption_authorized: boolean;
+  records_captured: number;
+  records_dropped: number;
+  bytes_captured: number;
+  bytes_limit: number;
+  alert_code: string | null;
+  alert_message: string | null;
+  started_at: string;
+  ended_at: string | null;
+  updated_at: string;
+}
+
+export interface TrafficEvidenceSummary {
+  id: string;
+  project_id: string;
+  canvas_id: string;
+  job_id: string;
+  attempt_id: string;
+  seq: number;
+  agent_instance_id: string | null;
+  agent_role: string;
+  attribution_status: "verified" | "sandbox_shared" | "unknown";
+  traffic_class: TrafficClass;
+  protocol: TrafficProtocol;
+  capture_status: CaptureStatus;
+  visibility_reason: string | null;
+  method: string | null;
+  scheme: string | null;
+  target_host: string | null;
+  target_port: number | null;
+  path_query: string | null;
+  status_code: number | null;
+  observed_proxy_entry: string | null;
+  observed_target_ip: string | "unknown";
+  observed_egress_ip: string | "unknown";
+  path_evidence: PathEvidence;
+  dns_evidence: Record<string, unknown> | null;
+  summary: Record<string, unknown>;
+  has_raw_payload: boolean;
+  blob_sha256: string | null;
+  blob_bytes: number;
+  expires_at: string;
+  deleted_at: string | null;
+  deleted_by: string | null;
+  deletion_reason: string | null;
+  observed_at: string;
+  created_at: string;
+}
+
+export interface TrafficEvidenceDetail extends TrafficEvidenceSummary {
+  raw_visibility: "available" | "unavailable" | "expired" | "deleted" | "metadata_only";
+}
+
+export interface TrafficQueryFilters {
+  actorProjectId?: string | null;
+  projectId?: string;
+  canvasId?: string;
+  jobId?: string;
+  attemptId?: string;
+  agentInstanceId?: string;
+  attributionStatus?: string;
+  trafficClass?: string;
+  protocol?: string;
+  captureStatus?: string;
+  targetHost?: string;
+  proxyOrEgressIp?: string;
+  q?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export type TaskTrafficCaptureState =
+  | "observed"
+  | "no_traffic_observed"
+  | "not_attached"
+  | "incomplete"
+  | "failed";
+
+export interface TrafficQueryResult {
+  items: TrafficEvidenceSummary[];
+  total: number;
+  has_more: boolean;
+  capture_state: TaskTrafficCaptureState;
+  sessions: TrafficCaptureSessionRecord[];
+}
+
+function defaultPolicy(projectId: string): TrafficAuditPolicy {
+  return {
+    project_id: projectId,
+    enabled: false,
+    allow_tls_decryption: false,
+    authorized_scope: {},
+    retention_days: DEFAULT_RETENTION_DAYS,
+    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
+    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
+    updated_by: null,
+    updated_at: null,
+  };
+}
+
+function mapPolicyRow(projectId: string, row: Record<string, unknown> | undefined): TrafficAuditPolicy {
+  if (!row) return defaultPolicy(projectId);
+  return {
+    project_id: String(row.project_id),
+    enabled: Boolean(row.enabled),
+    allow_tls_decryption: Boolean(row.allow_tls_decryption),
+    authorized_scope: (row.authorized_scope_json ?? {}) as TrafficAuditPolicy["authorized_scope"],
+    retention_days: Number(row.retention_days ?? DEFAULT_RETENTION_DAYS),
+    max_bytes_per_attempt: Number(row.max_bytes_per_attempt ?? DEFAULT_MAX_BYTES_PER_ATTEMPT),
+    max_bytes_per_project: Number(row.max_bytes_per_project ?? DEFAULT_MAX_BYTES_PER_PROJECT),
+    updated_by: row.updated_by ? String(row.updated_by) : null,
+    updated_at: row.updated_at ? new Date(String(row.updated_at)).toISOString() : null,
+  };
+}
+
+function mapSessionRow(row: Record<string, unknown>): TrafficCaptureSessionRecord {
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    canvas_id: String(row.canvas_id),
+    job_id: String(row.job_id),
+    attempt_id: String(row.attempt_id),
+    agent_instance_id: row.agent_instance_id ? String(row.agent_instance_id) : null,
+    agent_role: String(row.agent_role ?? "unknown"),
+    capture_mode: String(row.capture_mode) as CaptureMode,
+    status: String(row.status) as CaptureSessionStatus,
+    decryption_authorized: Boolean(row.decryption_authorized),
+    records_captured: Number(row.records_captured ?? 0),
+    records_dropped: Number(row.records_dropped ?? 0),
+    bytes_captured: Number(row.bytes_captured ?? 0),
+    bytes_limit: Number(row.bytes_limit ?? DEFAULT_MAX_BYTES_PER_ATTEMPT),
+    alert_code: row.alert_code ? String(row.alert_code) : null,
+    alert_message: row.alert_message ? String(row.alert_message) : null,
+    started_at: new Date(String(row.started_at)).toISOString(),
+    ended_at: row.ended_at ? new Date(String(row.ended_at)).toISOString() : null,
+    updated_at: new Date(String(row.updated_at)).toISOString(),
+  };
+}
+
+function mapEvidenceRow(row: Record<string, unknown>): TrafficEvidenceSummary {
+  const pathEvidence = (row.path_evidence_json ?? {}) as PathEvidence;
+  const expired = new Date(String(row.expires_at)).getTime() <= Date.now();
+  const effectiveStatus: CaptureStatus = row.deleted_at
+    ? "deleted"
+    : expired && row.capture_status !== "deleted"
+      ? "expired"
+      : (String(row.capture_status) as CaptureStatus);
+
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    canvas_id: String(row.canvas_id),
+    job_id: String(row.job_id),
+    attempt_id: String(row.attempt_id),
+    seq: Number(row.seq),
+    agent_instance_id: row.agent_instance_id ? String(row.agent_instance_id) : null,
+    agent_role: String(row.agent_role ?? "unknown"),
+    attribution_status: String(row.attribution_status) as TrafficEvidenceSummary["attribution_status"],
+    traffic_class: String(row.traffic_class) as TrafficClass,
+    protocol: String(row.protocol) as TrafficProtocol,
+    capture_status: effectiveStatus,
+    visibility_reason: row.visibility_reason ? String(row.visibility_reason) : null,
+    method: row.method ? String(row.method) : null,
+    scheme: row.scheme ? String(row.scheme) : null,
+    target_host: row.target_host ? String(row.target_host) : null,
+    target_port: row.target_port === null || row.target_port === undefined ? null : Number(row.target_port),
+    path_query: row.path_query ? String(row.path_query) : null,
+    status_code: row.status_code === null || row.status_code === undefined ? null : Number(row.status_code),
+    observed_proxy_entry: row.observed_proxy_entry ? String(row.observed_proxy_entry) : null,
+    observed_target_ip: row.observed_target_ip ? String(row.observed_target_ip) : "unknown",
+    observed_egress_ip: row.observed_egress_ip ? String(row.observed_egress_ip) : "unknown",
+    path_evidence: pathEvidence,
+    dns_evidence: (row.dns_evidence_json ?? null) as Record<string, unknown> | null,
+    summary: (row.summary_json ?? {}) as Record<string, unknown>,
+    has_raw_payload: Boolean(row.blob_key) && !row.deleted_at && !expired,
+    blob_sha256: row.blob_sha256 ? String(row.blob_sha256) : null,
+    blob_bytes: Number(row.blob_bytes ?? 0),
+    expires_at: new Date(String(row.expires_at)).toISOString(),
+    deleted_at: row.deleted_at ? new Date(String(row.deleted_at)).toISOString() : null,
+    deleted_by: row.deleted_by ? String(row.deleted_by) : null,
+    deletion_reason: row.deletion_reason ? String(row.deletion_reason) : null,
+    observed_at: new Date(String(row.observed_at)).toISOString(),
+    created_at: new Date(String(row.created_at)).toISOString(),
+  };
+}
+
+export async function getProjectTrafficAuditPolicy(
+  projectId: string,
+  db: Db = defaultSql,
+): Promise<TrafficAuditPolicy | null> {
+  const [project] = await db`SELECT id FROM projects WHERE id = ${projectId}`;
+  if (!project) return null;
+  const [row] = await db`SELECT * FROM project_traffic_audit_policies WHERE project_id = ${projectId}`;
+  return mapPolicyRow(projectId, row as Record<string, unknown> | undefined);
+}
+
+export async function freezeTrafficAuditPolicyForProject(
+  projectId: string,
+  allowEgress: boolean,
+  db: Db = defaultSql,
+): Promise<FrozenTrafficAuditSnapshot> {
+  const [row] = await db`SELECT * FROM project_traffic_audit_policies WHERE project_id = ${projectId}`;
+  const policy = mapPolicyRow(projectId, row as Record<string, unknown> | undefined);
+  // Never expand allow_egress; if egress is disabled, traffic audit stays off for target traffic.
+  const effectiveEnabled = allowEgress && policy.enabled;
+  return {
+    enabled: effectiveEnabled,
+    allow_tls_decryption: effectiveEnabled && policy.allow_tls_decryption,
+    retention_days: policy.retention_days,
+    max_bytes_per_attempt: policy.max_bytes_per_attempt,
+    max_bytes_per_project: policy.max_bytes_per_project,
+    authorized_scope: policy.authorized_scope,
+  };
+}
+
+export async function upsertProjectTrafficAuditPolicy(
+  projectId: string,
+  patch: Partial<{
+    enabled: boolean;
+    allow_tls_decryption: boolean;
+    authorized_scope: TrafficAuditPolicy["authorized_scope"];
+    retention_days: number;
+    max_bytes_per_attempt: number;
+    max_bytes_per_project: number;
+  }>,
+  actorName: string,
+  req?: FastifyRequest,
+  db: Db = defaultSql,
+): Promise<TrafficAuditPolicy | null> {
+  return db.begin(async (txRaw) => {
+    const tx = txRaw as unknown as Db;
+    const [project] = await tx`SELECT id FROM projects WHERE id = ${projectId} FOR SHARE`;
+    if (!project) return null;
+    const [existing] = await tx`SELECT * FROM project_traffic_audit_policies WHERE project_id = ${projectId} FOR UPDATE`;
+    const before = mapPolicyRow(projectId, existing as Record<string, unknown> | undefined);
+    const enabled = patch.enabled ?? before.enabled;
+    const allowTlsDecryption = enabled ? (patch.allow_tls_decryption ?? before.allow_tls_decryption) : false;
+    const authorizedScope = patch.authorized_scope ?? before.authorized_scope;
+    const retentionDays = patch.retention_days ?? before.retention_days;
+    const maxBytesPerAttempt = patch.max_bytes_per_attempt ?? before.max_bytes_per_attempt;
+    const maxBytesPerProject = patch.max_bytes_per_project ?? before.max_bytes_per_project;
+    if (maxBytesPerAttempt > maxBytesPerProject) {
+      throw Object.assign(new Error("max_bytes_per_attempt cannot exceed max_bytes_per_project"), {
+        statusCode: 400,
+        code: "INVALID_TRAFFIC_QUOTA",
+      });
+    }
+    const [saved] = await tx`
+      INSERT INTO project_traffic_audit_policies (
+        project_id, enabled, allow_tls_decryption, authorized_scope_json,
+        retention_days, max_bytes_per_attempt, max_bytes_per_project, updated_by, updated_at
+      ) VALUES (
+        ${projectId}, ${enabled}, ${allowTlsDecryption}, ${tx.json(authorizedScope as never)},
+        ${retentionDays}, ${maxBytesPerAttempt}, ${maxBytesPerProject}, ${actorName}, now()
+      )
+      ON CONFLICT (project_id) DO UPDATE SET
+        enabled = EXCLUDED.enabled,
+        allow_tls_decryption = EXCLUDED.allow_tls_decryption,
+        authorized_scope_json = EXCLUDED.authorized_scope_json,
+        retention_days = EXCLUDED.retention_days,
+        max_bytes_per_attempt = EXCLUDED.max_bytes_per_attempt,
+        max_bytes_per_project = EXCLUDED.max_bytes_per_project,
+        updated_by = EXCLUDED.updated_by,
+        updated_at = now()
+      RETURNING *`;
+    const after = mapPolicyRow(projectId, saved as Record<string, unknown>);
+    if (req) {
+      await recordDurableAudit(req, {
+        action: "traffic_audit.policy.update",
+        projectId,
+        resourceType: "project_traffic_audit_policy",
+        resourceId: projectId,
+        before,
+        after,
+      }, tx);
+    } else {
+      await recordDurableSystemAudit({
+        action: "traffic_audit.policy.update",
+        actorId: actorName,
+        projectId,
+        resourceType: "project_traffic_audit_policy",
+        resourceId: projectId,
+        before,
+        after,
+      }, tx);
+    }
+    return after;
+  });
+}
+
+export async function openTrafficCaptureSession(
+  input: {
+    projectId: string;
+    canvasId: string;
+    jobId: string;
+    attemptId: string;
+    agentInstanceId?: string | null;
+    agentRole?: string;
+    captureMode: CaptureMode;
+    status?: CaptureSessionStatus;
+    decryptionAuthorized: boolean;
+    bytesLimit?: number;
+    policySnapshot?: Record<string, unknown>;
+    alertCode?: string | null;
+    alertMessage?: string | null;
+  },
+  db: Db = defaultSql,
+): Promise<TrafficCaptureSessionRecord> {
+  const status: CaptureSessionStatus = input.status ?? (input.captureMode === "disabled" ? "not_attached" : "active");
+  const [row] = await db`
+    INSERT INTO traffic_capture_sessions (
+      project_id, canvas_id, job_id, attempt_id, agent_instance_id, agent_role,
+      capture_mode, status, decryption_authorized, bytes_limit, policy_snapshot_json,
+      alert_code, alert_message
+    ) VALUES (
+      ${input.projectId}, ${input.canvasId}, ${input.jobId}, ${input.attemptId},
+      ${input.agentInstanceId ?? null}, ${input.agentRole ?? "unknown"},
+      ${input.captureMode}, ${status}, ${input.decryptionAuthorized},
+      ${input.bytesLimit ?? DEFAULT_MAX_BYTES_PER_ATTEMPT},
+      ${db.json((input.policySnapshot ?? {}) as never)},
+      ${input.alertCode ?? null}, ${input.alertMessage ?? null}
+    )
+    ON CONFLICT (job_id, attempt_id) DO UPDATE SET
+      capture_mode = EXCLUDED.capture_mode,
+      status = EXCLUDED.status,
+      decryption_authorized = EXCLUDED.decryption_authorized,
+      bytes_limit = EXCLUDED.bytes_limit,
+      alert_code = COALESCE(EXCLUDED.alert_code, traffic_capture_sessions.alert_code),
+      alert_message = COALESCE(EXCLUDED.alert_message, traffic_capture_sessions.alert_message),
+      updated_at = now()
+    RETURNING *`;
+  return mapSessionRow(row as Record<string, unknown>);
+}
+
+export async function recordTrafficCaptureAlert(
+  input: {
+    jobId: string;
+    attemptId: string;
+    status: Exclude<CaptureSessionStatus, "active" | "complete">;
+    alertCode: string;
+    alertMessage: string;
+    recordsDroppedDelta?: number;
+  },
+  db: Db = defaultSql,
+): Promise<TrafficCaptureSessionRecord | null> {
+  const [row] = await db`
+    UPDATE traffic_capture_sessions
+    SET status = ${input.status},
+        alert_code = ${input.alertCode},
+        alert_message = ${input.alertMessage},
+        records_dropped = records_dropped + ${Math.max(0, input.recordsDroppedDelta ?? 0)},
+        updated_at = now()
+    WHERE job_id = ${input.jobId} AND attempt_id = ${input.attemptId}
+    RETURNING *`;
+  return row ? mapSessionRow(row as Record<string, unknown>) : null;
+}
+
+export async function finalizeTrafficCaptureSession(
+  jobId: string,
+  attemptId: string,
+  db: Db = defaultSql,
+): Promise<TrafficCaptureSessionRecord | null> {
+  const [row] = await db`
+    UPDATE traffic_capture_sessions
+    SET status = CASE
+          WHEN status = 'active' AND records_dropped = 0 AND alert_code IS NULL THEN 'complete'
+          WHEN status = 'active' THEN 'incomplete'
+          ELSE status
+        END,
+        ended_at = COALESCE(ended_at, now()),
+        updated_at = now()
+    WHERE job_id = ${jobId} AND attempt_id = ${attemptId}
+    RETURNING *`;
+  return row ? mapSessionRow(row as Record<string, unknown>) : null;
+}
+
+export async function ingestTrafficRecord(
+  input: IngestTrafficRecordInput,
+  options: { db?: Db; blobStore?: BlobStore; retentionDays?: number; maxBytesPerAttempt?: number; maxBytesPerProject?: number } = {},
+): Promise<TrafficEvidenceSummary> {
+  const db = options.db ?? defaultSql;
+  const store = options.blobStore ?? getTrafficEvidenceBlobStore();
+  const extraSecrets = input.platformSecrets ?? [];
+  const policy = await getProjectTrafficAuditPolicy(input.projectId, db);
+  const retentionDays = options.retentionDays ?? policy?.retention_days ?? DEFAULT_RETENTION_DAYS;
+  const maxAttemptBytes = options.maxBytesPerAttempt ?? policy?.max_bytes_per_attempt ?? DEFAULT_MAX_BYTES_PER_ATTEMPT;
+  const maxProjectBytes = options.maxBytesPerProject ?? policy?.max_bytes_per_project ?? DEFAULT_MAX_BYTES_PER_PROJECT;
+
+  const { agentInstanceId, attributionStatus } = resolveAttribution(input.agentInstanceId, input.attributionStatus);
+  const pathEvidence = normalizePathEvidence(input.pathEvidence, input.targetHost, input.targetPort);
+  const isPlatform = input.trafficClass === "platform_control" || input.trafficClass === "model_gateway";
+  const cleanedPathQuery = isPlatform
+    ? stripPlatformSecretsFromText(input.pathQuery?.split("?")[0] ?? null, extraSecrets)
+    : stripPlatformSecretsFromText(input.pathQuery ?? null, extraSecrets);
+  const scrubbedSummary = scrubJsonValue(input.summary ?? {}, extraSecrets) as Record<string, unknown>;
+  const scrubbedDns = input.dnsEvidence ? (scrubJsonValue(input.dnsEvidence, extraSecrets) as Record<string, unknown>) : null;
+  const scrubbedPayload: RawTrafficPayload | null = scrubRawPayload(input.rawPayload, input.trafficClass, extraSecrets);
+
+  // Check bounded storage quota before writing blob bytes.
+  const [usage] = await db`
+    SELECT
+      COALESCE(SUM(blob_bytes) FILTER (WHERE job_id = ${input.jobId} AND attempt_id = ${input.attemptId}), 0)::bigint AS attempt_bytes,
+      COALESCE(SUM(blob_bytes), 0)::bigint AS project_bytes
+    FROM traffic_evidence_records
+    WHERE project_id = ${input.projectId} AND deleted_at IS NULL AND blob_key IS NOT NULL`;
+  const attemptBytes = Number(usage?.attempt_bytes ?? 0);
+  const projectBytes = Number(usage?.project_bytes ?? 0);
+
+  let blobKey: string | null = null;
+  let blobSha256: string | null = null;
+  let blobBytes = 0;
+  let captureStatus: CaptureStatus = input.captureStatus;
+  let visibilityReason = stripPlatformSecretsFromText(input.visibilityReason ?? null, extraSecrets);
+  let quotaHit: "attempt" | "project" | null = null;
+
+  if (scrubbedPayload) {
+    const serialized = Buffer.from(JSON.stringify(scrubbedPayload), "utf8");
+    if (attemptBytes + serialized.byteLength > maxAttemptBytes) {
+      quotaHit = "attempt";
+    } else if (projectBytes + serialized.byteLength > maxProjectBytes) {
+      quotaHit = "project";
+    } else {
+      blobSha256 = createHash("sha256").update(serialized).digest("hex");
+      blobKey = trafficEvidenceBlobUri(input.projectId, input.attemptId, blobSha256);
+      await store.put(blobKey, serialized, { contentType: "application/json" });
+      blobBytes = serialized.byteLength;
+    }
+  }
+
+  if (quotaHit) {
+    captureStatus = "truncated";
+    visibilityReason = quotaHit === "attempt" ? "attempt_storage_quota_exceeded" : "project_storage_quota_exceeded";
+  }
+
+  const observedAt = input.observedAt ? new Date(input.observedAt) : new Date();
+  const expiresAt = new Date(observedAt.getTime() + retentionDays * 86_400_000);
+
+  const [inserted] = await db.begin(async (txRaw) => {
+    const tx = txRaw as unknown as Db;
+    const [row] = await tx`
+      INSERT INTO traffic_evidence_records (
+        project_id, canvas_id, job_id, attempt_id, seq,
+        agent_instance_id, agent_role, attribution_status,
+        traffic_class, protocol, capture_status, visibility_reason,
+        method, scheme, target_host, target_port, path_query, status_code,
+        observed_proxy_entry, observed_target_ip, observed_egress_ip,
+        path_evidence_json, dns_evidence_json, summary_json,
+        blob_key, blob_sha256, blob_bytes, expires_at, observed_at
+      ) VALUES (
+        ${input.projectId}, ${input.canvasId}, ${input.jobId}, ${input.attemptId}, ${input.seq},
+        ${agentInstanceId}, ${input.agentRole ?? "unknown"}, ${attributionStatus},
+        ${input.trafficClass}, ${input.protocol}, ${captureStatus}, ${visibilityReason},
+        ${input.method ?? null}, ${input.scheme ?? null},
+        ${pathEvidence.target_host}, ${pathEvidence.target_port},
+        ${cleanedPathQuery}, ${input.statusCode ?? null},
+        ${pathEvidence.observed_proxy_entry},
+        ${pathEvidence.observed_target_ip === "unknown" ? null : pathEvidence.observed_target_ip},
+        ${pathEvidence.observed_egress_ip === "unknown" ? null : pathEvidence.observed_egress_ip},
+        ${tx.json(pathEvidence as never)},
+        ${scrubbedDns ? tx.json(scrubbedDns as never) : null},
+        ${tx.json(scrubbedSummary as never)},
+        ${blobKey}, ${blobSha256}, ${blobBytes}, ${expiresAt}, ${observedAt}
+      )
+      RETURNING *`;
+
+    await tx`
+      INSERT INTO traffic_capture_sessions (
+        project_id, canvas_id, job_id, attempt_id, agent_instance_id, agent_role,
+        capture_mode, status, decryption_authorized,
+        records_captured, records_dropped, bytes_captured, bytes_limit,
+        alert_code, alert_message
+      ) VALUES (
+        ${input.projectId}, ${input.canvasId}, ${input.jobId}, ${input.attemptId},
+        ${agentInstanceId}, ${input.agentRole ?? "unknown"},
+        ${policy?.allow_tls_decryption ? "mitmproxy_transparent" : "metadata_only"},
+        ${quotaHit ? "storage_full" : captureStatus === "capture_failed" ? "failed" : "active"},
+        ${Boolean(policy?.allow_tls_decryption)},
+        1, ${quotaHit ? 1 : 0}, ${blobBytes}, ${maxAttemptBytes},
+        ${quotaHit ? visibilityReason : null},
+        ${quotaHit ? `已达到存储上限（${quotaHit}），后续原文已截断` : null}
+      )
+      ON CONFLICT (job_id, attempt_id) DO UPDATE SET
+        records_captured = traffic_capture_sessions.records_captured + 1,
+        records_dropped = traffic_capture_sessions.records_dropped + ${quotaHit ? 1 : 0},
+        bytes_captured = traffic_capture_sessions.bytes_captured + ${blobBytes},
+        status = CASE
+          WHEN ${Boolean(quotaHit)} THEN 'storage_full'
+          WHEN ${captureStatus === "capture_failed"} THEN 'failed'
+          WHEN ${captureStatus === "truncated" || captureStatus === "interrupted"} AND traffic_capture_sessions.status = 'active' THEN 'incomplete'
+          ELSE traffic_capture_sessions.status
+        END,
+        alert_code = COALESCE(${quotaHit ? visibilityReason : null}, traffic_capture_sessions.alert_code),
+        alert_message = COALESCE(
+          ${quotaHit ? `已达到存储上限（${quotaHit}），后续原文已截断` : null},
+          traffic_capture_sessions.alert_message
+        ),
+        updated_at = now()`;
+
+    return [row];
+  });
+
+  return mapEvidenceRow(inserted as Record<string, unknown>);
+}
+
+function computeCaptureState(
+  total: number,
+  sessions: readonly TrafficCaptureSessionRecord[],
+): TaskTrafficCaptureState {
+  if (sessions.some((s) => s.status === "failed")) return "failed";
+  if (sessions.some((s) => s.status === "storage_full" || s.status === "incomplete" || s.status === "restarted" || s.records_dropped > 0)) {
+    return "incomplete";
+  }
+  if (total > 0) return "observed";
+  if (sessions.length === 0 || sessions.every((s) => s.status === "not_attached" || s.capture_mode === "disabled" || s.capture_mode === "unavailable")) {
+    return "not_attached";
+  }
+  return "no_traffic_observed";
+}
+
+export async function queryTrafficEvidence(
+  filters: TrafficQueryFilters,
+  db: Db = defaultSql,
+): Promise<TrafficQueryResult> {
+  const limit = Math.min(200, Math.max(1, filters.limit ?? 50));
+  const offset = Math.max(0, filters.offset ?? 0);
+  // Project-scoped actors are strictly confined to their own project; never trust query projectId.
+  const effectiveProjectId = filters.actorProjectId ?? filters.projectId ?? null;
+  const searchPattern = filters.q?.trim() ? `%${filters.q.trim()}%` : null;
+  const targetHostPattern = filters.targetHost?.trim() ? `%${filters.targetHost.trim()}%` : null;
+  const ipFilter = filters.proxyOrEgressIp?.trim() || null;
+  const fromTs = filters.from ? new Date(filters.from) : null;
+  const toTs = filters.to ? new Date(filters.to) : null;
+
+  // Task view covers the canvas itself plus any jobs whose parent_job_id belongs to this canvas.
+  const rows = await db`
+    SELECT r.*, COUNT(*) OVER()::int AS _total
+    FROM traffic_evidence_records r
+    WHERE (${effectiveProjectId}::uuid IS NULL OR r.project_id = ${effectiveProjectId}::uuid)
+      AND (
+        ${filters.canvasId ?? null}::text IS NULL
+        OR r.canvas_id = ${filters.canvasId ?? null}
+        OR r.job_id IN (
+          SELECT child.id FROM jobs child
+          JOIN jobs parent ON parent.id = child.parent_job_id
+          WHERE parent.canvas_id = ${filters.canvasId ?? null}
+        )
+      )
+      AND (${filters.jobId ?? null}::uuid IS NULL OR r.job_id = ${filters.jobId ?? null}::uuid)
+      AND (${filters.attemptId ?? null}::uuid IS NULL OR r.attempt_id = ${filters.attemptId ?? null}::uuid)
+      AND (
+        ${filters.agentInstanceId ?? null}::text IS NULL
+        OR (${filters.agentInstanceId ?? null} = '__unknown__' AND r.agent_instance_id IS NULL)
+        OR r.agent_instance_id = ${filters.agentInstanceId ?? null}
+      )
+      AND (${filters.attributionStatus ?? null}::text IS NULL OR r.attribution_status = ${filters.attributionStatus ?? null})
+      AND (${filters.trafficClass ?? null}::text IS NULL OR r.traffic_class = ${filters.trafficClass ?? null})
+      AND (${filters.protocol ?? null}::text IS NULL OR r.protocol = ${filters.protocol ?? null})
+      AND (${filters.captureStatus ?? null}::text IS NULL OR r.capture_status = ${filters.captureStatus ?? null})
+      AND (${targetHostPattern}::text IS NULL OR r.target_host ILIKE ${targetHostPattern})
+      AND (
+        ${ipFilter}::text IS NULL
+        OR r.observed_proxy_entry ILIKE ${ipFilter ? `%${ipFilter}%` : null}
+        OR r.observed_egress_ip = ${ipFilter}
+        OR r.observed_target_ip = ${ipFilter}
+      )
+      AND (
+        ${searchPattern}::text IS NULL
+        OR r.target_host ILIKE ${searchPattern}
+        OR r.path_query ILIKE ${searchPattern}
+        OR COALESCE(r.agent_instance_id, '') ILIKE ${searchPattern}
+        OR r.protocol ILIKE ${searchPattern}
+        OR r.id::text ILIKE ${searchPattern}
+      )
+      AND (${fromTs}::timestamptz IS NULL OR r.observed_at >= ${fromTs})
+      AND (${toTs}::timestamptz IS NULL OR r.observed_at <= ${toTs})
+    ORDER BY r.observed_at DESC, r.seq DESC, r.id DESC
+    LIMIT ${limit} OFFSET ${offset}`;
+
+  const total = rows.length > 0 ? Number((rows[0] as Record<string, unknown>)._total ?? 0) : 0;
+  const items = rows.map((row) => mapEvidenceRow(row as Record<string, unknown>));
+
+  const sessionRows = await db`
+    SELECT * FROM traffic_capture_sessions s
+    WHERE (${effectiveProjectId}::uuid IS NULL OR s.project_id = ${effectiveProjectId}::uuid)
+      AND (
+        ${filters.canvasId ?? null}::text IS NULL
+        OR s.canvas_id = ${filters.canvasId ?? null}
+        OR s.job_id IN (
+          SELECT child.id FROM jobs child
+          JOIN jobs parent ON parent.id = child.parent_job_id
+          WHERE parent.canvas_id = ${filters.canvasId ?? null}
+        )
+      )
+      AND (${filters.jobId ?? null}::uuid IS NULL OR s.job_id = ${filters.jobId ?? null}::uuid)
+      AND (${filters.attemptId ?? null}::uuid IS NULL OR s.attempt_id = ${filters.attemptId ?? null}::uuid)
+    ORDER BY s.started_at DESC
+    LIMIT 100`;
+  const sessions = sessionRows.map((row) => mapSessionRow(row as Record<string, unknown>));
+
+  return {
+    items,
+    total,
+    has_more: offset + items.length < total,
+    capture_state: computeCaptureState(total, sessions),
+    sessions,
+  };
+}
+
+export async function getTrafficEvidenceDetail(
+  evidenceId: string,
+  actorProjectId: string | null | undefined,
+  options: { db?: Db; blobStore?: BlobStore } = {},
+): Promise<{ status: "ok"; record: TrafficEvidenceDetail } | { status: "not_found" } | { status: "forbidden" }> {
+  const db = options.db ?? defaultSql;
+  const store = options.blobStore ?? getTrafficEvidenceBlobStore();
+  const [row] = await db`SELECT * FROM traffic_evidence_records WHERE id = ${evidenceId}`;
+  if (!row) return { status: "not_found" };
+  if (!projectScopeAllows(actorProjectId, String(row.project_id))) return { status: "forbidden" };
+
+  const summary = mapEvidenceRow(row as Record<string, unknown>);
+  let rawVisibility: TrafficEvidenceDetail["raw_visibility"] = "metadata_only";
+  if (summary.deleted_at || summary.capture_status === "deleted") {
+    rawVisibility = "deleted";
+  } else if (summary.capture_status === "expired") {
+    rawVisibility = "expired";
+  } else if (row.blob_key) {
+    const exists = await store.exists(String(row.blob_key)).catch(() => false);
+    rawVisibility = exists ? "available" : "unavailable";
+  }
+  return { status: "ok", record: { ...summary, raw_visibility: rawVisibility } };
+}
+
+export async function readTrafficEvidenceRaw(
+  evidenceId: string,
+  actorProjectId: string | null | undefined,
+  options: { db?: Db; blobStore?: BlobStore } = {},
+): Promise<
+  | { status: "ok"; record: TrafficEvidenceSummary; payload: RawTrafficPayload; sha256: string }
+  | { status: "not_found" | "forbidden" | "expired" | "deleted" | "unavailable" | "metadata_only" }
+> {
+  const db = options.db ?? defaultSql;
+  const store = options.blobStore ?? getTrafficEvidenceBlobStore();
+  const [row] = await db`SELECT * FROM traffic_evidence_records WHERE id = ${evidenceId}`;
+  if (!row) return { status: "not_found" };
+  if (!projectScopeAllows(actorProjectId, String(row.project_id))) return { status: "forbidden" };
+  const summary = mapEvidenceRow(row as Record<string, unknown>);
+  if (summary.deleted_at || summary.capture_status === "deleted") return { status: "deleted" };
+  if (summary.capture_status === "expired") return { status: "expired" };
+  if (!row.blob_key) return { status: "metadata_only" };
+
+  const key = String(row.blob_key);
+  if (!(await store.exists(key).catch(() => false))) return { status: "unavailable" };
+  const bytes = await store.get(key);
+  const actualSha = createHash("sha256").update(bytes).digest("hex");
+  if (row.blob_sha256 && actualSha !== String(row.blob_sha256)) {
+    return { status: "unavailable" };
+  }
+  const payload = JSON.parse(bytes.toString("utf8")) as RawTrafficPayload;
+  return { status: "ok", record: summary, payload, sha256: actualSha };
+}
+
+export async function deleteTrafficEvidence(
+  evidenceId: string,
+  actorProjectId: string | null | undefined,
+  actorName: string,
+  reason: string,
+  options: { req?: FastifyRequest; db?: Db; blobStore?: BlobStore } = {},
+): Promise<{ status: "ok"; record: TrafficEvidenceSummary; blobDeleted: boolean } | { status: "not_found" | "forbidden" }> {
+  const db = options.db ?? defaultSql;
+  const store = options.blobStore ?? getTrafficEvidenceBlobStore();
+  return db.begin(async (txRaw) => {
+    const tx = txRaw as unknown as Db;
+    const [row] = await tx`SELECT * FROM traffic_evidence_records WHERE id = ${evidenceId} FOR UPDATE`;
+    if (!row) return { status: "not_found" as const };
+    if (!projectScopeAllows(actorProjectId, String(row.project_id))) return { status: "forbidden" as const };
+
+    const blobKey = row.blob_key ? String(row.blob_key) : null;
+    let blobDeleted = false;
+    if (blobKey && store.delete) {
+      blobDeleted = await store.delete(blobKey);
+    }
+    const [updated] = await tx`
+      UPDATE traffic_evidence_records
+      SET capture_status = 'deleted',
+          visibility_reason = ${reason},
+          blob_key = NULL,
+          blob_bytes = 0,
+          deleted_at = COALESCE(deleted_at, now()),
+          deleted_by = ${actorName},
+          deletion_reason = ${reason}
+      WHERE id = ${evidenceId}
+      RETURNING *`;
+
+    const auditEntry = {
+      action: "traffic_audit.evidence.delete",
+      projectId: String(row.project_id),
+      resourceType: "traffic_evidence",
+      resourceId: evidenceId,
+      before: { capture_status: row.capture_status, blob_sha256: row.blob_sha256, blob_bytes: row.blob_bytes },
+      after: { capture_status: "deleted", deletion_reason: reason, blob_deleted: blobDeleted },
+    };
+    if (options.req) {
+      await recordDurableAudit(options.req, auditEntry, tx);
+    } else {
+      await recordDurableSystemAudit({ ...auditEntry, actorId: actorName }, tx);
+    }
+    return { status: "ok" as const, record: mapEvidenceRow(updated as Record<string, unknown>), blobDeleted };
+  });
+}
+
+export async function purgeExpiredTrafficEvidence(
+  options: { now?: Date; limit?: number; actorId?: string; db?: Db; blobStore?: BlobStore } = {},
+): Promise<{ expiredCount: number; blobsDeleted: number }> {
+  const db = options.db ?? defaultSql;
+  const store = options.blobStore ?? getTrafficEvidenceBlobStore();
+  const now = options.now ?? new Date();
+  const limit = Math.min(500, Math.max(1, options.limit ?? 200));
+
+  const expiredRows = await db`
+    SELECT id, project_id, blob_key
+    FROM traffic_evidence_records
+    WHERE expires_at <= ${now}
+      AND deleted_at IS NULL
+      AND (blob_key IS NOT NULL OR capture_status <> 'expired')
+    ORDER BY expires_at ASC
+    LIMIT ${limit}`;
+
+  if (expiredRows.length === 0) return { expiredCount: 0, blobsDeleted: 0 };
+
+  let blobsDeleted = 0;
+  for (const row of expiredRows) {
+    if (row.blob_key && store.delete) {
+      if (await store.delete(String(row.blob_key)).catch(() => false)) {
+        blobsDeleted += 1;
+      }
+    }
+  }
+
+  const ids = expiredRows.map((row) => String(row.id));
+  await db.begin(async (txRaw) => {
+    const tx = txRaw as unknown as Db;
+    await tx`
+      UPDATE traffic_evidence_records
+      SET capture_status = 'expired',
+          visibility_reason = COALESCE(visibility_reason, 'retention_expired'),
+          blob_key = NULL,
+          blob_bytes = 0
+      WHERE id = ANY(${ids}::uuid[])`;
+    await recordDurableSystemAudit({
+      action: "traffic_audit.retention.purge",
+      actorId: options.actorId ?? "retention_sweeper",
+      resourceType: "traffic_evidence",
+      after: { expired_count: ids.length, blobs_deleted: blobsDeleted, cutoff: now.toISOString() },
+    }, tx);
+  });
+
+  return { expiredCount: ids.length, blobsDeleted };
+}

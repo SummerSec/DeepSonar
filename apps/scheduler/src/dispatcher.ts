@@ -1,4 +1,4 @@
-import { withProvisionTimeout } from "./dispatcher-provision-timeout.js";
+import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js";
 import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
@@ -1184,7 +1184,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
               ...(deviceLease?.env ?? {}),
             }
           : undefined,
-        network: useReal ? (allowEgress ? "egress" : "restricted") : "none",
+        network: useReal ? (allowEgress ? "egress" : "restricted") : "none", trafficAudit: useReal ? await prepareAttemptTrafficAudit({ projectId: job.project_id as string, canvasId: job.canvas_id as string, jobId, attemptId: attemptId!, allowEgress, agentRole: String(snapshot.name ?? job.type ?? "unknown") }) : undefined,
         gatewayUpstreamUrl: useReal ? config.gateway.proxyUpstreamUrl : undefined,
         expectedContract: snapshot.runtime_image.contract_version,
         expectedToolsManifestSha256: snapshot.runtime_image.tools_manifest_sha256,
