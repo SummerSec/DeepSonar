@@ -97,7 +97,8 @@ async function retryFixture(raw?: string, remainingMs = 10_000, api = "openai-co
   const source = DSH_REQUEST_BUDGET_SOURCE
     .replace(DSH_RETRY_DELAY_IMPORT, `
       export const fixture = { now: ${now}, allowances: [], requests: [], settlements: [], waits: [],
-        failures: [], remaining: 64, receipt: 'not_started', duringWait: undefined, secondDenial: undefined };
+        failures: [], remaining: 64, receipt: 'not_started', duringWait: undefined, secondDenial: undefined,
+        pendingCount: 0, pendingType: 'REPAIR_USAGE_PENDING' };
       const Date = { now: () => fixture.now, parse: globalThis.Date.parse };
       const delay = async (ms, _value, { signal } = {}) => {
         fixture.waits.push(ms);
@@ -107,6 +108,10 @@ async function retryFixture(raw?: string, remainingMs = 10_000, api = "openai-co
       const fetch = async (url, { headers, signal } = {}) => {
         if (url.endsWith('/_allowance')) {
           fixture.allowances.push(url);
+          if (fixture.pendingCount > 0) {
+            fixture.pendingCount -= 1;
+            return Response.json({ error: { type: fixture.pendingType } }, { status: 409 });
+          }
           if (fixture.allowances.length === 2 && fixture.secondDenial) return Response.json({
             error: { type: fixture.secondDenial },
           }, { status: fixture.secondDenial.endsWith('_USAGE_UNKNOWN') ? 409 : 429 });
@@ -279,6 +284,18 @@ test("#1476 DSH 剩余时间不足时不等待，退避跨过截止时间时不�
     assert.equal(f.fixture.allowances.length, 1);
     assert.equal(f.fixture.requests.length, 1);
   }
+});
+
+test("#1519 DSH 收到连续 REPAIR_USAGE_PENDING 超过 15s 后按指数退避等待并在 200 后放行", async () => {
+  const f = await retryFixture("2", 60_000);
+  f.fixture.pendingCount = 12;
+  f.fixture.duringWait = () => { f.fixture.now += f.fixture.waits.at(-1)!; };
+  await f.run();
+  assert.deepEqual(f.events, [{ type: "done" }]);
+  assert.deepEqual(f.fixture.waits, [100, 200, 400, 800, 1600, 2000, 2000, 2000, 2000, 2000, 2000, 2000]);
+  assert.ok(f.fixture.waits.reduce((sum: number, ms: number) => sum + ms, 0) > 15_000);
+  assert.equal(f.fixture.allowances.length, 13);
+  assert.equal(f.fixture.requests.length, 1);
 });
 
 async function policyFixture() {

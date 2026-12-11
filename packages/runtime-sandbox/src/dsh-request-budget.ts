@@ -46,7 +46,10 @@ export function assertDshSdkIdentity(model, options, identity) {
 export async function prepareSdkCall({ model, options, context, signal, frozenIdentity, piAiRoot }) {
   const identity = frozenIdentity;
   assertDshSdkIdentity(model, options, identity);
-  const allowance = await readMainAllowance(identity.gatewayRoot, identity.token, signal);
+  const pendingTimeoutMs = identity.deadlineMs === null || identity.deadlineMs === undefined
+    ? ALLOWANCE_PENDING_TIMEOUT_MS
+    : Math.min(ALLOWANCE_PENDING_TIMEOUT_MS, identity.deadlineMs - Date.now());
+  const allowance = await readMainAllowance(identity.gatewayRoot, identity.token, signal, pendingTimeoutMs);
   const prepared = preparePiMainSdkRequest(model, options, allowance);
   if (allowance.policy_required && model.api === 'anthropic-messages' && model.reasoning && options?.reasoning
     && model.compat?.forceAdaptiveThinking !== true && model.compat?.supportsMidConvoEffort !== true) {

@@ -339,22 +339,37 @@ const PERMANENT_ALLOWANCE_REFUSALS = new Set([
   'REPAIR_DEADLINE_EXHAUSTED',
 ]);
 
-async function readMainAllowance(baseUrl, token, requestSignal) {
+// #1519：单次 /_allowance HTTP 超时（15s，防网关卡死，#1260）与 409 *_USAGE_PENDING
+// 结算等待总上限分离；并发流式/推理模型请求合法耗时常超过 15s。
+const ALLOWANCE_PENDING_TIMEOUT_MS = 300_000;
+const ALLOWANCE_PENDING_MIN_DELAY_MS = 100;
+const ALLOWANCE_PENDING_MAX_DELAY_MS = 2_000;
+function allowancePendingDelayMs(attempt) {
+  const step = Number.isFinite(attempt) ? Math.max(0, Math.trunc(attempt)) : 0;
+  return Math.min(ALLOWANCE_PENDING_MAX_DELAY_MS, ALLOWANCE_PENDING_MIN_DELAY_MS * (2 ** Math.min(step, 5)));
+}
+
+async function readMainAllowance(baseUrl, token, requestSignal, pendingTimeoutMs = ALLOWANCE_PENDING_TIMEOUT_MS) {
   // 本地期限句柄必须在 try 之外，catch 里才能读它是否真的到期。
-  const deadline = AbortSignal.timeout(15_000);
+  let pendingDeadline;
   let firstAbort;
   const onLocalAbort = () => { if (!firstAbort) firstAbort = 'local'; };
   const onCallerAbort = () => { if (!firstAbort) firstAbort = 'caller'; };
-  deadline.addEventListener('abort', onLocalAbort, { once: true });
   if (requestSignal) requestSignal.addEventListener('abort', onCallerAbort, { once: true });
   // 请求方的 signal 可能长期存活：结束时必须摘掉监听器，避免重试/复用累积。
   const releaseAbortListeners = () => {
-    deadline.removeEventListener('abort', onLocalAbort);
+    if (pendingDeadline) pendingDeadline.removeEventListener('abort', onLocalAbort);
     if (requestSignal) requestSignal.removeEventListener('abort', onCallerAbort);
   };
   // #1260: 计数只服务失败诊断，不参与任何判定；计「收到响应」的次数。
   let responses = 0;
   const allowanceFlags = () => ({ firstAbort, responses });
+  const abortLocalDeadline = () => {
+    if (!firstAbort) firstAbort = 'local';
+    const expired = new Error('PI_MAIN_BUDGET_ALLOWANCE_DEADLINE_EXHAUSTED');
+    expired.name = 'AbortError';
+    throw expired;
+  };
   try {
     // 预先取消：一个请求都不发，也不把「没发出」写成有响应。
     if (requestSignal?.aborted) {
@@ -363,59 +378,86 @@ async function readMainAllowance(baseUrl, token, requestSignal) {
       cancelled.name = 'AbortError';
       throw cancelled;
     }
-    const signal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), deadline]);
-    for (;;) {
-      const response = await fetch(endpoint(baseUrl) + '/_allowance', {
-        headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
-      });
-      // 收到响应才算一次：预取消、连接失败都不加一。
-      responses += 1;
-      const chunks = []; let size = 0;
-      if (response.body) for await (const chunk of response.body) {
-        size += chunk.length;
-        if (size > 65536) { await response.body.cancel().catch(() => {}); fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID'); }
-        chunks.push(chunk);
+    // #1519：期限已耗尽时 fail closed，不发出任何 /_allowance 请求。
+    if (!Number.isFinite(pendingTimeoutMs) || pendingTimeoutMs <= 0) abortLocalDeadline();
+    const waitBudgetMs = Math.min(2_147_483_647, Math.trunc(pendingTimeoutMs));
+    const pendingDeadlineAt = Date.now() + waitBudgetMs;
+    for (let pendingAttempt = 0; ; ) {
+      if (pendingDeadlineAt - Date.now() <= 0) abortLocalDeadline();
+      const requestDeadline = AbortSignal.timeout(15_000);
+      requestDeadline.addEventListener('abort', onLocalAbort, { once: true });
+      const signal = AbortSignal.any([
+        ...(requestSignal ? [requestSignal] : []),
+        ...(pendingDeadline ? [pendingDeadline] : []),
+        requestDeadline,
+      ]);
+      let retryPending = false;
+      try {
+        const response = await fetch(endpoint(baseUrl) + '/_allowance', {
+          headers: { authorization: 'Bearer ' + token }, redirect: 'manual', signal,
+        });
+        // 收到响应才算一次：预取消、连接失败都不加一。
+        responses += 1;
+        const chunks = []; let size = 0;
+        if (response.body) for await (const chunk of response.body) {
+          size += chunk.length;
+          if (size > 65536) { await response.body.cancel().catch(() => {}); fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID'); }
+          chunks.push(chunk);
+        }
+        let value;
+        let parsed = true;
+        try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { parsed = false; }
+        if (parsed && response.status === 409 && ['JOB_TOKEN_USAGE_PENDING','REPAIR_USAGE_PENDING'].includes(value?.error?.type)) {
+          retryPending = true;
+        } else if (parsed && response.status === 409 && value?.error?.type === 'COMPLETION_ALREADY_ACCEPTED') {
+          throw completionAlreadyAccepted;
+        } else if (response.status !== 200) {
+          // #1338: 状态先于正文分类。空体 500 与 HTML 502 也必须保留 status，
+          // 不能被当成 ALLOWANCE_INVALID；error.type 只取本地枚举，未知归一为 unknown。
+          const rawType = parsed && typeof value?.error?.type === 'string' ? value.error.type : undefined;
+          const type = rawType === undefined ? undefined
+            : (ALLOWANCE_REFUSAL_TYPES.has(rawType) ? rawType : 'unknown');
+          const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_REJECTED');
+          rejection.status = response.status;
+          if (type !== undefined) rejection.type = type;
+          const permanentRefusal = type !== undefined && PERMANENT_ALLOWANCE_REFUSALS.has(type);
+          const detail = requestDiagnostic(rejection, 'allowance', undefined, undefined, allowanceFlags());
+          // 明确拒绝不因 429/502 被记成瞬态：category 必须与 code 一致。
+          if (permanentRefusal) detail.category = 'permanent_failure';
+          const code = !permanentRefusal && transientStatuses.has(response.status)
+            ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
+          // failRequest 会把已登记的错误对象原样抛出，所以消息必须自带 code 与诊断，
+          // 否则外部只能看到 PI_MAIN_BUDGET_ALLOWANCE_REJECTED（丢失 status）。
+          rejection.message = code + '; diagnostic=' + JSON.stringify(detail);
+          hostFailures.set(rejection, rejection.message);
+          throw rejection;
+        } else if (!parsed) {
+          // #1262: 200 但正文不可解析也必须保留 HTTP 状态；来源只写「有明确证据」的那个，
+          // 这里没有期限/取消证据，因此不写 source。
+          const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
+          rejection.status = response.status;
+          const detail = requestDiagnostic(rejection, 'allowance', undefined, undefined, allowanceFlags());
+          hostFailures.set(rejection, 'PI_MAIN_BUDGET_ALLOWANCE_INVALID; diagnostic=' + JSON.stringify(detail));
+          throw rejection;
+        } else {
+          if (typeof value?.policy_required !== 'boolean' || (value.remaining_tokens !== null
+            && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
+          return value;
+        }
+      } finally {
+        requestDeadline.removeEventListener('abort', onLocalAbort);
       }
-      let value;
-      let parsed = true;
-      try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { parsed = false; }
-      if (parsed && response.status === 409 && ['JOB_TOKEN_USAGE_PENDING','REPAIR_USAGE_PENDING'].includes(value?.error?.type)) {
-        await delay(100, undefined, { signal }); continue;
+      if (retryPending) {
+        const sleepMs = allowancePendingDelayMs(pendingAttempt++);
+        const remainingWaitMs = pendingDeadlineAt - Date.now();
+        if (remainingWaitMs <= 0 || remainingWaitMs <= sleepMs) abortLocalDeadline();
+        if (!pendingDeadline) {
+          pendingDeadline = AbortSignal.timeout(remainingWaitMs);
+          pendingDeadline.addEventListener('abort', onLocalAbort, { once: true });
+        }
+        const waitSignal = AbortSignal.any([...(requestSignal ? [requestSignal] : []), pendingDeadline]);
+        await delay(sleepMs, undefined, { signal: waitSignal });
       }
-      if (parsed && response.status === 409 && value?.error?.type === 'COMPLETION_ALREADY_ACCEPTED') throw completionAlreadyAccepted;
-      if (response.status !== 200) {
-        // #1338: 状态先于正文分类。空体 500 与 HTML 502 也必须保留 status，
-        // 不能被当成 ALLOWANCE_INVALID；error.type 只取本地枚举，未知归一为 unknown。
-        const rawType = parsed && typeof value?.error?.type === 'string' ? value.error.type : undefined;
-        const type = rawType === undefined ? undefined
-          : (ALLOWANCE_REFUSAL_TYPES.has(rawType) ? rawType : 'unknown');
-        const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_REJECTED');
-        rejection.status = response.status;
-        if (type !== undefined) rejection.type = type;
-        const permanentRefusal = type !== undefined && PERMANENT_ALLOWANCE_REFUSALS.has(type);
-        const detail = requestDiagnostic(rejection, 'allowance', undefined, undefined, allowanceFlags());
-        // 明确拒绝不因 429/502 被记成瞬态：category 必须与 code 一致。
-        if (permanentRefusal) detail.category = 'permanent_failure';
-        const code = !permanentRefusal && transientStatuses.has(response.status)
-          ? 'PI_MAIN_BUDGET_ALLOWANCE_UNAVAILABLE' : 'PI_MAIN_BUDGET_ALLOWANCE_DENIED';
-        // failRequest 会把已登记的错误对象原样抛出，所以消息必须自带 code 与诊断，
-        // 否则外部只能看到 PI_MAIN_BUDGET_ALLOWANCE_REJECTED（丢失 status）。
-        rejection.message = code + '; diagnostic=' + JSON.stringify(detail);
-        hostFailures.set(rejection, rejection.message);
-        throw rejection;
-      }
-      if (!parsed) {
-        // #1262: 200 但正文不可解析也必须保留 HTTP 状态；来源只写「有明确证据」的那个，
-        // 这里没有期限/取消证据，因此不写 source。
-        const rejection = new Error('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
-        rejection.status = response.status;
-        const detail = requestDiagnostic(rejection, 'allowance', undefined, undefined, allowanceFlags());
-        hostFailures.set(rejection, 'PI_MAIN_BUDGET_ALLOWANCE_INVALID; diagnostic=' + JSON.stringify(detail));
-        throw rejection;
-      }
-      if (typeof value?.policy_required !== 'boolean' || (value.remaining_tokens !== null
-        && (!Number.isSafeInteger(value.remaining_tokens) || value.remaining_tokens < 0))) fail('PI_MAIN_BUDGET_ALLOWANCE_INVALID');
-      return value;
     }
   } catch (error) { failRequest(error, 'allowance', requestSignal, allowanceFlags()); } finally { releaseAbortListeners(); }
 }
@@ -611,7 +653,11 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
             // #1476：重试次数来自 DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS（默认 30，含第一次）。
             for (let retries = 0; retries < maxAttempts; retries++) {
               stage = 'allowance';
-              const allowance = await readMainAllowance(gateway, token, options?.signal);
+              const jobDeadlineMs = readJobDeadlineMs(env);
+              const pendingTimeoutMs = jobDeadlineMs === null
+                ? ALLOWANCE_PENDING_TIMEOUT_MS
+                : Math.min(ALLOWANCE_PENDING_TIMEOUT_MS, jobDeadlineMs - Date.now());
+              const allowance = await readMainAllowance(gateway, token, options?.signal, pendingTimeoutMs);
               stage = 'prepare';
               phase = 'prepare';
               const prepared = preparePiMainSdkRequest(requestedModel, options, allowance);

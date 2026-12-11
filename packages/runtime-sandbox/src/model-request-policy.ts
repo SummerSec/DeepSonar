@@ -66,8 +66,13 @@ function exchange(base, path, method, rawHeaders, body, signal, rawTrailers = []
   });
 }
 
-const ALLOWANCE_TIMEOUT_MS = 15_000;
+const ALLOWANCE_REQUEST_TIMEOUT_MS = 15_000;
+const ALLOWANCE_PENDING_TIMEOUT_MS = 300_000;
 const PENDING_ALLOWANCE = ['JOB_TOKEN_USAGE_PENDING','REPAIR_USAGE_PENDING'];
+function allowancePendingDelayMs(attempt) {
+  const step = Number.isFinite(attempt) ? Math.max(0, Math.trunc(attempt)) : 0;
+  return Math.min(2_000, 100 * (2 ** Math.min(step, 5)));
+}
 
 function refusalCode(bytes) {
   try { return JSON.parse(bytes.toString('utf8')).error?.type; } catch { return undefined; }
@@ -204,19 +209,20 @@ export async function startModelRequestPolicy({ upstream, token, secretValues = 
       if (secrets.some(secret => bytes.includes(secret))) fail('MODEL_REQUEST_POLICY_CREDENTIAL_IN_CONTEXT', 400);
       const modelRequest = req.method === 'POST' && /^\/(?:v1\/)?(?:messages|chat\/completions|responses|completions)$/.test(route);
       if (modelRequest) {
-        const allowanceSignal = AbortSignal.any([signal, AbortSignal.timeout(ALLOWANCE_TIMEOUT_MS)]);
+        const pendingSignal = AbortSignal.any([signal, AbortSignal.timeout(ALLOWANCE_PENDING_TIMEOUT_MS)]);
         let allowanceResponse, allowanceBytes;
-        for (;;) {
+        for (let pendingAttempt = 0; ; ) {
+          const requestSignal = AbortSignal.any([pendingSignal, AbortSignal.timeout(ALLOWANCE_REQUEST_TIMEOUT_MS)]);
           try {
-            const current = await exchange(base, prefix + '/_allowance', 'GET', ['authorization','Bearer ' + token], null, allowanceSignal);
+            const current = await exchange(base, prefix + '/_allowance', 'GET', ['authorization','Bearer ' + token], null, requestSignal);
             const currentBytes = await collect(current, 65536);
             allowanceResponse = current; allowanceBytes = currentBytes;
           } catch (error) {
-            if (allowanceSignal.aborted && !signal.aborted && allowanceBytes && allowanceResponse?.statusCode === 409) break;
+            if (pendingSignal.aborted && !signal.aborted && allowanceBytes && allowanceResponse?.statusCode === 409) break;
             throw error;
           }
           if (!allowancePending(allowanceResponse, allowanceBytes)) break;
-          try { await delay(100, undefined, { signal: allowanceSignal }); }
+          try { await delay(allowancePendingDelayMs(pendingAttempt++), undefined, { signal: pendingSignal }); }
           catch (error) { if (signal.aborted) throw error; break; }
         }
         if (allowanceResponse.statusCode !== 200) {
@@ -270,16 +276,16 @@ export async function startModelRequestPolicy({ upstream, token, secretValues = 
 
 /** The same bounded, pending-aware allowance read the per-request admission uses. */
 export async function readLaunchAllowance(base, token) {
-  const signal = AbortSignal.timeout(ALLOWANCE_TIMEOUT_MS);
-  for (;;) {
+  const pendingSignal = AbortSignal.timeout(ALLOWANCE_PENDING_TIMEOUT_MS);
+  for (let pendingAttempt = 0; ; ) {
+    const requestSignal = AbortSignal.any([pendingSignal, AbortSignal.timeout(ALLOWANCE_REQUEST_TIMEOUT_MS)]);
     const response = await exchange(base, base.pathname.replace(/\/+$/, '') + '/_allowance', 'GET',
-      ['authorization','Bearer ' + token], null, signal);
+      ['authorization','Bearer ' + token], null, requestSignal);
     const bytes = await collect(response, 65536);
     if (response.statusCode === 200) return allowanceValue(bytes);
     if (!allowancePending(response, bytes)) fail('MODEL_REQUEST_POLICY_ALLOWANCE_UNAVAILABLE');
-    // Starting a CLI is a generation boundary like any other: wait out the ledger
-    // commit within the same 15s bound instead of failing the whole launch.
-    try { await delay(100, undefined, { signal }); } catch { fail('MODEL_REQUEST_POLICY_ALLOWANCE_UNAVAILABLE'); }
+    try { await delay(allowancePendingDelayMs(pendingAttempt++), undefined, { signal: pendingSignal }); }
+    catch { fail('MODEL_REQUEST_POLICY_ALLOWANCE_UNAVAILABLE'); }
   }
 }
 

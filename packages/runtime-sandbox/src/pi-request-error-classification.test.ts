@@ -32,6 +32,8 @@ async function fixture(options: {
   /** 模拟服务端不回包：客户端只能等自己的 15s 期限中止。 */
   allowanceHang?: boolean;
   allowanceHold?: boolean;
+  allowancePendingUntilMs?: number;
+  env?: Record<string, string>;
 } = {}) {
   const boundary = `
     // Isolate mutable boundary state between generated modules: ${fixtureId++}
@@ -42,6 +44,7 @@ async function fixture(options: {
     export const queries = [];
     let allowanceRelease;
     export function releaseAllowance() { allowanceRelease?.(); }
+    const startedAt = Date.now();
     export async function fetch(url, options) {
       queries.push({ url, options });
       if (transportFailure) throw transportFailure;
@@ -57,6 +60,10 @@ async function fixture(options: {
           if (signal?.aborted) { abort(); return; }
           signal?.addEventListener('abort', abort, { once: true });
         });
+      }
+      if (url.endsWith('/_allowance') && ${options.allowancePendingUntilMs ? String(options.allowancePendingUntilMs) : "0"} > 0
+        && Date.now() - startedAt < ${options.allowancePendingUntilMs ? String(options.allowancePendingUntilMs) : "0"}) {
+        return new Response(JSON.stringify({ error: { type: 'REPAIR_USAGE_PENDING' } }), { status: 409 });
       }
       if (!url.endsWith('/_allowance') && settlementFailure) throw settlementFailure;
       const body = url.endsWith('/_allowance')
@@ -96,6 +103,7 @@ async function fixture(options: {
   extension.createPiMainRequestBudgetExtension({
     DEEPSONAR_REQUEST_POLICY_UPSTREAM: model.baseUrl, DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS: "3",
     ...privateAuth.environment,
+    ...options.env,
   }, (_model: any, context: any, sdkOptions: any) => {
     calls.push({ context, options: sdkOptions });
     const fail = options.alwaysFail || calls.length === 1;
@@ -437,10 +445,11 @@ test("#1262 200 但正文不可解析时保留 HTTP 状态", async () => {
   assert.equal(/"source"/u.test(message), false, "解析失败不等于期限或取消，不得写来源");
 });
 
-test("#1260 409 等待期间本地期限到期：多次响应如实计数", { timeout: 45_000 }, async () => {
+test("#1260 409 等待期间本地期限到期：多次响应如实计数", { timeout: 20_000 }, async () => {
   const f = await fixture({
     allowanceStatus: 409,
     allowanceBody: '{"error":{"type":"JOB_TOKEN_USAGE_PENDING"}}',
+    env: { DEEPSONAR_JOB_DEADLINE_AT: new Date(Date.now() + 1_500).toISOString() },
   });
   const events = await f.request();
   const detail = diagnostic(events) as any;
@@ -450,6 +459,63 @@ test("#1260 409 等待期间本地期限到期：多次响应如实计数", { ti
   assert.ok(Number.isSafeInteger(detail.responses) && detail.responses >= 2, "多次响应必须如实计数");
   assert.equal("deadline_hits" in detail, false, "期限命中由 source 表达，不再重复计数");
   assert.equal("status" in detail, false, "本地期限中止不带 HTTP 状态");
+});
+
+test("#1519 409 REPAIR_USAGE_PENDING 持续超过 15s 后结算返回 200，不误判永久失败且使用退避",
+  { timeout: 30_000 }, async () => {
+    const f = await fixture({
+      allowancePendingUntilMs: 16_000,
+      alwaysFail: false,
+      settlement: "not_started",
+    });
+    const startedAt = performance.now();
+    const events = await f.request();
+    const elapsed = performance.now() - startedAt;
+    assert.ok(elapsed >= 15_500, `必须真实跨过 15s（实测 ${elapsed.toFixed(0)}ms）`);
+    assert.equal(events.some((e: any) => e.type === "done"), true, "结算后返回 200 应继续完成模型调用");
+    const allowanceQueries = f.queries.filter(q => String(q.url).endsWith("/_allowance"));
+    assert.ok(allowanceQueries.length >= 6 && allowanceQueries.length <= 25,
+      `退避轮询应显著少于 100ms 密扫（实测 ${allowanceQueries.length} 次）`);
+  });
+
+test("#1519 DEEPSONAR_JOB_DEADLINE_AT 已过期时不发出任何 /_allowance 请求并归因 local_deadline", async () => {
+  const f = await fixture({
+    allowanceStatus: 200,
+    env: { DEEPSONAR_JOB_DEADLINE_AT: new Date(Date.now() - 1_000).toISOString() },
+  });
+  const events = await f.request();
+  const detail = diagnostic(events) as any;
+  assert.equal(detail.stage, "allowance");
+  assert.equal(detail.source, "local_deadline");
+  assert.equal("status" in detail, false);
+  assert.equal("responses" in detail, false, "未发出请求时不得写入 responses");
+  assert.equal(f.queries.filter(q => String(q.url).endsWith("/_allowance")).length, 0,
+    "期限已过期必须短路，不得发出 /_allowance 请求");
+  assert.equal(f.calls.length, 0);
+});
+
+test("#1519 409 退避等待期间调用方取消立即归因 caller_abort 且无监听残留", { timeout: 10_000 }, async () => {
+  const f = await fixture({
+    allowanceStatus: 409,
+    allowanceBody: '{"error":{"type":"REPAIR_USAGE_PENDING"}}',
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 250);
+  try {
+    const startedAt = performance.now();
+    const events = await f.request(controller.signal);
+    const elapsed = performance.now() - startedAt;
+    const detail = diagnostic(events) as any;
+    assert.equal(detail.stage, "allowance");
+    assert.equal(detail.source, "caller_abort");
+    assert.equal("status" in detail, false);
+    assert.ok(Number.isSafeInteger(detail.responses) && detail.responses >= 1);
+    assert.ok(elapsed < 3_000, `调用方取消应立即返回（实测 ${elapsed.toFixed(0)}ms）`);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0, "结束后不得残留 abort 监听");
+    assert.equal(f.calls.length, 0);
+  } finally {
+    clearTimeout(timer);
+  }
 });
 
 test("#1262 预先取消的信号一个请求都不发，也归因为 caller_abort", { timeout: 20_000 }, async () => {
