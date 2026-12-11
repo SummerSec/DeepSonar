@@ -31,7 +31,9 @@ services:
       - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
       # Official server only checks /.dockerenv; Podman needs this marker (#422).
       - ./opensandbox/dockerenv:/.dockerenv:ro
+      - ./opensandbox/mitmproxy/traffic_audit_addon.py:/var/egress/mitmscripts/deepsonar_traffic_audit_addon.py:ro
       - opensandbox-data:/var/lib/opensandbox
+      - traffic-audit-capture:/var/lib/opensandbox/traffic-audit
     ports:
       - "127.0.0.1:18081:8080"
     networks:
@@ -39,6 +41,7 @@ services:
 
 volumes:
   opensandbox-data:
+  traffic-audit-capture:
 
 networks:
   deepsonar-opensandbox:

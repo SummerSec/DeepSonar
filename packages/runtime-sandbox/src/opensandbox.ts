@@ -301,6 +301,7 @@ export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jo
   if (decrypt) {
     env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT = "true";
     env.OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT = cfg.addonScriptPath?.trim() || DEFAULT_TRAFFIC_AUDIT_ADDON_PATH;
+    env.DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR = `/var/lib/opensandbox/traffic-audit/${input.attemptId}`;
   }
   return { env, metadata };
 }

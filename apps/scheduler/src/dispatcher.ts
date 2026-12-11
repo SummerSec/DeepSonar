@@ -1,4 +1,4 @@
-import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js";
+import { withProvisionTimeout } from "./dispatcher-provision-timeout.js"; import { prepareAttemptTrafficAudit } from "./domains/traffic-audit/provision-hook.js"; import { finalizeTrafficCaptureSession } from "./domains/traffic-audit/store.js"; import { ingestTrafficAuditCaptureDir } from "./domains/traffic-audit/capture-ingest.js";
 import { adoptUnknownProvisionSandbox } from "./provision-adoption.js";
 import { runPendingWorkerHealthChecks, startWorkerHealthCheckLoop } from "./domains/worker-nodes/health.js";
 import { lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
@@ -1616,6 +1616,17 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     });
     deviceLease = null;
     platformCapability = null;
+    if (attemptId) {
+      const captureDir = process.env.DEEPSONAR_TRAFFIC_AUDIT_CAPTURE_DIR;
+      if (captureDir) {
+        await ingestTrafficAuditCaptureDir(captureDir, attemptId).catch((error) => {
+          console.error(`[dispatcher] traffic audit ingest failed ${jobId}:`, error);
+        });
+      }
+      await finalizeTrafficCaptureSession(jobId, attemptId).catch((error) => {
+        console.error(`[dispatcher] traffic audit session close failed ${jobId}:`, error);
+      });
+    }
   }
 }
 

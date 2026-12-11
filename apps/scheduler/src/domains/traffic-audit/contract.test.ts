@@ -15,7 +15,28 @@ import {
   scrubRawPayload,
   stripPlatformSecretsFromText,
 } from "./contract.js";
+import { addonLineToIngest } from "./capture-ingest.js";
 import type { TrafficEvidenceSummary } from "./store.js";
+
+test("addon NDJSON line maps to an ingest record and drops unknown protocols", () => {
+  const scope = {
+    projectId: "11111111-1111-4111-8111-111111111111",
+    canvasId: "canvas-1",
+    jobId: "22222222-2222-4222-8222-222222222222",
+    attemptId: "33333333-3333-4333-8333-333333333333",
+  };
+  const mapped = addonLineToIngest({
+    seq: 0,
+    traffic_class: "target",
+    protocol: "https",
+    capture_status: "complete",
+    target_host: "api.lab.internal",
+    method: "GET",
+  }, scope);
+  assert.equal(mapped?.targetHost, "api.lab.internal");
+  assert.equal(mapped?.seq, 0);
+  assert.equal(addonLineToIngest({ seq: 1, traffic_class: "target", protocol: "icmp", capture_status: "complete" }, scope), null);
+});
 
 test("credential firewall scrubs platform control and gateway secrets while preserving target raw payloads", () => {
   const jobToken = "ds_job_live_secret_token_1234567890";
