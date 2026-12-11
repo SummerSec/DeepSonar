@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-11
+
+### 修复
+
+- 修复 PostgreSQL 微秒级游标分页，避免 Jobs、Facts、Events 枚举漏项、重复或无法终止；旧精度游标显式返回 `INVALID_CURSOR`，Web 端重置到第一页（#1517、#1524）。
+- 修复完成恢复对活动网关请求的证据抖动，避免正常 Job 被误杀（#1518、#1523）。
+- 按 Job 类型裁剪 capabilities Schema，非 Verify Job 不再暴露 `verdict/missing_evidence`（#1520、#1525）。
+- 将 repair usage pending 等待与单次 HTTP 超时分离，保留 Job 级截止时间与退避（#1519、#1526）。
+- 修复 DSH 仅输出 thinking/empty stop response 时被误判为未观察到完成（#1521、#1522）。
+
+### 升级
+
+- 数据库基线与 v0.7.4 相同；本版不修改表结构，已有部署无需重建。
+
+## [0.7.5] - 2026-12-11
+
+### 修复
+
+- 修复 PostgreSQL 微秒级游标分页，避免 Jobs、Facts、Events 枚举漏项、重复或无法终止；旧精度游标显式返回 `INVALID_CURSOR`，Web 端重置到第一页（#1517、#1524）。
+- 修复完成恢复对活动网关请求的证据抖动，避免正常 Job 被误杀（#1518、#1523）。
+- 按 Job 类型裁剪 capabilities Schema，非 Verify Job 不再暴露 `verdict/missing_evidence`（#1520、#1525）。
+- 将 repair usage pending 等待与单次 HTTP 超时分离，保留 Job 级截止时间与退避（#1519、#1526）。
+- 修复 DSH 仅输出 thinking/empty stop response 时被误判为未观察到完成（#1521、#1522）。
+
+### 升级
+
+- 数据库基线与 v0.7.4 相同；本版不修改表结构，已有部署无需重建。
+
 ## [0.7.4] - 2026-12-05
 
 ### 修复
