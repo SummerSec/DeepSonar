@@ -31,7 +31,7 @@ import {
 import { useAuth } from "../auth";
 import { canEditTaskIntent, taskIntentContentFromTarget, taskScopeEntriesFromTarget } from "../task-intent";
 import { CanvasView } from "../CanvasView";
-import { appendUniqueRows, initializePageProgress, mergeRefreshedPage, type PageProgress } from "../canvas-page-sync";
+import { appendUniqueRows, initializePageProgress, loadNextPageWithCursorRecovery, mergeRefreshedPage, type PageProgress } from "../canvas-page-sync";
 import { useConfirmDialog } from "../components/ConfirmDialog";
 import { composeRetryErrorMessage } from "../composeTaskModel";
 import { useTaskRetry } from "../use-task-retry";
@@ -154,6 +154,7 @@ export function TaskCanvasPage() {
   const filteredFindings = useFindingsQuery(
     "global", undefined, findingFilters, findingCursor,
     Boolean(projectId && canvasId && tab === "findings" && hasFindingQuery),
+    () => setSearchParams((prev) => updateFindingQuery(prev, "cursor", null), { replace: true }),
   );
   const findingList = hasFindingQuery ? filteredFindings : findingHead;
   const findings = findingHead.rows;
@@ -199,6 +200,7 @@ export function TaskCanvasPage() {
     jobs: null,
     facts: null,
   });
+  const factsGenRef = useRef(0);
   const [clock, setClock] = useState(() => Date.now());
   /** 任务内容 / 审计范围：默认折叠，避免挤占画布 */
   const [scopeOpen, setScopeOpen] = useState(false);
@@ -324,9 +326,11 @@ export function TaskCanvasPage() {
   useEffect(() => {
     if (!canvasId) return;
     let stop = false;
+    factsGenRef.current += 1;
     setFacts([]);
     setFactsCursor(null);
     setFactsHasMore(false);
+    setFactsLoadingMore(false);
     setFactsLoading(true);
     setFactsError(null);
     paginationRef.current.facts = null;
@@ -359,6 +363,7 @@ export function TaskCanvasPage() {
     const timer = window.setInterval(() => void tick(), 5000);
     return () => {
       stop = true;
+      factsGenRef.current += 1;
       window.clearInterval(timer);
     };
   }, [canvasId, factFilterKey, factsRefresh]);
@@ -404,37 +409,42 @@ export function TaskCanvasPage() {
 
   const loadMoreFacts = async () => {
     if (!canvasId || !factsHasMore || !factsCursor || factsLoadingMore) return;
+    const generation = factsGenRef.current;
+    const filters = { verification_status: factFilters.verification_status || undefined, evidence_kind: factFilters.evidence_kind || undefined, finding_id: factFilters.finding_id || undefined, job_id: factFilters.job_id || undefined, limit: 50 };
+    const applyFactsPage = (page: { next_cursor: string | null; has_more: boolean }) => {
+      paginationRef.current.facts = { cursor: page.next_cursor, hasMore: page.has_more };
+      setFactsCursor(page.next_cursor); setFactsHasMore(page.has_more); setFactsError(null);
+    };
     setFactsLoadingMore(true);
     try {
-      const next = await api.factsPage(canvasId, {
-        verification_status: factFilters.verification_status || undefined,
-        evidence_kind: factFilters.evidence_kind || undefined,
-        finding_id: factFilters.finding_id || undefined,
-        job_id: factFilters.job_id || undefined,
-        after: factsCursor,
-        limit: 50,
+      await loadNextPageWithCursorRecovery({
+        after: factsCursor, isCurrent: () => factsGenRef.current === generation,
+        fetchPage: (after) => api.factsPage(canvasId, after ? { ...filters, after } : filters),
+        onAppend: (next) => { setFacts((before) => appendUniqueRows(before, next.items)); applyFactsPage(next); },
+        onReplace: (first) => { setFacts(first.items); applyFactsPage(first); },
+        onClearCursor: () => { paginationRef.current.facts = null; setFactsCursor(null); setFactsHasMore(false); },
+        onError: (cause) => setFactsError(cause instanceof Error ? cause.message : String(cause)),
       });
-      setFacts((before) => appendUniqueRows(before, next.items));
-      paginationRef.current.facts = { cursor: next.next_cursor, hasMore: next.has_more };
-      setFactsCursor(next.next_cursor);
-      setFactsHasMore(next.has_more);
-    } catch (cause) {
-      setFactsError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setFactsLoadingMore(false);
+      if (factsGenRef.current === generation) setFactsLoadingMore(false);
     }
   };
 
   const loadMoreJobs = async () => {
     if (!canvasId || !jobsHasMore || !jobsCursor) return;
-    try {
-      const next = await api.jobsPage({ canvas_id: canvasId, after: jobsCursor, limit: 50 });
-      setJobs((before) => appendUniqueRows(before, next.items));
-      setJobsCursor(next.next_cursor);
-      setJobsHasMore(next.has_more);
-    } catch (e) {
-      setError(String(e));
-    }
+    const generation = taskGenerationRef.current.generation;
+    const applyJobsPage = (page: { next_cursor: string | null; has_more: boolean }) => {
+      paginationRef.current.jobs = { cursor: page.next_cursor, hasMore: page.has_more };
+      setJobsCursor(page.next_cursor); setJobsHasMore(page.has_more);
+    };
+    await loadNextPageWithCursorRecovery({
+      after: jobsCursor, isCurrent: () => taskGenerationRef.current.generation === generation,
+      fetchPage: (after) => api.jobsPage(after ? { canvas_id: canvasId, after, limit: 50 } : { canvas_id: canvasId, limit: 50 }),
+      onAppend: (next) => { setJobs((before) => appendUniqueRows(before, next.items)); applyJobsPage(next); },
+      onReplace: (first) => { setJobs(first.items); applyJobsPage(first); setError(null); setJobsError(null); },
+      onClearCursor: () => { paginationRef.current.jobs = null; setJobsCursor(null); setJobsHasMore(false); },
+      onError: (e) => setError(String(e)),
+    });
   };
 
   const runConvergence = async (action: "pause" | "resume" | "drain" | "hub-now") => {

@@ -7,14 +7,14 @@ function rawCursor(value: unknown): string {
 }
 
 test("pagination cursors are opaque and kind scoped", () => {
-  const cursor = encodeCursor({ kind: "jobs", id: "abc", created_at: "2026-08-04T00:00:00.000Z" });
+  const cursor = encodeCursor({ kind: "jobs", id: "abc", created_at: "2026-08-04T00:00:00.000000Z" });
   assert.equal(decodeCursor(cursor, "jobs"), null);
   assert.equal(decodeCursor(cursor, "findings"), null);
   assert.equal(decodeCursor("not-a-cursor", "jobs"), null);
 });
 
 test("database keyset cursors reject decodable invalid casts before SQL", () => {
-  const stamp = "2026-08-04T00:00:00.000Z";
+  const stamp = "2026-08-04T00:00:00.000000Z";
   assert.equal(
     decodeCursor(rawCursor({ v: 1, kind: "jobs", id: "not-a-uuid", created_at: stamp }), "jobs"),
     null,
@@ -45,14 +45,33 @@ test("database keyset cursors reject decodable invalid casts before SQL", () => 
   );
 });
 
-test("valid cursors use canonical UUID and timestamp forms", () => {
-  const cursor = encodeCursor({
-    kind: "jobs",
-    id: "00000000-0000-0000-0000-000000000001",
-    created_at: "2026-08-04T00:00:00.000Z",
-  });
-  assert.equal(decodeCursor(cursor, "jobs")?.id, "00000000-0000-0000-0000-000000000001");
+test("SQL keyset cursors require 6-digit PostgreSQL microseconds and reject legacy 3-digit ms cursors", () => {
+  const uuid = "00000000-0000-0000-0000-000000000001";
+  const microStamp = "2026-08-04T00:00:00.123456Z";
+  const legacyMsStamp = "2026-08-04T00:00:00.123Z";
+  for (const kind of ["jobs", "findings", "facts"] as const) {
+    const valid = encodeCursor({ kind, id: uuid, created_at: microStamp });
+    assert.deepEqual(decodeCursor(valid, kind), { v: 1, kind, id: uuid, created_at: microStamp });
+    const legacy = encodeCursor({ kind, id: uuid, created_at: legacyMsStamp });
+    assert.equal(decodeCursor(legacy, kind), null, `${kind} must reject legacy 3-digit ms cursor`);
+    assert.equal(
+      decodeCursor(encodeCursor({ kind, id: uuid, created_at: "2026-02-30T00:00:00.123456Z" }), kind),
+      null,
+      `${kind} must reject invalid calendar dates`,
+    );
+  }
+  const validEvent = encodeCursor({ kind: "events", id: "42", created_at: microStamp });
+  assert.deepEqual(decodeCursor(validEvent, "events"), { v: 1, kind: "events", id: "42", created_at: microStamp });
+  assert.equal(
+    decodeCursor(encodeCursor({ kind: "events", id: "42", created_at: legacyMsStamp }), "events"),
+    null,
+    "events must reject legacy 3-digit ms cursor",
+  );
+  // Stream cursors keep attempt_id + seq contract untouched.
+  const streamCursor = encodeCursor({ kind: "stream", attempt_id: "attempt-1", seq: 7 });
+  assert.deepEqual(decodeCursor(streamCursor, "stream"), { v: 1, kind: "stream", attempt_id: "attempt-1", seq: 7 });
 });
+
 test("page limit is capped for bounded list endpoints", () => {
   assert.equal(pageLimit("5000"), 50);
   assert.equal(pageLimit("7"), 7);
@@ -66,12 +85,4 @@ test("page limit is capped for bounded list endpoints", () => {
 test("cursor errors use bad-request for malformed cursors and conflict for gaps", () => {
   assert.equal(cursorErrorHttpStatus("INVALID_CURSOR"), 400);
   assert.equal(cursorErrorHttpStatus("CURSOR_GAP"), 409);
-});
-
-
-test("finding cursors retain PostgreSQL microseconds and reject invalid calendar dates", () => {
-  const id = "00000000-0000-0000-0000-000000000001";
-  const stamp = "2026-08-04T00:00:00.123456Z";
-  assert.equal(decodeCursor(encodeCursor({ kind: "findings", id, created_at: stamp }), "findings")?.created_at, stamp);
-  assert.equal(decodeCursor(encodeCursor({ kind: "findings", id, created_at: "2026-02-30T00:00:00.123456Z" }), "findings"), null);
 });

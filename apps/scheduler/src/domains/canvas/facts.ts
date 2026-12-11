@@ -5,7 +5,7 @@ import { criterionEvidenceBudget } from "../plan-protocol/criterion-evidence.js"
 import { loadPlanGoalReviewOptions } from "../plan-protocol/goal-review-binding.js";
 import { audit } from "../../audit.js";
 import { sql } from "../../db.js";
-import { cursorForRow, decodeCursor, page } from "../../pagination.js";
+import { decodeCursor, encodeCursor, page } from "../../pagination.js";
 import { evaluateFactVerificationTransition } from "./fact-verification.js";
 import { enrichFactUsageDetail, loadFactUsageBatch, type FactUsageInput } from "./fact-usage.js";
 import { FactListQuery, FactVerificationPatch } from "./fact-contract.js";
@@ -101,6 +101,7 @@ export function registerCanvasFactRoutes(app: FastifyInstance): void {
       SELECT n.id, n.canvas_id, n.title,
              LEFT(COALESCE(n.body_json->>'description', ''), 500) AS description,
              n.verification_status, n.job_id, n.created_at, n.updated_at,
+             to_char(n.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
              n.body_json->'quantities' AS quantities,
              n.body_json->'verification'->>'evidence_kind' AS usage_evidence_kind,
              CASE WHEN f.id IS NULL THEN NULL ELSE jsonb_build_object(
@@ -155,22 +156,24 @@ export function registerCanvasFactRoutes(app: FastifyInstance): void {
         ))
         AND (${findingIds.length} = 0 OR f.id = ANY(${findingIds}::uuid[]))
         AND (${jobIds.length} = 0 OR source_job.id = ANY(${jobIds}::uuid[]))
-        AND (${cursor?.created_at ?? null}::timestamptz IS NULL
-          OR n.created_at < ${cursor?.created_at ?? null}::timestamptz
-          OR (n.created_at = ${cursor?.created_at ?? null}::timestamptz AND n.id < ${cursor?.id ?? null}::uuid))
+        AND (${cursor?.created_at ?? null}::text::timestamptz IS NULL
+          OR n.created_at < ${cursor?.created_at ?? null}::text::timestamptz
+          OR (n.created_at = ${cursor?.created_at ?? null}::text::timestamptz AND n.id < ${cursor?.id ?? null}::uuid))
       ORDER BY n.created_at DESC, n.id DESC
       LIMIT ${limit + 1}`;
     const items = rows.slice(0, limit);
     const usageBatch = await loadFactUsageBatch(sql, id, String(canvas.project_id), items as FactUsageInput[]);
     const projectedItems = items.map((row) => {
-      const { quantities: _quantities, usage_evidence_kind: _kind, ...item } = row;
+      const { quantities: _quantities, usage_evidence_kind: _kind, cursor_created_at: _cursorCreatedAt, ...item } = row;
       return { ...item, usage: usageBatch.byFactId.get(String(row.id)) };
     });
-    const last = items.at(-1) as { id: string; created_at: string | Date } | undefined;
+    const last = items.at(-1);
     const hasMore = rows.length > limit;
     return page(projectedItems, {
       after: query.after ?? null,
-      nextCursor: hasMore && last ? cursorForRow("facts", last) : null,
+      nextCursor: hasMore && last
+        ? encodeCursor({ kind: "facts", id: String(last.id), created_at: String(last.cursor_created_at) })
+        : null,
       hasMore,
       live: false,
     });

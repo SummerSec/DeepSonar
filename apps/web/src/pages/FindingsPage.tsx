@@ -85,7 +85,8 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
 
   const cursor = searchParams.get("cursor");
   const { rows, summary, facets, nextCursor, error, loading } = useFindingsQuery(
-    scope, projectId, findingQueryFilters(searchParams, scope, projectId), cursor,
+    scope, projectId, findingQueryFilters(searchParams, scope, projectId), cursor, true,
+    () => setSearchParams((prev) => updateFindingQuery(prev, "cursor", null), { replace: true }),
   );
   const [projects, setProjects] = useState<Project[]>([]);
   const [searchDraft, setSearchDraft] = useState(q);

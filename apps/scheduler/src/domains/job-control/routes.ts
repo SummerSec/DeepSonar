@@ -36,7 +36,7 @@ import { readEvidenceManifestOrInflight, readNormalizedStreamPage, readSessionAr
 import { releaseDeviceLeasesForJobQuietly } from "../device/index.js";
 import { readDeviceBindingDiagnostics } from "../device/binding-diagnostics.js";
 import { readGatewayUpstreamErrors } from "../../gateway-upstream-job-errors.js";
-import { CursorError, cursorErrorHttpStatus, cursorForRow, decodeCursor, page, pageLimit } from "../../pagination.js";
+import { CursorError, cursorErrorHttpStatus, decodeCursor, encodeCursor, page, pageLimit } from "../../pagination.js";
 import { runner } from "../../runtime.js";
 import { PROJECT_MISMATCH, resolveActorProjectId } from "../../project-scope.js";
 import { TaskSeedInputError } from "../../task-compose.js";
@@ -300,9 +300,10 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     const limit = paginated ? pageLimit(q.limit) : 200;
     const queryStartedAt = performance.now();
     let queryResult: "success" | "error" = "success";
-    const rows = await (async () => sql<Array<Record<string, unknown> & { id: string; status: string }>>`
+    const rows = await (async () => sql<Array<Record<string, unknown> & { id: string; status: string; cursor_created_at: string }>>`
       SELECT j.id, j.project_id, j.canvas_id, j.type, j.status, j.priority, j.error,
              j.started_at, j.finished_at, j.created_at,
+             to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
              p.name AS project_name, c.title AS canvas_title,
              j.agent_snapshot_json->>'agent_cli' AS agent_cli,
              j.agent_snapshot_json->>'model' AS model,
@@ -316,9 +317,9 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       WHERE (${projectId}::uuid IS NULL OR j.project_id = ${projectId}::uuid)
         AND (${status}::text IS NULL OR j.status = ${status})
         AND (${canvasId}::text IS NULL OR j.canvas_id = ${canvasId})
-        AND (${cursor?.created_at ?? null}::timestamptz IS NULL
-          OR j.created_at < ${cursor?.created_at ?? null}::timestamptz
-          OR (j.created_at = ${cursor?.created_at ?? null}::timestamptz AND j.id < ${cursor?.id ?? null}::uuid))
+        AND (${cursor?.created_at ?? null}::text::timestamptz IS NULL
+          OR j.created_at < ${cursor?.created_at ?? null}::text::timestamptz
+          OR (j.created_at = ${cursor?.created_at ?? null}::text::timestamptz AND j.id < ${cursor?.id ?? null}::uuid))
       ORDER BY j.created_at DESC, j.id DESC
       LIMIT ${paginated ? limit + 1 : limit}`)()
       .catch((error: unknown) => {
@@ -333,14 +334,17 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
           result: queryResult,
         });
       });
-    const items = await withWaitingExecutionStates(rows.slice(0, limit), id => readCompletionExecutionState(sql, id))
-      .then(items => items.map(row => projectJobProviderFields(row as Record<string, unknown>)));
+    const pageRows = rows.slice(0, limit);
+    const items = await withWaitingExecutionStates(pageRows, id => readCompletionExecutionState(sql, id))
+      .then(items => items.map(({ cursor_created_at: _cursorCreatedAt, ...row }) => projectJobProviderFields(row as Record<string, unknown>)));
     if (!paginated) return items;
-    const last = items.at(-1) as { id: string; created_at: string | Date } | undefined;
+    const last = pageRows.at(-1);
     const hasMore = rows.length > limit;
     return page(items, {
       after,
-      nextCursor: hasMore && last ? cursorForRow("jobs", last) : null,
+      nextCursor: hasMore && last
+        ? encodeCursor({ kind: "jobs", id: String(last.id), created_at: String(last.cursor_created_at) })
+        : null,
       hasMore,
       live: false,
       query_plane: "current",
@@ -688,22 +692,26 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     }
     const limit = pageLimit(q.limit);
     const rows = await sql`
-      SELECT id, job_seq, attempt_id, type, payload_json, created_at
+      SELECT id, job_seq, attempt_id, type, payload_json, created_at,
+             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at
       FROM events WHERE job_id = ${id}
-        AND (${cursor?.created_at ?? null}::timestamptz IS NULL
-          OR created_at > ${cursor?.created_at ?? null}::timestamptz
-          OR (created_at = ${cursor?.created_at ?? null}::timestamptz AND id > ${cursor?.id ?? null}::bigint))
+        AND (${cursor?.created_at ?? null}::text::timestamptz IS NULL
+          OR created_at > ${cursor?.created_at ?? null}::text::timestamptz
+          OR (created_at = ${cursor?.created_at ?? null}::text::timestamptz AND id > ${cursor?.id ?? null}::bigint))
       ORDER BY created_at ASC, id ASC
       LIMIT ${limit + 1}`;
-    const items = rows.slice(0, limit).map((event) => ({
+    const pageRows = rows.slice(0, limit);
+    const items = pageRows.map(({ cursor_created_at: _cursorCreatedAt, ...event }) => ({
       ...event,
       payload_json: event.type === "human" ? redactJobHumanRequestText(projectJobEventPayload(event.payload_json))
         : projectJobEventPayload(event.payload_json),
     }));
-    const last = items.at(-1) as { id: string; created_at: string | Date } | undefined;
+    const last = pageRows.at(-1);
     return page(items, {
       after,
-      nextCursor: rows.length > limit && last ? cursorForRow("events", last) : null,
+      nextCursor: rows.length > limit && last
+        ? encodeCursor({ kind: "events", id: String(last.id), created_at: String(last.cursor_created_at) })
+        : null,
       hasMore: rows.length > limit,
       live: false,
       query_plane: "history",
