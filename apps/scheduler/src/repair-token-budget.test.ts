@@ -347,3 +347,37 @@ test("unlimited output keeps caller caps and requests authoritative streaming us
   }
   assert.throws(() => boundRepairOutput({}, "unsupported", null), /unsupported/);
 });
+
+test("#1519 repair_token_limit === 0 with in-flight effect_pending still fails closed with REPAIR_USAGE_PENDING", () => {
+  const receipt = (limit: number | null | undefined) => ({
+    event_id: "receipt-1519",
+    payload_json: limit === undefined ? { attempt_id: "att-1" } : { attempt_id: "att-1", repair_token_limit: limit },
+  });
+  const owner = { attempt_id: "att-1", generation_ref: null, deadline: null };
+
+  // Explicit unlimited (0) + in-flight effect_pending MUST NOT bypass REPAIR_USAGE_PENDING.
+  const unlimitedPending = composeRepairTokenBudget(receipt(0), [
+    { status: "settled", settlement_status: "settled", total_tokens: "120" },
+    { status: "effect_pending", settlement_status: null, total_tokens: null },
+  ], owner);
+  assert.equal(unlimitedPending.budget.usage_status, "pending");
+  assert.equal(unlimitedPending.hasPending, true);
+  assert.throws(() => assertRepairTokenBudget(unlimitedPending.budget, true, unlimitedPending.onlyAccountingPending, {
+    hasPending: unlimitedPending.hasPending,
+  }), { code: "REPAIR_USAGE_PENDING" });
+  assert.throws(() => assertRepairTokenBudget(unlimitedPending.budget, false, unlimitedPending.onlyAccountingPending, {
+    hasPending: unlimitedPending.hasPending,
+  }), { code: "REPAIR_USAGE_PENDING" });
+
+  // Explicit unlimited (0) + effect_pending + accounting_pending unknown MUST still reject REPAIR_USAGE_PENDING.
+  const unlimitedPendingAndAccounting = composeRepairTokenBudget(receipt(0), [
+    { status: "effect_pending", settlement_status: null, total_tokens: null },
+    { status: "unknown", settlement_status: "unknown", total_tokens: "0", accounting_pending: true, reservation_bound_tokens: null },
+  ], owner);
+  assert.equal(unlimitedPendingAndAccounting.budget.usage_status, "unknown");
+  assert.equal(unlimitedPendingAndAccounting.hasPending, true);
+  assert.throws(() => assertRepairTokenBudget(
+    unlimitedPendingAndAccounting.budget, true, unlimitedPendingAndAccounting.onlyAccountingPending,
+    { hasPending: unlimitedPendingAndAccounting.hasPending },
+  ), { code: "REPAIR_USAGE_PENDING" });
+});
