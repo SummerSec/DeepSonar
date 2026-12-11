@@ -83,7 +83,7 @@ Gateway 与拒绝/接受回执使用同一 Job 锁。一次进行中的修正请
 
 #874 的范围是持久负回执 → 宿主恢复事实 → 去重 Hub → 受治理对账/停止。它不增加通用重试引擎、Job 状态、schema 或外部执行旁路；决策与需求见 [ADR-0015](architecture/adr/0015-governed-completion-recovery.md)及 FR-CTRL-010。
 
-`COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` 在原 Job 锁事务保留负回执，同时追加恢复事实；原 key 重放仍返回原拒绝，不改成成功，也不重复消耗修正额度。恢复根身份不来自客户端 key，绑定原 project/Canvas/Job/Attempt 和冻结快照；宿主 state 只写 `events` / `event_dedup`，Canvas recovery 节点是可重建、只读、脱敏投影。Job-only 回执事务不更新会隐式锁 Canvas 的节点；投影由 Canvas-first 的恢复泵/application 刷新。
+`COMPLETION_EFFECT_UNKNOWN` / `REPAIR_USAGE_UNKNOWN` 在原 Job 锁事务保留负回执，同时追加恢复事实；原 key 重放仍返回原拒绝，不改成成功，也不重复消耗修正额度。恢复根身份不来自客户端 key，绑定原 project/Canvas/Job/Attempt 和冻结快照；宿主 state 只写 `events` / `event_dedup`，Canvas recovery 节点是可重建、只读、脱敏投影。Job-only 回执事务不更新会隐式锁 Canvas 的节点；投影由 Canvas-first 的恢复泵/application 刷新。活跃且未取消 Attempt 自身的在途 `gateway_model_request`（`effect_pending`）不属于未知外部效果：若无其他阻塞效果，`mark_job_done` 返回 `transient_retryable` 的 `COMPLETION_GATEWAY_REQUEST_INFLIGHT`（不写负回执、不创建恢复根、等待落账后以原 key/revision 重试）；已有恢复根时，`readCompletionRecoveryEvidence` 仅对 `unknown` 与非活跃排除的 `effect_pending` 计算 `blocking.pending` 和 `effects_sha256`，避免并发子请求反复刷新哈希并撤回待启动恢复 Hub（#1518）。
 
 恢复 Hub 必须有 Scheduler 冻结的 `trigger.recovery_refs`。普通 Hub、模型自报 ID、其他 Canvas/Attempt/快照或只读节点 metadata 不取得此权限。模型只提交如下严格分支；完整字段规则的机器权威是[共享 schema](../packages/shared-types/src/completion-recovery.ts)：
 

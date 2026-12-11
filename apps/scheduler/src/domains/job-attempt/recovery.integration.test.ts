@@ -1027,6 +1027,86 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
       assert.equal(current.wakes_used, 1);
       assert.equal(current.status, "needed", "an independently unknown effect still blocks completion");
     });
+
+    await t.test("#1518 active in-flight gateway_model_request does not churn recovery evidence, cancel Hubs, or exhaust wakes", async () => {
+      // 1. Concurrent active-attempt gateway_model_request at mark_job_done returns transient_retryable without creating a recovery root.
+      const f = await setup();
+      const token = await api.mintJobCapabilityToken(f.jobId);
+      registered.add(f.jobId);
+      let prepared = 0;
+      api.registerRuntimeHandler(f.jobId, context => {
+        if (context.completionPhase === "prepare") { prepared++; return { completion_prepared: true }; }
+        if (context.completionPhase === "commit" || context.completionPhase === "abort") return {};
+        assert.fail("unexpected completion operation");
+      }, ["mark_job_done"]);
+      const postDone = (key: string, revision: number) => app.inject({ method: "POST",
+        url: `/control/v1/jobs/${f.jobId}/operations/mark_job_done`, payload: { summary: "Done after subagent finishes" },
+        headers: { authorization: `Bearer ${token.token}`, "idempotency-key": key, "x-deepsonar-proposal-revision": String(revision) } });
+      await effect(f, "gateway:subagent-1", "gateway_model_request", "effect_pending");
+      const key = randomUUID();
+      const transient = await postDone(key, 0);
+      assert.equal(transient.statusCode, 409, transient.body);
+      assert.equal(transient.json().error_code, "COMPLETION_GATEWAY_REQUEST_INFLIGHT");
+      assert.equal(transient.json().retryable, true);
+      assert.equal(transient.json().repair.category, "transient_retryable");
+      assert.equal(prepared, 0);
+      assert.equal(await recovery.readCompletionRecovery(sql, f.jobId, f.attemptId), null, "transient in-flight request must not create a recovery root");
+      // Once settled, retrying with the same key and revision 0 succeeds.
+      await sql`UPDATE job_attempt_effects SET status='settled',settled_at=now(),updated_at=now() WHERE attempt_id=${f.attemptId} AND effect_id='gateway:subagent-1'`;
+      const accepted = await postDone(key, 0);
+      assert.equal(accepted.statusCode, 200, accepted.body);
+      assert.equal(prepared, 1);
+
+      // 2. When a real unknown effect DOES exist, concurrent active-attempt gateway_model_request traffic must not churn evidence_sha256,
+      // cancel pending recovery Hubs as completion_recovery_grant_stale, or exhaust wake_limit / kill the healthy Job.
+      const r = await setup();
+      await effect(r, "gateway:real-unknown", "gateway_model_request", "unknown");
+      const initial = await observe(r);
+      assert.equal(initial.status, "needed");
+      assert.deepEqual(initial.blocking, { unknown: 1, pending: 0 });
+      assert.equal((await pump(r)).woken, 1);
+      const hub = await hubFor(r);
+      let stops = 0;
+      for (let i = 1; i <= 5; i++) {
+        await effect(r, `gateway:subagent-live-${i}`, "gateway_model_request", "effect_pending");
+        const sweep = await pump(r, async () => { stops++; return null; });
+        assert.equal(sweep.woken, 0, `round ${i} in-flight request must not wake another Hub`);
+        assert.equal(sweep.failed, 0);
+        await sql`UPDATE job_attempt_effects SET status='settled',settled_at=now(),updated_at=now()
+          WHERE attempt_id=${r.attemptId} AND effect_id=${`gateway:subagent-live-${i}`}`;
+        await ledger(r, `gateway:subagent-live-${i}`, "settled");
+        const afterSettle = await pump(r, async () => { stops++; return null; });
+        assert.equal(afterSettle.woken, 0, `round ${i} settled ordinary request must not wake another Hub`);
+      }
+      assert.equal(stops, 0, "healthy Job with active subagent requests must not be stopped");
+      assert.equal((await readJob(String(hub.id))).status, "pending", "pending recovery Hub must not be cancelled as completion_recovery_grant_stale");
+      assert.equal((await readJob(r.jobId)).status, "running");
+      const steady = (await recovery.readCompletionRecovery(sql, r.jobId, r.attemptId))!;
+      assert.equal(steady.evidence_sha256, initial.evidence_sha256);
+      assert.equal(steady.wakes_used, 1);
+
+      // 3. Genuine evidence change on the unknown effect STILL refreshes evidence_sha256 and retires the stale pending Hub.
+      await ledger(r, "gateway:real-unknown", "settled");
+      const refreshedSweep = await pump(r, async () => { stops++; return null; });
+      assert.equal(refreshedSweep.woken, 1);
+      assert.equal((await readJob(String(hub.id))).status, "cancelled");
+      assert.equal((await readJob(String(hub.id))).error, "completion_recovery_grant_stale");
+      assert.equal((await recovery.readCompletionRecovery(sql, r.jobId, r.attemptId))!.wakes_used, 2);
+
+      // 4. An effect_pending gateway_model_request on a cancel_requested or prior Attempt still counts as blocking.pending.
+      const prior = await setup();
+      await effect(prior, "gateway:cancel-requested-pending", "gateway_model_request", "effect_pending");
+      await sql`UPDATE job_attempts SET cancel_requested=true,cancel_requested_at=now() WHERE id=${prior.attemptId}`;
+      const cancelledEvidence = await recovery.readCompletionRecoveryEvidence(sql, await readJob(prior.jobId), prior.attemptId);
+      assert.deepEqual(cancelledEvidence.blocking, { unknown: 0, pending: 1 });
+      assert.equal(cancelledEvidence.inflightGatewayPending, 0);
+      await sql.begin(tx => attempts.markAttemptInterrupted(tx as unknown as Db, prior.jobId, "old attempt interrupted"));
+      const nextAttempt = await sql.begin(tx => attempts.createAttempt(tx as unknown as Db, prior.jobId));
+      await sql`UPDATE job_attempt_effects SET status='effect_pending' WHERE attempt_id=${prior.attemptId} AND effect_id='gateway:cancel-requested-pending'`;
+      const priorEvidence = await recovery.readCompletionRecoveryEvidence(sql, await readJob(prior.jobId), String(nextAttempt.id));
+      assert.deepEqual(priorEvidence.blocking, { unknown: 0, pending: 1 });
+      assert.equal(priorEvidence.inflightGatewayPending, 0);
+    });
   } finally {
     // Every failure path (including CREATE/import/migrate/assertion failures) releases all acquired handles.
     try { await cleanupRuntime?.(); }

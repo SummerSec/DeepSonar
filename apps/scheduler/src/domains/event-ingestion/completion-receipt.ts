@@ -156,6 +156,27 @@ export async function recordCompletionProposal(input: {
       return reject("COMPLETION_NO_PROGRESS", "Repeated unchanged invalid completion and evidence; stop repair");
     }
     if (!blockerCode && evidence.completionBlockingUnknown + evidence.blocking.pending > 0) blockerCode = "COMPLETION_EFFECT_UNKNOWN";
+    if (!blockerCode && evidence.inflightGatewayPending > 0) {
+      return {
+        statusCode: 409,
+        body: {
+          ...controlRuntimeRejection({
+            operation: "mark_job_done",
+            code: "COMPLETION_GATEWAY_REQUEST_INFLIGHT",
+            message: "Active Attempt still has in-flight model requests; wait for them to settle before completing.",
+            statusCode: 409,
+            retryable: true,
+            category: "transient_retryable",
+            idempotencyKey: input.key,
+            details: {
+              retry_after_sec: 3,
+              expected: { inflight_gateway_requests: evidence.inflightGatewayPending },
+            },
+            next_action: "当前活跃 Attempt 仍有在途模型请求未落账；等待在途请求完成后，使用相同的 Idempotency-Key、X-DeepSonar-Proposal-Revision 与 payload 重试 mark_job_done。不要重放外部效果。",
+          }),
+        },
+      };
+    }
     const receiptRef = completionReceiptId(input.jobId, input.key);
     const recoveryState = blockerCode
       ? await recordCompletionRecovery(tx, job, String(attempt.id), receiptRef, blockerCode, evidence) : undefined;

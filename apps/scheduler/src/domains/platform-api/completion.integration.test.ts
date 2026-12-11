@@ -408,13 +408,29 @@ test("durable completion: real HTTP, PostgreSQL, repair/replay/restart/cancel/fa
     await sql`UPDATE job_attempts SET cancel_requested=true,cancel_requested_at=now() WHERE id=${e.attemptId}`;
     assert.equal((await e.post(randomUUID(), 0, { summary: "valid completion" })).json().error_code, "COMPLETION_ATTEMPT_INACTIVE");
     assert.equal(e.calls.prepare, 0);
-    for (const status of ["unknown", "effect_pending"]) {
+    for (const [kind, status] of [["gateway_model_request", "unknown"], ["canvas_delivery", "effect_pending"]] as const) {
       const f = await setup();
       await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
-        VALUES(${f.attemptId},${f.jobId},'gateway:test','gateway_model_request',${status})`;
+        VALUES(${f.attemptId},${f.jobId},'effect:test',${kind},${status})`;
       assert.equal((await f.post(randomUUID(), 0, { summary: "valid completion" })).json().error_code, "COMPLETION_EFFECT_UNKNOWN");
       assert.equal(f.calls.prepare, 0);
     }
+    // #1518: active-attempt in-flight gateway_model_request returns transient_retryable without persisting a negative receipt or recovery root.
+    const inflight = await setup();
+    const inflightKey = randomUUID();
+    await sql`INSERT INTO job_attempt_effects(attempt_id,job_id,effect_id,effect_kind,status)
+      VALUES(${inflight.attemptId},${inflight.jobId},'gateway:inflight','gateway_model_request','effect_pending')`;
+    const inflightRes = await inflight.post(inflightKey, 0, { summary: "valid completion" });
+    assert.equal(inflightRes.statusCode, 409, inflightRes.body);
+    assert.equal(inflightRes.json().error_code, "COMPLETION_GATEWAY_REQUEST_INFLIGHT");
+    assert.equal(inflightRes.json().retryable, true);
+    assert.equal(inflightRes.json().repair.category, "transient_retryable");
+    assert.equal(inflight.calls.prepare, 0);
+    assert.equal((await sql`SELECT count(*)::int AS n FROM events WHERE job_id=${inflight.jobId} AND type='control_receipt'`)[0].n, 0);
+    await sql`UPDATE job_attempt_effects SET status='settled',settled_at=now(),updated_at=now() WHERE job_id=${inflight.jobId} AND effect_id='gateway:inflight'`;
+    const inflightRetry = await inflight.post(inflightKey, 0, { summary: "valid completion" });
+    assert.equal(inflightRetry.statusCode, 200, inflightRetry.body);
+    assert.equal(inflight.calls.prepare, 1);
     const g = await setup();
     await sql`UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE id=${g.jobId}`;
     assert.equal((await g.post(randomUUID(), 0, { summary: "valid completion" })).json().error_code, "job_not_running");
