@@ -109,9 +109,9 @@ async function authenticateRequest(req: CapabilityRequest, reply: FastifyReply):
   }
 }
 
-function operationForRequest(req: CapabilityRequest): PlatformOperationDefinition | null {
+function operationForRequest(req: CapabilityRequest, jobType?: string | null): PlatformOperationDefinition | null {
   const operationId = req.params?.operationId;
-  return typeof operationId === "string" ? getPlatformOperation(operationId) : null;
+  return typeof operationId === "string" ? getPlatformOperation(operationId, { jobType }) : null;
 }
 
 function isAllowed(principal: CapabilityPrincipal, operationId: string): boolean {
@@ -439,6 +439,7 @@ export function registerPlatformControlRoutes(app: FastifyInstance): void {
     if (!principal) return;
     return reply.header("cache-control", "no-store").send(buildCapabilitiesProjection({
       jobId: principal.jobId,
+      jobType: principal.jobType,
       projectId: principal.projectId,
       canvasId: principal.canvasId,
       expiresAt: principal.expiresAt,
@@ -454,6 +455,7 @@ export function registerPlatformControlRoutes(app: FastifyInstance): void {
     if (!principal) return;
     return reply.header("cache-control", "no-store").type("application/json; charset=utf-8").send(buildPlatformOpenApiDocument({
       jobId: principal.jobId,
+      jobType: principal.jobType,
       operationIds: principal.operationIds,
     }));
   });
@@ -462,7 +464,7 @@ export function registerPlatformControlRoutes(app: FastifyInstance): void {
     const typed = req as CapabilityRequest;
     const principal = await authenticateRequest(typed, reply);
     if (!principal) return;
-    const definition = operationForRequest(typed);
+    const definition = operationForRequest(typed, principal.jobType);
     if (!definition) return sendError(reply, 404, "OPERATION_NOT_FOUND", "Operation is not registered");
     if (!isAllowed(principal, definition.operationId)) return sendError(reply, 403, "OPERATION_NOT_ALLOWED", "Operation is not allowed for this Job");
     const receiptKey = (typed.query as { receipt_key?: unknown })?.receipt_key;
@@ -493,7 +495,7 @@ export function registerPlatformControlRoutes(app: FastifyInstance): void {
     const typed = req as CapabilityRequest;
     const principal = await authenticateRequest(typed, reply);
     if (!principal) return;
-    const definition = operationForRequest(typed);
+    const definition = operationForRequest(typed, principal.jobType);
     if (!definition) return sendError(reply, 404, "OPERATION_NOT_FOUND", "Operation is not registered");
     return invokeOperation(typed, reply, principal, definition);
   });

@@ -104,6 +104,60 @@ if (!testDatabaseUrl) {
         assert.equal(operation.input_schema.type, "object");
       }
       assert.equal("token" in projection, false);
+      const auditDoneCap = projection.operations.find((op: { operation_id: string }) => op.operation_id === "mark_job_done");
+      assert.ok(auditDoneCap);
+      assert.deepEqual(Object.keys(auditDoneCap.input_schema.properties), ["summary"]);
+      assert.deepEqual(auditDoneCap.input_schema.required, ["summary"]);
+      assert.equal(auditDoneCap.input_schema.additionalProperties, false);
+      assert.doesNotMatch(String(auditDoneCap.description), /optional verification verdict/i);
+
+      const auditOpenApi = await app.inject({ method: "GET", url: `${base}/openapi.json`, headers: auth });
+      assert.equal(auditOpenApi.statusCode, 200, auditOpenApi.payload);
+      const auditOpenApiBody = auditOpenApi.json();
+      const auditDoneOpenApiSchema = auditOpenApiBody.paths["/control/v1/jobs/{jobId}/operations/mark_job_done"].post.requestBody.content["application/json"].schema;
+      assert.deepEqual(Object.keys(auditDoneOpenApiSchema.properties), ["summary"]);
+      assert.deepEqual(Object.keys(auditOpenApiBody.components.schemas.mark_job_done.properties), ["summary"]);
+      assert.equal(auditDoneOpenApiSchema.additionalProperties, false);
+
+      const auditDoneDescribe = await app.inject({ method: "GET", url: `${base}/operations/mark_job_done`, headers: auth });
+      assert.equal(auditDoneDescribe.statusCode, 200, auditDoneDescribe.payload);
+      assert.deepEqual(Object.keys(auditDoneDescribe.json().input_schema.properties), ["summary"]);
+      assert.equal(auditDoneDescribe.json().input_schema.additionalProperties, false);
+
+      // Verify Job must retain verdict (required) and missing_evidence (rework-only non-empty) across all discovery endpoints.
+      const verifyJobId = randomUUID();
+      await sql`
+        INSERT INTO jobs (
+          id, project_id, canvas_id, type, status, agent_snapshot_json,
+          started_at, timeout_sec, lease_expires_at
+        ) VALUES (
+          ${verifyJobId}, ${projectId}, ${canvasId}, 'verify_finding', 'running',
+          ${sql.json({ name: "verify", platform_tools: ["emit_progress", "mark_job_done"] })},
+          now(), 3600, now() + interval '1 hour'
+        )`;
+      const verifyGrant = await mintJobCapabilityToken(verifyJobId);
+      const verifyAuth = { authorization: `Bearer ${verifyGrant.token}` };
+      const verifyBase = `/control/v1/jobs/${verifyJobId}`;
+      const verifyCaps = await app.inject({ method: "GET", url: `${verifyBase}/agent/capabilities_list`, headers: verifyAuth });
+      assert.equal(verifyCaps.statusCode, 200, verifyCaps.payload);
+      const verifyDoneCap = verifyCaps.json().operations.find((op: { operation_id: string }) => op.operation_id === "mark_job_done");
+      assert.deepEqual(Object.keys(verifyDoneCap.input_schema.properties).sort(), ["missing_evidence", "summary", "verdict"]);
+      assert.deepEqual(verifyDoneCap.input_schema.required, ["summary", "verdict"]);
+      assert.equal(verifyDoneCap.input_schema.properties.missing_evidence.minItems, 1);
+      assert.equal(verifyDoneCap.input_schema.additionalProperties, false);
+
+      const verifyOpenApi = await app.inject({ method: "GET", url: `${verifyBase}/openapi.json`, headers: verifyAuth });
+      assert.equal(verifyOpenApi.statusCode, 200, verifyOpenApi.payload);
+      const verifyOpenApiBody = verifyOpenApi.json();
+      const verifyDoneOpenApiSchema = verifyOpenApiBody.paths["/control/v1/jobs/{jobId}/operations/mark_job_done"].post.requestBody.content["application/json"].schema;
+      assert.deepEqual(Object.keys(verifyDoneOpenApiSchema.properties).sort(), ["missing_evidence", "summary", "verdict"]);
+      assert.deepEqual(verifyDoneOpenApiSchema.required, ["summary", "verdict"]);
+      assert.deepEqual(verifyOpenApiBody.components.schemas.mark_job_done.required, ["summary", "verdict"]);
+
+      const verifyDoneDescribe = await app.inject({ method: "GET", url: `${verifyBase}/operations/mark_job_done`, headers: verifyAuth });
+      assert.equal(verifyDoneDescribe.statusCode, 200, verifyDoneDescribe.payload);
+      assert.deepEqual(Object.keys(verifyDoneDescribe.json().input_schema.properties).sort(), ["missing_evidence", "summary", "verdict"]);
+      assert.deepEqual(verifyDoneDescribe.json().input_schema.required, ["summary", "verdict"]);
 
       let completionRevision = 0;
       const invoke = (operationId: string, key: string, payload: unknown) => app.inject({

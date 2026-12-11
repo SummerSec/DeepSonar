@@ -4,6 +4,7 @@ import { ControlToolInputSchemasJson } from "@deepsonar/shared-types";
 import {
   buildCapabilitiesProjection,
   buildPlatformOpenApiDocument,
+  getPlatformOperation,
   PLATFORM_CONTROL_ROUTE_PATHS,
 } from "./operations.js";
 import {
@@ -316,4 +317,102 @@ test("reference refresh hints do not change other operations, error classes or c
     const body = controlRuntimeRejection({ ...input, message: "rejected" });
     assert.equal(withScopedReferenceRefresh(body, principal), body);
   }
+});
+
+test("mark_job_done projection prunes verdict and missing_evidence for non-verify jobs", () => {
+  const jobId = "00000000-0000-4000-8000-000000000001";
+  const projectId = "00000000-0000-4000-8000-000000000002";
+  for (const jobType of ["audit", "explore", "hub_reason", "review", "test", "report", undefined]) {
+    const projection = buildCapabilitiesProjection({
+      jobId,
+      jobType,
+      projectId,
+      canvasId: null,
+      expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+      operationIds: ["mark_job_done"],
+    });
+    const op = projection.operations[0]!;
+    const props = op.input_schema.properties as Record<string, unknown>;
+    assert.deepEqual(Object.keys(props), ["summary"], `jobType=${String(jobType)} must only expose summary`);
+    assert.equal("verdict" in props, false);
+    assert.equal("missing_evidence" in props, false);
+    assert.deepEqual(op.input_schema.required, ["summary"]);
+    assert.equal(op.input_schema.additionalProperties, false);
+    assert.match(op.description, /only summary is accepted/i);
+    assert.doesNotMatch(op.description, /optional verification verdict/i);
+
+    const openapi = buildPlatformOpenApiDocument({
+      jobId,
+      jobType,
+      operationIds: ["mark_job_done"],
+    });
+    const postOp = (openapi.paths as Record<string, any>)["/control/v1/jobs/{jobId}/operations/mark_job_done"].post;
+    const postSchema = postOp.requestBody.content["application/json"].schema;
+    const compSchema = (openapi.components as any).schemas.mark_job_done;
+    assert.deepEqual(Object.keys(postSchema.properties), ["summary"]);
+    assert.deepEqual(Object.keys(compSchema.properties), ["summary"]);
+    assert.deepEqual(postSchema.required, ["summary"]);
+    assert.equal(postSchema.additionalProperties, false);
+    assert.match(postOp.description, /only summary is accepted/i);
+
+    const single = getPlatformOperation("mark_job_done", { jobType });
+    assert.ok(single);
+    assert.deepEqual(Object.keys(single.inputSchema.properties as Record<string, unknown>), ["summary"]);
+    assert.equal(single.inputSchema.additionalProperties, false);
+  }
+});
+
+test("mark_job_done projection keeps required verdict and rework-only missing_evidence for verify jobs without mutating shared schema", () => {
+  const jobId = "00000000-0000-4000-8000-000000000001";
+  const projectId = "00000000-0000-4000-8000-000000000002";
+  // Project non-verify first to prove it cannot mutate the shared base schema.
+  buildCapabilitiesProjection({
+    jobId,
+    jobType: "audit",
+    projectId,
+    canvasId: null,
+    expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    operationIds: ["mark_job_done"],
+  });
+
+  for (const jobType of ["verify_finding", "verify"]) {
+    const projection = buildCapabilitiesProjection({
+      jobId,
+      jobType,
+      projectId,
+      canvasId: null,
+      expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+      operationIds: ["mark_job_done"],
+    });
+    const op = projection.operations[0]!;
+    const props = op.input_schema.properties as Record<string, Record<string, unknown>>;
+    assert.deepEqual(Object.keys(props).sort(), ["missing_evidence", "summary", "verdict"]);
+    assert.deepEqual(op.input_schema.required, ["summary", "verdict"]);
+    assert.equal(op.input_schema.additionalProperties, false);
+    assert.equal(props.missing_evidence?.minItems, 1);
+    assert.match(String(props.missing_evidence?.description), /rework/i);
+    assert.match(op.description, /required verdict/i);
+    assert.match(op.description, /rework/i);
+
+    const openapi = buildPlatformOpenApiDocument({
+      jobId,
+      jobType,
+      operationIds: ["mark_job_done"],
+    });
+    const postOp = (openapi.paths as Record<string, any>)["/control/v1/jobs/{jobId}/operations/mark_job_done"].post;
+    const postSchema = postOp.requestBody.content["application/json"].schema;
+    const compSchema = (openapi.components as any).schemas.mark_job_done;
+    assert.deepEqual(Object.keys(postSchema.properties).sort(), ["missing_evidence", "summary", "verdict"]);
+    assert.deepEqual(postSchema.required, ["summary", "verdict"]);
+    assert.deepEqual(compSchema.required, ["summary", "verdict"]);
+    assert.equal(postSchema.properties.missing_evidence.minItems, 1);
+
+    const single = getPlatformOperation("mark_job_done", { jobType });
+    assert.ok(single);
+    assert.deepEqual(Object.keys(single.inputSchema.properties as Record<string, unknown>).sort(), ["missing_evidence", "summary", "verdict"]);
+    assert.deepEqual(single.inputSchema.required, ["summary", "verdict"]);
+  }
+
+  const sharedProps = (ControlToolInputSchemasJson.mark_job_done as Record<string, any>).properties;
+  assert.deepEqual(Object.keys(sharedProps).sort(), ["missing_evidence", "summary", "verdict"]);
 });

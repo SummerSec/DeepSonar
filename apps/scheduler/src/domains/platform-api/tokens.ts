@@ -72,6 +72,7 @@ export interface CapabilityPrincipal {
   tokenId: string;
   tokenPrefix: string;
   jobId: string;
+  jobType: string;
   projectId: string;
   canvasId: string | null;
   roleName: string;
@@ -324,7 +325,7 @@ export async function authenticateJobCapabilityToken(jobId: string, plaintext: s
            t.role_config_version, t.snapshot_sha256, t.token_prefix, t.token_hash,
            t.operation_ids, t.issued_at, t.expires_at, t.revoked_at,
            j.project_id AS job_project_id, j.canvas_id AS job_canvas_id,
-           j.status AS job_status, j.agent_snapshot_json
+           j.type AS job_type, j.status AS job_status, j.agent_snapshot_json
     FROM job_capability_tokens t
     JOIN jobs j ON j.id = t.job_id
     WHERE t.token_prefix = ${parsed.prefix} AND t.job_id = ${jobId}`;
@@ -355,6 +356,7 @@ export async function authenticateJobCapabilityToken(jobId: string, plaintext: s
     tokenId: String(row.id),
     tokenPrefix: String(row.token_prefix),
     jobId: String(row.job_id),
+    jobType: String(row.job_type),
     projectId: String(row.project_id),
     canvasId: (row.canvas_id as string | null) ?? null,
     roleName: String(row.role_name),
