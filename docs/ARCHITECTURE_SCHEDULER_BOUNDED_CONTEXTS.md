@@ -59,7 +59,7 @@ SQL 适配器还显式检查既有恢复路径和批量取消的前置条件。�
 
 ## 标准锁矩阵
 
-下表是渐进式拆分的**目标契约**。只执行生命周期 CAS 的路径只锁定 Job 行，不得顺带获取 Canvas 锁。可能更新 Canvas 的路径必须先进入以 Canvas 为外层锁的收敛流程，再获取 Job 锁。**持有 Job 锁时，严禁再获取 Canvas 锁。**
+下表是渐进式拆分的**目标契约**。只执行生命周期 CAS 的路径只锁定 Job 行，不得顺带获取 Canvas 锁。可能更新 Canvas 的路径必须先进入以 Canvas 为外层锁的收敛流程，再获取 Job 锁。**持有 Job 锁时，严禁再获取 Canvas 锁。**（Never acquire Canvas under an already-held Job lock.）
 
 `event-ingestion` 应用层已实现两种路径：只涉及 Job 的事件仅锁定 Job；涉及 Canvas 的事件先锁 Canvas，再锁 Job，并在同一事务内追加事件和执行语义副作用。`core.ts` 的终态处理路径也遵守先锁 Canvas 的约束。
 
@@ -68,8 +68,8 @@ SQL 适配器还显式检查既有恢复路径和批量取消的前置条件。�
 | Dispatcher 领取 | `deepsonar_dispatch_claim` 事务级咨询锁 → 排序后的 Canvas 行（`FOR SHARE SKIP LOCKED`）→ 排序后的项目行（`FOR NO KEY UPDATE SKIP LOCKED`，只更新非键列 `dispatch_*`，与 Job 插入外键的 `FOR KEY SHARE` 兼容，#1314）→ 候选 Job（`FOR UPDATE SKIP LOCKED`）→ Attempt | 按键集分页，每页候选数量有上限。每页使用独立事务，重新检查暂停状态和配额。只有领取成功才占用容量。读取下一页前必须提交当前页事务并释放锁。持有 Job 或 Attempt 锁时不得再锁新的 Canvas。 |
 | Canvas 破坏性重试 | `deepsonar_dispatch_claim` → `canvases` 行（`FOR UPDATE`）→ Job 行、运行时数据行和 Canvas 节点 | 取得前两把锁后，重新检查活跃 Job。不得仅凭预检读取的结果清除运行时数据行。 |
 | 运行时上下文持久化（#871 部分修复） | Job 行（`FOR UPDATE`）→ 活跃 Attempt 行 → Attempt 上下文与 Job 证据 → **提交** | 与 Gateway 准入时先锁 Job、再调用 `beginEffect` 的顺序一致。若 Job 不存在、Attempt 不活跃或 Job 与 Attempt 不匹配，两份投影一并回滚。不重试外部请求。该修复不涵盖 #871 的其他路径。 |
-| 事件接入（仅涉及 Job） | Job 行（`FOR UPDATE`）→ 向 `event_dedup` 插入唯一记录 → 为 `events` 分配序号并插入记录 → 仅涉及 Job 的副作用 → **提交** | Job 行锁使 `MAX(job_seq)+1` 串行执行。遇到重复的 `event_id` 时，在执行副作用前返回。 |
-| 事件接入（目标涉及 Canvas） | Canvas 行（`FOR UPDATE`）→ Job 行（`FOR UPDATE`）→ Job/Intent/Report 目标行（`FOR UPDATE`）→ 向 `event_dedup` 插入唯一记录 → 为 `events` 分配序号并插入记录 → Canvas/Finding/Hub 副作用 → **提交** | 追加事件与执行语义副作用属于同一原子事务。副作用失败时，追加的事件和去重标记一并回滚。预检所得的 Canvas 线索包含来源、目标和节点快照，按顺序加锁后必须逐项复核。若目标变化或 PostgreSQL 返回 `40P01` / `55P03`，最多尝试三次；仍失败则拒绝继续，不得反向加锁。 |
+| 仅涉及 Job 的事件接入（Event ingress (Job-only)） | Job 行（`FOR UPDATE`）→ 向 `event_dedup` 插入唯一记录 → 为 `events` 分配序号并插入记录 → 仅涉及 Job 的副作用（job-only side effects）→ **提交（commit）** | Job 行锁使 `MAX(job_seq)+1` 串行执行。遇到重复的 `event_id` 时，在执行副作用前返回。 |
+| 涉及 Canvas 的事件接入（Canvas-aware target） | Canvas 行（`FOR UPDATE`）→ Job 行（`FOR UPDATE`）→ Job/Intent/Report 目标行（`FOR UPDATE`）→ 向 `event_dedup` 插入唯一记录 → 为 `events` 分配序号并插入记录 → Canvas/Finding/Hub 副作用 → **提交（commit）** | 事件追加与语义副作用必须在同一事务中完成（The append and semantic effects are one atomic transaction）。副作用失败时，追加的事件和去重标记一并回滚。预检所得的 Canvas 线索包含来源、目标和节点快照，按顺序加锁后必须逐项复核。若目标变化或 PostgreSQL 返回 `40P01` / `55P03`，最多尝试三次；仍失败则拒绝继续，不得反向加锁。 |
 | Dispatcher 插入或更新节点、失败收尾 | Canvas 行（`FOR UPDATE`）→ Job CAS（`failExecution` / 资源准备重试 / 执行截断重试）→ `canvas_nodes` / `canvas_edges` → 推进 Hub | 与事件接入和终态处理一样，先锁 Canvas，使变更日志触发器可以重入 `canvases` 锁。严禁先执行 `UPDATE canvas_nodes` 再等待 Canvas 锁。sidecar 自动重试按已消耗的 `provision_retry` 尝试次数设限；Pi 流截断自动重试按已消耗的 `pi_stream_truncated` 尝试次数设限。两者均不按 `attempt_no` 设限。Pi 流截断使用 `retryTruncatedExecution`（状态为 `running` 且 `started_at IS NOT NULL`），不使用 `retryProvisioning`。 |
 | Reaper / reconcile 节点终态处理 | Canvas 行（`FOR UPDATE`）→ `canvas_nodes` → 推进 Hub（同一事务） | 标记节点终态与唤醒空闲 Hub 共用外层 Canvas 锁。不得先写节点，再另开事务处理 Hub。仅当 `lease_expires_at < now()` 且 `heartbeat_at` 和最新的 `events.created_at` 均早于该租约到期时间时，`reapLeaseOrphans` 才将运行中的 Job 标为 `orphan`。`reapWaitingHumanTimeout` 只对 Job 执行 CAS（`waiting_human` → `failed`）；随后处理悬空人工节点过期时，先锁 Canvas，再锁 `canvas_nodes`，不得改写 Finding 的 `verify_status`。 |
 | Job 取消后标记节点 | Job CAS（`cancelJob` / `cancelJobsOnCanvas`）→ 后续更新节点时先锁 Canvas，再执行 `UPDATE` | 生命周期 CAS 只涉及 Job。写节点时先锁 Canvas，再锁 `canvas_nodes`，避免与事件接入形成死锁。 |
@@ -88,6 +88,8 @@ SQL 适配器还显式检查既有恢复路径和批量取消的前置条件。�
 
 ## 事件接入的第二阶段拆分
 
+英文契约名：Event-ingestion second slice。
+
 `apps/scheduler/src/domains/event-ingestion/application.ts` 负责校验事件信封、限制载荷大小、按事件 ID 去重，并为每个 Job 分配事件序号。`side-effects.ts` 通过带类型约束的端口实现语义回调。`core.ts` 作为组合根，负责接入该回调。
 
 应用层先通过只读预检获取 Canvas 线索，再按 `Canvas → Job → nodes` 的顺序加行锁，在锁内复核 Job 行以及目标、Job、Intent、Report 的节点快照。若并发操作改变了历史数据的归属，则重试一次。
@@ -100,7 +102,7 @@ SQL 适配器还显式检查既有恢复路径和批量取消的前置条件。�
 
 ## 生命周期补丁契约
 
-应用接口在调用执行器前拒绝包含 `patch.status` 属性的补丁。目标状态由显式参数 `to` 指定，因此元数据补丁不能覆盖受条件约束的状态转换。
+应用接口在调用执行器前拒绝包含 `patch.status` 属性的补丁（The application seam rejects a `patch.status` property before invoking its executor）。目标状态由显式参数 `to` 指定，因此元数据补丁不能覆盖受条件约束的状态转换。
 
 现有内部调用方只传入元数据字段，如 `started_at`、租约和错误信息。特征测试明确记录这项约束，供其他上下文接入该接口时核对。
 
