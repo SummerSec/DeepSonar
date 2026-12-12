@@ -983,6 +983,12 @@ const OPS: Op[] = [
   { method: "post", path: "/platform/shared-assets", summary: "上传平台共享资产（管理员）", scope: "assets:manage", tags: ["Shared Assets"], bodyContentType: "application/octet-stream", body: { type: "string", format: "binary" } },
   { method: "post", path: "/shared-assets/{id}/archive", summary: "归档共享资产（保留历史版本）", scope: "assets:write", tags: ["Shared Assets"] },
   { method: "get", path: "/shared-assets/{id}/content", summary: "下载共享资产内容", scope: "assets:read", tags: ["Shared Assets"] },
+  { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "Canvas 只读工作区快照清单（#1512）", scope: "assets:read", tags: ["Shared Assets"] },
+  { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots", summary: "发布 Canvas 只读 source_baseline 快照（tar.gz，持久化前硬拒凭据与路径逃逸）", scope: "assets:write", tags: ["Shared Assets"], bodyContentType: "application/gzip", body: { type: "string", format: "binary" } },
+  { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}", summary: "查看 Canvas 工作区快照元数据", scope: "assets:read", tags: ["Shared Assets"] },
+  { method: "get", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive", summary: "下载 Canvas 工作区快照归档（撤销或归档后拒绝）", scope: "assets:read", tags: ["Shared Assets"] },
+  { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/revoke", summary: "撤销 Canvas 工作区快照（立即阻断新交付，不声称收回已读副本）", scope: "assets:write", tags: ["Shared Assets"], body: { type: "object", additionalProperties: false, properties: { reason: { type: "string" } } } },
+  { method: "post", path: "/projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive", summary: "归档 Canvas 工作区快照（存在活跃 Job/Attempt 引用时拒绝）", scope: "assets:write", tags: ["Shared Assets"] },
 
   // tasks / canvases
   {

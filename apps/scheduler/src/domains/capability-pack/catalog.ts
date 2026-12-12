@@ -32,6 +32,7 @@ export const CAPABILITY_TOKENS = [
   "preview_materialization",
   "list_shared_assets",
   "publish_shared_asset",
+  "publish_workspace_snapshot",
   "ack_human_message",
   "manage_platform",
 ] as const;

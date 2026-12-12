@@ -1,8 +1,10 @@
 import {
   DockerSharedAssetsVolumeManager,
+  DockerWorkspaceSnapshotVolumeManager,
   KubernetesSharedAssetsVolumeManager,
   NoopRunner,
   NoopSharedAssetsVolumeManager,
+  NoopWorkspaceSnapshotVolumeManager,
   OpenSandboxRunner,
   bindGatewayProxyToKubernetesService,
   bindGatewayProxyToOpenSandboxNetwork,
@@ -11,6 +13,7 @@ import {
   type OpenSandboxClient,
   type SandboxRunner,
   type SharedAssetsVolumeManager,
+  type WorkspaceSnapshotVolumeManager,
 } from "@deepsonar/runtime-sandbox";
 import { config } from "./config.js";
 import { createWorkerPlaneOpenSandboxClient } from "./domains/worker-nodes/index.js";
@@ -74,3 +77,8 @@ export const sharedAssetsVolumeManager: SharedAssetsVolumeManager =
     : config.runtime.openSandbox.kubernetes
       ? kubernetesSharedAssetsManager()
       : new DockerSharedAssetsVolumeManager(config.sharedAssets.helperImage);
+
+export const workspaceSnapshotVolumeManager: WorkspaceSnapshotVolumeManager =
+  config.runtime.agentMode === "real" && !config.runtime.openSandbox.kubernetes
+    ? new DockerWorkspaceSnapshotVolumeManager(config.sharedAssets.helperImage)
+    : new NoopWorkspaceSnapshotVolumeManager();

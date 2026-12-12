@@ -137,6 +137,9 @@ GET /projects/:id/quality
 GET /projects/:id/quality/replay
 GET /projects/:id/reports
 GET /projects/:id/canvases
+GET /projects/:id/canvases/:canvasId/workspace-snapshots
+GET /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId
+GET /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive
 GET /projects/:id/exports
 GET /projects/:id/readiness
 GET /projects/:id/role-configs
@@ -238,6 +241,9 @@ POST /platform/exports
 POST /platform/shared-assets
 POST /projects
 POST /projects/:id/archive
+POST /projects/:id/canvases/:canvasId/workspace-snapshots
+POST /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive
+POST /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/revoke
 POST /projects/:id/events
 POST /projects/:id/exports
 POST /projects/:id/shared-assets
@@ -410,6 +416,9 @@ GET /projects/{id}/roles
 GET /projects/{id}/settings
 GET /projects/{id}/shared-assets
 GET /projects/{id}/shared-assets/policy
+GET /projects/{id}/canvases/{canvasId}/workspace-snapshots
+GET /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}
+GET /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive
 GET /projects/{id}/skill-sources
 GET /readiness
 GET /reports/{id}/markdown
@@ -497,6 +506,9 @@ POST /platform/exports
 POST /platform/shared-assets
 POST /projects
 POST /projects/{id}/archive
+POST /projects/{id}/canvases/{canvasId}/workspace-snapshots
+POST /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/archive
+POST /projects/{id}/canvases/{canvasId}/workspace-snapshots/{snapshotId}/revoke
 POST /projects/{id}/events
 POST /projects/{id}/exports
 POST /projects/{id}/shared-assets
