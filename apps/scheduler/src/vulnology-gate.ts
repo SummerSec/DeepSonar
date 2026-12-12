@@ -1,7 +1,8 @@
 /**
  * DeepSonar 调度器 Verify 与 DeepSonar-Vulnology 形式化验证内核的桥接门禁。
- * - 默认关闭（`DEEPSONAR_VULNOLOGY_ENABLED=false`），不影响既有 fact_first 行为。
- * - 启用后支持观察审计模式（`enforce=false`）与硬门阻断模式（`enforce=true`）。
+ * - 默认启用（`DEEPSONAR_VULNOLOGY_ENABLED=true`, `DEEPSONAR_VULNOLOGY_ENFORCE=true`）。
+ * - 未提交显式 `vulnology` 请求时默认放行（`DEEPSONAR_VULNOLOGY_REQUIRE_REQUEST=false`），
+ *   不破坏既有 CTF 与非安全流程；设为 `true` 时缺请求同样阻断。
  * - 绝不伪造布尔前提：仅消费 Fact 或 Finding 显式提交的结构化 `vulnology` 请求体。
  */
 import { config } from "./config.js";
@@ -39,6 +40,7 @@ export type VulnologyGateAudit = {
 export type VulnologyGateOptions = {
   enabled?: boolean;
   enforce?: boolean;
+  requireRequest?: boolean;
   bin?: string;
   baseDir?: string;
   oleanDir?: string;
@@ -158,17 +160,19 @@ export async function evaluateVulnologyGate(
 ): Promise<VulnologyGateAudit> {
   const enabled = opts.enabled ?? config.vulnology.enabled;
   const enforced = opts.enforce ?? config.vulnology.enforce;
+  const requireRequest = opts.requireRequest ?? config.vulnology.requireRequest;
   if (!enabled) {
     return emptyAudit("disabled", enforced, false);
   }
   const request = extractVulnologyRequest(finding, rows);
   if (!request) {
+    const missingBlocks = enforced && requireRequest;
     return emptyAudit(
       "skipped_no_request",
       enforced,
-      enforced,
-      enforced ? "缺少结构化 vulnology 形式化证据请求" : null,
-      enforced ? ["Vulnology.request_missing"] : [],
+      missingBlocks,
+      missingBlocks ? "缺少结构化 vulnology 形式化证据请求" : null,
+      missingBlocks ? ["Vulnology.request_missing"] : [],
     );
   }
   try {

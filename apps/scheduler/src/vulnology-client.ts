@@ -4,6 +4,7 @@
  * 串行化请求并提供超时保护与异常退出后的自动拉起。
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -45,11 +46,49 @@ export type VulnologyResponse = {
 };
 
 export type VulnologyClientOptions = {
-  bin: string;
+  bin?: string;
   baseDir?: string;
   oleanDir?: string;
   timeoutMs?: number;
 };
+
+/**
+ * 解析 deepsonar-vulnology 可执行文件与 `.olean` 目录。
+ * 优先使用显式配置；留空时按容器标准路径与常见同级仓库路径自动探测，最终回退至 PATH。
+ */
+export function resolveVulnologyBinary(
+  explicitBin = "",
+  explicitOleanDir = "",
+  cwd = process.cwd(),
+): { bin: string; oleanDir: string } {
+  const trimmedBin = explicitBin.trim();
+  const trimmedOlean = explicitOleanDir.trim();
+  if (trimmedBin) {
+    return { bin: trimmedBin, oleanDir: trimmedOlean };
+  }
+  const repoCandidates = [
+    path.resolve(cwd, "../DeepSonar-Vulnology"),
+    path.resolve(cwd, "../DeepSonarVulnology"),
+    path.resolve(cwd, "../../../DeepSonar-Vulnology"),
+    path.resolve(cwd, "../../../DeepSonarVulnology"),
+  ];
+  const binCandidates: Array<{ bin: string; oleanDir: string }> = [
+    { bin: "/usr/local/bin/deepsonar-vulnology", oleanDir: "/usr/local/lib/lean" },
+    ...repoCandidates.map((dir) => ({
+      bin: path.join(dir, ".lake/build/bin/deepsonar-vulnology"),
+      oleanDir: path.join(dir, ".lake/build/lib/lean"),
+    })),
+  ];
+  for (const cand of binCandidates) {
+    if (existsSync(cand.bin)) {
+      return {
+        bin: cand.bin,
+        oleanDir: trimmedOlean || (existsSync(cand.oleanDir) ? cand.oleanDir : ""),
+      };
+    }
+  }
+  return { bin: "deepsonar-vulnology", oleanDir: trimmedOlean };
+}
 
 type PendingCall = {
   resolve: (value: VulnologyResponse) => void;
@@ -69,9 +108,10 @@ export class VulnologyServeClient {
   private disposed = false;
 
   constructor(opts: VulnologyClientOptions) {
-    this.bin = opts.bin.trim();
+    const resolved = resolveVulnologyBinary(opts.bin ?? "", opts.oleanDir ?? "");
+    this.bin = resolved.bin;
     this.baseDir = (opts.baseDir ?? "").trim();
-    this.oleanDir = (opts.oleanDir ?? "").trim();
+    this.oleanDir = resolved.oleanDir;
     this.timeoutMs = opts.timeoutMs ?? 5000;
   }
 
