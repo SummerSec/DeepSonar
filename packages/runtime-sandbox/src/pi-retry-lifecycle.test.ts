@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runRealAgent } from "./runtime-agent.js";
+import {
+  PI_THINKING_ONLY_MAX_RECOVERIES,
+  PI_THINKING_ONLY_RECOVERY_MESSAGE,
+  runRealAgent,
+} from "./runtime-agent.js";
 import { AGENT_CLI_RUNTIME_ADAPTERS } from "./runtime-adapters.js";
 import type { RuntimeHost, RuntimeProcess, RuntimeProcessChunk } from "./runtime-host.js";
 
@@ -476,4 +480,242 @@ test("#1072 原生重试成功但结算前非零退出仍是进程失败", { tim
   assert.equal(result.terminalOutcome, "failure");
   assert.equal(result.runnerErrorSource, "process");
   assert.match(result.error ?? "", /退出码 23/u);
+});
+
+const thinkingWithRawXmlMessage = {
+  role: "assistant",
+  stopReason: "stop",
+  content: [{ type: "thinking", thinking: "先调用工具\n<dots_function_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"id\"}}</dots_function_call>" }],
+  usage: { input: 120, output: 64 },
+};
+
+test("#1545 Pi thinking_only 在守卫放行时同 Session 有界纠偏成功，且不解析 thinking 内原始 XML 工具标签", { timeout: 5_000 }, async () => {
+  const { runtime, processes } = fakeRuntime({
+    turnFrames: [
+      [
+        { type: "message_end", message: thinkingWithRawXmlMessage },
+        { type: "agent_settled", aborted: false },
+      ],
+      [
+        { type: "message_update", assistantMessageEvent: { type: "toolcall_end", toolCall: { id: "call-1", name: "read_file", arguments: { path: "README.md" } } } },
+        { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "structured-recovered" }], usage: { input: 150, output: 30 } } },
+        { type: "agent_settled", aborted: false },
+      ],
+    ],
+  });
+  const events: Record<string, unknown>[] = [];
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    recoveryGuard: () => ({ allowed: true }),
+    completionGate: () => processes[0]!.commands.filter(command => command.type === "prompt").length >= 2,
+    onEvent: event => events.push(event),
+  });
+  assert.equal(processes.length, 1);
+  const prompts = processes[0]!.commands.filter(command => command.type === "prompt");
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1]?.message, PI_THINKING_ONLY_RECOVERY_MESSAGE);
+  const sentDiag = events.filter(event => event.code === "PI_THINKING_ONLY_RECOVERY_SENT");
+  assert.equal(sentDiag.length, 1);
+  assert.equal(sentDiag[0]?.thinking_only_consecutive, 1);
+  assert.equal(sentDiag[0]?.thinking_only_recoveries_used, 1);
+  assert.equal(events.some(event => event.code === "PI_MODEL_RESPONSE_WITHOUT_OUTPUT"), false);
+  assert.equal(events.some(event => event.type === "tool.call.started" && event.name === "bash"), false);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "structured-recovered");
+  assert.equal(result.error, undefined);
+});
+
+test("#1545 Pi 连续 thinking_only 达到上限后以 PI_MODEL_RESPONSE_WITHOUT_OUTPUT 失败并记录纠偏次数", { timeout: 5_000 }, async () => {
+  const thinkingTurn = [
+    { type: "message_end", message: thinkingWithRawXmlMessage },
+    { type: "agent_settled", aborted: false },
+  ];
+  const { runtime, processes } = fakeRuntime({
+    turnFrames: Array.from({ length: PI_THINKING_ONLY_MAX_RECOVERIES + 1 }, () => thinkingTurn),
+  });
+  const events: Record<string, unknown>[] = [];
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    recoveryGuard: () => ({ allowed: true }),
+    completionGate: () => false,
+    onEvent: event => events.push(event),
+  });
+  assert.equal(processes.length, 1);
+  const prompts = processes[0]!.commands.filter(command => command.type === "prompt");
+  assert.equal(prompts.length, PI_THINKING_ONLY_MAX_RECOVERIES + 1);
+  assert.equal(events.filter(event => event.code === "PI_THINKING_ONLY_RECOVERY_SENT").length, PI_THINKING_ONLY_MAX_RECOVERIES);
+  const failDiag = events.filter(event => event.code === "PI_MODEL_RESPONSE_WITHOUT_OUTPUT");
+  assert.equal(failDiag.length, 1);
+  assert.equal(failDiag[0]?.thinking_only_recoveries_used, PI_THINKING_ONLY_MAX_RECOVERIES);
+  assert.equal(failDiag[0]?.thinking_only_consecutive, PI_THINKING_ONLY_MAX_RECOVERIES);
+  assert.equal(result.terminalOutcome, "failure");
+  assert.equal(result.error, "PI_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=thinking_only");
+});
+
+for (const reason of [
+  "waiting_human",
+  "completion_accepted",
+  "cancelled",
+  "timeout",
+  "budget_exhausted",
+  "unknown_external_effect",
+  "attempt_identity_mismatch",
+] as const) {
+  test(`#1545 Pi thinking_only 守卫拒绝 reason=${reason} 时零重试直接停止`, { timeout: 5_000 }, async () => {
+    const { runtime, processes } = fakeRuntime({
+      turnFrames: [[
+        { type: "message_end", message: thinkingWithRawXmlMessage },
+        { type: "agent_settled", aborted: false },
+      ]],
+    });
+    const events: Record<string, unknown>[] = [];
+    const result = await runRealAgent(runtime, {
+      provider: "pi",
+      env: {},
+      input: "initial",
+      recoveryGuard: () => ({ allowed: false, reason }),
+      completionGate: () => false,
+      onEvent: event => events.push(event),
+    });
+    assert.deepEqual(processes[0]!.commands.map(command => command.type), ["get_state", "prompt"]);
+    assert.equal(events.some(event => event.code === "PI_THINKING_ONLY_RECOVERY_SENT"), false);
+    const failDiag = events.find(event => event.code === "PI_MODEL_RESPONSE_WITHOUT_OUTPUT");
+    assert.equal(failDiag?.thinking_only_recoveries_used, 0);
+    assert.equal(failDiag?.guard_reason, reason);
+    assert.equal(result.terminalOutcome, "failure");
+    assert.equal(result.error, "PI_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=thinking_only");
+  });
+}
+
+test("#1545 Pi thinking_only 异步守卫复核期间 completionGate 变为已接纳时直接成功且不发纠偏", { timeout: 5_000 }, async () => {
+  let completed = false;
+  const { runtime, processes } = fakeRuntime({
+    turnFrames: [[
+      { type: "message_end", message: thinkingWithRawXmlMessage },
+      { type: "agent_settled", aborted: false },
+    ]],
+  });
+  const events: Record<string, unknown>[] = [];
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    recoveryGuard: async () => {
+      completed = true;
+      return { allowed: true };
+    },
+    completionGate: () => completed,
+    onEvent: event => events.push(event),
+  });
+  assert.deepEqual(processes[0]!.commands.map(command => command.type), ["get_state", "prompt"]);
+  assert.equal(events.some(event => event.code === "PI_THINKING_ONLY_RECOVERY_SENT"), false);
+  assert.equal(events.some(event => event.code === "PI_MODEL_RESPONSE_WITHOUT_OUTPUT"), false);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.error, undefined);
+});
+
+test("#1545 Pi stopWithoutOutput=empty 即使守卫放行也保持零重试", { timeout: 5_000 }, async () => {
+  const { runtime, processes } = fakeRuntime({
+    turnFrames: [[
+      { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [], usage: { input: 100, output: 12 } } },
+      { type: "agent_settled", aborted: false },
+    ]],
+  });
+  const events: Record<string, unknown>[] = [];
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    recoveryGuard: () => ({ allowed: true }),
+    completionGate: () => false,
+    onEvent: event => events.push(event),
+  });
+  assert.deepEqual(processes[0]!.commands.map(command => command.type), ["get_state", "prompt"]);
+  assert.equal(events.some(event => event.code === "PI_THINKING_ONLY_RECOVERY_SENT"), false);
+  const failDiag = events.find(event => event.code === "PI_MODEL_RESPONSE_WITHOUT_OUTPUT");
+  assert.equal(failDiag?.content_shape, "empty");
+  assert.equal(failDiag?.thinking_only_recoveries_used, 0);
+  assert.equal(result.terminalOutcome, "failure");
+  assert.equal(result.error, "PI_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=empty");
+});
+
+test("#1545 Pi 正常输出回合重置连续 thinking_only 计数，跨回合孤立发生可分别有界恢复", { timeout: 5_000 }, async () => {
+  const { runtime, processes } = fakeRuntime({
+    turnFrames: [
+      [
+        { type: "message_end", message: thinkingWithRawXmlMessage },
+        { type: "agent_settled", aborted: false },
+      ],
+      [
+        { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "mid-progress" }], usage: { input: 100, output: 20 } } },
+        { type: "agent_settled", aborted: false },
+      ],
+      [
+        { type: "message_end", message: thinkingWithRawXmlMessage },
+        { type: "agent_settled", aborted: false },
+      ],
+      [
+        { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "final-done" }], usage: { input: 100, output: 20 } } },
+        { type: "agent_settled", aborted: false },
+      ],
+    ],
+  });
+  const events: Record<string, unknown>[] = [];
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    nudgeMessage: "continue-task",
+    recoveryGuard: () => ({ allowed: true }),
+    completionGate: () => processes[0]!.commands.filter(command => command.type === "prompt").length >= 4,
+    onEvent: event => events.push(event),
+  });
+  const sentDiag = events.filter(event => event.code === "PI_THINKING_ONLY_RECOVERY_SENT");
+  assert.deepEqual(sentDiag.map(e => [e.thinking_only_consecutive, e.thinking_only_recoveries_used]), [[1, 1], [1, 2]]);
+  assert.equal(result.terminalOutcome, "success");
+  assert.equal(result.text, "final-done");
+});
+
+test("#1545 Pi 未解决的上游模型错误不被 thinking_only 纠偏掩盖，只读会话不触发纠偏", { timeout: 5_000 }, async () => {
+  const { runtime, processes } = fakeRuntime({
+    turnFrames: [[
+      { type: "message_end", message: failedMessage },
+      { type: "message_end", message: thinkingWithRawXmlMessage },
+      { type: "agent_settled", aborted: false },
+    ]],
+  });
+  const events: Record<string, unknown>[] = [];
+  const result = await runRealAgent(runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    recoveryGuard: () => ({ allowed: true }),
+    completionGate: () => false,
+    onEvent: event => events.push(event),
+  });
+  assert.deepEqual(processes[0]!.commands.map(command => command.type), ["get_state", "prompt"]);
+  assert.equal(events.some(event => event.code === "PI_THINKING_ONLY_RECOVERY_SENT"), false);
+  assert.equal(result.terminalOutcome, "failure");
+  assert.match(result.error ?? "", /terminated/u);
+
+  const readOnly = fakeRuntime({
+    turnFrames: [[
+      { type: "message_end", message: thinkingWithRawXmlMessage },
+      { type: "agent_settled", aborted: false },
+    ]],
+  });
+  const readOnlyResult = await runRealAgent(readOnly.runtime, {
+    provider: "pi",
+    env: {},
+    input: "initial",
+    readOnlyConversation: true,
+    recoveryGuard: () => ({ allowed: true }),
+  });
+  assert.deepEqual(readOnly.processes[0]!.commands.map(command => command.type), ["get_state", "prompt"]);
+  assert.equal(readOnlyResult.terminalOutcome, "failure");
+  assert.equal(readOnlyResult.error, "PI_MODEL_RESPONSE_WITHOUT_OUTPUT: stop_reason=stop content=thinking_only");
 });
