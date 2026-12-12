@@ -74,7 +74,7 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
 
   const updatePosition = useCallback(() => {
     const rect = anchor.getBoundingClientRect();
-    const width = Math.min(Math.max(rect.width, searchable ? 360 : 160), Math.max(24, window.innerWidth - 24));
+    const width = Math.min(rect.width, Math.max(0, window.innerWidth - 24));
     const below = window.innerHeight - rect.bottom;
     const above = below < Math.min(378, (searchable ? 130 : 82) + options.length * 44) && rect.top > below;
     const next = {
@@ -129,11 +129,14 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
         moveFocusFrom(anchor, event.shiftKey ? -1 : 1);
       }
     };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reposition);
+    observer?.observe(anchor);
     window.addEventListener("resize", reposition);
     window.addEventListener("scroll", reposition, true);
     document.addEventListener("pointerdown", dismiss);
     document.addEventListener("keydown", keydown);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", reposition);
       window.removeEventListener("scroll", reposition, true);
       document.removeEventListener("pointerdown", dismiss);
@@ -160,7 +163,7 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
           {query && <button type="button" onClick={() => setQuery("")} className="theme-muted hover:text-[var(--text)]" aria-label="清空搜索"><X size={13} /></button>}
         </label>
       </div>}
-      <div className="max-h-[250px] min-h-12 overflow-y-auto p-1.5">
+      <div className="max-h-[250px] min-h-12 overflow-y-auto p-1.5 [overflow-wrap:anywhere]">
         {visible.length ? visible.map((option, index) => {
           const checked = selected.includes(option.value);
           const highlighted = index === activeIndex;
@@ -180,7 +183,7 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
           </button>;
         }) : <div className="theme-muted px-3 py-8 text-center text-[11px]">{emptyText}</div>}
       </div>
-      {(multiple || (clearable && selected.length > 0)) && <div className="theme-divider flex shrink-0 items-center justify-between border-t px-2.5 py-2">
+      {(multiple || (clearable && selected.length > 0)) && <div className="theme-divider flex shrink-0 flex-wrap items-center justify-between gap-1 border-t px-2 py-1.5">
         <span className="theme-muted font-mono text-[9px]">{multiple ? `已选 ${selected.length} 项` : "单选"}</span>
         <div className="flex items-center gap-1.5">
           {clearable && selected.length > 0 && <button type="button" onClick={onClear} className="theme-muted rounded px-2 py-1 text-[10px] hover:bg-[var(--surface-tint-strong)] hover:text-[var(--text)]">清空</button>}

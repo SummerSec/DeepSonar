@@ -60,6 +60,23 @@
 .filter-bar .project-search input { padding-inline: 36px 44px; }
 .project-search > svg { position: absolute; bottom: 14px; left: 12px; color: var(--text-muted); pointer-events: none; }
 .project-search > button { position: absolute; bottom: 0; right: 0; display: grid; place-items: center; width: 44px; height: 44px; cursor: pointer; }
+.searchable-select-popup-search label:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+/* 焦点由包含搜索图标的整行显示，不在输入框内再画一层。 */
+html[data-color-scheme] .searchable-select-popup .searchable-select-popup-search label input:not([type="checkbox"]):not([type="radio"]) {
+  outline: none;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0;
+}
+.searchable-select-popup { container-type: inline-size; }
+.searchable-select-popup .theme-divider button { white-space: nowrap; }
+@container (max-width: 12rem) {
+  .searchable-select-popup .theme-divider { justify-content: end; }
+  .searchable-select-popup .theme-divider > span { flex: 1 0 100%; }
+  .searchable-select-popup .theme-divider > div { flex-wrap: wrap; justify-content: end; }
+  .searchable-select-popup-search label { padding-inline: 6px; gap: 4px; }
+}
 .searchable-select-popup[aria-multiselectable=true] [role=option] { min-height: 40px; padding-block: 9px; border-radius: 10px; }
 .searchable-select-popup[aria-multiselectable=true] .theme-divider > span { font: 400 .8125rem/1.5 var(--font-sans); }
 .searchable-select-popup[aria-multiselectable=true] .theme-divider button { min-height: 34px; font-size: .875rem; border-radius: 9px; }

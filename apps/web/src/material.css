@@ -61,7 +61,7 @@ html[data-effect] :is(.command-panel, .searchable-select-popup, #material-menu) 
   transition: scale 320ms linear(0, .46 15%, .88 32%, 1.035 53%, 1), background-color 140ms var(--ease-decel), color 140ms var(--ease-decel);
 }
 @media (prefers-reduced-motion: no-preference) {
-  :is(.nav-item, .command-trigger, .primary-button, .secondary-button, .searchable-select-trigger, .trend-measures button, [data-glass] button):not(:disabled):active { scale: .97; transition-duration: 85ms; }
+  :is(.nav-item, .command-trigger, .primary-button, .secondary-button, .trend-measures button, [data-glass] button):not(:disabled, .searchable-select-trigger):active { scale: .97; transition-duration: 85ms; }
   html:not([data-effect="weak"]) [data-lit]::after {
     content: '';
     position: absolute;
