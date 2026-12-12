@@ -12,14 +12,23 @@ import {
   type BurpSearchLocation,
   type BurpStatusClass,
 } from "./burp-filter.js";
-import { TrafficAuditPolicyPatchSchema, TrafficDeleteBodySchema } from "./contract.js";
+import {
+  TrafficAuditAttachBodySchema,
+  TrafficAuditIngestBatchBodySchema,
+  TrafficAuditPolicyPatchSchema,
+  TrafficDeleteBodySchema,
+} from "./contract.js";
+import { addonLineToIngest } from "./capture-ingest.js";
+import { markTrafficAuditAttemptAttached, verifyTrafficAuditIngestToken } from "./ingest-auth.js";
 import {
   deleteTrafficEvidence,
   getProjectTrafficAuditPolicy,
   getTrafficEvidenceDetail,
+  ingestTrafficRecord,
   purgeExpiredTrafficEvidence,
   queryTrafficEvidence,
   readTrafficEvidenceRaw,
+  recordTrafficCaptureAlert,
   upsertProjectTrafficAuditPolicy,
   type TrafficQueryFilters,
 } from "./store.js";
@@ -324,5 +333,101 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       limit: typeof body.limit === "number" ? body.limit : 200,
       actorId: req.actor?.name ?? "admin",
     });
+  });
+
+  /**
+   * Internal sidecar-only handshake endpoint (#1484 Phase 2).
+   * Authenticated strictly via the short-lived per-Attempt token delivered only to the egress sidecar.
+   */
+  app.post("/internal/traffic-audit/v1/attempts/:attemptId/attach", async (req, reply) => {
+    const { attemptId } = req.params as { attemptId: string };
+    if (!isUuid(attemptId)) {
+      return reply.code(400).send({ error: "invalid attempt id", error_code: "INVALID_ID" });
+    }
+    const lease = verifyTrafficAuditIngestToken(attemptId, req.headers.authorization);
+    if (!lease) {
+      return reply.code(401).send({ error: "invalid or expired traffic audit ingest token", error_code: "INVALID_INGEST_TOKEN" });
+    }
+    const parsed = TrafficAuditAttachBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "invalid attach payload",
+        error_code: "INVALID_INPUT",
+        details: parsed.error.issues,
+      });
+    }
+    const updated = markTrafficAuditAttemptAttached(attemptId);
+    return {
+      ok: true,
+      attempt_id: attemptId,
+      attached: true,
+      attached_at: updated?.attachedAt ?? new Date().toISOString(),
+    };
+  });
+
+  /**
+   * Internal sidecar-only batch ingest endpoint (#1484 Phase 2).
+   * Scope (project/canvas/job/attempt) is forced from the verified Attempt lease, never trusted from body.
+   */
+  app.post("/internal/traffic-audit/v1/attempts/:attemptId/ingest", async (req, reply) => {
+    const { attemptId } = req.params as { attemptId: string };
+    if (!isUuid(attemptId)) {
+      return reply.code(400).send({ error: "invalid attempt id", error_code: "INVALID_ID" });
+    }
+    const lease = verifyTrafficAuditIngestToken(attemptId, req.headers.authorization);
+    if (!lease) {
+      return reply.code(401).send({ error: "invalid or expired traffic audit ingest token", error_code: "INVALID_INGEST_TOKEN" });
+    }
+    const parsed = TrafficAuditIngestBatchBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "invalid ingest payload",
+        error_code: "INVALID_INPUT",
+        details: parsed.error.issues,
+      });
+    }
+    const scope = {
+      projectId: lease.projectId,
+      canvasId: lease.canvasId,
+      jobId: lease.jobId,
+      attemptId: lease.attemptId,
+    };
+    let ingested = 0;
+    let skipped = 0;
+    for (const rawItem of parsed.data.records) {
+      const recordInput = addonLineToIngest(rawItem, scope);
+      if (!recordInput) {
+        skipped += 1;
+        continue;
+      }
+      if (!recordInput.agentInstanceId && lease.agentInstanceId) {
+        recordInput.agentInstanceId = lease.agentInstanceId;
+      }
+      if ((!recordInput.agentRole || recordInput.agentRole === "unknown") && lease.agentRole) {
+        recordInput.agentRole = lease.agentRole;
+      }
+      await ingestTrafficRecord(recordInput, { maxBytesPerAttempt: lease.maxBytes });
+      ingested += 1;
+    }
+    markTrafficAuditAttemptAttached(attemptId, ingested);
+    let droppedRecorded = 0;
+    if ((parsed.data.dropped_delta && parsed.data.dropped_delta > 0) || parsed.data.alert_code) {
+      droppedRecorded = parsed.data.dropped_delta ?? 0;
+      await recordTrafficCaptureAlert({
+        jobId: lease.jobId,
+        attemptId: lease.attemptId,
+        status: parsed.data.session_status ?? "incomplete",
+        alertCode: parsed.data.alert_code ?? "shipper_dropped",
+        alertMessage: parsed.data.alert_message ?? `sidecar dropped ${droppedRecorded} traffic record(s)`,
+        recordsDroppedDelta: droppedRecorded,
+      });
+    }
+    return {
+      ok: true,
+      attempt_id: attemptId,
+      ingested,
+      skipped,
+      dropped_recorded: droppedRecorded,
+    };
   });
 }

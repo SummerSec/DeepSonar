@@ -359,8 +359,8 @@ const EXEMPT = new Set([
   "/terminal-ws",
 ]);
 
-/** 前缀豁免：Gateway 与 Job-scoped Control API 各自使用独立短期 token 自鉴权。 */
-const EXEMPT_PREFIXES = ["/gateway", "/control/v1/jobs"];
+/** 前缀豁免：Gateway、Job-scoped Control API 与内部流量审计回传各自使用独立短期 token 自鉴权。 */
+const EXEMPT_PREFIXES = ["/gateway", "/control/v1/jobs", "/internal/traffic-audit/v1"];
 
 function isExempt(routeUrl: string, rawPath: string): boolean {
   if (EXEMPT.has(routeUrl) || EXEMPT.has(rawPath)) return true;

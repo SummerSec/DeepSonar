@@ -1,10 +1,15 @@
 #!/bin/sh
-# Load the baked traffic-audit addon only when this sidecar has a capture dir.
+# Load the baked traffic-audit addon when transparent auditing or explicit capture is enabled.
 # Official mitmdump always loads /var/egress/mitmscripts/system.py via -s.
 # OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT is not in the upstream allowlist.
 set -eu
 addon=/var/egress/mitmscripts/deepsonar_traffic_audit_addon.py
-if [ -n "${DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR:-}" ] && [ -f "$addon" ]; then
+if [ -f "$addon" ] && {
+  [ -n "${DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR:-}" ] ||
+  [ -n "${DEEPSONAR_TRAFFIC_AUDIT_INGEST_URL:-}" ] ||
+  [ -n "${DEEPSONAR_TRAFFIC_AUDIT_CONFIG_PATH:-}" ] ||
+  [ "${OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT:-}" = "true" ];
+}; then
   set -- "$@" -s "$addon"
 fi
 exec /usr/local/bin/mitmdump-real "$@"

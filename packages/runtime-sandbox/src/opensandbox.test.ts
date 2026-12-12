@@ -1422,6 +1422,7 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
   assert.equal(scopeOnly.env.DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE, "hub-1");
 
   // Explicit decryption authorization enables official transparent mitmproxy without disabling TLS verification.
+  // Phase 2 (#1546): ingestToken and ingestUrl MUST stay sidecar-only and never leak into sandbox create env/metadata.
   const authorized = mapOpenSandboxCreateInput({
     ...base,
     network: "egress",
@@ -1432,6 +1433,8 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
       platformHosts: ["scheduler.internal", "deepsonar-gateway-proxy"],
       agentInstanceId: "worker-sub-1",
       agentRole: "audit",
+      ingestUrl: "http://deepsonar-gateway-proxy:3100/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+      ingestToken: "ds_ta_secret_never_in_sandbox_env",
     },
   });
   assert.equal(authorized.metadata["deepsonar.traffic_decrypt"], "true");
@@ -1442,4 +1445,164 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
     "/var/lib/opensandbox/traffic-audit/22222222-2222-4222-8222-222222222222",
   );
   assert.equal(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE, undefined);
+  assert.ok(!JSON.stringify(authorized.env).includes("ds_ta_secret_never_in_sandbox_env"));
+  assert.ok(!JSON.stringify(authorized.metadata).includes("ds_ta_secret_never_in_sandbox_env"));
+});
+
+test("#1546 Phase 2 delivers sidecar-only 0600 ingest config via stdin and never leaks secrets on delivery failure", async () => {
+  const {
+    TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE,
+    buildSidecarTrafficAuditConfigPayload,
+    injectTrafficAuditConfigToDockerSidecar,
+    injectTrafficAuditConfigToKubernetesSidecar,
+    openSandboxEgressDockerContainerName,
+    trafficAuditSidecarInjectCommand,
+  } = await import("./traffic-audit-sidecar.js");
+
+  const secretToken = "ds_ta_sidecar_only_token_super_secret";
+  const ingestUrl = "http://deepsonar-gateway-proxy:3100/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222";
+  const payload = buildSidecarTrafficAuditConfigPayload({
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    trafficAudit: {
+      enabled: true,
+      allowTlsDecryption: true,
+      maxBytes: 32768,
+      platformHosts: ["deepsonar-gateway-proxy"],
+      agentInstanceId: "audit:11111111:22222222",
+      agentRole: "audit",
+      ingestUrl,
+      ingestToken: secretToken,
+    },
+  });
+  assert.ok(payload);
+  const payloadJson = JSON.stringify(payload);
+  const payloadB64 = Buffer.from(payloadJson, "utf8").toString("base64");
+  assert.equal(openSandboxEgressDockerContainerName("sbx-42"), "sandbox-egress-sbx-42");
+
+  // Command string must never carry token, base64(payload), or ingest URL; payload goes strictly via stdin.
+  const cmd = trafficAuditSidecarInjectCommand({ hostname: "deepsonar-gateway-proxy", ip: "172.18.0.5" });
+  assert.match(cmd, /chmod 0600/);
+  assert.match(cmd, /cat > \/run\/deepsonar-traffic-audit\/ingest\.json\.tmp/);
+  assert.match(cmd, /172\.18\.0\.5/);
+  assert.ok(!cmd.includes(secretToken));
+  assert.ok(!cmd.includes(payloadB64));
+  assert.ok(!cmd.includes(ingestUrl));
+
+  const dockerCalls: Array<{ args: string[]; stdin: string }> = [];
+  const dockerRes = await injectTrafficAuditConfigToDockerSidecar({
+    sandboxId: "sbx-42",
+    payload,
+    gatewayBind: { hostname: "deepsonar-gateway-proxy", ip: "172.18.0.5" },
+    execWithStdin: async (args, stdin) => {
+      dockerCalls.push({ args, stdin });
+    },
+  });
+  assert.equal(dockerRes.exitCode, 0);
+  assert.equal(dockerCalls.length, 1);
+  assert.deepEqual(dockerCalls[0].args.slice(0, 5), ["exec", "-i", "-u", "0:0", "sandbox-egress-sbx-42"]);
+  assert.ok(!dockerCalls[0].args.join(" ").includes(secretToken));
+  assert.ok(!dockerCalls[0].args.join(" ").includes(payloadB64));
+  assert.equal(dockerCalls[0].stdin, payloadJson);
+
+  // Underlying docker error containing token/base64/URL must be scrubbed to fixed errorCode.
+  const dockerFail = await injectTrafficAuditConfigToDockerSidecar({
+    sandboxId: "sbx-42",
+    payload,
+    execWithStdin: async () => {
+      throw new Error(`docker exec failed token=${secretToken} b64=${payloadB64} url=${ingestUrl}`);
+    },
+  });
+  assert.equal(dockerFail.exitCode, 1);
+  assert.equal(dockerFail.errorCode, TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE);
+  const dockerFailText = JSON.stringify(dockerFail);
+  assert.ok(!dockerFailText.includes(secretToken));
+  assert.ok(!dockerFailText.includes(payloadB64));
+  assert.ok(!dockerFailText.includes(ingestUrl));
+
+  const kubectlGetCalls: string[][] = [];
+  const kubectlStdinCalls: Array<{ args: string[]; stdin: string }> = [];
+  const k8sRes = await injectTrafficAuditConfigToKubernetesSidecar({
+    sandboxId: "sbx-99",
+    payload,
+    namespace: "deepsonar-opensandbox",
+    kubectl: async (args) => {
+      kubectlGetCalls.push(args);
+      return "pod-sbx-99";
+    },
+    kubectlWithStdin: async (args, stdin) => {
+      kubectlStdinCalls.push({ args, stdin });
+    },
+  });
+  assert.equal(k8sRes.exitCode, 0);
+  assert.equal(kubectlGetCalls.length, 1);
+  assert.equal(kubectlStdinCalls.length, 1);
+  assert.deepEqual(kubectlStdinCalls[0].args.slice(0, 7), ["exec", "-i", "-n", "deepsonar-opensandbox", "pod-sbx-99", "-c", "egress"]);
+  assert.ok(!kubectlStdinCalls[0].args.join(" ").includes(secretToken));
+  assert.equal(kubectlStdinCalls[0].stdin, payloadJson);
+
+  // Underlying kubectl error containing token/base64/URL must be scrubbed to fixed errorCode.
+  const k8sFail = await injectTrafficAuditConfigToKubernetesSidecar({
+    sandboxId: "sbx-99",
+    payload,
+    namespace: "deepsonar-opensandbox",
+    kubectl: async () => "pod-sbx-99",
+    kubectlWithStdin: async () => {
+      throw new Error(`kubectl exec stderr token=${secretToken} b64=${payloadB64} url=${ingestUrl}`);
+    },
+  });
+  assert.equal(k8sFail.exitCode, 1);
+  assert.equal(k8sFail.errorCode, TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE);
+  const k8sFailText = JSON.stringify(k8sFail);
+  assert.ok(!k8sFailText.includes(secretToken));
+  assert.ok(!k8sFailText.includes(payloadB64));
+  assert.ok(!k8sFailText.includes(ingestUrl));
+
+  // Runner provision() failure path must not abort the Job and warn log must contain only safe fixed fields.
+  const warns: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(" ")); };
+  try {
+    const session = fakeSession("sbx-warn-test");
+    const runner = new OpenSandboxRunner(
+      {
+        async create() { return session; },
+        async connect() { return session; },
+        async list() { return []; },
+        async destroy() {},
+      },
+      { bind: async () => ({ hostname: "deepsonar-gateway-proxy", ip: "172.18.0.5" }) },
+      {
+        injectGatewayHosts: async () => ({ method: "docker-exec", exitCode: 0, uid: 0, gid: 0, stdout: "", stderr: "" }),
+        injectTrafficAuditSidecar: async () => {
+          throw new Error(`raw failure leaked token=${secretToken} b64=${payloadB64} url=${ingestUrl}`);
+        },
+      },
+    );
+    const handle = await runner.provision({
+      jobId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      image: "ghcr.io/summersec/deepsonar-agent@sha256:" + "a".repeat(64),
+      network: "egress",
+      gatewayUpstreamUrl: "http://127.0.0.1:3100/gateway",
+      limits: { cpu: 1, memoryMiB: 512, pidsLimit: 128 },
+      trafficAudit: {
+        enabled: true,
+        allowTlsDecryption: true,
+        maxBytes: 32768,
+        ingestUrl,
+        ingestToken: secretToken,
+      },
+    });
+    assert.equal(handle.sandboxId, "sbx-warn-test");
+    assert.equal(warns.length, 1);
+    assert.match(warns[0], /code=traffic_audit_sidecar_config_delivery_failed/);
+    assert.match(warns[0], /exit=1/);
+    assert.match(warns[0], /sandbox=sbx-warn-test/);
+    assert.ok(!warns[0].includes(secretToken));
+    assert.ok(!warns[0].includes(payloadB64));
+    assert.ok(!warns[0].includes(ingestUrl));
+  } finally {
+    console.warn = origWarn;
+  }
 });

@@ -1,7 +1,8 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { sql } from "../../db.js";
-import type { CaptureStatus, IngestTrafficRecordInput, RawTrafficPayload, TrafficClass, TrafficProtocol } from "./contract.js";
+import { DnsEvidenceSchema, type CaptureStatus, type IngestTrafficRecordInput, type RawTrafficPayload, type TrafficClass, type TrafficProtocol } from "./contract.js";
+import { isTrafficAuditAttemptAttached, revokeTrafficAuditIngestToken } from "./ingest-auth.js";
 import { finalizeTrafficCaptureSession, ingestTrafficRecord } from "./store.js";
 
 const CLASSES = new Set(["target", "platform_control", "model_gateway", "dns", "other"]);
@@ -23,6 +24,9 @@ export function addonLineToIngest(
   if (!CLASSES.has(trafficClass) || !PROTOCOLS.has(protocol) || !STATUSES.has(captureStatus)) return null;
   const seq = Number(row.seq);
   if (!Number.isInteger(seq) || seq < 0) return null;
+  const parsedDns = row.dns_evidence && typeof row.dns_evidence === "object"
+    ? DnsEvidenceSchema.safeParse(row.dns_evidence)
+    : null;
   return {
     projectId: scope.projectId,
     canvasId: scope.canvasId,
@@ -44,9 +48,14 @@ export function addonLineToIngest(
     pathEvidence: row.path_evidence && typeof row.path_evidence === "object"
       ? row.path_evidence as IngestTrafficRecordInput["pathEvidence"]
       : undefined,
+    dnsEvidence: parsedDns?.success ? parsedDns.data : null,
     summary: row.summary && typeof row.summary === "object" ? row.summary as Record<string, unknown> : {},
     observedAt: typeof row.observed_at === "string" ? row.observed_at : undefined,
-    rawPayload: row.rawPayload && typeof row.rawPayload === "object" ? row.rawPayload as RawTrafficPayload : null,
+    rawPayload: row.rawPayload && typeof row.rawPayload === "object"
+      ? row.rawPayload as RawTrafficPayload
+      : row.raw_payload && typeof row.raw_payload === "object"
+        ? row.raw_payload as RawTrafficPayload
+        : null,
   };
 }
 
@@ -137,16 +146,22 @@ export async function captureAttemptAttached(root: string, attemptId: string): P
   }
 }
 
-/** Ingest a shared capture directory, then close the Attempt session. Errors stay off the Job path. */
+/** Ingest any shared capture directory, close the Attempt session, and revoke the short-lived sidecar token. */
 export async function closeTrafficAuditAttempt(jobId: string, attemptId: string): Promise<void> {
-  const captureDir = process.env.DEEPSONAR_TRAFFIC_AUDIT_CAPTURE_DIR;
-  const attached = captureDir ? await captureAttemptAttached(captureDir, attemptId) : false;
-  if (attached && captureDir) {
-    await ingestTrafficAuditCaptureDir(captureDir, attemptId).catch((error) => {
-      console.error(`[traffic-audit] ingest failed ${jobId}:`, error);
+  try {
+    const captureDir = process.env.DEEPSONAR_TRAFFIC_AUDIT_CAPTURE_DIR;
+    const dirAttached = captureDir ? await captureAttemptAttached(captureDir, attemptId) : false;
+    const pushAttached = isTrafficAuditAttemptAttached(attemptId);
+    const attached = pushAttached || dirAttached;
+    if (dirAttached && captureDir) {
+      await ingestTrafficAuditCaptureDir(captureDir, attemptId).catch((error) => {
+        console.error(`[traffic-audit] ingest failed ${jobId}:`, error);
+      });
+    }
+    await finalizeTrafficCaptureSession(jobId, attemptId, undefined, attached).catch((error) => {
+      console.error(`[traffic-audit] session close failed ${jobId}:`, error);
     });
+  } finally {
+    revokeTrafficAuditIngestToken(attemptId);
   }
-  await finalizeTrafficCaptureSession(jobId, attemptId, undefined, attached).catch((error) => {
-    console.error(`[traffic-audit] session close failed ${jobId}:`, error);
-  });
 }

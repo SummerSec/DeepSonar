@@ -234,6 +234,8 @@ POST /imports
 POST /imports/:id/apply
 POST /imports/:id/cancel
 POST /imports/:id/preview
+POST /internal/traffic-audit/v1/attempts/:attemptId/attach
+POST /internal/traffic-audit/v1/attempts/:attemptId/ingest
 POST /jobs
 POST /jobs/:id/cancel
 POST /jobs/:id/continuations

@@ -255,3 +255,17 @@ export function resolveAttribution(
     attributionStatus: requestedStatus ?? "verified",
   };
 }
+
+export const TrafficAuditAttachBodySchema = z.object({
+  sidecar_id: z.string().trim().min(1).max(200).optional(),
+  capture_mode: z.enum(CAPTURE_MODES).optional(),
+  started_at: z.string().trim().min(1).max(64).optional(),
+}).strict();
+
+export const TrafficAuditIngestBatchBodySchema = z.object({
+  records: z.array(z.record(z.string(), z.unknown())).max(100).default([]),
+  dropped_delta: z.number().int().min(0).max(1_000_000).optional(),
+  alert_code: z.string().trim().min(1).max(120).optional(),
+  alert_message: z.string().trim().min(1).max(1000).optional(),
+  session_status: z.enum(["incomplete", "failed", "storage_full", "restarted"]).optional(),
+}).strict();

@@ -16,14 +16,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import hashlib
 from http import HTTPStatus
 import json
 import os
 import secrets
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 def _parse_hosts(raw: str | None) -> set[str]:
     if not raw:
@@ -81,6 +86,13 @@ _MAX_IMPERSONATED_BODY_BYTES = 16 * 1024 * 1024
 _BRIDGE_TOKEN_HEADER = "x-deepsonar-bridge-token"
 _BRIDGE_PATH_PREFIX = "/_deepsonar_stream/"
 _BRIDGE_CLAIM_TTL_S = 15.0
+_INTERNAL_INGEST_PATH_PREFIX = "/internal/traffic-audit/v1/"
+_DEFAULT_SIDECAR_CONFIG_PATH = "/run/deepsonar-traffic-audit/ingest.json"
+_SHIPPER_MAX_QUEUE = 2000
+_SHIPPER_BATCH_SIZE = 20
+_SHIPPER_POLL_INTERVAL_S = 0.2
+_SHIPPER_HTTP_TIMEOUT_S = 10.0
+_SHIPPER_RETRY_DELAYS_S = (0.1, 0.3, 0.7)
 _STREAMING_CONTENT_TYPES = (
     "text/event-stream",
     "application/x-ndjson",
@@ -587,6 +599,329 @@ async def forward_with_tls_impersonation(
     )
 
 
+_DNS_RCODES = {
+    0: "NOERROR",
+    1: "FORMERR",
+    2: "SERVFAIL",
+    3: "NXDOMAIN",
+    4: "NOTIMP",
+    5: "REFUSED",
+}
+_DNS_QTYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 65: "HTTPS"}
+_TRANSPORT_SAMPLE_MAX_BYTES = 4096
+
+
+def parse_egress_trace_line(line: str) -> dict[str, Any] | None:
+    """Parse one plain-text line from OpenSandbox `egress-trace -no-color` into normalized metadata."""
+    text = (line or "").strip()
+    if not text:
+        return None
+    parts = text.split()
+    if len(parts) < 3:
+        return None
+    kind = parts[1].upper()
+    if kind == "FLOW":
+        endpoint = parts[2]
+        host = endpoint
+        port: int | None = None
+        if endpoint.startswith("[") and "]:" in endpoint:
+            h, p = endpoint[1:].rsplit("]:", 1)
+            host = h
+            port = int(p) if p.isdigit() else None
+        elif ":" in endpoint:
+            h, p = endpoint.rsplit(":", 1)
+            host = h
+            port = int(p) if p.isdigit() else None
+        state = parts[3] if len(parts) > 3 else ""
+        detail = " ".join(parts[4:]) if len(parts) > 4 else ""
+        return {
+            "event": "flow",
+            "target_host": host,
+            "target_port": port,
+            "state": state,
+            "detail": detail,
+            "protocol": "doh_dot" if port == 853 else "tcp",
+        }
+    if kind in ("LEASE+", "DENY"):
+        detail = " ".join(parts[2:])
+        return {
+            "event": "lease" if kind == "LEASE+" else "deny",
+            "detail": detail,
+        }
+    return None
+
+
+class _SchedulerIngestShipper:
+    """Non-blocking background shipper that hot-loads sidecar ingest.json and pushes batches to Scheduler."""
+
+    def __init__(
+        self,
+        *,
+        ingest_url: str | None = None,
+        ingest_token: str | None = None,
+        config_path: str | None = None,
+        on_config: Callable[[dict[str, Any]], None] | None = None,
+        max_queue: int = _SHIPPER_MAX_QUEUE,
+        batch_size: int = _SHIPPER_BATCH_SIZE,
+        poll_interval_s: float = _SHIPPER_POLL_INTERVAL_S,
+        retry_delays_s: tuple[float, ...] = _SHIPPER_RETRY_DELAYS_S,
+        http_timeout_s: float = _SHIPPER_HTTP_TIMEOUT_S,
+    ) -> None:
+        self._ingest_url = (ingest_url or "").strip().rstrip("/") or None
+        self._ingest_token = (ingest_token or "").strip() or None
+        self._config_path = Path(config_path) if config_path else None
+        self._on_config = on_config
+        self._max_queue = max(1, max_queue)
+        self._batch_size = max(1, batch_size)
+        self._poll_interval_s = max(0.02, poll_interval_s)
+        self._retry_delays_s = retry_delays_s
+        self._http_timeout_s = http_timeout_s
+
+        self._lock = threading.Lock()
+        self._wakeup = threading.Event()
+        self._stop = threading.Event()
+        self._drained = threading.Event()
+        self._drained.set()
+        self._queue: deque[dict[str, Any]] = deque()
+        self._pending_dropped = 0
+        self._total_dropped = 0
+        self._total_shipped = 0
+        self._last_error: str | None = None
+        self._attached = False
+        self._revoked = False
+        self._config_loaded = bool(self._ingest_url and self._ingest_token)
+        self._parsed_host_port: tuple[str, int | None] | None = self._extract_host_port(self._ingest_url)
+        self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _extract_host_port(url: str | None) -> tuple[str, int | None] | None:
+        if not url:
+            return None
+        try:
+            parsed = urllib.parse.urlparse(url)
+            if parsed.hostname:
+                return (parsed.hostname.lower(), parsed.port)
+        except Exception:
+            pass
+        return None
+
+    def matches_ingest_endpoint(self, host: str | None, port: int | None, path: str | None) -> bool:
+        p = str(path or "")
+        if p.startswith(_INTERNAL_INGEST_PATH_PREFIX):
+            return True
+        with self._lock:
+            target = self._parsed_host_port
+        if target is None or not host:
+            return False
+        return host.strip().lower() == target[0] and (target[1] is None or port == target[1]) and _INTERNAL_INGEST_PATH_PREFIX in p
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run_loop, name="deepsonar-traffic-shipper", daemon=True)
+            self._thread.start()
+
+    def enqueue(self, record: dict[str, Any], raw_payload: dict[str, Any] | None = None) -> None:
+        item = dict(record)
+        item.pop("blob_path", None)
+        if raw_payload is not None:
+            item["raw_payload"] = raw_payload
+        with self._lock:
+            if len(self._queue) >= self._max_queue:
+                self._pending_dropped += 1
+                self._total_dropped += 1
+                self._last_error = "shipper_queue_full"
+            else:
+                self._queue.append(item)
+                self._drained.clear()
+        self._wakeup.set()
+
+    def flush(self, timeout_s: float = 3.0) -> bool:
+        self._wakeup.set()
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        while time.monotonic() < deadline:
+            with self._lock:
+                done = self._revoked or (not self._queue and self._pending_dropped == 0 and (self._attached or not self._config_loaded))
+            if done:
+                return True
+            self._drained.wait(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
+        with self._lock:
+            return not self._queue and self._pending_dropped == 0
+
+    def close(self, flush_timeout_s: float = 3.0) -> None:
+        self.flush(timeout_s=flush_timeout_s)
+        self._stop.set()
+        self._wakeup.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.5, flush_timeout_s))
+
+    def _try_load_config_file(self) -> bool:
+        if self._config_loaded or self._config_path is None:
+            return self._config_loaded
+        try:
+            if not self._config_path.is_file():
+                return False
+            data = json.loads(self._config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        url = str(data.get("ingest_url") or "").strip().rstrip("/")
+        token = str(data.get("ingest_token") or "").strip()
+        if not url or not token:
+            return False
+        with self._lock:
+            self._ingest_url = url
+            self._ingest_token = token
+            self._parsed_host_port = self._extract_host_port(url)
+            self._config_loaded = True
+            # Backfill identity fields for any records buffered before ingest.json arrived.
+            for queued in self._queue:
+                if not queued.get("job_id") and data.get("job_id"):
+                    queued["job_id"] = str(data["job_id"])
+                if not queued.get("attempt_id") and data.get("attempt_id"):
+                    queued["attempt_id"] = str(data["attempt_id"])
+                if not queued.get("agent_instance_id") and data.get("agent_instance_id"):
+                    queued["agent_instance_id"] = str(data["agent_instance_id"])
+                    queued["attribution_status"] = "verified"
+                if (not queued.get("agent_role") or queued.get("agent_role") == "unknown") and data.get("agent_role"):
+                    queued["agent_role"] = str(data["agent_role"])
+        if self._on_config is not None:
+            try:
+                self._on_config(data)
+            except Exception:
+                pass
+        return True
+
+    def _post_json(self, suffix: str, body: dict[str, Any]) -> tuple[bool, bool, str | None]:
+        with self._lock:
+            base_url = self._ingest_url
+            token = self._ingest_token
+        if not base_url or not token:
+            return False, False, "missing_config"
+        url = f"{base_url}/{suffix.lstrip('/')}"
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        # Bypass any proxy env vars when calling the internal Scheduler/gateway endpoint.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        last_err: str | None = None
+        for attempt in range(len(self._retry_delays_s) + 1):
+            req = urllib.request.Request(
+                url,
+                data=raw,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+            try:
+                with opener.open(req, timeout=self._http_timeout_s) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    if 200 <= status < 300:
+                        return True, False, None
+                    last_err = f"http_{status}"
+                    if status in (401, 403):
+                        return False, True, last_err
+                    if 400 <= status < 500:
+                        return False, False, last_err
+            except urllib.error.HTTPError as exc:
+                last_err = f"http_{exc.code}"
+                if exc.code in (401, 403):
+                    return False, True, last_err
+                if 400 <= exc.code < 500:
+                    return False, False, last_err
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}:{exc}"
+            if attempt < len(self._retry_delays_s) and not self._stop.is_set():
+                time.sleep(self._retry_delays_s[attempt])
+        return False, False, last_err
+
+    def _send_attach(self) -> None:
+        if self._attached or self._revoked:
+            return
+        ok, revoked, err = self._post_json(
+            "attach",
+            {
+                "sidecar_id": os.environ.get("OPENSANDBOX_EGRESS_SANDBOX_ID") or "local-sidecar",
+                "capture_mode": "mitmproxy_transparent"
+                if os.environ.get("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT") == "true"
+                else "metadata_only",
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+        )
+        with self._lock:
+            if ok:
+                self._attached = True
+            elif revoked:
+                self._revoked = True
+                self._last_error = err
+            else:
+                self._last_error = err
+
+    def _drain_once(self) -> bool:
+        if not self._try_load_config_file():
+            return False
+        with self._lock:
+            if self._revoked:
+                self._drained.set()
+                return False
+        if not self._attached:
+            self._send_attach()
+        with self._lock:
+            if self._revoked:
+                self._drained.set()
+                return False
+            if not self._queue and self._pending_dropped == 0:
+                self._drained.set()
+                return False
+            batch: list[dict[str, Any]] = []
+            while self._queue and len(batch) < self._batch_size:
+                batch.append(self._queue.popleft())
+            dropped_delta = self._pending_dropped
+            self._pending_dropped = 0
+            err_msg = self._last_error
+
+        payload: dict[str, Any] = {"records": batch}
+        if dropped_delta > 0:
+            payload["dropped_delta"] = dropped_delta
+            payload["alert_code"] = "shipper_dropped"
+            payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
+            payload["session_status"] = "incomplete"
+
+        ok, revoked, err = self._post_json("ingest", payload)
+        with self._lock:
+            if ok:
+                self._attached = True
+                self._total_shipped += len(batch)
+                if not self._queue and self._pending_dropped == 0:
+                    self._drained.set()
+                return bool(self._queue)
+            if revoked:
+                self._revoked = True
+                self._last_error = err
+                self._drained.set()
+                return False
+            self._pending_dropped += dropped_delta + len(batch)
+            self._total_dropped += len(batch)
+            self._last_error = err or "shipper_post_failed"
+            self._drained.set()
+            return False
+
+    def _run_loop(self) -> None:
+        while not self._stop.is_set():
+            did_work = self._drain_once()
+            if did_work:
+                continue
+            self._wakeup.wait(timeout=self._poll_interval_s)
+            self._wakeup.clear()
+        # Final best-effort drain on shutdown.
+        while self._drain_once():
+            pass
+
+
 class DeepSonarTrafficAuditAddon:
     def __init__(
         self,
@@ -600,14 +935,37 @@ class DeepSonarTrafficAuditAddon:
         agent_role: str | None = None,
         response_factory: Any = None,
         async_session_factory: Any = None,
+        ingest_url: str | None = None,
+        ingest_token: str | None = None,
+        ingest_config_path: str | None = None,
+        shipper_max_queue: int = _SHIPPER_MAX_QUEUE,
+        shipper_poll_interval_s: float = _SHIPPER_POLL_INTERVAL_S,
+        shipper_retry_delays_s: tuple[float, ...] = _SHIPPER_RETRY_DELAYS_S,
     ) -> None:
         self._response_factory = response_factory
         self._async_session_factory = async_session_factory
         self._stream_bridge = _LoopbackStreamBridge()
-        self._capture_enabled = output_dir is not None or bool(os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR"))
-        self.output_dir = Path(
-            output_dir or os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR", "/tmp/deepsonar-traffic-audit")
+        env_out_dir = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR")
+        env_ingest_url = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_INGEST_URL")
+        env_ingest_token = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_INGEST_TOKEN")
+        env_cfg_path = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_CONFIG_PATH")
+        transparent_enabled = os.environ.get("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT") == "true"
+
+        resolved_ingest_url = ingest_url or env_ingest_url
+        resolved_ingest_token = ingest_token or env_ingest_token
+        resolved_cfg_path = (
+            ingest_config_path
+            or env_cfg_path
+            or (_DEFAULT_SIDECAR_CONFIG_PATH if transparent_enabled else None)
         )
+        self._capture_enabled = (
+            output_dir is not None
+            or bool(env_out_dir)
+            or bool(resolved_ingest_url)
+            or bool(resolved_cfg_path)
+            or transparent_enabled
+        )
+        self.output_dir = Path(output_dir or env_out_dir or "/tmp/deepsonar-traffic-audit")
         if self._capture_enabled:
             self.output_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.output_dir / "records.ndjson"
@@ -637,6 +995,48 @@ class DeepSonarTrafficAuditAddon:
         )
         self.agent_role = agent_role or os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE", "unknown")
 
+        self._shipper: _SchedulerIngestShipper | None = None
+        if self._capture_enabled and (resolved_ingest_url or resolved_cfg_path):
+            self._shipper = _SchedulerIngestShipper(
+                ingest_url=resolved_ingest_url,
+                ingest_token=resolved_ingest_token,
+                config_path=resolved_cfg_path,
+                on_config=self._apply_sidecar_config,
+                max_queue=shipper_max_queue,
+                poll_interval_s=shipper_poll_interval_s,
+                retry_delays_s=shipper_retry_delays_s,
+            )
+            self._shipper.start()
+
+    def _apply_sidecar_config(self, cfg: dict[str, Any]) -> None:
+        if cfg.get("job_id"):
+            self.job_id = str(cfg["job_id"])
+        if cfg.get("attempt_id"):
+            self.attempt_id = str(cfg["attempt_id"])
+        if cfg.get("agent_instance_id") is not None:
+            self.agent_instance_id = str(cfg["agent_instance_id"]) or None
+        if cfg.get("agent_role"):
+            self.agent_role = str(cfg["agent_role"])
+        raw_max = cfg.get("max_bytes")
+        if isinstance(raw_max, int) and raw_max >= 1024:
+            self.max_bytes = raw_max
+        hosts = cfg.get("platform_hosts")
+        if isinstance(hosts, list):
+            for h in hosts:
+                s = str(h).strip().lower()
+                if s:
+                    self.control_hosts.add(s)
+
+    def _is_internal_ingest_request(self, req: Any) -> bool:
+        path = str(getattr(req, "path", "") or "")
+        if path.startswith(_INTERNAL_INGEST_PATH_PREFIX):
+            return True
+        if self._shipper is None:
+            return False
+        host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
+        port = getattr(req, "port", None)
+        return self._shipper.matches_ingest_endpoint(host, port, path)
+
     def _persist_blob(self, payload: dict[str, Any]) -> tuple[str | None, int, str | None, bool]:
         if not self._capture_enabled:
             return None, 0, None, False
@@ -651,13 +1051,20 @@ class DeepSonarTrafficAuditAddon:
         self.bytes_written += len(raw)
         return digest, len(raw), str(blob_file), False
 
-    def _append_record(self, record: dict[str, Any]) -> dict[str, Any]:
+    def _append_record(
+        self,
+        record: dict[str, Any],
+        *,
+        raw_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         record["seq"] = self.seq
         self.seq += 1
         if not self._capture_enabled:
             return record
         with self.manifest_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        if self._shipper is not None:
+            self._shipper.enqueue(record, raw_payload=raw_payload)
         return record
 
     def _base_record(
@@ -798,6 +1205,8 @@ class DeepSonarTrafficAuditAddon:
         if not self._capture_enabled:
             return None
         req = flow.request
+        if self._is_internal_ingest_request(req):
+            return None
         resp = getattr(flow, "response", None)
         meta = _flow_meta(flow)
         meta["deepsonar_recorded"] = True
@@ -828,7 +1237,20 @@ class DeepSonarTrafficAuditAddon:
             if k.lower() == "content-type":
                 content_type = v.lower()
                 break
-        protocol = "sse" if "text/event-stream" in content_type else ("https" if scheme == "https" else "http")
+        req_ct = _header_get(req_headers, "content-type").lower()
+        req_accept = _header_get(req_headers, "accept").lower()
+        is_doh = (
+            "application/dns-message" in content_type
+            or "application/dns-message" in req_ct
+            or "application/dns-message" in req_accept
+        )
+        if is_doh:
+            protocol = "doh_dot"
+            traffic_class = "dns"
+        elif "text/event-stream" in content_type:
+            protocol = "sse"
+        else:
+            protocol = "https" if scheme == "https" else "http"
         via_upstream = bool(os.environ.get("OPENSANDBOX_EGRESS_UPSTREAM_PROXY"))
         if isinstance(orig, dict):
             peer_ip = meta.get("deepsonar_primary_ip")
@@ -868,7 +1290,7 @@ class DeepSonarTrafficAuditAddon:
             resp_raw = (getattr(resp, "raw_content", b"") or b"") if resp is not None else b""
 
         payload = {
-            "kind": protocol,
+            "kind": "dns" if is_doh else protocol,
             "request": {
                 "method": req_method,
                 "url": req_url,
@@ -883,6 +1305,19 @@ class DeepSonarTrafficAuditAddon:
                 "body_base64": base64.b64encode(resp_raw).decode("ascii"),
             },
         }
+        dns_evidence: dict[str, Any] | None = None
+        if is_doh:
+            dns_evidence = {
+                "query_name": host or "unknown",
+                "query_type": "DOH",
+                "resolver": f"{host}:{port}" if host and port else (host or None),
+                "transport": "doh",
+                "rcode": str(getattr(resp, "status_code", "UNKNOWN")) if resp is not None else "ERROR",
+                "answers": [],
+                "encrypted": True,
+                "error": visibility_reason,
+            }
+            payload["dns"] = dns_evidence
         sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
         if truncated:
             capture_status = "truncated"
@@ -908,6 +1343,7 @@ class DeepSonarTrafficAuditAddon:
             "blob_bytes": blob_bytes,
             "blob_path": blob_path,
             "tls_profile": meta.get("deepsonar_tls_profile"),
+            **({"dns_evidence": dns_evidence} if dns_evidence is not None else {}),
             "summary": {
                 "request_bytes": len(req_raw),
                 "response_bytes": len(resp_raw),
@@ -916,7 +1352,7 @@ class DeepSonarTrafficAuditAddon:
                 "streaming": bool(meta.get("deepsonar_streaming")),
             },
         })
-        return self._append_record(rec)
+        return self._append_record(rec, raw_payload=None if truncated else payload)
 
     def running(self) -> None:
         if not self._capture_enabled:
@@ -973,6 +1409,8 @@ class DeepSonarTrafficAuditAddon:
     async def request(self, flow: Any) -> None:
         req = getattr(flow, "request", None)
         if req is None or getattr(flow, "response", None) is not None or not self._capture_enabled:
+            return
+        if self._is_internal_ingest_request(req):
             return
         host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
         traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
@@ -1040,13 +1478,177 @@ class DeepSonarTrafficAuditAddon:
 
     async def aclose(self) -> None:
         await self._stream_bridge.aclose()
+        if self._shipper is not None:
+            self._shipper.close()
 
     def done(self) -> None:
+        if self._shipper is not None:
+            self._shipper.close()
         try:
             loop = asyncio.get_running_loop()
             loop.create_task(self._stream_bridge.aclose())
         except RuntimeError:
             pass
+
+    def _record_dns_flow(self, flow: Any, *, failed: bool = False) -> dict[str, Any] | None:
+        if not self._capture_enabled:
+            return None
+        req = getattr(flow, "request", None)
+        resp = getattr(flow, "response", None)
+        questions = getattr(req, "questions", None) or []
+        q0 = questions[0] if questions else None
+        qname = str(getattr(q0, "name", "") or getattr(req, "question", None) or "unknown").rstrip(".") or "unknown"
+        raw_qtype = getattr(q0, "type", None)
+        qtype = _DNS_QTYPES.get(int(raw_qtype), str(raw_qtype)) if isinstance(raw_qtype, int) else str(raw_qtype or "A")
+        transport_raw = str(getattr(getattr(flow, "server_conn", None), "transport_protocol", "") or "udp").lower()
+        transport = "tcp" if "tcp" in transport_raw else "udp"
+        protocol = "dns_tcp" if transport == "tcp" else "dns_udp"
+        peer = getattr(getattr(flow, "server_conn", None), "peername", None) or getattr(
+            getattr(flow, "server_conn", None), "address", None
+        )
+        resolver_ip = peer[0] if isinstance(peer, (list, tuple)) and peer else None
+        resolver_port = int(peer[1]) if isinstance(peer, (list, tuple)) and len(peer) > 1 and isinstance(peer[1], int) else 53
+        resolver = f"{resolver_ip}:{resolver_port}" if resolver_ip else None
+        answers: list[str] = []
+        if resp is not None:
+            for ans in getattr(resp, "answers", None) or []:
+                val = getattr(ans, "ipv4_address", None) or getattr(ans, "ipv6_address", None) or getattr(ans, "domain_name", None) or getattr(ans, "data", None)
+                if val is not None:
+                    text = val.decode("utf-8", "replace") if isinstance(val, (bytes, bytearray)) else str(val)
+                    if text:
+                        answers.append(text[:255])
+        raw_rc = getattr(resp, "response_code", None) if resp is not None else None
+        rcode = _DNS_RCODES.get(int(raw_rc), str(raw_rc)) if isinstance(raw_rc, int) else ("ERROR" if failed or resp is None else str(raw_rc or "NOERROR"))
+        err_obj = getattr(flow, "error", None)
+        err_msg = str(getattr(err_obj, "msg", err_obj)) if err_obj is not None else ("dns_no_response" if failed or resp is None else None)
+        dns_evidence = {
+            "query_name": qname,
+            "query_type": qtype,
+            "resolver": resolver,
+            "transport": transport,
+            "rcode": rcode,
+            "answers": answers,
+            "encrypted": False,
+            "error": err_msg,
+        }
+        capture_status = "interrupted" if (failed or err_obj is not None or resp is None) else "complete"
+        payload = {"kind": "dns", "dns": dns_evidence}
+        sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
+        if truncated:
+            capture_status = "truncated"
+        rec = self._base_record(
+            traffic_class="dns",
+            protocol=protocol,
+            capture_status=capture_status,
+            target_host=qname,
+            target_port=resolver_port,
+            visibility_reason="storage_quota_exceeded" if truncated else err_msg,
+            observed_proxy_entry="mitmproxy:dns",
+            observed_target_ip=resolver_ip,
+        )
+        rec["path_evidence"]["dns_candidates"] = answers
+        rec.update({
+            "dns_evidence": dns_evidence,
+            "blob_sha256": sha256,
+            "blob_bytes": blob_bytes,
+            "blob_path": blob_path,
+            "summary": {"query_name": qname, "query_type": qtype, "rcode": rcode, "answer_count": len(answers)},
+        })
+        return self._append_record(rec, raw_payload=None if truncated else payload)
+
+    def dns_response(self, flow: Any) -> None:
+        self._record_dns_flow(flow, failed=False)
+
+    def dns_error(self, flow: Any) -> None:
+        self._record_dns_flow(flow, failed=True)
+
+    def _record_transport_flow(self, flow: Any, *, transport: str) -> dict[str, Any] | None:
+        if not self._capture_enabled:
+            return None
+        server_conn = getattr(flow, "server_conn", None)
+        peer = getattr(server_conn, "peername", None) or getattr(server_conn, "address", None)
+        sni = getattr(server_conn, "sni", None)
+        peer_ip = peer[0] if isinstance(peer, (list, tuple)) and peer else None
+        peer_port = int(peer[1]) if isinstance(peer, (list, tuple)) and len(peer) > 1 and isinstance(peer[1], int) else None
+        host = sni or peer_ip
+        sock = getattr(server_conn, "sockname", None)
+        sock_ip = sock[0] if isinstance(sock, (list, tuple)) and sock else None
+        bytes_sent = 0
+        bytes_received = 0
+        sample = bytearray()
+        for msg in getattr(flow, "messages", None) or []:
+            content = getattr(msg, "content", b"") or b""
+            raw = content if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8", "replace")
+            if getattr(msg, "from_client", False):
+                bytes_sent += len(raw)
+            else:
+                bytes_received += len(raw)
+            if len(sample) < _TRANSPORT_SAMPLE_MAX_BYTES:
+                sample.extend(raw[: _TRANSPORT_SAMPLE_MAX_BYTES - len(sample)])
+        is_dot = transport == "tcp" and peer_port == 853
+        protocol = "doh_dot" if is_dot else ("udp" if transport == "udp" else "tcp")
+        traffic_class = "dns" if is_dot else "other"
+        err_obj = getattr(flow, "error", None)
+        err_msg = str(getattr(err_obj, "msg", err_obj)) if err_obj is not None else None
+        capture_status = "interrupted" if err_obj is not None else ("plaintext_unavailable" if is_dot else "complete")
+        payload = {
+            "kind": "transport",
+            "transport": {
+                "protocol_hint": "dot" if is_dot else transport,
+                "bytes_sent": bytes_sent,
+                "bytes_received": bytes_received,
+                "sample_base64": base64.b64encode(bytes(sample)).decode("ascii") if sample else None,
+            },
+        }
+        sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
+        if truncated:
+            capture_status = "truncated"
+        rec = self._base_record(
+            traffic_class=traffic_class,
+            protocol=protocol,
+            capture_status=capture_status,
+            target_host=host,
+            target_port=peer_port,
+            visibility_reason="storage_quota_exceeded" if truncated else (err_msg or ("dot_encrypted_transport" if is_dot else None)),
+            observed_proxy_entry="mitmproxy:18081",
+            observed_target_ip=peer_ip,
+            observed_egress_ip=sock_ip,
+        )
+        rec.update({
+            "blob_sha256": sha256,
+            "blob_bytes": blob_bytes,
+            "blob_path": blob_path,
+            "summary": {"bytes_sent": bytes_sent, "bytes_received": bytes_received, "transport": transport},
+        })
+        return self._append_record(rec, raw_payload=None if truncated else payload)
+
+    def tcp_end(self, flow: Any) -> None:
+        self._record_transport_flow(flow, transport="tcp")
+
+    def udp_end(self, flow: Any) -> None:
+        self._record_transport_flow(flow, transport="udp")
+
+    def record_egress_trace_line(self, line: str) -> dict[str, Any] | None:
+        if not self._capture_enabled:
+            return None
+        parsed = parse_egress_trace_line(line)
+        if not parsed or parsed.get("event") != "flow":
+            return None
+        host = parsed.get("target_host")
+        port = parsed.get("target_port")
+        protocol = parsed.get("protocol", "tcp")
+        rec = self._base_record(
+            traffic_class="dns" if protocol == "doh_dot" else "other",
+            protocol=protocol,
+            capture_status="plaintext_unavailable" if protocol == "doh_dot" else "complete",
+            target_host=host,
+            target_port=port,
+            visibility_reason="egress_trace_metadata_only",
+            observed_proxy_entry="opensandbox:egress-trace",
+            observed_target_ip=host,
+        )
+        rec["summary"] = {"egress_trace_state": parsed.get("state"), "egress_trace_detail": parsed.get("detail")}
+        return self._append_record(rec)
 
     def websocket_end(self, flow: Any) -> None:
         if not self._capture_enabled:
@@ -1109,7 +1711,7 @@ class DeepSonarTrafficAuditAddon:
             "blob_path": blob_path,
             "summary": {"frame_count": len(messages), "close_code": close_code, "close_reason": close_reason},
         })
-        self._append_record(rec)
+        self._append_record(rec, raw_payload=None if truncated else payload)
 
     def tls_failed_server(self, data: Any) -> None:
         if not self._capture_enabled:

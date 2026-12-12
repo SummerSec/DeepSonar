@@ -436,6 +436,112 @@ if (!testDatabaseUrl) {
       assert.equal(alerted?.status, "restarted");
       const projBAdmin = await app.inject({ method: "GET", url: `/projects/${projectB}/traffic`, headers: { authorization: adminTok.header } });
       assert.equal(projBAdmin.json().capture_state, "incomplete");
+
+      // 8. Phase 2 (#1546): Sidecar-to-Scheduler /internal/traffic-audit/v1 attach + batch ingest + DNS + token revocation
+      const { closeTrafficAuditAttempt } = await import("./capture-ingest.js");
+      const { issueTrafficAuditIngestToken } = await import("./ingest-auth.js");
+      const phase2Att = randomUUID();
+      await sql`
+        UPDATE job_attempts SET status = 'succeeded', phase = 'terminal'
+        WHERE id = ${attA1_2}`;
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
+        VALUES (${phase2Att}, ${jobA1}, 99, 'active', 'agent.ready')`;
+      await openTrafficCaptureSession({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: phase2Att,
+        agentInstanceId: "audit:phase2", agentRole: "audit",
+        captureMode: "mitmproxy_transparent", decryptionAuthorized: true,
+      }, sql);
+      const { token: phase2Token } = issueTrafficAuditIngestToken({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: phase2Att,
+        agentInstanceId: "audit:phase2", agentRole: "audit", maxBytes: 1024 * 1024,
+      });
+
+      const unauthAttach = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${phase2Att}/attach`,
+        headers: { authorization: "Bearer ds_ta_invalid" },
+        payload: { sidecar_id: "sbx-phase2" },
+      });
+      assert.equal(unauthAttach.statusCode, 401);
+
+      const attachRes = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${phase2Att}/attach`,
+        headers: { authorization: `Bearer ${phase2Token}` },
+        payload: { sidecar_id: "sbx-phase2", capture_mode: "mitmproxy_transparent" },
+      });
+      assert.equal(attachRes.statusCode, 200);
+      assert.equal(attachRes.json().attached, true);
+
+      const ingestRes = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${phase2Att}/ingest`,
+        headers: { authorization: `Bearer ${phase2Token}` },
+        payload: {
+          records: [
+            {
+              seq: 0,
+              traffic_class: "dns",
+              protocol: "dns_udp",
+              capture_status: "complete",
+              target_host: "phase2.target.local",
+              target_port: 53,
+              dns_evidence: {
+                query_name: "phase2.target.local",
+                query_type: "A",
+                resolver: "1.1.1.1:53",
+                transport: "udp",
+                rcode: "NOERROR",
+                answers: ["198.51.100.42"],
+                encrypted: false,
+                error: null,
+              },
+              raw_payload: {
+                kind: "dns",
+                dns: {
+                  query_name: "phase2.target.local",
+                  query_type: "A",
+                  resolver: "1.1.1.1:53",
+                  transport: "udp",
+                  rcode: "NOERROR",
+                  answers: ["198.51.100.42"],
+                  encrypted: false,
+                  error: null,
+                },
+              },
+            },
+          ],
+          dropped_delta: 1,
+          alert_code: "shipper_dropped",
+          alert_message: "simulated queue overflow",
+          session_status: "incomplete",
+        },
+      });
+      assert.equal(ingestRes.statusCode, 200);
+      assert.equal(ingestRes.json().ingested, 1);
+      assert.equal(ingestRes.json().dropped_recorded, 1);
+
+      // Query through task entry using project A admin token
+      const phase2TaskList = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?attempt_id=${phase2Att}&history_tab=dns`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(phase2TaskList.statusCode, 200);
+      assert.equal(phase2TaskList.json().total, 1);
+      assert.equal(phase2TaskList.json().items[0].protocol, "dns_udp");
+      assert.equal(phase2TaskList.json().items[0].dns_evidence.query_name, "phase2.target.local");
+
+      // Closing the Attempt finalizes session and revokes the short-lived token
+      await closeTrafficAuditAttempt(jobA1, phase2Att);
+      const afterRevoke = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${phase2Att}/ingest`,
+        headers: { authorization: `Bearer ${phase2Token}` },
+        payload: { records: [] },
+      });
+      assert.equal(afterRevoke.statusCode, 401);
     } finally {
       targetServer.close();
       if (closeApp) await closeApp();

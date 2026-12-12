@@ -35,6 +35,7 @@ const https = require("node:https");
 const upstream = new URL(process.env.DEEPSONAR_GATEWAY_UPSTREAM);
 const prefix = upstream.pathname.replace(/\/$/, "");
 const controlPrefix = "/control/v1";
+const trafficAuditPathRe = /^\/internal\/traffic-audit\/v1\/attempts\/[0-9a-fA-F-]{36}\/(attach|ingest)$/;
 // Unix socket upstream (#685): no DNS lookup, so multi-homed nameserver races
 // cannot misroute or fail the Scheduler hop.
 const socketPath = process.env.DEEPSONAR_GATEWAY_UPSTREAM_SOCKET || "";
@@ -161,12 +162,15 @@ const server = http.createServer((req, res) => {
   }
   const isGatewayPath = incoming.pathname === prefix || incoming.pathname.startsWith(prefix + "/");
   const isControlPath = incoming.pathname === controlPrefix || incoming.pathname.startsWith(controlPrefix + "/");
+  const trafficAuditMatch = req.method === "POST" ? trafficAuditPathRe.exec(incoming.pathname) : null;
+  const isTrafficAuditPath = Boolean(trafficAuditMatch);
   // #1262: template mirrors the branch that is actually taken, so a path rejected
   // locally can never look like a forwarded gateway path.
   const template = isGatewayPath
     ? prefix + relativeTemplate(incoming.pathname.slice(prefix.length))
     : isControlPath ? controlPrefix + controlTemplate(incoming.pathname.slice(controlPrefix.length))
-      : "/unrouted";
+      : isTrafficAuditPath ? "/internal/traffic-audit/v1/attempts/:attempt/" + trafficAuditMatch[1]
+        : "/unrouted";
   // #1262: two independent facts are logged — the upstream HTTP status (once
   // headers arrive) and whether the response actually finished. A close after the
   // headers but before the body ends is "incomplete", never a plain 200.
@@ -189,9 +193,10 @@ const server = http.createServer((req, res) => {
       + " " + (Date.now() - startedAt) + "ms", bucket);
   });
   // The sidecar is intentionally a fixed-path forwarder. It exposes the
-  // existing model Gateway and the Job-scoped control API only; arbitrary
-  // proxying, CONNECT, and other Scheduler routes remain unavailable.
-  if (!isGatewayPath && !isControlPath) {
+  // existing model Gateway, Job-scoped control API, and sidecar traffic-audit
+  // ingest endpoints only; arbitrary proxying, CONNECT, and other Scheduler
+  // routes remain unavailable.
+  if (!isGatewayPath && !isControlPath && !isTrafficAuditPath) {
     phase = "local-reject";
     res.writeHead(404).end("not found");
     return;

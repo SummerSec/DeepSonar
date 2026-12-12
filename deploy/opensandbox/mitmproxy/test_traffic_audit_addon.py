@@ -886,5 +886,199 @@ class StreamingBridgeTests(unittest.TestCase):
             self.assertEqual(rec["visibility_reason"], "stream_capture_limit_exceeded")
 
 
+class Phase2ShipperAndProtocolsTests(unittest.TestCase):
+    def test_hot_config_discovery_attach_batch_ingest_dns_tcp_doh_and_loop_guard(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        received: dict[str, list[dict[str, object]]] = {"attach": [], "ingest": []}
+        auth_headers: list[str] = []
+        lock = threading.Lock()
+        expected_token = "ds_ta_test_phase2_token_1234567890"
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                auth = self.headers.get("Authorization", "")
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                with lock:
+                    auth_headers.append(auth)
+                    if auth != f"Bearer {expected_token}":
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    if self.path.endswith("/attach"):
+                        received["attach"].append(body)
+                    elif self.path.endswith("/ingest"):
+                        received["ingest"].append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    shipper_poll_interval_s=0.05,
+                    shipper_retry_delays_s=(0.02,),
+                )
+                try:
+                    # 1. Buffer records BEFORE ingest.json is delivered by provision().
+                    http_flow = _make_flow(host="api.target.local", path="/v1/check", resp_body=b'{"ok":1}')
+                    addon.record_http_flow(http_flow)
+
+                    # 2. Loopback guard: internal ingest request must NOT be recorded or re-shipped.
+                    internal_flow = _make_flow(
+                        host="127.0.0.1",
+                        port=port,
+                        scheme="http",
+                        path="/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222/ingest",
+                    )
+                    self.assertIsNone(addon.record_http_flow(internal_flow))
+
+                    # 3. DNS response (UDP) + DoH + non-HTTP TCP + DoT + egress-trace line.
+                    dns_flow = SimpleNamespace(
+                        request=SimpleNamespace(questions=[SimpleNamespace(name="api.target.local.", type=1)]),
+                        response=SimpleNamespace(response_code=0, answers=[SimpleNamespace(ipv4_address="203.0.113.55")]),
+                        error=None,
+                        server_conn=SimpleNamespace(transport_protocol="udp", peername=("1.1.1.1", 53)),
+                    )
+                    addon.dns_response(dns_flow)
+
+                    doh_flow = _make_flow(
+                        host="dns.google",
+                        port=443,
+                        scheme="https",
+                        path="/dns-query",
+                        req_headers={"Content-Type": "application/dns-message"},
+                        resp_headers={"Content-Type": "application/dns-message"},
+                        resp_body=b"\x00\x01",
+                    )
+                    addon.record_http_flow(doh_flow)
+
+                    tcp_flow = SimpleNamespace(
+                        server_conn=SimpleNamespace(sni="db.target.local", peername=("198.51.100.9", 5432), sockname=("10.0.0.5", 40001)),
+                        messages=[
+                            SimpleNamespace(from_client=True, content=b"HELLO"),
+                            SimpleNamespace(from_client=False, content=b"WORLD"),
+                        ],
+                        error=None,
+                    )
+                    addon.tcp_end(tcp_flow)
+
+                    addon.record_egress_trace_line(
+                        "06:12:34.663 FLOW 185.199.111.154:443 ESTABLISHED admitted via lease (ttl 97s)"
+                    )
+
+                    # 4. Deliver ingest.json atomically; shipper must hot-load, attach, and backfill IDs.
+                    cfg_path.write_text(
+                        json.dumps({
+                            "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                            "ingest_token": expected_token,
+                            "job_id": "11111111-1111-4111-8111-111111111111",
+                            "attempt_id": "22222222-2222-4222-8222-222222222222",
+                            "agent_instance_id": "audit:11111111:22222222",
+                            "agent_role": "audit",
+                            "max_bytes": 1048576,
+                            "platform_hosts": ["scheduler.internal"],
+                        }),
+                        encoding="utf-8",
+                    )
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=3.0))
+                finally:
+                    addon.done()
+
+                self.assertEqual(len(received["attach"]), 1)
+                shipped_records: list[dict[str, object]] = []
+                for batch in received["ingest"]:
+                    shipped_records.extend(batch.get("records", []))  # type: ignore[arg-type]
+                self.assertEqual(len(shipped_records), 5)
+                protocols = [r["protocol"] for r in shipped_records]
+                self.assertEqual(protocols, ["https", "dns_udp", "doh_dot", "tcp", "tcp"])
+                # Backfilled job/attempt/agent identity on records buffered before ingest.json arrived.
+                self.assertEqual(shipped_records[0]["job_id"], "11111111-1111-4111-8111-111111111111")
+                self.assertEqual(shipped_records[0]["agent_instance_id"], "audit:11111111:22222222")
+                self.assertIn("raw_payload", shipped_records[0])
+                dns_rec = shipped_records[1]
+                self.assertEqual(dns_rec["dns_evidence"]["query_name"], "api.target.local")  # type: ignore[index]
+                self.assertEqual(dns_rec["dns_evidence"]["answers"], ["203.0.113.55"])  # type: ignore[index]
+                self.assertEqual(shipped_records[2]["traffic_class"], "dns")
+                self.assertEqual(shipped_records[3]["summary"]["bytes_sent"], 5)  # type: ignore[index]
+                self.assertEqual(shipped_records[4]["observed_proxy_entry"], "opensandbox:egress-trace")
+                self.assertTrue(all(h == f"Bearer {expected_token}" for h in auth_headers))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_shipper_queue_overflow_reports_dropped_delta_explicitly(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        batches: list[dict[str, object]] = []
+        lock = threading.Lock()
+        token = "ds_ta_overflow_token_1234567890"
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                with lock:
+                    if self.path.endswith("/ingest"):
+                        batches.append(body)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                # Delay config so queue fills deterministically before shipping starts.
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    shipper_max_queue=2,
+                    shipper_poll_interval_s=0.05,
+                )
+                try:
+                    for idx in range(5):
+                        addon.record_http_flow(_make_flow(path=f"/item/{idx}"))
+                    cfg_path.write_text(
+                        json.dumps({
+                            "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                            "ingest_token": token,
+                        }),
+                        encoding="utf-8",
+                    )
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=3.0))
+                finally:
+                    addon.done()
+
+                total_dropped = sum(int(b.get("dropped_delta", 0)) for b in batches)
+                self.assertEqual(total_dropped, 3)
+                self.assertTrue(any(b.get("alert_code") == "shipper_dropped" for b in batches))
+                self.assertTrue(any(b.get("session_status") == "incomplete" for b in batches))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
