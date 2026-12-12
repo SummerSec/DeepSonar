@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-03
+> 同步日期：2026-12-12
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -362,6 +362,7 @@ pending → claimed → provisioning → running → succeeded
 
 | 方向 | 当前状态（as-built） | 开放演进 / 待补边界 |
 | --- | --- | --- |
+| 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级只读 `source_baseline` 工作区快照（schema 86：统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、双门活跃引用回收、合成 benchmark manifest）已落地 | `build_and_index_cache`、`analysis_context`、Kubernetes 只读多挂与真实模型召回收益未实测（`unknown`） |
 | 架构治理（#741） | 编号规格、十二视图、追溯矩阵、[ADR 索引](docs/architecture/adr/README.md)与文档同步 Skill 已接入 CI 门禁 | 语义一致性与可变数字仍须人工逐条复核 |
 | Artifact-first（#444） | Phase 1 落地：Artifact 为内部写入真相，Finding 为投影 | 扩展 Claim/Evidence/Evaluation/Projection，清理双源 |
 | RepairFeedback（#446/#776） | Control 严格拒绝、完成回执/revision、独立 repair-token 额度与 Web 只读四类投影已落地 | 通用 Completion Gate、完整 Proposal/Receipt/Settlement |
