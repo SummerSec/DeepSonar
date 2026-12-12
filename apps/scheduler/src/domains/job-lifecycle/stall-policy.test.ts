@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   CHROME_JOB_STALL_SEC,
+  evaluateToolQuietAlert,
   HUB_JOB_STALL_SEC,
   INFLIGHT_TOOL_BUDGET_MIN_SEC,
   inflightToolBudgetSec,
@@ -9,9 +10,11 @@ import {
   resolveJobStallSec,
   runtimeImageKeyFromSnapshot,
   shouldReapStalledJob,
+  TOOL_QUIET_ALERT_CODE,
   toolCallActivityPatch,
   toolCallPhaseFromProgressMessage,
   toolCallProgressMessage,
+  toolQuietAlertSec,
 } from "./stall-policy.js";
 
 const now = new Date("2026-08-20T12:00:00.000Z");
@@ -173,4 +176,63 @@ test("#1086: an in-flight tool is exempt only up to its budget", () => {
   }), false);
   // 租约失效时不再走豁免分支，普通停滞判定照旧。
   assert.equal(shouldReapStalledJob({ now: withinBudget, startedAt, stallSec: 900, imageKey: "deepsonar-audit", leaseExpiresAt: expiredLease, ...inflight }), true);
+});
+
+test("#1543: tool_quiet soft watchdog threshold stays strictly below hard inflight budget", () => {
+  for (const [imageKey, jobType] of [
+    ["deepsonar-audit", "audit"],
+    ["deepsonar-chrome-audit", "audit"],
+    ["deepsonar-chrome-fuzz", "fuzz"],
+    ["deepsonar-base", "hub_reason"],
+  ] as const) {
+    const alertSec = toolQuietAlertSec(imageKey, 900, jobType);
+    const budgetSec = inflightToolBudgetSec(imageKey, 900, jobType);
+    assert.ok(alertSec > 0 && alertSec < budgetSec, `${imageKey}/${jobType}: ${alertSec} must be in (0, ${budgetSec})`);
+  }
+  assert.equal(toolQuietAlertSec("deepsonar-audit", 0), 0, "stall off disables soft alert");
+});
+
+test("#1543: evaluateToolQuietAlert fires only in [alertSec, budgetSec) with live lease and trusted marker", () => {
+  const alertSec = toolQuietAlertSec("deepsonar-audit", 900);
+  const budgetSec = inflightToolBudgetSec("deepsonar-audit", 900);
+  const markerAt = new Date(startedAt.getTime() + 10_000);
+  const leaseAt = (at: Date) => new Date(at.getTime() + 60_000);
+
+  const beforeAlert = new Date(markerAt.getTime() + alertSec * 1000 - 1_000);
+  assert.equal(evaluateToolQuietAlert({
+    now: beforeAlert, startedAt, lastEventAt: markerAt, stallSec: 900, imageKey: "deepsonar-audit",
+    leaseExpiresAt: leaseAt(beforeAlert), inflightTool: "bash", markerAt,
+  }).alert, false);
+
+  const inSoftWindow = new Date(markerAt.getTime() + alertSec * 1000 + 5_000);
+  const fired = evaluateToolQuietAlert({
+    now: inSoftWindow, startedAt, lastEventAt: markerAt, stallSec: 900, imageKey: "deepsonar-audit",
+    leaseExpiresAt: leaseAt(inSoftWindow), inflightTool: "bash", markerAt,
+  });
+  assert.equal(fired.alert, true);
+  assert.equal(fired.code, TOOL_QUIET_ALERT_CODE);
+  assert.equal(fired.inflightTool, "bash");
+
+  // One-shot guard prevents duplicate alerts for the same tool signal
+  assert.equal(evaluateToolQuietAlert({
+    now: inSoftWindow, startedAt, lastEventAt: markerAt, stallSec: 900, imageKey: "deepsonar-audit",
+    leaseExpiresAt: leaseAt(inSoftWindow), inflightTool: "bash", markerAt, alreadyAlertedForSignal: true,
+  }).alert, false);
+
+  // At or past hard budget belongs strictly to hard reaper, not soft alert
+  const atHardBudget = new Date(markerAt.getTime() + budgetSec * 1000);
+  assert.equal(evaluateToolQuietAlert({
+    now: atHardBudget, startedAt, lastEventAt: markerAt, stallSec: 900, imageKey: "deepsonar-audit",
+    leaseExpiresAt: leaseAt(atHardBudget), inflightTool: "bash", markerAt,
+  }).alert, false);
+
+  // Expired lease or untrusted marker never emits soft alert
+  assert.equal(evaluateToolQuietAlert({
+    now: inSoftWindow, startedAt, lastEventAt: markerAt, stallSec: 900, imageKey: "deepsonar-audit",
+    leaseExpiresAt: expiredLease, inflightTool: "bash", markerAt,
+  }).alert, false);
+  assert.equal(evaluateToolQuietAlert({
+    now: inSoftWindow, startedAt, lastEventAt: markerAt, stallSec: 900, imageKey: "deepsonar-audit",
+    leaseExpiresAt: leaseAt(inSoftWindow), inflightTool: "bash", markerAt: new Date(startedAt.getTime() - 1_000),
+  }).alert, false);
 });

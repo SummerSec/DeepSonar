@@ -19,6 +19,9 @@ export const INFLIGHT_TOOL_BUDGET_MIN_SEC = 3_600;
 /** 结算与审计可追溯的稳定原因码：in-flight tool 超出预算。 */
 export const INFLIGHT_TOOL_STALL_REASON = "reaper_inflight_tool_stalled";
 export const INFLIGHT_TOOL_STALL_ERROR = "in-flight tool 超出预算：工具未报告完成，事件静默超过时限。进程活性未知。";
+/** #1543：软超时只预警档位（严格低于硬收口预算，仅观测不杀任务、不唤醒 Hub）。 */
+export const TOOL_QUIET_ALERT_CODE = "tool_quiet";
+export const TOOL_QUIET_ALERT_RATIO = 0.5;
 
 const SPECIALIST_JOB_STALL_SEC = Object.freeze({
   ...CHROME_JOB_STALL_SEC,
@@ -55,6 +58,67 @@ export function inflightToolBudgetSec(imageKey: unknown, defaultStallSec: number
   const floor = resolveJobStallSec(imageKey, defaultStallSec, jobType);
   if (floor <= 0) return 0;
   return Math.max(floor * INFLIGHT_TOOL_BUDGET_MULTIPLIER, INFLIGHT_TOOL_BUDGET_MIN_SEC);
+}
+
+/**
+ * #1543：软超时预警阈值（秒），严格低于 inflightToolBudgetSec（硬收口阈值）。
+ * 当 watchdog 关闭（defaultStallSec <= 0）时返回 0。
+ */
+export function toolQuietAlertSec(imageKey: unknown, defaultStallSec: number, jobType?: unknown): number {
+  const budget = inflightToolBudgetSec(imageKey, defaultStallSec, jobType);
+  if (budget <= 1) return 0;
+  const floor = resolveJobStallSec(imageKey, defaultStallSec, jobType);
+  const candidate = Math.max(floor, Math.floor(budget * TOOL_QUIET_ALERT_RATIO));
+  return Math.min(candidate, budget - 1);
+}
+
+export interface ToolQuietAlertEvaluation {
+  alert: boolean;
+  code: typeof TOOL_QUIET_ALERT_CODE;
+  quietSec: number;
+  alertSec: number;
+  budgetSec: number;
+  inflightTool: string | null;
+}
+
+/**
+ * #1543：评估处于运行中且有可信在飞工具的 Job 是否进入「软超时只预警（tool_quiet）」区间。
+ * 严格约束：仅在 [toolQuietAlertSec, inflightToolBudgetSec) 区间内返回 alert=true；
+ * 超过硬预算交给硬 Reaper 收口，绝不越权杀任务或唤醒 Hub。
+ */
+export function evaluateToolQuietAlert(input: {
+  now: Date;
+  startedAt: Date;
+  lastEventAt?: Date | null;
+  stallSec: number;
+  imageKey?: unknown;
+  jobType?: unknown;
+  leaseExpiresAt?: Date | null;
+  inflightTool?: string | null;
+  markerAt?: Date | null;
+  alreadyAlertedForSignal?: boolean;
+}): ToolQuietAlertEvaluation {
+  const budgetSec = inflightToolBudgetSec(input.imageKey, input.stallSec, input.jobType);
+  const alertSec = toolQuietAlertSec(input.imageKey, input.stallSec, input.jobType);
+  const tool = typeof input.inflightTool === "string" && input.inflightTool.trim() ? input.inflightTool.trim() : null;
+  const lastActivity = input.lastEventAt && input.lastEventAt > input.startedAt ? input.lastEventAt : input.startedAt;
+  const quietSec = Math.max(0, Math.floor((input.now.getTime() - lastActivity.getTime()) / 1000));
+  const leaseLive = Boolean(input.leaseExpiresAt && input.leaseExpiresAt.getTime() > input.now.getTime());
+  const markerTrusted = Boolean(
+    input.markerAt
+      && input.markerAt.getTime() >= input.startedAt.getTime()
+      && input.markerAt.getTime() <= input.now.getTime(),
+  );
+  if (!alertSec || !budgetSec || !leaseLive || !tool || !markerTrusted || input.alreadyAlertedForSignal) {
+    return { alert: false, code: TOOL_QUIET_ALERT_CODE, quietSec, alertSec, budgetSec, inflightTool: tool };
+  }
+  const markerQuietMs = input.now.getTime() - input.markerAt!.getTime();
+  const activityQuietMs = input.now.getTime() - lastActivity.getTime();
+  const inSoftWindow = markerQuietMs >= alertSec * 1000
+    && activityQuietMs >= alertSec * 1000
+    && markerQuietMs < budgetSec * 1000
+    && activityQuietMs < budgetSec * 1000;
+  return { alert: inSoftWindow, code: TOOL_QUIET_ALERT_CODE, quietSec, alertSec, budgetSec, inflightTool: tool };
 }
 
 export function toolCallProgressMessage(phase: ToolCallPhase, toolName: string): string {
