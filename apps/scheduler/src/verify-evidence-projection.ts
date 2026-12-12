@@ -30,6 +30,7 @@ export function projectVerifyEvidenceForPrompt(evidence: EvidenceSnapshot): Reco
     gate: evidence.gate ? factFirstAuditAfter(evidence.gate) : undefined,
     strategy: evidence.strategy,
     confirmation_context: evidence.confirmation_context,
+    ...(evidence.vulnology ? { vulnology: evidence.vulnology } : {}),
     facts: evidence.facts.map((fact) => slim(fact)),
     review: evidence.review.map(slim),
     test: evidence.test.map(slim),
