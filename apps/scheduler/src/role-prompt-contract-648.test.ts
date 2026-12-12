@@ -327,7 +327,7 @@ test("builtin role prompts stay aligned with current platform capabilities and d
   assert.ok(testPrompt.includes("sqlite3") && testPrompt.includes("socat"), "test prompt should reflect #1534 kali-minimal tools");
   assert.ok(testPrompt.includes("vulnology"), "test prompt should guide #1553 formal evidence block");
 
-  // Hub aligns with #1554 CLI/Provider catalogs, dynamic role overrides, payload_file, verify_required=false, #1512 snapshots & blind review, and #1553 vulnology.
+  // Hub aligns with #1554 CLI/Provider catalogs, dynamic role overrides, payload_file, verify_required=false, #1512 snapshots & blind review, #1553 vulnology, and #1543/#1558 optimistic lock & close gate.
   const hub = seededRole("hub_reason");
   for (const token of [
     "list_available_agent_clis",
@@ -343,6 +343,13 @@ test("builtin role prompts stay aligned with current platform capabilities and d
     "analysis_context",
     "盲审隔离",
     "vulnology",
+    "hub_decision_revision",
+    "expected_revision",
+    "hub_decision_revision_conflict",
+    "active_attempt",
+    "unsettled_effect",
+    "completion_recovery",
+    "tool_quiet",
   ]) {
     assert.ok(hub.includes(token), `hub_reason prompt missing ${token}`);
   }
