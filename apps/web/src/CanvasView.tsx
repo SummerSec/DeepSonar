@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Broadcast, CaretDown, CaretUp, DownloadSimple, Eye, EyeSlash, Funnel, TreeStructure, X } from "@phosphor-icons/react";
+import { Broadcast, ChatCircleIcon, CaretDown, CaretUp, DownloadSimple, Eye, EyeSlash, Funnel, TreeStructure, X } from "@phosphor-icons/react";
 import {
   Background,
   BackgroundVariant,
@@ -1228,22 +1228,24 @@ export function CanvasView({
             type="button"
             className="human-message-status-heading"
             aria-expanded={!messagePanelCollapsed}
+            aria-controls="canvas-human-ledger"
             onClick={toggleMessagePanel}
           >
+            <ChatCircleIcon size={17} aria-hidden="true" />
             <strong>人工消息</strong>
             <span>{messagePage.total}{messagePage.truncated ? "+" : ""} 条</span>
             {messagePanelCollapsed ? <CaretDown size={12} /> : <CaretUp size={12} />}
           </button>
           {!messagePanelCollapsed && (
-            <div className="human-message-status-body">
-              <ol>{messagePage.items.slice(0, 5).map((message) => <li key={message.id} onClick={() => {
-                const humanNode = data.nodes.find((node) => node.id === message.human_node_id);
-                if (humanNode) setSelected(humanNode);
-              }}>
-                <span className={`is-${message.status}`} />
-                <p><strong>{message.target_kind === "hub" ? "Hub" : data.nodes.find((node) => node.id === message.target_node_id)?.title ?? "运行节点"}</strong><small>{message.body}</small></p>
-                <em className={`is-${message.status}`}>{humanMessageStatusLabel(message.status)}</em>
-              </li>)}</ol>
+            <div id="canvas-human-ledger" className="human-message-status-body">
+              <ol>{messagePage.items.slice(0, 5).map((message) => {
+                const node = data.nodes.find(item => item.id === message.human_node_id);
+                const target = message.target_kind === "hub" ? "Hub" : data.nodes.find(item => item.id === message.target_node_id)?.title ?? "运行节点";
+                const row = <><span className={`is-${message.status}`} aria-hidden="true" /><span className="ledger-row-copy"><strong>{target}</strong><small>{message.body}</small></span><em className={`is-${message.status}`}>{humanMessageStatusLabel(message.status)}</em></>;
+                return <li key={message.id}>
+                  {node ? <button type="button" className="ledger-row" onClick={() => setSelected(node)}>{row}</button> : <div className="ledger-row">{row}</div>}
+                </li>;
+              })}</ol>
               <p>“已注入会话”只代表传输完成；只有显式 ACK 才是“Agent 已确认”。</p>
             </div>
           )}
@@ -1261,7 +1263,7 @@ export function CanvasView({
             aria-expanded={broadcastLedgerOpen}
             aria-controls="canvas-broadcast-ledger"
           >
-            <Broadcast size={14} />
+            <Broadcast size={17} aria-hidden="true" />
             <span className="broadcast-status-panel-kicker">广播账本</span>
             <span className="broadcast-status-panel-count">
               {broadcastLedgerCountLabel(broadcastPage.total, broadcastPage.truncated)}
@@ -1288,7 +1290,7 @@ export function CanvasView({
                         <em className="broadcast-status-state" style={{ color: BROADCAST_STATUS_COLOR[item.delivery_status] }}>
                           {broadcastStatusLabel(item.delivery_status)}
                         </em>
-                        {item.attempt > 1 && <small>attempt ×{item.attempt}</small>}
+                        {item.attempt > 1 && <small>尝试 {item.attempt} 次</small>}
                       </div>
                     </li>
                   ))}

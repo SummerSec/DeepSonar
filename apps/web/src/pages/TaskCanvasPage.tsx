@@ -34,6 +34,8 @@ import { FindingDetailPanel } from "../FindingDetailPanel";
 import { FactEvidenceTable } from "../FactEvidenceTable";
 import { FactDetailPanel } from "../FactDetailPanel";
 import { VERIFICATION_META } from "../semantics";
+import { RunActions } from "../components/RunActions";
+import { CliBadge } from "../components/CliBadge";
 import { FilterBar } from "../components/FilterBar";
 import { FACT_FILTER_KEYS, factPageFilterKey, readFactPageFilters, updateFactPageQuery, type FactFilterKey } from "../fact-page-state";
 import { HumanInterventionBanner } from "../HumanInterventionBanner";
@@ -1423,7 +1425,9 @@ export function TaskCanvasPage() {
                   </thead>
                   <tbody>
                     {visibleJobs.map((j) => (
-                      <tr key={j.id} onClick={() => setQuery("job", j.id)} className="cursor-pointer transition-colors hover:bg-ink-850/80">
+                      <tr key={j.id} onClick={event => {
+                        if (!(event.target instanceof Element) || !event.target.closest(".run-actions")) setQuery("job", j.id);
+                      }} className="cursor-pointer transition-colors hover:bg-ink-850/80">
                         <td className={tdCls}>
                           <StatusBadge status={j.status} />
                           {j.error && (
@@ -1442,13 +1446,7 @@ export function TaskCanvasPage() {
                           )}
                         </td>
                         <td className={`${tdCls} font-mono text-[12px]`}>
-                          {j.agent_cli ? (
-                            <span className="rounded-md bg-acc-500/10 px-1.5 py-0.5 text-acc-300 ring-1 ring-acc-400/20">
-                              {j.agent_cli}
-                            </span>
-                          ) : (
-                            <span className="text-zinc-600">—</span>
-                          )}
+                          <CliBadge cli={j.agent_cli} />
                         </td>
                         <td className={`${tdCls} max-w-[180px] truncate font-mono text-[12px] text-zinc-300`} title={j.model ?? undefined}>
                           {j.model ?? "—"}
@@ -1463,20 +1461,19 @@ export function TaskCanvasPage() {
                           {jobElapsed(j)}
                         </td>
                         {jobRowHasActions && (
-                        <td className={tdCls} onClick={(e) => e.stopPropagation()}>
-                          <div className="flex flex-wrap gap-1.5">
-                          {jobCanReceiveHumanReply(j) && (
+                        <td className={tdCls}>
+                          <RunActions primary={jobCanReceiveHumanReply(j) ? (
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openHumanReply(humanMessageTargetNodeForJobId(j.id, nodes, jobs));
                               }}
-                              className="inline-flex items-center gap-1 rounded-md border border-amber-900/40 px-2.5 py-1 font-mono text-[12px] text-amber-300 transition-colors hover:bg-amber-950/40"
+                              className="run-primary-action"
                             >
                               <PaperPlaneTilt size={12} /> 回复
                             </button>
-                          )}
+                          ) : undefined}>
                           {humanInterventions.some((row) => row.jobId === j.id && row.pending) && (
                             <button
                               type="button"
@@ -1486,7 +1483,7 @@ export function TaskCanvasPage() {
                                 const item = humanInterventions.find((row) => row.jobId === j.id && row.pending);
                                 if (item) void ignoreIntervention(item);
                               }}
-                              className="inline-flex items-center gap-1 rounded-md border border-ink-700 px-2.5 py-1 font-mono text-[12px] text-zinc-400 transition-colors hover:text-zinc-200 disabled:opacity-50"
+                              className="run-action-item"
                             >
                               忽略
                             </button>
@@ -1519,7 +1516,7 @@ export function TaskCanvasPage() {
                                   setConvBusy(false);
                                 }
                               }}
-                              className="rounded-md border border-red-900/50 px-2.5 py-1 font-mono text-[12px] text-red-300 transition-colors hover:bg-red-950/40 disabled:opacity-50"
+                              className="run-action-item is-danger"
                             >
                               强制退出
                             </button>
@@ -1531,7 +1528,7 @@ export function TaskCanvasPage() {
                                 disabled={convBusy}
                                 onClick={() => void rerunOneJob(j, "resume")}
                                 title="使用该 Job 创建时的旧冻结快照；身份漂移时拒绝"
-                                className="rounded-md border border-ink-700 px-2.5 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-acc-500/50 hover:text-acc-300 disabled:opacity-50"
+                                className="run-action-item"
                               >
                                 旧快照重跑
                               </button>
@@ -1540,16 +1537,13 @@ export function TaskCanvasPage() {
                                 disabled={convBusy}
                                 onClick={() => void rerunOneJob(j, "current")}
                                 title="按当前 RoleConfig、凭据与运行镜像重冻快照"
-                                className="rounded-md border border-acc-500/30 px-2.5 py-1 font-mono text-[11px] text-acc-400 transition-colors hover:bg-acc-500/10 disabled:opacity-50"
+                                className="run-action-item"
                               >
                                 当前配置重跑
                               </button>
                             </>
                           )}
-                          {!ACTIVE_JOB.has(j.status) && !RESUMABLE_JOB.has(j.status) && (
-                            <span className="font-mono text-[12px] text-zinc-700">—</span>
-                          )}
-                          </div>
+                          </RunActions>
                         </td>
                         )}
                       </tr>

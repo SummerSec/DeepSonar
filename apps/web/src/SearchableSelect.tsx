@@ -11,6 +11,7 @@ interface BaseProps {
   className?: string;
   emptyText?: string;
   clearable?: boolean;
+  optionIcon?: (value: string) => ReactNode;
   /** 选项少时直接列出，不显示搜索框。 */
   searchable?: boolean;
 }
@@ -47,8 +48,9 @@ function moveFocusFrom(anchor: HTMLElement, direction: 1 | -1): void {
   (next ?? anchor).focus();
 }
 
-function SelectPopup({ options, selected, multiple, clearable, searchable, onSelect, onClear, onClose, anchor, popupId, emptyText }: {
+function SelectPopup({ options, optionIcon, selected, multiple, clearable, searchable, onSelect, onClear, onClose, anchor, popupId, emptyText }: {
   options: readonly SelectOption[];
+  optionIcon?: BaseProps["optionIcon"];
   selected: readonly string[];
   multiple: boolean;
   clearable: boolean;
@@ -176,6 +178,7 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
           const markClass = `grid size-4 shrink-0 place-items-center border mt-0.5 ${shape} ${markTone}`;
           return <button id={`${popupId}-option-${index}`} key={option.value} type="button" role="option" aria-selected={checked} disabled={option.disabled} title={optionTitle(option)} onMouseEnter={() => setActiveIndex(index)} onClick={() => select(option.value)} className={rowClass}>
             <span className={markClass}><Check size={10} weight="bold" /></span>
+            {optionIcon && <span className="shrink-0" aria-hidden="true">{optionIcon(option.value)}</span>}
             <span className="min-w-0 flex-1">
               <span className="block whitespace-normal break-words">{option.label}</span>
               {option.hint ? <span className="theme-muted mt-0.5 block text-[10px] leading-4">{option.hint}</span> : null}
@@ -227,26 +230,26 @@ function Trigger({ selectedOptions, selectionCount = selectedOptions.length, pla
   </div>;
 }
 
-export function SearchableSelect({ value, onChange, options, placeholder, label, ariaLabel, className, emptyText = "没有匹配选项", clearable = true, searchable = true }: SearchableSelectProps) {
+export function SearchableSelect({ value, onChange, options, optionIcon, placeholder, label, ariaLabel, className, emptyText = "没有匹配选项", clearable = true, searchable = true }: SearchableSelectProps) {
   const popupId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const selectedOptions = options.filter((option) => option.value === value);
   return <>
     <Trigger selectedOptions={selectedOptions} placeholder={placeholder} label={label} ariaLabel={ariaLabel} open={open} popupId={popupId} triggerRef={triggerRef} onToggle={() => setOpen((current) => !current)} className={className} />
-    {open && triggerRef.current && <SelectPopup options={options} selected={value ? [value] : []} multiple={false} clearable={clearable} searchable={searchable}
+    {open && triggerRef.current && <SelectPopup options={options} optionIcon={optionIcon} selected={value ? [value] : []} multiple={false} clearable={clearable} searchable={searchable}
       onSelect={(next) => { onChange(next); setOpen(false); }} onClear={() => { onChange(""); setOpen(false); }} onClose={() => setOpen(false)} anchor={triggerRef.current} popupId={popupId} emptyText={emptyText} />}
   </>;
 }
 
-export function SearchableMultiSelect({ value, onChange, options, placeholder, label, ariaLabel, className, emptyText = "没有匹配选项" }: SearchableMultiSelectProps) {
+export function SearchableMultiSelect({ value, onChange, options, optionIcon, placeholder, label, ariaLabel, className, emptyText = "没有匹配选项" }: SearchableMultiSelectProps) {
   const popupId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const selectedOptions = options.filter((option) => value.includes(option.value));
   return <>
     <Trigger selectedOptions={selectedOptions} selectionCount={value.length} placeholder={placeholder} label={label} ariaLabel={ariaLabel} open={open} popupId={popupId} triggerRef={triggerRef} onToggle={() => setOpen((current) => !current)} className={className} />
-    {open && triggerRef.current && <SelectPopup options={options} selected={value} multiple clearable searchable
+    {open && triggerRef.current && <SelectPopup options={options} optionIcon={optionIcon} selected={value} multiple clearable searchable
       onSelect={(next) => onChange(toggleMultiValue(value, next))} onClear={() => onChange([])} onClose={() => setOpen(false)} anchor={triggerRef.current} popupId={popupId} emptyText={emptyText} />}
   </>;
 }
