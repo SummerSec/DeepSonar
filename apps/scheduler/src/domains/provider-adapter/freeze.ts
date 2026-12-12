@@ -24,6 +24,8 @@ export function freezeProviderModelSnapshot(input: {
   compatibleAgentClis?: Array<"claude-code" | "pi" | "dsh">;
   /** Explicit project/platform passthrough opt-in; default false. */
   passthrough?: boolean;
+  /** Optional frozen wire route style (used by multi-protocol `gateway` credentials). */
+  routeStyle?: FrozenSnap["route_style"];
 }): FrozenSnap | null {
   const provider = typeof input.provider === "string" ? input.provider.trim() : "";
   if (!provider) return null;
@@ -75,7 +77,7 @@ export function freezeProviderModelSnapshot(input: {
     adapter_id: adapter.adapter_id,
     adapter_version: adapter.adapter_version,
     provider,
-    route_style: adapter.gateway.route_style,
+    route_style: input.routeStyle ?? adapter.gateway.route_style,
     cli_model_id: typeof input.cliModelId === "string" && input.cliModelId.trim() ? input.cliModelId.trim() : null,
     upstream_model_id: upstream,
     model_descriptor: modelDescriptor,

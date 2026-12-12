@@ -8,6 +8,7 @@ import {
 } from "./credentials.js";
 import type { ModelDescriptor } from "@deepsonar/shared-types";
 import { descriptorsFromModelDiscovery } from "./domains/provider-adapter/model-discovery.js";
+import { probeGatewayIdentity } from "./domains/provider-adapter/unified-gateway.js";
 import { claudeCliFingerprintHeaders } from "./claude-cli-fingerprint.js";
 import { composeUpstreamRequestHeaders, hasInvalidProviderHeaders, providerCustomHeadersFromSettings } from "./provider-custom-headers.js";
 import { collectSecretValues, redactSecretAssignments } from "./credential-secret-projection.js";
@@ -56,6 +57,9 @@ export type CredentialProbeResult = {
   model_descriptors?: ModelDescriptor[];
   model_catalog_source_url?: string;
   model_catalog_fetched_at?: string;
+  /** 统一网关身份探测结果（例如 Magpie /api/hello）。 */
+  gateway_vendor?: "magpie" | "generic";
+  gateway_version?: string | null;
 };
 
 export type UpstreamErrorSummary = {
@@ -75,6 +79,8 @@ export type ModelCatalogDiscovery = {
   available: boolean;
   category?: CredentialHealthErrorCategory;
   detail?: string;
+  gateway_vendor?: "magpie" | "generic";
+  gateway_version?: string | null;
 };
 
 export class CredentialProbeError extends Error {
@@ -213,6 +219,17 @@ function probeHeaders(cred: CredentialRequestInput, baseUrl: string, secret: str
 
 function modelRequest(cred: CredentialRequestInput, secret: string): { urls: string[]; headers: Record<string, string> } {
   const baseUrl = resolveProbeBaseUrl(cred);
+  if (cred.provider === "gateway") {
+    const auth = { authorization: `Bearer ${secret}`, "x-api-key": secret };
+    return {
+      urls: modelUrls(baseUrl),
+      headers: composeUpstreamRequestHeaders({
+        protocol: { "user-agent": "DeepSonar", accept: "application/json" },
+        configured: configuredProbeHeaders(cred, baseUrl),
+        auth,
+      }),
+    };
+  }
   return {
     urls: modelUrls(baseUrl),
     headers: probeHeaders(cred, baseUrl, secret, resolveProbeProtocol(cred)),
@@ -738,7 +755,7 @@ async function summarizeCatalogResponse(
 }
 
 function assertModelCatalogSupported(provider: string): void {
-  if (!['anthropic', 'openai'].includes(provider)) {
+  if (!["gateway", "anthropic", "openai"].includes(provider)) {
     throw new CredentialProbeError("该 Provider 暂不支持模型目录", "configuration");
   }
 }
@@ -764,14 +781,27 @@ async function discoverModelCatalogWithSecret(
   secret: string,
   timeoutMs = 15_000,
 ): Promise<ModelCatalogDiscovery> {
-  if (!["anthropic", "openai"].includes(cred.provider)) {
+  if (!["gateway", "anthropic", "openai"].includes(cred.provider)) {
     return catalogUnavailable("configuration", "该 Provider 暂不支持模型目录");
   }
   try {
-    const result = await requestModelCandidate(modelRequest(cred, secret), timeoutMs);
+    const baseUrl = resolveProbeBaseUrl(cred);
+    const identityPromise = cred.provider === "gateway"
+      ? probeGatewayIdentity(baseUrl, Math.min(timeoutMs, 3_000))
+      : Promise.resolve(null);
+    const [result, identity] = await Promise.all([
+      requestModelCandidate(modelRequest(cred, secret), timeoutMs),
+      identityPromise,
+    ]);
+    const identityFields = identity
+      ? { gateway_vendor: identity.vendor, gateway_version: identity.version }
+      : {};
     if (!result.ok) {
       const category = discoveryCategoryForStatus(result.status);
-      return catalogUnavailable(category, discoveryDetail(result.status, category), safeSourceUrl(result.url));
+      return {
+        ...catalogUnavailable(category, discoveryDetail(result.status, category), safeSourceUrl(result.url)),
+        ...identityFields,
+      };
     }
     const payload = await readJsonBounded(result.response);
     const fetchedAt = now();
@@ -782,6 +812,7 @@ async function discoverModelCatalogWithSecret(
       source_url: safeSourceUrl(result.url),
       fetched_at: fetchedAt,
       available: true,
+      ...identityFields,
     };
   } catch (error) {
     if (error instanceof CredentialProbeError) {
@@ -844,12 +875,43 @@ export async function testCredential(cred: CredentialProbe): Promise<CredentialP
   }
 
   try {
-    if (!['anthropic', 'openai'].includes(cred.provider)) {
+    if (!["gateway", "anthropic", "openai"].includes(cred.provider)) {
       return {
         ok: false,
         detail: "该 Provider 暂不支持连接测试",
         category: "configuration",
         fetched_at: now(),
+      };
+    }
+    if (cred.provider === "gateway") {
+      const catalog = await discoverModelCatalogWithSecret(cred, secret, 10_000);
+      if (catalog.available && catalog.fetched_at) {
+        const vendorLabel = catalog.gateway_vendor === "magpie"
+          ? `Magpie 网关${catalog.gateway_version ? ` v${catalog.gateway_version}` : ""}`
+          : "统一网关";
+        return {
+          ok: true,
+          detail: `${vendorLabel}连接正常，已同步 ${catalog.models.length} 个模型`,
+          source_url: catalog.source_url,
+          fetched_at: catalog.fetched_at,
+          probe_path: "models",
+          model_catalog: catalog.models,
+          model_descriptors: catalog.model_descriptors,
+          model_catalog_source_url: catalog.source_url,
+          model_catalog_fetched_at: catalog.fetched_at,
+          ...(catalog.gateway_vendor ? { gateway_vendor: catalog.gateway_vendor } : {}),
+          ...(catalog.gateway_version !== undefined ? { gateway_version: catalog.gateway_version } : {}),
+        };
+      }
+      return {
+        ok: false,
+        detail: catalog.detail ?? detailForCategory(catalog.category ?? "unknown"),
+        category: catalog.category ?? "unknown",
+        source_url: catalog.source_url,
+        fetched_at: now(),
+        probe_path: "models",
+        ...(catalog.gateway_vendor ? { gateway_vendor: catalog.gateway_vendor } : {}),
+        ...(catalog.gateway_version !== undefined ? { gateway_version: catalog.gateway_version } : {}),
       };
     }
     // 先探测推理路径：它才是「这份凭据能不能跑 Job」的证据。目录路径只作补充，

@@ -28,7 +28,6 @@ import {
 } from "../../credentials.js";
 import {
   assertResolvedModelInCredentialCatalog,
-  extractModelsFromSettings,
   projectProviderRuntimeSnapshot,
   resolveModelSource,
   snapshotUpstreamModel,
@@ -47,7 +46,11 @@ import {
 } from "../extension-materialization/index.js";
 import {
   freezeProviderModelSnapshot,
+  resolveCredentialSelectableModels,
   resolveProviderCredentialForJob,
+  resolveWireProtocolForJob,
+  synthesizeCliSettingsForCredential,
+  wireProtocolToRouteStyle,
   ProviderCredentialResolveError,
 } from "../provider-adapter/index.js";
 import { selectCredentialSnapshotModel } from "./credential-model.js";
@@ -422,7 +425,7 @@ async function resolveAgentSnapshotForJobUnchecked(
     if (resolved) {
       credentialSelection = resolved.selection;
       selectedCredentialModel = selectModel(resolved);
-      agentCli = resolved.agent_cli!;
+      agentCli = resolved.resolved_agent_cli ?? resolved.agent_cli ?? agentCli;
       llm = {
         id: resolved.id,
         name: resolved.name,
@@ -448,7 +451,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   const leftoverCli = rejectNonCurrentAgentCli(agentCli);
   if (leftoverCli) throw new Error(leftoverCli);
   assertCredentialAllowlisted(agentAllowlist, llm?.id as string | undefined);
-  const settingsConfig = llm?.settings_config_json ?? {};
+  const rawSettingsConfig = llm?.settings_config_json ?? {};
   const manualConfigFiles = cfg
     ? await db`SELECT path, content, content_sha256 FROM role_config_files WHERE role_config_id = ${cfg.id as string} ORDER BY path`
     : [];
@@ -460,6 +463,16 @@ async function resolveAgentSnapshotForJobUnchecked(
   const configuredDefaultModel = agentAllowlist.default_model_ref;
   if (requestedModelRef && !llm) throw new Error(`模型 ${requestedModelRef} 需要可用的 LLM Provider`);
   const selectedModel = llm ? selectedCredentialModel : requestedModelRef ?? configuredDefaultModel ?? identity.model;
+  const settingsConfig = llm && (agentCli === "claude-code" || agentCli === "pi" || agentCli === "dsh")
+    ? synthesizeCliSettingsForCredential({
+      provider: String(llm.provider ?? ""),
+      agentCli,
+      model: selectedModel,
+      publicMetadata: llm.public_metadata_json,
+      settingsConfig: rawSettingsConfig,
+      modelCatalog: llm.model_catalog_json,
+    })
+    : rawSettingsConfig;
   const providerSnapshot = projectProviderRuntimeSnapshot({
     agentCli,
     roleModel: selectedModel,
@@ -485,12 +498,16 @@ async function resolveAgentSnapshotForJobUnchecked(
       agentCli,
       settingsConfig,
     });
-    const admitCatalogCli = typeof llm.agent_cli === "string" && llm.agent_cli.trim()
-      ? llm.agent_cli.trim()
-      : agentCli;
+    const selectableModels = resolveCredentialSelectableModels({
+      provider: String(llm.provider ?? ""),
+      agentCli: typeof llm.agent_cli === "string" ? llm.agent_cli : null,
+      publicMetadata: llm.public_metadata_json,
+      settingsConfig: rawSettingsConfig,
+      modelCatalog: llm.model_catalog_json,
+    });
     assertResolvedModelInCredentialCatalog({
       resolvedModel: snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.model,
-      catalogJson: extractModelsFromSettings(settingsConfig, admitCatalogCli),
+      catalogJson: selectableModels,
       allowPassthrough,
       modelSource,
     });
@@ -678,6 +695,14 @@ async function resolveAgentSnapshotForJobUnchecked(
   if (llm) {
     const allowPassthroughForFreeze = config.allowModelCatalogPassthrough
       || agentAllowlist.allow_model_catalog_passthrough;
+    const frozenRouteStyle = String(llm.provider ?? "") === "gateway" && (agentCli === "claude-code" || agentCli === "pi" || agentCli === "dsh")
+      ? wireProtocolToRouteStyle(resolveWireProtocolForJob({
+        provider: "gateway",
+        agentCli,
+        model: snapshotUpstreamModel(providerSnapshot) ?? providerSnapshot.model,
+        publicMetadata: llm.public_metadata_json,
+      }))
+      : undefined;
     const frozenPm = freezeProviderModelSnapshot({
       provider: String(llm.provider ?? ""),
       cliModelId: providerSnapshot.model,
@@ -690,6 +715,7 @@ async function resolveAgentSnapshotForJobUnchecked(
         ? [agentCli]
         : undefined,
       passthrough: allowPassthroughForFreeze,
+      ...(frozenRouteStyle ? { routeStyle: frozenRouteStyle } : {}),
     });
     if (frozenPm) provider_model = frozenPm;
   }

@@ -238,7 +238,7 @@ test("#707 resolve: CLI mismatch fail-closed (no soft fallback to candidates)", 
       assert.equal(error.repair.category, "permanent_failure");
       assert.equal(
         error.repair.next_action,
-        "enable_credential_pinned_to_role_cli_or_change_project_default_credential",
+        "enable_compatible_credential_or_change_project_default_credential",
       );
       const observed = error.repair.observed_shape as {
         candidates?: Array<{ credential_id?: string; agent_cli?: string | null; name?: string; secret?: string }>;
@@ -285,19 +285,31 @@ test("#707 resolve: default_credential_id CLI mismatch with no alternative fail-
   );
 });
 
-test("#707 resolve: null agent_cli fail-closed (no longer compatible with every CLI)", async () => {
-  const nullCli = { ...baseRow(CRED_A), agent_cli: null };
-  await assert.rejects(
-    () => resolveProviderCredentialForJob({
-      db: dbWith([nullCli]) as never,
+test("#1554 resolve: CLI-agnostic credential (agent_cli=null) serves all compatible CLIs including gateway routing groups", async () => {
+  const gatewayCred = {
+    ...baseRow(CRED_A),
+    provider: "gateway",
+    agent_cli: null,
+    public_metadata_json: {
+      base_url: "http://127.0.0.1:3425",
+      gateway_vendor: "magpie",
+      model_selection_mode: "all_discovered",
+      default_model: "group/daily-coding",
+    },
+    settings_config_json: {},
+    model_catalog_json: ["group/daily-coding", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],
+  };
+  for (const cli of ["claude-code", "pi", "dsh"] as const) {
+    const resolved = await resolveProviderCredentialForJob({
+      db: dbWith([gatewayCred]) as never,
       projectId: "project-1",
-      agentCli: "claude-code",
-      allowlist: allowlist({ enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
-      provider: "anthropic",
-    }),
-    (error: unknown) => error instanceof ProviderCredentialResolveError
-      && error.code === "provider_credential_cli_mismatch",
-  );
+      agentCli: cli,
+      allowlist: allowlist({ enabled_agent_clis: ["claude-code", "pi", "dsh"], enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
+      modelRef: "group/daily-coding",
+    });
+    assert.equal(resolved?.id, CRED_A);
+    assert.equal(resolved?.resolved_agent_cli, cli);
+  }
 });
 
 test("#707 resolve: protocol incompatible (claude-code × openai) is model_correctable", async () => {

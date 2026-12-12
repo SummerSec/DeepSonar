@@ -1,10 +1,11 @@
-import { buildRepairFeedback } from "@deepsonar/shared-types";
-import { extractModelsFromSettings, providerModelBudget } from "../../provider-settings.js";
+import { buildRepairFeedback, isCurrentAgentCli } from "@deepsonar/shared-types";
+import { providerModelBudget } from "../../provider-settings.js";
 import { ModelCatalogMismatchError } from "../../provider-effective-model.js";
 import { resolveCredentialModelRef, type ResolvedProviderCredential } from "../provider-adapter/resolve-credential.js";
 import { descriptorsWithClientBudgets, resolveModelTokenBudget } from "../provider-adapter/model-budget.js";
 import { resolveModelDescriptorCatalog, selectModelsForRequirements } from "../provider-adapter/descriptors.js";
 import { admitModelAgainstCatalog } from "../provider-adapter/model-catalog-admit.js";
+import { resolveCredentialSelectableModels } from "../provider-adapter/unified-gateway.js";
 
 /** Structured fail-closed when model is outside eligible catalog SSOT (#632). */
 function throwModelCapabilityMismatch(selectedModel: string, eligibleModelIds: string[]): never {
@@ -45,6 +46,7 @@ function throwModelCapabilityMismatch(selectedModel: string, eligibleModelIds: s
 /** Shared by candidate capacity evaluation and final snapshot materialization. */
 export function selectCredentialSnapshotModel(input: {
   credential: ResolvedProviderCredential;
+  agentCli?: string | null;
   modelRef?: string | null;
   explicitModelRef?: string | null;
   fallbackModelRefs?: readonly string[];
@@ -54,17 +56,28 @@ export function selectCredentialSnapshotModel(input: {
   contextSource?: "job" | "role_config";
 }): string | null {
   const { credential } = input;
-  const agentCli = credential.agent_cli!;
+  const agentCli = (isCurrentAgentCli(input.agentCli) ? input.agentCli : null)
+    ?? credential.resolved_agent_cli
+    ?? (isCurrentAgentCli(credential.agent_cli) ? credential.agent_cli : "claude-code");
   const settingsConfig = credential.settings_config_json;
   const requestedModelRef = input.explicitModelRef;
   let selectedModel = input.modelRef ?? null;
-  // Selection/admit SSOT: account-configured model ids from settings_config_json (#656/#679).
-  // Parse by credential agent_cli dialect so RoleConfig.model is checked against that shape.
-  const credentialAgentCli = typeof credential.agent_cli === "string" && credential.agent_cli.trim()
-    ? credential.agent_cli.trim()
-    : agentCli;
-  const configuredModelIds = extractModelsFromSettings(settingsConfig, credentialAgentCli);
-  const resolvedSelection = selectedModel ? resolveCredentialModelRef(settingsConfig, agentCli, selectedModel) : null;
+  const configuredModelIds = resolveCredentialSelectableModels({
+    provider: String(credential.provider ?? ""),
+    agentCli: credential.agent_cli,
+    publicMetadata: credential.public_metadata_json,
+    settingsConfig,
+    modelCatalog: credential.model_catalog_json,
+  });
+  const hasNativeSettings = settingsConfig && typeof settingsConfig === "object" && !Array.isArray(settingsConfig)
+    && Object.keys(settingsConfig as Record<string, unknown>).length > 0;
+  const normalizeRef = (ref: string): string | null => {
+    const trimmed = ref.trim();
+    if (!trimmed) return null;
+    if (configuredModelIds.includes(trimmed)) return trimmed;
+    return hasNativeSettings ? resolveCredentialModelRef(settingsConfig, agentCli, trimmed) : trimmed;
+  };
+  const resolvedSelection = selectedModel ? normalizeRef(selectedModel) : null;
   const budgetInputs: { roleContextWindowTokens: unknown; contextSource: "job" | "role_config" } = {
     roleContextWindowTokens: input.contextWindowTokens,
     contextSource: input.contextSource ?? "role_config",
@@ -116,7 +129,7 @@ export function selectCredentialSnapshotModel(input: {
   const eligible = selectModelsForRequirements(catalog, normalizedRequirements);
   const eligibleIds = new Set(eligible.map((row) => row.model_id));
   const isEligibleModelRef = (ref: string) => {
-    const id = resolveCredentialModelRef(settingsConfig, agentCli, ref);
+    const id = normalizeRef(ref);
     const descriptor = catalog.find((row) => row.model_id === id);
     if (!descriptor) return false;
     const budget = providerModelBudget({ agentCli, model: ref, settingsConfig,

@@ -42,3 +42,13 @@ export {
   type ResolveProviderCredentialInput,
   type ResolvedProviderCredential,
 } from "./resolve-credential.js";
+export {
+  isAnthropicNativeModelId,
+  probeGatewayIdentity,
+  resolveCredentialSelectableModels,
+  resolveEffectiveAgentCliForCredential,
+  resolveWireProtocolForJob,
+  synthesizeCliSettingsForCredential,
+  wireProtocolToRouteStyle,
+  type GatewayIdentityProbeResult,
+} from "./unified-gateway.js";

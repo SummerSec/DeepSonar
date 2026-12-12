@@ -42,7 +42,12 @@ import { hasInvalidProviderHeaders, providerCustomHeadersFromSettings } from "./
 import {
   modelCatalogMatchForRequest,
 } from "./provider-effective-model.js";
-import { claudeCliFingerprintHeaders } from "./claude-cli-fingerprint.js";
+import {
+  upstreamAuthHeaders,
+  upstreamFinalAuthHeaders,
+  upstreamProtocolHeaders,
+} from "./gateway-upstream-headers.js";
+export { upstreamAuthHeaders, upstreamFinalAuthHeaders, upstreamProtocolHeaders };
 import {
   assertGatewayRequestModelAllowed,
   gatewayRequestModelFromBody,
@@ -474,35 +479,6 @@ export async function revokeJobTokens(jobId: string, reason: string, tokenId?: s
   // SAFETY: the revoker uses only tagged queries and json; TransactionSql
   // implements both. The shared executor type also includes pool-only methods.
   await sql.begin((tx) => revokeJobTokensInTransaction(tx as unknown as typeof sql, jobId, reason, tokenId));
-}
-
-/**
- * #918: protocol defaults the Gateway trusts for a provider. Kept separate from the final
- * auth carriers so a CLI's own protocol headers can override the defaults while nothing
- * can override authentication.
- */
-export function upstreamProtocolHeaders(provider: string): Record<string, string> {
-  if (provider !== "anthropic") return {};
-  // #736: third-party Anthropic-compatible relays also fingerprint the Claude CLI.
-  return { "anthropic-version": "2023-06-01", ...claudeCliFingerprintHeaders() };
-}
-
-/** Final authentication, always generated from the currently bound credential. */
-export function upstreamFinalAuthHeaders(provider: string, secret: string): Record<string, string> {
-  switch (provider) {
-    case "anthropic":
-      // 官方 Anthropic 认 x-api-key；第三方兼容代理（及本机 Claude Code）认 Bearer。
-      return { authorization: `Bearer ${secret}`, "x-api-key": secret };
-    case "openai":
-      return { authorization: `Bearer ${secret}` };
-    default:
-      return {};
-  }
-}
-
-/** 按 provider 注入真实认证头（与 credential-test.ts 行为一致） */
-export function upstreamAuthHeaders(provider: string, secret: string): Record<string, string> {
-  return { ...upstreamProtocolHeaders(provider), ...upstreamFinalAuthHeaders(provider, secret) };
 }
 
 /** Observe known ASCII credentials even when unrelated escapes are invalid. */
@@ -1635,7 +1611,7 @@ export function registerGateway(app: FastifyInstance): void {
         throw error;
       }
       const secret = decryptSecret(cred as never);
-      const meta = (cred.public_metadata_json ?? {}) as { base_url?: string };
+      const meta = (cred.public_metadata_json ?? {}) as { base_url?: string; gateway_vendor?: string };
       const settingsBaseUrl = extractBaseUrlFromSettings(cred.settings_config_json);
       const baseUrl =
         meta.base_url ?? settingsBaseUrl ?? PROVIDER_ENV_MAP[safeProvider]?.defaultBaseUrl ?? "https://api.anthropic.com";
@@ -1677,8 +1653,9 @@ export function registerGateway(app: FastifyInstance): void {
           return deny(reply, 400, "Job credential in trailers", "credential_in_business_data");
         }
         requestTrailers = gatewayEndToEndHeaders([...connection, ...inboundTrailers], { request: true });
-        headers = appendGatewayHeaders({ ...upstreamProtocolHeaders(safeProvider), ...configured.headers }, req.raw.rawHeaders,
-          upstreamFinalAuthHeaders(safeProvider, secret));
+        const protocolOptions = { upstreamPath, gatewayVendor: typeof meta.gateway_vendor === "string" ? meta.gateway_vendor : null };
+        headers = appendGatewayHeaders({ ...upstreamProtocolHeaders(safeProvider, protocolOptions), ...configured.headers }, req.raw.rawHeaders,
+          upstreamFinalAuthHeaders(safeProvider, secret, protocolOptions));
       } catch { return deny(reply, 400, "Invalid proxy target or HTTP headers", "invalid_gateway_request"); }
 
       const gatewayAttemptId = typeof jt.attempt_id === "string" ? jt.attempt_id : null;

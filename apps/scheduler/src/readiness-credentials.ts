@@ -39,7 +39,8 @@ export async function resolveReadinessCredentials(
           allowPassthrough: allowPassthrough || allowlist.allow_model_catalog_passthrough }),
       });
       if (chosen) {
-        role.resolved_agent_cli = chosen.agent_cli;
+        const resolvedCli = chosen.resolved_agent_cli ?? chosen.agent_cli ?? role.resolved_agent_cli;
+        role.resolved_agent_cli = resolvedCli;
         credentials.push({
           role_config_id: configId, purpose: "llm", credential_id: chosen.id,
           name: chosen.name, kind: "llm_provider", provider: chosen.provider,
