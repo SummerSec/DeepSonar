@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 87);
+INSERT INTO schema_meta (id, version) VALUES ('global', 88);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1231,7 +1231,9 @@ CREATE TABLE canvas_workspace_snapshots (
   created_by_job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (project_id, canvas_id) REFERENCES canvases(project_id, id) ON DELETE RESTRICT,
-  CONSTRAINT canvas_workspace_snapshots_kind_check CHECK (kind IN ('source_baseline')),
+  CONSTRAINT canvas_workspace_snapshots_kind_check CHECK (
+    kind IN ('source_baseline', 'build_and_index_cache', 'analysis_context')
+  ),
   CONSTRAINT canvas_workspace_snapshots_version_check CHECK (snapshot_version >= 1),
   CONSTRAINT canvas_workspace_snapshots_manifest_sha_check CHECK (manifest_sha256 ~ '^[0-9a-f]{64}$'),
   CONSTRAINT canvas_workspace_snapshots_origin_check CHECK (origin IN ('human', 'agent', 'system')),
@@ -1297,11 +1299,15 @@ CREATE TABLE job_workspace_snapshots (
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (job_id, kind),
   FOREIGN KEY (project_id, canvas_id) REFERENCES canvases(project_id, id) ON DELETE RESTRICT,
-  CONSTRAINT job_workspace_snapshots_kind_check CHECK (kind IN ('source_baseline')),
+  CONSTRAINT job_workspace_snapshots_kind_check CHECK (
+    kind IN ('source_baseline', 'build_and_index_cache', 'analysis_context')
+  ),
   CONSTRAINT job_workspace_snapshots_version_check CHECK (snapshot_version >= 1),
   CONSTRAINT job_workspace_snapshots_sha_check CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
   CONSTRAINT job_workspace_snapshots_path_check CHECK (
-    mount_path = '/workspace/.deepsonar/snapshots/source_baseline'
+    (kind = 'source_baseline' AND mount_path = '/workspace/.deepsonar/snapshots/source_baseline')
+    OR (kind = 'build_and_index_cache' AND mount_path = '/workspace/.deepsonar/snapshots/build_and_index_cache')
+    OR (kind = 'analysis_context' AND mount_path = '/workspace/.deepsonar/snapshots/analysis_context')
   )
 );
 CREATE INDEX job_workspace_snapshots_snapshot_idx

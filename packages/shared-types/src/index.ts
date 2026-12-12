@@ -1350,8 +1350,9 @@ export const HubIntentPayload = z
       )
       .max(8)
       .optional(),
-    // Hub 可选显式冻结同 Canvas 的只读 source_baseline 快照精确版本（#1512；不自动选最新）。
+    // Hub 可选显式冻结同 Canvas 的只读工作区快照精确版本（#1512；不自动选最新，同类最多 1 个）。
     workspace_snapshot_id: z.string().uuid().optional(),
+    workspace_snapshot_ids: z.array(z.string().uuid()).min(1).max(3).optional(),
     expected_workspace_snapshot_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   })
   .strict();
