@@ -78,7 +78,8 @@ test("actual classifier handles docs, runtime inputs, unknowns, rename/delete an
       [["docs/architecture/adr/sub/0027-nested.md"], false],
       [["docs/DEPRECATIONS.md"], false],
       [["CLAUDE.md"], false],
-      [[".agents/skills/architecture-doc-sync/SKILL.md"], false],
+      [[".agents/skills/architecture-doc-sync/SKILL.md"], true],
+      [[".agents/skills/other-skill/SKILL.md"], false],
       [["DESIGN.md", "apps/web/src/App.tsx"], false],
       [["docs/superpowers/plans/2026-12-01-new-design.md", "packages/shared-types/src/x.ts"], false],
     ]) {
