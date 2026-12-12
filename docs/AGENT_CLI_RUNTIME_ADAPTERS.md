@@ -373,9 +373,11 @@ Executor 把平台生成的 stub 写到
 
 选定模型的 `contextWindow/maxTokens` 从创建期冻结预算物化，显式配置优先于目录声明，未知 CLI 默认不伪造。assistant `stopReason=length` 保留 text/tool/thinking-only 形状，不走通用完成 nudge；同一精确 Session 内按原生命周期与预算作有界恢复。诊断 `get_state` 不重发 bootstrap，手动 `compact` 不改变模型或压缩设置；空摘要和 start/end 不证明进展，也不发布缺身份/digest 的压缩成功事件。已接受完成正常结算，accepted human/cancel/timeout/未知效果停止新增请求；真实进程/Provider 错误来源不被覆盖。详见[预算与恢复专题](PI_MODEL_BUDGET_RECOVERY.md)及其 Actions 入口。
 
-### Pi 单次模型失败与内部重试边界（#1072）
+### Pi 单次模型失败与内部重试边界（#1072 / #1545）
 
-Pi 的模型消息失败与整个 RPC 执行结束是两个边界。`message_update` 中结构化 assistant 错误和 `message_end(stopReason=error)` 只保留当前模型消息失败，等待同一进程的重试结果和 `agent_settled`，不能据此关闭 stdin 或提前返回执行失败。原生重试只回滚失败消息贡献的文本，保留此前已完成消息的合法输出；文本与思考去重按消息隔离，空响应判定只使用当前消息，不能因历史成功文本非空而放行。正常 stop 但本轮仅有思考，或有用量却没有正文和工具调用时，未接纳完成的执行以 `PI_MODEL_RESPONSE_WITHOUT_OUTPUT` 结束，记录响应形状并停止催交。新 RPC turn 清除消息基线；原始 Session/Evidence 不改写。后续成功 assistant 消息才能清除这笔待判定错误；仅 `auto_retry_end(success=true)`、`context_edit` 删除失败消息或新请求已发出都不能证明恢复成功。
+Pi 的模型消息失败与整个 RPC 执行结束是两个边界。`message_update` 中结构化 assistant 错误和 `message_end(stopReason=error)` 只保留当前模型消息失败，等待同一进程的重试结果和 `agent_settled`，不能据此关闭 stdin 或提前返回执行失败。原生重试只回滚失败消息贡献的文本，保留此前已完成消息的合法输出；文本与思考去重按消息隔离，空响应判定只使用当前消息，不能因历史成功文本非空而放行。
+
+当正常 `stop` 且未接纳完成时，若本轮响应形状为 `thinking_only`（例如模型把原始工具调用标签写进 `thinking` 块而未产生结构化工具调用或正文，#1545），非只读运行在复用 `completionGate` 与 `recoveryGuard`（校验 `waiting_human` / `completion_accepted` / `cancelled` / `timeout` / `budget_exhausted` / `unknown_external_effect` / 身份与租约，缺省守卫 fail-closed）通过后，允许在同一 Session 内发送短纠偏提示（连续上限 2 次、单次运行总上限 6 次，记录 `PI_THINKING_ONLY_RECOVERY_SENT` 诊断）。正常输出回合重置连续计数；平台不解析或代执行 `thinking` 块中的私有 XML 标签，不扩容预算，不改写原始 Session/Evidence，也不重放未知外部效果，且不覆盖未解决的 `piPendingMessageError`。当纠偏次数耗尽、守卫拒绝、只读会话、或响应形状为 `empty`（保持零重试）时，以 `PI_MODEL_RESPONSE_WITHOUT_OUTPUT` 结束，记录响应形状与纠偏次数并停止催交；DSH 的 `DSH_MODEL_RESPONSE_WITHOUT_OUTPUT` 保持零重试（另行评估）。新 RPC turn 清除消息基线；原始 Session/Evidence 不改写。后续成功 assistant 消息才能清除待判定错误；仅 `auto_retry_end(success=true)`、`context_edit` 删除失败消息或新请求已发出都不能证明恢复成功。
 
 `agent_settled` 时仍有待判定错误则失败；重试耗尽、aborted、RPC/扩展错误以及进程非零退出或传输中断继续失败，后续模型成功不能清除独立进程/协议错误。恢复后的运行仍经过原完成门，只有 Scheduler 接受的 durable receipt 决定业务完成；原 Session/Attempt、累计预算、lease/deadline 与未知效果边界不变。本修复不新增模型请求、持久会话重启或 Job 自动重跑，也不将裸 `terminated` 认定为无条件可重试错误。
 
