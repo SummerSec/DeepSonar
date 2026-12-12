@@ -190,7 +190,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
   双 UUID 标签不是部署归属证明。共享资产 guest 探针要求唯一只读挂载，回归接既有 Actions。
 - **代码入口**：[Job lifecycle recovery](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[资源清理](../../apps/scheduler/src/resource-cleanup.ts)、[历史 Docker 卷只读归属核对](../SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)、[Attempt cancellation](../../apps/scheduler/src/domains/job-attempt/provision-cancellation.ts)。
-- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:integration:shared-assets-volume`、`pnpm ci:smoke:opensandbox-reaper`。
+- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:integration:shared-assets-volume`。
 
 ### FR-JOB-005 未知外部效果禁止重放
 
@@ -208,7 +208,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
   投影不改变结清/恢复 gate，不以无信号等待启动恢复。#1012 正常人工等待的 pending agent_run 仅在宿主已确认原 sandbox 消失且同一活动 Attempt/持久 human 事件仍匹配时，先原子撤销旧运行 grants 再结清；等待标签或中断状态不是退出证明，unknown/清理失败/取消与其他效果仍闭锁。
 - **代码入口**：[Attempt 应用](../../apps/scheduler/src/domains/job-attempt/application.ts)、[reconcile](../../apps/scheduler/src/reconcile.ts)、[Effect schema](../../database/schema.sql)、[工作台重试投影](../../apps/web/src)。
-- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`、`pnpm ci:smoke:opensandbox-reconcile`；人工核对 unknown 不提示安全重放；#1002 Management 的真实 HTTP 权限/跨项目/Job、精确重试/竞争/原生锁忙及 unknown 用量/已耗预算不变接 recovery；#1036 投影矩阵（分类优先级、脱敏边界）接 `pnpm ci:unit:recovery`，等待分类/单 Job 诊断与权限拒绝回归接 `pnpm ci:integration:canvas-facts`；#899 实际 CLI、active 拒绝/内核结算、竞争与 plan gate 的隔离 PostgreSQL 回归见 `pnpm ci:integration:platform-upgrade`，最终 SHA Actions 结果另计。
+- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`；人工核对 unknown 不提示安全重放；#1002 Management 的真实 HTTP 权限/跨项目/Job、精确重试/竞争/原生锁忙及 unknown 用量/已耗预算不变接 recovery；#1036 投影矩阵（分类优先级、脱敏边界）接 `pnpm ci:unit:recovery`，等待分类/单 Job 诊断与权限拒绝回归接 `pnpm ci:integration:canvas-facts`；#899 实际 CLI、active 拒绝/内核结算、竞争与 plan gate 的隔离 PostgreSQL 回归见 `pnpm ci:integration:platform-upgrade`，最终 SHA Actions 结果另计。
 
 ### FR-JOB-006 provision never_started 与宿主确认零残留结算
 
@@ -228,7 +228,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **决策来源**：启动恢复必须先处理上一进程的外部遗留，再开放新的领取，避免重复资源和半终态。
 - **实现状态**：as-built；启动顺序与准备阶段条件分开实现，unknown 不回到 pending。
 - **代码入口**：[reconcile](../../apps/scheduler/src/reconcile.ts)、[Scheduler 启动](../../apps/scheduler/src/index.ts)、[Job lifecycle](../../apps/scheduler/src/domains/job-lifecycle/application.ts)。
-- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`、`pnpm ci:smoke:opensandbox-reconcile`；人工核对 dispatcher/reaper 只在 reconcile 完成后启动。
+- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`；人工核对 dispatcher/reaper 只在 reconcile 完成后启动。
 
 ### FR-JOB-008 Reaper 与终态幂等
 
@@ -238,7 +238,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **决策来源**：运维判定和外部清理是平台责任，迟到回调不能重新取得执行权。
 - **实现状态**：as-built；Reaper 和状态条件更新复用 Job/Attempt effect identity。终态 model token 与 Control token 撤销在同一 Job 终态事务内完成，不另取 Job lock，也不吞掉撤销异常；回滚夹具保持 Job/model token/Control token/audit 原子性，终态后的真实 HTTP 请求返回 401。
 - **代码入口**：[Dispatcher/Reaper](../../apps/scheduler/src/dispatcher.ts)、[Job lifecycle](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[token revocation](../../apps/scheduler/src/gateway-token-revocation.ts)、[配置](../../apps/scheduler/src/config.ts)。
-- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:runtime-cleanup`、`pnpm ci:smoke:opensandbox-reaper`；`terminal-bootstrap-regression.log` 记录 12 pass/0 skip，覆盖 bootstrap、ordinary Hub 无 v1 audit、依赖执行和 terminal rollback；人工重复取消/迟到回调核对稳定结果。#946 的未知/未结清效果不能被记为人的超时，active/inactive Attempt 与 planned/pending/unknown、多 tick 和正常到期回归接 `pnpm ci:integration:job-lifecycle`；真实通知投递计时仍未实现。
+- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:unit:runtime-cleanup`；`terminal-bootstrap-regression.log` 记录 12 pass/0 skip，覆盖 bootstrap、ordinary Hub 无 v1 audit、依赖执行和 terminal rollback；人工重复取消/迟到回调核对稳定结果。#946 的未知/未结清效果不能被记为人的超时，active/inactive Attempt 与 planned/pending/unknown、多 tick 和正常到期回归接 `pnpm ci:integration:job-lifecycle`；真实通知投递计时仍未实现。
 
 ### FR-JOB-014 重试创建新 Attempt
 
@@ -423,7 +423,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 ### FR-KNOW-001 项目知识的受治理生命周期
 
 - **规范要求**：项目 Memory 和 Skill 必须保持稳定身份和不可变版本。草稿、候选和评测输入不得进入普通 Job 目录。读取时必须同时满足 Job 冻结权限与当前授权，不得复活原 Job 的 token。
-  - **任务收尾**：普通业务 Job 可以在原会话中通过 `submit_task_knowledge_suggestion` 提交有证据的建议。任务成功后在原画布汇总。符合条件的 Memory 直接入库，Skill 保留为候选。操作员可以单独送评，评测结果不自动发布。见[历史设计](../archive/specs/2026-11-21-task-knowledge-closeout-design.md)与[现行契约](../PROJECT_KNOWLEDGE.md)。
+  - **任务收尾**：普通业务 Job 可以在原会话中通过 `submit_task_knowledge_suggestion` 提交有证据的建议。任务成功后在原画布汇总。符合条件的 Memory 直接入库，Skill 保留为候选。操作员可以单独送评，评测结果不自动发布。见[现行契约](../PROJECT_KNOWLEDGE.md)。
   - **显式整理**：`request_project_knowledge` 仍须校验来源、版本摘要、权限、预算、幂等和未决效果。不得通过反馈绕过准入。
   - **用后评价**：实际使用后必须评价所用版本，修订不替代评价。`record_knowledge_feedback` 仅记录反馈，返回 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，不创建整理工作。缺评不阻止业务完成；仅拉取不能证明采纳或收益。
   - **独立评测**：需要治理的非复用提案须经过 maker、六类场景各两个独立试验组、evaluator 和 reviewer，才可原子激活。共同材料须显式选择并冻结 `task_inputs`。试验不能读取评分规则或另一组输入；快照收紧工具、网络和角色预加载权限。
@@ -633,7 +633,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **规范要求**：Research priority 必须表示相对注意力排序并记录 model/prompt revision/reason；不得把 priority_score 写成 severity 或 Verify 门禁，也不得改变报告收敛条件。
 - **决策来源**：排序是研究辅助维度，风险严重度和证据门禁有独立责任方。
 - **实现状态**：as-built；排序理由明确说明不改 verify/severity/report。
-- **代码入口**：[Research ranking](../../apps/scheduler/src/domains/finding-research/policy.ts)、[state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Research tests](../../apps/scheduler/src/research-knownness-coverage.test.ts)。
+- **代码入口**：[Research ranking](../../apps/scheduler/src/domains/finding-research/policy.ts)、[state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Research tests](../../apps/scheduler/src/finding-state-matrix.test.ts)。
 - **验证证据**：`pnpm ci:unit:finding-research`、`pnpm ci:integration:finding-research`。
 
 ### FR-RSCH-003 研究失败隔离主事务
@@ -713,7 +713,7 @@ Plan 可选显式关联目标评审已接线：plan_binding.goal_review 记录�
 - **决策来源**：镜像 pull 是外部效果，回收错误会破坏在途或回滚所需资源。
 - **实现状态**：as-built；pull task 重启标记 interrupted，自动估算和重试范围由源码限定。
 - **代码入口**：[pull timeout](../../apps/scheduler/src/runtime-image-pull-timeout.ts)、[GC](../../apps/scheduler/src/runtime-image-gc.ts)、[schema](../../database/schema.sql)。
-- **验证证据**：`pnpm ci:unit:runtime-images`、`pnpm ci:smoke:opensandbox-reconcile`、`pnpm ci:unit:runtime-cleanup`。
+- **验证证据**：`pnpm ci:unit:runtime-images`、`pnpm ci:unit:runtime-cleanup`。
 
 ### FR-CRED-001 凭据加密存储与安全投影
 
@@ -911,7 +911,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **决策来源**：Prompt injection、恶意 HTML/JS 和生成 PoC 都可能主动攻击执行环境。
 - **实现状态**：as-built；网络和 sandbox limits 在快照中校验，完整真实环境安全性仍需人工部署验收。
 - **代码入口**：[sandbox runtime](../../packages/runtime-sandbox/src)、[OpenSandbox config](../../packages/runtime-sandbox/src/opensandbox.ts)、[安全设计](../../DESIGN.md)。
-- **验证证据**：`pnpm ci:unit:runtime-sandbox`、`pnpm ci:gate:opensandbox-config-schema`、`pnpm ci:smoke:opensandbox`；人工核对真实部署网络/挂载。
+- **验证证据**：`pnpm ci:unit:runtime-sandbox`、`pnpm ci:gate:opensandbox-config-schema`；人工核对真实部署网络/挂载。
 
 ### NFR-SEC-003 Secret 脱敏、日志和审计红线
 
@@ -975,7 +975,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **决策来源**：调度器和外部执行器的时序不可靠；数据库锁只保护持久状态，不能把外部网络清理错误地描述为同一事务。
 - **实现状态**：部分达标；Reaper 和取消路径使用事务、锁序与状态条件更新，外部清理通过独立幂等入口回收；跨事务清理与 Canvas/Job 并行竞态仍需按具体 effect identity 做人工核查。
 - **代码入口**：[Job lifecycle recovery](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[attempt cancellation](../../apps/scheduler/src/domains/job-attempt/provision-cancellation.ts)、[Attempt lease](../../apps/scheduler/src/attempt-lease.ts)、[recovery tests](../../apps/scheduler/src/recovery-issue186.integration.test.ts)。
-- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:unit:recovery`、`pnpm ci:smoke:opensandbox-reaper`；本轮补精确 timer stop、迟到 alive、Job 锁等待后 owner 换代及 Job/Attempt 双 sandbox 续租拒绝源码，main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
+- **验证证据**：`pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:unit:recovery`；本轮补精确 timer stop、迟到 alive、Job 锁等待后 owner 换代及 Job/Attempt 双 sandbox 续租拒绝源码，main 616d7a36 工程验收见[发布基线](../RELEASE_RUNTIME_IMAGES.md#v0615-集成证据与升级边界)；后续 SHA 另验。
 
 ### NFR-REL-003 运维重试投影
 
@@ -991,7 +991,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **决策来源**：Unknown 是事实状态而非普通 transient error，猜测重放会造成重复副作用。
 - **实现状态**：as-built；默认 replay policy 为 `never`。
 - **代码入口**：[Effect schema](../../database/schema.sql)、[Job recovery](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[recovery integration](../../apps/scheduler/src/recovery-issue186.integration.test.ts)。
-- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`、`pnpm ci:smoke:opensandbox-reconcile`。
+- **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`。
 
 ### NFR-REL-009 平台故障隔离
 
@@ -1004,7 +1004,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：语义事件必须落库，原始运行流必须进入可寻址 Evidence 冷存储，实时 stream-bus 只能作为非权威投递；跨副本无法读取共享 BLOB 时必须显式返回 unavailable/4415，不得伪造完整流。
 - **决策来源**：实时通道会丢消息，补读需要权威来源和拓扑可见性。
 - **实现状态**：as-built；evidence 补读和 `visibility=unavailable` 已有路径。
-- **代码入口**：[evidence stream](../../apps/scheduler/src/evidence.ts)、[query planes](../../apps/scheduler/src/query-planes.ts)、[stream routes](../../apps/scheduler/src/domains/stream/routes.ts)。
+- **代码入口**：[evidence stream](../../apps/scheduler/src/evidence.ts)、[stream routes](../../apps/scheduler/src/domains/stream/routes.ts)。
 - **验证证据**：`pnpm ci:unit:recovery`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:web-facts`；人工验证多副本无共享卷。
 
 ### NFR-REL-005 Report/Research 失败隔离
@@ -1108,7 +1108,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **决策来源**：容器存活不等于可安全执行，错误就绪会把资源问题扩大为 Job 失败。
 - **实现状态**：as-built；启动 gate、健康端点和 image readiness 分层。#1119/#1046 的创建熔断独立计入真实 create 阶段服务故障与目录创建 500，半开失败冷却指数递增至有界上限，策略经环境正整数校验，计数不授权重放。配置与真实 Dispatcher/受控 runner 到 PG 暂停认领组合回归已接现有 Actions。生产、Worker、外置 Kubernetes 共用鉴权 List 探针并核验端口，Scheduler 使用同一管理接口契约；试运行包与隔离 smoke 携带所需脚本。List 成功与 create 成功分别观测，见 [OpenSandbox 专题](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。
 - **代码入口**：[readiness](../../apps/scheduler/src/readiness.ts)、[image warmup](../../apps/scheduler/src/runtime-image-warmup.ts)、[readiness tests](../../apps/scheduler/src/readiness.test.ts)。
-- **验证证据**：`pnpm ci:unit:startup-gate`、`pnpm ci:unit:runtime-cleanup`、`pnpm ci:smoke:opensandbox-prod`。
+- **验证证据**：`pnpm ci:unit:startup-gate`、`pnpm ci:unit:runtime-cleanup`。
 
 ### NFR-OPS-002 Reaper 与运行时超时配置
 
@@ -1150,7 +1150,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **决策来源**：外部执行器和 Provider 都是不可信外部效果，Scheduler 需要统一凭据、预算、审计和清理。
 - **实现状态**：as-built；runtime adapter 和 Gateway 是唯一受治理出口，长期密钥不写入快照/沙箱。 #1092 的 [进度消费与保活](../AGENT_CLI_RUNTIME_ADAPTERS.md#进度消费与-websocket-保活1092)在 chunk/RPC 边界协作让出 I/O，完整保留进度及 OM 隐私策略，不新增重连/重放 authority。 #1088 仅有效 PTY 退出帧决定 CLI 退出码；传输与宿主终止诊断经原 Evidence 留证，不授予新执行或效果重放。详见 [CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#opensandbox-pty-退出诊断1088)。
 - **代码入口**：[runtime-sandbox](../../packages/runtime-sandbox/src)、[Scheduler runtime adapter](../../apps/scheduler/src/runtime.ts)、[Gateway](../../apps/scheduler/src/gateway.ts)、[Provider 凭据解析](../../apps/scheduler/src/domains/provider-adapter/resolve-credential.ts)。
-- **验证证据**：`pnpm ci:unit:executor-real`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:smoke:opensandbox`；人工核对 Sandbox/Provider 请求不绕过 Scheduler。
+- **验证证据**：`pnpm ci:unit:executor-real`、`pnpm ci:unit:runtime-sandbox`；人工核对 Sandbox/Provider 请求不绕过 Scheduler。
 
 ### IR-002 Model Provider 与 Gateway
 
@@ -1166,7 +1166,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **决策来源**：执行资源可能远程、多副本或短暂不可用，控制面需要可替换 adapter 和持久节点目录。
 - **实现状态**：as-built；节点 catalog 在 Postgres，OpenSandbox key 仅驻留 Scheduler 内存并持久化 fingerprint。受管 Docker/Worker 新增相同 Engine 的 init 声明预检（#1002 P2-11）；普通依赖启动 fail closed，不改变注册/Job 控制边界，不认证外部节点逐容器限额。
 - **代码入口**：[Worker registry](../../apps/scheduler/src/domains/worker-nodes/registry.ts)、[OpenSandbox adapter](../../packages/runtime-sandbox/src/opensandbox.ts)、[worker routes](../../apps/scheduler/src/domains/worker-nodes/routes.ts)。
-- **验证证据**：`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:smoke:opensandbox-api`、`pnpm ci:smoke:opensandbox-dispatch`。
+- **验证证据**：`pnpm ci:unit:runtime-cleanup`、`pnpm ci:unit:runtime-sandbox`。
 
 ### IR-004 OCI Registry 与运行时发布清单
 
@@ -1189,7 +1189,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：shared asset Blob 必须通过受治理的 BlobStore fs/s3 抽象读写并以 URI/SHA 引用；Evidence、Session 和 Report 必须继续使用各自的执行事实/报告读取路径并暴露可见性、游标和 digest，不得把它们泛化为 shared asset BlobStore，也不得把本地路径当成跨副本事实。
 - **决策来源**：shared asset 是可复用内容，Evidence/Session 是按 Attempt 保存的执行事实，Report 是冻结投影；三者的所有权、补读和跨副本可见性不同，混用会制造第二事实来源。
 - **实现状态**：部分达标；shared asset 已有 fs/s3 BlobStore 与内容寻址边界，Evidence 仍由 `BLOB_DIR` 下的本地 Evidence store 直接读写，Session/Report 也保留各自 reader；跨副本不可见路径需按部署拓扑核验。
-- **代码入口**：[shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[Evidence local store](../../apps/scheduler/src/evidence.ts)、[query planes](../../apps/scheduler/src/query-planes.ts)、[shared asset docs](../SHARED_ASSET_BLOB_STORE.md)。
+- **代码入口**：[shared asset application](../../apps/scheduler/src/domains/shared-assets/application.ts)、[Evidence local store](../../apps/scheduler/src/evidence.ts)、[shared asset docs](../SHARED_ASSET_BLOB_STORE.md)。
 - **验证证据**：`pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets-volume`、`pnpm ci:unit:recovery`；人工分别核对 shared asset BlobStore 与 Evidence/Session/Report reader，验证无共享 BLOB 时返回 unavailable（验证入口，本次行为测试未执行）。
 
 ### IR-007 Git Skill Source
@@ -1255,7 +1255,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **规范要求**：PostgreSQL/API 必须拥有管理/审计真相，Canvas 必须拥有过程真相，Sandbox/Evidence 必须拥有执行真相，Scheduler 必须是唯一有副作用的执行者；模型、插件、Web 不得直接改数据库、容器、凭据、Job snapshot 或终态。
 - **决策来源**：职责边界是系统可验证性的基础，避免第二状态机和隐式副作用。
 - **实现状态**：as-built；各 bounded context 通过应用事务和 route registrar 组合。
-- **代码入口**：[设计摘要](../../DESIGN.md)、[架构细则](../ARCHITECTURE.md)、[Job state write inventory](../../apps/scheduler/src/job-state-write-inventory.test.ts)。
+- **代码入口**：[设计摘要](../../DESIGN.md)、[架构归属表](README.md)、[Job state write inventory](../../apps/scheduler/src/job-state-write-inventory.test.ts)。
 - **验证证据**：`pnpm ci:unit:bounded-contexts`、`pnpm ci:unit:scheduler-characterization`；人工按状态写入清单审查新增入口。
 
 ### CON-002 当前契约不向后兼容
@@ -1366,7 +1366,7 @@ Job Attempt 先写 effect intent/账本，外部 provision/执行可能在 `effe
 
 Reaper 对 timeout、stall、lease expiry、waiting_human timeout 走有界恢复（FR-JOB-008、NFR-REL-002），数据库终态由事务条件原子判定，外部 cleanup 在事务外按 effect identity 幂等补偿；未知效果不得自动 replay，运维投影不得推荐 `retry_same_session`（NFR-REL-003、NFR-REL-008）。
 
-可核对入口为 `pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`、`pnpm ci:smoke:opensandbox-reconcile`、`pnpm ci:smoke:opensandbox-reaper`；真实 OpenSandbox、多副本和 Broker 验收仍需人工环境证据。
+可核对入口为 `pnpm ci:unit:recovery`、`pnpm ci:integration:recovery`；真实 OpenSandbox、多副本和 Broker 验收仍需人工环境证据。
 
 ## 7. 事实核查边界
 

@@ -135,26 +135,7 @@ test("managed OpenSandbox resource preflight shares the server Engine and remain
   assert.doesNotMatch(script, /connection\.request\("(?:POST|PUT|DELETE)"/);
 });
 
-test("isolated OpenSandbox production smoke stages the exact preflight reader in its project directory", () => {
-  const reader = readFileSync(join(root, "deploy/opensandbox/resource-preflight.py"));
-  for (const file of ["agent-harness/test-opensandbox-poc.ts", "agent-harness/opensandbox/opensandbox-prod-official.poc.ts"]) {
-    const source = readFileSync(join(root, file), "utf8");
-    assert.match(source, /--project-directory/);
-    const copy = source.split("\n").find(line => line.includes('writeFileSync(join(dir, "opensandbox/resource-preflight.py")'));
-    assert.ok(copy, `${file}: isolated project directory must stage its mandatory reader`);
-    const dir = mkdtempSync(join(tmpdir(), "opensandbox-reader-input-"));
-    try {
-      mkdirSync(join(dir, "opensandbox"));
-      // Execute the actual fixture staging statement, not a duplicate copy implementation.
-      runInNewContext(copy, { dir, repoRoot: root, deployDir: join(root, "deploy"), join, readFileSync, writeFileSync }, { timeout: 1000 });
-      assert.deepEqual(readFileSync(join(dir, "opensandbox/resource-preflight.py")), reader);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
-});
-
-test("production, worker and external Kubernetes share authenticated List readiness and stage the script", () => {
+test("production, worker and external Kubernetes share authenticated List readiness", () => {
   for (const file of ["deploy/docker-compose.opensandbox.prod.yml", "deploy/docker-compose.worker.yml",
     "deploy/docker-compose.opensandbox.k8s.yml"]) {
     const compose = readFileSync(join(root, file), "utf8");
@@ -172,53 +153,12 @@ test("production, worker and external Kubernetes share authenticated List readin
   const productionCompose = readFileSync(join(root, "deploy/docker-compose.opensandbox.prod.yml"), "utf8");
   const mountedFiles = [...new Set([...productionCompose.matchAll(/\.\/(opensandbox\/[^:\s]+):/g)].map(match => match[1]!))];
   assert.ok(mountedFiles.includes("opensandbox/dockerenv"));
-  for (const file of ["agent-harness/test-opensandbox-poc.ts", "agent-harness/opensandbox/opensandbox-prod-official.poc.ts"]) {
-    const source = readFileSync(join(root, file), "utf8");
-    const dir = mkdtempSync(join(tmpdir(), "opensandbox-health-input-"));
-    try {
-      mkdirSync(join(dir, "opensandbox"));
-      for (const mountedFile of mountedFiles) {
-        const copy = source.split("\n").find(line => line.includes(`writeFileSync(join(dir, "${mountedFile}")`));
-        assert.ok(copy, `${file} must stage mounted file ${mountedFile}`);
-        runInNewContext(copy, { dir, repoRoot: root, deployDir: join(root, "deploy"), join, readFileSync, writeFileSync }, { timeout: 1000 });
-        assert.deepEqual(readFileSync(join(dir, mountedFile)), readFileSync(join(root, "deploy", mountedFile)));
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
   const compat = readFileSync(join(root, "deploy/docker-compose.podman-compat.opensandbox.yml"), "utf8");
   assert.match(compat, /condition: service_started/);
   const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
   assert.match(workflow, /run: pnpm ci:unit:opensandbox-management-probe/);
   const scripts = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).scripts;
   assert.equal(scripts["ci:unit:opensandbox-management-probe"], "python3 deploy/opensandbox/management-health.test.py");
-});
-
-test("offline trial CLI packages and checksum-binds both mounted OpenSandbox readers", () => {
-  const dir = mkdtempSync(join(tmpdir(), "opensandbox-trial-readers-"));
-  try {
-    mkdirSync(join(dir, "images"));
-    for (const component of ["scheduler", "web", "image-admission"]) {
-      writeFileSync(join(dir, "images", `deepsonar-${component}.tar`), `offline-${component}`);
-      writeFileSync(join(dir, "images", `deepsonar-${component}.id`), `sha256:${"b".repeat(64)}\n`);
-    }
-    execFileSync(process.execPath, [join(root, "deploy/issue752-package-trial.mjs"),
-      "--out", dir, "--source-sha", "a".repeat(40)], { stdio: "pipe" });
-    const checksums = readFileSync(join(dir, "SHA256SUMS"), "utf8").split("\n");
-    for (const script of ["resource-preflight.py", "management-health.py"]) {
-      const relative = `deployment/deploy/opensandbox/${script}`;
-      const packaged = readFileSync(join(dir, relative));
-      assert.deepEqual(packaged, readFileSync(join(root, "deploy/opensandbox", script)));
-      const digest = createHash("sha256").update(packaged).digest("hex");
-      assert.ok(checksums.includes(`${digest}  ${relative}`), `${script} must be checksum-bound`);
-    }
-    const compose = readFileSync(join(dir, "deployment/deploy/docker-compose.opensandbox.prod.yml"), "utf8");
-    assert.match(compose, /management-health\.py:\/etc\/opensandbox\/management-health\.py:ro/);
-    assert.match(compose, /resource-preflight\.py:\/etc\/opensandbox\/resource-preflight\.py:ro/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 test("OpenSandbox production overlay is the default real deploy path", () => {
@@ -251,24 +191,7 @@ test("OpenSandbox production overlay is the default real deploy path", () => {
   assert.match(deploySh, /down\/logs\/status\/check\/pull must not/);
   assert.match(deployPs1, /IsNullOrWhiteSpace\(\$env:SANDBOX_PROVIDER\)/);
   assert.match(deployPs1, /docker-compose.opensandbox.prod.yml/);
-  const pkg = readFileSync(join(root, "package.json"), "utf8");
   const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
-  assert.match(pkg, /ci:smoke:opensandbox-prod-stack/);
-  // After #588, smoke scripts build runtime-manual-contract before runtime-sandbox.
-  const smokeBuildPrefix = /pnpm --filter @deepsonar\/runtime-manual-contract build && pnpm --filter @deepsonar\/runtime-sandbox build/;
-  for (const script of [
-    "ci:smoke:opensandbox-prod-compose",
-    "ci:smoke:opensandbox-prod-official",
-    "ci:smoke:opensandbox-reconcile",
-    "ci:smoke:opensandbox-reaper",
-    "ci:smoke:opensandbox-dispatch",
-    "ci:smoke:opensandbox-api",
-    "ci:smoke:opensandbox-cli-control",
-    "ci:smoke:opensandbox-gvisor",
-    "ci:smoke:opensandbox-k8s-assets",
-  ]) {
-    assert.match(pkg, new RegExp(`${script}": ".*${smokeBuildPrefix.source}`));
-  }
   const isolate = readFileSync(join(root, "deploy/docker-compose.opensandbox.prod-isolated.yml"), "utf8");
   assert.match(isolate, /name: \$\{OPEN_SANDBOX_POC_GATEWAY_UPSTREAM_VOL:-os-poc-gateway-upstream\}/);
   assert.doesNotMatch(isolate, /deepsonar-gateway-upstream/);
@@ -357,83 +280,14 @@ test("OpenSandbox Kubernetes overlay pins Kata BatchSandbox and official schema"
   assert.match(k8sCompose, /\/etc\/opensandbox\/management-health\.py/);
   assert.doesNotMatch(k8sCompose, /docker\.sock|:latest/);
   assert.doesNotMatch(k8sCompose, /container_name: deepsonar-opensandbox$/m);
-  const assetsPoc = readFileSync(join(root, "packages/runtime-sandbox/poc/opensandbox-k8s-assets-poc.ts"), "utf8");
   const runtime = readFileSync(join(root, "apps/scheduler/src/runtime.ts"), "utf8");
-  assert.match(assetsPoc, /OPEN_SANDBOX_POC_K8S_ASSETS/);
-  assert.match(assetsPoc, /KubernetesSharedAssetsVolumeManager/);
-  assert.match(assetsPoc, /sharedAssetsMount/);
-  assert.match(assetsPoc, /OPENSANDBOX_POC_K8S_ASSETS_WRITABLE/);
-  assert.match(assetsPoc, /OPENSANDBOX_POC_K8S_PVC_LEFTOVER/);
   assert.match(runtime, /KubernetesSharedAssetsVolumeManager/);
   assert.match(runtime, /OPEN_SANDBOX_KUBECONFIG/);
 });
 
-test("OpenSandbox vendor CLI PoC routes models through Scheduler Gateway", () => {
-  const poc = readFileSync(join(root, "agent-harness/opensandbox/opensandbox-cli-control.poc.ts"), "utf8");
-  assert.match(poc, /registerGateway/);
-  assert.match(poc, /mintJobToken/);
-  assert.match(poc, /encryptSecret/);
-  assert.match(poc, /materializePrivateJobFiles\(host, \{/);
-  assert.match(poc, /"gateway-token": token\.plaintext/);
-  assert.match(poc, /privateCredentialEnvironment\(gatewayEnv, privateFiles\)/);
-  assert.match(poc, /network: "restricted"/);
-  assert.match(poc, /DEEPSONAR_ALLOW_EGRESS: "0"/);
-  assert.doesNotMatch(poc, /network: "egress"/);
-  assert.match(poc, /vendor key leaked into OpenSandbox worker env/);
-  assert.match(poc, /vendor key leaked into OpenSandbox worker workspace/);
-  assert.match(poc, /runtimeCliEnv/);
-  assert.match(poc, /nudgesLeft/);
-  assert.match(poc, /completion gate missing session/);
-  assert.match(poc, /skillMaterializationPath/);
-  assert.match(poc, /DEEPSONAR_CONTROL_SKILL/);
-  assert.match(poc, /PLATFORM_SYSTEM_PROMPT/);
-  assert.match(poc, /systemPromptPath/);
-  assert.match(poc, /submit_hub_decision/);
-  assert.match(poc, /for \(const selectedCli of selectedClis\)/);
-  assert.match(poc, /vendor CLI PoC needs 0\.0\.0\.0:3100/);
-  assert.match(poc, /vendor CLI E2E requires all current CLIs/);
-  assert.match(poc, /vendor CLI E2E needs host docker access for Gateway bind/);
-  assert.match(poc, /assertVendorUpstreamPayload/);
-  assert.match(poc, /assertVendorUpstreamStatus/);
-  assert.match(poc, /assertVendorOfficialOrigin/);
-  assert.match(poc, /VENDOR_OFFICIAL_ORIGINS/);
-  assert.match(poc, /VENDOR_UPSTREAM_NOT_JSON|assertVendorPlanReachable/);
-  assert.match(poc, /180_000/);
-  assert.match(poc, /CLI_SESSION_ADAPTERS/);
-  assert.match(poc, /parseAgentSession/);
-  assert.match(poc, /encodeSteer/);
-  assert.match(poc, /adapter\.resume/);
-  assert.match(poc, /adapter\.materialize/);
-  assert.match(poc, /legacySettingsConfig/);
-  assert.match(poc, /splitPiModelRef/);
-  assert.match(poc, /encodeGetState/);
-  assert.match(poc, /delete process\.env\.OPEN_SANDBOX_KUBERNETES/);
-  assert.match(poc, /deepsonar-home/);
-  assert.doesNotMatch(poc, /ANTHROPIC_API_KEY: vendorKey|ANTHROPIC_API_KEY: vendorSecret/);
-  assert.doesNotMatch(poc, /OPENAI_API_KEY: vendorKey|DEEPSEEK_API_KEY: vendorKey/);
-});
-
-test("OpenSandbox live harness pins arch image separately from contract-fail busybox", () => {
-  const harness = readFileSync(join(root, "agent-harness/test-opensandbox-poc.ts"), "utf8");
-  assert.match(harness, /OPEN_SANDBOX_POC_ARCH_IMAGE/);
-  assert.match(harness, /runOpenSandboxArchPoc/);
-  assert.match(harness, /--case must be all, arch, images, prod-config, prod-up, k8s, or k8s-assets/);
-  assert.match(harness, /runOpenSandboxOfficialImagesPoc/);
-  assert.match(harness, /listOfficialOpenSandboxRuntimeImages/);
-  assert.match(harness, /prod-config/);
-  assert.match(harness, /prod-up/);
-  assert.match(harness, /runOpenSandboxK8sPoc/);
-  assert.match(harness, /runOpenSandboxK8sAssetsPoc/);
-  assert.match(harness, /envClean/);
-  assert.match(harness, /docker-compose.real.yml/);
-  const k8sPoc = readFileSync(join(root, "packages/runtime-sandbox/poc/opensandbox-k8s-poc.ts"), "utf8");
+test("OpenSandbox gateway host binding and k8s service port contract", () => {
   const k8sGateway = readFileSync(join(root, "packages/runtime-sandbox/src/kubernetes-gateway.ts"), "utf8");
   const adapter = readFileSync(join(root, "packages/runtime-sandbox/src/opensandbox.ts"), "utf8");
-  assert.match(k8sPoc, /OPENSANDBOX_POC_KATA_NETWORK_NOT_ISOLATED/);
-  assert.match(k8sPoc, /OPENSANDBOX_POC_KATA_GATEWAY_BLOCKED/);
-  assert.match(k8sPoc, /bindGatewayProxyToKubernetesService/);
-  assert.match(k8sPoc, /http:\/\/\$\{GATEWAY_PROBE_SERVICE\}:3100\//);
-  assert.match(k8sPoc, /name: gateway[\s\S]*port: 3100/);
   assert.match(k8sGateway, /OPENSANDBOX_POC_KATA_GATEWAY_SERVICE_IP/);
   assert.match(k8sGateway, /port: 3100/);
   assert.match(k8sGateway, /targetPort: 3100/);
@@ -445,18 +299,6 @@ test("OpenSandbox live harness pins arch image separately from contract-fail bus
   assert.match(adapter, /injectGatewayHostsViaDockerExec/);
   assert.match(adapter, /method=docker-exec|docker-exec/);
   assert.match(adapter, /GatewayHostsBindError/);
-  assert.match(k8sPoc, /OPENSANDBOX_POC_KATA_DENY_LEAK/);
-  assert.match(k8sPoc, /OPENSANDBOX_POC_KATA_HOST_ESCAPE/);
-  assert.match(k8sPoc, /OPENSANDBOX_POC_KATA_ENV_LEAK/);
-  assert.match(k8sPoc, /OPENSANDBOX_POC_KATA_HARD_LIMITS/);
-  assert.match(k8sPoc, /OPENSANDBOX_POC_AGENT_SANDBOX_PRESENT/);
-  const gvisorPoc = readFileSync(join(root, "packages/runtime-sandbox/poc/opensandbox-gvisor-poc.ts"), "utf8");
-  assert.match(gvisorPoc, /OPENSANDBOX_POC_GVISOR_EGRESS_UNEXPECTED/);
-  assert.match(gvisorPoc, /Failed to initialize nft/);
-  assert.match(gvisorPoc, /release\/20251006\/x86_64\/runsc/);
-  assert.doesNotMatch(gvisorPoc, /storage\.googleapis\.com\/gvisor\/releases\/release\/latest/);
-  assert.match(k8sPoc, /kubernetesResources: true/);
-  assert.match(harness, /--project-directory/);
 });
 
 test("OpenSandbox adapter does not import Agentbox SDK types", () => {

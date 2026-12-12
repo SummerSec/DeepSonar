@@ -4,7 +4,7 @@ import {
   type CurrentAgentCli,
   type ModelDescriptor,
 } from "@deepsonar/shared-types";
-import { PROVIDER_CATALOG, credentialConcurrencyPolicy } from "../../credentials.js";
+import { PROVIDER_CATALOG, compatibleAgentClisForCredential, credentialConcurrencyPolicy } from "../../credentials.js";
 import { resolveModelDescriptorCatalog } from "../provider-adapter/index.js";
 
 export interface ProjectAgentAllowlist {
@@ -282,9 +282,10 @@ export function toHubProviderCatalogEntry(
   allowlist: ProjectAgentAllowlist,
 ): HubProviderCatalogEntry | null {
   if (allowlist.credential_ids_configured && !allowlist.enabled_credential_ids.includes(row.id)) return null;
-  // #658: pin saved-credential compatibility to credential.agent_cli (not provider catalog).
-  const pinned = isCurrentAgentCli(row.agent_cli) ? [row.agent_cli] : [];
-  const compatible = pinned
+  // #1554: CLI-agnostic credentials (`agent_cli = null`) serve all CLIs supported by their provider protocol;
+  // an explicit `agent_cli` still narrows to that CLI.
+  const supported = compatibleAgentClisForCredential(row.provider, row.agent_cli);
+  const compatible = supported
     .filter((cli) => !allowlist.configured || allowlist.enabled_agent_clis.includes(cli));
   if (compatible.length === 0) return null;
   if (row.status !== "active") return null;

@@ -144,11 +144,14 @@ test("账号 agent_cli 独占：不可按 Provider 矩阵扩到其他 CLI", () =
     metadata: {},
     credentialAgentCli: "pi",
   }), null);
-  assert.match(validateCredentialAgentCliExclusive("claude-code", null) ?? "", /缺失或非法/);
-  assert.match(validateCredentialAgentCliExclusive("pi", "codex") ?? "", /缺失或非法/);
+  assert.equal(validateCredentialAgentCliExclusive("claude-code", null), null);
+  assert.match(validateCredentialAgentCliExclusive("pi", "codex") ?? "", /非法或已退役/);
+  assert.equal(validateCredentialCompatibility("claude-code", "gateway"), null);
+  assert.equal(validateCredentialCompatibility("pi", "gateway"), null);
+  assert.equal(validateCredentialCompatibility("dsh", "gateway"), null);
 });
 
-test("兼容 provider 仍要求账号 agent_cli 与角色一致（不再跟随改写）", () => {
+test("兼容 provider 显式绑定仍要求账号 agent_cli 与角色一致，未绑定时可跨 CLI 共用", () => {
   const mismatch = planCredentialAgentCliFollow({
     roleAgentCli: "pi",
     credentialAgentCli: "claude-code",
@@ -164,13 +167,22 @@ test("兼容 provider 仍要求账号 agent_cli 与角色一致（不再跟随�
     }),
     { action: "keep" },
   );
-  const missing = planCredentialAgentCliFollow({
-    roleAgentCli: "pi",
-    credentialAgentCli: null,
-    provider: "openai",
-  });
-  assert.equal(missing.action, "reject");
-  assert.match(missing.action === "reject" ? missing.error : "", /缺失或非法/);
+  assert.deepEqual(
+    planCredentialAgentCliFollow({
+      roleAgentCli: "pi",
+      credentialAgentCli: null,
+      provider: "openai",
+    }),
+    { action: "keep" },
+  );
+  assert.deepEqual(
+    planCredentialAgentCliFollow({
+      roleAgentCli: "claude-code",
+      credentialAgentCli: null,
+      provider: "gateway",
+    }),
+    { action: "keep" },
+  );
 });
 
 test("不兼容 provider 仍拒绝跟随", () => {
@@ -207,15 +219,12 @@ test("RoleConfig 导入绑定复用项目作用域与 provider 校验", () => {
   );
 });
 
-test("#707 Phase 1: credential routes reject null agent_cli and guard in-use affiliation changes", () => {
+test("#1554: credential routes accept CLI-agnostic credentials, disallow gateway CLI pin, and keep in-use affiliation guard", () => {
   const routes = readFileSync(new URL("./domains/credential/routes.ts", import.meta.url), "utf8");
-  // PATCH schema: no longer AgentCliSchema.nullable().optional()
   const patchStart = routes.indexOf('app.patch("/credentials/:id"');
   const patchEnd = routes.indexOf('app.post("/credentials/:id/rotate"', patchStart);
   const patch = routes.slice(patchStart, patchEnd);
-  assert.match(patch, /agent_cli: AgentCliSchema\.optional\(\)/);
-  assert.doesNotMatch(patch, /agent_cli: AgentCliSchema\.nullable\(\)/);
-  assert.match(patch, /CREDENTIAL_CLI_REQUIRED/);
+  assert.match(patch, /agent_cli: AgentCliSchema\.nullable\(\)\.optional\(\)/);
   assert.match(patch, /CREDENTIAL_IN_USE_BY_RUNNING_JOBS/);
   assert.match(patch, /affiliationChanging/);
   assert.match(patch, /status IN \('claimed','provisioning','running'\)/);
@@ -223,10 +232,8 @@ test("#707 Phase 1: credential routes reject null agent_cli and guard in-use aff
   const createStart = routes.indexOf('app.post("/credentials"');
   const createEnd = routes.indexOf('app.patch("/credentials/:id"', createStart);
   const create = routes.slice(createStart, createEnd);
-  assert.match(create, /CREDENTIAL_CLI_REQUIRED/);
-  assert.match(create, /llm_provider Credential 必须指定 agent_cli/);
-  // Create body schema also non-nullable
+  assert.match(create, /body\.provider === "gateway" && body\.agent_cli/);
+  assert.match(create, /CREDENTIAL_CLI_INCOMPATIBLE/);
   const bodySlice = routes.slice(routes.indexOf("const CredentialBody"), routes.indexOf("const CredentialModelsPreviewBody"));
-  assert.match(bodySlice, /agent_cli: AgentCliSchema\.optional\(\)/);
-  assert.doesNotMatch(bodySlice, /agent_cli: AgentCliSchema\.nullable\(\)/);
+  assert.match(bodySlice, /agent_cli: AgentCliSchema\.nullable\(\)\.optional\(\)/);
 });

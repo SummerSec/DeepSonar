@@ -11,6 +11,7 @@ import { z } from "zod";
 import { audit, credentialAuditState } from "../../audit.js";
 import { config } from "../../config.js";
 import {
+  compatibleAgentClisForCredential,
   normalizeModelCatalog,
   encryptSecret,
   fingerprintOf,
@@ -51,7 +52,7 @@ import {
 } from "../../dispatch-active-concurrency.js";
 import { PLATFORM_DEFAULT_AGENT_CLI, PLATFORM_DEFAULT_AGENT_MODEL } from "../role-runtime-snapshot/index.js";
 import { parseProjectImagePolicy, persistableProjectRoleConfigModel } from "../role-runtime-snapshot/application.js";
-import { findProviderAdapter, resolveModelDescriptorCatalog } from "../provider-adapter/index.js";
+import { findProviderAdapter, resolveCredentialSelectableModels, resolveModelDescriptorCatalog } from "../provider-adapter/index.js";
 import { sql } from "../../db.js";
 import { credentialProjectReferences, lockCredentialProjectReferences } from "../../credential-project-references.js";
 import { RESUMABLE_JOB_STATUSES } from "../job-lifecycle/transition-policy.js";
@@ -80,8 +81,8 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     secret: z.string().min(1).max(4096),
     project_id: z.string().uuid().nullable().optional(),
     metadata: z.record(z.string(), z.unknown()).default({}),
-    /** CC Switch agent_cli column for this profile (llm_provider only). #707: 不可置空. */
-    agent_cli: AgentCliSchema.optional(),
+    /** Optional CLI pin (llm_provider only). Defaults to null (CLI-agnostic shared credential, #1554). */
+    agent_cli: AgentCliSchema.nullable().optional(),
     /** Full CLI settingsConfig (may include plaintext keys); empty = legacy env path. */
     settings_config: z.record(z.string(), z.unknown()).optional().superRefine((value, ctx) => {
       try {
@@ -94,15 +95,17 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     meta: z.record(z.string(), z.unknown()).optional(),
   });
   const CredentialModelsPreviewBody = z.object({
-    agent_cli: AgentCliSchema.default("claude-code"),
+    agent_cli: AgentCliSchema.nullable().optional(),
     provider: z.string().trim().min(1).max(50),
     secret: z.string().min(1).max(4096),
     base_url: z.string().trim().min(1).max(500).optional(),
     metadata: z.record(z.string(), z.unknown()).default({}),
     settings_config: z.record(z.string(), z.unknown()).optional(),
   }).superRefine((body, ctx) => {
-    const error = validateCredentialCompatibility(body.agent_cli, body.provider);
-    if (error) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "provider 与 agent_cli 不兼容", path: ["provider"] });
+    if (body.agent_cli) {
+      const error = validateCredentialCompatibility(body.agent_cli, body.provider);
+      if (error) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "provider 与 agent_cli 不兼容", path: ["provider"] });
+    }
   });
 
   function safeHealthDetail(value: unknown): string | null {
@@ -135,12 +138,26 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     const metaJson = row.meta_json && typeof row.meta_json === "object" && !Array.isArray(row.meta_json)
       ? row.meta_json as Record<string, unknown>
       : {};
+    const compatibleAgentClis = kind === "llm_provider"
+      ? compatibleAgentClisForCredential(provider, typeof row.agent_cli === "string" ? row.agent_cli : null)
+      : [];
+    const selectableModels = kind === "llm_provider"
+      ? resolveCredentialSelectableModels({
+        provider,
+        agentCli: typeof row.agent_cli === "string" ? row.agent_cli : null,
+        publicMetadata: metadata,
+        settingsConfig,
+        modelCatalog: row.model_catalog_json,
+      })
+      : [];
     return {
       ...row,
       ...providerProjection,
       public_metadata_json: metadata,
       model_catalog_json: modelCatalog,
       model_descriptors: modelDescriptors,
+      selectable_models: selectableModels,
+      compatible_agent_clis: compatibleAgentClis,
       adapter: adapter ? {
         adapter_id: adapter.adapter_id,
         adapter_version: adapter.adapter_version,
@@ -393,12 +410,6 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
   }
 
   app.post("/credentials", async (req, reply) => {
-    // #707: 显式 null 不走 Zod invalid_payload，返回 CREDENTIAL_CLI_REQUIRED。
-    if (req.body && typeof req.body === "object" && !Array.isArray(req.body)
-      && Object.prototype.hasOwnProperty.call(req.body, "agent_cli")
-      && (req.body as { agent_cli?: unknown }).agent_cli === null) {
-      return reply.code(400).send({ error: "Credential.agent_cli 不能为空", error_code: "CREDENTIAL_CLI_REQUIRED" });
-    }
     const body = CredentialBody.parse(req.body);
     if (containsSecretMask(body.secret) || (body.settings_config && containsSecretMask(body.settings_config))) {
       return reply.code(400).send({ error: `创建 Credential 不接受 ${MASKED_SECRET_PLACEHOLDER} 作为密钥` });
@@ -411,9 +422,10 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     if (!isProviderAllowedForKind(body.kind, body.provider) || (body.kind !== "oci_registry" && !isProviderKnown(body.provider))) {
       return reply.code(400).send({ error: UNKNOWN_PROVIDER_ERROR });
     }
-    // #707 / #658: llm_provider 必须独占绑定 agent_cli，缺省 fail-closed。
-    if (body.kind === "llm_provider" && !body.agent_cli) {
-      return reply.code(400).send({ error: "llm_provider Credential 必须指定 agent_cli", error_code: "CREDENTIAL_CLI_REQUIRED" });
+    // #1554: unified `gateway` is always multi-CLI shared (`agent_cli = null`);
+    // single-protocol credentials also default to CLI-agnostic (`agent_cli = null`) unless explicitly pinned.
+    if (body.kind === "llm_provider" && body.provider === "gateway" && body.agent_cli) {
+      return reply.code(400).send({ error: "统一网关（gateway）凭据默认供所有 CLI 共用，不得限定单一 agent_cli", error_code: "CREDENTIAL_CLI_INCOMPATIBLE" });
     }
     if (body.kind === "llm_provider" && body.agent_cli) {
       const compatibilityError = validateCredentialCompatibility(body.agent_cli, body.provider);
@@ -454,6 +466,9 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       const fromSettings = extractBaseUrlFromSettings(settingsConfig);
       if (fromSettings && typeof metadata.base_url !== "string") metadata.base_url = fromSettings;
     }
+    if (body.kind === "llm_provider" && body.provider === "gateway" && typeof metadata.base_url !== "string") {
+      return reply.code(400).send({ error: "统一网关（gateway）必须填写网关地址（metadata.base_url）" });
+    }
     const [row] = await sql`
       INSERT INTO credentials ${sql({
         name: body.name,
@@ -467,7 +482,7 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
         fingerprint: fingerprintOf(body.secret),
         last4: last4Of(body.secret),
         created_by: req.actor?.name ?? null,
-        agent_cli: body.kind === "llm_provider" ? body.agent_cli! : null,
+        agent_cli: body.kind === "llm_provider" ? (body.agent_cli ?? null) : null,
         settings_config_json: (body.kind === "llm_provider" ? settingsConfig : {}) as never,
         meta_json: (body.kind === "llm_provider" ? metaJson : {}) as never,
       })}
@@ -494,19 +509,13 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
   app.patch("/credentials/:id", async (req, reply) => {
     const { id } = req.params as { id: string };
     const actorProjectId = req.actor?.projectId ?? null;
-    // #707: 显式 null → CREDENTIAL_CLI_REQUIRED（schema 不再 nullable）。
-    if (req.body && typeof req.body === "object" && !Array.isArray(req.body)
-      && Object.prototype.hasOwnProperty.call(req.body, "agent_cli")
-      && (req.body as { agent_cli?: unknown }).agent_cli === null) {
-      return reply.code(400).send({ error: "Credential.agent_cli 不能为空", error_code: "CREDENTIAL_CLI_REQUIRED" });
-    }
     const body = z
       .object({
         name: z.string().trim().min(1).max(100).optional(),
         provider: z.string().trim().min(1).max(50).optional(),
         project_id: z.string().uuid().nullable().optional(),
         metadata: z.record(z.string(), z.unknown()).optional(),
-        agent_cli: AgentCliSchema.optional(),
+        agent_cli: AgentCliSchema.nullable().optional(),
         settings_config: z.record(z.string(), z.unknown()).optional().superRefine((value, ctx) => {
           try {
             parseContextWindowTokens(value?.context_window_tokens);
@@ -558,9 +567,14 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       } catch (error) {
         return { error: error instanceof Error ? error.message : String(error) };
       }
-      const targetAgentCli = body.agent_cli !== undefined
-        ? body.agent_cli
-        : (existing.agent_cli as string | null) ?? null;
+      const targetAgentCli = targetProvider === "gateway"
+        ? (body.agent_cli ? body.agent_cli : null)
+        : body.agent_cli !== undefined
+          ? body.agent_cli
+          : (existing.agent_cli as string | null) ?? null;
+      if (existing.kind === "llm_provider" && targetProvider === "gateway" && targetAgentCli) {
+        return { error: "统一网关（gateway）凭据默认供所有 CLI 共用，不得限定单一 agent_cli", error_code: "CREDENTIAL_CLI_INCOMPATIBLE" };
+      }
       if (existing.kind === "llm_provider" && targetAgentCli) {
         const compatibilityError = validateCredentialCompatibility(targetAgentCli, targetProvider);
         if (compatibilityError) return { error: compatibilityError, error_code: "CREDENTIAL_CLI_INCOMPATIBLE" };
@@ -977,12 +991,20 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     const discoveredCatalog = result.model_catalog && result.model_catalog_fetched_at
       ? result.model_descriptors ?? normalizeModelCatalog(result.model_catalog)
       : null;
+    const nextPublicMetadata = result.gateway_vendor
+      ? sanitizeCredentialMetadata({
+        ...projectCredentialMetadata(String(cred.kind), String(cred.provider), cred.public_metadata_json),
+        gateway_vendor: result.gateway_vendor,
+        ...(result.gateway_version ? { gateway_version: result.gateway_version } : {}),
+      }, { kind: String(cred.kind), provider: String(cred.provider), mode: "drop" })
+      : null;
     const [updated] = await sql`
       UPDATE credentials SET
         last_tested_at = ${result.fetched_at},
         health_status = ${result.ok ? "ok" : "error"},
         health_error_category = ${result.ok ? null : (result.category ?? "unknown")},
         health_detail = ${result.detail.slice(0, 300)},
+        public_metadata_json = COALESCE(${nextPublicMetadata ? sql.json(nextPublicMetadata as never) : null}::jsonb, public_metadata_json),
         model_catalog_json = COALESCE(${discoveredCatalog ? sql.json(discoveredCatalog as never) : null}::jsonb, model_catalog_json),
         model_catalog_fetched_at = COALESCE(${discoveredCatalog ? (result.model_catalog_fetched_at ?? null) : null}::timestamptz, model_catalog_fetched_at)
       WHERE id = ${id}
@@ -1056,6 +1078,10 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
         state: result.available ? "verified" : "probe_failed",
         source_url: result.source_url,
         fetched_at: result.available ? result.fetched_at : null,
+        ...(result.gateway_vendor ? { gateway_vendor: result.gateway_vendor } : {}),
+        ...(result.gateway_version !== undefined ? { gateway_version: result.gateway_version } : {}),
+        ...(result.detail ? { detail: result.detail } : {}),
+        ...(result.category ? { error_category: result.category } : {}),
       };
     } catch (error) {
       const validCategories = new Set<CredentialHealthErrorCategory>(CREDENTIAL_HEALTH_ERROR_CATEGORIES);
@@ -1203,12 +1229,20 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       if (!available) {
         console.warn(`[credentials] model catalog probe failed (${category}): ${detail}`);
       }
+      const nextPublicMetadata = result.gateway_vendor
+        ? sanitizeCredentialMetadata({
+          ...projectCredentialMetadata(String(cred.kind), String(cred.provider), cred.public_metadata_json),
+          gateway_vendor: result.gateway_vendor,
+          ...(result.gateway_version ? { gateway_version: result.gateway_version } : {}),
+        }, { kind: String(cred.kind), provider: String(cred.provider), mode: "drop" })
+        : null;
       const [updated] = await sql`
         UPDATE credentials SET
           last_tested_at = ${testedAt},
           health_status = ${available ? "ok" : "error"},
           health_error_category = ${category},
           health_detail = ${detail},
+          public_metadata_json = COALESCE(${nextPublicMetadata ? sql.json(nextPublicMetadata as never) : null}::jsonb, public_metadata_json),
           model_catalog_json = ${sql.json(modelDescriptors as never)},
           model_catalog_fetched_at = ${fetchedAt}
         WHERE id = ${id}

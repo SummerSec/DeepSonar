@@ -47,7 +47,11 @@ export function freezeGatewayProviderBinding(credential: GatewayProviderCredenti
   }
   const baseUrl = (metadataBaseUrl as string | null | undefined)
     ?? extractBaseUrlFromSettings(credential.settings_config_json)
-    ?? PROVIDER_ENV_MAP[credential.provider]?.defaultBaseUrl ?? "https://api.anthropic.com";
+    ?? PROVIDER_ENV_MAP[credential.provider]?.defaultBaseUrl
+    ?? (credential.provider === "gateway" ? "" : "https://api.anthropic.com");
+  if (!baseUrl) {
+    throw new GatewayProviderBindingError("GATEWAY_PROVIDER_BINDING_INVALID");
+  }
   // A metadata override cannot silently send the selected profile's headers elsewhere.
   if (providerCustomHeadersFromSettings(credential.settings_config_json, baseUrl).rejected.includes("upstream_endpoint_mismatch")) {
     throw new GatewayProviderBindingError("GATEWAY_PROVIDER_ENDPOINT_MISMATCH");

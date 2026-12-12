@@ -3,7 +3,7 @@
 > 状态：**as-built**（#741；#767/#775 同步）。说明 DeepSonar 的系统上下文、外部参与者、边界和接口方向；不替代接口细则。
 > 同步日期：2026-10-31
 
-本视图以代码、部署文件和可信内核设计为事实来源。系统的核心边界是 Scheduler：它读取管理真相，依据冻结的 Job 快照调度唯一允许的副作用，并把结构化结果写回 Canvas、Artifact、Finding、Evidence 和报告投影。Web、Worker、Hub 和 Agent 都不能绕过 Scheduler 直接改变终态。总体内核边界见 [DESIGN.md](../../DESIGN.md)，详细架构背景见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+本视图以代码、部署文件和可信内核设计为事实来源。系统的核心边界是 Scheduler：它读取管理真相，依据冻结的 Job 快照调度唯一允许的副作用，并把结构化结果写回 Canvas、Artifact、Finding、Evidence 和报告投影。Web、Worker、Hub 和 Agent 都不能绕过 Scheduler 直接改变终态。总体内核边界见 [DESIGN.md](../../DESIGN.md)，详细归属见 [架构归属表](README.md)。
 
 ## 系统上下文
 

@@ -78,6 +78,7 @@ ADR 记录**已定案**的架构决策及其理由，让「为什么这样建」
 | [0025](0025-restricted-human-session-import.md) | 受限导入原生主会话 | 已采纳，扩展 0022 | 仅适用于 Pi 和 Claude，导入不沿用旧执行身份 |
 | [0026](0026-remove-project-task-queue.md) | 删除项目任务队列并统一普通调度 | 已采纳；取代 0019 及 0022 的 FIFO 部分，历史决定保留 | #1180 / FR-TASK-008；schema 79 停止意图保全 |
 | [0027](0027-repair-usage-unknown-reconciliation.md) | 修复窗口内未知用量按冻结上界保守预留与显式无限准入（口径 A） | 已采纳（口径 A），不表示已部署 | #1475 / #1397 / NFR-REL-009 |
+| [0028](0028-unified-gateway-provider-model.md) | 统一网关优先（Magpie 风格）与 CLI 无关共享凭据模型 | 已采纳；不改变 Model Gateway 密钥隔离与不可变快照边界 | #1554 / FR-CRED-002 / NFR-UX-001 |
 
 ---
 

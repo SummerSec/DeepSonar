@@ -225,8 +225,8 @@ function providerCredential(id = "fixture-provider"): ProviderCredential {
     rotated_at: null, created_at: "2026-11-21T00:00:00Z", created_by: null };
 }
 
-for (const entry of ["测试连接", "测试"]) {
-  test(`provider ${entry} clears the previous success and failure while a retry is pending`, async () => {
+for (const throwOnSecond of [false, true]) {
+  test(`provider 测试并同步 clears the previous success and failure while a retry is pending (${throwOnSecond ? "throw" : "error response"})`, async () => {
     const f = await fixture();
     type HealthResult = Awaited<ReturnType<typeof api.testCredential>>;
     let resolveRetry!: (result: HealthResult) => void;
@@ -237,7 +237,7 @@ for (const entry of ["测试连接", "测试"]) {
       calls += 1;
       if (calls === 1) return { ok: true, detail: "first connection accepted" };
       if (calls === 2) {
-        if (entry === "测试") throw new Error("connection refused");
+        if (throwOnSecond) throw new Error("connection refused");
         return { ok: false, detail: "connection refused", category: "network" };
       }
       return retry;
@@ -246,17 +246,17 @@ for (const entry of ["测试连接", "测试"]) {
       await f.render(h(ConfirmDialogProvider, null, h(ProviderAccountFlow, {
         credentials: [providerCredential()], projects: [], onChanged: () => { changed += 1; },
       })));
-      await f.click(f.button(entry));
+      await f.click(f.button("测试并同步"));
       assert.match(f.container.querySelector('.app-feedback[role="status"]')!.textContent!, /first connection accepted/);
-      await f.click(f.button(entry));
+      await f.click(f.button("测试并同步"));
       assert.match(f.alerts()[0].textContent!, /connection refused/);
       assert.doesNotMatch(f.dom.window.document.body.textContent!, /first connection accepted/);
       const changedBeforeRetry = changed;
 
-      await f.click(f.button(entry));
+      await f.click(f.button("测试并同步"));
       assert.equal(calls, 3);
       assert.equal(changed, changedBeforeRetry, "an unfinished retry does not report a new result");
-      assert.ok(f.button("测试中…").disabled);
+      assert.ok(f.button("同步中…").disabled);
       assert.equal(f.container.querySelectorAll(".app-feedback").length, 0, "pending retry has no previous result");
       assert.equal(f.toasts().length, 0, "pending retry cannot resurrect the old success toast");
       await f.advance(60000);
@@ -273,7 +273,7 @@ for (const entry of ["测试连接", "测试"]) {
   });
 }
 
-test("provider project reference repair links clear on dismiss, account selection and the next operation", async () => {
+test("provider project reference repair links clear on dismiss, edit open and the next operation", async () => {
   const f = await fixture();
   const credentials = [providerCredential(), providerCredential("second-provider")];
   const references: CredentialImpact["project_references"] = { count: 1, items: [{
@@ -299,22 +299,22 @@ test("provider project reference repair links clear on dismiss, account selectio
     await f.render(h(ConfirmDialogProvider, null, h(ProviderAccountFlow, {
       credentials, projects: [], onChanged: () => {},
     })));
-    await f.click(f.button("删除账号"));
-    assert.match(f.alerts()[0].textContent!, /可见项目仍引用该账号/);
+    await f.click(f.button("删除"));
+    assert.match(f.alerts()[0].textContent!, /可见项目仍引用该凭据/);
     assert.equal(repairLinks().length, 1);
     await f.click(f.alerts()[0].querySelector<HTMLButtonElement>('button[aria-label="关闭提示"]')!);
     assert.equal(repairLinks().length, 0);
     assert.equal(f.alerts().length, 0);
     assert.equal(f.toasts().length, 0);
 
-    await f.click(f.button("删除账号"));
+    await f.click(f.button("删除"));
     assert.equal(repairLinks().length, 1);
-    await f.click(f.container.querySelectorAll<HTMLButtonElement>(".provider-flow-credential-main")[1]);
-    assert.equal(repairLinks().length, 0, "another selected account has no previous repair links");
+    await f.click(f.button("编辑"));
+    assert.equal(repairLinks().length, 0, "opening edit clears previous repair links");
 
-    await f.click(f.button("删除账号"));
+    await f.click(f.button("删除"));
     assert.equal(repairLinks().length, 1);
-    await f.click(f.button("测试连接"));
+    await f.click(f.button("测试并同步"));
     assert.equal(repairLinks().length, 0, "a new operation clears obsolete project references before it settles");
     assert.equal(f.alerts().length, 0);
     assert.equal(f.toasts().length, 0);

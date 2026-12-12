@@ -61,7 +61,6 @@ test("#741 追溯门禁拒绝重复、遗漏、悬空、无效编号与空验收
 /** 历史快照 / 素材文档：正文保留当时的命令与版本，不参与命令与链接门禁。 */
 const HISTORICAL_DOCS = new Set([
   "docs/PROJECT_REVIEW_2026-08.md",
-  "docs/TASTE_SKILL_TUTORIAL_LANDING_PROMPTS.md",
   "docs/RELEASE_READINESS_POST_v0.4.4.md",
 ]);
 
@@ -73,7 +72,6 @@ const DEAD_TOKEN_DOCS = new Set([
   "AGENTS.md",
   "DESIGN.md",
   "CHANGELOG.md",
-  "docs/ARCHITECTURE.md",
   "docs/README.md",
   "docs/ONE_CLICK_DEPLOYMENT.md",
   "docs/RUNTIME_ROLE_IMAGE_MATRIX.md",

@@ -280,16 +280,16 @@ pending → claimed → provisioning → running → succeeded
 - **目标环境（#1320）**：创建任务时可声明目标软件与版本；显式值优先，否则使用项目默认值。目标环境冻结到 Canvas 与 Job 快照，供知识检索使用。无默认值时保留未声明；项目默认读取失败时拒绝创建，不用历史环境猜测。见[目标环境读取](apps/scheduler/src/domains/project-task/project-environment.ts)与[知识过滤](docs/PROJECT_KNOWLEDGE.md#按适用软件版本检索1219)。
 - **终态快照归档第一阶段（#1313）**：已接线的终态路径在状态事务内将 `jobs.agent_snapshot_json` 归档至 `job_snapshots`；仅在摘要变化时刷新归档。读路径仍使用 `jobs`，未回填历史终态。镜像自动撤销路径不写归档，归档不能当作完整终态历史。见[归档实现](apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts)与[数据库基线](database/schema.sql)。
 - **提示词组合（`prompt.composition` v1，#594）**：平台必需协议恒纳入不可覆盖；业务顺序为 **任务派发 → 项目 RoleConfig → 全局默认**；记录各层版本、摘要与注入通道（CLI 不支持则拒绝），自然语言不扩权。
-- **账号 × CLI 排他绑定与凭据先行解析（#690 / #757 / #1078）**：
-  - `llm_provider` 必须声明排他 `agent_cli`（写入、项目目录、候选解析、快照/readiness 四层 fail closed）；`role_credentials` / `batch-bind` 已删。
-  - Scheduler 先按项目作用域、active、Provider、模型与显式白名单筛选凭据，再由凭据决定 CLI；多账号池按三层（凭据/模型/Provider）最小余量比例降序、在途数升序等规则排序，全满则冻结等待并合并唤醒，不计排队时间为执行超时；无法消歧返 `provider_credential_multi_match`，失效白名单返 `provider_credential_allowlist_stale`。详见[运行时视图](docs/architecture/06-runtime-view.md#凭据与-cli-解析757)。
-  - 账号模型准入只认 `settings_config_json` 按 CLI 方言解析的模型清单（探测 `model_catalog_json` 不授选模权，应急直通仅平台 env 或管理员级项目 allowlist 授权）；项目默认模型与创建诊断见 [#966](docs/architecture/09-interface-specs.md#项目默认模型与创建冲突966)。
+- **统一网关优先与 CLI 无关共享凭据（#690 / #757 / #1078 / #1554）**：
+  - 新增首选 `gateway` Provider（支持 Magpie 等多协议统一网关，同时兼容 `claude-code` / `pi` / `dsh`），并保留直连单协议 `anthropic` 与 `openai`。`llm_provider` 凭据默认 `agent_cli = null`（按协议兼容矩阵跨 CLI 共享；`gateway` 禁止限定单一 CLI，显式设置 `agent_cli` 时保留单 CLI 锁定，已退役值仍 fail closed）；`role_credentials` / `batch-bind` 已删。
+  - Scheduler 先按项目作用域、active、Provider、模型与显式白名单筛选凭据，结合项目/Hub CLI 偏好确定目标 CLI，并在快照阶段按目标 CLI 自动合成 `.claude/settings.json`、`.pi/agent/models.json` 或 DSH `llm-pi-ai` 配置；多账号池按三层（凭据/模型/Provider）最小余量比例降序、在途数升序等规则排序，全满则冻结等待并合并唤醒，不计排队时间为执行超时；无法消歧返 `provider_credential_multi_match`，失效白名单返 `provider_credential_allowlist_stale`。详见[运行时视图](docs/architecture/06-runtime-view.md#凭据与-cli-解析757)与 [ADR 0028](docs/architecture/adr/0028-unified-gateway-provider-model.md)。
+  - 选模支持 `model_selection_mode`（`all_discovered` 默认同步 `/v1/models` 并优先展示 Magpie 路由组 ID 如 `group/*`，或 `allowlist` 仅启用已选子集）与 `default_model`；历史固定方言凭据仍按 `settings_config_json` 解析。无论何种模式，Job 创建仍将单一模型/路由组与预算冻结进不可变快照；项目默认模型与创建诊断见 [#966](docs/architecture/09-interface-specs.md#项目默认模型与创建冲突966)。
 - **凭据引用保护与安全删除（#914 / #925 / #1002 P1-7A）**：凭据删除与项目设置/OCI 扫描共用凭据行锁，活动引用与未结束 Job 阻止删除（[凭据引用保护](docs/architecture/09-interface-specs.md#项目凭据引用保护914-切片)）；删除事务先撤销全部 Gateway token 再删秘密，保留历史 token/usage ledger 身份与已用额度（[删除凭据与历史预算](docs/MODEL_GATEWAY_TRANSPARENCY.md#删除凭据与历史预算1002-p1-7a)）。
 - **数据库重建身份与 ACL 保全（#757 / #1002 P1-6 & P2-13）**：旧库跨 v60 重建执行角色身份复核，仅管理员显式 `--reset-role-identity` 重置（[database/README.md](database/README.md#v60-角色身份复核757)）；直接重建同事务保存并恢复 `public` 有效 ACL、默认授权与列级 grant option（[重建授权保全](database/README.md#重建授权保全1002-p2-13)）；Canvas/Finding 级联外键补全前导列索引（[节点引用索引](database/README.md#canvas-节点引用索引1002-p1-6)）。
 
 ### 8.2 Model Gateway 透明传输与凭据防泄（#923 / #1032 / #1082 / #1097 / #1230 / #1252）
 
-- **透明原字节传输（#923 / ADR 0017）**：新 Job 冻结非秘密 provider 配置摘要（支持 secret-only 轮换，目标或业务头变更拒绝）；已授权请求保持原方法/路径/头/body，认证、目标、framing 与逐跳连接策略（[#1097](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的逐跳连接策略1097)）由内核控制，响应/SSE 原字节流式转发，usage 旁路观察。Pi 与 DSH 通过原生/锁版本 SDK hook 逐次协商预算；Claude Code 保留启动/resume 原生上限，运行中余额不足直接拒绝提示（用户已接受此限制）。
+- **透明原字节传输（#923 / #1554 / ADR 0017 / ADR 0028）**：新 Job 冻结非秘密 provider 配置摘要（支持 secret-only 轮换与模型目录刷新，目标或业务头变更拒绝）；已授权请求保持原方法/路径/头/body，认证、目标、framing 与逐跳连接策略（[#1097](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的逐跳连接策略1097)）由内核控制；`gateway` 凭据按请求路径（`/v1/messages*` vs OpenAI 路径）自动切换协议与鉴权头（Magpie 实例附带 `User-Agent: DeepSonar` 归因），响应/SSE 原字节流式转发，usage 旁路观察。Pi 与 DSH 通过原生/锁版本 SDK hook 逐次协商预算；Claude Code 保留启动/resume 原生上限，运行中余额不足直接拒绝提示（用户已接受此限制）。
 - **额度咨询与结算探针（#1260 / #1262）**：`GET /gateway/_allowance` 只投影所需快照字段，不锁 Job/Attempt/token 行，也不预留额度。正式模型请求仍在锁内重新准入。Pi 结算探针收到 `404` 时按无证据处理：不得据此重试，也不将其转成 Job 终态错误。详见 [Gateway 接口](docs/architecture/09-interface-specs.md#gateway流和导入接口) 与 [探针与日志](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的访问日志1262)。
 - **结算时序、用量诊断与同 Job 恢复（#1002 P1-9 / #1082 / #1230 / #1252）**：
   - 结算回执按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` 唯一持久身份查询（[#1230](docs/architecture/09-interface-specs.md#gateway流和导入接口)）；未压缩 Responses SSE 完成块有界暂存至上游结束与账本落盘（[#1252](docs/MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)）；最终用量与安全形态诊断保留 ≤2 KiB 无秘密摘要（[#1082](docs/MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)）。
@@ -411,7 +411,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 
 **延伸阅读**：
 
-- [`docs/architecture/README.md`](docs/architecture/README.md)：系统规格、信任边界、十二架构视图、追溯矩阵与 ADR 索引（旧 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 仅留历史对照）；
+- [`docs/architecture/README.md`](docs/architecture/README.md)：系统规格、信任边界、十二架构视图、追溯矩阵与 ADR 索引；
 - [`docs/README.md`](docs/README.md)：全部专题文档与 as-built 状态索引；
 - [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)：长期可信内核协议、Crash Matrix 与演进路线；
 - [`apps/scheduler/src/openapi.ts`](apps/scheduler/src/openapi.ts)（运行时 `/api/openapi.json`）：当前 HTTP API 契约；

@@ -3,13 +3,14 @@
  * Provider plugins + Hub capability needs. Hub never submits credential/account IDs;
  * RoleConfig.role_credentials is gone — no dual-read / fallback.
  */
-import { buildRepairFeedback, isCurrentAgentCli, type RepairFeedback } from "@deepsonar/shared-types";
-import { validateCredentialCompatibility } from "../../credentials.js";
-import { extractModelsFromSettings, resolveEffectiveModel, resolvePiCliModelSelection, resolveRequestedModel } from "../../provider-settings.js";
+import { buildRepairFeedback, isCurrentAgentCli, type CurrentAgentCli, type RepairFeedback } from "@deepsonar/shared-types";
+import { compatibleAgentClisForCredential, validateCredentialCompatibility } from "../../credentials.js";
+import { resolveEffectiveModel, resolvePiCliModelSelection, resolveRequestedModel } from "../../provider-settings.js";
 import type { ProjectAgentAllowlist } from "../project-agent-allowlist/policy.js";
 import { readCredentialCapacities, type CredentialCapacity } from "./credential-capacity.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { bareUpstreamModelId, ModelCatalogMismatchError } from "../../provider-effective-model.js";
+import { resolveCredentialSelectableModels, resolveEffectiveAgentCliForCredential } from "./unified-gateway.js";
 
 export type ResolveProviderCredentialInput = {
   db: RoleRuntimeSnapshotTransaction;
@@ -51,6 +52,8 @@ export type CredentialSelection = {
 
 export type ResolvedProviderCredential = {
   selection?: CredentialSelection;
+  /** Resolved concrete Agent CLI for this Job (from credential pin or project/Hub preference). */
+  resolved_agent_cli?: CurrentAgentCli;
   id: string;
   name: string;
   provider: string;
@@ -124,14 +127,28 @@ export function resolveCredentialModelRef(
 }
 
 function modelMatches(
-  settings: unknown,
-  agentCli: string,
+  row: {
+    provider: string;
+    agent_cli: string | null;
+    public_metadata_json: unknown;
+    settings_config_json: unknown;
+    model_catalog_json: unknown;
+  },
+  effectiveCli: CurrentAgentCli,
   modelRef: string | null | undefined,
   allowPassthrough: boolean,
 ): boolean {
   if (!modelRef || allowPassthrough) return true;
-  const ids = extractModelsFromSettings(settings, agentCli);
-  const resolved = resolveCredentialModelRef(settings, agentCli, modelRef);
+  const ids = resolveCredentialSelectableModels({
+    provider: row.provider,
+    agentCli: row.agent_cli,
+    publicMetadata: row.public_metadata_json,
+    settingsConfig: row.settings_config_json,
+    modelCatalog: row.model_catalog_json,
+  });
+  const trimmed = modelRef.trim();
+  if (ids.includes(trimmed)) return true;
+  const resolved = resolveCredentialModelRef(row.settings_config_json, effectiveCli, trimmed);
   return resolved !== null && ids.includes(resolved);
 }
 
@@ -220,33 +237,49 @@ export async function resolveProviderCredentialForJob(
     });
   }
 
-  // Validate each account’s exclusive CLI pin and project authorization before preference.
-  // A missing or retired pin is never treated as compatible with every CLI.
-  const cliCompatible = candidates.filter((row) => isCurrentAgentCli(row.agent_cli)
-    && input.allowlist.enabled_agent_clis.includes(row.agent_cli));
+  const explicitCli = input.agentCli?.trim() || null;
+  const preferredCli = input.allowlist.default_agent_cli ?? (input.preferredAgentCli?.trim() || null);
+  const resolveCliForRow = (row: { provider: string; agent_cli: string | null }): CurrentAgentCli | null =>
+    resolveEffectiveAgentCliForCredential({
+      provider: row.provider,
+      credentialAgentCli: row.agent_cli,
+      enabledClis: input.allowlist.enabled_agent_clis,
+      explicitCli,
+      preferredCli,
+    });
+
+  // #1554: CLI-agnostic credentials (`agent_cli = null`) pass CLI filter and are checked by protocol compatibility below;
+  // an explicit `agent_cli` pin remains respected and fail-closed when invalid/retired or disabled in project allowlist.
+  const cliCompatible = candidates.filter((row) => {
+    if (row.agent_cli === null || row.agent_cli === "") return true;
+    return isCurrentAgentCli(row.agent_cli) && input.allowlist.enabled_agent_clis.includes(row.agent_cli);
+  });
   if (cliCompatible.length === 0 && candidates.length > 0) {
     throwResolve("provider_credential_cli_mismatch", {
-      message: "项目授权目录内没有绑定当前已启用 Agent CLI 的凭据",
+      message: "项目授权目录内没有兼容当前已启用 Agent CLI 的凭据",
       path: "agent_cli",
-      expected: { agent_cli: input.agentCli ?? null, kind: "credential_pinned_to_this_cli" },
+      expected: { agent_cli: input.agentCli ?? null, kind: "credential_compatible_with_enabled_cli" },
       observed: {
         candidates: candidates.map((row) => ({
           credential_id: row.id,
           agent_cli: typeof row.agent_cli === "string" && row.agent_cli.trim() ? row.agent_cli.trim() : null,
         })),
       },
-      next_action: "enable_credential_pinned_to_role_cli_or_change_project_default_credential",
+      next_action: "enable_compatible_credential_or_change_project_default_credential",
       category: "permanent_failure",
     });
   }
 
   // 协议级不兼容（如 claude-code × openai）在候选层挡掉，category=model_correctable。
   const protocolCompatible = cliCompatible.filter((row) => {
-    return validateCredentialCompatibility(row.agent_cli!, row.provider) === null;
+    if (row.agent_cli && isCurrentAgentCli(row.agent_cli)) {
+      return validateCredentialCompatibility(row.agent_cli, row.provider) === null;
+    }
+    return input.allowlist.enabled_agent_clis.some((cli) => validateCredentialCompatibility(cli, row.provider) === null);
   });
   if (protocolCompatible.length === 0 && cliCompatible.length > 0) {
     throwResolve("provider_credential_protocol_incompatible", {
-      message: "项目授权目录内的凭据与其绑定 CLI 的 Provider 协议不兼容",
+      message: "项目授权目录内的凭据与已启用 CLI 的 Provider 协议不兼容",
       path: "provider",
       expected: { agent_cli: input.agentCli ?? null, kind: "cli_provider_protocol_compatible" },
       observed: {
@@ -261,9 +294,11 @@ export async function resolveProviderCredentialForJob(
     });
   }
 
-  let pool = protocolCompatible.filter((row) => modelMatches(
-    row.settings_config_json, row.agent_cli!, modelNeed, allowPassthrough,
-  ));
+  let pool = protocolCompatible.filter((row) => {
+    const effectiveCli = resolveCliForRow(row)
+      ?? compatibleAgentClisForCredential(row.provider, row.agent_cli).find((cli) => input.allowlist.enabled_agent_clis.includes(cli));
+    return Boolean(effectiveCli && modelMatches(row, effectiveCli, modelNeed, allowPassthrough));
+  });
   if (pool.length === 0) {
     throwResolve("provider_credential_no_match", {
       message: "项目授权目录内没有满足模型要求的 Provider 凭据",
@@ -272,30 +307,40 @@ export async function resolveProviderCredentialForJob(
         kind: "project_authorized_model",
         model_ref: modelNeed,
         sample: [...new Set(protocolCompatible.flatMap((row) =>
-          extractModelsFromSettings(row.settings_config_json, row.agent_cli)))].slice(0, 12),
+          resolveCredentialSelectableModels({
+            provider: row.provider,
+            agentCli: row.agent_cli,
+            publicMetadata: row.public_metadata_json,
+            settingsConfig: row.settings_config_json,
+            modelCatalog: row.model_catalog_json,
+          })))].slice(0, 12),
       },
       observed: { match_count: 0 },
       next_action: "enable_healthy_provider_credential_or_relax_model_requirements",
     });
   }
-  const explicitCli = input.agentCli?.trim() || null;
   if (explicitCli) {
-    const constrained = pool.filter((row) => row.agent_cli === explicitCli);
+    const constrained = pool.filter((row) => resolveCliForRow(row) === explicitCli);
     if (constrained.length === 0) {
+      const pinnedMismatch = pool.some((row) => typeof row.agent_cli === "string" && row.agent_cli.trim().length > 0);
       throwResolve("provider_credential_cli_mismatch", {
-        message: `项目授权目录内的 Provider 凭据均未独占绑定到角色 agent_cli=${explicitCli}`,
+        message: pinnedMismatch
+          ? `项目授权目录内的 Provider 凭据均未独占绑定或兼容角色 agent_cli=${explicitCli}`
+          : `项目授权目录内的 Provider 凭据均不兼容角色 agent_cli=${explicitCli}`,
         path: "agent_cli",
-        expected: { agent_cli: explicitCli, kind: "credential_pinned_to_this_cli" },
-        observed: { candidates: pool.map((row) => ({ credential_id: row.id, agent_cli: row.agent_cli })) },
-        next_action: "enable_credential_pinned_to_role_cli_or_change_project_default_credential",
+        expected: { agent_cli: explicitCli, kind: "credential_compatible_with_this_cli" },
+        observed: { candidates: pool.map((row) => ({ credential_id: row.id, agent_cli: row.agent_cli, provider: row.provider })) },
+        next_action: "enable_compatible_credential_or_change_project_default_credential",
         category: "permanent_failure",
       });
     }
     pool = constrained;
-  } else if (new Set(pool.map((row) => row.agent_cli)).size > 1) {
-    const preference = input.allowlist.default_agent_cli ?? (input.preferredAgentCli?.trim() || null);
-    const preferred = preference ? pool.filter((row) => row.agent_cli === preference) : [];
-    if (preferred.length > 0) pool = preferred;
+  } else {
+    const resolvedClis = new Set(pool.map((row) => resolveCliForRow(row)).filter(Boolean));
+    if (resolvedClis.size > 1 && preferredCli) {
+      const preferred = pool.filter((row) => resolveCliForRow(row) === preferredCli);
+      if (preferred.length > 0) pool = preferred;
+    }
   }
 
   const beforeHealth = pool;
@@ -314,7 +359,7 @@ export async function resolveProviderCredentialForJob(
   if (input.selectModel) {
     for (const row of pool) {
       try {
-        selectedModels.set(row.id, input.selectModel(row));
+        selectedModels.set(row.id, input.selectModel({ ...row, resolved_agent_cli: resolveCliForRow(row) ?? undefined }));
       } catch (error) {
         if (!(error instanceof ModelCatalogMismatchError)) throw error;
         modelErrors.set(row.id, error);
@@ -329,17 +374,18 @@ export async function resolveProviderCredentialForJob(
   const preferred = pool.find(row => row.id === defaultId);
   const existing = pool.find(row => row.id === input.existingCredentialId);
   const models = new Map(pool.map(row => {
+    const effectiveCli = resolveCliForRow(row)!;
     const selectedModel = input.selectModel ? selectedModels.get(row.id) : modelNeed;
-    const requested = resolveRequestedModel({ roleModel: selectedModel, agentCli: row.agent_cli!,
+    const requested = resolveRequestedModel({ roleModel: selectedModel, agentCli: effectiveCli,
       settingsConfig: row.settings_config_json, includeCliDefault: true });
-    const cliModel = requested && row.agent_cli === "pi"
-      ? resolveCredentialModelRef(row.settings_config_json, row.agent_cli, requested) : requested;
+    const cliModel = requested && effectiveCli === "pi" && Object.keys((row.settings_config_json ?? {}) as Record<string, unknown>).length > 0
+      ? resolveCredentialModelRef(row.settings_config_json, effectiveCli, requested) : requested;
     return [row.id, cliModel ? bareUpstreamModelId(resolveEffectiveModel({
-      roleModel: cliModel, agentCli: row.agent_cli!, settingsConfig: row.settings_config_json,
+      roleModel: cliModel, agentCli: effectiveCli, settingsConfig: row.settings_config_json,
     })) : null];
   }));
   const identities = pool.map(row => models.get(row.id)
-    ? JSON.stringify([row.provider, row.agent_cli, models.get(row.id)]) : null);
+    ? JSON.stringify([row.provider, resolveCliForRow(row), models.get(row.id)]) : null);
   const homogeneous = input.projectId && input.allowlist.credential_ids_configured
     && identities.every(identity => identity !== null) && new Set(identities).size === 1;
   if (pool.length > 1 && !homogeneous && !preferred && !existing) {
@@ -374,7 +420,9 @@ export async function resolveProviderCredentialForJob(
   if (existing) selectable = [existing];
   else if (!homogeneous && preferred) selectable = [preferred];
   const select = (row: ResolvedProviderCredential, reason: CredentialSelection["reason"]): ResolvedProviderCredential => ({
-    ...row, selection: { schema: "deepsonar.credential-selection/v1", observed_at: new Date().toISOString(),
+    ...row,
+    resolved_agent_cli: resolveCliForRow(row) ?? undefined,
+    selection: { schema: "deepsonar.credential-selection/v1", observed_at: new Date().toISOString(),
       selected_credential_id: row.id, reason,
       error_code: reason === "capacity_wait" ? "provider_credential_all_at_capacity" : null,
       candidates: beforeHealth.map(candidate => ({ credential_id: candidate.id, health: candidate.health_status,

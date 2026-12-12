@@ -9,21 +9,21 @@ import { useOperationFeedback } from "../use-operation-feedback";
 import { FeedbackNotice } from "../FeedbackNotice";
 import { SearchableSelect } from "../SearchableSelect";
 import { CREDENTIAL_ACCOUNT_HREF } from "../settings-tabs";
-import { modelIds } from "../provider-account-helpers";
+import { compatibleClisForCredentialView, modelIds, providerDisplayLabel } from "../provider-account-helpers";
 import { ProjectDefaultModelSelect } from "./ProjectDefaultModelSelect";
+import { CliIcon } from "./CliBadge";
 
 const AGENT_CLIS = ["claude-code", "pi", "dsh"] as const;
 type AgentCli = (typeof AGENT_CLIS)[number];
 
 /**
- * Saved-account CLI compatibility is exclusive (#658): `credential.agent_cli`
- * is the only source. Do not expand via ADAPTER_CLIS / descriptor multi-CLI
- * lists. Missing or non-current agent_cli → empty (fail-closed).
- * Provider protocol catalogs may still list multiple CLIs for create-time
- * provider picker filtering (CredentialConfigEditor).
+ * Credential CLI compatibility (#1554):
+ * - CLI-agnostic credentials (`agent_cli = null`, including unified `gateway`) serve all
+ *   current CLIs compatible with their provider protocol.
+ * - Explicit `agent_cli` pins remain narrowed to that single CLI; retired/unknown pins fail closed.
  */
 export function compatibleAgentClisForCredential(credential: ProviderCredential): AgentCli[] {
-  return isCurrentAgentCli(credential.agent_cli) ? [credential.agent_cli] : [];
+  return compatibleClisForCredentialView(credential);
 }
 
 export function credentialSupportsCli(credential: ProviderCredential, cli: AgentCli): boolean {
@@ -48,7 +48,8 @@ function concurrencySummary(credential: ProviderCredential): string {
     : 0;
   const parts: string[] = [`占用 ${formatActiveConcurrencyQuota(credential)}`];
   if (models > 0) parts.push(`模型并发 ${models} 项`);
-  if (isCurrentAgentCli(credential.agent_cli)) parts.push(`只能给 ${credential.agent_cli} 使用`);
+  if (isCurrentAgentCli(credential.agent_cli)) parts.push(`仅限 ${credential.agent_cli}`);
+  else parts.push("多 CLI 共享");
   return parts.join(" · ");
 }
 
@@ -285,6 +286,7 @@ export function ProjectCliProviderAllowlistPanel({
                   }`}
                 >
                   <input type="checkbox" checked={on} disabled={busy} onChange={() => toggleCli(cli)} className="accent-emerald-500" />
+                  <CliIcon cli={cli} />
                   <span className="font-mono">{cli}</span>
                 </label>
               );
@@ -323,7 +325,7 @@ export function ProjectCliProviderAllowlistPanel({
                         <input type="checkbox" checked={on} disabled={busy} onChange={() => toggleCred(credential.id)} className="mt-1 accent-emerald-500" />
                         <span className="min-w-0 flex-1">
                           <strong className="block text-[13px] text-zinc-200">
-                            {credential.name || "未命名"} · {credential.provider}
+                            {credential.name || "未命名"} · {providerDisplayLabel(credential)}
                           </strong>
                           <small className="block font-mono text-[11px] leading-5 text-zinc-500">
                             #{credential.id.slice(0, 8)} · 兼容 {compatibleClis(credential)} · {concurrencySummary(credential)}

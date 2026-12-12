@@ -17,13 +17,14 @@
 | CI 与验收 | 工程验收统一以最终 SHA 在 GitHub Actions 全绿为准；开发按需在本地或 Actions 做定向验证 | [CI gate](#ci-gate何时触发何时必须等) · [验收边界](#验收边界不要求生产测试部署2026-10-31) |
 | 架构与安全底线 | 模型只提案、内核拥有副作用、不向后兼容、未知外部效果禁止自动重放 | [架构与运行时纪律](#架构与运行时纪律) · [`DESIGN.md`](DESIGN.md) |
 | 发版硬门 | 改 `CHANGELOG.md` / 打 `v*` tag 前必须通过文档保鲜；正式 tag 不可变 | [发布前文档保鲜](#发布前的文档保鲜发版硬门) |
+| 死代码治理 | 禁留无生产调用代码/PoC/非代码大二进制；重构、收敛与发版前跑巡检 | [常态化死代码清理](#常态化死代码与历史资产清理) · [`audit-dead-code.mjs`](agent-harness/audit-dead-code.mjs) |
 
 ## 设计事实入口
 
 改动前按顺序核对：
 
 1. [`DESIGN.md`](DESIGN.md)：当前 as-built 执行摘要、四层真相、核心实体、能力模型、运行时与安全硬门；
-2. [`docs/architecture/README.md`](docs/architecture/README.md)：编号规格、追溯矩阵、十二视图、ADR 索引与章节归属表（按改动面读取权威正文；旧 `docs/ARCHITECTURE.md` 仅作历史对照）；
+2. [`docs/architecture/README.md`](docs/architecture/README.md)：编号规格、追溯矩阵、十二视图、ADR 索引与章节归属表（按改动面读取权威正文）；
 3. [`docs/README.md`](docs/README.md)：专题文档的 as-built / 进行中 / 历史状态索引；
 4. [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)：长期 AI-native 可信内核、插件准入、RepairFeedback、Receipt 与 Crash Matrix；
 5. 代码、[`database/schema.sql`](database/schema.sql)、[`apps/scheduler/src/openapi.ts`](apps/scheduler/src/openapi.ts) 和测试。
@@ -139,6 +140,7 @@ pnpm ci:unit:searchable-selects # Web 禁止原生 <select>
 pnpm ci:unit:file-size          # 文件体量棘轮（max-lines）
 pnpm ci:unit:bounded-contexts   # 路由面与 bounded-context 所有权
 pnpm ci:unit:authz              # 含 ci-test-hook.test.ts（确保 *.test.ts 已接线，基线只能缩小）
+pnpm audit:dead-code            # 死代码巡检：不可达源码 / 零引用 harness / 未接 CI 脚本 / 残留 PoC 与非代码二进制
 
 # 典型领域 / 集成 / 冒烟 / 镜像套件（全量脚本见 package.json，CI 接线以 ci.yml 为准）
 pnpm ci:unit:capability-pack
@@ -203,11 +205,25 @@ pnpm ci:images
 - **动效与验证**：只用动效解释状态。复用时长与缓动，拖拽跟手且可中断，优先不触发布局重排。保留键盘与 `prefers-reduced-motion` 的状态反馈；核对不同窗口、主题和意外滚动。长内容与重复操作实测帧耗时、掉帧和布局偏移。
 - **体验复核**：在隔离环境实测空态、错误、取消或撤销、快速重复操作；重大或跨页面改动安排独立复核。交付时区分实测与未验证范围。
 
+## 常态化死代码与历史资产清理
+
+仓库持续演进时，必须通过制度化巡检阻断死代码与历史垃圾堆积（配套经验见 [`LESSONS.md`](LESSONS.md#十五常态化清理死代码与历史资产)）：
+
+1. **准入红线**：不得合入无生产入口调用的「纸面切片」（仅被同名测试导入）、已结束的一次性 PoC/试运行 workflow、未接入 CI 的 `ci:*` 脚本，或 `.pptx`/`.pdf`/`.zip` 等非代码大体积二进制。
+2. **常态化触发点**：
+   - **功能替换/重构/下线 PR**：在同一 PR 中同步删除旧实现、旧测试、旧脚本、旧配置与失效文档链接，不留过渡兼容文件；
+   - **大特性收敛与发版前**：执行 `pnpm audit:dead-code` 核对新增漂移；
+   - **定期专项清理**：发现 L1/L2 存量堆积时，基于最新 `origin/main` 在独立 worktree 单开 `chore/cleanup-*` PR 清理，不与业务功能混改。
+3. **分级处置边界**：
+   - **L1（零生产调用源码、空转 barrel、零引用脚本、重复构建步骤）与 L2（历史 PoC、一次性试验产物、非代码大体积二进制、已失效归档）**：纳入常态化清理，同一 PR 同步清理 `package.json`、`docs-freshness.test.ts` 与架构文档索引；
+   - **L3（涉及产品边界取舍的未上线或独立周边模块）**：不得静默删除，必须先列清单由维护者确认去留。
+4. **防误删与验证底线**：严禁仅凭文本 grep 删文件。清理后必须在仓库要求的 Node 24 下跑通 `pnpm build && pnpm typecheck`（捕获同目录相对动态导入）、`pnpm ci:unit:docs-freshness`、`pnpm ci:unit:ci-test-hook`、`pnpm ci:unit:file-size`、`pnpm ci:unit:ci-routing` 与受影响 `ci:unit:*`。
+
 ## 开发与变更检查清单
 
 - **实现前**：核对设计归属、schema、OpenAPI 与测试，复用既有领域、契约和成熟依赖。涉及功能或边界时执行文档同步；涉及用户决策时评审注意力成本。
 - **行为验证**：按影响覆盖权限、项目 scope、快照、幂等、错误恢复和未知效果。测试合法、非法、重复、冲突、超时、取消、重启及跨项目路径。
-- **提交前**：运行 `git diff --check` 及适用单测、集成和冒烟。Web/路由检查可搜索下拉、文件体量、领域归属及 URL、空态、错误、刷新与权限；运行时/镜像改动跑 `pnpm ci:images` 与相应 sandbox smoke。
+- **提交前**：运行 `git diff --check` 及适用单测、集成和冒烟。涉及删除、下线或重构时运行 `pnpm audit:dead-code` 确认无遗留死文件。Web/路由检查可搜索下拉、文件体量、领域归属及 URL、空态、错误、刷新与权限；运行时/镜像改动跑 `pnpm ci:images` 与相应 sandbox smoke。
 - **文档**：运行 `pnpm ci:unit:docs-freshness`。改 `AGENTS.md` 或 CI 路由时，另跑 `pnpm ci:unit:ci-routing`。
 
 ## 发布前的文档保鲜（发版硬门）
@@ -226,6 +242,7 @@ pnpm ci:images
 6. **可变数字须带核对基线（须人工核）**：env 默认值、阈值、上限、超时、计数、池大小、冻结额度等可变量，只能二选一：
    - 注明核对基线（`main <sha>` 或 `YYYY-MM-DD`，至少其一），如「`DEEPSONAR_JOB_TOKEN_MAX_REQUESTS` 未设置即 0 = 不限（核对 main `2b76ac25`）」；
    - 或**不复制数字**，直接链接代码或权威文档（如 [`docs/USAGE_LIMITS.md`](docs/USAGE_LIMITS.md)、`apps/scheduler/src/config.ts`）。禁止写「本 PR 基线默认 N」「当前默认 N」等无归属数字。
+7. **死代码与历史资产巡检**：发版前运行 `pnpm audit:dead-code`，确认未引入新的 L1 零导入源码、残留 PoC 或大体积非代码二进制。
 
 > 第 1、2、5 项已由 `pnpm ci:unit:docs-freshness` 接入 CI 机检阻断；**第 3 项（语义与代码一致）与第 6 项（可变数字时效）无法机检，必须人工核对**。
 
