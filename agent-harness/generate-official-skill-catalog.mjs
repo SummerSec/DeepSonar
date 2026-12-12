@@ -18,9 +18,12 @@ export const PUBLISHER = "DeepSonar-Skills";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 /** 进入官方目录的模块目录（相对仓库根）。新增模块必须在这里显式登记。 */
-const MODULES = ["skills/deepsonar-report-summary"];
+const MODULES = [
+  "skills/deepsonar-hub-orchestration",
+  "skills/deepsonar-report-summary",
+];
 // 内容更新必须递增版本。已交付版本的目录不得重新编号或复用版本号。
-const VERSION = 1;
+const VERSION = 2;
 /** 每个模块只收这些文件：Markdown 文档，不含脚本。 */
 const BUNDLED = /^(?:SKILL\.md|references\/[A-Za-z0-9._-]+\.md)$/u;
 
