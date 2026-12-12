@@ -787,7 +787,7 @@ export async function executeGraphQuery(input: {
       .map((node) => node.id),
   );
   const referable = unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
-  const hubDecisionRevision = store.loadHubDecisionRevision
+  const hubDecisionRevision = !planObjective && store.loadHubDecisionRevision
     ? await store.loadHubDecisionRevision(input.canvasId, input.jobId)
     : undefined;
   const result: GraphQueryResult = {
