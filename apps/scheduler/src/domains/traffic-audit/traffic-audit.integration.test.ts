@@ -442,8 +442,11 @@ if (!testDatabaseUrl) {
       const { issueTrafficAuditIngestToken } = await import("./ingest-auth.js");
       const phase2Att = randomUUID();
       await sql`
-        INSERT INTO job_attempts (id, job_id, attempt_no, worker_id, status)
-        VALUES (${phase2Att}, ${jobA1}, 99, 'worker-phase2', 'running')`;
+        UPDATE job_attempts SET status = 'succeeded', phase = 'terminal'
+        WHERE id = ${attA1_2}`;
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
+        VALUES (${phase2Att}, ${jobA1}, 99, 'active', 'agent.ready')`;
       await openTrafficCaptureSession({
         projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: phase2Att,
         agentInstanceId: "audit:phase2", agentRole: "audit",
