@@ -31,6 +31,9 @@ const DERIVED_TABLES = [
   "project_traffic_audit_policies",
   "traffic_capture_sessions",
   "traffic_evidence_records",
+  "workspace_snapshot_blobs",
+  "canvas_workspace_snapshots",
+  "job_workspace_snapshots",
 ];
 const FEATURE_INDEXES = ["project_finding_feature_work_due", "project_finding_features_project", "findings_project_scan_idx"];
 
