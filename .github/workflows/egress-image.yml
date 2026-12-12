@@ -100,6 +100,8 @@ jobs:
           context: .
           file: deploy/Dockerfile.opensandbox-egress
           platforms: linux/amd64,linux/arm64
+          provenance: false
+          sbom: false
           push: ${{ steps.ns.outputs.push == 'true' }}
           tags: ${{ steps.acr-config.outputs.tags || format('ghcr.io/{0}/deepsonar-egress:{1}', steps.ns.outputs.owner, steps.ns.outputs.tag) }}
           cache-from: type=gha,scope=deepsonar-egress
