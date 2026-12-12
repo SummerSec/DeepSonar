@@ -19,7 +19,7 @@ export const OPENSANDBOX_SERVER_IMAGE =
 export const OPENSANDBOX_EXECD_IMAGE =
   "docker.io/opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167";
 export const OPENSANDBOX_EGRESS_IMAGE =
-  "ghcr.io/summersec/deepsonar-egress@sha256:86a5cc2854e54733fd5d25ea34a14c63b5ea457efde6e665589cf23c0eb8f29a";
+  "ghcr.io/summersec/deepsonar-egress@sha256:332e14699acf2fcfbe542c89b8d107fea52a187f26ad1726a9c44afa3f5a2bb9";
 
 const IMMUTABLE_OCI_RE = /^.+@sha256:[0-9a-f]{64}$/;
 

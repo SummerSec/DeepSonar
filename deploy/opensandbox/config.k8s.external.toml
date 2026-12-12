@@ -35,7 +35,7 @@ snapshot_create_timeout_seconds = 900
 mode = "direct"
 
 [egress]
-image = "ghcr.io/summersec/deepsonar-egress@sha256:86a5cc2854e54733fd5d25ea34a14c63b5ea457efde6e665589cf23c0eb8f29a"
+image = "ghcr.io/summersec/deepsonar-egress@sha256:332e14699acf2fcfbe542c89b8d107fea52a187f26ad1726a9c44afa3f5a2bb9"
 mode = "dns"
 disable_ipv6 = true
 readiness_timeout_seconds = 30.0
