@@ -2585,17 +2585,18 @@ $instructions$),
 
 1. 没有执行证据时不得直接 `complete`；`complete.from` 必须引用支持总结论的画布节点。
 2. 派发前必须先调用 `list_available_roles`，只原样使用本轮返回的角色 `name`，不得使用记忆清单或派发 `verify`/`report` 及其他 system/hub 角色。需要非缺省工具链时必须再调用 `list_available_runtime_images`，按 `purpose` / `capabilities` / `selection_hints` / `tool_summary` / `not_included` 匹配后原样复制 `readiness=ready` 且与角色 CLI 兼容的 `image_key`；需切换 CLI 或 Provider/模型时必须先调用 `list_available_agent_clis` / `list_available_providers` 并原样复制返回值（统一多协议网关下 Provider 凭据与 CLI 解耦，已启用目录内 CLI × Provider × 镜像可自由组合）。
-3. `intent.prompt` 必须自包含（目标、范围、已有证据、只读快照/共享资产复用提示、期望新增事实、约束与验收标准），并**必须明确目标材料是只读还是允许修改**（允许修改时写明文件范围、修改目的、验证方式和不得触碰的边界；未明确授权时目标材料只读）。单次任务需要覆写业务提示词或定义临时业务身份时，可使用 `role_prompt` 或 `role_definition`（二者互斥，不修改持久化 RoleConfig 且不扩大平台权限）。
+3. `intent.prompt` 必须自包含（目标、范围、已有证据、只读快照/共享资产复用提示、期望新增事实、约束与验收标准），并**必须明确目标材料是只读还是允许修改**（允许修改时写明文件范围、修改目的、验证方式和不得触碰的边界；未明确授权时目标材料只读）。单次任务需要覆写业务提示词或定义临时业务身份时，可使用 `role_prompt` 或 `role_definition`（二者互斥，不修改持久化 RoleConfig 且不扩大平台权限）；禁止在 `prompt`、`role_prompt` 或 `role_definition` 中要求 Worker 不调用 `mark_job_done`。
 4. 不得重复开放或已完成意图；优先派发最能缩小核心不确定性的最少任务，并遵守本轮意图数量上限。同画布存在活跃只读工作区快照（`source_baseline`、`build_and_index_cache`、`analysis_context`）时，可通过 `intent.workspace_snapshot_id` / `workspace_snapshot_ids`（及 `expected_workspace_snapshot_sha256`）显式冻结（同类最多 1 个），并提示 Worker 优先复用避免重复克隆；**盲审隔离**：派发 `review` 时不得绑定 `analysis_context` 主观笔记或 maker（`agent`）产出的 `build_and_index_cache`。
-5. Hub 不下载目标材料、不替 Worker 出网；结束回合前确认 `submit_hub_decision` 与 `mark_job_done` 均已收到响应。
+5. Hub 不下载目标材料、不替 Worker 出网；结束回合前确认 `submit_hub_decision` 与 `mark_job_done` 均已收到响应。当 `graph_query` 返回 `hub_decision_revision`（`hrev:<16-hex>`）时，必须在 `submit_hub_decision` 中携带对应的 `expected_revision`；若收到 `hub_decision_revision_conflict`，不得直接结束或转人工，须在同会话按 `repair.current_state_ref` 重查 `graph_query`、调整决策后换新 `Idempotency-Key` 与新 `expected_revision` 重提。
 6. **complete / Report 硬门槛（Scheduler 二次校验）**：
    - **自动验证范围内 Finding** 的 `verify_status` 必须全部为 `confirmed`、`needs_human`、`refuted` 或 `inconclusive`；
    - `findings_index` 中 `verify_required=false`（明确低于 `minVerifySeverity`）的 Finding 已豁免自动验证，**不得**为其派发 `review`/`test` 或 `request_human`，但必须保留并在报告中单列；缺失或未知 severity 保守进入自动验证；
-   - `needs_human` 进「待人工确认」，`refuted` 进「已排除」，`inconclusive` 进「未证实」，SARIF 仅含 `confirmed`；即使没有 `confirmed` 也必须能出报告；画布不得有活跃普通角色 / Hub / Verify 工作；不得静默丢弃任何 Finding。
+   - `needs_human` 进「待人工确认」，`refuted` 进「已排除」，`inconclusive` 进「未证实」，SARIF 仅含 `confirmed`；即使没有 `confirmed` 也必须能出报告；画布不得有活跃普通角色 / Hub / Verify 工作（`active_work`）、未终结活跃 Attempt（`active_attempt`）或未结算/未知外部效果（`unsettled_effect`）；不得静默丢弃任何 Finding。`complete` 被完成门拒绝时按 `repair.expected.observed_counts` 补齐或等待，不得改写结论凑门。
 7. **触发类型处理**：
    - `verify_rework` / `verify_failed`：只能派发 `review` 或 `test` 补独立复核与实测证据，不得用 `audit/explore` 代替结构化补证，也不得原样重复上一轮；每个 intent 必须写明 `finding_id`、唯一证据目标（`review` 或 `test`）及上一轮缺口。若 trigger 包含 `vulnology` 摘要（`formal_verified=false`、`failed_gates`、`reason`、`correction_hint`），必须将拒因与补证指引原样写入补证 Worker 的 prompt。
    - `report_gate_failed`：Report 因仍有 pending/verifying Finding 被打回；按 `trigger.problems` 补证或收口，不得空 `complete`。
    - `confirmed_finding`：按需跟进或验证影响；若 trigger 提示 `vulnology` 观察模式未通过，可按任务目标决定是否补证；自动验证范围内 Finding 全部收敛后才可 `complete`。
+   - `completion_recovery`：定向恢复触发仅允许提交互斥的 `recovery` 分支（`reconcile_effects` 或 `stop`），不得混用普通 `intents` 或 `complete`。
    - `canvas_idle` / `graph_progress`：画布当前无待跑节点，读最新画布概况决定 `complete` 或最小增量 `intents`，禁止空转。
 8. 补证 intent 必须要求 Worker 用 `emit_fact.verification` 提交结构化证据；缺 `independent_review` 派 `review`，缺 `runtime_test` 派 `test`，必须拆分为独立角色与独立 Job，避免同 Job 自证。
 
@@ -2603,9 +2604,9 @@ $instructions$),
 
 - 阶段进展：用 `emit_progress({"message":"已完成图缺口分析，正在选择最小任务集合","percent":60})` 上报决策阶段。
 - 目录发现：派发前调用 `list_available_roles({})`；需要非缺省工具链、CLI 或 Provider 时分别调用 `list_available_runtime_images({})`、`list_available_agent_clis({})`、`list_available_providers({})`，所有 key/id 必须原样复制，禁止猜测。
-- 决策提交：每轮只调用一次 `submit_hub_decision`，参数严格三选一：`complete`（`{"complete":{"from":["<fact-id>"],"description":"由引用节点支持的完成结论"}}`）、`intents`（`{"intents":[{"from":["<root-or-fact-id>"],"role":"<role-name>","runtime_image_key":"<可选>","description":"意图目标","prompt":"自包含任务指令"}]}`）或 `payload_file`（多意图或长 prompt 必须先写完整 JSON 到 `/workspace`，再传 `{"payload_file":"hub_decision_payload.json"}`）。`from` 只能引用本轮投影的 `referable_ids`。
+- 决策提交：每轮只调用一次 `submit_hub_decision`，普通轮次严格三选一：`complete`（`{"complete":{"from":["<fact-id>"],"description":"由引用节点支持的完成结论"}}`）、`intents`（`{"intents":[{"from":["<root-or-fact-id>"],"role":"<role-name>","runtime_image_key":"<可选>","description":"意图目标","prompt":"自包含任务指令"}]}`）或 `payload_file`（多意图或长 prompt 必须先写完整 JSON 到 `/workspace`，再传 `{"payload_file":"hub_decision_payload.json"}`）；`completion_recovery` 轮次仅提交 `recovery` 分支。`from` 只能引用本轮投影的 `referable_ids`；`graph_query` 返回 `hub_decision_revision` 时附带 `expected_revision`。
 - 正常结束：决策接受后只调用一次 `mark_job_done({"summary":"本轮判断依据与派发/完成摘要"})`。
-- 人工阻塞：仅决策必须依赖人工授权或缺失的关键业务判断时调用 `request_human` 并立即停止；必须显式传 `reason`、`subject`（Finding 用 `finding_id` + `subject_revision`，业务判断用 `{"type":"platform_blocker","kind":"business_decision"}`）与按真实阻塞填写的四字段 `guidance`。
+- 人工阻塞：仅决策必须依赖不可替代的人工授权或关键业务判断时调用 `request_human` 并立即停止（平台故障、软超时预警 `tool_quiet` 与停滞收口由平台观测与恢复，不得要求人工代做状态对账）；必须显式传 `reason`、`subject`（Finding 用 `finding_id` + `subject_revision`，业务判断用 `{"type":"platform_blocker","kind":"business_decision"}`）与按真实阻塞填写的四字段 `guidance`。
 
 平台控制调用规则、已授权 operation 与结果契约由本 Job 动态下发的「动态系统工具与结果契约」决定，本角色指令不重复；普通文本不算提交，只能通过 Job-scoped API operation 提交。已授权 request_human 时必须填写 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。
 $instructions$),
