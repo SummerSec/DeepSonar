@@ -11,6 +11,12 @@ import {
   selectModelDescriptors,
 } from "@deepsonar/shared-types";
 import { upstreamAuthHeaders } from "../../gateway.js";
+import {
+  assertResolvedModelInCredentialCatalog,
+  resolveModelSource,
+  snapshotUpstreamModel,
+} from "../../provider-effective-model.js";
+import { projectProviderRuntimeSnapshot } from "../../provider-settings.js";
 import { descriptorsFromModelDiscovery } from "./model-discovery.js";
 import {
   resolveCredentialSelectableModels,
@@ -442,4 +448,69 @@ test("adapter credential validate hook checks required secret keys", () => {
     secrets: { ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_AUTH_TOKEN: "tok" },
   });
   assert.equal(ok.ok, true);
+});
+
+test("#1554 bare credentials preserve cli_default semantics instead of falsely failing model_allowlist_unconfigured", () => {
+  const bareSynth = synthesizeCliSettingsForCredential({
+    provider: "anthropic",
+    agentCli: "claude-code",
+    model: null,
+    publicMetadata: {},
+    settingsConfig: {},
+    modelCatalog: [],
+  });
+  assert.deepEqual(bareSynth, {});
+
+  const bareSnapshot = projectProviderRuntimeSnapshot({
+    agentCli: "claude-code",
+    roleModel: null,
+    credentialProvider: "anthropic",
+    catalogJson: [],
+    settingsConfig: bareSynth,
+    defaultModel: null,
+  });
+  assert.equal(bareSnapshot.model, null);
+  assert.match(String(bareSnapshot.upstream_model), /^cli-default:/);
+
+  const bareModelSource = resolveModelSource({
+    roleModel: null,
+    agentCli: "claude-code",
+    settingsConfig: {},
+  });
+  assert.equal(bareModelSource, "cli_default");
+  assert.doesNotThrow(() =>
+    assertResolvedModelInCredentialCatalog({
+      resolvedModel: snapshotUpstreamModel(bareSnapshot) ?? bareSnapshot.model,
+      catalogJson: [],
+      allowPassthrough: false,
+      modelSource: bareModelSource,
+    }),
+  );
+
+  // Gateway with base_url only (empty catalog, no default_model) sets ANTHROPIC_BASE_URL
+  // without inventing ANTHROPIC_MODEL, while explicit roleModel still fails closed.
+  const emptyGatewaySynth = synthesizeCliSettingsForCredential({
+    provider: "gateway",
+    agentCli: "claude-code",
+    model: null,
+    publicMetadata: { base_url: "http://127.0.0.1:3425" },
+    settingsConfig: {},
+    modelCatalog: [],
+  });
+  assert.deepEqual(emptyGatewaySynth.env, { ANTHROPIC_BASE_URL: "http://127.0.0.1:3425" });
+
+  assert.throws(
+    () =>
+      assertResolvedModelInCredentialCatalog({
+        resolvedModel: "claude-sonnet-4-5",
+        catalogJson: [],
+        allowPassthrough: false,
+        modelSource: resolveModelSource({
+          roleModel: "claude-sonnet-4-5",
+          agentCli: "claude-code",
+          settingsConfig: {},
+        }),
+      }),
+    /尚未配置/,
+  );
 });

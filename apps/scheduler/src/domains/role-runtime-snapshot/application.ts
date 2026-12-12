@@ -493,10 +493,12 @@ async function resolveAgentSnapshotForJobUnchecked(
     const allowPassthrough = config.allowModelCatalogPassthrough
       || agentAllowlist.allow_model_catalog_passthrough;
     // Treat Hub/project default model refs as explicit requests for empty-catalog fail-fast (#679).
+    // Check rawSettingsConfig (not synthesized CLI settings) so bare credentials with empty
+    // settings/catalog keep `cli_default` semantics instead of falsely failing `model_allowlist_unconfigured`.
     const modelSource = resolveModelSource({
       roleModel: identity.model ?? requestedModelRef ?? configuredDefaultModel,
       agentCli,
-      settingsConfig,
+      settingsConfig: rawSettingsConfig,
     });
     const selectableModels = resolveCredentialSelectableModels({
       provider: String(llm.provider ?? ""),

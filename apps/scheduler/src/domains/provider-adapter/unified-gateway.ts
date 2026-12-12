@@ -209,31 +209,43 @@ export function synthesizeCliSettingsForCredential(input: {
   }
 
   const meta = asRecord(input.publicMetadata);
+  const shared = preservedSharedFields(input.settingsConfig, input.publicMetadata);
+  const selectableModels = resolveCredentialSelectableModels({
+    provider: input.provider,
+    agentCli: null,
+    publicMetadata: input.publicMetadata,
+    settingsConfig: input.settingsConfig,
+    modelCatalog: input.modelCatalog,
+  });
+  const explicitOrCatalogModel = input.model?.trim()
+    || (typeof meta.default_model === "string" && meta.default_model.trim() ? meta.default_model.trim() : "")
+    || selectableModels[0]
+    || "";
+  const hasExplicitMetaConfig = (typeof meta.base_url === "string" && meta.base_url.trim().length > 0)
+    || (typeof meta.wire_protocol === "string" && meta.wire_protocol.trim().length > 0)
+    || Boolean(shared.headers || shared.reasoning || shared.contextWindowTokens != null);
+  // Preserve bare legacy non-gateway credentials (`settings_config_json = {}`, empty catalog,
+  // no gateway metadata) so `projectProviderRuntimeSnapshot` keeps `cli-default:*` semantics.
+  if (input.provider !== "gateway" && !explicitOrCatalogModel && !hasExplicitMetaConfig) {
+    return {};
+  }
+
   const baseUrl = (typeof meta.base_url === "string" && meta.base_url.trim()
     ? meta.base_url.trim().replace(/\/+$/u, "")
     : PROVIDER_ENV_MAP[input.provider]?.defaultBaseUrl) || "https://gateway.invalid";
-  const shared = preservedSharedFields(input.settingsConfig, input.publicMetadata);
   const protocol = resolveWireProtocolForJob({
     provider: input.provider,
     agentCli: input.agentCli,
     model: input.model,
     publicMetadata: input.publicMetadata,
   });
-  const selectedModel = input.model?.trim()
-    || (typeof meta.default_model === "string" && meta.default_model.trim() ? meta.default_model.trim() : "")
-    || resolveCredentialSelectableModels({
-      provider: input.provider,
-      agentCli: null,
-      publicMetadata: input.publicMetadata,
-      settingsConfig: input.settingsConfig,
-      modelCatalog: input.modelCatalog,
-    })[0]
+  const selectedModel = explicitOrCatalogModel
     || (protocol === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5");
 
   if (input.agentCli === "claude-code") {
     const env: Record<string, string> = {
       ANTHROPIC_BASE_URL: baseUrl,
-      ANTHROPIC_MODEL: selectedModel,
+      ...(explicitOrCatalogModel ? { ANTHROPIC_MODEL: explicitOrCatalogModel } : {}),
     };
     return {
       env,
