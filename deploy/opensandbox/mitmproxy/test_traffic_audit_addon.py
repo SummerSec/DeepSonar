@@ -148,6 +148,9 @@ class TlsServerOptionTests(unittest.TestCase):
         self.assertIs(kwargs["stream"], True)
 
         class _SseAsyncSession(_FakeAsyncSession):
+            async def __aexit__(self, *_args: object) -> None:
+                seen["sse_session_closed"] = True
+
             async def request(self, **kwargs: object) -> _FakeResponse:
                 seen["sse_kwargs"] = kwargs
                 prev = seen.get("sse_calls")
@@ -161,81 +164,27 @@ class TlsServerOptionTests(unittest.TestCase):
             headers={"Accept": "*/*"},
             raw_content=b"",
         )
-        sse_res = asyncio.run(
-            _MOD.forward_with_tls_impersonation(
+
+        async def _check_live_sse_handle() -> None:
+            sse_handle = await _MOD.forward_with_tls_impersonation(
                 get_req,
                 "chrome",
                 async_session_factory=_SseAsyncSession,
             )
-        )
-        self.assertIsNotNone(sse_res)
-        assert sse_res is not None
-        self.assertTrue(sse_res.streaming)
-        self.assertEqual(sse_res.content, b'{"ok":true}')
-        self.assertEqual(sse_res.status_code, 200)
-        self.assertEqual(seen["sse_calls"], 1)
+            self.assertIsInstance(sse_handle, _MOD.ImpersonatedStreamHandle)
+            assert isinstance(sse_handle, _MOD.ImpersonatedStreamHandle)
+            self.assertTrue(sse_handle.streaming)
+            self.assertFalse(sse_handle.closed)
+            self.assertEqual(sse_handle.status_code, 200)
+            self.assertEqual(seen["sse_calls"], 1)
+            self.assertIsNone(seen.get("sse_session_closed"))
+            chunks = [c async for c in sse_handle.iter_chunks()]
+            self.assertEqual(chunks, [b'{"ok":true}'])
+            await sse_handle.aclose()
+            self.assertTrue(sse_handle.closed)
+            self.assertIs(seen.get("sse_session_closed"), True)
 
-        class _PostSseResponse:
-            status_code = 200
-            primary_ip = "203.0.113.30"
-            local_ip = "10.0.0.10"
-            headers = SimpleNamespace(fields=[(b"Content-Type", b"text/event-stream; charset=utf-8")])
-
-            async def aiter_content(self):
-                yield b"data: one\n\n"
-                yield b"data: two\n\n"
-
-            async def aclose(self) -> None:
-                seen["post_sse_closed"] = True
-
-        class _PostSseSession:
-            def __init__(self, impersonate: str) -> None:
-                seen["post_sse_impersonate"] = impersonate
-
-            async def __aenter__(self) -> "_PostSseSession":
-                return self
-
-            async def __aexit__(self, *_args: object) -> None:
-                return None
-
-            async def request(self, **kwargs: object) -> _PostSseResponse:
-                prev = seen.get("post_sse_calls")
-                seen["post_sse_calls"] = (prev + 1) if isinstance(prev, int) else 1
-                seen["post_sse_kwargs"] = kwargs
-                return _PostSseResponse()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            post_sse_addon = DeepSonarTrafficAuditAddon(
-                output_dir=tmp,
-                response_factory=lambda s, c, h: SimpleNamespace(status_code=s, raw_content=c, headers=h, stream=False),
-                async_session_factory=_PostSseSession,
-            )
-            post_sse_flow = SimpleNamespace(
-                request=SimpleNamespace(
-                    pretty_host="target.local",
-                    host="target.local",
-                    port=443,
-                    scheme="https",
-                    method="POST",
-                    path="/v1/stream",
-                    pretty_url="https://target.local/v1/stream",
-                    headers={"Accept": "application/json"},
-                    raw_content=b'{"prompt":"hi"}',
-                ),
-                response=None,
-                error=None,
-                metadata={},
-                server_conn=SimpleNamespace(peername=None, sockname=None),
-            )
-            asyncio.run(post_sse_addon.request(post_sse_flow))
-            self.assertEqual(seen["post_sse_calls"], 1)
-            self.assertIsNotNone(post_sse_flow.response)
-            self.assertEqual(post_sse_flow.response.raw_content, b"data: one\n\ndata: two\n\n")
-            self.assertIs(seen.get("post_sse_closed"), True)
-            rec = post_sse_addon.record_http_flow(post_sse_flow)
-            assert rec is not None
-            self.assertEqual(rec["protocol"], "sse")
-            self.assertEqual(rec["capture_status"], "complete")
+        asyncio.run(_check_live_sse_handle())
 
         class _ChunkResponse:
             status_code = 201
@@ -523,9 +472,19 @@ class TrafficAuditAddonTests(unittest.TestCase):
     def test_sse_sets_streaming_and_tls_failure_records_gap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             addon = DeepSonarTrafficAuditAddon(output_dir=tmp)
-            flow = _make_flow(resp_headers={"Content-Type": "text/event-stream"})
+            flow = _make_flow(resp_headers={"Content-Type": "text/event-stream"}, resp_body=b"")
             addon.responseheaders(flow)
-            self.assertTrue(flow.response.stream)
+            self.assertTrue(callable(flow.response.stream))
+            self.assertEqual(flow.response.stream(b"data: hello\n\n"), b"data: hello\n\n")
+            self.assertEqual(flow.response.stream(b""), b"")
+            rec = addon.record_http_flow(flow)
+            assert rec is not None
+            self.assertEqual(rec["protocol"], "sse")
+            self.assertEqual(rec["capture_status"], "complete")
+            self.assertTrue(rec["summary"]["streaming"])
+            blob = json.loads(Path(rec["blob_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(base64.b64decode(blob["response"]["body_base64"]), b"data: hello\n\n")
+
             addon.tls_failed_server(
                 SimpleNamespace(conn=SimpleNamespace(sni="badcert.local", address=("127.0.0.1", 443), error="CERT_INVALID"))
             )
@@ -533,6 +492,398 @@ class TrafficAuditAddonTests(unittest.TestCase):
             last = json.loads(lines[-1])
             self.assertEqual(last["capture_status"], "plaintext_unavailable")
             self.assertIn("tls_verify_failed", last["visibility_reason"])
+
+
+async def _read_chunked_frame(reader: asyncio.StreamReader) -> bytes | None:
+    size_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+    if not size_line:
+        raise EOFError("unexpected_eof_before_chunk_size")
+    size = int(size_line.strip().split(b";", 1)[0], 16)
+    if size == 0:
+        await asyncio.wait_for(reader.readline(), timeout=2.0)
+        return None
+    data = await asyncio.wait_for(reader.readexactly(size), timeout=2.0)
+    crlf = await asyncio.wait_for(reader.readexactly(2), timeout=2.0)
+    assert crlf == b"\r\n"
+    return data
+
+
+async def _open_bridge_response(flow: SimpleNamespace) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, int, list[tuple[str, str]]]:
+    req = flow.request
+    reader, writer = await asyncio.open_connection(req.host, req.port)
+    token = _MOD._header_get(req.headers, "X-DeepSonar-Bridge-Token")
+    host = _MOD._header_get(req.headers, "Host")
+    raw_req = (
+        f"{req.method} {req.path} HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"X-DeepSonar-Bridge-Token: {token}\r\n"
+        "\r\n"
+    ).encode("latin1")
+    writer.write(raw_req)
+    await writer.drain()
+    raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+    lines = raw_head.decode("latin1").split("\r\n")
+    status_code = int(lines[0].split(" ", 2)[1])
+    headers: list[tuple[str, str]] = []
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers.append((k.strip(), v.strip()))
+    return reader, writer, status_code, headers
+
+
+class StreamingBridgeTests(unittest.TestCase):
+    def test_post_sse_streams_first_chunk_before_completion_single_upstream_call(self) -> None:
+        async def _scenario() -> None:
+            release_second = asyncio.Event()
+            state: dict[str, object] = {"calls": 0, "resp_closed": False, "sess_closed": False}
+
+            class _DelayedSseResponse:
+                status_code = 200
+                primary_ip = "203.0.113.30"
+                local_ip = "10.0.0.10"
+                headers = SimpleNamespace(
+                    fields=[
+                        (b"Content-Type", b"text/event-stream; charset=utf-8"),
+                        (b"Cache-Control", b"no-cache"),
+                    ]
+                )
+
+                async def aiter_content(self):
+                    yield b"data: one\n\n"
+                    await release_second.wait()
+                    yield b"data: two\n\n"
+
+                async def aclose(self) -> None:
+                    state["resp_closed"] = True
+
+            class _DelayedSseSession:
+                def __init__(self, impersonate: str) -> None:
+                    state["impersonate"] = impersonate
+
+                async def __aenter__(self) -> "_DelayedSseSession":
+                    return self
+
+                async def __aexit__(self, *_args: object) -> None:
+                    state["sess_closed"] = True
+
+                async def request(self, **kwargs: object) -> _DelayedSseResponse:
+                    state["calls"] = int(state["calls"]) + 1
+                    state["kwargs"] = kwargs
+                    return _DelayedSseResponse()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                addon = DeepSonarTrafficAuditAddon(output_dir=tmp, async_session_factory=_DelayedSseSession)
+                flow = SimpleNamespace(
+                    request=SimpleNamespace(
+                        pretty_host="target.local",
+                        host="target.local",
+                        port=443,
+                        scheme="https",
+                        method="POST",
+                        path="/v1/stream",
+                        pretty_url="https://target.local/v1/stream",
+                        headers={"Accept": "application/json", "X-Client-Id": "agent-1"},
+                        raw_content=b'{"prompt":"hi"}',
+                    ),
+                    response=None,
+                    error=None,
+                    metadata={},
+                    server_conn=SimpleNamespace(peername=("127.0.0.1", 1), sockname=("127.0.0.1", 2), via="proxy"),
+                )
+                try:
+                    await addon.request(flow)
+                    # Must not buffer to completion in request(); flow is routed to local loopback bridge.
+                    self.assertIsNone(flow.response)
+                    self.assertEqual(state["calls"], 1)
+                    self.assertEqual(flow.request.host, "127.0.0.1")
+                    self.assertEqual(flow.request.scheme, "http")
+                    self.assertIsNone(flow.server_conn.via)
+                    self.assertFalse(state["resp_closed"])
+
+                    reader, writer, status_code, headers = await _open_bridge_response(flow)
+                    try:
+                        self.assertEqual(status_code, 200)
+                        header_map = {k.lower(): v for k, v in headers}
+                        self.assertEqual(header_map.get("transfer-encoding"), "chunked")
+                        self.assertIn("text/event-stream", header_map.get("content-type", ""))
+
+                        flow.response = SimpleNamespace(status_code=status_code, headers=headers, raw_content=b"", stream=False)
+                        addon.responseheaders(flow)
+                        self.assertTrue(callable(flow.response.stream))
+
+                        # First chunk MUST arrive immediately while second chunk is still blocked by release_second.
+                        first_chunk = await _read_chunked_frame(reader)
+                        self.assertEqual(first_chunk, b"data: one\n\n")
+                        self.assertFalse(release_second.is_set())
+                        self.assertEqual(flow.response.stream(first_chunk), b"data: one\n\n")
+
+                        # Now release the delayed second chunk and complete normally.
+                        release_second.set()
+                        second_chunk = await _read_chunked_frame(reader)
+                        self.assertEqual(second_chunk, b"data: two\n\n")
+                        self.assertEqual(flow.response.stream(second_chunk), b"data: two\n\n")
+                        eof_marker = await _read_chunked_frame(reader)
+                        self.assertIsNone(eof_marker)
+                        self.assertEqual(flow.response.stream(b""), b"")
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+
+                    await asyncio.sleep(0.05)
+                    addon.response(flow)
+
+                    self.assertEqual(state["calls"], 1)
+                    self.assertIs(state["resp_closed"], True)
+                    self.assertIs(state["sess_closed"], True)
+                    lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+                    self.assertEqual(len(lines), 1)
+                    rec = json.loads(lines[0])
+                    self.assertEqual(rec["protocol"], "sse")
+                    self.assertEqual(rec["capture_status"], "complete")
+                    self.assertEqual(rec["method"], "POST")
+                    self.assertEqual(rec["target_host"], "target.local")
+                    self.assertEqual(rec["target_port"], 443)
+                    self.assertEqual(rec["path_query"], "/v1/stream")
+                    self.assertEqual(rec["observed_target_ip"], "203.0.113.30")
+                    self.assertEqual(rec["observed_egress_ip"], "10.0.0.10")
+                    self.assertTrue(rec["summary"]["streaming"])
+                    blob = json.loads(Path(rec["blob_path"]).read_text(encoding="utf-8"))
+                    self.assertEqual(base64.b64decode(blob["request"]["body_base64"]), b'{"prompt":"hi"}')
+                    self.assertEqual(base64.b64decode(blob["response"]["body_base64"]), b"data: one\n\ndata: two\n\n")
+                finally:
+                    await addon.aclose()
+
+        asyncio.run(_scenario())
+
+    def test_upstream_interruption_mid_stream_records_interrupted_and_partial_bytes(self) -> None:
+        async def _scenario() -> None:
+            state: dict[str, object] = {"calls": 0, "resp_closed": False, "sess_closed": False}
+
+            class _BrokenSseResponse:
+                status_code = 200
+                primary_ip = "203.0.113.31"
+                local_ip = "10.0.0.11"
+                headers = SimpleNamespace(fields=[(b"Content-Type", b"text/event-stream")])
+
+                async def aiter_content(self):
+                    yield b"data: partial\n\n"
+                    raise RuntimeError("upstream reset")
+
+                async def aclose(self) -> None:
+                    state["resp_closed"] = True
+
+            class _BrokenSseSession:
+                def __init__(self, impersonate: str) -> None:
+                    pass
+
+                async def __aenter__(self) -> "_BrokenSseSession":
+                    return self
+
+                async def __aexit__(self, *_args: object) -> None:
+                    state["sess_closed"] = True
+
+                async def request(self, **_kwargs: object) -> _BrokenSseResponse:
+                    state["calls"] = int(state["calls"]) + 1
+                    return _BrokenSseResponse()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                addon = DeepSonarTrafficAuditAddon(output_dir=tmp, async_session_factory=_BrokenSseSession)
+                flow = SimpleNamespace(
+                    request=SimpleNamespace(
+                        pretty_host="target.local",
+                        host="target.local",
+                        port=443,
+                        scheme="https",
+                        method="POST",
+                        path="/v1/events",
+                        pretty_url="https://target.local/v1/events",
+                        headers={"Accept": "*/*"},
+                        raw_content=b'{"stream":true}',
+                    ),
+                    response=None,
+                    error=None,
+                    metadata={},
+                    server_conn=SimpleNamespace(peername=None, sockname=None, via=None),
+                )
+                try:
+                    await addon.request(flow)
+                    reader, writer, status_code, headers = await _open_bridge_response(flow)
+                    try:
+                        flow.response = SimpleNamespace(status_code=status_code, headers=headers, raw_content=b"", stream=False)
+                        addon.responseheaders(flow)
+                        chunk = await _read_chunked_frame(reader)
+                        self.assertEqual(chunk, b"data: partial\n\n")
+                        flow.response.stream(chunk)
+                        with self.assertRaises(EOFError):
+                            await _read_chunked_frame(reader)
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+
+                    await asyncio.sleep(0.05)
+                    flow.error = SimpleNamespace(msg="unexpected EOF from bridge")
+                    addon.error(flow)
+
+                    self.assertEqual(state["calls"], 1)
+                    self.assertIs(state["resp_closed"], True)
+                    self.assertIs(state["sess_closed"], True)
+                    lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+                    self.assertEqual(len(lines), 1)
+                    rec = json.loads(lines[0])
+                    self.assertEqual(rec["protocol"], "sse")
+                    self.assertEqual(rec["capture_status"], "interrupted")
+                    self.assertIn("upstream_stream_error:upstream reset", rec["visibility_reason"])
+                    blob = json.loads(Path(rec["blob_path"]).read_text(encoding="utf-8"))
+                    self.assertEqual(base64.b64decode(blob["response"]["body_base64"]), b"data: partial\n\n")
+                finally:
+                    await addon.aclose()
+
+        asyncio.run(_scenario())
+
+    def test_client_disconnect_and_unclaimed_error_cleanup_release_upstream(self) -> None:
+        async def _scenario() -> None:
+            closed_event = asyncio.Event()
+            state: dict[str, object] = {"calls": 0, "resp_closed": False, "sess_closed": False}
+
+            class _HangingSseResponse:
+                status_code = 200
+                primary_ip = "203.0.113.32"
+                local_ip = "10.0.0.12"
+                headers = SimpleNamespace(fields=[(b"Content-Type", b"text/event-stream")])
+
+                async def aiter_content(self):
+                    yield b"data: tick-1\n\n"
+                    for i in range(2, 200):
+                        await asyncio.sleep(0.02)
+                        yield f"data: tick-{i}\n\n".encode("ascii")
+
+                async def aclose(self) -> None:
+                    state["resp_closed"] = True
+
+            class _HangingSseSession:
+                def __init__(self, impersonate: str) -> None:
+                    pass
+
+                async def __aenter__(self) -> "_HangingSseSession":
+                    return self
+
+                async def __aexit__(self, *_args: object) -> None:
+                    state["sess_closed"] = True
+                    closed_event.set()
+
+                async def request(self, **_kwargs: object) -> _HangingSseResponse:
+                    state["calls"] = int(state["calls"]) + 1
+                    return _HangingSseResponse()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                addon = DeepSonarTrafficAuditAddon(output_dir=tmp, async_session_factory=_HangingSseSession)
+                flow = SimpleNamespace(
+                    request=SimpleNamespace(
+                        pretty_host="target.local",
+                        host="target.local",
+                        port=443,
+                        scheme="https",
+                        method="GET",
+                        path="/live",
+                        pretty_url="https://target.local/live",
+                        headers={"Accept": "*/*"},
+                        raw_content=b"",
+                    ),
+                    response=None,
+                    error=None,
+                    metadata={},
+                    server_conn=SimpleNamespace(peername=None, sockname=None, via=None),
+                )
+                try:
+                    await addon.request(flow)
+                    # Reject unauthorized bridge request with 404.
+                    bad_r, bad_w = await asyncio.open_connection(flow.request.host, flow.request.port)
+                    bad_w.write(f"GET {flow.request.path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DeepSonar-Bridge-Token: wrong\r\n\r\n".encode("latin1"))
+                    await bad_w.drain()
+                    bad_line = await asyncio.wait_for(bad_r.readline(), timeout=2.0)
+                    self.assertIn(b"404", bad_line)
+                    bad_w.close()
+                    await bad_w.wait_closed()
+
+                    reader, writer, status_code, _headers = await _open_bridge_response(flow)
+                    self.assertEqual(status_code, 200)
+                    first = await _read_chunked_frame(reader)
+                    self.assertEqual(first, b"data: tick-1\n\n")
+                    # Simulate client closing mid-stream; bridge must close upstream promptly.
+                    writer.close()
+                    await writer.wait_closed()
+                    await asyncio.wait_for(closed_event.wait(), timeout=2.0)
+                    self.assertIs(state["resp_closed"], True)
+                    self.assertIs(state["sess_closed"], True)
+                    self.assertEqual(state["calls"], 1)
+
+                    # Also verify unclaimed ticket is closed when flow errors before bridge claim.
+                    closed_event.clear()
+                    state["resp_closed"] = False
+                    state["sess_closed"] = False
+                    unclaimed_flow = SimpleNamespace(
+                        request=SimpleNamespace(
+                            pretty_host="target.local",
+                            host="target.local",
+                            port=443,
+                            scheme="https",
+                            method="POST",
+                            path="/live-2",
+                            pretty_url="https://target.local/live-2",
+                            headers={"Accept": "application/json"},
+                            raw_content=b"{}",
+                        ),
+                        response=None,
+                        error=SimpleNamespace(msg="client aborted"),
+                        metadata={},
+                        server_conn=SimpleNamespace(peername=None, sockname=None, via=None),
+                    )
+                    await addon.request(unclaimed_flow)
+                    addon.error(unclaimed_flow)
+                    await asyncio.wait_for(closed_event.wait(), timeout=2.0)
+                    self.assertIs(state["resp_closed"], True)
+                    self.assertIs(state["sess_closed"], True)
+                finally:
+                    await addon.aclose()
+
+        asyncio.run(_scenario())
+
+    def test_accept_event_stream_skips_impersonation_and_tap_truncates_without_blocking(self) -> None:
+        calls = {"count": 0}
+
+        class _NeverCalledSession:
+            def __init__(self, impersonate: str) -> None:
+                calls["count"] += 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = DeepSonarTrafficAuditAddon(output_dir=tmp, max_bytes=1024, async_session_factory=_NeverCalledSession)
+            flow = _make_flow(
+                req_headers={"Accept": "text/event-stream"},
+                resp_headers={"Content-Type": "text/event-stream"},
+                resp_body=b"",
+            )
+            flow.response = None
+            asyncio.run(addon.request(flow))
+            self.assertEqual(calls["count"], 0)
+            flow.response = SimpleNamespace(
+                status_code=200,
+                headers=_Headers({"Content-Type": "text/event-stream"}),
+                raw_content=b"",
+                stream=False,
+            )
+            addon.responseheaders(flow)
+            self.assertTrue(callable(flow.response.stream))
+            big_chunk = b"data: " + (b"x" * 1500) + b"\n\n"
+            # Stream tap MUST pass chunk through unmodified even when capture ceiling is exceeded.
+            self.assertEqual(flow.response.stream(big_chunk), big_chunk)
+            self.assertEqual(flow.response.stream(b""), b"")
+            addon.response(flow)
+            lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            rec = json.loads(lines[-1])
+            self.assertEqual(rec["protocol"], "sse")
+            self.assertEqual(rec["capture_status"], "truncated")
+            self.assertEqual(rec["visibility_reason"], "stream_capture_limit_exceeded")
 
 
 if __name__ == "__main__":
