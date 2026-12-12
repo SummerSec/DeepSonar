@@ -12,9 +12,9 @@ import { formatHealthOpenSandbox, healthOpenSandboxDegraded, type HealthOpenSand
 import { formatHealthVersion, githubReleaseUrlForVersion } from "../product-version";
 import { platformClaimsBanner, type PlatformClaimsStatus } from "../platform-claims";
 import { platformUpdatePrompt, type PlatformUpdateStatus } from "../platform-updates";
-import { APPEARANCES, chooseAppearance, readAppearance } from "../accent-themes";
+import { chooseAppearance, nextAppearance, readAppearance } from "../accent-themes";
 import { motion } from "motion/react";
-import { EFFECTS, chooseEffect, readEffect, type Effect } from "../material";
+import { EFFECTS, chooseEffect, nextEffect, readEffect } from "../material";
 
 type Icon = ComponentType<{ size?: number }>;
 
@@ -231,19 +231,31 @@ export function AppShell() {
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("deepsonar:rail") === "collapsed");
   const [appearance, setAppearance] = useState(readAppearance);
   const [effect, setEffect] = useState(readEffect);
+  const AppearanceIcon = { system: Monitor, light: Sun, dark: Moon }[appearance];
+  const appearanceLabels = { system: "跟随系统", light: "浅色", dark: "深色" } as const;
+  const upcomingAppearance = nextAppearance(appearance);
+  const appearanceHint = `外观：${appearanceLabels[appearance]}（点击切换为${appearanceLabels[upcomingAppearance]}）`;
+  const upcomingEffect = nextEffect(effect);
+  const effectHint = `光感：${EFFECTS[effect]}（点击切换为${EFFECTS[upcomingEffect]}）`;
   const picker = <div className="display-settings">
-    <fieldset className="appearance" aria-label="外观" data-glass="ultra-thin">
-    {APPEARANCES.map(mode => {
-      const Icon = { system: Monitor, light: Sun, dark: Moon }[mode];
-      const label = { system: "跟随系统", light: "浅色", dark: "深色" }[mode];
-      return <button type="button" key={mode} title={label} aria-label={label} aria-pressed={appearance === mode}
-        onClick={() => { chooseAppearance(mode); setAppearance(mode); }}>
-        <Icon size={17} />
-        <span>{label}</span>
-      </button>;
-    })}
-    </fieldset>
-    <button type="button" className="effect-trigger" popoverTarget="material-menu" title="光感效果">
+    <button
+      type="button"
+      className="appearance-toggle"
+      data-glass="ultra-thin"
+      title={appearanceHint}
+      aria-label={appearanceHint}
+      onClick={() => { chooseAppearance(upcomingAppearance); setAppearance(upcomingAppearance); }}
+    >
+      <AppearanceIcon size={18} aria-hidden="true" />
+    </button>
+    <button
+      type="button"
+      className="effect-trigger"
+      data-glass="ultra-thin"
+      title={effectHint}
+      aria-label={effectHint}
+      onClick={() => { chooseEffect(upcomingEffect); setEffect(upcomingEffect); }}
+    >
       光感<span>{EFFECTS[effect]}</span>
     </button>
   </div>;
@@ -254,7 +266,6 @@ export function AppShell() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setCommandOpen((value) => !value); }
-      if (event.key === "Escape" && document.getElementById("material-menu")?.matches(":popover-open")) return;
       consumeAppShellEscape(
         event,
         { commandOpen: commandOpenRef.current, menuOpen: menuOpenRef.current },
@@ -267,13 +278,6 @@ export function AppShell() {
   }, []);
 
   return <div className="app-frame">
-    <fieldset popover="auto" id="material-menu" data-glass="thick" aria-label="光感效果">
-      <strong>光感效果</strong>
-      {(Object.keys(EFFECTS) as Effect[]).map(mode => <button type="button" key={mode} aria-pressed={mode === effect}
-        onClick={() => { chooseEffect(mode); setEffect(mode); }}>
-        {EFFECTS[mode]}
-      </button>)}
-    </fieldset>
     <a href="#main-content" className="skip-link">跳到主要内容</a>
     <aside className={`desktop-rail surface-shell ${collapsed ? "is-collapsed" : ""}`}>
       <div className="rail-core surface-core">

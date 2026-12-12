@@ -70,7 +70,7 @@ function renderedCopy(source: string): string {
 test("#1438 任务创建面板可见文案不含 Issue 号、数学符号与后端内部标识", () => {
   const text = renderedCopy(read("components/TaskContractEditor.tsx"));
   assert.ok(text.length > 0, "必须能取到渲染文案，扫不到内容不算通过");
-  assert.match(text, /不要填写密码/u, "说明文字必须被扫到（不是只扫到面板标题）");
+  assert.match(text, /任务契约 JSON/u, "表单标签必须被扫到");
   assert.match(text, /成果规则未知/u, "状态提示必须被扫到");
   for (const rule of BANNED) {
     assert.doesNotMatch(text, rule.pattern, `任务创建面板可见文案含${rule.label}`);

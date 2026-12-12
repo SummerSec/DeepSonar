@@ -3,11 +3,11 @@ import { readdirSync, readFileSync } from "node:fs";
 import { findBannedCopy } from "../../../agent-harness/doc-copy-guard.mjs";
 import path from "node:path";
 import test from "node:test";
-import { APPEARANCES, applyAppearance, readAppearance } from "./accent-themes.js";
+import { APPEARANCES, applyAppearance, nextAppearance, readAppearance } from "./accent-themes.js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as businessIcons from "./components/BusinessIcons.js";
-import { resolveEffect } from "./material.js";
+import { nextEffect, resolveEffect } from "./material.js";
 import { SEVERITY_COLOR, STATUS_COLOR } from "./semantics.js";
 
 const sourceRoot = path.resolve(import.meta.dirname);
@@ -75,8 +75,11 @@ test("外观只接受系统、浅色与深色，未设置或无效时跟随系�
   for (const mode of [...APPEARANCES, null, "invalid"]) {
     assert.equal(readAppearance({ getItem: () => mode }), mode && mode !== "invalid" ? mode : "system");
   }
-  assert.match(shell, /APPEARANCES.map/);
-  assert.match(shell, /aria-pressed=\{appearance === mode\}/);
+  assert.equal(nextAppearance("system"), "light");
+  assert.equal(nextAppearance("light"), "dark");
+  assert.equal(nextAppearance("dark"), "system");
+  assert.match(shell, /className="appearance-toggle"/);
+  assert.match(shell, /nextAppearance\(appearance\)/);
 });
 
 test("业务图标共用轮廓规范并由外层提供名称", () => {
@@ -95,6 +98,11 @@ test("业务图标共用轮廓规范并由外层提供名称", () => {
 });
 
 test("光感自适应按设备提示分档，手动选择不越过浏览器能力", () => {
+  assert.equal(nextEffect("auto"), "strong");
+  assert.equal(nextEffect("strong"), "balanced");
+  assert.equal(nextEffect("balanced"), "weak");
+  assert.equal(nextEffect("weak"), "auto");
+  assert.match(shell, /nextEffect\(effect\)/);
   assert.equal(resolveEffect("auto", 4, true), "weak");
   assert.equal(resolveEffect("auto", 6, true), "balanced");
   assert.equal(resolveEffect("auto", 8, true), "strong");
@@ -112,7 +120,8 @@ test("系统改变时只更新跟随系统的外观", t => {
   for (const dark of [true, false]) {
     for (const mode of APPEARANCES) {
       applyAppearance(mode, dark);
-      assert.equal(dataset.colorScheme, mode === "system" ? dark ? "dark" : "light" : mode);
+      const expected = mode === "system" ? (dark ? "dark" : "light") : mode;
+      assert.equal(dataset.colorScheme, expected);
     }
   }
 });
@@ -120,7 +129,7 @@ test("系统改变时只更新跟随系统的外观", t => {
 test("两种外观下的正文、辅助文字、强调色与主按钮均达到 4.5:1", () => {
   for (const selector of [":root", 'html[data-color-scheme="light"]']) {
     const block = cssBlock(selector);
-    const color = (name: string) => token(block, "--" + name);
+    const color = (name: string) => token(block, `--${name}`);
     for (const background of ["bg", "panel-raised", "surface-hover", "surface-selected"]) {
       for (const text of ["text", "muted", "accent"]) {
         assert.ok(contrastRatio(color(text), color(background)) >= 4.5, selector + text + background);
@@ -128,6 +137,13 @@ test("两种外观下的正文、辅助文字、强调色与主按钮均达到 4
     }
     for (const fill of ["accent", "accent-bright", "accent-deep"]) {
       assert.ok(contrastRatio(color("accent-ink"), color(fill)) >= 4.5, fill);
+    }
+  }
+  const light = cssBlock('html[data-color-scheme="light"]');
+  for (const semantic of ["color-amber-200", "color-amber-300", "color-red-300", "color-emerald-300", "color-sky-300"]) {
+    const fg = token(light, `--${semantic}`);
+    for (const bg of ["--bg", "--panel-raised"]) {
+      assert.ok(contrastRatio(fg, token(light, bg)) >= 4.5, `${semantic} ${fg} on ${bg}`);
     }
   }
 });

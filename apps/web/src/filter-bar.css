@@ -57,7 +57,7 @@
 .filter-bar-result button { order: -1; font: inherit; color: var(--accent); cursor: pointer; min-height: 26px; }
 .filter-bar-result button:hover { text-decoration: underline; }
 .filter-bar .project-search { position: relative; }
-.filter-bar .project-search input { padding-inline: 36px 44px; }
+.filter-bar .filter-control.project-search input { padding-inline: 36px 44px; }
 .project-search > svg { position: absolute; bottom: 14px; left: 12px; color: var(--text-muted); pointer-events: none; }
 .project-search > button { position: absolute; bottom: 0; right: 0; display: grid; place-items: center; width: 44px; height: 44px; cursor: pointer; }
 .searchable-select-popup-search label:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }

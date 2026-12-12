@@ -11,6 +11,10 @@ export function applyAppearance(mode: Appearance, dark: boolean) {
   document.documentElement.dataset.colorScheme = mode === "system" ? (dark ? "dark" : "light") : mode;
 }
 
+export function nextAppearance(mode: Appearance): Appearance {
+  return APPEARANCES[(APPEARANCES.indexOf(mode) + 1) % APPEARANCES.length];
+}
+
 export function chooseAppearance(mode: Appearance) {
   localStorage.setItem(key, mode);
   applyAppearance(mode, matchMedia("(prefers-color-scheme: dark)").matches);

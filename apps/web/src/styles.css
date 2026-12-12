@@ -1285,7 +1285,6 @@ html[data-color-scheme="light"] .table-head-cell { color: #65707c; }
   background: color-mix(in srgb, var(--panel-raised) 94%, transparent);
   box-shadow: 0 10px 28px rgb(0 0 0 / .24);
   backdrop-filter: blur(12px);
-  transition: width 180ms var(--ease-decel);
 }
 .broadcast-status-panel.is-collapsed { width: min(250px, calc(100% - 32px)); }
 .broadcast-status-panel-heading { display: flex; width: 100%; min-height: 40px; align-items: center; gap: 7px; border: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; color: var(--text); background: transparent; text-align: left; cursor: pointer; }
@@ -1455,14 +1454,15 @@ html[data-color-scheme="light"] .table-head-cell { color: #65707c; }
     flex: 0 0 auto;
   }
 }
-.human-message-status-panel li { display: grid; grid-template-columns: 7px minmax(0, 1fr) minmax(70px, auto); align-items: center; gap: 8px; padding: 7px 11px; border-bottom: 1px solid var(--line); cursor: pointer; }
-.human-message-status-panel li:hover { background: var(--surface-tint); }
-.human-message-status-panel li > span { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
-.human-message-status-panel li > span.is-planned { background: var(--warn-400); }
-.human-message-status-panel li > span.is-injected { background: color-mix(in srgb, var(--live) 62%, var(--muted)); }
-.human-message-status-panel li > span.is-acknowledged { background: var(--live); }
-.human-message-status-panel li > span.is-failed { background: var(--red-bright); }
-.human-message-status-panel li p { display: flex; min-width: 0; margin: 0; flex-direction: column; }
+.human-message-status-panel .ledger-row { display: grid; width: 100%; grid-template-columns: 7px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px 11px; border-bottom: 1px solid var(--line); text-align: start; }
+.human-message-status-panel button.ledger-row { cursor: pointer; }
+.human-message-status-panel button.ledger-row:hover { background: var(--surface-tint); }
+.human-message-status-panel .ledger-row > span:first-child { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.human-message-status-panel .ledger-row > span:first-child.is-planned { background: var(--warn-400); }
+.human-message-status-panel .ledger-row > span:first-child.is-injected { background: color-mix(in srgb, var(--live) 62%, var(--muted)); }
+.human-message-status-panel .ledger-row > span:first-child.is-acknowledged { background: var(--live); }
+.human-message-status-panel .ledger-row > span:first-child.is-failed { background: var(--red-bright); }
+.human-message-status-panel .ledger-row-copy { display: flex; min-width: 0; flex-direction: column; }
 .human-message-status-panel li strong, .human-message-status-panel li small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .human-message-status-panel li strong { color: var(--text); font-size: 10px; }
 .human-message-status-panel li small { color: var(--muted); font: 400 9px var(--font-mono); }
@@ -1537,7 +1537,7 @@ html[data-color-scheme="light"] .table-head-cell { color: #65707c; }
 @media (max-width: 639px) {
   .canvas-ledger-stack { right: 8px; max-width: calc(100% - 16px); }
   .human-message-status-panel { width: 100%; }
-  .human-message-status-panel li { grid-template-columns: 7px minmax(0, 1fr); }
+  .human-message-status-panel .ledger-row { grid-template-columns: 7px minmax(0, 1fr); }
   .human-message-status-panel li em { grid-column: 2; text-align: left; }
   .human-message-layer { padding: 0; }
   .human-message-composer { width: 100%; border-radius: 0; }
@@ -3073,6 +3073,21 @@ html[data-color-scheme="light"] {
   --color-warn-400: #90610f;
   --color-crit-500: #c02e37;
   --color-high-500: #a8532f;
+  --color-amber-200: #7a4100;
+  --color-amber-300: #8a4b00;
+  --color-amber-400: #9a5400;
+  --color-red-200: #9e1c23;
+  --color-red-300: #b4232b;
+  --color-red-400: #c02e37;
+  --color-rose-100: #961a34;
+  --color-rose-200: #a91d3a;
+  --color-rose-300: #b82240;
+  --color-emerald-200: #115e3b;
+  --color-emerald-300: #146c43;
+  --color-emerald-400: #177c50;
+  --color-sky-200: #034d87;
+  --color-sky-300: #035799;
+  --color-sky-400: #0565b0;
   --surface-raised: var(--panel-raised);
   --surface-thead: #e8ebf0;
   --surface-node: #edf3f9;

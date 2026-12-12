@@ -81,7 +81,9 @@ export function DashboardPage() {
           </div>
           {focusItems.length > 0 && <section id="attention" className="overview-focus" tabIndex={-1}>
             <h2>优先处理</h2>
-            {focusItems.map(item => <TaskActionCard key={item.id} action={item} />)}
+            <div className="overview-focus-list">
+              {focusItems.map(item => <TaskActionCard key={item.id} action={item} />)}
+            </div>
           </section>}
           {emptyKind !== "none" && <p className="theme-text-muted">项目 {overview.totals.projects} · 任务 {overview.totals.tasks} · 运行 {overview.totals.jobs} · 发现 {overview.totals.findings}</p>}
           {emptyKind === "no_projects" && (

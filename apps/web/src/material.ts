@@ -1,6 +1,11 @@
 export const EFFECTS = { auto: "自适应", strong: "强", balanced: "均衡", weak: "弱" } as const;
+export const EFFECT_ORDER = ["auto", "strong", "balanced", "weak"] as const;
 export type Effect = keyof typeof EFFECTS;
 const key = "deepsonar:material";
+
+export function nextEffect(mode: Effect): Effect {
+  return EFFECT_ORDER[(EFFECT_ORDER.indexOf(mode) + 1) % EFFECT_ORDER.length];
+}
 
 export function readEffect(): Effect {
   const saved = localStorage.getItem(key);
@@ -28,7 +33,7 @@ export function chooseEffect(mode: Effect) {
 /** 光只跟随当前控件，位置更新不触发 React 渲染。 */
 export function installTouchLight() {
   const reduce = matchMedia("(prefers-reduced-motion: reduce)");
-  const selector = ".nav-item, .command-trigger, .primary-button, .secondary-button, .searchable-select-trigger, .trend-measures button, [data-glass] button";
+  const selector = ".nav-item, .command-trigger, .primary-button, .secondary-button, .searchable-select-trigger, .trend-measures button, .run-action-trigger, .run-primary-action, [data-glass] button";
   let frame = 0;
   let pressTimer = 0;
   let previous: HTMLElement | null = null;
