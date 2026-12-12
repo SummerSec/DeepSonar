@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-12
+
+### 变更
+
+- 承接 `v0.7.5`（因发布阶段 `release_assets_conflict` 未上传 Release 附件，保留原 tag 不动），完成包含 `v0.7.4` 以来全部修复与运行镜像的完整正式发布。
+- 同步 `v0.7.5` 内置运行镜像清单与平台镜像 digest 引用（#1532）。
+- 重整全仓文档导航、架构视图与运行契约，归档历史方案（#1533）。
+
+### 升级
+
+- 数据库基线为 schema 85（与 `v0.7.5` 相同；上一完整正式版 `v0.7.4` 为 schema 83，由 #1471、#1515 推进至 85）：从 `v0.7.4` 升级需先备份并按受控升级流程执行基线重建；本版相对于 `v0.7.5` 不修改表结构。
+
+## [0.7.5] - 2026-12-11
+
+### 修复
+
+- 修复 PostgreSQL 微秒级游标分页，避免 Jobs、Facts、Events 枚举漏项、重复或无法终止；旧精度游标显式返回 `INVALID_CURSOR`，Web 端重置到第一页（#1517、#1524）。
+- 修复完成恢复对活动网关请求的证据抖动，避免正常 Job 被误杀（#1518、#1523）。
+- 按 Job 类型裁剪 capabilities Schema，非 Verify Job 不再暴露 `verdict/missing_evidence`（#1520、#1525）。
+- 将 repair usage pending 等待与单次 HTTP 超时分离，保留 Job 级截止时间与退避（#1519、#1526）。
+- 修复 DSH 仅输出 thinking/empty stop response 时被误判为未观察到完成（#1521、#1522）。
+
+### 升级
+
+- 数据库基线与 v0.7.4 相同；本版不修改表结构，已有部署无需重建。
+
 ## [0.7.4] - 2026-12-05
 
 ### 修复
@@ -2045,3 +2071,5 @@
 [0.7.2]: https://github.com/SummerSec/DeepSonar/compare/v0.7.1...v0.7.2
 [0.7.3]: https://github.com/SummerSec/DeepSonar/compare/v0.7.2...v0.7.3
 [0.7.4]: https://github.com/SummerSec/DeepSonar/compare/v0.7.3...v0.7.4
+[0.7.5]: https://github.com/SummerSec/DeepSonar/compare/v0.7.4...v0.7.5
+[0.7.6]: https://github.com/SummerSec/DeepSonar/compare/v0.7.5...v0.7.6

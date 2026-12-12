@@ -1,8 +1,10 @@
-# Provider Adapter & Model Descriptor (#614)
+# Provider 适配器与模型描述（#614）
+
+> 状态：**as-built（Phase 1，#614 / #658）**。记录 Provider Adapter、结构化 Model Descriptor 与账号独占 CLI 绑定契约。
 
 ## 定位
 
-平台控制面（#568）只做 Provider 启用 / 配额 / 审计；运行时 AI（Hub）按结构化 Model Descriptor 选型。本文件描述 phase-1 契约，不把身份锁死在角色上。
+平台管理 Provider 的启用状态、配额和审计。Hub 根据模型描述提出选择，Scheduler 根据账号、模型和项目授权决定是否接受。角色不拥有账号。
 
 ## 契约
 
@@ -18,11 +20,13 @@
 
 默认 **不是** `passthrough_allowed`。透传须项目级 / 平台开关显式打开，并写入 Job 快照。
 
-## Credential vs RoleConfig
+## 账号与角色的关系
 
-`Credential.agent_cli` 为账号独占 CLI 钉（#658）：账号选定哪个 CLI，就只能给哪个 CLI 用。兼容列表 / 白名单过滤 / 角色绑定 / Job 快照准入均以该字段为唯一来源；缺省或非法 fail-closed，不得再按 Provider 协议矩阵扩到其他 CLI。Provider 级 catalog（协议理论上支持哪些 CLI）仍可用于**创建时** Provider 选择过滤。保存一个 RoleConfig **不应**改写 Credential.agent_cli。
+`Credential.agent_cli` 指定账号唯一可用的 CLI（#658）。Scheduler 在筛选候选、校验白名单和创建 Job 快照时都检查该字段。字段缺失或非法时拒绝使用账号。
 
-## Phase-1 vs 延期
+创建账号时可以按 Provider 协议筛选 CLI。协议支持某个 CLI，不代表已有账号可以使用它。保存 RoleConfig 不得改写账号绑定。
+
+## 已交付与延期范围
 
 已交付：契约、Registry 种子、选型 helper、Job `provider_model` 冻结、Gateway 仅允许冻结模型、单测；#658 账号 CLI 独占绑定。
 

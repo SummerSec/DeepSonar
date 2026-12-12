@@ -1,8 +1,8 @@
 # 0024. 从持久工作历史推导项目知识合批、间隔与连续无产出停发
 
-> 状态：**已采纳**；本轮目标契约，最终 SHA 的 GitHub Actions 验收另计，不表示已部署。
+> 状态：历史决定。项目合批、自动准入和连续失败停发已退役（#1219）。反馈仍只记录评价，不触发整理。见[现行知识契约](../../PROJECT_KNOWLEDGE.md)。
 > 决策日期：2026-11-16
-> 同步日期：2026-11-16
+> 同步日期：2026-12-12
 > 来源：用户明确授权修复自动项目整理；`collector`、[knowledge-wake](../../../apps/scheduler/src/knowledge-wake.ts)、[activity](../../../apps/scheduler/src/domains/project-knowledge/activity.ts)。
 > 关联需求：FR-KNOW-001、NFR-UX-001。
 

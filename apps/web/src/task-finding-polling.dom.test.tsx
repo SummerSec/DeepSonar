@@ -5,6 +5,7 @@ import { act } from "react";
 import { JSDOM } from "jsdom";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { api, type FindingSummary, type PageEnvelope } from "./api";
+import { ApiRequestError } from "./login-error";
 import { AuthProvider, RequireAuth } from "./auth";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
 
@@ -139,6 +140,70 @@ test("task finding pagination preserves browser back and reuses the default firs
   assert.equal(env.router.state.location.search.includes("cursor="), false);
   assert.match(env.dom.window.document.querySelector("tbody")!.textContent!, /first-page-finding/);
   assert.equal(env.findingCalls.length, beforeBack, "default view reuses its live query");
+});
+
+test("任务运行快速重复翻页时保留追加页，旧任务的恢复结果不写入新任务", async context => {
+  const env = await setup(context);
+  type Page = Awaited<ReturnType<typeof api.jobsPage>>;
+  const page = (task: string, job: string, cursor: string | null): Page => ({
+    items: [{ id: job, canvas_id: task, project_id: "project-a", type: job, status: "succeeded", created_at: "2026-01-01T00:00:00Z", priority: 0, error: null, started_at: null, finished_at: null }],
+    after: null, next_cursor: cursor, has_more: cursor !== null, watermark: "now", live: false,
+  });
+  const requests: Array<{ scope: string; after: string | null; resolve: (page: Page) => void; reject: (error: Error) => void }> = [];
+  context.mock.method(api, "jobsPage", (options: Parameters<typeof api.jobsPage>[0]) => {
+    const scope = options?.canvas_id ?? "";
+    const after = options?.after ?? null;
+    if (requests.length === 0 && !after && scope === "task-a") {
+      requests.push({ scope, after, resolve: () => {}, reject: () => {} });
+      return Promise.resolve(page(scope, "initial-job", "old-cursor"));
+    }
+    if (scope === "task-b") return Promise.resolve(page(scope, "current-job", null));
+    return new Promise<Page>((resolve, reject) => requests.push({ scope, after, resolve, reject }));
+  });
+  const oldCursor = () => new ApiRequestError({ method: "GET", path: "/jobs", status: 400, errorCode: "INVALID_CURSOR" });
+  const rows = () => env.dom.window.document.querySelector("tbody")?.textContent ?? "";
+  const more = () => [...env.dom.window.document.querySelectorAll("button")].find(button => button.textContent === "加载更多运行")!;
+  await env.render();
+  await env.click("任务运行");
+  await act(async () => { const button = more(); button.click(); button.click(); });
+  const duplicate = requests[2];
+  if (duplicate) await act(async () => duplicate.reject(oldCursor()));
+  const lateRecovery = duplicate ? requests[3] : undefined;
+  await act(async () => requests[1].resolve(page("task-a", "appended-job", "next-cursor")));
+  if (lateRecovery) await act(async () => lateRecovery.resolve(page("task-a", "stale-recovery-job", "stale-cursor")));
+  assert.match(rows(), /appended-job/);
+  assert.equal(duplicate, undefined);
+
+  await env.click("加载更多运行");
+  assert.deepEqual(requests.map(({ scope, after }) => [scope, after]), [["task-a", null], ["task-a", "old-cursor"], ["task-a", "next-cursor"]]);
+  await act(async () => requests[2].reject(oldCursor()));
+  assert.deepEqual([requests[3].scope, requests[3].after], ["task-a", null]);
+  await act(async () => requests[3].reject(new Error("运行首页暂不可用")));
+  assert.match(rows(), /appended-job/);
+  assert.match(env.dom.window.document.body.textContent ?? "", /运行首页暂不可用/);
+  await env.click("重试加载运行");
+  assert.deepEqual([requests[4].scope, requests[4].after], ["task-a", null]);
+  await act(async () => { await env.router.navigate("/projects/project-a/tasks/task-b?tab=jobs"); });
+  await act(async () => requests[4].resolve(page("task-a", "stale-recovery-job", null)));
+  assert.match(rows(), /current-job/);
+  assert.doesNotMatch(env.dom.window.document.body.textContent ?? "", /stale-recovery-job|运行首页暂不可用/);
+});
+
+test("任务发现恢复旧游标时保留筛选和任务范围", async context => {
+  const env = await setup(context);
+  const findingsPage = api.findingsPage;
+  context.mock.method(api, "findingsPage", (options: Parameters<typeof api.findingsPage>[0]) => {
+    if (options?.after === "old-cursor") return Promise.reject(new ApiRequestError({ method: "GET", path: "/findings", status: 400, errorCode: "INVALID_CURSOR" }));
+    return findingsPage(options);
+  });
+  await act(async () => { await env.router.navigate("/projects/project-a/tasks/task-a?tab=findings&severity=high&cursor=old-cursor"); });
+  await env.render();
+  assert.equal(env.router.state.location.search, "?tab=findings&severity=high");
+  const filtered = env.findingCalls.filter(options => options?.severity);
+  assert.deepEqual(filtered.map(options => [options?.canvas_id, options?.severity, options?.after]), [["task-a", "high", null]]);
+  await env.tick();
+  assert.equal(env.findingCalls.filter(options => options?.severity && !options.after).length, 2);
+  assert.match(env.dom.window.document.querySelector("tbody")!.textContent!, /first-page-finding/);
 });
 
 test("task relationship options retain discoveries displaced from the live first page", async context => {

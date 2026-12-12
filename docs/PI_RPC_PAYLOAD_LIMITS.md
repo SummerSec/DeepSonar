@@ -1,6 +1,6 @@
 # Pi RPC 大载荷链路（#944 / #990）
 
-> 状态：接收侧已交付；#990 完整归档关联、持久索引与按指针回读已接线，最终 SHA Actions 待验。发送侧分片、冻结 knobs 与真实 80 MiB E2E 未交付。
+> 状态：接收侧已交付；#990 完整归档关联、持久索引与按指针回读已接线。发送侧分片、冻结 knobs 与真实 80 MiB E2E 未交付。
 > 核对基线：2026-11-08（`pi-rpc-chunking.ts`、`pi-jsonl-framer.ts`、`pi-rpc-output.ts`、Scheduler `evidence.ts` / `runtime-evidence.ts`）。
 >
 > 本文出现的阈值（分片大小、单事件上限、硬上限、超时、预览上限、重试次数、有界预览条数）都是代码常量取值；常量变化时**以代码为准**并同步本文，不把这里的数字当作独立事实来源。
@@ -65,5 +65,5 @@ Management API `GET /jobs/:id/evidence/runtime` 沿用 `tasks:read` 和现有项
 - **分片的产出方是外部 Pi CLI**。本仓库交付的是接收侧能力与灰度开关；在 CLI 开始发送 `chunk` 帧之前，`>8 MiB` 的单事件仍需靠提高 `DEEPSONAR_PI_RPC_MAX_EVENT_BYTES` 规避。
 - 未做 80 MiB 端到端集成样本与「生产两周归零」观测；issue 的验收要求真实运行数据，本次不宣称。
 - 分片重组会额外占用内存（上限受 256 MiB 硬顶约束），大载荷仍需结合 `runtime_knobs` 的实际取值观察。
-- 分片开关和分片字节数仍未进入 Job 冻结 knobs；本切片不改变快照、CLI 版本、发送协议或分片开关。
-- #990 回读工程验收入口：`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:recovery`、`pnpm ci:integration:authz-boundaries`，覆盖预览 → 持久归档 → HTTP → 完整值、重建 writer、源损坏、Pointer/字节/权限拒绝。所有测试仅在 Actions 执行，当前尚无本切片最终 SHA 结果；离线替身不等于真实 Pi CLI 80 MiB E2E，亦不证明生产质量或容量。
+- 分片开关和分片字节数仍未进入 Job 冻结 knobs；此处不改变快照、CLI 版本、发送协议或分片开关。
+- #990 回读工程验收入口：`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:recovery`、`pnpm ci:integration:authz-boundaries`，覆盖预览 → 持久归档 → HTTP → 完整值、重建 writer、源损坏、Pointer/字节/权限拒绝。所有测试仅在 Actions 执行，历史记录未提供完整 CI 结果；离线替身不等于真实 Pi CLI 80 MiB E2E，亦不证明生产质量或容量。

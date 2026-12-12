@@ -3,7 +3,7 @@
 > **状态：运维 as-built**。索引：[`README.md`](README.md)。
 > 同步日期：2026-11-20
 
-与代码、`deploy/deploy.sh` / `deploy/deploy.ps1` 对齐的部署说明。根目录 `README.md` 为快速入口；细节以本文件与脚本为准。
+本文件与代码及 `deploy/deploy.sh`、`deploy/deploy.ps1` 对齐，作为生产与单机部署的操作手册；根目录 `README.md` 为快速入口，细节以本文件与部署脚本为准。
 
 ## 1. 组成
 
@@ -23,90 +23,107 @@ Image Admission       PGSTY Silo（共享资产 S3 API，默认 127.0.0.1:9000�
 | `deploy/docker-compose.prod.yml` | PostgreSQL、Silo、Scheduler、Image Admission、Web、备份 |
 | `deploy/docker-compose.real.yml` | real 模式：挂载 Docker Socket |
 | `deploy/Dockerfile.scheduler` / `.web` / `.image-admission` / `.assets-helper` / `.silo` | 平台服务镜像 |
-| `deploy/Dockerfile.agent*` | Agent 运行时（base/audit/Kali/Chrome/OpenHarmony/Android） |
-| `deploy/.env.example` | 环境变量模板（Release 会同步版本号） |
+| `deploy/Dockerfile.agent*` | Agent 运行时（base / audit / Kali / Chrome / OpenHarmony / Android） |
+| `deploy/.env.example` | 环境变量模板（Release 自动同步版本号与平台镜像 digest） |
 | `deploy/runtime-image-registry.json` | 官方运行时清单（bundled fallback） |
 | `deploy/deploy.sh` / `deploy.ps1` | 一键脚本（`up real` 单机；`up worker-join` 远程执行面） |
 | `deploy/docker-compose.worker.yml` | 远程 worker：OpenSandbox + 注册/心跳 agent |
-| `deploy/pull-runtime-images.sh` | 按清单批量 pull Agent 镜像 |
-| `deploy/prepare-runtime-images.sh` / `.ps1` | 本地检测/可选 adopt 本机镜像 |
+| `deploy/pull-runtime-images.sh` | 按清单批量拉取 Agent 运行时镜像 |
+| `deploy/prepare-runtime-images.sh` / `.ps1` | 本地检测 / 可选 adopt 本机镜像 |
 
-## 2. 前置
+## 2. 前置要求
 
 - Docker 24+、Compose v2（`docker compose`）
-- 建议 ≥ 4 CPU / 8 GB 内存 / 20 GB 磁盘
-- real 模式需可跑 Agent 沙箱（挂载 docker.sock）
+- 建议配置：≥ 4 CPU / 8 GB 内存 / 20 GB 磁盘
+- `real` 模式需宿主机可运行 Agent 沙箱（挂载 `docker.sock`）
 
 ## 3. 默认路径：从 ACR 拉取后 real 启动
 
-**默认不是 fake，也不是本地 build。**
+**默认模式为 `real` + `pull`，不是 `fake`，也不是本地 `build`。**
 
 ```bash
 # Linux / macOS
 chmod +x deploy/deploy.sh
-./deploy/deploy.sh up              # = up real pull
-./deploy/deploy.sh up fake pull    # 仅状态机
+./deploy/deploy.sh up              # 等价于 up real pull
+./deploy/deploy.sh up fake pull    # 仅状态机联调
 ./deploy/deploy.sh up real build   # 本地 Dockerfile 构建平台镜像
 ```
 
 ```powershell
-# Windows: prefer pwsh. deploy.ps1 is UTF-8 with BOM + ASCII so Windows PowerShell 5.1 also parses.
+# Windows：建议使用 pwsh；deploy.ps1 采用 UTF-8 BOM + ASCII，兼容 Windows PowerShell 5.1
 Set-ExecutionPolicy -Scope Process Bypass
-pwsh -NoProfile -File .\deploy\deploy.ps1                  # = up real pull
+pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real pull
 .\deploy\deploy.ps1 -Action up -Mode real -Source pull
 .\deploy\deploy.ps1 -Action up -Mode fake -Source pull
 .\deploy\deploy.ps1 -Action up -Mode real -Source build
 ```
 
-脚本会：
+脚本按顺序执行以下步骤：
 
-1. 从 `deploy/.env.example` 生成 `deploy/.env`（随机库密码、引导 Token、Silo 凭据）；
-2. 生成 `deploy/master.key`（凭据加密主密钥，勿提交）；
-3. 校验平台镜像部署契约（#740）：`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE` 必须是对应仓库的完整不可变引用 `<registry>/<name>@sha256:<64 位小写 hex>`，且显式声明 `DEEPSONAR_VERSION`（无 `v` 前缀）；`deploy/.env` 或进程环境仍有已删除的 `DEEPSONAR_IMAGE_TAG`、可变 tag、仓库名不符或缺版本时直接 fail closed，并打印应从 `deploy/.env.example` 复制的四行。随后按这三条 digest 引用从阿里云 ACR 拉取；
-4. 优先拉取同 registry、`DEEPSONAR_VERSION` 标签的 `deepsonar-silo`，将 RepoDigest（或 tag）写成 `SILO_IMAGE`；该标签不存在时回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。已覆盖为其它镜像时不改写；
-5. real 模式优先拉取同 registry、`DEEPSONAR_VERSION` 标签的 `deepsonar-assets-helper`，将 RepoDigest 写成 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`；该标签不存在时回退 busybox pin。覆盖值必须仍是 immutable sha256 digest，拉取失败则停止部署；
-6. 启动 Compose（real 时叠加 `docker-compose.real.yml`）；
-7. Scheduler 先监听 `/health`（liveness，含 `runtime_images` 与 `dispatcher.enabled`），再后台准备当前通道的官方默认 digest（Base/Audit/Kali）；`project_opt_in` 专项镜像不阻塞 dispatcher。`ready=false` 时不启用 Dispatcher，失败保持服务存活并退避重试。real 模式在启用 Dispatcher 前预热 managed gateway。
+1. **初始化配置与密钥**：从 `deploy/.env.example` 生成 `deploy/.env`（随机库密码、引导 Token、Silo 凭据），并生成 `deploy/master.key`（凭据加密主密钥，勿提交 Git）。
+2. **校验平台镜像契约（#740）**：检查 `DEEPSONAR_SCHEDULER_IMAGE`、`DEEPSONAR_WEB_IMAGE`、`DEEPSONAR_IMAGE_ADMISSION_IMAGE` 均为对应仓库的不可变引用 `<registry>/<name>@sha256:<64 位小写 hex>`，且显式声明无 `v` 前缀的 `DEEPSONAR_VERSION`。若 `deploy/.env` 或进程环境残留已删除的 `DEEPSONAR_IMAGE_TAG`、可变 tag、仓库名不符或缺版本，脚本直接 fail closed，并打印需从 `deploy/.env.example` 复制的四行；通过后按 digest 从阿里云 ACR 拉取。
+3. **拉取 Silo 镜像**：优先拉取同 registry、带 `DEEPSONAR_VERSION` 标签的 `deepsonar-silo`，将 RepoDigest（或 tag）写入 `SILO_IMAGE`；标签不存在时回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。若用户已覆盖为其它镜像，脚本不改写。
+4. **拉取共享资产 helper（仅 real）**：优先拉取同 registry、`DEEPSONAR_VERSION` 标签的 `deepsonar-assets-helper`，将 RepoDigest 写入 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`；标签不存在时回退 busybox pin。用户覆盖值必须是不可变 `sha256` digest，拉取失败即停止部署。
+5. **启动 Compose 服务**：启动控制面栈，`real` 模式自动叠加 `docker-compose.real.yml`。
+6. **就绪与后台预热**：Scheduler 先监听 `/health`（liveness，含 `runtime_images` 与 `dispatcher.enabled`），再后台准备当前通道的官方默认 digest（Base / Audit / Kali）；`project_opt_in` 专项镜像不阻塞 Dispatcher。`ready=false` 时不启用 Dispatcher，失败时保持服务存活并退避重试；`real` 模式在启用 Dispatcher 前预热受管网关（managed gateway）。
 
-访问：**http://127.0.0.1:8080**
+就绪后访问：**http://127.0.0.1:8080**
 
+### Windows `up real` 的 OpenSandbox 端口与挂载行为
 
-Windows 上运行 `up real` 时，已存在的 OpenSandbox 服务沿用 Docker 实际挂载的配置文件。如果挂载无法确认或项目里仍有旧名服务，脚本会在启动 Compose 服务前停止。远程 Docker 的现有服务请在其宿主执行部署。首次创建本机服务时，脚本按 Windows 排除端口表选择范围。范围内的端口仍可能被其他进程占用。已有服务需要换范围时，请在维护窗口排空任务并移除旧服务后再部署。普通发布不会根据某一瞬间的空闲租约数切换挂载。保留挂载仅避免因端口探测触发切换，其他 Compose 配置或镜像变更仍由 `docker compose up -d` 正常处理。
+- **复用既有挂载**：已存在 OpenSandbox 服务时，沿用 Docker 实际挂载的配置文件；若挂载无法确认或项目内残留旧名服务，脚本在启动 Compose 前直接停止。
+- **远程 Docker 限制**：使用远程 Docker 守护进程时，现有 OpenSandbox 服务须在其宿主机执行部署。
+- **端口范围选择**：首次创建本机服务时，脚本按 Windows 排除端口表选择可用端口段（段内个别端口仍可能被其他进程占用）。
+- **变更端口段与普通发布**：需更换已有服务的端口范围时，请在维护窗口排空任务、移除旧服务后再部署。普通发布不会根据瞬时空闲租约数切换挂载；保留挂载仅避免端口探测误触发切换，其他 Compose 配置或镜像更新仍由 `docker compose up -d` 正常处理。
 
 ### Podman 与依赖就绪（#726）
 
-部分 Podman / Compose 组合下，依赖服务的 healthcheck 可能长期停在 `starting`，导致 `depends_on: service_healthy` 无限阻塞，`web`/`scheduler` 停在 `Created`、入口端口不可达。
+部分 Podman / Compose 组合下，依赖服务的 healthcheck 可能长期停留在 `starting`，导致 `depends_on: service_healthy` 无限阻塞，`web` / `scheduler` 停在 `Created` 且入口端口不可达。部署脚本通过以下参数与门禁收口：
 
-- `DEEPSONAR_COMPOSE_UP_TIMEOUT_SEC`（默认 `600`）：`compose up` 墙上时钟上限；超时失败并输出诊断。
-- `DEEPSONAR_READY_TIMEOUT_SEC`（默认 `180`）：postgres/silo 真实探测与入口 `/api/health` 等待上限。
-- `DEEPSONAR_COMPOSE_DEPENDS_ON`：`auto`（默认，检测到 Podman 时启用兼容层）/ `healthy` / `started`。
-- 成功门禁：postgres 与 Silo 必须通过所属 Compose 服务内的真实探测，web 与 scheduler 容器必须为 `running`，且配置入口端口（默认 8080）的 `/api/health` JSON 顶层必须同时为 `ok: true`、`ready: true`。HTTP 200、`ok: true` 或 `runtime_images.ready` 单独为真都不代表平台已就绪；runtime warmup / OpenSandbox / Dispatcher 未就绪时继续等待，耗尽预算非零退出。
-- 此预算只约束 `compose up`、就绪门禁与诊断，不是整个部署脚本的总 deadline；前置 config/pull 和已有桥接配置不在此计时范围内。每个依赖探测、容器状态查询及诊断命令都有独立上限；依赖循环按墙上时钟 deadline 计算（包含 exec 时间），超时清理最多另加 1 秒。入口 JSON 通过 scheduler 容器内的 Node 解析，宿主无需安装 JSON 解析器。日志中的凭据形态会脱敏。
-- sh 的 `compose up` 普通失败保留原退出码；只有超时 `124` 且基础依赖真实就绪时允许受控恢复，恢复仍须等待 `silo-init` 成功退出，再启动 scheduler，最后通过同一入口与容器门禁。PowerShell 对 `compose up` 失败直接停止并输出有界诊断；不会因 `service_started` 跳过依赖探测或误报成功。
-- `pnpm ci:unit:deploy-ps1` 包含 sh 行为回归及 PowerShell 函数行为/原生命令超时回归；CI 必须提供 PowerShell。测试夹具不代替 Docker/Podman 真机部署验收。
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DEEPSONAR_COMPOSE_UP_TIMEOUT_SEC` | `600` | `compose up` 墙上时钟上限；超时后非零退出并输出脱敏诊断 |
+| `DEEPSONAR_READY_TIMEOUT_SEC` | `180` | PostgreSQL / Silo 真实探测与入口 `/api/health` 等待上限 |
+| `DEEPSONAR_COMPOSE_DEPENDS_ON` | `auto` | `auto`（检测到 Podman 时启用兼容层）/ `healthy` / `started` |
+
+**就绪门禁与超时边界**：
+
+- **成功判定**：PostgreSQL 与 Silo 须通过所属 Compose 服务内的真实探测，`web` 与 `scheduler` 容器均为 `running`，且入口端口（默认 `8080`）的 `/api/health` 返回 JSON 顶层同时满足 `ok: true` 与 `ready: true`。仅 HTTP 200、`ok: true` 或 `runtime_images.ready` 为真都不构成平台就绪；runtime warmup / OpenSandbox / Dispatcher 未就绪时继续等待，耗尽预算即非零退出。
+- **计时范围与脱敏**：上述超时仅约束 `compose up`、就绪门禁与诊断，不含前置 config/pull 和已有桥接配置。单次依赖探测、容器状态查询及诊断命令各有独立上限；依赖循环按含 `exec` 耗时在内的墙上时钟 deadline 计算，超时清理最多另加 1 秒。入口 JSON 通过 `scheduler` 容器内 Node 解析，宿主无需额外 JSON 工具；日志中的凭据形态会自动脱敏。
+- **Shell 与 PowerShell 恢复边界**：`deploy.sh` 对 `compose up` 普通失败保留原退出码，仅在超时（`124`）且基础依赖真实就绪时允许受控恢复——先等待 `silo-init` 成功退出，再启动 `scheduler`，最终仍须通过同一容器与入口门禁。`deploy.ps1` 在 `compose up` 失败时直接停止并输出有界诊断；两者都不会因 `service_started` 跳过依赖探测或误报成功。
+- **回归范围**：`pnpm ci:unit:deploy-ps1` 覆盖 `deploy.sh` 行为回归及 PowerShell 函数与原生命令超时回归（CI 环境须具备 PowerShell）；测试夹具不替代 Docker / Podman 真机部署验收。
 
 #### OpenSandbox 管理接口就绪（#1046 / #1119 / #1176）
 
-生产 overlay、远程 Worker 和外置 Kubernetes overlay 的 healthcheck 共用 `deploy/opensandbox/management-health.py`，以容器内 API key 请求 `/v1/sandboxes?page=1&pageSize=1`，校验响应大小、JSON 与 `items`。`OPENSANDBOX_PROBE_PORT` 必须对应所用 server TOML 的监听端口；缺省值与检查上限以脚本为准，Compose 已显式绑定对应端口。管理接口失败使用固定诊断，脚本、key 和错误正文的边界见[OpenSandbox 专题](OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。
+生产 overlay、远程 Worker 与外置 Kubernetes overlay 的 healthcheck 共用 `deploy/opensandbox/management-health.py`，使用容器内 API key 请求 `/v1/sandboxes?page=1&pageSize=1`，校验响应体积、JSON 结构与 `items` 字段。
 
-List 成功只证明鉴权后的管理接口可用，创建故障由 Dispatcher 的 create 熔断独立观测。Podman `service_started` 与部署入口最终 readiness 检查沿用现有契约。隔离 smoke 与试运行包均携带同一探针脚本，当前整合提交的 Actions 与真实部署证据分别记录。
+- `OPENSANDBOX_PROBE_PORT` 必须与所用 server TOML 的监听端口一致；缺省值与检查上限以脚本为准，官方 Compose 已显式绑定对应端口。
+- 管理接口失败时输出固定诊断，脚本、key 与错误正文的安全边界见 [OpenSandbox 专题](OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。
+- `list` 成功仅证明鉴权后的管理接口可达，沙箱创建故障由 Dispatcher 的 create 熔断独立观测；Podman `service_started` 与入口 readiness 门禁沿用上节契约。
+- 隔离 smoke 与试运行包均携带同一探针脚本；GitHub Actions 工程验收与真实宿主机部署实测分别记录，不互相替代。
 
 ### 登录
 
-空库首次启动创建人类管理员，初始用户名为 `admin`。
-- 空库首次启动由 `deploy/bootstrap-admin/password` 初始化唯一首个管理员。新控制面配置由一键脚本生成高强度密码文件，使用属主权限保护，且不会输出密码。部署秘密管理器也可提前安全提供该文件；直接 Compose 启动时须提前准备。
-- 密码文件须为可读的普通 UTF-8 文件，包含 20–200 个字符（可带一个结尾换行），只读挂载给 Scheduler，不提交 Git、不复制到聊天或命令参数。不提供、不可读或不合格会阻断空库启动；不能用未认证 HTTP 注册首个管理员。
-- 已有用户的实例正常启动，不读取此文件，也不会改名、重置密码或吊销会话。旧安装曾用发行版内置密码的管理员应通过管理流程自行更改密码，本变更不代为重置。
+空库首次启动时，系统创建唯一首个管理员账号，初始用户名为 `admin`：
 
-**已有 `deploy/.env`、但使用的是空库**（例如迁移了配置但没有迁移数据库）：一键脚本不会为既有配置自动生成密码。首次启动前，保留原 `.env`，通过部署秘密管理器把仅部署属主可访问的密码文件放到 `deploy/bootstrap-admin/password`。也可以使用 [本地开发的随机文件生成步骤](../README.md#本地开发)，将生成目录改为 `deploy/bootstrap-admin`（Windows 用 `Join-Path (Get-Location).Path 'deploy/bootstrap-admin'`）；不用设置本地开发的环境变量，Compose 会固定只读挂载并设置容器内路径。若目录已存在，先确认其归属与访问权限，再安全写入缺失文件，不覆盖已有文件。真正已有用户的数据库升级不需要此步骤。
+- **秘密文件初始化**：空库首次启动读取 `deploy/bootstrap-admin/password`。全新初始化由一键脚本生成高强度密码文件、设置属主访问权限，且不在终端回显密码；也可由部署秘密管理器提前提供（直接 `docker compose up` 启动时须自行准备）。
+- **文件格式与权限约束**：须为可读的普通 UTF-8 文件，长度 20–200 字符（允许末尾带一个换行符），只读挂载给 Scheduler；严禁提交 Git、复制到聊天记录或经命令行参数传递。缺失、不可读或不合规会阻断空库启动；系统不支持未认证 HTTP 注册首个管理员。
+- **非空库行为**：已有用户的实例正常启动，不读取该文件，不改名、不重置密码、不吊销现有会话。旧版本安装若曾使用发行版内置密码，管理员须通过管理流程自行改密，系统不代为重置。
 
-容器部署 `DEEPSONAR_AUTH_REQUIRED=true`。`DEEPSONAR_ADMIN_TOKEN` 为 API/本机调用引导 Token，与人类会话账号独立。
+**特殊场景：保留了既有 `deploy/.env`，但连接的是空库**（例如迁移配置未迁移数据库）：
+
+1. 一键脚本不会为既有 `.env` 自动生成管理员密码文件。
+2. 首次启动前保留原 `deploy/.env`，通过部署秘密管理器将仅部署属主可读的密码文件写入 `deploy/bootstrap-admin/password`；也可参考 [本地开发的随机文件生成步骤](../README.md#本地开发)，将目标目录改为 `deploy/bootstrap-admin`（Windows 下使用 `Join-Path (Get-Location).Path 'deploy/bootstrap-admin'`）。
+3. 无需额外设置本地开发环境变量，Compose 会固定只读挂载并配置容器内路径。目录已存在时先核对归属与权限，再写入缺失文件，切勿覆盖已有文件。
+4. 已有用户的数据库升级不需要此步骤。
+
+容器部署默认开启 `DEEPSONAR_AUTH_REQUIRED=true`。`DEEPSONAR_ADMIN_TOKEN` 为 API / 本机自动化调用的引导 Token，与人类会话账号相互独立。
 
 ### 平台镜像引用（#740 digest 契约）
 
-- 平台镜像（scheduler / web / image-admission）只按不可变 digest 部署；`DEEPSONAR_IMAGE_TAG` 已删除，不保留兼容。Compose 缺任一变量直接失败，`deploy.sh` / `deploy.ps1` 另拒绝旧变量与非 digest 引用。
-- `/health.version` 只认 `DEEPSONAR_VERSION`，不再回退镜像 tag；未设置时为空。
-- `deploy/.env.example` 的这四行与 `runtime-image-registry.json` 随 Release 回写，不要手改成 tag：
+- **仅接受不可变 digest**：平台镜像（`scheduler` / `web` / `image-admission`）仅按不可变 `@sha256:` digest 部署；`DEEPSONAR_IMAGE_TAG` 已删除且无兼容层。Compose 缺任一变量即启动失败，`deploy.sh` / `deploy.ps1` 额外拦截旧变量与非 digest 引用。
+- **版本汇报口径**：`/health.version` 只读取 `DEEPSONAR_VERSION`，不再回退镜像 tag；未设置时返回空值。
+- **Release 自动回写模板**：`deploy/.env.example` 的以下四行与 `runtime-image-registry.json` 随 Release 自动更新，切勿手改为可变 tag：
 
 ```dotenv
 DEEPSONAR_VERSION=<release-version-without-v>
@@ -115,13 +132,13 @@ DEEPSONAR_WEB_IMAGE=<registry>/deepsonar-web@sha256:<digest>
 DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/deepsonar-image-admission@sha256:<digest>
 ```
 
-- 已有部署升级到本契约：先删除 `deploy/.env` 中的 `DEEPSONAR_IMAGE_TAG`，再从目标版本的 `deploy/.env.example` 复制上面四行（不要删除整个 `deploy/.env`，其中保存数据库密码与密钥）。受控维护 `upgrade` 会在审批、数据库身份隔离和备份验证后更新这些行，跨 schema 仅重建候选库而保留源库；不要以手动改镜像替代维护流程。限制与中断恢复见 [部署脚本说明](../deploy/README.md)。
-- `DEEPSONAR_IMAGE_REGISTRY` 仍保留，只用于按 `DEEPSONAR_VERSION` 解析官方 `deepsonar-assets-helper` / `deepsonar-silo` 并固定为 RepoDigest。
-- `up real build` 本地构建时脚本临时把三个平台镜像标记为 `deepsonar-*:local-build`（Compose 不能把构建产物标记为 `name@sha256:`），不改写 `deploy/.env` 中的 digest 引用；`DEEPSONAR_VERSION` 仍须显式设置。
+- **旧部署迁移至本契约**：删除 `deploy/.env` 中的 `DEEPSONAR_IMAGE_TAG`，从目标版本 `deploy/.env.example` 复制上述四行（保留原 `deploy/.env` 里的数据库密码与加密密钥）。生产升级应走受控维护 `upgrade`（完成审批、数据库身份隔离、备份校验及跨 schema 候选库重建，保留冻结源库），不要以手工改镜像替代维护流程；限制与中断恢复见 [部署脚本说明](../deploy/README.md)。
+- **镜像源变量作用域**：`DEEPSONAR_IMAGE_REGISTRY` 仅用于按 `DEEPSONAR_VERSION` 解析官方 `deepsonar-assets-helper` / `deepsonar-silo` 并解析为 RepoDigest。
+- **本地构建模式**：`up real build` 期间，脚本临时将三个平台镜像标记为 `deepsonar-*:local-build`（Compose 无法将构建产物直接打成 `name@sha256:`），不会改写 `deploy/.env` 中的 digest 引用；此时 `DEEPSONAR_VERSION` 仍须显式设置。
 
 ## 3.1 平台矩阵（控制面 vs 运行时）
 
-正式 Release（`v*` → `.github/workflows/release.yml`）对官方镜像按下列矩阵发布多架构 OCI index；ACR / GHCR / Docker Hub 同步同一 index（通道缺凭据时该通道记 unavailable，不编造 digest）。
+正式 Release（`v*` 触发 `.github/workflows/release.yml`）按以下矩阵发布多架构 OCI index，并同步至 ACR / GHCR / Docker Hub（某通道缺少凭据时标记 `unavailable`，不编造 digest）：
 
 | 类别 | 镜像 | 平台 |
 | --- | --- | --- |
@@ -129,135 +146,122 @@ DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/deepsonar-image-admission@sha256:<dig
 | 控制面依赖再发布 | `deepsonar-assets-helper`（busybox）/ `deepsonar-silo`（pgsty/silo） | `linux/amd64` + `linux/arm64`（上游 digest 已含双架构） |
 | 运行时 | `deepsonar-base` / `audit` / `kali-minimal` 及多数专项 runtime | `linux/amd64` + `linux/arm64`（既有） |
 
-`deploy/Dockerfile.scheduler` 按 `TARGETARCH` 安装并校验 amd64/arm64 各自的 `kubectl` sha。控制面 Node 基础镜像钉 `node:24-alpine@sha256:…` 的**多架构 index**（须同时含 amd64 与 arm64；禁止回退到历史 amd64-only digest，见 #598）。
-
-Apple Silicon / Graviton / 本机 arm64 上 `./deploy/deploy.sh up real pull` 应直接拉取 arm64 层，无需 `--platform linux/amd64`。`device-broker` 为 rig 侧可选镜像，Dockerfile 与控制面共用同一 Node pin，但不走上述 Release 矩阵。
+- `deploy/Dockerfile.scheduler` 按 `TARGETARCH` 下载并校验 `amd64` / `arm64` 对应的 `kubectl` 校验和。
+- 控制面 Node 基础镜像钉住 `node:24-alpine@sha256:…` 的**多架构 index**（须同时含 `amd64` 与 `arm64`，禁止回退到历史 amd64-only digest，见 #598）。
+- Apple Silicon / Graviton 等 arm64 宿主机执行 `./deploy/deploy.sh up real pull` 时直接拉取原生 arm64 层，无需 `--platform linux/amd64`。
+- `device-broker` 为 rig 侧可选镜像，与控制面共用同一 Node pin，但不纳入上述 Release 矩阵。
 
 ## 4. fake 与 real
 
 | 模式 | 用途 | 要点 |
 |------|------|------|
-| `fake` | 验收状态机 / Hub / 画布 / 幂等 | 不启真实沙箱、不调上游模型 |
-| `real`（默认） | 真实 Agent 执行 | 挂载 docker.sock；Job 只认目录内不可变 digest |
+| `fake` | 验收状态机 / Hub / 画布 / 幂等 | 不启真实沙箱、不调用上游模型 |
+| `real`（默认） | 真实 Agent 执行 | 挂载 `docker.sock`；Job 只认目录内不可变 digest |
 
-CLI / model / 长期密钥：**不在**部署 env 里选；用 Credentials + RoleConfig，Job 创建时冻结。`AGENT_MODE` 只表示 fake/real。
+CLI、模型与长期密钥**不在**部署环境变量中选择，而是由 Credentials 与 RoleConfig 管理，并在 Job 创建时冻结；`AGENT_MODE` 仅区分 `fake` / `real`。
 
 ### 4.0 远程执行面 worker-join（#415 P0）
 
-单机 `up real` 不变：Scheduler 启动时把 `OPEN_SANDBOX_DOMAIN` 种子为 `local` worker。要在另一台机器加执行容量：
+单机 `up real` 行为不变：Scheduler 启动时自动将 `OPEN_SANDBOX_DOMAIN` 注册为 `local` worker。在独立宿主机扩展执行容量时按以下步骤接入：
 
-1. 控制面 `deploy/.env` 记下 `DEEPSONAR_WORKER_BOOTSTRAP_TOKEN`（`up real` 会生成）。
-2. 在 worker 宿主机复制同一 token，并设置该节点 OpenSandbox 对控制面可达的 `host:port`。
-3. `DEEPSONAR_CONTROL_PLANE` 指向 Scheduler 基址。官方路径经 Web 反代时用 `http://<control-host>:8080/api`。
-4. `./deploy/deploy.sh up worker-join --control-plane http://<control-host>:8080/api`
+1. 在控制面 `deploy/.env` 中取出 `DEEPSONAR_WORKER_BOOTSTRAP_TOKEN`（`up real` 自动生成）。
+2. 在 worker 宿主机配置同一 token，并设置控制面可直达该节点 OpenSandbox 的 `host:port`。
+3. 将 `DEEPSONAR_CONTROL_PLANE` 指向 Scheduler 基址（官方经 Web 反代路径为 `http://<control-host>:8080/api`）。
+4. 执行：`./deploy/deploy.sh up worker-join --control-plane http://<control-host>:8080/api`。
 
-`endpoint` 必须是控制面可达的 `host:port`，不能是 loopback、link-local、`169.254.0.0/16` 或其它不可路由地址。同名节点不能靠再次 register 接管；worker-agent 会把 `node_token` 存在 `worker-agent-state` 卷。要换机器或轮换身份，先在控制面 `DELETE /workers/:id`。可选 `DEEPSONAR_WORKER_ENDPOINT_CIDRS` / `DEEPSONAR_WORKER_ENDPOINT_HOSTS` 收紧允许的远端。
+**接入与运行边界**：
 
-沙箱 create/exec/PTY 仍走 `OPEN_SANDBOX_USE_SERVER_PROXY`，不组 overlay。OpenSandbox deployment baseline (2026-11-01, #556): [Docker](../deploy/opensandbox/config.toml), [Kubernetes](../deploy/opensandbox/config.k8s.toml) and [external-cluster](../deploy/opensandbox/config.k8s.external.toml) TOMLs all remain `ingress.mode=direct`; upgrading the pin does not enable gateway. Any gateway change requires its own nested `[ingress.gateway]` address / `[ingress.gateway.route]` mode preflight and independent pinned-server/backend/route validation; no 1.2 backend capability is inferred from old 1.1 claims. See the [upgrade record](OPENSANDBOX_1_2_UPGRADE.md). #548 的 scheduler 侧 upload 重试 / provision 分类 / NUL 清洗在 direct 下仍生效。受限网络 / 共享资产卷的 Job 仍只派到 `local` worker（gateway sidecar 仍在控制面 Docker 引擎上）。心跳超时只停止新派发，不自动开新 attempt。派发 claim 与容量预留同一事务完成（#434），create 失败释放占位 lease。
+- **地址与身份约束**：`endpoint` 须为控制面可达的可路由 `host:port`，禁止 loopback、link-local、`169.254.0.0/16` 等不可路由地址。同名节点不可通过再次 register 接管；`worker-agent` 将 `node_token` 持久化在 `worker-agent-state` 卷中，换机或轮换身份须先在控制面执行 `DELETE /workers/:id`。可选配置 `DEEPSONAR_WORKER_ENDPOINT_CIDRS` / `DEEPSONAR_WORKER_ENDPOINT_HOSTS` 收紧允许的远端范围。
+- **传输与 Ingress 基线（2026-11-01，#556）**：沙箱 create / exec / PTY 均走 `OPEN_SANDBOX_USE_SERVER_PROXY`，不组建 overlay 网络。
 
-官方 Agent 镜像 digest 优先来自 GitHub Release / 内置 `runtime-image-registry.json`；`DEEPSONAR_OFFICIAL_*_IMAGE` 仅作清单尚无版本时的启动兜底，不能用可变 tag 越过市场信任。
+  [Docker](../deploy/opensandbox/config.toml)、[Kubernetes](../deploy/opensandbox/config.k8s.toml) 与 [external-cluster](../deploy/opensandbox/config.k8s.external.toml) 三份 TOML 均保持 `ingress.mode=direct`；升级镜像 pin 不会自动启用 gateway。
 
-发布与多 channel 细节：[`RELEASE_RUNTIME_IMAGES.md`](./RELEASE_RUNTIME_IMAGES.md)、[`RUNTIME_IMAGE_REGISTRY_CONTRACT.md`](./RUNTIME_IMAGE_REGISTRY_CONTRACT.md)。
+  任何 gateway 变更均须单独完成嵌套 `[ingress.gateway]` 地址与 `[ingress.gateway.route]` 模式预检，以及钉死版本服务端/后端/路由的独立验证，不从旧 1.1 声明推断 1.2 后端能力（详见 [升级记录](OPENSANDBOX_1_2_UPGRADE.md)）。
+
+  #548 引入的 Scheduler 侧 upload 重试、provision 分类与 NUL 清洗在 `direct` 模式下持续生效。
+- **派发与容错**：受限网络或需挂载共享资产卷的 Job 仅派发至 `local` worker（gateway sidecar 运行在控制面 Docker 引擎上）。Worker 心跳超时仅停止新派发，不自动开启新 attempt。派发 claim 与容量预留在同一事务内完成（#434），create 失败时释放占位 lease。
+- **官方镜像来源**：官方 Agent 镜像 digest 优先取自 GitHub Release 或内置 `runtime-image-registry.json`；`DEEPSONAR_OFFICIAL_*_IMAGE` 仅在清单尚无版本时作启动兜底，不可使用可变 tag 绕过市场信任。发布与多通道规范见 [`RELEASE_RUNTIME_IMAGES.md`](./RELEASE_RUNTIME_IMAGES.md) 与 [`RUNTIME_IMAGE_REGISTRY_CONTRACT.md`](./RUNTIME_IMAGE_REGISTRY_CONTRACT.md)。
 
 ### 4.1 共享资产 helper 与 provision admission（#158）
 
-real 模式写入共享资产只读卷时，`deploy.sh` / `deploy.ps1` 的 `up`/`pull` 优先拉取
-`$IMAGE_REGISTRY/deepsonar-assets-helper:$DEEPSONAR_VERSION`（与 scheduler/web 同一发布通道），
-`docker image inspect` 取其 RepoDigest 并导出为 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`。
-该官方标签在下一正式 Release 才首次发布；当前 v0.1.40 及更旧版本回退
-`docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`。
-覆盖值必须仍是带小写 64 位 `sha256` digest 的 OCI 引用。失败即 fail closed。
-Job 运行时只用 `--pull=never` 创建 helper，不能因单个 Job 触发隐式 registry 拉取；
-fake 模式不预拉也不使用 helper。运行时默认在官方 digest 存在前仍是上述 busybox pin，
-不把未发布的官方 digest 写进仓库。
+**共享资产 helper 镜像解析**：
 
-Provision 并发是数据库 claim admission，不是进程内 semaphore：超过全局
-`global_settings.maxConcurrentProvisioning` 的 Job 留在 `pending`，不消耗 `claimed_at`；槽位释放后
-调度器显式唤醒 pending 队列，重新 claim 后才进入 `running`。`PROVISION_CONCURRENCY` 显式数字只在该全局配置
-缺失时作为 fallback。rootless Docker 使用 `vfs` 存储驱动时，GB 级镜像的冷 `create` 会全量复制文件；应把数据库
-`global_settings.maxConcurrentProvisioning` 设为 `1`，并使用生产默认 `PROVISION_TIMEOUT_SEC=900`。只改
-`deploy/.env` 后执行 `docker compose restart` 不会更新既有容器环境，必须执行
-`docker compose up -d --force-recreate scheduler`（或重新运行 `deploy.sh up real pull`）。
+- `real` 模式写入共享资产只读卷时，`deploy.sh` / `deploy.ps1` 的 `up` / `pull` 优先拉取 `$IMAGE_REGISTRY/deepsonar-assets-helper:$DEEPSONAR_VERSION`（与 `scheduler` / `web` 同通道），通过 `docker image inspect` 提取 RepoDigest 并导出为 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`。
+- v0.1.40 及更旧版本（官方标签尚未发布时）回退 `docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`；运行时在官方 digest 存在前沿用该 busybox pin，仓库内不硬编码未发布 digest。
+- 任何覆盖值均须为带 64 位小写 `sha256` digest 的 OCI 引用，否则 fail closed。
+- Job 运行时仅以 `--pull=never` 创建 helper，禁止单次 Job 触发隐式 registry 拉取；`fake` 模式不预拉也不使用 helper。
 
-沙箱 Gateway 由 Scheduler 动态管理并同时加入普通 bridge 与 restricted internal bridge，不应再手工
-`docker run`，也不应把 upstream 改为无路径的 Scheduler 根 URL。受管代理只暴露 `/gateway` 与
-`/control/v1`；代理脚本或 upstream 指纹变化时会在下一次 provision 前自动重建。
+**Provision 并发门控与 Gateway 管理**：
+
+- **数据库级 claim admission**：Provision 并发不是进程内信号量，超出 `global_settings.maxConcurrentProvisioning` 的 Job 保持 `pending` 且不消耗 `claimed_at`；槽位释放后由调度器显式唤醒 `pending` 队列，重新 claim 后再进入 `running`。`PROVISION_CONCURRENCY` 显式数值仅在全局配置缺失时作兜底。
+- **VFS 存储驱动建议**：rootless Docker 使用 `vfs` 驱动时，GB 级镜像冷 `create` 会全量拷贝文件层；建议将数据库 `global_settings.maxConcurrentProvisioning` 设为 `1`，并保持生产默认 `PROVISION_TIMEOUT_SEC=900`。
+- **环境变量生效方式**：仅修改 `deploy/.env` 后运行 `docker compose restart` 不会刷新容器环境，须执行 `docker compose up -d --force-recreate scheduler`（或重跑 `deploy.sh up real pull`）。
+- **受管沙箱 Gateway**：由 Scheduler 动态创建并接入普通 bridge 与 restricted internal bridge，切勿手工 `docker run`，也不要将 upstream 改为无路径的 Scheduler 根 URL。受管代理仅开放 `/gateway` 与 `/control/v1`；代理脚本或 upstream 指纹变化时会在下一次 provision 前自动重建。
 
 #### 网络拓扑与服务发现（#685）
 
-rootless Podman 下容器每多挂一张启用 DNS 的网，`/etc/resolv.conf` 就多一个 aardvark nameserver；
-musl 会并行查询全部 nameserver，只要某个名字不在其中一张网上，就会间歇 `ENOTFOUND`。调整
-nameserver 顺序不能根治，健康探测的有界重试只作瞬态保护。因此拓扑约定为「每个容器只有一个 DNS 视图」：
+rootless Podman 下容器每多挂一张启用 DNS 的网络，`/etc/resolv.conf` 便增加一个 aardvark nameserver；musl 并行查询全部 nameserver，任一网络解析不到域名即间歇抛出 `ENOTFOUND`。调整 nameserver 顺序无法根治，健康探测重试仅能兜底瞬态波动。因此系统约定「每个容器只有一个 DNS 视图」：
 
 | 部署模式 | Scheduler / DB / S3 / OpenSandbox 管理端 | 沙箱 → Gateway / Control API |
 | --- | --- | --- |
-| bridge（`docker-compose.prod.yml` + `docker-compose.opensandbox.prod.yml`，`up real` 默认） | 全部只挂业务网 `deepsonar`，按服务名互相解析；DB / 对象存储从不接沙箱网 | 沙箱只解析 `deepsonar-gateway-proxy`（provision 时写入沙箱 `/etc/hosts`）。代理只挂沙箱侧网络（`deepsonar-sandbox-gateway` / `deepsonar-restricted` / 沙箱所在网），经命名卷 `deepsonar-gateway-upstream` 上的 Unix socket（`/run/deepsonar-gateway/scheduler.sock`，代理侧只读挂载）回连 Scheduler，**不做任何 DNS 解析** |
-| host（`docker-compose.opensandbox.host.yml`） | `network_mode: host`，DB / S3 / OpenSandbox 走回环端口 | 代理上游为 `http://host.docker.internal:<SCHEDULER_HOST_PORT>/gateway`，名字由 `--add-host host.docker.internal:host-gateway` 写入代理 `/etc/hosts`，同样不依赖任何网络的 DNS |
+| bridge（`docker-compose.prod.yml` + `docker-compose.opensandbox.prod.yml`，`up real` 默认） | 全部只挂业务网 `deepsonar`，按服务名互相解析；DB / 对象存储绝不接入沙箱网 | 沙箱只解析 `deepsonar-gateway-proxy`（provision 时写入沙箱 `/etc/hosts`）。代理仅挂沙箱侧网络（`deepsonar-sandbox-gateway` / `deepsonar-restricted` / 沙箱所在网），经命名卷 `deepsonar-gateway-upstream` 的 Unix socket（`/run/deepsonar-gateway/scheduler.sock`，代理侧只读挂载）回连 Scheduler，**不做任何 DNS 解析** |
+| host（`docker-compose.opensandbox.host.yml`） | `network_mode: host`，DB / S3 / OpenSandbox 走回环端口 | 代理上游为 `http://host.docker.internal:<SCHEDULER_HOST_PORT>/gateway`，经 `--add-host host.docker.internal:host-gateway` 写入代理 `/etc/hosts`，同样不依赖网络 DNS |
 
-- bridge 模式由 Scheduler 在启动时创建 socket（容器重建后自动清理旧 socket 文件并重新监听），代理每个请求现连，
-  Scheduler / 代理任一重建或 IP 变化都无需改配置；Scheduler 不可达时代理返回 `502`，不会回退到其它路由。
-- 代理仍只放行 `/gateway` 与 `/control/v1`（Job token 鉴权不变），管理 API、任意路径与 `CONNECT` 一律拒绝；
-  代理不在业务网上，沙箱无法经它触达 PostgreSQL / Silo。
-- `DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME` 同时决定 compose 卷名与代理挂载的卷名，必须一致；冒烟用的
-  `docker-compose.opensandbox.prod-isolated.yml` 改用独立卷，避免劫持生产 socket。
-- 部署自检：`packages/runtime-sandbox/src/compose-network-topology.test.ts`（挂在 `pnpm ci:unit:runtime-sandbox`）
-  渲染官方 compose 组合，校验多网容器解析的每个服务名都挂在它的全部网络上、Scheduler 只挂业务网、数据服务不接沙箱网。
-- 从旧版本升级：`deploy.sh up real pull` 会把 Scheduler 与 `opensandbox` 从 `deepsonar-sandbox-gateway` 摘下，
-  旧代理因 upstream 指纹变化在下一次 provision 前自动重建。手工维护的 compose 覆盖若仍给 Scheduler 加挂沙箱网，请删除。
+- **Socket 生命周期**：bridge 模式下 Scheduler 启动时创建 socket（容器重建时自动清理旧 socket 并重新监听），代理按请求现连，任一方重建或 IP 变更均无需改配置；Scheduler 不可达时代理返回 `502`，不回退其它路由。
+- **访问隔离**：代理只放行 `/gateway` 与 `/control/v1`（沿用 Job token 鉴权），拒绝管理 API、任意路径与 `CONNECT`；代理不在业务网上，沙箱无法借道访问 PostgreSQL 或 Silo。
+- **卷名一致性**：`DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME` 同时控制 Compose 卷名与代理挂载卷名，须保持一致；冒烟配置 `docker-compose.opensandbox.prod-isolated.yml` 使用独立卷，避免影响生产 socket。
+- **拓扑自检**：`packages/runtime-sandbox/src/compose-network-topology.test.ts`（挂在 `pnpm ci:unit:runtime-sandbox`）渲染官方 Compose 组合，校验多网容器所解析的服务名存在于其全部网络、Scheduler 仅挂业务网、数据服务不接沙箱网。
+- **旧版升级清理**：`deploy.sh up real pull` 自动将 Scheduler 与 `opensandbox` 从 `deepsonar-sandbox-gateway` 摘除，旧代理因 upstream 指纹变化在下次 provision 前自动重建；手工维护的 Compose 覆盖若仍为 Scheduler 挂载沙箱网，请删除。
 
 ### 4.2 Image Admission 扫描器镜像
 
-`image-admission` 启动时要求四个扫描器镜像都是不可变 `@sha256:<64 hex>` digest，环境变量为：
+`image-admission` 启动时要求四个扫描器镜像均为不可变 `@sha256:<64 hex>` digest：
 
 - `DEEPSONAR_COSIGN_IMAGE`
 - `DEEPSONAR_SYFT_IMAGE`
 - `DEEPSONAR_TRIVY_IMAGE`
 - `DEEPSONAR_CLAMAV_IMAGE`
 
-未设或留空（含仅空白）时回退 `apps/image-admission` 内置的官方 pin（与 `deploy/.env.example` 相同）。显式覆盖必须仍是 digest；tag 或非法值会 fail closed，进程拒绝启动。Release 回写 `.env.example` 只改 `DEEPSONAR_VERSION` 与三条平台镜像 digest 引用，这四行 scanner pin 会原样保留。
+未设置或留空（含纯空白）时回退 `apps/image-admission` 内置官方 pin（与 `deploy/.env.example` 一致）。显式覆盖必须保持 digest 格式；传入 tag 或非法值会 fail closed 并阻止进程启动。Release 回写 `.env.example` 时仅更新 `DEEPSONAR_VERSION` 与三条平台镜像 digest，上述四行 scanner pin 原样保留。
 
-Cosign 3 默认不对官方 catalog digest 验签（`signature: skipped`）。要强制验签时同时配置 `DEEPSONAR_COSIGN_KEY`，或 Cosign 3 keyless 的 `DEEPSONAR_COSIGN_CERTIFICATE_IDENTITY`（或 `_REGEXP`）加上 `DEEPSONAR_COSIGN_CERTIFICATE_OIDC_ISSUER`（或 `_REGEXP`）。缺 identity/`--key` 时不会发出 `cosign verify`。
+**Cosign 3 验签开关**：默认不对官方 catalog digest 验签（`signature: skipped`）。启用强制验签须配置 `DEEPSONAR_COSIGN_KEY`，或按 Cosign 3 keyless 方式同时提供 `DEEPSONAR_COSIGN_CERTIFICATE_IDENTITY`（或 `_REGEXP`）与 `DEEPSONAR_COSIGN_CERTIFICATE_OIDC_ISSUER`（或 `_REGEXP`）；缺少 identity 或 `--key` 时不调用 `cosign verify`。
 
 ### 专项运行时（可选）
 
 | image key | 用途 |
 |-----------|------|
 | `deepsonar-base` / `deepsonar-audit` | 默认角色底座 / 审计 |
-| `deepsonar-kali-minimal` | Test 默认（无 metapackage/GUI） |
-| `deepsonar-openharmony-*` | OH 源码 test/audit/fuzz（project opt-in） |
-| `deepsonar-chrome-*` | Chrome audit/test/fuzz（project opt-in） |
-| `deepsonar-mobile` | 移动端 Android/iOS/OpenHarmony（JADX/apktool/bundletool/apkeep/androguard/rust-asc（droidasc 兼容；droidasc-python 显式回退）/ApkCheckPack/ADB/Frida、binutils/radare2/LIEF、libimobiledevice、HAP/hdc；project opt-in） |
+| `deepsonar-kali-minimal` | Test 默认（无 metapackage / GUI） |
+| `deepsonar-openharmony-*` | OpenHarmony 源码 test / audit / fuzz（`project_opt_in`） |
+| `deepsonar-chrome-*` | Chrome audit / test / fuzz（`project_opt_in`） |
+| `deepsonar-mobile` | 移动端 Android / iOS / OpenHarmony（含 JADX、apktool、bundletool、apkeep、androguard、rust-asc（droidasc 兼容；droidasc-python 显式回退）、ApkCheckPack、ADB、Frida、binutils、radare2、LIEF、libimobiledevice、HAP / hdc；`project_opt_in`） |
 
-Verify 系统角色默认 Base，不默认 Kali。工具链矩阵见 [`RUNTIME_TEST_TOOLCHAINS.md`](./RUNTIME_TEST_TOOLCHAINS.md)。
+Verify 系统角色默认使用 Base，不默认 Kali。完整工具链矩阵见 [`RUNTIME_TEST_TOOLCHAINS.md`](./RUNTIME_TEST_TOOLCHAINS.md)。
 
-本地批量 pull Agent 镜像：
+**本地批量拉取 Agent 镜像**：
 
 ```bash
 ./deploy/pull-runtime-images.sh --file deploy/runtime-image-registry.json
-# 或带 Scheduler：
+# 或通过运行中的 Scheduler 获取通道配置：
 # DEEPSONAR_URL=http://127.0.0.1:8080/api DEEPSONAR_TOKEN=… ./deploy/pull-runtime-images.sh
 ```
 
-批量脚本严格使用 API 返回的 `selected_channel`；读取静态清单时使用
-`DEEPSONAR_RUNTIME_REGISTRY_CHANNEL`（缺省 `aliyun-acr`）。它只选择宿主平台上每个产品的最新版本，
-所选通道或平台缺失时直接失败，不跨 registry 回退。项目排除/启用镜像时（`PUT /projects/:id/runtime-images/:imageId`，#691 拒绝钉版本），
-Scheduler 缺图时立即返回 `202 preparing/saved:false` 并启动后台准备；配置不落库，完成后需显式重试。
-建任务 / Hub 派生 / resume 只冻结不可变 digest，不再因 Scheduler 本机缺层拒绝。
-OpenSandbox server 按冻结 digest 拉取，并在 provision 后重验合同；Scheduler 不会在 Job 执行期隐式 `docker pull`。
-
-本机 tag 的 `detect-local` / `adopt-local` 见 `prepare-runtime-images.*`：检测只读，adopt 须管理员显式确认，不进入导出清单。
+- **通道与平台策略**：批量脚本严格遵守 API 返回的 `selected_channel`；读取静态清单时以 `DEEPSONAR_RUNTIME_REGISTRY_CHANNEL` 为准（默认 `aliyun-acr`）。脚本仅拉取当前宿主平台下各产品的最新版本，所选通道或平台缺失时直接失败，不跨 registry 回退。
+- **项目配置与延迟拉取**：调用 `PUT /projects/:id/runtime-images/:imageId` 启用/排除项目镜像时（#691 拒绝钉版本），若 Scheduler 本地尚缺目标镜像，会立即返回 `202`（`preparing` / `saved: false`）并触发后台准备，配置暂不落库，准备完成后需显式重试。
+- **Job 冻结与执行边界**：建任务、Hub 派生与 resume 仅冻结不可变 digest，不再因 Scheduler 本机缺层拒单；OpenSandbox server 按冻结 digest 拉取并在 provision 后复验契约，Scheduler 在 Job 执行期不执行隐式 `docker pull`。
+- **本机镜像 adopt**：`prepare-runtime-images.*` 提供 `detect-local`（只读检测）与 `adopt-local`（须管理员显式确认，不写入导出清单）。
 
 ## 5. 数据库 schema
 
-- **唯一基线**：`database/schema.sql` + `apps/scheduler/src/schema-version.ts` 的 `SCHEMA_VERSION`
-- 空库启动：套用基线；非空：校验版本与表结构，不符 **fail closed**
-- **无增量 ALTER 链**；改表 = 改基线 + bump 版本 + **重建库**
-- 已有数据升级：使用下文维护 `upgrade check/apply`，审核计划后冻结源库并重建候选；独立 `pnpm db:rebuild` 是人工基线重建工具，不具备宿主升级的身份隔离/激活恢复闭环，不应直接代替受控流程。Postgres 默认不对外暴露，维护 CLI 使用绑定的 Compose PostgreSQL。
-- 手工空库：`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/schema.sql`
+- **唯一基线**：`database/schema.sql` + `apps/scheduler/src/schema-version.ts` 的 `SCHEMA_VERSION`。
+- **启动校验**：空库自动套用基线；非空库严格核对版本与表结构，不匹配直接 **fail closed**。
+- **无增量 ALTER 链**：任何表结构变更均须修改基线、递增 `SCHEMA_VERSION` 并**重建库**。
+- **生产数据升级**：须使用下文受控维护 `upgrade check/apply`，审核计划后冻结源库并重建候选库；独立命令 `pnpm db:rebuild` 仅作人工基线重建工具，不含宿主升级的身份隔离与激活恢复闭环，不应替代受控维护流程。PostgreSQL 默认不对外暴露端口，维护 CLI 绑定操作当前 Compose 内的 PostgreSQL。
+- **手工初始化空库**：`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/schema.sql`。
 
 ## 6. 对象存储
 
-生产 Compose 默认 `BLOB_STORE=s3` 指向内部 Silo（`http://silo:9000`）。`SILO_IMAGE` 优先用官方 `deepsonar-silo`，下一正式 Release 前回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。证据/报告仍写本地 `BLOB_DIR` volume。切换外部 S3 见 [`SHARED_ASSET_BLOB_STORE.md`](./SHARED_ASSET_BLOB_STORE.md)；切换前先迁移并校验对象。
+生产 Compose 默认 `BLOB_STORE=s3`，指向内部 Silo（`http://silo:9000`）。`SILO_IMAGE` 优先采用官方 `deepsonar-silo`，在对应 Release 标签发布前回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。证据与报告仍写入本地 `BLOB_DIR` volume。切换外部 S3 见 [`SHARED_ASSET_BLOB_STORE.md`](./SHARED_ASSET_BLOB_STORE.md)，切换前须先迁移并校验对象完整性。
 
 ## 7. 运维命令
 
@@ -265,14 +269,14 @@ OpenSandbox server 按冻结 digest 拉取，并在 provision 后重验合同；
 ./deploy/deploy.sh status
 ./deploy/deploy.sh logs
 ./deploy/deploy.sh check
-./deploy/deploy.sh pull          # 拉平台镜像与官方 Silo；real 默认同时拉 helper
+./deploy/deploy.sh pull          # 拉取平台镜像与官方 Silo；real 默认同时拉取 helper
 ./deploy/deploy.sh down          # 保留 postgres / blob / silo volume
 ```
 
 ```powershell
 .\deploy\deploy.ps1 status
 .\deploy\deploy.ps1 logs
-.\deploy\deploy.ps1 pull          # 拉平台镜像；real 默认同时拉 helper
+.\deploy\deploy.ps1 pull          # 拉取平台镜像；real 默认同时拉取 helper
 .\deploy\deploy.ps1 down
 ```
 
@@ -285,7 +289,11 @@ curl -s http://127.0.0.1:8080/api/health
 
 ### 备份
 
-维护升级先停止周期备份。候选库通过验证并激活后，平台核对备份服务的账号和目标数据库，再启动备份；回滚恢复同样先验证已激活的源库。激活后中断可重入该步骤。成功导出的压缩 SQL 才会以 `deepsonar-*.sql.gz` 出现在备份卷并记录 `[backup] done`。检查可恢复时间点时，将选定的备份解压并导入独立测试库，核对其中的数据。
+- 维护升级开始前会先停止周期备份；候选库校验通过并激活后，平台核对备份服务账号与目标库再恢复备份。回滚恢复前同样先校验已激活源库；激活后若发生中断，该步骤支持重入。
+- 仅完整导出的压缩 SQL 会以 `deepsonar-*.sql.gz` 写入备份卷并记录 `[backup] done`。
+- 核验可恢复时间点时，请将目标备份解压并导入**独立测试库**，确认数据完整后再切换流量。除非明确接受数据清空，切勿执行 `down --volumes`。
+
+手工导出命令：
 
 ```bash
 docker compose -p deepsonar --env-file deploy/.env \
@@ -293,54 +301,51 @@ docker compose -p deepsonar --env-file deploy/.env \
   pg_dump -U deepsonar -d deepsonar -Fc > deepsonar.dump
 ```
 
-恢复到**独立实例**校验后再切流量。不要 `down --volumes` 除非确认可丢数据。
-
 ### 升级
 
-生产平台升级使用固定官方目标，不以 `git pull` 后直接重启服务代替维护流程：
+生产平台升级须指定固定官方版本，禁止以 `git pull` 后重启容器替代受控维护流程：
 
 ```bash
 ./deploy/deploy.sh upgrade check --to vX.Y.Z
-# 审核返回风险，使用该计划的 hash
+# 审核计划输出的风险项，确认后传入对应 plan hash
 ./deploy/deploy.sh upgrade apply --to vX.Y.Z --approve-plan-hash <reviewed-plan-hash>
 # 激活前失败后的安全回滚与显式恢复
 ./deploy/deploy.sh upgrade rollback
 ./deploy/deploy.sh upgrade resume-rollback
 ```
 
-普通 `/platform/claims/pause` 只暂停领取，仍允许入队，不能建立数据库备份的写入隔离边界。维护控制器在预检后排空任务和全部未结算效果，再关闭旧数据库身份，验证备份并恢复/重建独立候选库；源库保持冻结。目标服务/受管节点 preparing 验证后才激活，激活后或结果不明时禁止切回旧库。不要在维护回滚后绕过 `resume-rollback` 直接调用 claims/resume。
+**受控维护边界**：
 
-旧角色身份需清理时必须明确加 `--reset-role-identity`（PowerShell `-ResetRoleIdentity`），重新取得并批准计划 hash；它仅清角色 CLI 与项目 model，保留全局 model 和历史快照。`--nodes` / `-Nodes` 绑定受管 SSH 节点清单；旧源缺少维护契约时不能安全恢复远程节点。配置预检覆盖声明的 URL/枚举、主密钥文件只读绑定与内容格式、已存凭据的 AES-GCM 认证及 当前持久默认组合的 credential-first 选择；仍不证明外部认证或模型可用性，详见部署说明。
-
-维护模块与入口已实现，真实单机/多节点成功场景已通过，选定 11 项中断、排空、备份损坏与多节点恢复场景已通过，最终组合基线镜像待验收；不能据历史同 schema 测试或部分场景宣布当前路径全面通过。详细参数、权限、恢复限制和覆盖范围见 [受控升级](../deploy/README.md)；证据与执行命令见 [隔离演练](../deploy/UPGRADE_REHEARSAL.md)。
-
-官方 runtime image 升版（例如 `0.1.38` → `0.1.39`）并完成 registry sync 后，市场会列出新的 trusted digest。#691 起项目不再钉版本，新建 Job 始终按平台 channel 最新 trusted 解析并冻结 digest；已冻结 Job 快照不改写。
+- **写入隔离与激活门禁**：普通 `/platform/claims/pause` 仅暂停领取且仍允许新任务入队，无法建立数据库备份的写入隔离。维护控制器在预检后先排空在途任务与未结算效果，再关闭旧数据库身份、校验备份并恢复/重建独立候选库（源库保持冻结）。目标服务与受管节点通过 preparing 校验后才激活；一旦激活或激活结果不明，禁止切回旧库。维护回滚后不得绕过 `resume-rollback` 直接调用 `claims/resume`。
+- **可选参数与预检范围**：清理旧角色身份须显式附加 `--reset-role-identity`（PowerShell 为 `-ResetRoleIdentity`）并重新审批计划 hash；该操作仅清理角色 CLI 与项目 model，保留全局 model 与历史快照。`--nodes` / `-Nodes` 绑定受管 SSH 节点清单，旧源缺少维护契约时不能安全恢复远程节点。配置预检覆盖声明的 URL / 枚举、主密钥文件只读绑定与内容格式、已存凭据的 AES-GCM 认证，以及当前持久默认组合的 credential-first 选择，但不证明外部认证或上游模型可用性（详见部署说明）。
+- **验证边界**：维护模块与入口已实现，单机/多节点常规升级及选定 11 项中断、排空、备份损坏与多节点恢复场景已通过演练；组合基线镜像的完整真机验收须按发布门禁单独记录，不能凭历史同 schema 测试或局部演练推定所有升级路径全量通过。完整参数、权限与恢复限制见 [受控升级](../deploy/README.md)，演练证据与命令见 [隔离演练](../deploy/UPGRADE_REHEARSAL.md)。
+- **官方运行时镜像升版**：官方 runtime 镜像发布新版本（如 `0.1.38` → `0.1.39`）并完成 registry sync 后，镜像市场会展示新的 trusted digest。#691 起项目不再钉版本，新建 Job 自动按平台 channel 最新 trusted 解析并冻结 digest，已冻结的历史 Job 快照不受影响。
 
 ## 8. 常见问题
 
-| 现象 | 处理 |
+| 现象 | 排查与处理 |
 |------|------|
-| API 401 | 鉴权开启为预期；配置控制台 Token / 人类登录 |
-| 登录 429 像全站一起被锁 | 官方路径是浏览器 → Web(:8080) → Scheduler。Web 用入站 TCP peer 覆盖 `X-Forwarded-For`，Scheduler 默认只信任 1 跳（`DEEPSONAR_TRUST_PROXY_HOPS=1`）。在 Web 前面再加未纳入该 hop 策略的反向代理时，所有浏览器会共享同一 IP 桶（20 次/5 分钟）。不要把 Scheduler HTTP 暴露到公网；需要真实客户端 IP 时让 Web 直接看到浏览器（或该代理终止 TLS 后把真实 peer 交给 Web） |
-| Silo healthcheck 长时间 starting / `up` 卡住（常见于部分 Podman） | #726：`deploy.sh`/`deploy.ps1` 对 `compose up` 有界等待（`DEEPSONAR_COMPOSE_UP_TIMEOUT_SEC`，默认 600s），超时非零退出并打印容器状态/健康/日志/版本（脱敏）。Podman 或 `DEEPSONAR_COMPOSE_DEPENDS_ON=started` 时附加 `docker-compose.podman-compat*.yml`（`service_started`），但仍用 postgres/silo 真实探测与入口 `:8080/api/health` 门禁；依赖真实不可用不会因 `service_started` 误报成功。`healthy` 可强制保留原 `service_healthy`。与 #101（silo-init 拆词）不同。 |
-| Scheduler 报 `BOOTSTRAP_ADMIN_PASSWORD_FILE_REQUIRED` / `BOOTSTRAP_ADMIN_PASSWORD_FILE_INVALID` / `BOOTSTRAP_ADMIN_PASSWORD_INVALID` | 空库缺少合格的管理员密码文件；按[登录](#登录)准备部署秘密后重启，不删除 `deploy/.env` |
-| Scheduler 不健康 | `./deploy/deploy.sh logs`：库密码、schema 版本、`change-me` 占位符、资源 |
-| real 无 Docker | 确认 real 覆盖层与 sock 挂载 |
-| 部署报 `DEEPSONAR_IMAGE_TAG` / 非 digest 平台镜像引用 | #740 已删除 tag 部署：删除该行，从目标版本 `deploy/.env.example` 复制 `DEEPSONAR_VERSION` 与三条 `DEEPSONAR_*_IMAGE` digest 引用；不要删除整个 `deploy/.env` |
-| real helper 拉取失败 | 官方 `deepsonar-assets-helper:$DEEPSONAR_VERSION` 不存在时应回退 busybox pin；覆盖值必须是可达的 immutable digest，脚本会 fail closed |
-| Silo 拉取失败 | 官方 `deepsonar-silo:$DEEPSONAR_VERSION` 不存在时应回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`；自定义 `SILO_IMAGE` 覆盖仍有效 |
-| image-admission Restarting (1) / 缺 scanner digest | 四个 `DEEPSONAR_{COSIGN,SYFT,TRIVY,CLAMAV}_IMAGE` 必须是 `@sha256:` digest。未设或留空会回退官方默认；填了 tag 或非法值仍会启动失败 |
-| real 无法建 Job | 官方 digest 未准入/未 pull；在镜像市场检查通道与版本 |
-| 彻底清数据 | 备份后手工 `docker compose … down --volumes`（不可恢复） |
+| API 返回 401 | 开启鉴权后的预期行为；请配置控制台 API Token 或通过人类账号登录 |
+| 登录 429 疑似全站共限 | 官方链路为浏览器 → Web（`:8080`）→ Scheduler。Web 以入站 TCP peer 覆写 `X-Forwarded-For`，Scheduler 默认只信 1 跳（`DEEPSONAR_TRUST_PROXY_HOPS=1`）。若在 Web 前新增未纳入 hop 策略的反代，所有浏览器会共用同一 IP 限流桶（20 次 / 5 分钟）。勿将 Scheduler HTTP 暴露公网；需真实客户端 IP 时应让 Web 直见浏览器，或由前级反代终止 TLS 后传递真实 peer |
+| Silo healthcheck 长期 `starting` / `up` 卡住（多见于部分 Podman） | #726：`deploy.sh` / `deploy.ps1` 对 `compose up` 设有上限（`DEEPSONAR_COMPOSE_UP_TIMEOUT_SEC`，默认 `600` 秒），超时非零退出并打印脱敏后的容器状态、健康度、日志与版本。Podman 或 `DEEPSONAR_COMPOSE_DEPENDS_ON=started` 时附加 `docker-compose.podman-compat*.yml`（`service_started`），仍通过 PostgreSQL / Silo 真实探测与 `:8080/api/health` 门禁，不会误报成功；设 `healthy` 可强制沿用 `service_healthy`（与 #101 `silo-init` 拆词无关） |
+| Scheduler 报 `BOOTSTRAP_ADMIN_PASSWORD_FILE_REQUIRED` / `BOOTSTRAP_ADMIN_PASSWORD_FILE_INVALID` / `BOOTSTRAP_ADMIN_PASSWORD_INVALID` | 空库缺少合规管理员密码文件；按 [登录](#登录) 准备秘密文件后重启，勿删 `deploy/.env` |
+| Scheduler 不健康 | 运行 `./deploy/deploy.sh logs`，重点核查数据库密码、schema 版本、`change-me` 占位符与宿主机资源 |
+| `real` 模式无 Docker 环境 | 核对 `docker-compose.real.yml` 覆盖层与 `docker.sock` 挂载 |
+| 部署报 `DEEPSONAR_IMAGE_TAG` 或非 digest 平台镜像引用 | #740 已移除 tag 部署：删除 `DEEPSONAR_IMAGE_TAG`，从目标版本 `deploy/.env.example` 复制 `DEEPSONAR_VERSION` 与三条 `DEEPSONAR_*_IMAGE` digest 引用；保留原 `deploy/.env` 其余内容 |
+| `real` 模式 helper 拉取失败 | 官方 `deepsonar-assets-helper:$DEEPSONAR_VERSION` 不存在时自动回退 busybox pin；自定义覆盖值必须是可达的不可变 digest，否则脚本 fail closed |
+| Silo 拉取失败 | 官方 `deepsonar-silo:$DEEPSONAR_VERSION` 不存在时自动回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`；自定义 `SILO_IMAGE` 覆盖仍有效 |
+| `image-admission` 持续 `Restarting (1)` / 缺 scanner digest | 四个 `DEEPSONAR_{COSIGN,SYFT,TRIVY,CLAMAV}_IMAGE` 必须为 `@sha256:` digest；未设或留空使用官方默认 pin，填 tag 或非法值将拒绝启动 |
+| `real` 模式无法新建 Job | 官方 digest 尚未准入或未拉取；前往镜像市场核对通道与版本状态 |
+| 彻底清空所有数据 | 备份后手工执行 `docker compose … down --volumes`（操作不可恢复） |
 
 ## 9. 上线检查
 
-- [ ] `deploy/.env` / `master.key` 无占位符且未进 Git
-- [ ] `DEEPSONAR_AUTH_REQUIRED=true`；空库用部署密码初始化，曾用公开初始密码的旧账户已改密
-- [ ] 已建长期 API Token；外部事件 Token 单项目 + `tasks:write`
-- [ ] real：官方 base/audit（及所用专项）均为 digest 且可 pull
-- [ ] real：`DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE` 为 immutable digest 且已被部署脚本预拉
-- [ ] `SILO_IMAGE` 为官方 `deepsonar-silo` 或当前 pgsty 回退 tag，且已被部署脚本预拉
-- [ ] 第三方准入扫描器为 digest；未设时使用官方默认 pin，非法覆盖会阻止 image-admission 启动
-- [ ] PostgreSQL / Silo / Scheduler / Image Admission / Web 正常
-- [ ] 已备份并演练恢复
+- [ ] `deploy/.env` 与 `master.key` 无占位符且未提交 Git
+- [ ] `DEEPSONAR_AUTH_REQUIRED=true`；空库使用部署密码文件初始化，曾用公开初始密码的旧账户已完成改密
+- [ ] 已创建长期 API Token；外部事件 Token 限定单项目与 `tasks:write`
+- [ ] `real` 模式：官方 base / audit 及所需专项镜像均为不可变 digest 且可拉取
+- [ ] `real` 模式：`DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE` 为不可变 digest 且已由部署脚本预拉
+- [ ] `SILO_IMAGE` 为官方 `deepsonar-silo` 或当前 pgsty 回退 tag，且已由部署脚本预拉
+- [ ] 第三方准入扫描器均为 digest；未设时使用官方默认 pin，非法覆盖会阻止 `image-admission` 启动
+- [ ] PostgreSQL / Silo / Scheduler / Image Admission / Web 均处于健康状态
+- [ ] 已完成备份并独立演练恢复流程

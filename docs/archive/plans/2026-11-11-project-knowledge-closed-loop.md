@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript、PostgreSQL、Fastify、React、GitHub Actions。
 
-**Spec:** `docs/superpowers/specs/2026-11-11-project-knowledge-closed-loop-design.md`
+**Spec:** `docs/archive/specs/2026-11-11-project-knowledge-closed-loop-design.md`
 
 ## Global Constraints
 

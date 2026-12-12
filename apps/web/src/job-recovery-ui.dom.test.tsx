@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import { act } from "react";
 import { JSDOM } from "jsdom";
 import { api, type JobDetail } from "./api";
+import { ApiRequestError } from "./login-error";
 import { ConfirmDialogProvider } from "./components/ConfirmDialog";
 
 test("JobDetail recovery uses current actions and permission, with collapsed diagnostics", async context => {
@@ -42,9 +43,10 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
     jobEventsPage: async () => ({ items: [], has_more: false, next_cursor: null }),
     resumeJob: async () => { calls++; return {}; }, rerunJobCurrent: async () => { calls++; return {}; },
   });
+  const render = (jobId: string) => act(async () => root.render(<ConfirmDialogProvider><JobDetailPanel jobId={jobId} onClose={() => {}} /></ConfirmDialogProvider>));
   const mount = async () => {
     await act(async () => root.render(null));
-    await act(async () => root.render(<ConfirmDialogProvider><JobDetailPanel jobId="ended" onClose={() => {}} /></ConfirmDialogProvider>));
+    await render("ended");
   };
   const recoveryButtons = () => [...dom.window.document.querySelectorAll("button")]
     .filter(button => /重新执行|快照重跑|配置重跑/.test(button.textContent ?? ""));
@@ -75,6 +77,75 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       scopes = ["jobs:read"]; await mount(); assert.equal(recoveryButtons().length, 0);
       authError = true; await mount(); assert.equal(recoveryButtons().length, 0);
       authError = false;
+    });
+    await context.test("事件快速重复翻页时保留追加页，旧 Job 的恢复结果不写入当前 Job", async context => {
+      type Page = Awaited<ReturnType<typeof api.jobEventsPage>>;
+      const page = (item: string, cursor: string | null): Page => ({
+        items: [{ id: item, job_seq: 1, type: item, payload_json: {}, created_at: "2026-01-01T00:00:00Z" }],
+        after: null, next_cursor: cursor, has_more: cursor !== null, watermark: "now", live: false,
+      });
+      const requests: Array<{ jobId: string; after: string | null; resolve: (page: Page) => void; reject: (error: Error) => void }> = [];
+      let initial = true;
+      context.mock.method(api, "jobEventsPage", (jobId: string, options?: { after?: string | null }) => {
+        if (jobId === "current") return Promise.resolve(page("current-event", null));
+        if (initial) { initial = false; return Promise.resolve(page("initial-event", "old-cursor")); }
+        return new Promise<Page>((resolve, reject) => requests.push({ jobId, after: options?.after ?? null, resolve, reject }));
+      });
+      const oldCursor = () => new ApiRequestError({ method: "GET", path: "/jobs/ended/events", status: 400, errorCode: "INVALID_CURSOR" });
+      const button = (label: string) => [...dom.window.document.querySelectorAll("button")].find(item => item.textContent?.trim() === label)!;
+      const openEvents = () => act(async () => [...dom.window.document.querySelectorAll<HTMLButtonElement>("nav button")].find(item => item.textContent?.startsWith("事件"))!.click());
+      const body = () => dom.window.document.body.textContent ?? "";
+      await mount();
+      await openEvents();
+      await act(async () => { const more = button("加载更多事件"); more.click(); more.click(); });
+      const duplicate = requests[1];
+      if (duplicate) await act(async () => duplicate.reject(oldCursor()));
+      const lateRecovery = duplicate ? requests[2] : undefined;
+      await act(async () => requests[0].resolve(page("appended-event", "next-cursor")));
+      if (lateRecovery) await act(async () => lateRecovery.resolve(page("stale-recovery-event", "stale-cursor")));
+      assert.match(body(), /appended-event/);
+      assert.equal(duplicate, undefined);
+
+      await act(async () => button("加载更多事件").click());
+      await act(async () => requests[1].reject(oldCursor()));
+      assert.deepEqual(requests.map(({ jobId, after }) => [jobId, after]), [["ended", "old-cursor"], ["ended", "next-cursor"], ["ended", null]]);
+      await render("current");
+      await openEvents();
+      await act(async () => requests[2].resolve(page("stale-recovery-event", null)));
+      assert.match(body(), /current-event/);
+      assert.doesNotMatch(body(), /stale-recovery-event/);
+    });
+    await context.test("事件恢复首页失败后保留事件和筛选，可以直接重试首页", async context => {
+      const afters: Array<string | null> = [];
+      let failRecovery = true;
+      context.mock.method(api, "jobEventsPage", async (jobId: string, options?: { after?: string | null }) => {
+        assert.equal(jobId, "ended");
+        afters.push(options?.after ?? null);
+        if (options?.after) throw new ApiRequestError({ method: "GET", path: "/jobs/ended/events", status: 400, errorCode: "INVALID_CURSOR" });
+        if (afters.length > 1 && failRecovery) throw new Error("事件首页暂不可用");
+        const initial = afters.length === 1;
+        const items = [{ id: initial ? "old" : "recovered", job_seq: 1, type: initial ? "match-old" : "match-recovered", payload_json: {}, created_at: "2026-01-01T00:00:00Z" }];
+        if (!initial) items.push({ ...items[0], id: "unrelated", job_seq: 2, type: "ignored-by-search" });
+        return { items, after: null, next_cursor: initial ? "old-cursor" : null, has_more: initial, watermark: "now", live: false };
+      });
+      await mount();
+      await act(async () => [...dom.window.document.querySelectorAll<HTMLButtonElement>("nav button")].find(item => item.textContent?.startsWith("事件"))!.click());
+      const filter = dom.window.document.querySelector<HTMLInputElement>('[aria-label="搜索事件"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(filter, "match");
+        filter.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      });
+      const button = (label: string) => [...dom.window.document.querySelectorAll("button")].find(item => item.textContent?.trim() === label)!;
+      await act(async () => button("加载更多事件").click());
+      assert.match(dom.window.document.body.textContent ?? "", /事件首页暂不可用/);
+      assert.match(dom.window.document.body.textContent ?? "", /match-old/);
+      assert.ok(button("重试加载事件"));
+      failRecovery = false;
+      await act(async () => button("重试加载事件").click());
+      assert.deepEqual(afters, [null, "old-cursor", null, null]);
+      assert.equal(filter.value, "match");
+      assert.match(dom.window.document.body.textContent ?? "", /match-recovered/);
+      assert.doesNotMatch(dom.window.document.body.textContent ?? "", /match-old|事件首页暂不可用|ignored-by-search/);
     });
     await context.test("unknown effects and missing or mismatched state do not grant retry", async () => {
       scopes = ["jobs:control"];

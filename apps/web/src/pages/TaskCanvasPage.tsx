@@ -69,6 +69,8 @@ import { readMultiSearchParam } from "../searchable-select-model";
 import { taskFindingQueryFilters, updateFindingQuery } from "../finding-query-state";
 import { FINDING_VERIFY_OPTIONS, FINDING_VERIFY_LABELS } from "../finding-verification";
 import { useFindingsQuery } from "../useFindingsQuery";
+import { useCursorPageLoad } from "../useCursorPageLoad";
+import { CursorPageControls } from "../components/CursorPageControls";
 import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
@@ -182,6 +184,7 @@ export function TaskCanvasPage() {
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsCursor, setJobsCursor] = useState<string | null>(null);
   const [jobsHasMore, setJobsHasMore] = useState(false);
+  const [jobsPageError, setJobsPageError] = useState<string | null>(null);
   const [factsCursor, setFactsCursor] = useState<string | null>(null);
   const [factsHasMore, setFactsHasMore] = useState(false);
   const [factsLoadingMore, setFactsLoadingMore] = useState(false);
@@ -219,6 +222,7 @@ export function TaskCanvasPage() {
   const [composerCanvasId, setComposerCanvasId] = useState<string | null>(null);
   const [ignoreBusyId, setIgnoreBusyId] = useState<string | null>(null);
   const prefUserKey = humanInterventionUiPrefUserKey(me);
+  const jobsPage = useCursorPageLoad(JSON.stringify([projectId, canvasId, prefUserKey]));
   const scopedNodes = useMemo(() => nodesCanvasId === canvasId ? nodes : [], [canvasId, nodes, nodesCanvasId]);
   const humanInterventionSources = useMemo(() => listHumanInterventions(scopedNodes), [scopedNodes]);
   const humanDetailNodes = useMemo(() => humanInterventionSources.map((item) => item.node), [humanInterventionSources]);
@@ -251,6 +255,7 @@ export function TaskCanvasPage() {
     setFindingIndex([]);
     setFindingIndexError(null);
     setJobsError(null);
+    setJobsPageError(null);
     setJobs([]);
     setJobsCursor(null);
     setJobsHasMore(false);
@@ -432,20 +437,21 @@ export function TaskCanvasPage() {
   };
 
   const loadMoreJobs = async () => {
-    if (!canvasId || !jobsHasMore || !jobsCursor) return;
-    const generation = taskGenerationRef.current.generation;
+    if (!canvasId || !jobsHasMore) return;
     const applyJobsPage = (page: { next_cursor: string | null; has_more: boolean }) => {
       paginationRef.current.jobs = { cursor: page.next_cursor, hasMore: page.has_more };
-      setJobsCursor(page.next_cursor); setJobsHasMore(page.has_more);
+      setJobsCursor(page.next_cursor);
+      setJobsHasMore(page.has_more);
+      setJobsPageError(null);
     };
-    await loadNextPageWithCursorRecovery({
-      after: jobsCursor, isCurrent: () => taskGenerationRef.current.generation === generation,
-      fetchPage: (after) => api.jobsPage(after ? { canvas_id: canvasId, after, limit: 50 } : { canvas_id: canvasId, limit: 50 }),
+    await jobsPage.run((isCurrent) => loadNextPageWithCursorRecovery({
+      after: jobsCursor, isCurrent,
+      fetchPage: (after) => api.jobsPage({ canvas_id: canvasId, after, limit: 50 }),
       onAppend: (next) => { setJobs((before) => appendUniqueRows(before, next.items)); applyJobsPage(next); },
-      onReplace: (first) => { setJobs(first.items); applyJobsPage(first); setError(null); setJobsError(null); },
-      onClearCursor: () => { paginationRef.current.jobs = null; setJobsCursor(null); setJobsHasMore(false); },
-      onError: (e) => setError(String(e)),
-    });
+      onReplace: (first) => { setJobs(first.items); applyJobsPage(first); setJobsError(null); },
+      onClearCursor: () => { paginationRef.current.jobs = { cursor: null, hasMore: true }; setJobsCursor(null); },
+      onError: (e) => setJobsPageError(e instanceof Error ? e.message : String(e)),
+    }));
   };
 
   const runConvergence = async (action: "pause" | "resume" | "drain" | "hub-now") => {
@@ -1412,7 +1418,6 @@ export function TaskCanvasPage() {
             ) : visibleJobs.length === 0 ? (
               <EmptyState title="没有匹配的运行记录" hint="调整状态、角色 / Job 类型或关键词后重试。" action={<button type="button" onClick={() => { setJobStatusFilters([]); setJobRoleTypeFilters([]); setJobKeyword(""); }} className="rounded-full bg-white/[.05] px-3 py-1.5 text-[11px] text-zinc-300 ring-1 ring-white/[.08] transition-colors hover:bg-white/[.08]">清空筛选</button>} />
             ) : (
-              <>
               <DataTable>
                 <table className="w-full min-w-[800px]">
                   <thead>
@@ -1562,13 +1567,8 @@ export function TaskCanvasPage() {
                   </tbody>
                 </table>
               </DataTable>
-              {jobsHasMore && (
-                <button type="button" onClick={() => void loadMoreJobs()} className="mt-3 rounded-full px-3 py-1.5 font-mono text-[10px] text-acc-300 ring-1 ring-acc-400/25 hover:bg-acc-400/[.08]">
-                  加载更多运行
-                </button>
-              )}
-              </>
             )}
+            <CursorPageControls kind="运行" hasMore={jobsHasMore} loading={jobsPage.loading} error={jobsPageError} onLoad={() => void loadMoreJobs()} />
           </div>
         )}
       {selectedFact && (

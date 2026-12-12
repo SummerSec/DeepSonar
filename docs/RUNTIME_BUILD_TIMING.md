@@ -1,6 +1,6 @@
 # 运行镜像构建分项量测（#970 / #961 P0）
 
-> 状态：**P0 旁路采集与来源隔离修复已接线，当前修复的最终 SHA Actions 待验**。历史 v1 输出仅作描述性观测，不是可信可比 benchmark；本片不承诺提速。
+> 状态：**P0 旁路采集与来源隔离修复已接线，工程验收以对应提交的 CI 记录为准**。历史 v1 输出仅作描述性观测，不是可信可比 benchmark；本片不承诺提速。
 > 同步日期：2026-11-07
 
 ## 1. 范围与接线
@@ -62,7 +62,7 @@ PR 事件只运行 `regression` job 的两个 Node 测试文件。`collect` job 
 
 `workflow_dispatch` 的 `run_ids` 可定向回填，留空则读取最近 `recent` 个已完成 CI run。历史检索只限默认分支成功 collector，再逐一验证 event/repo/workflow/revision；检索不到或旧 provenance 缺失只会减少可采历史，不会借 PR artifact 补足。release 未具名 build step 仍不猜测；Chrome 专项的 amd64 观测也不能冒充 ARM 样本。
 
-回归在上述独立 workflow 的 `regression` job，以及现有 `pnpm ci:unit:runtime-timing` 入口接线；测试含伪造可信 provenance 的成功 PR artifact、有效可信历史、旧 schema 排除、缺 checkout 证据及 head/tested SHA 不同等场景。本轮仅静态审查与 `git diff --check`，**未运行本地测试、构建、typecheck、bash/YAML 检查、collector 或任何实测**；新信任链的 Actions 执行证据待最终 SHA 验收，不沿用原 PR 的 27/27 结果。
+回归在上述独立 workflow 的 `regression` job，以及现有 `pnpm ci:unit:runtime-timing` 入口接线；测试含伪造可信 provenance 的成功 PR artifact、有效可信历史、旧 schema 排除、缺 checkout 证据及 head/tested SHA 不同等场景。本轮仅静态审查与 `git diff --check`，**未运行本地测试、构建、typecheck、bash/YAML 检查、collector 或任何实测**；新信任链须单独核对 Actions 证据，不沿用原 PR 的 27/27 结果。
 
 ## 6. 旧版首次回填观测（保留历史，不进入 v2 正式统计）
 

@@ -4,7 +4,7 @@
 
 ## 为何需要
 
-#633 已在代码侧实现 tool-manifest **双口径**校验（文件字节哈希 **或** 内嵌 `manifest.sha256`）。若生产仍跑旧 scheduler 镜像，合并不等于生效；同时对 `runtime_image_versions.tools_manifest_sha256` 的手工 `UPDATE` 会被 registry sync 的 `COALESCE(EXCLUDED, existing)` 在远端 catalog 带值时实时冲掉，不可作为修复手段。
+议题 #633 已在代码侧实现 tool-manifest **双口径**校验（文件字节哈希 **或** 内嵌 `manifest.sha256`）。若生产仍跑旧 scheduler 镜像，合并不等于生效；同时对 `runtime_image_versions.tools_manifest_sha256` 的手工 `UPDATE` 会被 registry sync 的 `COALESCE(EXCLUDED, existing)` 在远端 catalog 带值时实时冲掉，不可作为修复手段。
 
 ## 部署生效判定（P0）
 
@@ -46,7 +46,7 @@ UPDATE runtime_image_versions SET tools_manifest_sha256 = '…' WHERE …;
 
 远端 catalog 同步会覆盖非空值。sync 路径会在「已有非空值被不同 catalog 值改写」时打结构化告警（`[runtime-images] tools_manifest_sha256 overwrite on sync`）并递增指标 `deepsonar_runtime_image_tools_manifest_overwrite_total`；官方 catalog 仍为权威来源。bundled fallback（insert-only）不得用 NULL 抹掉已有非空哈希（`COALESCE` + 单测锁定）。
 
-## Follow-up（本切片未做）
+## 尚未覆盖的范围
 
 - 全量 13 digest 真机 contract 回归（issue E）
 - 按 `RUNTIME_IMAGE_CONTRACT` 批量重建失败 Job 的工具（issue D）

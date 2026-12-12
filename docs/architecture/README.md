@@ -3,14 +3,16 @@
 > 状态：**as-built 与规范索引**。实现、规范和验证证据分别记录。
 > 同步日期：2026-12-03
 
-面向开发者和编码 Agent。先读 [DESIGN 摘要](../../DESIGN.md)，再按需求或主题定位。需求组织参考 ISO/IEC/IEEE 29148，视图借鉴 arc42 / C4，关注点分离参考 ISO/IEC/IEEE 42010；这不是标准符合性认证。
+先读 [DESIGN 摘要](../../DESIGN.md)了解系统如何执行任务。要定位具体规则，按下表选择视图；要判断由谁维护，查[权威归属与迁移表](#2-权威归属与迁移表)。
 
 ## 1. 阅读路径与目录
 
-- 新成员：DESIGN → 02 范围 → 03 约束 → 05 构件 → 06 运行时。
-- 实施变更：01 需求 → 追溯矩阵 → 相关视图和专题 → 代码、schema、OpenAPI、测试。
-- 安全评审：10 信任边界 → 09 接口 → 07 部署 → 拒绝与未知效果处理。
-- 架构变更：03 约束与相关 ADR → 需求影响 → 实现和验证；执行[文档同步 Skill](../../.agents/skills/architecture-doc-sync/SKILL.md)。
+- **了解系统**：[范围](02-context-and-scope.md) → [约束](03-constraints-and-principles.md) → [构件](05-building-blocks.md) → [正常链路](06-runtime-view.md#正常链路)。
+- **落地需求**：[系统规格](01-system-specification.md) → [追溯矩阵](traceability.md) → 相关视图和专题 → 代码、数据库、OpenAPI 与测试。
+- **评审安全边界**：[信任边界](10-security-and-trust-boundaries.md) → [接口](09-interface-specs.md) → [部署](07-deployment-view.md)。重点核对拒绝路径和效果未知时的处理。
+- **修改架构**：先核对约束与 [ADR](adr/README.md)，再按[文档同步 Skill](../../.agents/skills/architecture-doc-sync/SKILL.md)更新受影响的需求和验证入口。
+
+需求组织参考 ISO/IEC/IEEE 29148，视图借鉴 arc42 / C4，关注点分离参考 ISO/IEC/IEEE 42010。这些参考不代表已取得标准符合性认证。
 
 | 文件 | 回答的问题 |
 | --- | --- |

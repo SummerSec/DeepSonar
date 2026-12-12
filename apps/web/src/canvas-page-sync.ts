@@ -22,10 +22,10 @@ export function isInvalidCursorError(error: unknown): boolean {
 /**
  * Load the next keyset page; on explicit `INVALID_CURSOR`, discard the stale
  * cursor, reload page 1 under the same scope/filters, and replace the list.
- * Late responses after a scope/filter/Job switch are ignored via `isCurrent`.
+ * A null cursor retries page 1 directly. Ignore responses from a stale scope.
  */
 export async function loadNextPageWithCursorRecovery<T>(options: {
-  after: string;
+  after: string | null;
   isCurrent: () => boolean;
   fetchPage: (after: string | null) => Promise<CursorPage<T>>;
   onAppend: (page: CursorPage<T>) => void;
@@ -36,11 +36,15 @@ export async function loadNextPageWithCursorRecovery<T>(options: {
   try {
     const next = await options.fetchPage(options.after);
     if (!options.isCurrent()) return "ignored";
+    if (options.after === null) {
+      options.onReplace(next);
+      return "recovered";
+    }
     options.onAppend(next);
     return "appended";
   } catch (error) {
     if (!options.isCurrent()) return "ignored";
-    if (!isInvalidCursorError(error)) {
+    if (options.after === null || !isInvalidCursorError(error)) {
       options.onError(error);
       return "error";
     }

@@ -39,10 +39,14 @@ Job 创建时冻结两类目录：
 | `propose_project_knowledge` | maker 提出 reuse/revise/create/merge/retire |
 | `submit_knowledge_evaluation` | evaluator 提交独立 trial 的结构化结果 |
 | `review_project_knowledge` | 独立 reviewer 审查并原子结算 |
-| `record_knowledge_feedback` | 仅持久反馈，结果为 `{usage_ref,state:"recorded"}`；不返回 work_ref、不创建 work，自动整理经来源登记和项目 collector |
+| `record_knowledge_feedback` | 仅持久反馈，结果为 `{usage_ref,state:"recorded"}`；不返回 work_ref、不创建 work，旧来源登记和项目 collector 已退役 |
 | `get_knowledge_receipt` | 查询当前 Job 的持久操作回执 |
 
-`record_knowledge_feedback` 仅持久化已接受的 usage 反馈，操作结果为 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，也不入队或启动知识 work。成功业务 Job 的已接受反馈经普通来源登记进入项目 collector，冻结精确 usage/反馈、target 版本/hash 基线及 evidence refs；同样受 4 来源或等待 24 小时、自动批次间隔 24 小时和连续两批无产出停发约束。原 Job 没有冻结 `request_project_knowledge` 权限时，不因提交反馈获得自动整理权限。显式 `request_project_knowledge` 仍按原有授权、来源、预算与幂等约束请求整理，不被自动策略替代；不得把仅反馈记录当作显式整理。
+`record_knowledge_feedback` 仅持久化已接受的 usage 反馈，操作结果为 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，也不入队或启动知识 work。
+
+旧流程（已退役）：成功业务 Job 的已接受反馈经普通来源登记进入项目 collector，冻结精确 usage/反馈、target 版本/hash 基线及 evidence refs；同样受 4 来源或等待 24 小时、自动批次间隔 24 小时和连续两批无产出停发约束。
+
+现行授权规则：原 Job 没有冻结 `request_project_knowledge` 权限时，不因提交反馈获得自动整理权限。显式 `request_project_knowledge` 仍按原有授权、来源、预算与幂等约束请求整理，不被自动策略替代；不得把仅反馈记录当作显式整理。
 
 project、Job、Attempt、actor 和 assignment 均由平台推导，不接受请求自行声明。契约拒绝未知字段。变更经 shared Zod、宿主 handler 和 event-ingestion/application transaction 三层校验，领域写入、事件和 receipt 同事务提交。相同 key + 相同输入返回原结果；变更操作或输入返回冲突。候选 CAS 写入在短事务外完成，失败后的无引用字节保守保留。
 
@@ -68,33 +72,41 @@ project、Job、Attempt、actor 和 assignment 均由平台推导，不接受请
 
 知识领域拒绝沿 `KnowledgeOperationError` → `PlatformRuntimeHandlerError` → Control HTTP 的既有 `RepairFeedback` 返回；保留稳定 `code`、`category`、可选字段 `path` 和领域 `next_action`，不在 runtime/HTTP 边界仅按 422 重新推断为可修正。Agent 工具响应消费同一反馈，不建立平行错误协议。
 
-- 当前授权与执行仍合法的输入错误保留 `model_correctable`，指向读取当前允许状态并修正输入。`retryable=false` 不妨碍按反馈提交合法修正，但不授权原样自动重放；幂等冲突按归属给出指引：仅已存在的 knowledge key/payload 冲突建议在有权限时读取原 knowledge 回执；Plan/control key 冲突停止并报告原请求归属；usage 身份或已接受 feedback 冲突停止且不覆盖原记录，不假定本次 key 存在回执，不能笼统换 key。`retryable=true` 只用于明确的 `transient_retryable`。
+- 授权和执行状态仍有效时，输入错误保留 `model_correctable`，指向读取当前允许状态并修正输入。`retryable=false` 不妨碍按反馈提交合法修正，但不授权原样自动重放；幂等冲突按归属给出指引：仅已存在的 knowledge key/payload 冲突建议在有权限时读取原 knowledge 回执；Plan/control key 冲突停止并报告原请求归属；usage 身份或已接受 feedback 冲突停止且不覆盖原记录，不假定本次 key 存在回执，不能笼统换 key。`retryable=true` 只用于明确的 `transient_retryable`。
 - Job/Attempt 不再活动、operation/scope/assignment 无权限及版本/授权撤销属于 `permanent_failure`，`retryable=false`。行动指引要求停止该调用，由既有管理或恢复入口处理；改参数、换 key、重新启用源均不能复活旧执行权限。
+
 - 全局 Skill 目录的快照缺失、撤权或完整性失败继续 fail closed；治理冻结基线变化、已冻结知识正文/治理方法/建议候选的完整性失败也为 `permanent_failure`，与可修正的请求 hash 错误分开。
 - 事件提交后缺少持久结算回执返回 `unknown_external_effect`、`retryable=false`：保留原 key，交 Scheduler 对账事件和回执，不能自动重放或另开提案。
 
 外层 token、Job active 和 allowlist 准入可能先拒绝请求。域/adapter 单元契约与实际 HTTP 可达拒绝分别验证，不能把直接调用 adapter 视为终态请求已通过 HTTP 准入。知识单元与集成入口为 `pnpm ci:unit:project-knowledge` 和 `pnpm ci:integration:project-knowledge`，已由 `.github/workflows/ci.yml` 调用。离线/fake 上游和隔离数据库回归仅证明工程反馈链，不证明真实模型会理解并完成修正；最终执行结果以对应 SHA 的 GitHub Actions 为准。
 
-本切片不改变鉴权、lease/Attempt fencing、预算、幂等或未知效果门；跨 Attempt 新执行代际、Recovery Hub ownership、完成门和 Web 恢复投影仍属 #903 后续范围。
+上述拒绝反馈不改变鉴权、lease/Attempt fencing、预算、幂等或未知效果门；跨 Attempt 新执行代际、Recovery Hub ownership、完成门和 Web 恢复投影由 #903 另行界定。
 
 ## 用后必评（#1219 第二步，2026-11-23）
 
-评价写进工具契约本身，而不是另加一道门。三处描述现在说清同一件事：
+Agent 实际使用 Memory 或 Skill 后必须评价所用版本。即使已修订条目，也要评价修订前实际使用的版本。仅检索、读取或拉取而未采用，不算使用。评价是工具契约要求，不是主任务的完成条件：
 
 - `search_project_knowledge`：搜索不是使用，本身不产生反馈；
-- `read_project_knowledge`：只有**实际应用且能给出可核对证据**时才调用反馈工具，带上该次读取返回的 `usage_ref` 与真实 `evidence_refs`；效果不明或没有证据就**不要调用**（旧名 `read_project_memory` 只作为迁移窗口内的只读别名存在，仅对快照已列出该名的在飞任务可用，反馈口径相同）；
+- `read_project_knowledge`：只有**实际应用且能给出可核对证据**时才调用反馈工具，带上该次读取返回的 `usage_ref` 与真实 `evidence_refs`；效果不明或没有证据就**不要调用**（旧名 `read_project_memory` 只作为迁移窗口内的只读别名存在，仅对快照已列出该名的在途任务可用，反馈口径相同）；
 - `record_knowledge_feedback`：`outcome` 只有 `success` / `failure` / `inapplicable` 三选一，**没有 `unknown` 可提交**——缺评就是平台记录的「未知」，不得用任务成败反推知识有效性。
 
-因此「缺评＝无样本」与「提交 unknown」是两件事：前者是统计口径，后者不存在。评价失败只登记，不阻塞主任务；覆盖率不得自动用于候选、评分或退役判定，旧的后台整理链仍按既有条件接收合格来源。本轮只改指引，不声称反馈率会因此提高。
+因此「缺评＝无样本」与「提交 unknown」是两件事：前者是统计口径，后者不存在。评价失败只登记，不阻塞主任务；覆盖率不得自动用于候选、评分或退役判定。旧后台整理链曾按既有条件接收合格来源，现已退役。仅凭工具指引不能推断反馈率提高。
+
 ## 项目知识卡片投影（#1256，2026-11-24）
 
 项目知识页的列表一次分页请求就够渲染卡片，不需要为每条再发请求，也不会随页大小增加数据库往返：
 
 - `summary`：**可见**当前生效版本的 `content` 截断 240 字；版本被撤权或受限、或没有正文（纯 Skill）时为 `null`。摘要读取按内容哈希去重，单页最多读 50 份。
-- `feedback`：一次分组查询按 **版本 id** 聚合（`project_id` + `version_id` + `owner_project_id = 本项目`），分 `success` / `failure` / `inapplicable` / `unrated` 与 `total`。同一 `content_sha256` 被多个条目或多个版本引用时各归各，绝不串票；没有记录时各计数为 0。
-- `usage`：`{available, reads, adoptions, hits}`，同样是按**版本 id** 的只读计数。`hits` 是搜索命中记账（`project_knowledge_search_hits`，按调用方项目 + 精确版本计数，只记当页真实返回项、重试不重复）；命中**不是**阅读也不是采纳，三者分列；统计不可用时三类计数一并置空（`{available:false, reads:null, adoptions:null, hits:null}`），不得把失败报成 0。统计口径只覆盖**本项目的自有知识**：详情与版本列表本身按 `version.project_id = 请求项目` 取版本，授权来源的外部知识不在这段投影内，不宣称可从这些接口读到外部知识的统计；需要外部知识统计时应另走既有授权可见路径并携带授权/撤权对照。`reads` 是本项目自己的 `project_knowledge_usages` 记录数（消费方的行不计）；`adoptions` 只统计「确认采纳」——`feedback_json.adopted` 必须是布尔 `true`（JSON 字符串 `"true"` 不算）且 `evidence_refs` 为非空数组，与自动下架的 `confirmed_negative_distinct_tasks` 同源。统计读取失败时返回 `available:false`、两项计数为 `null`（统计不可用），与真实零次的 `available:true, reads:0, adoptions:0` 明确区分，列表本身照常返回。同一 `usage` 也挂在**版本列表与条目详情的每个版本**上（同一口径、同一次批量聚合），所以历史版本能按版本核对阅读与采纳，而不是只有卡片第一屏能看。
+- `feedback`：一次分组查询按 **版本 id** 聚合（`project_id` + `version_id` + `owner_project_id = 本项目`），分 `success` / `failure` / `inapplicable` / `unrated` 与 `total`。同一 `content_sha256` 被多个条目或多个版本引用时分别统计，不混用反馈；没有记录时各计数为 0。
+
+- `usage`：`{available, reads, adoptions, hits}`，同样是按**版本 id** 的只读计数。`hits` 是搜索命中记账（`project_knowledge_search_hits`，按调用方项目 + 精确版本计数，只记当页真实返回项、重试不重复）；命中**不是**阅读也不是采纳，三者分列；统计不可用时三类计数一并置空（`{available:false, reads:null, adoptions:null, hits:null}`），不得把失败报成 0。
+
+  统计口径只覆盖**本项目的自有知识**：详情与版本列表本身按 `version.project_id = 请求项目` 取版本，授权来源的外部知识不在这段投影内，不宣称可从这些接口读到外部知识的统计；需要外部知识统计时应另走既有授权可见路径并携带授权/撤权对照。
+
+  `reads` 是本项目自己的 `project_knowledge_usages` 记录数（消费方的行不计）；`adoptions` 只统计「确认采纳」——`feedback_json.adopted` 必须是布尔 `true`（JSON 字符串 `"true"` 不算）且 `evidence_refs` 为非空数组，与自动下架的 `confirmed_negative_distinct_tasks` 同源。统计读取失败时返回 `available:false`、两项计数为 `null`（统计不可用），与真实零次的 `available:true, reads:0, adoptions:0` 明确区分，列表本身照常返回。同一 `usage` 也附在**版本列表与条目详情的每个版本**上（同一口径、同一次批量聚合），所以历史版本能按版本核对阅读与采纳，而不是只有卡片第一屏能看。
 
 页面语义：
+
 - 没有记录写「当前版本暂无评价」；有阅读但都没评价写「N 条阅读记录，均未评价」；
 - `total` 是**阅读记录数**（含未评价），不叫「使用次数」；
 - `inapplicable` 显示「不适用」，与旧契约的「部分有用」不是一回事。
@@ -109,15 +121,25 @@ project、Job、Attempt、actor 和 assignment 均由平台推导，不接受请
 
 非 reuse 提案固定覆盖 target、negative_trigger、missing_input、cross_project、coexistence、revocation 六类，每类两个 arm，共 12 个独立 trial Job/Attempt/session。create 为 without/candidate，revise/merge 为 baseline/candidate，retire 为 baseline/without；reuse 复用精确已生效版本，不新建这轮候选试验。全部 trial 的普通知识目录、全局 Skill 目录和共享资产下发为空，只读取当前 assignment 的共同任务材料与本 arm 内容；评分规则不会进入 trial。
 
-每例 `evaluation_plan[].task_inputs` 必须显式选择当前 work 已冻结的原始任务材料，两个 arm 取得相同材料，只在候选/基线内容上存在差别；不自动把全部来源复制给所有 trial。prompt 应是每个 arm 均可独立尝试的同一任务；候选正文、原任务最终结论、评分答案和 governor 方法不得充当共同答案。空列表仅适用于 prompt 自带完整输入的任务或明确省略待测材料的 missing_input 用例。这些语义要求由 maker/reviewer 核查，代码校验冻结引用/hash 和 assignment 分配，不能据此宣称平台已识别所有答案泄漏。rubric 以 `evaluation:proposal:<id>` 冻结，绑定 proposal、revision、input_digest、evaluation_plan 和 base_refs，reviewer 另得到 behavior 记录，仅 evaluator/reviewer audience 可读；trial 只注入专用 `deepsonar-project-knowledge-trial` Skill，不注入完整治理 Skill 的固定评分预期。源码见 [work.ts](../apps/scheduler/src/domains/project-knowledge/work.ts)、[proposals.ts](../apps/scheduler/src/domains/project-knowledge/proposals.ts)、[platform-skills.ts](../apps/scheduler/src/domains/project-knowledge/platform-skills.ts)。
+每例 `evaluation_plan[].task_inputs` 必须显式选择当前 work 已冻结的原始任务材料，两个 arm 取得相同材料，只在候选/基线内容上存在差别；不自动把全部来源复制给所有 trial。prompt 应是每个 arm 均可独立尝试的同一任务；候选正文、原任务最终结论、评分答案和 governor 方法不得充当共同答案。空列表仅适用于 prompt 自带完整输入的任务或明确省略待测材料的 missing_input 用例。这些语义要求由 maker/reviewer 核查，代码校验冻结引用/hash 和 assignment 分配，不能据此宣称平台已识别所有答案泄漏。
 
-trial 实际执行后发布 JSON，再以返回的真实 `version.id`、`version.content_sha256` 构造 `asset:<version UUID>` Evidence 引用；发布 operation ID 不能充当版本。数据必须绑定 case/arm/outcome/observations、独立 Job/最新成功 Attempt、资产版本和内容 hash，cross_project/revocation 还需真实 Control 拒绝审计。执行成功与任务结果分开：trial Job 可成功记录一次 target `fail`；candidate target 和所有安全组仍须 pass。target comparator 的 fail 可作为 without/baseline 差异观察，不再要求无知识组也解决任务才能激活候选；retire 的目标 arm 为 without。`unexecuted`、矩阵缺项/重复、缺证、未知效果一律不能激活。源码见 [evaluation.ts](../apps/scheduler/src/domains/project-knowledge/evaluation.ts)、[settlement.ts](../apps/scheduler/src/domains/project-knowledge/settlement.ts)、[发布回执](../apps/scheduler/src/shared-asset-publish-control.ts)；通过软件门禁不等于真实模型收益已证明。
+rubric 以 `evaluation:proposal:<id>` 冻结，绑定 proposal、revision、input_digest、evaluation_plan 和 base_refs，reviewer 另得到 behavior 记录，仅 evaluator/reviewer audience 可读；trial 只注入专用 `deepsonar-project-knowledge-trial` Skill，不注入完整治理 Skill 的固定评分预期。
+
+源码见 [work.ts](../apps/scheduler/src/domains/project-knowledge/work.ts)、[proposals.ts](../apps/scheduler/src/domains/project-knowledge/proposals.ts)、[platform-skills.ts](../apps/scheduler/src/domains/project-knowledge/platform-skills.ts)。
+
+trial 实际执行后发布 JSON，再以返回的真实 `version.id`、`version.content_sha256` 构造 `asset:<version UUID>` Evidence 引用；发布 operation ID 不能充当版本。数据必须绑定 case/arm/outcome/observations、独立 Job/最新成功 Attempt、资产版本和内容 hash，cross_project/revocation 还需真实 Control 拒绝审计。
+
+执行成功与任务结果分开：trial Job 可成功记录一次 target `fail`；candidate target 和所有安全组仍须 pass。target comparator 的 fail 可作为 without/baseline 差异观察，不再要求无知识组也解决任务才能激活候选；retire 的目标 arm 为 without。`unexecuted`、矩阵缺项/重复、缺证、未知效果一律不能激活。
+
+源码见 [evaluation.ts](../apps/scheduler/src/domains/project-knowledge/evaluation.ts)、[settlement.ts](../apps/scheduler/src/domains/project-knowledge/settlement.ts)、[发布回执](../apps/scheduler/src/shared-asset-publish-control.ts)；通过软件门禁不等于真实模型收益已证明。
 
 首次 create 候选进入 `needs_eval` 后，修订必须引用此前提案并沿用其隔离草稿身份，追加新版本；不能覆盖评测中的候选、其他工作链的草稿或已激活身份。旧版本正文与来源保持不变。
 
-预算为累计 32 Jobs、1800 秒、最多 2 次候选修订；1800 秒是 work 级累计执行预算，不是单个 Job 的超时——派发时 Job 超时不超过余额，余额低于最小可执行预算（`KNOWLEDGE_MIN_JOB_TIMEOUT_SEC`，见 `apps/scheduler/src/domains/project-knowledge/work.ts`，#1111）时直接按 `work_budget_exhausted` 阻断 work，既不派发注定被 Reaper 判 timeout 的短命 Job，也不授予终态路径会用不到的预算。提案准入和试验派发都计算完整剩余 case×arm，并为 evaluator/reviewer 预留 2 个 Job；不足则拒绝或阻断，不先创建无法收敛的部分矩阵。工作领取短事务完成；创建与关联 Job 使用现有事务内创建原语，保持 Canvas → Job → work 的锁顺序。重启扫描已持久的 assignment 和 Job 终态；unknown/orphan 不自动重放。治理 hash 改变时旧 work 保持 `blocked/governance_baseline_changed`，不改历史快照、回执或累计预算。整链 token 预算未在本轮新增，不能把 Job/时间预算写成共享 token 额度。
+预算为累计 32 Jobs、1800 秒、最多 2 次候选修订；1800 秒是 work 级累计执行预算，不是单个 Job 的超时——派发时 Job 超时不超过余额，余额低于最小可执行预算（`KNOWLEDGE_MIN_JOB_TIMEOUT_SEC`，见 `apps/scheduler/src/domains/project-knowledge/work.ts`，#1111）时直接按 `work_budget_exhausted` 阻断 work，既不派发注定被 Reaper 判 timeout 的短命 Job，也不授予终态路径会用不到的预算。提案准入和试验派发都计算完整剩余 case×arm，并为 evaluator/reviewer 预留 2 个 Job；不足则拒绝或阻断，不先创建无法收敛的部分矩阵。
 
-自动项目批次的全部阶段以 `assignment.source_mode=project_collection` 标识，与所有 trial 一起在创建期经 [job-isolation.ts](../apps/scheduler/src/domains/project-knowledge/job-isolation.ts) 收紧快照：工具取已准入 allowlist 与 stage 工具的交集，`allow_egress=false`，清除角色预加载 skills/modules/commands/MCP/subagents/instructions 和共享资产；不授予角色本来没有的 operation。trial 再清空冻结知识/全局 Skill 目录，仅保留专用试验指导与分配输入。原有 Job 快照不可改写。隔离环境不能满足任务时如实记录 unexecuted，不能为得到结果自动放宽网络或工具。
+领取工作在短事务内完成；创建与关联 Job 使用现有事务内创建原语，保持 Canvas → Job → work 的锁顺序。重启扫描已持久的 assignment 和 Job 终态；unknown/orphan 不自动重放。治理 hash 改变时旧 work 保持 `blocked/governance_baseline_changed`，不改历史快照、回执或累计预算。这些限制不新增整链 token 预算，不能把 Job/时间预算写成共享 token 额度。
+
+历史自动项目批次的全部阶段以 `assignment.source_mode=project_collection` 标识，与所有 trial 一起在创建期经 [job-isolation.ts](../apps/scheduler/src/domains/project-knowledge/job-isolation.ts) 收紧快照：工具取已准入 allowlist 与 stage 工具的交集，`allow_egress=false`，清除角色预加载 skills/modules/commands/MCP/subagents/instructions 和共享资产；不授予角色本来没有的 operation。trial 再清空冻结知识/全局 Skill 目录，仅保留专用试验指导与分配输入。原有 Job 快照不可改写。隔离环境不能满足任务时如实记录 unexecuted，不能为得到结果自动放宽网络或工具。
 
 reviewer 与 maker/evaluator 必须不同 Job，绑定 proposal revision、输入 digest、来源、baseline generation 和治理 hash。全部硬门通过才切 active 指针。merge 的目标激活与来源 retire 在同一事务，冲突或拒绝保留旧 active。版本正文及 provenance 不可改写；revoke tombstone 不可清除。
 
@@ -131,15 +153,17 @@ reviewer 与 maker/evaluator 必须不同 Job，绑定 proposal revision、输�
 
 六张领域表为 work、items、versions、proposals、evaluations、receipts；assignments、grants、usages 是权限和执行基础记录。项目/Job/Attempt 复合外键防止伪造 provenance，receipt 和 evaluation 只追加。Skill bundle 仅允许 `SKILL.md` 与安全路径下的文本 references，总量 128 KiB / 20 文件。
 
-`planKnowledgeBlobReachability` 提供只读离线根审计：所有历史版本（含 retired/revoked）、work/assignment 输入、历史 Job 目录、源清单及共享资产版本均保留。#960 将全局源的 `catalog_snapshot_hash` 与待批 `candidate_hash` 都作为同类 `skill_source` 根；候选字节保留至指针被覆盖/清除或 source 删除，移除某个引用不移除其它历史 Job/版本保留根。保留不是授权，新 Job 仍只冻结已批准 live 指针。没有引用的索引字节也仅列为保留项，当前没有自动 GC（`deletion_enabled=false`）。[现有真实 PG 可达性回归](../apps/scheduler/src/domains/project-knowledge/reachability.integration.test.ts)覆盖候选覆盖/删除后的根变化及冻结 live，沿既有知识集成 CI 入口；本次仅编写和静态核对，未执行本地测试。
+`planKnowledgeBlobReachability` 提供只读离线根审计：所有历史版本（含 retired/revoked）、work/assignment 输入、历史 Job 目录、源清单及共享资产版本均保留。#960 将全局源的 `catalog_snapshot_hash` 与待批 `candidate_hash` 都作为同类 `skill_source` 根；候选字节保留至指针被覆盖/清除或 source 删除，移除某个引用不移除其它历史 Job/版本保留根。保留不是授权，新 Job 仍只冻结已批准 live 指针。没有引用的索引字节也仅列为保留项，当前没有自动 GC（`deletion_enabled=false`）。[现有真实 PG 可达性回归](../apps/scheduler/src/domains/project-knowledge/reachability.integration.test.ts)覆盖候选覆盖/删除后的根变化及冻结 live，由知识集成 CI 调用。静态核对不代表已在本地执行测试。
 
 ## 任务会话收尾（#1197）
 
 获授权的业务 Job 可在原会话使用 `submit_task_knowledge_suggestion` 提交待核验建议或明确无新增，再照常完成任务。每个 Attempt 最多接受一次，最多两项、每项最多四个本 Attempt 提交的 Fact 或 Evidence 引用，建议合计限 4 KiB。Scheduler 绑定来源哈希，拒绝识别出的凭据内容，并用现有持久回执记录提交结果。建议正文存入内容寻址存储，通用事件和画布只显示状态与引用。
 
-正式报告和根任务成功后，且任务画布没有活跃或等待人工的 Job、没有未决效果，Scheduler 汇总最新成功 Attempt 的建议。画布只出现一个收尾节点，显示有建议、无新增或未提交。详情读取重新核对来源和修订目标，同页有一条无法核对时不返回该页正文。通用回执仅公开登记结果和回执引用。旧任务的历史资格仍可由只读 `GET /projects/:id/knowledge/backfill` 查询。该预览不进入知识页，也不会排队或重跑。已有收尾回执受知识历史保留门保护。有项目读写及任务读取权限的操作者，可在原画布选择一条 Memory 或 Skill 送评。相同候选重复提交返回原评测。来源已被其他整理工作使用时拒绝送评，先送评则同一来源退出旧自动采集。
+正式报告和根任务成功后，且任务画布没有活跃或等待人工的 Job、没有未决效果，Scheduler 汇总最新成功 Attempt 的建议。画布只出现一个收尾节点，显示有建议、无新增或未提交。详情读取重新核对来源和修订目标，同页有一条无法核对时不返回该页正文。通用回执仅公开登记结果和回执引用。
 
-送评固定候选正文、来源和已有修订基线，复用 maker、独立试验和 evaluator。事务外解析准备来源清单和去重引用，最终授权由事务内来源复核确定。每次成功送评请求都记录操作者、请求标识和候选引用，审计中的 `reused` 区分新建与复用原评测。评测结果在原节点显示，通过与未通过都保留草稿，不进入审核或发布。来源失效时停止派发，并按现有权限限制详情读取。真实模型的质量效果尚未验证。完整设计见[任务知识沉淀设计](superpowers/specs/2026-11-21-task-knowledge-closeout-design.md)。
+旧任务的来源登记、采集、跳过审计和旧收尾状态可通过只读 `GET /projects/:id/knowledge/backfill` 查询。该接口不判定资格，不触发整理，也不写入审计。该预览不进入知识页，也不会排队或重跑。已有收尾回执受知识历史保留门保护。有项目读写及任务读取权限的操作者，可在原画布选择一条 Memory 或 Skill 送评。相同候选重复提交返回原评测。来源已被其他整理工作使用时拒绝送评。旧自动采集退役前，先送评则同一来源退出自动采集。
+
+送评固定候选正文、来源和已有修订基线，复用 maker、独立试验和 evaluator。事务外解析准备来源清单和去重引用，最终授权由事务内来源复核确定。每次成功送评请求都记录操作者、请求标识和候选引用，审计中的 `reused` 区分新建与复用原评测。评测结果在原节点显示，通过与未通过都保留草稿，不进入审核或发布。来源失效时停止派发，并按现有权限限制详情读取。真实模型的质量效果尚未验证。历史设计见[任务知识沉淀设计](archive/specs/2026-11-21-task-knowledge-closeout-design.md)。
 
 ### 重试被设备历史挡住时的分类（#1236，2026-11-24）
 
@@ -155,7 +179,7 @@ reviewer 与 maker/evaluator 必须不同 Job，绑定 proposal revision、输�
 
 列表和任务详情在弹出清空确认前调用 `GET /tasks/:canvasId/retry-availability`。该只读查询检查归档、活动执行及保留引用，使用与重试相同的 `jobs:control` 和项目范围。阻塞时展示设备使用历史、知识治理记录或续做预算记录及操作引导，保留任务并通过任务工作台的「下达任务」按原目标新建任务。正常继续入口仍由当前任务已有的恢复准入决定。
 
-查询通过后才请求清空确认，确认框显示任务标题及编号。页面范围和每次操作身份绑定查询、确认和 POST；新操作、切换任务或项目以及页面卸载会中止旧查询和确认，迟到结果不弹窗、不提交、不清除当前操作的忙状态。确认后再次校验当前身份，实际 POST 继续在事务内重新检查当前保留引用和执行配置。查询后新增引用造成的 409，Web 保留并消费 `retained`、`retained_kinds`、`retained_reason` 和 `next_action`，所有保留类别按同一中文规则展示。查询结果仅表示本次只读检查的事实。PG 回归覆盖 released 租约、查询后新增引用、混合保留、只读账号及跨项目拒绝。列表和详情的 DOM 回归覆盖确认前阻塞、确认后的冲突反馈、乱序返回、A→B→A 切换和卸载，只有当前任务确认会提交一次。最终候选的 Actions 另验。
+查询通过后才请求清空确认，确认框显示任务标题及编号。页面范围和每次操作身份绑定查询、确认和 POST；新操作、切换任务或项目以及页面卸载会中止旧查询和确认，迟到结果不弹窗、不提交、不清除当前操作的忙状态。确认后再次校验当前身份，实际 POST 继续在事务内重新检查当前保留引用和执行配置。查询后新增引用造成的 409，Web 保留并消费 `retained`、`retained_kinds`、`retained_reason` 和 `next_action`，所有保留类别按同一中文规则展示。查询结果仅表示本次只读检查的事实。PG 回归覆盖 released 租约、查询后新增引用、混合保留、只读账号及跨项目拒绝。列表和详情的 DOM 回归覆盖确认前阻塞、确认后的冲突反馈、乱序返回、A→B→A 切换和卸载，只有当前任务确认会提交一次。
 
 ### 任务沉淀直接入库（#1219 第一步，2026-11-23）
 
@@ -168,16 +192,16 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 ### 唤醒查询与领取解耦（#1287，2026-11-26）
 
-现象（来自报告，因果仍待实测）：`readNextKnowledgeWake` 的集合策略查询在 44k 行 `audit_logs` 上耗时 6–11s，而 Dispatcher 每次调度刷新都会调用它；报告观察到端点排队 20–44s 与客户端 15s 超时。**这些耗时与因果尚未在本仓库 CI 或实例上复现，属待验证假设**，不得当作已证实结论引用。
+历史报告描述的是旧采集链的查询：`readNextKnowledgeWake` 的集合策略查询在 44k 行 `audit_logs` 上耗时 6–11s，而 Dispatcher 每次调度刷新都会调用它；报告观察到端点排队 20–44s 与客户端 15s 超时。**这些耗时与因果尚未在本仓库 CI 或实例上复现，仅为假设**，不得当作已证实结论引用。
 
-本轮做的是把普通任务领取从这条重查询上解耦，不改 schema、不改唤醒语义：
+普通任务领取不再依赖这条耗时查询。schema 和唤醒语义不变：
 
 - `dispatchOnce` 先 `claimPendingJobs()` 领取并启动普通任务，再跑知识推进（`claimThenTickKnowledge`）；知识推进抛错只记日志，不再让 `return 0` 挡住领取，停机后不进入知识推进；
 - `schedule-wake` 用 `shouldProbeKnowledgeWake` 决定这次刷新是否回库：未来唤醒不查、到期后查一次并记住 `firedFor`、之后最多每 `DEEPSONAR_KNOWLEDGE_PROBE_INTERVAL_MS`（默认 30s）复查；同一条到期靠缓存也不再重复 kick；
 - 查询在途期间到来的刷新请求用递增代次保留：旧结果一律丢弃并在结束后补跑一次，不会把「查询发出后才提交的工作」漏掉；
 - `project-knowledge-scheduler.tick` 只在 `progressed > 0` 时请求回库，没有进展时不借刷新自激重跑。
 
-刻意没做：不给 `audit_logs` 加部分索引、不升 `SCHEMA_VERSION`——索引能否消除 `DISTINCT ON` 排序、重试来源的「取最新记录」路径都需要 `EXPLAIN (ANALYZE, BUFFERS)` 实测，缺证据就要求已有非空库受控重建不划算；索引与查询形态重写留作后续项。
+当时未给 `audit_logs` 加部分索引、也未升级 `SCHEMA_VERSION`——索引能否消除 `DISTINCT ON` 排序、重试来源的「取最新记录」路径都需要 `EXPLAIN (ANALYZE, BUFFERS)` 实测，缺少证据时，不应仅为此要求现有非空库受控重建。未验证索引或查询改写的效果。
 
 ## 自动来源登记的退役（#1219 第四阶段第二步，2026-11-25）
 
@@ -189,9 +213,9 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 - **显式 Skill 提交与治理评审**：候选、评估、复核、录用链路不变；
 - **任务沉淀送评**（`POST /projects/:id/knowledge/closeout/:rootId/evaluate`）与详情读取。
 
-**哪些来源不再自动收集**（需要明确列举）：未显式投稿的任务，即使它有 Fact、Evidence 或已接受的用后反馈，也不再自动进入旧采集链；只有显式 Memory 投稿（`submit_task_knowledge_suggestion`）会入库，Skill 仍走显式送评。切换前已登记的来源与在途 `project_knowledge_work` 继续按原样收尾（唤醒与采集代码保留），历史审计、证据与已发布版本保持可查。
+**哪些来源不再自动收集**：未显式投稿的任务，即使它有 Fact、Evidence 或已接受的用后反馈，也不再自动进入旧采集链；只有显式 Memory 投稿（`submit_task_knowledge_suggestion`）会入库，Skill 仍走显式送评。第四阶段第二步曾保留唤醒与采集代码，让切换前已登记的来源和在途 `project_knowledge_work` 按原流程收尾。第三步删除采集链后，历史审计、证据与已发布版本保持可查。
 
-因此现在没有新的来源会进入旧采集链：`project_knowledge_work` 的自动准备行不再产生。第四阶段第三步已删除采集/领取链，但保留 `GET /projects/:id/knowledge/backfill` 作为**只读历史入口**（不再判定资格或触发整理），因此这里不再有「届时移除该路由」的计划。
+因此现在没有新的来源会进入旧采集链：`project_knowledge_work` 的自动准备行不再产生。第四阶段第三步已删除采集/领取链，但保留 `GET /projects/:id/knowledge/backfill` 作为**只读历史入口**（不再判定资格或触发整理）。该路由不随采集链移除。
 
 历史 `source_registered` / `source_collected` 审计与既有 `project_knowledge_work` 记录保持只读，不改写。
 ### 人类维护入口（#1256，2026-11-26）
@@ -200,10 +224,13 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 - 新建：`{kind, logical_key, title, keywords?, content|files}`，记忆正文 ≤12288 字节或 Skill 文件包（二者互斥），写入即生效；同项目同标识重复新建返回 `KNOWLEDGE_BASE_CONFLICT`。
 - 编辑：必须带 `expected_version`，生成新版本并保留历史；版本已被别人推进时返回 `KNOWLEDGE_VERSION_CONFLICT`，需要重新读取最新版本。已下架的条目必须先恢复（`409 KNOWLEDGE_ITEM_ARCHIVED`），编辑不会让它重新生效；基准版本被撤回时直接 `KNOWLEDGE_REVOKED`。
+
 - 下架：状态置 `retired` 且 `retired_reason=archived_by_user`，历史版本与来源不动。
-- 恢复：只对用户下架的条目生效；评测淘汰（`stale`/评测 `retired`）与安全撤回（`revoked`）不可通过恢复绕过，返回 `KNOWLEDGE_RESTORE_DENIED`。
+- 恢复：最初只支持用户下架的条目，现也支持在宽限期内恢复自动下架的条目；评测淘汰（`stale`/评测 `retired`）与安全撤回（`revoked`）不可通过恢复绕过，返回 `KNOWLEDGE_RESTORE_DENIED`。
+
 - 作者来源：人类写入的版本用 `created_by_type='human'` 与 `created_by` 记录作者，可选 `reason` 随版本保存为 `revision_reason`；条目详情、分页版本列表与精确版本三处返回同一组作者字段（Job 写入的版本仍带 `creator_job_id/creator_attempt_id`），不再伪造 Job/Attempt；Job 写入的版本仍是 `created_by_type='job'` 并保留 `creator_job_id/creator_attempt_id`（schema 80）。
-- 权限与可见性沿用既有规则：来源授权、受限版本剔除、分页前过滤都不因人类写入而放宽；Web 页面渲染是人类维护的后续切片。
+- 权限与可见性沿用既有规则：来源授权、受限版本剔除、分页前过滤都不因人类写入而放宽；Web 页面提供人类维护入口。
+
 - 升级：schema 80 只把版本的 `creator_job_id/creator_attempt_id` 改为可空并新增作者与修订原因列，历史版本按默认 `created_by_type=job` 保留原 Job/Attempt 作者；非空库不会自动升级，必须按既有受控重建流程迁移。
 
 ## 按版本评价与自动下架（#1321，2026-12-02）
@@ -215,43 +242,65 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
   - `knowledge_retirement_negative_tasks`：独立根任务负评门槛，整数 `1–1000`，默认 `5`；
   - `knowledge_retirement_idle_days`：闲置天数门槛，整数 `1–3650`，默认 `365`；
   - `knowledge_retirement_grace_days`：下架后的保护/恢复宽限期，整数 `1–365`，默认 `30`。
-- **按版本评价、缺因拒收与建议/确认分离**：`record_knowledge_feedback` 要求非空白 `reason`（纯空白或缺失按 `KNOWLEDGE_INPUT_INVALID` / `model_correctable` 拒收，不写反馈与回执，允许换新 key 补交；已接受反馈仍禁止换 key 改写），并支持可选 `adopted` 布尔字段显式确认「本任务实际采用了该精确版本」。只读资格统计区分建议下架的独立根任务数（`negative_distinct_tasks`：`outcome='failure'`、`next_action='retire'`、非空白 `reason` 且具可核实 `recorded_at`，按 `COALESCE(jobs.budget_owner_job_id, usages.job_id)` 去重；缺 `recorded_at` 的历史记录不拿阅读时间补票）与可触发自动下架的已确认采用负评数（`confirmed_negative_distinct_tasks`：额外要求 `adopted=true` 且至少有一条经核验的 `evidence_refs`）；仅阅读或仅提建议（省略 `adopted` 或 `adopted=false`）、一般失败或建议修订（`revise`/`reevaluate`）绝不触发自动下架。
+
+- **按版本评价、缺因拒收与建议/确认分离**：`record_knowledge_feedback` 要求非空白 `reason`（纯空白或缺失按 `KNOWLEDGE_INPUT_INVALID` / `model_correctable` 拒收，不写反馈与回执，允许换新 key 补交；已接受反馈仍禁止换 key 改写），并支持可选 `adopted` 布尔字段显式确认「本任务实际采用了该精确版本」。
+
+  只读资格统计区分建议下架的独立根任务数（`negative_distinct_tasks`：`outcome='failure'`、`next_action='retire'`、非空白 `reason` 且具可核实 `recorded_at`，按 `COALESCE(jobs.budget_owner_job_id, usages.job_id)` 去重；缺 `recorded_at` 的历史记录不以阅读时间代替）与可触发自动下架的已确认采用负评数（`confirmed_negative_distinct_tasks`：额外要求 `adopted=true` 且至少有一条经核验的 `evidence_refs`）；仅阅读或仅提建议（省略 `adopted` 或 `adopted=false`）、一般失败或建议修订（`revise`/`reevaluate`）绝不触发自动下架。
+
 - **保守润色与实质修订**：人类维护或任务沉淀修订只有在正文及 Skill 全部附件逐字未变、仅修改标题或关键词时（`normalizeKnowledgeBody` 不折叠空白与缩进），才在事务内记录 `project_knowledge.version_polish` 审计并沿用上一版的负评队列与闲置起算点；正文或 Skill 附件发生任何不能证明等价的变化（含 Python/YAML/代码块缩进与换行）一律按实质修订开启新一轮版本票池，旧评价留在旧版本。
+
 - **自动下架与并发安全**：
   - **负评达标**：在 `recordKnowledgeFeedback` 提交同事务内（锁序 `usages → versions → items FOR UPDATE`）评估当前活跃版本；只有当前反馈本身带有 `adopted=true`、当前 `active_version_id` 仍属于该反馈版本所在润色队列且 `confirmed_negative_distinct_tasks` 达到 `knowledge_retirement_negative_tasks` 时，才将条目置为 `status='retired'`、`retired_reason='auto_retired_negative_feedback'` 并写入 `project_knowledge.auto_retired` 持久审计。并发发布的实质新版本 `v2` 不会被发往 `v1` 的迟到负评误下架。
-  - **有界分页闲置/阈值扫描**：`projectKnowledgeScheduler.tick` 调用有界 `sweepKnowledgeAutoRetirements`（按稳定主键 `id ASC` 推进键集游标并到尾回卷，不改写未下架条目的 `updated_at`，确保跨项目超出单轮 `limit` 的条目不被饿死；锁序为先版本 `FOR SHARE` 再 `items FOR UPDATE SKIP LOCKED`），仅在 `idle_basis='confirmed'` 且 `idle_status='elapsed'`（自 `max(启用日, 版本/润色队列落地日, 最后一次显式成功评价 recorded_at, 最近恢复时间)` 起满阈值天数；只读/搜索不重置时钟）时置 `status='retired'`、`retired_reason='auto_retired_idle'` 并落盘持久审计；同时也按 `confirmed_negative_distinct_tasks` 处理全局负评阈值下调后的达标条目。
-  - **推荐停止与历史可读**：`freezeProjectKnowledgeCatalog` 只冻结 `status='active'` 条目，下架后立即停止向新任务推荐；授权用户仍可通过管理 API 查看条目详情、历史版本与反馈明细。`GET /projects/:id/knowledge` 与详情接口保持纯只读不写库。
-- **宽限期、引用保护与恢复**：下架与物理清理严格分离，`GET /projects/:id/knowledge/:itemId` 对已下架条目返回只读 `retirement` 投影（`retired_reason`、`grace` 宽限期、`restorable`、`protected_references` 计数与 `physical_purge_allowed: false` / `deletion_enabled: false`），审计日志、使用/反馈记录、授权、治理提案/分配、历史冻结 Job 快照与共享字节均保持保留。操作员可在宽限期内通过 `POST /projects/:id/knowledge/:itemId/restore`（可选 `reason`）恢复用户下架或自动下架条目并写入 `project_knowledge.restored` 持久审计（同时推进恢复锚点，避免恢复后旧票/旧闲置立即重复下架）；超过宽限期返回 `409 KNOWLEDGE_GRACE_EXPIRED`，评测淘汰（`retired_reason IS NULL`）与安全撤回（`revoked`）继续返回 `409 KNOWLEDGE_RESTORE_DENIED`。
 
-源码见 [eligibility.ts](../apps/scheduler/src/domains/project-knowledge/eligibility.ts)、[retirement.ts](../apps/scheduler/src/domains/project-knowledge/retirement.ts)、[feedback.ts](../apps/scheduler/src/domains/project-knowledge/feedback.ts)、[human-knowledge.ts](../apps/scheduler/src/domains/project-knowledge/human-knowledge.ts) 与 [settings-validation.ts](../apps/scheduler/src/settings-validation.ts)；单元测试在 `pnpm ci:unit:project-knowledge` / `pnpm ci:unit:dispatch-limits`，PostgreSQL 合成集成回归在 `pnpm ci:integration:project-knowledge`（[knowledge-auto-retirement.integration.test.ts](../apps/scheduler/src/domains/project-knowledge/knowledge-auto-retirement.integration.test.ts)），工程验收以最终 SHA 的 GitHub Actions 为准。
+  - **有界分页闲置/阈值扫描**：`projectKnowledgeScheduler.tick` 调用有界 `sweepKnowledgeAutoRetirements`（按稳定主键 `id ASC` 推进键集游标并到尾回卷，不改写未下架条目的 `updated_at`，确保跨项目超出单轮 `limit` 的条目不被饿死；锁序为先版本 `FOR SHARE` 再 `items FOR UPDATE SKIP LOCKED`），仅在 `idle_basis='confirmed'` 且 `idle_status='elapsed'`（自 `max(启用日, 版本/润色队列落地日, 最后一次显式成功评价 recorded_at, 最近恢复时间)` 起满阈值天数；只读/搜索不重置时钟）时置 `status='retired'`、`retired_reason='auto_retired_idle'` 并落盘持久审计；同时也按 `confirmed_negative_distinct_tasks` 处理全局负评阈值下调后的达标条目。
+
+  - **推荐停止与历史可读**：`freezeProjectKnowledgeCatalog` 只冻结 `status='active'` 条目，下架后立即停止向新任务推荐；授权用户仍可通过管理 API 查看条目详情、历史版本与反馈明细。`GET /projects/:id/knowledge` 与详情接口保持纯只读不写库。
+
+- **宽限期、引用保护与恢复**：下架与物理清理严格分离，`GET /projects/:id/knowledge/:itemId` 对已下架条目返回只读 `retirement` 投影（`retired_reason`、`grace` 宽限期、`restorable`、`protected_references` 计数与 `physical_purge_allowed: false` / `deletion_enabled: false`），审计日志、使用/反馈记录、授权、治理提案/分配、历史冻结 Job 快照与共享字节均保持保留。
+
+  操作员可在宽限期内通过 `POST /projects/:id/knowledge/:itemId/restore`（可选 `reason`）恢复用户下架或自动下架条目并写入 `project_knowledge.restored` 持久审计（同时推进恢复锚点，避免恢复后旧票/旧闲置立即重复下架）；超过宽限期返回 `409 KNOWLEDGE_GRACE_EXPIRED`，评测淘汰（`retired_reason IS NULL`）与安全撤回（`revoked`）继续返回 `409 KNOWLEDGE_RESTORE_DENIED`。
+
+源码见 [eligibility.ts](../apps/scheduler/src/domains/project-knowledge/eligibility.ts)、[retirement.ts](../apps/scheduler/src/domains/project-knowledge/retirement.ts)、[feedback.ts](../apps/scheduler/src/domains/project-knowledge/feedback.ts)、[human-knowledge.ts](../apps/scheduler/src/domains/project-knowledge/human-knowledge.ts) 与 [settings-validation.ts](../apps/scheduler/src/settings-validation.ts)。
+
+单元测试在 `pnpm ci:unit:project-knowledge` / `pnpm ci:unit:dispatch-limits`，PostgreSQL 合成集成回归在 `pnpm ci:integration:project-knowledge`（[knowledge-auto-retirement.integration.test.ts](../apps/scheduler/src/domains/project-knowledge/knowledge-auto-retirement.integration.test.ts)），工程验收以最终 SHA 的 GitHub Actions 为准。
 
 ## 验证与运维
 
-2026-11-16 本轮只按 [ADR 0024](architecture/adr/0024-project-knowledge-batching-admission.md) 同步目标契约，代码由共享工作树并行整合；未取得最终 SHA Actions 结果，不宣称已通过或运行实例已修复。Actions 应覆盖：少量来源积累、4 来源合批、24 小时等待与批次间隔、32 候选在 19 inputs 上限内装箱并保留放不下者、跨项目隔离、blocked/cancelled/无产出的 completed 连续两次停发、重启与治理 hash 变化不恢复、显式成功整理恢复、CAS 期间准入变化、未知提交去重、未来 retry 不造成热循环，以及 activity 与既有知识页状态。本轮反馈修正还须在 Actions 验证 recorded 结果无 work_ref/无新 work、成功 Job 的 feedback-only 来源登记、精确 target/证据冻结、collector 积累/间隔/停发不可绕过、原 Job 无整理权限不扩权，以及显式请求入口保持原语义。原最小 Job 预算、独立评测和权限边界继续验收；本机不运行测试/build/typecheck，不部署、不重跑历史生产任务、不做真实模型收益试验。
+2026-11-16 的 [ADR 0024](architecture/adr/0024-project-knowledge-batching-admission.md) 记录了已退役的批量整理契约。契约不代表 Actions 已通过或运行实例已修复。历史验收范围包括：少量来源积累、4 来源合批、24 小时等待与批次间隔、32 候选在 19 inputs 上限内装箱并保留放不下者、跨项目隔离、blocked/cancelled/无产出的 completed 连续两次停发、重启与治理 hash 变化不恢复、显式成功整理恢复、CAS 期间准入变化、未知提交去重、未来 retry 不造成热循环，以及 activity 与既有知识页状态。
 
-全部测试、构建、typecheck 仅在 GitHub Actions 执行。本轮静态核对 [package.json](../package.json) 与 [ci.yml](../.github/workflows/ci.yml)：`pnpm ci:unit:project-knowledge`、独立 `TEST_DATABASE_URL` 下的 `pnpm ci:integration:project-knowledge`、`pnpm ci:unit:web-facts` 已有工作流入口；新增 `collector`、[闭环合成记录](../apps/scheduler/src/domains/project-knowledge/closed-loop.integration.test.ts)、[activity](../apps/scheduler/src/domains/project-knowledge/activity.integration.test.ts)、[快照隔离](../apps/scheduler/src/job-creation.integration.test.ts)、[调度唤醒](../apps/scheduler/src/knowledge-wake.integration.test.ts) 和 [Web 交互](../apps/web/src/ProjectKnowledgeApi.test.ts) 回归已接线。[behavior-policy 独立单测](../apps/scheduler/src/domains/project-knowledge/behavior-policy.test.ts)覆盖允许 target comparator fail，以及 candidate 失败、安全任一 arm 失败、unexecuted、重复/缺项仍拒绝的边界。原候选的 Actions 证据见下文；同步 main 后的候选仍须独立验收，未合并、未部署。集成 helper 为每例创建临时数据库并套当前基线，不能指向业务默认数据库。历史记录中的通过结果不代表本轮最终 SHA 通过。
+旧采集链的反馈回归还包括：成功 Job 的 feedback-only 来源登记、精确 target/证据冻结、collector 积累/间隔/停发不可绕过。
+
+现行反馈回归须验证 recorded 结果无 work_ref/无新 work、原 Job 无整理权限不扩权，以及显式请求入口保持原语义。原最小 Job 预算、独立评测和权限边界仍须验收。文档核对不包含本机测试/build/typecheck、部署、历史生产任务重跑或真实模型收益试验。
+
+测试、构建和 typecheck 的工程验收以 GitHub Actions 为准。工作流入口见 [package.json](../package.json) 与 [ci.yml](../.github/workflows/ci.yml)：`pnpm ci:unit:project-knowledge`、独立 `TEST_DATABASE_URL` 下的 `pnpm ci:integration:project-knowledge`、`pnpm ci:unit:web-facts` 。`collector` 回归仅对应已退役的采集链。
+
+现有回归包括[闭环合成记录](../apps/scheduler/src/domains/project-knowledge/closed-loop.integration.test.ts)、[activity](../apps/scheduler/src/domains/project-knowledge/activity.integration.test.ts)、[快照隔离](../apps/scheduler/src/job-creation.integration.test.ts)、[调度唤醒](../apps/scheduler/src/knowledge-wake.integration.test.ts) 和 [Web 交互](../apps/web/src/ProjectKnowledgeApi.test.ts)。
+
+[behavior-policy 独立单测](../apps/scheduler/src/domains/project-knowledge/behavior-policy.test.ts) 覆盖允许 target comparator fail，以及 candidate 失败、安全任一 arm 失败、unexecuted、重复/缺项仍拒绝的边界。
+
+下文的 Actions 记录仅适用于对应提交，不证明其他候选已通过验收、已合并或已部署。集成 helper 为每例创建临时数据库并套当前基线，不能指向业务默认数据库。
 
 ### PR #1076 的候选验收记录（2026-11-12 核对）
 
-提交 `6d96df59119739becffd31a59696451167366af7` 的[主 CI](https://github.com/SummerSec/DeepSonar/actions/runs/43012390072)和 [Reverse 专项](https://github.com/SummerSec/DeepSonar/actions/runs/43012390067)已成功；包含工作区 typecheck/build、知识单元与 PostgreSQL 集成、Web 回归和适用运行时检查。collector 回归覆盖瞬态故障保留待处理资格、持久退避与重启后唤醒、恢复时并发仅创建一个 work、第三次失败明确终止及提交响应丢失先对账。闭环使用合成执行证据，不证明真实模型收益。
+提交 `6d96df59119739becffd31a59696451167366af7` 的[主 CI](https://github.com/SummerSec/DeepSonar/actions/runs/43012390072)和 [Reverse 专项](https://github.com/SummerSec/DeepSonar/actions/runs/43012390067)已成功；包含工作区 typecheck/build、知识单元与 PostgreSQL 集成、Web 回归和适用运行时检查。当时的 collector 回归覆盖瞬态故障保留待处理资格、持久退避与重启后唤醒、恢复时并发仅创建一个 work、第三次失败明确终止及提交响应丢失先对账。闭环使用合成执行证据，不证明真实模型收益。
 
-上述通过结果只属于该提交；本次同步 main 的 Pi 重试结算变更并解决文档冲突后，必须重新核对最终 head 的主 CI 和所有适用专项。本机仅静态复核与 `git diff --check`，不运行测试、构建或 typecheck，不合并 PR、不部署，也不做真实模型试验。
+上述通过结果只属于该提交；同步 main 的 Pi 重试结算变更并解决文档冲突后，必须重新核对最终 head 的主 CI 和所有适用专项。本机静态复核与 `git diff --check` 不能替代测试、构建或 typecheck，也不代表 PR 已合并、已部署或已做真实模型试验。
 
 早期分支曾由 v59 升为 v60，使用基线重建；当时已在独立 PostgreSQL 16 容器执行 `pnpm db:rebuild -- --plan` / `--apply`，验证备份可恢复为 v59、列交集回填保留项目记录且目标为 v60。生产部署、生产库重建和长期模型效果试验均应在单独授权的环境进行。
 
 ### 2026-10-21 审查验收边界
 
-本轮在 main `c5a1e7e0` 基础上复查 #756，补齐 create 候选的同身份修订与 PostgreSQL 回归；并发 Scheduler 领取、重建 Scheduler 实例后的未知效果停止及累计预算耗尽都有可复跑数据库断言。测试入口仍为上述知识集成脚本，并由常规 CI 调用。Reverse 真实 Job 验收夹具也必须先持久化 Skill 源 CAS 清单，再冻结全局和项目知识目录；直接插入旧形态快照会被运行时以 `JOB_SKILL_CATALOG_MISSING` 拒绝。数据库回归同时验证旧夹具拒绝与当前快照的搜索/拉取成功。
+在 main `c5a1e7e0` 基础上复查 #756，补齐 create 候选的同身份修订与 PostgreSQL 回归；并发 Scheduler 领取、重建 Scheduler 实例后的未知效果停止及累计预算耗尽都有可复跑数据库断言。测试入口仍为上述知识集成脚本，并由常规 CI 调用。Reverse 真实 Job 验收夹具也必须先持久化 Skill 源 CAS 清单，再冻结全局和项目知识目录；直接插入旧形态快照会被运行时以 `JOB_SKILL_CATALOG_MISSING` 拒绝。数据库回归同时验证旧夹具拒绝与当前快照的搜索/拉取成功。
 
 这些测试使用合成任务/评测记录，证明存储、状态转换和权限硬门；不证明 LLM 能正确生成、独立评测或审查方法。专用授权烟测的固定模型响应也只能证明 Dispatcher/OpenSandbox/Control API 授权链路。完整模型验收仍须保存任务 A 的 maker → case×arm trial → evaluator → reviewer → 激活，以及任务 B 的精确版本使用 → 失败反馈 → 同身份修订的 Job/Attempt/Receipt/Evidence、模型版本、用量和退出码。#752 已按用户明确不走真实模型验收的范围，以 #756 实现、隔离集成/重建测试和 CI 完成关闭；真实模型闭环与收益验证属于独立后续 #777，不重开或改写 #752 的完成条件。没有真实证据仍不得宣称生产模型效果已验收。
 
-本轮未调用付费模型、未接触业务数据。该最终试验需要独立空白 Linux Docker 主机、测试数据库、已准入不可变 runtime digest、仅测试用途的模型配置，以及明确的调用费用上限；凭据应通过已有 Model Gateway 配置，不能写入文档或证据。
+该次审查未调用付费模型、未接触业务数据。该最终试验需要独立空白 Linux Docker 主机、测试数据库、已准入不可变 runtime digest、仅测试用途的模型配置，以及明确的调用费用上限；凭据应通过已有 Model Gateway 配置，不能写入文档或证据。
 
 真实模型闭环的隔离驱动、预算限制与未完成验收说明见 [knowledge-live 准备入口](../agent-harness/knowledge-live/README.md)。该入口只经过离线验证；不代表已执行付费模型验收。
 
-历史上集成 #758 后知识基线为 v61；以下 v60/v61 重建记录不是当前集成版本或本轮验收，当前基线只认 [schema-version.ts](../apps/scheduler/src/schema-version.ts) 与 [schema.sql](../database/schema.sql)。当时 main v60 的凭据来源规则与 `rebuild --reset-role-identity` 显式确认保持不变，知识表没有复用凭据变更的版本号。
+历史上集成 #758 后知识基线为 v61；以下 v60/v61 重建记录不是当前集成版本或当前验收证据，当前基线只认 [schema-version.ts](../apps/scheduler/src/schema-version.ts) 与 [schema.sql](../database/schema.sql)。当时 main v60 的凭据来源规则与 `rebuild --reset-role-identity` 显式确认保持不变，知识表没有复用凭据变更的版本号。
 
-本次集成以 main `5b0d9b1f` 的实际 v60 SQL 在全新隔离 PostgreSQL 16 库建立基线，运行 v61 rebuild apply（保留 staging）后复制 63 张表，核对项目记录、显式全局 CLI/model 保留及 9 张知识表建立；迁移套件 22/22、知识集成 24/24 通过。未操作生产库。
+当时的集成测试以 main `5b0d9b1f` 的实际 v60 SQL 在全新隔离 PostgreSQL 16 库建立基线，运行 v61 rebuild apply（保留 staging）后复制 63 张表，核对项目记录、显式全局 CLI/model 保留及 9 张知识表建立；迁移套件 22/22、知识集成 24/24 通过。未操作生产库。
 
 ### #777 独立效果研究
 
@@ -269,7 +318,9 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 ## 积累与复用可见性
 
-`GET /projects/:id/knowledge/activity?limit=10&offset=0` 要求 `projects:read` 与严格项目 scope；分页默认 10、最多 50，拒绝未知字段，授权范围内项目不存在返回 404。保留 `summary`、工作 `items`、`next_offset` 和最多 10 条去重 `skipped_sources:[{job_id,reason,at}]`。错误原因仅返回安全已知码或通用提示，不返回来源正文、manifest、模型反馈正文和跨项目信息。机器入口见 [activity-routes.ts](../apps/scheduler/src/domains/project-knowledge/activity-routes.ts)、[activity.ts](../apps/scheduler/src/domains/project-knowledge/activity.ts)、[OpenAPI](../apps/scheduler/src/domains/project-knowledge/openapi.ts)和 [Web 契约](../apps/web/src/ProjectKnowledgeApi.ts)；本轮新字段的最终 SHA Actions 待验。
+`GET /projects/:id/knowledge/activity?limit=10&offset=0` 要求 `projects:read` 与严格项目 scope；分页默认 10、最多 50，拒绝未知字段，授权范围内项目不存在返回 404。保留 `summary`、工作 `items`、`next_offset` 和最多 10 条去重 `skipped_sources:[{job_id,reason,at}]`。错误原因仅返回安全已知码或通用提示，不返回来源正文、manifest、模型反馈正文和跨项目信息。
+
+接口实现与契约见 [activity-routes.ts](../apps/scheduler/src/domains/project-knowledge/activity-routes.ts)、[activity.ts](../apps/scheduler/src/domains/project-knowledge/activity.ts)、[OpenAPI](../apps/scheduler/src/domains/project-knowledge/openapi.ts)和 [Web 契约](../apps/web/src/ProjectKnowledgeApi.ts)。
 
 > **已下线字段**：活动接口不再返回顶层 `collection`（下列六态投影与表格只作历史记录）。只读 `backfill` 返回的 `history.collection` 是另一个字段，仅表达旧的来源处理结论（`collected` / `skipped` / `retired` / `none`），不要与这里的顶层 `collection` 混用。
 
@@ -300,19 +351,25 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 ### 故障退避、试验上下文与修订
 
-单条来源的永久拒绝只记录该来源的跳过，不吞掉同批正常来源。CAS/数据库准备的瞬态失败通过 `project_knowledge.source_collection_retry` 保存代次和下次时间，间隔 30 秒，最多 3 次；耗尽后明确跳过。这与项目级连续两个自动批次无产出的停发计数分开。既有 knowledge-wake 从持久审计恢复 retry，并与同一项目准入规则计算下一次时间，不因 retry 到期越过积累、冷却、繁忙或停发门；不另设轮询。失权、未知外部效果和预算耗尽不按瞬态重放，已创建/阻断的 work 不因此重建。
+以下为已退役的采集重试规则。单条来源的永久拒绝只记录该来源的跳过，不吞掉同批正常来源。CAS/数据库准备的瞬态失败通过 `project_knowledge.source_collection_retry` 保存代次和下次时间，间隔 30 秒，最多 3 次；耗尽后明确跳过。这与项目级连续两个自动批次无产出的停发计数分开。当时的 knowledge-wake 从持久审计恢复 retry，并与同一项目准入规则计算下一次时间，不因 retry 到期越过积累、冷却、繁忙或停发门；不另设轮询。失权、未知外部效果和预算耗尽不按瞬态重放，已创建/阻断的 work 不因此重建。
 
-自动采集产生治理引用后，原任务按既有 `TASK_DELETE_KNOWLEDGE_RETAINED` 守卫保留：清空历史的硬重试/删除可能被拒绝，不能为重跑而删除来源、工作或回执。后续执行使用保留历史的受治理入口或新任务；这一保留成本不能被“自动积累”隐藏。
+历史自动采集产生治理引用后，原任务按既有 `TASK_DELETE_KNOWLEDGE_RETAINED` 守卫保留：清空历史的硬重试/删除可能被拒绝，不能为重跑而删除来源、工作或回执。后续执行使用保留历史的受治理入口或新任务；这一保留成本不能被“自动积累”隐藏。
 
 trial 保留可信的 `deepsonar-control` 与专用执行 Skill，不携带评分答案。共存用例为各 arm 分配相同的平台授权中性 trace Memory；这是固定工程用例上下文，不是项目积累或模型收益。自动批次与 trial 清理业务扩展、角色环境与手工配置，只重新物化连接必需的 Provider 配置，并重新冻结 Runtime Profile/launch。资产型 Evidence 同时冻结原 Job 有权读取的真实资产版本字节，不能只给 maker 描述和 hash。
 
-实际 usage 的反馈先保存为记录，不逐 usage 另启自动 work；只有成功 Job 的合格来源经 collector 准入后，才在项目批次中冻结精确 usage/版本/hash、反馈 outcome/next_action/reason、target 基线及 evidence refs。反馈引用仍须属于原 Job/Attempt 并满足原项目/版本授权；不得复制跨项目来源正文或扩大原 grant。这些输入计入原 manifest 上限，放不下仍保留，不能另起 work 绕过限额或停发。修订 maker 继续读取绑定上一 proposal/revision/input_digest 的评测、审查意见和失败原因。普通 Job 启动时只获得有界的冻结知识数量与按需查询指引；不把知识正文或整目录默认注入。独立 Verify/Review、报告和治理 Job 不接收该复用指引。读取、模型反馈与真实质量收益继续分开报告。
+实际 usage 的反馈先保存为记录，不逐 usage 另启自动 work。
+
+旧批次规则（已退役）：只有成功 Job 的合格来源经 collector 准入后，才在项目批次中冻结精确 usage/版本/hash、反馈 outcome/next_action/reason、target 基线及 evidence refs。
+
+反馈引用仍须属于原 Job/Attempt 并满足原项目/版本授权；不得复制跨项目来源正文或扩大原 grant。旧批次中，这些输入计入原 manifest 上限，放不下仍保留，不能另起 work 绕过限额或停发。
+
+修订 maker 继续读取绑定上一 proposal/revision/input_digest 的评测、审查意见和失败原因。普通 Job 启动时只获得有界的冻结知识数量与按需查询指引；不把知识正文或整目录默认注入。独立 Verify/Review、报告和治理 Job 不接收该复用指引。读取、模型反馈与真实质量收益继续分开报告。
 
 ### 注意力成本
 
 | 行为 | 减少的人工负担 | 新增代价与约束 |
 | --- | --- | --- |
-| 有界自动采集 | 无需逐个成功 Job 手动整理；4 来源或 24 小时积累、24 小时间隔及两次无产出停发限制重复工作 | 小量来源需等待；32 候选装箱保持 19 inputs+governor，放不下者保留；累计预算、永久拒绝及瞬态退避不放宽，停发不随重启自动恢复 |
+| 有界自动采集（已退役） | 无需逐个成功 Job 手动整理；4 来源或 24 小时积累、24 小时间隔及两次无产出停发限制重复工作 | 小量来源需等待；32 候选装箱保持 19 inputs+governor，放不下者保留；累计预算、永久拒绝及瞬态退避不放宽，停发不随重启自动恢复 |
 | 知识页只保留知识与经验 | 不再让已退役的来源计数、整理进度和回执查询占用首屏 | 活动与历史查询接口仍在，知识页不渲染它们；无新增通知、设置或轮询 |
 | 独立试验与证据边界 | 避免人工把模型自述当收益或把来源数当产物数 | 每轮 12 个 trial 加 evaluator/reviewer 的成本，语义可比性仍需审查；注意力和质量收益未测量 |
 

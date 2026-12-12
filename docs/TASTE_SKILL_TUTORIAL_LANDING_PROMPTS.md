@@ -1,5 +1,6 @@
 # DeepSonar · Taste Skill 完整落地 Prompt
 
+> 状态：**历史素材**（对外教程站视觉与 Prompt 参考，非系统运行时或平台控制台规范）。
 > 来源 skill：[Leonxlnx/taste-skill](https://github.com/Leonxlnx/taste-skill)（`design-taste-frontend` v2）  
 > 用途：生成**对外教程 / 操作手册站**（非产品控制台 dashboard 重做）  
 > 日期：2026-08-02

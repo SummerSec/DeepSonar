@@ -11,11 +11,21 @@
 
 追加的 `de5a3e13818dd78ff0ca318c9169229155be1101` 修正首轮 checkpoint 4 处 typecheck 错误，[CI 41664255350](https://github.com/SummerSec/DeepSonar/actions/runs/41664255350)快检通过；`ca2e91e22a14426605832ef9929fd63bdfbc5f1d` 补独立数据库重试耗尽指标，[CI 41665015133](https://github.com/SummerSec/DeepSonar/actions/runs/41665015133)快检通过。这些均为 Draft，不含完整验收。
 
-修复分支已整合 #871/#873/#874 的 context/终态锁序、定向恢复 claim、精确 Attempt 续租、共享 prepare/cleanup 的失锁与 generation fence；PR 已转 Ready。`ff0ac08b` 的[完整 CI](https://github.com/SummerSec/DeepSonar/actions/runs/41678946927)实际通过 context/Attempt recovery PG 及全部受治理完成恢复 PG，包含真实 Reaper 的停止、两类 token 撤销、审计和 Canvas/Plan、迟到账本对账、微秒精度 CAS 与不可变负回执；整体 gate 随后因状态写入 inventory 未登记“未启动且过期的定向 Hub 取消”而失败。该专用 writer 已补清单，生产扫描不豁免。普通候选忙锁补槽已按分候选页独立事务补齐；相应真实 PG 回归已接源码入口，涵盖同锁持有期间的独立候选、跨页推进、首事务页故障整页回滚及后页失败保留前页已提交领取，新增行为尚待最终候选的实际运行。最终合并候选仍须重新核对完整核心与原生专项，旧 SHA 的局部成功不能替代最终验收。本地仅执行静态阅读、语法及 `git diff --check`，不运行 tests/build/typecheck/PG/Docker，不执行生产部署。
+修复分支已整合 #871/#873/#874 的 context/终态锁序、定向恢复 claim、精确 Attempt 续租、共享 prepare/cleanup 的失锁与 generation fence；PR 已转 Ready。
+
+`ff0ac08b` 的[完整 CI](https://github.com/SummerSec/DeepSonar/actions/runs/41678946927)实际通过 context/Attempt recovery PG 及全部受治理完成恢复 PG，包含真实 Reaper 的停止、两类 token 撤销、审计和 Canvas/Plan、迟到账本对账、微秒精度 CAS 与不可变负回执；整体 gate 随后因状态写入 inventory 未登记“未启动且过期的定向 Hub 取消”而失败。
+
+该专用 writer 已补清单，生产扫描不豁免。普通候选忙锁补槽已按分候选页独立事务补齐；相应真实 PG 回归已接源码入口，涵盖同锁持有期间的独立候选、跨页推进、首事务页故障整页回滚及后页失败保留前页已提交领取，新增行为尚待最终候选的实际运行。
+
+最终合并候选仍须重新核对完整核心与原生专项，旧 SHA 的局部成功不能替代最终验收。本地仅执行静态阅读、语法及 `git diff --check`，不运行 tests/build/typecheck/PG/Docker，不执行生产部署。
 
 ## #831 engineering acceptance (2026-11-01)
 
-[#831](https://github.com/SummerSec/DeepSonar/pull/831) 最终 PR head `9e70a74ee83261d70c2fa36eb57c66333f1334de` 与合并主线 `fdb55a01b1e02b5b9078586923a8d506ce5bb096` 各通过 26 个适用检查、六个 Actions 工作流。[主线核心 CI 41298113058](https://github.com/SummerSec/DeepSonar/actions/runs/41298113058) 包含真实 PostgreSQL/schema67 重建、PGDMP 备份/pg_restore 恢复、Plan v2 integration，以及 Pi OM budget/真实 SQL/HTTP 套件；#767/#775/#815/#819/#822 的本轮约定工程已收口。Finding 工程与暂缓质量的细分见[评估专题](<PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice>)。
+[#831](https://github.com/SummerSec/DeepSonar/pull/831) 最终 PR head `9e70a74ee83261d70c2fa36eb57c66333f1334de` 与合并主线 `fdb55a01b1e02b5b9078586923a8d506ce5bb096` 各通过 26 个适用检查、六个 Actions 工作流。
+
+[主线核心 CI 41298113058](https://github.com/SummerSec/DeepSonar/actions/runs/41298113058) 包含真实 PostgreSQL/schema67 重建、PGDMP 备份/pg_restore 恢复、Plan v2 integration，以及 Pi OM budget/真实 SQL/HTTP 套件；#767/#775/#815/#819/#822 的本轮约定工程已收口。
+
+Finding 工程与暂缓质量的细分见[评估专题](<PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice>)。
 
 该 SHA 是已验收工程基线，不代表后续 #838 修复、新的最终 main 或正式 Release 已通过。下文 2026-10-31 的本地、dirty replay、schema66 和 WIP 镜像记录保留原范围，不能追溯升级为最终 SHA 证据。独立质量及后续 Host 证书/CAS 晋升/公开强关系按[本轮范围](<../AGENTS.md#豁免范围>)暂缓，质量和模型成本收益保持 `unknown` / `not_evaluated`；全部新增测试、构建和验证只在 Actions 执行。
 
@@ -47,7 +57,11 @@
 
 操作员显式选择目标评审与 Plan 判据，不按索引自动映射，也不因 criteria_satisfied 自动完成。原 operator_attestation 与 verified Fact 路径保持有效；一旦绑定引用 goal_review，必须持续核验其来源、版本和有效性，不能在评审失效后静默退回无关联绑定。字段与来源规则见[Plan 关联](PLAN_GAP_PROJECTION.md#可选目标评审关联767)。
 
-当前 v2 执行要求授权用户先以 CAS 确定 objective、完成策略和显式有限预算；objective 内部 `v:1` 等字段只作读取 metadata，提交的 Plan 严格为 `v:2`，不能作为执行 fallback；模型只能修订路线。lifetime 任务、轮次、并发及无进展计数不因新路线或 objective revision 重置。依赖就绪检查成功且当前的 Attempt、语义来源/Artifact、实际留存字节与期望输出关联；这些是工程条件，不是语义满足证明。完成仍需全部当前正向操作员判据与完整读取，见 [ADR 0012](architecture/adr/0012-plan-v2-execution.md)。初始 L0/overview 只给有界 handle，`graph_query(kind=plan_objective)` 是完整 Job-scoped 且独立于已接受 Plan 的只读读取；返回 `items[0]` 完整持久 objective tuple，不提供 selectors、cross-scope、wholeGraph，预算或 input hash 不满足时如实失败。
+当前 v2 执行要求授权用户先以 CAS 确定 objective、完成策略和显式有限预算；objective 内部 `v:1` 等字段只作读取 metadata，提交的 Plan 严格为 `v:2`，不能作为执行 fallback；模型只能修订路线。
+
+lifetime 任务、轮次、并发及无进展计数不因新路线或 objective revision 重置。依赖就绪检查成功且当前的 Attempt、语义来源/Artifact、实际留存字节与期望输出关联；这些是工程条件，不是语义满足证明。
+
+完成仍需全部当前正向操作员判据与完整读取，见 [ADR 0012](architecture/adr/0012-plan-v2-execution.md)。初始 L0/overview 只给有界 handle，`graph_query(kind=plan_objective)` 是完整 Job-scoped 且独立于已接受 Plan 的只读读取；返回 `items[0]` 完整持久 objective tuple，不提供 selectors、cross-scope、wholeGraph，预算或 input hash 不满足时如实失败。
 
 ## 可离线收口与范围外
 
@@ -80,7 +94,11 @@
 
 ### 2026-10-31 v2 回放、bootstrap/terminal 与 schema rebuild 追加核验
 
-- **Plan v2 读取与回放。** 当前 Job 的 `graph_query(kind=plan_objective)` 已按上述边界独立于已接受 Plan 返回 `items[0]` 完整持久化目标 tuple；读取预算或 input hash 不满足时保留失败，不把部分响应当完整依据。bootstrap fixture 仅用该 HTTP 读取结果构造首个 v2 提案，并观测到恰好一个就绪 Worker，不将此 fixture 结果升格为所有 route 的协议约束。`C:\Users\sin\AppData\Local\Temp\deepsonar-work\parent-replay-status.json` 记录 normal → all7negative → normal 三次退出码均为 0；normal SQL/HTTP fixture 的 17 条 outcome/trace 全部匹配，7 种注入负例均完成并正确使 gate 失败。`artifacts/plan-replay/report.json` 虽为 `passed=true`/17 traces，但 provenance 是 dirty 的 `ba41a9f44e72e8aa8ccbb0ecba95e305645b52a7`，不是 HEAD `5619154f`，因此不能称为该 HEAD 的精确最终验收，也不是 17 个独立测试；当时组合 CI 仍待核对，后续 #831 工程验收见文首。
+- **Plan v2 读取与回放。** 当前 Job 的 `graph_query(kind=plan_objective)` 已按上述边界独立于已接受 Plan 返回 `items[0]` 完整持久化目标 tuple；读取预算或 input hash 不满足时保留失败，不把部分响应当完整依据。
+
+  bootstrap fixture 仅用该 HTTP 读取结果构造首个 v2 提案，并观测到恰好一个就绪 Worker，不将此 fixture 结果升格为所有 route 的协议约束。`C:\Users\sin\AppData\Local\Temp\deepsonar-work\parent-replay-status.json` 记录 normal → all7negative → normal 三次退出码均为 0；normal SQL/HTTP fixture 的 17 条 outcome/trace 全部匹配，7 种注入负例均完成并正确使 gate 失败。
+
+  `artifacts/plan-replay/report.json` 虽为 `passed=true`/17 traces，但 provenance 是 dirty 的 `ba41a9f44e72e8aa8ccbb0ecba95e305645b52a7`，不是 HEAD `5619154f`，因此不能称为该 HEAD 的精确最终验收，也不是 17 个独立测试；当时组合 CI 仍待核对，后续 #831 工程验收见文首。
 - **Bootstrap/terminal。** `C:\Users\sin\AppData\Local\Temp\deepsonar-work\terminal-bootstrap-regression.log` 为 12 passed、0 skipped，覆盖一个 bootstrap SQL fixture、普通 Hub 无新 v1 审计与 dependent execution/terminal rollback fixture、10 个 contract unit。已核验的 core `finalizeJob` 终态事务把 Job/model token、Control token、audit 和终态收口放在同一事务，终态后的实际 HTTP 请求断言 401；`gateway-token-revocation.ts` 复用调用方 Job 锁，不另取独立 Job 锁，也不吞掉失败。该结论不外推到所有 drain/Reaper 路径。
 - **Schema rebuild。** `C:\Users\sin\AppData\Local\Temp\deepsonar-work\rebuild-full.stdout.log` 与 `rebuild-status.json` 记录 19 passed、0 failed、0 skipped（日志完成时间 19:56），含固定历史 v62/v63/v64 dump/pg_restore 恢复及七张新 relation 表。主线程还实际执行 CLI plan/apply，基线 v65→v66，包含真实 `pg_dump` 和备份恢复；最后恢复原始 v65 与一个项目。本地镜像/版本准入证据见 [RPC 专题](PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)，最终组合 CI 与发布通道/平台证据另验。
 
@@ -141,7 +159,11 @@
 
 管理 Finding evidence-trace/详情诊断精确绑定 Artifact source_event 与来源 Attempt，在当前来源约束下使用宿主实际字节检查、exact URI 和共享 8MiB 预算，不用 manifest 声明冒充 observed。execution_assurance=not_attested；runtime_claim_structured 与 retained_bytes_verified 分离，runtime_proof=false，replay.kind=evidence_integrity_check。该修复不执行命令，不改 Verify/Plan/eligibility/历史。真正独立复现与攻击链未完成；Verify runtimeProof 仍 Agent 声明，knownness helper 未运行时接入，不是 novel 权威。前片通过数不作为本片证据，验收范围见[专题](EVIDENCE_TRACE.md)。
 
-证据追踪本片实际证据：真实 route/SQL 11/11（已含于 `ci:integration:verify-eligibility` 12/12），verify 单元 157 + authz 78 = 235，完整 build 通过；helper 真实 FS 3 项已计入 157。覆盖来源/范围/角色、共享预算、超量/非法引用、鉴权和历史不变，见[测试](../apps/scheduler/src/fact-evidence-trace.integration.test.ts)。最终 Scheduler TypeScript、docs 10/10 与 file-size 10/10 已通过；helper 已实测拒绝 Job 内外符号链接，仍为 3 项，不重复增加总数。宿主命令 receipt 是一种后续实现方案，不是原 issue 指定的必需机制；可复核攻击链与有来源范围/时间/适用性的 knownness 查验仅适用于对应高标准安全成果。未满足这些成果判据时不能推出 novel/eligible，不能把它们强加给所有工程任务。未改 Verify 判决 consumer，不把诊断完整性当独立复现。
+证据追踪本片实际证据：真实 route/SQL 11/11（已含于 `ci:integration:verify-eligibility` 12/12），verify 单元 157 + authz 78 = 235，完整 build 通过；helper 真实 FS 3 项已计入 157。
+
+覆盖来源/范围/角色、共享预算、超量/非法引用、鉴权和历史不变，见[测试](../apps/scheduler/src/fact-evidence-trace.integration.test.ts)。最终 Scheduler TypeScript、docs 10/10 与 file-size 10/10 已通过；helper 已实测拒绝 Job 内外符号链接，仍为 3 项，不重复增加总数。
+
+宿主命令 receipt 是一种后续实现方案，不是原 issue 指定的必需机制；可复核攻击链与有来源范围/时间/适用性的 knownness 查验仅适用于对应高标准安全成果。未满足这些成果判据时不能推出 novel/eligible，不能把它们强加给所有工程任务。未改 Verify 判决 consumer，不把诊断完整性当独立复现。
 
 
 ## 需求归属与停止扩张边界
