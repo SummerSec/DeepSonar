@@ -553,3 +553,22 @@ test("oversized overview metadata is rejected before writing graph authorization
   assert.deepEqual(store.snapshot(), before);
   assert.equal(live.size, 0);
 });
+
+test("#1543 graph_query exposes hub_decision_revision and accounts its bytes in budget", async () => {
+  const store = memoryStore(fixtureGraph());
+  store.loadHubDecisionRevision = async (canvasId, excludeJobId) => {
+    assert.equal(canvasId, CANVAS);
+    assert.equal(excludeJobId, JOB);
+    return "hrev:0123456789abcdef";
+  };
+  const result = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "overview" },
+    store,
+    maxCalls: 0,
+    maxBytes: 10_000,
+  });
+  assert.equal(result.hub_decision_revision, "hrev:0123456789abcdef");
+  assert.equal(store.snapshot().bytes, Buffer.byteLength(JSON.stringify(result), "utf8"));
+});

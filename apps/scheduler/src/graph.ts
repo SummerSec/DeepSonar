@@ -814,6 +814,7 @@ export interface HubIntent {
 
 export interface HubDecision {
   plan_basis?: PlanDecisionBasis;
+  expected_revision?: string;
   complete?: { from: string[]; description: string };
   intents?: HubIntent[];
   recovery?: import("@deepsonar/shared-types").CompletionRecoveryDecision;
@@ -929,6 +930,7 @@ export function parseHubDecisionPayload(
         };
 
   if (data.plan_basis) decision.plan_basis=data.plan_basis;
+  if (data.expected_revision) decision.expected_revision = data.expected_revision;
   if (referableIds !== undefined) assertHubDecisionReferableIds(decision, referableIds);
   return decision;
 }

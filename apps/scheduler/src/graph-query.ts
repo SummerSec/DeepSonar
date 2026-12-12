@@ -24,6 +24,7 @@ import {
   short,
 } from "./graph.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
+import { computeHubDecisionRevision } from "./domains/hub-orchestration/decision-revision.js";
 
 /** Immutable transport/projection boundary, independent of opt-in cumulative quotas. */
 export const GRAPH_QUERY_MAX_RESPONSE_BYTES = 512_000;
@@ -42,6 +43,7 @@ export interface GraphQueryResult {
   accepted: true;
   operation: "graph_query";
   kind: GraphQueryKind;
+  hub_decision_revision?: string;
   truncated: boolean;
   omitted: Record<string, number>;
   items: unknown[];
@@ -130,6 +132,7 @@ export interface GraphQueryStore {
     next_cursor?: string;
   }>;
   loadPlanGap?(jobId:string,canvasId:string,input:GraphQueryInput):Promise<ReturnType<typeof projectKind> & {plan_read:PlanReadProof}>;
+  loadHubDecisionRevision?(canvasId: string, excludeJobId?: string | null): Promise<string>;
   loadCanvas(canvasId: string): Promise<CanvasGraph>;
   loadState(jobId: string): Promise<GraphQueryState>;
   saveState(jobId: string, state: GraphQueryState): Promise<void>;
@@ -319,6 +322,7 @@ export const sqlGraphQueryStore: GraphQueryStore = {
     return projectPlanObjective(objective);
   },
   loadPlanGap: (jobId,canvasId,input)=>queryPlanGap(sql,jobId,canvasId,input),
+  loadHubDecisionRevision: (canvasId, excludeJobId) => computeHubDecisionRevision(sql, canvasId, excludeJobId),
   async loadCanvas(canvasId) {
     return loadCanvasGraph(canvasId);
   },
@@ -783,10 +787,14 @@ export async function executeGraphQuery(input: {
       .map((node) => node.id),
   );
   const referable = unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
+  const hubDecisionRevision = store.loadHubDecisionRevision
+    ? await store.loadHubDecisionRevision(input.canvasId, input.jobId)
+    : undefined;
   const result: GraphQueryResult = {
     accepted: true,
     operation: "graph_query",
     kind: parsed.data.kind,
+    ...(hubDecisionRevision ? { hub_decision_revision: hubDecisionRevision } : {}),
     truncated: projection.truncated,
     omitted: projection.omitted,
     items: projection.items,
