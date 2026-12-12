@@ -540,11 +540,16 @@ async function resolveAgentSnapshotForJobUnchecked(
   } catch (error) {
     throw new Error(error instanceof Error ? error.message : String(error));
   }
-  const sandboxOverride = parseSandboxLimitsOverride(cfg?.sandbox_limits_json);
-  if (!cfg?.project_id && Object.keys(sandboxOverride).length > 0) {
-    throw new Error("global RoleConfig cannot set sandbox resource overrides");
-  }
-  const sandboxLimits = resolveEffectiveSandboxLimits(sandboxOverride, config.runtime.sandboxLimits);
+  const globalSandboxOverride = parseSandboxLimitsOverride(globalCfg?.sandbox_limits_json);
+  const projectSandboxOverride = parseSandboxLimitsOverride(projectCfg?.sandbox_limits_json);
+  const sandboxLimits = resolveEffectiveSandboxLimits(
+    projectSandboxOverride,
+    config.runtime.sandboxLimits,
+    {
+      ceiling: config.runtime.sandboxMaxLimits,
+      globalOverride: globalSandboxOverride,
+    },
+  );
 
   const hubPiExtensionIds = Array.isArray(options?.piExtensionIds)
     ? options.piExtensionIds.map((id) => String(id).trim()).filter(Boolean)

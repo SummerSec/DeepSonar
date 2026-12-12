@@ -2,6 +2,7 @@ import { ProviderCredentialResolveError, resolveProviderCredentialForJob, type R
 import { parseProjectAgentAllowlist } from "./domains/project-agent-allowlist/policy.js";
 import {parseCredentialMasterKey, decryptCredentialWithKey} from "./credential-crypto.js";
 import { validatePreflightEnvironment, validateNativeProviderStructure } from "./platform-upgrade-preflight-environment.js";
+import { parsePlatformSandboxLimitsEnv } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 import { z } from "zod";
 import { AgentCliWriteSchema, FindingProtocolConfig, CURRENT_AGENT_CLIS } from "@deepsonar/shared-types";
 import { config, configInputErrors } from "./config.js";
@@ -133,6 +134,12 @@ export function validatePlatformUpgradeSnapshot(input: unknown): PreflightResult
     if (cfg.enabled_credential_ids !== undefined && cfg.default_credential_id && !ids.includes(cfg.default_credential_id)) block("DEFAULT_CREDENTIAL_OUTSIDE_ALLOWLIST", location + ".default_credential_id");
     if ((cfg.default_model_ref || cfg.fallback_model_refs?.length) && !cfg.default_credential_id) block("MODEL_REQUIRES_DEFAULT_CREDENTIAL", location + ".default_model_ref");
   });
+  const snapshotSandbox = parsePlatformSandboxLimitsEnv(snapshot.environment, { throwOnError: false });
+  const roleValidationPolicy = {
+    ...config.runtime,
+    sandboxLimits: snapshotSandbox.defaults,
+    sandboxMaxLimits: snapshotSandbox.max,
+  };
   snapshot.role_configs.forEach((row, i) => {
     const location = `role_configs[${i}]`;
     const role = roles.get(row.role_id);
@@ -148,7 +155,7 @@ export function validatePlatformUpgradeSnapshot(input: unknown): PreflightResult
     body.config_files = snapshot.role_config_files.filter((file) => file.role_config_id === row.id).map((file) => ({ path: file.path, content: file.content }));
     const parsed = RoleConfigPutBody.safeParse(body);
     if (!parsed.success) { block("INVALID_ROLE_CONFIG", location); return; }
-    check("INVALID_ROLE_CONFIG_VALUES", location, () => validateRoleConfigValues(parsed.data, row.project_id as string | null, role as { name: string; kind: "role" | "hub" | "system" }, config.runtime).error === null);
+    check("INVALID_ROLE_CONFIG_VALUES", location, () => validateRoleConfigValues(parsed.data, row.project_id as string | null, role as { name: string; kind: "role" | "hub" | "system" }, roleValidationPolicy).error === null);
     if (row.allow_model_catalog_passthrough === true) block("REMOVED_ROLE_AUTHORIZATION", location + ".allow_model_catalog_passthrough");
     if (parsed.data.runtime_image_key) {
       const image = snapshot.runtime_images.find((entry) => entry.image_key === parsed.data.runtime_image_key);

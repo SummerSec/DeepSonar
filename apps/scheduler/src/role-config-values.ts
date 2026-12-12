@@ -10,7 +10,11 @@ import { CONFIG_FILE_MAX_COUNT, CONFIG_FILE_MAX_BYTES, CONFIG_FILE_MAX_TOTAL, va
 export function validateRoleConfigValues(
   body: z.infer<typeof RoleConfigPutBody>, projectId: string | null,
   role: { name: string; kind: "role" | "hub" | "system" },
-  policy: { sandboxLimits: Parameters<typeof sandboxLimitsExceedPlatform>[1]; isEnvKeyAllowed: (key: string) => boolean },
+  policy: {
+    sandboxLimits: Parameters<typeof sandboxLimitsExceedPlatform>[1];
+    sandboxMaxLimits?: Parameters<typeof sandboxLimitsExceedPlatform>[1];
+    isEnvKeyAllowed: (key: string) => boolean;
+  },
 ): { error: string | null; error_code?: string } {
     if (projectId && body.runtime_image_key != null) {
       return { error: "项目 RoleConfig 不接受 runtime_image_key；运行镜像由平台目录与 Job 快照决定" };
@@ -21,13 +25,11 @@ export function validateRoleConfigValues(
     } catch (error) {
       return { error: error instanceof Error ? error.message : String(error) };
     }
-    if (!projectId && Object.keys(sandboxLimits).length > 0) {
-      return { error: "sandbox_limits numeric overrides are only allowed on project RoleConfigs" };
-    }
-    // #697 P0: project cannot raise any dimension above platform env defaults.
-    if (projectId && sandboxLimitsExceedPlatform(sandboxLimits, policy.sandboxLimits)) {
+    // #697 / #1534: 全局与项目 RoleConfig 均可在平台硬上限（DEEPSONAR_SANDBOX_MAX_*）内配置资源，越界统一拒绝。
+    const sandboxCeiling = policy.sandboxMaxLimits ?? policy.sandboxLimits;
+    if (sandboxLimitsExceedPlatform(sandboxLimits, sandboxCeiling)) {
       return {
-        error: "sandbox_limits 任一维度不得超过平台默认（DEEPSONAR_SANDBOX_*）；更高配额请调平台 env / 镜像地板",
+        error: "sandbox_limits 任一维度不得超过平台硬上限（DEEPSONAR_SANDBOX_MAX_*，未设置时等于 DEEPSONAR_SANDBOX_*）",
         error_code: SANDBOX_LIMITS_EXCEED_PLATFORM,
       };
     }
