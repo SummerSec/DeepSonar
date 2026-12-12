@@ -1,7 +1,24 @@
 import type { TrafficAuditProvisionConfig } from "@deepsonar/runtime-sandbox";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
+import { issueTrafficAuditIngestToken } from "./ingest-auth.js";
 import { freezeTrafficAuditPolicyForProject, openTrafficCaptureSession } from "./store.js";
+
+function resolveSidecarIngestBaseUrl(attemptId: string): string {
+  const candidates = [config.platformApi.sandboxUrl, config.gateway.sandboxUrl];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const origin = new URL(raw).origin;
+      if (origin && origin !== "null") {
+        return `${origin}/internal/traffic-audit/v1/attempts/${encodeURIComponent(attemptId)}`;
+      }
+    } catch {
+      // ignore invalid URL candidate
+    }
+  }
+  return `http://deepsonar-gateway-proxy:3100/internal/traffic-audit/v1/attempts/${encodeURIComponent(attemptId)}`;
+}
 
 /**
  * Resolve the project's traffic-audit policy for a single Attempt at provision time
@@ -51,6 +68,15 @@ export async function prepareAttemptTrafficAudit(input: {
       // ignore invalid optional URL
     }
   }
+  const { token: ingestToken } = issueTrafficAuditIngestToken({
+    projectId: input.projectId,
+    canvasId: input.canvasId,
+    jobId: input.jobId,
+    attemptId: input.attemptId,
+    agentInstanceId,
+    agentRole: input.agentRole,
+    maxBytes: frozen.max_bytes_per_attempt,
+  });
   return {
     enabled: true,
     allowTlsDecryption: frozen.allow_tls_decryption,
@@ -58,5 +84,7 @@ export async function prepareAttemptTrafficAudit(input: {
     platformHosts,
     agentInstanceId,
     agentRole: input.agentRole,
+    ingestUrl: resolveSidecarIngestBaseUrl(input.attemptId),
+    ingestToken,
   };
 }

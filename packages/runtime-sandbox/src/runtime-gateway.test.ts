@@ -358,6 +358,19 @@ test("#685 proxy script forwards only /gateway and /control/v1 over the Unix soc
 
   assert.deepEqual(await proxyRequest(port, "POST", "/gateway/v1/messages"), { status: 200, body: "upstream /gateway/v1/messages" });
   assert.deepEqual(await proxyRequest(port, "GET", "/control/v1/jobs/j1"), { status: 200, body: "upstream /control/v1/jobs/j1" });
+  const attemptId = "22222222-2222-4222-8222-222222222222";
+  assert.deepEqual(
+    await proxyRequest(port, "POST", `/internal/traffic-audit/v1/attempts/${attemptId}/attach`),
+    { status: 200, body: `upstream /internal/traffic-audit/v1/attempts/${attemptId}/attach` },
+  );
+  assert.deepEqual(
+    await proxyRequest(port, "POST", `/internal/traffic-audit/v1/attempts/${attemptId}/ingest`),
+    { status: 200, body: `upstream /internal/traffic-audit/v1/attempts/${attemptId}/ingest` },
+  );
+  // Non-POST or non-allowlisted internal traffic-audit paths stay locally rejected.
+  assert.equal((await proxyRequest(port, "GET", `/internal/traffic-audit/v1/attempts/${attemptId}/ingest`)).status, 404);
+  assert.equal((await proxyRequest(port, "POST", `/internal/traffic-audit/v1/attempts/not-a-uuid/ingest`)).status, 404);
+  assert.equal((await proxyRequest(port, "POST", `/internal/traffic-audit/v1/attempts/${attemptId}/other`)).status, 404);
   // Management API and arbitrary paths never reach Scheduler.
   assert.equal((await proxyRequest(port, "GET", "/api/v1/settings")).status, 404);
   assert.equal((await proxyRequest(port, "GET", "/health")).status, 404);
@@ -365,6 +378,8 @@ test("#685 proxy script forwards only /gateway and /control/v1 over the Unix soc
   assert.deepEqual(seen, [
     "POST /gateway/v1/messages host=scheduler.invalid:3100",
     "GET /control/v1/jobs/j1 host=scheduler.invalid:3100",
+    `POST /internal/traffic-audit/v1/attempts/${attemptId}/attach host=scheduler.invalid:3100`,
+    `POST /internal/traffic-audit/v1/attempts/${attemptId}/ingest host=scheduler.invalid:3100`,
   ]);
   // CONNECT tunnels are refused outright.
   const connectOutcome = await new Promise<string>((resolve) => {

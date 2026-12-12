@@ -16,6 +16,14 @@ import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { addonLineToIngest, captureAttemptAttached, readAddonBlob } from "./capture-ingest.js";
+import {
+  clearTrafficAuditIngestTokensForTests,
+  isTrafficAuditAttemptAttached,
+  issueTrafficAuditIngestToken,
+  markTrafficAuditAttemptAttached,
+  revokeTrafficAuditIngestToken,
+  verifyTrafficAuditIngestToken,
+} from "./ingest-auth.js";
 import type { TrafficEvidenceSummary } from "./store.js";
 
 test("capture attachment follows the attempt directory, not the record count", async () => {
@@ -201,4 +209,74 @@ test("Burp filter & search supports methods, status classes, MIME, extensions, r
   // Negative search excludes matching records
   const neg = evaluateBurpFilters(rec, payload, { negativeSearch: true, searchIn: ["resp_body"] }, compileSearchMatcher({ q: "rcpt_88219" }));
   assert.equal(neg.matched, false);
+});
+
+test("#1546 Phase 2 ingest token lease enforces per-attempt binding, attach tracking, and revocation", () => {
+  clearTrafficAuditIngestTokensForTests();
+  const attemptA = "22222222-2222-4222-8222-222222222222";
+  const attemptB = "33333333-3333-4333-8333-333333333333";
+  const issued = issueTrafficAuditIngestToken({
+    projectId: "11111111-1111-4111-8111-111111111111",
+    canvasId: "canvas-phase2",
+    jobId: "44444444-4444-4444-8444-444444444444",
+    attemptId: attemptA,
+    agentInstanceId: "audit:44444444:22222222",
+    agentRole: "audit",
+    maxBytes: 1024 * 1024,
+  });
+
+  assert.ok(issued.token.startsWith("ds_ta_"));
+  assert.equal(isTrafficAuditAttemptAttached(attemptA), false);
+  assert.ok(verifyTrafficAuditIngestToken(attemptA, `Bearer ${issued.token}`));
+  assert.equal(verifyTrafficAuditIngestToken(attemptA, "Bearer ds_ta_wrong"), null);
+  assert.equal(verifyTrafficAuditIngestToken(attemptB, `Bearer ${issued.token}`), null);
+
+  markTrafficAuditAttemptAttached(attemptA, 2);
+  assert.equal(isTrafficAuditAttemptAttached(attemptA), true);
+
+  assert.equal(revokeTrafficAuditIngestToken(attemptA), true);
+  assert.equal(verifyTrafficAuditIngestToken(attemptA, `Bearer ${issued.token}`), null);
+  assert.equal(isTrafficAuditAttemptAttached(attemptA), false);
+
+  // addonLineToIngest also maps dns_evidence and raw_payload from Phase 2 shipper batches
+  const parsed = addonLineToIngest({
+    seq: 7,
+    traffic_class: "dns",
+    protocol: "dns_udp",
+    capture_status: "complete",
+    target_host: "api.target.local",
+    target_port: 53,
+    dns_evidence: {
+      query_name: "api.target.local",
+      query_type: "A",
+      resolver: "1.1.1.1:53",
+      transport: "udp",
+      rcode: "NOERROR",
+      answers: ["203.0.113.55"],
+      encrypted: false,
+      error: null,
+    },
+    raw_payload: {
+      kind: "dns",
+      dns: {
+        query_name: "api.target.local",
+        query_type: "A",
+        resolver: "1.1.1.1:53",
+        transport: "udp",
+        rcode: "NOERROR",
+        answers: ["203.0.113.55"],
+        encrypted: false,
+        error: null,
+      },
+    },
+  }, {
+    projectId: "11111111-1111-4111-8111-111111111111",
+    canvasId: "canvas-phase2",
+    jobId: "44444444-4444-4444-8444-444444444444",
+    attemptId: attemptA,
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.dnsEvidence?.query_name, "api.target.local");
+  assert.deepEqual(parsed.dnsEvidence?.answers, ["203.0.113.55"]);
+  assert.equal(parsed.rawPayload?.kind, "dns");
 });
