@@ -28,7 +28,9 @@ C4Context
     Rel(release, registry, "发布经过构建与扫描的制品")
 ```
 
-图中的箭头表示受治理的调用方向。用户的浏览器只进入 Web 的管理面，Web 再通过 Scheduler API 读取或提交管理操作；浏览器不是执行者。Scheduler 使用 `gateway.ts` 的 Provider 适配和网关策略与模型提供方通信，使用目标授权适配器读取平台 authority 的只读判定，再使用运行时沙箱适配器与 OpenSandbox 的管理接口通信；目标 authority 不执行目标动作，模型响应也必须经过结构化事件和 Job-scoped Control API 才能形成内部事实。相关入口见 [`routes.ts`](../../apps/scheduler/src/routes.ts)、[`gateway.ts`](../../apps/scheduler/src/gateway.ts)、[`dispatcher.ts`](../../apps/scheduler/src/dispatcher.ts) 和 [`target-authorization`](../../apps/scheduler/src/domains/target-authorization/)。
+图中的箭头表示受治理的调用方向。用户的浏览器只进入 Web 的管理面，Web 再通过 Scheduler API 读取或提交管理操作；浏览器不是执行者。Scheduler 使用 `gateway.ts` 的 Provider 适配和网关策略与模型提供方通信，使用目标授权适配器读取平台 authority 的只读判定，再使用运行时沙箱适配器与 OpenSandbox 的管理接口通信；目标 authority 不执行目标动作，模型响应也必须经过结构化事件和 Job-scoped Control API 才能形成内部事实。
+
+相关入口见 [`routes.ts`](../../apps/scheduler/src/routes.ts)、[`gateway.ts`](../../apps/scheduler/src/gateway.ts)、[`dispatcher.ts`](../../apps/scheduler/src/dispatcher.ts) 和 [`target-authorization`](../../apps/scheduler/src/domains/target-authorization/)。
 
 ## 参与者和接口方向
 
@@ -45,7 +47,13 @@ C4Context
 
 ## 范围
 
-系统范围包括项目和权限、Canvas 图、Job/Attempt 生命周期、能力与 Skill 目录、角色/运行时快照、模型网关、目标授权只读适配、沙箱和设备租约、结构化 Control 事件、Artifact/Finding/Verify/Research/Report、Evidence、审计、镜像准入、Web 工作台以及这些边界的恢复和清理。四个可部署应用是 `apps/scheduler`、`apps/web`、`apps/image-admission` 和 `apps/device-broker`；共享协议和运行时实现位于三个 `packages` 包中，组件所有权见 [05 Building Blocks](05-building-blocks.md)。Plan v2 的用户目标、路线和执行投影属于 Scheduler/Canvas 范围，但仍沿用既有 Hub Intent、Job 和 Attempt 路径；Pi 观测记忆是显式 opt-in 的 Job/Session 上下文扩展，Gateway、凭据、归档脱敏和镜像准入仍属于同一 Scheduler 内核边界。
+系统范围包括：
+
+- **管理与权限**：项目和权限、Canvas 图、Job/Attempt 生命周期、能力与 Skill 目录、角色/运行时快照；
+- **执行与控制**：Model Gateway、目标授权只读适配、沙箱和设备租约、结构化 Control 事件；
+- **事实与交付**：Artifact、Finding、Verify、Research、Report、Evidence、审计、镜像准入、Web 工作台及上述边界的恢复与清理。
+
+四个可部署应用为 `apps/scheduler`、`apps/web`、`apps/image-admission` 和 `apps/device-broker`；共享协议和运行时实现位于三个 `packages/` 包中，组件所有权见 [05 构建块与所有权](05-building-blocks.md)。Plan v2 的用户目标、路线和执行投影属于 Scheduler/Canvas 范围，沿用既有 Hub Intent、Job 和 Attempt 路径；Pi 观测记忆是显式 opt-in 的 Job/Session 上下文扩展，Gateway、凭据、归档脱敏和镜像准入仍属于同一 Scheduler 内核边界。
 
 系统范围之外的是模型内部推理、第三方 Provider 的可用性承诺、目标 authority 对外部目标真实可写性的承诺、OpenSandbox 或设备本身的硬件安全、Registry 内容、GitHub/CI Release 服务的发布流程，以及尚未实现的 Plane 集成。image-admission、Scheduler 的目录/快照/准入、平台版本只读发现和本地报告投影仍在系统范围内；系统会对外部效果做认证、超时、审计、准入和对账，但不能把外部系统的行为宣称为本地事实。
 

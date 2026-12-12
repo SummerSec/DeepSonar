@@ -1,6 +1,6 @@
 # 任务收尾的项目知识与 Skill 沉淀
 
-> 状态：设计提案，待评审
+> 状态：**历史设计稿**（任务会话收尾显式沉淀主路径已落地，现行契约以 [项目知识专题](../../PROJECT_KNOWLEDGE.md#任务会话收尾1197) 为准）。
 > 日期：2026-11-21
 > 范围：DeepSonar 任务画布、现有 Agent 会话、Scheduler 与项目知识治理
 > 跟踪：[Issue #1197](https://github.com/SummerSec/DeepSonar/issues/1197)

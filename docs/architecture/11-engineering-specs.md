@@ -108,12 +108,20 @@ APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../a
 - 未设置有限 `job_token_max_requests` 时保持 unlimited；仅显式有限总额才要求 `total_requests`、`main_requests`、`background_requests` 正整数分配且总额匹配，禁止百分比或隐式预留。可选后台 request/token cap 只能进一步收紧。请求总额与 token/memory usage 是不同账本维度；并发占额、失败/取消、pending/unknown 和未知外部效果按真实效果结算，不能按零返还或自动重放；已知 quota/not-started 可见降级，权限、协议、integrity、snapshot 和 unknown effect 硬失败。
 - wrapper 已隔离扩展私有配置并收紧输出。recall、OM ledger、compaction fold、session/raw archive 和大 RPC 副本按边界做有界投影/脱敏；历史 session preview/raw download 已在全局 job-control 路径于预览截断/下载发送前按 Pi header/manifest 脱敏，immutable archive metadata 保持不变，projection bytes/SHA/Content-Digest 单独报告。memory 只服务上下文治理，不是 Fact/Evidence/Artifact/Finding/报告 authority，不产生跨 Job 读取路径。详见 [RPC 专题](../PI_OBSERVATIONAL_MEMORY_RPC.md)。
 
-2026-10-31 主线程已完成实际本地 base 镜像构建、canonical Pi/OM/生产 wrapper 的真实 RPC、独立生产内容 guard 的 Docker 正负例及封装/版本准入/适配器回归，集中证据见 [RPC 专题](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。历史 Session HTTP 脱敏、Gateway 已知请求前 transport 的持久零用量结算及 provider 防冒充也已通过，见 [Gateway 专题](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)与[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。最初被旧异步断言中断的组合脚本不能计作通过；后续适配器与实际 Docker RPC 的分别重跑才是通过依据。本地 image ID 不能充当发布 manifest/catalog digest；本轮工程已随 [#831 在 fdb55a01 主线 Actions 验收](<../TASK_DISPATCH_ACCEPTANCE.md#831-engineering-acceptance-2026-11-01>)，后续修复 SHA 与正式发布通道/平台仍另验，质量与成本收益保持 `unknown`。
+2026-10-31 主线程已完成实际本地 base 镜像构建、canonical Pi/OM/生产 wrapper 的真实 RPC、独立生产内容 guard 的 Docker 正负例及封装/版本准入/适配器回归，集中证据见 [RPC 专题](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。
+
+历史 Session HTTP 脱敏、Gateway 已知请求前 transport 的持久零用量结算及 provider 防冒充也已通过，见 [Gateway 专题](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)与[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
+
+最初被旧异步断言中断的组合脚本不能计作通过；后续适配器与实际 Docker RPC 的分别重跑才是通过依据。本地 image ID 不能充当发布 manifest/catalog digest；本轮工程已随 [#831 在 fdb55a01 主线 Actions 验收](<../TASK_DISPATCH_ACCEPTANCE.md#831-engineering-acceptance-2026-11-01>)，后续修复 SHA 与正式发布通道/平台仍另验，质量与成本收益保持 `unknown`。
 
 ### 3.5 可信目标授权、Plan v2 与资格/关系 authority
 
 - 目标授权是 Scheduler-owned 的只读协议：authority/action/prerequisite/scope/revision/freshness/binding 由可信适配器返回，secret 只来自 host/platform 配置；客户端字段、模板或公开凭据 metadata 不能证明外部写权限。中心继承和每次 dispatch/rerun 的 live check 必须保留，最新 grant 无效时不得回退旧 grant；`target_authorization_grant_invalid` 属于不可重试的 fail-closed 路径。
-- 新写入和执行只接受 Plan v2；v1 仅作历史读取。Plan 绑定用户目标的 human CAS、有限 lifetime reroute、执行路线 CAS 和既有 Hub Intent channel；调度保留 Attempt、Evidence bytes、provenance 和 output associations。`PlanResult`/`done` 只能是模型提案或持久接纳，不拥有 semantic completion authority；pending/unknown effect 禁止自动 replay。2026-10-31 已物理删除 `applyHubPlanAdapter`、`persistPlanAudit`、side-effect writer 及纯 legacy `adapt*` helpers/types/exports；普通 HubIntent 仍走原 handler，不制造新的 v1 `plan_protocol` 或 audit，immutable v1（含 `hub_intent_adapter`）仅供历史读取。根本地 replay 已完成 normal→all7negative→normal 三次退出 0，当前 v2 单一 SQL/HTTP fixture 的 17 个 outcomes/traces 与七个注入故障门禁匹配；artifact report provenance 为 dirty 的非 HEAD 提交，不能作为精确 HEAD 最终验收；后续 #831 工程 Actions 验收见上述摘要，不改写这些历史报告。
+- 新写入和执行只接受 Plan v2；v1 仅作历史读取。Plan 绑定用户目标的 human CAS、有限 lifetime reroute、执行路线 CAS 和既有 Hub Intent channel；调度保留 Attempt、Evidence bytes、provenance 和 output associations。
+
+  `PlanResult`/`done` 只能是模型提案或持久接纳，不拥有 semantic completion authority；pending/unknown effect 禁止自动 replay。2026-10-31 已物理删除 `applyHubPlanAdapter`、`persistPlanAudit`、side-effect writer 及纯 legacy `adapt*` helpers/types/exports；普通 HubIntent 仍走原 handler，不制造新的 v1 `plan_protocol` 或 audit，immutable v1（含 `hub_intent_adapter`）仅供历史读取。
+
+  根本地 replay 已完成 normal→all7negative→normal 三次退出 0，当前 v2 单一 SQL/HTTP fixture 的 17 个 outcomes/traces 与七个注入故障门禁匹配；artifact report provenance 为 dirty 的非 HEAD 提交，不能作为精确 HEAD 最终验收；后续 #831 工程 Actions 验收见上述摘要，不改写这些历史报告。
 - #819 的 identity source/mapping 使用操作员认证、immutable manifest、revision/mapping CAS、freshness/revocation/invalidation 和 durable worker；当前强关系必须保持未发布/质量未评估，且不把 operator attestation 写成已认证的外部 inventory authenticity。#822 的程序资格只接受认证操作员的 append-only material/review，资格是 Finding/Verify/Evidence 的只读投影，不改变 Verify、不授予执行权限。
 
 ## 4. 测试分层与实际接线
@@ -138,27 +146,63 @@ APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../a
 
 探测只把 `ENOENT` 视为未安装；已安装但启动失败、被信号终止或未执行探测命令均报错，CI 缺少 PowerShell 也失败，不以跳过或重试掩盖问题。[真实进程回归](../../deploy/powershell-test-host.test.mjs)覆盖并行缓存隔离、损坏继承缓存、退出码/输入/超时和探测错误，接入 `ci:unit:deploy-ps1`（Draft 定向检查及完整 `gate-contract`）。损坏缓存的对照输出用于机制诊断，不要求上游永远保持崩溃；历史运行器未留存缓存，不能仅凭相同错误认定历史文件已损坏。最终提交的 Actions 结果单独验收。
 
+### CI 路由和分片
+
 当前 CI 在单 workflow 内分类 PR：只有新增/修改且位于 [明确文件白名单](../../agent-harness/classify-ci-changes.mjs) 内的纯文本文件可跳过核心重活；不按 Markdown 后缀或 docs/skills 目录前缀放行。运行时手册、Skill、提示、配置、未知路径、混合改动、删除及重命名不能获得 docs-only。分类器使用 NUL 分隔的 Git diff 保留文件名身份。文档保鲜与 `pnpm ci:unit:ci-routing` 始终执行，ci-summary 验证分类结果、文档与每个应运行 job，失败、取消或意外跳过不能通过。分类失败/缺失输出不允许走文档路径；已触发的 push 与 workflow_dispatch 强制 full。
 
-#961 的 Chrome Fuzz ARM build/native smoke 使用同一[运行计划](../../agent-harness/ci-run-plan.mjs)：tiered Ready PR 只有全部路径属于已核对的非镜像业务输入或原文档白名单时才可跳过 ARM 两项，其他核心检查照常运行。Chrome 专项、base 构建输入、路由自身、未知路径、空 diff、缺失专项路径与分析失败均保守必跑；改名同时核对源和目标。`ci-summary` 只接受计划 `required` 对应两项 success、或计划 `skipped` 对应两项 skipped，缺失/非法输出及失败/取消都拒绝。main push、手动运行和 `CI_PR_MODE=full` 保留完整 ARM 验收；V8 分层缓存与可比性能样本仍在 #961 跟踪，不能以路由接线宣称已提速。
+议题 #961 的 Chrome Fuzz ARM build/native smoke 使用同一[运行计划](../../agent-harness/ci-run-plan.mjs)：tiered Ready PR 只有全部路径属于已核对的非镜像业务输入或原文档白名单时才可跳过 ARM 两项，其他核心检查照常运行。Chrome 专项、base 构建输入、路由自身、未知路径、空 diff、缺失专项路径与分析失败均保守必跑；改名同时核对源和目标。`ci-summary` 只接受计划 `required` 对应两项 success、或计划 `skipped` 对应两项 skipped，缺失/非法输出及失败/取消都拒绝。main push、手动运行和 `CI_PR_MODE=full` 保留完整 ARM 验收；V8 分层缓存与可比性能样本仍在 #961 跟踪，不能以路由接线宣称已提速。
 
-#825 的 Web 构建使用[独立 build 配置](../../apps/web/tsconfig.build.json)隔离测试文件，入口见 [package.json](../../apps/web/package.json)；测试仍由各自 CI suite 执行，不能把排除测试编译解释为行为测试通过。Management Skill API 等代码或技能修改不因 Markdown 后缀自动获得 docs-only 分类。
+议题 #825 的 Web 构建使用[独立 build 配置](../../apps/web/tsconfig.build.json)隔离测试文件，入口见 [package.json](../../apps/web/package.json)；测试仍由各自 CI suite 执行，不能把排除测试编译解释为行为测试通过。Management Skill API 等代码或技能修改不因 Markdown 后缀自动获得 docs-only 分类。
 
 合并到 `main` 的 push 对文档路径使用 `paths-ignore`，所以纯文档变更是否触发主干 CI 不能靠经验推断，必要时按发布硬门手动补跑并核对 SHA。
 
-`ci` 的 `gate` 为五个有界并行分片（#972/#992，2026-11-07）：`gate-contract`（无服务单测/契约）、`gate-runtime`（运行时/锁版本 SDK/executor 单测；两片均不声明 `services.postgres`）、`gate-db-core` / `gate-db-domain`（各自独立 PostgreSQL 服务与库）、`gate-e2e`（scheduler 3100/3101 与同库 `setval` 竞态相关的启动/端到端冒烟必须同片）。每片独立 `needs: changes`、独立 `install`/`typecheck`/`build` 生命周期，不复用跨提交结果；`ci-summary` 用 `EXPECTED_GATE_SHARDS` 显式期望矩阵逐片要求 `success`，缺片、取消、超时、失败或结果值未知一律拒绝。原 `gate` 的每个 `ci:*` 套件必须恰好归属一片，覆盖率由 [`gate-shards.test.mjs`](../../agent-harness/gate-shards.test.mjs) 断言；改 gate 步骤必须同步该清单，不能靠删测试或放宽门禁达标。
+`ci` 的 `gate` 为五个有界并行分片（#972/#992，2026-11-07）：`gate-contract`（无服务单测/契约）、`gate-runtime`（运行时/锁版本 SDK/executor 单测；两片均不声明 `services.postgres`）、`gate-db-core` / `gate-db-domain`（各自独立 PostgreSQL 服务与库）、`gate-e2e`（scheduler 3100/3101 与同库 `setval` 竞态相关的启动/端到端冒烟必须同片）。
 
-运行计划必须自解释（#992）：`ci-run-plan.mjs` 把同一份判定写入 `GITHUB_STEP_SUMMARY`，包含模式、计划状态、`base → head`、实际 checkout commit/tree、事件、Draft 状态、`CI_PR_MODE` 原值、分类器结果、Git change status/路径、白名单之外的首条命中、是否 tiered、Chrome Fuzz ARM 是否必跑、Reverse 实际执行与跳过的子套件，以及**每条 reason 的人读说明**。路径展示有界，省略数量可见，实际判定始终使用完整 diff；文件名不能注入 summary 标记。#994 的 `CHANGELOG.md` + `docs/PI_RPC_PAYLOAD_LIMITS.md` 已纳入精确白名单回归，混合未知文档/Skill/运行时/路由、删除、改名和分析失败保持 fail closed，不放行目录或扩展名。#1221 及后续白名单评审明确了文档快车道边界：根目录 `AGENTS.md` / `DESIGN.md` / `README.md` / `CHANGELOG.md` / `LICENSE` / `THIRD_PARTY_NOTICES.md` 与已逐份核对无构建/打包/运行时/非文档测试消费方的 `docs/` 专题文档采用显式白名单，外加三个受控单层目录规则——`docs/superpowers/plans/`、`docs/superpowers/specs/`（ASCII 名、必须 `.md`、无子目录、无前导点）与 `docs/architecture/adr/` 下的 4 位编号 ADR（`[0-9]{4}-[a-z0-9-]+\.md`）。`docs/DEPRECATIONS.md` 刻意排除在白名单之外（`agent-harness/retired-runtime-cleanup.test.mjs` 会在 `gate-db-domain` 提取其中的 SQL 并在 PostgreSQL 集成测试中执行）；根目录 `CLAUDE.md`（Git 符号链接）、`skills/**`、`.agents/skills/**`、`docs/brand/**`、`docs/evidence/**`、`database/README.md` 与 `deploy/*.md` 也保持排除。上述三条目录规则也会匹配未来符合命名的文件，而非逐份预审；因此一旦为其中任何文档新增打包、运行时或非文档快车道测试消费方，必须在同一 PR 收紧快车道规则并补充反例测试，证明该文档的纯改动会回到完整门禁。删除/改名/复制/类型变更仍在更早分支 fail closed，`docs-freshness`（含共享对外文案守卫，覆盖 `AGENTS.md`、`DESIGN.md`、`README.md` 与 `docs/**/*.md`）与 `pnpm ci:unit:ci-routing` 在文档快车道照常执行，因此原有检查不减，schema/版本字面量、链接、对外文案与分支策略引用仍受机检。放行前还要求 Git blob 模式是普通文件：新增与修改的新模式必须是 `100644`，修改同时核对旧模式，符号链接（`120000`）、子模块（`160000`）与缺失模式一律转完整检查（分类入口与 `ci-run-plan.mjs` 共用 `parseGitDiffRecords` 的同一份解析与校验；`ci-run-plan.mjs` 自己读 diff 时同样使用 `git diff --raw -z --find-renames`，不再用不带模式的 `--name-status`——否则真实工作流拿不到文件模式，普通 Markdown 会一直回退全量，快车道等于没生效）。对外主题 id 残留守卫也共享到 `docs-freshness`（`agent-harness/doc-copy-guard.mjs`），不再只挂在重型 Web gate。未登记的新 reason 会原样打印（`未登记原因：<token>`），不会因为没写文案就被吞掉；reason 为空时明确写「按 fail closed 处理」而不是暗示干净跳过。仓库变量 `CI_PR_MODE` 当前为 `tiered`（2026-11-07 核对），即 PR 按影响范围收窄、`main` 与手动运行保持全量；变量未设置、非法或为 `full` 时回退完整 PR 验收。
+每片独立 `needs: changes`、独立 `install`/`typecheck`/`build` 生命周期，不复用跨提交结果；`ci-summary` 用 `EXPECTED_GATE_SHARDS` 显式期望矩阵逐片要求 `success`，缺片、取消、超时、失败或结果值未知一律拒绝。
 
-#995 补齐 Reverse 的触发前提（2026-11-07）：[工作流](../../.github/workflows/reverse-runtime.yml) 的 PR 与 push@main 路径过滤均覆盖 `ci-run-plan.mjs`、`classify-ci-changes.mjs` 及共用的 `path-match.mjs`；[输入覆盖回归](../../agent-harness/reverse-suite-plan.test.mjs) 对 shared、routing 和 suite 输入一视同仁，不再豁免路由文件。该回归在核心 `docs-freshness` 执行，不依赖 Reverse 已启动；任一事件漏掉路由输入会阻断核心检查。联动回归覆盖纯路由/混合文档、删除/双向改名和同 SHA Draft→Ready，不扩大无关文档或 Web 路径的触发。`ci-summary` 仍只聚合本工作流，Reverse 实际执行结果由 `reverse-runtime-acceptance` 核对；触发覆盖回归不冒充跨工作流结果聚合，合并前仍须核对最新候选的全部适用检查。
+原 `gate` 的每个 `ci:*` 套件必须恰好归属一片，覆盖率由 [`gate-shards.test.mjs`](../../agent-harness/gate-shards.test.mjs) 断言；改 gate 步骤必须同步该清单，不能靠删测试或放宽门禁达标。
+
+### 运行计划和纯文档白名单
+
+运行计划必须自解释（#992）：`ci-run-plan.mjs` 把同一份判定写入 `GITHUB_STEP_SUMMARY`，包含模式、计划状态、`base → head`、实际 checkout commit/tree、事件、Draft 状态、`CI_PR_MODE` 原值、分类器结果、Git change status/路径、白名单之外的首条命中、是否 tiered、Chrome Fuzz ARM 是否必跑、Reverse 实际执行与跳过的子套件，以及**每条 reason 的人读说明**。
+
+路径展示有界，省略数量可见，实际判定始终使用完整 diff；文件名不能注入 summary 标记。#994 的 `CHANGELOG.md` + `docs/PI_RPC_PAYLOAD_LIMITS.md` 已纳入精确白名单回归，混合未知文档/Skill/运行时/路由、删除、改名和分析失败保持 fail closed，不放行目录或扩展名。
+
+#1221 及后续白名单评审明确了文档快车道边界：根目录 `AGENTS.md` / `DESIGN.md` / `README.md` / `CHANGELOG.md` / `LICENSE` / `THIRD_PARTY_NOTICES.md` 与已逐份核对无构建/打包/运行时/非文档测试消费方的 `docs/` 专题文档采用显式白名单，外加三个受控单层目录规则——`docs/superpowers/plans/`、`docs/superpowers/specs/`（ASCII 名、必须 `.md`、无子目录、无前导点）与 `docs/architecture/adr/` 下的 4 位编号 ADR（`[0-9]{4}-[a-z0-9-]+\.md`）。
+
+`docs/DEPRECATIONS.md` 刻意排除在白名单之外（`agent-harness/retired-runtime-cleanup.test.mjs` 会在 `gate-db-domain` 提取其中的 SQL 并在 PostgreSQL 集成测试中执行）；根目录 `CLAUDE.md`（Git 符号链接）、`skills/**`、`.agents/skills/**`、`docs/brand/**`、`docs/evidence/**`、`database/README.md` 与 `deploy/*.md` 也保持排除。
+
+上述三条目录规则也会匹配未来符合命名的文件，而非逐份预审；因此一旦为其中任何文档新增打包、运行时或非文档快车道测试消费方，必须在同一 PR 收紧快车道规则并补充反例测试，证明该文档的纯改动会回到完整门禁。删除/改名/复制/类型变更仍在更早分支 fail closed，`docs-freshness`（含共享对外文案守卫，覆盖 `AGENTS.md`、`DESIGN.md`、`README.md` 与 `docs/**/*.md`）与 `pnpm ci:unit:ci-routing` 在文档快车道照常执行，因此原有检查不减，schema/版本字面量、链接、对外文案与分支策略引用仍受机检。
+
+放行前还要求 Git blob 模式是普通文件：新增与修改的新模式必须是 `100644`，修改同时核对旧模式，符号链接（`120000`）、子模块（`160000`）与缺失模式一律转完整检查（分类入口与 `ci-run-plan.mjs` 共用 `parseGitDiffRecords` 的同一份解析与校验；`ci-run-plan.mjs` 自己读 diff 时同样使用 `git diff --raw -z --find-renames`，不再用不带模式的 `--name-status`——否则真实工作流拿不到文件模式，普通 Markdown 会一直回退全量，快车道等于没生效）。
+
+对外主题 id 残留守卫也共享到 `docs-freshness`（`agent-harness/doc-copy-guard.mjs`），不再只挂在重型 Web gate。未登记的新 reason 会原样打印（`未登记原因：<token>`），不会因为没写文案就被吞掉；reason 为空时明确写「按 fail closed 处理」而不是暗示干净跳过。
+
+仓库变量 `CI_PR_MODE` 当前为 `tiered`（2026-11-07 核对），即 PR 按影响范围收窄、`main` 与手动运行保持全量；变量未设置、非法或为 `full` 时回退完整 PR 验收。
+
+### 专项工作流和失败重跑
+
+议题 #995 补齐 Reverse 的触发前提（2026-11-07）：[工作流](../../.github/workflows/reverse-runtime.yml) 的 PR 与 push@main 路径过滤均覆盖 `ci-run-plan.mjs`、`classify-ci-changes.mjs` 及共用的 `path-match.mjs`；[输入覆盖回归](../../agent-harness/reverse-suite-plan.test.mjs) 对 shared、routing 和 suite 输入一视同仁，不再豁免路由文件。
+
+该回归在核心 `docs-freshness` 执行，不依赖 Reverse 已启动；任一事件漏掉路由输入会阻断核心检查。联动回归覆盖纯路由/混合文档、删除/双向改名和同 SHA Draft→Ready，不扩大无关文档或 Web 路径的触发。
+
+`ci-summary` 仍只聚合本工作流，Reverse 实际执行结果由 `reverse-runtime-acceptance` 核对；触发覆盖回归不冒充跨工作流结果聚合，合并前仍须核对最新候选的全部适用检查。
 
 失败重跑的粒度是 **job 而不是 step**：GitHub 的 “Re-run failed jobs” 会整段重跑该 job 的步骤，相关下游也会重跑，不存在从失败 step 原地续跑。所以降低重试成本的杠杆是把昂贵的独立套件拆成可单独重跑的 job（各自保持 DB/端口/服务/文件隔离），以及在同一 run、同 SHA、同平台与输入身份下复用准备产物；**不得**跨提交复用「测试已通过」的结论。`ci-summary` 与 `reverse-runtime-acceptance` 始终核对计划与实际结果，失败、取消、缺片或应跑误跳过都不放行——跳过判定只缩小范围，不放宽门禁。
 
-#992 的失败隔离实证入口是现有 `ci` 手动运行的 `isolation_probe`（默认关闭，2026-11-07）：只有手动且第一次 attempt 才在 `gate-runtime` 完成真实套件后故意失败；PR/main 不注入故障。[真实运行](https://github.com/SummerSec/DeepSonar/actions/runs/42387980272)的第一轮仅 runtime 探针与汇总失败，其余独立分片成功；原生 `--failed` 第二轮成功。GitHub 会为保留的成功结果生成新 job ID/attempt，必须比较原执行时间、runner 与步骤，不能以 ID 未变作为证明。详见 [#992 验收记录](../CI_COST_ACCEPTANCE_992.md)；同形文档三组对照已完成，最终实现以最新候选的完整检查验收，不把结构拆分推导为性能收益。诊断开关不绕过测试、权限或结果检查，也不提供任意 step 续跑。
+议题 #992 的失败隔离实证入口是现有 `ci` 手动运行的 `isolation_probe`（默认关闭，2026-11-07）：只有手动且第一次 attempt 才在 `gate-runtime` 完成真实套件后故意失败；PR/main 不注入故障。[真实运行](https://github.com/SummerSec/DeepSonar/actions/runs/42387980272)的第一轮仅 runtime 探针与汇总失败，其余独立分片成功；原生 `--failed` 第二轮成功。GitHub 会为保留的成功结果生成新 job ID/attempt，必须比较原执行时间、runner 与步骤，不能以 ID 未变作为证明。详见 [#992 验收记录](../CI_COST_ACCEPTANCE_992.md)；同形文档三组对照已完成，最终实现以最新候选的完整检查验收，不把结构拆分推导为性能收益。诊断开关不绕过测试、权限或结果检查，也不提供任意 step 续跑。
 
-#992 进一步核对 base 的直接 COPY 输入及工作流实际构建的两个 Dockerfile：专用 Reverse 镜像只需 REA，精确审定的其他派生镜像不触发本工作流原生重活，未知 Dockerfile、shared/routing/锁文件仍全跑；base 内 DSH installer 与 OM 治理代码不能漏掉共享消费。核心与 Reverse 汇总通过 [只读观测器](../../agent-harness/ci-run-cost.mjs)直接说明本 attempt 的排队、执行、重复 setup/build 和 artifact 步骤成本；仅增加 job 级 `contents/actions: read`，不读取长期 secret 或执行外部 artifact。未完成/缺数据记 unknown，保留旧结果须有前一 attempt API 匹配证据；观测不替代原汇总、更不授权跨提交复用。当前 API 观测不进入 [#970 可信 benchmark 历史](../RUNTIME_BUILD_TIMING.md)。
+### 镜像构建与缓存
 
-镜像构建的缓存与磁盘准备各有独立边界。#974 起 `runtime-images` 的 `cache-from`/`cache-to` 由 [`runtime-image-cache-policy.mjs`](../../agent-harness/runtime-image-cache-policy.mjs) 按 toolset 计算：所有 toolset 恒保留两个 registry 读与 GHA 读回退；`base`/`audit` 的写出与历史两行逐字一致；`kali-minimal` 默认只保留 registry `mode=max,ignore-error=true`，去掉重复的 GHA `mode=max` 大层导出，可用仓库变量 `RUNTIME_CACHE_KALI_GHA` 切回 `min`/`max`，非法值 fail closed。#961 P3 起内容指纹同时给出 `ci_src_tag`（`src-ci-<fp>`，CI 读写）与 `release_src_tag`（`src-release-<fp>`，仅发布读写）；四个 CI workflow 只用前者，`release.yml` 只用后者，历史 `src-<fp>` 已无消费方——否则 PR 产物可以让发布跳过真实构建。#992 的[缓存加载修复](../CI_COST_ACCEPTANCE_992.md#7-ci-缓存解析与加载身份992)要求实际 pull/tag 使用 resolver 已解析的不可变 digest，不能重新按可变 tag 取另一对象；缺失/非法 digest 或拉取失败均拒绝，不以命中缓存代替本次既有 smoke 与汇总。
+议题 #992 进一步核对 base 的直接 COPY 输入及工作流实际构建的两个 Dockerfile：专用 Reverse 镜像只需 REA，精确审定的其他派生镜像不触发本工作流原生重活，未知 Dockerfile、shared/routing/锁文件仍全跑；base 内 DSH installer 与 OM 治理代码不能漏掉共享消费。核心与 Reverse 汇总通过 [只读观测器](../../agent-harness/ci-run-cost.mjs)直接说明本 attempt 的排队、执行、重复 setup/build 和 artifact 步骤成本；仅增加 job 级 `contents/actions: read`，不读取长期 secret 或执行外部 artifact。未完成/缺数据记 unknown，保留旧结果须有前一 attempt API 匹配证据；观测不替代原汇总、更不授权跨提交复用。当前 API 观测不进入 [#970 可信 benchmark 历史](../RUNTIME_BUILD_TIMING.md)。
+
+镜像构建的缓存与磁盘准备各有独立边界。#974 起 `runtime-images` 的 `cache-from`/`cache-to` 由 [`runtime-image-cache-policy.mjs`](../../agent-harness/runtime-image-cache-policy.mjs) 按 toolset 计算：所有 toolset 恒保留两个 registry 读与 GHA 读回退；`base`/`audit` 的写出与历史两行逐字一致；
+
+`kali-minimal` 默认只保留 registry `mode=max,ignore-error=true`，去掉重复的 GHA `mode=max` 大层导出，可用仓库变量 `RUNTIME_CACHE_KALI_GHA` 切回 `min`/`max`，非法值 fail closed。
+
+#961 P3 起内容指纹同时给出 `ci_src_tag`（`src-ci-<fp>`，CI 读写）与 `release_src_tag`（`src-release-<fp>`，仅发布读写）；四个 CI workflow 只用前者，`release.yml` 只用后者，历史 `src-<fp>` 已无消费方——否则 PR 产物可以让发布跳过真实构建。
+
+#992 的[缓存加载修复](../CI_COST_ACCEPTANCE_992.md#7-ci-缓存解析与加载身份992)要求实际 pull/tag 使用 resolver 已解析的不可变 digest，不能重新按可变 tag 取另一对象；缺失/非法 digest 或拉取失败均拒绝，不以命中缓存代替本次既有 smoke 与汇总。
 
 Chrome Fuzz ARM64 的 CI/Release cache miss 构建前执行[受控宿主磁盘准备](../../.github/ci/prepare-hosted-runner-disk.mjs)。#973 起它先读 `df -Pk /` 的可用空间：达标即跳过，不足才按显式 SDK 白名单逐项删除、每步重测、达标即停，全删仍不足则明确失败；`df` 解析失败直接报错而不是回退 0 继续删，dry-run 不调用 `sudo` 也不谎称达标。可删路径仍是固定白名单，工作区与 Docker 状态受保护。always-running docs-freshness job 另运行该脚本的 mock 安全测试。实际磁盘耗尽证据、信任限制和待验证运行见[发布专题](../RELEASE_RUNTIME_IMAGES.md#chrome-fuzz-arm64-的宿主磁盘准备)；不以清理测试代替原生构建或 smoke。
 
@@ -178,9 +222,9 @@ Chrome Fuzz ARM64 的 CI/Release cache miss 构建前执行[受控宿主磁盘�
 
 发版、修改 `CHANGELOG.md`、创建或移动 `v*` tag 前，执行 [`AGENTS.md`](../../AGENTS.md) 的文档保鲜清单：schema 主线版本与代码一致、文档命令和链接可解析、已删机制只作解释性出现、as-built 段落人工对照代码、可变数字带核对基线，并核对状态索引和发布证据。`pnpm ci:unit:docs-freshness` 只能覆盖其中的机检项，不能替代语义审查。
 
-#996 的版本回归同时覆盖 Skill 中的「当前主线」和「最新基线为」等当前 schema 声明，并保留明确历史记录；可复用 Skill 优先链接同 checkout 的 schema 基线与 `SCHEMA_VERSION`，不复制临时工作树状态。CLI 端点存在不代表请求体合法：`pnpm ci:unit:management-skill` 在原 Python 回归之外，用真实 Zod 契约检查 Prompt 同步的 PUT 与非 Prompt 字段往返。两套入口均由现有 [CI workflow](../../.github/workflows/ci.yml) 的 docs-freshness job 调用，不以静态对账代替实际 Actions 结果。
+议题 #996 的版本回归同时覆盖 Skill 中的「当前主线」和「最新基线为」等当前 schema 声明，并保留明确历史记录；可复用 Skill 优先链接同 checkout 的 schema 基线与 `SCHEMA_VERSION`，不复制临时工作树状态。CLI 端点存在不代表请求体合法：`pnpm ci:unit:management-skill` 在原 Python 回归之外，用真实 Zod 契约检查 Prompt 同步的 PUT 与非 Prompt 字段往返。两套入口均由现有 [CI workflow](../../.github/workflows/ci.yml) 的 docs-freshness job 调用，不以静态对账代替实际 Actions 结果。
 
-**可变数字的时效要求（人工项）**：env 默认值、阈值、上限、超时、计数、池大小、冻结额度这类会随代码变化的值，只能二选一——写核对基线（`main <sha>` 或 `YYYY-MM-DD`），或不复制数字、直接链接代码与权威文档（如 [`USAGE_LIMITS.md`](../USAGE_LIMITS.md)）。同一数字已存在于权威文档时，其他文档应链接而不复述。禁止「本 PR 基线默认 N」这类无归属写法；这类漂移机检抓不到，实测案例是默认请求额度从 500 改为 0 后，一份标了基线但正文复述旧数字的文档在门禁全绿的情况下过期了一整轮。
+**可变数字的时效要求（人工项）**：env 默认值、阈值、上限、超时、计数、池大小、冻结额度这类会随代码变化的值，只能二选一——写核对基线（`main <sha>` 或 `YYYY-MM-DD`），或不复制数字、直接链接代码与权威文档（如 [`USAGE_LIMITS.md`](../USAGE_LIMITS.md)）。同一数字已存在于权威文档时，其他文档应链接而不复述。禁止「未注明基线的默认值」这类无归属写法；这类漂移机检抓不到，实测案例是默认请求额度从 500 改为 0 后，一份标了基线但正文复述旧数字的文档在门禁全绿的情况下过期了一整轮。
 
 ## 6. 变更验收输出
 

@@ -3,7 +3,7 @@
 > 状态：实现与离线证据已合入 main；#776 已按限定验收范围关闭。
 > 同步日期：2026-10-31
 
-#801 与 #805 已合入；后续组合 main `3964f738` 的 [CI](https://github.com/SummerSec/DeepSonar/actions/runs/41089528099) 与 [reverse-runtime](https://github.com/SummerSec/DeepSonar/actions/runs/41089528092) 均通过。用户明确真实模型效果实验不作为该 issue 的验收门；本记录不把模型质量、费用收益或人工介入率写成已验证。
+议题 #801 与 #805 已合入；后续组合 main `3964f738` 的 [CI](https://github.com/SummerSec/DeepSonar/actions/runs/41089528099) 与 [reverse-runtime](https://github.com/SummerSec/DeepSonar/actions/runs/41089528092) 均通过。用户明确真实模型效果实验不作为该 issue 的验收门；本记录不把模型质量、费用收益或人工介入率写成已验证。
 
 ## 交付范围
 
@@ -28,7 +28,7 @@ C 在原 issue 中的要求是“扩展引用与完成门，并补各 CLI 行为
 | 未知效果、权限/项目错误、恶意反馈 fail closed，秘密不泄漏 | 原 repair-feedback / reference-refresh / completion-feedback 集成、unknown/pending 及 scope 测试；严格 usage 不读 assistant/tool 自报；异常/缺报/写失败保留未结算 | 实现满足；#801 用量分支已合入 |
 | 首次提交不增加修复轮次；真实分母统计效果/成本 | 每 CLI 首次有效提交仅一次 prompt/prepare/commit；协议分母 18，不将九个预期停止算成模型修复失败。持久成本以 Gateway token 记录为依据 | 首次路径满足；真实模型恢复率、收益和人工介入率按用户要求豁免，不伪造分母 |
 | 运行器模拟与模型理解评测分开 | 合成 RuntimeProcess + 实际运行器/adapter/framer + HTTP/PG；模型内容由脚本产生，未调用模型 | 离线实现满足；真实模型理解评测豁免 |
-| 所有本切片新增 accepted 有持久查询依据，接收不等于结算 | receipt_status=persisted_deferred；GET 只读，原活动 handler 原 key POST 恢复；终态依赖原 ingestion；C0/C1 没有新增接受通道 | 满足；不泛化为所有历史 API 已有统一 receipt |
+| 本表涉及的全部 accepted 有持久查询依据，接收不等于结算 | receipt_status=persisted_deferred；GET 只读，原活动 handler 原 key POST 恢复；终态依赖原 ingestion；C0/C1 没有新增接受通道 | 满足；不泛化为所有历史 API 已有统一 receipt |
 | shared schema、宿主、事务、adapter、文档一致并接 CI | shared RepairFeedback、实际 handler/PG/三 CLI 流程；package scripts 被 workflow gate 调用；类型、文档、体量及测试接线门禁 | 满足；最终组合 main 检查通过（链接见上文） |
 
 无进展的精确语义：同一无效内容第三次提交被 COMPLETION_NO_PROGRESS 拒绝并提示人工介入，不把 Attempt/Job 写成终态。不同内容仍可在原 revision 与剩余预算内修正；整链由持久 8 次拒绝上限及 token/时间/事件限制约束。这里的“停止”不代表宿主立即杀死 CLI 或新增全局终态门。

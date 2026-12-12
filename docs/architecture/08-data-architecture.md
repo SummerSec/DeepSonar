@@ -1,42 +1,22 @@
 # 08 数据架构与真相流
 
 > 状态：**as-built**（#741）。说明 schema 基线、核心实体、三类真相流和状态机；列定义以 `database/schema.sql` 与代码为准。
-> 同步日期：2026-11-21
+> 同步日期：2026-12-12
 
-## 人工等待断点与累计时钟（#1074）
-
-原生会话受限导入的精确绑定与能力结果保存在原 job_attempts.state_json.human_session，过滤内容保存于同 request 的 checkpoint CAS，复用原过期删除。无 schema 变更，字段契约见[人工续做](../HUMAN_CONTINUATION.md)。
-
-schema 74 仅新增列表索引 `jobs_project_created_idx (project_id, created_at DESC, id DESC)`，服务不带 `status` 的 Job 列表（#1136）。schema 73 新增 human_requests（原 human 事件/Attempt、revision、断点 manifest、退出/回收、回复与唯一 successor）和 job_execution_clocks（冻结时间预算、累计 active 毫秒和精确 owner）。human_messages 用请求与版本关联回复；accepted 事件、回复已保存、注入、ACK、完成分别记账。文件使用现有 BLOB_DIR 下有界 CAS，30 天到期先持久阻断再删除；不可见/缺失/hash 不符不视为空文件。请求表是管理当前状态，不覆盖历史事件。见[人工续做](../HUMAN_CONTINUATION.md)。
-
-mark_job_done 修正回执复用 events 的宿主 control_receipt 语义事件、Job 锁、Attempt 关联与原 key/digest；不新建平行效果账本或修改 schema。回执与最终 done 分别派生 Job/key 范围内的不同事件身份，持久接受不代表结算，详见 [#776 B](../REPAIR_FEEDBACK_DONE_REPAIR.md)。
-
-## 完成恢复事实与证据（#874）
-
-[恢复实现](../../apps/scheduler/src/domains/job-attempt/recovery.ts)沿用 `events` / `event_dedup`，不新增 schema、Job 状态或平行效果账本。Job/Attempt 绑定的恢复根由 Scheduler 生成，state/wake 事件只追加；revision 取持久 job sequence，原 deadline、wake 上限和累计预算不会因换 key、证据变化或重启重置。完整 scoped effect/ledger 证据在数据库中计算摘要，模型只读有界、脱敏投影；Canvas metadata 是可重建视图，不能作为恢复授权。
-
-原 completion 负回执不可改写，对账请求的持久接纳也不表示 effect settled。精确 usage proof 必须匹配 project/Job/Attempt/effect；pending、not_reported、缺失用量及未知资源归属不推断为零。中断处理、单 Job 对账和全局对账共用同一账本筛选条件。只有匹配 project、Job、Attempt 和 effect 的 `settled` 账本行才支持 `applied_with_usage`。Job-only 回执事务不写 Canvas，恢复泵/application 按 Canvas-first 更新投影。决策、未来缺口与待执行验收见 [ADR 0015](adr/0015-governed-completion-recovery.md)、[FR-CTRL-010](01-system-specification.md#fr-ctrl-010-完成未知效果的受治理恢复)及[专题](../REPAIR_FEEDBACK_DONE_REPAIR.md#completion-recovery-v1)。
-
-## 执行前证明与历史预算（#943）
-
-沿用 `events.control_receipt` / `event_dedup` / job sequence，不新增表或状态。`gateway_snapshot_preflight` 由 Dispatcher 的执行前 checkpoint 保存，绑定 Job、唯一首次 Attempt 与完整旧 snapshot 摘要；它不是 Gateway transport settlement 或模型 ACK。恢复只读重验宿主身份/事件摘要及全量效果、token、usage 和后续事件，不能仅凭回执存在重放。完整 `gateway_request_budget` 回执独立保留未签发 workload 的原有限策略；新执行不删除/重写历史回执、Attempt、用量或 deadline，细则见[生命周期专题](../AGENT_REPAIR_LIFECYCLE.md#缺损快照的可信显式恢复943)。最终 SHA Actions 待验。
-
-## Provision 诊断来源引用（#1002 P2-10）
-
-沿用 append-only `audit_logs`，首次固定宿主诊断及原 `job_attempts.state_json.provision_failure_audit_id` 在同事务发布，引用重复不覆盖首份。只追加诊断来源，不改 snapshot、phase/status、effect/settlement/replay policy 或预算，不增加表/状态。Job GET 仅用有界合法引用做 audit 主键读取，重核 scheduler、项目/Job/Attempt 与 schema；不读取任意 audit 元数据，坏/外来/旧引用不猜测回填。诊断不是 no-start/用量证明或第二个效果账本。实现/SQL回归及边界见[专题](../OPENSANDBOX_1_2_UPGRADE.md#provision-失败诊断1002)，最终 SHA Actions 待验。
+先查数据库基线和实体关系，再按状态机定位写入方。运行过程、审计记录和原始证据的用途见[三类真相流](#三类真相流)。
 
 ## Schema 基线纪律
 
-#1339 的[受控重建回归](../../apps/scheduler/src/human-message-rebuild-82.integration.test.ts)从 v0.7.4 的 schema 83 写入不可用宿主及其已有租约。备份恢复副本和重建后的数据库均保留宿主状态、派发时间与 Job/Attempt 的沙箱归属。重建到 schema 84 后，新增探针与停派字段保持初始值。本地 PostgreSQL 16 已验证这一过程，双宿主运行验收仍待执行。
+议题 #1339 的[受控重建回归](../../apps/scheduler/src/human-message-rebuild-82.integration.test.ts)从 v0.7.4 的 schema 83 写入不可用宿主及其已有租约。备份恢复副本和重建后的数据库均保留宿主状态、派发时间与 Job/Attempt 的沙箱归属。重建到 schema 84 后，新增探针与停派字段保持初始值。本地 PostgreSQL 16 已验证这一过程，双宿主运行验收仍待执行。
 
-#1082 未确认用量诊断沿用 `audit_logs.after_json`。宿主绑定 Job/Attempt/token/effect，固定形态及形态哈希总计最多 2 KiB，权限复用原审计入口。诊断与账本独立、尽力写入，不作为用量证明或重试授权，数据边界见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。最终 SHA Actions 待验。
+议题 #1082 未确认用量诊断沿用 `audit_logs.after_json`。宿主绑定 Job/Attempt/token/effect，固定形态及形态哈希总计最多 2 KiB，权限复用原审计入口。诊断与账本独立、尽力写入，不作为用量证明或重试授权，数据边界见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。
 
 [`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v85 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。改表必须先改基线、同步版本、执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
 
 
 ### 直接重建的授权保全（#1002 P2-13）
 
-`db:rebuild` 在移动源表前捕获 `public` 的有效 ACL 与 schema-local 默认授权，恢复原 schema/default 后，基线创建与仍存在的表/列、序列、函数、类型 ACL 恢复在同一发布事务提交，再回填历史数据并核对 ACL；提交前失败回滚新对象。不得先发布带宽默认 TRIGGER 等权限的旧对象，避免撤权后仍存活的触发器；后续回填失败仍不暴露私有数据。源表暂存与整轮回填不因此成为单事务。原 grant option 保留，新增对象只使用原默认授权。没有角色名推断、角色身份修改或无条件 PUBLIC CREATE；对象 owner/grantor 不在本切片的保留承诺内。完整范围、拒绝路径和隔离 Actions 回归见[数据库说明](../../database/README.md#重建授权保全1002-p2-13)。不变更 schema 基线或启动 fail-closed；最终 SHA Actions 待验。
+`db:rebuild` 在移动源表前捕获 `public` 的有效 ACL 与 schema-local 默认授权，恢复原 schema/default 后，基线创建与仍存在的表/列、序列、函数、类型 ACL 恢复在同一发布事务提交，再回填历史数据并核对 ACL；提交前失败回滚新对象。不得先发布带宽默认 TRIGGER 等权限的旧对象，避免撤权后仍存活的触发器；后续回填失败仍不暴露私有数据。源表暂存与整轮回填不因此成为单事务。原 grant option 保留，新增对象只使用原默认授权。没有角色名推断、角色身份修改或无条件 PUBLIC CREATE；对象 owner/grantor 不在此处的保留承诺内。完整范围、拒绝路径和隔离 Actions 回归见[数据库说明](../../database/README.md#重建授权保全1002-p2-13)。不变更 schema 基线或启动 fail-closed。
 
 ## OpenSandbox pin 与不可变 Job 快照（IR-001/003）
 
@@ -73,7 +53,11 @@ mark_job_done 修正回执复用 events 的宿主 control_receipt 语义事件�
 
 ### Canvas 节点引用索引（#1002 P1-6）
 
-边的起点/终点与人工消息的 human/target 节点外键均有前导列索引，避免任务 retry 删除节点时逐节点扫描其它 Canvas 的引用。Finding 候选 sources 与 edges 的左右端级联外键另有完整 `(project_id, finding_id/left_id/right_id)` 前缀索引，不再依赖中间含 `generation` 的排序索引；跨 generation 无匹配 DELETE 对照实际 buffer，并将候选行完整回滚/清理与无关项目保全接入同一 HTTP 回归。既有 Canvas-first 删除事务、外键与项目隔离不变；不提高 timeout、不分批提交。基线变更继续要求版本同步、备份和全量重建。索引前后 SQL 执行计划与真实 HTTP rollback/成功隔离回归接 `pnpm ci:integration:recovery`，基线/重建门接 `pnpm ci:unit:migrations`；最终 SHA Actions 待验，不作为现场延迟根因或容量证明。权威细则见 [数据库说明](../../database/README.md#canvas-节点引用索引1002-p1-6)。
+边的起点/终点与人工消息的 human/target 节点外键均有前导列索引，避免任务 retry 删除节点时逐节点扫描其它 Canvas 的引用。Finding 候选 sources 与 edges 的左右端级联外键另有完整 `(project_id, finding_id/left_id/right_id)` 前缀索引，不再依赖中间含 `generation` 的排序索引；跨 generation 无匹配 DELETE 对照实际 buffer，并将候选行完整回滚/清理与无关项目保全接入同一 HTTP 回归。
+
+既有 Canvas-first 删除事务、外键与项目隔离不变；不提高 timeout、不分批提交。基线变更继续要求版本同步、备份和全量重建。索引前后 SQL 执行计划与真实 HTTP rollback/成功隔离回归接 `pnpm ci:integration:recovery`，基线/重建门接 `pnpm ci:unit:migrations`；不作为现场延迟根因或容量证明。
+
+权威细则见 [数据库说明](../../database/README.md#canvas-节点引用索引1002-p1-6)。
 
 ### Report 输入与文件投影（#945）
 
@@ -85,9 +69,15 @@ mark_job_done 修正回执复用 events 的宿主 control_receipt 语义事件�
 
 `skill_sources.catalog_json/catalog_snapshot_hash/last_commit_sha/last_content_hash/synced_at` 始终描述当前已发布目录 A；承认既有控制面 live 授权事实，不自动复制旧值到候选，不重造历史批准。schema68 仅增加默认 NULL 的 `candidate_hash`（FK 指向 `shared_asset_blobs`）、`candidate_json`、`last_checked_at`、`last_sync_error`，不增加增量 ALTER。已有非空库须遵守基线版本/结构 fail-closed 与受控重建纪律；本次未在本地重建数据库。
 
-#1478 在基线新增 `official_catalog_version`。官方目录指针、版本及审计在同一事务提交，发布前先写入并读回原 CAS 字节。数据库重建保留来源表中的明确停用或删除，启动不重新插入已删除的官方源。[隔离回归](../../apps/scheduler/src/schema-rebuild.integration.test.ts)从固定提交 `72f1c3b4` 的真实 schema 84 建库，验证重建到 85 后的平台与项目停用、撤销代数，以及空来源表不补种已删除的官方源。
+议题 #1478 在基线新增 `official_catalog_version`。官方目录指针、版本及审计在同一事务提交，发布前先写入并读回原 CAS 字节。数据库重建保留来源表中的明确停用或删除，启动不重新插入已删除的官方源。[隔离回归](../../apps/scheduler/src/schema-rebuild.integration.test.ts)从固定提交 `72f1c3b4` 的真实 schema 84 建库，验证重建到 85 后的平台与项目停用、撤销代数，以及空来源表不补种已删除的官方源。
 
-候选描述符为 `deepsonar.skill-source-candidate/v1`，仅保存 `source_instance_id`、`repo_url`、`branch`、字符串 `revocation_epoch`、`commit_sha`、`content_hash`、`module_count`、`synced_at`、`synced_by` 元数据。完整模块及文件文本仍在现有不可变 CAS manifest；校验原始 manifest bytes 的 hash，不对 JSONB 再编码后与原 hash 比较。live 与 candidate 指针都作为[只读可达性审计](../../apps/scheduler/src/domains/project-knowledge/reachability.ts)的 `skill_source` 保留根；候选覆盖、批准清除或删除 source 后仅移除该引用，历史 Job/版本等其它根仍可保留原字节。当前 planner 的 `deletion_enabled=false`，不启用自动 GC；保留候选字节不等于给 Job 授权。候选 B 的暂存或健康检查不能改 A 的正文、指针、commit、hash、信任、启用或 RoleConfig；仅有效 live 同 hash 的健康核验允许前移 A 的 `synced_at`。检查成功/失败时间与安全有限错误码单独存列，不能保存 Git stderr、凭据或 URL 查询。
+候选描述符为 `deepsonar.skill-source-candidate/v1`，仅保存 `source_instance_id`、`repo_url`、`branch`、字符串 `revocation_epoch`、`commit_sha`、`content_hash`、`module_count`、`synced_at`、`synced_by` 元数据。
+
+完整模块及文件文本仍在现有不可变 CAS manifest；校验原始 manifest bytes 的 hash，不对 JSONB 再编码后与原 hash 比较。live 与 candidate 指针都作为[只读可达性审计](../../apps/scheduler/src/domains/project-knowledge/reachability.ts)的 `skill_source` 保留根；候选覆盖、批准清除或删除 source 后仅移除该引用，历史 Job/版本等其它根仍可保留原字节。
+
+当前 planner 的 `deletion_enabled=false`，不启用自动 GC；保留候选字节不等于给 Job 授权。候选 B 的暂存或健康检查不能改 A 的正文、指针、commit、hash、信任、启用或 RoleConfig；仅有效 live 同 hash 的健康核验允许前移 A 的 `synced_at`。
+
+检查成功/失败时间与安全有限错误码单独存列，不能保存 Git stderr、凭据或 URL 查询。
 
 显式审批在 source 行锁短事务中精确 CAS 比较候选 hash、expected epoch、调用者所见的 expected source instance 与描述符身份，并从 CAS 验证来源、commit、模块数量和内容 hash 后发布；删除/重建同 source ID 即使重用 hash/epoch，也必须拒绝旧实例审批请求；live `synced_at` 采用候选实际核验时间，清候选并在同事务完成 selector heal、批准与正文变化审计（包括模块 ID 不变而正文变化）。显式传事务的系统审计失败会回滚发布和 heal，不在事务外预报成功。[生命周期服务](../../apps/scheduler/src/skill-source-catalog-lifecycle.ts)及[真实 PG 服务回归](../../apps/scheduler/src/skill-source-catalog-lifecycle.integration.test.ts)为实现入口。
 
@@ -103,7 +93,7 @@ mark_job_done 修正回执复用 events 的宿主 control_receipt 语义事件�
 
 既有 `credentials.model_catalog_json` 保存结构化发现描述，`limit_source` 逐字段区分 declared/missing/invalid，信任仅为 `provider_declared`；目录 ID 投影保持可读，但不扩大账号配置模型名单。新 Job 的 `agent_snapshot_json.model_budget` 保存 context/output 的 configured、declared、effective、source 与 catalog revision；未知 CLI 默认为 null，历史缺字段不自动补冻。Pi 物化参数来自同一冻结值，不重新读取当前发现。
 
-沿用现有 JSONB 与 Evidence，无新表/列或第二份用量余额。运行时限制、length 形状、恢复和摘要观测进入受保护运行诊断，不记录正文/密钥，也不凭原生 compaction 事件构造 context digest/revision。完整字段与来源以[共享 schema](../../packages/shared-types/src/model-budget.ts)和[专题](../PI_MODEL_BUDGET_RECOVERY.md)为准，最终 SHA Actions 待验；声明不证明上游容量。
+沿用现有 JSONB 与 Evidence，无新表/列或第二份用量余额。运行时限制、length 形状、恢复和摘要观测进入受保护运行诊断，不记录正文/密钥，也不凭原生 compaction 事件构造 context digest/revision。完整字段与来源以[共享 schema](../../packages/shared-types/src/model-budget.ts)和[专题](../PI_MODEL_BUDGET_RECOVERY.md)为准；声明不证明上游容量。
 
 ### Pi 观测记忆的配置、账本与归档（#815）
 
@@ -111,11 +101,15 @@ OM 的 package/version/integrity/entry、wrapper 指纹、Job/当前 Session 配
 
 后台 usage、effect settlement 与 token counter 在原有 Job 锁/事务内结算。pending 保留占额，缺失 usage/unknown 需对账且不能按零退款或自动重放；Job 终态撤销凭据不删除在途用量或未知效果。Dashboard 总量保留全部观测并分 workload；项目/任务/Finding/Replay 的单位成本只以主执行口径统计，后台用量另列，不声称收益。字段与边界见[预算策略](../../apps/scheduler/src/gateway-om-budget.ts)、[Gateway](../../apps/scheduler/src/gateway.ts)和[专题](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)。
 
-Session observation/reflection、fold/recall 正文只用于上下文；新归档、RPC 大帧副本和 viewer 脱敏保留身份与来源元数据，物理归档不使 memory 成为 Fact/Evidence authority。历史 HTTP preview/download 已在预览截断或发送前按 Pi header/manifest 独立执行结构化脱敏，immutable archive metadata 保持不变，projection bytes/SHA/Content-Digest 另报，相关真实路由集成已通过。实际本地构建镜像的 RPC、独立生产 guard 及封装/版本准入回归也已通过，集中见 [RPC 边界](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)；Gateway 已知请求前失败须持久结算零用量/effect `never_started` 才能降级，详情见 [Gateway 专题](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)。最终组合 CI 与发布证据仍另验，不推导质量或成本收益。
+Session observation/reflection、fold/recall 正文只用于上下文；新归档、RPC 大帧副本和 viewer 脱敏保留身份与来源元数据，物理归档不使 memory 成为 Fact/Evidence authority。
+
+历史 HTTP preview/download 已在预览截断或发送前按 Pi header/manifest 独立执行结构化脱敏，immutable archive metadata 保持不变，projection bytes/SHA/Content-Digest 另报，相关真实路由集成已通过。
+
+实际本地构建镜像的 RPC、独立生产 guard 及封装/版本准入回归也已通过，集中见 [RPC 边界](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)；Gateway 已知请求前失败须持久结算零用量/effect `never_started` 才能降级，详情见 [Gateway 专题](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)。最终组合 CI 与发布证据仍另验，不推导质量或成本收益。
 
 ### Pi RPC 归档索引与读取（#990 切片）
 
-大事件的完整脱敏 JSON 仍保存在 `attempts/<attempt>/runtime/`，但文件落盘后立即原子发布到现有 Job evidence manifest，索引确认先于引用返回；不新增 schema 或独立账本。重建 writer 从该 Attempt 的持久文件元数据计算已用额度，已有归档不覆盖，未登记文件不会被读取入口当作可信引用。新回读在返回值前校验源长度与 SHA，`source` 元数据保持不可变，RFC 6901 选择和 OM 脱敏后的返回值字节/hash 单独报告；不存在或不可见的本地字节明确拒绝，不跨副本补造。契约及最终 SHA 待验范围见 [Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)。
+大事件的完整脱敏 JSON 仍保存在 `attempts/<attempt>/runtime/`，但文件落盘后立即原子发布到现有 Job evidence manifest，索引确认先于引用返回；不新增 schema 或独立账本。重建 writer 从该 Attempt 的持久文件元数据计算已用额度，已有归档不覆盖，未登记文件不会被读取入口当作可信引用。新回读在返回值前校验源长度与 SHA，`source` 元数据保持不可变，RFC 6901 选择和 OM 脱敏后的返回值字节/hash 单独报告；不存在或不可见的本地字节明确拒绝，不跨副本补造。契约及回归范围见 [Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)。
 
 ## 运行身份与可选白名单（#757）
 
@@ -144,21 +138,19 @@ flowchart LR
 
 Artifact、Finding、Verify、Research 和 Report 不是同一张“结果表”：Artifact 是内部写入真相，Finding 是去重和处置实体，Verify 消费结构化事实和证据，Research 只生成语义组织结果，Report 是可重建的用户投影。Projection 失败不能改写上游事实。
 
-#752 的知识目录在 Job 创建时冻结版本/hash/授权身份；读取时再检查当前撤销。全局 Skill 源额外冻结 source instance 与 source/project revocation epoch，避免禁用后重新启用扩张旧快照。知识 mutation 的事件 ID 由 Job ID 与幂等键派生，领域结果和持久 receipt 与事件在同一事务；相同输入重放原结果，不同输入冲突。试验 Evidence 必须绑定独立 trial Job/Attempt、asset 版本/hash 与 case×arm，不能把模型文字当事实。数据细节和保留根见[项目知识专题](../PROJECT_KNOWLEDGE.md)。
+议题 #752 的知识目录在 Job 创建时冻结版本/hash/授权身份；读取时再检查当前撤销。全局 Skill 源额外冻结 source instance 与 source/project revocation epoch，避免禁用后重新启用扩张旧快照。知识 mutation 的事件 ID 由 Job ID 与幂等键派生，领域结果和持久 receipt 与事件在同一事务；相同输入重放原结果，不同输入冲突。试验 Evidence 必须绑定独立 trial Job/Attempt、asset 版本/hash 与 case×arm，不能把模型文字当事实。数据细节和保留根见[项目知识专题](../PROJECT_KNOWLEDGE.md)。
 
 任务会话收尾复用 `project_knowledge_receipts`，回执绑定项目、Job、Attempt、根任务及会话标识。建议正文存入现有内容寻址存储，回执保留存储引用，受知识历史保留检查保护。画布节点只保存根任务引用和显示状态，无数据库结构变更。
 
 ### 项目知识来源审计与只读投影
 
-> **#1219 第四阶段第 3 步（2026-11-27）**：`automatic`（终态登记）、`collector`、`collector-sources`、`collection-policy`、`source-retry` 已删除，活动页 `collection` 字段同步下线；`GET /projects/:id/knowledge/backfill` **保留为只读历史入口**（不再判定资格、不触发整理）；下面这段批量整理/自动准入的规则作为历史决策保留，不再生效。现存入口只有任务内 `submit_task_knowledge_suggestion` 与显式 `request_project_knowledge`。
+- **反馈**：`record_knowledge_feedback` 将评价写入 `project_knowledge_usages`，返回 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，不启动整理。显式 `request_project_knowledge` 仍独立准入。反馈、候选、生效与实际复用是不同事实。
+- **读取**：[活动页](../../apps/scheduler/src/domains/project-knowledge/activity.ts)区分项目生效版本和使用反馈。生效版本不得已撤销；使用统计要求 `project_id` 与 `owner_project_id` 均属于本项目。历史来源不授予正文读取权。
+- **独立评测**：[工作链](../../apps/scheduler/src/domains/project-knowledge/work.ts)保存冻结分配的 `assignment.source_mode`。评分规则 `evaluation:proposal:<id>` 绑定 revision、input_digest、plan 与 base_refs，仅供评估与审查读取。试验证据必须绑定真实资产版本、摘要与独立 Attempt。治理摘要变化不重绑历史。
 
-本轮反馈评审修正：`project_knowledge_usages` 的反馈持久记录与 work 创建分离，`record_knowledge_feedback` 的新结果为 `{usage_ref,state:"recorded"}`，不含 work_ref、不另建 work。成功 Job 的已接受反馈只经原来源审计/collector 进入批次，按源 Job 去重而非按 usage 数增加来源；manifest 冻结精确反馈、usage/target 版本/hash 基线及 evidence refs，仍计入既有输入上限，原 Job 整理权限不扩展。usage/反馈记录、来源登记、source_collected、候选/生效及复用证据分别保留；显式 request_project_knowledge 仍独立按原契约准入。不改写旧 work/receipt/预算，也不由反馈记录重置连续失败。
+**历史记录（#1219 已退役）**：`automatic`、`collector`、`collector-sources`、`collection-policy`、`source-retry` 与活动页 `collection` 已删除。`GET /projects/:id/knowledge/backfill` 只读历史，不重算资格或安排整理。
 
-[ADR 0024](adr/0024-project-knowledge-batching-admission.md) 将自动准入从来源数量限制改为项目级持久历史推导：未处理来源取登记减 collected/skipped 的去重并集，门槛为 4 来源或最老等待 24 小时；上次自动批次创建时间决定 24 小时间隔。连续失败只计 knowledge:project 自动 work 的 blocked/cancelled 或 completed 但无 active/retired 提案产出；成功自动或显式整理须 completed 且有该产出，才截断失败链。两次即停发；失败显式整理不改变计数，旧 knowledge:auto 不作为成功/恢复，重启、时间流逝和治理 hash 变化不清零。不新增表、持久计数或开关，不覆盖历史 work/proposal、预算和回执。collector、锁内重验、wake 与 activity 共用`准入查询`。32 候选中本批放不下者保持未处理，不写 collected/skipped；retry 仍从原审计推导，不提前到期。
-
-本轮复用audit_logs与现有project_knowledge_*基线，无新表、schema bump或增量迁移。system/scheduler的source_registered成功审计仅存 Job/Attempt/Canvas 及 Fact/Evidence 或已接受反馈的来源存在标记，不存正文。collector事务外准备有界CAS，项目行锁下重验后原子写work及逐Job source_collected链接；after_json保存registration_id/work_ref/attempt_id/input_count/manifest_sha256，摘要为单个来源冻结manifest的canonical SHA-256。source_collection_skipped记录error与安全原因，来源被collected/skipped持久消费后不再自动重建；坏源正文与Provider错误不进入原因投影。来源输入保留原verification_status，采集不等于验证。assignment.source_mode持久于Job冻结assignment；rubric为`evaluation:proposal:<id>`，绑定revision/input_digest/plan/base_refs，reviewer另获behavior记录，仅eval/review audience可读。事实入口见`collector`、`来源准备`与[work](../../apps/scheduler/src/domains/project-knowledge/work.ts)。
-
-[activity](../../apps/scheduler/src/domains/project-knowledge/activity.ts)的 summary 与工作分页保持同一语句快照；collection 另作一次只读查询，从共用准入规则派生 state/pending_sources/consecutive_failures/next_collection_at，不能宣称整个响应来自同一快照。collection.pending_sources 按可信源登记审计去重并排除已处理；summary 的采集审计还核验 work 存在。正常数据下口径一致，并发变更可能漂移，异常损坏数据不保证同值。六态及时间只作读投影，不是持久状态机，不由分页 items 或进程缓存推导连续失败。summary 登记按resource_id去重，采集按同项目work_ref关联，待采集排除collected/skipped并集；工作source_count按采集链接去重，没有链接的显式work仅在有origin_job_id时回退1。项目active版本仍要求非revoked；usage/feedback要求project_id和owner_project_id均为本项目，排除全局/跨项目记录。skipped元数据最多10个去重来源，原因脱敏，不返回正文。登记、采集、流程完成、激活及模型报告分层，不新增效果账本。trial证据仍需真实资产版本/hash与独立Attempt绑定；治理hash变化不重绑历史。当前源码、未运行Actions与真实模型收益未知分开，取舍见[ADR 0023](adr/0023-project-knowledge-collection.md)。
+旧 `audit_logs` 中，`source_registered` 只记录来源元数据；`source_collected` 通过 `registration_id`、`work_ref`、`attempt_id`、`input_count` 和 `manifest_sha256` 关联冻结输入；`source_collection_skipped` 只保留安全原因。采集不改变原 `verification_status`。旧批次和只读统计的历史定义见 [ADR 0023](adr/0023-project-knowledge-collection.md) 和 [ADR 0024](adr/0024-project-knowledge-batching-admission.md)。
 
 ## 关键状态机
 
@@ -186,6 +178,28 @@ Job 的 `succeeded` 和 `cancelled` 是终态；`failed/timeout/orphan → pendi
 
 Verify round 有 pending/running/rework/confirmed/needs_human/failed/refuted/inconclusive，Finding 还独立保存 verify status 和 disposition。Research run 有 pending/running/succeeded/failed；Task/Finding report 有 pending/generating/succeeded/failed，并以输入 hash 区分版本。这些状态由各 bounded context 拥有，跨域事件只能通过拥有者入口推进。
 
+
+## 人工等待断点与累计时钟（#1074）
+
+原生会话受限导入的精确绑定与能力结果保存在原 job_attempts.state_json.human_session，过滤内容保存于同 request 的 checkpoint CAS，复用原过期删除。无 schema 变更，字段契约见[人工续做](../HUMAN_CONTINUATION.md)。
+
+schema 74 仅新增列表索引 `jobs_project_created_idx (project_id, created_at DESC, id DESC)`，服务不带 `status` 的 Job 列表（#1136）。schema 73 新增 human_requests（原 human 事件/Attempt、revision、断点 manifest、退出/回收、回复与唯一 successor）和 job_execution_clocks（冻结时间预算、累计 active 毫秒和精确 owner）。human_messages 用请求与版本关联回复；accepted 事件、回复已保存、注入、ACK、完成分别记账。文件使用现有 BLOB_DIR 下有界 CAS，30 天到期先持久阻断再删除；不可见/缺失/hash 不符不视为空文件。请求表是管理当前状态，不覆盖历史事件。见[人工续做](../HUMAN_CONTINUATION.md)。
+
+mark_job_done 修正回执复用 events 的宿主 control_receipt 语义事件、Job 锁、Attempt 关联与原 key/digest；不新建平行效果账本或修改 schema。回执与最终 done 分别派生 Job/key 范围内的不同事件身份，持久接受不代表结算，详见 [#776 B](../REPAIR_FEEDBACK_DONE_REPAIR.md)。
+
+## 完成恢复事实与证据（#874）
+
+[恢复实现](../../apps/scheduler/src/domains/job-attempt/recovery.ts)沿用 `events` / `event_dedup`，不新增 schema、Job 状态或平行效果账本。Job/Attempt 绑定的恢复根由 Scheduler 生成，state/wake 事件只追加；revision 取持久 job sequence，原 deadline、wake 上限和累计预算不会因换 key、证据变化或重启重置。完整 scoped effect/ledger 证据在数据库中计算摘要，模型只读有界、脱敏投影；Canvas metadata 是可重建视图，不能作为恢复授权。
+
+原 completion 负回执不可改写，对账请求的持久接纳也不表示 effect settled。精确 usage proof 必须匹配 project/Job/Attempt/effect；pending、not_reported、缺失用量及未知资源归属不推断为零。中断处理、单 Job 对账和全局对账共用同一账本筛选条件。只有匹配 project、Job、Attempt 和 effect 的 `settled` 账本行才支持 `applied_with_usage`。Job-only 回执事务不写 Canvas，恢复泵/application 按 Canvas-first 更新投影。决策、未来缺口与待执行验收见 [ADR 0015](adr/0015-governed-completion-recovery.md)、[FR-CTRL-010](01-system-specification.md#fr-ctrl-010-完成未知效果的受治理恢复)及[专题](../REPAIR_FEEDBACK_DONE_REPAIR.md#completion-recovery-v1)。
+
+## 执行前证明与历史预算（#943）
+
+沿用 `events.control_receipt` / `event_dedup` / job sequence，不新增表或状态。`gateway_snapshot_preflight` 由 Dispatcher 的执行前 checkpoint 保存，绑定 Job、唯一首次 Attempt 与完整旧 snapshot 摘要；它不是 Gateway transport settlement 或模型 ACK。恢复只读重验宿主身份/事件摘要及全量效果、token、usage 和后续事件，不能仅凭回执存在重放。完整 `gateway_request_budget` 回执独立保留未签发 workload 的原有限策略；新执行不删除/重写历史回执、Attempt、用量或 deadline，细则见[生命周期专题](../AGENT_REPAIR_LIFECYCLE.md#缺损快照的可信显式恢复943)。
+
+## Provision 诊断来源引用（#1002 P2-10）
+
+沿用 append-only `audit_logs`，首次固定宿主诊断及原 `job_attempts.state_json.provision_failure_audit_id` 在同事务发布，引用重复不覆盖首份。只追加诊断来源，不改 snapshot、phase/status、effect/settlement/replay policy 或预算，不增加表/状态。Job GET 仅用有界合法引用做 audit 主键读取，重核 scheduler、项目/Job/Attempt 与 schema；不读取任意 audit 元数据，坏/外来/旧引用不猜测回填。诊断不是 no-start/用量证明或第二个效果账本。实现/SQL回归及边界见[专题](../OPENSANDBOX_1_2_UPGRADE.md#provision-失败诊断1002)。
 
 ## 维护升级的源库、候选库与回执
 
@@ -232,19 +246,47 @@ SQL 只取同项目 `field=root_cause` 的 mapping，按 project/source/finding 
 
 查询最多 `RELATION_PAIR_LIMIT + 1` 项，`peerIds` 只交付前 `RELATION_PAIR_LIMIT` 项进入比较；上限定义归共用选择器，原 worker 保留常量 re-export。内部 `observedCount` 只表示包含哨兵的本次有界返回数量；出现哨兵时 `truncated=true`、`countKind=lower_bound`，否则为 `exact`，不推算全语料总数或 rank，哨兵不执行。它不新增公开质量响应或 schema 列；后续六字段/authority version 判定、指纹复查及维护/generation fence 不变。
 
-查询和计算的 Finding/page/pair/Canvas response 上限均由 [`relation-read.ts`](../../apps/scheduler/src/domains/project-finding-research/relation-read.ts) 与 [`relation-computation.ts`](../../apps/scheduler/src/domains/project-finding-research/relation-computation.ts) 以及 [strong-candidate-selector.ts](../../apps/scheduler/src/domains/project-finding-research/strong-candidate-selector.ts) 的命名常量维护；mapping history 由上方 store 常量维护。文档不复制这些可变数值，调用方必须使用响应中的 `read_status`、`read_reason`、`pair_truncated` 和 `query_budget` 判断是否完整。
+查询和计算的 Finding/page/pair/Canvas response 上限均由 [`relation-read.ts`](../../apps/scheduler/src/domains/project-finding-research/relation-read.ts) 与 [`relation-computation.ts`](../../apps/scheduler/src/domains/project-finding-research/relation-computation.ts) 以及 [strong-candidate-selector.ts](../../apps/scheduler/src/domains/project-finding-research/strong-candidate-selector.ts) 的命名常量维护；
 
-Current relation production/read constants still return `quality_gate_status=not_evaluated`, `published=false` and suppress public items; unknown includeSuppressed queries remain rejected. Source/identity/generation checks still hide stale relations. The merged schema67 engineering baseline adds structural quality receipts and certificate bindings below, but not an actual current certificate, CAS promotion or guarded nonempty publication. Independent labels, verified asset/family-disjoint partitions, natural-human aliases/provenance and pre-access adopted thresholds remain unverified; [quality engineering](<../PROJECT_FINDING_EVALUATION.md>) is not independent quality delivery.
+mapping history 由上方 store 常量维护。文档不复制这些可变数值，调用方必须使用响应中的 `read_status`、`read_reason`、`pair_truncated` 和 `query_budget` 判断是否完整。
+
+Current relation production/read constants still return `quality_gate_status=not_evaluated`, `published=false` and suppress public items; unknown includeSuppressed queries remain rejected.
+
+ Source/identity/generation checks still hide stale relations. The merged schema67 engineering baseline adds structural quality receipts and certificate bindings below, but not an actual current certificate, CAS promotion or guarded nonempty publication.
+
+Independent labels, verified asset/family-disjoint partitions, natural-human aliases/provenance and pre-access adopted thresholds remain unverified; [quality engineering](<../PROJECT_FINDING_EVALUATION.md>) is not independent quality delivery.
 
 ### Quality ledger and current pointers (2026-11-01, merged schema67 engineering)
 
-[The baseline](<../../database/schema.sql>) and [SCHEMA_VERSION](<../../apps/scheduler/src/schema-version.ts>) specify the merged schema67 engineering baseline accepted at fdb55a01 in Actions. Six tables separate immutable protocol commitments (`project_finding_quality_protocols`), append-only receipts (`project_finding_quality_records`), per-protocol CAS heads (`project_finding_quality_heads`), nullable current-certificate tuples (`project_finding_quality_current`), bounded generations/checkpoints (`project_finding_quality_work`) and immutable generation/ordinal observations (`project_finding_quality_observations`). Composite foreign keys bind project/protocol/record/dataset/subject; append-only INSERT triggers force DB clock timestamps and reject UPDATE/DELETE. A record hash cannot replace durable existence or certify human facts.
+[The baseline](<../../database/schema.sql>) and [SCHEMA_VERSION](<../../apps/scheduler/src/schema-version.ts>) specify the merged schema67 engineering baseline accepted at fdb55a01 in Actions.
 
-[quality-state-store.ts](<../../apps/scheduler/src/domains/project-finding-research/quality-state-store.ts>) locks current then protocol head, compares canonical signed-bigint-range decimal strings, and reloads typed/order-bound records before advancing. Lifetime project history includes expired/revoked protocols and aliases; SQL row/byte budgets reject incomplete history rather than retaining only fresh rows. Exposure commits before raw-body decoding/admission and survives rejection; a repeated unknown-raw request key conflicts, not a new exposure. Limits remain in [quality-contract.ts](<../../apps/scheduler/src/domains/project-finding-research/quality-contract.ts>) and the store SQL, not copied sample minima.
+ Six tables separate immutable protocol commitments (`project_finding_quality_protocols`), append-only receipts (`project_finding_quality_records`), per-protocol CAS heads (`project_finding_quality_heads`), nullable current-certificate tuples (`project_finding_quality_current`), bounded generations/checkpoints (`project_finding_quality_work`) and immutable generation/ordinal observations (`project_finding_quality_observations`).
 
-Relations now have structural protocol/certificate foreign keys and guarded scope-digest fields and CHECK: published implies passed with non-null bound fields. This replaces the historical schema66 hard-false SQL check; it does not implement host evidence verification, current-certificate issuance, promotion CAS or public publication. Current tuples may be empty, and revoke only clears its matching tuple without erasing history/observations. Source code and public schemas/read still suppress strong relations. Historical schema66 restore/worker evidence remains separate from the actual schema67 rebuild/restore and SQL/HTTP/worker engineering accepted at fdb55a01 in Actions. See [engineering evidence and deferred quality](<../PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice>); subsequent #838 repair and final-main checks remain separate.
+ Composite foreign keys bind project/protocol/record/dataset/subject; append-only INSERT triggers force DB clock timestamps and reject UPDATE/DELETE.
 
-#776 的修正限额冻结在首个 control_receipt 的 repair_token_limit；Gateway effect intent 保存宿主 `repair_receipt_ref`/`repair_reserved_tokens`，以及按 [ADR 0027](adr/0027-repair-usage-unknown-reconciliation.md)（#1475）在满足可信冻结上下文与显式输出上限时写入的 `repair_reservation_bound_tokens`/`repair_reservation_basis`。实际用量仍只在 `job_usage_ledger` 一次写入，按 Attempt/effect 联结投影累计，无新增表或 schema 版本变更；预留不改写 `unknown` 为 `settled`。未知/缺报与已知零分开；详见 [修正预算](../REPAIR_FEEDBACK_DONE_REPAIR.md#独立修正-token-用量与额度)。
+A record hash cannot replace durable existence or certify human facts.
+
+[quality-state-store.ts](<../../apps/scheduler/src/domains/project-finding-research/quality-state-store.ts>) locks current then protocol head, compares canonical signed-bigint-range decimal strings, and reloads typed/order-bound records before advancing.
+
+ Lifetime project history includes expired/revoked protocols and aliases; SQL row/byte budgets reject incomplete history rather than retaining only fresh rows.
+
+ Exposure commits before raw-body decoding/admission and survives rejection; a repeated unknown-raw request key conflicts, not a new exposure.
+
+Limits remain in [quality-contract.ts](<../../apps/scheduler/src/domains/project-finding-research/quality-contract.ts>) and the store SQL, not copied sample minima.
+
+Relations now have structural protocol/certificate foreign keys and guarded scope-digest fields and CHECK: published implies passed with non-null bound fields.
+
+ This replaces the historical schema66 hard-false SQL check; it does not implement host evidence verification, current-certificate issuance, promotion CAS or public publication.
+
+ Current tuples may be empty, and revoke only clears its matching tuple without erasing history/observations.
+
+ Source code and public schemas/read still suppress strong relations. Historical schema66 restore/worker evidence remains separate from the actual schema67 rebuild/restore and SQL/HTTP/worker engineering accepted at fdb55a01 in Actions.
+
+See [engineering evidence and deferred quality](<../PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice>); subsequent #838 repair and final-main checks remain separate.
+
+## 修正额度与 Plan 回执
+
+议题 #776 的修正限额冻结在首个 control_receipt 的 repair_token_limit；Gateway effect intent 保存宿主 `repair_receipt_ref`/`repair_reserved_tokens`，以及按 [ADR 0027](adr/0027-repair-usage-unknown-reconciliation.md)（#1475）在满足可信冻结上下文与显式输出上限时写入的 `repair_reservation_bound_tokens`/`repair_reservation_basis`。实际用量仍只在 `job_usage_ledger` 一次写入，按 Attempt/effect 联结投影累计，无新增表或 schema 版本变更；预留不改写 `unknown` 为 `settled`。未知/缺报与已知零分开；详见 [修正预算](../REPAIR_FEEDBACK_DONE_REPAIR.md#独立修正-token-用量与额度)。
 
 Plan 成功响应复用 events.control_receipt；operation、key、原请求/展开输入/最终语义摘要、snapshot 与 Attempt 绑定。其存在不推进 Plan revision 或单步预算；不新增 schema/执行账本。 详见 [持久化边界](../PLAN_BOUNDED_INTENT_DESIGN.md#持久化与原子性)。
 
@@ -281,27 +323,32 @@ schema65 增加 candidate_scan/work/sources/edges，按项目与代保存 canoni
 
 ## 独立程序资格账本（#822）
 
-FR-FIND-008 复用 `audit_logs` 保存程序材料准入、替代、撤销及操作员评审；不新增 schema 或 Job 生命周期。平台/项目材料的管理准入、评审主体、项目 scope 与 maker 隔离由认证 actor 推导，请求体不能自报 reviewer、权限或资格状态。评审绑定当前 Finding Artifact/来源摘要、来源与 Verify Attempt、确认轮次、冻结目标/基线、材料版本和证据指纹。当前资格在 repeatable-read 只读快照中重新投影；来源、Attempt、证据或材料变化不修改旧评审或历史报告，但使旧批准失效。缺少评审保持 `not_assessed`，失效、冲突、历史损坏/截断或读取预算不足进入 `blocked`，不由最后写入覆盖先前结论；只有仍有效的独立操作员评审可表示 `eligible`，不认证外部官方规则，也不改变技术 Verify、任务判据或执行权限。批量预算外的条目显式返回缺口。数据结构和一致性边界见[程序资格专题](../PROGRAM_ELIGIBILITY.md)、[shared schema](../../packages/shared-types/src/program-eligibility.ts) 与 [ADR-0010](adr/0010-program-eligibility-authority.md)。
+FR-FIND-008 复用 `audit_logs` 保存程序材料准入、替代、撤销及操作员评审；不新增 schema 或 Job 生命周期。平台/项目材料的管理准入、评审主体、项目 scope 与 maker 隔离由认证 actor 推导，请求体不能自报 reviewer、权限或资格状态。
 
-## Plan v2 的目标、路线与执行投影（#775）
+评审绑定当前 Finding Artifact/来源摘要、来源与 Verify Attempt、确认轮次、冻结目标/基线、材料版本和证据指纹。当前资格在 repeatable-read 只读快照中重新投影；来源、Attempt、证据或材料变化不修改旧评审或历史报告，但使旧批准失效。
 
-`canvases.target_json.plan_objective` 保存用户 CAS 的 objective ID/revision、goal、CompletionPolicy、显式预算、输入 SHA 与状态；`plan_execution` 保存 owner、route revision、累计任务/轮次/无进展及停止原因，是 Scheduler 从持久来源维护的当前投影。`last_no_progress_result_event_id` 在首次可评估的 continue 结果消费前缺省；消费后保存现有 `events.id` 的精确正十进制字符串水位，经当前 owner/Canvas/项目和 PlanResult 身份校验，同一事件在回调或重启重建中不再消耗预算。活动或新 ready 工作延后消费，真正新事件仍计数。修订保留水位及 lifetime 计数，不改写历史 Job/Attempt、事件或证据；该字段不新增表、共享 Plan 契约或执行通道。
+缺少评审保持 `not_assessed`，失效、冲突、历史损坏/截断或读取预算不足进入 `blocked`，不由最后写入覆盖先前结论；只有仍有效的独立操作员评审可表示 `eligible`，不认证外部官方规则，也不改变技术 Verify、任务判据或执行权限。
 
-当前 `submit_plan`/`submit_plan_result` 严格接收 v2，路线 CAS 绑定 objective/owner/revision/Plan SHA。owner 的 `payload_json.plan_protocol`、plan 语义事件、接纳 receipt、普通 Intent/Job 与 `payload_json.plan_context` 共同记录关联；不新增 Plan 执行表或第二队列。前驱输出来自事件/Artifact 的相同 `plan.output` 扩展、成功且当前的 Attempt 与实际留存 Evidence，并覆盖期望输出；关联不证明语义满足。
+批量预算外的条目显式返回缺口。数据结构和一致性边界见[程序资格专题](../PROGRAM_ELIGIBILITY.md)、[shared schema](../../packages/shared-types/src/program-eligibility.ts) 与 [ADR-0010](adr/0010-program-eligibility-authority.md)。
 
-`stop_reason=complete` / objective `completed` 只表达工程路线输出条件；Hub/Report 的任务完成还须当前操作员正向判据。v1 目标契约只读历史；普通 HubIntent 走原 handler，不制造新的 v1 `plan_protocol`。`applyHubPlanAdapter`、`persistPlanAudit`、副作用 writer 与 pure legacy `adapt*` helper/type/export 已物理删除；不可变 v1 与 `hub_intent_adapter` 历史审计仍可解析，不能作为新执行输入。代码见 [objective](../../apps/scheduler/src/domains/plan-protocol/objective.ts)、[执行](../../apps/scheduler/src/domains/plan-protocol/execution.ts)、[输出](../../apps/scheduler/src/domains/plan-protocol/execution-output.ts)与 [ADR 0012](adr/0012-plan-v2-execution.md)。
+## 公平调度持久账（#1118）
 
+schema 77 完整保留 schema 76 的预算 owner 与 job_continuations。projects 新增 dispatch_last_served 和三列原子 keyset 游标，global_settings 新增单调服务计数器及项目扫描游标。服务序号使用 bigint，数据库内比较与更新，应用读取为字符串。游标仅用于候选扫描，不是 Job 授权或外键归属。新增 projects 公平顺序索引及 jobs 项目 pending 优先级覆盖索引，有界查询无需将项目全部候选载入应用。计数器和游标随既有数据库备份与列交集重建保留，旧空列由基线缺省初始化。
+
+## 历史 failed 新 Job 与预算归属
+
+议题 #1074 的显式历史续做以原 Job 为唯一预算 owner，新的实际执行、回执和用量属于新 Job。全部跨 Job 请求/token、修正次数/revision、原硬期限和累计有效执行时间沿原账本。管理入口先幂等保存回复，交接与审计同事务，Plan 新派发额外占名额，缺证据稳定 409。根锁先于执行 Job，Canvas 操作先锁 Canvas。契约与当前支持范围见[人工续做](../HUMAN_CONTINUATION.md#历史-failed-显式续做与原预算链)。
 
 ## Gateway 关联与持久确认（#923）
 
 OM 客户端请求 UUID 保存在现有 `job_attempt_effects.intent_json.gateway_request_id`，结合 Job、Attempt、token 和 workload 查询原 effect/usage ledger，不新增账本或 schema。请求关联不能扩大授权；只有 effect 与 usage 持久 settled 才返回成功确认，pending/unknown 不由 HTTP 数据已交付推定成功。参见[透明传输](../MODEL_GATEWAY_TRANSPARENCY.md)及 [ADR 0017](adr/0017-transparent-gateway-settlement.md)。
 
-#923 未准入的 quota/已回滚 DB 冲突拒绝由[gateway-admission-receipt](../../apps/scheduler/src/gateway-admission-receipt.ts)另开事务写原 events：type=control_receipt、operation=gateway_admission、authority=kernel，原 dedup 与事件限流生效。scope 绑定 Job/Attempt/token/workload/UUID，不创建模型 effect/request/usage，不改 schema；持久失败或 scope 不符不能返回降级 authority。allowance 只读原预算并返回交集，不预留或创建余额账本。
+议题 #923 未准入的 quota/已回滚 DB 冲突拒绝由[gateway-admission-receipt](../../apps/scheduler/src/gateway-admission-receipt.ts)另开事务写原 events：type=control_receipt、operation=gateway_admission、authority=kernel，原 dedup 与事件限流生效。scope 绑定 Job/Attempt/token/workload/UUID，不创建模型 effect/request/usage，不改 schema；持久失败或 scope 不符不能返回降级 authority。allowance 只读原预算并返回交集，不预留或创建余额账本。
 
 ### Gateway 累计请求策略（#923）
 
 `events` 中内核 `control_receipt` 的 `gateway_request_budget` operation 保存版本化 total/main/background 请求上限；Job 级确定性 event ID 与 event_dedup 使相同策略幂等，后续记录只收紧。它保存 token 尚未签发时也存在的冻结约束；用量仍来自所有历史 job_tokens，不复制余额。原始值必须在旧快照被替换前验证和持久化；事务和缺失历史的失败边界见[透明预算契约](../MODEL_GATEWAY_TRANSPARENCY.md#预算与-om-迁移)。
-#903 的 Scheduler `repair_generation` 复用 events/event_dedup，保存旧链 superseded 与唯一下一 attempt_no；旧 receipt 不更新，费用仍引用原根，见 [ADR 0016](adr/0016-repair-execution-generations.md)。
+议题 #903 的 Scheduler `repair_generation` 复用 events/event_dedup，保存旧链 superseded 与唯一下一 attempt_no；旧 receipt 不更新，费用仍引用原根，见 [ADR 0016](adr/0016-repair-execution-generations.md)。
 
 ## 删除项目任务队列的数据边界（#1180）
 
@@ -309,12 +356,16 @@ schema 79 已删除项目队列、条目、显式让位记录及专属序列、�
 
 schema 79 在受控重建中，仅对旧队列 paused=true 的非成功条目投影任务暂停，包含无活动 Job 的 active 条目及已封存待续做的 waiting_human；仅 claimed/provisioning/running 的 Canvas 排除投影。已有 execution_control.paused=true 的控制内容原样保留，其余命中任务设置 execution_control.paused=true。已确认失败且旧队列已恢复者不再暂停，原本可执行的待办交普通调度。删除功能不构成启动同意，暂停任务以后沿既有任务继续执行入口恢复。
 
-投影只在既有 schema-rebuild 的候选库回填内进行，源库备份、事务失败回滚与 plan 无写入保持。无法识别旧队列结构时必须在破坏性操作前明确拒绝，不能猜测停止意图后继续。夹具覆盖七类停止意图、waiting_human 及 jobs 冻结/events/audit 一致性，详见[数据库说明](../../database/README.md#删除项目任务队列的重建安全1180)；最终 SHA Actions 待验。
+投影只在既有 schema-rebuild 的候选库回填内进行，源库备份、事务失败回滚与 plan 无写入保持。无法识别旧队列结构时必须在破坏性操作前明确拒绝，不能猜测停止意图后继续。夹具覆盖七类停止意图、waiting_human 及 jobs 冻结/events/audit 一致性，详见[数据库说明](../../database/README.md#删除项目任务队列的重建安全1180)。
 
-## 历史 failed 新 Job 与预算归属
+## Plan v2 的目标、路线与执行投影（#775）
 
-#1074 的显式历史续做以原 Job 为唯一预算 owner，新的实际执行、回执和用量属于新 Job。全部跨 Job 请求/token、修正次数/revision、原硬期限和累计有效执行时间沿原账本。管理入口先幂等保存回复，交接与审计同事务，Plan 新派发额外占名额，缺证据稳定 409。根锁先于执行 Job，Canvas 操作先锁 Canvas。契约与当前支持范围见[人工续做](../HUMAN_CONTINUATION.md#历史-failed-显式续做与原预算链)。最终组合 SHA Actions 待验。
+`canvases.target_json.plan_objective` 保存用户 CAS 的 objective ID/revision、goal、CompletionPolicy、显式预算、输入 SHA 与状态；`plan_execution` 保存 owner、route revision、累计任务/轮次/无进展及停止原因，是 Scheduler 从持久来源维护的当前投影。`last_no_progress_result_event_id` 在首次可评估的 continue 结果消费前缺省；消费后保存现有 `events.id` 的精确正十进制字符串水位，经当前 owner/Canvas/项目和 PlanResult 身份校验，同一事件在回调或重启重建中不再消耗预算。活动或新 ready 工作延后消费，真正新事件仍计数。修订保留水位及 lifetime 计数，不改写历史 Job/Attempt、事件或证据；该字段不新增表、共享 Plan 契约或执行通道。
 
-## 公平调度持久账（#1118）
+当前 `submit_plan`/`submit_plan_result` 严格接收 v2，路线 CAS 绑定 objective/owner/revision/Plan SHA。owner 的 `payload_json.plan_protocol`、plan 语义事件、接纳 receipt、普通 Intent/Job 与 `payload_json.plan_context` 共同记录关联；不新增 Plan 执行表或第二队列。前驱输出来自事件/Artifact 的相同 `plan.output` 扩展、成功且当前的 Attempt 与实际留存 Evidence，并覆盖期望输出；关联不证明语义满足。
 
-schema 77 完整保留 schema 76 的预算 owner 与 job_continuations。projects 新增 dispatch_last_served 和三列原子 keyset 游标，global_settings 新增单调服务计数器及项目扫描游标。服务序号使用 bigint，数据库内比较与更新，应用读取为字符串。游标仅用于候选扫描，不是 Job 授权或外键归属。新增 projects 公平顺序索引及 jobs 项目 pending 优先级覆盖索引，有界查询无需将项目全部候选载入应用。计数器和游标随既有数据库备份与列交集重建保留，旧空列由基线缺省初始化。最终 Actions 待验。
+`stop_reason=complete` / objective `completed` 只表达工程路线输出条件；Hub/Report 的任务完成还须当前操作员正向判据。v1 目标契约只读历史；普通 HubIntent 走原 handler，不制造新的 v1 `plan_protocol`。
+
+`applyHubPlanAdapter`、`persistPlanAudit`、副作用 writer 与 pure legacy `adapt*` helper/type/export 已物理删除；不可变 v1 与 `hub_intent_adapter` 历史审计仍可解析，不能作为新执行输入。
+
+代码见 [objective](../../apps/scheduler/src/domains/plan-protocol/objective.ts)、[执行](../../apps/scheduler/src/domains/plan-protocol/execution.ts)、[输出](../../apps/scheduler/src/domains/plan-protocol/execution-output.ts)与 [ADR 0012](adr/0012-plan-v2-execution.md)。
