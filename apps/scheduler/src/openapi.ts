@@ -3159,6 +3159,80 @@ const OPS: Op[] = [
   // audit
   { method: "get", path: "/audit-logs", summary: "审计日志", scope: "admin", tags: ["Admin"] },
 
+  // network traffic audit (#1484)
+  {
+    method: "get",
+    path: "/projects/{id}/traffic-audit-policy",
+    summary: "读取项目网络流量审计策略",
+    description: "返回项目级受管流量审计开关、显式 TLS 解密授权、保留期和单次/项目存储上限。",
+    scope: "projects:read",
+    tags: ["TrafficAudit"],
+  },
+  {
+    method: "patch",
+    path: "/projects/{id}/traffic-audit-policy",
+    summary: "更新项目网络流量审计策略",
+    description: "登记审计范围不自动开启 TLS 解密；关闭审计时同步关闭解密。变更与 audit_logs 同事务落库。",
+    scope: "projects:write",
+    tags: ["TrafficAudit"],
+  },
+  {
+    method: "get",
+    path: "/canvases/{id}/traffic",
+    summary: "任务视角网络流量证据",
+    description: "汇总任务及其子 Job 的授权可见网络流量记录与采集会话状态，区分未观察到流量与未接入/不完整/失败。",
+    scope: "tasks:read",
+    tags: ["TrafficAudit"],
+  },
+  {
+    method: "get",
+    path: "/projects/{id}/traffic",
+    summary: "项目视角网络流量证据",
+    description: "仅汇总本项目下全部任务的授权可见流量记录，无项目权限拒绝返回列表、计数或详情。",
+    scope: "tasks:read",
+    tags: ["TrafficAudit"],
+  },
+  {
+    method: "get",
+    path: "/traffic-audit",
+    summary: "全局视角网络流量审计检索",
+    description: "权限范围内的跨项目/任务检索，列表、搜索、计数与项目视角共用同一访问边界，不绕过项目隔离。",
+    scope: "tasks:read",
+    tags: ["TrafficAudit"],
+  },
+  {
+    method: "get",
+    path: "/traffic-audit/{id}",
+    summary: "按统一证据 ID 查看网络流量详情",
+    description: "任务、项目、全局三入口共用同一证据 ID，返回归属、协议、路径证据与原文可见状态。",
+    scope: "tasks:read",
+    tags: ["TrafficAudit"],
+  },
+  {
+    method: "get",
+    path: "/traffic-audit/{id}/raw",
+    summary: "读取网络流量证据原文",
+    description: "已获项目权限的读者查看未脱敏目标原文；平台控制与模型网关记录不保存可用凭据；过期、已删或本副本不可见返回明确状态码。",
+    scope: "tasks:read",
+    tags: ["TrafficAudit"],
+  },
+  {
+    method: "delete",
+    path: "/traffic-audit/{id}",
+    summary: "删除网络流量证据原文并留存审计墓碑",
+    description: "要求提供删除原因；删除 BlobStore 中的原始字节，记录墓碑并在同事务写入 audit_logs。",
+    scope: "projects:write",
+    tags: ["TrafficAudit"],
+  },
+  {
+    method: "post",
+    path: "/traffic-audit/cleanup",
+    summary: "清理到期网络流量证据",
+    description: "按策略保留期清理到期原文字节，标记记录为 expired 并写入系统审计日志。",
+    scope: "admin",
+    tags: ["TrafficAudit"],
+  },
+
   // ---------- 平台导入导出（.deepsonarpack） ----------
   {
     method: "post",

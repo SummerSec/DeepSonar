@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   PutObjectCommand,
@@ -133,6 +134,18 @@ export class S3BlobStore implements BlobStore {
       if (name === "NotFound" || name === "NoSuchKey" || status === 404) return false;
       throw error;
     }
+  }
+
+  async delete(key: string): Promise<boolean> {
+    const existed = await this.exists(key);
+    if (existed) {
+      await this.client.send(new DeleteObjectCommand({
+        Bucket: this.bucket,
+        Key: this.objectKey(key),
+      }));
+    }
+    await rm(this.cachePath(key), { force: true }).catch(() => undefined);
+    return existed;
   }
 
   async materializeLocal(key: string): Promise<string> {

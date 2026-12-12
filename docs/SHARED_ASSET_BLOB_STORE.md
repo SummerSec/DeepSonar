@@ -216,7 +216,7 @@ docker compose exec -T scheduler node /app/apps/scheduler/dist/shared-asset-owne
 
 ## Canvas 级只读工作区快照（#1512 首切片）
 
-与单文件 `shared_assets` 解耦，新增 `workspace_snapshot_blobs`、`canvas_workspace_snapshots`、`job_workspace_snapshots`（schema 86）及独立 CAS 键前缀 `workspace-snapshots/sha256/<first-2>/<64-hex>`（原生支持 `fs` 与 `s3`）：
+与单文件 `shared_assets` 解耦，新增 `workspace_snapshot_blobs`、`canvas_workspace_snapshots`、`job_workspace_snapshots`（schema 87）及独立 CAS 键前缀 `workspace-snapshots/sha256/<first-2>/<64-hex>`（原生支持 `fs` 与 `s3`）：
 
 - **范围与冻结**：首切片仅开放只读 `source_baseline` 类别，固定四元组 `(project_id, canvas_id, snapshot_version, content_sha256)`；Job 创建时显式冻结进 `agent_snapshot_json.workspace_snapshots` 并写入 `job_workspace_snapshots`，不自动选择最新版本，不构成 Fact / Artifact / Finding，也不改变 Verify 硬门。
 - **同一权限与撤销边界**：清单、详情、归档下载、Job 冻结与 provision 共用 `authorizeCanvasWorkspaceSnapshotAccess`（强制 `project_id` + `canvas_id` 同源）；`active → revoked` 立即阻止新冻结、待 provision 挂载（`workspace_snapshot_revoked`）与正文下载，同时如实声明不收回撤销前已运行 Job 的既有副本。

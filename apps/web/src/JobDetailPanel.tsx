@@ -1,12 +1,13 @@
 import { RuntimeProcessEvidenceView } from "./RuntimeProcessEvidence";
 import { DeviceBindingView } from "./DeviceBindingView";
+import { CliBadge } from "./components/CliBadge";
 import { useJobRerun, CredentialRepairNotice } from "./useJobRerun";
 import { ArrowClockwise, PaperPlaneTilt, Stop, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type CanvasHumanMessage, type ContextDiagnostics, type JobDetail, type JobEvidence, type JobEvent, type JobSession, type ProviderCredential } from "./api";
 import { formatSnapshotModelField } from "./snapshot-model-label";
 import { FrozenProviderModelHealthSection } from "./FrozenProviderModelHealth";
-import { LiveStream, StreamView, recordsToStreamBlocks } from "./LiveStream";
+import { StreamView, recordsToStreamBlocks } from "./LiveStream";
 import { LiveTerminalWorkspace } from "./LiveTerminalWorkspace";
 import { JobUsageLedgerView } from "./UsageLedgerBoard";
 import { appendUniqueRows, loadNextPageWithCursorRecovery, mergeRefreshedPage } from "./canvas-page-sync";
@@ -595,9 +596,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
             </div>
             {detail && (
               <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px]">
-                <span className="rounded-full bg-acc-500/10 px-2 py-0.5 text-acc-300 ring-1 ring-acc-400/20">
-                  CLI {agentCli}
-                </span>
+                <CliBadge cli={agentCli} />
                 <span className="rounded-full bg-white/[.06] px-2 py-0.5 text-zinc-300 ring-1 ring-white/[.08]">
                   模型 {model}
                 </span>

@@ -63,6 +63,9 @@ export async function projectScopeHook(req: FastifyRequest, reply: FastifyReply)
   if (routeUrl.startsWith("/tokens/:id") && !isUuid(params.id)) {
     return reply.code(400).send({ error: "invalid token id", error_code: "INVALID_ID" });
   }
+  if (routeUrl.startsWith("/traffic-audit/:id") && !isUuid(params.id)) {
+    return reply.code(400).send({ error: "invalid traffic evidence id", error_code: "INVALID_ID" });
+  }
   const query = (req.query ?? {}) as { project_id?: string; canvas_id?: string };
   // Finding multi-select filters are authorized as a set before query/count.
   if (routeUrl === "/findings") {
@@ -200,6 +203,15 @@ export async function projectScopeHook(req: FastifyRequest, reply: FastifyReply)
     const [finding] = await sql`SELECT project_id FROM findings WHERE id = ${findingId}`;
     if (finding && !projectScopeAllows(actorProjectId, finding.project_id as string | null)) {
       return reply.code(403).send({ error: "token 仅限项目 " + actorProjectId, error_code: "PROJECT_MISMATCH" });
+    }
+    return;
+  }
+  if (routeUrl.startsWith("/traffic-audit/:id")) {
+    const evidenceId = params.id;
+    if (!evidenceId) return;
+    const [record] = await sql`SELECT project_id FROM traffic_evidence_records WHERE id = ${evidenceId}`;
+    if (record && !projectScopeAllows(actorProjectId, record.project_id as string | null)) {
+      return reply.code(403).send({ error: "token 仅限项目 " + actorProjectId, error_code: PROJECT_MISMATCH });
     }
     return;
   }

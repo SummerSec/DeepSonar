@@ -31,6 +31,8 @@ services:
       - ./opensandbox/config.toml:/etc/opensandbox/config.toml:ro
       # Official server only checks /.dockerenv; Podman needs this marker (#422).
       - ./opensandbox/dockerenv:/.dockerenv:ro
+      # Pinned OpenSandbox server does not bind extra paths into the egress sidecar.
+      # A mount here is not a sidecar mount. Do not treat it as capture attached.
       - opensandbox-data:/var/lib/opensandbox
     ports:
       - "127.0.0.1:18081:8080"

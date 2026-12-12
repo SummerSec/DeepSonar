@@ -14,7 +14,7 @@ export function FactEvidenceTable({ facts, onOpenFact, onOpenFinding, onOpenJob 
   return (
     <>
       <p className="theme-muted mb-3 text-[12px] leading-6" role="status">
-        已加载 {facts.length} 条记录，其中 {attentionCount} 条需处理，{inspectionCount} 条当前用途待核查。人工确认与发现的技术验证分别展示，具体影响见事实详情。
+        {attentionCount} 条需处理，{inspectionCount} 条用途待核查。人工确认与发现的技术验证分别记录。
       </p>
       <DataTable>
         <table className="w-full min-w-[980px]">

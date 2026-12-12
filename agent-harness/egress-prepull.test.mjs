@@ -73,6 +73,13 @@ for (const workflow of ['reverse-runtime.yml', 'release.yml']) {
     });
   }
 
+  test(`${workflow}: accepts pinned ghcr.io custom deepsonar-egress image`, () => {
+    const custom = `ghcr.io/summersec/deepsonar-egress@sha256:${'b'.repeat(64)}`;
+    const result = run(script, {contents: `[egress]\nimage = "${custom}"\n`, successAt: 1});
+    assert.equal(result.status, 0);
+    assert.deepEqual(result.calls, [`docker pull ${custom}`]);
+  });
+
   test(`${workflow}: four failures back off only before another attempt`, () => {
     const result = run(script);
     assert.equal(result.status, 1);

@@ -58,6 +58,14 @@ export class LocalBlobStore implements BlobStore {
     return Boolean(st?.isFile());
   }
 
+  async delete(key: string): Promise<boolean> {
+    const absolute = absolutePath(this.rootDir, key);
+    const existed = await stat(absolute).then((s) => s.isFile()).catch(() => false);
+    if (!existed) return false;
+    await rm(absolute, { force: true });
+    return true;
+  }
+
   async materializeLocal(key: string): Promise<string> {
     const absolute = absolutePath(this.rootDir, key);
     const st = await stat(absolute).catch(() => null);

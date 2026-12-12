@@ -7,9 +7,11 @@ import test from "node:test";
 import {
   LocalBlobStore,
   assertSharedAssetBlobUri,
+  assertTrafficEvidenceBlobUri,
   objectKeyFor,
   parseBlobStoreKind,
   sharedAssetBlobUri,
+  trafficEvidenceBlobUri,
 } from "./index.js";
 
 test("shared asset blob uri is CAS path", () => {
@@ -66,6 +68,29 @@ test("LocalBlobStore rejects path escape keys", async () => {
   try {
     const store = new LocalBlobStore(root);
     await assert.rejects(() => store.get("shared-assets/../secret"), /invalid_asset_blob_uri/);
+    await assert.rejects(() => store.get("traffic-evidence/../secret"), /invalid_traffic_blob_uri/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("LocalBlobStore supports traffic-evidence keys and deletion", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "deepsonar-traffic-blob-"));
+  try {
+    const store = new LocalBlobStore(root);
+    const projectId = "11111111-1111-4111-8111-111111111111";
+    const attemptId = "22222222-2222-4222-8222-222222222222";
+    const bytes = Buffer.from("raw-http-evidence");
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const key = trafficEvidenceBlobUri(projectId, attemptId, sha);
+    assert.equal(assertTrafficEvidenceBlobUri(key), key);
+
+    await store.put(key, bytes, { contentType: "application/json" });
+    assert.equal(await store.exists(key), true);
+    assert.deepEqual(await store.get(key), bytes);
+    assert.equal(await store.delete(key), true);
+    assert.equal(await store.exists(key), false);
+    assert.equal(await store.delete(key), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

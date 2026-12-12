@@ -3,7 +3,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { SearchableSelect } from "./SearchableSelect.js";
+import { SearchableMultiSelect, SearchableSelect } from "./SearchableSelect.js";
 
 const GLOBALS = ["window", "document", "HTMLElement", "Element", "Node", "IS_REACT_ACT_ENVIRONMENT"] as const;
 
@@ -56,6 +56,36 @@ test("keyboard moves and applies a searchless select", { timeout: 4000 }, async 
   assert.equal(dom.window.document.querySelector("[role='listbox']"), null);
   assert.equal(dom.window.document.activeElement, trigger, "Enter 应用后焦点必须回到触发按钮，才能继续 Tab");
   teardown(dom, root);
+});
+
+test("单选与多选弹层对齐触发框，重排后重新定位且不越过视口", async () => {
+  const { dom, root } = setup();
+  try {
+    // React 在导入时未见 DOM，会对搜索输入启用旧式事件探测。
+    Object.assign(dom.window.HTMLInputElement.prototype, { attachEvent() {}, detachEvent() {} });
+    const options = [{ value: "review", label: "独立复核" }];
+    await act(async () => root.render(createElement("div", null,
+      createElement(SearchableMultiSelect, { value: [], onChange() {}, options, placeholder: "全部类型" }),
+      createElement(SearchableSelect, { value: "", onChange() {}, options, placeholder: "全部状态", searchable: false }),
+    )));
+    const doc = dom.window.document;
+    for (const trigger of doc.querySelectorAll<HTMLButtonElement>('[role="combobox"]')) {
+      let rect = new dom.window.DOMRect(88, 50, trigger.textContent === "全部类型" ? 242 : 136, 44);
+      trigger.getBoundingClientRect = () => rect;
+      await act(async () => trigger.click());
+      const popup = doc.querySelector<HTMLElement>('[role="listbox"]')!;
+      assert.equal(popup.style.width, `${rect.width}px`);
+      assert.equal(popup.style.left, "88px");
+      rect = new dom.window.DOMRect(900, 690, 156, 44);
+      await act(async () => { dom.window.dispatchEvent(new dom.window.Event("resize")); });
+      assert.equal(popup.style.width, "156px");
+      assert.equal(popup.style.left, "856px");
+      assert.equal(popup.style.bottom, "84px");
+      await act(async () => key(dom, trigger, "Escape"));
+    }
+  } finally {
+    teardown(dom, root);
+  }
 });
 
 function HiddenNeighborsHarness() {

@@ -61,6 +61,7 @@ DELETE /imports/:id
 DELETE /projects/:id/role-configs/:roleId
 DELETE /skill-sources/:id
 DELETE /tasks/:canvasId
+DELETE /traffic-audit/:id
 DELETE /workers/:id
 GET /agent-roles
 GET /audit-logs
@@ -78,6 +79,7 @@ GET /canvases/:id/delta
 GET /canvases/:id/facts
 GET /canvases/:id/facts/:nodeId
 GET /canvases/:id/facts/summary
+GET /canvases/:id/traffic
 GET /canvases/:id/finding-research
 GET /canvases/:id/nodes/:nodeId
 GET /canvases/:id/quality
@@ -145,6 +147,8 @@ GET /projects/:id/readiness
 GET /projects/:id/role-configs
 GET /projects/:id/roles
 GET /projects/:id/settings
+GET /projects/:id/traffic
+GET /projects/:id/traffic-audit-policy
 GET /projects/:id/shared-assets
 GET /projects/:id/shared-assets/policy
 GET /projects/:id/skill-sources
@@ -170,6 +174,9 @@ GET /skill-sources/:id
 GET /tasks/:canvasId/retry-availability
 GET /terminal-ws
 GET /tokens
+GET /traffic-audit
+GET /traffic-audit/:id
+GET /traffic-audit/:id/raw
 GET /users
 GET /workers
 GET /workers/:id/probe-state
@@ -186,6 +193,7 @@ PATCH /global-settings
 PATCH /jobs/:id/priority
 PATCH /projects/:id
 PATCH /projects/:id/settings
+PATCH /projects/:id/traffic-audit-policy
 PATCH /projects/:id/shared-assets/policy
 PATCH /runtime-images/registry/channel
 PATCH /runtime-images/:id([0-9a-fA-F-]{36})/visibility
@@ -272,6 +280,7 @@ POST /tasks/:canvasId/unarchive
 POST /tokens
 POST /tokens/:id/revoke
 POST /tokens/:id/rotate
+POST /traffic-audit/cleanup
 POST /users
 POST /users/:id/password
 POST /workers/heartbeat
@@ -338,6 +347,7 @@ DELETE /imports/{id}
 DELETE /projects/{id}/role-configs/{roleId}
 DELETE /skill-sources/{id}
 DELETE /tasks/{canvasId}
+DELETE /traffic-audit/{id}
 DELETE /workers/{id}
 GET /agent-roles
 GET /audit-logs
@@ -350,6 +360,7 @@ GET /canvases/{id}/delta
 GET /canvases/{id}/facts
 GET /canvases/{id}/facts/summary
 GET /canvases/{id}/facts/{nodeId}
+GET /canvases/{id}/traffic
 GET /canvases/{id}/finding-research
 GET /canvases/{id}/messages
 GET /canvases/{id}/nodes/{nodeId}
@@ -414,6 +425,8 @@ GET /projects/{id}/reports
 GET /projects/{id}/role-configs
 GET /projects/{id}/roles
 GET /projects/{id}/settings
+GET /projects/{id}/traffic
+GET /projects/{id}/traffic-audit-policy
 GET /projects/{id}/shared-assets
 GET /projects/{id}/shared-assets/policy
 GET /projects/{id}/canvases/{canvasId}/workspace-snapshots
@@ -438,6 +451,9 @@ GET /tasks/{canvasId}/retry-availability
 GET /skill-sources
 GET /skill-sources/{id}
 GET /tokens
+GET /traffic-audit
+GET /traffic-audit/{id}
+GET /traffic-audit/{id}/raw
 GET /users
 GET /workers
 GET /workers/{id}/probe-state
@@ -451,6 +467,7 @@ PATCH /global-settings
 PATCH /jobs/{id}/priority
 PATCH /projects/{id}
 PATCH /projects/{id}/settings
+PATCH /projects/{id}/traffic-audit-policy
 PATCH /projects/{id}/shared-assets/policy
 PATCH /role-configs/{id}/agent-cli
 PATCH /role-configs/{id}/runtime-image
@@ -537,6 +554,7 @@ POST /tasks/{canvasId}/unarchive
 POST /tokens
 POST /tokens/{id}/revoke
 POST /tokens/{id}/rotate
+POST /traffic-audit/cleanup
 POST /users
 POST /users/{id}/password
 POST /workers/heartbeat

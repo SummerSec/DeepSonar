@@ -16,6 +16,8 @@ const ProjectDataPage = lazy(() => import("./pages/ProjectDataPage").then((modul
 const ProjectKnowledgePage = lazy(() => import("./pages/ProjectKnowledgePage").then((module) => ({ default: module.ProjectKnowledgePage })));
 const ProjectUsagePage = lazy(() => import("./pages/ProjectUsagePage").then((module) => ({ default: module.ProjectUsagePage })));
 const ProjectDeliveryPage = lazy(() => import("./pages/ProjectDeliveryPage").then((module) => ({ default: module.ProjectDeliveryPage })));
+const ProjectTrafficPage = lazy(() => import("./pages/ProjectTrafficPage").then((module) => ({ default: module.ProjectTrafficPage })));
+const TrafficAuditPage = lazy(() => import("./pages/TrafficAuditPage").then((module) => ({ default: module.TrafficAuditPage })));
 const TaskCanvasRoute = lazy(() => import("./pages/TaskCanvasRoute").then((module) => ({ default: module.TaskCanvasRoute })));
 const TasksPage = lazy(() => import("./pages/TasksPage").then((module) => ({ default: module.TasksPage })));
 const NotFoundPage = lazy(() => import("./pages/NotFoundPage").then((module) => ({ default: module.NotFoundPage })));
@@ -82,6 +84,14 @@ export default function App() {
           element={
             <Deferred>
               <FindingsPage scope="global" />
+            </Deferred>
+          }
+        />
+        <Route
+          path="traffic-audit"
+          element={
+            <Deferred>
+              <TrafficAuditPage />
             </Deferred>
           }
         />
@@ -181,6 +191,14 @@ export default function App() {
             element={
               <Deferred>
                 <ProjectKnowledgePage />
+              </Deferred>
+            }
+          />
+          <Route
+            path="traffic"
+            element={
+              <Deferred>
+                <ProjectTrafficPage />
               </Deferred>
             }
           />

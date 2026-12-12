@@ -4,6 +4,17 @@ import test from "node:test";
 
 const source = readFileSync(new URL("./CanvasView.tsx", import.meta.url), "utf8");
 
+test("画布只为活跃目标和计划中的广播显示流动信号，保留原始路径与静态模式", () => {
+  const edge = readFileSync(new URL("./orthogonal-edge.tsx", import.meta.url), "utf8");
+  const motion = readFileSync(new URL("./canvas-motion.css", import.meta.url), "utf8");
+  assert.match(source, /import "@xyflow\/react\/dist\/style.css"/);
+  assert.match(source, /motionEnabled && liveNodeIds.has\(e.to_node_id\)/);
+  assert.match(source, /motionEnabled && edge.status === "planned"/);
+  assert.match(source, /active && subset.nodes.length <= 80 && subset.edges.length <= 160/);
+  assert.match(edge, /path=\{path\}[\s\S]*?data\?\.active &&[\s\S]*?d=\{path\}/);
+  assert.match(motion, /prefers-reduced-motion: reduce[\s\S]*?\.deepsonar-edge-active-flow \{ display: none/);
+});
+
 test("canvas utilities expose accessible toggles and image export", () => {
   assert.match(source, /defaultCanvasFiltersOpen\(/);
   assert.match(source, /const \[broadcastLedgerOpen, setBroadcastLedgerOpen\] = useState\(false\)/);
@@ -36,7 +47,7 @@ test("canvas utilities expose accessible toggles and image export", () => {
   assert.match(source, /首批总计 \{DEFAULT_VISIBLE_NODE_BUDGET\} 个节点/);
   assert.match(source, /const elkEdgePoints = elkResult\?\.key === layoutKey \? elkResult\.edgePoints : null/);
   assert.match(source, /elkEdgePoints,\s*fallbackPos,/);
-  assert.match(source, /data: \{ points: edgeRoutes\.get\(e\.id\) \}/);
+  assert.match(source, /data: \{ points: edgeRoutes\.get\(e\.id\), active \}/);
   assert.match(source, /projected\.add\(focusNodeId\)/, "explicit node focus bypasses the default projection budget");
   assert.match(source, /traceDisplayIds\(baseDisplayIds, traceIds\.nodeIds, traceMode\)/);
   assert.match(source, /导出当前可见投影为 PNG/);

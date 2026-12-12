@@ -16,6 +16,7 @@ import {
   type SkillSourceDetail,
 } from "./api";
 import { MarkdownView } from "./MarkdownView";
+import { CliIcon } from "./components/CliBadge";
 import { SearchableMultiSelect, SearchableSelect } from "./SearchableSelect";
 import { HelpTip } from "./ui";
 import {
@@ -408,7 +409,7 @@ export function RoleConfigEditor({
               <label className={labelCls}>跨 CLI 候选的全局偏好</label>
               <SearchableSelect value={form.agent_cli} onChange={(agent_cli) => setForm({ ...form, agent_cli })}
                 options={[{ value: "claude-code", label: "Claude Code" }, { value: "pi", label: "Pi" }, { value: "dsh", label: "DSH" }]}
-                placeholder="未指定（由可用凭据决定）" ariaLabel="全局 CLI 偏好" clearable />
+                optionIcon={cli => <CliIcon cli={cli} />} placeholder="未指定（由可用凭据决定）" ariaLabel="全局 CLI 偏好" clearable />
               <label className={labelCls}>全局模型偏好</label>
               <input className={inputCls} value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })}
                 placeholder="未指定（使用凭据配置）" />

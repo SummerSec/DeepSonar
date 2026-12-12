@@ -11,6 +11,7 @@ interface BaseProps {
   className?: string;
   emptyText?: string;
   clearable?: boolean;
+  optionIcon?: (value: string) => ReactNode;
   /** 选项少时直接列出，不显示搜索框。 */
   searchable?: boolean;
 }
@@ -47,8 +48,9 @@ function moveFocusFrom(anchor: HTMLElement, direction: 1 | -1): void {
   (next ?? anchor).focus();
 }
 
-function SelectPopup({ options, selected, multiple, clearable, searchable, onSelect, onClear, onClose, anchor, popupId, emptyText }: {
+function SelectPopup({ options, optionIcon, selected, multiple, clearable, searchable, onSelect, onClear, onClose, anchor, popupId, emptyText }: {
   options: readonly SelectOption[];
+  optionIcon?: BaseProps["optionIcon"];
   selected: readonly string[];
   multiple: boolean;
   clearable: boolean;
@@ -67,23 +69,23 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
     const index = options.findIndex((option) => selected.includes(option.value));
     return index >= 0 ? index : 0;
   });
-  const [position, setPosition] = useState({ top: 0, left: 0, width: 260, above: false });
+  const [position, setPosition] = useState({ inset: 0, left: 0, width: 260, above: false });
   const visible = searchable ? filterSelectOptions(options, query) : options;
 
   useEffect(() => setActiveIndex(0), [query]);
 
   const updatePosition = useCallback(() => {
     const rect = anchor.getBoundingClientRect();
-    const width = Math.min(Math.max(rect.width, searchable ? 360 : 160), Math.max(24, window.innerWidth - 24));
-    const estimatedHeight = Math.min(420, (searchable ? 112 : 64) + options.length * 44);
-    const above = window.innerHeight - rect.bottom < estimatedHeight && rect.top > estimatedHeight;
+    const width = Math.min(rect.width, Math.max(0, window.innerWidth - 24));
+    const below = window.innerHeight - rect.bottom;
+    const above = below < Math.min(378, (searchable ? 130 : 82) + options.length * 44) && rect.top > below;
     const next = {
-      top: above ? Math.max(12, rect.top - estimatedHeight - 6) : rect.bottom + 6,
+      inset: above ? window.innerHeight - rect.top + 6 : rect.bottom + 6,
       left: Math.min(Math.max(12, rect.left), Math.max(12, window.innerWidth - width - 12)),
       width,
       above,
     };
-    setPosition((current) => current.top === next.top && current.left === next.left && current.width === next.width && current.above === next.above ? current : next);
+    setPosition((current) => current.inset === next.inset && current.left === next.left && current.width === next.width && current.above === next.above ? current : next);
   }, [anchor, options.length, searchable]);
 
   // 单选选中后弹层会被卸载，焦点必须回到触发按钮；否则键盘用户停在已消失的弹层上，无法继续 Tab。
@@ -129,11 +131,14 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
         moveFocusFrom(anchor, event.shiftKey ? -1 : 1);
       }
     };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reposition);
+    observer?.observe(anchor);
     window.addEventListener("resize", reposition);
     window.addEventListener("scroll", reposition, true);
     document.addEventListener("pointerdown", dismiss);
     document.addEventListener("keydown", keydown);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", reposition);
       window.removeEventListener("scroll", reposition, true);
       document.removeEventListener("pointerdown", dismiss);
@@ -141,14 +146,15 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
     };
   }, [anchor, onClose, updatePosition]);
 
-  const maxHeight = position.above ? "360px" : `min(360px, calc(100vh - ${position.top + 12}px))`;
+  const maxHeight = `min(360px, calc(100dvh - ${position.inset + 12}px))`;
   return createPortal(
     <div ref={popupRef} id={popupId} role="listbox" aria-multiselectable={multiple || undefined}
       tabIndex={searchable ? undefined : -1} onKeyDown={searchable ? undefined : onOptionKey}
       aria-activedescendant={searchable || !visible[activeIndex] ? undefined : `${popupId}-option-${activeIndex}`}
-      className="searchable-select-popup theme-drawer fixed z-[140] overflow-hidden rounded-lg border shadow-2xl"
-      style={{ top: position.top, left: position.left, width: position.width, maxHeight }}>
-      {searchable && <div className="searchable-select-popup-search border-b p-2">
+      data-glass="thick"
+      className="searchable-select-popup theme-drawer fixed z-[140] flex flex-col overflow-y-auto rounded-2xl border shadow-2xl"
+      style={{ [position.above ? "bottom" : "top"]: position.inset, left: position.left, width: position.width, maxHeight }}>
+      {searchable && <div className="searchable-select-popup-search shrink-0 border-b p-2">
         <label className="flex h-9 items-center gap-2 rounded-md border px-2.5 focus-within:border-acc-400/35">
           <MagnifyingGlass size={14} className="theme-muted shrink-0" aria-hidden="true" />
           <input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)}
@@ -159,7 +165,7 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
           {query && <button type="button" onClick={() => setQuery("")} className="theme-muted hover:text-[var(--text)]" aria-label="清空搜索"><X size={13} /></button>}
         </label>
       </div>}
-      <div className="max-h-[250px] overflow-y-auto p-1.5">
+      <div className="max-h-[250px] min-h-12 overflow-y-auto p-1.5 [overflow-wrap:anywhere]">
         {visible.length ? visible.map((option, index) => {
           const checked = selected.includes(option.value);
           const highlighted = index === activeIndex;
@@ -172,6 +178,7 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
           const markClass = `grid size-4 shrink-0 place-items-center border mt-0.5 ${shape} ${markTone}`;
           return <button id={`${popupId}-option-${index}`} key={option.value} type="button" role="option" aria-selected={checked} disabled={option.disabled} title={optionTitle(option)} onMouseEnter={() => setActiveIndex(index)} onClick={() => select(option.value)} className={rowClass}>
             <span className={markClass}><Check size={10} weight="bold" /></span>
+            {optionIcon && <span className="shrink-0" aria-hidden="true">{optionIcon(option.value)}</span>}
             <span className="min-w-0 flex-1">
               <span className="block whitespace-normal break-words">{option.label}</span>
               {option.hint ? <span className="theme-muted mt-0.5 block text-[10px] leading-4">{option.hint}</span> : null}
@@ -179,19 +186,20 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
           </button>;
         }) : <div className="theme-muted px-3 py-8 text-center text-[11px]">{emptyText}</div>}
       </div>
-      {(multiple || (clearable && selected.length > 0)) && <div className="theme-divider flex items-center justify-between border-t px-2.5 py-2">
+      {(multiple || (clearable && selected.length > 0)) && <div className="theme-divider flex shrink-0 flex-wrap items-center justify-between gap-1 border-t px-2 py-1.5">
         <span className="theme-muted font-mono text-[9px]">{multiple ? `已选 ${selected.length} 项` : "单选"}</span>
         <div className="flex items-center gap-1.5">
           {clearable && selected.length > 0 && <button type="button" onClick={onClear} className="theme-muted rounded px-2 py-1 text-[10px] hover:bg-[var(--surface-tint-strong)] hover:text-[var(--text)]">清空</button>}
-          {multiple && <button type="button" onClick={onClose} className="rounded bg-acc-500/[.12] px-2.5 py-1 text-[10px] text-acc-400 ring-1 ring-acc-400/20">完成</button>}
+          {multiple && <button type="button" onClick={() => { onClose(); anchor.focus(); }} className="rounded bg-acc-500/[.12] px-2.5 py-1 text-[10px] text-acc-400 ring-1 ring-acc-400/20">完成</button>}
         </div>
       </div>}
     </div>, document.body,
   );
 }
 
-function Trigger({ selectedOptions, placeholder, label, ariaLabel, open, popupId, triggerRef, onToggle, className }: {
+function Trigger({ selectedOptions, selectionCount = selectedOptions.length, placeholder, label, ariaLabel, open, popupId, triggerRef, onToggle, className }: {
   selectedOptions: readonly SelectOption[];
+  selectionCount?: number;
   placeholder: string;
   label?: string;
   ariaLabel?: string;
@@ -208,10 +216,12 @@ function Trigger({ selectedOptions, placeholder, label, ariaLabel, open, popupId
     <span className="searchable-select-trigger-primary">{selectedOptions[0].label}</span>
     {selectedOptions[0].hint ? <span className="searchable-select-trigger-hint">{selectedOptions[0].hint}</span> : null}
   </>;
+  if (selectionCount > selectedOptions.length) content = <span>已选 {selectionCount} 项</span>;
   return <div className={className ?? "filter-control"}>
     {label && <span>{label}</span>}
     <button ref={triggerRef} type="button" role="combobox" aria-label={ariaLabel ?? label ?? placeholder}
       title={title}
+      data-selected={selectionCount > 0 || undefined}
       aria-expanded={open} aria-controls={open ? popupId : undefined} aria-haspopup="listbox" onClick={onToggle}
       className="searchable-select-trigger flex min-h-8 min-w-[9rem] items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] outline-none transition-colors hover:border-[var(--line-strong)] focus:border-acc-400/35">
       <span className="searchable-select-trigger-copy min-w-0 flex-1">{content}</span>
@@ -220,26 +230,26 @@ function Trigger({ selectedOptions, placeholder, label, ariaLabel, open, popupId
   </div>;
 }
 
-export function SearchableSelect({ value, onChange, options, placeholder, label, ariaLabel, className, emptyText = "没有匹配选项", clearable = true, searchable = true }: SearchableSelectProps) {
+export function SearchableSelect({ value, onChange, options, optionIcon, placeholder, label, ariaLabel, className, emptyText = "没有匹配选项", clearable = true, searchable = true }: SearchableSelectProps) {
   const popupId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const selectedOptions = options.filter((option) => option.value === value);
   return <>
     <Trigger selectedOptions={selectedOptions} placeholder={placeholder} label={label} ariaLabel={ariaLabel} open={open} popupId={popupId} triggerRef={triggerRef} onToggle={() => setOpen((current) => !current)} className={className} />
-    {open && triggerRef.current && <SelectPopup options={options} selected={value ? [value] : []} multiple={false} clearable={clearable} searchable={searchable}
+    {open && triggerRef.current && <SelectPopup options={options} optionIcon={optionIcon} selected={value ? [value] : []} multiple={false} clearable={clearable} searchable={searchable}
       onSelect={(next) => { onChange(next); setOpen(false); }} onClear={() => { onChange(""); setOpen(false); }} onClose={() => setOpen(false)} anchor={triggerRef.current} popupId={popupId} emptyText={emptyText} />}
   </>;
 }
 
-export function SearchableMultiSelect({ value, onChange, options, placeholder, label, ariaLabel, className, emptyText = "没有匹配选项" }: SearchableMultiSelectProps) {
+export function SearchableMultiSelect({ value, onChange, options, optionIcon, placeholder, label, ariaLabel, className, emptyText = "没有匹配选项" }: SearchableMultiSelectProps) {
   const popupId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const selectedOptions = options.filter((option) => value.includes(option.value));
   return <>
-    <Trigger selectedOptions={selectedOptions} placeholder={placeholder} label={label} ariaLabel={ariaLabel} open={open} popupId={popupId} triggerRef={triggerRef} onToggle={() => setOpen((current) => !current)} className={className} />
-    {open && triggerRef.current && <SelectPopup options={options} selected={value} multiple clearable searchable
+    <Trigger selectedOptions={selectedOptions} selectionCount={value.length} placeholder={placeholder} label={label} ariaLabel={ariaLabel} open={open} popupId={popupId} triggerRef={triggerRef} onToggle={() => setOpen((current) => !current)} className={className} />
+    {open && triggerRef.current && <SelectPopup options={options} optionIcon={optionIcon} selected={value} multiple clearable searchable
       onSelect={(next) => onChange(toggleMultiValue(value, next))} onClear={() => onChange([])} onClose={() => setOpen(false)} anchor={triggerRef.current} popupId={popupId} emptyText={emptyText} />}
   </>;
 }

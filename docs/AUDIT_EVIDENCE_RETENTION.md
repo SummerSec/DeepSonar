@@ -1,7 +1,7 @@
 # 审计范围、证据可见性与留存
 
-> 状态：**as-built 摘要**（#1484 文档片）。只整理仓库里已经存在的事实，不扩大授权，也不启用任何采集。
-> 同步日期：2026-12-09
+> 状态：**as-built**（#1484）。记录平台审计、通用证据可见性，以及网络流量审计的采集、存储、权限、保留与删除契约。
+> 同步日期：2026-12-10
 > 权威来源：`database/schema.sql`、`apps/scheduler/src/openapi.ts`、[运行时视图](architecture/06-runtime-view.md)、[人工续做](HUMAN_CONTINUATION.md)、[ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 1. 审计：写什么、写到哪
@@ -33,10 +33,11 @@
 - **「未采集」不等于「没有」**：`unavailable` / `unpersisted` 必须如实呈现，不能显示为空列表。
 - **审计不含业务正文副本**：`before_json`/`after_json` 只存投影后的字段，不是完整请求体；需要正文复核时读原始证据，且受上述可见性约束。
 
-## 5. 与 #1484 的关系
+## 5. 网络流量审计（#1484）
 
-本文件只做**现状整理**，不启用 mitmproxy 采集、不改部署、不改权限，也不关闭 #1484。
-
-按 #1484 已更正的边界：受管且已授权环境内的出站连接应当可见，**不逐域名决定留不留痕**；平台调用不保存可用凭据，也不因此要求对已授权工程师默认遮蔽目标原文。
-
-仍未交付：采集的具体实现、证据保留期与删除责任、以及 mitmproxy 材料在 `BLOB_DIR` 下的存取与可见性规则。
+- **策略与显式授权**：`project_traffic_audit_policies`（`GET/PATCH /projects/:id/traffic-audit-policy`）区分 `enabled`（启用受管流量审计）与 `allow_tls_decryption`（显式 TLS 解密授权）。仅登记审计范围不开启 TLS 解密；策略变更与 `audit_logs` 同事务提交。
+- **OpenSandbox 被动采集接线**：`Dispatcher` 在 `allow_egress=true` 且项目开启审计时，通过 `prepareAttemptTrafficAudit` 创建 `traffic_capture_sessions` 并将 `trafficAudit` 传入 `OpenSandboxRunner`。空 `canvasId` 直接返回，不开 sidecar 采集。仅在显式授权 TLS 解密时设置 `OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true`，禁止设置 `OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE`。采集 addon 编进 egress 镜像。入口包装只在 `DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR` 存在时给 `mitmdump` 追加 `-s`。没有该目录时不加载 addon。不改写既有 Job 的冻结快照。当前钉住的 OpenSandbox server 创建 egress sidecar 时，只绑定运行时卷和可选上游 CA，不接受额外宿主机路径。控制容器上的挂载不是 sidecar 挂载。Scheduler 只有在 `DEEPSONAR_TRAFFIC_AUDIT_CAPTURE_DIR/<attemptId>` 目录存在时才把会话收口为已接入；目录不在则收口为 `not_attached`，不把零记录当成未观察到流量。本 PR 是第一阶段：采集与存储契约已就绪，sidecar 到 Scheduler 的回传通道还没有闭环。
+- **原文边界**：`platform_control`、`model_gateway` 与 `target` 都保留调用记录和类型。入库、索引和 BlobStore 不脱敏请求头、查询串、正文或 WebSocket 帧。原文字节按原样存放在可插拔 `BlobStore`（`traffic-evidence/<project_id>/<attempt_id>/<aa>/<sha256>`），并与日志、搜索索引分离。
+- **三入口同一证据 ID 与项目隔离**：任务（`GET /canvases/:id/traffic`）、项目（`GET /projects/:id/traffic`）与全局（`GET /traffic-audit`）共用 `traffic_evidence_records` 与统一单条查询（`GET /traffic-audit/:id`、`/raw`）。项目作用域 Token 在列表、搜索、计数、详情和原文下载中强制限制于所属项目；Token 撤销后重读立即拒绝。
+- **保留期、容量上限与删除责任**：单 Attempt 与单项目字节上限（默认 64 MiB / 1 GiB，可在项目策略配置）超限时标记 `truncated` 与会话 `storage_full`，不静默报完整。项目维护者（`projects:write`）可通过 `DELETE /traffic-audit/:id`（必填原因）删除原文并留存墓碑与 `audit_logs`；平台管理员（`admin`）可通过 `POST /traffic-audit/cleanup` 清理到期原文并标记 `expired`，过期或已删记录读取 `/raw` 返回 `410`。
+- **已验证与未验证边界**：离线隔离测试已覆盖 HTTPS 直连、上游 CONNECT 代理（未知目标 IP）、SSE 流式中断、WS 文本/二进制/异常断开、DNS 失败、未知协议、并发/重试/未知归属、三入口同 ID、撤权、过期与删除（`pnpm ci:unit:traffic-audit`、`pnpm ci:integration:traffic-audit`）；生产宿主机上的真实 OpenSandbox 1.3.0 容器实时 mitmproxy 采集仍需在具备 `CAP_NET_ADMIN` 的 Linux 容器宿主机环境实测。

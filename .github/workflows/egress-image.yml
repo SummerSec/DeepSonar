@@ -1,0 +1,127 @@
+name: egress-image
+
+on:
+  pull_request:
+    paths:
+      - "deploy/Dockerfile.opensandbox-egress"
+      - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
+      - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
+      - "deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh"
+      - ".github/workflows/egress-image.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/Dockerfile.opensandbox-egress"
+      - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
+      - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
+      - "deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh"
+      - ".github/workflows/egress-image.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: egress-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+      ALIYUN_REGISTRY_NAMESPACE: ${{ secrets.ALIYUN_REGISTRY_NAMESPACE }}
+      ALIYUN_REGISTRY_USERNAME: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
+      ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - id: ns
+        name: Resolve GHCR owner
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          printf 'owner=%s\n' "$owner" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" = "${{ github.repository }}" ]; then
+            printf 'push=true\n' >> "$GITHUB_OUTPUT"
+            printf 'tag=pr-%s\n' "${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] || [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            printf 'push=true\n' >> "$GITHUB_OUTPUT"
+            printf 'tag=%s\n' "sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          else
+            printf 'push=false\n' >> "$GITHUB_OUTPUT"
+            printf 'tag=pr-fork\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: acr-config
+        name: Check Aliyun ACR configuration
+        if: steps.ns.outputs.push == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ghcr_tag="ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-egress:${{ steps.ns.outputs.tag }}"
+          if [[ -n "$ALIYUN_REGISTRY" && -n "$ALIYUN_REGISTRY_NAMESPACE" && -n "$ALIYUN_REGISTRY_USERNAME" && -n "$ALIYUN_REGISTRY_PASSWORD" ]]; then
+            acr_tag="${ALIYUN_REGISTRY}/${ALIYUN_REGISTRY_NAMESPACE}/deepsonar-egress:${{ steps.ns.outputs.tag }}"
+            printf 'configured=true\n' >> "$GITHUB_OUTPUT"
+            printf 'acr_image=%s/%s/deepsonar-egress\n' "$ALIYUN_REGISTRY" "$ALIYUN_REGISTRY_NAMESPACE" >> "$GITHUB_OUTPUT"
+            {
+              printf 'tags<<EOF\n'
+              printf '%s\n' "$ghcr_tag"
+              printf '%s\n' "$acr_tag"
+              printf 'EOF\n'
+            } >> "$GITHUB_OUTPUT"
+          else
+            printf 'configured=false\n' >> "$GITHUB_OUTPUT"
+            printf 'tags=%s\n' "$ghcr_tag" >> "$GITHUB_OUTPUT"
+            echo 'ACR 凭据未完整配置，本次仅推送 GHCR。' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: docker/login-action@v3
+        if: steps.ns.outputs.push == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login Aliyun ACR
+        if: steps.ns.outputs.push == 'true' && steps.acr-config.outputs.configured == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.ALIYUN_REGISTRY }}
+          username: ${{ env.ALIYUN_REGISTRY_USERNAME }}
+          password: ${{ env.ALIYUN_REGISTRY_PASSWORD }}
+
+      - id: build
+        name: Build and push customized OpenSandbox egress image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.opensandbox-egress
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          sbom: false
+          push: ${{ steps.ns.outputs.push == 'true' }}
+          tags: ${{ steps.acr-config.outputs.tags || format('ghcr.io/{0}/deepsonar-egress:{1}', steps.ns.outputs.owner, steps.ns.outputs.tag) }}
+          cache-from: type=gha,scope=deepsonar-egress
+          cache-to: type=gha,mode=max,scope=deepsonar-egress
+
+      - name: Print immutable digest
+        if: steps.ns.outputs.push == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ghcr_ref="ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-egress@${{ steps.build.outputs.digest }}"
+          echo "EGRESS_IMMUTABLE_REF=${ghcr_ref}"
+          echo "### Customized OpenSandbox Egress Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "- GHCR: \`${ghcr_ref}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.acr-config.outputs.configured }}" = "true" ]; then
+            acr_ref="${{ steps.acr-config.outputs.acr_image }}@${{ steps.build.outputs.digest }}"
+            echo "EGRESS_ACR_IMMUTABLE_REF=${acr_ref}"
+            echo "- ACR: \`${acr_ref}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi

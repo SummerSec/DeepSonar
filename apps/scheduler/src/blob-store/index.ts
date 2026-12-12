@@ -7,15 +7,18 @@ export type { BlobStore, BlobStoreKind, BlobPutOptions } from "./types.js";
 export {
   assertManagedBlobUri,
   assertSharedAssetBlobUri,
+  assertTrafficEvidenceBlobUri,
   assertWorkspaceSnapshotBlobUri,
   objectKeyFor,
   sharedAssetBlobUri,
+  trafficEvidenceBlobUri,
   workspaceSnapshotBlobUri,
 } from "./keys.js";
 export { LocalBlobStore } from "./local.js";
 export { S3BlobStore } from "./s3.js";
 
 let sharedAssetStore: BlobStore | null = null;
+let trafficEvidenceStore: BlobStore | null = null;
 
 export function parseBlobStoreKind(raw: string | undefined): BlobStoreKind {
   const value = (raw ?? "fs").trim().toLowerCase();
@@ -44,10 +47,16 @@ export function createBlobStoreFromConfig(cfg: typeof config = config): BlobStor
   });
 }
 
-/** Shared-asset bytes only. Evidence/report cold storage still uses local BLOB_DIR. */
+/** Shared-asset bytes. Uses pluggable fs|s3 BlobStore. */
 export function getSharedAssetBlobStore(): BlobStore {
   if (!sharedAssetStore) sharedAssetStore = createBlobStoreFromConfig();
   return sharedAssetStore;
+}
+
+/** Traffic-audit raw evidence bytes. Uses pluggable fs|s3 BlobStore. */
+export function getTrafficEvidenceBlobStore(): BlobStore {
+  if (!trafficEvidenceStore) trafficEvidenceStore = createBlobStoreFromConfig();
+  return trafficEvidenceStore;
 }
 
 /** Test/reset hook — not used in production paths. */
@@ -57,4 +66,12 @@ export function resetSharedAssetBlobStoreForTests(): void {
 
 export function setSharedAssetBlobStoreForTests(store: BlobStore | null): void {
   sharedAssetStore = store;
+}
+
+export function resetTrafficEvidenceBlobStoreForTests(): void {
+  trafficEvidenceStore = null;
+}
+
+export function setTrafficEvidenceBlobStoreForTests(store: BlobStore | null): void {
+  trafficEvidenceStore = store;
 }

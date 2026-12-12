@@ -1390,3 +1390,56 @@ test("#1309 慢/不返回的宿主 verifyAbsent 不拖住原始失败与清理�
   assert.equal(cleaned, 1, "原有清理必须照常执行，不依赖诊断查询");
   assert.equal(proofs, 0, "未返回的查询不得凭空产生 host_verified_absent 观测");
 });
+
+test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress and decryption are authorized", () => {
+  const base = {
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    image: "img@sha256:" + "a".repeat(64),
+    limits,
+    env: { OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE: "true" },
+  };
+  // Restricted/none never enables transparent mitmproxy or expands egress.
+  const restricted = mapOpenSandboxCreateInput({
+    ...base,
+    network: "restricted",
+    gatewayUpstreamUrl: "http://127.0.0.1:3100/gateway",
+    trafficAudit: { enabled: true, allowTlsDecryption: true, maxBytes: 4096 },
+  });
+  assert.equal(restricted.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, undefined);
+  assert.equal(restricted.env.OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE, undefined);
+  assert.equal(restricted.networkPolicy.defaultAction, "deny");
+
+  // Registered scope without explicit TLS decryption does NOT enable mitmproxy decryption.
+  const scopeOnly = mapOpenSandboxCreateInput({
+    ...base,
+    network: "egress",
+    trafficAudit: { enabled: true, allowTlsDecryption: false, maxBytes: 8192, agentInstanceId: "hub-1", agentRole: "hub" },
+  });
+  assert.equal(scopeOnly.metadata["deepsonar.traffic_audit"], "enabled");
+  assert.equal(scopeOnly.metadata["deepsonar.traffic_decrypt"], "false");
+  assert.equal(scopeOnly.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, undefined);
+  assert.equal(scopeOnly.env.DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE, "hub-1");
+
+  // Explicit decryption authorization enables official transparent mitmproxy without disabling TLS verification.
+  const authorized = mapOpenSandboxCreateInput({
+    ...base,
+    network: "egress",
+    trafficAudit: {
+      enabled: true,
+      allowTlsDecryption: true,
+      maxBytes: 16384,
+      platformHosts: ["scheduler.internal", "deepsonar-gateway-proxy"],
+      agentInstanceId: "worker-sub-1",
+      agentRole: "audit",
+    },
+  });
+  assert.equal(authorized.metadata["deepsonar.traffic_decrypt"], "true");
+  assert.equal(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, "true");
+  assert.equal(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT, undefined);
+  assert.equal(
+    authorized.env.DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR,
+    "/var/lib/opensandbox/traffic-audit/22222222-2222-4222-8222-222222222222",
+  );
+  assert.equal(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE, undefined);
+});

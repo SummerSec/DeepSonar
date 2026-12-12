@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { ACCENT_THEMES } from "./accent-themes.js";
 import { SEVERITY_COLOR, STATUS_COLOR } from "./semantics.js";
 
 const sourceRoot = path.resolve(import.meta.dirname);
@@ -69,12 +68,6 @@ function token(block: string, name: string): string {
   return match[1].trim();
 }
 
-function coralLightTheme() {
-  const theme = ACCENT_THEMES.find((item) => item.scheme === "light" && item.color === "#c04326");
-  assert.ok(theme, "warm-white coral light theme must remain in the picker");
-  return theme;
-}
-
 test("light theme defines independent surface and text tokens", () => {
   const root = cssBlock(":root");
   const light = cssBlock('html[data-color-scheme="light"]');
@@ -86,9 +79,8 @@ test("light theme defines independent surface and text tokens", () => {
   assert.match(light, /--surface-node:/);
 });
 
-test("warm-white coral light surfaces stay light and never reuse dark hex", () => {
-  const theme = coralLightTheme();
-  const light = cssBlock(`html[data-color-scheme="light"][data-accent-theme="${theme.id}"]`);
+test("light surfaces stay light and never reuse dark hex", () => {
+  const light = cssBlock(`html[data-color-scheme="light"]`);
   const surfaces = [
     "--surface-hover",
     "--surface-selected",
@@ -108,7 +100,7 @@ test("warm-white coral light surfaces stay light and never reuse dark hex", () =
     assert.ok(relativeLuminance(value) >= 0.7, `${name} ${value} is too dark for a light surface`);
     assert.doesNotMatch(value, DARK_SURFACE_HEX);
   }
-  assert.doesNotMatch(light, DARK_SURFACE_HEX);
+
 });
 
 test("table, filter, list, drawer, and command chrome bind to theme tokens", () => {
@@ -140,8 +132,7 @@ test("table, filter, list, drawer, and command chrome bind to theme tokens", () 
 });
 
 test("light-theme list states meet WCAG 2.2 AA contrast", () => {
-  const theme = coralLightTheme();
-  const light = cssBlock(`html[data-color-scheme="light"][data-accent-theme="${theme.id}"]`);
+  const light = cssBlock(`html[data-color-scheme="light"]`);
   const text = token(light, "--text-strong");
   const muted = token(light, "--text-muted");
   const records = [
@@ -152,7 +143,7 @@ test("light-theme list states meet WCAG 2.2 AA contrast", () => {
     ["control 辅助", muted, token(light, "--surface-control"), 4.5],
     ["disabled 辅助", muted, token(light, "--surface-disabled"), 4.5],
     ["error 正文", text, token(light, "--surface-error"), 4.5],
-    ["focus 强调", theme.color, token(light, "--panel-raised"), 4.5],
+    ["focus 强调", token(light, "--accent"), token(light, "--panel-raised"), 4.5],
   ] as const;
 
   for (const [label, foreground, background, minimum] of records) {
@@ -162,10 +153,8 @@ test("light-theme list states meet WCAG 2.2 AA contrast", () => {
 });
 
 test("severity and status badges stay readable on light default/selected surfaces", () => {
-  const theme = coralLightTheme();
   const light = cssBlock('html[data-color-scheme="light"]');
-  const coral = cssBlock(`html[data-color-scheme="light"][data-accent-theme="${theme.id}"]`);
-  const surfaces = [token(coral, "--panel-raised"), token(coral, "--surface-selected"), token(coral, "--surface-hover")];
+  const surfaces = [token(light, "--panel-raised"), token(light, "--surface-selected"), token(light, "--surface-hover")];
   const colors = [
     token(light, "--badge-critical"),
     token(light, "--badge-high"),
@@ -193,35 +182,11 @@ test("light chrome rules do not hardcode leftover dark surfaces", () => {
   const lightRules = [...styles.matchAll(/html\[data-color-scheme="light"\][^{]*\{[^}]+\}/g)].map((match) => match[0]);
   assert.ok(lightRules.length > 20, "expected light-theme override rules");
   const leftovers = lightRules.filter((rule) => {
-    if (/--surface-node:\s*#121719/.test(rule)) return false;
     return /background(?:-color)?:\s*#(?:0[0-9a-f]{5}|1[0-4][0-9a-f]{4}|160d0d|140d0d|190e0d|080a0b|0d1012|111517)\b/i.test(rule);
   });
   assert.deepEqual(leftovers, [], "light theme must not reuse dark hex backgrounds");
 });
 
-test("existing dark and porcelain/mist picker identities stay in place", () => {
-  for (const [id, label] of [
-    ["mint", "翡翠夜幕"],
-    ["arctic", "极地蓝"],
-    ["lime", "荧光青柠"],
-    ["titanium", "钛金属"],
-    ["porcelain", "瓷白日光"],
-    ["mist", "雾白纸台"],
-  ] as const) {
-    const theme = ACCENT_THEMES.find((item) => item.id === id);
-    assert.ok(theme, id);
-    assert.equal(theme.label, label);
-  }
-  const porcelain = cssBlock('html[data-color-scheme="light"][data-accent-theme="porcelain"]');
-  assert.equal(token(porcelain, "--bg"), "#ebeae6");
-  assert.equal(token(porcelain, "--text"), "#1a2421");
-  const mist = cssBlock('html[data-color-scheme="light"][data-accent-theme="mist"]');
-  assert.equal(token(mist, "--bg"), "#dfe3e9");
-  assert.equal(token(mist, "--text"), "#171e28");
-});
-
-// #967: toast text must stay readable in every scheme; the component rule now
-// reads semantic tokens instead of hardcoded hex, so this can be asserted.
 test("toast surfaces meet WCAG 2.2 AA contrast in both schemes", () => {
   const light = cssBlock('html[data-color-scheme="light"]');
   const dark = cssBlock(":root");

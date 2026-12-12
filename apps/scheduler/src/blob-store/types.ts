@@ -17,6 +17,8 @@ export interface BlobStore {
   put(key: string, bytes: Buffer, options?: BlobPutOptions): Promise<void>;
   get(key: string): Promise<Buffer>;
   exists(key: string): Promise<boolean>;
+  /** Delete bytes at a managed blob key (used for traffic evidence retention/deletion). */
+  delete?(key: string): Promise<boolean>;
   /**
    * Ensure a local filesystem path for volume injection / docker cp.
    * S3 backends may download into a local cache directory first.

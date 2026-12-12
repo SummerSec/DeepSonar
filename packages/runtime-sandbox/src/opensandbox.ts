@@ -266,16 +266,61 @@ export function mapOpenSandboxNetworkPolicy(
   };
 }
 
+export const OPENSANDBOX_TRAFFIC_AUDIT_META = "deepsonar.traffic_audit";
+export const OPENSANDBOX_TRAFFIC_DECRYPT_META = "deepsonar.traffic_decrypt";
+
+export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jobId" | "attemptId" | "network" | "trafficAudit">): {
+  env: Record<string, string>;
+  metadata: Record<string, string>;
+} {
+  const cfg = input.trafficAudit;
+  if (!cfg?.enabled || input.network !== "egress") {
+    return { env: {}, metadata: {} };
+  }
+  const decrypt = cfg.allowTlsDecryption === true;
+  const maxBytes = Math.max(1024, Math.floor(cfg.maxBytes));
+  const metadata: Record<string, string> = {
+    [OPENSANDBOX_TRAFFIC_AUDIT_META]: "enabled",
+    [OPENSANDBOX_TRAFFIC_DECRYPT_META]: decrypt ? "true" : "false",
+  };
+  if (cfg.agentInstanceId) metadata["deepsonar.agent_instance"] = cfg.agentInstanceId;
+  if (cfg.agentRole) metadata["deepsonar.agent_role"] = cfg.agentRole;
+  const env: Record<string, string> = {
+    DEEPSONAR_TRAFFIC_AUDIT_ENABLED: "1",
+    DEEPSONAR_TRAFFIC_AUDIT_JOB_ID: input.jobId,
+    DEEPSONAR_TRAFFIC_AUDIT_ATTEMPT_ID: input.attemptId,
+    DEEPSONAR_TRAFFIC_AUDIT_MAX_BYTES: String(maxBytes),
+    ...(cfg.agentInstanceId ? { DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE: cfg.agentInstanceId } : {}),
+    ...(cfg.agentRole ? { DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE: cfg.agentRole } : {}),
+    ...(cfg.platformHosts && cfg.platformHosts.length > 0
+      ? { DEEPSONAR_TRAFFIC_AUDIT_PLATFORM_HOSTS: cfg.platformHosts.join(",") }
+      : {}),
+  };
+  // Only enable transparent MITM decryption when explicitly authorized; never disable upstream TLS verification.
+  if (decrypt) {
+    env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT = "true";
+    // Addon is baked into the egress image system.py. OUT_DIR is the capture signal.
+    // Do not set OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT: upstream split_egress_env rejects it.
+    env.DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR = `/var/lib/opensandbox/traffic-audit/${input.attemptId}`;
+  }
+  return { env, metadata };
+}
+
 export function mapOpenSandboxCreateInput(input: ProvisionInput): OpenSandboxCreateInput {
   const limits = requireOpenSandboxLimits(input.limits);
   const extensions = openSandboxCreateExtensions(undefined, { kubernetes: Boolean(input.kubernetesResources) });
+  const trafficAudit = mapOpenSandboxTrafficAuditConfig(input);
+  const mergedEnv = { ...(input.env ?? {}), ...trafficAudit.env };
+  // Never allow caller env to bypass upstream TLS verification in transparent mitmproxy mode.
+  delete mergedEnv.OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE;
   return {
     image: input.image,
-    env: input.env ?? {},
+    env: mergedEnv,
     metadata: {
       [OPENSANDBOX_JOB_META]: input.jobId,
       [OPENSANDBOX_ATTEMPT_META]: input.attemptId,
       ...(input.resourceLabels ?? {}),
+      ...trafficAudit.metadata,
     },
     resource: {
       cpu: input.kubernetesResources && !Number.isInteger(limits.cpu)

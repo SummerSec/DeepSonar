@@ -40,9 +40,6 @@ export function TaskContractEditor({ value, onChange, disabled = false }: {
   const modeNotes = outcomeModeNotes(parsed.contract?.outcome);
   return <details className="mt-4 rounded-lg border border-white/10 p-3">
     <summary className="cursor-pointer text-sm text-zinc-300">任务规格与前置条件（可选）</summary>
-    <p className="mt-2 text-xs leading-6 text-zinc-400">选择适用场景并补充 JSON。不要填写密码、Token 或 Cookie，凭据只用引用。声明权限不能授予权限，创建后仍会检查派发条件。</p>
-    <p className="mt-2 text-xs leading-6 text-zinc-400">契约要写清目标、资产、范围、完成标准和证据要求；缺项会阻止创建与派发。</p>
-    <p className="mt-2 text-xs leading-6 text-zinc-400">动作范围：read 只读；workspace_write 只在隔离工作区内改代码、构建和测试；write 会写入目标业务系统，需额外核验；egress 为出网。</p>
     <div className="my-3 flex flex-wrap gap-2" aria-label="任务规格模板">
       {Object.entries(TASK_CONTRACT_TEMPLATES).map(([id, template]) => <button key={id} type="button" disabled={disabled || Boolean(value.trim())} className="rounded border border-white/10 px-3 py-1 text-xs text-zinc-300 disabled:opacity-50" onClick={() => onChange(taskContractTemplateDraft(id as TaskContractTemplateId))}>{template.label}</button>)}
       <button type="button" disabled={disabled || !value} className="text-xs text-zinc-400" onClick={() => onChange("")}>清空契约</button>

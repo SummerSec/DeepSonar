@@ -334,6 +334,8 @@ pending → claimed → provisioning → running → succeeded
 
 ## 10. 前端信息架构
 
+Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。外观支持跟随系统、浅色与深色。画布动效只表达已有状态和操作，不产生业务事件。
+
 - **一级导航**：态势、项目、Agent、Agent 市场、镜像。治理域拆为 `/settings/credentials`（Provider 账号）与 `/agents?tab=roles`（角色职责/指令/工具）。项目工作区不单设镜像页签，由项目设置跳往平台 `/images?project_id=` 统一管理（#1020）；项目 Provider 默认账号显式选择、不重复建账号编辑器（[#914](docs/architecture/09-interface-specs.md#项目默认-provider-账号选择914)）。
 - **任务工作台六个固定一级视图**（选中 `tab` / `panel` 写入 URL，后台刷新不得强制切换）：
   1. **总览**：目标、当前阶段、活跃工作、人工介入、质量与下一步动作；
@@ -362,7 +364,7 @@ pending → claimed → provisioning → running → succeeded
 
 | 方向 | 当前状态（as-built） | 开放演进 / 待补边界 |
 | --- | --- | --- |
-| 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级只读 `source_baseline` 工作区快照（schema 86：统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、双门活跃引用回收、合成 benchmark manifest）已落地 | `build_and_index_cache`、`analysis_context`、Kubernetes 只读多挂与真实模型召回收益未实测（`unknown`） |
+| 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级只读 `source_baseline` 工作区快照（schema 87：统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、双门活跃引用回收、合成 benchmark manifest）已落地 | `build_and_index_cache`、`analysis_context`、Kubernetes 只读多挂与真实模型召回收益未实测（`unknown`） |
 | 架构治理（#741） | 编号规格、十二视图、追溯矩阵、[ADR 索引](docs/architecture/adr/README.md)与文档同步 Skill 已接入 CI 门禁 | 语义一致性与可变数字仍须人工逐条复核 |
 | Artifact-first（#444） | Phase 1 落地：Artifact 为内部写入真相，Finding 为投影 | 扩展 Claim/Evidence/Evaluation/Projection，清理双源 |
 | RepairFeedback（#446/#776） | Control 严格拒绝、完成回执/revision、独立 repair-token 额度与 Web 只读四类投影已落地 | 通用 Completion Gate、完整 Proposal/Receipt/Settlement |
