@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-12
+
+### 修复
+
+- 补齐离线升级配置预检器 `ROW_KEYS` 中缺失的 `global_settings` 与 `projects` 7 个公平调度列，并增加与 `database/schema.sql` 整表列对齐的回归守卫，修复跨版本受控升级预检误报 `UNKNOWN_OR_REMOVED_FIELD`（#1538、#1539）。
+
+### 升级
+
+- 数据库基线与 `v0.7.6` 相同（schema 85）：从 `v0.7.6` 升级无需重建表结构；从 `v0.7.4`（schema 83）升级需先备份并按受控升级流程执行基线重建。
+
 ## [0.7.6] - 2026-12-12
 
 ### 变更
@@ -2073,3 +2083,4 @@
 [0.7.4]: https://github.com/SummerSec/DeepSonar/compare/v0.7.3...v0.7.4
 [0.7.5]: https://github.com/SummerSec/DeepSonar/compare/v0.7.4...v0.7.5
 [0.7.6]: https://github.com/SummerSec/DeepSonar/compare/v0.7.5...v0.7.6
+[0.7.7]: https://github.com/SummerSec/DeepSonar/compare/v0.7.6...v0.7.7

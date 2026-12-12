@@ -1,4 +1,5 @@
-import { ArrowRight, Folder, LockKey, WarningCircle } from "@phosphor-icons/react";
+import { Project as ProjectIcon } from "./BusinessIcons";
+import { ArrowRight, LockKey, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api, type Project } from "../api";
@@ -79,7 +80,7 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
             <h2 id={`new-project-title-${instanceId}`}>创建一个项目空间</h2>
             <p>项目只定义长期边界：角色、凭据、启用镜像与证据。创建后不会铸造画布或派发 Hub，第一项任务可以稍后再下。</p>
           </div>
-          <div className="intent-launch-signal" aria-hidden="true"><Folder size={22} weight="light" /><span>NO TASK YET</span></div>
+          <div className="intent-launch-signal" aria-hidden="true"><ProjectIcon size={22} /><span>NO TASK YET</span></div>
         </div>
 
         {canCancel && onCancel && (

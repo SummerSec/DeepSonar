@@ -638,18 +638,6 @@ export function SettingsPanel({
         )}
         {activeTab === "rules" && rules && (!projectId || settings) && (
           <div className="flex flex-col gap-4">
-            {projectId && (
-              <section>
-                <div className="flex items-center gap-1 rounded-[10px] border border-ink-700 bg-ink-900/60 px-4 py-3 text-[13px] text-zinc-300">
-                  项目规则与覆盖说明
-                  <HelpTip>
-                    各角色的指令 / 平台工具 / 模块在<strong>「角色配置」tab 的项目覆盖</strong>中维护；
-                    运行时 CLI / Provider / 模型由项目白名单与 Hub 组合决定；账号本身在「Provider 凭据」页管理。RoleConfig 仅维护职责与指令。
-                  </HelpTip>
-                </div>
-              </section>
-            )}
-
             {!projectId && rules && (
               <GlobalJobQuotaSection storedRules={storedGlobalRules} rules={rules}
                 activeJobs={Object.values(cliActive).reduce((sum, value) => sum + Number(value || 0), 0)}
@@ -847,13 +835,13 @@ export function SettingsPanel({
                 {numField(
                   "maxHubRounds",
                   "hub 轮次上限",
-                  "0 表示不限制。正整数才是防失控护栏，不能代替完成门 / 无进展刹车。",
+                  "0 表示不限制",
                 )}
                 {numField("maxIntentsPerDecision", "单次派发意图上限")}
                 {numField(
                   "maxFollowupsPerJob",
                   "每 job 派生上限",
-                  "单个 audit 最多自动建多少个 verify，防队列打爆。",
+                  "单个审计任务的最大自动验证数",
                 )}
                 {numField(
                   "maxFollowupDepth",
@@ -1081,8 +1069,7 @@ export function SettingsPanel({
             <div className="flex items-center gap-1 text-[13px] text-zinc-400">
               模块源
               <HelpTip>
-                Agent 的插件 / skill 集中托管在 Git 仓库（默认内置 <code>DeepSonar-Skills</code>
-                ）。同步只暂存候选；显式批准并启用后，所有未显式停用此源的项目后续 Job 默认可用，无需各项目勾选。不会修改已创建 Job 快照。
+                集中托管 Agent 插件与 Skill 的 Git 仓库；批准启用后对后续新 Job 生效。
               </HelpTip>
             </div>
 

@@ -1,5 +1,5 @@
 import type { BindableRoleConfig, Project, ProviderCredential } from "./api";
-import { extractModelsFromSettingsClient, type AgentCli } from "./CredentialConfigEditor";
+import { extractModelsFromSettingsClient, type AgentCli } from "./credential-config-settings";
 
 export const CLI_LABEL: Record<string, string> = {
   "claude-code": "Claude Code",
@@ -183,7 +183,10 @@ export function groupBindableRoles(
   }
   const sortRoles = (items: BindableRoleConfig[]) =>
     items.slice().sort((a, b) => {
-      const kindRank = (rc: BindableRoleConfig) => (rc.role_kind === "system" ? 0 : rc.role_kind === "hub" ? 1 : 2);
+      const kindRank = (rc: BindableRoleConfig) => {
+        if (rc.role_kind === "system") return 0;
+        return rc.role_kind === "hub" ? 1 : 2;
+      };
       const d = kindRank(a) - kindRank(b);
       if (d !== 0) return d;
       return (a.role_title || a.role_name).localeCompare(b.role_title || b.role_name, "zh");

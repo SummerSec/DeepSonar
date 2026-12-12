@@ -14,7 +14,8 @@ import { createPortal } from "react-dom";
 import { SearchableSelect } from "./SearchableSelect";
 import { STATUS_COLOR, SEVERITY_COLOR } from "./semantics";
 
-const STATUS_LABEL: Record<string, string> = {
+export const STATUS_LABEL: Record<string, string> = {
+  active: "活跃",
   pending: "等待中",
   readable: "可阅读",
   not_yet_generated: "尚未生成",
@@ -25,6 +26,7 @@ const STATUS_LABEL: Record<string, string> = {
   running: "执行中",
   waiting_human: "待人工",
   succeeded: "已完成",
+  completed: "已完成",
   failed: "失败",
   timeout: "已超时",
   orphan: "已失联",
@@ -62,7 +64,7 @@ export const DISPOSITION_OPTIONS: { value: string; label: string }[] = [
 
 function statusBadgeToken(status: string): string {
   if (["failed", "rejected", "timeout", "orphan"].includes(status)) return "--badge-failed";
-  if (["succeeded", "confirmed", "verified", "analysis_complete"].includes(status)) return "--badge-success";
+  if (["succeeded", "completed", "confirmed", "verified", "analysis_complete"].includes(status)) return "--badge-success";
   if (["open", "needs_human", "waiting_human"].includes(status)) return "--badge-warn";
   if (["running", "claimed", "provisioning", "generating", "reporting", "verifying", "active"].includes(status)) return "--badge-running";
   return "--badge-pending";
@@ -397,7 +399,7 @@ export function EmptyState({ title, hint, action }: { title: string; hint?: stri
 }
 
 export function PageSkeleton({ rows = 4 }: { rows?: number }) {
-  return <div className="page-scroll" aria-label="正在加载" aria-busy="true"><div className="skeleton-line h-3 w-28" /><div className="skeleton-line mt-4 h-10 w-64 max-w-[70%]" /><div className="skeleton-line mt-3 h-3 w-[440px] max-w-full" /><div className="mt-9 grid grid-cols-2 gap-3 lg:grid-cols-4">{Array.from({ length: 4 }, (_, index) => <div key={index} className="surface-shell"><div className="surface-core h-36 p-5"><div className="skeleton-line h-2 w-20" /><div className="skeleton-line mt-7 h-9 w-16" /><div className="skeleton-line mt-3 h-2 w-28" /></div></div>)}</div><div className="surface-shell mt-4"><div className="surface-core p-5">{Array.from({ length: rows }, (_, index) => <div key={index} className="flex items-center gap-4 border-b border-white/[.04] py-4 last:border-0"><div className="skeleton-line size-9 rounded-xl" /><div className="min-w-0 flex-1"><div className="skeleton-line h-3 w-1/3" /><div className="skeleton-line mt-2 h-2 w-1/2" /></div></div>)}</div></div></div>;
+  return <div className="page-scroll" role="status" aria-label="正在加载" aria-busy="true"><div className="skeleton-line h-3 w-28" /><div className="skeleton-line mt-4 h-10 w-64 max-w-[70%]" /><div className="skeleton-line mt-3 h-3 w-[440px] max-w-full" /><div className="mt-9 grid grid-cols-2 gap-3 lg:grid-cols-4">{Array.from({ length: 4 }, (_, index) => <div key={index} className="surface-shell"><div className="surface-core h-36 p-5"><div className="skeleton-line h-2 w-20" /><div className="skeleton-line mt-7 h-9 w-16" /><div className="skeleton-line mt-3 h-2 w-28" /></div></div>)}</div><div className="surface-shell mt-4"><div className="surface-core p-5">{Array.from({ length: rows }, (_, index) => <div key={index} className="flex items-center gap-4 border-b border-white/[.04] py-4 last:border-0"><div className="skeleton-line size-9 rounded-xl" /><div className="min-w-0 flex-1"><div className="skeleton-line h-3 w-1/3" /><div className="skeleton-line mt-2 h-2 w-1/2" /></div></div>)}</div></div></div>;
 }
 
 export function StatCard({ label, value, accent, hint, index = 0 }: { label: string; value: string | number; accent?: string; hint?: string; index?: number }) {

@@ -5,14 +5,9 @@ import { TrafficAuditExplorer } from "../components/TrafficAuditExplorer";
 import {
   CaretDown,
   DotsThree,
-  FileText,
-  Graph,
-  ListBullets,
   PaperPlaneTilt,
-  Note,
   Pause,
   Play,
-  SquaresFour,
   Target,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -40,7 +35,10 @@ import { FindingDetailPanel } from "../FindingDetailPanel";
 import { FactEvidenceTable } from "../FactEvidenceTable";
 import { FactDetailPanel } from "../FactDetailPanel";
 import { VERIFICATION_META } from "../semantics";
-import { factPageFilterKey, readFactPageFilters, updateFactPageQuery, type FactFilterKey } from "../fact-page-state";
+import { RunActions } from "../components/RunActions";
+import { CliBadge } from "../components/CliBadge";
+import { FilterBar } from "../components/FilterBar";
+import { FACT_FILTER_KEYS, factPageFilterKey, readFactPageFilters, updateFactPageQuery, type FactFilterKey } from "../fact-page-state";
 import { HumanInterventionBanner } from "../HumanInterventionBanner";
 import { HumanFactCard } from "../HumanFactCard";
 import { HumanMessageComposer } from "../HumanMessageComposer";
@@ -73,6 +71,7 @@ import { useCursorPageLoad } from "../useCursorPageLoad";
 import { CursorPageControls } from "../components/CursorPageControls";
 import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
+import { Evidence, Finding, MapGraph, Overview, Report, Run } from "../components/BusinessIcons";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
@@ -776,6 +775,11 @@ export function TaskCanvasPage() {
     setSearchParams(sp, { replace: true });
   };
 
+  const clearFilters = (keys: readonly string[]) => {
+    const next = new URLSearchParams(searchParams);
+    for (const key of keys) next.delete(key);
+    setSearchParams(next, { replace: true });
+  };
   const setMultiQuery = (key: "severity" | "profile" | "verify", values: string[]) => {
     setSearchParams(updateFindingQuery(searchParams, key, values), { replace: true });
   };
@@ -931,13 +935,13 @@ export function TaskCanvasPage() {
     return formatElapsed(job.started_at, job.finished_at, clock);
   };
 
-  const tabs: { key: TaskWorkbenchView; countLabel?: string; icon: typeof Graph }[] = [
-    { key: "overview", icon: SquaresFour },
-    { key: "canvas", icon: Graph },
-    { key: "facts", countLabel: taskWorkbenchTabCountLabel(facts.length, factsHasMore), icon: Note },
-    { key: "findings", countLabel: taskWorkbenchTabCountLabel(findings.length, findingsHasMore), icon: ListBullets },
-    { key: "jobs", countLabel: taskWorkbenchTabCountLabel(jobs.length, jobsHasMore), icon: Target },
-    { key: "report", icon: FileText },
+  const tabs: { key: TaskWorkbenchView; countLabel?: string; icon: typeof MapGraph }[] = [
+    { key: "overview", icon: Overview },
+    { key: "canvas", icon: MapGraph },
+    { key: "facts", countLabel: taskWorkbenchTabCountLabel(facts.length, factsHasMore), icon: Evidence },
+    { key: "findings", countLabel: taskWorkbenchTabCountLabel(findings.length, findingsHasMore), icon: Finding },
+    { key: "jobs", countLabel: taskWorkbenchTabCountLabel(jobs.length, jobsHasMore), icon: Run },
+    { key: "report", icon: Report },
   ];
 
   return (
@@ -1257,13 +1261,13 @@ export function TaskCanvasPage() {
             {searchParams.get("sub") === "traffic" ? (
               <TrafficAuditExplorer scope="task" projectId={projectId} canvasId={canvasId} initialEvidenceId={searchParams.get("evidence")} />
             ) : (<>
-            <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+            <FilterBar label="事实证据筛选" summary={!factsLoading && !factsError && `已加载 ${facts.length} 条`}
+              onClear={FACT_FILTER_KEYS.some(key => factFilters[key].length) ? () => clearFilters(FACT_FILTER_KEYS) : undefined}>
               <SearchableMultiSelect label="人工信任状态" value={factFilters.verification_status} onChange={(values) => setFactQuery("verification_status", values)} placeholder="全部状态" options={["unverified", "verifying", "verified", "rejected", "needs_human"].map((value) => ({ value, label: VERIFICATION_META[value].label }))} />
               <SearchableMultiSelect label="证据类型" value={factFilters.evidence_kind} onChange={(values) => setFactQuery("evidence_kind", values)} placeholder="全部类型" options={[{ value: "review", label: "独立复核" }, { value: "test", label: "运行测试" }]} />
               <SearchableMultiSelect label="关联 Finding" value={factFilters.finding_id} onChange={(values) => setFactQuery("finding_id", values)} placeholder="全部 Finding" options={factFindingFilterOptions} />
               <SearchableMultiSelect label="产出 Job" value={factFilters.job_id} onChange={(values) => setFactQuery("job_id", values)} placeholder="全部 Job" options={factJobFilterOptions} />
-              <span className="font-mono text-[10px] text-zinc-500">已加载 {facts.length} 条</span>
-            </div>
+            </FilterBar>
 
             {factsError ? (
               <EmptyState title="事实加载失败" hint={factsError} action={<button type="button" onClick={() => setFactsRefresh((value) => value + 1)} className="rounded-md bg-white/[.06] px-3 py-1.5 text-[11px] text-zinc-300 ring-1 ring-white/[.1]">重新加载</button>} />
@@ -1287,14 +1291,13 @@ export function TaskCanvasPage() {
 
         {tab === "findings" && (
           <div className={`${taskWorkbenchListPaneClass()} overflow-y-auto p-4 sm:p-6`}>
-            <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
-              <p className="text-[11px] leading-5 text-zinc-600">只列出本任务产出的发现；当前页 {visibleFindings.length} 条，筛选覆盖整个任务。</p>
-              <div className="flex flex-wrap gap-2">
-                <SearchableMultiSelect label="PROFILE" value={profiles} onChange={(values) => setMultiQuery("profile", values)} placeholder="全部 profile" options={profileOptions} />
-                <SearchableMultiSelect label="SEVERITY" value={severities} onChange={(values) => setMultiQuery("severity", values)} placeholder="全部 severity" options={["critical", "high", "medium", "low", "info"].map((value) => ({ value, label: value }))} />
-                <SearchableMultiSelect label="验证状态" value={verifyStatuses} onChange={(values) => setMultiQuery("verify", values)} placeholder="全部验证状态" options={FINDING_VERIFY_OPTIONS} />
-              </div>
-            </div>
+            <FilterBar label="任务发现筛选" summary={!findingList.loading && !findingList.error && `当前页 ${visibleFindings.length} 条`}
+              onClear={profiles.length || severities.length || verifyStatuses.length ? () => clearFilters(["profile", "severity", "verify", "cursor"]) : undefined}>
+              <SearchableMultiSelect label="审计方向" value={profiles} onChange={(values) => setMultiQuery("profile", values)} placeholder="全部方向" options={profileOptions} />
+              <SearchableMultiSelect label="风险等级" value={severities} onChange={(values) => setMultiQuery("severity", values)} placeholder="全部等级" options={["critical", "high", "medium", "low", "info"].map((value) => ({ value, label: value }))} />
+              <SearchableMultiSelect label="验证状态" value={verifyStatuses} onChange={(values) => setMultiQuery("verify", values)} placeholder="全部验证状态" options={FINDING_VERIFY_OPTIONS} />
+            </FilterBar>
+            <p className="theme-muted mb-3 text-[12px]">筛选覆盖本任务的全部发现。</p>
 
             {/* 待人工处理事实：hub 无法自动裁决的 fact，人工确认/排除后才会推进报告 */}
             {humanFacts.length > 0 && (
@@ -1398,25 +1401,22 @@ export function TaskCanvasPage() {
             <div className="mb-5">
               <UsageLedgerBoard scope="task" projectId={projectId} canvasId={canvasId} />
             </div>
-            <div className="mb-4 flex flex-col gap-3 rounded-2xl bg-white/[.018] p-3 ring-1 ring-white/[.045] sm:flex-row sm:flex-wrap sm:items-end">
+            <FilterBar label="任务运行筛选" summary={!jobsError && meta && `显示 ${visibleJobs.length} / ${jobs.length} 条`}
+              onClear={hasJobFilters ? () => { setJobStatusFilters([]); setJobRoleTypeFilters([]); setJobKeyword(""); } : undefined}>
               <SearchableMultiSelect value={jobStatusFilters} onChange={setJobStatusFilters} placeholder="全部状态" options={Array.from(new Set(jobs.map((job) => job.status))).sort().map((value) => ({ value, label: value }))} label="状态" />
               <SearchableMultiSelect value={jobRoleTypeFilters} onChange={setJobRoleTypeFilters} placeholder="全部角色 / 类型" options={jobRoleTypeOptions.map((value) => ({ value, label: value }))} label="角色 / Job 类型" />
-              <label className="filter-control min-w-0 flex-1 sm:min-w-[14rem]">
+              <label className="filter-control">
                 <span>关键词</span>
                 <input value={jobKeyword} onChange={(event) => setJobKeyword(event.target.value)} placeholder="ID、模型、凭据等" className="theme-input-surface w-full border px-3 py-1.5 text-[12px] text-zinc-200 outline-none placeholder:text-zinc-600" />
               </label>
-              <div className="flex items-center gap-3 sm:ml-auto">
-                <span className="font-mono text-[10px] text-zinc-500">显示 {visibleJobs.length} / {jobs.length}</span>
-                {hasJobFilters && <button type="button" onClick={() => { setJobStatusFilters([]); setJobRoleTypeFilters([]); setJobKeyword(""); }} className="font-mono text-[10px] text-acc-400 transition-colors hover:text-acc-300">清空</button>}
-              </div>
-            </div>
+            </FilterBar>
             <p className="mb-4 text-[11px] leading-5 text-zinc-600">
               只列出挂在本任务画布上的 Job（审计 / 验证等），不含其它任务。
             </p>
             {jobs.length === 0 ? (
               <EmptyState title="本任务暂无运行记录" hint="调度领取后会出现在这里" />
             ) : visibleJobs.length === 0 ? (
-              <EmptyState title="没有匹配的运行记录" hint="调整状态、角色 / Job 类型或关键词后重试。" action={<button type="button" onClick={() => { setJobStatusFilters([]); setJobRoleTypeFilters([]); setJobKeyword(""); }} className="rounded-full bg-white/[.05] px-3 py-1.5 text-[11px] text-zinc-300 ring-1 ring-white/[.08] transition-colors hover:bg-white/[.08]">清空筛选</button>} />
+              <EmptyState title="没有匹配的运行记录" hint="调整或清空上方筛选条件后重试。" />
             ) : (
               <DataTable>
                 <table className="w-full min-w-[800px]">
@@ -1433,7 +1433,9 @@ export function TaskCanvasPage() {
                   </thead>
                   <tbody>
                     {visibleJobs.map((j) => (
-                      <tr key={j.id} onClick={() => setQuery("job", j.id)} className="cursor-pointer transition-colors hover:bg-ink-850/80">
+                      <tr key={j.id} onClick={event => {
+                        if (!(event.target instanceof Element) || !event.target.closest(".run-actions")) setQuery("job", j.id);
+                      }} className="cursor-pointer transition-colors hover:bg-ink-850/80">
                         <td className={tdCls}>
                           <StatusBadge status={j.status} />
                           {j.error && (
@@ -1452,13 +1454,7 @@ export function TaskCanvasPage() {
                           )}
                         </td>
                         <td className={`${tdCls} font-mono text-[12px]`}>
-                          {j.agent_cli ? (
-                            <span className="rounded-md bg-acc-500/10 px-1.5 py-0.5 text-acc-300 ring-1 ring-acc-400/20">
-                              {j.agent_cli}
-                            </span>
-                          ) : (
-                            <span className="text-zinc-600">—</span>
-                          )}
+                          <CliBadge cli={j.agent_cli} />
                         </td>
                         <td className={`${tdCls} max-w-[180px] truncate font-mono text-[12px] text-zinc-300`} title={j.model ?? undefined}>
                           {j.model ?? "—"}
@@ -1473,20 +1469,19 @@ export function TaskCanvasPage() {
                           {jobElapsed(j)}
                         </td>
                         {jobRowHasActions && (
-                        <td className={tdCls} onClick={(e) => e.stopPropagation()}>
-                          <div className="flex flex-wrap gap-1.5">
-                          {jobCanReceiveHumanReply(j) && (
+                        <td className={tdCls}>
+                          <RunActions primary={jobCanReceiveHumanReply(j) ? (
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openHumanReply(humanMessageTargetNodeForJobId(j.id, nodes, jobs));
                               }}
-                              className="inline-flex items-center gap-1 rounded-md border border-amber-900/40 px-2.5 py-1 font-mono text-[12px] text-amber-300 transition-colors hover:bg-amber-950/40"
+                              className="run-primary-action"
                             >
                               <PaperPlaneTilt size={12} /> 回复
                             </button>
-                          )}
+                          ) : undefined}>
                           {humanInterventions.some((row) => row.jobId === j.id && row.pending) && (
                             <button
                               type="button"
@@ -1496,7 +1491,7 @@ export function TaskCanvasPage() {
                                 const item = humanInterventions.find((row) => row.jobId === j.id && row.pending);
                                 if (item) void ignoreIntervention(item);
                               }}
-                              className="inline-flex items-center gap-1 rounded-md border border-ink-700 px-2.5 py-1 font-mono text-[12px] text-zinc-400 transition-colors hover:text-zinc-200 disabled:opacity-50"
+                              className="run-action-item"
                             >
                               忽略
                             </button>
@@ -1529,7 +1524,7 @@ export function TaskCanvasPage() {
                                   setConvBusy(false);
                                 }
                               }}
-                              className="rounded-md border border-red-900/50 px-2.5 py-1 font-mono text-[12px] text-red-300 transition-colors hover:bg-red-950/40 disabled:opacity-50"
+                              className="run-action-item is-danger"
                             >
                               强制退出
                             </button>
@@ -1541,7 +1536,7 @@ export function TaskCanvasPage() {
                                 disabled={convBusy}
                                 onClick={() => void rerunOneJob(j, "resume")}
                                 title="使用该 Job 创建时的旧冻结快照；身份漂移时拒绝"
-                                className="rounded-md border border-ink-700 px-2.5 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-acc-500/50 hover:text-acc-300 disabled:opacity-50"
+                                className="run-action-item"
                               >
                                 旧快照重跑
                               </button>
@@ -1550,16 +1545,13 @@ export function TaskCanvasPage() {
                                 disabled={convBusy}
                                 onClick={() => void rerunOneJob(j, "current")}
                                 title="按当前 RoleConfig、凭据与运行镜像重冻快照"
-                                className="rounded-md border border-acc-500/30 px-2.5 py-1 font-mono text-[11px] text-acc-400 transition-colors hover:bg-acc-500/10 disabled:opacity-50"
+                                className="run-action-item"
                               >
                                 当前配置重跑
                               </button>
                             </>
                           )}
-                          {!ACTIVE_JOB.has(j.status) && !RESUMABLE_JOB.has(j.status) && (
-                            <span className="font-mono text-[12px] text-zinc-700">—</span>
-                          )}
-                          </div>
+                          </RunActions>
                         </td>
                         )}
                       </tr>

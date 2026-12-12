@@ -1,5 +1,6 @@
-import { BookOpen, Bug, CaretLeft, CaretRight, ChartBar, Check, Crosshair, Cube, Database, DeviceMobile, Folder, Gear, Globe, Key, MagnifyingGlass, Moon, Palette, Queue, Receipt, Robot, ShieldCheck, SignOut, Storefront, Sun, User, X } from "@phosphor-icons/react";
-import type { Icon } from "@phosphor-icons/react";
+import { BookOpen, CaretLeft, CaretRight, Monitor, Crosshair, Database, Gear, Globe, Key, MagnifyingGlass, Moon, Receipt, ShieldCheck, SignOut, Sun, User, X } from "@phosphor-icons/react";
+import { Agent, Device, Finding, ImageLayers, Market, Project, Run, Sonar } from "../components/BusinessIcons";
+import type { ComponentType } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import { api } from "../api";
@@ -11,18 +12,22 @@ import { formatHealthOpenSandbox, healthOpenSandboxDegraded, type HealthOpenSand
 import { formatHealthVersion, githubReleaseUrlForVersion } from "../product-version";
 import { platformClaimsBanner, type PlatformClaimsStatus } from "../platform-claims";
 import { platformUpdatePrompt, type PlatformUpdateStatus } from "../platform-updates";
-import { ACCENT_THEMES, accentThemeById, persistAccentTheme, readAccentTheme, type AccentTheme } from "../accent-themes";
+import { chooseAppearance, nextAppearance, readAppearance } from "../accent-themes";
+import { motion } from "motion/react";
+import { EFFECTS, chooseEffect, nextEffect, readEffect } from "../material";
+
+type Icon = ComponentType<{ size?: number }>;
 
 const WORKSPACE_NAV: { to: string; end: boolean; label: string; caption: string; icon: Icon }[] = [
-  { to: "/", end: true, label: "态势", caption: "全局风险与运行", icon: ChartBar },
-  { to: "/projects", end: false, label: "项目", caption: "审计工作空间", icon: Folder },
+  { to: "/", end: true, label: "态势", caption: "全局风险与运行", icon: Sonar },
+  { to: "/projects", end: false, label: "项目", caption: "审计工作空间", icon: Project },
   { to: "/traffic-audit", end: false, label: "流量审计", caption: "跨项目网络证据", icon: Globe },
 ];
 const CAPABILITY_NAV: { to: string; end: boolean; label: string; caption: string; icon: Icon; scopes: string[] }[] = [
-  { to: "/agents", end: false, label: "Agent", caption: "角色与能力", icon: Robot, scopes: ["agents:read"] },
-  { to: "/agent-market", end: false, label: "Agent 市场", caption: "模板与模块", icon: Storefront, scopes: ["agents:read"] },
-  { to: "/images", end: false, label: "镜像", caption: "可信运行环境", icon: Cube, scopes: ["images:read"] },
-  { to: "/devices", end: false, label: "设备", caption: "真实设备准入", icon: DeviceMobile, scopes: ["tasks:read"] },
+  { to: "/agents", end: false, label: "Agent", caption: "角色与能力", icon: Agent, scopes: ["agents:read"] },
+  { to: "/agent-market", end: false, label: "Agent 市场", caption: "模板与模块", icon: Market, scopes: ["agents:read"] },
+  { to: "/images", end: false, label: "镜像", caption: "可信运行环境", icon: ImageLayers, scopes: ["images:read"] },
+  { to: "/devices", end: false, label: "设备", caption: "真实设备准入", icon: Device, scopes: ["tasks:read"] },
 ];
 const PLATFORM_NAV: { to: string; label: string; caption: string; icon: Icon; scopes: string[] }[] = [
   { to: "/settings/access", label: "安全与访问", caption: "账号、用户与 Token", icon: ShieldCheck, scopes: ["tokens:manage"] },
@@ -30,23 +35,19 @@ const PLATFORM_NAV: { to: string; label: string; caption: string; icon: Icon; sc
   { to: "/settings/platform", label: "配置中心", caption: "运行时护栏与调度", icon: Database, scopes: ["agents:read", "exports:read"] },
 ];
 const SECONDARY_COMMANDS = [
-  { label: "跨项目发现", caption: "全局证据检索", to: "/findings", icon: Bug, group: "跨项目检索" },
-  { label: "跨项目运行", caption: "调度与恢复队列", to: "/jobs", icon: Queue, group: "跨项目检索" },
+  { label: "跨项目发现", caption: "全局证据检索", to: "/findings", icon: Finding, group: "跨项目检索" },
+  { label: "跨项目运行", caption: "调度与恢复队列", to: "/jobs", icon: Run, group: "跨项目检索" },
   { label: "流量审计", caption: "跨项目网络流量证据", to: "/traffic-audit", icon: Globe, group: "跨项目检索" },
 ];
 const PROJECT_TABS: { seg: string; label: string; caption: string; icon: Icon }[] = [
   { seg: "tasks", label: "任务", caption: "意图与交付闭环", icon: Crosshair },
   { seg: "usage", label: "账本", caption: "用量与缓存命中", icon: Receipt },
-  { seg: "findings", label: "风险与报告", caption: "风险发现与交付结论", icon: Bug },
+  { seg: "findings", label: "风险与报告", caption: "风险发现与交付结论", icon: Finding },
   { seg: "traffic", label: "流量", caption: "授权网络流量证据", icon: Globe },
-  { seg: "data", label: "数据", caption: "导入与导出", icon: Folder },
+  { seg: "data", label: "数据", caption: "导入与导出", icon: Database },
   { seg: "knowledge", label: "知识", caption: "记忆与 Skill", icon: BookOpen },
   { seg: "settings", label: "设置", caption: "角色与规则覆盖", icon: Gear },
 ];
-
-function initialAccentTheme(): AccentTheme {
-  return readAccentTheme();
-}
 
 type EscapeEventLike = {
   key: string;
@@ -77,7 +78,20 @@ export function consumeAppShellEscape(
 function MainNav({ onNavigate }: { onNavigate?: () => void }) {
   const { me } = useAuth();
   const capabilityNav = CAPABILITY_NAV.filter((item) => canAccessAnyScope(me, item.scopes));
-  return <nav className="app-nav" aria-label="主导航"><div className="nav-group-label">WORKSPACE</div>{WORKSPACE_NAV.map((item) => <NavLink key={item.to} to={item.to} end={item.end} onClick={onNavigate} title={item.label} className={({ isActive }) => `nav-item ${isActive ? "is-active" : ""}`}><span className="nav-icon"><item.icon size={17} weight="light" /></span><span className="nav-copy"><strong>{item.label}</strong><small>{item.caption}</small></span><i aria-hidden="true" /></NavLink>)}{capabilityNav.length > 0 && <div className="project-nav"><div className="nav-group-label">CAPABILITY</div>{capabilityNav.map((item) => <NavLink key={item.to} to={item.to} end={item.end} onClick={onNavigate} title={item.label} className={({ isActive }) => `nav-item ${isActive ? "is-active" : ""}`}><span className="nav-icon"><item.icon size={17} weight="light" /></span><span className="nav-copy"><strong>{item.label}</strong><small>{item.caption}</small></span><i aria-hidden="true" /></NavLink>)}</div>}</nav>;
+  return <nav className="app-nav" aria-label="主导航">
+    {([["工作空间", WORKSPACE_NAV], ["能力", capabilityNav]] as const).map(([group, items]) =>
+      items.length > 0 && <div key={group}>
+        <div className="nav-group-label">{group}</div>
+        {items.map(item => <NavLink key={item.to} to={item.to} end={item.end} onClick={onNavigate} aria-label={item.label} title={item.caption}
+          className={({ isActive }) => `nav-item ${isActive ? "is-active" : ""}`}>
+          {({ isActive }) => <>
+            {isActive && <motion.span aria-hidden="true" className="selection-bed" layoutId={onNavigate ? "mobile-nav" : "desktop-nav"} />}
+            <span className="nav-icon"><item.icon size={22} /></span>
+            <span className="nav-copy"><strong>{item.label}</strong></span>
+          </>}
+        </NavLink>)}
+      </div>)}
+  </nav>;
 }
 
 function useSchedulerHealth() {
@@ -218,17 +232,40 @@ export function AppShell() {
   menuOpenRef.current = menuOpen;
   commandOpenRef.current = commandOpen;
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("deepsonar:rail") === "collapsed");
-  const [accentTheme, setAccentTheme] = useState<AccentTheme>(initialAccentTheme);
+  const [appearance, setAppearance] = useState(readAppearance);
+  const [effect, setEffect] = useState(readEffect);
+  const AppearanceIcon = { system: Monitor, light: Sun, dark: Moon }[appearance];
+  const appearanceLabels = { system: "跟随系统", light: "浅色", dark: "深色" } as const;
+  const upcomingAppearance = nextAppearance(appearance);
+  const appearanceHint = `外观：${appearanceLabels[appearance]}（点击切换为${appearanceLabels[upcomingAppearance]}）`;
+  const upcomingEffect = nextEffect(effect);
+  const effectHint = `光感：${EFFECTS[effect]}（点击切换为${EFFECTS[upcomingEffect]}）`;
+  const picker = <div className="display-settings">
+    <button
+      type="button"
+      className="appearance-toggle"
+      data-glass="ultra-thin"
+      title={appearanceHint}
+      aria-label={appearanceHint}
+      onClick={() => { chooseAppearance(upcomingAppearance); setAppearance(upcomingAppearance); }}
+    >
+      <AppearanceIcon size={18} aria-hidden="true" />
+    </button>
+    <button
+      type="button"
+      className="effect-trigger"
+      data-glass="ultra-thin"
+      title={effectHint}
+      aria-label={effectHint}
+      onClick={() => { chooseEffect(upcomingEffect); setEffect(upcomingEffect); }}
+    >
+      光感<span>{EFFECTS[effect]}</span>
+    </button>
+  </div>;
   const location = useLocation();
   const navigate = useNavigate();
   useEffect(() => setMenuOpen(false), [location.pathname]);
   useEffect(() => { localStorage.setItem("deepsonar:rail", collapsed ? "collapsed" : "expanded"); }, [collapsed]);
-  useEffect(() => {
-    const selected = accentThemeById(accentTheme);
-    document.documentElement.dataset.accentTheme = accentTheme;
-    document.documentElement.dataset.colorScheme = selected.scheme;
-    persistAccentTheme(accentTheme);
-  }, [accentTheme]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setCommandOpen((value) => !value); }
@@ -251,21 +288,20 @@ export function AppShell() {
           <div className="brand-mark"><DeepSonarMark /></div>
           <div className="brand-copy">
             <strong>DeepSonar</strong>
-            <span>LOOP GRAPH ENGINEERING</span>
           </div>
         </div>
-        <ThemePicker value={accentTheme} collapsed={collapsed} onChange={setAccentTheme} />
-        <button className="command-trigger" onClick={() => setCommandOpen(true)} title="打开命令菜单">
+        <button type="button" className="command-trigger" data-glass="thin" onClick={() => setCommandOpen(true)} title="打开命令菜单">
           <MagnifyingGlass size={15} weight="light" />
           <span>搜索与跳转</span>
           <kbd>⌘ K</kbd>
         </button>
         <MainNav />
+        {picker}
         <UserRailFooter collapsed={collapsed} />
         <div className={`rail-status${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}>
           <span className="deepsonar-live-dot" />
           <div>
-            <strong>Scheduler online</strong>
+            <strong>调度器</strong>
             <small>{versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</small>
           </div>
         </div>
@@ -283,8 +319,8 @@ export function AppShell() {
       </button>
     </aside>
 
-    <header className="mobile-island"><div className="brand-lockup compact"><div className="brand-mark"><DeepSonarMark /></div><div className="brand-copy"><strong>DeepSonar</strong><span>深流循迹</span></div></div><button className="mobile-search" onClick={() => setCommandOpen(true)} aria-label="搜索与跳转"><MagnifyingGlass size={17} weight="light" /></button><button className={`menu-trigger ${menuOpen ? "is-open" : ""}`} onClick={() => setMenuOpen((value) => !value)} aria-label={menuOpen ? "关闭导航" : "打开导航"} aria-expanded={menuOpen}><span /><span /></button></header>
-    <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen}><div className="mobile-menu-head"><span>CONTROL PLANE</span><button onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
+    <header className="mobile-island" data-glass="regular"><div className="brand-lockup compact"><div className="brand-mark"><DeepSonarMark /></div><div className="brand-copy"><strong>DeepSonar</strong><span>深流循迹</span></div></div><button type="button" className="mobile-search" onClick={() => setCommandOpen(true)} aria-label="搜索与跳转"><MagnifyingGlass size={17} weight="light" /></button><button type="button" className={`menu-trigger ${menuOpen ? "is-open" : ""}`} onClick={() => setMenuOpen((value) => !value)} aria-label={menuOpen ? "关闭导航" : "打开导航"} aria-expanded={menuOpen}><span /><span /></button></header>
+    <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen} inert={!menuOpen}><div className="mobile-menu-head">{picker}<button type="button" onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
     {commandOpen && <CommandMenu projectId={projectId} onClose={() => setCommandOpen(false)} onNavigate={(to) => { navigate(to); setCommandOpen(false); }} />}
     <main id="main-content" className="app-stage"><PlatformClaimsBannerView status={platformClaims} /><PlatformUpdatePromptView status={platformUpdates} /><Outlet /></main>
   </div>;
@@ -341,33 +377,6 @@ function UserRailFooter({ collapsed }: { collapsed: boolean }) {
   );
 }
 
-function ThemePicker({ value, collapsed, onChange }: { value: AccentTheme; collapsed: boolean; onChange: (theme: AccentTheme) => void }) {
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const selected = accentThemeById(value);
-  useEffect(() => {
-    const close = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", close);
-    return () => document.removeEventListener("pointerdown", close);
-  }, []);
-  return <div ref={rootRef} className={`theme-picker ${open ? "is-open" : ""}`}>
-    <button type="button" className="theme-trigger" onClick={() => setOpen((current) => !current)} aria-expanded={open} aria-haspopup="listbox" title="切换控制台主题">
-      {selected.scheme === "light" ? <Sun size={16} weight="light" /> : <Moon size={16} weight="light" />}
-      {!collapsed && <><span><strong>外观主题</strong><small>{selected.label}</small></span><i style={{ background: selected.color }} /></>}
-    </button>
-    {open && <div className="theme-popover" role="listbox" aria-label="控制台外观主题">
-      <header><span><Palette size={14} weight="light" /></span><div><strong>控制台外观</strong><small>完整配色方案 · 即时保存</small></div></header>
-      {ACCENT_THEMES.map((theme) => <button key={theme.id} type="button" role="option" aria-selected={theme.id === value} className={theme.id === value ? "is-selected" : ""} onClick={() => { onChange(theme.id); setOpen(false); }}>
-        <span className="theme-swatch" style={{ background: theme.surface }}><i style={{ background: theme.color }} /></span>
-        <span><strong>{theme.label}</strong><small>{theme.caption}</small></span>
-        {theme.id === value && <Check size={14} weight="bold" />}
-      </button>)}
-    </div>}
-  </div>;
-}
-
 function CommandMenu({ projectId, onClose, onNavigate }: { projectId?: string; onClose: () => void; onNavigate: (to: string) => void }) {
   const { me } = useAuth();
   const [query, setQuery] = useState("");
@@ -388,13 +397,11 @@ function CommandMenu({ projectId, onClose, onNavigate }: { projectId?: string; o
   return (
     <div
       className="command-layer overflow-y-auto overscroll-contain"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
     >
+      <button className="absolute inset-0" type="button" aria-label="关闭搜索" onClick={onClose} />
       <section
-        className="command-panel flex max-h-[calc(100dvh-2rem)] min-h-0 min-w-0 flex-col"
+        data-glass="thick"
+        className="command-panel relative flex max-h-[calc(100dvh-2rem)] min-h-0 min-w-0 flex-col"
         role="dialog"
         aria-modal="true"
         aria-label="搜索与跳转"
@@ -424,13 +431,13 @@ function CommandMenu({ projectId, onClose, onNavigate }: { projectId?: string; o
         <div className="command-results min-h-0">
           {filtered.length ? (
             filtered.map((item, index) => (
-              <button
+              <button type="button"
                 key={item.to}
                 className={index === active ? "is-active" : ""}
                 onMouseEnter={() => setActive(index)}
                 onClick={() => onNavigate(item.to)}
               >
-                <span className="command-icon"><item.icon size={16} weight="light" /></span>
+                <span className="command-icon"><item.icon size={20} /></span>
                 <span><strong>{item.label}</strong><small>{item.caption}</small></span>
                 <em>{item.group}</em>
               </button>

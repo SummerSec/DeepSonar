@@ -206,6 +206,25 @@ test("任务发现恢复旧游标时保留筛选和任务范围", async context 
   assert.match(env.dom.window.document.querySelector("tbody")!.textContent!, /first-page-finding/);
 });
 
+test("事实筛选共用工具栏，清空四项不改其他视图参数，焦点返回首项", async context => {
+  const env = await setup(context);
+  const id = "10990000-1111-4222-8333-123456789abc";
+  const route = "/projects/project-a/tasks/task-a?tab=facts&severity=high";
+  await act(async () => { await env.router.navigate(`${route}&verification_status=verified&evidence_kind=test&finding_id=${id}&job_id=${id}`); });
+  await env.render();
+  const bar = env.dom.window.document.querySelector('[aria-label="事实证据筛选"]')!;
+  const controls = bar.querySelectorAll('[role="combobox"]');
+  assert.equal(controls.length, 4);
+  assert.equal(bar.querySelectorAll('[data-selected]').length, 4);
+  assert.match(controls[2].textContent ?? "", /已选 1 项/);
+  assert.equal(bar.querySelector("output")?.textContent, "已加载 0 条");
+  await env.click("清空筛选");
+  assert.equal(env.router.state.location.search, "?tab=facts&severity=high");
+  assert.equal(bar.querySelectorAll('[data-selected]').length, 0);
+  assert.equal(env.dom.window.document.activeElement, controls[0]);
+  assert.doesNotMatch(bar.textContent ?? "", /清空筛选/);
+});
+
 test("task relationship options retain discoveries displaced from the live first page", async context => {
   const env = await setup(context);
   await env.render();

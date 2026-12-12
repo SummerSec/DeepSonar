@@ -201,11 +201,17 @@ echo passed
   }
 });
 
-test("entry requires parsed top-level boolean ok and ready, including runtime warmup", () => {
+test("entry parses top-level boolean ok and ready when the clock ticks during fetch", () => {
   const dir = mkdtempSync(join(tmpdir(), "ds-ready-"));
+  const clockTick = join(dir, "clock-tick");
+  const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, CLOCK_TICK: clockTick };
+  const probe = `
+date() { if [ -f "$CLOCK_TICK" ]; then echo 101; else echo 100; fi; }
+ds_wait_entry_ready 8080 1 compose
+`;
   try {
-    writeFileSync(join(dir, "curl"), '#!/bin/sh\nprintf "%s" "$HEALTH_BODY"\n', { mode: 0o755 });
-    writeFileSync(join(dir, "compose"), '#!/bin/sh\nshift 3\nexec "$@"\n', { mode: 0o755 });
+    writeFileSync(join(dir, "curl"), '#!/bin/sh\n: > "$CLOCK_TICK"\nprintf "%s" "$HEALTH_BODY"\n', { mode: 0o755 });
+    writeFileSync(join(dir, "compose"), '#!/bin/sh\nprintf parsed > "$CLOCK_TICK"\nshift 3\nexec "$@"\n', { mode: 0o755 });
     for (const body of [
       '{"ok":true,"ready":true}',
       '{"ok":true,"ready":false}',
@@ -215,11 +221,20 @@ test("entry requires parsed top-level boolean ok and ready, including runtime wa
       'not json',
       '{"ok":false,"ready":true}',
     ]) {
-      const result = runShell('ds_wait_entry_ready 8080 1 compose', {
-        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HEALTH_BODY: body },
-      });
-      assert.equal(result.status === 0, body === '{"ok":true,"ready":true}', `${body}: ${result.stderr}`);
+      rmSync(clockTick, { force: true });
+      const result = runShell(probe, { env: { ...env, HEALTH_BODY: body } });
+      assert.equal(result.status, body === '{"ok":true,"ready":true}' ? 0 : 1, `${body}: ${result.stderr}`);
+      assert.equal(readFileSync(clockTick, "utf8"), "parsed");
     }
+    writeFileSync(join(dir, "compose"), '#!/bin/sh\ntrap "" TERM\nprintf started > "$CLOCK_TICK"\nwhile :; do sleep 1; done\n', { mode: 0o755 });
+    rmSync(clockTick, { force: true });
+    const hung = runShell(probe, {
+      env: { ...env, HEALTH_BODY: '{"ok":true,"ready":true}' },
+      timeout: 4000,
+    });
+    assert.equal(hung.status, 1, hung.error?.message ?? hung.stderr);
+    assert.match(hung.stderr, /readiness timeout after 1s/);
+    assert.equal(readFileSync(clockTick, "utf8"), "started");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

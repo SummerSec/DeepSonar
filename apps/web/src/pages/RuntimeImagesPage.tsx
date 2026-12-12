@@ -1,4 +1,5 @@
-import { ArrowsClockwise, Cube, DownloadSimple, MagnifyingGlass, Plus, SealCheck, ShieldWarning } from "@phosphor-icons/react";
+import { ImageLayers } from "../components/BusinessIcons";
+import { ArrowsClockwise, DownloadSimple, MagnifyingGlass, Plus, SealCheck, ShieldWarning } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth";
@@ -851,7 +852,7 @@ export function RuntimeImagesPage() {
                   />
                 </label>
                 <button className="secondary-button" disabled={busy !== null || pullStatus?.status === "running" || pullStatus?.status === "queued"} onClick={pullRegistry}>
-                  <Cube size={14} /> 异步拉取
+                  <ImageLayers size={16} /> 异步拉取
                 </button>
                 <button className="secondary-button" disabled={!registry} onClick={exportRegistry}>
                   <DownloadSimple size={14} /> 导出清单
@@ -1173,7 +1174,7 @@ export function RuntimeImagesPage() {
                         ? "theme-chip text-acc-300 ring-1 ring-[var(--line)]"
                         : "bg-amber-400/[.08] text-amber-300 ring-amber-400/20"
                   }`}>
-                    <Cube size={20} weight="light" />
+                    <ImageLayers size={20} />
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import { TASK_WORKBENCH_VIEW_META, type TaskWorkbenchView } from "./task-workbench-tabs";
 
 export type TaskWorkbenchTab = {
@@ -29,6 +30,7 @@ export function TaskWorkbenchShell({
   overlays?: ReactNode;
   children: ReactNode;
 }) {
+  const reduceMotion = useReducedMotion();
   const listRef = useRef<HTMLDivElement>(null);
   const [edges, setEdges] = useState({ left: false, right: false });
 
@@ -53,8 +55,8 @@ export function TaskWorkbenchShell({
 
   useEffect(() => {
     const active = listRef.current?.querySelector('[aria-selected="true"]');
-    active?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-  }, [view]);
+    active?.scrollIntoView({ behavior: reduceMotion ? "instant" : "smooth", inline: "center", block: "nearest" });
+  }, [view, reduceMotion]);
 
   return (
     <div className="task-workbench flex h-full min-h-0 flex-col bg-[var(--bg)]">
@@ -65,6 +67,7 @@ export function TaskWorkbenchShell({
         ref={listRef}
         onScroll={syncEdges}
         className="task-workbench-tabs flex gap-1 overflow-x-auto rounded-full bg-white/[.018] p-1 ring-1 ring-white/[.045] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        data-glass="regular"
         role="tablist"
         aria-label="任务视图"
       >
@@ -80,10 +83,11 @@ export function TaskWorkbenchShell({
               title={meta.hint}
               onClick={() => onViewChange(tab.key)}
               className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-2 text-[10px] transition-colors ${
-                selected ? "bg-white/[.08] text-zinc-100" : "text-zinc-600 hover:bg-white/[.04] hover:text-zinc-300"
+                selected ? "text-zinc-100" : "text-zinc-600 hover:bg-white/[.04] hover:text-zinc-300"
               }`}
             >
-              <tab.icon size={15} />
+              {selected && <motion.span layoutId="workbench-selection" aria-hidden="true" className="selection-bed" />}
+              <tab.icon size={19} />
               {tab.label ?? meta.label}
               {(tab.countLabel ?? tab.count) !== undefined && (
                 <span className="font-mono text-[9px] text-zinc-600">{tab.countLabel ?? tab.count}</span>

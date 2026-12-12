@@ -5,6 +5,8 @@ import { api, type JobSummary, type Project } from "../api";
 import { JobDetailPanel } from "../JobDetailPanel";
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { readMultiSearchParam, writeMultiSearchParam } from "../searchable-select-model";
+import { RunActions } from "../components/RunActions";
+import { CliBadge, CliIcon, cliLabel } from "../components/CliBadge";
 import { useConfirmDialog } from "../components/ConfirmDialog";
 import {
   DataTable,
@@ -123,6 +125,8 @@ export function JobsPage() {
     return [...set].sort((a, b) => a.localeCompare(b));
   }, [rows]);
 
+  const cliFilterOptions = cliOptions.map(value => ({ value, label: cliLabel(value), hint: value }));
+
   const modelOptions = useMemo(() => {
     const set = new Set<string>();
     for (const j of rows) if (j.model) set.add(j.model);
@@ -196,6 +200,39 @@ export function JobsPage() {
     next.delete("model");
     setSearchParams(next, { replace: true });
   };
+
+  const runActions = (j: JobSummary) => <RunActions>
+                        {CANCELLABLE.has(j.status) && (
+                          <button type="button"
+                            disabled={busy === j.id || rerunAction.busy !== null}
+                            onClick={() => act(j.id, "cancel")}
+                            title="强制退出：取消 Job 并回收沙箱"
+                            className="run-action-item is-danger"
+                          >
+                            强制退出
+                          </button>
+                        )}
+                        {RESUMABLE.has(j.status) && (
+                          <>
+                            <button type="button"
+                              disabled={busy === j.id || rerunAction.busy !== null}
+                              onClick={() => act(j.id, "resume")}
+                              title="使用该 Job 创建时的旧冻结快照重新执行"
+                              className="run-action-item"
+                            >
+                              旧快照重跑
+                            </button>
+                            <button type="button"
+                              disabled={busy === j.id || rerunAction.busy !== null}
+                              onClick={() => act(j.id, "rerun-current")}
+                              title="按当前 RoleConfig、凭据与运行镜像重冻后重新执行"
+                              className="run-action-item"
+                            >
+                              当前配置重跑
+                            </button>
+                          </>
+                        )}
+  </RunActions>;
 
   const act = async (id: string, kind: "cancel" | "resume" | "rerun-current") => {
     if (kind === "cancel" && !await confirm({
@@ -306,10 +343,11 @@ export function JobsPage() {
                     <SearchableMultiSelect
                       value={cliFilter}
                       onChange={(values) => setParam("cli", values)}
-                      options={cliOptions.map((value) => ({ value, label: value }))}
+                      options={cliFilterOptions}
                       placeholder="全部"
                       className="w-full [&>button]:min-w-0 [&>button]:w-full"
                       ariaLabel="按 CLI 工具筛选"
+                      optionIcon={value => <CliIcon cli={value} />}
                     />
                   </div>
                 </th>
@@ -372,7 +410,9 @@ export function JobsPage() {
                     key={j.id}
                     className={tableRowClass(selectedJob === j.id)}
                     aria-selected={selectedJob === j.id}
-                    onClick={() => openJob(j.id)}
+                    onClick={event => {
+                      if (!(event.target instanceof Element) || !event.target.closest(".run-actions")) openJob(j.id);
+                    }}
                   >
                     <td className={tdCls}>
                       <StatusBadge status={j.status} />
@@ -396,13 +436,7 @@ export function JobsPage() {
                       </button>
                     </td>
                     <td className={`${tdCls} font-mono text-[12px] text-zinc-300`}>
-                      {j.agent_cli ? (
-                        <span className="rounded-md bg-acc-500/10 px-1.5 py-0.5 text-acc-300 ring-1 ring-acc-400/20">
-                          {j.agent_cli}
-                        </span>
-                      ) : (
-                        <span className="text-zinc-600">—</span>
-                      )}
+                      <CliBadge cli={j.agent_cli} />
                     </td>
                     <td className={`${tdCls} max-w-[160px] font-mono text-[12px] text-zinc-300`}>
                       {j.model ? (
@@ -455,38 +489,7 @@ export function JobsPage() {
                       {relativeTime(j.created_at)}
                     </td>
                     <td className={tdCls}>
-                      <div className="flex gap-1.5" onClick={(e) => e.stopPropagation()}>
-                        {CANCELLABLE.has(j.status) && (
-                          <button
-                            disabled={busy === j.id || rerunAction.busy !== null}
-                            onClick={() => act(j.id, "cancel")}
-                            title="强制退出：取消 Job 并回收沙箱"
-                            className="rounded-md border border-ink-700 px-2.5 py-1 font-mono text-[12px] text-zinc-400 transition-colors hover:border-red-900/60 hover:text-red-300 disabled:opacity-50"
-                          >
-                            强制退出
-                          </button>
-                        )}
-                        {RESUMABLE.has(j.status) && (
-                          <>
-                            <button
-                              disabled={busy === j.id || rerunAction.busy !== null}
-                              onClick={() => act(j.id, "resume")}
-                              title="使用该 Job 创建时的旧冻结快照重新执行"
-                              className="rounded-md border border-ink-700 px-2.5 py-1 font-mono text-[12px] text-zinc-400 transition-colors hover:border-acc-500/50 hover:text-acc-400 disabled:opacity-50"
-                            >
-                              旧快照重跑
-                            </button>
-                            <button
-                              disabled={busy === j.id || rerunAction.busy !== null}
-                              onClick={() => act(j.id, "rerun-current")}
-                              title="按当前 RoleConfig、凭据与运行镜像重冻后重新执行"
-                              className="rounded-md border border-acc-500/30 px-2.5 py-1 font-mono text-[12px] text-acc-400 transition-colors hover:bg-acc-500/10 disabled:opacity-50"
-                            >
-                              当前配置重跑
-                            </button>
-                          </>
-                        )}
-                      </div>
+                      {runActions(j)}
                     </td>
                   </tr>
                 ))
@@ -519,10 +522,11 @@ export function JobsPage() {
             <SearchableMultiSelect
               value={cliFilter}
               onChange={(values) => setParam("cli", values)}
-              options={cliOptions.map((value) => ({ value, label: value }))}
+              options={cliFilterOptions}
               placeholder="全部 CLI"
               className="w-full [&>button]:min-w-0 [&>button]:w-full"
               ariaLabel="CLI 工具"
+              optionIcon={value => <CliIcon cli={value} />}
             />
             <SearchableMultiSelect
               value={modelFilter}
@@ -574,9 +578,7 @@ export function JobsPage() {
                         {j.canvas_title ?? j.project_name ?? j.id.slice(0, 8)}
                       </button>
                       <p className="mt-1 font-mono text-[10px] text-zinc-500">
-                        {[j.agent_cli ?? "CLI 未冻结", j.model ?? "模型未冻结"]
-                          .filter(Boolean)
-                          .join(" · ")}
+                        <><CliBadge cli={j.agent_cli} /> · {j.model ?? "模型未冻结"}</>
                       </p>
                       <p className="mt-1 text-[10px] text-zinc-600">
                         {j.project_name} · {relativeTime(j.created_at)}
@@ -597,34 +599,7 @@ export function JobsPage() {
                     >
                       详情
                     </button>
-                    {CANCELLABLE.has(j.status) && (
-                      <button
-                        disabled={busy === j.id || rerunAction.busy !== null}
-                        onClick={() => act(j.id, "cancel")}
-                        title="强制退出：取消 Job 并回收沙箱"
-                        className="secondary-button min-h-8 px-3 py-1 text-[10px]"
-                      >
-                        强制退出
-                      </button>
-                    )}
-                    {RESUMABLE.has(j.status) && (
-                      <>
-                        <button
-                          disabled={busy === j.id || rerunAction.busy !== null}
-                          onClick={() => act(j.id, "resume")}
-                          className="secondary-button min-h-8 px-3 py-1 text-[10px]"
-                        >
-                          旧快照重跑
-                        </button>
-                        <button
-                          disabled={busy === j.id || rerunAction.busy !== null}
-                          onClick={() => act(j.id, "rerun-current")}
-                          className="secondary-button min-h-8 px-3 py-1 text-[10px] text-acc-400"
-                        >
-                          当前配置重跑
-                        </button>
-                      </>
-                    )}
+                    {runActions(j)}
                     <span className="ml-auto font-mono text-[8px] text-zinc-700">
                       {formatTime(j.started_at)}
                     </span>

@@ -70,7 +70,7 @@ export function activityKindLabel(kind: DashboardActivityItem["kind"]): string {
 
 export function distributionLabel(group: "projects" | "tasks" | "jobs" | "findings", key: string): string {
   if (group === "projects") return PROJECT_LABELS[key] ?? key;
-  if (group === "tasks") return TASK_LIFECYCLE_META[key as keyof typeof TASK_LIFECYCLE_META]?.label ?? key;
+  if (group === "tasks") return TASK_LIFECYCLE_META[key as keyof typeof TASK_LIFECYCLE_META]?.label ?? JOB_LABELS[key] ?? key;
   if (group === "findings") return FINDING_LABELS[key] ?? key;
   return JOB_LABELS[key] ?? key;
 }
@@ -120,8 +120,8 @@ export function stackedPercents(slices: readonly DashboardSlice[]): Array<Dashbo
   }));
 }
 
-export function trendPeak(days: readonly DashboardPeriodCounts[]): number {
-  return Math.max(1, ...days.flatMap((day) => [day.new_tasks, day.completed_tasks, day.new_findings]));
+export function trendPeak(days: readonly DashboardPeriodCounts[], metric: keyof DashboardPeriodCounts): number {
+  return Math.max(1, ...days.map(day => day[metric]));
 }
 
 export function trendBarHeight(value: number, peak: number, maxHeight: number): number {

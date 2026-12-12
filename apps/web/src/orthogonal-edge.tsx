@@ -11,6 +11,7 @@ export const ORTHOGONAL_EDGE_TYPE = "orthogonal";
 
 export type OrthogonalEdgeData = {
   points?: LayoutPoint[];
+  active?: boolean;
 };
 
 export function OrthogonalEdge({
@@ -35,15 +36,26 @@ export function OrthogonalEdge({
   const path = polylinePath(points);
   const mid = pathMidpoint(points);
   return (
-    <BaseEdge
-      id={id}
-      path={path}
-      labelX={mid.x}
-      labelY={mid.y}
-      markerEnd={markerEnd}
-      style={style}
-      interactionWidth={interactionWidth}
-    />
+    <g style={style}>
+      <BaseEdge
+        id={id}
+        path={path}
+        labelX={mid.x}
+        labelY={mid.y}
+        markerEnd={markerEnd}
+        style={{ ...style, opacity: 1 }}
+        interactionWidth={interactionWidth}
+      />
+      {data?.active && (
+        <path
+          className="deepsonar-edge-active-flow"
+          d={path}
+          pathLength={1}
+          aria-hidden="true"
+          pointerEvents="none"
+        />
+      )}
+    </g>
   );
 }
 
