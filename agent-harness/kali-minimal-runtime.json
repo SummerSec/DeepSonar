@@ -19,7 +19,14 @@
     "pkg-config": { "version": "dpkg", "license": "GPL-2.0-or-later", "capabilities": ["native-build"] },
     "golang-go": { "version": "dpkg", "license": "BSD-3-Clause", "capabilities": ["go-runtime", "go-compiler"] },
     "rustc": { "version": "dpkg", "license": "Apache-2.0 OR MIT", "capabilities": ["rust-compiler"] },
-    "cargo": { "version": "dpkg", "license": "Apache-2.0 OR MIT", "capabilities": ["rust-package-manager"] }
+    "cargo": { "version": "dpkg", "license": "Apache-2.0 OR MIT", "capabilities": ["rust-package-manager"] },
+    "netcat-openbsd": { "version": "dpkg", "license": "BSD-3-Clause", "capabilities": ["network-probe", "tcp-udp-client"] },
+    "socat": { "version": "dpkg", "license": "GPL-2.0-only", "capabilities": ["socket-relay", "protocol-debug"] },
+    "openssl": { "version": "dpkg", "license": "Apache-2.0", "capabilities": ["tls-debug", "crypto-cli"] },
+    "bind9-dnsutils": { "version": "dpkg", "license": "MPL-2.0", "capabilities": ["dns-query"] },
+    "iproute2": { "version": "dpkg", "license": "GPL-2.0-only", "capabilities": ["network-inspection", "socket-inspection"] },
+    "procps": { "version": "dpkg", "license": "GPL-2.0-or-later AND LGPL-2.1-or-later", "capabilities": ["process-inspection"] },
+    "sqlite3": { "version": "dpkg", "license": "blessing", "capabilities": ["sqlite-cli", "local-db-verification"] }
   },
   "npm": {
     "@anthropic-ai/claude-code": {"version": "2.1.312", "integrity": "sha512-/gx8byG8VOm4YoNuT5tal/Ov5Z5oydJzZkmHCJcBFLbNGGpyYDbKA/CNdB+iIKwcLQC8pVwBoj6Dt7H3L2J5bw==", "license": "Commercial", "capabilities": ["agent-runtime"], "agent_cli": "claude-code", "compatible_image_keys": ["deepsonar-kali-minimal"]},

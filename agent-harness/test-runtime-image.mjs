@@ -36,6 +36,18 @@ if (toolset === "kali-minimal") commands.push(
   `test \"$(readlink -f \"$(command -v jar)\")\" = /opt/deepsonar/jdks/17/bin/jar`,
   "jar --version", "test -x /opt/deepsonar/jdks/17/bin/jar",
   "go version", "rustc --version", "cargo --version", "cc --version",
+  "command -v nc && (nc -h 2>&1 | grep -qi 'usage:')",
+  "socat -V | grep -q 'socat version'",
+  "test \"$(printf 'socat-ok' | socat -u - STDOUT)\" = socat-ok",
+  "openssl version",
+  "dig -v",
+  "nslookup -version",
+  "ip -V",
+  "ss -V",
+  "ps --version",
+  "pgrep --version",
+  "sqlite3 --version",
+  "test \"$(sqlite3 :memory: 'select 1+1;')\" = 2",
   "cd /tmp && printf 'public class Smoke { public static void main(String[] args) { System.out.print(\"java-ok\"); } }\\n' > Smoke.java && javac Smoke.java && test \"$(java Smoke)\" = java-ok",
   "printf 'fn main(){print!(\"rust-ok\");}\\n' > /tmp/smoke.rs && rustc /tmp/smoke.rs -o /tmp/rust-smoke && test \"$(/tmp/rust-smoke)\" = rust-ok",
   "mkdir -p /tmp/go-smoke && printf 'package main\\nimport \"fmt\"\\nfunc main(){fmt.Print(\"go-ok\")}\\n' > /tmp/go-smoke/main.go && test \"$(go run /tmp/go-smoke/main.go)\" = go-ok",
@@ -45,6 +57,24 @@ execFileSync("docker", [
   "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
   "--cpus", "1", "--memory", "1g", "--pids-limit", "256", image, "sh", "-lc", commands.join(" && "),
 ], { stdio: "inherit" });
+
+if (toolset === "kali-minimal") {
+  const unprivilegedCommands = [
+    "test \"$(id -u)\" = 65534",
+    "command -v nc && (nc -h 2>&1 | grep -qi 'usage:')",
+    "test \"$(printf 'socat-ok' | socat -u - STDOUT)\" = socat-ok",
+    "openssl version",
+    "dig -v",
+    "ip -V",
+    "ss -V",
+    "ps --version",
+    "test \"$(sqlite3 :memory: 'select 1+1;')\" = 2",
+  ];
+  execFileSync("docker", [
+    "run", "--rm", "--user", "65534:65534", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "--cpus", "1", "--memory", "1g", "--pids-limit", "256", image, "sh", "-lc", unprivilegedCommands.join(" && "),
+  ], { stdio: "inherit" });
+}
 
 async function compressedArchiveBytes(imageName) {
   const docker = spawn("docker", ["image", "save", imageName], { stdio: ["ignore", "pipe", "inherit"] });
