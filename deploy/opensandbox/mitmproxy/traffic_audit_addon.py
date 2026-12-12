@@ -66,6 +66,98 @@ def apply_tls_client_options(options, ciphers: str | None, tls_min: str | None, 
     return applied
 
 
+def _iter_headers(headers: Any) -> list[tuple[str, str]]:
+    if headers is None:
+        return []
+    if hasattr(headers, "fields"):
+        out: list[tuple[str, str]] = []
+        for k, v in headers.fields:
+            ks = k.decode("latin1") if isinstance(k, (bytes, bytearray)) else str(k)
+            vs = v.decode("latin1") if isinstance(v, (bytes, bytearray)) else str(v)
+            out.append((ks, vs))
+        return out
+    if hasattr(headers, "items"):
+        return [(str(k), str(v)) for k, v in headers.items()]
+    return []
+
+
+def _header_get(headers: Any, key: str) -> str:
+    if headers is None:
+        return ""
+    if hasattr(headers, "get"):
+        val = headers.get(key) or headers.get(key.lower())
+        if val is not None:
+            return str(val)
+    target = key.lower()
+    for k, v in _iter_headers(headers):
+        if k.lower() == target:
+            return v
+    return ""
+
+
+def should_impersonate_request(
+    req: Any,
+    traffic_class: str,
+    profile: str | None,
+) -> bool:
+    """Use curl_cffi browser TLS only for target HTTP/HTTPS; keep WS and SSE on native mitmproxy."""
+    if not profile or profile.lower() in ("off", "false", "0", "none"):
+        return False
+    if traffic_class != "target":
+        return False
+    scheme = str(getattr(req, "scheme", "") or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if _header_get(getattr(req, "headers", None), "upgrade").lower() == "websocket":
+        return False
+    if "text/event-stream" in _header_get(getattr(req, "headers", None), "accept").lower():
+        return False
+    return True
+
+
+def forward_with_tls_impersonation(
+    req: Any,
+    profile: str,
+    session_factory: Any = None,
+) -> tuple[int, list[tuple[str, str]], bytes] | None:
+    """Send one HTTP/HTTPS request via curl_cffi with browser ClientHello and strict TLS verification."""
+    if session_factory is None:
+        try:
+            curl_requests = __import__("curl_cffi.requests", fromlist=["Session"])
+            session_factory = curl_requests.Session
+        except Exception:
+            return None
+    url = getattr(req, "pretty_url", None) or getattr(req, "url", None)
+    if not url:
+        return None
+    method = str(getattr(req, "method", "GET") or "GET").upper()
+    headers = {
+        k: v
+        for k, v in _iter_headers(getattr(req, "headers", None))
+        if k.lower() not in ("host", "content-length", "transfer-encoding", "connection")
+    }
+    body = getattr(req, "raw_content", None) or None
+    with session_factory(impersonate=profile) as sess:
+        resp = sess.request(
+            method=method,
+            url=url,
+            headers=headers,
+            data=body,
+            allow_redirects=False,
+            verify=True,
+            timeout=30,
+        )
+    resp_headers: list[tuple[str, str]] = []
+    raw_headers = getattr(resp, "headers", None)
+    if raw_headers is not None:
+        items = raw_headers.multi_items() if hasattr(raw_headers, "multi_items") else raw_headers.items()
+        for k, v in items:
+            if str(k).lower() in ("transfer-encoding", "connection", "content-encoding"):
+                continue
+            resp_headers.append((str(k), str(v)))
+    return int(resp.status_code), resp_headers, bytes(resp.content or b"")
+
+
 class DeepSonarTrafficAuditAddon:
     def __init__(
         self,
@@ -280,6 +372,25 @@ class DeepSonarTrafficAuditAddon:
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_MIN"),
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_MAX"),
         )
+
+    def request(self, flow: Any) -> None:
+        req = getattr(flow, "request", None)
+        if req is None or getattr(flow, "response", None) is not None:
+            return
+        host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
+        traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
+        profile = (os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE") or "chrome").strip()
+        if not should_impersonate_request(req, traffic_class, profile):
+            return
+        result = forward_with_tls_impersonation(req, profile)
+        if result is None:
+            return
+        status_code, resp_headers, content = result
+        try:
+            http_mod = __import__("mitmproxy.http", fromlist=["Response"])
+            flow.response = http_mod.Response.make(status_code, content, resp_headers)
+        except Exception:
+            return
 
     def response(self, flow: Any) -> None:
         self.record_http_flow(flow)

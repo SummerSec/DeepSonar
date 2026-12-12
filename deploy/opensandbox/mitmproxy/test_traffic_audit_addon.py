@@ -39,6 +39,55 @@ class TlsClientOptionTests(unittest.TestCase):
         self.assertEqual(rejected.ciphers_client, "")
         self.assertEqual(rejected.tls_version_client_min, "keep")
 
+    def test_impersonation_filter_and_forward_helper(self) -> None:
+        http_req = SimpleNamespace(
+            scheme="https",
+            method="POST",
+            pretty_url="https://target.local/v1/check",
+            headers={"Accept": "application/json", "Host": "target.local"},
+            raw_content=b'{"a":1}',
+        )
+        self.assertTrue(_MOD.should_impersonate_request(http_req, "target", "chrome"))
+        self.assertFalse(_MOD.should_impersonate_request(http_req, "target", "off"))
+        self.assertFalse(_MOD.should_impersonate_request(http_req, "model_gateway", "chrome"))
+        ws_req = SimpleNamespace(scheme="https", headers={"Upgrade": "websocket"})
+        self.assertFalse(_MOD.should_impersonate_request(ws_req, "target", "chrome"))
+        sse_req = SimpleNamespace(scheme="https", headers={"Accept": "text/event-stream"})
+        self.assertFalse(_MOD.should_impersonate_request(sse_req, "target", "chrome"))
+
+        seen: dict[str, object] = {}
+
+        class _FakeSession:
+            def __init__(self, impersonate: str) -> None:
+                seen["impersonate"] = impersonate
+
+            def __enter__(self) -> "_FakeSession":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def request(self, **kwargs: object) -> SimpleNamespace:
+                seen["kwargs"] = kwargs
+                return SimpleNamespace(
+                    status_code=200,
+                    headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+                    content=b'{"ok":true}',
+                )
+
+        res = _MOD.forward_with_tls_impersonation(http_req, "chrome", session_factory=_FakeSession)
+        self.assertIsNotNone(res)
+        assert res is not None
+        status, headers, body = res
+        self.assertEqual(status, 200)
+        self.assertEqual(headers, [("Content-Type", "application/json")])
+        self.assertEqual(body, b'{"ok":true}')
+        self.assertEqual(seen["impersonate"], "chrome")
+        kwargs = seen["kwargs"]
+        assert isinstance(kwargs, dict)
+        self.assertIs(kwargs["verify"], True)
+        self.assertIs(kwargs["allow_redirects"], False)
+
 
 def _make_flow(
     *,

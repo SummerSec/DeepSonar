@@ -2750,7 +2750,7 @@ jobs:
           # "Egress sidecar container failed to start (DOCKER::SANDBOX_START_FAILED)".
           # Pull it here with bounded retries so the real acceptance run neither
           # races a cold pull nor hides an unavailable image behind sandbox 500s.
-          if ! image="$(grep -oE 'docker\.io/opensandbox/egress@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)" || [ -z "$image" ]; then
+          if ! image="$(grep -oE '(docker\.io/opensandbox/egress|ghcr\.io/[a-z0-9._-]+/deepsonar-egress)@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)" || [ -z "$image" ]; then
             echo "pinned egress sidecar image not found in deploy/opensandbox/config.toml" >&2
             exit 1
           fi

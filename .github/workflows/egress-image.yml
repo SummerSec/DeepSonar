@@ -1,0 +1,80 @@
+name: egress-image
+
+on:
+  pull_request:
+    paths:
+      - "deploy/Dockerfile.opensandbox-egress"
+      - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
+      - ".github/workflows/egress-image.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/Dockerfile.opensandbox-egress"
+      - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
+      - ".github/workflows/egress-image.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: egress-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - id: ns
+        name: Resolve GHCR owner
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          printf 'owner=%s\n' "$owner" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" = "${{ github.repository }}" ]; then
+            printf 'push=true\n' >> "$GITHUB_OUTPUT"
+            printf 'tag=pr-%s\n' "${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] || [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            printf 'push=true\n' >> "$GITHUB_OUTPUT"
+            printf 'tag=%s\n' "sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          else
+            printf 'push=false\n' >> "$GITHUB_OUTPUT"
+            printf 'tag=pr-fork\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/login-action@v3
+        if: steps.ns.outputs.push == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        name: Build and push customized OpenSandbox egress image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.opensandbox-egress
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.ns.outputs.push == 'true' }}
+          tags: ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-egress:${{ steps.ns.outputs.tag }}
+          cache-from: type=gha,scope=deepsonar-egress
+          cache-to: type=gha,mode=max,scope=deepsonar-egress
+
+      - name: Print immutable digest
+        if: steps.ns.outputs.push == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/${{ steps.ns.outputs.owner }}/deepsonar-egress@${{ steps.build.outputs.digest }}"
+          echo "EGRESS_IMMUTABLE_REF=${ref}"
+          echo "### Customized OpenSandbox Egress Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${ref}\`" >> "$GITHUB_STEP_SUMMARY"

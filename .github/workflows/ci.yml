@@ -1115,7 +1115,7 @@ jobs:
             sleep 1
           done
           docker exec ds-native-summary-db pg_isready -U postgres
-          sidecar="$(grep -oE 'docker\.io/opensandbox/egress@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)"
+          sidecar="$(grep -oE '(docker\.io/opensandbox/egress|ghcr\.io/[a-z0-9._-]+/deepsonar-egress)@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)"
           docker pull "$sidecar"
           # 隔离 runner 的出口代理端口避开 Linux 常见的临时端口区间。
           fixture_config="$RUNNER_TEMP/ds-native-summary-opensandbox.toml"
