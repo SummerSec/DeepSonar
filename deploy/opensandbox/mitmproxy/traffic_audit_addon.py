@@ -4,9 +4,9 @@ Strict invariants:
 - Passive observation only: never mutates request/response headers, status, or body.
 - Preserves streaming (SSE / chunked responses are streamed, never buffered to completion).
 - Never disables upstream TLS verification.
-- Platform control & model gateway calls are recorded with explicit traffic_class,
-  while usable platform credentials (tokens/cookies/api keys) are stripped before persistence.
-- Authorized target traffic retains raw unredacted bytes up to the bounded byte ceiling;
+- Every traffic class is recorded as captured. Headers, query strings, bodies, and
+  WebSocket frames are not redacted.
+- Bytes are kept up to the bounded byte ceiling;
   when the ceiling is exceeded, records are explicitly marked truncated/capture_failed.
 """
 
@@ -19,17 +19,6 @@ import os
 import time
 from pathlib import Path
 from typing import Any
-
-SENSITIVE_PLATFORM_HEADERS = frozenset({
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "x-deepsonar-job-token",
-    "x-deepsonar-gateway-token",
-    "cookie",
-    "set-cookie",
-})
-
 
 def _parse_hosts(raw: str | None) -> set[str]:
     if not raw:
@@ -46,16 +35,8 @@ def classify_traffic(host: str, control_hosts: set[str], gateway_hosts: set[str]
     return "target"
 
 
-def sanitize_headers(headers: list[tuple[str, str]], traffic_class: str) -> list[list[str]]:
-    if traffic_class not in ("platform_control", "model_gateway"):
-        return [[k, v] for k, v in headers]
-    cleaned: list[list[str]] = []
-    for k, v in headers:
-        if k.lower() in SENSITIVE_PLATFORM_HEADERS:
-            cleaned.append([k, "[REDACTED_PLATFORM_CREDENTIAL]"])
-        else:
-            cleaned.append([k, v])
-    return cleaned
+def sanitize_headers(headers: list[tuple[str, str]], _traffic_class: str) -> list[list[str]]:
+    return [[k, v] for k, v in headers]
 
 
 class DeepSonarTrafficAuditAddon:
@@ -217,18 +198,16 @@ class DeepSonarTrafficAuditAddon:
             "kind": protocol,
             "request": {
                 "method": getattr(req, "method", "GET"),
-                "url": getattr(req, "pretty_url", getattr(req, "path", "/"))
-                if traffic_class == "target"
-                else f"{scheme}://{host}:{port}{getattr(req, 'path', '/').split('?')[0]}",
+                "url": getattr(req, "pretty_url", getattr(req, "path", "/")),
                 "headers": sanitize_headers(req_headers, traffic_class),
-                "body_base64": base64.b64encode(req_raw).decode("ascii") if traffic_class == "target" else None,
+                "body_base64": base64.b64encode(req_raw).decode("ascii"),
             },
             "response": None
             if resp is None
             else {
                 "status_code": getattr(resp, "status_code", None),
                 "headers": sanitize_headers(resp_headers, traffic_class),
-                "body_base64": base64.b64encode(resp_raw).decode("ascii") if traffic_class == "target" else None,
+                "body_base64": base64.b64encode(resp_raw).decode("ascii"),
             },
         }
         sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
@@ -250,7 +229,7 @@ class DeepSonarTrafficAuditAddon:
         rec.update({
             "method": getattr(req, "method", None),
             "scheme": scheme,
-            "path_query": getattr(req, "path", "/") if traffic_class == "target" else getattr(req, "path", "/").split("?")[0],
+            "path_query": getattr(req, "path", "/"),
             "status_code": getattr(resp, "status_code", None) if resp is not None else None,
             "blob_sha256": sha256,
             "blob_bytes": blob_bytes,
@@ -258,7 +237,7 @@ class DeepSonarTrafficAuditAddon:
             "summary": {
                 "request_bytes": len(req_raw),
                 "response_bytes": len(resp_raw),
-                "platform_credentials_scrubbed": traffic_class != "target",
+                "platform_credentials_scrubbed": False,
             },
         })
         return self._append_record(rec)
@@ -277,12 +256,23 @@ class DeepSonarTrafficAuditAddon:
         scheme = getattr(req, "scheme", "https")
         traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
         messages = []
-        if ws is not None and traffic_class == "target":
+        if ws is not None:
             for msg in getattr(ws, "messages", []):
                 content = getattr(msg, "content", b"") or b""
+                raw_type = str(getattr(msg, "type", "")).lower()
+                if "ping" in raw_type:
+                    opcode = "ping"
+                elif "pong" in raw_type:
+                    opcode = "pong"
+                elif "close" in raw_type:
+                    opcode = "close"
+                elif "binary" in raw_type or not bool(getattr(msg, "is_text", True)):
+                    opcode = "binary"
+                else:
+                    opcode = "text"
                 messages.append({
                     "from_client": bool(getattr(msg, "from_client", False)),
-                    "is_text": bool(getattr(msg, "is_text", True)),
+                    "opcode": opcode,
                     "payload_base64": base64.b64encode(
                         content if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8")
                     ).decode("ascii"),
@@ -291,7 +281,11 @@ class DeepSonarTrafficAuditAddon:
         close_reason = getattr(ws, "close_reason", "") if ws is not None else ""
         abnormal = close_code is None or close_code not in (1000, 1001)
         capture_status = "interrupted" if abnormal else "complete"
-        payload = {"kind": "websocket", "close_code": close_code, "close_reason": close_reason, "messages": messages}
+        payload = {
+            "kind": "wss" if scheme == "https" else "ws",
+            "ws_frames": messages,
+            "ws_close": {"code": close_code, "reason": close_reason or "", "abnormal": abnormal},
+        }
         sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
         if truncated:
             capture_status = "truncated"

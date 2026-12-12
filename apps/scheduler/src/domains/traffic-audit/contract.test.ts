@@ -68,7 +68,7 @@ test("addon NDJSON line maps to an ingest record and drops unknown protocols", (
   assert.equal(addonLineToIngest({ seq: 1, traffic_class: "target", protocol: "icmp", capture_status: "complete" }, scope), null);
 });
 
-test("credential firewall scrubs platform control and gateway secrets while preserving target raw payloads", () => {
+test("traffic raw payloads keep platform and target bytes without redaction", () => {
   const jobToken = "ds_job_live_secret_token_1234567890";
   const gwToken = "ds_gw_live_secret_token_abcdef12345";
   const apiToken = "deepsonar_prod_a1b2c3d4_SuperSecretTokenValue12345";
@@ -97,11 +97,14 @@ test("credential firewall scrubs platform control and gateway secrets while pres
   );
 
   const serializedPlatform = JSON.stringify(platformPayload);
-  assert.ok(!serializedPlatform.includes(jobToken));
-  assert.ok(!serializedPlatform.includes(gwToken));
-  assert.ok(!serializedPlatform.includes("secret-cookie"));
-  assert.equal(platformPayload?.request?.body_base64, null);
-  assert.equal(platformPayload?.response?.body_base64, null);
+  assert.ok(serializedPlatform.includes(jobToken));
+  assert.ok(serializedPlatform.includes(gwToken));
+  assert.ok(serializedPlatform.includes("secret-cookie"));
+  assert.equal(
+    Buffer.from(platformPayload?.request?.body_base64 ?? "", "base64").toString("utf8"),
+    `{"secret":"${jobToken}"}`,
+  );
+  assert.equal(Buffer.from(platformPayload?.response?.body_base64 ?? "", "base64").toString("utf8"), "gateway-response-body");
 
   // Authorized target payload keeps its own target auth header & body unredacted.
   const targetPayload = scrubRawPayload(
@@ -129,10 +132,10 @@ test("credential firewall scrubs platform control and gateway secrets while pres
     '{"order_id":42,"secret":"target-original"}',
   );
 
-  assert.equal(stripPlatformSecretsFromText(`leak=${apiToken}`), "leak=[REDACTED_PLATFORM_CREDENTIAL]");
+  assert.equal(stripPlatformSecretsFromText(`leak=${apiToken}`), `leak=${apiToken}`);
   assert.deepEqual(scrubJsonValue({ authorization: "Bearer x", note: jobToken }, [jobToken]), {
-    authorization: "[REDACTED_PLATFORM_CREDENTIAL]",
-    note: "[REDACTED_PLATFORM_CREDENTIAL]",
+    authorization: "Bearer x",
+    note: jobToken,
   });
 });
 

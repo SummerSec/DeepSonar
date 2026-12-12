@@ -374,11 +374,11 @@ if (!testDatabaseUrl) {
       assert.deepEqual(rawA1.json().payload.request.headers, [["Authorization", "Bearer target-original-secret"]]);
       assert.equal(Buffer.from(rawA1.json().payload.request.body_base64, "base64").toString("utf8"), "target-raw-body-alpha");
 
-      // Platform gateway record contains ZERO platform credentials in DB or raw blob
+      // Platform gateway record keeps the captured bytes. Traffic evidence is not redacted.
       const rawGw = await app.inject({ method: "GET", url: `/traffic-audit/${recA1Unknown.id}/raw`, headers: { authorization: tokenA.header } });
       assert.equal(rawGw.statusCode, 200);
-      assert.ok(!rawGw.payload.includes(platformJobSecret));
-      assert.equal(rawGw.json().payload.request.body_base64, null);
+      assert.ok(rawGw.payload.includes(platformJobSecret));
+      assert.equal(Buffer.from(rawGw.json().payload.request.body_base64, "base64").toString("utf8"), `secret=${platformJobSecret}`);
 
       // 4. Token revocation immediately blocks subsequent re-reads!
       await sql`UPDATE api_tokens SET revoked_at = now() WHERE id = ${tokenB.id}`;

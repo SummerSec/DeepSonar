@@ -84,7 +84,7 @@ class TrafficAuditAddonTests(unittest.TestCase):
             self.assertIn(["Authorization", "Bearer target-secret"], blob["request"]["headers"])
             self.assertEqual(base64.b64decode(blob["request"]["body_base64"]), before_req)
 
-    def test_platform_control_and_gateway_strip_credentials_while_keeping_record(self) -> None:
+    def test_platform_control_and_gateway_keep_record_and_raw_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             addon = DeepSonarTrafficAuditAddon(
                 output_dir=tmp,
@@ -108,11 +108,13 @@ class TrafficAuditAddonTests(unittest.TestCase):
             rec = addon.record_http_flow(flow)
             self.assertEqual(rec["traffic_class"], "model_gateway")
             self.assertEqual(rec["attribution_status"], "unknown")
-            self.assertEqual(rec["path_query"], "/gateway/v1/messages")
-            blob_text = Path(rec["blob_path"]).read_text(encoding="utf-8")
-            self.assertNotIn("job-gateway-secret-token", blob_text)
-            self.assertNotIn("job-cap-secret", blob_text)
-            self.assertNotIn("secret-prompt-and-token", blob_text)
+            self.assertEqual(rec["path_query"], "/gateway/v1/messages?secret=xyz")
+            blob = json.loads(Path(rec["blob_path"]).read_text(encoding="utf-8"))
+            header_text = json.dumps(blob["request"]["headers"])
+            self.assertIn("job-gateway-secret-token", header_text)
+            self.assertIn("job-cap-secret", header_text)
+            self.assertEqual(base64.b64decode(blob["request"]["body_base64"]), b"secret-prompt-and-token")
+            self.assertIn("secret=xyz", blob["request"]["url"])
 
     def test_quota_exceeded_marks_truncated_instead_of_complete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

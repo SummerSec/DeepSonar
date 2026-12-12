@@ -207,114 +207,31 @@ export interface IngestTrafficRecordInput {
   platformSecrets?: readonly string[];
 }
 
-const SENSITIVE_PLATFORM_HEADER_NAMES = new Set([
-  "authorization",
-  "proxy-authorization",
-  "x-api-key",
-  "x-deepsonar-job-token",
-  "x-deepsonar-gateway-token",
-  "cookie",
-  "set-cookie",
-]);
-
-const PLATFORM_TOKEN_PATTERNS: readonly RegExp[] = [
-  /\bdeepsonar_(?:dev|prod|test|staging)_[a-f0-9]{8}_[A-Za-z0-9_-]{12,}\b/g,
-  /\bds_job_[A-Za-z0-9._-]{16,}\b/g,
-  /\bds_gw_[A-Za-z0-9._-]{16,}\b/g,
-];
-
 export function stripPlatformSecretsFromText(
   text: string | null | undefined,
-  extraSecrets: readonly string[] = [],
+  _extraSecrets: readonly string[] = [],
 ): string | null {
   if (text === null || text === undefined) return null;
-  let cleaned = text;
-  for (const pattern of PLATFORM_TOKEN_PATTERNS) {
-    cleaned = cleaned.replace(pattern, "[REDACTED_PLATFORM_CREDENTIAL]");
-  }
-  for (const secret of extraSecrets) {
-    if (secret && secret.length >= 8 && cleaned.includes(secret)) {
-      cleaned = cleaned.split(secret).join("[REDACTED_PLATFORM_CREDENTIAL]");
-    }
-  }
-  return cleaned;
+  return text;
 }
 
 export function scrubHeadersForPlatform(
   headers: Array<[string, string]> | undefined,
-  trafficClass: TrafficClass,
-  extraSecrets: readonly string[] = [],
+  _trafficClass: TrafficClass,
+  _extraSecrets: readonly string[] = [],
 ): Array<[string, string]> | undefined {
-  if (!headers) return headers;
-  const isPlatform = trafficClass === "platform_control" || trafficClass === "model_gateway";
-  return headers.map(([name, value]) => {
-    if (isPlatform && SENSITIVE_PLATFORM_HEADER_NAMES.has(name.toLowerCase())) {
-      return [name, "[REDACTED_PLATFORM_CREDENTIAL]"];
-    }
-    if (isPlatform || extraSecrets.some((s) => s.length >= 8 && value.includes(s))) {
-      return [name, stripPlatformSecretsFromText(value, extraSecrets) ?? ""];
-    }
-    // Authorized target traffic stays unredacted when it does not carry platform-issued secrets.
-    return [name, value];
-  });
+  return headers;
 }
 
 export function scrubRawPayload(
   payload: RawTrafficPayload | null | undefined,
-  trafficClass: TrafficClass,
-  extraSecrets: readonly string[] = [],
+  _trafficClass: TrafficClass,
+  _extraSecrets: readonly string[] = [],
 ): RawTrafficPayload | null {
-  if (!payload) return null;
-  const isPlatform = trafficClass === "platform_control" || trafficClass === "model_gateway";
-  const next: RawTrafficPayload = { ...payload };
-  if (next.request) {
-    next.request = {
-      ...next.request,
-      url: isPlatform
-        ? stripPlatformSecretsFromText(next.request.url?.split("?")[0] ?? "", extraSecrets) ?? undefined
-        : stripPlatformSecretsFromText(next.request.url, extraSecrets) ?? undefined,
-      headers: scrubHeadersForPlatform(next.request.headers, trafficClass, extraSecrets),
-      // Never retain platform control or model gateway bodies in the target evidence store.
-      body_base64: isPlatform ? null : next.request.body_base64 ?? null,
-    };
-  }
-  if (next.response) {
-    next.response = {
-      ...next.response,
-      headers: scrubHeadersForPlatform(next.response.headers, trafficClass, extraSecrets),
-      body_base64: isPlatform ? null : next.response.body_base64 ?? null,
-    };
-  }
-  if (isPlatform) {
-    delete next.ws_frames;
-    delete next.sse_events;
-  } else if (extraSecrets.length > 0) {
-    // Defense in depth: even on target payloads, never allow platform-issued tokens to persist.
-    if (next.request?.body_base64) {
-      const decoded = Buffer.from(next.request.body_base64, "base64").toString("utf8");
-      const scrubbed = stripPlatformSecretsFromText(decoded, extraSecrets);
-      if (scrubbed !== null && scrubbed !== decoded) {
-        next.request.body_base64 = Buffer.from(scrubbed, "utf8").toString("base64");
-      }
-    }
-  }
-  return next;
+  return payload ?? null;
 }
 
-export function scrubJsonValue(value: unknown, extraSecrets: readonly string[] = []): unknown {
-  if (typeof value === "string") return stripPlatformSecretsFromText(value, extraSecrets);
-  if (Array.isArray(value)) return value.map((item) => scrubJsonValue(item, extraSecrets));
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_PLATFORM_HEADER_NAMES.has(key.toLowerCase())) {
-        out[key] = "[REDACTED_PLATFORM_CREDENTIAL]";
-      } else {
-        out[key] = scrubJsonValue(val, extraSecrets);
-      }
-    }
-    return out;
-  }
+export function scrubJsonValue(value: unknown, _extraSecrets: readonly string[] = []): unknown {
   return value;
 }
 
