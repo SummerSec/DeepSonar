@@ -15,8 +15,26 @@ import {
   scrubRawPayload,
   stripPlatformSecretsFromText,
 } from "./contract.js";
-import { addonLineToIngest } from "./capture-ingest.js";
+import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { addonLineToIngest, readAddonBlob } from "./capture-ingest.js";
 import type { TrafficEvidenceSummary } from "./store.js";
+
+test("addon blob reads stay inside the attempt directory", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ds-traffic-blob-"));
+  try {
+    const blobs = path.join(dir, "blobs");
+    await mkdir(blobs);
+    const payload = { kind: "https", request: { method: "GET", url: "https://api.lab.internal/a" } };
+    await writeFile(path.join(blobs, "abc.json"), JSON.stringify(payload));
+    const loaded = await readAddonBlob(dir, "/sidecar/blobs/abc.json");
+    assert.equal(loaded?.kind, "https");
+    assert.equal(await readAddonBlob(dir, path.join(dir, "..", "secret.json")), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("addon NDJSON line maps to an ingest record and drops unknown protocols", () => {
   const scope = {

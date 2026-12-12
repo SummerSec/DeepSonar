@@ -1,8 +1,8 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { sql } from "../../db.js";
-import type { CaptureStatus, IngestTrafficRecordInput, TrafficClass, TrafficProtocol } from "./contract.js";
-import { ingestTrafficRecord } from "./store.js";
+import type { CaptureStatus, IngestTrafficRecordInput, RawTrafficPayload, TrafficClass, TrafficProtocol } from "./contract.js";
+import { finalizeTrafficCaptureSession, ingestTrafficRecord } from "./store.js";
 
 const CLASSES = new Set(["target", "platform_control", "model_gateway", "dns", "other"]);
 const PROTOCOLS = new Set(["http", "https", "ws", "wss", "sse", "dns_udp", "dns_tcp", "doh_dot", "tcp", "udp", "unknown"]);
@@ -46,7 +46,28 @@ export function addonLineToIngest(
       : undefined,
     summary: row.summary && typeof row.summary === "object" ? row.summary as Record<string, unknown> : {},
     observedAt: typeof row.observed_at === "string" ? row.observed_at : undefined,
+    rawPayload: row.rawPayload && typeof row.rawPayload === "object" ? row.rawPayload as RawTrafficPayload : null,
   };
+}
+
+/** Read a plugin blob only when the resolved file stays inside this Attempt directory. */
+export async function readAddonBlob(attemptDir: string, blobPath: string): Promise<RawTrafficPayload | null> {
+  const root = path.resolve(attemptDir);
+  const candidates = [
+    path.resolve(blobPath),
+    path.resolve(root, blobPath),
+    path.resolve(root, "blobs", path.basename(blobPath)),
+  ];
+  for (const file of candidates) {
+    if (file !== root && !file.startsWith(root + path.sep)) continue;
+    try {
+      const parsed = JSON.parse(await readFile(file, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object") return parsed as RawTrafficPayload;
+    } catch {
+      // Try the next candidate. A missing sidecar path is not an ingest failure.
+    }
+  }
+  return null;
 }
 
 /** Read one Attempt's addon NDJSON from a shared capture directory and store metadata rows. */
@@ -93,8 +114,25 @@ export async function ingestTrafficAuditCaptureDir(
       skipped += 1;
       continue;
     }
+    const blobPath = parsed && typeof parsed === "object" && typeof (parsed as { blob_path?: unknown }).blob_path === "string"
+      ? (parsed as { blob_path: string }).blob_path
+      : "";
+    if (blobPath && !input.rawPayload) input.rawPayload = await readAddonBlob(path.dirname(file), blobPath);
     await ingestTrafficRecord(input);
     ingested += 1;
   }
   return { ingested, skipped };
+}
+
+/** Ingest a shared capture directory, then close the Attempt session. Errors stay off the Job path. */
+export async function closeTrafficAuditAttempt(jobId: string, attemptId: string): Promise<void> {
+  const captureDir = process.env.DEEPSONAR_TRAFFIC_AUDIT_CAPTURE_DIR;
+  if (captureDir) {
+    await ingestTrafficAuditCaptureDir(captureDir, attemptId).catch((error) => {
+      console.error(`[traffic-audit] ingest failed ${jobId}:`, error);
+    });
+  }
+  await finalizeTrafficCaptureSession(jobId, attemptId).catch((error) => {
+    console.error(`[traffic-audit] session close failed ${jobId}:`, error);
+  });
 }
