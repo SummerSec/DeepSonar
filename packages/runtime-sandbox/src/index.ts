@@ -32,8 +32,8 @@ export interface ProvisionInput {
   env?: Record<string, string>;
   /** Scheduler-owned per-Job volume mounted read-only at /workspace/.deepsonar/shared. */
   sharedAssetsMount?: SharedAssetsMount;
-  /** Scheduler-owned Canvas source_baseline read-only volume mounted at /workspace/.deepsonar/snapshots/source_baseline. */
-  workspaceSnapshotMount?: WorkspaceSnapshotMount;
+  /** Scheduler-owned Canvas read-only snapshot volumes mounted under /workspace/.deepsonar/snapshots/<kind>. */
+  workspaceSnapshotMounts?: WorkspaceSnapshotMount[];
   /** none=完全断网；restricted=仅平台必要通道；egress=允许 Worker 自主访问外网。 */
   network: "none" | "restricted" | "egress";
   /** 受管授权环境下的被动网络流量审计配置（#1484）；绝不扩大网络权限。 */
@@ -98,6 +98,7 @@ export interface WorkspaceSnapshotMount {
   /** Must be a Scheduler-owned deepsonar-ws-snap-g* read-only volume. */
   volumeName: string;
   snapshotId: string;
+  kind: "source_baseline" | "build_and_index_cache" | "analysis_context";
   contentSha256: string;
   mountPath: string;
 }
