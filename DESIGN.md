@@ -364,7 +364,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 
 | 方向 | 当前状态（as-built） | 开放演进 / 待补边界 |
 | --- | --- | --- |
-| 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级只读 `source_baseline` 工作区快照（schema 87：统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、双门活跃引用回收、合成 benchmark manifest）已落地 | `build_and_index_cache`、`analysis_context`、Kubernetes 只读多挂与真实模型召回收益未实测（`unknown`） |
+| 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级三类只读工作区快照（schema 88：`source_baseline`、`build_and_index_cache`、`analysis_context`；统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、独立复核角色禁读 `analysis_context` 与 maker `build_and_index_cache`、多卷 `:ro` 挂载、三层回收含 CAS blob GC、任务运行页 Web 管理面板与合成 benchmark manifest）已落地 | Kubernetes 只读多挂与真实模型/真实仓库召回收益未实测（`unknown`） |
 | 架构治理（#741） | 编号规格、十二视图、追溯矩阵、[ADR 索引](docs/architecture/adr/README.md)与文档同步 Skill 已接入 CI 门禁 | 语义一致性与可变数字仍须人工逐条复核 |
 | Artifact-first（#444） | Phase 1 落地：Artifact 为内部写入真相，Finding 为投影 | 扩展 Claim/Evidence/Evaluation/Projection，清理双源 |
 | RepairFeedback（#446/#776） | Control 严格拒绝、完成回执/revision、独立 repair-token 额度与 Web 只读四类投影已落地 | 通用 Completion Gate、完整 Proposal/Receipt/Settlement |
