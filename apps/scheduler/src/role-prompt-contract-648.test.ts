@@ -313,3 +313,42 @@ test("规则文件标题按角色 kind 区分，普通角色保持 Worker", () =
   assert.match(instructionDocument({ ...base, role: "verify_finding", roleKind: "system" }), /^# DeepSonar 系统角色/);
   assert.match(instructionDocument({ ...base, roleKind: "role" }), /^# DeepSonar Worker/);
 });
+
+test("builtin role prompts stay aligned with current platform capabilities and drop hollow boilerplate", () => {
+  const seedStart = schemaSql.indexOf("INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)");
+  const seedEnd = schemaSql.indexOf(") AS templates(name, instructions) ON templates.name = r.name", seedStart);
+  const rolePromptSeed = schemaSql.slice(seedStart, seedEnd);
+
+  // No hollow copy-pasted request_human boilerplate or duplicate test toolchain block.
+  assert.doesNotMatch(rolePromptSeed, /请确认是否能够提供本请求列明的测试条件/);
+  assert.doesNotMatch(rolePromptSeed, /### Runtime test 工具链纪律/);
+
+  // Hub aligns with CLI/Provider catalogs, dynamic role overrides, payload_file, verify_required=false, and vulnology.
+  const hub = seededRole("hub_reason");
+  for (const token of [
+    "list_available_agent_clis",
+    "list_available_providers",
+    "role_prompt",
+    "role_definition",
+    "payload_file",
+    "verify_required=false",
+    "source_baseline",
+    "vulnology",
+  ]) {
+    assert.ok(hub.includes(token), `hub_reason prompt missing ${token}`);
+  }
+
+  // Verify aligns with Vulnology formal gate (blocking vs advisory).
+  const verify = seededRole("verify");
+  for (const token of ["vulnology", "blocking=true", "vulnology:<failed_gate>", "correction_hint", "blocking=false"]) {
+    assert.ok(verify.includes(token), `verify prompt missing ${token}`);
+  }
+
+  // Explore & Audit prefer mounted read-only workspace snapshots and shared assets before re-cloning.
+  for (const name of ["explore", "audit"] as const) {
+    const prompt = seededRole(name);
+    assert.ok(prompt.includes("source_baseline"), `${name} prompt missing source_baseline`);
+    assert.ok(prompt.includes("list_shared_assets"), `${name} prompt missing list_shared_assets`);
+    assert.ok(prompt.includes("publish_workspace_snapshot"), `${name} prompt missing publish_workspace_snapshot`);
+  }
+});
