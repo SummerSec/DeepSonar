@@ -14,6 +14,7 @@ Strict invariants:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -59,6 +60,19 @@ _HOP_RESPONSE_HEADERS = frozenset({
 })
 
 _TLS_LIBCURL_ERROR_CODES = frozenset({35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91})
+_TLS_IMPERSONATE_HEADER = "x-deepsonar-tls-impersonate"
+_TLS_IMPERSONATE_PROFILES = frozenset({
+    "chrome",
+    "edge",
+    "safari",
+    "safari_ios",
+    "chrome_android",
+    "off",
+    "false",
+    "0",
+    "none",
+})
+_STREAM_BODY_TIMEOUT_S = 30
 
 
 class ImpersonatedResponse:
@@ -69,12 +83,14 @@ class ImpersonatedResponse:
         content: bytes,
         primary_ip: str | None = None,
         local_ip: str | None = None,
+        tls_profile: str | None = None,
     ) -> None:
         self.status_code = status_code
         self.headers = headers
         self.content = content
         self.primary_ip = primary_ip
         self.local_ip = local_ip
+        self.tls_profile = tls_profile
 
 
 def apply_tls_server_options(options: Any, ciphers: str | None, tls_min: str | None, tls_max: str | None) -> list[str]:
@@ -137,6 +153,31 @@ def _is_tls_verify_error(exc: BaseException) -> bool:
         return True
     text = f"{type(exc).__name__} {exc}".lower()
     return any(token in text for token in ("ssl", "tls", "cert"))
+
+
+def resolve_tls_impersonate_profile(req: Any, default_profile: str | None) -> str:
+    """Allow one internal per-request profile override. Unknown values fall back to the default."""
+    override = _header_get(getattr(req, "headers", None), _TLS_IMPERSONATE_HEADER).strip().lower()
+    if override in _TLS_IMPERSONATE_PROFILES:
+        return override
+    return (default_profile or "chrome").strip().lower()
+
+
+def strip_tls_impersonate_header(headers: Any) -> None:
+    """Drop the internal override before the request is forwarded upstream."""
+    if headers is None:
+        return
+    if hasattr(headers, "fields"):
+        headers.fields = [
+            (k, v)
+            for k, v in headers.fields
+            if (k.decode("latin1") if isinstance(k, (bytes, bytearray)) else str(k)).lower() != _TLS_IMPERSONATE_HEADER
+        ]
+        return
+    if isinstance(headers, dict):
+        for key in list(headers):
+            if str(key).lower() == _TLS_IMPERSONATE_HEADER:
+                del headers[key]
 
 
 def should_impersonate_request(
@@ -214,10 +255,16 @@ async def forward_with_tls_impersonation(
         )
         try:
             resp_headers, content_type = _collect_impersonated_headers(getattr(resp, "headers", None))
-            if "text/event-stream" in content_type and method in ("GET", "HEAD"):
+            if "text/event-stream" in content_type:
                 return None
-            if hasattr(resp, "acontent"):
-                content = bytes(await resp.acontent() or b"")
+            if hasattr(resp, "aiter_content"):
+                chunks: list[bytes] = []
+                async for chunk in resp.aiter_content():
+                    if chunk:
+                        chunks.append(bytes(chunk))
+                content = b"".join(chunks)
+            elif hasattr(resp, "acontent"):
+                content = bytes(await asyncio.wait_for(resp.acontent(), _STREAM_BODY_TIMEOUT_S) or b"")
             else:
                 content = bytes(getattr(resp, "content", b"") or b"")
             primary_ip = str(getattr(resp, "primary_ip", "") or "").strip() or None
@@ -231,6 +278,7 @@ async def forward_with_tls_impersonation(
         content=content,
         primary_ip=primary_ip,
         local_ip=local_ip,
+        tls_profile=profile,
     )
 
 
@@ -250,13 +298,16 @@ class DeepSonarTrafficAuditAddon:
     ) -> None:
         self._response_factory = response_factory
         self._async_session_factory = async_session_factory
+        self._capture_enabled = output_dir is not None or bool(os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR"))
         self.output_dir = Path(
             output_dir or os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR", "/tmp/deepsonar-traffic-audit")
         )
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        if self._capture_enabled:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.output_dir / "records.ndjson"
         self.blobs_dir = self.output_dir / "blobs"
-        self.blobs_dir.mkdir(parents=True, exist_ok=True)
+        if self._capture_enabled:
+            self.blobs_dir.mkdir(parents=True, exist_ok=True)
 
         raw_max = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_MAX_BYTES", str(64 * 1024 * 1024))
         try:
@@ -281,6 +332,8 @@ class DeepSonarTrafficAuditAddon:
         self.agent_role = agent_role or os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE", "unknown")
 
     def _persist_blob(self, payload: dict[str, Any]) -> tuple[str | None, int, str | None, bool]:
+        if not self._capture_enabled:
+            return None, 0, None, False
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if self.bytes_written + len(raw) > self.max_bytes:
             self.quota_exceeded = True
@@ -295,6 +348,8 @@ class DeepSonarTrafficAuditAddon:
     def _append_record(self, record: dict[str, Any]) -> dict[str, Any]:
         record["seq"] = self.seq
         self.seq += 1
+        if not self._capture_enabled:
+            return record
         with self.manifest_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
         return record
@@ -343,6 +398,8 @@ class DeepSonarTrafficAuditAddon:
 
     def responseheaders(self, flow: Any) -> None:
         """Preserve SSE and chunked streaming without altering response headers."""
+        if not self._capture_enabled:
+            return
         response = getattr(flow, "response", None)
         if response is None:
             return
@@ -356,7 +413,9 @@ class DeepSonarTrafficAuditAddon:
         if "text/event-stream" in content_type:
             response.stream = True
 
-    def record_http_flow(self, flow: Any, *, error_override: str | None = None) -> dict[str, Any]:
+    def record_http_flow(self, flow: Any, *, error_override: str | None = None) -> dict[str, Any] | None:
+        if not self._capture_enabled:
+            return None
         req = flow.request
         resp = getattr(flow, "response", None)
         host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
@@ -437,15 +496,19 @@ class DeepSonarTrafficAuditAddon:
             "blob_sha256": sha256,
             "blob_bytes": blob_bytes,
             "blob_path": blob_path,
+            "tls_profile": meta.get("deepsonar_tls_profile"),
             "summary": {
                 "request_bytes": len(req_raw),
                 "response_bytes": len(resp_raw),
                 "platform_credentials_scrubbed": False,
+                "tls_profile": meta.get("deepsonar_tls_profile"),
             },
         })
         return self._append_record(rec)
 
     def running(self) -> None:
+        if not self._capture_enabled:
+            return
         try:
             options = getattr(__import__("mitmproxy"), "ctx").options
         except Exception:
@@ -497,11 +560,17 @@ class DeepSonarTrafficAuditAddon:
 
     async def request(self, flow: Any) -> None:
         req = getattr(flow, "request", None)
-        if req is None or getattr(flow, "response", None) is not None:
+        if req is None or getattr(flow, "response", None) is not None or not self._capture_enabled:
             return
         host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
         traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
-        profile = (os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE") or "chrome").strip()
+        profile = resolve_tls_impersonate_profile(
+            req,
+            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE"),
+        )
+        strip_tls_impersonate_header(getattr(req, "headers", None))
+        meta = _flow_meta(flow)
+        meta["deepsonar_tls_profile"] = profile
         if not should_impersonate_request(req, traffic_class, profile):
             return
         try:
@@ -515,7 +584,8 @@ class DeepSonarTrafficAuditAddon:
             return
         if result is None:
             return
-        meta = _flow_meta(flow)
+        if result.tls_profile:
+            meta["deepsonar_tls_profile"] = result.tls_profile
         if result.primary_ip:
             meta["deepsonar_primary_ip"] = result.primary_ip
         if result.local_ip:
@@ -540,6 +610,8 @@ class DeepSonarTrafficAuditAddon:
             self.record_http_flow(flow)
 
     def websocket_end(self, flow: Any) -> None:
+        if not self._capture_enabled:
+            return
         req = flow.request
         ws = getattr(flow, "websocket", None)
         host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
@@ -601,6 +673,8 @@ class DeepSonarTrafficAuditAddon:
         self._append_record(rec)
 
     def tls_failed_server(self, data: Any) -> None:
+        if not self._capture_enabled:
+            return
         conn = getattr(data, "conn", None)
         sni = getattr(conn, "sni", None)
         addr = getattr(conn, "address", None)

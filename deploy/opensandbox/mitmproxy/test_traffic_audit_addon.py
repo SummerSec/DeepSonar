@@ -6,6 +6,7 @@ import asyncio
 import base64
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,6 +64,19 @@ class TlsServerOptionTests(unittest.TestCase):
         self.assertFalse(_MOD.should_impersonate_request(ws_req, "target", "chrome"))
         sse_req = SimpleNamespace(scheme="https", headers={"Accept": "text/event-stream"})
         self.assertFalse(_MOD.should_impersonate_request(sse_req, "target", "chrome"))
+        override_req = SimpleNamespace(
+            scheme="https",
+            headers={"X-DeepSonar-TLS-Impersonate": "safari"},
+        )
+        self.assertEqual(_MOD.resolve_tls_impersonate_profile(override_req, "chrome"), "safari")
+        unknown_req = SimpleNamespace(
+            scheme="https",
+            headers={"X-DeepSonar-TLS-Impersonate": "not-a-profile"},
+        )
+        self.assertEqual(_MOD.resolve_tls_impersonate_profile(unknown_req, "chrome"), "chrome")
+        mutable = {"X-DeepSonar-TLS-Impersonate": "off", "Accept": "application/json"}
+        _MOD.strip_tls_impersonate_header(mutable)
+        self.assertEqual(mutable, {"Accept": "application/json"})
 
         seen: dict[str, object] = {}
 
@@ -153,6 +167,53 @@ class TlsServerOptionTests(unittest.TestCase):
             )
         )
         self.assertIsNone(sse_res)
+
+        class _ChunkResponse:
+            status_code = 201
+            primary_ip = "203.0.113.20"
+            local_ip = "10.0.0.9"
+            headers = SimpleNamespace(fields=[(b"Content-Type", b"application/octet-stream")])
+
+            async def aiter_content(self):
+                yield b"ab"
+                yield b"cd"
+
+            async def aclose(self) -> None:
+                seen["chunk_closed"] = True
+
+        class _ChunkSession:
+            def __init__(self, impersonate: str) -> None:
+                seen["chunk_impersonate"] = impersonate
+
+            async def __aenter__(self) -> "_ChunkSession":
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def request(self, **kwargs: object) -> _ChunkResponse:
+                seen["chunk_kwargs"] = kwargs
+                return _ChunkResponse()
+
+        post_req = SimpleNamespace(
+            scheme="https",
+            method="POST",
+            pretty_url="https://target.local/upload",
+            headers={"Content-Type": "application/octet-stream"},
+            raw_content=b"body",
+        )
+        chunk_res = asyncio.run(
+            _MOD.forward_with_tls_impersonation(
+                post_req,
+                "safari",
+                async_session_factory=_ChunkSession,
+            )
+        )
+        self.assertIsNotNone(chunk_res)
+        assert chunk_res is not None
+        self.assertEqual(chunk_res.content, b"abcd")
+        self.assertEqual(chunk_res.tls_profile, "safari")
+        self.assertIs(seen.get("chunk_closed"), True)
 
     def test_addon_request_records_ips_and_handles_tls_errors(self) -> None:
         class _OkSession:
@@ -311,6 +372,21 @@ def _make_flow(
 
 
 class TrafficAuditAddonTests(unittest.TestCase):
+    def test_dormant_without_out_dir(self) -> None:
+        old = os.environ.pop("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR", None)
+        try:
+            addon = DeepSonarTrafficAuditAddon()
+            self.assertFalse(addon._capture_enabled)
+            flow = _make_flow()
+            before = bytes(flow.response.raw_content)
+            self.assertIsNone(addon.record_http_flow(flow))
+            asyncio.run(addon.request(flow))
+            self.assertEqual(flow.response.raw_content, before)
+            self.assertFalse(addon.manifest_path.exists())
+        finally:
+            if old is not None:
+                os.environ["DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR"] = old
+
     def test_target_traffic_retains_unredacted_raw_payload_and_is_passive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             addon = DeepSonarTrafficAuditAddon(

@@ -16,4 +16,9 @@ RUN PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir --break-system-
 
 COPY deploy/opensandbox/mitmproxy/traffic_audit_addon.py /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py
 RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
-    && python3 -m py_compile /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py
+    && python3 -m py_compile /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
+    && printf '\n# DeepSonar passive traffic audit addon (dormant unless session.json or OUT_DIR is present).\nfrom deepsonar_traffic_audit_addon import DeepSonarTrafficAuditAddon as _DeepSonarTrafficAuditAddon\naddons.append(_DeepSonarTrafficAuditAddon())\n' >> /var/egress/mitmscripts/system.py \
+    && python3 -m py_compile /var/egress/mitmscripts/system.py \
+    && PYTHONPATH=/var/egress/mitmscripts python3 -c \
+        'import system; assert any(type(a).__name__ == "DeepSonarTrafficAuditAddon" for a in system.addons)'
+

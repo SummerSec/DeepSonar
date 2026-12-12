@@ -1436,6 +1436,10 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
   });
   assert.equal(authorized.metadata["deepsonar.traffic_decrypt"], "true");
   assert.equal(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, "true");
-  assert.ok(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT?.endsWith("deepsonar_traffic_audit_addon.py"));
+  assert.equal(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT, undefined);
+  assert.equal(
+    authorized.env.DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR,
+    "/var/lib/opensandbox/traffic-audit/22222222-2222-4222-8222-222222222222",
+  );
   assert.equal(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE, undefined);
 });

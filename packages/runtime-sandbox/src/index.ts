@@ -12,8 +12,6 @@ export interface TrafficAuditProvisionConfig {
   allowTlsDecryption: boolean;
   /** Hard byte ceiling for captured raw evidence in this Attempt. */
   maxBytes: number;
-  /** Passive mitmproxy addon script path mounted in the egress sidecar. */
-  addonScriptPath?: string;
   /** Optional platform control / gateway hostnames whose credentials are never retained. */
   platformHosts?: string[];
   agentInstanceId?: string | null;

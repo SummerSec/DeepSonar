@@ -14,29 +14,31 @@ export async function prepareAttemptTrafficAudit(input: {
   attemptId: string;
   allowEgress: boolean;
   agentRole: string;
+  db?: typeof sql;
 }): Promise<TrafficAuditProvisionConfig | undefined> {
-  const frozen = await freezeTrafficAuditPolicyForProject(input.projectId, input.allowEgress, sql);
+  // Traffic capture sessions and evidence rows require a non-null canvas FK.
+  // Short-circuit canvas-less Jobs at entry so no orphan sidecar capture is enabled.
+  if (!input.canvasId) return undefined;
+  const db = input.db ?? sql;
+  const frozen = await freezeTrafficAuditPolicyForProject(input.projectId, input.allowEgress, db);
   const agentInstanceId = `${input.agentRole}:${input.jobId.slice(0, 8)}:${input.attemptId.slice(0, 8)}`;
-  // jobs.canvas_id is nullable. Session rows require a canvas FK; skip the row instead of failing provision.
-  if (input.canvasId) {
-    await openTrafficCaptureSession({
-      projectId: input.projectId,
-      canvasId: input.canvasId,
-      jobId: input.jobId,
-      attemptId: input.attemptId,
-      agentInstanceId,
-      agentRole: input.agentRole,
-      captureMode: !frozen.enabled
-        ? "disabled"
-        : frozen.allow_tls_decryption
-          ? "mitmproxy_transparent"
-          : "metadata_only",
-      status: frozen.enabled ? "active" : "not_attached",
-      decryptionAuthorized: frozen.allow_tls_decryption,
-      bytesLimit: frozen.max_bytes_per_attempt,
-      policySnapshot: frozen as unknown as Record<string, unknown>,
-    }, sql);
-  }
+  await openTrafficCaptureSession({
+    projectId: input.projectId,
+    canvasId: input.canvasId,
+    jobId: input.jobId,
+    attemptId: input.attemptId,
+    agentInstanceId,
+    agentRole: input.agentRole,
+    captureMode: !frozen.enabled
+      ? "disabled"
+      : frozen.allow_tls_decryption
+        ? "mitmproxy_transparent"
+        : "metadata_only",
+    status: frozen.enabled ? "active" : "not_attached",
+    decryptionAuthorized: frozen.allow_tls_decryption,
+    bytesLimit: frozen.max_bytes_per_attempt,
+    policySnapshot: frozen as unknown as Record<string, unknown>,
+  }, db);
 
   if (!frozen.enabled) return undefined;
   const platformHosts: string[] = ["deepsonar-gateway-proxy"];

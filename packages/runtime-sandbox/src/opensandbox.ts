@@ -268,7 +268,6 @@ export function mapOpenSandboxNetworkPolicy(
 
 export const OPENSANDBOX_TRAFFIC_AUDIT_META = "deepsonar.traffic_audit";
 export const OPENSANDBOX_TRAFFIC_DECRYPT_META = "deepsonar.traffic_decrypt";
-export const DEFAULT_TRAFFIC_AUDIT_ADDON_PATH = "/var/egress/mitmscripts/deepsonar_traffic_audit_addon.py";
 
 export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jobId" | "attemptId" | "network" | "trafficAudit">): {
   env: Record<string, string>;
@@ -300,7 +299,8 @@ export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jo
   // Only enable transparent MITM decryption when explicitly authorized; never disable upstream TLS verification.
   if (decrypt) {
     env.OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT = "true";
-    env.OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT = cfg.addonScriptPath?.trim() || DEFAULT_TRAFFIC_AUDIT_ADDON_PATH;
+    // Addon is baked into the egress image system.py. OUT_DIR is the capture signal.
+    // Do not set OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT: upstream split_egress_env rejects it.
     env.DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR = `/var/lib/opensandbox/traffic-audit/${input.attemptId}`;
   }
   return { env, metadata };
