@@ -74,13 +74,13 @@ const OFFICIAL_HUB_IMAGE_CAPABILITIES: Readonly<Record<string, HubRuntimeImageCa
     capabilities: ["source-audit", "binutils", "text.search.rg", "json.query.jq", "source.control.git", "file.inspect.file", "evidence.hash.sha256sum", "execution.timeout", "archive.extract"],
   },
   "deepsonar-kali-minimal": {
-    purpose: "动态测试 / PoC：多语言编译运行时（Test 默认）",
-    tool_summary: "Temurin JDK 8/11/17 + Maven 3.9.16、Python 3.10–3.14+uv、Go、Rust",
+    purpose: "动态测试 / PoC：多语言编译运行时与协议/进程/本地库调试工具（Test 默认）",
+    tool_summary: "Temurin JDK 8/11/17 + Maven 3.9.16、Python 3.10–3.14+uv、Go、Rust，以及 netcat(nc)/socat/openssl/dig/ip/ss/ps/sqlite3",
     not_included: "Kali metapackage/GUI、Docker-in-Docker、完整 DB/Compose 全家桶",
     suited_roles: ["test", "verify"],
     suited_evidence: ["runtime_test", "PoC", "多语言动态复现"],
-    selection_hints: ["需要编译/跑 Java/Python/Go/Rust PoC 选 kali-minimal", "浏览器 CDP 选 chrome-test；APK 选 mobile"],
-    capabilities: ["java", "maven", "python", "go", "rust", "runtime-test"],
+    selection_hints: ["需要编译/跑 Java/Python/Go/Rust PoC 或做协议/TLS/端口/SQLite 动态验证选 kali-minimal", "浏览器 CDP 选 chrome-test；APK 选 mobile"],
+    capabilities: ["java", "maven", "python", "go", "rust", "runtime-test", "netcat", "socat", "openssl", "dnsutils", "iproute2", "procps", "sqlite3"],
   },
   "deepsonar-chrome-test": {
     purpose: "浏览器动态证据：钉死 Chromium + CDP",

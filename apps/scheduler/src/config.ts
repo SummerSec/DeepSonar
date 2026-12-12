@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { allDeviceRigs, defaultDeviceRig, parseDeviceRigs } from "./device-rigs.js";
 import path from "node:path";
 import { RUNTIME_IMAGE_REGISTRY_DEFAULT_SYNC_SEC, RUNTIME_IMAGE_REGISTRY_MAX_SYNC_SEC } from "./runtime-image-registry-timing.js";
+import { parsePlatformSandboxLimitsEnv } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 
 const DEFAULT_SHARED_ASSETS_HELPER_IMAGE =
   "docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23";
@@ -407,14 +408,17 @@ export const config = {
       /** Kubernetes 后端省略 Docker 专有 ResourceName=`pids`；仍要求冻结 pidsLimit。 */
       kubernetes: bool("OPEN_SANDBOX_KUBERNETES", false),
     },
-    /** SEC-03 沙箱硬限制（可按机器规格调；0/关 仅限调试） */
-    sandboxLimits: {
-      cpu: int("DEEPSONAR_SANDBOX_CPU", 2),
-      memoryMiB: int("DEEPSONAR_SANDBOX_MEMORY_MIB", 2048),
-      pidsLimit: int("DEEPSONAR_SANDBOX_PIDS", 512),
-      capDropAll: bool("DEEPSONAR_SANDBOX_CAP_DROP_ALL", true),
-      noNewPrivileges: bool("DEEPSONAR_SANDBOX_NO_NEW_PRIVILEGES", true),
-    },
+    /** SEC-03 沙箱平台默认限制与硬上限（#1534：未设 MAX 时等于默认，非法或 default > max 启动即 fail closed） */
+    ...(() => {
+      const parsed = parsePlatformSandboxLimitsEnv(process.env, {
+        throwOnError: process.env.DEEPSONAR_OFFLINE_PREFLIGHT !== "1",
+      });
+      for (const key of parsed.errors) configInputErrors.add(key);
+      return {
+        sandboxLimits: parsed.defaults,
+        sandboxMaxLimits: parsed.max,
+      };
+    })(),
     /**
      * profile env_keys 白名单（P0：暂停任意环境变量下发，SEC 方案 §6.2 过渡措施）。
      * 逗号分隔，支持前缀通配（如 ANTHROPIC_*）；profile 里不在白名单的变量名会被拒绝注入。

@@ -204,6 +204,8 @@ Scheduler 的 `/host-disk`，仅供 Node `statfs` 水位检查。rootless Docker
 `image-admission` 的 `DEEPSONAR_{COSIGN,SYFT,TRIVY,CLAMAV}_IMAGE` 必须是 `@sha256:` digest。
 未设或留空回退官方 pin（见 `deploy/.env.example`）；非法覆盖仍会 fail closed。
 
+**沙箱资源默认与平台硬上限（#1534）**：`DEEPSONAR_SANDBOX_{CPU,MEMORY_MIB,PIDS}` 为平台默认值，`DEEPSONAR_SANDBOX_MAX_{CPU,MEMORY_MIB,PIDS}` 为平台硬上限；`MAX` 留空时与默认值相同（不自动放大既有 `.env` 上限），配置 `default > max` 或越界时 Scheduler 启动直接 fail closed。管理员可显式放开 `DEEPSONAR_SANDBOX_MAX_*` 并在全局/项目 `RoleConfig` 为 `test` 等重型角色升配（例如 `4 CPU / 4096 MiB / 1024 PIDs`）；调整前须按 `DEEPSONAR_SANDBOX_MAX_MEMORY_MIB × MAX_GLOBAL_JOBS`（或实际并发上限）核对宿主机内存与 CPU 预算，避免单容器不 OOM 但宿主机承压过载。
+
 完整说明：**[`docs/ONE_CLICK_DEPLOYMENT.md`](../docs/ONE_CLICK_DEPLOYMENT.md)**  
 根目录快速入口：[`README.md`](../README.md)  
 运行时镜像发布：[`docs/RELEASE_RUNTIME_IMAGES.md`](../docs/RELEASE_RUNTIME_IMAGES.md)

@@ -447,11 +447,11 @@ async function importRoleConfigs(
     const sandboxLimitsRaw = parseSandboxLimitsOverride(rc.sandbox_limits_json);
     const sandboxClamp = clampSandboxLimitsOverrideToPlatform(
       sandboxLimitsRaw,
-      config.runtime.sandboxLimits,
+      config.runtime.sandboxMaxLimits,
     );
     if (sandboxClamp.changed) {
       warnings.push(
-        `RoleConfig ${roleName}.sandbox_limits 超过目标平台默认，已 clamp 到平台天花板（#697）`,
+        `RoleConfig ${roleName}.sandbox_limits 超过目标平台硬上限，已 clamp 到平台硬上限（#697/#1534）`,
       );
     }
     const sandboxLimits = sandboxClamp.clamped;
