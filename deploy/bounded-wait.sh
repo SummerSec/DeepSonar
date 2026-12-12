@@ -207,35 +207,35 @@ ds_wait_entry_ready() (
   shift 2
   url="http://127.0.0.1:${port}/api/health"
   echo "[deploy] waiting for entry readiness: $url (bound ${timeout_sec}s)"
-  deadline=$(($(date +%s) + timeout_sec))
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    echo "[deploy] curl/wget missing; cannot probe entry" >&2
+    return 1
+  fi
   body=$(mktemp) || return 1
   trap 'rm -f "$body"' EXIT HUP INT TERM
-  while :; do
-    remaining=$((deadline - $(date +%s)))
-    [ "$remaining" -gt 0 ] || break
+  parser='let s=""; process.stdin.setEncoding("utf8"); process.stdin.on("data",c=>s+=c); process.stdin.on("end",()=>{try{const h=JSON.parse(s); process.exit(h && h.ok===true && h.ready===true ? 0 : 1)}catch{process.exit(1)}})'
+  deadline=$(($(date +%s) + timeout_sec))
+  remaining=$timeout_sec
+  while [ "$remaining" -gt 0 ]; do
     bound=$remaining
     [ "$bound" -le 3 ] || bound=3
-    fetched=1
-    if command -v curl >/dev/null 2>&1; then
-      ds_run_bounded "$bound" curl -fsS --max-time "$bound" "$url" > "$body" 2>/dev/null && fetched=0
-    elif command -v wget >/dev/null 2>&1; then
-      ds_run_bounded "$bound" wget -q -O - --timeout="$bound" "$url" > "$body" 2>/dev/null && fetched=0
-    else
-      echo "[deploy] curl/wget missing; cannot probe entry" >&2
-      return 1
-    fi
-    remaining=$((deadline - $(date +%s)))
-    if [ "$fetched" -eq 0 ] && [ "$remaining" -gt 0 ]; then
-      bound=$remaining
-      [ "$bound" -le 3 ] || bound=3
-      # Invoke the parser directly under the watchdog (functions are not execs).
-      if ds_run_bounded "$bound" "$@" exec -T scheduler node -e 'let s=""; process.stdin.setEncoding("utf8"); process.stdin.on("data",c=>s+=c); process.stdin.on("end",()=>{try{const h=JSON.parse(s); process.exit(h && h.ok===true && h.ready===true ? 0 : 1)}catch{process.exit(1)}})' < "$body" >/dev/null 2>&1; then return 0; fi
-    fi
+    # HTTP 请求和解析共用同一个看门狗，避免两步之间的整数秒取整误判。
+    if ds_run_bounded "$bound" sh -c '
+      bound=$1 url=$2 body=$3 parser=$4
+      shift 4
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time "$bound" "$url"
+      else
+        wget -q -O - --timeout="$bound" "$url"
+      fi > "$body" || exit 1
+      exec "$@" exec -T scheduler node -e "$parser" < "$body"
+    ' sh "$bound" "$url" "$body" "$parser" "$@" >/dev/null 2>&1; then return 0; fi
     remaining=$((deadline - $(date +%s)))
     [ "$remaining" -gt 0 ] || break
     pause=${DEEPSONAR_PROBE_INTERVAL_SEC:-2}
     [ "$pause" -le "$remaining" ] || pause=$remaining
     sleep "$pause"
+    remaining=$((deadline - $(date +%s)))
   done
   echo "[deploy] readiness timeout after ${timeout_sec}s: $url (requires ok=true and ready=true)" >&2
   return 1
