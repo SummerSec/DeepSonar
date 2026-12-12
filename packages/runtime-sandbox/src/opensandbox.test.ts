@@ -1422,6 +1422,7 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
   assert.equal(scopeOnly.env.DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE, "hub-1");
 
   // Explicit decryption authorization enables official transparent mitmproxy without disabling TLS verification.
+  // Phase 2 (#1546): ingestToken and ingestUrl MUST stay sidecar-only and never leak into sandbox create env/metadata.
   const authorized = mapOpenSandboxCreateInput({
     ...base,
     network: "egress",
@@ -1432,6 +1433,8 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
       platformHosts: ["scheduler.internal", "deepsonar-gateway-proxy"],
       agentInstanceId: "worker-sub-1",
       agentRole: "audit",
+      ingestUrl: "http://deepsonar-gateway-proxy:3100/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+      ingestToken: "ds_ta_secret_never_in_sandbox_env",
     },
   });
   assert.equal(authorized.metadata["deepsonar.traffic_decrypt"], "true");
@@ -1442,4 +1445,67 @@ test("#1484 mapOpenSandboxCreateInput wires passive mitmproxy only when egress a
     "/var/lib/opensandbox/traffic-audit/22222222-2222-4222-8222-222222222222",
   );
   assert.equal(authorized.env.OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE, undefined);
+  assert.ok(!JSON.stringify(authorized.env).includes("ds_ta_secret_never_in_sandbox_env"));
+  assert.ok(!JSON.stringify(authorized.metadata).includes("ds_ta_secret_never_in_sandbox_env"));
+});
+
+test("#1546 Phase 2 delivers sidecar-only 0600 ingest config to egress container without blocking Job on delivery error", async () => {
+  const {
+    buildSidecarTrafficAuditConfigPayload,
+    injectTrafficAuditConfigToDockerSidecar,
+    injectTrafficAuditConfigToKubernetesSidecar,
+    openSandboxEgressDockerContainerName,
+    trafficAuditSidecarInjectCommand,
+  } = await import("./traffic-audit-sidecar.js");
+
+  const payload = buildSidecarTrafficAuditConfigPayload({
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    trafficAudit: {
+      enabled: true,
+      allowTlsDecryption: true,
+      maxBytes: 32768,
+      platformHosts: ["deepsonar-gateway-proxy"],
+      agentInstanceId: "audit:11111111:22222222",
+      agentRole: "audit",
+      ingestUrl: "http://deepsonar-gateway-proxy:3100/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+      ingestToken: "ds_ta_sidecar_only_token",
+    },
+  });
+  assert.ok(payload);
+  assert.equal(openSandboxEgressDockerContainerName("sbx-42"), "sandbox-egress-sbx-42");
+
+  const cmd = trafficAuditSidecarInjectCommand(payload, { hostname: "deepsonar-gateway-proxy", ip: "172.18.0.5" });
+  assert.match(cmd, /chmod 0600/);
+  assert.match(cmd, /\/run\/deepsonar-traffic-audit\/ingest\.json/);
+  assert.match(cmd, /172\.18\.0\.5/);
+
+  const dockerCalls: string[][] = [];
+  const dockerRes = await injectTrafficAuditConfigToDockerSidecar({
+    sandboxId: "sbx-42",
+    payload,
+    gatewayBind: { hostname: "deepsonar-gateway-proxy", ip: "172.18.0.5" },
+    exec: async (...args) => {
+      dockerCalls.push(args);
+      return "";
+    },
+  });
+  assert.equal(dockerRes.exitCode, 0);
+  assert.equal(dockerCalls.length, 1);
+  assert.equal(dockerCalls[0][3], "sandbox-egress-sbx-42");
+
+  const kubectlCalls: string[][] = [];
+  const k8sRes = await injectTrafficAuditConfigToKubernetesSidecar({
+    sandboxId: "sbx-99",
+    payload,
+    namespace: "deepsonar-opensandbox",
+    kubectl: async (args) => {
+      kubectlCalls.push(args);
+      if (args[0] === "get") return "pod-sbx-99";
+      return "";
+    },
+  });
+  assert.equal(k8sRes.exitCode, 0);
+  assert.equal(kubectlCalls.length, 2);
+  assert.deepEqual(kubectlCalls[1].slice(0, 6), ["exec", "-n", "deepsonar-opensandbox", "pod-sbx-99", "-c", "egress"]);
 });

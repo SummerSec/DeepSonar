@@ -16,6 +16,10 @@ export interface TrafficAuditProvisionConfig {
   platformHosts?: string[];
   agentInstanceId?: string | null;
   agentRole?: string;
+  /** Sidecar-only ingest base URL (e.g. http://deepsonar-gateway-proxy:3100/internal/traffic-audit/v1/attempts/:id). Never injected into main sandbox env. */
+  ingestUrl?: string;
+  /** Sidecar-only short-lived per-Attempt ingest token. Never injected into main sandbox env or snapshots. */
+  ingestToken?: string;
 }
 
 export interface ProvisionInput {
@@ -397,6 +401,19 @@ export {
   buildAgentRuntimeLaunchSpecification,
 } from "./agent-runtime-profile-adapters.js";
 export type { AgentRuntimeLaunchSpecification } from "./agent-runtime-profile-adapters.js";
+export {
+  TRAFFIC_AUDIT_SIDECAR_CONFIG_DIR,
+  TRAFFIC_AUDIT_SIDECAR_CONFIG_PATH,
+  buildSidecarTrafficAuditConfigPayload,
+  injectTrafficAuditConfigToDockerSidecar,
+  injectTrafficAuditConfigToKubernetesSidecar,
+  openSandboxEgressDockerContainerName,
+  trafficAuditSidecarInjectCommand,
+} from "./traffic-audit-sidecar.js";
+export type {
+  SidecarTrafficAuditConfigPayload,
+  SidecarTrafficAuditInjectResult,
+} from "./traffic-audit-sidecar.js";
 export {
   isPiObservationalMemoryExpectedWorkerFailure,
 } from "./pi-observational-memory.js";

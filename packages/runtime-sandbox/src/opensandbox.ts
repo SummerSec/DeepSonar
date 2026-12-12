@@ -18,6 +18,13 @@ import {
   parseToolManifest,
 } from "./runtime-shared.js";
 import { docker } from "./runtime-docker.js";
+import {
+  buildSidecarTrafficAuditConfigPayload,
+  injectTrafficAuditConfigToDockerSidecar,
+  injectTrafficAuditConfigToKubernetesSidecar,
+  type SidecarTrafficAuditConfigPayload,
+  type SidecarTrafficAuditInjectResult,
+} from "./traffic-audit-sidecar.js";
 import type { RuntimeProcessDiagnostic } from "./runtime-process-diagnostic.js";
 import type { ProvisionFailureDiagnostic, ProvisionHostAbsenceProof, ProvisionInput, RunHandle, SandboxLimits, SandboxRunner, SandboxTerminalSession, TerminalOpenInput } from "./index.js";
 import { isManagedRuntimeResource, OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, type OpenSandboxPin } from "./opensandbox-version.js";
@@ -688,6 +695,16 @@ export interface OpenSandboxRunnerOptions {
     sandboxId: string;
     bind: { hostname: string; ip: string };
   }) => Promise<GatewayHostsInjectResult>;
+  /**
+   * Sidecar-only delivery of per-Attempt traffic-audit ingest config (#1484 Phase 2).
+   * Defaults to `docker exec` (Docker) or `kubectl exec -c egress` (Kubernetes).
+   */
+  injectTrafficAuditSidecar?: (input: {
+    sandboxId: string;
+    kubernetes: boolean;
+    payload: SidecarTrafficAuditConfigPayload;
+    gatewayBind?: { hostname: string; ip: string };
+  }) => Promise<SidecarTrafficAuditInjectResult>;
 }
 
 export async function inspectPreparedSharedAssetsVolume(volumeName: string, jobId: string): Promise<void> {
@@ -837,9 +854,10 @@ export class OpenSandboxRunner implements SandboxRunner {
           throw new RuntimeImageContractError("runtime manual entry count does not match manifest metadata");
         }
       }
+      let gatewayBind: { hostname: string; ip: string } | undefined;
       if ((input.network === "restricted" || input.network === "egress") && this.gateway && input.gatewayUpstreamUrl) {
         stage = "gateway";
-        await bindGatewayHostnameAsRoot(live, host, {
+        gatewayBind = await bindGatewayHostnameAsRoot(live, host, {
           bind: () => this.gateway!.bind({
             sandboxId: live.id,
             upstreamUrl: input.gatewayUpstreamUrl!,
@@ -852,6 +870,46 @@ export class OpenSandboxRunner implements SandboxRunner {
               ? this.options.injectGatewayHosts({ sandboxId: live.id, bind })
               : injectGatewayHostsViaDockerExec({ sandboxId: live.id, bind }),
         });
+      }
+      if (input.network === "egress" && input.trafficAudit?.enabled) {
+        const sidecarPayload = buildSidecarTrafficAuditConfigPayload({
+          jobId: input.jobId,
+          attemptId: input.attemptId,
+          trafficAudit: input.trafficAudit,
+        });
+        if (sidecarPayload) {
+          const delivered = await (
+            this.options.injectTrafficAuditSidecar
+              ? this.options.injectTrafficAuditSidecar({
+                  sandboxId: live.id,
+                  kubernetes: Boolean(kubernetes),
+                  payload: sidecarPayload,
+                  gatewayBind,
+                })
+              : kubernetes
+                ? injectTrafficAuditConfigToKubernetesSidecar({
+                    sandboxId: live.id,
+                    payload: sidecarPayload,
+                  })
+                : injectTrafficAuditConfigToDockerSidecar({
+                    sandboxId: live.id,
+                    payload: sidecarPayload,
+                    gatewayBind,
+                  })
+          ).catch((error) => ({
+            method: (kubernetes ? "kubectl-exec" : "docker-exec") as "kubectl-exec" | "docker-exec",
+            exitCode: 1,
+            target: live.id,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+          if (delivered.exitCode !== 0) {
+            // Capture delivery failure must not abort the authorized Job; without attach handshake,
+            // the Scheduler closes the capture session as `not_attached` instead of silently complete.
+            console.warn(
+              `[opensandbox] traffic-audit sidecar config delivery failed job=${input.jobId} attempt=${input.attemptId} target=${delivered.target} method=${delivered.method}: ${delivered.error ?? "nonzero exit"}`,
+            );
+          }
+        }
       }
       return { sandboxId: live.id };
     } catch (error) {
