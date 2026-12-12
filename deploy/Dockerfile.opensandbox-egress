@@ -24,4 +24,3 @@ RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
        fi \
     && printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/deepsonar-egress-entrypoint "$@"' > /usr/local/bin/mitmdump \
     && chmod 0755 /usr/local/bin/mitmdump
-
