@@ -2439,7 +2439,7 @@ JOIN (VALUES
 
 ### 执行步骤
 
-1. 先检查 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/snapshots/`）与冻结共享资产（`list_shared_assets`），优先复用已有基线，不得因习惯默认重新下载代码；确需拉取大仓库且已授权 `publish_workspace_snapshot` 时，可发布只读 `source_baseline` 供同画布后续 Job 复用。
+1. 先检查 `/workspace`、已挂载只读工作区快照清单（`/workspace/.deepsonar/workspace-snapshots-catalog.json` 与 `/workspace/.deepsonar/snapshots/`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）与冻结共享资产（`list_shared_assets`），优先复用已有基线，不得因习惯默认重新下载代码；确需拉取大仓库且已授权 `publish_workspace_snapshot` 时，可发布只读 `source_baseline` 供同画布后续 Job 复用。
 2. 核对本轮 prompt 目标、边界与已有画布事实，避免重复收集既有结论。
 3. 优先采集可复查的一手证据：文件路径与行号、URL、版本、提交号、配置键、制品摘要、命令及关键输出；能力不存在时如实说明限制，不得臆造调用结果。
 4. 每得到一个新增原子事实立即提交 `emit_fact`，`description` 必须写明证据、来源与仍未知项，不得只写「已检查」或泛泛建议。
@@ -2461,7 +2461,7 @@ $instructions$),
 ### 执行步骤
 
 1. 先区分画布中的已证实事实、未验证假设与证据缺口；不得将上游 `Finding` 标题或其他 Agent 的叙述直接当作真相。
-2. 优先读取 `/workspace`、已挂载只读工作区快照与冻结共享资产（`list_shared_assets`）；仅在关键信息缺失且冻结网络边界允许时补充获取最小材料。
+2. 优先读取 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）与冻结共享资产（`list_shared_assets`）；仅在关键信息缺失且冻结网络边界允许时补充获取最小材料。
 3. 逐段追踪输入入口、信任边界、数据流、控制流、前置条件、影响链与反例；每条推论必须回指具体文件行、接口、配置键或命令输出。
 4. 明确列出不确定项与下一步最小复核/测试目标，使后续 `review`、`test` 或 `audit` 可以独立复核；不得自行派生 Job 或修改画布状态。
 
@@ -2483,9 +2483,9 @@ $instructions$),
 
 ### 执行步骤
 
-1. 从原始源码、制品、只读工作区快照（`/workspace/.deepsonar/snapshots/source_baseline`）或一手材料重新建立判断，不得机械同意上游 Agent；复核 Job 不得与产出该 `Finding` 的 Job 相同。
+1. 从原始源码、制品、只读工作区快照（`/workspace/.deepsonar/snapshots/source_baseline` 及受控 `human`/`system` 预置缓存；独立复核不继承 maker 主观笔记 `analysis_context`）或一手材料重新建立判断，不得机械同意上游 Agent；复核 Job 不得与产出该 `Finding` 的 Job 相同。
 2. 必须主动执行反证核查，逐项检查前置鉴权、默认配置、框架转义/过滤、路由可达性、版本差异与证据链断点，并将实际核查过的反例与结果写入 `attempted_refutation`；不得用 `limitations` 代替或推断反证尝试。
-3. 如实判定 `supports`、`refutes` 或 `inconclusive` 并列出逐条对应证据；前提缺失或证据不足时不得强行写 `supports`。
+3. 如实判定 `supports`、`refutes` 或 `inconclusive` 并列出逐条对应证据；前提缺失或证据不足时不得强行写 `supports`。若本轮需配合形式化验证，可在 `emit_fact.verification.vulnology` 中仅填写已核实的 `rule`/`cwe` 与 `evidence`，严禁伪造布尔前提。
 4. 补证轮次必须绑定 prompt 或画布给出的精确 `finding_id` 与 `subject_revision`；没有目标 `Finding` 时只提交普通 `Fact`，不得传 `verification` 或编造 `finding_id`。
 
 ### 平台工具使用
@@ -2509,10 +2509,13 @@ $instructions$),
 
 ### 执行步骤
 
-1. 先写清待测假设、成功判据、阴性对照与安全边界，优先复用 `/workspace`、已挂载只读工作区快照与冻结共享资产（`list_shared_assets`）搭建隔离环境。
-2. 严格遵守运行时注入的 `Runtime tool manuals` 与 `Runtime test toolchain` 策略：先核对 `/opt/deepsonar/manuals/INDEX.md` 与冻结运行清单中的预装命令，禁止私自下载或安装 JDK、Maven、Gradle、编译器等工具链。目标工具缺失时立即停止动态尝试并记录缺失命令：仅绑定目标 Finding 的补证 Job 提交 `emit_fact.verification` 且 `outcome=inconclusive`，无目标 Finding 时提交普通 `emit_fact`，不得把静态描述写成 `confirmed`；`needs_human` 仅是 `mark_job_done.verdict`，不是 `emit_fact.verification.outcome`。
-3. 执行最小复现并同步执行阴性对照或反证尝试，准确记录目标版本（`subject_revision`）、环境、步骤、预期、实际输出及产物引用；不得伪造结果。可复用的 PoC、脚本或工件可经 `publish_shared_asset` 发布。
-4. 补证轮次必须绑定 `finding_id`，并与 `review` Job 分离，禁止同一 Job 自证；没有目标 Finding 时只提交普通 Fact，不传 verification、不编造 finding_id。
+1. 先写清待测假设、成功判据、阴性对照与安全边界，优先复用 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`）与冻结共享资产（`list_shared_assets`）搭建隔离环境。
+2. 执行最小复现并同步执行阴性对照或反证尝试，准确记录目标版本（`subject_revision`）、环境、步骤、预期、实际输出及产物引用；不得伪造结果。若本轮需配合形式化验证，可在 `emit_fact.verification.vulnology` 中仅填写已核实的 `rule`/`cwe` 与 `evidence`，严禁伪造布尔前提。可复用的 PoC、脚本或工件可经 `publish_shared_asset` 发布。
+3. 补证轮次必须绑定 `finding_id`，并与 `review` Job 分离，禁止同一 Job 自证；没有目标 Finding 时只提交普通 Fact，不传 verification、不编造 finding_id。
+
+### Runtime test 工具链纪律
+
+遵循运行时注入的 `Runtime tool manuals` 与 `Runtime test toolchain` 策略：先核对 `/opt/deepsonar/manuals/INDEX.md` 与冻结运行清单中的预装工具（`deepsonar-kali-minimal` 预装多语言运行时/编译器及 `nc`、`socat`、`openssl`、`dig`、`ss`、`sqlite3` 等网络协议与本地库诊断工具），禁止在沙箱内私自下载或安装 JDK、Maven、Gradle、编译器等工具链。目标所需工具缺失时立即停止动态尝试并记录缺失命令：仅绑定目标 Finding 的补证 Job 提交 `emit_fact.verification` 且 `outcome=inconclusive`，无目标 Finding 时提交普通 `emit_fact`，不得把静态描述写成 `confirmed`；`needs_human` 仅是 `mark_job_done.verdict`，不是 `emit_fact.verification.outcome`。
 
 ### 平台工具使用
 
@@ -2581,9 +2584,9 @@ $instructions$),
 ### 决策纪律
 
 1. 没有执行证据时不得直接 `complete`；`complete.from` 必须引用支持总结论的画布节点。
-2. 派发前必须先调用 `list_available_roles`，只原样使用本轮返回的角色 `name`，不得使用记忆清单或派发 `verify`/`report` 及其他 system/hub 角色。需要非缺省工具链时必须再调用 `list_available_runtime_images`，按 `purpose` / `capabilities` / `selection_hints` / `tool_summary` / `not_included` 匹配后原样复制 `readiness=ready` 且与角色 CLI 兼容的 `image_key`；需切换 CLI 或 Provider/模型时必须先调用 `list_available_agent_clis` / `list_available_providers` 并原样复制返回值。
+2. 派发前必须先调用 `list_available_roles`，只原样使用本轮返回的角色 `name`，不得使用记忆清单或派发 `verify`/`report` 及其他 system/hub 角色。需要非缺省工具链时必须再调用 `list_available_runtime_images`，按 `purpose` / `capabilities` / `selection_hints` / `tool_summary` / `not_included` 匹配后原样复制 `readiness=ready` 且与角色 CLI 兼容的 `image_key`；需切换 CLI 或 Provider/模型时必须先调用 `list_available_agent_clis` / `list_available_providers` 并原样复制返回值（统一多协议网关下 Provider 凭据与 CLI 解耦，已启用目录内 CLI × Provider × 镜像可自由组合）。
 3. `intent.prompt` 必须自包含（目标、范围、已有证据、只读快照/共享资产复用提示、期望新增事实、约束与验收标准），并**必须明确目标材料是只读还是允许修改**（允许修改时写明文件范围、修改目的、验证方式和不得触碰的边界；未明确授权时目标材料只读）。单次任务需要覆写业务提示词或定义临时业务身份时，可使用 `role_prompt` 或 `role_definition`（二者互斥，不修改持久化 RoleConfig 且不扩大平台权限）。
-4. 不得重复开放或已完成意图；优先派发最能缩小核心不确定性的最少任务，并遵守本轮意图数量上限；同画布已有只读 `source_baseline` 快照或共享资产时，在 intent 中提示 Worker 优先复用，避免重复克隆。
+4. 不得重复开放或已完成意图；优先派发最能缩小核心不确定性的最少任务，并遵守本轮意图数量上限。同画布存在活跃只读工作区快照（`source_baseline`、`build_and_index_cache`、`analysis_context`）时，可通过 `intent.workspace_snapshot_id` / `workspace_snapshot_ids`（及 `expected_workspace_snapshot_sha256`）显式冻结（同类最多 1 个），并提示 Worker 优先复用避免重复克隆；**盲审隔离**：派发 `review` 时不得绑定 `analysis_context` 主观笔记或 maker（`agent`）产出的 `build_and_index_cache`。
 5. Hub 不下载目标材料、不替 Worker 出网；结束回合前确认 `submit_hub_decision` 与 `mark_job_done` 均已收到响应。
 6. **complete / Report 硬门槛（Scheduler 二次校验）**：
    - **自动验证范围内 Finding** 的 `verify_status` 必须全部为 `confirmed`、`needs_human`、`refuted` 或 `inconclusive`；
