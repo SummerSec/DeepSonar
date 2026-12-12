@@ -1,9 +1,9 @@
+import { Project as ProjectIcon } from "../components/BusinessIcons";
 import {
   AirplaneTakeoff,
   Archive,
   ArrowCounterClockwise,
   ArrowUpRight,
-  Folder,
   MagnifyingGlass,
   PencilSimple,
   Plus,
@@ -369,7 +369,7 @@ export function ProjectsPage() {
                   <>
                     <div className="flex items-start gap-2.5">
                       <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-white/[.035] text-acc-300 ring-1 ring-white/[.06]">
-                        <Folder size={16} weight="light" />
+                        <ProjectIcon size={21} />
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
