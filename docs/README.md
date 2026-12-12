@@ -86,16 +86,16 @@
 
 ## 历史方案稿（主路径已落地）
 
-[实施计划](archive/plans/)与[设计草案](archive/specs/)按原日期归档。它们记录当时的选择，不是操作指南。试运行说明和教程素材由打包或检查脚本按原路径引用，仍在原处保存。
+历史实施计划、设计草案、旧架构总稿、`#752` 试运行产物说明与外部教程素材已从主线清理（如需追溯可查 Git 历史）。以下保留仍与当前设计或发布对照的文档：
 
 | 文档 | 用途 |
 | --- | --- |
-| [旧架构总稿](ARCHITECTURE.md)、[Plan 早期设计](PLAN_BOUNDED_INTENT_DESIGN.md) | 追溯历史取舍。现行所有权以[架构归属表](architecture/README.md#2-权威归属与迁移表)为准。 |
-| [知识收尾设计](archive/specs/2026-11-21-task-knowledge-closeout-design.md)、[ADR 0024](architecture/adr/0024-project-knowledge-batching-admission.md) | 记录任务沉淀的设计过程和已退役的旧批量采集。 |
+| [Plan 早期设计](PLAN_BOUNDED_INTENT_DESIGN.md) | 追溯历史取舍。现行所有权以[架构归属表](architecture/README.md#2-权威归属与迁移表)为准。 |
+| [ADR 0024](architecture/adr/0024-project-knowledge-batching-admission.md) | 记录任务沉淀的设计过程和已退役的旧批量采集。 |
 | [RepairFeedback 基线](REPAIR_FEEDBACK_BASELINE.md)、[Pi 记忆研究](PI_OBSERVATIONAL_MEMORY.md)、[Pi 记忆决策背景](PI_OBSERVATIONAL_MEMORY_DECISIONS.md)、[Superagent 差异研究](SUPERAGENT_GAP_RESEARCH.md) | 对照早期协议、背景或外部参考，不作为当前执行授权。 |
-| [历史发布验收计划](RELEASE_READINESS_POST_v0.4.4.md)、[项目评审快照](PROJECT_REVIEW_2026-08.md)、[#752 试运行产物](ISSUE_752_TRIAL.md) | 查当时基线与历史试运行归档说明；当前发布与缺口以发布专题和风险视图为准。 |
+| [历史发布验收计划](RELEASE_READINESS_POST_v0.4.4.md)、[项目评审快照](PROJECT_REVIEW_2026-08.md) | 查当时基线；当前发布与缺口以发布专题和风险视图为准。 |
 
-[教程页素材](TASTE_SKILL_TUTORIAL_LANDING_PROMPTS.md) · [品牌素材](brand/)
+[品牌素材](brand/)
 
 ## 维护纪律
 

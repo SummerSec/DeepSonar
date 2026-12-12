@@ -156,7 +156,7 @@ The #770 offline-tool historical slice left schema66, rules and scheduling uncha
 
 场景总墙钟7.780秒。pg_stat_database 计数差：commit104、read blocks14、hit blocks193570、temp bytes0、deadlocks0；统计包含探针查询和 PostgreSQL 异步统计时序，不是精确磁盘IO吞吐。单worker连接请求统计flush，独立观察连接清快照，没有重置共享统计。track_io_timing 配置与原始前后值保留在报告中，关闭时的0不能证明没有IO耗时。
 
-数据库分配字节13,171,735→14,574,095，候选四表含索引1,605,632字节，其中索引458,752字节，含保留旧代。连接数只是采样，不是峰值；未测数据库容器CPU/RSS或全cluster pg_stat_io。Node客户端 user/system CPU约2.581/0.472秒、进程生命周期maxRSS225,984KiB，不能当作PostgreSQL资源。完整样本与方法见[原始积压资源证据](evidence/770-backlog-probe.json)。这些是可复现工程观测，不是承诺容量或新添的上线阈值。
+数据库分配字节13,171,735→14,574,095，候选四表含索引1,605,632字节，其中索引458,752字节，含保留旧代。连接数只是采样，不是峰值；未测数据库容器CPU/RSS或全cluster pg_stat_io。Node客户端 user/system CPU约2.581/0.472秒、进程生命周期maxRSS225,984KiB，不能当作PostgreSQL资源。原始探针样本可通过 `pnpm ci:probe:project-finding-backlog` 复现（历史 JSON 已从仓库清理）。这些是可复现工程观测，不是承诺容量或新添的上线阈值。
 
 测试入口：`pnpm ci:unit:finding-offline-evaluation` 校验导入、隔离、缺标注、指标口径、CLI与统计；`pnpm ci:integration:finding-research` 运行独立库完整积压场景及原候选回归。真实人工质量评估尚未运行。
 ## #819 evaluation boundary correction (2026-10-31)

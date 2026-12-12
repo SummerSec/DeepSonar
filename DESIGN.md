@@ -411,7 +411,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 
 **延伸阅读**：
 
-- [`docs/architecture/README.md`](docs/architecture/README.md)：系统规格、信任边界、十二架构视图、追溯矩阵与 ADR 索引（旧 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 仅留历史对照）；
+- [`docs/architecture/README.md`](docs/architecture/README.md)：系统规格、信任边界、十二架构视图、追溯矩阵与 ADR 索引；
 - [`docs/README.md`](docs/README.md)：全部专题文档与 as-built 状态索引；
 - [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)：长期可信内核协议、Crash Matrix 与演进路线；
 - [`apps/scheduler/src/openapi.ts`](apps/scheduler/src/openapi.ts)（运行时 `/api/openapi.json`）：当前 HTTP API 契约；

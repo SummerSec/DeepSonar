@@ -116,7 +116,7 @@ PostgreSQL 16 Alpine、本地容器、Node 24.19.0/x64；环境报告 Intel Xeon
 | 10,000 | 22.83 / 30.31 | 20 / 0 | 745,472 |
 | 100,000 | 22.80 / 30.91 | 20 / 0 | 6,979,584 |
 
-三个计划均为 findings_project_scan_idx 的 Index Only Scan。索引大小是累积库中所有规模的总值，不是单项目值。实际 worker 每两秒最多处理一个 20 行批次，单个 100k 项目完成一遍至少约 2.8 小时，另有查询/重试/多项目竞争；这不是候选召回或线上吞吐验收。完整原始结果见[探针证据](evidence/770-feature-probe.json)。
+三个计划均为 findings_project_scan_idx 的 Index Only Scan。索引大小是累积库中所有规模的总值，不是单项目值。实际 worker 每两秒最多处理一个 20 行批次，单个 100k 项目完成一遍至少约 2.8 小时，另有查询/重试/多项目竞争；这不是候选召回或线上吞吐验收。原始探针样本可通过 `pnpm ci:probe:project-finding-features` 复现（历史 JSON 已从仓库清理）。
 
 
 ## 多项目工作队列探针（2026-10-30）
@@ -131,7 +131,7 @@ PostgreSQL16.15、本地容器、Node24.19.0/x64、Xeon8573C/5逻辑CPU。累计
 
 旧查询均 Seq Scan + Sort；新查询均使用 project_finding_feature_work_due，无 Sort。索引访问仍有MVCC/缓冲页成本，不能由返回1行声称物理扫描绝对恒定；锁争用和长期表膨胀尚未压测，生产选择保留3秒单SQL超时。队列索引大小分别16,384/16,384/65,536 bytes。
 
-每次真实注册扫描返回25，窗口外恢复0，保留当前版本工作状态和重试预算，持久游标正确；窗口内分别恢复1/1/2个旧版本failed。late注册查询在1k规模使用projects_pkey Bitmap扫描49行后排序返回25，在10k/100k使用Index Only Scan返回25，不能把返回预算误写成所有计划只访问25行。原始分布、缓冲页、执行统计及计划见[工作队列探针](evidence/770-work-queue-probe.json)。
+每次真实注册扫描返回25，窗口外恢复0，保留当前版本工作状态和重试预算，持久游标正确；窗口内分别恢复1/1/2个旧版本failed。late注册查询在1k规模使用projects_pkey Bitmap扫描49行后排序返回25，在10k/100k使用Index Only Scan返回25，不能把返回预算误写成所有计划只访问25行。原始分布与计划可通过 `pnpm ci:probe:project-finding-queue` 复现（历史 JSON 已从仓库清理）。
 
 ## 当前声明文本检索（#770 D 检索首片）
 
@@ -166,7 +166,7 @@ Web只在主动检索后展示窗口；切主体、刷新、翻窗口和失败�
 
 六个完整查询计划均使用 `findings_project_scan_idx` Index Only Scan 返回129，声明读取主键查询129次，Job/Canvas在Memoize后95–111次索引查询，无Seq Scan，输出排序仅129行。总shared hit blocks依次1057/1039/1021/1033/1281/1370，read均0；不是只看CTE的LIMIT。早期普通JOIN和宽行CTE在1k下出现Seq Scan，最终采用ID窗口及禁止展平的有界主键查询。实际物理页数仍受MVCC、缓存、锁与分布影响，不能由行预算声称恒定资源。
 
-Node整段探针（含建库/数据填充）的maxRSS为153,532KiB，用户/系统CPU约1.320/0.144秒；这是客户端资源，不是PostgreSQL峰值，数据库资源/冷缓存/并发压力尚未测量。完整样本、实际运行SQL的EXPLAIN、buffers和环境记录见[原始证据](evidence/770-lexical-search-probe.json)。此同步检索不新增后台积压；C worker既有吞吐限制仍适用。没有候选recall@K或关系precision/recall结论。
+Node整段探针（含建库/数据填充）的maxRSS为153,532KiB，用户/系统CPU约1.320/0.144秒；这是客户端资源，不是PostgreSQL峰值，数据库资源/冷缓存/并发压力尚未测量。完整样本可通过 `pnpm ci:probe:project-finding-lexical` 复现（历史 JSON 已从仓库清理）。此同步检索不新增后台积压；C worker既有吞吐限制仍适用。没有候选recall@K或关系precision/recall结论。
 
 
 ## 持久词法候选与代际失效（#770 D 后续切片）
@@ -187,7 +187,7 @@ schema65 新增 candidate_scan/work/sources/edges 四张派生表。注册扫描
 
 `pnpm ci:probe:project-finding-candidates` 使用隔离 PostgreSQL16.15、Node24.19.0/x64、本地合成数据。每个1k/10k/100k项目只预热一次并采样20个真实5来源提交批次，实际每规模105来源/2000条边；没有跑完100k项目全扫描。批次p50/p95 ms分别375.368/444.037、339.752/533.538、385.415/430.169；实测13.397/13.263/13.099来源每秒不包含2秒 tick 等待或HTTP，不能当作线上持续吞吐。36来源项目实际完整计算后读取20次，p50/p95为22.051/26.556ms。
 
-来源首/末尾查询使用 Index Only Scan 返回5条；双端均有真实边的中间端点分页计划使用两个索引 Merge Append 返回26条，无全表扫描或排序，下一页也返回26条。完整 SQL 计划、buffers、索引大小与方法见[原始探针](evidence/770-candidate-probe.json)。这里只验证工程行为，没有独立人工标签，不报告召回率或强关系质量；权威历史身份映射、独立标注/留出集及预先约定阈值仍是完整强关系验收缺口。
+来源首/末尾查询使用 Index Only Scan 返回5条；双端均有真实边的中间端点分页计划使用两个索引 Merge Append 返回26条，无全表扫描或排序，下一页也返回26条。完整 SQL 计划与统计可通过 `pnpm ci:probe:project-finding-candidates` 复现（历史 JSON 已从仓库清理）。这里只验证工程行为，没有独立人工标签，不报告召回率或强关系质量；权威历史身份映射、独立标注/留出集及预先约定阈值仍是完整强关系验收缺口。
 
 
 ## 非模型验收工具
