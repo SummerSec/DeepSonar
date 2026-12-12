@@ -803,7 +803,12 @@ if (!testDatabaseUrl) {
       await assert.rejects(
         preflightDeferredSemanticEvent(jobId, "hub_decision", {
           expected_revision: "hrev:0000000000000000",
-          intents: [{ from: rootNode ? [rootNode.id] : [], role: "audit", description: "stale rev test", prompt: "Inspect module." }],
+          intents: [{
+            from: rootNode ? [rootNode.id] : [],
+            role: "audit",
+            description: "Stale revision check intent",
+            prompt: "Inspect the authentication handler and verify authorization boundaries across routes.",
+          }],
         }),
         (error: unknown) => error instanceof ControlInputError
           && error.code === "hub_decision_revision_conflict"
@@ -813,7 +818,7 @@ if (!testDatabaseUrl) {
       // 携带刷新后的 liveHubRev 重提：版本门必须放行（不再抛出 hub_decision_revision_conflict）
       await preflightDeferredSemanticEvent(jobId, "hub_decision", {
         expected_revision: liveHubRev,
-        complete: { from: rootNode ? [rootNode.id] : [], description: "refreshed revision check" },
+        complete: { from: rootNode ? [rootNode.id] : [], description: "Refreshed revision check passes optimistic lock validation." },
       }).catch((error: unknown) => {
         if (error instanceof ControlInputError) {
           assert.notEqual(error.code, "hub_decision_revision_conflict", "refreshed expected_revision must pass revision check");
