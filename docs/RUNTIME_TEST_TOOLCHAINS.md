@@ -23,7 +23,15 @@ Base 刻意不包含 JDK、Maven、Go、Rust 和完整多版本 Python。Kali Te
 - 工具缺失时停止动态尝试；绑定目标 Finding 的普通补证 Worker 提交 `emit_fact.verification.outcome=inconclusive`，没有目标 Finding 的普通 Test 提交普通 Fact（title/description），不传 verification、不编造 finding_id。Verify 只消费证据，缺口通过 `mark_job_done(verdict=rework, missing_evidence=[...])` 提案，人工授权/凭据/业务判断阻塞通过 `mark_job_done(verdict=needs_human)`；Verify 不调用 `emit_fact` 或 `request_human`。普通 Worker 的人工阻塞才用带 reason 与显式 subject 的 `request_human`。不得用静态叙述冒充运行时结果。
 - OpenHarmony Test 的设备协议是官方 `hdc`（`list targets` / `shell` / `file send|recv` / `install` / `hilog` / `fport` / `tconn`）。无 target 时必须按上述角色边界报告缺口，禁止把主机构建日志或源码叙述写成设备结果。audit/fuzz 仍可使用主机 Clang/ASan/libFuzzer；不要把 gdb/strace 或 Kali 进程工具当成 OH 的设备协议。
 - OpenHarmony Fuzz 工具链核对基线（2026-11-01）：[镜像源码](<../deploy/Dockerfile.agent-openharmony-fuzz>)固定 Debian LLVM/compiler-rt `19.1.7`，AFL++ `4.32c` 从固定源码与 SHA-256 构建并使用同版 LLVM PCGUARD 插件；不能把 Debian 旧 AFL 的 LLVM 14 插件交给新版 Clang。默认 `clang`、`clang++`、`llvm-symbolizer` 和两个 [harness engine](<../deploy/openharmony-fuzz-build.sh>)使用匹配工具链，保留 PIE/ASLR 与 ASan/UBSan；镜像和 helper 在 AFL 编译期设置 `AFL_UBSAN_VERBOSE=1`，输出具体 UBSan 报告并终止，不以仅有 trap 信号代替诊断。不以关闭 sanitizer 或改为 non-PIE 规避启动故障。确切包版本、来源和编译器路径以镜像源码及 Actions 输出为准。
-- 移动端专项镜像 `deepsonar-mobile`：Android 设备协议是官方 `adb`；iOS Linux 宿主是 `idevice_id` / `ideviceinstaller` / `iproxy`（无 Xcode/Simulator）；OpenHarmony 设备协议是官方 `hdc`（与 OH Test 同一 vendor 二进制），HAP 静态检查用 unzip + `pack.info` / `module.json`。Android 静态检查：Java/Kotlin 用 JADX CLI、apktool、bundletool、apkeep、androguard、钉死的 `rust-asc`（rust_ASC v0.1.1：默认按需 `getclass`/`getmanifest`/`findrefs`，`droidasc` 为薄兼容入口，`droidasc-python` 显式选择 Python 回退；与 JADX 互补；禁止 `--gui` 和 MCP），以及 Agent 可调用的钉死 `apkcheckpack`（加固/SDK 指纹，不是平台扫描入口）；`.so` 用 `readelf`/`objdump`/`nm`、radare2 与 LIEF（`mobile-so.sh inspect`）。运行时插桩用 Frida/Objection 与 `/opt/deepsonar/frida-server`。不预装 mitmproxy/Burp。无 adb / hdc / idevice 目标时必须按上述角色边界报告缺口，禁止把 JADX/droidasc 反编译或 HAP/IPA 解压叙述写成设备、流量或原生结果。不预装 MobSF / jadx-gui / Burp / IDA / Ghidra / DevEco / 第三方 MCP。
+- 移动端专项镜像 `deepsonar-mobile`：Android 设备协议是官方 `adb`；iOS Linux 宿主是 `idevice_id` / `ideviceinstaller` / `iproxy`（无 Xcode/Simulator）；OpenHarmony 设备协议是官方 `hdc`（与 OH Test 同一 vendor 二进制），HAP 静态检查用 unzip + `pack.info` / `module.json`。
+
+  Android 静态检查：Java/Kotlin 用 JADX CLI、apktool、bundletool、apkeep、androguard、钉死的 `rust-asc`（rust_ASC v0.1.1：默认按需 `getclass`/`getmanifest`/`findrefs`，`droidasc` 为薄兼容入口，`droidasc-python` 显式选择 Python 回退；与 JADX 互补；禁止 `--gui` 和 MCP），以及 Agent 可调用的钉死 `apkcheckpack`（加固/SDK 指纹，不是平台扫描入口）；
+
+  `.so` 用 `readelf`/`objdump`/`nm`、radare2 与 LIEF（`mobile-so.sh inspect`）。运行时插桩用 Frida/Objection 与 `/opt/deepsonar/frida-server`。
+
+  不预装 mitmproxy/Burp。无 adb / hdc / idevice 目标时必须按上述角色边界报告缺口，禁止把 JADX/droidasc 反编译或 HAP/IPA 解压叙述写成设备、流量或原生结果。
+
+  不预装 MobSF / jadx-gui / Burp / IDA / Ghidra / DevEco / 第三方 MCP。
 - 合格计入配对库存的 test 证据至少要有 `subject_revision`、完整 `steps`、`expected`，以及 `actual` 或 `artifact_refs`，来源 Job 必须成功结束，且 test 与 review 来自不同 Job 时才算配对完整；该配对在 Fact-first v1 下对 CTF/general 为 advisory；对 security.vulnerability 等安全 profile（#590）升为 confirmed 必需项，不得抹空 missing 放行。
 
 ## 冒烟与真实证据
@@ -49,7 +57,7 @@ Base 刻意不包含 JDK、Maven、Go、Rust 和完整多版本 Python。Kali Te
 
 实现契约与验收证据分开：`--help` 或 mock 通过不证明 APK 兼容。需用已获许可的 fixture 验证 Manifest、类查询、引用搜索、模糊匹配、文件输出、多 DEX、无结果、非法类名和损坏文件，并逐项保留输出和退出码。amd64/arm64 的构建与实际运行应分别报告，QEMU 运行不能标为原生运行；[已记录的验收证据](../agent-harness/fixtures/asc/validation.md)覆盖最终 amd64 和 arm64（QEMU）镜像，各通过 59 次真实命令检查；不代表原生 arm64、复杂 APK 的普遍兼容或性能提升已验证。
 
-已发布 registry 的 immutable digest 保持原样，不把源码工具迁移伪写为既有镜像内容。新镜像须独立构建验收后再经发布流程登记；本 PR 不发布镜像。
+已发布 registry 的 immutable digest 保持原样，不把源码工具迁移伪写为既有镜像内容。新镜像须独立构建验收后再经发布流程登记；源码变更不代表发布。
 
 ## 留存完整性不等于执行认证
 

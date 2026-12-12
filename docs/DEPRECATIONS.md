@@ -1,6 +1,6 @@
 # 已下线能力（DEPRECATIONS）
 
-> 状态：物理下线与软件拒绝已落盘，最终 SHA Actions 待验；运营清理未执行。
+> 状态：物理下线与软件拒绝已落盘；运营清理未执行。
 > 同步日期：2026-11-07
 
 本文件记录**物理下线**的能力：不只是停止推荐，而是代码、构建资产、注册表条目与流水线都已删除。
@@ -56,7 +56,7 @@ manual/import、官方登记、本地采用、启用、批准、复扫、新 Job
 不删除、重绑或改写历史 Job frozenSnapshot、Evidence、事件和审计；旧 Job 不能因此获得新执行许可。
 删除目录种子不改变 schema 结构，不 bump schema 版本，也不恢复旧输入或增加兼容 fallback。
 
-软件拦截已落盘，验收仍待最终 SHA Actions；本轮未执行本地测试、构建、typecheck、容器、数据库或生产实测。
+软件拦截已落盘，验收以对应提交的 Actions 为准；当时未执行本地测试、构建、typecheck、容器、数据库或生产实测。
 [HTTP/PG 回归](../apps/scheduler/src/runtime-image-retirement.integration.test.ts)接入
 `pnpm ci:integration:runtime-image-promotions`；目录和排队拉取回归接入 `pnpm ci:unit:runtime-images`，
 Worker pull 副作用边界回归接入 `pnpm ci:unit:image-admission`，均由既有核心 CI 调用。
@@ -65,7 +65,7 @@ Worker pull 副作用边界回归接入 `pnpm ci:unit:image-admission`，均由�
 ### 运维清理（既有部署库，需单独授权执行）
 
 仓库没有增量迁移链（`database/schema.sql` 是唯一基线），既有库的管理数据清理是独立运维动作，
-必须单独授权。本 PR 不执行此 SQL，也不声称已有部署数据已经清零。
+必须单独授权。此处仅给出参考 SQL，也不声称已有部署数据已经清零。
 
 执行前停止 Scheduler / 镜像扫描与拉取写入，做完整数据库备份并验证可恢复；仅备份
 `runtime_images` 不能恢复版本、扫描、项目绑定或拉取账本。先人工重新配置引用这三个 key 的
