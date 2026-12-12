@@ -828,13 +828,13 @@ if (!testDatabaseUrl) {
       });
 
       const probeAttemptJobId = randomUUID();
-      const [probeRole] = await sql<{ name: string }[]>`SELECT name FROM role_configs WHERE project_id IS NULL AND kind = 'role' LIMIT 1`;
       await sql`
-        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
-        VALUES (${probeAttemptJobId}, ${projectId}, ${canvasId}, ${probeRole?.name ?? "audit"}, 'succeeded', ${sql.json({ role: probeRole?.name ?? "audit" })})`;
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+        VALUES (${probeAttemptJobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded',
+          ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})})`;
       const [probeAttempt] = await sql<{ id: string }[]>`
         INSERT INTO job_attempts (job_id, attempt_no, status, phase)
-        VALUES (${probeAttemptJobId}, 1, 'active', 'running')
+        VALUES (${probeAttemptJobId}, 1, 'active', 'agent.ready')
         RETURNING id`;
       await sql`
         INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, status)
@@ -844,7 +844,7 @@ if (!testDatabaseUrl) {
       assert.ok(gateWithLeakedAttempt.blockers.includes("active_attempt"), "active attempt on another job must block complete");
       assert.ok(gateWithLeakedAttempt.blockers.includes("unsettled_effect"), "effect_pending on another job must block complete");
       await sql`UPDATE job_attempt_effects SET status = 'settled', settled_at = now() WHERE attempt_id = ${probeAttempt.id}`;
-      await sql`UPDATE job_attempts SET status = 'succeeded', finished_at = now() WHERE id = ${probeAttempt.id}`;
+      await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal', finished_at = now() WHERE id = ${probeAttempt.id}`;
       const gateAfterSettled = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
       assert.equal(gateAfterSettled.blockers.includes("active_attempt"), false);
       assert.equal(gateAfterSettled.blockers.includes("unsettled_effect"), false);
