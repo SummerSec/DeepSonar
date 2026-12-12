@@ -15,6 +15,7 @@ import { api, type Project } from "../api";
 import { dismissToast, showToast } from "../toast";
 import { useOperationFeedback } from "../use-operation-feedback";
 import { FeedbackNotice } from "../FeedbackNotice";
+import { FilterBar } from "../components/FilterBar";
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { IntentLaunchRail } from "../components/IntentLaunchRail";
 import { NewProjectForm } from "../components/NewProjectForm";
@@ -49,6 +50,8 @@ export function ProjectsPage() {
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter[]>(["active"]);
   const [editing, setEditing] = useState<string | null>(null);
+  const editName = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (editing) editName.current?.focus(); }, [editing]);
   const [editForm, setEditForm] = useState({ name: "", description: "" });
   // #967: the sticky failure toast is tied to this page's own recovery path, so
   // it must disappear when the list recovers (inline retry, background reload)
@@ -169,6 +172,8 @@ export function ProjectsPage() {
   }, [projects, query, statusFilter]);
 
   if (loading) return <PageSkeleton rows={3} />;
+  const defaultFilter = !query && statusFilter.length === 1 && statusFilter[0] === "active";
+  const emptyTitle = defaultFilter ? "没有进行中的项目" : "没有匹配的项目";
 
   return (
     <div className="page-scroll">
@@ -222,13 +227,15 @@ export function ProjectsPage() {
         ))}
       </div>
 
-      {/* 搜索 / 筛选 */}
-      <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
-        <div className="selector-search min-w-0 flex-1">
-          <MagnifyingGlass size={14} weight="light" />
+      <FilterBar label="项目筛选" summary={!error && `显示 ${filtered.length} / ${projects.length} 个项目`}
+        onClear={query || statusFilter.length ? () => { setQuery(""); setStatusFilter([]); } : undefined}>
+        <div className="filter-control project-search">
+          <span>搜索项目</span>
+          <MagnifyingGlass size={16} />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            className="border"
             placeholder="搜索项目名称或说明"
             aria-label="搜索项目"
           />
@@ -243,8 +250,8 @@ export function ProjectsPage() {
             </button>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
           <SearchableMultiSelect
+            label="项目状态"
             value={statusFilter}
             onChange={(value) => setStatusFilter(value as StatusFilter[])}
             placeholder="全部状态"
@@ -253,11 +260,7 @@ export function ProjectsPage() {
               { value: "archived", label: "已归档" },
             ]}
           />
-          <span className="font-mono text-[10px] text-zinc-600">
-            {filtered.length}/{projects.length}
-          </span>
-        </div>
-      </div>
+      </FilterBar>
 
       {error && (
         <div
@@ -278,30 +281,11 @@ export function ProjectsPage() {
 
       {filtered.length === 0 && !error ? (
         <EmptyState
-          title={
-            projects.length
-              ? query || statusFilter.length !== 1 || statusFilter[0] !== "active"
-                ? "没有匹配的项目"
-                : "没有进行中的项目"
-              : "创建你的第一个项目空间"
-          }
+          title={projects.length ? emptyTitle : "创建你的第一个项目空间"}
           hint={
             projects.length
               ? "试试调整搜索关键词或筛选条件。"
               : "项目只定义长期边界；创建后进入空的任务列表，再下达第一项任务。"
-          }
-          action={
-            showNewProjectForm || showIntentRail ? undefined : query || statusFilter.length > 0 ? (
-              <SecondaryButton
-                type="button"
-                onClick={() => {
-                  setQuery("");
-                  setStatusFilter([]);
-                }}
-              >
-                清除筛选
-              </SecondaryButton>
-            ) : undefined
           }
         />
       ) : (
@@ -347,7 +331,8 @@ export function ProjectsPage() {
                       </button>
                     </div>
                     <input
-                      autoFocus
+                      ref={editName}
+                      aria-label="项目名称"
                       value={editForm.name}
                       onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
                       className={inputCls}

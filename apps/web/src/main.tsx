@@ -11,6 +11,7 @@ import { applyEffect, installTouchLight, readEffect } from "./material";
 import "./styles.css";
 import "./workspace.css";
 import "./material.css";
+import "./filter-bar.css";
 
 applyEffect(readEffect());
 installTouchLight();
