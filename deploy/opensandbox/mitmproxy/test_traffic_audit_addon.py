@@ -243,6 +243,34 @@ class TlsServerOptionTests(unittest.TestCase):
             self.assertIn("tls_verify_failed:", second["visibility_reason"])
             self.assertEqual(killed, [True])
 
+            class _UpstreamFailSession(_OkSession):
+                async def request(self, **_kwargs: object) -> SimpleNamespace:
+                    raise TimeoutError("connection timed out after 30s")
+
+            up_addon = DeepSonarTrafficAuditAddon(
+                output_dir=tmp,
+                response_factory=_mk_resp,
+                async_session_factory=_UpstreamFailSession,
+            )
+            up_killed: list[bool] = []
+            up_flow = SimpleNamespace(
+                request=flow.request,
+                response=None,
+                error=None,
+                server_conn=None,
+                metadata={},
+                kill=lambda: up_killed.append(True),
+            )
+            asyncio.run(up_addon.request(up_flow))
+            self.assertNotIsInstance(up_flow.error, str)
+            up_addon.error(up_flow)
+            lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 3)
+            third = json.loads(lines[2])
+            self.assertEqual(third["capture_status"], "interrupted")
+            self.assertIn("upstream_error:", third["visibility_reason"])
+            self.assertEqual(up_killed, [True])
+
 
 def _make_flow(
     *,

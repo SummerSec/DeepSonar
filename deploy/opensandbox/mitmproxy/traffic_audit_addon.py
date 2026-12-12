@@ -356,7 +356,7 @@ class DeepSonarTrafficAuditAddon:
         if "text/event-stream" in content_type:
             response.stream = True
 
-    def record_http_flow(self, flow: Any) -> dict[str, Any]:
+    def record_http_flow(self, flow: Any, *, error_override: str | None = None) -> dict[str, Any]:
         req = flow.request
         resp = getattr(flow, "response", None)
         host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
@@ -383,9 +383,13 @@ class DeepSonarTrafficAuditAddon:
 
         capture_status = "complete"
         visibility_reason = None
-        if getattr(flow, "error", None) is not None:
+        if error_override is not None:
             capture_status = "interrupted"
-            visibility_reason = str(flow.error)
+            visibility_reason = error_override
+        elif getattr(flow, "error", None) is not None:
+            capture_status = "interrupted"
+            flow_err = getattr(flow, "error", None)
+            visibility_reason = str(getattr(flow_err, "msg", flow_err))
         elif resp is None:
             capture_status = "interrupted"
             visibility_reason = "missing_response"
@@ -462,8 +466,8 @@ class DeepSonarTrafficAuditAddon:
         exc: BaseException,
     ) -> None:
         meta = _flow_meta(flow)
+        meta["deepsonar_recorded"] = True
         if _is_tls_verify_error(exc):
-            meta["deepsonar_recorded"] = True
             scheme = str(getattr(req, "scheme", "https") or "https").lower()
             rec = self._base_record(
                 traffic_class=traffic_class,
@@ -481,8 +485,13 @@ class DeepSonarTrafficAuditAddon:
             })
             self._append_record(rec)
         else:
-            flow.error = f"upstream_error:{exc}"
-            self.record_http_flow(flow)
+            reason = f"upstream_error:{exc}"
+            try:
+                flow_mod = __import__("mitmproxy.flow", fromlist=["Error"])
+                flow.error = flow_mod.Error(reason)
+            except Exception:
+                pass
+            self.record_http_flow(flow, error_override=reason)
         if hasattr(flow, "kill"):
             flow.kill()
 
