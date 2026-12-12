@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
+### 新增
+
+- **Canvas 级不可变只读工作区快照与分析缓存层**：新增 `workspace_snapshot_blobs`、`canvas_workspace_snapshots`、`job_workspace_snapshots` 三张独立表与三类只读快照（`source_baseline`、`build_and_index_cache`、`analysis_context`），支持统一权限判定、持久化前路径/符号链接/硬链接/凭据硬拒、撤销立即阻断新交付（不声称收回已读副本）、`review`/`verify` 独立盲审与来源隔离、多卷 `:ro` 挂载、Hub Intent 显式选版、第三层 CAS BlobStore 确定性 GC、任务运行页「工作区快照」Web 管理面板与合成冷启动基准清单（#1512、#1548、#1551）。Kubernetes 模式对工作区快照保持 fail closed，真实模型与真实仓库召回收益保持未验证（`unknown`）。
+- **受管授权环境网络流量审计（阶段一与阶段二）**：新增网络流量审计策略、采集会话与统一证据表（`project_traffic_audit_policies`、`traffic_capture_sessions`、`traffic_evidence_records`），提供任务/项目/全局三入口浏览视图、保留与清理机制，以及 sidecar 实时回传闭环与 DNS/非 HTTP 协议采集（#1484、#1529、#1546、#1547）。
+- **Pi `thinking_only` 同 Session 有界纠偏**：当非只读 Pi 运行在 `agent_settled` 遇到 `thinking_only` 无输出响应且完成门未接纳时，复用 `recoveryGuard` 与 `completionGate`（缺省守卫 fail closed）在同一 Session 内执行有界短纠偏（连续上限 2 次、单次运行总上限 6 次）；不解析 `thinking` 块内私有 XML 工具标签、不扩容预算、不覆盖未解决上游错误，并保持 `empty` 与 DSH 零重试（#1545、#1549）。
+- **运行时沙箱与工具链治理**：扩展 `kali-minimal` 工具链并分离沙箱默认资源配置与平台硬上限（#1534、#1550）。
+- **Web 运行态势与品牌视觉升级**：统一业务图标、明暗光感与动态画布、重做运行态势视图，并采用 1A 方案精修原版鲸鱼品牌标志与网站图标（#1535、#1544）。
+
+### 变更
+
+- 同步 `v0.7.7` 内置运行镜像清单与平台镜像 digest 引用（#1542）。
+- 补全第三方开源产品、仓库引用与许可证清单（#1552）。
+
+### 升级
+
+- 数据库基线由 schema 85（`v0.7.7`）推进至 schema 88（#1529 新增网络流量审计三表至 v86，#1548 新增 Canvas 工作区快照三表至 v87，#1551 扩展三类只读快照与 `(kind, mount_path)` 约束至 v88）。
+- 已有非空 `v0.7.7`（schema 85）数据库升级前必须先备份、验证备份可还原，并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`）；不执行自动迁移。
+
 ## [0.7.7] - 2026-12-12
 
 ### 修复
@@ -2084,3 +2104,4 @@
 [0.7.5]: https://github.com/SummerSec/DeepSonar/compare/v0.7.4...v0.7.5
 [0.7.6]: https://github.com/SummerSec/DeepSonar/compare/v0.7.5...v0.7.6
 [0.7.7]: https://github.com/SummerSec/DeepSonar/compare/v0.7.6...v0.7.7
+[0.8.0]: https://github.com/SummerSec/DeepSonar/compare/v0.7.7...v0.8.0
