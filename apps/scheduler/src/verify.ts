@@ -53,6 +53,14 @@ import {
   shouldCreateHumanBlocker,
   type VerifySettleTerminal,
 } from "./verify-terminal.js";
+import { applyVulnologyGateToConfirm } from "./vulnology-gate.js";
+import {
+  evidenceSignature,
+  verificationState,
+  type EvidenceSnapshot,
+  type VerificationEligibility,
+} from "./verify-evidence-state.js";
+export type { EvidenceSnapshot, VerificationEligibility };
 
 export function isSeverityInVerifyScope(minSeverity: string, severity: unknown): boolean {
   return coreIsSeverityInVerifyScope(minSeverity, severity);
@@ -73,50 +81,6 @@ export function mapProposedVerdict(raw: string | undefined | null): ProposedVerd
   const v = String(raw ?? "").toLowerCase();
   if (v === "confirmed" || v === "rework" || v === "needs_human" || v === "refuted") return v;
   throw invalidVerification("verdict 只能是 confirmed、rework、needs_human 或 refuted", "verdict");
-}
-
-export interface EvidenceSnapshot {
-  review: Array<Record<string, unknown>>;
-  test: Array<Record<string, unknown>>;
-  facts: FactFirstRecord[];
-  missing: string[];
-  conflicting_node_ids: string[];
-  qualified: boolean;
-  reason?: string;
-  gate?: FactFirstGateResult;
-  strategy?: Record<string, unknown>;
-  confirmation_context?: Record<string, unknown>;
-}
-
-export type VerificationEligibility = "eligible" | "waiting_evidence" | "blocked" | "below_min_verify_severity";
-
-function evidenceSignature(evidence: Pick<EvidenceSnapshot, "review" | "test" | "missing">): string {
-  return JSON.stringify({
-    review: evidence.review.map((row) => row.node_id).sort(),
-    test: evidence.test.map((row) => row.node_id).sort(),
-    missing: [...evidence.missing].sort(),
-  });
-}
-
-function verificationState(
-  eligibility: VerificationEligibility,
-  evidence: EvidenceSnapshot,
-  strategy: VerificationStrategyDecision,
-): Record<string, unknown> {
-  return {
-    eligibility,
-    strategy: strategyAuditFields(strategy),
-    missing_evidence: strategy.required_missing,
-    advisory_missing: strategy.advisory_missing,
-    evidence_signature: evidenceSignature({
-      review: evidence.review,
-      test: evidence.test,
-      missing: strategy.required_missing,
-    }),
-    strategy_id: strategy.strategy_id,
-    strategy_version: strategy.strategy_version,
-    updated_at: new Date().toISOString(),
-  };
 }
 
 const VALID_OUTCOMES = new Set(["supports", "refutes", "inconclusive"]);
@@ -558,6 +522,9 @@ export async function createVerifyRound(
   const existingRoundIsWaiting = Boolean(openRound) && !openRound?.verify_job_id;
   const originJobId = (opts.finding.job_id as string) ?? null;
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(opts.finding, evidence, originJobId);
+  if (strategy.ok && !opts.manualOverride) {
+    await applyVulnologyGateToConfirm(opts.finding, evidence, gate, strategy);
+  }
   await recordVerifyGateAudit(tx, {
     projectId: opts.projectId,
     findingId,
@@ -1054,6 +1021,9 @@ export async function closeVerifyRound(
   const originJobId = (finding.job_id as string) ?? null;
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
+  if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
+    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy);
+  }
   await recordVerifyGateAudit(tx, {
     projectId: job.project_id as string,
     findingId,
@@ -1293,6 +1263,9 @@ export async function maybeReverifyAfterFollowup(
   const originJobId = (finding.job_id as string) ?? null;
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
+  if (strategy.ok) {
+    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy);
+  }
   await recordVerifyGateAudit(tx, {
     projectId: job.project_id as string,
     findingId,
