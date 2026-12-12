@@ -51,7 +51,7 @@ const command = [
   `printf '%s' '${encode(pom)}' | base64 -d > /tmp/maven-smoke/pom.xml`,
   `printf '%s' '${encode(source)}' | base64 -d > /tmp/maven-smoke/src/main/java/com/deepsonar/Smoke.java`,
   "cd /tmp/maven-smoke",
-  "mvn -q -Dmaven.repo.local=/tmp/maven-repository -DskipTests package",
+  "i=0; while true; do if mvn -q -Dmaven.repo.local=/tmp/maven-repository -DskipTests package > /tmp/mvn-smoke.log 2>&1; then cat /tmp/mvn-smoke.log; break; fi; cat /tmp/mvn-smoke.log; if ! grep -q 429 /tmp/mvn-smoke.log; then exit 1; fi; i=$((i+1)); if [ \"$i\" -ge 5 ]; then exit 1; fi; echo \"maven central 429, retry $i\"; sleep $((i * 20)); done",
   "test -f target/maven-smoke-1.0.0.jar",
   "jar tf target/maven-smoke-1.0.0.jar | grep -F 'com/deepsonar/Smoke.class'",
   "commons_jar=/tmp/maven-repository/org/apache/commons/commons-lang3/3.18.0/commons-lang3-3.18.0.jar",
