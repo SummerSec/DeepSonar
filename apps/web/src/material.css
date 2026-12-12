@@ -1,0 +1,112 @@
+/* 只让工具层透出背景。内容区不参与模糊合成。 */
+:root {
+  --glass-base: #242d39;
+  --rim: rgb(255 255 255 / .24);
+  --shine: rgb(240 249 255 / .15);
+  --glass-shadow: rgb(0 5 18 / .24);
+  --halo: rgb(147 210 255 / .34);
+  --blur-factor: 1;
+}
+html[data-color-scheme="light"] {
+  --glass-base: #f9fcff;
+  --rim: rgb(255 255 255 / .92);
+  --shine: rgb(255 255 255 / .68);
+  --glass-shadow: rgb(33 57 91 / .13);
+  --halo: rgb(62 155 255 / .25);
+}
+html[data-effect="balanced"] { --blur-factor: .55; }
+[data-glass="ultra-thin"] { --density: 34%; --blur: 10px; }
+[data-glass="thin"], .canvas-filter-panel, .react-flow__controls { --density: 52%; --blur: 15px; }
+[data-glass="regular"], .broadcast-status-panel { --density: 68%; --blur: 20px; }
+[data-glass="thick"] { --density: 83%; --blur: 26px; }
+[data-glass="ultra-thick"], [role="alertdialog"].theme-drawer { --density: 94%; --blur: 32px; }
+
+html[data-effect] :is([data-glass], .canvas-filter-panel, .react-flow__controls, .broadcast-status-panel, [role="alertdialog"].theme-drawer) {
+  background:
+    linear-gradient(155deg, var(--shine), transparent 31%, transparent 82%, var(--shine)),
+    linear-gradient(110deg, rgb(var(--accent-rgb) / .08), transparent 66%),
+    color-mix(in srgb, var(--glass-base) var(--density), transparent);
+  -webkit-backdrop-filter: blur(calc(var(--blur) * var(--blur-factor))) saturate(145%);
+  backdrop-filter: blur(calc(var(--blur) * var(--blur-factor))) saturate(145%);
+  border-color: transparent;
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 0 0 1px var(--line), 0 4px 14px -5px var(--glass-shadow);
+}
+html[data-effect] :is(.canvas-filter-panel .surface-core, .canvas-filter-toggle, .react-flow .react-flow__controls-button, [role="alertdialog"] .theme-drawer-header) { background: transparent; }
+html[data-effect] .react-flow .react-flow__controls-button:hover { background: var(--surface-hover); }
+/* 父级透明度动画会隔断弹层与背后的内容，使模糊失效。 */
+.app-frame .command-layer { animation: none; }
+html[data-effect] .command-panel { border-radius: 23px !important; box-shadow: inset 0 1px 1px var(--rim), 0 18px 56px var(--glass-shadow); }
+html[data-effect] .command-trigger { border-radius: 15px !important; min-height: 42px; }
+.display-settings { min-width: 0; flex: none; }
+html[data-effect] :is(.command-panel, .searchable-select-popup, #material-menu) button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.mobile-menu-head .display-settings { width: 100%; }
+.effect-trigger { display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 5px 12px; font: 500 13px/1.5 var(--font-sans); color: var(--text-muted); cursor: pointer; }
+.effect-trigger span { color: var(--accent); }
+.is-collapsed .effect-trigger { justify-content: center; padding-inline: 0; }
+.is-collapsed .effect-trigger span { display: none; }
+#material-menu { position: fixed; inset: auto auto 110px 16px; margin: 0; padding: 8px; width: min(220px, 92vw); max-height: 72dvh; overflow: auto; border-radius: 20px; color: var(--text); }
+#material-menu strong { display: block; margin: 5px 12px; color: var(--muted); font-size: 13px; }
+#material-menu button { width: 100%; padding: 9px 12px; border-radius: 12px; text-align: left; cursor: pointer; }
+#material-menu button:hover { background: var(--surface-tint-strong); }
+#material-menu button[aria-pressed=true] { background: var(--surface-selected); color: var(--accent); font-weight: 600; }
+#material-menu button[aria-pressed=true]::before { content: '✓'; float: right; }
+@media (max-width: 1023px) {
+  #material-menu { inset: 24dvh 0 auto; margin-inline: auto; }
+  .effect-trigger, #material-menu button { min-height: 44px; }
+}
+
+/* 光晕只覆盖控件本身，不给输入或滚动添加延迟。 */
+:is(.nav-item, .command-trigger, .primary-button, .secondary-button, .searchable-select-trigger, .trend-measures button, [data-glass] button):not(.absolute, .fixed) {
+  position: relative;
+  transition: scale 320ms linear(0, .46 15%, .88 32%, 1.035 53%, 1), background-color 140ms var(--ease-decel), color 140ms var(--ease-decel);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :is(.nav-item, .command-trigger, .primary-button, .secondary-button, .searchable-select-trigger, .trend-measures button, [data-glass] button):not(:disabled):active { scale: .97; transition-duration: 85ms; }
+  html:not([data-effect="weak"]) [data-lit]::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    background: radial-gradient(90px circle at var(--light-x) var(--light-y), var(--halo), transparent);
+  }
+  [data-lit][data-press]::after { animation: touch-bloom 320ms var(--ease-decel); }
+  html[data-effect="strong"] :is(.command-panel, #material-menu:popover-open, .searchable-select-popup)::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 1;
+    border-radius: inherit;
+    padding: 2px;
+    background: conic-gradient(from var(--rim-angle), transparent 66%, var(--glow) 88%, var(--rim) 94%, transparent);
+    mask: linear-gradient(white 0 0) content-box exclude, linear-gradient(white 0 0);
+    animation: rim-sweep 620ms var(--ease-decel) both;
+  }
+}
+@property --rim-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+@property --touch-radius { syntax: '<length>'; inherits: false; initial-value: 8px; }
+@keyframes rim-sweep {
+  from { --rim-angle: -90deg; opacity: 0; }
+  20% { opacity: 1; }
+  to { --rim-angle: 270deg; opacity: 0; }
+}
+@keyframes touch-bloom {
+  from { --touch-radius: 8px; }
+  to { --touch-radius: 160px; }
+  0%, 100% { background: radial-gradient(var(--touch-radius) circle at var(--light-x) var(--light-y), var(--halo), transparent); }
+}
+html[data-effect="weak"] .theme-overlay { backdrop-filter: none; }
+html[data-effect="weak"] :is([data-glass], .canvas-filter-panel, .react-flow__controls, .broadcast-status-panel, [role="alertdialog"].theme-drawer),
+html[data-effect="weak"] .command-panel {
+  background: var(--panel-raised); border-color: var(--line-strong); box-shadow: inset 0 0 0 1px var(--line);
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  html[data-effect] :is([data-glass], .canvas-filter-panel, .react-flow__controls, .broadcast-status-panel, [role="alertdialog"].theme-drawer) {
+    background: var(--panel-raised); border: 1px solid var(--text-muted); box-shadow: none;
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  html[data-effect] [data-lit]::after, html[data-effect] [data-glass]::before { display: none; }
+  .theme-overlay { backdrop-filter: none; }
+}

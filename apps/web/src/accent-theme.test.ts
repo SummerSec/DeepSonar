@@ -3,15 +3,11 @@ import { readdirSync, readFileSync } from "node:fs";
 import { findBannedCopy } from "../../../agent-harness/doc-copy-guard.mjs";
 import path from "node:path";
 import test from "node:test";
-import {
-  ACCENT_THEME_STORAGE_KEY,
-  ACCENT_THEMES,
-  accentThemeById,
-  persistAccentTheme,
-  readAccentTheme,
-  resolveAccentTheme,
-  type AccentThemeStorage,
-} from "./accent-themes.js";
+import { APPEARANCES, applyAppearance, readAppearance } from "./accent-themes.js";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import * as businessIcons from "./components/BusinessIcons.js";
+import { resolveEffect } from "./material.js";
 import { SEVERITY_COLOR, STATUS_COLOR } from "./semantics.js";
 
 const sourceRoot = path.resolve(import.meta.dirname);
@@ -20,26 +16,6 @@ const styles = readFileSync(path.join(sourceRoot, "styles.css"), "utf8");
 const shell = readFileSync(path.join(sourceRoot, "layout", "AppShell.tsx"), "utf8");
 const badges = readFileSync(path.join(sourceRoot, "ui.tsx"), "utf8");
 const charts = readFileSync(path.join(sourceRoot, "dashboard-charts.tsx"), "utf8");
-
-const EXISTING_THEMES = {
-  mint: { label: "翡翠夜幕", color: "#65e6b4", surface: "#0b0e10", scheme: "dark" },
-  arctic: { label: "极地蓝", color: "#78bfff", surface: "#0b0e10", scheme: "dark" },
-  lime: { label: "荧光青柠", color: "#b8df68", surface: "#0b0e10", scheme: "dark" },
-  titanium: { label: "钛金属", color: "#c6d0d5", surface: "#0b0e10", scheme: "dark" },
-  porcelain: { label: "瓷白日光", color: "#087a63", surface: "#f3f1ec", scheme: "light" },
-  mist: { label: "雾白纸台", color: "#3d6b8a", surface: "#e4e7ec", scheme: "light" },
-} as const;
-
-const EXISTING_ACCENT_BLOCKS = {
-  mint: `--accent: #65e6b4;\n  --accent-bright: #a6f4d5;\n  --accent-deep: #3ddc9e;\n  --accent-ink: #06120e;\n  --accent-rgb: 101 230 180;`,
-  arctic: `--accent: #78bfff;\n  --accent-bright: #b7dcff;\n  --accent-deep: #4aa7f5;\n  --accent-ink: #06111a;\n  --accent-rgb: 120 191 255;`,
-  lime: `--accent: #b8df68;\n  --accent-bright: #d7f19c;\n  --accent-deep: #94c941;\n  --accent-ink: #0e1405;\n  --accent-rgb: 184 223 104;`,
-  titanium: `--accent: #c6d0d5;\n  --accent-bright: #eef2f3;\n  --accent-deep: #9cabb2;\n  --accent-ink: #0a0d0e;\n  --accent-rgb: 198 208 213;`,
-  porcelain: `--accent: #087a63;\n  --accent-bright: #0a9578;\n  --accent-deep: #05644f;\n  --accent-ink: #f8fffc;\n  --accent-rgb: 8 122 99;`,
-  mist: `--accent: #3d6b8a;\n  --accent-bright: #4f82a6;\n  --accent-deep: #2f5570;\n  --accent-ink: #f5f8fb;\n  --accent-rgb: 61 107 138;`,
-} as const;
-
-const LEGACY_CORAL_STORAGE_VALUE = "open-kritt";
 
 function channel(value: number): number {
   const next = value / 255;
@@ -83,21 +59,6 @@ function token(block: string, name: string): string {
   return match[1].trim();
 }
 
-function memoryStorage(initial?: Record<string, string>): AccentThemeStorage & { writes: string[] } {
-  const data = new Map(Object.entries(initial ?? {}));
-  const writes: string[] = [];
-  return {
-    writes,
-    getItem(key) {
-      return data.get(key) ?? null;
-    },
-    setItem(key, value) {
-      if (key === ACCENT_THEME_STORAGE_KEY) writes.push(value);
-      data.set(key, value);
-    },
-  };
-}
-
 function walkFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const absolute = path.join(directory, entry.name);
@@ -109,114 +70,65 @@ function walkFiles(directory: string): string[] {
   });
 }
 
-test("existing accent themes keep their picker identity", () => {
-  for (const [id, expected] of Object.entries(EXISTING_THEMES)) {
-    const theme = ACCENT_THEMES.find((item) => item.id === id);
-    assert.ok(theme, id);
-    assert.equal(theme.color, expected.color);
-    assert.equal(theme.surface, expected.surface);
-    assert.equal(theme.scheme, expected.scheme);
-    assert.equal(theme.label, expected.label);
+test("外观只接受系统、浅色与深色，未设置或无效时跟随系统", () => {
+  assert.deepEqual(APPEARANCES, ["system", "light", "dark"]);
+  for (const mode of [...APPEARANCES, null, "invalid"]) {
+    assert.equal(readAppearance({ getItem: () => mode }), mode && mode !== "invalid" ? mode : "system");
+  }
+  assert.match(shell, /APPEARANCES.map/);
+  assert.match(shell, /aria-pressed=\{appearance === mode\}/);
+});
+
+test("业务图标共用轮廓规范并由外层提供名称", () => {
+  const symbols = new Set<string>();
+  for (const Icon of Object.values(businessIcons)) {
+    const svg = renderToStaticMarkup(createElement(Icon, { size: 22 }));
+    assert.match(svg, /viewBox="0 0 24 24"/);
+    assert.match(svg, /stroke="currentColor"/);
+    assert.match(svg, /width="22" height="22"/);
+    assert.match(svg, /aria-hidden="true" focusable="false"/);
+    const name = svg.match(/data-symbol="([a-z-]+)"/)?.[1];
+    assert.ok(name && !symbols.has(name));
+    symbols.add(name);
+  }
+  assert.equal(symbols.size, 12);
+});
+
+test("光感自适应按设备提示分档，手动选择不越过浏览器能力", () => {
+  assert.equal(resolveEffect("auto", 4, true), "weak");
+  assert.equal(resolveEffect("auto", 6, true), "balanced");
+  assert.equal(resolveEffect("auto", 8, true), "strong");
+  assert.equal(resolveEffect("auto", Number.NaN, true), "weak");
+  for (const mode of ["weak", "balanced", "strong"] as const) {
+    assert.equal(resolveEffect(mode, 2, true), mode);
+    assert.equal(resolveEffect(mode, 8, false), "weak");
   }
 });
 
-test("coral is the persistable light theme in the existing picker", () => {
-  const theme = accentThemeById("coral");
-  assert.equal(theme.id, "coral");
-  assert.equal(theme.label, "珊瑚纸台");
-  assert.equal(theme.caption, "暖白画布 · 珊瑚橙强调");
-  assert.equal(theme.scheme, "light");
-  assert.equal(theme.color, "#c04326");
-  assert.equal(theme.surface, "#fbfbfa");
-  assert.equal(resolveAccentTheme("coral"), "coral");
-  assert.equal(resolveAccentTheme("mint"), "mint");
-  assert.equal(resolveAccentTheme("unknown"), "mint");
-  assert.equal(resolveAccentTheme(null), "mint");
-  assert.match(shell, /readAccentTheme/);
-  assert.match(shell, /persistAccentTheme/);
-  assert.match(shell, /dataset\.accentTheme/);
-  assert.match(shell, /dataset\.colorScheme/);
-  assert.match(shell, /selected\.label/);
-  assert.doesNotMatch(shell, /localStorage\.setItem\(ACCENT_THEME_STORAGE_KEY/);
-  assert.equal(ACCENT_THEME_STORAGE_KEY, "deepsonar:accent-theme");
-});
-
-test("visible accent theme names stay internal DeepSonar terms", () => {
-  for (const theme of ACCENT_THEMES) {
-    assert.doesNotMatch(theme.id, /kritt/i);
-    assert.doesNotMatch(theme.label, /kritt|open[\s_-]?kritt/i);
-    assert.doesNotMatch(theme.caption, /kritt|open[\s_-]?kritt/i);
-    assert.match(theme.label, /^[\u4e00-\u9fff]+$/);
+test("系统改变时只更新跟随系统的外观", t => {
+  const dataset = { colorScheme: "" };
+  t.after(() => Reflect.deleteProperty(globalThis, "document"));
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { documentElement: { dataset } } });
+  for (const dark of [true, false]) {
+    for (const mode of APPEARANCES) {
+      applyAppearance(mode, dark);
+      assert.equal(dataset.colorScheme, mode === "system" ? dark ? "dark" : "light" : mode);
+    }
   }
-  assert.equal(accentThemeById("coral").label, "珊瑚纸台");
 });
 
-test("legacy open-kritt localStorage value migrates to coral and is not written back", () => {
-  assert.equal(resolveAccentTheme(LEGACY_CORAL_STORAGE_VALUE), "coral");
-
-  const storage = memoryStorage({ [ACCENT_THEME_STORAGE_KEY]: LEGACY_CORAL_STORAGE_VALUE });
-  const theme = readAccentTheme(storage);
-  assert.equal(theme, "coral");
-  assert.equal(storage.getItem(ACCENT_THEME_STORAGE_KEY), "coral");
-  assert.deepEqual(storage.writes, ["coral"]);
-
-  persistAccentTheme(theme, storage);
-  assert.equal(storage.getItem(ACCENT_THEME_STORAGE_KEY), "coral");
-  assert.equal(storage.writes.join(","), "coral,coral");
-});
-
-test("existing mint/arctic/lime/titanium/porcelain/mist accent tokens stay unchanged", () => {
-  for (const [id, snippet] of Object.entries(EXISTING_ACCENT_BLOCKS)) {
-    assert.match(cssBlock(`html[data-accent-theme="${id}"]`), new RegExp(snippet));
-  }
-  const porcelain = cssBlock('html[data-color-scheme="light"][data-accent-theme="porcelain"]');
-  assert.match(porcelain, /--bg: #ebeae6;/);
-  assert.match(porcelain, /--text: #1a2421;/);
-  const mist = cssBlock('html[data-color-scheme="light"][data-accent-theme="mist"]');
-  assert.match(mist, /--bg: #dfe3e9;/);
-  assert.match(mist, /--text: #171e28;/);
-});
-
-test("coral tokens cover shell, chrome, canvas, and stay semantically independent", () => {
-  const accent = cssBlock('html[data-accent-theme="coral"]');
-  assert.equal(token(accent, "--accent"), "#c04326");
-  assert.equal(token(accent, "--accent-ink"), "#fff8f5");
-  assert.equal(token(accent, "--accent-rgb"), "192 67 38");
-
-  const light = cssBlock('html[data-color-scheme="light"][data-accent-theme="coral"]');
-  assert.equal(token(light, "--bg"), "#f3f2ee");
-  assert.equal(token(light, "--panel-raised"), "#fffcf9");
-  assert.equal(token(light, "--text"), "#1a1a18");
-  assert.equal(token(light, "--muted"), "#5c5c57");
-  assert.equal(token(light, "--line-strong"), "#8a8880");
-  assert.doesNotMatch(light, /STATUS_COLOR|SEVERITY_COLOR|--live:|--color-crit|--color-warn|--color-run/);
-
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.desktop-rail/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.nav-item\.is-active/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.command-icon/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.dashboard-chart/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.react-flow \{/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.canvas-filter-toggle/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.react-flow__minimap/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.primary-button:hover/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.primary-button:focus-visible/);
-  assert.match(styles, /html\[data-color-scheme="light"\]\[data-accent-theme="coral"\] \.primary-button:disabled/);
-  assert.match(styles, /Accent themes\. Security severity and runtime state colors remain semantic\./);
-});
-
-test("coral text and control tokens meet WCAG 2.2 AA", () => {
-  const records = [
-    ["正文", "#1a1a18", "#f3f2ee", 4.5],
-    ["辅助文字", "#5c5c57", "#fffcf9", 4.5],
-    ["主按钮文字", "#fff8f5", "#c04326", 4.5],
-    ["主按钮悬停", "#fff8f5", "#9e351c", 4.5],
-    ["强调色作文字", "#c04326", "#f3f2ee", 4.5],
-    ["输入框边框", "#8a8880", "#fffcf9", 3],
-  ] as const;
-
-  for (const [label, foreground, background, minimum] of records) {
-    const ratio = contrastRatio(foreground, background);
-    assert.ok(ratio >= minimum, `${label} ${foreground} on ${background} is ${ratio.toFixed(2)}:1, need ${minimum}:1`);
+test("两种外观下的正文、辅助文字、强调色与主按钮均达到 4.5:1", () => {
+  for (const selector of [":root", 'html[data-color-scheme="light"]']) {
+    const block = cssBlock(selector);
+    const color = (name: string) => token(block, "--" + name);
+    for (const background of ["bg", "panel-raised", "surface-hover", "surface-selected"]) {
+      for (const text of ["text", "muted", "accent"]) {
+        assert.ok(contrastRatio(color(text), color(background)) >= 4.5, selector + text + background);
+      }
+    }
+    for (const fill of ["accent", "accent-bright", "accent-deep"]) {
+      assert.ok(contrastRatio(color("accent-ink"), color(fill)) >= 4.5, fill);
+    }
   }
 });
 

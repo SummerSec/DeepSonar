@@ -146,6 +146,7 @@ function SelectPopup({ options, selected, multiple, clearable, searchable, onSel
     <div ref={popupRef} id={popupId} role="listbox" aria-multiselectable={multiple || undefined}
       tabIndex={searchable ? undefined : -1} onKeyDown={searchable ? undefined : onOptionKey}
       aria-activedescendant={searchable || !visible[activeIndex] ? undefined : `${popupId}-option-${activeIndex}`}
+      data-glass="thick"
       className="searchable-select-popup theme-drawer fixed z-[140] overflow-hidden rounded-lg border shadow-2xl"
       style={{ top: position.top, left: position.left, width: position.width, maxHeight }}>
       {searchable && <div className="searchable-select-popup-search border-b p-2">
