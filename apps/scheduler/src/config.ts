@@ -562,6 +562,16 @@ export const config = {
     staleAfterDays: boundedInt("DEEPSONAR_SKILL_SOURCE_STALE_AFTER_DAYS", 7, 365),
   },
 
+  /** 可选 Lean 4 形式化漏洞与门禁验证内核（DeepSonar-Vulnology serve）。 */
+  vulnology: {
+    enabled: bool("DEEPSONAR_VULNOLOGY_ENABLED", false),
+    enforce: bool("DEEPSONAR_VULNOLOGY_ENFORCE", false),
+    bin: str("DEEPSONAR_VULNOLOGY_BIN", ""),
+    oleanDir: str("DEEPSONAR_VULNOLOGY_OLEAN_DIR", ""),
+    baseDir: str("DEEPSONAR_VULNOLOGY_BASE_DIR", ""),
+    timeoutMs: boundedInt("DEEPSONAR_VULNOLOGY_TIMEOUT_MS", 5000, 60_000),
+  },
+
   /** 可信运行镜像目录由数据库管理；环境变量只负责引导官方 digest 与 registry 边界。 */
   images: {
     officialBaseRef: str("DEEPSONAR_OFFICIAL_BASE_IMAGE"),
