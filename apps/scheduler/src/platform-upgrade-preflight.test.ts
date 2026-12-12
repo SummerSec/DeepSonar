@@ -180,9 +180,33 @@ test("canonical role validators reject protected env, malformed module selectors
   snapshot.role_config_files = [{ role_config_id: configId, path: ".claude/settings.json", content: '{"key":"sk-123456789012345678901234"}' }];
   assert.ok(codes(snapshot).includes("INVALID_ROLE_CONFIG_VALUES"));
 });
-test("project sandbox resources cannot raise the platform ceiling", () => {
-  const snapshot = fixture(); Object.assign(snapshot.role_configs[0], { project_id: projectId, sandbox_limits_json: { cpu: 64 } });
-  assert.ok(codes(snapshot).includes("INVALID_ROLE_CONFIG_VALUES"));
+test("project and global sandbox resources respect platform hard ceiling and fail closed on invalid env", () => {
+  const overCeiling = fixture();
+  Object.assign(overCeiling.role_configs[0], { project_id: projectId, sandbox_limits_json: { cpu: 64 } });
+  assert.ok(codes(overCeiling).includes("INVALID_ROLE_CONFIG_VALUES"));
+
+  const globalWithinCeiling = fixture();
+  globalWithinCeiling.environment.DEEPSONAR_SANDBOX_CPU = "2";
+  globalWithinCeiling.environment.DEEPSONAR_SANDBOX_MAX_CPU = "4";
+  globalWithinCeiling.environment.DEEPSONAR_SANDBOX_MEMORY_MIB = "2048";
+  globalWithinCeiling.environment.DEEPSONAR_SANDBOX_MAX_MEMORY_MIB = "4096";
+  globalWithinCeiling.environment.DEEPSONAR_SANDBOX_PIDS = "512";
+  globalWithinCeiling.environment.DEEPSONAR_SANDBOX_MAX_PIDS = "1024";
+  Object.assign(globalWithinCeiling.role_configs[0], {
+    sandbox_limits_json: { cpu: 4, memoryMiB: 4096, pidsLimit: 1024 },
+  });
+  assert.deepEqual(codes(globalWithinCeiling), []);
+
+  const invalidEnv = fixture();
+  invalidEnv.environment.DEEPSONAR_SANDBOX_CPU = "4";
+  invalidEnv.environment.DEEPSONAR_SANDBOX_MAX_CPU = "2";
+  const result = validatePlatformUpgradeSnapshot(invalidEnv);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.blocking_errors.some(
+      (err) => err.code === "INVALID_ENVIRONMENT_VALUE" && err.location === "environment.DEEPSONAR_SANDBOX_MAX_CPU",
+    ),
+  );
 });
 test("canonical global rules reject invalid concurrency and removed aliases", () => {
   const snapshot = fixture(); snapshot.global_settings[0].rules_json = { maxGlobalJobs: 0, autoVerifySeverities: ["critical"] };

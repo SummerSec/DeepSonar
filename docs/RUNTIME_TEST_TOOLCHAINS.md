@@ -13,7 +13,7 @@ DeepSonar 把“读代码找问题”和“启动目标、发送请求、观察�
 | `verify` 动态复现 | 默认 Base；项目显式覆盖为可信动态镜像 | 同左 | 同左 | 同左 |
 | 多服务、数据库、Compose 全家桶 | 默认镜像均不保证；另行设计专项环境 | 同左 | 同左 | 同左 |
 
-Base 刻意不包含 JDK、Maven、Go、Rust 和完整多版本 Python。Kali Test 也不安装 Kali metapackage、GUI 或 Docker-in-Docker；不要把它当成任意目标的完整开发环境。
+Base 刻意不包含 JDK、Maven、Go、Rust 和完整多版本 Python。Kali Test 除多语言编译运行时外，还预装无特权动态调试与本地验证工具（`netcat-openbsd`/`nc`、`socat`、`openssl`、`bind9-dnsutils`/`dig`/`nslookup`、`iproute2`/`ip`/`ss`、`procps`/`ps`/`pgrep`/`free`、`sqlite3`），使用范围仍受冻结的网络策略、无特权与 `capDropAll` 约束；Kali Test 也不安装 Kali metapackage、GUI 或 Docker-in-Docker，不要把它当成任意目标的完整开发环境。
 
 ## Runtime-test 纪律
 

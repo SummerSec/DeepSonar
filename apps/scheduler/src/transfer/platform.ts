@@ -16,9 +16,13 @@ import {
   normalizeRoleUiColor,
   resolveImportedRoleUiColor,
 } from "../role-colors.js";
+import { config } from "../config.js";
 import { sql } from "../db.js";
 import { registerSkillSource, assertImportedSourceIdentities, SkillSourceRegistrationError } from "../domains/skill-source/registration.js";
-import { parseSandboxLimitsOverride } from "../domains/role-runtime-snapshot/sandbox-limits.js";
+import {
+  clampSandboxLimitsOverrideToPlatform,
+  parseSandboxLimitsOverride,
+} from "../domains/role-runtime-snapshot/sandbox-limits.js";
 import { rewriteFindingProtocolMode } from "../finding-protocol.js";
 import { parseRuntimeKnobOverride } from "../runtime-knobs.js";
 import {
@@ -583,11 +587,12 @@ export async function applyPlatformImport(
           ? []
           : validateModuleSelectors(rc.modules_json, `全局 RoleConfig ${roleName}.modules_json`);
         assertImportedSourceIdentities(moduleSelectors, sourceIdentities);
-        const sandboxLimits = parseSandboxLimitsOverride(rc.sandbox_limits_json);
+        const sandboxLimitsRaw = parseSandboxLimitsOverride(rc.sandbox_limits_json);
         const runtimeKnobs = parseRuntimeKnobOverride(rc.runtime_knobs_json);
-        if (Object.keys(sandboxLimits).length > 0) {
-          throw new Error("global RoleConfig cannot set sandbox resource overrides");
-        }
+        const sandboxLimits = clampSandboxLimitsOverrideToPlatform(
+          sandboxLimitsRaw,
+          config.runtime.sandboxMaxLimits,
+        ).clamped;
 
         await tx`DELETE FROM role_configs WHERE project_id IS NULL AND role_id = ${role.id as string}`;
         const [created] = await tx`

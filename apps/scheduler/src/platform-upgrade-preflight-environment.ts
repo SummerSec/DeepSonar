@@ -1,5 +1,6 @@
 import { parseOciDigestRef } from "./runtime-image-registry-contract.js";
-import {parseCredentialMasterKey} from "./credential-crypto.js";
+import { parseCredentialMasterKey } from "./credential-crypto.js";
+import { parsePlatformSandboxLimitsEnv } from "./domains/role-runtime-snapshot/sandbox-limits.js";
 import type { PreflightSnapshot } from "./platform-upgrade-preflight-contract.js";
 
 export type HostFileEvidence = { key: string; path: string; exists: boolean; regular_file: boolean; readable: boolean; read_only: boolean; mode: number; permission_model?: "windows_acl"; private_acl?: boolean };
@@ -16,6 +17,9 @@ export function validatePreflightEnvironment(snapshot: PreflightSnapshot, block:
   for (const key of URL_KEYS) if (env[key] && !validConfigurationUrl(env[key], key === "DATABASE_URL" ? ["postgres:", "postgresql:"] : undefined)) invalid(key);
   for (const [key, allowed] of Object.entries({ AGENT_MODE: ["real", "fake"], SANDBOX_PROVIDER: ["opensandbox"], OPEN_SANDBOX_PROTOCOL: ["http", "https"], MIN_VERIFY_SEVERITY: ["critical", "high", "medium", "low", "info"] })) {
     if (env[key] !== undefined && !allowed.includes(env[key])) invalid(key);
+  }
+  for (const key of parsePlatformSandboxLimitsEnv(env, { throwOnError: false }).errors) {
+    invalid(key);
   }
   for (const key of ["MAX_GLOBAL_JOBS", "MAX_JOBS_PER_PROJECT", "PROVISION_CONCURRENCY"]) {
     const raw = env[key];

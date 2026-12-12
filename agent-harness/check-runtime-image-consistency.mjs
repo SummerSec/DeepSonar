@@ -581,6 +581,15 @@ for (const forbidden of ["kali-linux-core", "kali-linux-headless", "kali-linux-d
   expect(!kaliDockerfile.match(new RegExp(`apt-get install[^;]*${forbidden}`, "s")), `Kali minimal must not install metapackage ${forbidden}`);
 }
 expect(kaliDockerfile.includes("--no-install-recommends"), "Kali minimal apt install must disable recommends");
+const kaliPackagesMatch = kaliDockerfile.match(/packages="([^"]+)"/);
+const kaliDockerfilePackages = new Set((kaliPackagesMatch?.[1] ?? "").trim().split(/\s+/).filter(Boolean));
+for (const pkg of Object.keys(kaliConfig.apt ?? {})) {
+  expect(kaliDockerfilePackages.has(pkg), `Kali minimal Dockerfile packages missing manifest apt entry: ${pkg}`);
+}
+for (const pkg of ["netcat-openbsd", "socat", "openssl", "bind9-dnsutils", "iproute2", "procps", "sqlite3"]) {
+  expect(Boolean(kaliConfig.apt?.[pkg]), `Kali minimal manifest missing dynamic verification package: ${pkg}`);
+}
+expect(runtimeSmoke.includes('"--user", "65534:65534"') && runtimeSmoke.includes("sqlite3 :memory:"), "Kali minimal smoke must verify unprivileged dynamic verification tools offline");
 const openHarmonyImages = [
   { key: "deepsonar-openharmony-test", role: "test", dockerfile: openHarmonyDockerfile },
   { key: "deepsonar-openharmony-audit", role: "audit", dockerfile: openHarmonyAuditDockerfile },

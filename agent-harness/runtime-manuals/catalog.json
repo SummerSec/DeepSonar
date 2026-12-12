@@ -5160,6 +5160,320 @@
         },
         {
           "image_key": "deepsonar-kali-minimal",
+          "id": "netcat-openbsd",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg",
+          "version_source": "agent-harness/kali-minimal-runtime.json#apt.netcat-openbsd",
+          "commands": [
+            "nc"
+          ],
+          "usage_scenario": "Probe a local TCP/UDP port or replay raw protocol payloads against an explicitly permitted endpoint.",
+          "selection_basis": "Use nc for minimal TCP/UDP connectivity checks or raw protocol repros; use curl for standard HTTP and respect frozen network egress policy.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "nc -z -w 2 127.0.0.1 8080",
+          "common_parameters": [
+            "-z",
+            "-w",
+            "-v",
+            "-u",
+            "-l"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "socat",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg",
+          "version_source": "agent-harness/kali-minimal-runtime.json#apt.socat",
+          "commands": [
+            "socat"
+          ],
+          "usage_scenario": "Relay bidirectional byte streams between local TCP, UDP, UNIX sockets, or stdio during dynamic PoC reproduction.",
+          "selection_basis": "Use socat when raw socket forwarding, UNIX socket interaction, or framed stream replay is needed; keep listeners bound to loopback and stop them after evidence is collected.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "socat -V",
+          "common_parameters": [
+            "-V",
+            "-u",
+            "TCP:127.0.0.1:PORT",
+            "UNIX-CONNECT:PATH"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "openssl",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg",
+          "version_source": "agent-harness/kali-minimal-runtime.json#apt.openssl",
+          "commands": [
+            "openssl"
+          ],
+          "usage_scenario": "Inspect TLS handshakes, X.509 certificates, cipher negotiation, or deterministic cryptographic digests and test keys.",
+          "selection_basis": "Use openssl for TLS/certificate and crypto verification; do not bypass frozen network policy or treat self-signed local fixtures as production certificates.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "openssl version",
+          "common_parameters": [
+            "version",
+            "s_client",
+            "x509",
+            "dgst",
+            "enc"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "bind9-dnsutils",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg",
+          "version_source": "agent-harness/kali-minimal-runtime.json#apt.bind9-dnsutils",
+          "commands": [
+            "dig",
+            "nslookup"
+          ],
+          "usage_scenario": "Query DNS records when verifying DNS resolution behavior under permitted network egress or against a local stub resolver.",
+          "selection_basis": "Use dig or nslookup only when DNS behavior is relevant and permitted by the job network policy; offline jobs must report missing network permission instead of guessing.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "dig -v",
+          "common_parameters": [
+            "-v",
+            "+short",
+            "+trace",
+            "@server"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "iproute2",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg",
+          "version_source": "agent-harness/kali-minimal-runtime.json#apt.iproute2",
+          "commands": [
+            "ip",
+            "ss"
+          ],
+          "usage_scenario": "Inspect local loopback interfaces, routes, and listening sockets inside the sandbox to confirm a target service bound its expected port.",
+          "selection_basis": "Use ss and ip in read-only mode to verify local test service readiness; mutating network state requires dropped capabilities and is not permitted.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "ss -lnt",
+          "common_parameters": [
+            "-lnt",
+            "-lnu",
+            "addr",
+            "route"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "procps",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg",
+          "version_source": "agent-harness/kali-minimal-runtime.json#apt.procps",
+          "commands": [
+            "ps",
+            "pgrep",
+            "pkill",
+            "free"
+          ],
+          "usage_scenario": "Inspect running sandbox processes, verify local target service liveness, check memory headroom, and clean up background test processes.",
+          "selection_basis": "Use ps/pgrep/free to observe and clean up processes started by the current job; do not assume host visibility outside the sandbox PID namespace.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "ps -eo pid,ppid,comm,args",
+          "common_parameters": [
+            "-eo",
+            "-f",
+            "-m"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
+          "id": "sqlite3",
+          "kind": "tool",
+          "agent_visible": true,
+          "implementation_only": false,
+          "version": "dpkg",
+          "version_source": "agent-harness/kali-minimal-runtime.json#apt.sqlite3",
+          "commands": [
+            "sqlite3"
+          ],
+          "usage_scenario": "Inspect local SQLite database files or create minimal in-memory/file fixtures to verify SQL query behavior.",
+          "selection_basis": "Use sqlite3 only for SQLite artifacts or lightweight local reproduction fixtures; do not present SQLite behavior as proof of PostgreSQL/MySQL semantics.",
+          "prerequisites": [
+            "Read the frozen job image manifest and work under the job workspace."
+          ],
+          "minimal_invocation": "sqlite3 :memory: 'select sqlite_version();'",
+          "common_parameters": [
+            ":memory:",
+            "-readonly",
+            "-json",
+            ".schema"
+          ],
+          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
+          "failure_handling": {
+            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
+            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
+            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
+            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
+            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
+          },
+          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
+          "evidence_retention": [
+            "Exact command and arguments",
+            "image key and digest",
+            "tool version",
+            "stdout/stderr",
+            "exit code",
+            "input and output hashes"
+          ],
+          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
+          "verification_status": "source_declared_unexecuted",
+          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
+        },
+        {
+          "image_key": "deepsonar-kali-minimal",
           "id": "node",
           "kind": "tool",
           "agent_visible": true,
@@ -7315,8 +7629,8 @@
           "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
         }
       ],
-      "entry_count": 73,
-      "agent_visible_entry_count": 30,
+      "entry_count": 80,
+      "agent_visible_entry_count": 37,
       "implementation_only_entry_count": 43
     },
     {
@@ -29976,8 +30290,8 @@
   ],
   "totals": {
     "image_count": 11,
-    "entry_count": 773,
-    "agent_visible_entry_count": 296,
+    "entry_count": 780,
+    "agent_visible_entry_count": 303,
     "implementation_only_entry_count": 477
   }
 }

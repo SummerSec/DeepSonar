@@ -3958,6 +3958,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         SandboxLimitsOverride: {
           type: "object",
           additionalProperties: false,
+          description: "全局与项目 RoleConfig 的单沙箱资源配额覆盖；不得超过平台硬上限（DEEPSONAR_SANDBOX_MAX_*，未设置时等于 DEEPSONAR_SANDBOX_*），且不得修改服务端锁定的 capDropAll / noNewPrivileges",
           properties: {
             cpu: { type: "number", minimum: 0.25, maximum: 64 },
             memoryMiB: { type: "integer", minimum: 256, maximum: 131072 },

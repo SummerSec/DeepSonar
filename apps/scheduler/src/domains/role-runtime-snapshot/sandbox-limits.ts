@@ -207,6 +207,15 @@ export function requireFrozenSnapshotAllowEgress(
 }
 
 export type EffectiveSandboxLimits = Required<SandboxLimits>;
+export type PlatformSandboxResourceLimits = Pick<
+  EffectiveSandboxLimits,
+  "cpu" | "memoryMiB" | "pidsLimit"
+>;
+export type PlatformSandboxEnvConfig = {
+  defaults: EffectiveSandboxLimits;
+  max: PlatformSandboxResourceLimits;
+  errors: string[];
+};
 
 export const SANDBOX_LIMIT_BOUNDS = Object.freeze({
   cpu: Object.freeze({ min: 0.25, max: 64 }),
@@ -243,6 +252,110 @@ function validPositiveInteger(
     (value as number) >= bounds.min &&
     (value as number) <= bounds.max
   );
+}
+
+function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  return !/^(0|false|no|off)$/i.test(raw.trim());
+}
+
+/**
+ * Parse platform sandbox default limits (`DEEPSONAR_SANDBOX_*`) and platform
+ * hard ceiling (`DEEPSONAR_SANDBOX_MAX_*`) with fail-closed startup checks
+ * (#1534):
+ * - When `DEEPSONAR_SANDBOX_MAX_*` is omitted, ceiling equals the parsed
+ *   platform default so existing `.env` files never silently widen caps.
+ * - Every explicit value must fall within `SANDBOX_LIMIT_BOUNDS` and satisfy
+ *   `default <= max`.
+ */
+export function parsePlatformSandboxLimitsEnv(
+  env: Record<string, string | undefined>,
+  options?: { throwOnError?: boolean },
+): PlatformSandboxEnvConfig {
+  const errors: string[] = [];
+  const messages: string[] = [];
+  const fail = (key: string, message: string) => {
+    if (!errors.includes(key)) errors.push(key);
+    messages.push(message);
+  };
+  const parseDim = (
+    key: string,
+    fallback: number,
+    validate: (candidate: unknown) => candidate is number,
+    rangeDesc: string,
+  ): number => {
+    const raw = env[key];
+    if (raw === undefined || raw.trim() === "") return fallback;
+    const value = Number(raw.trim());
+    if (!validate(value)) {
+      fail(key, `[config] ${key} must be ${rangeDesc}`);
+      return fallback;
+    }
+    return value;
+  };
+  const cpu = parseDim(
+    "DEEPSONAR_SANDBOX_CPU",
+    SERVER_DEFAULTS.cpu,
+    validCpu,
+    `a number between ${SANDBOX_LIMIT_BOUNDS.cpu.min} and ${SANDBOX_LIMIT_BOUNDS.cpu.max}`,
+  );
+  const memoryMiB = parseDim(
+    "DEEPSONAR_SANDBOX_MEMORY_MIB",
+    SERVER_DEFAULTS.memoryMiB,
+    (value) => validPositiveInteger(value, SANDBOX_LIMIT_BOUNDS.memoryMiB),
+    `an integer between ${SANDBOX_LIMIT_BOUNDS.memoryMiB.min} and ${SANDBOX_LIMIT_BOUNDS.memoryMiB.max}`,
+  );
+  const pidsLimit = parseDim(
+    "DEEPSONAR_SANDBOX_PIDS",
+    SERVER_DEFAULTS.pidsLimit,
+    (value) => validPositiveInteger(value, SANDBOX_LIMIT_BOUNDS.pidsLimit),
+    `an integer between ${SANDBOX_LIMIT_BOUNDS.pidsLimit.min} and ${SANDBOX_LIMIT_BOUNDS.pidsLimit.max}`,
+  );
+  const maxCpu = parseDim(
+    "DEEPSONAR_SANDBOX_MAX_CPU",
+    cpu,
+    validCpu,
+    `a number between ${SANDBOX_LIMIT_BOUNDS.cpu.min} and ${SANDBOX_LIMIT_BOUNDS.cpu.max}`,
+  );
+  const maxMemoryMiB = parseDim(
+    "DEEPSONAR_SANDBOX_MAX_MEMORY_MIB",
+    memoryMiB,
+    (value) => validPositiveInteger(value, SANDBOX_LIMIT_BOUNDS.memoryMiB),
+    `an integer between ${SANDBOX_LIMIT_BOUNDS.memoryMiB.min} and ${SANDBOX_LIMIT_BOUNDS.memoryMiB.max}`,
+  );
+  const maxPidsLimit = parseDim(
+    "DEEPSONAR_SANDBOX_MAX_PIDS",
+    pidsLimit,
+    (value) => validPositiveInteger(value, SANDBOX_LIMIT_BOUNDS.pidsLimit),
+    `an integer between ${SANDBOX_LIMIT_BOUNDS.pidsLimit.min} and ${SANDBOX_LIMIT_BOUNDS.pidsLimit.max}`,
+  );
+  if (cpu > maxCpu) {
+    fail("DEEPSONAR_SANDBOX_MAX_CPU", `[config] DEEPSONAR_SANDBOX_CPU (${cpu}) must be <= DEEPSONAR_SANDBOX_MAX_CPU (${maxCpu})`);
+  }
+  if (memoryMiB > maxMemoryMiB) {
+    fail("DEEPSONAR_SANDBOX_MAX_MEMORY_MIB", `[config] DEEPSONAR_SANDBOX_MEMORY_MIB (${memoryMiB}) must be <= DEEPSONAR_SANDBOX_MAX_MEMORY_MIB (${maxMemoryMiB})`);
+  }
+  if (pidsLimit > maxPidsLimit) {
+    fail("DEEPSONAR_SANDBOX_MAX_PIDS", `[config] DEEPSONAR_SANDBOX_PIDS (${pidsLimit}) must be <= DEEPSONAR_SANDBOX_MAX_PIDS (${maxPidsLimit})`);
+  }
+  if (errors.length > 0 && options?.throwOnError) {
+    throw new Error(messages[0]);
+  }
+  return {
+    defaults: {
+      cpu,
+      memoryMiB,
+      pidsLimit,
+      capDropAll: parseBoolEnv(env.DEEPSONAR_SANDBOX_CAP_DROP_ALL, SERVER_DEFAULTS.capDropAll),
+      noNewPrivileges: parseBoolEnv(env.DEEPSONAR_SANDBOX_NO_NEW_PRIVILEGES, SERVER_DEFAULTS.noNewPrivileges),
+    },
+    max: {
+      cpu: maxCpu,
+      memoryMiB: maxMemoryMiB,
+      pidsLimit: maxPidsLimit,
+    },
+    errors,
+  };
 }
 
 /**
@@ -366,23 +479,36 @@ export function clampSandboxLimitsOverrideToPlatform(
 }
 
 /**
- * Merge a project override under the platform defaults (per-dimension min) and
- * return the complete runtime contract consumed by Dispatcher. Capability flags
- * stay server-owned. Projects can only tighten resources (#697 / DESIGN §8).
+ * Merge optional project/global overrides against platform defaults and hard
+ * ceiling (per-dimension `min(project ?? global ?? default, ceiling)`), and
+ * return the complete runtime contract consumed by Dispatcher (#697 / #1534).
+ * Capability flags (`capDropAll`, `noNewPrivileges`) remain server-owned.
  */
 export function resolveEffectiveSandboxLimits(
   override: unknown,
   serverDefaults: SandboxLimits | null | undefined,
+  options?: {
+    ceiling?: SandboxLimits | null | undefined;
+    globalOverride?: unknown;
+  },
 ): EffectiveSandboxLimits {
-  const parsed = parseSandboxLimitsOverride(override);
-  const defaults = serverDefaults ?? {};
-  const ceiling = platformSandboxResourceCeiling(serverDefaults);
+  const parsedProject = parseSandboxLimitsOverride(override);
+  const parsedGlobal = parseSandboxLimitsOverride(options?.globalOverride);
+  const defaultsInput = serverDefaults ?? {};
+  const defaults = platformSandboxResourceCeiling(serverDefaults);
+  const ceiling = options?.ceiling
+    ? platformSandboxResourceCeiling(options.ceiling)
+    : defaults;
+  const pick = (dim: keyof PlatformSandboxResourceLimits): number => {
+    const requested = parsedProject[dim] ?? parsedGlobal[dim] ?? defaults[dim];
+    return Math.min(requested, ceiling[dim]);
+  };
   return {
-    cpu: parsed.cpu === undefined ? ceiling.cpu : Math.min(parsed.cpu, ceiling.cpu),
-    memoryMiB: parsed.memoryMiB === undefined ? ceiling.memoryMiB : Math.min(parsed.memoryMiB, ceiling.memoryMiB),
-    pidsLimit: parsed.pidsLimit === undefined ? ceiling.pidsLimit : Math.min(parsed.pidsLimit, ceiling.pidsLimit),
-    capDropAll: defaults.capDropAll ?? SERVER_DEFAULTS.capDropAll,
+    cpu: pick("cpu"),
+    memoryMiB: pick("memoryMiB"),
+    pidsLimit: pick("pidsLimit"),
+    capDropAll: defaultsInput.capDropAll ?? SERVER_DEFAULTS.capDropAll,
     noNewPrivileges:
-      defaults.noNewPrivileges ?? SERVER_DEFAULTS.noNewPrivileges,
+      defaultsInput.noNewPrivileges ?? SERVER_DEFAULTS.noNewPrivileges,
   };
 }
