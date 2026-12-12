@@ -5,7 +5,7 @@
 > 同步日期：2026-11-01
 > **v0.6.3 本轮范围（2026-11-01）**：独立质量验证、人工标注与家族/资产分离调参/留出，以及后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系建议均暂缓，不阻塞本轮 PR 合并、工程 issue 收口或发布。已实现工程及现有测试/权限/CAS/发布抑制边界保留；只认最终 SHA 的现有 GitHub Actions 适用检查实际全绿，全部测试/构建/typecheck 仅在 Actions 执行。质量仍 `unknown` / `not_evaluated`、强关系 `published=false`；历史质量前置要求不表示本轮追加卡点。完整口径见[本轮评估范围](<PROJECT_FINDING_EVALUATION.md>)。
 
-本切片依赖 #770 A 的独立 Job 来源身份，独立于 B 的项目查询增强。原 Finding、Artifact、Verify、人工处置和任务内 Research 都不由本投影改写。没有项目 Canvas、项目 Hub、模型调用、Job 跨任务接口或自动处置。
+此处依赖 #770 A 的独立 Job 来源身份，独立于 B 的项目查询增强。原 Finding、Artifact、Verify、人工处置和任务内 Research 都不由本投影改写。没有项目 Canvas、项目 Hub、模型调用、Job 跨任务接口或自动处置。
 
 ## 真实字段来源与质量门
 
@@ -27,7 +27,13 @@
 
 `project_finding_feature_scan` 保留项目注册扫描游标，每次最多 25 个项目；`project_finding_feature_work` 按项目持久保存 generation、活动代、Finding UUID 游标、状态、重试与到期时间；`project_finding_features` 保存输入摘要、提取器版本、provenance 和可重建特征。扫描使用 `(project_id,id)` 索引 seek，每批最多 20 条；Evidence 最多读取 129 条元数据，超过 128 条时明确失败，不默默发布截断来源。单 SQL 超时 3 秒，失败在 savepoint 外记账，最多 3 次、间隔 30 秒，之后停在 failed。
 
-Scheduler 现有维护 gate 注册/停止 worker；事务持有维护行共享锁并校验 runtime 身份。没有进程内通知依赖或外部效果。批次与检查点原子提交，进程中断回滚后从持久游标重试；running 是事务内状态，对外通常看到 pending，不能推断模型正在工作。相同输入摘要不重复写特征、不刷新 processed_at。完整扫描成功后原子切换活动 generation，并在 30 秒后开始下一轮有界扫描以补偿漏通知。内部 `requestFeatureRebuild` 创建新代、清零失败预算，不暴露新的用户写 API；运维命令 `pnpm finding-features:rebuild -- --project-id <UUID>` 必须提供显式 DATABASE_URL，并复查维护身份、schema 和项目。规则版本变更也创建新代，回滚版本不直接复活旧代。旧提取器的 failed 工作由每次最多 25 项目的持久注册扫描恢复，不在执行队列选择条件中加入跨版本 OR；执行队列只读非 failed 的到期工作，以匹配既有部分索引。当前版本 failed 工作不会被该扫描重置为无限重试；大量项目下版本恢复可能需要走完一轮注册游标。
+Scheduler 现有维护 gate 注册/停止 worker；事务持有维护行共享锁并校验 runtime 身份。没有进程内通知依赖或外部效果。批次与检查点原子提交，进程中断回滚后从持久游标重试；running 是事务内状态，对外通常看到 pending，不能推断模型正在工作。
+
+相同输入摘要不重复写特征、不刷新 processed_at。完整扫描成功后原子切换活动 generation，并在 30 秒后开始下一轮有界扫描以补偿漏通知。内部 `requestFeatureRebuild` 创建新代、清零失败预算，不暴露新的用户写 API；运维命令 `pnpm finding-features:rebuild -- --project-id <UUID>` 必须提供显式 DATABASE_URL，并复查维护身份、schema 和项目。
+
+规则版本变更也创建新代，回滚版本不直接复活旧代。旧提取器的 failed 工作由每次最多 25 项目的持久注册扫描恢复，不在执行队列选择条件中加入跨版本 OR；执行队列只读非 failed 的到期工作，以匹配既有部分索引。
+
+当前版本 failed 工作不会被该扫描重置为无限重试；大量项目下版本恢复可能需要走完一轮注册游标。
 
 来源读前后计算摘要，保存前重查；读取时再次核对当前 Finding、Artifact、Evidence 和提取器版本。源变更/Artifact Evidence 元数据删除立即呈 stale；Finding 删除级联移除投影。旧 worker 与重建通过项目 work 行锁串行化，不能覆盖新 generation。旧代投影保留作派生历史，当前读只认活动代且必须匹配当前来源；运维可加 `--prune-inactive` 显式清理非活动、非构建代，每次最多 500 行，由类型要求调用方提供事务，持续持有 work 行锁直到删除完成，防并发切换。没有自动无限保留承诺；达到 500 行时可再次执行清理。
 
@@ -53,7 +59,13 @@ D 的弱候选账本与 #819 的强关系派生账本已接线；强关系建议
 
 For the current quality worker, admitted holdout subjects define evaluation work, not selector filtering: raw SQL can return peers outside that dataset, which stay in observation/unknown-label accounting. Every canonical admitted pair enters the denominator once; unselected positives remain misses, while unknown/insufficient labels cannot be guessed as negatives.
 
-Selection is not a strong-relation judgement. The current [quality-worker.ts](<../apps/scheduler/src/domains/project-finding-research/quality-worker.ts>) reuses deployed selection and identity comparison, appends bounded immutable observations, and recomputes reports against actual current sources; [quality-state-store.ts](<../apps/scheduler/src/domains/project-finding-research/quality-state-store.ts>) adds exact-bigint CAS, exposure and durable receipt order. Protocol registration/freeze, protected report/review/revoke routes and structural account-conflict checks are implemented, but independent host verification, current certificates/CAS promotion and guarded publication are still missing. Genuine independent labels, family/asset-disjoint tuning/holdout and pre-access adopted thresholds remain unverified. `quality_gate_status=not_evaluated`, `published=false` and empty public relation items are unchanged; [quality engineering and remaining inputs](<PROJECT_FINDING_EVALUATION.md>) are separate from the historical offline simulator.
+Selection is not a strong-relation judgement. The current [quality-worker.ts](<../apps/scheduler/src/domains/project-finding-research/quality-worker.ts>) reuses deployed selection and identity comparison, appends bounded immutable observations, and recomputes reports against actual current sources; [quality-state-store.ts](<../apps/scheduler/src/domains/project-finding-research/quality-state-store.ts>) adds exact-bigint CAS, exposure and durable receipt order.
+
+ Protocol registration/freeze, protected report/review/revoke routes and structural account-conflict checks are implemented, but independent host verification, current certificates/CAS promotion and guarded publication are still missing.
+
+ Genuine independent labels, family/asset-disjoint tuning/holdout and pre-access adopted thresholds remain unverified.
+
+`quality_gate_status=not_evaluated`, `published=false` and empty public relation items are unchanged; [quality engineering and remaining inputs](<PROJECT_FINDING_EVALUATION.md>) are separate from the historical offline simulator.
 
 ### 管理 API 与读取边界
 
@@ -72,15 +84,23 @@ HTTP registrar 已在根 `registerRoutes` 的认证与项目 ownership hook 之�
 
 每条路由均受资源所属项目约束，项目级 admin 不能操作别的项目。Job capability token 即使对 Control API 有效，也不能写这些管理路由。读响应明确返回 `authority_basis=platform_admin_attestation`、`independent_external_verification=false`；`identity_status=authoritative` 只表示所需摘要已由管理员证明准入且当前有效，不证明外部 inventory 真实性。当前 `published=false`、`quality_gate_status=not_evaluated`，公共 `items` 始终为空；`includeSuppressed` 仅供内部测试，不能作为公开查询参数。两条读端均拒绝未知查询字段并返回 `Cache-Control: no-store`。
 
-无效路径 UUID 和 source ID 在进入领域 SQL 前拒绝；读取器也在开启事务前验证 cursor 内的 UUID，不再接受任意 36 字符的十六进制/连字符组合。HTTP 返回稳定 `INVALID_ID`、`INVALID_IDENTITY_SOURCE`、`INVALID_IDENTITY_MAPPING` 或 `INVALID_CURSOR`；游标 scope/快照变化返回 409 `CURSOR_SCOPE_MISMATCH` / `CURSOR_GAP`。本切片不改 Verify、disposition、Report 或 FindingPayload 的自由文本语义，也不新增 timer 或执行通道；派生仍在已有 worker 维护 gate 内执行。
+无效路径 UUID 和 source ID 在进入领域 SQL 前拒绝；读取器也在开启事务前验证 cursor 内的 UUID，不再接受任意 36 字符的十六进制/连字符组合。HTTP 返回稳定 `INVALID_ID`、`INVALID_IDENTITY_SOURCE`、`INVALID_IDENTITY_MAPPING` 或 `INVALID_CURSOR`；游标 scope/快照变化返回 409 `CURSOR_SCOPE_MISMATCH` / `CURSOR_GAP`。此处不改 Verify、disposition、Report 或 FindingPayload 的自由文本语义，也不新增 timer 或执行通道；派生仍在已有 worker 维护 gate 内执行。
 
 ## 验证入口
 
 - `pnpm ci:unit:finding-research`：合成行为夹具，覆盖中文、未知、冲突、版本、传递性反例、预算及新增 `identity.test.ts`、`relation-store.test.ts`、`relation-api.test.ts` 的判定、strict 输入、权限、UUID/cursor 在 SQL 前拒绝和 OpenAPI/scope 一致性；新增 [strong-candidate-selector.test.ts](../apps/scheduler/src/domains/project-finding-research/strong-candidate-selector.test.ts) 的 SQL/参数、不查询、边界和错误传播回归；不是实际 SQL 执行或人工标注数据。
-- `pnpm ci:integration:finding-research`：显式 `TEST_DATABASE_URL`，覆盖持久检查点/并发、维护停止、重建切换、重试预算、来源与 Evidence 失效、权限与撤权；已包含 `relation.integration.test.ts` 的完整关系 SQL 场景，以及 `relation-http.integration.test.ts` 的根路由、真实 HTTP listener、数据库 API Token 和有效 Job capability token 场景。新增 [strong-candidate-selector.integration.test.ts](../apps/scheduler/src/domains/project-finding-research/strong-candidate-selector.integration.test.ts) 的原始语料/去重/失效/规范对与哨兵合成夹具。每个 suite 创建并删除自己的数据库，不打开业务目标库；历史本地结果中，新夹具因未设置 `TEST_DATABASE_URL` 而跳过，不是 SQL 通过。
+- `pnpm ci:integration:finding-research`：显式 `TEST_DATABASE_URL`，覆盖持久检查点/并发、维护停止、重建切换、重试预算、来源与 Evidence 失效、权限与撤权；已包含 `relation.integration.test.ts` 的完整关系 SQL 场景，以及 `relation-http.integration.test.ts` 的根路由、真实 HTTP listener、数据库 API Token 和有效 Job capability token 场景。
+
+  新增 [strong-candidate-selector.integration.test.ts](../apps/scheduler/src/domains/project-finding-research/strong-candidate-selector.integration.test.ts) 的原始语料/去重/失效/规范对与哨兵合成夹具。
+
+  每个 suite 创建并删除自己的数据库，不打开业务目标库；历史本地结果中，新夹具因未设置 `TEST_DATABASE_URL` 而跳过，不是 SQL 通过。
 - 以上两个脚本（2026-11-01 已核对根脚本的新选择器测试接线）已由 [CI workflow](../.github/workflows/ci.yml) 的 Finding research unit / PostgreSQL integration 步骤调用；`pnpm ci:unit:finding-offline-evaluation` 保持原评估入口。历史接线和本地结果不等于 Actions 验收；#831 合入工程的实际 Actions 结果见下方及评估专题，不能代替后续修复 SHA。
 
-- Current quality engineering has separate `pnpm ci:unit:finding-quality` / `pnpm ci:integration:finding-quality` entrypoints, including source-capture/entrypoint, schema, receipts/state, worker and HTTP behavior. Genuine SQL requires TEST_DATABASE_URL. The agreed schema67 engineering slice passed at fdb55a01 in Actions, including real SQL/HTTP/worker suites; see [engineering acceptance](<PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice>). Historical local skips and schema66 passes are not that evidence. No independent quality pass is asserted here.
+- Current quality engineering has separate `pnpm ci:unit:finding-quality` / `pnpm ci:integration:finding-quality` entrypoints, including source-capture/entrypoint, schema, receipts/state, worker and HTTP behavior.
+
+   Genuine SQL requires TEST_DATABASE_URL. The agreed schema67 engineering slice passed at fdb55a01 in Actions, including real SQL/HTTP/worker suites; see [engineering acceptance](<PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice>).
+
+  Historical local skips and schema66 passes are not that evidence. No independent quality pass is asserted here.
 - `pnpm ci:probe:project-finding-queue`：显式 `TEST_DATABASE_URL`，在独立库测 1k/10k/100k 项目的混合失败队列，比较旧/新执行选择与 25 项目注册扫描；不测候选关联质量。
 - `pnpm ci:probe:project-finding-features`：显式 `TEST_DATABASE_URL`，自行创建/删除隔离库，对 1k/10k/100k 合成 Finding 的 20 条批次采样并输出 EXPLAIN、索引大小、运行环境。该探针不测真实关系质量或线上 SLA。
 - schema64 遵守基线 + rebuild。[真实 v63 回归](../apps/scheduler/src/schema-rebuild-feature-fixture.ts) 从固定提交 `0841f8272ab1c9c64fdfeddba7aff53f2d5c856d` 读取完整 schema63，要求完整 Git 历史（CI fetch-depth: 0），不回退到当前 schema。升级前断言三张 feature 表及相关索引不存在；真实备份恢复和重建保留原 Finding UUID、来源摘要、Verify/disposition、节点/证据/事件；升级后验证扫描种子与派生删除后重建。它与 A 的 v62 Finding 形状夹具分别验证，不能互相替代。
@@ -175,10 +195,43 @@ schema65 新增 candidate_scan/work/sources/edges 四张派生表。注册扫描
 标注导入、留出隔离、离线报告口径与待审阅阈值建议见[离线评估专题](PROJECT_FINDING_EVALUATION.md)。工具与合成夹具不代替独立人工标签，不宣称质量门通过。
 ## #819 source registry and bounded read correction (2026-10-31)
 
-The authoritative source boundary is now the platform-admin-admitted, typed identity-manifest registry in `project_finding_identity_sources` and its immutable `project_finding_identity_source_revisions` history. A registry row is an explicit operator/platform attestation. It does not independently authenticate or prove the truth of an external inventory, deployment, evidence store, or root-cause system. The API returns this limitation as `authority_basis=platform_admin_attestation` and `independent_external_verification=false`.
+The authoritative source boundary is now the platform-admin-admitted, typed identity-manifest registry in `project_finding_identity_sources` and its immutable `project_finding_identity_source_revisions` history.
 
-Source registration, revision, and revocation are CAS operations. The server computes `content_sha256` from canonical source metadata and strict known-field `sha256:` digests. Mapping writes accept only `{source_id, field, expected_mapping_version}`; source kind, reference, revision, freshness, content digest, and identity digest are resolved from the admitted current source. Mapping history contains no arbitrary provenance JSON and no secret-string heuristic. A source revision change, revocation, or expiry invalidates mappings and derived relations on read without a manual remap. Current snapshots cap mapping history at 64 rows per field and report `IDENTITY_MAPPING_HISTORY_LIMIT` as blocked when exceeded.
+ A registry row is an explicit operator/platform attestation. It does not independently authenticate or prove the truth of an external inventory, deployment, evidence store, or root-cause system.
 
-The relation implementation is split across [identity-source-store.ts](<../apps/scheduler/src/domains/project-finding-research/identity-source-store.ts>), [identity-mapping-store.ts](<../apps/scheduler/src/domains/project-finding-research/identity-mapping-store.ts>), [relation-computation.ts](<../apps/scheduler/src/domains/project-finding-research/relation-computation.ts>), the [shared raw SQL selector](<../apps/scheduler/src/domains/project-finding-research/strong-candidate-selector.ts>) and [relation-read.ts](<../apps/scheduler/src/domains/project-finding-research/relation-read.ts>); [relation-store.ts](<../apps/scheduler/src/domains/project-finding-research/relation-store.ts>) is the public export boundary. Canvas reads use one RR snapshot with bounded finding/relation/query/response budgets and current-source fingerprint checks. The historical relation slice introduced schema66; the agreed schema67 quality engineering slice merged via #831 and passed at fdb55a01 in Actions. Neither slice propagates Verify/disposition or creates a second Finding fact source.
+The API returns this limitation as `authority_basis=platform_admin_attestation` and `independent_external_verification=false`.
 
-Strong relation derivation is not public delivery. Current schema67 SQL permits only structurally bound certificate/pass publication tuples; runtime public schemas/read still suppress strong relations with published=false/not_evaluated. Protocol/freeze/exposure/admission, actual-SQL observations/recomputed reports and structural review/revoke are implemented engineering. Trusted external-fact verification, actual current certificates/CAS promotion and guarded publication remain missing; independent labels/aliases/provenance, verified disjoint tuning/holdout and pre-access adopted thresholds remain unverified. Supplying declarations or labels alone cannot enable publication. The historical offline identity/lexical simulation remains distinct from the current real-SQL engineering report; neither is independent human quality. The agreed engineering slice passed at fdb55a01 in Actions and #819 closed within this scope; see [engineering acceptance and deferred quality](<PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice>). Subsequent #838 repair checks and final-main acceptance are separate, not covered by that historical green SHA.
+Source registration, revision, and revocation are CAS operations. The server computes `content_sha256` from canonical source metadata and strict known-field `sha256:` digests.
+
+ Mapping writes accept only `{source_id, field, expected_mapping_version}`; source kind, reference, revision, freshness, content digest, and identity digest are resolved from the admitted current source.
+
+ Mapping history contains no arbitrary provenance JSON and no secret-string heuristic. A source revision change, revocation, or expiry invalidates mappings and derived relations on read without a manual remap.
+
+Current snapshots cap mapping history at 64 rows per field and report `IDENTITY_MAPPING_HISTORY_LIMIT` as blocked when exceeded.
+
+关系计算涉及以下模块：
+
+- [identity-source-store.ts](<../apps/scheduler/src/domains/project-finding-research/identity-source-store.ts>)；
+- [identity-mapping-store.ts](<../apps/scheduler/src/domains/project-finding-research/identity-mapping-store.ts>)；
+- [relation-computation.ts](<../apps/scheduler/src/domains/project-finding-research/relation-computation.ts>)；
+- [共享原始 SQL 选择器](<../apps/scheduler/src/domains/project-finding-research/strong-candidate-selector.ts>) 和 [relation-read.ts](<../apps/scheduler/src/domains/project-finding-research/relation-read.ts>)。
+
+[relation-store.ts](<../apps/scheduler/src/domains/project-finding-research/relation-store.ts>) 是对外导出入口。
+
+ Canvas reads use one RR snapshot with bounded finding/relation/query/response budgets and current-source fingerprint checks.
+
+ The historical relation slice introduced schema66; the agreed schema67 quality engineering slice merged via #831 and passed at fdb55a01 in Actions.
+
+Neither slice propagates Verify/disposition or creates a second Finding fact source.
+
+Strong relation derivation is not public delivery. Current schema67 SQL permits only structurally bound certificate/pass publication tuples; runtime public schemas/read still suppress strong relations with published=false/not_evaluated.
+
+ Protocol/freeze/exposure/admission, actual-SQL observations/recomputed reports and structural review/revoke are implemented engineering.
+
+ Trusted external-fact verification, actual current certificates/CAS promotion and guarded publication remain missing; independent labels/aliases/provenance, verified disjoint tuning/holdout and pre-access adopted thresholds remain unverified.
+
+ Supplying declarations or labels alone cannot enable publication. The historical offline identity/lexical simulation remains distinct from the current real-SQL engineering report; neither is independent human quality.
+
+ The agreed engineering slice passed at fdb55a01 in Actions and #819 closed within this scope; see [engineering acceptance and deferred quality](<PROJECT_FINDING_EVALUATION.md#819-sql-quality-engineering-2026-11-01-merged-engineering-slice>).
+
+Subsequent #838 repair checks and final-main acceptance are separate, not covered by that historical green SHA.

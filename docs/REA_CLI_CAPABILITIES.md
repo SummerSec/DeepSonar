@@ -1,6 +1,8 @@
 # REA CLI 深度二进制解析能力（#718）
 
-> **状态：v0.5.5 已发布 `deepsonar-reverse`（2026-10-14）**：canonical digest `sha256:45b538274f513933135bd895d7350d51c7c0a557e5784a77e74b4be9b82820b8` 已回写 bundled registry，GHCR / Docker Hub / ACR 三通道 inspect 通过；Release 附件含双架构 native + published-manifest Job evidence。官方目录同步将该 digest 记为 `static-registry` trusted 版本；**全局默认不变**，仍须项目 opt-in 启用。镜像矩阵见 [`RUNTIME_ROLE_IMAGE_MATRIX.md`](RUNTIME_ROLE_IMAGE_MATRIX.md)；通用 CLI 包见 [`CLI_CAPABILITIES.md`](CLI_CAPABILITIES.md)；工具手册契约见 [`RUNTIME_TOOL_MANUALS.md`](RUNTIME_TOOL_MANUALS.md)。
+> **状态：v0.5.5 已发布 `deepsonar-reverse`（2026-10-14）**：canonical digest `sha256:45b538274f513933135bd895d7350d51c7c0a557e5784a77e74b4be9b82820b8` 已回写 bundled registry，GHCR / Docker Hub / ACR 三通道 inspect 通过；Release 附件含双架构 native + published-manifest Job evidence。
+>
+> 官方目录同步将该 digest 记为 `static-registry` trusted 版本；**全局默认不变**，仍须项目 opt-in 启用。镜像矩阵见 [`RUNTIME_ROLE_IMAGE_MATRIX.md`](RUNTIME_ROLE_IMAGE_MATRIX.md)；通用 CLI 包见 [`CLI_CAPABILITIES.md`](CLI_CAPABILITIES.md)；工具手册契约见 [`RUNTIME_TOOL_MANUALS.md`](RUNTIME_TOOL_MANUALS.md)。
 
 ## 目标
 
@@ -19,7 +21,7 @@
 | rea-agents | `6.4.0`，gitHead `a56f7bb668ab23fec8d33f7af353ac7ed2fe1895`，npm integrity 构建期校验 |
 | Ghidra | `12.1.4` PUBLIC zip，SHA-256 `ddac49f9…d4db` |
 | JDK | 完整 64 位 Temurin 21（`JAVA_HOME=/opt/deepsonar/jdks/21`） |
-| Node | `^22.19.0 || ^24.11.0 || >=26.0.0`（继承 base，严格匹配发布包 engines） |
+| Node | `^22.19.0 \|\| ^24.11.0 \|\| >=26.0.0`（继承 base，严格匹配发布包 engines） |
 
 ## 受治理能力
 

@@ -2,12 +2,16 @@
 
 > **深流循迹**：让复杂的 AI 执行持续收敛。
 
-DeepSonar 是面向安全研究与工程任务的 **AI 可信执行平台**。你提供项目范围、任务目标和可用模型，平台组织 Agent 在隔离沙箱中执行，把计划、工具调用、原始证据、发现、独立验证和报告串成可追溯的闭环。
+DeepSonar 是面向安全研究和工程任务的 **AI 可信执行平台**。你指定项目范围、任务目标和可用模型。模型提出计划，平台检查权限和预算，再安排 Agent 在隔离沙箱中执行。你可以从报告追溯到每条发现的原始证据和独立验证结果。
 
-- **模型负责规划与推理**；**平台负责权限、隔离、预算、调度、副作用账本与结果校验**。
-- **核心理念**：项目以[优化人的注意力](DESIGN.md#核心理念优化人的注意力)作为需求、架构、交互和评审的共同依据；授权、安全、正确性与证据边界始终成立。
+平台会在授权范围内自行核对进展，只在缺少必要输入或需要你决策时提问。设计依据见[优化人的注意力](DESIGN.md#核心理念优化人的注意力)。
 
-[一键部署](docs/ONE_CLICK_DEPLOYMENT.md) · [架构设计](DESIGN.md) · [文档索引](docs/README.md) · [版本发布](https://github.com/SummerSec/DeepSonar/releases) · [问题反馈](https://github.com/SummerSec/DeepSonar/issues)
+| 你想做什么 | 从这里开始 |
+| --- | --- |
+| 先体验任务流程，不调用模型 | [快速开始](#快速开始) |
+| 部署服务或检查就绪状态 | [一键部署](docs/ONE_CLICK_DEPLOYMENT.md) · [正式版本](https://github.com/SummerSec/DeepSonar/releases) |
+| 修改代码或了解系统边界 | [本地开发](#本地开发) · [架构设计](DESIGN.md) · [文档索引](docs/README.md) |
+| 报告问题 | [反馈与贡献](#反馈与贡献) · [提交 Issue](https://github.com/SummerSec/DeepSonar/issues) |
 
 ---
 
@@ -99,7 +103,9 @@ pwsh -NoProfile -File .\deploy\deploy.ps1 -Action up -Mode real -Source pull
 2. 在项目设置中配置授权账号、模型与限制，并确认 readiness 检查通过。
 3. 确认所需运行时镜像就绪后，创建一个范围清晰的小任务。
 
-> **凭据先行解析**：平台先按 Provider、模型和项目授权筛选账号，再由账号绑定的排他 CLI 决定执行器；唯一候选自动确定，多候选显式消歧，不兼容直接报错而不静默切换。账号与模型配置统一经管理界面/API 维护，每个 Job 创建时冻结快照，后续修改不影响历史 Job。详见 [Provider 与模型契约](docs/PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md) 和 [Agent CLI 适配器](docs/AGENT_CLI_RUNTIME_ADAPTERS.md)。
+**平台如何选择执行器？** 平台先按 Provider、模型和项目授权筛选账号，再使用账号绑定的 CLI。只有一个候选时，平台自动选定。多个候选无法区分时，需要明确指定账号。配置不兼容时，平台报错，不会自动换用其他 CLI。
+
+通过管理界面或 API 修改账号与模型配置。每个 Job 在创建时保存配置快照，后续修改不影响历史 Job。详见 [Provider 与模型契约](docs/PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md)和 [Agent CLI 适配器](docs/AGENT_CLI_RUNTIME_ADAPTERS.md)。
 
 ### 常用运维命令
 

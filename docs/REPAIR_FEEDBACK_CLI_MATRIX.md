@@ -3,7 +3,7 @@
 > 状态：离线协议验证；不代表真实 CLI 可执行程序或模型理解质量验收。
 > 同步日期：2026-10-30
 
-本切片复用 [B1 持久完成回执](REPAIR_FEEDBACK_DONE_REPAIR.md)，不改变运行时、预算、权限或恢复协议。三个适配器均调用生产 `runRealAgent`、adapter 和 JSONL framer；版本跟随 [适配器定义](../packages/runtime-sandbox/src/runtime-adapters.ts)。
+该阶段复用 [B1 持久完成回执](REPAIR_FEEDBACK_DONE_REPAIR.md)，不改变运行时、预算、权限或恢复协议。三个适配器均调用生产 `runRealAgent`、adapter 和 JSONL framer；版本跟随 [适配器定义](../packages/runtime-sandbox/src/runtime-adapters.ts)。
 
 ## 流程与分母
 
@@ -32,6 +32,6 @@
 
 ## 执行入口
 
-[completion integration](../apps/scheduler/src/domains/platform-api/completion.integration.test.ts) 已接入 `pnpm ci:integration:platform-api`，由主 CI gate 执行，需隔离 `TEST_DATABASE_URL`。缺数据库时测试跳过，不算通过。数据库使用当前 schema，新建随机测试库并结束后清理。本切片不增加 token 计费口径，不扩大 C 的引用/证据完成门。
+[completion integration](../apps/scheduler/src/domains/platform-api/completion.integration.test.ts) 已接入 `pnpm ci:integration:platform-api`，由主 CI gate 执行，需隔离 `TEST_DATABASE_URL`。缺数据库时测试跳过，不算通过。数据库使用当前 schema，新建随机测试库并结束后清理。该阶段不增加 token 计费口径，不扩大 C 的引用/证据完成门。
 
 完整 issue 的逐项判定、用户效果评测豁免和合入关闭条件见 [验收矩阵](REPAIR_FEEDBACK_ACCEPTANCE.md)。

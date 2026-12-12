@@ -1,83 +1,83 @@
 # Shared Asset BlobStore
 
-> 状态：**as-built（#41/#158）与 #871 当前修复边界**。最终修复 SHA 的 Actions 尚待验收；Index: [`README.md`](README.md)。
+> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489）**；索引见 [`README.md`](README.md)。
 > 同步日期：2026-12-08
 
-Shared assets keep **metadata in PostgreSQL** and **bytes in a pluggable BlobStore**.
+共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
-- DB: `shared_assets` / `shared_asset_versions` / `shared_asset_blobs` (`content_sha256`, logical `blob_uri`)
-- Bytes: never in Postgres JSONB, canvas, or Graph YAML
-- Logical key (backend-independent):
+- **数据库**：`shared_assets`、`shared_asset_versions`、`shared_asset_blobs`（记录 `content_sha256` 与逻辑路径 `blob_uri`）。
+- **字节数据**：不写入 Postgres JSONB、Canvas 或 Graph YAML。
+- **逻辑键（与后端无关）**：
 
 ```text
 shared-assets/sha256/<first-2-hex>/<64-hex-sha256>
 ```
 
-Job snapshots pin exact `version_id` + `content_sha256`. Switching storage backends does not change frozen Job semantics.
+Job 快照精确绑定 `version_id` 与 `content_sha256`，切换存储后端不会改变冻结 Job 的语义。
 
-## Backends
+## 存储后端
 
-| `BLOB_STORE` | Meaning | Multi-node Scheduler |
-|--------------|---------|----------------------|
-| `fs` (default) | Local directory under `BLOB_DIR` | Needs shared disk or sticky single writer |
-| `s3` | Any **S3-compatible** API | Recommended for distributed deploy |
+| `BLOB_STORE` | 含义 | 多节点 Scheduler 支持 |
+| --- | --- | --- |
+| `fs`（默认） | `BLOB_DIR` 下的本地目录 | 需要共享磁盘或固定单写入节点 |
+| `s3` | 任意 **S3 兼容** 对象存储 API | 推荐用于分布式部署 |
 
-DeepSonar does **not** lock to MinIO or AWS. Any service that speaks S3 (`PutObject` / `GetObject` / `HeadObject`) works:
+DeepSonar 不绑定 MinIO 或 AWS，只要支持标准 S3 接口（`PutObject` / `GetObject` / `HeadObject`）即可接入：
 
 - AWS S3
-- MinIO (optional self-hosted example)
-- Garage, SeaweedFS S3 gateway, Ceph RGW
-- Alibaba Cloud OSS / Tencent COS / Cloudflare R2 (S3-compatible mode)
-- Other private S3-compatible appliances
+- MinIO（可选的自托管示例）
+- Garage、SeaweedFS S3 gateway、Ceph RGW
+- 阿里云 OSS / 腾讯云 COS / Cloudflare R2（S3 兼容模式）
+- 其他私有 S3 兼容存储设备
 
-Evidence and report cold files still use local `BLOB_DIR` only; this document covers **shared-asset CAS bytes**.
+> 说明：Evidence 与报告冷存储文件目前仍仅使用本地 `BLOB_DIR`；本文仅涵盖**共享资产 CAS 字节存储**。
 
-## Environment variables
+## 环境变量
 
 ```bash
-# Default: single-node local disk
+# 默认：单节点本地磁盘
 BLOB_STORE=fs
 BLOB_DIR=./data/blobs
 
-# Distributed: S3-compatible object store
+# 分布式：S3 兼容对象存储
 BLOB_STORE=s3
 BLOB_S3_BUCKET=deepsonar
 BLOB_S3_REGION=us-east-1
-# Required for self-hosted endpoints (MinIO, Garage, …)
+# 自托管端点必填（如 MinIO、Garage 等）
 BLOB_S3_ENDPOINT=http://minio:9000
-# Path-style: default true when ENDPOINT is set; set false for AWS virtual-hosted style
+# Path-style：设置 ENDPOINT 时默认为 true；AWS virtual-hosted 风格需设为 false
 BLOB_S3_FORCE_PATH_STYLE=true
-BLOB_S3_PREFIX=                  # optional key prefix inside the bucket
+BLOB_S3_PREFIX=                  # 可选：桶内对象键前缀
 BLOB_S3_ACCESS_KEY_ID=
 BLOB_S3_SECRET_ACCESS_KEY=
-# Optional session token / AWS_* fallbacks also accepted
+# 可选：会话令牌；也接受 AWS_* 回退变量
 BLOB_S3_SESSION_TOKEN=
-# Local cache for Job volume materialization (defaults to BLOB_DIR)
+# Job 卷物化的本地缓存目录（默认使用 BLOB_DIR）
 BLOB_S3_CACHE_DIR=./data/blobs
 
-# 仅 real local-docker：写入 Job 只读卷的 helper。必须是 immutable digest。
+# 仅 real local-docker：写入 Job 只读卷的 helper，必须是 immutable digest。
 # 部署脚本优先解析官方 deepsonar-assets-helper 的 RepoDigest；未发布前用此 busybox pin。
 DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE=docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23
-# 仅在 global_settings.maxConcurrentProvisioning 缺失时使用的 fallback。
+# 仅在 global_settings.maxConcurrentProvisioning 缺失时使用的回退值。
 PROVISION_CONCURRENCY=2
 ```
 
-Credential fallbacks: if `BLOB_S3_ACCESS_KEY_ID` / `BLOB_S3_SECRET_ACCESS_KEY` are empty, the client also reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`.
+凭据回退规则：若 `BLOB_S3_ACCESS_KEY_ID` / `BLOB_S3_SECRET_ACCESS_KEY` 为空，客户端会继续读取 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`。
 
-## Optional MinIO example (not required)
+## 可选 MinIO 示例（非必需）
 
-MinIO is only a convenient self-hosted S3 API for demos. It is **not** a DeepSonar dependency and is not embedded in the product binary.
+MinIO 仅作为便于演示的自托管 S3 API 示例，**不是** DeepSonar 的依赖，也未内置于产物二进制中。
 
-Compose overlay:
+通过 Compose overlay 启用（详见 `deploy/docker-compose.blob-s3.yml`）：
 
 ```bash
-# From deploy/
+# 在 deploy/ 目录执行
 docker compose -f docker-compose.prod.yml -f docker-compose.blob-s3.yml up -d
 ```
 
-See `deploy/docker-compose.blob-s3.yml`. Review MinIO’s own license/terms before production use; any other S3-compatible store can replace it by changing endpoint and credentials only.
+生产使用前请自行核对 MinIO 许可证与条款；替换为任意其他 S3 兼容存储时，只需修改 endpoint 与凭据。
 
-### Minimal standalone MinIO
+### 最小单机 MinIO 启动示例
 
 ```bash
 docker run -d --name deepsonar-minio \
@@ -86,7 +86,7 @@ docker run -d --name deepsonar-minio \
   -e MINIO_ROOT_PASSWORD=deepsonar-secret \
   minio/minio server /data --console-address ":9001"
 
-# Create bucket (mc or console), then:
+# 使用 mc 或控制台创建桶后配置：
 export BLOB_STORE=s3
 export BLOB_S3_ENDPOINT=http://127.0.0.1:9000
 export BLOB_S3_BUCKET=deepsonar
@@ -95,91 +95,121 @@ export BLOB_S3_SECRET_ACCESS_KEY=deepsonar-secret
 export BLOB_S3_FORCE_PATH_STYLE=true
 ```
 
-## Runtime behaviour
+## 运行时行为
 
-1. Upload / Agent `publish_shared_asset` → Scheduler reads `/workspace/...` → BlobStore `put` by CAS key → Postgres metadata  
-2. Human download API → BlobStore `get`  
-3. Job provision → BlobStore `materializeLocal` (S3 downloads into `BLOB_S3_CACHE_DIR`) → read-only named volume `:ro` at `/workspace/.deepsonar/shared`  
+1. **上传 / Agent 发布**：HTTP 上传或 Agent 调用 `publish_shared_asset` → Scheduler 读取 `/workspace/...` → BlobStore 按 CAS 键写入（`put`）→ 写入 Postgres 元数据。
+2. **人工下载**：人工下载 API → BlobStore `get`。
+3. **Job 准备**：Job provision → BlobStore `materializeLocal`（S3 模式下载至 `BLOB_S3_CACHE_DIR`）→ 写入命名卷并以只读（`:ro`）挂载至 `/workspace/.deepsonar/shared`。
 
-`blob_uri` in the database stays the logical CAS path. Object keys in the bucket are `BLOB_S3_PREFIX` + that path when a prefix is set.
+数据库中的 `blob_uri` 始终保存逻辑 CAS 路径；设置 `BLOB_S3_PREFIX` 后，桶内实际对象键为 `BLOB_S3_PREFIX` 与该逻辑路径的拼接。
 
 ### 逻辑键不能「既当文件又当目录」（#1144）
 
-挂载是普通目录树：`a/b.json` 与 `a/b.json/c.csv` 并存时，`cp` 先写出文件、再为子路径
-`mkdir` 就会 `EEXIST`，一条冲突会让整个 Job 在 provision 之前失败（现场一次 2898 条资产全灭）。
+共享资产在容器内挂载为普通目录树。若 `a/b.json` 与 `a/b.json/c.csv` 并存，`cp` 先写出文件后，再为子路径执行 `mkdir` 会触发 `EEXIST`；单条路径冲突即可导致整个 Job 在 provision 前失败（现场曾因单条冲突导致 2898 条资产整体挂载失败）。
 
-- 发布期：`createSharedAsset` 在 scope 级 advisory lock / transaction 内做前缀检查。命名空间与挂载
-  命名空间一致（`platform` / 单个 `project` / 单个 `finding`），因此不同 Finding 的同名前缀不算冲突。
-  命中即返回 `shared_asset_path_conflict`，消息给出**两个冲突键**；Agent 发布侧把它转为可重试的
-  `invalid_payload`（`path` 为 `key`），HTTP 上传返回 409。
-- 物化侧（纵深防御）：`assertSharedAssetManifestPaths` 在 staging 之前检查同一挂载根的清单前缀，
-  以及保留名 `catalog.json`，抛出 `shared_assets_manifest_conflict`（含两个键），不再把原始
-  `EEXIST` + 随机 staging 路径冒到 Job 终态。存量冲突数据仍需人工改名或归档后重派。
+- **发布期校验**：`createSharedAsset` 在 scope 级 advisory lock / transaction 内执行前缀检查。命名空间与挂载命名空间一致（`platform`、单个 `project` 或单个 `finding`），不同 Finding 下的同名前缀不构成冲突。命中冲突时返回 `shared_asset_path_conflict` 并给出**两个冲突键**：Agent 发布侧转为可重试的 `invalid_payload`（`path` 为 `key`），HTTP 上传返回 `409`。
+- **物化侧纵深防御**：`assertSharedAssetManifestPaths` 在 staging 前检查同一挂载根下的清单前缀冲突及保留名 `catalog.json`，命中时抛出 `shared_assets_manifest_conflict`（附两个冲突键），避免原始 `EEXIST` 与随机 staging 路径暴露到 Job 终态。存量冲突数据需人工改名或归档后再重派。
 
-### Agent tools vs storage backend
+### Agent 工具与存储后端边界
 
-| Tool | Agent sees | Backend (fs / S3) |
-|------|------------|-------------------|
-| `list_shared_assets` | Frozen catalog + `mount_path` / `read_path` | Transparent: catalog from mount or workspace copy |
-| *(no download tool)* | Read file at `mount_path` with normal Read/cat | Scheduler already materialised bytes into the volume |
-| `publish_shared_asset` | Propose workspace file path | Scheduler `createSharedAsset` → BlobStore put |
+| 工具 | Agent 视角 | 存储后端（fs / S3） |
+| --- | --- | --- |
+| `list_shared_assets` | 查看冻结目录清单及 `mount_path` / `read_path` | 透明：清单来自挂载卷或工作区副本 |
+| *（无下载工具）* | 用常规 `Read` / `cat` 读取 `mount_path` 下的文件 | Scheduler 已预先将字节物化进只读卷 |
+| `publish_shared_asset` | 提案工作区文件路径 | Scheduler `createSharedAsset` → BlobStore `put` |
 
-Agents never receive S3 credentials and must not curl object storage. There is intentionally **no** `download_shared_asset` control tool: pre-mount keeps the threat boundary (Agent only proposes; Scheduler owns bytes).
+Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供** `download_shared_asset` 控制工具：预挂载保持「Agent 只提案、Scheduler 拥有字节与外部访问」的安全边界。
 
 ### Real 沙箱 helper
 
-local-docker 卷写入器的运行时默认回退仍是
-`docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`。
-`DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE` 只能覆盖为另一个以小写 64 位
-`sha256` digest 结尾的 immutable OCI 引用。real 模式的 `deploy.sh` 和
-`deploy.ps1` 优先拉取同 registry/tag 的官方 `deepsonar-assets-helper`，
-把 RepoDigest 写成该变量；官方标签尚未发布时回退 busybox pin。拉取失败即停止部署。
-运行时随后以 `--pull=never` 创建写入器，Job 不能触发隐式 registry 拉取。
-fake 模式不使用也不预拉该 helper。官方 helper 由 Release 与 scheduler/web 一并发布，
-仓库不内置容器 tar，也不手写尚未存在的官方 digest。
+- **镜像钉死规则**：local-docker 卷写入器的运行时默认回退镜像为 `docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`。`DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE` 仅允许覆盖为另一个以小写 64 位 `sha256` digest 结尾的不可变 OCI 引用。
+- **部署与拉取策略**：real 模式下，`deploy.sh` 与 `deploy.ps1` 优先拉取同 registry/tag 的官方 `deepsonar-assets-helper`，并将其 RepoDigest 写入该环境变量；官方标签尚未发布时回退到 busybox pin；拉取失败即中止部署。运行时以 `--pull=never` 创建写入器，禁止 Job 触发隐式 registry 拉取。
+- **范围边界**：fake 模式不使用也不预拉该 helper。官方 helper 由 Release 流程随 scheduler/web 一并发布；仓库不内置容器 tar，也不手写尚未发布的官方 digest。
 
 ## 跨 Attempt 共享卷生命周期（#871）
 
-[Scheduler 生命周期锁](../apps/scheduler/src/shared-asset-lifecycle.ts)以独立 PostgreSQL session 串行同 Job 的 prepare 与 cleanup；获得锁后重新读取最新/active Attempt、phase、取消和 Canvas 归属。prepare 只接纳最新准备阶段，锁保持到 runner 确认只读挂载，并在 Job → Attempt 事务完成 effect settlement、sandbox 绑定和 running CAS。失败 handoff 先销毁本次 handle，再释放锁；新 Attempt 准备期间旧 finally 或扫描器不得删除资源。
+### 生命周期锁与准备交接
 
-Dispatcher、Reaper、reconcile 与 managed resource cleanup 均走同一 fence。cleanup 返回 false 表示拒绝旧归属/活动归属或保留未登记卷；回调完成且锁释放成功才表示 true。连接、锁、SQL、daemon、ownership/generation 和删除失败继续抛出，精确 daemon not-found 才是幂等不存在。扫描器传入所观察的 generation。Scheduler 创建 Docker 卷前写入 `shared_assets.allocate_docker_volume` 审计记录，并把回执编号写入卷标签。新分配的带回执卷在 Job 硬删除或重试重置后，启动和周期扫描仍可按本库 `audit_logs` 记录核对 `jobId` 与 `generation`，并在删除前再次检查 Job 状态及实际卷标签后自动回收；错配或伪造的回执触发 `unknown_owner` 冲突拒绝并计入 `deepsonar_cleanup_skipped_volumes`（与活跃/冲突跳过卷同口径）。分配回执仅绑定本库 `audit_logs` 中的 `jobId` 与 `generation`，前提是单个 Docker daemon 由单一数据库谱系独占管理；与原库共享同一 Docker daemon 的克隆/恢复库不会被区分成独立安装，未额外绑定安装/宿主作用域前禁止共享同一 daemon 自动回收。缺少本库回执的历史存量卷（如 #1489 现场既有旧卷）或异库卷永久保留、绝不自动删除，需人工核对后手动清理，最近一次扫描的保留数量单独见 `deepsonar_cleanup_untracked_volumes`。启动对账的孤儿卷告警指标复用同一本库 `audit_logs` / `jobs` 只读归属校验，将孤儿卷分为已核验可回收（`deepsonar_shared_assets_orphan_volumes_reclaimable` / `deepsonar_shared_assets_orphan_volume_age_seconds`）、无本库回执待人工核对（`..._untracked` / `..._untracked_age_seconds`）和回执核验冲突（`..._conflict` / `..._conflict_age_seconds`）三类，避免历史卷或错配/换库回执卷顶高已核验回收告警。Kubernetes PVC 仍需本库 Job。
+[Scheduler 生命周期锁](../apps/scheduler/src/shared-asset-lifecycle.ts)使用独立 PostgreSQL session 串行化同一 Job 的 `prepare` 与 `cleanup`：
 
-[Docker manager](../packages/runtime-sandbox/src/shared-assets-volume.ts)严格验证 managed/Job/generation 标签。独立审查发现仅用稳定 Job 名称与事后 PID 校验不足：prepare 在 staging 中失锁后可能采纳并删除后继 generation。当前修复分支改为 generation 独占实际 volume/helper 名称，prepare 只创建/清理本 generation；cleanup 快照严格资源后再验 permit，禁止失锁后重新列举采纳新资源。关键破坏性操作/重试前重验生命周期许可，helper 仍只按不可变容器 ID 清理，volume 非 force 删除。隐式无标签资源拒绝接纳。该 P1 修正已随提交 `9c7a8432` 推送，新增 staging 失锁、快照后新增 generation、inspect 后/重试失锁和真实 Docker 双 generation 挂载回归源码；这些行为尚待最终 SHA Actions 实际验收；Kubernetes 不在本轮扩展 generation 语义，独立 POC 也不作为跨进程 PostgreSQL fencing 的证明。
+- 获取锁后重新读取最新 / active Attempt、phase、取消标记与 Canvas 归属。
+- `prepare` 只接纳最新准备阶段，并持锁直至 runner 确认只读挂载，且在 Job → Attempt 事务中完成 effect settlement、sandbox 绑定与 `running` 状态 CAS。
+- handoff 失败时先销毁本次 handle，再释放锁；新 Attempt 准备期间，旧 `finally` 或扫描器不得删除资源。
 
-回归入口为 `pnpm ci:unit:job-lifecycle`、`pnpm ci:integration:dispatch-limits`、`pnpm ci:unit:runtime-sandbox` 与 `pnpm ci:integration:shared-assets-volume`；现有 Actions 实际调用这些脚本。新源码覆盖两种 old-finally/new-prepare 交错、持锁 mount handoff、独立物理 backend 与业务池隔离、stale/cancelled/latest fence、strict Docker identity/generation 和 retry proof。本轮最终 SHA 的 PG/Docker/完整 Actions 尚待执行验收，不从替身或源码断言推导运行成功。
+### 统一 Fence、分配回执与孤儿卷归属核验
+
+Dispatcher、Reaper、reconcile 与受管资源清理共用同一套 fence 语义：
+
+- **清理返回值与错误语义**：`cleanup` 返回 `false` 表示因旧归属、活跃归属或未登记卷而拒绝删除；回调完成且锁释放成功才返回 `true`。连接、锁、SQL、daemon、ownership/generation 与删除错误继续向上抛出，仅当精确匹配 daemon not-found 时按幂等不存在处理。扫描器调用时传入其观察到的 `generation`。
+- **分配回执与自动回收**：Scheduler 创建 Docker 卷前写入 `shared_assets.allocate_docker_volume` 审计记录，并将回执编号写入卷标签。新分配的带回执卷在 Job 硬删除或重试重置后，启动与周期扫描仍可按本库 `audit_logs` 核对 `jobId` 与 `generation`，并在删除前再次核查 Job 状态及实际卷标签后自动回收。错配或伪造回执会触发 `unknown_owner` 冲突拒绝，计入 `deepsonar_cleanup_skipped_volumes`（与活跃 / 冲突跳过卷同口径）。
+- **单 daemon 独占前提**：分配回执仅绑定本库 `audit_logs` 中的 `jobId` 与 `generation`，前提是单个 Docker daemon 由单一数据库谱系独占管理。与原库共享同一 Docker daemon 的克隆 / 恢复库不会被区分为独立安装；未额外绑定安装 / 宿主作用域前，禁止共享同一 daemon 自动回收。
+- **历史卷与异库卷保护**：卷没有分配回执，且本库也没有对应 Job 时，系统按 `untracked` 保留，不自动删除。此类卷可能来自历史部署或其他数据库，须先人工核对归属。最近一次扫描的保留数量见 `deepsonar_cleanup_untracked_volumes`。
+- **孤儿卷三分类告警指标**：启动对账的孤儿卷指标复用同一套本库 `audit_logs` / `jobs` 只读归属校验，避免历史卷或错配 / 换库回执卷顶高已核验回收告警：
+  - 已核验可回收：`deepsonar_shared_assets_orphan_volumes_reclaimable`、`deepsonar_shared_assets_orphan_volume_age_seconds`
+  - 无分配回执且本库无对应 Job，待人工核对：`deepsonar_shared_assets_orphan_volumes_untracked`、`deepsonar_shared_assets_orphan_volume_untracked_age_seconds`
+  - 回执核验冲突：`deepsonar_shared_assets_orphan_volumes_conflict`、`deepsonar_shared_assets_orphan_volume_conflict_age_seconds`
+- **Kubernetes 边界**：Kubernetes PVC 清理仍依赖本库中存在对应 Job 记录，不扩展上述 generation 隔离语义。
+
+### Docker 管理器 generation 隔离
+
+[Docker manager](../packages/runtime-sandbox/src/shared-assets-volume.ts)严格校验 `managed` / `Job` / `generation` 标签，避免仅靠稳定 Job 名称与事后 PID 校验导致 `prepare` 在 staging 失锁后误删后继 generation：
+
+- **命名独占**：每个 generation 独占实际的 volume 与 helper 名称，`prepare` 只创建与清理本 generation 资源。
+- **先快照再验 permit**：`cleanup` 先快照严格匹配的资源再校验生命周期 permit，禁止失锁后重新列举并接纳新资源。
+- **破坏性操作前重验**：关键破坏性操作及重试前重新校验生命周期许可；helper 仅按不可变容器 ID 清理，volume 采用非 force 删除，隐式无标签资源一律拒绝接纳。
+
+### 回归入口与验证边界
+
+回归套件入口如下（均已接入 GitHub Actions）：
+
+- `pnpm ci:unit:job-lifecycle`
+- `pnpm ci:integration:dispatch-limits`
+- `pnpm ci:unit:runtime-sandbox`
+- `pnpm ci:integration:shared-assets-volume`
+
+历史提交 `9c7a8432` 补充了卷清理回归。测试覆盖 old-finally 与 new-prepare 交错、持锁 mount handoff、staging 失锁、快照后新增 generation、inspect 后 / 重试失锁、独立物理 backend 与业务池隔离、stale / cancelled / latest fence、严格 Docker 身份 / generation 校验、retry proof 以及真实 Docker 双 generation 挂载回归。
+
+> 验证边界：独立 POC 不能作为跨进程 PostgreSQL fencing 的证明，也不应由替身测试或源码断言推导真实运行时成功。
 
 ### 历史 Docker 卷只读归属核对（#1489）
 
-使用 real Docker 部署的 Compose 项目和配置，在现有 Scheduler 容器中运行归属核对。命令只读取受管卷元数据和本库记录。
+使用 real Docker 部署的 Compose 项目与配置，在现有 Scheduler 容器中运行归属核对（仅只读查询受管卷元数据与本库记录）：
 
 ```bash
 docker compose exec -T scheduler node /app/apps/scheduler/dist/shared-asset-ownership-cli.js
 ```
 
-JSON 逐卷列出卷名、Job ID、generation、已有标签回执及 `ownership`。清单仅包含扫描时未关联活跃 Job 的受管卷。
+命令输出 JSON，逐卷列出卷名、Job ID、generation、已有标签回执及 `ownership`；清单仅包含扫描时未关联活跃 Job 的受管卷。
 
 | `ownership` | 当前归属证据 |
 | --- | --- |
-| `untracked` | 标签无回执且本库无 Job。卷待核实保留。可以用旧部署的记录继续核对归属。 |
+| `untracked` | 标签无回执且本库无 Job；卷待核实保留，可结合旧部署记录继续核对归属。 |
 | `conflict` | 标签有回执，但本库核验不匹配。 |
-| `reclaimable` | 回执匹配，或无回执且本库仍有 Job。删除仍须持锁复核当前 Job/Attempt 与卷身份。 |
+| `reclaimable` | 回执匹配，或无回执且本库仍有 Job；删除前仍须持锁复核当前 Job/Attempt 与卷身份。 |
 
-数据库或 daemon 查询失败时，命令以非零状态退出。`unknown_owner` 为零不证明卷已清理。周期扫描用 `deepsonar_cleanup_untracked_volumes` 报告待核实保留数量。`deepsonar_cleanup_residual_volumes` 统计上轮逐卷报错。整轮失败不刷新这些数量。回收结果以实际卷清单为准。
+运行与指标口径：
+
+- 数据库或 daemon 查询失败时，命令以非零状态退出。
+- `unknown_owner` 为零不证明卷已被清理，回收结果以实际卷清单为准。
+- 周期扫描通过 `deepsonar_cleanup_untracked_volumes` 报告待核实保留数量，通过 `deepsonar_cleanup_residual_volumes` 统计上轮逐卷报错；整轮扫描失败时不刷新这些计数。
 
 ### 精确不存在诊断（#1039）
 
-2026-11-09 核对：共享 Docker/Podman 分类器补充 `Error response from daemon: no container with name or ID "<expected-name-or-id>" found: no such container`，并保留 `Error:` 方言。必须整条诊断匹配本次操作的精确资源类型和名称/不可变 ID；有 stderr 时优先核对 stderr。helper inspect 的明确缺失不退避，removeHelper 直接结束后继续重核并非 force 删除遗留卷；inspect 后按旧 ID 删除时已不存在也保持幂等。后继扫描从 daemon 重新枚举卷，清理成功的卷不会留在该枚举中，不新增或清理第二张容器清单。
+2026-11-09 核对：共享 Docker / Podman 错误分类器补充识别 `Error response from daemon: no container with name or ID "<expected-name-or-id>" found: no such container`，同时保留原有 `Error:` 方言：
 
-权限、daemon 不可达、超时、混合多行、不同资源类型/身份或模糊缺失仍抛原错误；Job/generation 标签、生命周期 permit、替身拒绝及原有有界重试不变。既有 `pnpm ci:unit:runtime-sandbox` 新增报告原句、按 ID 删除竞争、重复清理/再次枚举及错误负例，原 PostgreSQL fencing 与真实 Docker volume 回归继续保留。最终 SHA Actions 待验，未执行生产或实际 Podman；现场日志总量、每容器次数及噪音改善未独立验证，不能由单次 CLI 有界重试推断现场的固定重试轮次。
+- **精确匹配规则**：整条诊断必须精确匹配本次操作的资源类型及名称 / 不可变 ID；存在 stderr 时优先核对 stderr。
+- **幂等清理行为**：helper inspect 返回明确不存在时不退避；`removeHelper` 直接结束后继续重核并以非 force 方式删除遗留卷；inspect 后按旧 ID 删除时若目标已不存在同样保持幂等。后继扫描直接从 daemon 重新枚举卷，已清理成功的卷不会残留于枚举中，不新增也不维护第二张容器清单。
+- **失败保护**：权限错误、daemon 不可达、超时、混合多行输出、资源类型或身份不匹配以及模糊缺失继续抛出原错误；Job / generation 标签、生命周期 permit、替身拒绝与原有有界重试不变。
+- **测试与证据边界**：`pnpm ci:unit:runtime-sandbox` 覆盖上述原句匹配、按 ID 删除竞争、重复清理 / 再次枚举及错误负例，并保留原有 PostgreSQL fencing 与真实 Docker volume 回归。未执行生产或实际 Podman 实测；现场日志总量、每容器重试次数及噪音改善未独立实测，不能由单次 CLI 有界重试推断现场固定重试轮次。
 
-## Security notes
+## 安全说明
 
-- Shared mounts remain **read-only** in the sandbox; Agent publish still goes through the Job control API + Scheduler  
-- Blob keys are validated (`shared-assets/sha256/…` only); path traversal is rejected  
-- Do not put long-lived cloud keys into RoleConfig or Agent env; configure BlobStore only on the Scheduler host  
+- 沙箱内的共享挂载始终保持**只读（`:ro`）**；Agent 发布仍必须经由 Job Control API 与 Scheduler 完成。
+- Blob 逻辑键严格校验格式（仅允许 `shared-assets/sha256/…`），拒绝任何路径穿越。
+- 禁止将长期云存储密钥写入 RoleConfig 或 Agent 环境变量；BlobStore 仅在 Scheduler 宿主配置。
 
-## Migration notes
+## 后端迁移说明
 
-- Existing local blobs under `BLOB_DIR/shared-assets/sha256/…` keep working with `BLOB_STORE=fs`  
-- To move to S3: copy that tree into the bucket (respecting optional prefix), set `BLOB_STORE=s3`, restart Scheduler  
-- No schema migration is required for backend switching  
+- 使用 `BLOB_STORE=fs` 时，位于 `BLOB_DIR/shared-assets/sha256/…` 的既有本地文件继续有效。
+- 迁移至 S3 时：将该目录树完整复制到目标桶（如有 `BLOB_S3_PREFIX` 则按前缀放置），配置 `BLOB_STORE=s3` 并重启 Scheduler。
+- 切换存储后端无需任何数据库 schema 变更。

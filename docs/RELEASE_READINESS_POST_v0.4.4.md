@@ -118,7 +118,7 @@
 
 | 项 | 状态 | 证据 / 动作 |
 |----|------|-------------|
-| README / DESIGN / `database/README` 旧 v48 → **v52** | **文档已对齐** | 本 PR 修正；以 `schema-version.ts` 为准 |
+| README / DESIGN / `database/README` 旧 v48 → **v52** | **文档已对齐** | 当时已修正；以 `schema-version.ts` 为准 |
 | 非空库不自动升级；须 `db:rebuild --plan` / `--apply` | **文档已对齐** | README、本清单、CHANGELOG 部署说明 |
 | v0.4.4 Release **勘误**：Docker 默认应为 **direct**，不是 gateway | **文档已对齐（清单）** | v0.4.4 正文曾写 `[ingress] mode = "gateway"`；`#559` 已恢复 direct。pinned OpenSandbox **Docker backend** 不因补 `[gateway]` 块而支持 gateway；K8s 另路径 |
 | 下次 Release 正文明确 Docker direct + schema v52 + 镜像 tag/digest | **延期** | 待切 `v0.4.5`（或下一版本）时写入 Release notes；**当前 0.4.4 元数据同步不代表旧镜像含本区间变更** |

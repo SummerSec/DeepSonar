@@ -1,6 +1,6 @@
 # CI 路由、失败重跑与成本验收（#992）
 
-> 状态：路由/五片隔离与成本观测已随 [#995](https://github.com/SummerSec/DeepSonar/pull/995) 合并；输入冻结 #1001 已合并，最终候选/主线验收见[交付记录](https://github.com/SummerSec/DeepSonar/issues/992#issuecomment-6713522110)，§6 保留其提交期边界。§7 的 CI digest 加载修复为新候选，最终 SHA Actions 待验。PR→main 跨运行复用仍未实现、未启用，不外推复用收益。
+> 状态：路由/五片隔离与成本观测已随 [#995](https://github.com/SummerSec/DeepSonar/pull/995) 合并；输入冻结 #1001 已合并，最终候选/主线验收见[交付记录](https://github.com/SummerSec/DeepSonar/issues/992#issuecomment-6713522110)，§6 保留其提交期边界。§7 的 CI digest 加载修复须按新提交独立验收。PR→main 跨运行复用仍未实现、未启用，不外推复用收益。
 > 同步日期：2026-11-09
 
 对应 [NFR-OPS-003](architecture/01-system-specification.md#nfr-ops-003-发布与文档保鲜)；规范归属为[工程规格](architecture/11-engineering-specs.md#4-测试分层与实际接线)。本片承接已落地的 #972/#976，不重复宣称从零拆片或路由；不涉及 #990、生产、真实模型、合并或发布。
@@ -149,9 +149,15 @@ before 的 `requiredSuites=[]` / `reverseSuites=[]`，所以这是**核心重活
 
 `image-build-fingerprint.mjs` 的 base/audit 配置与 Reverse shared 输入同步覆盖新锁/快照/verifier；PR 与 main 的触发路径均保留。指纹只作输入候选信号，**不授权跨运行产物或测试结论复用**。既有五片 gate、main 的全部当前测试/smoke/汇总和发布门未减覆盖。
 
-**lifecycle 静态收口与安装结果：** [审计身份](../agent-harness/base-cli-lifecycle.json) 固定三个普通 registry 安装 hooks 的版本/命令/文件 SHA，公开精确 tarball SRI 已核对，源码无二次下载。Claude 缺 optional native 时会软成功并留下可执行占位，不能以 `npm ci` 或 `test -x` 当作安装完成；[guard](../agent-harness/base-cli-install.mjs) 核实际 linux/glibc/arch、locked native 身份、最终入口流式内容 SHA 和 global/PATH realpath，失败拒绝。保留 hooks，不修改 vendor 或加 fallback；guard 和镜像内真实 npm/native 执行仍待 Actions。critical Action、实际 builder/backend、parent native child digest、工作区模式/link/context 和完整 ARG/env/权限的跨运行输入身份亦尚未实现。不能把这些缺项长期标为 unknown 后宣称复用可用，或仅以事后 rootfs SHA 掩盖输入缺口。
+**lifecycle 静态收口与安装结果：** [审计身份](../agent-harness/base-cli-lifecycle.json) 固定三个普通 registry 安装 hooks 的版本/命令/文件 SHA，公开精确 tarball SRI 已核对，源码无二次下载。
 
-**验证状态：** [APT 回归](../agent-harness/base-apt-inputs.test.mjs) 与 [CLI 安装回归](../agent-harness/base-cli-install.test.mjs) 已接 `ci:unit:ci-routing`；涵盖严格快照、SHA/实际 cache、CA 引导、npm closure/角色根及 fd 资产。这里只完成静态 hash/元数据核对和 `git diff --check`；tests/build/typecheck/安装都仅在 Actions 执行，原生双架构 base/派生镜像与真实 CLI 套件尚待最终 SHA。未取得命中与三组可比 PR→main 成本样本，收益保持 `unknown`，不关闭 #992。
+Claude 缺 optional native 时会软成功并留下可执行占位，不能以 `npm ci` 或 `test -x` 当作安装完成；[guard](../agent-harness/base-cli-install.mjs) 核实际 linux/glibc/arch、locked native 身份、最终入口流式内容 SHA 和 global/PATH realpath，失败拒绝。
+
+保留 hooks，不修改 vendor 或加 fallback；guard 和镜像内真实 npm/native 执行仍待 Actions。critical Action、实际 builder/backend、parent native child digest、工作区模式/link/context 和完整 ARG/env/权限的跨运行输入身份亦尚未实现。
+
+不能把这些缺项长期标为 unknown 后宣称复用可用，或仅以事后 rootfs SHA 掩盖输入缺口。
+
+**验证状态：** [APT 回归](../agent-harness/base-apt-inputs.test.mjs) 与 [CLI 安装回归](../agent-harness/base-cli-install.test.mjs) 已接 `ci:unit:ci-routing`；涵盖严格快照、SHA/实际 cache、CA 引导、npm closure/角色根及 fd 资产。这里只完成静态 hash/元数据核对和 `git diff --check`；tests/build/typecheck/安装都仅在 Actions 执行，原生双架构 base/派生镜像与真实 CLI 套件须核对对应提交的验收记录。未取得命中与三组可比 PR→main 成本样本，收益保持 `unknown`，不关闭 #992。
 
 长期取舍见 [ADR 0018](architecture/adr/0018-frozen-base-build-inputs.md)。更新依赖时同步版本根、完整锁、快照/资产摘要与指纹/触发路径，再跑最终候选门禁；不可通过 live/fallback 延续旧输入语义。
 

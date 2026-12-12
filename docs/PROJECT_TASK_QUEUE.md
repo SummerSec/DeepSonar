@@ -1,11 +1,11 @@
 # 删除项目任务队列（#1180）
 
-> 状态：队列专属实现已删除，普通调度与历史保留；最终 SHA GitHub Actions 待验，不表示已发布或升级。
+> 状态：队列专属实现已删除，普通调度与历史保留；不表示已发布或升级。
 > 同步日期：2026-11-21
 
 ## 当前决定与范围
 
-#1180 取代 #1018 的项目任务串行队列需求。队列界面、创建选项、管理 API、共享类型、请求/响应专属字段、OpenAPI、权限与路由映射，以及 Scheduler 的资格判定、占位、推进、对账、重试和人工续做依赖均已删除；数据库基线删除全部队列专属表、索引、序列、约束，相应专属存储、配置与测试移除。不以默认关闭、隐藏界面、开关、双读双写或兼容返回保留旧契约。
+议题 #1180 取代 #1018 的项目任务串行队列需求。队列界面、创建选项、管理 API、共享类型、请求/响应专属字段、OpenAPI、权限与路由映射，以及 Scheduler 的资格判定、占位、推进、对账、重试和人工续做依赖均已删除；数据库基线删除全部队列专属表、索引、序列、约束，相应专属存储、配置与测试移除。不以默认关闭、隐藏界面、开关、双读双写或兼容返回保留旧契约。
 
 原功能按完整任务串行授予资格，普通并发按 Job 限制资源，两者粒度不同。本次是用户明确的产品简化决定，不是已证实的并发计算缺陷。减少一套控制入口、顺序与阻塞原因，不新增替代队列、设置或通知；注意力收益尚未实测。
 
@@ -37,4 +37,4 @@ schema 79 在受控重建中，仅对旧队列 paused=true 的非成功条目投
 - 旧基线夹具覆盖 manual/failure/cancelled/running/ordinary/acknowledged/task_pause，以及已封存 waiting_human 的暂停投影；验证仍暂停/可执行分类、已有任务暂停原文、Job 冻结数据、events 与 audit 一致，以及运行中不重复领取。
 - 删除全部专属结构，重建失败回滚、plan 不写入；文档保鲜、需求追溯、API/路由归属和测试接线一致。
 
-入口沿用 pnpm ci:unit:docs-freshness、pnpm ci:unit:file-size、pnpm ci:unit:bounded-contexts、pnpm ci:unit:migrations、pnpm ci:unit:dispatch-limits、pnpm ci:integration:dispatch-limits、pnpm ci:unit:web-facts、pnpm ci:integration:recovery、pnpm ci:integration:platform-api 和 pnpm ci:integration:finding-report。套件接线与新增场景通过是两回事，实际结果只认最终 SHA Actions。所有测试、构建、typecheck 仅 Actions 执行；本地只核对源码和静态差异，未执行数据库重建或生产操作。最终 SHA Actions 待验。
+入口沿用 pnpm ci:unit:docs-freshness、pnpm ci:unit:file-size、pnpm ci:unit:bounded-contexts、pnpm ci:unit:migrations、pnpm ci:unit:dispatch-limits、pnpm ci:integration:dispatch-limits、pnpm ci:unit:web-facts、pnpm ci:integration:recovery、pnpm ci:integration:platform-api 和 pnpm ci:integration:finding-report。套件接线与新增场景通过是两回事，实际结果只认最终 SHA Actions。所有测试、构建、typecheck 仅 Actions 执行；本地只核对源码和静态差异，未执行数据库重建或生产操作。

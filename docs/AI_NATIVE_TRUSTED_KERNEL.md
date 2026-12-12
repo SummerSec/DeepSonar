@@ -3,7 +3,7 @@
 > 状态：长期设计提案，尚未整体落地。当前实现按 [DESIGN.md](../DESIGN.md)、[架构归属表](architecture/README.md)、代码、schema 与 OpenAPI 核对；旧 `docs/ARCHITECTURE.md` 仅作历史对照。
 > 同步日期：2026-11-12
 
-#1074 的[人工断点续做](HUMAN_CONTINUATION.md)仍由 Scheduler 持有请求、进程静止/退出、文件完整性、代际和累计额度 authority。回复仅是持久输入，未决效果不重放，忽略不授权，终态历史不复活。structured 新会话不冒充原生 Session 续接；决定见[ADR 0022](architecture/adr/0022-human-continuation.md)，最终 SHA Actions 另验。
+议题 #1074 的[人工断点续做](HUMAN_CONTINUATION.md)仍由 Scheduler 持有请求、进程静止/退出、文件完整性、代际和累计额度 authority。回复仅是持久输入，未决效果不重放，忽略不授权，终态历史不复活。structured 新会话不冒充原生 Session 续接；决定见[ADR 0022](architecture/adr/0022-human-continuation.md)，最终 SHA Actions 另验。
 > 关联：[#443](https://github.com/SummerSec/DeepSonar/issues/443)、[#444](https://github.com/SummerSec/DeepSonar/issues/444)、[#445](https://github.com/SummerSec/DeepSonar/issues/445)、[#446](https://github.com/SummerSec/DeepSonar/issues/446)。
 
 ## 1. 设计判断
@@ -24,7 +24,7 @@ DeepSonar 的长期方向是：
 
 本次集成已接通可信只读目标授权（[ADR 0011](architecture/adr/0011-trusted-target-authorization.md)）、通过既有 Hub Intent 执行的 Plan v2（[ADR 0012](architecture/adr/0012-plan-v2-execution.md)）及操作员见证身份关系工程（[ADR 0014](architecture/adr/0014-operator-finding-identity.md)）。这些局部实现不表示本文全部长期协议已交付。#819 仍缺真实人工标签、家族/资产隔离的调参与留出集及预冻结阈值，强关系建议不发布，质量保持 unknown / not_evaluated；#822 仍是 operator attestation，不认证外部官方真实性；操作员准入不认证外部官方来源。
 
-#874 在现有回执/效果账本上增加[受治理完成恢复 v1](REPAIR_FEEDBACK_DONE_REPAIR.md#completion-recovery-v1)：持久负回执与宿主恢复事实、去重 Hub，以及严格 `reconcile_effects` / `stop` 提案。恢复引用来自 Scheduler 冻结授权，精确 usage 才能纯数据库结算；原回执不改写，未知不 replay，原 deadline/预算及暂停、人工、Verify 门不绕过。该局部修复仍待最终 SHA Actions，显式恢复的新执行代际与 stale Hub 退出见 [#903 生命周期](AGENT_REPAIR_LIFECYCLE.md)，最终 SHA 工程验收单独记录，不表示长期 Proposal/Receipt/Settlement 已统一。取舍见 [ADR 0015](architecture/adr/0015-governed-completion-recovery.md)。
+议题 #874 在现有回执/效果账本上增加[受治理完成恢复 v1](REPAIR_FEEDBACK_DONE_REPAIR.md#completion-recovery-v1)：持久负回执与宿主恢复事实、去重 Hub，以及严格 `reconcile_effects` / `stop` 提案。恢复引用来自 Scheduler 冻结授权，精确 usage 才能纯数据库结算；原回执不改写，未知不 replay，原 deadline/预算及暂停、人工、Verify 门不绕过。显式恢复的新执行代际与 stale Hub 退出见 [#903 生命周期](AGENT_REPAIR_LIFECYCLE.md)，最终 SHA 工程验收单独记录，不表示长期 Proposal/Receipt/Settlement 已统一。取舍见 [ADR 0015](architecture/adr/0015-governed-completion-recovery.md)。
 
 ## 2. 内核与插件的职责边界
 
@@ -56,7 +56,13 @@ DeepSonar 的长期方向是：
 
 ## 4. Plan 与能力组合
 
-当前新写入与执行契约为 [Plan v2](../packages/shared-types/src/plan.ts)：授权用户以 CAS 定义 objective、完成策略和有限 lifetime 预算；模型路线须绑定 objective/revision，并复用现有 Hub Intent admission、Job/Attempt/effect 执行多轮依赖任务。Job-scoped `graph_query(kind=plan_objective)` 已提供有界、独立于 acceptedPlan 的完整 persisted objective 读取；该 operation 不要求也不返回 acceptedPlan。初始 L0/overview 只给有界 handle，不提供 selector、cross-scope 或 whole-graph；无法取得完整持久元组、查询预算不足或 `input_sha256` 与当前任务输入不匹配时明确失败。依赖放行检查实际留存字节与 provenance、当前成功 Attempt 及 Artifact 的期望输出关联；该关联不具有语义完成 authority。全判据当前正向操作员评价和完整读取仍是完成条件。v1 仅供不可变历史读取，不接受为新执行输入。
+当前新写入与执行契约为 [Plan v2](../packages/shared-types/src/plan.ts)：授权用户以 CAS 定义 objective、完成策略和有限 lifetime 预算；模型路线须绑定 objective/revision，并复用现有 Hub Intent admission、Job/Attempt/effect 执行多轮依赖任务。
+
+Job-scoped `graph_query(kind=plan_objective)` 已提供有界、独立于 acceptedPlan 的完整 persisted objective 读取；该 operation 不要求也不返回 acceptedPlan。
+
+初始 L0/overview 只给有界 handle，不提供 selector、cross-scope 或 whole-graph；无法取得完整持久元组、查询预算不足或 `input_sha256` 与当前任务输入不匹配时明确失败。
+
+依赖放行检查实际留存字节与 provenance、当前成功 Attempt 及 Artifact 的期望输出关联；该关联不具有语义完成 authority。全判据当前正向操作员评价和完整读取仍是完成条件。v1 仅供不可变历史读取，不接受为新执行输入。
 
 下面是长期概念草图，不是当前 HTTP/Control API 的可提交 schema；实际字段、严格校验和额度以共享契约与宿主实现为准：
 
@@ -178,7 +184,7 @@ proposed
 
 “直到成功”不是无限重试：同一 Session 受 repair attempt、token、时间、事件额度和副作用预算限制。预算耗尽时必须明确进入 `blocked` 或 `needs_human`，保留修复检查点和完整反馈；不能重复发送相同错误后静默杀死 Job，也不能把失败伪装成成功。
 
-#958 的 Pi `length` 恢复是这个原则的内部运行器切片，不另建 Proposal/Receipt authority：创建期冻结客户端预算及声明来源，每次同 Session 状态查询、必要压缩或续写均复用活动 Attempt、原 lease/deadline、预算、终态与未知效果守卫。短反馈要求读取现有回执、仅继续未完成部分；预留/接受完成、已接受人工等待、取消/超时及未知效果不新增恢复请求。压缩摘要仅是观测，start/end 不证明上下文减小，不凭不完整身份/digest 发布成功；耗尽保留具体原因和原进程失败来源。[预算与恢复专题](PI_MODEL_BUDGET_RECOVERY.md)区分合成 runner、真实 SDK、HTTP/PG 回归及尚待最终 SHA Actions 的工程证据，不宣称真实模型理解或容量验证。
+议题 #958 的 Pi `length` 恢复是这个原则的内部运行器切片，不另建 Proposal/Receipt authority：创建期冻结客户端预算及声明来源，每次同 Session 状态查询、必要压缩或续写均复用活动 Attempt、原 lease/deadline、预算、终态与未知效果守卫。短反馈要求读取现有回执、仅继续未完成部分；预留/接受完成、已接受人工等待、取消/超时及未知效果不新增恢复请求。压缩摘要仅是观测，start/end 不证明上下文减小，不凭不完整身份/digest 发布成功；耗尽保留具体原因和原进程失败来源。[预算与恢复专题](PI_MODEL_BUDGET_RECOVERY.md)区分合成 runner、真实 SDK、HTTP/PG 回归及工程验收证据，不宣称真实模型理解或容量验证。
 
 ## 7. Proposal、Receipt、Settlement 与现有 Attempt/effect
 
@@ -234,7 +240,13 @@ proposed
 
 当前入口由 `buildGraphSnapshot`、GraphScope、有界字符预算、Job-scoped `graph_query` 与 canonical UUID 校验组成，启动输入只给有界骨架，模型按需读取。上段细分查询名是长期方向，不冒充当前 operation 清单。不得读取其他项目、未授权 evidence、凭据或原始控制面秘密。上下文传输和记忆只能提供资料，不能改变 Canvas、events、Fact 或 Evidence 的权威性。
 
-#815 的 Job/当前 Session 观测记忆已进入 2026-10-31 根工作树，遵守 [ADR 0013](architecture/adr/0013-governed-pi-memory.md)：固定插件与 wrapper 指纹、冻结模型/配置、Gateway-only 独立 workload、有限总额的显式主/后台分配、保守 pending/unknown 记账及终态撤销由内核拥有。核心 `finalizeJob` 终态路径已验证 model 与 Control token 撤销共用终态事务；不把该证据扩展为所有旧 drain/reaper 路径均无 best-effort。冻结总额不限时保留不限，不隐式推导比例。wrapper/RPC/历史 Session preview/download 实施有界脱敏，projection bytes/SHA/Content-Digest 另报。实际本地 base 镜像的 canonical RPC、独立生产内容 guard 及封装/OM 专属版本准入/适配器回归已通过，集中见 [RPC 专题](PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)；内核已知请求前 transport 的持久零用量结算和 provider 防冒充见 [Gateway 专题](PI_OBSERVATIONAL_MEMORY_GATEWAY.md)。本轮工程已随 [#831 在 fdb55a01 主线 Actions 验收](<TASK_DISPATCH_ACCEPTANCE.md#831-engineering-acceptance-2026-11-01>)，后续修复 SHA 与正式发布通道/平台、registry/catalog 仍另验，质量/成本收益 unknown；局部实现不表示完整长期 Experience 已交付。
+议题 #815 的 Job/当前 Session 观测记忆已进入 2026-10-31 根工作树，遵守 [ADR 0013](architecture/adr/0013-governed-pi-memory.md)：固定插件与 wrapper 指纹、冻结模型/配置、Gateway-only 独立 workload、有限总额的显式主/后台分配、保守 pending/unknown 记账及终态撤销由内核拥有。
+
+核心 `finalizeJob` 终态路径已验证 model 与 Control token 撤销共用终态事务；不把该证据扩展为所有旧 drain/reaper 路径均无 best-effort。冻结总额不限时保留不限，不隐式推导比例。
+
+wrapper/RPC/历史 Session preview/download 实施有界脱敏，projection bytes/SHA/Content-Digest 另报。实际本地 base 镜像的 canonical RPC、独立生产内容 guard 及封装/OM 专属版本准入/适配器回归已通过，集中见 [RPC 专题](PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)；内核已知请求前 transport 的持久零用量结算和 provider 防冒充见 [Gateway 专题](PI_OBSERVATIONAL_MEMORY_GATEWAY.md)。
+
+本轮工程已随 [#831 在 fdb55a01 主线 Actions 验收](<TASK_DISPATCH_ACCEPTANCE.md#831-engineering-acceptance-2026-11-01>)，后续修复 SHA 与正式发布通道/平台、registry/catalog 仍另验，质量/成本收益 unknown；局部实现不表示完整长期 Experience 已交付。
 
 ## 10. 分阶段实施路线
 

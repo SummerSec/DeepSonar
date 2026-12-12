@@ -1,5 +1,7 @@
 # 集成测试共享连接池 teardown 待办清单（issue #971）
 
+> 状态：**工程规范与长尾待办（#971）**。记录集成测试共享 `sql` 连接池关闭范式与待逐项核对的套件清单。
+
 `apps/scheduler/src/db.ts` 导出模块级共享单例 `sql`，`config.db.idleTimeoutSec` 默认 30 秒。
 teardown 未显式 `sql.end({ timeout: 5 })` 时，node:test 进程尾部会多等约一个 idle 周期。
 本轮只处理三次 gate 样本命中的 3 个套件；生产 `config.ts` 的 idle timeout 保持不变，

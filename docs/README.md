@@ -1,11 +1,15 @@
 # DeepSonar 文档索引
 
 > 状态：**现行文档与历史资料索引**。代码实现、工程验收、独立质量验收与正式发行分别记录。
-> 同步日期：2026-12-03
+> 同步日期：2026-12-12
 
-初次了解平台，读 [`DESIGN.md`](../DESIGN.md)。准备部署，读[一键部署](ONE_CLICK_DEPLOYMENT.md)。修改仓库，先读 [`AGENTS.md`](../AGENTS.md)，再查[系统架构设计](architecture/README.md)。
-
-历史变更查 [`CHANGELOG.md`](../CHANGELOG.md)；版本与产物查 [GitHub Releases](https://github.com/SummerSec/DeepSonar/releases) 和[发布证据](RELEASE_RUNTIME_IMAGES.md)。开放缺口查[风险与技术债](architecture/12-risks-and-tech-debt.md)，不要用旧 PR 的状态推断当前实现。
+| 你要解决的问题 | 阅读顺序 |
+| --- | --- |
+| 第一次运行平台 | [选择体验或真实执行](../README.md#快速开始) → [部署与登录](ONE_CLICK_DEPLOYMENT.md#登录) → [检查服务](../README.md#常用运维命令) |
+| 任务为什么没完成？ | [任务判据](TASK_GOAL_REVIEW.md) → [结果声明](TASK_OUTCOME_REPORT.md) → [完成回执](REPAIR_FEEDBACK_DONE_REPAIR.md) |
+| 执行中断后能否继续？ | [生命周期与恢复](AGENT_REPAIR_LIFECYCLE.md) → [人工续做](HUMAN_CONTINUATION.md) → [审计与证据](AUDIT_EVIDENCE_RETENTION.md) |
+| 修改代码前要核对什么？ | [仓库规则](../AGENTS.md) → [设计摘要](../DESIGN.md) → [系统架构设计](architecture/README.md) → [风险与技术债](architecture/12-risks-and-tech-debt.md) |
+| 哪些变更已正式发布？ | [变更记录](../CHANGELOG.md) → [发布证据](RELEASE_RUNTIME_IMAGES.md) → [GitHub Releases](https://github.com/SummerSec/DeepSonar/releases) |
 
 ## 状态图例
 
@@ -32,7 +36,8 @@
 
 | 文档 | 查什么 |
 | --- | --- |
-| [任务下发 Skill](../skills/deepsonar-management/SKILL.md)、[验收矩阵](TASK_DISPATCH_ACCEPTANCE.md) | 任务契约、目标授权、创建前检查与评审边界。 |
+| [任务下发 Skill](../skills/deepsonar-management/SKILL.md)、[目标授权](TARGET_AUTHORIZATION.md)、[验收矩阵](TASK_DISPATCH_ACCEPTANCE.md) | 任务契约、只读目标授权、创建前检查与评审边界。 |
+| [研究候选准入](TASK_OUTCOME_ADMISSION.md)、[非 Finding 结果评审](TASK_RESULT_REVIEW.md) | 通用任务完整性门、结构化研究候选准入与非 Finding 交付/负结果评审。 |
 | [目标环境](PROJECT_KNOWLEDGE.md#按适用软件版本检索1219)、[终态快照归档](../apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts) | 任务显式环境优先于项目默认，环境随 Job 冻结（#1320）；`job_snapshots` 第一阶段只做终态双写，不替换读路径（#1313）。 |
 | [任务调度](architecture/06-runtime-view.md#持久跨项目公平领取1118)、[项目任务队列退役](PROJECT_TASK_QUEUE.md) | 调度配额、并发、持久公平领取与暂停；旧项目队列的历史边界见 [ADR 0026](architecture/adr/0026-remove-project-task-queue.md)。 |
 | [Plan v2](PLAN_GAP_PROJECTION.md)、[任务判据评审](TASK_GOAL_REVIEW.md) | 操作员目标、累计预算、留存输出与完成门。离线回放见 [Plan replay](../agent-harness/plan-replay/README.md)。 |
@@ -58,7 +63,7 @@
 | [凭据与模型契约](PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md)、[用量限制](USAGE_LIMITS.md)、[Gateway 透明传输](MODEL_GATEWAY_TRANSPARENCY.md) | 模型及凭据准入、额度与结算。额度查询无锁且不预留；Pi 与 DSH 的结算探针 `404` 不证明请求未开始。 |
 | [Pi 模型预算与截断恢复](PI_MODEL_BUDGET_RECOVERY.md)、[Pi RPC 大载荷](PI_RPC_PAYLOAD_LIMITS.md) | 冻结预算、截断恢复、归档与受权限保护的回读。 |
 | [Pi 观测记忆集成](PI_OBSERVATIONAL_MEMORY_INTEGRATION.md)、[Gateway 结算](PI_OBSERVATIONAL_MEMORY_GATEWAY.md)、[RPC](PI_OBSERVATIONAL_MEMORY_RPC.md) | 独立 workload 的准入、额度、脱敏和镜像验收；会话记忆不是项目知识或完成证据。 |
-| [语言服务器](LANGUAGE_SERVER_CAPABILITIES.md)、[通用 CLI](CLI_CAPABILITIES.md)、[REA CLI](REA_CLI_CAPABILITIES.md) | 能力发现、镜像依赖、准入与失败边界；发现不授予权限。 |
+| [语言服务器](LANGUAGE_SERVER_CAPABILITIES.md)、[通用 CLI](CLI_CAPABILITIES.md)、[REA CLI](REA_CLI_CAPABILITIES.md)、[扩展物化注册表](EXTENSION_MATERIALIZATION.md) | 能力发现、扩展/工具物化冻结、镜像依赖、准入与失败边界；发现不授予权限。 |
 
 ### 部署、镜像和运维
 
@@ -67,7 +72,7 @@
 | [一键部署](ONE_CLICK_DEPLOYMENT.md)、[部署与维护升级](../deploy/README.md)、[隔离升级演练](../deploy/UPGRADE_REHEARSAL.md) | Compose 安装、就绪条件、升级、回滚、人工效果结清与证据范围。 |
 | [数据库操作](../database/README.md)、[候选库回收](../deploy/GENERATION_GC.md) | 基线重建、验证与安全回收；当前 schema 编号查[代码](../apps/scheduler/src/schema-version.ts)。 |
 | [发布与运行镜像](RELEASE_RUNTIME_IMAGES.md)、[镜像目录](RUNTIME_IMAGE_REGISTRY_CONTRACT.md)、[退役](DEPRECATIONS.md) | 发布硬门、不可变产物、签名、镜像准入与退休边界。独立核对正式发行与生产部署。 |
-| [运行镜像治理](RUNTIME_IMAGE_GOVERNANCE_979.md)、[角色镜像矩阵](RUNTIME_ROLE_IMAGE_MATRIX.md)、[工具链](RUNTIME_TEST_TOOLCHAINS.md)、[工具手册](RUNTIME_TOOL_MANUALS.md) | 镜像角色、构建前置、启动校验、验证工具及离线说明书。 |
+| [运行镜像治理](RUNTIME_IMAGE_GOVERNANCE_979.md)、[契约部署与自检](RUNTIME_IMAGE_CONTRACT_DEPLOY.md)、[角色镜像矩阵](RUNTIME_ROLE_IMAGE_MATRIX.md)、[工具链](RUNTIME_TEST_TOOLCHAINS.md)、[工具手册](RUNTIME_TOOL_MANUALS.md) | 镜像角色、构建前置、部署生效与启动校验、验证工具及离线说明书。 |
 | [OpenSandbox](OPENSANDBOX_1_2_UPGRADE.md)、[共享资产](SHARED_ASSET_BLOB_STORE.md)、[历史卷归属核对](SHARED_ASSET_BLOB_STORE.md#历史-docker-卷只读归属核对1489)、[镜像部分拉取失败](runbooks/runtime-image-pull-partial-failure.md) | SDK、鉴权与创建熔断；[1.3.0 验收及回退条件](OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)；资源准入、共享卷归属和恢复操作。 |
 | [CI 成本验收](CI_COST_ACCEPTANCE_992.md)、[运行镜像构建量测](RUNTIME_BUILD_TIMING.md)、[集成测试池收尾](INTEGRATION_POOL_TEARDOWN.md) | 测试分片和构建样本的观测范围；不以少量样本推导提速或替代验收。 |
 
@@ -81,12 +86,14 @@
 
 ## 历史方案稿（主路径已落地）
 
+[实施计划](archive/plans/)与[设计草案](archive/specs/)按原日期归档。它们记录当时的选择，不是操作指南。试运行说明和教程素材由打包或检查脚本按原路径引用，仍在原处保存。
+
 | 文档 | 用途 |
 | --- | --- |
 | [旧架构总稿](ARCHITECTURE.md)、[Plan 早期设计](PLAN_BOUNDED_INTENT_DESIGN.md) | 追溯历史取舍。现行所有权以[架构归属表](architecture/README.md#2-权威归属与迁移表)为准。 |
-| [知识收尾设计](superpowers/specs/2026-11-21-task-knowledge-closeout-design.md)、[ADR 0024](architecture/adr/0024-project-knowledge-batching-admission.md) | 记录任务沉淀的设计过程和已退役的旧批量采集。 |
+| [知识收尾设计](archive/specs/2026-11-21-task-knowledge-closeout-design.md)、[ADR 0024](architecture/adr/0024-project-knowledge-batching-admission.md) | 记录任务沉淀的设计过程和已退役的旧批量采集。 |
 | [RepairFeedback 基线](REPAIR_FEEDBACK_BASELINE.md)、[Pi 记忆研究](PI_OBSERVATIONAL_MEMORY.md)、[Pi 记忆决策背景](PI_OBSERVATIONAL_MEMORY_DECISIONS.md)、[Superagent 差异研究](SUPERAGENT_GAP_RESEARCH.md) | 对照早期协议、背景或外部参考，不作为当前执行授权。 |
-| [历史发布验收计划](RELEASE_READINESS_POST_v0.4.4.md)、[项目评审快照](PROJECT_REVIEW_2026-08.md) | 查当时基线；当前发布与缺口以发布专题和风险视图为准。 |
+| [历史发布验收计划](RELEASE_READINESS_POST_v0.4.4.md)、[项目评审快照](PROJECT_REVIEW_2026-08.md)、[#752 试运行产物](ISSUE_752_TRIAL.md) | 查当时基线与历史试运行归档说明；当前发布与缺口以发布专题和风险视图为准。 |
 
 [教程页素材](TASTE_SKILL_TUTORIAL_LANDING_PROMPTS.md) · [品牌素材](brand/)
 
