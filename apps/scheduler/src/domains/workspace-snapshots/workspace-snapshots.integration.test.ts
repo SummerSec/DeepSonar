@@ -358,14 +358,16 @@ if (!testDatabaseUrl) {
         const blobStore = blobStoreModule.getSharedAssetBlobStore();
         assert.equal(await blobStore.exists(ephemeralSnap.blob_uri), true);
 
-        // 若受管卷仍在活，GC 跳过元数据清理
+        // 若受管卷仍在活，GC 跳过对应快照元数据清理（含早先归档的 v2 与刚归档的 ephemeralSnap）
         const skippedGc = await reapInactiveWorkspaceSnapshotsAndBlobs({
           db: sql,
           blobStore,
           retentionHours: 0,
-          liveVolumeSnapshotIds: new Set([ephemeralSnap.id]),
+          liveVolumeSnapshotIds: new Set([v2.id, ephemeralSnap.id]),
         });
         assert.equal(skippedGc.purgedSnapshots, 0);
+        const [ephemeralBeforeRelease] = await sql`SELECT id FROM canvas_workspace_snapshots WHERE id = ${ephemeralSnap.id}`;
+        assert.ok(ephemeralBeforeRelease);
         assert.equal(await blobStore.exists(ephemeralSnap.blob_uri), true);
 
         // 卷已释放后，GC 清理无引用的 ephemeralSnap 与孤儿 blob，但保留有历史引用的 v1
