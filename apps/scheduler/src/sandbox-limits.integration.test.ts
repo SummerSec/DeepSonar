@@ -107,7 +107,7 @@ if (!testDatabaseUrl) {
       // 3. Freeze a historical Job with the 4 / 4096 / 1024 snapshot to prove immutability later.
       const frozenJobId = randomUUID();
       await sql`
-        INSERT INTO jobs (id, project_id, job_type, status, agent_snapshot_json)
+        INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
         VALUES (${frozenJobId}, ${projectId}, 'test', 'succeeded', ${sql.json(raisedTest as never)})`;
 
       // 4. Over-ceiling writes on both global and project RoleConfigs fail with SANDBOX_LIMITS_EXCEED_PLATFORM.
