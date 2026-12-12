@@ -276,7 +276,7 @@ pending → claimed → provisioning → running → succeeded
 
 ### 8.1 配置优先级、提示词组合与凭据先行解析（#594 / #690 / #697 / #757 / #914 / #966 / #1002 / #1078）
 
-- **优先级与只收紧**：固定 **Job > 角色/项目 > 平台 > env 引导**；项目对 `sandbox_limits` / `platform_tools` / `runtime_knobs` 只取 min/AND 收紧，不放宽安全硬门（#697）。所有创建入口（含 retry、自动 Hub、Verify、补证、Report）统一冻结 `agent_snapshot_json`，缺损历史快照不自动回退当前配置，仅在可信无效果前提下允许显式 `rerun-current`（[#943/#948](docs/AGENT_REPAIR_LIFECYCLE.md#创建入口补齐与缺损快照诊断943--948)）。
+- **优先级与只收紧**：固定 **Job > 角色/项目 > 平台 > env 引导**；`platform_tools` / `runtime_knobs` 只取 min/AND 收紧，不放宽安全硬门（#697）。沙箱资源（#1534）分离平台默认（`DEEPSONAR_SANDBOX_*`）与平台硬上限（`DEEPSONAR_SANDBOX_MAX_*`，未设置时等于默认且启动校验 `default <= max` 落于边界内，非法 fail closed）；全局与项目 `RoleConfig` 均可在平台硬上限内配置 `cpu` / `memoryMiB` / `pidsLimit`（越界返 `SANDBOX_LIMITS_EXCEED_PLATFORM`），`capDropAll` 与 `noNewPrivileges` 仍由服务端锁定。所有创建入口（含 retry、自动 Hub、Verify、补证、Report）统一冻结 `agent_snapshot_json`，缺损历史快照不自动回退当前配置，仅在可信无效果前提下允许显式 `rerun-current`（[#943/#948](docs/AGENT_REPAIR_LIFECYCLE.md#创建入口补齐与缺损快照诊断943--948)）。
 - **目标环境（#1320）**：创建任务时可声明目标软件与版本；显式值优先，否则使用项目默认值。目标环境冻结到 Canvas 与 Job 快照，供知识检索使用。无默认值时保留未声明；项目默认读取失败时拒绝创建，不用历史环境猜测。见[目标环境读取](apps/scheduler/src/domains/project-task/project-environment.ts)与[知识过滤](docs/PROJECT_KNOWLEDGE.md#按适用软件版本检索1219)。
 - **终态快照归档第一阶段（#1313）**：已接线的终态路径在状态事务内将 `jobs.agent_snapshot_json` 归档至 `job_snapshots`；仅在摘要变化时刷新归档。读路径仍使用 `jobs`，未回填历史终态。镜像自动撤销路径不写归档，归档不能当作完整终态历史。见[归档实现](apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts)与[数据库基线](database/schema.sql)。
 - **提示词组合（`prompt.composition` v1，#594）**：平台必需协议恒纳入不可覆盖；业务顺序为 **任务派发 → 项目 RoleConfig → 全局默认**；记录各层版本、摘要与注入通道（CLI 不支持则拒绝），自然语言不扩权。
