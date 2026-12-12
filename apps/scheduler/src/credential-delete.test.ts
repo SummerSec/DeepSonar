@@ -52,7 +52,7 @@ test("only pending and active jobs block credential delete; recoverable stays li
 test("web deleteAccount only hard-blocks pending/active, not recoverable", () => {
   const flow = readFileSync(new URL("../../web/src/ProviderAccountFlow.tsx", import.meta.url), "utf8");
   const start = flow.indexOf("const deleteAccount = async");
-  const end = flow.indexOf("const testConnection = async", start);
+  const end = flow.indexOf("return (", start);
   assert.ok(start >= 0 && end > start);
   const handler = flow.slice(start, end);
   assert.match(handler, /pending > 0 \|\| active > 0/);

@@ -2,7 +2,15 @@ import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { parseCredentialMasterKey, decryptCredentialWithKey } from "./credential-crypto.js";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { isCurrentAgentCli, rejectNonCurrentAgentCli, ModelDescriptor } from "@deepsonar/shared-types";
+import {
+  CONTEXT_WINDOW_TOKENS_MAX,
+  CONTEXT_WINDOW_TOKENS_MIN,
+  isCurrentAgentCli,
+  isReasoningValue,
+  rejectNonCurrentAgentCli,
+  ModelDescriptor,
+  type CurrentAgentCli,
+} from "@deepsonar/shared-types";
 import { config } from "./config.js";
 
 /**
@@ -88,8 +96,32 @@ export const CREDENTIAL_METADATA_STRING_MAX_LENGTH = 500;
 
 const SECRET_LIKE_METADATA_KEY = /(password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|access[_-]?key|credential|bearer)/i;
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
-const LLM_METADATA_KEYS = new Set(["base_url", "model_concurrency", "max_concurrent"]);
-const LLM_METADATA_KEYS_NO_BASE_URL = new Set(["model_concurrency", "max_concurrent"]);
+const LLM_METADATA_KEYS = new Set([
+  "base_url",
+  "model_concurrency",
+  "max_concurrent",
+  "model_selection_mode",
+  "enabled_models",
+  "default_model",
+  "gateway_vendor",
+  "gateway_version",
+  "wire_protocol",
+  "reasoning",
+  "context_window_tokens",
+]);
+const LLM_METADATA_KEYS_NO_BASE_URL = new Set([
+  "model_concurrency",
+  "max_concurrent",
+  "model_selection_mode",
+  "enabled_models",
+  "default_model",
+  "wire_protocol",
+  "reasoning",
+  "context_window_tokens",
+]);
+const MODEL_SELECTION_MODES = new Set(["all_discovered", "allowlist"]);
+const GATEWAY_VENDORS = new Set(["magpie", "generic"]);
+const WIRE_PROTOCOL_PREFERENCES = new Set(["openai-responses", "openai-completions", "anthropic-messages"]);
 const OCI_METADATA_KEYS = new Set(["registry", "username"]);
 
 export class CredentialMetadataError extends Error {
@@ -106,11 +138,24 @@ export const UNKNOWN_PROVIDER_ERROR = "未知 provider（固定映射表外的 p
 /** Scheduler-owned Provider catalog. Keep capability flags beside the runtime
  * mapping so API/UI choices cannot drift from credential-test behavior. */
 export const PROVIDER_CATALOG = [
+  { provider: "gateway", label: "统一网关（Magpie / 多协议）", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["claude-code", "pi", "dsh"], supports_base_url: true },
   { provider: "anthropic", label: "Anthropic Messages", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["claude-code", "pi", "dsh"], supports_base_url: true },
   { provider: "openai", label: "OpenAI-compatible", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["pi", "dsh"], supports_base_url: true },
   { provider: "git", label: "Git repository", kind: "git", auth_methods: ["api_key"], compatible_agent_cli: [], supports_base_url: false },
   { provider: "docker", label: "OCI Registry", kind: "oci_registry", auth_methods: ["api_key"], compatible_agent_cli: [], supports_base_url: false },
 ] as const;
+
+export function compatibleAgentClisForCredential(
+  provider: string,
+  credentialAgentCli: string | null | undefined,
+): CurrentAgentCli[] {
+  const entry = providerCatalogEntry("llm_provider", provider);
+  if (!entry) return [];
+  const supported = entry.compatible_agent_cli.filter(isCurrentAgentCli);
+  const pinned = typeof credentialAgentCli === "string" ? credentialAgentCli.trim() : "";
+  if (!pinned) return supported;
+  return isCurrentAgentCli(pinned) && supported.includes(pinned) ? [pinned] : [];
+}
 
 export function providerCatalogEntry(kind: string, provider: string): (typeof PROVIDER_CATALOG)[number] | null {
   return PROVIDER_CATALOG.find((entry) => entry.kind === kind && entry.provider === provider) ?? null;
@@ -246,6 +291,76 @@ export function sanitizeCredentialMetadata(
         if (mode === "reject" || Object.keys(normalized).length > 0) {
           output.model_concurrency = normalized;
         }
+      } else if (key === "model_selection_mode") {
+        const selectedMode = cleanMetadataString(value, key, 32);
+        if (!MODEL_SELECTION_MODES.has(selectedMode)) {
+          throw new CredentialMetadataError("metadata.model_selection_mode 必须是 all_discovered 或 allowlist", key);
+        }
+        output.model_selection_mode = selectedMode;
+      } else if (key === "enabled_models") {
+        if (!Array.isArray(value)) {
+          throw new CredentialMetadataError("metadata.enabled_models 必须是字符串数组", key);
+        }
+        if (value.length > CREDENTIAL_MODEL_CATALOG_MAX) {
+          throw new CredentialMetadataError("metadata.enabled_models 数量超限", key);
+        }
+        const normalized: string[] = [];
+        for (const item of value) {
+          try {
+            const id = cleanMetadataString(item, "enabled_models", CREDENTIAL_MODEL_ID_MAX_LENGTH);
+            if (!normalized.includes(id)) normalized.push(id);
+          } catch (error) {
+            if (mode === "reject") throw error;
+          }
+        }
+        output.enabled_models = normalized;
+      } else if (key === "default_model") {
+        if (value !== null && value !== "") {
+          output.default_model = cleanMetadataString(value, key, CREDENTIAL_MODEL_ID_MAX_LENGTH);
+        }
+      } else if (key === "gateway_vendor") {
+        if (value !== null && value !== "") {
+          const vendor = cleanMetadataString(value, key, 32).toLowerCase();
+          if (!GATEWAY_VENDORS.has(vendor)) {
+            throw new CredentialMetadataError("metadata.gateway_vendor 必须是 magpie 或 generic", key);
+          }
+          output.gateway_vendor = vendor;
+        }
+      } else if (key === "gateway_version") {
+        if (value !== null && value !== "") {
+          const version = cleanMetadataString(value, key, 64);
+          if (!/^[A-Za-z0-9._+-]{1,64}$/u.test(version)) {
+            throw new CredentialMetadataError("metadata.gateway_version 格式非法", key);
+          }
+          output.gateway_version = version;
+        }
+      } else if (key === "wire_protocol") {
+        if (value !== null && value !== "") {
+          const protocol = cleanMetadataString(value, key, 40);
+          if (!WIRE_PROTOCOL_PREFERENCES.has(protocol)) {
+            throw new CredentialMetadataError("metadata.wire_protocol 不受支持", key);
+          }
+          output.wire_protocol = protocol;
+        }
+      } else if (key === "reasoning") {
+        if (value !== null && value !== "") {
+          const effort = cleanMetadataString(value, key, 64);
+          if (!isReasoningValue(effort)) {
+            throw new CredentialMetadataError("metadata.reasoning 格式非法", key);
+          }
+          output.reasoning = effort;
+        }
+      } else if (key === "context_window_tokens") {
+        if (value !== null && value !== "") {
+          if (typeof value !== "number" || !Number.isSafeInteger(value)
+            || value < CONTEXT_WINDOW_TOKENS_MIN || value > CONTEXT_WINDOW_TOKENS_MAX) {
+            throw new CredentialMetadataError(
+              `metadata.context_window_tokens 必须是 ${CONTEXT_WINDOW_TOKENS_MIN}..${CONTEXT_WINDOW_TOKENS_MAX} 的整数`,
+              key,
+            );
+          }
+          output.context_window_tokens = value;
+        }
       } else if (key === "registry") {
         const registry = cleanMetadataString(value, key).toLowerCase();
         if (registry.includes("://") || registry.includes("@") || registry.includes("?") || registry.includes("#")) {
@@ -323,6 +438,7 @@ export type CredentialHealthErrorCategory = typeof CREDENTIAL_HEALTH_ERROR_CATEG
 export type CredentialModelCatalogCapability = "required" | "unsupported";
 
 const MODEL_CATALOG_CAPABILITY: Record<string, CredentialModelCatalogCapability> = {
+  gateway: "required",
   anthropic: "required",
   openai: "required",
 };
@@ -379,6 +495,10 @@ export function providerConcurrencyLimits(value: unknown, fallback: Record<strin
  * 值来自 Credential 解密结果；base_url 等非密钥项走 public_metadata_json。
  */
 export const PROVIDER_ENV_MAP: Record<string, { secretKeys: string[]; baseUrlKey?: string; defaultBaseUrl?: string }> = {
+  gateway: {
+    secretKeys: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"],
+    baseUrlKey: "ANTHROPIC_BASE_URL",
+  },
   anthropic: {
     secretKeys: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
     baseUrlKey: "ANTHROPIC_BASE_URL",
@@ -422,7 +542,7 @@ export function projectCredentialProviderError(value: unknown): unknown {
     return UNKNOWN_PROVIDER_ERROR;
   }
 
-  const incompatibleCliMessage = /^agent_cli claude-code 仅兼容 anthropic，不能使用 provider ([^\r\n]+)$/u.exec(value);
+  const incompatibleCliMessage = /^agent_cli claude-code 仅兼容 (?:gateway\/)?anthropic，不能使用 provider ([^\r\n]+)$/u.exec(value);
   if (incompatibleCliMessage && unknownProvider(incompatibleCliMessage[1])) return UNKNOWN_PROVIDER_ERROR;
 
   return value;
@@ -491,9 +611,15 @@ export function validateCredentialCompatibility(agentCli: string, provider: stri
   if (!isProviderKnown(provider)) return UNKNOWN_PROVIDER_ERROR;
   const leftover = rejectNonCurrentAgentCli(agentCli);
   if (leftover) return leftover;
-  if (agentCli === "claude-code" && provider !== "anthropic") return `agent_cli claude-code 仅兼容 anthropic，不能使用 provider ${provider}`;
-  if (agentCli === "pi" && provider !== "anthropic" && provider !== "openai") return `agent_cli pi 仅兼容 anthropic/openai，不能使用 provider ${provider}`;
-  if (agentCli === "dsh" && provider !== "anthropic" && provider !== "openai") return `agent_cli dsh 仅兼容 anthropic/openai 网关协议，不能使用 provider ${provider}`;
+  if (agentCli === "claude-code" && provider !== "gateway" && provider !== "anthropic") {
+    return `agent_cli claude-code 仅兼容 gateway/anthropic，不能使用 provider ${provider}`;
+  }
+  if (agentCli === "pi" && provider !== "gateway" && provider !== "anthropic" && provider !== "openai") {
+    return `agent_cli pi 仅兼容 gateway/anthropic/openai，不能使用 provider ${provider}`;
+  }
+  if (agentCli === "dsh" && provider !== "gateway" && provider !== "anthropic" && provider !== "openai") {
+    return `agent_cli dsh 仅兼容 gateway/anthropic/openai 网关协议，不能使用 provider ${provider}`;
+  }
   return null;
 }
 
@@ -503,17 +629,18 @@ export type CredentialAgentCliFollow =
   | { action: "reject"; error: string };
 
 /**
- * #658：账号选定的 Agent CLI 独占绑定。
- * Credential.agent_cli 必须是当前 CLI，且与角色 agent_cli 一致；缺省/非法 fail-closed。
- * 不再「跟随」改写凭据 CLI，也不再按 Provider 矩阵放行跨 CLI 复用。
- * `follow` 动作保留类型兼容，但本函数不再返回。
+ * #1554：Credential.agent_cli 默认为 null（CLI 无关共享凭据，按 Provider 兼容矩阵服务全部 CLI）。
+ * 当凭据显式声明了 agent_cli 时，仍校验其为当前 CLI 且与角色 agent_cli 一致。
  */
 export function validateCredentialAgentCliExclusive(
   roleAgentCli: string,
   credentialAgentCli: string | null | undefined,
 ): string | null {
+  if (credentialAgentCli === null || credentialAgentCli === undefined || credentialAgentCli === "") {
+    return null;
+  }
   if (!isCurrentAgentCli(credentialAgentCli)) {
-    return "Credential.agent_cli 缺失或非法：账号必须独占绑定到已选定的 Agent CLI（fail-closed）";
+    return "Credential.agent_cli 非法或已退役：请清除 CLI 绑定以共享给所有兼容 CLI，或改为当前支持的 Agent CLI";
   }
   if (credentialAgentCli !== roleAgentCli) {
     return `Credential.agent_cli=${credentialAgentCli} 独占绑定，不能用于角色 agent_cli=${roleAgentCli}`;

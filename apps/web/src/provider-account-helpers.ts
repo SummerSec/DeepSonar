@@ -1,4 +1,5 @@
 import type { BindableRoleConfig, Project, ProviderCredential } from "./api";
+import { isCurrentAgentCli, type CurrentAgentCli } from "@deepsonar/shared-types";
 import { extractModelsFromSettingsClient, type AgentCli } from "./credential-config-settings";
 
 export const CLI_LABEL: Record<string, string> = {
@@ -8,6 +9,57 @@ export const CLI_LABEL: Record<string, string> = {
   "open-code": "OpenCode（已停用）",
   codex: "Codex（已停用）",
 };
+
+export function isMagpieRoutingGroup(modelId: string): boolean {
+  return modelId.trim().startsWith("group/");
+}
+
+export function sortModelsWithGroupsFirst(models: readonly string[], preferredFirst?: string | null): string[] {
+  const unique = [...new Set(models.map((item) => item.trim()).filter(Boolean))];
+  const preferred = preferredFirst?.trim() || "";
+  return unique.sort((a, b) => {
+    if (preferred && a === preferred && b !== preferred) return -1;
+    if (preferred && b === preferred && a !== preferred) return 1;
+    const aGroup = isMagpieRoutingGroup(a);
+    const bGroup = isMagpieRoutingGroup(b);
+    if (aGroup !== bGroup) return aGroup ? -1 : 1;
+    return a.localeCompare(b);
+  });
+}
+
+export function formatModelOptionLabel(modelId: string): string {
+  return isMagpieRoutingGroup(modelId) ? `${modelId}（路由组）` : modelId;
+}
+
+export function providerDisplayLabel(credential: Pick<ProviderCredential, "provider" | "public_metadata_json" | "provider_valid">): string {
+  if (credential.provider_valid === false) return "映射待修复";
+  const meta = (credential.public_metadata_json ?? {}) as Record<string, unknown>;
+  if (credential.provider === "gateway") {
+    if (meta.gateway_vendor === "magpie") {
+      const ver = typeof meta.gateway_version === "string" && meta.gateway_version.trim() ? ` v${meta.gateway_version.trim()}` : "";
+      return `Magpie 网关${ver}`;
+    }
+    return "统一网关";
+  }
+  if (credential.provider === "anthropic") return "Anthropic Messages";
+  if (credential.provider === "openai") return "OpenAI 兼容";
+  return credential.provider;
+}
+
+export function compatibleClisForCredentialView(
+  credential: Pick<ProviderCredential, "provider" | "agent_cli" | "compatible_agent_clis">,
+): CurrentAgentCli[] {
+  if (Array.isArray(credential.compatible_agent_clis) && credential.compatible_agent_clis.length > 0) {
+    return credential.compatible_agent_clis.filter(isCurrentAgentCli);
+  }
+  if (isCurrentAgentCli(credential.agent_cli)) return [credential.agent_cli];
+  if (credential.agent_cli && !isCurrentAgentCli(credential.agent_cli)) return [];
+  if (credential.provider === "gateway" || credential.provider === "anthropic") {
+    return ["claude-code", "pi", "dsh"];
+  }
+  if (credential.provider === "openai") return ["pi", "dsh"];
+  return [];
+}
 
 export const AGENT_CLI_OPTIONS: ReadonlyArray<{ value: AgentCli; label: string }> = [
   { value: "claude-code", label: "claude-code（Claude Code）" },
@@ -103,17 +155,34 @@ export function roleModelLabel(
   return roleConfig.model ? `Role 覆盖 · ${requested}` : `配置文件 · ${requested}`;
 }
 
-/** Account-configured provider model ids only (#656). Probed catalog is diagnostic-only. */
+/** Authoritative selectable model IDs (routing groups prioritized first, #1554). */
 export function modelIds(credential: ProviderCredential | null): string[] {
-  return [...new Set(modelsFromSettingsConfig(credential))].sort((a, b) => a.localeCompare(b));
+  if (!credential) return [];
+  const meta = (credential.public_metadata_json ?? {}) as Record<string, unknown>;
+  const defaultModel = typeof meta.default_model === "string" ? meta.default_model.trim() : "";
+  if (Array.isArray(credential.selectable_models) && credential.selectable_models.length > 0) {
+    return sortModelsWithGroupsFirst(credential.selectable_models, defaultModel);
+  }
+  const mode = typeof meta.model_selection_mode === "string" ? meta.model_selection_mode.trim() : "";
+  const enabled = Array.isArray(meta.enabled_models)
+    ? meta.enabled_models.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+  const settingsModels = modelsFromSettingsConfig(credential);
+  const discovered = Array.isArray(credential.model_catalog_json)
+    ? credential.model_catalog_json.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+  if (mode === "allowlist") {
+    return sortModelsWithGroupsFirst([defaultModel, ...enabled], defaultModel);
+  }
+  if (mode === "all_discovered" || credential.provider === "gateway" || (!credential.agent_cli && settingsModels.length === 0)) {
+    return sortModelsWithGroupsFirst([defaultModel, ...enabled, ...discovered, ...settingsModels], defaultModel);
+  }
+  return sortModelsWithGroupsFirst([defaultModel, ...enabled, ...settingsModels], defaultModel);
 }
 
-/**
- * Selection allowlist: same SSOT as modelIds (settings_config_json), not probed model_catalog_json.
- * Name retained for call-site compatibility; do not merge health/probe catalogs here.
- */
+/** Selection allowlist aligned with modelIds (#1554). */
 export function rawModelCatalog(credential: ProviderCredential | null): string[] {
-  return modelsFromSettingsConfig(credential);
+  return modelIds(credential);
 }
 
 export function asRoleCli(agentCli: string): AgentCli {

@@ -130,14 +130,26 @@ test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () =>
     }, allowlist)!.compatible_agent_clis,
     ["pi"],
   );
-  assert.equal(
+  // CLI-agnostic credentials (`agent_cli = null`) serve all enabled CLIs supported by their provider.
+  assert.deepEqual(
     toHubProviderCatalogEntry({
       id: cred,
-      name: "missing-cli",
+      name: "shared-anthropic",
       provider: "anthropic",
       status: "active",
-    }, allowlist),
-    null,
+      agent_cli: null,
+    }, allowlist)!.compatible_agent_clis,
+    ["claude-code", "pi"],
+  );
+  assert.deepEqual(
+    toHubProviderCatalogEntry({
+      id: cred,
+      name: "magpie-gateway",
+      provider: "gateway",
+      status: "active",
+      agent_cli: null,
+    }, allowlist)!.compatible_agent_clis,
+    ["claude-code", "pi"],
   );
   assert.equal(
     toHubProviderCatalogEntry({

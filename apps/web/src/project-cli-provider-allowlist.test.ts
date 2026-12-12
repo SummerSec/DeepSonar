@@ -65,11 +65,10 @@ test("Provider 白名单面板不展示上游模型目录诊断", () => {
 });
 
 
-test("compatibleAgentClisForCredential 以 credential.agent_cli 独占，不按 Provider 扩", () => {
-  assert.match(panel, /isCurrentAgentCli\(credential\.agent_cli\) \? \[credential\.agent_cli\] : \[\]/);
+test("compatibleAgentClisForCredential 支持共享凭据并保留显式 CLI 绑定与 retired fail-closed (#1554)", () => {
+  assert.match(panel, /compatibleClisForCredentialView\(credential\)/);
   assert.doesNotMatch(panel, /ADAPTER_CLIS\[credential\.provider\]/);
   assert.doesNotMatch(panel, /only a profile hint/);
-  assert.match(panel, /exclusive|独占|唯一来源/);
 });
 
 

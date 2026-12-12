@@ -4,10 +4,17 @@
  */
 import { CLAUDE_CODE_REASONING_EFFORTS, CODEX_REASONING_EFFORTS, DSH_REASONING_EFFORTS, PI_REASONING_EFFORTS, isClaudeCodeReasoningEffort, isCodexReasoningEffort, isDshReasoningEffort, isPiReasoningEffort, isReasoningValue } from "@deepsonar/shared-types";
 import type { ProviderAccountCatalogItemView } from "./api";
-import { defaultOpenCodeSettings } from "./CcSwitchOpenCodeFields";
 import { formatJsonObject, validateJsonObjectText } from "./json-text";
 import { parseDocument, stringify } from "yaml";
 import { defaultCodexToml, validateTomlText } from "./toml-text";
+
+function defaultOpenCodeSettings(secret: string, baseUrl: string, provider: string): Record<string, unknown> {
+  return {
+    npm: provider === "anthropic" ? "@ai-sdk/anthropic" : "@ai-sdk/openai",
+    options: { apiKey: secret, baseURL: baseUrl.trim() || "https://api.openai.com/v1", setCacheKey: true },
+    models: {},
+  };
+}
 
 export type AgentCli = "claude-code" | "pi" | "dsh" | "codex" | "open-code";
 

@@ -1344,6 +1344,10 @@ export interface CredentialModels {
   state?: string;
   catalog_health_status?: string;
   catalog_revision?: string | null;
+  gateway_vendor?: "magpie" | "generic";
+  gateway_version?: string | null;
+  detail?: string;
+  error_category?: string;
   /** Credential connection probe — distinct from catalog health_status. */
   connection_health?: {
     status: "unknown" | "ok" | "error";
@@ -1364,6 +1368,8 @@ export interface ProviderCredential {
   public_metadata_json: Record<string, unknown>;
   model_catalog_json?: string[];
   model_descriptors?: ModelCapabilityDescriptor[];
+  selectable_models?: string[];
+  compatible_agent_clis?: string[];
   adapter?: {
     adapter_id: string;
     adapter_version: string;
@@ -3061,11 +3067,20 @@ export const api = {
       `/credentials/${id}`,
     ),
   testCredential: (id: string) =>
-    send<{ ok: boolean; detail: string; category?: string; fetched_at?: string; model_catalog?: string[]; model_descriptors?: ModelCapabilityDescriptor[] }>("POST", `/credentials/${id}/test`),
+    send<{
+      ok: boolean;
+      detail: string;
+      category?: string;
+      fetched_at?: string;
+      model_catalog?: string[];
+      model_descriptors?: ModelCapabilityDescriptor[];
+      gateway_vendor?: "magpie" | "generic";
+      gateway_version?: string | null;
+    }>("POST", `/credentials/${id}/test`),
   credentialModels: (id: string) =>
     send<CredentialModels>("POST", `/credentials/${id}/models`),
   credentialModelsPreview: (input: {
-      agent_cli?: CurrentAgentCli;
+    agent_cli?: CurrentAgentCli | null;
     provider: string;
     secret: string;
     base_url?: string;

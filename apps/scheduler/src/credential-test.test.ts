@@ -1016,3 +1016,56 @@ test("native Pi catalog excludes model headers while inference uses the selected
     assert.equal(new Headers(inference.headers).get("x-model"), "yes");
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test("#1554 gateway probe detects Magpie /api/hello and syncs routing groups & models from /v1/models", async () => {
+  const { encryptSecret } = await import("./credentials.js");
+  const { listCredentialModelsPreview, testCredential } = await import("./credential-test.js");
+  const originalFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  try {
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url === "http://127.0.0.1:3425/api/hello") {
+        return new Response(JSON.stringify({ name: "magpie", version: "0.9.4" }), { status: 200 });
+      }
+      if (url === "http://127.0.0.1:3425/v1/models") {
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer magpie-deepsonar");
+        assert.equal(new Headers(init?.headers).get("user-agent"), "DeepSonar");
+        return new Response(JSON.stringify({
+          data: [
+            { id: "group/daily-coding", display_name: "Daily Coding", owned_by: "group", context_window: 200_000, max_output_tokens: 16_384, reasoning_levels: ["low", "medium", "high"] },
+            { id: "anthropic/claude-sonnet-4-5", display_name: "Claude Sonnet 4.5", owned_by: "anthropic", context_window: 200_000, max_output_tokens: 8_192 },
+          ],
+        }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const preview = await listCredentialModelsPreview({
+      provider: "gateway",
+      kind: "llm_provider",
+      public_metadata_json: { base_url: "http://127.0.0.1:3425/v1" },
+      settings_config_json: {},
+    }, "magpie-deepsonar");
+    assert.equal(preview.available, true);
+    assert.equal(preview.gateway_vendor, "magpie");
+    assert.equal(preview.gateway_version, "0.9.4");
+    assert.ok(preview.models.includes("group/daily-coding"));
+    assert.ok(preview.models.includes("anthropic/claude-sonnet-4-5"));
+
+    const tested = await testCredential({
+      provider: "gateway",
+      kind: "llm_provider",
+      ...encryptSecret("magpie-deepsonar"),
+      public_metadata_json: { base_url: "http://127.0.0.1:3425" },
+      settings_config_json: {},
+    });
+    assert.equal(tested.ok, true);
+    assert.equal(tested.gateway_vendor, "magpie");
+    assert.equal(tested.gateway_version, "0.9.4");
+    assert.match(tested.detail, /Magpie 网关 v0\.9\.4/);
+    assert.ok(tested.model_catalog?.includes("group/daily-coding"));
+    assert.ok(seenUrls.includes("http://127.0.0.1:3425/api/hello"));
+  } finally { globalThis.fetch = originalFetch; }
+});

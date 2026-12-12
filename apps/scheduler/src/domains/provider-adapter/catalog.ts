@@ -21,6 +21,31 @@ function manifest(input: Omit<Manifest, "schema">): Manifest {
  */
 const PROVIDER_ADAPTER_SEED: readonly Manifest[] = [
   manifest({
+    adapter_id: "provider.gateway",
+    provider: "gateway",
+    adapter_version: "1.0.0",
+    label: "Unified Gateway (Magpie / Multi-protocol)",
+    kind: "llm_provider",
+    auth_methods: ["api_key"],
+    supports_base_url: true,
+    secret_env_keys: [...PROVIDER_ENV_MAP.gateway.secretKeys],
+    base_url_env_key: PROVIDER_ENV_MAP.gateway.baseUrlKey ?? null,
+    default_base_url: PROVIDER_ENV_MAP.gateway.defaultBaseUrl ?? null,
+    cli_compatibility: [
+      { agent_cli: "claude-code", compatible: true, notes: null },
+      { agent_cli: "pi", compatible: true, notes: null },
+      { agent_cli: "dsh", compatible: true, notes: null },
+    ],
+    gateway: {
+      route_style: "multi_protocol_gateway",
+      rewrite_cli_aliases: true,
+      enforce_frozen_model: true,
+    },
+    model_catalog_capability: credentialModelCatalogCapability("llm_provider", "gateway"),
+    summary:
+      "Unified multi-protocol gateway adapter (Magpie-compatible): single URL + key serving Claude Code, Pi, and DSH with /v1/models discovery.",
+  }),
+  manifest({
     adapter_id: "provider.anthropic",
     provider: "anthropic",
     adapter_version: "1.0.0",

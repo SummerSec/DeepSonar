@@ -25,8 +25,7 @@ import {
   applyProjectAgentAllowlistPatch,
   parseProjectAgentAllowlist,
 } from "../project-agent-allowlist/index.js";
-import { resolveModelDescriptorCatalog } from "../provider-adapter/index.js";
-import { extractModelsFromSettings } from "../../provider-settings.js";
+import { resolveCredentialSelectableModels, resolveModelDescriptorCatalog } from "../provider-adapter/index.js";
 
 
 export function projectJobQuotaPatchExceedsGlobal(
@@ -79,7 +78,7 @@ async function validateProjectCredentialAllowlist(
   ])];
   await lockCredentialProjectReferences(query, ids);
   const credentials = ids.length === 0 ? [] : await query`
-    SELECT id, provider, model_catalog_fetched_at, settings_config_json, agent_cli
+    SELECT id, provider, model_catalog_json, model_catalog_fetched_at, public_metadata_json, settings_config_json, agent_cli
     FROM credentials
     WHERE id = ANY(${ids}::uuid[]) AND kind = 'llm_provider' AND status = 'active'
       AND (project_id IS NULL OR project_id = ${projectId})`;
@@ -94,11 +93,13 @@ async function validateProjectCredentialAllowlist(
   ];
   if (refs.length === 0 || !allowlist.default_credential_id) return;
   const credential = credentials.find((row) => row.id === allowlist.default_credential_id)!;
-  // Allowlist SSOT: account-configured model ids by credential CLI dialect (#656/#679).
-  const dialectCli = typeof credential.agent_cli === "string" && credential.agent_cli.trim()
-    ? credential.agent_cli.trim()
-    : allowlist.default_agent_cli;
-  const configuredModelIds = extractModelsFromSettings(credential.settings_config_json, dialectCli);
+  const configuredModelIds = resolveCredentialSelectableModels({
+    provider: String(credential.provider),
+    agentCli: typeof credential.agent_cli === "string" ? credential.agent_cli : null,
+    publicMetadata: credential.public_metadata_json,
+    settingsConfig: credential.settings_config_json,
+    modelCatalog: credential.model_catalog_json,
+  });
   const catalog = resolveModelDescriptorCatalog({
     provider: String(credential.provider),
     catalogJson: configuredModelIds,
