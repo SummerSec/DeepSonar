@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { config } from "./config.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
-import { VulnologyServeClient } from "./vulnology-client.js";
+import { resolveVulnologyBinary, VulnologyServeClient } from "./vulnology-client.js";
 import {
   applyVulnologyGateToConfirm,
   evaluateVulnologyGate,
@@ -37,7 +38,11 @@ function makePassingGate(): {
   return { gate, strategy };
 }
 
-test("vulnology gate: disabled by default and never touches strategy", async () => {
+test("vulnology gate: enabled and enforced by default; explicit enabled=false bypasses", async () => {
+  assert.equal(config.vulnology.enabled, true);
+  assert.equal(config.vulnology.enforce, true);
+  assert.equal(config.vulnology.requireRequest, false);
+
   const { gate, strategy } = makePassingGate();
   const evidence: {
     review: Array<Record<string, unknown>>;
@@ -57,13 +62,10 @@ test("vulnology gate: disabled by default and never touches strategy", async () 
   assert.equal(evidence.vulnology, undefined);
 });
 
-test("vulnology gate: missing request blocks when enforce=true and skips in advisory mode", async () => {
-  const advisory = await evaluateVulnologyGate({ id: "f-1" }, [], {
-    enabled: true,
-    enforce: false,
-  });
-  assert.equal(advisory.status, "skipped_no_request");
-  assert.equal(advisory.blocking, false);
+test("vulnology gate: missing request skips by default and blocks when requireRequest=true", async () => {
+  const defaultSkip = await evaluateVulnologyGate({ id: "f-1" }, []);
+  assert.equal(defaultSkip.status, "skipped_no_request");
+  assert.equal(defaultSkip.blocking, false);
 
   const { gate, strategy } = makePassingGate();
   const evidence = { review: [], test: [] };
@@ -72,13 +74,21 @@ test("vulnology gate: missing request blocks when enforce=true and skips in advi
     evidence,
     gate,
     strategy,
-    { enabled: true, enforce: true },
+    { enabled: true, enforce: true, requireRequest: true },
   );
   assert.equal(enforced.status, "skipped_no_request");
   assert.equal(enforced.blocking, true);
   assert.equal(strategy.ok, false);
   assert.equal(gate.ok, false);
   assert.ok(strategy.required_missing.includes("vulnology:Vulnology.request_missing"));
+});
+
+test("vulnology client: resolves explicit bin or auto-discovers fallback", () => {
+  const explicit = resolveVulnologyBinary("/custom/bin/deepsonar-vulnology", "/custom/lib");
+  assert.equal(explicit.bin, "/custom/bin/deepsonar-vulnology");
+  assert.equal(explicit.oleanDir, "/custom/lib");
+  const auto = resolveVulnologyBinary("", "");
+  assert.ok(auto.bin.length > 0);
 });
 
 test("vulnology gate: rejected verdict propagates exact failed_gates when enforce=true", async () => {
@@ -175,18 +185,24 @@ test("vulnology gate: advisory mode attaches audit without blocking rejected ver
   assert.equal((evidence.vulnology as { rule?: string })?.rule, "CWE-362");
 });
 
+const ENV_BIN = (process.env.DEEPSONAR_VULNOLOGY_BIN ?? "").trim();
 const SIBLING_VULNOLOGY_DIR = path.resolve(process.cwd(), "../../../DeepSonarVulnology");
-const SIBLING_VULNOLOGY_BIN = path.join(SIBLING_VULNOLOGY_DIR, ".lake/build/bin/deepsonar-vulnology");
-const SIBLING_VULNOLOGY_OLEAN = path.join(SIBLING_VULNOLOGY_DIR, ".lake/build/lib/lean");
+const LIVE_BIN = ENV_BIN || path.join(SIBLING_VULNOLOGY_DIR, ".lake/build/bin/deepsonar-vulnology");
+const LIVE_OLEAN =
+  (process.env.DEEPSONAR_VULNOLOGY_OLEAN_DIR ?? "").trim() ||
+  path.join(SIBLING_VULNOLOGY_DIR, ".lake/build/lib/lean");
+const LIVE_BASE =
+  (process.env.DEEPSONAR_VULNOLOGY_BASE_DIR ?? "").trim() ||
+  (existsSync(SIBLING_VULNOLOGY_DIR) ? SIBLING_VULNOLOGY_DIR : process.cwd());
 
 test(
   "vulnology live serve: real Lean 4 kernel verifies CWE-125, CWE-416 and rejects CWE-362 safe overclaim",
-  { skip: !existsSync(SIBLING_VULNOLOGY_BIN) },
+  { skip: !existsSync(LIVE_BIN) },
   async () => {
     const client = new VulnologyServeClient({
-      bin: SIBLING_VULNOLOGY_BIN,
-      oleanDir: SIBLING_VULNOLOGY_OLEAN,
-      baseDir: SIBLING_VULNOLOGY_DIR,
+      bin: LIVE_BIN,
+      oleanDir: LIVE_OLEAN,
+      baseDir: LIVE_BASE,
       timeoutMs: 10_000,
     });
     try {
