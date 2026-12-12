@@ -404,6 +404,8 @@ export type { AgentRuntimeLaunchSpecification } from "./agent-runtime-profile-ad
 export {
   TRAFFIC_AUDIT_SIDECAR_CONFIG_DIR,
   TRAFFIC_AUDIT_SIDECAR_CONFIG_PATH,
+  TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE,
+  TRAFFIC_AUDIT_SIDECAR_POD_NOT_FOUND_ERROR_CODE,
   buildSidecarTrafficAuditConfigPayload,
   injectTrafficAuditConfigToDockerSidecar,
   injectTrafficAuditConfigToKubernetesSidecar,
@@ -411,7 +413,9 @@ export {
   trafficAuditSidecarInjectCommand,
 } from "./traffic-audit-sidecar.js";
 export type {
+  SidecarStdinExec,
   SidecarTrafficAuditConfigPayload,
+  SidecarTrafficAuditErrorCode,
   SidecarTrafficAuditInjectResult,
 } from "./traffic-audit-sidecar.js";
 export {

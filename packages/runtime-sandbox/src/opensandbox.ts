@@ -19,6 +19,7 @@ import {
 } from "./runtime-shared.js";
 import { docker } from "./runtime-docker.js";
 import {
+  TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE,
   buildSidecarTrafficAuditConfigPayload,
   injectTrafficAuditConfigToDockerSidecar,
   injectTrafficAuditConfigToKubernetesSidecar,
@@ -896,17 +897,19 @@ export class OpenSandboxRunner implements SandboxRunner {
                     payload: sidecarPayload,
                     gatewayBind,
                   })
-          ).catch((error) => ({
+          ).catch(() => ({
             method: (kubernetes ? "kubectl-exec" : "docker-exec") as "kubectl-exec" | "docker-exec",
             exitCode: 1,
             target: live.id,
-            error: error instanceof Error ? error.message : String(error),
+            errorCode: TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE,
           }));
           if (delivered.exitCode !== 0) {
             // Capture delivery failure must not abort the authorized Job; without attach handshake,
             // the Scheduler closes the capture session as `not_attached` instead of silently complete.
+            // Never log raw command errors, payloads, tokens, or URLs.
+            const errorCode = delivered.errorCode ?? TRAFFIC_AUDIT_SIDECAR_DELIVERY_ERROR_CODE;
             console.warn(
-              `[opensandbox] traffic-audit sidecar config delivery failed job=${input.jobId} attempt=${input.attemptId} target=${delivered.target} method=${delivered.method}: ${delivered.error ?? "nonzero exit"}`,
+              `[opensandbox] traffic-audit sidecar config delivery failed job=${input.jobId} attempt=${input.attemptId} sandbox=${live.id} method=${delivered.method} exit=${delivered.exitCode} code=${errorCode}`,
             );
           }
         }
