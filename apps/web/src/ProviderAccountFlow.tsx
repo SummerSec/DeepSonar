@@ -1,51 +1,43 @@
 import { ProjectCredentialRepairLinks } from "./components/ProjectCredentialRepairLinks";
-import { useEffect, useMemo, useState } from "react";
-import { LockKey, PencilSimple, Plugs, Trash } from "@phosphor-icons/react";
+import { CliIcon } from "./components/CliBadge";
+import { useEffect, useState } from "react";
+import { ArrowsClockwise, PencilSimple, Plus, Trash } from "@phosphor-icons/react";
 import {
   api,
-  type Project,
   type CredentialImpact,
+  type Project,
   type ProviderAccountCatalogItemView,
   type ProviderCredential,
 } from "./api";
-import { isCurrentAgentCli, leftoverAgentCliMigrationHint, type CurrentAgentCli } from "@deepsonar/shared-types";
 import {
-  type AgentCli,
-  buildSettingsConfigFromEditor,
   CredentialConfigEditor,
-  editorModelPatch,
-  editorModelTextFromSettings,
-  extractContextWindowTokens,
-  extractProviderReasoning,
-  extractBaseUrlFromSettingsClient,
-  extractModelsFromSettingsClient,
-  extractSecretFromSettings,
   effectiveEditorSecret,
-  providerProtocolLabel,
-  resolveCredentialBaseUrl,
-  restoreRedactedSecretText,
-  restoreRedactedSecrets,
+  parseContextWindowTokens,
   parseCredentialConcurrency,
+  resolveCredentialBaseUrl,
+  type ModelSelectionMode,
+  type ProbeStatusSummary,
+  type ProviderMode,
 } from "./CredentialConfigEditor";
-import { formatJsonObject } from "./json-text";
-import { SearchableSelect } from "./SearchableSelect";
 import { useOperationFeedback } from "./use-operation-feedback";
 import { FeedbackNotice } from "./FeedbackNotice";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import {
-  CLI_LABEL,
+  compatibleClisForCredentialView,
   healthStatusLabel,
+  isMagpieRoutingGroup,
   modelIds,
-  rawModelCatalog,
+  providerDisplayLabel,
   sameLast4CredentialCount,
+  sortModelsWithGroupsFirst,
 } from "./provider-account-helpers";
-import { ModelConcurrencyFields } from "./ModelConcurrencyFields";
 import {
   formatActiveConcurrencyQuota,
   modelConcurrencyDraftFromMetadata,
   parseModelConcurrencyDraft,
   type ModelConcurrencyDraftRow,
 } from "./provider-account-concurrency";
+import { formatJsonObject, validateJsonObjectText } from "./json-text";
 
 export {
   boundCredentialLabel,
@@ -53,6 +45,150 @@ export {
   roleModelLabel,
   sameLast4CredentialCount,
 } from "./provider-account-helpers";
+
+interface CredentialDraft {
+  name: string;
+  provider: ProviderMode;
+  secret: string;
+  baseUrl: string;
+  defaultModel: string;
+  modelSelectionMode: ModelSelectionMode;
+  enabledModels: string[];
+  discoveredModels: string[];
+  gatewayVendor?: "magpie" | "generic";
+  gatewayVersion?: string | null;
+  probeStatus: ProbeStatusSummary | null;
+  maxConcurrent: string;
+  modelConcurrency: ModelConcurrencyDraftRow[];
+  wireProtocol: string;
+  contextWindowTokens: string;
+  reasoning: string;
+  customHeadersJson: string;
+  projectId: string;
+}
+
+function emptyDraft(projectId: string): CredentialDraft {
+  return {
+    name: "",
+    provider: "gateway",
+    secret: "",
+    baseUrl: "",
+    defaultModel: "",
+    modelSelectionMode: "all_discovered",
+    enabledModels: [],
+    discoveredModels: [],
+    probeStatus: null,
+    maxConcurrent: "",
+    modelConcurrency: [],
+    wireProtocol: "",
+    contextWindowTokens: "",
+    reasoning: "",
+    customHeadersJson: "",
+    projectId,
+  };
+}
+
+function suggestNameFromProbe(baseUrl: string, vendor?: "magpie" | "generic", provider?: string): string {
+  if (vendor === "magpie") return "Magpie";
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.hostname) return parsed.hostname;
+  } catch {
+    // ignore malformed URL
+  }
+  return provider === "anthropic" ? "Anthropic" : provider === "openai" ? "OpenAI" : "统一网关";
+}
+
+function draftFromCredential(credential: ProviderCredential): CredentialDraft {
+  const meta = (credential.public_metadata_json ?? {}) as Record<string, unknown>;
+  const settings = (credential.settings_config_json ?? {}) as Record<string, unknown>;
+  const provider: ProviderMode = credential.provider === "anthropic" || credential.provider === "openai"
+    ? credential.provider
+    : "gateway";
+  const discovered = Array.isArray(credential.model_catalog_json) ? credential.model_catalog_json : [];
+  const enabled = Array.isArray(meta.enabled_models)
+    ? meta.enabled_models.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+  const selectable = modelIds(credential);
+  const defaultModel = typeof meta.default_model === "string" && meta.default_model.trim()
+    ? meta.default_model.trim()
+    : selectable[0] ?? "";
+  const mode: ModelSelectionMode = meta.model_selection_mode === "allowlist"
+    ? "allowlist"
+    : "all_discovered";
+  const headers = settings.headers && typeof settings.headers === "object" && !Array.isArray(settings.headers)
+    ? formatJsonObject(settings.headers as Record<string, unknown>)
+    : "";
+  const contextVal = typeof meta.context_window_tokens === "number"
+    ? String(meta.context_window_tokens)
+    : typeof settings.context_window_tokens === "number"
+      ? String(settings.context_window_tokens)
+      : "";
+  const reasoning = typeof meta.reasoning === "string"
+    ? meta.reasoning
+    : typeof settings.reasoning === "string"
+      ? settings.reasoning
+      : "";
+  return {
+    name: credential.name,
+    provider,
+    secret: "",
+    baseUrl: resolveCredentialBaseUrl(credential),
+    defaultModel,
+    modelSelectionMode: mode,
+    enabledModels: enabled.length > 0 ? enabled : selectable,
+    discoveredModels: sortModelsWithGroupsFirst(discovered, defaultModel),
+    gatewayVendor: meta.gateway_vendor === "magpie" ? "magpie" : meta.gateway_vendor === "generic" ? "generic" : undefined,
+    gatewayVersion: typeof meta.gateway_version === "string" ? meta.gateway_version : null,
+    probeStatus: null,
+    maxConcurrent: typeof meta.max_concurrent === "number" ? String(meta.max_concurrent) : "",
+    modelConcurrency: modelConcurrencyDraftFromMetadata(meta),
+    wireProtocol: typeof meta.wire_protocol === "string" ? meta.wire_protocol : "",
+    contextWindowTokens: contextVal,
+    reasoning,
+    customHeadersJson: headers,
+    projectId: credential.project_id ?? "",
+  };
+}
+
+function buildPayloadFromDraft(draft: CredentialDraft): {
+  metadata: Record<string, unknown>;
+  settingsConfig: Record<string, unknown>;
+} {
+  const baseUrl = draft.baseUrl.trim().replace(/\/+$/u, "");
+  const maxConcurrent = parseCredentialConcurrency(draft.maxConcurrent);
+  const allKnownModels = sortModelsWithGroupsFirst([
+    ...draft.discoveredModels,
+    ...draft.enabledModels,
+    draft.defaultModel,
+  ]);
+  const modelConcurrency = parseModelConcurrencyDraft(draft.modelConcurrency, allKnownModels);
+  const contextWindowTokens = parseContextWindowTokens(draft.contextWindowTokens);
+  const headersValidation = validateJsonObjectText(draft.customHeadersJson);
+  if (!headersValidation.ok) throw new Error(`自定义请求头 JSON 格式无效：${headersValidation.error}`);
+
+  const metadata: Record<string, unknown> = {
+    ...(baseUrl ? { base_url: baseUrl } : {}),
+    model_selection_mode: draft.modelSelectionMode,
+    ...(draft.defaultModel.trim() ? { default_model: draft.defaultModel.trim() } : {}),
+    ...(draft.modelSelectionMode === "allowlist" && draft.enabledModels.length > 0
+      ? { enabled_models: draft.enabledModels }
+      : {}),
+    ...(draft.gatewayVendor ? { gateway_vendor: draft.gatewayVendor } : {}),
+    ...(draft.gatewayVersion ? { gateway_version: draft.gatewayVersion } : {}),
+    ...(maxConcurrent == null ? {} : { max_concurrent: maxConcurrent }),
+    ...(modelConcurrency == null ? {} : { model_concurrency: modelConcurrency }),
+    ...(draft.provider === "openai" && draft.wireProtocol ? { wire_protocol: draft.wireProtocol } : {}),
+    ...(draft.reasoning.trim() ? { reasoning: draft.reasoning.trim() } : {}),
+    ...(contextWindowTokens == null ? {} : { context_window_tokens: contextWindowTokens }),
+  };
+
+  const settingsConfig: Record<string, unknown> = {};
+  if (!headersValidation.empty && Object.keys(headersValidation.value).length > 0) {
+    settingsConfig.headers = headersValidation.value;
+  }
+  return { metadata, settingsConfig };
+}
 
 export function ProviderAccountFlow({
   credentials,
@@ -65,325 +201,232 @@ export function ProviderAccountFlow({
 }) {
   const confirm = useConfirmDialog();
   const [catalog, setCatalog] = useState<ProviderAccountCatalogItemView[]>([]);
-  const [selectedCredentialId, setSelectedCredentialId] = useState("");
   const [actorProjectId, setActorProjectId] = useState<string | null>(null);
-  const [repairProvider, setRepairProvider] = useState("");
-  const [busy, setBusy] = useState(false);
   const [projectReferences, setProjectReferences] = useState<CredentialImpact["project_references"] | null>(null);
-  const [testing, setTesting] = useState(false);
-  const [createName, setCreateName] = useState("");
-  const [createProvider, setCreateProvider] = useState("");
-  const [createSecret, setCreateSecret] = useState("");
-  const [createBaseUrl, setCreateBaseUrl] = useState("");
-  const [createMaxConcurrent, setCreateMaxConcurrent] = useState("");
-  const [createAgentCli, setCreateAgentCli] = useState<CurrentAgentCli>("claude-code");
-  const [createSettingsJson, setCreateSettingsJson] = useState("");
-  const [createTomlText, setCreateTomlText] = useState("");
-  const [createAuthJson, setCreateAuthJson] = useState("");
-  const [createContextWindowTokens, setCreateContextWindowTokens] = useState("");
-  const [createReasoning, setCreateReasoning] = useState("");
-  const [createModelId, setCreateModelId] = useState("");
-  const [createProjectId, setCreateProjectId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [syncingId, setSyncingId] = useState("");
   const [showCreate, setShowCreate] = useState(false);
-  const [editingCredentialId, setEditingCredentialId] = useState("");
-  const [editName, setEditName] = useState("");
-  const [editProvider, setEditProvider] = useState("");
-  const [editAgentCli, setEditAgentCli] = useState<AgentCli>("claude-code");
-  const [editProjectId, setEditProjectId] = useState("");
-  const [editSettingsJson, setEditSettingsJson] = useState("");
-  const [editTomlText, setEditTomlText] = useState("");
-  const [editAuthJson, setEditAuthJson] = useState("");
-  const [editContextWindowTokens, setEditContextWindowTokens] = useState("");
-  const [editReasoning, setEditReasoning] = useState("");
-  const [editModelId, setEditModelId] = useState("");
-  const [editApiKey, setEditApiKey] = useState("");
-  const [editBaseUrl, setEditBaseUrl] = useState("");
-  const [editMaxConcurrent, setEditMaxConcurrent] = useState("");
-  const [editModelConcurrency, setEditModelConcurrency] = useState<ModelConcurrencyDraftRow[]>([]);
-  const [createModelConcurrency, setCreateModelConcurrency] = useState<ModelConcurrencyDraftRow[]>([]);
-  const [editOriginalSettings, setEditOriginalSettings] = useState<Record<string, unknown> | null>(null);
-  const [editOriginalAgentCli, setEditOriginalAgentCli] = useState<AgentCli | null>(null);
+  const [editingId, setEditingId] = useState("");
+  const [createDraft, setCreateDraft] = useState<CredentialDraft>(() => emptyDraft(""));
+  const [editDraft, setEditDraft] = useState<CredentialDraft>(() => emptyDraft(""));
 
-  const selectedCredential = credentials.find((credential) => credential.id === selectedCredentialId) ?? null;
-  const editingCredential = credentials.find((credential) => credential.id === editingCredentialId) ?? null;
-  const models = useMemo(() => modelIds(selectedCredential), [selectedCredential]);
-  const currentCatalog = useMemo(() => rawModelCatalog(selectedCredential), [selectedCredential]);
-  const createModels = useMemo(() => {
-    try {
-      const raw = createSettingsJson.trim();
-      if (!raw) return [] as string[];
-      // Draft may be JSON object or YAML/text; extractor accepts parsed object or null.
-      const parsed = raw.startsWith("{") ? JSON.parse(raw) as Record<string, unknown> : null;
-      return extractModelsFromSettingsClient(parsed);
-    } catch {
-      return [] as string[];
-    }
-  }, [createSettingsJson]);
-  const createCatalog = catalog.find((item) => item.provider === createProvider) ?? null;
+  const llmCredentials = credentials.filter((c) => c.kind === "llm_provider");
+  const isEmpty = llmCredentials.length === 0;
+  const createVisible = showCreate || isEmpty;
+
+  const { flash, clear, message, kind } = useOperationFeedback(actorProjectId ?? "global-providers");
 
   useEffect(() => {
-    api.authMe().then((me) => setActorProjectId(me.actor?.project_id ?? null)).catch(() => setActorProjectId(null));
+    api.authMe().then((me) => {
+      const pid = me.actor?.project_id ?? null;
+      setActorProjectId(pid);
+      setCreateDraft((prev) => ({ ...prev, projectId: pid ?? prev.projectId }));
+    }).catch(() => setActorProjectId(null));
     api.credentialProviders().then(setCatalog).catch(() => {});
   }, []);
 
-  const { flash, clear, message, kind } = useOperationFeedback(actorProjectId ?? "global-providers");
-  useEffect(() => { setProjectReferences(null); }, [selectedCredentialId, actorProjectId]);
-
-  useEffect(() => {
-    if (!createProvider) {
-      const firstProvider = catalog.find((item) => item.kind === "llm_provider");
-      if (firstProvider) setCreateProvider(firstProvider.provider);
+  const probeCreateDraft = async () => {
+    clear();
+    const secret = effectiveEditorSecret(createDraft.secret);
+    if (!secret) {
+      flash("请先填写密钥再测试连接。", "error");
+      return;
     }
-  }, [catalog, createProvider]);
-
-  useEffect(() => { setCreateProjectId(actorProjectId ?? ""); }, [actorProjectId]);
-
-  useEffect(() => {
-    if (!selectedCredentialId && credentials.length > 0) {
-      setSelectedCredentialId(credentials.find((credential) => credential.kind === "llm_provider")?.id ?? credentials[0].id);
+    const baseUrl = createDraft.baseUrl.trim().replace(/\/+$/u, "");
+    if (createDraft.provider === "gateway" && !baseUrl) {
+      flash("请先填写网关地址（例如 http://127.0.0.1:3425）。", "error");
+      return;
     }
-  }, [credentials, selectedCredentialId]);
-
-  useEffect(() => {
-    if (!selectedCredential) return;
-    setRepairProvider(selectedCredential.provider_valid === false ? "" : selectedCredential.provider);
-  }, [selectedCredentialId]);
-
-  const loadEditorFromCredential = (credential: ProviderCredential) => {
-    const settings = credential.settings_config_json ?? {};
-    const cli = (credential.agent_cli as AgentCli | null) ?? "claude-code";
-    const savedApiKey = extractSecretFromSettings(settings);
-    setEditOriginalSettings(settings);
-    setEditOriginalAgentCli(cli);
-    setEditName(credential.name);
-    setEditProvider(credential.provider);
-    setEditAgentCli(cli);
-    setEditProjectId(credential.project_id ?? "");
-    setEditContextWindowTokens(extractContextWindowTokens(settings));
-    setEditReasoning(extractProviderReasoning(settings));
-    // #749: prefill the structured model field from the saved native config.
-    setEditModelId(editorModelTextFromSettings(settings, cli));
-    const metadata = credential.public_metadata_json ?? {};
-    setEditMaxConcurrent(typeof metadata.max_concurrent === "number" ? String(metadata.max_concurrent) : "");
-    setEditModelConcurrency(modelConcurrencyDraftFromMetadata(metadata));
-    // #689: hydrate plaintext API Key for eye-button reveal; empty field still means "do not change".
-    if (cli === "codex") {
-      const auth = settings.auth && typeof settings.auth === "object" && !Array.isArray(settings.auth)
-        ? settings.auth as Record<string, unknown>
-        : {};
-      setEditAuthJson(Object.keys(auth).length > 0 ? formatJsonObject(auth) : "");
-      setEditTomlText(typeof settings.config === "string" ? settings.config : "");
-      setEditSettingsJson("");
-      setEditApiKey(savedApiKey);
-      setEditBaseUrl(resolveCredentialBaseUrl(credential));
-    } else if (cli === "dsh") {
-      setEditSettingsJson(typeof settings.config === "string" ? settings.config : "");
-      setEditTomlText("");
-      setEditAuthJson("");
-      setEditApiKey(savedApiKey);
-      setEditBaseUrl(resolveCredentialBaseUrl(credential));
-    } else if (cli === "pi") {
-      setEditSettingsJson(
-        typeof settings.config === "string" && settings.config.trim()
-          ? settings.config
-          : Object.keys(settings).length > 0
-            ? formatJsonObject(settings)
-            : "",
-      );
-      setEditTomlText("");
-      setEditAuthJson("");
-      setEditApiKey(savedApiKey);
-      setEditBaseUrl(resolveCredentialBaseUrl(credential));
-    } else {
-      setEditSettingsJson(Object.keys(settings).length > 0 ? formatJsonObject(settings) : "");
-      setEditTomlText("");
-      setEditAuthJson("");
-      setEditApiKey(savedApiKey);
-      setEditBaseUrl(resolveCredentialBaseUrl(credential));
+    setProbing(true);
+    try {
+      const result = await api.credentialModelsPreview({
+        provider: createDraft.provider,
+        secret,
+        ...(baseUrl ? { base_url: baseUrl } : {}),
+      });
+      const ok = result.state === "verified";
+      const sorted = sortModelsWithGroupsFirst(result.models ?? []);
+      const firstGroup = sorted.find((id) => isMagpieRoutingGroup(id));
+      const suggestedModel = firstGroup ?? sorted[0] ?? "";
+      setCreateDraft((prev) => ({
+        ...prev,
+        name: prev.name.trim() || suggestNameFromProbe(baseUrl, result.gateway_vendor, prev.provider),
+        discoveredModels: sorted,
+        enabledModels: prev.enabledModels.length > 0 ? prev.enabledModels : sorted,
+        defaultModel: prev.defaultModel.trim() || suggestedModel,
+        gatewayVendor: result.gateway_vendor ?? prev.gatewayVendor,
+        gatewayVersion: result.gateway_version ?? prev.gatewayVersion,
+        probeStatus: {
+          ok,
+          vendor: result.gateway_vendor,
+          version: result.gateway_version,
+          message: ok
+            ? `已拉取 ${sorted.length} 个模型${firstGroup ? `，推荐路由组：${firstGroup}` : ""}`
+            : (result.detail ?? "无法获取模型目录，请检查网关地址与密钥"),
+        },
+      }));
+      if (!ok) flash(result.detail ?? "连接探测失败，请检查地址与密钥。", "error");
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setCreateDraft((prev) => ({ ...prev, probeStatus: { ok: false, message: msg } }));
+      flash(msg, "error");
+    } finally {
+      setProbing(false);
     }
   };
 
-  const openEditCredential = (credential: ProviderCredential) => {
-    setSelectedCredentialId(credential.id);
-    setShowCreate(false);
-    if (editingCredentialId === credential.id) {
-      setEditingCredentialId("");
-      return;
+  const probeEditDraft = async (credential: ProviderCredential) => {
+    clear();
+    const newSecret = effectiveEditorSecret(editDraft.secret);
+    const baseUrl = editDraft.baseUrl.trim().replace(/\/+$/u, "");
+    setProbing(true);
+    try {
+      const result = newSecret
+        ? await api.credentialModelsPreview({
+          provider: editDraft.provider,
+          secret: newSecret,
+          ...(baseUrl ? { base_url: baseUrl } : {}),
+        })
+        : await api.credentialModels(credential.id);
+      const ok = result.state === "verified";
+      const sorted = sortModelsWithGroupsFirst(result.models ?? [], editDraft.defaultModel);
+      setEditDraft((prev) => ({
+        ...prev,
+        discoveredModels: sorted,
+        gatewayVendor: result.gateway_vendor ?? prev.gatewayVendor,
+        gatewayVersion: result.gateway_version ?? prev.gatewayVersion,
+        probeStatus: {
+          ok,
+          vendor: result.gateway_vendor,
+          version: result.gateway_version,
+          message: ok
+            ? `已同步 ${sorted.length} 个模型`
+            : (result.detail ?? "同步失败，请检查连接或密钥"),
+        },
+      }));
+      if (!newSecret) onChanged();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setEditDraft((prev) => ({ ...prev, probeStatus: { ok: false, message: msg } }));
+      flash(msg, "error");
+    } finally {
+      setProbing(false);
     }
-    loadEditorFromCredential(credential);
-    setEditingCredentialId(credential.id);
   };
 
   const createAccount = async () => {
     clear();
     setProjectReferences(null);
-    if (actorProjectId && createProjectId !== actorProjectId) {
-      flash("项目作用域账号只能在本项目内创建 Provider 账号。", "error");
-      return;
-    }
-    const built = buildSettingsConfigFromEditor({
-      agentCli: createAgentCli,
-      settingsJson: createSettingsJson,
-      tomlText: createTomlText,
-      authJson: createAuthJson,
-      secret: createSecret,
-      baseUrl: createBaseUrl,
-      provider: createProvider,
-      ...editorModelPatch(createAgentCli, createModelId),
-      contextWindowTokens: createContextWindowTokens,
-      reasoning: createReasoning,
-      allowEmptyDefault: true,
-    });
-    if (!built.ok) {
-      flash(built.error, "error");
-      return;
-    }
-    const secret = effectiveEditorSecret(createSecret) || effectiveEditorSecret(extractSecretFromSettings(built.settings));
+    const secret = effectiveEditorSecret(createDraft.secret);
     if (!secret) {
-      flash("请填写 API Key，或直接粘贴含密钥的完整 settingsConfig（如 ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY）。", "error");
+      flash("请填写网关密钥或 API Key。", "error");
       return;
     }
-    const baseUrl = (createBaseUrl.trim() || extractBaseUrlFromSettingsClient(built.settings)).replace(/\/+$/u, "");
-    let maxConcurrent: number | null;
-    let modelConcurrency: Record<string, number> | null;
+    if (actorProjectId && createDraft.projectId && createDraft.projectId !== actorProjectId) {
+      flash("项目作用域账号只能在本项目内创建 Provider 凭据。", "error");
+      return;
+    }
+    let payload: { metadata: Record<string, unknown>; settingsConfig: Record<string, unknown> };
     try {
-      maxConcurrent = parseCredentialConcurrency(createMaxConcurrent);
-      modelConcurrency = parseModelConcurrencyDraft(createModelConcurrency, createModels);
-    } catch (e) { flash(e instanceof Error ? e.message : String(e), "error"); return; }
+      payload = buildPayloadFromDraft(createDraft);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : String(error), "error");
+      return;
+    }
     setBusy(true);
     try {
       const created = await api.createCredential({
-        name: createName.trim(),
+        name: createDraft.name.trim() || suggestNameFromProbe(createDraft.baseUrl, createDraft.gatewayVendor, createDraft.provider),
         kind: "llm_provider",
-        provider: createProvider,
+        provider: createDraft.provider,
         secret,
-        project_id: actorProjectId ?? (createProjectId || null),
-        metadata: {
-          ...(createCatalog?.supports_base_url && baseUrl ? { base_url: baseUrl } : {}),
-          ...(maxConcurrent == null ? {} : { max_concurrent: maxConcurrent }),
-          ...(modelConcurrency == null ? {} : { model_concurrency: modelConcurrency }),
-        },
-        agent_cli: createAgentCli,
-        settings_config: built.settings,
+        project_id: actorProjectId ?? (createDraft.projectId || null),
+        agent_cli: null,
+        metadata: payload.metadata,
+        settings_config: payload.settingsConfig,
         meta: {},
       });
-      setCreateSecret("");
-      setCreateName("");
-      setCreateBaseUrl("");
-      setCreateMaxConcurrent("");
-      setCreateModelConcurrency([]);
-      setCreateSettingsJson("");
-      setCreateTomlText("");
-      setCreateAuthJson("");
-      setCreateContextWindowTokens("");
-      setCreateReasoning("");
-      setCreateModelId("");
-      setSelectedCredentialId(created.id);
-      setEditingCredentialId("");
+      setCreateDraft(emptyDraft(actorProjectId ?? ""));
       setShowCreate(false);
       onChanged();
-      flash(built.pastedAsIs
-        ? "配置已原样保存，请重新测试连接。"
-        : "配置已保存，请重新测试连接。");
-      setTesting(true);
+      setSyncingId(created.id);
       try {
         const health = await api.testCredential(created.id);
-        if (!health.ok) {
-          flash(`账号已保存，但连接失败：${health.detail}${health.category ? `（${health.category}）` : ""}。请展开编辑修正后重试。`, "error");
-          return;
+        if (health.ok) {
+          flash(`连接已保存：${health.detail}`);
+        } else {
+          flash(`连接已保存，但探测失败：${health.detail}${health.category ? `（${health.category}）` : ""}`, "error");
         }
       } catch (healthError) {
-        flash(`账号已保存，健康检查失败：${String(healthError)}`, "error");
+        flash(`连接已保存，但自动测试失败：${String(healthError)}`, "error");
       } finally {
-        setTesting(false);
+        setSyncingId("");
         onChanged();
       }
-    } catch (e) {
-      flash(String(e), "error");
+    } catch (error) {
+      flash(String(error), "error");
     } finally {
       setBusy(false);
     }
   };
 
-  const saveEditedConfig = async () => {
-    if (!editingCredential) return;
+  const saveEditAccount = async (credential: ProviderCredential) => {
     clear();
     setProjectReferences(null);
-    if (!isCurrentAgentCli(editAgentCli)) {
-      flash(leftoverAgentCliMigrationHint(editAgentCli), "error");
-      return;
-    }
-    const built = buildSettingsConfigFromEditor({
-      agentCli: editAgentCli,
-      settingsJson: editSettingsJson,
-      tomlText: editTomlText,
-      authJson: editAuthJson,
-      secret: editApiKey,
-      baseUrl: editBaseUrl,
-      provider: editProvider,
-      ...editorModelPatch(
-        editAgentCli,
-        editModelId,
-        editOriginalSettings && editOriginalAgentCli === editAgentCli
-          ? editorModelTextFromSettings(editOriginalSettings, editAgentCli)
-          : undefined,
-      ),
-      contextWindowTokens: editContextWindowTokens,
-      reasoning: editReasoning,
-      allowEmptyDefault: true,
-    });
-    if (!built.ok) {
-      flash(built.error, "error");
-      return;
-    }
-    const settingsToSave = editOriginalSettings && editOriginalAgentCli === editAgentCli
-      ? restoreRedactedSecrets(editOriginalSettings, built.settings) as Record<string, unknown>
-      : built.settings;
-    if (typeof settingsToSave.config === "string" && typeof editOriginalSettings?.config === "string") {
-      settingsToSave.config = restoreRedactedSecretText(editOriginalSettings.config, settingsToSave.config);
-    }
-    const baseUrl = (editBaseUrl.trim() || extractBaseUrlFromSettingsClient(settingsToSave)).replace(/\/+$/u, "");
-    let maxConcurrent: number | null;
-    let modelConcurrency: Record<string, number> | null;
+    let payload: { metadata: Record<string, unknown>; settingsConfig: Record<string, unknown> };
     try {
-      maxConcurrent = parseCredentialConcurrency(editMaxConcurrent);
-      modelConcurrency = parseModelConcurrencyDraft(editModelConcurrency, modelIds(editingCredential));
-    } catch (e) { flash(e instanceof Error ? e.message : String(e), "error"); return; }
+      payload = buildPayloadFromDraft(editDraft);
+    } catch (error) {
+      flash(error instanceof Error ? error.message : String(error), "error");
+      return;
+    }
     setBusy(true);
     try {
-      const existingMeta = editingCredential.public_metadata_json ?? {};
-      const metadata = { ...existingMeta };
-      if (baseUrl) metadata.base_url = baseUrl;
-      else delete metadata.base_url;
-      if (maxConcurrent == null) delete metadata.max_concurrent;
-      else metadata.max_concurrent = maxConcurrent;
-      if (modelConcurrency == null) delete metadata.model_concurrency;
-      else metadata.model_concurrency = modelConcurrency;
-      await api.updateCredential(editingCredential.id, {
-        name: editName.trim() || editingCredential.name,
-        provider: editProvider,
-        agent_cli: editAgentCli,
-        settings_config: settingsToSave,
-        metadata,
+      await api.updateCredential(credential.id, {
+        name: editDraft.name.trim() || credential.name,
+        provider: editDraft.provider,
+        agent_cli: null,
+        metadata: payload.metadata,
+        settings_config: payload.settingsConfig,
       });
-      const rotatedSecret = effectiveEditorSecret(editApiKey);
-      const previousSecret = editOriginalSettings ? extractSecretFromSettings(editOriginalSettings) : "";
-      // Empty / unchanged plaintext must not bump key_version (#689 empty-means-unchanged).
-      if (rotatedSecret && rotatedSecret !== previousSecret) {
-        await api.rotateCredential(editingCredential.id, rotatedSecret);
+      const newSecret = effectiveEditorSecret(editDraft.secret);
+      if (newSecret) {
+        await api.rotateCredential(credential.id, newSecret);
       }
-      flash(built.pastedAsIs
-        ? "配置已原样保存，请重新测试连接。"
-        : "配置已保存，请重新测试连接。");
-      setEditingCredentialId("");
-      setEditOriginalSettings(null);
-      setEditOriginalAgentCli(null);
-      setSelectedCredentialId(editingCredential.id);
+      setEditingId("");
       onChanged();
-    } catch (e) {
-      flash(String(e), "error");
+      setSyncingId(credential.id);
+      try {
+        const health = await api.testCredential(credential.id);
+        if (health.ok) flash(`修改已保存：${health.detail}`);
+        else flash(`修改已保存，但连接探测失败：${health.detail}`, "error");
+      } catch {
+        flash("修改已保存。");
+      } finally {
+        setSyncingId("");
+        onChanged();
+      }
+    } catch (error) {
+      flash(String(error), "error");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const syncCredential = async (credential: ProviderCredential) => {
+    clear();
+    setProjectReferences(null);
+    setSyncingId(credential.id);
+    try {
+      const result = await api.testCredential(credential.id);
+      if (result.ok) flash(`同步完成：${result.detail}`);
+      else flash(`连接失败：${result.detail}${result.category ? `（${result.category}）` : ""}`, "error");
+      onChanged();
+    } catch (error) {
+      flash(String(error), "error");
+    } finally {
+      setSyncingId("");
     }
   };
 
@@ -405,367 +448,280 @@ export function ProviderAccountFlow({
         flash(`无法删除「${credential.name}」：仍有 ${activeScans} 个进行中的镜像准入扫描引用该凭据。`, "error");
         return;
       }
-      // Project references block deletion even when no Job is running.
       const projectRefs = liveImpact.project_references.items;
       const projectRefCount = liveImpact.project_references.count;
       if (projectRefCount > 0) {
         setProjectReferences(liveImpact.project_references);
         const names = projectRefs
           .slice(0, 3)
-          .map((ref) => `${ref.project_name ?? ref.project_id}${ref.default ? "（缺省账号）" : "（启用账号）"}`)
+          .map((ref) => `${ref.project_name ?? ref.project_id}${ref.default ? "（默认凭据）" : "（启用凭据）"}`)
           .join("、");
         flash(
-          `无法删除「${credential.name}」：${projectRefCount} 个可见项目仍引用该账号（${names}`
-          + `${projectRefCount > 3 ? " 等" : ""}）。请先在项目 Agent 设置里移除或替换引用，再删除；`
-          + `如需禁用所有账号，保留显式空白名单，不要删除白名单键扩大授权。`, "error",
+          `无法删除「${credential.name}」：${projectRefCount} 个可见项目仍引用该凭据（${names}`
+          + `${projectRefCount > 3 ? " 等" : ""}）。请先在项目 Agent 设置中移除或替换引用，再删除；`
+          + `如需禁用全部凭据，保留显式空白名单，不要删除白名单键扩大授权。`,
+          "error",
         );
         return;
       }
       const historical = liveImpact.jobs.terminal_historical.count;
       const confirmed = await confirm({
-        title: `删除账号 ${credential.name}？`,
+        title: `删除连接「${credential.name}」？`,
         description: [
-          "将永久删除该 Provider 账号及其加密密钥，不可撤销。",
+          "将永久删除该 Provider 凭据及其加密密钥，不可撤销。",
           recoverable > 0 ? `有 ${recoverable} 条可恢复历史，删除后不能再按原快照 resume。` : "",
           historical > 0 ? `${historical} 条历史 Job 快照会保留，不会被改写。` : "",
         ].filter(Boolean).join("\n"),
-        confirmLabel: "删除账号",
+        confirmLabel: "删除连接",
         tone: "danger",
       });
       if (!confirmed) return;
       await api.deleteCredential(credential.id);
-      if (selectedCredentialId === credential.id) setSelectedCredentialId("");
-      if (editingCredentialId === credential.id) setEditingCredentialId("");
-      flash(`已删除账号「${credential.name}」。`);
+      if (editingId === credential.id) setEditingId("");
+      flash(`已删除「${credential.name}」。`);
       onChanged();
-    } catch (e) {
-      flash(String(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const testConnection = async () => {
-    if (!selectedCredential) return;
-    clear();
-    setProjectReferences(null);
-    setTesting(true);
-    try {
-      const result = await api.testCredential(selectedCredential.id);
-      if (result.ok) flash(`连接正常：${result.detail}`);
-      else flash(`连接失败：${result.detail}${result.category ? `（${result.category}）` : ""}。请修复后再次测试。`, "error");
-      onChanged();
-    } catch (e) {
-      flash(String(e), "error");
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  const repair = async () => {
-    if (!selectedCredential || !repairProvider) return;
-    clear();
-    setProjectReferences(null);
-    setBusy(true);
-    try {
-      await api.updateCredential(selectedCredential.id, { provider: repairProvider });
-      flash("Provider 映射已修复。原始遗留值不会展示或回传。");
-      onChanged();
-    } catch (e) {
-      flash(String(e), "error");
+    } catch (error) {
+      flash(String(error), "error");
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <section className="provider-flow-shell" aria-label="Provider 账号管理">
-      <div className="provider-flow-head">
+    <section className="provider-page" aria-label="Provider 连接管理">
+      <div className="provider-page-header">
         <div>
-          <div className="provider-flow-eyebrow"><LockKey size={13} weight="bold" /> 凭据资产 / 账号管理</div>
+          <h2 className="provider-page-title">模型网关与 Provider</h2>
+          <p className="provider-page-subtitle">
+            推荐使用 Magpie 统一网关：填写一次网关地址、密钥与路由组 ID，Claude Code、Pi 与 DSH 即可共享全部模型。
+          </p>
         </div>
+        {!isEmpty && (
+          <button
+            type="button"
+            className="primary-button !min-h-[38px] !px-4"
+            onClick={() => {
+              setEditingId("");
+              setShowCreate((prev) => !prev);
+            }}
+          >
+            <Plus size={15} />
+            <span>{showCreate ? "收起新建" : "添加连接"}</span>
+          </button>
+        )}
       </div>
 
       <FeedbackNotice message={message} kind={kind} onDismiss={() => { clear(); setProjectReferences(null); }} />
       {projectReferences && <ProjectCredentialRepairLinks references={projectReferences} />}
 
-      <div className="provider-flow-grid">
-        <div className="provider-flow-card provider-flow-account-card">
-          <div className="provider-flow-card-kicker">账号列表</div>
-          <div className="provider-flow-account-label-row">
-            <label className="provider-flow-label">已保存的 Provider 账号</label>
-            <button
-              type="button"
-              className="provider-flow-inline-action"
-              onClick={() => {
-                setEditingCredentialId("");
-                setShowCreate((value) => !value);
-              }}
-            >
-              {showCreate ? "收起添加表单" : "添加账号"}
-            </button>
-          </div>
-
-          {showCreate && (
-            <>
-            <CredentialConfigEditor
-              mode="create"
-              name={createName}
-              onNameChange={setCreateName}
-              provider={createProvider}
-              onProviderChange={setCreateProvider}
-              agentCli={createAgentCli}
-              onAgentCliChange={setCreateAgentCli}
-              projectId={createProjectId}
-              onProjectIdChange={setCreateProjectId}
-              projects={projects}
-              actorProjectId={actorProjectId}
-              providerCatalog={catalog}
-              secret={createSecret}
-              onSecretChange={setCreateSecret}
-              baseUrl={createBaseUrl}
-              onBaseUrlChange={setCreateBaseUrl}
-              maxConcurrent={createMaxConcurrent}
-              onMaxConcurrentChange={setCreateMaxConcurrent}
-              settingsJson={createSettingsJson}
-              onSettingsJsonChange={setCreateSettingsJson}
-              tomlText={createTomlText}
-              onTomlTextChange={setCreateTomlText}
-              authJson={createAuthJson}
-              onAuthJsonChange={setCreateAuthJson}
-              contextWindowTokens={createContextWindowTokens}
-              onContextWindowTokensChange={setCreateContextWindowTokens}
-              reasoning={createReasoning}
-              onReasoningChange={setCreateReasoning}
-              modelId={createModelId}
-              onModelIdChange={setCreateModelId}
-              modelOptions={createModels}
-              onNotice={(message) => { setProjectReferences(null); flash(message); }}
-              onError={(message) => { setProjectReferences(null); if (message) flash(message, "error"); else clear(); }}
-              onSubmit={createAccount}
-              onCancel={() => setShowCreate(false)}
-              busy={busy}
-              submitLabel="保存配置并添加账号"
-            />
-            <div className="mt-3">
-              <ModelConcurrencyFields
-                rows={createModelConcurrency}
-                modelOptions={createModels}
-                onChange={setCreateModelConcurrency}
-              />
+      {createVisible && (
+        <div className="provider-surface">
+          <div className="provider-surface-head">
+            <div>
+              <h3>{isEmpty ? "连接模型网关" : "添加新连接"}</h3>
+              <p>填写网关地址与密钥后点击「连接并拉取模型」，即可选择 Magpie 路由组或模型 ID。</p>
             </div>
-            </>
-          )}
+          </div>
+          <CredentialConfigEditor
+            mode="create"
+            name={createDraft.name}
+            onNameChange={(name) => setCreateDraft((prev) => ({ ...prev, name }))}
+            provider={createDraft.provider}
+            onProviderChange={(provider) => setCreateDraft((prev) => ({ ...prev, provider, probeStatus: null }))}
+            projectId={createDraft.projectId}
+            onProjectIdChange={(projectId) => setCreateDraft((prev) => ({ ...prev, projectId }))}
+            projects={projects}
+            actorProjectId={actorProjectId}
+            providerCatalog={catalog}
+            secret={createDraft.secret}
+            onSecretChange={(secret) => setCreateDraft((prev) => ({ ...prev, secret }))}
+            baseUrl={createDraft.baseUrl}
+            onBaseUrlChange={(baseUrl) => setCreateDraft((prev) => ({ ...prev, baseUrl }))}
+            defaultModel={createDraft.defaultModel}
+            onDefaultModelChange={(defaultModel) => setCreateDraft((prev) => ({ ...prev, defaultModel }))}
+            modelSelectionMode={createDraft.modelSelectionMode}
+            onModelSelectionModeChange={(modelSelectionMode) => setCreateDraft((prev) => ({ ...prev, modelSelectionMode }))}
+            enabledModels={createDraft.enabledModels}
+            onEnabledModelsChange={(enabledModels) => setCreateDraft((prev) => ({ ...prev, enabledModels }))}
+            discoveredModels={createDraft.discoveredModels}
+            probeStatus={createDraft.probeStatus}
+            probing={probing}
+            onProbe={() => void probeCreateDraft()}
+            maxConcurrent={createDraft.maxConcurrent}
+            onMaxConcurrentChange={(maxConcurrent) => setCreateDraft((prev) => ({ ...prev, maxConcurrent }))}
+            modelConcurrency={createDraft.modelConcurrency}
+            onModelConcurrencyChange={(modelConcurrency) => setCreateDraft((prev) => ({ ...prev, modelConcurrency }))}
+            wireProtocol={createDraft.wireProtocol}
+            onWireProtocolChange={(wireProtocol) => setCreateDraft((prev) => ({ ...prev, wireProtocol }))}
+            contextWindowTokens={createDraft.contextWindowTokens}
+            onContextWindowTokensChange={(contextWindowTokens) => setCreateDraft((prev) => ({ ...prev, contextWindowTokens }))}
+            reasoning={createDraft.reasoning}
+            onReasoningChange={(reasoning) => setCreateDraft((prev) => ({ ...prev, reasoning }))}
+            customHeadersJson={createDraft.customHeadersJson}
+            onCustomHeadersJsonChange={(customHeadersJson) => setCreateDraft((prev) => ({ ...prev, customHeadersJson }))}
+            onSubmit={() => void createAccount()}
+            onCancel={isEmpty ? undefined : () => setShowCreate(false)}
+            busy={busy}
+            submitLabel="保存并测试连接"
+          />
+        </div>
+      )}
 
-          <div className="provider-flow-credential-list" role="list">
-            {credentials.length === 0 && (
-              <div className="provider-flow-empty">暂无账号。点右上角「添加账号」创建。</div>
-            )}
-            {credentials.map((credential) => {
-              const selected = selectedCredentialId === credential.id;
-              const editing = editingCredentialId === credential.id;
-              const sameLast4Count = sameLast4CredentialCount(credential, credentials);
+      {llmCredentials.length > 0 && (
+        <div className="provider-surface">
+          <div className="provider-surface-head">
+            <div>
+              <h3>已保存的连接（{llmCredentials.length}）</h3>
+              <p>所有沙箱任务均经 DeepSonar Model Gateway 转发，密钥仅在服务端加密使用。</p>
+            </div>
+          </div>
+          <div className="provider-list" role="list">
+            {llmCredentials.map((credential) => {
+              const editing = editingId === credential.id;
+              const syncing = syncingId === credential.id;
+              const clis = compatibleClisForCredentialView(credential);
+              const models = modelIds(credential);
+              const meta = (credential.public_metadata_json ?? {}) as Record<string, unknown>;
+              const defaultModel = typeof meta.default_model === "string" && meta.default_model.trim()
+                ? meta.default_model.trim()
+                : models[0] ?? "";
+              const sameLast4Count = sameLast4CredentialCount(credential, llmCredentials);
               const projectName = credential.project_id
                 ? projects.find((project) => project.id === credential.project_id)?.name ?? `#${credential.project_id.slice(0, 8)}`
                 : null;
               return (
-                <div
-                  key={credential.id}
-                  role="listitem"
-                  className={`provider-flow-credential-row ${selected ? "is-selected" : ""}${editing ? " is-editing" : ""}`}
-                >
-                  <button
-                    type="button"
-                    className="provider-flow-credential-main"
-                    onClick={() => {
-                      setSelectedCredentialId(credential.id);
-                      if (editingCredentialId && editingCredentialId !== credential.id) setEditingCredentialId("");
-                    }}
-                  >
-                    <span className={`provider-health-dot ${credential.health?.status ?? "unknown"}`} />
-                    <span className="provider-flow-credential-title">
-                      <strong>{credential.name}</strong>
-                      <small>
-                        {credential.provider_valid === false
-                          ? "映射待修复"
-                          : providerProtocolLabel(credential.provider, (credential.agent_cli as AgentCli | null) ?? "claude-code", catalog)}
-                        {credential.agent_cli
-                          ? ` · ${CLI_LABEL[credential.agent_cli] ?? credential.agent_cli}`
-                          : " · CLI 未设置"}
-                        {credential.scope === "project" ? ` · 项目 ${projectName}` : " · 全局"}
-                        {` · #${credential.id.slice(0, 8)}`}
-                      </small>
-                    </span>
-                    <span className="provider-flow-credential-meta">
-                      连接 {healthStatusLabel(credential.health?.status)} · 占用 {formatActiveConcurrencyQuota(credential)} · {credential.agent_cli ? (CLI_LABEL[credential.agent_cli] ?? credential.agent_cli) : "CLI 未设"} · ····{credential.last4}
-                      {sameLast4Count > 1 && ` · ⚠ 同末四位账号 ${sameLast4Count} 个，请核对`}
-                      {credential.agent_cli
-                        ? ` · 该账号只能给 ${CLI_LABEL[credential.agent_cli] ?? credential.agent_cli} 使用`
-                        : " · 该账号尚未绑定 Agent CLI"}
-                    </span>
-                  </button>
-                  <div className="provider-flow-credential-actions">
-                    <button
-                      type="button"
-                      className="secondary-button !min-h-7 !px-2 !text-[10px]"
-                      onClick={async () => {
-                        setSelectedCredentialId(credential.id);
-                        setTesting(true);
-                        clear();
-                        setProjectReferences(null);
-                        try {
-                          const result = await api.testCredential(credential.id);
-                          if (result.ok) flash(`连接正常：${result.detail}`);
-                          else flash(`连接失败：${result.detail}${result.category ? `（${result.category}）` : ""}`, "error");
-                          onChanged();
-                        } catch (e) {
-                          flash(String(e), "error");
-                        } finally {
-                          setTesting(false);
-                        }
-                      }}
-                      disabled={testing}
-                    >
-                      <Plugs size={12} /> 测试
-                    </button>
-                    <button
-                      type="button"
-                      className={`secondary-button !min-h-7 !px-2 !text-[10px] ${editing ? "is-active" : ""}`}
-                      onClick={() => openEditCredential(credential)}
-                    >
-                      <PencilSimple size={12} /> {editing ? "收起" : "编辑"}
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary-button !min-h-7 !px-2 !text-[10px] text-red-300"
-                      onClick={() => void deleteAccount(credential)}
-                      disabled={busy || testing}
-                    >
-                      <Trash size={12} /> 删除
-                    </button>
+                <div key={credential.id} role="listitem" className={`provider-row ${editing ? "is-editing" : ""}`}>
+                  <div className="provider-row-main">
+                    <div className="provider-row-info">
+                      <span
+                        className={`provider-dot ${credential.health?.status ?? "unknown"}`}
+                        aria-label={`连接状态：${healthStatusLabel(credential.health?.status)}`}
+                      />
+                      <div className="provider-row-copy">
+                        <div className="provider-row-title-line">
+                          <strong>{credential.name}</strong>
+                          <span className="provider-badge-pill">{providerDisplayLabel(credential)}</span>
+                          {defaultModel && (
+                            <span className="provider-badge-pill is-muted font-mono">
+                              {defaultModel}{isMagpieRoutingGroup(defaultModel) ? " · 路由组" : ""}
+                            </span>
+                          )}
+                          {credential.scope === "project" && (
+                            <span className="provider-badge-pill is-muted">项目 {projectName}</span>
+                          )}
+                        </div>
+                        <div className="provider-row-meta">
+                          <span>连接：{healthStatusLabel(credential.health?.status)}</span>
+                          <span>可用模型：{models.length} 项</span>
+                          <span>占用：{formatActiveConcurrencyQuota(credential)}</span>
+                          <span className="font-mono">····{credential.last4}</span>
+                          {sameLast4Count > 1 && <span className="text-amber-400">同末四位 {sameLast4Count} 个</span>}
+                          <span className="provider-row-clis" aria-label="兼容 CLI">
+                            {clis.map((cli) => (
+                              <span key={cli} className="inline-flex items-center gap-1">
+                                <CliIcon cli={cli} />
+                                <span>{cli === "claude-code" ? "Claude Code" : cli === "pi" ? "Pi" : "DSH"}</span>
+                              </span>
+                            ))}
+                          </span>
+                        </div>
+                        {credential.health?.status === "error" && credential.health.detail && (
+                          <div className="provider-field-hint text-red-400">{credential.health.detail}</div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="provider-row-actions">
+                      <button
+                        type="button"
+                        className="secondary-button !min-h-[34px] !px-3 !text-[12px]"
+                        onClick={() => void syncCredential(credential)}
+                        disabled={syncing || busy}
+                      >
+                        <ArrowsClockwise size={14} className={syncing ? "animate-spin" : ""} />
+                        <span>{syncing ? "同步中…" : "测试并同步"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button !min-h-[34px] !px-3 !text-[12px]"
+                        onClick={() => {
+                          setShowCreate(false);
+                          setProjectReferences(null);
+                          if (editing) {
+                            setEditingId("");
+                            return;
+                          }
+                          setEditDraft(draftFromCredential(credential));
+                          setEditingId(credential.id);
+                        }}
+                      >
+                        <PencilSimple size={14} />
+                        <span>{editing ? "收起" : "编辑"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button !min-h-[34px] !px-3 !text-[12px] text-red-400"
+                        onClick={() => void deleteAccount(credential)}
+                        disabled={busy || syncing}
+                      >
+                        <Trash size={14} />
+                        <span>删除</span>
+                      </button>
+                    </div>
                   </div>
+
                   {editing && (
-                    <div className="provider-flow-credential-editor">
+                    <div className="provider-row-editor">
                       <CredentialConfigEditor
                         mode="edit"
-                        name={editName}
-                        onNameChange={setEditName}
-                        provider={editProvider}
-                        onProviderChange={setEditProvider}
-                        agentCli={editAgentCli}
-                        onAgentCliChange={setEditAgentCli}
-                        projectId={editProjectId}
-                        onProjectIdChange={setEditProjectId}
+                        name={editDraft.name}
+                        onNameChange={(name) => setEditDraft((prev) => ({ ...prev, name }))}
+                        provider={editDraft.provider}
+                        onProviderChange={(provider) => setEditDraft((prev) => ({ ...prev, provider, probeStatus: null }))}
+                        projectId={editDraft.projectId}
+                        onProjectIdChange={(projectId) => setEditDraft((prev) => ({ ...prev, projectId }))}
                         projects={projects}
                         actorProjectId={actorProjectId}
                         providerCatalog={catalog}
-                        secret={editApiKey}
-                        onSecretChange={setEditApiKey}
-                        baseUrl={editBaseUrl}
-                        onBaseUrlChange={setEditBaseUrl}
-                        maxConcurrent={editMaxConcurrent}
-                        onMaxConcurrentChange={setEditMaxConcurrent}
-                        settingsJson={editSettingsJson}
-                        onSettingsJsonChange={setEditSettingsJson}
-                        tomlText={editTomlText}
-                        onTomlTextChange={setEditTomlText}
-                        authJson={editAuthJson}
-                        onAuthJsonChange={setEditAuthJson}
-                        contextWindowTokens={editContextWindowTokens}
-                        onContextWindowTokensChange={setEditContextWindowTokens}
-                        reasoning={editReasoning}
-                        onReasoningChange={setEditReasoning}
-                        modelId={editModelId}
-                        onModelIdChange={setEditModelId}
-                        initialModelId={editOriginalSettings && editOriginalAgentCli === editAgentCli
-                          ? editorModelTextFromSettings(editOriginalSettings, editAgentCli)
-                          : undefined}
-                        modelOptions={models}
-                        onNotice={(message) => { setProjectReferences(null); flash(message); }}
-                        onError={(message) => { setProjectReferences(null); if (message) flash(message, "error"); else clear(); }}
-                        onSubmit={saveEditedConfig}
-                        onCancel={() => {
-                          setEditingCredentialId("");
-                          setEditOriginalSettings(null);
-                          setEditOriginalAgentCli(null);
-                        }}
+                        secret={editDraft.secret}
+                        onSecretChange={(secret) => setEditDraft((prev) => ({ ...prev, secret }))}
+                        baseUrl={editDraft.baseUrl}
+                        onBaseUrlChange={(baseUrl) => setEditDraft((prev) => ({ ...prev, baseUrl }))}
+                        defaultModel={editDraft.defaultModel}
+                        onDefaultModelChange={(defaultModel) => setEditDraft((prev) => ({ ...prev, defaultModel }))}
+                        modelSelectionMode={editDraft.modelSelectionMode}
+                        onModelSelectionModeChange={(modelSelectionMode) => setEditDraft((prev) => ({ ...prev, modelSelectionMode }))}
+                        enabledModels={editDraft.enabledModels}
+                        onEnabledModelsChange={(enabledModels) => setEditDraft((prev) => ({ ...prev, enabledModels }))}
+                        discoveredModels={editDraft.discoveredModels}
+                        probeStatus={editDraft.probeStatus}
+                        probing={probing}
+                        onProbe={() => void probeEditDraft(credential)}
+                        maxConcurrent={editDraft.maxConcurrent}
+                        onMaxConcurrentChange={(maxConcurrent) => setEditDraft((prev) => ({ ...prev, maxConcurrent }))}
+                        modelConcurrency={editDraft.modelConcurrency}
+                        onModelConcurrencyChange={(modelConcurrency) => setEditDraft((prev) => ({ ...prev, modelConcurrency }))}
+                        wireProtocol={editDraft.wireProtocol}
+                        onWireProtocolChange={(wireProtocol) => setEditDraft((prev) => ({ ...prev, wireProtocol }))}
+                        contextWindowTokens={editDraft.contextWindowTokens}
+                        onContextWindowTokensChange={(contextWindowTokens) => setEditDraft((prev) => ({ ...prev, contextWindowTokens }))}
+                        reasoning={editDraft.reasoning}
+                        onReasoningChange={(reasoning) => setEditDraft((prev) => ({ ...prev, reasoning }))}
+                        customHeadersJson={editDraft.customHeadersJson}
+                        onCustomHeadersJsonChange={(customHeadersJson) => setEditDraft((prev) => ({ ...prev, customHeadersJson }))}
+                        onSubmit={() => void saveEditAccount(credential)}
+                        onCancel={() => setEditingId("")}
                         busy={busy}
-                        submitLabel="保存配置修改"
+                        submitLabel="保存修改"
                       />
-                      <div className="mt-3">
-                        <ModelConcurrencyFields
-                          rows={editModelConcurrency}
-                          modelOptions={modelIds(editingCredential)}
-                          onChange={setEditModelConcurrency}
-                        />
-                      </div>
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
-
-          {selectedCredential && (
-            <div className="provider-flow-health">
-              <span className={`provider-health-dot ${selectedCredential.health?.status ?? "unknown"}`} />
-              <strong>连接 {selectedCredential.provider_valid === false ? "Provider 映射待修复" : healthStatusLabel(selectedCredential.health?.status)}</strong>
-              <span>占用 {formatActiveConcurrencyQuota(selectedCredential)}</span>
-              <span>{selectedCredential.health?.last_tested_at ? `最近测试 ${new Date(selectedCredential.health.last_tested_at).toLocaleString()}` : "尚未测试"}</span>
-              <span>
-                {selectedCredential.agent_cli
-                  ? `该账号只能给 ${CLI_LABEL[selectedCredential.agent_cli] ?? selectedCredential.agent_cli} 使用`
-                  : "该账号尚未绑定 Agent CLI"}
-              </span>
-            </div>
-          )}
-          {selectedCredential && (
-            <div className="provider-flow-account-actions">
-              <button type="button" onClick={testConnection} disabled={testing} className="secondary-button">
-                <Plugs size={13} /> {testing ? "测试中…" : "测试连接"}
-              </button>
-              <button
-                type="button"
-                onClick={() => void deleteAccount(selectedCredential)}
-                disabled={busy || testing}
-                className="secondary-button text-red-300"
-              >
-                <Trash size={13} /> 删除账号
-              </button>
-            </div>
-          )}
-          {selectedCredential?.provider_valid === false && (
-            <div className="provider-flow-repair">
-              <div className="text-[11px] text-amber-300">遗留 Provider 值已隐藏。请选择正确映射以修复。</div>
-              <div className="flex gap-2">
-                <SearchableSelect
-                  value={repairProvider}
-                  onChange={setRepairProvider}
-                  options={[
-                    ...catalog.filter((item) => item.kind === "llm_provider").map((item) => ({
-                      value: item.provider,
-                      label: providerProtocolLabel(item.provider, (selectedCredential.agent_cli as AgentCli | null) ?? "claude-code", catalog),
-                    })),
-                    ...(repairProvider && !catalog.some((item) => item.kind === "llm_provider" && item.provider === repairProvider)
-                      ? [{ value: repairProvider, label: `${repairProvider}（当前 · 不在目录）` }]
-                      : []),
-                  ]}
-                  placeholder="选择 Provider"
-                  ariaLabel="选择 Provider"
-                  className="min-w-0 flex-1"
-                />
-                <button type="button" onClick={repair} disabled={busy || !repairProvider} className="secondary-button px-3">修复映射</button>
-              </div>
-            </div>
-          )}
-          <div className="provider-flow-account-meta">
-            <span><Plugs size={13} /> {selectedCredential?.health?.error_category ?? "无错误类别"}</span>
-            <span>末四位 ····{selectedCredential?.last4 ?? "----"}</span>
-            <span>指纹 {selectedCredential?.fingerprint?.slice(0, 8) ?? "--------"}</span>
-            {currentCatalog.length > 0 && <span>已配置模型 {currentCatalog.length} 个</span>}
-          </div>
         </div>
-      </div>
+      )}
     </section>
   );
 }

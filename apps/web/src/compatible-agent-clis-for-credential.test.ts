@@ -56,8 +56,18 @@ test("claude-code-only credential cannot claim pi compatibility", () => {
   assert.equal(credentialSupportsCli(credential, "pi"), false);
 });
 
-test("missing or invalid agent_cli fail-closes to empty compatibility", () => {
-  assert.deepEqual(compatibleAgentClisForCredential(cred({ agent_cli: null })), []);
+test("CLI-agnostic credentials (agent_cli=null) serve all protocol-compatible CLIs; retired pins fail closed (#1554)", () => {
+  assert.deepEqual(
+    compatibleAgentClisForCredential(cred({ provider: "gateway", agent_cli: null })),
+    ["claude-code", "pi", "dsh"],
+  );
+  assert.deepEqual(
+    compatibleAgentClisForCredential(cred({ provider: "anthropic", agent_cli: null })),
+    ["claude-code", "pi", "dsh"],
+  );
+  assert.deepEqual(
+    compatibleAgentClisForCredential(cred({ provider: "openai", agent_cli: null })),
+    ["pi", "dsh"],
+  );
   assert.deepEqual(compatibleAgentClisForCredential(cred({ agent_cli: "codex" as never })), []);
-  assert.deepEqual(compatibleAgentClisForCredential(cred({ agent_cli: undefined })), []);
 });

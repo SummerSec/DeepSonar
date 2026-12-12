@@ -1,48 +1,626 @@
 import { CliIcon } from "./components/CliBadge";
-import { isCurrentAgentCli, type CurrentAgentCli } from "@deepsonar/shared-types";
-import { Eye, EyeSlash } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowsClockwise, CaretRight, Eye, EyeSlash, Plus, PlugsConnected } from "@phosphor-icons/react";
+import { useMemo, useState } from "react";
 import type { Project, ProviderAccountCatalogItemView } from "./api";
-import { CcSwitchClaudeFields } from "./CcSwitchClaudeFields";
-import { CcSwitchCodexFields } from "./CcSwitchCodexFields";
-import { CcSwitchOpenCodeFields } from "./CcSwitchOpenCodeFields";
-import { formatJsonObject, validateJsonObjectText } from "./json-text";
 import { SearchableSelect } from "./SearchableSelect";
-import { validateTomlText } from "./toml-text";
-import { type AgentCli, MASKED_SECRET_PLACEHOLDER, CONTEXT_WINDOW_TOKENS_MIN, CONTEXT_WINDOW_TOKENS_MAX, CREDENTIAL_CONCURRENCY_MAX, buildSettingsConfigFromEditor, claudeModelKeyMismatches, defaultDshProviderYaml, editorModelTextFromRaw, effectiveEditorSecret, extractBaseUrlFromSettingsClient, extractContextWindowTokens, extractModelsFromSettingsClient, extractModelIdFromSettings, extractSecretFromSettings, parseContextWindowTokens, hasStructuredModelField, parseCredentialConcurrency, parsePiSettingsText, providerProtocolLabel, validateDshYamlText } from "./credential-config-settings";
+import { ModelConcurrencyFields } from "./ModelConcurrencyFields";
+import type { ModelConcurrencyDraftRow } from "./provider-account-concurrency";
+import {
+  formatModelOptionLabel,
+  isMagpieRoutingGroup,
+  sortModelsWithGroupsFirst,
+} from "./provider-account-helpers";
+import { validateJsonObjectText } from "./json-text";
+import {
+  CREDENTIAL_CONCURRENCY_MAX,
+  effectiveEditorSecret,
+  MASKED_SECRET_PLACEHOLDER,
+  parseContextWindowTokens,
+  parseCredentialConcurrency,
+} from "./credential-config-settings";
 
 export type { AgentCli } from "./credential-config-settings";
-export { CLAUDE_CODE_MODEL_KEYS, MASKED_SECRET_PLACEHOLDER, CONTEXT_WINDOW_TOKENS_MIN, CONTEXT_WINDOW_TOKENS_MAX, CREDENTIAL_CONCURRENCY_MAX, buildSettingsConfigFromEditor, claudeModelKeyMismatches, editorModelPatch, editorModelTextFromRaw, editorModelTextFromSettings, hasStructuredModelField, effectiveEditorSecret, extractBaseUrlFromSettingsClient, extractContextWindowTokens, extractModelsFromSettingsClient, extractModelIdFromSettings, extractPiModelIdsFromSettings, extractProviderReasoning, extractSecretFromSettings, isMaskedOrEmptySecret, parseContextWindowTokens, parseCredentialConcurrency, parsePiSettingsText, patchProviderModelId, patchProviderModelIds, providerProtocolLabel, redactSecretText, redactSecretValues, resolveCredentialBaseUrl, restoreRedactedSecretText, restoreRedactedSecrets } from "./credential-config-settings";
+export {
+  CLAUDE_CODE_MODEL_KEYS,
+  MASKED_SECRET_PLACEHOLDER,
+  CONTEXT_WINDOW_TOKENS_MIN,
+  CONTEXT_WINDOW_TOKENS_MAX,
+  CREDENTIAL_CONCURRENCY_MAX,
+  buildSettingsConfigFromEditor,
+  claudeModelKeyMismatches,
+  editorModelPatch,
+  editorModelTextFromRaw,
+  editorModelTextFromSettings,
+  hasStructuredModelField,
+  effectiveEditorSecret,
+  extractBaseUrlFromSettingsClient,
+  extractContextWindowTokens,
+  extractModelsFromSettingsClient,
+  extractModelIdFromSettings,
+  extractPiModelIdsFromSettings,
+  extractProviderReasoning,
+  extractSecretFromSettings,
+  isMaskedOrEmptySecret,
+  parseContextWindowTokens,
+  parseCredentialConcurrency,
+  parsePiSettingsText,
+  patchProviderModelId,
+  patchProviderModelIds,
+  providerProtocolLabel,
+  redactSecretText,
+  redactSecretValues,
+  resolveCredentialBaseUrl,
+  restoreRedactedSecretText,
+  restoreRedactedSecrets,
+} from "./credential-config-settings";
 
-export function CredentialConfigEditor({ mode, name, onNameChange, provider, onProviderChange, agentCli, onAgentCliChange, projectId, onProjectIdChange, projects, actorProjectId, providerCatalog, secret, onSecretChange, baseUrl, onBaseUrlChange, maxConcurrent, onMaxConcurrentChange, settingsJson, onSettingsJsonChange, tomlText, onTomlTextChange, authJson, onAuthJsonChange, contextWindowTokens, onContextWindowTokensChange, reasoning, onReasoningChange, modelId, onModelIdChange, initialModelId, modelOptions = [], onNotice, onError, onSubmit, onCancel, busy = false, submitLabel }: {
-  mode: "create" | "edit"; name: string; onNameChange: (v: string) => void; provider: string; onProviderChange: (v: string) => void; agentCli: AgentCli; onAgentCliChange: (v: CurrentAgentCli) => void; projectId: string; onProjectIdChange: (v: string) => void; projects: Project[]; actorProjectId: string | null; providerCatalog: ProviderAccountCatalogItemView[]; secret: string; onSecretChange: (v: string) => void; baseUrl: string; onBaseUrlChange: (v: string) => void; maxConcurrent: string; onMaxConcurrentChange: (v: string) => void; settingsJson: string; onSettingsJsonChange: (v: string) => void; tomlText: string; onTomlTextChange: (v: string) => void; authJson: string; onAuthJsonChange: (v: string) => void; contextWindowTokens: string; onContextWindowTokensChange: (v: string) => void; reasoning: string; onReasoningChange: (v: string) => void; modelId: string; onModelIdChange: (v: string) => void; initialModelId?: string; modelOptions?: string[]; onNotice?: (v: string) => void; onError?: (v: string) => void; onSubmit: () => void; onCancel?: () => void; busy?: boolean; submitLabel?: string;
+export type ProviderMode = "gateway" | "anthropic" | "openai";
+export type ModelSelectionMode = "all_discovered" | "allowlist";
+
+export interface ProbeStatusSummary {
+  ok: boolean;
+  message: string;
+  vendor?: "magpie" | "generic";
+  version?: string | null;
+}
+
+const PROVIDER_MODES: ReadonlyArray<{
+  value: ProviderMode;
+  label: string;
+  badge?: string;
+  baseUrlPlaceholder: string;
+  secretPlaceholder: string;
+  compatibleClis: readonly ("claude-code" | "pi" | "dsh")[];
+  hint: string;
+}> = [
+  {
+    value: "gateway",
+    label: "统一网关",
+    badge: "Magpie 推荐",
+    baseUrlPlaceholder: "http://127.0.0.1:3425",
+    secretPlaceholder: "magpie-deepsonar 或 Magpie Gateway Key",
+    compatibleClis: ["claude-code", "pi", "dsh"],
+    hint: "填一次网关地址与密钥，Claude Code、Pi 与 DSH 全部共用，自动适配路径（含 /v1 去重）。",
+  },
+  {
+    value: "anthropic",
+    label: "Anthropic 直连",
+    baseUrlPlaceholder: "https://api.anthropic.com",
+    secretPlaceholder: "sk-ant-...",
+    compatibleClis: ["claude-code", "pi", "dsh"],
+    hint: "Anthropic Messages 协议，兼容 Claude Code、Pi 与 DSH。",
+  },
+  {
+    value: "openai",
+    label: "OpenAI 兼容",
+    baseUrlPlaceholder: "https://api.openai.com/v1",
+    secretPlaceholder: "sk-...",
+    compatibleClis: ["pi", "dsh"],
+    hint: "OpenAI Responses / Chat Completions 协议，兼容 Pi 与 DSH。",
+  },
+];
+
+const WIRE_PROTOCOL_OPTIONS = [
+  { value: "", label: "自动（Pi 走 Responses，DSH 走 Chat Completions）" },
+  { value: "openai-responses", label: "OpenAI Responses（/v1/responses）" },
+  { value: "openai-completions", label: "OpenAI Chat Completions（/v1/chat/completions）" },
+];
+
+const REASONING_OPTIONS = [
+  { value: "", label: "不指定（沿用模型默认）" },
+  { value: "low", label: "low（低）" },
+  { value: "medium", label: "medium（中）" },
+  { value: "high", label: "high（高）" },
+];
+
+export function CredentialConfigEditor({
+  mode,
+  name,
+  onNameChange,
+  provider,
+  onProviderChange,
+  projectId,
+  onProjectIdChange,
+  projects,
+  actorProjectId,
+  secret,
+  onSecretChange,
+  baseUrl,
+  onBaseUrlChange,
+  defaultModel,
+  onDefaultModelChange,
+  modelSelectionMode,
+  onModelSelectionModeChange,
+  enabledModels,
+  onEnabledModelsChange,
+  discoveredModels,
+  probeStatus,
+  probing = false,
+  onProbe,
+  maxConcurrent,
+  onMaxConcurrentChange,
+  modelConcurrency,
+  onModelConcurrencyChange,
+  wireProtocol,
+  onWireProtocolChange,
+  contextWindowTokens,
+  onContextWindowTokensChange,
+  reasoning,
+  onReasoningChange,
+  customHeadersJson,
+  onCustomHeadersJsonChange,
+  onSubmit,
+  onCancel,
+  busy = false,
+  submitLabel,
+}: {
+  mode: "create" | "edit";
+  name: string;
+  onNameChange: (v: string) => void;
+  provider: string;
+  onProviderChange: (v: ProviderMode) => void;
+  projectId: string;
+  onProjectIdChange: (v: string) => void;
+  projects: Project[];
+  actorProjectId: string | null;
+  providerCatalog?: ProviderAccountCatalogItemView[];
+  secret: string;
+  onSecretChange: (v: string) => void;
+  baseUrl: string;
+  onBaseUrlChange: (v: string) => void;
+  defaultModel: string;
+  onDefaultModelChange: (v: string) => void;
+  modelSelectionMode: ModelSelectionMode;
+  onModelSelectionModeChange: (v: ModelSelectionMode) => void;
+  enabledModels: string[];
+  onEnabledModelsChange: (v: string[]) => void;
+  discoveredModels: string[];
+  probeStatus: ProbeStatusSummary | null;
+  probing?: boolean;
+  onProbe: () => void;
+  maxConcurrent: string;
+  onMaxConcurrentChange: (v: string) => void;
+  modelConcurrency: ModelConcurrencyDraftRow[];
+  onModelConcurrencyChange: (rows: ModelConcurrencyDraftRow[]) => void;
+  wireProtocol: string;
+  onWireProtocolChange: (v: string) => void;
+  contextWindowTokens: string;
+  onContextWindowTokensChange: (v: string) => void;
+  reasoning: string;
+  onReasoningChange: (v: string) => void;
+  customHeadersJson: string;
+  onCustomHeadersJsonChange: (v: string) => void;
+  onSubmit: () => void;
+  onCancel?: () => void;
+  busy?: boolean;
+  submitLabel?: string;
 }) {
   const [showSecret, setShowSecret] = useState(false);
-  // #749: pasting / editing the native config refreshes the structured model field, but only when the config's own model changed.
-  const rawModel = useMemo(() => editorModelTextFromRaw(agentCli, settingsJson), [agentCli, settingsJson]);
-  const lastRawModel = useRef(rawModel);
-  useEffect(() => { if (rawModel === lastRawModel.current) return; lastRawModel.current = rawModel; if (rawModel) onModelIdChange(rawModel); }, [rawModel, onModelIdChange]);
-  const structuredModel = hasStructuredModelField(agentCli);
-  const modelMismatches = agentCli === "claude-code" ? claudeModelKeyMismatches(settingsJson, modelId, initialModelId) : [];
-  const pickModel = (id: string) => { if (!id) return; if (agentCli !== "pi") { onModelIdChange(id); return; } const ids = modelId.split(/[,，\n]/u).map((v) => v.trim()).filter(Boolean); if (!ids.includes(id)) onModelIdChange([...ids, id].join(", ")); };
-  const json = useMemo(() => validateJsonObjectText(settingsJson), [settingsJson]);
-  const pi = useMemo(() => parsePiSettingsText(settingsJson), [settingsJson]);
-  const dsh = useMemo(() => validateDshYamlText(settingsJson), [settingsJson]);
-  const toml = useMemo(() => validateTomlText(tomlText), [tomlText]);
-  const auth = useMemo(() => validateJsonObjectText(authJson), [authJson]);
-  const contextValid = useMemo(() => { try { parseContextWindowTokens(contextWindowTokens); return true; } catch { return false; } }, [contextWindowTokens]);
-  const concurrencyValid = useMemo(() => { try { parseCredentialConcurrency(maxConcurrent); return true; } catch { return false; } }, [maxConcurrent]);
-  const compatible = providerCatalog.filter((item) => item.kind === "llm_provider" && item.compatible_agent_cli.includes(agentCli));
-  const valid = (agentCli === "codex" ? toml.ok && auth.ok : agentCli === "dsh" ? dsh.ok : agentCli === "pi" ? pi.ok : json.ok) && contextValid && concurrencyValid;
-  const configSecret = agentCli === "codex" && auth.ok && !auth.empty ? extractSecretFromSettings({ auth: auth.value }) : agentCli === "pi" && pi.ok && !pi.empty ? extractSecretFromSettings(pi.value) : json.ok && !json.empty ? extractSecretFromSettings(json.value) : "";
-  const canSubmit = Boolean(provider && name.trim() && valid && (mode === "edit" || effectiveEditorSecret(secret) || effectiveEditorSecret(configSecret)));
-  const switchCli = (next: AgentCli) => { if (!isCurrentAgentCli(next)) return; onAgentCliChange(next); const p = providerCatalog.find((item) => item.kind === "llm_provider" && item.compatible_agent_cli.includes(next))?.provider ?? provider; if (p !== provider) onProviderChange(p); onTomlTextChange(""); onAuthJsonChange(""); onModelIdChange(""); if (next === "claude-code") onSettingsJsonChange(formatJsonObject({ env: secret ? { ANTHROPIC_API_KEY: MASKED_SECRET_PLACEHOLDER, ANTHROPIC_AUTH_TOKEN: MASKED_SECRET_PLACEHOLDER } : {} })); else if (next === "pi") onSettingsJsonChange(formatJsonObject({ providers: { deepsonar: { baseUrl: baseUrl.trim(), api: p === "anthropic" ? "anthropic-messages" : "openai-responses", apiKey: secret ? MASKED_SECRET_PLACEHOLDER : "", models: [] } } })); else onSettingsJsonChange(defaultDshProviderYaml(p, baseUrl)); };
-  return <div className="provider-flow-create credential-config-editor">
-    <div className="provider-flow-create-grid"><SearchableSelect value={agentCli} onChange={(v) => switchCli(v as AgentCli)} options={[{ value: "claude-code", label: "Claude Code（settings.json）" }, { value: "pi", label: "Pi Coding Agent（models.json）" }, { value: "dsh", label: "DeepSeek Harness（JSON-RPC）" }]} placeholder="选择 Agent CLI" ariaLabel="Agent CLI 类型" optionIcon={(cli) => <CliIcon cli={cli} />} clearable={false} /><SearchableSelect value={provider} onChange={onProviderChange} options={compatible.map((item) => ({ value: item.provider, label: providerProtocolLabel(item.provider, agentCli, providerCatalog) }))} placeholder="选择 Provider" ariaLabel="Provider" clearable={false} /></div>
-    <div className="rounded-md border border-acc-400/20 bg-acc-400/[.04] px-3 py-3"><div className="mb-2 font-mono text-[10px] uppercase tracking-[0.14em] text-acc-300">Provider 连接与模型路由</div><div className="grid gap-3 sm:grid-cols-4"><label className="cc-switch-field"><span className="cc-switch-label">账号名称</span><input value={name} onChange={(e) => onNameChange(e.target.value)} className="theme-input-surface cc-switch-input" placeholder="team-provider" aria-label="账号名称" /></label><label className="cc-switch-field"><span className="cc-switch-label">Base URL</span><input value={baseUrl} onChange={(e) => onBaseUrlChange(e.target.value)} className="theme-input-surface cc-switch-input" placeholder="https://api.example.com/v1" aria-label="Provider Base URL" /></label><label className="cc-switch-field"><span className="cc-switch-label">API Key</span><div className="relative"><input type={showSecret ? "text" : "password"} value={secret} onChange={(e) => onSecretChange(e.target.value)} onFocus={() => { if (secret === MASKED_SECRET_PLACEHOLDER) onSecretChange(""); }} className="theme-input-surface cc-switch-input w-full pr-10" autoComplete="off" placeholder={mode === "edit" ? "已保存（留空不修改）" : "sk-..."} aria-label="Provider API Key" /><button type="button" className="absolute right-1 top-1/2 -translate-y-1/2 !min-h-7 !px-2" onClick={() => setShowSecret((v) => !v)} aria-label={showSecret ? "隐藏 API Key" : "查看 API Key"}>{showSecret ? <EyeSlash size={16} /> : <Eye size={16} />}</button></div></label><label className="cc-switch-field"><span className="cc-switch-label">并发上限</span><input type="number" min={0} max={CREDENTIAL_CONCURRENCY_MAX} value={maxConcurrent} onChange={(e) => onMaxConcurrentChange(e.target.value)} className="theme-input-surface cc-switch-input" placeholder="不限制" aria-label="并发上限" aria-invalid={!concurrencyValid} /></label></div>{structuredModel && <div className="mt-3 grid gap-1"><label className="cc-switch-field"><span className="cc-switch-label">{agentCli === "pi" ? "模型 ID（多个用逗号分隔）" : "模型"}</span><div className="cc-switch-model-controls"><input value={modelId} onChange={(e) => onModelIdChange(e.target.value)} className="theme-input-surface cc-switch-input" placeholder={agentCli === "pi" ? "例如 gpt-5, gpt-5-mini" : agentCli === "claude-code" ? "例如 claude-sonnet-4-5" : "例如 deepseek-chat"} aria-label="Provider 模型" spellCheck={false} />{modelOptions.length ? <SearchableSelect value={agentCli !== "pi" && modelOptions.includes(modelId.trim()) ? modelId.trim() : ""} onChange={pickModel} options={modelOptions.map((id) => ({ value: id, label: id }))} placeholder="列表" ariaLabel="Provider 模型 从列表选择" className="cc-switch-model-select min-w-[110px] [&>button]:h-full [&>button]:min-w-0 [&>button]:w-full" /> : null}</div></label><p className="cc-switch-hint">{agentCli === "claude-code" ? "保存时同步写入 ANTHROPIC_MODEL、ANTHROPIC_DEFAULT_{FABLE,SONNET,OPUS,HAIKU}_* 与 CLAUDE_CODE_SUBAGENT_MODEL 全部 14 个模型键；留空则保留原生配置中的模型键不变。" : agentCli === "pi" ? "保存时写入 Pi 模型列表并保留已有模型的原生字段；当前默认模型仍在列表中则保留，否则取第一个；留空则不修改。" : "保存时写入 agent-default-model 与 llm-pi-ai 模型列表；留空则不修改。"}</p>{modelMismatches.length > 0 && <p className="cc-switch-hint text-amber-300" role="status">原生配置中有 {modelMismatches.length} 个模型键与此不一致（{modelMismatches.join("、")}），保存时将统一为「{modelId.trim()}」。</p>}</div>}</div>
-    <div className="hidden"><input value={projectId} onChange={(e) => onProjectIdChange(e.target.value)} /><span>{projects.length}{actorProjectId ?? ""}{contextWindowTokens}{reasoning}</span><input onChange={(e) => onContextWindowTokensChange(e.target.value)} /><input onChange={(e) => onReasoningChange(e.target.value)} /></div>
-    <div className="rounded-md border border-white/[.08] bg-white/[.02] px-3 py-3"><div className="font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-400">Agent 参数与容器配置</div><div className="mt-1 text-[12px] text-zinc-200">{agentCli === "claude-code" ? "Claude Code 将生成 .claude/settings.json" : agentCli === "pi" ? "Pi 将生成 .pi/agent/models.json" : "DSH 将生成运行配置文件"}</div></div>
-    <details className="rounded-md border border-white/[.07] bg-white/[.02] px-3 py-2"><summary className="cursor-pointer text-[12px] text-zinc-300">高级：编辑 Agent 原生配置（可选）</summary><div className="mt-3">{agentCli === "claude-code" ? <CcSwitchClaudeFields settingsJson={settingsJson} onSettingsJsonChange={onSettingsJsonChange} apiKey={secret} onApiKeyChange={onSecretChange} baseUrl={baseUrl} onBaseUrlChange={onBaseUrlChange} showConnectionFields={false} onNotice={onNotice} onError={onError} /> : agentCli === "codex" ? <CcSwitchCodexFields authJson={authJson} onAuthJsonChange={onAuthJsonChange} tomlText={tomlText} onTomlTextChange={onTomlTextChange} apiKey={secret} onApiKeyChange={onSecretChange} baseUrl={baseUrl} onBaseUrlChange={onBaseUrlChange} showConnectionFields={false} modelOptions={modelOptions} onNotice={onNotice} onError={onError} /> : agentCli === "dsh" ? <label className="cc-switch-field"><span className="cc-switch-label">DSH Provider 配置 YAML</span><textarea value={settingsJson} onChange={(e) => onSettingsJsonChange(e.target.value)} rows={12} className="theme-input-surface cc-switch-json" spellCheck={false} /></label> : agentCli === "pi" ? <label className="cc-switch-field"><span className="cc-switch-label">Pi / llm-pi-ai 配置（YAML 或 JSON）</span><textarea value={settingsJson} onChange={(e) => onSettingsJsonChange(e.target.value)} rows={12} className="theme-input-surface cc-switch-json" spellCheck={false} /></label> : <CcSwitchOpenCodeFields settingsJson={settingsJson} onSettingsJsonChange={onSettingsJsonChange} apiKey={secret} onApiKeyChange={onSecretChange} baseUrl={baseUrl} onBaseUrlChange={onBaseUrlChange} showConnectionFields={false} provider={provider} modelOptions={modelOptions} onNotice={onNotice} onError={onError} />}</div></details>
-    <div className="flex flex-wrap gap-2"><button type="button" onClick={onSubmit} disabled={busy || !canSubmit} className="provider-flow-apply" style={{ marginTop: 0, flex: 1 }}>{busy ? "保存中…" : (submitLabel ?? (mode === "create" ? "保存配置并添加账号" : "保存配置修改"))}</button>{onCancel && <button type="button" className="secondary-button" onClick={onCancel} disabled={busy}>取消</button>}</div>
-  </div>;
+  const [modelFilter, setModelFilter] = useState("");
+  const [manualModelInput, setManualModelInput] = useState("");
+
+  const activeMode = PROVIDER_MODES.find((item) => item.value === provider) ?? PROVIDER_MODES[0]!;
+  const allCandidates = useMemo(
+    () => sortModelsWithGroupsFirst([...discoveredModels, ...enabledModels, defaultModel]),
+    [discoveredModels, enabledModels, defaultModel],
+  );
+  const routingGroups = useMemo(
+    () => allCandidates.filter((id) => isMagpieRoutingGroup(id)),
+    [allCandidates],
+  );
+  const filteredCandidates = useMemo(() => {
+    const q = modelFilter.trim().toLowerCase();
+    if (!q) return allCandidates;
+    return allCandidates.filter((id) => id.toLowerCase().includes(q));
+  }, [allCandidates, modelFilter]);
+
+  const contextValid = useMemo(() => {
+    try { parseContextWindowTokens(contextWindowTokens); return true; } catch { return false; }
+  }, [contextWindowTokens]);
+  const concurrencyValid = useMemo(() => {
+    try { parseCredentialConcurrency(maxConcurrent); return true; } catch { return false; }
+  }, [maxConcurrent]);
+  const headersValidation = useMemo(() => validateJsonObjectText(customHeadersJson), [customHeadersJson]);
+
+  const hasBaseUrl = provider !== "gateway" || baseUrl.trim().length > 0;
+  const hasSecret = mode === "edit" || Boolean(effectiveEditorSecret(secret));
+  const hasModel = defaultModel.trim().length > 0 || enabledModels.length > 0 || discoveredModels.length > 0;
+  const canProbe = (provider !== "gateway" || baseUrl.trim().length > 0) && (mode === "edit" || Boolean(effectiveEditorSecret(secret)));
+  const canSubmit = Boolean(
+    name.trim()
+    && hasBaseUrl
+    && hasSecret
+    && contextValid
+    && concurrencyValid
+    && headersValidation.ok,
+  );
+
+  const toggleEnabledModel = (id: string) => {
+    if (enabledModels.includes(id)) {
+      onEnabledModelsChange(enabledModels.filter((item) => item !== id));
+    } else {
+      onEnabledModelsChange([...enabledModels, id]);
+    }
+  };
+
+  const addManualModel = () => {
+    const id = manualModelInput.trim();
+    if (!id) return;
+    if (!enabledModels.includes(id)) onEnabledModelsChange([...enabledModels, id]);
+    if (!defaultModel.trim()) onDefaultModelChange(id);
+    setManualModelInput("");
+  };
+
+  return (
+    <div className="provider-flow-create provider-editor-body">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="provider-segmented" role="group" aria-label="连接类型">
+          {PROVIDER_MODES.map((item) => (
+            <button
+              key={item.value}
+              type="button"
+              className="provider-segmented-btn"
+              aria-pressed={activeMode.value === item.value}
+              onClick={() => onProviderChange(item.value)}
+            >
+              <span>{item.label}</span>
+              {item.badge && <span className="provider-badge-pill">{item.badge}</span>}
+            </button>
+          ))}
+        </div>
+        <div className="provider-row-clis" aria-label="兼容的 Agent CLI">
+          {activeMode.compatibleClis.map((cli) => (
+            <span key={cli} className="provider-badge-pill is-muted">
+              <CliIcon cli={cli} />
+              <span>{cli === "claude-code" ? "Claude Code" : cli === "pi" ? "Pi" : "DSH"}</span>
+            </span>
+          ))}
+        </div>
+      </div>
+
+      <p className="provider-field-hint">{activeMode.hint}</p>
+
+      <div className="provider-form-grid is-connection">
+        <label className="provider-field">
+          <span className="provider-field-label">
+            <span>{activeMode.value === "gateway" ? "网关地址" : "Base URL"}</span>
+          </span>
+          <input
+            value={baseUrl}
+            onChange={(e) => onBaseUrlChange(e.target.value)}
+            className="theme-input-surface provider-input provider-input-mono"
+            placeholder={activeMode.baseUrlPlaceholder}
+            aria-label="Provider Base URL"
+            spellCheck={false}
+          />
+        </label>
+
+        <label className="provider-field">
+          <span className="provider-field-label">
+            <span>{activeMode.value === "gateway" ? "网关密钥" : "API Key"}</span>
+          </span>
+          <div className="provider-secret-wrap">
+            <input
+              type={showSecret ? "text" : "password"}
+              value={secret}
+              onChange={(e) => onSecretChange(e.target.value)}
+              onFocus={() => { if (secret === MASKED_SECRET_PLACEHOLDER) onSecretChange(""); }}
+              className="theme-input-surface provider-input provider-input-mono"
+              autoComplete="off"
+              placeholder={mode === "edit" ? "已加密保存（留空保持不变）" : activeMode.secretPlaceholder}
+              aria-label="Provider API Key"
+            />
+            <button
+              type="button"
+              className="provider-secret-toggle"
+              onClick={() => setShowSecret((v) => !v)}
+              aria-label={showSecret ? "隐藏 API Key" : "查看 API Key"}
+            >
+              {showSecret ? <EyeSlash size={16} /> : <Eye size={16} />}
+            </button>
+          </div>
+        </label>
+
+        <button
+          type="button"
+          className="secondary-button !min-h-[40px] !px-4"
+          onClick={onProbe}
+          disabled={probing || busy || !canProbe}
+        >
+          {probing ? <ArrowsClockwise size={15} className="animate-spin" /> : <PlugsConnected size={15} />}
+          <span>{probing ? "探测中…" : "连接并拉取模型"}</span>
+        </button>
+      </div>
+
+      {probeStatus && (
+        <div
+          role="status"
+          className={`provider-probe-banner ${probeStatus.ok ? "" : "is-error"}`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`provider-badge-pill ${probeStatus.ok ? "is-ok" : "is-error"}`}>
+              {probeStatus.ok
+                ? (probeStatus.vendor === "magpie" ? `Magpie${probeStatus.version ? ` v${probeStatus.version}` : ""}` : "已连接")
+                : "连接失败"}
+            </span>
+            <span>{probeStatus.message}</span>
+          </div>
+          {probeStatus.ok && discoveredModels.length > 0 && (
+            <span className="provider-field-hint">
+              共 {discoveredModels.length} 项{routingGroups.length > 0 ? `（含 ${routingGroups.length} 个路由组）` : ""}
+            </span>
+          )}
+        </div>
+      )}
+
+      <div className="provider-form-grid">
+        <label className="provider-field">
+          <span className="provider-field-label">
+            <span>名称</span>
+          </span>
+          <input
+            value={name}
+            onChange={(e) => onNameChange(e.target.value)}
+            className="theme-input-surface provider-input"
+            placeholder={activeMode.value === "gateway" ? "例如 Magpie" : "例如 team-provider"}
+            aria-label="账号名称"
+          />
+        </label>
+
+        <div className="provider-field">
+          <span className="provider-field-label">
+            <span>默认模型 / 路由组 ID</span>
+            {defaultModel.trim() && isMagpieRoutingGroup(defaultModel) && (
+              <span className="provider-badge-pill">路由组</span>
+            )}
+          </span>
+          <div className="provider-model-row">
+            <input
+              value={defaultModel}
+              onChange={(e) => onDefaultModelChange(e.target.value)}
+              className="theme-input-surface provider-input provider-input-mono"
+              placeholder={activeMode.value === "gateway"
+                ? "group/daily-coding 或 anthropic/claude-sonnet-4-5"
+                : activeMode.value === "anthropic"
+                  ? "claude-sonnet-4-5"
+                  : "gpt-5"}
+              aria-label="Provider 模型"
+              spellCheck={false}
+            />
+            {allCandidates.length > 0 && (
+              <SearchableSelect
+                value={allCandidates.includes(defaultModel.trim()) ? defaultModel.trim() : ""}
+                onChange={(id) => { if (id) onDefaultModelChange(id); }}
+                options={allCandidates.map((id) => ({ value: id, label: formatModelOptionLabel(id) }))}
+                placeholder="从列表选择路由组或模型"
+                ariaLabel="Provider 模型 从列表选择"
+              />
+            )}
+          </div>
+          <p className="provider-field-hint">
+            {activeMode.value === "gateway"
+              ? "指定 Magpie 路由组 ID（如 group/daily-coding）后，Magpie 会自动将符合规则的新 Provider 纳入该路由组。"
+              : "指定该凭据的默认模型 ID；可点击「连接并拉取模型」后直接从列表选择，或手动填写。"}
+          </p>
+        </div>
+      </div>
+
+      {routingGroups.length > 0 && (
+        <div className="provider-field">
+          <span className="provider-field-label">快速选择 Magpie 路由组</span>
+          <div className="provider-model-chips">
+            {routingGroups.slice(0, 8).map((groupId) => (
+              <button
+                key={groupId}
+                type="button"
+                className={`provider-model-chip ${defaultModel.trim() === groupId ? "is-active" : ""}`}
+                onClick={() => onDefaultModelChange(groupId)}
+              >
+                <span>{groupId}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="provider-field">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="provider-field-label">可用模型范围</span>
+          <div className="provider-segmented" role="group" aria-label="可用模型范围">
+            <button
+              type="button"
+              className="provider-segmented-btn"
+              aria-pressed={modelSelectionMode === "all_discovered"}
+              onClick={() => onModelSelectionModeChange("all_discovered")}
+            >
+              全部同步模型
+            </button>
+            <button
+              type="button"
+              className="provider-segmented-btn"
+              aria-pressed={modelSelectionMode === "allowlist"}
+              onClick={() => onModelSelectionModeChange("allowlist")}
+            >
+              仅启用已选模型（{enabledModels.length}）
+            </button>
+          </div>
+        </div>
+
+        {modelSelectionMode === "allowlist" && (
+          <div className="provider-allowlist-box">
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={modelFilter}
+                onChange={(e) => setModelFilter(e.target.value)}
+                className="theme-input-surface provider-input flex-1"
+                placeholder="搜索路由组或模型 ID…"
+                aria-label="搜索可选模型"
+              />
+              <div className="flex gap-2">
+                <input
+                  value={manualModelInput}
+                  onChange={(e) => setManualModelInput(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addManualModel(); } }}
+                  className="theme-input-surface provider-input provider-input-mono"
+                  placeholder="手动添加模型或路由组 ID"
+                  aria-label="手动添加模型 ID"
+                  spellCheck={false}
+                />
+                <button type="button" className="secondary-button !min-h-[40px] !px-3" onClick={addManualModel}>
+                  <Plus size={14} /> 添加
+                </button>
+              </div>
+            </div>
+            {filteredCandidates.length > 0 ? (
+              <div className="provider-allowlist-grid">
+                {filteredCandidates.map((id) => {
+                  const checked = enabledModels.includes(id);
+                  return (
+                    <label key={id} className="provider-allowlist-item">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleEnabledModel(id)}
+                      />
+                      <span className="truncate font-mono text-[12px]" title={id}>
+                        {formatModelOptionLabel(id)}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="provider-field-hint">先点击「连接并拉取模型」同步目录，或在上方手动添加模型 / 路由组 ID。</p>
+            )}
+          </div>
+        )}
+      </div>
+
+      <details className="provider-advanced">
+        <summary>
+          <CaretRight size={13} />
+          <span>高级设置（并发配额、协议与请求头）</span>
+        </summary>
+        <div className="flex flex-col gap-4">
+          <div className="provider-form-grid">
+            <label className="provider-field">
+              <span className="provider-field-label">并发上限</span>
+              <input
+                type="number"
+                min={0}
+                max={CREDENTIAL_CONCURRENCY_MAX}
+                value={maxConcurrent}
+                onChange={(e) => onMaxConcurrentChange(e.target.value)}
+                className="theme-input-surface provider-input"
+                placeholder="不限制"
+                aria-label="并发上限"
+                aria-invalid={!concurrencyValid}
+              />
+            </label>
+
+            {!actorProjectId && projects.length > 0 && (
+              <div className="provider-field">
+                <span className="provider-field-label">作用域</span>
+                <SearchableSelect
+                  value={projectId}
+                  onChange={onProjectIdChange}
+                  options={[
+                    { value: "", label: "全局（全部项目可用）" },
+                    ...projects.map((project) => ({ value: project.id, label: `仅项目：${project.name}` })),
+                  ]}
+                  placeholder="全局（全部项目可用）"
+                  ariaLabel="凭据作用域"
+                />
+              </div>
+            )}
+
+            {activeMode.value === "openai" && (
+              <div className="provider-field">
+                <span className="provider-field-label">OpenAI 协议偏好</span>
+                <SearchableSelect
+                  value={wireProtocol}
+                  onChange={onWireProtocolChange}
+                  options={WIRE_PROTOCOL_OPTIONS}
+                  placeholder="自动选择"
+                  ariaLabel="OpenAI 协议偏好"
+                />
+              </div>
+            )}
+
+            <div className="provider-field">
+              <span className="provider-field-label">默认推理档位</span>
+              <SearchableSelect
+                value={reasoning}
+                onChange={onReasoningChange}
+                options={REASONING_OPTIONS}
+                placeholder="不指定"
+                ariaLabel="默认推理档位"
+              />
+            </div>
+
+            <label className="provider-field">
+              <span className="provider-field-label">上下文窗口覆盖（Tokens）</span>
+              <input
+                type="number"
+                value={contextWindowTokens}
+                onChange={(e) => onContextWindowTokensChange(e.target.value)}
+                className="theme-input-surface provider-input"
+                placeholder="留空则使用网关返回的上下文窗口"
+                aria-label="上下文窗口覆盖"
+                aria-invalid={!contextValid}
+              />
+            </label>
+          </div>
+
+          <ModelConcurrencyFields
+            rows={modelConcurrency}
+            modelOptions={allCandidates}
+            onChange={onModelConcurrencyChange}
+          />
+
+          <label className="provider-field">
+            <span className="provider-field-label">自定义请求头 JSON（可选）</span>
+            <textarea
+              value={customHeadersJson}
+              onChange={(e) => onCustomHeadersJsonChange(e.target.value)}
+              rows={3}
+              className="theme-input-surface provider-input provider-input-mono"
+              placeholder='例如 {"x-client-tag": "deepsonar"}'
+              aria-label="自定义请求头 JSON"
+              spellCheck={false}
+            />
+            {!headersValidation.ok && (
+              <p className="provider-field-hint text-red-400">JSON 对象格式无效：{headersValidation.error}</p>
+            )}
+          </label>
+        </div>
+      </details>
+
+      <div className="provider-actions-bar">
+        <button
+          type="button"
+          onClick={onSubmit}
+          disabled={busy || !canSubmit}
+          className="primary-button !min-h-[40px] !px-5"
+        >
+          {busy ? "保存中…" : (submitLabel ?? (mode === "create" ? "保存连接" : "保存修改"))}
+        </button>
+        {onCancel && (
+          <button
+            type="button"
+            className="secondary-button !min-h-[40px] !px-4"
+            onClick={onCancel}
+            disabled={busy}
+          >
+            取消
+          </button>
+        )}
+        {!hasModel && (
+          <span className="provider-field-hint">
+            提示：保存后将自动探测连接并同步模型列表；也可先点击「连接并拉取模型」指定默认路由组或模型。
+          </span>
+        )}
+      </div>
+    </div>
+  );
 }

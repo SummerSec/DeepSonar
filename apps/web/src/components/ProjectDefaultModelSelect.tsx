@@ -1,4 +1,5 @@
 import { SearchableSelect } from "../SearchableSelect";
+import { formatModelOptionLabel } from "../provider-account-helpers";
 
 export function ProjectDefaultModelSelect({ value, models, hasDefaultCredential, loaded, busy, unavailable, onChange }: {
   value: string | null;
@@ -19,7 +20,7 @@ export function ProjectDefaultModelSelect({ value, models, hasDefaultCredential,
           key={`${loaded}:${busy}:${hasDefaultCredential}`}
           value={value ?? ""}
           onChange={(model) => { if (loaded && !busy && hasDefaultCredential) onChange(model || null); }}
-          options={models.map((model) => ({ value: model, label: model }))}
+          options={models.map((model) => ({ value: model, label: formatModelOptionLabel(model) }))}
           placeholder={!loaded ? "账号尚未加载，保留原模型引用" : unavailable ? `${value}（当前默认模型不可用）` : !hasDefaultCredential ? "请先选择可用的项目默认账号" : "未设置，沿用全局角色模型"}
           ariaLabel="项目默认模型"
           emptyText="默认账号尚未配置可选模型，请前往凭据页配置"

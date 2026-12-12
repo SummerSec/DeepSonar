@@ -14,17 +14,7 @@ describe("provider Base URL draft input (#641)", () => {
     assert.ok(!src.includes('onBaseUrlChange(e.target.value.trim().replace(/\\/+$/u, ""))'));
   });
 
-  it("CcSwitch connection handlers do not strip trailing slash while typing", () => {
-    for (const file of ["CcSwitchClaudeFields.tsx", "CcSwitchCodexFields.tsx", "CcSwitchOpenCodeFields.tsx"] as const) {
-      const src = readFileSync(path.join(root, file), "utf8");
-      assert.ok(
-        !src.includes("onBaseUrlChange(sanitized)") && !src.includes("onBaseUrlChange(normalized)"),
-        `${file} still forwards a slash-stripped draft`,
-      );
-    }
-  });
-
-  it("ProviderAccountFlow still normalizes Base URL on save", () => {
+  it("ProviderAccountFlow normalizes Base URL on save and probe", () => {
     const src = readFileSync(path.join(root, "ProviderAccountFlow.tsx"), "utf8");
     const needle = '.replace(/\\/+$/u, "")';
     let count = 0;
@@ -35,6 +25,6 @@ describe("provider Base URL draft input (#641)", () => {
       count += 1;
       from = at + needle.length;
     }
-    assert.ok(count >= 2, `expected create/edit save paths to strip trailing slashes, found ${count}`);
+    assert.ok(count >= 2, `expected create/edit/probe paths to strip trailing slashes, found ${count}`);
   });
 });

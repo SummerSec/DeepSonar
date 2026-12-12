@@ -12,6 +12,7 @@ import "./styles.css";
 import "./workspace.css";
 import "./material.css";
 import "./filter-bar.css";
+import "./provider-settings.css";
 
 applyEffect(readEffect());
 installTouchLight();
