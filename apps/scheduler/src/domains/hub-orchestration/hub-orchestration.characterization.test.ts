@@ -17,6 +17,10 @@ import {
   shouldWakeEvidenceHub,
   UNLIMITED_HUB_ROUNDS,
 } from "./application.js";
+import { hubDecisionRevisionFromState } from "./decision-revision.js";
+import { evaluateAttemptAndEffectCloseBlockers } from "./close-gate.js";
+import { parseHubDecisionPayload } from "../../graph.js";
+import { controlRuntimeRejection, withScopedReferenceRefresh } from "../platform-api/repair.js";
 
 test("Hub evidence wakeups and round budgets remain edge-triggered", () => {
   assert.equal(shouldWakeEvidenceHub(null, "evidence-v1"), true);
@@ -348,4 +352,119 @@ test("core composition root wires Hub orchestration without owning eligibility S
     /requirements_json = \(requirements_json - 'hub_evidence_signature'\) - 'hub_gate_fingerprint'/,
   );
   assert.match(application, /root\?\.status === "report_failed"/);
+});
+
+test("#1543 hubDecisionRevisionFromState is deterministic and reacts only to decision-relevant facts", () => {
+  const base = {
+    jobs: [
+      { id: "job-b", type: "audit", status: "running", finished_at: null },
+      { id: "job-a", type: "explore", status: "succeeded", finished_at: "2026-12-12T10:00:00.000Z" },
+    ],
+    nodes: [
+      { id: "node-2", node_type: "fact", status: "open", verification_status: "unverified", updated_at: "2026-12-12T10:00:01.000Z" },
+      { id: "node-1", node_type: "root", status: "open", verification_status: null, updated_at: "2026-12-12T10:00:00.000Z" },
+    ],
+    findings: [
+      { id: "finding-1", verify_status: "pending", disposition: "open", updated_at: "2026-12-12T10:00:02.000Z" },
+    ],
+    humanRequests: [],
+    workspaceSnapshots: [
+      { id: "snap-1", kind: "source_baseline", snapshot_version: 1, status: "active", revoked_at: null, archived_at: null },
+    ],
+  };
+  const rev1 = hubDecisionRevisionFromState(base);
+  assert.match(rev1, /^hrev:[0-9a-f]{16}$/);
+  // Row ordering does not alter revision
+  const reordered = { ...base, jobs: [...base.jobs].reverse(), nodes: [...base.nodes].reverse() };
+  assert.equal(hubDecisionRevisionFromState(reordered), rev1);
+  // Worker completion advances revision
+  const afterJobDone = {
+    ...base,
+    jobs: [
+      { id: "job-b", type: "audit", status: "succeeded", finished_at: "2026-12-12T10:05:00.000Z" },
+      base.jobs[1]!,
+    ],
+  };
+  assert.notEqual(hubDecisionRevisionFromState(afterJobDone), rev1);
+  // Workspace snapshot publication advances revision
+  const afterSnap = {
+    ...base,
+    workspaceSnapshots: [
+      ...base.workspaceSnapshots,
+      { id: "snap-2", kind: "analysis_context", snapshot_version: 1, status: "active", revoked_at: null, archived_at: null },
+    ],
+  };
+  assert.notEqual(hubDecisionRevisionFromState(afterSnap), rev1);
+  // Finding verify_status transition advances revision
+  const afterVerify = {
+    ...base,
+    findings: [{ ...base.findings[0]!, verify_status: "confirmed" }],
+  };
+  assert.notEqual(hubDecisionRevisionFromState(afterVerify), rev1);
+});
+
+test("#1543 expected_revision parsing and hub_decision_revision_conflict same-session RepairFeedback", () => {
+  const rootId = "11111111-1111-4111-8111-111111111111";
+  const rev = "hrev:0123456789abcdef";
+  const parsed = parseHubDecisionPayload({
+    expected_revision: rev,
+    complete: { from: [rootId], description: "All findings converged." },
+  });
+  assert.equal(parsed.expected_revision, rev);
+  assert.throws(
+    () => parseHubDecisionPayload({
+      expected_revision: "not-a-valid-rev",
+      complete: { from: [rootId], description: "bad revision" },
+    }),
+    /invalid_payload/,
+  );
+
+  const rawBody = controlRuntimeRejection({
+    operation: "submit_hub_decision",
+    code: "hub_decision_revision_conflict",
+    message: "画布决策态已变更",
+    retryable: true,
+    statusCode: 422,
+    path: "expected_revision",
+    details: {
+      expected_revision: rev,
+      current_revision: "hrev:fedcba9876543210",
+      expected: { kind: "hub_decision_revision", current_revision: "hrev:fedcba9876543210" },
+    },
+  });
+  assert.equal(rawBody.repair.category, "model_correctable");
+  assert.equal(rawBody.details?.expected_revision, rev);
+  assert.equal(rawBody.details?.current_revision, "hrev:fedcba9876543210");
+
+  const withQuery = withScopedReferenceRefresh(rawBody, {
+    jobId: "22222222-2222-4222-8222-222222222222",
+    canvasId: "canvas-1",
+    operationIds: ["submit_hub_decision", "graph_query"],
+  });
+  assert.equal(withQuery.repair.current_state_ref, "/control/v1/jobs/22222222-2222-4222-8222-222222222222/operations/graph_query");
+  assert.match(withQuery.repair.next_action ?? "", /hub_decision_revision/);
+
+  const withoutQuery = withScopedReferenceRefresh(rawBody, {
+    jobId: "22222222-2222-4222-8222-222222222222",
+    canvasId: "canvas-1",
+    operationIds: ["submit_hub_decision"],
+  });
+  assert.equal(withoutQuery.repair.current_state_ref, undefined);
+  assert.match(withoutQuery.repair.next_action ?? "", /没有可用的画布查询权限/);
+});
+
+test("#1543 evaluateAttemptAndEffectCloseBlockers detects active_attempt and unsettled_effect", async () => {
+  const calls: string[] = [];
+  const fakeTx = ((strings: TemplateStringsArray) => {
+    const sqlText = strings.join(" ");
+    calls.push(sqlText);
+    if (sqlText.includes("FROM job_attempts")) return Promise.resolve([{ "?column?": 1 }]);
+    if (sqlText.includes("FROM job_attempt_effects")) return Promise.resolve([{ "?column?": 1 }]);
+    return Promise.resolve([]);
+  }) as never;
+
+  const result = await evaluateAttemptAndEffectCloseBlockers(fakeTx, "canvas-1", "hub-job-1");
+  assert.deepEqual(result.blockers, ["active_attempt", "unsettled_effect"]);
+  assert.equal(result.problems.length, 2);
+  assert.ok(calls.every((q) => q.includes("j.id <>")), "must exclude current Hub job to prevent self-deadlock");
 });
