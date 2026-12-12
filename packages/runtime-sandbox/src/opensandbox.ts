@@ -287,14 +287,24 @@ export function mapOpenSandboxCreateInput(input: ProvisionInput): OpenSandboxCre
     timeoutSeconds: null,
     networkPolicy: mapOpenSandboxNetworkPolicy(input.network, input.gatewayUpstreamUrl),
     ...(extensions ? { extensions } : {}),
-    volumes: input.sharedAssetsMount
-      ? [{
-          name: input.sharedAssetsMount.volumeName,
-          mountPath: SHARED_ASSETS_MOUNT_PATH,
-          readOnly: true,
-          pvc: { claimName: input.sharedAssetsMount.volumeName, createIfNotExists: false },
-        }]
-      : [],
+    volumes: [
+      ...(input.sharedAssetsMount
+        ? [{
+            name: input.sharedAssetsMount.volumeName,
+            mountPath: SHARED_ASSETS_MOUNT_PATH,
+            readOnly: true as const,
+            pvc: { claimName: input.sharedAssetsMount.volumeName, createIfNotExists: false as const },
+          }]
+        : []),
+      ...(input.workspaceSnapshotMount
+        ? [{
+            name: input.workspaceSnapshotMount.volumeName,
+            mountPath: input.workspaceSnapshotMount.mountPath,
+            readOnly: true as const,
+            pvc: { claimName: input.workspaceSnapshotMount.volumeName, createIfNotExists: false as const },
+          }]
+        : []),
+    ],
     signal: input.signal,
   };
 }
@@ -689,6 +699,9 @@ export class OpenSandboxRunner implements SandboxRunner {
   async provision(input: ProvisionInput): Promise<RunHandle> {
     if (input.signal?.aborted) throw new Error("provision 已取消");
     const kubernetes = input.kubernetesResources ?? this.options.kubernetesResources;
+    if (input.workspaceSnapshotMount && kubernetes) {
+      throw new RuntimeImageContractError("workspace_snapshot_runtime_unsupported: 首切片只读工作区快照仅支持 local-docker 模式");
+    }
     if (input.sharedAssetsMount && !kubernetes) {
       const inspect = this.options.inspectSharedAssetsVolume ?? inspectPreparedSharedAssetsVolume;
       await inspect(input.sharedAssetsMount.volumeName, input.jobId);
@@ -709,17 +722,18 @@ export class OpenSandboxRunner implements SandboxRunner {
       const host = createOpenSandboxRuntimeHost(live);
       stage = "runtime_contract";
       const contractResult = await host.run(
-        `test -d /workspace && test -x /bin/sh${input.sharedAssetsMount ? ` && test -d ${SHARED_ASSETS_MOUNT_PATH}` : ""} && cat /opt/deepsonar/tool-manifest.json`,
+        `test -d /workspace && test -x /bin/sh${input.sharedAssetsMount ? ` && test -d ${SHARED_ASSETS_MOUNT_PATH}` : ""}${input.workspaceSnapshotMount ? ` && test -d ${input.workspaceSnapshotMount.mountPath}` : ""} && cat /opt/deepsonar/tool-manifest.json`,
         { timeoutMs: 15_000 },
       );
       if (contractResult.exitCode !== 0) {
         throw new RuntimeImageContractError("runtime image missing /workspace, /bin/sh, or tool manifest");
       }
-      if (input.sharedAssetsMount) {
+      if (input.sharedAssetsMount || input.workspaceSnapshotMount) {
         stage = "shared_assets";
         const mounts = await host.run("cat /proc/mounts", { timeoutMs: 5_000 });
         if (mounts.exitCode !== 0) throw new RuntimeImageContractError("shared assets mount probe failed");
-        assertSharedAssetsGuestMount(mounts.stdout);
+        if (input.sharedAssetsMount) assertSharedAssetsGuestMount(mounts.stdout);
+        if (input.workspaceSnapshotMount) assertSharedAssetsGuestMount(mounts.stdout, input.workspaceSnapshotMount.mountPath);
         await ensureSharedAssetsParentWritable(live, host, {
           repair: kubernetes
             ? "execd"
