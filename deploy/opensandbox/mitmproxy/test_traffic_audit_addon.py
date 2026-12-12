@@ -22,6 +22,24 @@ class _Headers(dict):
     pass
 
 
+class TlsClientOptionTests(unittest.TestCase):
+    def test_sets_supported_options_and_ignores_unknown_versions(self) -> None:
+        missing = SimpleNamespace()
+        self.assertEqual(_MOD.apply_tls_client_options(missing, "ECDHE", "TLS1.2", "TLS1.3"), [])
+        options = SimpleNamespace(ciphers_client="", tls_version_client_min="", tls_version_client_max="")
+        applied = _MOD.apply_tls_client_options(
+            options, "ECDHE-RSA-AES128-GCM-SHA256", "tls1.2", "TLS1_3"
+        )
+        self.assertEqual(applied, ["ciphers_client", "tls_version_client_min", "tls_version_client_max"])
+        self.assertEqual(options.ciphers_client, "ECDHE-RSA-AES128-GCM-SHA256")
+        self.assertEqual(options.tls_version_client_min, "TLS1_2")
+        self.assertEqual(options.tls_version_client_max, "TLS1_3")
+        rejected = SimpleNamespace(ciphers_client="", tls_version_client_min="keep")
+        self.assertEqual(_MOD.apply_tls_client_options(rejected, "bad\ncipher", "ssl3", None), [])
+        self.assertEqual(rejected.ciphers_client, "")
+        self.assertEqual(rejected.tls_version_client_min, "keep")
+
+
 def _make_flow(
     *,
     host: str = "target.local",

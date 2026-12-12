@@ -6,7 +6,9 @@ Strict invariants:
 - Never disables upstream TLS verification.
 - Every traffic class is recorded as captured. Headers, query strings, bodies, and
   WebSocket frames are not redacted.
-- Bytes are kept up to the bounded byte ceiling;
+- Bytes are kept up to the bounded byte ceiling.
+- Optional DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_CIPHERS / _MIN / _MAX change only
+  mitmproxy's upstream cipher list and TLS version. They do not impersonate a browser ClientHello.
   when the ceiling is exceeded, records are explicitly marked truncated/capture_failed.
 """
 
@@ -37,6 +39,31 @@ def classify_traffic(host: str, control_hosts: set[str], gateway_hosts: set[str]
 
 def sanitize_headers(headers: list[tuple[str, str]], _traffic_class: str) -> list[list[str]]:
     return [[k, v] for k, v in headers]
+
+
+_TLS_CLIENT_VERSIONS = {
+    "TLS1.2": "TLS1_2",
+    "TLS1_2": "TLS1_2",
+    "TLSV1.2": "TLS1_2",
+    "TLS1.3": "TLS1_3",
+    "TLS1_3": "TLS1_3",
+    "TLSV1.3": "TLS1_3",
+}
+
+
+def apply_tls_client_options(options, ciphers: str | None, tls_min: str | None, tls_max: str | None) -> list[str]:
+    """Set mitmproxy upstream client TLS options when the runtime exposes them."""
+    applied: list[str] = []
+    cipher = (ciphers or "").strip()
+    if cipher and len(cipher) <= 400 and "\n" not in cipher and "\r" not in cipher and hasattr(options, "ciphers_client"):
+        options.ciphers_client = cipher
+        applied.append("ciphers_client")
+    for attr, raw in (("tls_version_client_min", tls_min), ("tls_version_client_max", tls_max)):
+        token = _TLS_CLIENT_VERSIONS.get((raw or "").strip().upper().replace(" ", ""))
+        if token and hasattr(options, attr):
+            setattr(options, attr, token)
+            applied.append(attr)
+    return applied
 
 
 class DeepSonarTrafficAuditAddon:
@@ -241,6 +268,18 @@ class DeepSonarTrafficAuditAddon:
             },
         })
         return self._append_record(rec)
+
+    def running(self) -> None:
+        try:
+            from mitmproxy import ctx
+        except Exception:
+            return
+        apply_tls_client_options(
+            ctx.options,
+            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_CIPHERS"),
+            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_MIN"),
+            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_MAX"),
+        )
 
     def response(self, flow: Any) -> None:
         self.record_http_flow(flow)
