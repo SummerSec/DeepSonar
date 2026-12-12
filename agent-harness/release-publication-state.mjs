@@ -19,7 +19,13 @@ export function newerPublishedVersion(version, releases) {
     return false;
   });
 }
-export function publicationState(version, repo, run = (args) => spawnSync('gh', args, {encoding: 'utf8'}), expectedAssets) {
+export const GH_API_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+export function publicationState(
+  version,
+  repo,
+  run = (args) => spawnSync('gh', args, {encoding: 'utf8', maxBuffer: GH_API_MAX_BUFFER_BYTES}),
+  expectedAssets,
+) {
   if (repo !== 'SummerSec/DeepSonar' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version ?? '')) throw Error('release_state_identity_invalid');
   const result = run(['api', '--hostname', 'github.com', '--include', `repos/${repo}/releases/tags/v${version}`]);
   const output = String(result.stdout ?? '').replaceAll('\r\n', '\n');

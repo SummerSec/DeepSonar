@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {resumeInputs, resumeIdentity, validateSource, remoteTag, sourceEvidence, unpackArtifact, verifiedResume} from './release-resume.mjs';
 import {freezePublication, TRUST, releaseIdentity} from './platform-signature-publication.mjs';
-import {publicationState, newerPublishedVersion} from './release-publication-state.mjs';
+import {publicationState, newerPublishedVersion, GH_API_MAX_BUFFER_BYTES} from './release-publication-state.mjs';
 import {sha256} from '../deploy/platform-upgrade-signature-contract.mjs';
 const repo = 'SummerSec/DeepSonar';
 const commit = 'a'.repeat(40);
@@ -301,4 +301,35 @@ test('latest cannot regress when an older complete release is recovered', () => 
     : {status: 1, stdout: 'HTTP/2.0 404 Not Found\n\n{}'};
   assert.equal(publicationState('0.6.0', repo, run), 'missing-older');
   assert.throws(() => publicationState('0.6.0', repo, args => args.includes('--paginate') ? {status: 1} : run(args)), /list_lookup_failed/);
+});
+
+test('paginated release list exceeding 1 MiB default spawnSync buffer does not fail with ENOBUFS', async () => {
+  assert.ok(GH_API_MAX_BUFFER_BYTES >= 32 * 1024 * 1024);
+  const dir = await mkdtemp(join(tmpdir(), 'release-list-buffer-'));
+  const bin = join(dir, 'bin');
+  try {
+    await mkdir(bin);
+    const gh = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('--paginate')) {
+  const padding = 'x'.repeat(20_000);
+  const page = Array.from({length: 65}, (_, i) => ({tag_name: 'v0.7.' + i, draft: false, prerelease: false, body: padding}));
+  fs.writeFileSync(1, JSON.stringify([page]));
+  process.exit(0);
+}
+fs.writeFileSync(1, 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{}');
+process.exit(1);
+`;
+    await writeFile(join(bin, 'gh'), gh, {mode: 0o755});
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${bin}:${prevPath}`;
+    try {
+      assert.equal(publicationState('0.8.0', repo), 'missing');
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
 });
