@@ -73,6 +73,7 @@ const PLATFORM_TOOL_META: Record<PlatformToolName, { title: string; description:
   get_knowledge_receipt: { title: "查询知识回执", description: "只读查询当前 Job 的持久操作回执，不恢复旧执行令牌。" },
   graph_query: { title: "按需读图", description: "让 Hub 按需查询本 Job 画布（overview/index/node 等有界投影），不要一次拉全图。Hub 角色不可关闭。" },
   publish_shared_asset: { title: "发布共享资产", description: "把 /workspace 普通文件发布为不可变版本；Scheduler 经 BlobStore（本地/S3）落库，禁止从只读挂载树发布。" },
+  publish_workspace_snapshot: { title: "发布工作区基线", description: "把 /workspace 普通目录发布为 Canvas 级只读 source_baseline 快照；宿主负责安全归档与凭据阻断。" },
   emit_progress: { title: "过程进度", description: "允许 Worker 增量上报当前动作和完成百分比。" },
   emit_fact: { title: "事实提交", description: "允许工作角色把新证据写成画布 Fact。" },
   emit_finding: { title: "漏洞提交", description: "允许审计角色提交带严重级别的 Finding。" },

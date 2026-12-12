@@ -172,6 +172,7 @@ assert.deepEqual(restrictedTools, [
   "list_shared_assets",
   "graph_query",
   "publish_shared_asset",
+  "publish_workspace_snapshot",
   "emit_fact",
   "emit_finding",
   "submit_hub_decision",

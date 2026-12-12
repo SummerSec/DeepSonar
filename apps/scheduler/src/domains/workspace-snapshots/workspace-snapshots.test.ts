@@ -1,0 +1,368 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { gzipSync } from "node:zlib";
+import { WorkspaceSnapshotBenchmarkManifest } from "@deepsonar/shared-types";
+import {
+  assertWorkspaceSnapshotBlobUri,
+  LocalBlobStore,
+  workspaceSnapshotBlobUri,
+} from "../../blob-store/index.js";
+import {
+  inspectAndNormalizeWorkspaceSnapshotArchive,
+  packDirectoryToWorkspaceSnapshotArchive,
+  packFilesToWorkspaceSnapshotArchive,
+} from "./archive.js";
+import {
+  cleanupWorkspaceSnapshotVolume,
+  withWorkspaceSnapshotMountLock,
+  WorkspaceSnapshotLifecycleConflictError,
+  type WorkspaceSnapshotLifecycleSession,
+} from "./lifecycle.js";
+import {
+  assertSnapshotAccessAllowed,
+  assertWorkspaceSnapshotAllowedForRole,
+  detectEmbeddedCredentialsInContent,
+  detectForbiddenSnapshotPath,
+  normalizeSnapshotEntryPath,
+  WorkspaceSnapshotError,
+  type WorkspaceSnapshotLimits,
+} from "./policy.js";
+
+const DEFAULT_LIMITS: WorkspaceSnapshotLimits = {
+  maxArchiveBytes: 4 * 1024 * 1024,
+  maxUnpackedBytes: 16 * 1024 * 1024,
+  maxFileCount: 500,
+  maxPathDepth: 16,
+  maxCompressionRatio: 20,
+};
+
+function makeFakeSession(handler: (sqlText: string, values: unknown[]) => Array<Record<string, unknown>>): WorkspaceSnapshotLifecycleSession {
+  return {
+    query: async (strings, ...values) => handler(strings.join("?"), values),
+    close: async () => undefined,
+  };
+}
+
+test("unified access policy enforces project+canvas scope and blocks revoked content/freeze/provision", () => {
+  const projectA = randomUUID();
+  const projectB = randomUUID();
+  const snapshot = {
+    project_id: projectA,
+    canvas_id: "canvas-a",
+    kind: "source_baseline",
+    status: "active" as const,
+    content_sha256: "a".repeat(64),
+  };
+
+  assert.doesNotThrow(() =>
+    assertSnapshotAccessAllowed({
+      snapshot,
+      expectedProjectId: projectA,
+      expectedCanvasId: "canvas-a",
+      mode: "content",
+      expectedSha256: "a".repeat(64),
+      actorProjectScope: projectA,
+    }),
+  );
+
+  // 同项目跨 Canvas 越权拒绝
+  assert.throws(
+    () =>
+      assertSnapshotAccessAllowed({
+        snapshot,
+        expectedProjectId: projectA,
+        expectedCanvasId: "canvas-b",
+        mode: "metadata",
+      }),
+    (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_canvas_scope_forbidden",
+  );
+
+  // 跨项目拒绝
+  assert.throws(
+    () =>
+      assertSnapshotAccessAllowed({
+        snapshot,
+        expectedProjectId: projectB,
+        expectedCanvasId: "canvas-a",
+        mode: "freeze",
+      }),
+    (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_canvas_scope_forbidden",
+  );
+
+  // 撤销后允许元数据审计，但阻止 content / freeze / provision 新字节交付
+  const revoked = { ...snapshot, status: "revoked" as const };
+  assert.doesNotThrow(() =>
+    assertSnapshotAccessAllowed({
+      snapshot: revoked,
+      expectedProjectId: projectA,
+      expectedCanvasId: "canvas-a",
+      mode: "metadata",
+    }),
+  );
+  for (const mode of ["content", "freeze", "provision"] as const) {
+    assert.throws(
+      () =>
+        assertSnapshotAccessAllowed({
+          snapshot: revoked,
+          expectedProjectId: projectA,
+          expectedCanvasId: "canvas-a",
+          mode,
+        }),
+      (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_revoked",
+    );
+  }
+});
+
+test("role boundary only admits source_baseline and blocks non-baseline kinds for review/verify", () => {
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("role", "review", "source_baseline"), "source_baseline");
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("system", "verify", "source_baseline"), "source_baseline");
+  assert.throws(
+    () => assertWorkspaceSnapshotAllowedForRole("role", "review", "analysis_context"),
+    (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_kind_unsupported",
+  );
+});
+
+test("deterministic packaging produces identical sha256 regardless of input order and extracts cleanly", async () => {
+  const filesA = [
+    { path: "src/b.ts", bytes: Buffer.from("export const b = 2;\n") },
+    { path: "src/a.ts", bytes: Buffer.from("export const a = 1;\n") },
+  ];
+  const filesB = [filesA[1]!, filesA[0]!];
+
+  const packedA = packFilesToWorkspaceSnapshotArchive(filesA, DEFAULT_LIMITS);
+  const packedB = packFilesToWorkspaceSnapshotArchive(filesB, DEFAULT_LIMITS);
+  assert.equal(packedA.contentSha256, packedB.contentSha256);
+  assert.equal(packedA.manifestSha256, packedB.manifestSha256);
+  assert.equal(packedA.fileCount, 2);
+
+  const outDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-ws-extract-"));
+  try {
+    const inspected = await inspectAndNormalizeWorkspaceSnapshotArchive(packedA.archiveBytes, DEFAULT_LIMITS, {
+      expectedContentSha256: packedA.contentSha256,
+      extractToDir: outDir,
+    });
+    assert.equal(inspected.manifestSha256, packedA.manifestSha256);
+    assert.equal(await readFile(path.join(outDir, "src/a.ts"), "utf8"), "export const a = 1;\n");
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test("archive packer and validator fail closed on traversal, forbidden dirs, credentials, symlink, hardlink, and tar bomb", async () => {
+  assert.throws(() => normalizeSnapshotEntryPath("../secret.txt", 16), /workspace_snapshot_path_traversal|路径段/);
+  assert.throws(() => normalizeSnapshotEntryPath("/etc/passwd", 16), /绝对路径/);
+  assert.equal(detectForbiddenSnapshotPath(".deepsonar/token.json"), "forbidden_platform_dir");
+  assert.equal(detectForbiddenSnapshotPath("app/.env.production"), "forbidden_credential_file");
+  assert.equal(detectForbiddenSnapshotPath(".ssh/id_ed25519"), "forbidden_credential_dir");
+
+  const secretToken = "ghp_1234567890ABCDEFGHIJKLMNOPQRSTUV";
+  assert.equal(
+    detectEmbeddedCredentialsInContent(".git/config", Buffer.from(`[remote "origin"]\n  url = https://user:pass@github.com/org/repo.git\n`)),
+    "git_config_embedded_url_credentials",
+  );
+  assert.throws(
+    () =>
+      packFilesToWorkspaceSnapshotArchive(
+        [{ path: "config.txt", bytes: Buffer.from(`token=${secretToken}\n`) }],
+        DEFAULT_LIMITS,
+      ),
+    (err: unknown) =>
+      err instanceof WorkspaceSnapshotError
+      && err.code === "workspace_snapshot_credential_detected"
+      && !err.message.includes(secretToken),
+  );
+
+  // 受管动态凭据精确阻断，且错误信息不回显凭据值
+  const dynamicSecret = "ds-live-job-token-9876543210";
+  assert.throws(
+    () =>
+      packFilesToWorkspaceSnapshotArchive(
+        [{ path: "notes.txt", bytes: Buffer.from(`leaked ${dynamicSecret}`) }],
+        DEFAULT_LIMITS,
+        [dynamicSecret],
+      ),
+    (err: unknown) =>
+      err instanceof WorkspaceSnapshotError
+      && err.code === "workspace_snapshot_credential_detected"
+      && !err.message.includes(dynamicSecret),
+  );
+
+  // 目录扫描：symlink 与 hardlink 均硬拒绝
+  const dir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-ws-dir-"));
+  try {
+    await writeFile(path.join(dir, "ok.txt"), "hello\n");
+    await symlink("/etc/hosts", path.join(dir, "evil-link"));
+    await assert.rejects(
+      () => packDirectoryToWorkspaceSnapshotArchive(dir, DEFAULT_LIMITS),
+      (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_symlink_forbidden",
+    );
+    await rm(path.join(dir, "evil-link"));
+
+    await link(path.join(dir, "ok.txt"), path.join(dir, "hardlink.txt"));
+    await assert.rejects(
+      () => packDirectoryToWorkspaceSnapshotArchive(dir, DEFAULT_LIMITS),
+      (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_hardlink_forbidden",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // tar bomb（高膨胀比全零文件）拒绝
+  const zeroPayload = Buffer.alloc(512 * 1024, 0);
+  const fakeHeader = Buffer.alloc(512, 0);
+  fakeHeader.write("bomb.bin", 0, 100, "utf8");
+  fakeHeader.write("0000644\0", 100, 8, "ascii");
+  fakeHeader.write("0000000\0", 108, 8, "ascii");
+  fakeHeader.write("0000000\0", 116, 8, "ascii");
+  fakeHeader.write(zeroPayload.byteLength.toString(8).padStart(11, "0") + "\0", 124, 12, "ascii");
+  fakeHeader.write("00000000000\0", 136, 12, "ascii");
+  fakeHeader.fill(0x20, 148, 156);
+  fakeHeader[156] = 0x30;
+  fakeHeader.write("ustar\0", 257, 6, "ascii");
+  fakeHeader.write("00", 263, 2, "ascii");
+  let csum = 0;
+  for (let i = 0; i < 512; i += 1) csum += fakeHeader[i]!;
+  fakeHeader.write(csum.toString(8).padStart(6, "0"), 148, 6, "ascii");
+  fakeHeader[154] = 0;
+  fakeHeader[155] = 0x20;
+  const bombArchive = gzipSync(Buffer.concat([fakeHeader, zeroPayload, Buffer.alloc(1024, 0)]));
+  await assert.rejects(
+    () => inspectAndNormalizeWorkspaceSnapshotArchive(bombArchive, { ...DEFAULT_LIMITS, maxCompressionRatio: 10 }),
+    (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_compression_ratio_exceeded",
+  );
+});
+
+test("dual-gate lifecycle blocks volume cleanup on active refs and enforces receipt ownership + revoke check", async () => {
+  const snapshotId = randomUUID();
+  const generation = randomUUID();
+  const volumeName = `deepsonar-ws-snap-g${generation.replaceAll("-", "")}`;
+
+  // 1. 存在活跃内容引用时禁止回收（即便分配回执合法）
+  let removeCalled = false;
+  const activeOutcome = await cleanupWorkspaceSnapshotVolume(
+    { snapshotId, volumeName, generation, allocationReceipt: "42" },
+    async () => {
+      removeCalled = true;
+    },
+    async () =>
+      makeFakeSession((sqlText) => {
+        if (sqlText.includes("pg_advisory_lock")) return [{ backend_pid: 101 }];
+        if (sqlText.includes("pg_advisory_unlock")) return [{}];
+        if (sqlText.includes("FROM audit_logs")) return [{ owned: true }];
+        if (sqlText.includes("active_refs")) return [{ active_refs: 2 }];
+        if (sqlText.includes("SELECT pg_backend_pid")) return [{ backend_pid: 101 }];
+        return [];
+      }),
+  );
+  assert.equal(activeOutcome, "skipped_active_refs");
+  assert.equal(removeCalled, false);
+
+  // 2. 回执错配 -> conflict，不删卷
+  const conflictOutcome = await cleanupWorkspaceSnapshotVolume(
+    { snapshotId, volumeName, generation, allocationReceipt: "99" },
+    async () => {
+      removeCalled = true;
+    },
+    async () =>
+      makeFakeSession((sqlText) => {
+        if (sqlText.includes("pg_advisory_lock")) return [{ backend_pid: 102 }];
+        if (sqlText.includes("pg_advisory_unlock")) return [{}];
+        if (sqlText.includes("FROM audit_logs")) return [{ owned: false }];
+        if (sqlText.includes("SELECT pg_backend_pid")) return [{ backend_pid: 102 }];
+        return [];
+      }),
+  );
+  assert.equal(conflictOutcome, "skipped_conflict");
+  assert.equal(removeCalled, false);
+
+  // 3. 无回执且无本地记录 -> untracked 保留
+  const untrackedOutcome = await cleanupWorkspaceSnapshotVolume(
+    { snapshotId, volumeName, generation },
+    async () => {
+      removeCalled = true;
+    },
+    async () =>
+      makeFakeSession((sqlText) => {
+        if (sqlText.includes("pg_advisory_lock")) return [{ backend_pid: 103 }];
+        if (sqlText.includes("pg_advisory_unlock")) return [{}];
+        if (sqlText.includes("FROM canvas_workspace_snapshots")) return [];
+        if (sqlText.includes("SELECT pg_backend_pid")) return [{ backend_pid: 103 }];
+        return [];
+      }),
+  );
+  assert.equal(untrackedOutcome, "untracked");
+  assert.equal(removeCalled, false);
+
+  // 4. 零活跃引用 + 有效回执 -> 删除成功
+  const removedOutcome = await cleanupWorkspaceSnapshotVolume(
+    { snapshotId, volumeName, generation, allocationReceipt: "42" },
+    async (assertPermitted) => {
+      await assertPermitted();
+      removeCalled = true;
+    },
+    async () =>
+      makeFakeSession((sqlText) => {
+        if (sqlText.includes("pg_advisory_lock")) return [{ backend_pid: 104 }];
+        if (sqlText.includes("pg_advisory_unlock")) return [{}];
+        if (sqlText.includes("FROM audit_logs")) return [{ owned: true }];
+        if (sqlText.includes("active_refs")) return [{ active_refs: 0 }];
+        if (sqlText.includes("SELECT pg_backend_pid")) return [{ backend_pid: 104 }];
+        return [];
+      }),
+  );
+  assert.equal(removedOutcome, "removed");
+  assert.equal(removeCalled, true);
+
+  // 5. 挂载锁在快照被撤销后立即拒绝
+  await assert.rejects(
+    () =>
+      withWorkspaceSnapshotMountLock(
+        snapshotId,
+        "a".repeat(64),
+        async () => "should-not-run",
+        async () =>
+          makeFakeSession((sqlText) => {
+            if (sqlText.includes("pg_advisory_lock")) return [{ backend_pid: 105 }];
+            if (sqlText.includes("pg_advisory_unlock")) return [{}];
+            if (sqlText.includes("FROM canvas_workspace_snapshots")) {
+              return [{ status: "revoked", content_sha256: "a".repeat(64) }];
+            }
+            if (sqlText.includes("SELECT pg_backend_pid")) return [{ backend_pid: 105 }];
+            return [];
+          }),
+      ),
+    (err: unknown) => err instanceof WorkspaceSnapshotLifecycleConflictError && err.reason === "snapshot_revoked",
+  );
+});
+
+test("LocalBlobStore supports workspace-snapshots CAS keys and synthetic benchmark conforms to schema", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-ws-blob-"));
+  try {
+    const store = new LocalBlobStore(dir);
+    const packed = packFilesToWorkspaceSnapshotArchive(
+      [{ path: "README.md", bytes: Buffer.from("# baseline\n") }],
+      DEFAULT_LIMITS,
+    );
+    const uri = workspaceSnapshotBlobUri(packed.contentSha256);
+    assert.equal(assertWorkspaceSnapshotBlobUri(uri), uri);
+    await store.put(uri, packed.archiveBytes);
+    assert.equal(await store.exists(uri), true);
+    assert.deepEqual(await store.get(uri), packed.archiveBytes);
+    assert.throws(() => assertWorkspaceSnapshotBlobUri("workspace-snapshots/../escape"), /invalid_workspace_snapshot_blob_uri/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  const benchmarkUrl = new URL("../../../../../agent-harness/workspace-snapshot-benchmark.mjs", import.meta.url).href;
+  const benchmarkModule = (await import(benchmarkUrl)) as {
+    runSyntheticWorkspaceSnapshotBenchmark: (opts?: { fileCount?: number; workerRuns?: number }) => Promise<unknown>;
+  };
+  const manifest = await benchmarkModule.runSyntheticWorkspaceSnapshotBenchmark({ fileCount: 8, workerRuns: 2 });
+  const parsed = WorkspaceSnapshotBenchmarkManifest.parse(manifest);
+  assert.equal(parsed.entries.length, 2);
+  assert.ok(parsed.entries.every((entry) => entry.recall_effect === "unknown"));
+});

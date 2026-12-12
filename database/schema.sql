@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 86);
+INSERT INTO schema_meta (id, version) VALUES ('global', 87);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1190,6 +1190,122 @@ CREATE TABLE job_shared_asset_versions (
   )
 );
 CREATE INDEX job_shared_asset_versions_version_idx ON job_shared_asset_versions (version_id);
+
+-- Canvas 级不可变工作区快照（#1512 首切片：仅开放只读 source_baseline）。
+-- 与单文件 shared_assets 解耦：按 (project_id, canvas_id, kind, snapshot_version) 唯一绑定，
+-- 撤销即阻止新交付，活跃 Job/Attempt 引用期间通过 ON DELETE RESTRICT 与双门锁禁止回收。
+CREATE TABLE workspace_snapshot_blobs (
+  content_sha256 text PRIMARY KEY,
+  archive_bytes bigint NOT NULL,
+  unpacked_bytes bigint NOT NULL,
+  file_count integer NOT NULL,
+  archive_format text NOT NULL DEFAULT 'tar.gz',
+  blob_uri text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT workspace_snapshot_blobs_sha_check CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT workspace_snapshot_blobs_archive_bytes_check CHECK (archive_bytes >= 0),
+  CONSTRAINT workspace_snapshot_blobs_unpacked_bytes_check CHECK (unpacked_bytes >= 0),
+  CONSTRAINT workspace_snapshot_blobs_file_count_check CHECK (file_count >= 0),
+  CONSTRAINT workspace_snapshot_blobs_format_check CHECK (archive_format IN ('tar.gz')),
+  CONSTRAINT workspace_snapshot_blobs_uri_check CHECK (
+    blob_uri ~ '^workspace-snapshots/sha256/[0-9a-f]{2}/[0-9a-f]{64}$'
+  )
+);
+
+CREATE TABLE canvas_workspace_snapshots (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL,
+  canvas_id text NOT NULL,
+  kind text NOT NULL,
+  snapshot_version integer NOT NULL,
+  content_sha256 text NOT NULL REFERENCES workspace_snapshot_blobs(content_sha256) ON DELETE RESTRICT,
+  manifest_sha256 text NOT NULL,
+  source_meta_json jsonb NOT NULL DEFAULT '{}',
+  labels_json jsonb NOT NULL DEFAULT '{}',
+  origin text NOT NULL,
+  status text NOT NULL DEFAULT 'active',
+  revoked_at timestamptz,
+  revoked_reason text,
+  archived_at timestamptz,
+  created_by text NOT NULL,
+  created_by_job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (project_id, canvas_id) REFERENCES canvases(project_id, id) ON DELETE RESTRICT,
+  CONSTRAINT canvas_workspace_snapshots_kind_check CHECK (kind IN ('source_baseline')),
+  CONSTRAINT canvas_workspace_snapshots_version_check CHECK (snapshot_version >= 1),
+  CONSTRAINT canvas_workspace_snapshots_manifest_sha_check CHECK (manifest_sha256 ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT canvas_workspace_snapshots_origin_check CHECK (origin IN ('human', 'agent', 'system')),
+  CONSTRAINT canvas_workspace_snapshots_status_check CHECK (status IN ('active', 'revoked', 'archived')),
+  CONSTRAINT canvas_workspace_snapshots_revoked_consistency_check CHECK (
+    (status = 'revoked' AND revoked_at IS NOT NULL)
+    OR (status <> 'revoked' AND revoked_at IS NULL)
+  ),
+  CONSTRAINT canvas_workspace_snapshots_archived_consistency_check CHECK (
+    (status = 'archived' AND archived_at IS NOT NULL)
+    OR (status <> 'archived' AND archived_at IS NULL)
+  ),
+  UNIQUE (canvas_id, kind, snapshot_version)
+);
+CREATE INDEX canvas_workspace_snapshots_canvas_idx
+  ON canvas_workspace_snapshots (project_id, canvas_id, kind, status, snapshot_version DESC);
+CREATE INDEX canvas_workspace_snapshots_blob_idx
+  ON canvas_workspace_snapshots (content_sha256);
+
+-- Agent 发布的 Canvas 工作区快照必须在租约有效且归属同一 Canvas 的运行期事务内提交。
+CREATE FUNCTION workspace_snapshot_agent_publish_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  job_status text;
+  job_lease_expires_at timestamptz;
+  job_sandbox_id text;
+  job_project_id uuid;
+  job_canvas_id text;
+BEGIN
+  IF NEW.origin = 'agent' THEN
+    SELECT j.status, j.lease_expires_at, j.sandbox_id, j.project_id, j.canvas_id
+      INTO job_status, job_lease_expires_at, job_sandbox_id, job_project_id, job_canvas_id
+      FROM jobs j
+     WHERE j.id = NEW.created_by_job_id
+     FOR UPDATE;
+    IF NOT FOUND
+       OR job_status <> 'running'
+       OR job_lease_expires_at IS NULL
+       OR job_lease_expires_at <= clock_timestamp()
+       OR job_sandbox_id IS NULL
+       OR job_project_id IS DISTINCT FROM NEW.project_id
+       OR job_canvas_id IS DISTINCT FROM NEW.canvas_id THEN
+      RAISE EXCEPTION 'workspace_snapshot_publish_job_not_running' USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER workspace_snapshot_agent_publish_guard_trigger
+  BEFORE INSERT ON canvas_workspace_snapshots
+  FOR EACH ROW EXECUTE FUNCTION workspace_snapshot_agent_publish_guard();
+
+CREATE TABLE job_workspace_snapshots (
+  job_id uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  -- 禁止在存在 Job 引用时直接删除快照记录；回收器须额外校验零活跃 Job/Attempt 引用。
+  snapshot_id uuid NOT NULL REFERENCES canvas_workspace_snapshots(id) ON DELETE RESTRICT,
+  project_id uuid NOT NULL,
+  canvas_id text NOT NULL,
+  kind text NOT NULL,
+  snapshot_version integer NOT NULL,
+  content_sha256 text NOT NULL,
+  mount_path text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (job_id, kind),
+  FOREIGN KEY (project_id, canvas_id) REFERENCES canvases(project_id, id) ON DELETE RESTRICT,
+  CONSTRAINT job_workspace_snapshots_kind_check CHECK (kind IN ('source_baseline')),
+  CONSTRAINT job_workspace_snapshots_version_check CHECK (snapshot_version >= 1),
+  CONSTRAINT job_workspace_snapshots_sha_check CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT job_workspace_snapshots_path_check CHECK (
+    mount_path = '/workspace/.deepsonar/snapshots/source_baseline'
+  )
+);
+CREATE INDEX job_workspace_snapshots_snapshot_idx
+  ON job_workspace_snapshots (snapshot_id, job_id);
 
 CREATE TABLE canvas_nodes (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

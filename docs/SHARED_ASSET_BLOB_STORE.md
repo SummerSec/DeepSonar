@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
-> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489）**；索引见 [`README.md`](README.md)。
-> 同步日期：2026-12-08
+> 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512）**；索引见 [`README.md`](README.md)。
+> 同步日期：2026-12-12
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -213,3 +213,13 @@ docker compose exec -T scheduler node /app/apps/scheduler/dist/shared-asset-owne
 - 使用 `BLOB_STORE=fs` 时，位于 `BLOB_DIR/shared-assets/sha256/…` 的既有本地文件继续有效。
 - 迁移至 S3 时：将该目录树完整复制到目标桶（如有 `BLOB_S3_PREFIX` 则按前缀放置），配置 `BLOB_STORE=s3` 并重启 Scheduler。
 - 切换存储后端无需任何数据库 schema 变更。
+
+## Canvas 级只读工作区快照（#1512 首切片）
+
+与单文件 `shared_assets` 解耦，新增 `workspace_snapshot_blobs`、`canvas_workspace_snapshots`、`job_workspace_snapshots`（schema 87）及独立 CAS 键前缀 `workspace-snapshots/sha256/<first-2>/<64-hex>`（原生支持 `fs` 与 `s3`）：
+
+- **范围与冻结**：首切片仅开放只读 `source_baseline` 类别，固定四元组 `(project_id, canvas_id, snapshot_version, content_sha256)`；Job 创建时显式冻结进 `agent_snapshot_json.workspace_snapshots` 并写入 `job_workspace_snapshots`，不自动选择最新版本，不构成 Fact / Artifact / Finding，也不改变 Verify 硬门。
+- **同一权限与撤销边界**：清单、详情、归档下载、Job 冻结与 provision 共用 `authorizeCanvasWorkspaceSnapshotAccess`（强制 `project_id` + `canvas_id` 同源）；`active → revoked` 立即阻止新冻结、待 provision 挂载（`workspace_snapshot_revoked`）与正文下载，同时如实声明不收回撤销前已运行 Job 的既有副本。
+- **持久化前硬拒**：宿主归档器（[`archive.ts`](../apps/scheduler/src/domains/workspace-snapshots/archive.ts)）拒绝路径穿越、`symlink`/`hardlink`/设备节点/特殊权限位、`.deepsonar/`、`.env*`、常见凭据目录、`.git/config` 内嵌凭据、受管动态 token 以及超文件数/超解压字节/超膨胀比输入，命中即整次失败且零写入。
+- **按快照版本共享 `:ro` 卷与双门回收**：`local-docker` 模式下，[`DockerWorkspaceSnapshotVolumeManager`](../packages/runtime-sandbox/src/workspace-snapshot-volume.ts) 经 `deepsonar-ws-snap-g<gen>` 以只读模式挂载至 `/workspace/.deepsonar/snapshots/source_baseline`，各 Job 保持独立可写 `/workspace`；回收须同时满足「零活跃 Job/Attempt 引用」与「`audit_logs` 分配回执匹配」，无回执或冲突卷按 `#1489` 三分类保护。Kubernetes 模式对工作区快照 fail closed（`workspace_snapshot_runtime_unsupported`）。
+- **合成基准与验证边界**：[`agent-harness/workspace-snapshot-benchmark.mjs`](../agent-harness/workspace-snapshot-benchmark.mjs) 输出 `deepsonar.workspace-snapshot-benchmark/v1` 清单（`verification_boundary=synthetic_isolated`、`recall_effect=unknown`）；工程验收走 `pnpm ci:unit:shared-assets`、`pnpm ci:integration:shared-assets`、`pnpm ci:unit:runtime-sandbox`。

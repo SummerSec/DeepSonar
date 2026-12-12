@@ -128,6 +128,16 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 
 Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `publish_shared_asset`。前者支持 `scope/prefix/limit/offset`，后者只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。
 
+### Canvas 工作区快照（#1512）
+
+| 方法 | 路径 | Scope | 说明 |
+| --- | --- | --- | --- |
+| GET / POST | /projects/:id/canvases/:canvasId/workspace-snapshots | assets:read / assets:write | Canvas 只读 `source_baseline` 快照清单与上传；GET 支持 `limit/offset/include_inactive`，POST 接受 `tar.gz` 字节流并在持久化前硬拒路径穿越、符号链接/硬链接与凭据 |
+| GET | /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId | assets:read | 查看单条快照元数据（强制校验 `project_id + canvas_id` 同源） |
+| GET | /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive | assets:read | 下载活跃快照归档；与清单共用同一授权判定，撤销或归档后拒绝 |
+| POST | /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/revoke | assets:write | 撤销快照 `{reason?}`；立即阻止新冻结、新 provision 挂载与下载，不声称收回运行中 Job 的既有副本 |
+| POST | /projects/:id/canvases/:canvasId/workspace-snapshots/:snapshotId/archive | assets:write | 归档快照；存在活跃 Job 或活跃 Attempt 引用时返回 409 拒绝 |
+
 ### Job
 
 | 方法 | 路径 | Scope | 说明 |

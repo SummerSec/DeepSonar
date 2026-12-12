@@ -33,6 +33,7 @@ import {
 } from "../plan-protocol/execution.js";
 import { readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import type { SharedAssetSelection } from "../shared-assets/index.js";
+import { recordJobWorkspaceSnapshots, resolveAndFreezeWorkspaceSnapshotForJob, workspaceSnapshotControlError, WorkspaceSnapshotError } from "../workspace-snapshots/index.js";
 import {
   freezeAgentSnapshotNetworkPolicy,
   roleNameForJobType,
@@ -999,6 +1000,19 @@ export function createEventIngestionSideEffectApplication(
     if (intent.goal_review) {
       snapshot = await freezeGoalReviewAssignment(tx, String(job.project_id), canvasId, snapshot, intent.goal_review);
     }
+    if (intent.workspace_snapshot_id) {
+      try {
+        const frozenWs = await resolveAndFreezeWorkspaceSnapshotForJob(tx as unknown as typeof sql, {
+          projectId: String(job.project_id), canvasId, snapshotId: intent.workspace_snapshot_id,
+          expectedSha256: intent.expected_workspace_snapshot_sha256 ?? null,
+          roleKind: snapshot.role_kind ?? "role", roleName: baseRole,
+        });
+        snapshot = { ...snapshot, workspace_snapshots: [frozenWs] };
+      } catch (error) {
+        if (error instanceof WorkspaceSnapshotError) throw workspaceSnapshotControlError(error);
+        throw error;
+      }
+    }
     return {
       it: intent,
       role: baseRole,
@@ -1102,6 +1116,9 @@ export function createEventIngestionSideEffectApplication(
       RETURNING id`;
     if (!roleJob) throw new Error("Hub Intent materialization did not create a Job");
     await ports.recordJobSharedAssets(tx, roleJob.id as string, snapshot.shared_assets ?? []);
+    if (snapshot.workspace_snapshots?.length) {
+      await recordJobWorkspaceSnapshots(tx as unknown as typeof sql, roleJob.id as string, snapshot.workspace_snapshots);
+    }
 
     const [{ next_y }] = await tx<[{ next_y: number }]>`
       SELECT COALESCE(MAX(y), 60) + 140 AS next_y

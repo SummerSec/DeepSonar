@@ -193,6 +193,12 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     '- 示例：`{"scope":"project","source_path":"/workspace/dist/repro.sh","key":"scripts/repro.sh","content_type":"text/x-shellscript"}`',
     '- 二进制/PoC 示例：`{"scope":"finding","source_path":"/workspace/poc/harness","key":"openharmony/poc/harness.bin","content_type":"application/octet-stream"}`',
   ].join("\n"),
+  publish_workspace_snapshot: [
+    "### `publish_workspace_snapshot` — 发布 Canvas 级不可变只读工作区基线（source_baseline）",
+    "- 参数：`source_dir`（必填，`/workspace/` 下的相对目录，不含 `..`、符号链接、硬链接、`.deepsonar` 或凭据文件）、`kind`（当前仅允许 `source_baseline`）、可选 `source_revision`、`repo_ref`、`labels`。",
+    "- 边界：仅 running Job 可发布到当前 `(project_id, canvas_id)`；打包、凭据/路径硬拒与摘要计算全部由宿主完成；快照不构成 Fact/Artifact/Finding，也不替代 Verify 硬门。",
+    '- 示例：`{"kind":"source_baseline","source_dir":"repo","source_revision":"abc1234"}`',
+  ].join("\n"),
   ack_human_message: [
     "### `ack_human_message` — 确认已收到并纳入处理一条人工消息",
     "- 参数：`message_id`（必填，UUID，必须来自注入到本 Job 的人工消息）；`summary`（可选，最多 500 字符，简述如何纳入当前工作）。",
@@ -228,6 +234,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   graph_query: "注意：先 overview 再收窄；不要用多次查询拼回全图。from 只能引用返回的 referable_ids。超限后收窄查询或改用 overview，不要换 canvas。",
   list_shared_assets: "注意：只读取返回的冻结挂载路径；不得修改共享挂载，也不得通过 HTTP、curl 或 S3 另行获取。",
   publish_shared_asset: "注意：只发布普通 /workspace 工作文件；不得发布平台运行目录或 CLI 用户/配置目录中的内容，拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
+  publish_workspace_snapshot: "注意：仅发布 /workspace 下不含符号链接、硬链接与凭据文件的普通目录为只读 source_baseline；快照仅作输入基线，不构成 Fact/Finding。",
   ack_human_message: "注意：只有显式 ACK 才算已确认；message_id 必须来自注入文本，不得用自然语言替代；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
 };
 

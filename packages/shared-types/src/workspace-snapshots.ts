@@ -1,0 +1,100 @@
+import { z } from "zod";
+
+/**
+ * Canvas 级不可变工作区快照共享契约（#1512 首切片）。
+ *
+ * 首切片仅开放只读 `source_baseline` 类别，冻结四元组
+ * `(project_id, canvas_id, snapshot_version, content_sha256)`，
+ * 不自动漂移到最新版本，也不构成 Fact / Artifact / Finding。
+ */
+export const WORKSPACE_SNAPSHOT_KINDS = ["source_baseline"] as const;
+export type WorkspaceSnapshotKind = (typeof WORKSPACE_SNAPSHOT_KINDS)[number];
+
+export const WORKSPACE_SNAPSHOT_STATUSES = ["active", "revoked", "archived"] as const;
+export type WorkspaceSnapshotStatus = (typeof WORKSPACE_SNAPSHOT_STATUSES)[number];
+
+export const WORKSPACE_SNAPSHOT_ORIGINS = ["human", "agent", "system"] as const;
+export type WorkspaceSnapshotOrigin = (typeof WORKSPACE_SNAPSHOT_ORIGINS)[number];
+
+export const WORKSPACE_SNAPSHOT_MOUNT_ROOT = "/workspace/.deepsonar/snapshots" as const;
+export const SOURCE_BASELINE_MOUNT_PATH = "/workspace/.deepsonar/snapshots/source_baseline" as const;
+export const WORKSPACE_SNAPSHOT_CATALOG_PATH = "/workspace/.deepsonar/workspace-snapshots-catalog.json" as const;
+export const WORKSPACE_SNAPSHOT_BENCHMARK_SCHEMA = "deepsonar.workspace-snapshot-benchmark/v1" as const;
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const SAFE_RELATIVE_DIR_RE = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*(?:^|\/)\.(?:\/|$))[A-Za-z0-9._/@+-]{1,200}$/;
+
+export const WorkspaceSnapshotKindSchema = z.enum(WORKSPACE_SNAPSHOT_KINDS);
+export const WorkspaceSnapshotStatusSchema = z.enum(WORKSPACE_SNAPSHOT_STATUSES);
+
+/** 冻结进 Job `agent_snapshot_json` 的只读快照引用（无宿主路径与存储凭据）。 */
+export const WorkspaceSnapshotFrozenRef = z
+  .object({
+    snapshot_id: z.string().uuid(),
+    project_id: z.string().uuid(),
+    canvas_id: z.string().min(1).max(128),
+    kind: WorkspaceSnapshotKindSchema,
+    snapshot_version: z.number().int().min(1),
+    content_sha256: z.string().regex(SHA256_RE),
+    manifest_sha256: z.string().regex(SHA256_RE),
+    archive_bytes: z.number().int().min(0),
+    unpacked_bytes: z.number().int().min(0),
+    file_count: z.number().int().min(0),
+    mount_path: z.literal(SOURCE_BASELINE_MOUNT_PATH),
+    source_revision: z.string().min(1).max(200).optional(),
+  })
+  .strict();
+export type WorkspaceSnapshotFrozenRef = z.infer<typeof WorkspaceSnapshotFrozenRef>;
+
+/**
+ * Control API `publish_workspace_snapshot` 提案负载。
+ * Agent 仅提案相对目录与可选修订标识，打包、安全扫描与摘要计算全由 Scheduler 宿主完成。
+ */
+export const PublishWorkspaceSnapshotPayload = z
+  .object({
+    kind: WorkspaceSnapshotKindSchema.default("source_baseline"),
+    source_dir: z
+      .string()
+      .min(1)
+      .max(200)
+      .regex(SAFE_RELATIVE_DIR_RE, "source_dir must be a safe relative directory path under /workspace"),
+    source_revision: z.string().trim().min(1).max(200).optional(),
+    repo_ref: z.string().trim().min(1).max(500).optional(),
+    labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
+  })
+  .strict();
+export type PublishWorkspaceSnapshotPayload = z.infer<typeof PublishWorkspaceSnapshotPayload>;
+
+/** 受控基准清单（仅记录隔离冷启动量测，不替代真实模型漏洞召回实测）。 */
+export const WorkspaceSnapshotBenchmarkEntry = z
+  .object({
+    case_id: z.string().min(1).max(120),
+    arm: z.enum(["baseline_fresh_workspace", "source_baseline_readonly_mount"]),
+    repo_fixture_sha256: z.string().regex(SHA256_RE),
+    file_count: z.number().int().min(0),
+    unpacked_bytes: z.number().int().min(0),
+    archive_bytes: z.number().int().min(0),
+    timings_ms: z
+      .object({
+        snapshot_publish_ms: z.number().finite().nonnegative(),
+        blob_materialize_ms: z.number().finite().nonnegative(),
+        volume_prepare_ms: z.number().finite().nonnegative(),
+        sandbox_provision_ms: z.number().finite().nonnegative(),
+        worker_time_to_first_read_ms: z.number().finite().nonnegative(),
+      })
+      .strict(),
+    verification_boundary: z.literal("synthetic_isolated"),
+    recall_effect: z.literal("unknown"),
+  })
+  .strict();
+export type WorkspaceSnapshotBenchmarkEntry = z.infer<typeof WorkspaceSnapshotBenchmarkEntry>;
+
+export const WorkspaceSnapshotBenchmarkManifest = z
+  .object({
+    schema: z.literal(WORKSPACE_SNAPSHOT_BENCHMARK_SCHEMA),
+    generated_at: z.string().datetime(),
+    environment: z.enum(["synthetic_isolated", "local_docker"]),
+    entries: z.array(WorkspaceSnapshotBenchmarkEntry).min(1).max(200),
+  })
+  .strict();
+export type WorkspaceSnapshotBenchmarkManifest = z.infer<typeof WorkspaceSnapshotBenchmarkManifest>;

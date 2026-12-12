@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-08
+> 同步日期：2026-12-12
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -451,3 +451,8 @@ WS 使用一次性 ticket、项目/Job scope 与本地 Evidence catch-up。`stre
 transfer 域校验格式、hash、版本/计数、项目 scope、路径与 provenance。导入可保留历史 Job 终态、旧 Attempt/effect 与 provenance，但不能恢复历史 token、沙箱或 secret，也不直接授权新 active execution；重跑须按当前 admission 与 snapshot 重新治理，导入与导出均写审计。
 
 [#776 A 基线](../REPAIR_FEEDBACK_BASELINE.md)冻结当前字段完整性与 operation/error/effect 恢复矩阵（进程内幂等缓存与广告预算不构成持久修正链）；[#776 B](../REPAIR_FEEDBACK_DONE_REPAIR.md) 为 `mark_job_done` 增加必填 proposal revision header、原 key 只读回执查询与持久拒绝计数（`accepted` / `persisted_deferred` 不是终态或效果结算）。
+
+### Canvas 只读工作区快照接口（#1512 首切片）
+
+- **管理 API**（`/projects/:id/canvases/:canvasId/workspace-snapshots`、`/:snapshotId`、`/:snapshotId/archive`、`/:snapshotId/revoke`）：清单、详情与归档下载共用 `authorizeCanvasWorkspaceSnapshotAccess`（强制 `project_id` + `canvas_id` 同源，`assets:read`/`assets:write` scope）；撤销立即阻止新冻结、provision 挂载与正文下载，响应如实标注 `existing_running_jobs_not_recalled=true`；归档在存在活跃 Job/Attempt 引用时返回 `409 workspace_snapshot_active_refs`。
+- **Control API**：`publish_workspace_snapshot`（仅开放 `source_baseline`）接受 `/workspace` 相对目录提案，由宿主扫描并打包为确定性 `tar.gz`；命中路径穿越、`symlink`/`hardlink`、凭据文件/内嵌 token 或配额超限时返回脱敏可修正 `RepairFeedback`，零写入落盘。Hub Intent 通过 `workspace_snapshot_id`（及可选 `expected_workspace_snapshot_sha256`）显式冻结精确版本，不自动选择最新；`review`/`verify` 仅允许读取 `source_baseline`。详见 [SHARED_ASSET_BLOB_STORE.md](../SHARED_ASSET_BLOB_STORE.md#canvas-级只读工作区快照1512-首切片)。

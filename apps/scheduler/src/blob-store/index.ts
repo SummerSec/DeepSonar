@@ -8,9 +8,11 @@ export {
   assertManagedBlobUri,
   assertSharedAssetBlobUri,
   assertTrafficEvidenceBlobUri,
+  assertWorkspaceSnapshotBlobUri,
   objectKeyFor,
   sharedAssetBlobUri,
   trafficEvidenceBlobUri,
+  workspaceSnapshotBlobUri,
 } from "./keys.js";
 export { LocalBlobStore } from "./local.js";
 export { S3BlobStore } from "./s3.js";

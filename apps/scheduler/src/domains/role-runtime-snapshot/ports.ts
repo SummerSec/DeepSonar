@@ -122,6 +122,8 @@ export interface RoleRuntimeSnapshotResult {
   /** Exact immutable shared-asset versions selected when this Job is created. */
   shared_assets?: SharedAssetSelection[];
   shared_assets_revision?: string;
+  /** Exact immutable Canvas workspace snapshots frozen at Job creation (#1512; source_baseline only). */
+  workspace_snapshots?: import("@deepsonar/shared-types").WorkspaceSnapshotFrozenRef[];
 }
 
 export interface RoleRuntimeSnapshotApplication {

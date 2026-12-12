@@ -2,6 +2,8 @@ import { TaskGoalReviewRequest, TaskGoalReviewResult } from "./task-goal-review.
 export * from "./finding-verification.js";
 export * from "./task-goal-review.js";
 export * from "./runtime-image-retirement.js";
+import { PublishWorkspaceSnapshotPayload } from "./workspace-snapshots.js";
+export * from "./workspace-snapshots.js";
 import { TaskResultProposal } from "./task-result.js";
 export * from "./task-result.js";
 import { z } from "zod";
@@ -1348,6 +1350,9 @@ export const HubIntentPayload = z
       )
       .max(8)
       .optional(),
+    // Hub 可选显式冻结同 Canvas 的只读 source_baseline 快照精确版本（#1512；不自动选最新）。
+    workspace_snapshot_id: z.string().uuid().optional(),
+    expected_workspace_snapshot_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   })
   .strict();
 export type HubIntentPayload = z.infer<typeof HubIntentPayload>;
@@ -1449,6 +1454,7 @@ export const ControlToolPayloadSchemas = {
   list_shared_assets: ListSharedAssetsPayload,
   graph_query: GraphQueryPayload,
   publish_shared_asset: PublishSharedAssetPayload,
+  publish_workspace_snapshot: PublishWorkspaceSnapshotPayload,
   emit_progress: ProgressPayload,
   emit_fact: EmitFactPayload,
   emit_finding: EmitFindingPayload,
@@ -1574,6 +1580,7 @@ export const PlatformToolName = z.enum([
   "list_shared_assets",
   "graph_query",
   "publish_shared_asset",
+  "publish_workspace_snapshot",
   "ack_human_message",
 ]);
 export type PlatformToolName = z.infer<typeof PlatformToolName>;
@@ -1710,6 +1717,7 @@ export const ALL_PLATFORM_TOOLS: PlatformToolName[] = [
   "list_shared_assets",
   "graph_query",
   "publish_shared_asset",
+  "publish_workspace_snapshot",
   "emit_progress",
   "emit_fact",
   "emit_finding",
