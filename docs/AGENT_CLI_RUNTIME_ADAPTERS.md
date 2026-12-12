@@ -501,10 +501,10 @@ workspace 文件可用现有 shell/read 工具按字节/行读取；evidence 文
 
 CI 失败注释最多保留冒烟测试 stderr 的最后 8 KiB。运行时 CLI 的 stderr 单独处理：精确脱敏密钥后，按 `runtime.stderr` 分块写入归一化证据，总上限为 1 MiB，截断时明确记录。Job 错误只保留简短的尾部摘要。
 
-完整模型回合的 OpenSandbox 厂商端到端测试（E2E，`pnpm ci:smoke:opensandbox-cli-control`）仍需对应的 Provider 凭据。凭据不可用必须与适配器或解析器失败分开报告。模拟 LLM 不能替代该验证。
+完整模型回合的 OpenSandbox 厂商端到端测试（E2E）仍需对应的 Provider 凭据。凭据不可用必须与适配器或解析器失败分开报告。模拟 LLM 不能替代该验证。
 
 ### DSH 冒烟测试与体积测量
 
 运行时 smoke：本地 `agent-harness/dsh-sdk-smoke-driver.mjs` 已用官方 package 验证 native bash、PTC `run_code`、原生子代理的 Gateway/model/reasoning 继承、Gateway token、同进程 follow-up、v4 capture、跨进程 resume 拒绝和 shutdown；`agent-harness/dsh-cordis-smoke-config.mjs` 是 profile smoke helper，`agent-harness/check-dsh-runtime.mjs`、`agent-harness/test-dsh-cordis.mjs` 与 `packages/runtime-sandbox/src/runtime-adapters.test.ts` 验证 lock/profile/Docker 与 adapter 契约。
 
-该次本地验证无法使用 Docker。容器启动与既有镜像体积预算仍由 CI gate 校验。本地仅测得 npm 依赖闭包解包后约 505 MiB，gzip 压缩后约 139 MiB。这两个数值均不代表镜像体积。完整 `pnpm ci:smoke:opensandbox-cli-control` 仍需要对应 Provider 凭据。
+该次本地验证无法使用 Docker。容器启动与既有镜像体积预算仍由 CI gate 校验。本地仅测得 npm 依赖闭包解包后约 505 MiB，gzip 压缩后约 139 MiB。这两个数值均不代表镜像体积。完整厂商端到端验证仍需要对应 Provider 凭据。

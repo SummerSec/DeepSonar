@@ -2,7 +2,7 @@
 
 > 状态：**as-built**（#1484 / #1546）。记录平台审计、通用证据可见性，以及网络流量审计的采集、存储、权限、保留与删除契约。
 > 同步日期：2026-12-12
-> 权威来源：`database/schema.sql`、`apps/scheduler/src/openapi.ts`、[运行时视图](architecture/06-runtime-view.md)、[人工续做](HUMAN_CONTINUATION.md)、[ARCHITECTURE.md](ARCHITECTURE.md)。
+> 权威来源：`database/schema.sql`、`apps/scheduler/src/openapi.ts`、[运行时视图](architecture/06-runtime-view.md)、[人工续做](HUMAN_CONTINUATION.md)、[共享资产与冷存储](SHARED_ASSET_BLOB_STORE.md)。
 
 ## 1. 审计：写什么、写到哪
 
@@ -12,9 +12,9 @@
 
 ## 2. 证据：可见性与不可冒充
 
-- **原始过程流不进 `events`**：`events` 只存语义事件；原始过程流落 evidence 冷存储，`stream-bus` 只作非权威实时投递（`apps/scheduler/src/query-planes.ts` 的 `multi_replica` 说明）。
+- **原始过程流不进 `events`**：`events` 只存语义事件；原始过程流落 evidence 冷存储，`stream-bus` 只作非权威实时投递。
 - **补读只认本机可见的 `BLOB_DIR`**：`openapi.ts` 中对 evidence 补读端点的说明写明「只读本机 BLOB_DIR 上的 evidence NDJSON/manifest；游标 `attempt_id:seq`；本副本看不到文件时 `visibility=unavailable`，不把空页当成零丢失；WS 在 unavailable 时以 `4415 STREAM_UNAVAILABLE` 关闭」。未落盘窗口标 `unpersisted`。
-- **字节存 BlobStore**：共享资产字节经可插拔 BlobStore（`BLOB_STORE=fs|s3`）存放，逻辑键 `shared-assets/sha256/<aa>/<sha256>`，不进 PostgreSQL JSONB、画布或 Graph YAML（见 [ARCHITECTURE.md](ARCHITECTURE.md) 的 Shared Assets 段）。`fs` 落在 `BLOB_DIR`（`apps/scheduler/src/config.ts` 的 `blobDir`）。
+- **字节存 BlobStore**：共享资产字节经可插拔 BlobStore（`BLOB_STORE=fs|s3`）存放，逻辑键 `shared-assets/sha256/<aa>/<sha256>`，不进 PostgreSQL JSONB、画布或 Graph YAML（见 [SHARED_ASSET_BLOB_STORE.md](SHARED_ASSET_BLOB_STORE.md)）。`fs` 落在 `BLOB_DIR`（`apps/scheduler/src/config.ts` 的 `blobDir`）。
 - **人工续做材料是受限封存**：只保存有界文件，先扫路径/大小/SHA-256；符号链接目录、硬链接、特殊文件、平台注入文件、控制目录、CLI 私有配置与凭据缓存不保存；与已知受管秘密匹配即阻断。上限 256 文件、单文件 8 MiB、总计 64 MiB、封存 60 秒超时；文件按 `human-checkpoints/request_id/hash` 落在 `BLOB_DIR`，读取重新校验，跨副本不可见不视为空恢复（见[人工续做](HUMAN_CONTINUATION.md)）。
 
 ## 3. 可见性：谁看得到

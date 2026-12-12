@@ -106,8 +106,21 @@
 ## 十四、整理文档时，分别检查文件、章节和证据
 
 - **现象**：在 `afae798a` 上，`pnpm ci:unit:docs-freshness` 的 16 项检查全部通过，但 4 处链接指向已改名的章节。检查能找到目标文件，不代表读者能跳到目标段落。
-- **先查引用，再移动文件**：用 `git grep` 查旧路径和文件名，范围包括打包脚本、测试和 CI。比如 `deploy/issue752-package-trial.mjs` 会打包 `docs/ISSUE_752_TRIAL.md`，所以在原处标明历史用途，不直接移走。仅供追溯的计划和设计稿可以归档，并同步更新引用。
+- **先查引用，再移动文件**：用 `git grep` 查旧路径和文件名，范围包括打包脚本、测试和 CI。比如历史上的 `deploy/issue752-package-trial.mjs` 曾打包 `docs/ISSUE_752_TRIAL.md`（后已随 `#1556` 一并清理），整理时必须先确认打包脚本去留，不得单边移走文档。仅供追溯的计划和设计稿可以归档，并同步更新引用。
 - **翻译前检查测试读了什么**：`job-lifecycle.test.ts` 直接读取 `docs/ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md`，用正则检查加锁顺序和状态补丁规则。只查文件名或运行文档检查，发现不了译文破坏了这些断言。修改这份文档时，保留受检查的契约原文，并用与 CI 相同的 Node.js 主版本运行 `pnpm ci:unit:job-lifecycle`。
 - **按渲染后的标题检查链接**：用 Markdown 解析器提取标题、链接、图片和显式锚点，按 GitHub 的标题规则生成片段标识。分别核对目标文件与章节。不要把代码块内的示例当成链接。再从索引反查专题，找出没有入口的文档。
 - **让证据跟着结论走**：重排前后比对需求编号、命令、摘要和链接。把测试名称、执行环境、日期和未执行原因一起移动。例如，Plan v2 的 SQL 测试当时缺少测试数据库，不能把这条限制放到 v1 的历史回归下。删除临时进度说明时，不得把「已接入」改成「已通过」。
 - **核对容易遗漏的条件**：同一条规则在摘要、正文和表格里都要成立。例如，没有卷分配回执时，还要区分本库是否存在对应 Job。仅凭「没有回执」不能判定卷的归属。
+
+## 十五、常态化清理死代码与历史资产
+
+- **现象**：2026-12-12 全仓清理（PR #1556）共删减 17,949 行与 6.5 MB 二进制，其中真正拖累维护成本的不是零星未用函数，而是长期堆积的四类资产：仅被同名测试导入的「纸面切片」文件（`prompt-composition.ts`、`research-knownness-coverage.ts`、`query-planes.ts`）、不再运行的 PoC 与一次性试验工作流、未接入 `.github/workflows/` 的孤立脚本、以及留在仓库里的大体积演示文稿和历史归档。
+- **结论**：死代码清理不能靠一次性大扫除，必须**常态化巡检 + 机械化核对 + 分级删除**。
+- **清理前四条硬检查**：
+  1. **先对齐 `origin/main` 再建独立 worktree**：不要从陈旧本地 `main` 切分支；`ci-test-hook` 等棘轮门禁直接比对 `origin/main`，基线过期会导致误报和 rebase 冲突。
+  2. **用入口可达性图找死代码，用完整 `pnpm build` 拦误删**：纯文件名 grep 会漏掉同目录相对动态导入（例如 `traffic-audit.integration.test.ts` 通过 `import("./index.js")` 间接调用 `capture-runtime.ts`）。先跑 `pnpm audit:dead-code` 找候选，删完必须跑通 `pnpm build && pnpm typecheck`。
+  3. **按三层分级推进，不混删产品决策项**：L1（零生产调用的死代码、重复构建命令、零引用脚本）和 L2（已结束的 PoC、一次性试验、大体积非代码二进制、历史归档）按固定周期清理；L3（未上线但仍涉产品取舍的域模块）单列清单、逐项确认后再删。
+  4. **用仓库指定的 Node 24 跑齐联动门禁**：本机若默认 Node 26，`stripTypeScriptTypes(..., { mode: "transform" })` 会抛 `ERR_INVALID_ARG_VALUE`。清理 PR 必须切到 Node 24，并同步跑 `pnpm ci:unit:docs-freshness`、`pnpm ci:unit:ci-test-hook`、`pnpm ci:unit:file-size`、`pnpm ci:unit:ci-routing` 与受影响 `ci:unit:*`；删除文档或脚本时在同一 PR 清理 `package.json`、`docs-freshness.test.ts` 与 `docs/architecture/` 引用。
+- **常态化节奏**：
+  - 每次大特性收敛或版本发布后，执行一次 `pnpm audit:dead-code` 巡检。
+  - 发现新增 L1/L2 项时，单独开小范围 `chore/cleanup-*` PR 清理，避免与功能改动混在一起；不引入任何向后兼容保留层。

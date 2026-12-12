@@ -173,7 +173,7 @@ Provider 是受控替身，不是实机 Engine。该项未在本机执行测试�
 | SDK 与安装 | [SDK 回归](../packages/runtime-sandbox/src/opensandbox-sdk-client.test.ts)、[版本固定回归](../packages/runtime-sandbox/src/opensandbox-version.test.ts)；`pnpm ci:unit:runtime-sandbox` | 通过模拟 create/connect，在联网前捕获已安装 SDK 的实际 ConnectionConfig 构造器。检查 `wakeRetryEnabled=false`、指标、代理、180 秒超时、`withTransportIfMissing()` 的克隆与借用行为、所持有管理器的关闭，以及上传时是否换用全新配置。不证明在线服务行为。 |
 | 配置与隔离 | [Schema 回归](../packages/runtime-sandbox/src/opensandbox-config-schema-gate.test.ts)、[部署回归](../packages/runtime-sandbox/src/opensandbox-deploy.test.ts)；同一运行时单测入口 | 轻量结构检查不同于在不可变 server 镜像中运行 `load_config`。因 Docker 确实不可用而跳过不算解析成功。CI 要求 Docker 可用。 |
 | PTY 协议 | [PTY 回归](../packages/runtime-sandbox/src/opensandbox-pty.test.ts)；同一运行时单测入口 | 离线帧、管道、取消和背压检查不能证明新版 server/execd 的实际 PTY 行为、退出码或清理结果。 |
-| 在线服务与原生平台 | [OpenSandbox 测试工具](../agent-harness/test-opensandbox-poc.ts)、`pnpm ci:smoke:opensandbox`；[Reverse 原生平台工作流](../.github/workflows/reverse-runtime.yml) | 需要精确匹配的镜像、真实 Job 和各原生平台独立的执行日志。BOM、描述符检查和 QEMU 执行都不属于原生平台运行。 |
+| 在线服务与原生平台 | [Reverse 原生平台工作流](../.github/workflows/reverse-runtime.yml) | 需要精确匹配的镜像、真实 Job 和各原生平台独立的执行日志。BOM、描述符检查和 QEMU 执行都不属于原生平台运行。 |
 | 最终组合 | [核心 CI](../.github/workflows/ci.yml)、文档、文件体量及适用的原生平台门禁 | 接入门禁不代表最终 SHA 已通过验证，也不代表获准发布。 |
 
 <a name="historical-root-integration-local-verification"></a>
@@ -238,4 +238,4 @@ Provider 是受控替身，不是实机 Engine。该项未在本机执行测试�
 
 该证据仅确认指定检出提交与所选 server 镜像组合的配置解析结果。它不能证明 gateway 后端能力、在线 Sandbox 运行、真实 PTY 或原生平台执行情况，也不能证明生产或模型验收、最终发布或后续 Root/SDK 合并后 HEAD 的 CI 结果。各项结果须分别关联实际检出提交、不可变镜像和执行日志。
 
-本文不授权生产环境或模型执行。现有生产执行豁免不意味着未知效果、非模型门禁或缺少独立质量输入的项目可视为验收通过。[历史架构文档](ARCHITECTURE.md)、[发布就绪记录](RELEASE_READINESS_POST_v0.4.4.md)和[变更日志](../CHANGELOG.md)中的历史版本事实保持不变。
+本文不授权生产环境或模型执行。现有生产执行豁免不意味着未知效果、非模型门禁或缺少独立质量输入的项目可视为验收通过。[发布就绪记录](RELEASE_READINESS_POST_v0.4.4.md)和[变更日志](../CHANGELOG.md)中的历史版本事实保持不变。
