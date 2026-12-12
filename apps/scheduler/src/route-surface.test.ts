@@ -176,6 +176,9 @@ const INTERNAL_ROUTE_ALLOWLIST = new Set([
   "PATCH /gateway/*",
   "POST /gateway/*",
   "PUT /gateway/*",
+  // Egress sidecar 流量审计回传入口（#1546）：独立短期 per-Attempt ingest token 自鉴权，不是管理面。
+  "POST /internal/traffic-audit/v1/attempts/{attemptId}/attach",
+  "POST /internal/traffic-audit/v1/attempts/{attemptId}/ingest",
   // 浏览器 WebSocket 升级入口：handler 内消费 POST /auth/ws-ticket 的一次性 ticket。
   "GET /ws",
   "GET /terminal-ws",
