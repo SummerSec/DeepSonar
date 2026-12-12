@@ -448,10 +448,12 @@ export async function finalizeTrafficCaptureSession(
   jobId: string,
   attemptId: string,
   db: Db = defaultSql,
+  attached = true,
 ): Promise<TrafficCaptureSessionRecord | null> {
   const [row] = await db`
     UPDATE traffic_capture_sessions
     SET status = CASE
+          WHEN status = 'active' AND ${attached} = false AND records_captured = 0 THEN 'not_attached'
           WHEN status = 'active' AND records_dropped = 0 AND alert_code IS NULL THEN 'complete'
           WHEN status = 'active' THEN 'incomplete'
           ELSE status

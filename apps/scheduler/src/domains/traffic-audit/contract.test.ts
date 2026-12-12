@@ -18,8 +18,20 @@ import {
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { addonLineToIngest, readAddonBlob } from "./capture-ingest.js";
+import { addonLineToIngest, captureAttemptAttached, readAddonBlob } from "./capture-ingest.js";
 import type { TrafficEvidenceSummary } from "./store.js";
+
+test("capture attachment follows the attempt directory, not the record count", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ds-traffic-attach-"));
+  try {
+    assert.equal(await captureAttemptAttached(dir, "attempt-1"), false);
+    await mkdir(path.join(dir, "attempt-1"));
+    assert.equal(await captureAttemptAttached(dir, "attempt-1"), true);
+    assert.equal(await captureAttemptAttached(dir, "../secret"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("addon blob reads stay inside the attempt directory", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "ds-traffic-blob-"));

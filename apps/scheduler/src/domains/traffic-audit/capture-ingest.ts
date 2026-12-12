@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { sql } from "../../db.js";
 import type { CaptureStatus, IngestTrafficRecordInput, RawTrafficPayload, TrafficClass, TrafficProtocol } from "./contract.js";
@@ -124,15 +124,29 @@ export async function ingestTrafficAuditCaptureDir(
   return { ingested, skipped };
 }
 
+/** The addon creates this directory on startup, including when it sees no egress. */
+export async function captureAttemptAttached(root: string, attemptId: string): Promise<boolean> {
+  if (!attemptId || attemptId.includes("/") || attemptId.includes("\\") || attemptId.includes("..")) return false;
+  const base = path.resolve(root);
+  const dir = path.resolve(base, attemptId);
+  if (!dir.startsWith(base + path.sep)) return false;
+  try {
+    return (await stat(dir)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** Ingest a shared capture directory, then close the Attempt session. Errors stay off the Job path. */
 export async function closeTrafficAuditAttempt(jobId: string, attemptId: string): Promise<void> {
   const captureDir = process.env.DEEPSONAR_TRAFFIC_AUDIT_CAPTURE_DIR;
-  if (captureDir) {
+  const attached = captureDir ? await captureAttemptAttached(captureDir, attemptId) : false;
+  if (attached && captureDir) {
     await ingestTrafficAuditCaptureDir(captureDir, attemptId).catch((error) => {
       console.error(`[traffic-audit] ingest failed ${jobId}:`, error);
     });
   }
-  await finalizeTrafficCaptureSession(jobId, attemptId).catch((error) => {
+  await finalizeTrafficCaptureSession(jobId, attemptId, undefined, attached).catch((error) => {
     console.error(`[traffic-audit] session close failed ${jobId}:`, error);
   });
 }
