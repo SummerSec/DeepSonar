@@ -24,6 +24,7 @@
 | [系统规格](architecture/01-system-specification.md)与[追溯矩阵](architecture/traceability.md) | 从需求 ID 查实现位置、验收与对应决策。 |
 | [ADR 索引](architecture/adr/README.md) | 查关键取舍、状态与取代关系。 |
 | [工程规范](architecture/11-engineering-specs.md) | 查注意力成本、变更验证、CI 路由和发布前检查。 |
+| [界面设计规范](UI_DESIGN_SPEC.md) | Web 设计与评审必读：深浅外观、排印、交互、动态画布和预览检查。 |
 
 ## 契约与 as-built
 

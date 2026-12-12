@@ -317,6 +317,8 @@ pending → claimed → provisioning → running → succeeded
 
 ## 10. 前端信息架构
 
+Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。外观支持跟随系统、浅色与深色。画布动效只表达已有状态和操作，不产生业务事件。
+
 - **一级导航**：态势、项目、Agent、Agent 市场、镜像。治理域拆为 `/settings/credentials`（Provider 账号）与 `/agents?tab=roles`（角色职责/指令/工具）。项目工作区不单设镜像页签，由项目设置跳往平台 `/images?project_id=` 统一管理（#1020）；项目 Provider 默认账号显式选择、不重复建账号编辑器（[#914](docs/architecture/09-interface-specs.md#项目默认-provider-账号选择914)）。
 - **任务工作台六个固定一级视图**（选中 `tab` / `panel` 写入 URL，后台刷新不得强制切换）：
   1. **总览**：目标、当前阶段、活跃工作、人工介入、质量与下一步动作；
