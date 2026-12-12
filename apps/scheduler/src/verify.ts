@@ -53,7 +53,7 @@ import {
   shouldCreateHumanBlocker,
   type VerifySettleTerminal,
 } from "./verify-terminal.js";
-import { applyVulnologyGateToConfirm } from "./vulnology-gate.js";
+import { applyVulnologyGateToConfirm, hubVulnologySummary } from "./vulnology-gate.js";
 import {
   evidenceSignature,
   verificationState,
@@ -1174,6 +1174,7 @@ export async function closeVerifyRound(
         kind: "confirmed_finding",
         finding_id: findingId,
         attempt: round.attempt,
+        ...(evidence.vulnology ? { vulnology: hubVulnologySummary(evidence.vulnology) } : {}),
       },
       sourceNodeIds: finding.node_id ? [finding.node_id as string] : [],
     };
@@ -1196,6 +1197,7 @@ export async function closeVerifyRound(
   // rework → pending + force Hub
   await setFindingStatus(tx, findingId, "pending", finding.node_id as string | null, "open");
   if (canvasId) await clearAutoStopped(tx, canvasId);
+  const vulnSummary = hubVulnologySummary(evidence.vulnology);
   return {
     outcome: "rework",
     forceHub: true,
@@ -1207,7 +1209,11 @@ export async function closeVerifyRound(
       missing_evidence: missing,
       conflicting_evidence_node_ids: evidence.conflicting_node_ids,
       gate_failed: gateFailed,
-      summary: opts.summary ?? (gateFailed ? "提议 confirmed 但证据硬门未通过" : "需要补充证据"),
+      ...(vulnSummary ? { vulnology: vulnSummary } : {}),
+      summary:
+        opts.summary ??
+        (typeof vulnSummary?.reason === "string" ? vulnSummary.reason : null) ??
+        (gateFailed ? "提议 confirmed 但证据硬门未通过" : "需要补充证据"),
     },
     sourceNodeIds: finding.node_id ? [finding.node_id as string] : [],
   };

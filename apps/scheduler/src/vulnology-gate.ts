@@ -1,8 +1,8 @@
 /**
  * DeepSonar 调度器 Verify 与 DeepSonar-Vulnology 形式化验证内核的桥接门禁。
- * - 默认启用（`DEEPSONAR_VULNOLOGY_ENABLED=true`, `DEEPSONAR_VULNOLOGY_ENFORCE=true`）。
- * - 未提交显式 `vulnology` 请求时默认放行（`DEEPSONAR_VULNOLOGY_REQUIRE_REQUEST=false`），
- *   不破坏既有 CTF 与非安全流程；设为 `true` 时缺请求同样阻断。
+ * - 试用阶段默认观察兼容模式（`DEEPSONAR_VULNOLOGY_ENABLED=true`, `DEEPSONAR_VULNOLOGY_ENFORCE=false`）：
+ *   与原有 `fact_first` 流程并行兼容，始终记录 `formal_verified`、`failed_gates` 与 `correction_hint` 供 Agent 查看，不阻断收口。
+ * - 显式开启 `DEEPSONAR_VULNOLOGY_ENFORCE=true` 后切入硬门阻断；未提交 `vulnology` 块时按 `requireRequest` / `requireForProfiles` 决定放行或阻断。
  * - 绝不伪造布尔前提：仅消费 Fact 或 Finding 显式提交的结构化 `vulnology` 请求体。
  */
 import { config } from "./config.js";
@@ -23,6 +23,8 @@ export type VulnologyGateStatus =
 
 export type VulnologyGateAudit = {
   status: VulnologyGateStatus;
+  mode: "advisory" | "enforce";
+  formal_verified: boolean;
   enforced: boolean;
   blocking: boolean;
   rule: string | null;
@@ -35,6 +37,7 @@ export type VulnologyGateAudit = {
   verified_sources: VulnologyResponse["verified_sources"];
   elapsed_ms: number | null;
   error: string | null;
+  reason: string | null;
   correction_hint: string | null;
 };
 
@@ -137,10 +140,13 @@ function emptyAudit(
   blocking: boolean,
   error: string | null = null,
   failedGates: string[] = [],
+  reason: string | null = null,
   correctionHint: string | null = null,
 ): VulnologyGateAudit {
   return {
     status,
+    mode: enforced ? "enforce" : "advisory",
+    formal_verified: false,
     enforced,
     blocking,
     rule: null,
@@ -153,7 +159,47 @@ function emptyAudit(
     verified_sources: [],
     elapsed_ms: null,
     error,
+    reason,
     correction_hint: correctionHint,
+  };
+}
+
+/** 构造面向 Agent 与 Hub 的简明未通过原因说明。 */
+export function formatVulnologyFailureReason(
+  status: VulnologyGateStatus,
+  failedGates: readonly string[],
+  rule: string | null,
+  error: string | null,
+): string | null {
+  if (status === "disabled" || status === "proved") return null;
+  if (status === "skipped_no_request") {
+    return "未提交结构化 vulnology 证据块，未执行 Lean 4 形式化验证";
+  }
+  if (status === "unavailable") {
+    return `Lean 4 形式化验证器暂不可用：${error ?? "进程异常"}`;
+  }
+  if (status === "safe") {
+    return `Lean 4 内核判定规则 ${rule ?? "unknown"} 结果为 safe（非漏洞状态），未通过漏洞成立证明`;
+  }
+  const gatesPart = failedGates.length > 0 ? `未通过门禁 [${failedGates.join(", ")}]` : "证明前提不满足";
+  return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}：${gatesPart}${error ? `（${error}）` : ""}`;
+}
+
+/** 提取写入 Hub 唤醒事件（confirmed_finding / verify_rework）的精简形式化验证摘要。 */
+export function hubVulnologySummary(
+  vulnology: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!vulnology) return undefined;
+  return {
+    formal_verified: vulnology.formal_verified === true,
+    mode: vulnology.mode ?? "advisory",
+    status: vulnology.status ?? "unknown",
+    blocking: vulnology.blocking === true,
+    rule: vulnology.rule ?? null,
+    verdict: vulnology.verdict ?? null,
+    failed_gates: Array.isArray(vulnology.failed_gates) ? vulnology.failed_gates : [],
+    reason: vulnology.reason ?? null,
+    correction_hint: vulnology.correction_hint ?? null,
   };
 }
 
@@ -222,13 +268,15 @@ export async function evaluateVulnologyGate(
   const request = extractVulnologyRequest(finding, rows);
   if (!request) {
     const missingBlocks = enforced && mustHaveRequest;
+    const reason = formatVulnologyFailureReason("skipped_no_request", ["Vulnology.request_missing"], null, null);
     return emptyAudit(
       "skipped_no_request",
       enforced,
       missingBlocks,
       missingBlocks ? "缺少结构化 vulnology 形式化证据请求" : null,
       missingBlocks ? ["Vulnology.request_missing"] : [],
-      missingBlocks ? formatVulnologyCorrectionHint("skipped_no_request", ["Vulnology.request_missing"], null, null) : null,
+      reason,
+      formatVulnologyCorrectionHint("skipped_no_request", ["Vulnology.request_missing"], null, null),
     );
   }
   try {
@@ -242,6 +290,8 @@ export async function evaluateVulnologyGate(
     const errMsg = resp.error ?? null;
     return {
       status,
+      mode: enforced ? "enforce" : "advisory",
+      formal_verified: passed,
       enforced,
       blocking: enforced && !passed,
       rule,
@@ -254,17 +304,20 @@ export async function evaluateVulnologyGate(
       verified_sources: Array.isArray(resp.verified_sources) ? resp.verified_sources : [],
       elapsed_ms: typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : null,
       error: errMsg,
+      reason: passed ? null : formatVulnologyFailureReason(status, failedGates, rule, errMsg),
       correction_hint: passed ? null : formatVulnologyCorrectionHint(status, failedGates, rule, errMsg),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const rule = request.rule ?? request.cwe ?? null;
     return emptyAudit(
       "unavailable",
       enforced,
       enforced,
       msg,
       ["Vulnology.verifier_unavailable"],
-      formatVulnologyCorrectionHint("unavailable", ["Vulnology.verifier_unavailable"], request.rule ?? request.cwe ?? null, msg),
+      formatVulnologyFailureReason("unavailable", ["Vulnology.verifier_unavailable"], rule, msg),
+      formatVulnologyCorrectionHint("unavailable", ["Vulnology.verifier_unavailable"], rule, msg),
     );
   }
 }
@@ -297,27 +350,40 @@ export async function applyVulnologyGateToConfirm(
   if (audit.status === "disabled") return audit;
 
   evidence.vulnology = audit as unknown as Record<string, unknown>;
+  const markers =
+    audit.failed_gates.length > 0
+      ? audit.failed_gates.map((g) => `vulnology:${g}`)
+      : [`vulnology:${audit.status}`];
   if (audit.blocking) {
-    const blockers =
-      audit.failed_gates.length > 0
-        ? audit.failed_gates.map((g) => `vulnology:${g}`)
-        : [`vulnology:${audit.status}`];
     strategy.ok = false;
     strategy.result = "insufficient";
     strategy.confirm_reason = null;
-    strategy.required_missing = Array.from(new Set([...strategy.required_missing, ...blockers]));
+    strategy.required_missing = Array.from(new Set([...strategy.required_missing, ...markers]));
     strategy.reasons = Array.from(
       new Set([
         ...strategy.reasons,
-        ...blockers,
+        ...markers,
+        ...(audit.reason ? [`vulnology_reason:${audit.reason}`] : []),
         ...(audit.correction_hint ? [`vulnology_hint:${audit.correction_hint}`] : []),
         ...(audit.error ? [`vulnology_error:${audit.error}`] : []),
       ]),
     );
     gate.ok = false;
     gate.result = "insufficient";
-    gate.missing = Array.from(new Set([...gate.missing, ...blockers]));
-    gate.reasons = Array.from(new Set([...gate.reasons, ...blockers]));
+    gate.missing = Array.from(new Set([...gate.missing, ...markers]));
+    gate.reasons = Array.from(
+      new Set([...gate.reasons, ...markers, ...(audit.reason ? [`vulnology_reason:${audit.reason}`] : [])]),
+    );
+  } else if (!audit.formal_verified) {
+    // 试用兼容模式：不阻断原有 fact_first 收口，但将未通过原因与修正指引写入 advisory_missing 与 reasons 供 Hub / Agent 决定是否返工
+    strategy.advisory_missing = Array.from(new Set([...strategy.advisory_missing, ...markers]));
+    strategy.reasons = Array.from(
+      new Set([
+        ...strategy.reasons,
+        ...(audit.reason ? [`vulnology_advisory:${audit.reason}`] : []),
+        ...(audit.correction_hint ? [`vulnology_hint:${audit.correction_hint}`] : []),
+      ]),
+    );
   }
   return audit;
 }
