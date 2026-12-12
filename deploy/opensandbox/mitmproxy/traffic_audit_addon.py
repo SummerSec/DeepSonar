@@ -258,17 +258,7 @@ async def forward_with_tls_impersonation(
         )
         try:
             resp_headers, content_type = _collect_impersonated_headers(getattr(resp, "headers", None))
-            if "text/event-stream" in content_type:
-                # The request already left. Do not return None or mitmproxy sends it again.
-                return ImpersonatedResponse(
-                    status_code=int(resp.status_code),
-                    headers=resp_headers,
-                    content=b"",
-                    primary_ip=str(getattr(resp, "primary_ip", "") or "").strip() or None,
-                    local_ip=str(getattr(resp, "local_ip", "") or "").strip() or None,
-                    tls_profile=profile,
-                    streaming=True,
-                )
+            is_streaming = "text/event-stream" in content_type
             if hasattr(resp, "aiter_content"):
                 async def _read_chunks() -> bytes:
                     chunks: list[bytes] = []
@@ -300,6 +290,7 @@ async def forward_with_tls_impersonation(
         primary_ip=primary_ip,
         local_ip=local_ip,
         tls_profile=profile,
+        streaming=is_streaming,
     )
 
 
@@ -466,9 +457,6 @@ class DeepSonarTrafficAuditAddon:
         if error_override is not None:
             capture_status = "interrupted"
             visibility_reason = error_override
-        elif meta.get("deepsonar_streaming"):
-            capture_status = "truncated"
-            visibility_reason = "streaming_body_not_buffered"
         elif getattr(flow, "error", None) is not None:
             capture_status = "interrupted"
             flow_err = getattr(flow, "error", None)

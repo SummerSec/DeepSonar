@@ -150,6 +150,8 @@ class TlsServerOptionTests(unittest.TestCase):
         class _SseAsyncSession(_FakeAsyncSession):
             async def request(self, **kwargs: object) -> _FakeResponse:
                 seen["sse_kwargs"] = kwargs
+                prev = seen.get("sse_calls")
+                seen["sse_calls"] = (prev + 1) if isinstance(prev, int) else 1
                 return _FakeResponse(content_type="text/event-stream; charset=utf-8")
 
         get_req = SimpleNamespace(
@@ -169,8 +171,71 @@ class TlsServerOptionTests(unittest.TestCase):
         self.assertIsNotNone(sse_res)
         assert sse_res is not None
         self.assertTrue(sse_res.streaming)
-        self.assertEqual(sse_res.content, b"")
+        self.assertEqual(sse_res.content, b'{"ok":true}')
         self.assertEqual(sse_res.status_code, 200)
+        self.assertEqual(seen["sse_calls"], 1)
+
+        class _PostSseResponse:
+            status_code = 200
+            primary_ip = "203.0.113.30"
+            local_ip = "10.0.0.10"
+            headers = SimpleNamespace(fields=[(b"Content-Type", b"text/event-stream; charset=utf-8")])
+
+            async def aiter_content(self):
+                yield b"data: one\n\n"
+                yield b"data: two\n\n"
+
+            async def aclose(self) -> None:
+                seen["post_sse_closed"] = True
+
+        class _PostSseSession:
+            def __init__(self, impersonate: str) -> None:
+                seen["post_sse_impersonate"] = impersonate
+
+            async def __aenter__(self) -> "_PostSseSession":
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def request(self, **kwargs: object) -> _PostSseResponse:
+                prev = seen.get("post_sse_calls")
+                seen["post_sse_calls"] = (prev + 1) if isinstance(prev, int) else 1
+                seen["post_sse_kwargs"] = kwargs
+                return _PostSseResponse()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            post_sse_addon = DeepSonarTrafficAuditAddon(
+                output_dir=tmp,
+                response_factory=lambda s, c, h: SimpleNamespace(status_code=s, raw_content=c, headers=h, stream=False),
+                async_session_factory=_PostSseSession,
+            )
+            post_sse_flow = SimpleNamespace(
+                request=SimpleNamespace(
+                    pretty_host="target.local",
+                    host="target.local",
+                    port=443,
+                    scheme="https",
+                    method="POST",
+                    path="/v1/stream",
+                    pretty_url="https://target.local/v1/stream",
+                    headers={"Accept": "application/json"},
+                    raw_content=b'{"prompt":"hi"}',
+                ),
+                response=None,
+                error=None,
+                metadata={},
+                server_conn=SimpleNamespace(peername=None, sockname=None),
+            )
+            asyncio.run(post_sse_addon.request(post_sse_flow))
+            self.assertEqual(seen["post_sse_calls"], 1)
+            self.assertIsNotNone(post_sse_flow.response)
+            self.assertEqual(post_sse_flow.response.raw_content, b"data: one\n\ndata: two\n\n")
+            self.assertIs(seen.get("post_sse_closed"), True)
+            rec = post_sse_addon.record_http_flow(post_sse_flow)
+            assert rec is not None
+            self.assertEqual(rec["protocol"], "sse")
+            self.assertEqual(rec["capture_status"], "complete")
 
         class _ChunkResponse:
             status_code = 201
