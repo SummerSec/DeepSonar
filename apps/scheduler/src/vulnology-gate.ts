@@ -35,12 +35,15 @@ export type VulnologyGateAudit = {
   verified_sources: VulnologyResponse["verified_sources"];
   elapsed_ms: number | null;
   error: string | null;
+  correction_hint: string | null;
 };
 
 export type VulnologyGateOptions = {
   enabled?: boolean;
   enforce?: boolean;
   requireRequest?: boolean;
+  requireForProfiles?: readonly string[];
+  findingProfile?: string | null;
   bin?: string;
   baseDir?: string;
   oleanDir?: string;
@@ -134,6 +137,7 @@ function emptyAudit(
   blocking: boolean,
   error: string | null = null,
   failedGates: string[] = [],
+  correctionHint: string | null = null,
 ): VulnologyGateAudit {
   return {
     status,
@@ -149,7 +153,53 @@ function emptyAudit(
     verified_sources: [],
     elapsed_ms: null,
     error,
+    correction_hint: correctionHint,
   };
+}
+
+/**
+ * 为可修正的内核拒绝生成面向 Agent 的明确修改指引（遵循 DeepSonar 平台 API 可修正拒绝原则）。
+ * 平台侧验证器故障（unavailable）明确区分，不要求 Agent 盲目重试。
+ */
+export function formatVulnologyCorrectionHint(
+  status: VulnologyGateStatus,
+  failedGates: readonly string[],
+  rule: string | null,
+  error: string | null,
+): string | null {
+  if (status === "disabled" || status === "proved") return null;
+  if (status === "skipped_no_request") {
+    return (
+      "缺少结构化 vulnology 证据块：请在支持 Fact 的 body_json.vulnology（或 Finding raw_json.vulnology）中补充 " +
+      '{"rule":"finding.gate"|"severity.matrix"|"CWE-xxx","evidence":{...}}（可参考 DeepSonar-Skills/shared/finding-schema.md），然后重新提交验证。'
+    );
+  }
+  if (status === "unavailable") {
+    return `平台侧 Lean 4 验证器暂不可用（${error ?? "进程异常"}），属平台故障而非证据格式错误；保留现有进展，由平台排查 DEEPSONAR_VULNOLOGY_BIN 环境后恢复。`;
+  }
+  if (failedGates.includes("Witness.cannot_prove_safety_from_single_trace")) {
+    return `规则 ${rule ?? "witness"} 为执行轨迹见证模式，不得传入 expect="safe"；请改传触发违规的完整事件序列（expect="vulnerable"），或按业务事实收口。`;
+  }
+  if (failedGates.includes("SourceBinding.verification_failed")) {
+    return `源码绑定核验失败（${error ?? "路径/符号链接/SHA-256 异常"}）；请核对 sources 中相对路径、字节区间与真实文件 SHA-256 后重新提交。`;
+  }
+  if (failedGates.includes("AiAgent.A7_reaches_server_exec_sink_must_route_to_rce")) {
+    return "命中 DeepSonar-Skills A7 边界（到达服务端执行 sink）：请将主类型改为 mech.rce 并补充执行通路证据后重新提交。";
+  }
+  if (failedGates.length > 0) {
+    return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}，未通过门禁：${failedGates.join(", ")}。请核实对应前提并补充真实证据（或按门禁降档/改分类），严禁伪造布尔值，修正后重新提交。`;
+  }
+  return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}（${error ?? status}）；请按规则结构补齐或修正 evidence 字段后重新提交。`;
+}
+
+export function profileRequiresVulnology(
+  findingProfile: string | null | undefined,
+  requireRequest: boolean,
+  requireForProfiles: readonly string[],
+): boolean {
+  if (requireRequest) return true;
+  const normalized = (findingProfile ?? "").trim();
+  return Boolean(normalized && requireForProfiles.includes(normalized));
 }
 
 /** 调用常驻 Lean 4 内核执行形式化核验并生成结构化审计记录。 */
@@ -160,19 +210,25 @@ export async function evaluateVulnologyGate(
 ): Promise<VulnologyGateAudit> {
   const enabled = opts.enabled ?? config.vulnology.enabled;
   const enforced = opts.enforce ?? config.vulnology.enforce;
-  const requireRequest = opts.requireRequest ?? config.vulnology.requireRequest;
+  const profile = opts.findingProfile ?? (typeof finding.profile === "string" ? finding.profile : null);
+  const mustHaveRequest = profileRequiresVulnology(
+    profile,
+    opts.requireRequest ?? config.vulnology.requireRequest,
+    opts.requireForProfiles ?? config.vulnology.requireForProfiles,
+  );
   if (!enabled) {
     return emptyAudit("disabled", enforced, false);
   }
   const request = extractVulnologyRequest(finding, rows);
   if (!request) {
-    const missingBlocks = enforced && requireRequest;
+    const missingBlocks = enforced && mustHaveRequest;
     return emptyAudit(
       "skipped_no_request",
       enforced,
       missingBlocks,
       missingBlocks ? "缺少结构化 vulnology 形式化证据请求" : null,
       missingBlocks ? ["Vulnology.request_missing"] : [],
+      missingBlocks ? formatVulnologyCorrectionHint("skipped_no_request", ["Vulnology.request_missing"], null, null) : null,
     );
   }
   try {
@@ -181,24 +237,35 @@ export async function evaluateVulnologyGate(
     const status: VulnologyGateStatus =
       resp.verdict === "proved" ? "proved" : resp.verdict === "safe" ? "safe" : "rejected";
     const passed = resp.verdict === "proved";
+    const rule = resp.rule ?? request.rule ?? request.cwe ?? null;
+    const failedGates = Array.isArray(resp.failed_gates) ? resp.failed_gates : [];
+    const errMsg = resp.error ?? null;
     return {
       status,
       enforced,
       blocking: enforced && !passed,
-      rule: resp.rule ?? request.rule ?? request.cwe ?? null,
+      rule,
       verdict: resp.verdict,
       reportable: typeof resp.reportable === "boolean" ? resp.reportable : null,
       claim_state: typeof resp.claim_state === "string" ? resp.claim_state : null,
       lifted_parents: Array.isArray(resp.lifted_parents) ? resp.lifted_parents : [],
-      failed_gates: Array.isArray(resp.failed_gates) ? resp.failed_gates : [],
+      failed_gates: failedGates,
       axioms: Array.isArray(resp.axioms) ? resp.axioms : [],
       verified_sources: Array.isArray(resp.verified_sources) ? resp.verified_sources : [],
       elapsed_ms: typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : null,
-      error: resp.error ?? null,
+      error: errMsg,
+      correction_hint: passed ? null : formatVulnologyCorrectionHint(status, failedGates, rule, errMsg),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return emptyAudit("unavailable", enforced, enforced, msg, ["Vulnology.verifier_unavailable"]);
+    return emptyAudit(
+      "unavailable",
+      enforced,
+      enforced,
+      msg,
+      ["Vulnology.verifier_unavailable"],
+      formatVulnologyCorrectionHint("unavailable", ["Vulnology.verifier_unavailable"], request.rule ?? request.cwe ?? null, msg),
+    );
   }
 }
 
@@ -243,6 +310,7 @@ export async function applyVulnologyGateToConfirm(
       new Set([
         ...strategy.reasons,
         ...blockers,
+        ...(audit.correction_hint ? [`vulnology_hint:${audit.correction_hint}`] : []),
         ...(audit.error ? [`vulnology_error:${audit.error}`] : []),
       ]),
     );
