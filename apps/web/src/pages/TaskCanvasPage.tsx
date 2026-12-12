@@ -4,14 +4,9 @@ import { FeedbackNotice } from "../FeedbackNotice";
 import {
   CaretDown,
   DotsThree,
-  FileText,
-  Graph,
-  ListBullets,
   PaperPlaneTilt,
-  Note,
   Pause,
   Play,
-  SquaresFour,
   Target,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -72,6 +67,7 @@ import { useCursorPageLoad } from "../useCursorPageLoad";
 import { CursorPageControls } from "../components/CursorPageControls";
 import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
+import { Evidence, Finding, MapGraph, Overview, Report, Run } from "../components/BusinessIcons";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
@@ -930,13 +926,13 @@ export function TaskCanvasPage() {
     return formatElapsed(job.started_at, job.finished_at, clock);
   };
 
-  const tabs: { key: TaskWorkbenchView; countLabel?: string; icon: typeof Graph }[] = [
-    { key: "overview", icon: SquaresFour },
-    { key: "canvas", icon: Graph },
-    { key: "facts", countLabel: taskWorkbenchTabCountLabel(facts.length, factsHasMore), icon: Note },
-    { key: "findings", countLabel: taskWorkbenchTabCountLabel(findings.length, findingsHasMore), icon: ListBullets },
-    { key: "jobs", countLabel: taskWorkbenchTabCountLabel(jobs.length, jobsHasMore), icon: Target },
-    { key: "report", icon: FileText },
+  const tabs: { key: TaskWorkbenchView; countLabel?: string; icon: typeof MapGraph }[] = [
+    { key: "overview", icon: Overview },
+    { key: "canvas", icon: MapGraph },
+    { key: "facts", countLabel: taskWorkbenchTabCountLabel(facts.length, factsHasMore), icon: Evidence },
+    { key: "findings", countLabel: taskWorkbenchTabCountLabel(findings.length, findingsHasMore), icon: Finding },
+    { key: "jobs", countLabel: taskWorkbenchTabCountLabel(jobs.length, jobsHasMore), icon: Run },
+    { key: "report", icon: Report },
   ];
 
   return (

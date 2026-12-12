@@ -1,0 +1,88 @@
+/* 画布专用动效。节点和边的位置由布局直接提供。 */
+
+.react-flow__edge.broadcast-overlay-edge.is-planned .react-flow__edge-path { animation: none; }
+
+.deepsonar-edge-active-flow {
+  fill: none;
+  stroke: var(--accent-bright);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: calc(4px * var(--deepsonar-edge-zoom-boost, 1));
+  stroke-dasharray: .035 .965;
+  stroke-dashoffset: 0;
+  opacity: .95;
+  animation: deepsonar-active-edge-travel var(--deepsonar-edge-speed, 2.2s) linear infinite;
+}
+
+@keyframes deepsonar-active-edge-travel {
+  to { stroke-dashoffset: -1; }
+}
+
+.react-flow__edge.is-related .react-flow__edge-path {
+  stroke-width: calc(3.4px * var(--deepsonar-edge-zoom-boost, 1)) !important;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, currentColor 42%, transparent));
+}
+
+.react-flow__edge.is-dimmed .react-flow__edge-path,
+.react-flow__edge.is-dimmed .deepsonar-edge-active-flow {
+  opacity: .16 !important;
+}
+
+.deepsonar-node {
+  outline: none;
+  transition: filter 120ms ease, opacity 120ms ease, outline-color 120ms ease;
+}
+
+.deepsonar-node--live {
+  animation: deepsonar-node-breathe 2.8s ease-in-out infinite;
+}
+
+@keyframes deepsonar-node-breathe {
+  0%, 100% {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--deepsonar-node-color) 22%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--deepsonar-node-color) 42%, transparent),
+      0 0 22px color-mix(in srgb, var(--deepsonar-node-color) 20%, transparent);
+  }
+}
+
+.react-flow__node.is-highlighted .deepsonar-node,
+.react-flow__node:focus-visible .deepsonar-node {
+  outline: 2px solid color-mix(in srgb, var(--deepsonar-node-color) 74%, white 10%);
+  outline-offset: 3px;
+  filter: saturate(1.18) brightness(1.06);
+}
+
+.react-flow__node.is-dimmed .deepsonar-node {
+  opacity: .34 !important;
+  filter: saturate(.48);
+}
+
+.node-symbol { display: grid; place-items: center; color: var(--text-strong); flex: none; }
+html[data-color-scheme="light"] .deepsonar-node :is(.node-kind, .node-state) {
+  color: var(--text-strong) !important;
+}
+
+.deepsonar-node:active {
+  filter: brightness(.86) saturate(1.08);
+}
+
+.deepsonar-node button:active {
+  filter: brightness(.8);
+}
+
+.react-flow.is-static .deepsonar-node--live,
+.react-flow.is-static .deepsonar-live-dot { animation: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .deepsonar-edge-active-flow { display: none; }
+  .deepsonar-edge-active-flow,
+  .deepsonar-node--live {
+    animation: none !important;
+  }
+
+  .deepsonar-node {
+    transition: none;
+  }
+}
