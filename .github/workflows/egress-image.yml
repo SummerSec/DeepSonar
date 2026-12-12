@@ -6,6 +6,7 @@ on:
       - "deploy/Dockerfile.opensandbox-egress"
       - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
       - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
+      - "deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh"
       - ".github/workflows/egress-image.yml"
   push:
     branches: [main]
@@ -13,6 +14,7 @@ on:
       - "deploy/Dockerfile.opensandbox-egress"
       - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
       - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
+      - "deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh"
       - ".github/workflows/egress-image.yml"
   workflow_dispatch:
 

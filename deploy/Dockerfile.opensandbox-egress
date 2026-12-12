@@ -15,10 +15,13 @@ RUN PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir --break-system-
          raise SystemExit(0 if dependency_versions_supported() else f"unsupported H2 runtime: {sys.version!r} {PINS}")'
 
 COPY deploy/opensandbox/mitmproxy/traffic_audit_addon.py /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py
+COPY deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh /usr/local/bin/deepsonar-egress-entrypoint
 RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
+    && chmod 0755 /usr/local/bin/deepsonar-egress-entrypoint \
     && python3 -m py_compile /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
-    && printf '\n# DeepSonar passive traffic audit addon (dormant unless session.json or OUT_DIR is present).\nfrom deepsonar_traffic_audit_addon import DeepSonarTrafficAuditAddon as _DeepSonarTrafficAuditAddon\naddons.append(_DeepSonarTrafficAuditAddon())\n' >> /var/egress/mitmscripts/system.py \
-    && python3 -m py_compile /var/egress/mitmscripts/system.py \
-    && PYTHONPATH=/var/egress/mitmscripts python3 -c \
-        'import system; assert any(type(a).__name__ == "DeepSonarTrafficAuditAddon" for a in system.addons)'
+    && if [ -x /usr/local/bin/mitmdump ] && [ ! -e /usr/local/bin/mitmdump-real ]; then \
+         mv /usr/local/bin/mitmdump /usr/local/bin/mitmdump-real; \
+       fi \
+    && printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/deepsonar-egress-entrypoint "$@"' > /usr/local/bin/mitmdump \
+    && chmod 0755 /usr/local/bin/mitmdump
 
