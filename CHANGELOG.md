@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-13
+
+### 新增
+
+- **统一多协议网关（Magpie 风格）与 CLI 无关 Provider 凭据重构**：新增多协议 `gateway` Provider（推荐搭配 Magpie 网关）并保留单协议 `anthropic`、`openai`；支持 `agent_cli = null` 的跨 CLI 共享凭据并在 Job 冻结阶段按目标 CLI 与模型自动选择协议（Anthropic Messages / OpenAI Responses / OpenAI Chat Completions）及合成运行配置；支持 `GET <root>/api/hello` 探测 Magpie 网关标识与 `/v1/models` 路由组（`group/*`）及模型目录同步；重做 Provider 设置界面为极简首屏表单，突出「网关地址 + 密钥 + 一键连接拉取模型 + 默认模型 / 路由组 ID + 全部同步模型 / 仅启用已选模型」并将并发配额、作用域与自定义请求头折叠至高级选项（#1554、#1557）。
+
+### 变更
+
+- 清理无生产调用死代码、历史 OpenSandbox PoC、#752 试运行产物与归档文档（#1556）。
+
+### 升级
+
+- 数据库基线与 `v0.8.0` 相同（schema 88）：从 `v0.8.0` 升级无需重建表结构；从 `v0.7.7`（schema 85）升级需先备份、验证备份可还原并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`），不执行自动迁移。
+
 ## [0.8.0] - 2026-12-12
 
 ### 新增
@@ -2105,3 +2119,4 @@
 [0.7.6]: https://github.com/SummerSec/DeepSonar/compare/v0.7.5...v0.7.6
 [0.7.7]: https://github.com/SummerSec/DeepSonar/compare/v0.7.6...v0.7.7
 [0.8.0]: https://github.com/SummerSec/DeepSonar/compare/v0.7.7...v0.8.0
+[0.8.1]: https://github.com/SummerSec/DeepSonar/compare/v0.8.0...v0.8.1
