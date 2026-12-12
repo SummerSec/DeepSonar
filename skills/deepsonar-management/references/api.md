@@ -492,6 +492,23 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 | POST | /auth/ws-ticket | tasks:read | `{job_id, purpose: stream\|terminal}` 换取一次性 WS ticket（秒级过期）；长期 token 不进入 WebSocket URL；`purpose=terminal` 另需 admin 或 `jobs:control` |
 | GET | /platform/updates | admin | #740 平台版本发现最近一次检查结果（可更新版本、schema 是否需重建、`check_error`）；只读，不提供升级 apply；项目级 token 拒绝 |
 | GET | /audit-logs | admin | 审计日志 |
+
+### 网络流量审计（#1484）
+
+受管且已授权环境内的出站流量证据。列表、搜索、计数、详情与原文下载使用同一项目权限边界；项目作用域 Token 不可跨项目读取。原文按保留期存放在 `BlobStore`，平台控制面与模型网关记录不保存可用凭据。
+
+| 方法 | 路径 | Scope | 说明 |
+| --- | --- | --- | --- |
+| GET | /projects/:id/traffic-audit-policy | projects:read | 读取项目流量审计策略：启用开关、显式 TLS 解密授权、授权范围、保留天数与单次/项目存储上限 |
+| PATCH | /projects/:id/traffic-audit-policy | projects:write | 更新项目流量审计策略；仅登记范围不自动开启 TLS 解密，变更与 `audit_logs` 同事务提交 |
+| GET | /canvases/:id/traffic | tasks:read | 任务视角流量证据：汇总本任务及其子 Job，支持 Burp 风格筛选与多位置搜索，返回 `facets` 分面 |
+| GET | /projects/:id/traffic | tasks:read | 项目视角流量证据：仅本项目任务，无权限时不返回列表、计数或详情 |
+| GET | /traffic-audit | tasks:read | 全局视角流量检索：跨项目聚合但不绕过项目权限，支持 `target_ips`、`egress_ips`、`target_hosts` 等多选筛选 |
+| GET | /traffic-audit/:id | tasks:read | 按统一证据 ID 查看详情；任务、项目、全局三入口指向同一条记录 |
+| GET | /traffic-audit/:id/raw | tasks:read | 读取原文；过期返回 `410`（`TRAFFIC_EVIDENCE_EXPIRED`），已删除返回 `410`（`TRAFFIC_EVIDENCE_DELETED`），本副本不可见返回 `409`（`TRAFFIC_BLOB_UNAVAILABLE`） |
+| DELETE | /traffic-audit/:id | projects:write | 删除原文并留存墓碑，请求体必须包含 `reason`，与 `audit_logs` 同事务提交 |
+| POST | /traffic-audit/cleanup | admin | 按保留期清理到期原文并标记 `expired`，写入系统审计日志 |
+
 | GET | /ws | tasks:read | Job 实时流 WebSocket；升级入口不在 `/openapi.json` 的 HTTP operation 清单内，必须先 `POST /auth/ws-ticket` 拿一次性 ticket |
 | GET | /terminal-ws | jobs:control | Job 终端 WebSocket（同上）；`purpose=terminal` 的 ticket 需 admin 或 jobs:control |
 

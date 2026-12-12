@@ -347,6 +347,8 @@ jobs:
         run: pnpm ci:unit:capability-pack
       - name: Project knowledge strict contracts and scope unit
         run: pnpm ci:unit:project-knowledge
+      - name: Network traffic audit contracts, isolated protocol observer, and mitmproxy addon unit
+        run: pnpm ci:unit:traffic-audit
       - name: Scheduler public Job role enablement gate
         run: pnpm --filter @deepsonar/scheduler exec tsx --test src/domains/job-control/routes.test.ts
       - name: Scheduler Job lifecycle characterization
@@ -797,6 +799,10 @@ jobs:
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: pnpm ci:integration:authz-boundaries
+      - name: Network traffic audit end-to-end Postgres integration
+        env:
+          TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: pnpm ci:integration:traffic-audit
       - name: Default human admin and account integration
         env:
           TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
@@ -1109,7 +1115,7 @@ jobs:
             sleep 1
           done
           docker exec ds-native-summary-db pg_isready -U postgres
-          sidecar="$(grep -oE 'docker\.io/opensandbox/egress@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)"
+          sidecar="$(grep -oE '(docker\.io/opensandbox/egress|ghcr\.io/[a-z0-9._-]+/deepsonar-egress)@sha256:[0-9a-f]{64}' deploy/opensandbox/config.toml | head -1)"
           docker pull "$sidecar"
           # 隔离 runner 的出口代理端口避开 Linux 常见的临时端口区间。
           fixture_config="$RUNNER_TEMP/ds-native-summary-opensandbox.toml"

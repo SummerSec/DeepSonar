@@ -73,7 +73,7 @@ try {
   // "Egress sidecar container failed to start (500; DOCKER::SANDBOX_START_FAILED)".
   // The server pins that image by digest in its own config; pull exactly that reference
   // first so an unavailable image is reported as such instead of as a sandbox failure.
-  const egressImage = /image\s*=\s*"([^"]*opensandbox\/egress@sha256:[0-9a-f]{64})"/u
+  const egressImage = /image\s*=\s*"([^"]*(?:opensandbox\/egress|deepsonar-egress)@sha256:[0-9a-f]{64})"/u
     .exec(await readFile(path.join(root, "deploy/opensandbox/config.toml"), "utf8"))?.[1];
   assert.ok(egressImage, "REA_JOB_RUNTIME_UNAVAILABLE: pinned egress sidecar image is not declared in deploy/opensandbox/config.toml");
   let egressPulled = false;

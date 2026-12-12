@@ -1,6 +1,7 @@
 import { useJobRerun, CredentialRepairNotice } from "../useJobRerun";
 import { useOperationFeedback } from "../use-operation-feedback";
 import { FeedbackNotice } from "../FeedbackNotice";
+import { TrafficAuditExplorer } from "../components/TrafficAuditExplorer";
 import {
   CaretDown,
   DotsThree,
@@ -1253,6 +1254,13 @@ export function TaskCanvasPage() {
 
         {tab === "facts" && (
           <div className={`${taskWorkbenchListPaneClass()} overflow-y-auto p-4 sm:p-6`}>
+            <div className="mb-4 flex items-center gap-2">
+              <button type="button" onClick={() => setSearchParams((p) => { const n = new URLSearchParams(p); n.delete("sub"); return n; })} className={`rounded-full px-3 py-1 text-[11px] ${searchParams.get("sub") !== "traffic" ? "theme-chip text-zinc-100" : "text-zinc-500 hover:text-zinc-300"}`}>事实证据</button>
+              <button type="button" onClick={() => setSearchParams((p) => { const n = new URLSearchParams(p); n.set("sub", "traffic"); return n; })} className={`rounded-full px-3 py-1 text-[11px] ${searchParams.get("sub") === "traffic" ? "theme-chip text-zinc-100" : "text-zinc-500 hover:text-zinc-300"}`}>流量</button>
+            </div>
+            {searchParams.get("sub") === "traffic" ? (
+              <TrafficAuditExplorer scope="task" projectId={projectId} canvasId={canvasId} initialEvidenceId={searchParams.get("evidence")} />
+            ) : (<>
             <FilterBar label="事实证据筛选" summary={!factsLoading && !factsError && `已加载 ${facts.length} 条`}
               onClear={FACT_FILTER_KEYS.some(key => factFilters[key].length) ? () => clearFilters(FACT_FILTER_KEYS) : undefined}>
               <SearchableMultiSelect label="人工信任状态" value={factFilters.verification_status} onChange={(values) => setFactQuery("verification_status", values)} placeholder="全部状态" options={["unverified", "verifying", "verified", "rejected", "needs_human"].map((value) => ({ value, label: VERIFICATION_META[value].label }))} />
@@ -1277,7 +1285,7 @@ export function TaskCanvasPage() {
                   </button>
                 )}
               </>
-            )}
+            )}</>)}
           </div>
         )}
 

@@ -1,4 +1,4 @@
-import { BookOpen, CaretLeft, CaretRight, Monitor, Crosshair, Database, Gear, Key, MagnifyingGlass, Moon, Receipt, ShieldCheck, SignOut, Sun, User, X } from "@phosphor-icons/react";
+import { BookOpen, CaretLeft, CaretRight, Monitor, Crosshair, Database, Gear, Globe, Key, MagnifyingGlass, Moon, Receipt, ShieldCheck, SignOut, Sun, User, X } from "@phosphor-icons/react";
 import { Agent, Device, Finding, ImageLayers, Market, Project, Run, Sonar } from "../components/BusinessIcons";
 import type { ComponentType } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -21,6 +21,7 @@ type Icon = ComponentType<{ size?: number }>;
 const WORKSPACE_NAV: { to: string; end: boolean; label: string; caption: string; icon: Icon }[] = [
   { to: "/", end: true, label: "态势", caption: "全局风险与运行", icon: Sonar },
   { to: "/projects", end: false, label: "项目", caption: "审计工作空间", icon: Project },
+  { to: "/traffic-audit", end: false, label: "流量审计", caption: "跨项目网络证据", icon: Globe },
 ];
 const CAPABILITY_NAV: { to: string; end: boolean; label: string; caption: string; icon: Icon; scopes: string[] }[] = [
   { to: "/agents", end: false, label: "Agent", caption: "角色与能力", icon: Agent, scopes: ["agents:read"] },
@@ -36,11 +37,13 @@ const PLATFORM_NAV: { to: string; label: string; caption: string; icon: Icon; sc
 const SECONDARY_COMMANDS = [
   { label: "跨项目发现", caption: "全局证据检索", to: "/findings", icon: Finding, group: "跨项目检索" },
   { label: "跨项目运行", caption: "调度与恢复队列", to: "/jobs", icon: Run, group: "跨项目检索" },
+  { label: "流量审计", caption: "跨项目网络流量证据", to: "/traffic-audit", icon: Globe, group: "跨项目检索" },
 ];
 const PROJECT_TABS: { seg: string; label: string; caption: string; icon: Icon }[] = [
   { seg: "tasks", label: "任务", caption: "意图与交付闭环", icon: Crosshair },
   { seg: "usage", label: "账本", caption: "用量与缓存命中", icon: Receipt },
   { seg: "findings", label: "风险与报告", caption: "风险发现与交付结论", icon: Finding },
+  { seg: "traffic", label: "流量", caption: "授权网络流量证据", icon: Globe },
   { seg: "data", label: "数据", caption: "导入与导出", icon: Database },
   { seg: "knowledge", label: "知识", caption: "记忆与 Skill", icon: BookOpen },
   { seg: "settings", label: "设置", caption: "角色与规则覆盖", icon: Gear },

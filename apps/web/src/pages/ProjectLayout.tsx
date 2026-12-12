@@ -7,6 +7,7 @@ const TABS = [
   { to: "tasks", label: "任务" },
   { to: "usage", label: "账本" },
   { to: "findings", label: "风险报告" },
+  { to: "traffic", label: "流量" },
   { to: "data", label: "数据" },
   { to: "knowledge", label: "知识" },
   { to: "settings", label: "设置" },

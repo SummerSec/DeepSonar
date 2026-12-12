@@ -11,7 +11,7 @@
 
 议题 #1082 未确认用量诊断沿用 `audit_logs.after_json`。宿主绑定 Job/Attempt/token/effect，固定形态及形态哈希总计最多 2 KiB，权限复用原审计入口。诊断与账本独立、尽力写入，不作为用量证明或重试授权，数据边界见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。
 
-[`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v85 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。改表必须先改基线、同步版本、执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
+[`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v86 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。改表必须先改基线、同步版本、执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
 
 
 ### 直接重建的授权保全（#1002 P2-13）
@@ -45,10 +45,11 @@
 | `credentials`、`api_tokens`、`audit_logs` | 凭据、管理身份和 append-only 审计 | 密文/nonce/tag 与安全 projection 分离；审计触发器防止更新/删除 |
 | `runtime_images*`、`devices*` | 镜像信任目录和设备租约/事件 | 信任状态、摘要、租约和设备状态由对应域持有 |
 | `platform_update_checks` | 平台 catalog 与当前部署版本的最近一次只读比较结果 | 单例行；由 `platform-updates` 写入，管理员读取；不触发升级或 Compose 变更 |
+| `project_traffic_audit_policies`、`traffic_capture_sessions`、`traffic_evidence_records` | 受管授权环境下的网络流量审计策略、采集会话健康账本与统一流量证据（#1484） | 复合外键绑定 `(project_id, canvas_id)` / `(project_id, job_id)` / `(job_id, attempt_id)`；任务、项目、全局三入口共用同一证据 ID；原文进 `BlobStore`（`traffic-evidence/<project_id>/<attempt_id>/<aa>/<sha256>`），支持保留期清理与审计删除 |
 
 本批从已发布 v0.6.2 的基线推进一次集成基线，纳入身份 manifest、mapping、关系计算及质量协议/观察账本；最终编号与 DDL 只按 [`SCHEMA_VERSION`](../../apps/scheduler/src/schema-version.ts) 和 [`database/schema.sql`](../../database/schema.sql)核对，不为并行未发布编号建立增量迁移链。#831 合入的工程基线 `fdb55a01` 已在 [Actions CI](https://github.com/SummerSec/DeepSonar/actions/runs/41298113058) 完成真实 schema67 rebuild、PGDMP 备份/pg_restore 恢复及 Finding-quality PostgreSQL/HTTP/worker 验收；历史本地结果见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)，不能代替后续 SHA 的检查。
 
-保鲜门禁的单处编号核对：当前 schema v85，#1180 已删除项目任务队列全部专属结构，保留历史 schema 77 的公平领取、人工请求、累计时钟与预算链，以及 #1206 在 schema 78 引入的 Finding 重复处置字段与约束。版本与 DDL 以源码为准；既有备份、列交集回填、序列校准与受控重建保持，不自动升级非空库，不改写历史用量或冻结快照。历史 Actions 仅证明对应历史切片，不能代替删除与重建安全的最终 SHA 验收；本机未执行 rebuild、测试、构建或 typecheck。
+保鲜门禁的单处编号核对：当前 schema v86，#1484 新增三张网络流量审计表（`project_traffic_audit_policies`、`traffic_capture_sessions`、`traffic_evidence_records`），沿用既有基线重建纪律，不自动升级非空库，不改写历史用量或冻结快照。历史 schema 77–85 变更与回填约束保持。
 
 
 ### Canvas 节点引用索引（#1002 P1-6）

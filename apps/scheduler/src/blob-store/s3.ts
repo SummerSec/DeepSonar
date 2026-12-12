@@ -2,13 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   PutObjectCommand,
   S3Client,
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
-import { assertSharedAssetBlobUri, objectKeyFor } from "./keys.js";
+import { assertManagedBlobUri, objectKeyFor } from "./keys.js";
 import type { BlobPutOptions, BlobStore } from "./types.js";
 
 export interface S3BlobStoreOptions {
@@ -85,7 +86,7 @@ export class S3BlobStore implements BlobStore {
   }
 
   private cachePath(blobUri: string): string {
-    const safe = assertSharedAssetBlobUri(blobUri);
+    const safe = assertManagedBlobUri(blobUri);
     const absolute = path.resolve(this.cacheDir, ...safe.split("/"));
     const root = this.cacheDir + path.sep;
     if (!absolute.startsWith(root) && absolute !== this.cacheDir) throw new Error("invalid_asset_blob_uri");
@@ -133,6 +134,18 @@ export class S3BlobStore implements BlobStore {
       if (name === "NotFound" || name === "NoSuchKey" || status === 404) return false;
       throw error;
     }
+  }
+
+  async delete(key: string): Promise<boolean> {
+    const existed = await this.exists(key);
+    if (existed) {
+      await this.client.send(new DeleteObjectCommand({
+        Bucket: this.bucket,
+        Key: this.objectKey(key),
+      }));
+    }
+    await rm(this.cachePath(key), { force: true }).catch(() => undefined);
+    return existed;
   }
 
   async materializeLocal(key: string): Promise<string> {

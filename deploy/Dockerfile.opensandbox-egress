@@ -1,0 +1,30 @@
+# DeepSonar customized OpenSandbox egress sidecar (#1484).
+# Adds hash-pinned curl_cffi for browser-like upstream TLS ClientHello impersonation
+# and bakes the traffic audit addon into /var/egress/mitmscripts.
+FROM docker.io/opensandbox/egress@sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d
+
+ARG PIP_INDEX_URL=
+
+COPY deploy/opensandbox/mitmproxy/requirements-egress-extra.txt /tmp/requirements-egress-extra.txt
+RUN PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir --break-system-packages \
+        --require-hashes -r /tmp/requirements-egress-extra.txt \
+    && rm -f /tmp/requirements-egress-extra.txt \
+    && python3 -c "import curl_cffi; print('curl_cffi', curl_cffi.__version__)" \
+    && PYTHONPATH=/var/egress/mitmscripts python3 -c \
+        'import sys; from credential_bound_h2 import PINS, dependency_versions_supported; \
+         raise SystemExit(0 if dependency_versions_supported() else f"unsupported H2 runtime: {sys.version!r} {PINS}")'
+
+COPY deploy/opensandbox/mitmproxy/traffic_audit_addon.py /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py
+COPY deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh /usr/local/bin/deepsonar-egress-entrypoint
+RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
+    && chmod 0755 /usr/local/bin/deepsonar-egress-entrypoint \
+    && python3 -m py_compile /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
+    && MITM_BIN="$(command -v mitmdump)" \
+    && test -n "$MITM_BIN" && test -x "$MITM_BIN" \
+    && if [ ! -e /usr/local/bin/mitmdump-real ]; then \
+         mv "$MITM_BIN" /usr/local/bin/mitmdump-real; \
+       fi \
+    && printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/deepsonar-egress-entrypoint "$@"' > "$MITM_BIN" \
+    && chmod 0755 "$MITM_BIN" \
+    && test -x /usr/local/bin/mitmdump-real \
+    && mitmdump --version >/dev/null

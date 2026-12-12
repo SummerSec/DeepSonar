@@ -26,7 +26,7 @@ pids_limit = 4096
 mode = "gateway"
 
 [egress]
-image = "docker.io/opensandbox/egress@sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d"
+image = "ghcr.io/summersec/deepsonar-egress@sha256:1cc5a38751aade03650d5ef00e85e4b386a1f8027d78cbe2ffe8b30132de4fba"
 mode = "dns"
 disable_ipv6 = true
 readiness_timeout_seconds = 30.0

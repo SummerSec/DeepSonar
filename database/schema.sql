@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 85);
+INSERT INTO schema_meta (id, version) VALUES ('global', 86);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3099,5 +3099,116 @@ CREATE TABLE project_knowledge_search_hits (
 CREATE INDEX project_knowledge_search_hits_project_idx ON project_knowledge_search_hits (project_id, created_at DESC);
 CREATE INDEX project_knowledge_search_hits_version_idx ON project_knowledge_search_hits (project_id, version_id);
 CREATE INDEX project_knowledge_search_hits_item_idx ON project_knowledge_search_hits (project_id, item_id);
+
+-- #1484：受管授权环境下的网络流量审计策略、采集会话与统一流量证据表。
+CREATE TABLE project_traffic_audit_policies (
+  project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  enabled boolean NOT NULL DEFAULT false,
+  allow_tls_decryption boolean NOT NULL DEFAULT false,
+  authorized_scope_json jsonb NOT NULL DEFAULT '{}',
+  retention_days integer NOT NULL DEFAULT 30 CHECK (retention_days >= 1 AND retention_days <= 3650),
+  max_bytes_per_attempt bigint NOT NULL DEFAULT 67108864 CHECK (max_bytes_per_attempt >= 1024 AND max_bytes_per_attempt <= 2147483648),
+  max_bytes_per_project bigint NOT NULL DEFAULT 1073741824 CHECK (max_bytes_per_project >= 10240 AND max_bytes_per_project <= 107374182400),
+  updated_by text,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE traffic_capture_sessions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id),
+  canvas_id text NOT NULL,
+  job_id uuid NOT NULL,
+  attempt_id uuid NOT NULL,
+  agent_instance_id text,
+  agent_role text NOT NULL DEFAULT 'unknown',
+  capture_mode text NOT NULL,
+  status text NOT NULL,
+  decryption_authorized boolean NOT NULL DEFAULT false,
+  records_captured integer NOT NULL DEFAULT 0 CHECK (records_captured >= 0),
+  records_dropped integer NOT NULL DEFAULT 0 CHECK (records_dropped >= 0),
+  bytes_captured bigint NOT NULL DEFAULT 0 CHECK (bytes_captured >= 0),
+  bytes_limit bigint NOT NULL DEFAULT 67108864 CHECK (bytes_limit >= 0),
+  alert_code text,
+  alert_message text,
+  policy_snapshot_json jsonb NOT NULL DEFAULT '{}',
+  started_at timestamptz NOT NULL DEFAULT now(),
+  ended_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT traffic_capture_sessions_mode_check CHECK (
+    capture_mode IN ('disabled', 'mitmproxy_transparent', 'metadata_only', 'unavailable')
+  ),
+  CONSTRAINT traffic_capture_sessions_status_check CHECK (
+    status IN ('active', 'complete', 'incomplete', 'failed', 'storage_full', 'restarted', 'not_attached')
+  ),
+  FOREIGN KEY (project_id, canvas_id) REFERENCES canvases (project_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, job_id) REFERENCES jobs (project_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (job_id, attempt_id) REFERENCES job_attempts (job_id, id) ON DELETE CASCADE,
+  UNIQUE (job_id, attempt_id)
+);
+CREATE INDEX traffic_capture_sessions_canvas_idx ON traffic_capture_sessions (project_id, canvas_id, started_at DESC);
+CREATE INDEX traffic_capture_sessions_project_idx ON traffic_capture_sessions (project_id, started_at DESC);
+
+CREATE TABLE traffic_evidence_records (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id),
+  canvas_id text NOT NULL,
+  job_id uuid NOT NULL,
+  attempt_id uuid NOT NULL,
+  seq integer NOT NULL CHECK (seq >= 0),
+  agent_instance_id text,
+  agent_role text NOT NULL DEFAULT 'unknown',
+  attribution_status text NOT NULL DEFAULT 'verified',
+  traffic_class text NOT NULL,
+  protocol text NOT NULL,
+  capture_status text NOT NULL,
+  visibility_reason text,
+  method text,
+  scheme text,
+  target_host text,
+  target_port integer CHECK (target_port IS NULL OR (target_port >= 0 AND target_port <= 65535)),
+  path_query text,
+  status_code integer,
+  observed_proxy_entry text,
+  observed_target_ip text,
+  observed_egress_ip text,
+  path_evidence_json jsonb NOT NULL DEFAULT '{}',
+  dns_evidence_json jsonb,
+  summary_json jsonb NOT NULL DEFAULT '{}',
+  blob_key text,
+  blob_sha256 text CHECK (blob_sha256 IS NULL OR blob_sha256 ~ '^[a-f0-9]{64}$'),
+  blob_bytes bigint NOT NULL DEFAULT 0 CHECK (blob_bytes >= 0),
+  expires_at timestamptz NOT NULL,
+  deleted_at timestamptz,
+  deleted_by text,
+  deletion_reason text,
+  observed_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT traffic_evidence_attribution_check CHECK (
+    attribution_status IN ('verified', 'sandbox_shared', 'unknown')
+  ),
+  CONSTRAINT traffic_evidence_class_check CHECK (
+    traffic_class IN ('target', 'platform_control', 'model_gateway', 'dns', 'other')
+  ),
+  CONSTRAINT traffic_evidence_protocol_check CHECK (
+    protocol IN ('http', 'https', 'ws', 'wss', 'sse', 'dns_udp', 'dns_tcp', 'doh_dot', 'tcp', 'udp', 'unknown')
+  ),
+  CONSTRAINT traffic_evidence_capture_status_check CHECK (
+    capture_status IN (
+      'complete', 'truncated', 'interrupted', 'handshake_only',
+      'control_frames_omitted', 'capture_failed', 'plaintext_unavailable',
+      'expired', 'deleted'
+    )
+  ),
+  FOREIGN KEY (project_id, canvas_id) REFERENCES canvases (project_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, job_id) REFERENCES jobs (project_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (job_id, attempt_id) REFERENCES job_attempts (job_id, id) ON DELETE CASCADE,
+  UNIQUE (job_id, attempt_id, seq)
+);
+CREATE INDEX traffic_evidence_project_time_idx ON traffic_evidence_records (project_id, observed_at DESC, id DESC);
+CREATE INDEX traffic_evidence_canvas_time_idx ON traffic_evidence_records (canvas_id, observed_at DESC, id DESC);
+CREATE INDEX traffic_evidence_job_attempt_idx ON traffic_evidence_records (job_id, attempt_id, seq);
+CREATE INDEX traffic_evidence_host_idx ON traffic_evidence_records (target_host) WHERE target_host IS NOT NULL;
+CREATE INDEX traffic_evidence_egress_ip_idx ON traffic_evidence_records (observed_egress_ip) WHERE observed_egress_ip IS NOT NULL;
+CREATE INDEX traffic_evidence_expiry_idx ON traffic_evidence_records (expires_at) WHERE deleted_at IS NULL AND blob_key IS NOT NULL;
 
 COMMIT;
