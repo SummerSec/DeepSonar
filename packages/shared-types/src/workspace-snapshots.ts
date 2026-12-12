@@ -1,13 +1,17 @@
 import { z } from "zod";
 
 /**
- * Canvas 级不可变工作区快照共享契约（#1512 首切片）。
+ * Canvas 级不可变工作区快照共享契约（#1512）。
  *
- * 首切片仅开放只读 `source_baseline` 类别，冻结四元组
- * `(project_id, canvas_id, snapshot_version, content_sha256)`，
+ * 支持三类只读快照（`source_baseline`、`build_and_index_cache`、`analysis_context`），
+ * 冻结四元组 `(project_id, canvas_id, snapshot_version, content_sha256)`，
  * 不自动漂移到最新版本，也不构成 Fact / Artifact / Finding。
  */
-export const WORKSPACE_SNAPSHOT_KINDS = ["source_baseline"] as const;
+export const WORKSPACE_SNAPSHOT_KINDS = [
+  "source_baseline",
+  "build_and_index_cache",
+  "analysis_context",
+] as const;
 export type WorkspaceSnapshotKind = (typeof WORKSPACE_SNAPSHOT_KINDS)[number];
 
 export const WORKSPACE_SNAPSHOT_STATUSES = ["active", "revoked", "archived"] as const;
@@ -18,6 +22,13 @@ export type WorkspaceSnapshotOrigin = (typeof WORKSPACE_SNAPSHOT_ORIGINS)[number
 
 export const WORKSPACE_SNAPSHOT_MOUNT_ROOT = "/workspace/.deepsonar/snapshots" as const;
 export const SOURCE_BASELINE_MOUNT_PATH = "/workspace/.deepsonar/snapshots/source_baseline" as const;
+export const BUILD_AND_INDEX_CACHE_MOUNT_PATH = "/workspace/.deepsonar/snapshots/build_and_index_cache" as const;
+export const ANALYSIS_CONTEXT_MOUNT_PATH = "/workspace/.deepsonar/snapshots/analysis_context" as const;
+export const WORKSPACE_SNAPSHOT_MOUNT_PATHS: Record<WorkspaceSnapshotKind, string> = {
+  source_baseline: SOURCE_BASELINE_MOUNT_PATH,
+  build_and_index_cache: BUILD_AND_INDEX_CACHE_MOUNT_PATH,
+  analysis_context: ANALYSIS_CONTEXT_MOUNT_PATH,
+};
 export const WORKSPACE_SNAPSHOT_CATALOG_PATH = "/workspace/.deepsonar/workspace-snapshots-catalog.json" as const;
 export const WORKSPACE_SNAPSHOT_BENCHMARK_SCHEMA = "deepsonar.workspace-snapshot-benchmark/v1" as const;
 
@@ -26,6 +37,12 @@ const SAFE_RELATIVE_DIR_RE = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*(?:^|\/)\.(?
 
 export const WorkspaceSnapshotKindSchema = z.enum(WORKSPACE_SNAPSHOT_KINDS);
 export const WorkspaceSnapshotStatusSchema = z.enum(WORKSPACE_SNAPSHOT_STATUSES);
+export const WorkspaceSnapshotOriginSchema = z.enum(WORKSPACE_SNAPSHOT_ORIGINS);
+export const WorkspaceSnapshotMountPathSchema = z.enum([
+  SOURCE_BASELINE_MOUNT_PATH,
+  BUILD_AND_INDEX_CACHE_MOUNT_PATH,
+  ANALYSIS_CONTEXT_MOUNT_PATH,
+]);
 
 /** 冻结进 Job `agent_snapshot_json` 的只读快照引用（无宿主路径与存储凭据）。 */
 export const WorkspaceSnapshotFrozenRef = z
@@ -40,15 +57,22 @@ export const WorkspaceSnapshotFrozenRef = z
     archive_bytes: z.number().int().min(0),
     unpacked_bytes: z.number().int().min(0),
     file_count: z.number().int().min(0),
-    mount_path: z.literal(SOURCE_BASELINE_MOUNT_PATH),
+    mount_path: WorkspaceSnapshotMountPathSchema,
+    origin: WorkspaceSnapshotOriginSchema.optional(),
     source_revision: z.string().min(1).max(200).optional(),
+    toolchain_digest: z.string().regex(SHA256_RE).optional(),
+    tool_version: z.string().min(1).max(120).optional(),
   })
-  .strict();
+  .strict()
+  .refine((val) => WORKSPACE_SNAPSHOT_MOUNT_PATHS[val.kind] === val.mount_path, {
+    message: "mount_path must match snapshot kind",
+    path: ["mount_path"],
+  });
 export type WorkspaceSnapshotFrozenRef = z.infer<typeof WorkspaceSnapshotFrozenRef>;
 
 /**
  * Control API `publish_workspace_snapshot` 提案负载。
- * Agent 仅提案相对目录与可选修订标识，打包、安全扫描与摘要计算全由 Scheduler 宿主完成。
+ * Agent 仅提案相对目录与可选修订/工具链标识，打包、安全扫描与摘要计算全由 Scheduler 宿主完成。
  */
 export const PublishWorkspaceSnapshotPayload = z
   .object({
@@ -60,6 +84,8 @@ export const PublishWorkspaceSnapshotPayload = z
       .regex(SAFE_RELATIVE_DIR_RE, "source_dir must be a safe relative directory path under /workspace"),
     source_revision: z.string().trim().min(1).max(200).optional(),
     repo_ref: z.string().trim().min(1).max(500).optional(),
+    toolchain_digest: z.string().regex(SHA256_RE).optional(),
+    tool_version: z.string().trim().min(1).max(120).optional(),
     labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
   })
   .strict();

@@ -70,6 +70,7 @@ import { useFindingsQuery } from "../useFindingsQuery";
 import { useCursorPageLoad } from "../useCursorPageLoad";
 import { CursorPageControls } from "../components/CursorPageControls";
 import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
+import { TaskJobsSubTabs, WorkspaceSnapshotsPanel } from "../task-workbench/WorkspaceSnapshotsPanel";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
 import { Evidence, Finding, MapGraph, Overview, Report, Run } from "../components/BusinessIcons";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
@@ -1398,6 +1399,10 @@ export function TaskCanvasPage() {
 
         {tab === "jobs" && (
           <div className={`${taskWorkbenchListPaneClass()} overflow-y-auto p-4 sm:p-6`}>
+            <TaskJobsSubTabs active={searchParams.get("sub") === "snapshots" ? "snapshots" : "runs"} onChange={(next) => setSearchParams((p) => { const n = new URLSearchParams(p); if (next === "snapshots") n.set("sub", "snapshots"); else n.delete("sub"); return n; })} />
+            {searchParams.get("sub") === "snapshots" ? (
+              <WorkspaceSnapshotsPanel projectId={projectId} canvasId={canvasId} onOpenJob={(id) => setQuery("job", id)} />
+            ) : (<>
             <div className="mb-5">
               <UsageLedgerBoard scope="task" projectId={projectId} canvasId={canvasId} />
             </div>
@@ -1561,6 +1566,7 @@ export function TaskCanvasPage() {
               </DataTable>
             )}
             <CursorPageControls kind="运行" hasMore={jobsHasMore} loading={jobsPage.loading} error={jobsPageError} onLoad={() => void loadMoreJobs()} />
+            </>)}
           </div>
         )}
       {selectedFact && (

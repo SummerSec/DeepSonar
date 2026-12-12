@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { WorkspaceSnapshotKindSchema } from "@deepsonar/shared-types";
 import { z } from "zod";
 import { audit } from "../../audit.js";
 import { config } from "../../config.js";
@@ -22,12 +23,15 @@ const ListQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
   include_inactive: z.coerce.boolean().optional(),
+  kind: WorkspaceSnapshotKindSchema.optional(),
 });
 const UploadHeaders = z
   .object({
     "x-snapshot-kind": z.string().min(1).max(64).optional(),
     "x-snapshot-source-revision": z.string().trim().min(1).max(200).optional(),
     "x-snapshot-repo-ref": z.string().trim().min(1).max(500).optional(),
+    "x-snapshot-toolchain-digest": z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    "x-snapshot-tool-version": z.string().trim().min(1).max(120).optional(),
     "x-snapshot-labels": z.string().max(4000).optional(),
   })
   .passthrough();
@@ -87,6 +91,7 @@ export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
       return await listCanvasWorkspaceSnapshots(sql, {
         projectId,
         canvasId: validCanvasId,
+        kind: query.kind,
         includeInactive: query.include_inactive,
         actorProjectScope: req.actor?.projectId ?? null,
         limit: query.limit,
@@ -99,7 +104,12 @@ export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
 
   app.post(
     "/projects/:id/canvases/:canvasId/workspace-snapshots",
-    { bodyLimit: config.workspaceSnapshots.maxArchiveBytes },
+    {
+      bodyLimit: Math.max(
+        config.workspaceSnapshots.maxArchiveBytes,
+        config.workspaceSnapshots.cacheMaxArchiveBytes,
+      ),
+    },
     async (req, reply) => {
       let projectId: string | null = null;
       let validCanvasId: string | null = null;
@@ -125,6 +135,8 @@ export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
           actor: req.actor?.name ?? "anonymous",
           sourceRevision: headers["x-snapshot-source-revision"],
           repoRef: headers["x-snapshot-repo-ref"],
+          toolchainDigest: headers["x-snapshot-toolchain-digest"],
+          toolVersion: headers["x-snapshot-tool-version"],
           labels: parseLabels(headers["x-snapshot-labels"]),
         });
         await audit(req, {
@@ -203,7 +215,7 @@ export function registerWorkspaceSnapshotRoutes(app: FastifyInstance): void {
         .header("content-type", "application/gzip")
         .header(
           "content-disposition",
-          `attachment; filename="source-baseline-v${record.snapshot_version}-${record.content_sha256.slice(0, 12)}.tar.gz"`,
+          `attachment; filename="${record.kind.replaceAll("_", "-")}-v${record.snapshot_version}-${record.content_sha256.slice(0, 12)}.tar.gz"`,
         )
         .send(bytes);
     } catch (error) {

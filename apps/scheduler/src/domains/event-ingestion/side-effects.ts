@@ -33,7 +33,7 @@ import {
 } from "../plan-protocol/execution.js";
 import { readPersistedPlanObjective } from "../plan-protocol/objective.js";
 import type { SharedAssetSelection } from "../shared-assets/index.js";
-import { recordJobWorkspaceSnapshots, resolveAndFreezeWorkspaceSnapshotForJob, workspaceSnapshotControlError, WorkspaceSnapshotError } from "../workspace-snapshots/index.js";
+import { recordJobWorkspaceSnapshots, resolveAndFreezeWorkspaceSnapshotsForJob, workspaceSnapshotControlError, WorkspaceSnapshotError } from "../workspace-snapshots/index.js";
 import {
   freezeAgentSnapshotNetworkPolicy,
   roleNameForJobType,
@@ -1000,14 +1000,23 @@ export function createEventIngestionSideEffectApplication(
     if (intent.goal_review) {
       snapshot = await freezeGoalReviewAssignment(tx, String(job.project_id), canvasId, snapshot, intent.goal_review);
     }
-    if (intent.workspace_snapshot_id) {
+    const requestedSnapshotIds = [
+      ...(intent.workspace_snapshot_id ? [intent.workspace_snapshot_id] : []),
+      ...(intent.workspace_snapshot_ids ?? []),
+    ];
+    if (requestedSnapshotIds.length > 0) {
       try {
-        const frozenWs = await resolveAndFreezeWorkspaceSnapshotForJob(tx as unknown as typeof sql, {
-          projectId: String(job.project_id), canvasId, snapshotId: intent.workspace_snapshot_id,
-          expectedSha256: intent.expected_workspace_snapshot_sha256 ?? null,
-          roleKind: snapshot.role_kind ?? "role", roleName: baseRole,
+        const frozenWsList = await resolveAndFreezeWorkspaceSnapshotsForJob(tx as unknown as typeof sql, {
+          projectId: String(job.project_id),
+          canvasId,
+          snapshotIds: requestedSnapshotIds,
+          expectedSha256ById: intent.workspace_snapshot_id && intent.expected_workspace_snapshot_sha256
+            ? { [intent.workspace_snapshot_id]: intent.expected_workspace_snapshot_sha256 }
+            : undefined,
+          roleKind: snapshot.role_kind ?? "role",
+          roleName: baseRole,
         });
-        snapshot = { ...snapshot, workspace_snapshots: [frozenWs] };
+        snapshot = { ...snapshot, workspace_snapshots: frozenWsList };
       } catch (error) {
         if (error instanceof WorkspaceSnapshotError) throw workspaceSnapshotControlError(error);
         throw error;

@@ -5,7 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
-import { WorkspaceSnapshotBenchmarkManifest } from "@deepsonar/shared-types";
+import {
+  ANALYSIS_CONTEXT_MOUNT_PATH,
+  BUILD_AND_INDEX_CACHE_MOUNT_PATH,
+  SOURCE_BASELINE_MOUNT_PATH,
+  WorkspaceSnapshotBenchmarkManifest,
+  WorkspaceSnapshotFrozenRef,
+} from "@deepsonar/shared-types";
 import {
   assertWorkspaceSnapshotBlobUri,
   LocalBlobStore,
@@ -27,6 +33,7 @@ import {
   assertWorkspaceSnapshotAllowedForRole,
   detectEmbeddedCredentialsInContent,
   detectForbiddenSnapshotPath,
+  mountPathForWorkspaceSnapshot,
   normalizeSnapshotEntryPath,
   WorkspaceSnapshotError,
   type WorkspaceSnapshotLimits,
@@ -117,12 +124,65 @@ test("unified access policy enforces project+canvas scope and blocks revoked con
   }
 });
 
-test("role boundary only admits source_baseline and blocks non-baseline kinds for review/verify", () => {
-  assert.equal(assertWorkspaceSnapshotAllowedForRole("role", "review", "source_baseline"), "source_baseline");
-  assert.equal(assertWorkspaceSnapshotAllowedForRole("system", "verify", "source_baseline"), "source_baseline");
+test("role and provenance boundaries admit all 3 kinds for workers, block analysis_context and agent caches for review/verify", () => {
+  // Worker 角色允许三类只读快照
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("role", "explore", "source_baseline", "agent"), "source_baseline");
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("role", "analyze", "build_and_index_cache", "agent"), "build_and_index_cache");
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("role", "audit", "analysis_context", "agent"), "analysis_context");
+
+  // 独立复核角色（review / verify）允许 source_baseline 与受控预处理来源（human/system）的缓存
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("role", "review", "source_baseline", "agent"), "source_baseline");
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("system", "verify", "source_baseline", "human"), "source_baseline");
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("role", "review", "build_and_index_cache", "human"), "build_and_index_cache");
+  assert.equal(assertWorkspaceSnapshotAllowedForRole("system", "verify", "build_and_index_cache", "system"), "build_and_index_cache");
+
+  // 独立复核角色永远禁止 analysis_context（无论来源）
+  for (const origin of ["human", "agent", "system"] as const) {
+    assert.throws(
+      () => assertWorkspaceSnapshotAllowedForRole("role", "review", "analysis_context", origin),
+      (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_role_forbidden",
+    );
+    assert.throws(
+      () => assertWorkspaceSnapshotAllowedForRole("system", "verify", "analysis_context", origin),
+      (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_role_forbidden",
+    );
+  }
+
+  // 独立复核角色禁止 maker（agent）产出的 build_and_index_cache
   assert.throws(
-    () => assertWorkspaceSnapshotAllowedForRole("role", "review", "analysis_context"),
+    () => assertWorkspaceSnapshotAllowedForRole("system", "verify", "build_and_index_cache", "agent"),
+    (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_cache_provenance_forbidden",
+  );
+  assert.throws(
+    () => assertWorkspaceSnapshotAllowedForRole("role", "review", "build_and_index_cache"),
+    (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_cache_provenance_forbidden",
+  );
+
+  // 未知类别拒绝
+  assert.throws(
+    () => assertWorkspaceSnapshotAllowedForRole("role", "audit", "unknown_kind"),
     (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_kind_unsupported",
+  );
+
+  // 挂载路径严格对应三类，且冻结引用校验 kind 与 mount_path 一致性
+  assert.equal(mountPathForWorkspaceSnapshot("source_baseline"), SOURCE_BASELINE_MOUNT_PATH);
+  assert.equal(mountPathForWorkspaceSnapshot("build_and_index_cache"), BUILD_AND_INDEX_CACHE_MOUNT_PATH);
+  assert.equal(mountPathForWorkspaceSnapshot("analysis_context"), ANALYSIS_CONTEXT_MOUNT_PATH);
+  assert.equal(
+    WorkspaceSnapshotFrozenRef.safeParse({
+      snapshot_id: randomUUID(),
+      project_id: randomUUID(),
+      canvas_id: "c1",
+      kind: "analysis_context",
+      snapshot_version: 1,
+      content_sha256: "a".repeat(64),
+      manifest_sha256: "b".repeat(64),
+      archive_bytes: 10,
+      unpacked_bytes: 20,
+      file_count: 1,
+      mount_path: SOURCE_BASELINE_MOUNT_PATH,
+    }).success,
+    false,
   );
 });
 

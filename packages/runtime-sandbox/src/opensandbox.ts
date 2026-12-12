@@ -349,14 +349,12 @@ export function mapOpenSandboxCreateInput(input: ProvisionInput): OpenSandboxCre
             pvc: { claimName: input.sharedAssetsMount.volumeName, createIfNotExists: false as const },
           }]
         : []),
-      ...(input.workspaceSnapshotMount
-        ? [{
-            name: input.workspaceSnapshotMount.volumeName,
-            mountPath: input.workspaceSnapshotMount.mountPath,
-            readOnly: true as const,
-            pvc: { claimName: input.workspaceSnapshotMount.volumeName, createIfNotExists: false as const },
-          }]
-        : []),
+      ...(input.workspaceSnapshotMounts ?? []).map((mount) => ({
+        name: mount.volumeName,
+        mountPath: mount.mountPath,
+        readOnly: true as const,
+        pvc: { claimName: mount.volumeName, createIfNotExists: false as const },
+      })),
     ],
     signal: input.signal,
   };
@@ -762,8 +760,9 @@ export class OpenSandboxRunner implements SandboxRunner {
   async provision(input: ProvisionInput): Promise<RunHandle> {
     if (input.signal?.aborted) throw new Error("provision 已取消");
     const kubernetes = input.kubernetesResources ?? this.options.kubernetesResources;
-    if (input.workspaceSnapshotMount && kubernetes) {
-      throw new RuntimeImageContractError("workspace_snapshot_runtime_unsupported: 首切片只读工作区快照仅支持 local-docker 模式");
+    const snapshotMounts = input.workspaceSnapshotMounts ?? [];
+    if (snapshotMounts.length > 0 && kubernetes) {
+      throw new RuntimeImageContractError("workspace_snapshot_runtime_unsupported: 只读工作区快照仅支持 local-docker 模式");
     }
     if (input.sharedAssetsMount && !kubernetes) {
       const inspect = this.options.inspectSharedAssetsVolume ?? inspectPreparedSharedAssetsVolume;
@@ -784,19 +783,22 @@ export class OpenSandboxRunner implements SandboxRunner {
       this.sessions.set(live.id, live);
       const host = createOpenSandboxRuntimeHost(live);
       stage = "runtime_contract";
+      const snapshotMountChecks = snapshotMounts.map((mount) => ` && test -d ${mount.mountPath}`).join("");
       const contractResult = await host.run(
-        `test -d /workspace && test -x /bin/sh${input.sharedAssetsMount ? ` && test -d ${SHARED_ASSETS_MOUNT_PATH}` : ""}${input.workspaceSnapshotMount ? ` && test -d ${input.workspaceSnapshotMount.mountPath}` : ""} && cat /opt/deepsonar/tool-manifest.json`,
+        `test -d /workspace && test -x /bin/sh${input.sharedAssetsMount ? ` && test -d ${SHARED_ASSETS_MOUNT_PATH}` : ""}${snapshotMountChecks} && cat /opt/deepsonar/tool-manifest.json`,
         { timeoutMs: 15_000 },
       );
       if (contractResult.exitCode !== 0) {
         throw new RuntimeImageContractError("runtime image missing /workspace, /bin/sh, or tool manifest");
       }
-      if (input.sharedAssetsMount || input.workspaceSnapshotMount) {
+      if (input.sharedAssetsMount || snapshotMounts.length > 0) {
         stage = "shared_assets";
         const mounts = await host.run("cat /proc/mounts", { timeoutMs: 5_000 });
         if (mounts.exitCode !== 0) throw new RuntimeImageContractError("shared assets mount probe failed");
         if (input.sharedAssetsMount) assertSharedAssetsGuestMount(mounts.stdout);
-        if (input.workspaceSnapshotMount) assertSharedAssetsGuestMount(mounts.stdout, input.workspaceSnapshotMount.mountPath);
+        for (const mount of snapshotMounts) {
+          assertSharedAssetsGuestMount(mounts.stdout, mount.mountPath);
+        }
         await ensureSharedAssetsParentWritable(live, host, {
           repair: kubernetes
             ? "execd"

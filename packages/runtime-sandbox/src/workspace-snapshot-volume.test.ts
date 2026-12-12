@@ -149,9 +149,10 @@ test("DockerWorkspaceSnapshotVolumeManager creates, reuses across concurrent job
   );
 });
 
-test("OpenSandbox mapping mounts workspaceSnapshotMount read-only and rejects kubernetes mode fail-closed", async () => {
-  const generation = randomUUID();
-  const volumeName = workspaceSnapshotVolumeName(generation);
+test("OpenSandbox mapping mounts multi-kind workspaceSnapshotMounts read-only and rejects kubernetes mode fail-closed", async () => {
+  const baselineVol = workspaceSnapshotVolumeName(randomUUID());
+  const cacheVol = workspaceSnapshotVolumeName(randomUUID());
+  const contextVol = workspaceSnapshotVolumeName(randomUUID());
   const snapshotId = randomUUID();
 
   const mapped = mapOpenSandboxCreateInput({
@@ -161,17 +162,39 @@ test("OpenSandbox mapping mounts workspaceSnapshotMount read-only and rejects ku
     network: "restricted",
     gatewayUpstreamUrl: "http://127.0.0.1:3100",
     limits: { cpu: 2, memoryMiB: 2048, pidsLimit: 512 },
-    workspaceSnapshotMount: {
-      volumeName,
-      snapshotId,
-      contentSha256: "c".repeat(64),
-      mountPath: WORKSPACE_SNAPSHOT_SOURCE_BASELINE_MOUNT_PATH,
-    },
+    workspaceSnapshotMounts: [
+      {
+        volumeName: baselineVol,
+        snapshotId,
+        kind: "source_baseline",
+        contentSha256: "c".repeat(64),
+        mountPath: WORKSPACE_SNAPSHOT_SOURCE_BASELINE_MOUNT_PATH,
+      },
+      {
+        volumeName: cacheVol,
+        snapshotId: randomUUID(),
+        kind: "build_and_index_cache",
+        contentSha256: "d".repeat(64),
+        mountPath: "/workspace/.deepsonar/snapshots/build_and_index_cache",
+      },
+      {
+        volumeName: contextVol,
+        snapshotId: randomUUID(),
+        kind: "analysis_context",
+        contentSha256: "e".repeat(64),
+        mountPath: "/workspace/.deepsonar/snapshots/analysis_context",
+      },
+    ],
   });
-  assert.equal(mapped.volumes?.length, 1);
-  assert.equal(mapped.volumes?.[0]?.name, volumeName);
-  assert.equal(mapped.volumes?.[0]?.mountPath, WORKSPACE_SNAPSHOT_SOURCE_BASELINE_MOUNT_PATH);
-  assert.equal(mapped.volumes?.[0]?.readOnly, true);
+  assert.equal(mapped.volumes?.length, 3);
+  assert.deepEqual(
+    mapped.volumes?.map((vol) => [vol.name, vol.mountPath, vol.readOnly]),
+    [
+      [baselineVol, WORKSPACE_SNAPSHOT_SOURCE_BASELINE_MOUNT_PATH, true],
+      [cacheVol, "/workspace/.deepsonar/snapshots/build_and_index_cache", true],
+      [contextVol, "/workspace/.deepsonar/snapshots/analysis_context", true],
+    ],
+  );
 
   const runner = new OpenSandboxRunner(
     {
@@ -194,12 +217,15 @@ test("OpenSandbox mapping mounts workspaceSnapshotMount read-only and rejects ku
         attemptId: randomUUID(),
         image: "deepsonar/base@sha256:" + "1".repeat(64),
         network: "restricted",
-        workspaceSnapshotMount: {
-          volumeName,
-          snapshotId,
-          contentSha256: "c".repeat(64),
-          mountPath: WORKSPACE_SNAPSHOT_SOURCE_BASELINE_MOUNT_PATH,
-        },
+        workspaceSnapshotMounts: [
+          {
+            volumeName: baselineVol,
+            snapshotId,
+            kind: "source_baseline",
+            contentSha256: "c".repeat(64),
+            mountPath: WORKSPACE_SNAPSHOT_SOURCE_BASELINE_MOUNT_PATH,
+          },
+        ],
       }),
     /workspace_snapshot_runtime_unsupported/,
   );
