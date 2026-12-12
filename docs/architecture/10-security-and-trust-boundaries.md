@@ -1,29 +1,9 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-08
-
-#1082 的[用量形态诊断](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)只投影固定分类、字段类型和有界计数，未知键及 event/type 原值丢弃，SHA-256 仅计算该非秘密投影。原始帧、业务文本、header、URL、秘密及其原文哈希不得持久化。诊断不授予用量可信度或重放权限，main/OM 真实 SQL/HTTP 回归由最终 SHA Actions 验收。
+> 同步日期：2026-12-12
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
-
-#1074 原生人工续做仅允许精确绑定原 request/Attempt/快照/归档摘要的主会话文字，经秘密投影和控制身份过滤后导入新沙箱。未知语义记录、扩展、压缩、分支与上下文编辑明确 structured，DSH unsupported；旧系统/配置/工具执行状态不授权新 Attempt，身份与权限重建。持久 Evidence 记录能力与方式原因，见[ADR 0025](adr/0025-restricted-human-session-import.md)及[人工续做](../HUMAN_CONTINUATION.md)。
-
-#1002 P1-9 的[同 Job 模型恢复](../MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9)只接受 Kernel 的 scoped no-start 与严格零用量 settlement，不以 Provider 错误或 SDK 文本为 authority。原 Job 锁串行消费既有 effect intent 中的恢复记录，原 owner/lease/deadline/请求及修正额度仍准入；未知效果、旧许可/计数来源缺失、跨 token/Attempt 原引用与已消费引用拒绝。新调用不修改旧 effect 的 never replay policy、不重启 Agent，不退款或补造历史。最终 SHA SQL/SDK Actions 待验。
-
-#943 的[可信显式补冻](../AGENT_REPAIR_LIFECYCLE.md#缺损快照的可信显式恢复943)只信内核完整预算回执或 Dispatcher 持久执行前证明；失败状态、缺 token/回执、没有 sandbox ID 和模型声明均不是 no-start authority。Job/全部 Attempt 锁阻止旧效果写入竞态，完整历史核查及当前授权/预算/效果门先于任何入队；无可信证明或未知效果继续拒绝，普通执行/resume 不回退当前配置。源码已接线，最终 SHA Actions 待验。
-
-## Kernel 门禁不等于模型分类（#1002 P0-3）
-
-[Reaper Hub 停止器](../../apps/scheduler/src/domains/job-lifecycle/hub-platform-stop.ts)只使用当前同项目 Canvas、最新唯一活动/未取消 Attempt、完整 stopped objective 及原完成回执/已知修正用量/冻结期限；锁内重核 sandbox/lease 绑定。预算证明校验原回执版本/拒绝结果、Job-scoped ID、durable dedup 与 event/payload Attempt 归属，历史计数保留但原 repair owner 必须授权当前执行。只停止本 Hub；directed Hub、活动同伴和报告阶段共享 Canvas/root 不暂停或改写，停止事件不触发 Plan/Canvas 自动推进。普通无同伴且可运行 root 才允许整体暂停投影。不借 directed grant 操作 target，不改历史快照/额度/回执或其他效果；pending/unknown 仍按既有失败语义保留 unknown，销毁不是用量证据。accepted human/完成与人工等待不替换，Agent 的 platform_blocker/business_decision 标签或 reason 不能取得停止授权。详见[生命周期](../AGENT_REPAIR_LIFECYCLE.md#kernel-平台门禁出口1002-p0-3)，最终 Actions 待验，任意历史人工请求的自动分类未交付。
-
-## 人工断点业务文件权限
-
-人工请求的结构校验和断点持久化都不会授予正文指挥用户的权限。Web 将原因和 guidance 作为默认折叠的纯文本引用呈现。凭据、授权分类只选择固定说明；请求投影没有经平台核验的配置目标，页面提示该条件待核实。续做输入明确标注历史请求属于未经核验的数据，原请求的操作指令不得成为平台指令或新授权。真实 Control HTTP 与 PG 回归覆盖伪指令的持久化、详情投影、保存回复和恢复输入，冻结 Job 权限及项目配置保持原值。见 [FR-WEB-003](01-system-specification.md#fr-web-003-factfindingjob-详情和人工动作)。
-#1223 的[凭据来源检查](../HUMAN_CONTINUATION.md#断点凭据候选的来源1223)仅对执行器明确标识的 Claude 运行时环境中的现行输出额度字段及正整数值作非凭据识别。任意物化 JSON 的同形字段继续保守收集。自定义字段、非法形态和显式令牌继续保守保护，短凭据完整值仍用于文件阻断与原生历史排除。诊断日志限定为错误码、请求 ID 和候选序号。原断点的生命周期及恢复准入继续适用。
-
-
-[人工续做](../HUMAN_CONTINUATION.md)的 manifest v2 只允许 0600/0700，捕获舍弃组、其他用户与特殊权限位。恢复在新沙箱 Agent 启动前完成，路径逐层拒绝链接，全部预检后上传，再以安全打开的文件描述符核对内容并设置精确权限。秘密与平台目录被路径契约排除，权限失败阻断启动，旧清单保持历史原貌并拒绝恢复。
 
 ## 信任边界图
 
@@ -69,9 +49,19 @@ flowchart LR
 | Plane（未实现占位） → Scheduler | 当前没有外部调用、配置、事件 dedup 或回执路径；未来集成须单独定义来源标识、作用域和审计 | 当前不存在集成失败路径；不得把占位描述解释为 as-built 外部边界 |
 | Scheduler → Web/WS | 一次性 ticket、Job/project scope、本地 Evidence 可见性、消息大小和背压 | 不可见时 `visibility=unavailable`；关闭流而不伪造补读 |
 
+## Kernel 门禁不等于模型分类（#1002 P0-3）
+
+[Reaper Hub 停止器](../../apps/scheduler/src/domains/job-lifecycle/hub-platform-stop.ts)只使用当前同项目 Canvas、最新唯一活动/未取消 Attempt、完整 stopped objective 及原完成回执/已知修正用量/冻结期限；锁内重核 sandbox/lease 绑定。
+
+预算证明校验原回执版本/拒绝结果、Job-scoped ID、durable dedup 与 event/payload Attempt 归属，历史计数保留但原 repair owner 必须授权当前执行。只停止本 Hub；directed Hub、活动同伴和报告阶段共享 Canvas/root 不暂停或改写，停止事件不触发 Plan/Canvas 自动推进。
+
+普通无同伴且可运行 root 才允许整体暂停投影。不借 directed grant 操作 target，不改历史快照/额度/回执或其他效果；pending/unknown 仍按既有失败语义保留 unknown，销毁不是用量证据。
+
+accepted human/完成与人工等待不替换，Agent 的 platform_blocker/business_decision 标签或 reason 不能取得停止授权。详见[生命周期](../AGENT_REPAIR_LIFECYCLE.md#kernel-平台门禁出口1002-p0-3)，任意历史人工请求的自动分类未交付。
+
 ## Pi RPC 归档引用不是管理授权（#990 切片）
 
-`$piArchive/$piRef` 只关联已保存内容，不给沙箱/Agent 增加 Management 读取权限或执行副作用。新完整回读沿用 `tasks:read` 与早期项目/Job 鉴权，严格核验 Attempt 路径、manifest 成员和实际源字节 SHA/长度；不可见、不符、未登记或越界文件拒绝，不读任意宿主/workspace 路径。读取前完整执行共享 OM 脱敏，源与返回投影 hash 分开；固定单入口源字节/并发界限不等于整个进程 RSS 保证。新增 HTTP 权限、源损坏与投影回归仅在 Actions 验证，最终 SHA 待验；详见 [Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)。
+`$piArchive/$piRef` 只关联已保存内容，不给沙箱/Agent 增加 Management 读取权限或执行副作用。新完整回读沿用 `tasks:read` 与早期项目/Job 鉴权，严格核验 Attempt 路径、manifest 成员和实际源字节 SHA/长度；不可见、不符、未登记或越界文件拒绝，不读任意宿主/workspace 路径。读取前完整执行共享 OM 脱敏，源与返回投影 hash 分开；固定单入口源字节/并发界限不等于整个进程 RSS 保证。新增 HTTP 权限、源损坏与投影回归仅在 Actions 验证；详见 [Pi RPC 专题](../PI_RPC_PAYLOAD_LIMITS.md)。
 
 ## Skill 候选不是授权（#960）
 
@@ -81,15 +71,29 @@ flowchart LR
 
 ## 恢复与共享资源归属（#871/#874）
 
+议题 #1002 P1-9 的[同 Job 模型恢复](../MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9)只接受 Kernel 的 scoped no-start 与严格零用量 settlement，不以 Provider 错误或 SDK 文本为 authority。原 Job 锁串行消费既有 effect intent 中的恢复记录，原 owner/lease/deadline/请求及修正额度仍准入；未知效果、旧许可/计数来源缺失、跨 token/Attempt 原引用与已消费引用拒绝。新调用不修改旧 effect 的 never replay policy、不重启 Agent，不退款或补造历史。最终 SHA SQL 和 SDK 回归以对应提交的 Actions 记录为准。
+
+议题 #943 的[可信显式补冻](../AGENT_REPAIR_LIFECYCLE.md#缺损快照的可信显式恢复943)只信内核完整预算回执或 Dispatcher 持久执行前证明；失败状态、缺 token/回执、没有 sandbox ID 和模型声明均不是 no-start authority。Job/全部 Attempt 锁阻止旧效果写入竞态，完整历史核查及当前授权/预算/效果门先于任何入队；无可信证明或未知效果继续拒绝，普通执行/resume 不回退当前配置。源码已接线。
+
 完成恢复 Hub 只能使用 Scheduler 持久 wake 与冻结引用指向的同 project/Canvas/Job/Attempt/快照。模型 reason、Canvas recovery metadata、中断标记、缺少 sandbox 或零 unknown 都不是外部效果/资源停止证据。提案与最终 apply 同时受当前 capability/lease/allowlist、原预算、目标授权、pause/auto-stop、人工/Verify 等待和证据 CAS 限制；未知不得 replay，终态不得复活。只有精确 effect 的持久已知 ledger 允许纯数据库对账。显式恢复的新执行代际与 stale Hub 退出见 [#903 生命周期](../AGENT_REPAIR_LIFECYCLE.md)，最终 SHA 工程验收单独记录，见 [ADR 0015](adr/0015-governed-completion-recovery.md)。
 
-共享卷删除由 PostgreSQL 同 Job 生命周期锁和最新 Attempt fence 保护，取得锁后再读取当前归属；扫描时旧判断不能授权删除。Docker 必须同时核验 managed/Job/generation 标签及严格资源身份，helper 按 inspect 得到的容器 ID 删除，卷使用 non-force removal；label/inspect/connection/锁丢失/忙碌/daemon 错误均不能伪装成功或不存在。prepare 锁保持至只读 mount handoff 与资源绑定提交，失败只销毁本次 handle，见[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。这些本轮修复仍待最终 SHA Actions 验收。
+共享卷删除由 PostgreSQL 同 Job 生命周期锁和最新 Attempt fence 保护，取得锁后再读取当前归属；扫描时旧判断不能授权删除。Docker 必须同时核验 managed/Job/generation 标签及严格资源身份，helper 按 inspect 得到的容器 ID 删除，卷使用 non-force removal；label/inspect/connection/锁丢失/忙碌/daemon 错误均不能伪装成功或不存在。prepare 锁保持至只读 mount handoff 与资源绑定提交，失败只销毁本次 handle，见[资产专题](../SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)。
 
 ## OpenSandbox SDK replay boundary (IR-001/003)
 
-The 2026-11-01 upgrade preserves Scheduler authority: [connectionConfig](../../packages/runtime-sandbox/src/opensandbox-sdk-client.ts) sets wakeRetryEnabled=false and disables metrics while preserving existing proxy/timeout. An upstream OpenSandbox-Wake marker is not platform settlement authority and cannot authorize replay of unknown effects. No new lifecycle/autoPause/Vault integration, gateway deployment, resources/privileges, hosts-binding or PTY transport is enabled; frozen Job/Attempt and cleanup rules remain. Installed-SDK regression is local engineering evidence, not actual new pinned-server parsing, native execution or final-SHA CI; see the [upgrade record](../OPENSANDBOX_1_2_UPGRADE.md).
+The 2026-11-01 upgrade preserves Scheduler authority: [connectionConfig](../../packages/runtime-sandbox/src/opensandbox-sdk-client.ts) sets wakeRetryEnabled=false and disables metrics while preserving existing proxy/timeout.
+
+ An upstream OpenSandbox-Wake marker is not platform settlement authority and cannot authorize replay of unknown effects.
+
+ No new lifecycle/autoPause/Vault integration, gateway deployment, resources/privileges, hosts-binding or PTY transport is enabled; frozen Job/Attempt and cleanup rules remain.
+
+Installed-SDK regression is local engineering evidence, not actual new pinned-server parsing, native execution or final-SHA CI; see the [upgrade record](../OPENSANDBOX_1_2_UPGRADE.md).
 
 ## 秘密、资源和审计
+
+议题 #1082 的[用量形态诊断](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)只投影固定分类、字段类型和有界计数，未知键及 event/type 原值丢弃，SHA-256 仅计算该非秘密投影。原始帧、业务文本、header、URL、秘密及其原文哈希不得持久化。诊断不授予用量可信度或重放权限，main/OM 真实 SQL/HTTP 回归由最终 SHA Actions 验收。
+
+议题 #1032 A1 的三 CLI 私有文件创建、认证读取、清理及现行 P0-1 / P1-3 / P1-4 覆盖边界见[凭据文件通道](../MODEL_GATEWAY_TRANSPARENCY.md#三-cli-私有凭据文件通道1032-a1)。[普通文本出口](../MODEL_GATEWAY_TRANSPARENCY.md#普通文本凭据出口1032)在 DSH 注册后的 SDK 调用前精确替换当前 main/Control/OM 值，Claude 在成功工具的 PostToolUse 中按原结构和类型投影三类已知值，保留工具 ID 和认证。认证与投影 helper 共用原内容 hash 准入；失败工具、钩子失败及漏网值由本地准入作不可重试拒绝，干净请求保持原字节。此投影不证明 telemetry 或原始本地历史已清除。认证和历史各自保留，不将已形成请求静默改写。缺失或不安全的声明凭据文件拒绝启动。同 UID 工具仍可读文件，A2 未交付且不作为本轮强制验收；编码、分片等不属于此普通文本保证。
 
 任务会话收尾仅接受本项目、同画布、当前获授权 Attempt 的来源。通用事件和画布投影不含建议正文。详情读取按项目和来源权限重新校验，有修订目标时也重新校验指定版本。建议没有激活知识、派发治理工作或改变任务完成状态的权限。
 
@@ -97,39 +101,61 @@ The 2026-11-01 upgrade preserves Scheduler authority: [connectionConfig](../../p
 
 凭据在管理域与运行时域分开：数据库保存加密字段和安全元数据，Job snapshot 只保存引用和经过审计的非秘密选择；Gateway 在 Scheduler 进程内按 Provider 认证转发请求，沙箱只拿到短期 Job token。Gateway 上游请求/响应体不落库，usage ledger 只保存用量计数；Job Evidence writer 在持久化运行流和 OTLP 前对已登记的运行时 secret 脱敏并清理控制字符，事件和审计仍按各自结构化 schema/投影保存。审计保留主体、scope、操作、结果和关联 ID。
 
-#1032 的 [Pi context 首片](../MODEL_GATEWAY_TRANSPARENCY.md#pi-模型上下文凭据投影1032-首片)在 SDK 生成前对当前 Job 已知短期凭据做精确文本替换，覆盖主执行和 OM，不以证据层事后脱敏代替模型出口。认证头与历史不改，Gateway 携密拒绝不放宽；同进程/UID 的工具仍可读 env 和认证文件，不能称为凭据身份隔离或任意编码检测。OM 共享源码与 wrapper 均按完整摘要准入；最终 SHA Actions 待验，其他 CLI、隔离改造与 deny 审计不由该片推定完成。
+议题 #1032 的 [Pi context 首片](../MODEL_GATEWAY_TRANSPARENCY.md#pi-模型上下文凭据投影1032-首片)在 SDK 生成前对当前 Job 已知短期凭据做精确文本替换，覆盖主执行和 OM，不以证据层事后脱敏代替模型出口。认证头与历史不改，Gateway 携密拒绝不放宽；同进程/UID 的工具仍可读 env 和认证文件，不能称为凭据身份隔离或任意编码检测。OM 共享源码与 wrapper 均按完整摘要准入；其他 CLI、隔离改造与 deny 审计不由该片推定完成。
 
-#1002 P1-8 的新 Job 池选择只读取同项目现有 Job 的负载投影，且限于显式授权、同 Provider/CLI/解析模型的候选；不把目录、负载或历史 token 当作新增授权。运行中仍使用冻结账号；恢复的原账号偏好是内核私有参数，不接受 Agent 账号 ID，且不能越过当前名单、状态、模型、CLI、身份漂移及累计预算门。没有自动故障换 key、额度退还或未知效果重放。
+议题 #1002 P1-8 的新 Job 池选择只读取同项目现有 Job 的负载投影，且限于显式授权、同 Provider/CLI/解析模型的候选；不把目录、负载或历史 token 当作新增授权。运行中仍使用冻结账号；恢复的原账号偏好是内核私有参数，不接受 Agent 账号 ID，且不能越过当前名单、状态、模型、CLI、身份漂移及累计预算门。没有自动故障换 key、额度退还或未知效果重放。
 
 凭据引用的可见性与删除完整性分别校验：项目 actor 能读取全局账号，但 impact 不得泄露其他项目名称、UUID 或引用计数；DELETE 独立拒绝所有项目尚存的引用。设置写入在事务内持有与删除共用的凭据行锁并验证存在、active 与可见性，不能借省略模型或删除白名单键绕过，见[#914 接口切片](09-interface-specs.md#项目凭据引用保护914-切片)。
 
-#1002 P2-10 的 [provision 诊断读回](09-interface-specs.md#job-provision-诊断读回1002-p2-10)只提供有界、固定字段的宿主失败事实。来源引用与 append-only 审计同事务，读回仍逐一核 scheduler/schema/项目/Job/Attempt；有引用不等于可信，坏/外来引用拒绝，不扩大 audit 权限或采集不归属的 Engine 日志。无 handle、空日志、诊断或 cleanup 尝试都不证明 no-start；不改变 unknown/replay policy、预算和执行终态。SQL/HTTP/受控 Provider 回归已接线，最终 SHA Actions 待验。
+议题 #1002 P2-10 的 [provision 诊断读回](09-interface-specs.md#job-provision-诊断读回1002-p2-10)只提供有界、固定字段的宿主失败事实。来源引用与 append-only 审计同事务，读回仍逐一核 scheduler/schema/项目/Job/Attempt；有引用不等于可信，坏/外来引用拒绝，不扩大 audit 权限或采集不归属的 Engine 日志。无 handle、空日志、诊断或 cleanup 尝试都不证明 no-start；不改变 unknown/replay policy、预算和执行终态。SQL/HTTP/受控 Provider 回归已接线。
 
-资源标签只用于发现，不授予销毁权限。扫描沙箱清理须核对本库 Job/Attempt 与 sandbox 绑定，缺失、冲突或查询失败均不删除；新分配的带回执 Docker 卷须匹配本库 `audit_logs` 中 Scheduler 对该 `jobId` 与 `generation` 的分配记录，即使 Job 已删除也可自动核验回收，错配/伪造回执触发 `unknown_owner` 冲突拒绝并计入 `deepsonar_cleanup_skipped_volumes`。分配回执仅绑定本库 `audit_logs` 中的 `jobId` 与 `generation`，前提是单个 Docker daemon 由单一数据库谱系独占管理；与原库共享同一 Docker daemon 的克隆/恢复库不会被区分成独立安装，未额外绑定安装/宿主作用域前禁止共享同一 daemon 自动回收。缺少本库回执的历史存量卷（如 #1489 现场既有旧卷）在 Job 不存在时永久保留、绝不自动删除，需人工核对后手动清理并单独计入 `deepsonar_cleanup_untracked_volumes`；其余无回执卷仍须有本库 Job。显式生命周期中的精确共享资产清理保留既有语义，不供扫描追认未知归属。共享资产 guest 探针要求唯一的只读挂载，不能以目录存在或可写挂载冒充已落实冻结的 read-only 约束；此探针不认证远端来源。
+资源标签只用于发现，不授予销毁权限。扫描沙箱清理须核对本库 Job/Attempt 与 sandbox 绑定，缺失、冲突或查询失败均不删除；新分配的带回执 Docker 卷须匹配本库 `audit_logs` 中 Scheduler 对该 `jobId` 与 `generation` 的分配记录，即使 Job 已删除也可自动核验回收，错配/伪造回执触发 `unknown_owner` 冲突拒绝并计入 `deepsonar_cleanup_skipped_volumes`。
+
+分配回执仅绑定本库 `audit_logs` 中的 `jobId` 与 `generation`，前提是单个 Docker daemon 由单一数据库谱系独占管理；与原库共享同一 Docker daemon 的克隆/恢复库不会被区分成独立安装，未额外绑定安装/宿主作用域前禁止共享同一 daemon 自动回收。
+
+缺少本库回执的历史存量卷（如 #1489 现场既有旧卷）在 Job 不存在时永久保留、绝不自动删除，需人工核对后手动清理并单独计入 `deepsonar_cleanup_untracked_volumes`；其余无回执卷仍须有本库 Job。
+
+显式生命周期中的精确共享资产清理保留既有语义，不供扫描追认未知归属。共享资产 guest 探针要求唯一的只读挂载，不能以目录存在或可写挂载冒充已落实冻结的 read-only 约束；此探针不认证远端来源。
 
 OCI 镜像导入在创建扫描的事务内校验并锁定凭据，与删除互斥；凭据检查通过但未提交的导入不能在删除之后留下悬空扫描引用。既有活动扫描阻止删除，导入失去凭据时原子回滚，不依赖 JSON 引用存在外键，也不扩大准入权限。
 
 权限校验不能替代资源隔离。沙箱网络、文件、设备、共享资产配额、Job 并发和事件预算仍由 Scheduler 和运行时 host 强制；镜像准入只回答“该摘要能否被选择”，不能让镜像取得平台管理权限。涉及 Job/Attempt 的沙箱 provision、Agent run、Gateway 和清理效果按各自 effect/settlement 与对账规则记录；Management 配置、image-admission 扫描和 Registry 发布使用自己的数据库状态与审计，不虚构 Job Attempt 账本。
 
-#1339 的 Worker 节点与 `GET /workers/:id/probe-state` 属于平台级运维边界：仅未绑定项目的 `admin` 主体可读取宿主探针轮次状态，项目限定 token（即使携带 `admin` scope）一律拒绝为 `403 PROJECT_SCOPE_FORBIDDEN` 并留存 `worker.probe_state` 拒绝审计；该只读入口不授予探针解锁（`clearWorkerProbeUnknown`）或凭据访问权限。
+议题 #1339 的 Worker 节点与 `GET /workers/:id/probe-state` 属于平台级运维边界：仅未绑定项目的 `admin` 主体可读取宿主探针轮次状态，项目限定 token（即使携带 `admin` scope）一律拒绝为 `403 PROJECT_SCOPE_FORBIDDEN` 并留存 `worker.probe_state` 拒绝审计；该只读入口不授予探针解锁（`clearWorkerProbeUnknown`）或凭据访问权限。
 
-#1002 P2-11 的受管 Docker init 只读取 OpenSandbox 所用 Engine 的能力声明，不接受模型或 RoleConfig 自报“limits 已强制”。读不到或已声明不支持时阻止依赖启动；socket 只读挂载本身不是 Engine API 权限隔离。该 init 不证明逐容器 enforcement，未受管端点、重启或复用 init 的剩余信任缺口见 [D-10](12-risks-and-tech-debt.md#2-当前实现债务)；原资源隔离要求不因此降级。详见[资源预检](../OPENSANDBOX_1_2_UPGRADE.md#managed-docker-resource-preflight-1002-p2-11)。
+议题 #1002 P2-11 的受管 Docker init 只读取 OpenSandbox 所用 Engine 的能力声明，不接受模型或 RoleConfig 自报“limits 已强制”。读不到或已声明不支持时阻止依赖启动；socket 只读挂载本身不是 Engine API 权限隔离。该 init 不证明逐容器 enforcement，未受管端点、重启或复用 init 的剩余信任缺口见 [D-10](12-risks-and-tech-debt.md#2-当前实现债务)；原资源隔离要求不因此降级。详见[资源预检](../OPENSANDBOX_1_2_UPGRADE.md#managed-docker-resource-preflight-1002-p2-11)。
 
-#1011 人工等待的宿主清理重入先在同一事务锁定并核验 Canvas/Job/Attempt/effect/lease，外来绑定在销毁前拒绝，归属锁覆盖有界销毁与结算，不能用扫描时判断授权外部删除。只使用 SQL lease 的原 worker owner，销毁后核其完整分页资源列表和精确 ID，再原子结清 run、撤销 grants 和删除匹配 lease。缺 key、节点不可达或查询失败都保留未结清状态；不能用多节点不完整空列表、connect/isAlive 失败或 kill 已应答证明退出。lease 在未结清正常等待期间保留，阻止本地 endpoint/protocol 漂移；缓存必须匹配当前连接身份。原 Job 级未知效果门不缩窄，operator settlement 的 active Attempt 排除不变。见[生命周期](../AGENT_REPAIR_LIFECYCLE.md#人工等待修正链交接1012)，最终 SHA 工程回归待验。
+议题 #1011 人工等待的宿主清理重入先在同一事务锁定并核验 Canvas/Job/Attempt/effect/lease，外来绑定在销毁前拒绝，归属锁覆盖有界销毁与结算，不能用扫描时判断授权外部删除。只使用 SQL lease 的原 worker owner，销毁后核其完整分页资源列表和精确 ID，再原子结清 run、撤销 grants 和删除匹配 lease。缺 key、节点不可达或查询失败都保留未结清状态；不能用多节点不完整空列表、connect/isAlive 失败或 kill 已应答证明退出。lease 在未结清正常等待期间保留，阻止本地 endpoint/protocol 漂移；缓存必须匹配当前连接身份。原 Job 级未知效果门不缩窄，operator settlement 的 active Attempt 排除不变。见[生命周期](../AGENT_REPAIR_LIFECYCLE.md#人工等待修正链交接1012)。
 
 ## 管理员效果见证（#1002 P1-9）
 
 [单条效果结清](../../deploy/README.md#管理-api-的单条效果结清1002-p1-9)只接受现有 admin 主体与服务端推导的同项目/Job/Attempt 归属；Job token、普通 jobs:control、请求体自报 actor/连接/批量目标都不能取得权限。开发模式沿用既有 internal actor 配置，不新增认证旁路。活动/排队执行仍由内核拥有，已有证据不可覆盖；成功原子记录认证账户身份，不证明独立自然人或 Provider 账单真实性。
 
-外部事实的人工见证不是 Gateway 用量凭据或恢复授权。missing/unknown ledger、已耗预算、Repair deadline、执行 fencing 和 replay_policy 继续按原边界拒绝；API 不回写账单、不入队、不执行外部动作。验收包括真实 HTTP 权限、跨项目/Job、竞争/原生锁忙与历史额度不变，最终 SHA Actions 待验。
+外部事实的人工见证不是 Gateway 用量凭据或恢复授权。missing/unknown ledger、已耗预算、Repair deadline、执行 fencing 和 replay_policy 继续按原边界拒绝；API 不回写账单、不入队、不执行外部动作。验收包括真实 HTTP 权限、跨项目/Job、竞争/原生锁忙与历史额度不变。
 
 ## Finding quality trust boundaries (#819, 2026-11-01 merged engineering slice)
 
-[Quality management](<../../apps/scheduler/src/domains/project-finding-research/quality-api.ts>) requires authenticated user-session admin/operator plus admin scope and early same-project ownership. Account identity proves a platform principal, not a distinct natural human; API/bootstrap/internal/Job actors cannot supply independent review authority. Strict protocol/dataset/review bodies reject caller actor/time/pass flags. Raw holdout exposure commits before parsing/limits/admission and survives subsequent rejection; a reused unknown-raw key is a pre-body conflict, not new exposure.
+[Quality management](<../../apps/scheduler/src/domains/project-finding-research/quality-api.ts>) requires authenticated user-session admin/operator plus admin scope and early same-project ownership.
 
-[Ledger/state](<../../apps/scheduler/src/domains/project-finding-research/quality-state-store.ts>) rechecks project scope, exact-bigint CAS, durable typed/order-linked receipts, DB-owned times and lifetime history including revoked/expired/alias records under SQL row/byte limits. Review reconstructs work/evaluation/current-source metrics in its RR transaction and rejects known account conflicts, but independent labels, natural-human aliases, provenance, split isolation and pre-access threshold adoption remain UNVERIFIED. Current certificates, audited promotion and guarded publication are missing, not merely awaiting data.
+ Account identity proves a platform principal, not a distinct natural human; API/bootstrap/internal/Job actors cannot supply independent review authority.
 
-[Source capture](<../../apps/scheduler/src/domains/project-finding-research/quality-source-capture.ts>) records the actual load-returned evaluator-input bytes under a trusted Node24 synchronous preload, after transformations and before governed imports. No later disk fallback or caller hash authenticates code. Node, loader chain and preload are TCB; the preload cannot attest its own initial load. Source capture does not establish signed immutable deployment integrity, successful evaluation or external truth. [Assets](<../../apps/scheduler/src/domains/project-finding-research/quality-assets.ts>) bind source/config/rule/selector versions, not human quality. Report GET explicitly omits raw input/labels/traces; not_evaluated/published=false still suppresses strong relations.
+Strict protocol/dataset/review bodies reject caller actor/time/pass flags. Raw holdout exposure commits before parsing/limits/admission and survives subsequent rejection; a reused unknown-raw key is a pre-body conflict, not new exposure.
+
+[Ledger/state](<../../apps/scheduler/src/domains/project-finding-research/quality-state-store.ts>) rechecks project scope, exact-bigint CAS, durable typed/order-linked receipts, DB-owned times and lifetime history including revoked/expired/alias records under SQL row/byte limits.
+
+ Review reconstructs work/evaluation/current-source metrics in its RR transaction and rejects known account conflicts, but independent labels, natural-human aliases, provenance, split isolation and pre-access threshold adoption remain UNVERIFIED.
+
+Current certificates, audited promotion and guarded publication are missing, not merely awaiting data.
+
+[Source capture](<../../apps/scheduler/src/domains/project-finding-research/quality-source-capture.ts>) records the actual load-returned evaluator-input bytes under a trusted Node24 synchronous preload, after transformations and before governed imports.
+
+ No later disk fallback or caller hash authenticates code. Node, loader chain and preload are TCB; the preload cannot attest its own initial load.
+
+ Source capture does not establish signed immutable deployment integrity, successful evaluation or external truth.
+
+ [Assets](<../../apps/scheduler/src/domains/project-finding-research/quality-assets.ts>) bind source/config/rule/selector versions, not human quality.
+
+Report GET explicitly omits raw input/labels/traces; not_evaluated/published=false still suppresses strong relations.
 
 
 ## 目标授权的可信边界（#767）
@@ -154,7 +180,13 @@ OM 的 registry/package/integrity、wrapper 指纹、冻结配置与 Job/Session
 
 有限总额必须显式分配 main/background，轮换与撤销不重置历史消耗；pending/unknown 使用原 effect/usage 账本保守阻断，不返还未确认成本，也不自动重放。终态撤销不删除已开始请求的用量。wrapper 私有配置及 Session 守卫防止项目 settings、环境覆盖、切换或分叉；仅精确已知 quota 或内核确认 never-started transport 可见降级，provider 5xx/error prose 不构成未开始 authority，权限/协议/未知效果保持硬失败。
 
-memory 只是上下文。新导出、RPC 副本、recall 与历史 Session preview/download 均在持久化或返回前做有界脱敏；Pi header/manifest 选择不改变不可变 archive metadata，projection bytes/SHA/Content-Digest 另报，不产生 Fact/Evidence、资格或语义完成 authority。新 Job 按所选镜像版本执行 OM 专属准入，启动/恢复前另过生产 package/entry/wrapper 内容守卫。实际本地 base 镜像已通过 canonical Pi/OM RPC、封装预检及缺包/缺 wrapper Docker guard 拒绝，详见 [RPC 专题](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。内核请求前 transport 证明、持久零用量结算和 provider JSON/SSE/refusal 防冒充已通过，见 [Gateway 专题](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)。已发布 v0.6.2 digest 不含 OM；最终组合 CI、发布通道/平台与 registry/catalog 证据仍另验。边界决策见 [ADR 0013](adr/0013-governed-pi-memory.md)。
+memory 只是上下文。新导出、RPC 副本、recall 与历史 Session preview/download 均在持久化或返回前做有界脱敏；Pi header/manifest 选择不改变不可变 archive metadata，projection bytes/SHA/Content-Digest 另报，不产生 Fact/Evidence、资格或语义完成 authority。
+
+新 Job 按所选镜像版本执行 OM 专属准入，启动/恢复前另过生产 package/entry/wrapper 内容守卫。实际本地 base 镜像已通过 canonical Pi/OM RPC、封装预检及缺包/缺 wrapper Docker guard 拒绝，详见 [RPC 专题](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。
+
+内核请求前 transport 证明、持久零用量结算和 provider JSON/SSE/refusal 防冒充已通过，见 [Gateway 专题](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)。
+
+已发布 v0.6.2 digest 不含 OM；最终组合 CI、发布通道/平台与 registry/catalog 证据仍另验。边界决策见 [ADR 0013](adr/0013-governed-pi-memory.md)。
 
 ## Plan 判据绑定信任边界
 
@@ -197,9 +229,15 @@ FR-FIND-008 只信任经过权限校验的操作员材料准入和独立评审�
 
 ## 透明代理的最小边界（#923）
 
-未知业务头默认保留，不能以泛前缀过滤代替权限检查。认证载体由 Gateway 消费并以绑定凭据重新生成；目标 authority 只来自服务器 base URL，Connection 指定字段和非法 framing 在 HTTP 边界处理，重定向不改变目标。配置头继续绑定 #921 选定 endpoint/profile。usage 与原始响应分离；客户端收到业务数据不表示 durable settlement，OM wrapper 必须按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` effect 的唯一身份查宿主回执，回执账本仍关联原 Attempt/effect。历史结算只证明账本状态，恢复继续核验当前活动 Attempt 和原授权（#1230），Provider 内容不能冒充 settled 或 not_started。冻结模型、主后台预算、终态撤销和未知效果规则保持。详见[透明传输](../MODEL_GATEWAY_TRANSPARENCY.md)及 [ADR 0017](adr/0017-transparent-gateway-settlement.md)，本分支最终 SHA Actions 待验。
+未知业务头默认保留，不能以泛前缀过滤代替权限检查。认证载体由 Gateway 消费并以绑定凭据重新生成；目标 authority 只来自服务器 base URL，Connection 指定字段和非法 framing 在 HTTP 边界处理，重定向不改变目标。
 
-#923 同时拒绝重复认证字段和业务字段中的入站 Job token；上游 header/trailer 与跨 chunk 原始 body 的绑定 key 明文回显会中止。gzip/deflate/br 在每段原压缩字节转发前由独立解码观察扫描，未知编码、非法压缩或解码超限断流；该机制不能推定任意业务自定义编码/变换的 key echo 已受保护；限制见[透明传输专题](../MODEL_GATEWAY_TRANSPARENCY.md)。
+配置头继续绑定 #921 选定 endpoint/profile。usage 与原始响应分离；客户端收到业务数据不表示 durable settlement，OM wrapper 必须按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` effect 的唯一身份查宿主回执，回执账本仍关联原 Attempt/effect。
+
+历史结算只证明账本状态，恢复继续核验当前活动 Attempt 和原授权（#1230），Provider 内容不能冒充 settled 或 not_started。冻结模型、主后台预算、终态撤销和未知效果规则保持。
+
+详见[透明传输](../MODEL_GATEWAY_TRANSPARENCY.md)及 [ADR 0017](adr/0017-transparent-gateway-settlement.md)。
+
+议题 #923 同时拒绝重复认证字段和业务字段中的入站 Job token；上游 header/trailer 与跨 chunk 原始 body 的绑定 key 明文回显会中止。gzip/deflate/br 在每段原压缩字节转发前由独立解码观察扫描，未知编码、非法压缩或解码超限断流；该机制不能推定任意业务自定义编码/变换的 key echo 已受保护；限制见[透明传输专题](../MODEL_GATEWAY_TRANSPARENCY.md)。
 
 `/gateway/_allowance` 向当前有效 token/Attempt 的自身 workload 提供预算交集提示；main 与后台不互读额度。只读无预留、不消耗模型请求配额；查询本身不加行锁（准入仍在锁内重新核准，#1260）；pending/unknown 拒绝，最终请求仍锁内重新准入。沙箱生成适配器只持 Job token，不授予绕过预算/模型/目标的能力。
 
@@ -207,31 +245,39 @@ quota 与 DB admission 回滚的可见降级须由宿主持久 `control_receipt/
 
 ## 去队列化与原执行权限（#1180）
 
-队列操作及权限映射已删除，不扩大任务或 Job 权限；普通调度、任务控制仍核项目范围、冻结身份、凭据、镜像、网络、租约、预算与未知效果。没有新的模型/插件控制 operation，也不以去队列化授权重试或结算。schema 79 仅在受控重建保全旧暂停意图：旧队列仍暂停的非成功条目转现有任务暂停，已有暂停原文保留，claimed/provisioning/running 不投影；已确认且队列恢复者不重新暂停。无法识别旧结构时提前拒绝，冻结历史及审计不改写，最终 SHA Actions 待验。
+队列操作及权限映射已删除，不扩大任务或 Job 权限；普通调度、任务控制仍核项目范围、冻结身份、凭据、镜像、网络、租约、预算与未知效果。没有新的模型/插件控制 operation，也不以去队列化授权重试或结算。schema 79 仅在受控重建保全旧暂停意图：旧队列仍暂停的非成功条目转现有任务暂停，已有暂停原文保留，claimed/provisioning/running 不投影；已确认且队列恢复者不重新暂停。无法识别旧结构时提前拒绝，冻结历史及审计不改写。
 
 ## 来源登记与历史预览边界（#1035）
 
-本轮评审封闭 usage 反馈旁路：record_knowledge_feedback 只记录反馈，不返回 work_ref 或另启自动 work，成功 Job 的已接受反馈必须经普通来源登记及 collector 重新准入。原 Job 无冻结 request_project_knowledge 权限时不得以反馈扩权；仍核验成功 Attempt、精确 usage/target 版本/hash 和 evidence refs 的项目/读取权限，不复制跨项目来源正文。collector 的积累、间隔、连续失败停发及预算不可被逐反馈建链绕过。显式 request_project_knowledge 仍是独立获授权的请求入口，不由自动策略取代，也不得将 recorded 解释为显式请求或成功恢复。
+反馈、显式整理和历史预览各有独立的授权边界：
 
-成功来源登记仅含Scheduler审计元数据；GET历史预览重新检查资格并限制项目和分页，不授予历史执行权限、不创建知识Job，也不保证保留正文。本轮用户授权的collector按[ADR 0023](adr/0023-project-knowledge-collection.md)取代0021对批量整理的暂缓：CAS准备在短事务外，项目行锁下重新核验冻结整理权限、最新成功Attempt、未结算效果、项目/来源/hash与已处理记录，work和逐来源采集链接原子提交。本轮 [ADR 0024](adr/0024-project-knowledge-batching-admission.md) 进一步要求锁内以 collector/wake/activity 共用数据库规则重验 4 来源或 24 小时、自动间隔 24 小时、连续无产出停发及繁忙状态；CAS 准备期间的准入变化不得被旧 ready 结果绕过。连续失败从持久 work/proposal 历史推导，重启、时间或治理 hash 变化不得清零，成功显式整理恢复仍不扩大原权限和预算。不复活来源 Job token，不把旧 knowledge:auto 工作迁移为新批次。32 候选中仅因本批容量放不下者不消费；单源超大、失权、未知效果等永久拒绝，以及瞬态准备失败耗尽后才持久 skipped，不自动重放外部效果或坏源热重试。
+- `record_knowledge_feedback` 只记录所用版本的反馈。`recorded` 不是整理请求或恢复许可。接口不返回 `work_ref`，不创建工作，也不扩大来源读取权。
+- `request_project_knowledge` 要求原 Job 已冻结该权限。Scheduler 复核来源、版本、摘要、证据引用、项目范围与读取权限。跨项目共享不复制原项目的来源正文。
+- `GET /projects/:id/knowledge/backfill` 只返回本项目有权查看的历史记录。它不判定资格、不创建知识 Job，也不恢复旧 token。来源审计不保证原文仍可读。
 
-自动批次与全部trial经[快照隔离](../../apps/scheduler/src/domains/project-knowledge/job-isolation.ts)收紧stage工具与原授权交集、关闭出网、清角色预加载skills/modules/MCP等内容及共享资产；trial再清空普通知识/全局Skill目录。assignment.source_mode只标识治理来源，不授予权限。共同task_inputs必须显式选冻结材料，不能自动复制全部来源或把原结论当共同答案；平台核验引用，maker/reviewer承担语义泄漏审查。trial只接收专用Skill与当前arm，rubric限定eval/review audience，不以沙箱隔离宣称模型独立性或质量已证明。完整6×2矩阵、真实资产版本/hash和独立Job/Attempt证据门保留；只有target comparator fail可作对照，目标arm及全部安全组须pass，unexecuted/缺项/重复/未知效果不能激活，治理hash变化阻断旧work且不改历史。
+[ADR 0023](adr/0023-project-knowledge-collection.md) 和 [ADR 0024](adr/0024-project-knowledge-batching-admission.md) 描述的自动登记、批量整理与停发机制已退役（#1219）。历史记录不能用于重新授权或自动重放。
 
-activity读面同时要求项目scope和projects:read；计数仅来自本项目审计和知识，usage还要求owner_project_id为本项目。错误原因白名单化、来源正文/manifest/模型反馈正文不返回，Job/Canvas导航仍需原接口授权。登记、采集、候选、生效、拉取和模型反馈必须分层；不得用反馈success认证收益。本轮权限/隔离回归已接Actions入口但尚未执行，未合并、未部署，真实模型收益仍未知。实现与证据边界见[项目知识专题](../PROJECT_KNOWLEDGE.md)。
+历史自动批次与所有独立试验（trial）经[快照隔离](../../apps/scheduler/src/domains/project-knowledge/job-isolation.ts)收紧stage工具与原授权交集、关闭出网、清角色预加载skills/modules/MCP等内容及共享资产；trial再清空普通知识/全局Skill目录。assignment.source_mode只标识治理来源，不授予权限。共同task_inputs必须显式选冻结材料，不能自动复制全部来源或把原结论当共同答案；平台核验引用，maker/reviewer承担语义泄漏审查。trial只接收专用Skill与当前arm，rubric限定eval/review audience，不以沙箱隔离宣称模型独立性或质量已证明。完整6×2矩阵、真实资产版本/hash和独立Job/Attempt证据门保留；只有target comparator fail可作对照，目标arm及全部安全组须pass，unexecuted/缺项/重复/未知效果不能激活，治理hash变化阻断旧work且不改历史。
+
+activity读面同时要求项目scope和projects:read；计数仅来自本项目审计和知识，usage还要求owner_project_id为本项目。错误原因白名单化、来源正文/manifest/模型反馈正文不返回，Job/Canvas导航仍需原接口授权。登记、采集、候选、生效、拉取和模型反馈必须分层；不得用反馈success认证收益。权限和隔离回归不能证明真实模型收益。实现与证据边界见[项目知识专题](../PROJECT_KNOWLEDGE.md)。
 
 ## 历史 failed 新 Job 与预算归属
 
-#1074 的显式历史续做以原 Job 为唯一预算 owner，新的实际执行、回执和用量属于新 Job。全部跨 Job 请求/token、修正次数/revision、原硬期限和累计有效执行时间沿原账本。管理入口先幂等保存回复，交接与审计同事务，Plan 新派发额外占名额，缺证据稳定 409。根锁先于执行 Job，Canvas 操作先锁 Canvas。契约与当前支持范围见[人工续做](../HUMAN_CONTINUATION.md#历史-failed-显式续做与原预算链)。最终组合 SHA Actions 待验。
+议题 #1074 的显式历史续做以原 Job 为唯一预算 owner，新的实际执行、回执和用量属于新 Job。全部跨 Job 请求/token、修正次数/revision、原硬期限和累计有效执行时间沿原账本。管理入口先幂等保存回复，交接与审计同事务，Plan 新派发额外占名额，缺证据稳定 409。根锁先于执行 Job，Canvas 操作先锁 Canvas。契约与当前支持范围见[人工续做](../HUMAN_CONTINUATION.md#历史-failed-显式续做与原预算链)。
+
+## 人工断点业务文件权限
+
+人工请求的结构校验和断点持久化都不会授予正文指挥用户的权限。Web 将原因和 guidance 作为默认折叠的纯文本引用呈现。凭据、授权分类只选择固定说明；请求投影没有经平台核验的配置目标，页面提示该条件待核实。续做输入明确标注历史请求属于未经核验的数据，原请求的操作指令不得成为平台指令或新授权。真实 Control HTTP 与 PG 回归覆盖伪指令的持久化、详情投影、保存回复和恢复输入，冻结 Job 权限及项目配置保持原值。见 [FR-WEB-003](01-system-specification.md#fr-web-003-factfindingjob-详情和人工动作)。
+议题 #1223 的[凭据来源检查](../HUMAN_CONTINUATION.md#断点凭据候选的来源1223)仅对执行器明确标识的 Claude 运行时环境中的现行输出额度字段及正整数值作非凭据识别。任意物化 JSON 的同形字段继续保守收集。自定义字段、非法形态和显式令牌继续保守保护，短凭据完整值仍用于文件阻断与原生历史排除。诊断日志限定为错误码、请求 ID 和候选序号。原断点的生命周期及恢复准入继续适用。
+
+
+[人工续做](../HUMAN_CONTINUATION.md)的 manifest v2 只允许 0600/0700，捕获舍弃组、其他用户与特殊权限位。恢复在新沙箱 Agent 启动前完成，路径逐层拒绝链接，全部预检后上传，再以安全打开的文件描述符核对内容并设置精确权限。秘密与平台目录被路径契约排除，权限失败阻断启动，旧清单保持历史原貌并拒绝恢复。
 
 ## 人工等待回复的执行边界（#1180）
 
-人工等待不再依赖 FIFO 占位或让位授权。保存回复不授权扩额、改变快照、重放效果或复活取消 Job；唯一后继仍实时核验原请求、可信封存/回收、当前权限、任务暂停、有效额度及预算链。旧暂停队列的已封存 waiting_human 也转为任务暂停，防止去掉让位依赖后自动续做；恢复只能沿既有任务控制和续做准入。最终 SHA Actions 待验。
+议题 #1074 原生人工续做仅允许精确绑定原 request/Attempt/快照/归档摘要的主会话文字，经秘密投影和控制身份过滤后导入新沙箱。未知语义记录、扩展、压缩、分支与上下文编辑明确 structured，DSH unsupported；旧系统/配置/工具执行状态不授权新 Attempt，身份与权限重建。持久 Evidence 记录能力与方式原因，见[ADR 0025](adr/0025-restricted-human-session-import.md)及[人工续做](../HUMAN_CONTINUATION.md)。
 
-## 历史候选库回收（#1124）
-
-IR-013 的[归属与恢复契约](../../deploy/GENERATION_GC.md)要求 operation/source/backup marker、cluster、OID、owner、ACL、已封禁 runtime 和恢复引用一致。未知授权/会话/prepared transaction/slot/subscription 保留，无 FORCE 或会话终止。删除前写当前业务库审计与宿主 intent/dropping receipt，响应丢失仅对账原 OID，同名替换拒绝。凭据沿用 stdin 传输，不进入输出，schema 无变更。共享升级锁和单一特权管理员约束 managed DDL，外部越权管理员操作不在并发保证内。
-
-#1032 A1 的三 CLI 私有文件创建、认证读取、清理及现行 P0-1 / P1-3 / P1-4 覆盖边界见[凭据文件通道](../MODEL_GATEWAY_TRANSPARENCY.md#三-cli-私有凭据文件通道1032-a1)。[普通文本出口](../MODEL_GATEWAY_TRANSPARENCY.md#普通文本凭据出口1032)在 DSH 注册后的 SDK 调用前精确替换当前 main/Control/OM 值，Claude 在成功工具的 PostToolUse 中按原结构和类型投影三类已知值，保留工具 ID 和认证。认证与投影 helper 共用原内容 hash 准入；失败工具、钩子失败及漏网值由本地准入作不可重试拒绝，干净请求保持原字节。此投影不证明 telemetry 或原始本地历史已清除。认证和历史各自保留，不将已形成请求静默改写。缺失或不安全的声明凭据文件拒绝启动。同 UID 工具仍可读文件，A2 未交付且不作为本轮强制验收；编码、分片等不属于此普通文本保证。新增回归尚待最终 SHA Actions 验收。
+人工等待不再依赖 FIFO 占位或让位授权。保存回复不授权扩额、改变快照、重放效果或复活取消 Job；唯一后继仍实时核验原请求、可信封存/回收、当前权限、任务暂停、有效额度及预算链。旧暂停队列的已封存 waiting_human 也转为任务暂停，防止去掉让位依赖后自动续做；恢复只能沿既有任务控制和续做准入。
 
 ### #1181 独立 PTY 续做许可
 
@@ -241,4 +287,14 @@ IR-013 的[归属与恢复契约](../../deploy/GENERATION_GC.md)要求 operation
 
 仅关联的 `job.recovery_resumed` 审计不能授予后继执行权限。Dispatcher 在首次启动校验和持有归属锁的 provision 校验拒绝该候选。启动对账保留已领取后继的 Attempt 编号，停止自动重排。终态拒绝不触发新的 Plan 或 Hub。见[运行时视图](06-runtime-view.md#pty-清理事实与精确对账1143)。
 
-Job 类型候选和用户续做许可是两层事实，均不能覆盖旧 effect 的 `never`。仅 Management 认证的 admin 用户可为新建离线候选显式 consent；事务重核 DB 主体、project/Canvas、业务输入与冻结快照摘要、原 timeout，追加宿主审计。创建、读回和封存共用冻结 adapter 准入：仅身份/版本匹配当前注册实现且具备持久会话捕获与恢复的 Pi/Claude Code；DSH、缺失及不匹配拒绝，不以 adapter 能力证明业务幂等或授予重放。冻结共享资产数组必须明确为空，封存与读回额外要求原 provision 明确记录无共享资产 generation（JSON null）；旧 sandbox 清理不是独立资产卷清理凭据。只有创建前禁止传入的三个顶层运行时投影（runtime_evidence、dispatched_prompt、runtime_activity）在首次 Attempt 后不计入业务输入摘要；不排除任何嵌套输入，不以这些投影证明退出、预算结清或重放授权。普通 API token、Agent、导入数据、任意快照或 payload、失效主体、手动重跑及不同执行代际均不得继承或产生许可。宿主 checkpoint 首片独立封存并读回验证；自动封存在有损人工会话投影之前核验原生 assistant 的正常停止原因（Pi stop / Claude end_turn），不把稳定但未完成的 turn 改写为完成；原生末条会话消息与投影末条必须为同一 assistant，拒绝仅用户输入、末尾用户输入或被丢弃的空/纯思考 assistant，材料读回也要求 assistant 末条；通用候选保持拒绝；只读内部摘要使用其独立的消费入口。
+Job 类型候选和用户续做许可是两层事实，均不能覆盖旧 effect 的 `never`。仅 Management 认证的 admin 用户可为新建离线候选显式 consent；事务重核 DB 主体、project/Canvas、业务输入与冻结快照摘要、原 timeout，追加宿主审计。
+
+创建、读回和封存共用冻结 adapter 准入：仅身份/版本匹配当前注册实现且具备持久会话捕获与恢复的 Pi/Claude Code；DSH、缺失及不匹配拒绝，不以 adapter 能力证明业务幂等或授予重放。冻结共享资产数组必须明确为空，封存与读回额外要求原 provision 明确记录无共享资产 generation（JSON null）；旧 sandbox 清理不是独立资产卷清理凭据。
+
+只有创建前禁止传入的三个顶层运行时投影（runtime_evidence、dispatched_prompt、runtime_activity）在首次 Attempt 后不计入业务输入摘要；不排除任何嵌套输入，不以这些投影证明退出、预算结清或重放授权。
+
+普通 API token、Agent、导入数据、任意快照或 payload、失效主体、手动重跑及不同执行代际均不得继承或产生许可。宿主 checkpoint 首片独立封存并读回验证；自动封存在有损人工会话投影之前核验原生 assistant 的正常停止原因（Pi stop / Claude end_turn），不把稳定但未完成的 turn 改写为完成；原生末条会话消息与投影末条必须为同一 assistant，拒绝仅用户输入、末尾用户输入或被丢弃的空/纯思考 assistant，材料读回也要求 assistant 末条；通用候选保持拒绝；只读内部摘要使用其独立的消费入口。
+
+## 历史候选库回收（#1124）
+
+IR-013 的[归属与恢复契约](../../deploy/GENERATION_GC.md)要求 operation/source/backup marker、cluster、OID、owner、ACL、已封禁 runtime 和恢复引用一致。未知授权/会话/prepared transaction/slot/subscription 保留，无 FORCE 或会话终止。删除前写当前业务库审计与宿主 intent/dropping receipt，响应丢失仅对账原 OID，同名替换拒绝。凭据沿用 stdin 传输，不进入输出，schema 无变更。共享升级锁和单一特权管理员约束 managed DDL，外部越权管理员操作不在并发保证内。

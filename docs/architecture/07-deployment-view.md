@@ -3,7 +3,11 @@
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
 > 同步日期：2026-12-06
 
-部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略了环境变量值、镜像摘要和密钥，只保留拓扑和连接方向。当前 Compose 的 Scheduler、Web、image-admission 平台服务各由一个 Release 同步的完整不可变引用选择（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:...`，#740 P1 第 3 片），部署版本由显式 `DEEPSONAR_VERSION` 声明；`DEEPSONAR_IMAGE_TAG` 已删除，`deploy.sh` / `deploy.ps1` 对旧变量与非 digest 引用 fail closed。OpenSandbox/Worker 的基础服务同样由 Compose 使用摘要固定。Job runtime image 则必须经过准入并在快照中保存解析后的不可变 digest，二者不能混为一谈。#745 的 `platform` catalog 用于版本发现；发布路径还提供经 inspect 校验的平台 digest，宿主升级据此选择目标。原同 schema 路径保留，维护升级的身份隔离、候选库和受管节点路径已接线，不能由模块存在推定真实部署验收通过。平台镜像的 registry 通道由 `deploy/platform-release-catalog.mjs` 单点定义，升级沿用当前部署通道而不静默迁移，签名验证固定 GHCR（#842）。
+部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
+
+- **不可变平台镜像**：Compose 的 Scheduler、Web、image-admission 服务分别由 Release 同步的完整不可变 digest 引用指定（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:...`，#740 P1），部署版本由 `DEEPSONAR_VERSION` 显式声明。`DEEPSONAR_IMAGE_TAG` 已删除，`deploy.sh` / `deploy.ps1` 对旧变量与非 digest 引用 fail closed。
+- **沙箱与运行时镜像分离**：OpenSandbox/Worker 基础服务由 Compose 按摘要固定；Job 运行时镜像须经准入市场并在快照中保存解析后的不可变 digest，二者不可混用。
+- **版本发现与通道绑定**：`platform` catalog（#745）用于版本发现，发布路径提供经 inspect 校验的平台 digest 供宿主升级选择目标。registry 通道由 `deploy/platform-release-catalog.mjs` 单点定义，升级沿用当前通道且不静默迁移，签名验证固定 GHCR（#842）。同 schema 升级路径继续保留；维护升级的身份隔离、候选库和受管节点路径已接线，但模块存在不等同于生产实测通过。
 
 ## 官方 Skill 发行目录（#1478）
 
@@ -15,9 +19,10 @@
 
 ## 生产 Compose 拓扑
 
-#1119/#1046 的生产、远程 Worker 及外置 Kubernetes OpenSandbox healthcheck 共用只读 Python 脚本，以容器环境中的管理 key 请求 `/v1/sandboxes?page=1&pageSize=1`。`OPENSANDBOX_PROBE_PORT` 对齐各自 server TOML 的管理端口并核验范围，超时、认证、重定向及响应格式失败返回固定码，响应字节受限。隔离 smoke 复制该脚本，试运行包同时携带管理探针与资源预检脚本并绑定摘要；#1176 的 Kubernetes 覆盖与部署说明由此统一。List 就绪与实际 create 成功分别观测。Podman `service_started` overlay 沿用原配置，部署成功仍受最终 readiness 检查约束。契约、接线及 Actions 验收入口见[OpenSandbox 专题](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。
+### 健康探针与人工等待重建边界
 
-#1074 的人工等待仅在断点未过期、原执行可信退出并已释放资源、最新 Attempt 为 interrupted、效果全部结清且旧 token 与设备/Worker 租约均已撤销时，才可从数据库重建的活动任务阻塞项中排除。预检直接检查过期时间，清理循环尚未把过期断点标为 blocked 时也拒绝豁免。隔离 PostgreSQL 回归接既有 `pnpm ci:unit:migrations`，最终提交的 Actions 待验。文件在目标副本的可读性仍由恢复前的 blob/hash 核验判断。详见[人工续做](../HUMAN_CONTINUATION.md)。
+- **OpenSandbox 鉴权探针（#1119 / #1046 / #1176）**：生产、远程 Worker 及外置 Kubernetes 的 OpenSandbox healthcheck 共用只读 Python 脚本，以容器环境中的管理 key 请求 `/v1/sandboxes?page=1&pageSize=1`。`OPENSANDBOX_PROBE_PORT` 对齐各自 server TOML 的管理端口并核验范围；超时、认证、重定向及响应格式失败返回固定码，响应字节受限。隔离 smoke 复制该脚本，试运行包携带管理探针与资源预检脚本并绑定摘要。List 就绪与实际 create 成功分别观测；Podman `service_started` overlay 沿用原配置，部署成功仍受最终 readiness 检查约束。详见 [OpenSandbox 专题](../OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046)。
+- **人工等待与数据库重建豁免（#1074）**：人工等待仅在断点未过期、原执行可信退出并已释放资源、最新 Attempt 为 `interrupted`、效果全部结清且旧 token 与设备/Worker 租约均已撤销时，才可从数据库重建的活动任务阻塞项中排除。预检直接检查过期时间，清理循环尚未把过期断点标为 `blocked` 时也拒绝豁免。隔离 PostgreSQL 回归接入 `pnpm ci:unit:migrations`（工程验收以最终 SHA 的 GitHub Actions 为准）。文件在目标副本的可读性仍由恢复前的 blob/hash 核验判断，详见[人工续做](../HUMAN_CONTINUATION.md)。
 
 ```mermaid
 flowchart TB
@@ -48,7 +53,11 @@ flowchart TB
     end
 ```
 
-`docker-compose.prod.yml` 的服务是 `postgres`、`backup`、`silo`、`silo-init`、`scheduler`、`image-admission` 和 `web`；命名卷保存 PostgreSQL、Blob、Silo、备份和扫描数据。维护升级在隔离原数据库时停止周期备份。候选验证期间备份卷保持原状；目标或回滚源激活并验证后才按已生效的连接配置恢复备份。Web 仅通过 Scheduler 访问管理接口，Scheduler 连接 PostgreSQL、Silo 和网关代理；image-admission 作为独立 Worker 连接同一 PostgreSQL 写入镜像扫描/准入状态，Scheduler 不通过 HTTP 调它。OpenSandbox 由 `docker-compose.opensandbox.prod.yml` overlay 加入；其管理 API 和凭据由部署环境注入。沙箱 gateway/restricted 网络由 Scheduler 创建，不能把 Compose 网络误当成任务 egress 策略。
+`docker-compose.prod.yml` 包含 `postgres`、`backup`、`silo`、`silo-init`、`scheduler`、`image-admission` 和 `web`；命名卷保存 PostgreSQL、Blob、Silo、备份和扫描数据。
+
+- **维护期备份隔离**：维护升级在隔离原数据库时停止周期备份；候选验证期间备份卷保持原状，目标或回滚源激活并验证后才按已生效的连接配置恢复备份。
+- **服务访问边界**：Web 仅通过 Scheduler 访问管理接口；Scheduler 连接 PostgreSQL、Silo 和网关代理；`image-admission` 作为独立 Worker 连接同一 PostgreSQL 写入镜像扫描与准入状态，Scheduler 不通过 HTTP 调用它。
+- **沙箱与网络边界**：OpenSandbox 由 `docker-compose.opensandbox.prod.yml` overlay 加入，其管理 API 和凭据由部署环境注入。沙箱 `gateway` / `restricted` 网络由 Scheduler 创建，不能把 Compose 业务网络误当成任务 egress 策略。
 
 远程执行使用 `docker-compose.worker.yml`：Worker Agent 注册、心跳并按控制面安排运行时；Scheduler 仍拥有 Job/Attempt、token、快照和 settlement。设备使用 `docker-compose.device-broker.yml` 的独立 rig，Broker 通过短期租约和 allowlist 访问设备，Compose 不给容器 USB passthrough 或 privileged 权限。
 
@@ -66,17 +75,24 @@ flowchart LR
     dispatcher --> sandbox[OpenSandbox]
 ```
 
-镜像准入按 `DEEPSONAR_COSIGN_*` 配置检查签名或 keyless identity/issuer、扫描结果、不可变摘要和运行时工具手册契约；未启用签名策略时，官方 catalog 可记录 `signature: skipped`，这不等于已完成签名验证。第三方镜像的 critical/secret 扫描失败会阻止信任；官方镜像的结果也会记录和告警。`image-admission` 直接拉取并检查 Registry，然后把 digest、扫描和 trust 状态写入 PostgreSQL；Scheduler 读取这些管理表，创建 Job 时把可用镜像选择冻结。Agent、Hub、导入包和任意管理文本不能提交新的 OCI 源。实现参考 [`trust-policy.ts`](../../apps/image-admission/src/trust-policy.ts)、[`cosign-verify.ts`](../../apps/image-admission/src/cosign-verify.ts) 和 [`runtime-manual-contract`](../../packages/runtime-manual-contract/src/index.ts)。
+镜像准入按 `DEEPSONAR_COSIGN_*` 配置检查签名或 keyless identity/issuer、扫描结果、不可变摘要和运行时工具手册契约；未启用签名策略时，官方 catalog 可记录 `signature: skipped`，这不等于已完成签名验证。
 
-#952/#964 的[退休镜像策略](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)在 Scheduler 当前目录/管理 API 和 admission Worker 共用精确 key 判定。旧 remote 与 trusted DB 管理行不能回流当前市场；新登记、批准、启用、复扫、pull 和直接版本 ID 解析 fail closed，queued pull/scan 在外部 pull 前重验，tracked tags / 周期复扫不再生成工作。原发布目录先完整校验再作带 exclusions 的产品投影，历史快照/Evidence/审计不删除或重绑。种子删除不改 schema 结构；运营清库/GC 未执行，不作为本轮软件验收前置。回归已接 CI，最终 SHA Actions 待验。
+第三方镜像的 critical/secret 扫描失败会阻止信任；官方镜像的结果也会记录和告警。`image-admission` 直接拉取并检查 Registry，然后把 digest、扫描和 trust 状态写入 PostgreSQL；Scheduler 读取这些管理表，创建 Job 时把可用镜像选择冻结。
 
-OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契约](<../RELEASE_RUNTIME_IMAGES.md#openharmony-specialist-ci-contract>)和[工具链边界](<../RUNTIME_TEST_TOOLCHAINS.md>)。镜像内 Clang/compiler-rt 与 AFL++ 插件匹配；现有专项 CI 和 Release 对 fresh / reused 候选均执行双架构原生 sanitizer 与真实 harness 编译回归，失败阻止后续发布。QEMU 的静态 ELF 检查不冒充动态执行，缓存命中不代表当前宿主可运行；合成回归不证明 OpenHarmony 产品、真机或生产质量。具体运行结果以修复 PR / Release 的精确 SHA 与镜像摘要证据为准。
+Agent、Hub、导入包和任意管理文本不能提交新的 OCI 源。实现参考 [`trust-policy.ts`](../../apps/image-admission/src/trust-policy.ts)、[`cosign-verify.ts`](../../apps/image-admission/src/cosign-verify.ts) 和 [`runtime-manual-contract`](../../packages/runtime-manual-contract/src/index.ts)。
 
-## OpenSandbox upgrade deployment baseline (IR-001/003)
+在 #952 / #964 中，[退休镜像策略](../DEPRECATIONS.md#软件拒绝边界9642026-11-07-核对)由 Scheduler 目录/管理 API 和 admission Worker 共用精确 key 判定：旧 remote 与 trusted 数据库行不能回流当前市场；新登记、批准、启用、复扫、pull 和直接版本 ID 解析 fail closed；queued pull/scan 在外部 pull 前重验，tracked tags 与周期复扫不再生成工作。原发布目录先完整校验再作带 exclusions 的产品投影，历史快照、Evidence 与审计不删除或重绑。种子删除不改 schema 结构；运营清库/GC 未执行，不作为软件验收前置。相关回归已接入 CI（工程验收以最终 SHA 的 GitHub Actions 为准）。
 
-**#1485**：三个部署配置显式保留原 execd 进程行为。入口、出站模式与权限不变。双架构对照和回退条件见[正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
+OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契约](<../RELEASE_RUNTIME_IMAGES.md#openharmony-specialist-ci-contract>)和[工具链边界](<../RUNTIME_TEST_TOOLCHAINS.md>)。镜像内 Clang/compiler-rt 与 AFL++ 插件匹配；专项 CI 和 Release 对 fresh 与 reused 候选均执行双架构原生 sanitizer 与真实 harness 编译回归，失败阻止后续发布。QEMU 的静态 ELF 检查不冒充动态执行，缓存命中不代表当前宿主可运行；合成回归不证明 OpenHarmony 产品、真机或生产质量。具体运行结果以对应 PR / Release 的精确 SHA 与镜像摘要证据为准。
 
-2026-11-01: installed SDK and server/execd/egress indices are pinned by [version facts](../../packages/runtime-sandbox/src/opensandbox-version.ts), with [package](../../packages/runtime-sandbox/package.json)/[lockfile](../../pnpm-lock.yaml), Compose/config and fixtures upgraded together. All deployed Docker/Kubernetes/external-cluster TOMLs remain direct; a pin upgrade does not opt into gateway. Future gateway changes need nested ingress.gateway/route preflight and independent target-backend validation, not an obsolete unsupported-backend claim. Existing capabilities/no-new-privileges/resources, create TTL null, renewfalse, DNS/IPv6 and Kata/PVC policy are unchanged. Artifact descriptor inspection and local units do not prove pinned-server parsing, native/live/actual PTY or exact-SHA CI; see the [single upgrade record](../OPENSANDBOX_1_2_UPGRADE.md).
+## OpenSandbox 升级部署基线（IR-001 / IR-003）
+
+- **1.3.0 成组锁定（#1485）**：三份部署配置显式保留原 execd 进程行为，入口、出站模式与权限不变。双架构对照和回退条件见[正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
+- **版本与网络基线**：已安装 SDK 与 server/execd/egress 镜像索引由 [版本定义](../../packages/runtime-sandbox/src/opensandbox-version.ts) 成组锁定，与 [`package.json`](../../packages/runtime-sandbox/package.json)、[`pnpm-lock.yaml`](../../pnpm-lock.yaml)、Compose/配置和夹具同步升级。
+
+  所有 Docker、Kubernetes 及外部集群 TOML 均保持直连，版本锁定升级不会自动开启 gateway；未来切换 gateway 须先做嵌套 `ingress.gateway`/`route` 预检与目标后端独立验证。
+
+  既有 capabilities、`no-new-privileges`、资源限制、create TTL null、`renew=false`、DNS/IPv6 与 Kata/PVC 策略保持不变。制品 descriptor 检查与本地单测不代表固定 server 解析、原生/实机 PTY 或精确 SHA CI，详见 [OpenSandbox 升级记录](../OPENSANDBOX_1_2_UPGRADE.md)。
 
 ## 受管 Docker 资源声明预检（#1002 P2-11）
 
@@ -88,9 +104,16 @@ Pi 扩展不是沙箱在启动时从项目目录发现的插件。准入发布�
 
 当前根代码已注册并物化 `pi-observational-memory`：npm `3.1.4`、entry `src/index.ts`、integrity `sha512-jgQbFyLMs4wWhkf6F0voOgzMwtIXsb8+ks0MsPKpPxkdpyMX5E/el6Mk/vJ40m8GlKwBIsCKjL1r7Z2U8dCtmA==`，`requires_egress=false`、`requires_gateway=true`。包与 wrapper 已纳入 base/audit/Kali image inventory/Dockerfile 及 fingerprint 计算；镜像 key 兼容只表示候选，不证明旧 digest 含 OM，v0.6.2 的既有不可变镜像仍不能由 manifest key 推断含 OM。
 
-OM 的 observer/reflector/dropper/recall 模型调用只能经 Scheduler-owned Model Gateway，使用独立且可归因的 `observational_memory` workload credential；route/provider/model、thinking、阈值、memory pool、worker turns/tokens、`passive=false`、通知/debug 关闭和有限预算均冻结在 Job snapshot。没有显式有限 Job 总额时保持 unlimited；有限总额才要求显式 `total_requests`、`main_requests`、`background_requests` 分配，另有可选后台 request/token cap。请求数与 token/memory usage 分账，pending/unknown 按真实效果结算，终态撤销 token；known quota 或内核已证实的 never-started transport 可见降级，provider 5xx/error prose 不构成未开始 authority，协议/权限/未知外部效果硬失败。
+OM 的 observer/reflector/dropper/recall 模型调用只能经 Scheduler-owned Model Gateway，使用独立且可归因的 `observational_memory` workload credential。冻结与计费约束如下：
 
-新 Job 的 OM 专属版本下限由 [shared registry](../../packages/shared-types/src/pi-extensions.ts) 声明，`freezePiExtensions` 从 Scheduler 选定的 `runtimeImage.image_version` 校验；缺失/非法/旧 metadata fail closed，非 OM/全局下限与历史快照不变。生产 [pi-memory-image-guard](../../packages/runtime-sandbox/src/pi-memory-image-guard.ts) 在 Pi 启动/恢复及首个 prompt 前独立检查 canonical package/entry/wrapper。#979 将 wrapper 检查从非空提升为当前源码的精确 SHA-256；OM 新 Job 下限保持 `0.6.3`，不得高于随仓库 catalog 的 base 版本（`pi-extensions.test.ts` 用回归钉住这条一致性）；DSH 在使用受治理插件时同样在启动前核对 manifest、vendor/helper/artifact 与 SDK。旧冻结镜像不会被静默替换或降级为非治理路径，发布状态与 OCI 实证见 [诊断与恢复](../RUNTIME_IMAGE_GOVERNANCE_979.md)。主线程实际构建的本地 base 镜像已通过内容预检、已安装真实插件 RPC 和缺包/缺 wrapper Docker 拒绝；完整身份、日志、场景及回归分母集中见 [RPC 专题](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。该 image ID 不是已发布 OCI manifest/catalog digest，也不证明所有镜像/平台。历史 Session HTTP 脱敏和 Gateway transport/结算另有定向证据；最终组合 CI 与发布通道/平台、registry/catalog 仍另验。memory 不产生 Fact/Evidence authority 或跨 Job 读取，质量与成本收益保持 `unknown`。
+- Job 快照冻结 route/provider/model、thinking、阈值、memory pool、worker turns/tokens、`passive=false`、通知/debug 关闭与有限预算；
+- 无显式有限 Job 总额时保持不限；存在有限总额时必须显式分配 `total_requests`、`main_requests`、`background_requests`（另可选后台 request/token cap）；
+- 请求数与 token/memory usage 分账，pending/unknown 按真实效果结算，终态撤销 token；仅已知额度不足或内核证实未启动的 transport 允许可见降级，provider 5xx/错误文本不构成未开始依据，协议/权限/未知外部效果硬失败。
+
+新 Job 的 OM 专属版本下限由 [shared registry](../../packages/shared-types/src/pi-extensions.ts) 声明，`freezePiExtensions` 从 Scheduler 选定的 `runtimeImage.image_version` 校验；缺失、非法或过旧元数据 fail closed，非 OM/全局下限与历史快照不变。生产 [pi-memory-image-guard](../../packages/runtime-sandbox/src/pi-memory-image-guard.ts) 在 Pi 启动、恢复及首个 prompt 前独立检查 canonical package、entry 与 wrapper：
+
+- #979 将 wrapper 检查升级为与当前源码精确 SHA-256 比对；OM 新 Job 下限保持 `0.6.3`，且不得高于随仓库 catalog 的 base 版本（由 `pi-extensions.test.ts` 回归守卫）；DSH 在使用受治理插件时同样在启动前核对 manifest、vendor/helper/artifact 与 SDK。旧冻结镜像不会被静默替换或降级为非治理路径，详见[诊断与恢复](../RUNTIME_IMAGE_GOVERNANCE_979.md)。
+- 本地构建的 base 镜像已通过内容预检、已安装真实插件 RPC 与缺包/缺 wrapper Docker 拒绝测试（详情见 [RPC 专题](../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)）；该本地 image ID 不等于已发布 OCI manifest/catalog digest，也不覆盖所有镜像或平台。历史 Session HTTP 脱敏与 Gateway transport/结算各有定向证据；memory 不产生 Fact/Evidence authority 或跨 Job 读取，质量与成本收益保持 `unknown`。
 
 ## Mobile ASC 工具供应链（#754）
 
@@ -100,18 +123,21 @@ OM 的 observer/reflector/dropper/recall 模型调用只能经 Scheduler-owned M
 
 ## 平台版本发现与部署状态
 
-Scheduler 在 catalog 同步路径比较当前部署版本与 registry 的 `platform` 段（没有该段时使用 `platform_version`），把最近一次结果写入 `platform_update_checks` 单例；管理员可通过只读 `GET /platform/updates` 读取最近一次检查结果，Web 只显示版本提示。该域不执行 `upgrade`、`apply` 或 `rollback`。Release workflow 从平台镜像 descriptor 生成并重新 inspect 核对各通道真实 platform digests；Compose 只接受不可变 digest 引用。部署脚本同时拒绝重复或非规范平台变量，防止校验值与 Compose 插值结果不一致。宿主升级在暂停/排空、备份校验后切换；恢复记录绑定项目、Compose 文件内容和 Docker 目标，身份变化拒绝恢复；旧同 schema 路径的回滚只恢复镜像配置并保留期间数据库写入；新维护路径保全冻结源库，仅在激活前回源且保持暂停，激活或恢复领取结果不明时拒绝自动回旧数据。目标配置离线 preflight 已接线但只覆盖声明的配置契约。跨 schema 候选重建、数据库身份隔离与同目标续做已有基础模块；受管 SSH 节点、宿主入口和显式回滚恢复已接线；真实单机/多节点成功场景已通过，最终 schema 61 → 62 组合镜像的 16 项 Compose 场景及独立知识后台停写场景已通过并清理，见 [升级演练](../../deploy/UPGRADE_REHEARSAL.md)，入口见 [部署脚本](../../deploy/README.md)。相关后续和边界见 [平台自动更新后续阶段](12-risks-and-tech-debt.md)。
+Scheduler 在 catalog 同步路径比较当前部署版本与 registry 的 `platform` 段（无该段时回退 `platform_version`），将结果写入 `platform_update_checks` 单例；管理员经只读 `GET /platform/updates` 读取，Web 仅显示版本提示。该域不执行 `upgrade`、`apply` 或 `rollback`。
+
+- **不可变镜像与变量校验**：Release workflow 从平台镜像 descriptor 生成并 inspect 核对各通道真实 platform digests；Compose 只接受不可变 digest 引用，部署脚本拒绝重复或非规范平台变量。
+- **宿主升级与回滚边界**：宿主升级在暂停、排空与备份校验后切换；恢复记录绑定项目、Compose 文件内容与 Docker 目标，身份变化即拒绝恢复。同 schema 回滚仅恢复镜像配置并保留期间数据库写入；维护升级保全冻结源库，仅在激活前回源且保持暂停，激活或恢复领取结果不明时拒绝自动回旧数据。
+- **验证证据**：目标配置离线 preflight 覆盖声明的配置契约；跨 schema 候选重建、数据库身份隔离、受管 SSH 节点与显式回滚已接线，schema 61 → 62 的 16 项 Compose 演练及独立知识后台停写场景已通过并清理（见[升级演练](../../deploy/UPGRADE_REHEARSAL.md)与[部署脚本](../../deploy/README.md)）。后续演进见 [风险与技术债](12-risks-and-tech-debt.md)。
 
 ## 多副本和共享存储限制
 
-#752 分支的项目知识版本与 work 元数据在 PostgreSQL v61 基线，候选正文、冻结输入和试验证据经现有内容寻址 Blob/共享资产路径保存；没有单独的知识服务、执行集群或自动 GC。部署前须按基线重建流程验证备份与列交集回填，不能让非空 v59 库由启动代码自动升级。知识 case×arm 使用现有 Dispatcher 和沙箱资源，真实环境试验与生产部署状态应另行记录，不能从集成夹具推定。独立分支的试运行流水线仅在前置检查和真实授权冒烟通过后上传 `linux/amd64` 控制面归档，不推 registry、不打 tag、不发布，也不证明完整 maker→reviewer 模型效果；实际运行结果尚待核对。详见[项目知识专题](../PROJECT_KNOWLEDGE.md)与[试运行产物说明](../ISSUE_752_TRIAL.md)。
+**历史试运行参考（#752）**：早期 #752 分支的项目知识版本与 work 元数据基于 PostgreSQL v61 基线，候选正文、冻结输入和试验证据经内容寻址 Blob/共享资产路径保存，无独立知识服务、执行集群或自动 GC。部署须走基线重建并校验备份与列交集回填，不得由启动代码自动升级旧库。该独立分支试运行归档说明仅保留作历史记录，详见[项目知识专题](../PROJECT_KNOWLEDGE.md)与[试运行产物说明](../ISSUE_752_TRIAL.md)。
 
 PostgreSQL 是跨 Scheduler 副本的管理真相，Silo/S3 是生产 Blob 存储；副本不应依赖各自本地磁盘保存可见 Evidence。过程流的实时总线只做非权威投递。Evidence catch-up 读取当前副本的本地 `BLOB_DIR`；若请求落到没有同一文件的副本，响应必须标注 `visibility=unavailable` 并按协议关闭 WS（代码使用 4415），不能从另一副本猜测或伪造补读。
 
 Compose 测试保证业务服务只加入 `deepsonar`、共享网关 socket 不被错误公开、DNS 不产生不明确的多宿主路径；见 [`compose-network-topology.test.ts`](../../packages/runtime-sandbox/src/compose-network-topology.test.ts)。多副本部署因此需要共享的对象存储和明确的 Worker/OpenSandbox 路由；不能把进程内 stream-bus、临时文件或本地 socket 当成跨副本一致性机制。没有共享卷时，系统应诚实显示不可见，而不是承诺强一致过程流。
 
 设备 rig、OpenSandbox 管理端、Registry 和 Provider 都是边界外部效果。其网络地址、证书和凭据由部署环境配置，本文不写死个人域名、长期 token 或可变标签。
-
 
 ## 维护升级的部署边界
 
@@ -123,4 +149,6 @@ Compose 测试保证业务服务只加入 `deepsonar`、共享网关 socket 不�
 
 ## 显式历史候选库回收（#1124）
 
-IR-013 的[宿主回收](../../deploy/GENERATION_GC.md)复用 upgrade.lock 和独立管理员，两个 deploy 脚本路由同一实现。默认预览保存 cluster/部署/OID 计划，显式 apply 与 hash 才删除。保留配置当前库、绑定项目运行中和已停止容器实际引用的数据库、最近完成当前升级的 saved.source.database、所有未决操作 source/candidate。旧完成归档只证明归属，source 不永久全保留。大小为估算，生产收益未测，最终 SHA Actions 待验。
+IR-013 的[宿主回收](../../deploy/GENERATION_GC.md)复用 `upgrade.lock` 和独立管理员，两个 deploy 脚本路由同一实现。默认预览保存 cluster/部署/OID 计划，显式 apply 与 hash 校验通过后才执行删除。
+
+保留范围包括：当前配置库、绑定项目运行中与已停止容器实际引用的数据库、最近完成当前升级的 `saved.source.database` 以及所有未决操作的 source/candidate。旧完成归档只证明归属，`source` 不永久全保留。容量大小为估算，生产收益未实测（工程验收以最终 SHA 的 GitHub Actions 为准）。

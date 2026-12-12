@@ -73,8 +73,12 @@ DeepSonar 的产品形态是 **「可信执行内核 + 可组合能力」**：�
 ### 任务契约、目标授权与成果评审分层（#767 / #822）
 
 - **版本化任务契约（`task_contract`）**：共享 schema 与场景模板统一 API、Web 与管理 CLI 的结构化输入，Canvas 保存解析后契约与模板版本，同时继续支持自由文本输入。
-- **目标授权（`deepsonar.target-authorization/v1`）**：由宿主配置的只读 authority 核验（当前适配器限定 `reference-http/v1`），精确绑定认证 principal、租户/角色/资源、动作、前提、任务契约与 authority revision。密钥仅留宿主；无密钥 grant 追加到系统 `audit_logs`，供子 Job 与系统 Job 继承并在 provision 前及重跑时重验；缺失、过期、撤销或未知条件以不可重试 `target_authorization_grant_invalid` 拒绝，不执行目标写操作、不授予额外出网权限。详见 [FR-TASK-006](docs/architecture/01-system-specification.md#fr-task-006-版本化任务契约与派发前校验)、[ADR 0011](docs/architecture/adr/0011-trusted-target-authorization.md)、[验收矩阵](docs/TASK_DISPATCH_ACCEPTANCE.md)。
-- **成果与资格分层**：将研究候选（`admitted_for_research`）、技术验证（Verify）、任务判据评价（`goal_review`）、程序规则复核（`program_rule:<ruleid>`，仅复核 `operator_supplied` 材料）与操作员程序资格（[#822](docs/PROGRAM_ELIGIBILITY.md)）严格分层，各自保留独立 authority，互不替代，也不以 Finding 数量或 severity 计目标完成。工程 delivery 与合法 `negative_result` 使用 Fact 的 `task.result` Artifact，无需强造 Finding；无契约任务保持 `unassessed`。详见[结果评审](docs/TASK_RESULT_REVIEW.md)、[首片边界](docs/TASK_OUTCOME_ADMISSION.md)、[评审边界](docs/TASK_GOAL_REVIEW.md)。
+- **目标授权（`deepsonar.target-authorization/v1`）**：由宿主配置的只读 authority 核验（当前适配器限定 `reference-http/v1`），精确绑定认证 principal、租户/角色/资源、动作、前提、任务契约与 authority revision。
+  - 密钥仅留宿主；无密钥 grant 追加到系统 `audit_logs`，供子 Job 与系统 Job 继承，并在 provision 前及重跑时重验。
+  - 缺失、过期、撤销或未知条件以不可重试 `target_authorization_grant_invalid` 拒绝，不执行目标写操作，不授予额外出网权限。详见 [FR-TASK-006](docs/architecture/01-system-specification.md#fr-task-006-版本化任务契约与派发前校验)、[ADR 0011](docs/architecture/adr/0011-trusted-target-authorization.md)、[目标授权专题](docs/TARGET_AUTHORIZATION.md) 与 [验收矩阵](docs/TASK_DISPATCH_ACCEPTANCE.md)。
+- **成果与资格分层**：将研究候选（`admitted_for_research`）、技术验证（Verify）、任务判据评价（`goal_review`）、程序规则复核（`program_rule:<ruleid>`，仅复核 `operator_supplied` 材料）与操作员程序资格（[#822](docs/PROGRAM_ELIGIBILITY.md)）严格分层。
+  - 各层保留独立 authority，互不替代，也不以 Finding 数量或 severity 计目标完成。
+  - 工程交付与合法 `negative_result` 使用 Fact 的 `task.result` Artifact，无需强造 Finding；无契约任务保持 `unassessed`。详见[结果评审](docs/TASK_RESULT_REVIEW.md)、[研究候选准入](docs/TASK_OUTCOME_ADMISSION.md)、[评审边界](docs/TASK_GOAL_REVIEW.md)。
 
 ---
 
@@ -123,7 +127,11 @@ Project 1 ── * finding dedupe clusters
 
 ### 4.1 Capability Pack、工具模块与项目知识
 
-- **Capability Pack（`deepsonar.capability-pack/v1`）**：定义于 [`packages/shared-types/src/capability-pack.ts`](packages/shared-types/src/capability-pack.ts)，声明 `id`/版本/scope/不可变 `sha256`、输入输出 schema、`platform_tools`、出网、预算、`correctable`/replay 策略与可选 evaluator。已落地只读目录投影与 Job 级发现操作（`list_capabilities` / `search_capabilities` / `describe_capability` / `validate_composition` / `preview_materialization`）；`deepsonar-management` 亦可被发现。**发现不是授权**，模型不得借 Manifest 或 `pull_skill` 扩大工具、凭据、镜像、`allow_egress` 或项目范围。task/session Pack 持久化生命周期、评估晋升与跨任务推荐尚未落地。
+- **Capability Pack（`deepsonar.capability-pack/v1`）**：定义于 [`packages/shared-types/src/capability-pack.ts`](packages/shared-types/src/capability-pack.ts)，声明 `id`/版本/scope/不可变 `sha256`、输入输出 schema、`platform_tools`、出网、预算、`correctable`/replay 策略与可选 evaluator。
+
+  已落地只读目录投影与 Job 级发现操作（`list_capabilities` / `search_capabilities` / `describe_capability` / `validate_composition` / `preview_materialization`）；`deepsonar-management` 亦可被发现。
+
+  **发现不是授权**，模型不得借 Manifest 或 `pull_skill` 扩大工具、凭据、镜像、`allow_egress` 或项目范围。task/session Pack 持久化生命周期、评估晋升与跨任务推荐尚未落地。
 - **Language Server 模块（`deepsonar.language-server-capability/v1`）**：首期登记 `language-server.clangd`，经 Hub `language_server_capability_id` 提案并由 Scheduler 校验镜像与 `compile_commands.json` 前置后冻结进快照；受控有界适配器位于 `agent-harness/language-server-adapter.mjs`。禁止 Agent 任务内安装或静默回退 raw `clangd`，不可用返回 `capability_unavailable`。
 - **General CLI 模块（`deepsonar.cli-capability/v1`，#611 / #718）**：登记 `rg`/`jq`/`git`/`file`/`sha256sum`/`timeout`/`archive.extract` 等基础工具（`fd`/`yq`/`patch.diff` 默认不可用），以及 `deepsonar-reverse` 专属的 `binary.rea.cli`（钉死 REA CLI + Ghidra，CLI-only，见 [REA 专题](docs/REA_CLI_CAPABILITIES.md)）。Hub 通过 `cli_capability_ids` 提案，Scheduler 准入冻结；CLI 输出固定 `is_finding: false`，仅作 Evidence/Fact 输入。
 - **项目知识 Memory / Skill**（[专题](docs/PROJECT_KNOWLEDGE.md)）：保存不可变版本和作者来源。独立试验、审查与持久回执管理候选。跨项目仅共享获准的精确 Skill 版本，不共享来源 Memory、Evidence 或未来版本。Job 冻结目录与实时撤销取交集；重新启用不恢复旧 Job 权限。
@@ -131,12 +139,17 @@ Project 1 ── * finding dedupe clusters
   - **人类维护与卡片（#1256）**：持 `projects:write` 的操作员可直接新建、修订、下架与恢复符合条件的条目。版本记录真实作者和修订原因，不伪造 Job/Attempt。卡片接口投影版本摘要、反馈与资格，详见[维护入口](docs/PROJECT_KNOWLEDGE.md#人类维护入口12562026-11-26)与[卡片投影](docs/PROJECT_KNOWLEDGE.md#项目知识卡片投影12562026-11-24)。
   - **环境与用后必评（#1308 / #1321）**：按 Job 冻结的目标软件与版本检索。明确不适用的条目不返回；无法确认时标 `applicability: unknown`，不当作通用知识。`record_knowledge_feedback` 仅登记精确版本的反馈回执，不启动整理。卡片、版本列表与版本详情的接口区分阅读和有证据的显式采纳；统计不可用时不报零。
   - **可恢复自动下架（#1321）**：Scheduler 按全局阈值处理闲置或有证据的已采纳负评。仅阅读或建议下架不触发负评门。下架停止新任务推荐，保留历史和审计；符合条件的条目可在宽限期恢复。详见[按版本评价与自动下架](docs/PROJECT_KNOWLEDGE.md#按版本评价与自动下架13212026-12-02)。
-  - **条件建议与离线工具**：`suggest_project_skills` / `record_skill_choice` 提供当前项目 Skill 精确版本条件匹配与选择声明（[Skill 建议专题](docs/SKILL_SUGGESTIONS.md)）；离线能力证据审计见 [`agent-harness/capability-evidence/README.md`](agent-harness/capability-evidence/README.md)，离线适用 preflight 见 [`agent-harness/capability-applicability/README.md`](agent-harness/capability-applicability/README.md)，独立研究协议见 [`agent-harness/knowledge-live/STUDY.md`](agent-harness/knowledge-live/STUDY.md)。真实模型知识收益仍为 `unknown` / 未实测。详见 [PROJECT_KNOWLEDGE.md](docs/PROJECT_KNOWLEDGE.md)（含 [拒绝反馈切片](docs/PROJECT_KNOWLEDGE.md#knowledgeskill-拒绝反馈903-切片)）。
+  - **条件建议与离线工具**：`suggest_project_skills` / `record_skill_choice` 提供当前项目 Skill 精确版本条件匹配与选择声明（[Skill 建议专题](docs/SKILL_SUGGESTIONS.md)）；离线能力证据审计见 [`agent-harness/capability-evidence/README.md`](agent-harness/capability-evidence/README.md)，离线适用 preflight 见 [`agent-harness/capability-applicability/README.md`](agent-harness/capability-applicability/README.md)，独立研究协议见 [`agent-harness/knowledge-live/STUDY.md`](agent-harness/knowledge-live/STUDY.md)。
+
+    真实模型知识收益仍为 `unknown` / 未实测。详见 [PROJECT_KNOWLEDGE.md](docs/PROJECT_KNOWLEDGE.md)（含 [拒绝反馈切片](docs/PROJECT_KNOWLEDGE.md#knowledgeskill-拒绝反馈903-切片)）。
 
 ### 4.1.3 Agent Runtime Profile（#613）与 Pi 会话观测记忆（#815）
 
 - **Agent Runtime Profile（`deepsonar.agent-runtime-profile/v1`）**：定义于 [`packages/shared-types/src/agent-runtime-profile.ts`](packages/shared-types/src/agent-runtime-profile.ts)，作为只读无密钥 Job 快照部分统一投影 `provider_ref`、`model_ref`、`reasoning_effort`、`context_window_tokens`、`extensions`、`system_prompt_ref`、`env_refs`、`native_options`（仅 `claude_code` / `pi` / `dsh` 三命名空间）与 `profile_fingerprint`。不建第二 Gateway，不存凭据值或环境变量值；不支持配置在 snapshot 解析边界 fail closed。
-- **受治理 Pi 会话观测记忆（`pi-observational-memory`，#815）**：锁定 canonical npm 版本与受审 wrapper 指纹并进入镜像 fingerprint，校验镜像 OM 专属下限（[`pi-extensions.ts`](packages/shared-types/src/pi-extensions.ts)）。内核签发独立 workload 凭据，Gateway 区分主任务与 memory 归因、按显式总/主/后台限额记账并在终态撤销全部 workload token；仅内核证实未启动且持久结算零用量/`never_started` 的 transient 允许可见降级（不退请求次数），协议/权限/未知效果硬失败。历史预览/下载在截断发送前脱敏。记忆仅作上下文，不构成 Fact、Evidence 或完成 authority。详见 [FR-CAP-009](docs/architecture/01-system-specification.md#fr-cap-009-受治理-pi-会话观测记忆)、[ADR 0013](docs/architecture/adr/0013-governed-pi-memory.md)、[Gateway 专题](docs/PI_OBSERVATIONAL_MEMORY_GATEWAY.md) 与 [RPC 专题](docs/PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。
+- **受治理 Pi 会话观测记忆（`pi-observational-memory`，#815）**：锁定 canonical npm 版本与受审 wrapper 指纹并进入镜像 fingerprint，校验镜像 OM 专属下限（[`pi-extensions.ts`](packages/shared-types/src/pi-extensions.ts)）。
+  - 内核签发独立 workload 凭据；Gateway 区分主任务与 memory 归因、按显式总/主/后台限额记账，并在终态撤销全部 workload token。
+  - 仅内核证实未启动且持久结算零用量/`never_started` 的 transient 错误允许可见降级（不退请求次数），协议、权限或未知效果硬失败。
+  - 历史预览/下载在截断发送前脱敏；记忆仅作上下文，不构成 Fact、Evidence 或完成 authority。详见 [FR-CAP-009](docs/architecture/01-system-specification.md#fr-cap-009-受治理-pi-会话观测记忆)、[ADR 0013](docs/architecture/adr/0013-governed-pi-memory.md)、[Gateway 专题](docs/PI_OBSERVATIONAL_MEMORY_GATEWAY.md) 与 [RPC 专题](docs/PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。
 
 ### 4.2 Plan（v2）
 
@@ -192,7 +205,9 @@ Task Report / Finding Report / SARIF 导出 / 人工处置
 
 - **来源身份（#770 A）**：使用 `(job_id, fingerprint)`，独立于 Control 幂等键；不同 Job 相同文本保留独立 Finding/Artifact，不继承验证或处置，同来源内容冲突直接拒绝。见[数据架构](docs/architecture/08-data-architecture.md#finding-来源身份770-a)。
 - **项目交付查询（#770 B）**：服务端多选/文本筛选与游标分页，汇总与列表共用筛选条件并同步 URL。见[接口规格](docs/architecture/09-interface-specs.md#finding-项目查询770-切片-b)。
-- **特征、词法检索与离线评估（#770 C/D / #819）**：Scheduler 维护可重建特征与持久词法候选账本（读取时复查双端来源与权限，失效即隐藏，不确认同问题或传播处置）；离线评估工具见 [PROJECT_FINDING_EVALUATION.md](docs/PROJECT_FINDING_EVALUATION.md)，特征研究见 [PROJECT_FINDING_RESEARCH.md](docs/PROJECT_FINDING_RESEARCH.md)。独立人工标注/留出阈值、Host 外部验证证书与强关系公开均未交付（`STRONG_RELATIONS_PUBLISHED=false`），保留 [FR-FIND-007](docs/architecture/01-system-specification.md#fr-find-007-可重建特征与关联质量边界)、[FR-FIND-009](docs/architecture/01-system-specification.md#fr-find-009-操作员见证身份与跨任务关联) 与 [ADR 0014](docs/architecture/adr/0014-operator-finding-identity.md) 边界。
+- **特征、词法检索与离线评估（#770 C/D / #819）**：Scheduler 维护可重建特征与持久词法候选账本（读取时复查双端来源与权限，失效即隐藏，不确认同问题或传播处置）。
+  - 离线评估工具见 [PROJECT_FINDING_EVALUATION.md](docs/PROJECT_FINDING_EVALUATION.md)，特征研究见 [PROJECT_FINDING_RESEARCH.md](docs/PROJECT_FINDING_RESEARCH.md)。
+  - 独立人工标注/留出阈值、Host 外部验证证书与强关系公开均未交付（`STRONG_RELATIONS_PUBLISHED=false`），保留 [FR-FIND-007](docs/architecture/01-system-specification.md#fr-find-007-可重建特征与关联质量边界)、[FR-FIND-009](docs/architecture/01-system-specification.md#fr-find-009-操作员见证身份与跨任务关联) 与 [ADR 0014](docs/architecture/adr/0014-operator-finding-identity.md) 边界。
 
 ### 6.1 Verify
 
@@ -243,7 +258,7 @@ pending → claimed → provisioning → running → succeeded
 - **历史效果人工结清（#899 / #1002 P1-9）**：CLI（[deploy/README.md](deploy/README.md#未知效果的人工结清899)）与管理 API `POST /jobs/:id/effects/:effectId/settlement`（[单条效果结清](deploy/README.md#管理-api-的单条效果结清1002-p1-9)）允许管理员以书面证据结清历史非活动 Attempt 效果；拒绝覆盖旧证据、不自动入队、不改 `replay_policy` 或预算。
 - **终态撤销、共享卷锁与文件投影（#871 / #945）**：
   - `finalizeJob` 同事务撤销 Job/model/Control token 并写审计；终态后派生 Hub/Report 在 savepoint 内核验目标 grant，拒绝时暂停 Canvas 而不回滚前驱终态。
-  - 共享卷受同 Job 独立 PG session 生命周期锁与最新 Attempt fence 保护，使用 generation 卷名，清理前重验所有权；Job 已删除时仅凭本库 `audit_logs` 分配回执回收新分配的精确 Docker 卷（前提为单数据库谱系独占 Docker daemon，未额外绑定安装/宿主作用域前禁止克隆/恢复库与原库共享同一 daemon 自动回收；缺少本库回执的历史存量卷永久保留、需人工核对后手动清理，绝不自动删除，见 [SHARED_ASSET_BLOB_STORE.md](docs/SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)）。
+  - 共享卷受同 Job 独立 PG session 生命周期锁与最新 Attempt fence 保护，使用 generation 卷名，清理前重验所有权；Job 已删除时仅凭本库 `audit_logs` 分配回执回收新分配的精确 Docker 卷（前提为单数据库谱系独占 Docker daemon，未额外绑定安装/宿主作用域前禁止克隆/恢复库与原库共享同一 daemon 自动回收；无分配回执且本库无对应 Job 的历史存量卷永久保留、需人工核对后手动清理，绝不自动删除，见 [SHARED_ASSET_BLOB_STORE.md](docs/SHARED_ASSET_BLOB_STORE.md#跨-attempt-共享卷生命周期871)）。
   - Task/Finding Report 精确输入字节随 SQL 原子提交，领取后、runtime IO 前再投影文件；纯 DB 冲突重试保留原始 SQLSTATE，不含文件 IO 或未知效果重放（[#945](docs/architecture/08-data-architecture.md#report-输入与文件投影945)）。
 - **完成恢复与重试前检（#874 / #903 / #1126 / #1236）**：完成恢复 v1 仅允许 Scheduler 冻结授权的精确对账/停止提案进入原事务（[REPAIR_FEEDBACK_DONE_REPAIR.md](docs/REPAIR_FEEDBACK_DONE_REPAIR.md#completion-recovery-v1)）；Web 恢复面板按当前动作与权限结论优先展示，技术诊断默认折叠（[#1126](docs/architecture/05-building-blocks.md#job-恢复提示1126)）。清空重试先做确认前检查展示历史保留原因，实际提交仍在事务内按当前状态重验（[#1236](docs/architecture/09-interface-specs.md#清空重试的确认前检查1236)）。Job `resume` 沿用冻结快照，`rerun-current` 才重解当前配置并重冻（身份漂移返回 `SNAPSHOT_STALE`）。
 - **OpenSandbox 创建熔断与鉴权探针（#1046 / #1119）**：进程内熔断以真实 provision/create 5xx 驱动（窗口、半开单名额 canary、指数退避上限及 episode 归因隔离，日志仅留允许名单失败码，不截断保存错误原文）；生产/远程 Worker/K8s 共用同一鉴权 List 探针；熔断状态独立于重放权限，未知效果继续禁自动重放。详见 [OPENSANDBOX_1_2_UPGRADE.md](docs/OPENSANDBOX_1_2_UPGRADE.md#创建熔断与鉴权管理探测1119--1046) 与 [ADR 0015](docs/architecture/adr/0015-governed-completion-recovery.md)。
@@ -275,9 +290,9 @@ pending → claimed → provisioning → running → succeeded
 ### 8.2 Model Gateway 透明传输与凭据防泄（#923 / #1032 / #1082 / #1097 / #1230 / #1252）
 
 - **透明原字节传输（#923 / ADR 0017）**：新 Job 冻结非秘密 provider 配置摘要（支持 secret-only 轮换，目标或业务头变更拒绝）；已授权请求保持原方法/路径/头/body，认证、目标、framing 与逐跳连接策略（[#1097](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的逐跳连接策略1097)）由内核控制，响应/SSE 原字节流式转发，usage 旁路观察。Pi 与 DSH 通过原生/锁版本 SDK hook 逐次协商预算；Claude Code 保留启动/resume 原生上限，运行中余额不足直接拒绝提示（用户已接受此限制）。
-- **额度咨询与结算探针（#1260 / #1262）**：`GET /gateway/_allowance` 只投影所需快照字段，不锁 Job/Attempt/token 行，也不预留额度。正式模型请求仍在锁内重新准入。Pi 结算探针收到 `404` 时按无证据处理：不得据此重试，也不将其转成 Job 终态错误。详见[Gateway 接口](docs/architecture/09-interface-specs.md#model-gateway)和[探针与日志](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的访问日志1262)。
+- **额度咨询与结算探针（#1260 / #1262）**：`GET /gateway/_allowance` 只投影所需快照字段，不锁 Job/Attempt/token 行，也不预留额度。正式模型请求仍在锁内重新准入。Pi 结算探针收到 `404` 时按无证据处理：不得据此重试，也不将其转成 Job 终态错误。详见 [Gateway 接口](docs/architecture/09-interface-specs.md#gateway流和导入接口) 与 [探针与日志](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的访问日志1262)。
 - **结算时序、用量诊断与同 Job 恢复（#1002 P1-9 / #1082 / #1230 / #1252）**：
-  - 结算回执按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` 唯一持久身份查询（[#1230](docs/architecture/09-interface-specs.md#model-gateway)）；未压缩 Responses SSE 完成块有界暂存至上游结束与账本落盘（[#1252](docs/MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)）；最终用量与安全形态诊断保留 ≤2 KiB 无秘密摘要（[#1082](docs/MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)）。
+  - 结算回执按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` 唯一持久身份查询（[#1230](docs/architecture/09-interface-specs.md#gateway流和导入接口)）；未压缩 Responses SSE 完成块有界暂存至上游结束与账本落盘（[#1252](docs/MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)）；最终用量与安全形态诊断保留 ≤2 KiB 无秘密摘要（[#1082](docs/MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)）。
   - Gateway 503 仅在内核证实未启动时允许降级；Pi 与 DSH 的同 Job 模型失败恢复仅对无内容且具 scoped Kernel `no-start` 证明的失败消费创建期冻结恢复许可，不退额度、不改 `never` replay policy（[Job-scoped 模型恢复](docs/MODEL_GATEWAY_TRANSPARENCY.md#job-scoped-model-recovery-1002-p1-9)）。
 - **凭据出口替换（#1032）**：Pi 主执行/OM 与 DSH 在 SDK 出口及 Claude PostToolUse 对已登记受管凭据做精确替换，Gateway 原字节守卫与拒绝审计继续兜底（[普通文本凭据出口](docs/MODEL_GATEWAY_TRANSPARENCY.md#普通文本凭据出口1032)）。详见 [MODEL_GATEWAY_TRANSPARENCY.md](docs/MODEL_GATEWAY_TRANSPARENCY.md) 与 [ADR 0017](docs/architecture/adr/0017-transparent-gateway-settlement.md)。
 
@@ -311,7 +326,9 @@ pending → claimed → provisioning → running → succeeded
 - **广播账本与 Session 查看器**：`canvas_broadcasts` 记录 `planned`/`injected`/`failed`/`unknown`；`injected` 仅证明写入 CLI 输入通道，ACK 必须来自显式受治理 operation。Session 查看器按 CLI 方言解析并保留原始归档下载；Session usage 与 Gateway `job_usage_ledger` 为独立口径，互不冒充。
 - **人工消息、可行动请求与断点续做（#1011 / #1012 / #1074 / #1180 / #1182 / #1223）**：
   - 人工消息进 durable inbox ledger，附件写共享资产后按 UUID 注入 `/workspace/.deepsonar/inbox/`；新 `request_human` 强制要求严格 `guidance` 对象（[可行动人工请求](docs/architecture/09-interface-specs.md#可行动人工请求2026-11-09)），Agent 提问前须先在已授权范围内有界核对资源并复用有效答案（[#1182](docs/HUMAN_CONTINUATION.md#提问前核对已授权资源1182)）。
-  - `waiting_human` 与累计执行时钟分离等待、封存与执行：超时仅记 `overdue` 并经可信清理关闭旧 Attempt（`#1011` 由对账 loop 重入校验归属后收口）；晚回复先持久化，经原检查点、权限、任务暂停、预算与效果准入后恢复业务文件（清单 v2 仅 `0600`/`0700`）与已 ACK 决定，按能力矩阵使用 structured 或绑定受限原生会话续做（断点凭据来源按受管精确集合脱敏保护，[#1223](docs/HUMAN_CONTINUATION.md#断点凭据候选的来源1223)）。旧暂停队列中的已封存 `waiting_human` 在 schema 79 重建时保全为任务暂停。详见 [HUMAN_CONTINUATION.md](docs/HUMAN_CONTINUATION.md) 与 [人工等待修正链交接](docs/AGENT_REPAIR_LIFECYCLE.md#人工等待修正链交接1012)。
+  - `waiting_human` 与累计执行时钟分离等待、封存与执行：超时仅记 `overdue` 并经可信清理关闭旧 Attempt（`#1011` 由对账 loop 重入校验归属后收口）。
+  - 晚回复先持久化，经原检查点、权限、任务暂停、预算与效果准入后恢复业务文件（清单 v2 仅 `0600`/`0700`）与已 ACK 决定，按能力矩阵使用 structured 或绑定受限原生会话续做（断点凭据来源按受管精确集合脱敏保护，[#1223](docs/HUMAN_CONTINUATION.md#断点凭据候选的来源1223)）。
+  - 旧暂停队列中的已封存 `waiting_human` 在 schema 79 重建时保全为任务暂停。详见 [HUMAN_CONTINUATION.md](docs/HUMAN_CONTINUATION.md) 与 [人工等待修正链交接](docs/AGENT_REPAIR_LIFECYCLE.md#人工等待修正链交接1012)。
 
 ---
 
