@@ -4,11 +4,15 @@ import path from "node:path";
 import test from "node:test";
 import { config } from "./config.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
+import { projectVerifyEvidenceForPrompt } from "./verify-evidence-projection.js";
+import { buildVerifyJobPrompt } from "./verify-prompt.js";
 import { resolveVulnologyBinary, VulnologyServeClient } from "./vulnology-client.js";
 import {
   applyVulnologyGateToConfirm,
   evaluateVulnologyGate,
   extractVulnologyRequest,
+  formatVulnologyCorrectionHint,
+  profileRequiresVulnology,
 } from "./vulnology-gate.js";
 
 function makePassingGate(): {
@@ -137,6 +141,68 @@ test("vulnology gate: rejected verdict propagates exact failed_gates when enforc
   assert.equal(audit.blocking, true);
   assert.equal(strategy.ok, false);
   assert.ok(strategy.required_missing.includes("vulnology:Chrome.GateC.MiraclePtr_PROTECTED"));
+  assert.ok(audit.correction_hint && audit.correction_hint.includes("Chrome.GateC.MiraclePtr_PROTECTED"));
+  assert.ok(strategy.reasons.some((r) => r.startsWith("vulnology_hint:")));
+});
+
+test("vulnology gate: profile governance requires request only for listed profiles", async () => {
+  assert.equal(profileRequiresVulnology("security.vulnerability", false, ["security.vulnerability"]), true);
+  assert.equal(profileRequiresVulnology("general", false, ["security.vulnerability"]), false);
+
+  const sec = await evaluateVulnologyGate({ id: "f-sec", profile: "security.vulnerability" }, [], {
+    enabled: true,
+    enforce: true,
+    requireRequest: false,
+    requireForProfiles: ["security.vulnerability"],
+  });
+  assert.equal(sec.status, "skipped_no_request");
+  assert.equal(sec.blocking, true);
+  assert.ok(sec.correction_hint && sec.correction_hint.includes("body_json.vulnology"));
+
+  const ctf = await evaluateVulnologyGate({ id: "f-ctf", profile: "general" }, [], {
+    enabled: true,
+    enforce: true,
+    requireRequest: false,
+    requireForProfiles: ["security.vulnerability"],
+  });
+  assert.equal(ctf.status, "skipped_no_request");
+  assert.equal(ctf.blocking, false);
+});
+
+test("vulnology projection & prompt: surface kernel decision and correction_hint to Verify agent", () => {
+  const hint = formatVulnologyCorrectionHint(
+    "rejected",
+    ["Witness.cannot_prove_safety_from_single_trace"],
+    "CWE-362",
+    "单条未触发轨迹不能证明安全",
+  );
+  assert.ok(hint && hint.includes('expect="safe"'));
+
+  const projected = projectVerifyEvidenceForPrompt({
+    review: [],
+    test: [],
+    facts: [],
+    missing: [],
+    conflicting_node_ids: [],
+    qualified: false,
+    vulnology: {
+      status: "rejected",
+      blocking: true,
+      rule: "CWE-362",
+      failed_gates: ["Witness.cannot_prove_safety_from_single_trace"],
+      correction_hint: hint,
+    },
+  });
+  assert.equal((projected.vulnology as { rule?: string })?.rule, "CWE-362");
+
+  const prompt = buildVerifyJobPrompt({
+    attempt: 1,
+    subject: { id: "f-1" },
+    evidenceJson: JSON.stringify(projected),
+    taskGoal: "verify",
+  });
+  assert.ok(prompt.includes("vulnology"));
+  assert.ok(prompt.includes("correction_hint"));
 });
 
 test("vulnology gate: advisory mode attaches audit without blocking rejected verdict", async () => {
