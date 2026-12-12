@@ -6,10 +6,10 @@ Strict invariants:
 - Never disables upstream TLS verification.
 - Every traffic class is recorded as captured. Headers, query strings, bodies, and
   WebSocket frames are not redacted.
-- Bytes are kept up to the bounded byte ceiling.
-- Optional DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_CIPHERS / _MIN / _MAX change only
-  mitmproxy's upstream cipher list and TLS version. They do not impersonate a browser ClientHello.
-  when the ceiling is exceeded, records are explicitly marked truncated/capture_failed.
+- Bytes are kept up to the bounded byte ceiling; when the ceiling is exceeded,
+  records are explicitly marked truncated/capture_failed.
+- Optional DEEPSONAR_TRAFFIC_AUDIT_TLS_SERVER_CIPHERS / _MIN / _MAX configure
+  mitmproxy's upstream server-side TLS options (ciphers_server / tls_version_server_*).
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def sanitize_headers(headers: list[tuple[str, str]], _traffic_class: str) -> lis
     return [[k, v] for k, v in headers]
 
 
-_TLS_CLIENT_VERSIONS = {
+_TLS_VERSIONS = {
     "TLS1.2": "TLS1_2",
     "TLS1_2": "TLS1_2",
     "TLSV1.2": "TLS1_2",
@@ -50,16 +50,42 @@ _TLS_CLIENT_VERSIONS = {
     "TLSV1.3": "TLS1_3",
 }
 
+_HOP_RESPONSE_HEADERS = frozenset({
+    "transfer-encoding",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "keep-alive",
+})
 
-def apply_tls_client_options(options, ciphers: str | None, tls_min: str | None, tls_max: str | None) -> list[str]:
-    """Set mitmproxy upstream client TLS options when the runtime exposes them."""
+_TLS_LIBCURL_ERROR_CODES = frozenset({35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91})
+
+
+class ImpersonatedResponse:
+    def __init__(
+        self,
+        status_code: int,
+        headers: list[tuple[str, str]],
+        content: bytes,
+        primary_ip: str | None = None,
+        local_ip: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self.content = content
+        self.primary_ip = primary_ip
+        self.local_ip = local_ip
+
+
+def apply_tls_server_options(options: Any, ciphers: str | None, tls_min: str | None, tls_max: str | None) -> list[str]:
+    """Set mitmproxy upstream server TLS options (mitmproxy -> target) when exposed."""
     applied: list[str] = []
     cipher = (ciphers or "").strip()
-    if cipher and len(cipher) <= 400 and "\n" not in cipher and "\r" not in cipher and hasattr(options, "ciphers_client"):
-        options.ciphers_client = cipher
-        applied.append("ciphers_client")
-    for attr, raw in (("tls_version_client_min", tls_min), ("tls_version_client_max", tls_max)):
-        token = _TLS_CLIENT_VERSIONS.get((raw or "").strip().upper().replace(" ", ""))
+    if cipher and len(cipher) <= 400 and "\n" not in cipher and "\r" not in cipher and hasattr(options, "ciphers_server"):
+        options.ciphers_server = cipher
+        applied.append("ciphers_server")
+    for attr, raw in (("tls_version_server_min", tls_min), ("tls_version_server_max", tls_max)):
+        token = _TLS_VERSIONS.get((raw or "").strip().upper().replace(" ", ""))
         if token and hasattr(options, attr):
             setattr(options, attr, token)
             applied.append(attr)
@@ -76,18 +102,16 @@ def _iter_headers(headers: Any) -> list[tuple[str, str]]:
             vs = v.decode("latin1") if isinstance(v, (bytes, bytearray)) else str(v)
             out.append((ks, vs))
         return out
+    if hasattr(headers, "multi_items"):
+        return [(str(k), str(v)) for k, v in headers.multi_items()]
     if hasattr(headers, "items"):
         return [(str(k), str(v)) for k, v in headers.items()]
+    if isinstance(headers, (list, tuple)):
+        return [(str(k), str(v)) for k, v in headers]
     return []
 
 
 def _header_get(headers: Any, key: str) -> str:
-    if headers is None:
-        return ""
-    if hasattr(headers, "get"):
-        val = headers.get(key) or headers.get(key.lower())
-        if val is not None:
-            return str(val)
     target = key.lower()
     for k, v in _iter_headers(headers):
         if k.lower() == target:
@@ -95,12 +119,32 @@ def _header_get(headers: Any, key: str) -> str:
     return ""
 
 
+def _flow_meta(flow: Any) -> dict[str, Any]:
+    meta = getattr(flow, "metadata", None)
+    if isinstance(meta, dict):
+        return meta
+    meta = {}
+    try:
+        setattr(flow, "metadata", meta)
+    except Exception:
+        pass
+    return meta
+
+
+def _is_tls_verify_error(exc: BaseException) -> bool:
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code in _TLS_LIBCURL_ERROR_CODES:
+        return True
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(token in text for token in ("ssl", "tls", "cert"))
+
+
 def should_impersonate_request(
     req: Any,
     traffic_class: str,
     profile: str | None,
 ) -> bool:
-    """Use curl_cffi browser TLS only for target HTTP/HTTPS; keep WS and SSE on native mitmproxy."""
+    """Use curl_cffi browser TLS only for target HTTP/HTTPS; keep upgrades and SSE on native mitmproxy."""
     if not profile or profile.lower() in ("off", "false", "0", "none"):
         return False
     if traffic_class != "target":
@@ -108,54 +152,86 @@ def should_impersonate_request(
     scheme = str(getattr(req, "scheme", "") or "").lower()
     if scheme not in ("http", "https"):
         return False
-    if _header_get(getattr(req, "headers", None), "upgrade").lower() == "websocket":
+    headers = getattr(req, "headers", None)
+    if _header_get(headers, "upgrade").strip():
         return False
-    if "text/event-stream" in _header_get(getattr(req, "headers", None), "accept").lower():
+    if "text/event-stream" in _header_get(headers, "accept").lower():
         return False
     return True
 
 
-def forward_with_tls_impersonation(
+def _collect_impersonated_headers(raw_headers: Any) -> tuple[list[tuple[str, str]], str]:
+    resp_headers: list[tuple[str, str]] = []
+    content_type = ""
+    for ks, vs in _iter_headers(raw_headers):
+        low = ks.lower()
+        if low == "content-type" and not content_type:
+            content_type = vs.lower()
+        if low not in _HOP_RESPONSE_HEADERS:
+            resp_headers.append((ks, vs))
+    return resp_headers, content_type
+
+
+async def forward_with_tls_impersonation(
     req: Any,
     profile: str,
-    session_factory: Any = None,
-) -> tuple[int, list[tuple[str, str]], bytes] | None:
-    """Send one HTTP/HTTPS request via curl_cffi with browser ClientHello and strict TLS verification."""
-    if session_factory is None:
+    async_session_factory: Any = None,
+    upstream_proxy: str | None = None,
+) -> ImpersonatedResponse | None:
+    """Send one HTTP/HTTPS request asynchronously via curl_cffi with browser ClientHello and strict TLS verification."""
+    if async_session_factory is None:
         try:
-            curl_requests = __import__("curl_cffi.requests", fromlist=["Session"])
-            session_factory = curl_requests.Session
+            curl_requests = __import__("curl_cffi.requests", fromlist=["AsyncSession"])
+            async_session_factory = curl_requests.AsyncSession
         except Exception:
             return None
     url = getattr(req, "pretty_url", None) or getattr(req, "url", None)
     if not url:
         return None
     method = str(getattr(req, "method", "GET") or "GET").upper()
-    headers = {
-        k: v
+    req_headers = [
+        (k, v)
         for k, v in _iter_headers(getattr(req, "headers", None))
         if k.lower() not in ("host", "content-length", "transfer-encoding", "connection")
-    }
+    ]
+    proxy = (
+        upstream_proxy
+        if upstream_proxy is not None
+        else (os.environ.get("OPENSANDBOX_EGRESS_UPSTREAM_PROXY") or "").strip()
+    ) or None
     body = getattr(req, "raw_content", None) or None
-    with session_factory(impersonate=profile) as sess:
-        resp = sess.request(
+    async with async_session_factory(impersonate=profile) as sess:
+        resp = await sess.request(
             method=method,
             url=url,
-            headers=headers,
+            headers=req_headers,
             data=body,
+            proxy=proxy,
             allow_redirects=False,
             verify=True,
             timeout=30,
+            stream=True,
         )
-    resp_headers: list[tuple[str, str]] = []
-    raw_headers = getattr(resp, "headers", None)
-    if raw_headers is not None:
-        items = raw_headers.multi_items() if hasattr(raw_headers, "multi_items") else raw_headers.items()
-        for k, v in items:
-            if str(k).lower() in ("transfer-encoding", "connection", "content-encoding"):
-                continue
-            resp_headers.append((str(k), str(v)))
-    return int(resp.status_code), resp_headers, bytes(resp.content or b"")
+        try:
+            resp_headers, content_type = _collect_impersonated_headers(getattr(resp, "headers", None))
+            if "text/event-stream" in content_type and method in ("GET", "HEAD"):
+                return None
+            if hasattr(resp, "acontent"):
+                content = bytes(await resp.acontent() or b"")
+            else:
+                content = bytes(getattr(resp, "content", b"") or b"")
+            primary_ip = str(getattr(resp, "primary_ip", "") or "").strip() or None
+            local_ip = str(getattr(resp, "local_ip", "") or "").strip() or None
+        finally:
+            if hasattr(resp, "aclose"):
+                await resp.aclose()
+    return ImpersonatedResponse(
+        status_code=int(resp.status_code),
+        headers=resp_headers,
+        content=content,
+        primary_ip=primary_ip,
+        local_ip=local_ip,
+    )
 
 
 class DeepSonarTrafficAuditAddon:
@@ -169,7 +245,11 @@ class DeepSonarTrafficAuditAddon:
         attempt_id: str | None = None,
         agent_instance_id: str | None = None,
         agent_role: str | None = None,
+        response_factory: Any = None,
+        async_session_factory: Any = None,
     ) -> None:
+        self._response_factory = response_factory
+        self._async_session_factory = async_session_factory
         self.output_dir = Path(
             output_dir or os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR", "/tmp/deepsonar-traffic-audit")
         )
@@ -283,12 +363,10 @@ class DeepSonarTrafficAuditAddon:
         port = getattr(req, "port", None)
         scheme = getattr(req, "scheme", "http")
         traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
-        req_headers = list(req.headers.items()) if hasattr(req.headers, "items") else list(req.headers)
-        resp_headers = (
-            (list(resp.headers.items()) if hasattr(resp.headers, "items") else list(resp.headers))
-            if resp is not None
-            else []
-        )
+        meta = _flow_meta(flow)
+        meta["deepsonar_recorded"] = True
+        req_headers = _iter_headers(getattr(req, "headers", None))
+        resp_headers = _iter_headers(getattr(resp, "headers", None)) if resp is not None else []
         content_type = ""
         for k, v in resp_headers:
             if k.lower() == "content-type":
@@ -297,9 +375,11 @@ class DeepSonarTrafficAuditAddon:
         protocol = "sse" if "text/event-stream" in content_type else ("https" if scheme == "https" else "http")
         via_upstream = bool(os.environ.get("OPENSANDBOX_EGRESS_UPSTREAM_PROXY"))
         peer = getattr(getattr(flow, "server_conn", None), "peername", None)
-        observed_target_ip = None if via_upstream else (peer[0] if isinstance(peer, (list, tuple)) and peer else None)
+        peer_ip = peer[0] if isinstance(peer, (list, tuple)) and peer else meta.get("deepsonar_primary_ip")
+        observed_target_ip = None if via_upstream else (peer_ip or None)
         sock = getattr(getattr(flow, "server_conn", None), "sockname", None)
-        observed_egress_ip = sock[0] if isinstance(sock, (list, tuple)) and sock else None
+        sock_ip = sock[0] if isinstance(sock, (list, tuple)) and sock else meta.get("deepsonar_local_ip")
+        observed_egress_ip = sock_ip or None
 
         capture_status = "complete"
         visibility_reason = None
@@ -366,14 +446,47 @@ class DeepSonarTrafficAuditAddon:
             options = getattr(__import__("mitmproxy"), "ctx").options
         except Exception:
             return
-        apply_tls_client_options(
+        apply_tls_server_options(
             options,
-            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_CIPHERS"),
-            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_MIN"),
-            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_MAX"),
+            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_SERVER_CIPHERS"),
+            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_SERVER_MIN"),
+            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_SERVER_MAX"),
         )
 
-    def request(self, flow: Any) -> None:
+    def _record_impersonation_failure(
+        self,
+        flow: Any,
+        req: Any,
+        host: str,
+        traffic_class: str,
+        exc: BaseException,
+    ) -> None:
+        meta = _flow_meta(flow)
+        if _is_tls_verify_error(exc):
+            meta["deepsonar_recorded"] = True
+            scheme = str(getattr(req, "scheme", "https") or "https").lower()
+            rec = self._base_record(
+                traffic_class=traffic_class,
+                protocol="https" if scheme == "https" else "http",
+                capture_status="plaintext_unavailable",
+                target_host=host,
+                target_port=getattr(req, "port", None),
+                visibility_reason=f"tls_verify_failed:{exc}",
+                observed_proxy_entry=os.environ.get("OPENSANDBOX_EGRESS_UPSTREAM_PROXY") or "mitmproxy:18081",
+            )
+            rec.update({
+                "method": getattr(req, "method", None),
+                "scheme": scheme,
+                "path_query": getattr(req, "path", "/"),
+            })
+            self._append_record(rec)
+        else:
+            flow.error = f"upstream_error:{exc}"
+            self.record_http_flow(flow)
+        if hasattr(flow, "kill"):
+            flow.kill()
+
+    async def request(self, flow: Any) -> None:
         req = getattr(flow, "request", None)
         if req is None or getattr(flow, "response", None) is not None:
             return
@@ -382,21 +495,40 @@ class DeepSonarTrafficAuditAddon:
         profile = (os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_IMPERSONATE") or "chrome").strip()
         if not should_impersonate_request(req, traffic_class, profile):
             return
-        result = forward_with_tls_impersonation(req, profile)
+        try:
+            result = await forward_with_tls_impersonation(
+                req,
+                profile,
+                async_session_factory=self._async_session_factory,
+            )
+        except Exception as exc:
+            self._record_impersonation_failure(flow, req, host, traffic_class, exc)
+            return
         if result is None:
             return
-        status_code, resp_headers, content = result
+        meta = _flow_meta(flow)
+        if result.primary_ip:
+            meta["deepsonar_primary_ip"] = result.primary_ip
+        if result.local_ip:
+            meta["deepsonar_local_ip"] = result.local_ip
+        raw_headers = [
+            (k.encode("latin1", "replace"), v.encode("latin1", "replace"))
+            for k, v in result.headers
+        ]
         try:
             http_mod = __import__("mitmproxy.http", fromlist=["Response"])
-            flow.response = http_mod.Response.make(status_code, content, resp_headers)
+            flow.response = http_mod.Response.make(result.status_code, result.content, raw_headers)
         except Exception:
-            return
+            if self._response_factory is not None:
+                flow.response = self._response_factory(result.status_code, result.content, result.headers)
 
     def response(self, flow: Any) -> None:
-        self.record_http_flow(flow)
+        if not _flow_meta(flow).get("deepsonar_recorded"):
+            self.record_http_flow(flow)
 
     def error(self, flow: Any) -> None:
-        self.record_http_flow(flow)
+        if not _flow_meta(flow).get("deepsonar_recorded"):
+            self.record_http_flow(flow)
 
     def websocket_end(self, flow: Any) -> None:
         req = flow.request

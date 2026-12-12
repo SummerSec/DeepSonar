@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - "deploy/Dockerfile.opensandbox-egress"
+      - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
       - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
       - ".github/workflows/egress-image.yml"
   push:
     branches: [main]
     paths:
       - "deploy/Dockerfile.opensandbox-egress"
+      - "deploy/opensandbox/mitmproxy/requirements-egress-extra.txt"
       - "deploy/opensandbox/mitmproxy/traffic_audit_addon.py"
       - ".github/workflows/egress-image.yml"
   workflow_dispatch:

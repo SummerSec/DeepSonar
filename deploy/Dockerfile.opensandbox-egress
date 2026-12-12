@@ -1,13 +1,14 @@
 # DeepSonar customized OpenSandbox egress sidecar (#1484).
-# Adds curl_cffi for browser-like upstream TLS ClientHello impersonation and
-# bakes the passive traffic audit addon into /var/egress/mitmscripts.
+# Adds hash-pinned curl_cffi for browser-like upstream TLS ClientHello impersonation
+# and bakes the traffic audit addon into /var/egress/mitmscripts.
 FROM docker.io/opensandbox/egress@sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d
 
 ARG PIP_INDEX_URL=
-ARG CURL_CFFI_VERSION=0.7.4
 
+COPY deploy/opensandbox/mitmproxy/requirements-egress-extra.txt /tmp/requirements-egress-extra.txt
 RUN PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir --break-system-packages \
-        "curl_cffi==${CURL_CFFI_VERSION}" \
+        --require-hashes -r /tmp/requirements-egress-extra.txt \
+    && rm -f /tmp/requirements-egress-extra.txt \
     && python3 -c "import curl_cffi; print('curl_cffi', curl_cffi.__version__)" \
     && PYTHONPATH=/var/egress/mitmscripts python3 -c \
         'import sys; from credential_bound_h2 import PINS, dependency_versions_supported; \

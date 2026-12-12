@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 import json
@@ -22,29 +23,37 @@ class _Headers(dict):
     pass
 
 
-class TlsClientOptionTests(unittest.TestCase):
-    def test_sets_supported_options_and_ignores_unknown_versions(self) -> None:
+class TlsServerOptionTests(unittest.TestCase):
+    def test_sets_supported_server_options_and_ignores_unknown_versions(self) -> None:
         missing = SimpleNamespace()
-        self.assertEqual(_MOD.apply_tls_client_options(missing, "ECDHE", "TLS1.2", "TLS1.3"), [])
-        options = SimpleNamespace(ciphers_client="", tls_version_client_min="", tls_version_client_max="")
-        applied = _MOD.apply_tls_client_options(
+        self.assertEqual(_MOD.apply_tls_server_options(missing, "ECDHE", "TLS1.2", "TLS1.3"), [])
+        options = SimpleNamespace(ciphers_server="", tls_version_server_min="", tls_version_server_max="")
+        applied = _MOD.apply_tls_server_options(
             options, "ECDHE-RSA-AES128-GCM-SHA256", "tls1.2", "TLS1_3"
         )
-        self.assertEqual(applied, ["ciphers_client", "tls_version_client_min", "tls_version_client_max"])
-        self.assertEqual(options.ciphers_client, "ECDHE-RSA-AES128-GCM-SHA256")
-        self.assertEqual(options.tls_version_client_min, "TLS1_2")
-        self.assertEqual(options.tls_version_client_max, "TLS1_3")
-        rejected = SimpleNamespace(ciphers_client="", tls_version_client_min="keep")
-        self.assertEqual(_MOD.apply_tls_client_options(rejected, "bad\ncipher", "ssl3", None), [])
-        self.assertEqual(rejected.ciphers_client, "")
-        self.assertEqual(rejected.tls_version_client_min, "keep")
+        self.assertEqual(applied, ["ciphers_server", "tls_version_server_min", "tls_version_server_max"])
+        self.assertEqual(options.ciphers_server, "ECDHE-RSA-AES128-GCM-SHA256")
+        self.assertEqual(options.tls_version_server_min, "TLS1_2")
+        self.assertEqual(options.tls_version_server_max, "TLS1_3")
+        rejected = SimpleNamespace(ciphers_server="", tls_version_server_min="keep")
+        self.assertEqual(_MOD.apply_tls_server_options(rejected, "bad\ncipher", "ssl3", None), [])
+        self.assertEqual(rejected.ciphers_server, "")
+        self.assertEqual(rejected.tls_version_server_min, "keep")
 
-    def test_impersonation_filter_and_forward_helper(self) -> None:
+    def test_impersonation_filter_and_async_forward_helper(self) -> None:
+        req_headers = SimpleNamespace(
+            fields=[
+                (b"Accept", b"application/json"),
+                (b"Host", b"target.local"),
+                (b"Cookie", b"a=1"),
+                (b"Cookie", b"b=2"),
+            ]
+        )
         http_req = SimpleNamespace(
             scheme="https",
             method="POST",
             pretty_url="https://target.local/v1/check",
-            headers={"Accept": "application/json", "Host": "target.local"},
+            headers=req_headers,
             raw_content=b'{"a":1}',
         )
         self.assertTrue(_MOD.should_impersonate_request(http_req, "target", "chrome"))
@@ -57,36 +66,182 @@ class TlsClientOptionTests(unittest.TestCase):
 
         seen: dict[str, object] = {}
 
-        class _FakeSession:
+        class _FakeResponse:
+            def __init__(self, content_type: str = "application/json") -> None:
+                self.status_code = 200
+                self.primary_ip = "203.0.113.10"
+                self.local_ip = "10.0.0.2"
+                self.headers = SimpleNamespace(
+                    fields=[
+                        (b"Content-Type", content_type.encode("latin1")),
+                        (b"Content-Encoding", b"gzip"),
+                        (b"Content-Length", b"999"),
+                        (b"Connection", b"keep-alive"),
+                        (b"Set-Cookie", b"s1=1"),
+                        (b"Set-Cookie", b"s2=2"),
+                    ]
+                )
+
+            async def acontent(self) -> bytes:
+                return b'{"ok":true}'
+
+            async def aclose(self) -> None:
+                seen["closed"] = True
+
+        class _FakeAsyncSession:
             def __init__(self, impersonate: str) -> None:
                 seen["impersonate"] = impersonate
 
-            def __enter__(self) -> "_FakeSession":
+            async def __aenter__(self) -> "_FakeAsyncSession":
                 return self
 
-            def __exit__(self, *_args: object) -> None:
+            async def __aexit__(self, *_args: object) -> None:
                 return None
 
-            def request(self, **kwargs: object) -> SimpleNamespace:
+            async def request(self, **kwargs: object) -> _FakeResponse:
                 seen["kwargs"] = kwargs
-                return SimpleNamespace(
-                    status_code=200,
-                    headers={"Content-Type": "application/json", "Connection": "keep-alive"},
-                    content=b'{"ok":true}',
-                )
+                return _FakeResponse()
 
-        res = _MOD.forward_with_tls_impersonation(http_req, "chrome", session_factory=_FakeSession)
+        res = asyncio.run(
+            _MOD.forward_with_tls_impersonation(
+                http_req,
+                "chrome",
+                async_session_factory=_FakeAsyncSession,
+                upstream_proxy="http://127.0.0.1:8888",
+            )
+        )
         self.assertIsNotNone(res)
         assert res is not None
-        status, headers, body = res
-        self.assertEqual(status, 200)
-        self.assertEqual(headers, [("Content-Type", "application/json")])
-        self.assertEqual(body, b'{"ok":true}')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(
+            res.headers,
+            [("Content-Type", "application/json"), ("Set-Cookie", "s1=1"), ("Set-Cookie", "s2=2")],
+        )
+        self.assertEqual(res.content, b'{"ok":true}')
+        self.assertEqual(res.primary_ip, "203.0.113.10")
+        self.assertEqual(res.local_ip, "10.0.0.2")
+        self.assertIs(seen.get("closed"), True)
         self.assertEqual(seen["impersonate"], "chrome")
         kwargs = seen["kwargs"]
         assert isinstance(kwargs, dict)
+        self.assertEqual(
+            kwargs["headers"],
+            [("Accept", "application/json"), ("Cookie", "a=1"), ("Cookie", "b=2")],
+        )
+        self.assertEqual(kwargs["proxy"], "http://127.0.0.1:8888")
         self.assertIs(kwargs["verify"], True)
         self.assertIs(kwargs["allow_redirects"], False)
+        self.assertIs(kwargs["stream"], True)
+
+        class _SseAsyncSession(_FakeAsyncSession):
+            async def request(self, **kwargs: object) -> _FakeResponse:
+                seen["sse_kwargs"] = kwargs
+                return _FakeResponse(content_type="text/event-stream; charset=utf-8")
+
+        get_req = SimpleNamespace(
+            scheme="https",
+            method="GET",
+            pretty_url="https://target.local/events",
+            headers={"Accept": "*/*"},
+            raw_content=b"",
+        )
+        sse_res = asyncio.run(
+            _MOD.forward_with_tls_impersonation(
+                get_req,
+                "chrome",
+                async_session_factory=_SseAsyncSession,
+            )
+        )
+        self.assertIsNone(sse_res)
+
+    def test_addon_request_records_ips_and_handles_tls_errors(self) -> None:
+        class _OkSession:
+            def __init__(self, impersonate: str) -> None:
+                self.impersonate = impersonate
+
+            async def __aenter__(self) -> "_OkSession":
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def request(self, **_kwargs: object) -> SimpleNamespace:
+                async def _acontent() -> bytes:
+                    return b"impersonated-ok"
+
+                async def _aclose() -> None:
+                    return None
+
+                return SimpleNamespace(
+                    status_code=200,
+                    headers=[("Content-Type", "text/plain")],
+                    primary_ip="198.51.100.7",
+                    local_ip="10.10.0.5",
+                    acontent=_acontent,
+                    aclose=_aclose,
+                )
+
+        class _TlsFailSession(_OkSession):
+            async def request(self, **_kwargs: object) -> SimpleNamespace:
+                raise RuntimeError("SSL certificate problem: unable to get local issuer certificate")
+
+        def _mk_resp(status: int, content: bytes, headers: list[tuple[str, str]]) -> SimpleNamespace:
+            return SimpleNamespace(status_code=status, raw_content=content, headers=headers, stream=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = DeepSonarTrafficAuditAddon(
+                output_dir=tmp,
+                response_factory=_mk_resp,
+                async_session_factory=_OkSession,
+            )
+            flow = SimpleNamespace(
+                request=SimpleNamespace(
+                    pretty_host="target.local",
+                    host="target.local",
+                    port=443,
+                    scheme="https",
+                    method="GET",
+                    path="/hello",
+                    pretty_url="https://target.local/hello",
+                    headers={"Accept": "text/plain"},
+                    raw_content=b"",
+                ),
+                response=None,
+                error=None,
+                server_conn=None,
+                metadata={},
+            )
+            asyncio.run(addon.request(flow))
+            self.assertIsNotNone(flow.response)
+            addon.response(flow)
+            lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            first = json.loads(lines[0])
+            self.assertEqual(first["observed_target_ip"], "198.51.100.7")
+            self.assertEqual(first["observed_egress_ip"], "10.10.0.5")
+
+            fail_addon = DeepSonarTrafficAuditAddon(
+                output_dir=tmp,
+                response_factory=_mk_resp,
+                async_session_factory=_TlsFailSession,
+            )
+            killed: list[bool] = []
+            fail_flow = SimpleNamespace(
+                request=flow.request,
+                response=None,
+                error=None,
+                server_conn=None,
+                metadata={},
+                kill=lambda: killed.append(True),
+            )
+            asyncio.run(fail_addon.request(fail_flow))
+            fail_addon.error(fail_flow)
+            lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            second = json.loads(lines[1])
+            self.assertEqual(second["capture_status"], "plaintext_unavailable")
+            self.assertIn("tls_verify_failed:", second["visibility_reason"])
+            self.assertEqual(killed, [True])
 
 
 def _make_flow(
