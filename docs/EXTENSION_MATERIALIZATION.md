@@ -1,8 +1,10 @@
-# Extension / Tool Materialization Registry
+# 扩展与工具注册表
 
-统一扩展与工具物化注册表（#615）。平台登记组件；Job 创建时冻结版本与 digest；Scheduler 仅物化已冻结组件。Job 运行阶段默认禁止 `npx` / `npm install` / `pip install` / 远程脚本安装，失败码为 `component_materialization_failed`。
+> 状态：**as-built（Phase 1，#615）**。记录受控扩展与工具物化注册表契约。
 
-## Phase 1 范围
+平台登记组件。Scheduler 创建 Job 时冻结组件版本和摘要，执行时只加载快照中的组件。运行阶段默认禁止通过 `npx`、`npm install`、`pip install` 或远程脚本安装组件。加载失败时返回 `component_materialization_failed`。
+
+## 已支持的范围
 
 - 契约：`deepsonar.extension-materialization/v1`（`@deepsonar/shared-types`）
 - 目录种子：现有 Pi Extension（如 `pi.extension.pi-web-access`）
@@ -20,7 +22,7 @@
 - 兼容镜像：`deepsonar-audit`、`deepsonar-kali-minimal`
 - 需要出网能力声明；断网 Job 由既有 Pi 扩展物化路径跳过注入
 
-## Follow-up
+## 后续工作
 
 - 将 repository Skill / 更多工具包迁入注册表
 - UI 展示组件来源、版本、digest 与物化状态
