@@ -6,6 +6,7 @@ type DeepSonarMarkProps = {
 
 export function DeepSonarMark({ className }: DeepSonarMarkProps) {
   const gradientId = useId();
+  const clipId = useId();
   return (
     <svg
       aria-hidden="true"
@@ -19,6 +20,9 @@ export function DeepSonarMark({ className }: DeepSonarMarkProps) {
           <stop offset="0%" stopColor="var(--deep-sonar-mark-start, #1a85ff)" />
           <stop offset="100%" stopColor="var(--deep-sonar-mark-end, #0052b4)" />
         </linearGradient>
+        <clipPath id={clipId}>
+          <path d="M8.15 16.55C8.15 10.82 12.67 6.3 18.48 6.3c5.62 0 9.95 3.84 10.03 9.05.09 4.54-2.77 8.56-7.16 10.36-4.44 1.82-9.39.68-11.73-2.7-.99-1.43-1.47-3.7-1.47-6.46Z" />
+        </clipPath>
       </defs>
       <path
         className="deep-sonar-mark__tail"
@@ -46,6 +50,7 @@ export function DeepSonarMark({ className }: DeepSonarMarkProps) {
       />
       <path
         className="deep-sonar-mark__pulse"
+        clipPath={`url(#${clipId})`}
         d="M26.05 8.25c.72 1.02.17 2.1-.98 2.12-1.41.03-2.05.91-2.65 1.92-.93 1.57-1.42 3.47-2.25 4.75-.67 1.03-1.44 1.43-2.25.97-.98-.55-1.48-1.73-2.5-2.01-1.31-.36-2.78.28-4.31 1.06"
       />
       <path
