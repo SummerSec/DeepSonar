@@ -12,7 +12,7 @@ export interface TrafficAuditProvisionConfig {
   allowTlsDecryption: boolean;
   /** Hard byte ceiling for captured raw evidence in this Attempt. */
   maxBytes: number;
-  /** Optional platform control / gateway hostnames whose credentials are never retained. */
+  /** Optional platform control / gateway hostnames used to classify traffic. */
   platformHosts?: string[];
   agentInstanceId?: string | null;
   agentRole?: string;

@@ -19,8 +19,12 @@ COPY deploy/opensandbox/mitmproxy/deepsonar-egress-entrypoint.sh /usr/local/bin/
 RUN chmod 0644 /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
     && chmod 0755 /usr/local/bin/deepsonar-egress-entrypoint \
     && python3 -m py_compile /var/egress/mitmscripts/deepsonar_traffic_audit_addon.py \
-    && if [ -x /usr/local/bin/mitmdump ] && [ ! -e /usr/local/bin/mitmdump-real ]; then \
-         mv /usr/local/bin/mitmdump /usr/local/bin/mitmdump-real; \
+    && MITM_BIN="$(command -v mitmdump)" \
+    && test -n "$MITM_BIN" && test -x "$MITM_BIN" \
+    && if [ ! -e /usr/local/bin/mitmdump-real ]; then \
+         mv "$MITM_BIN" /usr/local/bin/mitmdump-real; \
        fi \
-    && printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/deepsonar-egress-entrypoint "$@"' > /usr/local/bin/mitmdump \
-    && chmod 0755 /usr/local/bin/mitmdump
+    && printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/deepsonar-egress-entrypoint "$@"' > "$MITM_BIN" \
+    && chmod 0755 "$MITM_BIN" \
+    && test -x /usr/local/bin/mitmdump-real \
+    && mitmdump --version >/dev/null

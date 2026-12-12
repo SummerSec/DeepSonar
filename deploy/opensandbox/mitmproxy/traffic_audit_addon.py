@@ -73,6 +73,7 @@ _TLS_IMPERSONATE_PROFILES = frozenset({
     "none",
 })
 _STREAM_BODY_TIMEOUT_S = 30
+_MAX_IMPERSONATED_BODY_BYTES = 16 * 1024 * 1024
 
 
 class ImpersonatedResponse:
@@ -170,11 +171,11 @@ def strip_tls_impersonate_header(headers: Any) -> None:
     if headers is None:
         return
     if hasattr(headers, "fields"):
-        headers.fields = [
+        headers.fields = tuple(
             (k, v)
             for k, v in headers.fields
             if (k.decode("latin1") if isinstance(k, (bytes, bytearray)) else str(k)).lower() != _TLS_IMPERSONATE_HEADER
-        ]
+        )
         return
     if isinstance(headers, dict):
         for key in list(headers):
@@ -269,11 +270,20 @@ async def forward_with_tls_impersonation(
                     streaming=True,
                 )
             if hasattr(resp, "aiter_content"):
-                chunks: list[bytes] = []
-                async for chunk in resp.aiter_content():
-                    if chunk:
-                        chunks.append(bytes(chunk))
-                content = b"".join(chunks)
+                async def _read_chunks() -> bytes:
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_content():
+                        if not chunk:
+                            continue
+                        raw_chunk = bytes(chunk)
+                        if total + len(raw_chunk) > _MAX_IMPERSONATED_BODY_BYTES:
+                            raise ValueError("impersonated_response_too_large")
+                        chunks.append(raw_chunk)
+                        total += len(raw_chunk)
+                    return b"".join(chunks)
+
+                content = await asyncio.wait_for(_read_chunks(), _STREAM_BODY_TIMEOUT_S)
             elif hasattr(resp, "acontent"):
                 content = bytes(await asyncio.wait_for(resp.acontent(), _STREAM_BODY_TIMEOUT_S) or b"")
             else:
@@ -469,7 +479,6 @@ class DeepSonarTrafficAuditAddon:
 
         req_raw = getattr(req, "raw_content", b"") or b""
         resp_raw = (getattr(resp, "raw_content", b"") or b"") if resp is not None else b""
-        # Never persist platform request/response bodies to avoid leaking tokens/prompts.
         payload = {
             "kind": protocol,
             "request": {
