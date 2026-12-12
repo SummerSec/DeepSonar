@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-13
+
+### 新增
+
+- **Hub 编排强化（阶段一）**：新增 Hub 语义乐观锁、收口门补齐、软超时预警与官方编排 Skill（#1543、#1558）。
+- **DeepSonar-Vulnology 形式化验证内核**：接入常驻 Lean 4 验证服务与试用兼容观察模式、Profile 强制门禁及可修正拒因闭环（#1553）。
+
+### 变更
+
+- 承接 `v0.8.1`（因 `chrome-audit` 临时 ACR 登录鉴权失败及 `release-publication-state.mjs` 默认 1 MiB `maxBuffer` 限制未创建 Release，保留原 tag 不动），完整交付 `v0.8.0` 以来的全部新增功能与清理改动，包含统一多协议网关（Magpie 风格）与 CLI 无关 Provider 凭据重构（#1554、#1557）及死代码与归档产物清理（#1556）。
+- 同步 `v0.8.0` 内置运行镜像清单与平台镜像 digest 引用（#1561）。
+
+### 修复
+
+- 将 `agent-harness/release-publication-state.mjs` 分页查询 `gh api` 的 `maxBuffer` 提升至 64 MiB 并补充超 1 MiB 回归单测，修复仓库 Releases 响应超 1 MiB 时抛出 `release_list_lookup_failed` 导致正式 Release 无法发布的问题（#1562）。
+
+### 升级
+
+- 数据库基线与 `v0.8.0` / `v0.8.1` 相同（schema 88）：从 `v0.8.0` 升级无需重建表结构；从 `v0.7.7`（schema 85）升级需先备份、验证备份可还原并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`），不执行自动迁移。
+
 ## [0.8.1] - 2026-12-13
 
 ### 新增
@@ -2120,3 +2140,4 @@
 [0.7.7]: https://github.com/SummerSec/DeepSonar/compare/v0.7.6...v0.7.7
 [0.8.0]: https://github.com/SummerSec/DeepSonar/compare/v0.7.7...v0.8.0
 [0.8.1]: https://github.com/SummerSec/DeepSonar/compare/v0.8.0...v0.8.1
+[0.8.2]: https://github.com/SummerSec/DeepSonar/compare/v0.8.1...v0.8.2
