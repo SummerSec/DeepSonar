@@ -4,7 +4,7 @@ description: 在 DeepSonar 开发中，当功能域、API、schema、状态机�
 ---
 
 > 状态：**as-built（仓库开发 Skill）**。本 Skill 只治理 DeepSonar 仓库的开发文档同步，不参与 Agent 运行时，也不授予额外外部操作权限。
-> 同步日期：2026-10-15
+> 同步日期：2026-12-13
 
 # Architecture Document Sync
 
@@ -16,7 +16,7 @@ description: 在 DeepSonar 开发中，当功能域、API、schema、状态机�
 
 ## 事实与变更面
 
-先读 [`AGENTS.md`](../../../AGENTS.md) 的事实入口，再以 [`docs/architecture/README.md`](../../../docs/architecture/README.md)、受影响的 `01-system-specification.md` / `traceability.md` / `02`–`12` 视图和 `adr/` 为新架构权威，随后核对 [`DESIGN.md`](../../../DESIGN.md)、[`docs/README.md`](../../../docs/README.md)、[`docs/AI_NATIVE_TRUSTED_KERNEL.md`](../../../docs/AI_NATIVE_TRUSTED_KERNEL.md)、代码、`database/schema.sql`、OpenAPI 和测试。`docs/ARCHITECTURE.md` 仅作历史迁移对照；代码、schema、OpenAPI 与行为测试优先于历史计划、旧 issue 摘要或角色名称。
+先读 [`AGENTS.md`](../../../AGENTS.md) 的事实入口，再以 [`docs/architecture/README.md`](../../../docs/architecture/README.md)、受影响的 `01-system-specification.md` / `traceability.md` / `02`–`12` 视图和 `adr/` 为新架构权威，随后核对 [`DESIGN.md`](../../../DESIGN.md)、[`docs/README.md`](../../../docs/README.md)、[`docs/AI_NATIVE_TRUSTED_KERNEL.md`](../../../docs/AI_NATIVE_TRUSTED_KERNEL.md)、代码、`database/schema.sql`、OpenAPI 和测试。旧 `docs/ARCHITECTURE.md` 已随 #1556 从主线清理（如需追溯可查 Git 历史）；代码、schema、OpenAPI 与行为测试优先于历史计划、旧 issue 摘要或角色名称。
 
 把完整变更面映射到下面的位置；只更新实际受影响的权威正文，避免复制同一事实：
 
@@ -27,7 +27,8 @@ description: 在 DeepSonar 开发中，当功能域、API、schema、状态机�
 | 构件、运行时、部署、数据、接口 | `05-building-blocks.md`、`06-runtime-view.md`、`07-deployment-view.md`、`08-data-architecture.md`、`09-interface-specs.md` |
 | 工程规范或风险债务 | `11-engineering-specs.md`、`12-risks-and-tech-debt.md` |
 | 已定案的内核边界、数据真相、控制通道、恢复或准入取舍 | `docs/architecture/adr/` 中已有 ADR；决策改变时新增 ADR，不能改写已采纳 ADR 的决策段 |
-| 目录状态、专题状态、顶层入口 | `docs/architecture/README.md`、`docs/README.md`、`DESIGN.md`；按仓库协作边界同步 `AGENTS.md` / `CLAUDE.md` |
+| 官方内置 Skill 目录变更 | `agent-harness/generate-official-skill-catalog.mjs`、`agent-harness/official-skill-catalog.json` 与 `apps/scheduler/src/domains/skill-source/official-catalog-release.ts` 固定摘要 |
+| 目录状态、专题状态、顶层入口与死代码收敛 | `docs/architecture/README.md`、`docs/README.md`、`DESIGN.md`；按仓库协作边界同步 `AGENTS.md` / `CLAUDE.md` |
 
 需求 ID 必须全局唯一且不可复用。已有需求直接从 `01-system-specification.md` 引用，并在 `traceability.md` 保持该 ID 恰好一行；若完整变更面确认确有新的真实需求，可在 `01-system-specification.md` 新建一个未使用的唯一 ID，并在同一变更中补一行 trace。禁止为方便复用旧 ID、复制已有 ID 或在其他文档重新定义；只在归属或语义仍不清楚时升级协作确认，不固化具体 Agent 或需求负责人的分工。
 
@@ -44,10 +45,13 @@ description: 在 DeepSonar 开发中，当功能域、API、schema、状态机�
 
 根据变更面运行必要门禁，并把“已执行、跳过、未执行及原因”分开记录：
 
-- 文档结构、状态日期、相对链接、脚本字面量和已删除机制门禁：`pnpm ci:unit:docs-freshness`；
-- 文件体量门禁：`pnpm ci:unit:file-size`；
+- 文档结构、状态日期、相对链接、脚本字面量、schema 版本与已删除机制门禁：`pnpm ci:unit:docs-freshness`；
+- 文件体量棘轮门禁：`pnpm ci:unit:file-size`；
+- 死代码、旧资产与文档收敛巡检（重构、删代码或发版前）：`pnpm audit:dead-code`；
+- CI 路由、分片清单或分支策略变更：`pnpm ci:unit:ci-routing`；
+- 官方内置 Skill 目录变更：`node agent-harness/generate-official-skill-catalog.mjs --check`；
 - 需求/追溯与架构结构相关测试：由 `01`/`traceability` 所属测试入口决定；不要只用 typecheck 代替行为测试；
 - API、schema、状态机、镜像、运行时或安全变更：补跑对应的 `ci:unit:*`、`ci:integration:*`、`ci:smoke:*` 或 `pnpm ci:images`；测试数据库和真实沙箱前置条件必须写清；
-- 所有变更：`git diff --check`，人工核对 `.github/workflows/ci.yml` 是否真正调用相关脚本，以及文档中的 as-built 叙述是否与代码相符。
+- 所有变更：`git diff --check`，人工核对 `.github/workflows/ci.yml` 与 `agent-harness/gate-shards.mjs` 是否真正调用相关脚本，以及文档中的 as-built 叙述是否与代码相符。
 
 交付摘要至少包含：变更文件与完整映射、事实来源和未核实日期、需求/trace/ADR 引用、运行过的命令及环境、通过/跳过/未执行结果、风险或暂缓项、以及无需更新文档时的具体理由。完成前不要声称未运行的测试、未验证的 SLA 或未完成的长期方案已经落地。
