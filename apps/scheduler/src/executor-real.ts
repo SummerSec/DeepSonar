@@ -10,32 +10,8 @@ import { createSharedAssetPublisher } from "./shared-asset-publish-control.js";
 import { normalizeArchivedReaFact } from "./domains/cli-capability/rea-cli-fact.js";
 import { assertFrozenCliCapabilities } from "./domains/cli-capability/frozen.js";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  MODEL_REQUEST_POLICY_BASE_URL,
-  contextIdentity,
-  normalizeRuntimeErrorDetails,
-  requireAgentCliRuntimeAdapter,
-  runRealAgent,
-  type ContextState,
-  type RealAgentResult,
-} from "@deepsonar/runtime-sandbox";
-import {
-  ControlEventEnvelope,
-  EmitFactDirectPayload,
-  EventEnvelope,
-  type EventEnvelopeInput,
-  FindingPayload,
-  HumanPayload,
-  ProgressPayload,
-  AckHumanMessagePayload,
-  allowedPlatformTools,
-  CAPABILITY_DISCOVERY_TOOLS_LIST,
-  type PlatformToolName,
-  type VerifyVerdict,
-  isSafeWorkspacePayloadFile,
-  WORKSPACE_PAYLOAD_FILE_MAX_BYTES,
-  TASK_KNOWLEDGE_SUGGESTION_OPERATION,
-} from "@deepsonar/shared-types";
+import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, normalizeRuntimeErrorDetails, requireAgentCliRuntimeAdapter, runRealAgent, type ContextState, type RealAgentResult } from "@deepsonar/runtime-sandbox";
+import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import {
   compactPromptForContextWindowRetry,
@@ -119,15 +95,9 @@ import {
   routeMaterializedProviderFilesThroughGateway,
 } from "./provider-settings.js";
 import { frozenClaudeLaunchModel, snapshotUpstreamModel } from "./provider-effective-model.js";
-import {
-  buildJobSharedAssetCatalog,
-  SHARED_ASSETS_READONLY_ROOT,
-  SHARED_ASSETS_WORKSPACE_CATALOG,
-} from "./domains/shared-assets/index.js";
-import {
-  assertChromeRuntimeEgressAllowed,
-  requireFrozenSnapshotAllowEgress,
-} from "./domains/role-runtime-snapshot/index.js";
+import { buildJobSharedAssetCatalog, SHARED_ASSETS_READONLY_ROOT, SHARED_ASSETS_WORKSPACE_CATALOG } from "./domains/shared-assets/index.js";
+import { buildWorkspaceSnapshotSandboxExtras, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
+import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/index.js";
 import { createToolCallActivityRecorder } from "./domains/job-lifecycle/tool-call-activity.js";
 import {
   CONTROL_INPUT_ERROR_CODES,
@@ -1151,6 +1121,8 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   if (snapshot.knowledge_assignment) {
     initialInput += "\n\nScheduler 分配的知识工作（只读冻结引用）：" + JSON.stringify(snapshot.knowledge_assignment);
   }
+  const workspaceSnapshotExtras = buildWorkspaceSnapshotSandboxExtras(snapshot);
+  if (workspaceSnapshotExtras.promptSuffix) initialInput += workspaceSnapshotExtras.promptSuffix;
   if ((snapshot.shared_assets?.length ?? 0) > 0) {
     initialInput += `\n\n本 Job 已冻结 ${snapshot.shared_assets!.length} 个只读共享资产，预挂载到 ${SHARED_ASSETS_READONLY_ROOT}（Scheduler 从本地或 S3 兼容 BlobStore 注入，Agent 无下载工具/无对象存储凭据）。先 list_shared_assets，再按返回的 mount_path/read_path 用普通文件工具读取；可 cp 到 /workspace 普通目录使用，禁止修改共享目录，禁止从共享目录 publish。`;
   }
@@ -1272,6 +1244,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   const workspaceFiles: Record<string, string> = {
     ...buildInstructionWorkspaceFiles(instructions),
     "/workspace/.deepsonar/runtime-manifest.json": JSON.stringify(componentManifest, null, 2),
+    ...workspaceSnapshotExtras.files,
   };
   if ((snapshot.shared_assets?.length ?? 0) > 0) {
     // Catalog metadata always available even if the named volume is empty in fake mode;
@@ -1680,6 +1653,18 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
         projectId: job.project_id as string,
         db: sql,
       }));
+    }
+    if (operation === "publish_workspace_snapshot") {
+      const activeSandboxId = (job.sandbox_id as string | null) ?? "";
+      const activeHost = activeSandboxId ? runner.hostOf({ sandboxId: activeSandboxId }) : undefined;
+      if (!activeHost) throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "沙箱运行宿主不可用。", { statusCode: 409, errorCode: "sandbox_host_unavailable", retryable: false });
+      try {
+        const published = await executeAgentPublishWorkspaceSnapshot({ jobId, attemptId: attemptId!, sandboxId: activeSandboxId, projectId: job.project_id as string, canvasId, rawPayload: context.input, host: activeHost, readWorkspaceFile: (filePath, maxBytes) => readSandboxWorkspaceFileForRuntime(filePath, maxBytes), managedSecrets: [platformToken, gatewayToken, observationalMemoryGatewayToken].filter((v): v is string => Boolean(v)) });
+        return { accepted: true, operation, completion_ready: Boolean(semanticState.done), ...published };
+      } catch (error) {
+        if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error);
+        throw error;
+      }
     }
     if (operation === "graph_query") {
       return { ...await executeGraphQuery({

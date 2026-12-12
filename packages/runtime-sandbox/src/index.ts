@@ -28,6 +28,8 @@ export interface ProvisionInput {
   env?: Record<string, string>;
   /** Scheduler-owned per-Job volume mounted read-only at /workspace/.deepsonar/shared. */
   sharedAssetsMount?: SharedAssetsMount;
+  /** Scheduler-owned Canvas source_baseline read-only volume mounted at /workspace/.deepsonar/snapshots/source_baseline. */
+  workspaceSnapshotMount?: WorkspaceSnapshotMount;
   /** none=完全断网；restricted=仅平台必要通道；egress=允许 Worker 自主访问外网。 */
   network: "none" | "restricted" | "egress";
   /** 受管授权环境下的被动网络流量审计配置（#1484）；绝不扩大网络权限。 */
@@ -86,6 +88,14 @@ export interface ProvisionFailureDiagnostic {
 export interface SharedAssetsMount {
   /** Must be an opaque Docker named volume created by the trusted host. */
   volumeName: string;
+}
+
+export interface WorkspaceSnapshotMount {
+  /** Must be a Scheduler-owned deepsonar-ws-snap-g* read-only volume. */
+  volumeName: string;
+  snapshotId: string;
+  contentSha256: string;
+  mountPath: string;
 }
 
 export interface SandboxLimits {
@@ -437,3 +447,17 @@ export type {
 
 export { hasInvalidProviderHeaders, sanitizeProviderCustomHeaders, isForbiddenProviderHeader,
   PROVIDER_CUSTOM_HEADER_LIMITS, type ProviderCustomHeaderResolution, type ProviderCustomHeaders } from "./provider-header-policy.js";
+export {
+  DockerWorkspaceSnapshotVolumeManager,
+  NoopWorkspaceSnapshotVolumeManager,
+  WORKSPACE_SNAPSHOT_GENERATION_LABEL,
+  WORKSPACE_SNAPSHOT_ID_LABEL,
+  WORKSPACE_SNAPSHOT_RECEIPT_LABEL,
+  WORKSPACE_SNAPSHOT_SHA_LABEL,
+  WORKSPACE_SNAPSHOT_SOURCE_BASELINE_MOUNT_PATH,
+  WORKSPACE_SNAPSHOT_VOLUME_LABEL,
+  workspaceSnapshotVolumeName,
+  type EnsureWorkspaceSnapshotVolumeInput,
+  type ManagedWorkspaceSnapshotVolume,
+  type WorkspaceSnapshotVolumeManager,
+} from "./workspace-snapshot-volume.js";

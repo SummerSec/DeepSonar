@@ -123,6 +123,12 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     readOnly: false,
     eventType: "shared_asset_publish",
   },
+  publish_workspace_snapshot: {
+    summary: "Publish a read-only Canvas source_baseline workspace snapshot",
+    description: "Propose a /workspace relative directory for Scheduler-hosted validation, credential exclusion, deterministic tar.gz packaging, and immutable Canvas-scoped persistence.",
+    readOnly: false,
+    eventType: null,
+  },
   emit_progress: {
     summary: "Emit incremental progress",
     description: "Submit an incremental progress event to the current Job.",

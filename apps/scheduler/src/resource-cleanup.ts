@@ -6,7 +6,8 @@ import {
 } from "@deepsonar/runtime-sandbox";
 import { sql } from "./db.js";
 import { inc, setGauge } from "./metrics.js";
-import { runner, sharedAssetsVolumeManager } from "./runtime.js";
+import { runner, sharedAssetsVolumeManager, workspaceSnapshotVolumeManager } from "./runtime.js";
+import { reapOrphanWorkspaceSnapshotVolumes } from "./domains/workspace-snapshots/index.js";
 import {
   cleanupSandboxResourceForJob,
   cleanupScannedSharedAssetsForJobOutcome,
@@ -24,6 +25,7 @@ export interface DesiredStateCleanupDependencies {
   removeContainer: (containerId: string, jobId: string, attemptId: string) => Promise<boolean | void>;
   listVolumes: () => Promise<ManagedVolume[]>;
   removeVolumeForJob: (jobId: string, expectedGeneration?: string, allocationReceipt?: string) => Promise<VolumeCleanupResult>;
+  cleanupWorkspaceSnapshots?: () => Promise<unknown>;
 }
 
 export interface DesiredStateCleanupResult {
@@ -71,6 +73,7 @@ function defaultDependencies(volumeManager: SharedAssetsVolumeManager): DesiredS
     listVolumes: () => volumeManager.listManaged(),
     removeVolumeForJob: (jobId, generation, allocationReceipt) => cleanupScannedSharedAssetsForJobOutcome({ jobId, generation, allocationReceipt },
       (assertCurrent) => volumeManager.removeForJob(jobId, generation, assertCurrent, allocationReceipt)),
+    cleanupWorkspaceSnapshots: () => reapOrphanWorkspaceSnapshotVolumes(workspaceSnapshotVolumeManager),
   };
 }
 
@@ -154,6 +157,12 @@ export async function cleanupManagedResourcesOnce(
           error instanceof Error ? error.message : error,
         );
       }
+    }
+
+    if (dependencies.cleanupWorkspaceSnapshots) {
+      await dependencies.cleanupWorkspaceSnapshots().catch((error) => {
+        console.error("[cleanup] workspace snapshot volume sweep failed:", error instanceof Error ? error.message : error);
+      });
     }
 
     const failures = containerFailures + volumeFailures;

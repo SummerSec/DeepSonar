@@ -543,6 +543,45 @@ export const config = {
     ),
   },
 
+  workspaceSnapshots: {
+    /** 单个 source_baseline 归档字节上限（默认 128 MiB）。 */
+    maxArchiveBytes: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_MAX_ARCHIVE_BYTES",
+      128 * 1024 * 1024,
+      1024 * 1024 * 1024,
+    ),
+    /** 单个 source_baseline 解压后总字节上限（默认 512 MiB）。 */
+    maxUnpackedBytes: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_MAX_UNPACKED_BYTES",
+      512 * 1024 * 1024,
+      4 * 1024 * 1024 * 1024,
+    ),
+    /** 单 Canvas 所有工作区快照累计归档配额（默认 512 MiB）。 */
+    canvasQuotaBytes: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_CANVAS_QUOTA_BYTES",
+      512 * 1024 * 1024,
+      8 * 1024 * 1024 * 1024,
+    ),
+    /** 单快照最大文件条目数（默认 20,000）。 */
+    maxFileCount: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_MAX_FILE_COUNT",
+      20_000,
+      200_000,
+    ),
+    /** 单快照最大目录深度（默认 32 层）。 */
+    maxPathDepth: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_MAX_PATH_DEPTH",
+      32,
+      64,
+    ),
+    /** 解压膨胀比硬上限（防 tar bomb，默认 20 倍）。 */
+    maxCompressionRatio: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_MAX_COMPRESSION_RATIO",
+      20,
+      100,
+    ),
+  },
+
   skillSources: {
     /** 逗号分隔的 Git host 允许列表；空 = 任意 HTTPS host。 */
     allowedGitHosts: str("DEEPSONAR_GIT_ALLOWED_HOSTS", ""),
