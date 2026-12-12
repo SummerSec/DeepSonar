@@ -936,7 +936,7 @@ export function createSqlJobLifecycleApplication(
         // #1543：软超时只预警通道（tool_quiet）。严格位于 [toolQuietAlertSec, inflightBudget) 区间；
         // 只写 payload_json.runtime_activity 标记，不写 events（避免刷新 lastActivity）、不杀 Job、不唤醒 Hub。
         const softAlertSec = tx`LEAST(
-              GREATEST(${floorSec}::int, FLOOR(GREATEST(${floorSec}::int * ${inflightMultiplier}::int, ${inflightMin}::int) * ${TOOL_QUIET_ALERT_RATIO})::int),
+              GREATEST(${floorSec}::int, FLOOR(GREATEST(${floorSec}::int * ${inflightMultiplier}::int, ${inflightMin}::int)::double precision * ${TOOL_QUIET_ALERT_RATIO}::double precision)::int),
               GREATEST(${floorSec}::int * ${inflightMultiplier}::int, ${inflightMin}::int) - 1
             )`;
         const softAlertWindow = tx`${softAlertSec}::int * interval '1 second'`;
