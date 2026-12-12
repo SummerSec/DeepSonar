@@ -980,7 +980,6 @@ html[data-color-scheme="light"] .table-head-cell { color: #65707c; }
 .role-card:hover { border-color: var(--line-strong) !important; background: var(--surface-hover) !important; }
 .role-card::before { content: "ROLE"; position: absolute; top: -1px; right: -1px; padding: 2px 5px; color: #747d82; background: #181d20; font: 500 7px var(--font-mono); letter-spacing: .13em; }
 .settings-tabs { position: relative; min-height: 47px; align-items: stretch; border-bottom: 1px solid var(--line-strong); }
-.settings-tabs::before { content: "CONFIGURATION SURFACE"; align-self: center; margin-right: 15px; color: #4f595e; font: 500 8px var(--font-mono); letter-spacing: .16em; white-space: nowrap; }
 .settings-tabs button { position: relative; border: 0; background: transparent; cursor: pointer; font-weight: 500; }
 .settings-tabs button::after { content: ""; position: absolute; right: 12px; bottom: -1px; left: 12px; height: 2px; background: transparent; transform: scaleX(.45); transition: background-color 180ms var(--ease-decel), transform 180ms var(--ease-snap); }
 .settings-tabs button:hover { background: rgb(255 255 255 / .025); }
