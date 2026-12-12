@@ -3,24 +3,22 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Brain,
-  Bug,
   CaretDown,
   CaretUp,
   CheckCircle,
   Compass,
-  Database,
-  FileText,
   FileX,
   Note,
-  Robot,
   SealCheck,
   Target,
   UserCircle,
 } from "@phosphor-icons/react";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { ROLE_UI_COLOR_PATTERN } from "@deepsonar/shared-types";
 import type { CanvasNode } from "./api";
 import type { BroadcastNodeStats } from "./canvas-broadcasts";
+import { Agent, Evidence, Finding, Report } from "./components/BusinessIcons";
+import { STATUS_LABEL } from "./ui";
 import { SEVERITY_COLOR, STATUS_COLOR, VERIFICATION_META } from "./semantics";
 
 export type DEEPSONARNodeData = {
@@ -42,6 +40,7 @@ export type DEEPSONARNodeData = {
   /** 广播账本派生统计；不属于画布拓扑数据。 */
   broadcastSource?: BroadcastNodeStats;
   broadcastTarget?: BroadcastNodeStats;
+
 };
 export type DEEPSONARNode = Node<DEEPSONARNodeData, string>;
 export type SemanticNodeKind =
@@ -100,8 +99,7 @@ export function nodeDisplayColor(n: CanvasNode): string {
   return SEMANTIC_STYLE[semantic].color;
 }
 
-/** 运行中状态：状态点带呼吸脉冲 */
-const LIVE_STATUS = new Set(["running", "claimed", "provisioning", "active", "generating"]);
+export const LIVE_STATUS = new Set(["running", "claimed", "provisioning", "active", "generating"]);
 
 function kindIcon(semantic: SemanticNodeKind, size = 16): ReactNode {
   switch (semantic) {
@@ -112,19 +110,19 @@ function kindIcon(semantic: SemanticNodeKind, size = 16): ReactNode {
     case "hub":
       return <Brain size={size} weight="fill" />;
     case "finding":
-      return <Bug size={size} weight="fill" />;
+      return <Finding size={size} />;
     case "subagent":
-      return <Robot size={size} weight="fill" />;
+      return <Agent size={size} />;
     case "verify":
       return <SealCheck size={size} weight="fill" />;
     case "fact":
-      return <Database size={size} weight="fill" />;
+      return <Evidence size={size} />;
     case "human":
       return <UserCircle size={size} weight="fill" />;
     case "note":
       return <Note size={size} weight="fill" />;
     case "report":
-      return <FileText size={size} weight="fill" />;
+      return <Report size={size} />;
     default:
       return null;
   }
@@ -155,7 +153,7 @@ function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
   const sourceBroadcasts = data.broadcastSource;
   const targetBroadcasts = data.broadcastTarget;
   const importedSeed = semantic === "finding" && n.body_json?.origin === "seed" && n.body_json?.readonly === true;
-
+  const isLive = LIVE_STATUS.has(status);
   const childCount = data.childCount ?? 0;
   const hiddenChildren = data.hiddenChildren ?? 0;
   const isExpanded = Boolean(data.isExpanded);
@@ -169,54 +167,34 @@ function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
         })
       : null;
 
-  // 类型专属描边：意图虚线/呼吸；发现偏实线强调；Agent 实线
-  const typeBorder =
-    semantic === "intent"
-      ? status === "pending"
-        ? "border-dashed"
-        : LIVE_STATUS.has(status)
-          ? ""
-          : status === "succeeded"
-            ? ""
-            : ""
-      : semantic === "finding"
-        ? ""
-        : "";
-
+  const typeBorder = semantic === "intent" && status === "pending" ? "border-dashed" : "";
   const glow =
     LIVE_STATUS.has(status) && (semantic === "intent" || semantic === "subagent" || semantic === "hub" || semantic === "verify")
       ? `0 0 18px color-mix(in srgb, ${displayColor} 28%, transparent)`
       : undefined;
 
-  const reportStatusIcon =
-    n.node_type === "report" ? (
-      status === "succeeded" ? (
-        <CheckCircle size={16} className="text-emerald-400" />
-      ) : status === "failed" ? (
-        <FileX size={16} className="text-red-400" />
-      ) : (
-        <FileText size={16} className="text-sky-400" />
-      )
-    ) : null;
-
-  // Agent 类：显示角色名；意图：role；发现：severity 已在底栏
-  const roleOrType =
-    semantic === "intent"
-      ? role
-      : semantic === "subagent" || semantic === "verify" || semantic === "hub"
-        ? role || jobType
-        : null;
+  let reportStatusIcon = null;
+  if (n.node_type === "report") {
+    if (status === "succeeded") reportStatusIcon = <CheckCircle size={16} className="text-emerald-400" />;
+    else if (status === "failed") reportStatusIcon = <FileX size={16} className="text-red-400" />;
+    else reportStatusIcon = <Report size={18} className="text-sky-400" />;
+  }
+  const agentRole = ["subagent", "verify", "hub"].includes(semantic) ? role || jobType : null;
+  const roleOrType = semantic === "intent" ? role : agentRole;
 
   return (
     <div
-      className={`deepsonar-node deepsonar-node--${semantic} w-full overflow-hidden rounded-[16px] ${typeBorder}`}
+      className={`deepsonar-node deepsonar-node--${semantic}${isLive ? " deepsonar-node--live" : ""} w-full overflow-hidden rounded-[16px] ${typeBorder}`}
       style={{
+        "--deepsonar-node-color": displayColor,
         border: `1.5px solid color-mix(in srgb, ${displayColor} 55%, transparent)`,
         boxShadow: glow ?? `0 0 0 1px color-mix(in srgb, ${displayColor} 18%, transparent)`,
         background: `linear-gradient(135deg, color-mix(in srgb, ${displayColor} 16%, var(--surface-node)) 0%, var(--surface-node) 48%)`,
-      }}
+      } as CSSProperties}
       data-kind={semantic}
+      data-active={isLive ? "true" : "false"}
       title={`${style.label} · ${style.hint}`}
+      role="group" aria-label={`${style.label}：${n.title}`}
     >
       <Handle type="target" position={Position.Left} isConnectable={false} />
 
@@ -229,31 +207,13 @@ function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
 
       <div className="relative pl-[5px]">
         <div className="rounded-[12px] px-3 py-2.5">
-          {/* 类型徽章行：图标 + 中文名 + 短码 */}
           <div className="flex items-center gap-2">
-            <span
-              className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg"
-              style={{
-                color: displayColor,
-                background: `color-mix(in srgb, ${displayColor} 18%, transparent)`,
-                boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${displayColor} 40%, transparent)`,
-              }}
-            >
-              {reportStatusIcon ?? kindIcon(semantic, 15)}
+            <span className="node-symbol" aria-hidden="true">
+              {reportStatusIcon ?? kindIcon(semantic, 21)}
             </span>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span
-                  className="rounded-md px-1.5 py-0.5 font-mono text-[11px] font-semibold tracking-wide"
-                  style={{
-                    color: displayColor,
-                    background: `color-mix(in srgb, ${displayColor} 16%, transparent)`,
-                    boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${displayColor} 45%, transparent)`,
-                  }}
-                >
-                  {style.label}
-                </span>
-                <span className="font-mono text-[9px] tracking-[0.14em] text-zinc-600">{style.short}</span>
+                <span className="node-kind text-[13px] font-semibold">{style.label}</span>
                 {importedSeed && (
                   <span className="rounded border border-amber-400/25 bg-amber-400/[.08] px-1.5 py-0.5 font-mono text-[9px] text-amber-300" title="从项目 Finding 冻结的只读种子（含未确认，不是本画布可确认正本）">
                     SEED · 只读
@@ -308,8 +268,8 @@ function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
                   className={`inline-block size-1.5 rounded-full ${LIVE_STATUS.has(status) ? "deepsonar-live-dot" : ""}`}
                   style={{ background: statusColor }}
                 />
-                <span className="font-mono text-[10px]" style={{ color: statusColor }}>
-                  {n.node_type === "knowledge_closeout" ? closeoutStatus[status] ?? "待查看" : status}
+                <span className="node-state text-[10px]" style={{ color: statusColor }}>
+                  {n.node_type === "knowledge_closeout" ? closeoutStatus[status] ?? "待查看" : STATUS_LABEL[status] ?? status}
                 </span>
               </span>
             )}

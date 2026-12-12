@@ -1,0 +1,97 @@
+/* 控件只画一层边界。按工作区实际宽度换列，不依赖页面断点。 */
+.filter-bar {
+  container: filters / inline-size;
+  display: flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+  gap: 8px 20px;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+.filter-bar-fields {
+  flex: 1 1 36rem;
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 12px;
+  min-width: 0;
+}
+.filter-bar .filter-bar-fields .filter-control {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+}
+.filter-bar .filter-control > span, .filter-bar-result {
+  font: 500 .8125rem/1.5 var(--font-sans);
+  letter-spacing: normal;
+  color: var(--text-muted);
+}
+.filter-bar .filter-control > span { padding-inline: 3px; }
+.filter-bar .filter-control :is(.searchable-select-trigger, input) {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 9px 12px;
+  gap: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface-control);
+  color: var(--text-strong);
+  font: 400 .9375rem/1.45 var(--font-sans);
+}
+.filter-bar .searchable-select-trigger { cursor: pointer; }
+.filter-bar .searchable-select-trigger > svg { width: 16px; height: 16px; }
+.filter-bar .searchable-select-trigger-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filter-bar .searchable-select-trigger:is(:hover, [aria-expanded="true"]) { border-color: var(--accent); }
+.filter-bar .searchable-select-trigger[data-selected] { background: var(--surface-selected); color: var(--accent); border-color: rgb(var(--accent-rgb) / .55); }
+.filter-bar .filter-control :is(button, input):focus-visible, .filter-bar-result button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.filter-bar-result { display: flex; flex-direction: column; align-items: end; justify-content: end; min-width: 7rem; font-variant-numeric: tabular-nums; }
+.filter-bar-result output { display: flex; align-items: center; min-height: 44px; white-space: nowrap; }
+.filter-bar-result button { order: -1; font: inherit; color: var(--accent); cursor: pointer; min-height: 26px; }
+.filter-bar-result button:hover { text-decoration: underline; }
+.filter-bar .project-search { position: relative; }
+.filter-bar .filter-control.project-search input { padding-inline: 36px 44px; }
+.project-search > svg { position: absolute; bottom: 14px; left: 12px; color: var(--text-muted); pointer-events: none; }
+.project-search > button { position: absolute; bottom: 0; right: 0; display: grid; place-items: center; width: 44px; height: 44px; cursor: pointer; }
+.searchable-select-popup-search label:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+/* 焦点由包含搜索图标的整行显示，不在输入框内再画一层。 */
+html[data-color-scheme] .searchable-select-popup .searchable-select-popup-search label input:not([type="checkbox"]):not([type="radio"]) {
+  outline: none;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0;
+}
+.searchable-select-popup { container-type: inline-size; }
+.searchable-select-popup .theme-divider button { white-space: nowrap; }
+@container (max-width: 12rem) {
+  .searchable-select-popup .theme-divider { justify-content: end; }
+  .searchable-select-popup .theme-divider > span { flex: 1 0 100%; }
+  .searchable-select-popup .theme-divider > div { flex-wrap: wrap; justify-content: end; }
+  .searchable-select-popup-search label { padding-inline: 6px; gap: 4px; }
+}
+.searchable-select-popup[aria-multiselectable=true] [role=option] { min-height: 40px; padding-block: 9px; border-radius: 10px; }
+.searchable-select-popup[aria-multiselectable=true] .theme-divider > span { font: 400 .8125rem/1.5 var(--font-sans); }
+.searchable-select-popup[aria-multiselectable=true] .theme-divider button { min-height: 34px; font-size: .875rem; border-radius: 9px; }
+@container filters (max-width: 46rem) {
+  .filter-bar-fields { flex-basis: 100%; grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .filter-bar-fields > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .filter-bar-result { flex: 1; flex-direction: row; align-items: center; justify-content: space-between; }
+  .filter-bar-result button { order: 0; min-height: 44px; }
+}
+@container filters (max-width: 18rem) {
+  .filter-bar-fields { grid-template-columns: minmax(0, 1fr); }
+}
+@media (pointer: coarse) {
+  @container filters (width > 46rem) {
+    .filter-bar-result { min-height: 88px; }
+  }
+  .filter-bar-result button, .searchable-select-popup[aria-multiselectable=true] :is([role=option], .theme-divider button) { min-height: 44px; }
+}

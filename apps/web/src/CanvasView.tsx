@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Broadcast, CaretDown, CaretUp, DownloadSimple, Eye, EyeSlash, Funnel, TreeStructure, X } from "@phosphor-icons/react";
+import { Broadcast, ChatCircleIcon, CaretDown, CaretUp, DownloadSimple, Eye, EyeSlash, Funnel, TreeStructure, X } from "@phosphor-icons/react";
 import {
   Background,
   BackgroundVariant,
@@ -17,6 +17,7 @@ import {
   type Node,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import "./canvas-motion.css";
 import { toPng } from "html-to-image";
 import { api, type CanvasBroadcastPage, type CanvasData, type CanvasHumanMessagePage, type CanvasNode, type FindingTrace } from "./api";
 import { BROADCAST_STATUS_COLOR, broadcastStatusLabel, deriveCanvasBroadcasts, visibleBroadcastOverlayEdges, type CanvasBroadcastProjection } from "./canvas-broadcasts";
@@ -60,7 +61,7 @@ import {
 import { canvasEdgeTypes, ORTHOGONAL_EDGE_TYPE } from "./orthogonal-edge";
 import { JobDetailPanel } from "./JobDetailPanel";
 import { EDGE_STYLE } from "./edge-style";
-import { nodeDisplayColor, nodeTypes, semanticNodeKind, SEMANTIC_STYLE, type SemanticNodeKind } from "./nodes";
+import { nodeDisplayColor, nodeTypes, semanticNodeKind, SEMANTIC_STYLE, LIVE_STATUS } from "./nodes";
 import { humanMessageStatusLabel, isActiveHumanMessageTarget, messagesForCanvasNode } from "./human-messages";
 import { Sidebar } from "./Sidebar";
 import { SearchableMultiSelect } from "./SearchableSelect";
@@ -184,12 +185,16 @@ function CanvasViewportController({
       const decision = consumeViewportFit(fittedGenerationRef.current, generation, true);
       if (!decision.shouldFit) return;
       fittedGenerationRef.current = decision.fittedGeneration;
-      void reactFlow.fitView({
-        nodes: fitTargets,
-        padding: requestNodeIds?.length ? 0.7 : 0.18,
-        minZoom: resolveFitMinZoom(Boolean(requestNodeIds?.length)),
-        maxZoom: requestNodeIds?.length ? 1.2 : 1.05,
-        duration: 320,
+      // 为顶部筛选和右侧账本留出空间，不让初始节点藏在工具下方。
+      const right = flowWidth >= 900 ? 180 : 0;
+      const top = flowHeight >= 320 ? 64 : 0;
+      const viewport = getViewportForBounds(
+        getNodesBounds(fitTargets), flowWidth - right, flowHeight - top,
+        resolveFitMinZoom(Boolean(requestNodeIds?.length)), requestNodeIds?.length ? 1.2 : 1.05,
+        requestNodeIds?.length ? 0.7 : 0.1,
+      );
+      void reactFlow.setViewport({ ...viewport, y: viewport.y + top }, {
+        duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 320,
       });
     };
     frame = window.requestAnimationFrame(fitWhenMeasured);
@@ -217,7 +222,7 @@ function CanvasMiniMap({ nodes }: { nodes: Node[] }) {
         if (nodes.length === 0) return;
         const zoom = reactFlow.getZoom();
         void reactFlow.setCenter(position.x, position.y, {
-          duration: 200,
+          duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 200,
           zoom: Number.isFinite(zoom) && zoom > 0 ? zoom : 1,
         });
       }}
@@ -241,10 +246,13 @@ function toFlow(
   focusEdgeIds: ReadonlySet<string>,
   focusMode: TraceFocusMode,
   broadcasts: CanvasBroadcastProjection,
-  animateEdges: boolean,
+  motionEnabled: boolean,
   applyChildCap: boolean,
 ): { nodes: Node[]; edges: Edge[] } {
   const nodeColors = new Map(data.nodes.map((node) => [node.id, nodeDisplayColor(node)]));
+  const liveNodeIds = new Set(
+    data.nodes.filter((node) => node.status !== null && LIVE_STATUS.has(node.status)).map((node) => node.id),
+  );
   const positions = new Map<string, LayoutPoint>();
   for (const node of data.nodes) {
     positions.set(node.id, elkPos?.get(node.id) ?? fallbackPos?.get(node.id) ?? { x: node.x, y: node.y });
@@ -298,13 +306,13 @@ function toFlow(
       ...data.edges.map((e) => {
         const st = EDGE_STYLE[e.edge_type] ?? EDGE_STYLE.child;
         const sourceColor = nodeColors.get(e.from_node_id) ?? SEMANTIC_STYLE.note.color;
+        const active = motionEnabled && liveNodeIds.has(e.to_node_id);
         return {
           id: e.id,
           source: e.from_node_id,
           target: e.to_node_id,
           type: ORTHOGONAL_EDGE_TYPE,
-          data: { points: edgeRoutes.get(e.id) },
-          animated: animateEdges,
+          data: { points: edgeRoutes.get(e.id), active },
           className: `deepsonar-edge deepsonar-edge-${e.edge_type}`,
           style: {
             stroke: sourceColor,
@@ -325,7 +333,7 @@ function toFlow(
           source: edge.source,
           target: edge.target,
           type: ORTHOGONAL_EDGE_TYPE,
-          animated: edge.status === "planned",
+          data: { active: motionEnabled && edge.status === "planned" },
           className: `deepsonar-edge broadcast-overlay-edge is-${edge.status}`,
           label: edge.attempts > 1 ? `广播 ×${edge.attempts}` : "广播",
           ariaLabel: `广播投递叠加层：来源 ${edge.source}，目标 ${edge.target}，${statusLabel}${edge.attempts > 1 ? `，尝试 ${edge.attempts} 次` : ""}`,
@@ -388,6 +396,8 @@ export function CanvasView({
 }) {
   const [data, setData] = useState<CanvasData | null>(null);
   const [selected, setSelected] = useState<CanvasNode | null>(null);
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [focused, setFocused] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [broadcastPage, setBroadcastPage] = useState<CanvasBroadcastPage | null>(null);
   const [broadcastError, setBroadcastError] = useState<string | null>(null);
@@ -566,6 +576,8 @@ export function CanvasView({
       }
     };
     setData(null);
+    setHovered(null);
+    setFocused(null);
     clearSelected();
     focusedNodeRef.current = "";
     setElkResult(null);
@@ -983,7 +995,7 @@ export function CanvasView({
       traceActive ? traceIds.edgeIds : new Set<string>(),
       traceMode,
       broadcasts,
-      subset.nodes.length <= 24,
+      active && subset.nodes.length <= 80 && subset.edges.length <= 160,
       !filterActive,
     );
     return { visibleNodes: flow.nodes, visibleEdges: flow.edges };
@@ -1000,6 +1012,7 @@ export function CanvasView({
     expandedIds,
     fallbackPos,
     filterActive,
+    active,
     handlers,
     outgoing,
     topologyTrace,
@@ -1009,6 +1022,22 @@ export function CanvasView({
     traceMode,
     visibleTopology,
   ]);
+
+  // 只更新高亮样式，不因指针经过而重算布局或连线路径。
+  const highlight = active ? hovered ?? focused : null;
+  const projected = useMemo(() => {
+    if (!highlight || !displayIds.has(highlight)) return { nodes: visibleNodes, edges: visibleEdges };
+    const adjacent = new Set([highlight]);
+    const edges = visibleEdges.map(edge => {
+      const match = edge.source === highlight || edge.target === highlight;
+      if (match) adjacent.add(edge.source).add(edge.target);
+      return { ...edge, className: `${edge.className} ${match ? "is-related" : "is-dimmed"}` };
+    });
+    const nodes = visibleNodes.map(node => ({ ...node,
+      className: node.id === highlight ? "is-highlighted" : adjacent.has(node.id) ? undefined : "is-dimmed",
+    }));
+    return { nodes, edges };
+  }, [highlight, displayIds, visibleEdges, visibleNodes]);
 
   const exportCanvasImage = useCallback(async () => {
     if (exportingImage || visibleNodes.length === 0) return;
@@ -1199,22 +1228,24 @@ export function CanvasView({
             type="button"
             className="human-message-status-heading"
             aria-expanded={!messagePanelCollapsed}
+            aria-controls="canvas-human-ledger"
             onClick={toggleMessagePanel}
           >
+            <ChatCircleIcon size={17} aria-hidden="true" />
             <strong>人工消息</strong>
             <span>{messagePage.total}{messagePage.truncated ? "+" : ""} 条</span>
             {messagePanelCollapsed ? <CaretDown size={12} /> : <CaretUp size={12} />}
           </button>
           {!messagePanelCollapsed && (
-            <div className="human-message-status-body">
-              <ol>{messagePage.items.slice(0, 5).map((message) => <li key={message.id} onClick={() => {
-                const humanNode = data.nodes.find((node) => node.id === message.human_node_id);
-                if (humanNode) setSelected(humanNode);
-              }}>
-                <span className={`is-${message.status}`} />
-                <p><strong>{message.target_kind === "hub" ? "Hub" : data.nodes.find((node) => node.id === message.target_node_id)?.title ?? "运行节点"}</strong><small>{message.body}</small></p>
-                <em className={`is-${message.status}`}>{humanMessageStatusLabel(message.status)}</em>
-              </li>)}</ol>
+            <div id="canvas-human-ledger" className="human-message-status-body">
+              <ol>{messagePage.items.slice(0, 5).map((message) => {
+                const node = data.nodes.find(item => item.id === message.human_node_id);
+                const target = message.target_kind === "hub" ? "Hub" : data.nodes.find(item => item.id === message.target_node_id)?.title ?? "运行节点";
+                const row = <><span className={`is-${message.status}`} aria-hidden="true" /><span className="ledger-row-copy"><strong>{target}</strong><small>{message.body}</small></span><em className={`is-${message.status}`}>{humanMessageStatusLabel(message.status)}</em></>;
+                return <li key={message.id}>
+                  {node ? <button type="button" className="ledger-row" onClick={() => setSelected(node)}>{row}</button> : <div className="ledger-row">{row}</div>}
+                </li>;
+              })}</ol>
               <p>“已注入会话”只代表传输完成；只有显式 ACK 才是“Agent 已确认”。</p>
             </div>
           )}
@@ -1232,7 +1263,7 @@ export function CanvasView({
             aria-expanded={broadcastLedgerOpen}
             aria-controls="canvas-broadcast-ledger"
           >
-            <Broadcast size={14} />
+            <Broadcast size={17} aria-hidden="true" />
             <span className="broadcast-status-panel-kicker">广播账本</span>
             <span className="broadcast-status-panel-count">
               {broadcastLedgerCountLabel(broadcastPage.total, broadcastPage.truncated)}
@@ -1259,7 +1290,7 @@ export function CanvasView({
                         <em className="broadcast-status-state" style={{ color: BROADCAST_STATUS_COLOR[item.delivery_status] }}>
                           {broadcastStatusLabel(item.delivery_status)}
                         </em>
-                        {item.attempt > 1 && <small>attempt ×{item.attempt}</small>}
+                        {item.attempt > 1 && <small>尝试 {item.attempt} 次</small>}
                       </div>
                     </li>
                   ))}
@@ -1273,9 +1304,13 @@ export function CanvasView({
         </div>
       )}
       <ReactFlow
-        className="h-full w-full"
-        nodes={visibleNodes}
-        edges={visibleEdges}
+        className={active && visibleNodes.length <= 80 ? "h-full w-full" : "h-full w-full is-static"}
+        nodes={projected.nodes}
+        edges={projected.edges}
+        onNodeMouseEnter={(_, node) => setHovered(node.id)}
+        onNodeMouseLeave={() => setHovered(null)}
+        onFocusCapture={event => setFocused(event.target.closest<HTMLElement>(".react-flow__node")?.dataset.id ?? null)}
+        onBlurCapture={() => setFocused(null)}
         nodeTypes={nodeTypes}
         edgeTypes={canvasEdgeTypes}
         defaultEdgeOptions={{ type: ORTHOGONAL_EDGE_TYPE }}

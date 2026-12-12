@@ -121,7 +121,7 @@ test("collapsed dock keeps 筛选节点 readable and cannot clip to export-only"
   assert.match(css, /\.canvas-filter-toggle \{[^}]*background:\s*var\(--panel-raised\)/);
   assert.match(css, /\.canvas-filter-toggle-label \{[^}]*flex:\s*none/);
   assert.match(css, /html\[data-color-scheme="light"\] \.canvas-filter-toggle-label/);
-  assert.match(css, /html\[data-color-scheme="light"\] \.canvas-filter-toggle \{[^}]*background:\s*#fbfaf8/);
+  assert.match(css, /html\[data-color-scheme="light"\] \.canvas-filter-toggle \{[^}]*background:\s*var\(--panel\)/);
   assert.match(css, /@media \(max-width:\s*639px\)[\s\S]*\.canvas-filter-toggle \{[^}]*min-height:\s*44px/);
 });
 

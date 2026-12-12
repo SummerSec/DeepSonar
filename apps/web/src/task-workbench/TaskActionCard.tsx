@@ -2,6 +2,20 @@ import { ArrowRight, LockSimple, LockSimpleOpen } from "@phosphor-icons/react";
 import { Link } from "react-router-dom";
 import type { TaskAction } from "./types";
 import { HumanRequestDetails } from "../HumanRequestDetails";
+import { STATUS_LABEL } from "../ui";
+
+const NEXT_STATE_LABEL: Record<string, string> = {
+  ...STATUS_LABEL,
+  reporting: "生成报告",
+  needs_confirmation: "待确认",
+};
+
+function formatEvidenceRef(ref: string): string {
+  const match = /^(finding|job|fact):([0-9a-f-]{8,})$/i.exec(ref);
+  if (!match) return ref;
+  const prefix = match[1].toLowerCase() === "finding" ? "发现" : match[1].toLowerCase() === "job" ? "运行" : "事实";
+  return `${prefix} #${match[2].slice(0, 8)}`;
+}
 
 const KIND_LABEL: Record<TaskAction["kind"], string> = {
   platform_blocker: "平台恢复待处理",
@@ -36,7 +50,10 @@ export function TaskActionCard({
           <span className="inline-flex items-center gap-1 font-mono text-[9px] text-[var(--badge-warn)]"><LockSimple size={10} />不可撤销</span>
         )}
       </div>
-      <h3 className="whitespace-pre-wrap break-words text-[13px] font-medium leading-6 text-[var(--text-strong)] [overflow-wrap:anywhere]">{action.title}</h3>
+      <div className="flex items-start justify-between gap-3">
+        <h3 className="whitespace-pre-wrap break-words text-[14px] font-semibold leading-6 text-[var(--text-strong)] [overflow-wrap:anywhere]">{action.title}</h3>
+        {!onOpen && action.href && <ArrowRight size={15} className="task-action-chevron mt-1 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
+      </div>
       {!action.human_request && <p className="text-[12px] leading-5 text-[var(--text-muted)]">{action.reason}</p>}
       {action.human_request && (
         <>
@@ -47,11 +64,15 @@ export function TaskActionCard({
         </>
       )}
       <p className="text-[12px] leading-5 text-[var(--text)]">影响：{action.impact}</p>
-      {action.evidence_refs.length > 0 && (
-        <p className="font-mono text-[10px] text-[var(--text-muted)]">证据 {action.evidence_refs.join(" · ")}</p>
-      )}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-        {!action.human_request && <span className="text-[11px] text-[var(--text-muted)]">完成后 → {action.next_state}</span>}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-[var(--text-muted)]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {!action.human_request && <span>完成后 → {NEXT_STATE_LABEL[action.next_state] ?? action.next_state}</span>}
+          {action.evidence_refs.length > 0 && (
+            <span className="font-mono text-[11px]" title={action.evidence_refs.join(" · ")}>
+              {action.evidence_refs.map(formatEvidenceRef).join(" · ")}
+            </span>
+          )}
+        </div>
         {onOpen && (
           <button
             type="button"

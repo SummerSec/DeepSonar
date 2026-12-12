@@ -46,12 +46,14 @@ test("distribution slices drop zeros and keep readable labels for light/dark cha
   assert.equal(periodHint(1, 4), "今日 1 · 近 7 日 4");
 });
 
-test("7-day trend bars scale against the busiest series, not a zero peak", () => {
+test("趋势按选中指标缩放，空序列不除以零", () => {
   const days = [
     { new_tasks: 0, completed_tasks: 2, new_findings: 1 },
     { new_tasks: 4, completed_tasks: 0, new_findings: 0 },
   ];
-  assert.equal(trendPeak(days), 4);
+  assert.equal(trendPeak(days, "new_tasks"), 4);
+  assert.equal(trendPeak(days, "completed_tasks"), 2);
+  assert.equal(trendPeak([], "new_findings"), 1);
   assert.equal(trendBarHeight(2, 4, 80), 40);
   assert.equal(trendBarHeight(0, 4, 80), 0);
   assert.equal(formatTrendDay("2026-08-19"), "8/19");

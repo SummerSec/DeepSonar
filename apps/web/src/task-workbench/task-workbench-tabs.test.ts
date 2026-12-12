@@ -87,7 +87,7 @@ test("#1057 工作台交互回归：徽标来源、横幅降噪、自驱标签�
   assert.doesNotMatch(header, /暂停会阻止该任务领取和派生新 Job/);
 
   // 选中视图要在窄屏滚进视野；空操作列不渲染，类型列在同名时不重复
-  assert.match(shell, /scrollIntoView\(\{ behavior: "smooth", inline: "center"/);
+  assert.match(shell, /scrollIntoView\(\{ behavior: reduceMotion \? "instant" : "smooth", inline: "center"/);
   assert.match(page, /jobRowHasActions && <th className=\{thCls\}>操作<\/th>/);
   assert.match(page, /j\.role_name !== j\.type/);
   // 操作列条件必须覆盖可重跑 Job，否则 failed/timeout/orphan 的「旧快照重跑」入口会消失

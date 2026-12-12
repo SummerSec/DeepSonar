@@ -1,17 +1,18 @@
-import type { DashboardPeriodCounts, DashboardTrendDay } from "./api";
+import { useState } from "react";
+import { motion } from "motion/react";
+import type { DashboardOverview, DashboardTrendDay } from "./api";
 import {
   donutSegments,
   formatTrendDay,
   stackedPercents,
-  trendBarHeight,
   trendPeak,
+  trendBarHeight,
   type DashboardSlice,
 } from "./dashboard-overview";
 
 const DONUT_SIZE = 132;
 const DONUT_RADIUS = 46;
 const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
-const TREND_HEIGHT = 88;
 
 function Legend({ slices, total }: { slices: readonly DashboardSlice[]; total: number }) {
   if (!slices.length) {
@@ -33,9 +34,11 @@ function Legend({ slices, total }: { slices: readonly DashboardSlice[]; total: n
 
 export function DistributionChart({
   title,
+  totalCount,
   slices,
 }: {
   title: string;
+  totalCount: number;
   slices: readonly DashboardSlice[];
 }) {
   const total = slices.reduce((sum, slice) => sum + slice.count, 0);
@@ -45,7 +48,7 @@ export function DistributionChart({
     <article className="dashboard-chart">
       <h3>{title}</h3>
       <div className="dashboard-chart-body">
-        <svg className="dashboard-donut" viewBox={`0 0 ${DONUT_SIZE} ${DONUT_SIZE}`} role="img" aria-label={`${title} ${total}`}>
+        <svg className="dashboard-donut" viewBox={`0 0 ${DONUT_SIZE} ${DONUT_SIZE}`} role="img" aria-label={`${title} ${totalCount}`}>
           <circle className="dashboard-donut-track" cx={DONUT_SIZE / 2} cy={DONUT_SIZE / 2} r={DONUT_RADIUS} />
           {segments.map((segment) => (
             <circle
@@ -58,7 +61,7 @@ export function DistributionChart({
               strokeDashoffset={segment.offset}
             />
           ))}
-          <text x="50%" y="48%" textAnchor="middle">{total}</text>
+          <text x="50%" y="48%" textAnchor="middle">{totalCount}</text>
           <text className="dashboard-donut-caption" x="50%" y="62%" textAnchor="middle">合计</text>
         </svg>
         <div className="dashboard-chart-side">
@@ -74,39 +77,50 @@ export function DistributionChart({
   );
 }
 
-export function TrendChart({ days }: { days: readonly DashboardTrendDay[] }) {
-  const peak = trendPeak(days);
-  const series: Array<{ key: keyof DashboardPeriodCounts; label: string; color: string }> = [
-    { key: "new_tasks", label: "新建任务", color: "#6fbbe8" },
-    { key: "completed_tasks", label: "完成任务", color: "#65e6b4" },
-    { key: "new_findings", label: "新增发现", color: "#ec8c5d" },
-  ];
-  return (
-    <article className="dashboard-chart dashboard-trend">
-      <div className="dashboard-trend-head">
-        <h3>近 7 日趋势</h3>
-        <ul>
-          {series.map((item) => (
-            <li key={item.key}><span className="dashboard-swatch" style={{ background: item.color }} />{item.label}</li>
-          ))}
-        </ul>
-      </div>
-      <div className="dashboard-trend-plot">
-        {days.map((day) => (
-          <div key={day.date} className="dashboard-trend-col">
-            <div className="dashboard-trend-bars">
-              {series.map((item) => (
-                <span
-                  key={item.key}
-                  title={`${item.label} ${day[item.key]}`}
-                  style={{ height: `${trendBarHeight(day[item.key], peak, TREND_HEIGHT)}px`, background: item.color }}
-                />
-              ))}
-            </div>
-            <small>{formatTrendDay(day.date)}</small>
-          </div>
-        ))}
-      </div>
-    </article>
-  );
+const series = [
+  ["new_tasks", "新建任务"], ["completed_tasks", "完成任务"], ["new_findings", "新增发现"],
+] as const;
+
+export function TrendChart({ days, periods }: { days: readonly DashboardTrendDay[]; periods: DashboardOverview["periods"] }) {
+  const [metric, setMetric] = useState<typeof series[number][0]>("new_tasks");
+  const [cursor, setCursor] = useState<string>();
+  const peak = trendPeak(days, metric);
+  const points = days.map((day, i) => ({
+    x: days.length === 1 ? 50 : 100 * i / (days.length - 1),
+    y: 92 - trendBarHeight(day[metric], peak, 80),
+    day,
+  }));
+  const current = points.find(point => point.day.date === cursor) ?? points.at(-1);
+  const path = points.map(({ x, y }, i) => {
+    if (!i) return `M ${x} ${y}`;
+    const previous = points[i - 1];
+    const mid = (previous.x + x) / 2;
+    return `C ${mid} ${previous.y}, ${mid} ${y}, ${x} ${y}`;
+  }).join(" ");
+  return <>
+    <h2>近 7 日趋势</h2>
+    <fieldset className="trend-measures" aria-label="趋势指标">
+      {series.map(([key, label]) => <button type="button" key={key} aria-pressed={metric === key} onClick={() => setMetric(key)}>
+        {metric === key && <motion.span className="selection-bed" layoutId="trend-mark" />}
+        <span>{label}</span><strong>{periods.last_7d[key]}</strong><small>今日 {periods.today[key]}</small>
+      </button>)}
+    </fieldset>
+    {current ? <div className="trend-plot">
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="trend-fill" x2="0" y2="1">
+          <stop stopColor="currentColor" stopOpacity=".25" /><stop offset="1" stopColor="currentColor" stopOpacity="0" />
+        </linearGradient></defs>
+        <path d={`${path} L100 100 L0 100 Z`} fill="url(#trend-fill)" />
+        <path d={path} fill="none" stroke="currentColor" vectorEffect="non-scaling-stroke" strokeWidth="2.5" />
+      </svg>
+      {points.map(({ day, x, y }) => <button type="button" key={day.date}
+        style={{ left: `${x}%`, top: `${y}%` }} aria-label={`${day.date}，${series.map(([key, label]) => label + day[key]).join("，")}`}
+        onBlur={() => setCursor(undefined)} onPointerLeave={() => setCursor(undefined)}
+        onFocus={() => setCursor(day.date)} onPointerEnter={() => setCursor(day.date)} onClick={() => setCursor(day.date)}
+        className={day === current.day ? "is-current" : ""}>
+        {day === current.day && <strong>{day[metric]}</strong>}
+      </button>)}
+      <div className="trend-dates">{days.map(day => <span key={day.date}>{formatTrendDay(day.date)}</span>)}</div>
+    </div> : <p>暂无趋势数据</p>}
+  </>;
 }

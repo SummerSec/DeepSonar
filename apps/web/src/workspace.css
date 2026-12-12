@@ -1,0 +1,133 @@
+/* 工作空间：内容保持实底，模糊仅用于覆盖内容的工具层。 */
+.app-frame {
+  --ui-radius: 18px;
+  background: var(--bg);
+  font-variant-numeric: tabular-nums;
+}
+.app-frame .app-stage, .app-frame .rail-core { background: transparent; }
+.app-frame .desktop-rail {
+  padding: 0;
+  border-right: 1px solid var(--line);
+  border-radius: 0 !important;
+  background: linear-gradient(145deg, var(--haze), var(--panel) 56%);
+}
+.rail-core .brand-lockup, .mobile-island .brand-lockup { border: 0; margin: 0; padding-inline: 6px; gap: 11px; }
+.rail-core .brand-lockup { min-height: 78px; }
+.app-frame .brand-lockup strong { color: var(--text); font: 650 19px/1.2 var(--font-sans); text-transform: none; letter-spacing: -.035em; }
+.app-frame .brand-lockup .brand-mark { background: none; border: 0; }
+.brand-mark svg { width: 34px; height: 34px; }
+.app-frame .app-nav .nav-copy strong { font-size: 1rem; }
+.app-frame .rail-user-logout { color: var(--text); height: 34px; width: 34px; }
+.app-frame .rail-user { flex-wrap: wrap; }
+.app-frame .rail-user.is-dev { font-size: 12px; justify-content: space-between; }
+.app-frame .is-collapsed .rail-user { justify-content: center; padding-inline: 0; }
+.app-frame .is-collapsed .rail-user-dot { display: none; }
+.app-frame .menu-trigger { border: 0; background: transparent; }
+.app-frame .mobile-search, .app-frame .command-trigger svg { color: var(--text); }
+.app-frame .menu-trigger span { background: var(--text); width: 21px; height: 2px; border-radius: 2px; }
+.brand-copy > span, .page-header .eyebrow { display: none; }
+.app-frame .command-trigger { color: var(--muted); background: var(--surface-tint-strong); border: 0; min-height: 38px; }
+.command-trigger span { font-size: 14px; }
+.command-trigger kbd, .command-input kbd { font-size: 12px; border-radius: 5px; }
+.app-frame .nav-group-label { color: var(--muted); font: 500 12px/1.5 var(--font-sans); padding: 14px 12px 5px; letter-spacing: 0; }
+.app-frame .app-nav .nav-item {
+  min-height: 44px;
+  margin-block: 1px;
+  padding-inline: 9px;
+  grid-template-columns: 30px 1fr;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  transform: none;
+}
+.app-frame .app-nav .nav-item:hover { background: var(--surface-tint); }
+.app-frame .app-nav .nav-item.is-active { color: var(--accent); }
+.app-frame .app-nav .nav-icon { background: none; color: var(--accent); border: 0; width: 28px; }
+.app-frame .app-nav .nav-item.is-active .selection-bed { background: rgb(var(--accent-rgb) / .13); }
+.app-frame .app-nav .nav-item.is-active :is(.nav-icon, .nav-copy) { color: var(--accent); }
+.app-frame .desktop-rail.is-collapsed .nav-item { grid-template-columns: 1fr; gap: 0; }
+.nav-item, .task-workbench-tabs button, .trend-measures button { position: relative; isolation: isolate; }
+.selection-bed { position: absolute; inset: 0; border-radius: inherit; background: rgb(var(--accent-rgb) / .13); z-index: -1; pointer-events: none; }
+.app-frame .rail-user, .app-frame .rail-status { margin: 0; border: 0; background: transparent; color: var(--muted); }
+.rail-status strong, .rail-status small { color: var(--muted); font: 400 12px/1.6 var(--font-sans); letter-spacing: 0; overflow-wrap: anywhere; }
+.app-frame .rail-collapse { min-width: 22px; height: 38px; background: var(--panel); box-shadow: none; color: var(--muted); }
+.appearance-toggle { display: grid; place-items: center; width: 38px; height: 38px; flex: none; border-radius: 12px; color: var(--text); cursor: pointer; }
+.appearance-toggle:hover { color: var(--accent); }
+.is-collapsed .appearance-toggle { margin-inline: auto; }
+.app-frame .page-header, .app-frame .section-heading { border: 0; padding: 0; }
+.app-frame .page-header h1, .overview-title h1 { margin: 0; color: var(--text); font-size: clamp(1.65rem, 2.5vw, 2.125rem); font-weight: 650; letter-spacing: -.025em; line-height: 1.25; }
+.app-frame .section-heading h2, .overview-page h2 { color: var(--text); font-size: 1.125rem; line-height: 1.45; font-weight: 600; }
+.app-frame .section-heading p, .app-frame .page-header p { color: var(--muted); font: 400 .875rem/1.5 var(--font-sans); letter-spacing: 0; }
+.app-frame .status-badge, .app-frame .severity-badge { border: none; font: 500 .75rem/1.4 var(--font-sans); }
+.app-frame .command-panel { border: 1px solid var(--line); box-shadow: 0 24px 72px rgb(0 0 0 / .22); }
+.app-frame .command-panel :is(small, em, footer), .app-frame .command-input input::placeholder { color: var(--muted); font: 400 12px/1.5 var(--font-sans); letter-spacing: 0; }
+.app-frame .command-results button.is-active { transform: none; color: var(--text); }
+.app-frame .command-layer { overflow: auto; }
+.app-frame .task-workbench-tabs { background: var(--surface-tint-strong); }
+.task-workbench-tabs button[aria-selected=true], .task-workbench-tabs button[aria-selected=true] span { color: var(--accent); }
+.task-workbench-tabs button { font-size: .875rem; }
+.task-workbench-tabs button:focus-visible { outline-offset: -2px; }
+.overview-page { max-width: 1560px; margin-inline: auto; padding-top: clamp(24px, 3vw, 48px); }
+.overview-title { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 30px; }
+.overview-title a, .overview-page .section-heading a { color: var(--accent); font-size: .875rem; }
+.overview-lead { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr); gap: 20px; }
+.overview-lead > * { min-width: 0; }
+.overview-lead > :only-child { grid-column: 1 / -1; }
+.overview-title .focus-jump { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--accent); }
+.overview-focus { scroll-margin-top: 16px; }
+.overview-activity { max-height: 440px; overflow-y: auto; }
+.overview-activity { align-self: start; padding: 20px 24px 8px; background: var(--panel-raised); border-radius: 22px; }
+.overview-activity h2 { margin-bottom: 6px; }
+.overview-activity > a { display: flex; align-items: center; gap: 10px; padding-block: 13px; border-bottom: 1px solid var(--line); }
+.overview-activity > a:last-child { border: none; }
+.overview-activity strong { font-size: .9375rem; font-weight: 550; }
+.overview-activity a:hover strong { color: var(--accent); }
+.overview-activity small, .overview-activity p, .trend-measures small, .trend-dates { color: var(--muted); font-size: .8125rem; }
+.overview-trend { align-self: start; padding: 12px 16px 4px 0; }
+.overview-activity > a::after { content: ""; width: 8px; height: 8px; border-top: 2px solid var(--muted); border-right: 2px solid var(--muted); transform: rotate(45deg); flex: none; }
+.trend-measures { display: flex; margin-block: 18px 26px; gap: 4px; }
+.trend-measures button { flex: 1; border-radius: 15px; text-align: left; padding: 12px clamp(10px, 1vw, 20px); cursor: pointer; font-size: .875rem; color: var(--muted); }
+.trend-measures button:hover { background: var(--surface-tint); }
+.trend-measures button[aria-pressed=true] { color: var(--accent); }
+.trend-measures strong { display: block; color: var(--text); font-size: clamp(1.75rem, 2.5vw, 2.5rem); font-weight: 550; line-height: 1.25; letter-spacing: -.025em; }
+.trend-plot { position: relative; height: clamp(150px, 14vw, 230px); margin: 34px 20px 42px; color: var(--glow); background: repeating-linear-gradient(0deg, var(--line) 0 1px, transparent 1px 33%); }
+.trend-plot svg { width: 100%; height: 100%; overflow: visible; }
+.trend-plot button { position: absolute; translate: -50% -50%; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; cursor: pointer; }
+.trend-plot button::after { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--panel); border: 2px solid currentColor; }
+.trend-plot button.is-current::after { background: currentColor; box-shadow: 0 0 0 5px rgb(var(--accent-rgb) / .15), 0 0 18px currentColor; }
+.trend-plot strong { position: absolute; bottom: 32px; color: var(--text); font-weight: 600; font-size: 14px; }
+.trend-dates { position: absolute; top: calc(100% + 8px); inset-inline: -18px; display: flex; justify-content: space-between; }
+.trend-dates span { width: 36px; text-align: center; white-space: nowrap; }
+.overview-focus, .overview-aggregate { margin: 32px 0 14px; }
+.overview-focus-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 12px; }
+.overview-focus-list > a { display: flex; }
+.overview-focus .task-action-card { width: 100%; justify-content: space-between; gap: 6px; padding: 16px 18px; background: var(--panel-raised); border-radius: 20px; border: 1px solid var(--line); transition: border-color 150ms var(--ease-decel), background-color 150ms var(--ease-decel); }
+.overview-focus a:hover .task-action-card { border-color: var(--line-strong); background: var(--surface-hover); }
+.overview-focus a:hover h3, .overview-focus a:hover .task-action-chevron { color: var(--accent); }
+.overview-focus .task-action-card .font-mono { font: 400 12px/1.5 var(--font-sans); overflow-wrap: anywhere; }
+@media (max-width: 960px) {
+  .overview-focus-list { grid-template-columns: minmax(0, 1fr); }
+}
+.overview-page .dashboard-chart { background: var(--panel); border-radius: var(--ui-radius); }
+.overview-page .dashboard-chart h3 { color: var(--text); font: 500 15px/1.5 var(--font-sans); }
+.overview-page .dashboard-chart-legend li { font: 400 13px/1.5 var(--font-sans); color: var(--muted); }
+@media (max-width: 1100px) {
+  .overview-lead { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .overview-title { margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }
+  .overview-trend { padding: 0; }
+  .overview-activity { padding: 16px 14px 4px; }
+  .trend-dates { font-size: .75rem; }
+  .trend-measures button { padding: 10px 7px; }
+  .trend-plot button { width: min(44px, 16%); }
+  .appearance { margin: 0; }
+  .overview-activity > a::after { display: none; }
+}
+@media (pointer: coarse) {
+  .appearance-toggle, .mobile-island button, .task-workbench-tabs button { min-width: 44px; min-height: 44px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .app-frame .deepsonar-reveal { animation: command-fade 160ms var(--ease-decel) both; animation-delay: 0ms !important; }
+  .app-frame .mobile-menu .nav-item { transition-delay: 0ms; }
+}
