@@ -63,7 +63,6 @@ ARCHITECTURE §8：harness 已收缩为「镜像定义 + Job-scoped HTTP API 控
 同一画布产生新 Fact/Finding 时，数据库 `NOTIFY` 唤醒调度器；调度器使用 `Agent.attach(...).sendMessage(...)` 给仍在运行的其他 Agent CLI 追加一条增量通知。首次 prompt 仍是完整任务，追加消息只携带提交后的新画布数据。
 
 Job 控制 API-only 契约冒烟：`pnpm --filter @deepsonar/scheduler exec tsx ../../agent-harness/test-control-api.ts`。
-画布增量消息冒烟（需本地 PostgreSQL）：`pnpm --filter @deepsonar/scheduler exec tsx ../../agent-harness/test-canvas-updates.ts`。
 
 ## CI P0 门禁（`.github/workflows/ci.yml`）
 

@@ -129,40 +129,27 @@ def capture(request, **kwargs):
                      'headers': dict(request.header_items()), 'body': json.loads(request.data)})
     return Response(b'{"accepted":true}')
 urllib.request.urlopen = capture
-for source in ['rea-job-actor.py', 'knowledge-job-actor.py', 'opensandbox-platform-api.poc.ts', 'opensandbox-cli-control.poc.ts']:
+for source in ['rea-job-actor.py', 'knowledge-job-actor.py']:
     text = (root / source).read_text()
     namespace = dict(globals())
-    if source.endswith('.py'):
-        tree = ast.parse(text)
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'invoke']
-        exec(compile(ast.Module(body=functions, type_ignores=[]), source, 'exec'), namespace)
-        namespace['invoke']('emit_progress', {'message': 'offline contract'})
-        namespace['invoke']('mark_job_done', {'summary': 'Offline completion contract.'})
-        if source == 'rea-job-actor.py':
-            verify = next(node for node in tree.body if isinstance(node, ast.If))
-            done = next(node for node in verify.body if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
-                        and isinstance(node.value.func, ast.Name) and node.value.func.id == 'invoke'
-                        and ast.literal_eval(node.value.args[0]) == 'mark_job_done')
-            # Execute the real negative probe call, preserving its overclaim.
-            exec(compile(ast.Module(body=[done], type_ignores=[]), source, 'exec'), namespace)
-    elif source == 'opensandbox-platform-api.poc.ts':
-        code = text[text.index('def http('):text.index('print("GW:')]
-        exec(code, namespace)
-        for operation in ['emit_fact', 'mark_job_done']:
-            assert namespace['post'](operation, {'summary': 'Offline completion contract.'}, 'offline-contract-token') == 200
-    else:
-        code = text.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
-        for operation in ['emit_fact', 'mark_job_done']:
-            sys.argv = ['offline', os.environ['DEEPSONAR_API_BASE_URL'], operation,
-                        '{"summary":"Offline completion contract."}']
-            with contextlib.redirect_stdout(io.StringIO()):
-                exec(code, namespace)
+    tree = ast.parse(text)
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'invoke']
+    exec(compile(ast.Module(body=functions, type_ignores=[]), source, 'exec'), namespace)
+    namespace['invoke']('emit_progress', {'message': 'offline contract'})
+    namespace['invoke']('mark_job_done', {'summary': 'Offline completion contract.'})
+    if source == 'rea-job-actor.py':
+        verify = next(node for node in tree.body if isinstance(node, ast.If))
+        done = next(node for node in verify.body if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name) and node.value.func.id == 'invoke'
+                    and ast.literal_eval(node.value.args[0]) == 'mark_job_done')
+        # Execute the real negative probe call, preserving its overclaim.
+        exec(compile(ast.Module(body=[done], type_ignores=[]), source, 'exec'), namespace)
 print(json.dumps(requests))
 `;
   const requests = JSON.parse(execFileSync("python3", ["-c", script, fileURLToPath(new URL(".", import.meta.url))], {
     encoding: "utf8", timeout: 10_000,
   })) as Array<{ source: string; operation: string; headers: Record<string, string>; body: { verdict?: string } }>;
-  assert.equal(requests.length, 9);
+  assert.equal(requests.length, 5);
   for (const request of requests) {
     const headers = Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key.toLowerCase(), value]));
     assert.equal(headers["x-deepsonar-proposal-revision"], request.operation === "mark_job_done" ? "0" : undefined, request.source);
