@@ -12,6 +12,7 @@ import {
   evaluateVulnologyGate,
   extractVulnologyRequest,
   formatVulnologyCorrectionHint,
+  hubVulnologySummary,
   profileRequiresVulnology,
 } from "./vulnology-gate.js";
 
@@ -42,9 +43,9 @@ function makePassingGate(): {
   return { gate, strategy };
 }
 
-test("vulnology gate: enabled and enforced by default; explicit enabled=false bypasses", async () => {
+test("vulnology gate: trial advisory mode enabled by default; explicit enabled=false bypasses", async () => {
   assert.equal(config.vulnology.enabled, true);
-  assert.equal(config.vulnology.enforce, true);
+  assert.equal(config.vulnology.enforce, false);
   assert.equal(config.vulnology.requireRequest, false);
 
   const { gate, strategy } = makePassingGate();
@@ -61,15 +62,19 @@ test("vulnology gate: enabled and enforced by default; explicit enabled=false by
     { enabled: false, enforce: true },
   );
   assert.equal(audit.status, "disabled");
+  assert.equal(audit.formal_verified, false);
   assert.equal(audit.blocking, false);
   assert.equal(strategy.ok, true);
   assert.equal(evidence.vulnology, undefined);
 });
 
-test("vulnology gate: missing request skips by default and blocks when requireRequest=true", async () => {
+test("vulnology gate: missing request records non-blocking status and hint by default; blocks when enforce+requireRequest", async () => {
   const defaultSkip = await evaluateVulnologyGate({ id: "f-1" }, []);
   assert.equal(defaultSkip.status, "skipped_no_request");
+  assert.equal(defaultSkip.mode, "advisory");
+  assert.equal(defaultSkip.formal_verified, false);
   assert.equal(defaultSkip.blocking, false);
+  assert.ok(defaultSkip.correction_hint && defaultSkip.correction_hint.includes("body_json.vulnology"));
 
   const { gate, strategy } = makePassingGate();
   const evidence = { review: [], test: [] };
@@ -246,9 +251,20 @@ test("vulnology gate: advisory mode attaches audit without blocking rejected ver
     },
   });
   assert.equal(audit.status, "rejected");
+  assert.equal(audit.mode, "advisory");
+  assert.equal(audit.formal_verified, false);
   assert.equal(audit.blocking, false);
   assert.equal(strategy.ok, true);
+  assert.ok(audit.reason && audit.reason.includes("CWE-362"));
+  assert.ok(strategy.advisory_missing.includes("vulnology:Witness.cannot_prove_safety_from_single_trace"));
+  assert.ok(strategy.reasons.some((r) => r.startsWith("vulnology_advisory:")));
+  assert.ok(strategy.reasons.some((r) => r.startsWith("vulnology_hint:")));
   assert.equal((evidence.vulnology as { rule?: string })?.rule, "CWE-362");
+  assert.equal((evidence.vulnology as { formal_verified?: boolean })?.formal_verified, false);
+  const hubView = hubVulnologySummary(evidence.vulnology);
+  assert.equal(hubView?.formal_verified, false);
+  assert.ok(typeof hubView?.reason === "string" && hubView.reason.includes("CWE-362"));
+  assert.ok(typeof hubView?.correction_hint === "string" && hubView.correction_hint.includes('expect="safe"'));
 });
 
 const ENV_BIN = (process.env.DEEPSONAR_VULNOLOGY_BIN ?? "").trim();
@@ -328,6 +344,8 @@ test(
         client,
       });
       assert.equal(liveAudit.status, "proved");
+      assert.equal(liveAudit.formal_verified, true);
+      assert.equal(liveAudit.mode, "enforce");
       assert.equal(liveAudit.blocking, false);
       assert.deepEqual(liveAudit.lifted_parents, ["CWE-77", "CWE-74"]);
       assert.equal(strategy.ok, true);
