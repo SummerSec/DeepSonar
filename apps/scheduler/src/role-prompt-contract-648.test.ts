@@ -313,3 +313,63 @@ test("规则文件标题按角色 kind 区分，普通角色保持 Worker", () =
   assert.match(instructionDocument({ ...base, role: "verify_finding", roleKind: "system" }), /^# DeepSonar 系统角色/);
   assert.match(instructionDocument({ ...base, roleKind: "role" }), /^# DeepSonar Worker/);
 });
+
+test("builtin role prompts stay aligned with current platform capabilities and drop hollow boilerplate", () => {
+  const seedStart = schemaSql.indexOf("INSERT INTO role_configs (role_id, agent_cli, instructions_markdown, runtime_image_key)");
+  const seedEnd = schemaSql.indexOf(") AS templates(name, instructions) ON templates.name = r.name", seedStart);
+  const rolePromptSeed = schemaSql.slice(seedStart, seedEnd);
+
+  // No hollow copy-pasted request_human boilerplate; test keeps concise prebuilt toolchain section.
+  assert.doesNotMatch(rolePromptSeed, /请确认是否能够提供本请求列明的测试条件/);
+  const testPrompt = seededRole("test");
+  assert.match(testPrompt, /### Runtime test 工具链纪律/);
+  assert.doesNotMatch(testPrompt, /SDKMAN|\.\/*mvnw/);
+  assert.ok(testPrompt.includes("sqlite3") && testPrompt.includes("socat"), "test prompt should reflect #1534 kali-minimal tools");
+  assert.ok(testPrompt.includes("vulnology"), "test prompt should guide #1553 formal evidence block");
+
+  // Hub aligns with #1554 CLI/Provider catalogs, dynamic role overrides, payload_file, verify_required=false, #1512 snapshots & blind review, #1553 vulnology, and #1543/#1558 optimistic lock & close gate.
+  const hub = seededRole("hub_reason");
+  for (const token of [
+    "list_available_agent_clis",
+    "list_available_providers",
+    "CLI × Provider × 镜像",
+    "role_prompt",
+    "role_definition",
+    "payload_file",
+    "verify_required=false",
+    "workspace_snapshot_id",
+    "source_baseline",
+    "build_and_index_cache",
+    "analysis_context",
+    "盲审隔离",
+    "vulnology",
+    "hub_decision_revision",
+    "expected_revision",
+    "hub_decision_revision_conflict",
+    "active_attempt",
+    "unsettled_effect",
+    "completion_recovery",
+    "tool_quiet",
+  ]) {
+    assert.ok(hub.includes(token), `hub_reason prompt missing ${token}`);
+  }
+
+  // Review aligns with #1512 blind review isolation and #1553 vulnology formal evidence block.
+  const review = seededRole("review");
+  assert.ok(review.includes("analysis_context"), "review prompt should state blind-review exclusion");
+  assert.ok(review.includes("vulnology"), "review prompt should guide #1553 formal evidence block");
+
+  // Verify aligns with #1553 Vulnology formal gate (blocking vs advisory).
+  const verify = seededRole("verify");
+  for (const token of ["vulnology", "blocking=true", "vulnology:<failed_gate>", "correction_hint", "blocking=false"]) {
+    assert.ok(verify.includes(token), `verify prompt missing ${token}`);
+  }
+
+  // Explore & Audit prefer mounted read-only workspace snapshots and shared assets before re-cloning.
+  for (const name of ["explore", "audit"] as const) {
+    const prompt = seededRole(name);
+    assert.ok(prompt.includes("source_baseline"), `${name} prompt missing source_baseline`);
+    assert.ok(prompt.includes("list_shared_assets"), `${name} prompt missing list_shared_assets`);
+    assert.ok(prompt.includes("publish_workspace_snapshot"), `${name} prompt missing publish_workspace_snapshot`);
+  }
+});
