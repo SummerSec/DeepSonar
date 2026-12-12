@@ -27,7 +27,7 @@ import { accumulateDispatchCounts, dispatchSkipReason, type DispatchCandidate, t
 import { assertPiSnapshotLaunchSelection } from "./provider-settings.js";
 import { sql } from "./db.js";
 import { buildJobSharedAssetCatalog, materializeSharedAssetBlob, SHARED_ASSETS_READONLY_ROOT } from "./domains/shared-assets/index.js";
-import { prepareWorkspaceSnapshotMountForJob } from "./domains/workspace-snapshots/index.js";
+import { prepareWorkspaceSnapshotMountsForJob } from "./domains/workspace-snapshots/index.js";
 import { executeReal, preparePlatformCapability, type PreparedPlatformCapability } from "./executor-real.js";
 import { inc } from "./metrics.js";
 import { runner, sharedAssetsVolumeManager, workspaceSnapshotVolumeManager } from "./runtime.js";
@@ -1116,9 +1116,9 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
       });
     }
     await sharedAssetsPreparation?.assertCurrent();
-    const workspaceSnapshotMount = useReal
-      ? await prepareWorkspaceSnapshotMountForJob({ projectId: job.project_id as string, canvasId: (job.canvas_id as string | null) ?? null, snapshot, volumeManager: workspaceSnapshotVolumeManager })
-      : undefined;
+    const workspaceSnapshotMounts = useReal
+      ? await prepareWorkspaceSnapshotMountsForJob({ projectId: job.project_id as string, canvasId: (job.canvas_id as string | null) ?? null, snapshot, volumeManager: workspaceSnapshotVolumeManager })
+      : [];
     if (useReal && !nativeStatus) {
       // For asset-bearing Jobs the old cleanup must finish before minting new
       // credentials. Authentication stays disabled until running; plaintext is
@@ -1180,7 +1180,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         expectedRuntimeManual: snapshot.runtime_image.manual ?? undefined,
         expectedRuntimeImageKey: snapshot.runtime_image.image_key,
         sharedAssetsMount: sharedAssetsVolumeName ? { volumeName: sharedAssetsVolumeName } : undefined,
-        workspaceSnapshotMount,
+        workspaceSnapshotMounts: workspaceSnapshotMounts.length > 0 ? workspaceSnapshotMounts : undefined,
         // Job 快照是运行时资源的唯一权威；这里不读取可变服务配置，保证
         // pending/running Job 的执行仍可复现。
         limits: snapshot.sandbox_limits,
@@ -1224,9 +1224,6 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         const provisionStarted = Date.now();
         try {
           await sharedAssetsPreparation?.assertCurrent();
-    const workspaceSnapshotMount = useReal
-      ? await prepareWorkspaceSnapshotMountForJob({ projectId: job.project_id as string, canvasId: (job.canvas_id as string | null) ?? null, snapshot, volumeManager: workspaceSnapshotVolumeManager })
-      : undefined;
           if (provider === "opensandbox") assertOpenSandboxCreateAdmission(createProbe);
           provisionAttempted = true;
           handle = await withProvisionTimeout(

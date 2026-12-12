@@ -1,7 +1,8 @@
 import {
-  SOURCE_BASELINE_MOUNT_PATH,
   WORKSPACE_SNAPSHOT_KINDS,
+  WORKSPACE_SNAPSHOT_MOUNT_PATHS,
   type WorkspaceSnapshotKind,
+  type WorkspaceSnapshotOrigin,
   type WorkspaceSnapshotStatus,
 } from "@deepsonar/shared-types";
 
@@ -42,41 +43,53 @@ export function isSupportedWorkspaceSnapshotKind(kind: string): kind is Workspac
 }
 
 /**
- * 角色边界硬门（#1512 / #399）：
- * - 首切片全局只开放 `source_baseline`；
- * - `review` / `verify` 独立复核角色永不得读取 maker 主观笔记（如未来的 `analysis_context`）。
+ * 角色与来源边界硬门（#1512 / #399）：
+ * - 开放三类只读快照：`source_baseline`、`build_and_index_cache`、`analysis_context`；
+ * - 独立复核角色（`review` / `verify` / `verify_finding` / `system`）永远禁止读取 `analysis_context` 主观笔记；
+ * - 独立复核角色对 `build_and_index_cache` 仅允许受控预处理来源（`human` / `system`），禁止继承 maker（`agent`）产出的缓存。
  */
 export function assertWorkspaceSnapshotAllowedForRole(
   roleKind: string,
   roleName: string,
   snapshotKind: string,
+  origin?: WorkspaceSnapshotOrigin | null,
 ): WorkspaceSnapshotKind {
   if (!isSupportedWorkspaceSnapshotKind(snapshotKind)) {
     throw new WorkspaceSnapshotError(
       "workspace_snapshot_kind_unsupported",
-      `工作区快照类别 ${snapshotKind} 当前未开放；首切片仅允许只读 source_baseline。`,
+      `工作区快照类别 ${snapshotKind} 不受支持；仅允许 source_baseline、build_and_index_cache 或 analysis_context。`,
       { statusCode: 400, retryable: true, path: "kind" },
     );
   }
   const independentReviewer =
     roleKind === "system" || roleName === "verify" || roleName === "verify_finding" || roleName === "review";
-  if (independentReviewer && snapshotKind !== "source_baseline") {
-    throw new WorkspaceSnapshotError(
-      "workspace_snapshot_role_forbidden",
-      `角色 ${roleName} 仅允许只读挂载 source_baseline，禁止继承非基线快照。`,
-      { statusCode: 403, retryable: false, path: "kind" },
-    );
+  if (independentReviewer) {
+    if (snapshotKind === "analysis_context") {
+      throw new WorkspaceSnapshotError(
+        "workspace_snapshot_role_forbidden",
+        `角色 ${roleName} 保持独立复核边界，禁止挂载 maker 产出的 analysis_context 主观笔记。`,
+        { statusCode: 403, retryable: false, path: "kind" },
+      );
+    }
+    if (snapshotKind === "build_and_index_cache" && origin !== "human" && origin !== "system") {
+      throw new WorkspaceSnapshotError(
+        "workspace_snapshot_cache_provenance_forbidden",
+        `角色 ${roleName} 禁止挂载非受控预处理（agent）产出的 build_and_index_cache；请仅继承 source_baseline 或由 human/system 预置的只读缓存。`,
+        { statusCode: 403, retryable: false, path: "kind" },
+      );
+    }
   }
   return snapshotKind;
 }
 
-export function mountPathForWorkspaceSnapshot(kind: WorkspaceSnapshotKind): typeof SOURCE_BASELINE_MOUNT_PATH {
-  if (kind !== "source_baseline") {
-    throw new WorkspaceSnapshotError("workspace_snapshot_kind_unsupported", "仅支持 source_baseline 挂载路径", {
+export function mountPathForWorkspaceSnapshot(kind: WorkspaceSnapshotKind): string {
+  const target = WORKSPACE_SNAPSHOT_MOUNT_PATHS[kind];
+  if (!target) {
+    throw new WorkspaceSnapshotError("workspace_snapshot_kind_unsupported", `不支持的工作区快照类别：${String(kind)}`, {
       statusCode: 400,
     });
   }
-  return SOURCE_BASELINE_MOUNT_PATH;
+  return target;
 }
 
 /** 规范化归档内相对路径，严防路径穿越、绝对路径、控制字符与超深度。 */

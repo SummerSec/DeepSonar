@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import {
   PublishWorkspaceSnapshotPayload,
-  SOURCE_BASELINE_MOUNT_PATH,
   WORKSPACE_SNAPSHOT_CATALOG_PATH,
   WorkspaceSnapshotFrozenRef,
   type WorkspaceSnapshotFrozenRef as FrozenRef,
@@ -22,10 +21,14 @@ import {
   materializeWorkspaceSnapshotArchiveLocal,
   publicWorkspaceSnapshotView,
   publishWorkspaceSnapshot,
-  workspaceSnapshotLimitsFromConfig,
+  workspaceSnapshotLimitsForKind,
 } from "./application.js";
-import { cleanupWorkspaceSnapshotVolume, withWorkspaceSnapshotMountLock } from "./lifecycle.js";
-import { WorkspaceSnapshotError } from "./policy.js";
+import {
+  cleanupWorkspaceSnapshotVolume,
+  reapInactiveWorkspaceSnapshotsAndBlobs,
+  withWorkspaceSnapshotMountLock,
+} from "./lifecycle.js";
+import { mountPathForWorkspaceSnapshot, WorkspaceSnapshotError } from "./policy.js";
 
 /** 从冻结 Job 快照解析只读 source_baseline 引用（不读取可变数据库最新列表）。 */
 export function frozenWorkspaceSnapshotsFromSnapshot(snapshot: unknown): FrozenRef[] {
@@ -36,69 +39,75 @@ export function frozenWorkspaceSnapshotsFromSnapshot(snapshot: unknown): FrozenR
 }
 
 /**
- * Provision 期物化只读工作区快照卷：
- * - 持快照级 PG session advisory lock 重验 status === 'active' 与 content_sha256；
+ * Provision 期物化所有冻结的只读工作区快照卷（最多每类 1 卷：source_baseline / build_and_index_cache / analysis_context）：
+ * - 对每个快照持独立 PG session advisory lock 重验 status === 'active' 与 content_sha256；
  * - 复用或安全解包构建只读卷，撤销后的快照立即 fail closed，不交付新字节。
  */
-export async function prepareWorkspaceSnapshotMountForJob(input: {
+export async function prepareWorkspaceSnapshotMountsForJob(input: {
   projectId: string;
   canvasId: string | null;
   snapshot: unknown;
   volumeManager: WorkspaceSnapshotVolumeManager;
-}): Promise<WorkspaceSnapshotMount | undefined> {
+}): Promise<WorkspaceSnapshotMount[]> {
   const refs = frozenWorkspaceSnapshotsFromSnapshot(input.snapshot);
-  const baseline = refs.find((ref) => ref.kind === "source_baseline");
-  if (!baseline) return undefined;
-  if (!input.canvasId || baseline.project_id !== input.projectId || baseline.canvas_id !== input.canvasId) {
-    throw new WorkspaceSnapshotError(
-      "workspace_snapshot_canvas_scope_forbidden",
-      "Job 冻结的工作区快照与当前项目或 Canvas 不一致。",
-      { statusCode: 403 },
+  if (refs.length === 0) return [];
+  const mounts: WorkspaceSnapshotMount[] = [];
+
+  for (const ref of refs) {
+    if (!input.canvasId || ref.project_id !== input.projectId || ref.canvas_id !== input.canvasId) {
+      throw new WorkspaceSnapshotError(
+        "workspace_snapshot_canvas_scope_forbidden",
+        "Job 冻结的工作区快照与当前项目或 Canvas 不一致。",
+        { statusCode: 403 },
+      );
+    }
+    const record = await authorizeCanvasWorkspaceSnapshotAccess(sql, {
+      projectId: input.projectId,
+      canvasId: input.canvasId,
+      snapshotId: ref.snapshot_id,
+      mode: "provision",
+      expectedSha256: ref.content_sha256,
+    });
+    const limits = workspaceSnapshotLimitsForKind(ref.kind);
+
+    const prepared = await withWorkspaceSnapshotMountLock(
+      ref.snapshot_id,
+      ref.content_sha256,
+      async ({ assertActive, recordAllocation }) =>
+        input.volumeManager.ensurePrepared({
+          snapshotId: ref.snapshot_id,
+          contentSha256: ref.content_sha256,
+          assertActive,
+          recordAllocation,
+          prepareStagingDir: async () => {
+            const localArchivePath = await materializeWorkspaceSnapshotArchiveLocal(record.blob_uri);
+            const { readFile } = await import("node:fs/promises");
+            const archiveBytes = await readFile(localArchivePath);
+            const stagingDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-ws-snap-stage-"));
+            try {
+              await inspectAndNormalizeWorkspaceSnapshotArchive(archiveBytes, limits, {
+                expectedContentSha256: ref.content_sha256,
+                extractToDir: stagingDir,
+              });
+              return stagingDir;
+            } catch (error) {
+              await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+              throw error;
+            }
+          },
+        }),
     );
+
+    mounts.push({
+      volumeName: prepared.volumeName,
+      snapshotId: ref.snapshot_id,
+      kind: ref.kind,
+      contentSha256: ref.content_sha256,
+      mountPath: mountPathForWorkspaceSnapshot(ref.kind),
+    });
   }
-  const record = await authorizeCanvasWorkspaceSnapshotAccess(sql, {
-    projectId: input.projectId,
-    canvasId: input.canvasId,
-    snapshotId: baseline.snapshot_id,
-    mode: "provision",
-    expectedSha256: baseline.content_sha256,
-  });
-  const limits = workspaceSnapshotLimitsFromConfig();
 
-  const prepared = await withWorkspaceSnapshotMountLock(
-    baseline.snapshot_id,
-    baseline.content_sha256,
-    async ({ assertActive, recordAllocation }) =>
-      input.volumeManager.ensurePrepared({
-        snapshotId: baseline.snapshot_id,
-        contentSha256: baseline.content_sha256,
-        assertActive,
-        recordAllocation,
-        prepareStagingDir: async () => {
-          const localArchivePath = await materializeWorkspaceSnapshotArchiveLocal(record.blob_uri);
-          const { readFile } = await import("node:fs/promises");
-          const archiveBytes = await readFile(localArchivePath);
-          const stagingDir = await mkdtemp(path.join(os.tmpdir(), "deepsonar-ws-snap-stage-"));
-          try {
-            await inspectAndNormalizeWorkspaceSnapshotArchive(archiveBytes, limits, {
-              expectedContentSha256: baseline.content_sha256,
-              extractToDir: stagingDir,
-            });
-            return stagingDir;
-          } catch (error) {
-            await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
-            throw error;
-          }
-        },
-      }),
-  );
-
-  return {
-    volumeName: prepared.volumeName,
-    snapshotId: baseline.snapshot_id,
-    contentSha256: baseline.content_sha256,
-    mountPath: SOURCE_BASELINE_MOUNT_PATH,
-  };
+  return mounts;
 }
 
 /** 构造注入沙箱的无密钥清单文件与只读提示（保持 executor-real.ts 简洁）。 */
@@ -109,13 +118,15 @@ export function buildWorkspaceSnapshotSandboxExtras(snapshot: unknown): {
   const refs = frozenWorkspaceSnapshotsFromSnapshot(snapshot);
   if (refs.length === 0) return { files: {}, promptSuffix: "" };
   const catalog = buildJobWorkspaceSnapshotCatalog(refs);
-  const baseline = refs[0]!;
+  const summaryLines = refs
+    .map((ref) => `- ${ref.kind} v${ref.snapshot_version}（sha256=${ref.content_sha256.slice(0, 16)}…）→ ${ref.mount_path}`)
+    .join("\n");
   return {
     files: {
       [WORKSPACE_SNAPSHOT_CATALOG_PATH]: `${JSON.stringify(catalog, null, 2)}\n`,
     },
     promptSuffix:
-      `\n\n本 Job 已冻结只读工作区基线 source_baseline v${baseline.snapshot_version}（sha256=${baseline.content_sha256.slice(0, 16)}…），预挂载到 ${baseline.mount_path}（只读，不含对象存储凭据，详见 ${WORKSPACE_SNAPSHOT_CATALOG_PATH}）。请优先读取该基线或复制到 /workspace，禁止修改只读挂载目录；该快照仅作输入上下文，不构成 Fact/Artifact/Finding，也不替代 Verify 硬门。`,
+      `\n\n本 Job 已冻结以下只读工作区快照（只读挂载，不含对象存储凭据，完整清单见 ${WORKSPACE_SNAPSHOT_CATALOG_PATH}）：\n${summaryLines}\n请优先直接读取已挂载的基线、构建缓存或分析笔记（需要修改时复制到 /workspace），禁止修改只读挂载目录；所有快照仅作工作上下文，不构成 Fact/Artifact/Finding，也不替代 Verify 硬门。`,
   };
 }
 
@@ -171,7 +182,7 @@ export async function executeAgentPublishWorkspaceSnapshot(input: {
   const payload = parsed.data;
   const relDir = payload.source_dir.replace(/^\/+|\/+$/gu, "");
   const absDir = `/workspace/${relDir}`;
-  const limits = workspaceSnapshotLimitsFromConfig();
+  const limits = workspaceSnapshotLimitsForKind(payload.kind);
 
   // 先在沙箱只读枚举目录内全部条目类型（-H/-L 均不启用，绝不跟随 symlink）。
   const escapedDir = `'${absDir.replaceAll("'", "'\\''")}'`;
@@ -271,6 +282,8 @@ export async function executeAgentPublishWorkspaceSnapshot(input: {
       sandboxId: input.sandboxId,
       sourceRevision: payload.source_revision,
       repoRef: payload.repo_ref,
+      toolchainDigest: payload.toolchain_digest,
+      toolVersion: payload.tool_version,
       labels: payload.labels,
       managedSecrets: input.managedSecrets,
       limits,
@@ -281,27 +294,44 @@ export async function executeAgentPublishWorkspaceSnapshot(input: {
   }
 }
 
-/** Reaper / 启动对账：按双门规则安全清扫非活跃或已撤销的工作区快照只读卷。 */
+/** Reaper / 启动对账：按双门规则清扫非活跃只读卷，并执行无引用元数据与 CAS blob GC。 */
 export async function reapOrphanWorkspaceSnapshotVolumes(
   volumeManager: WorkspaceSnapshotVolumeManager,
-): Promise<{ removed: number; skippedActive: number; skippedConflict: number; untracked: number }> {
+): Promise<{
+  removed: number;
+  skippedActive: number;
+  skippedConflict: number;
+  untracked: number;
+  purgedSnapshots: number;
+  reclaimedBlobs: number;
+  blobDeleteFailures: number;
+}> {
   const volumes = await volumeManager.listManaged();
   let removed = 0;
   let skippedActive = 0;
   let skippedConflict = 0;
   let untracked = 0;
+  const liveVolumeSnapshotIds = new Set<string>();
 
   for (const vol of volumes) {
     // 仅清理状态已非 active 或已无本地记录的卷；active 且有缓存价值的卷留给同 Canvas 并发复用。
     const [row] = await sql`SELECT status FROM canvas_workspace_snapshots WHERE id = ${vol.snapshotId}`;
-    if (row && row.status === "active") continue;
+    if (row && row.status === "active") {
+      liveVolumeSnapshotIds.add(vol.snapshotId.toLowerCase());
+      continue;
+    }
     const outcome = await cleanupWorkspaceSnapshotVolume(vol, (assertPermitted) =>
       volumeManager.removeVolume(vol, assertPermitted),
     );
-    if (outcome === "removed") removed += 1;
-    else if (outcome === "skipped_active_refs") skippedActive += 1;
-    else if (outcome === "skipped_conflict") skippedConflict += 1;
-    else untracked += 1;
+    if (outcome === "removed") {
+      removed += 1;
+    } else {
+      liveVolumeSnapshotIds.add(vol.snapshotId.toLowerCase());
+      if (outcome === "skipped_active_refs") skippedActive += 1;
+      else if (outcome === "skipped_conflict") skippedConflict += 1;
+      else untracked += 1;
+    }
   }
-  return { removed, skippedActive, skippedConflict, untracked };
+  const gc = await reapInactiveWorkspaceSnapshotsAndBlobs({ liveVolumeSnapshotIds });
+  return { removed, skippedActive, skippedConflict, untracked, ...gc };
 }

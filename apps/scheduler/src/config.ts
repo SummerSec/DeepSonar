@@ -560,11 +560,59 @@ export const config = {
       512 * 1024 * 1024,
       4 * 1024 * 1024 * 1024,
     ),
+    /** 单个 build_and_index_cache 归档字节上限（默认 256 MiB）。 */
+    cacheMaxArchiveBytes: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_CACHE_MAX_ARCHIVE_BYTES",
+      256 * 1024 * 1024,
+      2 * 1024 * 1024 * 1024,
+    ),
+    /** 单个 build_and_index_cache 解压后总字节上限（默认 1 GiB）。 */
+    cacheMaxUnpackedBytes: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_CACHE_MAX_UNPACKED_BYTES",
+      1024 * 1024 * 1024,
+      8 * 1024 * 1024 * 1024,
+    ),
+    /** 单个 build_and_index_cache 最大文件条目数（默认 50,000）。 */
+    cacheMaxFileCount: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_CACHE_MAX_FILE_COUNT",
+      50_000,
+      250_000,
+    ),
+    /** 单个 analysis_context 归档字节上限（默认 32 MiB）。 */
+    contextMaxArchiveBytes: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_CONTEXT_MAX_ARCHIVE_BYTES",
+      32 * 1024 * 1024,
+      128 * 1024 * 1024,
+    ),
+    /** 单个 analysis_context 解压后总字节上限（默认 64 MiB）。 */
+    contextMaxUnpackedBytes: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_CONTEXT_MAX_UNPACKED_BYTES",
+      64 * 1024 * 1024,
+      256 * 1024 * 1024,
+    ),
+    /** 单个 analysis_context 最大文件条目数（默认 2,000）。 */
+    contextMaxFileCount: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_CONTEXT_MAX_FILE_COUNT",
+      2_000,
+      20_000,
+    ),
     /** 单 Canvas 所有工作区快照累计归档配额（默认 512 MiB）。 */
     canvasQuotaBytes: boundedInt(
       "DEEPSONAR_WORKSPACE_SNAPSHOT_CANVAS_QUOTA_BYTES",
       512 * 1024 * 1024,
       8 * 1024 * 1024 * 1024,
+    ),
+    /** 单 Canvas 每个类别最大快照版本数上限（默认 50）。 */
+    maxVersionsPerKind: boundedInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_MAX_VERSIONS_PER_KIND",
+      50,
+      500,
+    ),
+    /** 无引用归档/撤销快照元数据及 CAS blob 的保留宽限小时数（默认 24 小时）。 */
+    inactiveBlobRetentionHours: boundedNonNegativeInt(
+      "DEEPSONAR_WORKSPACE_SNAPSHOT_INACTIVE_RETENTION_HOURS",
+      24,
+      365 * 24,
     ),
     /** 单快照最大文件条目数（默认 20,000）。 */
     maxFileCount: boundedInt(

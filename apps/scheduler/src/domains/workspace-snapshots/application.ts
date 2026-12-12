@@ -1,5 +1,8 @@
 import {
+  ANALYSIS_CONTEXT_MOUNT_PATH,
+  BUILD_AND_INDEX_CACHE_MOUNT_PATH,
   SOURCE_BASELINE_MOUNT_PATH,
+  WORKSPACE_SNAPSHOT_MOUNT_PATHS,
   WORKSPACE_SNAPSHOT_MOUNT_ROOT,
   WorkspaceSnapshotFrozenRef,
   type WorkspaceSnapshotKind,
@@ -54,7 +57,25 @@ export interface WorkspaceSnapshotRecord {
   created_at: string;
 }
 
-export function workspaceSnapshotLimitsFromConfig(): WorkspaceSnapshotLimits {
+export function workspaceSnapshotLimitsForKind(kind: WorkspaceSnapshotKind = "source_baseline"): WorkspaceSnapshotLimits {
+  if (kind === "build_and_index_cache") {
+    return {
+      maxArchiveBytes: config.workspaceSnapshots.cacheMaxArchiveBytes,
+      maxUnpackedBytes: config.workspaceSnapshots.cacheMaxUnpackedBytes,
+      maxFileCount: config.workspaceSnapshots.cacheMaxFileCount,
+      maxPathDepth: config.workspaceSnapshots.maxPathDepth,
+      maxCompressionRatio: config.workspaceSnapshots.maxCompressionRatio,
+    };
+  }
+  if (kind === "analysis_context") {
+    return {
+      maxArchiveBytes: config.workspaceSnapshots.contextMaxArchiveBytes,
+      maxUnpackedBytes: config.workspaceSnapshots.contextMaxUnpackedBytes,
+      maxFileCount: config.workspaceSnapshots.contextMaxFileCount,
+      maxPathDepth: config.workspaceSnapshots.maxPathDepth,
+      maxCompressionRatio: config.workspaceSnapshots.maxCompressionRatio,
+    };
+  }
   return {
     maxArchiveBytes: config.workspaceSnapshots.maxArchiveBytes,
     maxUnpackedBytes: config.workspaceSnapshots.maxUnpackedBytes,
@@ -62,6 +83,10 @@ export function workspaceSnapshotLimitsFromConfig(): WorkspaceSnapshotLimits {
     maxPathDepth: config.workspaceSnapshots.maxPathDepth,
     maxCompressionRatio: config.workspaceSnapshots.maxCompressionRatio,
   };
+}
+
+export function workspaceSnapshotLimitsFromConfig(kind: WorkspaceSnapshotKind = "source_baseline"): WorkspaceSnapshotLimits {
+  return workspaceSnapshotLimitsForKind(kind);
 }
 
 function toRecord(row: Record<string, unknown>): WorkspaceSnapshotRecord {
@@ -108,10 +133,13 @@ export type PublishWorkspaceSnapshotInput = {
   actor: string;
   sourceRevision?: string;
   repoRef?: string;
+  toolchainDigest?: string;
+  toolVersion?: string;
   labels?: Record<string, string>;
   managedSecrets?: readonly string[];
   limits?: WorkspaceSnapshotLimits;
   canvasQuotaBytes?: number;
+  maxVersionsPerKind?: number;
 } & (
   | { origin: "agent"; jobId: string; attemptId: string; sandboxId: string }
   | { origin: "human" | "system"; jobId?: string | null; attemptId?: never; sandboxId?: never }
@@ -191,19 +219,31 @@ async function persistInspectedWorkspaceSnapshot(
 
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`workspace-snapshots:${input.canvasId}`}, 0))`;
 
-    const [usage] = await tx`
-      SELECT COALESCE(SUM(b.archive_bytes), 0)::bigint AS bytes,
-             COALESCE(MAX(s.snapshot_version), 0)::int AS max_version
+    const [canvasUsage] = await tx`
+      SELECT COALESCE(SUM(b.archive_bytes), 0)::bigint AS bytes
         FROM canvas_workspace_snapshots s
         JOIN workspace_snapshot_blobs b ON b.content_sha256 = s.content_sha256
+       WHERE s.canvas_id = ${input.canvasId}`;
+    const [kindUsage] = await tx`
+      SELECT COUNT(*)::int AS version_count,
+             COALESCE(MAX(s.snapshot_version), 0)::int AS max_version
+        FROM canvas_workspace_snapshots s
        WHERE s.canvas_id = ${input.canvasId}
          AND s.kind = ${kind}`;
-    const usedBytes = Number(usage?.bytes ?? 0);
+    const usedBytes = Number(canvasUsage?.bytes ?? 0);
     if (usedBytes + inspected.archiveBytes.byteLength > canvasQuota) {
       throw new WorkspaceSnapshotError(
         "workspace_snapshot_canvas_quota_exceeded",
         `Canvas 工作区快照配额超限（上限 ${canvasQuota} 字节）。`,
         { statusCode: 413, retryable: true, path: "source_dir" },
+      );
+    }
+    const maxVersions = input.maxVersionsPerKind ?? config.workspaceSnapshots.maxVersionsPerKind;
+    if (Number(kindUsage?.version_count ?? 0) >= maxVersions) {
+      throw new WorkspaceSnapshotError(
+        "workspace_snapshot_version_limit_exceeded",
+        `Canvas 类别 ${kind} 工作区快照版本数已达上限（${maxVersions}），请先归档或清理历史快照。`,
+        { statusCode: 413, retryable: true, path: "kind" },
       );
     }
 
@@ -223,10 +263,12 @@ async function persistInspectedWorkspaceSnapshot(
         ${blobUri}
       ) ON CONFLICT (content_sha256) DO NOTHING`;
 
-    const nextVersion = Number(usage?.max_version ?? 0) + 1;
+    const nextVersion = Number(kindUsage?.max_version ?? 0) + 1;
     const sourceMeta = {
       ...(input.sourceRevision ? { source_revision: input.sourceRevision } : {}),
       ...(input.repoRef ? { repo_ref: input.repoRef } : {}),
+      ...(input.toolchainDigest ? { toolchain_digest: input.toolchainDigest } : {}),
+      ...(input.toolVersion ? { tool_version: input.toolVersion } : {}),
       ...(input.origin === "agent" ? { published_by_attempt_id: input.attemptId } : {}),
     };
 
@@ -273,8 +315,8 @@ async function persistInspectedWorkspaceSnapshot(
 }
 
 export async function publishWorkspaceSnapshot(input: PublishWorkspaceSnapshotInput): Promise<WorkspaceSnapshotRecord> {
-  const kind = assertWorkspaceSnapshotAllowedForRole("role", "publisher", input.kind ?? "source_baseline");
-  const limits = input.limits ?? workspaceSnapshotLimitsFromConfig();
+  const kind = assertWorkspaceSnapshotAllowedForRole("role", "publisher", input.kind ?? "source_baseline", input.origin);
+  const limits = input.limits ?? workspaceSnapshotLimitsForKind(kind);
   const inspected = "rawArchive" in input && input.rawArchive !== undefined
     ? await inspectAndNormalizeWorkspaceSnapshotArchive(input.rawArchive, limits, {
         managedSecrets: input.managedSecrets,
@@ -319,6 +361,7 @@ export async function listCanvasWorkspaceSnapshots(
   input: {
     projectId: string;
     canvasId: string;
+    kind?: WorkspaceSnapshotKind;
     includeInactive?: boolean;
     actorProjectScope?: string | null;
     limit?: number;
@@ -338,24 +381,35 @@ export async function listCanvasWorkspaceSnapshots(
   }
   const limit = Math.min(Math.max(input.limit ?? 50, 1), 100);
   const offset = Math.max(input.offset ?? 0, 0);
-  const rows = input.includeInactive
-    ? await db`
-        SELECT s.*, b.archive_bytes, b.unpacked_bytes, b.file_count, b.blob_uri
-          FROM canvas_workspace_snapshots s
-          JOIN workspace_snapshot_blobs b ON b.content_sha256 = s.content_sha256
-         WHERE s.project_id = ${input.projectId} AND s.canvas_id = ${input.canvasId}
-         ORDER BY s.snapshot_version DESC
-         LIMIT ${limit} OFFSET ${offset}`
-    : await db`
-        SELECT s.*, b.archive_bytes, b.unpacked_bytes, b.file_count, b.blob_uri
-          FROM canvas_workspace_snapshots s
-          JOIN workspace_snapshot_blobs b ON b.content_sha256 = s.content_sha256
-         WHERE s.project_id = ${input.projectId} AND s.canvas_id = ${input.canvasId}
-           AND s.status = 'active'
-         ORDER BY s.snapshot_version DESC
-         LIMIT ${limit} OFFSET ${offset}`;
+  const kindFilter = input.kind ?? null;
+  const rows = await db`
+    SELECT s.*, b.archive_bytes, b.unpacked_bytes, b.file_count, b.blob_uri,
+           COALESCE(ref_stats.total_ref_count, 0)::int AS total_ref_count,
+           COALESCE(ref_stats.active_ref_count, 0)::int AS active_ref_count
+      FROM canvas_workspace_snapshots s
+      JOIN workspace_snapshot_blobs b ON b.content_sha256 = s.content_sha256
+      LEFT JOIN LATERAL (
+        SELECT COUNT(DISTINCT r.job_id)::int AS total_ref_count,
+               COUNT(DISTINCT r.job_id) FILTER (
+                 WHERE j.status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')
+                    OR EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id = j.id AND a.status = 'active')
+               )::int AS active_ref_count
+          FROM job_workspace_snapshots r
+          JOIN jobs j ON j.id = r.job_id
+         WHERE r.snapshot_id = s.id
+      ) ref_stats ON TRUE
+     WHERE s.project_id = ${input.projectId}
+       AND s.canvas_id = ${input.canvasId}
+       AND (${kindFilter}::text IS NULL OR s.kind = ${kindFilter})
+       AND (${Boolean(input.includeInactive)}::boolean OR s.status = 'active')
+     ORDER BY s.created_at DESC, s.snapshot_version DESC
+     LIMIT ${limit} OFFSET ${offset}`;
   return {
-    items: rows.map((row) => publicWorkspaceSnapshotView(toRecord(row as Record<string, unknown>))),
+    items: rows.map((row) => ({
+      ...publicWorkspaceSnapshotView(toRecord(row as Record<string, unknown>)),
+      active_ref_count: Number(row.active_ref_count ?? 0),
+      total_ref_count: Number(row.total_ref_count ?? 0),
+    })),
     limit,
     offset,
   };
@@ -508,9 +562,15 @@ export async function resolveAndFreezeWorkspaceSnapshotForJob(
     mode: "freeze",
     expectedSha256: input.expectedSha256,
   });
-  const kind = assertWorkspaceSnapshotAllowedForRole(input.roleKind, input.roleName, record.kind);
+  const kind = assertWorkspaceSnapshotAllowedForRole(input.roleKind, input.roleName, record.kind, record.origin);
   const sourceRevision = typeof record.source_meta_json.source_revision === "string"
     ? record.source_meta_json.source_revision
+    : undefined;
+  const toolchainDigest = typeof record.source_meta_json.toolchain_digest === "string"
+    ? record.source_meta_json.toolchain_digest
+    : undefined;
+  const toolVersion = typeof record.source_meta_json.tool_version === "string"
+    ? record.source_meta_json.tool_version
     : undefined;
   return WorkspaceSnapshotFrozenRef.parse({
     snapshot_id: record.id,
@@ -524,8 +584,49 @@ export async function resolveAndFreezeWorkspaceSnapshotForJob(
     unpacked_bytes: record.unpacked_bytes,
     file_count: record.file_count,
     mount_path: mountPathForWorkspaceSnapshot(kind),
+    origin: record.origin,
     ...(sourceRevision ? { source_revision: sourceRevision } : {}),
+    ...(toolchainDigest ? { toolchain_digest: toolchainDigest } : {}),
+    ...(toolVersion ? { tool_version: toolVersion } : {}),
   });
+}
+
+/** 批量显式冻结多个工作区快照（同类最多 1 个，禁止重复类别，绝不自动选最新版）。 */
+export async function resolveAndFreezeWorkspaceSnapshotsForJob(
+  db: DbHandle,
+  input: {
+    projectId: string;
+    canvasId: string | null | undefined;
+    snapshotIds: readonly string[];
+    expectedSha256ById?: Readonly<Record<string, string | null | undefined>>;
+    roleKind: string;
+    roleName: string;
+  },
+): Promise<WorkspaceSnapshotFrozenRef[]> {
+  const uniqueIds = [...new Set(input.snapshotIds.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+  const frozen: WorkspaceSnapshotFrozenRef[] = [];
+  const seenKinds = new Set<WorkspaceSnapshotKind>();
+  for (const snapshotId of uniqueIds) {
+    const ref = await resolveAndFreezeWorkspaceSnapshotForJob(db, {
+      projectId: input.projectId,
+      canvasId: input.canvasId,
+      snapshotId,
+      expectedSha256: input.expectedSha256ById?.[snapshotId] ?? null,
+      roleKind: input.roleKind,
+      roleName: input.roleName,
+    });
+    if (seenKinds.has(ref.kind)) {
+      throw new WorkspaceSnapshotError(
+        "workspace_snapshot_duplicate_kind",
+        `单个 Job 同一快照类别（${ref.kind}）最多冻结一个精确版本。`,
+        { statusCode: 400, retryable: true, path: "workspace_snapshot_ids" },
+      );
+    }
+    seenKinds.add(ref.kind);
+    frozen.push(ref);
+  }
+  return frozen;
 }
 
 export async function recordJobWorkspaceSnapshots(
@@ -556,9 +657,12 @@ export function buildJobWorkspaceSnapshotCatalog(refs: readonly WorkspaceSnapsho
     readonly: true as const,
     readonly_root: WORKSPACE_SNAPSHOT_MOUNT_ROOT,
     source_baseline_mount: SOURCE_BASELINE_MOUNT_PATH,
+    build_and_index_cache_mount: BUILD_AND_INDEX_CACHE_MOUNT_PATH,
+    analysis_context_mount: ANALYSIS_CONTEXT_MOUNT_PATH,
+    mount_paths: WORKSPACE_SNAPSHOT_MOUNT_PATHS,
     authoritative_truth: false as const,
     is_finding: false as const,
-    note: "工作区快照以只读模式挂载，仅作输入基线复用。禁止修改挂载目录；快照不构成 Fact/Artifact/Finding，也不替代 Verify 硬门。",
+    note: "工作区快照以只读模式挂载，仅作输入基线、分析缓存或工作笔记复用。禁止修改挂载目录；快照不构成 Fact/Artifact/Finding，也不替代 Verify 硬门。",
     snapshots: refs.map((ref) => ({ ...ref, read_path: ref.mount_path })),
   };
 }

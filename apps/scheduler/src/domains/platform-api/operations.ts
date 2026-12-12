@@ -124,7 +124,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     eventType: "shared_asset_publish",
   },
   publish_workspace_snapshot: {
-    summary: "Publish a read-only Canvas source_baseline workspace snapshot",
+    summary: "Publish a read-only Canvas workspace snapshot (source_baseline / build_and_index_cache / analysis_context)",
     description: "Propose a /workspace relative directory for Scheduler-hosted validation, credential exclusion, deterministic tar.gz packaging, and immutable Canvas-scoped persistence.",
     readOnly: false,
     eventType: null,

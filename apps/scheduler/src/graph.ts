@@ -806,8 +806,9 @@ export interface HubIntent {
   cli_capability_ids?: string[];
   /** Hub 提案的已注册 Pi 扩展 id 列表（#690）；省略则不冻结 pi_extensions。 */
   pi_extension_ids?: string[];
-  /** Hub 显式冻结的 Canvas 只读 source_baseline 快照 id（#1512；不自动选最新）。 */
+  /** Hub 显式冻结的 Canvas 只读工作区快照 id（#1512；不自动选最新，同类最多 1 个）。 */
   workspace_snapshot_id?: string;
+  workspace_snapshot_ids?: string[];
   expected_workspace_snapshot_sha256?: string;
 }
 
