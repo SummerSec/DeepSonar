@@ -53,12 +53,15 @@ if (!testDatabaseUrl) {
           archiveCanvasWorkspaceSnapshot,
           authorizeCanvasWorkspaceSnapshotAccess,
           downloadCanvasWorkspaceSnapshotArchive,
+          listCanvasWorkspaceSnapshots,
           packFilesToWorkspaceSnapshotArchive,
           publishWorkspaceSnapshot,
+          reapInactiveWorkspaceSnapshotsAndBlobs,
           recordJobWorkspaceSnapshots,
           resolveAndFreezeWorkspaceSnapshotForJob,
+          resolveAndFreezeWorkspaceSnapshotsForJob,
           revokeCanvasWorkspaceSnapshot,
-          workspaceSnapshotLimitsFromConfig,
+          workspaceSnapshotLimitsForKind,
           WorkspaceSnapshotError,
         } = wsModule;
 
@@ -67,8 +70,9 @@ if (!testDatabaseUrl) {
         const canvasA = `ws-canvas-a-${randomUUID()}`;
         const canvasB = `ws-canvas-b-${randomUUID()}`;
         const job1 = randomUUID();
+        const job2 = randomUUID();
         const attempt1 = randomUUID();
-        const limits = workspaceSnapshotLimitsFromConfig();
+        const limits = workspaceSnapshotLimitsForKind("source_baseline");
 
         await sql`INSERT INTO projects (id, name) VALUES (${projectA}, 'ws-proj-a'), (${projectB}, 'ws-proj-b')`;
         await sql`INSERT INTO canvases (id, project_id, title) VALUES (${canvasA}, ${projectA}, 'Canvas A'), (${canvasB}, ${projectA}, 'Canvas B')`;
@@ -213,6 +217,168 @@ if (!testDatabaseUrl) {
             }),
           (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_canvas_quota_exceeded",
         );
+
+        // Slice 2: 发布 build_and_index_cache（human 与 agent 来源）与 analysis_context，并验证多类别冻结、盲审隔离与版本数上限
+        const cacheArchive = packFilesToWorkspaceSnapshotArchive(
+          [{ path: "compile_commands.json", bytes: Buffer.from("[]\n") }],
+          workspaceSnapshotLimitsForKind("build_and_index_cache"),
+        );
+        const humanCache = await publishWorkspaceSnapshot({
+          projectId: projectA,
+          canvasId: canvasA,
+          kind: "build_and_index_cache",
+          rawArchive: cacheArchive.archiveBytes,
+          origin: "human",
+          actor: "ci-preprocessor",
+          toolchainDigest: "c".repeat(64),
+          toolVersion: "clangd-18.1",
+        });
+        assert.equal(humanCache.kind, "build_and_index_cache");
+
+        const contextArchive = packFilesToWorkspaceSnapshotArchive(
+          [{ path: "attack-surface.md", bytes: Buffer.from("# Route Matrix\n") }],
+          workspaceSnapshotLimitsForKind("analysis_context"),
+        );
+        const analysisCtx = await publishWorkspaceSnapshot({
+          projectId: projectA,
+          canvasId: canvasA,
+          kind: "analysis_context",
+          rawArchive: contextArchive.archiveBytes,
+          origin: "human",
+          actor: "tester",
+        });
+        assert.equal(analysisCtx.kind, "analysis_context");
+
+        // 版本数上限返回 413
+        await assert.rejects(
+          () =>
+            publishWorkspaceSnapshot({
+              projectId: projectA,
+              canvasId: canvasA,
+              kind: "analysis_context",
+              rawArchive: contextArchive.archiveBytes,
+              origin: "human",
+              actor: "tester",
+              maxVersionsPerKind: 1,
+            }),
+          (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_version_limit_exceeded",
+        );
+
+        // Worker 同时冻结多类只读快照；同类别重复冻结硬拒
+        const v3Baseline = await publishWorkspaceSnapshot({
+          projectId: projectA,
+          canvasId: canvasA,
+          kind: "source_baseline",
+          rawArchive: archiveV2.archiveBytes,
+          origin: "human",
+          actor: "tester",
+        });
+        const multiFrozen = await resolveAndFreezeWorkspaceSnapshotsForJob(sql, {
+          projectId: projectA,
+          canvasId: canvasA,
+          snapshotIds: [v3Baseline.id, humanCache.id, analysisCtx.id],
+          roleKind: "role",
+          roleName: "audit",
+        });
+        assert.equal(multiFrozen.length, 3);
+        await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+          VALUES (${job2}, ${projectA}, ${canvasA}, 'audit', 'succeeded', ${sql.json({ workspace_snapshots: multiFrozen } as never)})`;
+        await recordJobWorkspaceSnapshots(sql, job2, multiFrozen);
+
+        const v4Baseline = await publishWorkspaceSnapshot({
+          projectId: projectA,
+          canvasId: canvasA,
+          kind: "source_baseline",
+          rawArchive: archiveV2.archiveBytes,
+          origin: "human",
+          actor: "tester",
+        });
+        await assert.rejects(
+          () =>
+            resolveAndFreezeWorkspaceSnapshotsForJob(sql, {
+              projectId: projectA,
+              canvasId: canvasA,
+              snapshotIds: [v3Baseline.id, v4Baseline.id],
+              roleKind: "role",
+              roleName: "audit",
+            }),
+          (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_duplicate_kind",
+        );
+
+        // 独立 verify/review 禁止挂载 analysis_context，但允许 human 预处理的 build_and_index_cache
+        await assert.rejects(
+          () =>
+            resolveAndFreezeWorkspaceSnapshotsForJob(sql, {
+              projectId: projectA,
+              canvasId: canvasA,
+              snapshotIds: [v3Baseline.id, analysisCtx.id],
+              roleKind: "system",
+              roleName: "verify",
+            }),
+          (err: unknown) => err instanceof WorkspaceSnapshotError && err.code === "workspace_snapshot_role_forbidden",
+        );
+        const verifyWithHumanCache = await resolveAndFreezeWorkspaceSnapshotsForJob(sql, {
+          projectId: projectA,
+          canvasId: canvasA,
+          snapshotIds: [v3Baseline.id, humanCache.id],
+          roleKind: "system",
+          roleName: "verify",
+        });
+        assert.equal(verifyWithHumanCache.length, 2);
+
+        // 列表返回按 kind 筛选与引用统计
+        const listedCaches = await listCanvasWorkspaceSnapshots(sql, {
+          projectId: projectA,
+          canvasId: canvasA,
+          kind: "build_and_index_cache",
+          includeInactive: true,
+        });
+        assert.equal(listedCaches.items.length, 1);
+        assert.equal(listedCaches.items[0]?.total_ref_count, 1);
+        assert.equal(listedCaches.items[0]?.active_ref_count, 0);
+
+        // Slice 3: 第三层 CAS BlobStore GC —— 仅清理无任何 job 引用的过宽限归档快照与孤儿 blob
+        const ephemeralArchive = packFilesToWorkspaceSnapshotArchive(
+          [{ path: "ephemeral.txt", bytes: Buffer.from(`gc-target-${randomUUID()}\n`) }],
+          workspaceSnapshotLimitsForKind("analysis_context"),
+        );
+        const ephemeralSnap = await publishWorkspaceSnapshot({
+          projectId: projectA,
+          canvasId: canvasA,
+          kind: "analysis_context",
+          rawArchive: ephemeralArchive.archiveBytes,
+          origin: "human",
+          actor: "tester",
+        });
+        await archiveCanvasWorkspaceSnapshot(sql, {
+          projectId: projectA,
+          canvasId: canvasA,
+          snapshotId: ephemeralSnap.id,
+        });
+        const blobStore = blobStoreModule.getSharedAssetBlobStore();
+        assert.equal(await blobStore.exists(ephemeralSnap.blob_uri), true);
+
+        // 若受管卷仍在活，GC 跳过元数据清理
+        const skippedGc = await reapInactiveWorkspaceSnapshotsAndBlobs({
+          db: sql,
+          blobStore,
+          retentionHours: 0,
+          liveVolumeSnapshotIds: new Set([ephemeralSnap.id]),
+        });
+        assert.equal(skippedGc.purgedSnapshots, 0);
+        assert.equal(await blobStore.exists(ephemeralSnap.blob_uri), true);
+
+        // 卷已释放后，GC 清理无引用的 ephemeralSnap 与孤儿 blob，但保留有历史引用的 v1
+        const gcResult = await reapInactiveWorkspaceSnapshotsAndBlobs({
+          db: sql,
+          blobStore,
+          retentionHours: 0,
+        });
+        assert.ok(gcResult.purgedSnapshots >= 1);
+        assert.ok(gcResult.reclaimedBlobs >= 1);
+        assert.equal(await blobStore.exists(ephemeralSnap.blob_uri), false);
+        const [v1StillExists] = await sql`SELECT id FROM canvas_workspace_snapshots WHERE id = ${v1.id}`;
+        assert.ok(v1StillExists, "有历史 Job 引用的快照元数据不得被 GC 物理删除");
       } finally {
         resetBlobStore?.();
         if (endSql) await endSql();
