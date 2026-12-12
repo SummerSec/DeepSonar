@@ -43,6 +43,9 @@ import { nativeHumanSessionPath, projectNativeHumanSession, type NativeHumanSess
 export { classifyCliSessionResumeError, type CliSessionResumeReason } from "./runtime-error-classification.js";
 export type ReasoningEffort = string;
 export { createStdinCloseKiller, DEFAULT_STDIN_CLOSE_KILL_MS } from "./runtime-stdin-close.js";
+export const PI_THINKING_ONLY_MAX_RECOVERIES = 2;
+export const PI_THINKING_ONLY_MAX_TOTAL_RECOVERIES = 6;
+export const PI_THINKING_ONLY_RECOVERY_MESSAGE = "你上一轮仅输出了思考过程，没有产生正式工具调用或可见正文。请不要在思考块中手写原始工具标签（如 XML 工具调用）；请直接发起合法的结构化工具调用，或直接输出明确正文与阻塞说明。不要重复已成功的副作用，原完成门与预算不变。";
 export interface RealAgentSpec {
   /** Scheduler-owned, bounded and filtered conversation from an acknowledged human checkpoint. */
   humanSession?: NativeHumanSession;
@@ -1357,6 +1360,8 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
   const piRecovery = spec.provider === "pi" && !spec.readOnlyConversation ? new PiLengthRecovery(spec.modelBudget,
     value => redactToolTelemetry(redactRuntimeSecrets(value, secretValues), undefined, 0, secretValues)) : undefined;
   let piRecoveryStopped = false;
+  let piThinkingOnlyConsecutive = 0;
+  let piThinkingOnlyRecoveriesTotal = 0;
   let sessionResumeAttempts = 0;
   let resumeSkipNotice: string | undefined;
   const sessionResumeMessage = "上游请求暂时失败，请在当前会话中继续完成原任务，不要开启新会话；不要重复已成功的工具调用或副作用，只继续未完成的步骤。";
@@ -1544,10 +1549,61 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
                   ? adapterState.dshStepOutput?.stopWithoutOutput
                   : adapterState.piMessageOutput?.stopWithoutOutput
               );
+              if (adapter.id === "pi" && event.type === "agent_settled" && !emptyStop && !adapterState.failed) {
+                piThinkingOnlyConsecutive = 0;
+              }
               if (emptyStop && spec.completionGate?.() !== true) {
-                const code = adapter.id === "dsh" ? "DSH_MODEL_RESPONSE_WITHOUT_OUTPUT" : "PI_MODEL_RESPONSE_WITHOUT_OUTPUT";
-                recoveryEvent(code, { stop_reason: "stop", content_shape: emptyStop, completion_nudges_used: maxCompletionNudges - nudgesLeft });
-                parsed = { type: "result", subtype: "error", is_error: true, result: `${code}: stop_reason=stop content=${emptyStop}` };
+                let thinkingOnlyGuardReason: string | undefined;
+                if (
+                  adapter.id === "pi"
+                  && emptyStop === "thinking_only"
+                  && !spec.readOnlyConversation
+                  && !adapterState.failed
+                  && !adapterState.piPendingMessageError
+                  && !piRecoveryStopped
+                  && piThinkingOnlyConsecutive < PI_THINKING_ONLY_MAX_RECOVERIES
+                  && piThinkingOnlyRecoveriesTotal < PI_THINKING_ONLY_MAX_TOTAL_RECOVERIES
+                ) {
+                  const guard = await spec.recoveryGuard?.() ?? { allowed: false, reason: "guard_missing" };
+                  if (spec.completionGate?.() === true) {
+                    // 异步复核期间完成门已被调度器接纳：走正常完成路径，不发纠偏也不报错。
+                  } else if (guard.allowed === true) {
+                    piThinkingOnlyConsecutive++;
+                    piThinkingOnlyRecoveriesTotal++;
+                    checkpointBlocked = true;
+                    attemptFinalText = "";
+                    attemptTerminalResult = undefined;
+                    terminalOutcome = undefined;
+                    runnerErrorSource = undefined;
+                    runError = undefined;
+                    recoveryEvent("PI_THINKING_ONLY_RECOVERY_SENT", {
+                      stop_reason: "stop",
+                      content_shape: "thinking_only",
+                      thinking_only_consecutive: piThinkingOnlyConsecutive,
+                      thinking_only_recoveries_used: piThinkingOnlyRecoveriesTotal,
+                      thinking_only_max_consecutive: PI_THINKING_ONLY_MAX_RECOVERIES,
+                      thinking_only_max_total: PI_THINKING_ONLY_MAX_TOTAL_RECOVERIES,
+                    });
+                    await writeFollowUpMessage(PI_THINKING_ONLY_RECOVERY_MESSAGE);
+                    continue;
+                  } else {
+                    thinkingOnlyGuardReason = piRecoveryGuardReason(guard.reason);
+                  }
+                }
+                if (spec.completionGate?.() !== true) {
+                  const code = adapter.id === "dsh" ? "DSH_MODEL_RESPONSE_WITHOUT_OUTPUT" : "PI_MODEL_RESPONSE_WITHOUT_OUTPUT";
+                  recoveryEvent(code, {
+                    stop_reason: "stop",
+                    content_shape: emptyStop,
+                    completion_nudges_used: maxCompletionNudges - nudgesLeft,
+                    ...(adapter.id === "pi" ? {
+                      thinking_only_recoveries_used: piThinkingOnlyRecoveriesTotal,
+                      thinking_only_consecutive: piThinkingOnlyConsecutive,
+                      ...(thinkingOnlyGuardReason ? { guard_reason: thinkingOnlyGuardReason } : {}),
+                    } : {}),
+                  });
+                  parsed = { type: "result", subtype: "error", is_error: true, result: `${code}: stop_reason=stop content=${emptyStop}` };
+                }
               }
               if (parsed.type === "agent_settled" && piRecovery?.truncated && !adapterState.failed && spec.completionGate?.() !== true) {
                 recoveryEvent("PI_RESPONSE_TRUNCATED");
