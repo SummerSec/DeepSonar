@@ -36,6 +36,8 @@ const REJECTION_DETAIL_ALLOWLIST = [
   "task_outcome_admission",
   "task_goal_review",
   "task_result",
+  "expected_revision",
+  "current_revision",
 ] as const;
 
 const DETAIL_STRING_MAX = 240;
@@ -166,7 +168,9 @@ export function withScopedReferenceRefresh(
   body: ControlOperationRejectionBody,
   principal: Pick<CapabilityPrincipal, "jobId" | "canvasId" | "operationIds">,
 ): ControlOperationRejectionBody {
-  if (body.repair.operation !== "submit_hub_decision" || body.repair.code !== "invalid_node_ref"
+  const isNodeRef = body.repair.code === "invalid_node_ref";
+  const isRevisionConflict = body.repair.code === "hub_decision_revision_conflict";
+  if (body.repair.operation !== "submit_hub_decision" || (!isNodeRef && !isRevisionConflict)
     || body.repair.category !== "model_correctable") return body;
   if (!principal.canvasId || !principal.operationIds.includes("graph_query")) {
     return { ...body, repair: { ...body.repair,
@@ -174,6 +178,11 @@ export function withScopedReferenceRefresh(
     } };
   }
   const ref = `/control/v1/jobs/${principal.jobId}/operations/graph_query`;
+  if (isRevisionConflict) {
+    return { ...body, repair: { ...body.repair, current_state_ref: ref,
+      next_action: '画布决策态已变更；使用当前 Job token 和新 Idempotency-Key 向 current_state_ref POST {"kind":"overview"} 读取最新状态与 hub_decision_revision，重新评估决策后携带新 expected_revision 与新 Idempotency-Key 重提。查询仍受权限与预算限制。',
+    } };
+  }
   return { ...body, repair: { ...body.repair, current_state_ref: ref,
     next_action: 'GET current_state_ref 只读取操作 Schema；使用当前 Job token 和新 Idempotency-Key 向该地址 POST {"kind":"overview"}，再按需查询并只使用返回的 referable_ids。查询仍受权限和预算限制；失败时停止。读取结果不是版本锁，修正后以新 Idempotency-Key 重提，服务端仍重新检查引用与状态。',
   } };

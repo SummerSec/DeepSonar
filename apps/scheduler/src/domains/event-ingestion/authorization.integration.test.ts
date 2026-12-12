@@ -222,6 +222,10 @@ const extraCanvasIds: string[] = [];
         WHERE project_id = ${projectId}
           AND status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')`;
       await sql`
+        UPDATE job_attempts SET status = 'succeeded', phase = 'terminal', finished_at = now()
+        WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ${projectId})
+          AND status = 'active'`;
+      await sql`
         UPDATE canvas_nodes SET status = 'succeeded'
         WHERE canvas_id = ${canvasId} AND job_id IS NOT NULL AND status = 'running'`;
 
@@ -376,6 +380,10 @@ const extraCanvasIds: string[] = [];
         UPDATE jobs SET status = 'succeeded'
         WHERE project_id = ${projectId}
           AND status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')`;
+      await sql`
+        UPDATE job_attempts SET status = 'succeeded', phase = 'terminal', finished_at = now()
+        WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ${projectId})
+          AND status = 'active'`;
       const hubResumeSnapshot = {
         ...hubSnapshot,
         name: "hub_reason",
@@ -402,6 +410,10 @@ const extraCanvasIds: string[] = [];
         UPDATE jobs SET status = 'succeeded'
         WHERE project_id = ${projectId}
           AND status IN ('pending', 'claimed', 'provisioning', 'running', 'waiting_human')`;
+      await sql`
+        UPDATE job_attempts SET status = 'succeeded', phase = 'terminal', finished_at = now()
+        WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ${projectId})
+          AND status = 'active'`;
       const humanCloseSnapshot = {
         ...hubSnapshot,
         name: "hub_reason",

@@ -1388,6 +1388,12 @@ export type HubDecisionPayloadFile = z.infer<typeof HubDecisionPayloadFile>;
  * truncation of large multi-intent JSON: write the full decision under /workspace
  * then pass only the relative path.
  */
+export const HUB_DECISION_REVISION_PATTERN = /^hrev:[0-9a-f]{16}$/;
+export const HubDecisionRevision = z
+  .string()
+  .regex(HUB_DECISION_REVISION_PATTERN, "expected_revision must be a hrev:<16-hex> token returned by graph_query");
+export type HubDecisionRevision = z.infer<typeof HubDecisionRevision>;
+
 export const HubDecisionPayload = z
   .object({
     complete: HubCompletePayload.optional(),
@@ -1395,6 +1401,7 @@ export const HubDecisionPayload = z
     payload_file: HubDecisionPayloadFile.optional(),
     recovery: CompletionRecoveryDecision.optional(),
     plan_basis: PlanDecisionBasis.optional(),
+    expected_revision: HubDecisionRevision.optional(),
   })
   .strict()
   .superRefine((value, ctx) => {

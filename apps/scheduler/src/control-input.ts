@@ -2,6 +2,7 @@
 export const CONTROL_INPUT_ERROR_CODES = {
   invalidPayload: "invalid_payload",
   planStale: "plan_stale_revision",
+  hubDecisionRevisionConflict: "hub_decision_revision_conflict",
   planContext: "plan_context_required",
   planBudget: "plan_budget_exhausted",
   planUnproven: "plan_completion_unproven",
@@ -79,6 +80,7 @@ function inputShape(value: unknown): string {
 const AGENT_CORRECTABLE_CONTROL_CODES: ReadonlySet<ControlInputErrorCode> = new Set([
   CONTROL_INPUT_ERROR_CODES.invalidPayload,
   CONTROL_INPUT_ERROR_CODES.planStale,
+  CONTROL_INPUT_ERROR_CODES.hubDecisionRevisionConflict,
   CONTROL_INPUT_ERROR_CODES.recoveryStale,
   CONTROL_INPUT_ERROR_CODES.planContext,
   CONTROL_INPUT_ERROR_CODES.planBudget,

@@ -5,12 +5,12 @@ import { controlRuntimeRejection } from "../platform-api/repair.js";
 
 test("completion gate feedback is fixed-size, deterministic and never projects arbitrary problem text", () => {
   const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-  const gate = { blockers: ["active_work", "no_role_work", `finding:${id}:pending`, `finding:${id}:verifying`,
+  const gate = { blockers: ["active_work", "active_attempt", "unsettled_effect", "no_role_work", `finding:${id}:pending`, `finding:${id}:verifying`,
     `finding:${id}:false_positive`, ...["confirmed", "refuted", "inconclusive"].map(s => `finding:${id}:${s}_without_round`),
     `finding:${id}:needs_human_without_blocker`, `open_round:${id}`, "SECRET", "finding:SECRET:pending"],
     problems: [{ title: "SECRET", issue: "SECRET", finding_id: "SECRET" }] };
   const expected = analysisCompleteGateExpected(gate);
-  assert.deepEqual(expected.observed_counts, { active_work: 1, no_role_work: 1, finding_not_converged: 3,
+  assert.deepEqual(expected.observed_counts, { active_work: 1, active_attempt: 1, unsettled_effect: 1, no_role_work: 1, finding_not_converged: 3,
     missing_verification_round: 3, missing_human_blocker: 1, open_round: 1, other: 2 });
   assert.deepEqual(expected, analysisCompleteGateExpected({ blockers: [...gate.blockers].reverse() }));
   assert.equal(expected.count_capped, false);

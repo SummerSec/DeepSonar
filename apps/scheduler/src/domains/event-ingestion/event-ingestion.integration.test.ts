@@ -21,6 +21,8 @@ if (!testDatabaseUrl) {
     const { createAttempt } = await import("../job-attempt/application.js");
     const { finalizeJob, ingestEvent, lockCanvasForConvergence, preflightDeferredSemanticEvent } = await import("../../core.js");
     const { ControlInputError } = await import("../../control-input.js");
+    const { computeHubDecisionRevision } = await import("../hub-orchestration/decision-revision.js");
+    const { evaluateAnalysisCompleteGate } = await import("../../verify.js");
     await migrate();
 
     const projectId = randomUUID();
@@ -793,6 +795,59 @@ if (!testDatabaseUrl) {
       const [nulSummaryNode] = await sql<{ summary: string | null }[]>`
         SELECT body_json->>'summary' AS summary FROM canvas_nodes WHERE job_id = ${nulSummaryJobId}`;
       assert.equal(nulSummaryNode?.summary, "accepted\\0summary\nnext");
+
+      // #1543: expected_revision 语义乐观锁（拒绝 -> 反馈 -> 修正 -> 通过版本检查）+ 活跃 Attempt / 未结算效果收口门
+      const liveHubRev = await computeHubDecisionRevision(sql, canvasId, jobId);
+      assert.match(liveHubRev, /^hrev:[0-9a-f]{16}$/);
+      await sql`UPDATE jobs SET status = 'running' WHERE id = ${jobId}`;
+      await assert.rejects(
+        preflightDeferredSemanticEvent(jobId, "hub_decision", {
+          expected_revision: "hrev:0000000000000000",
+          intents: [{
+            from: rootNode ? [rootNode.id] : [],
+            role: "audit",
+            description: "Stale revision check intent",
+            prompt: "Inspect the authentication handler and verify authorization boundaries across routes.",
+          }],
+        }),
+        (error: unknown) => error instanceof ControlInputError
+          && error.code === "hub_decision_revision_conflict"
+          && error.retryable
+          && error.details?.current_revision === liveHubRev,
+      );
+      // 携带刷新后的 liveHubRev 重提：版本门必须放行（不再抛出 hub_decision_revision_conflict）
+      await preflightDeferredSemanticEvent(jobId, "hub_decision", {
+        expected_revision: liveHubRev,
+        complete: { from: rootNode ? [rootNode.id] : [], description: "Refreshed revision check passes optimistic lock validation." },
+      }).catch((error: unknown) => {
+        if (error instanceof ControlInputError) {
+          assert.notEqual(error.code, "hub_decision_revision_conflict", "refreshed expected_revision must pass revision check");
+        } else {
+          throw error;
+        }
+      });
+
+      const probeAttemptJobId = randomUUID();
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, payload_json)
+        VALUES (${probeAttemptJobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded',
+          ${sql.json({ agent_cli: "claude-code", credential_id: null, model: null })}, ${sql.json({})})`;
+      const [probeAttempt] = await sql<{ id: string }[]>`
+        INSERT INTO job_attempts (job_id, attempt_no, status, phase)
+        VALUES (${probeAttemptJobId}, 1, 'active', 'agent.ready')
+        RETURNING id`;
+      await sql`
+        INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, status)
+        VALUES (${probeAttempt.id}, ${probeAttemptJobId}, 'eff-unsettled-1543', 'external_write', 1, 'effect_pending')`;
+      const gateWithLeakedAttempt = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
+      assert.equal(gateWithLeakedAttempt.ok, false);
+      assert.ok(gateWithLeakedAttempt.blockers.includes("active_attempt"), "active attempt on another job must block complete");
+      assert.ok(gateWithLeakedAttempt.blockers.includes("unsettled_effect"), "effect_pending on another job must block complete");
+      await sql`UPDATE job_attempt_effects SET status = 'settled', settled_at = now() WHERE attempt_id = ${probeAttempt.id}`;
+      await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal', finished_at = now() WHERE id = ${probeAttempt.id}`;
+      const gateAfterSettled = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
+      assert.equal(gateAfterSettled.blockers.includes("active_attempt"), false);
+      assert.equal(gateAfterSettled.blockers.includes("unsettled_effect"), false);
     } finally {
       for (const eventId of fixture.eventIds) {
         await sql`DELETE FROM event_dedup WHERE event_id = ${eventId}`;

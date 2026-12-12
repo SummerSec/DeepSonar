@@ -1,7 +1,7 @@
 /** Fixed-size projection of the existing gate result; never copy finding text or identifiers. */
 export function analysisCompleteGateExpected(gate: { blockers: readonly string[] }) {
   const counts = {
-    active_work: 0, no_role_work: 0, finding_not_converged: 0,
+    active_work: 0, active_attempt: 0, unsettled_effect: 0, no_role_work: 0, finding_not_converged: 0,
     missing_verification_round: 0, missing_human_blocker: 0, open_round: 0, other: 0,
   };
   const uuid = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
@@ -10,7 +10,7 @@ export function analysisCompleteGateExpected(gate: { blockers: readonly string[]
   let countCapped = false;
   for (const blocker of gate.blockers) {
     let key: keyof typeof counts = "other";
-    if (blocker === "active_work" || blocker === "no_role_work") key = blocker;
+    if (blocker === "active_work" || blocker === "active_attempt" || blocker === "unsettled_effect" || blocker === "no_role_work") key = blocker;
     else if (round.test(blocker)) key = "open_round";
     else {
       const match = finding.exec(blocker);

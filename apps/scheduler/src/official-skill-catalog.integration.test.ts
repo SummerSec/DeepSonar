@@ -24,13 +24,14 @@ const selector = `${sourceId}:skills/deepsonar-report-summary`;
 async function fixtureCatalog(version: number, removed = false): Promise<string> {
   const catalog = await readBundledOfficialCatalog();
   catalog.version = version;
-  const module = catalog.modules[0]!;
+  const module = catalog.modules.find(m => m.id === "skills/deepsonar-report-summary")!;
   if (removed) {
     module.id = "skills/new-summary";
     module.name = "new-summary";
   }
   module.files["SKILL.md"] = `---\nname: ${module.name}\ndescription: 汇总现有证据。\n---\n版本 ${version}\n`;
   module.sha256 = moduleDigest(module);
+  catalog.modules.sort((a, b) => a.id.localeCompare(b.id));
   catalog.content_hash = sha(JSON.stringify([catalog.schema, catalog.publisher, catalog.channel, version,
     catalog.modules.map(m => [m.id, m.kind, m.plugin, m.name, m.description, m.sha256])]));
   return JSON.stringify(catalog);
@@ -108,13 +109,16 @@ test("断网空库首条普通 Job 从随包清单发现并读取 Skill", option
         const context = { jobId, projectId: f.projectId, canvasId: f.canvasId, eventId: randomUUID(), tokenId: randomUUID(), idempotencyKey: null };
         const list = await runtime({ ...context, operationId: "list_available_skills", input: {} });
         assert.ok(Array.isArray(list?.skills));
-        const [skill] = list.skills as Array<{ selector: string; content_hash: string }>;
-        assert.equal(skill?.selector, selector);
+        const skills = list.skills as Array<{ selector: string; content_hash: string }>;
+        const skill = skills.find(item => item.selector === selector);
+        assert.ok(skill, "官方目录应包含 deepsonar-report-summary");
+        assert.ok(skills.some(item => item.selector === `${sourceId}:skills/deepsonar-hub-orchestration`), "官方目录应包含 deepsonar-hub-orchestration");
         const pull = await runtime({ ...context, operationId: "pull_skill", input: { selector, expected_content_hash: skill.content_hash } });
         const file = join(f.dir, "SKILL.md");
         assert.ok(pull?.skill);
         await writeFile(file, (pull.skill as { files: Record<string, string> }).files["SKILL.md"]!);
-        assert.equal(await readFile(file, "utf8"), (await readBundledOfficialCatalog()).modules[0]!.files["SKILL.md"]);
+        const bundledSummary = (await readBundledOfficialCatalog()).modules.find(m => m.id === "skills/deepsonar-report-summary")!;
+        assert.equal(await readFile(file, "utf8"), bundledSummary.files["SKILL.md"]);
         await bootstrapOfficialSkillCatalog(f.db);
         assert.equal((await f.audits()).length, 1);
     });
@@ -123,33 +127,35 @@ test("断网空库首条普通 Job 从随包清单发现并读取 Skill", option
 
 test("启动与周期入口自动发布，旧 Job 与角色选择保持原样", options, async () => {
   await isolated(async f => {
+    const baseVersion = (await readBundledOfficialCatalog()).version;
     await bootstrapOfficialSkillCatalog(f.db);
     const oldJob = await f.freeze();
     await f.db`UPDATE role_configs SET modules_json=${f.db.json([selector])} WHERE project_id IS NULL`;
     const listSources = async () => [await f.source() as { id: string; name: string; repo_url: string; branch: string; last_commit_sha: string | null }];
-    const b = releaseFetch(await fixtureCatalog(2, true));
+    const b = releaseFetch(await fixtureCatalog(baseVersion + 1, true));
     await syncTrustedSkillSourcesOnce({ listSources, timeoutMs: 5_000, sync: (_id, signal) => f.sync(b, signal) });
     const newJob = await f.freeze();
     assert.notEqual(newJob.catalog_hash, oldJob.catalog_hash);
-    assert.equal((await loadJobSkillCatalog(f.db as never, f.projectId, oldJob))[0]?.catalog[0]?.name, "deepsonar-report-summary");
-    assert.equal((await loadJobSkillCatalog(f.db as never, f.projectId, newJob))[0]?.catalog[0]?.name, "new-summary");
+    assert.ok((await loadJobSkillCatalog(f.db as never, f.projectId, oldJob))[0]?.catalog.some(m => m.name === "deepsonar-report-summary"));
+    assert.ok((await loadJobSkillCatalog(f.db as never, f.projectId, newJob))[0]?.catalog.some(m => m.name === "new-summary"));
     assert.deepEqual((await f.db`SELECT modules_json FROM role_configs WHERE project_id IS NULL LIMIT 1`)[0]?.modules_json, [selector]);
     const run = (get: typeof fetch) => refreshTrustedSkillSourcesOnce({ listSources, timeoutMs: 5_000, maxAttempts: 1,
       sync: (_id, actor, signal) => f.sync(get, signal, actor) });
     assert.equal((await run(b))[0]?.status, "unchanged");
-    assert.equal((await run(releaseFetch(await fixtureCatalog(3))))[0]?.status, "updated");
+    assert.equal((await run(releaseFetch(await fixtureCatalog(baseVersion + 2))))[0]?.status, "updated");
     await bootstrapOfficialSkillCatalog(f.db);
-    assert.equal(Number((await f.source()).official_catalog_version), 3);
-    assert.deepEqual((await f.audits()).map(r => r.after_json.version), [1, 2, 3]);
+    assert.equal(Number((await f.source()).official_catalog_version), baseVersion + 2);
+    assert.deepEqual((await f.audits()).map(r => r.after_json.version), [baseVersion, baseVersion + 1, baseVersion + 2]);
     assert.equal((await f.source()).candidate_hash, null);
   });
 });
 
 test("下载、来源、格式、摘要和超时失败保留上一版", options, async () => {
   await isolated(async f => {
+    const baseVersion = (await readBundledOfficialCatalog()).version;
     await bootstrapOfficialSkillCatalog(f.db);
     const initial = await f.source();
-    const bytes = await fixtureCatalog(2);
+    const bytes = await fixtureCatalog(baseVersion + 1);
     for (const [reason, error] of [["official_download_failed", "download"], ["official_release_unverified", "publisher"],
       ["official_release_unverified", "workflow"], ["official_release_unverified", "signature"], ["official_format_invalid", "format"], ["official_digest_invalid", "digest"]] as const) {
       await assert.rejects(f.sync(releaseFetch(bytes, error)), new RegExp(reason));
@@ -167,9 +173,10 @@ test("下载、来源、格式、摘要和超时失败保留上一版", options,
 
 test("迟到同步不会覆盖平台撤销，项目停用与同名源保持隔离", options, async () => {
   await isolated(async f => {
+    const baseVersion = (await readBundledOfficialCatalog()).version;
     await bootstrapOfficialSkillCatalog(f.db);
     await f.db`INSERT INTO project_skill_sources(project_id,skill_source_id,enabled) VALUES(${f.projectId},${sourceId},false)`;
-    const b = releaseFetch(await fixtureCatalog(2));
+    const b = releaseFetch(await fixtureCatalog(baseVersion + 1));
     const check: typeof fetch = async (url, init) => {
       if (String(url).startsWith("https://raw.githubusercontent.com/")) {
         await f.db`UPDATE skill_sources SET enabled=false,trust_status='disabled' WHERE id=${sourceId}`;
@@ -179,7 +186,7 @@ test("迟到同步不会覆盖平台撤销，项目停用与同名源保持隔�
     await assert.rejects(f.sync(check), /SKILL_SOURCE_CANDIDATE_CONFLICT/);
     await bootstrapOfficialSkillCatalog(f.db);
     assert.equal((await f.source()).trust_status, "disabled");
-    assert.equal(Number((await f.source()).official_catalog_version), 1);
+    assert.equal(Number((await f.source()).official_catalog_version), baseVersion);
     assert.deepEqual((await f.freeze()).sources, []);
     await f.db`UPDATE skill_sources SET enabled=true,trust_status='trusted',name='官方源' WHERE id=${sourceId}`;
     await f.sync(b);

@@ -553,3 +553,36 @@ test("oversized overview metadata is rejected before writing graph authorization
   assert.deepEqual(store.snapshot(), before);
   assert.equal(live.size, 0);
 });
+
+test("#1543 graph_query exposes hub_decision_revision and accounts its bytes in budget", async () => {
+  const store = memoryStore(fixtureGraph());
+  store.loadHubDecisionRevision = async (canvasId, excludeJobId) => {
+    assert.equal(canvasId, CANVAS);
+    assert.equal(excludeJobId, JOB);
+    return "hrev:0123456789abcdef";
+  };
+  const result = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "overview" },
+    store,
+    maxCalls: 0,
+    maxBytes: 10_000,
+  });
+  assert.equal(result.hub_decision_revision, "hrev:0123456789abcdef");
+  assert.equal(store.snapshot().bytes, Buffer.byteLength(JSON.stringify(result), "utf8"));
+
+  // plan_objective must not read canvas state or emit hub_decision_revision
+  const objStore = memoryStore(fixtureGraph());
+  objStore.loadPlanObjective = async () => projectPlanObjective(OBJECTIVE);
+  objStore.loadHubDecisionRevision = async () => { throw new Error("plan_objective must not compute hub_decision_revision"); };
+  const objResult = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "plan_objective" },
+    store: objStore,
+    maxCalls: 0,
+    maxBytes: 10_000,
+  });
+  assert.equal(objResult.hub_decision_revision, undefined);
+});

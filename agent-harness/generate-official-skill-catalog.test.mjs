@@ -14,14 +14,21 @@ test("只打包显式登记的模块与 Markdown 文档", () => {
     writeFileSync(full, body);
   };
   try {
+    write("skills/deepsonar-hub-orchestration/SKILL.md", "---\nname: deepsonar-hub-orchestration\n---\n");
+    write("skills/deepsonar-hub-orchestration/references/revision.md", "rev\n");
     write("skills/deepsonar-report-summary/SKILL.md", "---\nname: management\n---\n");
     write("skills/deepsonar-report-summary/references/api.md", "api\n");
     write("skills/deepsonar-report-summary/scripts/run.py", "print('not bundled')\n");
     write("skills/unlisted/SKILL.md", "---\nname: unlisted\n---\n");
     write("skills/deepsonar-rea-cli/SKILL.md", "---\nname: rea\n---\n");
     const catalog = buildCatalog(repo);
-    assert.deepEqual(catalog.modules.map((module) => module.id), ["skills/deepsonar-report-summary"], "未登记模块不得进目录");
-    assert.deepEqual(Object.keys(catalog.modules[0].files), ["SKILL.md", "references/api.md"], "脚本等非文档内容不随目录分发");
+    assert.deepEqual(
+      catalog.modules.map((module) => module.id),
+      ["skills/deepsonar-hub-orchestration", "skills/deepsonar-report-summary"],
+      "未登记模块不得进目录",
+    );
+    const summary = catalog.modules.find((module) => module.id === "skills/deepsonar-report-summary");
+    assert.deepEqual(Object.keys(summary.files), ["SKILL.md", "references/api.md"], "脚本等非文档内容不随目录分发");
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

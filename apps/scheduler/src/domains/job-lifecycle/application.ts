@@ -38,6 +38,8 @@ import {
   INFLIGHT_TOOL_BUDGET_MULTIPLIER,
   INFLIGHT_TOOL_STALL_ERROR,
   INFLIGHT_TOOL_STALL_REASON,
+  TOOL_QUIET_ALERT_CODE,
+  TOOL_QUIET_ALERT_RATIO,
 } from "./stall-policy.js";
 
 export type {
@@ -930,7 +932,60 @@ export function createSqlJobLifecycleApplication(
           ),
         );
         // SAFETY: postgres.js 事务句柄与 sql 暴露同样的 tagged-template 接口，类型系统看不到这层等价。
-        return rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
+        const reaped = rows([...inflightStalled, ...result] as unknown as JobLifecycleRow[]);
+        // #1543：软超时只预警通道（tool_quiet）。严格位于 [toolQuietAlertSec, inflightBudget) 区间；
+        // 只写 payload_json.runtime_activity 标记，不写 events（避免刷新 lastActivity）、不杀 Job、不唤醒 Hub。
+        const softAlertSec = tx`LEAST(
+              GREATEST(${floorSec}::int, FLOOR(GREATEST(${floorSec}::int * ${inflightMultiplier}::int, ${inflightMin}::int)::double precision * ${TOOL_QUIET_ALERT_RATIO}::double precision)::int),
+              GREATEST(${floorSec}::int * ${inflightMultiplier}::int, ${inflightMin}::int) - 1
+            )`;
+        const softAlertWindow = tx`${softAlertSec}::int * interval '1 second'`;
+        const quietRows = await tx`
+          WITH due(due_id) AS (
+            SELECT id FROM jobs
+            WHERE status = 'running'
+              AND started_at IS NOT NULL
+              AND ${configuredSec}::int > 0
+              AND ${leaseLive}
+              AND ${inflightSignal}
+              AND ${trustedMarkerAt} IS NOT NULL
+              AND ${trustedMarkerAt} + ${softAlertWindow} <= now()
+              AND ${lastActivity} + ${softAlertWindow} <= now()
+              AND ${trustedMarkerAt} + ${inflightBudget} > now()
+              AND ${lastActivity} + ${inflightBudget} > now()
+              AND COALESCE(payload_json #>> '{runtime_activity,tool_quiet_alerted_for_at}', '')
+                  <> COALESCE(payload_json #>> '{runtime_activity,at}', '')
+            ORDER BY started_at ASC, id ASC
+            LIMIT ${REAPER_BATCH_LIMIT}
+            FOR UPDATE OF jobs SKIP LOCKED
+          )
+          UPDATE jobs
+          SET payload_json = jsonb_set(
+                jsonb_set(
+                  payload_json,
+                  '{runtime_activity,tool_quiet_alerted_for_at}',
+                  to_jsonb(COALESCE(payload_json #>> '{runtime_activity,at}', '')),
+                  true
+                ),
+                '{runtime_activity,tool_quiet_alert}',
+                jsonb_build_object(
+                  'code', ${TOOL_QUIET_ALERT_CODE}::text,
+                  'tool', COALESCE(NULLIF(payload_json #>> '{runtime_activity,inflight_tool}', ''), 'unknown'),
+                  'signal_at', payload_json #>> '{runtime_activity,at}',
+                  'alerted_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                  'alert_sec', ${softAlertSec}::int,
+                  'budget_sec', EXTRACT(EPOCH FROM ${inflightBudget})::int
+                ),
+                true
+              )
+          FROM due
+          WHERE jobs.id = due.due_id
+          RETURNING id, payload_json #>> '{runtime_activity,inflight_tool}' AS tool, ${softAlertSec}::int AS alert_sec`;
+        for (const row of quietRows) {
+          inc("job_tool_quiet_alerts_total");
+          console.warn(`[reaper] ${TOOL_QUIET_ALERT_CODE} job=${String(row.id)} tool=${String(row.tool ?? "unknown")} alert_sec=${String(row.alert_sec)} (alert-only)`);
+        }
+        return reaped;
       });
     },
 

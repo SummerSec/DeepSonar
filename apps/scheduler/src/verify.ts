@@ -9,6 +9,7 @@ import { VerificationEvidence, type VerificationEvidence as VerificationEvidence
 import { sql } from "./db.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { planCompletionBlockers } from "./domains/plan-protocol/decision.js";
+import { evaluateAttemptAndEffectCloseBlockers } from "./domains/hub-orchestration/close-gate.js";
 import { invalidVerification } from "./control-input.js";
 import {
   careSeverities,
@@ -1600,13 +1601,7 @@ export async function hasSucceededRoleWork(tx: Tx, canvasId: string): Promise<bo
   return rows.length > 0;
 }
 
-/**
- * 统一分析完成门（Hub complete 与 maxHubRounds 护栏共用）。
- * - 阈值范围内 Finding ∈ {confirmed, needs_human, refuted, inconclusive}（needs_human 含 human blocker 校验）
- * - 无未关闭 verification round
- * - 无活跃工作（可排除当前 job）
- * - 至少一次普通角色成功 Job（防空图成功报告）
- */
+/** 统一分析完成门：Finding/round 收敛 + 无活跃工作/Attempt/未结算效果 + 至少一次普通角色成功 Job。 */
 export async function evaluateAnalysisCompleteGate(
   tx: Tx,
   canvasId: string,
@@ -1615,31 +1610,17 @@ export async function evaluateAnalysisCompleteGate(
   const conv = await canvasFindingsConverged(tx, canvasId);
   const blockers = [...conv.blockers, ...await planCompletionBlockers(tx as unknown as typeof sql,canvasId)];
   const problems = [...conv.problems];
-
   if (await hasActiveWorkJobs(tx, canvasId, opts?.excludeJobId)) {
     blockers.push("active_work");
-    problems.push({
-      finding_id: "",
-      title: "",
-      severity: "",
-      verify_status: "",
-      issue: "仍有活跃工作 Job（角色/Hub/Verify）",
-      in_care_scope: false,
-    });
+    problems.push({ finding_id: "", title: "", severity: "", verify_status: "", issue: "仍有活跃工作 Job（角色/Hub/Verify）", in_care_scope: false });
   }
-
+  const attemptEffects = await evaluateAttemptAndEffectCloseBlockers(tx as unknown as typeof sql, canvasId, opts?.excludeJobId);
+  blockers.push(...attemptEffects.blockers);
+  problems.push(...attemptEffects.problems);
   if (!(await hasSucceededRoleWork(tx, canvasId))) {
     blockers.push("no_role_work");
-    problems.push({
-      finding_id: "",
-      title: "",
-      severity: "",
-      verify_status: "",
-      issue: "尚未执行任何普通角色 Job（空图不可 complete/Report）",
-      in_care_scope: false,
-    });
+    problems.push({ finding_id: "", title: "", severity: "", verify_status: "", issue: "尚未执行任何普通角色 Job（空图不可 complete/Report）", in_care_scope: false });
   }
-
   return { ok: blockers.length === 0, blockers, problems };
 }
 
