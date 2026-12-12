@@ -7,9 +7,9 @@
 
 ## 基线与交付边界
 
-实现基线为 main `0841f827`，已含 A 审计可见性 #782、操作员判据/留存证据绑定 #785、B 首片 #791 与设计对照 #786。本切片补 B 的 Plan 成功接纳回执恢复，并在独立 v2 合约中接入执行型路线；B 的每 Canvas 单步预算仍不改变。
+实现基线为 main `0841f827`，已含 A 审计可见性 #782、操作员判据/留存证据绑定 #785、B 首片 #791 与设计对照 #786。此处补 B 的 Plan 成功接纳回执恢复，并在独立 v2 合约中接入执行型路线；B 的每 Canvas 单步预算仍不改变。
 
-#791 的 [B 实现范围](https://github.com/SummerSec/DeepSonar/blob/1c04804e364e7c55522857c1f060bf9f308ace81/docs/PLAN_GAP_PROJECTION.md#b既有-intent-上的一次补证) 是一次补证行为说明；本文保留 B 设计边界，并在文末记录 C/v2 的当前实现。不能通过修改措辞将仍未实现的语义质量或真实效果验收视为已完成。
+议题 #791 的 [B 实现范围](https://github.com/SummerSec/DeepSonar/blob/1c04804e364e7c55522857c1f060bf9f308ace81/docs/PLAN_GAP_PROJECTION.md#b既有-intent-上的一次补证) 是一次补证行为说明；本文保留 B 设计边界，并在文末记录 C/v2 的当前实现。不能通过修改措辞将仍未实现的语义质量或真实效果验收视为已完成。
 
 [Plan](../packages/shared-types/src/plan.ts) 已有目标、CompletionPolicy、依赖、预算、结果与审计。v1 `submit_plan` / `submit_plan_result` 本身不直接派发；#791 的首次显式 `submit_plan` 还启用当前 Canvas 的决策/自动完成门禁。[Hub 决策处理](../apps/scheduler/src/domains/event-ingestion/side-effects.ts) 才通过既有 Intent 派发，且派发前重做引用、角色、镜像与快照校验。B 不使 submit_plan 单独执行，也不新增第二套 Plan/Job/执行引擎。v2 的执行型 `submit_plan` 是明确的新版本契约：Scheduler 在同一事件事务中调用同一个 Hub Intent materializer，仍不建立第二执行通道。
 
@@ -42,7 +42,7 @@ complete 采用正向允许规则，不能只列少数禁止态：必须覆盖�
 
 ## 契约扩展位置
 
-#791 已在现有 `plan.ts` 内定义版本化 **PlanDecisionBasis**，由现有 HubDecisionPayload/HumanPayload 引用；它只有依据/版本元数据，不复制 PlanTask、CompletionPolicy、PlanResult 或 Intent 的工作字段。首次元数据形态使用显式 `v:1`；若实际实现需要给现有 Plan/PlanResult 本体新增字段，必须按原契约升级其 literal 版本，禁止偷偷扩展现有 v1。旧数据仅作为不可变历史读取，不作为新运行时兼容输入。
+议题 #791 已在现有 `plan.ts` 内定义版本化 **PlanDecisionBasis**，由现有 HubDecisionPayload/HumanPayload 引用；它只有依据/版本元数据，不复制 PlanTask、CompletionPolicy、PlanResult 或 Intent 的工作字段。首次元数据形态使用显式 `v:1`；若实际实现需要给现有 Plan/PlanResult 本体新增字段，必须按原契约升级其 literal 版本，禁止偷偷扩展现有 v1。旧数据仅作为不可变历史读取，不作为新运行时兼容输入。
 
 以下保留设计概念字段；不能将它直接当作当前 API schema。#791 的 `plan_basis` 将 objective_ref 展开为 plan_job_id/plan_sha256/criterion_id，另要求 expected_task_input_sha256、expected_projection_sha256；当前只有 rationale，没有独立 unresolved 字段。若需要结构化 unresolved，仍须后续契约与测试，不声称已交付。
 
@@ -104,13 +104,13 @@ GET 原 operation 的 receipt_key 始终只读；进程缓存丢失或 handler �
 
 测试必须通过真实隔离 PostgreSQL 的控制 API → ingestion → Intent/Job → fake Attempt/retained bytes → graph projection；仅单元 mock 或手写数据库断言不算补证闭环。合成 fixtures 使用固定目标与来源字节、逐例记录 expected/observed，不使用真实模型或生产服务。CI 必须实际调用新增单元和 DB 入口，最终对精确 PR head 检查终态。
 
-#791 的精确 head `1c04804e` 已通过 [ci](https://github.com/SummerSec/DeepSonar/actions/runs/40910039012) 与 [双架构 Reverse](https://github.com/SummerSec/DeepSonar/actions/runs/40910038950)。Plan 的三项 PostgreSQL 回归涵盖 Control → 实际 Intent 子 Job → 假 Worker 留存文件/emit_fact → 真实终态结算 → 既有自动 Hub 唤醒 → 重读来源 → 人工停止；另有实际字节、操作员绑定、全判据读取后通过 Control 提交 complete 的正向样本。首次省略依据、自动报告绕过、并发、过期版本、预算重置与 unknown effect 有回归证据。上述证据不宣称本表所有业务样本均已逐例完成，不覆盖真实模型收益；持久回执的新增回归见下文。
+议题 #791 的精确 head `1c04804e` 已通过 [ci](https://github.com/SummerSec/DeepSonar/actions/runs/40910039012) 与 [双架构 Reverse](https://github.com/SummerSec/DeepSonar/actions/runs/40910038950)。Plan 的三项 PostgreSQL 回归涵盖 Control → 实际 Intent 子 Job → 假 Worker 留存文件/emit_fact → 真实终态结算 → 既有自动 Hub 唤醒 → 重读来源 → 人工停止；另有实际字节、操作员绑定、全判据读取后通过 Control 提交 complete 的正向样本。首次省略依据、自动报告绕过、并发、过期版本、预算重置与 unknown effect 有回归证据。上述证据不宣称本表所有业务样本均已逐例完成，不覆盖真实模型收益；持久回执的新增回归见下文。
 
 ## 真实效果验收和剩余工作
 
 离线样本只证明来源、决策检查、调度原子性与恢复边界。真实模型效果未验证，不声称质量或收益提升。独立人工标注、来源隔离的质量评审与其他非模型质量验收不由本批工程测试替代。
 
-本切片扩展 plan-decision.integration.test.ts，使用两组 inline/file 业务样本验证：已持久接纳但 ingestion 前失败、无 handler 只读原结果、unknown effect 阻止恢复、原 Attempt 恢复一次、同 key 改输入/文件/operation 冲突与最终 CAS。executor 竞态测试覆盖预留不结算、旧 preflight 不覆盖、同事件 ID 普通调用不能绕过预留及失败释放。测试模拟重启后的内存缓存和 handler 丢失，不声称重新启动真实模型或恢复其会话。
+此处扩展 plan-decision.integration.test.ts，使用两组 inline/file 业务样本验证：已持久接纳但 ingestion 前失败、无 handler 只读原结果、unknown effect 阻止恢复、原 Attempt 恢复一次、同 key 改输入/文件/operation 冲突与最终 CAS。executor 竞态测试覆盖预留不结算、旧 preflight 不覆盖、同事件 ID 普通调用不能绕过预留及失败释放。测试模拟重启后的内存缓存和 handler 丢失，不声称重新启动真实模型或恢复其会话。
 
 未派发路线修订的 v1 已实现边界、版本字段与恢复行为见[路线修订](PLAN_GAP_PROJECTION.md#未派发路线修订)。它不开放用户目标变更或追加 B 补证预算。
 

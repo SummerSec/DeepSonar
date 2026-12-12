@@ -52,7 +52,13 @@
 
 行为验收应覆盖：技术 confirmed 不计目标完成；伪造 raw_json authority 无效；来源 Job/Artifact/node/events/Attempt 失效；当前 Fact 撤销；Canvas 删除/修改契约；无 Finding 的来源快照；截断；模型正文/Markdown 注入无法覆盖结论；Task/Finding 报告及 SARIF 的一致边界；投影变化生成新版本；近契约上限的单 Finding 输入去重后仍保留全部源规则与判据。实现入口与测试见 [来源投影测试](../apps/scheduler/src/task-outcome-report.test.ts)和[报告正文测试](../apps/scheduler/src/report-numeric-fidelity.test.ts)，实际运行结果以 PR 记录为准。
 
-报告防误报已接普通 Job 的来源隔离评审与逐判据展示，不认证不同人/模型，也不代替 #775 完成 authority。#822 程序资格不由普通评审、Agent 声明、技术 confirmed 或 `program_rule_review` 单独推导。#819 的身份/关系工程也不能改变 Verify、任务评价或资格，强关系尚不发布，独立质量输入仍缺失。无契约保持未评估；无需生产或真实模型试验，独立质量按[本轮范围](<../AGENTS.md#豁免范围>)暂缓而非通过。本轮工程已随 [#831 在 fdb55a01 主线 Actions 验收](<TASK_DISPATCH_ACCEPTANCE.md#831-engineering-acceptance-2026-11-01>)；历史 Verify/Report、schema rebuild/CLI 备份恢复和本地 base 镜像 RPC/独立生产 guard 保留原范围，后者见 [RPC 专题](PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。后续修复 SHA、最终 main 与正式发布通道/平台、registry/catalog 仍另验，质量/成本收益 unknown。
+报告防误报已接普通 Job 的来源隔离评审与逐判据展示，不认证不同人/模型，也不代替 #775 完成 authority。#822 程序资格不由普通评审、Agent 声明、技术 confirmed 或 `program_rule_review` 单独推导。
+
+#819 的身份/关系工程也不能改变 Verify、任务评价或资格，强关系尚不发布，独立质量输入仍缺失。无契约保持未评估；无需生产或真实模型试验，独立质量按[本轮范围](<../AGENTS.md#豁免范围>)暂缓而非通过。
+
+本轮工程已随 [#831 在 fdb55a01 主线 Actions 验收](<TASK_DISPATCH_ACCEPTANCE.md#831-engineering-acceptance-2026-11-01>)；历史 Verify/Report、schema rebuild/CLI 备份恢复和本地 base 镜像 RPC/独立生产 guard 保留原范围，后者见 [RPC 专题](PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)。
+
+后续修复 SHA、最终 main 与正式发布通道/平台、registry/catalog 仍另验，质量/成本收益 unknown。
 
 
 ## 独立程序规则投影
@@ -72,4 +78,4 @@ requirement satisfied 表示满足要求，exclusion satisfied 表示未命中�
 
 只有显式授权 operator 才能写入资格评审；Agent/internal actor、viewer、Finding maker 自批准、客户端 payload 中伪造的 reviewer、缺证据、规则版本/目标不匹配、材料撤销或历史截断均 fail closed。历史评审保留并可查询；当前 Finding、证据或材料变化会重新计算 projection，结果为 `not_assessed`、`eligible`、`ineligible` 或 `blocked`。技术 `confirmed` 不会单独改变资格，资格也不会改写技术状态或创建新的执行通道。
 
-#822 当前读取采用一致快照，并复核实际证据与多个有效评审；冲突、失效和不完整读取不得产出正向资格。目标授权的 immutable grant 另由 [ADR 0011](architecture/adr/0011-trusted-target-authorization.md)治理，授权查询、操作员材料登记或 report 生成均不证明外部官方来源真实，不执行漏洞提交。
+议题 #822 当前读取采用一致快照，并复核实际证据与多个有效评审；冲突、失效和不完整读取不得产出正向资格。目标授权的 immutable grant 另由 [ADR 0011](architecture/adr/0011-trusted-target-authorization.md)治理，授权查询、操作员材料登记或 report 生成均不证明外部官方来源真实，不执行漏洞提交。
