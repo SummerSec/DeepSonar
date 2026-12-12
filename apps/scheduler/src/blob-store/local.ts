@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { assertSharedAssetBlobUri } from "./keys.js";
+import { assertManagedBlobUri } from "./keys.js";
 import type { BlobPutOptions, BlobStore } from "./types.js";
 
 function absolutePath(root: string, key: string): string {
-  const safe = assertSharedAssetBlobUri(key);
+  const safe = assertManagedBlobUri(key);
   const absolute = path.resolve(root, ...safe.split("/"));
   const rootResolved = path.resolve(root) + path.sep;
   if (!absolute.startsWith(rootResolved) && absolute !== path.resolve(root)) {

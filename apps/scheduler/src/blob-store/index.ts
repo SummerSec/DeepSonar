@@ -4,7 +4,14 @@ import { S3BlobStore } from "./s3.js";
 import type { BlobStore, BlobStoreKind } from "./types.js";
 
 export type { BlobStore, BlobStoreKind, BlobPutOptions } from "./types.js";
-export { assertSharedAssetBlobUri, objectKeyFor, sharedAssetBlobUri } from "./keys.js";
+export {
+  assertManagedBlobUri,
+  assertSharedAssetBlobUri,
+  assertWorkspaceSnapshotBlobUri,
+  objectKeyFor,
+  sharedAssetBlobUri,
+  workspaceSnapshotBlobUri,
+} from "./keys.js";
 export { LocalBlobStore } from "./local.js";
 export { S3BlobStore } from "./s3.js";
 

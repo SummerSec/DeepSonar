@@ -8,7 +8,7 @@ import {
   S3Client,
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
-import { assertSharedAssetBlobUri, objectKeyFor } from "./keys.js";
+import { assertManagedBlobUri, objectKeyFor } from "./keys.js";
 import type { BlobPutOptions, BlobStore } from "./types.js";
 
 export interface S3BlobStoreOptions {
@@ -85,7 +85,7 @@ export class S3BlobStore implements BlobStore {
   }
 
   private cachePath(blobUri: string): string {
-    const safe = assertSharedAssetBlobUri(blobUri);
+    const safe = assertManagedBlobUri(blobUri);
     const absolute = path.resolve(this.cacheDir, ...safe.split("/"));
     const root = this.cacheDir + path.sep;
     if (!absolute.startsWith(root) && absolute !== this.cacheDir) throw new Error("invalid_asset_blob_uri");

@@ -373,13 +373,13 @@ if (testDatabaseUrl) {
               { mode: "apply", dump: false, terminateScheduler: false },
             );
             assert.equal(result.plan.currentVersion, 84);
-            assert.equal(result.plan.targetVersion, 85);
+            assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
             assert.equal(result.applied, true);
             const sourcePlan = result.plan.tables.find(table => table.table === "skill_sources");
             assert.equal(sourcePlan?.action, "copy");
             assert.deepEqual(sourcePlan?.added, ["official_catalog_version"]);
             await withReserved(db, conn => runMigrations(conn));
-            assert.equal((await db`SELECT version FROM schema_meta WHERE id='global'`)[0]?.version, 85);
+            assert.equal((await db`SELECT version FROM schema_meta WHERE id='global'`)[0]?.version, SCHEMA_VERSION);
             assert.deepEqual(await platformState(), beforePlatform);
             assert.deepEqual(await projectState(), beforeProject);
 
