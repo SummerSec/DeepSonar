@@ -84,6 +84,7 @@ class ImpersonatedResponse:
         primary_ip: str | None = None,
         local_ip: str | None = None,
         tls_profile: str | None = None,
+        streaming: bool = False,
     ) -> None:
         self.status_code = status_code
         self.headers = headers
@@ -91,6 +92,7 @@ class ImpersonatedResponse:
         self.primary_ip = primary_ip
         self.local_ip = local_ip
         self.tls_profile = tls_profile
+        self.streaming = streaming
 
 
 def apply_tls_server_options(options: Any, ciphers: str | None, tls_min: str | None, tls_max: str | None) -> list[str]:
@@ -256,7 +258,16 @@ async def forward_with_tls_impersonation(
         try:
             resp_headers, content_type = _collect_impersonated_headers(getattr(resp, "headers", None))
             if "text/event-stream" in content_type:
-                return None
+                # The request already left. Do not return None or mitmproxy sends it again.
+                return ImpersonatedResponse(
+                    status_code=int(resp.status_code),
+                    headers=resp_headers,
+                    content=b"",
+                    primary_ip=str(getattr(resp, "primary_ip", "") or "").strip() or None,
+                    local_ip=str(getattr(resp, "local_ip", "") or "").strip() or None,
+                    tls_profile=profile,
+                    streaming=True,
+                )
             if hasattr(resp, "aiter_content"):
                 chunks: list[bytes] = []
                 async for chunk in resp.aiter_content():
@@ -445,6 +456,9 @@ class DeepSonarTrafficAuditAddon:
         if error_override is not None:
             capture_status = "interrupted"
             visibility_reason = error_override
+        elif meta.get("deepsonar_streaming"):
+            capture_status = "truncated"
+            visibility_reason = "streaming_body_not_buffered"
         elif getattr(flow, "error", None) is not None:
             capture_status = "interrupted"
             flow_err = getattr(flow, "error", None)
@@ -584,6 +598,8 @@ class DeepSonarTrafficAuditAddon:
             return
         if result is None:
             return
+        if result.streaming:
+            meta["deepsonar_streaming"] = True
         if result.tls_profile:
             meta["deepsonar_tls_profile"] = result.tls_profile
         if result.primary_ip:

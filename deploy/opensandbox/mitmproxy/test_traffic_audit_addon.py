@@ -166,7 +166,11 @@ class TlsServerOptionTests(unittest.TestCase):
                 async_session_factory=_SseAsyncSession,
             )
         )
-        self.assertIsNone(sse_res)
+        self.assertIsNotNone(sse_res)
+        assert sse_res is not None
+        self.assertTrue(sse_res.streaming)
+        self.assertEqual(sse_res.content, b"")
+        self.assertEqual(sse_res.status_code, 200)
 
         class _ChunkResponse:
             status_code = 201
