@@ -1,0 +1,210 @@
+/**
+ * DeepSonar-Vulnology 常驻 JSONL 客户端。
+ * 复用单个 `deepsonar-vulnology serve` 子进程（一次加载 `.olean`），
+ * 串行化请求并提供超时保护与异常退出后的自动拉起。
+ */
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+
+export type VulnologySourceBinding = {
+  path: string;
+  sha256: string;
+  start_byte?: number;
+  end_byte?: number;
+};
+
+export type VulnologyRequest = {
+  rule?: string;
+  cwe?: string;
+  expect?: "vulnerable" | "safe";
+  sources?: readonly VulnologySourceBinding[];
+  evidence: Record<string, unknown>;
+};
+
+export type VulnologyVerifiedSource = {
+  path: string;
+  sha256: string;
+  start_byte: number;
+  end_byte: number;
+  byte_count: number;
+};
+
+export type VulnologyResponse = {
+  verdict: "proved" | "safe" | "rejected";
+  rule: string;
+  reportable?: boolean;
+  claim_state?: string;
+  lifted_parents: string[];
+  failed_gates: string[];
+  axioms: string[];
+  verified_sources: VulnologyVerifiedSource[];
+  elapsed_ms: number;
+  error?: string;
+};
+
+export type VulnologyClientOptions = {
+  bin: string;
+  baseDir?: string;
+  oleanDir?: string;
+  timeoutMs?: number;
+};
+
+type PendingCall = {
+  resolve: (value: VulnologyResponse) => void;
+  reject: (reason: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+export class VulnologyServeClient {
+  private readonly bin: string;
+  private readonly baseDir: string;
+  private readonly oleanDir: string;
+  private readonly timeoutMs: number;
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private rl: readline.Interface | null = null;
+  private inFlight: PendingCall | null = null;
+  private tail: Promise<unknown> = Promise.resolve();
+  private disposed = false;
+
+  constructor(opts: VulnologyClientOptions) {
+    this.bin = opts.bin.trim();
+    this.baseDir = (opts.baseDir ?? "").trim();
+    this.oleanDir = (opts.oleanDir ?? "").trim();
+    this.timeoutMs = opts.timeoutMs ?? 5000;
+  }
+
+  private ensureProcess(): ChildProcessWithoutNullStreams {
+    if (this.disposed) {
+      throw new Error("VulnologyServeClient 已销毁");
+    }
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      return this.child;
+    }
+    if (!this.bin) {
+      throw new Error("未配置 DEEPSONAR_VULNOLOGY_BIN");
+    }
+    const args = ["serve"];
+    if (this.baseDir) args.push("--base-dir", this.baseDir);
+    if (this.oleanDir) args.push("--olean-dir", this.oleanDir);
+
+    const elanBin = path.join(os.homedir(), ".elan", "bin");
+    const currentPath = process.env.PATH ?? "";
+    const childPath = currentPath.split(path.delimiter).includes(elanBin)
+      ? currentPath
+      : currentPath
+        ? `${currentPath}${path.delimiter}${elanBin}`
+        : elanBin;
+    const proc = spawn(this.bin, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, PATH: childPath },
+    });
+    let stderrTail = "";
+    proc.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-2048);
+    });
+    const rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      const active = this.inFlight;
+      if (!active) return;
+      this.inFlight = null;
+      clearTimeout(active.timer);
+      try {
+        const parsed = JSON.parse(trimmed) as VulnologyResponse;
+        active.resolve(parsed);
+      } catch (err) {
+        active.reject(
+          new Error(`deepsonar-vulnology 返回非 JSON 响应: ${err instanceof Error ? err.message : String(err)}`),
+        );
+      }
+    });
+
+    const failActive = (msg: string) => {
+      const active = this.inFlight;
+      if (active) {
+        this.inFlight = null;
+        clearTimeout(active.timer);
+        active.reject(new Error(msg));
+      }
+      if (this.child === proc) {
+        this.child = null;
+        this.rl?.close();
+        this.rl = null;
+      }
+    };
+
+    proc.on("error", (err) => failActive(`启动 deepsonar-vulnology 失败: ${err.message}`));
+    proc.on("exit", (code, signal) => {
+      const detail = stderrTail.trim();
+      failActive(
+        `deepsonar-vulnology 进程意外退出 (code=${code ?? "null"}, signal=${signal ?? "null"})${detail ? `: ${detail}` : ""}`,
+      );
+    });
+
+    this.child = proc;
+    this.rl = rl;
+    return proc;
+  }
+
+  /** 向常驻 Lean 4 内核发送单条 JSONL 请求并等待结果。 */
+  verify(request: VulnologyRequest, timeoutMs = this.timeoutMs): Promise<VulnologyResponse> {
+    const run = this.tail.then(() => this.sendOnce(request, timeoutMs));
+    this.tail = run.catch(() => {});
+    return run;
+  }
+
+  private sendOnce(request: VulnologyRequest, timeoutMs: number): Promise<VulnologyResponse> {
+    return new Promise<VulnologyResponse>((resolve, reject) => {
+      let proc: ChildProcessWithoutNullStreams;
+      try {
+        proc = this.ensureProcess();
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (this.inFlight) {
+          this.inFlight = null;
+          this.killProcess();
+          reject(new Error(`deepsonar-vulnology 核验超时 (${timeoutMs} ms)`));
+        }
+      }, timeoutMs);
+      this.inFlight = { resolve, reject, timer };
+      try {
+        proc.stdin.write(`${JSON.stringify(request)}\n`);
+      } catch (err) {
+        this.inFlight = null;
+        clearTimeout(timer);
+        this.killProcess();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private killProcess(): void {
+    this.rl?.close();
+    this.rl = null;
+    if (this.child) {
+      try {
+        this.child.kill("SIGKILL");
+      } catch {
+        // 忽略已退出进程错误
+      }
+      this.child = null;
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    const active = this.inFlight;
+    if (active) {
+      this.inFlight = null;
+      clearTimeout(active.timer);
+      active.reject(new Error("VulnologyServeClient 已关闭"));
+    }
+    this.killProcess();
+  }
+}
