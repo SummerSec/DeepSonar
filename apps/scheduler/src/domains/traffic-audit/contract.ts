@@ -203,36 +203,6 @@ export interface IngestTrafficRecordInput {
   summary?: Record<string, unknown>;
   rawPayload?: RawTrafficPayload | null;
   observedAt?: string;
-  /** Platform secrets belonging to this execution that must never enter storage or index. */
-  platformSecrets?: readonly string[];
-}
-
-export function stripPlatformSecretsFromText(
-  text: string | null | undefined,
-  _extraSecrets: readonly string[] = [],
-): string | null {
-  if (text === null || text === undefined) return null;
-  return text;
-}
-
-export function scrubHeadersForPlatform(
-  headers: Array<[string, string]> | undefined,
-  _trafficClass: TrafficClass,
-  _extraSecrets: readonly string[] = [],
-): Array<[string, string]> | undefined {
-  return headers;
-}
-
-export function scrubRawPayload(
-  payload: RawTrafficPayload | null | undefined,
-  _trafficClass: TrafficClass,
-  _extraSecrets: readonly string[] = [],
-): RawTrafficPayload | null {
-  return payload ?? null;
-}
-
-export function scrubJsonValue(value: unknown, _extraSecrets: readonly string[] = []): unknown {
-  return value;
 }
 
 export function normalizePathEvidence(

@@ -176,7 +176,6 @@ if (!testDatabaseUrl) {
         projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: attA1_1, seq: 1,
         agentInstanceId: "hub-agent-1", agentRole: "hub",
         ...liveObs.event,
-        platformSecrets: [platformJobSecret],
       }, { db: sql, blobStore });
 
       // Subagent in same Job + Attempt (distinct agent_instance_id) + unknown attribution record (no guessing!)
@@ -205,7 +204,6 @@ if (!testDatabaseUrl) {
           },
           response: { status_code: 200, body_base64: Buffer.from("resp").toString("base64") },
         },
-        platformSecrets: [platformJobSecret],
       }, { db: sql, blobStore });
 
       // Retry Attempt (attempt_no=2) on jobA1 must NOT overwrite attempt_no=1 history

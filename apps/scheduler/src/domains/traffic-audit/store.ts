@@ -26,9 +26,6 @@ import {
   DEFAULT_RETENTION_DAYS,
   normalizePathEvidence,
   resolveAttribution,
-  scrubJsonValue,
-  scrubRawPayload,
-  stripPlatformSecretsFromText,
   type CaptureMode,
   type CaptureSessionStatus,
   type CaptureStatus,
@@ -471,7 +468,6 @@ export async function ingestTrafficRecord(
 ): Promise<TrafficEvidenceSummary> {
   const db = options.db ?? defaultSql;
   const store = options.blobStore ?? getTrafficEvidenceBlobStore();
-  const extraSecrets = input.platformSecrets ?? [];
   const policy = await getProjectTrafficAuditPolicy(input.projectId, db);
   const retentionDays = options.retentionDays ?? policy?.retention_days ?? DEFAULT_RETENTION_DAYS;
   const maxAttemptBytes = options.maxBytesPerAttempt ?? policy?.max_bytes_per_attempt ?? DEFAULT_MAX_BYTES_PER_ATTEMPT;
@@ -479,13 +475,10 @@ export async function ingestTrafficRecord(
 
   const { agentInstanceId, attributionStatus } = resolveAttribution(input.agentInstanceId, input.attributionStatus);
   const pathEvidence = normalizePathEvidence(input.pathEvidence, input.targetHost, input.targetPort);
-  const isPlatform = input.trafficClass === "platform_control" || input.trafficClass === "model_gateway";
-  const cleanedPathQuery = isPlatform
-    ? stripPlatformSecretsFromText(input.pathQuery?.split("?")[0] ?? null, extraSecrets)
-    : stripPlatformSecretsFromText(input.pathQuery ?? null, extraSecrets);
-  const scrubbedSummary = scrubJsonValue(input.summary ?? {}, extraSecrets) as Record<string, unknown>;
-  const scrubbedDns = input.dnsEvidence ? (scrubJsonValue(input.dnsEvidence, extraSecrets) as Record<string, unknown>) : null;
-  const scrubbedPayload: RawTrafficPayload | null = scrubRawPayload(input.rawPayload, input.trafficClass, extraSecrets);
+  const cleanedPathQuery = input.pathQuery ?? null;
+  const scrubbedSummary = { ...(input.summary ?? {}) } as Record<string, unknown>;
+  const scrubbedDns = input.dnsEvidence ?? null;
+  const scrubbedPayload: RawTrafficPayload | null = input.rawPayload ?? null;
   scrubbedSummary.response_mime = classifyMimeCategory(
     extractResponseContentType(scrubbedPayload),
     input.protocol,
@@ -507,7 +500,7 @@ export async function ingestTrafficRecord(
   let blobSha256: string | null = null;
   let blobBytes = 0;
   let captureStatus: CaptureStatus = input.captureStatus;
-  let visibilityReason = stripPlatformSecretsFromText(input.visibilityReason ?? null, extraSecrets);
+  let visibilityReason = input.visibilityReason ?? null;
   let quotaHit: "attempt" | "project" | null = null;
 
   if (scrubbedPayload) {

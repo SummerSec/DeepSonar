@@ -11,9 +11,6 @@ import {
   TrafficAuditPolicyPatchSchema,
   normalizePathEvidence,
   resolveAttribution,
-  scrubJsonValue,
-  scrubRawPayload,
-  stripPlatformSecretsFromText,
 } from "./contract.js";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
@@ -66,77 +63,6 @@ test("addon NDJSON line maps to an ingest record and drops unknown protocols", (
   assert.equal(mapped?.targetHost, "api.lab.internal");
   assert.equal(mapped?.seq, 0);
   assert.equal(addonLineToIngest({ seq: 1, traffic_class: "target", protocol: "icmp", capture_status: "complete" }, scope), null);
-});
-
-test("traffic raw payloads keep platform and target bytes without redaction", () => {
-  const jobToken = "ds_job_live_secret_token_1234567890";
-  const gwToken = "ds_gw_live_secret_token_abcdef12345";
-  const apiToken = "deepsonar_prod_a1b2c3d4_SuperSecretTokenValue12345";
-
-  const platformPayload = scrubRawPayload(
-    {
-      kind: "http",
-      request: {
-        method: "POST",
-        url: `http://deepsonar-gateway-proxy/gateway/v1/messages?token=${gwToken}`,
-        headers: [
-          ["Authorization", `Bearer ${gwToken}`],
-          ["X-DeepSonar-Job-Token", jobToken],
-          ["Content-Type", "application/json"],
-        ],
-        body_base64: Buffer.from(`{"secret":"${jobToken}"}`).toString("base64"),
-      },
-      response: {
-        status_code: 200,
-        headers: [["Set-Cookie", "session=secret-cookie"]],
-        body_base64: Buffer.from("gateway-response-body").toString("base64"),
-      },
-    },
-    "model_gateway",
-    [jobToken, gwToken],
-  );
-
-  const serializedPlatform = JSON.stringify(platformPayload);
-  assert.ok(serializedPlatform.includes(jobToken));
-  assert.ok(serializedPlatform.includes(gwToken));
-  assert.ok(serializedPlatform.includes("secret-cookie"));
-  assert.equal(
-    Buffer.from(platformPayload?.request?.body_base64 ?? "", "base64").toString("utf8"),
-    `{"secret":"${jobToken}"}`,
-  );
-  assert.equal(Buffer.from(platformPayload?.response?.body_base64 ?? "", "base64").toString("utf8"), "gateway-response-body");
-
-  // Authorized target payload keeps its own target auth header & body unredacted.
-  const targetPayload = scrubRawPayload(
-    {
-      kind: "https",
-      request: {
-        method: "POST",
-        url: "https://target.internal/v1/orders?debug=1",
-        headers: [["Authorization", "Bearer target-app-token"]],
-        body_base64: Buffer.from('{"order_id":42,"secret":"target-original"}').toString("base64"),
-      },
-      response: {
-        status_code: 200,
-        headers: [["Content-Type", "application/json"]],
-        body_base64: Buffer.from('{"ok":true}').toString("base64"),
-      },
-    },
-    "target",
-    [jobToken, gwToken],
-  );
-
-  assert.deepEqual(targetPayload?.request?.headers, [["Authorization", "Bearer target-app-token"]]);
-  assert.equal(
-    Buffer.from(targetPayload?.request?.body_base64 ?? "", "base64").toString("utf8"),
-    '{"order_id":42,"secret":"target-original"}',
-  );
-
-  assert.equal(stripPlatformSecretsFromText(`leak=${apiToken}`), `leak=${apiToken}`);
-  assert.deepEqual(scrubJsonValue({ authorization: "Bearer x", note: jobToken }, [jobToken]), {
-    authorization: "Bearer x",
-    note: jobToken,
-  });
 });
 
 test("path evidence separates DNS candidates, config hops, proxy entry, and marks unverified proxied target IP unknown", () => {
