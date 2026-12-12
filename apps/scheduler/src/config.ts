@@ -567,6 +567,8 @@ export const config = {
     enabled: bool("DEEPSONAR_VULNOLOGY_ENABLED", true),
     enforce: bool("DEEPSONAR_VULNOLOGY_ENFORCE", true),
     requireRequest: bool("DEEPSONAR_VULNOLOGY_REQUIRE_REQUEST", false),
+    /** 逗号分隔的 Profile 列表（如 security.vulnerability），命中时缺 vulnology 块即阻断。 */
+    requireForProfiles: csv("DEEPSONAR_VULNOLOGY_REQUIRE_FOR_PROFILES").values,
     bin: str("DEEPSONAR_VULNOLOGY_BIN", ""),
     oleanDir: str("DEEPSONAR_VULNOLOGY_OLEAN_DIR", ""),
     baseDir: str("DEEPSONAR_VULNOLOGY_BASE_DIR", ""),
