@@ -271,11 +271,11 @@ class DeepSonarTrafficAuditAddon:
 
     def running(self) -> None:
         try:
-            from mitmproxy import ctx
+            options = getattr(__import__("mitmproxy"), "ctx").options
         except Exception:
             return
         apply_tls_client_options(
-            ctx.options,
+            options,
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_CIPHERS"),
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_MIN"),
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_CLIENT_MAX"),
