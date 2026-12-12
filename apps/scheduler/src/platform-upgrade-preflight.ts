@@ -30,8 +30,8 @@ const RULE_KEYS = new Set([
   "maxConcurrentJobs", "maxConcurrentProvisioning", "maxConcurrentByProvider", "maxConcurrentByAgentCli",
 ]);
 const ROW_KEYS: Record<string, string> = {
-  global_settings: "id rules_json updated_at runtime_registry_channel claims_paused claims_pause_reason claims_pause_note claims_paused_by claims_paused_at",
-  projects: "id name description status config_json created_at updated_at archived_at",
+  global_settings: "id dispatch_service_sequence dispatch_scan_served dispatch_scan_project_id rules_json updated_at runtime_registry_channel claims_paused claims_pause_reason claims_pause_note claims_paused_by claims_paused_at",
+  projects: "id name description status config_json dispatch_last_served dispatch_scan_priority dispatch_scan_created_at dispatch_scan_job_id created_at updated_at archived_at",
   agent_roles: "id name title description builtin kind project_id created_at updated_at ui_color",
   role_configs: "id role_id project_id agent_cli dsh_task_mode model allow_model_catalog_passthrough context_window_tokens env_keys env_vars_json modules_json skills_json commands_json mcps_json subagents_json platform_tools_json sandbox_limits_json runtime_knobs_json instructions_markdown runtime_image_key version created_at updated_at",
   role_config_files: "id role_config_id path content content_sha256 created_at updated_at",

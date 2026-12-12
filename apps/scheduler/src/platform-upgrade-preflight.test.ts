@@ -326,3 +326,70 @@ test("preflight uses canonical Pi route and Claude selector model resolution", (
     assert.deepEqual(codes(snapshot), []);
   }
 });
+
+test("preflight ROW_KEYS covers every full-row schema column including dispatch fairness state (#1538)", () => {
+  const schemaSql = readFileSync(new URL("../../../database/schema.sql", import.meta.url), "utf8");
+  const parseTableColumns = (table: string): string[] => {
+    const match = schemaSql.match(new RegExp(`CREATE TABLE(?: IF NOT EXISTS)? ${table}\\s*\\(([\\s\\S]*?)\\n\\);`));
+    assert.ok(match, `expected CREATE TABLE ${table} in database/schema.sql`);
+    const columns: string[] = [];
+    let depth = 0;
+    for (const raw of match[1].split(/\r?\n/)) {
+      const line = raw.replace(/--.*$/, "").trim();
+      if (line && depth === 0 && !/^(PRIMARY|UNIQUE|CHECK|FOREIGN|CONSTRAINT)\b/i.test(line)) {
+        const col = /^"?([a-z_][a-z0-9_]*)"?\s+[a-z]/i.exec(line);
+        if (col) columns.push(col[1]);
+      }
+      for (const ch of line) {
+        if (ch === "(") depth += 1;
+        else if (ch === ")") depth -= 1;
+      }
+    }
+    return columns;
+  };
+
+  // Explicit regression for the 7 dispatch fairness columns that broke v0.7.4 -> v0.7.6 preflight.
+  const snapshot = fixture();
+  Object.assign(snapshot.global_settings[0], {
+    dispatch_service_sequence: 42,
+    dispatch_scan_served: 1,
+    dispatch_scan_project_id: projectId,
+  });
+  Object.assign(snapshot.projects[0], {
+    dispatch_last_served: 41,
+    dispatch_scan_priority: 5,
+    dispatch_scan_created_at: "2026-12-12T00:00:00Z",
+    dispatch_scan_job_id: "77777777-7777-4777-8777-777777777777",
+  });
+  assert.deepEqual(codes(snapshot), []);
+
+  // Every full-row to_jsonb(t) table in CONFIG_SNAPSHOT_SQL must stay aligned with database/schema.sql.
+  const fullRowTables = ["global_settings", "projects", "agent_roles", "role_configs", "role_config_files"] as const;
+  for (const table of fullRowTables) {
+    const checkSnap = fixture();
+    const baseRow: Record<string, unknown> = checkSnap[table][0] ?? {
+      id: "88888888-8888-4888-8888-888888888888",
+      role_config_id: configId,
+      path: "AGENTS.md",
+      content: "ok",
+      content_sha256: "a".repeat(64),
+    };
+    const row: Record<string, unknown> = { ...baseRow };
+    for (const column of parseTableColumns(table)) {
+      if (!(column in row)) row[column] = null;
+    }
+    checkSnap[table] = [row];
+    const unknownErrors = validatePlatformUpgradeSnapshot(checkSnap).blocking_errors
+      .filter((error) => error.code === "UNKNOWN_OR_REMOVED_FIELD" && error.location === `${table}[0]`);
+    assert.deepEqual(unknownErrors, [], `${table} ROW_KEYS drifted from database/schema.sql`);
+
+    // Fail-closed guard: genuine unknown/removed columns must still be rejected.
+    const badSnap = fixture();
+    badSnap[table] = [{ ...row, legacy_removed_column: true }];
+    assert.ok(
+      validatePlatformUpgradeSnapshot(badSnap).blocking_errors
+        .some((error) => error.code === "UNKNOWN_OR_REMOVED_FIELD" && error.location === `${table}[0]`),
+      `${table} must still reject unknown columns`,
+    );
+  }
+});
