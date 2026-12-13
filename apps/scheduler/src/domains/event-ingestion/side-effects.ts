@@ -131,6 +131,8 @@ export interface EventProjectRules {
   minVerifySeverity: string;
   maxIntentsPerDecision: number;
   auditTimeoutSec: number;
+  maxFollowupsPerJob?: number;
+  maxHubRounds?: number;
 }
 
 export interface EventRole {
@@ -1373,6 +1375,12 @@ export function createEventIngestionSideEffectApplication(
         validatedPayload,
         rules.maxIntentsPerDecision,
         services.eventId,
+        {
+          maxFollowupsPerJob: rules.maxFollowupsPerJob ?? 0,
+          maxHubRounds: rules.maxHubRounds ?? 0,
+          maxIntentsPerDecision: rules.maxIntentsPerDecision,
+          maxNoProgressRounds: config.rules.maxNoProgressRounds,
+        },
       );
       if (audit.v === 2) {
         if (!ports.planExecution) {

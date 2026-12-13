@@ -1,6 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { CompletionPolicy, Plan, PlanDecisionBasis, SubmitPlanPayload } from "@deepsonar/shared-types";
+import {
+  Plan,
+  PlanDecisionBasis,
+  PlanObjective as SharedPlanObjective,
+  PlanObjectiveOrigin,
+  PlanObjectivePatch as SharedPlanObjectivePatch,
+  SubmitPlanPayload,
+} from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
 import { taskInputSha256 } from "./task-input.js";
@@ -12,34 +19,128 @@ import { loadCriterionSource, type CriterionSource } from "./criterion-source.js
 
 const revision = z.string().regex(/^[1-9][0-9]{0,19}$/);
 const nonNegativeRevision = z.string().regex(/^(?:0|[1-9][0-9]{0,19})$/);
-const executionBudget = z.object({
-  max_tasks: z.number().int().min(1).max(1_000),
-  max_rounds: z.number().int().min(1).max(1_000),
-  max_no_progress_rounds: z.number().int().min(0).max(100),
-  max_parallel_tasks: z.number().int().min(1).max(32),
-}).strict();
+
+export const DEFAULT_AUTONOMOUS_PLAN_MAX_TASKS = 24;
+export const DEFAULT_AUTONOMOUS_PLAN_MAX_ROUNDS = 12;
+export const DEFAULT_AUTONOMOUS_PLAN_NO_PROGRESS_ROUNDS = 2;
+export const DEFAULT_AUTONOMOUS_PLAN_COMPLETION_DESCRIPTION =
+  "完成全部计划子任务并留存可核验输出，随后通过平台验证与报告收敛门。";
+
+export interface DefaultPlanBudgetRules {
+  maxFollowupsPerJob: number;
+  maxHubRounds: number;
+  maxIntentsPerDecision: number;
+  maxNoProgressRounds?: number;
+}
 
 /** HTTP-only user input. Agent payloads use SubmitPlanPayload and cannot carry this shape. */
-export const PlanObjectivePatch = z.object({
-  expected_revision: nonNegativeRevision.nullable(),
-  goal: z.string().min(8).max(4_000).regex(/\S/),
-  completion: CompletionPolicy,
-  budget: executionBudget,
-}).strict();
+export const PlanObjectivePatch = SharedPlanObjectivePatch;
 export type PlanObjectivePatch = z.infer<typeof PlanObjectivePatch>;
 
-export const PersistedPlanObjective = z.object({
-  v: z.literal(1),
-  objective_id: z.string().uuid(),
-  revision,
-  goal: z.string().min(8).max(4_000).regex(/\S/),
-  completion: CompletionPolicy,
-  budget: executionBudget,
-  input_sha256: z.string().regex(/^[a-f0-9]{64}$/),
-  status: z.enum(["active", "stopped", "completed"]),
-  updated_at: z.string().datetime().max(64),
-}).strict();
+export const PersistedPlanObjective = SharedPlanObjective;
 export type PersistedPlanObjective = z.infer<typeof PersistedPlanObjective>;
+export { PlanObjectiveOrigin };
+
+function clampInt(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
+function normalizeIsoTimestamp(value: unknown): string {
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value.toISOString();
+  if (typeof value === "string" && Number.isFinite(Date.parse(value))) return new Date(value).toISOString();
+  return "1970-01-01T00:00:00.000Z";
+}
+
+/** Deterministic RFC 4122 UUID derived from the Canvas ID for scheduler-default objectives. */
+export function defaultPlanObjectiveId(canvasId: string): string {
+  const hex = createHash("sha256")
+    .update(`deepsonar:default-plan-objective:v1:${canvasId.trim().toLowerCase()}`)
+    .digest("hex");
+  const variant = ((parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function deriveDefaultPlanGoal(title: string, target: Record<string, unknown>): string {
+  const taskContract = target.task_contract && typeof target.task_contract === "object" && !Array.isArray(target.task_contract)
+    ? target.task_contract as Record<string, unknown>
+    : null;
+  const candidates = [
+    typeof taskContract?.objective === "string" ? taskContract.objective.trim() : "",
+    typeof target.goal === "string" ? target.goal.trim() : "",
+    typeof target.content === "string" ? target.content.trim() : "",
+    title.trim(),
+  ].filter(Boolean);
+  const trimmedTitle = title.trim();
+  let goal = candidates[0] ?? "";
+  if (goal.length < 8 && trimmedTitle && goal !== trimmedTitle) {
+    goal = `${trimmedTitle}：${goal}`;
+  }
+  if (goal.length < 8) {
+    goal = goal ? `DeepSonar 任务目标：${goal}` : "DeepSonar 任务目标：完成当前画布分析";
+  }
+  return goal.slice(0, 4_000);
+}
+
+function deriveDefaultCompletionDescription(target: Record<string, unknown>): string {
+  const taskContract = target.task_contract && typeof target.task_contract === "object" && !Array.isArray(target.task_contract)
+    ? target.task_contract as Record<string, unknown>
+    : null;
+  const acceptance = Array.isArray(taskContract?.acceptance)
+    ? taskContract.acceptance.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+    : [];
+  if (acceptance.length > 0) {
+    const joined = acceptance.join("；").slice(0, 4_000);
+    if (joined.length >= 8) return joined;
+  }
+  return DEFAULT_AUTONOMOUS_PLAN_COMPLETION_DESCRIPTION;
+}
+
+/**
+ * Derive a deterministic, kernel-owned default Plan objective from frozen Canvas
+ * inputs and effective project/global rules. Models can read and copy this tuple
+ * into submit_plan, but cannot inflate its budget or weaken its goal/completion.
+ */
+export function deriveDefaultPlanObjective(input: {
+  canvasId: string;
+  title: string;
+  target: Record<string, unknown>;
+  rules: DefaultPlanBudgetRules;
+  updatedAt?: unknown;
+}): PersistedPlanObjective {
+  const cleanTarget = { ...input.target };
+  delete cleanTarget.plan_objective;
+  return PersistedPlanObjective.parse({
+    v: 1,
+    objective_id: defaultPlanObjectiveId(input.canvasId),
+    revision: "1",
+    origin: "scheduler_default",
+    require_operator_attestation: false,
+    goal: deriveDefaultPlanGoal(input.title, cleanTarget),
+    completion: {
+      mode: "all_tasks",
+      description: deriveDefaultCompletionDescription(cleanTarget),
+      required_outputs: [],
+    },
+    budget: {
+      max_tasks: input.rules.maxFollowupsPerJob > 0
+        ? clampInt(input.rules.maxFollowupsPerJob, 1, 1_000)
+        : DEFAULT_AUTONOMOUS_PLAN_MAX_TASKS,
+      max_rounds: input.rules.maxHubRounds > 0
+        ? clampInt(input.rules.maxHubRounds, 1, 1_000)
+        : DEFAULT_AUTONOMOUS_PLAN_MAX_ROUNDS,
+      max_no_progress_rounds: clampInt(
+        input.rules.maxNoProgressRounds ?? DEFAULT_AUTONOMOUS_PLAN_NO_PROGRESS_ROUNDS,
+        0,
+        100,
+      ),
+      max_parallel_tasks: clampInt(input.rules.maxIntentsPerDecision, 1, 32),
+    },
+    input_sha256: taskInputSha256(input.title, cleanTarget),
+    status: "active",
+    updated_at: normalizeIsoTimestamp(input.updatedAt),
+  });
+}
 
 /** Scheduler-owned mutable projection. Historical Jobs/events remain immutable. */
 export const PlanExecutionState = z.object({
@@ -131,6 +232,8 @@ export function applyPlanObjectivePatch(input: {
     v: 1,
     objective_id: current?.success ? current.data.objective_id : randomUUID(),
     revision: nextRevision,
+    origin: "user",
+    require_operator_attestation: input.patch.require_operator_attestation ?? true,
     goal: input.patch.goal,
     completion: input.patch.completion,
     budget: input.patch.budget,

@@ -12,7 +12,12 @@ import { config } from "./config.js";
 import { isSeverityInVerifyScope, normalizeFindingArtifactRefs } from "./verify.js";
 import { findingVerificationSummaries } from "./verify-summaries.js";
 import { taskTargetForPrompt } from "./task-compose.js";
-import { readPersistedPlanObjective, type PersistedPlanObjective } from "./domains/plan-protocol/objective.js";
+import {
+  deriveDefaultPlanObjective,
+  readPersistedPlanObjective,
+  type PersistedPlanObjective,
+} from "./domains/plan-protocol/objective.js";
+import { rulesForProject } from "./core.js";
 import { taskInputSha256 } from "./domains/plan-protocol/task-input.js";
 import {
   humanHintProjection,
@@ -321,7 +326,7 @@ export function projectPlanObjective(objective: PersistedPlanObjective): {
 export const sqlGraphQueryStore: GraphQueryStore = {
   async loadPlanObjective(jobId, canvasId) {
     const [row] = await sql`
-      SELECT c.title, c.target_json
+      SELECT c.id, c.project_id, c.title, c.target_json, c.created_at
       FROM jobs j
       JOIN canvases c ON c.id = j.canvas_id AND c.project_id = j.project_id
       WHERE j.id = ${jobId} AND j.canvas_id = ${canvasId} AND c.id = ${canvasId}`;
@@ -329,21 +334,47 @@ export const sqlGraphQueryStore: GraphQueryStore = {
       throw new ControlInputError("invalid_payload", "plan_objective requires the current Job Canvas and project scope", "canvas_id");
     }
     const target = asRecord(row.target_json);
-    const objective = readPersistedPlanObjective(target);
-    if (!objective) {
-      const hasPersistedObjective = Object.prototype.hasOwnProperty.call(target, "plan_objective");
+    const persisted = readPersistedPlanObjective(target);
+    if (persisted) {
+      if (persisted.input_sha256 !== taskInputSha256(row.title, row.target_json)) {
+        throw new ControlInputError("plan_stale_revision", "persisted user objective does not match the current Canvas input", "plan_objective.input_sha256");
+      }
+      return projectPlanObjective(persisted);
+    }
+    if (Object.prototype.hasOwnProperty.call(target, "plan_objective")) {
       throw new ControlInputError(
         "invalid_payload",
-        hasPersistedObjective
-          ? "current Canvas persisted user objective is invalid"
-          : "current Canvas has no persisted user objective",
+        "current Canvas persisted user objective is invalid",
         "plan_objective",
       );
     }
-    if (objective.input_sha256 !== taskInputSha256(row.title, row.target_json)) {
-      throw new ControlInputError("plan_stale_revision", "persisted user objective does not match the current Canvas input", "plan_objective.input_sha256");
+    const [historicalV1] = await sql`
+      SELECT 1
+      FROM events e
+      JOIN jobs j ON j.id = e.job_id AND j.canvas_id = ${canvasId} AND j.project_id = ${row.project_id}
+      WHERE e.type = 'plan' AND e.payload_json->'plan'->>'v' = '1'
+      LIMIT 1`;
+    if (historicalV1) {
+      throw new ControlInputError(
+        "invalid_payload",
+        "historical v1 Plan cannot bootstrap a default v2 objective",
+        "plan_objective",
+      );
     }
-    return projectPlanObjective(objective);
+    const rules = await rulesForProject(sql, String(row.project_id));
+    const derived = deriveDefaultPlanObjective({
+      canvasId: String(row.id),
+      title: String(row.title ?? ""),
+      target,
+      rules: {
+        maxFollowupsPerJob: rules.maxFollowupsPerJob,
+        maxHubRounds: rules.maxHubRounds,
+        maxIntentsPerDecision: rules.maxIntentsPerDecision,
+        maxNoProgressRounds: config.rules.maxNoProgressRounds,
+      },
+      updatedAt: row.created_at,
+    });
+    return projectPlanObjective(derived);
   },
   loadPlanGap: (jobId,canvasId,input)=>queryPlanGap(sql,jobId,canvasId,input),
   async loadCanvasDelta(canvasId, sinceRevision, scope, limit, excludeJobId) {

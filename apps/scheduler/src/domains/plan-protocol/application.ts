@@ -7,7 +7,13 @@ import {
 } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
 import type { EventIngestionTransaction } from "../event-ingestion/application.js";
-import { readPersistedPlanObjective, readPlanExecutionState } from "./objective.js";
+import {
+  deriveDefaultPlanObjective,
+  readPersistedPlanObjective,
+  readPlanExecutionState,
+  type DefaultPlanBudgetRules,
+  type PersistedPlanObjective,
+} from "./objective.js";
 
 type V2SubmitPlanPayload = Extract<SubmitPlanPayload, { plan: { v: 2 } }>;
 type V2Plan = V2SubmitPlanPayload["plan"];
@@ -98,8 +104,16 @@ async function validateAndPreparePlanV2(
   jobId: string,
   job: Record<string, unknown>,
   payload: V2SubmitPlanPayload,
+  defaultBudgetRules?: DefaultPlanBudgetRules,
   eventId?: string,
-): Promise<{ ownerId: string; ownerPayload: unknown; plan: V2Plan; objective: ReturnType<typeof readPersistedPlanObjective>; previous: V2Plan | null }> {
+): Promise<{
+  ownerId: string;
+  ownerPayload: unknown;
+  plan: V2Plan;
+  objective: PersistedPlanObjective;
+  persistDefaultObjective: boolean;
+  previous: V2Plan | null;
+}> {
   const canvasId = String(job.canvas_id ?? "");
   const projectId = String(job.project_id ?? "");
   if (job.type !== "hub_reason") {
@@ -108,10 +122,45 @@ async function validateAndPreparePlanV2(
   if (!canvasId || !projectId) {
     throw new ControlInputError("invalid_payload", "Plan v2 必须绑定当前非 Report Canvas", "plan");
   }
-  const [canvas] = await tx`SELECT title,target_json FROM canvases WHERE id=${canvasId} AND project_id=${projectId}`;
+  const [canvas] = await tx`SELECT title,target_json,created_at FROM canvases WHERE id=${canvasId} AND project_id=${projectId}`;
   if (!canvas) throw new ControlInputError("invalid_payload", "Plan v2 必须绑定当前 Canvas", "plan");
-  const objective = readPersistedPlanObjective(canvas.target_json);
-  if (!objective) throw new ControlInputError("invalid_payload", "Plan v2 必须先由授权用户创建当前用户目标", "plan.objective_id");
+  const targetRecord = canvas.target_json && typeof canvas.target_json === "object" && !Array.isArray(canvas.target_json)
+    ? canvas.target_json as Record<string, unknown>
+    : {};
+  const persistedObjective = readPersistedPlanObjective(canvas.target_json);
+  let objective: PersistedPlanObjective;
+  let persistDefaultObjective = false;
+  if (persistedObjective) {
+    objective = persistedObjective;
+  } else {
+    if (Object.prototype.hasOwnProperty.call(targetRecord, "plan_objective")) {
+      throw new ControlInputError("invalid_payload", "当前用户目标记录无效，必须先由授权用户按新契约重建", "plan.objective_id");
+    }
+    if (!defaultBudgetRules) {
+      throw new ControlInputError("invalid_payload", "Plan v2 必须先由授权用户创建当前用户目标", "plan.objective_id");
+    }
+    const [canvasHistoricalV1] = await tx`
+      SELECT 1
+      FROM events e
+      JOIN jobs j ON j.id=e.job_id AND j.canvas_id=${canvasId} AND j.project_id=${projectId}
+      WHERE e.type='plan' AND e.payload_json->'plan'->>'v'='1'
+      LIMIT 1`;
+    if (canvasHistoricalV1) {
+      throw new ControlInputError(
+        "plan_stale_revision",
+        "已有历史 v1 Plan 事件，不能自动启用默认 Plan v2 目标；请先由授权用户声明目标。",
+        "plan.objective_id",
+      );
+    }
+    objective = deriveDefaultPlanObjective({
+      canvasId,
+      title: String(canvas.title ?? ""),
+      target: targetRecord,
+      rules: defaultBudgetRules,
+      updatedAt: canvas.created_at,
+    });
+    persistDefaultObjective = true;
+  }
   const currentInputSha = taskInputSha256(String(canvas.title), canvas.target_json);
   if (objective.input_sha256 !== currentInputSha) {
     throw new ControlInputError("plan_stale_revision", "用户目标的任务输入已变化，请先由授权用户更新目标", "plan.objective_revision");
@@ -239,7 +288,7 @@ async function validateAndPreparePlanV2(
     throw new ControlInputError("plan_budget_exhausted", "Plan v2 新任务超过剩余 lifetime max_tasks，拒绝部分派发", "plan.tasks");
   }
   await assertNoUnknownPlanEffects(tx, canvasId, projectId);
-  return { ownerId, ownerPayload: owner.payload_json, plan: payload.plan, objective, previous };
+  return { ownerId, ownerPayload: owner.payload_json, plan: payload.plan, objective, persistDefaultObjective, previous };
 }
 
 async function persistPlanV2Audit(
@@ -259,6 +308,7 @@ export async function applySubmitPlan(
   payload: unknown,
   maxTasks: number,
   eventId?: string,
+  defaultBudgetRules?: DefaultPlanBudgetRules,
 ): Promise<PlanAuditRecord> {
   const parsed = SubmitPlanPayload.safeParse(payload);
   if (!parsed.success) {
@@ -268,10 +318,16 @@ export async function applySubmitPlan(
     throw new ControlInputError("plan_budget_exhausted", "Plan 并行任务上限超过当前项目的 Intent 派发预算", "plan.budget.max_parallel_tasks");
   }
   {
-    const prepared = await validateAndPreparePlanV2(tx, jobId, job, parsed.data, eventId);
+    const prepared = await validateAndPreparePlanV2(tx, jobId, job, parsed.data, defaultBudgetRules, eventId);
+    if (prepared.persistDefaultObjective) {
+      await tx`
+        UPDATE canvases
+        SET target_json = target_json || ${tx.json({ plan_objective: prepared.objective } as never)}
+        WHERE id=${String(job.canvas_id)}`;
+    }
     await tx`
       UPDATE jobs
-      SET payload_json = payload_json || ${tx.json({ plan_input_sha256: prepared.objective!.input_sha256 } as never)}
+      SET payload_json = payload_json || ${tx.json({ plan_input_sha256: prepared.objective.input_sha256 } as never)}
       WHERE id=${prepared.ownerId}`;
     return persistPlanV2Audit(tx, prepared.ownerId, {
       raw: prepared.plan,

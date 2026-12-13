@@ -55,12 +55,18 @@ export const PlanExecutionBudget = z
   .strict();
 export type PlanExecutionBudget = z.infer<typeof PlanExecutionBudget>;
 
-/** Durable user objective stored in the current Canvas projection. */
+/** Origin of the active Plan objective: explicit authorized user CAS or kernel default. */
+export const PlanObjectiveOrigin = z.enum(["user", "scheduler_default"]);
+export type PlanObjectiveOrigin = z.infer<typeof PlanObjectiveOrigin>;
+
+/** Durable objective stored in the current Canvas projection. */
 export const PlanObjective = z
   .object({
     v: z.literal(1),
     objective_id: z.string().uuid(),
     revision: PositiveRevision,
+    origin: PlanObjectiveOrigin,
+    require_operator_attestation: z.boolean(),
     goal: z.string().min(8).max(4_000).regex(/\S/),
     completion: z.lazy(() => CompletionPolicy),
     budget: PlanExecutionBudget,
@@ -78,6 +84,8 @@ export const PlanObjectivePatch = z
     goal: z.string().min(8).max(4_000).regex(/\S/),
     completion: z.lazy(() => CompletionPolicy),
     budget: PlanExecutionBudget,
+    /** Explicit operator attestation gate; defaults to true for user-declared objectives. */
+    require_operator_attestation: z.boolean().optional(),
   })
   .strict();
 export type PlanObjectivePatch = z.infer<typeof PlanObjectivePatch>;

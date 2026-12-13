@@ -3,6 +3,7 @@ import type { sql } from "../../db.js";
 import { ControlInputError } from "../../control-input.js";
 import { planCriteria, type CriterionProjection } from "./criterion-model.js";
 import { activePlanBasis, explicitPlanOwner, readPlanObjective, readPersistedPlanObjective, readPlanExecutionState } from "./objective.js";
+import { taskInputSha256 } from "./task-input.js";
 
 /** Positive authorization only; a negative observation is not an authorization by itself. */
 export function criteriaAuthorizeCompletion(criteria: readonly CriterionProjection[], required: readonly string[]): boolean {
@@ -22,10 +23,29 @@ export async function validatePlanDecision(
   if (basisInput===undefined) {
     // A plain human stop remains available even if the graph budget is exhausted.
     if (kind==='human') return null;
-    const [canvas] = await db`SELECT target_json FROM canvases WHERE id=${canvasId} AND project_id=${String(job.project_id)}`;
-    if (readPersistedPlanObjective(canvas?.target_json)
-      || await activePlanBasis(db,canvasId,String(job.project_id),options.eventId)
-      || await explicitPlanOwner(db,canvasId,String(job.project_id))) {
+    const projectId = String(job.project_id);
+    const [canvas] = await db`SELECT title, target_json FROM canvases WHERE id=${canvasId} AND project_id=${projectId}`;
+    const persistedObjective = readPersistedPlanObjective(canvas?.target_json);
+    const execution = readPlanExecutionState(canvas?.target_json);
+    // When operator attestation is not required and the Plan DAG has completed
+    // with all verified retained outputs, Hub may resume standard submit_hub_decision
+    // for Verify rework or final convergence complete (still gated by Verify/Report).
+    if (persistedObjective && !persistedObjective.require_operator_attestation
+      && persistedObjective.status === 'completed'
+      && execution?.stop_reason === 'complete'
+      && execution.objective_id === persistedObjective.objective_id
+      && execution.objective_revision === persistedObjective.revision) {
+      if (taskInputSha256(canvas?.title, canvas?.target_json) !== persistedObjective.input_sha256) {
+        throw new ControlInputError('plan_stale_revision', '已接纳目标的范围版本已失效，需人工处理；不能重置单步预算。', 'plan_basis');
+      }
+      if (await hasUnknownPlanEffects(db, canvasId, projectId)) {
+        throw new ControlInputError('plan_unknown_effect', '存在未对账外部效果，禁止继续派发或完成。', 'plan_basis');
+      }
+      return null;
+    }
+    if (persistedObjective
+      || await activePlanBasis(db,canvasId,projectId,options.eventId)
+      || await explicitPlanOwner(db,canvasId,projectId)) {
       throw new ControlInputError('plan_context_required','该任务已启用目标依据，Hub 决策不得省略当前 plan_basis。','plan_basis');
     }
     return null;
@@ -73,7 +93,7 @@ export async function validatePlanDecision(
   if (objective.staleObjective) throw new ControlInputError('plan_stale_revision','已接纳目标的范围版本已失效，需人工处理；不能重置单步预算。','plan_basis');
   const unknown=await hasUnknownPlanEffects(db,canvasId,objective.projectId);
   if (unknown) throw new ControlInputError('plan_unknown_effect','存在未对账外部效果，禁止继续派发或完成。','plan_basis');
-  {
+  if (userObjective.require_operator_attestation) {
     const required=planCriteria(objective.plan).map(c=>c.id);
     const delivered=Array.isArray(graph?.plan_read?.criterion_ids)?graph.plan_read.criterion_ids:[];
     const refs=new Set(basis.source_refs.map(ref=>ref.fact_id));
@@ -110,7 +130,9 @@ export async function planCompletionBlockers(db:typeof sql,canvasId:string):Prom
     const current=await readPlanObjective(db,owner,canvasId,owner);
     if (current.plan.v === 1) return ['plan_objective_unavailable'];
     if (objective?.status !== 'completed' || execution?.stop_reason !== 'complete') return ['plan_criteria_unproven'];
-    return !current.staleObjective && criteriaAuthorizeCompletion(current.criteria,planCriteria(current.plan).map(c=>c.id))
+    if (current.staleObjective) return ['plan_criteria_unproven'];
+    if (!objective.require_operator_attestation) return [];
+    return criteriaAuthorizeCompletion(current.criteria,planCriteria(current.plan).map(c=>c.id))
       ? [] : ['plan_criteria_unproven'];
   } catch (error) {
     if (error instanceof ControlInputError) return ['plan_objective_unavailable'];

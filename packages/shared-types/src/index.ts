@@ -1864,6 +1864,7 @@ export {
   PlanAuditSource,
   PlanExecutionBudget,
   PlanObjective,
+  PlanObjectiveOrigin,
   PlanObjectivePatch,
   PlanV2,
   PlanResultV2,

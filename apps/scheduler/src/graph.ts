@@ -74,9 +74,11 @@ function kv(key: string, value: unknown): string {
 }
 
 /**
- * A bounded bootstrap handle for the current user objective. The complete
- * tuple is read through the Job-scoped graph_query plan_objective operation;
- * this handle must never be mistaken for the objective contents.
+ * A bounded bootstrap handle for the current objective. The complete tuple is
+ * read through the Job-scoped graph_query plan_objective operation; this handle
+ * must never be mistaken for the objective contents. When no objective is
+ * persisted yet and the field is not corrupted, autonomous_allowed=true tells
+ * Hub it may read the kernel-derived default objective and opt into Plan v2.
  */
 export function planObjectiveReadHandle(target: Record<string, unknown>): Record<string, unknown> {
   const objective = readPersistedPlanObjective(target);
@@ -87,9 +89,14 @@ export function planObjectiveReadHandle(target: Record<string, unknown>): Record
           available: true,
           objective_id: objective.objective_id,
           revision: objective.revision,
+          origin: objective.origin,
+          require_operator_attestation: objective.require_operator_attestation,
           status: objective.status,
         }
-      : { available: false }),
+      : {
+          available: false,
+          autonomous_allowed: !Object.prototype.hasOwnProperty.call(target, "plan_objective"),
+        }),
   };
 }
 
