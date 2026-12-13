@@ -5,6 +5,7 @@
 > - **B. 连线/布局**：**主路径已可用**（服务端 `x/y` 是 placement/exchange hint；Web 对当前可见投影在单例 Web Worker 中布局，≤600 节点用 ELK、超阈值用动态列宽兜底；八类核心边 + `depends_on`，前端按决策主干/执行验证/证据回边三视觉家族展示并采用圆角正交路径）。
 > - **`layout_revision` 全图权威重算：暂缓** — 见 GitHub **#148**，后续重议设计，不按本文 B2 原样强推。  
 > - **当前投影护栏**：默认深度 3；每个父节点首批 12 个后继；常规投影上限 180 个节点（显式链路聚焦例外）；同父同类可折拢节点超 4 个自动收拢为 UI 语义聚合簇（`critical`/`high`/`needs_human`/运行中节点与聚焦节点始终外露，不改写后端节点与 Hub 快照）；支持三档节点尺寸与三档语义缩放 LOD；PNG 只导出当前可见投影。
+> - **前端导航与操控**：默认触控板双指平移（控制栏可一键切换鼠标滚轮缩放并本地持久化）；展开/收起与展开聚合簇采用视口锚点补偿；搜索与筛选默认定位高亮不重排（可切为隔离模式）；支持方向键树导航、因果全链高亮、顶部因果面包屑与运行中/待人工胶囊飞跃。
 > 索引：[`README.md`](README.md)。  
 > 相关代码：`canvas-updates.ts`、`domains/canvas/`、`canvas_broadcasts`、`apps/web/src/canvas-broadcasts.ts`、`CanvasView.tsx`、`api.ts` EdgeType。
 
