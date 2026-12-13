@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -387,6 +387,8 @@ Job 详情暴露 Plan 内容 SHA 与判据，Fact 详情暴露当前来源版本
 Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `request_human` 可带严格版本化 `plan_basis`（OpenAPI schema 由 shared-types 派生，无新写入 API，见[Plan 协议范围](../PLAN_GAP_PROJECTION.md#b既有-intent-上的一次补证)）。带 `plan_basis` 的 `submit_hub_decision` / `request_human`（含 `payload_file`）返回 `persisted_deferred` 接纳回执，`GET receipt_key` 只读原响应，完全相同 POST 仅尝试恢复原活动 Attempt，改输入/操作返 409（见[持久化边界](../PLAN_BOUNDED_INTENT_DESIGN.md#持久化与原子性)）。
 
 `graph_query(kind=plan_objective)` 为独立 Job-scoped 只读入口：初始 L0/overview 仅返有界 handle，objective 查询独立于已接受 Plan 返回 `items[0]` 完整持久化 tuple，不提供 selectors、cross-scope 或 wholeGraph；预算或 input hash 不满足时明确失败。
+
+`graph_query(kind=delta, since_revision)`（#1580）为 Job-scoped 增量新息只读入口：在单个 `REPEATABLE READ READ ONLY` 事务快照内读取 `canvases.change_revision`、`canvas_changes`（含 `applyHumanDisposition` 写入的 `meta(kind="finding_disposition")` 处置变更及时间兜底）与同一快照的 `hub_decision_revision`，不再触发全量 `loadCanvas`；按 `revision` 原子递增顺序分页交付，返回 `delivered_revision` / `has_more` / `next_cursor` / `resync_required`，严格禁止在截断或响应超字节被拒时推进至 `upper_revision` 跳过未交付记录。未完整交付的增量页（`has_more=true` 或 `resync_required=true`）严禁返回 `hub_decision_revision` 且绝不回退到快照外二次读取，仅在读完末页（`has_more=false && resync_required=false`）时发放同快照 `hub_decision_revision` 供 Hub 提交决策。同时遵守 `GraphScope` 盲审隔离（`verify` scope 隐藏 maker 标题、摘要与严重度，所有 scope 排除内部 `job` 节点与敏感键）及字节预算；水位越界返回可修正 `graph_query_cursor_gap` 指引先经 `overview`/`index` 重同步。`overview` 与初始图快照附带 `canvas_revision` 供后续增量续读。
 
 #### 成果候选入口（#767）
 

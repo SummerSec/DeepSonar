@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -105,7 +105,7 @@ Plan v2 bootstrap 只约束执行型 Plan。没有持久 objective、活动 Plan
 
 ### 有界读取和语义事件
 
-真实执行器按 `hub`、`agent`、`verify`、`report` scope 构造各自的服务端图快照：Hub 启动指令要求在增量到达后重新调用 `graph_query(overview)`，Worker/Verify/Report 使用各自的任务快照与证据输入。初始 L0/overview 仅提供有界 handle；`graph_query(kind=plan_objective)` 为独立的 Job-scoped 读取，返回 `items[0]` 持久化 objective tuple，不提供 selectors、cross-scope 或 wholeGraph，预算或 input hash 不满足时明确失败且不写入部分 Plan 读取证明。
+真实执行器按 `hub`、`agent`、`verify`、`report` scope 构造各自的服务端图快照：Hub 启动指令将静态协议、约束与任务目标严格置顶，将动态画布 YAML 与触发上下文置底以维持前缀缓存稳定性（[`prompt-prefix-stability.ts`](../../apps/scheduler/src/prompt-prefix-stability.ts)，#1580），并要求在增量到达后调用 `graph_query(overview)` 或携带已知 `canvas_revision` 调用 `graph_query(delta)` 只读增量新息；Worker/Verify/Report 使用各自的任务快照与证据输入。初始 L0/overview 仅提供有界 handle；`graph_query(kind=plan_objective)` 为独立的 Job-scoped 读取，返回 `items[0]` 持久化 objective tuple，不提供 selectors、cross-scope 或 wholeGraph，预算或 input hash 不满足时明确失败且不写入部分 Plan 读取证明。单任务按轮次输入上下文增长与缓存命中趋势由既有 Gateway `job_usage_ledger` 只读聚合（[`context-cache-trend.ts`](../../apps/scheduler/src/domains/dashboard/context-cache-trend.ts)），不新建第二套账本。
 
 所有 `graph_query` 均受 kind、引用、脱敏和单次投影硬上限约束；累计字节/调用额度默认不限，仅在显式配置正整数时生效：
 

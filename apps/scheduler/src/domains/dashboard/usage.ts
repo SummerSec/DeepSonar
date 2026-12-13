@@ -1,5 +1,9 @@
 import { sql } from "../../db.js";
 import {
+  buildTaskContextCacheTrend,
+  type TaskContextCacheTrend,
+} from "./context-cache-trend.js";
+import {
   DASHBOARD_CALENDAR_TIMEZONE,
   dayKey,
   shanghaiStartUtc,
@@ -84,6 +88,7 @@ export interface DashboardUsage {
   tasks: UsageTaskRow[];
   models: UsageModelRow[];
   unconfirmed_models: UsageModelRow[];
+  task_context_trend?: TaskContextCacheTrend;
 }
 
 export interface UsageLedgerRow {
@@ -250,6 +255,7 @@ function rankByTotal<T extends { total_tokens: number; requests: number }>(rows:
 export function buildDashboardUsage(input: {
   window: UsageWindow;
   rows: readonly UsageLedgerRow[];
+  canvasId?: string | null;
 }): DashboardUsage {
   const { window } = input;
   const totals = emptyTotals();
@@ -383,6 +389,7 @@ export function buildDashboardUsage(input: {
           || right.requests - left.requests || leftKey.localeCompare(rightKey);
       })
       .slice(0, USAGE_TOP_N),
+    ...(input.canvasId ? { task_context_trend: buildTaskContextCacheTrend(input.canvasId, input.rows) } : {}),
   };
 }
 
@@ -422,6 +429,7 @@ export async function loadDashboardUsage(input: {
 
   return buildDashboardUsage({
     window: input.window,
+    canvasId,
     rows: rows.map((row) => ({
       observed_at: asIso(row.observed_at) ?? input.window.now.toISOString(),
       input_tokens: asCount(row.input_tokens),
