@@ -629,6 +629,63 @@ if (!testDatabaseUrl) {
       assert.equal(phase2TaskList.json().items[0].protocol, "dns_udp");
       assert.equal(phase2TaskList.json().items[0].dns_evidence.query_name, "phase2.target.local");
 
+      // Ingest payload over Fastify's 1 MiB default bodyLimit succeeds without 413
+      const largeBodyB64 = Buffer.alloc(900 * 1024, "x").toString("base64");
+      const largeIngestRes = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${phase2Att}/ingest`,
+        headers: { authorization: `Bearer ${phase2Token}` },
+        payload: {
+          records: [
+            {
+              seq: 1,
+              traffic_class: "target",
+              protocol: "https",
+              capture_status: "complete",
+              method: "GET",
+              scheme: "https",
+              target_host: "large.target.local",
+              target_port: 443,
+              path_query: "/big",
+              status_code: 200,
+              raw_payload: {
+                kind: "https",
+                request: { method: "GET", url: "https://large.target.local/big", headers: [], body_base64: "" },
+                response: { status_code: 200, headers: [], body_base64: largeBodyB64 },
+              },
+            },
+          ],
+        },
+      });
+      assert.equal(largeIngestRes.statusCode, 200);
+      assert.equal(largeIngestRes.json().ingested, 1);
+
+      // sort_dir toggles observed_at ordering asc vs desc and rejects invalid values
+      const descList = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?sort_dir=desc&limit=50`,
+        headers: { authorization: tokenA.header },
+      });
+      const ascList = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?sort_dir=asc&limit=50`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(descList.statusCode, 200);
+      assert.equal(ascList.statusCode, 200);
+      const descIds = descList.json().items.map((item: { id: string }) => item.id);
+      const ascIds = ascList.json().items.map((item: { id: string }) => item.id);
+      assert.ok(descIds.length >= 2);
+      assert.deepEqual(ascIds, [...descIds].reverse());
+
+      const badSort = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?sort_dir=invalid`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(badSort.statusCode, 400);
+      assert.equal(badSort.json().error_code, "INVALID_SORT_DIR");
+
       // Closing the Attempt finalizes session and revokes the short-lived token
       await closeTrafficAuditAttempt(jobA1, phase2Att);
       const afterRevoke = await app.inject({

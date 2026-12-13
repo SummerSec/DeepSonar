@@ -1,17 +1,6 @@
-import {
-  ArrowsClockwise,
-  ArrowRight,
-  ArrowSquareOut,
-  ChatCircle,
-  DownloadSimple,
-  FileText,
-  HandPalm,
-  Link as LinkIcon,
-  Trash,
-  TreeStructure,
-  X,
-} from "@phosphor-icons/react";
+import { ArrowsClockwise, ArrowRight, ArrowSquareOut, ChatCircle, DownloadSimple, FileText, HandPalm, Link as LinkIcon, Trash, TreeStructure, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import {
   api,
@@ -372,7 +361,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
     }
   };
 
-  return (
+  const drawer = (
     <div
       className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
       role="dialog"
@@ -1143,4 +1132,5 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
       </aside>
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
 }

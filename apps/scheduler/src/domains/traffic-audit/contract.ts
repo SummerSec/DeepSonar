@@ -66,6 +66,17 @@ export type CaptureSessionStatus = (typeof CAPTURE_SESSION_STATUSES)[number];
 export const DEFAULT_RETENTION_DAYS = 30;
 export const DEFAULT_MAX_BYTES_PER_ATTEMPT = 64 * 1024 * 1024;
 export const DEFAULT_MAX_BYTES_PER_PROJECT = 1024 * 1024 * 1024;
+/** Sidecar batch ingest route ceiling (16 MiB) so large base64 HTTP responses do not trip Fastify's 1 MiB default bodyLimit. */
+export const TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
+
+export const TRAFFIC_SORT_DIRS = ["asc", "desc"] as const;
+export type TrafficSortDir = (typeof TRAFFIC_SORT_DIRS)[number];
+
+export function parseTrafficSortDir(raw: string | undefined): TrafficSortDir | null {
+  if (raw === undefined || raw === "") return "desc";
+  if (raw === "asc" || raw === "desc") return raw;
+  return null;
+}
 
 export interface TrafficAuditPolicy {
   project_id: string;

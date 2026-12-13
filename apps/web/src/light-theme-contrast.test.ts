@@ -209,3 +209,8 @@ test("toast surfaces meet WCAG 2.2 AA contrast in both schemes", () => {
   assert.match(styles, /\.app-toast\.is-warn\s*\{[^}]*var\(--toast-warn-bg\)/);
   assert.match(styles, /\.app-toast\.is-error\s*\{[^}]*var\(--toast-error-bg\)/);
 });
+
+test("theme surface ring defaults stay theme-aware instead of dark currentColor in light mode", () => {
+  assert.match(styles, /@layer components\s*\{[\s\S]*?\.theme-surface[\s\S]*?--tw-ring-color:\s*var\(--line\);/);
+  assert.match(styles, /@layer components\s*\{[\s\S]*?\.theme-input-surface[\s\S]*?--tw-ring-color:\s*var\(--line-strong\);/);
+});

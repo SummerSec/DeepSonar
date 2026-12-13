@@ -70,8 +70,8 @@ function HeaderTable({ headers }: { headers?: Array<[string, string]> }) {
     <div className="traffic-header-table">
       {headers.map(([k, v], idx) => (
         <div key={`${k}-${idx}`} className="traffic-header-row">
-          <span className="truncate font-medium text-[var(--muted)]" title={k}>{k}</span>
-          <span className="break-all text-[var(--text)]">{v}</span>
+          <span className="min-w-0 break-words font-medium text-[var(--muted)]" title={k}>{k}</span>
+          <span className="min-w-0 break-all text-[var(--text)]">{v}</span>
         </div>
       ))}
     </div>
@@ -429,9 +429,9 @@ export function TrafficEvidenceDetailPane({
               {(reqPart || respPart) && (
                 <div className="traffic-payload-grid">
                   <div className="traffic-payload-pane">
-                    <div className="flex min-h-[26px] items-center justify-between gap-2 font-mono text-[12px]">
+                    <div className="flex min-h-[26px] min-w-0 items-start gap-2 font-mono text-[12px]">
                       <span className="shrink-0 whitespace-nowrap font-semibold text-[var(--accent)]">请求 {reqPart?.method ?? detail.method ?? "—"}</span>
-                      <span className="truncate text-[var(--muted)]" title={reqPart?.url ?? detail.path_query ?? ""}>
+                      <span className="min-w-0 flex-1 break-all leading-relaxed text-[var(--muted)]" title={reqPart?.url ?? detail.path_query ?? ""}>
                         {reqPart?.url ?? detail.path_query ?? ""}
                       </span>
                     </div>

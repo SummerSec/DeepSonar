@@ -21,6 +21,7 @@ import hashlib
 from http import HTTPStatus
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -66,7 +67,11 @@ _HOP_RESPONSE_HEADERS = frozenset({
     "keep-alive",
 })
 
-_TLS_LIBCURL_ERROR_CODES = frozenset({35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91})
+_TLS_CERT_VERIFY_LIBCURL_ERROR_CODES = frozenset({51, 58, 60, 77, 83, 90, 91})
+_TLS_HANDSHAKE_LIBCURL_ERROR_CODES = frozenset({35, 53, 54, 59, 64, 66, 80, 82})
+_TLS_TIMEOUT_LIBCURL_ERROR_CODES = frozenset({28})
+_TLS_LIBCURL_ERROR_CODES = _TLS_CERT_VERIFY_LIBCURL_ERROR_CODES | _TLS_HANDSHAKE_LIBCURL_ERROR_CODES
+_LIBCURL_CODE_RE = re.compile(r"\bcurl:\s*\((\d+)\)", re.IGNORECASE)
 _TLS_IMPERSONATE_HEADER = "x-deepsonar-tls-impersonate"
 _TLS_IMPERSONATE_PROFILES = frozenset({
     "chrome",
@@ -82,6 +87,7 @@ _TLS_IMPERSONATE_PROFILES = frozenset({
 _STREAM_BODY_TIMEOUT_S = 30
 _IMPERSONATE_CONNECT_TIMEOUT_S = 30
 _IMPERSONATE_STREAM_IDLE_TIMEOUT_S = 300
+_IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S = (0.15, 0.4)
 _MAX_IMPERSONATED_BODY_BYTES = 16 * 1024 * 1024
 _BRIDGE_TOKEN_HEADER = "x-deepsonar-bridge-token"
 _BRIDGE_PATH_PREFIX = "/_deepsonar_stream/"
@@ -90,6 +96,8 @@ _INTERNAL_INGEST_PATH_PREFIX = "/internal/traffic-audit/v1/"
 _DEFAULT_SIDECAR_CONFIG_PATH = "/run/deepsonar-traffic-audit/ingest.json"
 _SHIPPER_MAX_QUEUE = 2000
 _SHIPPER_BATCH_SIZE = 20
+_SHIPPER_MAX_BATCH_BYTES = 4 * 1024 * 1024
+_SHIPPER_MAX_RECORD_BYTES = 8 * 1024 * 1024
 _SHIPPER_POLL_INTERVAL_S = 0.2
 _SHIPPER_HTTP_TIMEOUT_S = 10.0
 _SHIPPER_RETRY_DELAYS_S = (0.1, 0.3, 0.7)
@@ -413,12 +421,86 @@ def _flow_meta(flow: Any) -> dict[str, Any]:
     return meta
 
 
+def _extract_libcurl_code(exc_or_text: BaseException | str) -> int | None:
+    if isinstance(exc_or_text, BaseException):
+        code = getattr(exc_or_text, "code", None)
+        if isinstance(code, int):
+            return code
+    m = _LIBCURL_CODE_RE.search(str(exc_or_text))
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def classify_tls_failure(exc_or_text: BaseException | str) -> tuple[str, str]:
+    """Classify TLS/impersonation failures into (reason_prefix, capture_status).
+
+    Distinguishes genuine certificate verification failures (curl 60/51/77/...) from
+    TLS handshake resets/IO drops (curl 35 / SSL_ERROR_SYSCALL) and TLS timeouts (curl 28).
+    """
+    code = _extract_libcurl_code(exc_or_text)
+    text = (
+        f"{type(exc_or_text).__name__} {exc_or_text}"
+        if isinstance(exc_or_text, BaseException)
+        else str(exc_or_text)
+    ).lower()
+    if code in _TLS_CERT_VERIFY_LIBCURL_ERROR_CODES:
+        return ("tls_verify_failed", "plaintext_unavailable")
+    if code in _TLS_HANDSHAKE_LIBCURL_ERROR_CODES:
+        return ("tls_handshake_failed", "interrupted")
+    if code in _TLS_TIMEOUT_LIBCURL_ERROR_CODES:
+        if "ssl" in text or "tls" in text or "handshake" in text:
+            return ("tls_handshake_timeout", "interrupted")
+        return ("upstream_error", "interrupted")
+    cert_tokens = (
+        "certificate",
+        "cert_invalid",
+        "cert_revoked",
+        "cert_untrusted",
+        "verify failed",
+        "self signed",
+        "self-signed",
+        "x509",
+        "unknown ca",
+        "local issuer",
+        "hostname mismatch",
+        "bad_certificate",
+    )
+    if any(token in text for token in cert_tokens):
+        return ("tls_verify_failed", "plaintext_unavailable")
+    if ("ssl" in text or "tls" in text or "handshake" in text) and ("timeout" in text or "timed out" in text):
+        return ("tls_handshake_timeout", "interrupted")
+    handshake_tokens = (
+        "ssl_connect",
+        "ssl_error_syscall",
+        "tls handshake",
+        "handshake",
+        "connection closed",
+        "connection reset",
+        "eof occurred in violation of protocol",
+    )
+    if any(token in text for token in handshake_tokens):
+        return ("tls_handshake_failed", "interrupted")
+    return ("upstream_error", "interrupted")
+
+
 def _is_tls_verify_error(exc: BaseException) -> bool:
-    code = getattr(exc, "code", None)
-    if isinstance(code, int) and code in _TLS_LIBCURL_ERROR_CODES:
+    prefix, _status = classify_tls_failure(exc)
+    return prefix == "tls_verify_failed"
+
+
+def _is_retryable_tls_handshake_error(exc: BaseException) -> bool:
+    """Retry only transient SSL_connect IO failures where zero HTTP bytes were transmitted."""
+    code = _extract_libcurl_code(exc)
+    if code == 35:
         return True
-    text = f"{type(exc).__name__} {exc}".lower()
-    return any(token in text for token in ("ssl", "tls", "cert"))
+    text = str(exc).lower()
+    return "ssl_connect" in text and any(
+        token in text for token in ("ssl_error_syscall", "connection reset", "connection closed", "eof")
+    )
 
 
 def resolve_tls_impersonate_profile(req: Any, default_profile: str | None) -> str:
@@ -479,17 +561,34 @@ def _collect_impersonated_headers(raw_headers: Any) -> tuple[list[tuple[str, str
     return resp_headers, content_type
 
 
+async def _close_async_session(raw_sess: Any) -> None:
+    if raw_sess is None:
+        return
+    try:
+        if hasattr(raw_sess, "__aexit__"):
+            await raw_sess.__aexit__(None, None, None)
+        elif hasattr(raw_sess, "aclose"):
+            await raw_sess.aclose()
+        elif hasattr(raw_sess, "close"):
+            raw_sess.close()
+    except Exception:
+        pass
+
+
 async def forward_with_tls_impersonation(
     req: Any,
     profile: str,
     async_session_factory: Any = None,
     upstream_proxy: str | None = None,
+    *,
+    session_pool: dict[tuple[int, str, str | None], tuple[Any, Any]] | None = None,
+    handshake_retry_delays_s: tuple[float, ...] = _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S,
 ) -> ImpersonatedResponse | ImpersonatedStreamHandle | None:
     """Send one HTTP/HTTPS request asynchronously via curl_cffi with browser ClientHello and strict TLS verification.
 
-    Non-streaming responses are read up to the bounded body limit and closed immediately.
-    Streaming responses (SSE / NDJSON / multipart stream) return a live ImpersonatedStreamHandle
-    without buffering to completion so the loopback bridge can forward chunks immediately.
+    Non-streaming responses reuse a pooled AsyncSession (keep-alive / HTTP/2 / TLS resumption) when
+    session_pool is provided, and retry transient SSL_connect handshake resets (curl 35) before any
+    HTTP bytes are transmitted. Streaming responses detach session ownership into ImpersonatedStreamHandle.
     """
     if async_session_factory is None:
         try:
@@ -513,90 +612,109 @@ async def forward_with_tls_impersonation(
     ) or None
     body = getattr(req, "raw_content", None) or None
 
-    raw_sess = async_session_factory(impersonate=profile)
-    entered_sess: Any = None
-    resp: Any = None
-    try:
-        entered_sess = await raw_sess.__aenter__() if hasattr(raw_sess, "__aenter__") else raw_sess
-        resp = await entered_sess.request(
-            method=method,
-            url=url,
-            headers=req_headers,
-            data=body,
-            proxy=proxy,
-            allow_redirects=False,
-            verify=True,
-            timeout=(_IMPERSONATE_CONNECT_TIMEOUT_S, _IMPERSONATE_STREAM_IDLE_TIMEOUT_S),
-            stream=True,
-        )
-        resp_headers, content_type = _collect_impersonated_headers(getattr(resp, "headers", None))
-        primary_ip = str(getattr(resp, "primary_ip", "") or "").strip() or None
-        local_ip = str(getattr(resp, "local_ip", "") or "").strip() or None
-        if _is_streaming_content_type(content_type):
-            return ImpersonatedStreamHandle(
-                status_code=int(resp.status_code),
-                headers=resp_headers,
-                session=raw_sess,
-                response=resp,
-                primary_ip=primary_ip,
-                local_ip=local_ip,
-                tls_profile=profile,
-            )
+    loop_key = id(asyncio.get_running_loop())
+    pool_key = (loop_key, profile, proxy)
+    max_attempts = len(handshake_retry_delays_s) + 1
 
-        if hasattr(resp, "aiter_content"):
-            async def _read_chunks() -> bytes:
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_content():
-                    if not chunk:
-                        continue
-                    raw_chunk = bytes(chunk)
-                    if total + len(raw_chunk) > _MAX_IMPERSONATED_BODY_BYTES:
-                        raise ValueError("impersonated_response_too_large")
-                    chunks.append(raw_chunk)
-                    total += len(raw_chunk)
-                return b"".join(chunks)
-
-            content = await asyncio.wait_for(_read_chunks(), _STREAM_BODY_TIMEOUT_S)
-        elif hasattr(resp, "acontent"):
-            content = bytes(await asyncio.wait_for(resp.acontent(), _STREAM_BODY_TIMEOUT_S) or b"")
+    for attempt in range(max_attempts):
+        pooled = False
+        raw_sess: Any = None
+        entered_sess: Any = None
+        if session_pool is not None and pool_key in session_pool:
+            raw_sess, entered_sess = session_pool[pool_key]
+            pooled = True
         else:
-            content = bytes(getattr(resp, "content", b"") or b"")
+            raw_sess = async_session_factory(impersonate=profile)
+            entered_sess = await raw_sess.__aenter__() if hasattr(raw_sess, "__aenter__") else raw_sess
+            if session_pool is not None:
+                session_pool[pool_key] = (raw_sess, entered_sess)
+                pooled = True
 
-        status_code = int(resp.status_code)
-    except Exception:
+        resp: Any = None
         try:
-            if resp is not None and hasattr(resp, "aclose"):
+            resp = await entered_sess.request(
+                method=method,
+                url=url,
+                headers=req_headers,
+                data=body,
+                proxy=proxy,
+                allow_redirects=False,
+                verify=True,
+                timeout=(_IMPERSONATE_CONNECT_TIMEOUT_S, _IMPERSONATE_STREAM_IDLE_TIMEOUT_S),
+                stream=True,
+            )
+            resp_headers, content_type = _collect_impersonated_headers(getattr(resp, "headers", None))
+            primary_ip = str(getattr(resp, "primary_ip", "") or "").strip() or None
+            local_ip = str(getattr(resp, "local_ip", "") or "").strip() or None
+            if _is_streaming_content_type(content_type):
+                # Detach long-lived streaming session from the shared pool so aborting the stream
+                # closes its dedicated session without affecting other requests.
+                if pooled and session_pool is not None and session_pool.get(pool_key) == (raw_sess, entered_sess):
+                    session_pool.pop(pool_key, None)
+                return ImpersonatedStreamHandle(
+                    status_code=int(resp.status_code),
+                    headers=resp_headers,
+                    session=raw_sess,
+                    response=resp,
+                    primary_ip=primary_ip,
+                    local_ip=local_ip,
+                    tls_profile=profile,
+                )
+
+            if hasattr(resp, "aiter_content"):
+                async def _read_chunks() -> bytes:
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_content():
+                        if not chunk:
+                            continue
+                        raw_chunk = bytes(chunk)
+                        if total + len(raw_chunk) > _MAX_IMPERSONATED_BODY_BYTES:
+                            raise ValueError("impersonated_response_too_large")
+                        chunks.append(raw_chunk)
+                        total += len(raw_chunk)
+                    return b"".join(chunks)
+
+                content = await asyncio.wait_for(_read_chunks(), _STREAM_BODY_TIMEOUT_S)
+            elif hasattr(resp, "acontent"):
+                content = bytes(await asyncio.wait_for(resp.acontent(), _STREAM_BODY_TIMEOUT_S) or b"")
+            else:
+                content = bytes(getattr(resp, "content", b"") or b"")
+
+            status_code = int(resp.status_code)
+        except Exception as exc:
+            try:
+                if resp is not None and hasattr(resp, "aclose"):
+                    await resp.aclose()
+            except Exception:
+                pass
+            if pooled and session_pool is not None and session_pool.get(pool_key) == (raw_sess, entered_sess):
+                session_pool.pop(pool_key, None)
+            await _close_async_session(raw_sess)
+            if resp is None and attempt < len(handshake_retry_delays_s) and _is_retryable_tls_handshake_error(exc):
+                delay = handshake_retry_delays_s[attempt]
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+            raise
+
+        try:
+            if hasattr(resp, "aclose"):
                 await resp.aclose()
-        except Exception:
-            pass
-        try:
-            if entered_sess is not None and hasattr(raw_sess, "__aexit__"):
-                await raw_sess.__aexit__(None, None, None)
-            elif hasattr(raw_sess, "aclose"):
-                await raw_sess.aclose()
-        except Exception:
-            pass
-        raise
+        finally:
+            if not pooled:
+                await _close_async_session(raw_sess)
 
-    try:
-        if hasattr(resp, "aclose"):
-            await resp.aclose()
-    finally:
-        if hasattr(raw_sess, "__aexit__"):
-            await raw_sess.__aexit__(None, None, None)
-        elif hasattr(raw_sess, "aclose"):
-            await raw_sess.aclose()
-
-    return ImpersonatedResponse(
-        status_code=status_code,
-        headers=resp_headers,
-        content=content,
-        primary_ip=primary_ip,
-        local_ip=local_ip,
-        tls_profile=profile,
-        streaming=False,
-    )
+        return ImpersonatedResponse(
+            status_code=status_code,
+            headers=resp_headers,
+            content=content,
+            primary_ip=primary_ip,
+            local_ip=local_ip,
+            tls_profile=profile,
+            streaming=False,
+        )
+    return None
 
 
 _DNS_RCODES = {
@@ -663,6 +781,8 @@ class _SchedulerIngestShipper:
         on_config: Callable[[dict[str, Any]], None] | None = None,
         max_queue: int = _SHIPPER_MAX_QUEUE,
         batch_size: int = _SHIPPER_BATCH_SIZE,
+        max_batch_bytes: int = _SHIPPER_MAX_BATCH_BYTES,
+        max_record_bytes: int = _SHIPPER_MAX_RECORD_BYTES,
         poll_interval_s: float = _SHIPPER_POLL_INTERVAL_S,
         retry_delays_s: tuple[float, ...] = _SHIPPER_RETRY_DELAYS_S,
         http_timeout_s: float = _SHIPPER_HTTP_TIMEOUT_S,
@@ -673,6 +793,8 @@ class _SchedulerIngestShipper:
         self._on_config = on_config
         self._max_queue = max(1, max_queue)
         self._batch_size = max(1, batch_size)
+        self._max_batch_bytes = max(1024, max_batch_bytes)
+        self._max_record_bytes = max(1024, max_record_bytes)
         self._poll_interval_s = max(0.02, poll_interval_s)
         self._retry_delays_s = retry_delays_s
         self._http_timeout_s = http_timeout_s
@@ -829,9 +951,14 @@ class _SchedulerIngestShipper:
                         return False, False, last_err
             except urllib.error.HTTPError as exc:
                 last_err = f"http_{exc.code}"
-                if exc.code in (401, 403):
+                status_code = exc.code
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if status_code in (401, 403):
                     return False, True, last_err
-                if 400 <= exc.code < 500:
+                if 400 <= status_code < 500:
                     return False, False, last_err
             except Exception as exc:
                 last_err = f"{type(exc).__name__}:{exc}"
@@ -861,6 +988,20 @@ class _SchedulerIngestShipper:
             else:
                 self._last_error = err
 
+    @staticmethod
+    def _estimate_item_bytes(item: dict[str, Any]) -> int:
+        return len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    @staticmethod
+    def _strip_oversized_raw_payload(item: dict[str, Any]) -> dict[str, Any]:
+        stripped = dict(item)
+        stripped.pop("raw_payload", None)
+        stripped["capture_status"] = "truncated"
+        stripped["visibility_reason"] = "ingest_payload_too_large"
+        stripped["blob_sha256"] = None
+        stripped["blob_bytes"] = 0
+        return stripped
+
     def _drain_once(self) -> bool:
         if not self._try_load_config_file():
             return False
@@ -878,36 +1019,62 @@ class _SchedulerIngestShipper:
                 self._drained.set()
                 return False
             batch: list[dict[str, Any]] = []
+            batch_bytes = 256
             while self._queue and len(batch) < self._batch_size:
+                nxt = self._queue[0]
+                est = self._estimate_item_bytes(nxt)
+                if est > self._max_record_bytes and "raw_payload" in nxt:
+                    nxt = self._strip_oversized_raw_payload(nxt)
+                    self._queue[0] = nxt
+                    est = self._estimate_item_bytes(nxt)
+                if batch and (batch_bytes + est > self._max_batch_bytes):
+                    break
                 batch.append(self._queue.popleft())
+                batch_bytes += est + 1
             dropped_delta = self._pending_dropped
             self._pending_dropped = 0
             err_msg = self._last_error
 
-        payload: dict[str, Any] = {"records": batch}
-        if dropped_delta > 0:
-            payload["dropped_delta"] = dropped_delta
-            payload["alert_code"] = "shipper_dropped"
-            payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
-            payload["session_status"] = "incomplete"
+        while True:
+            payload: dict[str, Any] = {"records": batch}
+            if dropped_delta > 0:
+                payload["dropped_delta"] = dropped_delta
+                payload["alert_code"] = "shipper_dropped"
+                payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
+                payload["session_status"] = "incomplete"
 
-        ok, revoked, err = self._post_json("ingest", payload)
-        with self._lock:
+            ok, revoked, err = self._post_json("ingest", payload)
             if ok:
-                self._attached = True
-                self._total_shipped += len(batch)
-                if not self._queue and self._pending_dropped == 0:
-                    self._drained.set()
-                return bool(self._queue)
+                with self._lock:
+                    self._attached = True
+                    self._total_shipped += len(batch)
+                    if not self._queue and self._pending_dropped == 0:
+                        self._drained.set()
+                    return bool(self._queue)
             if revoked:
-                self._revoked = True
-                self._last_error = err
-                self._drained.set()
+                with self._lock:
+                    self._revoked = True
+                    self._last_error = err
+                    self._drained.set()
                 return False
-            self._pending_dropped += dropped_delta + len(batch)
-            self._total_dropped += len(batch)
-            self._last_error = err or "shipper_post_failed"
-            self._drained.set()
+            # Recover from 413 Payload Too Large by splitting multi-record batches or
+            # downgrading a single oversized record to metadata-only instead of dropping.
+            if err == "http_413" and len(batch) > 1:
+                mid = max(1, len(batch) // 2)
+                overflow = batch[mid:]
+                batch = batch[:mid]
+                with self._lock:
+                    for item in reversed(overflow):
+                        self._queue.appendleft(item)
+                continue
+            if err == "http_413" and len(batch) == 1 and "raw_payload" in batch[0]:
+                batch = [self._strip_oversized_raw_payload(batch[0])]
+                continue
+            with self._lock:
+                self._pending_dropped += dropped_delta + len(batch)
+                self._total_dropped += len(batch)
+                self._last_error = err or "shipper_post_failed"
+                self._drained.set()
             return False
 
     def _run_loop(self) -> None:
@@ -939,11 +1106,16 @@ class DeepSonarTrafficAuditAddon:
         ingest_token: str | None = None,
         ingest_config_path: str | None = None,
         shipper_max_queue: int = _SHIPPER_MAX_QUEUE,
+        shipper_max_batch_bytes: int = _SHIPPER_MAX_BATCH_BYTES,
+        shipper_max_record_bytes: int = _SHIPPER_MAX_RECORD_BYTES,
         shipper_poll_interval_s: float = _SHIPPER_POLL_INTERVAL_S,
         shipper_retry_delays_s: tuple[float, ...] = _SHIPPER_RETRY_DELAYS_S,
+        handshake_retry_delays_s: tuple[float, ...] = _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S,
     ) -> None:
         self._response_factory = response_factory
         self._async_session_factory = async_session_factory
+        self._handshake_retry_delays_s = handshake_retry_delays_s
+        self._impersonate_sessions: dict[tuple[int, str, str | None], tuple[Any, Any]] = {}
         self._stream_bridge = _LoopbackStreamBridge()
         env_out_dir = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR")
         env_ingest_url = os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_INGEST_URL")
@@ -1003,6 +1175,8 @@ class DeepSonarTrafficAuditAddon:
                 config_path=resolved_cfg_path,
                 on_config=self._apply_sidecar_config,
                 max_queue=shipper_max_queue,
+                max_batch_bytes=shipper_max_batch_bytes,
+                max_record_bytes=shipper_max_record_bytes,
                 poll_interval_s=shipper_poll_interval_s,
                 retry_delays_s=shipper_retry_delays_s,
             )
@@ -1378,15 +1552,16 @@ class DeepSonarTrafficAuditAddon:
     ) -> None:
         meta = _flow_meta(flow)
         meta["deepsonar_recorded"] = True
-        if _is_tls_verify_error(exc):
+        reason_prefix, capture_status = classify_tls_failure(exc)
+        if reason_prefix in ("tls_verify_failed", "tls_handshake_failed", "tls_handshake_timeout"):
             scheme = str(getattr(req, "scheme", "https") or "https").lower()
             rec = self._base_record(
                 traffic_class=traffic_class,
                 protocol="https" if scheme == "https" else "http",
-                capture_status="plaintext_unavailable",
+                capture_status=capture_status,
                 target_host=host,
                 target_port=getattr(req, "port", None),
-                visibility_reason=f"tls_verify_failed:{exc}",
+                visibility_reason=f"{reason_prefix}:{exc}",
                 observed_proxy_entry=os.environ.get("OPENSANDBOX_EGRESS_UPSTREAM_PROXY") or "mitmproxy:18081",
             )
             rec.update({
@@ -1428,6 +1603,8 @@ class DeepSonarTrafficAuditAddon:
                 req,
                 profile,
                 async_session_factory=self._async_session_factory,
+                session_pool=self._impersonate_sessions,
+                handshake_retry_delays_s=self._handshake_retry_delays_s,
             )
         except Exception as exc:
             self._record_impersonation_failure(flow, req, host, traffic_class, exc)
@@ -1476,7 +1653,14 @@ class DeepSonarTrafficAuditAddon:
         if not meta.get("deepsonar_recorded"):
             self.record_http_flow(flow)
 
+    async def _close_impersonate_sessions(self) -> None:
+        sessions = list(self._impersonate_sessions.values())
+        self._impersonate_sessions.clear()
+        for raw_sess, _entered in sessions:
+            await _close_async_session(raw_sess)
+
     async def aclose(self) -> None:
+        await self._close_impersonate_sessions()
         await self._stream_bridge.aclose()
         if self._shipper is not None:
             self._shipper.close()
@@ -1486,9 +1670,10 @@ class DeepSonarTrafficAuditAddon:
             self._shipper.close()
         try:
             loop = asyncio.get_running_loop()
+            loop.create_task(self._close_impersonate_sessions())
             loop.create_task(self._stream_bridge.aclose())
         except RuntimeError:
-            pass
+            self._impersonate_sessions.clear()
 
     def _record_dns_flow(self, flow: Any, *, failed: bool = False) -> dict[str, Any] | None:
         if not self._capture_enabled:
@@ -1721,13 +1906,18 @@ class DeepSonarTrafficAuditAddon:
         addr = getattr(conn, "address", None)
         host = sni or (addr[0] if isinstance(addr, (list, tuple)) and addr else None)
         port = addr[1] if isinstance(addr, (list, tuple)) and len(addr) > 1 else None
+        raw_err = str(getattr(conn, "error", "unknown"))
+        reason_prefix, capture_status = classify_tls_failure(raw_err)
+        if reason_prefix == "upstream_error":
+            reason_prefix = "tls_handshake_failed"
+            capture_status = "plaintext_unavailable"
         rec = self._base_record(
             traffic_class=classify_traffic(host or "", self.control_hosts, self.gateway_hosts),
             protocol="https",
-            capture_status="plaintext_unavailable",
+            capture_status=capture_status,
             target_host=host,
             target_port=port,
-            visibility_reason=f"tls_verify_failed:{getattr(conn, 'error', 'unknown')}",
+            visibility_reason=f"{reason_prefix}:{raw_err}",
             observed_proxy_entry="mitmproxy:18081",
         )
         self._append_record(rec)

@@ -86,8 +86,8 @@ test("finding drawer announces copy success and denial in the pre-mounted status
     await act(async () => env.root.render(<MemoryRouter><ConfirmDialogProvider>
       <FindingDetailPanel findingId="151fc2c7-5823-44d0-bb8b-3e2d059aa4ac" onClose={() => {}} />
     </ConfirmDialogProvider></MemoryRouter>));
-    const status = env.container.querySelector('header [role="status"]');
-    const button = env.container.querySelector<HTMLButtonElement>('button[aria-label="复制完整 Finding ID"]');
+    const status = document.querySelector('header [role="status"]');
+    const button = document.querySelector<HTMLButtonElement>('button[aria-label="复制完整 Finding ID"]');
     assert.ok(status && button);
     assert.equal(status.textContent, "");
     document.execCommand = () => true;
@@ -342,17 +342,17 @@ test("Finding detail keeps one candidate entry and its state across conditional 
     </ConfirmDialogProvider></MemoryRouter>));
   }
   async function click(label: string) {
-    const button = Array.from(env.container.querySelectorAll("button")).find(item => item.textContent === label);
+    const button = Array.from(document.querySelectorAll("button")).find(item => item.textContent === label);
     assert.ok(button, `${label} exists`);
     await act(async () => button.click());
   }
   function entries() {
-    assert.equal(env.container.querySelectorAll('[aria-label="已计算的词法候选"]').length, 1);
-    assert.equal(env.container.querySelectorAll('[aria-label="相似文本检索"]').length, 1);
+    assert.equal(document.querySelectorAll('[aria-label="已计算的词法候选"]').length, 1);
+    assert.equal(document.querySelectorAll('[aria-label="相似文本检索"]').length, 1);
   }
   try {
     await render("subject-a");
-    const confirmedButton = () => Array.from(env.container.querySelectorAll("button")).find(button => button.textContent === "漏洞存在")!;
+    const confirmedButton = () => Array.from(document.querySelectorAll("button")).find(button => button.textContent === "漏洞存在")!;
     // #1264：人工确认不再被技术验证状态挡住，只解释两个事实分开记录。
     assert.equal(confirmedButton().disabled, false, "pending findings stay manually confirmable");
     assert.match(confirmedButton().title, /人工确认与平台技术验证分开记录/u);
@@ -361,7 +361,7 @@ test("Finding detail keeps one candidate entry and its state across conditional 
     // #1264：人工确认记录可查，且技术验证不被改写。
     humanConfirmed = true;
     await click("待处置");
-    const humanText = env.container.textContent ?? "";
+    const humanText = document.body.textContent ?? "";
     assert.match(humanText, /人工确认：reviewer-a/u);
     assert.match(humanText, /关联证据 2 条/u);
     assert.match(humanText, /平台外人工复现成功/u);
@@ -369,21 +369,21 @@ test("Finding detail keeps one candidate entry and its state across conditional 
     // #1264：逐次处置各自带着那一次追加的证据，并能点开来源任务。
     assert.match(humanText, /逐次人工处置/u);
     assert.match(humanText, /人工复现：越权读取成功/u);
-    const evidenceLink = Array.from(env.container.querySelectorAll("a")).find((anchor) => anchor.textContent === "人工复现：越权读取成功");
+    const evidenceLink = Array.from(document.querySelectorAll("a")).find((anchor) => anchor.textContent === "人工复现：越权读取成功");
     assert.ok(evidenceLink, "证据必须可点开");
     assert.match(evidenceLink!.getAttribute("href") ?? "", /\/tasks\/canvas-1$/u);
     humanConfirmed = false;
     // 反例：接受/误报这类处置不能被写成「人工确认」。
     humanAccepted = true;
     await click("待处置");
-    const acceptedText = env.container.textContent ?? "";
+    const acceptedText = document.body.textContent ?? "";
     assert.match(acceptedText, /最近人工处置：reviewer-b/u);
     assert.doesNotMatch(acceptedText, /人工确认：/u);
     assert.doesNotMatch(acceptedText, /关联证据/u);
     humanAccepted = false;
     await click("待处置");
     await click("查看已计算候选");
-    const expandedEntry = env.container.querySelector('[aria-label="已计算的词法候选"]');
+    const expandedEntry = document.querySelector('[aria-label="已计算的词法候选"]');
     for (let index = 0; index < 6; index++) {
       needsHuman = index % 2 === 0;
       confirmed = index === 5;
@@ -391,7 +391,7 @@ test("Finding detail keeps one candidate entry and its state across conditional 
       await click("待处置");
       assert.equal(confirmedButton().disabled, false, "manual confirmation never depends on the refreshed technical status");
       entries();
-      assert.equal(env.container.querySelector('[aria-label="已计算的词法候选"]'), expandedEntry);
+      assert.equal(document.querySelector('[aria-label="已计算的词法候选"]'), expandedEntry);
       assert.equal(expandedEntry?.querySelector("button")?.getAttribute("aria-expanded"), "true");
       assert.equal(candidateRequests.length, 1, "reload must not remount or refetch candidates");
       assert.equal(candidateRequests[0].signal?.aborted, false);
@@ -399,7 +399,7 @@ test("Finding detail keeps one candidate entry and its state across conditional 
     await render("subject-b");
     entries();
     assert.equal(candidateRequests[0].signal?.aborted, true);
-    assert.equal(env.container.querySelector('[aria-label="已计算的词法候选"] button')?.getAttribute("aria-expanded"), "false");
+    assert.equal(document.querySelector('[aria-label="已计算的词法候选"] button')?.getAttribute("aria-expanded"), "false");
     await click("查看已计算候选");
     assert.equal(candidateRequests[1].id, "subject-b");
     assert.deepEqual(keyWarnings, [], "drawer siblings must have unique keys");
