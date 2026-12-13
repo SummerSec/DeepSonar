@@ -106,7 +106,19 @@ function assertCompleteObjectiveEnvelope(body: JsonObject, wireBytes: number): P
   const item = body.items[0] as PlanObjective;
   assert.deepEqual(
     Object.keys(item).sort(),
-    ["v", "objective_id", "revision", "goal", "completion", "budget", "input_sha256", "status", "updated_at"].sort(),
+    [
+      "v",
+      "objective_id",
+      "revision",
+      "origin",
+      "require_operator_attestation",
+      "goal",
+      "completion",
+      "budget",
+      "input_sha256",
+      "status",
+      "updated_at",
+    ].sort(),
   );
   const budget = body.budget as { calls_left: number | null; bytes_left: number | null };
   assert.equal(budget.calls_left, 99);
@@ -141,6 +153,8 @@ test(
         available: true,
         objective_id: handle.objective_id,
         revision: "1",
+        origin: "user",
+        require_operator_attestation: true,
         status: "active",
       });
       assert.equal(typeof handle.objective_id, "string");
@@ -276,6 +290,7 @@ test(
       assert.equal(Number(directState.bytes ?? 0), directBytes);
 
       await runCreationBootstrapMatrix(h);
+      await runAutonomousDagDecouplingMatrix(h);
       await runNegativeBootstrapMatrix(h);
     } finally {
       await h.close();
@@ -351,6 +366,142 @@ async function runCreationBootstrapMatrix(h: PlanFixture): Promise<void> {
     assert.deepEqual((await h.state(canvas)).plan_objective, read.objective, "input drift must not silently rewrite a persisted objective");
     assert.equal((await h.children(hub)).length, 1);
   }
+}
+
+async function runAutonomousDagDecouplingMatrix(h: PlanFixture): Promise<void> {
+  const { buildGraphSnapshot } = await import("./graph.js");
+  const { planCompletionBlockers } = await import("./domains/plan-protocol/decision.js");
+  const { readPersistedPlanObjective } = await import("./domains/plan-protocol/objective.js");
+
+  // 1. Fresh Canvas without user plan_objective: Hub can autonomously read the
+  //    kernel-derived default objective without mutating DB, submit a 2-step DAG,
+  //    let Scheduler drive dependencies, and complete without manual operator_attestation.
+  const auto = await h.fixture();
+  await h.sql`UPDATE canvases SET target_json = target_json - 'plan_objective' WHERE id = ${auto.canvas}`;
+  const snapshot = await buildGraphSnapshot(auto.canvas, "hub", { maxYamlChars: 4_000 });
+  const handleLine = snapshot.yaml.split("\n").find((line) => line.startsWith("plan_objective: "));
+  assert.ok(handleLine, snapshot.yaml);
+  assert.deepEqual(JSON.parse(handleLine.slice("plan_objective: ".length)), {
+    kind: "plan_objective",
+    available: false,
+    autonomous_allowed: true,
+  });
+
+  const read = await readCurrentObjective(h, auto.hub);
+  const derived = assertCompleteObjectiveEnvelope(read.body, Buffer.byteLength(read.response.payload, "utf8"));
+  assert.equal(derived.origin, "scheduler_default");
+  assert.equal(derived.require_operator_attestation, false);
+  assert.equal(derived.revision, "1");
+  assert.equal(readPersistedPlanObjective(await h.state(auto.canvas)), null,
+    "graph_query(plan_objective) must remain read-only before submit_plan");
+
+  // Tampering with kernel-derived budget or goal is rejected and leaves no persisted objective.
+  const tampered = h.proposal({ ...auto, objective: { ...derived, budget: { ...derived.budget, max_tasks: derived.budget.max_tasks + 1 } } });
+  const tamperedRes = await h.invoke(auto.hub, "submit_plan", tampered);
+  assertRejectedGraphQuery(tamperedRes, "invalid_payload");
+  await assertNoPlanWork(h, auto);
+  assert.equal(readPersistedPlanObjective(await h.state(auto.canvas)), null);
+
+  // Valid autonomous submit_plan atomically persists scheduler_default objective and dispatches root.
+  const validAutoPlan = h.proposal({ ...auto, objective: derived });
+  const accepted = await h.invoke(auto.hub, "submit_plan", validAutoPlan);
+  assert.equal(accepted.statusCode, 200, accepted.payload);
+  const persistedAuto = readPersistedPlanObjective(await h.state(auto.canvas));
+  assert.deepEqual(persistedAuto, derived);
+
+  // While DAG is active, ordinary submit_hub_decision cannot bypass dependencies/budget,
+  // and planCompletionBlockers keeps blocking premature completion.
+  const bypassWhileActive = await h.invoke(auto.hub, "submit_hub_decision", {
+    intents: [{ role: "explore", from: [auto.root], description: "Bypass active Plan", prompt: "Bypass active autonomous DAG plan via ordinary intent." }],
+  });
+  assertRejectedGraphQuery(bypassWhileActive, "plan_context_required");
+  assert.deepEqual(await planCompletionBlockers(h.sql, auto.canvas), ["plan_criteria_unproven"]);
+
+  // Advance 2-step DAG to completion via real retained outputs.
+  await h.finish(auto.hub);
+  const firstChild = String((await h.children(auto.hub))[0].id);
+  const firstOutput = await h.emit(firstChild);
+  await h.finish(firstChild);
+  const secondChild = String((await h.children(auto.hub)).find((job) => String(job.id) !== firstChild)!.id);
+  const secondOutput = await h.emit(secondChild);
+  await h.finish(secondChild);
+  const afterDag = await h.state(auto.canvas);
+  assert.equal(afterDag.plan_execution.stop_reason, "complete");
+  assert.equal(afterDag.plan_objective.status, "completed");
+
+  // Decoupled gate: require_operator_attestation=false unblocks completion & Verify rework
+  // without requiring manual operator_attestation bindings.
+  assert.deepEqual(await planCompletionBlockers(h.sql, auto.canvas), []);
+  const spawnHub = async () => {
+    const id = randomUUID();
+    const operations = ["submit_plan", "submit_plan_result", "submit_hub_decision", "graph_query", "emit_fact", "mark_job_done", "request_human"];
+    await h.sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json,payload_json)
+      VALUES(${id},${auto.project},${auto.canvas},'hub_reason','pending',
+        ${h.sql.json({ name: "hub_reason", role_kind: "hub", platform_tools: operations, network_policy: { allow_egress: false } })},
+        ${h.sql.json({ graph_query: { projected_node_ids: [auto.root] } })})`;
+    await h.start(id);
+    return id;
+  };
+  const reworkHub = await spawnHub();
+  assert.equal((await h.invoke(reworkHub, "graph_query", { kind: "node", ids: [firstOutput.node_id, secondOutput.node_id] })).statusCode, 200);
+  const reworkIntent = await h.invoke(reworkHub, "submit_hub_decision", {
+    intents: [{
+      role: "review",
+      from: [firstOutput.node_id],
+      description: "Independent Verify rework after autonomous Plan DAG completion",
+      prompt: "Independently review the retained DAG evidence and emit a structured review fact.",
+    }],
+  });
+  assert.equal(reworkIntent.statusCode, 200, reworkIntent.payload);
+  await h.finish(reworkHub);
+  const reworkChild = String((await h.children(reworkHub))[0].id);
+  await h.finish(reworkChild);
+  const closingHub = await spawnHub();
+  assert.equal((await h.invoke(closingHub, "graph_query", { kind: "node", ids: [secondOutput.node_id] })).statusCode, 200);
+  const autoComplete = await h.invoke(closingHub, "submit_hub_decision", {
+    complete: { from: [secondOutput.node_id], description: "Autonomous Plan DAG and follow-up review completed" },
+  });
+  assert.equal(autoComplete.statusCode, 200, autoComplete.payload);
+  await h.finish(closingHub);
+
+  // 2. Authorized user CAS can take over a scheduler_default objective and turn on
+  //    require_operator_attestation=true without resetting lifetime_tasks_dispatched.
+  const takeover = await h.app.inject({
+    method: "PATCH",
+    url: `/tasks/${auto.canvas}`,
+    payload: {
+      plan_objective: {
+        expected_revision: "1",
+        goal: "User takes over autonomous plan with strict operator attestation",
+        completion: derived.completion,
+        budget: { ...derived.budget, max_tasks: Math.max(derived.budget.max_tasks, 10) },
+        require_operator_attestation: true,
+      },
+    },
+  });
+  assert.equal(takeover.statusCode, 200, takeover.payload);
+  assert.equal(takeover.json().plan_objective.origin, "user");
+  assert.equal(takeover.json().plan_objective.revision, "2");
+  assert.equal(takeover.json().plan_objective.objective_id, derived.objective_id);
+  assert.equal(takeover.json().plan_objective.require_operator_attestation, true);
+  assert.equal((await h.state(auto.canvas)).plan_execution.lifetime_tasks_dispatched, 2);
+  assert.deepEqual(await planCompletionBlockers(h.sql, auto.canvas), ["plan_objective_unavailable"]);
+
+  // 3. Explicit user objective with default require_operator_attestation=true stays strict.
+  const strictUser = await h.fixture(executionObjective());
+  assert.equal(strictUser.objective.origin, "user");
+  assert.equal(strictUser.objective.require_operator_attestation, true);
+  const strictPlan = h.proposal(strictUser, [h.task("only", strictUser.root)]);
+  assert.equal((await h.invoke(strictUser.hub, "submit_plan", strictPlan)).statusCode, 200);
+  const strictChild = String((await h.children(strictUser.hub))[0].id);
+  const strictOutput = await h.emit(strictChild);
+  await h.finish(strictChild);
+  assert.deepEqual(await planCompletionBlockers(h.sql, strictUser.canvas), ["plan_criteria_unproven"]);
+  assert.equal((await h.invoke(strictUser.hub, "graph_query", { kind: "node", ids: [strictOutput.node_id] })).statusCode, 200);
+  const blockedComplete = await h.invoke(strictUser.hub, "submit_hub_decision", {
+    complete: { from: [strictOutput.node_id], description: "Attempt to skip operator attestation" },
+  });
+  assertRejectedGraphQuery(blockedComplete, "plan_context_required");
 }
 
 async function runNegativeBootstrapMatrix(h: PlanFixture): Promise<void> {

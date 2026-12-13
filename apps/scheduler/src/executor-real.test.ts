@@ -814,20 +814,22 @@ test("tool.call.started/completed are mapped into stall-visible progress activit
   assert.match(source, /operatorVisibleDispatchPrompt\(initialInput, graph\?\.yaml/);
 });
 
-test("Hub Plan v2 bootstrap is limited to explicit Plan context", () => {
+test("Hub Plan v2 bootstrap supports autonomous DAG opt-in and decoupled attestation gate", () => {
   const source = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
-  const ordinaryStart = source.indexOf("普通 Hub 任务没有 plan_objective 声明");
+  const ordinaryStart = source.indexOf("编排方式选择：普通 Hub 任务没有已持久化的 plan_objective");
   const marker = source.indexOf("Plan v2 first submit requirement:");
   const end = source.indexOf("composeStablePrompt(", marker);
   assert.ok(ordinaryStart >= 0 && marker > ordinaryStart && end > marker, "Hub bootstrap prompt must remain explicit and inspectable");
   const ordinaryScope = source.slice(ordinaryStart, marker);
   const planBootstrap = source.slice(marker, end);
-  assert.match(ordinaryScope, /没有 plan_objective 声明，当前没有活动 Plan，且不存在历史显式 Plan owner[\s\S]*submit_hub_decision 提交 complete 或 intents/);
-  assert.match(ordinaryScope, /不得仅因 plan_objective 缺失而停止或 request_human/);
-  assert.match(ordinaryScope, /只有当前任务声明了 plan_objective、存在活动 Plan 上下文或历史显式 Plan owner 时[\s\S]*执行型 Plan v2 要求/);
+  assert.match(ordinaryScope, /没有已持久化的 plan_objective[\s\S]*submit_hub_decision 提交 complete 或 intents/);
+  assert.match(ordinaryScope, /不得仅因未启用 Plan 而停止或 request_human/);
+  assert.match(ordinaryScope, /autonomous_allowed=true[\s\S]*graph_query\(\{kind:"plan_objective"\}\)[\s\S]*origin="scheduler_default"[\s\S]*require_operator_attestation=false[\s\S]*submit_plan/);
+  assert.match(ordinaryScope, /require_operator_attestation=true[\s\S]*require_operator_attestation=false[\s\S]*submit_hub_decision/);
   assert.match(planBootstrap, /truncated=false[\s\S]*goal, completion, and budget unchanged/);
   assert.match(planBootstrap, /copy items\[0\]\.objective_id into plan\.objective_id and revision\.objective_id/);
   assert.match(planBootstrap, /copy items\[0\]\.revision into plan\.objective_revision and revision\.expected_objective_revision/);
+  assert.match(planBootstrap, /origin, require_operator_attestation, input_sha256, status, and updated_at are read metadata/);
   assert.match(planBootstrap, /If the read is unavailable, invalid, incomplete, has an invalid status, or the graph-query budget is too small, stop or request_human for that explicit Plan context; do not fall back to ordinary intents/);
   assert.ok(source.indexOf("画布（YAML）", marker) > end, "Dynamic canvas YAML must be placed in dynamicSuffix after static prefix");
 });

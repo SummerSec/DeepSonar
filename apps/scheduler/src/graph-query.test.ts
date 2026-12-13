@@ -56,6 +56,8 @@ const OBJECTIVE: PlanObjective = {
   v: 1,
   objective_id: id(6),
   revision: "1",
+  origin: "user",
+  require_operator_attestation: true,
   goal: "Read the complete current objective before planning",
   completion: {
     mode: "all_tasks",
@@ -241,7 +243,26 @@ test("current plan objective has a bounded handle and a complete graph read", as
     available: true,
     objective_id: OBJECTIVE.objective_id,
     revision: OBJECTIVE.revision,
+    origin: OBJECTIVE.origin,
+    require_operator_attestation: OBJECTIVE.require_operator_attestation,
     status: OBJECTIVE.status,
+  });
+
+  const cleanGraph = fixtureGraph();
+  const cleanOverview = projectOverview(cleanGraph);
+  assert.deepEqual((cleanOverview.items[0] as Record<string, unknown>).plan_objective, {
+    kind: "plan_objective",
+    available: false,
+    autonomous_allowed: true,
+  });
+
+  const corruptGraph = fixtureGraph();
+  corruptGraph.target = { ...corruptGraph.target, plan_objective: { revision: "0" } };
+  const corruptOverview = projectOverview(corruptGraph);
+  assert.deepEqual((corruptOverview.items[0] as Record<string, unknown>).plan_objective, {
+    kind: "plan_objective",
+    available: false,
+    autonomous_allowed: false,
   });
 
   const store = memoryStore(graph);

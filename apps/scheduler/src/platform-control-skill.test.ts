@@ -81,15 +81,17 @@ test("平台 Skill 记录 Job 级 API 的发现和调用路径", () => {
   assert.match(content, /其它 CLI 与出口不得假定自动脱敏/);  // Reviewed static Skill now includes the env-dump guard (#1032 P2-5).
   assert.equal(
     DEEPSONAR_CONTROL_SKILL_SHA256,
-    "02bfa57648b547ca040fb2873f435c8a9a648aff3bdf7bfe93cf7662365c2ccc",
+    "f1a4ac3bfed75d0d47660afcf69da3fbd4d3430b4aa67800bc42afd49c7fdaa3",
   );
 });
 
-test("执行型 Plan 约束不会扩展到无 Plan 上下文的普通 Hub 任务", () => {
+test("执行型 Plan 约束允许无目标任务自主启用并分离人工签收门", () => {
   const content = DEEPSONAR_CONTROL_SKILL.files["SKILL.md"];
-  assert.match(content, /普通 Hub 任务没有 plan_objective 声明，当前没有活动 Plan，且不存在历史显式 Plan owner[\s\S]*submit_hub_decision.*complete 或 intents[\s\S]*不得仅因.*缺失.*request_human/);
+  assert.match(content, /普通 Hub 任务没有已持久化 plan_objective[\s\S]*submit_hub_decision 提交普通 complete 或 intents[\s\S]*不得仅因未启用 Plan 而停止或 request_human/);
+  assert.match(content, /origin="scheduler_default"[\s\S]*require_operator_attestation=false[\s\S]*submit_plan/);
   assert.match(content, /执行型 Plan 的新执行必须提交 plan\.v=2/);
-  assert.match(content, /已有 plan_objective、活动 Plan 或历史显式 Plan owner[\s\S]*读取失败[\s\S]*request_human[\s\S]*不得回退普通 intents/);
+  assert.match(content, /已有已持久化 plan_objective、活动 Plan 或历史显式 Plan owner[\s\S]*读取失败[\s\S]*request_human[\s\S]*不得回退普通 intents/);
+  assert.match(content, /仅当 require_operator_attestation=true 时[\s\S]*操作员 satisfies 评价[\s\S]*require_operator_attestation=false[\s\S]*恢复普通 submit_hub_decision/);
 });
 
 test("静态 Skill 和动态 request_human guide 要求可行动回复且不扩权", () => {
