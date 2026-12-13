@@ -4,6 +4,7 @@ import { CliBadge } from "./components/CliBadge";
 import { useJobRerun, CredentialRepairNotice } from "./useJobRerun";
 import { ArrowClockwise, PaperPlaneTilt, Stop, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, type CanvasHumanMessage, type ContextDiagnostics, type JobDetail, type JobEvidence, type JobEvent, type JobSession, type ProviderCredential } from "./api";
 import { formatSnapshotModelField } from "./snapshot-model-label";
 import { FrozenProviderModelHealthSection } from "./FrozenProviderModelHealth";
@@ -561,7 +562,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
     ["config", "运行配置", snapshot ? 1 : 0, true],
   ];
 
-  return (
+  const drawer = (
     <div
       className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
       role="dialog"
@@ -685,7 +686,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
                 ],
               ] as const
             ).map(([k, v]) => (
-              <div key={k} className="theme-drawer min-w-0 px-4 py-3">
+              <div key={k} className="min-w-0 bg-[var(--panel-raised)] px-4 py-3">
                 <div className="font-mono text-[8px] tracking-[.15em] text-zinc-700">{k}</div>
                 <div className="mt-1 break-all font-mono text-[10px] text-zinc-400" title={v}>
                   {v}
@@ -768,21 +769,8 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
                 onExpandedIdsChange={setExpandedMessageIds}
               />
               <section className="theme-surface rounded-2xl p-4 ring-1">
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div className="font-mono text-[10px] uppercase tracking-[0.16em] text-acc-400/90">
-                    下发 Prompt
-                  </div>
-                  {dispatchPrompt && (
-                    <button
-                      type="button"
-                      className="font-mono text-[10px] text-zinc-500 hover:text-zinc-300"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(dispatchPrompt);
-                      }}
-                    >
-                      复制
-                    </button>
-                  )}
+                <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-acc-400/90">
+                  下发 Prompt
                 </div>
                 {intentDescription && (
                   <p className="mb-2 text-[12px] leading-relaxed text-zinc-500">{intentDescription}</p>
@@ -1246,4 +1234,5 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
       </aside>
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
 }
