@@ -44,6 +44,11 @@ export interface TrafficEvidenceRecord {
   canvas_id: string;
   job_id: string;
   attempt_id: string;
+  project_name?: string | null;
+  canvas_title?: string | null;
+  job_type?: string | null;
+  job_role_name?: string | null;
+  attempt_no?: number | null;
   seq: number;
   agent_instance_id: string | null;
   agent_role: string;
@@ -85,6 +90,43 @@ export interface TrafficEvidenceRecord {
   matched_in?: Array<"url" | "req_headers" | "req_body" | "resp_headers" | "resp_body">;
 }
 
+export interface TrafficScopeProjectFacet {
+  id: string;
+  name: string;
+  record_count: number;
+}
+
+export interface TrafficScopeCanvasFacet {
+  id: string;
+  project_id: string;
+  project_name: string;
+  title: string;
+  record_count: number;
+}
+
+export interface TrafficScopeJobFacet {
+  id: string;
+  project_id: string;
+  canvas_id: string;
+  canvas_title: string;
+  type: string;
+  role_name: string | null;
+  status: string | null;
+  created_at: string | null;
+  record_count: number;
+}
+
+export interface TrafficScopeAttemptFacet {
+  id: string;
+  project_id: string;
+  canvas_id: string;
+  job_id: string;
+  attempt_no: number | null;
+  status: string | null;
+  started_at: string | null;
+  record_count: number;
+}
+
 export interface TrafficQueryFacets {
   target_ips: string[];
   egress_ips: string[];
@@ -93,6 +135,10 @@ export interface TrafficQueryFacets {
   agent_instance_ids: string[];
   job_ids: string[];
   attempt_ids: string[];
+  projects?: TrafficScopeProjectFacet[];
+  canvases?: TrafficScopeCanvasFacet[];
+  jobs?: TrafficScopeJobFacet[];
+  attempts?: TrafficScopeAttemptFacet[];
 }
 
 export interface TrafficQueryResponse {
@@ -134,9 +180,13 @@ export interface TrafficAuditPolicyDto {
 
 export interface TrafficQueryParams {
   project_id?: string;
+  project_ids?: string;
   canvas_id?: string;
+  canvas_ids?: string;
   job_id?: string;
+  job_ids?: string;
   attempt_id?: string;
+  attempt_ids?: string;
   agent_instance_id?: string;
   agent_instance_ids?: string;
   protocol?: string;
@@ -182,7 +232,7 @@ export const CAPTURE_STATE_COPY: Record<
 };
 
 export function buildTrafficEvidenceTaskLink(projectId: string, canvasId: string, evidenceId: string): string {
-  const qs = new URLSearchParams({ tab: "facts", sub: "traffic", evidence: evidenceId });
+  const qs = new URLSearchParams({ tab: "traffic", evidence: evidenceId });
   return `/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(canvasId)}?${qs.toString()}`;
 }
 

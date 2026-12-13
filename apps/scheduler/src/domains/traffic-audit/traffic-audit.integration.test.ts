@@ -695,6 +695,55 @@ if (!testDatabaseUrl) {
         payload: { records: [] },
       });
       assert.equal(afterRevoke.statusCode, 401);
+
+      // Multi-select scope filtering (project_ids / canvas_ids / job_ids / attempt_ids) + cascading named facets
+      const globalAll = await app.inject({
+        method: "GET",
+        url: "/traffic-audit",
+        headers: { authorization: adminTok.header },
+      });
+      assert.equal(globalAll.statusCode, 200);
+      const globalBody = globalAll.json();
+      assert.ok(Array.isArray(globalBody.facets.projects) && globalBody.facets.projects.length >= 2);
+      assert.ok(globalBody.facets.projects.some((p: { id: string; name: string }) => p.id === projectA && p.name === "Project A"));
+      assert.ok(globalBody.facets.projects.some((p: { id: string; name: string }) => p.id === projectB && p.name === "Project B"));
+      assert.ok(globalBody.facets.canvases.some((c: { id: string; title: string; project_name: string }) => c.id === canvasA1 && c.title === "Task A1" && c.project_name === "Project A"));
+      assert.ok(globalBody.items.every((item: { project_name?: string | null; canvas_title?: string | null }) => Boolean(item.project_name && item.canvas_title)));
+
+      const globalProjectAOnly = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?project_ids=${projectA}`,
+        headers: { authorization: adminTok.header },
+      });
+      assert.equal(globalProjectAOnly.statusCode, 200);
+      const projABody = globalProjectAOnly.json();
+      assert.ok(projABody.items.every((item: { project_id: string }) => item.project_id === projectA));
+      // Selecting Project A narrows canvases to Project A while keeping projects facet intact for multi-select
+      assert.ok(projABody.facets.projects.some((p: { id: string }) => p.id === projectB));
+      assert.ok(projABody.facets.canvases.every((c: { project_id: string }) => c.project_id === projectA));
+
+      const multiCanvas = await app.inject({
+        method: "GET",
+        url: `/projects/${projectA}/traffic?canvas_ids=${canvasA1},${canvasA2}&job_ids=${jobA1},${jobA2Canvas2}`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(multiCanvas.statusCode, 200);
+      assert.ok(multiCanvas.json().items.every((item: { job_id: string }) => item.job_id === jobA1 || item.job_id === jobA2Canvas2));
+      assert.ok(multiCanvas.json().facets.attempts.every((a: { job_id: string }) => a.job_id === jobA1 || a.job_id === jobA2Canvas2));
+
+      // Project-scoped token must be rejected when passing another project in project_ids or canvas_ids
+      const crossMultiProject = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?project_ids=${projectA},${projectB}`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(crossMultiProject.statusCode, 403);
+      const crossMultiCanvas = await app.inject({
+        method: "GET",
+        url: `/traffic-audit?canvas_ids=${canvasA1},${canvasB1}`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(crossMultiCanvas.statusCode, 403);
     } finally {
       targetServer.close();
       if (closeApp) await closeApp();

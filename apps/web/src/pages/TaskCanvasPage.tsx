@@ -73,7 +73,7 @@ import { CursorPageControls } from "../components/CursorPageControls";
 import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskJobsSubTabs, WorkspaceSnapshotsPanel } from "../task-workbench/WorkspaceSnapshotsPanel";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
-import { Activity, Clipboard, FileText, LayoutDashboard, Network, ShieldAlert } from "kubai-icons-react";
+import { Activity, ActivitySearch, Clipboard, FileText, LayoutDashboard, Network, ShieldAlert } from "kubai-icons-react";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
@@ -914,7 +914,7 @@ export function TaskCanvasPage() {
     return jobs.filter((job) => {
       const matchesStatus = !jobStatusFilters.length || jobStatusFilters.includes(job.status);
       const matchesRoleType = !jobRoleTypeFilters.length || jobRoleTypeFilters.some((value) => job.role_name === value || job.type === value);
-      const searchable = [job.id, job.type, job.role_name, job.agent_cli, job.model, job.credential_provider, job.error]
+      const searchable = [job.id, job.type, job.role_name, job.agent_cli, job.model, job.runtime_image_key, job.credential_provider, job.error]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
@@ -943,6 +943,7 @@ export function TaskCanvasPage() {
     { key: "facts", countLabel: taskWorkbenchTabCountLabel(facts.length, factsHasMore), icon: Clipboard },
     { key: "findings", countLabel: taskWorkbenchTabCountLabel(findings.length, findingsHasMore), icon: ShieldAlert },
     { key: "jobs", countLabel: taskWorkbenchTabCountLabel(jobs.length, jobsHasMore), icon: Activity },
+    { key: "traffic", icon: ActivitySearch },
     { key: "report", icon: FileText },
   ];
 
@@ -1254,15 +1255,14 @@ export function TaskCanvasPage() {
           </div>
         )}
 
+        {tab === "traffic" && (
+          <div className={`${taskWorkbenchListPaneClass()} overflow-y-auto p-4 sm:p-6`}>
+            <TrafficAuditExplorer scope="task" projectId={projectId} canvasId={canvasId} initialEvidenceId={searchParams.get("evidence")} />
+          </div>
+        )}
+
         {tab === "facts" && (
           <div className={`${taskWorkbenchListPaneClass()} overflow-y-auto p-4 sm:p-6`}>
-            <div className="mb-4 flex items-center gap-2">
-              <button type="button" onClick={() => setSearchParams((p) => { const n = new URLSearchParams(p); n.delete("sub"); return n; })} className={`rounded-full px-3 py-1 text-[11px] ${searchParams.get("sub") !== "traffic" ? "theme-chip text-zinc-100" : "text-zinc-500 hover:text-zinc-300"}`}>事实证据</button>
-              <button type="button" onClick={() => setSearchParams((p) => { const n = new URLSearchParams(p); n.set("sub", "traffic"); return n; })} className={`rounded-full px-3 py-1 text-[11px] ${searchParams.get("sub") === "traffic" ? "theme-chip text-zinc-100" : "text-zinc-500 hover:text-zinc-300"}`}>流量</button>
-            </div>
-            {searchParams.get("sub") === "traffic" ? (
-              <TrafficAuditExplorer scope="task" projectId={projectId} canvasId={canvasId} initialEvidenceId={searchParams.get("evidence")} />
-            ) : (<>
             <FilterBar label="事实证据筛选" summary={!factsLoading && !factsError && `已加载 ${facts.length} 条`}
               onClear={FACT_FILTER_KEYS.some(key => factFilters[key].length) ? () => clearFilters(FACT_FILTER_KEYS) : undefined}>
               <SearchableMultiSelect label="人工信任状态" value={factFilters.verification_status} onChange={(values) => setFactQuery("verification_status", values)} placeholder="全部状态" options={["unverified", "verifying", "verified", "rejected", "needs_human"].map((value) => ({ value, label: VERIFICATION_META[value].label }))} />
@@ -1287,7 +1287,7 @@ export function TaskCanvasPage() {
                   </button>
                 )}
               </>
-            )}</>)}
+            )}
           </div>
         )}
 
@@ -1329,49 +1329,36 @@ export function TaskCanvasPage() {
             ) : (
               <>
               <div className="hidden min-w-0 md:block"><DataTable>
-                <table className="w-full min-w-[780px]">
+                <table className="w-full min-w-[780px] table-fixed">
                   <thead>
                     <tr>
-                      <th className={`${thCls} whitespace-nowrap`}>Severity</th>
-                      <th className={`${thCls} whitespace-nowrap`}>Profile / Score</th>
+                      <th className={`${thCls} w-[88px] whitespace-nowrap`}>Severity</th>
+                      <th className={`${thCls} w-[156px] whitespace-nowrap`}>Profile / Score</th>
                       <th className={thCls}>标题</th>
-                      <th className={`${thCls} whitespace-nowrap`}>位置</th>
-                      <th className={`${thCls} whitespace-nowrap`}>验证</th>
-                      <th className={`${thCls} whitespace-nowrap`}>时间</th>
+                      <th className={`${thCls} w-[22%] whitespace-nowrap`}>位置</th>
+                      <th className={`${thCls} w-[88px] whitespace-nowrap`}>验证</th>
+                      <th className={`${thCls} w-[84px] whitespace-nowrap`}>时间</th>
                     </tr>
                   </thead>
                   <tbody>
                     {visibleFindings.map((f) => (
                       <tr key={f.id} onClick={() => setQuery("finding", f.id)} className="cursor-pointer transition-colors hover:bg-ink-850/80">
-                        <td className={tdCls}>
-                          <SeverityBadge severity={f.severity} />
-                        </td>
-                        <td className={`${tdCls} font-mono text-[10px] text-zinc-500`}>
-                          <div className="text-zinc-300">{f.profile}</div>
+                        <td className={`${tdCls} whitespace-nowrap`}><SeverityBadge severity={f.severity} /></td>
+                        <td className={`${tdCls} break-words font-mono text-[10px] text-zinc-500`}>
+                          <div className="truncate text-zinc-300" title={f.profile}>{f.profile}</div>
                           <div>
                             {f.scoring_json?.base_score == null
                               ? "未评分"
                               : `${String(f.scoring_json.standard)} ${String(f.scoring_json.version)} · ${String(f.scoring_json.base_score)} · ${String(f.scoring_json.exploitability_label ?? "难度未知")}`}
                           </div>
                         </td>
-                        <td className={tdCls}>
-                          <button type="button" className="text-left font-medium text-zinc-100 hover:text-acc-400">{f.title}</button>
-                          {f.summary && (
-                            <div className="mt-0.5 line-clamp-2 text-[13px] text-zinc-600">
-                              {f.summary}
-                            </div>
-                          )}
+                        <td className={`${tdCls} min-w-0`}>
+                          <button type="button" title={f.title} className="block w-full line-clamp-2 break-words [overflow-wrap:anywhere] text-left font-medium text-zinc-100 hover:text-acc-400">{f.title}</button>
+                          {f.summary && <div className="mt-0.5 line-clamp-2 break-words [overflow-wrap:anywhere] text-[13px] text-zinc-600">{f.summary}</div>}
                         </td>
-                        <td className={`${tdCls} max-w-[220px] truncate font-mono text-[13px] text-zinc-500`}>
-                          {f.location || "—"}
-                        </td>
-                        <td className={`${tdCls} font-mono text-[13px]`}>{FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status}</td>
-                        <td
-                          className={`${tdCls} font-mono text-[13px] text-zinc-500`}
-                          title={formatTime(f.created_at)}
-                        >
-                          {relativeTime(f.created_at)}
-                        </td>
+                        <td className={`${tdCls} truncate font-mono text-[13px] text-zinc-500`} title={f.location || undefined}>{f.location || "—"}</td>
+                        <td className={`${tdCls} whitespace-nowrap font-mono text-[13px]`}>{FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status}</td>
+                        <td className={`${tdCls} whitespace-nowrap font-mono text-[13px] text-zinc-500`} title={formatTime(f.created_at)}>{relativeTime(f.created_at)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1414,7 +1401,7 @@ export function TaskCanvasPage() {
               <SearchableMultiSelect value={jobRoleTypeFilters} onChange={setJobRoleTypeFilters} placeholder="全部角色 / 类型" options={jobRoleTypeOptions.map((value) => ({ value, label: value }))} label="角色 / Job 类型" />
               <label className="filter-control">
                 <span>关键词</span>
-                <input value={jobKeyword} onChange={(event) => setJobKeyword(event.target.value)} placeholder="ID、模型、凭据等" className="theme-input-surface w-full border px-3 py-1.5 text-[12px] text-zinc-200 outline-none placeholder:text-zinc-600" />
+                <input value={jobKeyword} onChange={(event) => setJobKeyword(event.target.value)} placeholder="ID、模型、镜像、凭据等" className="theme-input-surface w-full border px-3 py-1.5 text-[12px] text-zinc-200 outline-none placeholder:text-zinc-600" />
               </label>
             </FilterBar>
             <p className="mb-4 text-[11px] leading-5 text-zinc-600">
@@ -1434,6 +1421,7 @@ export function TaskCanvasPage() {
                       <th className={thCls}>类型</th>
                       <th className={thCls}>CLI 工具</th>
                       <th className={thCls}>模型</th>
+                      <th className={thCls}>镜像</th>
                       <th className={thCls}>开始</th>
                       <th className={thCls}>耗时</th>
                       {jobRowHasActions && <th className={thCls}>操作</th>}
@@ -1466,6 +1454,9 @@ export function TaskCanvasPage() {
                         </td>
                         <td className={`${tdCls} max-w-[180px] truncate font-mono text-[12px] text-zinc-300`} title={j.model ?? undefined}>
                           {j.model ?? "—"}
+                        </td>
+                        <td className={`${tdCls} max-w-[180px] truncate font-mono text-[12px] text-zinc-400`} title={j.runtime_image_key ?? undefined}>
+                          {j.runtime_image_key ?? "—"}
                         </td>
                         <td className={`${tdCls} font-mono text-[13px] text-zinc-500`}>
                           {formatTime(j.started_at)}

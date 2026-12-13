@@ -59,7 +59,7 @@ pnpm --filter @deepsonar/web add kubai-icons-react
 | --- | --- | --- | --- |
 | 侧栏主导航 | 态势 | `Radar` | 标签含 `sonar`、`scan`、`detect` |
 | 侧栏主导航 | 项目 | `Folder` | 悬停开合动效 |
-| 侧栏主导航 / 项目分区 | 流量审计 | `ActivitySearch` | 流量实时观测与检索 |
+| 侧栏主导航 / 项目分区 / 任务工作台 | 流量审计 | `ActivitySearch` | 流量实时观测与检索 |
 | 侧栏主导航 | Agent | `Bot` | 智能体角色与能力 |
 | 侧栏主导航 | Agent 市场 | `Store` | 模板与模块市场 |
 | 侧栏主导航 | 镜像 | `Layers` | 可信运行环境分层 |

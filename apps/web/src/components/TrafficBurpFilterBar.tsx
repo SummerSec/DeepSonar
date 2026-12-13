@@ -1,6 +1,6 @@
 import { ArrowClockwise, FunnelSimple, MagnifyingGlass } from "@phosphor-icons/react";
-import { useState } from "react";
-import { SearchableMultiSelect, SearchableSelect } from "../SearchableSelect";
+import { useState, type ReactNode } from "react";
+import { SearchableMultiSelect } from "../SearchableSelect";
 import type { TrafficQueryFacets } from "../traffic-audit-api";
 
 export type BurpHistoryTab = "all" | "http" | "websocket" | "dns" | "other";
@@ -28,8 +28,6 @@ export interface BurpFilterState {
   targetIps: string[];
   egressIps: string[];
   agentInstanceIds: string[];
-  jobFilter: string;
-  attemptFilter: string;
   fromTime: string;
   toTime: string;
 }
@@ -58,8 +56,6 @@ export const INITIAL_BURP_FILTER: BurpFilterState = {
   targetIps: [],
   egressIps: [],
   agentInstanceIds: [],
-  jobFilter: "",
-  attemptFilter: "",
   fromTime: "",
   toTime: "",
 };
@@ -162,8 +158,6 @@ export function summarizeBurpFilter(f: BurpFilterState): string[] {
   if (f.captureStatuses.length) chips.push(`采集 ${f.captureStatuses.join("/")}`);
   if (f.trafficClasses.length) chips.push(`类型 ${f.trafficClasses.join("/")}`);
   if (f.agentInstanceIds.length) chips.push(`Agent ${f.agentInstanceIds.map(agentOptionLabel).join(", ")}`);
-  if (f.jobFilter) chips.push(`Job ${f.jobFilter.slice(0, 8)}`);
-  if (f.attemptFilter) chips.push(`Attempt ${f.attemptFilter.slice(0, 8)}`);
   if (f.fromTime.trim() || f.toTime.trim()) chips.push(`时间 ${f.fromTime.trim() || "…"} ~ ${f.toTime.trim() || "…"}`);
   return chips;
 }
@@ -171,6 +165,9 @@ export function summarizeBurpFilter(f: BurpFilterState): string[] {
 export interface TrafficBurpFilterBarProps {
   value: BurpFilterState;
   facets?: TrafficQueryFacets;
+  scopeHeader?: ReactNode;
+  scopeChips?: readonly string[];
+  hasScopeFilter?: boolean;
   onChange: (next: BurpFilterState) => void;
   onReset: () => void;
   onRefresh: () => void;
@@ -180,6 +177,9 @@ export interface TrafficBurpFilterBarProps {
 export function TrafficBurpFilterBar({
   value,
   facets,
+  scopeHeader,
+  scopeChips = [],
+  hasScopeFilter = false,
   onChange,
   onReset,
   onRefresh,
@@ -187,8 +187,9 @@ export function TrafficBurpFilterBar({
 }: TrafficBurpFilterBarProps) {
   const [expanded, setExpanded] = useState(false);
   const patch = (partial: Partial<BurpFilterState>) => onChange({ ...value, ...partial });
-  const activeChips = summarizeBurpFilter(value);
-  const hasAnyFilter = activeChips.length > 0 || value.historyTab !== "all";
+  const burpChips = summarizeBurpFilter(value);
+  const activeChips = [...scopeChips, ...burpChips];
+  const hasAnyFilter = activeChips.length > 0 || hasScopeFilter || value.historyTab !== "all";
 
   const mergeSelected = (fromServer: readonly string[] | undefined, selected: readonly string[]) =>
     [...new Set([...(fromServer ?? []), ...selected])];
@@ -212,25 +213,10 @@ export function TrafficBurpFilterBar({
     label: agentOptionLabel(agent),
     keywords: agent === "__unknown__" ? ["unknown", "未知"] : [agent],
   }));
-  const jobOptions = [
-    { value: "", label: "全部 Job" },
-    ...mergeSelected(facets?.job_ids, value.jobFilter ? [value.jobFilter] : []).map((id) => ({
-      value: id,
-      label: id.slice(0, 8),
-      hint: id,
-    })),
-  ];
-  const attemptOptions = [
-    { value: "", label: "全部 Attempt" },
-    ...mergeSelected(facets?.attempt_ids, value.attemptFilter ? [value.attemptFilter] : []).map((id) => ({
-      value: id,
-      label: id.slice(0, 8),
-      hint: id,
-    })),
-  ];
 
   return (
     <div className="traffic-filter-bar">
+      {scopeHeader}
       {/* Row 1: 协议分段与快捷开关 */}
       <div className="traffic-filter-row">
         <div className="ds-segmented max-w-full flex-nowrap overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="流量协议分类">
@@ -308,10 +294,10 @@ export function TrafficBurpFilterBar({
             type="button"
             aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
-            className={`traffic-btn ${expanded || activeChips.length > 0 ? "is-active" : ""}`}
+            className={`traffic-btn ${expanded || burpChips.length > 0 ? "is-active" : ""}`}
           >
             <FunnelSimple size={15} aria-hidden="true" />
-            <span>{expanded ? "收起筛选" : `筛选${activeChips.length > 0 ? ` (${activeChips.length})` : ""}`}</span>
+            <span>{expanded ? "收起筛选" : `筛选${burpChips.length > 0 ? ` (${burpChips.length})` : ""}`}</span>
           </button>
           {hasAnyFilter && (
             <button type="button" onClick={onReset} className="traffic-btn">
@@ -457,7 +443,7 @@ export function TrafficBurpFilterBar({
 
           <div className="traffic-filter-group">
             <div className="traffic-filter-group-title">目标、归属与时间</div>
-            <div className="ds-grid-3">
+            <div className="ds-grid-2">
               <div className="ds-field">
                 <span className="ds-field-meta">目标 IP</span>
                 <SearchableMultiSelect placeholder="全部目标 IP" ariaLabel="按目标 IP 筛选" searchable clearable value={value.targetIps} onChange={(targetIps) => patch({ targetIps })} options={targetIpOptions} className="block [&>button]:w-full" />
@@ -473,14 +459,6 @@ export function TrafficBurpFilterBar({
               <div className="ds-field">
                 <span className="ds-field-meta">Agent</span>
                 <SearchableMultiSelect placeholder="全部 Agent" ariaLabel="按 Agent 筛选" searchable clearable value={value.agentInstanceIds} onChange={(agentInstanceIds) => patch({ agentInstanceIds })} options={agentOptions} className="block [&>button]:w-full" />
-              </div>
-              <div className="ds-field">
-                <span className="ds-field-meta">Job</span>
-                <SearchableSelect placeholder="全部 Job" ariaLabel="按 Job 筛选" searchable value={value.jobFilter} onChange={(jobFilter) => patch({ jobFilter })} options={jobOptions} className="block [&>button]:w-full" />
-              </div>
-              <div className="ds-field">
-                <span className="ds-field-meta">Attempt</span>
-                <SearchableSelect placeholder="全部 Attempt" ariaLabel="按 Attempt 筛选" searchable value={value.attemptFilter} onChange={(attemptFilter) => patch({ attemptFilter })} options={attemptOptions} className="block [&>button]:w-full" />
               </div>
             </div>
             <div className="ds-grid-2">

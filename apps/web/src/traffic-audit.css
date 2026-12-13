@@ -90,6 +90,28 @@
   border-top: 1px solid var(--line);
 }
 
+.traffic-scope-bar {
+  background: var(--surface-tint);
+}
+
+.traffic-scope-grid {
+  display: grid;
+  width: 100%;
+  gap: 10px 12px;
+}
+
+.traffic-scope-grid.is-cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.traffic-scope-grid.is-cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.traffic-scope-grid.is-cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .traffic-filter-row .ds-segmented {
   flex-wrap: nowrap;
   max-width: 100%;
@@ -387,9 +409,13 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
 }
 
 .traffic-col-target {
-  width: 30%;
-  min-width: 200px;
+  width: 28%;
+  min-width: 190px;
   max-width: 0;
+}
+
+.traffic-col-source {
+  max-width: 190px;
 }
 
 .traffic-col-path {
@@ -698,6 +724,11 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
     grid-template-rows: auto;
   }
 
+  .traffic-scope-grid.is-cols-4,
+  .traffic-scope-grid.is-cols-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .traffic-payload-grid > .traffic-payload-pane {
     display: flex;
     flex-direction: column;
@@ -737,7 +768,10 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
     padding: 16px;
   }
 
-  .traffic-kpi-strip {
+  .traffic-kpi-strip,
+  .traffic-scope-grid.is-cols-4,
+  .traffic-scope-grid.is-cols-3,
+  .traffic-scope-grid.is-cols-2 {
     grid-template-columns: minmax(0, 1fr);
   }
 

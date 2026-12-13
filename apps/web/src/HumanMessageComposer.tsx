@@ -1,6 +1,7 @@
 import { CheckCircle, File, PaperPlaneTilt, UploadSimple, X } from "@phosphor-icons/react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, type CanvasHumanMessage, type CanvasNode, type CreateCanvasHumanMessage } from "./api";
+import { createClientUuid } from "./client-uuid";
 import { HumanRequestDetails } from "./HumanRequestDetails";
 import { useHumanMessageRequest } from "./use-human-message-request";
 import {
@@ -84,9 +85,18 @@ export function HumanMessageComposer({
 
   const submit = async () => {
     if (!canSubmit || !projectId || !target) return;
-    const messageId = crypto.randomUUID();
     setBusy(true);
     setError("");
+    let messageId: string;
+    try {
+      messageId = createClientUuid();
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      setError(`消息编号生成失败：${cause instanceof Error ? cause.message : String(cause)}。消息未发送。`);
+      setProgress("");
+      setBusy(false);
+      return;
+    }
     setProgress(files.length ? `正在上传 0 / ${files.length} 个附件` : "正在建立消息账本");
     const versionIds: string[] = [];
     for (let index = 0; index < files.length; index += 1) {
