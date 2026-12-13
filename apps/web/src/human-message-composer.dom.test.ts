@@ -302,3 +302,61 @@ test("a reply saved after leaving and returning to a task cannot close its new d
     }
   }
 });
+
+test("HumanMessageComposer sends valid UUID v4 message_id over plain HTTP when crypto.randomUUID is unavailable", async () => {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://192.168.3.23:8080" });
+  const cryptoStub = {
+    getRandomValues: (arr: Uint8Array) => {
+      for (let i = 0; i < arr.length; i += 1) arr[i] = (i * 17 + 5) & 0xff;
+      return arr;
+    },
+    randomUUID: undefined,
+  };
+  const globals: Record<string, unknown> = {
+    window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement, Element: dom.window.Element, Node: dom.window.Node,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement, crypto: cryptoStub,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  const { createRoot } = await import("react-dom/client");
+  const { HumanMessageComposer } = await import("./HumanMessageComposer.js");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  let sentCount = 0;
+  const createMessage = mock.method(api, "createCanvasMessage", async (_canvasId: string, msg: CreateCanvasHumanMessage) => ({
+    id: msg.message_id, canvas_id: "canvas-http", human_node_id: "human-http",
+    target_kind: "hub" as const, target_node_id: null, target_job_id: null,
+    body: msg.body, status: "planned" as const, attachments: [],
+    planned_at: "2026-12-13T15:00:00.000Z", delivered_at: null,
+    acknowledged_at: null, ack_summary: null, error: null,
+  }));
+  const target = { id: "node-http", job_id: "job-http", node_type: "job", status: "running", title: "运行 HTTP", body_json: {} } as CanvasNode;
+  try {
+    act(() => root.render(createElement(HumanMessageComposer, {
+      canvasId: "canvas-http", projectId: "project-http", selectedNode: target,
+      onClose: () => {}, onSent: () => { sentCount += 1; },
+    })));
+    const textarea = container.querySelector("textarea")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "普通 HTTP 下的测试消息");
+      textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    const sendBtn = [...container.querySelectorAll("button")].find(btn => btn.textContent?.trim() === "发送消息")!;
+    assert.equal(sendBtn.disabled, false);
+    await act(async () => { sendBtn.click(); });
+    assert.equal(createMessage.mock.callCount(), 1, "clicking send must not fail silently without crypto.randomUUID");
+    assert.equal(sentCount, 1);
+    const sentId = createMessage.mock.calls[0]!.arguments[1].message_id;
+    assert.match(sentId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  } finally {
+    act(() => root.unmount());
+    createMessage.mock.restore();
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+  }
+});

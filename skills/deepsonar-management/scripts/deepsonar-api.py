@@ -531,12 +531,22 @@ def _facts_verify(pos, f):
 
 
 def _canvas_message_send(pos, f):
-    target_kind = str(need(f.get("target-kind"), "--target-kind hub|job"))
-    if target_kind not in ("hub", "job"):
-        raise ApiError("--target-kind 必须是 hub 或 job")
+    target_kind = str(need(f.get("target-kind"), "--target-kind hub|job|request"))
+    if target_kind not in ("hub", "job", "request"):
+        raise ApiError("--target-kind 必须是 hub、job 或 request")
     target = {"kind": target_kind}
     if target_kind == "job":
         target["node_id"] = need(f.get("target-node-id"), "--target-node-id")
+    elif target_kind == "request":
+        target["request_id"] = need(f.get("request-id"), "--request-id")
+        raw_rev = need(f.get("expected-revision"), "--expected-revision")
+        try:
+            rev = int(str(raw_rev))
+        except ValueError:
+            raise ApiError("--expected-revision 必须是非负整数")
+        if rev < 0:
+            raise ApiError("--expected-revision 必须是非负整数")
+        target["expected_revision"] = rev
     body = {
         "message_id": need(f.get("message-id"), "--message-id UUID"),
         "target": target,

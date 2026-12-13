@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { api, type HumanContinuation } from "./api";
+import { createClientUuid } from "./client-uuid";
 
 const checkpointReasons = new Map<string, string>([
   ["HUMAN_CHECKPOINT_SECRET_DETECTED", "保存现场时命中凭据保护规则，平台已停止保存。"],
@@ -43,13 +44,13 @@ export function HumanContinuationReply({ continuation, canvasId, canReply }: {
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!canvasId || sendingRef.current || answered || !body.trim()) return;
-    // A transport retry retains its exact payload and ID. Editing creates a new proposal.
-    if (!submission.current || submission.current.body !== body.trim()) {
-      submission.current = { id: crypto.randomUUID(), body: body.trim() };
-    }
     sendingRef.current = true;
     setSending(true); setError(null);
     try {
+      // A transport retry retains its exact payload and ID. Editing creates a new proposal.
+      if (!submission.current || submission.current.body !== body.trim()) {
+        submission.current = { id: createClientUuid(), body: body.trim() };
+      }
       await api.createCanvasMessage(canvasId, { message_id: submission.current.id,
         target: { kind: "request", request_id: continuation.id, expected_revision: continuation.revision },
         body: submission.current.body, attachment_version_ids: [] });
