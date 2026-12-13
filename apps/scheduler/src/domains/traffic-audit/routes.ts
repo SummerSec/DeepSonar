@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { sql } from "../../db.js";
-import { isUuid, PROJECT_MISMATCH, resolveActorProjectId } from "../../project-scope.js";
+import { isUuid, PROJECT_MISMATCH, projectScopeAllows } from "../../project-scope.js";
 import {
   BURP_HISTORY_TABS,
   BURP_MIME_TYPES,
@@ -34,10 +34,14 @@ import {
 } from "./store.js";
 
 type TrafficQueryParams = {
-  project_id?: string;
-  canvas_id?: string;
-  job_id?: string;
-  attempt_id?: string;
+  project_id?: string | string[];
+  project_ids?: string | string[];
+  canvas_id?: string | string[];
+  canvas_ids?: string | string[];
+  job_id?: string | string[];
+  job_ids?: string | string[];
+  attempt_id?: string | string[];
+  attempt_ids?: string | string[];
   agent_instance_id?: string;
   agent_instance_ids?: string;
   attribution_status?: string;
@@ -96,13 +100,48 @@ function parseEnumCsv<T extends string>(raw: string | undefined, allowed: readon
   return filtered.length > 0 ? filtered : undefined;
 }
 
-function buildBurpQueryFields(q: TrafficQueryParams): Partial<TrafficQueryFilters> {
+const MAX_SCOPE_IDS = 100;
+
+function parseScopeIdList(
+  single: string | string[] | undefined,
+  multi: string | string[] | undefined,
+  validator: (value: string) => boolean,
+): { ok: true; ids: string[] } | { ok: false } {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  const ingest = (raw: string | string[] | undefined): boolean => {
+    if (raw === undefined) return true;
+    const chunks = Array.isArray(raw) ? raw : [raw];
+    for (const chunk of chunks) {
+      if (chunk.length > 4000) return false;
+      for (const piece of chunk.split(",")) {
+        const trimmed = piece.trim();
+        if (!trimmed) continue;
+        if (!validator(trimmed)) return false;
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          ids.push(trimmed);
+          if (ids.length > MAX_SCOPE_IDS) return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (!ingest(single) || !ingest(multi)) return { ok: false };
+  return { ok: true, ids };
+}
+
+function buildBurpQueryFields(
+  q: TrafficQueryParams,
+  jobIds: string[],
+  attemptIds: string[],
+): Partial<TrafficQueryFilters> {
   const historyTab = q.history_tab && (BURP_HISTORY_TABS as readonly string[]).includes(q.history_tab)
     ? (q.history_tab as BurpHistoryTab)
     : undefined;
   return {
-    jobId: q.job_id || undefined,
-    attemptId: q.attempt_id || undefined,
+    jobIds: jobIds.length > 0 ? jobIds : undefined,
+    attemptIds: attemptIds.length > 0 ? attemptIds : undefined,
     agentInstanceId: q.agent_instance_id || undefined,
     agentInstanceIds: parseCsvParam(q.agent_instance_ids),
     attributionStatus: q.attribution_status || undefined,
@@ -148,14 +187,9 @@ async function runQueryOrReplyError(reply: FastifyReply, filters: TrafficQueryFi
   }
 }
 
-function validateOptionalUuid(value: string | undefined): boolean {
-  return value === undefined || value === "" || isUuid(value);
-}
-
 /** canvases.id is text, not uuid. Reject empty-looking junk but do not require UUID shape. */
-function validateOptionalCanvasId(value: string | undefined): boolean {
-  if (value === undefined || value === "") return true;
-  return value.length <= 200 && !/[\u0000/\\]/.test(value);
+function isValidCanvasId(value: string): boolean {
+  return value.length > 0 && value.length <= 200 && !/[\u0000/\\]/.test(value);
 }
 
 export function registerTrafficAuditRoutes(app: FastifyInstance): void {
@@ -202,14 +236,19 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     const [canvas] = await sql`SELECT id, project_id FROM canvases WHERE id = ${canvasId}`;
     if (!canvas) return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
     const q = (req.query ?? {}) as TrafficQueryParams;
-    if (!validateOptionalUuid(q.job_id) || !validateOptionalUuid(q.attempt_id)) {
+    const jobScope = parseScopeIdList(q.job_id, q.job_ids, isUuid);
+    const attemptScope = parseScopeIdList(q.attempt_id, q.attempt_ids, isUuid);
+    if (!jobScope.ok || !attemptScope.ok) {
       return reply.code(400).send({ error: "invalid filter uuid", error_code: "INVALID_ID" });
     }
+    const projectId = String(canvas.project_id);
     return runQueryOrReplyError(reply, {
       actorProjectId: req.actor?.projectId,
-      projectId: String(canvas.project_id),
+      lockedProjectId: projectId,
+      lockedCanvasId: canvasId,
+      projectId,
       canvasId,
-      ...buildBurpQueryFields(q),
+      ...buildBurpQueryFields(q, jobScope.ids, attemptScope.ids),
     });
   });
 
@@ -218,50 +257,68 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     const [project] = await sql`SELECT id FROM projects WHERE id = ${projectId}`;
     if (!project) return reply.code(404).send({ error: "project not found", error_code: "NOT_FOUND" });
     const q = (req.query ?? {}) as TrafficQueryParams;
-    if (!validateOptionalCanvasId(q.canvas_id) || !validateOptionalUuid(q.job_id) || !validateOptionalUuid(q.attempt_id)) {
+    const canvasScope = parseScopeIdList(q.canvas_id, q.canvas_ids, isValidCanvasId);
+    const jobScope = parseScopeIdList(q.job_id, q.job_ids, isUuid);
+    const attemptScope = parseScopeIdList(q.attempt_id, q.attempt_ids, isUuid);
+    if (!canvasScope.ok || !jobScope.ok || !attemptScope.ok) {
       return reply.code(400).send({ error: "invalid filter id", error_code: "INVALID_ID" });
     }
-    if (q.canvas_id) {
-      const [canvas] = await sql`SELECT project_id FROM canvases WHERE id = ${q.canvas_id}`;
-      if (!canvas) return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
-      if (String(canvas.project_id) !== projectId) {
+    if (canvasScope.ids.length > 0) {
+      const canvases = await sql`SELECT id, project_id FROM canvases WHERE id = ANY(${canvasScope.ids}::text[])`;
+      if (canvases.some((canvas) => String(canvas.project_id) !== projectId)) {
         return reply.code(403).send({ error: "canvas project mismatch", error_code: PROJECT_MISMATCH });
+      }
+      if (canvases.length !== canvasScope.ids.length) {
+        return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
       }
     }
     return runQueryOrReplyError(reply, {
       actorProjectId: req.actor?.projectId,
+      lockedProjectId: projectId,
       projectId,
-      canvasId: q.canvas_id || undefined,
-      ...buildBurpQueryFields(q),
+      canvasIds: canvasScope.ids.length > 0 ? canvasScope.ids : undefined,
+      ...buildBurpQueryFields(q, jobScope.ids, attemptScope.ids),
     });
   });
 
   app.get("/traffic-audit", async (req, reply) => {
     const q = (req.query ?? {}) as TrafficQueryParams;
-    if (
-      !validateOptionalUuid(q.project_id)
-      || !validateOptionalCanvasId(q.canvas_id)
-      || !validateOptionalUuid(q.job_id)
-      || !validateOptionalUuid(q.attempt_id)
-    ) {
+    const projectScope = parseScopeIdList(q.project_id, q.project_ids, isUuid);
+    const canvasScope = parseScopeIdList(q.canvas_id, q.canvas_ids, isValidCanvasId);
+    const jobScope = parseScopeIdList(q.job_id, q.job_ids, isUuid);
+    const attemptScope = parseScopeIdList(q.attempt_id, q.attempt_ids, isUuid);
+    if (!projectScope.ok || !canvasScope.ok || !jobScope.ok || !attemptScope.ok) {
       return reply.code(400).send({ error: "invalid filter id", error_code: "INVALID_ID" });
     }
-    const resolved = resolveActorProjectId(req.actor?.projectId, q.project_id || undefined);
-    if (!resolved.ok) {
+    const actorProjectId = req.actor?.projectId;
+    if (projectScope.ids.some((id) => !projectScopeAllows(actorProjectId, id))) {
       return reply.code(403).send({ error: "project mismatch", error_code: PROJECT_MISMATCH });
     }
-    if (q.canvas_id) {
-      const [canvas] = await sql`SELECT project_id FROM canvases WHERE id = ${q.canvas_id}`;
-      if (!canvas) return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
-      if (resolved.projectId && String(canvas.project_id) !== resolved.projectId) {
+    const effectiveProjectIds = actorProjectId
+      ? [actorProjectId]
+      : (projectScope.ids.length > 0 ? projectScope.ids : undefined);
+    if (canvasScope.ids.length > 0) {
+      const canvases = await sql`SELECT id, project_id FROM canvases WHERE id = ANY(${canvasScope.ids}::text[])`;
+      const allowedProjects = effectiveProjectIds
+        ? new Set(effectiveProjectIds.map((id) => id.toLowerCase()))
+        : null;
+      if (canvases.some((canvas) => {
+        const pid = String(canvas.project_id).toLowerCase();
+        if (!projectScopeAllows(actorProjectId, pid)) return true;
+        if (allowedProjects && !allowedProjects.has(pid)) return true;
+        return false;
+      })) {
         return reply.code(403).send({ error: "canvas project mismatch", error_code: PROJECT_MISMATCH });
+      }
+      if (canvases.length !== canvasScope.ids.length) {
+        return reply.code(404).send({ error: "canvas not found", error_code: "NOT_FOUND" });
       }
     }
     return runQueryOrReplyError(reply, {
-      actorProjectId: req.actor?.projectId,
-      projectId: resolved.projectId ?? undefined,
-      canvasId: q.canvas_id || undefined,
-      ...buildBurpQueryFields(q),
+      actorProjectId,
+      projectIds: effectiveProjectIds,
+      canvasIds: canvasScope.ids.length > 0 ? canvasScope.ids : undefined,
+      ...buildBurpQueryFields(q, jobScope.ids, attemptScope.ids),
     });
   });
 

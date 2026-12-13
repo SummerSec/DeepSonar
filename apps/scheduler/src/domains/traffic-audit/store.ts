@@ -9,6 +9,14 @@ import {
 import { sql as defaultSql } from "../../db.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import {
+  queryTrafficScopeFacets,
+  resolveTrafficScope,
+  type TrafficScopeAttemptFacet,
+  type TrafficScopeCanvasFacet,
+  type TrafficScopeJobFacet,
+  type TrafficScopeProjectFacet,
+} from "./scope-facets.js";
+import {
   classifyMimeCategory,
   compileSearchMatcher,
   detectHasParams,
@@ -68,6 +76,11 @@ export interface TrafficEvidenceSummary {
   canvas_id: string;
   job_id: string;
   attempt_id: string;
+  project_name?: string | null;
+  canvas_title?: string | null;
+  job_type?: string | null;
+  job_role_name?: string | null;
+  attempt_no?: number | null;
   seq: number;
   agent_instance_id: string | null;
   agent_role: string;
@@ -107,10 +120,16 @@ export interface TrafficEvidenceDetail extends TrafficEvidenceSummary {
 
 export interface TrafficQueryFilters {
   actorProjectId?: string | null;
+  lockedProjectId?: string;
+  lockedCanvasId?: string;
   projectId?: string;
+  projectIds?: string[];
   canvasId?: string;
+  canvasIds?: string[];
   jobId?: string;
+  jobIds?: string[];
   attemptId?: string;
+  attemptIds?: string[];
   agentInstanceId?: string;
   attributionStatus?: string;
   trafficClass?: string;
@@ -159,6 +178,10 @@ export interface TrafficQueryFacets {
   agent_instance_ids: string[];
   job_ids: string[];
   attempt_ids: string[];
+  projects: TrafficScopeProjectFacet[];
+  canvases: TrafficScopeCanvasFacet[];
+  jobs: TrafficScopeJobFacet[];
+  attempts: TrafficScopeAttemptFacet[];
 }
 
 export interface TrafficQueryResult {
@@ -238,6 +261,11 @@ function mapEvidenceRow(row: Record<string, unknown>): TrafficEvidenceSummary {
     canvas_id: String(row.canvas_id),
     job_id: String(row.job_id),
     attempt_id: String(row.attempt_id),
+    project_name: row.project_name ? String(row.project_name) : null,
+    canvas_title: row.canvas_title ? String(row.canvas_title) : null,
+    job_type: row.job_type ? String(row.job_type) : null,
+    job_role_name: row.job_role_name ? String(row.job_role_name) : null,
+    attempt_no: row.attempt_no === null || row.attempt_no === undefined ? null : Number(row.attempt_no),
     seq: Number(row.seq),
     agent_instance_id: row.agent_instance_id ? String(row.agent_instance_id) : null,
     agent_role: String(row.agent_role ?? "unknown"),
@@ -632,8 +660,20 @@ export async function queryTrafficEvidence(
     regex: filters.regex,
     caseSensitive: filters.caseSensitive,
   });
-  // Project-scoped actors are strictly confined to their own project; never trust query projectId.
-  const effectiveProjectId = filters.actorProjectId ?? filters.projectId ?? null;
+  // Project-scoped actors are strictly confined to their own project; never trust query projectIds.
+  const resolvedScope = resolveTrafficScope({
+    actorProjectId: filters.actorProjectId,
+    lockedProjectId: filters.lockedProjectId,
+    lockedCanvasId: filters.lockedCanvasId,
+    projectId: filters.projectId,
+    projectIds: filters.projectIds,
+    canvasId: filters.canvasId,
+    canvasIds: filters.canvasIds,
+    jobId: filters.jobId,
+    jobIds: filters.jobIds,
+    attemptId: filters.attemptId,
+    attemptIds: filters.attemptIds,
+  });
   const targetHostPattern = filters.targetHost?.trim() ? `%${filters.targetHost.trim()}%` : null;
   const ipFilter = filters.proxyOrEgressIp?.trim() || null;
   const fromTs = filters.from ? new Date(filters.from) : null;
@@ -660,22 +700,33 @@ export async function queryTrafficEvidence(
   const fetchLimit = hasBurpPostFilter ? 500 : limit;
   const fetchOffset = hasBurpPostFilter ? 0 : offset;
 
-  // Task view covers the canvas itself plus any jobs whose parent_job_id belongs to this canvas.
+  // Task view covers selected canvases plus any child jobs whose parent_job_id belongs to them.
   const rows = await db`
-    SELECT r.*, COUNT(*) OVER()::int AS _total
+    SELECT
+      r.*,
+      p.name AS project_name,
+      c.title AS canvas_title,
+      j.type AS job_type,
+      NULLIF(j.agent_snapshot_json->>'name', '') AS job_role_name,
+      a.attempt_no AS attempt_no,
+      COUNT(*) OVER()::int AS _total
     FROM traffic_evidence_records r
-    WHERE (${effectiveProjectId}::uuid IS NULL OR r.project_id = ${effectiveProjectId}::uuid)
+    LEFT JOIN projects p ON p.id = r.project_id
+    LEFT JOIN canvases c ON c.id = r.canvas_id
+    LEFT JOIN jobs j ON j.id = r.job_id
+    LEFT JOIN job_attempts a ON a.id = r.attempt_id
+    WHERE (${resolvedScope.projectIds}::uuid[] IS NULL OR r.project_id = ANY(${resolvedScope.projectIds}::uuid[]))
       AND (
-        ${filters.canvasId ?? null}::text IS NULL
-        OR r.canvas_id = ${filters.canvasId ?? null}
+        ${resolvedScope.canvasIds}::text[] IS NULL
+        OR r.canvas_id = ANY(${resolvedScope.canvasIds}::text[])
         OR r.job_id IN (
           SELECT child.id FROM jobs child
           JOIN jobs parent ON parent.id = child.parent_job_id
-          WHERE parent.canvas_id = ${filters.canvasId ?? null}
+          WHERE parent.canvas_id = ANY(${resolvedScope.canvasIds}::text[])
         )
       )
-      AND (${filters.jobId ?? null}::uuid IS NULL OR r.job_id = ${filters.jobId ?? null}::uuid)
-      AND (${filters.attemptId ?? null}::uuid IS NULL OR r.attempt_id = ${filters.attemptId ?? null}::uuid)
+      AND (${resolvedScope.jobIds}::uuid[] IS NULL OR r.job_id = ANY(${resolvedScope.jobIds}::uuid[]))
+      AND (${resolvedScope.attemptIds}::uuid[] IS NULL OR r.attempt_id = ANY(${resolvedScope.attemptIds}::uuid[]))
       AND (
         ${filters.agentInstanceId ?? null}::text IS NULL
         OR (${filters.agentInstanceId ?? null} = '__unknown__' AND r.agent_instance_id IS NULL)
@@ -777,45 +828,49 @@ export async function queryTrafficEvidence(
     items = matched.slice(offset, offset + limit);
   }
 
-  const sessionRows = await db`
-    SELECT * FROM traffic_capture_sessions s
-    WHERE (${effectiveProjectId}::uuid IS NULL OR s.project_id = ${effectiveProjectId}::uuid)
-      AND (
-        ${filters.canvasId ?? null}::text IS NULL
-        OR s.canvas_id = ${filters.canvasId ?? null}
-        OR s.job_id IN (
-          SELECT child.id FROM jobs child
-          JOIN jobs parent ON parent.id = child.parent_job_id
-          WHERE parent.canvas_id = ${filters.canvasId ?? null}
+  const [sessionRows, facetRows, scopeFacets] = await Promise.all([
+    db`
+      SELECT * FROM traffic_capture_sessions s
+      WHERE (${resolvedScope.projectIds}::uuid[] IS NULL OR s.project_id = ANY(${resolvedScope.projectIds}::uuid[]))
+        AND (
+          ${resolvedScope.canvasIds}::text[] IS NULL
+          OR s.canvas_id = ANY(${resolvedScope.canvasIds}::text[])
+          OR s.job_id IN (
+            SELECT child.id FROM jobs child
+            JOIN jobs parent ON parent.id = child.parent_job_id
+            WHERE parent.canvas_id = ANY(${resolvedScope.canvasIds}::text[])
+          )
         )
-      )
-      AND (${filters.jobId ?? null}::uuid IS NULL OR s.job_id = ${filters.jobId ?? null}::uuid)
-      AND (${filters.attemptId ?? null}::uuid IS NULL OR s.attempt_id = ${filters.attemptId ?? null}::uuid)
-    ORDER BY s.started_at DESC
-    LIMIT 100`;
+        AND (${resolvedScope.jobIds}::uuid[] IS NULL OR s.job_id = ANY(${resolvedScope.jobIds}::uuid[]))
+        AND (${resolvedScope.attemptIds}::uuid[] IS NULL OR s.attempt_id = ANY(${resolvedScope.attemptIds}::uuid[]))
+      ORDER BY s.started_at DESC
+      LIMIT 100`,
+    db`
+      SELECT DISTINCT
+        COALESCE(r.observed_target_ip, '__unknown__') AS target_ip,
+        COALESCE(r.observed_egress_ip, '__unknown__') AS egress_ip,
+        r.observed_proxy_entry AS proxy_entry,
+        r.target_host AS target_host,
+        COALESCE(r.agent_instance_id, '__unknown__') AS agent_instance_id,
+        r.job_id::text AS job_id,
+        r.attempt_id::text AS attempt_id
+      FROM traffic_evidence_records r
+      WHERE (${resolvedScope.projectIds}::uuid[] IS NULL OR r.project_id = ANY(${resolvedScope.projectIds}::uuid[]))
+        AND (
+          ${resolvedScope.canvasIds}::text[] IS NULL
+          OR r.canvas_id = ANY(${resolvedScope.canvasIds}::text[])
+          OR r.job_id IN (
+            SELECT child.id FROM jobs child
+            JOIN jobs parent ON parent.id = child.parent_job_id
+            WHERE parent.canvas_id = ANY(${resolvedScope.canvasIds}::text[])
+          )
+        )
+        AND (${resolvedScope.jobIds}::uuid[] IS NULL OR r.job_id = ANY(${resolvedScope.jobIds}::uuid[]))
+        AND (${resolvedScope.attemptIds}::uuid[] IS NULL OR r.attempt_id = ANY(${resolvedScope.attemptIds}::uuid[]))
+      LIMIT 500`,
+    queryTrafficScopeFacets(db, resolvedScope),
+  ]);
   const sessions = sessionRows.map((row) => mapSessionRow(row as Record<string, unknown>));
-
-  const facetRows = await db`
-    SELECT DISTINCT
-      COALESCE(r.observed_target_ip, '__unknown__') AS target_ip,
-      COALESCE(r.observed_egress_ip, '__unknown__') AS egress_ip,
-      r.observed_proxy_entry AS proxy_entry,
-      r.target_host AS target_host,
-      COALESCE(r.agent_instance_id, '__unknown__') AS agent_instance_id,
-      r.job_id::text AS job_id,
-      r.attempt_id::text AS attempt_id
-    FROM traffic_evidence_records r
-    WHERE (${effectiveProjectId}::uuid IS NULL OR r.project_id = ${effectiveProjectId}::uuid)
-      AND (
-        ${filters.canvasId ?? null}::text IS NULL
-        OR r.canvas_id = ${filters.canvasId ?? null}
-        OR r.job_id IN (
-          SELECT child.id FROM jobs child
-          JOIN jobs parent ON parent.id = child.parent_job_id
-          WHERE parent.canvas_id = ${filters.canvasId ?? null}
-        )
-      )
-    LIMIT 500`;
   const collectUnique = (key: string) =>
     [...new Set(facetRows.map((r) => (r as Record<string, unknown>)[key]).filter((v): v is string => typeof v === "string" && v.length > 0))].sort();
   const facets: TrafficQueryFacets = {
@@ -826,6 +881,10 @@ export async function queryTrafficEvidence(
     agent_instance_ids: collectUnique("agent_instance_id"),
     job_ids: collectUnique("job_id"),
     attempt_ids: collectUnique("attempt_id"),
+    projects: scopeFacets.projects,
+    canvases: scopeFacets.canvases,
+    jobs: scopeFacets.jobs,
+    attempts: scopeFacets.attempts,
   };
 
   return {
@@ -845,7 +904,20 @@ export async function getTrafficEvidenceDetail(
 ): Promise<{ status: "ok"; record: TrafficEvidenceDetail } | { status: "not_found" } | { status: "forbidden" }> {
   const db = options.db ?? defaultSql;
   const store = options.blobStore ?? getTrafficEvidenceBlobStore();
-  const [row] = await db`SELECT * FROM traffic_evidence_records WHERE id = ${evidenceId}`;
+  const [row] = await db`
+    SELECT
+      r.*,
+      p.name AS project_name,
+      c.title AS canvas_title,
+      j.type AS job_type,
+      NULLIF(j.agent_snapshot_json->>'name', '') AS job_role_name,
+      a.attempt_no AS attempt_no
+    FROM traffic_evidence_records r
+    LEFT JOIN projects p ON p.id = r.project_id
+    LEFT JOIN canvases c ON c.id = r.canvas_id
+    LEFT JOIN jobs j ON j.id = r.job_id
+    LEFT JOIN job_attempts a ON a.id = r.attempt_id
+    WHERE r.id = ${evidenceId}`;
   if (!row) return { status: "not_found" };
   if (!projectScopeAllows(actorProjectId, String(row.project_id))) return { status: "forbidden" };
 
@@ -872,7 +944,20 @@ export async function readTrafficEvidenceRaw(
 > {
   const db = options.db ?? defaultSql;
   const store = options.blobStore ?? getTrafficEvidenceBlobStore();
-  const [row] = await db`SELECT * FROM traffic_evidence_records WHERE id = ${evidenceId}`;
+  const [row] = await db`
+    SELECT
+      r.*,
+      p.name AS project_name,
+      c.title AS canvas_title,
+      j.type AS job_type,
+      NULLIF(j.agent_snapshot_json->>'name', '') AS job_role_name,
+      a.attempt_no AS attempt_no
+    FROM traffic_evidence_records r
+    LEFT JOIN projects p ON p.id = r.project_id
+    LEFT JOIN canvases c ON c.id = r.canvas_id
+    LEFT JOIN jobs j ON j.id = r.job_id
+    LEFT JOIN job_attempts a ON a.id = r.attempt_id
+    WHERE r.id = ${evidenceId}`;
   if (!row) return { status: "not_found" };
   if (!projectScopeAllows(actorProjectId, String(row.project_id))) return { status: "forbidden" };
   const summary = mapEvidenceRow(row as Record<string, unknown>);
