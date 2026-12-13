@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { JSDOM } from "jsdom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import type { FindingDetail } from "./api";
+import { projectFindingVulnology } from "./finding-vulnology";
+import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
+
+function makeDetail(vulnology?: Record<string, unknown>, verifyStatus = "confirmed"): FindingDetail {
+  return {
+    verification_control: null,
+    finding: {
+      id: "11111111-1111-4111-8111-111111111111",
+      project_id: "22222222-2222-4222-8222-222222222222",
+      canvas_id: "canvas-1",
+      job_id: "33333333-3333-4333-8333-333333333333",
+      title: "Sample finding",
+      severity: "high",
+      profile: "security.vulnerability",
+      category: "memory",
+      location: "src/buf.c:12",
+      summary: "Confirmed finding",
+      verify_status: verifyStatus,
+      disposition: "open",
+      disposition_note: null,
+      disposition_by: null,
+      disposition_at: null,
+      fingerprint: "fp-1",
+      tags_json: [],
+      evidence_refs_json: [],
+      scoring_json: null,
+      created_at: "2026-12-13T00:00:00.000Z",
+      updated_at: "2026-12-13T00:00:00.000Z",
+      raw_json: vulnology ? { verification_state: { vulnology } } : {},
+      source_job_type: "audit",
+      source_job_status: "succeeded",
+    } as unknown as FindingDetail["finding"],
+    verification_jobs: [],
+    source_events: [],
+    verification_rounds: [],
+    trace: {
+      source: { job_id: "33333333-3333-4333-8333-333333333333", job_type: "audit", job_status: "succeeded", at: "2026-12-13T00:00:00.000Z" },
+      node_ids: [],
+      rounds: [],
+      gaps: [],
+      flow: { nodes: [], edges: [] },
+    } as unknown as FindingDetail["trace"],
+  };
+}
+
+function renderPanel(detail: FindingDetail): string {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  (globalThis as unknown as { window: unknown }).window = dom.window;
+  (globalThis as unknown as { document: unknown }).document = dom.window.document;
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  try {
+    act(() => {
+      root.render(createElement(FindingVulnologyPanel, { detail }));
+    });
+    return container.innerHTML;
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    (globalThis as unknown as { window: unknown }).window = prevWindow;
+    (globalThis as unknown as { document: unknown }).document = prevDocument;
+  }
+}
+
+test("projectFindingVulnology returns null when absent or disabled and falls back to round snapshot", () => {
+  assert.equal(projectFindingVulnology(makeDetail()), null);
+  assert.equal(projectFindingVulnology(makeDetail({ status: "disabled" })), null);
+
+  const fromRound = makeDetail();
+  fromRound.verification_rounds = [
+    {
+      id: "r-1",
+      attempt: 1,
+      status: "succeeded",
+      evidence_snapshot_json: {
+        vulnology: {
+          status: "proved",
+          mode: "advisory",
+          formal_verified: true,
+          blocking: false,
+          rule: "CWE-125",
+          axioms: ["propext"],
+        },
+      },
+    } as unknown as FindingDetail["verification_rounds"][number],
+  ];
+  const view = projectFindingVulnology(fromRound);
+  assert.ok(view);
+  assert.equal(view.status, "proved");
+  assert.equal(view.rule, "CWE-125");
+});
+
+test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and unavailable without mutating verify_status", () => {
+  const cases: Array<{
+    status: string;
+    extra: Record<string, unknown>;
+    expectText: RegExp;
+    verifyStatus: string;
+  }> = [
+    {
+      status: "proved",
+      extra: {
+        mode: "advisory",
+        formal_verified: true,
+        blocking: false,
+        rule: "CWE-125",
+        lifted_parents: ["CWE-119"],
+        axioms: ["propext"],
+        verified_sources: [
+          { path: "src/buf.c", sha256: "a".repeat(64), start_byte: 0, end_byte: 32, byte_count: 32 },
+        ],
+        elapsed_ms: 4.2,
+      },
+      expectText: /形式化证成.*观察兼容模式.*CWE-125.*CWE-119.*propext.*src\/buf\.c/s,
+      verifyStatus: "confirmed",
+    },
+    {
+      status: "rejected",
+      extra: {
+        mode: "enforce",
+        formal_verified: false,
+        blocking: true,
+        rule: "CWE-362",
+        failed_gates: ["Witness.cannot_prove_safety_from_single_trace"],
+        correction_hint: "不得传入 expect=\"safe\"",
+      },
+      expectText: /门禁未通过.*强制硬门.*已阻断确认.*Witness\.cannot_prove_safety_from_single_trace/s,
+      verifyStatus: "verifying",
+    },
+    {
+      status: "skipped_no_request",
+      extra: {
+        mode: "advisory",
+        formal_verified: false,
+        blocking: false,
+        correction_hint: "请在 body_json.vulnology 中补充结构化证据块",
+      },
+      expectText: /未提交证明块.*观察兼容模式.*body_json\.vulnology/s,
+      verifyStatus: "confirmed",
+    },
+    {
+      status: "unavailable",
+      extra: {
+        mode: "advisory",
+        formal_verified: false,
+        blocking: false,
+        reason: "Lean 4 形式化验证器暂不可用：spawn ENOENT",
+        correction_hint: "平台侧 Lean 4 验证器暂不可用，属平台故障",
+      },
+      expectText: /验证器暂不可用.*平台提示：.*平台故障/s,
+      verifyStatus: "confirmed",
+    },
+  ];
+
+  for (const item of cases) {
+    const detail = makeDetail({ status: item.status, ...item.extra }, item.verifyStatus);
+    const html = renderPanel(detail);
+    assert.match(html, new RegExp(`data-vulnology-status="${item.status}"`));
+    assert.match(html, item.expectText);
+    assert.match(html, /条件可靠性边界/);
+    assert.equal(detail.finding.verify_status, item.verifyStatus);
+  }
+});

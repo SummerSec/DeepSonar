@@ -6,6 +6,7 @@
  * - 绝不伪造布尔前提：仅消费 Fact 或 Finding 显式提交的结构化 `vulnology` 请求体。
  */
 import { config } from "./config.js";
+import { inc, observe } from "./metrics.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
 import {
   VulnologyServeClient,
@@ -248,6 +249,24 @@ export function profileRequiresVulnology(
   return Boolean(normalized && requireForProfiles.includes(normalized));
 }
 
+function recordVulnologyMetric(audit: VulnologyGateAudit): VulnologyGateAudit {
+  if (audit.status === "disabled") return audit;
+  inc("deepsonar_vulnology_verifications_total", {
+    mode: audit.mode,
+    status: audit.status,
+    blocking: audit.blocking ? "true" : "false",
+  });
+  if (audit.status === "unavailable") {
+    inc("deepsonar_vulnology_platform_unavailable_total");
+  }
+  if (typeof audit.elapsed_ms === "number" && Number.isFinite(audit.elapsed_ms) && audit.elapsed_ms >= 0) {
+    observe("deepsonar_vulnology_duration_seconds", audit.elapsed_ms / 1000, {
+      status: audit.status,
+    });
+  }
+  return audit;
+}
+
 /** 调用常驻 Lean 4 内核执行形式化核验并生成结构化审计记录。 */
 export async function evaluateVulnologyGate(
   finding: Record<string, unknown>,
@@ -269,16 +288,19 @@ export async function evaluateVulnologyGate(
   if (!request) {
     const missingBlocks = enforced && mustHaveRequest;
     const reason = formatVulnologyFailureReason("skipped_no_request", ["Vulnology.request_missing"], null, null);
-    return emptyAudit(
-      "skipped_no_request",
-      enforced,
-      missingBlocks,
-      missingBlocks ? "缺少结构化 vulnology 形式化证据请求" : null,
-      missingBlocks ? ["Vulnology.request_missing"] : [],
-      reason,
-      formatVulnologyCorrectionHint("skipped_no_request", ["Vulnology.request_missing"], null, null),
+    return recordVulnologyMetric(
+      emptyAudit(
+        "skipped_no_request",
+        enforced,
+        missingBlocks,
+        missingBlocks ? "缺少结构化 vulnology 形式化证据请求" : null,
+        missingBlocks ? ["Vulnology.request_missing"] : [],
+        reason,
+        formatVulnologyCorrectionHint("skipped_no_request", ["Vulnology.request_missing"], null, null),
+      ),
     );
   }
+  const startedAt = Date.now();
   try {
     const client = getSharedClient(opts);
     const resp = await client.verify(request, opts.timeoutMs ?? config.vulnology.timeoutMs);
@@ -288,7 +310,8 @@ export async function evaluateVulnologyGate(
     const rule = resp.rule ?? request.rule ?? request.cwe ?? null;
     const failedGates = Array.isArray(resp.failed_gates) ? resp.failed_gates : [];
     const errMsg = resp.error ?? null;
-    return {
+    const elapsedMs = typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : Math.max(0, Date.now() - startedAt);
+    return recordVulnologyMetric({
       status,
       mode: enforced ? "enforce" : "advisory",
       formal_verified: passed,
@@ -302,15 +325,15 @@ export async function evaluateVulnologyGate(
       failed_gates: failedGates,
       axioms: Array.isArray(resp.axioms) ? resp.axioms : [],
       verified_sources: Array.isArray(resp.verified_sources) ? resp.verified_sources : [],
-      elapsed_ms: typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : null,
+      elapsed_ms: elapsedMs,
       error: errMsg,
       reason: passed ? null : formatVulnologyFailureReason(status, failedGates, rule, errMsg),
       correction_hint: passed ? null : formatVulnologyCorrectionHint(status, failedGates, rule, errMsg),
-    };
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const rule = request.rule ?? request.cwe ?? null;
-    return emptyAudit(
+    const audit = emptyAudit(
       "unavailable",
       enforced,
       enforced,
@@ -319,6 +342,8 @@ export async function evaluateVulnologyGate(
       formatVulnologyFailureReason("unavailable", ["Vulnology.verifier_unavailable"], rule, msg),
       formatVulnologyCorrectionHint("unavailable", ["Vulnology.verifier_unavailable"], rule, msg),
     );
+    audit.elapsed_ms = Math.max(0, Date.now() - startedAt);
+    return recordVulnologyMetric(audit);
   }
 }
 

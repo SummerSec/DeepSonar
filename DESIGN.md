@@ -216,7 +216,8 @@ Task Report / Finding Report / SARIF 导出 / 人工处置
 - **安全 Profile 强制断言（#590 / #576 / #578）**：
   - `used_fact_ids` 须在确认前 EXISTS 解析到合法真实 Fact（归属、ownership、来源 Job ≠ Finding 原 Job）；悬空引用阻断并 rework。
   - `security.vulnerability` / `security.misconfig` / `security.secret` 的 `confirmed` 要求独立 review≥1、合格 test≥1（含 `artifact_refs`）、`missing_evidence == []`、`attempted_refutation` 及非空 `impact_flow`（或显式 `impact_waiver`）；location/summary 中的 TODO/crbug/CVE 自动打 `known_issue` 标签。
-  - 可选冻结证明契约 `security.vulnerability.proof` v1（默认关闭）：要求固定 revision、攻击者控制点、前置条件、可达路径及静态或动态证据，缺工具/目标/设备降为 `inconclusive`。
+  - 可选冻结证明契约 `security.vulnerability.proof` v1（[vuln-proof-contract.ts](apps/scheduler/src/vuln-proof-contract.ts)，默认关闭）：要求固定 revision、攻击者控制点、前置条件、可达路径及静态或动态证据，缺工具/目标/设备降为 `inconclusive`。
+  - **DeepSonar-Vulnology Lean 4 形式化验证桥接（#1553 / #1581）**：在 Verify 确认主路径（`strategy.ok === true`）挂载常驻 `deepsonar-vulnology serve` 校验（[vulnology-client.ts](apps/scheduler/src/vulnology-client.ts)、[vulnology-gate.ts](apps/scheduler/src/vulnology-gate.ts)）。默认处于观察兼容模式（配置见 [config.ts](apps/scheduler/src/config.ts) `config.vulnology`，`DEEPSONAR_VULNOLOGY_ENABLED=true`、`DEEPSONAR_VULNOLOGY_ENFORCE=false`，核对日期 2026-12-13），仅消费显式提交的结构化 `vulnology` 证据块与源码 SHA-256 锚定，绝不伪造布尔前提；拒单返回 `formatVulnologyCorrectionHint` 并区分平台验证器 `unavailable` 故障与证据前提未通过，同时输出观察期指标、Web 只读详情投影与报告只读章节（[vulnology-report-projection.ts](apps/scheduler/src/vulnology-report-projection.ts)）。形式化核验仅担保条件可靠性，不替代独立 Verify、动态复现或人工处置。
 - **证据留存追踪与用途投影（#1019）**：确认记录的 `fact_evidence_trace` 通过 Artifact `source_event` 精确绑定来源 Attempt 并核验留存真实字节（`execution_assurance:not_attested` / `retained_bytes_verified`，不执行命令，详见 [EVIDENCE_TRACE.md](docs/EVIDENCE_TRACE.md)）；Fact 展示区分过程观察、关联证据与实际采纳证据（[事实用途](docs/EVIDENCE_TRACE.md#事实用途与待处理投影1019)）。
 - **三独立状态机与收敛保护（#890 / #1133 / #1206）**：
   - Fact `verification_status`、Finding `verify_status` 与人工 `disposition` 相互独立；人工不可直接改 `confirmed` 或把 rejected Fact 升为 `verified`。人工 `disposition=duplicate` 须绑定同项目 `duplicate_of`，单列聚合不改写 `verify_status`（#1206）。
@@ -365,6 +366,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 | 方向 | 当前状态（as-built） | 开放演进 / 待补边界 |
 | --- | --- | --- |
 | 共享资产与工作区快照（#871 / #1489 / #1512） | 单文件 `shared_assets` 与 Canvas 级三类只读工作区快照（schema 88：`source_baseline`、`build_and_index_cache`、`analysis_context`；统一权限判定、撤销阻断新交付、持久化前凭据/路径硬拒、独立复核角色禁读 `analysis_context` 与 maker `build_and_index_cache`、多卷 `:ro` 挂载、三层回收含 CAS blob GC、任务运行页 Web 管理面板与合成 benchmark manifest）已落地 | Kubernetes 只读多挂与真实模型/真实仓库召回收益未实测（`unknown`） |
+| 形式化漏洞验证（#1493 / #1553 / #1581） | 常驻 `deepsonar-vulnology serve` 客户端、Verify 桥接门禁、默认观察兼容模式与 Prometheus 指标、`Dockerfile.scheduler` `node:24-bookworm-slim` 内置构建、Web/Report 只读投影已落地 | 默认切硬门（`ENFORCE=true`）待真实任务观察期数据；独立复核内核（如 `nanoda`）与真实误报拦截收益保持 `unknown` |
 | 架构治理（#741） | 编号规格、十二视图、追溯矩阵、[ADR 索引](docs/architecture/adr/README.md)与文档同步 Skill 已接入 CI 门禁 | 语义一致性与可变数字仍须人工逐条复核 |
 | Artifact-first（#444） | Phase 1 落地：Artifact 为内部写入真相，Finding 为投影 | 扩展 Claim/Evidence/Evaluation/Projection，清理双源 |
 | RepairFeedback（#446/#776） | Control 严格拒绝、完成回执/revision、独立 repair-token 额度与 Web 只读四类投影已落地 | 通用 Completion Gate、完整 Proposal/Receipt/Settlement |
