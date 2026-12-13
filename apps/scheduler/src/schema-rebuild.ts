@@ -1,4 +1,5 @@
 import { assertRetiredQueueSource, retiredQueueTargetProjection } from "./schema-rebuild-queue-retirement.js";
+import { legacyPlanObjectiveBackfillSql } from "./schema-rebuild-plan-objective.js";
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -520,6 +521,7 @@ async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): 
   }
   await db.unsafe(roleConfigModuleBackfillSql(schemaSql));
   await db.unsafe(officialSkillSourceIdentityBackfillSql());
+  await db.unsafe(legacyPlanObjectiveBackfillSql());
 }
 
 async function movePublicTablesToStaging(db: MigrationConnection): Promise<string[]> {
