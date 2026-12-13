@@ -171,7 +171,7 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   graph_query: [
     "### `graph_query` — 按需读取本 Job 画布（有界只读）",
     "- 参数：`kind` 必填，只能是 `overview|index|delta|node|edges|findings|evidence|intents`。先用 `overview` 定位并读取 `canvas_revision`，后续轮次优先用 `delta` 只读增量新息；不要试图一次拉全图。",
-    "- `delta`：`since_revision`（必填，非负整数字符串，取自上次 `overview`/`delta` 返回的 `canvas_revision`/`upper_revision`）与可选 `limit`（≤50）；水位过期时返回 `graph_query_cursor_gap`，需先 `overview`/`index` 重同步。",
+    "- `delta`：`since_revision`（必填，非负整数字符串，首次取自 `overview` 的 `canvas_revision`，后续仅按每次返回的 `delivered_revision` / `next_cursor` 推进；当 `has_more=true` 时继续携带 `delivered_revision` 续页，禁止在 `truncated=true` 时跳到 `upper_revision`；当 `resync_required=true` 或返回 `graph_query_cursor_gap` / `graph_query_response_too_large` 时不得推进水位，先调用 `overview`/`index` 重同步）与可选 `limit`（≤50）。",
     "- `index`：可选 `node_type`、`status`、`since`、`cursor`、`limit`（≤50）。`node`：`ids`（≤20）。`edges`：`id` 与可选 `direction`/`edge_type`/`limit`（≤200）。`findings`：可选 `verify_status`、`unconverged_only`、`limit`（≤30）。`evidence`：`finding_id`。`intents`：可选 `status`/`limit`（≤50）。",
     "- 画布与项目只能来自当前 Job 快照；不要传 `canvas_id` 或 `project_id`（未知字段会被拒绝）。返回含 `referable_ids`、`truncated`、`omitted`、`budget`。`submit_hub_decision` 的 `from` 只能引用本 Job 已经投影过（注入或本次查询）的 id。",
     "- 单 Job 默认最多 40 次、累计 512 KB；超限返回 RepairFeedback `graph_query_budget_exceeded`。",

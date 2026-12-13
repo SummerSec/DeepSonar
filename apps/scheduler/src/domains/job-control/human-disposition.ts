@@ -23,11 +23,29 @@ export async function applyHumanDisposition(
   db: typeof sql,
   input: HumanDispositionInput,
 ): Promise<Record<string, unknown> | null> {
+  // 遵循 Canvas → Job → Finding 锁序：事务前先定位 canvas_id，事务内先锁 Canvas 再锁 Finding。
+  const [loc] = await db<Array<{ canvas_id: string | null }>>`
+    SELECT j.canvas_id
+    FROM findings f
+    LEFT JOIN jobs j ON j.id = f.job_id
+    WHERE f.id = ${input.findingId}`;
+  const initialCanvasId = loc?.canvas_id ? String(loc.canvas_id) : null;
+
   return db.begin(async (tx) => {
+    if (initialCanvasId) {
+      await tx`SELECT 1 FROM canvases WHERE id = ${initialCanvasId} FOR UPDATE`;
+    }
     const [current] = await tx`
-      SELECT id, disposition, verify_status, project_id FROM findings
-      WHERE id = ${input.findingId} FOR UPDATE`;
+      SELECT f.id, f.node_id, f.disposition, f.verify_status, f.project_id, j.canvas_id
+      FROM findings f
+      LEFT JOIN jobs j ON j.id = f.job_id
+      WHERE f.id = ${input.findingId}
+      FOR UPDATE OF f`;
     if (!current) return null;
+    const canvasId = current.canvas_id ? String(current.canvas_id) : null;
+    if (canvasId && canvasId !== initialCanvasId) {
+      await tx`SELECT 1 FROM canvases WHERE id = ${canvasId} FOR UPDATE`;
+    }
     const [row] = await tx`
       UPDATE findings SET
         disposition = ${input.disposition},
@@ -45,6 +63,24 @@ export async function applyHumanDisposition(
         END
       WHERE id = ${input.findingId}
       RETURNING *`;
+    // #1580：推进画布 revision 并写入 meta(finding_disposition) 变更行（不含 id 字段，不影响 Web L0 canvas meta），
+    // 确保只改人工处置时 graph_query(kind="delta") 也能感知处置状态变化。
+    if (canvasId) {
+      await tx`
+        SELECT deepsonar_canvas_append_change(
+          ${canvasId},
+          'meta',
+          ${input.findingId},
+          'upsert',
+          ${tx.json({
+            kind: "finding_disposition",
+            finding_id: input.findingId,
+            node_id: row.node_id ? String(row.node_id) : null,
+            disposition: input.disposition,
+            verify_status: String(row.verify_status ?? ""),
+          } as never)}
+        )`;
+    }
     // SAFETY: TransactionSql 与 Sql 只差事务句柄，仍是同一个连接上的同一个标签函数。
     await recordDurableAudit(req, {
       action: "finding.disposition",

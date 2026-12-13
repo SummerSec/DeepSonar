@@ -1,13 +1,21 @@
 /**
  * Job-scoped `graph_query({ kind: "delta", since_revision })` 增量新息投影（#1580）。
- * - 复用 `canvas-delta.ts` 的持久 revision 水位归约，避免重复读取全量画布；
- * - 严格执行 `GraphScope` 盲审隔离（`verify` scope 隐藏 maker 标题/摘要/严重度，所有 scope 排除内部 job 节点与敏感键）；
- * - 当水位落后保留窗口或超前当前版本时抛出可修正 `graph_query_cursor_gap`。
+ * - 复用持久 `canvas_changes` 水位，按 `revision` 原子递增顺序分页交付，返回 `delivered_revision` 与 `next_cursor`：
+ *   绝不返回未完整交付窗口的 `upper_revision` 导致调用方跳过记录；无法安全推进时标 `resync_required=true` 且保持旧水位；
+ * - 识别人工处置等 `meta(kind="finding_disposition")` 变更及时间兜底，只改 Finding 处置也能被 `delta` 感知；
+ * - 在单个 `REPEATABLE READ READ ONLY` 事务快照内同时读取增量变更与 `hub_decision_revision`，杜绝旧投影配新 HREV；
+ * - 严格执行 `GraphScope` 盲审隔离（`verify` scope 隐藏 maker 标题/摘要/严重度，排除内部 job 节点与敏感键）。
  */
 import { GRAPH_QUERY_LIMITS } from "@deepsonar/shared-types";
 import { sql } from "./db.js";
-import { buildCanvasDelta, parseCanvasRevision, type CanvasDeltaRow } from "./canvas-delta.js";
+import {
+  parseCanvasRevision,
+  projectCanvasEdge,
+  projectCanvasNode,
+  type CanvasDeltaRow,
+} from "./canvas-delta.js";
 import { ControlInputError } from "./control-input.js";
+import { computeHubDecisionRevision } from "./domains/hub-orchestration/decision-revision.js";
 import type { GraphScope } from "./graph.js";
 
 const SECRET_KEY = /token|secret|password|authorization|credential|api[_-]?key|cookie/i;
@@ -29,6 +37,10 @@ export interface ScopedGraphDeltaSource {
   rows: CanvasDeltaRow[];
   findings: ScopedDeltaFindingRow[];
   sourceRoles?: ReadonlyMap<string, string>;
+  /** 同一一致性快照内计算的 Hub 决策版本（禁止跨事务混用旧投影与新 HREV）。 */
+  hubDecisionRevision?: string;
+  /** `since_revision` 对应变更行的提交时间，用于兜底捕获直接更新 findings 表的处置变化。 */
+  sinceChangedAt?: Date | string | null;
 }
 
 export interface ScopedGraphDeltaProjection {
@@ -37,6 +49,7 @@ export interface ScopedGraphDeltaProjection {
   omitted: Record<string, number>;
   referable_ids: string[];
   next_cursor?: string;
+  hub_decision_revision?: string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -60,6 +73,12 @@ function stripSecrets(value: unknown, depth = 0): unknown {
 function shortText(value: unknown, max: number): string {
   const s = String(value ?? "").replace(/\s+/g, " ").trim();
   return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
+}
+
+function parseTimeMs(value: Date | string | null | undefined): number {
+  if (!value) return Number.NaN;
+  if (value instanceof Date) return value.getTime();
+  return Date.parse(value);
 }
 
 function projectScopedNode(
@@ -121,7 +140,87 @@ function projectScopedFinding(finding: ScopedDeltaFindingRow, scope: GraphScope)
   };
 }
 
-/** 将持久增量行按 Job `GraphScope` 裁剪为有界新息对象。 */
+function extractMetaFindingId(row: CanvasDeltaRow): string | null {
+  if (row.entity_type !== "meta") return null;
+  const proj = asRecord(row.projection_json);
+  if (!proj || proj.kind !== "finding_disposition") return null;
+  return typeof proj.finding_id === "string" && proj.finding_id.trim()
+    ? proj.finding_id.trim()
+    : row.entity_id || null;
+}
+
+interface ReducedDeltaBuckets {
+  nodes: Map<string, { op: "upsert" | "delete"; value?: Record<string, unknown> }>;
+  edges: Map<string, { op: "upsert" | "delete"; value?: Record<string, unknown> }>;
+  metaFindingIds: Set<string>;
+}
+
+function applyRowToBuckets(
+  buckets: ReducedDeltaBuckets,
+  row: CanvasDeltaRow,
+  scope: GraphScope,
+  sourceRoles?: ReadonlyMap<string, string>,
+): void {
+  if (row.entity_type === "node") {
+    if (row.op === "delete") {
+      buckets.nodes.set(row.entity_id, { op: "delete" });
+    } else {
+      const wireNode = projectCanvasNode(row.projection_json);
+      if (!wireNode) return;
+      const scoped = projectScopedNode(wireNode, scope, sourceRoles);
+      if (scoped) {
+        buckets.nodes.set(row.entity_id, { op: "upsert", value: scoped });
+      }
+    }
+    return;
+  }
+  if (row.entity_type === "edge") {
+    if (row.op === "delete") {
+      buckets.edges.set(row.entity_id, { op: "delete" });
+    } else {
+      const wireEdge = projectCanvasEdge(row.projection_json);
+      if (wireEdge) buckets.edges.set(row.entity_id, { op: "upsert", value: wireEdge });
+    }
+    return;
+  }
+  const metaFindingId = extractMetaFindingId(row);
+  if (metaFindingId) {
+    buckets.metaFindingIds.add(metaFindingId);
+  }
+}
+
+function materializeBuckets(
+  buckets: ReducedDeltaBuckets,
+  findings: readonly ScopedDeltaFindingRow[],
+  scope: GraphScope,
+  extraFindingIds: ReadonlySet<string>,
+) {
+  const upsertNodes: Record<string, unknown>[] = [];
+  const deleteNodeIds: string[] = [];
+  const changedNodeIds = new Set<string>();
+  for (const [id, entry] of buckets.nodes) {
+    changedNodeIds.add(id);
+    if (entry.op === "delete") deleteNodeIds.push(id);
+    else if (entry.value) upsertNodes.push(entry.value);
+  }
+  const upsertEdges: Record<string, unknown>[] = [];
+  const deleteEdgeIds: string[] = [];
+  for (const [id, entry] of buckets.edges) {
+    if (entry.op === "delete") deleteEdgeIds.push(id);
+    else if (entry.value) upsertEdges.push(entry.value);
+  }
+  const changedFindings = findings
+    .filter(
+      (f) =>
+        (f.node_id && changedNodeIds.has(f.node_id)) ||
+        buckets.metaFindingIds.has(f.id) ||
+        extraFindingIds.has(f.id),
+    )
+    .map((f) => projectScopedFinding(f, scope));
+  return { upsertNodes, deleteNodeIds, upsertEdges, deleteEdgeIds, changedFindings };
+}
+
+/** 将持久增量行按 Job `GraphScope` 裁剪为严格不漏读的原子 revision 分页新息。 */
 export function projectScopedGraphDelta(input: {
   source: ScopedGraphDeltaSource;
   sinceRevision: string;
@@ -136,11 +235,7 @@ export function projectScopedGraphDelta(input: {
     upper = parseCanvasRevision(input.source.upperRevision);
     floor = parseCanvasRevision(input.source.floorRevision);
   } catch {
-    throw new ControlInputError(
-      "invalid_payload",
-      "since_revision 必须是非负整数字符串",
-      "since_revision",
-    );
+    throw new ControlInputError("invalid_payload", "since_revision 必须是非负整数字符串", "since_revision");
   }
   if (since > upper) {
     throw new ControlInputError(
@@ -168,46 +263,106 @@ export function projectScopedGraphDelta(input: {
   }
 
   const cap = Math.min(Math.max(1, input.limit ?? GRAPH_QUERY_LIMITS.delta), GRAPH_QUERY_LIMITS.delta);
-  const wire = buildCanvasDelta(input.source.canvasId, since, upper, floor, input.source.rows);
+  const sortedRows = [...input.source.rows].sort((a, b) => {
+    const ra = BigInt(String(a.revision));
+    const rb = BigInt(String(b.revision));
+    return ra < rb ? -1 : ra > rb ? 1 : 0;
+  });
 
-  const scopedNodes = wire.upsert_nodes
-    .map((node) => projectScopedNode(node, input.scope, input.source.sourceRoles))
-    .filter((node): node is Record<string, unknown> => node !== null);
-  const deletedNodeSet = new Set(wire.delete_node_ids);
-  const changedNodeIds = new Set([
-    ...scopedNodes.map((n) => String(n.id)),
-    ...wire.delete_node_ids,
-  ]);
+  // 按 revision 严格递增顺序逐条吸纳，确保任一可见输出桶不超 cap，从而精确计算 delivered_revision。
+  const accepted: ReducedDeltaBuckets = {
+    nodes: new Map(),
+    edges: new Map(),
+    metaFindingIds: new Set(),
+  };
+  let acceptedRowCount = 0;
+  let lastDeliveredRevision = since;
+  let stoppedEarly = false;
+  const emptyExtra = new Set<string>();
 
-  const upsertNodesPage = scopedNodes.slice(0, cap);
-  const deleteNodeIdsPage = wire.delete_node_ids.slice(0, cap);
-  const upsertEdgesPage = wire.upsert_edges.slice(0, cap);
-  const deleteEdgeIdsPage = wire.delete_edge_ids.slice(0, cap);
+  for (const row of sortedRows) {
+    const candidate: ReducedDeltaBuckets = {
+      nodes: new Map(accepted.nodes),
+      edges: new Map(accepted.edges),
+      metaFindingIds: new Set(accepted.metaFindingIds),
+    };
+    applyRowToBuckets(candidate, row, input.scope, input.source.sourceRoles);
+    const preview = materializeBuckets(candidate, input.source.findings, input.scope, emptyExtra);
+    const exceedsCap =
+      preview.upsertNodes.length > cap ||
+      preview.deleteNodeIds.length > cap ||
+      preview.upsertEdges.length > cap ||
+      preview.deleteEdgeIds.length > cap ||
+      preview.changedFindings.length > cap;
+    if (exceedsCap) {
+      stoppedEarly = true;
+      break;
+    }
+    accepted.nodes = candidate.nodes;
+    accepted.edges = candidate.edges;
+    accepted.metaFindingIds = candidate.metaFindingIds;
+    acceptedRowCount += 1;
+    lastDeliveredRevision = BigInt(String(row.revision));
+  }
 
-  const relevantFindings = input.source.findings
-    .filter((f) => (f.node_id && changedNodeIds.has(f.node_id)) || since === 0n)
-    .map((f) => projectScopedFinding(f, input.scope));
-  const changedFindingsPage = relevantFindings.slice(0, cap);
+  // 完整交付窗口末页时，并入时间兜底捕获的 Finding 处置变化（或 since=0 初始 Finding）。
+  const extraFindingIds = new Set<string>();
+  if (!stoppedEarly) {
+    const sinceMs = parseTimeMs(input.source.sinceChangedAt);
+    for (const f of input.source.findings) {
+      if (since === 0n) {
+        extraFindingIds.add(f.id);
+      } else if (Number.isFinite(sinceMs)) {
+        const updatedMs = parseTimeMs(f.updated_at);
+        if (Number.isFinite(updatedMs) && updatedMs > sinceMs) {
+          extraFindingIds.add(f.id);
+        }
+      }
+    }
+  }
 
+  const materialized = materializeBuckets(accepted, input.source.findings, input.scope, extraFindingIds);
   const omitted: Record<string, number> = {};
-  if (scopedNodes.length > upsertNodesPage.length) omitted.upsert_nodes = scopedNodes.length - upsertNodesPage.length;
-  if (wire.delete_node_ids.length > deleteNodeIdsPage.length) omitted.delete_node_ids = wire.delete_node_ids.length - deleteNodeIdsPage.length;
-  if (wire.upsert_edges.length > upsertEdgesPage.length) omitted.upsert_edges = wire.upsert_edges.length - upsertEdgesPage.length;
-  if (wire.delete_edge_ids.length > deleteEdgeIdsPage.length) omitted.delete_edge_ids = wire.delete_edge_ids.length - deleteEdgeIdsPage.length;
-  if (relevantFindings.length > changedFindingsPage.length) omitted.changed_findings = relevantFindings.length - changedFindingsPage.length;
+  let hasMore = false;
+  let resyncRequired = false;
+  let deliveredRevision: bigint;
+  let changedFindingsPage = materialized.changedFindings;
 
-  const truncated = Object.keys(omitted).length > 0;
+  if (stoppedEarly) {
+    const omittedRows = sortedRows.length - acceptedRowCount;
+    omitted.changes = omittedRows;
+    if (acceptedRowCount > 0 && lastDeliveredRevision > since) {
+      deliveredRevision = lastDeliveredRevision;
+      hasMore = true;
+    } else {
+      // 单条变更本身超出 cap：不得推进水位，要求调用方走 overview/index 重同步。
+      deliveredRevision = since;
+      resyncRequired = true;
+    }
+  } else if (materialized.changedFindings.length > cap) {
+    // 非 revision 索引的兜底 Finding 数量超 cap：不得推进至 upper 跳过未交付 Finding。
+    changedFindingsPage = materialized.changedFindings.slice(0, cap);
+    omitted.changed_findings = materialized.changedFindings.length - cap;
+    deliveredRevision = since;
+    resyncRequired = true;
+  } else {
+    deliveredRevision = upper;
+  }
+
+  const truncated = stoppedEarly || resyncRequired || Object.keys(omitted).length > 0;
+  const deleteNodeSet = new Set(materialized.deleteNodeIds);
   const hasChanges =
-    upsertNodesPage.length > 0 ||
-    deleteNodeIdsPage.length > 0 ||
-    upsertEdgesPage.length > 0 ||
-    deleteEdgeIdsPage.length > 0 ||
-    changedFindingsPage.length > 0;
+    materialized.upsertNodes.length > 0 ||
+    materialized.deleteNodeIds.length > 0 ||
+    materialized.upsertEdges.length > 0 ||
+    materialized.deleteEdgeIds.length > 0 ||
+    changedFindingsPage.length > 0 ||
+    resyncRequired;
 
-  const referableIds = upsertNodesPage
+  const referableIds = materialized.upsertNodes
     .filter((node) => {
       const t = String(node.node_type ?? "");
-      return (t === "root" || t === "fact" || t === "finding") && !deletedNodeSet.has(String(node.id));
+      return (t === "root" || t === "fact" || t === "finding") && !deleteNodeSet.has(String(node.id));
     })
     .map((node) => String(node.id));
 
@@ -215,51 +370,76 @@ export function projectScopedGraphDelta(input: {
     items: [
       {
         since_revision: since.toString(),
+        delivered_revision: deliveredRevision.toString(),
         upper_revision: upper.toString(),
         floor_revision: floor.toString(),
         scope: input.scope,
         has_changes: hasChanges,
-        upsert_nodes: upsertNodesPage,
-        delete_node_ids: deleteNodeIdsPage,
-        upsert_edges: upsertEdgesPage,
-        delete_edge_ids: deleteEdgeIdsPage,
+        has_more: hasMore,
+        resync_required: resyncRequired,
+        upsert_nodes: materialized.upsertNodes,
+        delete_node_ids: materialized.deleteNodeIds,
+        upsert_edges: materialized.upsertEdges,
+        delete_edge_ids: materialized.deleteEdgeIds,
         changed_findings: changedFindingsPage,
       },
     ],
     truncated,
     omitted,
     referable_ids: referableIds,
+    ...(hasMore ? { next_cursor: deliveredRevision.toString() } : {}),
+    ...(input.source.hubDecisionRevision ? { hub_decision_revision: input.source.hubDecisionRevision } : {}),
   };
 }
 
-/** 在一致只读事务内读取当前画布持久 revision 水位与增量变更日志。 */
+/**
+ * 在单个 `REPEATABLE READ READ ONLY` 快照事务内读取：
+ * 1. 画布持久水位与 `since_revision` 提交时间；
+ * 2. 增量变更日志 `canvas_changes`；
+ * 3. Finding 列表与 Job 来源角色；
+ * 4. 同一快照点上的 `hub_decision_revision`（杜绝投影与 HREV 跨事务撕裂）。
+ */
 export async function loadCanvasDeltaForGraphQuery(
   db: typeof sql,
   canvasId: string,
   sinceRevision: string,
+  excludeJobId?: string | null,
 ): Promise<ScopedGraphDeltaSource> {
   const since = parseCanvasRevision(sinceRevision);
   return db.begin(async (txRaw) => {
     const tx = txRaw as unknown as typeof sql;
+    await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
     const [canvas] = await tx`
       SELECT id, change_revision, change_floor_revision
       FROM canvases
-      WHERE id = ${canvasId}
-      FOR SHARE`;
+      WHERE id = ${canvasId}`;
     if (!canvas) {
       throw new ControlInputError("invalid_payload", "current Job Canvas does not exist", "canvas_id");
     }
     const upper = BigInt(String(canvas.change_revision ?? 0));
     const floor = BigInt(String(canvas.change_floor_revision ?? 0));
-    const rows = since >= floor && since <= upper
-      ? await tx<CanvasDeltaRow[]>`
-          SELECT revision, entity_type, entity_id, op, projection_json
-          FROM canvas_changes
-          WHERE canvas_id = ${canvasId}
-            AND revision > ${since.toString()}::bigint
-            AND revision <= ${upper.toString()}::bigint
-          ORDER BY revision ASC`
-      : [];
+
+    let sinceChangedAt: Date | string | null = null;
+    if (since > 0n && since >= floor && since <= upper) {
+      const [cursorRow] = await tx<Array<{ changed_at: Date | string | null }>>`
+        SELECT changed_at
+        FROM canvas_changes
+        WHERE canvas_id = ${canvasId}
+          AND revision = ${since.toString()}::bigint
+        LIMIT 1`;
+      sinceChangedAt = cursorRow?.changed_at ?? null;
+    }
+
+    const rows =
+      since >= floor && since <= upper
+        ? await tx<CanvasDeltaRow[]>`
+            SELECT revision, entity_type, entity_id, op, projection_json
+            FROM canvas_changes
+            WHERE canvas_id = ${canvasId}
+              AND revision > ${since.toString()}::bigint
+              AND revision <= ${upper.toString()}::bigint
+            ORDER BY revision ASC`
+        : [];
     const findings = await tx<ScopedDeltaFindingRow[]>`
       SELECT f.id, f.node_id, f.title, f.severity, f.verify_status, f.disposition, f.updated_at
       FROM findings f
@@ -274,6 +454,7 @@ export async function loadCanvasDeltaForGraphQuery(
     for (const row of roleRows) {
       if (row.source_role) sourceRoles.set(String(row.id), String(row.source_role));
     }
+    const hubDecisionRevision = await computeHubDecisionRevision(tx, canvasId, excludeJobId);
     return {
       canvasId,
       upperRevision: upper.toString(),
@@ -281,6 +462,8 @@ export async function loadCanvasDeltaForGraphQuery(
       rows,
       findings,
       sourceRoles,
+      hubDecisionRevision,
+      sinceChangedAt,
     };
   });
 }
