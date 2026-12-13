@@ -2370,7 +2370,11 @@ export const api = {
   })}`),
   projects: () => get<Project[]>("/projects"),
   project: (id: string) => get<Project>(`/projects/${id}`),
-  createProject: (p: { name: string; description?: string }) =>
+  createProject: (p: {
+    name: string;
+    description?: string;
+    traffic_audit?: { enabled: boolean; allow_tls_decryption?: boolean };
+  }) =>
     send<Project>("POST", "/projects", p),
   updateProject: (id: string, p: { name?: string; description?: string; status?: "active" | "archived" }) =>
     send<Project>("PATCH", `/projects/${id}`, p),

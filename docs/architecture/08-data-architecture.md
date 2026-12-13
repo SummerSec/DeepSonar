@@ -46,7 +46,7 @@
 | `credentials`、`api_tokens`、`audit_logs` | 凭据、管理身份和 append-only 审计 | 密文/nonce/tag 与安全 projection 分离；审计触发器防止更新/删除 |
 | `runtime_images*`、`devices*` | 镜像信任目录和设备租约/事件 | 信任状态、摘要、租约和设备状态由对应域持有 |
 | `platform_update_checks` | 平台 catalog 与当前部署版本的最近一次只读比较结果 | 单例行；由 `platform-updates` 写入，管理员读取；不触发升级或 Compose 变更 |
-| `project_traffic_audit_policies`、`traffic_capture_sessions`、`traffic_evidence_records` | 受管授权环境下的网络流量审计策略、采集会话健康账本与统一流量证据（#1484） | 复合外键绑定 `(project_id, canvas_id)` / `(project_id, job_id)` / `(job_id, attempt_id)`；任务、项目、全局三入口共用同一证据 ID；原文进 `BlobStore`（`traffic-evidence/<project_id>/<attempt_id>/<aa>/<sha256>`），支持保留期清理与审计删除 |
+| `project_traffic_audit_policies`、`traffic_capture_sessions`、`traffic_evidence_records` | 受管授权环境下的网络流量审计策略、采集会话健康账本与统一流量证据（#1484 / #1567） | 复合外键绑定 `(project_id, canvas_id)` / `(project_id, job_id)` / `(job_id, attempt_id)`；无策略行保持 fail-closed，创建项目与策略接口均要求显式授权并写 `audit_logs`（仍受 `allow_egress` 约束，可按项目关闭）；任务、项目、全局三入口共用同一证据 ID；原文进 `BlobStore`（`traffic-evidence/<project_id>/<attempt_id>/<aa>/<sha256>`），支持保留期清理与审计删除 |
 
 本批从已发布 v0.6.2 的基线推进一次集成基线，纳入身份 manifest、mapping、关系计算及质量协议/观察账本；最终编号与 DDL 只按 [`SCHEMA_VERSION`](../../apps/scheduler/src/schema-version.ts) 和 [`database/schema.sql`](../../database/schema.sql)核对，不为并行未发布编号建立增量迁移链。#831 合入的工程基线 `fdb55a01` 已在 [Actions CI](https://github.com/SummerSec/DeepSonar/actions/runs/41298113058) 完成真实 schema67 rebuild、PGDMP 备份/pg_restore 恢复及 Finding-quality PostgreSQL/HTTP/worker 验收；历史本地结果见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)，不能代替后续 SHA 的检查。
 

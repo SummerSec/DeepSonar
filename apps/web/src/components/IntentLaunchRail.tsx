@@ -110,6 +110,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
   const [preset, setPreset] = useState<(typeof QUICK_START_PRESETS)[number]["id"]>("custom");
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectDescription, setNewProjectDescription] = useState("");
+  const [newProjectTrafficAudit, setNewProjectTrafficAudit] = useState(true);
   const [networkOverride, setNetworkOverride] = useState<NetworkOverride>("inherit");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [stage, setStage] = useState<LaunchStage>("describe");
@@ -197,7 +198,13 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
           title,
           goal,
           project: creatingProject ? null : selectedProject,
-          newProject: creatingProject ? { name: newProjectName, description: newProjectDescription } : null,
+          newProject: creatingProject
+            ? {
+                name: newProjectName,
+                description: newProjectDescription,
+                ...(newProjectTrafficAudit ? { trafficAudit: { enabled: true, allow_tls_decryption: true } } : {}),
+              }
+            : null,
           networkOverride,
           task_contract: parsedContract.contract,
           device: parsedDevice.device,
@@ -331,6 +338,16 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                 <label htmlFor={`quick-start-new-project-${instanceId}`}>新项目名称 <span>必填</span></label>
                 <input id={`quick-start-new-project-${instanceId}`} value={newProjectName} onChange={(event) => setNewProjectName(event.target.value)} maxLength={120} placeholder="例如：登录边界复核" required autoComplete="off" />
                 <input className="intent-launch-secondary-input" value={newProjectDescription} onChange={(event) => setNewProjectDescription(event.target.value)} maxLength={500} placeholder="一句话说明（可选）" autoComplete="off" aria-label="项目说明，可选" />
+                <label className="mt-2 flex items-start gap-2 text-[11px] text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={newProjectTrafficAudit}
+                    onChange={(event) => setNewProjectTrafficAudit(event.target.checked)}
+                    disabled={busy}
+                    className="mt-0.5"
+                  />
+                  <span>创建时显式授权开启流量审计与 TLS 解密（仅在允许出网时生效，可随时关闭）</span>
+                </label>
               </div>}
             </div>
 

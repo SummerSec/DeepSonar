@@ -1606,3 +1606,51 @@ test("#1546 Phase 2 delivers sidecar-only 0600 ingest config via stdin and never
     console.warn = origWarn;
   }
 });
+
+test("#1567 mapOpenSandboxCreateInput sanitizes OpenSandbox 1.3.0 metadata labels including resourceLabels and non-ASCII fallback", () => {
+  const labelRe = /^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$/;
+  const mapped = mapOpenSandboxCreateInput({
+    jobId: "90f98d01-1111-4111-8111-111111111111",
+    attemptId: "c8f29a30-2222-4222-8222-222222222222",
+    resourceLabels: {
+      "deepsonar.job": "90f98d01-1111-4111-8111-111111111111",
+      "deepsonar.custom_scope": "scope:alpha/beta",
+    },
+    image: "ghcr.io/summersec/deepsonar-agent@sha256:" + "a".repeat(64),
+    network: "egress",
+    limits: { cpu: 1, memoryMiB: 512, pidsLimit: 128 },
+    trafficAudit: {
+      enabled: true,
+      allowTlsDecryption: true,
+      maxBytes: 67108864,
+      agentInstanceId: "hub_reason:90f98d01:c8f29a30",
+      agentRole: "hub_reason:custom/role_" + "x".repeat(70),
+    },
+  });
+  assert.equal(mapped.metadata["deepsonar.agent_instance"], "hub_reason-90f98d01-c8f29a30");
+  assert.equal(mapped.metadata["deepsonar.custom_scope"], "scope-alpha-beta");
+  assert.equal(mapped.env.DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE, "hub_reason:90f98d01:c8f29a30");
+  for (const [k, v] of Object.entries(mapped.metadata)) {
+    assert.match(v, labelRe, `metadata[${k}]=${v} must be valid OpenSandbox 1.3.0 label value`);
+  }
+
+  const nonAscii = mapOpenSandboxCreateInput({
+    jobId: "90f98d01-1111-4111-8111-111111111111",
+    attemptId: "c8f29a30-2222-4222-8222-222222222222",
+    image: "ghcr.io/summersec/deepsonar-agent@sha256:" + "a".repeat(64),
+    network: "egress",
+    limits: { cpu: 1, memoryMiB: 512, pidsLimit: 128 },
+    trafficAudit: {
+      enabled: true,
+      allowTlsDecryption: true,
+      maxBytes: 67108864,
+      agentInstanceId: "中文角色:90f98d01:c8f29a30",
+      agentRole: "中文安全审计角色",
+    },
+  });
+  assert.match(nonAscii.metadata["deepsonar.agent_role"] ?? "", /^h-[0-9a-f]{12}$/);
+  assert.equal(nonAscii.env.DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE, "中文安全审计角色");
+  for (const [k, v] of Object.entries(nonAscii.metadata)) {
+    assert.match(v, labelRe, `metadata[${k}]=${v} must be valid OpenSandbox 1.3.0 label value`);
+  }
+});

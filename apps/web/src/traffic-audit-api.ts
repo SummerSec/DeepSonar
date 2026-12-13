@@ -175,7 +175,7 @@ export const CAPTURE_STATE_COPY: Record<
 > = {
   observed: { label: "已采集流量证据", hint: "以下展示当前权限范围内已留存的网络记录。", tone: "ok" },
   no_traffic_observed: { label: "未观察到流量", hint: "审计已接入，当前范围内没有记录到出站连接。", tone: "neutral" },
-  not_attached: { label: "未接入流量采集", hint: "项目或该运行未启用网络流量审计；空列表不代表零出站流量。", tone: "warn" },
+  not_attached: { label: "未接入流量采集", hint: "该项目未开启流量审计，或该运行关闭了出网；空列表不代表零出站流量。", tone: "warn" },
   incomplete: { label: "采集不完整", hint: "存在截断、丢弃、重启或存储上限触发，部分原文未留存。", tone: "warn" },
   failed: { label: "采集失败", hint: "采集会话出现失败，当前记录不可视为完整流量账。", tone: "danger" },
 };

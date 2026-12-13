@@ -479,3 +479,44 @@ test("#1320 首页快速开始也要带上目标环境", async () => {
   assert.deepEqual(calls[0].environment, { software: "openharmony", version: "16.0" }, "首页入口必须透传 environment");
   assert.equal(calls[1].environment, undefined, "未填写时不得写空对象");
 });
+
+test("#1567 项目创建入口透传显式流量审计授权，未勾选时不附带该字段", async () => {
+  const { readFileSync } = await import("node:fs");
+  const payloads: Array<Record<string, unknown>> = [];
+  const client: QuickStartApi = {
+    createProject: async (input) => {
+      payloads.push({ ...input });
+      return project;
+    },
+    readiness: async () => readiness(true),
+    createTask: async () => ({ canvas_id: "canvas-1", job: { id: "job-1", status: "pending" } }),
+  };
+
+  await createProjectSpace(
+    { name: "显式授权项目", trafficAudit: { enabled: true, allow_tls_decryption: true } },
+    client,
+  );
+  await createProjectSpace({ name: "默认关闭项目" }, client);
+  await runQuickStart(
+    {
+      title: "检查目标",
+      goal: "复核边界",
+      project: null,
+      newProject: {
+        name: "快捷显式授权项目",
+        trafficAudit: { enabled: true, allow_tls_decryption: true },
+      },
+      networkOverride: "inherit",
+    },
+    client,
+  );
+
+  assert.deepEqual(payloads[0]?.traffic_audit, { enabled: true, allow_tls_decryption: true });
+  assert.equal(Object.prototype.hasOwnProperty.call(payloads[1] ?? {}, "traffic_audit"), false);
+  assert.deepEqual(payloads[2]?.traffic_audit, { enabled: true, allow_tls_decryption: true });
+
+  const form = readFileSync(new URL("./components/NewProjectForm.tsx", import.meta.url), "utf8");
+  const rail = readFileSync(new URL("./components/IntentLaunchRail.tsx", import.meta.url), "utf8");
+  assert.match(form, /创建时显式授权开启网络流量审计与 TLS 解密/);
+  assert.match(rail, /创建时显式授权开启流量审计与 TLS 解密/);
+});

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
+import { api } from "../api";
 import { TrafficAuditExplorer } from "../components/TrafficAuditExplorer";
 import { trafficAuditApi, type TrafficAuditPolicyDto } from "../traffic-audit-api";
 
@@ -7,6 +8,7 @@ export function ProjectTrafficPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const [searchParams] = useSearchParams();
   const [policy, setPolicy] = useState<TrafficAuditPolicyDto | null>(null);
+  const [allowEgress, setAllowEgress] = useState<boolean | null>(null);
   const [envLabel, setEnvLabel] = useState("");
   const [targetsText, setTargetsText] = useState("");
   const [retentionDays, setRetentionDays] = useState("30");
@@ -17,16 +19,31 @@ export function ProjectTrafficPage() {
 
   useEffect(() => {
     if (!projectId) return;
+    let cancelled = false;
     trafficAuditApi
       .getPolicy(projectId)
       .then((p) => {
+        if (cancelled) return;
         setPolicy(p);
         setEnvLabel(p.authorized_scope?.environment_label ?? "");
         setTargetsText((p.authorized_scope?.targets ?? []).join(", "));
         setRetentionDays(String(p.retention_days));
         setMaxAttemptMiB(String(Math.max(1, Math.round(p.max_bytes_per_attempt / (1024 * 1024)))));
       })
-      .catch(() => setPolicy(null));
+      .catch(() => {
+        if (!cancelled) setPolicy(null);
+      });
+    api
+      .settings(projectId)
+      .then((settings) => {
+        if (!cancelled) setAllowEgress(Boolean(settings.effective_rules.allowEgress));
+      })
+      .catch(() => {
+        if (!cancelled) setAllowEgress(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [projectId]);
 
   if (!projectId) return null;
@@ -65,7 +82,7 @@ export function ProjectTrafficPage() {
         <div>
           <h1 className="text-[16px] font-medium text-zinc-100">项目网络流量证据</h1>
           <p className="mt-0.5 text-[12px] text-zinc-500">
-            汇总本项目下全部任务的授权可见流量；仅登记审计范围不会自动开启 TLS 解密。
+            汇总本项目下全部任务的授权可见流量；无策略行默认关闭，仅在显式授权开启且任务允许出网时生效，可按项目随时关闭。
           </p>
         </div>
         {policy && (
@@ -100,6 +117,15 @@ export function ProjectTrafficPage() {
           </div>
         )}
       </div>
+
+      {allowEgress === false && (
+        <div
+          role="status"
+          className="mb-4 rounded-xl bg-amber-500/10 px-4 py-2.5 text-[12px] text-amber-200 ring-1 ring-amber-500/30"
+        >
+          当前项目默认关闭出网：即使开启流量审计与 TLS 解密，关闭出网的运行也不会接入采集；仅当项目允许出网或单任务显式覆盖允许出网时生效。
+        </div>
+      )}
 
       {policy && policyExpanded && (
         <div className="theme-surface mb-4 grid gap-3 rounded-xl p-3.5 text-[12px] ring-1 ring-white/[.08] sm:grid-cols-2 lg:grid-cols-4">
