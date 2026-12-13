@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
-import { Plan, mergePlanAudit } from "@deepsonar/shared-types";
+import { PlanAuditRecordV2, PlanV2 } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { ControlInputError } from "./control-input.js";
 import { planObjectiveReadHandle } from "./graph.js";
@@ -67,7 +67,7 @@ function makeLegacyObjective(input: {
 }
 
 function makeV2Plan(objective: ReturnType<typeof makeLegacyObjective>, rootNodeId: string) {
-  return Plan.parse({
+  return PlanV2.parse({
     v: 2,
     objective_id: objective.objective_id,
     objective_revision: objective.revision,
@@ -88,6 +88,19 @@ function makeV2Plan(objective: ReturnType<typeof makeLegacyObjective>, rootNodeI
     completion: objective.completion,
     budget: objective.budget,
     open_questions: [],
+  });
+}
+
+function makeV2PlanAudit(plan: ReturnType<typeof makeV2Plan>) {
+  return PlanAuditRecordV2.parse({
+    v: 2,
+    source: "submit_plan",
+    raw: plan,
+    trimmed: plan,
+    trim_reasons: [],
+    result: null,
+    termination_reason: null,
+    updated_at: "2026-12-13T00:00:00.000Z",
   });
 }
 
@@ -160,7 +173,7 @@ async function runSingleBaselineDrill(
       VALUES (${unattestedHub}, ${projectId}, ${unattestedCanvas}, 'hub_reason', 'succeeded',
         ${db.json({ name: "hub_reason", role_kind: "hub" })},
         ${db.json({
-          plan_protocol: mergePlanAudit(null, { source: "submit_plan", raw: unattestedPlan, trimmed: unattestedPlan }),
+          plan_protocol: makeV2PlanAudit(unattestedPlan),
           plan_input_sha256: unattestedLegacyObj.input_sha256,
         } as never)})`;
     await db`INSERT INTO events (job_id, event_id, job_seq, type, payload_json)
@@ -227,7 +240,7 @@ async function runSingleBaselineDrill(
         (${attestedHub}, ${projectId}, ${attestedCanvas}, 'hub_reason', 'succeeded',
           ${db.json({ name: "hub_reason", role_kind: "hub" })},
           ${db.json({
-            plan_protocol: mergePlanAudit(null, { source: "submit_plan", raw: attestedPlan, trimmed: attestedPlan }),
+            plan_protocol: makeV2PlanAudit(attestedPlan),
             plan_input_sha256: attestedLegacyObj.input_sha256,
           } as never)}),
         (${attestedWorker}, ${projectId}, ${attestedCanvas}, 'explore', 'succeeded',
