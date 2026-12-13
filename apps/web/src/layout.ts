@@ -207,22 +207,34 @@ export function renderedEdgeRoutes(
   nodes: CanvasNode[],
   elkEdgePoints: ReadonlyMap<string, LayoutPoint[]> | null,
 ): Map<string, LayoutPoint[]> {
-  const fallback = orthogonalRoutesFromPositions([...edges], positions, nodes);
   const feedback = rootFeedbackRoutesFromPositions(edges, positions, nodes);
   const routes = new Map<string, LayoutPoint[]>();
+  const missingEdges: CanvasEdge[] = [];
   for (const edge of edges) {
-    const points = feedback.get(edge.id) ?? elkEdgePoints?.get(edge.id) ?? fallback.get(edge.id);
-    if (points) routes.set(edge.id, points);
+    const primary = feedback.get(edge.id) ?? elkEdgePoints?.get(edge.id);
+    if (primary) {
+      routes.set(edge.id, primary);
+    } else {
+      missingEdges.push(edge);
+    }
+  }
+  if (missingEdges.length > 0) {
+    const fallback = orthogonalRoutesFromPositions(missingEdges, positions, nodes);
+    for (const [id, points] of fallback) routes.set(id, points);
   }
   return routes;
 }
 
 /**
- * 语义分层布局（固定列，首帧占位 / elk 失败兜底）：
+ * 语义分层布局（动态列宽兜底，首帧占位 / elk 失败或超阈值回退）：
  *   列0 root → 列1 审计/普通 job（含 hub）→ 列2 finding → 列3 verify job / intent → 列4 fact → 列5 其他
  */
 
-const COL_X = [80, 460, 840, 1220, 1600, 1980];
+const COL_START_X = 80;
+/** 同列折出子列时的水平步进 */
+const SUB_COL_STEP = NODE_W + 48;
+/** 相邻语义列之间的固定净空，保证折列后不与右邻列重叠 */
+const COL_GAP = 100;
 /** 行距 = 节点高度 + 间隙，避免固定列兜底时重叠 */
 const ROW_GAP = 220;
 const TOP = 90;
@@ -271,17 +283,21 @@ export function layoutNodes(nodes: CanvasNode[], edges: CanvasEdge[]): Map<strin
   const maxRows = Math.max(...[...cols.values()].map((c) => Math.min(c.length, COL_WRAP)), 1);
 
   const pos = new Map<string, { x: number; y: number }>();
-  for (const [c, list] of cols) {
+  const orderedCols = [...cols.entries()].sort(([a], [b]) => a - b);
+  let cursorX = COL_START_X;
+  for (const [, list] of orderedCols) {
     const rows = Math.min(list.length, COL_WRAP);
+    const subCols = Math.max(1, Math.ceil(list.length / COL_WRAP));
     const offset = ((maxRows - rows) * ROW_GAP) / 2;
     list.forEach((n, i) => {
       const subCol = Math.floor(i / COL_WRAP);
       const row = i % COL_WRAP;
       pos.set(n.id, {
-        x: (COL_X[c] ?? 80) + subCol * (NODE_W + 48),
+        x: cursorX + subCol * SUB_COL_STEP,
         y: TOP + offset + row * ROW_GAP,
       });
     });
+    cursorX += (subCols - 1) * SUB_COL_STEP + NODE_W + COL_GAP;
   }
   return pos;
 }

@@ -4,6 +4,9 @@ import type { CanvasEdge, CanvasNode } from "./api";
 import {
   elkLayout,
   layoutConstraintEdges,
+  layoutNodes,
+  NODE_H,
+  NODE_W,
   orthogonalRoutesFromPositions,
   renderedEdgeRoutes,
   rootFeedbackRoutesFromPositions,
@@ -143,4 +146,53 @@ test("elk layout returns orthogonal edge sections for a small chain", async () =
   for (const points of laid.edgePoints.values()) {
     assert.ok(points.length >= 2);
   }
+});
+
+test("fallback column layout wraps long columns without overlapping neighboring columns", () => {
+  const findings = Array.from({ length: 35 }, (_, i) => node(`finding-${i}`, "finding"));
+  const intents = Array.from({ length: 18 }, (_, i) => node(`intent-${i}`, "intent"));
+  const facts = Array.from({ length: 20 }, (_, i) => node(`fact-${i}`, "fact"));
+  const nodes = [node("root", "root"), node("hub", "job"), ...findings, ...intents, ...facts];
+  const positions = layoutNodes(nodes, []);
+  assert.equal(positions.size, nodes.length);
+
+  const rects = nodes.map((item) => {
+    const pos = positions.get(item.id)!;
+    return {
+      id: item.id,
+      type: item.node_type,
+      x1: pos.x,
+      y1: pos.y,
+      x2: pos.x + NODE_W,
+      y2: pos.y + (NODE_H[item.node_type] ?? 172),
+    };
+  });
+  for (let i = 0; i < rects.length; i += 1) {
+    for (let j = i + 1; j < rects.length; j += 1) {
+      const a = rects[i]!;
+      const b = rects[j]!;
+      const overlap = a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+      assert.equal(overlap, false, `nodes ${a.id} and ${b.id} must not overlap`);
+    }
+  }
+  const maxFindingRight = Math.max(...rects.filter((r) => r.type === "finding").map((r) => r.x2));
+  const minIntentLeft = Math.min(...rects.filter((r) => r.type === "intent").map((r) => r.x1));
+  assert.ok(minIntentLeft >= maxFindingRight + 100, "wrapped column must preserve inter-column gutter");
+});
+
+test("renderedEdgeRoutes computes fallback only for edges missing ELK routes", () => {
+  const nodes = [node("a", "root"), node("b", "intent"), node("c", "fact")];
+  const edges: CanvasEdge[] = [
+    { id: "e1", from_node_id: "a", to_node_id: "b", edge_type: "from" },
+    { id: "e2", from_node_id: "b", to_node_id: "c", edge_type: "to" },
+  ];
+  const positions = new Map([
+    ["a", { x: 0, y: 0 }],
+    ["b", { x: 400, y: 0 }],
+    ["c", { x: 800, y: 200 }],
+  ]);
+  const elkRoute = [{ x: 280, y: 86 }, { x: 340, y: 86 }, { x: 400, y: 90 }];
+  const routes = renderedEdgeRoutes(edges, positions, nodes, new Map([["e1", elkRoute]]));
+  assert.deepEqual(routes.get("e1"), elkRoute);
+  assert.ok((routes.get("e2")?.length ?? 0) >= 3, "missing ELK edge still gets orthogonal fallback route");
 });
