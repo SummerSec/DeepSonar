@@ -9,6 +9,7 @@ import {
   shouldRecoverViewport,
 } from "../canvas-viewport";
 import { applyEdgeZoomBoostVar } from "../edge-visibility";
+import { applyCanvasLodAttr } from "./canvas-lod";
 
 export function CanvasViewportController({
   generation,
@@ -48,6 +49,7 @@ export function CanvasViewportController({
 
   useLayoutEffect(() => {
     applyEdgeZoomBoostVar(flowPane, flowZoom);
+    applyCanvasLodAttr(flowPane, flowZoom);
   }, [flowPane, flowZoom]);
 
   useEffect(() => {

@@ -1,4 +1,4 @@
-/* 画布专用动效。节点和边的位置由布局直接提供。 */
+/* 画布专用动效与语义缩放（LOD）。节点和边的位置由布局直接提供。 */
 
 .react-flow__edge.broadcast-overlay-edge.is-planned .react-flow__edge-path { animation: none; }
 
@@ -20,6 +20,7 @@
 
 .react-flow__edge.is-related .react-flow__edge-path {
   stroke-width: calc(3.4px * var(--deepsonar-edge-zoom-boost, 1)) !important;
+  opacity: 1 !important;
 }
 
 .react-flow__edge.is-dimmed .react-flow__edge-path,
@@ -65,6 +66,40 @@
 .react-flow__node.is-dimmed .deepsonar-node,
 .react-flow.has-canvas-highlight .react-flow__node:not(.is-highlighted):not(.is-adjacent) .deepsonar-node {
   opacity: .34 !important;
+}
+
+/* 语义聚合簇卡 */
+.deepsonar-cluster-node {
+  cursor: pointer;
+}
+
+/* 三档语义缩放（LOD）：零 React 重渲染，按 data-lod 切换节点信息密度。 */
+.react-flow[data-lod="medium"] .deepsonar-node .node-lod-detail {
+  display: none;
+}
+
+.react-flow[data-lod="medium"] .deepsonar-node .node-title {
+  font-size: 14.5px;
+}
+
+.react-flow[data-lod="macro"] .deepsonar-node .node-lod-detail,
+.react-flow[data-lod="macro"] .deepsonar-node .node-lod-medium {
+  display: none;
+}
+
+.react-flow[data-lod="macro"] .deepsonar-node .node-accent-bar {
+  width: 9px;
+}
+
+.react-flow[data-lod="macro"] .deepsonar-node .node-status-dot {
+  width: 10px;
+  height: 10px;
+}
+
+.react-flow[data-lod="macro"] .deepsonar-node .node-title {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.25;
 }
 
 .node-symbol { display: grid; place-items: center; color: var(--text-strong); flex: none; }

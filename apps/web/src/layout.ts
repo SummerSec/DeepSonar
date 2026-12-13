@@ -5,6 +5,8 @@ import {
   hydrateElkLayoutResult,
   NODE_H,
   NODE_W,
+  nodeDimensionsFor,
+  type ElkInputNode,
   type ElkLayoutResult,
   type ElkRawResult,
 } from "./canvas/elk-graph";
@@ -15,8 +17,8 @@ import {
   type LayoutPoint,
 } from "./edge-path";
 
-export { NODE_H, NODE_W };
-export type { ElkLayoutResult, LayoutPoint };
+export { NODE_H, NODE_W, nodeDimensionsFor };
+export type { ElkInputNode, ElkLayoutResult, LayoutPoint };
 
 /**
  * elkjs 分层 DAG 自动布局（§8.3 Phase ③）：
@@ -28,7 +30,7 @@ export type { ElkLayoutResult, LayoutPoint };
 
 export function layoutConstraintEdges(
   edges: readonly CanvasEdge[],
-  nodes: readonly Pick<CanvasNode, "id" | "node_type">[],
+  nodes: readonly Pick<ElkInputNode, "id" | "node_type">[],
 ): CanvasEdge[] {
   const rootIds = new Set(nodes.filter((node) => node.node_type === "root").map((node) => node.id));
   return edges.filter((edge) => !rootIds.has(edge.to_node_id));
@@ -89,7 +91,10 @@ function getOrCreateElkWorker(): Worker | null {
   }
 }
 
-async function runMainThreadElk(nodes: CanvasNode[], edges: CanvasEdge[]): Promise<ElkLayoutResult> {
+async function runMainThreadElk(
+  nodes: ReadonlyArray<ElkInputNode>,
+  edges: ReadonlyArray<Pick<CanvasEdge, "id" | "from_node_id" | "to_node_id">>,
+): Promise<ElkLayoutResult> {
   const promise = mainThreadElkPromise ?? (
     mainThreadElkPromise = import("elkjs/lib/elk.bundled.js").then(
       ({ default: ELK }) => new ELK() as unknown as MainThreadElk,
@@ -101,8 +106,8 @@ async function runMainThreadElk(nodes: CanvasNode[], edges: CanvasEdge[]): Promi
 }
 
 export async function elkLayout(
-  nodes: CanvasNode[],
-  edges: CanvasEdge[],
+  nodes: ReadonlyArray<ElkInputNode>,
+  edges: ReadonlyArray<Pick<CanvasEdge, "id" | "from_node_id" | "to_node_id">>,
 ): Promise<ElkLayoutResult> {
   const worker = getOrCreateElkWorker();
   if (!worker) {
@@ -111,7 +116,13 @@ export async function elkLayout(
   const id = ++elkWorkerSeq;
   const request: ElkWorkerRequest = {
     id,
-    nodes: nodes.map((node) => ({ id: node.id, node_type: node.node_type })),
+    nodes: nodes.map((node) => {
+      const dims =
+        node.width && node.height
+          ? { width: node.width, height: node.height }
+          : nodeDimensionsFor(node as CanvasNode);
+      return { id: node.id, node_type: node.node_type, width: dims.width, height: dims.height };
+    }),
     edges: edges.map((edge) => ({
       id: edge.id,
       from_node_id: edge.from_node_id,
@@ -132,12 +143,20 @@ export async function elkLayout(
 }
 
 export function orthogonalRoutesFromPositions(
-  edges: CanvasEdge[],
+  edges: ReadonlyArray<Pick<CanvasEdge, "id" | "from_node_id" | "to_node_id">>,
   positions: Map<string, LayoutPoint>,
-  nodes: CanvasNode[],
+  nodes: ReadonlyArray<ElkInputNode>,
 ): Map<string, LayoutPoint[]> {
-  const height = new Map(nodes.map((node) => [node.id, NODE_H[node.node_type] ?? 172]));
-  const grouped = new Map<string, CanvasEdge[]>();
+  const dimsById = new Map(
+    nodes.map((node) => {
+      const dims =
+        node.width && node.height
+          ? { width: node.width, height: node.height }
+          : nodeDimensionsFor(node as CanvasNode);
+      return [node.id, dims];
+    }),
+  );
+  const grouped = new Map<string, Array<Pick<CanvasEdge, "id" | "from_node_id" | "to_node_id">>>();
   for (const edge of edges) {
     const from = positions.get(edge.from_node_id);
     const to = positions.get(edge.to_node_id);
@@ -152,13 +171,13 @@ export function orthogonalRoutesFromPositions(
     group.forEach((edge, lane) => {
       const from = positions.get(edge.from_node_id)!;
       const to = positions.get(edge.to_node_id)!;
-      const sourceH = height.get(edge.from_node_id) ?? 172;
-      const targetH = height.get(edge.to_node_id) ?? 172;
+      const sourceDims = dimsById.get(edge.from_node_id) ?? { width: NODE_W, height: 160 };
+      const targetDims = dimsById.get(edge.to_node_id) ?? { width: NODE_W, height: 160 };
       routes.set(
         edge.id,
         orthogonalBusPoints(
-          { x: from.x + NODE_W, y: from.y + sourceH / 2 },
-          { x: to.x, y: to.y + targetH / 2 },
+          { x: from.x + sourceDims.width, y: from.y + sourceDims.height / 2 },
+          { x: to.x, y: to.y + targetDims.height / 2 },
           lane,
           group.length,
         ),
@@ -174,20 +193,24 @@ export function orthogonalRoutesFromPositions(
  * read as one convergence path instead of one full-height wall per reference.
  */
 export function rootFeedbackRoutesFromPositions(
-  edges: readonly CanvasEdge[],
+  edges: readonly Pick<CanvasEdge, "id" | "from_node_id" | "to_node_id">[],
   positions: ReadonlyMap<string, LayoutPoint>,
-  nodes: readonly CanvasNode[],
+  nodes: readonly ElkInputNode[],
 ): Map<string, LayoutPoint[]> {
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const dimsFor = (node: ElkInputNode) =>
+    node.width && node.height
+      ? { width: node.width, height: node.height }
+      : nodeDimensionsFor(node as CanvasNode);
   const laidNodes = nodes
     .map((node) => ({ node, position: positions.get(node.id) }))
-    .filter((item): item is { node: CanvasNode; position: LayoutPoint } => Boolean(item.position));
+    .filter((item): item is { node: ElkInputNode; position: LayoutPoint } => Boolean(item.position));
   const routes = new Map<string, LayoutPoint[]>();
   if (laidNodes.length === 0) return routes;
 
   const leftRailX = Math.min(...laidNodes.map(({ position }) => position.x)) - 40;
   const topRailY = Math.min(...laidNodes.map(({ position }) => position.y)) - 40;
-  const rightRailX = Math.max(...laidNodes.map(({ position }) => position.x + NODE_W)) + 40;
+  const rightRailX = Math.max(...laidNodes.map(({ node, position }) => position.x + dimsFor(node).width)) + 40;
 
   for (const edge of edges) {
     const targetNode = nodeById.get(edge.to_node_id);
@@ -196,10 +219,12 @@ export function rootFeedbackRoutesFromPositions(
     const target = positions.get(edge.to_node_id);
     if (!source || !target) continue;
     const sourceNode = nodeById.get(edge.from_node_id);
-    const sourceY = source.y + (sourceNode ? NODE_H[sourceNode.node_type] ?? 172 : 172) / 2;
-    const targetY = target.y + (NODE_H[targetNode.node_type] ?? 172) / 2;
+    const sourceDims = sourceNode ? dimsFor(sourceNode) : { width: NODE_W, height: 160 };
+    const targetDims = dimsFor(targetNode);
+    const sourceY = source.y + sourceDims.height / 2;
+    const targetY = target.y + targetDims.height / 2;
     routes.set(edge.id, simplifyPolyline([
-      { x: source.x + NODE_W, y: sourceY },
+      { x: source.x + sourceDims.width, y: sourceY },
       { x: rightRailX, y: sourceY },
       { x: rightRailX, y: topRailY },
       { x: leftRailX, y: topRailY },
@@ -216,14 +241,14 @@ export function rootFeedbackRoutesFromPositions(
  * fallback. Root feedback is excluded from ELK and uses the shared rail.
  */
 export function renderedEdgeRoutes(
-  edges: readonly CanvasEdge[],
+  edges: readonly Pick<CanvasEdge, "id" | "from_node_id" | "to_node_id">[],
   positions: Map<string, LayoutPoint>,
-  nodes: CanvasNode[],
+  nodes: ReadonlyArray<ElkInputNode>,
   elkEdgePoints: ReadonlyMap<string, LayoutPoint[]> | null,
 ): Map<string, LayoutPoint[]> {
   const feedback = rootFeedbackRoutesFromPositions(edges, positions, nodes);
   const routes = new Map<string, LayoutPoint[]>();
-  const missingEdges: CanvasEdge[] = [];
+  const missingEdges: Array<Pick<CanvasEdge, "id" | "from_node_id" | "to_node_id">> = [];
   for (const edge of edges) {
     const primary = feedback.get(edge.id) ?? elkEdgePoints?.get(edge.id);
     if (primary) {
@@ -255,7 +280,7 @@ const TOP = 90;
 /** 单列过长时折成子列，避免服务端坐标全挤在 (0,0) 后纵向无限拉长 */
 const COL_WRAP = 16;
 
-function columnOf(n: CanvasNode): number {
+function columnOf(n: ElkInputNode): number {
   switch (n.node_type) {
     case "root":
       return 0;
@@ -272,8 +297,11 @@ function columnOf(n: CanvasNode): number {
   }
 }
 
-export function layoutNodes(nodes: CanvasNode[], edges: CanvasEdge[]): Map<string, { x: number; y: number }> {
-  const cols = new Map<number, CanvasNode[]>();
+export function layoutNodes(
+  nodes: ReadonlyArray<ElkInputNode>,
+  edges: ReadonlyArray<Pick<CanvasEdge, "from_node_id" | "to_node_id" | "edge_type">>,
+): Map<string, { x: number; y: number }> {
+  const cols = new Map<number, ElkInputNode[]>();
   for (const n of nodes) {
     const c = columnOf(n);
     if (!cols.has(c)) cols.set(c, []);
