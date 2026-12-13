@@ -13,10 +13,12 @@ import {
   type BurpStatusClass,
 } from "./burp-filter.js";
 import {
+  TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES,
   TrafficAuditAttachBodySchema,
   TrafficAuditIngestBatchBodySchema,
   TrafficAuditPolicyPatchSchema,
   TrafficDeleteBodySchema,
+  parseTrafficSortDir,
 } from "./contract.js";
 import { addonLineToIngest } from "./capture-ingest.js";
 import { markTrafficAuditAttemptAttached, verifyTrafficAuditIngestToken } from "./ingest-auth.js";
@@ -67,6 +69,7 @@ type TrafficQueryParams = {
   negative_search?: string;
   from?: string;
   to?: string;
+  sort_dir?: string;
   limit?: string;
   offset?: string;
 };
@@ -100,6 +103,10 @@ function buildBurpQueryFields(q: TrafficQueryParams): Partial<TrafficQueryFilter
   const historyTab = q.history_tab && (BURP_HISTORY_TABS as readonly string[]).includes(q.history_tab)
     ? (q.history_tab as BurpHistoryTab)
     : undefined;
+  const sortDir = parseTrafficSortDir(q.sort_dir);
+  if (!sortDir) {
+    throw new InvalidTrafficFilterError("INVALID_SORT_DIR", 'sort_dir must be "asc" or "desc"');
+  }
   return {
     jobId: q.job_id || undefined,
     attemptId: q.attempt_id || undefined,
@@ -132,14 +139,15 @@ function buildBurpQueryFields(q: TrafficQueryParams): Partial<TrafficQueryFilter
     negativeSearch: parseBoolParam(q.negative_search),
     from: q.from || undefined,
     to: q.to || undefined,
+    sortDir,
     limit: parseOptionalInt(q.limit),
     offset: parseOptionalInt(q.offset),
   };
 }
 
-async function runQueryOrReplyError(reply: FastifyReply, filters: TrafficQueryFilters) {
+async function runQueryOrReplyError(reply: FastifyReply, buildFilters: () => TrafficQueryFilters) {
   try {
-    return await queryTrafficEvidence(filters);
+    return await queryTrafficEvidence(buildFilters());
   } catch (error) {
     if (error instanceof InvalidTrafficFilterError) {
       return reply.code(error.statusCode).send({ error: error.message, error_code: error.code });
@@ -205,12 +213,12 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     if (!validateOptionalUuid(q.job_id) || !validateOptionalUuid(q.attempt_id)) {
       return reply.code(400).send({ error: "invalid filter uuid", error_code: "INVALID_ID" });
     }
-    return runQueryOrReplyError(reply, {
+    return runQueryOrReplyError(reply, () => ({
       actorProjectId: req.actor?.projectId,
       projectId: String(canvas.project_id),
       canvasId,
       ...buildBurpQueryFields(q),
-    });
+    }));
   });
 
   app.get("/projects/:id/traffic", async (req, reply) => {
@@ -228,12 +236,12 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
         return reply.code(403).send({ error: "canvas project mismatch", error_code: PROJECT_MISMATCH });
       }
     }
-    return runQueryOrReplyError(reply, {
+    return runQueryOrReplyError(reply, () => ({
       actorProjectId: req.actor?.projectId,
       projectId,
       canvasId: q.canvas_id || undefined,
       ...buildBurpQueryFields(q),
-    });
+    }));
   });
 
   app.get("/traffic-audit", async (req, reply) => {
@@ -257,12 +265,12 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
         return reply.code(403).send({ error: "canvas project mismatch", error_code: PROJECT_MISMATCH });
       }
     }
-    return runQueryOrReplyError(reply, {
+    return runQueryOrReplyError(reply, () => ({
       actorProjectId: req.actor?.projectId,
       projectId: resolved.projectId ?? undefined,
       canvasId: q.canvas_id || undefined,
       ...buildBurpQueryFields(q),
-    });
+    }));
   });
 
   app.get("/traffic-audit/:id", async (req, reply) => {
@@ -369,7 +377,10 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
    * Internal sidecar-only batch ingest endpoint (#1484 Phase 2).
    * Scope (project/canvas/job/attempt) is forced from the verified Attempt lease, never trusted from body.
    */
-  app.post("/internal/traffic-audit/v1/attempts/:attemptId/ingest", async (req, reply) => {
+  app.post(
+    "/internal/traffic-audit/v1/attempts/:attemptId/ingest",
+    { bodyLimit: TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES },
+    async (req, reply) => {
     const { attemptId } = req.params as { attemptId: string };
     if (!isUuid(attemptId)) {
       return reply.code(400).send({ error: "invalid attempt id", error_code: "INVALID_ID" });

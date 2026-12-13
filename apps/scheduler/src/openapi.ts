@@ -3268,25 +3268,34 @@ const OPS: Op[] = [
     method: "get",
     path: "/canvases/{id}/traffic",
     summary: "任务视角网络流量证据",
-    description: "汇总任务及其子 Job 的授权可见网络流量记录与采集会话状态，区分未观察到流量与未接入/不完整/失败。",
+    description: "汇总任务及其子 Job 的授权可见网络流量记录与采集会话状态，区分未观察到流量与未接入/不完整/失败；支持 sort_dir=asc|desc 控制按观测时间升序或倒序（默认 desc）。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
+    query: {
+      sort_dir: { type: "string", enum: ["asc", "desc"] },
+    },
   },
   {
     method: "get",
     path: "/projects/{id}/traffic",
     summary: "项目视角网络流量证据",
-    description: "仅汇总本项目下全部任务的授权可见流量记录，无项目权限拒绝返回列表、计数或详情。",
+    description: "仅汇总本项目下全部任务的授权可见流量记录，无项目权限拒绝返回列表、计数或详情；支持 sort_dir=asc|desc 控制按观测时间升序或倒序（默认 desc）。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
+    query: {
+      sort_dir: { type: "string", enum: ["asc", "desc"] },
+    },
   },
   {
     method: "get",
     path: "/traffic-audit",
     summary: "全局视角网络流量审计检索",
-    description: "权限范围内的跨项目/任务检索，列表、搜索、计数与项目视角共用同一访问边界，不绕过项目隔离。",
+    description: "权限范围内的跨项目/任务检索，列表、搜索、计数与项目视角共用同一访问边界，不绕过项目隔离；支持 sort_dir=asc|desc 控制按观测时间升序或倒序（默认 desc）。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
+    query: {
+      sort_dir: { type: "string", enum: ["asc", "desc"] },
+    },
   },
   {
     method: "get",

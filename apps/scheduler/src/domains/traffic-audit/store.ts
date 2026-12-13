@@ -36,6 +36,7 @@ import {
   type TrafficAuditPolicy,
   type TrafficClass,
   type TrafficProtocol,
+  type TrafficSortDir,
 } from "./contract.js";
 
 type Db = typeof defaultSql;
@@ -140,6 +141,7 @@ export interface TrafficQueryFilters {
   negativeSearch?: boolean;
   from?: string;
   to?: string;
+  sortDir?: TrafficSortDir;
   limit?: number;
   offset?: number;
 }
@@ -660,6 +662,11 @@ export async function queryTrafficEvidence(
   const fetchLimit = hasBurpPostFilter ? 500 : limit;
   const fetchOffset = hasBurpPostFilter ? 0 : offset;
 
+  const sortDir: TrafficSortDir = filters.sortDir === "asc" ? "asc" : "desc";
+  const orderByClause = sortDir === "asc"
+    ? db`ORDER BY r.observed_at ASC, r.seq ASC, r.id ASC`
+    : db`ORDER BY r.observed_at DESC, r.seq DESC, r.id DESC`;
+
   // Task view covers the canvas itself plus any jobs whose parent_job_id belongs to this canvas.
   const rows = await db`
     SELECT r.*, COUNT(*) OVER()::int AS _total
@@ -694,7 +701,7 @@ export async function queryTrafficEvidence(
       )
       AND (${fromTs}::timestamptz IS NULL OR r.observed_at >= ${fromTs})
       AND (${toTs}::timestamptz IS NULL OR r.observed_at <= ${toTs})
-    ORDER BY r.observed_at DESC, r.seq DESC, r.id DESC
+    ${orderByClause}
     LIMIT ${fetchLimit} OFFSET ${fetchOffset}`;
 
   let total: number;
