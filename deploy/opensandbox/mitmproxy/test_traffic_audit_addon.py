@@ -1465,6 +1465,75 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
             srv_b.shutdown()
             srv_b.server_close()
 
+    def test_shipper_sends_monotonic_dropped_total_across_lost_response_retries(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        seen_payloads: list[dict[str, object]] = []
+        state = {"drop_first_response": True}
+        lock = threading.Lock()
+
+        class _LostRespHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                if self.path.endswith("/ingest"):
+                    with lock:
+                        seen_payloads.append(body)
+                        if state["drop_first_response"] and body.get("dropped_delta"):
+                            state["drop_first_response"] = False
+                            # Simulate response lost on the wire AFTER server already processed batch.
+                            self.close_connection = True
+                            return
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LostRespHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    shipper_max_queue=2,
+                    shipper_poll_interval_s=0.04,
+                    shipper_retry_delays_s=(0.01,),
+                )
+                try:
+                    # Queue capacity is 2 -> 4 records enqueue 2 and drop 2 before ingest.json arrives.
+                    for idx in range(4):
+                        addon.record_http_flow(_make_flow(path=f"/drop-test-{idx}", resp_body=b"ok"))
+                    cfg_path.write_text(
+                        json.dumps({
+                            "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                            "ingest_token": "ds_ta_drop_total_token_12345",
+                        }),
+                        encoding="utf-8",
+                    )
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=5.0))
+                    self.assertEqual(addon._shipper._acked_dropped, 2)
+                finally:
+                    addon.done()
+
+                with_drops = [p for p in seen_payloads if p.get("dropped_delta")]
+                self.assertGreaterEqual(len(with_drops), 2)
+                # Both initial attempt (whose response broke) and retry MUST carry identical dropped_total=2.
+                self.assertEqual(with_drops[0]["dropped_delta"], 2)
+                self.assertEqual(with_drops[0]["dropped_total"], 2)
+                self.assertEqual(with_drops[1]["dropped_delta"], 2)
+                self.assertEqual(with_drops[1]["dropped_total"], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

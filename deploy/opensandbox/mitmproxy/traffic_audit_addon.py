@@ -844,6 +844,7 @@ class _SchedulerIngestShipper:
         self._queue: deque[dict[str, Any]] = deque()
         self._item_retries: dict[int, int] = {}
         self._pending_dropped = 0
+        self._acked_dropped = 0
         self._total_dropped = 0
         self._total_shipped = 0
         self._last_error: str | None = None
@@ -1103,12 +1104,14 @@ class _SchedulerIngestShipper:
                 batch_bytes += est + 1
             dropped_delta = self._pending_dropped
             self._pending_dropped = 0
+            dropped_total = self._acked_dropped + dropped_delta
             err_msg = self._last_error
 
         while True:
             payload: dict[str, Any] = {"records": batch}
             if dropped_delta > 0:
                 payload["dropped_delta"] = dropped_delta
+                payload["dropped_total"] = dropped_total
                 payload["alert_code"] = "shipper_dropped"
                 payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
                 payload["session_status"] = "incomplete"
@@ -1120,6 +1123,7 @@ class _SchedulerIngestShipper:
                         self._item_retries.pop(id(item), None)
                     self._attached = True
                     self._total_shipped += len(batch)
+                    self._acked_dropped += dropped_delta
                     if not self._queue and self._pending_dropped == 0:
                         self._drained.set()
                     return bool(self._queue)
@@ -1179,6 +1183,7 @@ class _SchedulerIngestShipper:
                 probe_payload: dict[str, Any] = {"records": [stripped]}
                 if dropped_delta > 0:
                     probe_payload["dropped_delta"] = dropped_delta
+                    probe_payload["dropped_total"] = dropped_total
                     probe_payload["alert_code"] = "shipper_dropped"
                     probe_payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
                     probe_payload["session_status"] = "incomplete"
@@ -1188,6 +1193,7 @@ class _SchedulerIngestShipper:
                         self._item_retries.pop(id(batch[0]), None)
                         self._attached = True
                         self._total_shipped += 1
+                        self._acked_dropped += dropped_delta
                         if not self._queue and self._pending_dropped == 0:
                             self._drained.set()
                         return bool(self._queue)
