@@ -9,16 +9,22 @@ import {
   ownedSequenceSetvalIsCalled,
 } from "./owned-sequences.js";
 import {
+  backfillOfficialSkillSources,
   buildCopyInsertSql,
   CATALOG_TABLES,
   intersectColumns,
+  isDeepSonarSkillsCanonicalSource,
   officialCatalogBackfillSql,
+  officialSkillSourceIdentityBackfillSql,
+  officialSkillsSourceProjectDisableCopySql,
   agentRoleDescriptionOverwriteSql,
+  resolveSplitDeepSonarSkillsSeed,
   roleConfigBackfillSql,
   roleConfigModuleBackfillSql,
   topologicalCopyOrder,
 } from "./schema-rebuild.js";
-import { parseTableManifest, SCHEMA_FILE } from "./migration-runner.js";
+import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
+import { parseTableManifest, SCHEMA_FILE, type MigrationConnection } from "./migration-runner.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 
 test("intersectColumns keeps only shared names in stable order", () => {
@@ -302,5 +308,175 @@ test("CI uses installed PG16 without apt and rejects mismatched clients", async 
     assert.equal(await readFile(aptMarker, "utf8"), "");
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#1569 official skill source backfill helpers preserve disabled states and match GitHub canonical aliases", () => {
+  const identitySql = officialSkillSourceIdentityBackfillSql();
+  assert.match(identitySql, /UPDATE skill_sources/);
+  assert.match(identitySql, new RegExp(`WHERE id = '${OFFICIAL_SKILL_SOURCE_ID}'`));
+  assert.match(identitySql, /repo_url = 'https:\/\/github\.com\/SummerSec\/DeepSonar-Skills\.git'/);
+  assert.match(identitySql, /RETURNING id, trust_status, enabled;/);
+
+  const projectDisableSql = officialSkillsSourceProjectDisableCopySql();
+  assert.match(projectDisableSql, new RegExp(`'${DEEPSONAR_SKILLS_SOURCE_ID}', false`));
+  assert.match(projectDisableSql, new RegExp(`WHERE skill_source_id = '${OFFICIAL_SKILL_SOURCE_ID}' AND enabled = false`));
+  assert.match(projectDisableSql, /ON CONFLICT \(project_id, skill_source_id\) DO NOTHING;/);
+
+  assert.deepEqual(resolveSplitDeepSonarSkillsSeed({ trust_status: "trusted", enabled: true }), {
+    trust_status: "trusted",
+    enabled: true,
+    auto_update: "on",
+  });
+  assert.deepEqual(resolveSplitDeepSonarSkillsSeed({ trust_status: "trusted", enabled: false }), {
+    trust_status: "trusted",
+    enabled: false,
+    auto_update: "default",
+  });
+  assert.deepEqual(resolveSplitDeepSonarSkillsSeed({ trust_status: "disabled", enabled: false }), {
+    trust_status: "disabled",
+    enabled: false,
+    auto_update: "default",
+  });
+  assert.deepEqual(resolveSplitDeepSonarSkillsSeed({ trust_status: "disabled", enabled: true }), {
+    trust_status: "disabled",
+    enabled: false,
+    auto_update: "default",
+  });
+  assert.deepEqual(resolveSplitDeepSonarSkillsSeed({ trust_status: "quarantined", enabled: false }), {
+    trust_status: "quarantined",
+    enabled: false,
+    auto_update: "default",
+  });
+  assert.deepEqual(resolveSplitDeepSonarSkillsSeed({ trust_status: "quarantined", enabled: true }), {
+    trust_status: "quarantined",
+    enabled: false,
+    auto_update: "default",
+  });
+
+  assert.equal(isDeepSonarSkillsCanonicalSource("https://github.com/SummerSec/DeepSonar-Skills.git", "main"), true);
+  assert.equal(isDeepSonarSkillsCanonicalSource("https://GITHUB.COM/summersec/deepsonar-skills/", "refs/heads/main"), true);
+  assert.equal(isDeepSonarSkillsCanonicalSource("https://github.com:443/SummerSec/DeepSonar-Skills", "main"), true);
+  assert.equal(isDeepSonarSkillsCanonicalSource("https://github.com/SummerSec/DeepSonar.git", "main"), false);
+  assert.equal(isDeepSonarSkillsCanonicalSource("https://github.com/SummerSec/DeepSonar-Skills.git", "dev"), false);
+  assert.equal(isDeepSonarSkillsCanonicalSource("https://127.0.0.1/SummerSec/DeepSonar-Skills.git", "main"), false);
+  assert.equal(isDeepSonarSkillsCanonicalSource("https://github.com/SummerSec/DeepSonar-Skills.git?x=1", "main"), false);
+  assert.equal(isDeepSonarSkillsCanonicalSource("not-a-url", "main"), false);
+});
+
+test("#1569 backfillOfficialSkillSources atomically splits legacy source, preserves disables/deletions, and skips conflicts", async () => {
+  type FakeRow = { id: string; name: string; repo_url: string; branch: string };
+  function createFakeDb(options: {
+    decoupled: Array<{ id: string; trust_status: string; enabled: boolean }>;
+    existing?: FakeRow[];
+    insertReturns?: Array<{ id: string }>;
+    failOnProjectCopy?: boolean;
+  }) {
+    const ops: string[] = [];
+    const insertedValues: unknown[][] = [];
+    const fn = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const text = strings.join("?").replace(/\s+/g, " ").trim();
+      ops.push(text);
+      if (text.startsWith("SELECT id, name, repo_url, branch FROM skill_sources")) {
+        return options.existing ?? [];
+      }
+      if (text.startsWith("INSERT INTO skill_sources")) {
+        insertedValues.push(values);
+        return options.insertReturns ?? [{ id: DEEPSONAR_SKILLS_SOURCE_ID }];
+      }
+      throw new Error(`unexpected tagged query: ${text}`);
+    }) as unknown as MigrationConnection;
+    fn.unsafe = async (query: string) => {
+      const normalized = query.replace(/\s+/g, " ").trim();
+      ops.push(normalized);
+      if (normalized === "BEGIN" || normalized === "COMMIT" || normalized === "ROLLBACK") return [];
+      if (normalized.startsWith("UPDATE skill_sources")) return options.decoupled;
+      if (normalized.startsWith("INSERT INTO project_skill_sources")) {
+        if (options.failOnProjectCopy) throw new Error("project copy failed");
+        return [];
+      }
+      throw new Error(`unexpected unsafe query: ${normalized}`);
+    };
+    return { db: fn, ops, insertedValues };
+  }
+
+  // 1. 正常启用旧内置源 -> 拆出 trusted + enabled + auto_update='on' 的 DeepSonar-Skills 并复制项目级停用。
+  {
+    const fake = createFakeDb({
+      decoupled: [{ id: OFFICIAL_SKILL_SOURCE_ID, trust_status: "trusted", enabled: true }],
+      existing: [{ id: OFFICIAL_SKILL_SOURCE_ID, name: "DeepSonar-Builtin", repo_url: "https://github.com/SummerSec/DeepSonar.git", branch: "main" }],
+    });
+    const result = await backfillOfficialSkillSources(fake.db);
+    assert.deepEqual(result, { decoupledBuiltin: true, insertedSkillsSource: true });
+    assert.equal(fake.ops[0], "BEGIN");
+    assert.equal(fake.ops.at(-1), "COMMIT");
+    assert.deepEqual(fake.insertedValues, [[
+      DEEPSONAR_SKILLS_SOURCE_ID,
+      "DeepSonar-Skills",
+      "https://github.com/SummerSec/DeepSonar-Skills.git",
+      "main",
+      "trusted",
+      true,
+      "on",
+    ]]);
+    assert.ok(fake.ops.some((op) => op.startsWith("INSERT INTO project_skill_sources")));
+  }
+
+  // 2. 平台停用旧内置源 -> 补建停用状态且 auto_update='default'，绝不重新打开，并复制项目停用。
+  {
+    const fake = createFakeDb({
+      decoupled: [{ id: OFFICIAL_SKILL_SOURCE_ID, trust_status: "disabled", enabled: false }],
+      existing: [{ id: OFFICIAL_SKILL_SOURCE_ID, name: "DeepSonar-Builtin", repo_url: "https://github.com/SummerSec/DeepSonar.git", branch: "main" }],
+    });
+    const result = await backfillOfficialSkillSources(fake.db);
+    assert.deepEqual(result, { decoupledBuiltin: true, insertedSkillsSource: true });
+    assert.deepEqual(fake.insertedValues, [[
+      DEEPSONAR_SKILLS_SOURCE_ID,
+      "DeepSonar-Skills",
+      "https://github.com/SummerSec/DeepSonar-Skills.git",
+      "main",
+      "disabled",
+      false,
+      "default",
+    ]]);
+    assert.ok(fake.ops.some((op) => op.startsWith("INSERT INTO project_skill_sources")));
+  }
+
+  // 3. 已删除旧内置源或已完成解耦（schema >= 89）-> UPDATE 返回空集，不插入也不复活业务源。
+  {
+    const fake = createFakeDb({ decoupled: [] });
+    const result = await backfillOfficialSkillSources(fake.db);
+    assert.deepEqual(result, { decoupledBuiltin: false, insertedSkillsSource: false });
+    assert.equal(fake.insertedValues.length, 0);
+    assert.equal(fake.ops.some((op) => op.startsWith("INSERT INTO project_skill_sources")), false);
+    assert.equal(fake.ops.at(-1), "COMMIT");
+  }
+
+  // 4. 已存在同规范仓库别名或同名冲突 -> 跳过插入，不破坏既有配置。
+  for (const existing of [
+    [{ id: "11111111-1111-4111-8111-111111111111", name: "custom-skills", repo_url: "https://GITHUB.COM/summersec/deepsonar-skills/", branch: "refs/heads/main" }],
+    [{ id: OFFICIAL_SKILL_SOURCE_ID, name: "DeepSonar-Skills", repo_url: "https://github.com/SummerSec/DeepSonar.git", branch: "main" }],
+    [{ id: DEEPSONAR_SKILLS_SOURCE_ID, name: "renamed-skills", repo_url: "https://127.0.0.1/custom.git", branch: "main" }],
+  ]) {
+    const fake = createFakeDb({
+      decoupled: [{ id: OFFICIAL_SKILL_SOURCE_ID, trust_status: "trusted", enabled: true }],
+      existing,
+    });
+    const result = await backfillOfficialSkillSources(fake.db);
+    assert.deepEqual(result, { decoupledBuiltin: true, insertedSkillsSource: false });
+    assert.equal(fake.insertedValues.length, 0);
+    assert.equal(fake.ops.some((op) => op.startsWith("INSERT INTO project_skill_sources")), false);
+  }
+
+  // 5. 事务中途失败 -> ROLLBACK 并向外抛出错误。
+  {
+    const fake = createFakeDb({
+      decoupled: [{ id: OFFICIAL_SKILL_SOURCE_ID, trust_status: "trusted", enabled: true }],
+      existing: [{ id: OFFICIAL_SKILL_SOURCE_ID, name: "DeepSonar-Builtin", repo_url: "https://github.com/SummerSec/DeepSonar.git", branch: "main" }],
+      failOnProjectCopy: true,
+    });
+    await assert.rejects(() => backfillOfficialSkillSources(fake.db), /project copy failed/);
+    assert.equal(fake.ops[0], "BEGIN");
+    assert.equal(fake.ops.at(-1), "ROLLBACK");
   }
 });
