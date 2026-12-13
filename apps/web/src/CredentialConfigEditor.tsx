@@ -300,41 +300,43 @@ export function CredentialConfigEditor({
           />
         </label>
 
-        <label className="provider-field">
-          <span className="provider-field-label">
+        <div className="provider-field">
+          <label className="provider-field-label" htmlFor="provider-api-key-input">
             <span>{activeMode.value === "gateway" ? "网关密钥" : "API Key"}</span>
-          </span>
-          <div className="provider-secret-wrap">
-            <input
-              type={showSecret ? "text" : "password"}
-              value={secret}
-              onChange={(e) => onSecretChange(e.target.value)}
-              onFocus={() => { if (secret === MASKED_SECRET_PLACEHOLDER) onSecretChange(""); }}
-              className="theme-input-surface provider-input provider-input-mono"
-              autoComplete="off"
-              placeholder={mode === "edit" ? "已加密保存（留空保持不变）" : activeMode.secretPlaceholder}
-              aria-label="Provider API Key"
-            />
+          </label>
+          <div className="provider-key-action-row">
+            <div className="provider-secret-wrap min-w-0 flex-1">
+              <input
+                id="provider-api-key-input"
+                type={showSecret ? "text" : "password"}
+                value={secret}
+                onChange={(e) => onSecretChange(e.target.value)}
+                onFocus={() => { if (secret === MASKED_SECRET_PLACEHOLDER) onSecretChange(""); }}
+                className="theme-input-surface provider-input provider-input-mono"
+                autoComplete="off"
+                placeholder={mode === "edit" ? "已加密保存（留空保持不变）" : activeMode.secretPlaceholder}
+                aria-label="Provider API Key"
+              />
+              <button
+                type="button"
+                className="provider-secret-toggle"
+                onClick={() => setShowSecret((v) => !v)}
+                aria-label={showSecret ? "隐藏 API Key" : "查看 API Key"}
+              >
+                {showSecret ? <EyeSlash size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
             <button
               type="button"
-              className="provider-secret-toggle"
-              onClick={() => setShowSecret((v) => !v)}
-              aria-label={showSecret ? "隐藏 API Key" : "查看 API Key"}
+              className="secondary-button !min-h-[40px] shrink-0 !px-3.5"
+              onClick={onProbe}
+              disabled={probing || busy || !canProbe}
             >
-              {showSecret ? <EyeSlash size={16} /> : <Eye size={16} />}
+              {probing ? <ArrowsClockwise size={15} className="animate-spin" /> : <PlugsConnected size={15} />}
+              <span>{probing ? "探测中…" : "连接并拉取模型"}</span>
             </button>
           </div>
-        </label>
-
-        <button
-          type="button"
-          className="secondary-button !min-h-[40px] !px-4"
-          onClick={onProbe}
-          disabled={probing || busy || !canProbe}
-        >
-          {probing ? <ArrowsClockwise size={15} className="animate-spin" /> : <PlugsConnected size={15} />}
-          <span>{probing ? "探测中…" : "连接并拉取模型"}</span>
-        </button>
+        </div>
       </div>
 
       {probeStatus && (
@@ -379,7 +381,7 @@ export function CredentialConfigEditor({
               <span className="provider-badge-pill">路由组</span>
             )}
           </span>
-          <div className="provider-model-row">
+          <div className={`provider-model-row${allCandidates.length > 0 ? " has-picker" : ""}`}>
             <input
               value={defaultModel}
               onChange={(e) => onDefaultModelChange(e.target.value)}
@@ -424,7 +426,7 @@ export function CredentialConfigEditor({
       )}
 
       <div className="provider-field">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-start gap-4">
           <span className="provider-field-label">可用模型范围</span>
           <div className="provider-segmented" role="group" aria-label="可用模型范围">
             <button
