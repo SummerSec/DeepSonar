@@ -875,6 +875,7 @@ export const GRAPH_QUERY_LIMITS = {
   findings: 30,
   evidenceChars: 8_192,
   intents: 50,
+  delta: 50,
   overviewChars: 2_048,
 } as const;
 
@@ -883,6 +884,7 @@ export const GraphQueryKind = z.enum([
   "plan_gap",
   "overview",
   "index",
+  "delta",
   "node",
   "edges",
   "findings",
@@ -905,6 +907,7 @@ export const GraphQueryPayload = z
     node_type: z.string().trim().min(1).max(40).optional(),
     status: z.string().trim().min(1).max(40).optional(),
     since: z.string().trim().min(1).max(40).optional(),
+    since_revision: z.string().regex(/^(?:0|[1-9][0-9]{0,19})$/).optional(),
     cursor: z.string().trim().min(1).max(120).optional(),
     limit: z.number().int().min(1).max(GRAPH_QUERY_LIMITS.edges).optional(),
     ids: z.array(z.string().uuid()).max(GRAPH_QUERY_LIMITS.nodeIds).optional(),
@@ -920,6 +923,19 @@ export const GraphQueryPayload = z
     const add = (path: string[], message: string) => {
       ctx.addIssue({ code: "custom", path, message });
     };
+    if (value.kind !== "delta" && value.since_revision !== undefined) {
+      add(["since_revision"], `${value.kind} does not accept since_revision`);
+    }
+    if (value.kind === "delta") {
+      if (value.since_revision === undefined) add(["since_revision"], "delta requires since_revision");
+      if (value.limit !== undefined && value.limit > GRAPH_QUERY_LIMITS.delta) {
+        add(["limit"], `delta limit must be <= ${GRAPH_QUERY_LIMITS.delta}`);
+      }
+      for (const key of ["node_type", "status", "since", "cursor", "ids", "id", "direction", "edge_type", "verify_status", "unconverged_only", "finding_id"] as const) {
+        if (value[key] !== undefined) add([key], `delta does not accept ${key}`);
+      }
+      return;
+    }
     if (value.kind === "plan_objective") {
       for (const key of ["node_type", "status", "since", "cursor", "limit", "ids", "id", "direction", "edge_type", "verify_status", "unconverged_only", "finding_id"] as const) {
         if (value[key] !== undefined) add([key], `plan_objective does not accept ${key}`);

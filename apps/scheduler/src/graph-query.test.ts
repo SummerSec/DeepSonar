@@ -31,6 +31,13 @@ import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js"
 import { PLATFORM_OPERATION_IDS } from "./domains/platform-api/operations.js";
 import { controlRuntimeRejection } from "./domains/platform-api/repair.js";
 import { PersistedPlanObjective } from "./domains/plan-protocol/objective.js";
+import { ControlInputError } from "./control-input.js";
+import { projectScopedGraphDelta, type ScopedGraphDeltaSource } from "./graph-query-delta.js";
+import {
+  composeStablePrompt,
+  extractStaticPromptPrefix,
+  stableJsonStringify,
+} from "./prompt-prefix-stability.js";
 
 const ROOT = "00000000-0000-4000-8000-000000000001";
 const FACT = "00000000-0000-4000-8000-000000000002";
@@ -647,4 +654,204 @@ test("Fact 节点在 index 与 node 投影中保留来源角色以区分 explore
   assert.match(graphQuerySource, /agent_snapshot_json->>'name'.*AS source_role/);
   assert.doesNotMatch(graphSource, /SELECT[\s\S]*agent_snapshot_json\s+AS/);
   assert.doesNotMatch(graphQuerySource, /SELECT[\s\S]*agent_snapshot_json\s+AS/);
+});
+
+test("#1580 GraphQueryPayload strictly validates kind=delta and since_revision", () => {
+  assert.equal(GRAPH_QUERY_LIMITS.delta, 50);
+  const ok = GraphQueryPayload.safeParse({ kind: "delta", since_revision: "12", limit: 20 });
+  assert.equal(ok.success, true);
+
+  assert.equal(GraphQueryPayload.safeParse({ kind: "delta" }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "delta", since_revision: "-1" }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "delta", since_revision: "abc" }).success, false);
+  assert.equal(
+    GraphQueryPayload.safeParse({ kind: "delta", since_revision: "1", ids: [FACT] }).success,
+    false,
+  );
+  assert.equal(
+    GraphQueryPayload.safeParse({ kind: "overview", since_revision: "1" }).success,
+    false,
+  );
+});
+
+test("#1580 projectOverview exposes canvas_revision cursor", () => {
+  const graph = { ...fixtureGraph(), canvasRevision: "42" };
+  const overview = projectOverview(graph);
+  const first = overview.items[0] as Record<string, unknown>;
+  assert.equal(first.canvas_revision, "42");
+});
+
+test("#1580 projectScopedGraphDelta enforces scope redaction, secret stripping and referable_ids", () => {
+  const hiddenJobNodeId = id(301);
+  const source: ScopedGraphDeltaSource = {
+    canvasId: CANVAS,
+    upperRevision: "10",
+    floorRevision: "5",
+    sourceRoles: new Map([[JOB, "audit"]]),
+    rows: [
+      {
+        revision: "6",
+        entity_type: "node",
+        entity_id: FACT,
+        op: "upsert",
+        projection_json: {
+          id: FACT,
+          node_type: "fact",
+          title: "SQLi sink confirmed",
+          status: "open",
+          verification_status: "unverified",
+          job_id: JOB,
+          body_json: { description: "user input reaches query", api_key: "sk-leak-999" },
+          updated_at: "2026-12-13T00:00:00.000Z",
+        },
+      },
+      {
+        revision: "7",
+        entity_type: "node",
+        entity_id: FINDING_NODE,
+        op: "upsert",
+        projection_json: {
+          id: FINDING_NODE,
+          node_type: "finding",
+          title: "Maker secret title",
+          status: "open",
+          verification_status: "pending",
+          job_id: JOB,
+          body_json: { summary: "maker detailed guess", severity: "critical" },
+          updated_at: "2026-12-13T00:01:00.000Z",
+        },
+      },
+      {
+        revision: "8",
+        entity_type: "node",
+        entity_id: hiddenJobNodeId,
+        op: "upsert",
+        projection_json: {
+          id: hiddenJobNodeId,
+          node_type: "job",
+          title: "internal job row",
+          body_json: {},
+        },
+      },
+    ],
+    findings: [
+      {
+        id: FINDING_ID,
+        node_id: FINDING_NODE,
+        title: "Maker secret title",
+        severity: "critical",
+        verify_status: "pending",
+        disposition: "open",
+        updated_at: "2026-12-13T00:01:00.000Z",
+      },
+    ],
+  };
+
+  // Hub scope sees fact + finding (with source_role), strips job node and api_key
+  const hubDelta = projectScopedGraphDelta({ source, sinceRevision: "5", scope: "hub", limit: 20 });
+  assert.equal(hubDelta.truncated, false);
+  const hubEnvelope = hubDelta.items[0] as Record<string, unknown>;
+  assert.equal(hubEnvelope.since_revision, "5");
+  assert.equal(hubEnvelope.upper_revision, "10");
+  assert.equal(hubEnvelope.has_changes, true);
+  assert.equal(JSON.stringify(hubEnvelope).includes("sk-leak-999"), false);
+  assert.equal(JSON.stringify(hubEnvelope).includes(hiddenJobNodeId), false);
+  const hubNodes = hubEnvelope.upsert_nodes as Array<Record<string, unknown>>;
+  assert.equal(hubNodes.length, 2);
+  assert.equal(hubNodes.find((n) => n.id === FACT)?.source_role, "audit");
+  assert.deepEqual(hubDelta.referable_ids.sort(), [FACT, FINDING_NODE].sort());
+
+  // Verify scope blindly redacts maker title, summary and severity on finding nodes & findings
+  const verifyDelta = projectScopedGraphDelta({ source, sinceRevision: "5", scope: "verify", limit: 20 });
+  const verifyJson = JSON.stringify(verifyDelta);
+  assert.equal(verifyJson.includes("Maker secret title"), false);
+  assert.equal(verifyJson.includes("maker detailed guess"), false);
+  assert.equal(verifyJson.includes("critical"), false);
+  const verifyEnvelope = verifyDelta.items[0] as Record<string, unknown>;
+  const verifyFindings = verifyEnvelope.changed_findings as Array<Record<string, unknown>>;
+  assert.equal(verifyFindings[0]?.blind_redacted, true);
+
+  // Cursor gap (below floor or above upper) throws retryable ControlInputError
+  for (const badCursor of ["4", "11"]) {
+    assert.throws(
+      () => projectScopedGraphDelta({ source, sinceRevision: badCursor, scope: "hub" }),
+      (error: unknown) => {
+        assert.ok(error instanceof ControlInputError);
+        assert.equal(error.code, "graph_query_cursor_gap");
+        assert.equal(error.retryable, true);
+        return true;
+      },
+    );
+  }
+});
+
+test("#1580 executeGraphQuery kind=delta passes scope, updates projected_node_ids and accounts bytes", async () => {
+  const store = memoryStore(fixtureGraph());
+  let capturedScope: string | undefined;
+  let capturedSince: string | undefined;
+  store.loadCanvasDelta = async (_canvasId, sinceRevision, scope, limit) => {
+    capturedSince = sinceRevision;
+    capturedScope = scope;
+    return projectScopedGraphDelta({
+      source: {
+        canvasId: CANVAS,
+        upperRevision: "9",
+        floorRevision: "0",
+        rows: [
+          {
+            revision: "9",
+            entity_type: "node",
+            entity_id: FACT,
+            op: "upsert",
+            projection_json: {
+              id: FACT,
+              node_type: "fact",
+              title: "new delta fact",
+              status: "open",
+              verification_status: "verified",
+              body_json: { description: "observed" },
+            },
+          },
+        ],
+        findings: [],
+      },
+      sinceRevision,
+      scope,
+      limit,
+    });
+  };
+  const live = new Set<string>();
+  const result = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "8" },
+    scope: "hub",
+    store,
+    liveProjectedIds: live,
+  });
+  assert.equal(capturedScope, "hub");
+  assert.equal(capturedSince, "8");
+  assert.equal(result.kind, "delta");
+  assert.deepEqual(result.referable_ids, [FACT]);
+  assert.equal(live.has(FACT), true);
+  assert.deepEqual(store.snapshot().projected_node_ids, [FACT]);
+});
+
+test("#1580 stableJsonStringify and composeStablePrompt keep static prompt prefix byte-identical", () => {
+  const a = stableJsonStringify({ z: 1, a: { d: 4, b: [3, 2, 1] } });
+  const b = stableJsonStringify({ a: { b: [3, 2, 1], d: 4 }, z: 1 });
+  assert.equal(a, b);
+
+  const round1 = composeStablePrompt({
+    staticPrefix: ["## 协议\n规则固定", "## 目标\n完成审计"],
+    dynamicSuffix: ["## 画布（YAML）\ncanvas_revision: \"1\"\nnodes: []", "当轮事件：job_1 completed"],
+  });
+  const round2 = composeStablePrompt({
+    staticPrefix: ["## 协议\n规则固定", "## 目标\n完成审计"],
+    dynamicSuffix: ["## 画布（YAML）\ncanvas_revision: \"7\"\nnodes:\n  - id: f1", "当轮事件：job_2 completed"],
+  });
+  assert.equal(round1.prefixSha256, round2.prefixSha256);
+  assert.equal(round1.staticPrefix, round2.staticPrefix);
+  assert.equal(extractStaticPromptPrefix(round1.prompt).prefixSha256, round2.prefixSha256);
+  assert.notEqual(round1.prompt, round2.prompt);
 });

@@ -26,6 +26,12 @@ import {
 } from "./graph.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 import { computeHubDecisionRevision } from "./domains/hub-orchestration/decision-revision.js";
+import type { GraphScope } from "./graph.js";
+import {
+  loadCanvasDeltaForGraphQuery,
+  projectScopedGraphDelta,
+  type ScopedGraphDeltaProjection,
+} from "./graph-query-delta.js";
 
 /** Immutable transport/projection boundary, independent of opt-in cumulative quotas. */
 export const GRAPH_QUERY_MAX_RESPONSE_BYTES = 512_000;
@@ -116,6 +122,7 @@ type VisibleFinding = {
 
 export interface CanvasGraph {
   canvasId: string;
+  canvasRevision?: string;
   goal: string;
   target: Record<string, unknown>;
   promptTarget: Record<string, unknown>;
@@ -134,6 +141,7 @@ export interface GraphQueryStore {
     next_cursor?: string;
   }>;
   loadPlanGap?(jobId:string,canvasId:string,input:GraphQueryInput):Promise<ReturnType<typeof projectKind> & {plan_read:PlanReadProof}>;
+  loadCanvasDelta?(canvasId: string, sinceRevision: string, scope: GraphScope, limit: number): Promise<ScopedGraphDeltaProjection>;
   loadHubDecisionRevision?(canvasId: string, excludeJobId?: string | null): Promise<string>;
   loadCanvas(canvasId: string): Promise<CanvasGraph>;
   loadState(jobId: string): Promise<GraphQueryState>;
@@ -201,7 +209,7 @@ function parseState(payload: unknown): GraphQueryState {
 
 export async function loadCanvasGraph(canvasId: string): Promise<CanvasGraph> {
   const [canvas] = await sql`
-    SELECT title, target_json FROM canvases WHERE id = ${canvasId}`;
+    SELECT title, target_json, change_revision FROM canvases WHERE id = ${canvasId}`;
   const nodes = (await sql`
     SELECT n.id, n.node_type, n.title, n.body_json, n.status, n.verification_status, n.job_id, n.created_at,
            COALESCE(NULLIF(BTRIM(j.agent_snapshot_json->>'name'), ''), NULLIF(BTRIM(j.type), '')) AS source_role
@@ -256,6 +264,9 @@ export async function loadCanvasGraph(canvasId: string): Promise<CanvasGraph> {
   const currentObjective = readPersistedPlanObjective(target);
   return {
     canvasId,
+    ...(canvas?.change_revision !== undefined && canvas?.change_revision !== null
+      ? { canvasRevision: String(canvas.change_revision) }
+      : {}),
     goal: String(currentObjective?.goal ?? target.goal ?? canvas?.title ?? ""),
     target,
     promptTarget: taskTargetForPrompt(target),
@@ -328,6 +339,10 @@ export const sqlGraphQueryStore: GraphQueryStore = {
     return projectPlanObjective(objective);
   },
   loadPlanGap: (jobId,canvasId,input)=>queryPlanGap(sql,jobId,canvasId,input),
+  async loadCanvasDelta(canvasId, sinceRevision, scope, limit) {
+    const source = await loadCanvasDeltaForGraphQuery(sql, canvasId, sinceRevision);
+    return projectScopedGraphDelta({ source, sinceRevision, scope, limit });
+  },
   loadHubDecisionRevision: (canvasId, excludeJobId) => computeHubDecisionRevision(sql, canvasId, excludeJobId),
   async loadCanvas(canvasId) {
     return loadCanvasGraph(canvasId);
@@ -606,6 +621,7 @@ export function projectOverview(graph: CanvasGraph): {
     }),
     root_id: root?.id ?? null,
     root_status: root?.status ?? null,
+    ...(graph.canvasRevision ? { canvas_revision: graph.canvasRevision } : {}),
     node_counts: nodeCounts,
     edge_counts: edgeCounts,
     verify_distribution: verifyCounts,
@@ -614,7 +630,7 @@ export function projectOverview(graph: CanvasGraph): {
       open_intent_roles: unique(openIntents.map((intent) => String(intent.body_json.role ?? "explore"))).slice(0, 12),
       recent_human_hints: hints.length,
     },
-    query_hint: "use graph_query kind=index|node|findings|intents after overview; do not pull the whole graph",
+    query_hint: "use graph_query kind=delta(since_revision)|index|node|findings|intents after overview; do not pull the whole graph",
   };
   const encoded = JSON.stringify(item);
   const truncated = encoded.length > GRAPH_QUERY_LIMITS.overviewChars;
@@ -729,6 +745,7 @@ export async function executeGraphQuery(input: {
   jobId: string;
   canvasId: string | null;
   payload: unknown;
+  scope?: GraphScope;
   store?: GraphQueryStore;
   maxCalls?: number;
   maxBytes?: number;
@@ -777,6 +794,11 @@ export async function executeGraphQuery(input: {
       statusCode: 422, errorCode: "invalid_payload", retryable: false,
     });
   }
+  if (parsed.data.kind === "delta" && !store.loadCanvasDelta) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Canvas delta reader is unavailable", {
+      statusCode: 422, errorCode: "invalid_payload", retryable: false,
+    });
+  }
   const mapReaderError = (error: unknown): never => {
     if (error instanceof ControlInputError) {
       throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", error.message, {
@@ -784,21 +806,33 @@ export async function executeGraphQuery(input: {
         errorCode: error.code,
         retryable: error.retryable,
         path: error.path,
+        ...(error.details ? { details: error.details } : {}),
       });
     }
     throw error;
   };
+  const scope: GraphScope = input.scope ?? "agent";
+  const isDelta = parsed.data.kind === "delta";
   const projection = planObjective
     ? await store.loadPlanObjective!(input.jobId, input.canvasId).catch(mapReaderError)
     : parsed.data.kind === "plan_gap"
       ? await store.loadPlanGap!(input.jobId, input.canvasId, parsed.data).catch(mapReaderError)
-      : projectKind(graph!, parsed.data);
+      : isDelta
+        ? await store.loadCanvasDelta!(
+            input.canvasId,
+            String(parsed.data.since_revision),
+            scope,
+            parsed.data.limit ?? GRAPH_QUERY_LIMITS.delta,
+          ).catch(mapReaderError)
+        : projectKind(graph!, parsed.data);
   const membership = new Set(
     (graph?.nodes ?? [])
       .filter((node) => node.node_type === "root" || node.node_type === "fact" || node.node_type === "finding")
       .map((node) => node.id),
   );
-  const referable = unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
+  const referable = isDelta
+    ? unique(projection.referable_ids.filter((id) => UUID_RE.test(id)))
+    : unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
   const hubDecisionRevision = !planObjective && store.loadHubDecisionRevision
     ? await store.loadHubDecisionRevision(input.canvasId, input.jobId)
     : undefined;
