@@ -818,7 +818,7 @@ test("Hub Plan v2 bootstrap is limited to explicit Plan context", () => {
   const source = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
   const ordinaryStart = source.indexOf("普通 Hub 任务没有 plan_objective 声明");
   const marker = source.indexOf("Plan v2 first submit requirement:");
-  const end = source.indexOf("\\n\\n${initialInput}`;", marker);
+  const end = source.indexOf("composeStablePrompt(", marker);
   assert.ok(ordinaryStart >= 0 && marker > ordinaryStart && end > marker, "Hub bootstrap prompt must remain explicit and inspectable");
   const ordinaryScope = source.slice(ordinaryStart, marker);
   const planBootstrap = source.slice(marker, end);
@@ -829,6 +829,7 @@ test("Hub Plan v2 bootstrap is limited to explicit Plan context", () => {
   assert.match(planBootstrap, /copy items\[0\]\.objective_id into plan\.objective_id and revision\.objective_id/);
   assert.match(planBootstrap, /copy items\[0\]\.revision into plan\.objective_revision and revision\.expected_objective_revision/);
   assert.match(planBootstrap, /If the read is unavailable, invalid, incomplete, has an invalid status, or the graph-query budget is too small, stop or request_human for that explicit Plan context; do not fall back to ordinary intents/);
+  assert.ok(source.indexOf("画布（YAML）", marker) > end, "Dynamic canvas YAML must be placed in dynamicSuffix after static prefix");
 });
 
 test("shared-asset publish is gated by frozen platform_tools, not leftover role-kind helpers", () => {

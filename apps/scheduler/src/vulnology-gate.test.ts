@@ -3,7 +3,14 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { config } from "./config.js";
+import { renderMetrics } from "./metrics.js";
+import { finalizeFindingReportMarkdown, type FindingReportInput } from "./report.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
+import {
+  attachVulnologyToFindingMarkdown,
+  extractVulnologyReportSummary,
+  renderVulnologyReportLines,
+} from "./vulnology-report-projection.js";
 import { projectVerifyEvidenceForPrompt } from "./verify-evidence-projection.js";
 import { buildVerifyJobPrompt } from "./verify-prompt.js";
 import { resolveVulnologyBinary, VulnologyServeClient } from "./vulnology-client.js";
@@ -265,6 +272,125 @@ test("vulnology gate: advisory mode attaches audit without blocking rejected ver
   assert.equal(hubView?.formal_verified, false);
   assert.ok(typeof hubView?.reason === "string" && hubView.reason.includes("CWE-362"));
   assert.ok(typeof hubView?.correction_hint === "string" && hubView.correction_hint.includes('expect="safe"'));
+});
+
+test("vulnology gate metrics: records advisory/enforce verification counts, latency histogram, and platform unavailable counter", async () => {
+  await evaluateVulnologyGate({ id: "f-m1" }, [], { enabled: true, enforce: false });
+  await evaluateVulnologyGate(
+    {
+      id: "f-m2",
+      raw_json: { vulnology: { rule: "CWE-125", evidence: { in_scope: true } } },
+    },
+    [],
+    {
+      enabled: true,
+      enforce: false,
+      client: {
+        async verify() {
+          throw new Error("spawn ENOENT");
+        },
+      },
+    },
+  );
+  await evaluateVulnologyGate(
+    {
+      id: "f-m3",
+      raw_json: { vulnology: { rule: "CWE-125", evidence: { in_scope: true } } },
+    },
+    [],
+    {
+      enabled: true,
+      enforce: false,
+      client: {
+        async verify() {
+          return {
+            verdict: "proved",
+            rule: "CWE-125",
+            reportable: true,
+            lifted_parents: ["CWE-119"],
+            failed_gates: [],
+            axioms: ["propext"],
+            verified_sources: [
+              { path: "src/buf.c", sha256: "a".repeat(64), start_byte: 10, end_byte: 42, byte_count: 32 },
+            ],
+            elapsed_ms: 4.5,
+          };
+        },
+      },
+    },
+  );
+  const text = await renderMetrics();
+  assert.match(text, /deepsonar_vulnology_verifications_total\{mode="advisory",status="skipped_no_request",blocking="false"\}/);
+  assert.match(text, /deepsonar_vulnology_verifications_total\{mode="advisory",status="unavailable",blocking="false"\}/);
+  assert.match(text, /deepsonar_vulnology_verifications_total\{mode="advisory",status="proved",blocking="false"\}/);
+  assert.match(text, /deepsonar_vulnology_platform_unavailable_total [1-9]/);
+  assert.match(text, /deepsonar_vulnology_duration_seconds_count\{status="proved"\}/);
+});
+
+test("vulnology report projection: extracts audit and attaches read-only section without mutating verify_status", () => {
+  const summary = extractVulnologyReportSummary({
+    vulnology: {
+      status: "proved",
+      mode: "advisory",
+      formal_verified: true,
+      blocking: false,
+      rule: "CWE-125",
+      verdict: "proved",
+      lifted_parents: ["CWE-119"],
+      failed_gates: [],
+      axioms: ["propext"],
+      verified_sources: [
+        { path: "src/buf.c", sha256: "b".repeat(64), start_byte: 0, end_byte: 24, byte_count: 24 },
+      ],
+      elapsed_ms: 5.2,
+      reason: null,
+      correction_hint: null,
+    },
+  });
+  assert.ok(summary);
+  assert.equal(summary.status, "proved");
+  assert.deepEqual(summary.lifted_parents, ["CWE-119"]);
+  assert.equal(extractVulnologyReportSummary({ vulnology: { status: "disabled" } }), null);
+
+  const lines = renderVulnologyReportLines(summary);
+  assert.ok(lines.some((line) => line.includes("CWE-125")));
+  assert.ok(lines.some((line) => line.includes("propext")));
+  assert.ok(lines.some((line) => line.includes("条件可靠性")));
+
+  const input: FindingReportInput = {
+    scope: "finding",
+    report_version: 1,
+    frozen_at: "2026-12-13T00:00:00.000Z",
+    input_budget_chars: 20_000,
+    input_truncated: false,
+    project: { id: "p-1", name: "demo" },
+    task: { canvas_id: "c-1", title: "audit", effective_finding_protocol: null },
+    finding: {
+      id: "f-125",
+      fingerprint: "fp-125",
+      title: "Out-of-bounds read in parser",
+      severity: "high",
+      profile: "security.vulnerability",
+      category: "memory",
+      tags: [],
+      evidence_refs: [],
+      scoring: null,
+      location: "src/buf.c:10",
+      summary: "Confirmed OOB read.",
+      verify_status: "confirmed",
+      source_job_id: "j-1",
+      details: {},
+      formal_verification: summary,
+    },
+    verification_rounds: [{ attempt: 1, status: "succeeded", proposed_verdict: "confirmed", final_outcome: "confirmed", summary: "verified", error: null, created_at: "2026-12-13T00:00:00.000Z", finished_at: "2026-12-13T00:00:01.000Z" }],
+    evidence: { review: [], test: [], missing: [], omitted: { review: 0, test: 0, rounds: 0 } },
+    limitations: [],
+  };
+  const finalized = finalizeFindingReportMarkdown(input, "# Out-of-bounds read in parser\n\nFinding `f-125` confirmed.");
+  assert.match(finalized.markdown, /## Formal verification \(DeepSonar-Vulnology \/ Lean 4\)/);
+  assert.match(finalized.markdown, /src\/buf\.c/);
+  assert.equal(attachVulnologyToFindingMarkdown(finalized.markdown, summary), finalized.markdown);
+  assert.equal(input.finding.verify_status, "confirmed");
 });
 
 const ENV_BIN = (process.env.DEEPSONAR_VULNOLOGY_BIN ?? "").trim();

@@ -31,6 +31,13 @@ import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js"
 import { PLATFORM_OPERATION_IDS } from "./domains/platform-api/operations.js";
 import { controlRuntimeRejection } from "./domains/platform-api/repair.js";
 import { PersistedPlanObjective } from "./domains/plan-protocol/objective.js";
+import { ControlInputError } from "./control-input.js";
+import { projectScopedGraphDelta, type ScopedGraphDeltaSource } from "./graph-query-delta.js";
+import {
+  composeStablePrompt,
+  extractStaticPromptPrefix,
+  stableJsonStringify,
+} from "./prompt-prefix-stability.js";
 
 const ROOT = "00000000-0000-4000-8000-000000000001";
 const FACT = "00000000-0000-4000-8000-000000000002";
@@ -647,4 +654,490 @@ test("Fact 节点在 index 与 node 投影中保留来源角色以区分 explore
   assert.match(graphQuerySource, /agent_snapshot_json->>'name'.*AS source_role/);
   assert.doesNotMatch(graphSource, /SELECT[\s\S]*agent_snapshot_json\s+AS/);
   assert.doesNotMatch(graphQuerySource, /SELECT[\s\S]*agent_snapshot_json\s+AS/);
+});
+
+test("#1580 GraphQueryPayload strictly validates kind=delta and since_revision", () => {
+  assert.equal(GRAPH_QUERY_LIMITS.delta, 50);
+  const ok = GraphQueryPayload.safeParse({ kind: "delta", since_revision: "12", limit: 20 });
+  assert.equal(ok.success, true);
+
+  assert.equal(GraphQueryPayload.safeParse({ kind: "delta" }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "delta", since_revision: "-1" }).success, false);
+  assert.equal(GraphQueryPayload.safeParse({ kind: "delta", since_revision: "abc" }).success, false);
+  assert.equal(
+    GraphQueryPayload.safeParse({ kind: "delta", since_revision: "1", ids: [FACT] }).success,
+    false,
+  );
+  assert.equal(
+    GraphQueryPayload.safeParse({ kind: "overview", since_revision: "1" }).success,
+    false,
+  );
+});
+
+test("#1580 projectOverview exposes canvas_revision cursor", () => {
+  const graph = { ...fixtureGraph(), canvasRevision: "42" };
+  const overview = projectOverview(graph);
+  const first = overview.items[0] as Record<string, unknown>;
+  assert.equal(first.canvas_revision, "42");
+});
+
+test("#1580 projectScopedGraphDelta enforces scope redaction, secret stripping and referable_ids", () => {
+  const hiddenJobNodeId = id(301);
+  const source: ScopedGraphDeltaSource = {
+    canvasId: CANVAS,
+    upperRevision: "10",
+    floorRevision: "5",
+    sourceRoles: new Map([[JOB, "audit"]]),
+    rows: [
+      {
+        revision: "6",
+        entity_type: "node",
+        entity_id: FACT,
+        op: "upsert",
+        projection_json: {
+          id: FACT,
+          node_type: "fact",
+          title: "SQLi sink confirmed",
+          status: "open",
+          verification_status: "unverified",
+          job_id: JOB,
+          body_json: { description: "user input reaches query", api_key: "sk-leak-999" },
+          updated_at: "2026-12-13T00:00:00.000Z",
+        },
+      },
+      {
+        revision: "7",
+        entity_type: "node",
+        entity_id: FINDING_NODE,
+        op: "upsert",
+        projection_json: {
+          id: FINDING_NODE,
+          node_type: "finding",
+          title: "Maker secret title",
+          status: "open",
+          verification_status: "pending",
+          job_id: JOB,
+          body_json: { summary: "maker detailed guess", severity: "critical" },
+          updated_at: "2026-12-13T00:01:00.000Z",
+        },
+      },
+      {
+        revision: "8",
+        entity_type: "node",
+        entity_id: hiddenJobNodeId,
+        op: "upsert",
+        projection_json: {
+          id: hiddenJobNodeId,
+          node_type: "job",
+          title: "internal job row",
+          body_json: {},
+        },
+      },
+    ],
+    findings: [
+      {
+        id: FINDING_ID,
+        node_id: FINDING_NODE,
+        title: "Maker secret title",
+        severity: "critical",
+        verify_status: "pending",
+        disposition: "open",
+        updated_at: "2026-12-13T00:01:00.000Z",
+      },
+    ],
+  };
+
+  // Hub scope sees fact + finding (with source_role), strips job node and api_key
+  const hubDelta = projectScopedGraphDelta({ source, sinceRevision: "5", scope: "hub", limit: 20 });
+  assert.equal(hubDelta.truncated, false);
+  const hubEnvelope = hubDelta.items[0] as Record<string, unknown>;
+  assert.equal(hubEnvelope.since_revision, "5");
+  assert.equal(hubEnvelope.upper_revision, "10");
+  assert.equal(hubEnvelope.has_changes, true);
+  assert.equal(JSON.stringify(hubEnvelope).includes("sk-leak-999"), false);
+  assert.equal(JSON.stringify(hubEnvelope).includes(hiddenJobNodeId), false);
+  const hubNodes = hubEnvelope.upsert_nodes as Array<Record<string, unknown>>;
+  assert.equal(hubNodes.length, 2);
+  assert.equal(hubNodes.find((n) => n.id === FACT)?.source_role, "audit");
+  assert.deepEqual(hubDelta.referable_ids.sort(), [FACT, FINDING_NODE].sort());
+
+  // Verify scope blindly redacts maker title, summary and severity on finding nodes & findings
+  const verifyDelta = projectScopedGraphDelta({ source, sinceRevision: "5", scope: "verify", limit: 20 });
+  const verifyJson = JSON.stringify(verifyDelta);
+  assert.equal(verifyJson.includes("Maker secret title"), false);
+  assert.equal(verifyJson.includes("maker detailed guess"), false);
+  assert.equal(verifyJson.includes("critical"), false);
+  const verifyEnvelope = verifyDelta.items[0] as Record<string, unknown>;
+  const verifyFindings = verifyEnvelope.changed_findings as Array<Record<string, unknown>>;
+  assert.equal(verifyFindings[0]?.blind_redacted, true);
+
+  // Cursor gap (below floor or above upper) throws retryable ControlInputError
+  for (const badCursor of ["4", "11"]) {
+    assert.throws(
+      () => projectScopedGraphDelta({ source, sinceRevision: badCursor, scope: "hub" }),
+      (error: unknown) => {
+        assert.ok(error instanceof ControlInputError);
+        assert.equal(error.code, "graph_query_cursor_gap");
+        assert.equal(error.retryable, true);
+        return true;
+      },
+    );
+  }
+});
+
+test("#1580 executeGraphQuery kind=delta passes scope, updates projected_node_ids and accounts bytes", async () => {
+  const store = memoryStore(fixtureGraph());
+  let capturedScope: string | undefined;
+  let capturedSince: string | undefined;
+  store.loadCanvasDelta = async (_canvasId, sinceRevision, scope, limit) => {
+    capturedSince = sinceRevision;
+    capturedScope = scope;
+    return projectScopedGraphDelta({
+      source: {
+        canvasId: CANVAS,
+        upperRevision: "9",
+        floorRevision: "0",
+        rows: [
+          {
+            revision: "9",
+            entity_type: "node",
+            entity_id: FACT,
+            op: "upsert",
+            projection_json: {
+              id: FACT,
+              node_type: "fact",
+              title: "new delta fact",
+              status: "open",
+              verification_status: "verified",
+              body_json: { description: "observed" },
+            },
+          },
+        ],
+        findings: [],
+      },
+      sinceRevision,
+      scope,
+      limit,
+    });
+  };
+  const live = new Set<string>();
+  const result = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "8" },
+    scope: "hub",
+    store,
+    liveProjectedIds: live,
+  });
+  assert.equal(capturedScope, "hub");
+  assert.equal(capturedSince, "8");
+  assert.equal(result.kind, "delta");
+  assert.deepEqual(result.referable_ids, [FACT]);
+  assert.equal(live.has(FACT), true);
+  assert.deepEqual(store.snapshot().projected_node_ids, [FACT]);
+});
+
+test("#1580 stableJsonStringify and composeStablePrompt keep static prompt prefix byte-identical", () => {
+  const a = stableJsonStringify({ z: 1, a: { d: 4, b: [3, 2, 1] } });
+  const b = stableJsonStringify({ a: { b: [3, 2, 1], d: 4 }, z: 1 });
+  assert.equal(a, b);
+
+  const round1 = composeStablePrompt({
+    staticPrefix: ["## 协议\n规则固定", "## 目标\n完成审计"],
+    dynamicSuffix: ["## 画布（YAML）\ncanvas_revision: \"1\"\nnodes: []", "当轮事件：job_1 completed"],
+  });
+  const round2 = composeStablePrompt({
+    staticPrefix: ["## 协议\n规则固定", "## 目标\n完成审计"],
+    dynamicSuffix: ["## 画布（YAML）\ncanvas_revision: \"7\"\nnodes:\n  - id: f1", "当轮事件：job_2 completed"],
+  });
+  assert.equal(round1.prefixSha256, round2.prefixSha256);
+  assert.equal(round1.staticPrefix, round2.staticPrefix);
+  assert.equal(extractStaticPromptPrefix(round1.prompt).prefixSha256, round2.prefixSha256);
+  assert.notEqual(round1.prompt, round2.prompt);
+});
+
+test("#1580 P1-1 delta paginates 51 changes by delivered_revision without skipping any record and preserves cursor on byte-limit rejection", async () => {
+  const rows = Array.from({ length: 51 }, (_, idx) => {
+    const rev = idx + 1;
+    const nodeId = id(500 + rev);
+    return {
+      revision: String(rev),
+      entity_type: "node" as const,
+      entity_id: nodeId,
+      op: "upsert" as const,
+      projection_json: {
+        id: nodeId,
+        node_type: "fact",
+        title: `fact-${rev}`,
+        status: "open",
+        verification_status: "unverified",
+        body_json: { description: `observed-${rev}` },
+        updated_at: "2026-12-13T00:00:00.000Z",
+      },
+    };
+  });
+  const baseSource: ScopedGraphDeltaSource = {
+    canvasId: CANVAS,
+    upperRevision: "51",
+    floorRevision: "0",
+    rows,
+    findings: [],
+    hubDecisionRevision: "hrev:5151515151515151",
+  };
+
+  // Page 1: cap=50 delivers revisions 1..50, sets delivered_revision="50" and MUST NOT issue hub_decision_revision
+  const page1 = projectScopedGraphDelta({ source: baseSource, sinceRevision: "0", scope: "hub", limit: 50 });
+  assert.equal(page1.truncated, true);
+  assert.equal(page1.next_cursor, "50");
+  assert.equal(page1.omitted.changes, 1);
+  assert.equal(page1.hub_decision_revision, undefined);
+  const env1 = page1.items[0] as Record<string, unknown>;
+  assert.equal(env1.delivered_revision, "50");
+  assert.equal(env1.upper_revision, "51");
+  assert.equal(env1.has_more, true);
+  assert.equal(env1.resync_required, false);
+  const page1Nodes = env1.upsert_nodes as Array<Record<string, unknown>>;
+  assert.equal(page1Nodes.length, 50);
+
+  // Page 2: resume from delivered_revision="50" receives the 51st record and NOW issues the same-snapshot HREV
+  const page2Source: ScopedGraphDeltaSource = {
+    ...baseSource,
+    rows: rows.filter((r) => BigInt(r.revision) > 50n),
+  };
+  const page2 = projectScopedGraphDelta({ source: page2Source, sinceRevision: "50", scope: "hub", limit: 50 });
+  assert.equal(page2.truncated, false);
+  assert.equal(page2.next_cursor, undefined);
+  assert.equal(page2.hub_decision_revision, "hrev:5151515151515151");
+  const env2 = page2.items[0] as Record<string, unknown>;
+  assert.equal(env2.delivered_revision, "51");
+  assert.equal(env2.has_more, false);
+  const page2Nodes = env2.upsert_nodes as Array<Record<string, unknown>>;
+  assert.equal(page2Nodes.length, 1);
+  const combinedIds = new Set([...page1Nodes, ...page2Nodes].map((n) => String(n.id)));
+  assert.equal(combinedIds.size, 51);
+
+  // Through executeGraphQuery: incomplete page1 and resync_required MUST NOT emit HREV or fall back to loadHubDecisionRevision
+  const pagingStore = memoryStore(fixtureGraph());
+  pagingStore.loadCanvas = async () => {
+    throw new Error("delta must never call loadCanvas");
+  };
+  pagingStore.loadHubDecisionRevision = async () => {
+    throw new Error("delta must never fall back to out-of-snapshot loadHubDecisionRevision");
+  };
+  pagingStore.loadCanvasDelta = async (_canvasId, sinceRevision, scope, limit) => {
+    if (sinceRevision === "99") {
+      return projectScopedGraphDelta({
+        source: {
+          canvasId: CANVAS,
+          upperRevision: "99",
+          floorRevision: "0",
+          sinceChangedAt: "2026-12-13T00:00:00.000Z",
+          rows: [],
+          findings: [
+            {
+              id: id(801),
+              node_id: id(901),
+              title: "f1",
+              severity: "high",
+              verify_status: "pending",
+              disposition: "open",
+              updated_at: "2026-12-13T00:01:00.000Z",
+            },
+            {
+              id: id(802),
+              node_id: id(902),
+              title: "f2",
+              severity: "high",
+              verify_status: "pending",
+              disposition: "open",
+              updated_at: "2026-12-13T00:02:00.000Z",
+            },
+          ],
+          hubDecisionRevision: "hrev:9999999999999999",
+        },
+        sinceRevision: "99",
+        scope,
+        limit,
+      });
+    }
+    return projectScopedGraphDelta({
+      source: sinceRevision === "50" ? page2Source : baseSource,
+      sinceRevision,
+      scope,
+      limit,
+    });
+  };
+  const qPage1 = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "0", limit: 50 },
+    scope: "hub",
+    store: pagingStore,
+  });
+  assert.equal(qPage1.hub_decision_revision, undefined);
+  assert.equal(qPage1.next_cursor, "50");
+
+  const qResync = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "99", limit: 1 },
+    scope: "hub",
+    store: pagingStore,
+  });
+  assert.equal((qResync.items[0] as Record<string, unknown>).resync_required, true);
+  assert.equal(qResync.hub_decision_revision, undefined);
+
+  const qPage2 = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "50", limit: 50 },
+    scope: "hub",
+    store: pagingStore,
+  });
+  assert.equal(qPage2.hub_decision_revision, "hrev:5151515151515151");
+
+  // Oversized byte payload rejects before authorizing referable_ids or persisting counters
+  const oversizedStore = memoryStore(fixtureGraph());
+  const live = new Set<string>();
+  let saveCalls = 0;
+  const origSave = oversizedStore.saveState;
+  oversizedStore.saveState = async (...args) => {
+    saveCalls += 1;
+    await origSave(...args);
+  };
+  oversizedStore.loadCanvas = async () => {
+    throw new Error("delta must never call loadCanvas");
+  };
+  oversizedStore.loadCanvasDelta = async () => ({
+    items: [{ since_revision: "0", delivered_revision: "1", huge: "界".repeat(200_000) }],
+    truncated: false,
+    omitted: {},
+    referable_ids: [FACT],
+    hub_decision_revision: "hrev:1111111111111111",
+  });
+  await assert.rejects(
+    () =>
+      executeGraphQuery({
+        jobId: JOB,
+        canvasId: CANVAS,
+        payload: { kind: "delta", since_revision: "0" },
+        scope: "hub",
+        store: oversizedStore,
+        liveProjectedIds: live,
+      }),
+    (error: unknown) =>
+      error instanceof PlatformRuntimeHandlerError &&
+      error.rejection?.statusCode === 422 &&
+      error.rejection?.errorCode === "graph_query_response_too_large",
+  );
+  assert.equal(saveCalls, 0);
+  assert.equal(live.size, 0);
+});
+
+test("#1580 P1-2 delta surfaces human disposition changes via meta row and updated_at fallback", () => {
+  const metaSource: ScopedGraphDeltaSource = {
+    canvasId: CANVAS,
+    upperRevision: "11",
+    floorRevision: "0",
+    rows: [
+      {
+        revision: "11",
+        entity_type: "meta",
+        entity_id: FINDING_ID,
+        op: "upsert",
+        projection_json: {
+          kind: "finding_disposition",
+          finding_id: FINDING_ID,
+          node_id: FINDING_NODE,
+          disposition: "rejected_fp",
+          verify_status: "pending",
+        },
+      },
+    ],
+    findings: [
+      {
+        id: FINDING_ID,
+        node_id: FINDING_NODE,
+        title: "sample finding",
+        severity: "high",
+        verify_status: "pending",
+        disposition: "rejected_fp",
+        updated_at: "2026-12-13T01:00:00.000Z",
+      },
+    ],
+  };
+  const fromMeta = projectScopedGraphDelta({ source: metaSource, sinceRevision: "10", scope: "hub" });
+  const envMeta = fromMeta.items[0] as Record<string, unknown>;
+  assert.equal(envMeta.has_changes, true);
+  assert.equal(envMeta.delivered_revision, "11");
+  const metaFindings = envMeta.changed_findings as Array<Record<string, unknown>>;
+  assert.equal(metaFindings.length, 1);
+  assert.equal(metaFindings[0]?.disposition, "rejected_fp");
+
+  // Even without a meta row, updated_at > sinceChangedAt fallback surfaces disposition change
+  const fallbackSource: ScopedGraphDeltaSource = {
+    canvasId: CANVAS,
+    upperRevision: "10",
+    floorRevision: "0",
+    sinceChangedAt: "2026-12-13T00:30:00.000Z",
+    rows: [],
+    findings: metaSource.findings,
+  };
+  const fromFallback = projectScopedGraphDelta({ source: fallbackSource, sinceRevision: "10", scope: "hub" });
+  const envFallback = fromFallback.items[0] as Record<string, unknown>;
+  assert.equal(envFallback.has_changes, true);
+  assert.equal((envFallback.changed_findings as Array<Record<string, unknown>>)[0]?.disposition, "rejected_fp");
+});
+
+test("#1580 P1-3 delta skips full loadCanvas and binds hub_decision_revision to the same snapshot", async () => {
+  const store = memoryStore(fixtureGraph());
+  let externalLiveHrev = "hrev:snap111111111111";
+  store.loadCanvas = async () => {
+    throw new Error("kind=delta must never invoke full loadCanvas");
+  };
+  store.loadHubDecisionRevision = async () => externalLiveHrev;
+  store.loadCanvasDelta = async (_canvasId, sinceRevision, scope, limit) => {
+    const projected = projectScopedGraphDelta({
+      source: {
+        canvasId: CANVAS,
+        upperRevision: "5",
+        floorRevision: "0",
+        hubDecisionRevision: "hrev:snap111111111111",
+        rows: [
+          {
+            revision: "5",
+            entity_type: "node",
+            entity_id: FACT,
+            op: "upsert",
+            projection_json: {
+              id: FACT,
+              node_type: "fact",
+              title: "snap1 fact",
+              status: "open",
+              body_json: { description: "captured at snap1" },
+            },
+          },
+        ],
+        findings: [],
+      },
+      sinceRevision,
+      scope,
+      limit,
+    });
+    // Simulate a concurrent write advancing the external HREV immediately after snapshot read
+    externalLiveHrev = "hrev:snap222222222222";
+    return projected;
+  };
+  const result = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "4" },
+    scope: "hub",
+    store,
+  });
+  assert.equal(
+    result.hub_decision_revision,
+    "hrev:snap111111111111",
+    "delta must return the HREV captured in the same snapshot rather than a later concurrent HREV",
+  );
 });

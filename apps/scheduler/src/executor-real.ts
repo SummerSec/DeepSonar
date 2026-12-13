@@ -32,6 +32,7 @@ import { sql } from "./db.js";
 import { completionRecoveryInstruction } from "./completion-recovery-instruction.js";
 import { validateCompletionRecoveryDecision } from "./domains/job-attempt/recovery.js";
 import { buildGraphSnapshot, parseHubDecisionPayload, type GraphScope, type HubDecision } from "./graph.js";
+import { composeStablePrompt } from "./prompt-prefix-stability.js";
 import { executeGraphQuery, seedGraphQueryProjectedIds } from "./graph-query.js";
 import { executeAgentListCoverageFrontier, executeAgentUpsertCoverageItems } from "./domains/coverage-frontier/runtime-bridge.js";
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
@@ -925,28 +926,26 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
   let initialInput: string;
   if (isHub) {
     if (!graph) throw new Error("hub_reason job 缺 canvas_id，无法读图");
-    initialInput = `任务内容：
-${taskGoal}
-
-下面注入的画布 YAML 是启动时的初始投影，不保证包含本轮最新状态。每次 Worker、Verify、人工消息或其他画布增量到达后，先调用 graph_query({kind:"overview"}) 获取最新概况，再按需用 index、findings、intents、node、edges、evidence 查询细节。complete、补证和新 intent 必须以最新查询结果为准；from 只能引用本 Job 已通过注入或 graph_query 返回的 referable_ids。
+    const hubStaticPrefix = [
+      `普通 Hub 任务没有 plan_objective 声明，当前没有活动 Plan，且不存在历史显式 Plan owner 时，走普通 Hub 路径：按当前任务使用 submit_hub_decision 提交 complete 或 intents。不要仅为满足 Plan v2 指令而调用 plan_objective，也不得仅因 plan_objective 缺失而停止或 request_human。只有当前任务声明了 plan_objective、存在活动 Plan 上下文或历史显式 Plan owner 时，才适用以下执行型 Plan v2 要求。\n\nPlan v2 first submit requirement: before any v2 submit_plan, call graph_query({kind:"plan_objective"}) and require a truncated=false response whose items[0] is the complete current user objective tuple. Submit plan.v=2; copy items[0].objective_id into plan.objective_id and revision.objective_id, copy items[0].revision into plan.objective_revision and revision.expected_objective_revision, and copy goal, completion, and budget unchanged into plan. The objective v=1, input_sha256, status, and updated_at are read metadata, not v2 Plan fields. If the read is unavailable, invalid, incomplete, has an invalid status, or the graph-query budget is too small, stop or request_human for that explicit Plan context; do not fall back to ordinary intents or guess, weaken, or replace the user objective. The YAML plan_objective value is only a bounded read handle, not the complete tuple.`,
+      `任务内容：\n${taskGoal}`,
+      `下面注入的画布 YAML 是启动时的初始投影，不保证包含本轮最新状态。每次 Worker、Verify、人工消息或其他画布增量到达后，先调用 graph_query({kind:"overview"}) 获取最新概况（或携带已知 canvas_revision 调用 graph_query({kind:"delta",since_revision:"<rev>"}) 只读增量新息），再按需用 index、findings、intents、node、edges、evidence 查询细节。complete、补证和新 intent 必须以最新查询结果为准；from 只能引用本 Job 已通过注入或 graph_query 返回的 referable_ids。
 读取任务画布并判断目标是否达成；未达成时先调用 list_available_roles 查询本 Job 可派发角色，再自行选择角色并为每个 Worker 编写完整、自包含的 prompt。每个 prompt 还必须明确该 Worker 对目标材料是只读还是允许修改；允许修改时写明文件范围、修改目的、验证命令和边界，未明确授权不得修改目标。若需要为某个 Worker 临时调整角色业务提示词，可在该 intent 添加 role_prompt；它只冻结到新 Job，不会修改持久化 RoleConfig。
 每个 intent 可按本轮目标需要附加可选字段 agent_cli / provider / model_ref / pi_extension_ids 选择 Agent CLI、Provider 插件、模型与已注册 Pi 扩展：先分别调用 list_available_agent_clis 与 list_available_providers，原样使用返回的 agent_cli / provider / models.model_id（禁止提交 credential/account UUID）；需要能力约束时附加 model_requirements（如 min_context_window、require_tools、reasoning_effort），Scheduler 在项目授权目录内解析凭据并在冻结前再次校验。与 runtime_image_key 在项目已启用集合内可自由组合；省略时平台用项目软缺省解析。并发以 Provider 配额为准。不得提案未启用目录外的值。
 Skill/模块源：业务 Skill 不会因 RoleConfig modules_json 为空而自动注入。Agent/Worker 需要能力时自行调用 list_available_skills/search_skills，再用返回的 selector/content_hash 调用 pull_skill；Hub 不需要预先把 Skill 写进 Intent。list_available_skill_sources 只用于查看平台 trusted+enabled 源摘要。
-每个 intent 可按本轮目标需要附加可选字段 runtime_image_key 选择运行镜像：需要非缺省工具链时必须先调用 list_available_runtime_images，按返回条目的 purpose、capabilities、selection_hints、tool_summary、not_included 匹配任务（APK/移动端→mobile，Chromium/CDP→chrome-test，hdc/OpenHarmony 设备→openharmony-test，多语言动态 PoC→kali-minimal 等），再原样复制 image_key；同时核对 compatible_agent_clis 覆盖本轮角色 CLI 且 readiness=ready。禁止凭记忆猜测 image_key。省略该字段时平台按角色缺省镜像解析。不得填写目录之外的 key、OCI 地址或 digest，也不得提案 preparing/unavailable/error 的条目。
-
-画布（YAML）：
-${graph.yaml}
-
-  约束：最多 ${rules.maxIntentsPerDecision} 个意图；不要重复开放或已完成意图；from 只能引用当前 YAML 中 root_id/fact/finding 对应的 UUID 值（不要填写字段名 root_id、别名或占位符）。
+每个 intent 可按本轮目标需要附加可选字段 runtime_image_key 选择运行镜像：需要非缺省工具链时必须先调用 list_available_runtime_images，按返回条目的 purpose、capabilities、selection_hints、tool_summary、not_included 匹配任务（APK/移动端→mobile，Chromium/CDP→chrome-test，hdc/OpenHarmony 设备→openharmony-test，多语言动态 PoC→kali-minimal 等），再原样复制 image_key；同时核对 compatible_agent_clis 覆盖本轮角色 CLI 且 readiness=ready。禁止凭记忆猜测 image_key。省略该字段时平台按角色缺省镜像解析。不得填写目录之外的 key、OCI 地址或 digest，也不得提案 preparing/unavailable/error 的条目。`,
+      `约束：最多 ${rules.maxIntentsPerDecision} 个意图；不要重复开放或已完成意图；from 只能引用当前 YAML 中 root_id/fact/finding 对应的 UUID 值（不要填写字段名 root_id、别名或占位符）。
 role 只能原样使用 list_available_roles 本轮返回的 name；不得使用记忆、固定清单或猜测的角色，不得派发 system/hub 角色。
 runtime_image_key 只能原样使用 list_available_runtime_images 本轮返回且 readiness=ready 的 image_key，且须与该角色 CLI 兼容；目录之外或 CLI 不兼容会 invalid_runtime_image，未就绪会 runtime_image_not_ready。
 任务出网策略：${allowEgress ? "本任务允许访问外部网络（Hub 与 Worker 相同）" : "本任务禁止访问模型网关之外的网络（Hub 与 Worker 相同）"}。
 Hub 以读图与下发 prompt 为主；Worker 收到 prompt 后在 /workspace 内自行决定是否以及如何获取代码、网页、制品或其他证据。
-人工提问必须可行动：request_human 除 reason 和 subject 外必须提交 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。先说明问题、影响及具体决定，再逐项说明用户要准备什么、在哪里操作、怎样回复、拒绝或暂不提供时的选择，以及回复后的业务计划。只引用已核实的安全配置位置，未知时明确说明；凭据不得贴入聊天或附件，不得捏造配置入口。回复不扩权、不等于 ACK 或完成，恢复仍受原权限、预算、期限和效果准入；平台可对账故障不能伪装成业务决策。`;
-    initialInput = `普通 Hub 任务没有 plan_objective 声明，当前没有活动 Plan，且不存在历史显式 Plan owner 时，走普通 Hub 路径：按当前任务使用 submit_hub_decision 提交 complete 或 intents。不要仅为满足 Plan v2 指令而调用 plan_objective，也不得仅因 plan_objective 缺失而停止或 request_human。只有当前任务声明了 plan_objective、存在活动 Plan 上下文或历史显式 Plan owner 时，才适用以下执行型 Plan v2 要求。\n\nPlan v2 first submit requirement: before any v2 submit_plan, call graph_query({kind:"plan_objective"}) and require a truncated=false response whose items[0] is the complete current user objective tuple. Submit plan.v=2; copy items[0].objective_id into plan.objective_id and revision.objective_id, copy items[0].revision into plan.objective_revision and revision.expected_objective_revision, and copy goal, completion, and budget unchanged into plan. The objective v=1, input_sha256, status, and updated_at are read metadata, not v2 Plan fields. If the read is unavailable, invalid, incomplete, has an invalid status, or the graph-query budget is too small, stop or request_human for that explicit Plan context; do not fall back to ordinary intents or guess, weaken, or replace the user objective. The YAML plan_objective value is only a bounded read handle, not the complete tuple.\n\n${initialInput}`;
-    if (taskTarget.kind === "compose") {
-      initialInput += `\n\n${composeHubInstruction()}`;
-    }
+人工提问必须可行动：request_human 除 reason 和 subject 外必须提交 guidance.question、guidance.required_action、guidance.reply_instructions、guidance.after_reply。先说明问题、影响及具体决定，再逐项说明用户要准备什么、在哪里操作、怎样回复、拒绝或暂不提供时的选择，以及回复后的业务计划。只引用已核实的安全配置位置，未知时明确说明；凭据不得贴入聊天或附件，不得捏造配置入口。回复不扩权、不等于 ACK 或完成，恢复仍受原权限、预算、期限和效果准入；平台可对账故障不能伪装成业务决策。`,
+      ...(taskTarget.kind === "compose" ? [composeHubInstruction()] : []),
+    ];
+    initialInput = composeStablePrompt({
+      staticPrefix: hubStaticPrefix,
+      dynamicSuffix: [`画布（YAML）：\n${graph.yaml}`],
+    }).prompt;
     const trigger = payload.trigger as {
       kind?: string;
       finding_id?: string;
@@ -1665,6 +1664,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
         jobId,
         canvasId: context.canvasId ?? canvasId,
         payload: context.input,
+        scope: graphScope ?? "agent",
         liveProjectedIds: hubProjectedIds,
       }) };
     }

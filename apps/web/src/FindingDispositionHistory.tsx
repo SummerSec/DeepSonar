@@ -1,5 +1,6 @@
 import { Link } from "react-router-dom";
 import type { DispositionHistoryEntry } from "./api";
+import { AuditTimelineList } from "./components/interactions/AuditTimelineList";
 import { DISPOSITION_OPTIONS, formatTime } from "./ui";
 
 /**
@@ -14,32 +15,43 @@ export function FindingDispositionHistory({ history, projectId }: {
 }) {
   if (!history || history.length === 0) return null;
   return (
-    <div className="mt-3 space-y-2 border-t border-zinc-200 pt-2 text-[11px] leading-4">
-      <p className="font-medium text-zinc-600">逐次人工处置</p>
-      {history.map((entry, index) => (
-        <div key={`${entry.at ?? index}-${index}`} className="space-y-1">
-          <p className="text-zinc-600">
-            {DISPOSITION_OPTIONS.find((option) => option.value === entry.disposition)?.label ?? entry.disposition}
-            {entry.by ? ` · ${entry.by}` : ""}
-            {entry.at ? ` 于 ${formatTime(entry.at)}` : ""}
-          </p>
-          {entry.note && <p className="whitespace-pre-wrap text-zinc-500">{entry.note}</p>}
-          {entry.evidence.length > 0 && (
-            <ul className="space-y-1">
-              {entry.evidence.map((item) => (
-                <li key={item.evidence_id} className="text-zinc-500">
-                  {item.canvas_id ? (
-                    <Link to={`/projects/${projectId}/tasks/${item.canvas_id}`} className="underline">
-                      {item.statement ?? item.evidence_id}
-                    </Link>
-                  ) : (item.statement ?? item.evidence_id)}
-                  <span className="text-zinc-400"> · {item.kind}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      ))}
+    <div className="mt-3 space-y-2 border-t border-[var(--line)] pt-3 text-[11px] leading-4">
+      <p className="font-medium text-[var(--muted)]">逐次人工处置</p>
+      <AuditTimelineList
+        ariaLabel="人工处置审计时间轴"
+        items={history.map((entry, index) => {
+          const label = DISPOSITION_OPTIONS.find((option) => option.value === entry.disposition)?.label ?? entry.disposition;
+          const hasDetails = Boolean(entry.note || entry.evidence.length > 0);
+          return {
+            id: `${entry.at ?? index}-${index}`,
+            title: label,
+            actor: entry.by ?? undefined,
+            timestamp: entry.at ? formatTime(entry.at) : undefined,
+            summary: entry.note ?? (entry.evidence.length > 0 ? `附加 ${entry.evidence.length} 条证据` : undefined),
+            dotColor: entry.disposition === "confirmed_vuln" ? "var(--badge-failed)" : entry.disposition === "rejected_fp" ? "var(--badge-pending)" : "var(--accent)",
+            defaultOpen: index === 0 && hasDetails,
+            details: hasDetails ? (
+              <div className="space-y-2">
+                {entry.note && <p className="whitespace-pre-wrap text-[12px] text-[var(--text)]">{entry.note}</p>}
+                {entry.evidence.length > 0 && (
+                  <ul className="space-y-1">
+                    {entry.evidence.map((item) => (
+                      <li key={item.evidence_id} className="text-[var(--muted)]">
+                        {item.canvas_id ? (
+                          <Link to={`/projects/${projectId}/tasks/${item.canvas_id}`} className="text-[var(--accent)] underline">
+                            {item.statement ?? item.evidence_id}
+                          </Link>
+                        ) : (item.statement ?? item.evidence_id)}
+                        <span className="opacity-75"> · {item.kind}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            ) : undefined,
+          };
+        })}
+      />
     </div>
   );
 }

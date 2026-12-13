@@ -6,6 +6,7 @@ import { useAuth } from "./auth";
 import { formatTrendDay } from "./dashboard-overview";
 import { humanInterventionUiPrefUserKey } from "./human-messages";
 import { formatTokenCount } from "./session-viewer/parseAgentSession";
+import { SegmentedBar } from "./components/interactions/SegmentedBar";
 import {
   USAGE_PERIOD_OPTIONS,
   defaultCustomRange,
@@ -30,19 +31,39 @@ type TokenRow = {
 export function JobUsageLedgerView({ usage }: { usage: readonly JobUsageSummary[] }) {
   if (!usage.length) return null;
   return (
-    <section aria-label="模型用量账本" className="space-y-2 font-mono text-[11px] text-zinc-400">
+    <section aria-label="模型用量账本" className="space-y-3 font-mono text-[11px] text-zinc-400">
       {(["main", "observational_memory"] as const).map((workload) => {
         const rows = usage.filter((row) => (row.workload ?? "main") === workload);
         const sum = (key: Exclude<keyof TokenRow, "requests">) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
+        const inputTokens = sum("input_tokens");
+        const outputTokens = sum("output_tokens");
+        const cacheRead = sum("cache_read_input_tokens");
+        const cacheWrite = sum("cache_creation_input_tokens");
+        const totalTokens = sum("total_tokens");
         const unknown = rows.filter((row) => row.settlement_status !== "settled").length;
         return (
-          <p key={workload}>
-            <span className="text-zinc-300">{workload === "main" ? "主任务" : "记忆后台"}：</span>
-            {rows.length} 次 · 输入 {formatTokenCount(sum("input_tokens"))} / 输出 {formatTokenCount(sum("output_tokens"))}
-            {" · "}缓存读/写 {formatTokenCount(sum("cache_read_input_tokens"))}/{formatTokenCount(sum("cache_creation_input_tokens"))}
-            {" · "}合计 {formatTokenCount(sum("total_tokens"))}
-            {unknown > 0 && <span className="ml-2 text-amber-300">用量待对账 {unknown} 条</span>}
-          </p>
+          <div key={workload} className="space-y-2">
+            <p>
+              <span className="text-zinc-300">{workload === "main" ? "主任务" : "记忆后台"}：</span>
+              {rows.length} 次 · 输入 {formatTokenCount(inputTokens)} / 输出 {formatTokenCount(outputTokens)}
+              {" · "}缓存读/写 {formatTokenCount(cacheRead)}/{formatTokenCount(cacheWrite)}
+              {" · "}合计 {formatTokenCount(totalTokens)}
+              {unknown > 0 && <span className="ml-2 text-amber-300">用量待对账 {unknown} 条</span>}
+            </p>
+            {rows.length > 0 && (
+              <SegmentedBar
+                title={workload === "main" ? "主任务用量占比" : "记忆后台用量占比"}
+                summary={`${rows.length} 次请求 · 合计 ${formatTokenCount(totalTokens)} tokens`}
+                warningNote={unknown > 0 ? `用量待对账 ${unknown} 条` : null}
+                segments={[
+                  { key: "input", label: "输入", value: inputTokens, displayValue: formatTokenCount(inputTokens), color: "var(--accent)" },
+                  { key: "output", label: "输出", value: outputTokens, displayValue: formatTokenCount(outputTokens), color: "var(--badge-success)" },
+                  { key: "cache_read", label: "缓存读", value: cacheRead, displayValue: formatTokenCount(cacheRead), color: "var(--badge-running)" },
+                  { key: "cache_write", label: "缓存写", value: cacheWrite, displayValue: formatTokenCount(cacheWrite), color: "var(--badge-warn)" },
+                ]}
+              />
+            )}
+          </div>
         );
       })}
       <details>
@@ -214,6 +235,23 @@ export function UsageLedgerBoard({
                     ? ` · unknown ${usage.totals.unknown} · 未上报 ${usage.totals.not_reported}`
                     : ""}
                 </p>
+                <div className="my-3">
+                  <SegmentedBar
+                    title="Token 构成占比"
+                    summary={`合计 ${formatTokenCount(usage.totals.total_tokens)} · 缓存命中率 ${formatCacheHitRate(usage.totals.cache_read_input_tokens ?? 0, usage.totals.cache_creation_input_tokens ?? 0)}`}
+                    warningNote={
+                      usage.totals.unknown || usage.totals.not_reported
+                        ? `待对账 ${usage.totals.unknown} · 未上报 ${usage.totals.not_reported}`
+                        : null
+                    }
+                    segments={[
+                      { key: "input", label: "输入", value: usage.totals.input_tokens, displayValue: formatTokenCount(usage.totals.input_tokens), color: "var(--accent)" },
+                      { key: "output", label: "输出", value: usage.totals.output_tokens, displayValue: formatTokenCount(usage.totals.output_tokens), color: "var(--badge-success)" },
+                      { key: "cache_read", label: "缓存读", value: usage.totals.cache_read_input_tokens ?? 0, displayValue: formatTokenCount(usage.totals.cache_read_input_tokens ?? 0), color: "var(--badge-running)" },
+                      { key: "cache_write", label: "缓存写", value: usage.totals.cache_creation_input_tokens ?? 0, displayValue: formatTokenCount(usage.totals.cache_creation_input_tokens ?? 0), color: "var(--badge-warn)" },
+                    ]}
+                  />
+                </div>
 
                 {usageEmpty(usage) ? (
                   <p className="usage-ledger__empty">该时间范围内没有 Gateway 用量行。</p>

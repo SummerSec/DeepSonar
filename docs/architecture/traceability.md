@@ -1,7 +1,7 @@
 # DeepSonar 需求追溯矩阵
 
 > 状态：**as-built + 追溯登记**。#871/#873/#874 的当前修复接线与历史验收分开；每行把规格编号接到视图、ADR、代码和可复验入口，测试命令不表示本次已执行通过。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 > **历史验收范围（v0.6.3，2026-11-01）**：当时暂缓的独立人工标注、隔离调参与留出验证、宿主外部证据认证、当前证书、CAS 晋升和强关系发布，不构成后续版本的豁免。质量保持 `unknown` / `not_evaluated`，强关系保持 `published=false`。工程检查不能代替独立质量验收。见[验收边界](../../AGENTS.md#豁免范围)。
 
 矩阵首列是规格正文中定义的裸 ID，每个 ID 只出现一行。架构视图和 ADR 使用当前架构目录中的相对链接；代码入口直接复用规格正文来源；验收列复用同一编号的真实测试入口或人工核查。测试命令是入口，不代表当前文档同步重新执行或真实沙箱试验通过。
@@ -86,6 +86,7 @@ FR-JOB-005 与 FR-JOB-014 的原生只读续做见[管理创建入口](../../app
 | FR-VERIFY-003 | [运行时视图](06-runtime-view.md)；[数据架构](08-data-architecture.md) | [ADR-0004](adr/0004-fact-and-finding-verification.md) | [Verify gate resolver](../../apps/scheduler/src/verify-fact-gate.ts) | `pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:verify-eligibility`。 |
 | FR-VERIFY-004 | [运行时视图](06-runtime-view.md)；[数据架构](08-data-architecture.md) | [ADR-0004](adr/0004-fact-and-finding-verification.md) | [Verify routes](../../apps/scheduler/src/domains/finding-verification/routes.ts) | `pnpm ci:unit:dispatch-limits`、`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:verify-eligibility`、`pnpm ci:unit:bounded-contexts`。 |
 | FR-VERIFY-005 | [质量属性](04-quality-attributes.md)；[运行时视图](06-runtime-view.md#verify-补证无进展开关1133) | [ADR-0004](adr/0004-fact-and-finding-verification.md) | [Fact-first follow-up](../../apps/scheduler/src/verify-fact-gate.ts)；[Verify close](../../apps/scheduler/src/verify.ts)；[Operator decision](../../apps/scheduler/src/domains/finding-verification/operator-verification.ts) | `pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:convergence-recovery`、`pnpm ci:integration:verify-eligibility`（真实 closeVerifyRound/SQL 覆盖 maxNoProgressRounds=0 关闭与正值固定阈值 2）、`pnpm ci:unit:web-facts`。#1133 以对应提交的 CI 记录为准。 |
+| FR-VERIFY-007 | [部署视图](07-deployment-view.md#scheduler-内置-vulnology-运行基线1581)；[风险与技术债](12-risks-and-tech-debt.md#33-可冻结的安全漏洞证明契约与形式化验证边界578--1553--1581) | [ADR-0004](adr/0004-fact-and-finding-verification.md) | [Vulnology client](../../apps/scheduler/src/vulnology-client.ts)；[Vulnology gate](../../apps/scheduler/src/vulnology-gate.ts)；[Report projection](../../apps/scheduler/src/vulnology-report-projection.ts)；[FindingVulnologyPanel](../../apps/web/src/FindingVulnologyPanel.tsx)；[Dockerfile.scheduler](../../deploy/Dockerfile.scheduler) | `pnpm ci:unit:verify-eligibility`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:control-plane-platforms`、`pnpm ci:unit:docs-freshness`。 |
 | FR-RSCH-001 | [构件视图](05-building-blocks.md) | [ADR-0004](adr/0004-fact-and-finding-verification.md) | [Research policy](../../apps/scheduler/src/domains/finding-research/policy.ts) | `pnpm ci:unit:finding-research`、`pnpm ci:integration:finding-research`。 |
 | FR-RSCH-002 | [质量属性](04-quality-attributes.md)；[数据架构](08-data-architecture.md) | [ADR-0004](adr/0004-fact-and-finding-verification.md) | [Research ranking](../../apps/scheduler/src/domains/finding-research/policy.ts) | `pnpm ci:unit:finding-research`、`pnpm ci:integration:finding-research`。 |
 | FR-RSCH-003 | [运行时视图](06-runtime-view.md)；[数据架构](08-data-architecture.md) | [ADR-0004](adr/0004-fact-and-finding-verification.md) | [Research best effort](../../apps/scheduler/src/domains/finding-research/application.ts) | `pnpm ci:unit:finding-research`、`pnpm ci:integration:finding-research`、`pnpm ci:unit:bounded-contexts`。 |

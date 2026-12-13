@@ -27,6 +27,12 @@ import {
 } from "./graph.js";
 import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 import { computeHubDecisionRevision } from "./domains/hub-orchestration/decision-revision.js";
+import type { GraphScope } from "./graph.js";
+import {
+  loadCanvasDeltaForGraphQuery,
+  projectScopedGraphDelta,
+  type ScopedGraphDeltaProjection,
+} from "./graph-query-delta.js";
 
 /** Immutable transport/projection boundary, independent of opt-in cumulative quotas. */
 export const GRAPH_QUERY_MAX_RESPONSE_BYTES = 512_000;
@@ -117,6 +123,8 @@ type VisibleFinding = {
 
 export interface CanvasGraph {
   canvasId: string;
+  canvasRevision?: string;
+  hubDecisionRevision?: string;
   goal: string;
   target: Record<string, unknown>;
   promptTarget: Record<string, unknown>;
@@ -135,8 +143,9 @@ export interface GraphQueryStore {
     next_cursor?: string;
   }>;
   loadPlanGap?(jobId:string,canvasId:string,input:GraphQueryInput):Promise<ReturnType<typeof projectKind> & {plan_read:PlanReadProof}>;
+  loadCanvasDelta?(canvasId: string, sinceRevision: string, scope: GraphScope, limit: number, excludeJobId?: string | null): Promise<ScopedGraphDeltaProjection>;
   loadHubDecisionRevision?(canvasId: string, excludeJobId?: string | null): Promise<string>;
-  loadCanvas(canvasId: string): Promise<CanvasGraph>;
+  loadCanvas(canvasId: string, excludeJobId?: string | null): Promise<CanvasGraph>;
   loadState(jobId: string): Promise<GraphQueryState>;
   saveState(jobId: string, state: GraphQueryState): Promise<void>;
 }
@@ -200,85 +209,94 @@ function parseState(payload: unknown): GraphQueryState {
   };
 }
 
-export async function loadCanvasGraph(canvasId: string): Promise<CanvasGraph> {
-  const [canvas] = await sql`
-    SELECT title, target_json FROM canvases WHERE id = ${canvasId}`;
-  const nodes = (await sql`
-    SELECT n.id, n.node_type, n.title, n.body_json, n.status, n.verification_status, n.job_id, n.created_at,
-           COALESCE(NULLIF(BTRIM(j.agent_snapshot_json->>'name'), ''), NULLIF(BTRIM(j.type), '')) AS source_role
-    FROM canvas_nodes n
-    LEFT JOIN jobs j ON j.id = n.job_id
-    WHERE n.canvas_id = ${canvasId}
-    ORDER BY n.created_at, n.id`) as CanvasNode[];
-  const edges = (await sql`
-    SELECT from_node_id, to_node_id, edge_type
-    FROM canvas_edges WHERE canvas_id = ${canvasId}`) as CanvasEdge[];
-  const findingRows = await sql`
-    SELECT f.id, f.node_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
-    FROM findings f
-    JOIN jobs j ON j.id = f.job_id
-    WHERE j.canvas_id = ${canvasId}`;
-  const imported: VisibleFinding[] = nodes
-    .filter((node) => {
-      const body = asRecord(node.body_json);
-      return node.node_type === "finding" && body.origin === "seed" && body.imported === true;
-    })
-    .map((node) => {
-      const body = asRecord(node.body_json);
-      return {
-        id: String(body.finding_id ?? ""),
-        node_id: String(node.id),
-        title: node.title,
-        severity: body.severity ?? null,
-        location: body.location ?? null,
-        summary: body.summary ?? null,
-        verify_status: String(body.frozen_verify_status ?? body.verify_status ?? "pending"),
-        imported: true,
-        evidence_refs: body.evidence_refs ?? body.artifact_refs ?? body.evidence_refs_json,
-      };
-    });
-  const findings: VisibleFinding[] = [
-    ...findingRows.map((finding) => ({
-      id: String(finding.id),
-      node_id: String(finding.node_id),
-      title: finding.title,
-      severity: finding.severity,
-      location: finding.location,
-      summary: finding.summary,
-      verify_status: finding.verify_status,
-      imported: false,
-      evidence_refs: finding.evidence_refs_json,
-    })),
-    ...imported,
-  ];
-  const findingIds = findings.flatMap((finding) => (finding.imported ? [] : [finding.id]));
-  const verificationSummaries = await findingVerificationSummaries(sql, findingIds);
-  const target = asRecord(canvas?.target_json);
-  const currentObjective = readPersistedPlanObjective(target);
-  return {
-    canvasId,
-    goal: String(currentObjective?.goal ?? target.goal ?? canvas?.title ?? ""),
-    target,
-    promptTarget: taskTargetForPrompt(target),
-    nodes: nodes.map((node) => ({
-      id: String(node.id),
-      node_type: String(node.node_type),
-      title: String(node.title ?? ""),
-      body_json: asRecord(node.body_json),
-      status: node.status == null ? null : String(node.status),
-      verification_status: node.verification_status == null ? null : String(node.verification_status),
-      job_id: node.job_id == null ? null : String(node.job_id),
-      source_role: normalizeCanvasSourceRole(node.source_role),
-      created_at: node.created_at,
-    })),
-    edges: edges.map((edge) => ({
-      from_node_id: String(edge.from_node_id),
-      to_node_id: String(edge.to_node_id),
-      edge_type: String(edge.edge_type),
-    })),
-    findings,
-    verificationSummaries,
-  };
+export async function loadCanvasGraph(canvasId: string, excludeJobId?: string | null): Promise<CanvasGraph> {
+  return sql.begin(async (txRaw) => {
+    const tx = txRaw as unknown as typeof sql;
+    await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
+    const [canvas] = await tx`
+      SELECT title, target_json, change_revision FROM canvases WHERE id = ${canvasId}`;
+    const nodes = (await tx`
+      SELECT n.id, n.node_type, n.title, n.body_json, n.status, n.verification_status, n.job_id, n.created_at,
+             COALESCE(NULLIF(BTRIM(j.agent_snapshot_json->>'name'), ''), NULLIF(BTRIM(j.type), '')) AS source_role
+      FROM canvas_nodes n
+      LEFT JOIN jobs j ON j.id = n.job_id
+      WHERE n.canvas_id = ${canvasId}
+      ORDER BY n.created_at, n.id`) as CanvasNode[];
+    const edges = (await tx`
+      SELECT from_node_id, to_node_id, edge_type
+      FROM canvas_edges WHERE canvas_id = ${canvasId}`) as CanvasEdge[];
+    const findingRows = await tx`
+      SELECT f.id, f.node_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
+      FROM findings f
+      JOIN jobs j ON j.id = f.job_id
+      WHERE j.canvas_id = ${canvasId}`;
+    const imported: VisibleFinding[] = nodes
+      .filter((node) => {
+        const body = asRecord(node.body_json);
+        return node.node_type === "finding" && body.origin === "seed" && body.imported === true;
+      })
+      .map((node) => {
+        const body = asRecord(node.body_json);
+        return {
+          id: String(body.finding_id ?? ""),
+          node_id: String(node.id),
+          title: node.title,
+          severity: body.severity ?? null,
+          location: body.location ?? null,
+          summary: body.summary ?? null,
+          verify_status: String(body.frozen_verify_status ?? body.verify_status ?? "pending"),
+          imported: true,
+          evidence_refs: body.evidence_refs ?? body.artifact_refs ?? body.evidence_refs_json,
+        };
+      });
+    const findings: VisibleFinding[] = [
+      ...findingRows.map((finding) => ({
+        id: String(finding.id),
+        node_id: String(finding.node_id),
+        title: finding.title,
+        severity: finding.severity,
+        location: finding.location,
+        summary: finding.summary,
+        verify_status: finding.verify_status,
+        imported: false,
+        evidence_refs: finding.evidence_refs_json,
+      })),
+      ...imported,
+    ];
+    const findingIds = findings.flatMap((finding) => (finding.imported ? [] : [finding.id]));
+    const verificationSummaries = await findingVerificationSummaries(tx, findingIds);
+    const hubDecisionRevision = await computeHubDecisionRevision(tx, canvasId, excludeJobId);
+    const target = asRecord(canvas?.target_json);
+    const currentObjective = readPersistedPlanObjective(target);
+    return {
+      canvasId,
+      ...(canvas?.change_revision !== undefined && canvas?.change_revision !== null
+        ? { canvasRevision: String(canvas.change_revision) }
+        : {}),
+      hubDecisionRevision,
+      goal: String(currentObjective?.goal ?? target.goal ?? canvas?.title ?? ""),
+      target,
+      promptTarget: taskTargetForPrompt(target),
+      nodes: nodes.map((node) => ({
+        id: String(node.id),
+        node_type: String(node.node_type),
+        title: String(node.title ?? ""),
+        body_json: asRecord(node.body_json),
+        status: node.status == null ? null : String(node.status),
+        verification_status: node.verification_status == null ? null : String(node.verification_status),
+        job_id: node.job_id == null ? null : String(node.job_id),
+        source_role: normalizeCanvasSourceRole(node.source_role),
+        created_at: node.created_at,
+      })),
+      edges: edges.map((edge) => ({
+        from_node_id: String(edge.from_node_id),
+        to_node_id: String(edge.to_node_id),
+        edge_type: String(edge.edge_type),
+      })),
+      findings,
+      verificationSummaries,
+    };
+  });
 }
 
 /** Return the complete current user objective without a bounded preview. */
@@ -329,9 +347,13 @@ export const sqlGraphQueryStore: GraphQueryStore = {
     return projectPlanObjective(objective);
   },
   loadPlanGap: (jobId,canvasId,input)=>queryPlanGap(sql,jobId,canvasId,input),
+  async loadCanvasDelta(canvasId, sinceRevision, scope, limit, excludeJobId) {
+    const source = await loadCanvasDeltaForGraphQuery(sql, canvasId, sinceRevision, excludeJobId);
+    return projectScopedGraphDelta({ source, sinceRevision, scope, limit });
+  },
   loadHubDecisionRevision: (canvasId, excludeJobId) => computeHubDecisionRevision(sql, canvasId, excludeJobId),
-  async loadCanvas(canvasId) {
-    return loadCanvasGraph(canvasId);
+  async loadCanvas(canvasId, excludeJobId) {
+    return loadCanvasGraph(canvasId, excludeJobId);
   },
   async loadState(jobId) {
     const [row] = await sql`SELECT payload_json FROM jobs WHERE id = ${jobId}`;
@@ -608,6 +630,7 @@ export function projectOverview(graph: CanvasGraph): {
     }),
     root_id: root?.id ?? null,
     root_status: root?.status ?? null,
+    ...(graph.canvasRevision ? { canvas_revision: graph.canvasRevision } : {}),
     node_counts: nodeCounts,
     edge_counts: edgeCounts,
     verify_distribution: verifyCounts,
@@ -616,7 +639,7 @@ export function projectOverview(graph: CanvasGraph): {
       open_intent_roles: unique(openIntents.map((intent) => String(intent.body_json.role ?? "explore"))).slice(0, 12),
       recent_human_hints: hints.length,
     },
-    query_hint: "use graph_query kind=index|node|findings|intents after overview; do not pull the whole graph",
+    query_hint: "use graph_query kind=delta(since_revision)|index|node|findings|intents after overview; do not pull the whole graph",
   };
   const encoded = JSON.stringify(item);
   const truncated = encoded.length > GRAPH_QUERY_LIMITS.overviewChars;
@@ -731,6 +754,7 @@ export async function executeGraphQuery(input: {
   jobId: string;
   canvasId: string | null;
   payload: unknown;
+  scope?: GraphScope;
   store?: GraphQueryStore;
   maxCalls?: number;
   maxBytes?: number;
@@ -768,14 +792,20 @@ export async function executeGraphQuery(input: {
   }
 
   const planObjective = parsed.data.kind === "plan_objective";
+  const isDelta = parsed.data.kind === "delta";
   if (planObjective && !store.loadPlanObjective) {
     throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Plan objective reader is unavailable", {
       statusCode: 422, errorCode: "invalid_payload", retryable: false,
     });
   }
-  const graph = planObjective ? null : await store.loadCanvas(input.canvasId);
+  const graph = planObjective || isDelta ? null : await store.loadCanvas(input.canvasId, input.jobId);
   if (parsed.data.kind === "plan_gap" && !store.loadPlanGap) {
     throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Plan gap reader is unavailable", {
+      statusCode: 422, errorCode: "invalid_payload", retryable: false,
+    });
+  }
+  if (isDelta && !store.loadCanvasDelta) {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Canvas delta reader is unavailable", {
       statusCode: 422, errorCode: "invalid_payload", retryable: false,
     });
   }
@@ -786,24 +816,53 @@ export async function executeGraphQuery(input: {
         errorCode: error.code,
         retryable: error.retryable,
         path: error.path,
+        ...(error.details ? { details: error.details } : {}),
       });
     }
     throw error;
   };
+  const scope: GraphScope = input.scope ?? "agent";
   const projection = planObjective
     ? await store.loadPlanObjective!(input.jobId, input.canvasId).catch(mapReaderError)
     : parsed.data.kind === "plan_gap"
       ? await store.loadPlanGap!(input.jobId, input.canvasId, parsed.data).catch(mapReaderError)
-      : projectKind(graph!, parsed.data);
+      : isDelta
+        ? await store.loadCanvasDelta!(
+            input.canvasId,
+            String(parsed.data.since_revision),
+            scope,
+            parsed.data.limit ?? GRAPH_QUERY_LIMITS.delta,
+            input.jobId,
+          ).catch(mapReaderError)
+        : projectKind(graph!, parsed.data);
   const membership = new Set(
     (graph?.nodes ?? [])
       .filter((node) => node.node_type === "root" || node.node_type === "fact" || node.node_type === "finding")
       .map((node) => node.id),
   );
-  const referable = unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
-  const hubDecisionRevision = !planObjective && store.loadHubDecisionRevision
-    ? await store.loadHubDecisionRevision(input.canvasId, input.jobId)
-    : undefined;
+  const referable = isDelta
+    ? unique(projection.referable_ids.filter((id) => UUID_RE.test(id)))
+    : unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
+  const deltaEnvelope =
+    isDelta && projection.items.length > 0 && typeof projection.items[0] === "object" && projection.items[0] !== null
+      ? (projection.items[0] as Record<string, unknown>)
+      : null;
+  const deltaIncomplete =
+    isDelta &&
+    (Boolean(projection.next_cursor) ||
+      deltaEnvelope?.has_more === true ||
+      deltaEnvelope?.resync_required === true);
+  const snapshotRevision = isDelta
+    ? (!deltaIncomplete && "hub_decision_revision" in projection && typeof projection.hub_decision_revision === "string"
+        ? projection.hub_decision_revision
+        : undefined)
+    : graph?.hubDecisionRevision;
+  // delta 永不回退到快照外二次读取 HREV；未完整交付页（has_more / resync_required）严禁发放决策版本。
+  const hubDecisionRevision =
+    planObjective || isDelta
+      ? (isDelta ? snapshotRevision : undefined)
+      : snapshotRevision ??
+        (store.loadHubDecisionRevision ? await store.loadHubDecisionRevision(input.canvasId, input.jobId) : undefined);
   const result: GraphQueryResult = {
     accepted: true,
     operation: "graph_query",

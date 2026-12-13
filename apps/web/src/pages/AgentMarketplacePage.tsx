@@ -1,4 +1,5 @@
-import { Books, DownloadSimple, SealCheck, UploadSimple, Warning } from "@phosphor-icons/react";
+import { UploadSimple } from "@phosphor-icons/react";
+import { CircleCheck, Download, Library, TriangleAlert } from "kubai-icons-react";
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { SettingsPanel } from "../SettingsPanel";
@@ -132,14 +133,14 @@ export function AgentMarketplacePage() {
       ) : (
         <>
           {pendingPack && (
-            <section className="ds-surface mb-5">
+            <section className="ds-surface mb-5 max-w-[1320px]">
               <div className="ds-surface-head">
                 <h3 className="ds-surface-title text-[var(--badge-warn)]">
-                  <Warning size={15} />
+                  <TriangleAlert size={15} trigger="none" />
                   本地未验证包
                 </h3>
                 <button className="ds-primary-btn" disabled={busy !== null || !canInstall} onClick={() => void install(pendingPack)}>
-                  <DownloadSimple size={14} /> {busy === pendingPack.name ? "安装中…" : "安装本地包"}
+                  <Download size={14} trigger="auto" /> {busy === pendingPack.name ? "安装中…" : "安装本地包"}
                 </button>
               </div>
               <div className="ds-surface-body gap-1.5">
@@ -152,21 +153,33 @@ export function AgentMarketplacePage() {
             </section>
           )}
 
-          <div className="mb-3 flex items-center gap-2 text-[12px] font-medium text-[var(--muted)]"><Books size={15} /> 官方目录</div>
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <div className="mb-3 flex max-w-[1320px] items-center gap-2 text-[12px] font-medium text-[var(--muted)]">
+            <Library size={15} trigger="none" />
+            <span>官方目录</span>
+            <span className="ds-pill font-mono">{OFFICIAL_AGENT_PACKS.length}</span>
+          </div>
+          <div className="grid max-w-[1320px] grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {OFFICIAL_AGENT_PACKS.map((pack) => {
               const installed = roles.some((role) => role.name === pack.name);
               return (
-                <article key={pack.name} className="ds-surface flex min-h-[200px] flex-col p-5">
-                  <div className="flex items-start justify-between gap-3">
-                    <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-500"><SealCheck size={14} weight="fill" /> 官方</span>
-                    <span className="font-mono text-[12px] text-[var(--muted)]">v{pack.version}</span>
+                <article key={pack.name} className="ds-surface flex min-w-0 flex-col p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-500">
+                      <CircleCheck size={13} trigger="none" /> 官方
+                    </span>
+                    <span className="font-mono text-[11px] text-[var(--muted)]">v{pack.version}</span>
                   </div>
-                  <h2 className="mt-3.5 text-[16px] font-semibold text-[var(--text)]">{pack.title}</h2>
-                  <p className="mt-2 text-[13px] leading-6 text-[var(--muted)]">{pack.description}</p>
-                  <div className="mt-auto flex items-center justify-between gap-3 pt-5">
-                    <span className="font-mono text-[11px] text-[var(--muted)]">{[pack.name, pack.config.agent_cli].filter(Boolean).join(" · ")}</span>
-                    <button className={installed ? "secondary-button" : "primary-button"} disabled={busy !== null || !canInstall} onClick={() => void install(pack)}><DownloadSimple size={14} /> {busy === pack.name ? "安装中…" : installed ? "重新采用" : "采用"}</button>
+                  <h2 className="mt-2 truncate text-[14px] font-semibold text-[var(--text)]" title={pack.title}>{pack.title}</h2>
+                  <p className="mt-1.5 line-clamp-2 text-[12px] leading-5 text-[var(--muted)]" title={pack.description}>{pack.description}</p>
+                  <div className="mt-auto flex items-center justify-between gap-2 pt-3.5">
+                    <span className="truncate font-mono text-[11px] text-[var(--muted)]">{[pack.name, pack.config.agent_cli].filter(Boolean).join(" · ")}</span>
+                    <button
+                      className={`${installed ? "secondary-button" : "primary-button"} !min-h-[30px] shrink-0 !px-2.5 !text-[12px]`}
+                      disabled={busy !== null || !canInstall}
+                      onClick={() => void install(pack)}
+                    >
+                      <Download size={13} trigger="auto" /> {busy === pack.name ? "安装中…" : installed ? "重新采用" : "采用"}
+                    </button>
                   </div>
                 </article>
               );

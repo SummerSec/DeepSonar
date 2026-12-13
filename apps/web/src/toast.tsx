@@ -222,13 +222,22 @@ export function ToastHost() {
   }, []);
 
   if (typeof document === "undefined" || toasts.length === 0) return null;
+  const stacked = toasts.length > 1;
   return createPortal(
-    <div className="app-toast-stack">
-      {toasts.map((toast) => {
+    <div className={`app-toast-stack${stacked ? " is-stacked" : ""}`}>
+      {stacked && (
+        <span className="app-toast-stack-badge" aria-hidden="true">
+          {toasts.length} 条通知 · 悬停展开
+        </span>
+      )}
+      {toasts.map((toast, index) => {
         const aria = toastAria(toast.kind);
+        const fromBottom = toasts.length - 1 - index;
+        const depth = fromBottom === 0 ? "0" : fromBottom === 1 ? "1" : fromBottom === 2 ? "2" : "hidden";
         return (
           <div
             key={toast.id}
+            data-stack-depth={depth}
             className={`app-toast is-${toast.kind}`}
             role={aria.role}
             aria-live={aria.live}

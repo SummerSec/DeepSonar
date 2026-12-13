@@ -1,8 +1,10 @@
-import { ArrowsClockwise, DownloadSimple, FileArrowDown, FileText } from "@phosphor-icons/react";
+import { Download, FileDown, FileText, RotateCw } from "kubai-icons-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, TaskReportUnavailableError, type ProjectFindingReportItem, type TaskReport, type TaskReportAvailability } from "./api";
 import { FindingReportList } from "./FindingReportList";
 import { MarkdownView } from "./MarkdownView";
+import { CitationChip } from "./components/interactions/CitationChip";
+import { ScrollSpyToc } from "./components/interactions/ScrollSpyToc";
 import { ReportPanelAsyncGuard, resetReportPanelState, taskReportAvailabilityLabel } from "./report-panel-state";
 import { resolveSelectedTaskReport } from "./report-views";
 import { SEVERITY_COLOR } from "./semantics";
@@ -33,6 +35,7 @@ export function ReportPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [downloading, setDownloading] = useState<"markdown" | "sarif" | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const selectedVersionIdRef = useRef<string | null>(null);
   selectedVersionIdRef.current = selectedVersionId;
   const guardRef = useRef<ReportPanelAsyncGuard | null>(null);
@@ -214,7 +217,7 @@ export function ReportPanel({
     if (report.status === "pending" || report.status === "generating") {
       return (
         <div className="flex items-center gap-3 rounded-[10px] border border-ink-700 bg-ink-900/60 px-6 py-4 text-[14px] text-zinc-400">
-          <ArrowsClockwise size={16} className="animate-spin text-acc-400" />
+          <RotateCw size={16} trigger="none" className="animate-spin text-acc-400" />
           任务报告 v{report.version} 生成中…（正在汇总已确认漏洞与验证统计）
         </div>
       );
@@ -224,7 +227,7 @@ export function ReportPanel({
       return (
         <div className="max-w-2xl min-w-0 rounded-[10px] border border-red-900/60 bg-red-950/40 px-5 py-4">
           <div className="flex items-center gap-2 text-[15px] font-medium text-red-300">
-            <FileText size={16} /> 任务报告 v{report.version} 生成失败
+            <FileText size={16} trigger="none" /> 任务报告 v{report.version} 生成失败
           </div>
           {report.error && (
             <div className="mt-3 break-words text-red-200/80"><MarkdownView markdown={report.error} scrollable={false} /></div>
@@ -245,7 +248,7 @@ export function ReportPanel({
               disabled={retrying}
               className="flex items-center gap-1.5 rounded-md bg-acc-500 px-3 py-1.5 text-[14px] font-medium text-ink-950 transition-colors hover:bg-acc-400 disabled:opacity-50"
             >
-              <ArrowsClockwise size={13} className={retrying ? "animate-spin" : ""} />
+              <RotateCw size={13} trigger="auto" className={retrying ? "animate-spin" : ""} />
               {retrying ? "重试中…" : "重试生成"}
             </button>
             <span className="font-mono text-[12px] text-zinc-600">
@@ -281,7 +284,7 @@ export function ReportPanel({
               }}
               className="grid h-8 w-8 shrink-0 place-items-center rounded-md text-zinc-500 transition-colors hover:bg-white/[.05] hover:text-zinc-200 disabled:opacity-50"
             >
-              <ArrowsClockwise size={15} className={refreshing ? "animate-spin" : ""} />
+              <RotateCw size={15} trigger="auto" className={refreshing ? "animate-spin" : ""} />
             </button>
           </div>
         </div>
@@ -328,7 +331,7 @@ export function ReportPanel({
             disabled={downloading !== null}
             className="theme-chip flex items-center gap-1.5 rounded-full px-3 py-2 font-mono text-[10px] text-zinc-300 ring-1 transition-colors hover:bg-acc-500/[.07] hover:text-acc-300"
           >
-            <FileArrowDown size={13} /> {downloading === "markdown" ? "下载中…" : "下载 Markdown"}
+            <FileDown size={13} trigger="auto" /> {downloading === "markdown" ? "下载中…" : "下载 Markdown"}
           </button>
           <button
             type="button"
@@ -336,7 +339,7 @@ export function ReportPanel({
             disabled={downloading !== null}
             className="theme-chip flex items-center gap-1.5 rounded-full px-3 py-2 font-mono text-[10px] text-zinc-300 ring-1 transition-colors hover:bg-acc-500/[.07] hover:text-acc-300"
           >
-            <DownloadSimple size={13} /> {downloading === "sarif" ? "下载中…" : "下载 SARIF"}
+            <Download size={13} trigger="auto" /> {downloading === "sarif" ? "下载中…" : "下载 SARIF"}
           </button>
           {downloadError && (
             <div role="alert" className="basis-full break-words text-[12px] text-red-300">
@@ -353,13 +356,52 @@ export function ReportPanel({
           )}
         </div>
 
-        <div className="theme-surface rounded-[24px] px-5 py-5 ring-1 sm:px-8 sm:py-7">
-          {markdown === null ? (
-            <div className="flex items-center gap-2 py-4 text-[14px] text-zinc-500">
-              <ArrowsClockwise size={14} className="animate-spin" /> 加载报告正文…
-            </div>
-          ) : (
-            <MarkdownView markdown={markdown} scrollable={false} />
+        {findingReports.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2" aria-label="报告关联漏洞引用">
+            <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--muted)]">证据引用</span>
+            {findingReports.slice(0, 12).map((item, idx) => (
+              <CitationChip
+                key={item.finding_id}
+                indexLabel={`[${idx + 1}]`}
+                kindLabel={item.severity ?? "Finding"}
+                title={item.title || item.finding_id}
+                meta={`#${item.finding_id.slice(0, 8)}`}
+                summary={`状态：${item.verify_status} · 报告版本 v${item.report?.version ?? "—"}`}
+                onInspect={onOpenFinding ? () => onOpenFinding(item.finding_id) : undefined}
+              />
+            ))}
+          </div>
+        )}
+
+        <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-start">
+          <div className="theme-surface min-w-0 flex-1 rounded-[24px] px-5 py-5 ring-1 sm:px-8 sm:py-7">
+            {markdown === null ? (
+              <div className="flex items-center gap-2 py-4 text-[14px] text-zinc-500">
+                <RotateCw size={14} trigger="none" className="animate-spin" /> 加载报告正文…
+              </div>
+            ) : (
+              <>
+                <div className="lg:hidden">
+                  <ScrollSpyToc
+                    markdown={markdown}
+                    anchorPrefix={`report-${report.id.slice(0, 8)}`}
+                    scrollContainer={scrollContainerRef.current}
+                  />
+                </div>
+                <MarkdownView
+                  markdown={markdown}
+                  scrollable={false}
+                  headingAnchorPrefix={`report-${report.id.slice(0, 8)}`}
+                />
+              </>
+            )}
+          </div>
+          {markdown !== null && (
+            <ScrollSpyToc
+              markdown={markdown}
+              anchorPrefix={`report-${report.id.slice(0, 8)}`}
+              scrollContainer={scrollContainerRef.current}
+            />
           )}
         </div>
       </div>
@@ -367,8 +409,8 @@ export function ReportPanel({
   };
 
   return (
-    <div className="h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain p-5">
-      <div className="mx-auto flex min-w-0 max-w-4xl flex-col gap-8">
+    <div ref={scrollContainerRef} className="h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain p-5">
+      <div className="mx-auto flex min-w-0 max-w-6xl flex-col gap-8">
         <section className="min-w-0">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-[15px] font-medium text-zinc-200">任务总报告</h2>

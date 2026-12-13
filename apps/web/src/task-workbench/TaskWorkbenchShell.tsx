@@ -8,7 +8,7 @@ export type TaskWorkbenchTab = {
   count?: number;
   /** 已加载一页时的诚实计数（例如 `50+`）；优先于 count。 */
   countLabel?: string;
-  icon: (props: { size?: number }) => ReactNode;
+  icon: (props: { size?: number; trigger?: "hover" | "parent" | "auto" | "none" }) => ReactNode;
 };
 
 export function TaskWorkbenchShell({
@@ -92,7 +92,7 @@ export function TaskWorkbenchShell({
               }`}
             >
               {selected && <motion.span layoutId="workbench-selection" aria-hidden="true" className="selection-bed" />}
-              <tab.icon size={19} />
+              <tab.icon size={19} trigger="auto" />
               {tab.label ?? meta.label}
               {(tab.countLabel ?? tab.count) !== undefined && (
                 <span className="font-mono text-[9px] text-zinc-600">{tab.countLabel ?? tab.count}</span>

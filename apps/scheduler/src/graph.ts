@@ -21,6 +21,7 @@ import {
 } from "./control-input.js";
 import { REPORT_QUANTITY_VERBATIM_NOTE } from "./report-numeric-fidelity.js";
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
+import { stableJsonStringify } from "./prompt-prefix-stability.js";
 
 /** Server-side bounded graph projections for Hub/Worker prompt inputs. */
 export type GraphScope = "hub" | "agent" | "verify" | "report";
@@ -69,7 +70,7 @@ export interface GraphSnapshot {
 }
 
 function kv(key: string, value: unknown): string {
-  return key + ": " + JSON.stringify(value ?? null);
+  return key + ": " + stableJsonStringify(value ?? null);
 }
 
 /**
@@ -123,7 +124,7 @@ export function humanHintProjection(hint: {
 }
 
 function boundedJson(value: unknown, max: number): unknown {
-  const raw = JSON.stringify(value ?? null);
+  const raw = stableJsonStringify(value ?? null);
   if (raw.length <= max) return value ?? null;
   return { truncated: true, preview: short(raw, Math.max(80, max - 64)) };
 }
@@ -312,17 +313,18 @@ export async function buildGraphSnapshot(
   options: GraphSnapshotOptions = {},
 ): Promise<GraphSnapshot> {
   const [canvas] = await sql`
-    SELECT title, target_json FROM canvases WHERE id = ${canvasId}`;
+    SELECT title, target_json, change_revision FROM canvases WHERE id = ${canvasId}`;
   const nodes = await sql`
     SELECT n.id, n.node_type, n.title, n.body_json, n.status, n.verification_status, n.job_id, n.created_at,
            COALESCE(NULLIF(BTRIM(j.agent_snapshot_json->>'name'), ''), NULLIF(BTRIM(j.type), '')) AS source_role
     FROM canvas_nodes n
     LEFT JOIN jobs j ON j.id = n.job_id
     WHERE n.canvas_id = ${canvasId}
-    ORDER BY n.created_at`;
+    ORDER BY n.created_at ASC, n.id ASC`;
   const edges = await sql`
     SELECT from_node_id, to_node_id, edge_type
-    FROM canvas_edges WHERE canvas_id = ${canvasId}`;
+    FROM canvas_edges WHERE canvas_id = ${canvasId}
+    ORDER BY from_node_id ASC, to_node_id ASC, edge_type ASC`;
   const target = (canvas?.target_json ?? {}) as Record<string, unknown>;
   const currentObjective = readPersistedPlanObjective(target);
   const promptTarget = { ...taskTargetForPrompt(target) };
@@ -348,7 +350,8 @@ export async function buildGraphSnapshot(
     SELECT f.id, f.node_id, f.job_id, f.title, f.severity, f.location, f.summary, f.verify_status, f.evidence_refs_json
     FROM findings f
     JOIN jobs j ON j.id = f.job_id
-    WHERE j.canvas_id = ${canvasId}`;
+    WHERE j.canvas_id = ${canvasId}
+    ORDER BY f.created_at ASC, f.id ASC`;
   interface VisibleFindingRow {
     id: string;
     node_id: string;
@@ -426,6 +429,9 @@ export async function buildGraphSnapshot(
     kv("target", boundedJson(promptTarget, hubOverviewOnly ? 480 : 2_400)),
     kv("root_id", root?.id ?? null),
     kv("root_status", root?.status ?? null),
+    ...(canvas?.change_revision !== undefined && canvas?.change_revision !== null
+      ? [kv("canvas_revision", String(canvas.change_revision))]
+      : []),
     kv("node_counts", nodeCounts),
   ];
   const size = () => lines.join("\n").length;

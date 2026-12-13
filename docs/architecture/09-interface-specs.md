@@ -388,6 +388,8 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 
 `graph_query(kind=plan_objective)` 为独立 Job-scoped 只读入口：初始 L0/overview 仅返有界 handle，objective 查询独立于已接受 Plan 返回 `items[0]` 完整持久化 tuple，不提供 selectors、cross-scope 或 wholeGraph；预算或 input hash 不满足时明确失败。
 
+`graph_query(kind=delta, since_revision)`（#1580）为 Job-scoped 增量新息只读入口：在单个 `REPEATABLE READ READ ONLY` 事务快照内读取 `canvases.change_revision`、`canvas_changes`（含 `applyHumanDisposition` 写入的 `meta(kind="finding_disposition")` 处置变更及时间兜底）与同一快照的 `hub_decision_revision`，不再触发全量 `loadCanvas`；按 `revision` 原子递增顺序分页交付，返回 `delivered_revision` / `has_more` / `next_cursor` / `resync_required`，严格禁止在截断或响应超字节被拒时推进至 `upper_revision` 跳过未交付记录。未完整交付的增量页（`has_more=true` 或 `resync_required=true`）严禁返回 `hub_decision_revision` 且绝不回退到快照外二次读取，仅在读完末页（`has_more=false && resync_required=false`）时发放同快照 `hub_decision_revision` 供 Hub 提交决策。同时遵守 `GraphScope` 盲审隔离（`verify` scope 隐藏 maker 标题、摘要与严重度，所有 scope 排除内部 `job` 节点与敏感键）及字节预算；水位越界返回可修正 `graph_query_cursor_gap` 指引先经 `overview`/`index` 重同步。`overview` 与初始图快照附带 `canvas_revision` 供后续增量续读。
+
 #### 成果候选入口（#767）
 
 已提供 TaskContract 的 objective/targets/scope/evidence/acceptance 在创建与派发时检查基本完整性，不因 outcome 省略或 `task_defined` 绕过。`emit_finding` 的 `outcome_claim` 绑定整份冻结 `task_contract_sha256`、target、可选 baseline 与逐判据 Fact 引用；赏金 `rule_assessments` 仅为附加筛选。`objective`/`scope`/`evidence`/`exclusion:N` 必评，`acceptance:N` 至少一项 `matches` 表示贡献关联而非全任务完成；通过后仅记 `admitted_for_research` 与 `submission_eligibility: not_assessed`，无契约入口保持 `unassessed`。详见[通用标准与研究候选](../TASK_OUTCOME_ADMISSION.md)。

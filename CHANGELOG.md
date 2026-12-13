@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### 修复
+
+- **旧库升级至 schema 89 补齐官方 `DeepSonar-Skills` 业务源**：修复仍在 `v0.8.2`（schema `88`）及更早版本的非空库直接升级至 schema `89` 执行基线重建时漏种独立业务源 `DeepSonar-Skills`（`f250e774-d237-57e4-847c-4800722f88ee`）的问题。仅当本次重建实际将旧内置源 `f150e774-d237-57e4-847c-4800722f88ee` 从 `DeepSonar-Skills.git` 改指向 `DeepSonar.git` 时，同事务补建 `DeepSonar-Skills` 并继承平台停用/隔离状态与 `project_skill_sources` 的项目级停用行；旧内置源已删除、已完成解耦或存在同 ID/同名/同规范仓库别名时不补建、不复活（#1587）。
+
+### 升级
+
+- **两类已有实例的明确边界**（schema 基线维持 `89`，已发布的不可变 `v0.8.3` tag 不修改）：
+  - **仍在 `v0.8.2`（及更早版本）的非空库**：直接升级到含本修复的新版并执行受控重建，可同时获得 `DeepSonar-Builtin`（`f150...`）与 `DeepSonar-Skills`（`f250...`），并保留管理员既有平台/项目停用与删除状态。
+  - **此前已由 `v0.8.2` 升级至 `v0.8.3` 的受影响实例**：本修复**不会**恢复缺失的 `DeepSonar-Skills`（旧 `f150...` 已改指向 `DeepSonar.git`，`UPDATE ... RETURNING` 为空，且不得以缺行推断应复活）。手工调用 `POST /skill-sources` 登记（`apps/scheduler/src/domains/skill-source/registration.ts:43-66`）**不是**恢复官方种子的同义词：有同规范身份时复用旧行，否则以随机 UUID 插入并按表默认落为 `quarantined`、`enabled = false`、`auto_update = 'default'`，不会恢复原官方固定 ID 与自动更新默认设置。已受影响实例的可审计恢复单列在 #1588 跟踪。
+
 ## [0.8.3] - 2026-12-13
 
 ### 新增

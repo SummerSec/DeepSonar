@@ -11,6 +11,8 @@ on:
       - 'deploy/Dockerfile.agent-kali-minimal'
       - 'agent-harness/runtime-images.json'
       - 'agent-harness/kali-minimal-runtime.json'
+      - 'agent-harness/smoke-vulnology-serve.mjs'
+      - '.github/workflows/control-plane-image-versions.yml'
       - 'packages/**'
       - 'apps/**'
       - 'pnpm-lock.yaml'
@@ -68,3 +70,44 @@ jobs:
             scheduler-build.log
             web-build.log
           retention-days: 7
+
+  # #1581：在原生 linux/amd64 与 linux/arm64 上分别构建最终 Scheduler 镜像，
+  # 并通过 Scheduler 真实常驻 `serve` 客户端（VulnologyServeClient）执行离线正反例冒烟。
+  scheduler-vulnology-serve-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build final Scheduler image and run offline Vulnology serve client smoke (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          docker build --platform "${{ matrix.platform }}" \
+            --build-arg "TARGETARCH=${{ matrix.arch }}" \
+            -f deploy/Dockerfile.scheduler \
+            -t "deepsonar-scheduler:ci-${{ matrix.arch }}" .
+          result=$(docker run --rm --platform "${{ matrix.platform }}" \
+            --entrypoint node \
+            "deepsonar-scheduler:ci-${{ matrix.arch }}" \
+            /app/agent-harness/smoke-vulnology-serve.mjs)
+          echo "vulnology-serve (${{ matrix.arch }}): $result"
+          echo "$result" | grep -q '"smoke":"vulnology-serve"'
+          echo "$result" | grep -q '"status":"proved"'
+          echo "$result" | grep -q '"status":"rejected"'
+          {
+            echo "### Scheduler Vulnology serve smoke (${{ matrix.arch }})"
+            echo
+            echo '```json'
+            echo "$result"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

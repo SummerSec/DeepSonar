@@ -270,11 +270,14 @@ const HELP: Record<string, string> = {
   deepsonar_reaper_ticks_total: "Reaper ticks completed, by result (ok/partial_error/error) (#1508)",
   deepsonar_reaper_step_failures_total: "Reaper step failures by step and classified reason (lock_timeout/statement_timeout/deadlock/pool_or_connection/error) (#1508)",
   deepsonar_reaper_skipped_ticks_total: "Reaper scheduled ticks skipped because a previous tick was still in flight (#1508)",
+  deepsonar_vulnology_verifications_total: "DeepSonar-Vulnology Lean 4 formal verification evaluations by mode (advisory/enforce), status, and blocking (#1581)",
+  deepsonar_vulnology_platform_unavailable_total: "DeepSonar-Vulnology platform verifier unavailable failures separated from model evidence rejections (#1581)",
 };
 
 const OBSERVE_HELP: Record<string, string> = {
   deepsonar_gateway_allowance_duration_seconds: "Advisory /gateway/_allowance 咨询耗时分布，按 ok/denied/error 区分；allowance 只是咨询，真正扣减在 admission 的 Job 锁内（#1260）",
   deepsonar_api_list_query_seconds: "Job 列表查询（GET /jobs）耗时分布，按分页与结果（success/error）区分；失败查询同样计入（#1136）",
+  deepsonar_vulnology_duration_seconds: "DeepSonar-Vulnology Lean 4 verification call latency in seconds, by status (#1581)",
 };
 
 const PROCESS_GAUGE_HELP: Record<string, string> = {

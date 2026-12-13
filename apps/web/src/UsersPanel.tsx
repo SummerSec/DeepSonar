@@ -56,10 +56,11 @@ export function UsersPanel() {
   };
 
   return (
-    <div className="ds-settings-column">
+    <div className="ds-settings-wide">
       <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
       <FeedbackNotice message={loadError} kind={loadKind} onDismiss={clearLoadError} action={{ label: "重试", onClick: reload }} />
 
+      <div className="ds-settings-two-col">
       <section className="ds-surface">
         <div className="ds-surface-head">
           <h3 className="ds-surface-title">用户列表</h3>
@@ -221,6 +222,7 @@ export function UsersPanel() {
           </button>
         </div>
       </section>
+      </div>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -454,8 +454,8 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：Canvas 查询必须按 Job scope、脱敏规则、单次查询硬上限及显式配置的累计调用/字节额度返回有界结果；每次结果必须标记截断/省略和 `referable_ids`，不得提供任意 `canvas_id`/`project_id` 越权查询。
 - **决策来源**：上下文按需读取降低泄露和上下文失控风险，引用集是提交决策的可验证边界。
-- **实现状态**：as-built；累计额度及无限语义见[用量限制](../USAGE_LIMITS.md)，计数和审计仍保留。完整响应另有源码硬上限（含引用及元数据），超限返回 `graph_query_response_too_large`，不写入计数、已见引用或 Plan 读取证明。证据仅返回预览时，不授权被截断的 Fact 引用。
-- **代码入口**：[Graph Query](../../apps/scheduler/src/graph-query.ts)、[shared graph schemas](../../packages/shared-types/src/index.ts)、[Graph budget tests](../../apps/scheduler/src/graph-budget.test.ts)。
+- **实现状态**：as-built；累计额度及无限语义见[用量限制](../USAGE_LIMITS.md)，计数和审计仍保留。完整响应另有源码硬上限（含引用及元数据），超限返回 `graph_query_response_too_large`，不写入计数、已见引用或 Plan 读取证明。证据仅返回预览时，不授权被截断的 Fact 引用。#1580 已支持 `kind="delta"` + `since_revision` 增量新息查询（复用持久 `canvas_changes` 水位，沿用 `GraphScope` 盲审与敏感键过滤，越界返回可修正 `graph_query_cursor_gap`），并在 `overview` 暴露 `canvas_revision`。
+- **代码入口**：[Graph Query](../../apps/scheduler/src/graph-query.ts)、[Graph Query Delta](../../apps/scheduler/src/graph-query-delta.ts)、[shared graph schemas](../../packages/shared-types/src/index.ts)、[Graph budget tests](../../apps/scheduler/src/graph-budget.test.ts)。
 - **验证证据**：`pnpm ci:unit:graph-references`、`pnpm ci:integration:graph-references`。
 
 ### FR-CANVAS-003 durable 变更与广播账本
@@ -627,6 +627,14 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **实现状态**：as-built；无进展护栏与默认值见[配置](../../apps/scheduler/src/config.ts)中的 `DEEPSONAR_MAX_NO_PROGRESS_ROUNDS`。#1133 后，Verify 补证回弹另有独立刹车：有效项目规则 `maxNoProgressRounds=0` 时关闭，正值仍按独立 `VERIFY_NO_PROGRESS_LIMIT`（2）判断，连续回弹的缺失证据集合完全相同即收口 `needs_human`，结算 reason 落稳定码 `verify_no_progress`。项目 → 全局 → env 的规则解析复用现有入口；真实 SQL 回归及待验边界见[运行时规则](06-runtime-view.md#verify-补证无进展开关1133)。
 - **代码入口**：[Fact-first follow-up](../../apps/scheduler/src/verify-fact-gate.ts)、[Finding state matrix](../../apps/scheduler/src/finding-state-matrix.ts)、[Verify terminal](../../apps/scheduler/src/verify-terminal.ts)。
 - **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:convergence-recovery`。
+
+### FR-VERIFY-007 DeepSonar-Vulnology 形式化验证门禁与只读投影（#1553 / #1581）
+
+- **规范要求**：Verify 确认主路径必须支持可选的 Lean 4 形式化验证桥接（`deepsonar-vulnology serve`），仅消费显式提交的结构化 `vulnology` 证据块与源码 SHA-256 锚定，不得替模型伪造布尔前提；拒因必须区分可修正证据前提失败与平台验证器 `unavailable` 故障，并通过只读视图在 Web Finding 详情与报告中投影，不得改写 `verify_status` 或 `disposition`。
+- **决策来源**：以条件可靠性辅助拦截过度断言与前提缺失，同时遵守平台故障隔离原则与观察期渐进演进边界（见 #1578 / #1581 维护者裁决）。
+- **实现状态**：as-built；默认启用观察兼容模式（配置见[配置](../../apps/scheduler/src/config.ts) `config.vulnology`），`Dockerfile.scheduler` 内置多架构 glibc 二进制与最小 `LEAN_SYSROOT`；观察期真实任务拦截率与成本收益保持 `unknown`。
+- **代码入口**：[Vulnology client](../../apps/scheduler/src/vulnology-client.ts)、[Vulnology gate](../../apps/scheduler/src/vulnology-gate.ts)、[Vulnology report projection](../../apps/scheduler/src/vulnology-report-projection.ts)、[FindingVulnologyPanel](../../apps/web/src/FindingVulnologyPanel.tsx)、[Dockerfile.scheduler](../../deploy/Dockerfile.scheduler)。
+- **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:control-plane-platforms`、`pnpm ci:unit:docs-freshness`。
 
 ### FR-RSCH-001 Finding 语义去重
 

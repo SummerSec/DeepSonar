@@ -32,7 +32,7 @@ export function ProjectDeliveryPage() {
       <nav
         className="ds-segmented mb-5 max-w-full overflow-x-auto [scrollbar-width:none]"
         role="tablist"
-        aria-label="风险与报告分区"
+        aria-label="报告分区"
       >
         {PANELS.map((item) => {
           const active = panel === item.id;

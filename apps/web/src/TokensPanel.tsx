@@ -1,4 +1,4 @@
-import { ArrowsClockwise, Copy, Eye, EyeSlash, Key, Prohibit, Trash } from "@phosphor-icons/react";
+import { Ban, Key, RotateCw, Trash } from "kubai-icons-react";
 import { useEffect, useState } from "react";
 import {
   api,
@@ -11,6 +11,8 @@ import {
   type Project,
 } from "./api";
 import { useAuth } from "./auth";
+import { useConfirmDialog } from "./components/ConfirmDialog";
+import { SecretRevealRow } from "./components/interactions/SecretRevealRow";
 import { SearchableSelect } from "./SearchableSelect";
 import { HelpTip } from "./ui";
 
@@ -49,6 +51,7 @@ const inputCls = "theme-input-surface ds-input";
 
 export function TokensPanel() {
   const { me, logout, refresh } = useAuth();
+  const confirm = useConfirmDialog();
   const [tokens, setTokens] = useState<ApiToken[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [error, setError] = useState("");
@@ -62,7 +65,6 @@ export function TokensPanel() {
   const [projectId, setProjectId] = useState<string>("");
   const [expireDays, setExpireDays] = useState("");
   const [created, setCreated] = useState<ApiTokenCreated | null>(null);
-  const [revealCreated, setRevealCreated] = useState(true);
   const [busy, setBusy] = useState(false);
 
   const load = () => {
@@ -87,7 +89,6 @@ export function TokensPanel() {
         ...(expireDays ? { expires_in_days: Number(expireDays) } : {}),
       });
       setCreated(t);
-      setRevealCreated(true);
       setName("");
       load();
     } catch (e) {
@@ -103,7 +104,6 @@ export function TokensPanel() {
       const r = (await fn()) as ApiTokenCreated;
       if (r?.token) {
         setCreated(r); // rotate 返回新明文
-        setRevealCreated(true);
       }
       load();
     } catch (e) {
@@ -148,12 +148,13 @@ export function TokensPanel() {
   const activeSource = sessionToken ? "session" : apiTokenDraft ? "api" : "none";
 
   return (
-    <div className="ds-settings-column">
+    <div className="ds-settings-two-col">
+      <div className="ds-stack min-w-0">
       {/* 本机鉴权材料：会话与 API Token 分存，默认遮罩 */}
       <section className="ds-surface">
         <div className="ds-surface-head">
           <h3 className="ds-surface-title">
-            <Key size={15} />
+            <Key size={15} trigger="none" />
             本机鉴权
             <HelpTip>
               用户会话与平台 API Token 分开存放。请求时优先使用会话；secret 默认遮罩展示。
@@ -306,8 +307,10 @@ export function TokensPanel() {
           </button>
         </div>
       </section>
+      </div>
 
-      {/* 创建/轮换结果：明文仅此一次；默认可见便于复制，可手动遮罩 */}
+      <div className="ds-stack min-w-0">
+      {/* 创建/轮换结果：明文仅此一次，超时自动回遮，复制后即刻反馈 */}
       {created && (
         <section className="ds-surface border-[var(--accent)]">
           <div className="ds-surface-head">
@@ -323,27 +326,13 @@ export function TokensPanel() {
             </button>
           </div>
           <div className="ds-surface-body">
-            <div className="flex items-center gap-2">
-              <code className="theme-input-surface min-w-0 flex-1 break-all rounded-[10px] border border-[var(--line-strong)] px-3 py-2 font-mono text-[12px] text-[var(--text)]">
-                {revealCreated ? created.token : maskTokenForDisplay(created.token)}
-              </code>
-              <button
-                type="button"
-                onClick={() => setRevealCreated((v) => !v)}
-                className="secondary-button px-2.5"
-                aria-label={revealCreated ? "隐藏" : "显示"}
-              >
-                {revealCreated ? <EyeSlash size={15} /> : <Eye size={15} />}
-              </button>
-              <button
-                type="button"
-                onClick={() => navigator.clipboard.writeText(created.token)}
-                className="secondary-button px-2.5"
-                aria-label="复制"
-              >
-                <Copy size={15} />
-              </button>
-            </div>
+            <SecretRevealRow
+              value={created.token}
+              maskedValue={maskTokenForDisplay(created.token)}
+              defaultRevealed
+              autoRemaskSec={30}
+              copyAriaLabel="复制新生成的 API Token"
+            />
           </div>
         </section>
       )}
@@ -378,23 +367,43 @@ export function TokensPanel() {
                         <>
                           <button
                             type="button"
-                            onClick={() => act(() => api.rotateToken(t.id))}
+                            onClick={async () => {
+                              const ok = await confirm({
+                                title: `轮换 Token「${t.name}」`,
+                                description: "旧 Token 会立即失效，所有使用该凭据的客户端必须改用新 Token。",
+                                confirmLabel: "轮换 Token",
+                                tone: "danger",
+                                requireTwoStep: true,
+                                twoStepHint: "旧 Token 吊销后不可恢复。先解锁再轮换。",
+                              });
+                              if (ok) await act(() => api.rotateToken(t.id));
+                            }}
                             title="轮换（旧 token 立即吊销）"
                             className="rounded-md p-1.5 text-[var(--muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
                           >
-                            <ArrowsClockwise size={15} />
+                            <RotateCw size={15} trigger="auto" />
                           </button>
                           <button
                             type="button"
-                            onClick={() => act(() => api.revokeToken(t.id))}
+                            onClick={async () => {
+                              const ok = await confirm({
+                                title: `吊销 Token「${t.name}」`,
+                                description: "吊销后该 Token 立即失效，使用该 Token 的 API 调用会被拒绝。",
+                                confirmLabel: "吊销 Token",
+                                tone: "danger",
+                                requireTwoStep: true,
+                                twoStepHint: "吊销操作不可撤销。先解锁再执行。",
+                              });
+                              if (ok) await act(() => api.revokeToken(t.id));
+                            }}
                             title="吊销"
                             className="rounded-md p-1.5 text-[var(--muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--badge-failed)]"
                           >
-                            <Trash size={15} />
+                            <Trash size={15} trigger="auto" />
                           </button>
                         </>
                       ) : (
-                        <Prohibit size={15} className="text-[var(--muted)]" />
+                        <Ban size={15} trigger="none" className="text-[var(--muted)]" />
                       )}
                     </span>
                   </div>
@@ -411,6 +420,7 @@ export function TokensPanel() {
           </div>
         )}
       </section>
+      </div>
     </div>
   );
 }

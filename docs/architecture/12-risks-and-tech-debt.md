@@ -36,6 +36,8 @@
 
 管理员审批证明的是平台对该精确内容的准入决定，不认证上游 Git 作者、内容无恶意或模型使用效果。同 hash 健康证据只对应最近一次成功核验，年龄指标不是实时 CAS 可用性认证；失败另以安全错误分类展示。缺失原 CAS 可以重 clone 同 hash 恢复；损坏缓存被存储后端拒绝覆盖或无法还原原已批准 hash 时必须明确 failed/待审批，不能改旧 Job 指针去读取不同内容。已有 live/历史批准不伪造迁移，历史 Job 冻结与显式撤销 epoch 不得为修复表面健康而修改。运行机制和数据边界见[IR-007](01-system-specification.md#ir-007-git-skill-source)、[候选数据](08-data-architecture.md#skill-源已批准目录与候选960)和[接口](09-interface-specs.md#全局-skill-源候选审批960)。
 
+**已升级 `v0.8.3` 实例的官方业务源恢复缺口（#1588）**：PR #1587 仅防止仍在 `v0.8.2`（schema 88）及更早版本的非空库在直接升级重建时漏种 `DeepSonar-Skills`（`f250...`），不修改已发布的不可变 `v0.8.3` tag。此前已完成 `v0.8.2 → v0.8.3` 升级的受影响库中，旧 `f150...` 已改指向 `DeepSonar.git`，重建不会也不得以缺行推断自动复活 `f250...`；常规登记接口 [`registration.ts`](../../apps/scheduler/src/domains/skill-source/registration.ts) 会复用已有规范身份或插入随机 UUID 且落表默认 `quarantined` / `enabled = false` / `auto_update = 'default'`，不等同于恢复官方固定种子 ID 与默认自动更新设置。已受影响实例的可审计恢复路径单列在 [#1588](https://github.com/SummerSec/DeepSonar/issues/1588) 跟踪。
+
 ### Pi 模型预算与恢复证据边界（#958）
 
 当前源码保留发现限制/来源并在创建期冻结，Pi length 改为同 Session 有界反馈及必要 compact；空摘要/start-end 不记为压缩成功，原完成/人工等待/lease/deadline/预算及未知效果守卫不放宽。回归覆盖配置链路、生产 runner RPC、真实锁版本 SDK 与隔离 HTTP/PG，源码接线不证明已通过。
@@ -72,9 +74,15 @@ P1 的暂停领取、版本发现、digest 部署、官方平台 manifest inspec
 
 离线配置 preflight 已检查声明字段的 URL/枚举语义、主密钥只读文件身份与内容格式、全部已存凭据（含 disabled）的 AES-GCM 认证，并复用 credential-first resolver 检查当前持久默认组合；明确未检凭据及外部服务真实认证、模型可用性、未来 Job provider/model 约束、registry 可拉取性、历史 Job 快照语义、未知环境扩展、原生 Provider 扩展字段和 Skill 源内容。跨 schema 计划需要明确审批删除数据与角色身份重置风险；当前集成 schema 编号不能当成已发布编号或同编号 DDL 等价证明。决策见 [ADR 0008](adr/0008-maintenance-candidate-upgrade.md)，既有演练边界见 [升级演练](../../deploy/UPGRADE_REHEARSAL.md)。
 
-### 3.3 可冻结的安全漏洞证明契约
+### 3.3 可冻结的安全漏洞证明契约与形式化验证边界（#578 / #1553 / #1581）
 
-通用 Fact-first v1 已是当前 Verify 主路径；`security.vulnerability.proof` 的更严格静态/动态证明契约是可选设计，默认不启用。缺少工具、目标或设备时，运行结果应为 `inconclusive` 或进入人工路径；文本描述、危险函数命中或单纯行号不能被写成运行证明。只有安全 profile 的明确需求和对应的 Artifact/Evidence 规范稳定后，才能推进强制门禁。
+通用 Fact-first v1 已是当前 Verify 主路径；`security.vulnerability.proof` 的静态/动态证明契约（[`vuln-proof-contract.ts`](../../apps/scheduler/src/vuln-proof-contract.ts)）默认不启用，缺少工具、目标或设备时返回 `inconclusive` 或进入人工路径。
+
+PR #1553 与 #1581 已接入常驻 Lean 4 内核 `deepsonar-vulnology serve`（[`vulnology-client.ts`](../../apps/scheduler/src/vulnology-client.ts)、[`vulnology-gate.ts`](../../apps/scheduler/src/vulnology-gate.ts)），并随 [`Dockerfile.scheduler`](../../deploy/Dockerfile.scheduler) 的 `node:24-bookworm-slim` 内置构建与 Web/Report 只读投影落地，默认运行在观察兼容模式（`DEEPSONAR_VULNOLOGY_ENFORCE=false`，见 [`config.ts`](../../apps/scheduler/src/config.ts)）。现存明确边界：
+
+- **条件可靠性边界**：Lean 4 仅验证在给定结构化前提与源码 SHA-256 锚定下推导成立，不证明前提本身符合真实业务语义，也不替代动态复现、独立 Verify 或人工处置。
+- **硬门切换暂缓**：在积累真实任务观察期指标（`deepsonar_vulnology_verifications_total` / `deepsonar_vulnology_platform_unavailable_total`）前，默认保持观察模式，不宣称误报率或召回率改善（`unknown`）。
+- **独立双内核复核（如 `nanoda`）暂缓**：本期不捆绑额外第三方复核二进制，待后续评估交付需求与镜像体积预算后再单独立项。
 
 ### 3.4 任务级 / 会话级能力生命周期
 

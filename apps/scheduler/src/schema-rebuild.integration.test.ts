@@ -11,7 +11,8 @@ import { MIGRATE_LOCK_ID, runMigrations, type MigrationConnection } from "./migr
 import { readOwnedSequenceState } from "./owned-sequences.js";
 import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
-import { OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
+import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
+import { shouldAutoCheckSkillSource, shouldAutoPublishSkillSourceUpdate } from "./domains/skill-source/auto-update.js";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -413,5 +414,197 @@ if (testDatabaseUrl) {
   test("#1579 非空 schema 89 → 90 受控重建保留历史数据并建立 canvas_coverage_items", async () => {
     const { runCoverageSchema89To90RebuildFixture } = await import("./schema-rebuild-coverage-fixture.js");
     await runCoverageSchema89To90RebuildFixture(testDatabaseUrl);
+  });
+
+  test("#1569/#1579 非空 v0.8.2（schema 88）直升当前基线（schema 90）补齐双官方源、保留停用/删除并建立覆盖前沿表", async t => {
+    // v0.8.2 tag 指向的真实提交基线（schema 88，仅有单条 f150... DeepSonar-Skills 种子）。从本地 Git 对象读取，不访问远端。
+    const baseline88 = execFileSync("git", ["show", "28e5812aea18b66336a342a562b0423f2ba79831:database/schema.sql"], {
+      cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8",
+    });
+    const [{ LocalBlobStore, setSharedAssetBlobStoreForTests }, { bootstrapOfficialSkillCatalog }, { freezeJobSkillCatalog }] = await Promise.all([
+      import("./blob-store/index.js"), import("./domains/skill-source/official-catalog-publication.js"), import("./job-skill-catalog.js"),
+    ]);
+    const adminUrl = new URL(testDatabaseUrl);
+    adminUrl.pathname = "/postgres";
+    const admin = postgres(adminUrl.toString(), { max: 1 });
+    const blobDir = await mkdtemp(join(tmpdir(), "v082-skill-rebuild-"));
+    setSharedAssetBlobStoreForTests(new LocalBlobStore(blobDir));
+
+    const runRebuild = (db: ReturnType<typeof postgres>, force = false) =>
+      rebuildSchemaOnReservedSession(
+        // SAFETY: 保留连接提供重建入口使用的标签查询和 release 方法。
+        () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
+        { mode: "apply", force, dump: false, terminateScheduler: false },
+      );
+
+    try {
+      await t.test("默认启用：补建自动更新 DeepSonar-Skills，保留项目停用与历史数据，建立 canvas_coverage_items 且后续删源不复活", async () => {
+        const target = await createDatabase(admin);
+        const db = postgres(target.url, { max: 1 });
+        try {
+          await db.unsafe(baseline88);
+          const enabledProjectId = randomUUID();
+          const disabledProjectId = randomUUID();
+          const canvasId = randomUUID();
+          const jobId = randomUUID();
+          await db`INSERT INTO projects(id,name) VALUES(${enabledProjectId}, '正常启用项目'), (${disabledProjectId}, '停用官方源项目')`;
+          await db`INSERT INTO canvases(id,project_id,title) VALUES(${canvasId}, ${enabledProjectId}, 'v0.8.2 历史画布')`;
+          await db`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
+            VALUES(${jobId}, ${enabledProjectId}, ${canvasId}, 'explore', 'succeeded', '{}'::jsonb)`;
+          await db`INSERT INTO project_skill_sources(project_id,skill_source_id,enabled)
+            VALUES(${disabledProjectId}, ${OFFICIAL_SKILL_SOURCE_ID}, false)`;
+          const [beforeBuiltin] = await db`SELECT source_instance_id, revocation_epoch::text FROM skill_sources WHERE id=${OFFICIAL_SKILL_SOURCE_ID}`;
+
+          const result = await runRebuild(db);
+          assert.equal(result.plan.currentVersion, 88);
+          assert.equal(result.plan.targetVersion, SCHEMA_VERSION);
+          assert.equal(result.applied, true);
+          const sourcePlan = result.plan.tables.find(table => table.table === "skill_sources");
+          assert.equal(sourcePlan?.action, "copy");
+          assert.deepEqual(sourcePlan?.added, ["auto_update"]);
+          const coveragePlan = result.plan.tables.find(table => table.table === "canvas_coverage_items");
+          assert.equal(coveragePlan?.action, "new-empty");
+          const [metaAfter] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
+          assert.equal(Number(metaAfter?.version), SCHEMA_VERSION);
+
+          const sources = await db`SELECT id, name, repo_url, branch, trust_status, enabled, auto_update, source_instance_id, revocation_epoch::text
+            FROM skill_sources ORDER BY id`;
+          assert.equal(sources.length, 2);
+          const builtin = sources.find(s => s.id === OFFICIAL_SKILL_SOURCE_ID);
+          const skills = sources.find(s => s.id === DEEPSONAR_SKILLS_SOURCE_ID);
+          assert.ok(builtin && skills);
+          assert.equal(builtin.name, "DeepSonar-Builtin");
+          assert.equal(builtin.repo_url, "https://github.com/SummerSec/DeepSonar.git");
+          assert.equal(builtin.trust_status, "trusted");
+          assert.equal(builtin.enabled, true);
+          assert.equal(builtin.auto_update, "default");
+          assert.equal(builtin.source_instance_id, beforeBuiltin.source_instance_id);
+          assert.equal(builtin.revocation_epoch, beforeBuiltin.revocation_epoch);
+
+          assert.equal(skills.name, "DeepSonar-Skills");
+          assert.equal(skills.repo_url, "https://github.com/SummerSec/DeepSonar-Skills.git");
+          assert.equal(skills.branch, "main");
+          assert.equal(skills.trust_status, "trusted");
+          assert.equal(skills.enabled, true);
+          assert.equal(skills.auto_update, "on");
+          assert.equal(shouldAutoCheckSkillSource(skills), true);
+          assert.equal(shouldAutoPublishSkillSourceUpdate(skills), true);
+
+          // 历史业务数据保持完整，且新表 canvas_coverage_items 可直接关联历史实体读写。
+          const [preservedJob] = await db`SELECT id, status FROM jobs WHERE id=${jobId}`;
+          assert.deepEqual({ ...preservedJob }, { id: jobId, status: "succeeded" });
+          await db`INSERT INTO canvas_coverage_items(project_id, canvas_id, item_key, surface_kind, title, status, source_job_id, last_job_id)
+            VALUES(${enabledProjectId}, ${canvasId}, 'GET /api/v082-direct-v90', 'endpoint', 'v0.8.2 direct v90', 'tested', ${jobId}, ${jobId})`;
+          const [cov] = await db`SELECT item_key, status FROM canvas_coverage_items WHERE canvas_id=${canvasId}`;
+          assert.deepEqual({ ...cov }, { item_key: "GET /api/v082-direct-v90", status: "tested" });
+
+          // 启动引导仅发布内置编排目录，不影响 DeepSonar-Skills。
+          await bootstrapOfficialSkillCatalog(db);
+          const enabledFrozen = await freezeJobSkillCatalog(db as never, enabledProjectId);
+          assert.deepEqual(
+            enabledFrozen.sources.map(s => s.source_id).sort(),
+            [OFFICIAL_SKILL_SOURCE_ID, DEEPSONAR_SKILLS_SOURCE_ID].sort(),
+          );
+          const disabledFrozen = await freezeJobSkillCatalog(db as never, disabledProjectId);
+          assert.deepEqual(disabledFrozen.sources, []);
+          const [copiedProjectDisable] = await db`SELECT enabled, revocation_epoch::text
+            FROM project_skill_sources WHERE project_id=${disabledProjectId} AND skill_source_id=${DEEPSONAR_SKILLS_SOURCE_ID}`;
+          assert.deepEqual({ ...copiedProjectDisable }, { enabled: false, revocation_epoch: "1" });
+
+          // 模拟后续在 schema 90 删除 DeepSonar-Skills 后再次重建：不得复活已删业务源。
+          await db`DELETE FROM skill_sources WHERE id=${DEEPSONAR_SKILLS_SOURCE_ID}`;
+          const second = await runRebuild(db, true);
+          assert.equal(second.applied, true);
+          const afterSecond = await db`SELECT id FROM skill_sources ORDER BY id`;
+          assert.deepEqual(afterSecond.map(r => r.id), [OFFICIAL_SKILL_SOURCE_ID]);
+        } finally {
+          await db.end();
+          await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
+        }
+      });
+
+      for (const mode of ["平台停用", "平台隔离"] as const) {
+        await t.test(`${mode}：升级后双源均存在且均保持关闭，不自动同步或对项目生效`, async () => {
+          const target = await createDatabase(admin);
+          const db = postgres(target.url, { max: 1 });
+          try {
+            await db.unsafe(baseline88);
+            const projectId = randomUUID();
+            await db`INSERT INTO projects(id,name) VALUES(${projectId}, ${mode})`;
+            const expectedTrust = mode === "平台停用" ? "disabled" : "quarantined";
+            await db`UPDATE skill_sources SET enabled=false, trust_status=${expectedTrust} WHERE id=${OFFICIAL_SKILL_SOURCE_ID}`;
+
+            const result = await runRebuild(db);
+            assert.equal(result.applied, true);
+            const sources = await db`SELECT id, name, repo_url, trust_status, enabled, auto_update FROM skill_sources ORDER BY id`;
+            assert.equal(sources.length, 2);
+            const builtin = sources.find(s => s.id === OFFICIAL_SKILL_SOURCE_ID)!;
+            const skills = sources.find(s => s.id === DEEPSONAR_SKILLS_SOURCE_ID)!;
+            assert.equal(builtin.name, "DeepSonar-Builtin");
+            assert.equal(builtin.trust_status, expectedTrust);
+            assert.equal(builtin.enabled, false);
+            assert.equal(skills.name, "DeepSonar-Skills");
+            assert.equal(skills.repo_url, "https://github.com/SummerSec/DeepSonar-Skills.git");
+            assert.equal(skills.trust_status, expectedTrust);
+            assert.equal(skills.enabled, false);
+            assert.equal(skills.auto_update, "default");
+            assert.equal(shouldAutoCheckSkillSource(skills), false);
+            assert.equal(shouldAutoPublishSkillSourceUpdate(skills), false);
+            assert.deepEqual((await freezeJobSkillCatalog(db as never, projectId)).sources, []);
+          } finally {
+            await db.end();
+            await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
+          }
+        });
+      }
+
+      await t.test("官方源已删除：升级后不复活内置源也不补建 DeepSonar-Skills", async () => {
+        const target = await createDatabase(admin);
+        const db = postgres(target.url, { max: 1 });
+        try {
+          await db.unsafe(baseline88);
+          await db`DELETE FROM skill_sources WHERE id=${OFFICIAL_SKILL_SOURCE_ID}`;
+          const result = await runRebuild(db);
+          assert.equal(result.applied, true);
+          assert.deepEqual([...(await db`SELECT id FROM skill_sources`)], []);
+        } finally {
+          await db.end();
+          await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
+        }
+      });
+
+      await t.test("已存在同规范仓库别名或 DeepSonar-Builtin 同名源：重建不冲突且不重复补建", async () => {
+        for (const variant of ["alias", "builtin-name"] as const) {
+          const target = await createDatabase(admin);
+          const db = postgres(target.url, { max: 1 });
+          try {
+            await db.unsafe(baseline88);
+            const customId = randomUUID();
+            if (variant === "alias") {
+              await db`INSERT INTO skill_sources(id,name,repo_url,branch,trust_status,enabled)
+                VALUES(${customId}, 'Custom-Skills', 'https://GITHUB.COM/summersec/deepsonar-skills/', 'refs/heads/main', 'quarantined', false)`;
+            } else {
+              await db`INSERT INTO skill_sources(id,name,repo_url,branch,trust_status,enabled)
+                VALUES(${customId}, 'DeepSonar-Builtin', 'https://127.0.0.1/custom/builtin.git', 'main', 'quarantined', false)`;
+            }
+            const result = await runRebuild(db);
+            assert.equal(result.applied, true);
+            const rows = await db`SELECT id, name, repo_url FROM skill_sources ORDER BY id`;
+            assert.equal(rows.length, 2);
+            assert.equal(rows.some(r => r.id === DEEPSONAR_SKILLS_SOURCE_ID), false);
+            const builtin = rows.find(r => r.id === OFFICIAL_SKILL_SOURCE_ID)!;
+            assert.equal(builtin.repo_url, "https://github.com/SummerSec/DeepSonar.git");
+            assert.equal(builtin.name, variant === "alias" ? "DeepSonar-Builtin" : "DeepSonar-Skills");
+          } finally {
+            await db.end();
+            await admin.unsafe(`DROP DATABASE IF EXISTS "${target.name}"`);
+          }
+        }
+      });
+    } finally {
+      setSharedAssetBlobStoreForTests(null);
+      await rm(blobDir, { recursive: true, force: true });
+      await admin.end();
+    }
   });
 }

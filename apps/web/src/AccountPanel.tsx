@@ -63,7 +63,7 @@ export function AccountPanel() {
 
   if (!user) {
     return (
-      <div className="ds-settings-column">
+      <div className="ds-settings-wide">
         <div className="ds-empty-box">当前为 API Token 或免登录模式，没有可修改的人类账号。</div>
       </div>
     );
@@ -73,7 +73,7 @@ export function AccountPanel() {
   const showDisplayName = Boolean(user.display_name && user.display_name.trim() && user.display_name.trim() !== user.username);
 
   return (
-    <div className="ds-settings-column">
+    <div className="ds-settings-wide">
       <section className="ds-surface">
         <div className="ds-surface-head">
           <h3 className="ds-surface-title">当前账号</h3>
@@ -89,6 +89,7 @@ export function AccountPanel() {
 
       <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
 
+      <div className="ds-settings-equal-grid">
       <section className="ds-surface">
         <div className="ds-surface-head">
           <h3 className="ds-surface-title">修改登录名</h3>
@@ -183,6 +184,7 @@ export function AccountPanel() {
           </button>
         </div>
       </section>
+      </div>
     </div>
   );
 }
