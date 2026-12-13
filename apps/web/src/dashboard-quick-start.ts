@@ -111,8 +111,17 @@ export interface QuickStartTaskPayload {
   allow_egress?: boolean;
 }
 
+export interface CreateProjectTrafficAuditPayload {
+  enabled: boolean;
+  allow_tls_decryption?: boolean;
+}
+
 export interface QuickStartApi {
-  createProject: (input: { name: string; description?: string }) => Promise<Project>;
+  createProject: (input: {
+    name: string;
+    description?: string;
+    traffic_audit?: CreateProjectTrafficAuditPayload;
+  }) => Promise<Project>;
   readiness: (projectId: string, options?: { allow_egress?: boolean }) => Promise<ReadinessResponse>;
   createTask: (projectId: string, payload: QuickStartTaskPayload) => Promise<{ canvas_id: string; job: { id: string; status: string } } & TaskContractFeedback>;
 }
@@ -121,7 +130,11 @@ export interface QuickStartInput {
   title: string;
   goal: string;
   project: Project | null;
-  newProject?: { name: string; description?: string } | null;
+  newProject?: {
+    name: string;
+    description?: string;
+    trafficAudit?: CreateProjectTrafficAuditPayload;
+  } | null;
   networkOverride: NetworkOverride;
   task_contract?: TaskContract;
   device?: DeviceRequirement;
@@ -273,6 +286,7 @@ export function quickStartTaskPayload(input: Pick<QuickStartInput, "title" | "go
 export interface CreateProjectSpaceInput {
   name: string;
   description?: string;
+  trafficAudit?: CreateProjectTrafficAuditPayload;
 }
 
 export type CreateProjectSpaceResult =
@@ -289,6 +303,7 @@ export async function createProjectSpace(
   const project = await client.createProject({
     name,
     ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+    ...(input.trafficAudit ? { traffic_audit: input.trafficAudit } : {}),
   });
   return { kind: "success", project };
 }
@@ -310,6 +325,7 @@ export async function runQuickStart(input: QuickStartInput, client: QuickStartAp
     project = await client.createProject({
       name: input.newProject.name.trim(),
       ...(input.newProject.description?.trim() ? { description: input.newProject.description.trim() } : {}),
+      ...(input.newProject.trafficAudit ? { traffic_audit: input.newProject.trafficAudit } : {}),
     });  }
   if (!project) return { kind: "invalid", message: "请选择一个项目，或创建一个新的项目空间。" };
 
