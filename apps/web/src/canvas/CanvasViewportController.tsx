@@ -10,19 +10,47 @@ import {
 } from "../canvas-viewport";
 import { applyEdgeZoomBoostVar } from "../edge-visibility";
 import { applyCanvasLodAttr } from "./canvas-lod";
+import { computeAnchorViewportOffset } from "./canvas-navigation";
+
+export type AnchorViewportRequest = {
+  nodeId: string;
+  oldPos: { x: number; y: number };
+  fromLayoutKey: string;
+  seq: number;
+};
+
+export type FlyToNodeRequest = {
+  nodeId: string;
+  seq: number;
+};
+
+function viewportMotionDuration(ms: number): number {
+  if (typeof window === "undefined") return 0;
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : ms;
+}
 
 export function CanvasViewportController({
   generation,
+  layoutKey,
+  layoutReady,
   nodes,
   traceNodeIds,
   traceActive,
   focusNodeId,
+  anchorRequest,
+  flyToRequest,
+  fitAllRequestSeq = 0,
 }: {
   generation: string;
+  layoutKey: string;
+  layoutReady: boolean;
   nodes: Node[];
   traceNodeIds: ReadonlySet<string>;
   traceActive: boolean;
   focusNodeId?: string | null;
+  anchorRequest?: AnchorViewportRequest | null;
+  flyToRequest?: FlyToNodeRequest | null;
+  fitAllRequestSeq?: number;
 }) {
   const reactFlow = useReactFlow();
   const flowWidth = useStore((state) => state.width);
@@ -32,6 +60,9 @@ export function CanvasViewportController({
   const latestGenerationRef = useRef(generation);
   const fittedGenerationRef = useRef("");
   const flowSizeRef = useRef({ width: 0, height: 0 });
+  const consumedAnchorSeqRef = useRef(0);
+  const consumedFlyToSeqRef = useRef(0);
+  const consumedFitAllSeqRef = useRef(0);
   const fitNodeIds = useMemo(
     () => resolveViewportNodeIds(
       nodes.map((node) => node.id),
@@ -51,6 +82,63 @@ export function CanvasViewportController({
     applyEdgeZoomBoostVar(flowPane, flowZoom);
     applyCanvasLodAttr(flowPane, flowZoom);
   }, [flowPane, flowZoom]);
+
+  // 展开/收起/展开簇后按新旧坐标差无延迟补偿视口，保证被操作节点停留在原屏幕位置。
+  useLayoutEffect(() => {
+    if (!anchorRequest || anchorRequest.seq === consumedAnchorSeqRef.current) return;
+    if (!layoutReady || layoutKey === anchorRequest.fromLayoutKey) return;
+    const target = nodes.find((node) => node.id === anchorRequest.nodeId);
+    consumedAnchorSeqRef.current = anchorRequest.seq;
+    if (!target) return;
+    const currentViewport = reactFlow.getViewport();
+    const nextViewport = computeAnchorViewportOffset(
+      anchorRequest.oldPos,
+      target.position,
+      currentViewport,
+    );
+    if (nextViewport.x !== currentViewport.x || nextViewport.y !== currentViewport.y) {
+      void reactFlow.setViewport(nextViewport, { duration: 0 });
+    }
+  }, [anchorRequest, layoutKey, layoutReady, nodes, reactFlow]);
+
+  // 平滑飞跃定位单个目标节点（搜索命中、面包屑跳转、活跃胶囊、键盘树导航）。
+  useEffect(() => {
+    if (!flyToRequest || flyToRequest.seq === consumedFlyToSeqRef.current || !sizeReady || !layoutReady) return;
+    const target = nodes.find((node) => node.id === flyToRequest.nodeId);
+    if (!target) return;
+    consumedFlyToSeqRef.current = flyToRequest.seq;
+    const width = Number(target.width ?? target.style?.width ?? 260);
+    const height = Number(target.height ?? target.style?.height ?? 140);
+    const currentZoom = reactFlow.getViewport().zoom;
+    const zoom = Math.max(0.75, Math.min(1.25, currentZoom < 0.7 ? 0.92 : currentZoom));
+    void reactFlow.setCenter(
+      target.position.x + width / 2,
+      target.position.y + height / 2,
+      { zoom, duration: viewportMotionDuration(260) },
+    );
+  }, [flyToRequest, layoutReady, nodes, reactFlow, sizeReady]);
+
+  // 快捷键 Shift+1 / 0 适配当前全图。
+  useEffect(() => {
+    if (!fitAllRequestSeq || fitAllRequestSeq === consumedFitAllSeqRef.current || !sizeReady || nodes.length === 0) {
+      return;
+    }
+    consumedFitAllSeqRef.current = fitAllRequestSeq;
+    const right = flowWidth >= 900 ? 180 : 0;
+    const top = flowHeight >= 320 ? 64 : 0;
+    const viewport = getViewportForBounds(
+      getNodesBounds(nodes),
+      flowWidth - right,
+      flowHeight - top,
+      resolveFitMinZoom(false),
+      1.05,
+      0.1,
+    );
+    void reactFlow.setViewport(
+      { ...viewport, y: viewport.y + top },
+      { duration: viewportMotionDuration(260) },
+    );
+  }, [fitAllRequestSeq, flowHeight, flowWidth, nodes, reactFlow, sizeReady]);
 
   useEffect(() => {
     const previous = flowSizeRef.current;
@@ -100,7 +188,7 @@ export function CanvasViewportController({
         requestNodeIds?.length ? 0.7 : 0.1,
       );
       void reactFlow.setViewport({ ...viewport, y: viewport.y + top }, {
-        duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 320,
+        duration: viewportMotionDuration(320),
       });
     };
     frame = window.requestAnimationFrame(fitWhenMeasured);

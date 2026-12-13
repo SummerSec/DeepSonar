@@ -121,6 +121,7 @@ export function useCanvasLayout({
 
   return {
     layoutSubgraph,
+    layoutKey,
     fallbackPos,
     elkPos,
     elkEdgePoints,
