@@ -13,6 +13,7 @@ import {
   DEFAULT_MAX_BYTES_PER_PROJECT,
   DEFAULT_RETENTION_DAYS,
   TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES,
+  TrafficAuditIngestBatchBodySchema,
   TrafficAuditPolicyPatchSchema,
   normalizePathEvidence,
   parseTrafficSortDir,
@@ -24,13 +25,19 @@ import os from "node:os";
 import path from "node:path";
 import { addonLineToIngest, captureAttemptAttached, readAddonBlob } from "./capture-ingest.js";
 import {
+  applyIdempotentShipperDropTotal,
   clearTrafficAuditIngestTokensForTests,
   isTrafficAuditAttemptAttached,
   issueTrafficAuditIngestToken,
   markTrafficAuditAttemptAttached,
+  recordLegacyShipperDropDelta,
   revokeTrafficAuditIngestToken,
   verifyTrafficAuditIngestToken,
 } from "./ingest-auth.js";
+import {
+  canonicalJson,
+  compareExistingTrafficRecord,
+} from "./ingest-idempotency.js";
 import {
   defaultTrafficAuditPolicy,
   freezeTrafficAuditPolicyForProject,
@@ -351,4 +358,140 @@ test("traffic sort_dir validation fails closed and ingest route raises bodyLimit
     routesSrc,
     /\/internal\/traffic-audit\/v1\/attempts\/:attemptId\/ingest"[\s\S]*?bodyLimit:\s*TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES/,
   );
+});
+
+test("ingest idempotency distinguishes exact/fallback retries from conflicting seq payloads and deduplicates dropped_total", async () => {
+  assert.equal(
+    TrafficAuditIngestBatchBodySchema.safeParse({ records: [], dropped_delta: 2, dropped_total: 5 }).success,
+    true,
+  );
+  assert.equal(
+    TrafficAuditIngestBatchBodySchema.safeParse({ records: [], dropped_total: -1 }).success,
+    false,
+  );
+  assert.equal(
+    canonicalJson({ b: 1, a: { d: 2, c: 3 } }),
+    canonicalJson({ a: { c: 3, d: 2 }, b: 1 }),
+  );
+
+  const existing = {
+    traffic_class: "target",
+    protocol: "https",
+    capture_status: "complete",
+    visibility_reason: null,
+    method: "GET",
+    scheme: "https",
+    target_host: "api.target.local",
+    target_port: 443,
+    path_query: "/v1/items?page=1",
+    status_code: 200,
+    dns_evidence_json: { transport: "udp", query_name: "api.target.local", answers: ["198.51.100.1"] },
+    blob_sha256: "a".repeat(64),
+  };
+  const sameIncoming = {
+    trafficClass: "target" as const,
+    protocol: "https" as const,
+    captureStatus: "complete" as const,
+    visibilityReason: null,
+    method: "GET",
+    scheme: "https",
+    targetHost: "api.target.local",
+    targetPort: 443,
+    pathQuery: "/v1/items?page=1",
+    statusCode: 200,
+    dnsEvidence: { answers: ["198.51.100.1"], query_name: "api.target.local", transport: "udp" },
+    blobSha256: "a".repeat(64),
+  };
+
+  assert.deepEqual(compareExistingTrafficRecord(existing, sameIncoming), { match: true });
+
+  // Metadata-only probe fallback for an already-committed complete record stays idempotent.
+  assert.deepEqual(
+    compareExistingTrafficRecord(existing, {
+      ...sameIncoming,
+      captureStatus: "truncated",
+      visibilityReason: "ingest_payload_too_large",
+      blobSha256: null,
+    }),
+    { match: true },
+  );
+
+  // Server-quota-truncated existing row matches original full-payload retry.
+  assert.deepEqual(
+    compareExistingTrafficRecord(
+      {
+        ...existing,
+        capture_status: "truncated",
+        visibility_reason: "attempt_storage_quota_exceeded",
+        blob_sha256: null,
+      },
+      sameIncoming,
+    ),
+    { match: true },
+  );
+
+  // Differing path or payload hash on the same seq is explicitly flagged as conflict.
+  const diffPath = compareExistingTrafficRecord(existing, { ...sameIncoming, pathQuery: "/v1/other" });
+  assert.equal(diffPath.match, false);
+  if (!diffPath.match) assert.deepEqual(diffPath.mismatchedFields, ["path_query"]);
+
+  const diffBlob = compareExistingTrafficRecord(existing, { ...sameIncoming, blobSha256: "b".repeat(64) });
+  assert.equal(diffBlob.match, false);
+  if (!diffBlob.match) assert.deepEqual(diffBlob.mismatchedFields, ["blob_sha256"]);
+
+  // Monotonic dropped_total accounting serializes concurrent retries and never advances on DB failure.
+  clearTrafficAuditIngestTokensForTests();
+  const attemptId = "44444444-4444-4444-8444-444444444444";
+  issueTrafficAuditIngestToken({
+    projectId: "11111111-1111-4111-8111-111111111111",
+    canvasId: "22222222-2222-4222-8222-222222222222",
+    jobId: "33333333-3333-4333-8333-333333333333",
+    attemptId,
+    maxBytes: 1024 * 1024,
+  });
+  let totalPersisted = 0;
+
+  await assert.rejects(
+    applyIdempotentShipperDropTotal(attemptId, 2, async () => {
+      throw new Error("simulated db failure");
+    }),
+    /simulated db failure/,
+  );
+  assert.equal(totalPersisted, 0);
+
+  // Concurrent retries carrying the same dropped_total=2 must apply delta=2 exactly once.
+  const [r1, r2] = await Promise.all([
+    applyIdempotentShipperDropTotal(attemptId, 2, async (delta) => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      totalPersisted += delta;
+      return delta;
+    }),
+    applyIdempotentShipperDropTotal(attemptId, 2, async (delta) => {
+      totalPersisted += delta;
+      return delta;
+    }),
+  ]);
+  assert.equal(r1.effectiveDelta + r2.effectiveDelta, 2);
+  assert.equal(totalPersisted, 2);
+
+  // Subsequent drop brings total from 2 to 5 -> effectiveDelta = 3.
+  const r3 = await applyIdempotentShipperDropTotal(attemptId, 5, async (delta) => {
+    totalPersisted += delta;
+    return delta;
+  });
+  assert.equal(r3.effectiveDelta, 3);
+  assert.equal(totalPersisted, 5);
+
+  // Legacy delta advances the same watermark so later dropped_total stays consistent.
+  await recordLegacyShipperDropDelta(attemptId, 1, async (delta) => {
+    totalPersisted += delta;
+  });
+  assert.equal(totalPersisted, 6);
+  const r4 = await applyIdempotentShipperDropTotal(attemptId, 6, async (delta) => {
+    totalPersisted += delta;
+    return delta;
+  });
+  assert.equal(r4.effectiveDelta, 0);
+  assert.equal(totalPersisted, 6);
+  clearTrafficAuditIngestTokensForTests();
 });

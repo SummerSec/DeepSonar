@@ -21,12 +21,18 @@ import {
   parseTrafficSortDir,
 } from "./contract.js";
 import { addonLineToIngest } from "./capture-ingest.js";
-import { markTrafficAuditAttemptAttached, verifyTrafficAuditIngestToken } from "./ingest-auth.js";
 import {
+  applyIdempotentShipperDropTotal,
+  markTrafficAuditAttemptAttached,
+  recordLegacyShipperDropDelta,
+  verifyTrafficAuditIngestToken,
+} from "./ingest-auth.js";
+import {
+  TrafficAuditSeqConflictError,
   deleteTrafficEvidence,
   getProjectTrafficAuditPolicy,
   getTrafficEvidenceDetail,
-  ingestTrafficRecord,
+  ingestTrafficRecordIdempotent,
   purgeExpiredTrafficEvidence,
   queryTrafficEvidence,
   readTrafficEvidenceRaw,
@@ -404,6 +410,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       attemptId: lease.attemptId,
     };
     let ingested = 0;
+    let duplicates = 0;
     let skipped = 0;
     for (const rawItem of parsed.data.records) {
       const recordInput = addonLineToIngest(rawItem, scope);
@@ -417,26 +424,70 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       if ((!recordInput.agentRole || recordInput.agentRole === "unknown") && lease.agentRole) {
         recordInput.agentRole = lease.agentRole;
       }
-      await ingestTrafficRecord(recordInput, { maxBytesPerAttempt: lease.maxBytes });
-      ingested += 1;
+      try {
+        const result = await ingestTrafficRecordIdempotent(recordInput, { maxBytesPerAttempt: lease.maxBytes });
+        if (result.outcome === "inserted") ingested += 1;
+        else duplicates += 1;
+      } catch (error) {
+        if (error instanceof TrafficAuditSeqConflictError) {
+          markTrafficAuditAttemptAttached(attemptId, ingested);
+          return reply.code(409).send({
+            error: error.message,
+            error_code: error.errorCode,
+            seq: error.seq,
+            mismatched_fields: error.mismatchedFields,
+            ingested,
+            duplicates,
+            skipped,
+          });
+        }
+        throw error;
+      }
     }
     markTrafficAuditAttemptAttached(attemptId, ingested);
     let droppedRecorded = 0;
-    if ((parsed.data.dropped_delta && parsed.data.dropped_delta > 0) || parsed.data.alert_code) {
-      droppedRecorded = parsed.data.dropped_delta ?? 0;
-      await recordTrafficCaptureAlert({
-        jobId: lease.jobId,
-        attemptId: lease.attemptId,
-        status: parsed.data.session_status ?? "incomplete",
-        alertCode: parsed.data.alert_code ?? "shipper_dropped",
-        alertMessage: parsed.data.alert_message ?? `sidecar dropped ${droppedRecorded} traffic record(s)`,
-        recordsDroppedDelta: droppedRecorded,
+    if (parsed.data.dropped_total !== undefined) {
+      const targetTotal = parsed.data.dropped_total;
+      if (targetTotal > 0 || parsed.data.alert_code) {
+        const applied = await applyIdempotentShipperDropTotal(
+          attemptId,
+          targetTotal,
+          async (effectiveDelta, previousTotal) => {
+            const shouldRecordAlert = effectiveDelta > 0
+              || (Boolean(parsed.data.alert_code)
+                && (targetTotal === 0 || parsed.data.alert_code !== "shipper_dropped" || previousTotal === 0));
+            if (!shouldRecordAlert) return;
+            await recordTrafficCaptureAlert({
+              jobId: lease.jobId,
+              attemptId: lease.attemptId,
+              status: parsed.data.session_status ?? "incomplete",
+              alertCode: parsed.data.alert_code ?? "shipper_dropped",
+              alertMessage: parsed.data.alert_message ?? `sidecar dropped ${effectiveDelta} traffic record(s)`,
+              recordsDroppedDelta: effectiveDelta,
+            });
+          },
+        );
+        droppedRecorded = applied.effectiveDelta;
+      }
+    } else if ((parsed.data.dropped_delta && parsed.data.dropped_delta > 0) || parsed.data.alert_code) {
+      const legacyDelta = parsed.data.dropped_delta ?? 0;
+      await recordLegacyShipperDropDelta(attemptId, legacyDelta, async () => {
+        await recordTrafficCaptureAlert({
+          jobId: lease.jobId,
+          attemptId: lease.attemptId,
+          status: parsed.data.session_status ?? "incomplete",
+          alertCode: parsed.data.alert_code ?? "shipper_dropped",
+          alertMessage: parsed.data.alert_message ?? `sidecar dropped ${legacyDelta} traffic record(s)`,
+          recordsDroppedDelta: legacyDelta,
+        });
       });
+      droppedRecorded = legacyDelta;
     }
     return {
       ok: true,
       attempt_id: attemptId,
       ingested,
+      duplicates,
       skipped,
       dropped_recorded: droppedRecorded,
     };
