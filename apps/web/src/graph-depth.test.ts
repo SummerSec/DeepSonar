@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { CanvasEdge, CanvasNode } from "./api";
 import {
-  budgetAfterNodeExpand,
   buildOutgoing,
   capRenderedIds,
   childLimitFor,
@@ -11,6 +10,7 @@ import {
   computeVisibleIds,
   DEFAULT_CHILD_LIMIT,
   DEFAULT_VISIBLE_NODE_BUDGET,
+  effectiveVisibleNodeBudget,
   MAX_RENDERED_NODES,
   nextVisibleNodeBudget,
   remainingCappedChildren,
@@ -107,46 +107,73 @@ test("default total budget bounds shallow wide graphs and reveals stable batches
   assert.equal(nextVisibleNodeBudget(MAX_RENDERED_NODES, 500), MAX_RENDERED_NODES);
 });
 
-test("expanding a deeper node raises budget and prioritizes its direct children over shallow siblings", () => {
+test("expanding a deeper node derives temporary budget and collapsing restores exact initial set", () => {
   const intents = Array.from({ length: 6 }, (_, i) => node(`intent-${i}`, "intent"));
-  const shallowFacts = Array.from({ length: 18 }, (_, i) => node(`fact-${i}`, "fact"));
+  const shallowFacts = Array.from({ length: 24 }, (_, i) => node(`fact-${i}`, "fact"));
   const deepChildren = Array.from({ length: 5 }, (_, i) => node(`deep-${i}`, "finding"));
-  const nodes = [node("root", "root"), ...intents, ...shallowFacts, ...deepChildren];
+  const grandChild = node("grand-0", "fact");
+  const nodes = [node("root", "root"), ...intents, ...shallowFacts, ...deepChildren, grandChild];
   const edges: CanvasEdge[] = [
     ...intents.map((item) => edge("root", item.id)),
     ...shallowFacts.map((item, i) => edge(`intent-${i % 3}`, item.id)),
     ...deepChildren.map((item) => edge("fact-0", item.id)),
+    // 回边指向 root 不得额外抬高派生预算
+    edge("fact-0", "root", "fact-0->root-back"),
+    edge("deep-0", grandChild.id),
   ];
   const outgoing = buildOutgoing(edges, nodes);
   const depths = computeNodeDepths(nodes, edges, outgoing);
-  const expanded = new Set(["fact-0"]);
-  const visible = computeVisibleIds(
-    nodes,
-    edges,
-    depths,
-    3,
-    expanded,
-    new Set(),
-    (id) => childLimitFor(id, new Map()),
-    outgoing,
-  );
-  // 浅层已经占满默认 24 节点：未抬预算或无优先集时，deep-*（depth=4）会被截掉。
-  const withoutFix = capRenderedIds(visible, nodes, depths, DEFAULT_VISIBLE_NODE_BUDGET);
-  assert.equal(withoutFix.ids.has("deep-0"), false);
 
-  const raisedBudget = budgetAfterNodeExpand(DEFAULT_VISIBLE_NODE_BUDGET, outgoing, "fact-0", new Map());
-  assert.equal(raisedBudget, DEFAULT_VISIBLE_NODE_BUDGET + deepChildren.length);
-  const priority = collectExpandedPriorityIds(expanded, outgoing, (id) => childLimitFor(id, new Map()));
-  const withFix = capRenderedIds(visible, nodes, depths, raisedBudget, priority);
-  for (const child of deepChildren) {
-    assert.equal(withFix.ids.has(child.id), true, `expanded child ${child.id} must stay visible`);
+  const project = (baseBudget: number, expanded: ReadonlySet<string>, collapsed: ReadonlySet<string>) => {
+    const visible = computeVisibleIds(
+      nodes,
+      edges,
+      depths,
+      3,
+      expanded,
+      collapsed,
+      (id) => childLimitFor(id, new Map()),
+      outgoing,
+    );
+    const budget = effectiveVisibleNodeBudget(baseBudget, expanded, visible, depths, 3, outgoing, new Map());
+    const priority = expanded.size > 0
+      ? collectExpandedPriorityIds(expanded, outgoing, (id) => childLimitFor(id, new Map()))
+      : undefined;
+    return { visible, budget, capped: capRenderedIds(visible, nodes, depths, budget, priority) };
+  };
+
+  const initial = project(DEFAULT_VISIBLE_NODE_BUDGET, new Set(), new Set());
+  assert.equal(initial.capped.ids.size, DEFAULT_VISIBLE_NODE_BUDGET);
+  assert.ok(initial.capped.truncated > 0, "initial graph must be truncated under default budget");
+
+  // 连续展开/收起同一节点两次：展开时显示直接子节点，收起后还原到与初始完全一致的集合。
+  for (let round = 0; round < 2; round += 1) {
+    const expanded = project(DEFAULT_VISIBLE_NODE_BUDGET, new Set(["fact-0"]), new Set());
+    assert.equal(expanded.budget, DEFAULT_VISIBLE_NODE_BUDGET + deepChildren.length);
+    for (const child of deepChildren) {
+      assert.equal(expanded.capped.ids.has(child.id), true, `round ${round}: expanded child ${child.id} must stay visible`);
+    }
+
+    const collapsed = project(DEFAULT_VISIBLE_NODE_BUDGET, new Set(), new Set());
+    assert.equal(collapsed.budget, DEFAULT_VISIBLE_NODE_BUDGET);
+    assert.deepEqual([...collapsed.capped.ids], [...initial.capped.ids]);
   }
 
-  // 即使总预算已顶到上限，显式展开节点的直接后继仍优先保留。
-  const tightCap = capRenderedIds(visible, nodes, depths, DEFAULT_VISIBLE_NODE_BUDGET, priority);
-  for (const child of deepChildren) {
-    assert.equal(tightCap.ids.has(child.id), true, `expanded child ${child.id} must survive tight cap`);
-  }
+  // 嵌套展开后再收起上层祖先：不可达的孙节点不得残留预算。
+  const nestedExpanded = project(DEFAULT_VISIBLE_NODE_BUDGET, new Set(["fact-0", "deep-0"]), new Set());
+  assert.equal(nestedExpanded.budget, DEFAULT_VISIBLE_NODE_BUDGET + deepChildren.length + 1);
+  const ancestorCollapsed = project(DEFAULT_VISIBLE_NODE_BUDGET, new Set(["deep-0"]), new Set());
+  assert.equal(ancestorCollapsed.budget, DEFAULT_VISIBLE_NODE_BUDGET);
+  assert.deepEqual([...ancestorCollapsed.capped.ids], [...initial.capped.ids]);
+
+  // 显式「加载更多」提高基础预算，不受后续单节点收起回退影响。
+  const raisedBase = nextVisibleNodeBudget(DEFAULT_VISIBLE_NODE_BUDGET, initial.visible.size);
+  const afterRevealMore = project(raisedBase, new Set(), new Set());
+  assert.equal(afterRevealMore.capped.ids.size, initial.visible.size);
+  const afterRevealExpand = project(raisedBase, new Set(["fact-0"]), new Set());
+  assert.equal(afterRevealExpand.capped.ids.has("deep-0"), true);
+  const afterRevealCollapse = project(raisedBase, new Set(), new Set());
+  assert.equal(afterRevealCollapse.capped.ids.size, initial.visible.size);
 });
 
 test("reusing prebuilt outgoing yields identical depths and visible ids", () => {
