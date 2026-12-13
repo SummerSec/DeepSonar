@@ -159,7 +159,7 @@ try {
   const encrypted = credentials.encryptSecret(secret);
   await sql`INSERT INTO credentials (id,name,kind,provider,ciphertext,nonce,auth_tag,fingerprint,last4,status,agent_cli,public_metadata_json)
     VALUES (${credentialId},'Disposable local model fixture','llm_provider','anthropic',${encrypted.ciphertext},${encrypted.nonce},${encrypted.auth_tag},
-      ${credentials.fingerprintOf(secret)},${credentials.last4Of(secret)},'active','claude-code',${sql.json({ base_url: model.url })})`;
+      ${credentials.fingerprintOf(secret)},${credentials.last4Of(secret)},'active','pi',${sql.json({ base_url: model.url })})`;
   const { freezeGatewayProviderBinding } = await import("../../apps/scheduler/src/gateway-provider-binding.js");
   const [boundCredential] = await sql`SELECT * FROM credentials WHERE id = ${credentialId}`;
   const gatewayProviderBinding = freezeGatewayProviderBinding({
@@ -186,7 +186,7 @@ try {
   const file = (name: string, content: string) => ({ path: name, content, content_sha256: createHash("sha256").update(content).digest("hex") });
   const makeSnapshot = (mode: string, extra: Record<string, unknown> = {}) => ({
     name: mode === "verify" ? "verify" : "audit", role_kind: mode === "verify" ? "system" : "role",
-    agent_cli: "claude-code", agent_runtime: snapshotHelpers.freezeAgentCliRuntime(snapshotHelpers.AGENT_CLI_RUNTIME_ADAPTERS["claude-code"]),
+    agent_cli: "pi", agent_runtime: snapshotHelpers.freezeAgentCliRuntime(snapshotHelpers.AGENT_CLI_RUNTIME_ADAPTERS.pi),
     credential_id: credentialId, credential_provider: "anthropic", gateway_provider_binding: gatewayProviderBinding,
       runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} }, model: "claude-sonnet-4-5", upstream_model: "claude-sonnet-4-5",
     env_vars: {}, env_keys: [], skills: [], commands: [], mcps: [], subagents: [], modules: [], module_selectors: [],
