@@ -21,9 +21,13 @@
 
 - 数据库基线由 schema 89（`v0.8.3`）推进至 schema 90（#1579 新增 `canvas_coverage_items` 定列骨架表及 5 条索引）。已有非空数据库升级前必须先备份、验证备份可还原，并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`）；不执行自动迁移。
 - **两类已有实例的官方 Skill 源升级边界**（已发布的不可变 `v0.8.3` tag 不修改）：
-  - **仍在 `v0.8.2`（schema 88）及更早版本的非空库**：直接升级至 `v0.8.4`（schema 90）并执行受控重建，可同时获得 `DeepSonar-Builtin`（`f150...`）、`DeepSonar-Skills`（`f250...`）与 `canvas_coverage_items` 表，并保留管理员既有平台/项目停用与删除状态。
-  - **此前已由 `v0.8.2` 升级至 `v0.8.3` 的受影响实例**：本版本重建**不会**自动恢复缺失的 `DeepSonar-Skills`（旧 `f150...` 已改指向 `DeepSonar.git`，不得凭缺行推断应复活）。手工调用 `POST /skill-sources` 登记（`apps/scheduler/src/domains/skill-source/registration.ts:43-66`）**不是**恢复官方种子的同义词：有同规范身份时复用旧行，否则以随机 UUID 插入并按表默认落为 `quarantined`、`enabled = false`、`auto_update = 'default'`，不会恢复原官方固定 ID 与自动更新默认设置。已受影响实例的可审计恢复单列在 #1588 跟踪。
+  - **仍在 `v0.8.2`（schema 88）的非空库**：直接升级至 `v0.8.4`（schema 90）并执行受控重建，已通过同 SHA 隔离 PostgreSQL 回归验证，可同时获得 `DeepSonar-Builtin`（`f150...`）、`DeepSonar-Skills`（`f250...`）与 `canvas_coverage_items` 表，并保留管理员既有平台/项目停用与删除状态。**早于 `v0.8.2` 的历史版本**仅在保留可识别旧 `f150...` 源（`DeepSonar-Skills.git` / `main`）的条件下走同一补建分支，本版本未对各更早历史版本逐一执行实库验收。
+  - **此前已由 `v0.8.2` 升级至 `v0.8.3` 的受影响实例**：本版本**不提供**自动或受控恢复入口，相关恢复能力尚未实现与验收（旧 `f150...` 已改指向 `DeepSonar.git`，不得凭缺行推断复活；历史背景记录见已关闭的 #1588）。手工调用 `POST /skill-sources` 登记（`apps/scheduler/src/domains/skill-source/registration.ts:43-66`）**不是**恢复官方种子的同义词：有同规范身份时复用旧行，否则以随机 UUID 插入并按表默认落为 `quarantined`、`enabled = false`、`auto_update = 'default'`，不会恢复原官方固定 ID 与自动更新默认设置。
 - 控制面 `deepsonar-scheduler` 镜像基础层切换为 `node:24-bookworm-slim`（`linux/amd64` + `linux/arm64`）并内置 `vulnology` 二进制；默认维持观察模式（`DEEPSONAR_VULNOLOGY_ENFORCE=false`）。真实模型召回率与上游 Provider 缓存命中收益未实测，保持 `unknown`。
+
+### 已知问题
+
+- **Web 撤销浮条与连续生成 Token 遮罩状态（#1584）**：`UndoBar` 在撤销归档请求返回前即显示已恢复且项目知识页未绑定关闭回调；`TokensPanel` 复用同一个 `SecretRevealRow` 时，在未关闭卡片情况下连续创建/轮换 Token 不会自动重置显隐状态。上述两项交互回归暂未在本版本修复。
 
 ## [0.8.3] - 2026-12-13
 
