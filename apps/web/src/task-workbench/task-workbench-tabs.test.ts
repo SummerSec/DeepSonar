@@ -110,3 +110,34 @@ test("#1057 响应式：768–1023 走抽屉、状态摘要不再单行截断", 
   assert.match(css.slice(mediaStart, railBlock), /max-width: 1023px/);
   assert.match(page, /line-clamp-2 font-mono text-\[12px\] leading-4 text-red-400/);
 });
+
+test("项目二级导航同步展示在左侧边栏并带图标，且全站关键布局适配多屏", () => {
+  const shell = readFileSync(new URL("../layout/AppShell.tsx", import.meta.url), "utf8");
+  const projectLayout = readFileSync(new URL("../pages/ProjectLayout.tsx", import.meta.url), "utf8");
+  const filterBarCss = readFileSync(new URL("../filter-bar.css", import.meta.url), "utf8");
+  const images = readFileSync(new URL("../pages/RuntimeImagesPage.tsx", import.meta.url), "utf8");
+  const settings = readFileSync(new URL("../SettingsPanel.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+  const facts = readFileSync(new URL("../FactEvidenceTable.tsx", import.meta.url), "utf8");
+  const usage = readFileSync(new URL("../UsageLedgerBoard.tsx", import.meta.url), "utf8");
+
+  assert.match(shell, /className="project-nav"/);
+  assert.match(shell, /PROJECT_TABS\.map\(/);
+  assert.match(shell, /<MainNav projectId=\{projectId\} \/>/);
+  assert.match(shell, /<MainNav projectId=\{projectId\} onNavigate=/);
+
+  assert.match(projectLayout, /icon:\s*Crosshair/);
+  assert.match(projectLayout, /icon:\s*Gear/);
+  assert.match(projectLayout, /scrollIntoView\(\{/);
+  assert.match(projectLayout, /ResizeObserver/);
+
+  assert.match(filterBarCss, /\.filter-control:has\(> \.searchable-select-trigger\)/);
+  assert.match(filterBarCss, /@container filters \(max-width: 66rem\)/);
+  assert.match(images, /grid grid-cols-1 gap-4 xl:grid-cols-2/);
+  assert.match(images, /surface-shell min-w-0/);
+  assert.match(settings, /grid grid-cols-1 gap-3 sm:grid-cols-2/);
+  assert.match(styles, /container-type:\s*inline-size;/);
+  assert.match(styles, /@container \(max-width: 820px\)/);
+  assert.match(facts, /grid grid-cols-1 gap-3 md:hidden/);
+  assert.match(usage, /usage-ledger__table-wrap/);
+});

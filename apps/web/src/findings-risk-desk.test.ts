@@ -175,6 +175,22 @@ test("research badges stay independent from verify and severity", () => {
   assert.match(panel, /aria-label="语义去重与研究优先级"/);
 });
 
+test("finding, job, report and detail layouts stay responsive without inline table-head clipping", () => {
+  const findings = readFileSync(new URL("./pages/FindingsPage.tsx", import.meta.url), "utf8");
+  const jobs = readFileSync(new URL("./pages/JobsPage.tsx", import.meta.url), "utf8");
+  const reports = readFileSync(new URL("./pages/ProjectReportsPage.tsx", import.meta.url), "utf8");
+  const detail = readFileSync(new URL("./FindingDetailPanel.tsx", import.meta.url), "utf8");
+
+  for (const [name, src] of [["FindingsPage", findings], ["JobsPage", jobs]] as const) {
+    assert.match(src, /<FilterBar\b/, `${name} should use shared responsive FilterBar`);
+    assert.doesNotMatch(src, /table-head-cell|data-table-adaptive/, `${name} must not clip filters inside fixed table headers`);
+    assert.match(src, /<div className="grid grid-cols-1 gap-3">/, `${name} mobile cards must enforce single-column width containment`);
+    assert.match(src, /surface-shell min-w-0/, `${name} mobile cards must allow shrinking inside grid tracks`);
+  }
+  assert.match(reports, /flex flex-col gap-2\.5 px-3\.5 py-3 sm:flex-row sm:items-center sm:gap-3/);
+  assert.match(detail, /grid min-w-0 grid-cols-1 items-center gap-2[^\n]+sm:grid-cols-\[minmax\(0,1fr\)_auto_minmax\(0,1fr\)\]/);
+});
+
 test("short finding ID copies the UUID and reports the clipboard result", async () => {
   const findingId = "151fc2c7-5823-44d0-bb8b-3e2d059aa4ac";
   const dom = new JSDOM("<main></main>");
