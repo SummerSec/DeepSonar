@@ -751,6 +751,9 @@ if (!testDatabaseUrl) {
       // 3) Conflicting payload on an existing seq -> explicit 409 TRAFFIC_SEQ_CONFLICT.
       const idempAtt = randomUUID();
       await sql`
+        UPDATE job_attempts SET status = 'succeeded', phase = 'terminal'
+        WHERE id = ${phase2Att}`;
+      await sql`
         INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
         VALUES (${idempAtt}, ${jobA1}, 100, 'active', 'agent.ready')`;
       await openTrafficCaptureSession({
@@ -1003,6 +1006,9 @@ if (!testDatabaseUrl) {
       // Path 4: quota-truncated row proves identical retry via unpersisted_payload_sha256,
       // and explicitly rejects same-metadata / different-body retry with 409 TRAFFIC_SEQ_CONFLICT.
       const quotaAtt = randomUUID();
+      await sql`
+        UPDATE job_attempts SET status = 'succeeded', phase = 'terminal'
+        WHERE id = ${idempAtt}`;
       await sql`
         INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
         VALUES (${quotaAtt}, ${jobA1}, 101, 'active', 'agent.ready')`;
