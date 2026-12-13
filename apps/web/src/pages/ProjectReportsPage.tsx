@@ -37,7 +37,7 @@ function DeliverableActions({
   onAction: (row: ReportDeliverable, action: ReportDeliverableNextAction) => void;
 }) {
   return (
-    <div className="ml-auto flex flex-wrap items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
       {row.nextActions.map((action) => {
         if (action === "read" || action === "view_finding") {
           return (
@@ -193,21 +193,26 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
             <h2 className="mb-2 text-[13px] font-medium text-zinc-300">交付物队列</h2>
             <ul className="divide-y divide-white/[.06] rounded-[16px] border border-white/[.06]">
               {deliverables.map((row) => (
-                <li key={row.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-3">
-                  <FileText size={14} className="text-acc-400" />
-                  <span className="font-mono text-[10px] text-zinc-500">{DELIVERABLE_KIND_LABEL[row.kind]}</span>
-                  {row.severity && <SeverityBadge severity={row.severity} />}
+                <li key={row.id} className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:gap-3">
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <FileText size={14} className="shrink-0 text-acc-400" />
+                    <span className="font-mono text-[10px] text-zinc-500">{DELIVERABLE_KIND_LABEL[row.kind]}</span>
+                    {row.severity && <SeverityBadge severity={row.severity} />}
+                    <span className="ml-auto sm:hidden"><StatusBadge status={row.status} /></span>
+                  </div>
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] text-zinc-200">{row.title}</div>
-                    <div className="mt-1 font-mono text-[10px] text-zinc-600">
+                    <div className="break-words text-[13px] font-medium text-zinc-200 sm:truncate">{row.title}</div>
+                    <div className="mt-1 break-words font-mono text-[10px] leading-relaxed text-zinc-600">
                       {row.task.title}
                       {row.summary ? ` · ${row.summary}` : ""}
                       {row.version != null ? ` · v${row.version}` : ""}
                       {row.evidenceSnapshotAt ? ` · 证据 ${formatTime(row.evidenceSnapshotAt)}` : ""}
                     </div>
                   </div>
-                  <StatusBadge status={row.status} />
-                  <DeliverableActions row={row} busy={busyId === row.id} onAction={(item, action) => void runAction(item, action)} />
+                  <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+                    <span className="hidden sm:inline-flex"><StatusBadge status={row.status} /></span>
+                    <DeliverableActions row={row} busy={busyId === row.id} onAction={(item, action) => void runAction(item, action)} />
+                  </div>
                 </li>
               ))}
             </ul>
@@ -219,21 +224,23 @@ export function ProjectReportsPage({ embedded = false }: { embedded?: boolean } 
             </p>
             <ul className="divide-y divide-white/[.06] rounded-[16px] border border-white/[.06]">
               {taskContexts.map((task) => (
-                <li key={task.canvasId} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-3">
+                <li key={task.canvasId} className="flex flex-col gap-2 px-3.5 py-3 sm:flex-row sm:items-center sm:gap-3">
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] text-zinc-200">{task.title}</div>
-                    <div className="mt-1 font-mono text-[10px] text-zinc-600">
+                    <div className="break-words text-[13px] font-medium text-zinc-200 sm:truncate">{task.title}</div>
+                    <div className="mt-1 break-words font-mono text-[10px] leading-relaxed text-zinc-600">
                       {task.kind} · {task.taskReportCount} 个总报告版本 · {task.confirmedFindingCount} 条 Finding 报告
                       {task.pendingCount > 0 ? ` · ${task.pendingCount} 项待处理` : ""}
                       {!task.hasOutput ? " · 无产出" : ""}
                     </div>
                   </div>
-                  {task.archived && (
-                    <span className="rounded-full bg-white/[.04] px-2 py-0.5 font-mono text-[9px] text-zinc-500">已归档</span>
-                  )}
-                  <Link to={task.href} className="font-mono text-[11px] text-acc-300 hover:text-acc-200">
-                    任务报告页
-                  </Link>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {task.archived && (
+                      <span className="rounded-full bg-white/[.04] px-2 py-0.5 font-mono text-[9px] text-zinc-500">已归档</span>
+                    )}
+                    <Link to={task.href} className="font-mono text-[11px] text-acc-300 hover:text-acc-200">
+                      任务报告页
+                    </Link>
+                  </div>
                 </li>
               ))}
             </ul>
