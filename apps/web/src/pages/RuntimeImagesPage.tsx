@@ -108,6 +108,18 @@ function localCheckStyle(value: boolean | null | undefined): string {
       : "theme-chip ring-1 ring-[var(--line)]";
 }
 
+const OFFICIAL_DESCRIPTION_ZH: Record<string, string> = {
+  "deepsonar-chrome-audit": "Chrome / C++ 静态分析专项运行时（含 Semgrep C++、Clang/LLVM 与 binutils）",
+  "deepsonar-chrome-fuzz": "V8 d8 模糊测试专项运行时（含 Clang/LLVM、libFuzzer 与 AFL++）",
+  "deepsonar-chrome-test": "Chromium 无头浏览器与 CDP 动态验证专项运行时",
+};
+
+function imageDescriptionLabel(image: RuntimeImageSummary): string {
+  const raw = image.description?.trim() ?? "";
+  if (raw && /[\u4e00-\u9fff]/u.test(raw)) return raw;
+  return OFFICIAL_DESCRIPTION_ZH[image.image_key] ?? (raw || "暂无描述");
+}
+
 function registrySourceLabel(registry: RuntimeImageRegistry): string {
   const source = registry.source;
   if (typeof source === "string") {
@@ -812,76 +824,65 @@ export function RuntimeImagesPage() {
       <PageHeader
         title={projectId ? "镜像 · 项目视图" : "镜像市场"}
         eyebrow="TRUSTED RUNTIME CATALOG"
-        subtitle={
-          <span className="inline-flex items-center gap-0.5">
-            {projectId ? "排除非 base · 启用已绑定第三方（无钉版本）" : "系统底座 · 官方专项 · 第三方隔离准入"}
-            <HelpTip label={projectId ? "项目运行镜像说明" : "镜像市场说明"}>
-              {projectId
-                ? "系统底座恒可用；其它官方镜像默认可用，可按项目排除。第三方须平台绑定可见范围后由项目启用。版本跟随平台通道，Job 创建时冻结 digest。"
-                : "系统运行环境（deepsonar-base）是调度默认底座，与专项镜像（Kali / Audit 等）不同层。「专项」需角色显式绑定；第三方须隔离区准入。共用 digest / 扫描 / 审批证据链，但卡片按类别分区。"}
-            </HelpTip>
-          </span>
-        }
+        subtitle={undefined}
         actions={
-          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
-            <label className="selector-search min-w-0 flex-1 sm:min-w-[220px]">
-              <MagnifyingGlass size={14} />
-              <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索镜像、发布者、key" />
-            </label>
-            {!projectId && (
-              <>
-                <button className="secondary-button" disabled={busy !== null} onClick={syncRegistry} title="刷新服务器配置的受治理官方目录（失败则用内置回退）">
-                  <ArrowsClockwise size={14} /> 同步市场
-                </button>
-                <label
-                  className={`secondary-button cursor-pointer ${busy !== null || !canManageCatalog ? "pointer-events-none opacity-50" : ""}`}
-                  title="手动更新市场：选择本机 runtime-image-registry.json 上传并登记到数据库"
-                >
-                  <DownloadSimple size={14} className="rotate-180" />
-                  {busy === "registry-apply" ? "更新中…" : "手动更新市场"}
-                  <input
-                    type="file"
-                    accept="application/json,.json"
-                    className="hidden"
-                    disabled={busy !== null || !canManageCatalog}
-                    onChange={(event) => {
-                      const file = event.target.files?.[0] ?? null;
-                      event.target.value = "";
-                      void applyRegistryFile(file);
-                    }}
-                  />
-                </label>
-                <button className="secondary-button" disabled={busy !== null || pullStatus?.status === "running" || pullStatus?.status === "queued"} onClick={pullRegistry}>
-                  <ImageLayers size={16} /> 异步拉取
-                </button>
-                <button className="secondary-button" disabled={!registry} onClick={exportRegistry}>
-                  <DownloadSimple size={14} /> 导出清单
-                </button>
-                <button className="secondary-button" onClick={() => setShowManual((value) => !value)}>手动信任登记</button>
-                <button className="primary-button" onClick={() => setShowImport((value) => !value)}><Plus size={14} /> 导入镜像</button>
-              </>
-            )}
-          </div>
+          !projectId ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button className="secondary-button" disabled={busy !== null} onClick={syncRegistry} title="刷新官方镜像目录">
+                <ArrowsClockwise size={14} /> 同步市场
+              </button>
+              <label
+                className={`secondary-button cursor-pointer ${busy !== null || !canManageCatalog ? "pointer-events-none opacity-50" : ""}`}
+                title="上传本地 runtime-image-registry.json"
+              >
+                <DownloadSimple size={14} className="rotate-180" />
+                {busy === "registry-apply" ? "更新中…" : "更新清单"}
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  className="hidden"
+                  disabled={busy !== null || !canManageCatalog}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0] ?? null;
+                    event.target.value = "";
+                    void applyRegistryFile(file);
+                  }}
+                />
+              </label>
+              <button className="secondary-button" disabled={busy !== null || pullStatus?.status === "running" || pullStatus?.status === "queued"} onClick={pullRegistry}>
+                <ImageLayers size={16} /> 异步拉取
+              </button>
+              <button className="secondary-button" disabled={!registry} onClick={exportRegistry}>
+                <DownloadSimple size={14} /> 导出清单
+              </button>
+              <button className="secondary-button" onClick={() => setShowManual((value) => !value)}>手动信任</button>
+              <button className="primary-button" onClick={() => setShowImport((value) => !value)}><Plus size={14} /> 导入镜像</button>
+            </div>
+          ) : undefined
         }
       />
 
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center font-mono text-[10px] tracking-[.14em] text-zinc-600">
-          CPU PLATFORM
-          <HelpTip label="CPU 平台筛选说明">
-                    按平台筛选版本；Job 创建时冻结所用平台的 digest。
-          </HelpTip>
-        </span>
-        {PLATFORM_FILTERS.map((item) => (
-          <button
-            key={item.label}
-            type="button"
-            className={platformFilter === item.id ? "primary-button !py-1 !text-[11px]" : "secondary-button !py-1 !text-[11px]"}
-            onClick={() => setPlatformFilter(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
+      <div className="mb-4 flex flex-wrap items-center gap-2.5">
+        <label className="selector-search min-w-[220px] flex-1 sm:max-w-[320px]">
+          <MagnifyingGlass size={14} />
+          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索镜像名称、发布者或标识" />
+        </label>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center text-[12px] text-zinc-500">
+            平台
+            <HelpTip label="平台筛选说明">按 CPU 架构筛选镜像版本。</HelpTip>
+          </span>
+          {PLATFORM_FILTERS.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              className={platformFilter === item.id ? "primary-button !py-1.5 !text-[12px]" : "secondary-button !py-1.5 !text-[12px]"}
+              onClick={() => setPlatformFilter(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {error && (
@@ -893,75 +894,84 @@ export function RuntimeImagesPage() {
 
       {!projectId && (
         <section className="surface-shell mb-5">
-          <div className="surface-core grid gap-5 p-4 lg:grid-cols-[minmax(0,1fr)_minmax(320px,1.2fr)]">
-            <div className="min-w-0">
-              <div className="font-mono text-[10px] tracking-[.16em] text-zinc-600">CATALOG PROVENANCE</div>
-              <div className="mt-1 text-sm text-zinc-200">
-                目录来源：{registry ? registrySourceLabel(registry) : registryLoading ? "加载中…" : "暂不可用"}
-              </div>
-              <div className="mt-2 text-xs text-zinc-500">
-                {registry?.fallback ? <span className="text-amber-300">当前为内置回退清单</span> : registry ? <span className={registry.stale ? "text-amber-300" : "text-emerald-300"}>{registry.stale ? "当前为受信目录（沿用上次成功清单）" : "当前为受信目录"}</span> : registryLoadError ? <span className="text-red-300">{registryLoadError}</span> : <span>等待清单响应</span>}
-                {registry?.error && <span className="ml-2 text-amber-200/80">诊断：{registry.error}{registry.stale && registry.consecutive_failures ? `（连续 ${registry.consecutive_failures} 次）` : ""}</span>}
-              </div>
-              {registry?.image_status && registry.image_status.length > 0 && (
-                <div className="mt-3 space-y-1 text-[11px] text-zinc-500">
-                  {registry.image_status.map((item) => (
-                    <div key={item.image_key} className="flex items-center justify-between gap-3">
-                      <span className="font-mono text-[10px] text-zinc-400">{item.image_key}</span>
-                      <span className={item.readiness === "ready" ? "text-emerald-300" : item.readiness === "error" ? "text-red-300" : "text-amber-200"}>
-                        {readinessLabel(item.readiness)}
-                        {item.error_code ? ` · ${item.error_code}` : ""}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {(registry?.checked_at || (registry?.metadata && typeof registry.metadata.fetched_at === "string" && registry.metadata.fetched_at)) && (
-                <span className="mt-2 block font-mono text-[10px] text-zinc-700">checked {registry.checked_at ?? String(registry.metadata?.fetched_at)}</span>
-              )}
-            </div>
-            <div className="min-w-0">
-              <div className="inline-flex items-center font-mono text-[10px] tracking-[.16em] text-zinc-600">
-                OFFICIAL REGISTRY CHANNEL
-                <HelpTip label="官方镜像仓库通道说明">
-                  选择服务器治理的官方镜像仓库；不会接受自定义 URL，也不会改变下方 CPU / 平台筛选。
-                </HelpTip>
-              </div>
-              <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
-                <fieldset
-                  className="min-w-0 flex-1"
-                  disabled={!registry || registryLoading || busy !== null || !canManageRegistryChannel || isRegistryChannelSwitchLocked(pendingChannel, pullStatus, busy)}
-                  aria-describedby={channelMessage || !canManageRegistryChannel ? "runtime-registry-channel-status" : undefined}
-                >
-                  <SearchableSelect
-                    value={registryChannelSelectValue(pendingChannel, registry?.selected_channel)}
-                    onChange={(next) => void updateRegistryChannel(next as RuntimeImageRegistryChannel)}
-                    options={REGISTRY_CHANNEL_OPTIONS.map((option) => ({
-                      value: option.id,
-                      label: `${option.label} · ${option.host}`,
-                    }))}
-                    placeholder={registryLoading ? "加载通道…" : "无法读取通道"}
-                    ariaLabel="官方镜像仓库通道"
-                    className="w-full [&>button]:w-full"
-                    clearable={false}
-                  />
-                </fieldset>
-                {channelStatus === "pending" && <span className="shrink-0 font-mono text-[10px] text-sky-300">切换中…</span>}
-                {channelStatus === "success" && <span className="shrink-0 font-mono text-[10px] text-emerald-300">已更新</span>}
-              </div>
-              {(channelMessage || !canManageRegistryChannel) && (
-                <div id="runtime-registry-channel-status" className="mt-2 space-y-1">
-                  {channelMessage && (
-                    <p className={`text-[11px] leading-5 ${channelStatus === "error" ? "text-red-300" : channelStatus === "success" ? "text-emerald-300" : "text-zinc-500"}`}>
-                      {channelMessage}
-                    </p>
-                  )}
-                  {!canManageRegistryChannel && (
-                    <p className="text-[11px] leading-5 text-amber-300/80">当前账号只能查看通道；切换需要管理员或 images:manage 权限。</p>
+          <div className="surface-core flex flex-col gap-4 p-4">
+            <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(300px,380px)] lg:items-start">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-zinc-200">
+                  <span className="font-medium">目录来源：{registry ? registrySourceLabel(registry) : registryLoading ? "加载中…" : "暂不可用"}</span>
+                  {registry?.fallback
+                    ? <span className="text-[12px] text-amber-400">内置回退清单</span>
+                    : registry
+                      ? <span className={`text-[12px] ${registry.stale ? "text-amber-400" : "text-emerald-500"}`}>{registry.stale ? "受信目录（上次成功）" : "受信目录"}</span>
+                      : registryLoadError
+                        ? <span className="text-[12px] text-red-400">{registryLoadError}</span>
+                        : null}
+                  {(registry?.checked_at || (registry?.metadata && typeof registry.metadata.fetched_at === "string" && registry.metadata.fetched_at)) && (
+                    <span className="font-mono text-[11px] text-zinc-500">检查于 {formatTime(registry.checked_at ?? String(registry.metadata?.fetched_at))}</span>
                   )}
                 </div>
-              )}
+                {registry?.error && (
+                  <p className="mt-1 text-[12px] text-amber-400">
+                    诊断：{registry.error}{registry.stale && registry.consecutive_failures ? `（连续 ${registry.consecutive_failures} 次）` : ""}
+                  </p>
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="inline-flex items-center text-[12px] text-zinc-500">
+                  官方仓库通道
+                  <HelpTip label="官方镜像仓库通道说明">
+                    选择官方镜像拉取源，不影响下方平台筛选。
+                  </HelpTip>
+                </div>
+                <div className="mt-1.5 flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <fieldset
+                    className="min-w-0 flex-1"
+                    disabled={!registry || registryLoading || busy !== null || !canManageRegistryChannel || isRegistryChannelSwitchLocked(pendingChannel, pullStatus, busy)}
+                    aria-describedby={channelMessage || !canManageRegistryChannel ? "runtime-registry-channel-status" : undefined}
+                  >
+                    <SearchableSelect
+                      value={registryChannelSelectValue(pendingChannel, registry?.selected_channel)}
+                      onChange={(next) => void updateRegistryChannel(next as RuntimeImageRegistryChannel)}
+                      options={REGISTRY_CHANNEL_OPTIONS.map((option) => ({
+                        value: option.id,
+                        label: `${option.label} · ${option.host}`,
+                      }))}
+                      placeholder={registryLoading ? "加载通道…" : "无法读取通道"}
+                      ariaLabel="官方镜像仓库通道"
+                      className="w-full [&>button]:w-full"
+                      clearable={false}
+                    />
+                  </fieldset>
+                  {channelStatus === "pending" && <span className="shrink-0 text-[11px] text-sky-400">切换中…</span>}
+                  {channelStatus === "success" && <span className="shrink-0 text-[11px] text-emerald-500">已更新</span>}
+                </div>
+                {(channelMessage || !canManageRegistryChannel) && (
+                  <div id="runtime-registry-channel-status" className="mt-1.5 space-y-1">
+                    {channelMessage && (
+                      <p className={`text-[12px] leading-5 ${channelStatus === "error" ? "text-red-400" : channelStatus === "success" ? "text-emerald-500" : "text-zinc-500"}`}>
+                        {channelMessage}
+                      </p>
+                    )}
+                    {!canManageRegistryChannel && (
+                      <p className="text-[12px] leading-5 text-amber-400">当前账号仅可查看；切换需要管理员或 images:manage 权限。</p>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
+            {registry?.image_status && registry.image_status.length > 0 && (
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 border-t border-[var(--line)] pt-3 text-[12px] sm:grid-cols-3 lg:grid-cols-4">
+                {registry.image_status.map((item) => (
+                  <div key={item.image_key} className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="truncate font-mono text-[11px] text-zinc-400" title={item.image_key}>{item.image_key}</span>
+                    <span className={`shrink-0 text-[11px] ${item.readiness === "ready" ? "text-emerald-500" : item.readiness === "error" ? "text-red-400" : "text-amber-500"}`}>
+                      {readinessLabel(item.readiness)}
+                      {item.error_code ? ` · ${item.error_code}` : ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -971,14 +981,11 @@ export function RuntimeImagesPage() {
           <div className="surface-core p-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <div className="font-mono text-[10px] tracking-[.16em] text-zinc-500">REGISTRY PULL</div>
+                <div className="text-[12px] font-medium text-zinc-500">镜像拉取进度</div>
                 <div className="mt-1 text-sm text-zinc-200">{pullHeadline(pullStatus)}</div>
-                <p className="mt-1 text-[11px] leading-5 text-zinc-500">
-                  {projectId
-                    ? "本机没有对应 digest 时不会写入项目绑定。该项就绪后会自动保存，不必等队列里其它镜像。"
-                    : "全局单任务拉取；失败项会保留错误原因。"}
-                  {pullStatus.purpose ? ` 来源：${pullPurposeLabel(pullStatus.purpose)}` : ""}
-                  {formatPullElapsed(pullStatus.started_at, pullStatus.finished_at) ? ` · 已用 ${formatPullElapsed(pullStatus.started_at, pullStatus.finished_at)}` : ""}
+                <p className="mt-1 text-[12px] leading-5 text-zinc-500">
+                  {pullStatus.purpose ? `来源：${pullPurposeLabel(pullStatus.purpose)}` : ""}
+                  {formatPullElapsed(pullStatus.started_at, pullStatus.finished_at) ? `${pullStatus.purpose ? " · " : ""}已用 ${formatPullElapsed(pullStatus.started_at, pullStatus.finished_at)}` : ""}
                   {pullStatus.status === "interrupted" ? " · 重启后不会自动继续，请重新拉取。" : ""}
                   {pullStatus.error_code ? ` · ${pullStatus.error_code}` : ""}
                 </p>
@@ -991,20 +998,24 @@ export function RuntimeImagesPage() {
               </span>
             </div>
             <div className="mt-3 space-y-1 text-xs text-zinc-400">
-              {pullStatus.items.map((item) => (
-                <div key={`${item.image_key}:${item.image_ref}`} className="flex items-start justify-between gap-3">
-                  <span className="min-w-0 break-words" title={item.image_ref}>
-                    {item.image_key} · {shortImageRef(item.image_ref)}
-                    {item.target_digest ? ` · ${shortImageRef(`x@${item.target_digest}`)}` : ""}
-                    {item.retry_count ? ` · 重试 ${item.retry_count}` : ""}
-                  </span>
-                  <span className={`max-w-[58%] break-words text-right ${item.status === "failed" ? "text-red-300" : item.status === "succeeded" ? "text-emerald-300" : "text-zinc-500"}`}>
-                    {item.status === "failed"
-                      ? `${item.failure_class ? `${item.failure_class} · ` : ""}${item.error_code ? `${item.error_code} · ` : ""}${item.error || "失败：Scheduler 未返回具体原因"}`
-                      : `${pullItemStatusLabel(item.status)}${formatPullElapsed(item.started_at ?? null, item.finished_at ?? null) ? ` · ${formatPullElapsed(item.started_at ?? null, item.finished_at ?? null)}` : ""}`}
-                  </span>
-                </div>
-              ))}
+              {pullStatus.items.map((item) => {
+                const refShort = shortImageRef(item.image_ref);
+                const digestShort = item.target_digest ? shortImageRef(`x@${item.target_digest}`) : "";
+                return (
+                  <div key={`${item.image_key}:${item.image_ref}`} className="flex items-start justify-between gap-3">
+                    <span className="min-w-0 break-words font-mono" title={item.image_ref}>
+                      {item.image_key} · {refShort}
+                      {digestShort && digestShort !== refShort ? ` · ${digestShort}` : ""}
+                      {item.retry_count ? ` · 重试 ${item.retry_count}` : ""}
+                    </span>
+                    <span className={`max-w-[58%] break-words text-right ${item.status === "failed" ? "text-red-300" : item.status === "succeeded" ? "text-emerald-300" : "text-zinc-500"}`}>
+                      {item.status === "failed"
+                        ? `${item.failure_class ? `${item.failure_class} · ` : ""}${item.error_code ? `${item.error_code} · ` : ""}${item.error || "失败：Scheduler 未返回具体原因"}`
+                        : `${pullItemStatusLabel(item.status)}${formatPullElapsed(item.started_at ?? null, item.finished_at ?? null) ? ` · ${formatPullElapsed(item.started_at ?? null, item.finished_at ?? null)}` : ""}`}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
             {pullStatus.status === "failed" && pullStatus.items.some((item) => item.status === "failed") && (
               <div className="mt-3">
@@ -1206,10 +1217,10 @@ export function RuntimeImagesPage() {
                         </span>
                       )}
                     </div>
-                    <p className="mt-1 font-mono text-[9px] text-zinc-600">{image.image_key}</p>
+                    <p className="mt-1 font-mono text-[11px] text-zinc-500">{image.image_key}</p>
                     {isSystemBaseRuntime(image) && (
-                      <p className="mt-1 text-[10px] leading-4 text-sky-300/80">
-                        默认运行环境：角色不绑专项镜像时自动使用（runtime_image_key=null）。
+                      <p className="mt-1 text-[11px] leading-4 text-sky-400">
+                        默认运行环境（角色未指定专项镜像时自动使用）
                       </p>
                     )}
                     {image.below_platform_min && (
@@ -1219,32 +1230,32 @@ export function RuntimeImagesPage() {
                     )}
                   </div>
                 </div>
-                <p className="mt-3 min-h-8 line-clamp-2 text-[11px] leading-4 text-zinc-500">{image.description || "暂无描述"}</p>
-                <div className="theme-divider mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 border-y py-2 text-[10px] sm:grid-cols-3">
+                <p className="mt-3 min-h-8 line-clamp-2 text-[12px] leading-5 text-zinc-500">{imageDescriptionLabel(image)}</p>
+                <div className="theme-divider mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 border-y py-2 text-[11px] sm:grid-cols-3">
                   <div className="flex min-w-0 items-baseline gap-1">
-                    <span className="shrink-0 font-mono text-zinc-700">AUTHOR</span>
+                    <span className="shrink-0 text-zinc-500">发布者</span>
                     <strong className="min-w-0 truncate font-normal text-zinc-400">{image.publisher}</strong>
                   </div>
                   <div className="flex min-w-0 items-baseline gap-1">
-                    <span className="shrink-0 font-mono text-zinc-700">VERSION</span>
+                    <span className="shrink-0 text-zinc-500">版本</span>
                     <strong className="min-w-0 truncate font-mono font-normal text-zinc-400">{image.latest_version ?? "—"}</strong>
                   </div>
                   <div className="flex min-w-0 items-baseline gap-1">
-                    <span className="shrink-0 font-mono text-zinc-700">SIZE</span>
+                    <span className="shrink-0 text-zinc-500">体积</span>
                     <strong className="min-w-0 truncate font-mono font-normal text-zinc-400">{sizeLabel(image.size_bytes)}</strong>
                   </div>
                   <div className="flex min-w-0 items-baseline gap-1">
-                    <span className="shrink-0 font-mono text-zinc-700">DIGEST</span>
+                    <span className="shrink-0 text-zinc-500">摘要</span>
                     <strong className="min-w-0 truncate font-mono font-normal text-zinc-400" title={image.digest ?? undefined}>
                       {shortDigest(image.digest)}
                     </strong>
                   </div>
                   <div className="flex min-w-0 items-baseline gap-1">
-                    <span className="shrink-0 font-mono text-zinc-700">PLATFORMS</span>
+                    <span className="shrink-0 text-zinc-500">平台</span>
                     <strong className="min-w-0 truncate font-normal text-zinc-400">{platformLabel(image.platforms_json)}</strong>
                   </div>
                   <div className="flex min-w-0 items-baseline gap-1">
-                    <span className="shrink-0 font-mono text-zinc-700">TOOLS</span>
+                    <span className="shrink-0 text-zinc-500">工具</span>
                     <strong className="min-w-0 truncate font-normal text-zinc-400">{image.tools_json?.length ?? 0} 项</strong>
                   </div>
                 </div>
@@ -1280,7 +1291,7 @@ export function RuntimeImagesPage() {
                   {!image.latest_version && (
                     <span className="font-mono text-[9px] text-amber-400/90">无版本 · 不可选</span>
                   )}
-                  <span className="ml-auto font-mono text-[8px] text-zinc-700">SCAN {formatTime(image.scanned_at)}</span>
+                  <span className="ml-auto font-mono text-[10px] text-zinc-500">扫描于 {formatTime(image.scanned_at)}</span>
                 </div>
                 {!projectId && image.official && localPanel === image.id && (
                   <section className="mt-4 rounded-2xl border border-acc-400/20 bg-acc-400/[.04] p-4">

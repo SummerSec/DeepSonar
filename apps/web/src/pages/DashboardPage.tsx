@@ -88,16 +88,16 @@ export function DashboardPage() {
           {emptyKind !== "none" && <p className="theme-text-muted">项目 {overview.totals.projects} · 任务 {overview.totals.tasks} · 运行 {overview.totals.jobs} · 发现 {overview.totals.findings}</p>}
           {emptyKind === "no_projects" && (
             <EmptyState
-              title="还没有项目空间"
-              hint="先创建一个项目，再下达第一项审计任务。态势会从总量、分布和近 7 日趋势开始记账。"
+              title="还没有项目"
+              hint="创建项目后即可发起安全审计任务。"
               action={<Link to={newProjectHref()}><PrimaryButton>创建项目</PrimaryButton></Link>}
             />
           )}
           {emptyKind === "no_runs" && (
             <EmptyState
-              title="等待第一轮审计"
-              hint="项目已就绪，但还没有任务或运行。创建任务后，这里会显示状态分布、近 7 日趋势和活跃项目。"
-              action={<SectionLink to="/projects">前往项目空间</SectionLink>}
+              title="还没有任务"
+              hint="进入项目空间后可以发起第一项任务。"
+              action={<SectionLink to="/projects">前往项目</SectionLink>}
             />
           )}
           {emptyKind === "none" && (
@@ -146,8 +146,12 @@ export function DashboardPage() {
         </>
       )}
 
-      <SectionHeading title="风险证据" meta="按最近产出排序" action={<SectionLink to="/projects">进入项目查看</SectionLink>} />
-      {findings.length ? <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">{findings.slice(0, 6).map((finding) => <Link key={finding.id} to={finding.canvas_id ? `/projects/${finding.project_id}/tasks/${finding.canvas_id}` : `/projects/${finding.project_id}/findings`} className="surface-shell group"><article className="surface-core flex min-h-[154px] flex-col p-4"><div className="flex items-start justify-between gap-3"><SeverityBadge severity={finding.severity} /><span className="font-mono text-[9px] text-zinc-700">{relativeTime(finding.created_at)}</span></div><h3 className="mt-4 line-clamp-2 text-[13px] font-medium leading-6 text-zinc-200 transition-colors group-hover:text-[var(--text)]">{finding.title}</h3><div className="mt-auto flex items-center gap-2 pt-4 text-[10px] text-zinc-600"><span className="truncate">{finding.project_name}</span><span>·</span><span className="truncate font-mono">{finding.location || finding.verify_status}</span></div></article></Link>)}</div> : <EmptyState title="还没有风险证据" hint="任务产出发现后，可以在这里查看详情。" />}
+      {emptyKind !== "no_projects" && (
+        <>
+          <SectionHeading title="风险证据" meta="按最近产出排序" action={<SectionLink to="/projects">进入项目查看</SectionLink>} />
+          {findings.length ? <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">{findings.slice(0, 6).map((finding) => <Link key={finding.id} to={finding.canvas_id ? `/projects/${finding.project_id}/tasks/${finding.canvas_id}` : `/projects/${finding.project_id}/findings`} className="surface-shell group"><article className="surface-core flex min-h-[154px] flex-col p-4"><div className="flex items-start justify-between gap-3"><SeverityBadge severity={finding.severity} /><span className="font-mono text-[9px] text-zinc-700">{relativeTime(finding.created_at)}</span></div><h3 className="mt-4 line-clamp-2 text-[13px] font-medium leading-6 text-zinc-200 transition-colors group-hover:text-[var(--text)]">{finding.title}</h3><div className="mt-auto flex items-center gap-2 pt-4 text-[10px] text-zinc-600"><span className="truncate">{finding.project_name}</span><span>·</span><span className="truncate font-mono">{finding.location || finding.verify_status}</span></div></article></Link>)}</div> : <EmptyState title="还没有风险证据" hint="任务产出发现后，可以在这里查看详情。" />}
+        </>
+      )}
 
       <SectionHeading title="项目空间" meta="任务与证据的长期归属" action={<SectionLink to="/projects">管理全部项目</SectionLink>} />
       {projects.length ? <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">{projects.slice(0, 6).map((project) => {

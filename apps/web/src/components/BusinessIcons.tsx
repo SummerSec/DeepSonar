@@ -71,3 +71,8 @@ export const Run = glyph("run", <>
 export const Report = glyph("report", <>
   <path d="M5 5a2 2 0 0 1 2-2h6l6 6v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2ZM13 3v6h6M9 13h6m-6 4h4" />
 </>);
+
+export const Audit = glyph("audit", <>
+  <rect x="3" y="4.5" width="18" height="15" rx="3" fill="currentColor" fillOpacity=".12" />
+  <path d="M6.5 12h2.8l1.7-3.5 2 7 1.7-3.5h2.8" />
+</>);

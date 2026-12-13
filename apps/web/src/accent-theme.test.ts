@@ -94,7 +94,7 @@ test("业务图标共用轮廓规范并由外层提供名称", () => {
     assert.ok(name && !symbols.has(name));
     symbols.add(name);
   }
-  assert.equal(symbols.size, 12);
+  assert.equal(symbols.size, 13);
 });
 
 test("光感自适应按设备提示分档，手动选择不越过浏览器能力", () => {

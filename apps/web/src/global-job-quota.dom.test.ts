@@ -64,7 +64,7 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
     assert.match(container.textContent!, /当前生效 不限/);
     assert.equal(input().value, "");
     await act(async () => {
-      Array.from(container.querySelectorAll("button")).find(button => button.textContent === "恢复每项目活跃 Job 上限不限")!.click();
+      Array.from(container.querySelectorAll("button")).find(button => button.getAttribute("aria-label") === "恢复每项目活跃 Job 上限不限")!.click();
     });
     await act(async () => { save().click(); });
     assert.deepEqual(writes[1], { maxJobsPerProject: null });

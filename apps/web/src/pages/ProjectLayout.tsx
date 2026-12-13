@@ -7,7 +7,7 @@ const TABS = [
   { to: "tasks", label: "任务" },
   { to: "usage", label: "账本" },
   { to: "findings", label: "风险报告" },
-  { to: "traffic", label: "流量" },
+  { to: "traffic", label: "审计" },
   { to: "data", label: "数据" },
   { to: "knowledge", label: "知识" },
   { to: "settings", label: "设置" },
@@ -34,13 +34,13 @@ export function ProjectLayout() {
       {!onCanvas && (
         <header className="mx-3 mt-3 flex shrink-0 flex-col items-stretch gap-2 rounded-[20px] bg-white/[.025] px-3 py-2 ring-1 ring-white/[.055] sm:min-h-14 sm:flex-row sm:items-center sm:gap-3 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="hidden font-mono text-[9px] tracking-[.16em] text-zinc-700 sm:inline">PROJECT</span>
-            <CaretRight size={11} className="hidden text-zinc-700 sm:block" />
-            <div className="truncate text-[12px] font-medium text-zinc-200">
+            <span className="hidden text-[11px] text-zinc-500 sm:inline">项目</span>
+            <CaretRight size={11} className="hidden text-zinc-600 sm:block" />
+            <div className="truncate text-[13px] font-medium text-zinc-200">
               {project?.name ?? "加载中…"}
             </div>
           </div>
-          {project?.status === "archived" && <span className="hidden rounded-full bg-white/[.03] px-2 py-1 font-mono text-[8px] text-zinc-600 md:inline">ARCHIVED</span>}
+          {project?.status === "archived" && <span className="hidden rounded-full bg-white/[.03] px-2 py-0.5 text-[11px] text-zinc-500 md:inline">已归档</span>}
           <nav className="theme-surface -mx-1 flex max-w-full items-center gap-1 overflow-x-auto rounded-full p-1 [scrollbar-width:none] sm:mx-0 sm:ml-auto">
             {TABS.map((t) => (
               <NavLink

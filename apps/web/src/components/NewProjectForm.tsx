@@ -1,5 +1,4 @@
-import { Project as ProjectIcon } from "./BusinessIcons";
-import { ArrowRight, LockKey, WarningCircle } from "@phosphor-icons/react";
+import { LockKey, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api, type Project } from "../api";
@@ -76,11 +75,8 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
       <div className="intent-launch-core surface-core">
         <div className="intent-launch-header">
           <div>
-            <div className="eyebrow"><span style={{ background: "var(--accent)" }} />PROJECT SPACE</div>
-            <h2 id={`new-project-title-${instanceId}`}>创建一个项目空间</h2>
-            <p>项目只定义长期边界：角色、凭据、启用镜像与证据。创建后不会铸造画布或派发 Hub，第一项任务可以稍后再下。</p>
+            <h2 id={`new-project-title-${instanceId}`}>新建项目</h2>
           </div>
-          <div className="intent-launch-signal" aria-hidden="true"><ProjectIcon size={22} /><span>NO TASK YET</span></div>
         </div>
 
         {canCancel && onCancel && (
@@ -124,7 +120,7 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
                   onChange={(event) => setDescription(event.target.value)}
                   maxLength={500}
                   rows={3}
-                  placeholder="一句话说明长期边界，不必写成任务目标。"
+                  placeholder="简述项目范围或背景（可选）"
                 />
               </div>
             </div>
@@ -140,11 +136,9 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
             )}
 
             <div className="intent-launch-submit-row">
-              <div>
-                <span className="intent-launch-submit-note"><span className="intent-launch-live-dot" />不会创建任务、画布或 Job</span>
-              </div>
+              <div />
               <PrimaryButton type="submit" busy={busy} disabled={!canCreate || permissionLoading}>
-                {busy ? "正在创建项目" : <><span>创建项目</span><ArrowRight size={15} weight="light" /></>}
+                {busy ? "正在创建项目" : "创建项目"}
               </PrimaryButton>
             </div>
           </form>

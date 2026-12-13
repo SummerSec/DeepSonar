@@ -69,12 +69,22 @@ export function GlobalJobQuotaSection({ storedRules, rules, activeJobs, onSaved,
   };
   return (
     <section className="rounded-[18px] bg-white/[.022] p-4 ring-1 ring-white/[.06]">
-      <h3 className="mb-2 text-[14px] text-zinc-200">调度器总并发硬上限</h3>
-      <p className="mb-3 text-[12px] text-zinc-400">留空并保存表示不限。当前生效值单独显示。修改影响后续领取，运行中的任务继续完成。</p>
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-[15px] font-medium text-zinc-200">调度器总并发硬上限</h3>
+        <span className="font-mono text-[12px] text-zinc-500">活跃 {activeJobs} / {rules.maxGlobalJobs ?? "不限"}</span>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-3">
         {fields.map(([key, label], index) => (
           <div key={key}>
-            <label htmlFor={`quota-${key}`} className="mb-1 block text-[12px] text-zinc-400">{label}</label>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label htmlFor={`quota-${key}`} className="text-[12px] text-zinc-400">{label}</label>
+              <button type="button" disabled={busy} className="text-[11px] text-acc-400 hover:underline"
+                aria-label={`恢复${label}不限`}
+                onClick={() => {
+                  setEdited(previous => ({ ...previous, [key]: true }));
+                  setDraft(previous => ({ ...previous, [key]: "" }));
+                }}>恢复不限</button>
+            </div>
             <input id={`quota-${key}`} type="number" min={1} max={1000} step={1} placeholder="不限"
               value={draft[key]} disabled={busy} aria-invalid={Boolean(errors[index])}
               aria-describedby={errors[index] ? `quota-error-${key}` : undefined}
@@ -85,18 +95,12 @@ export function GlobalJobQuotaSection({ storedRules, rules, activeJobs, onSaved,
               className="w-full rounded-md border border-ink-700 bg-ink-850 px-3 py-2 text-zinc-200" />
             {errors[index] && <p id={`quota-error-${key}`} role="alert" className="text-[12px] text-red-400">{errors[index]}</p>}
             <p className="mt-1 text-[12px] text-zinc-500">当前生效 {rules[key] ?? "不限"}</p>
-            <button type="button" disabled={busy} className="mt-1 text-[12px] text-acc-400"
-              onClick={() => {
-                setEdited(previous => ({ ...previous, [key]: true }));
-                setDraft(previous => ({ ...previous, [key]: "" }));
-              }}>恢复{label}不限</button>
           </div>
         ))}
       </div>
-      <p className="my-3 text-[12px] text-zinc-500">当前活跃 {activeJobs} / {rules.maxGlobalJobs ?? "不限"}。项目、账号、模型和 Agent CLI 的独立限制继续生效。</p>
       <button type="button" onClick={() => void save()} disabled={busy || !dirty || errors.some(Boolean)}
-        className="flex items-center gap-1 rounded-md bg-acc-500 px-3 py-1.5 text-ink-950 disabled:opacity-60">
-        <FloppyDisk size={13} />{busy ? "保存中…" : "保存全局调度配额"}
+        className="mt-4 flex items-center gap-1.5 rounded-md bg-acc-500 px-3.5 py-2 text-[13px] font-medium text-ink-950 disabled:opacity-60">
+        <FloppyDisk size={14} />{busy ? "保存中…" : "保存全局调度配额"}
       </button>
     </section>
   );

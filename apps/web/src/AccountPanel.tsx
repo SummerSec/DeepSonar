@@ -67,18 +67,18 @@ export function AccountPanel() {
     return <div className="text-[13px] text-zinc-500">当前为 API Token 或免登录模式，没有可修改的人类账号。</div>;
   }
 
+  const roleLabel = user.role === "admin" ? "管理员" : user.role;
+  const showDisplayName = Boolean(user.display_name && user.display_name.trim() && user.display_name.trim() !== user.username);
+
   return (
-    <div className="flex max-w-2xl flex-col gap-5">
+    <div className="flex w-full flex-col gap-5">
       <section className="rounded-[18px] bg-white/[.022] p-4 ring-1 ring-white/[.06]">
-        <div className="font-mono text-[10px] uppercase tracking-[0.16em] text-acc-400">我的账号</div>
-        <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <span className="font-mono text-[16px] text-zinc-100">{user.username}</span>
-          <span className="text-[12px] text-zinc-500">{user.display_name || "未设置显示名"}</span>
-          <span className="rounded-full bg-white/[.05] px-2 py-0.5 font-mono text-[10px] text-zinc-400">{user.role}</span>
+        <div className="text-[12px] font-medium text-acc-400">当前账号</div>
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="font-mono text-[16px] font-medium text-zinc-100">{user.username}</span>
+          {showDisplayName && <span className="text-[13px] text-zinc-500">{user.display_name}</span>}
+          <span className="rounded-full bg-white/[.05] px-2.5 py-0.5 text-[11px] text-zinc-400 ring-1 ring-[var(--line)]">{roleLabel}</span>
         </div>
-        <p className="mt-2 text-[12px] leading-5 text-zinc-500">
-          修改登录名或密码需要当前密码；所有旧会话会立即吊销，当前浏览器会自动换发新会话。API Token 不受影响。
-        </p>
       </section>
 
       <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
