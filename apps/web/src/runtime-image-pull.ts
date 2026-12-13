@@ -1,4 +1,4 @@
-import type { RuntimeImagePullItem, RuntimeImagePullTask } from "./api";
+import type { RuntimeImagePullItem, RuntimeImagePullTask, RuntimeImageStatusEntry } from "./api";
 
 export function pullPurposeLabel(purpose?: string): string {
   if (!purpose) return "镜像准备";
@@ -127,4 +127,70 @@ export function isRegistryChannelSwitchLocked(
   if (busy === "registry-channel") return true;
   if (!pendingChannel) return false;
   return pullStatus?.status === "queued" || pullStatus?.status === "running";
+}
+
+function extractImmutableDigest(ref: string | null | undefined): string | null {
+  if (!ref) return null;
+  const match = ref.match(/(sha256:[a-fA-F0-9]{64})/);
+  return match ? match[1].toLowerCase() : null;
+}
+
+export interface PullTaskCatalogAlignment {
+  /** 历史终态拉取记录中至少有一项摘要落后于当前目录最新摘要。 */
+  isStaleForCurrentCatalog: boolean;
+  /** 摘要已落后于当前目录的条目数。 */
+  outdatedItemCount: number;
+  /** 当前目录仍处于未就绪（unavailable）的镜像数。 */
+  unpulledCurrentCount: number;
+  /** 已落后于当前目录摘要的 image_key 集合。 */
+  outdatedByKey: ReadonlySet<string>;
+}
+
+export function evaluatePullTaskCatalogAlignment(
+  task: Pick<RuntimeImagePullTask, "status" | "items"> | null | undefined,
+  imageStatus: readonly Pick<RuntimeImageStatusEntry, "image_key" | "immutable_ref" | "readiness">[] | undefined,
+): PullTaskCatalogAlignment {
+  const outdatedByKey = new Set<string>();
+  if (!task || !imageStatus || imageStatus.length === 0) {
+    return { isStaleForCurrentCatalog: false, outdatedItemCount: 0, unpulledCurrentCount: 0, outdatedByKey };
+  }
+  const currentByKey = new Map<string, Pick<RuntimeImageStatusEntry, "image_key" | "immutable_ref" | "readiness">>();
+  let unpulledCurrentCount = 0;
+  for (const entry of imageStatus) {
+    currentByKey.set(entry.image_key, entry);
+    if (entry.readiness === "unavailable") unpulledCurrentCount += 1;
+  }
+  const terminal = task.status === "succeeded" || task.status === "failed" || task.status === "interrupted";
+  if (!terminal) {
+    return { isStaleForCurrentCatalog: false, outdatedItemCount: 0, unpulledCurrentCount, outdatedByKey };
+  }
+  let outdatedItemCount = 0;
+  for (const item of task.items) {
+    const current = currentByKey.get(item.image_key);
+    const currentDigest = extractImmutableDigest(current?.immutable_ref);
+    const itemDigest = extractImmutableDigest(item.target_digest ?? item.image_ref);
+    if (currentDigest && itemDigest && currentDigest !== itemDigest) {
+      outdatedItemCount += 1;
+      outdatedByKey.add(item.image_key);
+    }
+  }
+  return {
+    isStaleForCurrentCatalog: outdatedItemCount > 0,
+    outdatedItemCount,
+    unpulledCurrentCount,
+    outdatedByKey,
+  };
+}
+
+export function shouldRefreshRegistryAfterPullUpdate(
+  previous: { taskId: string | null; status: RuntimeImagePullTask["status"] | undefined; completed: number },
+  current: Pick<RuntimeImagePullTask, "task_id" | "status" | "completed"> | null | undefined,
+): boolean {
+  if (!current) return false;
+  const wasActive = previous.status === "queued" || previous.status === "running";
+  if (!wasActive) return false;
+  const sameTask = previous.taskId === current.task_id;
+  const isNowTerminal = current.status === "succeeded" || current.status === "failed" || current.status === "interrupted";
+  if (isNowTerminal) return true;
+  return sameTask && current.completed > previous.completed;
 }

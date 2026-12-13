@@ -2928,7 +2928,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/skill-sources",
     summary: "项目 Skill 源可用性（#691：trust 源默认可用，仅可显式停用）",
-    description: "返回平台 Skill 源及本项目启用态；首次读取会把历史 RoleConfig modules_json 引用的源种子为启用（#603）。",
+    description: "返回平台 Skill 源（含 auto_update 与 effective_auto_update 状态）及本项目启用态；首次读取会把历史 RoleConfig modules_json 引用的源种子为启用（#603）。",
     scope: "skills:read",
     tags: ["Skills"],
   },

@@ -900,6 +900,8 @@ export interface ProjectSkillSourceBinding {
   last_sync_error?: string | null;
   source_enabled: boolean;
   project_enabled: boolean;
+  auto_update?: SkillSourceAutoUpdateMode;
+  effective_auto_update?: boolean;
   module_count: number;
   last_commit_sha: string | null;
   last_content_hash: string | null;

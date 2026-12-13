@@ -241,3 +241,94 @@ test("撤信任与禁用传当前 epoch/instance 且 enabled=false", async () =>
     ]);
   });
 });
+
+test("自动更新使用 role=switch 明确呈现开启/关闭状态并调用按源切换接口", async () => {
+  const originalToggle = api.setSkillSourceAutoUpdate;
+  const calls: Parameters<typeof api.setSkillSourceAutoUpdate>[] = [];
+  api.setSkillSourceAutoUpdate = async (...args) => {
+    calls.push(args);
+    return {
+      ...source,
+      trust_status: "trusted",
+      enabled: true,
+      auto_update: args[1],
+      effective_auto_update: args[1] === "on",
+      sync_result: args[1] === "on" ? { modules: 23, changed: true, auto_published: true } : null,
+      sync_error: null,
+    };
+  };
+  try {
+    await fixture(async ({ render, container }) => {
+      const trustedOn: SkillSource = {
+        ...source,
+        name: "DeepSonar-Skills",
+        repo_url: "https://github.com/SummerSec/DeepSonar-Skills.git",
+        trust_status: "trusted",
+        enabled: true,
+        auto_update: "default",
+        effective_auto_update: true,
+        candidate_hash: null,
+        candidate_json: null,
+      };
+      await render({ source: trustedOn });
+      const sw = container.querySelector<HTMLButtonElement>('button[role="switch"]');
+      assert.ok(sw, "trusted+enabled 源必须渲染 role=switch 开关");
+      assert.equal(sw.getAttribute("aria-checked"), "true");
+      assert.match(sw.textContent ?? "", /自动更新.*已开启/);
+      assert.equal(
+        Array.from(container.querySelectorAll("button")).some((node) => node.textContent === "批准并启用"),
+        false,
+        "开启自动更新且无待批候选时不堆砌禁用的批准按钮",
+      );
+      await act(async () => { sw.click(); });
+      assert.deepEqual(calls[0], ["source-a", "off", { expected_epoch: "7", expected_instance_id: "instance-a" }]);
+
+      await render({ source: { ...trustedOn, auto_update: "off", effective_auto_update: false } });
+      const swOff = container.querySelector<HTMLButtonElement>('button[role="switch"]');
+      assert.ok(swOff);
+      assert.equal(swOff.getAttribute("aria-checked"), "false");
+      assert.match(swOff.textContent ?? "", /自动更新.*已关闭/);
+      await act(async () => { swOff.click(); });
+      assert.deepEqual(calls[1], ["source-a", "on", { expected_epoch: "7", expected_instance_id: "instance-a" }]);
+    });
+  } finally {
+    api.setSkillSourceAutoUpdate = originalToggle;
+  }
+});
+
+test("只读 actor 展示非交互自动更新状态且不渲染任何操作按钮；官方源失败给出随包回退提示", async () => {
+  await fixture(async ({ render, container }) => {
+    await render({
+      source: {
+        ...source,
+        name: "DeepSonar-Builtin",
+        official: true,
+        official_catalog_version: 3,
+        trust_status: "trusted",
+        enabled: true,
+        auto_update: "default",
+        effective_auto_update: true,
+        last_sync_error: "official_download_failed",
+      },
+    });
+    assert.equal(container.querySelectorAll("button").length, 0);
+    assert.match(container.textContent ?? "", /自动更新：已开启/);
+    assert.match(container.textContent ?? "", /随包目录 v3/);
+    assert.match(container.textContent ?? "", /在线检查未连通，继续使用随包目录 v3/);
+  }, { ...admin, actor: { ...admin.actor!, scopes: ["skills:read"] } });
+});
+
+test("删除平台源操作先弹危险确认框，取消不触发，确认后执行", async () => {
+  await fixture(async ({ render, click, document }) => {
+    let deleted = 0;
+    await render({ onDelete: async () => { deleted += 1; } });
+    await click("删除");
+    assert.equal(deleted, 0);
+    assert.match(document.querySelector('[role="alertdialog"]')?.textContent ?? "", /删除平台模块源/);
+    await click("取消");
+    assert.equal(deleted, 0);
+    await click("删除");
+    await click("确认删除");
+    assert.equal(deleted, 1);
+  });
+});

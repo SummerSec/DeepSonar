@@ -23,12 +23,14 @@ import {
   isProjectRuntimeImageAvailable,
 } from "../runtime-image-option";
 import {
+  evaluatePullTaskCatalogAlignment,
   formatPullElapsed,
   isRegistryChannelSwitchLocked,
   isRuntimeImagePullBusyError,
   preferredPullItem,
   projectBindingQueuedNotice,
   shouldKeepPollingPullStatus,
+  shouldRefreshRegistryAfterPullUpdate,
   pullCounts,
   pullHeadline,
   pullItemStatusLabel,
@@ -296,6 +298,11 @@ export function RuntimeImagesPage() {
   const [platformFilter, setPlatformFilter] = useState<string | null>(null);
   const marketplaceRequestGeneration = useRef(0);
   const autoPersistedPullTaskId = useRef<string | null>(null);
+  const previousPullRef = useRef<{ taskId: string | null; status: RuntimeImagePullTask["status"] | undefined; completed: number }>({
+    taskId: null,
+    status: undefined,
+    completed: 0,
+  });
   const pendingProjectBinds = useRef(new Map<string, {
     image: RuntimeImageSummary;
     enabled: boolean;
@@ -414,6 +421,21 @@ export function RuntimeImagesPage() {
     }, 2_000);
     return () => window.clearInterval(timer);
   }, [pullStatus?.status, pendingBindEpoch]);
+  useEffect(() => {
+    const prev = previousPullRef.current;
+    const shouldRefresh = !projectId && shouldRefreshRegistryAfterPullUpdate(prev, pullStatus);
+    previousPullRef.current = {
+      taskId: pullStatus?.task_id ?? null,
+      status: pullStatus?.status,
+      completed: pullStatus?.completed ?? 0,
+    };
+    if (!shouldRefresh) return;
+    if (pullStatus && (pullStatus.status === "succeeded" || pullStatus.status === "failed" || pullStatus.status === "interrupted")) {
+      void refreshMarketplace().catch(() => {});
+      return;
+    }
+    void api.runtimeImagesRegistry().then(setRegistry).catch(() => {});
+  }, [projectId, pullStatus?.task_id, pullStatus?.status, pullStatus?.completed]);
   useEffect(() => {
     const timer = setInterval(() => void reload(), 5_000);
     return () => clearInterval(timer);
@@ -664,6 +686,7 @@ export function RuntimeImagesPage() {
     try {
       const result = await api.pullRuntimeImagesRegistry();
       setPullStatus(result.task);
+      void api.runtimeImagesRegistry().then(setRegistry).catch(() => {});
       setNotice(`已启动异步拉取：${result.task.total} 个最新远程不可变版本（每产品一条）`);
       setError(null);
     } catch (cause) {
@@ -975,79 +998,117 @@ export function RuntimeImagesPage() {
         </section>
       )}
 
-      {pullStatus && pullStatus.status !== "idle" && (
-        <section className="surface-shell mb-5">
-          <div className="surface-core p-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="text-[12px] font-medium text-zinc-500">镜像拉取进度</div>
-                <div className="mt-1 text-sm text-zinc-200">{pullHeadline(pullStatus)}</div>
-                <p className="mt-1 text-[12px] leading-5 text-zinc-500">
-                  {pullStatus.purpose ? `来源：${pullPurposeLabel(pullStatus.purpose)}` : ""}
-                  {formatPullElapsed(pullStatus.started_at, pullStatus.finished_at) ? `${pullStatus.purpose ? " · " : ""}已用 ${formatPullElapsed(pullStatus.started_at, pullStatus.finished_at)}` : ""}
-                  {pullStatus.status === "interrupted" ? " · 重启后不会自动继续，请重新拉取。" : ""}
-                  {pullStatus.error_code ? ` · ${pullStatus.error_code}` : ""}
-                </p>
-              </div>
-              <span className="font-mono text-xs text-zinc-400">
-                {(() => {
-                  const counts = pullCounts(pullStatus);
-                  return `${counts.succeeded}✓ ${counts.failed}✗ / ${counts.total}`;
-                })()}
-              </span>
-            </div>
-            <div className="mt-3 space-y-1 text-xs text-zinc-400">
-              {pullStatus.items.map((item) => {
-                const refShort = shortImageRef(item.image_ref);
-                const digestShort = item.target_digest ? shortImageRef(`x@${item.target_digest}`) : "";
-                return (
-                  <div key={`${item.image_key}:${item.image_ref}`} className="flex items-start justify-between gap-3">
-                    <span className="min-w-0 break-words font-mono" title={item.image_ref}>
-                      {item.image_key} · {refShort}
-                      {digestShort && digestShort !== refShort ? ` · ${digestShort}` : ""}
-                      {item.retry_count ? ` · 重试 ${item.retry_count}` : ""}
+      {pullStatus && pullStatus.status !== "idle" && (() => {
+        const pullAlignment = evaluatePullTaskCatalogAlignment(pullStatus, registry?.image_status);
+        const counts = pullCounts(pullStatus);
+        const headline = pullHeadline(pullStatus);
+        return (
+          <section className="surface-shell mb-5">
+            <div className="surface-core p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[12px] font-medium text-[var(--muted)]">
+                      {pullAlignment.isStaleForCurrentCatalog ? "历史镜像拉取记录" : "镜像拉取进度"}
                     </span>
-                    <span className={`max-w-[58%] break-words text-right ${item.status === "failed" ? "text-red-300" : item.status === "succeeded" ? "text-emerald-300" : "text-zinc-500"}`}>
-                      {item.status === "failed"
-                        ? `${item.failure_class ? `${item.failure_class} · ` : ""}${item.error_code ? `${item.error_code} · ` : ""}${item.error || "失败：Scheduler 未返回具体原因"}`
-                        : `${pullItemStatusLabel(item.status)}${formatPullElapsed(item.started_at ?? null, item.finished_at ?? null) ? ` · ${formatPullElapsed(item.started_at ?? null, item.finished_at ?? null)}` : ""}`}
-                    </span>
+                    {pullAlignment.isStaleForCurrentCatalog && (
+                      <span className="rounded-full border border-[var(--toast-warn-border)] bg-[var(--toast-warn-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--toast-warn-fg)]">
+                        旧版镜像摘要
+                      </span>
+                    )}
                   </div>
-                );
-              })}
-            </div>
-            {pullStatus.status === "failed" && pullStatus.items.some((item) => item.status === "failed") && (
-              <div className="mt-3">
-                <button
-                  className="secondary-button"
-                  disabled={busy !== null}
-                  onClick={() => {
-                    const failedItems = pullStatus.items
-                      .filter((item) => item.status === "failed")
-                      .map((item) => ({ image_key: item.image_key, image_ref: item.image_ref }));
-                    void (async () => {
-                      setBusy("registry-pull");
-                      setError(null);
-                      try {
-                        const result = await api.pullRuntimeImagesRegistry({ items: failedItems });
-                        setPullStatus(result.task);
-                        const counts = pullCounts(result.task);
-                        setNotice(`已定向重拉失败项：${counts.total} 个（digest 不变）`);
-                      } catch (cause) {
-                        setError(cause instanceof Error ? cause.message : String(cause));
-                      } finally {
-                        setBusy(null);
-                      }
-                    })();
-                  }}
-                >
-                  仅重拉失败项
-                </button>
+                  <div className="mt-1 text-sm text-[var(--text)]">{headline}</div>
+                  <p className="mt-1 text-[12px] leading-5 text-[var(--muted)]">
+                    {pullStatus.purpose ? `来源：${pullPurposeLabel(pullStatus.purpose)}` : ""}
+                    {formatPullElapsed(pullStatus.started_at, pullStatus.finished_at) ? `${pullStatus.purpose ? " · " : ""}已用 ${formatPullElapsed(pullStatus.started_at, pullStatus.finished_at)}` : ""}
+                    {pullStatus.finished_at ? ` · 完成于 ${formatTime(pullStatus.finished_at)}` : ""}
+                    {pullStatus.status === "interrupted" ? " · 重启后不会自动继续，请重新拉取。" : ""}
+                    {pullStatus.error_code ? ` · ${pullStatus.error_code}` : ""}
+                  </p>
+                </div>
+                <span className="shrink-0 font-mono text-xs text-[var(--muted)]">
+                  {`${counts.succeeded}✓ ${counts.failed}✗ / ${counts.total}`}
+                </span>
               </div>
-            )}
-          </div>
-        </section>
-      )}
+              {pullAlignment.isStaleForCurrentCatalog && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--toast-warn-border)] bg-[var(--toast-warn-bg)] px-3 py-2 text-[12px] text-[var(--toast-warn-fg)]">
+                  <span>
+                    该记录对应旧版目录摘要（{pullAlignment.outdatedItemCount} 项已有新版）；
+                    {pullAlignment.unpulledCurrentCount > 0
+                      ? `上方仍有 ${pullAlignment.unpulledCurrentCount} 个新版镜像未拉取，因此显示未就绪。`
+                      : "上方状态已按当前新版目录校验。"}
+                  </span>
+                  {canManageCatalog && !projectId && pullAlignment.unpulledCurrentCount > 0 && (
+                    <button
+                      type="button"
+                      className="secondary-button shrink-0"
+                      disabled={busy !== null}
+                      onClick={() => void pullRegistry()}
+                    >
+                      拉取新版镜像
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className="mt-3 space-y-1 text-xs text-[var(--muted)]">
+                {pullStatus.items.map((item) => {
+                  const refShort = shortImageRef(item.image_ref);
+                  const digestShort = item.target_digest ? shortImageRef(`x@${item.target_digest}`) : "";
+                  const isOutdated = pullAlignment.outdatedByKey.has(item.image_key);
+                  return (
+                    <div key={`${item.image_key}:${item.image_ref}`} className="flex items-start justify-between gap-3">
+                      <span className="min-w-0 break-words font-mono" title={item.image_ref}>
+                        {item.image_key} · {refShort}
+                        {digestShort && digestShort !== refShort ? ` · ${digestShort}` : ""}
+                        {item.retry_count ? ` · 重试 ${item.retry_count}` : ""}
+                        {isOutdated && (
+                          <span className="ml-1.5 rounded border border-[var(--toast-warn-border)] bg-[var(--toast-warn-bg)] px-1 py-px font-sans text-[10px] text-[var(--toast-warn-fg)]">
+                            旧版
+                          </span>
+                        )}
+                      </span>
+                      <span className={`max-w-[58%] break-words text-right ${item.status === "failed" ? "text-[var(--toast-error-fg)]" : item.status === "succeeded" ? "text-[var(--toast-ok-fg)]" : "text-[var(--muted)]"}`}>
+                        {item.status === "failed"
+                          ? `${item.failure_class ? `${item.failure_class} · ` : ""}${item.error_code ? `${item.error_code} · ` : ""}${item.error || "失败：Scheduler 未返回具体原因"}`
+                          : `${pullItemStatusLabel(item.status)}${formatPullElapsed(item.started_at ?? null, item.finished_at ?? null) ? ` · ${formatPullElapsed(item.started_at ?? null, item.finished_at ?? null)}` : ""}`}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              {pullStatus.status === "failed" && pullStatus.items.some((item) => item.status === "failed") && (
+                <div className="mt-3">
+                  <button
+                    className="secondary-button"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      const failedItems = pullStatus.items
+                        .filter((item) => item.status === "failed")
+                        .map((item) => ({ image_key: item.image_key, image_ref: item.image_ref }));
+                      void (async () => {
+                        setBusy("registry-pull");
+                        setError(null);
+                        try {
+                          const result = await api.pullRuntimeImagesRegistry({ items: failedItems });
+                          setPullStatus(result.task);
+                          const nextCounts = pullCounts(result.task);
+                          setNotice(`已定向重拉失败项：${nextCounts.total} 个（digest 不变）`);
+                        } catch (cause) {
+                          setError(cause instanceof Error ? cause.message : String(cause));
+                        } finally {
+                          setBusy(null);
+                        }
+                      })();
+                    }}
+                  >
+                    仅重拉失败项
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
       {showManual && !projectId && (
         <section className="surface-shell mb-5 border-amber-400/20">
