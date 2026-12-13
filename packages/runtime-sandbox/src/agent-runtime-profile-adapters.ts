@@ -23,7 +23,7 @@ export interface AgentRuntimeLaunchSpecification {
 function nativeOptionsKey(
   agentCli: FrozenAgentRuntimeProfile["agent_cli"],
 ): keyof FrozenAgentRuntimeProfile["native_options"] {
-  return agentCli === "claude-code" ? "claude_code" : agentCli;
+  return agentCli;
 }
 
 function selectedNativeOptions(profile: FrozenAgentRuntimeProfile): Record<string, unknown> {

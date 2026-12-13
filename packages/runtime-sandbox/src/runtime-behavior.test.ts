@@ -49,42 +49,12 @@ test("#1228 1.6.0 会话投影保留人类文本、剔除运行元数据并拒�
   assert.equal(projectNativeHumanSession("pi","1.6.0",id,source+"\n{bad").status,"rejected");
   for(const type of ["custom","compaction","future_context_state"])
     assert.equal(projectNativeHumanSession("pi","1.6.0",id,source+"\n"+JSON.stringify({type,id:"extra",parentId:"user"})).status,"unsupported");
-  const claude=JSON.stringify({type:"future_state",uuid:id,sessionId:id});
-  assert.equal(projectNativeHumanSession("claude-code","2.1.312",id,claude).reason,"unknown_session_record_type");
+  assert.equal(nativeHumanSessionCapability("claude-code","2.1.312").status,"unsupported");
   for (const type of ["image", "future_context_block"]) {
     const content = [{type:"text",text:"Known text"},{type,data:"Context must not disappear"}];
     const pi = source + "\n" + JSON.stringify({type:"message",id:"next",parentId:"user",message:{role:"user",content}});
     assert.equal(projectNativeHumanSession("pi","1.6.0",id,pi).reason,"unverified_session_content_block");
-    const claudeMessage = {type:"user",uuid:"user",parentUuid:null,sessionId:id,message:{role:"user",content}};
-    assert.equal(projectNativeHumanSession("claude-code","2.1.312",id,JSON.stringify(claudeMessage)).reason,"unverified_session_content_block");
   }
-});
-test("Claude pinned storage metadata and execution attachments cannot import old authority",()=>{
-  const id="75e625d4-ed23-46b3-a4ca-a82bdb1d6022";
-  const user={type:"user",uuid:"user",parentUuid:null,sessionId:id,message:{role:"user",content:"Keep decision"}};
-  const attachment={type:"attachment",uuid:"config",parentUuid:"user",sessionId:id,attachment:{type:"prompt_snapshot",systemPrompt:"OLD_SYSTEM"}};
-  const assistant={type:"assistant",uuid:"answer",parentUuid:"config",sessionId:id,message:{role:"assistant",content:"Saved answer"}};
-  const rows=[user,attachment,assistant,{type:"last-prompt",sessionId:id,leafUuid:"answer"},
-    ...["atis-latch","cost-state","api-request-shape","api-request-blob","api-request","tools-used"].map(type=>({type,sessionId:id,secret:"OLD_AUTHORITY"}))];
-  const project=(values:unknown[])=>projectNativeHumanSession("claude-code","2.1.312",id,values.map(row=>JSON.stringify(row)).join("\n"));
-  const imported=project(rows);assert.equal(imported.status,"supported");
-  assert.doesNotMatch(imported.content!,/OLD_SYSTEM|OLD_AUTHORITY/);
-  assert.equal(JSON.parse(imported.content!.trim().split("\n")[1]!).parentUuid,"user");
-  assert.equal(project([...rows,{type:"last-prompt",sessionId:id,leafUuid:"user",rewound:true}]).reason,"transformed_context_requires_structured");
-  for(const type of ["queued_command","file","invoked_skills","future_context"])
-    assert.equal(project([user,{...attachment,attachment:{type,content:"must not disappear"}}]).reason,"unverified_context_attachment");
-  const queue={type:"queue-operation",sessionId:id,operation:"enqueue"};
-  assert.equal(project([queue,user,{...queue,operation:"dequeue"}]).status,"supported");
-  assert.equal(project([user,{...queue,content:"Unconsumed task instruction"}]).reason,"unverified_queued_prompt");
-  assert.equal(project([user,{...queue,operation:"future_queue_operation"}]).reason,"unverified_queued_prompt");
-  const queued={...queue,content:"Keep decision"};
-  const dequeue={...queue,operation:"dequeue"};
-  assert.equal(project([queued,dequeue,user]).status,"supported");
-  assert.equal(project([queued,dequeue,{...user,message:{role:"user",content:[{type:"text",text:"Keep decision"}]}}]).status,"supported");
-  for(const values of [[queued,user],[queued,dequeue],[user,queued,dequeue],
-    [queued,dequeue,{...user,message:{role:"user",content:"Different decision"}}],
-    [queued,queued,dequeue,user],[queued,queue,dequeue,user]])
-    assert.equal(project(values).reason,"unverified_queued_prompt");
 });
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -1357,24 +1327,7 @@ test("脏运行时行只产生告警，后续合法 tool_use 仍可解析", () =
   assert.equal(events.semanticEvents.length, 0);
 });
 
-test("Claude session resolves its default config directory under HOME", async () => {
-  let command = "";
-  const bundle = await CLI_SESSION_ADAPTERS["claude-code"].exportSession({
-    async run(value) {
-      command = Array.isArray(value) ? value.join(" ") : value;
-      return { exitCode: 0, stdout: "", stderr: "" };
-    },
-    async readText() {
-      return null;
-    },
-  }, "session-1");
-
-  assert.match(command, /base="\$\{HOME:-\/root\}\/\.claude\/projects"/);
-  assert.match(command, /find "\$base"/);
-  assert.equal(bundle.artifacts.length, 0);
-});
-
-test("Claude CLI uses the per-Job HOME without a Claude-specific override", () => {
+test("runtimeCliEnv uses the per-Job HOME without external CLI overrides", () => {
   assert.deepEqual(runtimeCliEnv({ ANTHROPIC_BASE_URL: "http://gateway", CLAUDE_CONFIG_DIR: "/tmp/claude" }), {
     ANTHROPIC_BASE_URL: "http://gateway",
     HOME: "/workspace/.deepsonar-home",
@@ -1545,7 +1498,7 @@ test("组件 materialize 在同名命令/skill 路径冲突时拒绝覆盖", () 
       ],
       subAgents: [],
     }),
-    ["/workspace/.deepsonar-home/.claude/commands/review.md", "/workspace/.deepsonar-home/.claude/skills/audit/SKILL.md"],
+    ["/workspace/.deepsonar-home/.claude/commands/review.md", "/workspace/.deepsonar-home/.pi/agent/skills/audit/SKILL.md"],
   );
   // Skill and command namespaces are separate and may intentionally share a name.
   assert.deepEqual(
@@ -1559,10 +1512,6 @@ test("组件 materialize 在同名命令/skill 路径冲突时拒绝覆盖", () 
 });
 
 test("embedded skill 使用当前 Agent CLI 的标准目录", () => {
-  assert.equal(
-    skillMaterializationPath("deepsonar-control", "SKILL.md", "claude-code"),
-    "/workspace/.deepsonar-home/.claude/skills/deepsonar-control/SKILL.md",
-  );
   assert.equal(
     skillMaterializationPath("deepsonar-control", "SKILL.md", "pi"),
     "/workspace/.deepsonar-home/.pi/agent/skills/deepsonar-control/SKILL.md",

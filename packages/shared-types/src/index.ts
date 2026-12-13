@@ -148,6 +148,7 @@ export function isDshReasoningEffort(value: unknown): value is DshReasoningEffor
 }
 
 /** Claude Code settings.json effortLevel values. Thinking enablement is a separate setting. */
+/** Claude Code effort values kept for leftover historical archives/credentials. */
 export const CLAUDE_CODE_REASONING_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 export type ClaudeCodeReasoningEffort = (typeof CLAUDE_CODE_REASONING_EFFORTS)[number];
 export function isClaudeCodeReasoningEffort(value: unknown): value is ClaudeCodeReasoningEffort {
@@ -162,11 +163,11 @@ export function isCodexReasoningEffort(value: unknown): value is CodexReasoningE
 }
 
 /** Current write/run Agent CLIs. The adapter registry stays open for later additions. */
-export const CURRENT_AGENT_CLIS = ["claude-code", "pi", "dsh"] as const;
+export const CURRENT_AGENT_CLIS = ["pi", "dsh"] as const;
 export type CurrentAgentCli = (typeof CURRENT_AGENT_CLIS)[number];
-export const CURRENT_AGENT_CLI_DEFAULT = "claude-code" as const;
+export const CURRENT_AGENT_CLI_DEFAULT = "pi" as const;
 /** Retired from new RoleConfig/Job writes; leftover rows and archives stay readable. */
-export const LEFTOVER_AGENT_CLIS = ["codex", "open-code"] as const;
+export const LEFTOVER_AGENT_CLIS = ["claude-code", "codex", "open-code"] as const;
 export type LeftoverAgentCli = (typeof LEFTOVER_AGENT_CLIS)[number];
 export const CurrentAgentCliSchema = z.enum(CURRENT_AGENT_CLIS);
 export function isCurrentAgentCli(value: unknown): value is CurrentAgentCli {
@@ -176,7 +177,7 @@ export function isLeftoverAgentCli(value: unknown): value is LeftoverAgentCli {
   return typeof value === "string" && (LEFTOVER_AGENT_CLIS as readonly string[]).includes(value);
 }
 export function leftoverAgentCliMigrationHint(cli: string): string {
-  return `agent_cli=${cli} 已不再支持新配置。请迁移到 claude-code（默认）、pi 或 dsh 之一后再保存；系统不会自动改写存量配置。`;
+  return `agent_cli=${cli} 已不再支持新配置。请迁移到 pi（默认）或 dsh 之一后再保存；系统不会自动改写存量配置。`;
 }
 export function rejectNonCurrentAgentCli(value: unknown): string | null {
   if (typeof value !== "string" || !value.trim()) return `未知 agent_cli，当前仅支持 ${CURRENT_AGENT_CLIS.join(" / ")}`;

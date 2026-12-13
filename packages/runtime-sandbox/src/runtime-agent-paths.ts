@@ -93,14 +93,12 @@ export function subAgentMaterializationPath(name: unknown): string {
 export function skillMaterializationPath(
   name: unknown,
   rel: unknown,
-  provider: RealAgentSpec["provider"] = "claude-code",
+  provider: RealAgentSpec["provider"] = "pi",
 ): string {
   const safeName = safeComponentName(name, "embedded skill.name");
   const skillsRoot = provider === "dsh"
     ? `${RUNTIME_HOME}/.dsh/skills`
-    : provider === "pi"
-      ? `${RUNTIME_HOME}/.pi/agent/skills`
-      : `${CLAUDE_DIR}/skills`;
+    : `${RUNTIME_HOME}/.pi/agent/skills`;
   const root = strictChildPath(
     skillsRoot,
     path.posix.join(skillsRoot, safeName),
@@ -114,7 +112,7 @@ export function materializationPaths(
   spec: Pick<RealAgentSpec, "commands" | "subAgents" | "skills"> &
     Partial<Pick<RealAgentSpec, "provider">>,
 ): string[] {
-  const provider = spec.provider ?? "claude-code";
+  const provider = spec.provider ?? "pi";
   const paths: string[] = [];
   for (const command of spec.commands ?? []) {
     paths.push(commandMaterializationPath(command.name));

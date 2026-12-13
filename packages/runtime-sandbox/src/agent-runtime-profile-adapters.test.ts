@@ -5,11 +5,8 @@ import { buildAgentRuntimeLaunchSpecification } from "./agent-runtime-profile-ad
 
 const digest = `sha256:${"b".repeat(64)}`;
 
-function frozenProfile(agent_cli: "claude-code" | "pi" | "dsh"): FrozenAgentRuntimeProfile {
+function frozenProfile(agent_cli: "pi" | "dsh"): FrozenAgentRuntimeProfile {
   const native_options = {
-    claude_code: agent_cli === "claude-code"
-      ? { model_env: "ANTHROPIC_MODEL", effort_level: "high" }
-      : null,
     pi: agent_cli === "pi"
       ? { model: "reasoning-model", provider: "anthropic", extensions: ["code-navigation"], observational_memory: null }
       : null,
@@ -37,7 +34,7 @@ function frozenProfile(agent_cli: "claude-code" | "pi" | "dsh"): FrozenAgentRunt
 }
 
 test("each current CLI gets an adapter-owned launch specification", () => {
-  for (const cli of ["claude-code", "pi", "dsh"] as const) {
+  for (const cli of ["pi", "dsh"] as const) {
     const spec = buildAgentRuntimeLaunchSpecification(frozenProfile(cli), "deepsonar-base");
     assert.equal(spec.adapter_id, cli);
     assert.equal(spec.model_ref, "reasoning-model");
@@ -55,6 +52,6 @@ test("adapter/image incompatibility fails closed", () => {
 });
 
 test("launch specification contains references, not provider secret values", () => {
-  const spec = buildAgentRuntimeLaunchSpecification(frozenProfile("claude-code"), "deepsonar-base");
+  const spec = buildAgentRuntimeLaunchSpecification(frozenProfile("pi"), "deepsonar-base");
   assert.doesNotMatch(JSON.stringify(spec), /sk-live|Bearer\s+|api[_-]?key=/i);
 });

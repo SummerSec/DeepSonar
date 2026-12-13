@@ -85,7 +85,7 @@ function testDshProvider(reasoning?: string) {
 }
 
 test("内置注册表明确、不可变且能力完整", () => {
-  assert.deepEqual(Object.keys(AGENT_CLI_RUNTIME_ADAPTERS).sort(), ["claude-code", "dsh", "pi"]);
+  assert.deepEqual(Object.keys(AGENT_CLI_RUNTIME_ADAPTERS).sort(), ["dsh", "pi"]);
   assert.ok(REQUIRED_RUNTIME_CAPABILITIES.includes("contextCompaction"));
   for (const id of Object.keys(AGENT_CLI_RUNTIME_ADAPTERS)) {
     const adapter = getAgentCliRuntimeAdapter(id);
@@ -101,19 +101,18 @@ test("内置注册表明确、不可变且能力完整", () => {
   }
   assert.throws(() => requireAgentCliRuntimeAdapter("user-command"), /AGENT_CLI_UNREGISTERED/);
   assert.throws(() => requireAgentCliRuntimeAdapter("__proto__"), /AGENT_CLI_UNREGISTERED/);
+  assert.throws(() => requireAgentCliRuntimeAdapter("claude-code"), /AGENT_CLI_UNREGISTERED/);
   assert.throws(() => requireAgentCliRuntimeAdapter("codex"), /AGENT_CLI_UNREGISTERED/);
   assert.throws(() => requireAgentCliRuntimeAdapter("open-code"), /AGENT_CLI_UNREGISTERED/);
   assert.throws(() => requireAgentCliRuntimeAdapter("pi", "untrusted-image"), /AGENT_CLI_IMAGE_INCOMPATIBLE/);
-  assert.equal(requireAgentCliRuntimeAdapter("claude-code", "deepsonar-openharmony-audit").id, "claude-code");
-  assert.equal(requireAgentCliRuntimeAdapter("claude-code", "deepsonar-chrome-test").id, "claude-code");
+  assert.equal(requireAgentCliRuntimeAdapter("pi", "deepsonar-openharmony-audit").id, "pi");
+  assert.equal(requireAgentCliRuntimeAdapter("pi", "deepsonar-chrome-test").id, "pi");
   assert.equal(requireAgentCliRuntimeAdapter("pi", "deepsonar-mobile").id, "pi");
-  assert.equal(requireAgentCliRuntimeAdapter("claude-code", "deepsonar-chrome-test").id, "claude-code");
   assert.equal(requireAgentCliRuntimeAdapter("pi", "deepsonar-chrome-fuzz").id, "pi");
-  assert.equal(requireAgentCliRuntimeAdapter("claude-code", "deepsonar-mobile").id, "claude-code");
-  assert.deepEqual(agentCliIdsCompatibleWithImage("deepsonar-kali-minimal"), ["claude-code", "dsh", "pi"]);
-  assert.deepEqual(agentCliIdsCompatibleWithImage("deepsonar-chrome-fuzz"), ["claude-code", "pi"]);
+  assert.deepEqual(agentCliIdsCompatibleWithImage("deepsonar-kali-minimal"), ["dsh", "pi"]);
+  assert.deepEqual(agentCliIdsCompatibleWithImage("deepsonar-chrome-fuzz"), ["pi"]);
   assert.deepEqual(agentCliIdsCompatibleWithImage("third-party-unlisted"), []);
-  for (const id of ["claude-code", "dsh", "pi"] as const) {
+  for (const id of ["dsh", "pi"] as const) {
     assert.equal(AGENT_CLI_RUNTIME_ADAPTERS[id].capabilities.platformControlApi, true);
     assert.equal("controlMcp" in AGENT_CLI_RUNTIME_ADAPTERS[id].capabilities, false);
   }
@@ -151,14 +150,6 @@ test("Pi checks installed memory files before starting or resuming RPC", async (
 });
 
 test("applyRuntimeOutput keeps session identity from CLI JSONL", () => {
-  const claude = { sessionId: undefined as string | undefined };
-  applyRuntimeOutput(
-    AGENT_CLI_RUNTIME_ADAPTERS["claude-code"],
-    { type: "system", subtype: "init", session_id: "sess-claude" },
-    claude,
-  );
-  assert.equal(claude.sessionId, "sess-claude");
-
   const pi = { sessionId: undefined as string | undefined, sessionFile: undefined as string | undefined };
   applyRuntimeOutput(
     AGENT_CLI_RUNTIME_ADAPTERS.pi,
@@ -173,10 +164,10 @@ test("applyRuntimeOutput keeps session identity from CLI JSONL", () => {
   assert.equal(pi.sessionId, "sess-pi");
   assert.equal(pi.sessionFile, "/workspace/.deepsonar-home/.pi/agent/sess-pi.jsonl");
 
-  const mixed = { sessionId: undefined as string | undefined };
+  const mixed = { sessionId: undefined as string | undefined, sessionFile: undefined as string | undefined };
   applyRuntimeOutputText(
-    AGENT_CLI_RUNTIME_ADAPTERS["claude-code"],
-    "noise\n{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-mixed\"}\n",
+    AGENT_CLI_RUNTIME_ADAPTERS.pi,
+    "noise\n{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"sess-mixed\",\"sessionFile\":\"/workspace/.deepsonar-home/.pi/agent/sess-mixed.jsonl\"}}\n",
     mixed,
   );
   assert.equal(mixed.sessionId, "sess-mixed");
@@ -496,18 +487,8 @@ test("只读会话新建和续接均关闭工具，拒绝 Pi 扩展和不支持�
   assert.ok(fake.commands[1]?.includes(`--session '${sessionFile}'`));
   await assert.rejects(pi.start({ ...context, piExtensions: ["/workspace/.deepsonar-home/.pi/agent/extensions/user.js"] }),
     /PI_READ_ONLY_EXTENSIONS_DENIED/u);
-
-  const claude = AGENT_CLI_RUNTIME_ADAPTERS["claude-code"];
-  await claude.start(context);
-  await claude.resume({ ...context, sessionId });
-  for (const command of fake.commands.slice(2)) {
-    assert.match(command, /--tools '' --strict-mcp-config --mcp-config '\{"mcpServers":\{\}\}'/u);
-    assert.match(command, /--setting-sources '' --disable-slash-commands/u);
-    assert.doesNotMatch(command, /other-mcp|bypassPermissions/u);
-  }
-  assert.ok(fake.commands[3]?.includes(`--resume '${sessionId}'`));
   await assert.rejects(AGENT_CLI_RUNTIME_ADAPTERS.dsh.start(context), /DSH_READ_ONLY_CONVERSATION_UNSUPPORTED/u);
-  assert.equal(fake.commands.length, 4);
+  assert.equal(fake.commands.length, 2);
 });
 
 test("Pi 默认关闭扩展，受治理扩展才通过显式路径加载", async () => {
@@ -791,73 +772,6 @@ test("Pi 只有 agent_settled 产生结算信号，agent_end 不产生成功结�
   const settled = adapter.decodeOutput({ type: "agent_settled" }, state);
   assert.equal(settled[0]?.type, "agent_settled");
   assert.equal(settled[0]?.session_file, "/workspace/.deepsonar-home/.pi/agent/s.jsonl");
-});
-
-test("Claude keeps the existing stream-json protocol", () => {
-  const adapter = AGENT_CLI_RUNTIME_ADAPTERS["claude-code"];
-  assert.match(adapter.encodeInput("hello"), /"type":"user"/);
-  assert.deepEqual(adapter.decodeOutput({ type: "system", subtype: "init", session_id: "s1" }, {}), [
-    { type: "system", subtype: "init", session_id: "s1" },
-  ]);
-});
-
-test("Claude provider 压缩标记无法验证时明确记录未知", () => {
-  const adapter = AGENT_CLI_RUNTIME_ADAPTERS["claude-code"];
-  assert.deepEqual(adapter.decodeOutput({ type: "compaction_start" }, {}), [
-    { type: "context.compaction_unknown", source: "provider", reason: "provider_event:compaction_start" },
-  ]);
-});
-
-test("Claude enables automatic compaction by default while honoring explicit env overrides", async () => {
-  const adapter = AGENT_CLI_RUNTIME_ADAPTERS["claude-code"];
-  const defaultEnv = fakeSandbox();
-  const context = {
-    host: defaultEnv.host,
-    env: {},
-    cwd: "/workspace",
-    input: "initial",
-    mcpConfigPath: "/workspace/.deepsonar/mcp.json",
-  };
-  await adapter.start(context);
-  assert.equal(defaultEnv.envs[0].CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, "70");
-
-  const explicitEnv = fakeSandbox();
-  await adapter.start({ ...context, host: explicitEnv.host, env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "35" } });
-  assert.equal(explicitEnv.envs[0].CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, "35");
-});
-
-test("Claude enables governed partial stream-json frames", async () => {
-  const adapter = AGENT_CLI_RUNTIME_ADAPTERS["claude-code"];
-  const fake = fakeSandbox();
-  await adapter.start({
-    host: fake.host,
-    env: {},
-    cwd: "/workspace",
-    input: "initial",
-    mcpConfigPath: "/workspace/.deepsonar/mcp.json",
-  });
-  assert.match(fake.commands[0] ?? "", /--output-format stream-json/);
-  assert.match(fake.commands[0] ?? "", /--include-partial-messages/);
-});
-
-test("Claude supports same-session resume through the stream-json protocol", async () => {
-  const adapter = AGENT_CLI_RUNTIME_ADAPTERS["claude-code"];
-  const fake = fakeSandbox();
-  const context = {
-    host: fake.host,
-    env: {},
-    cwd: "/workspace",
-    input: "继续",
-    mcpConfigPath: "/workspace/.deepsonar/mcp.json",
-    model: "claude-sonnet-4-5",
-    reasoning: "high",
-  } as const;
-  await adapter.resume({ ...context, sessionId: "claude-s1" });
-  assert.match(fake.commands[0] ?? "", /^claude -p --resume 'claude-s1'/);
-  assert.match(fake.commands[0] ?? "", /--input-format stream-json/);
-  assert.match(fake.commands[0] ?? "", /--output-format stream-json/);
-  assert.match(fake.commands[0] ?? "", /claude-sonnet-4-5/);
-  assert.equal(fake.envs[0]?.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, "70");
 });
 
 test("CLI adapters do not import provider SDKs", async () => {

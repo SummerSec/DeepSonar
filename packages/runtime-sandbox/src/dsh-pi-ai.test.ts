@@ -109,7 +109,6 @@ test("DSH rejects secret-bearing or multi-route Provider YAML", () => {
 test("DSH adapter owns Gateway projection; other CLIs do not", () => {
   assert.equal(typeof AGENT_CLI_RUNTIME_ADAPTERS.dsh.projectRuntime, "function");
   assert.equal(AGENT_CLI_RUNTIME_ADAPTERS.pi.projectRuntime, undefined);
-  assert.equal(AGENT_CLI_RUNTIME_ADAPTERS["claude-code"].projectRuntime, undefined);
   const runtime = AGENT_CLI_RUNTIME_ADAPTERS.dsh.projectRuntime!({
     settingsConfig: thirdPartySettings,
     credentialProvider: "openai",

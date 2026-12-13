@@ -5,7 +5,7 @@ import { PI_OBSERVATIONAL_MEMORY_ID, PiObservationalMemoryConfig } from "./pi-ex
 export const AGENT_RUNTIME_PROFILE_SCHEMA = "deepsonar.agent-runtime-profile/v1" as const;
 export const AGENT_RUNTIME_PROFILE_UNSUPPORTED_CONFIG = "unsupported_config" as const;
 
-const AgentCli = z.enum(["claude-code", "pi", "dsh"]);
+const AgentCli = z.enum(["pi", "dsh"]);
 const ReasoningEffort = z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 const Sha256 = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 
@@ -36,11 +36,6 @@ export const RuntimeProfileEnvRef = z.object({
 }).strict();
 export type RuntimeProfileEnvRef = z.infer<typeof RuntimeProfileEnvRef>;
 
-const ClaudeNativeOptions = z.object({
-  model_env: z.string().regex(/^[A-Z][A-Z0-9_]{0,127}$/).nullable(),
-  effort_level: ReasoningEffort.nullable(),
-}).strict();
-
 const PiNativeOptions = z.object({
   model: z.string().min(1).max(240).nullable(),
   provider: z.string().min(1).max(120).nullable(),
@@ -54,7 +49,6 @@ const DshNativeOptions = z.object({
 }).strict();
 
 export const RuntimeProfileNativeOptions = z.object({
-  claude_code: ClaudeNativeOptions.nullable(),
   pi: PiNativeOptions.nullable(),
   dsh: DshNativeOptions.nullable(),
 }).strict();

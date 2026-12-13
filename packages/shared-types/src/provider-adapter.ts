@@ -46,7 +46,7 @@ export const ModelRateLimits = z
   .strict();
 export type ModelRateLimits = z.infer<typeof ModelRateLimits>;
 
-const AgentCli = z.enum(["claude-code", "pi", "dsh"]);
+const AgentCli = z.enum(["pi", "dsh"]);
 const ModelId = z.string().trim().min(1).max(200);
 const ProviderId = z
   .string()
@@ -231,8 +231,8 @@ export type ModelSelectionRequirements = z.infer<typeof ModelSelectionRequiremen
 /**
  * Credential CLI scope (#1554):
  * - `agent_cli = null` (default) means a shared CLI-agnostic credential usable by
- *   every Agent CLI compatible with its provider protocol (for example `gateway`
- *   and `anthropic` serve claude-code/pi/dsh; `openai` serves pi/dsh).
+ *   every Agent CLI compatible with its provider protocol (for example `gateway`,
+ *   `anthropic`, and `openai` serve pi/dsh).
  * - An explicit non-null `agent_cli` optionally pins that credential to one CLI.
  */
 export const CREDENTIAL_AGENT_CLI_BINDING_NOTE =
