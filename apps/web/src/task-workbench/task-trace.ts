@@ -34,6 +34,7 @@ export type TaskTraceInput = {
   objective: string;
   createdAt: string;
   jobs?: readonly TraceJob[];
+  targetJson?: Record<string, unknown> | null;
   facts?: readonly TraceFact[];
   findings?: readonly TraceFinding[];
   report?: TraceReport | null;
@@ -88,6 +89,76 @@ function entry(
   };
 }
 
+function readRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function projectPlanTraceEntry(
+  targetJson: Record<string, unknown> | null | undefined,
+  hub: TraceJob | undefined,
+  createdAt: string,
+): TaskTraceEntry {
+  const objective = readRecord(targetJson?.plan_objective);
+  const execution = readRecord(targetJson?.plan_execution);
+  if (objective || execution) {
+    const origin = objective?.origin === "user"
+      ? "用户目标"
+      : objective?.origin === "scheduler_default"
+        ? "Hub 自主 DAG"
+        : "Plan v2";
+    const attestation = objective?.require_operator_attestation === true ? " · 需人工验签" : "";
+    const route = typeof execution?.route_revision === "string" ? ` · 路线 r${execution.route_revision}` : "";
+    const budget = readRecord(objective?.budget);
+    const maxTasks = typeof budget?.max_tasks === "number" ? budget.max_tasks : null;
+    const dispatched = typeof execution?.lifetime_tasks_dispatched === "number" ? execution.lifetime_tasks_dispatched : null;
+    const progress = dispatched !== null
+      ? maxTasks !== null
+        ? ` · 派发 ${dispatched}/${maxTasks}`
+        : ` · 派发 ${dispatched}`
+      : "";
+    const rawStatus = typeof objective?.status === "string" ? objective.status : null;
+    const stopReason = typeof execution?.stop_reason === "string" ? execution.stop_reason : null;
+    const status = rawStatus === "completed" || stopReason === "complete"
+      ? "succeeded"
+      : rawStatus === "stopped" || (stopReason && stopReason !== "complete")
+        ? "failed"
+        : execution
+          ? "running"
+          : hub?.status ?? "pending";
+    const reason = stopReason && stopReason !== "complete"
+      ? `停止原因：${stopReason}`
+      : rawStatus === "completed"
+        ? objective?.require_operator_attestation === true
+          ? "DAG 留存输出已完成，等待操作员判据签收"
+          : "DAG 留存输出已完成，进入常规验证与收口门"
+        : execution
+          ? "Scheduler 按依赖与留存输出自动推进子任务"
+          : "目标已就绪，等待 Hub 提交 Plan v2 路线";
+    const refs = [
+      ...(typeof execution?.plan_job_id === "string" ? [`job:${execution.plan_job_id}`] : hub ? [`job:${hub.id}`] : []),
+      ...(typeof objective?.objective_id === "string" ? [`plan_objective:${objective.objective_id}`] : []),
+    ];
+    const stamp = stampOf(
+      (typeof execution?.stopped_at === "string" ? execution.stopped_at : null)
+        ?? (typeof execution?.last_progress_at === "string" ? execution.last_progress_at : null)
+        ?? (typeof objective?.updated_at === "string" ? objective.updated_at : null)
+        ?? hub?.created_at,
+      createdAt,
+    );
+    return entry("plan", `Plan v2（${origin}${attestation}${route}${progress}）`, status, reason, refs, stamp);
+  }
+  return entry(
+    "plan",
+    hub ? "Hub 已根据当前证据选择下一步" : "计划尚未投影到可查询结构",
+    hub?.status ?? "pending",
+    hub ? null : "Hub 可按任务复杂度选择单轮决策或 Plan v2 DAG",
+    hub ? [`job:${hub.id}`] : [],
+    stampOf(hub?.created_at, createdAt),
+  );
+}
+
 export function projectTaskTrace(input: TaskTraceInput): TaskTraceEntry[] {
   const createdAt = stampOf(input.createdAt, new Date().toISOString());
   const jobs = input.jobs ?? [];
@@ -107,14 +178,7 @@ export function projectTaskTrace(input: TaskTraceInput): TaskTraceEntry[] {
 
   const rows: TaskTraceEntry[] = [
     entry("intent", input.objective.trim() || "任务目标", "ready", null, [], createdAt),
-    entry(
-      "plan",
-      hub ? "Hub 已根据当前证据选择下一步" : "计划尚未投影到可查询结构",
-      hub?.status ?? "pending",
-      hub ? null : "Phase 1 先复用现有 Hub/Job，不发明第二套计划表",
-      hub ? [`job:${hub.id}`] : [],
-      stampOf(hub?.created_at, createdAt),
-    ),
+    projectPlanTraceEntry(input.targetJson, hub, createdAt),
     entry(
       "capability",
       roles.length ? `已使用：${roles.slice(0, 4).join("、")}` : "尚未选择能力包",

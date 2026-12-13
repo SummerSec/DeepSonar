@@ -23,7 +23,7 @@ const MODULES = [
   "skills/deepsonar-report-summary",
 ];
 // 内容更新必须递增版本。已交付版本的目录不得重新编号或复用版本号。
-const VERSION = 3;
+const VERSION = 4;
 /** 每个模块只收这些文件：Markdown 文档，不含脚本。 */
 const BUNDLED = /^(?:SKILL\.md|references\/[A-Za-z0-9._-]+\.md)$/u;
 

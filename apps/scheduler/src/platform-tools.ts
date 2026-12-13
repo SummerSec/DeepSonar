@@ -132,10 +132,11 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   ].join("\n"),
   submit_plan: [
     "### `submit_plan` — 提交版本化执行计划（Plan 协议）",
-    "- 历史 v1 只用于读取/保留旧审计；新执行必须提交 `plan.v=2`，并同时提交 v2 `execution_route` revision。v2 包含 `objective_id`、`objective_revision`、`route_revision`、用户冻结的 `goal`、`completion`、`budget`、`tasks` 和 `open_questions`。",
+    "- 历史 v1 只用于读取/保留旧审计；新执行必须提交 `plan.v=2`，并同时提交 v2 `execution_route` revision。v2 包含 `objective_id`、`objective_revision`、`route_revision`、平台冻结或派生的 `goal`、`completion`、`budget`、`tasks` 和 `open_questions`。",
+    "- 首次提交前调用 `graph_query({\"kind\":\"plan_objective\"})` 读取完整目标（用户显式目标 `origin=user`，或无用户目标时由 Scheduler 按项目规则派生的 `origin=scheduler_default`、`require_operator_attestation=false` 默认目标）并原样复制目标/完成策略/预算字段；模型不得修改或放大预算。",
     "- 每个 task 需要稳定 `id`、`title`、`role`、`description`、`prompt` 和非空唯一的 `expected_outputs`；可用 `from` 引用当前画布 UUID，`depends_on` 只能指向本计划内其它 task id。",
     "- Scheduler 会在当前 Hub owner 事务内复用既有 Intent 准入和 Job/Attempt 生命周期；拒绝的路线不会产生部分 child Job。",
-    "- v2 只允许修改当前目标版本中尚未派发的 task；依赖需要成功的最新 Attempt、精确匹配 expected_outputs 的 `plan.output` Artifact extension，以及 manifest/实际留存字节 SHA 校验。旧目标版本、PlanResult 和 done-only 均不能替代输出。执行投影完成仍不替代 Verify/报告的语义完成门。",
+    "- v2 只允许修改当前目标版本中尚未派发的 task；依赖需要成功的最新 Attempt、精确匹配 expected_outputs 的 `plan.output` Artifact extension，以及 manifest/实际留存字节 SHA 校验。旧目标版本、PlanResult 和 done-only 均不能替代输出。`require_operator_attestation=false` 时 DAG 完成后按常规 Verify/报告门收口；`require_operator_attestation=true` 时另须全部必要判据的操作员正向评价。",
     "- 示例（UUID/SHA 仅为占位，须使用当前读取结果）：`{\"plan\":{\"v\":2,\"objective_id\":\"<objective-uuid>\",\"objective_revision\":\"1\",\"route_revision\":\"1\",\"goal\":\"确认认证入口与会话校验\",\"assumptions\":[],\"tasks\":[{\"id\":\"explore-auth\",\"title\":\"梳理认证登录入口\",\"role\":\"explore\",\"description\":\"定位登录与会话校验\",\"prompt\":\"定位任务目标的权威材料并记录仍缺失的信息。\",\"from\":[\"<root-uuid>\"],\"depends_on\":[],\"inputs\":[],\"expected_outputs\":[\"入口清单\"]}],\"completion\":{\"mode\":\"all_tasks\",\"description\":\"每个任务都必须留下当前结构化输出\",\"required_outputs\":[]},\"budget\":{\"max_tasks\":4,\"max_rounds\":3,\"max_no_progress_rounds\":2,\"max_parallel_tasks\":1},\"open_questions\":[]},\"revision\":{\"v\":2,\"kind\":\"execution_route\",\"plan_job_id\":\"<hub-job-uuid>\",\"objective_id\":\"<objective-uuid>\",\"expected_objective_revision\":\"1\",\"expected_route_revision\":\"0\",\"expected_plan_sha256\":null,\"rationale\":\"按当前证据开始有界执行\"}}`",
   ].join("\n"),
   submit_plan_result: [
@@ -228,7 +229,7 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   emit_fact: "注意：每个新增可验证事实提交一次，禁止用故意缩短的内容重试；明确大小/截断拒绝按 repair 修正为 payload_file，结果未知按该 operation 契约查询回执或状态。",
   emit_finding: "注意：只提交有证据支撑的 Finding；验证是否派生由 Scheduler 决定；明确大小/截断拒绝按 repair 修正为 payload_file，结果未知按该 operation 契约查询回执或状态。",
   submit_hub_decision: "注意：Hub 在 mark_job_done 前调用，complete、intents、payload_file 必须三选一；已接受决策不得用新 key 或修改 payload/revision 新建提案；契约明确支持时可原样传输恢复；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
-  submit_plan: "注意：v1 只读历史审计；新执行使用 v2 objective/route identity。Scheduler 会在 Hub owner 事务内复用既有 Intent 准入、Job/Attempt 和 Evidence 路径。拒绝后按 RepairFeedback 修正；不要用新 key 重置预算。",
+  submit_plan: "注意：v1 只读历史审计；新执行使用 v2 objective/route identity。先调用 graph_query(kind=plan_objective) 读取用户目标或平台按项目规则派生的默认目标并原样复制 goal/completion/budget；Scheduler 会在 Hub owner 事务内复用既有 Intent 准入、Job/Attempt 和 Evidence 路径。拒绝后按 RepairFeedback 修正；不要用新 key 重置预算。",
   submit_plan_result: "注意：v2 结果必须匹配当前 objective、route 和 Plan SHA；模型 execution 不能代替成功 Job 输出。blocked/needs_human 走既有停止路径，complete 仍受 Verify/报告门禁。",
   mark_job_done: "注意：仅主协调 Agent 在所有子代理结束后调用，子代理不得调用；完成提案按持久回执处理；响应丢失先用原 key 查询，persisted_deferred 仅在原 Job/执行器仍活动时按 Skill 用原 key、revision、payload 恢复本地门；明确可修正拒绝才用新 key/下一 revision。",
   request_human: "注意：这是终态人工阻塞请求；reason、subject 和四字段 guidance 均必填。先说明缺失输入、影响和具体决定，再写逐项操作、回复格式/可选决定与回复后的业务计划。凭据只引用已知治理配置，不回显秘密或捏造入口；回复不扩权、不代表 ACK 或完成，平台问题不能伪装为业务决定。接纳后停止；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
