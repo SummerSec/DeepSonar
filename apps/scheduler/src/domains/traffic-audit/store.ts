@@ -485,7 +485,7 @@ export async function finalizeTrafficCaptureSession(
 
 export interface IngestTrafficRecordResult {
   record: TrafficEvidenceSummary;
-  outcome: "inserted" | "duplicate";
+  outcome: "inserted" | "duplicate" | "degraded_duplicate";
 }
 
 export async function ingestTrafficRecordIdempotent(
@@ -517,6 +517,10 @@ export async function ingestTrafficRecordIdempotent(
     ? createHash("sha256").update(serializedPayload).digest("hex")
     : null;
   const incomingFingerprint: IncomingTrafficRecordFingerprint = {
+    agentInstanceId,
+    agentRole: input.agentRole ?? "unknown",
+    attributionStatus,
+    observedAt: input.observedAt ?? null,
     trafficClass: input.trafficClass,
     protocol: input.protocol,
     captureStatus: input.captureStatus,
@@ -533,19 +537,19 @@ export async function ingestTrafficRecordIdempotent(
 
   // Fast idempotency check before evaluating quotas or writing blobs: an already-committed
   // identical seq is acknowledged once without double-charging quota or session counters,
-  // while differing content on the same seq fails explicitly with 409 TRAFFIC_SEQ_CONFLICT.
+  // while differing attribution, observed_at, metadata, or payload fails explicitly with 409.
   const [existingBefore] = await db`
     SELECT * FROM traffic_evidence_records
     WHERE job_id = ${input.jobId} AND attempt_id = ${input.attemptId} AND seq = ${input.seq}
     LIMIT 1`;
   if (existingBefore) {
     const verdict = compareExistingTrafficRecord(existingBefore as Record<string, unknown>, incomingFingerprint);
-    if (!verdict.match) {
+    if (verdict.kind === "conflict") {
       throw new TrafficAuditSeqConflictError(input.jobId, input.attemptId, input.seq, verdict.mismatchedFields);
     }
     return {
       record: mapEvidenceRow(existingBefore as Record<string, unknown>),
-      outcome: "duplicate",
+      outcome: verdict.kind === "degraded_duplicate" ? "degraded_duplicate" : "duplicate",
     };
   }
 
@@ -582,6 +586,11 @@ export async function ingestTrafficRecordIdempotent(
   if (quotaHit) {
     captureStatus = "truncated";
     visibilityReason = quotaHit === "attempt" ? "attempt_storage_quota_exceeded" : "project_storage_quota_exceeded";
+    if (candidateBlobSha256) {
+      // Preserve the unpersisted payload digest so retries can cryptographically prove
+      // identical input vs differing body on the same seq without storing the oversized blob.
+      scrubbedSummary.unpersisted_payload_sha256 = candidateBlobSha256;
+    }
   }
 
   const observedAt = input.observedAt ? new Date(input.observedAt) : new Date();
@@ -625,10 +634,13 @@ export async function ingestTrafficRecordIdempotent(
         throw new Error(`traffic evidence seq ${input.seq} conflict lookup returned no row`);
       }
       const verdict = compareExistingTrafficRecord(existingRace as Record<string, unknown>, incomingFingerprint);
-      if (!verdict.match) {
+      if (verdict.kind === "conflict") {
         throw new TrafficAuditSeqConflictError(input.jobId, input.attemptId, input.seq, verdict.mismatchedFields);
       }
-      return { row: existingRace as Record<string, unknown>, outcome: "duplicate" as const };
+      return {
+        row: existingRace as Record<string, unknown>,
+        outcome: verdict.kind === "degraded_duplicate" ? ("degraded_duplicate" as const) : ("duplicate" as const),
+      };
     }
 
     await tx`

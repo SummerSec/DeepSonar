@@ -411,6 +411,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
     };
     let ingested = 0;
     let duplicates = 0;
+    let degradedDuplicates = 0;
     let skipped = 0;
     for (const rawItem of parsed.data.records) {
       const recordInput = addonLineToIngest(rawItem, scope);
@@ -427,6 +428,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       try {
         const result = await ingestTrafficRecordIdempotent(recordInput, { maxBytesPerAttempt: lease.maxBytes });
         if (result.outcome === "inserted") ingested += 1;
+        else if (result.outcome === "degraded_duplicate") degradedDuplicates += 1;
         else duplicates += 1;
       } catch (error) {
         if (error instanceof TrafficAuditSeqConflictError) {
@@ -438,6 +440,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
             mismatched_fields: error.mismatchedFields,
             ingested,
             duplicates,
+            degraded_duplicates: degradedDuplicates,
             skipped,
           });
         }
@@ -488,6 +491,7 @@ export function registerTrafficAuditRoutes(app: FastifyInstance): void {
       attempt_id: attemptId,
       ingested,
       duplicates,
+      degraded_duplicates: degradedDuplicates,
       skipped,
       dropped_recorded: droppedRecorded,
     };

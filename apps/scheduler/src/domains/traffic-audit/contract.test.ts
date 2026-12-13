@@ -375,6 +375,10 @@ test("ingest idempotency distinguishes exact/fallback retries from conflicting s
   );
 
   const existing = {
+    agent_instance_id: "audit:main",
+    agent_role: "audit",
+    attribution_status: "verified",
+    observed_at: new Date("2026-12-13T12:00:00.123Z"),
     traffic_class: "target",
     protocol: "https",
     capture_status: "complete",
@@ -386,9 +390,14 @@ test("ingest idempotency distinguishes exact/fallback retries from conflicting s
     path_query: "/v1/items?page=1",
     status_code: 200,
     dns_evidence_json: { transport: "udp", query_name: "api.target.local", answers: ["198.51.100.1"] },
+    summary_json: {},
     blob_sha256: "a".repeat(64),
   };
   const sameIncoming = {
+    agentInstanceId: "audit:main",
+    agentRole: "audit",
+    attributionStatus: "verified" as const,
+    observedAt: "2026-12-13T12:00:00.123+00:00",
     trafficClass: "target" as const,
     protocol: "https" as const,
     captureStatus: "complete" as const,
@@ -403,9 +412,9 @@ test("ingest idempotency distinguishes exact/fallback retries from conflicting s
     blobSha256: "a".repeat(64),
   };
 
-  assert.deepEqual(compareExistingTrafficRecord(existing, sameIncoming), { match: true });
+  assert.deepEqual(compareExistingTrafficRecord(existing, sameIncoming), { kind: "exact_duplicate" });
 
-  // Metadata-only probe fallback for an already-committed complete record stays idempotent.
+  // Metadata-only probe fallback for an already-committed complete record is explicitly degraded_duplicate.
   assert.deepEqual(
     compareExistingTrafficRecord(existing, {
       ...sameIncoming,
@@ -413,31 +422,67 @@ test("ingest idempotency distinguishes exact/fallback retries from conflicting s
       visibilityReason: "ingest_payload_too_large",
       blobSha256: null,
     }),
-    { match: true },
+    { kind: "degraded_duplicate" },
   );
 
-  // Server-quota-truncated existing row matches original full-payload retry.
+  // Server-quota-truncated existing row proves identical input ONLY when unpersisted_payload_sha256 matches.
   assert.deepEqual(
     compareExistingTrafficRecord(
       {
         ...existing,
         capture_status: "truncated",
         visibility_reason: "attempt_storage_quota_exceeded",
+        summary_json: { unpersisted_payload_sha256: "a".repeat(64) },
         blob_sha256: null,
       },
       sameIncoming,
     ),
-    { match: true },
+    { kind: "exact_duplicate" },
   );
+  const diffQuotaBody = compareExistingTrafficRecord(
+    {
+      ...existing,
+      capture_status: "truncated",
+      visibility_reason: "attempt_storage_quota_exceeded",
+      summary_json: { unpersisted_payload_sha256: "a".repeat(64) },
+      blob_sha256: null,
+    },
+    { ...sameIncoming, blobSha256: "b".repeat(64) },
+  );
+  assert.deepEqual(diffQuotaBody, { kind: "conflict", mismatchedFields: ["payload_sha256"] });
+  const unprovableQuotaRow = compareExistingTrafficRecord(
+    {
+      ...existing,
+      capture_status: "truncated",
+      visibility_reason: "attempt_storage_quota_exceeded",
+      summary_json: {},
+      blob_sha256: null,
+    },
+    sameIncoming,
+  );
+  assert.deepEqual(unprovableQuotaRow, { kind: "conflict", mismatchedFields: ["payload_sha256"] });
 
-  // Differing path or payload hash on the same seq is explicitly flagged as conflict.
-  const diffPath = compareExistingTrafficRecord(existing, { ...sameIncoming, pathQuery: "/v1/other" });
-  assert.equal(diffPath.match, false);
-  if (!diffPath.match) assert.deepEqual(diffPath.mismatchedFields, ["path_query"]);
-
-  const diffBlob = compareExistingTrafficRecord(existing, { ...sameIncoming, blobSha256: "b".repeat(64) });
-  assert.equal(diffBlob.match, false);
-  if (!diffBlob.match) assert.deepEqual(diffBlob.mismatchedFields, ["blob_sha256"]);
+  // Differing attribution, explicit observed_at, path, or payload hash on the same seq is explicit conflict.
+  assert.deepEqual(
+    compareExistingTrafficRecord(existing, { ...sameIncoming, agentInstanceId: "audit:other" }),
+    { kind: "conflict", mismatchedFields: ["agent_instance_id"] },
+  );
+  assert.deepEqual(
+    compareExistingTrafficRecord(existing, { ...sameIncoming, agentRole: "verify" }),
+    { kind: "conflict", mismatchedFields: ["agent_role"] },
+  );
+  assert.deepEqual(
+    compareExistingTrafficRecord(existing, { ...sameIncoming, observedAt: "2026-12-13T12:00:05.000Z" }),
+    { kind: "conflict", mismatchedFields: ["observed_at"] },
+  );
+  assert.deepEqual(
+    compareExistingTrafficRecord(existing, { ...sameIncoming, pathQuery: "/v1/other" }),
+    { kind: "conflict", mismatchedFields: ["path_query"] },
+  );
+  assert.deepEqual(
+    compareExistingTrafficRecord(existing, { ...sameIncoming, blobSha256: "b".repeat(64) }),
+    { kind: "conflict", mismatchedFields: ["blob_sha256"] },
+  );
 
   // Monotonic dropped_total accounting serializes concurrent retries and never advances on DB failure.
   clearTrafficAuditIngestTokensForTests();

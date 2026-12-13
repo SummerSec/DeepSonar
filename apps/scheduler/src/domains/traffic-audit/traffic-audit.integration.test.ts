@@ -714,7 +714,12 @@ if (!testDatabaseUrl) {
         agentInstanceId: "audit:idemp", agentRole: "audit", maxBytes: 1024 * 1024,
       });
 
-      const makeHttpAddonRecord = (seq: number, pathQuery: string, bodyText: string) => ({
+      const makeHttpAddonRecord = (
+        seq: number,
+        pathQuery: string,
+        bodyText: string,
+        extra: { agent_instance_id?: string; agent_role?: string; observed_at?: string } = {},
+      ) => ({
         seq,
         traffic_class: "target" as const,
         protocol: "https" as const,
@@ -725,6 +730,9 @@ if (!testDatabaseUrl) {
         target_port: 443,
         path_query: pathQuery,
         status_code: 200,
+        agent_instance_id: extra.agent_instance_id ?? "audit:idemp",
+        agent_role: extra.agent_role ?? "audit",
+        observed_at: extra.observed_at ?? `2026-12-13T12:00:0${seq}.000Z`,
         raw_payload: {
           kind: "https" as const,
           request: { method: "GET", url: `https://idemp.target.local${pathQuery}`, headers: [], body_base64: "" },
@@ -751,6 +759,7 @@ if (!testDatabaseUrl) {
       assert.equal(firstRes.statusCode, 200, firstRes.payload);
       assert.equal(firstRes.json().ingested, 2);
       assert.equal(firstRes.json().duplicates, 0);
+      assert.equal(firstRes.json().degraded_duplicates, 0);
       assert.equal(firstRes.json().dropped_recorded, 2);
 
       const [sessionAfterFirst] = await sql<{
@@ -776,6 +785,7 @@ if (!testDatabaseUrl) {
       assert.equal(lostRespRetry.statusCode, 200, lostRespRetry.payload);
       assert.equal(lostRespRetry.json().ingested, 0);
       assert.equal(lostRespRetry.json().duplicates, 2);
+      assert.equal(lostRespRetry.json().degraded_duplicates, 0);
       assert.equal(lostRespRetry.json().dropped_recorded, 0);
 
       const [sessionAfterRetry] = await sql<{
@@ -792,7 +802,8 @@ if (!testDatabaseUrl) {
       assert.equal(String(sessionAfterRetry?.bytes_captured), String(sessionAfterFirst?.bytes_captured));
       assert.equal(sessionAfterRetry?.alert_message, "simulated queue overflow before batch a");
 
-      // Single-record metadata-only fallback probe on already-committed seq=0 preserves intact complete record.
+      // Single-record metadata-only fallback probe on already-committed seq=0 preserves intact complete record
+      // and is counted distinctly as degraded_duplicates rather than provable duplicates.
       const fallbackProbeRes = await app.inject({
         method: "POST",
         url: `/internal/traffic-audit/v1/attempts/${idempAtt}/ingest`,
@@ -810,7 +821,8 @@ if (!testDatabaseUrl) {
       });
       assert.equal(fallbackProbeRes.statusCode, 200, fallbackProbeRes.payload);
       assert.equal(fallbackProbeRes.json().ingested, 0);
-      assert.equal(fallbackProbeRes.json().duplicates, 1);
+      assert.equal(fallbackProbeRes.json().duplicates, 0);
+      assert.equal(fallbackProbeRes.json().degraded_duplicates, 1);
       const [seq0Row] = await sql<{ capture_status: string; blob_sha256: string | null }[]>`
         SELECT capture_status, blob_sha256 FROM traffic_evidence_records
         WHERE job_id = ${jobA1} AND attempt_id = ${idempAtt} AND seq = 0`;
@@ -837,6 +849,7 @@ if (!testDatabaseUrl) {
         targetPort: 443,
         pathQuery: "/batch-b-2",
         statusCode: 200,
+        observedAt: rec2.observed_at,
         rawPayload: rec2.raw_payload,
       }, { db: sql, blobStore });
 
@@ -856,6 +869,7 @@ if (!testDatabaseUrl) {
       assert.equal(partialRetryRes.statusCode, 200, partialRetryRes.payload);
       assert.equal(partialRetryRes.json().ingested, 1);
       assert.equal(partialRetryRes.json().duplicates, 1);
+      assert.equal(partialRetryRes.json().degraded_duplicates, 0);
       assert.equal(partialRetryRes.json().dropped_recorded, 1);
 
       const persistedSeqs = await sql<{ seq: number; path_query: string }[]>`
@@ -873,7 +887,7 @@ if (!testDatabaseUrl) {
       assert.equal(Number(sessionAfterPartial?.records_captured), 4);
       assert.equal(Number(sessionAfterPartial?.records_dropped), 3);
 
-      // Path 3: same seq with different path or payload must fail explicitly with 409 TRAFFIC_SEQ_CONFLICT.
+      // Path 3: same seq with different path, body, attribution, or explicit observed_at -> 409 TRAFFIC_SEQ_CONFLICT.
       const conflictPathRes = await app.inject({
         method: "POST",
         url: `/internal/traffic-audit/v1/attempts/${idempAtt}/ingest`,
@@ -896,6 +910,38 @@ if (!testDatabaseUrl) {
       assert.equal(conflictBodyRes.json().seq, 3);
       assert.ok((conflictBodyRes.json().mismatched_fields as string[]).includes("blob_sha256"));
 
+      // Same seq/request/response but changed agent_instance_id or agent_role -> 409 conflict.
+      const conflictAgentRes = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${idempAtt}/ingest`,
+        headers: { authorization: `Bearer ${idempToken}` },
+        payload: { records: [makeHttpAddonRecord(2, "/batch-b-2", "beta-2", { agent_instance_id: "audit:different-subagent" })] },
+      });
+      assert.equal(conflictAgentRes.statusCode, 409, conflictAgentRes.payload);
+      assert.equal(conflictAgentRes.json().error_code, "TRAFFIC_SEQ_CONFLICT");
+      assert.ok((conflictAgentRes.json().mismatched_fields as string[]).includes("agent_instance_id"));
+
+      const conflictRoleRes = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${idempAtt}/ingest`,
+        headers: { authorization: `Bearer ${idempToken}` },
+        payload: { records: [makeHttpAddonRecord(2, "/batch-b-2", "beta-2", { agent_role: "verify" })] },
+      });
+      assert.equal(conflictRoleRes.statusCode, 409, conflictRoleRes.payload);
+      assert.equal(conflictRoleRes.json().error_code, "TRAFFIC_SEQ_CONFLICT");
+      assert.ok((conflictRoleRes.json().mismatched_fields as string[]).includes("agent_role"));
+
+      // Same seq/request/response/agent but changed explicit observed_at -> 409 conflict.
+      const conflictTimeRes = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${idempAtt}/ingest`,
+        headers: { authorization: `Bearer ${idempToken}` },
+        payload: { records: [makeHttpAddonRecord(2, "/batch-b-2", "beta-2", { observed_at: "2026-12-13T12:09:59.000Z" })] },
+      });
+      assert.equal(conflictTimeRes.statusCode, 409, conflictTimeRes.payload);
+      assert.equal(conflictTimeRes.json().error_code, "TRAFFIC_SEQ_CONFLICT");
+      assert.ok((conflictTimeRes.json().mismatched_fields as string[]).includes("observed_at"));
+
       const [sessionAfterConflict] = await sql<{ records_captured: number; records_dropped: number }[]>`
         SELECT records_captured, records_dropped
         FROM traffic_capture_sessions
@@ -904,6 +950,68 @@ if (!testDatabaseUrl) {
       assert.equal(Number(sessionAfterConflict?.records_dropped), 3);
 
       await closeTrafficAuditAttempt(jobA1, idempAtt);
+
+      // Path 4: quota-truncated row proves identical retry via unpersisted_payload_sha256,
+      // and explicitly rejects same-metadata / different-body retry with 409 TRAFFIC_SEQ_CONFLICT.
+      const quotaAtt = randomUUID();
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
+        VALUES (${quotaAtt}, ${jobA1}, 101, 'active', 'agent.ready')`;
+      await openTrafficCaptureSession({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: quotaAtt,
+        agentInstanceId: "audit:quota", agentRole: "audit",
+        captureMode: "mitmproxy_transparent", decryptionAuthorized: true,
+      }, sql);
+      const { token: quotaToken } = issueTrafficAuditIngestToken({
+        projectId: projectA, canvasId: canvasA1, jobId: jobA1, attemptId: quotaAtt,
+        agentInstanceId: "audit:quota", agentRole: "audit", maxBytes: 16,
+      });
+      const quotaRecOriginal = makeHttpAddonRecord(0, "/quota-path", "ORIGINAL-LARGE-PAYLOAD", {
+        agent_instance_id: "audit:quota",
+        observed_at: "2026-12-13T12:10:00.000Z",
+      });
+      const quotaFirst = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${quotaAtt}/ingest`,
+        headers: { authorization: `Bearer ${quotaToken}` },
+        payload: { records: [quotaRecOriginal] },
+      });
+      assert.equal(quotaFirst.statusCode, 200, quotaFirst.payload);
+      assert.equal(quotaFirst.json().ingested, 1);
+
+      const quotaSameRetry = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${quotaAtt}/ingest`,
+        headers: { authorization: `Bearer ${quotaToken}` },
+        payload: { records: [quotaRecOriginal] },
+      });
+      assert.equal(quotaSameRetry.statusCode, 200, quotaSameRetry.payload);
+      assert.equal(quotaSameRetry.json().ingested, 0);
+      assert.equal(quotaSameRetry.json().duplicates, 1);
+      assert.equal(quotaSameRetry.json().degraded_duplicates, 0);
+
+      const quotaDiffBody = makeHttpAddonRecord(0, "/quota-path", "MUTATED-DIFFERENT-PAYLOAD", {
+        agent_instance_id: "audit:quota",
+        observed_at: "2026-12-13T12:10:00.000Z",
+      });
+      const quotaConflict = await app.inject({
+        method: "POST",
+        url: `/internal/traffic-audit/v1/attempts/${quotaAtt}/ingest`,
+        headers: { authorization: `Bearer ${quotaToken}` },
+        payload: { records: [quotaDiffBody] },
+      });
+      assert.equal(quotaConflict.statusCode, 409, quotaConflict.payload);
+      assert.equal(quotaConflict.json().error_code, "TRAFFIC_SEQ_CONFLICT");
+      assert.ok((quotaConflict.json().mismatched_fields as string[]).includes("payload_sha256"));
+
+      const [quotaSession] = await sql<{ records_captured: number; records_dropped: number }[]>`
+        SELECT records_captured, records_dropped
+        FROM traffic_capture_sessions
+        WHERE job_id = ${jobA1} AND attempt_id = ${quotaAtt}`;
+      assert.equal(Number(quotaSession?.records_captured), 1);
+      assert.equal(Number(quotaSession?.records_dropped), 1);
+
+      await closeTrafficAuditAttempt(jobA1, quotaAtt);
     } finally {
       targetServer.close();
       if (closeApp) await closeApp();
