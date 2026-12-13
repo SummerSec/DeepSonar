@@ -1,19 +1,28 @@
-import { BookOpen, CaretRight, Crosshair, Database, Gear, Receipt } from "@phosphor-icons/react";
-import { useCallback, useEffect, useRef, useState, type ComponentType } from "react";
+import {
+  ActivitySearch,
+  BookOpen,
+  ChevronRight,
+  Database,
+  Receipt,
+  Settings,
+  ShieldAlert,
+  Target,
+  type KubaiIconComponent,
+} from "kubai-icons-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useParams } from "react-router-dom";
 import { api, type Project } from "../api";
-import { Audit, Finding } from "../components/BusinessIcons";
 
-type TabIcon = ComponentType<{ size?: number }>;
+type TabIcon = KubaiIconComponent;
 
 const TABS: { to: string; label: string; icon: TabIcon }[] = [
-  { to: "tasks", label: "任务", icon: Crosshair },
+  { to: "tasks", label: "任务", icon: Target },
   { to: "usage", label: "账本", icon: Receipt },
-  { to: "findings", label: "风险报告", icon: Finding },
-  { to: "traffic", label: "审计", icon: Audit },
+  { to: "findings", label: "报告", icon: ShieldAlert },
+  { to: "traffic", label: "审计", icon: ActivitySearch },
   { to: "data", label: "数据", icon: Database },
   { to: "knowledge", label: "知识", icon: BookOpen },
-  { to: "settings", label: "设置", icon: Gear },
+  { to: "settings", label: "设置", icon: Settings },
 ];
 
 /** 项目工作区：提供轻量上下文与项目级分区；任务工作台保留最大画布空间。 */
@@ -70,7 +79,7 @@ export function ProjectLayout() {
         <header className="mx-3 mt-3 flex shrink-0 flex-col items-stretch gap-2 rounded-[20px] bg-white/[.025] px-3 py-2 ring-1 ring-white/[.055] sm:min-h-14 sm:flex-row sm:items-center sm:gap-3 sm:px-4">
           <div className="flex min-w-0 shrink items-center gap-2">
             <span className="hidden shrink-0 text-[11px] text-zinc-500 sm:inline">项目</span>
-            <CaretRight size={11} className="hidden shrink-0 text-zinc-600 sm:block" />
+            <ChevronRight size={11} trigger="none" className="hidden shrink-0 text-zinc-600 sm:block" />
             <div className="truncate text-[13px] font-medium text-zinc-200">
               {project?.name ?? "加载中…"}
             </div>
@@ -95,7 +104,7 @@ export function ProjectLayout() {
                     }`
                   }
                 >
-                  <t.icon size={15} />
+                  <t.icon size={15} trigger="auto" />
                   {t.label}
                 </NavLink>
               ))}

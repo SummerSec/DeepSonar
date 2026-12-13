@@ -27,6 +27,8 @@ import { TaskActionCard } from "./task-workbench/TaskActionCard";
 import { projectJobActions } from "./task-workbench/task-actions";
 import { canAccessAnyScope } from "./permissions";
 import { SeverityBadge, StatusBadge, formatTime } from "./ui";
+import { AuditTimelineList } from "./components/interactions/AuditTimelineList";
+import { ContextBudgetPanel } from "./components/interactions/ContextBudgetPanel";
 
 /**
  * 运行详情（画布节点 / 运行列表共用）：
@@ -112,16 +114,7 @@ function ContextDiagnosticsView({ diagnostics }: { diagnostics: ContextDiagnosti
         <span className="ml-3 text-zinc-600">策略：</span>{diagnostics.compaction.policy}
         {diagnostics.compaction.reason && <span className="ml-3 text-zinc-500">{diagnostics.compaction.reason}</span>}
       </div>
-      <ol className="space-y-1.5 font-mono text-[10px] text-zinc-500">
-        {diagnostics.transforms.map((transform) => (
-          <li key={`${transform.revision}:${transform.stage}`} className="flex flex-wrap gap-x-2 gap-y-1 border-l border-white/[.08] pl-3">
-            <span className="text-zinc-300">r{transform.revision} {transform.stage}</span>
-            <span>{transform.source}</span>
-            {transform.budget && <span>预算 {transform.budget.observed ?? "?"}/{transform.budget.limit} {transform.budget.unit}</span>}
-            {transform.omission && <span className="text-amber-300">省略 {transform.omission.count ?? "?"}：{transform.omission.reason}</span>}
-          </li>
-        ))}
-      </ol>
+      <ContextBudgetPanel diagnostics={diagnostics} />
     </div>
   );
 }
@@ -981,33 +974,23 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
                     {jobEvents.length || detail.events.length ? "没有匹配当前筛选的事件" : "没有语义事件"}
                   </div>
                 ) : (
-                  <ol className="relative ml-1 border-l border-ink-700 pl-4">
-                    {filteredEvents.map((e) => (
-                      <li key={e.id} className="relative pb-3 last:pb-0">
-                        <span
-                          className="absolute -left-[21px] top-1.5 inline-block size-2 rounded-full border border-ink-950"
-                          style={{ background: EVENT_COLOR[e.type] ?? STATUS_COLOR[e.type] ?? "#71717a" }}
-                        />
-                        <div className="flex flex-wrap items-baseline gap-2">
-                          <span className="font-mono text-[11px] text-zinc-600">#{e.job_seq}</span>
-                          <span
-                            className="font-mono text-[12px] font-medium"
-                            style={{ color: EVENT_COLOR[e.type] ?? "#a1a1aa" }}
-                          >
-                            {e.type}
-                          </span>
-                          <span className="font-mono text-[10px] text-zinc-700">
-                            {formatTime(e.created_at)}
-                          </span>
-                        </div>
-                        {e.type === "human" ? <HumanEventSummary text={summarizePayload(e.payload_json ?? {})} /> : <MarkdownView
-                          markdown={summarizePayload(e.payload_json ?? {})}
-                          controls={false}
-                          className="mt-0.5 text-[13px] text-zinc-400"
-                        />}
-                      </li>
-                    ))}
-                  </ol>
+                  <AuditTimelineList
+                    ariaLabel="运行语义事件时间轴"
+                    items={filteredEvents.map((e) => {
+                      const summary = summarizePayload(e.payload_json ?? {});
+                      return {
+                        id: e.id,
+                        title: `#${e.job_seq} · ${e.type}`,
+                        timestamp: formatTime(e.created_at),
+                        summary,
+                        dotColor: EVENT_COLOR[e.type] ?? STATUS_COLOR[e.type] ?? "var(--badge-pending)",
+                        defaultOpen: true,
+                        details: e.type === "human"
+                          ? <HumanEventSummary text={summary} />
+                          : <MarkdownView markdown={summary} controls={false} className="text-[13px] text-zinc-400" />,
+                      };
+                    })}
+                  />
                 )}
                 <CursorPageControls kind="事件" hasMore={eventsHasMore} loading={eventsPage.loading} error={eventsError} onLoad={() => void loadMoreEvents()} />
               </div>

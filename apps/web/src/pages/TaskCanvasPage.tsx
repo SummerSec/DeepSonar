@@ -73,7 +73,7 @@ import { CursorPageControls } from "../components/CursorPageControls";
 import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskJobsSubTabs, WorkspaceSnapshotsPanel } from "../task-workbench/WorkspaceSnapshotsPanel";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
-import { Evidence, Finding, MapGraph, Overview, Report, Run } from "../components/BusinessIcons";
+import { Activity, Clipboard, FileText, LayoutDashboard, Network, ShieldAlert } from "kubai-icons-react";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
@@ -937,13 +937,13 @@ export function TaskCanvasPage() {
     return formatElapsed(job.started_at, job.finished_at, clock);
   };
 
-  const tabs: { key: TaskWorkbenchView; countLabel?: string; icon: typeof MapGraph }[] = [
-    { key: "overview", icon: Overview },
-    { key: "canvas", icon: MapGraph },
-    { key: "facts", countLabel: taskWorkbenchTabCountLabel(facts.length, factsHasMore), icon: Evidence },
-    { key: "findings", countLabel: taskWorkbenchTabCountLabel(findings.length, findingsHasMore), icon: Finding },
-    { key: "jobs", countLabel: taskWorkbenchTabCountLabel(jobs.length, jobsHasMore), icon: Run },
-    { key: "report", icon: Report },
+  const tabs: { key: TaskWorkbenchView; countLabel?: string; icon: typeof LayoutDashboard }[] = [
+    { key: "overview", icon: LayoutDashboard },
+    { key: "canvas", icon: Network },
+    { key: "facts", countLabel: taskWorkbenchTabCountLabel(facts.length, factsHasMore), icon: Clipboard },
+    { key: "findings", countLabel: taskWorkbenchTabCountLabel(findings.length, findingsHasMore), icon: ShieldAlert },
+    { key: "jobs", countLabel: taskWorkbenchTabCountLabel(jobs.length, jobsHasMore), icon: Activity },
+    { key: "report", icon: FileText },
   ];
 
   return (

@@ -1,7 +1,13 @@
-import { CaretDown, Check, CircleNotch, Copy, Funnel, TextAlignLeft, Wrench, X } from "@phosphor-icons/react";
+import { Funnel, TextAlignLeft, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type StreamPage } from "./api";
 import { MarkdownView } from "./MarkdownView";
+import {
+  countStreamKinds,
+  groupStreamBlocks,
+  ReasoningAccordionCard,
+  ToolTraceGroupCard,
+} from "./components/interactions/StreamTraceBlocks";
 
 /**
  * Agent 过程流视图：HTTP 补读只认 evidence，WS 只投递已落盘帧。
@@ -232,14 +238,30 @@ export function StreamView({
   const [follow, setFollow] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const [collapsedReasoning, setCollapsedReasoning] = useState<Set<string>>(() => new Set());
+  const [expandedReasoning, setExpandedReasoning] = useState<Set<string>>(() => new Set());
 
+  const counts = useMemo(() => countStreamKinds(blocks), [blocks]);
   const visible = useMemo(() => filterStreamBlocks(blocks, kind, query), [blocks, kind, query]);
+  const grouped = useMemo(() => groupStreamBlocks(visible), [visible]);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el && follow) el.scrollTop = el.scrollHeight;
   }, [visible, follow]);
+
+  const toggleToolStep = (key: string) => setExpanded((before) => {
+    const next = new Set(before);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+
+  const toggleReasoning = (key: string) => setExpandedReasoning((before) => {
+    const next = new Set(before);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
 
   return (
     <div className="flex h-full min-h-[320px] flex-col">
@@ -256,21 +278,32 @@ export function StreamView({
           </>
         )}
         <Funnel size={12} className="shrink-0 text-zinc-600" />
-        <div className="flex flex-wrap gap-1">
-          {KIND_OPTIONS.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => setKind(opt.value)}
-              className={`rounded-full px-2.5 py-1 font-mono text-[10px] transition-colors ${
-                kind === opt.value
-                  ? "bg-white/[.1] text-zinc-100"
-                  : "text-zinc-500 hover:bg-white/[.04] hover:text-zinc-300"
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap gap-1" role="group" aria-label="日志级别筛选">
+          {KIND_OPTIONS.map((opt) => {
+            const count = counts[opt.value];
+            const hasToolErrors = opt.value === "tool" && counts.failedTools > 0;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={kind === opt.value}
+                onClick={() => setKind(opt.value)}
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[10px] transition-colors ${
+                  kind === opt.value
+                    ? "bg-white/[.12] text-zinc-100 ring-1 ring-white/[.14]"
+                    : "text-zinc-500 hover:bg-white/[.04] hover:text-zinc-300"
+                }`}
+              >
+                <span>{opt.label}</span>
+                <span className="opacity-70">{count}</span>
+                {hasToolErrors && (
+                  <span className="rounded-full bg-red-500/20 px-1 text-[9px] text-red-300">
+                    {counts.failedTools} 错
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
         <input
           aria-label="搜索实时流"
@@ -320,84 +353,28 @@ export function StreamView({
         {blocks.length > 0 && visible.length === 0 && (
           <div className="py-8 text-center font-mono text-[13px] text-zinc-600">没有匹配当前筛选的过程</div>
         )}
-        {visible.map((b) => {
-          if (b.kind === "text") {
-            return b.reasoning ? (
-              <div key={b.key} className="theme-surface mb-2 rounded-md border">
-                <button
-                  type="button"
-                  aria-expanded={!collapsedReasoning.has(b.key)}
-                  aria-label={collapsedReasoning.has(b.key) ? "展开思考过程" : "收起思考过程"}
-                  onClick={() => setCollapsedReasoning((before) => {
-                    const next = new Set(before);
-                    if (next.has(b.key)) next.delete(b.key); else next.add(b.key);
-                    return next;
-                  })}
-                  className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left font-mono text-[10px] uppercase tracking-[0.12em] text-zinc-600 hover:text-zinc-400"
-                >
-                  <CaretDown size={11} className={collapsedReasoning.has(b.key) ? "-rotate-90" : ""} />
-                  <span>思考</span>
-                  <span className="normal-case tracking-normal text-zinc-700">{collapsedReasoning.has(b.key) ? "已折叠" : "可折叠"}</span>
-                </button>
-                {!collapsedReasoning.has(b.key) && (
-                  <MarkdownView
-                    markdown={b.text}
-                    controls={false}
-                    className="border-t border-white/[.04] px-2.5 py-1.5 font-mono italic text-zinc-600"
-                  />
-                )}
-              </div>
-            ) : (
-              <MarkdownView key={b.key} markdown={b.text} controls={false} className="mb-2" />
+        {grouped.map((entry) => {
+          if (entry.kind === "tool-group") {
+            return (
+              <ToolTraceGroupCard
+                key={entry.key}
+                steps={entry.steps}
+                expandedStepKeys={expanded}
+                onToggleStep={toggleToolStep}
+              />
             );
           }
-          if (b.kind === "tool") {
-            const isExpanded = expanded.has(b.key);
-            const details = [b.input ? `input: ${b.input}` : "", b.result ? `result: ${b.result}` : "", b.error ? `error: ${b.error}` : "", b.exit !== undefined ? `exit: ${b.exit}` : ""].filter(Boolean).join("\n");
-            return (
-              <div
+          const b = entry.block;
+          if (b.kind === "text") {
+            return b.reasoning ? (
+              <ReasoningAccordionCard
                 key={b.key}
-                className="mb-1.5 rounded-md border border-ink-800 bg-ink-850 px-2.5 py-1.5"
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  {b.done ? (
-                    b.failed ? <X size={12} className="shrink-0 text-red-300" /> : <Check size={12} className="shrink-0 text-acc-400" />
-                  ) : (
-                    <CircleNotch size={12} className="shrink-0 animate-spin text-run-400" />
-                  )}
-                  <Wrench size={11} className="shrink-0 text-zinc-600" />
-                  <span className="min-w-0 flex-1 truncate font-mono text-[13px] text-zinc-300">{b.action || b.name}</span>
-                  {details && (
-                    <>
-                      <button
-                        type="button"
-                        title={isExpanded ? "Collapse tool details" : "Expand tool details"}
-                        aria-label={isExpanded ? "Collapse tool details" : "Expand tool details"}
-                        onClick={() => setExpanded((before) => {
-                          const next = new Set(before);
-                          if (next.has(b.key)) next.delete(b.key); else next.add(b.key);
-                          return next;
-                        })}
-                        className="shrink-0 text-zinc-600 hover:text-zinc-200"
-                      >
-                        <CaretDown size={13} className={isExpanded ? "rotate-180" : ""} />
-                      </button>
-                      <button
-                        type="button"
-                        title="Copy tool details"
-                        aria-label="Copy tool details"
-                        onClick={() => { void navigator.clipboard?.writeText(details); }}
-                        className="shrink-0 text-zinc-600 hover:text-zinc-200"
-                      >
-                        <Copy size={12} />
-                      </button>
-                    </>
-                  )}
-                </div>
-                {isExpanded && details && (
-                  <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words border-t border-white/[.06] pt-2 font-mono text-[11px] leading-relaxed text-zinc-500">{details}</pre>
-                )}
-              </div>
+                block={b}
+                expanded={expandedReasoning.has(b.key)}
+                onToggle={() => toggleReasoning(b.key)}
+              />
+            ) : (
+              <MarkdownView key={b.key} markdown={b.text} controls={false} className="mb-2" />
             );
           }
           return (

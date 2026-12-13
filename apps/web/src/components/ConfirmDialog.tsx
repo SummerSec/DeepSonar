@@ -17,6 +17,9 @@ export interface ConfirmDialogOptions {
   confirmLabel?: string;
   cancelLabel?: string;
   tone?: "default" | "danger";
+  /** 高危不可逆操作启用二步解锁，防止习惯性误点。 */
+  requireTwoStep?: boolean;
+  twoStepHint?: string;
   signal?: AbortSignal;
 }
 
@@ -29,8 +32,10 @@ const ConfirmDialogContext = createContext<((options: ConfirmDialogOptions) => P
 
 export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
   const [pending, setPending] = useState<PendingConfirmation | null>(null);
+  const [armed, setArmed] = useState(false);
   const pendingRef = useRef<PendingConfirmation | null>(null);
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
+  const armButtonRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const descriptionId = useId();
 
@@ -38,6 +43,7 @@ export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
     const current = pendingRef.current;
     if (!current) return;
     pendingRef.current = null;
+    setArmed(false);
     setPending(null);
     current.resolve(confirmed);
     window.setTimeout(() => current.returnFocus?.focus(), 0);
@@ -57,6 +63,7 @@ export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
     };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     pendingRef.current = next;
+    setArmed(false);
     setPending(next);
   }), [finish]);
 
@@ -64,7 +71,8 @@ export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
     if (!pending) return;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    confirmButtonRef.current?.focus();
+    if (pending.requireTwoStep) armButtonRef.current?.focus();
+    else confirmButtonRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -103,6 +111,22 @@ export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
                 <p id={descriptionId} className="mt-1 break-words whitespace-pre-line text-[12px] leading-5 text-zinc-500">
                   {pending.description}
                 </p>
+                {pending.requireTwoStep && (
+                  <div className={`ds-danger-arm${armed ? " is-armed" : ""}`}>
+                    <span className="text-[11px] leading-4 text-[var(--text)]">
+                      {pending.twoStepHint ?? "此操作不可恢复。先解锁再执行确认。"}
+                    </span>
+                    <button
+                      ref={armButtonRef}
+                      type="button"
+                      aria-pressed={armed}
+                      onClick={() => setArmed((current) => !current)}
+                      className="ds-danger-arm-switch shrink-0"
+                    >
+                      {armed ? "已解锁" : "步骤 1：解锁"}
+                    </button>
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -125,10 +149,11 @@ export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
               <button
                 ref={confirmButtonRef}
                 type="button"
+                disabled={Boolean(pending.requireTwoStep && !armed)}
                 onClick={() => finish(true)}
-                className={`min-h-9 break-words rounded-md px-4 text-[12px] font-medium text-white transition-colors ${pending.tone === "danger" ? "bg-red-600 hover:bg-red-500" : "bg-acc-500 hover:bg-acc-400"}`}
+                className={`min-h-9 break-words rounded-md px-4 text-[12px] font-medium text-white transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${pending.tone === "danger" ? "bg-red-600 hover:bg-red-500" : "bg-acc-500 hover:bg-acc-400"}`}
               >
-                {pending.confirmLabel ?? "确认"}
+                {pending.requireTwoStep ? `步骤 2：${pending.confirmLabel ?? "确认"}` : (pending.confirmLabel ?? "确认")}
               </button>
             </div>
           </div>

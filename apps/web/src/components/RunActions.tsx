@@ -1,4 +1,4 @@
-import { DotsThree } from "@phosphor-icons/react";
+import { MoreHorizontal } from "kubai-icons-react";
 import { Children, useId, useRef, type ReactNode } from "react";
 
 export function RunActions({ primary, children }: { primary?: ReactNode; children: ReactNode }) {
@@ -23,7 +23,7 @@ export function RunActions({ primary, children }: { primary?: ReactNode; childre
         popup.style.bottom = above ? `${window.innerHeight - rect.top + 6}px` : "auto";
         popup.style.maxHeight = `${Math.max(0, (above ? rect.top : below) - 14)}px`;
       }}>
-        <DotsThree size={21} weight="bold" aria-hidden="true" />
+        <MoreHorizontal size={21} trigger="auto" aria-hidden="true" />
       </button>
       <fieldset id={id} ref={menu} className="run-action-popover" popover="auto" data-glass="thick" aria-label="运行操作"
         onClickCapture={event => {

@@ -4,6 +4,9 @@ import { api, type Project } from "../api";
 import { useAuth } from "../auth";
 import { canAccessAnyScope } from "../permissions";
 import { SearchableSelect } from "../SearchableSelect";
+import { CitationChip } from "../components/interactions/CitationChip";
+import { SplitPane } from "../components/interactions/SplitPane";
+import { UndoBar } from "../components/interactions/UndoBar";
 import { useProjectKnowledgeMaintenance } from "./useProjectKnowledgeMaintenance";
 import { KNOWLEDGE_STATUS_OPTIONS, feedbackLine, knowledgeKindLabel, knowledgeStatusLabel, usageLine } from "../project-knowledge-card.js";
 import {
@@ -26,6 +29,26 @@ function feedbackText(state: { status: string; counts: Parameters<typeof feedbac
   if (state?.status === "loading") return "评价加载中";
   if (state?.status === "error") return "评价暂时无法读取";
   return feedbackLine(state?.counts ?? null);
+}
+
+function statSegmentTone(segment: string): "is-info" | "is-ok" | "is-warn" | "is-danger" | "is-muted" {
+  const numMatch = /\d+/.exec(segment);
+  const count = numMatch ? Number(numMatch[0]) : null;
+  if (segment.includes("暂不可用") || segment.includes("无法读取")) return "is-warn";
+  if (segment.startsWith("有用")) return count && count > 0 ? "is-ok" : "is-muted";
+  if (segment.startsWith("不适用")) return count && count > 0 ? "is-warn" : "is-muted";
+  if (segment.startsWith("无用")) return count && count > 0 ? "is-danger" : "is-muted";
+  if (segment.startsWith("确认采纳")) return count && count > 0 ? "is-ok" : "is-muted";
+  if (segment.startsWith("读取") || segment.startsWith("搜索命中") || segment.startsWith("检索命中")) return count && count > 0 ? "is-info" : "is-muted";
+  return "is-muted";
+}
+
+function splitStatSegments(usageText: string, feedbackSummary: string): string[] {
+  return [usageText, feedbackSummary]
+    .filter(Boolean)
+    .flatMap((part) => part.split(" · "))
+    .map((segment) => segment.trim())
+    .filter(Boolean);
 }
 
 const versionAuthor = (value: KnowledgeVersion): string => {
@@ -60,11 +83,22 @@ function VersionContent({ value }: { value: KnowledgeVersionDetail }) {
         </details>)}
     <div className="mt-4 border-t border-[var(--line)] pt-3">
       <h4 className="mb-2 text-xs font-medium text-[var(--text)]">来源引用</h4>
-      {value.sources_json?.length
-        ? value.sources_json.map((source, index) => <div key={index} className="break-all font-mono text-[11px] text-[var(--muted)]">
-          {source.kind} · {source.ref} · {short(source.content_hash)}
-        </div>)
-        : <p className="text-xs text-[var(--muted)]">没有来源引用</p>}
+      {value.sources_json?.length ? (
+        <div className="flex flex-wrap gap-2">
+          {value.sources_json.map((source, index) => (
+            <CitationChip
+              key={`${source.ref}-${index}`}
+              indexLabel={`[${index + 1}]`}
+              kindLabel={source.kind}
+              title={source.ref}
+              meta={source.content_hash ? `sha ${short(source.content_hash)}` : undefined}
+              permissionNote="引用仅用于追溯；查看来源证据仍受原项目权限控制。"
+            />
+          ))}
+        </div>
+      ) : (
+        <p className="text-xs text-[var(--muted)]">没有来源引用</p>
+      )}
       <p className="mt-2 text-[11px] text-[var(--muted)]">引用仅用于追溯；查看来源证据仍受原项目权限控制。</p>
     </div>
   </section>;
@@ -233,7 +267,13 @@ export function ProjectKnowledgePage() {
   // 从正文返回目录只恢复一次：同一条目留在刷新结果里时，后续列表更新不得再把焦点抢回条目。
   const returnIntent = useRef(false);
   useLayoutEffect(() => {
-    if (selectedId) { returnIntent.current = true; return; }
+    if (selectedId) {
+      if (!returnIntent.current && scrollerRef.current) {
+        scrollerRef.current.scrollTop = 0;
+      }
+      returnIntent.current = true;
+      return;
+    }
     if (!returnIntent.current || !seenId) return;
     const row = seenRow.current;
     if (!row) { if (!listLoading) returnIntent.current = false; return; }
@@ -272,66 +312,34 @@ export function ProjectKnowledgePage() {
     return next;
   });
   const showPager = offset > 0 || nextOffset !== null;
-  return <div ref={scrollerRef} className="h-full overflow-y-auto">
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-5 py-5">
-    <div className="flex flex-wrap items-center gap-2">
-      {selectedId && <button type="button" className={`${button} shrink-0`} onClick={closeItem}>返回目录</button>}
-      <input aria-label="搜索知识" value={query} onChange={(event) => { setQuery(event.target.value); setOffset(0); }}
-        placeholder="搜索标题" className={`${field} basis-full py-1.5 sm:basis-48 sm:flex-1`} />
-      <div className="shrink-0">
-        <SearchableSelect ariaLabel="知识类型" searchable={false} value={kind} onChange={(value) => { setKind(value); setOffset(0); }}
-          placeholder="全部类型" options={[{ value: "memory", label: "记忆" }, { value: "skill", label: "Skill" }]} />
-      </div>
-      <div className="shrink-0">
-        <SearchableSelect ariaLabel="知识状态" searchable={false} value={status} onChange={(value) => { setStatus(value); setOffset(0); }}
-          placeholder="全部状态" options={[...KNOWLEDGE_STATUS_OPTIONS]} />
-      </div>
-      <div className="shrink-0">
-        <SearchableSelect ariaLabel="每页条数" searchable={false} clearable={false} value={String(pageSize)}
-          onChange={(value) => { setPageSize(Number(value)); setOffset(0); }}
-          placeholder="每页 20 条" options={[{ value: "10", label: "每页 10 条" }, { value: "20", label: "每页 20 条" }]} />
-      </div>
-      <button type="button" className={`${button} shrink-0`} onClick={() => setRefresh((value) => value + 1)}>刷新</button>
-      {canWrite && <button type="button" className={`${button} shrink-0`} aria-expanded={createOpen}
-        onClick={() => setCreateOpen(!createOpen)}>新建知识</button>}
-    </div>
-    {canWrite && createOpen && <div className="ds-surface shrink-0 space-y-2.5 p-4">
-      <input aria-label="知识标题" value={draftTitle} onChange={(event) => setDraftTitle(event.target.value)}
-        placeholder="标题" className={`${field} w-full`} />
-      <p className="ds-field-hint">逻辑键由系统生成：{draftKey}</p>
-      <textarea aria-label="知识正文" value={draftContent} rows={4}
-        onChange={(event) => setDraftContent(event.target.value)}
-        placeholder="正文（≤12288 字节）" className={`${field} ds-input-mono w-full text-xs`} />
-      <button type="button" className="ds-primary-btn" disabled={createBusy || !draftTitle.trim()} onClick={submitCreate}>
-        {createBusy ? "提交中…" : "提交新建"}
-      </button>
-      {createError && <p role="alert" className="ds-field-error">{createError}</p>}
-    </div>}
-    {createNotice && <p role="status" className="ds-inline-success shrink-0">{createNotice}</p>}
-      {!selectedId && <section aria-label="知识目录" className="ds-surface overflow-hidden">
-        {listError && <div className="p-3"><ErrorBox message={listError} onRetry={() => setRefresh((value) => value + 1)} /></div>}
-        {listLoading && <p className="px-4 py-6 text-sm text-[var(--muted)]">正在加载知识目录…</p>}
-        {!listLoading && !listError && items.length === 0 && <p className="px-4 py-6 text-sm text-[var(--muted)]">当前筛选条件下没有项目知识。</p>}
-        {items.map((item) => <button key={item.id} type="button" onClick={() => openItem(item.id)}
-          ref={item.id === seenId ? seenRow : undefined}
-          aria-current={item.id === seenId ? "true" : undefined}
-          className={`block w-full border-b border-[var(--line)] px-4 py-4 text-left transition-colors last:border-b-0 hover:bg-[var(--surface-hover)] ${
-            item.id === seenId ? "bg-[var(--surface-selected)]" : ""
-          }`}>
-          <span className="flex items-baseline justify-between gap-4">
-            <strong className="min-w-0 text-[15px] font-medium text-[var(--text)]">{item.title}</strong>
-            <span className="shrink-0 text-[12px] text-[var(--muted)]">{knowledgeKindLabel(item.kind)} · {knowledgeStatusLabel(item.status)} · v{item.version ?? "—"}</span>
-          </span>
-          {item.summary ? <span className="mt-1.5 block text-[13px] leading-6 text-[var(--muted)]">{item.summary}</span> : null}
-        </button>)}
-        {showPager && <div className="flex justify-between gap-2 border-t border-[var(--line)] px-4 py-3">
-          <button type="button" className={button} disabled={offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - pageSize))}>上一页</button>
-          <button type="button" className={button} disabled={nextOffset === null}
-            onClick={() => setOffset(nextOffset ?? offset)}>下一页</button>
-        </div>}
-      </section>}
-      {selectedId && <section aria-label="知识详情" className="space-y-3">
+  const catalogSection = (
+    <section aria-label="知识目录" className="ds-surface overflow-hidden">
+      {listError && <div className="p-3"><ErrorBox message={listError} onRetry={() => setRefresh((value) => value + 1)} /></div>}
+      {listLoading && <p className="px-4 py-6 text-sm text-[var(--muted)]">正在加载知识目录…</p>}
+      {!listLoading && !listError && items.length === 0 && <p className="px-4 py-6 text-sm text-[var(--muted)]">当前筛选条件下没有项目知识。</p>}
+      {items.map((item) => <button key={item.id} type="button" onClick={() => openItem(item.id)}
+        ref={item.id === seenId ? seenRow : undefined}
+        aria-current={item.id === selectedId || item.id === seenId ? "true" : undefined}
+        className={`block w-full border-b border-[var(--line)] px-4 py-4 text-left transition-colors last:border-b-0 hover:bg-[var(--surface-hover)] ${
+          item.id === selectedId || item.id === seenId ? "bg-[var(--surface-selected)]" : ""
+        }`}>
+        <span className="flex items-baseline justify-between gap-4">
+          <strong className="min-w-0 text-[15px] font-medium text-[var(--text)]">{item.title}</strong>
+          <span className="shrink-0 text-[12px] text-[var(--muted)]">{knowledgeKindLabel(item.kind)} · {knowledgeStatusLabel(item.status)} · v{item.version ?? "—"}</span>
+        </span>
+        {item.summary ? <span className="mt-1.5 block text-[13px] leading-6 text-[var(--muted)]">{item.summary}</span> : null}
+      </button>)}
+      {showPager && <div className="flex justify-between gap-2 border-t border-[var(--line)] px-4 py-3">
+        <button type="button" className={button} disabled={offset === 0}
+          onClick={() => setOffset(Math.max(0, offset - pageSize))}>上一页</button>
+        <button type="button" className={button} disabled={nextOffset === null}
+          onClick={() => setOffset(nextOffset ?? offset)}>下一页</button>
+      </div>}
+    </section>
+  );
+
+  const detailSection = selectedId ? (
+    <section aria-label="知识详情" className="space-y-3">
         {detailLoading && <p className="text-sm text-[var(--muted)]">正在加载知识详情…</p>}
         {detailError && <ErrorBox message={detailError} onRetry={() => setRefresh((value) => value + 1)} />}
         {detail && <>
@@ -380,10 +388,20 @@ export function ProjectKnowledgePage() {
             {versionLabel(version)} · {date(version.created_at)}
             {version.revision_reason ? ` · 修订原因：${version.revision_reason}` : ""}
           </p>}
-          {version && <p className="text-[12px] text-[var(--muted)]">
-            本版本：{usageLine(selectedVersionUsage)}{usageLine(selectedVersionUsage) ? " · " : ""}
-            {feedbackText(currentFeedbackState)}
-          </p>}
+          {version && (() => {
+            const segments = splitStatSegments(usageLine(selectedVersionUsage), feedbackText(currentFeedbackState));
+            return (
+              <p className="ds-stat-strip">
+                <span>本版本：</span>
+                {segments.map((segment, index) => (
+                  <span key={`${segment}-${index}`} className="inline-flex items-center">
+                    {index > 0 && <span className="sr-only"> · </span>}
+                    <span className={`ds-stat-pill ${statSegmentTone(segment)}`}>{segment}</span>
+                  </span>
+                ))}
+              </p>
+            );
+          })()}
           {version && <VersionContent value={version} />}
           <details className={card}>
             <summary className="cursor-pointer text-sm font-medium text-[var(--text)]">提案与审查</summary>
@@ -432,7 +450,63 @@ export function ProjectKnowledgePage() {
             {actionError && <p role="alert" className="ds-field-error mt-3">{actionError}</p>}
           </details>}
         </>}
-      </section>}
+    </section>
+  ) : null;
+
+  return <div ref={scrollerRef} className="h-full overflow-y-auto">
+    <div className={`mx-auto flex w-full flex-col gap-4 px-5 py-5 ${selectedId ? "max-w-6xl" : "max-w-3xl"}`}>
+    <div className="flex flex-wrap items-center gap-2">
+      {selectedId && <button type="button" className={`${button} shrink-0`} onClick={closeItem}>返回目录</button>}
+      <input aria-label="搜索知识" value={query} onChange={(event) => { setQuery(event.target.value); setOffset(0); }}
+        placeholder="搜索标题" className={`${field} basis-full py-1.5 sm:basis-48 sm:flex-1`} />
+      <div className="shrink-0">
+        <SearchableSelect ariaLabel="知识类型" searchable={false} value={kind} onChange={(value) => { setKind(value); setOffset(0); }}
+          placeholder="全部类型" options={[{ value: "memory", label: "记忆" }, { value: "skill", label: "Skill" }]} />
+      </div>
+      <div className="shrink-0">
+        <SearchableSelect ariaLabel="知识状态" searchable={false} value={status} onChange={(value) => { setStatus(value); setOffset(0); }}
+          placeholder="全部状态" options={[...KNOWLEDGE_STATUS_OPTIONS]} />
+      </div>
+      <div className="shrink-0">
+        <SearchableSelect ariaLabel="每页条数" searchable={false} clearable={false} value={String(pageSize)}
+          onChange={(value) => { setPageSize(Number(value)); setOffset(0); }}
+          placeholder="每页 20 条" options={[{ value: "10", label: "每页 10 条" }, { value: "20", label: "每页 20 条" }]} />
+      </div>
+      <button type="button" className={`${button} shrink-0`} onClick={() => setRefresh((value) => value + 1)}>刷新</button>
+      {canWrite && <button type="button" className={`${button} shrink-0`} aria-expanded={createOpen}
+        onClick={() => setCreateOpen(!createOpen)}>新建知识</button>}
+    </div>
+    {canWrite && createOpen && <div className="ds-surface shrink-0 space-y-2.5 p-4">
+      <input aria-label="知识标题" value={draftTitle} onChange={(event) => setDraftTitle(event.target.value)}
+        placeholder="标题" className={`${field} w-full`} />
+      <p className="ds-field-hint">逻辑键由系统生成：{draftKey}</p>
+      <textarea aria-label="知识正文" value={draftContent} rows={4}
+        onChange={(event) => setDraftContent(event.target.value)}
+        placeholder="正文（≤12288 字节）" className={`${field} ds-input-mono w-full text-xs`} />
+      <button type="button" className="ds-primary-btn" disabled={createBusy || !draftTitle.trim()} onClick={submitCreate}>
+        {createBusy ? "提交中…" : "提交新建"}
+      </button>
+      {createError && <p role="alert" className="ds-field-error">{createError}</p>}
+    </div>}
+    {createNotice && <p role="status" className="ds-inline-success shrink-0">{createNotice}</p>}
+      <SplitPane
+        storageKey="deepsonar:knowledge-split"
+        defaultRatio={38}
+        minDesktopWidth={980}
+        dividerLabel="调整知识目录与详情比例"
+        primary={catalogSection}
+        secondary={detailSection}
+      />
+      {canWrite && detail && (
+        <UndoBar
+          open={canUndoArchive(detail.id)}
+          message={`已下架知识「${detail.title}」`}
+          undoLabel="撤销下架"
+          durationMs={8000}
+          onUndo={() => undoArchive(detail.id)}
+          onDismiss={() => {}}
+        />
+      )}
     </div>
   </div>;
 }

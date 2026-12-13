@@ -8,6 +8,7 @@ import {
   type TrafficEvidenceRecord,
   type TrafficRawPayloadResponse,
 } from "../traffic-audit-api";
+import { CopyMorphButton } from "./interactions/CopyMorphButton";
 
 export interface TrafficEvidenceDetailPaneProps {
   id?: string;
@@ -78,34 +79,29 @@ function HeaderTable({ headers }: { headers?: Array<[string, string]> }) {
 }
 
 function DecodedBodyBlock({ label, base64 }: { label: string; base64?: string | null }) {
-  const [copied, setCopied] = useState(false);
   if (!base64) {
-    return <div className="ds-field-hint">{label}：空</div>;
+    return (
+      <div className="flex min-h-0 flex-col gap-1.5">
+        <div className="flex min-h-[28px] items-center justify-between gap-2">
+          <span className="ds-field-meta font-medium">{label}</span>
+        </div>
+        <div className="traffic-code-box flex-1 text-[var(--muted)]">（空）</div>
+      </div>
+    );
   }
   const decoded = decodeBase64Payload(base64);
-  const copyBody = async () => {
-    try {
-      await navigator.clipboard.writeText(decoded.text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
   return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex items-center justify-between gap-2">
+    <div className="flex min-h-0 flex-col gap-1.5">
+      <div className="flex min-h-[28px] items-center justify-between gap-2">
         <span className="ds-field-meta font-medium">{label}</span>
         <div className="flex items-center gap-2">
           <span className="ds-pill font-mono">
             {decoded.isBinary ? "HEX" : "UTF-8"} · {formatBytesCompact(decoded.byteLength)}
           </span>
-          <button type="button" onClick={() => void copyBody()} className="ds-field-link">
-            {copied ? "已复制" : "复制"}
-          </button>
+          <CopyMorphButton text={decoded.text} label="复制" copiedLabel="已复制" ariaLabel={`复制${label}`} />
         </div>
       </div>
-      <pre className="traffic-code-box">{decoded.text || "（空）"}</pre>
+      <pre className="traffic-code-box flex-1">{decoded.text || "（空）"}</pre>
     </div>
   );
 }
@@ -127,13 +123,14 @@ export function TrafficEvidenceDetailPane({
   const [activeTab, setActiveTab] = useState<InspectorTab>("payload");
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteReason, setDeleteReason] = useState("");
+  const [deleteArmed, setDeleteArmed] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState(false);
 
   useEffect(() => {
     setDeleteOpen(false);
     setDeleteReason("");
+    setDeleteArmed(false);
     setDeleteErr(null);
   }, [detail?.id]);
 
@@ -155,17 +152,6 @@ export function TrafficEvidenceDetailPane({
   const wsClose = (payload?.ws_close ?? null) as { code: number | null; reason: string; abnormal: boolean } | null;
   const dnsData = (payload?.dns ?? detail?.dns_evidence ?? null) as Record<string, unknown> | null;
   const transportData = (payload?.transport ?? null) as { protocol_hint?: string; bytes_sent: number; bytes_received: number } | null;
-
-  const copyId = async () => {
-    if (!detail) return;
-    try {
-      await navigator.clipboard.writeText(detail.id);
-      setCopiedId(true);
-      setTimeout(() => setCopiedId(false), 1500);
-    } catch {
-      // ignore
-    }
-  };
 
   const downloadRaw = () => {
     if (!detail || !rawPayload) return;
@@ -240,9 +226,13 @@ export function TrafficEvidenceDetailPane({
         <div className="flex flex-wrap items-center gap-1.5">
           {detailReady && detail && (
             <>
-              <button type="button" onClick={() => void copyId()} className="traffic-btn is-compact font-mono" title={detail.id}>
-                {copiedId ? "已复制" : detail.id.slice(0, 8)}
-              </button>
+              <CopyMorphButton
+                text={detail.id}
+                label={detail.id.slice(0, 8)}
+                copiedLabel="已复制"
+                title={detail.id}
+                ariaLabel="复制流量证据 ID"
+              />
               <Link to={buildTrafficEvidenceTaskLink(detail.project_id, detail.canvas_id, detail.id)} className="traffic-btn is-compact">
                 来源任务
               </Link>
@@ -252,7 +242,14 @@ export function TrafficEvidenceDetailPane({
                 </button>
               )}
               {canDelete && (
-                <button type="button" onClick={() => setDeleteOpen((v) => !v)} className="traffic-btn is-compact is-danger">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteOpen((v) => !v);
+                    setDeleteArmed(false);
+                  }}
+                  className="traffic-btn is-compact is-danger"
+                >
                   删除原文
                 </button>
               )}
@@ -271,20 +268,37 @@ export function TrafficEvidenceDetailPane({
       ) : (
         <>
 
-      {/* 删除确认栏 */}
+      {/* 删除确认栏：不可逆操作采用二步解锁 */}
       {deleteOpen && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--badge-failed)_8%,transparent)] px-4 py-3 text-[12px]">
-          <span className="text-[var(--badge-failed)]">删除原文并写审计（保留元数据）：</span>
-          <input
-            value={deleteReason}
-            onChange={(e) => setDeleteReason(e.target.value)}
-            placeholder="填写删除原因（必填）"
-            className="theme-input-surface ds-input min-h-8 min-w-[200px] flex-1 py-1 text-[12px]"
-          />
-          <button type="button" disabled={deleteBusy} onClick={() => void confirmDelete()} className="traffic-btn is-compact is-danger">
-            {deleteBusy ? "删除中…" : "确认删除"}
-          </button>
-          {deleteErr && <span className="ds-field-error">{deleteErr}</span>}
+        <div className="flex flex-col gap-2 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--badge-failed)_8%,transparent)] px-4 py-3 text-[12px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[var(--badge-failed)]">删除原文不可恢复（保留元数据与审计）：</span>
+            <input
+              value={deleteReason}
+              onChange={(e) => setDeleteReason(e.target.value)}
+              placeholder="填写删除原因（必填）"
+              className="theme-input-surface ds-input min-h-8 min-w-[200px] flex-1 py-1 text-[12px]"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-pressed={deleteArmed}
+              onClick={() => setDeleteArmed((current) => !current)}
+              className="ds-danger-arm-switch"
+            >
+              {deleteArmed ? "步骤 1：已解锁" : "步骤 1：解锁不可逆删除"}
+            </button>
+            <button
+              type="button"
+              disabled={deleteBusy || !deleteArmed || !deleteReason.trim()}
+              onClick={() => void confirmDelete()}
+              className="traffic-btn is-compact is-danger disabled:opacity-40"
+            >
+              {deleteBusy ? "删除中…" : "步骤 2：确认删除"}
+            </button>
+            {deleteErr && <span className="ds-field-error">{deleteErr}</span>}
+          </div>
         </div>
       )}
 
@@ -415,7 +429,7 @@ export function TrafficEvidenceDetailPane({
               {(reqPart || respPart) && (
                 <div className="traffic-payload-grid">
                   <div className="traffic-payload-pane">
-                    <div className="flex items-center justify-between gap-2 font-mono text-[12px]">
+                    <div className="flex min-h-[26px] items-center justify-between gap-2 font-mono text-[12px]">
                       <span className="shrink-0 whitespace-nowrap font-semibold text-[var(--accent)]">请求 {reqPart?.method ?? detail.method ?? "—"}</span>
                       <span className="truncate text-[var(--muted)]" title={reqPart?.url ?? detail.path_query ?? ""}>
                         {reqPart?.url ?? detail.path_query ?? ""}
@@ -425,7 +439,7 @@ export function TrafficEvidenceDetailPane({
                     <DecodedBodyBlock label="请求正文" base64={reqPart?.body_base64} />
                   </div>
                   <div className="traffic-payload-pane">
-                    <div className="flex items-center justify-between gap-2 font-mono text-[12px]">
+                    <div className="flex min-h-[26px] items-center justify-between gap-2 font-mono text-[12px]">
                       <span className="font-semibold text-[var(--badge-success)]">响应</span>
                       <span className={`traffic-badge ${statusTone(respPart?.status_code ?? detail.status_code)}`}>
                         HTTP {respPart?.status_code ?? detail.status_code ?? "无响应"}

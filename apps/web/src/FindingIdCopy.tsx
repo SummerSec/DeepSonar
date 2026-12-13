@@ -31,10 +31,27 @@ export function FindingIdCopy({ findingId, onResult }: { findingId: string; onRe
       title="复制完整 Finding ID"
       aria-label="复制完整 Finding ID"
       onClick={() => void copy()}
-      className="inline-flex items-center gap-1 rounded px-1 text-zinc-400 hover:text-acc-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-acc-400"
+      className={`ds-copy-morph is-ghost${copied ? " is-copied" : ""}`}
     >
+      {copied && <span className="ds-copy-morph-ripple" aria-hidden="true" />}
       <span>#{findingId.slice(0, 8)}</span>
-      {copied ? <Check size={11} className="text-emerald-400" /> : <Copy size={11} />}
+      <span className="ds-copy-morph-icon" aria-hidden="true">
+        <Copy
+          size={11}
+          style={{
+            opacity: copied ? 0 : 1,
+            transform: copied ? "scale(0.55) rotate(-14deg)" : "scale(1)",
+          }}
+        />
+        <Check
+          size={11}
+          weight="bold"
+          style={{
+            opacity: copied ? 1 : 0,
+            transform: copied ? "scale(1)" : "scale(0.55) rotate(14deg)",
+          }}
+        />
+      </span>
     </button>
   );
 }

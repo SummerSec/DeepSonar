@@ -1,6 +1,31 @@
-import { BookOpen, CaretLeft, CaretRight, Monitor, Crosshair, Database, Gear, Key, MagnifyingGlass, Moon, Receipt, ShieldCheck, SignOut, Sun, User, X } from "@phosphor-icons/react";
-import { Agent, Audit, Device, Finding, ImageLayers, Market, Project, Run, Sonar } from "../components/BusinessIcons";
-import type { ComponentType } from "react";
+import { X } from "@phosphor-icons/react";
+import {
+  Activity,
+  ActivitySearch,
+  BookOpen,
+  Bot,
+  ChevronLeft,
+  ChevronRight,
+  Database,
+  Folder,
+  Key,
+  Layers,
+  LogOut,
+  Monitor,
+  Moon,
+  Radar,
+  Receipt,
+  Search,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Store,
+  Sun,
+  Target,
+  User,
+  type KubaiIconComponent,
+} from "kubai-icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
 import { api } from "../api";
@@ -15,19 +40,20 @@ import { platformUpdatePrompt, type PlatformUpdateStatus } from "../platform-upd
 import { chooseAppearance, nextAppearance, readAppearance } from "../accent-themes";
 import { motion } from "motion/react";
 import { EFFECTS, chooseEffect, nextEffect, readEffect } from "../material";
+import { GlidingTooltipScope, useGlidingTooltip } from "../components/interactions/GlidingTooltipBar";
 
-type Icon = ComponentType<{ size?: number }>;
+type Icon = KubaiIconComponent;
 
 const WORKSPACE_NAV: { to: string; end: boolean; label: string; caption: string; icon: Icon }[] = [
-  { to: "/", end: true, label: "态势", caption: "全局风险与运行", icon: Sonar },
-  { to: "/projects", end: false, label: "项目", caption: "审计工作空间", icon: Project },
-  { to: "/traffic-audit", end: false, label: "审计", caption: "网络流量证据", icon: Audit },
+  { to: "/", end: true, label: "态势", caption: "全局风险与运行", icon: Radar },
+  { to: "/projects", end: false, label: "项目", caption: "审计工作空间", icon: Folder },
+  { to: "/traffic-audit", end: false, label: "审计", caption: "网络流量证据", icon: ActivitySearch },
 ];
 const CAPABILITY_NAV: { to: string; end: boolean; label: string; caption: string; icon: Icon; scopes: string[] }[] = [
-  { to: "/agents", end: false, label: "Agent", caption: "角色与能力", icon: Agent, scopes: ["agents:read"] },
-  { to: "/agent-market", end: false, label: "市场", caption: "模板与模块", icon: Market, scopes: ["agents:read"] },
-  { to: "/images", end: false, label: "镜像", caption: "可信运行环境", icon: ImageLayers, scopes: ["images:read"] },
-  { to: "/devices", end: false, label: "设备", caption: "真实设备准入", icon: Device, scopes: ["tasks:read"] },
+  { to: "/agents", end: false, label: "Agent", caption: "角色与能力", icon: Bot, scopes: ["agents:read"] },
+  { to: "/agent-market", end: false, label: "市场", caption: "模板与模块", icon: Store, scopes: ["agents:read"] },
+  { to: "/images", end: false, label: "镜像", caption: "可信运行环境", icon: Layers, scopes: ["images:read"] },
+  { to: "/devices", end: false, label: "设备", caption: "真实设备准入", icon: Smartphone, scopes: ["tasks:read"] },
 ];
 const PLATFORM_NAV: { to: string; label: string; caption: string; icon: Icon; scopes: string[] }[] = [
   { to: "/settings/access", label: "安全与访问", caption: "账号、用户与 Token", icon: ShieldCheck, scopes: ["tokens:manage"] },
@@ -35,18 +61,18 @@ const PLATFORM_NAV: { to: string; label: string; caption: string; icon: Icon; sc
   { to: "/settings/platform", label: "配置中心", caption: "运行时护栏与调度", icon: Database, scopes: ["agents:read", "exports:read"] },
 ];
 const SECONDARY_COMMANDS = [
-  { label: "跨项目发现", caption: "全局证据检索", to: "/findings", icon: Finding, group: "跨项目检索" },
-  { label: "跨项目运行", caption: "调度与恢复队列", to: "/jobs", icon: Run, group: "跨项目检索" },
-  { label: "审计", caption: "跨项目网络流量证据", to: "/traffic-audit", icon: Audit, group: "跨项目检索" },
+  { label: "跨项目发现", caption: "全局证据检索", to: "/findings", icon: ShieldAlert, group: "跨项目检索" },
+  { label: "跨项目运行", caption: "调度与恢复队列", to: "/jobs", icon: Activity, group: "跨项目检索" },
+  { label: "审计", caption: "跨项目网络流量证据", to: "/traffic-audit", icon: ActivitySearch, group: "跨项目检索" },
 ];
 const PROJECT_TABS: { seg: string; label: string; caption: string; icon: Icon }[] = [
-  { seg: "tasks", label: "任务", caption: "意图与交付闭环", icon: Crosshair },
+  { seg: "tasks", label: "任务", caption: "意图与交付闭环", icon: Target },
   { seg: "usage", label: "账本", caption: "用量与缓存命中", icon: Receipt },
-  { seg: "findings", label: "风险与报告", caption: "风险发现与交付结论", icon: Finding },
-  { seg: "traffic", label: "审计", caption: "授权网络流量证据", icon: Audit },
+  { seg: "findings", label: "报告", caption: "风险发现与交付结论", icon: ShieldAlert },
+  { seg: "traffic", label: "审计", caption: "授权网络流量证据", icon: ActivitySearch },
   { seg: "data", label: "数据", caption: "导入与导出", icon: Database },
   { seg: "knowledge", label: "知识", caption: "记忆与 Skill", icon: BookOpen },
-  { seg: "settings", label: "设置", caption: "角色与规则覆盖", icon: Gear },
+  { seg: "settings", label: "设置", caption: "角色与规则覆盖", icon: Settings },
 ];
 
 type EscapeEventLike = {
@@ -75,32 +101,88 @@ export function consumeAppShellEscape(
   return false;
 }
 
+function RailNavLink({
+  to,
+  end,
+  label,
+  caption,
+  icon: IconComp,
+  iconSize,
+  compact = false,
+  layoutId,
+  onNavigate,
+}: {
+  to: string;
+  end?: boolean;
+  label: string;
+  caption: string;
+  icon: Icon;
+  iconSize: number;
+  compact?: boolean;
+  layoutId: string;
+  onNavigate?: () => void;
+}) {
+  const glide = useGlidingTooltip(label, caption, "right");
+  return (
+    <NavLink
+      to={to}
+      end={end}
+      onClick={onNavigate}
+      aria-label={label}
+      title={onNavigate ? caption : undefined}
+      className={({ isActive }) => `nav-item${compact ? " compact" : ""} ${isActive ? "is-active" : ""}`}
+      {...glide}
+    >
+      {({ isActive }) => (
+        <>
+          {isActive && <motion.span aria-hidden="true" className="selection-bed" layoutId={layoutId} />}
+          <span className="nav-icon"><IconComp size={iconSize} trigger="auto" /></span>
+          <span className="nav-copy"><strong>{label}</strong></span>
+        </>
+      )}
+    </NavLink>
+  );
+}
+
 function MainNav({ projectId, onNavigate }: { projectId?: string; onNavigate?: () => void }) {
   const { me } = useAuth();
   const capabilityNav = CAPABILITY_NAV.filter((item) => canAccessAnyScope(me, item.scopes));
+  const groups = projectId
+    ? ([["工作空间", WORKSPACE_NAV]] as const)
+    : ([["工作空间", WORKSPACE_NAV], ["能力", capabilityNav]] as const);
   return <nav className="app-nav" aria-label="主导航">
-    {([["工作空间", WORKSPACE_NAV], ["能力", capabilityNav]] as const).map(([group, items]) =>
+    {groups.map(([group, items]) =>
       items.length > 0 && <div key={group}>
         <div className="nav-group-label">{group}</div>
-        {items.map(item => <NavLink key={item.to} to={item.to} end={item.end} onClick={onNavigate} aria-label={item.label} title={item.caption}
-          className={({ isActive }) => `nav-item ${isActive ? "is-active" : ""}`}>
-          {({ isActive }) => <>
-            {isActive && <motion.span aria-hidden="true" className="selection-bed" layoutId={onNavigate ? "mobile-nav" : "desktop-nav"} />}
-            <span className="nav-icon"><item.icon size={22} /></span>
-            <span className="nav-copy"><strong>{item.label}</strong></span>
-          </>}
-        </NavLink>)}
+        {items.map((item) => (
+          <RailNavLink
+            key={item.to}
+            to={item.to}
+            end={item.end}
+            label={item.label}
+            caption={item.caption}
+            icon={item.icon}
+            iconSize={22}
+            layoutId={onNavigate ? "mobile-nav" : "desktop-nav"}
+            onNavigate={onNavigate}
+          />
+        ))}
       </div>)}
     {projectId && <div className="project-nav">
       <div className="nav-group-label">当前项目</div>
-      {PROJECT_TABS.map(item => <NavLink key={item.seg} to={`/projects/${projectId}/${item.seg}`} onClick={onNavigate} aria-label={item.label} title={item.caption}
-        className={({ isActive }) => `nav-item compact ${isActive ? "is-active" : ""}`}>
-        {({ isActive }) => <>
-          {isActive && <motion.span aria-hidden="true" className="selection-bed" layoutId={onNavigate ? "mobile-project-nav" : "desktop-project-nav"} />}
-          <span className="nav-icon"><item.icon size={20} /></span>
-          <span className="nav-copy"><strong>{item.label}</strong></span>
-        </>}
-      </NavLink>)}
+      {PROJECT_TABS.map((item) => (
+        <RailNavLink
+          key={item.seg}
+          to={`/projects/${projectId}/${item.seg}`}
+          label={item.label}
+          caption={item.caption}
+          icon={item.icon}
+          iconSize={20}
+          compact
+          layoutId={onNavigate ? "mobile-project-nav" : "desktop-project-nav"}
+          onNavigate={onNavigate}
+        />
+      ))}
     </div>}
   </nav>;
 }
@@ -260,7 +342,7 @@ export function AppShell() {
       aria-label={appearanceHint}
       onClick={() => { chooseAppearance(upcomingAppearance); setAppearance(upcomingAppearance); }}
     >
-      <AppearanceIcon size={18} aria-hidden="true" />
+      <AppearanceIcon size={18} trigger="auto" aria-hidden="true" />
     </button>
     <button
       type="button"
@@ -302,11 +384,13 @@ export function AppShell() {
           </div>
         </div>
         <button type="button" className="command-trigger" data-glass="thin" onClick={() => setCommandOpen(true)} title="打开命令菜单">
-          <MagnifyingGlass size={15} weight="light" />
+          <Search size={15} trigger="auto" />
           <span>搜索与跳转</span>
           <kbd>⌘ K</kbd>
         </button>
-        <MainNav projectId={projectId} />
+        <GlidingTooltipScope enabled={collapsed}>
+          <MainNav projectId={projectId} />
+        </GlidingTooltipScope>
         {picker}
         <UserRailFooter collapsed={collapsed} />
         <div className={`rail-status${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}>
@@ -325,12 +409,12 @@ export function AppShell() {
         aria-expanded={!collapsed}
         title={collapsed ? "展开导航" : "收起导航"}
       >
-        {collapsed ? <CaretRight size={18} weight="bold" /> : <CaretLeft size={18} weight="bold" />}
+        {collapsed ? <ChevronRight size={18} trigger="auto" /> : <ChevronLeft size={18} trigger="auto" />}
         <span className="rail-collapse-label">{collapsed ? "展开" : "收起"}</span>
       </button>
     </aside>
 
-    <header className="mobile-island" data-glass="regular"><div className="brand-lockup compact"><div className="brand-mark"><DeepSonarMark /></div><div className="brand-copy"><strong>DeepSonar</strong><span>深流循迹</span></div></div><button type="button" className="mobile-search" onClick={() => setCommandOpen(true)} aria-label="搜索与跳转"><MagnifyingGlass size={17} weight="light" /></button><button type="button" className={`menu-trigger ${menuOpen ? "is-open" : ""}`} onClick={() => setMenuOpen((value) => !value)} aria-label={menuOpen ? "关闭导航" : "打开导航"} aria-expanded={menuOpen}><span /><span /></button></header>
+    <header className="mobile-island" data-glass="regular"><div className="brand-lockup compact"><div className="brand-mark"><DeepSonarMark /></div><div className="brand-copy"><strong>DeepSonar</strong><span>深流循迹</span></div></div><button type="button" className="mobile-search" onClick={() => setCommandOpen(true)} aria-label="搜索与跳转"><Search size={17} trigger="auto" /></button><button type="button" className={`menu-trigger ${menuOpen ? "is-open" : ""}`} onClick={() => setMenuOpen((value) => !value)} aria-label={menuOpen ? "关闭导航" : "打开导航"} aria-expanded={menuOpen}><span /><span /></button></header>
     <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen} inert={!menuOpen}><div className="mobile-menu-head">{picker}<button type="button" onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav projectId={projectId} onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
     {commandOpen && <CommandMenu projectId={projectId} onClose={() => setCommandOpen(false)} onNavigate={(to) => { navigate(to); setCommandOpen(false); }} />}
     <main id="main-content" className="app-stage"><PlatformClaimsBannerView status={platformClaims} /><PlatformUpdatePromptView status={platformUpdates} /><Outlet /></main>
@@ -350,7 +434,7 @@ function UserRailFooter({ collapsed }: { collapsed: boolean }) {
       >
         {!collapsed && <span>{railAuth.label}</span>}
         {collapsed && <span className="rail-user-dot" aria-hidden />}
-        <button type="button" title="平台设置" className="rail-user-logout" onClick={() => navigate("/settings/access")}><Gear size={14} /></button>
+        <button type="button" title="平台设置" className="rail-user-logout" onClick={() => navigate("/settings/access")}><Settings size={14} trigger="auto" /></button>
       </div>
     );
   }
@@ -358,7 +442,7 @@ function UserRailFooter({ collapsed }: { collapsed: boolean }) {
   const role = user?.role || me?.actor?.role || me?.actor?.type || "";
   return (
     <div className={`rail-user ${collapsed ? "is-collapsed" : ""}`}>
-      <User size={14} className="shrink-0 text-zinc-500" />
+      <User size={14} trigger="none" className="shrink-0 text-zinc-500" />
       {!collapsed && (
         <div className="rail-user-meta">
           <div className="truncate text-[12px] font-medium text-zinc-300">{label}</div>
@@ -373,7 +457,7 @@ function UserRailFooter({ collapsed }: { collapsed: boolean }) {
         className="rail-user-logout"
         onClick={() => navigate("/settings/access?tab=account")}
       >
-        <Gear size={14} />
+        <Settings size={14} trigger="auto" />
       </button>
       <button
         type="button"
@@ -384,7 +468,7 @@ function UserRailFooter({ collapsed }: { collapsed: boolean }) {
           navigate("/login");
         }}
       >
-        <SignOut size={14} />
+        <LogOut size={14} trigger="auto" />
       </button>
     </div>
   );
@@ -420,7 +504,7 @@ function CommandMenu({ projectId, onClose, onNavigate }: { projectId?: string; o
         aria-label="搜索与跳转"
       >
         <div className="command-input min-w-0 shrink-0">
-          <MagnifyingGlass size={18} weight="light" />
+          <Search size={18} trigger="none" />
           <input
             ref={inputRef}
             value={query}
@@ -450,7 +534,7 @@ function CommandMenu({ projectId, onClose, onNavigate }: { projectId?: string; o
                 onMouseEnter={() => setActive(index)}
                 onClick={() => onNavigate(item.to)}
               >
-                <span className="command-icon"><item.icon size={20} /></span>
+                <span className="command-icon"><item.icon size={20} trigger="auto" /></span>
                 <span><strong>{item.label}</strong><small>{item.caption}</small></span>
                 <em>{item.group}</em>
               </button>

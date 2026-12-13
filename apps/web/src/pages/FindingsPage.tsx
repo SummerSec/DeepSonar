@@ -1,9 +1,28 @@
-import { GitMerge, MagnifyingGlass, X } from "@phosphor-icons/react";
+import { X } from "@phosphor-icons/react";
+import { GitMerge, Search } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, type FindingSummary, type Project, type ProjectFindingsSummary } from "../api";
 import { FindingDetailPanel } from "../FindingDetailPanel";
 import { FilterBar } from "../components/FilterBar";
+import { BulkSelectBar } from "../components/interactions/BulkSelectBar";
+import {
+  ColumnToggleMenu,
+  RowDensityToggle,
+  SavedViewPresetTabs,
+  type TableColumnToggleOption,
+  type TableDensity,
+} from "../components/interactions/TableViewControls";
+import { UndoBar } from "../components/interactions/UndoBar";
+
+const FINDING_COLUMNS: readonly TableColumnToggleOption[] = [
+  { key: "severity", label: "风险等级", required: true },
+  { key: "title", label: "标题", required: true },
+  { key: "source", label: "来源" },
+  { key: "location", label: "位置" },
+  { key: "state", label: "验证与处置" },
+  { key: "updated_at", label: "更新时间" },
+];
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { readMultiSearchParam } from "../searchable-select-model";
 import { composeSeedTaskUrl, isComposeSeedCandidate, MAX_COMPOSE_SEEDS } from "../composeTaskModel";
@@ -92,6 +111,9 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
   const [projects, setProjects] = useState<Project[]>([]);
   const [searchDraft, setSearchDraft] = useState(q);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [density, setDensity] = useState<TableDensity>("comfortable");
+  const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
+  const [undoSearch, setUndoSearch] = useState<string | null>(null);
 
   useEffect(() => {
     setSearchDraft(q);
@@ -154,9 +176,41 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
     : `当前页 ${rows.length} 条 · 服务端筛选`;
 
   const clearFilters = () => {
+    if (filterActive) setUndoSearch(searchParams.toString());
     setSearchDraft("");
     setSearchParams(clearFindingQuery(searchParams), { replace: true });
   };
+
+  const activePreset = (() => {
+    if (severities.includes("critical") && severities.includes("high") && verifyStatuses.includes("needs_human")) return "high_human";
+    if (verifyStatuses.length === 1 && verifyStatuses[0] === "confirmed") return "confirmed";
+    if (dispositions.length === 1 && dispositions[0] === "open") return "open";
+    return "all";
+  })();
+
+  const applyPreset = (presetId: string) => {
+    const next = clearFindingQuery(searchParams);
+    if (presetId === "high_human") {
+      next.append("severity", "critical");
+      next.append("severity", "high");
+      next.append("verify", "needs_human");
+    } else if (presetId === "confirmed") {
+      next.append("verify", "confirmed");
+    } else if (presetId === "open") {
+      next.append("disposition", "open");
+    }
+    setSearchDraft("");
+    setSearchParams(next, { replace: true });
+  };
+
+  const toggleCol = (key: string) => setHiddenCols((current) => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+  const showCol = (key: string) => !hiddenCols.has(key);
+  const visibleColCount = (scope === "project" ? 1 : 0) + (FINDING_COLUMNS.length - hiddenCols.size);
 
   const commitSearch = () => {
     setParam("q", searchDraft.trim());
@@ -206,7 +260,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       >
         <div className="filter-control project-search">
           <span>搜索</span>
-          <MagnifyingGlass size={15} />
+          <Search size={15} trigger="none" />
           <input
             maxLength={200}
             value={searchDraft}
@@ -282,6 +336,30 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         />
       </FilterBar>
 
+      <div className="mb-3 ds-table-toolbar">
+        <SavedViewPresetTabs
+          layoutId={`findings-preset-${scope}`}
+          activeId={activePreset}
+          onSelect={applyPreset}
+          ariaLabel="发现视图预设"
+          presets={[
+            { id: "all", label: "全部发现", count: totalCount },
+            { id: "high_human", label: "高危待人工" },
+            { id: "confirmed", label: "已技术验证" },
+            { id: "open", label: "待人工处置" },
+          ]}
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <RowDensityToggle density={density} onChange={setDensity} />
+          <ColumnToggleMenu
+            columns={FINDING_COLUMNS}
+            hiddenKeys={hiddenCols}
+            onToggle={toggleCol}
+            onReset={() => setHiddenCols(new Set())}
+          />
+        </div>
+      </div>
+
       <div className="mb-3 flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-500" aria-label="发现分页">
         <span>当前页 {rows.length} 条{scope === "global" ? " · 服务端筛选" : ""}</span>
         <button type="button" disabled={!cursor} onClick={() => changePage(null)} className="hover:text-zinc-200 disabled:opacity-40">回到首页</button>
@@ -314,7 +392,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
             onClick={() => projectId && navigate(composeSeedTaskUrl(projectId, selectedCandidates.map((finding) => finding.id)))}
             className="inline-flex items-center gap-2 rounded-md bg-acc-500/[.1] px-3 py-2 text-[11px] font-medium text-acc-200 ring-1 ring-acc-400/20 hover:bg-acc-500/[.16] disabled:cursor-not-allowed disabled:opacity-40"
           >
-            <GitMerge size={14} />用这些开组合任务
+            <GitMerge size={14} trigger="auto" />用这些开组合任务
           </button>
         </div>
       )}
@@ -326,7 +404,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       )}
 
       {/* 桌面与平板：表头纯列标题，筛选统一在上方 FilterBar，窄桌面可横向滚动不裁切 */}
-      <div className="hidden min-w-0 md:block">
+      <div className={`hidden min-w-0 md:block${density === "compact" ? " ds-density-compact" : ""}`}>
         <DataTable>
           <table className="w-full min-w-[780px]">
             <thead>
@@ -334,18 +412,18 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                 {scope === "project" && <th className={`${thCls} w-10`}><span className="sr-only">选择</span></th>}
                 <th className={`${thCls} whitespace-nowrap`}>风险等级</th>
                 <th className={`${thCls} min-w-[220px]`}>标题</th>
-                {scope === "global" && <th className={`${thCls} whitespace-nowrap`}>项目</th>}
-                {scope === "project" && <th className={`${thCls} whitespace-nowrap`}>来源任务</th>}
-                <th className={`${thCls} whitespace-nowrap`}>位置</th>
-                <th className={`${thCls} whitespace-nowrap`}>验证与处置</th>
-                <th className={`${thCls} whitespace-nowrap`}>更新时间</th>
+                {showCol("source") && scope === "global" && <th className={`${thCls} whitespace-nowrap`}>项目</th>}
+                {showCol("source") && scope === "project" && <th className={`${thCls} whitespace-nowrap`}>来源任务</th>}
+                {showCol("location") && <th className={`${thCls} whitespace-nowrap`}>位置</th>}
+                {showCol("state") && <th className={`${thCls} whitespace-nowrap`}>验证与处置</th>}
+                {showCol("updated_at") && <th className={`${thCls} whitespace-nowrap`}>更新时间</th>}
               </tr>
             </thead>
             <tbody>
               {visible.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={scope === "global" ? 6 : 7}
+                    colSpan={visibleColCount}
                     className="px-4 py-12 text-center text-[13px] text-zinc-600"
                   >
                     {error
@@ -403,7 +481,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                         </span>
                       </div>
                     </td>
-                    {scope === "global" && (
+                    {showCol("source") && scope === "global" && (
                       <td className={`${tdCls} max-w-[160px] truncate font-mono text-[13px] text-zinc-500`}>
                         <Link
                           to={`/projects/${f.project_id}/findings`}
@@ -414,21 +492,25 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                         </Link>
                       </td>
                     )}
-                    {scope === "project" && (
+                    {showCol("source") && scope === "project" && (
                       <td className={`${tdCls} max-w-[180px] truncate font-mono text-[13px] text-zinc-500`}>
                         {f.canvas_id ? <Link to={`/projects/${f.project_id}/tasks/${f.canvas_id}`} onClick={(event) => event.stopPropagation()} className="hover:text-acc-400">{f.canvas_title || f.canvas_id.slice(0, 8)}</Link> : "—"}
                       </td>
                     )}
-                    <td className={`${tdCls} max-w-[200px] truncate font-mono text-[13px] text-zinc-500`}>
-                      {f.location || "—"}
-                    </td>
-                    <td className={tdCls}><FindingStateBadges finding={f} /></td>
-                    <td
-                      className={`${tdCls} whitespace-nowrap font-mono text-[13px] text-zinc-500`}
-                      title={formatTime(f.updated_at ?? f.created_at)}
-                    >
-                      {relativeTime(f.updated_at ?? f.created_at)}
-                    </td>
+                    {showCol("location") && (
+                      <td className={`${tdCls} max-w-[200px] truncate font-mono text-[13px] text-zinc-500`}>
+                        {f.location || "—"}
+                      </td>
+                    )}
+                    {showCol("state") && <td className={tdCls}><FindingStateBadges finding={f} /></td>}
+                    {showCol("updated_at") && (
+                      <td
+                        className={`${tdCls} whitespace-nowrap font-mono text-[13px] text-zinc-500`}
+                        title={formatTime(f.updated_at ?? f.created_at)}
+                      >
+                        {relativeTime(f.updated_at ?? f.created_at)}
+                      </td>
+                    )}
                   </tr>
                 ))
               )}
@@ -490,6 +572,33 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       {selectedFinding && !error && (
         <FindingDetailPanel findingId={selectedFinding} onClose={() => openFinding(null)} />
       )}
+      {scope === "project" && (
+        <BulkSelectBar
+          count={selectedCandidates.length}
+          max={MAX_COMPOSE_SEEDS}
+          unit="条发现"
+          onClear={() => setSelectedIds(new Set())}
+          actions={(
+            <button
+              type="button"
+              disabled={!projectId || selectedCandidates.length === 0}
+              onClick={() => projectId && navigate(composeSeedTaskUrl(projectId, selectedCandidates.map((finding) => finding.id)))}
+              className="inline-flex items-center gap-1.5 rounded-full bg-acc-500/[.18] px-3 py-1.5 text-[11px] font-medium text-acc-200 ring-1 ring-acc-400/35 hover:bg-acc-500/[.26] disabled:opacity-40"
+            >
+              <GitMerge size={14} trigger="auto" />
+              用这些开组合任务
+            </button>
+          )}
+        />
+      )}
+      <UndoBar
+        open={undoSearch !== null}
+        message="已清空发现筛选条件"
+        onUndo={() => {
+          if (undoSearch !== null) setSearchParams(new URLSearchParams(undoSearch), { replace: true });
+        }}
+        onDismiss={() => setUndoSearch(null)}
+      />
     </>
   );
 
