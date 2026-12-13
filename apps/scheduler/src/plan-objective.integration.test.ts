@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import postgres from "postgres";
-import { Plan, mergePlanAudit } from "@deepsonar/shared-types";
+import { PlanAuditRecordV2, SubmitPlanPayload } from "@deepsonar/shared-types";
 import type { MigrationConnection } from "./migration-runner.js";
 import { rebuildSchemaOnReservedSession } from "./schema-rebuild.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
@@ -65,27 +65,49 @@ if (!testDatabaseUrl) {
       status: "completed" as const,
       updated_at: "2026-12-13T00:00:00.000Z",
     };
-    const legacyPlan = Plan.parse({
+    const legacySubmission = SubmitPlanPayload.parse({
+      plan: {
+        v: 2,
+        objective_id: legacyObjectiveId,
+        objective_revision: "1",
+        route_revision: "1",
+        goal: legacyObjective.goal,
+        assumptions: [],
+        tasks: [{
+          id: "collect",
+          title: "Collect v0.8.4 output",
+          role: "explore",
+          description: "Execute bounded v0.8.4 collection step",
+          prompt: "Read only the authorized v0.8.4 Canvas scope and retain verifiable output.",
+          from: [legacyRootId],
+          depends_on: [],
+          inputs: [],
+          expected_outputs: ["v0.8.4 output"],
+        }],
+        completion: legacyObjective.completion,
+        budget: legacyObjective.budget,
+        open_questions: [],
+      },
+      revision: {
+        v: 2,
+        kind: "execution_route",
+        plan_job_id: legacyHubId,
+        objective_id: legacyObjectiveId,
+        expected_objective_revision: "1",
+        expected_route_revision: "0",
+        expected_plan_sha256: null,
+        rationale: "Seed legacy v0.8.4 execution route",
+      },
+    });
+    const legacyPlanAudit = PlanAuditRecordV2.parse({
       v: 2,
-      objective_id: legacyObjectiveId,
-      objective_revision: "1",
-      route_revision: "1",
-      goal: legacyObjective.goal,
-      assumptions: [],
-      tasks: [{
-        id: "collect",
-        title: "Collect v0.8.4 output",
-        role: "explore",
-        description: "Execute bounded v0.8.4 collection step",
-        prompt: "Read only the authorized v0.8.4 Canvas scope and retain verifiable output.",
-        from: [legacyRootId],
-        depends_on: [],
-        inputs: [],
-        expected_outputs: ["v0.8.4 output"],
-      }],
-      completion: legacyObjective.completion,
-      budget: legacyObjective.budget,
-      open_questions: [],
+      source: "submit_plan",
+      raw: legacySubmission.plan,
+      trimmed: legacySubmission.plan,
+      trim_reasons: [],
+      result: null,
+      termination_reason: null,
+      updated_at: "2026-12-13T00:00:00.000Z",
     });
     const legacyTarget = {
       ...legacyBaseTarget,
@@ -124,11 +146,11 @@ if (!testDatabaseUrl) {
         VALUES (${legacyHubId}, ${legacyProjectId}, ${legacyCanvasId}, 'hub_reason', 'succeeded',
           ${legacyDb.json({ name: "hub_reason", role_kind: "hub" })},
           ${legacyDb.json({
-            plan_protocol: mergePlanAudit(null, { source: "submit_plan", raw: legacyPlan, trimmed: legacyPlan }),
+            plan_protocol: legacyPlanAudit,
             plan_input_sha256: legacyObjective.input_sha256,
           } as never)})`;
       await legacyDb`INSERT INTO events (job_id, event_id, job_seq, type, payload_json)
-        VALUES (${legacyHubId}, ${randomUUID()}, 1, 'plan', ${legacyDb.json({ plan: legacyPlan } as never)})`;
+        VALUES (${legacyHubId}, ${randomUUID()}, 1, 'plan', ${legacyDb.json(legacySubmission as never)})`;
       await legacyDb`INSERT INTO audit_logs (project_id, actor_type, actor_id, action, resource_type, resource_id, after_json, result)
         VALUES (${legacyProjectId}, 'user', 'v084-operator', 'task.plan_objective.update', 'canvas', ${legacyCanvasId},
           ${legacyDb.json({ plan_objective: legacyObjective } as never)}, 'ok')`;
