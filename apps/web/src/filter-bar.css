@@ -80,14 +80,32 @@ html[data-color-scheme] .searchable-select-popup .searchable-select-popup-search
 .searchable-select-popup[aria-multiselectable=true] [role=option] { min-height: 40px; padding-block: 9px; border-radius: 10px; }
 .searchable-select-popup[aria-multiselectable=true] .theme-divider > span { font: 400 .8125rem/1.5 var(--font-sans); }
 .searchable-select-popup[aria-multiselectable=true] .theme-divider button { min-height: 34px; font-size: .875rem; border-radius: 9px; }
+@container filters (max-width: 66rem) {
+  .filter-bar-fields:has(> :nth-child(5)) { flex-basis: 100%; grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @container filters (max-width: 46rem) {
-  .filter-bar-fields { flex-basis: 100%; grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .filter-bar-fields,
+  .filter-bar-fields:has(> :nth-child(5)) { flex-basis: 100%; grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .filter-bar-fields > :last-child:nth-child(odd) { grid-column: 1 / -1; }
   .filter-bar-result { flex: 1; flex-direction: row; align-items: center; justify-content: space-between; }
   .filter-bar-result button { order: 0; min-height: 44px; }
 }
 @container filters (max-width: 18rem) {
-  .filter-bar-fields { grid-template-columns: minmax(0, 1fr); }
+  .filter-bar-fields,
+  .filter-bar-fields:has(> :nth-child(5)) { grid-template-columns: minmax(0, 1fr); }
+}
+/* 独立 SearchableSelect 复用单层触发框边界，不再叠加外层 filter-control 边框与底板。 */
+.filter-control:has(> .searchable-select-trigger) {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.filter-control:has(> .searchable-select-trigger) > span {
+  font: 500 .8125rem/1.4 var(--font-sans);
+  letter-spacing: normal;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 @media (pointer: coarse) {
   @container filters (width > 46rem) {

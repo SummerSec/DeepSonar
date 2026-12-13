@@ -708,7 +708,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
               key={key}
               type="button"
               onClick={() => setTab(key)}
-              className={`rounded-full px-3 py-2 text-[11px] ${
+              className={`shrink-0 whitespace-nowrap rounded-full px-3 py-2 text-[11px] ${
                 tab === key ? "theme-chip" : "text-zinc-600 hover:opacity-80"
               }`}
             >

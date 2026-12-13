@@ -381,7 +381,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
     >
       <aside className="theme-drawer flex h-full min-h-0 min-w-0 w-full max-w-[1040px] flex-col border-l">
         {/* Issue header */}
-        <header className="theme-drawer-header theme-divider shrink-0 border-b px-5 py-4 sm:px-6">
+        <header className="theme-drawer-header theme-divider shrink-0 border-b px-4 py-3.5 sm:px-6 sm:py-4">
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-500">
@@ -687,16 +687,16 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                           const from = flowNodes.get(edge.from_node_id);
                           const to = flowNodes.get(edge.to_node_id);
                           return (
-                            <div key={edge.edge_id} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 rounded-lg bg-white/[.018] px-3 py-2 ring-1 ring-white/[.045]">
+                            <div key={edge.edge_id} className="grid min-w-0 grid-cols-1 items-center gap-2 rounded-lg bg-white/[.018] px-3 py-2 ring-1 ring-white/[.045] sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
                               <Link to={traceUrl(edge.from_node_id)} className="min-w-0 hover:text-acc-300">
                                 <span className="block font-mono text-[9px] text-zinc-600">{FLOW_NODE_LABEL[from?.node_type ?? ""] ?? from?.node_type ?? "节点"}</span>
                                 <span className="block break-words text-[11px] text-zinc-300" title={from?.title}>{from?.title || shortId(edge.from_node_id)}</span>
                               </Link>
-                              <span className="flex flex-col items-center gap-0.5 text-zinc-600">
-                                <ArrowRight size={13} />
+                              <span className="flex items-center gap-1 text-zinc-600 sm:flex-col sm:gap-0.5">
+                                <ArrowRight size={13} className="rotate-90 sm:rotate-0" />
                                 <span className="font-mono text-[8px]">{edge.edge_type}</span>
                               </span>
-                              <Link to={traceUrl(edge.to_node_id)} className="min-w-0 text-right hover:text-acc-300">
+                              <Link to={traceUrl(edge.to_node_id)} className="min-w-0 text-left hover:text-acc-300 sm:text-right">
                                 <span className="block font-mono text-[9px] text-zinc-600">{FLOW_NODE_LABEL[to?.node_type ?? ""] ?? to?.node_type ?? "节点"}</span>
                                 <span className="block break-words text-[11px] text-zinc-300" title={to?.title}>{to?.title || shortId(edge.to_node_id)}</span>
                               </Link>

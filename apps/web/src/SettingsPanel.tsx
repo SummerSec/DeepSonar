@@ -446,11 +446,12 @@ export function SettingsPanel({
     return (
       <div
         key={r.id}
-        className={`role-card rounded-[22px] p-4 ring-1 transition-all ${editing ? "sm:col-span-2 xl:col-span-3" : ""} ${
+        className={`role-card min-w-0 rounded-[22px] p-4 ring-1 transition-all ${editing ? "sm:col-span-2 xl:col-span-3" : ""} ${
           roleForm.id === r.id || editing ? editingTone : kindTone
         } ${r.kind === "system" ? "shadow-[inset_3px_0_0_#f0a35e]" : r.kind === "hub" ? "shadow-[inset_3px_0_0_#c084fc]" : ""}`}
       >
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
           {projectId ? (
             <span className="flex items-center gap-1.5">
               {r.kind === "role" && typeof r.ui_color === "string" && ROLE_UI_COLOR_PATTERN.test(r.ui_color) && (
@@ -504,10 +505,12 @@ export function SettingsPanel({
                 : "未配置"}
             </span>
           )}
+          </div>
           {/* 运行配置入口：全局=编辑缺省；项目=添加/编辑覆盖 */}
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           <button
             onClick={() => setConfigRoleId(editing ? null : r.id)}
-            className="ml-auto flex items-center gap-1 rounded-full bg-white/[.035] px-3 py-1.5 font-mono text-[10px] text-zinc-400 ring-1 ring-white/[.06] transition-colors hover:bg-acc-500/[.07] hover:text-acc-300 hover:ring-acc-400/20"
+            className="flex items-center gap-1 whitespace-nowrap rounded-full bg-white/[.035] px-3 py-1.5 font-mono text-[10px] text-zinc-400 ring-1 ring-white/[.06] transition-colors hover:bg-acc-500/[.07] hover:text-acc-300 hover:ring-acc-400/20"
             title={projectId ? "项目覆盖：指令 / 平台工具 / 模块" : "全局缺省：指令 / 平台工具 / 模块"}
           >
             <GearSix size={12} />
@@ -516,12 +519,13 @@ export function SettingsPanel({
           {projectId && projEntry?.project_config_id && (
             <button
               onClick={() => removeProjectConfig(r.id)}
-              className="flex items-center gap-1 rounded-full bg-red-400/[.05] px-3 py-1.5 font-mono text-[10px] text-red-300 ring-1 ring-red-300/15 transition-colors hover:bg-red-400/[.09]"
+              className="flex items-center gap-1 whitespace-nowrap rounded-full bg-red-400/[.05] px-3 py-1.5 font-mono text-[10px] text-red-300 ring-1 ring-red-300/15 transition-colors hover:bg-red-400/[.09]"
               title="删除项目覆盖，回落全局缺省"
             >
               <Trash size={11} /> 移除覆盖
             </button>
           )}
+          </div>
         </div>
         {r.description && (
           <div className={`mt-3 text-[11px] leading-5 text-zinc-600 ${projectId && r.kind === "role" ? "pl-6" : ""}`}>
@@ -943,7 +947,7 @@ export function SettingsPanel({
                     <HelpTip>决策与派发；与调度内核系统角色不同色</HelpTip>
                   </span>
                 </div>
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   {roles.filter((r) => r.kind === "hub").map(renderRoleRow)}
                 </div>
               </>
@@ -956,7 +960,7 @@ export function SettingsPanel({
                     <HelpTip>verify / report 等由调度器调用，非 Hub 派发</HelpTip>
                   </span>
                 </div>
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   {roles.filter((r) => r.kind === "system").map(renderRoleRow)}
                 </div>
               </>
@@ -966,7 +970,7 @@ export function SettingsPanel({
             <div className="mt-1 font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
               {projectId ? "工作角色（Hub 可下发）" : "工作角色注册表（Hub 可下发）"}
             </div>
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {roles.filter((r) => r.kind === "role").map(renderRoleRow)}
               {!agentLoadError && roles.filter((r) => r.kind === "role").length === 0 && (
                 <div className="py-2 font-mono text-[13px] text-zinc-600 sm:col-span-2 xl:col-span-3">角色注册表为空，请检查当前 schema 基线数据</div>
@@ -975,8 +979,8 @@ export function SettingsPanel({
 
             {/* 角色/模板编辑表单：仅全局模式（项目设置只负责启用与覆盖） */}
             {!projectId && (
-            <div className="role-form-panel surface-shell mt-4"><div className="surface-core flex flex-col gap-4 p-5">
-              <div className="flex items-center justify-between">
+            <div className="role-form-panel surface-shell mt-4"><div className="surface-core flex flex-col gap-4 p-4 sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
                   {roleForm.id ? `编辑 ${roleForm.name}` : "新建自定义角色"}
                   {roleForm.id && roleForm.kind !== "role" && (
@@ -997,7 +1001,7 @@ export function SettingsPanel({
                   <Plus size={12} weight="bold" className="block" />新建
                 </button>
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className={labelCls}>标识（job 类型名）</label>
                   <input

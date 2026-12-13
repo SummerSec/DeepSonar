@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, type FindingSummary, type Project, type ProjectFindingsSummary } from "../api";
 import { FindingDetailPanel } from "../FindingDetailPanel";
+import { FilterBar } from "../components/FilterBar";
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { readMultiSearchParam } from "../searchable-select-model";
 import { composeSeedTaskUrl, isComposeSeedCandidate, MAX_COMPOSE_SEEDS } from "../composeTaskModel";
@@ -19,7 +20,6 @@ import {
   DataTable,
   DISPOSITION_OPTIONS,
   EmptyState,
-  FilterCountBar,
   PageHeader,
   PageSkeleton,
   SeverityBadge,
@@ -27,6 +27,7 @@ import {
   relativeTime,
   tableRowClass,
   tdCls,
+  thCls,
 } from "../ui";
 
 const SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
@@ -148,15 +149,9 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
   );
   const totalCount = summary?.project_total ?? rows.length;
   const filteredCount = summary?.total ?? rows.length;
-  const filterChips = [
-    ...severities.map((value) => `风险 ${value}`),
-    ...profiles.map((value) => `协议 ${value}`),
-    ...verifyStatuses.map((value) => `验证 ${VERIFY_LABELS[value] ?? value}`),
-    ...dispositions.map((value) => `处置 ${DISPOSITION_LABELS[value] ?? value}`),
-    ...(scope === "global" ? projectFilters.map((value) => `项目 ${projectOptions.find((project) => project.id === value)?.name ?? value.slice(0, 8)}`) : []),
-    ...(scope === "project" ? canvasFilters.map((value) => `任务 ${canvasOptions.find((canvas) => canvas.id === value)?.name ?? value.slice(0, 8)}`) : []),
-    ...(q.trim() ? [`搜索 “${q.trim()}”`] : []),
-  ];
+  const filterSummary = scope === "project"
+    ? (filterActive ? `筛选 ${filteredCount} / ${totalCount} 条` : `共 ${totalCount} 条发现`)
+    : `当前页 ${rows.length} 条 · 服务端筛选`;
 
   const clearFilters = () => {
     setSearchDraft("");
@@ -205,25 +200,98 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         />
       )}
 
-      {scope === "project" && <FilterCountBar
-        filtered={filteredCount}
-        total={totalCount}
-        unit="条发现"
-        active={filterActive}
-        filters={filterChips}
-        onClear={clearFilters}
-      />}
+      <FilterBar
+        label="发现筛选"
+        summary={!error && filterSummary}
+        onClear={filterActive ? clearFilters : undefined}
+      >
+        <div className="filter-control project-search">
+          <span>搜索</span>
+          <MagnifyingGlass size={15} />
+          <input
+            maxLength={200}
+            value={searchDraft}
+            onChange={(e) => setSearchDraft(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && commitSearch()}
+            onBlur={commitSearch}
+            placeholder="标题、位置、指纹…"
+            aria-label="搜索发现"
+          />
+          {(searchDraft || q) && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchDraft("");
+                setParam("q", "");
+              }}
+              aria-label="清除搜索"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+        <SearchableMultiSelect
+          label="风险等级"
+          value={severities}
+          onChange={(values) => setMultiParam("severity", values)}
+          options={SEVERITIES.map((value) => ({ value, label: value }))}
+          placeholder="全部风险"
+          ariaLabel="按风险等级筛选"
+        />
+        <SearchableMultiSelect
+          label="审计方向"
+          value={profiles}
+          onChange={(values) => setMultiParam("profile", values)}
+          options={profileOptions}
+          placeholder="全部 profile"
+          ariaLabel="按 Finding profile 筛选"
+        />
+        {scope === "global" ? (
+          <SearchableMultiSelect
+            label="项目"
+            value={projectFilters}
+            onChange={(values) => setMultiParam("project", values)}
+            options={projectOptions.map((project) => ({ value: project.id, label: project.name }))}
+            placeholder="全部项目"
+            ariaLabel="按项目筛选"
+          />
+        ) : (
+          <SearchableMultiSelect
+            label="来源任务"
+            value={canvasFilters}
+            onChange={(values) => setMultiParam("canvas", values)}
+            options={canvasOptions.map((canvas) => ({ value: canvas.id, label: canvas.name }))}
+            placeholder="全部任务"
+            ariaLabel="按来源任务筛选"
+          />
+        )}
+        <SearchableMultiSelect
+          label="验证状态"
+          value={verifyStatuses}
+          onChange={(values) => setMultiParam("verify", values)}
+          options={VERIFY_OPTIONS}
+          placeholder="全部验证"
+          ariaLabel="按验证状态筛选"
+        />
+        <SearchableMultiSelect
+          label="处置状态"
+          value={dispositions}
+          onChange={(values) => setMultiParam("disposition", values)}
+          options={DISPOSITION_OPTIONS}
+          placeholder="全部处置"
+          ariaLabel="按处置状态筛选"
+        />
+      </FilterBar>
 
-      <div className="mb-4 flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-500" aria-label="发现分页">
+      <div className="mb-3 flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-500" aria-label="发现分页">
         <span>当前页 {rows.length} 条{scope === "global" ? " · 服务端筛选" : ""}</span>
         <button type="button" disabled={!cursor} onClick={() => changePage(null)} className="hover:text-zinc-200 disabled:opacity-40">回到首页</button>
         <button type="button" disabled={!nextCursor || Boolean(error)} onClick={() => changePage(nextCursor)} className="hover:text-zinc-200 disabled:opacity-40">下一页</button>
-        {scope === "global" && filterActive && <button type="button" onClick={clearFilters} className="hover:text-zinc-200">清除筛选</button>}
       </div>
 
       {scope === "project" && (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-y border-white/[.05] py-3">
-          <div className="flex items-center gap-3">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 border-y border-white/[.05] py-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <label className="flex items-center gap-2 text-[11px] text-zinc-500">
               <input
                 type="checkbox"
@@ -258,126 +326,20 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         </div>
       )}
 
-      {/* 桌面：筛选/搜索在表头列内（不在页头、不在表外独立条） */}
+      {/* 桌面与平板：表头纯列标题，筛选统一在上方 FilterBar，窄桌面可横向滚动不裁切 */}
       <div className="hidden min-w-0 md:block">
         <DataTable>
-          <table className="data-table-adaptive w-full">
-            <colgroup>
-              {scope === "project" && <col style={{ width: "5%" }} />}
-              <col style={{ width: scope === "global" ? "11%" : "10%" }} />
-              <col style={{ width: scope === "global" ? "28%" : "28%" }} />
-              {scope === "global" && <col style={{ width: "14%" }} />}
-              {scope === "project" && <col style={{ width: "16%" }} />}
-              <col style={{ width: scope === "global" ? "20%" : "18%" }} />
-              <col style={{ width: scope === "global" ? "14%" : "15%" }} />
-              <col style={{ width: scope === "global" ? "13%" : "8%" }} />
-            </colgroup>
+          <table className="w-full min-w-[780px]">
             <thead>
               <tr>
-                {scope === "project" && <th className="table-head-cell"><span className="sr-only">选择</span></th>}
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">风险等级</span>
-                    <SearchableMultiSelect
-                      value={severities}
-                      onChange={(values) => setMultiParam("severity", values)}
-                      options={SEVERITIES.map((value) => ({ value, label: value }))}
-                      placeholder="全部风险"
-                      ariaLabel="按风险等级筛选"
-                      className="contents"
-                    />
-                  </div>
-                </th>
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">标题</span>
-                    <SearchableMultiSelect
-                      value={profiles}
-                      onChange={(values) => setMultiParam("profile", values)}
-                      options={profileOptions}
-                      placeholder="全部 profile"
-                      ariaLabel="按 Finding profile 筛选"
-                      className="contents"
-                    />
-                    <div className="table-head-search">
-                      <MagnifyingGlass size={12} />
-                      <input
-                        maxLength={200}
-                        value={searchDraft}
-                        onChange={(e) => setSearchDraft(e.target.value)}
-                        onKeyDown={(e) => e.key === "Enter" && commitSearch()}
-                        onBlur={commitSearch}
-                        placeholder="搜索…"
-                        aria-label="搜索发现"
-                      />
-                      {(searchDraft || q) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSearchDraft("");
-                            setParam("q", "");
-                          }}
-                          aria-label="清除搜索"
-                        >
-                          <X size={11} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </th>
-                {scope === "global" && (
-                  <th className="table-head-cell">
-                    <div className="table-head-stack">
-                      <span className="table-head-label">项目</span>
-                      <SearchableMultiSelect
-                        value={projectFilters}
-                        onChange={(values) => setMultiParam("project", values)}
-                        options={projectOptions.map((project) => ({ value: project.id, label: project.name }))}
-                        placeholder="全部项目"
-                        ariaLabel="按项目筛选"
-                        className="contents"
-                      />
-                    </div>
-                  </th>
-                )}
-                {scope === "project" && (
-                  <th className="table-head-cell">
-                    <div className="table-head-stack">
-                      <span className="table-head-label">来源任务</span>
-                      <SearchableMultiSelect
-                        value={canvasFilters}
-                        onChange={(values) => setMultiParam("canvas", values)}
-                        options={canvasOptions.map((canvas) => ({ value: canvas.id, label: canvas.name }))}
-                        placeholder="全部任务"
-                        ariaLabel="按来源任务筛选"
-                        className="contents"
-                      />
-                    </div>
-                  </th>
-                )}
-                <th className="table-head-cell">位置</th>
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">验证</span>
-                    <SearchableMultiSelect
-                      value={verifyStatuses}
-                      onChange={(values) => setMultiParam("verify", values)}
-                      options={VERIFY_OPTIONS}
-                      placeholder="全部验证"
-                      ariaLabel="按验证状态筛选"
-                      className="contents"
-                    />
-                    <SearchableMultiSelect
-                      value={dispositions}
-                      onChange={(values) => setMultiParam("disposition", values)}
-                      options={DISPOSITION_OPTIONS}
-                      placeholder="全部处置"
-                      ariaLabel="按处置状态筛选"
-                      className="contents"
-                    />
-                  </div>
-                </th>
-                <th className="table-head-cell">更新时间</th>
+                {scope === "project" && <th className={`${thCls} w-10`}><span className="sr-only">选择</span></th>}
+                <th className={`${thCls} whitespace-nowrap`}>风险等级</th>
+                <th className={`${thCls} min-w-[220px]`}>标题</th>
+                {scope === "global" && <th className={`${thCls} whitespace-nowrap`}>项目</th>}
+                {scope === "project" && <th className={`${thCls} whitespace-nowrap`}>来源任务</th>}
+                <th className={`${thCls} whitespace-nowrap`}>位置</th>
+                <th className={`${thCls} whitespace-nowrap`}>验证与处置</th>
+                <th className={`${thCls} whitespace-nowrap`}>更新时间</th>
               </tr>
             </thead>
             <tbody>
@@ -389,7 +351,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                   >
                     {error
                       ? error
-                      : cursor ? "本页暂无发现，可回到首页" : filterActive ? "没有匹配当前筛选的发现，可在表头调整条件" : "暂无发现 · 审计产出 finding 后会汇总到这里"}
+                      : cursor ? "本页暂无发现，可回到首页" : filterActive ? "没有匹配当前筛选的发现，可调整或清空上方条件" : "暂无发现 · 审计产出 finding 后会汇总到这里"}
                   </td>
                 </tr>
               ) : (
@@ -413,17 +375,17 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                         />
                       </td>
                     )}
-                    <td className={tdCls}>
+                    <td className={`${tdCls} whitespace-nowrap`}>
                       <SeverityBadge severity={f.severity} />
                     </td>
-                    <td className={tdCls}>
+                    <td className={`${tdCls} min-w-[220px] max-w-[420px]`}>
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           openFinding(f.id);
                         }}
-                        className="text-left font-medium text-zinc-100 hover:text-acc-400"
+                        className="break-words text-left font-medium text-zinc-100 hover:text-acc-400"
                       >
                         {f.title}
                       </button>
@@ -443,7 +405,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                       </div>
                     </td>
                     {scope === "global" && (
-                      <td className={`${tdCls} font-mono text-[13px] text-zinc-500`}>
+                      <td className={`${tdCls} max-w-[160px] truncate font-mono text-[13px] text-zinc-500`}>
                         <Link
                           to={`/projects/${f.project_id}/findings`}
                           className="hover:text-acc-400"
@@ -458,12 +420,12 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                         {f.canvas_id ? <Link to={`/projects/${f.project_id}/tasks/${f.canvas_id}`} onClick={(event) => event.stopPropagation()} className="hover:text-acc-400">{f.canvas_title || f.canvas_id.slice(0, 8)}</Link> : "—"}
                       </td>
                     )}
-                    <td className={`${tdCls} max-w-[220px] truncate font-mono text-[13px] text-zinc-500`}>
+                    <td className={`${tdCls} max-w-[200px] truncate font-mono text-[13px] text-zinc-500`}>
                       {f.location || "—"}
                     </td>
                     <td className={tdCls}><FindingStateBadges finding={f} /></td>
                     <td
-                      className={`${tdCls} font-mono text-[13px] text-zinc-500`}
+                      className={`${tdCls} whitespace-nowrap font-mono text-[13px] text-zinc-500`}
                       title={formatTime(f.updated_at ?? f.created_at)}
                     >
                       {relativeTime(f.updated_at ?? f.created_at)}
@@ -476,57 +438,17 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
         </DataTable>
       </div>
 
-      {/* 移动端：列筛选并入首卡，与列表同构，不进页头 */}
+      {/* 移动端：卡片列表，与上方 FilterBar 共用筛选条件 */}
       <div className="md:hidden">
-        <div className="surface-shell mb-3">
-          <div className="surface-core space-y-2 p-3">
-            <div className="relative">
-              <MagnifyingGlass
-                size={13}
-                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-600"
-              />
-              <input
-                maxLength={200}
-                value={searchDraft}
-                onChange={(e) => setSearchDraft(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && commitSearch()}
-                onBlur={commitSearch}
-                placeholder="搜索标题、位置、指纹…"
-                className="theme-input-surface w-full rounded-md border py-2 pl-8 pr-8 text-[12px] text-zinc-200 outline-none placeholder:text-zinc-600"
-              />
-              {(searchDraft || q) && (
-                <button
-                  type="button"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-600"
-                  onClick={() => {
-                    setSearchDraft("");
-                    setParam("q", "");
-                  }}
-                  aria-label="清除搜索"
-                >
-                  <X size={12} />
-                </button>
-              )}
-            </div>
-            <div className={`grid gap-2 ${scope === "global" ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2"}`}>
-              <SearchableMultiSelect value={severities} onChange={(values) => setMultiParam("severity", values)} options={SEVERITIES.map((value) => ({ value, label: value }))} placeholder="全部风险" ariaLabel="Severity" className="contents" />
-              <SearchableMultiSelect value={profiles} onChange={(values) => setMultiParam("profile", values)} options={profileOptions} placeholder="全部 profile" ariaLabel="Finding profile" className="contents" />
-              {scope === "global" && <SearchableMultiSelect value={projectFilters} onChange={(values) => setMultiParam("project", values)} options={projectOptions.map((project) => ({ value: project.id, label: project.name }))} placeholder="全部项目" ariaLabel="项目" className="contents" />}
-              {scope === "project" && <SearchableMultiSelect value={canvasFilters} onChange={(values) => setMultiParam("canvas", values)} options={canvasOptions.map((canvas) => ({ value: canvas.id, label: canvas.name }))} placeholder="全部任务" ariaLabel="来源任务" className="contents" />}
-              <SearchableMultiSelect value={verifyStatuses} onChange={(values) => setMultiParam("verify", values)} options={VERIFY_OPTIONS} placeholder="全部验证" ariaLabel="验证状态" className="contents" />
-              <SearchableMultiSelect value={dispositions} onChange={(values) => setMultiParam("disposition", values)} options={DISPOSITION_OPTIONS} placeholder="全部处置" ariaLabel="处置状态" className="contents" />
-            </div>
-          </div>
-        </div>
         {visible.length === 0 ? (
           <EmptyState
             title={error ? "发现读取失败" : cursor ? "本页暂无发现" : filterActive ? "没有匹配当前筛选的发现" : "暂无发现"}
             hint={error ? "请重试；当前不展示缓存结果" : cursor ? "可回到首页重新查看" : filterActive ? "调整上方筛选条件，或清除筛选" : "审计产出 finding 后会汇总到这里"}
           />
         ) : (
-          <div className="grid gap-3">
+          <div className="grid grid-cols-1 gap-3">
             {visible.map((finding) => (
-              <article key={finding.id} className={`surface-shell text-left${selectedFinding === finding.id ? " is-selected" : ""}`}>
+              <article key={finding.id} className={`surface-shell min-w-0 text-left${selectedFinding === finding.id ? " is-selected" : ""}`}>
                 <div className="surface-core p-4">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
@@ -542,20 +464,23 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                       )}
                       <SeverityBadge severity={finding.severity} />
                     </div>
-                    <span className="font-mono text-[8px] text-zinc-700">更新 {relativeTime(finding.updated_at ?? finding.created_at)}</span>
+                    <span className="shrink-0 font-mono text-[9px] text-zinc-600">更新 {relativeTime(finding.updated_at ?? finding.created_at)}</span>
                   </div>
-                  <button type="button" onClick={() => openFinding(finding.id)} className="mt-3 block text-left text-[14px] font-medium leading-6 text-zinc-100 hover:text-acc-300">
+                  <button type="button" onClick={() => openFinding(finding.id)} className="mt-3 block max-w-full break-words text-left text-[14px] font-medium leading-6 text-zinc-100 hover:text-acc-300">
                     {finding.title}
                   </button>
-                  <div className="mt-1 flex flex-wrap gap-2 font-mono text-[9px] text-zinc-500">
+                  <div className="mt-1 flex flex-wrap gap-2 font-mono text-[10px] text-zinc-500">
                     <span>{finding.profile}</span>
                     <span>{finding.scoring_json?.base_score == null ? "未评分" : `${String(finding.scoring_json.standard)} ${String(finding.scoring_json.version)} · ${String(finding.scoring_json.base_score)} · ${String(finding.scoring_json.exploitability_label ?? "难度未知")}`}</span>
                   </div>
-                  {finding.summary && <p className="mt-1 line-clamp-2 text-[11px] leading-5 text-zinc-600">{finding.summary}</p>}
-                  <div className="mt-3 flex items-center gap-2 border-t border-white/[.045] pt-3 text-[9px] text-zinc-600">
-                    <span className="truncate">{scope === "project" && finding.canvas_id ? <Link to={`/projects/${finding.project_id}/tasks/${finding.canvas_id}`} className="hover:text-acc-400">{finding.canvas_title || finding.canvas_id.slice(0, 8)}</Link> : finding.project_name}</span><span>·</span>
-                    <span className="truncate font-mono">{finding.location || "无位置"}</span>
-                    <div className="ml-auto shrink-0"><FindingStateBadges finding={finding} /></div>
+                  {finding.summary && <p className="mt-1 line-clamp-2 break-words text-[12px] leading-5 text-zinc-600">{finding.summary}</p>}
+                  <div className="mt-3 flex flex-col gap-2 border-t border-white/[.045] pt-3 text-[10px] text-zinc-600">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate">{scope === "project" && finding.canvas_id ? <Link to={`/projects/${finding.project_id}/tasks/${finding.canvas_id}`} className="hover:text-acc-400">{finding.canvas_title || finding.canvas_id.slice(0, 8)}</Link> : finding.project_name}</span>
+                      <span className="shrink-0">·</span>
+                      <span className="min-w-0 truncate font-mono">{finding.location || "无位置"}</span>
+                    </div>
+                    <FindingStateBadges finding={finding} />
                   </div>
                 </div>
               </article>
@@ -595,11 +520,11 @@ function ProjectRiskSummary({
   onDisposition: (values: string[]) => void;
 }) {
   return (
-    <section className="mb-4 rounded-2xl bg-white/[.035] px-4 py-3.5 ring-1 ring-white/[.08] sm:px-5" aria-label="项目风险汇总">
+    <section className="mb-4 rounded-2xl bg-white/[.035] px-3.5 py-3 ring-1 ring-white/[.08] sm:px-5 sm:py-3.5" aria-label="项目风险汇总">
       <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-500">
         当前筛选 {summary.total} 条 · 全项目 {summary.project_total} 条
       </div>
-      <div className="grid gap-3 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
         <SummaryChipRow
           label="严重度"
           items={summary.severity}

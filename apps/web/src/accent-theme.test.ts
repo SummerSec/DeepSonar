@@ -140,12 +140,23 @@ test("两种外观下的正文、辅助文字、强调色与主按钮均达到 4
     }
   }
   const light = cssBlock('html[data-color-scheme="light"]');
-  for (const semantic of ["color-amber-200", "color-amber-300", "color-red-300", "color-emerald-300", "color-sky-300"]) {
+  for (const semantic of [
+    "color-amber-200",
+    "color-amber-300",
+    "color-red-300",
+    "color-emerald-300",
+    "color-sky-300",
+    "color-violet-200",
+    "color-violet-300",
+    "color-violet-400",
+  ]) {
     const fg = token(light, `--${semantic}`);
     for (const bg of ["--bg", "--panel-raised"]) {
       assert.ok(contrastRatio(fg, token(light, bg)) >= 4.5, `${semantic} ${fg} on ${bg}`);
     }
   }
+  assert.match(styles, /html\[data-color-scheme="light"\] \.role-config-instructions\s*\{\s*background:\s*var\(--surface-control\);/);
+  assert.match(styles, /\.agents-page-header \.page-header\s*\{\s*align-items:\s*flex-start;\s*\}/);
 });
 
 test("Finding/Job badges keep text or shape cues and semantic colors", () => {

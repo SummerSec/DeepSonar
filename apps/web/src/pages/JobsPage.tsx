@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type JobSummary, type Project } from "../api";
 import { JobDetailPanel } from "../JobDetailPanel";
+import { FilterBar } from "../components/FilterBar";
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { readMultiSearchParam, writeMultiSearchParam } from "../searchable-select-model";
 import { RunActions } from "../components/RunActions";
@@ -11,7 +12,6 @@ import { useConfirmDialog } from "../components/ConfirmDialog";
 import {
   DataTable,
   EmptyState,
-  FilterCountBar,
   PageHeader,
   PageSkeleton,
   StatusBadge,
@@ -19,6 +19,7 @@ import {
   relativeTime,
   tableRowClass,
   tdCls,
+  thCls,
 } from "../ui";
 
 const STATUSES = [
@@ -177,18 +178,6 @@ export function JobsPage() {
   );
   const totalCount = rows.length;
   const filteredCount = visible.length;
-  const filterChips = [
-    ...statusFilter.map((value) => `状态 ${value}`),
-    ...typeFilter.map((value) => `类型 ${value}`),
-    ...cliFilter.map((value) => `CLI ${value}`),
-    ...modelFilter.map((value) => `模型 ${value}`),
-    ...projectFilter.map((value) =>
-      `项目 ${projectOptions.find((project) => project.id === value)?.name ?? value.slice(0, 8)}`,
-    ),
-    ...canvasFilter.map((value) =>
-      `画布 ${canvasOptions.find((canvas) => canvas.id === value)?.title ?? value.slice(0, 8)}`,
-    ),
-  ];
 
   const clearFilters = () => {
     const next = new URLSearchParams(searchParams);
@@ -278,14 +267,61 @@ export function JobsPage() {
         eyebrow="EXECUTION LEDGER"
       />
 
-      <FilterCountBar
-        filtered={filteredCount}
-        total={totalCount}
-        unit="条运行"
-        active={filterActive}
-        filters={filterChips}
-        onClear={clearFilters}
-      />
+      <FilterBar
+        label="调度队列筛选"
+        summary={!error && (filterActive ? `显示 ${filteredCount} / ${totalCount} 条运行` : `共 ${totalCount} 条运行`)}
+        onClear={filterActive ? clearFilters : undefined}
+      >
+        <SearchableMultiSelect
+          label="状态"
+          value={statusFilter}
+          onChange={(values) => setParam("status", values)}
+          options={STATUSES.map((value) => ({ value, label: value }))}
+          placeholder="全部状态"
+          ariaLabel="按状态筛选"
+        />
+        <SearchableMultiSelect
+          label="类型"
+          value={typeFilter}
+          onChange={(values) => setParam("type", values)}
+          options={typeOptions.map((value) => ({ value, label: value }))}
+          placeholder="全部类型"
+          ariaLabel="按类型筛选"
+        />
+        <SearchableMultiSelect
+          label="CLI 工具"
+          value={cliFilter}
+          onChange={(values) => setParam("cli", values)}
+          options={cliFilterOptions}
+          placeholder="全部 CLI"
+          ariaLabel="按 CLI 工具筛选"
+          optionIcon={value => <CliIcon cli={value} />}
+        />
+        <SearchableMultiSelect
+          label="模型"
+          value={modelFilter}
+          onChange={(values) => setParam("model", values)}
+          options={modelOptions.map((value) => ({ value, label: value }))}
+          placeholder="全部模型"
+          ariaLabel="按模型筛选"
+        />
+        <SearchableMultiSelect
+          label="项目"
+          value={projectFilter}
+          onChange={(values) => setParam("project", values)}
+          options={projectOptions.map((project) => ({ value: project.id, label: project.name }))}
+          placeholder="全部项目"
+          ariaLabel="按项目筛选"
+        />
+        <SearchableMultiSelect
+          label="任务画布"
+          value={canvasFilter}
+          onChange={(values) => setParam("canvas", values)}
+          options={canvasOptions.map((canvas) => ({ value: canvas.id, label: canvas.title }))}
+          placeholder="全部画布"
+          ariaLabel="按任务画布筛选"
+        />
+      </FilterBar>
 
       <CredentialRepairNotice message={rerunAction.message} repair={rerunAction.repair} />
       {error && (
@@ -294,105 +330,21 @@ export function JobsPage() {
         </div>
       )}
 
-      {/* 桌面：状态 / 类型 / CLI / 模型 / 项目 / 画布 表头筛选 */}
+      {/* 桌面与平板：纯列标题 + 自适应列宽，窄桌面可横向滚动，避免 CLI 名称与角色被截断 */}
       <div className="hidden min-w-0 md:block">
         <DataTable>
-          <table className="data-table-adaptive w-full min-w-[1100px]">
-            <colgroup>
-              <col style={{ width: "10%" }} />
-              <col style={{ width: "9%" }} />
-              <col style={{ width: "11%" }} />
-              <col style={{ width: "14%" }} />
-              <col style={{ width: "11%" }} />
-              <col style={{ width: "14%" }} />
-              <col style={{ width: "11%" }} />
-              <col style={{ width: "9%" }} />
-              <col style={{ width: "11%" }} />
-            </colgroup>
+          <table className="w-full min-w-[960px]">
             <thead>
               <tr>
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">状态</span>
-                    <SearchableMultiSelect
-                      value={statusFilter}
-                      onChange={(values) => setParam("status", values)}
-                      options={STATUSES.map((value) => ({ value, label: value }))}
-                      placeholder="全部"
-                      className="w-full [&>button]:min-w-0 [&>button]:w-full"
-                      ariaLabel="按状态筛选"
-                    />
-                  </div>
-                </th>
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">类型</span>
-                    <SearchableMultiSelect
-                      value={typeFilter}
-                      onChange={(values) => setParam("type", values)}
-                      options={typeOptions.map((value) => ({ value, label: value }))}
-                      placeholder="全部"
-                      className="w-full [&>button]:min-w-0 [&>button]:w-full"
-                      ariaLabel="按类型筛选"
-                    />
-                  </div>
-                </th>
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">CLI 工具</span>
-                    <SearchableMultiSelect
-                      value={cliFilter}
-                      onChange={(values) => setParam("cli", values)}
-                      options={cliFilterOptions}
-                      placeholder="全部"
-                      className="w-full [&>button]:min-w-0 [&>button]:w-full"
-                      ariaLabel="按 CLI 工具筛选"
-                      optionIcon={value => <CliIcon cli={value} />}
-                    />
-                  </div>
-                </th>
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">模型</span>
-                    <SearchableMultiSelect
-                      value={modelFilter}
-                      onChange={(values) => setParam("model", values)}
-                      options={modelOptions.map((value) => ({ value, label: value }))}
-                      placeholder="全部"
-                      className="w-full [&>button]:min-w-0 [&>button]:w-full"
-                      ariaLabel="按模型筛选"
-                    />
-                  </div>
-                </th>
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">项目</span>
-                    <SearchableMultiSelect
-                      value={projectFilter}
-                      onChange={(values) => setParam("project", values)}
-                      options={projectOptions.map((project) => ({ value: project.id, label: project.name }))}
-                      placeholder="全部"
-                      className="w-full [&>button]:min-w-0 [&>button]:w-full"
-                      ariaLabel="按项目筛选"
-                    />
-                  </div>
-                </th>
-                <th className="table-head-cell">
-                  <div className="table-head-stack">
-                    <span className="table-head-label">任务画布</span>
-                    <SearchableMultiSelect
-                      value={canvasFilter}
-                      onChange={(values) => setParam("canvas", values)}
-                      options={canvasOptions.map((canvas) => ({ value: canvas.id, label: canvas.title }))}
-                      placeholder="全部"
-                      className="w-full [&>button]:min-w-0 [&>button]:w-full"
-                      ariaLabel="按任务画布筛选"
-                    />
-                  </div>
-                </th>
-                <th className="table-head-cell">开始</th>
-                <th className="table-head-cell">创建</th>
-                <th className="table-head-cell">操作</th>
+                <th className={`${thCls} whitespace-nowrap`}>状态</th>
+                <th className={`${thCls} whitespace-nowrap`}>类型</th>
+                <th className={`${thCls} whitespace-nowrap`}>CLI 工具</th>
+                <th className={`${thCls} whitespace-nowrap`}>模型</th>
+                <th className={`${thCls} whitespace-nowrap`}>项目</th>
+                <th className={`${thCls} min-w-[180px] whitespace-nowrap`}>任务画布</th>
+                <th className={`${thCls} whitespace-nowrap`}>开始</th>
+                <th className={`${thCls} whitespace-nowrap`}>创建</th>
+                <th className={`${thCls} whitespace-nowrap`}>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -400,7 +352,7 @@ export function JobsPage() {
                 <tr>
                   <td colSpan={9} className="px-4 py-12 text-center text-[13px] text-zinc-600">
                     {rows.length
-                      ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}），可在表头调整条件`
+                      ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}），可调整或清空上方条件`
                       : "队列为空 · 没有匹配的 Job"}
                   </td>
                 </tr>
@@ -414,31 +366,31 @@ export function JobsPage() {
                       if (!(event.target instanceof Element) || !event.target.closest(".run-actions")) openJob(j.id);
                     }}
                   >
-                    <td className={tdCls}>
+                    <td className={`${tdCls} whitespace-nowrap`}>
                       <StatusBadge status={j.status} />
                       {j.error && (
                         <div
-                          className="mt-0.5 max-w-full truncate font-mono text-[12px] text-red-400"
+                          className="mt-0.5 max-w-[180px] truncate font-mono text-[12px] text-red-400"
                           title={j.error}
                         >
                           {j.error}
                         </div>
                       )}
                     </td>
-                    <td className={`${tdCls} font-mono text-[13px]`}>
+                    <td className={`${tdCls} whitespace-nowrap font-mono text-[13px]`}>
                       <button type="button" className="text-left hover:text-acc-400" onClick={(event) => { event.stopPropagation(); openJob(j.id); }}>
                         <span className="block">{j.type}</span>
-                        {j.role_name && (
+                        {j.role_name && j.role_name !== j.type && (
                           <span className="mt-0.5 block truncate font-mono text-[11px] text-zinc-600" title={j.role_name}>
                             {j.role_name}
                           </span>
                         )}
                       </button>
                     </td>
-                    <td className={`${tdCls} font-mono text-[12px] text-zinc-300`}>
+                    <td className={`${tdCls} whitespace-nowrap font-mono text-[12px] text-zinc-300`}>
                       <CliBadge cli={j.agent_cli} />
                     </td>
-                    <td className={`${tdCls} max-w-[160px] font-mono text-[12px] text-zinc-300`}>
+                    <td className={`${tdCls} max-w-[190px] font-mono text-[12px] text-zinc-300`}>
                       {j.model ? (
                         <span className="block truncate" title={j.model}>
                           {j.model}
@@ -457,7 +409,7 @@ export function JobsPage() {
                         </div>
                       )}
                     </td>
-                    <td className={tdCls}>
+                    <td className={`${tdCls} max-w-[140px] truncate`}>
                       <Link
                         to={`/projects/${j.project_id}/tasks`}
                         className="text-zinc-300 hover:text-acc-400"
@@ -466,7 +418,7 @@ export function JobsPage() {
                         {j.project_name ?? j.project_id.slice(0, 8)}
                       </Link>
                     </td>
-                    <td className={`${tdCls} max-w-[180px]`}>
+                    <td className={`${tdCls} min-w-[180px] max-w-[260px]`}>
                       {j.canvas_id ? (
                         <Link
                           to={`/projects/${j.project_id}/tasks/${j.canvas_id}`}
@@ -479,16 +431,16 @@ export function JobsPage() {
                         <span className="text-zinc-600">—</span>
                       )}
                     </td>
-                    <td className={`${tdCls} font-mono text-[13px] text-zinc-500`}>
+                    <td className={`${tdCls} whitespace-nowrap font-mono text-[12px] text-zinc-500`}>
                       {formatTime(j.started_at)}
                     </td>
                     <td
-                      className={`${tdCls} font-mono text-[13px] text-zinc-500`}
+                      className={`${tdCls} whitespace-nowrap font-mono text-[12px] text-zinc-500`}
                       title={formatTime(j.created_at)}
                     >
                       {relativeTime(j.created_at)}
                     </td>
-                    <td className={tdCls}>
+                    <td className={`${tdCls} whitespace-nowrap`}>
                       {runActions(j)}
                     </td>
                   </tr>
@@ -499,108 +451,56 @@ export function JobsPage() {
         </DataTable>
       </div>
 
-      {/* 移动端筛选 */}
+      {/* 移动端：单列卡片，避免 grid auto-column 撑宽视口 */}
       <div className="md:hidden">
-        <div className="surface-shell mb-3">
-          <div className="surface-core grid grid-cols-2 gap-2 p-3">
-            <SearchableMultiSelect
-              value={statusFilter}
-              onChange={(values) => setParam("status", values)}
-              options={STATUSES.map((value) => ({ value, label: value }))}
-              placeholder="全部状态"
-              className="w-full [&>button]:min-w-0 [&>button]:w-full"
-              ariaLabel="状态"
-            />
-            <SearchableMultiSelect
-              value={typeFilter}
-              onChange={(values) => setParam("type", values)}
-              options={typeOptions.map((value) => ({ value, label: value }))}
-              placeholder="全部类型"
-              className="w-full [&>button]:min-w-0 [&>button]:w-full"
-              ariaLabel="类型"
-            />
-            <SearchableMultiSelect
-              value={cliFilter}
-              onChange={(values) => setParam("cli", values)}
-              options={cliFilterOptions}
-              placeholder="全部 CLI"
-              className="w-full [&>button]:min-w-0 [&>button]:w-full"
-              ariaLabel="CLI 工具"
-              optionIcon={value => <CliIcon cli={value} />}
-            />
-            <SearchableMultiSelect
-              value={modelFilter}
-              onChange={(values) => setParam("model", values)}
-              options={modelOptions.map((value) => ({ value, label: value }))}
-              placeholder="全部模型"
-              className="w-full [&>button]:min-w-0 [&>button]:w-full"
-              ariaLabel="模型"
-            />
-            <SearchableMultiSelect
-              value={projectFilter}
-              onChange={(values) => setParam("project", values)}
-              options={projectOptions.map((project) => ({ value: project.id, label: project.name }))}
-              placeholder="全部项目"
-              className="w-full [&>button]:min-w-0 [&>button]:w-full"
-              ariaLabel="项目"
-            />
-            <SearchableMultiSelect
-              value={canvasFilter}
-              onChange={(values) => setParam("canvas", values)}
-              options={canvasOptions.map((canvas) => ({ value: canvas.id, label: canvas.title }))}
-              placeholder="全部画布"
-              className="w-full [&>button]:min-w-0 [&>button]:w-full"
-              ariaLabel="任务画布"
-            />
-          </div>
-        </div>
         {visible.length === 0 ? (
           <EmptyState
             title={rows.length ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}）` : "队列为空"}
             hint={rows.length ? "调整上方筛选条件，或清除筛选查看全量" : "没有 Job"}
           />
         ) : (
-          <div className="grid gap-3">
+          <div className="grid grid-cols-1 gap-3">
             {visible.map((j) => (
-              <article key={j.id} className={`surface-shell${selectedJob === j.id ? " is-selected" : ""}`}>
+              <article key={j.id} className={`surface-shell min-w-0${selectedJob === j.id ? " is-selected" : ""}`}>
                 <div className="surface-core p-4">
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <span className="font-mono text-[9px] uppercase tracking-[.14em] text-zinc-600">
+                    <div className="min-w-0 flex-1">
+                      <span className="block truncate font-mono text-[10px] uppercase tracking-[.12em] text-zinc-600">
                         {j.type}
-                        {j.role_name ? ` · ${j.role_name}` : ""}
+                        {j.role_name && j.role_name !== j.type ? ` · ${j.role_name}` : ""}
                       </span>
                       <button
                         type="button"
                         onClick={() => openJob(j.id)}
-                        className="mt-2 block truncate text-left text-[14px] font-medium text-zinc-100 hover:text-acc-400"
+                        className="mt-1.5 block max-w-full break-words text-left text-[14px] font-medium leading-6 text-zinc-100 hover:text-acc-400"
                       >
                         {j.canvas_title ?? j.project_name ?? j.id.slice(0, 8)}
                       </button>
-                      <p className="mt-1 font-mono text-[10px] text-zinc-500">
-                        <><CliBadge cli={j.agent_cli} /> · {j.model ?? "模型未冻结"}</>
-                      </p>
-                      <p className="mt-1 text-[10px] text-zinc-600">
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-zinc-500">
+                        <CliBadge cli={j.agent_cli} />
+                        <span className="min-w-0 truncate">{j.model ?? "模型未冻结"}</span>
+                      </div>
+                      <p className="mt-1 truncate text-[11px] text-zinc-600">
                         {j.project_name} · {relativeTime(j.created_at)}
                       </p>
                     </div>
-                    <StatusBadge status={j.status} />
+                    <div className="shrink-0"><StatusBadge status={j.status} /></div>
                   </div>
                   {j.error && (
-                    <p className="mt-3 line-clamp-2 rounded-xl bg-red-400/[.05] px-3 py-2 font-mono text-[9px] leading-4 text-red-300">
+                    <p className="mt-3 line-clamp-2 break-words rounded-xl bg-red-400/[.05] px-3 py-2 font-mono text-[10px] leading-4 text-red-300">
                       {j.error}
                     </p>
                   )}
-                  <div className="mt-4 flex items-center gap-2 border-t border-white/[.045] pt-3">
+                  <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[.045] pt-3">
                     <button
                       type="button"
                       onClick={() => openJob(j.id)}
-                      className="secondary-button min-h-8 px-3 py-1 text-[10px]"
+                      className="secondary-button min-h-8 px-3 py-1 text-[11px]"
                     >
                       详情
                     </button>
                     {runActions(j)}
-                    <span className="ml-auto font-mono text-[8px] text-zinc-700">
+                    <span className="ml-auto font-mono text-[10px] text-zinc-600">
                       {formatTime(j.started_at)}
                     </span>
                   </div>

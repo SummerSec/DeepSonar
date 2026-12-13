@@ -41,22 +41,22 @@ export function TaskWorkbenchHeader({
   actions?: ReactNode;
 }) {
   return (
-    <div className="task-workbench-header mx-3 mt-3 flex min-h-14 shrink-0 flex-wrap items-start gap-3 rounded-[20px] bg-white/[.03] px-3 py-2 ring-1 ring-white/[.06] sm:items-center">
+    <div className="task-workbench-header mx-3 mt-3 flex min-h-14 shrink-0 flex-wrap items-start gap-2 rounded-[20px] bg-white/[.03] px-3 py-2 ring-1 ring-white/[.06] sm:items-center sm:gap-3">
       <Link
         to={`/projects/${projectId}/tasks`}
-        className="order-1 flex items-center gap-1.5 rounded-full theme-surface px-3 py-2 text-[10px] text-zinc-500 transition-colors hover:bg-[var(--surface-tint-strong)] hover:text-zinc-200 sm:order-none"
+        className="order-1 flex items-center gap-1.5 rounded-full theme-surface px-3 py-1.5 text-[10px] text-zinc-500 transition-colors hover:bg-[var(--surface-tint-strong)] hover:text-zinc-200 sm:order-none sm:py-2"
       >
         <ArrowLeft size={14} weight="light" /> 任务列表
       </Link>
       <div className="order-3 min-w-0 w-full flex-none sm:order-none sm:w-auto sm:flex-1">
         <span className="block break-words text-[13px] font-medium text-zinc-200 sm:truncate">{title}</span>
-        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2">
+        <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5 sm:mt-2 sm:gap-2">
           <StatusChip label="执行" value={statusLines.execution.label} />
           <StatusChip label="认知" value={statusLines.cognition.label} />
           <StatusChip label="交付" value={statusLines.delivery.label} />
           {findingProtocol && (
             <span
-              className="task-workbench-chip inline-flex min-w-0 max-w-full items-center break-words rounded-full px-2 py-0.5 font-mono text-[9px] leading-relaxed text-[var(--accent)]"
+              className="task-workbench-chip inline-flex min-w-0 max-w-full items-center break-words rounded-full px-2 py-0.5 font-mono text-[9px] leading-snug text-[var(--accent)]"
               title={`允许 ${findingProtocol.allowed_profiles.join(", ")}`}
             >
               Finding 协议：{findingProtocol.display_name} · {findingProtocol.source === "task" ? "任务配置" : findingProtocol.source === "project" ? "继承项目" : "继承全局"}
@@ -83,7 +83,7 @@ export function TaskWorkbenchHeader({
           <span className="mt-1 block font-mono text-[10px] text-zinc-600">状态加载中…</span>
         )}
         {createdAt && (
-          <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[9px] text-zinc-600 sm:grid-cols-4">
+          <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[9px] text-zinc-600 sm:mt-2 sm:grid-cols-4 sm:gap-x-4">
             <LifecycleDatum label="创建" value={formatDate(createdAt)} title={formatTime(createdAt)} />
             <LifecycleDatum label="开始执行" value={startExecValue} title={startExecTitle} active={Boolean(startedAt) && lifecycleActive} />
             <LifecycleDatum
