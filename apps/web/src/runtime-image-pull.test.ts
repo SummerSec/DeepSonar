@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  evaluatePullTaskCatalogAlignment,
   formatPullElapsed,
   isRegistryChannelSwitchLocked,
   isRuntimeImagePullBusyError,
@@ -16,6 +17,7 @@ import {
   registryChannelDeferredNotice,
   registryChannelSelectValue,
   shouldKeepPollingPullStatus,
+  shouldRefreshRegistryAfterPullUpdate,
   shortImageRef,
 } from "./runtime-image-pull";
 
@@ -135,4 +137,84 @@ test("failed pull headline exposes succeeded/failed/total counts", () => {
     failed: 1,
     items: [],
   }), "拉取完成：成功 12 / 失败 1 / 共 13");
+});
+
+test("historical succeeded pull with old digests is flagged stale against current registry status", () => {
+  const oldA = `sha256:${"1".repeat(64)}`;
+  const oldB = `sha256:${"2".repeat(64)}`;
+  const newA = `sha256:${"a".repeat(64)}`;
+  const newB = `sha256:${"b".repeat(64)}`;
+
+  const alignment = evaluatePullTaskCatalogAlignment(
+    {
+      status: "succeeded",
+      items: [
+        { image_key: "deepsonar-base", image_ref: `ghcr.io/summersec/deepsonar-base@${oldA}`, target_digest: oldA, status: "succeeded", error: null },
+        { image_key: "deepsonar-reverse", image_ref: `ghcr.io/summersec/deepsonar-reverse@${oldB}`, target_digest: oldB, status: "succeeded", error: null },
+      ],
+    },
+    [
+      { image_key: "deepsonar-base", immutable_ref: `ghcr.io/summersec/deepsonar-base@${newA}`, readiness: "ready" },
+      { image_key: "deepsonar-reverse", immutable_ref: `ghcr.io/summersec/deepsonar-reverse@${newB}`, readiness: "unavailable" },
+    ],
+  );
+  assert.equal(alignment.isStaleForCurrentCatalog, true);
+  assert.equal(alignment.outdatedItemCount, 2);
+  assert.equal(alignment.unpulledCurrentCount, 1);
+  assert.equal(alignment.outdatedByKey.has("deepsonar-reverse"), true);
+
+  const fresh = evaluatePullTaskCatalogAlignment(
+    {
+      status: "succeeded",
+      items: [
+        { image_key: "deepsonar-base", image_ref: `ghcr.io/summersec/deepsonar-base@${newA}`, target_digest: newA, status: "succeeded", error: null },
+      ],
+    },
+    [
+      { image_key: "deepsonar-base", immutable_ref: `ghcr.io/summersec/deepsonar-base@${newA}`, readiness: "ready" },
+    ],
+  );
+  assert.equal(fresh.isStaleForCurrentCatalog, false);
+  assert.equal(fresh.outdatedItemCount, 0);
+
+  const running = evaluatePullTaskCatalogAlignment(
+    {
+      status: "running",
+      items: [
+        { image_key: "deepsonar-base", image_ref: `ghcr.io/summersec/deepsonar-base@${oldA}`, target_digest: oldA, status: "succeeded", error: null },
+      ],
+    },
+    [
+      { image_key: "deepsonar-base", immutable_ref: `ghcr.io/summersec/deepsonar-base@${newA}`, readiness: "preparing" },
+    ],
+  );
+  assert.equal(running.isStaleForCurrentCatalog, false);
+});
+
+test("registry image_status refreshes when active pull progresses or finishes", () => {
+  assert.equal(
+    shouldRefreshRegistryAfterPullUpdate(
+      { taskId: "t1", status: "running", completed: 1 },
+      { task_id: "t1", status: "running", completed: 2 },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldRefreshRegistryAfterPullUpdate(
+      { taskId: "t1", status: "running", completed: 2 },
+      { task_id: "t1", status: "succeeded", completed: 2 },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldRefreshRegistryAfterPullUpdate(
+      { taskId: "t1", status: "succeeded", completed: 2 },
+      { task_id: "t1", status: "succeeded", completed: 2 },
+    ),
+    false,
+  );
+
+  const page = readFileSync(new URL("./pages/RuntimeImagesPage.tsx", import.meta.url), "utf8");
+  assert.match(page, /evaluatePullTaskCatalogAlignment/);
+  assert.match(page, /shouldRefreshRegistryAfterPullUpdate/);
 });
