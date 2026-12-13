@@ -426,122 +426,86 @@ const OFFICIAL_BUILTIN_REPO_URL = "https://github.com/SummerSec/DeepSonar.git";
 const OFFICIAL_SKILLS_SOURCE_NAME = "DeepSonar-Skills";
 const OFFICIAL_SKILLS_REPO_URL = "https://github.com/SummerSec/DeepSonar-Skills.git";
 const OFFICIAL_SKILLS_BRANCH = "main";
-const OFFICIAL_SKILLS_CANONICAL_IDENTITY = "https://github.com/summersec/deepsonar-skills\nmain";
 
-/** 判定 (repo_url, branch) 是否与 DeepSonar-Skills.git main 的规范身份一致（纯函数，避免引入 db.ts）。 */
-export function isDeepSonarSkillsCanonicalSource(repoUrl: unknown, branch: unknown): boolean {
-  if (typeof repoUrl !== "string" || typeof branch !== "string") return false;
-  try {
-    const url = new URL(repoUrl.trim());
-    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return false;
-    let pathname = url.pathname.replace(/\/+$/, "");
-    if (url.hostname === "github.com") pathname = pathname.replace(/\.git$/i, "").toLowerCase();
-    const ref = branch.replace(/^refs\/heads\//, "");
-    return `${url.origin}${pathname}\n${ref}` === OFFICIAL_SKILLS_CANONICAL_IDENTITY;
-  } catch {
-    return false;
-  }
-}
-
-/** #1569: decouple legacy f150... builtin official catalog identity from DeepSonar-Skills.git during rebuild without changing trust/enabled/deletion state. */
-export function officialSkillSourceIdentityBackfillSql(): string {
-  return `UPDATE skill_sources
-SET name = CASE WHEN name = 'DeepSonar-Skills' AND NOT EXISTS (SELECT 1 FROM skill_sources s2 WHERE s2.name = 'DeepSonar-Builtin' AND s2.id <> skill_sources.id) THEN 'DeepSonar-Builtin' ELSE name END,
-    repo_url = '${OFFICIAL_BUILTIN_REPO_URL}'
-WHERE id = '${OFFICIAL_SKILL_SOURCE_ID}' AND repo_url = '${OFFICIAL_SKILLS_REPO_URL}' AND branch = '${OFFICIAL_SKILLS_BRANCH}'
-RETURNING id, trust_status, enabled;`;
-}
-
-/** 将旧内置源（f150...）上的项目级停用记录同步复制到新拆分的 DeepSonar-Skills（f250...）源。 */
-export function officialSkillsSourceProjectDisableCopySql(): string {
-  return `INSERT INTO project_skill_sources (project_id, skill_source_id, enabled)
-SELECT project_id, '${DEEPSONAR_SKILLS_SOURCE_ID}', false
-FROM project_skill_sources
-WHERE skill_source_id = '${OFFICIAL_SKILL_SOURCE_ID}' AND enabled = false
-ON CONFLICT (project_id, skill_source_id) DO NOTHING;`;
-}
-
-/** 推导拆分后 DeepSonar-Skills 源的信任、启用与自动更新配置，不重新打开管理员停用或隔离的源。 */
-export function resolveSplitDeepSonarSkillsSeed(legacy: {
-  trust_status: unknown;
-  enabled: unknown;
-}): { trust_status: "trusted" | "disabled" | "quarantined"; enabled: boolean; auto_update: "on" | "default" } {
-  const trust_status =
-    legacy.trust_status === "trusted" || legacy.trust_status === "disabled" || legacy.trust_status === "quarantined"
-      ? legacy.trust_status
-      : "disabled";
-  const enabled = trust_status === "trusted" && legacy.enabled === true;
-  return { trust_status, enabled, auto_update: enabled ? "on" : "default" };
-}
+/** 与 registration.ts canonicalSkillSourceIdentity 对齐的 DeepSonar-Skills.git 规范地址匹配式。 */
+export const OFFICIAL_SKILLS_CANONICAL_URL_PATTERN =
+  "^https://github\\.com(?::443)?/summersec/deepsonar-skills(?:\\.git)?/*$";
 
 /**
- * #1569 旧库升级补建：重建拷贝旧表会覆盖 schema 89 的双官方源种子。
- * 仅当本次重建确实将旧内置源（f150...）从 DeepSonar-Skills.git 解耦为 DeepSonar.git 时，
- * 才原子补建独立业务源 DeepSonar-Skills（f250...）并继承平台与项目级停用状态；
- * 已删除旧内置源或已完成解耦（schema >= 89）的库不会复活任何已删源。
+ * #1569 旧库升级补建：单条原子 DO 块内完成旧内置源解耦与独立业务源补建（不发额外 COMMIT，保持 #1002 ACL 发布事务边界）。
+ * 仅当本次重建实际将 f150... 从 DeepSonar-Skills.git 改指向 DeepSonar.git 时才补建 f250...，
+ * 继承平台信任/启用状态并复制 project_skill_sources 的停用行；已删源、已完成解耦或存在同 ID/同名/同规范地址冲突时跳过。
  */
-export async function backfillOfficialSkillSources(db: MigrationConnection): Promise<{
-  decoupledBuiltin: boolean;
-  insertedSkillsSource: boolean;
-}> {
-  await db.unsafe("BEGIN");
-  try {
-    const decoupled = (await db.unsafe(officialSkillSourceIdentityBackfillSql())) as Array<{
-      id: string;
-      trust_status: unknown;
-      enabled: unknown;
-    }>;
-    const legacy = Array.isArray(decoupled) ? decoupled[0] : undefined;
-    if (!legacy) {
-      await db.unsafe("COMMIT");
-      return { decoupledBuiltin: false, insertedSkillsSource: false };
-    }
+export function officialSkillSourceIdentityBackfillSql(): string {
+  return `DO $$
+DECLARE
+  legacy_trust text;
+  legacy_enabled boolean;
+  inherited_trust text;
+  inherited_enabled boolean;
+  inherited_auto_update text;
+  inserted_id uuid;
+BEGIN
+  UPDATE skill_sources
+  SET name = CASE
+        WHEN name = '${OFFICIAL_SKILLS_SOURCE_NAME}'
+         AND NOT EXISTS (
+           SELECT 1 FROM skill_sources s2
+           WHERE s2.name = 'DeepSonar-Builtin' AND s2.id <> skill_sources.id
+         )
+        THEN 'DeepSonar-Builtin'
+        ELSE name
+      END,
+      repo_url = '${OFFICIAL_BUILTIN_REPO_URL}'
+  WHERE id = '${OFFICIAL_SKILL_SOURCE_ID}'
+    AND repo_url = '${OFFICIAL_SKILLS_REPO_URL}'
+    AND branch = '${OFFICIAL_SKILLS_BRANCH}'
+  RETURNING trust_status, enabled INTO legacy_trust, legacy_enabled;
 
-    const existing = await db<{ id: string; name: string; repo_url: string; branch: string }>`
-      SELECT id, name, repo_url, branch FROM skill_sources
-    `;
-    const conflict = existing.some(
-      (row) =>
-        String(row.id).toLowerCase() === DEEPSONAR_SKILLS_SOURCE_ID
-        || row.name === OFFICIAL_SKILLS_SOURCE_NAME
-        || isDeepSonarSkillsCanonicalSource(row.repo_url, row.branch),
-    );
-    if (conflict) {
-      await db.unsafe("COMMIT");
-      return { decoupledBuiltin: true, insertedSkillsSource: false };
-    }
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
 
-    const seed = resolveSplitDeepSonarSkillsSeed(legacy);
-    const inserted = await db<{ id: string }>`
-      INSERT INTO skill_sources (id, name, repo_url, branch, trust_status, enabled, auto_update)
-      VALUES (
-        ${DEEPSONAR_SKILLS_SOURCE_ID},
-        ${OFFICIAL_SKILLS_SOURCE_NAME},
-        ${OFFICIAL_SKILLS_REPO_URL},
-        ${OFFICIAL_SKILLS_BRANCH},
-        ${seed.trust_status},
-        ${seed.enabled},
-        ${seed.auto_update}
-      )
-      ON CONFLICT DO NOTHING
-      RETURNING id
-    `;
-    if (inserted.length > 0) {
-      await db.unsafe(officialSkillsSourceProjectDisableCopySql());
-    }
-    await db.unsafe("COMMIT");
-    return { decoupledBuiltin: true, insertedSkillsSource: inserted.length > 0 };
-  } catch (error) {
-    try {
-      await db.unsafe("ROLLBACK");
-    } catch (rollbackError) {
-      throw new AggregateError(
-        [error, rollbackError],
-        "official skill source backfill failed and its transaction could not be rolled back",
-      );
-    }
-    throw error;
-  }
+  IF EXISTS (
+    SELECT 1 FROM skill_sources s
+    WHERE s.id = '${DEEPSONAR_SKILLS_SOURCE_ID}'
+       OR s.name = '${OFFICIAL_SKILLS_SOURCE_NAME}'
+       OR (
+         lower(regexp_replace(s.repo_url, '^\\s+|\\s+$', '', 'g')) ~ '${OFFICIAL_SKILLS_CANONICAL_URL_PATTERN}'
+         AND regexp_replace(s.branch, '^refs/heads/', '') = '${OFFICIAL_SKILLS_BRANCH}'
+       )
+  ) THEN
+    RETURN;
+  END IF;
+
+  inherited_trust := CASE
+    WHEN legacy_trust IN ('trusted', 'disabled', 'quarantined') THEN legacy_trust
+    ELSE 'disabled'
+  END;
+  inherited_enabled := (inherited_trust = 'trusted' AND legacy_enabled IS TRUE);
+  inherited_auto_update := CASE WHEN inherited_enabled THEN 'on' ELSE 'default' END;
+
+  INSERT INTO skill_sources (id, name, repo_url, branch, trust_status, enabled, auto_update)
+  VALUES (
+    '${DEEPSONAR_SKILLS_SOURCE_ID}',
+    '${OFFICIAL_SKILLS_SOURCE_NAME}',
+    '${OFFICIAL_SKILLS_REPO_URL}',
+    '${OFFICIAL_SKILLS_BRANCH}',
+    inherited_trust,
+    inherited_enabled,
+    inherited_auto_update
+  )
+  ON CONFLICT DO NOTHING
+  RETURNING id INTO inserted_id;
+
+  IF inserted_id IS NOT NULL THEN
+    INSERT INTO project_skill_sources (project_id, skill_source_id, enabled)
+    SELECT project_id, '${DEEPSONAR_SKILLS_SOURCE_ID}', false
+    FROM project_skill_sources
+    WHERE skill_source_id = '${OFFICIAL_SKILL_SOURCE_ID}' AND enabled = false
+    ON CONFLICT (project_id, skill_source_id) DO NOTHING;
+  END IF;
+END $$;`;
 }
 
 async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): Promise<void> {
@@ -555,7 +519,7 @@ async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): 
     await db.unsafe(statement);
   }
   await db.unsafe(roleConfigModuleBackfillSql(schemaSql));
-  await backfillOfficialSkillSources(db);
+  await db.unsafe(officialSkillSourceIdentityBackfillSql());
 }
 
 async function movePublicTablesToStaging(db: MigrationConnection): Promise<string[]> {
