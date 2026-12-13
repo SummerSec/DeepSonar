@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CanvasData, CanvasNode } from "../api";
 import {
   elkLayout,
@@ -23,8 +23,10 @@ export function useCanvasLayout({
     positions: Map<string, { x: number; y: number }>;
     edgePoints: Map<string, LayoutPoint[]>;
   } | null>(null);
+  const requestSeqRef = useRef(0);
 
   const resetLayout = useCallback(() => {
+    requestSeqRef.current += 1;
     setElkResult(null);
   }, []);
 
@@ -48,9 +50,10 @@ export function useCanvasLayout({
     };
   }, [data, displayIds, layoutKey, primaryLayoutEdges]);
 
-  // elkjs：对小型当前展示子图重算最优分层布局。超过阈值跳过 ELK，用列布局兜底，
+  // elkjs：在单例 Web Worker 中对当前展示子图重算最优分层布局。超过阈值跳过 ELK，用列布局兜底，
   // 不再使用服务端默认 (0,0) 叠在一起。
   useEffect(() => {
+    const seq = ++requestSeqRef.current;
     if (layoutSubgraph.nodes.length === 0 || layoutSubgraph.nodes.length > elkNodeThreshold) {
       setElkResult(null);
       return;
@@ -60,10 +63,14 @@ export function useCanvasLayout({
     const { nodes: layoutN, edges: layoutE } = layoutSubgraph;
     elkLayout(layoutN, layoutE)
       .then((m) => {
-        if (alive) setElkResult({ key: layoutKey, positions: m.positions, edgePoints: m.edgePoints });
+        if (alive && requestSeqRef.current === seq) {
+          setElkResult({ key: layoutKey, positions: m.positions, edgePoints: m.edgePoints });
+        }
       })
       .catch(() => {
-        if (alive) setElkResult({ key: layoutKey, positions: new Map(), edgePoints: new Map() });
+        if (alive && requestSeqRef.current === seq) {
+          setElkResult({ key: layoutKey, positions: new Map(), edgePoints: new Map() });
+        }
       });
     return () => {
       alive = false;
