@@ -8,10 +8,12 @@ import {
   ownedSequenceResetSql,
   ownedSequenceSetvalIsCalled,
 } from "./owned-sequences.js";
+import { LEFTOVER_AGENT_CLIS } from "@deepsonar/shared-types";
 import {
   buildCopyInsertSql,
   CATALOG_TABLES,
   intersectColumns,
+  legacyCredentialModelCatalogBackfillSql,
   OFFICIAL_SKILLS_CANONICAL_URL_PATTERN,
   officialCatalogBackfillSql,
   officialSkillSourceIdentityBackfillSql,
@@ -355,4 +357,16 @@ test("#1589 legacy plan_objective backfill runs as one atomic DO block without e
     assert.ok(sql.includes(`'${key}'`), `backfill predicate must check pre-v91 key ${key}`);
   }
   assert.match(sql, /-\s*ARRAY\[[^\]]+\]\)\s*=\s*'\{\}'::jsonb/);
+});
+
+test("#1598 legacy credential model_catalog_json backfill strips retired CLIs without extra COMMIT or widening empty arrays", () => {
+  const sql = legacyCredentialModelCatalogBackfillSql();
+  assert.match(sql, /^UPDATE credentials c\b/);
+  assert.doesNotMatch(sql, /\bCOMMIT\b/i, "must stay within rebuild transaction boundary");
+  for (const retired of LEFTOVER_AGENT_CLIS) {
+    assert.ok(sql.includes(`'${retired}'`), `backfill SQL must strip retired CLI ${retired}`);
+  }
+  assert.match(sql, /'\{\s*compatible_agent_clis\s*\}'/);
+  assert.match(sql, /'\[\]'::jsonb/);
+  assert.doesNotMatch(sql, /\["pi",\s*"dsh"\]/, "retired-only entries must normalize to [], never all CLIs");
 });
