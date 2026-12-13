@@ -138,29 +138,52 @@ if (!testDatabaseUrl) {
       const tokenA = await createToken("proj-a-reader", ["projects:read", "projects:write", "tasks:read"], projectA);
       const tokenB = await createToken("proj-b-reader", ["projects:read", "tasks:read"], projectB);
 
-      // 1. Policy update: registering scope without allow_tls_decryption keeps decryption off; audit logged.
+      // 1. Default policy (#1567): new project defaults to enabled + TLS decryption on; can opt out per project; audit logged.
+      const defaultGet = await app.inject({
+        method: "GET",
+        url: `/projects/${projectA}/traffic-audit-policy`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(defaultGet.statusCode, 200);
+      assert.equal(defaultGet.json().enabled, true);
+      assert.equal(defaultGet.json().allow_tls_decryption, true);
+
+      // Opting out of TLS decryption keeps traffic audit enabled (metadata_only)
       const policyPatch1 = await app.inject({
         method: "PATCH",
         url: `/projects/${projectA}/traffic-audit-policy`,
         headers: { authorization: tokenA.header },
         payload: {
-          enabled: true,
+          allow_tls_decryption: false,
           authorized_scope: { environment_label: "lab-isolated", targets: ["127.0.0.1"] },
           retention_days: 7,
           max_bytes_per_attempt: 4096,
         },
       });
       assert.equal(policyPatch1.statusCode, 200);
+      assert.equal(policyPatch1.json().enabled, true);
       assert.equal(policyPatch1.json().allow_tls_decryption, false);
 
-      // Explicit TLS decryption consent
+      // Disabling traffic audit synchronously disables TLS decryption
+      const policyDisable = await app.inject({
+        method: "PATCH",
+        url: `/projects/${projectA}/traffic-audit-policy`,
+        headers: { authorization: tokenA.header },
+        payload: { enabled: false },
+      });
+      assert.equal(policyDisable.statusCode, 200);
+      assert.equal(policyDisable.json().enabled, false);
+      assert.equal(policyDisable.json().allow_tls_decryption, false);
+
+      // Re-enable traffic audit + TLS decryption
       const policyPatch2 = await app.inject({
         method: "PATCH",
         url: `/projects/${projectA}/traffic-audit-policy`,
         headers: { authorization: tokenA.header },
-        payload: { allow_tls_decryption: true },
+        payload: { enabled: true, allow_tls_decryption: true },
       });
       assert.equal(policyPatch2.statusCode, 200);
+      assert.equal(policyPatch2.json().enabled, true);
       assert.equal(policyPatch2.json().allow_tls_decryption, true);
 
       // 2. Real isolated HTTP traffic + concurrent Jobs + multi-Agent + retry + unknown attribution + platform cred firewall

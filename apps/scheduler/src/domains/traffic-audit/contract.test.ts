@@ -24,7 +24,11 @@ import {
   revokeTrafficAuditIngestToken,
   verifyTrafficAuditIngestToken,
 } from "./ingest-auth.js";
-import type { TrafficEvidenceSummary } from "./store.js";
+import {
+  defaultTrafficAuditPolicy,
+  freezeTrafficAuditPolicyForProject,
+  type TrafficEvidenceSummary,
+} from "./store.js";
 
 test("capture attachment follows the attempt directory, not the record count", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "ds-traffic-attach-"));
@@ -279,4 +283,20 @@ test("#1546 Phase 2 ingest token lease enforces per-attempt binding, attach trac
   assert.equal(parsed.dnsEvidence?.query_name, "api.target.local");
   assert.deepEqual(parsed.dnsEvidence?.answers, ["203.0.113.55"]);
   assert.equal(parsed.rawPayload?.kind, "dns");
+});
+
+test("#1567 default project traffic audit policy enables capture and TLS decryption only when egress is allowed", async () => {
+  const projectId = "11111111-1111-4111-8111-111111111111";
+  const policy = defaultTrafficAuditPolicy(projectId);
+  assert.equal(policy.enabled, true);
+  assert.equal(policy.allow_tls_decryption, true);
+
+  const emptyDb = (async () => []) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
+  const withEgress = await freezeTrafficAuditPolicyForProject(projectId, true, emptyDb);
+  assert.equal(withEgress.enabled, true);
+  assert.equal(withEgress.allow_tls_decryption, true);
+
+  const withoutEgress = await freezeTrafficAuditPolicyForProject(projectId, false, emptyDb);
+  assert.equal(withoutEgress.enabled, false);
+  assert.equal(withoutEgress.allow_tls_decryption, false);
 });

@@ -170,11 +170,11 @@ export interface TrafficQueryResult {
   facets: TrafficQueryFacets;
 }
 
-function defaultPolicy(projectId: string): TrafficAuditPolicy {
+export function defaultTrafficAuditPolicy(projectId: string): TrafficAuditPolicy {
   return {
     project_id: projectId,
-    enabled: false,
-    allow_tls_decryption: false,
+    enabled: true,
+    allow_tls_decryption: true,
     authorized_scope: {},
     retention_days: DEFAULT_RETENTION_DAYS,
     max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
@@ -185,7 +185,7 @@ function defaultPolicy(projectId: string): TrafficAuditPolicy {
 }
 
 function mapPolicyRow(projectId: string, row: Record<string, unknown> | undefined): TrafficAuditPolicy {
-  if (!row) return defaultPolicy(projectId);
+  if (!row) return defaultTrafficAuditPolicy(projectId);
   return {
     project_id: String(row.project_id),
     enabled: Boolean(row.enabled),
