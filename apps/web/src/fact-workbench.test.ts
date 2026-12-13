@@ -207,7 +207,7 @@ test("Fact API 与列表使用画布作用域、严格筛选和 keyset 游标", 
 });
 
 test("Canvas Fact 点击交给深链面板，不再同时打开通用 Sidebar", () => {
-  const canvas = source("CanvasView.tsx");
+  const canvas = `${source("CanvasView.tsx")}\n${source("canvas/useCanvasNavigation.ts")}`;
   assert.match(canvas, /found\?\.node_type === "fact" && onOpenFact/);
   assert.match(canvas, /clearSelected\(\);\s*onOpenFact\(found\.id\);\s*return;/s);
   assert.match(canvas, /onOpenFact\?: \(factId: string\) => void/);

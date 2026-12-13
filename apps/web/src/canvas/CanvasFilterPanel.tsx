@@ -1,4 +1,5 @@
-import { CaretDown, CaretUp, DownloadSimple, Eye, EyeSlash, Funnel, TreeStructure, X } from "@phosphor-icons/react";
+import type { RefObject } from "react";
+import { CaretDown, CaretUp, Crosshair, DownloadSimple, Eye, EyeSlash, Funnel, TreeStructure, X } from "@phosphor-icons/react";
 import { CANVAS_FILTER_TOGGLE_LABEL } from "../canvas-process-chrome";
 import type { TraceFocusMode } from "../finding-trace-focus";
 import {
@@ -10,6 +11,7 @@ import {
 } from "../graph-depth";
 import { SEMANTIC_STYLE } from "../nodes";
 import { SearchableMultiSelect } from "../SearchableSelect";
+import type { CanvasFilterDisplayMode } from "./canvas-navigation";
 
 export function CanvasFilterPanel({
   traceActive,
@@ -60,6 +62,10 @@ export function CanvasFilterPanel({
   onChangeStatusFilter,
   query,
   onChangeQuery,
+  searchInputRef,
+  filterDisplayMode,
+  onChangeFilterDisplayMode,
+  onStepSearchMatch,
   showContext,
   onChangeShowContext,
   onClearFilters,
@@ -114,6 +120,10 @@ export function CanvasFilterPanel({
   onChangeStatusFilter: (value: string[]) => void;
   query: string;
   onChangeQuery: (value: string) => void;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
+  filterDisplayMode: CanvasFilterDisplayMode;
+  onChangeFilterDisplayMode: (mode: CanvasFilterDisplayMode) => void;
+  onStepSearchMatch?: (delta: 1 | -1) => void;
   showContext: boolean;
   onChangeShowContext: (value: boolean) => void;
   onClearFilters: () => void;
@@ -339,23 +349,62 @@ export function CanvasFilterPanel({
               <label className="flex min-w-0 flex-col gap-1.5 font-mono text-[9px] uppercase tracking-[.14em] text-[var(--muted)]">
                 搜索
                 <input
+                  ref={searchInputRef}
                   aria-label="搜索画布节点"
                   value={query}
                   onChange={(e) => onChangeQuery(e.target.value)}
-                  placeholder="标题 / 角色 / 内容"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && filterDisplayMode === "locate" && onStepSearchMatch) {
+                      e.preventDefault();
+                      onStepSearchMatch(e.shiftKey ? -1 : 1);
+                    }
+                  }}
+                  placeholder="标题 / 角色 / 内容（Enter 跳转）"
                   className="theme-input-surface min-h-10 rounded-lg px-3 py-2 text-[12px] normal-case text-[var(--text)] ring-1 placeholder:text-[var(--muted)]"
                 />
               </label>
             </div>
-            <label className="mt-3 flex w-fit items-center gap-2 font-mono text-[10px] text-zinc-500">
-              <input
-                type="checkbox"
-                checked={showContext}
-                onChange={(e) => onChangeShowContext(e.target.checked)}
-                className="size-4 accent-emerald-500"
-              />{" "}
-              保留命中节点的一跳上下文与任务根（仍受深度限制）
-            </label>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <div className="inline-flex items-center gap-1 rounded-lg theme-surface p-0.5 ring-1">
+                <button
+                  type="button"
+                  onClick={() => onChangeFilterDisplayMode("locate")}
+                  aria-pressed={filterDisplayMode === "locate"}
+                  title="定位模式：高亮命中节点并飞跃定位，保持当前布局不动"
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono text-[10px] transition-colors ${
+                    filterDisplayMode === "locate"
+                      ? "bg-white/[.1] text-acc-300"
+                      : "text-[var(--muted)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  <Crosshair size={12} /> 定位高亮
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeFilterDisplayMode("isolate")}
+                  aria-pressed={filterDisplayMode === "isolate"}
+                  title="隔离模式：隐藏非命中节点并重新排版"
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono text-[10px] transition-colors ${
+                    filterDisplayMode === "isolate"
+                      ? "bg-white/[.1] text-acc-300"
+                      : "text-[var(--muted)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  <EyeSlash size={12} /> 仅看命中
+                </button>
+              </div>
+              {filterDisplayMode === "isolate" && (
+                <label className="flex w-fit items-center gap-2 font-mono text-[10px] text-zinc-500">
+                  <input
+                    type="checkbox"
+                    checked={showContext}
+                    onChange={(e) => onChangeShowContext(e.target.checked)}
+                    className="size-4 accent-emerald-500"
+                  />{" "}
+                  保留命中节点的一跳上下文与任务根（仍受深度限制）
+                </label>
+              )}
+            </div>
           </div>
         ) : (
           <div className="surface-core flex w-full items-stretch rounded-[16px]">

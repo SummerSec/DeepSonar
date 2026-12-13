@@ -16,6 +16,45 @@ export function searchableTextForNode(node: CanvasNode): string {
   return text;
 }
 
+export function matchCanvasNodeIds({
+  data,
+  depthReachable,
+  depths,
+  kindFilter,
+  severityFilter,
+  roleFilter,
+  statusFilter,
+  query,
+}: {
+  data: CanvasData;
+  depthReachable: ReadonlySet<string>;
+  depths: ReadonlyMap<string, number>;
+  kindFilter: readonly string[];
+  severityFilter: readonly string[];
+  roleFilter: readonly string[];
+  statusFilter: readonly string[];
+  query: string;
+}): string[] {
+  const needle = query.trim().toLowerCase();
+  const matched: CanvasNode[] = [];
+  for (const n of data.nodes) {
+    if (!depthReachable.has(n.id)) continue;
+    const role = String(n.body_json?.role ?? (n.node_type === "job" ? n.body_json?.type ?? "" : ""));
+    const severity = String(n.body_json?.severity ?? "");
+    if (
+      (kindFilter.length === 0 || kindFilter.includes(semanticNodeKind(n))) &&
+      (severityFilter.length === 0 || severityFilter.includes(severity)) &&
+      (roleFilter.length === 0 || roleFilter.includes(role)) &&
+      (statusFilter.length === 0 || statusFilter.includes(n.status ?? "")) &&
+      (!needle || searchableTextForNode(n).includes(needle))
+    ) {
+      matched.push(n);
+    }
+  }
+  matched.sort((a, b) => (depths.get(a.id) ?? 999) - (depths.get(b.id) ?? 999));
+  return matched.map((n) => n.id);
+}
+
 export function filterCanvasNodeIds({
   data,
   depthReachable,
@@ -37,22 +76,17 @@ export function filterCanvasNodeIds({
   query: string;
   showContext: boolean;
 }): { displayIds: Set<string>; matchedCount: number; renderTruncated: number } {
-  const needle = query.trim().toLowerCase();
   const matched = new Set(
-    data.nodes
-      .filter((n) => {
-        if (!depthReachable.has(n.id)) return false;
-        const role = String(n.body_json?.role ?? (n.node_type === "job" ? n.body_json?.type ?? "" : ""));
-        const severity = String(n.body_json?.severity ?? "");
-        return (
-          (kindFilter.length === 0 || kindFilter.includes(semanticNodeKind(n))) &&
-          (severityFilter.length === 0 || severityFilter.includes(severity)) &&
-          (roleFilter.length === 0 || roleFilter.includes(role)) &&
-          (statusFilter.length === 0 || statusFilter.includes(n.status ?? "")) &&
-          (!needle || searchableTextForNode(n).includes(needle))
-        );
-      })
-      .map((n) => n.id),
+    matchCanvasNodeIds({
+      data,
+      depthReachable,
+      depths,
+      kindFilter,
+      severityFilter,
+      roleFilter,
+      statusFilter,
+      query,
+    }),
   );
 
   const visible = new Set(matched);

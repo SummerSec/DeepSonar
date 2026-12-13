@@ -1172,6 +1172,117 @@ async function run() {
     );
 
     // -------------------------------------------------------------------------
+    // Scenario 1c: PR-4 mindmap navigation & locate-mode search without relayout
+    // -------------------------------------------------------------------------
+    const modeToggleResult = await cdp.evaluate(`(() => {
+      const btn = document.querySelector('button.canvas-input-mode-btn');
+      if (!btn) return null;
+      const before = btn.getAttribute('aria-pressed');
+      btn.click();
+      return { before };
+    })()`);
+    assert.equal(modeToggleResult?.before, "true", "Input mode must default to trackpad (aria-pressed=true)");
+    await waitFor(
+      async () =>
+        cdp.evaluate(`(() => {
+          const btn = document.querySelector('button.canvas-input-mode-btn');
+          return btn?.getAttribute('aria-pressed') === 'false' &&
+            localStorage.getItem('deepsonar:canvas-interaction-mode') === 'mouse';
+        })()`),
+      { timeoutMs: 3000, label: "input mode toggled to mouse and persisted" },
+    );
+    await cdp.evaluate(`document.querySelector('button.canvas-input-mode-btn')?.click()`);
+    await waitFor(
+      async () =>
+        cdp.evaluate(`document.querySelector('button.canvas-input-mode-btn')?.getAttribute('aria-pressed') === 'true'`),
+      { timeoutMs: 3000, label: "input mode toggled back to trackpad" },
+    );
+
+    // Click running attention capsule -> verifies lineage highlight & causal breadcrumb
+    const clickedRunning = await cdp.evaluate(`(() => {
+      const btn = Array.from(document.querySelectorAll('.canvas-nav-bar button'))
+        .find((el) => (el.textContent || '').includes('运行中'));
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    assert.equal(clickedRunning, true, "Running attention capsule must render for running nodes");
+
+    const lineageSnap = await waitFor(
+      async () =>
+        cdp.evaluate(`(() => {
+          const flow = document.querySelector('.react-flow');
+          const crumbs = Array.from(document.querySelectorAll('.canvas-breadcrumb button')).map((b) => b.textContent?.trim());
+          const hasLineage = Boolean(flow?.classList.contains('has-canvas-highlight') && document.querySelector('.react-flow__node.is-lineage'));
+          return crumbs.length >= 2 && hasLineage ? { crumbs, hasLineage } : null;
+        })()`),
+      { timeoutMs: 5000, label: "causal breadcrumb and lineage highlight after jumping to running node" },
+    );
+    assert.ok(lineageSnap.crumbs.length >= 2, "Breadcrumb must include root and target node");
+
+    // Record exact node CSS transforms before typing a locate-mode search query
+    const transformsBeforeSearch = await cdp.evaluate(`(() => {
+      const map = {};
+      for (const el of document.querySelectorAll('.react-flow__node')) {
+        map[el.getAttribute('data-id')] = el.style.transform;
+      }
+      return map;
+    })()`);
+
+    // Open filter dock and enter locate-mode search query "JWT"
+    await cdp.evaluate(`(() => {
+      const toggle = document.querySelector('button.canvas-filter-toggle');
+      if (toggle) toggle.click();
+    })()`);
+    await waitFor(
+      async () => cdp.evaluate(`Boolean(document.querySelector('input[aria-label="搜索画布节点"]'))`),
+      { timeoutMs: 3000, label: "search input visible after opening filter dock" },
+    );
+    await cdp.evaluate(`(() => {
+      const input = document.querySelector('input[aria-label="搜索画布节点"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'JWT');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+
+    const locateSnap = await waitFor(
+      async () =>
+        cdp.evaluate(`(() => {
+          const flow = document.querySelector('.react-flow');
+          const current = document.querySelector('.react-flow__node.is-search-current');
+          if (!flow?.classList.contains('has-search-locate') || !current) return null;
+          const transforms = {};
+          for (const el of document.querySelectorAll('.react-flow__node')) {
+            transforms[el.getAttribute('data-id')] = el.style.transform;
+          }
+          return { currentId: current.getAttribute('data-id'), transforms };
+        })()`),
+      { timeoutMs: 5000, label: "locate-mode search highlights node-fact-1 without relayout" },
+    );
+    assert.equal(locateSnap.currentId, "node-fact-1", "Locate search must highlight matching node-fact-1");
+    assert.deepEqual(
+      locateSnap.transforms,
+      transformsBeforeSearch,
+      "Locate-mode search must keep every node's layout coordinates unchanged",
+    );
+
+    // Clear locate filter and collapse filter dock before Scenario 2
+    await cdp.evaluate(`(() => {
+      const clearBtn = document.querySelector('button[aria-label="清除筛选定位"]');
+      if (clearBtn) clearBtn.click();
+      const closeBtn = Array.from(document.querySelectorAll('.canvas-filter-panel button'))
+        .find((el) => (el.textContent || '').includes('收起'));
+      if (closeBtn) closeBtn.click();
+    })()`);
+    await waitFor(
+      async () => cdp.evaluate(`!document.querySelector('.react-flow')?.classList.contains('has-search-locate')`),
+      { timeoutMs: 3000, label: "locate-mode highlight cleared before Scenario 2" },
+    );
+    console.log(
+      `[canvas-browser] Scenario 1c passed: trackpad toggle persisted, breadcrumb (${lineageSnap.crumbs.join(" > ")}) & lineage active, locate search preserved all node coordinates`,
+    );
+
+    // -------------------------------------------------------------------------
     // Scenario 2: Short viewport (height=320), both ledgers expanded + error banner
     // -------------------------------------------------------------------------
     // Force the next message poll to return 503 while retaining existing message items,
