@@ -1,18 +1,89 @@
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
-# Pin must be a multi-arch OCI index (linux/amd64 + linux/arm64). See #598.
+# Scheduler 生产镜像（#1581）：采用 multi-arch glibc 基础层（node:24-bookworm-slim）
+# 以原生内置 Lean 4 DeepSonar-Vulnology 验证内核，同时保持 linux/amd64 与 linux/arm64 一致。
+ARG SCHEDULER_NODE_BASE=node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+
+FROM ${SCHEDULER_NODE_BASE} AS vulnology-builder
+ARG TARGETARCH=amd64
+ARG LEAN_VERSION=4.19.0
+ARG VULNOLOGY_REPO=https://github.com/SummerSec/DeepSonar-Vulnology.git
+ARG VULNOLOGY_COMMIT=1f8d68d5a0f16b430812c69db8c63ad00ba630bff50b797305de4fc2c65e2dd4
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl git tar zstd \
+  && rm -rf /var/lib/apt/lists/* \
+  && arch="$TARGETARCH" \
+  && if [ "$arch" = "amd64" ]; then \
+       lean_file="lean-${LEAN_VERSION}-linux.tar.zst"; \
+       lean_sha="6fe3ce97a58f44e2b3567d455b994eacec5bfe9ae7774f2a573444480ba813fe"; \
+     elif [ "$arch" = "arm64" ]; then \
+       lean_file="lean-${LEAN_VERSION}-linux_aarch64.tar.zst"; \
+       lean_sha="f19136d56bc3a5dc9af21edc88e64256c192d3f42c3e872dbeb30e392d7ad206"; \
+     else echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1; fi \
+  && curl -fsSL -o /tmp/lean.tar.zst "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/${lean_file}" \
+  && echo "${lean_sha}  /tmp/lean.tar.zst" | sha256sum -c - \
+  && mkdir -p /opt/lean \
+  && tar --zstd -xf /tmp/lean.tar.zst --strip-components=1 -C /opt/lean \
+  && rm -f /tmp/lean.tar.zst
+
+# DeepSonar-Vulnology 使用 git object-format=sha256，必须通过 git clone 协商格式再固定到精确提交。
+RUN git clone --filter=blob:none "${VULNOLOGY_REPO}" /src/vulnology \
+  && cd /src/vulnology \
+  && git checkout --detach "${VULNOLOGY_COMMIT}" \
+  && PATH="/opt/lean/bin:${PATH}" lake build \
+  && PATH="/opt/lean/bin:${PATH}" lake build DeepSonarVulnology \
+  && mkdir -p /out/bin /out/lib/lean /out/lib/lean-sysroot/lib/lean/Init \
+  && install -m 0755 /src/vulnology/.lake/build/bin/deepsonar-vulnology /out/bin/deepsonar-vulnology \
+  && cp -a /src/vulnology/.lake/build/lib/lean/. /out/lib/lean/ \
+  && cp -a /opt/lean/lib/lean/Init.olean /out/lib/lean-sysroot/lib/lean/ \
+  && (cd /opt/lean/lib/lean/Init && find . -name '*.olean' -exec cp --parents {} /out/lib/lean-sysroot/lib/lean/Init/ \;) \
+  && mkdir -p /out/lib/lean-sysroot/lib \
+  && for lib in $(ldd /out/bin/deepsonar-vulnology | awk '{print $1}' | grep '\.so' || true); do \
+       for dir in /opt/lean/lib/lean /opt/lean/lib; do \
+         if [ -e "${dir}/${lib}" ]; then cp -a "${dir}/${lib}"* /out/lib/lean-sysroot/lib/; fi; \
+       done; \
+     done
+
+FROM ${SCHEDULER_NODE_BASE}
+# Pin must be a multi-arch OCI index (linux/amd64 + linux/arm64). See #598 & #1581.
 
 # kubectl is required when OPEN_SANDBOX_KUBERNETES=1 (Gateway ClusterIP bind + PVC seeder).
+# docker static CLI is required for OpenSandbox managed Docker cleanup and shared asset lifecycle.
 ARG TARGETARCH=amd64
 ARG KUBECTL_VERSION=v1.36.4
-RUN apk add --no-cache ca-certificates git docker-cli wget \
+ARG DOCKER_CLI_VERSION=28.1.1
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl git tar \
+  && rm -rf /var/lib/apt/lists/* \
   && arch="$TARGETARCH" \
-  && if [ "$arch" = "amd64" ]; then sha=8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a; \
-     elif [ "$arch" = "arm64" ]; then sha=0ecf44450ee6063bf19dd166a103ee6df4a9034455c2abce626e6eea657d73fb; \
+  && if [ "$arch" = "amd64" ]; then \
+       sha="8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a"; \
+       docker_arch="x86_64"; \
+       docker_sha="ff34bd799b5e4c3738a3b1a383cf4067c672add48c7203fcd003fcb0aacebc94"; \
+     elif [ "$arch" = "arm64" ]; then \
+       sha="0ecf44450ee6063bf19dd166a103ee6df4a9034455c2abce626e6eea657d73fb"; \
+       docker_arch="aarch64"; \
+       docker_sha="836bbaea204251922ec4dc79dbe81e323ccedaa726efc01f62683f547d721871"; \
      else echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1; fi \
-  && wget -q -O /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl" \
+  && curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl" \
   && echo "${sha}  /usr/local/bin/kubectl" | sha256sum -c - \
   && chmod +x /usr/local/bin/kubectl \
+  && curl -fsSL -o /tmp/docker.tgz "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_CLI_VERSION}.tgz" \
+  && echo "${docker_sha}  /tmp/docker.tgz" | sha256sum -c - \
+  && tar -xzf /tmp/docker.tgz --strip-components=1 -C /usr/local/bin docker/docker \
+  && chmod +x /usr/local/bin/docker \
+  && rm -f /tmp/docker.tgz \
   && corepack enable
+
+COPY --from=vulnology-builder /out/bin/deepsonar-vulnology /usr/local/bin/deepsonar-vulnology
+COPY --from=vulnology-builder /out/lib/lean /usr/local/lib/lean
+COPY --from=vulnology-builder /out/lib/lean-sysroot /usr/local/lib/lean-sysroot
+ENV LEAN_SYSROOT=/usr/local/lib/lean-sysroot
+RUN if ls /usr/local/lib/lean-sysroot/lib/*.so* >/dev/null 2>&1; then \
+      printf '%s\n' /usr/local/lib/lean-sysroot/lib > /etc/ld.so.conf.d/deepsonar-lean.conf && ldconfig; \
+    fi \
+  && printf '%s\n' '{"cwe":"CWE-125","evidence":{"in_scope":true,"extent":16,"offset":16,"op":"read"}}' \
+    | /usr/local/bin/deepsonar-vulnology verify --olean-dir /usr/local/lib/lean \
+    | node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync(0, "utf8")); if (r.verdict !== "proved") { console.error(r); process.exit(1); }'
 
 WORKDIR /app
 
