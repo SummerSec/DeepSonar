@@ -1,14 +1,29 @@
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-13
+
+### 新增
+
+- **Canvas 显式覆盖前沿（Schema v90）、Plan v2 收敛模式与带前提负向 Fact**：新增 `canvas_coverage_items` 定列骨架表（复合外键绑定项目与画布、`(canvas_id, item_key)` 唯一约束、五态 `CHECK` 与 `evidence_fact_id`/`source_job_id`/`last_job_id` 三条 FK 前导列索引）；在 `CompletionPolicy` 扩展用户 CAS 锁定的 `convergence_mode`（默认 `reachability` 零额外负担，显式 `coverage` 模式未清零且预算未耗尽时附加 `coverage_frontier_incomplete` 收口阻断，绝不绕过 `goal_review` 与独立 Verify 硬门）；新增受治理 `upsert_coverage_items` / `list_coverage_frontier` 与 `GET /canvases/:id/coverage` 分页接口；在 `emit_fact`、`Artifact` 与画布图投影全链路透传严格 `preconditions` 前提边界，并明确任务重试与硬删除在 `wipeCanvasRuntimeData` 同事务清空本画布覆盖前沿、失败回滚完整保留旧行与引用（#1579、#1585）。
+- **增量新息读图、前缀缓存稳定化与轮次缓存趋势**：新增受治理 `graph_query(kind="delta", since_revision)`，在单个 `REPEATABLE READ READ ONLY` 快照事务内按 `revision` 递增分页交付增量变更（含人工处置 `meta` 变更记录与时间兜底），严格按 `delivered_revision` 推进水位，未完页与重同步响应禁发 `hub_decision_revision` 且绝不回退跨快照重读；稳定提示词静态前缀与画布确定性序列化；基于 Gateway 用量账本暴露单任务轮次上下文与缓存趋势视图（#1580、#1583）。
+- **DeepSonar-Vulnology 生产化收口**：将 `deploy/Dockerfile.scheduler` 切换至含 `amd64`/`arm64` 双架构的 `node:24-bookworm-slim` 并内置离线编译的 Lean 4 `vulnology` 二进制，维持默认观察模式（`DEEPSONAR_VULNOLOGY_ENFORCE=false`），补齐观察期 Prometheus 指标、报告与 Web Finding 详情只读投影，并在构建期与 CI 双架构原生矩阵接入常驻 `serve` 客户端冒烟验证（#1581、#1582）。
+- **Web 交互原语、Kubai Icons 与多页布局重构**：重构下发任务、配置中心、流量审计与多页面布局并精简文案，集成统一交互原语组件与 Kubai Icons 规范（#1577、#1584）。
+
+### 变更
+
+- 同步 `v0.8.3` 内置运行镜像清单与平台镜像 digest 引用（#1586）。
+
 ### 修复
 
-- **旧库升级至 schema 89 补齐官方 `DeepSonar-Skills` 业务源**：修复仍在 `v0.8.2`（schema `88`）及更早版本的非空库直接升级至 schema `89` 执行基线重建时漏种独立业务源 `DeepSonar-Skills`（`f250e774-d237-57e4-847c-4800722f88ee`）的问题。仅当本次重建实际将旧内置源 `f150e774-d237-57e4-847c-4800722f88ee` 从 `DeepSonar-Skills.git` 改指向 `DeepSonar.git` 时，同事务补建 `DeepSonar-Skills` 并继承平台停用/隔离状态与 `project_skill_sources` 的项目级停用行；旧内置源已删除、已完成解耦或存在同 ID/同名/同规范仓库别名时不补建、不复活（#1587）。
+- **旧库直接升级补齐官方 `DeepSonar-Skills` 业务源**：修复仍在 `v0.8.2`（schema `88`）及更早版本的非空库直接升级执行基线重建时漏种独立业务源 `DeepSonar-Skills`（`f250e774-d237-57e4-847c-4800722f88ee`）的问题。仅当本次重建实际将旧内置源 `f150e774-d237-57e4-847c-4800722f88ee` 从 `DeepSonar-Skills.git` 改指向 `DeepSonar.git` 时，以单条原子 `DO` 块补建 `DeepSonar-Skills` 并继承平台停用/隔离状态与 `project_skill_sources` 的项目级停用行；旧内置源已删除、已完成解耦或存在同 ID/同名/同规范仓库别名时不补建、不复活（#1587）。
 
 ### 升级
 
-- **两类已有实例的明确边界**（schema 基线维持 `89`，已发布的不可变 `v0.8.3` tag 不修改）：
-  - **仍在 `v0.8.2`（及更早版本）的非空库**：直接升级到含本修复的新版并执行受控重建，可同时获得 `DeepSonar-Builtin`（`f150...`）与 `DeepSonar-Skills`（`f250...`），并保留管理员既有平台/项目停用与删除状态。
-  - **此前已由 `v0.8.2` 升级至 `v0.8.3` 的受影响实例**：本修复**不会**恢复缺失的 `DeepSonar-Skills`（旧 `f150...` 已改指向 `DeepSonar.git`，`UPDATE ... RETURNING` 为空，且不得以缺行推断应复活）。手工调用 `POST /skill-sources` 登记（`apps/scheduler/src/domains/skill-source/registration.ts:43-66`）**不是**恢复官方种子的同义词：有同规范身份时复用旧行，否则以随机 UUID 插入并按表默认落为 `quarantined`、`enabled = false`、`auto_update = 'default'`，不会恢复原官方固定 ID 与自动更新默认设置。已受影响实例的可审计恢复单列在 #1588 跟踪。
+- 数据库基线由 schema 89（`v0.8.3`）推进至 schema 90（#1579 新增 `canvas_coverage_items` 定列骨架表及 5 条索引）。已有非空数据库升级前必须先备份、验证备份可还原，并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`）；不执行自动迁移。
+- **两类已有实例的官方 Skill 源升级边界**（已发布的不可变 `v0.8.3` tag 不修改）：
+  - **仍在 `v0.8.2`（schema 88）及更早版本的非空库**：直接升级至 `v0.8.4`（schema 90）并执行受控重建，可同时获得 `DeepSonar-Builtin`（`f150...`）、`DeepSonar-Skills`（`f250...`）与 `canvas_coverage_items` 表，并保留管理员既有平台/项目停用与删除状态。
+  - **此前已由 `v0.8.2` 升级至 `v0.8.3` 的受影响实例**：本版本重建**不会**自动恢复缺失的 `DeepSonar-Skills`（旧 `f150...` 已改指向 `DeepSonar.git`，不得凭缺行推断应复活）。手工调用 `POST /skill-sources` 登记（`apps/scheduler/src/domains/skill-source/registration.ts:43-66`）**不是**恢复官方种子的同义词：有同规范身份时复用旧行，否则以随机 UUID 插入并按表默认落为 `quarantined`、`enabled = false`、`auto_update = 'default'`，不会恢复原官方固定 ID 与自动更新默认设置。已受影响实例的可审计恢复单列在 #1588 跟踪。
+- 控制面 `deepsonar-scheduler` 镜像基础层切换为 `node:24-bookworm-slim`（`linux/amd64` + `linux/arm64`）并内置 `vulnology` 二进制；默认维持观察模式（`DEEPSONAR_VULNOLOGY_ENFORCE=false`）。真实模型召回率与上游 Provider 缓存命中收益未实测，保持 `unknown`。
 
 ## [0.8.3] - 2026-12-13
 
@@ -2175,3 +2190,4 @@
 [0.8.1]: https://github.com/SummerSec/DeepSonar/compare/v0.8.0...v0.8.1
 [0.8.2]: https://github.com/SummerSec/DeepSonar/compare/v0.8.1...v0.8.2
 [0.8.3]: https://github.com/SummerSec/DeepSonar/compare/v0.8.2...v0.8.3
+[0.8.4]: https://github.com/SummerSec/DeepSonar/compare/v0.8.3...v0.8.4
