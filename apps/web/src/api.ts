@@ -850,6 +850,8 @@ export interface SkillSourceCandidate {
   synced_by: string | null;
 }
 
+export type SkillSourceAutoUpdateMode = "default" | "on" | "off";
+
 export interface SkillSource {
   id: string;
   official?: boolean;
@@ -862,6 +864,8 @@ export interface SkillSource {
   module_count?: number;
   trust_status?: SkillTrustStatus;
   enabled?: boolean;
+  auto_update?: SkillSourceAutoUpdateMode;
+  effective_auto_update?: boolean;
   last_commit_sha?: string | null;
   last_content_hash?: string | null;
   synced_by?: string | null;
@@ -2891,6 +2895,7 @@ export const api = {
       modules: number;
       changed: boolean;
       candidate_hash?: string | null;
+      auto_published?: boolean;
       previous_commit_sha: string | null;
       last_commit_sha: string | null;
       previous_content_hash: string | null;
@@ -2904,6 +2909,14 @@ export const api = {
     candidate_hash?: string;
     enabled?: boolean;
   }) => send<SkillSource>("POST", `/skill-sources/${id}/trust`, { trust_status, ...options }),
+  setSkillSourceAutoUpdate: (id: string, auto_update: SkillSourceAutoUpdateMode, options: {
+    expected_epoch: string;
+    expected_instance_id: string;
+  }) => send<SkillSource & { sync_result?: { modules: number; changed: boolean; auto_published?: boolean; candidate_hash?: string | null } | null; sync_error?: string | null }>(
+    "PATCH",
+    `/skill-sources/${id}/auto-update`,
+    { auto_update, ...options },
+  ),
   /** 用户认证 */
   authStatus: () => get<AuthStatus>("/auth/status"),
   authMe: () => get<AuthMe>("/auth/me"),

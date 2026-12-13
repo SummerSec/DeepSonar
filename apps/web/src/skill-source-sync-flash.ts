@@ -8,12 +8,16 @@ export function formatSkillSourceRegistrationFlash(source: SkillSource & { exist
 
 export function formatSkillSourceSyncFlash(r: {
   candidate_hash?: string | null;
+  auto_published?: boolean;
   changed: boolean;
   modules: number;
   previous_commit_sha?: string | null;
   last_commit_sha?: string | null;
 }): string {
   const commit = r.last_commit_sha?.trim().slice(0, 10);
+  if (r.auto_published) {
+    return `已自动同步并发布最新版本${commit ? `：commit ${commit}` : ""}，${r.modules} 个模块已对所有未停用项目可用`;
+  }
   if (typeof r.candidate_hash === "string" && r.candidate_hash.trim()) {
     return `候选已同步，待批准：${r.candidate_hash}${commit ? ` · commit ${commit}` : ""}，${r.modules} 个模块；已批准目录与权限未改变`;
   }
