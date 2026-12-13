@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { BaseEdge, type Edge, type EdgeProps } from "@xyflow/react";
 import {
   orthogonalBusPoints,
@@ -14,7 +15,7 @@ export type OrthogonalEdgeData = {
   active?: boolean;
 };
 
-export function OrthogonalEdge({
+export const OrthogonalEdge = memo(function OrthogonalEdge({
   id,
   sourceX,
   sourceY,
@@ -57,6 +58,6 @@ export function OrthogonalEdge({
       )}
     </g>
   );
-}
+});
 
 export const canvasEdgeTypes = { [ORTHOGONAL_EDGE_TYPE]: OrthogonalEdge };

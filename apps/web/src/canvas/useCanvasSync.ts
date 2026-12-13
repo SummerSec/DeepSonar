@@ -15,13 +15,23 @@ export const CANVAS_DELTA_POLL_MS = 3_000;
 export const CANVAS_BROADCAST_POLL_MS = 3_000;
 export const CANVAS_MESSAGE_POLL_MS = 3_000;
 
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.hidden === true;
+}
+
+export function shouldPollCanvasAuxiliary(active: boolean, documentHidden: boolean): boolean {
+  return active && !documentHidden;
+}
+
 export function useCanvasSync({
   canvasId,
+  active = true,
   focusNodeId,
   onData,
   onResetCanvas,
 }: {
   canvasId: string;
+  active?: boolean;
   focusNodeId?: string | null;
   onData?: (data: CanvasData) => void;
   onResetCanvas?: () => void;
@@ -43,6 +53,8 @@ export function useCanvasSync({
   const broadcastInFlightRef = useRef<number | null>(null);
   const messageInFlightRef = useRef<number | null>(null);
   const focusedNodeRef = useRef("");
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const onResetCanvasRef = useRef(onResetCanvas);
   onResetCanvasRef.current = onResetCanvas;
 
@@ -203,17 +215,30 @@ export function useCanvasSync({
     void loadSummary().then(() => {
       if (alive) void loadDelta();
     });
-    const deltaTimer = setInterval(() => void loadDelta(), CANVAS_DELTA_POLL_MS);
-    const summaryTimer = setInterval(() => void loadSummary(), CANVAS_SKELETON_REFRESH_MS);
+    const deltaTimer = setInterval(() => {
+      if (!isDocumentHidden()) void loadDelta();
+    }, CANVAS_DELTA_POLL_MS);
+    const summaryTimer = setInterval(() => {
+      if (!isDocumentHidden()) void loadSummary();
+    }, CANVAS_SKELETON_REFRESH_MS);
+    const onVisibility = () => {
+      if (!isDocumentHidden()) void loadDelta();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     return () => {
       alive = false;
       syncGenerationRef.current += 1;
       clearInterval(deltaTimer);
       clearInterval(summaryTimer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
     };
   }, [canvasId, clearSelected, onData]);
 
-  // 广播账本独立于 topology delta 轮询；失败不能污染或阻断画布同步。
+  // 广播账本独立于 topology delta 轮询；仅在画布活跃且页面可见时轮询。
   useEffect(() => {
     let alive = true;
     const generation = syncGenerationRef.current;
@@ -234,15 +259,32 @@ export function useCanvasSync({
     };
     setBroadcastPage(null);
     setBroadcastError(null);
-    void loadBroadcasts();
-    const timer = setInterval(() => void loadBroadcasts(), CANVAS_BROADCAST_POLL_MS);
+    if (!isDocumentHidden()) {
+      void loadBroadcasts();
+    }
+    const timer = setInterval(() => {
+      if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
+        void loadBroadcasts();
+      }
+    }, CANVAS_BROADCAST_POLL_MS);
+    const onVisibility = () => {
+      if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
+        void loadBroadcasts();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     return () => {
       alive = false;
       clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
     };
   }, [canvasId]);
 
-  // 人工消息账本与 topology/broadcast 各自轮询；ACK 状态不得由节点文本推断。
+  // 人工消息账本与 topology/broadcast 各自轮询；仅在画布活跃且页面可见时轮询。
   useEffect(() => {
     let alive = true;
     const generation = syncGenerationRef.current;
@@ -263,13 +305,70 @@ export function useCanvasSync({
     };
     setMessagePage(null);
     setMessageError(null);
-    void loadMessages();
-    const timer = setInterval(() => void loadMessages(), CANVAS_MESSAGE_POLL_MS);
+    if (!isDocumentHidden()) {
+      void loadMessages();
+    }
+    const timer = setInterval(() => {
+      if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
+        void loadMessages();
+      }
+    }, CANVAS_MESSAGE_POLL_MS);
+    const onVisibility = () => {
+      if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
+        void loadMessages();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     return () => {
       alive = false;
       clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
     };
   }, [canvasId]);
+
+  // 从非画布 Tab 切回过程画布时，立即刷新广播与人工消息账本，避免最多 3 秒空态延迟。
+  useEffect(() => {
+    if (!active || isDocumentHidden()) return;
+    let alive = true;
+    const generation = syncGenerationRef.current;
+    if (broadcastInFlightRef.current !== generation) {
+      broadcastInFlightRef.current = generation;
+      void api.canvasBroadcasts(canvasId)
+        .then((next) => {
+          if (!alive || generation !== syncGenerationRef.current) return;
+          setBroadcastPage((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+          setBroadcastError(null);
+        })
+        .catch((cause) => {
+          if (alive) setBroadcastError(String(cause));
+        })
+        .finally(() => {
+          if (broadcastInFlightRef.current === generation) broadcastInFlightRef.current = null;
+        });
+    }
+    if (messageInFlightRef.current !== generation) {
+      messageInFlightRef.current = generation;
+      void api.canvasMessages(canvasId, 100)
+        .then((next) => {
+          if (!alive || generation !== syncGenerationRef.current) return;
+          setMessagePage((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+          setMessageError(null);
+        })
+        .catch((cause) => {
+          if (alive) setMessageError(String(cause));
+        })
+        .finally(() => {
+          if (messageInFlightRef.current === generation) messageInFlightRef.current = null;
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [active, canvasId]);
 
   useEffect(() => {
     if (data) onData?.(data);

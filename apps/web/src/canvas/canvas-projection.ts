@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { MarkerType, Position, type Edge, type Node } from "@xyflow/react";
+import { MarkerType, Position, type Edge, type EdgeMarker, type Node, type NodeHandle } from "@xyflow/react";
 import type { CanvasData } from "../api";
 import { BROADCAST_STATUS_COLOR, broadcastStatusLabel, type CanvasBroadcastProjection } from "../canvas-broadcasts";
 import { EDGE_STYLE } from "../edge-style";
@@ -21,6 +21,38 @@ export type ExpandHandlers = {
   revealMoreChildren: (id: string) => void;
 };
 
+const cachedHandlesByHeight = new Map<number, NodeHandle[]>();
+const cachedArrowMarkers = new Map<string, EdgeMarker>();
+
+/**
+ * 显式提供左右句柄边界并按节点高度缓存复用：
+ * @xyflow/react v12 在受控 nodes 重建且无 measured 时会清掉 internals.handleBounds，
+ * 导致 EdgeWrapper 将所有边判成未初始化而 return null；缓存复用可避免每轮重建数组。
+ */
+export function cachedNodeHandles(nodeHeight: number): NodeHandle[] {
+  let handles = cachedHandlesByHeight.get(nodeHeight);
+  if (!handles) {
+    const handleY = Math.round(nodeHeight / 2);
+    handles = [
+      { type: "target" as const, position: Position.Left, x: 0, y: handleY, width: 1, height: 1 },
+      { type: "source" as const, position: Position.Right, x: NODE_W, y: handleY, width: 1, height: 1 },
+    ];
+    cachedHandlesByHeight.set(nodeHeight, handles);
+  }
+  return handles;
+}
+
+/** 按颜色和尺寸复用箭头 marker 对象，减少每轮投影分配。 */
+export function cachedArrowMarker(color: string, size = 14): EdgeMarker {
+  const key = `${size}:${color}`;
+  let marker = cachedArrowMarkers.get(key);
+  if (!marker) {
+    marker = { type: MarkerType.ArrowClosed, width: size, height: size, color };
+    cachedArrowMarkers.set(key, marker);
+  }
+  return marker;
+}
+
 export function toFlow(
   data: CanvasData,
   elkPos: Map<string, { x: number; y: number }> | null,
@@ -32,7 +64,7 @@ export function toFlow(
   collapsedIds: ReadonlySet<string>,
   outgoing: Map<string, string[]>,
   extraByParent: ReadonlyMap<string, number>,
-  handlers: ExpandHandlers,
+  handlers: ExpandHandlers | null,
   focusNodeIds: ReadonlySet<string>,
   focusEdgeIds: ReadonlySet<string>,
   focusMode: TraceFocusMode,
@@ -58,20 +90,14 @@ export function toFlow(
         ? remainingCappedChildren(n.id, outgoing, childLimitFor(n.id, extraByParent))
         : 0;
       const nodeHeight = NODE_H[n.node_type] ?? 172;
-      const handleY = Math.round(nodeHeight / 2);
       return {
         id: n.id,
         type: n.node_type,
         // 布局只对当前可见子图计算，展开/收起后自适应重排
         position: positions.get(n.id) ?? { x: n.x, y: n.y },
         width: NODE_W,
-        height: NODE_H[n.node_type] ?? 172,
-        // 显式提供左右句柄边界：@xyflow/react v12 在受控 nodes 重建且无 measured 时会清掉
-        // internals.handleBounds，导致 EdgeWrapper 将所有边判成未初始化而 return null。
-        handles: [
-          { type: "target" as const, position: Position.Left, x: 0, y: handleY, width: 1, height: 1 },
-          { type: "source" as const, position: Position.Right, x: NODE_W, y: handleY, width: 1, height: 1 },
-        ],
+        height: nodeHeight,
+        handles: cachedNodeHandles(nodeHeight),
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
         data: {
@@ -80,9 +106,13 @@ export function toFlow(
           childCount,
           hiddenChildren,
           isExpanded: expanded,
-          onExpandNode: childCount > 0 ? () => handlers.expandNode(n.id) : undefined,
-          onCollapseNode: childCount > 0 ? () => handlers.collapseNode(n.id) : undefined,
-          onRevealMoreChildren: hiddenChildren > 0 ? () => handlers.revealMoreChildren(n.id) : undefined,
+          ...(handlers
+            ? {
+                onExpandNode: childCount > 0 ? () => handlers.expandNode(n.id) : undefined,
+                onCollapseNode: childCount > 0 ? () => handlers.collapseNode(n.id) : undefined,
+                onRevealMoreChildren: hiddenChildren > 0 ? () => handlers.revealMoreChildren(n.id) : undefined,
+              }
+            : {}),
           broadcastSource: broadcasts.sourceStats.get(n.id),
           broadcastTarget: broadcasts.targetStats.get(n.id),
         },
@@ -114,11 +144,12 @@ export function toFlow(
             "--deepsonar-edge-speed": st.speed,
             "--xy-edge-stroke": sourceColor,
           } as CSSProperties,
-          markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: sourceColor },
+          markerEnd: cachedArrowMarker(sourceColor, 14),
         };
       }),
       ...broadcasts.overlayEdges.map((edge) => {
         const statusLabel = broadcastStatusLabel(edge.status);
+        const statusColor = BROADCAST_STATUS_COLOR[edge.status];
         return {
           id: edge.id,
           source: edge.source,
@@ -129,7 +160,7 @@ export function toFlow(
           label: edge.attempts > 1 ? `广播 ×${edge.attempts}` : "广播",
           ariaLabel: `广播投递叠加层：来源 ${edge.source}，目标 ${edge.target}，${statusLabel}${edge.attempts > 1 ? `，尝试 ${edge.attempts} 次` : ""}`,
           labelStyle: {
-            fill: BROADCAST_STATUS_COLOR[edge.status],
+            fill: statusColor,
             fontFamily: "var(--font-mono)",
             fontSize: 10,
             fontWeight: 600,
@@ -138,18 +169,18 @@ export function toFlow(
           labelBgStyle: {
             fill: "var(--panel-raised)",
             fillOpacity: 0.96,
-            stroke: BROADCAST_STATUS_COLOR[edge.status],
+            stroke: statusColor,
             strokeOpacity: 0.34,
           },
           labelBgPadding: [5, 3] as [number, number],
           labelBgBorderRadius: 4,
           style: {
-            stroke: BROADCAST_STATUS_COLOR[edge.status],
+            stroke: statusColor,
             strokeWidth: boostedStrokeCss(2),
             opacity: edge.status === "unknown" ? 0.72 : edge.status === "failed" ? 0.84 : 0.94,
             "--deepsonar-edge-speed": "2.2s",
           } as CSSProperties,
-          markerEnd: { type: MarkerType.ArrowClosed, width: 15, height: 15, color: BROADCAST_STATUS_COLOR[edge.status] },
+          markerEnd: cachedArrowMarker(statusColor, 15),
         };
       }),
     ],

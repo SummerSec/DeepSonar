@@ -1,6 +1,20 @@
-import type { CanvasData } from "../api";
+import type { CanvasData, CanvasNode } from "../api";
 import { capRenderedIds, MAX_RENDERED_NODES } from "../graph-depth";
 import { semanticNodeKind } from "../nodes";
+
+/** 按 CanvasNode 对象引用缓存检索文本；增量更新换新引用时自动失效，删除后随 GC 回收。 */
+const searchableTextCache = new WeakMap<CanvasNode, string>();
+
+export function searchableTextForNode(node: CanvasNode): string {
+  const cached = searchableTextCache.get(node);
+  if (cached !== undefined) return cached;
+  const role = String(node.body_json?.role ?? (node.node_type === "job" ? node.body_json?.type ?? "" : ""));
+  const severity = String(node.body_json?.severity ?? "");
+  const text =
+    `${node.title} ${node.node_type} ${role} ${severity} ${node.status ?? ""} ${JSON.stringify(node.body_json ?? {})}`.toLowerCase();
+  searchableTextCache.set(node, text);
+  return text;
+}
 
 export function filterCanvasNodeIds({
   data,
@@ -30,14 +44,12 @@ export function filterCanvasNodeIds({
         if (!depthReachable.has(n.id)) return false;
         const role = String(n.body_json?.role ?? (n.node_type === "job" ? n.body_json?.type ?? "" : ""));
         const severity = String(n.body_json?.severity ?? "");
-        const searchable =
-          `${n.title} ${n.node_type} ${role} ${severity} ${n.status ?? ""} ${JSON.stringify(n.body_json ?? {})}`.toLowerCase();
         return (
           (kindFilter.length === 0 || kindFilter.includes(semanticNodeKind(n))) &&
           (severityFilter.length === 0 || severityFilter.includes(severity)) &&
           (roleFilter.length === 0 || roleFilter.includes(role)) &&
           (statusFilter.length === 0 || statusFilter.includes(n.status ?? "")) &&
-          (!needle || searchable.includes(needle))
+          (!needle || searchableTextForNode(n).includes(needle))
         );
       })
       .map((n) => n.id),
