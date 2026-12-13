@@ -93,6 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build --platform "${{ matrix.platform }}" \
+            --build-arg "TARGETARCH=${{ matrix.arch }}" \
             -f deploy/Dockerfile.scheduler \
             -t "deepsonar-scheduler:ci-${{ matrix.arch }}" .
           result=$(docker run --rm --platform "${{ matrix.platform }}" \

@@ -75,7 +75,12 @@ assert.notEqual(
   "scheduler must not use amd64-only node digest",
 );
 
-assert.match(scheduler, /ARG TARGETARCH=amd64/, "scheduler must declare TARGETARCH");
+assert.match(scheduler, /^ARG TARGETARCH$/m, "scheduler must declare bare ARG TARGETARCH (without hardcoded =amd64 default)");
+assert.doesNotMatch(
+  scheduler,
+  /ARG TARGETARCH=amd64/,
+  "scheduler must not override BuildKit TARGETARCH with hardcoded =amd64",
+);
 assert.match(
   scheduler,
   /if \[ "\$arch" = "amd64" \]; then[\s\S]*?sha="[a-f0-9]{64}"/,
