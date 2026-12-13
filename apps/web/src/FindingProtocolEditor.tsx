@@ -7,11 +7,11 @@ const MODE_META: Record<
 > = {
   fixed: {
     label: "固定",
-    help: "所有 Finding 必须使用默认 profile；Agent 不能自选其它 profile。",
+    help: "所有 Finding 必须使用默认 profile。",
   },
   hybrid: {
     label: "混合",
-    help: "默认使用默认 profile；Agent 可在允许列表内改选其它 profile（推荐）。",
+    help: "默认 profile，Agent 可在允许列表内改选（推荐）。",
   },
 };
 
@@ -20,57 +20,58 @@ export function FindingProtocolEditor({
   effective,
   onChange,
   allowInherit = false,
+  embedded = false,
 }: {
   value: FindingProtocolConfig | null;
   effective: EffectiveFindingProtocol;
   onChange: (value: FindingProtocolConfig | null) => void;
   allowInherit?: boolean;
+  /** 嵌入统一设置卡片行时去掉独立顶边，与相邻设置行共用结构。 */
+  embedded?: boolean;
 }) {
   const current: FindingProtocolConfig = value ?? {};
   const inherited = allowInherit && value === null;
   const mode = current.mode ?? effective.mode;
+  const summary = `${effective.display_name} · ${MODE_META[effective.mode]?.label ?? effective.mode} · ${effective.scoring.default_standard} ${effective.scoring.default_version}`;
 
   return (
-    <section className="border-t border-white/[.06] pt-4" aria-label="Finding 协议">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="inline-flex items-center font-mono text-[10px] uppercase text-zinc-500">
+    <section className={embedded ? "ds-setting-row" : "ds-field"} aria-label="Finding 协议">
+      <div className={embedded ? "ds-setting-row-copy" : "flex flex-wrap items-center justify-between gap-2"}>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="ds-field-label">
             Finding 协议
             <HelpTip label="Finding 协议说明">
-              控制 Finding 的 profile 选择方式与默认 CVSS 版本。平台默认 CVSS 3.1；高级 profiles / 强制评分等由系统默认维护，界面不再展开。
+              固定：仅用默认 profile（{effective.default_profile}）。混合：允许 Agent 在白名单内改选（推荐）。默认评分 {effective.scoring.default_standard} {effective.scoring.default_version}（接受 {effective.scoring.accepted_versions.join(" / ")}）。
             </HelpTip>
-          </div>
-          <div className="mt-1 text-[12px] text-zinc-300">{effective.display_name}</div>
-          <div className="mt-1 font-mono text-[9px] text-zinc-600">
-            {effective.source} · {MODE_META[effective.mode]?.label ?? effective.mode}
-            {" · "}
-            {effective.scoring.default_standard} {effective.scoring.default_version}
-          </div>
+          </span>
+          {!embedded && <span className="ds-field-meta">{summary}</span>}
         </div>
-        {allowInherit && (
-          <label className="flex items-center gap-2 text-[11px] text-zinc-400">
+        {embedded && <span className="ds-field-hint">{summary}</span>}
+        {!embedded && allowInherit && (
+          <label className="ds-check-label text-[13px]">
             <input
               type="checkbox"
               checked={inherited}
               onChange={(event) => onChange(event.target.checked ? null : {})}
-              className="accent-emerald-500"
             />
             继承上级
           </label>
         )}
       </div>
 
-      {!inherited && (
-        <div className="mt-3">
-          <div className="mb-1.5 inline-flex items-center font-mono text-[9px] text-zinc-500">
-            模式
-            <HelpTip label="Finding 协议模式">
-              <strong>固定</strong>：只用默认 profile。
-              {" "}
-              <strong>混合</strong>：默认 profile，Agent 可在允许列表内改选（推荐）。
-            </HelpTip>
-          </div>
-          <div className="theme-surface grid grid-cols-2 gap-1 rounded-md p-1 ring-1">
+      <div className={embedded ? "ds-setting-row-control" : "flex flex-wrap items-center gap-3"}>
+        {embedded && allowInherit && (
+          <label className="ds-check-label text-[13px]">
+            <input
+              type="checkbox"
+              checked={inherited}
+              onChange={(event) => onChange(event.target.checked ? null : {})}
+            />
+            继承上级
+          </label>
+        )}
+        {!inherited && (
+          <div className="ds-segmented" role="radiogroup" aria-label="Finding 协议模式">
             {(["hybrid", "fixed"] as const).map((next) => {
               const meta = MODE_META[next];
               const active = mode === next;
@@ -78,27 +79,19 @@ export function FindingProtocolEditor({
                 <button
                   key={next}
                   type="button"
+                  role="radio"
+                  aria-checked={active}
                   title={meta.help}
                   onClick={() => onChange({ ...current, mode: next })}
-                  className={`inline-flex min-w-0 items-center justify-center gap-1 rounded px-2 py-1.5 font-mono text-[10px] ${
-                    active ? "bg-white/[.08] text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
-                  }`}
+                  className="ds-segmented-btn"
                 >
-                  <span className="truncate">{meta.label}</span>
-                  <HelpTip label={`${meta.label} 模式说明`}>{meta.help}</HelpTip>
+                  {meta.label}
                 </button>
               );
             })}
           </div>
-          <p className="mt-2 font-mono text-[9px] text-zinc-600">
-            默认 CVSS {effective.scoring.default_version}
-            {" · 接受 "}
-            {effective.scoring.accepted_versions.join(" / ")}
-            {" · profile "}
-            {effective.default_profile}
-          </p>
-        </div>
-      )}
+        )}
+      </div>
     </section>
   );
 }

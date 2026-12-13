@@ -45,6 +45,8 @@ const ACTOR_LABEL: Record<string, string> = {
   internal: "本地开发（鉴权关闭）",
 };
 
+const inputCls = "theme-input-surface ds-input";
+
 export function TokensPanel() {
   const { me, logout, refresh } = useAuth();
   const [tokens, setTokens] = useState<ApiToken[]>([]);
@@ -146,235 +148,269 @@ export function TokensPanel() {
   const activeSource = sessionToken ? "session" : apiTokenDraft ? "api" : "none";
 
   return (
-    <div className="flex flex-col gap-4 p-4 text-[13px]">
+    <div className="ds-settings-column">
       {/* 本机鉴权材料：会话与 API Token 分存，默认遮罩 */}
-      <div className="rounded-[10px] border border-ink-700 bg-ink-850/60 p-3">
-        <div className="mb-3 flex items-center gap-1.5 font-mono text-[12px] uppercase tracking-[0.12em] text-zinc-500">
-          <Key size={13} /> 本机鉴权
-          <HelpTip>
-            用户会话与平台 API Token 分开存放。请求时<strong>优先使用会话</strong>
-            ；secret 默认遮罩，不会在设置页整段明文摊开。
-          </HelpTip>
+      <section className="ds-surface">
+        <div className="ds-surface-head">
+          <h3 className="ds-surface-title">
+            <Key size={15} />
+            本机鉴权
+            <HelpTip>
+              用户会话与平台 API Token 分开存放。请求时优先使用会话；secret 默认遮罩展示。
+            </HelpTip>
+          </h3>
+          <span className="ds-pill">
+            {activeSource === "session" ? "生效：会话" : activeSource === "api" ? "生效：API Token" : "无本地令牌"}
+          </span>
         </div>
 
-        <div className="theme-surface mb-3 rounded-lg border px-3 py-2.5">
+        <div className="ds-surface-section">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-600">当前身份</span>
-            <span className="rounded-full bg-white/[.05] px-2 py-0.5 font-mono text-[11px] text-zinc-300 ring-1 ring-white/[.08]">
-              {actorLabel}
-            </span>
+            <span className="ds-field-label">当前身份</span>
+            <span className="ds-pill">{actorLabel}</span>
             {me?.user && (
-              <span className="text-[12px] text-zinc-400">
+              <span className="text-[13px] text-[var(--muted)]">
                 {me.user.display_name || me.user.username}
                 {me.user.role ? ` · ${me.user.role}` : ""}
               </span>
             )}
             {!me?.user && me?.actor?.name && (
-              <span className="font-mono text-[12px] text-zinc-400">{me.actor.name}</span>
+              <span className="font-mono text-[13px] text-[var(--muted)]">{me.actor.name}</span>
             )}
-            <span className="ml-auto font-mono text-[10px] text-zinc-600">
-              {activeSource === "session" ? "生效：会话" : activeSource === "api" ? "生效：API Token" : "无本地令牌"}
-            </span>
           </div>
 
           {sessionToken ? (
-            <div className="mt-2.5 flex flex-wrap items-center gap-2">
-              <code className="min-w-0 flex-1 break-all rounded-md border border-ink-700 bg-ink-900 px-2.5 py-1.5 font-mono text-[12px] text-zinc-300">
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <code className="theme-input-surface min-w-0 flex-1 break-all rounded-[10px] border border-[var(--line-strong)] px-3 py-2 font-mono text-[12px] text-[var(--text)]">
                 {maskTokenForDisplay(sessionToken)}
               </code>
               <button
                 type="button"
                 onClick={() => void logout()}
-                className="shrink-0 rounded-md border border-ink-600 px-2.5 py-1.5 text-[12px] text-zinc-400 hover:border-red-500/40 hover:text-red-300"
+                className="secondary-button"
               >
                 退出登录
               </button>
             </div>
           ) : (
-            <p className="mt-2 text-[12px] text-zinc-600">当前没有用户会话（账号登录后会出现在这里）。</p>
+            <p className="ds-field-hint mt-2">当前没有用户会话，账号登录后会显示在此处。</p>
           )}
         </div>
 
-        <div>
-          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-600">
-            本机 API Token（可选）
-            <HelpTip>服务账号或自动化用。有会话时不会覆盖会话；仅在无会话时作为 Bearer。</HelpTip>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="password"
-              value={apiTokenDraft}
-              onChange={(e) => setApiTokenDraft(e.target.value)}
-              placeholder="deepsonar_dev_xxxxxxxx_…（粘贴平台 API Token）"
-              autoComplete="off"
-              spellCheck={false}
-              className="min-w-0 flex-1 rounded-md border border-ink-600 bg-ink-900 px-2.5 py-1.5 font-mono text-[12px] text-zinc-200 outline-none focus:border-acc-500"
-            />
-            <button
-              type="button"
-              onClick={() => void saveApiToken()}
-              className="shrink-0 rounded-md border border-ink-600 px-3 py-1.5 text-zinc-300 hover:border-acc-500 hover:text-acc-400"
-            >
-              保存
-            </button>
-            {getApiAccessToken() && (
+        <div className="ds-surface-section">
+          <div className="ds-field">
+            <span className="ds-field-label">
+              本机 API Token（可选）
+              <HelpTip>服务账号或自动化使用。有会话时不覆盖会话，仅在无会话时生效。</HelpTip>
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="password"
+                value={apiTokenDraft}
+                onChange={(e) => setApiTokenDraft(e.target.value)}
+                placeholder="deepsonar_dev_xxxxxxxx_…（粘贴平台 API Token）"
+                autoComplete="off"
+                spellCheck={false}
+                className={`${inputCls} ds-input-mono flex-1`}
+              />
               <button
                 type="button"
-                onClick={() => void clearApiToken()}
-                className="shrink-0 rounded-md border border-ink-600 px-3 py-1.5 text-zinc-500 hover:border-red-500/40 hover:text-red-300"
+                onClick={() => void saveApiToken()}
+                className="secondary-button"
               >
-                清除
+                保存
               </button>
-            )}
+              {getApiAccessToken() && (
+                <button
+                  type="button"
+                  onClick={() => void clearApiToken()}
+                  className="secondary-button"
+                >
+                  清除
+                </button>
+              )}
+            </div>
+            {apiSavedHint && <p className="ds-field-hint text-[var(--accent)]">{apiSavedHint}</p>}
           </div>
-          {apiSavedHint && <p className="mt-2 text-[12px] text-acc-300/90">{apiSavedHint}</p>}
         </div>
-      </div>
+      </section>
 
       {/* 创建 */}
-      <div className="rounded-[10px] border border-ink-700 bg-ink-850/60 p-3">
-        <div className="mb-2 font-mono text-[12px] uppercase tracking-[0.12em] text-zinc-500">
-          创建 Token（明文只显示一次）
+      <section className="ds-surface">
+        <div className="ds-surface-head">
+          <h3 className="ds-surface-title">创建 Token</h3>
+          <span className="ds-surface-meta">明文仅显示一次</span>
         </div>
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="名称，如 ci-automation"
-          className="mb-2 w-full rounded-md border border-ink-600 bg-ink-900 px-2.5 py-1.5 text-zinc-200 outline-none focus:border-acc-500"
-        />
-        <div className="mb-2 flex flex-col gap-1.5">
-          {SCOPE_GROUPS.map((g) => (
-            <div key={g.label} className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span className="w-16 shrink-0 font-mono text-[12px] text-zinc-600">{g.label}</span>
-              {g.scopes.map((s) => (
-                <label key={s} className="flex cursor-pointer items-center gap-1 text-[12px] text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={scopes.includes(s)}
-                    onChange={() => toggleScope(s)}
-                    className="accent-acc-500"
-                  />
-                  <span className="font-mono">{s}</span>
-                </label>
+        <div className="ds-surface-body">
+          <div className="ds-grid-3">
+            <label className="ds-field">
+              <span className="ds-field-label">名称</span>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="如 ci-automation"
+                className={inputCls}
+              />
+            </label>
+            <div className="ds-field">
+              <span className="ds-field-label">项目作用域</span>
+              <SearchableSelect
+                value={projectId}
+                onChange={setProjectId}
+                options={projects.map((project) => ({ value: project.id, label: project.name }))}
+                placeholder="全部项目（不限定）"
+                ariaLabel="Token 项目作用域"
+                className="block w-full [&>button]:min-h-[40px] [&>button]:w-full"
+              />
+            </div>
+            <label className="ds-field">
+              <span className="ds-field-label">有效天数</span>
+              <input
+                value={expireDays}
+                onChange={(e) => setExpireDays(e.target.value.replace(/\D/g, ""))}
+                placeholder="留空永久"
+                className={`${inputCls} ds-input-mono`}
+              />
+            </label>
+          </div>
+
+          <div className="ds-field">
+            <span className="ds-field-label">权限范围（Scopes）</span>
+            <div className="flex flex-col gap-2">
+              {SCOPE_GROUPS.map((g) => (
+                <div key={g.label} className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                  <span className="w-20 shrink-0 text-[12px] text-[var(--muted)]">{g.label}</span>
+                  {g.scopes.map((s) => (
+                    <label key={s} className="ds-check-label text-[12px]">
+                      <input
+                        type="checkbox"
+                        checked={scopes.includes(s)}
+                        onChange={() => toggleScope(s)}
+                      />
+                      <span className="font-mono">{s}</span>
+                    </label>
+                  ))}
+                </div>
               ))}
             </div>
-          ))}
+          </div>
         </div>
-        <div className="mb-2 flex gap-2">
-          <SearchableSelect
-            value={projectId}
-            onChange={setProjectId}
-            options={projects.map((project) => ({ value: project.id, label: project.name }))}
-            placeholder="全部项目（不限定）"
-            ariaLabel="Token 项目作用域"
-            className="min-w-0 flex-1 [&>button]:w-full"
-          />
-          <input
-            value={expireDays}
-            onChange={(e) => setExpireDays(e.target.value.replace(/\D/g, ""))}
-            placeholder="有效天数（空=永久）"
-            className="w-36 rounded-md border border-ink-600 bg-ink-900 px-2.5 py-1.5 text-zinc-200 outline-none"
-          />
+        <div className="ds-surface-footer">
+          <span className="ds-surface-meta">已选 {scopes.length} 项权限</span>
+          <button
+            onClick={create}
+            disabled={busy || !name.trim() || scopes.length === 0}
+            className="ds-primary-btn"
+          >
+            创建
+          </button>
         </div>
-        <button
-          onClick={create}
-          disabled={busy || !name.trim() || scopes.length === 0}
-          className="rounded-md bg-acc-500 px-3 py-1.5 font-medium text-ink-950 transition-colors hover:bg-acc-400 disabled:opacity-40"
-        >
-          创建
-        </button>
-      </div>
+      </section>
 
       {/* 创建/轮换结果：明文仅此一次；默认可见便于复制，可手动遮罩 */}
       {created && (
-        <div className="rounded-[10px] border border-acc-500/60 bg-acc-500/10 p-3">
-          <div className="mb-1 text-[13px] font-medium text-acc-400">
-            {created.rotated_from ? "已轮换，新 Token：" : "创建成功，Token（仅此一次可见）："}
-          </div>
-          <div className="flex items-center gap-2">
-            <code className="min-w-0 flex-1 break-all rounded bg-ink-900 px-2 py-1.5 font-mono text-[12px] text-zinc-100">
-              {revealCreated ? created.token : maskTokenForDisplay(created.token)}
-            </code>
+        <section className="ds-surface border-[var(--accent)]">
+          <div className="ds-surface-head">
+            <h3 className="ds-surface-title text-[var(--accent)]">
+              {created.rotated_from ? "已轮换，新 Token" : "创建成功，Token 仅此一次可见"}
+            </h3>
             <button
               type="button"
-              onClick={() => setRevealCreated((v) => !v)}
-              className="shrink-0 rounded-md border border-ink-600 p-1.5 text-zinc-300 hover:border-acc-500"
-              aria-label={revealCreated ? "隐藏" : "显示"}
+              onClick={() => setCreated(null)}
+              className="ds-field-link"
             >
-              {revealCreated ? <EyeSlash size={14} /> : <Eye size={14} />}
-            </button>
-            <button
-              type="button"
-              onClick={() => navigator.clipboard.writeText(created.token)}
-              className="shrink-0 rounded-md border border-ink-600 p-1.5 text-zinc-300 hover:border-acc-500"
-              aria-label="复制"
-            >
-              <Copy size={14} />
+              我已保存，关闭
             </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setCreated(null)}
-            className="mt-2 text-[12px] text-zinc-500 hover:text-zinc-300"
-          >
-            我已保存，关闭
-          </button>
-        </div>
+          <div className="ds-surface-body">
+            <div className="flex items-center gap-2">
+              <code className="theme-input-surface min-w-0 flex-1 break-all rounded-[10px] border border-[var(--line-strong)] px-3 py-2 font-mono text-[12px] text-[var(--text)]">
+                {revealCreated ? created.token : maskTokenForDisplay(created.token)}
+              </code>
+              <button
+                type="button"
+                onClick={() => setRevealCreated((v) => !v)}
+                className="secondary-button px-2.5"
+                aria-label={revealCreated ? "隐藏" : "显示"}
+              >
+                {revealCreated ? <EyeSlash size={15} /> : <Eye size={15} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => navigator.clipboard.writeText(created.token)}
+                className="secondary-button px-2.5"
+                aria-label="复制"
+              >
+                <Copy size={15} />
+              </button>
+            </div>
+          </div>
+        </section>
       )}
 
-      {error && <div className="text-[12px] text-red-400">{error}</div>}
+      {error && <div role="alert" className="ds-inline-alert">{error}</div>}
 
       {/* 列表 */}
-      <div className="flex flex-col gap-1.5">
-        {tokens.length === 0 && (
-          <div className="py-6 text-center font-mono text-[12px] text-zinc-600">暂无 Token</div>
+      <section className="ds-surface">
+        <div className="ds-surface-head">
+          <h3 className="ds-surface-title">已有 Token</h3>
+          <span className="ds-pill">{tokens.length} 个</span>
+        </div>
+        {tokens.length === 0 ? (
+          <div className="ds-surface-body">
+            <p className="ds-field-hint">暂无 Token</p>
+          </div>
+        ) : (
+          <div>
+            {tokens.map((t) => {
+              const revoked = Boolean(t.revoked_at);
+              return (
+                <div
+                  key={t.id}
+                  className={`ds-surface-section py-3.5 ${revoked ? "opacity-55" : ""}`}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-medium text-[var(--text)]">{t.name}</span>
+                    <code className="font-mono text-[12px] text-[var(--muted)]">deepsonar_*_{t.token_prefix}_…</code>
+                    {revoked && <span className="ds-pill text-[var(--badge-failed)]">已吊销</span>}
+                    <span className="ml-auto flex items-center gap-1">
+                      {!revoked ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => act(() => api.rotateToken(t.id))}
+                            title="轮换（旧 token 立即吊销）"
+                            className="rounded-md p-1.5 text-[var(--muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                          >
+                            <ArrowsClockwise size={15} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => act(() => api.revokeToken(t.id))}
+                            title="吊销"
+                            className="rounded-md p-1.5 text-[var(--muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--badge-failed)]"
+                          >
+                            <Trash size={15} />
+                          </button>
+                        </>
+                      ) : (
+                        <Prohibit size={15} className="text-[var(--muted)]" />
+                      )}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[11px] text-[var(--muted)]">
+                    <span>{projectName(t.project_id)}</span>
+                    <span>{t.scopes.length} scopes</span>
+                    {t.expires_at && <span>到期 {new Date(t.expires_at).toLocaleDateString()}</span>}
+                    {t.last_used_at && <span>最近用 {new Date(t.last_used_at).toLocaleString()}</span>}
+                    <span>创建 {new Date(t.created_at).toLocaleDateString()}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         )}
-        {tokens.map((t) => {
-          const revoked = Boolean(t.revoked_at);
-          return (
-            <div
-              key={t.id}
-              className={`rounded-[10px] border px-3 py-2 ${
-                revoked ? "border-ink-800 opacity-50" : "border-ink-700 bg-ink-850/60"
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <span className="text-[13px] font-medium text-zinc-100">{t.name}</span>
-                <code className="font-mono text-[12px] text-zinc-500">deepsonar_*_{t.token_prefix}_…</code>
-                {revoked && <span className="font-mono text-[11px] text-red-400">已吊销</span>}
-                <span className="ml-auto flex gap-1">
-                  {!revoked && (
-                    <>
-                      <button
-                        onClick={() => act(() => api.rotateToken(t.id))}
-                        title="轮换（旧 token 立即吊销）"
-                        className="rounded p-1 text-zinc-500 hover:bg-ink-800 hover:text-acc-400"
-                      >
-                        <ArrowsClockwise size={14} />
-                      </button>
-                      <button
-                        onClick={() => act(() => api.revokeToken(t.id))}
-                        title="吊销"
-                        className="rounded p-1 text-zinc-500 hover:bg-ink-800 hover:text-red-400"
-                      >
-                        <Trash size={14} />
-                      </button>
-                    </>
-                  )}
-                  {revoked && <Prohibit size={14} className="text-zinc-600" />}
-                </span>
-              </div>
-              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[11px] text-zinc-500">
-                <span>{projectName(t.project_id)}</span>
-                <span>{t.scopes.length} scopes</span>
-                {t.expires_at && <span>到期 {new Date(t.expires_at).toLocaleDateString()}</span>}
-                {t.last_used_at && <span>最近用 {new Date(t.last_used_at).toLocaleString()}</span>}
-                <span>创建 {new Date(t.created_at).toLocaleDateString()}</span>
-              </div>
-            </div>
-          );
-        })}
-      </div>
+      </section>
     </div>
   );
 }

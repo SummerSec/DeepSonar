@@ -165,32 +165,31 @@ export function ProjectSkillSourceAllowlistPanel({
   };
 
   return (
-    <section className="overflow-hidden rounded-[18px] bg-white/[.022] ring-1 ring-white/[.06]">
+    <section className="ds-surface">
       <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
       <FeedbackNotice message={loadFeedback.message} kind={loadFeedback.kind} onDismiss={loadFeedback.clear} />
-      <div className="border-b border-white/[.055] px-4 py-3">
-        <div className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.16em] text-acc-400">
+      <div className="ds-surface-head">
+        <h3 className="ds-surface-title">
           <span>Skill 源启用白名单</span>
           <HelpTip>
             平台只划定项目可启用的 Skill/模块源；Hub 运行时从已启用集合选型（#603）。
             RoleConfig modules_json 仅为过渡缺省建议，候选必须 ⊆ 本白名单。平台控制能力始终由 Scheduler 强制注入，不受本白名单影响。Job 冻结 selector/digest；创建后 sync 不影响当次执行。首次打开会把历史 RoleConfig 已引用的源自动种子为启用，避免静默丢失。
             「模块源」里的官方源只是预置项，不限制你登记其它合规仓库；登记、同步、信任沿用平台同一套准入，登记本身不改变其它项目的授权。
           </HelpTip>
-        </div>
+        </h3>
+        <span className="ds-pill">{configured ? "已配置" : "待初始化"}</span>
       </div>
-      <div className="space-y-3 px-4 py-4">
+      <div className="ds-surface-body">
         {permissionHint && (
-          <div className="rounded-md border border-amber-900/50 bg-amber-950/20 px-3 py-2 text-[12px] text-amber-200/90">
-            {permissionHint}
-          </div>
+          <div className="ds-inline-warn">{permissionHint}</div>
         )}
-        {loading && <div role="status" className="text-[12px] text-zinc-500">刷新中…</div>}
+        {loading && <div role="status" className="ds-field-hint">刷新中…</div>}
         {sources.length === 0 ? (
-          <div className="rounded-md border border-dashed border-ink-700 px-3 py-4 text-[12px] text-zinc-500">
+          <div className="ds-empty-box">
             平台还没有任何 Skill 源。有平台级 skills:write 权限的账号可在下方登记合规仓库，再同步候选并批准启用。
           </div>
         ) : (
-          <div className="space-y-2">
+          <div className="flex flex-col gap-2">
             {sources.map((source) => {
               const readiness = describeSkillSourceReadiness({
                 source,
@@ -201,14 +200,12 @@ export function ProjectSkillSourceAllowlistPanel({
               return (
                 <div
                   key={source.skill_source_id}
-                  className={`rounded-md border px-3 py-2 ${
-                    on ? "border-acc-400/50 bg-acc-400/[.06]" : "border-ink-700"
-                  }`}
+                  className={`ds-choice-card ${on ? "is-selected" : ""}`}
                 >
-                  <label className="flex cursor-pointer items-start gap-2">
+                  <label className="flex cursor-pointer items-start gap-2.5">
                     <input
                       type="checkbox"
-                      className="mt-1 accent-emerald-500"
+                      className="mt-1 accent-[var(--accent)]"
                       checked={on}
                       aria-label={`${source.name} 本项目启用`}
                       disabled={!canProjectWrite || busy || loading}
@@ -220,31 +217,31 @@ export function ProjectSkillSourceAllowlistPanel({
                       })}
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2 text-[13px] text-zinc-100">
+                      <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--text)]">
                         <span className="font-medium">{source.name}</span>
-                        <span className={`rounded border px-1.5 py-px font-mono text-[10px] ${TONE_CLASS[readiness.tone]}`}>
+                        <span className={`rounded-full border px-2 py-px font-mono text-[10px] ${TONE_CLASS[readiness.tone]}`}>
                           {readiness.label}
                         </span>
-                        <span className="font-mono text-[10px] text-zinc-500">{source.trust_status}</span>
-                        {pending && <span className="text-[11px] text-amber-300">{pending.enabled ? "启用待保存" : "停用待保存"}</span>}
+                        <span className="font-mono text-[10px] text-[var(--muted)]">{source.trust_status}</span>
+                        {pending && <span className="text-[11px] text-[var(--badge-warn)]">{pending.enabled ? "启用待保存" : "停用待保存"}</span>}
                       </div>
-                      <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">
                         {source.repo_url}@{source.branch} · {source.module_count} 模块 ·{" "}
                         {source.synced_at ? `同步于 ${new Date(source.synced_at).toLocaleString()}` : "同步时间未知"}
                       </div>
                       {readiness.blockers.length > 0 && (
-                        <ul className="mt-1 space-y-0.5 text-[11px] text-amber-300/80">
+                        <ul className="mt-1 space-y-0.5 text-[11px] text-[var(--badge-warn)]">
                           {readiness.blockers.map((blocker) => (
                             <li key={blocker}>· {blocker}</li>
                           ))}
                         </ul>
                       )}
                       {readiness.nextStep && (
-                        <div className="mt-1 font-mono text-[11px] text-zinc-400">下一步：{readiness.nextStep}</div>
+                        <div className="mt-1 font-mono text-[11px] text-[var(--muted)]">下一步：{readiness.nextStep}</div>
                       )}
                     </div>
                   </label>
-                  <div className="mt-1.5 pl-6">
+                  <div className="mt-2 pl-6">
                     <SkillSourceCatalogActions
                       key={`${projectId}:${source.skill_source_id}`}
                       scopeKey={projectId}
@@ -272,8 +269,8 @@ export function ProjectSkillSourceAllowlistPanel({
           </div>
         )}
 
-        <div className="flex flex-col gap-2 border-t border-ink-800 pt-3">
-          <div className="flex items-center gap-1 font-mono text-[11px] uppercase tracking-[0.14em] text-zinc-500">
+        <div className="flex flex-col gap-2.5 border-t border-[var(--line)] pt-4">
+          <div className="ds-field-label">
             <span>添加 Skill 源</span>
             <HelpTip>
               新源默认隔离且未启用；同步候选后，平台批准并启用会使所有未显式停用该源的项目未来新 Job 可见。复用已有源不会改变原有信任或项目启停设置。官方源是预置选项，不是唯一选择。
@@ -284,65 +281,67 @@ export function ProjectSkillSourceAllowlistPanel({
               value={newSource.name}
               disabled={!canManagePlatform || adding || busy}
               onChange={(e) => setNewSource({ ...newSource, name: e.target.value })}
-              className="min-w-0 flex-1 rounded-md border border-ink-700 bg-ink-900/60 px-2 py-1 text-[13px] text-zinc-100 disabled:opacity-50"
+              className="theme-input-surface ds-input min-w-0 flex-1"
               placeholder="名称（如 team-agent-skills）"
             />
             <input
               value={newSource.repo_url}
               disabled={!canManagePlatform || adding || busy}
               onChange={(e) => setNewSource({ ...newSource, repo_url: e.target.value })}
-              className="min-w-0 flex-[2] rounded-md border border-ink-700 bg-ink-900/60 px-2 py-1 font-mono text-[12px] text-zinc-100 disabled:opacity-50"
+              className="theme-input-surface ds-input ds-input-mono min-w-0 flex-[2]"
               placeholder="https://github.com/example/team-agent-skills"
             />
             <input
               value={newSource.branch}
               disabled={!canManagePlatform || adding || busy}
               onChange={(e) => setNewSource({ ...newSource, branch: e.target.value })}
-              className="w-28 rounded-md border border-ink-700 bg-ink-900/60 px-2 py-1 font-mono text-[12px] text-zinc-100 disabled:opacity-50"
+              className="theme-input-surface ds-input ds-input-mono sm:w-28"
               placeholder="分支 main"
             />
             <button
               type="button"
               disabled={!canManagePlatform || adding || busy}
               onClick={() => void addSource()}
-              className="inline-flex items-center justify-center gap-1.5 rounded-md bg-acc-500 px-3 py-1 text-[13px] font-medium text-ink-950 disabled:opacity-50"
+              className="ds-primary-btn shrink-0"
             >
               <Plus size={13} weight="bold" />
               {adding ? "登记中…" : "登记"}
             </button>
           </div>
-          <div className="text-[11px] text-zinc-500">
+          <p className="ds-field-hint">
             仅支持 https Git 地址（不允许内嵌凭据，host 需在平台允许列表内）。登记成功不等于已可运行，也不自动信任。
-          </div>
+          </p>
         </div>
 
         {missingOverrides.map(([id, override]) => (
-          <div key={id} role="alert" className="text-[12px] text-amber-300">
-            源「{override.name}」已不存在；该项未保存更改不会转移到其它源。
-            <button type="button" disabled={busy} onClick={() => update((current) => {
-              const next = { ...current.overrides };
-              delete next[id];
-              return { ...current, overrides: next };
-            })}>取消该项更改</button>
+          <div key={id} role="alert" className="ds-inline-warn">
+            <span>
+              源「{override.name}」已不存在；该项未保存更改不会转移到其它源。
+              <button type="button" disabled={busy} className="ml-2 underline" onClick={() => update((current) => {
+                const next = { ...current.overrides };
+                delete next[id];
+                return { ...current, overrides: next };
+              })}>取消该项更改</button>
+            </span>
           </div>
         ))}
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <div className="text-[11px] text-zinc-500">
-            {configured ? "已配置（fail-closed）" : "首次读取将种子化历史引用"}
-          </div>
-          <div className="flex items-center gap-2">
-            <button type="button" disabled={busy || !dirty} onClick={() => update((current) => ({ ...current, overrides: {} }))}
-              className="text-[12px] text-zinc-400 disabled:opacity-50">取消未保存更改</button>
-            <button
-              type="button"
-              disabled={busy || loading || adding || !dirty || !canProjectWrite || missingOverrides.length > 0}
-              onClick={() => void save()}
-              className="inline-flex items-center gap-1.5 rounded-md bg-acc-500 px-3 py-1.5 text-[13px] font-medium text-ink-950 disabled:opacity-50"
-            >
-              <FloppyDisk size={13} />
-              {busy ? "保存中…" : "保存"}
-            </button>
-          </div>
+      </div>
+      <div className="ds-surface-footer">
+        <span className="ds-surface-meta">
+          {configured ? "已配置（fail-closed）" : "首次读取将种子化历史引用"}
+        </span>
+        <div className="flex items-center gap-3">
+          <button type="button" disabled={busy || !dirty} onClick={() => update((current) => ({ ...current, overrides: {} }))}
+            className="ds-field-link text-[var(--muted)]">取消未保存更改</button>
+          <button
+            type="button"
+            disabled={busy || loading || adding || !dirty || !canProjectWrite || missingOverrides.length > 0}
+            onClick={() => void save()}
+            className="ds-primary-btn"
+          >
+            <FloppyDisk size={14} />
+            {busy ? "保存中…" : "保存"}
+          </button>
         </div>
       </div>
     </section>

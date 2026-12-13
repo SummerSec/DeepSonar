@@ -14,10 +14,6 @@ export interface TaskEnvironmentFieldsProps {
   disabled?: boolean;
 }
 
-const inputCls =
-  "theme-input-surface w-full border px-3.5 py-2.5 text-[13px] leading-6 text-zinc-200 outline-none transition-colors placeholder:text-zinc-600 disabled:cursor-not-allowed disabled:opacity-50";
-const labelCls = "mb-1.5 block font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500";
-
 function environmentHint(
   software: string,
   version: string,
@@ -40,17 +36,17 @@ function environmentHint(
         };
       }
     }
-    return { text: "本次任务会把该软件版本冻结进快照，并按它检索与判定适用知识。", warn: false };
+    return { text: "提交后冻结进快照，并按此版本匹配知识。", warn: false };
   }
   if (projectDefault?.state === "default") {
     const label = [projectDefault.value.software, projectDefault.value.version].filter(Boolean).join(" ");
-    return { text: `沿用：项目默认 ${label}（留空即使用，填写可覆盖）`, warn: false };
+    return { text: `沿用：项目默认 ${label}，填写可覆盖`, warn: false };
   }
   if (projectDefault?.state === "loading") return { text: "正在读取项目默认环境…", warn: false };
   if (projectDefault?.state === "unavailable") {
-    return { text: "暂时无法预览项目默认环境。留空时，提交会重新读取；也可以直接填写。", warn: false };
+    return { text: "暂时无法预览项目默认环境，留空时提交会重新读取。", warn: false };
   }
-  return { text: "留空即不声明：本次任务按「未证实」处理适用知识；之后要按版本检索，需要再声明一次。", warn: false };
+  return { text: "留空即不声明，适用知识按「未证实」处理。", warn: false };
 }
 
 export function TaskEnvironmentFields({
@@ -63,32 +59,32 @@ export function TaskEnvironmentFields({
 }: TaskEnvironmentFieldsProps) {
   const hint = environmentHint(software, version, projectDefault);
   return (
-    <div className="min-w-0 space-y-2">
-      <div className="grid gap-3 sm:grid-cols-2">
-        <label className="block min-w-0">
-          <span className={labelCls}>目标软件（可选）</span>
+    <div className="ds-field">
+      <div className="ds-grid-2">
+        <label className="ds-field">
+          <span className="ds-field-label">目标软件</span>
           <input
             value={software}
             onChange={(e) => onSoftware(e.target.value)}
             disabled={disabled}
-            className={inputCls}
+            className="theme-input-surface ds-input"
             placeholder="例如：openharmony"
             maxLength={80}
           />
         </label>
-        <label className="block min-w-0">
-          <span className={labelCls}>目标版本（可选）</span>
+        <label className="ds-field">
+          <span className="ds-field-label">目标版本</span>
           <input
             value={version}
             onChange={(e) => onVersion(e.target.value)}
             disabled={disabled}
-            className={inputCls}
+            className="theme-input-surface ds-input"
             placeholder="例如：16.0"
             maxLength={80}
           />
         </label>
       </div>
-      <p className={`text-xs ${hint.warn ? "text-amber-300" : "text-zinc-500"}`}>
+      <p className={hint.warn ? "ds-field-warn" : "ds-field-hint"}>
         {hint.text}
       </p>
     </div>

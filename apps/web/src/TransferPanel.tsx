@@ -42,46 +42,27 @@ function ModulePicker<T extends string>({
   onClear: () => void;
 }) {
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-zinc-500">导出模块</span>
-        <button
-          type="button"
-          onClick={onSelectAll}
-          className="font-mono text-[10px] text-zinc-400 underline-offset-2 hover:text-zinc-200 hover:underline"
-        >
-          全选
-        </button>
-        <button
-          type="button"
-          onClick={onClear}
-          className="font-mono text-[10px] text-zinc-400 underline-offset-2 hover:text-zinc-200 hover:underline"
-        >
-          清空
-        </button>
-        <span className="font-mono text-[10px] text-zinc-600">
-          已选 {selected.size}/{modules.length}
-        </span>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="ds-field-label">导出模块</span>
+        <button type="button" onClick={onSelectAll} className="ds-field-link">全选</button>
+        <button type="button" onClick={onClear} className="ds-field-link">清空</button>
+        <span className="ds-field-meta ml-auto">已选 {selected.size}/{modules.length}</span>
       </div>
-      <div className="grid gap-1.5 sm:grid-cols-2">
+      <div className="ds-grid-2">
         {modules.map((mod) => {
           const checked = selected.has(mod.id);
           return (
-            <label
-              key={mod.id}
-              className={`flex cursor-pointer items-start gap-2.5 rounded-xl px-3 py-2.5 ring-1 transition-colors ${
-                checked ? "bg-white/[.04] ring-white/[.12]" : "ring-white/[.05] hover:bg-white/[.02]"
-              }`}
-            >
+            <label key={mod.id} className={`ds-option-tile ${checked ? "is-selected" : ""}`}>
               <input
                 type="checkbox"
                 checked={checked}
                 onChange={() => onToggle(mod.id)}
-                className="mt-1 accent-zinc-300"
+                className="mt-1"
               />
               <span className="min-w-0">
-                <span className="block text-[13px] text-zinc-200">{mod.label}</span>
-                <span className="mt-0.5 block text-[11px] leading-4 text-zinc-600">{mod.hint}</span>
+                <span className="block text-[13px] font-medium text-[var(--text)]">{mod.label}</span>
+                <span className="mt-0.5 block text-[12px] leading-5 text-[var(--muted)]">{mod.hint}</span>
               </span>
             </label>
           );
@@ -285,55 +266,65 @@ export function TransferPanel({
   const isPlatformPreview = preview?.kind === "platform";
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="ds-settings-column">
       <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
       <FeedbackNotice message={loadError} kind={loadKind} onDismiss={clearLoadError} action={{ label: "重试", onClick: reload }} />
 
-      <section>
-        <div className="mb-2 font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
-          {isPlatform ? "导出平台配置" : "导出项目"}
-          <HelpTip>
-            {isPlatform ? (
-              <>
-                导出全局规则、角色注册表、全局 RoleConfig、Skill 源与凭据<strong>元数据</strong>
-                。不含项目任务、API Token、主密钥与 Secret 明文。
-              </>
-            ) : (
-              <>
-                生成 <code>.deepsonarpack</code>。默认不含 Secret 明文、API Token 与 Job Token。
-                有活动 Job 时请用证据归档；完整项目与任务/Finding 快照需等待任务结束。
-              </>
-            )}
-          </HelpTip>
+      <section className="ds-surface">
+        <div className="ds-surface-head">
+          <h3 className="ds-surface-title">
+            {isPlatform ? "导出平台配置" : "导出项目"}
+            <HelpTip>
+              {isPlatform ? (
+                <>
+                  导出全局规则、角色注册表、全局配置、模块源与凭据<strong>元数据</strong>，不含项目任务、Token 与密钥明文。
+                </>
+              ) : (
+                <>
+                  生成 <code>.deepsonarpack</code>，默认不含密钥明文与 Token；完整快照需等待活动任务结束。
+                </>
+              )}
+            </HelpTip>
+          </h3>
+          <button
+            type="button"
+            disabled={
+              busy
+              || (isPlatform && platformModules.size === 0)
+              || (!isPlatform && preset === "custom" && projectModules.size === 0)
+            }
+            onClick={createExport}
+            className="ds-primary-btn"
+          >
+            <DownloadSimple size={14} /> {isPlatform ? "导出平台配置" : "开始导出"}
+          </button>
         </div>
 
-        {!isPlatform && (
-          <div className="flex flex-col gap-2">
-            {PROJECT_PRESETS.map((p) => (
-              <label
-                key={p.id}
-                className={`flex cursor-pointer items-start gap-3 rounded-xl px-3 py-2.5 ring-1 transition-colors ${
-                  preset === p.id ? "bg-white/[.04] ring-white/[.12]" : "ring-white/[.05] hover:bg-white/[.02]"
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="preset"
-                  checked={preset === p.id}
-                  onChange={() => setPreset(p.id)}
-                  className="mt-1 accent-zinc-300"
-                />
-                <span>
-                  <span className="block text-[13px] text-zinc-200">{p.label}</span>
-                  <span className="block text-[11px] text-zinc-600">{p.hint}</span>
-                </span>
-              </label>
-            ))}
-          </div>
-        )}
+        <div className="ds-surface-body">
+          {!isPlatform && (
+            <div className="flex flex-col gap-2">
+              {PROJECT_PRESETS.map((p) => (
+                <label
+                  key={p.id}
+                  className={`ds-option-tile ${preset === p.id ? "is-selected" : ""}`}
+                >
+                  <input
+                    type="radio"
+                    name="preset"
+                    checked={preset === p.id}
+                    onChange={() => setPreset(p.id)}
+                    className="mt-1"
+                  />
+                  <span>
+                    <span className="block text-[13px] font-medium text-[var(--text)]">{p.label}</span>
+                    <span className="block text-[12px] text-[var(--muted)]">{p.hint}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
 
-        {!isPlatform && preset === "custom" && (
-          <div className="mt-3">
+          {!isPlatform && preset === "custom" && (
             <ModulePicker
               modules={PROJECT_EXPORT_MODULES}
               selected={projectModules}
@@ -341,147 +332,119 @@ export function TransferPanel({
               onSelectAll={() => setProjectModules(new Set(PROJECT_EXPORT_MODULES.map((m) => m.id)))}
               onClear={() => setProjectModules(new Set())}
             />
+          )}
+
+          {isPlatform && (
+            <ModulePicker
+              modules={PLATFORM_MODULES}
+              selected={platformModules}
+              onToggle={(id) => setPlatformModules((current) => toggleSet(current, id))}
+              onSelectAll={() => setPlatformModules(new Set(PLATFORM_MODULES.map((m) => m.id)))}
+              onClear={() => setPlatformModules(new Set())}
+            />
+          )}
+
+          <div className="ds-divider-top">
+            {exports.length === 0 ? (
+              <div className="ds-field-hint">暂无导出记录</div>
+            ) : exports.map((ex) => (
+              <div key={ex.id} className="ds-list-row">
+                <span className="font-mono text-[12px] text-[var(--text)]">{ex.preset}</span>
+                <span className="ds-pill">{ex.status}</span>
+                {ex.error && <span className="ds-field-error">{ex.error}</span>}
+                {ex.status === "succeeded" && (
+                  <button
+                    type="button"
+                    onClick={() => download(ex.id)}
+                    className="ds-field-link ml-auto"
+                  >
+                    下载
+                  </button>
+                )}
+                {(ex.status === "pending" || ex.status === "collecting" || ex.status === "packaging") && (
+                  <ArrowsClockwise size={13} className="ml-auto animate-spin text-[var(--muted)]" />
+                )}
+              </div>
+            ))}
           </div>
-        )}
-
-        {isPlatform && (
-          <ModulePicker
-            modules={PLATFORM_MODULES}
-            selected={platformModules}
-            onToggle={(id) => setPlatformModules((current) => toggleSet(current, id))}
-            onSelectAll={() => setPlatformModules(new Set(PLATFORM_MODULES.map((m) => m.id)))}
-            onClear={() => setPlatformModules(new Set())}
-          />
-        )}
-
-        <button
-          type="button"
-          disabled={
-            busy
-            || (isPlatform && platformModules.size === 0)
-            || (!isPlatform && preset === "custom" && projectModules.size === 0)
-          }
-          onClick={createExport}
-          className="mt-3 flex items-center gap-1.5 rounded-md bg-acc-500 px-3 py-1.5 text-[13px] font-medium text-ink-950 hover:bg-acc-400 disabled:opacity-50"
-        >
-          <DownloadSimple size={14} /> {isPlatform ? "导出平台配置" : "开始导出"}
-        </button>
-
-        <div className="mt-4 space-y-2">
-          {exports.length === 0 && <div className="text-[12px] text-zinc-600">暂无导出记录</div>}
-          {exports.map((ex) => (
-            <div
-              key={ex.id}
-              className="flex flex-wrap items-center gap-2 rounded-lg bg-white/[.02] px-3 py-2 ring-1 ring-white/[.05]"
-            >
-              <span className="font-mono text-[11px] text-zinc-500">{ex.preset}</span>
-              <span className="font-mono text-[11px] text-zinc-400">{ex.status}</span>
-              {ex.error && <span className="text-[11px] text-red-300/80">{ex.error}</span>}
-              {ex.status === "succeeded" && (
-                <button
-                  type="button"
-                  onClick={() => download(ex.id)}
-                  className="ml-auto text-[11px] text-zinc-300 underline-offset-2 hover:underline"
-                >
-                  下载
-                </button>
-              )}
-              {(ex.status === "pending" || ex.status === "collecting" || ex.status === "packaging") && (
-                <ArrowsClockwise size={12} className="animate-spin text-zinc-600" />
-              )}
-            </div>
-          ))}
         </div>
       </section>
 
-      <section className="border-t border-ink-800 pt-4">
-        <div className="mb-2 font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
-          导入
-          <HelpTip>
-            {isPlatform
-              ? "仅接受平台配置文件；项目数据请到「项目 → 数据」。"
-              : "仅接受本项目数据文件；平台配置请到「平台数据与调度」。"}
-          </HelpTip>
+      <section className="ds-surface">
+        <div className="ds-surface-head">
+          <h3 className="ds-surface-title">
+            导入
+            <HelpTip>
+              {isPlatform
+                ? "仅接受平台配置文件；项目数据请到「项目 → 数据」。"
+                : "仅接受本项目数据文件；平台配置请到「平台数据与调度」。"}
+            </HelpTip>
+          </h3>
+          <label className="ds-chip-btn cursor-pointer">
+            <UploadSimple size={14} />
+            选择 .deepsonarpack
+            <input
+              type="file"
+              accept=".deepsonarpack,application/zip,application/octet-stream"
+              className="hidden"
+              disabled={busy}
+              onChange={(e) => onUpload(e.target.files?.[0] ?? null)}
+            />
+          </label>
         </div>
-        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-white/[.04] px-3 py-1.5 text-[13px] text-zinc-300 ring-1 ring-white/[.08] hover:bg-white/[.07]">
-          <UploadSimple size={14} />
-          选择 .deepsonarpack
-          <input
-            type="file"
-            accept=".deepsonarpack,application/zip,application/octet-stream"
-            className="hidden"
-            disabled={busy}
-            onChange={(e) => onUpload(e.target.files?.[0] ?? null)}
-          />
-        </label>
 
         {preview && (
-          <div className="mt-4 space-y-3 rounded-xl bg-white/[.02] p-3 ring-1 ring-white/[.06]">
-            <div className="text-[13px] text-zinc-200">
-              {isPlatformPreview ? "平台配置包" : `来源：${preview.source?.project_name ?? "—"}`}{" "}
-              <span className="font-mono text-[10px] text-zinc-600">
-                {preview.source?.project_id?.slice(0, 12)}
-              </span>
+          <div className="ds-surface-body">
+            <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-[var(--text)]">
+              <span>{isPlatformPreview ? "平台配置包" : `来源：${preview.source?.project_name ?? "—"}`}</span>
+              {preview.source?.project_id && (
+                <span className="ds-pill font-mono">{preview.source.project_id.slice(0, 12)}</span>
+              )}
             </div>
-            <div className="font-mono text-[11px] text-zinc-500">
+            <div className="ds-field-hint font-mono">
               模块：{preview.selected_modules.join(", ")}
             </div>
             {Object.keys(preview.counts ?? {}).length > 0 && (
-              <div className="font-mono text-[11px] text-zinc-600">
+              <div className="ds-field-hint font-mono">
                 计数：{JSON.stringify(preview.counts)}
               </div>
             )}
             {preview.warnings?.map((w) => (
-              <div key={w} className="text-[11px] text-amber-200/70">
-                · {w}
-              </div>
+              <div key={w} className="ds-field-warn">· {w}</div>
             ))}
             {preview.conflicts?.map((c) => (
-              <div key={`${c.module}-${c.key}`} className="text-[11px] text-zinc-500">
+              <div key={`${c.module}-${c.key}`} className="ds-field-hint">
                 冲突 [{c.module}] {c.message}
               </div>
             ))}
             {preview.credential_mappings_required?.length > 0 && (
-              <div className="text-[11px] text-zinc-500">
+              <div className="ds-field-hint">
                 Credential 待映射：{preview.credential_mappings_required.map((c) => c.name).join(", ")}
               </div>
             )}
 
             {isPlatformPreview ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={applyPlatform}
-                className="rounded-md bg-acc-500 px-3 py-1.5 text-[12px] font-medium text-ink-950 disabled:opacity-50"
-              >
-                合并到本实例平台配置
-              </button>
+              <div>
+                <button type="button" disabled={busy} onClick={applyPlatform} className="ds-primary-btn">
+                  合并到本实例平台配置
+                </button>
+              </div>
             ) : (
               <>
-                <div>
-                  <label className="mb-1 block font-mono text-[10px] text-zinc-600">新项目名称</label>
+                <label className="ds-field">
+                  <span className="ds-field-label">新项目名称</span>
                   <input
                     value={importName}
                     onChange={(e) => setImportName(e.target.value)}
-                    className="w-full rounded-md border border-ink-700 bg-ink-850 px-3 py-2 font-mono text-[13px] text-zinc-200"
+                    className="theme-input-surface ds-input ds-input-mono"
                   />
-                </div>
+                </label>
                 <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={applyCreate}
-                    className="rounded-md bg-acc-500 px-3 py-1.5 text-[12px] font-medium text-ink-950 disabled:opacity-50"
-                  >
+                  <button type="button" disabled={busy} onClick={applyCreate} className="ds-primary-btn">
                     创建为新项目
                   </button>
                   {projectId && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={applyMergeProject}
-                      className="rounded-md bg-white/[.06] px-3 py-1.5 text-[12px] text-zinc-300 ring-1 ring-white/[.08] disabled:opacity-50"
-                    >
+                    <button type="button" disabled={busy} onClick={applyMergeProject} className="ds-chip-btn">
                       合并配置到当前项目
                     </button>
                   )}

@@ -823,7 +823,6 @@ export function RuntimeImagesPage() {
     <div className="page-scroll">
       <PageHeader
         title={projectId ? "镜像 · 项目视图" : "镜像市场"}
-        eyebrow="TRUSTED RUNTIME CATALOG"
         subtitle={undefined}
         actions={
           !projectId ? (

@@ -15,7 +15,7 @@ function SecretField({
   minLength,
   placeholder,
   hint,
-  monoClass = "font-mono text-[14px]",
+  monoClass = "ds-input-mono",
   revealLabel = "显示密码",
   hideLabel = "隐藏密码",
 }: {
@@ -33,10 +33,8 @@ function SecretField({
 }) {
   const [revealed, setRevealed] = useState(false);
   return (
-    <label className="block">
-      <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-600">
-        {label}
-      </span>
+    <label className="ds-field">
+      <span className="ds-field-label">{label}</span>
       <div className="relative">
         <input
           type={revealed ? "text" : "password"}
@@ -45,21 +43,21 @@ function SecretField({
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
           spellCheck={false}
-          className={`w-full rounded-lg border border-ink-700 bg-ink-850 px-3 py-2.5 pr-10 ${monoClass} text-zinc-100 outline-none focus:border-acc-500`}
+          className={`theme-input-surface ds-input pr-10 ${monoClass}`}
           required={required}
           minLength={minLength}
         />
         <button
           type="button"
           onClick={() => setRevealed((v) => !v)}
-          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-zinc-500 hover:text-zinc-300"
+          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-[var(--muted)] hover:text-[var(--text)]"
           aria-label={revealed ? hideLabel : revealLabel}
           title={revealed ? hideLabel : revealLabel}
         >
           {revealed ? <EyeSlash size={16} /> : <Eye size={16} />}
         </button>
       </div>
-      {hint && <span className="mt-1 block text-[11px] leading-5 text-zinc-600">{hint}</span>}
+      {hint && <span className="ds-field-hint">{hint}</span>}
     </label>
   );
 }
@@ -84,7 +82,7 @@ export function LoginPage() {
 
   if (loading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] text-zinc-500">
+      <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] text-[var(--muted)]">
         加载中…
       </div>
     );
@@ -122,25 +120,25 @@ export function LoginPage() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4">
-      <div className="theme-drawer w-full max-w-md rounded-[24px] p-8 ring-1 ring-[var(--line-strong)]">
-        <div className="mb-8 flex items-center gap-3">
+      <div className="ds-surface w-full max-w-md p-7 sm:p-8">
+        <div className="mb-6 flex items-center gap-3">
           <div className="brand-mark">
             <DeepSonarMark />
           </div>
           <div>
-            <div className="text-[16px] font-semibold text-zinc-100">DeepSonar</div>
-            <div className="font-mono text-[10px] tracking-[0.14em] text-zinc-600">
-              {status?.bootstrap_available ? "CREATE FIRST ADMIN" : "SIGN IN"}
+            <div className="text-[17px] font-semibold text-[var(--text)]">DeepSonar</div>
+            <div className="text-[12px] text-[var(--muted)]">
+              {status?.bootstrap_available ? "初始化首位管理员" : "登录控制台"}
             </div>
           </div>
         </div>
 
         {status?.bootstrap_available && (
-          <p className="mb-4 text-[12px] leading-5 text-zinc-500">
-            尚无用户。创建首位管理员账号后即可登录控制台。
+          <p className="ds-field-hint mb-4">
+            尚无用户，创建首位管理员账号后即可登录控制台。
           </p>
         )}
-        <div className="theme-surface mb-4 flex gap-1 rounded-full p-1">
+        <div className="ds-segmented is-block mb-5" role="tablist" aria-label="登录方式">
           {(status?.bootstrap_available
             ? (["bootstrap", "token"] as const)
             : (["login", "token"] as const)
@@ -148,40 +146,36 @@ export function LoginPage() {
             <button
               key={m}
               type="button"
+              role="tab"
+              aria-selected={mode === m}
               onClick={() => setMode(m)}
-              className={`flex-1 rounded-full py-1.5 text-[11px] transition-colors ${
-                mode === m ? "theme-chip text-zinc-100" : "text-zinc-600 hover:text-zinc-300"
-              }`}
+              className="ds-segmented-btn"
             >
               {m === "login" ? "账号登录" : m === "bootstrap" ? "创建管理员" : "API Token"}
             </button>
           ))}
         </div>
 
-        <form onSubmit={submit} className="flex flex-col gap-3">
+        <form onSubmit={submit} className="flex flex-col gap-4">
           {mode !== "token" ? (
             <>
-              <label className="block">
-                <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-600">
-                  用户名
-                </span>
+              <label className="ds-field">
+                <span className="ds-field-label">用户名</span>
                 <input
                   autoComplete="username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  className="w-full rounded-lg border border-ink-700 bg-ink-850 px-3 py-2.5 font-mono text-[14px] text-zinc-100 outline-none focus:border-acc-500"
+                  className="theme-input-surface ds-input ds-input-mono"
                   required
                 />
               </label>
               {mode === "bootstrap" && (
-                <label className="block">
-                  <span className="mb-1 block font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-600">
-                    显示名（可选）
-                  </span>
+                <label className="ds-field">
+                  <span className="ds-field-label">显示名（可选）</span>
                   <input
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
-                    className="w-full rounded-lg border border-ink-700 bg-ink-850 px-3 py-2.5 text-[14px] text-zinc-100 outline-none focus:border-acc-500"
+                    className="theme-input-surface ds-input"
                   />
                 </label>
               )}
@@ -202,15 +196,15 @@ export function LoginPage() {
               placeholder="deepsonar_… 或 deepsonar_user_…"
               autoComplete="off"
               required
-              monoClass="font-mono text-[12px]"
+              monoClass="ds-input-mono text-[12px]"
               revealLabel="显示 Token"
               hideLabel="隐藏 Token"
-              hint="默认隐藏明文。用户会话与 API Token 会分 key 存入本机。"
+              hint="默认隐藏明文，用户会话与 API Token 会分开保存在本机。"
             />
           )}
 
           {error && (
-            <div className="text-[12px] text-red-300/90" role="alert">
+            <div className="ds-inline-alert" role="alert">
               {error}
             </div>
           )}
@@ -218,7 +212,7 @@ export function LoginPage() {
           <button
             type="submit"
             disabled={busy}
-            className="mt-2 rounded-lg bg-acc-500 py-2.5 text-[14px] font-medium text-ink-950 transition-colors hover:bg-acc-400 disabled:opacity-50"
+            className="ds-primary-btn mt-1 w-full justify-center"
           >
             {busy ? "处理中…" : mode === "bootstrap" ? "创建并登录" : "登录"}
           </button>

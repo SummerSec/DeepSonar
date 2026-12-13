@@ -5,7 +5,7 @@ import { TaskNetworkEditor } from "../components/TaskNetworkEditor";
 import { SnapshotConfigurationNotice } from "../components/SnapshotConfigurationNotice";
 import { parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } from "../task-contract-editor";
 import { ApiRequestError } from "../login-error";
-import { AirplaneTakeoff, Archive, ArrowClockwise, ArrowUpRight, Clock, GitMerge, Pause, Play, Plus, Sparkle, Trash, WarningCircle, X } from "@phosphor-icons/react";
+import { AirplaneTakeoff, Archive, ArrowClockwise, ArrowUpRight, CaretRight, GitMerge, Pause, Play, Plus, Trash, WarningCircle, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, type EffectiveFindingProtocol, type FindingProtocolConfig, type FindingSummary, type Project } from "../api";
@@ -28,15 +28,12 @@ import { useProjectDefault } from "./use-project-default.js";
 type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
 /** 立即开始，或指定墙钟时间（按浏览器本地时区选择，提交为 ISO UTC）。 */
 type ScheduleMode = "immediate" | "at";
-const inputCls =
-  "theme-input-surface w-full border px-3.5 py-2.5 text-[13px] leading-6 text-zinc-200 outline-none transition-colors placeholder:text-zinc-600";
-const labelCls = "mb-1.5 block font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500";
 
 function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }: { projectId: string; initialSeedIds?: string[]; onDone: (canvasId: string) => void; onCancel: () => void; flash: ReturnType<typeof useOperationFeedback>["flash"] }) {
   const projectDefault = useProjectDefault(projectId);
   const [form, setForm] = useState<{ title: string; content: string; kind: "standard" | "compose"; network: "project" | "allow" | "deny"; schedule: ScheduleMode; startAtLocal: string; targetSoftware: string; targetVersion: string }>({
     title: initialSeedIds.length ? "围绕选中 Finding 继续深挖" : "",
-    content: initialSeedIds.length ? "只围绕选中 Finding 做确认、补证或组合链，不扩大资产范围。" : "",
+    content: initialSeedIds.length ? "围绕选中 Finding 做确认、补证或组合链分析。" : "",
     kind: initialSeedIds.length ? "compose" : "standard",
     network: "project",
     schedule: "immediate",
@@ -44,6 +41,7 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
     targetSoftware: "",
     targetVersion: "",
   });
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [contractDraft, setContractDraft] = useState("");
   const [deviceDraft, setDeviceDraft] = useState(EMPTY_TASK_DEVICE);
   const parsedDevice = parseTaskDevice(deviceDraft);
@@ -119,18 +117,38 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
     return iso ? formatBeijingTime(iso) : null;
   }, [form.schedule, form.startAtLocal, scheduleIssue]);
 
+  const customEnvLabel = [form.targetSoftware.trim(), form.targetVersion.trim()].filter(Boolean).join(" ");
+  const defaultEnvLabel = projectDefault.state === "default"
+    ? [projectDefault.value.software, projectDefault.value.version].filter(Boolean).join(" ")
+    : "";
+  const hasCustomOptions = form.schedule === "at"
+    || form.network !== "project"
+    || Boolean(deviceDraft.transport)
+    || Boolean(customEnvLabel)
+    || findingProtocol !== null
+    || Boolean(contractDraft.trim());
+  const optionSummaryParts = [
+    form.schedule === "at" ? (scheduledPreview ? `定时 ${scheduledPreview}` : "指定时间") : "立即开始",
+    form.network === "allow" ? "允许出网" : form.network === "deny" ? "禁止出网" : "网络继承项目",
+    deviceDraft.transport ? `设备 ${deviceDraft.transport}` : "无需设备",
+    ...(customEnvLabel ? [`环境 ${customEnvLabel}`] : defaultEnvLabel ? [`环境 ${defaultEnvLabel}`] : []),
+    ...(findingProtocol !== null ? ["自定义协议"] : []),
+    ...(contractDraft.trim() ? ["含契约"] : []),
+  ];
+  const blockingError = scheduleIssue ?? parsedDevice.error ?? parsedContract.error ?? null;
+
   return (
-    <div className="surface-shell mb-5 deepsonar-reveal">
+    <div className="ds-composer-shell deepsonar-reveal">
       <form
-        className="surface-core p-5 sm:p-6"
+        className="ds-surface"
         onSubmit={async (e) => {
           e.preventDefault();
           if (submitting || createdCanvasId) return;
-          if (parsedContract.error) return flash(parsedContract.error, "error");
-          if (parsedDevice.error) return flash(parsedDevice.error, "error");
+          if (parsedContract.error) { setOptionsOpen(true); return flash(parsedContract.error, "error"); }
+          if (parsedDevice.error) { setOptionsOpen(true); return flash(parsedDevice.error, "error"); }
           setContractFeedback({});
-          if (!form.title.trim()) return flash("请写明希望得到的结果", "error");
-          if (!form.content.trim()) return flash("请补充必要背景或边界", "error");
+          if (!form.title.trim()) return flash("请填写任务标题", "error");
+          if (!form.content.trim()) return flash("请填写任务描述", "error");
           if (form.kind === "compose" && selectedSeedIds.size === 0) {
             return flash("组合续挖任务至少选择 1 条可代入 Finding", "error");
           }
@@ -138,9 +156,9 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
           let scheduledStartAt: string | undefined;
           if (form.schedule === "at") {
             const issue = scheduleTimeIssue(form.startAtLocal);
-            if (issue) return flash(issue, "error");
+            if (issue) { setOptionsOpen(true); return flash(issue, "error"); }
             const iso = parseDatetimeLocalToIso(form.startAtLocal);
-            if (!iso) return flash("请选择合法的开始时间", "error");
+            if (!iso) { setOptionsOpen(true); return flash("请选择合法的开始时间", "error"); }
             scheduledStartAt = iso;
           }
           setSubmitting(true);
@@ -176,60 +194,10 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
           }
         }}
       >
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <div className="eyebrow"><span />NEW INTENT</div>
-            <h2 className="mt-3 text-xl font-medium tracking-[-.035em] text-zinc-100">描述结果，而不是编排步骤</h2>
-            <p className="mt-1.5 max-w-2xl text-[12px] leading-6 text-zinc-500">
-              系统会从意图推导范围、角色和执行顺序。你只需要提供判断完成与否所必需的信息。
-            </p>
-          </div>
-          <button type="button" onClick={onCancel} className="shrink-0 rounded-full p-2 text-zinc-600 hover:bg-white/5 hover:text-zinc-200" aria-label="关闭">
-            <X size={15} />
-          </button>
-        </div>
-
-        <div className="mt-6 space-y-4">
-          <label className="block">
-            <span className={labelCls}>希望得到什么结果 *</span>
-            <input
-              id="task-title"
-              autoFocus
-              value={form.title}
-              onChange={(e) => setForm({ ...form, title: e.target.value })}
-              className={inputCls}
-              placeholder="例如：确认登录与权限链路是否存在可利用绕过"
-              maxLength={200}
-            />
-          </label>
-
-          <label className="block">
-            <span className={labelCls}>必要背景、边界与完成标准 *</span>
-            <textarea
-              id="task-content"
-              value={form.content}
-              onChange={(e) => setForm({ ...form, content: e.target.value })}
-              className={`${inputCls} min-h-36 resize-y`}
-              placeholder="代码位置、关注的业务场景、已知限制，以及你期望看到的证据。无需指定 Agent 或执行步骤。"
-              maxLength={20_000}
-              rows={5}
-            />
-          </label>
-
-          <TaskEnvironmentFields
-            software={form.targetSoftware}
-            version={form.targetVersion}
-            onSoftware={(value) => setForm((prev) => ({ ...prev, targetSoftware: value }))}
-            onVersion={(value) => setForm((prev) => ({ ...prev, targetVersion: value }))}
-            projectDefault={projectDefault}
-            disabled={submitting || Boolean(createdCanvasId)} />
-
-          <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={submitting || Boolean(createdCanvasId)} />
-          <TaskContractFeedbackView feedback={contractFeedback} />
-
-          <fieldset className="m-0 min-w-0 border-0 p-0">
-            <legend className={`${labelCls} px-0`}>任务类型</legend>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup" aria-label="任务类型">
+        <div className="ds-surface-head">
+          <h2 className="ds-surface-title ds-surface-title-lg">下达任务</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="ds-segmented" role="radiogroup" aria-label="任务类型">
               <button
                 type="button"
                 role="radio"
@@ -238,67 +206,98 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
                   setForm({ ...form, kind: "standard" });
                   setSelectedSeedIds(new Set());
                 }}
-                className={`rounded-lg border px-3.5 py-3 text-left transition-colors ${form.kind === "standard" ? "border-acc-400/35 bg-acc-500/[.08] text-zinc-100" : "theme-input-surface text-zinc-400 hover:border-white/[.12]"}`}
+                className="ds-segmented-btn"
               >
-                <span className="block text-[13px] font-medium">普通任务</span>
-                <span className="mt-0.5 block text-[11px] leading-5 text-zinc-600">从空画布开始，不代入项目历史发现</span>
+                普通任务
               </button>
               <button
                 type="button"
                 role="radio"
                 aria-checked={form.kind === "compose"}
                 onClick={() => setForm({ ...form, kind: "compose" })}
-                className={`rounded-lg border px-3.5 py-3 text-left transition-colors ${form.kind === "compose" ? "border-acc-400/35 bg-acc-500/[.08] text-zinc-100" : "theme-input-surface text-zinc-400 hover:border-white/[.12]"}`}
+                className="ds-segmented-btn"
               >
-                <span className="flex items-center gap-2 text-[13px] font-medium"><GitMerge size={15} />组合续挖</span>
-                <span className="mt-0.5 block text-[11px] leading-5 text-zinc-600">选择要深挖的 Finding（含未确认），新画布只围绕这些条目，不扩大资产范围</span>
+                <GitMerge size={14} aria-hidden="true" />
+                组合续挖
               </button>
             </div>
-          </fieldset>
+            <button type="button" onClick={onCancel} className="ds-close-btn" aria-label="关闭">
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+
+        <div className="ds-surface-body">
+          <label className="ds-field">
+            <span className="ds-field-label">任务标题 <span className="ds-field-required">*</span></span>
+            <input
+              id="task-title"
+              autoFocus
+              value={form.title}
+              onChange={(e) => setForm({ ...form, title: e.target.value })}
+              className="theme-input-surface ds-input"
+              placeholder="例如：确认登录与权限链路是否存在越权绕过"
+              maxLength={200}
+            />
+          </label>
+
+          <label className="ds-field">
+            <span className="ds-field-label">任务描述 <span className="ds-field-required">*</span></span>
+            <textarea
+              id="task-content"
+              value={form.content}
+              onChange={(e) => setForm({ ...form, content: e.target.value })}
+              className="theme-input-surface ds-input ds-textarea"
+              placeholder="填写目标范围、已知边界与期望证据"
+              maxLength={20_000}
+              rows={5}
+            />
+          </label>
 
           {form.kind === "compose" && (
-            <section className="theme-surface rounded-lg border p-4" aria-labelledby="compose-seeds-heading">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 id="compose-seeds-heading" className="text-[13px] font-medium text-zinc-200">代入 Finding</h3>
-                  <p className="mt-0.5 text-[11px] leading-5 text-zinc-600">选择要深挖的 Finding（含未确认），新画布只围绕这些条目，不扩大资产范围。提交后摘要随任务冻结。</p>
+            <section className="ds-divider-top flex flex-col gap-3" aria-labelledby="compose-seeds-heading">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 id="compose-seeds-heading" className="ds-surface-title">选择要深挖的 Finding（含未确认）</h3>
+                  <span className={`ds-pill ${selectedSeedIds.size ? "is-accent" : ""}`}>{selectedSeedIds.size} / {MAX_COMPOSE_SEEDS}</span>
                 </div>
-                <span className={`font-mono text-[10px] ${selectedSeedIds.size ? "text-acc-300" : "text-zinc-600"}`}>{selectedSeedIds.size} / {MAX_COMPOSE_SEEDS}</span>
+                <div className="flex items-center gap-3">
+                  <span className="ds-field-meta">筛选 {filteredSeedCandidates.length} 条</span>
+                  <button
+                    type="button"
+                    className="ds-field-link"
+                    disabled={!filteredSeedCandidates.length}
+                    onClick={() => setSelectedSeedIds((current) => {
+                      const next = new Set(current);
+                      for (const finding of filteredSeedCandidates) {
+                        if (next.size >= MAX_COMPOSE_SEEDS) break;
+                        next.add(finding.id);
+                      }
+                      return next;
+                    })}
+                  >
+                    全选当前结果
+                  </button>
+                </div>
               </div>
-              <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-6">
-                <input value={seedSearch} onChange={(event) => setSeedSearch(event.target.value)} className={inputCls} placeholder="标题、位置、标签…" aria-label="搜索可代入 Finding" />
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                <input value={seedSearch} onChange={(event) => setSeedSearch(event.target.value)} className="theme-input-surface ds-input" placeholder="搜索标题、位置、标签…" aria-label="搜索可代入 Finding" />
                 <SearchableMultiSelect value={seedSeverities} onChange={setSeedSeverities} options={SEED_SEVERITY_OPTIONS} placeholder="全部风险" ariaLabel="按风险筛选种子" className="block [&>button]:w-full" />
                 <SearchableMultiSelect value={seedProfiles} onChange={setSeedProfiles} options={[...new Set(seedCandidates.map((finding) => finding.profile))].sort().map((value) => ({ value, label: value }))} placeholder="全部 profile" ariaLabel="按 profile 筛选种子" className="block [&>button]:w-full" />
                 <SearchableMultiSelect value={seedVerifyStatuses} onChange={setSeedVerifyStatuses} options={COMPOSE_SEED_VERIFY_OPTIONS.map((option) => ({ value: option.value, label: option.label }))} placeholder="全部验证" ariaLabel="按验证状态筛选种子" className="block [&>button]:w-full" />
                 <SearchableMultiSelect value={seedDispositions} onChange={setSeedDispositions} options={DISPOSITION_OPTIONS.filter((option) => ["open", "accepted", "human_reproducing", "confirmed_vuln"].includes(option.value))} placeholder="全部处置" ariaLabel="按处置状态筛选种子" className="block [&>button]:w-full" />
                 <SearchableMultiSelect value={seedCanvases} onChange={setSeedCanvases} options={seedCanvasOptions} placeholder="全部原任务" ariaLabel="按原任务筛选种子" className="block [&>button]:w-full" />
               </div>
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/[.05] pb-2">
-                <span className="text-[10px] text-zinc-600">当前筛选 {filteredSeedCandidates.length} 条</span>
-                <button
-                  type="button"
-                  className="text-[10px] text-acc-300 hover:text-acc-200 disabled:text-zinc-700"
-                  disabled={!filteredSeedCandidates.length}
-                  onClick={() => setSelectedSeedIds((current) => {
-                    const next = new Set(current);
-                    for (const finding of filteredSeedCandidates) {
-                      if (next.size >= MAX_COMPOSE_SEEDS) break;
-                      next.add(finding.id);
-                    }
-                    return next;
-                  })}
-                >全选当前结果</button>
-              </div>
-              <div className="max-h-64 overflow-y-auto">
+              <div className="ds-seed-list">
                 {seedLoading ? (
-                  <div className="py-8 text-center text-[11px] text-zinc-600">正在加载候选…</div>
+                  <div className="py-6 text-center text-[12px] text-[var(--muted)]">正在加载候选…</div>
                 ) : filteredSeedCandidates.length === 0 ? (
-                  <div className="py-8 text-center text-[11px] text-zinc-600">没有符合当前筛选的可代入 Finding</div>
+                  <div className="py-6 text-center text-[12px] text-[var(--muted)]">没有符合当前筛选的可代入 Finding</div>
                 ) : filteredSeedCandidates.map((finding) => {
                   const checked = selectedSeedIds.has(finding.id);
                   const disabled = !checked && selectedSeedIds.size >= MAX_COMPOSE_SEEDS;
                   return (
-                    <label key={finding.id} className={`flex cursor-pointer items-start gap-3 border-b border-white/[.045] py-3 last:border-0 ${disabled ? "opacity-40" : ""}`}>
+                    <label key={finding.id} className={`ds-seed-row ${disabled ? "opacity-45" : ""}`}>
                       <input
                         type="checkbox"
                         checked={checked}
@@ -309,16 +308,16 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
                           else if (next.size < MAX_COMPOSE_SEEDS) next.add(finding.id);
                           return next;
                         })}
-                        className="mt-1 accent-emerald-400"
+                        className="mt-1"
                       />
                       <span className="min-w-0 flex-1">
                         <span className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[12px] font-medium text-zinc-300">{finding.title}</span>
+                          <span className="text-[13px] font-medium text-[var(--text)]">{finding.title}</span>
                           <SeverityBadge severity={finding.severity} />
-                          <span className="rounded-full border border-sky-400/20 bg-sky-400/[.07] px-1.5 py-0.5 font-mono text-[8px] text-sky-300">技术 · {COMPOSE_SEED_VERIFY_OPTIONS.find((option) => option.value === String(finding.verify_status ?? "pending"))?.label ?? finding.verify_status ?? "待验证"}</span>
-                          <span className="rounded-full border border-amber-400/20 bg-amber-400/[.07] px-1.5 py-0.5 font-mono text-[8px] text-amber-300">处置 · {DISPOSITION_OPTIONS.find((option) => option.value === String(finding.disposition ?? "open"))?.label ?? finding.disposition}</span>
+                          <span className="ds-pill">{COMPOSE_SEED_VERIFY_OPTIONS.find((option) => option.value === String(finding.verify_status ?? "pending"))?.label ?? finding.verify_status ?? "待验证"}</span>
+                          <span className="ds-pill">{DISPOSITION_OPTIONS.find((option) => option.value === String(finding.disposition ?? "open"))?.label ?? finding.disposition}</span>
                         </span>
-                        <span className="mt-0.5 block truncate font-mono text-[9px] text-zinc-600">{finding.profile} · {finding.canvas_title ?? "原任务未知"} · {finding.location ?? "无位置"}</span>
+                        <span className="mt-0.5 block truncate font-mono text-[11px] text-[var(--muted)]">{finding.profile} · {finding.canvas_title ?? "原任务未知"} · {finding.location ?? "无位置"}</span>
                       </span>
                     </label>
                   );
@@ -327,135 +326,138 @@ function NewTaskForm({ projectId, initialSeedIds = [], onDone, onCancel, flash }
             </section>
           )}
 
-          <TaskNetworkEditor value={form.network} onChange={network => setForm({ ...form, network })} />
+          <TaskContractFeedbackView feedback={contractFeedback} />
+          <SnapshotConfigurationNotice feedback={contractFeedback} projectId={projectId} />
+        </div>
 
-          <TaskDeviceEditor value={deviceDraft} onChange={setDeviceDraft} />
-
-          {/* 执行时间：立即 / 指定时间 集中在同一面板 */}
-          <section className="rounded-xl border border-white/[.06] bg-white/[.015] p-4" aria-labelledby="task-schedule-heading">
-            <div className="flex items-start gap-3">
-              <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-violet-400/[.1] text-violet-300 ring-1 ring-violet-400/20">
-                <Clock size={15} weight="light" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <h3 id="task-schedule-heading" className="text-[13px] font-medium text-zinc-200">执行时间</h3>
-                <p className="mt-0.5 text-[11px] leading-5 text-zinc-600">
-                  立即开始，或指定到点后自动入调度；到点前可在列表里提前「立即开始」。
-                </p>
-              </div>
-            </div>
-
-            <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup" aria-label="执行时间">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={form.schedule === "immediate"}
-                onClick={() => setForm({ ...form, schedule: "immediate" })}
-                className={`rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                  form.schedule === "immediate"
-                    ? "border-acc-400/35 bg-acc-500/[.08] text-zinc-100"
-                    : "theme-input-surface text-zinc-400 hover:border-white/[.12] hover:text-zinc-200"
-                }`}
-              >
-                <span className="block text-[13px] leading-6">立即开始</span>
-                <span className="mt-0.5 block text-[11px] leading-5 text-zinc-600">提交后立刻进入调度</span>
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={form.schedule === "at"}
-                onClick={() => setForm({
-                  ...form,
-                  schedule: "at",
-                  startAtLocal: form.startAtLocal || nextBeijing8amLocalValue(),
-                })}
-                className={`rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                  form.schedule === "at"
-                    ? "border-acc-400/35 bg-acc-500/[.08] text-zinc-100"
-                    : "theme-input-surface text-zinc-400 hover:border-white/[.12] hover:text-zinc-200"
-                }`}
-              >
-                <span className="block text-[13px] leading-6">指定时间</span>
-                <span className="mt-0.5 block text-[11px] leading-5 text-zinc-600">到点后自动开始</span>
-              </button>
+        <details
+          className="ds-disclosure"
+          open={optionsOpen}
+          onToggle={(event) => setOptionsOpen(event.currentTarget.open)}
+        >
+          <summary>
+            <span className="ds-disclosure-lead">
+              <CaretRight size={14} className="ds-disclosure-caret" aria-hidden="true" />
+              <span>执行选项</span>
+            </span>
+            <span className={`ds-disclosure-summary-meta ${hasCustomOptions ? "is-customized" : ""}`}>
+              {optionSummaryParts.join(" · ")}
+            </span>
+          </summary>
+          <div className="ds-disclosure-body">
+            <div className="ds-grid-2">
+              <fieldset className="ds-field m-0 border-0 p-0">
+                <legend className="ds-field-label px-0">执行时间</legend>
+                <div className="ds-segmented is-block" role="radiogroup" aria-label="执行时间">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={form.schedule === "immediate"}
+                    onClick={() => setForm({ ...form, schedule: "immediate" })}
+                    className="ds-segmented-btn"
+                  >
+                    立即开始
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={form.schedule === "at"}
+                    onClick={() => setForm({
+                      ...form,
+                      schedule: "at",
+                      startAtLocal: form.startAtLocal || nextBeijing8amLocalValue(),
+                    })}
+                    className="ds-segmented-btn"
+                  >
+                    指定时间
+                  </button>
+                </div>
+              </fieldset>
+              <TaskNetworkEditor value={form.network} onChange={(network) => setForm({ ...form, network })} />
             </div>
 
             {form.schedule === "at" && (
-              <div className="mt-3 space-y-3 border-t border-white/[.05] pt-3">
-                <label className="block">
-                  <span className={labelCls}>开始时刻（本机时区）</span>
-                  <DatetimeLocalPicker
-                    value={form.startAtLocal}
-                    onChange={(next) => setForm({ ...form, startAtLocal: next })}
-                    invalid={Boolean(scheduleIssue)}
-                    describedBy={scheduleIssue ? "task-schedule-error" : "task-schedule-hint"}
-                    required
-                  />
-                </label>
-                {scheduleIssue ? (
-                  <div
-                    id="task-schedule-error"
-                    role="alert"
-                    className="flex items-start gap-2 rounded-lg bg-red-500/[.08] px-3 py-2.5 text-[11px] leading-5 text-red-200 ring-1 ring-red-500/25"
-                  >
-                    <WarningCircle size={14} className="mt-0.5 shrink-0 text-red-300" weight="fill" />
-                    <span>{scheduleIssue}</span>
-                  </div>
-                ) : (
-                  <p id="task-schedule-hint" className="text-[11px] leading-5 text-zinc-600">
-                    必须选择<strong className="font-medium text-zinc-400">未来</strong>时刻；过去的时间不会触发调度。
-                  </p>
-                )}
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="ds-field">
+                <div className="ds-field-head">
+                  <span className="ds-field-meta">开始时刻（本机时区）</span>
                   <button
                     type="button"
                     onClick={() => setForm({ ...form, startAtLocal: nextBeijing8amLocalValue() })}
-                    className="rounded-full bg-violet-400/[.08] px-3 py-1.5 text-[11px] text-violet-200 ring-1 ring-violet-400/20 transition-colors hover:bg-violet-400/[.14]"
+                    className="ds-field-link"
                   >
                     下一北京时间 08:00
                   </button>
-                  {scheduledPreview && (
-                    <span className="font-mono text-[10px] text-zinc-500">
-                      将于 {scheduledPreview} 开始
-                    </span>
-                  )}
                 </div>
+                <DatetimeLocalPicker
+                  value={form.startAtLocal}
+                  onChange={(next) => setForm({ ...form, startAtLocal: next })}
+                  invalid={Boolean(scheduleIssue)}
+                  describedBy={scheduleIssue ? "task-schedule-error" : "task-schedule-hint"}
+                  required
+                />
+                {scheduleIssue ? (
+                  <div id="task-schedule-error" role="alert" className="ds-inline-alert">
+                    <WarningCircle size={14} className="mt-0.5 shrink-0" weight="fill" />
+                    <span>{scheduleIssue}</span>
+                  </div>
+                ) : (
+                  <p id="task-schedule-hint" className="ds-field-hint">
+                    {scheduledPreview ? `将于 ${scheduledPreview} 自动开始，到点前可在列表提前启动。` : "请选择未来时刻。"}
+                  </p>
+                )}
               </div>
             )}
-          </section>
 
-          {effectiveFindingProtocol && (
-            <FindingProtocolEditor
-              value={findingProtocol}
-              effective={effectiveFindingProtocol}
-              onChange={setFindingProtocol}
-              allowInherit
-            />
-          )}
-        </div>
+            <div className="ds-divider-top">
+              <TaskEnvironmentFields
+                software={form.targetSoftware}
+                version={form.targetVersion}
+                onSoftware={(value) => setForm((prev) => ({ ...prev, targetSoftware: value }))}
+                onVersion={(value) => setForm((prev) => ({ ...prev, targetVersion: value }))}
+                projectDefault={projectDefault}
+                disabled={submitting || Boolean(createdCanvasId)}
+              />
+            </div>
 
-        <SnapshotConfigurationNotice feedback={contractFeedback} projectId={projectId} />
-        <div className="mt-6 flex flex-col gap-3 border-t border-white/[.045] pt-4 sm:flex-row sm:items-center">
-          <div className={`flex items-center gap-2 text-[11px] ${scheduleIssue ? "text-red-300" : "text-zinc-600"}`}>
-            {scheduleIssue ? (
-              <>
-                <WarningCircle size={13} className="shrink-0" weight="fill" />
-                请修正开始时间后再提交
-              </>
-            ) : (
-              <>
-                <Sparkle size={13} className="shrink-0 text-acc-400" />
-                {form.schedule === "at" && scheduledPreview
-                  ? `将于 ${scheduledPreview} 自动开始；列表可提前启动`
-                  : "提交后立即进入任务工作台，执行过程可实时追踪"}
-              </>
+            <div className="ds-divider-top">
+              <TaskDeviceEditor value={deviceDraft} onChange={setDeviceDraft} />
+            </div>
+
+            {effectiveFindingProtocol && (
+              <div className="ds-divider-top">
+                <FindingProtocolEditor
+                  value={findingProtocol}
+                  effective={effectiveFindingProtocol}
+                  onChange={setFindingProtocol}
+                  allowInherit
+                />
+              </div>
             )}
+
+            <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={submitting || Boolean(createdCanvasId)} />
           </div>
-          <div className="flex gap-2 sm:ml-auto">
-            <SecondaryButton type="button" onClick={onCancel}>稍后再说</SecondaryButton>
-            {createdCanvasId ? <PrimaryButton type="button" onClick={() => onDone(createdCanvasId)}>进入已创建任务</PrimaryButton> : <PrimaryButton type="submit" busy={submitting} disabled={Boolean(scheduleIssue || parsedContract.error || parsedDevice.error)}>
-              交给系统
-            </PrimaryButton>}
+        </details>
+
+        <div className="ds-surface-footer">
+          <div className="min-w-0 flex-1">
+            {blockingError ? (
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--badge-failed)]">
+                <WarningCircle size={14} className="shrink-0" weight="fill" />
+                {blockingError}
+              </span>
+            ) : form.schedule === "at" && scheduledPreview ? (
+              <span className="ds-surface-meta">将于 {scheduledPreview} 自动开始</span>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-2">
+            <SecondaryButton type="button" onClick={onCancel}>取消</SecondaryButton>
+            {createdCanvasId ? (
+              <PrimaryButton type="button" onClick={() => onDone(createdCanvasId)}>进入已创建任务</PrimaryButton>
+            ) : (
+              <PrimaryButton type="submit" busy={submitting} disabled={Boolean(blockingError)}>
+                创建任务
+              </PrimaryButton>
+            )}
           </div>
         </div>
       </form>
@@ -535,14 +537,14 @@ export function TasksPage() {
 
   return (
     <div className="page-scroll">
-      <PageHeader title="任务工作台" eyebrow="INTENT PIPELINE" actions={<><FilterSelect value={filter} onChange={(value) => setFilter(value as Filter)} placeholder="全部任务" options={[{ value: "active", label: "正在推进" }, { value: "findings", label: "已有发现" }, { value: "knowledge_history", label: "知识整理历史" }, { value: "archived", label: "已归档" }]} />{project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}</>} />
+      <PageHeader title="任务工作台" actions={<><FilterSelect value={filter} onChange={(value) => setFilter(value as Filter)} placeholder="全部任务" options={[{ value: "active", label: "正在推进" }, { value: "findings", label: "已有发现" }, { value: "knowledge_history", label: "知识整理历史" }, { value: "archived", label: "已归档" }]} />{project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}</>} />
 
       {hasData && <div role="group" aria-label="任务列表统计" className="mb-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/[.025] px-3 py-2 font-mono text-[9px] text-zinc-600 ring-1 ring-white/[.045]"><strong className="mr-2 text-zinc-300">{visibleCount}</strong>{listLabel}</span><span className="rounded-full bg-run-400/[.055] px-3 py-2 font-mono text-[9px] text-run-400 ring-1 ring-run-400/10"><strong className="mr-2">{activeCount}</strong>正在推进</span><span className="rounded-full bg-high-500/[.055] px-3 py-2 font-mono text-[9px] text-high-500 ring-1 ring-high-500/10"><strong className="mr-2">{findingCount}</strong>风险发现</span></div>}
       {error && <div role="alert" className="mb-4 rounded-2xl bg-red-950/20 px-4 py-3 text-[12px] text-red-300 ring-1 ring-red-500/20">{error}</div>}
       <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
       {creating && <NewTaskForm projectId={projectId} initialSeedIds={initialSeedIds} flash={flash} onCancel={() => { setCreating(false); setSearchParams({}, { replace: true }); }} onDone={(canvasId) => navigate(`/projects/${projectId}/tasks/${canvasId}`)} />}
 
-      {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件可以查看其它任务。" : "描述你真正需要确认的结果，系统会负责拆解、执行、验证与记账。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>描述任务</PrimaryButton>} /> : (
+      {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
           {filtered.map((canvas, index) => {
             const scheduledStartAt = readScheduledStartAt(canvas.target_json);

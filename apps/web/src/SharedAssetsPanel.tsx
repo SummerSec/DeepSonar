@@ -13,26 +13,26 @@ function formatBytes(value: number): string {
 }
 
 function AssetRows({ assets, writable, onArchive }: { assets: SharedAsset[]; writable: boolean; onArchive: (asset: SharedAsset) => void }) {
-  if (!assets.length) return <p className="py-8 text-center text-[12px] text-zinc-600">暂无共享资产</p>;
+  if (!assets.length) return <p className="py-6 text-center text-[13px] text-[var(--muted)]">暂无共享资产</p>;
   return (
-    <div className="divide-y divide-ink-800">
+    <div className="divide-y divide-[var(--line)]">
       {assets.map((asset) => (
         <div key={asset.id} className="grid min-w-0 gap-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
           <div className="min-w-0">
             <div className="flex min-w-0 items-center gap-2">
-              <LockSimple size={13} className="shrink-0 text-zinc-600" />
-              <span className="truncate font-mono text-[12px] text-zinc-200" title={asset.logical_key}>{asset.logical_key}</span>
-              <span className="shrink-0 font-mono text-[9px] uppercase text-zinc-600">v{asset.version}</span>
+              <LockSimple size={13} className="shrink-0 text-[var(--muted)]" />
+              <span className="truncate font-mono text-[13px] text-[var(--text)]" title={asset.logical_key}>{asset.logical_key}</span>
+              <span className="ds-pill shrink-0 font-mono">v{asset.version}</span>
             </div>
-            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] text-zinc-600">
+            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-[var(--muted)]">
               <span>{asset.scope_type}</span><span>{asset.origin}</span><span>{formatBytes(Number(asset.bytes))}</span>
               <span title={asset.content_sha256}>sha256:{asset.content_sha256.slice(0, 10)}</span>
               {asset.created_by_job_id && <span title={asset.created_by_job_id}>job:{asset.created_by_job_id.slice(0, 8)}</span>}
             </div>
           </div>
           <div className="flex items-center gap-1">
-            <button type="button" title="下载资产" aria-label={`下载 ${asset.logical_key}`} onClick={() => void api.downloadSharedAsset(asset)} className="rounded-md p-2 text-zinc-500 hover:bg-ink-800 hover:text-zinc-200"><DownloadSimple size={15} /></button>
-            {writable && <button type="button" title="归档资产" aria-label={`归档 ${asset.logical_key}`} onClick={() => onArchive(asset)} className="rounded-md p-2 text-zinc-500 hover:bg-red-400/10 hover:text-red-300"><Archive size={15} /></button>}
+            <button type="button" title="下载资产" aria-label={`下载 ${asset.logical_key}`} onClick={() => void api.downloadSharedAsset(asset)} className="rounded-md p-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"><DownloadSimple size={15} /></button>
+            {writable && <button type="button" title="归档资产" aria-label={`归档 ${asset.logical_key}`} onClick={() => onArchive(asset)} className="rounded-md p-2 text-[var(--muted)] hover:bg-red-400/10 hover:text-[var(--badge-failed)]"><Archive size={15} /></button>}
           </div>
         </div>
       ))}
@@ -77,26 +77,89 @@ export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
   };
 
   return (
-    <div className="w-full">
-      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-ink-800 pb-4">
-        <h2 className="text-[15px] font-semibold text-zinc-100">{platform ? "平台共享资产" : "项目共享资产"}</h2>
-        {projectId && policy && (
-          <label className="flex items-center gap-2 text-[12px] text-zinc-400">
-            <input type="checkbox" checked={policy.platform_enabled} disabled={!writable || busy} onChange={async (event) => { setBusy(true); try { setPolicy(await api.updateSharedAssetPolicy(projectId, event.target.checked)); } catch (e) { setError(String(e)); } finally { setBusy(false); } }} />
-            启用平台资产
-          </label>
-        )}
-      </div>
-      {error && <div role="alert" className="mt-4 border border-red-400/20 bg-red-400/[.05] px-3 py-2 text-[12px] text-red-200">{error}</div>}
-      {writable && (
-        <div className="grid gap-3 border-b border-ink-800 py-5 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
-          <label className="text-[11px] text-zinc-500">文件<input type="file" disabled={busy} onChange={(event) => { const selected = event.target.files?.[0] ?? null; setFile(selected); if (selected && !key) setKey(selected.name); }} className="mt-1 block w-full text-[12px] text-zinc-400 file:mr-3 file:rounded-md file:border-0 file:bg-ink-800 file:px-3 file:py-2 file:text-zinc-300" /></label>
-          <label className="text-[11px] text-zinc-500">逻辑路径<input value={key} onChange={(event) => setKey(event.target.value)} placeholder="scripts/reproduce.sh" className="mt-1 w-full rounded-md border border-ink-700 bg-ink-900 px-3 py-2 font-mono text-[12px] text-zinc-200 outline-none focus:border-acc-500" /></label>
-          <button type="button" disabled={!file || !key.trim() || busy} onClick={() => void submit()} className="inline-flex h-9 items-center justify-center gap-2 rounded-md bg-acc-500 px-3 text-[12px] font-medium text-white disabled:opacity-40">{busy ? <SpinnerGap size={15} className="animate-spin" /> : <FileArrowUp size={15} />}上传</button>
+    <div className="ds-settings-column">
+      <section className="ds-surface">
+        <div className="ds-surface-head">
+          <h2 className="ds-surface-title">{platform ? "平台共享资产" : "项目共享资产"}</h2>
+          {projectId && policy && (
+            <label className="ds-check-label text-[13px]">
+              <input
+                type="checkbox"
+                checked={policy.platform_enabled}
+                disabled={!writable || busy}
+                onChange={async (event) => {
+                  setBusy(true);
+                  try { setPolicy(await api.updateSharedAssetPolicy(projectId, event.target.checked)); }
+                  catch (e) { setError(String(e)); }
+                  finally { setBusy(false); }
+                }}
+              />
+              启用平台资产
+            </label>
+          )}
         </div>
-      )}
-      <AssetRows assets={assets} writable={writable} onArchive={async (asset) => { setBusy(true); try { await api.archiveSharedAsset(asset.id); await loadPage(0, true); } catch (e) { setError(String(e)); } finally { setBusy(false); } }} />
-      {hasMore && <button type="button" disabled={busy} onClick={() => { setBusy(true); void loadPage(assets.length, false).finally(() => setBusy(false)); }} className="mt-3 inline-flex h-8 items-center gap-2 rounded-md border border-ink-700 px-3 text-[11px] text-zinc-400 hover:border-ink-600 hover:text-zinc-200 disabled:opacity-40">加载更多</button>}
+        <div className="ds-surface-body">
+          {error && <div role="alert" className="ds-inline-alert">{error}</div>}
+          {writable && (
+            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+              <label className="ds-field">
+                <span className="ds-field-label">文件</span>
+                <input
+                  type="file"
+                  disabled={busy}
+                  onChange={(event) => {
+                    const selected = event.target.files?.[0] ?? null;
+                    setFile(selected);
+                    if (selected && !key) setKey(selected.name);
+                  }}
+                  className="theme-input-surface ds-input text-[12px] file:mr-3 file:rounded-md file:border-0 file:bg-[var(--surface-tint-strong)] file:px-2.5 file:py-1 file:text-[var(--text)]"
+                />
+              </label>
+              <label className="ds-field">
+                <span className="ds-field-label">逻辑路径</span>
+                <input
+                  value={key}
+                  onChange={(event) => setKey(event.target.value)}
+                  placeholder="scripts/reproduce.sh"
+                  className="theme-input-surface ds-input ds-input-mono"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={!file || !key.trim() || busy}
+                onClick={() => void submit()}
+                className="ds-primary-btn h-10"
+              >
+                {busy ? <SpinnerGap size={15} className="animate-spin" /> : <FileArrowUp size={15} />}上传
+              </button>
+            </div>
+          )}
+          <div className={writable ? "ds-divider-top" : ""}>
+            <AssetRows
+              assets={assets}
+              writable={writable}
+              onArchive={async (asset) => {
+                setBusy(true);
+                try { await api.archiveSharedAsset(asset.id); await loadPage(0, true); }
+                catch (e) { setError(String(e)); }
+                finally { setBusy(false); }
+              }}
+            />
+          </div>
+          {hasMore && (
+            <div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => { setBusy(true); void loadPage(assets.length, false).finally(() => setBusy(false)); }}
+                className="ds-chip-btn"
+              >
+                加载更多
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

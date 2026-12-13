@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useId, useState, type RefObject } from "react";
 import { Link } from "react-router-dom";
 import {
   buildTrafficEvidenceTaskLink,
@@ -10,12 +10,17 @@ import {
 } from "../traffic-audit-api";
 
 export interface TrafficEvidenceDetailPaneProps {
+  id?: string;
+  sectionRef?: RefObject<HTMLElement | null>;
+  headingRef?: RefObject<HTMLHeadingElement | null>;
   detail: TrafficEvidenceRecord | null;
+  loading?: boolean;
   rawPayload: TrafficRawPayloadResponse | null;
   rawLoading: boolean;
   rawError: string | null;
   onClose: () => void;
   onDeleted: () => void;
+  standalone?: boolean;
 }
 
 type DecodedHttpPart = {
@@ -41,34 +46,31 @@ type SseEvent = {
 type InspectorTab = "payload" | "path" | "json";
 
 function statusTone(code: number | null | undefined): string {
-  if (!code) return "bg-white/[.06] text-zinc-400";
-  if (code >= 200 && code < 300) return "bg-emerald-500/15 text-emerald-300";
-  if (code >= 300 && code < 400) return "bg-sky-500/15 text-sky-300";
-  if (code >= 400 && code < 500) return "bg-amber-500/15 text-amber-300";
-  return "bg-red-500/15 text-red-300";
+  if (!code) return "is-muted";
+  if (code >= 200 && code < 300) return "is-ok";
+  if (code >= 300 && code < 400) return "is-info";
+  if (code >= 400 && code < 500) return "is-warn";
+  return "is-danger";
 }
 
-function sourceBadge(src: string | undefined): { text: string; cls: string } {
-  if (src === "observed") return { text: "实测", cls: "bg-emerald-500/15 text-emerald-300" };
-  if (src === "dns") return { text: "DNS", cls: "bg-sky-500/15 text-sky-300" };
-  if (src === "config") return { text: "配置", cls: "bg-white/[.08] text-zinc-300" };
-  if (src === "none") return { text: "无", cls: "bg-white/[.05] text-zinc-500" };
-  return { text: "未知", cls: "bg-amber-500/15 text-amber-300" };
+function sourceBadge(src: string | undefined): { text: string; tone: string } {
+  if (src === "observed") return { text: "实测", tone: "is-ok" };
+  if (src === "dns") return { text: "DNS", tone: "is-info" };
+  if (src === "config") return { text: "配置", tone: "" };
+  if (src === "none") return { text: "无", tone: "is-muted" };
+  return { text: "未知", tone: "is-warn" };
 }
 
 function HeaderTable({ headers }: { headers?: Array<[string, string]> }) {
   if (!headers || headers.length === 0) {
-    return <div className="rounded-md bg-white/[.02] px-3 py-2 text-[11px] text-zinc-500">无报文头</div>;
+    return <div className="ds-field-hint">无报文头</div>;
   }
   return (
-    <div className="max-h-48 overflow-y-auto rounded-lg border border-white/[.07] font-mono text-[11px]">
+    <div className="traffic-header-table">
       {headers.map(([k, v], idx) => (
-        <div
-          key={`${k}-${idx}`}
-          className={`grid grid-cols-[minmax(110px,160px)_1fr] gap-2 px-2.5 py-1.5 ${idx % 2 === 0 ? "bg-white/[.015]" : "bg-transparent"}`}
-        >
-          <span className="truncate font-medium text-zinc-400" title={k}>{k}</span>
-          <span className="break-all text-zinc-200">{v}</span>
+        <div key={`${k}-${idx}`} className="traffic-header-row">
+          <span className="truncate font-medium text-[var(--muted)]" title={k}>{k}</span>
+          <span className="break-all text-[var(--text)]">{v}</span>
         </div>
       ))}
     </div>
@@ -78,11 +80,7 @@ function HeaderTable({ headers }: { headers?: Array<[string, string]> }) {
 function DecodedBodyBlock({ label, base64 }: { label: string; base64?: string | null }) {
   const [copied, setCopied] = useState(false);
   if (!base64) {
-    return (
-      <div className="mt-2.5 rounded-lg bg-white/[.02] px-3 py-2 text-[11px] text-zinc-500 ring-1 ring-white/[.05]">
-        {label}：空（或平台流量已按安全边界剥离正文）
-      </div>
-    );
+    return <div className="ds-field-hint">{label}：空</div>;
   }
   const decoded = decodeBase64Payload(base64);
   const copyBody = async () => {
@@ -95,37 +93,37 @@ function DecodedBodyBlock({ label, base64 }: { label: string; base64?: string | 
     }
   };
   return (
-    <div className="mt-2.5">
-      <div className="mb-1.5 flex items-center justify-between text-[10px] text-zinc-400">
-        <span className="font-medium">{label}</span>
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="ds-field-meta font-medium">{label}</span>
         <div className="flex items-center gap-2">
-          <span className="rounded bg-white/[.06] px-1.5 py-0.5 font-mono">
-            {decoded.isBinary ? "HEX 二进制" : "UTF-8"} · {formatBytesCompact(decoded.byteLength)}
+          <span className="ds-pill font-mono">
+            {decoded.isBinary ? "HEX" : "UTF-8"} · {formatBytesCompact(decoded.byteLength)}
           </span>
-          <button
-            type="button"
-            onClick={() => void copyBody()}
-            className="rounded bg-white/[.06] px-1.5 py-0.5 text-zinc-300 hover:bg-white/[.12]"
-          >
-            {copied ? "已复制" : "复制正文"}
+          <button type="button" onClick={() => void copyBody()} className="ds-field-link">
+            {copied ? "已复制" : "复制"}
           </button>
         </div>
       </div>
-      <pre className="theme-surface max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg p-3 font-mono text-[11px] leading-5 text-zinc-100 ring-1 ring-white/[.08]">
-        {decoded.text || "（空）"}
-      </pre>
+      <pre className="traffic-code-box">{decoded.text || "（空）"}</pre>
     </div>
   );
 }
 
 export function TrafficEvidenceDetailPane({
+  id,
+  sectionRef,
+  headingRef,
   detail,
+  loading = false,
   rawPayload,
   rawLoading,
   rawError,
   onClose,
   onDeleted,
+  standalone = false,
 }: TrafficEvidenceDetailPaneProps) {
+  const headingId = useId();
   const [activeTab, setActiveTab] = useState<InspectorTab>("payload");
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteReason, setDeleteReason] = useState("");
@@ -133,13 +131,21 @@ export function TrafficEvidenceDetailPane({
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
 
-  if (!detail) {
-    return (
-      <section aria-label="网络流量证据详情" className="theme-surface rounded-xl p-4 font-mono text-[12px] text-zinc-500 ring-1 ring-white/[.1]">
-        正在加载证据详情…
-      </section>
-    );
-  }
+  useEffect(() => {
+    setDeleteOpen(false);
+    setDeleteReason("");
+    setDeleteErr(null);
+  }, [detail?.id]);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    if (deleteOpen) {
+      setDeleteOpen(false);
+      return;
+    }
+    onClose();
+  };
 
   const payload = (rawPayload?.payload ?? null) as Record<string, unknown> | null;
   const reqPart = (payload?.request ?? null) as DecodedHttpPart | null;
@@ -147,10 +153,11 @@ export function TrafficEvidenceDetailPane({
   const sseEvents = (payload?.sse_events ?? null) as SseEvent[] | null;
   const wsFrames = (payload?.ws_frames ?? null) as WsFrame[] | null;
   const wsClose = (payload?.ws_close ?? null) as { code: number | null; reason: string; abnormal: boolean } | null;
-  const dnsData = (payload?.dns ?? detail.dns_evidence ?? null) as Record<string, unknown> | null;
+  const dnsData = (payload?.dns ?? detail?.dns_evidence ?? null) as Record<string, unknown> | null;
   const transportData = (payload?.transport ?? null) as { protocol_hint?: string; bytes_sent: number; bytes_received: number } | null;
 
   const copyId = async () => {
+    if (!detail) return;
     try {
       await navigator.clipboard.writeText(detail.id);
       setCopiedId(true);
@@ -161,7 +168,7 @@ export function TrafficEvidenceDetailPane({
   };
 
   const downloadRaw = () => {
-    if (!rawPayload) return;
+    if (!detail || !rawPayload) return;
     const blob = new Blob([JSON.stringify(rawPayload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -172,6 +179,7 @@ export function TrafficEvidenceDetailPane({
   };
 
   const confirmDelete = async () => {
+    if (!detail) return;
     const trimmed = deleteReason.trim();
     if (!trimmed) {
       setDeleteErr("请填写删除原因");
@@ -191,197 +199,186 @@ export function TrafficEvidenceDetailPane({
     }
   };
 
-  const pe = detail.path_evidence;
-  const canDelete = detail.capture_status !== "deleted";
-  const egressBadge = sourceBadge(pe.evidence_sources?.observed_egress_ip);
-  const proxyBadge = sourceBadge(pe.evidence_sources?.observed_proxy_entry);
-  const targetBadge = sourceBadge(pe.evidence_sources?.observed_target_ip);
-  const dnsBadge = sourceBadge(pe.evidence_sources?.dns_candidates);
+  const pe = detail?.path_evidence;
+  const canDelete = detail ? detail.capture_status !== "deleted" : false;
+  const egressBadge = sourceBadge(pe?.evidence_sources?.observed_egress_ip);
+  const proxyBadge = sourceBadge(pe?.evidence_sources?.observed_proxy_entry);
+  const targetBadge = sourceBadge(pe?.evidence_sources?.observed_target_ip);
+  const dnsBadge = sourceBadge(pe?.evidence_sources?.dns_candidates);
+  const detailReady = Boolean(detail && !loading);
 
   return (
-    <section aria-label="网络流量证据详情" className="theme-surface rounded-xl p-4 ring-1 ring-acc-400/25">
-      {/* Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[.08] pb-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-md bg-white/[.08] px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-100">
-            {detail.protocol.toUpperCase()}
-          </span>
-          {detail.method && (
-            <span className="rounded-md bg-sky-500/15 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-300">
-              {detail.method}
-            </span>
+    <section
+      id={id}
+      ref={sectionRef}
+      aria-labelledby={headingId}
+      onKeyDown={handleKeyDown}
+      className={`traffic-detail ${standalone ? "is-standalone" : ""}`}
+    >
+      {/* 头部信息与操作（加载中与已加载共用同一持久化标题节点，避免异步加载完成丢失焦点） */}
+      <div className="traffic-detail-head">
+        <h2 id={headingId} ref={headingRef} tabIndex={-1} className="traffic-detail-heading">
+          {detailReady && detail ? (
+            <>
+              <span className="traffic-badge">{detail.protocol.toUpperCase()}</span>
+              {detail.method && <span className="traffic-badge is-info">{detail.method}</span>}
+              {detail.status_code !== null && (
+                <span className={`traffic-badge ${statusTone(detail.status_code)}`}>{detail.status_code}</span>
+              )}
+              <span className={`traffic-badge ${detail.capture_status === "complete" ? "is-ok" : "is-warn"}`}>
+                {detail.capture_status}
+              </span>
+              <span className="truncate font-mono text-[12px] font-normal text-[var(--text)]">
+                {detail.target_host ?? "—"}{detail.target_port ? `:${detail.target_port}` : ""}{detail.path_query ?? ""}
+              </span>
+            </>
+          ) : (
+            <span>网络流量证据详情</span>
           )}
-          {detail.status_code !== null && (
-            <span className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-medium ${statusTone(detail.status_code)}`}>
-              {detail.status_code}
-            </span>
-          )}
-          <span className={`rounded-md px-2 py-0.5 font-mono text-[11px] ${detail.capture_status === "complete" ? "bg-emerald-500/15 text-emerald-300" : "bg-amber-500/15 text-amber-300"}`}>
-            {detail.capture_status}
-          </span>
-          <span className="rounded-md bg-white/[.04] px-2 py-0.5 font-mono text-[10px] text-zinc-400">
-            {detail.traffic_class}
-          </span>
-          <span className="font-mono text-[11px] text-zinc-300">
-            {detail.target_host ?? "—"}{detail.target_port ? `:${detail.target_port}` : ""}{detail.path_query ?? ""}
-          </span>
-        </div>
+        </h2>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => void copyId()}
-            className="rounded-md bg-white/[.05] px-2 py-1 font-mono text-[10px] text-zinc-300 hover:bg-white/[.1]"
-            title={detail.id}
-          >
-            {copiedId ? "已复制 ID" : `ID ${detail.id.slice(0, 8)}`}
-          </button>
-          <Link
-            to={buildTrafficEvidenceTaskLink(detail.project_id, detail.canvas_id, detail.id)}
-            className="rounded-md bg-white/[.05] px-2.5 py-1 text-[11px] text-acc-300 hover:bg-white/[.1]"
-          >
-            跳回来源任务
-          </Link>
-          {rawPayload && (
-            <button
-              type="button"
-              onClick={downloadRaw}
-              className="rounded-md bg-white/[.05] px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/[.1]"
-            >
-              下载原件
-            </button>
+          {detailReady && detail && (
+            <>
+              <button type="button" onClick={() => void copyId()} className="traffic-btn is-compact font-mono" title={detail.id}>
+                {copiedId ? "已复制" : detail.id.slice(0, 8)}
+              </button>
+              <Link to={buildTrafficEvidenceTaskLink(detail.project_id, detail.canvas_id, detail.id)} className="traffic-btn is-compact">
+                来源任务
+              </Link>
+              {rawPayload && (
+                <button type="button" onClick={downloadRaw} className="traffic-btn is-compact">
+                  下载原件
+                </button>
+              )}
+              {canDelete && (
+                <button type="button" onClick={() => setDeleteOpen((v) => !v)} className="traffic-btn is-compact is-danger">
+                  删除原文
+                </button>
+              )}
+            </>
           )}
-          {canDelete && (
-            <button
-              type="button"
-              onClick={() => setDeleteOpen((v) => !v)}
-              className="rounded-md bg-red-500/15 px-2.5 py-1 text-[11px] text-red-300 hover:bg-red-500/25"
-            >
-              删除原文
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md bg-white/[.05] px-2.5 py-1 text-[11px] text-zinc-400 hover:text-zinc-100"
-          >
+          <button type="button" onClick={onClose} className="traffic-btn is-compact">
             收起
           </button>
         </div>
       </div>
 
-      {/* Delete Confirmation Bar */}
+      {!detailReady || !detail || !pe ? (
+        <div role="status" className="p-5 text-[13px] text-[var(--muted)]">
+          {rawError ? `证据详情加载失败：${rawError}` : "正在加载证据详情…"}
+        </div>
+      ) : (
+        <>
+
+      {/* 删除确认栏 */}
       {deleteOpen && (
-        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-red-500/10 p-3 text-[12px] ring-1 ring-red-500/25">
-          <span className="text-red-200">删除将清除 Blob 原文并写入审计日志（保留墓碑）：</span>
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--badge-failed)_8%,transparent)] px-4 py-3 text-[12px]">
+          <span className="text-[var(--badge-failed)]">删除原文并写审计（保留元数据）：</span>
           <input
             value={deleteReason}
             onChange={(e) => setDeleteReason(e.target.value)}
             placeholder="填写删除原因（必填）"
-            className="theme-input-surface h-8 min-w-[220px] flex-1 rounded-md px-2.5 text-[12px] text-zinc-100"
+            className="theme-input-surface ds-input min-h-8 min-w-[200px] flex-1 py-1 text-[12px]"
           />
-          <button
-            type="button"
-            disabled={deleteBusy}
-            onClick={() => void confirmDelete()}
-            className="rounded-md bg-red-500/25 px-3 py-1 text-[11px] text-red-100 hover:bg-red-500/35 disabled:opacity-50"
-          >
+          <button type="button" disabled={deleteBusy} onClick={() => void confirmDelete()} className="traffic-btn is-compact is-danger">
             {deleteBusy ? "删除中…" : "确认删除"}
           </button>
-          {deleteErr && <span className="text-[11px] text-red-300">{deleteErr}</span>}
+          {deleteErr && <span className="ds-field-error">{deleteErr}</span>}
         </div>
       )}
 
-      {/* Visual Hop Chain Strip */}
-      <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-white/[.02] px-3 py-2 text-[11px] ring-1 ring-white/[.06]">
+      {/* 路径条 */}
+      <div className="traffic-hop-strip">
         <div className="flex items-center gap-1.5">
-          <span className="text-zinc-500">出口</span>
-          <code className="font-mono text-zinc-200">{pe.observed_egress_ip}</code>
-          <span className={`rounded px-1 py-0.5 font-mono text-[9px] ${egressBadge.cls}`}>{egressBadge.text}</span>
+          <span>出口</span>
+          <code className="font-mono text-[var(--text)]">{pe.observed_egress_ip}</code>
+          <span className={`traffic-badge text-[10px] ${egressBadge.tone}`}>{egressBadge.text}</span>
         </div>
-        <span className="text-zinc-600">→</span>
+        <span>→</span>
         <div className="flex items-center gap-1.5">
-          <span className="text-zinc-500">代理</span>
-          <code className="font-mono text-zinc-200">{pe.observed_proxy_entry ?? "直连"}</code>
-          <span className={`rounded px-1 py-0.5 font-mono text-[9px] ${proxyBadge.cls}`}>{proxyBadge.text}</span>
+          <span>代理</span>
+          <code className="font-mono text-[var(--text)]">{pe.observed_proxy_entry ?? "直连"}</code>
+          <span className={`traffic-badge text-[10px] ${proxyBadge.tone}`}>{proxyBadge.text}</span>
         </div>
-        <span className="text-zinc-600">→</span>
+        <span>→</span>
         <div className="flex items-center gap-1.5">
-          <span className="text-zinc-500">目标 IP</span>
-          <code className={`font-mono ${pe.observed_target_ip === "unknown" ? "text-amber-300" : "text-zinc-200"}`}>
+          <span>目标 IP</span>
+          <code className={`font-mono ${pe.observed_target_ip === "unknown" ? "text-[var(--badge-warn)]" : "text-[var(--text)]"}`}>
             {pe.observed_target_ip === "unknown" ? "未知（代理代连）" : pe.observed_target_ip}
           </code>
-          <span className={`rounded px-1 py-0.5 font-mono text-[9px] ${targetBadge.cls}`}>{targetBadge.text}</span>
+          <span className={`traffic-badge text-[10px] ${targetBadge.tone}`}>{targetBadge.text}</span>
         </div>
-        <span className="ml-auto flex flex-wrap items-center gap-2 text-[10px] text-zinc-400">
-          <span className="rounded bg-white/[.05] px-1.5 py-0.5 font-mono">
-            Agent: {detail.agent_instance_id ? `${detail.agent_instance_id}` : "归属未知"}
-          </span>
-          <span className="rounded bg-white/[.05] px-1.5 py-0.5 font-mono">
-            原文: {detail.raw_visibility ?? "unknown"} · {formatBytesCompact(detail.blob_bytes)}
-          </span>
-        </span>
+        <div className="ml-auto flex flex-wrap items-center gap-2 font-mono">
+          <span className="ds-pill">Agent {detail.agent_instance_id ?? "未知"}</span>
+          <span className="ds-pill">原文 {detail.raw_visibility ?? "unknown"} · {formatBytesCompact(detail.blob_bytes)}</span>
+        </div>
       </div>
 
-      {detail.visibility_reason && (
-        <div className="mt-2 rounded-lg bg-amber-500/10 px-3 py-1.5 font-mono text-[11px] text-amber-200 ring-1 ring-amber-500/25">
-          缺口说明：{detail.visibility_reason}
+      {/* 视图切换 */}
+      <div className="traffic-detail-tabs">
+        <div className="ds-segmented" role="tablist" aria-label="流量详情视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "payload"}
+            onClick={() => setActiveTab("payload")}
+            className={`ds-segmented-btn ${activeTab === "payload" ? "is-active" : ""}`}
+          >
+            报文与协议
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "path"}
+            onClick={() => setActiveTab("path")}
+            className={`ds-segmented-btn ${activeTab === "path" ? "is-active" : ""}`}
+          >
+            路径与归属
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "json"}
+            onClick={() => setActiveTab("json")}
+            className={`ds-segmented-btn ${activeTab === "json" ? "is-active" : ""}`}
+          >
+            原始 JSON
+          </button>
         </div>
-      )}
-
-      {/* Inspector Tabs */}
-      <div className="mt-3 flex items-center gap-1 border-b border-white/[.07] pb-2">
-        <button
-          type="button"
-          onClick={() => setActiveTab("payload")}
-          className={`rounded-full px-3 py-1 text-[11px] ${activeTab === "payload" ? "theme-chip text-zinc-100" : "text-zinc-500 hover:text-zinc-300"}`}
-        >
-          报文与协议明细
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab("path")}
-          className={`rounded-full px-3 py-1 text-[11px] ${activeTab === "path" ? "theme-chip text-zinc-100" : "text-zinc-500 hover:text-zinc-300"}`}
-        >
-          路径与归属证据
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab("json")}
-          className={`rounded-full px-3 py-1 text-[11px] ${activeTab === "json" ? "theme-chip text-zinc-100" : "text-zinc-500 hover:text-zinc-300"}`}
-        >
-          原始 JSON
-        </button>
+        {detail.visibility_reason && (
+          <span className="traffic-badge is-warn font-mono">{detail.visibility_reason}</span>
+        )}
       </div>
 
-      {/* Tab Content */}
-      <div className="mt-3">
+      {/* 内容区 */}
+      <div className="traffic-detail-body">
         {activeTab === "path" && (
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 text-[11px]">
-            <div className="rounded-lg bg-white/[.025] p-3 ring-1 ring-white/[.06]">
-              <div className="text-[10px] text-zinc-500">归属实体</div>
-              <div className="mt-1.5 space-y-1 font-mono text-zinc-200">
+          <div className="ds-grid-3 text-[12px]">
+            <div className="traffic-payload-pane">
+              <div className="ds-field-label">归属实体</div>
+              <div className="space-y-1 font-mono text-[12px] text-[var(--text)]">
                 <div>Job: {detail.job_id}</div>
                 <div>Attempt: {detail.attempt_id}</div>
                 <div>Agent: {detail.agent_instance_id ?? "归属未知"} ({detail.attribution_status})</div>
               </div>
             </div>
-            <div className="rounded-lg bg-white/[.025] p-3 ring-1 ring-white/[.06]">
-              <div className="flex items-center justify-between text-[10px] text-zinc-500">
-                <span>DNS 候选与配置代理跳</span>
-                <span className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${dnsBadge.cls}`}>{dnsBadge.text}</span>
+            <div className="traffic-payload-pane">
+              <div className="flex items-center justify-between gap-2">
+                <span className="ds-field-label">DNS 与代理跳</span>
+                <span className={`traffic-badge text-[10px] ${dnsBadge.tone}`}>{dnsBadge.text}</span>
               </div>
-              <div className="mt-1.5 space-y-1 font-mono text-zinc-200">
+              <div className="space-y-1 font-mono text-[12px] text-[var(--text)]">
                 <div>目标：{pe.target_host ?? "未知"}{pe.target_port ? `:${pe.target_port}` : ""}</div>
-                <div>DNS 候选：{pe.dns_candidates?.length ? pe.dns_candidates.join(", ") : "无"}</div>
-                <div>配置代理：{pe.configured_proxy_hops?.length ? pe.configured_proxy_hops.join(" → ") : "无"}</div>
+                <div>DNS：{pe.dns_candidates?.length ? pe.dns_candidates.join(", ") : "无"}</div>
+                <div>代理：{pe.configured_proxy_hops?.length ? pe.configured_proxy_hops.join(" → ") : "无"}</div>
               </div>
             </div>
-            <div className="rounded-lg bg-white/[.025] p-3 ring-1 ring-white/[.06]">
-              <div className="text-[10px] text-zinc-500">留存与生命周期</div>
-              <div className="mt-1.5 space-y-1 font-mono text-zinc-200">
-                <div>观测时间：{detail.observed_at}</div>
-                <div>保留到期：{detail.expires_at}</div>
+            <div className="traffic-payload-pane">
+              <div className="ds-field-label">留存与哈希</div>
+              <div className="space-y-1 font-mono text-[12px] text-[var(--text)]">
+                <div>观测：{detail.observed_at}</div>
+                <div>到期：{detail.expires_at}</div>
                 <div>SHA-256：{detail.blob_sha256 ? `${detail.blob_sha256.slice(0, 16)}…` : "无原文"}</div>
               </div>
             </div>
@@ -389,50 +386,48 @@ export function TrafficEvidenceDetailPane({
         )}
 
         {activeTab === "json" && (
-          <pre className="theme-surface max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-lg p-3 font-mono text-[11px] text-zinc-200 ring-1 ring-white/[.07]">
+          <pre className="traffic-code-box">
             {JSON.stringify({ detail, raw: rawPayload?.payload ?? null }, null, 2)}
           </pre>
         )}
 
         {activeTab === "payload" && (
           rawLoading ? (
-            <div className="rounded-lg bg-white/[.02] p-4 font-mono text-[11px] text-zinc-500">正在加载原文载荷…</div>
+            <div className="ds-field-hint">正在加载原文载荷…</div>
           ) : rawError ? (
-            <div className="rounded-lg bg-amber-500/10 p-3 text-[12px] text-amber-200 ring-1 ring-amber-500/25">
-              原文不可读取：{rawError}
-            </div>
+            <div role="alert" className="ds-inline-warn">原文不可读取：{rawError}</div>
           ) : !rawPayload ? (
-            <div className="rounded-lg bg-white/[.02] p-4 text-[12px] text-zinc-400 ring-1 ring-white/[.06]">
+            <div className="ds-field-hint">
               {detail.capture_status === "deleted"
-                ? `该条原文已被 ${detail.deleted_by ?? "操作员"} 删除（原因：${detail.deletion_reason ?? "无"}）。`
+                ? `原文已由 ${detail.deleted_by ?? "操作员"} 删除（原因：${detail.deletion_reason ?? "无"}）。`
                 : detail.capture_status === "expired"
-                  ? "该条原文超过保留期，已按策略清理。"
-                  : "本条记录仅保留连接与路径元数据（未解密、超上限截断或不支持的 L7 协议）。"}
+                  ? "原文超过保留期，已按策略清理。"
+                  : "仅保留连接与路径元数据（未解密、截断或不支持的协议）。"}
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="flex flex-col gap-3">
               {detail.traffic_class !== "target" && detail.traffic_class !== "dns" && (
-                <div className="rounded-lg bg-white/[.03] px-3 py-2 text-[11px] text-zinc-400 ring-1 ring-white/[.07]">
-                  此记录属于 {detail.traffic_class} 平台通信：保留连接与调用记录，平台签发凭据与请求/响应体均不落入目标证据库。
+                <div className="ds-field-hint">
+                  属于 {detail.traffic_class} 平台通信，正文与凭据已按安全边界剥离。
                 </div>
               )}
 
               {(reqPart || respPart) && (
-                <div className="grid gap-3 lg:grid-cols-2">
-                  <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.07]">
-                    <div className="mb-2 flex items-center justify-between gap-2 font-mono text-[11px]">
-                      <span className="font-semibold text-sky-300">请求 {reqPart?.method ?? detail.method ?? "—"}</span>
-                      <span className="truncate text-zinc-400" title={reqPart?.url ?? detail.path_query ?? ""}>
+                <div className="traffic-payload-grid">
+                  <div className="traffic-payload-pane">
+                    <div className="flex items-center justify-between gap-2 font-mono text-[12px]">
+                      <span className="shrink-0 whitespace-nowrap font-semibold text-[var(--accent)]">请求 {reqPart?.method ?? detail.method ?? "—"}</span>
+                      <span className="truncate text-[var(--muted)]" title={reqPart?.url ?? detail.path_query ?? ""}>
                         {reqPart?.url ?? detail.path_query ?? ""}
                       </span>
                     </div>
                     <HeaderTable headers={reqPart?.headers} />
                     <DecodedBodyBlock label="请求正文" base64={reqPart?.body_base64} />
                   </div>
-                  <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.07]">
-                    <div className="mb-2 flex items-center justify-between gap-2 font-mono text-[11px]">
-                      <span className="font-semibold text-emerald-300">响应</span>
-                      <span className={`rounded px-1.5 py-0.5 text-[10px] ${statusTone(respPart?.status_code ?? detail.status_code)}`}>
+                  <div className="traffic-payload-pane">
+                    <div className="flex items-center justify-between gap-2 font-mono text-[12px]">
+                      <span className="font-semibold text-[var(--badge-success)]">响应</span>
+                      <span className={`traffic-badge ${statusTone(respPart?.status_code ?? detail.status_code)}`}>
                         HTTP {respPart?.status_code ?? detail.status_code ?? "无响应"}
                       </span>
                     </div>
@@ -443,22 +438,22 @@ export function TrafficEvidenceDetailPane({
               )}
 
               {sseEvents && sseEvents.length > 0 && (
-                <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.07]">
-                  <div className="mb-2 flex items-center justify-between text-[11px]">
-                    <span className="font-medium text-zinc-200">SSE 事件流（共 {sseEvents.length} 条）</span>
+                <div className="traffic-payload-pane">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="ds-field-label">SSE 事件流（{sseEvents.length} 条）</span>
                     {detail.capture_status === "interrupted" && (
-                      <span className="font-mono text-amber-300">流在 EOF 前中断（不完整）</span>
+                      <span className="traffic-badge is-warn">流中断</span>
                     )}
                   </div>
-                  <div className="space-y-1.5 border-l-2 border-acc-400/30 pl-3 font-mono text-[11px]">
+                  <div className="flex flex-col gap-2 border-l-2 border-[var(--accent)] pl-3 font-mono text-[12px]">
                     {sseEvents.map((ev, idx) => (
-                      <div key={idx} className="rounded-md bg-white/[.03] px-2.5 py-1.5">
-                        <div className="flex items-center gap-2 text-[10px]">
-                          <span className="text-zinc-500">#{idx + 1}</span>
-                          {ev.id && <span className="rounded bg-white/[.06] px-1.5 py-0.5 text-zinc-300">id={ev.id}</span>}
-                          {ev.event && <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-300">event={ev.event}</span>}
+                      <div key={idx} className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2">
+                        <div className="flex items-center gap-2 text-[11px] text-[var(--muted)]">
+                          <span>#{idx + 1}</span>
+                          {ev.id && <span className="traffic-badge">id={ev.id}</span>}
+                          {ev.event && <span className="traffic-badge is-info">event={ev.event}</span>}
                         </div>
-                        <pre className="mt-1 whitespace-pre-wrap break-all text-zinc-200">{ev.data}</pre>
+                        <pre className="mt-1 whitespace-pre-wrap break-all text-[var(--text)]">{ev.data}</pre>
                       </div>
                     ))}
                   </div>
@@ -466,31 +461,32 @@ export function TrafficEvidenceDetailPane({
               )}
 
               {wsFrames && (
-                <div className="rounded-lg bg-white/[.02] p-3 ring-1 ring-white/[.07]">
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="font-medium text-zinc-200">WebSocket 双向帧（共 {wsFrames.length} 帧）</span>
+                <div className="traffic-payload-pane">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                    <span className="ds-field-label">WebSocket 帧（{wsFrames.length} 帧）</span>
                     {wsClose && (
-                      <span className={`rounded px-2 py-0.5 font-mono text-[10px] ${wsClose.abnormal ? "bg-amber-500/15 text-amber-300" : "bg-emerald-500/15 text-emerald-300"}`}>
-                        关闭码：{wsClose.code ?? "无（异常断开）"}{wsClose.reason ? ` · ${wsClose.reason}` : ""}
+                      <span className={`traffic-badge ${wsClose.abnormal ? "is-warn" : "is-ok"}`}>
+                        关闭码 {wsClose.code ?? "异常断开"}{wsClose.reason ? ` · ${wsClose.reason}` : ""}
                       </span>
                     )}
                   </div>
-                  <div className="space-y-2 font-mono text-[11px]">
+                  <div className="flex flex-col gap-2 font-mono text-[12px]">
                     {wsFrames.map((frame, idx) => {
                       const dec = decodeBase64Payload(frame.payload_base64);
                       return (
                         <div
                           key={idx}
-                          className={`rounded-md border-l-2 bg-white/[.025] px-3 py-2 ${frame.from_client ? "border-sky-400/60" : "border-emerald-400/60"}`}
+                          className="rounded-lg border border-[var(--line)] border-l-2 bg-[var(--bg)] px-3 py-2"
+                          style={{ borderLeftColor: frame.from_client ? "var(--accent)" : "var(--badge-success)" }}
                         >
-                          <div className="flex items-center gap-2 text-[10px]">
-                            <span className={frame.from_client ? "font-medium text-sky-300" : "font-medium text-emerald-300"}>
-                              {frame.from_client ? "→ 客户端发送" : "← 服务端返回"}
+                          <div className="flex items-center gap-2 text-[11px]">
+                            <span style={{ color: frame.from_client ? "var(--accent)" : "var(--badge-success)" }}>
+                              {frame.from_client ? "→ 客户端" : "← 服务端"}
                             </span>
-                            <span className="rounded bg-white/[.07] px-1.5 py-0.5 uppercase text-zinc-200">{frame.opcode}</span>
-                            <span className="text-zinc-500">{formatBytesCompact(dec.byteLength)}</span>
+                            <span className="traffic-badge uppercase">{frame.opcode}</span>
+                            <span className="text-[var(--muted)]">{formatBytesCompact(dec.byteLength)}</span>
                           </div>
-                          <pre className="mt-1 whitespace-pre-wrap break-all text-zinc-100">{dec.text}</pre>
+                          <pre className="mt-1 whitespace-pre-wrap break-all text-[var(--text)]">{dec.text}</pre>
                         </div>
                       );
                     })}
@@ -499,26 +495,28 @@ export function TrafficEvidenceDetailPane({
               )}
 
               {dnsData && (
-                <div className="rounded-lg bg-white/[.02] p-3 font-mono text-[11px] ring-1 ring-white/[.07]">
-                  <div className="mb-2 font-medium text-zinc-200">DNS 问答记录</div>
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <div>查询域名：<span className="text-zinc-100">{String(dnsData.query_name ?? "—")}</span> ({String(dnsData.query_type ?? "A")})</div>
-                    <div>解析器：<span className="text-zinc-100">{String(dnsData.resolver ?? "—")}</span> ({String(dnsData.transport ?? "udp")})</div>
-                    <div>结果码：<span className={dnsData.rcode === "NOERROR" ? "text-emerald-300" : "text-amber-300"}>{String(dnsData.rcode ?? "—")}</span></div>
-                    <div>应答记录：{Array.isArray(dnsData.answers) && dnsData.answers.length > 0 ? dnsData.answers.join(", ") : "无"}</div>
+                <div className="traffic-payload-pane font-mono text-[12px]">
+                  <div className="ds-field-label">DNS 问答记录</div>
+                  <div className="ds-grid-2 text-[var(--text)]">
+                    <div>查询：{String(dnsData.query_name ?? "—")} ({String(dnsData.query_type ?? "A")})</div>
+                    <div>解析器：{String(dnsData.resolver ?? "—")} ({String(dnsData.transport ?? "udp")})</div>
+                    <div>结果码：<span className={dnsData.rcode === "NOERROR" ? "text-[var(--badge-success)]" : "text-[var(--badge-warn)]"}>{String(dnsData.rcode ?? "—")}</span></div>
+                    <div>应答：{Array.isArray(dnsData.answers) && dnsData.answers.length > 0 ? dnsData.answers.join(", ") : "无"}</div>
                   </div>
                 </div>
               )}
 
               {transportData && (
-                <div className="rounded-lg bg-white/[.02] p-3 font-mono text-[11px] text-zinc-200 ring-1 ring-white/[.07]">
-                  传输层元数据（{transportData.protocol_hint ?? "unknown"}）：发送 {formatBytesCompact(transportData.bytes_sent)} / 接收 {formatBytesCompact(transportData.bytes_received)}
+                <div className="traffic-payload-pane font-mono text-[12px] text-[var(--text)]">
+                  传输层（{transportData.protocol_hint ?? "unknown"}）：发送 {formatBytesCompact(transportData.bytes_sent)} / 接收 {formatBytesCompact(transportData.bytes_received)}
                 </div>
               )}
             </div>
           )
         )}
       </div>
+        </>
+      )}
     </section>
   );
 }

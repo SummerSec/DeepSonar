@@ -1,0 +1,709 @@
+/* 流量审计工作台样式：遵循 UI_DESIGN_SPEC.md，单表面分组、明暗一致、零卡片套卡片。 */
+
+.traffic-page {
+  height: 100%;
+  overflow-y: auto;
+  padding: 24px 28px 36px;
+}
+
+.traffic-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 1440px;
+}
+
+/* 顶部统一摘要条：一组内容一个表面，靠细分隔线分列 */
+.traffic-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+.traffic-kpi-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 18px;
+  min-width: 0;
+}
+
+.traffic-kpi-cell + .traffic-kpi-cell {
+  border-left: 1px solid var(--line);
+}
+
+.traffic-kpi-label {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.traffic-kpi-value {
+  color: var(--text);
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-kpi-value.is-ok {
+  color: var(--badge-success);
+}
+
+.traffic-kpi-value.is-warn {
+  color: var(--badge-warn);
+}
+
+.traffic-kpi-value.is-danger {
+  color: var(--badge-failed);
+}
+
+.traffic-kpi-meta {
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 筛选工具栏：单表面，顶部协议分段 + 搜索栏 + 可展开网格 */
+.traffic-filter-bar {
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+.traffic-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 16px;
+}
+
+.traffic-filter-row + .traffic-filter-row {
+  border-top: 1px solid var(--line);
+}
+
+.traffic-filter-row .ds-segmented {
+  flex-wrap: nowrap;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.traffic-filter-row .ds-segmented::-webkit-scrollbar {
+  display: none;
+}
+
+.traffic-quick-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+/* 搜索框：外层画唯一边界，内部输入框不重复画框（防止浅色主题 !important 双层边框） */
+.traffic-search-box {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 280px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 8px 0 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  transition: border-color 140ms var(--ease-decel), box-shadow 140ms var(--ease-decel);
+}
+
+.traffic-search-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.12);
+}
+
+html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([type="radio"]),
+.traffic-search-box input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 36px;
+  padding: 0 4px 0 0;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--text) !important;
+  font-size: 0.875rem;
+  outline: none;
+}
+
+.traffic-search-box input::placeholder {
+  color: var(--muted) !important;
+  opacity: 0.72;
+}
+
+.traffic-search-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-decel), color 120ms var(--ease-decel), border-color 120ms var(--ease-decel);
+}
+
+.traffic-search-flag:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.traffic-search-flag.is-active {
+  border-color: rgb(var(--accent-rgb) / 0.45);
+  background: var(--surface-selected);
+  color: var(--accent);
+}
+
+.traffic-search-flag.is-warn {
+  border-color: color-mix(in srgb, var(--badge-warn) 45%, transparent);
+  background: color-mix(in srgb, var(--badge-warn) 14%, transparent);
+  color: var(--badge-warn);
+}
+
+.traffic-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.traffic-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 13px;
+  border: 1px solid var(--line-strong);
+  border-radius: 11px;
+  background: var(--surface-control);
+  color: var(--text);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms var(--ease-decel), background-color 140ms var(--ease-decel), color 140ms var(--ease-decel);
+}
+
+.traffic-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+
+.traffic-btn.is-active {
+  border-color: rgb(var(--accent-rgb) / 0.55);
+  background: var(--surface-selected);
+  color: var(--accent);
+}
+
+.traffic-btn.is-compact {
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 0.75rem;
+}
+
+.traffic-btn.is-danger {
+  border-color: color-mix(in srgb, var(--badge-failed) 35%, transparent);
+  background: color-mix(in srgb, var(--badge-failed) 10%, transparent);
+  color: var(--badge-failed);
+}
+
+.traffic-btn.is-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--badge-failed) 16%, transparent);
+}
+
+.traffic-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 展开过滤器：细分隔线分块，无嵌套卡片 */
+.traffic-filter-drawer {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+}
+
+.traffic-filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  min-width: 0;
+}
+
+.traffic-filter-group:nth-child(2n) {
+  border-left: 1px solid var(--line);
+}
+
+.traffic-filter-group:nth-child(n + 3) {
+  border-top: 1px solid var(--line);
+}
+
+.traffic-filter-group-title {
+  color: var(--text);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.traffic-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.traffic-toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: border-color 120ms var(--ease-decel), background-color 120ms var(--ease-decel), color 120ms var(--ease-decel);
+}
+
+.traffic-toggle-chip:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.traffic-toggle-chip.is-active {
+  border-color: rgb(var(--accent-rgb) / 0.55);
+  background: var(--surface-selected);
+  color: var(--accent);
+}
+
+.traffic-active-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-tint);
+}
+
+/* 表格表面 */
+.traffic-table-wrap {
+  width: 100%;
+  container-type: inline-size;
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+.traffic-table-scroll {
+  overflow-x: auto;
+}
+
+.traffic-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 0.8125rem;
+}
+
+.traffic-table thead {
+  background: var(--surface-thead);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.traffic-table th {
+  padding: 10px 10px;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+}
+
+.traffic-table td {
+  padding: 10px 10px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+.traffic-table th:first-child,
+.traffic-table td:first-child {
+  padding-left: 16px;
+}
+
+.traffic-table th:last-child,
+.traffic-table td:last-child {
+  padding-right: 16px;
+}
+
+.traffic-col-target {
+  width: 30%;
+  min-width: 200px;
+  max-width: 0;
+}
+
+.traffic-col-path {
+  max-width: 185px;
+}
+
+.traffic-col-actions {
+  white-space: nowrap;
+}
+
+.traffic-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.traffic-row-detail-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-control);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms var(--ease-decel), background-color 120ms var(--ease-decel), color 120ms var(--ease-decel);
+}
+
+.traffic-row-detail-btn:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+  color: var(--accent);
+}
+
+.traffic-row-detail-btn.is-active {
+  border-color: rgb(var(--accent-rgb) / 0.55);
+  background: var(--surface-selected);
+  color: var(--accent);
+}
+
+.traffic-row-detail-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.traffic-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.traffic-table-row {
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-decel);
+}
+
+.traffic-table-row:hover {
+  background: var(--surface-hover);
+}
+
+.traffic-table-row.is-selected {
+  background: var(--surface-selected);
+}
+
+.traffic-detail-row:hover {
+  background: transparent;
+}
+
+.traffic-detail-cell {
+  padding: 0 !important;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+/* 行下展开容器：以表格外框可视宽度为基准左贴齐，窄屏横滚表格时详情不裁切 */
+.traffic-detail-inline-frame {
+  position: sticky;
+  left: 0;
+  width: 100cqi;
+  max-width: 100%;
+  box-sizing: border-box;
+  border-top: 2px solid color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+/* 证据详情面板：行下内联展开，零多余外框 */
+.traffic-detail {
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  scroll-margin-top: 16px;
+}
+
+.traffic-detail.is-standalone {
+  min-height: 240px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  overflow: hidden;
+  background: var(--panel-raised);
+  scroll-margin-top: 16px;
+}
+
+.traffic-detail-heading {
+  margin: 0;
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text);
+  outline: none;
+  border-radius: 8px;
+}
+
+.traffic-detail-heading:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.traffic-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-tint);
+}
+
+.traffic-hop-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.traffic-detail-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.traffic-detail-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.traffic-payload-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.traffic-payload-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel-raised);
+}
+
+.traffic-header-table {
+  max-height: 192px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.traffic-header-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 160px) minmax(0, 1fr);
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.traffic-header-row:last-child {
+  border-bottom: 0;
+}
+
+.traffic-code-box {
+  max-height: 260px;
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.traffic-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--surface-tint-strong);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.traffic-badge.is-ok {
+  background: color-mix(in srgb, var(--badge-success) 14%, transparent);
+  color: var(--badge-success);
+}
+
+.traffic-badge.is-info {
+  background: var(--surface-selected);
+  color: var(--accent);
+}
+
+.traffic-badge.is-warn {
+  background: color-mix(in srgb, var(--badge-warn) 14%, transparent);
+  color: var(--badge-warn);
+}
+
+.traffic-badge.is-danger {
+  background: color-mix(in srgb, var(--badge-failed) 14%, transparent);
+  color: var(--badge-failed);
+}
+
+.traffic-badge.is-muted {
+  color: var(--muted);
+}
+
+.traffic-empty {
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.875rem;
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+}
+
+/* 项目流量策略条（配合 ds-surface-head 使用） */
+.traffic-policy-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+
+@media (max-width: 1024px) {
+  .traffic-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .traffic-kpi-cell:nth-child(3) {
+    border-left: 0;
+  }
+
+  .traffic-kpi-cell:nth-child(n + 3) {
+    border-top: 1px solid var(--line);
+  }
+
+  .traffic-filter-drawer,
+  .traffic-payload-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .traffic-filter-group:nth-child(2n) {
+    border-left: 0;
+  }
+
+  .traffic-filter-group + .traffic-filter-group {
+    border-top: 1px solid var(--line);
+  }
+}
+
+@media (max-width: 960px) {
+  .traffic-col-actions {
+    position: sticky;
+    right: 0;
+    z-index: 1;
+    background: var(--panel-raised);
+    box-shadow: -1px 0 0 var(--line);
+  }
+
+  .traffic-table thead .traffic-col-actions {
+    background: var(--panel-raised);
+    background-image: linear-gradient(var(--surface-thead), var(--surface-thead));
+  }
+
+  .traffic-table-row.is-selected .traffic-col-actions {
+    background: color-mix(in srgb, var(--panel-raised) 88%, var(--accent) 12%);
+  }
+}
+
+@media (max-width: 640px) {
+  .traffic-page {
+    padding: 16px;
+  }
+
+  .traffic-kpi-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .traffic-kpi-cell + .traffic-kpi-cell {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+
+@media (pointer: coarse) {
+  .traffic-btn,
+  .traffic-search-box,
+  .traffic-toggle-chip,
+  .traffic-row-detail-btn {
+    min-height: 44px;
+  }
+}

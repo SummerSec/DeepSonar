@@ -184,7 +184,6 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
       {!hidePageChrome && (
         <PageHeader
           title={scope === "global" ? "发现" : PROJECT_DELIVERY_TITLE}
-          eyebrow={scope === "global" ? "EVIDENCE REGISTER" : "PROJECT DELIVERY"}
         />
       )}
 

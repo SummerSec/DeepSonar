@@ -55,7 +55,7 @@ export function ProjectTrafficPage() {
     try {
       const next = await trafficAuditApi.updatePolicy(projectId, patch);
       setPolicy(next);
-      setPolicyMsg("策略已保存（仅对新 Job 生效）");
+      setPolicyMsg("已保存，下一 Job 生效");
     } catch (err) {
       setPolicyMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -78,87 +78,114 @@ export function ProjectTrafficPage() {
   };
 
   return (
-    <div className="page-scroll">
-      <PageHeader
-        title="审计"
-        actions={policy ? (
-          <div className="theme-surface flex flex-wrap items-center gap-3 rounded-xl px-3 py-2 text-[12px] ring-1 ring-[var(--line)]">
-            <label className="flex items-center gap-1.5 text-zinc-300">
-              <input
-                type="checkbox"
-                disabled={saving}
-                checked={policy.enabled}
-                onChange={(e) => void savePolicy({ enabled: e.target.checked })}
-              />
-              启用流量审计
-            </label>
-            <label className="flex items-center gap-1.5 text-zinc-300">
-              <input
-                type="checkbox"
-                disabled={saving || !policy.enabled}
-                checked={policy.allow_tls_decryption}
-                onChange={(e) => void savePolicy({ allow_tls_decryption: e.target.checked })}
-              />
-              显式授权 TLS 解密
-            </label>
-            <span className="font-mono text-zinc-500">保留 {policy.retention_days} 天</span>
-            <button
-              type="button"
-              onClick={() => setPolicyExpanded((v) => !v)}
-              className="rounded-md bg-white/[.05] px-2 py-0.5 text-zinc-300 hover:bg-white/[.1]"
-            >
-              {policyExpanded ? "收起配额与范围" : "配额与范围"}
-            </button>
-            {policyMsg && <span className="text-acc-300">{policyMsg}</span>}
+    <div className="traffic-page">
+      <div className="traffic-shell">
+        <PageHeader title="流量审计" />
+
+        {allowEgress === false && (
+          <div role="status" className="ds-inline-warn">
+            当前项目默认关闭出网：关闭出网的运行不会接入采集，仅在项目允许出网或单任务覆盖允许出网时生效。
           </div>
-        ) : undefined}
-      />
+        )}
 
-      {allowEgress === false && (
-        <div
-          role="status"
-          className="mb-4 rounded-xl bg-amber-500/10 px-4 py-2.5 text-[12px] text-amber-200 ring-1 ring-amber-500/30"
-        >
-          当前项目默认关闭出网：即使开启流量审计与 TLS 解密，关闭出网的运行也不会接入采集；仅当项目允许出网或单任务显式覆盖允许出网时生效。
-        </div>
-      )}
+        {policy && (
+          <div className="ds-surface">
+            <div className={policyExpanded ? "ds-surface-head" : "ds-surface-head border-b-0"}>
+              <div className="traffic-policy-controls">
+                <label className="ds-check-label text-[13px]">
+                  <input
+                    type="checkbox"
+                    disabled={saving}
+                    checked={policy.enabled}
+                    onChange={(e) => void savePolicy({ enabled: e.target.checked })}
+                  />
+                  启用流量审计
+                </label>
+                <label className="ds-check-label text-[13px]">
+                  <input
+                    type="checkbox"
+                    disabled={saving || !policy.enabled}
+                    checked={policy.allow_tls_decryption}
+                    onChange={(e) => void savePolicy({ allow_tls_decryption: e.target.checked })}
+                  />
+                  TLS 解密
+                </label>
+                <span className="ds-pill">保留 {policy.retention_days} 天</span>
+                {policyMsg && <span className="ds-surface-meta text-[var(--accent)]">{policyMsg}</span>}
+              </div>
+              <button
+                type="button"
+                onClick={() => setPolicyExpanded((v) => !v)}
+                className="traffic-btn is-compact"
+              >
+                {policyExpanded ? "收起配额与范围" : "配额与范围"}
+              </button>
+            </div>
 
-      {policy && policyExpanded && (
-        <div className="theme-surface mb-4 grid gap-3 rounded-xl p-3.5 text-[12px] ring-1 ring-white/[.08] sm:grid-cols-2 lg:grid-cols-4">
-          <label className="flex flex-col gap-1">
-            <span className="text-[11px] text-zinc-500">受管环境标签</span>
-            <input value={envLabel} onChange={(e) => setEnvLabel(e.target.value)} placeholder="如 lab-isolated" className="theme-input-surface h-8 rounded-md px-2.5 text-[12px] text-zinc-200" />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[11px] text-zinc-500">登记目标（逗号分隔）</span>
-            <input value={targetsText} onChange={(e) => setTargetsText(e.target.value)} placeholder="127.0.0.1, app.internal" className="theme-input-surface h-8 rounded-md px-2.5 text-[12px] text-zinc-200" />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[11px] text-zinc-500">保留天数（1–3650）</span>
-            <input value={retentionDays} onChange={(e) => setRetentionDays(e.target.value)} className="theme-input-surface h-8 rounded-md px-2.5 font-mono text-[12px] text-zinc-200" />
-          </label>
-          <div className="flex items-end gap-2">
-            <label className="flex flex-1 flex-col gap-1">
-              <span className="text-[11px] text-zinc-500">单 Attempt 上限 (MiB)</span>
-              <input value={maxAttemptMiB} onChange={(e) => setMaxAttemptMiB(e.target.value)} className="theme-input-surface h-8 rounded-md px-2.5 font-mono text-[12px] text-zinc-200" />
-            </label>
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => void saveFullPolicy()}
-              className="h-8 rounded-md bg-white/[.08] px-3 text-[11px] text-zinc-100 hover:bg-white/[.14] disabled:opacity-50"
-            >
-              保存策略
-            </button>
+            {policyExpanded && (
+              <div className="ds-surface-body">
+                <div className="ds-grid-4">
+                  <label className="ds-field">
+                    <span className="ds-field-label">环境标签</span>
+                    <input
+                      value={envLabel}
+                      onChange={(e) => setEnvLabel(e.target.value)}
+                      placeholder="如 lab-isolated"
+                      className="theme-input-surface ds-input"
+                    />
+                  </label>
+                  <label className="ds-field">
+                    <span className="ds-field-label">登记目标</span>
+                    <input
+                      value={targetsText}
+                      onChange={(e) => setTargetsText(e.target.value)}
+                      placeholder="127.0.0.1, app.internal"
+                      className="theme-input-surface ds-input"
+                    />
+                  </label>
+                  <label className="ds-field">
+                    <span className="ds-field-label">保留天数</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={3650}
+                      value={retentionDays}
+                      onChange={(e) => setRetentionDays(e.target.value)}
+                      className="theme-input-surface ds-input ds-input-mono"
+                    />
+                  </label>
+                  <label className="ds-field">
+                    <span className="ds-field-label">单 Attempt 上限 (MiB)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      value={maxAttemptMiB}
+                      onChange={(e) => setMaxAttemptMiB(e.target.value)}
+                      className="theme-input-surface ds-input ds-input-mono"
+                    />
+                  </label>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void saveFullPolicy()}
+                    className="ds-primary-btn"
+                  >
+                    保存策略
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        )}
 
-      <TrafficAuditExplorer
-        scope="project"
-        projectId={projectId}
-        initialEvidenceId={searchParams.get("evidence")}
-      />
+        <TrafficAuditExplorer
+          scope="project"
+          projectId={projectId}
+          initialEvidenceId={searchParams.get("evidence")}
+        />
+      </div>
     </div>
   );
 }

@@ -13,6 +13,8 @@ import "./workspace.css";
 import "./material.css";
 import "./filter-bar.css";
 import "./provider-settings.css";
+import "./forms-settings.css";
+import "./traffic-audit.css";
 
 applyEffect(readEffect());
 installTouchLight();

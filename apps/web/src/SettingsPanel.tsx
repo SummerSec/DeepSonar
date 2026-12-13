@@ -64,9 +64,8 @@ export function nextEnabledRoleNames(roles: ProjectRole[], targetName: string): 
     .map((role) => role.name);
 }
 
-const inputCls =
-  "w-full rounded-md border border-ink-700 bg-ink-850 px-3 py-2 font-mono text-[14px] text-zinc-200 outline-none transition-colors focus:border-acc-500";
-const labelCls = "mb-1.5 block font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500";
+const inputCls = "theme-input-surface ds-input ds-input-mono";
+const labelCls = "ds-field-label";
 
 // ---------- 角色表单状态（§8.3） ----------
 
@@ -357,7 +356,7 @@ export function SettingsPanel({
   };
 
   const numField = (key: keyof EffectiveRules, label: string, help?: string) => (
-    <div key={key}>
+    <div key={key} className="ds-field">
       <label className={labelCls}>
         {label}
         {help ? <HelpTip>{help}</HelpTip> : null}
@@ -612,7 +611,7 @@ export function SettingsPanel({
       )}
 
       {(variant !== "page" || tabList.length > 1) && (
-        <div className={`settings-tabs flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden ${variant === "page" ? "mx-5 sm:mx-9" : "px-3 py-1.5"}`}>
+        <div className={`settings-tabs flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden ${variant === "page" ? "is-segmented mx-5 sm:mx-9" : "px-3 py-1.5"}`}>
           {tabList.map((t) => (
             <button
               key={t.key}
@@ -640,10 +639,10 @@ export function SettingsPanel({
 
       <div className={`settings-content flex-1 overflow-y-auto py-5 ${variant === "page" ? "w-full px-5 sm:px-9" : "px-4"}`}>
         {!projectId && tabList.length === 0 && (
-          <div role="alert" className="border border-amber-300/20 bg-amber-300/[.05] px-4 py-3 text-[12px] text-amber-200">当前身份没有访问此配置域的权限。</div>
+          <div role="alert" className="ds-inline-warn">当前身份没有访问此配置域的权限。</div>
         )}
         {activeTab === "rules" && rules && (!projectId || settings) && (
-          <div className="flex flex-col gap-4">
+          <div className="ds-settings-column">
             {!projectId && rules && (
               <GlobalJobQuotaSection storedRules={storedGlobalRules} rules={rules}
                 activeJobs={Object.values(cliActive).reduce((sum, value) => sum + Number(value || 0), 0)}
@@ -701,21 +700,23 @@ export function SettingsPanel({
             )}
 
             {!projectId && (
-              <section className="overflow-hidden rounded-[18px] bg-white/[.022] ring-1 ring-white/[.06]">
-                <div className="border-b border-white/[.055] px-4 py-3">
-                  <div className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.16em] text-acc-400">
-                    <span>Agent CLI 全局并发</span>
-                    <HelpTip>
-                      Agent CLI 配额是调度 claim 的操作面；同时受全局/项目安全 cap 与「凭据」页的账号 max_concurrent / model_concurrency 限制。
-                      留空表示该 CLI 不单独限额；0 暂停该 CLI 新任务。修改只影响后续 claim，不终止已运行 Job。
-                    </HelpTip>
+              <div className="ds-surface">
+                <section className="ds-surface-section">
+                  <div className="ds-surface-section-head">
+                    <h3 className="ds-surface-title">
+                      Agent CLI 全局并发
+                      <HelpTip>
+                        留空不限，0 暂停该 CLI 新任务。仅影响后续领取，不终止已运行 Job。
+                      </HelpTip>
+                    </h3>
                   </div>
-                </div>
-                <div className="px-4 py-4">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="ds-grid-2">
                     {(["pi", "dsh"] as const).map((cli) => (
-                      <div key={cli}>
-                        <label className={labelCls}>{cli}</label>
+                      <div key={cli} className="ds-field">
+                        <div className="ds-field-head">
+                          <label className="ds-field-label font-mono">{cli}</label>
+                          <span className="ds-field-meta">运行 {cliActive[cli] ?? 0}</span>
+                        </div>
                         <input
                           type="number"
                           min={0}
@@ -724,32 +725,27 @@ export function SettingsPanel({
                           onChange={(event) => setCliLimit(cli, event.target.value)}
                           className={inputCls}
                         />
-                        <div className="mt-1 font-mono text-[10px] text-zinc-600">
-                          当前运行 {cliActive[cli] ?? 0}
-                        </div>
                       </div>
                     ))}
                   </div>
-                </div>
-              </section>
-            )}
+                </section>
 
-            {!projectId && (
-              <section className="overflow-hidden rounded-[18px] bg-white/[.022] ring-1 ring-white/[.06]">
-                <div className="border-b border-white/[.055] px-4 py-3">
-                  <div className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.16em] text-acc-400">
-                    <span>Provider 协议全局并发</span>
-                    <HelpTip>
-                      协议级收紧（#568 / #707）：同一协议（anthropic / openai）下所有账号共享此上限，是账号 max_concurrent 之外的额外收紧；claim 优先级 Provider → Credential → Model → Agent CLI。
-                      留空不单独限额；0 暂停该协议新任务。修改只影响后续 claim。
-                    </HelpTip>
+                <section className="ds-surface-section">
+                  <div className="ds-surface-section-head">
+                    <h3 className="ds-surface-title">
+                      Provider 协议全局并发
+                      <HelpTip>
+                        同协议所有账号共享此上限，留空不限，0 暂停该协议新任务。仅影响后续领取。
+                      </HelpTip>
+                    </h3>
                   </div>
-                </div>
-                <div className="px-4 py-4">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="ds-grid-2">
                     {(["anthropic", "openai"] as const).map((provider) => (
-                      <div key={provider}>
-                        <label className={labelCls}>{provider}</label>
+                      <div key={provider} className="ds-field">
+                        <div className="ds-field-head">
+                          <label className="ds-field-label font-mono">{provider}</label>
+                          <span className="ds-field-meta">运行 {providerActive[provider] ?? 0}</span>
+                        </div>
                         <input
                           type="number"
                           min={0}
@@ -758,163 +754,154 @@ export function SettingsPanel({
                           onChange={(event) => setProviderLimit(provider, event.target.value)}
                           className={inputCls}
                         />
-                        <div className="mt-1 font-mono text-[10px] text-zinc-600">
-                          当前运行 {providerActive[provider] ?? 0}
-                        </div>
                       </div>
                     ))}
                   </div>
+                </section>
+              </div>
+            )}
+
+            <div className="ds-surface">
+              <div className="ds-surface-head">
+                <h3 className="ds-surface-title">执行边界与策略</h3>
+              </div>
+
+              <section className="ds-setting-row">
+                <div className="ds-setting-row-copy">
+                  <span className="ds-field-label">
+                    网络边界
+                    <HelpTip>
+                      {projectId ? "项目" : "全局"}默认值，可在创建任务时覆盖。
+                    </HelpTip>
+                  </span>
+                </div>
+                <div className="ds-setting-row-control">
+                  <label className="ds-check-label">
+                    <input
+                      type="checkbox"
+                      checked={rules.allowEgress}
+                      onChange={(e) => setRules({ ...rules, allowEgress: e.target.checked })}
+                    />
+                    <span>允许 Worker 访问外部网络</span>
+                  </label>
                 </div>
               </section>
-            )}
 
-            <section className={projectId ? "border-t border-ink-800 pt-3" : ""}>
-              <div className="mb-2 font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
-                网络边界
-                <HelpTip>
-                  这是{projectId ? "项目" : "全局"}默认值；任务创建时可覆盖，最终值会冻结到画布。Hub 始终不代 Worker 访问目标。
-                </HelpTip>
-              </div>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={rules.allowEgress}
-                  onChange={(e) => setRules({ ...rules, allowEgress: e.target.checked })}
-                  className="accent-emerald-500"
+              <section className="ds-setting-row">
+                <div className="ds-setting-row-copy">
+                  <span className="ds-field-label">
+                    最低关注级别
+                    <HelpTip>
+                      达到该级别的 Finding 会自动验证，队列按高危优先。更低级别可在画布手动处理。
+                    </HelpTip>
+                  </span>
+                </div>
+                <div className="ds-setting-row-control">
+                  <SearchableSelect
+                    value={rules.minVerifySeverity ?? "high"}
+                    onChange={(next) =>
+                      setRules({
+                        ...rules,
+                        minVerifySeverity: next as EffectiveRules["minVerifySeverity"],
+                      })
+                    }
+                    options={[
+                      { value: "critical", label: "critical · 仅严重" },
+                      { value: "high", label: "high · 高危及以上（推荐）" },
+                      { value: "medium", label: "medium · 中危及以上" },
+                      { value: "low", label: "low · 低危及以上" },
+                      { value: "info", label: "info · 全部" },
+                    ]}
+                    placeholder="选择最低关注级别…"
+                    ariaLabel="最低关注级别"
+                    clearable={false}
+                    className="block w-full [&>button]:w-full"
+                  />
+                </div>
+              </section>
+
+              {effectiveFindingProtocol && (
+                <FindingProtocolEditor
+                  value={findingProtocol}
+                  effective={effectiveFindingProtocol}
+                  onChange={setFindingProtocol}
+                  allowInherit={Boolean(projectId)}
+                  embedded
                 />
-                <span className="text-[14px] text-zinc-200">允许 Worker 访问外部网络</span>
-              </label>
-            </section>
+              )}
+            </div>
 
-            <section className="border-t border-ink-800 pt-3">
-              <div className="mb-2 font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
-                关注策略（只配这一项）
-              </div>
-              <div>
-                <label className={labelCls}>
-                  最低关注级别
+            <section className="ds-surface">
+              <div className="ds-surface-head">
+                <h3 className="ds-surface-title">
+                  Hub 自驱与护栏
                   <HelpTip>
-                    达到该级别的 Finding 会自动验证；Hub 等它们验完再决策；验完且无活跃任务后停自驱；队列永远高危优先。更低级别不自动验，可在画布人工处理。
+                    {projectId ? "未覆盖项继承全局，任务页可随时暂停或恢复。" : "全局默认值，项目可覆盖。"}
                   </HelpTip>
+                </h3>
+                <label className="ds-check-label">
+                  <input
+                    type="checkbox"
+                    checked={rules.hubEnabled}
+                    onChange={(e) => setRules({ ...rules, hubEnabled: e.target.checked })}
+                  />
+                  <span>启用 Hub 自驱</span>
                 </label>
-                <SearchableSelect
-                  value={rules.minVerifySeverity ?? "high"}
-                  onChange={(next) =>
-                    setRules({
-                      ...rules,
-                      minVerifySeverity: next as EffectiveRules["minVerifySeverity"],
-                    })
-                  }
-                  options={[
-                    { value: "critical", label: "critical — 只动 critical" },
-                    { value: "high", label: "high — critical + high（推荐）" },
-                    { value: "medium", label: "medium — 含 medium 及以上" },
-                    { value: "low", label: "low — 含 low 及以上" },
-                    { value: "info", label: "info — 全部自动验证" },
-                  ]}
-                  placeholder="选择最低关注级别…"
-                  ariaLabel="最低关注级别"
-                  clearable={false}
-                />
               </div>
-            </section>
-
-            <section className="border-t border-ink-800 pt-3">
-              <div className="mb-2 font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
-                hub 与护栏
-                <HelpTip>
-                  {projectId
-                    ? "未覆盖项继承全局。任务页可随时暂停/恢复决策。"
-                    : "全局默认；项目可覆盖。"}
-                </HelpTip>
-              </div>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={rules.hubEnabled}
-                  onChange={(e) => setRules({ ...rules, hubEnabled: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                <span className="text-[14px] text-zinc-200">启用 hub 自驱</span>
-              </label>
-              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {numField(
-                  "maxHubRounds",
-                  "hub 轮次上限",
-                  "0 表示不限制",
-                )}
-                {numField("maxIntentsPerDecision", "单次派发意图上限")}
-                {numField(
-                  "maxFollowupsPerJob",
-                  "每 job 派生上限",
-                  "单个审计任务的最大自动验证数",
-                )}
-                {numField(
-                  "maxFollowupDepth",
-                  "派生最大深度",
-                  "0=直接任务，verify 一般为 1；到顶不再自动派生。",
-                )}
-                {numField("maxAutoRetries", "失败自动重试上限")}
-                {numField(
-                  "maxNoProgressRounds",
-                  "无进展轮次上限",
-                  "wait_evidence 门禁结论连续不变多少轮后转 needs_human。0 关闭该刹车。",
-                )}
-                {numField("auditTimeoutSec", "审计超时（秒）")}
-                {numField("verifyTimeoutSec", "验证超时（秒）")}
-              </div>
-            </section>
-
-            <section className="overflow-hidden rounded-[18px] bg-white/[.022] ring-1 ring-white/[.06]">
-              <div className="border-b border-white/[.055] px-4 py-3">
-                <div className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.16em] text-acc-400">
-                  <span>配置中心 · 运行时护栏</span>
-                  <HelpTip>
-                    优先级：Job 创建覆盖 &gt; 角色 RoleConfig &gt; 项目规则 &gt; 平台默认 &gt; 部署 env 引导。
-                    修改立即写入数据库，下一 Job 生效，无需重启调度器。
-                    stallSec / jobTokenMaxRequests 填 0 表示关闭停滞判定 / 不限制 Token 请求。
-                    lease / Reaper 间隔 / Gateway 超时 / 镜像巡检仍走部署 env，本批未前端化。
-                  </HelpTip>
+              <div className="ds-surface-body">
+                <div className="ds-grid-4">
+                  {numField("maxHubRounds", "Hub 轮次上限", "0 表示不限")}
+                  {numField("maxIntentsPerDecision", "单次派发上限")}
+                  {numField("maxFollowupsPerJob", "每 Job 派生上限", "单个任务的最大自动验证数")}
+                  {numField("maxFollowupDepth", "派生最大深度", "0 为直接任务，验证一般为 1")}
+                  {numField("maxAutoRetries", "失败重试上限")}
+                  {numField("maxNoProgressRounds", "无进展轮次上限", "连续无进展达到此次数后转人工，0 关闭")}
+                  {numField("auditTimeoutSec", "审计超时（秒）")}
+                  {numField("verifyTimeoutSec", "验证超时（秒）")}
                 </div>
               </div>
-              <div className="grid grid-cols-1 gap-3 px-4 py-4 sm:grid-cols-2">
-                {numField(
-                  "stallSec",
-                  "产出停滞窗口（秒）",
-                  "running Job 无语义事件且无在飞 tool.call 超过此时长则判失败。0 关闭。Chrome 专项镜像另有下限，角色/Job 可再抬高。",
-                )}
-                {numField(
-                  "jobTokenMaxRequests",
-                  "Job Token 请求上限",
-                  "单个 Job 经 Model Gateway 的请求次数。0 表示不限制。长跑任务可在角色或 Job 上覆盖。",
-                )}
-                {!projectId && numField(
-                  "provisionTimeoutSec",
-                  "起沙箱超时（秒）",
-                  "claimed/provisioning 超过此时长由 Reaper 判失败。仅平台可改；项目不可覆盖。",
-                )}
-              </div>
-              <p className="px-4 pb-4 text-[11px] leading-5 text-zinc-500">
-                保存写入审计；在途 Job 不受影响。
-              </p>
             </section>
 
-            {effectiveFindingProtocol && (
-              <FindingProtocolEditor
-                value={findingProtocol}
-                effective={effectiveFindingProtocol}
-                onChange={setFindingProtocol}
-                allowInherit={Boolean(projectId)}
-              />
-            )}
+            <section className="ds-surface">
+              <div className="ds-surface-head">
+                <h3 className="ds-surface-title">
+                  <span>配置中心 · 运行时护栏</span>
+                  <HelpTip>
+                    优先级：任务覆盖 &gt; 角色配置 &gt; 项目策略 &gt; 平台默认。修改立即写入数据库，下一 Job 生效；填 0 表示不限制或关闭检测。
+                  </HelpTip>
+                </h3>
+              </div>
+              <div className="ds-surface-body">
+                <div className={projectId ? "ds-grid-2" : "ds-grid-3"}>
+                  {numField(
+                    "stallSec",
+                    "产出停滞窗口（秒）",
+                    "运行中任务超过此时长无有效输出则判失败，0 关闭。",
+                  )}
+                  {numField(
+                    "jobTokenMaxRequests",
+                    "Job Token 请求上限",
+                    "单个 Job 经模型网关的请求上限，0 不限。",
+                  )}
+                  {!projectId && numField(
+                    "provisionTimeoutSec",
+                    "起沙箱超时（秒）",
+                    "准备沙箱超过此时长判失败，仅平台可配。",
+                  )}
+                </div>
+              </div>
+            </section>
 
-            <button
-              onClick={saveRules}
-              disabled={rulesBusy}
-              className="flex w-fit items-center gap-1.5 rounded-md bg-acc-500 px-3 py-1.5 text-[14px] font-medium text-ink-950 transition-colors hover:bg-acc-400 disabled:cursor-wait disabled:opacity-60"
-            >
-              <FloppyDisk size={13} /> {rulesBusy ? "保存中…" : rulesSaved ? "已保存" : rulesFailed ? "保存失败" : "保存规则"}
-            </button>
+            <div className="ds-save-bar">
+              <span className="ds-surface-meta">下一 Job 生效，不影响运行中任务</span>
+              <button
+                onClick={saveRules}
+                disabled={rulesBusy}
+                className="ds-primary-btn"
+              >
+                <FloppyDisk size={14} /> {rulesBusy ? "保存中…" : rulesSaved ? "已保存" : rulesFailed ? "保存失败" : "保存规则"}
+              </button>
+            </div>
           </div>
         )}
         {activeTab === "assets" && <SharedAssetsPanel projectId={projectId} />}
@@ -1071,118 +1058,157 @@ export function SettingsPanel({
         {activeTab === "tokens" && !projectId && <TokensPanel />}
 
         {activeTab === "sources" && (
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-1 text-[13px] text-zinc-400">
-              模块源
-              <HelpTip>
-                集中托管 Agent 插件与 Skill 的 Git 仓库；批准启用后对后续新 Job 生效。
-              </HelpTip>
-            </div>
+          <div className="ds-settings-column">
+            <section className="ds-surface">
+              <div className="ds-surface-head">
+                <h3 className="ds-surface-title">
+                  模块源
+                  <HelpTip>
+                    集中托管 Agent 插件与 Skill 的 Git 仓库；批准启用后对后续新 Job 生效。
+                  </HelpTip>
+                </h3>
+                <span className="ds-pill">{sources.length} 个源</span>
+              </div>
 
-            {sources.map((s) => (
-              <div key={s.id} className="rounded-lg border border-ink-700 bg-ink-850/60 px-3 py-2.5">
-                <div className="flex items-center gap-2">
-                  <span className="text-[14px] font-medium text-zinc-100">{s.name}</span>
-                  <span className="font-mono text-[12px] text-zinc-500">{s.branch}</span>
-                  {(() => {
-                    const trust = s.trust_status;
-                    const badge =
-                      trust === "trusted" && s.enabled
-                        ? { text: "已信任", cls: "border-emerald-800/60 text-emerald-300" }
-                        : trust === "disabled"
-                          ? { text: "已禁用", cls: "border-red-900/60 text-red-300" }
-                          : { text: trust ? "待审批" : "状态未知", cls: "border-amber-800/60 text-amber-300" };
-                    return (
-                      <span className={`rounded border px-1.5 py-px font-mono text-[11px] ${badge.cls}`}>
-                        {badge.text}
-                      </span>
-                    );
-                  })()}
-                  <span className="ml-auto font-mono text-[12px] text-zinc-600">
-                    {s.module_count ?? sourceDetails[s.id]?.catalog_json.length ?? "未知"} 模块
-                  </span>
+              {sources.length === 0 ? (
+                <div className="ds-surface-body">
+                  <p className="ds-field-hint">暂无已登记的平台模块源。</p>
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[12px] text-zinc-600">{s.repo_url}</div>
-                {!s.official && <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-700">
-                  {s.last_commit_sha ? `commit ${s.last_commit_sha.slice(0, 10)}` : "无 commit 记录"}
-                  {s.last_content_hash ? ` · hash ${s.last_content_hash.slice(0, 10)}` : ""}
-                  {s.synced_by ? ` · by ${s.synced_by}` : ""}
-                </div>}
-                {!s.official && <div className="mt-1 font-mono text-[11px] text-zinc-500">
-                  最近检查：{s.last_checked_at ? new Date(s.last_checked_at).toLocaleString() : "未知"}
-                  {s.last_sync_error && <span className="text-amber-300"> · {s.last_sync_error}</span>}
-                </div>}
-                <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                  {!s.official && <span className="font-mono text-[12px] text-zinc-600">
-                    {`${s.synced_at ? `live 核验于 ${new Date(s.synced_at).toLocaleString()}` : "live 未核验"}${s.age_seconds === undefined ? " · 新鲜度未知" : s.age_seconds === null ? " · 从未成功核验" : ` · ${s.stale === undefined ? "状态未知" : s.stale ? "陈旧" : "新鲜"}（${Math.floor(s.age_seconds / 3600)}h）`}`}
-                  </span>}
-                  <div className="ml-auto flex items-center gap-1.5">
-                    <SkillSourceCatalogActions source={s} scopeKey={projectId ?? globalSection}
-                      onChanged={async () => {
-                        const request = credentialRequestId.current;
-                        const list = await api.skillSources();
-                        if (request === credentialRequestId.current) setSources(list);
-                      }} />
-                    {canManageSources && <button
-                      title="删除平台源"
-                      onClick={async () => {
-                        try { await api.deleteSkillSource(s.id); }
-                        catch (e) { flash(`删除失败：${String(e)}`, "error"); return; }
-                        flash("已删除平台源");
-                        reload();
-                      }}
-                      className="flex items-center gap-1 rounded-md border border-red-900/60 px-2 py-0.5 font-mono text-[12px] text-red-300 transition-colors hover:bg-red-950/40"
-                    >
-                      <Trash size={11} />
-                    </button>}
+              ) : (
+                <div>
+                  {sources.map((s) => (
+                    <div key={s.id} className="ds-surface-section">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[14px] font-medium text-[var(--text)]">{s.name}</span>
+                        <span className="font-mono text-[12px] text-[var(--muted)]">{s.branch}</span>
+                        {(() => {
+                          const trust = s.trust_status;
+                          const badge =
+                            trust === "trusted" && s.enabled
+                              ? { text: "已信任", cls: "border-emerald-500/35 bg-emerald-500/10 text-emerald-500" }
+                              : trust === "disabled"
+                                ? { text: "已禁用", cls: "border-red-500/35 bg-red-500/10 text-red-400" }
+                                : { text: trust ? "待审批" : "状态未知", cls: "border-amber-500/35 bg-amber-500/10 text-amber-500" };
+                          return (
+                            <span className={`rounded-full border px-2 py-0.5 font-mono text-[11px] ${badge.cls}`}>
+                              {badge.text}
+                            </span>
+                          );
+                        })()}
+                        <span className="ml-auto font-mono text-[12px] text-[var(--muted)]">
+                          {s.module_count ?? sourceDetails[s.id]?.catalog_json.length ?? "未知"} 模块
+                        </span>
+                      </div>
+                      <div className="mt-1 truncate font-mono text-[12px] text-[var(--muted)]">{s.repo_url}</div>
+                      {!s.official && (
+                        <div className="mt-1 truncate font-mono text-[11px] text-[var(--muted-soft)]">
+                          {s.last_commit_sha ? `commit ${s.last_commit_sha.slice(0, 10)}` : "无 commit 记录"}
+                          {s.last_content_hash ? ` · hash ${s.last_content_hash.slice(0, 10)}` : ""}
+                          {s.synced_by ? ` · by ${s.synced_by}` : ""}
+                        </div>
+                      )}
+                      {!s.official && (
+                        <div className="mt-1 font-mono text-[11px] text-[var(--muted)]">
+                          最近检查：{s.last_checked_at ? new Date(s.last_checked_at).toLocaleString() : "未知"}
+                          {s.last_sync_error && <span className="text-amber-500"> · {s.last_sync_error}</span>}
+                        </div>
+                      )}
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        {!s.official && (
+                          <span className="font-mono text-[12px] text-[var(--muted)]">
+                            {`${s.synced_at ? `live 核验于 ${new Date(s.synced_at).toLocaleString()}` : "live 未核验"}${s.age_seconds === undefined ? " · 新鲜度未知" : s.age_seconds === null ? " · 从未成功核验" : ` · ${s.stale === undefined ? "状态未知" : s.stale ? "陈旧" : "新鲜"}（${Math.floor(s.age_seconds / 3600)}h）`}`}
+                          </span>
+                        )}
+                        <div className="ml-auto flex items-center gap-1.5">
+                          <SkillSourceCatalogActions source={s} scopeKey={projectId ?? globalSection}
+                            onChanged={async () => {
+                              const request = credentialRequestId.current;
+                              const list = await api.skillSources();
+                              if (request === credentialRequestId.current) setSources(list);
+                            }} />
+                          {canManageSources && (
+                            <button
+                              title="删除平台源"
+                              onClick={async () => {
+                                try { await api.deleteSkillSource(s.id); }
+                                catch (e) { flash(`删除失败：${String(e)}`, "error"); return; }
+                                flash("已删除平台源");
+                                reload();
+                              }}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-red-500/35 px-2 text-[12px] text-red-400 transition-colors hover:bg-red-500/10"
+                            >
+                              <Trash size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {canManageSources && (
+              <section className="ds-surface">
+                <div className="ds-surface-head">
+                  <h3 className="ds-surface-title">登记平台模块源</h3>
+                </div>
+                <div className="ds-surface-body">
+                  <div className="ds-grid-3">
+                    <label className="ds-field">
+                      <span className="ds-field-label">名称</span>
+                      <input
+                        value={newSource.name}
+                        onChange={(e) => setNewSource({ ...newSource, name: e.target.value })}
+                        className={inputCls}
+                        placeholder="如 team-agent-skills"
+                      />
+                    </label>
+                    <label className="ds-field">
+                      <span className="ds-field-label">仓库地址</span>
+                      <input
+                        value={newSource.repo_url}
+                        onChange={(e) => setNewSource({ ...newSource, repo_url: e.target.value })}
+                        className={inputCls}
+                        placeholder="https://github.com/example/team-agent-skills"
+                      />
+                    </label>
+                    <label className="ds-field">
+                      <span className="ds-field-label">分支</span>
+                      <input
+                        value={newSource.branch}
+                        onChange={(e) => setNewSource({ ...newSource, branch: e.target.value })}
+                        className={inputCls}
+                        placeholder="默认 main"
+                      />
+                    </label>
                   </div>
                 </div>
-              </div>
-            ))}
-
-            {canManageSources && <div className="flex flex-col gap-2 border-t border-ink-800 pt-3">
-              <span className="font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
-                登记平台模块源
-              </span>
-              <input
-                value={newSource.name}
-                onChange={(e) => setNewSource({ ...newSource, name: e.target.value })}
-                className={inputCls}
-                placeholder="名称（如 team-agent-skills）"
-              />
-              <input
-                value={newSource.repo_url}
-                onChange={(e) => setNewSource({ ...newSource, repo_url: e.target.value })}
-                className={inputCls}
-                placeholder="https://github.com/example/team-agent-skills"
-              />
-              <input
-                value={newSource.branch}
-                onChange={(e) => setNewSource({ ...newSource, branch: e.target.value })}
-                className={inputCls}
-                placeholder="分支（默认 main）"
-              />
-              <button
-                onClick={async () => {
-                  if (!newSource.name.trim() || !newSource.repo_url.trim()) return flash("名称与仓库地址必填", "error");
-                  try {
-                    const registered = await api.createSkillSource({
-                      name: newSource.name.trim(),
-                      repo_url: newSource.repo_url.trim(),
-                      branch: newSource.branch.trim() || "main",
-                    });
-                    setNewSource({ name: "", repo_url: "", branch: "main" });
-                    flash(formatSkillSourceRegistrationFlash(registered));
-                    reload();
-                  } catch (e) {
-                    flash(`添加失败：${e instanceof Error ? e.message : e}`, "error");
-                  }
-                }}
-                className="flex w-fit items-center gap-1.5 rounded-md bg-acc-500 px-3 py-1.5 text-[14px] font-medium text-ink-950 transition-colors hover:bg-acc-400"
-              >
-                <Plus size={13} weight="bold" className="block" />登记
-              </button>
-            </div>}
+                <div className="ds-surface-footer">
+                  <span className="ds-surface-meta">仅支持 https Git 地址</span>
+                  <button
+                    onClick={async () => {
+                      if (!newSource.name.trim() || !newSource.repo_url.trim()) return flash("名称与仓库地址必填", "error");
+                      try {
+                        const registered = await api.createSkillSource({
+                          name: newSource.name.trim(),
+                          repo_url: newSource.repo_url.trim(),
+                          branch: newSource.branch.trim() || "main",
+                        });
+                        setNewSource({ name: "", repo_url: "", branch: "main" });
+                        flash(formatSkillSourceRegistrationFlash(registered));
+                        reload();
+                      } catch (e) {
+                        flash(`添加失败：${e instanceof Error ? e.message : e}`, "error");
+                      }
+                    }}
+                    className="ds-primary-btn"
+                  >
+                    <Plus size={14} weight="bold" className="block" />登记
+                  </button>
+                </div>
+              </section>
+            )}
           </div>
         )}
       </div>
