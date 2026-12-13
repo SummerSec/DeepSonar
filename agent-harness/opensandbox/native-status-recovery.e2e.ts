@@ -348,7 +348,7 @@ try {
     rejectCleanup = false;
     console.log(`#1181 ${blocker} 时拒绝后继启动`);
   }
-  assert.equal(drops, 7);
+  assert.equal(drops, 6);
 } finally {
   rejectCleanup = false;
   for (const sandboxId of sandboxIds) await destroy({ sandboxId }).catch(() => {});

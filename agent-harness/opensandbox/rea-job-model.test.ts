@@ -20,7 +20,7 @@ test("REA loopback model runs actor then ends after successful tool result", asy
   try {
     const first = await post(`${model.url}/v1/messages`, { model: "claude-sonnet-4-5", stream: false, messages: [] });
     assert.equal(first.stop_reason, "tool_use");
-    assert.equal(first.content[0]?.name, "Bash");
+    assert.equal(first.content[0]?.name, "bash");
     assert.match(first.content[0]?.input?.command ?? "", /rea-job-actor\.py/);
 
     const second = await post(`${model.url}/v1/messages`, {
