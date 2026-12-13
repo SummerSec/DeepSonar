@@ -75,7 +75,7 @@ export function consumeAppShellEscape(
   return false;
 }
 
-function MainNav({ onNavigate }: { onNavigate?: () => void }) {
+function MainNav({ projectId, onNavigate }: { projectId?: string; onNavigate?: () => void }) {
   const { me } = useAuth();
   const capabilityNav = CAPABILITY_NAV.filter((item) => canAccessAnyScope(me, item.scopes));
   return <nav className="app-nav" aria-label="主导航">
@@ -91,6 +91,17 @@ function MainNav({ onNavigate }: { onNavigate?: () => void }) {
           </>}
         </NavLink>)}
       </div>)}
+    {projectId && <div className="project-nav">
+      <div className="nav-group-label">当前项目</div>
+      {PROJECT_TABS.map(item => <NavLink key={item.seg} to={`/projects/${projectId}/${item.seg}`} onClick={onNavigate} aria-label={item.label} title={item.caption}
+        className={({ isActive }) => `nav-item compact ${isActive ? "is-active" : ""}`}>
+        {({ isActive }) => <>
+          {isActive && <motion.span aria-hidden="true" className="selection-bed" layoutId={onNavigate ? "mobile-project-nav" : "desktop-project-nav"} />}
+          <span className="nav-icon"><item.icon size={20} /></span>
+          <span className="nav-copy"><strong>{item.label}</strong></span>
+        </>}
+      </NavLink>)}
+    </div>}
   </nav>;
 }
 
@@ -295,7 +306,7 @@ export function AppShell() {
           <span>搜索与跳转</span>
           <kbd>⌘ K</kbd>
         </button>
-        <MainNav />
+        <MainNav projectId={projectId} />
         {picker}
         <UserRailFooter collapsed={collapsed} />
         <div className={`rail-status${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}>
@@ -320,7 +331,7 @@ export function AppShell() {
     </aside>
 
     <header className="mobile-island" data-glass="regular"><div className="brand-lockup compact"><div className="brand-mark"><DeepSonarMark /></div><div className="brand-copy"><strong>DeepSonar</strong><span>深流循迹</span></div></div><button type="button" className="mobile-search" onClick={() => setCommandOpen(true)} aria-label="搜索与跳转"><MagnifyingGlass size={17} weight="light" /></button><button type="button" className={`menu-trigger ${menuOpen ? "is-open" : ""}`} onClick={() => setMenuOpen((value) => !value)} aria-label={menuOpen ? "关闭导航" : "打开导航"} aria-expanded={menuOpen}><span /><span /></button></header>
-    <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen} inert={!menuOpen}><div className="mobile-menu-head">{picker}<button type="button" onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
+    <div className={`mobile-menu ${menuOpen ? "is-open" : ""}`} aria-hidden={!menuOpen} inert={!menuOpen}><div className="mobile-menu-head">{picker}<button type="button" onClick={() => setMenuOpen(false)} aria-label="关闭"><X size={18} /></button></div><MainNav projectId={projectId} onNavigate={() => setMenuOpen(false)} /><UserRailFooter collapsed={false} /><div className={`mobile-menu-foot${statusDegraded ? " is-degraded" : ""}`} title={statusTitle}><span className="deepsonar-live-dot" /> 调度器在线 {versionMark}{openSandboxLabel ? ` · ${openSandboxLabel}` : ""}</div></div>
     {commandOpen && <CommandMenu projectId={projectId} onClose={() => setCommandOpen(false)} onNavigate={(to) => { navigate(to); setCommandOpen(false); }} />}
     <main id="main-content" className="app-stage"><PlatformClaimsBannerView status={platformClaims} /><PlatformUpdatePromptView status={platformUpdates} /><Outlet /></main>
   </div>;

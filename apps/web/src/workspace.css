@@ -45,6 +45,9 @@
 .app-frame .app-nav .nav-icon { background: none; color: var(--accent); border: 0; width: 28px; }
 .app-frame .app-nav .nav-item.is-active .selection-bed { background: rgb(var(--accent-rgb) / .13); }
 .app-frame .app-nav .nav-item.is-active :is(.nav-icon, .nav-copy) { color: var(--accent); }
+.app-frame .app-nav .project-nav { margin-top: 8px; padding-top: 4px; border-top: 1px solid var(--line); }
+.app-frame .app-nav .nav-item.compact { min-height: 34px; padding-block: 5px; }
+.app-frame .app-nav .nav-item.compact .nav-copy strong { font-size: .875rem; }
 .app-frame .desktop-rail.is-collapsed .nav-item { grid-template-columns: 1fr; gap: 0; }
 .nav-item, .task-workbench-tabs button, .trend-measures button { position: relative; isolation: isolate; }
 .selection-bed { position: absolute; inset: 0; border-radius: inherit; background: rgb(var(--accent-rgb) / .13); z-index: -1; pointer-events: none; }
@@ -125,7 +128,7 @@
   .overview-activity > a::after { display: none; }
 }
 @media (pointer: coarse) {
-  .appearance-toggle, .mobile-island button, .task-workbench-tabs button { min-width: 44px; min-height: 44px; }
+  .appearance-toggle, .mobile-island button, .task-workbench-tabs button, .app-frame .app-nav .nav-item.compact { min-width: 44px; min-height: 44px; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .app-frame .deepsonar-reveal { animation: command-fade 160ms var(--ease-decel) both; animation-delay: 0ms !important; }
