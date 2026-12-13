@@ -24,6 +24,7 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
   const nameInputRef = useRef<HTMLInputElement>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [authorizeTrafficAudit, setAuthorizeTrafficAudit] = useState(true);
   const [busy, setBusy] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
   const [technicalError, setTechnicalError] = useState<string | null>(null);
@@ -49,7 +50,11 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
     setPermissionDenied(false);
     try {
       const result = await createProjectSpace(
-        { name, description },
+        {
+          name,
+          description,
+          ...(authorizeTrafficAudit ? { trafficAudit: { enabled: true, allow_tls_decryption: true } } : {}),
+        },
         { createProject: api.createProject },
       );
       if (result.kind === "invalid") {
@@ -122,6 +127,23 @@ export function NewProjectForm({ onProjectCreated, onCancel, canCancel = false }
                   rows={3}
                   placeholder="简述项目范围或背景（可选）"
                 />
+              </div>
+              <div className="intent-launch-field intent-launch-field-wide">
+                <label className="flex items-start gap-2 text-[12px] text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={authorizeTrafficAudit}
+                    onChange={(event) => setAuthorizeTrafficAudit(event.target.checked)}
+                    disabled={busy}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    创建时显式授权开启网络流量审计与 TLS 解密
+                    <small className="mt-0.5 block text-[11px] font-normal text-zinc-500">
+                      授权记录随项目创建写入审计日志，仅在任务允许出网时生效，创建后可在项目流量页随时关闭。
+                    </small>
+                  </span>
+                </label>
               </div>
             </div>
 

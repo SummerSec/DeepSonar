@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
 
@@ -298,3 +298,12 @@ Job 类型候选和用户续做许可是两层事实，均不能覆盖旧 effect
 ## 历史候选库回收（#1124）
 
 IR-013 的[归属与恢复契约](../../deploy/GENERATION_GC.md)要求 operation/source/backup marker、cluster、OID、owner、ACL、已封禁 runtime 和恢复引用一致。未知授权/会话/prepared transaction/slot/subscription 保留，无 FORCE 或会话终止。删除前写当前业务库审计与宿主 intent/dropping receipt，响应丢失仅对账原 OID，同名替换拒绝。凭据沿用 stdin 传输，不进入输出，schema 无变更。共享升级锁和单一特权管理员约束 managed DDL，外部越权管理员操作不在并发保证内。
+
+## 网络流量审计与透明解密边界（#1484 / #1546 / #1567）
+
+受管流量审计严格区分「网络出网开关（`allow_egress`）」与「项目级采集/TLS 解密授权（`project_traffic_audit_policies`）」：
+
+- **缺省 fail-closed**：数据库中不存在项目策略行时，`enabled` 与 `allow_tls_decryption` 均为 `false`；存量项目与未显式传入 `traffic_audit` 的 `POST /projects` 调用不会自动开启采集或 HTTPS 解密。
+- **显式授权与同事务审计**：`POST /projects` 的可选显式字段 `traffic_audit`（Web 新建项目表单默认勾选并可提交前取消；禁止 `enabled=false` 时单独开启 `allow_tls_decryption=true`）与 `PATCH /projects/:id/traffic-audit-policy` 均与 `audit_logs` 同事务落库；关闭 `enabled` 同步关闭 `allow_tls_decryption`。
+- **出网与上游校验硬门**：`freezeTrafficAuditPolicyForProject` 在 `allow_egress=false` 时强制不启用目标流量采集，不扩大出网权限；透明解密严格禁止设置 `OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE`，不跳过上游 TLS 证书校验。
+- **凭据隔离与原文留存**：per-Attempt `ingestToken` 与 `ingestUrl` 不进入主沙箱环境变量或冻结快照，仅在 provision 后通过 stdin 原子写入隔离 egress sidecar 的 `0600` 文件并在 Attempt 收口时立即吊销；请求头、查询串、正文与 WebSocket 帧按原样写入项目隔离 `BlobStore`（见[审计范围与留存专题](../AUDIT_EVIDENCE_RETENTION.md#5-网络流量审计1484)）。真实 Linux `CAP_NET_ADMIN` 宿主机上的 OpenSandbox 1.3.0 容器实时 mitmproxy 采集仍未完成真机实测。

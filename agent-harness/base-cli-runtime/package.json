@@ -2,6 +2,6 @@
   "name": "@deepsonar/base-cli-runtime",
   "private": true,
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.6.1"
+    "@earendil-works/pi-coding-agent": "1.10.0"
   }
 }

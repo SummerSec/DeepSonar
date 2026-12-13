@@ -1,3 +1,4 @@
+import { normalizeSkillSourceAutoUpdate, shouldAutoPublishSkillSourceUpdate } from "./auto-update.js";
 import { isOfficialSkillSource } from "./official-catalog.js";
 import { parseSkillSourceCandidate } from "../../skill-source-catalog-lifecycle.js";
 
@@ -10,6 +11,8 @@ export function skillSourceMetadata(row: Record<string, unknown>): Record<string
     official_catalog_version: row.official_catalog_version == null ? null : Number(row.official_catalog_version),
     synced_at: row.synced_at, created_at: row.created_at,
     trust_status: row.trust_status, enabled: row.enabled,
+    auto_update: normalizeSkillSourceAutoUpdate(row.auto_update),
+    effective_auto_update: shouldAutoPublishSkillSourceUpdate(row),
     last_commit_sha: row.last_commit_sha, last_content_hash: row.last_content_hash,
     synced_by: row.synced_by, source_instance_id: row.source_instance_id,
     revocation_epoch: row.revocation_epoch === undefined ? null : String(row.revocation_epoch),

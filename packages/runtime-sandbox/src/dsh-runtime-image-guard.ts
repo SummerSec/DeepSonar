@@ -4,7 +4,7 @@ import { DSH_PRIVATE_CREDENTIALS_SOURCE } from "./private-credential-reader.js";
 
 // Scheduler-owned pin for the installer output at the canonical image path.
 // The real-install regression must match this pin when the installer changes.
-export const DSH_REQUEST_BUDGET_ARTIFACT_SHA256 = "98528572f32d61c7941a3b3384832094cd2fad826b16f7eb2d4ead24adc5649d";
+export const DSH_REQUEST_BUDGET_ARTIFACT_SHA256 = "2811be70f0d643fa425a0cac615c5dc550440a09e0bacd880e97d310a8fc997a";
 
 /** Check the installed contract before Cordis can swallow a plugin-load error. */
 export const DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE = `
@@ -17,7 +17,7 @@ try {
   const manifest = JSON.parse(fs.readFileSync(root + "/lib/deepsonar-request-budget.manifest.json", "utf8"));
   if (pkg.name !== "@deepseek-ai/dsh-llm-pi-ai" || pkg.version !== "0.2.2-rc.1"
     || manifest.version !== 1 || manifest.vendorVersion !== pkg.version
-    || !["1.5.2", "1.6.0", "1.6.1"].includes(manifest.sdkVersion)
+    || !["1.5.2", "1.6.0", "1.6.1", "1.10.0"].includes(manifest.sdkVersion)
     || manifest.vendorSha256 !== ${JSON.stringify(DSH_REQUEST_BUDGET_VENDOR_SHA256)}
     || manifest.artifactSha256 !== ${JSON.stringify(DSH_REQUEST_BUDGET_ARTIFACT_SHA256)}
     || manifest.helperSha256 !== ${JSON.stringify(createHash("sha256").update(DSH_REQUEST_BUDGET_SOURCE).digest("hex"))}) {

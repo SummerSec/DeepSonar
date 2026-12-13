@@ -914,6 +914,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/projects",
     summary: "创建项目",
+    description: "创建项目空间；未传 traffic_audit 时不创建流量审计策略行（fail-closed 默认关闭）；显式传入 traffic_audit 时与 audit_logs 同事务落库。",
     scope: "projects:write",
     tags: ["Projects"],
     body: {
@@ -922,6 +923,14 @@ const OPS: Op[] = [
       properties: {
         name: { type: "string" },
         description: { type: "string" },
+        traffic_audit: {
+          type: "object",
+          required: ["enabled"],
+          properties: {
+            enabled: { type: "boolean" },
+            allow_tls_decryption: { type: "boolean" },
+          },
+        },
       },
     },
   },
@@ -2923,6 +2932,24 @@ const OPS: Op[] = [
       },
     },
   },
+  {
+    method: "patch",
+    path: "/skill-sources/{id}/auto-update",
+    summary: "设置模块源自动更新策略",
+    description:
+      "平台作用域管理接口（#1569）：按源设置 auto_update（default/on/off），需带 expected_epoch 与 expected_instance_id。仅对 trusted+enabled 源生效；切为 on 时立即触发一次同步与自动发布，并写 audit_logs。",
+    scope: "skills:write",
+    tags: ["Skills"],
+    body: {
+      type: "object",
+      required: ["auto_update", "expected_epoch", "expected_instance_id"],
+      properties: {
+        auto_update: { type: "string", enum: ["default", "on", "off"] },
+        expected_epoch: { type: "string" },
+        expected_instance_id: { type: "string", format: "uuid" },
+      },
+    },
+  },
   { method: "delete", path: "/skill-sources/{id}", summary: "删除模块源", scope: "skills:write", tags: ["Skills"] },
 
   // credentials
@@ -3172,7 +3199,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/traffic-audit-policy",
     summary: "读取项目网络流量审计策略",
-    description: "返回项目级受管流量审计开关、显式 TLS 解密授权、保留期和单次/项目存储上限。",
+    description: "返回项目级受管流量审计开关、显式 TLS 解密授权（无策略行时 fail-closed 默认关闭；开启后仍受 allow_egress 约束）、保留期和单次/项目存储上限。",
     scope: "projects:read",
     tags: ["TrafficAudit"],
   },
@@ -3180,7 +3207,7 @@ const OPS: Op[] = [
     method: "patch",
     path: "/projects/{id}/traffic-audit-policy",
     summary: "更新项目网络流量审计策略",
-    description: "登记审计范围不自动开启 TLS 解密；关闭审计时同步关闭解密。变更与 audit_logs 同事务落库。",
+    description: "更新项目级流量审计策略；无策略行默认关闭，仅在显式授权后开启采集与 TLS 解密（仍受 allow_egress=true 约束）；关闭审计时同步关闭解密。变更与 audit_logs 同事务落库。",
     scope: "projects:write",
     tags: ["TrafficAudit"],
   },

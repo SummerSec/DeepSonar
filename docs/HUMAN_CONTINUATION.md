@@ -1,7 +1,7 @@
 # 人工等待的断点与续做（#1074）
 
 > 状态：**as-built（#1074/#1159/#1180/#1182/#1223/#1446）**；工程验收以 GitHub Actions 对应套件为准，真实模型理解、原生恢复率、生产效果与 SLA 未实测。
-> 同步日期：2026-11-21
+> 同步日期：2026-12-13
 > 需求：`FR-JOB-008`、`FR-CTRL-006`；决策：[ADR 0022](architecture/adr/0022-human-continuation.md)
 >
 > 说明：PTY 自动断点属于独立的 #1181 准备契约，不以人工请求代替许可。adapter 升级后，旧冻结快照不再具备 PTY 续做准备；显式人工重跑或新建任务仍须经过原有准入，详见[Agent CLI 运行时适配器](AGENT_CLI_RUNTIME_ADAPTERS.md)。
@@ -42,7 +42,7 @@
 
 ### 捕获时机、能力矩阵与脱敏边界
 
-- **捕获与存储**：Scheduler 在旧 Attempt 证据归档后、文件封存前读取该 Attempt 唯一主会话，核对 job、attempt、session、归档 bytes / SHA-256 与冻结快照。仅支持 **Pi 1.6.0 的 v3 JSONL** 与 **Claude 2.1.312 的主会话 JSONL**。投影内容保存在原 request 的 checkpoint blob 下，精确身份、摘要、能力结果与原因写入原 Attempt 的 `state_json.human_session`；到期与删除复用原 request 清理，不新增数据表或公开 API。
+- **捕获与存储**：Scheduler 在旧 Attempt 证据归档后、文件封存前读取该 Attempt 唯一主会话，核对 job、attempt、session、归档 bytes / SHA-256 与冻结快照。仅支持 **Pi 已核验版本（1.5.2 / 1.6.0 / 1.6.1 / 1.10.0）的 v3 JSONL** 与 **Claude 2.1.312 的主会话 JSONL**。投影内容保存在原 request 的 checkpoint blob 下，精确身份、摘要、能力结果与原因写入原 Attempt 的 `state_json.human_session`；到期与删除复用原 request 清理，不新增数据表或公开 API。
 - **能力矩阵**：由 `runtime-sandbox` 的 `nativeHumanSessionCapability` 维护：
   - Pi / Claude：`supported` + `restricted_conversation`（可导入符合条件的文字历史）；
   - DSH：`unsupported` + `structured`（adapter 无持久 resume 协议）。
@@ -54,7 +54,7 @@
 
 ### 固定格式核对与受限范围
 
-- **Pi 1.6.0**：`dist/main.js` 按路径调用 `SessionManager.open`，v3 header 的 `id` 为会话身份。因 `dist/migrations.js` 会先移动 agent 根目录内的 JSONL，导入与夹具均使用 `sessions/--workspace--/` 子目录。保留消息重接 `parentId`；未知记录、自定义扩展、压缩与分支均拒绝原生导入。
+- **Pi（当前固定 1.10.0；兼容 1.5.2 / 1.6.0 / 1.6.1 归档）**：`dist/main.js` 按路径调用 `SessionManager.open`，v3 header 的 `id` 为会话身份。因 `dist/migrations.js` 会先移动 agent 根目录内的 JSONL，导入与夹具均使用 `sessions/--workspace--/` 子目录。保留消息重接 `parentId`；未知记录、自定义扩展、压缩与分支均拒绝原生导入。
 - **Claude 2.1.312（Linux x64 固定包）**：核对 transcript storage 的 `appendRequestReplay`、`last-prompt` 读取与附件转换器 `nLe` / `_ft` 后，逐类处理规则如下：
   - `api-request-shape`、`api-request-blob`、`api-request`（旧请求重放诊断）、`atis-latch`（请求锁存）与 `cost-state`（CLI 本地显示成本）全部排除；平台预算继续沿用原账本。
   - `tools-used`（由 transcript writer 从 `j_().names()` 写入，读取时恢复 `conversationToolsUsed`）排除旧工具状态，新执行重新记录；工具提案与结果文字仍由对应消息保留。

@@ -421,6 +421,14 @@ WHERE project_id IS NULL
   AND modules_json = '["f150e774-d237-57e4-847c-4800722f88ee:vuln-definitions"]'::jsonb;`;
 }
 
+/** #1569: decouple legacy f150... builtin official catalog identity from DeepSonar-Skills.git during rebuild without changing trust/enabled/deletion state. */
+export function officialSkillSourceIdentityBackfillSql(): string {
+  return `UPDATE skill_sources
+SET name = CASE WHEN name = 'DeepSonar-Skills' AND NOT EXISTS (SELECT 1 FROM skill_sources s2 WHERE s2.name = 'DeepSonar-Builtin' AND s2.id <> skill_sources.id) THEN 'DeepSonar-Builtin' ELSE name END,
+    repo_url = 'https://github.com/SummerSec/DeepSonar.git'
+WHERE id = 'f150e774-d237-57e4-847c-4800722f88ee' AND repo_url = 'https://github.com/SummerSec/DeepSonar-Skills.git' AND branch = 'main';`;
+}
+
 async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): Promise<void> {
   for (const statement of officialCatalogBackfillSql(schemaSql)) {
     await db.unsafe(statement);
@@ -432,6 +440,7 @@ async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): 
     await db.unsafe(statement);
   }
   await db.unsafe(roleConfigModuleBackfillSql(schemaSql));
+  await db.unsafe(officialSkillSourceIdentityBackfillSql());
 }
 
 async function movePublicTablesToStaging(db: MigrationConnection): Promise<string[]> {

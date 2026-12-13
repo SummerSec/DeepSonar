@@ -699,7 +699,7 @@ async function sandboxPi(host: RuntimeHost, context: AdapterStartContext, sessio
 
 const pi = Object.freeze<RuntimeAdapter>({
   id: "pi",
-  version: "1.6.0",
+  version: "1.10.0",
   outputMode: "jsonl",
   capabilities: fixedCapabilities({
     streamEvents: true,

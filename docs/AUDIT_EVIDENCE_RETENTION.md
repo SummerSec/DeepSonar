@@ -1,7 +1,7 @@
 # 审计范围、证据可见性与留存
 
-> 状态：**as-built**（#1484 / #1546）。记录平台审计、通用证据可见性，以及网络流量审计的采集、存储、权限、保留与删除契约。
-> 同步日期：2026-12-12
+> 状态：**as-built**（#1484 / #1546 / #1567）。记录平台审计、通用证据可见性，以及网络流量审计的采集、存储、权限、保留与删除契约。
+> 同步日期：2026-12-13
 > 权威来源：`database/schema.sql`、`apps/scheduler/src/openapi.ts`、[运行时视图](architecture/06-runtime-view.md)、[人工续做](HUMAN_CONTINUATION.md)、[共享资产与冷存储](SHARED_ASSET_BLOB_STORE.md)。
 
 ## 1. 审计：写什么、写到哪
@@ -35,7 +35,7 @@
 
 ## 5. 网络流量审计（#1484）
 
-- **策略与显式授权**：`project_traffic_audit_policies`（`GET/PATCH /projects/:id/traffic-audit-policy`）区分 `enabled`（启用受管流量审计）与 `allow_tls_decryption`（显式 TLS 解密授权）。仅登记审计范围不开启 TLS 解密；策略变更与 `audit_logs` 同事务提交。
+- **策略与显式授权边界（#1484 / #1567）**：`project_traffic_audit_policies`（`GET/PATCH /projects/:id/traffic-audit-policy`）区分 `enabled`（启用受管流量审计）与 `allow_tls_decryption`（显式 TLS 解密授权）。缺少策略行时保持 fail-closed（两项均为 `false`），既不把旧项目静默纳入采集，也不把 `allow_egress=true` 当作审计或解密授权；创建项目入口 `POST /projects` 支持可选显式字段 `traffic_audit`（缺省不建策略行；显式传入时与 `project.create`、`audit_logs` 同事务落库，Web 新建项目表单默认勾选并允许提交前取消）。开启后仍受 `allow_egress=true` 约束，不扩大出网权限；可按项目关闭 TLS 解密（退回 `metadata_only`）或关闭流量审计（同步关闭解密）。策略变更与 `audit_logs` 同事务提交。
 - **OpenSandbox 被动采集接线与阶段二回传闭环（#1484 / #1546）**：`Dispatcher` 在 `allow_egress=true` 且项目开启审计时，通过 `prepareAttemptTrafficAudit` 创建 `traffic_capture_sessions`、签发仅存 Scheduler 内存的短期 per-Attempt `ingestToken`，并将 `trafficAudit` 传入 `OpenSandboxRunner`。空 `canvasId` 直接返回，不开 sidecar 采集。仅在显式授权 TLS 解密时设置 `OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true`，禁止设置 `OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE`；`ingestToken` 与 `ingestUrl` 严禁进入主沙箱环境变量或冻结快照。`deepsonar-egress-entrypoint.sh` 在启用透明审计或显式采集配置时加载 `deepsonar_traffic_audit_addon.py`；`OpenSandboxRunner.provision()` 在创建后通过 `docker exec`（Docker）或 `kubectl exec -c egress`（Kubernetes）仅向隔离的 egress sidecar 写入 `0600` 的 `/run/deepsonar-traffic-audit/ingest.json`。Addon 启动后本地有界缓冲并热发现该配置文件，穿过 `deepsonar-gateway-proxy` 窄白名单（仅放行 `POST /internal/traffic-audit/v1/attempts/:attemptId/(attach|ingest)`）发送 `attach` 握手与批量回传，防回环豁免自身回传请求，并在队列溢出或重试失败时显式上报 `dropped_delta` 与 `incomplete`。`closeTrafficAuditAttempt` 结合握手状态与可选本地共享目录信号收口会话，并立即吊销该 Attempt 的 `ingestToken`。
 - **DNS 与非 HTTP 协议采集（#1546）**：Addon 支持 `dns_response`/`dns_error`（`dns_udp`/`dns_tcp`）、HTTP DoH（`application/dns-message` → `doh_dot`）、`tcp_end`/`udp_end`（`tcp`/`udp` 及端口 853 DoT → `doh_dot`）与 `egress-trace` 文本行解析；`addonLineToIngest` 校验并入库 `dns_evidence` 与 `raw_payload`，任务/项目/全局三入口按既有 DNS 与非 HTTP 协议筛选展示。
 - **原文边界**：`platform_control`、`model_gateway` 与 `target` 都保留调用记录和类型。入库、索引和 BlobStore 不脱敏请求头、查询串、正文或 WebSocket 帧。原文字节按原样存放在可插拔 `BlobStore`（`traffic-evidence/<project_id>/<attempt_id>/<aa>/<sha256>`），并与日志、搜索索引分离。

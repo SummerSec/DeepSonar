@@ -70,7 +70,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET | /canvases/:id/quality | tasks:read | 任务级质量指标 |
 | GET | /canvases/:id/quality/replay | tasks:read | 任务级 Hub 回放基线 |
 | GET | /projects | projects:read | 项目列表 |
-| POST | /projects | projects:write | 创建 `{name, description?}` |
+| POST | /projects | projects:write | 创建 `{name, description?, traffic_audit?: {enabled, allow_tls_decryption?}}`；未传 `traffic_audit` 时不建策略行（fail-closed 默认关闭）；显式传入时与 `audit_logs` 同事务落库 |
 | GET | /projects/:id | projects:read | 项目详情 |
 | PATCH | /projects/:id | projects:write | `{name?, description?, status?: active\|archived}` |
 | POST | /projects/:id/archive | projects:write | 归档项目 |
@@ -417,6 +417,7 @@ DEEPSONAR_OFFICIAL_KALI_MINIMAL_IMAGE=...   # 可选，项目 opt-in
 | POST | /skill-sources | skills:write | `{name, repo_url, branch?}`；https + host 白名单；默认 quarantined |
 | POST | /skill-sources/:id/sync | skills:write | 浅克隆同步（无 body；Git 不可达 502） |
 | POST | /skill-sources/:id/trust | skills:write | `{trust_status, enabled?}` |
+| PATCH | /skill-sources/:id/auto-update | skills:write | `{auto_update: 'default'|'on'|'off', expected_epoch, expected_instance_id}`；平台级权限，切为 `on` 时立即触发同步 |
 | DELETE | /skill-sources/:id | skills:write | 删除 |
 | GET | /projects/:id/skill-sources | skills:read | 项目级启用白名单（镜像 / CLI·Provider 同构：平台控制面启用，Hub 只在已启用集合里选型）；项目级 token 的 `:id` 必须匹配 |
 | PUT | /projects/:id/skill-sources/:sourceId | skills:write | `{enabled}`；只改本项目白名单，不改变源自身的 trust/enabled |
@@ -509,8 +510,8 @@ AgentPack（`deepsonar.agentpack/v1`）是 Web 本地导入/安装格式；当�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /projects/:id/traffic-audit-policy | projects:read | 读取项目流量审计策略：启用开关、显式 TLS 解密授权、授权范围、保留天数与单次/项目存储上限 |
-| PATCH | /projects/:id/traffic-audit-policy | projects:write | 更新项目流量审计策略；仅登记范围不自动开启 TLS 解密，变更与 `audit_logs` 同事务提交 |
+| GET | /projects/:id/traffic-audit-policy | projects:read | 读取项目流量审计策略：启用开关、显式 TLS 解密授权（无策略行 fail-closed 默认关闭，开启后受 `allow_egress` 约束）、授权范围、保留天数与单次/项目存储上限 |
+| PATCH | /projects/:id/traffic-audit-policy | projects:write | 更新项目流量审计策略；仅登记范围不自动开启 TLS 解密，关闭审计时同步关闭解密，变更与 `audit_logs` 同事务提交 |
 | GET | /canvases/:id/traffic | tasks:read | 任务视角流量证据：汇总本任务及其子 Job，支持 Burp 风格筛选与多位置搜索，返回 `facets` 分面 |
 | GET | /projects/:id/traffic | tasks:read | 项目视角流量证据：仅本项目任务，无权限时不返回列表、计数或详情 |
 | GET | /traffic-audit | tasks:read | 全局视角流量检索：跨项目聚合但不绕过项目权限，支持 `target_ips`、`egress_ips`、`target_hosts` 等多选筛选 |

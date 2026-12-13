@@ -170,7 +170,7 @@ export interface TrafficQueryResult {
   facets: TrafficQueryFacets;
 }
 
-function defaultPolicy(projectId: string): TrafficAuditPolicy {
+export function defaultTrafficAuditPolicy(projectId: string): TrafficAuditPolicy {
   return {
     project_id: projectId,
     enabled: false,
@@ -185,7 +185,7 @@ function defaultPolicy(projectId: string): TrafficAuditPolicy {
 }
 
 function mapPolicyRow(projectId: string, row: Record<string, unknown> | undefined): TrafficAuditPolicy {
-  if (!row) return defaultPolicy(projectId);
+  if (!row) return defaultTrafficAuditPolicy(projectId);
   return {
     project_id: String(row.project_id),
     enabled: Boolean(row.enabled),
@@ -299,78 +299,90 @@ export async function freezeTrafficAuditPolicyForProject(
   };
 }
 
+export type TrafficAuditPolicyPatch = Partial<{
+  enabled: boolean;
+  allow_tls_decryption: boolean;
+  authorized_scope: TrafficAuditPolicy["authorized_scope"];
+  retention_days: number;
+  max_bytes_per_attempt: number;
+  max_bytes_per_project: number;
+}>;
+
+export async function upsertProjectTrafficAuditPolicyInTx(
+  tx: Db,
+  projectId: string,
+  patch: TrafficAuditPolicyPatch,
+  actorName: string,
+  req?: FastifyRequest,
+): Promise<TrafficAuditPolicy | null> {
+  const [project] = await tx`SELECT id FROM projects WHERE id = ${projectId} FOR SHARE`;
+  if (!project) return null;
+  const [existing] = await tx`SELECT * FROM project_traffic_audit_policies WHERE project_id = ${projectId} FOR UPDATE`;
+  const before = mapPolicyRow(projectId, existing as Record<string, unknown> | undefined);
+  const enabled = patch.enabled ?? before.enabled;
+  const allowTlsDecryption = enabled ? (patch.allow_tls_decryption ?? before.allow_tls_decryption) : false;
+  const authorizedScope = patch.authorized_scope ?? before.authorized_scope;
+  const retentionDays = patch.retention_days ?? before.retention_days;
+  const maxBytesPerAttempt = patch.max_bytes_per_attempt ?? before.max_bytes_per_attempt;
+  const maxBytesPerProject = patch.max_bytes_per_project ?? before.max_bytes_per_project;
+  if (maxBytesPerAttempt > maxBytesPerProject) {
+    throw Object.assign(new Error("max_bytes_per_attempt cannot exceed max_bytes_per_project"), {
+      statusCode: 400,
+      code: "INVALID_TRAFFIC_QUOTA",
+    });
+  }
+  const [saved] = await tx`
+    INSERT INTO project_traffic_audit_policies (
+      project_id, enabled, allow_tls_decryption, authorized_scope_json,
+      retention_days, max_bytes_per_attempt, max_bytes_per_project, updated_by, updated_at
+    ) VALUES (
+      ${projectId}, ${enabled}, ${allowTlsDecryption}, ${tx.json(authorizedScope as never)},
+      ${retentionDays}, ${maxBytesPerAttempt}, ${maxBytesPerProject}, ${actorName}, now()
+    )
+    ON CONFLICT (project_id) DO UPDATE SET
+      enabled = EXCLUDED.enabled,
+      allow_tls_decryption = EXCLUDED.allow_tls_decryption,
+      authorized_scope_json = EXCLUDED.authorized_scope_json,
+      retention_days = EXCLUDED.retention_days,
+      max_bytes_per_attempt = EXCLUDED.max_bytes_per_attempt,
+      max_bytes_per_project = EXCLUDED.max_bytes_per_project,
+      updated_by = EXCLUDED.updated_by,
+      updated_at = now()
+    RETURNING *`;
+  const after = mapPolicyRow(projectId, saved as Record<string, unknown>);
+  if (req) {
+    await recordDurableAudit(req, {
+      action: "traffic_audit.policy.update",
+      projectId,
+      resourceType: "project_traffic_audit_policy",
+      resourceId: projectId,
+      before,
+      after,
+    }, tx);
+  } else {
+    await recordDurableSystemAudit({
+      action: "traffic_audit.policy.update",
+      actorId: actorName,
+      projectId,
+      resourceType: "project_traffic_audit_policy",
+      resourceId: projectId,
+      before,
+      after,
+    }, tx);
+  }
+  return after;
+}
+
 export async function upsertProjectTrafficAuditPolicy(
   projectId: string,
-  patch: Partial<{
-    enabled: boolean;
-    allow_tls_decryption: boolean;
-    authorized_scope: TrafficAuditPolicy["authorized_scope"];
-    retention_days: number;
-    max_bytes_per_attempt: number;
-    max_bytes_per_project: number;
-  }>,
+  patch: TrafficAuditPolicyPatch,
   actorName: string,
   req?: FastifyRequest,
   db: Db = defaultSql,
 ): Promise<TrafficAuditPolicy | null> {
   return db.begin(async (txRaw) => {
     const tx = txRaw as unknown as Db;
-    const [project] = await tx`SELECT id FROM projects WHERE id = ${projectId} FOR SHARE`;
-    if (!project) return null;
-    const [existing] = await tx`SELECT * FROM project_traffic_audit_policies WHERE project_id = ${projectId} FOR UPDATE`;
-    const before = mapPolicyRow(projectId, existing as Record<string, unknown> | undefined);
-    const enabled = patch.enabled ?? before.enabled;
-    const allowTlsDecryption = enabled ? (patch.allow_tls_decryption ?? before.allow_tls_decryption) : false;
-    const authorizedScope = patch.authorized_scope ?? before.authorized_scope;
-    const retentionDays = patch.retention_days ?? before.retention_days;
-    const maxBytesPerAttempt = patch.max_bytes_per_attempt ?? before.max_bytes_per_attempt;
-    const maxBytesPerProject = patch.max_bytes_per_project ?? before.max_bytes_per_project;
-    if (maxBytesPerAttempt > maxBytesPerProject) {
-      throw Object.assign(new Error("max_bytes_per_attempt cannot exceed max_bytes_per_project"), {
-        statusCode: 400,
-        code: "INVALID_TRAFFIC_QUOTA",
-      });
-    }
-    const [saved] = await tx`
-      INSERT INTO project_traffic_audit_policies (
-        project_id, enabled, allow_tls_decryption, authorized_scope_json,
-        retention_days, max_bytes_per_attempt, max_bytes_per_project, updated_by, updated_at
-      ) VALUES (
-        ${projectId}, ${enabled}, ${allowTlsDecryption}, ${tx.json(authorizedScope as never)},
-        ${retentionDays}, ${maxBytesPerAttempt}, ${maxBytesPerProject}, ${actorName}, now()
-      )
-      ON CONFLICT (project_id) DO UPDATE SET
-        enabled = EXCLUDED.enabled,
-        allow_tls_decryption = EXCLUDED.allow_tls_decryption,
-        authorized_scope_json = EXCLUDED.authorized_scope_json,
-        retention_days = EXCLUDED.retention_days,
-        max_bytes_per_attempt = EXCLUDED.max_bytes_per_attempt,
-        max_bytes_per_project = EXCLUDED.max_bytes_per_project,
-        updated_by = EXCLUDED.updated_by,
-        updated_at = now()
-      RETURNING *`;
-    const after = mapPolicyRow(projectId, saved as Record<string, unknown>);
-    if (req) {
-      await recordDurableAudit(req, {
-        action: "traffic_audit.policy.update",
-        projectId,
-        resourceType: "project_traffic_audit_policy",
-        resourceId: projectId,
-        before,
-        after,
-      }, tx);
-    } else {
-      await recordDurableSystemAudit({
-        action: "traffic_audit.policy.update",
-        actorId: actorName,
-        projectId,
-        resourceType: "project_traffic_audit_policy",
-        resourceId: projectId,
-        before,
-        after,
-      }, tx);
-    }
-    return after;
+    return upsertProjectTrafficAuditPolicyInTx(tx, projectId, patch, actorName, req);
   });
 }
 

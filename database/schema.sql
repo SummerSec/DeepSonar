@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 88);
+INSERT INTO schema_meta (id, version) VALUES ('global', 89);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1513,6 +1513,7 @@ CREATE TABLE skill_sources (
   revocation_epoch bigint NOT NULL DEFAULT 0 CHECK (revocation_epoch >= 0),
   trust_status text NOT NULL DEFAULT 'quarantined',
   enabled boolean NOT NULL DEFAULT false,
+  auto_update text NOT NULL DEFAULT 'default' CHECK (auto_update IN ('default', 'on', 'off')),
   last_commit_sha text,
   last_content_hash text,
   synced_by text,
@@ -2376,10 +2377,11 @@ CREATE TRIGGER canvases_revision_meta_change
     trigger_event_id, trigger_payload_json, status, archived_at ON canvases
   FOR EACH ROW EXECUTE FUNCTION deepsonar_canvas_record_meta_change();
 
--- 官方模块源使用基于仓库 URL 的稳定 UUID，确保跨环境导入的 RoleConfig 模块引用可复现。
--- catalog 不写入基线；首次部署或仓库更新时仍通过受控 sync 接口浅克隆并缓存内容。
-INSERT INTO skill_sources (id, name, repo_url, branch, trust_status, enabled) VALUES
-  ('f150e774-d237-57e4-847c-4800722f88ee', 'DeepSonar-Skills', 'https://github.com/SummerSec/DeepSonar-Skills.git', 'main', 'trusted', true)
+-- 官方内置编排目录（f150...）随发行版离线携带；DeepSonar-Skills（f250...）为受信任业务 Skill 仓库，
+-- 默认开启 auto_update='on'，在启动与周期同步时自动拉取并发布仓库全部 Skill 模块（#1569）。
+INSERT INTO skill_sources (id, name, repo_url, branch, trust_status, enabled, auto_update) VALUES
+  ('f150e774-d237-57e4-847c-4800722f88ee', 'DeepSonar-Builtin', 'https://github.com/SummerSec/DeepSonar.git', 'main', 'trusted', true, 'default'),
+  ('f250e774-d237-57e4-847c-4800722f88ee', 'DeepSonar-Skills', 'https://github.com/SummerSec/DeepSonar-Skills.git', 'main', 'trusted', true, 'on')
 ON CONFLICT (name) DO NOTHING;
 
 INSERT INTO runtime_images (image_key, name, description, publisher, source_url, source_kind, official, project_opt_in, enabled) VALUES

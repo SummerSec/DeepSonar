@@ -35,3 +35,14 @@ test("候选字段缺失或空串不猜测已可用", () => {
     assert.doesNotMatch(message, /已是最新|已更新|健康核验完成/);
   }
 });
+
+test("#1569 自动发布结果给出明确同步与生效提示", () => {
+  const message = formatSkillSourceSyncFlash({
+    candidate_hash: null,
+    auto_published: true,
+    changed: true,
+    modules: 23,
+    last_commit_sha: "1234567890abcdef",
+  });
+  assert.match(message, /已自动同步并发布最新版本：commit 1234567890，23 个模块/);
+});

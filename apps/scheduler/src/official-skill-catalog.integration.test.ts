@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { bootstrapOfficialSkillCatalog } from "./domains/skill-source/official-catalog-publication.js";
 import { readBundledOfficialCatalog } from "./domains/skill-source/official-catalog-release.js";
-import { moduleDigest, OFFICIAL_SKILL_SOURCE_ID as sourceId } from "./domains/skill-source/official-catalog.js";
+import { DEEPSONAR_SKILLS_SOURCE_ID, moduleDigest, OFFICIAL_SKILL_SOURCE_ID as sourceId } from "./domains/skill-source/official-catalog.js";
 import { createKnowledgeRuntime } from "./domains/project-knowledge/runtime.js";
 import { withKnowledgeDatabase } from "./domains/project-knowledge/test-support.js";
 import { freezeJobSkillCatalog, loadJobSkillCatalog } from "./job-skill-catalog.js";
@@ -187,12 +187,12 @@ test("迟到同步不会覆盖平台撤销，项目停用与同名源保持隔�
     await bootstrapOfficialSkillCatalog(f.db);
     assert.equal((await f.source()).trust_status, "disabled");
     assert.equal(Number((await f.source()).official_catalog_version), baseVersion);
-    assert.deepEqual((await f.freeze()).sources, []);
+    assert.equal((await f.freeze()).sources.some(s => s.source_id === sourceId), false);
     await f.db`UPDATE skill_sources SET enabled=true,trust_status='trusted',name='官方源' WHERE id=${sourceId}`;
     await f.sync(b);
-    assert.deepEqual((await f.freeze()).sources, [], "项目停用在更新后仍生效");
+    assert.equal((await f.freeze()).sources.some(s => s.source_id === sourceId), false, "项目停用在更新后仍生效");
     const thirdParty = randomUUID();
-    await f.db`INSERT INTO skill_sources(id,name,repo_url,branch) VALUES(${thirdParty},'DeepSonar-Skills','https://127.0.0.1/SummerSec/DeepSonar-Skills.git','main')`;
+    await f.db`INSERT INTO skill_sources(id,name,repo_url,branch) VALUES(${thirdParty},'DeepSonar-Builtin','https://127.0.0.1/SummerSec/DeepSonar.git','main')`;
     const result = await syncSkillSource(thirdParty, "fixture", undefined, { db: f.db, databaseUrl: f.url.toString(),
       fetchOfficial: () => assert.fail("第三方不能触发官方发行检查"),
       execFile: async (_file, args) => {
@@ -207,5 +207,55 @@ test("迟到同步不会覆盖平台撤销，项目停用与同名源保持隔�
     assert.match(result.candidate_hash!, /^[a-f0-9]{64}$/);
     const [row] = await f.db`SELECT trust_status,catalog_snapshot_hash,official_catalog_version FROM skill_sources WHERE id=${thirdParty}`;
     assert.deepEqual({ ...row }, { trust_status: "quarantined", catalog_snapshot_hash: null, official_catalog_version: null });
+  });
+});
+
+test("#1569 DeepSonar-Skills 默认 auto_update=on 自动发布仓库全部与新增模块，关闭后退回候选审批", options, async () => {
+  await isolated(async f => {
+    const commit1 = "b".repeat(40);
+    const commit2 = "c".repeat(40);
+    const syncSkills = (rev: string, extraSkill?: string) => syncSkillSource(
+      DEEPSONAR_SKILLS_SOURCE_ID,
+      "scheduled",
+      undefined,
+      {
+        db: f.db,
+        databaseUrl: f.url.toString(),
+        skipIfUnchanged: false,
+        execFile: async (_file, args) => {
+          if (args[0] === "clone") {
+            const root = args.at(-1)!;
+            await mkdir(join(root, "web-blackbox", "rce"), { recursive: true });
+            await writeFile(join(root, "web-blackbox", "rce", "SKILL.md"), "---\nname: bb-rce\ndescription: RCE audit\n---\nbody");
+            if (extraSkill) {
+              await mkdir(join(root, extraSkill), { recursive: true });
+              await writeFile(join(root, extraSkill, "SKILL.md"), `---\nname: ${extraSkill}\ndescription: new skill\n---\nbody`);
+            }
+            return { stdout: "" };
+          }
+          return { stdout: rev };
+        },
+      },
+    );
+
+    const r1 = await syncSkills(commit1);
+    assert.equal(r1.auto_published, true);
+    assert.equal(r1.candidate_hash, null);
+    assert.equal(r1.modules, 1);
+
+    // 上游新增 Skill 时自动纳入并发布，所有未停用项目立即可见
+    const r2 = await syncSkills(commit2, "mobile-audit");
+    assert.equal(r2.auto_published, true);
+    assert.equal(r2.candidate_hash, null);
+    assert.equal(r2.modules, 2);
+    const frozen = await f.freeze();
+    const skillsEntry = frozen.sources.find(s => s.source_id === DEEPSONAR_SKILLS_SOURCE_ID);
+    assert.equal(skillsEntry?.module_count, 2);
+
+    // 关闭 auto_update 后，新提交仅生成待审批候选，不改 live 目录
+    await f.db`UPDATE skill_sources SET auto_update='off' WHERE id=${DEEPSONAR_SKILLS_SOURCE_ID}`;
+    const r3 = await syncSkills("d".repeat(40), "extra-pending");
+    assert.equal(r3.auto_published, false);
+    assert.match(r3.candidate_hash!, /^[a-f0-9]{64}$/);
   });
 });
