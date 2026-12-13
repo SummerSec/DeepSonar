@@ -3,7 +3,7 @@ import { BaseEdge, type Edge, type EdgeProps } from "@xyflow/react";
 import {
   orthogonalBusPoints,
   pathMidpoint,
-  polylinePath,
+  roundedPolylinePath,
   snapOrthogonalEndpoints,
   type LayoutPoint,
 } from "./edge-path";
@@ -34,7 +34,7 @@ export const OrthogonalEdge = memo(function OrthogonalEdge({
     source,
     target,
   );
-  const path = polylinePath(points);
+  const path = roundedPolylinePath(points, 8);
   const mid = pathMidpoint(points);
   return (
     <g style={style}>

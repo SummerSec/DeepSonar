@@ -1,6 +1,6 @@
 import { CaretDown, CaretUp } from "@phosphor-icons/react";
 import { useState } from "react";
-import { EDGE_STYLE } from "./edge-style";
+import { EDGE_FAMILY_META, EDGE_STYLE, type EdgeVisualFamily } from "./edge-style";
 import { SEMANTIC_STYLE, type SemanticNodeKind } from "./nodes";
 import {
   CANVAS_LEGEND_TOGGLE_LABEL,
@@ -8,7 +8,7 @@ import {
   writeCanvasLegendCollapsed,
 } from "./canvas-process-chrome";
 
-/** 节点类型 + 边语义图例；默认折叠，偏好写入 localStorage。 */
+/** 节点类型 + 边三大家族图例；默认折叠，偏好写入 localStorage。 */
 export function CanvasLegend() {
   const [collapsed, setCollapsed] = useState(() => readCanvasLegendCollapsed());
   const nodeKinds: SemanticNodeKind[] = [
@@ -22,16 +22,34 @@ export function CanvasLegend() {
     "report",
     "human",
   ];
-  const edgeItems = [
-    { dash: EDGE_STYLE.produces.dash, label: "produces" },
-    { dash: EDGE_STYLE.verifies.dash, label: "verifies" },
-    { dash: EDGE_STYLE.reviewed_by.dash, label: "reviewed_by" },
-    { dash: EDGE_STYLE.tested_by.dash, label: "tested_by" },
-    { dash: EDGE_STYLE.next.dash, label: "next" },
-    { dash: EDGE_STYLE.from.dash, label: "from" },
-    { dash: EDGE_STYLE.to.dash, label: "to" },
-    { dash: EDGE_STYLE.depends_on.dash, label: "depends_on" },
-    { dash: EDGE_STYLE.child.dash, label: "child" },
+  const edgeGroups: Array<{
+    family: EdgeVisualFamily;
+    items: Array<{ dash: string; label: string }>;
+  }> = [
+    {
+      family: "decision",
+      items: [
+        { dash: EDGE_STYLE.child.dash, label: "child" },
+        { dash: EDGE_STYLE.from.dash, label: "from" },
+        { dash: EDGE_STYLE.to.dash, label: "to" },
+      ],
+    },
+    {
+      family: "execution",
+      items: [
+        { dash: EDGE_STYLE.produces.dash, label: "produces" },
+        { dash: EDGE_STYLE.verifies.dash, label: "verifies" },
+        { dash: EDGE_STYLE.next.dash, label: "next" },
+        { dash: EDGE_STYLE.depends_on.dash, label: "depends_on" },
+      ],
+    },
+    {
+      family: "evidence",
+      items: [
+        { dash: EDGE_STYLE.reviewed_by.dash, label: "reviewed_by" },
+        { dash: EDGE_STYLE.tested_by.dash, label: "tested_by" },
+      ],
+    },
   ];
 
   function toggleCollapsed() {
@@ -59,7 +77,7 @@ export function CanvasLegend() {
   }
 
   return (
-    <div className="surface-shell max-w-[min(720px,calc(100%-1.5rem))] rounded-[17px] p-1">
+    <div className="surface-shell max-w-[min(760px,calc(100%-1.5rem))] rounded-[17px] p-1">
       <div className="surface-core flex flex-col gap-2 rounded-[13px] px-3 py-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="mr-1 font-mono text-[9px] uppercase tracking-[0.14em] text-zinc-600">节点</span>
@@ -93,28 +111,38 @@ export function CanvasLegend() {
             <CaretDown size={11} />
           </button>
         </div>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-white/[.05] pt-1.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-white/[.05] pt-1.5">
           <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-zinc-600">边</span>
           <span className="flex items-center gap-1.5">
             <span className="inline-block size-2 rounded-full" style={{ background: SEMANTIC_STYLE.subagent.color }} />
             <span className="font-mono text-[9px] text-zinc-500">颜色 = 源节点</span>
           </span>
-          {edgeItems.map((it) => (
-            <span key={it.label} className="flex items-center gap-1.5">
-              <svg aria-hidden="true" className="h-2 w-5 overflow-visible" viewBox="0 0 20 2">
-                <line
-                  x1="0"
-                  y1="1"
-                  x2="20"
-                  y2="1"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeDasharray={it.dash || undefined}
-                />
-              </svg>
-              <span className="font-mono text-[9px] text-zinc-500">{it.label}</span>
-            </span>
-          ))}
+          {edgeGroups.map((group) => {
+            const meta = EDGE_FAMILY_META[group.family];
+            return (
+              <span key={group.family} className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="rounded bg-white/[.05] px-1 py-0.5 font-mono text-[8.5px] text-zinc-400">
+                  {meta.label}
+                </span>
+                {group.items.map((it) => (
+                  <span key={it.label} className="flex items-center gap-1" style={{ opacity: meta.opacity }}>
+                    <svg aria-hidden="true" className="h-2 w-4 overflow-visible" viewBox="0 0 16 2">
+                      <line
+                        x1="0"
+                        y1="1"
+                        x2="16"
+                        y2="1"
+                        stroke="currentColor"
+                        strokeWidth={Math.max(1.2, meta.strokePx * 0.7)}
+                        strokeDasharray={it.dash || undefined}
+                      />
+                    </svg>
+                    <span className="font-mono text-[9px] text-zinc-500">{it.label}</span>
+                  </span>
+                ))}
+              </span>
+            );
+          })}
           <span className="broadcast-legend-item">
             <span className="broadcast-legend-line" aria-hidden="true" />
             <span>广播投递叠加层</span>

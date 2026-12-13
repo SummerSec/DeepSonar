@@ -5,6 +5,7 @@ import {
   orthogonalBusPoints,
   pathMidpoint,
   polylinePath,
+  roundedPolylinePath,
   simplifyPolyline,
   snapOrthogonalEndpoints,
 } from "./edge-path";
@@ -83,4 +84,27 @@ test("label sits on the polyline midpoint", () => {
     ]),
     { x: 10, y: 0 },
   );
+});
+
+test("roundedPolylinePath emits smooth Q corners clamped to short segments", () => {
+  const points = [
+    { x: 0, y: 0 },
+    { x: 40, y: 0 },
+    { x: 40, y: 40 },
+    { x: 100, y: 40 },
+  ];
+  const rounded = roundedPolylinePath(points, 8);
+  assert.equal(rounded, "M 0 0 L 32 0 Q 40 0 40 8 L 40 32 Q 40 40 48 40 L 100 40");
+
+  // 短段长度为 6 时，最大圆角半径必须钳位为 3，不回折越界。
+  const tight = roundedPolylinePath(
+    [
+      { x: 0, y: 0 },
+      { x: 6, y: 0 },
+      { x: 6, y: 6 },
+    ],
+    12,
+  );
+  assert.equal(tight, "M 0 0 L 3 0 Q 6 0 6 3 L 6 6");
+  assert.equal(roundedPolylinePath([{ x: 0, y: 0 }, { x: 20, y: 0 }], 8), "M 0 0 L 20 0");
 });

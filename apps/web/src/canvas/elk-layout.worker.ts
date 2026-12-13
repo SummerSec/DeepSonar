@@ -1,15 +1,15 @@
 import ELK from "elkjs/lib/elk.bundled.js";
-import type { CanvasNode } from "../api";
 import {
   buildElkGraph,
   extractElkLayoutEntries,
+  type ElkInputNode,
   type ElkRawResult,
   type SerializedElkResult,
 } from "./elk-graph";
 
 export type ElkWorkerRequest = {
   id: number;
-  nodes: Array<{ id: string; node_type: CanvasNode["node_type"] }>;
+  nodes: ElkInputNode[];
   edges: Array<{ id: string; from_node_id: string; to_node_id: string }>;
 };
 
