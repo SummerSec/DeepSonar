@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-13
+
+### 新增
+
+- **Skill 源解耦与按源自动更新**：解耦官方内置编排目录（`DeepSonar-Builtin`）与受信任业务仓库 `DeepSonar-Skills.git`，新增 `skill_sources.auto_update`（`default` / `on` / `off`）三态策略与 `PATCH /skill-sources/:id/auto-update` 平台接口；受信任且启用的 Git 源支持自动同步、校验后原子发布新 CAS manifest 快照并纳入上游新增模块，Web 模块源卡片新增自动更新切换入口（#1569、#1571）。
+- **项目级受管流量审计与 TLS 解密显式授权**：支持创建项目时显式授权开启受管流量审计与 TLS 解密策略，并修复 OpenSandbox 标签规范化问题（#1567、#1568）。
+
+### 变更
+
+- **彻底停用 Claude Code 并默认采用 Pi**：将新 Job 治理 CLI 收敛为 Pi（默认）与 DSH（历史 Claude Code / Codex / OpenCode 归档仅只读查看）；同步改造 Magpie 模型多选交互（默认不全选、批量全选/仅选路由组/反选/全不选、`group/` 与 `auto/` 路由组识别、网关地址自动规范化及同源重定向诊断）与全站 UI 文案、市场/审计重命名、设置页宽屏布局和镜像市场工具栏（#1566）。
+- **受控升级 Pi Agent `1.6.1 → 1.10.0`**：同步隔离运行清单、锁文件、镜像钉选、预算守卫、原生会话版本白名单与一致性门禁至 `@earendil-works/pi-coding-agent` `1.10.0`（DSH 保持 `0.2.2-rc.1`）（#1572、#1573）。
+- 同步 `v0.8.2` 内置运行镜像清单与平台镜像 digest 引用（#1565），并同步 `architecture-doc-sync` 与 `deepsonar-management` Skill 规则及黑盒两阶段任务下发检查清单（#1564、#1570、#1575）。
+
+### 修复
+
+- **Web 多屏响应式适配与项目侧边栏导航恢复**：在桌面侧边栏与移动端抽屉恢复带图标的「当前项目」二级导航，并为项目顶栏全部 7 个标签补齐图标、溢出渐隐与激活标签自动滚入视野；将发现与运行页统一迁移至公共 `FilterBar` 并清理废弃 `FilterCountBar` 与表头内联筛选样式；修复运行队列与镜像市场移动端横向溢出、项目报告与发现详情窄屏挤压、Agent 配置区容器查询适配与浅色紫色/指令框对比度、独立下拉双层边框、用量账本明细表窄屏裁切，以及任务工作台事实/发现/运行移动端卡片视图（#1574）。
+- **画布协作来源角色与 `task_result` 契约修复指引**：在初始画布快照、图查询投影与增量广播中补齐归一化 `source_role` 并区分跨角色线索交接语义；为 `task_result` 契约校验拒因补齐精确字段路径与 `RepairFeedback` 修复指引（#1575）。
+
+### 升级
+
+- 数据库基线由 schema 88（`v0.8.2`）推进至 schema 89（#1569、#1571 在 `skill_sources` 新增 `auto_update` 列并解耦 `DeepSonar-Builtin` 与 `DeepSonar-Skills` 种子记录）。
+- 已有非空 `v0.8.2`（schema 88）及更早版本数据库升级前必须先备份、验证备份可还原，并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`）；不执行自动迁移。
+
 ## [0.8.2] - 2026-12-13
 
 ### 新增
@@ -2141,3 +2164,4 @@
 [0.8.0]: https://github.com/SummerSec/DeepSonar/compare/v0.7.7...v0.8.0
 [0.8.1]: https://github.com/SummerSec/DeepSonar/compare/v0.8.0...v0.8.1
 [0.8.2]: https://github.com/SummerSec/DeepSonar/compare/v0.8.1...v0.8.2
+[0.8.3]: https://github.com/SummerSec/DeepSonar/compare/v0.8.2...v0.8.3
