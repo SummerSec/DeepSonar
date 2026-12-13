@@ -36,6 +36,8 @@
 
 管理员审批证明的是平台对该精确内容的准入决定，不认证上游 Git 作者、内容无恶意或模型使用效果。同 hash 健康证据只对应最近一次成功核验，年龄指标不是实时 CAS 可用性认证；失败另以安全错误分类展示。缺失原 CAS 可以重 clone 同 hash 恢复；损坏缓存被存储后端拒绝覆盖或无法还原原已批准 hash 时必须明确 failed/待审批，不能改旧 Job 指针去读取不同内容。已有 live/历史批准不伪造迁移，历史 Job 冻结与显式撤销 epoch 不得为修复表面健康而修改。运行机制和数据边界见[IR-007](01-system-specification.md#ir-007-git-skill-source)、[候选数据](08-data-architecture.md#skill-源已批准目录与候选960)和[接口](09-interface-specs.md#全局-skill-源候选审批960)。
 
+**已升级 `v0.8.3` 实例的官方业务源恢复缺口（#1588）**：PR #1587 仅防止仍在 `v0.8.2`（schema 88）及更早版本的非空库在直接升级重建时漏种 `DeepSonar-Skills`（`f250...`），不修改已发布的不可变 `v0.8.3` tag。此前已完成 `v0.8.2 → v0.8.3` 升级的受影响库中，旧 `f150...` 已改指向 `DeepSonar.git`，重建不会也不得以缺行推断自动复活 `f250...`；常规登记接口 [`registration.ts`](../../apps/scheduler/src/domains/skill-source/registration.ts) 会复用已有规范身份或插入随机 UUID 且落表默认 `quarantined` / `enabled = false` / `auto_update = 'default'`，不等同于恢复官方固定种子 ID 与默认自动更新设置。已受影响实例的可审计恢复路径单列在 [#1588](https://github.com/SummerSec/DeepSonar/issues/1588) 跟踪。
+
 ### Pi 模型预算与恢复证据边界（#958）
 
 当前源码保留发现限制/来源并在创建期冻结，Pi length 改为同 Session 有界反馈及必要 compact；空摘要/start-end 不记为压缩成功，原完成/人工等待/lease/deadline/预算及未知效果守卫不放宽。回归覆盖配置链路、生产 runner RPC、真实锁版本 SDK 与隔离 HTTP/PG，源码接线不证明已通过。
