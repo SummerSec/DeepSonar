@@ -331,35 +331,37 @@ function UsageTable({
     <section>
       <h3>{title}</h3>
       {rows.length === 0 ? <p className="usage-ledger__empty">{empty}</p> : (
-        <table>
-          <thead>
-            <tr>
-              <th>{title}</th>
-              <th>请求</th>
-              <th>输入</th>
-              <th>输出</th>
-              <th>缓存读</th>
-              <th>缓存写</th>
-              <th>合计</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.key}>
-                <td>
-                  {row.href ? <Link to={row.href}>{row.name}</Link> : row.name}
-                  <small>{row.meta}</small>
-                </td>
-                <td>{row.tokens.requests}</td>
-                <td>{formatTokenCount(row.tokens.input_tokens)}</td>
-                <td>{formatTokenCount(row.tokens.output_tokens)}</td>
-                <td>{formatTokenCount(row.tokens.cache_read_input_tokens ?? 0)}</td>
-                <td>{formatTokenCount(row.tokens.cache_creation_input_tokens ?? 0)}</td>
-                <td>{formatTokenCount(row.tokens.total_tokens)}</td>
+        <div className="usage-ledger__table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>{title}</th>
+                <th>请求</th>
+                <th>输入</th>
+                <th>输出</th>
+                <th>缓存读</th>
+                <th>缓存写</th>
+                <th>合计</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.key}>
+                  <td>
+                    {row.href ? <Link to={row.href}>{row.name}</Link> : row.name}
+                    <small>{row.meta}</small>
+                  </td>
+                  <td>{row.tokens.requests}</td>
+                  <td>{formatTokenCount(row.tokens.input_tokens)}</td>
+                  <td>{formatTokenCount(row.tokens.output_tokens)}</td>
+                  <td>{formatTokenCount(row.tokens.cache_read_input_tokens ?? 0)}</td>
+                  <td>{formatTokenCount(row.tokens.cache_creation_input_tokens ?? 0)}</td>
+                  <td>{formatTokenCount(row.tokens.total_tokens)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   );

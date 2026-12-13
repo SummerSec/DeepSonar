@@ -1163,7 +1163,7 @@ export function RuntimeImagesPage() {
         const renderCard = (image: RuntimeImageSummary) => (
             <article
               key={image.id}
-              className={`surface-shell ${isSystemBaseRuntime(image) ? "ring-1 ring-sky-400/25" : ""} ${!image.official ? "ring-1 ring-amber-400/15" : ""}`}
+              className={`surface-shell min-w-0 ${isSystemBaseRuntime(image) ? "ring-1 ring-sky-400/25" : ""} ${!image.official ? "ring-1 ring-amber-400/15" : ""}`}
             >
               <div className="surface-core flex h-full flex-col p-4">
                 <div className="flex items-start gap-3">
@@ -1342,7 +1342,7 @@ export function RuntimeImagesPage() {
                   </div>
                   <span className="font-mono text-[10px] text-zinc-600">{section.items.length} 个</span>
                 </div>
-                <div className="grid gap-4 xl:grid-cols-2">
+                <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                   {section.items.map(renderCard)}
                 </div>
               </section>
