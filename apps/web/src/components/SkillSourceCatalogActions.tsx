@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type SkillSource, type SkillTrustStatus } from "../api";
+import { api, type SkillSource, type SkillSourceAutoUpdateMode, type SkillTrustStatus } from "../api";
 import { useAuth } from "../auth";
 import { canAccessAnyScope } from "../permissions";
 import { formatSkillSourceSyncFlash } from "../skill-source-sync-flash";
@@ -9,7 +9,7 @@ import { FeedbackNotice } from "../FeedbackNotice";
 
 const actionClass = "rounded-md border border-ink-700 px-2 py-1 font-mono text-zinc-300 transition-colors hover:border-ink-600 disabled:cursor-not-allowed disabled:opacity-50";
 
-type CatalogSource = Pick<SkillSource, "id" | "name" | "trust_status" | "enabled" | "source_instance_id" | "revocation_epoch" | "candidate_hash" | "candidate_json" | "official" | "official_catalog_version" | "last_checked_at" | "last_sync_error">;
+type CatalogSource = Pick<SkillSource, "id" | "name" | "trust_status" | "enabled" | "auto_update" | "effective_auto_update" | "source_instance_id" | "revocation_epoch" | "candidate_hash" | "candidate_json" | "official" | "official_catalog_version" | "last_checked_at" | "last_sync_error">;
 
 export interface SkillSourceCatalogActionsProps {
   source: CatalogSource;
@@ -23,7 +23,7 @@ export function SkillSourceCatalogActions({ source, disabled = false, onChanged,
   const confirm = useConfirmDialog();
   const canManage = canAccessAnyScope(me, ["skills:write"]) && !me?.actor?.project_id;
   // A new object is a generation, not just a value: A → B → A must fence A's late work.
-  const key = JSON.stringify([scopeKey, source.id, source.name, source.trust_status, source.enabled,
+  const key = JSON.stringify([scopeKey, source.id, source.name, source.trust_status, source.enabled, source.auto_update, source.effective_auto_update,
     source.source_instance_id, source.revocation_epoch, source.candidate_hash, source.candidate_json, canManage]);
   const fence = useRef({ key, mounted: true });
   if (fence.current.key !== key) fence.current = { key, mounted: true };
@@ -46,6 +46,39 @@ export function SkillSourceCatalogActions({ source, disabled = false, onChanged,
     && candidate.source_instance_id === source.source_instance_id
     && candidate.revocation_epoch === source.revocation_epoch);
   const blocked = disabled || busy === token || !nonceReady;
+
+  const effectiveAutoUpdate = source.effective_auto_update ?? (source.enabled === true && source.trust_status === "trusted"
+    && (source.auto_update === "on" || (source.auto_update !== "off" && source.official === true)));
+
+  async function toggleAutoUpdate() {
+    if (!canManage || blocked || inFlight.current === token || source.trust_status !== "trusted" || !source.enabled) return;
+    const nextMode: SkillSourceAutoUpdateMode = effectiveAutoUpdate ? "off" : "on";
+    const id = source.id;
+    const opts = { expected_epoch: source.revocation_epoch!, expected_instance_id: source.source_instance_id! };
+    const refresh = () => changedRef.current();
+    inFlight.current = token;
+    setBusy(token);
+    clear();
+    try {
+      const updated = await api.setSkillSourceAutoUpdate(id, nextMode, opts);
+      if (!current()) return;
+      const msg = nextMode === "on"
+        ? (updated.sync_error
+          ? `已开启自动更新，但立即同步失败（${updated.sync_error}），将在下轮刷新重试`
+          : updated.sync_result?.auto_published
+            ? `已开启自动更新并发布最新目录（${updated.sync_result.modules} 个模块）`
+            : "已开启自动更新，目录已是最新")
+        : "已关闭自动更新（保留手动同步与审批）";
+      flash(msg, updated.sync_error ? "warn" : "ok");
+      try { await refresh(); } catch { /* best-effort metadata refresh */ }
+    } catch (error) {
+      if (!current()) return;
+      flash(`切换自动更新失败：${error instanceof Error ? error.message : String(error)}`, "error");
+    } finally {
+      if (inFlight.current === token) inFlight.current = null;
+      if (current()) setBusy(null);
+    }
+  }
 
   async function run(action: "sync" | SkillTrustStatus) {
     if (!canManage || blocked || inFlight.current === token) return;
@@ -116,8 +149,9 @@ export function SkillSourceCatalogActions({ source, disabled = false, onChanged,
     </div>}
     {canManage && !source.official && source.trust_status === "disabled" && <p className="text-amber-300">先移至隔离，再同步新候选并审批；不能恢复旧 live 授权。</p>}
     {canManage && <div className="flex flex-wrap gap-1.5">
-      {!source.official && <button type="button" className={actionClass} disabled={blocked || source.trust_status === "disabled"} onClick={() => void run("sync")}>同步候选</button>}
+      {!source.official && <button type="button" className={actionClass} disabled={blocked || source.trust_status === "disabled"} onClick={() => void run("sync")}>{effectiveAutoUpdate ? "立即同步" : "同步候选"}</button>}
       {!source.official && <button type="button" className={actionClass} disabled={blocked || !candidateReady || source.trust_status === "disabled"} onClick={() => void run("trusted")}>批准并启用</button>}
+      {source.trust_status === "trusted" && source.enabled && <button type="button" className={actionClass} disabled={blocked} onClick={() => void toggleAutoUpdate()}>{effectiveAutoUpdate ? "自动更新：开" : "自动更新：关"}</button>}
       {source.official && !source.enabled && <button type="button" className={actionClass} disabled={blocked} onClick={() => void run("trusted")}>启用官方源</button>}
       {source.trust_status !== "quarantined" && <button type="button" className={actionClass} disabled={blocked} onClick={() => void run("quarantined")}>移至隔离</button>}
       {source.trust_status !== "disabled" && <button type="button" className={actionClass} disabled={blocked} onClick={() => void run("disabled")}>禁用</button>}

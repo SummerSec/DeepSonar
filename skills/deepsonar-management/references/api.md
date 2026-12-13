@@ -417,6 +417,7 @@ DEEPSONAR_OFFICIAL_KALI_MINIMAL_IMAGE=...   # 可选，项目 opt-in
 | POST | /skill-sources | skills:write | `{name, repo_url, branch?}`；https + host 白名单；默认 quarantined |
 | POST | /skill-sources/:id/sync | skills:write | 浅克隆同步（无 body；Git 不可达 502） |
 | POST | /skill-sources/:id/trust | skills:write | `{trust_status, enabled?}` |
+| PATCH | /skill-sources/:id/auto-update | skills:write | `{auto_update: 'default'|'on'|'off', expected_epoch, expected_instance_id}`；平台级权限，切为 `on` 时立即触发同步 |
 | DELETE | /skill-sources/:id | skills:write | 删除 |
 | GET | /projects/:id/skill-sources | skills:read | 项目级启用白名单（镜像 / CLI·Provider 同构：平台控制面启用，Hub 只在已启用集合里选型）；项目级 token 的 `:id` 必须匹配 |
 | PUT | /projects/:id/skill-sources/:sourceId | skills:write | `{enabled}`；只改本项目白名单，不改变源自身的 trust/enabled |

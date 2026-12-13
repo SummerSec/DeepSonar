@@ -2923,6 +2923,24 @@ const OPS: Op[] = [
       },
     },
   },
+  {
+    method: "patch",
+    path: "/skill-sources/{id}/auto-update",
+    summary: "设置模块源自动更新策略",
+    description:
+      "平台作用域管理接口（#1569）：按源设置 auto_update（default/on/off），需带 expected_epoch 与 expected_instance_id。仅对 trusted+enabled 源生效；切为 on 时立即触发一次同步与自动发布，并写 audit_logs。",
+    scope: "skills:write",
+    tags: ["Skills"],
+    body: {
+      type: "object",
+      required: ["auto_update", "expected_epoch", "expected_instance_id"],
+      properties: {
+        auto_update: { type: "string", enum: ["default", "on", "off"] },
+        expected_epoch: { type: "string" },
+        expected_instance_id: { type: "string", format: "uuid" },
+      },
+    },
+  },
   { method: "delete", path: "/skill-sources/{id}", summary: "删除模块源", scope: "skills:write", tags: ["Skills"] },
 
   // credentials

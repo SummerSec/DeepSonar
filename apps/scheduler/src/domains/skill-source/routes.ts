@@ -7,6 +7,7 @@ import { validationHttpError } from "../../http-validation-error.js";
 import { skillSourceAgeSeconds } from "../../skill-freshness.js";
 import { approveSkillSourceCandidate, syncSkillSource } from "../../skill-sources.js";
 import { SkillSourceCandidateError } from "../../skill-source-catalog-lifecycle.js";
+import { SKILL_SOURCE_AUTO_UPDATE_MODES, shouldAutoPublishSkillSourceUpdate } from "./auto-update.js";
 import { isOfficialSkillSource } from "./official-catalog.js";
 import { bootstrapOfficialSkillCatalog } from "./official-catalog-publication.js";
 import { skillSourceMetadata, sourceVersionMatches, skillSourcePolicyReply } from "./metadata.js";
@@ -30,6 +31,11 @@ const TrustBody = z.object({
     context.addIssue({ code: "custom", path: ["enabled"], message: "隔离或禁用状态不能启用下发" });
   }
 });
+const AutoUpdateBody = z.object({
+  auto_update: z.enum(SKILL_SOURCE_AUTO_UPDATE_MODES),
+  expected_epoch: z.string().regex(/^(0|[1-9][0-9]*)$/),
+  expected_instance_id: z.string().uuid(),
+}).strict();
 
 /** Existing auth hook checks skills:write; a project token cannot mutate a platform resource. */
 async function denyProjectScopedManagement(req: FastifyRequest, reply: FastifyReply): Promise<boolean> {
@@ -139,6 +145,43 @@ export function registerSkillSourceRoutes(app: FastifyInstance, synchronize: typ
       await audit(req, { action: "skill_source.trust_request", resourceType: "skill_source", resourceId: id,
         after: { trust_status: body.trust_status, candidate_hash: body.candidate_hash ?? null } });
       return row ? skillSourceMetadata(row) : reply.code(404).send({ error: "source not found" });
+    } catch (error) {
+      const policy = skillSourcePolicyReply(error);
+      if (policy) return reply.code(policy.status).send(policy.body);
+      throw error;
+    }
+  });
+
+  app.patch("/skill-sources/:id/auto-update", async (req, reply) => {
+    if (await denyProjectScopedManagement(req, reply)) return;
+    const { id } = SourceParams.parse(req.params);
+    const body = AutoUpdateBody.parse(req.body);
+    try {
+      const updated = await sql.begin(async (tx) => {
+        const [source] = await tx`SELECT * FROM skill_sources WHERE id = ${id} FOR UPDATE`;
+        if (!source) return null;
+        if (!sourceVersionMatches(source, body.expected_instance_id, body.expected_epoch)) {
+          throw new SkillSourceCandidateError("SKILL_SOURCE_CANDIDATE_CONFLICT");
+        }
+        const [saved] = await tx`UPDATE skill_sources SET auto_update = ${body.auto_update} WHERE id = ${id} RETURNING *`;
+        await recordSystemAudit({ actorId: req.actor?.name, action: "skill_source.auto_update_policy",
+          resourceType: "skill_source", resourceId: id,
+          after: { auto_update: body.auto_update, source_instance_id: body.expected_instance_id } }, tx as unknown as typeof sql);
+        return saved;
+      });
+      if (!updated) return reply.code(404).send({ error: "source not found" });
+      let sync_result: Awaited<ReturnType<typeof synchronize>> | null = null;
+      let sync_error: string | null = null;
+      // Magpie 模式：开启自动更新且源处于 trusted+enabled 时立即检查并发布，不等下一个刷新周期。
+      if (body.auto_update === "on" && shouldAutoPublishSkillSourceUpdate(updated)) {
+        try {
+          sync_result = await synchronize(id, req.actor?.name ?? "auto-update", undefined, { skipIfUnchanged: true });
+        } catch (error) {
+          sync_error = error instanceof Error ? error.message : "sync_failed";
+        }
+      }
+      const [latest] = await sql`SELECT * FROM skill_sources WHERE id = ${id}`;
+      return { ...skillSourceMetadata(latest ?? updated), sync_result, sync_error };
     } catch (error) {
       const policy = skillSourcePolicyReply(error);
       if (policy) return reply.code(policy.status).send(policy.body);

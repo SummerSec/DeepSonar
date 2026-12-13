@@ -148,13 +148,19 @@ def main() -> None:
     )
     assert code == 400, f"关闭 mark_job_done 应被拒，得到 {code}"
 
-    # 数据库基线内置官方模块源；catalog 是否已有内容取决于部署后是否执行过同步。
+    # 数据库基线内置官方编排目录与默认自动更新的 DeepSonar-Skills 业务源。
     sources = req("GET", "/skill-sources")
     official = next(s for s in sources if s["id"] == "f150e774-d237-57e4-847c-4800722f88ee")
-    assert official["name"] == "DeepSonar-Skills"
-    assert official["repo_url"] == "https://github.com/SummerSec/DeepSonar-Skills.git"
+    assert official["name"] == "DeepSonar-Builtin"
+    assert official["repo_url"] == "https://github.com/SummerSec/DeepSonar.git"
     assert official["branch"] == "main"
     assert official["trust_status"] == "trusted" and official["enabled"] is True
+    skills_repo = next(s for s in sources if s["id"] == "f250e774-d237-57e4-847c-4800722f88ee")
+    assert skills_repo["name"] == "DeepSonar-Skills"
+    assert skills_repo["repo_url"] == "https://github.com/SummerSec/DeepSonar-Skills.git"
+    assert skills_repo["branch"] == "main"
+    assert skills_repo["trust_status"] == "trusted" and skills_repo["enabled"] is True
+    assert skills_repo["auto_update"] == "on" and skills_repo["effective_auto_update"] is True
     global_settings = req("GET", "/global-settings")
     expected_hub = expected_hub_enabled()
     original_hub = global_settings["effective_rules"]["hubEnabled"]

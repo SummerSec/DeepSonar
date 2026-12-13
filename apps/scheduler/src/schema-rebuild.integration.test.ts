@@ -377,7 +377,7 @@ if (testDatabaseUrl) {
             assert.equal(result.applied, true);
             const sourcePlan = result.plan.tables.find(table => table.table === "skill_sources");
             assert.equal(sourcePlan?.action, "copy");
-            assert.deepEqual(sourcePlan?.added, ["official_catalog_version"]);
+            assert.deepEqual(sourcePlan?.added, ["auto_update", "official_catalog_version"]);
             await withReserved(db, conn => runMigrations(conn));
             assert.equal((await db`SELECT version FROM schema_meta WHERE id='global'`)[0]?.version, SCHEMA_VERSION);
             assert.deepEqual(await platformState(), beforePlatform);
