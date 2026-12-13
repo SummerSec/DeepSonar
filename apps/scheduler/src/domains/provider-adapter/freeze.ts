@@ -10,6 +10,7 @@ import {
   findDescriptorForModel,
   freezeDescriptorOrNull,
   resolveModelDescriptorCatalog,
+  resolvePersistedModelDescriptorCatalog,
 } from "./descriptors.js";
 
 export function freezeProviderModelSnapshot(input: {
@@ -37,7 +38,7 @@ export function freezeProviderModelSnapshot(input: {
     (typeof input.catalogRevision === "string" && input.catalogRevision.trim()) ||
     `job-freeze:${provider}:${adapter.adapter_version}`;
 
-  const catalog = resolveModelDescriptorCatalog({
+  const catalog = resolvePersistedModelDescriptorCatalog({
     provider,
     catalogJson: input.catalogJson,
     descriptorsJson: input.descriptorsJson,

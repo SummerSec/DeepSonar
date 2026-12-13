@@ -9,9 +9,9 @@ import {
   type ModelDescriptor as Descriptor,
   type ModelSelectionRequirements,
 } from "@deepsonar/shared-types";
-import { normalizeModelCatalog } from "../../credentials.js";
+import { normalizeModelCatalog, normalizePersistedModelDescriptorRow } from "../../credentials.js";
 
-export { selectModelDescriptors, freezeModelDescriptor };
+export { normalizePersistedModelDescriptorRow, selectModelDescriptors, freezeModelDescriptor };
 
 /**
  * Lift legacy string model_catalog_json rows into structured descriptors.
@@ -57,8 +57,7 @@ export function validateModelDescriptor(value: unknown): Descriptor {
   return ModelDescriptor.parse(value);
 }
 
-/** Prefer structured descriptors; fall back to lifting string catalogs. */
-export function resolveModelDescriptorCatalog(input: {
+export type ResolveModelDescriptorCatalogInput = {
   provider: string;
   catalogJson: unknown;
   descriptorsJson?: unknown;
@@ -66,10 +65,14 @@ export function resolveModelDescriptorCatalog(input: {
   compatibleAgentClis?: Array<"pi" | "dsh">;
   healthStatus?: ModelCatalogHealthStatus;
   contextWindow?: number | null;
-}): Descriptor[] {
+};
+
+function parseDescriptorCatalog(input: ResolveModelDescriptorCatalogInput, normalizeLegacyCachedClis: boolean): Descriptor[] {
   const structured = input.descriptorsJson ?? input.catalogJson;
   if (Array.isArray(structured) && structured.some((row) => row && typeof row === "object")) {
-    const descriptors = structured.map((row) => ModelDescriptor.parse(row));
+    const descriptors = structured.map((row) =>
+      ModelDescriptor.parse(normalizeLegacyCachedClis ? normalizePersistedModelDescriptorRow(row) : row),
+    );
     if (descriptors.some((row) => row.provider !== input.provider)) throw new Error("model descriptor provider mismatch");
     return descriptors.map((row) => ({ ...row, ...(input.healthStatus ? { health_status: input.healthStatus } : {}) }));
   }
@@ -81,6 +84,19 @@ export function resolveModelDescriptorCatalog(input: {
     healthStatus: input.healthStatus,
     contextWindow: input.contextWindow,
   });
+}
+
+/** Prefer structured descriptors; fall back to lifting string catalogs. Strict for fresh probes/writes. */
+export function resolveModelDescriptorCatalog(input: ResolveModelDescriptorCatalogInput): Descriptor[] {
+  return parseDescriptorCatalog(input, false);
+}
+
+/**
+ * Persisted DB cache read boundary (#1598): strips retired historical CLIs
+ * (`claude-code` / `codex` / `open-code`) before strict ModelDescriptor parsing.
+ */
+export function resolvePersistedModelDescriptorCatalog(input: ResolveModelDescriptorCatalogInput): Descriptor[] {
+  return parseDescriptorCatalog(input, true);
 }
 
 export function selectModelsForRequirements(

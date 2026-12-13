@@ -53,7 +53,12 @@ import {
 } from "../../dispatch-active-concurrency.js";
 import { PLATFORM_DEFAULT_AGENT_CLI, PLATFORM_DEFAULT_AGENT_MODEL } from "../role-runtime-snapshot/index.js";
 import { parseProjectImagePolicy, persistableProjectRoleConfigModel } from "../role-runtime-snapshot/application.js";
-import { findProviderAdapter, resolveCredentialSelectableModels, resolveModelDescriptorCatalog } from "../provider-adapter/index.js";
+import {
+  findProviderAdapter,
+  resolveCredentialSelectableModels,
+  resolveModelDescriptorCatalog,
+  resolvePersistedModelDescriptorCatalog,
+} from "../provider-adapter/index.js";
 import { sql } from "../../db.js";
 import { credentialProjectReferences, lockCredentialProjectReferences } from "../../credential-project-references.js";
 import { RESUMABLE_JOB_STATUSES } from "../job-lifecycle/transition-policy.js";
@@ -62,6 +67,43 @@ import {
   MASKED_SECRET_PLACEHOLDER,
   restoreMaskedSecretValues,
 } from "../../credential-secret-projection.js";
+
+const CREDENTIAL_TABLE_COLUMNS = new Set([
+  "id", "name", "kind", "provider", "project_id", "key_version", "public_metadata_json",
+  "fingerprint", "last4", "status", "last_used_at", "rotated_at",
+  "last_tested_at", "health_status", "health_error_category",
+  "health_detail", "model_catalog_json", "model_catalog_fetched_at",
+  "agent_cli", "settings_config_json", "meta_json",
+  "created_at", "created_by",
+]);
+
+/**
+ * Only treat genuine PostgreSQL undefined_column (42703) errors on known `credentials`
+ * columns as SCHEMA_DRIFT (#1598). Application/Zod errors mentioning `compatible_agent_clis`
+ * or other non-PG failures must never misreport SCHEMA_DRIFT.
+ */
+export function detectCredentialSchemaDrift(error: unknown): { missingColumn: string } | null {
+  if (!error || typeof error !== "object") return null;
+  const candidate = error as { code?: unknown; message?: unknown; cause?: unknown };
+  const nested = candidate.cause && typeof candidate.cause === "object"
+    ? candidate.cause as { code?: unknown; message?: unknown }
+    : null;
+  const pgCode = typeof candidate.code === "string"
+    ? candidate.code
+    : typeof nested?.code === "string"
+      ? nested.code
+      : null;
+  if (pgCode !== "42703") return null;
+  const message = typeof candidate.message === "string"
+    ? candidate.message
+    : typeof nested?.message === "string"
+      ? nested.message
+      : "";
+  const match = /\bcolumn\s+(?:(?:"?[a-z0-9_]+"?\.)*"?([a-z0-9_]+)"?)\s+does not exist\b/i.exec(message);
+  const column = match?.[1]?.toLowerCase() ?? "";
+  if (!column || !CREDENTIAL_TABLE_COLUMNS.has(column)) return null;
+  return { missingColumn: column };
+}
 
 export function registerCredentialRoutes(app: FastifyInstance): void {
   // ---------- Provider Credential（§6.2/§6.4：密钥列 AES-GCM；与 API Token 严格分离） ----------
@@ -122,7 +164,7 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     const modelCatalog = normalizeModelCatalog(row.model_catalog_json);
     const healthStatus = row.health_status === "ok" || row.health_status === "error" ? row.health_status : "unknown";
     const adapter = findProviderAdapter(provider);
-    const modelDescriptors = resolveModelDescriptorCatalog({
+    const modelDescriptors = resolvePersistedModelDescriptorCatalog({
       provider,
       catalogJson: row.model_catalog_json,
       catalogRevision: typeof row.model_catalog_fetched_at === "string"
@@ -355,9 +397,10 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
       const message = error instanceof Error ? error.message : String(error);
       console.error("[credentials] list failed:", message);
       // Common local/dev failure: Scheduler code expects current schema columns before migrate.
-      if (/settings_config_json|agent_cli|meta_json|column .* does not exist/i.test(message)) {
+      const drift = detectCredentialSchemaDrift(error);
+      if (drift) {
         return reply.code(500).send({
-          error: "数据库 schema 缺少 credentials.settings_config_json。请用 database/schema.sql 重建数据库后重启 Scheduler",
+          error: `数据库 schema 缺少 credentials.${drift.missingColumn}。请用 database/schema.sql 重建数据库后重启 Scheduler`,
           error_code: "SCHEMA_DRIFT",
         });
       }
@@ -1124,7 +1167,7 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     const catalogRevision = typeof cred.model_catalog_fetched_at === "string"
       ? cred.model_catalog_fetched_at
       : `credential:${id}`;
-    const modelDescriptors = resolveModelDescriptorCatalog({
+    const modelDescriptors = resolvePersistedModelDescriptorCatalog({
       provider: String(cred.provider),
       catalogJson: cred.model_catalog_json,
       catalogRevision,

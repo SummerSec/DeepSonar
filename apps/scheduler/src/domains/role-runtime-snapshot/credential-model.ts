@@ -65,6 +65,7 @@ export function selectCredentialSnapshotModel(input: {
   const configuredModelIds = resolveCredentialSelectableModels({
     provider: String(credential.provider ?? ""),
     agentCli: credential.agent_cli,
+    effectiveAgentCli: agentCli,
     publicMetadata: credential.public_metadata_json,
     settingsConfig,
     modelCatalog: credential.model_catalog_json,

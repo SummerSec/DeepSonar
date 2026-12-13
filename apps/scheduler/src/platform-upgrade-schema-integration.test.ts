@@ -33,6 +33,35 @@ for (const resetFixture of [false, true]) test(`real candidate rebuild preserves
     const historical = {agent_cli: "claude-code", model: "historical-model", preserved: true};
     const historicalJob = randomUUID(), canvasId = randomUUID();
     await source`UPDATE role_configs SET agent_cli='claude-code',model='reviewed-global-model' WHERE project_id IS NULL`;
+    // #1598: seed all three v0.8.2 credential model_catalog_json shapes (current, mixed, retired-only).
+    const mkDescriptor = (modelId: string, clis: string[]) => ({
+      schema: "deepsonar.model-descriptor/v1",
+      provider: "openai",
+      model_id: modelId,
+      display_name: modelId,
+      context_window: 128_000,
+      max_output_tokens: 4096,
+      supports_tools: true,
+      supports_streaming: true,
+      supports_structured_output: false,
+      reasoning_efforts: [],
+      input_modalities: ["text"],
+      output_modalities: ["text"],
+      cost: null,
+      rate_limits: null,
+      compatible_agent_clis: clis,
+      health_status: "verified",
+      catalog_revision: "v0.8.2-upgrade-fixture",
+    });
+    const credCurrentId = randomUUID(), credMixedId = randomUUID(), credRetiredOnlyId = randomUUID();
+    for (const [id, name, modelId, clis] of [
+      [credCurrentId, "upgrade-cred-current", "m-current", ["pi", "dsh"]],
+      [credMixedId, "upgrade-cred-mixed", "m-mixed", ["claude-code", "pi", "codex"]],
+      [credRetiredOnlyId, "upgrade-cred-retired-only", "m-retired", ["claude-code", "open-code"]],
+    ] as const) {
+      await source`INSERT INTO credentials(id,name,kind,provider,ciphertext,nonce,auth_tag,fingerprint,last4,model_catalog_json)
+        VALUES(${id},${name},'llm_provider','openai','fixture','fixture','fixture',${name},'1234',${source.json([mkDescriptor(modelId, [...clis])] as never)})`;
+    }
     if (resetFixture) {
       await source`INSERT INTO role_configs(role_id,project_id,agent_cli,model,instructions_markdown)
         SELECT id,${marker},'pi','obsolete-project-model','keep instructions' FROM agent_roles WHERE name='audit'`;
@@ -92,6 +121,12 @@ for (const resetFixture of [false, true]) test(`real candidate rebuild preserves
     assert.equal((await candidate`SELECT count(*)::int AS n FROM projects WHERE id=${marker}`)[0].n, 1);
     const globalRows = await candidate`SELECT agent_cli,model FROM role_configs WHERE project_id IS NULL`;
     assert.ok(globalRows.length && globalRows.every(row => row.agent_cli === (resetFixture ? null : 'claude-code') && row.model === 'reviewed-global-model'));
+    const candidateCreds = await candidate<{id: string; model_catalog_json: Array<{compatible_agent_clis: string[]}>}[]>`
+      SELECT id, model_catalog_json FROM credentials WHERE id IN (${credCurrentId}, ${credMixedId}, ${credRetiredOnlyId})`;
+    const candidateById = new Map(candidateCreds.map((row) => [row.id, row.model_catalog_json]));
+    assert.deepEqual(candidateById.get(credCurrentId)?.[0]?.compatible_agent_clis, ["pi", "dsh"]);
+    assert.deepEqual(candidateById.get(credMixedId)?.[0]?.compatible_agent_clis, ["pi"]);
+    assert.deepEqual(candidateById.get(credRetiredOnlyId)?.[0]?.compatible_agent_clis, []);
     if (resetFixture) {
       assert.deepEqual((await candidate`SELECT agent_snapshot_json FROM jobs WHERE id=${historicalJob}`)[0].agent_snapshot_json, historical);
       const projectRole = (await candidate`SELECT agent_cli,model,instructions_markdown FROM role_configs WHERE project_id=${marker}`)[0];
@@ -101,6 +136,9 @@ for (const resetFixture of [false, true]) test(`real candidate rebuild preserves
     assert.equal((await source`SELECT version FROM schema_meta WHERE id='global'`)[0].version, sourceVersion);
     assert.equal((await source`SELECT upgrade_removed_column FROM projects WHERE id=${marker}`)[0].upgrade_removed_column, 'preserve in source');
     assert.equal((await source`SELECT id FROM upgrade_removed_fixture`)[0].id, 7);
+    const sourceMixed = await source<{model_catalog_json: Array<{compatible_agent_clis: string[]}>}[]>`
+      SELECT model_catalog_json FROM credentials WHERE id = ${credMixedId}`;
+    assert.deepEqual(sourceMixed[0]?.model_catalog_json?.[0]?.compatible_agent_clis, ["claude-code", "pi", "codex"]);
     if (resetFixture) {
       assert.equal((await source`SELECT agent_cli FROM role_configs WHERE project_id IS NULL LIMIT 1`)[0].agent_cli, 'claude-code');
       assert.equal((await source`SELECT model FROM role_configs WHERE project_id=${marker}`)[0].model, 'obsolete-project-model');

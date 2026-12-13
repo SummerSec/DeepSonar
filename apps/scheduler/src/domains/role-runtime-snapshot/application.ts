@@ -5,6 +5,7 @@ import {
   PlatformToolName,
   type FrozenAgentRuntimeProfile,
   type RepairFeedback,
+  isCurrentAgentCli,
   rejectNonCurrentAgentCli,
   resolvePlatformToolsTightened,
   type FrozenCliCapability,
@@ -503,6 +504,7 @@ async function resolveAgentSnapshotForJobUnchecked(
     const selectableModels = resolveCredentialSelectableModels({
       provider: String(llm.provider ?? ""),
       agentCli: typeof llm.agent_cli === "string" ? llm.agent_cli : null,
+      effectiveAgentCli: isCurrentAgentCli(agentCli) ? agentCli : null,
       publicMetadata: llm.public_metadata_json,
       settingsConfig: rawSettingsConfig,
       modelCatalog: llm.model_catalog_json,

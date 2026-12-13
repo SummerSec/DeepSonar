@@ -10,6 +10,8 @@ import {
   ProviderAdapterManifest,
   selectModelDescriptors,
 } from "@deepsonar/shared-types";
+import { normalizeModelCatalog } from "../../credentials.js";
+import { detectCredentialSchemaDrift } from "../credential/routes.js";
 import { upstreamAuthHeaders } from "../../gateway.js";
 import {
   assertResolvedModelInCredentialCatalog,
@@ -36,6 +38,10 @@ import {
   listProviderAdapters,
   registerProviderAdapter,
   resetProviderAdapterRegistryForTests,
+  resolveModelDescriptorCatalog,
+  resolvePersistedModelDescriptorCatalog,
+  resolveProviderCredentialForJob,
+  ProviderCredentialResolveError,
   selectModelsForRequirements,
   validateModelDescriptor,
   validateProviderAdapterManifest,
@@ -473,5 +479,282 @@ test("#1554 bare credentials preserve empty settings and explicit models fail cl
         }),
       }),
     /尚未配置/,
+  );
+});
+
+test("#1598 persisted model catalog normalizes retired CLIs without relaxing fresh writes or misreporting SCHEMA_DRIFT", () => {
+  const makeRow = (modelId: string, clis: unknown[]) => ({
+    schema: MODEL_DESCRIPTOR_SCHEMA,
+    provider: "openai",
+    model_id: modelId,
+    display_name: modelId,
+    context_window: 128_000,
+    max_output_tokens: 4096,
+    supports_tools: true,
+    supports_streaming: true,
+    supports_structured_output: false,
+    reasoning_efforts: [],
+    input_modalities: ["text"],
+    output_modalities: ["text"],
+    cost: null,
+    rate_limits: null,
+    compatible_agent_clis: clis,
+    health_status: "verified",
+    catalog_revision: "v0.8.2-cache",
+  });
+
+  const currentRow = makeRow("gpt-current", ["pi", "dsh"]);
+  const mixedRow = makeRow("gpt-mixed", ["claude-code", "pi", "codex"]);
+  const retiredOnlyRow = makeRow("gpt-retired-only", ["claude-code", "codex", "open-code"]);
+  const unknownCliRow = makeRow("gpt-corrupt", ["not-a-real-cli"]);
+
+  // Fresh/new catalog validation remains strictly fail-closed on retired CLIs.
+  assert.throws(() => validateModelDescriptor(mixedRow), /Invalid option|pi|dsh/i);
+  assert.throws(
+    () => resolveModelDescriptorCatalog({ provider: "openai", catalogJson: [mixedRow] }),
+    /Invalid option|pi|dsh/i,
+  );
+  assert.throws(
+    () => resolveModelDescriptorCatalog({ provider: "openai", catalogJson: [retiredOnlyRow] }),
+    /Invalid option|pi|dsh/i,
+  );
+
+  // Persisted-cache read boundary normalizes the three historical record shapes.
+  const persisted = resolvePersistedModelDescriptorCatalog({
+    provider: "openai",
+    catalogJson: [currentRow, mixedRow, retiredOnlyRow],
+    catalogRevision: "v0.8.2-cache",
+  });
+  assert.deepEqual(
+    persisted.map((row) => ({ id: row.model_id, clis: row.compatible_agent_clis })),
+    [
+      { id: "gpt-current", clis: ["pi", "dsh"] },
+      { id: "gpt-mixed", clis: ["pi"] },
+      { id: "gpt-retired-only", clis: [] },
+    ],
+  );
+
+  // Retired-only entries normalize to [] and must NEVER become selectable by active CLIs.
+  assert.deepEqual(
+    selectModelsForRequirements(persisted, { agent_cli: "pi" }).map((row) => row.model_id),
+    ["gpt-current", "gpt-mixed"],
+  );
+  assert.deepEqual(
+    selectModelsForRequirements(persisted, { agent_cli: "dsh" }).map((row) => row.model_id),
+    ["gpt-current"],
+  );
+  assert.deepEqual(
+    normalizeModelCatalog([currentRow, mixedRow, retiredOnlyRow]),
+    ["gpt-current", "gpt-mixed"],
+  );
+  assert.deepEqual(
+    resolveCredentialSelectableModels({
+      provider: "openai",
+      publicMetadata: { model_selection_mode: "all_discovered" },
+      settingsConfig: {},
+      modelCatalog: [currentRow, mixedRow, retiredOnlyRow],
+    }),
+    ["gpt-current", "gpt-mixed"],
+  );
+
+  // Unknown non-retired CLI strings are still rejected even on persisted reads.
+  assert.throws(
+    () => resolvePersistedModelDescriptorCatalog({ provider: "openai", catalogJson: [unknownCliRow] }),
+    /Invalid option|pi|dsh/i,
+  );
+
+  // SCHEMA_DRIFT detection requires PostgreSQL 42703 on a known credentials column.
+  let zodErr: unknown = null;
+  try {
+    validateModelDescriptor(retiredOnlyRow);
+  } catch (error) {
+    zodErr = error;
+  }
+  assert.equal(detectCredentialSchemaDrift(zodErr), null);
+  assert.equal(
+    detectCredentialSchemaDrift(new Error('invalid compatible_agent_clis and settings_config_json')),
+    null,
+  );
+  assert.deepEqual(
+    detectCredentialSchemaDrift(Object.assign(new Error('column "settings_config_json" does not exist'), { code: "42703" })),
+    { missingColumn: "settings_config_json" },
+  );
+  assert.deepEqual(
+    detectCredentialSchemaDrift(Object.assign(new Error('column credentials.agent_cli does not exist'), { code: "42703" })),
+    { missingColumn: "agent_cli" },
+  );
+  assert.equal(
+    detectCredentialSchemaDrift(Object.assign(new Error('column "unrelated_table_col" does not exist'), { code: "42703" })),
+    null,
+  );
+});
+
+test("#1598 resolver checks effectiveCli against auto-discovered mixed structured models on unbound credentials", async () => {
+  const makeRow = (modelId: string, clis: unknown[]) => ({
+    schema: MODEL_DESCRIPTOR_SCHEMA,
+    provider: "openai",
+    model_id: modelId,
+    display_name: modelId,
+    context_window: 128_000,
+    max_output_tokens: 4096,
+    supports_tools: true,
+    supports_streaming: true,
+    supports_structured_output: false,
+    reasoning_efforts: [],
+    input_modalities: ["text"],
+    output_modalities: ["text"],
+    cost: null,
+    rate_limits: null,
+    compatible_agent_clis: clis,
+    health_status: "verified",
+    catalog_revision: "v0.8.2-cache",
+  });
+
+  const sharedCredId = "11111111-1111-4111-8111-111111111111";
+  const credentialRows = [
+    {
+      id: sharedCredId,
+      name: "shared-openai",
+      provider: "openai",
+      status: "active",
+      project_id: null,
+      agent_cli: null,
+      settings_config_json: {},
+      public_metadata_json: {
+        model_selection_mode: "all_discovered",
+        default_model: "explicit-default-model",
+      },
+      meta_json: {},
+      model_catalog_json: [
+        makeRow("m-mixed-pi-only", ["claude-code", "pi"]),
+        makeRow("m-retired-only", ["claude-code", "codex"]),
+        "m-legacy-string",
+      ],
+      model_catalog_fetched_at: "2026-12-01T00:00:00Z",
+      health_status: "ok",
+      health_error_category: null,
+    },
+  ];
+  const fakeDb = (async (strings: TemplateStringsArray) => {
+    const sql = strings.join("?");
+    if (sql.includes("FROM global_settings")) return [{ rules_json: {} }];
+    if (sql.includes("FROM credentials")) return credentialRows;
+    return [];
+  }) as never;
+  const allowlist = {
+    configured: true,
+    enabled_agent_clis: ["pi", "dsh"] as Array<"pi" | "dsh">,
+    credential_ids_configured: false,
+    enabled_credential_ids: [],
+    default_agent_cli: null,
+    default_credential_id: null,
+    default_model_ref: null,
+    fallback_model_refs: [],
+    allow_model_catalog_passthrough: false,
+    updated_by: null,
+    updated_at: null,
+  };
+
+  // Same unbound credential, same mixed entry ["claude-code", "pi"]: Pi matches, DSH must NOT match.
+  const piMatch = await resolveProviderCredentialForJob({
+    db: fakeDb,
+    projectId: "22222222-2222-4222-8222-222222222222",
+    allowlist,
+    provider: "openai",
+    agentCli: "pi",
+    modelRef: "m-mixed-pi-only",
+  });
+  assert.equal(piMatch?.id, sharedCredId);
+  assert.equal(piMatch?.resolved_agent_cli, "pi");
+
+  await assert.rejects(
+    resolveProviderCredentialForJob({
+      db: fakeDb,
+      projectId: "22222222-2222-4222-8222-222222222222",
+      allowlist,
+      provider: "openai",
+      agentCli: "dsh",
+      modelRef: "m-mixed-pi-only",
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderCredentialResolveError);
+      assert.equal(error.code, "provider_credential_no_match");
+      return true;
+    },
+  );
+
+  // Retired-only entry matches neither Pi nor DSH.
+  for (const cli of ["pi", "dsh"] as const) {
+    await assert.rejects(
+      resolveProviderCredentialForJob({
+        db: fakeDb,
+        projectId: "22222222-2222-4222-8222-222222222222",
+        allowlist,
+        provider: "openai",
+        agentCli: cli,
+        modelRef: "m-retired-only",
+      }),
+      ProviderCredentialResolveError,
+    );
+  }
+
+  // Explicit default_model and pure string legacy catalog keep original compatibility for both CLIs.
+  for (const modelRef of ["explicit-default-model", "m-legacy-string"]) {
+    for (const cli of ["pi", "dsh"] as const) {
+      const matched = await resolveProviderCredentialForJob({
+        db: fakeDb,
+        projectId: "22222222-2222-4222-8222-222222222222",
+        allowlist,
+        provider: "openai",
+        agentCli: cli,
+        modelRef,
+      });
+      assert.equal(matched?.id, sharedCredId);
+      assert.equal(matched?.resolved_agent_cli, cli);
+    }
+  }
+
+  // Default CLI preference is only a tie-breaker, never a hard constraint:
+  // when project enables Pi/DSH and prefers DSH without explicit agentCli, a Pi-only mixed model
+  // resolves to Pi on the same shared credential (keeping the requested model unchanged), while
+  // explicit agentCli="dsh" still rejects, and models compatible with both still tie-break to DSH.
+  const dshPreferredAllowlist = {
+    ...allowlist,
+    default_agent_cli: "dsh" as const,
+  };
+  const autoPiFallback = await resolveProviderCredentialForJob({
+    db: fakeDb,
+    projectId: "22222222-2222-4222-8222-222222222222",
+    allowlist: dshPreferredAllowlist,
+    provider: "openai",
+    modelRef: "m-mixed-pi-only",
+  });
+  assert.equal(autoPiFallback?.id, sharedCredId);
+  assert.equal(autoPiFallback?.resolved_agent_cli, "pi");
+
+  const tieBreakToDsh = await resolveProviderCredentialForJob({
+    db: fakeDb,
+    projectId: "22222222-2222-4222-8222-222222222222",
+    allowlist: dshPreferredAllowlist,
+    provider: "openai",
+    modelRef: "m-legacy-string",
+  });
+  assert.equal(tieBreakToDsh?.id, sharedCredId);
+  assert.equal(tieBreakToDsh?.resolved_agent_cli, "dsh");
+
+  await assert.rejects(
+    resolveProviderCredentialForJob({
+      db: fakeDb,
+      projectId: "22222222-2222-4222-8222-222222222222",
+      allowlist: dshPreferredAllowlist,
+      provider: "openai",
+      agentCli: "dsh",
+      modelRef: "m-mixed-pi-only",
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderCredentialResolveError);
+      assert.equal(error.code, "provider_credential_no_match");
+      return true;
+    },
   );
 });

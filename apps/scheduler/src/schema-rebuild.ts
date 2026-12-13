@@ -1,3 +1,4 @@
+import { LEFTOVER_AGENT_CLIS } from "@deepsonar/shared-types";
 import { assertRetiredQueueSource, retiredQueueTargetProjection } from "./schema-rebuild-queue-retirement.js";
 import { legacyPlanObjectiveBackfillSql } from "./schema-rebuild-plan-objective.js";
 import { execFile } from "node:child_process";
@@ -509,6 +510,58 @@ BEGIN
 END $$;`;
 }
 
+/**
+ * #1598 旧库升级回填：从 credentials.model_catalog_json 的结构化模型条目中剔除已停用 CLI
+ * （claude-code / codex / open-code）。混合条目保留合法当前 CLI；仅剩已停用 CLI 的条目
+ * 归一化为空数组 `[]`（不得放宽为全部 CLI 可用）；干净行与纯字符串目录原样跳过，二次重建幂等。
+ */
+export function legacyCredentialModelCatalogBackfillSql(): string {
+  const retiredList = LEFTOVER_AGENT_CLIS.map((cli) => `'${cli}'`).join(", ");
+  return `UPDATE credentials c
+SET model_catalog_json = (
+  SELECT COALESCE(
+    jsonb_agg(
+      CASE
+        WHEN jsonb_typeof(elem.val) = 'object'
+         AND jsonb_typeof(elem.val->'compatible_agent_clis') = 'array'
+        THEN jsonb_set(
+          elem.val,
+          '{compatible_agent_clis}',
+          COALESCE(
+            (
+              SELECT jsonb_agg(cli.val ORDER BY cli.ord)
+              FROM jsonb_array_elements(elem.val->'compatible_agent_clis') WITH ORDINALITY AS cli(val, ord)
+              WHERE NOT (
+                jsonb_typeof(cli.val) = 'string'
+                AND (cli.val #>> '{}') IN (${retiredList})
+              )
+            ),
+            '[]'::jsonb
+          ),
+          false
+        )
+        ELSE elem.val
+      END
+      ORDER BY elem.ord
+    ),
+    '[]'::jsonb
+  )
+  FROM jsonb_array_elements(c.model_catalog_json) WITH ORDINALITY AS elem(val, ord)
+)
+WHERE jsonb_typeof(c.model_catalog_json) = 'array'
+  AND EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(c.model_catalog_json) AS elem(val)
+    WHERE jsonb_typeof(elem.val) = 'object'
+      AND jsonb_typeof(elem.val->'compatible_agent_clis') = 'array'
+      AND EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements_text(elem.val->'compatible_agent_clis') AS cli(val)
+        WHERE cli.val IN (${retiredList})
+      )
+  );`;
+}
+
 async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): Promise<void> {
   for (const statement of officialCatalogBackfillSql(schemaSql)) {
     await db.unsafe(statement);
@@ -522,6 +575,7 @@ async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): 
   await db.unsafe(roleConfigModuleBackfillSql(schemaSql));
   await db.unsafe(officialSkillSourceIdentityBackfillSql());
   await db.unsafe(legacyPlanObjectiveBackfillSql());
+  await db.unsafe(legacyCredentialModelCatalogBackfillSql());
 }
 
 async function movePublicTablesToStaging(db: MigrationConnection): Promise<string[]> {
