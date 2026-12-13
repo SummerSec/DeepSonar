@@ -43,9 +43,10 @@ test('candidate rejection leaves the backup volume intact; active repair publish
   assert.ok(ready);
   sql('postgres', "CREATE ROLE backup_reader LOGIN PASSWORD '" + password + "'");
   sql('postgres', 'CREATE DATABASE candidate OWNER backup_reader');
+  // #1597: mirror real schema-rebuild.ts (recreated public + pg_trgm + admin-owned
+  // deepsonar_rebuild_src with zero runtime-role grants).
+  sql('candidate', "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO backup_reader");
   sql('candidate', "SET ROLE backup_reader; CREATE TABLE marker(value text); INSERT INTO marker VALUES ('candidate')");
-  // #1597: cross-schema upgrade leaves admin-owned deepsonar_rebuild_src with zero runtime-role
-  // grants while public relies on pg_trgm; daily backup must dump public + public extensions cleanly.
   sql('candidate', "CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE INDEX marker_value_trgm ON public.marker USING gin (value gin_trgm_ops)");
   sql('candidate', "CREATE SCHEMA deepsonar_rebuild_src; REVOKE ALL ON SCHEMA deepsonar_rebuild_src FROM PUBLIC; CREATE TABLE deepsonar_rebuild_src.legacy_snapshot(value text); INSERT INTO deepsonar_rebuild_src.legacy_snapshot VALUES ('retained-for-rollback')");
   const old = 'deepsonar-20000101-000000.sql.gz';

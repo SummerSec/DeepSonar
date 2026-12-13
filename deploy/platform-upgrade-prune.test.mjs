@@ -78,8 +78,9 @@ test('official backup PGDATABASE protects a zero-session generation even when st
   const compose = readFileSync(new URL('./docker-compose.prod.yml', import.meta.url), 'utf8');
   const backup = compose.split('\n  backup:')[1].split('\n  silo:')[0];
   assert.match(backup, /PGDATABASE: \$\{DEEPSONAR_DATABASE_NAME:-deepsonar\}/);
-  assert.match(backup, /pg_dump -h postgres --schema=public "\$\$@" --format=plain --compress=6/);
-  assert.match(backup, /WHERE n\.nspname = 'public'/);
+  assert.match(backup, /pg_dump -h postgres "\$\$@" --format=plain --compress=6/);
+  assert.match(backup, /WHERE nspname <> 'public'/);
+  assert.doesNotMatch(backup, /--schema=public/);
   const snapshot = pruneFixture();
   assert.equal(planGenerationPrune(snapshot).candidates.length, 1, 'fixture is otherwise eligible');
   const id = 'a'.repeat(64);
@@ -162,7 +163,7 @@ test('changed cluster, recovery refs or ownership between plan and apply prevent
   }
 });
 
-test('#1597 backup command scopes pg_dump to public schema and installed public extensions', {
+test('#1597 backup command excludes non-public schemas while keeping full-DB restore compatibility', {
   skip: process.platform === 'win32',
 }, () => {
   const yaml = createRequire(new URL('../apps/scheduler/package.json', import.meta.url))('yaml');
@@ -194,20 +195,26 @@ test('#1597 backup command scopes pg_dump to public schema and installed public 
       });
     };
 
-    // 1. With pg_trgm installed in public: includes --schema=public and --extension=pg_trgm.
-    const outWithExt = run('printf "pg_trgm\\n"');
-    assert.match(outWithExt, /\[backup\] done/);
+    // 1. With staging/private non-public schemas present: excludes every non-public schema
+    // without passing --schema=public (which emits conflicting CREATE SCHEMA public).
+    const outWithExcludes = run('printf "deepsonar_rebuild_src\\nprivate_stage\\n"');
+    assert.match(outWithExcludes, /\[backup\] done/);
     assert.deepEqual(
       readFileSync(argsFile, 'utf8').trim().split('\n'),
-      ['-h', 'postgres', '--schema=public', '--extension=pg_trgm', '--format=plain', '--compress=6'],
+      [
+        '-h', 'postgres',
+        '--exclude-schema=deepsonar_rebuild_src',
+        '--exclude-schema=private_stage',
+        '--format=plain', '--compress=6',
+      ],
     );
     assert.equal(readdirSync(outDir).filter(name => name.endsWith('.sql.gz')).length, 1);
 
-    // 2. With zero extensions in public: omits --extension cleanly without syntax/empty-arg error.
+    // 2. With only public schema present: omits --exclude-schema cleanly.
     run('exit 0');
     assert.deepEqual(
       readFileSync(argsFile, 'utf8').trim().split('\n'),
-      ['-h', 'postgres', '--schema=public', '--format=plain', '--compress=6'],
+      ['-h', 'postgres', '--format=plain', '--compress=6'],
     );
 
     // 3. When psql fails (e.g. role revoked): exits non-zero and cleans up temporary partial file.
