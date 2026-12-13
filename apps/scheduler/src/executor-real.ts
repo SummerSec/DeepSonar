@@ -33,6 +33,7 @@ import { completionRecoveryInstruction } from "./completion-recovery-instruction
 import { validateCompletionRecoveryDecision } from "./domains/job-attempt/recovery.js";
 import { buildGraphSnapshot, parseHubDecisionPayload, type GraphScope, type HubDecision } from "./graph.js";
 import { executeGraphQuery, seedGraphQueryProjectedIds } from "./graph-query.js";
+import { executeAgentListCoverageFrontier, executeAgentUpsertCoverageItems } from "./domains/coverage-frontier/runtime-bridge.js";
 import { readPersistedPlanObjective } from "./domains/plan-protocol/objective.js";
 import { parseFrozenFindingProtocol } from "./finding-protocol.js";
 import { listHubRuntimeImageCatalog } from "./runtime-images.js";
@@ -495,6 +496,7 @@ export async function ingestFactSemanticEvent(
       description,
       ...(fact.quantities && fact.quantities.length > 0 ? { quantities: fact.quantities } : {}),
       ...(fact.verification ? { verification: fact.verification } : {}),
+      ...(fact.preconditions ? { preconditions: fact.preconditions } : {}),
       ...(fact.artifact ? { artifact: fact.artifact } : {}),
     },
   }));
@@ -1665,6 +1667,17 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
         payload: context.input,
         liveProjectedIds: hubProjectedIds,
       }) };
+    }
+    if (operation === "list_coverage_frontier" || operation === "upsert_coverage_items") {
+      try {
+        const res = operation === "list_coverage_frontier"
+          ? await executeAgentListCoverageFrontier({ canvasId: context.canvasId ?? canvasId, rawPayload: context.input })
+          : await executeAgentUpsertCoverageItems({ jobId, attemptId, projectId: job.project_id as string, canvasId: context.canvasId ?? canvasId, eventId: context.eventId || randomUUID(), rawPayload: context.input });
+        return { accepted: true, operation, ...res };
+      } catch (error) {
+        if (error instanceof ControlInputError) throw controlInputRuntimeRejection(error);
+        throw error;
+      }
     }
     const eventType = CONTROL_SEMANTIC_EVENT_TYPES[operation as keyof typeof CONTROL_SEMANTIC_EVENT_TYPES];
     if (!eventType) throw new Error("unknown platform operation");

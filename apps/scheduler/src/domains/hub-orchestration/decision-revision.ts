@@ -43,12 +43,21 @@ export interface HubDecisionRevisionSnapshotRow {
   archived_at: Date | string | null;
 }
 
+export interface HubDecisionRevisionCoverageRow {
+  id: string;
+  item_key: string;
+  status: string;
+  evidence_fact_id: string | null;
+  updated_at: Date | string | null;
+}
+
 export interface HubDecisionRevisionState {
   jobs: readonly HubDecisionRevisionJobRow[];
   nodes: readonly HubDecisionRevisionNodeRow[];
   findings: readonly HubDecisionRevisionFindingRow[];
   humanRequests: readonly HubDecisionRevisionHumanRequestRow[];
   workspaceSnapshots: readonly HubDecisionRevisionSnapshotRow[];
+  coverageItems?: readonly HubDecisionRevisionCoverageRow[];
 }
 
 export type HubDecisionRevisionLookup = (
@@ -113,6 +122,15 @@ export function hubDecisionRevisionFromState(state: HubDecisionRevisionState): s
         isoOrEmpty(row.archived_at),
       ])
       .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    coverage_items: [...(state.coverageItems ?? [])]
+      .map((row) => [
+        String(row.id),
+        String(row.item_key),
+        String(row.status),
+        String(row.evidence_fact_id ?? ""),
+        isoOrEmpty(row.updated_at),
+      ])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
   };
   const digest = createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 16);
   return `hrev:${digest}`;
@@ -164,11 +182,18 @@ export async function computeHubDecisionRevision(
     WHERE canvas_id = ${canvasId}
     ORDER BY id ASC`;
 
+  const coverageItems = await tx<HubDecisionRevisionCoverageRow[]>`
+    SELECT id, item_key, status, evidence_fact_id, updated_at
+    FROM canvas_coverage_items
+    WHERE canvas_id = ${canvasId}
+    ORDER BY id ASC`;
+
   return hubDecisionRevisionFromState({
     jobs,
     nodes,
     findings,
     humanRequests,
     workspaceSnapshots,
+    coverageItems,
   });
 }

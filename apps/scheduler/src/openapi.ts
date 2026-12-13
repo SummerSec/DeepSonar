@@ -1221,6 +1221,26 @@ const OPS: Op[] = [
     query: { since: { type: "string", pattern: "^[0-9]+$" } },
     requiredQuery: ["since"],
   },
+  {
+    method: "get",
+    path: "/canvases/{id}/coverage",
+    summary: "分页查询画布覆盖前沿定列条目与五态统计（#1579）",
+    description:
+      "按 Canvas 分页读取 canvas_coverage_items（支持 status 与 surface_kind 筛选）及全画布五态汇总计数（untested/in_progress/tested/blocked/ruled_out）。只作覆盖视图，不替代 Verify 与 goal_review。",
+    scope: "tasks:read",
+    tags: ["Tasks"],
+    query: {
+      status: { type: "string", enum: ["untested", "in_progress", "tested", "blocked", "ruled_out"] },
+      surface_kind: { type: "string", enum: ["endpoint", "module", "boundary", "role_matrix", "asset", "other"] },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+      offset: { type: "integer", minimum: 0, maximum: 10000 },
+    },
+    responses: {
+      "200": { description: "覆盖前沿分页条目与五态统计" },
+      "400": { description: "查询参数非法" },
+      "404": { description: "画布不存在" },
+    },
+  },
   { method: "get", path: "/canvases/{id}/nodes/{nodeId}", summary: "画布节点 L1 详情", scope: "tasks:read", tags: ["Tasks"] },
   {
     method: "get",
