@@ -134,75 +134,75 @@ export function SplitPane({
     }
   };
 
-  if (!secondary) {
-    return <div ref={containerRef} className={className}>{primary}</div>;
-  }
-
-  if (stacked) {
-    return (
-      <div ref={containerRef} className={`ds-split-pane is-stacked${className ? ` ${className}` : ""}`}>
-        <div className="ds-split-primary">{primary}</div>
-        <div className="ds-split-secondary">{secondary}</div>
-      </div>
-    );
-  }
-
+  const showSplit = Boolean(secondary) && !stacked;
   const rounded = Math.round(ratio);
 
   return (
     <div className={`flex min-h-0 min-w-0 flex-col gap-2${className ? ` ${className}` : ""}`}>
-      <div className="flex items-center justify-end gap-2">
-        <span className="font-mono text-[10px] text-[var(--muted)]">{isVertical ? "上下比例" : "分屏比例"}</span>
-        <div className="ds-split-snap-bar" role="group" aria-label={isVertical ? "快捷上下分屏比例" : "快捷分屏比例"}>
-          {SNAP_POINTS.map((point) => (
-            <button
-              key={point}
-              type="button"
-              onClick={() => setRatio(point)}
-              className={`ds-split-snap-btn${Math.abs(rounded - point) <= 1 ? " is-active" : ""}`}
-            >
-              {point}/{100 - point}
-            </button>
-          ))}
+      {showSplit ? (
+        <div className="flex items-center justify-end gap-2">
+          <span className="font-mono text-[10px] text-[var(--muted)]">{isVertical ? "上下比例" : "分屏比例"}</span>
+          <div className="ds-split-snap-bar" role="group" aria-label={isVertical ? "快捷上下分屏比例" : "快捷分屏比例"}>
+            {SNAP_POINTS.map((point) => (
+              <button
+                key={point}
+                type="button"
+                onClick={() => setRatio(point)}
+                className={`ds-split-snap-btn${Math.abs(rounded - point) <= 1 ? " is-active" : ""}`}
+              >
+                {point}/{100 - point}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      ) : null}
       <div
         ref={containerRef}
-        className={`ds-split-pane${isVertical ? " is-vertical" : " flex-1"}`}
+        className={
+          !secondary
+            ? "min-w-0"
+            : stacked
+              ? "ds-split-pane is-stacked"
+              : `ds-split-pane${isVertical ? " is-vertical" : " flex-1"}`
+        }
         style={
-          isVertical
-            ? { gridTemplateRows: `minmax(150px, ${ratio}fr) 14px minmax(220px, ${100 - ratio}fr)` }
-            : { gridTemplateColumns: `minmax(0, ${ratio}fr) 14px minmax(0, ${100 - ratio}fr)` }
+          showSplit
+            ? isVertical
+              ? { gridTemplateRows: `minmax(150px, ${ratio}fr) 14px minmax(220px, ${100 - ratio}fr)` }
+              : { gridTemplateColumns: `minmax(0, ${ratio}fr) 14px minmax(0, ${100 - ratio}fr)` }
+            : undefined
         }
       >
         <div className="ds-split-primary">{primary}</div>
-        <div
-          role="separator"
-          tabIndex={0}
-          aria-orientation={isVertical ? "horizontal" : "vertical"}
-          aria-label={dividerLabel}
-          aria-valuemin={MIN_RATIO}
-          aria-valuemax={MAX_RATIO}
-          aria-valuenow={rounded}
-          title={isVertical
-            ? "上下拖拽调整列表与报文高度（支持 30 / 50 / 70 磁吸，双击重置为 50/50）"
-            : "拖拽调整分屏比例（支持 30 / 50 / 70 磁吸，双击重置为 50/50）"}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={stopDrag}
-          onPointerCancel={stopDrag}
-          onDoubleClick={() => setRatio(50)}
-          onKeyDown={onKeyDown}
-          className={`ds-split-divider${isVertical ? " is-horizontal" : ""}${dragging ? " is-dragging" : ""}`}
-        >
-          <span className="ds-split-grip" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </span>
-          {dragging && <span className="ds-split-readout">{rounded}%</span>}
-        </div>
-        <div className="ds-split-secondary">{secondary}</div>
+        {showSplit ? (
+          <div
+            role="separator"
+            tabIndex={0}
+            aria-orientation={isVertical ? "horizontal" : "vertical"}
+            aria-label={dividerLabel}
+            aria-valuemin={MIN_RATIO}
+            aria-valuemax={MAX_RATIO}
+            aria-valuenow={rounded}
+            title={isVertical
+              ? "上下拖拽调整列表与报文高度（支持 30 / 50 / 70 磁吸，双击重置为 50/50）"
+              : "拖拽调整分屏比例（支持 30 / 50 / 70 磁吸，双击重置为 50/50）"}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={stopDrag}
+            onPointerCancel={stopDrag}
+            onDoubleClick={() => setRatio(50)}
+            onKeyDown={onKeyDown}
+            className={`ds-split-divider${isVertical ? " is-horizontal" : ""}${dragging ? " is-dragging" : ""}`}
+          >
+            <span className="ds-split-grip" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            {dragging && <span className="ds-split-readout">{rounded}%</span>}
+          </div>
+        ) : null}
+        {secondary ? <div className="ds-split-secondary">{secondary}</div> : null}
       </div>
     </div>
   );

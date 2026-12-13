@@ -267,7 +267,13 @@ export function ProjectKnowledgePage() {
   // 从正文返回目录只恢复一次：同一条目留在刷新结果里时，后续列表更新不得再把焦点抢回条目。
   const returnIntent = useRef(false);
   useLayoutEffect(() => {
-    if (selectedId) { returnIntent.current = true; return; }
+    if (selectedId) {
+      if (!returnIntent.current && scrollerRef.current) {
+        scrollerRef.current.scrollTop = 0;
+      }
+      returnIntent.current = true;
+      return;
+    }
     if (!returnIntent.current || !seenId) return;
     const row = seenRow.current;
     if (!row) { if (!listLoading) returnIntent.current = false; return; }
