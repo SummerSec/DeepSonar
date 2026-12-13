@@ -15,7 +15,8 @@
 1. Hub 提交 `submit_hub_decision` 携带 `expected_revision`。
 2. Scheduler 在 `preflight` 与最终 `apply` 事务中均校验 `expected_revision === current_revision`。
 3. 不一致时返回 `error_code = hub_decision_revision_conflict`、`retryable = true`、`repair.category = model_correctable`，并在已授权 `graph_query` 时返回 `repair.current_state_ref` 与 `details.current_revision`。
-4. Hub 在同一会话内重新调用 `graph_query`（如 `{"kind":"overview"}`），确认新到达的 Worker 结果、Finding 或人工答复后调整决策，携带新 `expected_revision` 和新的 `Idempotency-Key` 重提。
+4. Hub 在同一会话内重新调用 `graph_query`（例如携带已知水位调用 `{"kind":"delta","since_revision":"<rev>"}` 或调用 `{"kind":"overview"}`），确认新到达的 Worker 结果、Finding 或人工答复后调整决策，携带新 `expected_revision` 和新的 `Idempotency-Key` 重提。
+5. 若增量读取因保留窗口回滚或水位超前返回 `graph_query_cursor_gap`，先调用 `{"kind":"overview"}` 或 `{"kind":"index"}` 同步最新全貌，再以返回的 `canvas_revision` / `upper_revision` 继续增量读取。
 
 ## 统一收口门检查项
 

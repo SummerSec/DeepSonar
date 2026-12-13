@@ -321,7 +321,7 @@ pending → claimed → provisioning → running → succeeded
 
 ## 9. 读图、事件与证据
 
-- **按需与分层读图**：`buildGraphSnapshot` 按 `GraphScope`（`hub`/`agent`/`verify`/`report`）生成有字符预算的 YAML（Job 节点不入 YAML；Verify scope 隐藏 maker title/summary/severity）；Hub 可按需调用有预算、有 scope 的 `graph_query`。
+- **按需与分层读图**：`buildGraphSnapshot` 按 `GraphScope`（`hub`/`agent`/`verify`/`report`）生成有字符预算的确定性 YAML（Job 节点不入 YAML；Verify scope 隐藏 maker title/summary/severity；规范化 JSON 键序与确定性排序并暴露 `canvas_revision`）；Hub/Worker 可按需调用有预算、有 scope 的 `graph_query`（含 `kind="delta"` + `since_revision` 增量新息查询，越界返回可修正 `graph_query_cursor_gap`）；Hub 提示词按静态前缀置顶、动态画布置底分离组装，并在 `/dashboard/usage?canvas_id=` 中提供 `task_context_trend` 只读趋势。
 - **语义事件 vs 过程流（#388）**：`events` 是唯一可触发控制副作用的账本；原始过程流写本机 evidence NDJSON/manifest，确认点为 `JobEvidenceWriter.appendNormalized` 落盘完成（排序/去重键 `attempt_id:seq`）；`stream-bus` 仅进程内实时投递。跨副本无共享 `BLOB_DIR` 时明确 `visibility=unavailable` / WS `4415`。
 - **广播账本与 Session 查看器**：`canvas_broadcasts` 记录 `planned`/`injected`/`failed`/`unknown`；`injected` 仅证明写入 CLI 输入通道，ACK 必须来自显式受治理 operation。Session 查看器按 CLI 方言解析并保留原始归档下载；Session usage 与 Gateway `job_usage_ledger` 为独立口径，互不冒充。
 - **人工消息、可行动请求与断点续做（#1011 / #1012 / #1074 / #1180 / #1182 / #1223）**：

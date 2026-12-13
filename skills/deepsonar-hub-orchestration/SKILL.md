@@ -9,7 +9,8 @@ description: 指导 Hub Agent 按 DeepSonar 已落地控制面原语做自治指
 
 ## 1. 先读图，再决策（语义乐观锁）
 
-- 提交 `submit_hub_decision` 前，先调用 `graph_query`（如 `{"kind":"overview"}`）读取当前画布状态、`referable_ids` 与 `hub_decision_revision`（格式 `hrev:<16-hex>`）。
+- 提交 `submit_hub_decision` 前，先调用 `graph_query`（如 `{"kind":"overview"}`）读取当前画布状态、`canvas_revision`、`referable_ids` 与 `hub_decision_revision`（格式 `hrev:<16-hex>`）。
+- 已有 `canvas_revision` 水位且仅需跟进增量进展时，优先调用 `graph_query({"kind":"delta","since_revision":"<rev>"})` 只读增量新息；遇到 `graph_query_cursor_gap` 时回退 `overview`/`index` 重新同步并更新水位。
 - 仅使用 `graph_query` 返回的 canonical UUID 作为 `from` 引用；禁止拼接别名、占位符或猜测 UUID。
 - 在 `submit_hub_decision` 中携带 `expected_revision`（等于刚读取到的 `hub_decision_revision`）。
 - 收到 `hub_decision_revision_conflict` 时，不立即结束任务或转人工：在当前会话内向 `repair.current_state_ref` 发起 `graph_query` 读取最新状态与新 `hub_decision_revision`，重新评估决策后使用新的 `Idempotency-Key` 与新 `expected_revision` 重提。
