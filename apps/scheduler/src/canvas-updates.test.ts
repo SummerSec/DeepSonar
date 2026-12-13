@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deliverCanvasMessage } from "./canvas-updates.js";
+import { deliverCanvasMessage, formatCanvasBroadcastMessage } from "./canvas-updates.js";
 
 test("Canvas 投递只在 send 成功后提交 injected", async () => {
   const order: string[] = [];
@@ -35,4 +35,54 @@ test("Canvas 发送失败时不写 injected 并进入 unknown", async () => {
   });
   assert.equal(status, "unknown");
   assert.deepEqual(order, ["send", "unknown"]);
+});
+
+test("跨角色画布广播显式标注 source_role 并区分线索交接与同角色去重", () => {
+  const message = formatCanvasBroadcastMessage({
+    nodeId: "node-1",
+    nodeType: "fact",
+    title: "新入口 workflow.tesla.cn",
+    sourceJobId: "job-explore",
+    sourceRole: "explore",
+    targetRole: "audit",
+    createdAt: "2026-12-13T05:51:16.000Z",
+    preview: '{"description":"Spring Boot"}',
+  });
+  assert.match(message, /^\[DeepSonar 画布增量通知\]/);
+  assert.match(message, /同一任务的 explore Worker 刚提交了一条新的 fact/);
+  assert.match(message, /来源角色（explore）与你当前角色（audit）不同/);
+  assert.match(message, /不代表你的职责已由对方覆盖/);
+  assert.match(message, /\nsource_role: explore\n/);
+  assert.match(message, /\nsource_job_id: job-explore\n/);
+});
+
+test("同角色或缺少角色时画布广播保持去重提示并清理控制字符", () => {
+  const sameRole = formatCanvasBroadcastMessage({
+    nodeId: "node-2",
+    nodeType: "finding",
+    title: "SQLi",
+    sourceJobId: "job-audit-1",
+    sourceRole: "audit",
+    targetRole: "audit",
+    createdAt: "2026-12-13T05:52:00.000Z",
+    preview: "{}",
+  });
+  assert.match(sameRole, /同一任务的 audit Worker 刚提交了一条新的 finding/);
+  assert.match(sameRole, /避免重复上报。/);
+  assert.doesNotMatch(sameRole, /来源角色（audit）与你当前角色/);
+  assert.match(sameRole, /\nsource_role: audit\n/);
+
+  const unknownRole = formatCanvasBroadcastMessage({
+    nodeId: "node-3",
+    nodeType: "fact",
+    title: "标题\n换行",
+    sourceJobId: "job-x",
+    sourceRole: null,
+    targetRole: "audit",
+    createdAt: "2026-12-13T05:53:00.000Z",
+    preview: "{}",
+  });
+  assert.match(unknownRole, /同一任务的 其他 Worker 刚提交了一条新的 fact/);
+  assert.match(unknownRole, /\ntitle: 标题 换行\n/);
+  assert.match(unknownRole, /\nsource_role: 未知\n/);
 });

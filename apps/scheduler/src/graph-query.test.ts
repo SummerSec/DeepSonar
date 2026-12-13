@@ -12,7 +12,7 @@ import {
   toMcpToolInputSchema,
 } from "@deepsonar/shared-types";
 import type { PlanObjective } from "@deepsonar/shared-types";
-import { parseHubDecisionPayload } from "./graph.js";
+import { normalizeCanvasSourceRole, parseHubDecisionPayload } from "./graph.js";
 import {
   executeGraphQuery,
   GRAPH_QUERY_MAX_RESPONSE_BYTES,
@@ -73,6 +73,7 @@ function node(input: {
   status?: string | null;
   body?: Record<string, unknown>;
   verification_status?: string | null;
+  source_role?: string | null;
   created_at?: string;
 }) {
   return {
@@ -83,6 +84,7 @@ function node(input: {
     status: input.status ?? "open",
     verification_status: input.verification_status ?? null,
     job_id: null,
+    ...(input.source_role !== undefined ? { source_role: input.source_role } : {}),
     created_at: input.created_at ?? "2026-01-01T00:00:00.000Z",
   };
 }
@@ -585,4 +587,64 @@ test("#1543 graph_query exposes hub_decision_revision and accounts its bytes in 
     maxBytes: 10_000,
   });
   assert.equal(objResult.hub_decision_revision, undefined);
+});
+
+test("Fact 节点在 index 与 node 投影中保留来源角色以区分 explore 与 audit", async () => {
+  assert.equal(normalizeCanvasSourceRole("verify_finding"), "verify");
+  assert.equal(normalizeCanvasSourceRole("  explore\r\n "), "explore");
+  assert.equal(normalizeCanvasSourceRole("   "), null);
+
+  const exploreFact = node({
+    id: id(201),
+    type: "fact",
+    title: "explore 资产收敛",
+    source_role: "explore",
+    body: { description: "只做被动资产侦察" },
+  });
+  const auditFact = node({
+    id: id(202),
+    type: "fact",
+    title: "audit 深挖观察",
+    source_role: "audit",
+    body: { description: "接口鉴权边界测试" },
+  });
+  const unattributedFact = node({
+    id: id(203),
+    type: "fact",
+    title: "无来源角色事实",
+    source_role: null,
+    body: { description: "历史或系统节点" },
+  });
+
+  const indexProjection = projectNodeIndex([exploreFact, auditFact, unattributedFact], { node_type: "fact", limit: 10 });
+  const indexItems = indexProjection.items as Array<Record<string, unknown>>;
+  assert.equal(indexItems[0]?.source_role, "explore");
+  assert.equal(indexItems[1]?.source_role, "audit");
+  assert.equal(Object.hasOwn(indexItems[2]!, "source_role"), false);
+
+  const bodyProjection = projectNodeBody([exploreFact, auditFact, unattributedFact], [], [exploreFact.id, auditFact.id, unattributedFact.id]);
+  const bodyItems = bodyProjection.items as Array<Record<string, unknown>>;
+  assert.equal(bodyItems[0]?.source_role, "explore");
+  assert.equal(bodyItems[1]?.source_role, "audit");
+  assert.equal(Object.hasOwn(bodyItems[2]!, "source_role"), false);
+
+  const graph = fixtureGraph();
+  graph.nodes.push(exploreFact, auditFact);
+  const store = memoryStore(graph);
+  const indexResult = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "index", node_type: "fact", limit: 20 },
+    store,
+  });
+  const byId = new Map((indexResult.items as Array<Record<string, unknown>>).map((item) => [String(item.id), item]));
+  assert.equal(byId.get(exploreFact.id)?.source_role, "explore");
+  assert.equal(byId.get(auditFact.id)?.source_role, "audit");
+
+  const graphSource = readFileSync(new URL("./graph.ts", import.meta.url), "utf8");
+  const graphQuerySource = readFileSync(new URL("./graph-query.ts", import.meta.url), "utf8");
+  assert.match(graphSource, /agent_snapshot_json->>'name'.*AS source_role/);
+  assert.match(graphQuerySource, /agent_snapshot_json->>'name'.*AS source_role/);
+  assert.doesNotMatch(graphSource, /SELECT[\s\S]*agent_snapshot_json\s+AS/);
+  assert.doesNotMatch(graphQuerySource, /SELECT[\s\S]*agent_snapshot_json\s+AS/);
 });

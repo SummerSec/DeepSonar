@@ -17,6 +17,7 @@ import { taskInputSha256 } from "./domains/plan-protocol/task-input.js";
 import {
   humanHintProjection,
   idsMentionedInText,
+  normalizeCanvasSourceRole,
   planObjectiveReadHandle,
   projectVerifyFinding,
   projectedQuantities,
@@ -91,6 +92,7 @@ type CanvasNode = {
   status: string | null;
   verification_status: string | null;
   job_id: string | null;
+  source_role?: string | null;
   created_at: Date | string;
 };
 
@@ -201,9 +203,12 @@ export async function loadCanvasGraph(canvasId: string): Promise<CanvasGraph> {
   const [canvas] = await sql`
     SELECT title, target_json FROM canvases WHERE id = ${canvasId}`;
   const nodes = (await sql`
-    SELECT id, node_type, title, body_json, status, verification_status, job_id, created_at
-    FROM canvas_nodes WHERE canvas_id = ${canvasId}
-    ORDER BY created_at, id`) as CanvasNode[];
+    SELECT n.id, n.node_type, n.title, n.body_json, n.status, n.verification_status, n.job_id, n.created_at,
+           COALESCE(NULLIF(BTRIM(j.agent_snapshot_json->>'name'), ''), NULLIF(BTRIM(j.type), '')) AS source_role
+    FROM canvas_nodes n
+    LEFT JOIN jobs j ON j.id = n.job_id
+    WHERE n.canvas_id = ${canvasId}
+    ORDER BY n.created_at, n.id`) as CanvasNode[];
   const edges = (await sql`
     SELECT from_node_id, to_node_id, edge_type
     FROM canvas_edges WHERE canvas_id = ${canvasId}`) as CanvasEdge[];
@@ -255,7 +260,6 @@ export async function loadCanvasGraph(canvasId: string): Promise<CanvasGraph> {
     target,
     promptTarget: taskTargetForPrompt(target),
     nodes: nodes.map((node) => ({
-      ...node,
       id: String(node.id),
       node_type: String(node.node_type),
       title: String(node.title ?? ""),
@@ -263,6 +267,8 @@ export async function loadCanvasGraph(canvasId: string): Promise<CanvasGraph> {
       status: node.status == null ? null : String(node.status),
       verification_status: node.verification_status == null ? null : String(node.verification_status),
       job_id: node.job_id == null ? null : String(node.job_id),
+      source_role: normalizeCanvasSourceRole(node.source_role),
+      created_at: node.created_at,
     })),
     edges: edges.map((edge) => ({
       from_node_id: String(edge.from_node_id),
@@ -358,13 +364,17 @@ export function projectNodeIndex(
   const limit = Math.min(options.limit, GRAPH_QUERY_LIMITS.index);
   const page = filtered.slice(0, limit);
   const omittedCount = Math.max(0, filtered.length - page.length);
-  const items = page.map((node) => ({
-    id: node.id,
-    type: node.node_type,
-    status: node.status,
-    created_at: createdAtIso(node.created_at),
-    title: short(node.title, 56),
-  }));
+  const items = page.map((node) => {
+    const sourceRole = normalizeCanvasSourceRole(node.source_role);
+    return {
+      id: node.id,
+      type: node.node_type,
+      status: node.status,
+      ...(sourceRole ? { source_role: sourceRole } : {}),
+      created_at: createdAtIso(node.created_at),
+      title: short(node.title, 56),
+    };
+  });
   return {
     items,
     truncated: omittedCount > 0,
@@ -394,11 +404,13 @@ export function projectNodeBody(
     }
     const finding = findingByNode.get(node.id);
     const body = node.body_json;
+    const sourceRole = normalizeCanvasSourceRole(node.source_role);
     const projected = stripSecrets({
       id: node.id,
       node_type: node.node_type,
       title: short(node.title, 160),
       status: node.status,
+      ...(sourceRole ? { source_role: sourceRole } : {}),
       ...(factTrustStatus(node) ? { verification_status: factTrustStatus(node) } : {}),
       summary: short(body.description ?? body.summary ?? finding?.summary, 420),
       location: short(body.location ?? finding?.location, 140),
