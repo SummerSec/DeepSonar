@@ -1,0 +1,152 @@
+/**
+ * DeepSonar-Vulnology 形式化验证结论的只读报告投影（#1581）。
+ * - 仅投影冻结的 `verification_state.vulnology` 或验证轮次快照中的 `vulnology` 审计记录；
+ * - 绝不改写 Finding 的 `verify_status` 或人工 `disposition`；
+ * - 明确区分条件可靠性（给定前提下 Lean 4 推导成立）与独立技术 Verify。
+ */
+
+export type VulnologyReportSource = {
+  path: string;
+  sha256: string;
+  start_byte: number;
+  end_byte: number;
+  byte_count: number;
+};
+
+export type VulnologyReportSummary = {
+  status: string;
+  mode: "advisory" | "enforce";
+  formal_verified: boolean;
+  blocking: boolean;
+  rule: string | null;
+  verdict: string | null;
+  lifted_parents: string[];
+  failed_gates: string[];
+  axioms: string[];
+  verified_sources: VulnologyReportSource[];
+  elapsed_ms: number | null;
+  reason: string | null;
+  correction_hint: string | null;
+};
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function stringList(value: unknown, limit = 32): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    .map((entry) => entry.trim())
+    .slice(0, limit);
+}
+
+function normalizeSources(value: unknown, limit = 16): VulnologyReportSource[] {
+  if (!Array.isArray(value)) return [];
+  const out: VulnologyReportSource[] = [];
+  for (const item of value) {
+    if (out.length >= limit) break;
+    const rec = asRecord(item);
+    if (!rec || typeof rec.path !== "string" || typeof rec.sha256 !== "string") continue;
+    out.push({
+      path: rec.path,
+      sha256: rec.sha256,
+      start_byte: Number.isFinite(Number(rec.start_byte)) ? Number(rec.start_byte) : 0,
+      end_byte: Number.isFinite(Number(rec.end_byte)) ? Number(rec.end_byte) : 0,
+      byte_count: Number.isFinite(Number(rec.byte_count)) ? Number(rec.byte_count) : 0,
+    });
+  }
+  return out;
+}
+
+/** 从 Finding `verification_state` 或验证轮次快照提取结构化 Vulnology 摘要。 */
+export function extractVulnologyReportSummary(
+  verificationState: unknown,
+  snapshot?: unknown,
+): VulnologyReportSummary | null {
+  const stateRec = asRecord(verificationState);
+  const snapRec = asRecord(snapshot);
+  const raw = asRecord(stateRec?.vulnology) ?? asRecord(snapRec?.vulnology);
+  if (!raw) return null;
+  const status = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim() : "unknown";
+  if (status === "disabled") return null;
+  return {
+    status,
+    mode: raw.mode === "enforce" ? "enforce" : "advisory",
+    formal_verified: raw.formal_verified === true,
+    blocking: raw.blocking === true,
+    rule: typeof raw.rule === "string" && raw.rule.trim() ? raw.rule.trim() : null,
+    verdict: typeof raw.verdict === "string" && raw.verdict.trim() ? raw.verdict.trim() : null,
+    lifted_parents: stringList(raw.lifted_parents),
+    failed_gates: stringList(raw.failed_gates),
+    axioms: stringList(raw.axioms),
+    verified_sources: normalizeSources(raw.verified_sources),
+    elapsed_ms: typeof raw.elapsed_ms === "number" && Number.isFinite(raw.elapsed_ms) ? raw.elapsed_ms : null,
+    reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : null,
+    correction_hint:
+      typeof raw.correction_hint === "string" && raw.correction_hint.trim()
+        ? raw.correction_hint.trim()
+        : null,
+  };
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  proved: "已形式化证成（proved）",
+  safe: "规则判定安全（safe）",
+  rejected: "前提或门禁未通过（rejected）",
+  skipped_no_request: "未提交结构化证明请求（skipped_no_request）",
+  unavailable: "平台形式化验证器暂不可用（unavailable）",
+};
+
+/** 渲染单条 Finding 的形式化验证只读章节（无记录时返回空数组）。 */
+export function renderVulnologyReportLines(summary: VulnologyReportSummary | null | undefined): string[] {
+  if (!summary) return [];
+  const label = STATUS_LABEL[summary.status] ?? summary.status;
+  const modeLabel = summary.mode === "enforce" ? "强制硬门（enforce）" : "观察兼容（advisory）";
+  const lines = [
+    "## Formal verification (DeepSonar-Vulnology / Lean 4)",
+    "",
+    `- Status: ${label}`,
+    `- Mode: ${modeLabel}${summary.blocking ? " · blocking" : ""}`,
+  ];
+  if (summary.rule) lines.push(`- Rule: \`${summary.rule}\``);
+  if (summary.lifted_parents.length > 0) {
+    lines.push(`- Lifted parents: ${summary.lifted_parents.map((p) => `\`${p}\``).join(", ")}`);
+  }
+  if (summary.axioms.length > 0) {
+    lines.push(`- Axioms: ${summary.axioms.map((a) => `\`${a}\``).join(", ")}`);
+  }
+  if (summary.elapsed_ms !== null) {
+    lines.push(`- Kernel elapsed: ${summary.elapsed_ms} ms`);
+  }
+  if (summary.failed_gates.length > 0) {
+    lines.push(`- Failed gates: ${summary.failed_gates.map((g) => `\`${g}\``).join(", ")}`);
+  }
+  if (summary.verified_sources.length > 0) {
+    lines.push("- Verified source anchors:");
+    for (const src of summary.verified_sources) {
+      lines.push(
+        `  - \`${src.path}\` (bytes ${src.start_byte}..${src.end_byte}, ${src.byte_count} B, sha256 \`${src.sha256}\`)`,
+      );
+    }
+  }
+  if (summary.reason) lines.push(`- Detail: ${summary.reason}`);
+  if (summary.correction_hint) lines.push(`- Guidance: ${summary.correction_hint}`);
+  lines.push(
+    "- Scope boundary: Lean 4 核验仅担保给定证据前提下的条件可靠性，不替代动态复现、独立 Verify 或人工处置。",
+  );
+  return lines;
+}
+
+/** 若报告正文未包含形式化验证区块且冻结输入存在记录，则追加只读可信摘要。 */
+export function attachVulnologyToFindingMarkdown(
+  markdown: string,
+  summary: VulnologyReportSummary | null | undefined,
+): string {
+  if (!summary) return markdown;
+  if (markdown.includes("## Formal verification (DeepSonar-Vulnology / Lean 4)")) return markdown;
+  const block = renderVulnologyReportLines(summary).join("\n");
+  return block ? `${markdown.trimEnd()}\n\n${block}` : markdown;
+}

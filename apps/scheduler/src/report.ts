@@ -100,6 +100,8 @@ async function reconcileTerminalFindingReportJob(
   return true;
 }
 
+import { attachVulnologyToFindingMarkdown, extractVulnologyReportSummary, renderVulnologyReportLines, type VulnologyReportSummary } from "./vulnology-report-projection.js";
+
 export interface ReportInputFinding {
   id: string;
   title: string;
@@ -120,6 +122,7 @@ export interface ReportInputFinding {
     eligibility: "below_min_verify_severity";
     min_verify_severity: string | null;
   } | null;
+  formal_verification?: VulnologyReportSummary | null;
   quantities?: QuantityAnchor[];
 }
 
@@ -208,6 +211,7 @@ export interface FindingReportInput {
     verify_status: "confirmed";
     source_job_id: string;
     details: Record<string, unknown>;
+    formal_verification?: VulnologyReportSummary | null;
     quantities?: QuantityAnchor[];
   };
   verification_rounds: Array<{
@@ -447,6 +451,7 @@ export async function buildReportInput(canvasId: string, db: typeof sql = sql): 
       test_evidence: snap.test ?? [],
       limitations: [],
       verification_policy: verificationPolicy,
+      formal_verification: extractVulnologyReportSummary(verificationState, snap),
     });
   }
 
@@ -604,6 +609,10 @@ export async function buildFindingReportInput(
       verify_status: "confirmed",
       source_job_id: String(finding.job_id),
       details: allowlistedFindingDetails(finding.raw_json),
+      formal_verification: extractVulnologyReportSummary(
+        ((finding.raw_json ?? {}) as Record<string, unknown>).verification_state,
+        snapshot,
+      ),
       quantities: parseDeclaredQuantities((finding.raw_json as { quantities?: unknown } | null)?.quantities),
     },
     verification_rounds: rounds.map((round) => ({
@@ -944,6 +953,7 @@ export function finalizeFindingReportMarkdown(
     usedDefault = "numeric";
     numeric = checkReportNumericFidelity(declared, { markdown });
   }
+  markdown = attachVulnologyToFindingMarkdown(markdown, input.finding.formal_verification);
   return { markdown, numeric, usedDefault };
 }
 
@@ -987,6 +997,8 @@ function defaultFindingMarkdown(input: FindingReportInput): string {
   if (Object.keys(f.details).length > 0) {
     lines.push("", "## Structured details", "", "```json", JSON.stringify(f.details, null, 2), "```");
   }
+  const vulnologyLines = renderVulnologyReportLines(f.formal_verification);
+  if (vulnologyLines.length > 0) lines.push("", ...vulnologyLines);
   lines.push("", "---", `_Frozen at ${input.frozen_at}; this report does not change Finding state._`);
   return lines.join("\n");
 }
