@@ -43,7 +43,13 @@ test('candidate rejection leaves the backup volume intact; active repair publish
   assert.ok(ready);
   sql('postgres', "CREATE ROLE backup_reader LOGIN PASSWORD '" + password + "'");
   sql('postgres', 'CREATE DATABASE candidate OWNER backup_reader');
+  // #1597: mirror real schema-rebuild.ts (recreated public + pg_trgm + admin-owned
+  // deepsonar_rebuild_src with zero runtime-role grants).
+  sql('candidate', "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO backup_reader");
   sql('candidate', "SET ROLE backup_reader; CREATE TABLE marker(value text); INSERT INTO marker VALUES ('candidate')");
+  sql('candidate', "CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE INDEX marker_value_trgm ON public.marker USING gin (value gin_trgm_ops)");
+  sql('candidate', "CREATE SCHEMA deepsonar_rebuild_src; REVOKE ALL ON SCHEMA deepsonar_rebuild_src FROM PUBLIC; CREATE TABLE deepsonar_rebuild_src.legacy_snapshot(value text); INSERT INTO deepsonar_rebuild_src.legacy_snapshot VALUES ('retained-for-rollback')");
+  sql('candidate', 'CREATE SCHEMA "Mixed Case*Schema"; REVOKE ALL ON SCHEMA "Mixed Case*Schema" FROM PUBLIC; CREATE TABLE "Mixed Case*Schema".secret(value text); INSERT INTO "Mixed Case*Schema".secret VALUES (\'isolated-schema\')');
   const old = 'deepsonar-20000101-000000.sql.gz';
   sql('postgres', "CREATE ROLE backup_old LOGIN PASSWORD '" + password + "'");
   sql('postgres', 'CREATE DATABASE old_generation OWNER backup_old');
@@ -113,6 +119,12 @@ test('candidate rejection leaves the backup volume intact; active repair publish
   sql('postgres','CREATE DATABASE restored');
   pg('sh', '-ec', 'set -o pipefail; gzip -dc "/inspect/$1" | psql -Xq -v ON_ERROR_STOP=1 -U postgres -d restored', 'restore', archive);
   assert.equal(sql('restored','SELECT value FROM marker'), 'active-generation');
+  assert.equal(sql('restored',"SELECT extname FROM pg_extension WHERE extname = 'pg_trgm'"), 'pg_trgm');
+  assert.equal(sql('restored',"SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'marker_value_trgm'"), 'marker_value_trgm');
+  assert.equal(sql('restored',"SELECT COALESCE(to_regnamespace('deepsonar_rebuild_src')::text, '')"), '');
+  assert.equal(sql('restored','SELECT COALESCE(to_regnamespace(\'"Mixed Case*Schema"\')::text, \'\')'), '');
+  assert.equal(sql('candidate',"SELECT value FROM deepsonar_rebuild_src.legacy_snapshot"), 'retained-for-rollback');
+  assert.equal(sql('candidate','SELECT value FROM "Mixed Case*Schema".secret'), 'isolated-schema');
   // pg_dump fails after role revocation. A freshly aged sentinel must survive this attempt.
   sql('postgres','ALTER ROLE backup_reader NOLOGIN');
   pg('touch', '-t', '200001010000', '/inspect/' + old);

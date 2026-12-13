@@ -39,6 +39,10 @@ import {
   compareExistingTrafficRecord,
 } from "./ingest-idempotency.js";
 import {
+  normalizeScopeIdList,
+  resolveTrafficScope,
+} from "./scope-facets.js";
+import {
   defaultTrafficAuditPolicy,
   freezeTrafficAuditPolicyForProject,
   type TrafficEvidenceSummary,
@@ -342,6 +346,49 @@ test("#1567 missing project traffic audit policy stays fail-closed and explicit 
     CreateProjectTrafficAuditSchema.safeParse({ enabled: true, extra: 1 }).success,
     false,
   );
+});
+
+test("traffic scope resolver merges single and multi IDs while preserving actor and route isolation", () => {
+  assert.deepEqual(normalizeScopeIdList(" a ", ["a", "b", " ", "b"]), ["a", "b"]);
+  assert.equal(normalizeScopeIdList("", []), null);
+
+  // Global actor can combine multiple projects, canvases, jobs, and attempts
+  const globalResolved = resolveTrafficScope({
+    projectIds: ["p1", "p2"],
+    canvasIds: ["c1", "c2"],
+    jobId: "j1",
+    jobIds: ["j1", "j2"],
+    attemptIds: ["a1"],
+  });
+  assert.equal(globalResolved.baseProjectIds, null);
+  assert.deepEqual(globalResolved.projectIds, ["p1", "p2"]);
+  assert.deepEqual(globalResolved.canvasIds, ["c1", "c2"]);
+  assert.deepEqual(globalResolved.jobIds, ["j1", "j2"]);
+  assert.deepEqual(globalResolved.attemptIds, ["a1"]);
+
+  // Project-scoped actor cannot widen beyond its own project
+  const scopedActor = resolveTrafficScope({
+    actorProjectId: "p-actor",
+    projectIds: ["p1", "p2"],
+    canvasIds: ["c1"],
+  });
+  assert.deepEqual(scopedActor.baseProjectIds, ["p-actor"]);
+  assert.deepEqual(scopedActor.projectIds, ["p-actor"]);
+  assert.deepEqual(scopedActor.canvasIds, ["c1"]);
+
+  // Task route locks both project and canvas base boundaries
+  const taskLocked = resolveTrafficScope({
+    lockedProjectId: "p1",
+    lockedCanvasId: "c1",
+    projectIds: ["p2"],
+    canvasIds: ["c2"],
+    jobIds: ["j1"],
+  });
+  assert.deepEqual(taskLocked.baseProjectIds, ["p1"]);
+  assert.deepEqual(taskLocked.projectIds, ["p1"]);
+  assert.deepEqual(taskLocked.baseCanvasIds, ["c1"]);
+  assert.deepEqual(taskLocked.canvasIds, ["c1"]);
+  assert.deepEqual(taskLocked.jobIds, ["j1"]);
 });
 
 test("traffic sort_dir validation fails closed and ingest route raises bodyLimit above 1 MiB default", () => {

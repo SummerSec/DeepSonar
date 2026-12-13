@@ -1421,7 +1421,7 @@ html[data-color-scheme="light"] .kind-badge-system { background: rgba(217, 119, 
 .human-message-composer > footer > span { color: var(--muted); font: 400 9px var(--font-mono); }
 .human-message-composer > footer > div { display: flex; margin-left: auto; gap: 8px; }
 .human-message-composer > footer button, .human-message-inline-action { display: inline-flex; min-height: 34px; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 0 12px; color: var(--text); background: var(--surface-tint); font-size: 10px; }
-.human-message-composer > footer button.is-primary { border-color: color-mix(in srgb, var(--red-bright) 48%, var(--line)); background: var(--red); color: var(--text); }
+.human-message-composer > footer button.is-primary { border-color: color-mix(in srgb, var(--red-bright) 48%, var(--line)); background: var(--red); color: #fff; }
 .human-message-composer button:disabled { opacity: .42; cursor: not-allowed; }
 .human-message-inline-action { min-height: 28px; margin-top: 8px; border-color: color-mix(in srgb, var(--red-bright) 35%, var(--line)); color: color-mix(in srgb, var(--red-bright) 70%, var(--text)); }
 .human-message-detail-section { overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-tint); }

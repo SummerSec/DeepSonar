@@ -95,6 +95,7 @@ python scripts/deepsonar-api.py facts verify <canvasId> <nodeId> --status verifi
 python scripts/deepsonar-api.py messages list <canvasId> [--limit 100]
 python scripts/deepsonar-api.py messages send <canvasId> --message-id <uuid> --target-kind hub --body "请继续核查"
 python scripts/deepsonar-api.py messages send <canvasId> --message-id <uuid> --target-kind job --target-node-id <nodeId> --body "请验证此路径" [--attachment-version-ids '<versionId1>,<versionId2>']
+python scripts/deepsonar-api.py messages send <canvasId> --message-id <uuid> --target-kind request --request-id <requestId> --expected-revision 0 --body "请继续排查"
 python scripts/deepsonar-api.py reports get <canvasId>
 python scripts/deepsonar-api.py reports finding <findingId>
 python scripts/deepsonar-api.py reports finding-create <findingId>

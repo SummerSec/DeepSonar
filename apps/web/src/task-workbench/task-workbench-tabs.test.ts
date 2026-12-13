@@ -14,13 +14,15 @@ test("first open without tab defaults to overview", () => {
   assert.equal(DEFAULT_TASK_WORKBENCH_VIEW, "overview");
   assert.equal(readTaskWorkbenchView(new URLSearchParams()), "overview");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("finding=abc")), "overview");
-  assert.deepEqual([...TASK_WORKBENCH_VIEWS], ["overview", "canvas", "facts", "findings", "jobs", "report"]);
+  assert.deepEqual([...TASK_WORKBENCH_VIEWS], ["overview", "canvas", "facts", "findings", "jobs", "traffic", "report"]);
   assert.equal(TASK_WORKBENCH_VIEW_META.overview.label, "总览");
+  assert.equal(TASK_WORKBENCH_VIEW_META.traffic.label, "流量审计");
 });
 
 test("explicit tab values stay put and old canvas URLs still work", () => {
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=canvas")), "canvas");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=facts")), "facts");
+  assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=traffic")), "traffic");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=overview")), "overview");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=research-map")), "canvas");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=unknown")), "overview");
@@ -140,4 +142,23 @@ test("项目二级导航同步展示在左侧边栏并带图标，且全站关�
   assert.match(styles, /@container \(max-width: 820px\)/);
   assert.match(facts, /grid grid-cols-1 gap-3 md:hidden/);
   assert.match(usage, /usage-ledger__table-wrap/);
+});
+
+test("任务工作台顶栏提供一级流量审计页签、任务运行显示镜像 key、任务发现标题列自适应", () => {
+  const page = readFileSync(new URL("../pages/TaskCanvasPage.tsx", import.meta.url), "utf8");
+  const mobileCards = readFileSync(new URL("./TaskWorkbenchMobileCards.tsx", import.meta.url), "utf8");
+  const jobsPage = readFileSync(new URL("../pages/JobsPage.tsx", import.meta.url), "utf8");
+
+  assert.match(page, /\{\s*key:\s*"traffic",\s*icon:\s*ActivitySearch\s*\}/);
+  assert.match(page, /\{tab === "traffic" && \(/);
+  assert.doesNotMatch(page, /searchParams\.get\("sub"\) === "traffic"/);
+
+  assert.match(page, /<th className=\{thCls\}>镜像<\/th>/);
+  assert.match(page, /j\.runtime_image_key \?\? "—"/);
+  assert.match(mobileCards, /j\.runtime_image_key/);
+  assert.match(jobsPage, />镜像<\/th>/);
+  assert.match(jobsPage, /j\.runtime_image_key \?\? "—"/);
+
+  assert.match(page, /table className="w-full min-w-\[780px\] table-fixed"/);
+  assert.match(page, /block w-full line-clamp-2 break-words \[overflow-wrap:anywhere\]/);
 });
