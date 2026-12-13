@@ -214,6 +214,7 @@ const server = http.createServer((req, res) => {
   // ClientRequest does not automatically choose chunked for those methods.
   if (headers["content-length"] === undefined && (req.headers["transfer-encoding"] !== undefined
     || req.headers["content-length"] !== undefined)) headers["transfer-encoding"] = "chunked";
+  let replyStarted = false;
   const fail = () => {
     // Once an upstream status arrived, the interesting fact is that the response
     // body never completed; overwriting it with upstream-error would hide that.
@@ -237,6 +238,7 @@ const server = http.createServer((req, res) => {
     path: incoming.pathname + incoming.search,
     headers,
   }, (reply) => {
+    replyStarted = true;
     reply.on("error", fail);
     if (!supportedTransferCoding(reply)) {
       reply.destroy();
@@ -247,6 +249,14 @@ const server = http.createServer((req, res) => {
     const status = reply.statusCode || 502;
     phase = "upstream";
     upstreamStatus = status;
+    // Early upstream error while client is still streaming the request body:
+    // stop pushing bytes into the closed upstream socket and mark this hop close
+    // so Node flushes the upstream status (e.g. 413/401) instead of turning
+    // upstream EPIPE into a truncated response or 502.
+    if (!req.complete && status >= 400) {
+      req.unpipe(target);
+      res.shouldKeepAlive = false;
+    }
     const bodyAllowed = req.method !== "HEAD" && status !== 204 && status !== 304 && status >= 200;
     const trailersAllowed = bodyAllowed && req.httpVersionMajor === 1 && req.httpVersionMinor >= 1;
     const responseHeaders = forwardHeaders(reply, responseRemoved, trailersAllowed);
@@ -259,9 +269,18 @@ const server = http.createServer((req, res) => {
     });
     reply.pipe(res, { end: false });
   });
-  target.on("error", fail);
+  target.on("error", () => {
+    // Write-side EPIPE/ECONNRESET after upstream already delivered response headers
+    // (early reject + close) must not destroy the in-flight response to the client.
+    if (replyStarted) {
+      req.unpipe(target);
+      return;
+    }
+    fail();
+  });
   target.on("upgrade", (_reply, socket) => { socket.destroy(); fail(); });
   const abort = () => {
+    if (replyStarted && res.writableFinished) return;
     target.destroy();
     res.destroy();
   };
@@ -269,7 +288,7 @@ const server = http.createServer((req, res) => {
   req.on("aborted", abort);
   res.on("close", () => { if (!res.writableFinished) target.destroy(); });
   req.on("end", () => {
-    if (target.destroyed) return;
+    if (target.destroyed || (replyStarted && upstreamStatus !== null && upstreamStatus >= 400)) return;
     forwardTrailers(req, target, requestRemoved, headers["transfer-encoding"] === "chunked");
     target.end();
   });
