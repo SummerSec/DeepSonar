@@ -12,6 +12,7 @@ import { audit, credentialAuditState } from "../../audit.js";
 import { config } from "../../config.js";
 import {
   compatibleAgentClisForCredential,
+  CredentialMetadataError,
   normalizeModelCatalog,
   encryptSecret,
   fingerprintOf,
@@ -1049,8 +1050,11 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     let normalizedMetadata: Record<string, unknown>;
     try {
       normalizedMetadata = sanitizeCredentialMetadata(previewMetadata, { kind: "llm_provider", provider: body.provider, mode: "reject" });
-    } catch {
-      return reply.code(400).send({ error: "Credential metadata 非法" });
+    } catch (error) {
+      const message = error instanceof CredentialMetadataError
+        ? error.message
+        : "网关地址或配置参数无效，请填写以 http:// 或 https:// 开头的完整地址";
+      return reply.code(400).send({ error: message });
     }
     try {
       const result = await listCredentialModelsPreview({

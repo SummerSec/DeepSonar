@@ -22,7 +22,7 @@ import {
 } from "./provider-settings.js";
 
 /** Provider response bytes accepted by model discovery (before JSON parsing). */
-export const CREDENTIAL_PROVIDER_RESPONSE_MAX_BYTES = 256 * 1024;
+export const CREDENTIAL_PROVIDER_RESPONSE_MAX_BYTES = 1024 * 1024;
 
 type CredentialProbe = {
   provider: string;
@@ -136,14 +136,18 @@ const ANTHROPIC_COMPAT_SUFFIXES = [
 
 function modelUrls(root: string): string[] {
   const normalized = safeSourceUrl(root);
+  const parsed = new URL(normalized);
+  const hasPath = parsed.pathname && parsed.pathname !== "/";
   const candidates = /\/v\d+$/iu.test(normalized)
     ? [`${normalized}/models`, `${normalized}/v1/models`]
-    : [`${normalized}/v1/models`];
+    : [`${normalized}/v1/models`, `${normalized}/models`];
   const lower = normalized.toLowerCase();
   const suffix = ANTHROPIC_COMPAT_SUFFIXES.find((candidate) => lower.endsWith(candidate));
   if (suffix) {
     const compatibilityRoot = normalized.slice(0, -suffix.length).replace(/\/+$/u, "");
     candidates.push(`${compatibilityRoot}/v1/models`, `${compatibilityRoot}/models`);
+  } else if (hasPath) {
+    candidates.push(`${parsed.origin}/v1/models`, `${parsed.origin}/models`);
   }
   return [...new Set(candidates.map(safeSourceUrl))];
 }
@@ -647,16 +651,41 @@ async function cancelResponseBody(response: Response): Promise<void> {
 }
 
 type CandidateRequestSuccess = { ok: true; url: string; response: Response };
-type CandidateRequestFailure = { ok: false; url: string; status: number };
+type CandidateRequestFailure = { ok: false; url: string; status: number; nonJsonContentType?: string };
 type CandidateRequestResult = CandidateRequestSuccess | CandidateRequestFailure;
 
-/** 仅在 404/405 时按顺序尝试下一候选，其他失败立即返回。 */
+function resolveSameOriginRedirect(currentUrl: string, response: Response): string | null {
+  if (![301, 302, 307, 308].includes(response.status)) return null;
+  const location = response.headers.get("location")?.trim();
+  if (!location) return null;
+  try {
+    const current = new URL(currentUrl);
+    const next = new URL(location, current);
+    if (next.origin !== current.origin || next.username || next.password || next.search || next.hash) return null;
+    const cleaned = `${next.origin}${next.pathname.replace(/\/+$/u, "")}`;
+    return cleaned !== currentUrl ? cleaned : null;
+  } catch {
+    return null;
+  }
+}
+
+function isHtmlContentType(response: Response): boolean {
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  return contentType.includes("text/html") || contentType.includes("application/xhtml+xml");
+}
+
+/** 仅在 404/405、同源重定向或返回 HTML 网页时自动尝试下一候选，其他失败立即返回。 */
 async function requestModelCandidate(
   request: { urls: string[]; headers: Record<string, string> },
   timeoutMs: number,
 ): Promise<CandidateRequestResult> {
-  let lastMissing: CandidateRequestFailure | undefined;
-  for (const url of request.urls) {
+  let lastFallbackFailure: CandidateRequestFailure | undefined;
+  const visited = new Set<string>();
+  const queue = [...request.urls];
+  while (queue.length > 0) {
+    const url = queue.shift()!;
+    if (visited.has(url)) continue;
+    visited.add(url);
     let response: Response;
     try {
       response = await fetch(url, {
@@ -668,16 +697,31 @@ async function requestModelCandidate(
       const category: CredentialHealthErrorCategory = isAbortError(error) ? "timeout" : "network";
       throw new CredentialProbeError(detailForCategory(category), category);
     }
-    if (response.ok) return { ok: true, url, response };
+    if (response.ok) {
+      if (isHtmlContentType(response)) {
+        const contentType = response.headers.get("content-type")?.split(";")[0]?.trim() || "text/html";
+        await cancelResponseBody(response);
+        lastFallbackFailure = { ok: false, url, status: response.status, nonJsonContentType: contentType };
+        continue;
+      }
+      return { ok: true, url, response };
+    }
 
+    const sameOriginRedirect = resolveSameOriginRedirect(url, response);
     await cancelResponseBody(response);
+    if (sameOriginRedirect && !visited.has(sameOriginRedirect)) {
+      queue.unshift(sameOriginRedirect);
+      continue;
+    }
     const failure: CandidateRequestFailure = { ok: false, url, status: response.status };
-    if (response.status !== 404 && response.status !== 405) return failure;
-    lastMissing = failure;
+    if (response.status !== 404 && response.status !== 405 && ![301, 302, 307, 308].includes(response.status)) {
+      return failure;
+    }
+    lastFallbackFailure = failure;
   }
   // modelUrls 始终至少产生一个候选；此处保留显式配置错误以防未来调用约束变化。
-  if (!lastMissing) throw new CredentialProbeError("Provider URL 配置无效", "configuration");
-  return lastMissing;
+  if (!lastFallbackFailure) throw new CredentialProbeError("Provider URL 配置无效", "configuration");
+  return lastFallbackFailure;
 }
 
 /** Read a bounded JSON body without ever buffering an untrusted response in full. */
@@ -797,9 +841,32 @@ async function discoverModelCatalogWithSecret(
       ? { gateway_vendor: identity.vendor, gateway_version: identity.version }
       : {};
     if (!result.ok) {
+      if (result.nonJsonContentType) {
+        return {
+          ...catalogUnavailable(
+            "invalid_response",
+            `目标地址返回了网页（HTTP ${result.status}, ${result.nonJsonContentType}）而非模型列表 JSON，请检查网关地址是否包含多余路径`,
+            safeSourceUrl(result.url),
+          ),
+          ...identityFields,
+        };
+      }
+      if ([301, 302, 307, 308].includes(result.status)) {
+        return {
+          ...catalogUnavailable(
+            "configuration",
+            `网关地址返回重定向（HTTP ${result.status}），请检查协议（http/https）或地址路径`,
+            safeSourceUrl(result.url),
+          ),
+          ...identityFields,
+        };
+      }
       const category = discoveryCategoryForStatus(result.status);
+      const detail = cred.provider === "gateway" && (result.status === 401 || result.status === 403)
+        ? `网关密钥认证失败（HTTP ${result.status}），请检查密钥是否正确`
+        : discoveryDetail(result.status, category);
       return {
-        ...catalogUnavailable(category, discoveryDetail(result.status, category), safeSourceUrl(result.url)),
+        ...catalogUnavailable(category, detail, safeSourceUrl(result.url)),
         ...identityFields,
       };
     }
