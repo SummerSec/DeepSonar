@@ -43,15 +43,17 @@ services:
         while true; do
           archive="/backups/deepsonar-$$(date +%Y%m%d-%H%M%S).sql.gz"
           partial=$$(mktemp "$${archive}.partial.XXXXXX")
-          trap 'rm -f "$$partial"' EXIT
-          # 排除所有非 public 的用户/维护 schema（含跨 Schema 升级保留的 deepsonar_rebuild_src），
-          # 保持 pg_dump 整库导出模式以保留 pg_trgm 扩展且不生成冲突的 CREATE SCHEMA public（#1597）。
-          exclude_schemas=$$(psql -h postgres -XAtc "SELECT nspname FROM pg_namespace WHERE nspname <> 'public' AND nspname <> 'information_schema' AND left(nspname, 3) <> 'pg_' ORDER BY nspname")
+          schemas_file=$$(mktemp "$${archive}.schemas.XXXXXX")
+          trap 'rm -f "$$partial" "$$schemas_file"' EXIT
+          # 按完整双引号字面标识符逐行排除所有非 public 的用户/维护 schema（含 deepsonar_rebuild_src、
+          # 含空格/大小写/通配字符的隔离 schema），保持整库导出语义以保留 pg_trgm 且不输出 CREATE SCHEMA public（#1597）。
+          psql -h postgres -XAtc "SELECT '\"' || replace(nspname, '\"', '\"\"') || '\"' FROM pg_namespace WHERE nspname <> 'public' AND nspname <> 'information_schema' AND left(nspname, 3) <> 'pg_' ORDER BY nspname" > "$$schemas_file"
           set --
-          for schema in $$exclude_schemas; do
-            set -- "$$@" "--exclude-schema=$$schema"
-          done
+          while IFS= read -r schema; do
+            [ -n "$$schema" ] && set -- "$$@" "--exclude-schema=$$schema"
+          done < "$$schemas_file"
           pg_dump -h postgres "$$@" --format=plain --compress=6 > "$$partial"
+          rm -f "$$schemas_file"
           mv "$$partial" "$$archive"
           echo "[backup] done $$(date)"
           find /backups -name 'deepsonar-*.sql.gz' -mtime +7 -delete

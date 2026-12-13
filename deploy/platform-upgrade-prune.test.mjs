@@ -195,20 +195,22 @@ test('#1597 backup command excludes non-public schemas while keeping full-DB res
       });
     };
 
-    // 1. With staging/private non-public schemas present: excludes every non-public schema
-    // without passing --schema=public (which emits conflicting CREATE SCHEMA public).
-    const outWithExcludes = run('printf "deepsonar_rebuild_src\\nprivate_stage\\n"');
+    // 1. With staging + mixed-case/space/wildcard non-public schemas present:
+    // reads line-by-line without word splitting or globbing and passes literal double-quoted
+    // identifiers to --exclude-schema without passing --schema=public.
+    const outWithExcludes = run('printf \'"deepsonar_rebuild_src"\\n"Mixed Case*Schema"\\n\'');
     assert.match(outWithExcludes, /\[backup\] done/);
     assert.deepEqual(
       readFileSync(argsFile, 'utf8').trim().split('\n'),
       [
         '-h', 'postgres',
-        '--exclude-schema=deepsonar_rebuild_src',
-        '--exclude-schema=private_stage',
+        '--exclude-schema="deepsonar_rebuild_src"',
+        '--exclude-schema="Mixed Case*Schema"',
         '--format=plain', '--compress=6',
       ],
     );
     assert.equal(readdirSync(outDir).filter(name => name.endsWith('.sql.gz')).length, 1);
+    assert.equal(readdirSync(outDir).some(name => name.includes('.schemas.')), false);
 
     // 2. With only public schema present: omits --exclude-schema cleanly.
     run('exit 0');
@@ -217,9 +219,9 @@ test('#1597 backup command excludes non-public schemas while keeping full-DB res
       ['-h', 'postgres', '--format=plain', '--compress=6'],
     );
 
-    // 3. When psql fails (e.g. role revoked): exits non-zero and cleans up temporary partial file.
+    // 3. When psql fails (e.g. role revoked): exits non-zero and cleans up temporary files.
     assert.throws(() => run('echo "FATAL: role cannot login" >&2; exit 2'));
-    assert.equal(readdirSync(outDir).some(name => name.includes('.partial.')), false);
+    assert.equal(readdirSync(outDir).some(name => name.includes('.partial.') || name.includes('.schemas.')), false);
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }
