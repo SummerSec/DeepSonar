@@ -28,7 +28,7 @@
 | --- | --- | --- |
 | `projects`、`canvases` | 项目 scope 和任务过程容器 | Canvas 隶属项目；用户、API token、Job 和导入导出均按项目授权 |
 | `canvas_nodes`、`canvas_edges`、`canvas_changes` | Intent、Fact、Artifact、Finding、Job 等过程图和 revision | 节点/边由拥有域写入；变更日志有可见 floor；Agent 不能提交坐标或任意终态 |
-| `canvas_coverage_items` | Canvas 级显式覆盖前沿定列骨架（#1579） | 复合外键绑定 `(project_id, canvas_id)`，`(canvas_id, item_key)` 唯一约束，五态 `CHECK`（`untested`/`in_progress`/`tested`/`blocked`/`ruled_out`）支持行锁状态迁移、跨 Canvas 统计与服务端分页；`evidence_fact_id` 须指向同画布 Fact；不替代 Verify 与 goal_review |
+| `canvas_coverage_items` | Canvas 级显式覆盖前沿定列骨架（#1579） | 复合外键绑定 `(project_id, canvas_id)`，`(canvas_id, item_key)` 唯一约束，五态 `CHECK`（`untested`/`in_progress`/`tested`/`blocked`/`ruled_out`）支持行锁状态迁移、跨 Canvas 统计与服务端分页；`evidence_fact_id`/`source_job_id`/`last_job_id` 均建前导列索引；属于画布运行态数据，`wipeCanvasRuntimeData`（任务重试/硬删除）同事务清空本画布行，失败回滚保全旧行与引用；不替代 Verify 与 goal_review |
 | `jobs`、`job_attempts` | 逻辑任务和一次执行尝试 | Job 有冻结 `agent_snapshot_json`；一个 Job 同时最多一个 active Attempt |
 | `job_attempt_effects` | provision、agent run、清理等外部效果意图和 settlement | `effect_pending`/`unknown` 保护崩溃恢复；effect id 幂等；未知不得自动重放；#1002 [管理员单条见证](../../deploy/README.md#管理-api-的单条效果结清1002-p1-9)复用原 settlement_json 保留依据、操作 id 与认证主体，不覆盖已结清证据/ledger/预算，无 schema 变更 |
 | `job_tokens`、`job_capability_tokens` | Gateway workload 凭据与独立 Job-scoped Control 能力 | Gateway 区分 `main` / `observational_memory`、冻结 provider/model/route 及有限分配；终态撤销。凭据删除先撤销全部 token，再由 `ON DELETE SET NULL` 脱离秘密凭据；只有 revoked token 可无凭据，历史身份、累计用量和有限额度保留；Job token 不取得管理权限 |
