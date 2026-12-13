@@ -1,13 +1,17 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-06
+> 同步日期：2026-12-13
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
 - **不可变平台镜像**：Compose 的 Scheduler、Web、image-admission 服务分别由 Release 同步的完整不可变 digest 引用指定（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/<name>@sha256:...`，#740 P1），部署版本由 `DEEPSONAR_VERSION` 显式声明。`DEEPSONAR_IMAGE_TAG` 已删除，`deploy.sh` / `deploy.ps1` 对旧变量与非 digest 引用 fail closed。
 - **沙箱与运行时镜像分离**：OpenSandbox/Worker 基础服务由 Compose 按摘要固定；Job 运行时镜像须经准入市场并在快照中保存解析后的不可变 digest，二者不可混用。
 - **版本发现与通道绑定**：`platform` catalog（#745）用于版本发现，发布路径提供经 inspect 校验的平台 digest 供宿主升级选择目标。registry 通道由 `deploy/platform-release-catalog.mjs` 单点定义，升级沿用当前通道且不静默迁移，签名验证固定 GHCR（#842）。同 schema 升级路径继续保留；维护升级的身份隔离、候选库和受管节点路径已接线，但模块存在不等同于生产实测通过。
+
+## Scheduler 内置 Vulnology 运行基线（#1581）
+
+`deploy/Dockerfile.scheduler` 采用与运行时基础镜像一致的多架构 glibc 基底（`node:24-bookworm-slim` 固定 OCI digest，见 [`check-control-plane-platforms.mjs`](../../agent-harness/check-control-plane-platforms.mjs)），并在多阶段构建中按固定 SHA-256 校验安装 Lean 4.19.0 工具链与固定 SHA-256 提交的 `SummerSec/DeepSonar-Vulnology`，将编译产物安装至 `/usr/local/bin/deepsonar-vulnology`、`/usr/local/lib/lean` 与最小 `Init` sysroot `/usr/local/lib/lean-sysroot`（设置 `ENV LEAN_SYSROOT=/usr/local/lib/lean-sysroot`），构建阶段直接执行 `verify` 冒烟校验。`kubectl` 与静态 `docker` CLI 均按 `TARGETARCH`（`amd64`/`arm64`）校验 SHA-256。控制面仍保持 `scheduler`、`web`、`image-admission` 三镜像不可变发布契约，不新增独立平台服务；`web`、`image-admission`、`device-broker` 继续共享多架构 `node:24-alpine` 摘要。
 
 ## 官方 Skill 发行目录（#1478）
 
