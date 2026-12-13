@@ -137,16 +137,18 @@ const ANTHROPIC_COMPAT_SUFFIXES = [
 function modelUrls(root: string): string[] {
   const normalized = safeSourceUrl(root);
   const parsed = new URL(normalized);
-  const hasPath = parsed.pathname && parsed.pathname !== "/";
-  const candidates = /\/v\d+$/iu.test(normalized)
-    ? [`${normalized}/models`, `${normalized}/v1/models`]
-    : [`${normalized}/v1/models`, `${normalized}/models`];
+  const hasVersionSuffix = /\/v\d+$/iu.test(normalized);
   const lower = normalized.toLowerCase();
   const suffix = ANTHROPIC_COMPAT_SUFFIXES.find((candidate) => lower.endsWith(candidate));
+  const candidates: string[] = hasVersionSuffix
+    ? [`${normalized}/models`, `${normalized}/v1/models`]
+    : suffix
+      ? [`${normalized}/v1/models`]
+      : [`${normalized}/v1/models`, `${normalized}/models`];
   if (suffix) {
     const compatibilityRoot = normalized.slice(0, -suffix.length).replace(/\/+$/u, "");
     candidates.push(`${compatibilityRoot}/v1/models`, `${compatibilityRoot}/models`);
-  } else if (hasPath) {
+  } else if (!hasVersionSuffix && parsed.pathname && parsed.pathname !== "/") {
     candidates.push(`${parsed.origin}/v1/models`, `${parsed.origin}/models`);
   }
   return [...new Set(candidates.map(safeSourceUrl))];
