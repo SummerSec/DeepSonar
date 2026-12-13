@@ -4,6 +4,7 @@ export const TASK_WORKBENCH_VIEWS = [
   "facts",
   "findings",
   "jobs",
+  "traffic",
   "report",
 ] as const;
 
@@ -26,6 +27,7 @@ export const TASK_WORKBENCH_VIEW_META: Record<TaskWorkbenchView, { label: string
   facts: { label: "事实证据", hint: "观察、验证与冲突" },
   findings: { label: "任务发现", hint: "验证与人工处置" },
   jobs: { label: "任务运行", hint: "进度、产出与诊断" },
+  traffic: { label: "流量审计", hint: "出站网络流量与报文证据" },
   report: { label: "报告", hint: "交付结论与版本" },
 };
 

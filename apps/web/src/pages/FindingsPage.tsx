@@ -458,11 +458,12 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                     <td className={`${tdCls} min-w-[220px] max-w-[420px]`}>
                       <button
                         type="button"
+                        title={f.title}
                         onClick={(e) => {
                           e.stopPropagation();
                           openFinding(f.id);
                         }}
-                        className="break-words text-left font-medium text-zinc-100 hover:text-acc-400"
+                        className="block w-full line-clamp-2 break-words [overflow-wrap:anywhere] text-left font-medium text-zinc-100 hover:text-acc-400"
                       >
                         {f.title}
                       </button>

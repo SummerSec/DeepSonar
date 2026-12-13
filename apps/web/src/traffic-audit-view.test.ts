@@ -16,6 +16,13 @@ import {
   type TrafficQueryResponse,
 } from "./traffic-audit-api";
 import { TrafficAuditExplorer } from "./components/TrafficAuditExplorer";
+import {
+  buildTrafficScopeOptions,
+  pruneTrafficScopeSelection,
+  readTrafficScopeFromParams,
+  summarizeTrafficScopeChips,
+  writeTrafficScopeToParams,
+} from "./traffic-scope-filter";
 
 test("task, project, and global views route to scoped endpoints and link back to canonical evidence ID", () => {
   const projectId = "11111111-1111-4111-8111-111111111111";
@@ -38,7 +45,7 @@ test("task, project, and global views route to scoped endpoints and link back to
   const link = buildTrafficEvidenceTaskLink(projectId, canvasId, evidenceId);
   assert.equal(
     link,
-    `/projects/${projectId}/tasks/${canvasId}?tab=facts&sub=traffic&evidence=${evidenceId}`,
+    `/projects/${projectId}/tasks/${canvasId}?tab=traffic&evidence=${evidenceId}`,
   );
 });
 
@@ -90,6 +97,76 @@ test("Burp-aligned query parameters serialize cleanly for regex, negative search
   assert.match(url, /case_sensitive=true/);
 });
 
+test("traffic scope filter supports multi-select URL sync, cascading prune, and named options", () => {
+  const facets = {
+    target_ips: [],
+    egress_ips: [],
+    proxy_entries: [],
+    target_hosts: [],
+    agent_instance_ids: [],
+    job_ids: ["job-a1", "job-b1"],
+    attempt_ids: ["att-a1", "att-b1"],
+    projects: [
+      { id: "proj-a", name: "Tesla Web", record_count: 12 },
+      { id: "proj-b", name: "Mobile App", record_count: 3 },
+    ],
+    canvases: [
+      { id: "canvas-a1", project_id: "proj-a", project_name: "Tesla Web", title: "登录认证审计", record_count: 12 },
+      { id: "canvas-b1", project_id: "proj-b", project_name: "Mobile App", title: "APK 逆向", record_count: 3 },
+    ],
+    jobs: [
+      { id: "job-a1", project_id: "proj-a", canvas_id: "canvas-a1", canvas_title: "登录认证审计", type: "audit", role_name: "web_audit", status: "running", created_at: null, record_count: 12 },
+      { id: "job-b1", project_id: "proj-b", canvas_id: "canvas-b1", canvas_title: "APK 逆向", type: "reverse", role_name: null, status: "succeeded", created_at: null, record_count: 3 },
+    ],
+    attempts: [
+      { id: "att-a1", project_id: "proj-a", canvas_id: "canvas-a1", job_id: "job-a1", attempt_no: 2, status: "active", started_at: null, record_count: 12 },
+      { id: "att-b1", project_id: "proj-b", canvas_id: "canvas-b1", job_id: "job-b1", attempt_no: 1, status: "succeeded", started_at: null, record_count: 3 },
+    ],
+  };
+
+  // URL round-trip preserves unrelated query params such as tab and evidence
+  const initial = new URLSearchParams("tab=traffic&evidence=ev-1&project_ids=proj-a,proj-b&canvas_ids=canvas-a1&job_ids=job-a1&attempt_ids=att-a1");
+  const parsedGlobal = readTrafficScopeFromParams(initial, "global");
+  assert.deepEqual(parsedGlobal, {
+    projectIds: ["proj-a", "proj-b"],
+    canvasIds: ["canvas-a1"],
+    jobIds: ["job-a1"],
+    attemptIds: ["att-a1"],
+  });
+  const parsedTask = readTrafficScopeFromParams(initial, "task");
+  assert.deepEqual(parsedTask, {
+    projectIds: [],
+    canvasIds: [],
+    jobIds: ["job-a1"],
+    attemptIds: ["att-a1"],
+  });
+
+  // Unselecting proj-a prunes canvases, jobs, and attempts belonging to proj-a
+  const pruned = pruneTrafficScopeSelection(parsedGlobal, { projectIds: ["proj-b"] }, facets);
+  assert.deepEqual(pruned, {
+    projectIds: ["proj-b"],
+    canvasIds: [],
+    jobIds: [],
+    attemptIds: [],
+  });
+
+  const written = writeTrafficScopeToParams(initial, "global", pruned);
+  assert.equal(written.get("tab"), "traffic");
+  assert.equal(written.get("evidence"), "ev-1");
+  assert.equal(written.get("project_ids"), "proj-b");
+  assert.equal(written.has("canvas_ids"), false);
+
+  const options = buildTrafficScopeOptions("global", parsedGlobal, facets);
+  assert.equal(options.projects[0]?.label, "Tesla Web");
+  assert.equal(options.canvases[0]?.label, "登录认证审计");
+  assert.match(options.jobs[0]?.label ?? "", /web_audit \(audit\)/);
+  assert.match(options.attempts[0]?.label ?? "", /第 2 次尝试/);
+
+  const chips = summarizeTrafficScopeChips("global", parsedGlobal, facets);
+  assert.ok(chips.some((c) => c.includes("Tesla Web")));
+  assert.ok(chips.some((c) => c.includes("登录认证审计")));
+});
+
 function makeRecord(index: number): TrafficEvidenceRecord {
   const id = `ev-${String(index).padStart(2, "0")}`;
   return {
@@ -98,6 +175,11 @@ function makeRecord(index: number): TrafficEvidenceRecord {
     canvas_id: "canvas-1",
     job_id: "job-11111111",
     attempt_id: "att-111111",
+    project_name: "Demo Project",
+    canvas_title: "Demo Task",
+    job_type: "audit",
+    job_role_name: "audit",
+    attempt_no: 1,
     seq: index,
     agent_instance_id: "auditor-1",
     agent_role: "auditor",
@@ -184,12 +266,20 @@ test("inline traffic detail expands directly below the activated row, keeps focu
       agent_instance_ids: ["auditor-1"],
       job_ids: ["job-11111111"],
       attempt_ids: ["att-111111"],
+      projects: [{ id: "proj-1", name: "Demo Project", record_count: 60 }],
+      canvases: [{ id: "canvas-1", project_id: "proj-1", project_name: "Demo Project", title: "Demo Task", record_count: 60 }],
+      jobs: [{ id: "job-11111111", project_id: "proj-1", canvas_id: "canvas-1", canvas_title: "Demo Task", type: "audit", role_name: "audit", status: "running", created_at: null, record_count: 60 }],
+      attempts: [{ id: "att-111111", project_id: "proj-1", canvas_id: "canvas-1", job_id: "job-11111111", attempt_no: 1, status: "active", started_at: null, record_count: 60 }],
     },
   };
 
   const original = { list: trafficAuditApi.list, detail: trafficAuditApi.detail, raw: trafficAuditApi.raw };
   let resolveDetail!: (rec: TrafficEvidenceRecord) => void;
-  trafficAuditApi.list = async () => listResponse;
+  const listCalls: Array<Parameters<typeof trafficAuditApi.list>> = [];
+  trafficAuditApi.list = async (...args) => {
+    listCalls.push(args);
+    return listResponse;
+  };
   trafficAuditApi.detail = (id) => {
     const rec = items.find((item) => item.id === id) ?? items[0];
     return new Promise((resolve) => {
@@ -215,8 +305,18 @@ test("inline traffic detail expands directly below the activated row, keeps focu
   const root = createRoot(container);
   try {
     await act(async () => {
-      root.render(createElement(MemoryRouter, null, createElement(TrafficAuditExplorer, { scope: "global" })));
+      root.render(createElement(MemoryRouter, { initialEntries: ["/traffic-audit?project_ids=proj-1"] }, createElement(TrafficAuditExplorer, { scope: "global" })));
     });
+
+    assert.equal(listCalls[0]?.[2]?.project_ids, "proj-1", "URL scope params are forwarded to the traffic query");
+    const scopeGroup = container.querySelector('[aria-label="流量审计查看范围"]');
+    assert.ok(scopeGroup, "global traffic page mounts visible scope filter controls on first screen");
+    assert.ok(scopeGroup.querySelector('[aria-label="按项目筛选范围"]'));
+    assert.ok(scopeGroup.querySelector('[aria-label="按任务筛选范围"]'));
+    assert.ok(scopeGroup.querySelector('[aria-label="按运行筛选范围"]'));
+    assert.ok(scopeGroup.querySelector('[aria-label="按尝试筛选范围"]'));
+    assert.match(container.textContent ?? "", /Demo Project/);
+    assert.match(container.textContent ?? "", /Demo Task/);
 
     const rowButtons = Array.from(container.querySelectorAll<HTMLButtonElement>("button.traffic-row-detail-btn"));
     assert.equal(rowButtons.length, 30, "every row exposes a real keyboard-operable detail trigger button");

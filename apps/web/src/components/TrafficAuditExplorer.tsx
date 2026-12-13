@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   CAPTURE_STATE_COPY,
   buildTrafficEvidenceTaskLink,
@@ -10,11 +10,20 @@ import {
   type TrafficRawPayloadResponse,
 } from "../traffic-audit-api";
 import {
+  EMPTY_TRAFFIC_SCOPE,
+  hasTrafficScopeSelection,
+  readTrafficScopeFromParams,
+  summarizeTrafficScopeChips,
+  writeTrafficScopeToParams,
+  type TrafficScopeSelection,
+} from "../traffic-scope-filter";
+import {
   INITIAL_BURP_FILTER,
   STATIC_EXTENSIONS_CSV,
   TrafficBurpFilterBar,
   type BurpFilterState,
 } from "./TrafficBurpFilterBar";
+import { TrafficScopeFilterBar } from "./TrafficScopeFilterBar";
 import { TrafficEvidenceDetailPane } from "./TrafficEvidenceDetailPane";
 import { SplitPane } from "./interactions/SplitPane";
 import {
@@ -26,16 +35,24 @@ import {
 } from "./interactions/TableViewControls";
 import { UndoBar } from "./interactions/UndoBar";
 
-const TRAFFIC_COLUMNS: readonly TableColumnToggleOption[] = [
-  { key: "time", label: "时间", required: true },
-  { key: "protocol", label: "协议" },
-  { key: "target", label: "请求目标", required: true },
-  { key: "status", label: "状态" },
-  { key: "attribution", label: "归属" },
-  { key: "capture", label: "采集" },
-  { key: "path", label: "路径（目标 → 出口）" },
-  { key: "actions", label: "操作", required: true },
-];
+function columnsForScope(scope: "task" | "project" | "global"): readonly TableColumnToggleOption[] {
+  const sourceCol: TableColumnToggleOption[] = scope === "global"
+    ? [{ key: "source", label: "来源" }]
+    : scope === "project"
+      ? [{ key: "source", label: "来源任务" }]
+      : [];
+  return [
+    { key: "time", label: "时间", required: true },
+    { key: "protocol", label: "协议" },
+    { key: "target", label: "请求目标", required: true },
+    { key: "status", label: "状态" },
+    ...sourceCol,
+    { key: "attribution", label: "归属" },
+    { key: "capture", label: "采集" },
+    { key: "path", label: "路径（目标 → 出口）" },
+    { key: "actions", label: "操作", required: true },
+  ];
+}
 
 type TrafficPresetId = "all" | "target_errors" | "target_only" | "capture_issues";
 
@@ -102,6 +119,15 @@ export function TrafficAuditExplorer({
   canvasId,
   initialEvidenceId,
 }: TrafficAuditExplorerProps) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const scopeSelection = useMemo(
+    () => readTrafficScopeFromParams(searchParams, scope),
+    [searchParams, scope],
+  );
+  const scopeKey = useMemo(
+    () => JSON.stringify(scopeSelection),
+    [scopeSelection],
+  );
   const [filter, setFilter] = useState<BurpFilterState>(INITIAL_BURP_FILTER);
   const [limit, setLimit] = useState(50);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -135,7 +161,12 @@ export function TrafficAuditExplorer({
       return "inline";
     }
   });
-  const [undoFilter, setUndoFilter] = useState<BurpFilterState | null>(null);
+  const [undoFilter, setUndoFilter] = useState<{ filter: BurpFilterState; scope: TrafficScopeSelection } | null>(null);
+
+  const updateScope = useCallback((next: TrafficScopeSelection) => {
+    setSearchParams((prev) => writeTrafficScopeToParams(prev, scope, next), { replace: true });
+    setLimit(50);
+  }, [scope, setSearchParams]);
 
   const switchDetailLayout = useCallback((next: "inline" | "split") => {
     setDetailLayout(next);
@@ -202,8 +233,10 @@ export function TrafficAuditExplorer({
         target_ips: filter.targetIps.length ? filter.targetIps.join(",") : undefined,
         egress_ips: filter.egressIps.length ? filter.egressIps.join(",") : undefined,
         agent_instance_ids: filter.agentInstanceIds.length ? filter.agentInstanceIds.join(",") : undefined,
-        job_id: filter.jobFilter.trim() || undefined,
-        attempt_id: filter.attemptFilter.trim() || undefined,
+        project_ids: scope === "global" && scopeSelection.projectIds.length ? scopeSelection.projectIds.join(",") : undefined,
+        canvas_ids: scope !== "task" && scopeSelection.canvasIds.length ? scopeSelection.canvasIds.join(",") : undefined,
+        job_ids: scopeSelection.jobIds.length ? scopeSelection.jobIds.join(",") : undefined,
+        attempt_ids: scopeSelection.attemptIds.length ? scopeSelection.attemptIds.join(",") : undefined,
         from: filter.fromTime.trim() || undefined,
         to: filter.toTime.trim() || undefined,
         limit,
@@ -220,7 +253,7 @@ export function TrafficAuditExplorer({
     return () => {
       cancelled = true;
     };
-  }, [scope, projectId, canvasId, filter, limit, refreshTick]);
+  }, [scope, projectId, canvasId, scopeKey, filter, limit, refreshTick]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -296,8 +329,11 @@ export function TrafficAuditExplorer({
   }, [selectedId]);
 
   const resetFilters = () => {
-    setUndoFilter(filter);
+    setUndoFilter({ filter, scope: scopeSelection });
     setFilter(INITIAL_BURP_FILTER);
+    if (hasTrafficScopeSelection(scopeSelection)) {
+      setSearchParams((prev) => writeTrafficScopeToParams(prev, scope, EMPTY_TRAFFIC_SCOPE), { replace: true });
+    }
     setLimit(50);
   };
 
@@ -320,9 +356,14 @@ export function TrafficAuditExplorer({
     return next;
   });
 
+  const columns = useMemo(() => columnsForScope(scope), [scope]);
+  const scopeChips = useMemo(
+    () => summarizeTrafficScopeChips(scope, scopeSelection, data?.facets),
+    [scope, scopeSelection, data?.facets],
+  );
   const activePreset = useMemo(() => detectTrafficPreset(filter), [filter]);
   const showCol = (key: string) => !hiddenCols.has(key);
-  const visibleColCount = TRAFFIC_COLUMNS.length - hiddenCols.size;
+  const visibleColCount = columns.filter((col) => showCol(col.key)).length;
 
   const stateMeta = data ? CAPTURE_STATE_COPY[data.capture_state] : null;
   const incompleteCount = data ? data.items.filter((i) => i.capture_status !== "complete").length : 0;
@@ -388,6 +429,16 @@ export function TrafficAuditExplorer({
       <TrafficBurpFilterBar
         value={filter}
         facets={data?.facets}
+        scopeHeader={(
+          <TrafficScopeFilterBar
+            scope={scope}
+            value={scopeSelection}
+            facets={data?.facets}
+            onChange={updateScope}
+          />
+        )}
+        scopeChips={scopeChips}
+        hasScopeFilter={hasTrafficScopeSelection(scopeSelection)}
         onChange={setFilter}
         onReset={resetFilters}
         onRefresh={loadList}
@@ -428,7 +479,7 @@ export function TrafficAuditExplorer({
           </div>
           <RowDensityToggle density={density} onChange={setDensity} />
           <ColumnToggleMenu
-            columns={TRAFFIC_COLUMNS}
+            columns={columns}
             hiddenKeys={hiddenCols}
             onToggle={toggleCol}
             onReset={() => setHiddenCols(new Set())}
@@ -458,6 +509,7 @@ export function TrafficAuditExplorer({
                       {showCol("protocol") && <th>协议</th>}
                       <th>请求目标</th>
                       {showCol("status") && <th>状态</th>}
+                      {scope !== "task" && showCol("source") && <th>{scope === "global" ? "来源" : "来源任务"}</th>}
                       {showCol("attribution") && <th>归属</th>}
                       {showCol("capture") && <th>采集</th>}
                       {showCol("path") && <th>路径（目标 → 出口）</th>}
@@ -515,13 +567,34 @@ export function TrafficAuditExplorer({
                                 </span>
                               </td>
                             )}
+                            {scope !== "task" && showCol("source") && (
+                              <td className="traffic-col-source" onClick={(e) => e.stopPropagation()}>
+                                {scope === "global" && (
+                                  <div className="truncate text-[12px] font-medium text-[var(--text)]" title={item.project_name ?? item.project_id}>
+                                    {item.project_name ?? item.project_id.slice(0, 8)}
+                                  </div>
+                                )}
+                                <Link
+                                  to={buildTrafficEvidenceTaskLink(item.project_id, item.canvas_id, item.id)}
+                                  className="block truncate text-[11px] text-[var(--muted)] hover:text-[var(--accent)]"
+                                  title={item.canvas_title ?? item.canvas_id}
+                                >
+                                  {item.canvas_title ?? item.canvas_id.slice(0, 8)}
+                                </Link>
+                              </td>
+                            )}
                             {showCol("attribution") && (
-                              <td className="whitespace-nowrap">
+                              <td
+                                className="whitespace-nowrap"
+                                title={`Job ${item.job_id} / Attempt ${item.attempt_id}`}
+                              >
                                 <div className={`font-mono text-[12px] ${item.attribution_status === "unknown" ? "text-[var(--badge-warn)]" : "text-[var(--text)]"}`}>
                                   {item.agent_instance_id ?? "归属未知"}
                                 </div>
                                 <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
-                                  {item.job_id.slice(0, 8)}/{item.attempt_id.slice(0, 6)}
+                                  {item.job_role_name ?? item.job_type ?? item.job_id.slice(0, 8)}
+                                  {" · "}
+                                  {item.attempt_no != null ? `#${item.attempt_no}` : item.attempt_id.slice(0, 6)}
                                 </div>
                               </td>
                             )}
@@ -674,7 +747,10 @@ export function TrafficAuditExplorer({
         open={undoFilter !== null}
         message="已重置流量筛选条件"
         onUndo={() => {
-          if (undoFilter) setFilter(undoFilter);
+          if (undoFilter) {
+            setFilter(undoFilter.filter);
+            setSearchParams((prev) => writeTrafficScopeToParams(prev, scope, undoFilter.scope), { replace: true });
+          }
         }}
         onDismiss={() => setUndoFilter(null)}
       />
