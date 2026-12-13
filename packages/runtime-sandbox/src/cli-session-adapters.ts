@@ -8,7 +8,7 @@
 
 import { redactPiObservationalMemoryText } from "@deepsonar/shared-types";
 
-export type SupportedAgentCli = "claude-code" | "pi" | "dsh";
+export type SupportedAgentCli = "pi" | "dsh";
 
 export interface SessionDiscoveryRuntime {
   run(command: string): Promise<{ exitCode: number; stdout: string; stderr: string }>;
@@ -79,21 +79,6 @@ async function readDiscovered(
   };
 }
 
-const claudeAdapter: AgentCliSessionAdapter = {
-  cli: "claude-code",
-  async exportSession(runtime, sessionId) {
-    const command =
-      `base="\${HOME:-/root}/.claude/projects"; ` +
-      `if [ -d "$base" ]; then find "$base" -type f \\( -name ${sh(`${sessionId}.jsonl`)} ` +
-      `-o -path ${sh(`*/${sessionId}/subagents/*.jsonl`)} \\) -print 2>/dev/null; fi`;
-    const result = await runtime.run(command);
-    if (result.exitCode !== 0 && !result.stdout.trim()) {
-      return { cli: "claude-code", sessionId, artifacts: [], captureError: result.stderr.trim() || "Claude Session 扫描失败" };
-    }
-    return readDiscovered(runtime, "claude-code", sessionId, result.stdout.split("\n"));
-  },
-};
-
 const piAdapter: AgentCliSessionAdapter = {
   cli: "pi",
   async exportSession(runtime, sessionId, sessionFile) {
@@ -156,7 +141,6 @@ const dshAdapter: AgentCliSessionAdapter = {
 };
 
 export const CLI_SESSION_ADAPTERS: Record<SupportedAgentCli, AgentCliSessionAdapter> = {
-  "claude-code": claudeAdapter,
   pi: piAdapter,
   dsh: dshAdapter,
 };

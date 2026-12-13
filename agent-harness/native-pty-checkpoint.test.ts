@@ -47,7 +47,7 @@ function respondPi(response: ServerResponse, text: string, id: string) {
   response.end("data: [DONE]\n\n");
 }
 
-for (const cli of ["pi", "claude-code"] as const) {
+for (const cli of ["pi"] as const) {
   test(`#1181 ${cli} 在 PTY 断开后加载只读原会话`, { timeout: 60_000 }, async () => {
     const isPi = cli === "pi";
     const root = await mkdtemp(join(tmpdir(), "deepsonar-native-pty-"));

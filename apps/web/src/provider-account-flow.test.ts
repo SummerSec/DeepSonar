@@ -83,7 +83,7 @@ test("#1554 Magpie routing groups sort first and display routing-group labels", 
     ["group/daily-coding", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],
   );
   assert.equal(providerDisplayLabel(sampleCred()), "Magpie 网关 v0.9.4");
-  assert.deepEqual(compatibleClisForCredentialView(sampleCred()), ["claude-code", "pi", "dsh"]);
+  assert.deepEqual(compatibleClisForCredentialView(sampleCred()), ["pi", "dsh"]);
 });
 
 test("#1554 CredentialConfigEditor renders Magpie-first gateway UX with routing group picker and collapsible advanced section", () => {
@@ -178,7 +178,7 @@ test("legacy helper projections remain consistent", () => {
     credential_project_id: null,
     credential_project_name: null,
   }, null), /Magpie · 全局/);
-  assert.match(roleModelLabel({ agent_cli: "claude-code", model: "group/daily-coding" }, null), /group\/daily-coding/);
+  assert.match(roleModelLabel({ agent_cli: "pi", model: "group/daily-coding" }, null), /group\/daily-coding/);
 });
 
 test("#914 deletion reference navigation links only the visible projects and both reference fields", async () => {
@@ -191,4 +191,92 @@ test("#914 deletion reference navigation links only the visible projects and bot
   assert.match(html, /启用账号、默认账号/);
   assert.match(html, /不修改历史 Job 或自动重跑/);
   assert.equal(renderToStaticMarkup(createElement(ProjectCredentialRepairLinks, { references: { count: 0, items: [] } })), "");
+});
+
+test("Magpie allowlist defaults to empty selection and supports searchable multi-select bulk actions", async () => {
+  const { normalizeProviderBaseUrl } = await import("./provider-account-helpers");
+  const { invertVisibleValues, selectAllVisibleValues } = await import("./searchable-select-model");
+  assert.equal(normalizeProviderBaseUrl("http://192.168.3.99:18081/"), "http://192.168.3.99:18081");
+  assert.equal(normalizeProviderBaseUrl("192.168.3.99:18081///"), "http://192.168.3.99:18081");
+  assert.equal(isMagpieRoutingGroup("auto/claude-opus-4-7"), true);
+
+  const opts = [{ value: "group/g1", label: "g1" }, { value: "m1", label: "m1" }, { value: "m2", label: "m2", disabled: true }];
+  assert.deepEqual(selectAllVisibleValues(["existing"], opts), ["existing", "group/g1", "m1"]);
+  assert.deepEqual(invertVisibleValues(["group/g1"], opts), ["m1"]);
+
+  const allowlistHtml = renderToStaticMarkup(createElement(CredentialConfigEditor, {
+    mode: "create",
+    name: "Magpie",
+    onNameChange: () => {},
+    provider: "gateway",
+    onProviderChange: () => {},
+    projectId: "",
+    onProjectIdChange: () => {},
+    projects: [],
+    actorProjectId: null,
+    secret: "magpie-key",
+    onSecretChange: () => {},
+    baseUrl: "http://192.168.3.99:18081",
+    onBaseUrlChange: () => {},
+    defaultModel: "group/group-2",
+    onDefaultModelChange: () => {},
+    modelSelectionMode: "allowlist",
+    onModelSelectionModeChange: () => {},
+    enabledModels: [],
+    onEnabledModelsChange: () => {},
+    discoveredModels: ["group/group-2", "auto/claude-opus-4-7", "openai/gpt-5"],
+    probeStatus: { ok: true, vendor: "magpie", version: "0.1.6343", message: "已拉取 3 个模型" },
+    onProbe: () => {},
+    maxConcurrent: "",
+    onMaxConcurrentChange: () => {},
+    modelConcurrency: [],
+    onModelConcurrencyChange: () => {},
+    wireProtocol: "",
+    onWireProtocolChange: () => {},
+    contextWindowTokens: "",
+    onContextWindowTokensChange: () => {},
+    reasoning: "",
+    onReasoningChange: () => {},
+    customHeadersJson: "",
+    onCustomHeadersJsonChange: () => {},
+    onSubmit: () => {},
+  }));
+  assert.match(allowlistHtml, /搜索并多选路由组或模型/);
+  assert.match(allowlistHtml, /全选（3）/);
+  assert.match(allowlistHtml, /仅选路由组（2）/);
+  assert.match(allowlistHtml, /反选/);
+  assert.match(allowlistHtml, /全不选/);
+  assert.doesNotMatch(flow, /enabledModels: prev\.enabledModels\.length > 0 \? prev\.enabledModels : sorted/);
+});
+
+test("historical claude-code web read-only matrix: session viewer parses legacy archive, retired label stays explicit, credential stays non-runnable", async () => {
+  const { parseAgentSession } = await import("./session-viewer/parseAgentSession.js");
+  const { CLI_LABEL } = await import("./provider-account-helpers.js");
+
+  const legacyJsonl = [
+    JSON.stringify({
+      type: "user",
+      timestamp: "2026-10-01T10:00:00.000Z",
+      message: { role: "user", content: "Inspect legacy audit target" },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-10-01T10:00:05.000Z",
+      message: {
+        role: "assistant",
+        model: "claude-sonnet-4-5",
+        content: [{ type: "text", text: "Legacy Claude Code analysis completed." }],
+        usage: { input_tokens: 120, output_tokens: 45 },
+      },
+    }),
+  ].join("\n");
+
+  const parsed = parseAgentSession(legacyJsonl, { cli: "claude-code" });
+  assert.equal(parsed.format, "claude-code");
+  assert.ok(parsed.items.length >= 2);
+  assert.ok(parsed.items.some((item) => (item.body ?? "").includes("Legacy Claude Code analysis completed.")));
+
+  assert.equal(CLI_LABEL["claude-code"], "Claude Code（已停用）");
+  const legacyCred = sampleCred({ provider: "anthropic", agent_cli: "claude-code" });
+  assert.deepEqual(compatibleClisForCredentialView(legacyCred), []);
 });

@@ -92,20 +92,21 @@ if (!testDatabaseUrl) {
       });
       await sql`
         INSERT INTO role_configs (id, role_id, project_id, agent_cli, model)
-        VALUES (${roleConfigId}, ${roleId}, NULL, 'claude-code', 'model-a')`;
+        VALUES (${roleConfigId}, ${roleId}, NULL, 'pi', 'model-a')`;
 
       // #757: explicit models require actual eligible credentials. Two CLI pins
       // make the global CLI preference meaningful without changing account ownership.
       const baselineCredentialId = randomUUID();
-      const piCredentialId = randomUUID();
+      const dshCredentialId = randomUUID();
       const encrypted = credentialsModule.encryptSecret("rerun-integration-secret");
       for (const [id, cli, provider, settings] of [
-        [baselineCredentialId, "claude-code", "anthropic", { env: {
-          ANTHROPIC_MODEL: "model-a", ANTHROPIC_DEFAULT_SONNET_MODEL: "model-b",
-          ANTHROPIC_DEFAULT_OPUS_MODEL: "model-current",
-        } }],
-        [piCredentialId, "pi", "openai", { provider: "openai", api: "openai-responses",
-          baseUrl: "http://127.0.0.1:9", models: [{ id: "model-a" }] }],
+        [baselineCredentialId, "pi", "anthropic", {
+          provider: "anthropic", api: "anthropic-messages", baseUrl: "http://127.0.0.1:9",
+          models: [{ id: "model-a" }, { id: "model-b" }, { id: "model-current" }],
+        }],
+        [dshCredentialId, "dsh", "openai", {
+          config: "llm-pi-ai:\n  providers:\n    openai:\n      api: openai-responses\n      baseURL: http://127.0.0.1:9\n      models:\n        - id: model-a\nagent-default-model:\n  provider: openai\n  model: model-a\n",
+        }],
       ] as const) {
         await sql`INSERT INTO credentials (
           id, name, kind, provider, project_id, ciphertext, nonce, auth_tag,
@@ -172,7 +173,7 @@ if (!testDatabaseUrl) {
           WHERE r.name='explore' AND rc.project_id IS NULL`;
         assert.ok(exploreConfig);
         try {
-          await sql`UPDATE role_configs SET agent_cli='claude-code',model='model-a' WHERE id=${exploreConfig.id}`;
+          await sql`UPDATE role_configs SET agent_cli='pi',model='model-a' WHERE id=${exploreConfig.id}`;
           const accepted=await app.inject({method:"POST",url:"/jobs",headers,payload:body});
           assert.equal(accepted.statusCode,201,accepted.payload);
           const id=String(accepted.json().id);
@@ -772,13 +773,13 @@ if (!testDatabaseUrl) {
       assert.ok(modelDrift.json().stale_fields.includes("model"));
       assert.deepEqual(modelDrift.json().job_ids, [resumeJobId]);
 
-      await sql`UPDATE role_configs SET model = 'model-a', agent_cli = 'pi', version = version + 1 WHERE id = ${roleConfigId}`;
+      await sql`UPDATE role_configs SET model = 'model-a', agent_cli = 'dsh', version = version + 1 WHERE id = ${roleConfigId}`;
       const cliDrift = await post(resumeJobId, "resume");
       assert.equal(cliDrift.statusCode, 409, cliDrift.payload);
       assert.equal(cliDrift.json().error_code, "SNAPSHOT_STALE");
       assert.ok(cliDrift.json().stale_fields.includes("agent_cli"));
 
-      await sql`UPDATE role_configs SET agent_cli = 'claude-code', version = version + 1 WHERE id = ${roleConfigId}`;
+      await sql`UPDATE role_configs SET agent_cli = 'pi', version = version + 1 WHERE id = ${roleConfigId}`;
       // Disable the baseline account: the sole remaining Pi/OpenAI credential
       // now determines identity, including provider, regardless of soft CLI preference.
       await sql`UPDATE credentials SET status = 'disabled' WHERE id = ${baselineCredentialId}`;
@@ -1181,7 +1182,10 @@ if (!testDatabaseUrl) {
       });
       const quotaUrl = await quotaUpstream.listen({ host: "127.0.0.1", port: 0 });
       try {
-        await sql`UPDATE credentials SET public_metadata_json=${sql.json({ base_url: quotaUrl })} WHERE id=${baselineCredentialId}`;
+        await sql`UPDATE credentials
+          SET public_metadata_json=${sql.json({ base_url: quotaUrl })},
+              settings_config_json=jsonb_set(COALESCE(settings_config_json, '{}'::jsonb), '{baseUrl}', to_jsonb(${quotaUrl}::text))
+          WHERE id=${baselineCredentialId}`;
         const quotaRoleId = randomUUID(), quotaConfigId = randomUUID();
         const quotaRole = `quota_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
         await sql.begin(async tx => {
@@ -1190,7 +1194,7 @@ if (!testDatabaseUrl) {
             VALUES(${quotaRoleId},${quotaRole},'Quota recovery','Offline quota recovery',false,'role',${color})`;
         });
         await sql`INSERT INTO role_configs(id,role_id,agent_cli,model,runtime_knobs_json)
-          VALUES(${quotaConfigId},${quotaRoleId},'claude-code','model-a',${sql.json({ jobTokenMaxRequests: 20 })})`;
+          VALUES(${quotaConfigId},${quotaRoleId},'pi','model-a',${sql.json({ jobTokenMaxRequests: 20 })})`;
         for (const replacementCap of [0, 20]) {
           await sql`UPDATE role_configs SET runtime_knobs_json=${sql.json({ jobTokenMaxRequests: 20 })},version=version+1 WHERE id=${quotaConfigId}`;
           const quotaCanvas = randomUUID(), quotaJob = randomUUID();

@@ -135,7 +135,7 @@ export function applyProjectAgentAllowlistPatch(
 ): ProjectAgentAllowlist {
   if (patch.enabled_agent_clis !== undefined) {
     const clis = parseCliList(patch.enabled_agent_clis) ?? [];
-    if (clis.length === 0) throw new Error("至少启用一种 Agent CLI（claude-code / pi / dsh）");
+    if (clis.length === 0) throw new Error("至少启用一种 Agent CLI（pi / dsh）");
     cfg.enabled_agent_clis = clis;
   }
   if (patch.enabled_credential_ids !== undefined) {

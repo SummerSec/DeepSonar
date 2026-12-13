@@ -33,7 +33,7 @@ test("knowledge Pi Jobs remove business extension launches while preserving the 
       runtime_profile: freezeAgentRuntimeProfile({ schema: "deepsonar.agent-runtime-profile/v1", profile_version: 1,
         agent_cli: "pi", provider_ref: null, model_ref: "model", reasoning_effort: null, context_window_tokens: null,
         extensions: [{ id: "business", version: "1", integrity: "sha256:business" }], system_prompt_ref: null, env_refs: [],
-        native_options: { claude_code: null, pi: { model: "model", provider: "route", extensions: ["business"], observational_memory: null }, dsh: null },
+        native_options: { pi: { model: "model", provider: "route", extensions: ["business"], observational_memory: null }, dsh: null },
         resolution_order: ["global", "project", "role", "task", "job"] }),
     } as unknown as AgentRuntimeSnapshot;
     const { snapshotWithKnobs: actual } = await persistPreparedJob(db,
@@ -56,15 +56,15 @@ test("trial creation strips answer and external capability channels without gran
   await withKnowledgeDatabase(async db => {
     const seed = await seedKnowledgeJob(db);
     const snapshot = { runtime_image: { image_key: "deepsonar-base" }, shared_assets: [],
-      agent_cli: "claude-code", model: null, reasoning: null, context_window_tokens: null,
-      settings_config_json: { env: { ANTHROPIC_MODEL: "model" }, hooks: { prompt: "private grading answer" } },
-      config_files: [{ path: ".claude/skills/private/SKILL.md", content: "private grading answer" }],
+      agent_cli: "pi", model: null, reasoning: null, context_window_tokens: null,
+      settings_config_json: { providers: { anthropic: { baseUrl: "https://api.anthropic.com", api: "anthropic-messages", models: [{ id: "model" }] } }, hooks: { prompt: "private grading answer" } },
+      config_files: [{ path: ".pi/agent/skills/private/SKILL.md", content: "private grading answer" }],
       env_vars: { NODE_OPTIONS: "--import business" }, env_keys: ["BUSINESS_PROMPT"],
       pi_extensions: [{ id: "private-extension" }],
       runtime_profile: freezeAgentRuntimeProfile({ schema: "deepsonar.agent-runtime-profile/v1", profile_version: 1,
-        agent_cli: "claude-code", provider_ref: null, model_ref: null, reasoning_effort: null, context_window_tokens: null,
+        agent_cli: "pi", provider_ref: null, model_ref: null, reasoning_effort: null, context_window_tokens: null,
         extensions: [], system_prompt_ref: null, env_refs: [],
-        native_options: { claude_code: { model_env: null, effort_level: null }, pi: null, dsh: null },
+        native_options: { pi: { model: null, provider: null, extensions: [], observational_memory: null }, dsh: null },
         resolution_order: ["global", "project", "role", "task", "job"] }),
       network_policy: { allow_egress: true }, instructions_markdown: "private grading answer",
       skills: [{ name: "private-answer" }], commands: ["private"], mcps: ["private"], subagents: ["private"],
@@ -85,7 +85,7 @@ test("trial creation strips answer and external capability channels without gran
     assert.deepEqual(actual.runtime_profile.extensions, []);
     assert.ok(!JSON.stringify(actual.config_files).includes("private"));
     assert.ok(!JSON.stringify(actual.settings_config_json).includes("hooks"));
-    assert.ok(JSON.stringify(actual.config_files).includes("ANTHROPIC_MODEL"), "provider connection materialization is retained");
+    assert.ok(JSON.stringify(actual.config_files).includes("anthropic-messages"), "provider connection materialization is retained");
     assert.equal(actual.instructions_markdown, null);
     assert.deepEqual(actual.platform_tools, ["mark_job_done", "read_knowledge_input", "publish_shared_asset"]);
     assert.deepEqual(actual.job_skill_catalog.sources, []);

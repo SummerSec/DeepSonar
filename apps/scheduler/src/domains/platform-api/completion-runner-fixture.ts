@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { AGENT_CLI_RUNTIME_ADAPTERS, runRealAgent, type RuntimeHost, type RuntimeProcess, type RuntimeProcessChunk } from "@deepsonar/runtime-sandbox";
 
-export const COMPLETION_TEST_CLIS = ["claude-code", "pi", "dsh"] as const;
+export const COMPLETION_TEST_CLIS = ["pi", "dsh"] as const;
 type CompletionCli = typeof COMPLETION_TEST_CLIS[number];
 
 /** Synthetic protocol records, NOT captured CLI/model output. The callback drives
@@ -43,16 +43,16 @@ class CompletionProcess implements RuntimeProcess {
       this.ended = true; this.wake?.();
       return;
     }
-    assert.equal(kind, this.cli === "pi" ? "prompt" : this.cli === "dsh" ? "session/prompt" : "user");
+    assert.equal(kind, this.cli === "pi" ? "prompt" : "session/prompt");
     assert.equal(++this.prompts, 1, "no nudge, restart or second prompt is allowed");
     if (this.cli === "pi") {
       this.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
       this.emit({ type: "agent_start" });
-    } else if (this.cli === "dsh") {
+    } else {
       assert.equal(command.params.sessionId, this.sessionId);
       this.emit({ jsonrpc: "2.0", id: command.id, result: { messageId: "synthetic-completion" } });
       this.emit({ jsonrpc: "2.0", method: "session.status", params: { sessionId: this.sessionId, status: "running" } });
-    } else this.emit({ type: "system", subtype: "init", session_id: this.sessionId });
+    }
     await this.act();
     if (this.exitAfterAct) {
       this.queue.push({ type: "stderr", chunk: `${this.exitAfterAct}\n` });
@@ -62,11 +62,11 @@ class CompletionProcess implements RuntimeProcess {
       this.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "completion submitted" }] } });
       this.emit({ type: "agent_end" });
       this.emit({ type: "agent_settled", aborted: false });
-    } else if (this.cli === "dsh") {
+    } else {
       this.emit({ jsonrpc: "2.0", method: "session.event", params: { sessionId: this.sessionId,
         event: { type: "turn/end", data: { reason: { kind: "completed" } } } } });
       this.emit({ jsonrpc: "2.0", method: "session.status", params: { sessionId: this.sessionId, status: "idle" } });
-    } else this.emit({ type: "result", subtype: "success", is_error: false, session_id: this.sessionId, result: "completion submitted" });
+    }
   }
   async closeStdin() { this.stdinClosed = true; this.ended = true; this.wake?.(); }
   async kill() { this.ended = true; this.wake?.(); }
@@ -114,7 +114,7 @@ export async function runCompletionInCliSession(cli: CompletionCli, act: () => P
     }
     assert.equal(launches, 1);
     assert.equal(process.prompts, 1);
-    if (!exitAfterAct) assert.deepEqual(process.commands, cli === "pi" ? ["get_state", "prompt"] : cli === "dsh" ? ["initialize", "session/prompt", "shutdown"] : ["user"]);
+    if (!exitAfterAct) assert.deepEqual(process.commands, cli === "pi" ? ["get_state", "prompt"] : ["initialize", "session/prompt", "shutdown"]);
     assert.ok(identities.length > 0);
     assert.ok(identities.every(identity => identity === process.sessionId));
     assert.equal(events.includes("run.retrying"), false);

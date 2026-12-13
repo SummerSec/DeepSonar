@@ -30,7 +30,7 @@ RUN set -eux; \
   rm -f /tmp/chrome-audit-env.sh; \
   if ! getent group deepsonar >/dev/null; then groupadd --gid 1001 deepsonar; fi; \
   if ! id deepsonar >/dev/null 2>&1; then useradd --uid 1001 --gid deepsonar --create-home --shell /bin/bash deepsonar; fi; \
-  node -e 'const fs=require("node:fs"); const m={contract:"deepsonar.runtime.contract/v1",toolset:"chrome-audit",imageKey:"deepsonar-chrome-audit",project_opt_in:true,tools:["git","git-partial-clone","clang","clang-tidy","clangd","llvm","objdump","readelf","llvm-nm","jq","node","claude"],focus:["c++-toolchain","source-inspection"],entrypoints:{check:"/opt/deepsonar/bin/chrome-audit-env.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
+  node -e 'const fs=require("node:fs"); const m={contract:"deepsonar.runtime.contract/v1",toolset:"chrome-audit",imageKey:"deepsonar-chrome-audit",project_opt_in:true,tools:["git","git-partial-clone","clang","clang-tidy","clangd","llvm","objdump","readelf","llvm-nm","jq","node","pi"],focus:["c++-toolchain","source-inspection"],entrypoints:{check:"/opt/deepsonar/bin/chrome-audit-env.sh"}}; fs.writeFileSync("/opt/deepsonar/tool-manifest.json",JSON.stringify(m,null,2)+"\n")'; \
   chown -R deepsonar:deepsonar /opt/deepsonar /workspace
 
 COPY agent-harness/runtime-manuals /opt/deepsonar/runtime-manuals

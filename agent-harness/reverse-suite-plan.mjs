@@ -14,7 +14,7 @@
 import { isDocsOnlyPath } from "./classify-ci-changes.mjs";
 import { matchesAnyPath } from "./path-match.mjs";
 
-export const REVERSE_SUITES = Object.freeze(["reverse", "claude", "pi-om"]);
+export const REVERSE_SUITES = Object.freeze(["reverse", "pi-om"]);
 
 /**
  * Inputs every specialist consumes: the shared base image, the pinned
@@ -106,11 +106,6 @@ export const REVERSE_SUITE_INPUTS = Object.freeze({
     "apps/scheduler/src/domains/role-runtime-snapshot/**",
     "skills/deepsonar-rea-cli/**",
   ]),
-  claude: Object.freeze([
-    "agent-harness/claude-request-budget-cli.test.ts",
-    "agent-harness/tsconfig.claude-budget.json",
-    "agent-harness/run-claude-budget-isolated.mjs",
-  ]),
   "pi-om": Object.freeze([
     "agent-harness/opensandbox/*om-provider-headers*",
     "apps/scheduler/src/gateway*.ts",
@@ -123,7 +118,6 @@ export const REVERSE_SUITE_INPUTS = Object.freeze({
 /** Scripts the three specialists actually execute; a change to them is never "independent". */
 export const SPECIALIST_CONSUMED_SCRIPTS = Object.freeze([
   "ci:integration:rea-job",
-  "ci:integration:claude-request-budget",
   "ci:integration:om-provider-headers",
 ]);
 

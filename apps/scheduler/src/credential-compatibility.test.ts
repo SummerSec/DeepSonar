@@ -12,13 +12,17 @@ import {
 } from "./credentials.js";
 
 test("CLI 与协议 provider 严格兼容", () => {
-  assert.equal(validateCredentialCompatibility("claude-code", "anthropic"), null);
   assert.equal(validateCredentialCompatibility("pi", "anthropic"), null);
   assert.equal(validateCredentialCompatibility("pi", "openai"), null);
+  assert.equal(validateCredentialCompatibility("dsh", "anthropic"), null);
   assert.equal(validateCredentialCompatibility("dsh", "openai"), null);
   assert.match(
+    validateCredentialCompatibility("claude-code", "anthropic") ?? "",
+    /不再支持新配置/,
+  );
+  assert.match(
     validateCredentialCompatibility("claude-code", "openai") ?? "",
-    /claude-code.*anthropic.*openai/,
+    /不再支持新配置/,
   );
 });
 
@@ -43,16 +47,10 @@ test("legacy server provider errors are projected without rewriting arbitrary ta
 test("Credential 运行语义变更拒绝破坏既有消费者", () => {
   const consumers = [{
     source: "RoleConfig role-1",
-    agentCli: "claude-code",
+    agentCli: "pi",
     model: "claude-sonnet-4-5",
     projectId: "project-1",
   }];
-  assert.match(validateCredentialRuntimeMutation({
-    provider: "openai",
-    projectId: "project-1",
-    metadata: {},
-    consumers,
-  }) ?? "", /RoleConfig role-1.*不兼容/);
   assert.match(validateCredentialRuntimeMutation({
     provider: "anthropic",
     projectId: "project-2",
@@ -74,7 +72,7 @@ test("Credential 运行语义变更允许兼容的全局凭据与模型", () => 
     metadata: { allowed_model_ids: ["claude-sonnet-4-5"] },
     consumers: [{
       source: "pending Job job-1",
-      agentCli: "claude-code",
+      agentCli: "pi",
       model: "claude-sonnet-4-5",
       projectId: "project-1",
     }],
@@ -90,11 +88,11 @@ test("Credential 配置文件 CLI 变更不能破坏已有角色绑定", () => {
     credentialAgentCli: "dsh",
     consumers: [{
       source: "RoleConfig role-1",
-      agentCli: "claude-code",
+      agentCli: "pi",
       model: null,
       projectId: null,
     }],
-  }) ?? "", /RoleConfig role-1.*不兼容.*claude-code/);
+  }) ?? "", /独占绑定|agent_cli=dsh.*pi/);
 });
 
 test("账号 agent_cli 独占：不可按 Provider 矩阵扩到其他 CLI", () => {
@@ -102,15 +100,15 @@ test("账号 agent_cli 独占：不可按 Provider 矩阵扩到其他 CLI", () =
     provider: "anthropic",
     projectId: null,
     metadata: {},
-    settingsConfig: { env: { ANTHROPIC_MODEL: "grok-4.6" } },
-    credentialAgentCli: "claude-code",
+    settingsConfig: { models: [{ id: "grok-4.6" }] },
+    credentialAgentCli: "dsh",
     consumers: [{
       source: "RoleConfig hub",
       agentCli: "pi",
       model: null,
       projectId: null,
     }],
-  }) ?? "", /独占绑定|agent_cli=claude-code.*pi/);
+  }) ?? "", /独占绑定|agent_cli=dsh.*pi/);
   assert.match(validateCredentialRoleConfigBinding({
     source: "RoleConfig imported-role",
     purpose: "llm",
@@ -120,19 +118,19 @@ test("账号 agent_cli 独占：不可按 Provider 矩阵扩到其他 CLI", () =
     roleConfigProjectId: "project-1",
     provider: "anthropic",
     metadata: {},
-    credentialAgentCli: "claude-code",
-  }) ?? "", /独占绑定|agent_cli=claude-code.*pi/);
+    credentialAgentCli: "dsh",
+  }) ?? "", /独占绑定|agent_cli=dsh.*pi/);
   assert.match(validateCredentialRoleConfigBinding({
     source: "RoleConfig imported-role",
     purpose: "llm",
-    agentCli: "claude-code",
+    agentCli: "dsh",
     model: null,
     credentialProjectId: "project-1",
     roleConfigProjectId: "project-1",
     provider: "anthropic",
     metadata: {},
     credentialAgentCli: "pi",
-  }) ?? "", /独占绑定|agent_cli=pi.*claude-code/);
+  }) ?? "", /独占绑定|agent_cli=pi.*dsh/);
   assert.equal(validateCredentialRoleConfigBinding({
     source: "RoleConfig imported-role",
     purpose: "llm",
@@ -144,9 +142,9 @@ test("账号 agent_cli 独占：不可按 Provider 矩阵扩到其他 CLI", () =
     metadata: {},
     credentialAgentCli: "pi",
   }), null);
-  assert.equal(validateCredentialAgentCliExclusive("claude-code", null), null);
+  assert.equal(validateCredentialAgentCliExclusive("pi", null), null);
   assert.match(validateCredentialAgentCliExclusive("pi", "codex") ?? "", /非法或已退役/);
-  assert.equal(validateCredentialCompatibility("claude-code", "gateway"), null);
+  assert.match(validateCredentialAgentCliExclusive("pi", "claude-code") ?? "", /非法或已退役/);
   assert.equal(validateCredentialCompatibility("pi", "gateway"), null);
   assert.equal(validateCredentialCompatibility("dsh", "gateway"), null);
 });
@@ -154,11 +152,11 @@ test("账号 agent_cli 独占：不可按 Provider 矩阵扩到其他 CLI", () =
 test("兼容 provider 显式绑定仍要求账号 agent_cli 与角色一致，未绑定时可跨 CLI 共用", () => {
   const mismatch = planCredentialAgentCliFollow({
     roleAgentCli: "pi",
-    credentialAgentCli: "claude-code",
+    credentialAgentCli: "dsh",
     provider: "anthropic",
   });
   assert.equal(mismatch.action, "reject");
-  assert.match(mismatch.action === "reject" ? mismatch.error : "", /独占绑定|claude-code.*pi/);
+  assert.match(mismatch.action === "reject" ? mismatch.error : "", /独占绑定|dsh.*pi/);
   assert.deepEqual(
     planCredentialAgentCliFollow({
       roleAgentCli: "pi",
@@ -177,7 +175,7 @@ test("兼容 provider 显式绑定仍要求账号 agent_cli 与角色一致，�
   );
   assert.deepEqual(
     planCredentialAgentCliFollow({
-      roleAgentCli: "claude-code",
+      roleAgentCli: "dsh",
       credentialAgentCli: null,
       provider: "gateway",
     }),
@@ -185,27 +183,27 @@ test("兼容 provider 显式绑定仍要求账号 agent_cli 与角色一致，�
   );
 });
 
-test("不兼容 provider 仍拒绝跟随", () => {
+test("不兼容 provider 或已停用 CLI 仍拒绝跟随", () => {
   const plan = planCredentialAgentCliFollow({
     roleAgentCli: "claude-code",
     credentialAgentCli: "codex",
     provider: "openai",
   });
   assert.equal(plan.action, "reject");
-  assert.match(plan.action === "reject" ? plan.error : "", /claude-code.*anthropic.*openai/);
+  assert.match(plan.action === "reject" ? plan.error : "", /不再支持新配置/);
 });
 
 test("RoleConfig 导入绑定复用项目作用域与 provider 校验", () => {
   const base = {
     source: "RoleConfig imported-role",
     purpose: "llm",
-    agentCli: "claude-code",
+    agentCli: "pi",
     model: "claude-sonnet-4-5",
     credentialProjectId: "project-1",
     roleConfigProjectId: "project-1",
     provider: "anthropic",
     metadata: { allowed_model_ids: ["claude-sonnet-4-5"] },
-    credentialAgentCli: "claude-code",
+    credentialAgentCli: "pi",
   };
   assert.equal(validateCredentialRoleConfigBinding(base), null);
   assert.equal(validateCredentialRoleConfigBinding({ ...base, model: "claude-opus-4-1" }), null);
@@ -214,8 +212,8 @@ test("RoleConfig 导入绑定复用项目作用域与 provider 校验", () => {
     /全局 RoleConfig.*全局 Credential/,
   );
   assert.match(
-    validateCredentialRoleConfigBinding({ ...base, provider: "openai" }) ?? "",
-    /不兼容.*claude-code/,
+    validateCredentialRoleConfigBinding({ ...base, credentialAgentCli: "dsh" }) ?? "",
+    /独占绑定|agent_cli=dsh.*pi/,
   );
 });
 

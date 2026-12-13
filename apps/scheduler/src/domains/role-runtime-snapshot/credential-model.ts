@@ -58,7 +58,7 @@ export function selectCredentialSnapshotModel(input: {
   const { credential } = input;
   const agentCli = (isCurrentAgentCli(input.agentCli) ? input.agentCli : null)
     ?? credential.resolved_agent_cli
-    ?? (isCurrentAgentCli(credential.agent_cli) ? credential.agent_cli : "claude-code");
+    ?? (isCurrentAgentCli(credential.agent_cli) ? credential.agent_cli : "pi");
   const settingsConfig = credential.settings_config_json;
   const requestedModelRef = input.explicitModelRef;
   let selectedModel = input.modelRef ?? null;
@@ -89,7 +89,7 @@ export function selectCredentialSnapshotModel(input: {
       catalogRevision: typeof credential.model_catalog_fetched_at === "string"
         ? credential.model_catalog_fetched_at
         : `credential:${String(credential.id)}`,
-      compatibleAgentClis: agentCli === "claude-code" || agentCli === "pi" || agentCli === "dsh" ? [agentCli] : undefined,
+      compatibleAgentClis: agentCli === "pi" || agentCli === "dsh" ? [agentCli] : undefined,
     }),
     budgetForModel: (model) => model === resolvedSelection
       ? providerModelBudget({ agentCli, model: selectedModel, settingsConfig,
@@ -109,7 +109,7 @@ export function selectCredentialSnapshotModel(input: {
     : null;
   const requirementsRecord = requirements ?? {};
   const normalizedRequirements = {
-    agent_cli: agentCli === "claude-code" || agentCli === "pi" || agentCli === "dsh" ? agentCli : undefined,
+    agent_cli: agentCli === "pi" || agentCli === "dsh" ? agentCli : undefined,
     min_context_window: typeof requirementsRecord.min_context_window === "number"
       ? requirementsRecord.min_context_window
       : typeof requirementsRecord.context_window_tokens === "number" ? requirementsRecord.context_window_tokens : undefined,

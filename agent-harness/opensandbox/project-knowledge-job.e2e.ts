@@ -83,7 +83,7 @@ try {
   const encrypted = credentials.encryptSecret(secret);
   await sql`INSERT INTO credentials(id,name,kind,provider,ciphertext,nonce,auth_tag,fingerprint,last4,status,agent_cli,public_metadata_json)
     VALUES(${credentialId},'Disposable model','llm_provider','anthropic',${encrypted.ciphertext},${encrypted.nonce},${encrypted.auth_tag},
-      ${credentials.fingerprintOf(secret)},${credentials.last4Of(secret)},'active','claude-code',${sql.json({ base_url: model.url })})`;
+      ${credentials.fingerprintOf(secret)},${credentials.last4Of(secret)},'active','pi',${sql.json({ base_url: model.url })})`;
   const { freezeGatewayProviderBinding } = await import("../../apps/scheduler/src/gateway-provider-binding.js");
   const [boundCredential] = await sql`SELECT * FROM credentials WHERE id = ${credentialId}`;
   const gatewayProviderBinding = freezeGatewayProviderBinding({
@@ -123,8 +123,8 @@ try {
     const config = { mode, job_id: id, selector, skill_hash: skill.hash, skill_title: skillBody.title,
       skill_content: skillContent, memory_item_id: memory.itemId, memory_hash: memory.hash, memory_title: memoryBody.title };
     const snapshot = {
-      name: "analyze", role_kind: "role", agent_cli: "claude-code",
-      agent_runtime: snapshots.freezeAgentCliRuntime(snapshots.AGENT_CLI_RUNTIME_ADAPTERS["claude-code"]),
+      name: "analyze", role_kind: "role", agent_cli: "pi",
+      agent_runtime: snapshots.freezeAgentCliRuntime(snapshots.AGENT_CLI_RUNTIME_ADAPTERS.pi),
       credential_id: credentialId, credential_provider: "anthropic", gateway_provider_binding: gatewayProviderBinding,
       runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} }, model: "claude-sonnet-4-5", upstream_model: "claude-sonnet-4-5",
       env_vars: {}, env_keys: [], skills: [], commands: [], mcps: [], subagents: [], modules: [], module_selectors: [],

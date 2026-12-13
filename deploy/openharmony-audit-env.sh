@@ -19,7 +19,7 @@ required_commands=(
   clang clang++ clang-tidy scan-build
   llvm-symbolizer gdb objdump addr2line
   sparse cppcheck bear
-  node claude
+  node pi
 )
 for command_name in "${required_commands[@]}"; do
   if ! command -v "$command_name" >/dev/null 2>&1; then

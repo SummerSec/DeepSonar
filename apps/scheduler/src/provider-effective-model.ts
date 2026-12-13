@@ -16,11 +16,8 @@ export const CLI_DEFAULT_MODEL_PREFIX = "cli-default:" as const;
 
 /**
  * Built-in model each Agent CLI uses when RoleConfig and settings leave model empty.
- * Keep in sync with the governed CLI pin (Claude Code 2.1.312 → claude-opus-5).
  */
-export const AGENT_CLI_BUILTIN_DEFAULT_MODELS: Readonly<Record<string, string>> = Object.freeze({
-  "claude-code": "claude-opus-5",
-});
+export const AGENT_CLI_BUILTIN_DEFAULT_MODELS: Readonly<Record<string, string>> = Object.freeze({});
 
 export function agentCliBuiltinDefaultModel(agentCli: string): string | null {
   const model = AGENT_CLI_BUILTIN_DEFAULT_MODELS[agentCli];
@@ -160,11 +157,6 @@ export function snapshotUpstreamModel(snapshot: { model?: unknown; upstream_mode
   if (upstream) return bareUpstreamModelId(upstream);
   const requested = typeof snapshot.model === "string" ? snapshot.model.trim() : "";
   return requested || null;
-}
-
-/** #923: resolve Claude aliases before request generation, never inside the proxy. */
-export function frozenClaudeLaunchModel(snapshot: { model?: unknown; upstream_model?: unknown }): string | undefined {
-  return snapshotUpstreamModel(snapshot) ?? undefined;
 }
 
 export class ModelCatalogMismatchError extends Error {

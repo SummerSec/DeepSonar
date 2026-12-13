@@ -1,5 +1,5 @@
-import { BookOpen, CaretLeft, CaretRight, Monitor, Crosshair, Database, Gear, Globe, Key, MagnifyingGlass, Moon, Receipt, ShieldCheck, SignOut, Sun, User, X } from "@phosphor-icons/react";
-import { Agent, Device, Finding, ImageLayers, Market, Project, Run, Sonar } from "../components/BusinessIcons";
+import { BookOpen, CaretLeft, CaretRight, Monitor, Crosshair, Database, Gear, Key, MagnifyingGlass, Moon, Receipt, ShieldCheck, SignOut, Sun, User, X } from "@phosphor-icons/react";
+import { Agent, Audit, Device, Finding, ImageLayers, Market, Project, Run, Sonar } from "../components/BusinessIcons";
 import type { ComponentType } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router-dom";
@@ -21,11 +21,11 @@ type Icon = ComponentType<{ size?: number }>;
 const WORKSPACE_NAV: { to: string; end: boolean; label: string; caption: string; icon: Icon }[] = [
   { to: "/", end: true, label: "态势", caption: "全局风险与运行", icon: Sonar },
   { to: "/projects", end: false, label: "项目", caption: "审计工作空间", icon: Project },
-  { to: "/traffic-audit", end: false, label: "流量审计", caption: "跨项目网络证据", icon: Globe },
+  { to: "/traffic-audit", end: false, label: "审计", caption: "网络流量证据", icon: Audit },
 ];
 const CAPABILITY_NAV: { to: string; end: boolean; label: string; caption: string; icon: Icon; scopes: string[] }[] = [
   { to: "/agents", end: false, label: "Agent", caption: "角色与能力", icon: Agent, scopes: ["agents:read"] },
-  { to: "/agent-market", end: false, label: "Agent 市场", caption: "模板与模块", icon: Market, scopes: ["agents:read"] },
+  { to: "/agent-market", end: false, label: "市场", caption: "模板与模块", icon: Market, scopes: ["agents:read"] },
   { to: "/images", end: false, label: "镜像", caption: "可信运行环境", icon: ImageLayers, scopes: ["images:read"] },
   { to: "/devices", end: false, label: "设备", caption: "真实设备准入", icon: Device, scopes: ["tasks:read"] },
 ];
@@ -37,13 +37,13 @@ const PLATFORM_NAV: { to: string; label: string; caption: string; icon: Icon; sc
 const SECONDARY_COMMANDS = [
   { label: "跨项目发现", caption: "全局证据检索", to: "/findings", icon: Finding, group: "跨项目检索" },
   { label: "跨项目运行", caption: "调度与恢复队列", to: "/jobs", icon: Run, group: "跨项目检索" },
-  { label: "流量审计", caption: "跨项目网络流量证据", to: "/traffic-audit", icon: Globe, group: "跨项目检索" },
+  { label: "审计", caption: "跨项目网络流量证据", to: "/traffic-audit", icon: Audit, group: "跨项目检索" },
 ];
 const PROJECT_TABS: { seg: string; label: string; caption: string; icon: Icon }[] = [
   { seg: "tasks", label: "任务", caption: "意图与交付闭环", icon: Crosshair },
   { seg: "usage", label: "账本", caption: "用量与缓存命中", icon: Receipt },
   { seg: "findings", label: "风险与报告", caption: "风险发现与交付结论", icon: Finding },
-  { seg: "traffic", label: "流量", caption: "授权网络流量证据", icon: Globe },
+  { seg: "traffic", label: "审计", caption: "授权网络流量证据", icon: Audit },
   { seg: "data", label: "数据", caption: "导入与导出", icon: Database },
   { seg: "knowledge", label: "知识", caption: "记忆与 Skill", icon: BookOpen },
   { seg: "settings", label: "设置", caption: "角色与规则覆盖", icon: Gear },
@@ -361,8 +361,10 @@ function UserRailFooter({ collapsed }: { collapsed: boolean }) {
       <User size={14} className="shrink-0 text-zinc-500" />
       {!collapsed && (
         <div className="rail-user-meta">
-          <div className="truncate text-[11px] font-medium text-zinc-300">{label}</div>
-          <div className="truncate font-mono text-[9px] text-zinc-600">{role}</div>
+          <div className="truncate text-[12px] font-medium text-zinc-300">{label}</div>
+          {role && role.toLowerCase() !== label.toLowerCase() && (
+            <div className="truncate font-mono text-[10px] text-zinc-500">{role}</div>
+          )}
         </div>
       )}
       <button

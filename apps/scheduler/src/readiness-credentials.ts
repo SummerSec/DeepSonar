@@ -27,7 +27,7 @@ export async function resolveReadinessCredentials(
     if (!configId) continue;
     const preferredAgentCli = allowlist.default_agent_cli ?? role.global_agent_cli;
     const modelRef = allowlist.default_model_ref ?? role.global_model;
-    role.resolved_agent_cli = preferredAgentCli ?? "claude-code";
+    role.resolved_agent_cli = preferredAgentCli ?? "pi";
     role.resolved_model = modelRef;
     try {
       const chosen = await resolveProviderCredentialForJob({

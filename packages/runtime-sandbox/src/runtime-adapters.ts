@@ -11,10 +11,8 @@ import { isCorrectablePiCompactionError } from "./pi-length-recovery.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH } from "./pi-main-request-budget.js";
 import { modelRequestPolicyCommand } from "./model-request-policy.js";
 import { DSH_REQUEST_BUDGET_IMAGE_GUARD_SOURCE } from "./dsh-runtime-image-guard.js";
-import { createHash } from "node:crypto";
-import { CLAUDE_PRIVATE_KEY_HELPER_SOURCE, CLAUDE_PRIVATE_HELPER_PATH } from "./private-credential-reader.js";
 
-export type AgentCliId = "claude-code" | "dsh" | "pi";
+export type AgentCliId = "dsh" | "pi";
 
 export type AgentCliOutputMode = "jsonl" | "plain-final";
 
@@ -409,58 +407,6 @@ function fixedCapabilities(input: Partial<AgentCliCapabilities>): Readonly<Agent
     ...input,
   });
 }
-
-async function sandboxClaude(
-  host: RuntimeHost,
-  context: AdapterStartContext,
-  sessionId?: string,
-): Promise<RuntimeProcess> {
-  if (context.env.DEEPSONAR_REQUEST_POLICY_UPSTREAM) {
-    const digest = createHash("sha256").update(CLAUDE_PRIVATE_KEY_HELPER_SOURCE).digest("hex");
-    const guard = `const f=require('node:fs'),c=require('node:crypto');if(c.createHash('sha256').update(f.readFileSync(${JSON.stringify(CLAUDE_PRIVATE_HELPER_PATH)})).digest('hex')!==${JSON.stringify(digest)})process.exit(78)`;
-    const checked = await host.run(`node -e ${shellQuote(guard)}`, { timeoutMs: 10_000 });
-    if (checked.exitCode !== 0) throw new Error("CLAUDE_PRIVATE_HELPER_IMAGE_CONTENT_INVALID");
-  }
-  // Claude Code 恢复会话时仍接受相同的 stream-json 输入协议。恢复进程
-  // 建立后由 runner 向 stdin 写入恢复消息，因此固定命令只需携带 session ID。
-  let command = `claude -p`;
-  if (sessionId) command += ` --resume ${shellQuote(sessionId)}`;
-  command += " --input-format stream-json --output-format stream-json --include-partial-messages --verbose";
-  if (context.readOnlyConversation) {
-    command += ` --tools '' --strict-mcp-config --mcp-config ${shellQuote('{"mcpServers":{}}')} --setting-sources '' --disable-slash-commands`;
-  } else {
-    command += ` --mcp-config ${shellQuote(context.mcpConfigPath)} --permission-mode bypassPermissions`;
-  }
-  if (context.model) command += ` --model ${shellQuote(context.model)}`;
-  if (context.reasoning) command += ` --effort ${shellQuote(context.reasoning)}`;
-  if (context.systemPromptPath) command += ` --append-system-prompt "$(cat ${shellQuote(context.systemPromptPath)})"`;
-  return host.runAsync(modelRequestPolicyCommand(command, context.env, "claude-code"), {
-    cwd: context.cwd,
-    env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "70", ...context.env },
-  });
-}
-
-const claude = Object.freeze<RuntimeAdapter>({
-  id: "claude-code",
-  version: "2.1.312",
-  outputMode: "jsonl",
-  capabilities: fixedCapabilities({ streamEvents: true, platformControlApi: true, incrementalMessages: true, completionGate: true, sessionCapture: true, contextCompaction: true, contextCompactionPolicy: "automatic", reasoningEffort: true, interactiveTerminal: true }),
-  compatibleImageKeys: ALL_IMAGE_KEYS,
-  // Claude Code 2.1.312 is the governed pin (npm latest). That
-  // contract supports partial stream-json frames; do not pass this flag to
-  // an adapter whose pinned minimum does not support it.
-  start: (context) => sandboxClaude(context.host, context),
-  persistentSessionResume: true,
-  resume: (context) => sandboxClaude(context.host, context, context.sessionId),
-  encodeInput: (content) => JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n",
-  decodeOutput: (line, state) => {
-    const contextEvents = contextEventFromLine(line, state);
-    if (contextEvents.length > 0) return contextEvents;
-    const contextObservation = contextObservationFromProviderLine(line);
-    if (contextObservation.length > 0) return contextObservation;
-    return [line];
-  },
-});
 
 function beginPiMessageOutput(state: AdapterRuntimeState) {
   if (!state.piMessageOutput || state.piMessageOutput.complete) {
@@ -1133,7 +1079,6 @@ const dsh = Object.freeze<RuntimeAdapter>({
 });
 
 export const AGENT_CLI_RUNTIME_ADAPTERS: Readonly<Record<AgentCliId, RuntimeAdapter>> = Object.freeze({
-  "claude-code": claude,
   dsh,
   pi,
 });

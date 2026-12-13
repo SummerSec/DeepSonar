@@ -77,9 +77,9 @@ export function SharedAssetsPanel({ projectId }: { projectId: string | null }) {
   };
 
   return (
-    <div className="mx-auto w-full max-w-4xl">
+    <div className="w-full">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-ink-800 pb-4">
-        <div><h2 className="text-[15px] font-semibold text-zinc-100">{platform ? "平台共享资产" : "项目共享资产"}</h2><p className="mt-1 text-[12px] text-zinc-500">内容寻址并按 Job 冻结，只读挂载到 Worker 沙箱。</p></div>
+        <h2 className="text-[15px] font-semibold text-zinc-100">{platform ? "平台共享资产" : "项目共享资产"}</h2>
         {projectId && policy && (
           <label className="flex items-center gap-2 text-[12px] text-zinc-400">
             <input type="checkbox" checked={policy.platform_enabled} disabled={!writable || busy} onChange={async (event) => { setBusy(true); try { setPolicy(await api.updateSharedAssetPolicy(projectId, event.target.checked)); } catch (e) { setError(String(e)); } finally { setBusy(false); } }} />

@@ -26,7 +26,7 @@ export async function recordGatewaySnapshotNoStart(db: typeof sql,
   input: { jobId: string; attemptId: string; snapshot: unknown }): Promise<void> {
   const snapshot = object(input.snapshot);
   // The creation defect omitted the whole field; do not attest arbitrary damaged policies.
-  if (Object.hasOwn(snapshot, "runtime_knobs") || !["pi", "claude-code", "dsh"].includes(String(snapshot.agent_cli))) return;
+  if (Object.hasOwn(snapshot, "runtime_knobs") || !["pi", "dsh"].includes(String(snapshot.agent_cli))) return;
   await db.begin(async rawTx => {
     const tx = rawTx as unknown as typeof sql;
     const [locator] = await tx`SELECT canvas_id FROM jobs WHERE id=${input.jobId}`;

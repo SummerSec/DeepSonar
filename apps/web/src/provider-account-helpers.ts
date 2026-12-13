@@ -3,15 +3,27 @@ import { isCurrentAgentCli, type CurrentAgentCli } from "@deepsonar/shared-types
 import { extractModelsFromSettingsClient, type AgentCli } from "./credential-config-settings";
 
 export const CLI_LABEL: Record<string, string> = {
-  "claude-code": "Claude Code",
   pi: "Pi Coding Agent",
   dsh: "DeepSeek Harness",
+  "claude-code": "Claude Code（已停用）",
   "open-code": "OpenCode（已停用）",
   codex: "Codex（已停用）",
 };
 
 export function isMagpieRoutingGroup(modelId: string): boolean {
-  return modelId.trim().startsWith("group/");
+  const id = modelId.trim();
+  return id.startsWith("group/") || id.startsWith("auto/");
+}
+
+export function normalizeProviderBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)
+    ? trimmed
+    : (/^(?:localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[::1\]|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/|$)/iu.test(trimmed)
+      ? `http://${trimmed}`
+      : `https://${trimmed}`);
+  return withScheme.replace(/\/+$/u, "");
 }
 
 export function sortModelsWithGroupsFirst(models: readonly string[], preferredFirst?: string | null): string[] {
@@ -49,20 +61,18 @@ export function providerDisplayLabel(credential: Pick<ProviderCredential, "provi
 export function compatibleClisForCredentialView(
   credential: Pick<ProviderCredential, "provider" | "agent_cli" | "compatible_agent_clis">,
 ): CurrentAgentCli[] {
+  if (credential.agent_cli && !isCurrentAgentCli(credential.agent_cli)) return [];
   if (Array.isArray(credential.compatible_agent_clis) && credential.compatible_agent_clis.length > 0) {
     return credential.compatible_agent_clis.filter(isCurrentAgentCli);
   }
   if (isCurrentAgentCli(credential.agent_cli)) return [credential.agent_cli];
-  if (credential.agent_cli && !isCurrentAgentCli(credential.agent_cli)) return [];
-  if (credential.provider === "gateway" || credential.provider === "anthropic") {
-    return ["claude-code", "pi", "dsh"];
+  if (credential.provider === "gateway" || credential.provider === "anthropic" || credential.provider === "openai") {
+    return ["pi", "dsh"];
   }
-  if (credential.provider === "openai") return ["pi", "dsh"];
   return [];
 }
 
 export const AGENT_CLI_OPTIONS: ReadonlyArray<{ value: AgentCli; label: string }> = [
-  { value: "claude-code", label: "claude-code（Claude Code）" },
   { value: "pi", label: "pi（Pi Coding Agent）" },
   { value: "dsh", label: "dsh（DeepSeek Harness）" },
 ];
@@ -186,7 +196,7 @@ export function rawModelCatalog(credential: ProviderCredential | null): string[]
 }
 
 export function asRoleCli(agentCli: string): AgentCli {
-  return (["claude-code", "pi", "dsh", "codex", "open-code"].includes(agentCli) ? agentCli : "claude-code") as AgentCli;
+  return (["pi", "dsh", "claude-code", "codex", "open-code"].includes(agentCli) ? agentCli : "pi") as AgentCli;
 }
 
 export function filterEligibleRoleConfigs(

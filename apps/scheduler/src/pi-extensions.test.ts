@@ -382,7 +382,7 @@ test("runtime profiles bind OM to the same Job model, Pi route, and admitted ext
     model_ref: config.source_model, reasoning_effort: "low", context_window_tokens: 128_000,
     extensions: [{ id: extension.id, version: extension.version, integrity: extension.integrity }],
     system_prompt_ref: null, env_refs: [],
-    native_options: { claude_code: null, dsh: null, pi: {
+    native_options: { dsh: null, pi: {
       model: config.source_model, provider: config.source_provider,
       extensions: [extension.id], observational_memory: config,
     } },
@@ -390,7 +390,7 @@ test("runtime profiles bind OM to the same Job model, Pi route, and admitted ext
     profile_fingerprint: `sha256:${"0".repeat(64)}`,
   });
   for (const patch of [
-    { agent_cli: "claude-code" },
+    { agent_cli: "dsh" },
     { model_ref: "other-model" },
     { extensions: [] },
     { extensions: [{ ...profile.extensions[0], integrity: "unadmitted" }] },

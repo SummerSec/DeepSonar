@@ -157,34 +157,33 @@ export function TrafficAuditExplorer({
   return (
     <div className="flex flex-col gap-4">
       {/* KPI Dashboard Strip */}
-      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="theme-surface rounded-xl px-3.5 py-3 ring-1 ring-white/[.07]">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-500">采集状态</div>
-          <div className={`mt-1 text-[13px] font-medium ${stateMeta?.tone === "danger" ? "text-red-300" : stateMeta?.tone === "warn" ? "text-amber-300" : "text-zinc-100"}`}>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="theme-surface rounded-2xl px-4 py-3.5 ring-1 ring-[var(--line)]">
+          <div className="text-[12px] text-zinc-500">采集状态</div>
+          <div className={`mt-1.5 text-[16px] font-semibold ${stateMeta?.tone === "danger" ? "text-red-300" : stateMeta?.tone === "warn" ? "text-amber-300" : "text-zinc-100"}`}>
             {stateMeta?.label ?? "加载中…"}
           </div>
-          <div className="mt-0.5 text-[11px] text-zinc-500">{stateMeta?.hint ?? ""}</div>
         </div>
-        <div className="theme-surface rounded-xl px-3.5 py-3 ring-1 ring-white/[.07]">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-500">匹配流量记录</div>
-          <div className="mt-1 font-mono text-[18px] font-semibold text-zinc-100">{data ? data.total : "—"}</div>
-          <div className="mt-0.5 text-[11px] text-zinc-500">
-            当前页展示 {data?.items.length ?? 0} 条 · 归属未知 {unknownAttributionCount} 条
+        <div className="theme-surface rounded-2xl px-4 py-3.5 ring-1 ring-[var(--line)]">
+          <div className="text-[12px] text-zinc-500">匹配记录</div>
+          <div className="mt-1 font-mono text-[22px] font-semibold tabular-nums text-zinc-100">{data ? data.total : "—"}</div>
+          <div className="mt-0.5 text-[12px] text-zinc-500">
+            本页 {data?.items.length ?? 0} 条 · 归属未知 {unknownAttributionCount} 条
           </div>
         </div>
-        <div className="theme-surface rounded-xl px-3.5 py-3 ring-1 ring-white/[.07]">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-500">缺口与异常记录</div>
-          <div className={`mt-1 font-mono text-[18px] font-semibold ${incompleteCount > 0 ? "text-amber-300" : "text-emerald-300"}`}>
+        <div className="theme-surface rounded-2xl px-4 py-3.5 ring-1 ring-[var(--line)]">
+          <div className="text-[12px] text-zinc-500">异常记录</div>
+          <div className={`mt-1 font-mono text-[22px] font-semibold tabular-nums ${incompleteCount > 0 ? "text-amber-300" : "text-emerald-300"}`}>
             {data ? incompleteCount : "—"}
           </div>
-          <div className="mt-0.5 text-[11px] text-zinc-500">含中断、截断、明文不可见与失败</div>
+          <div className="mt-0.5 text-[12px] text-zinc-500">中断、截断或采集失败</div>
         </div>
-        <div className="theme-surface rounded-xl px-3.5 py-3 ring-1 ring-white/[.07]">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-500">采集会话与原文占用</div>
-          <div className="mt-1 font-mono text-[18px] font-semibold text-zinc-100">
-            {data ? `${data.sessions.length} 会话` : "—"}
+        <div className="theme-surface rounded-2xl px-4 py-3.5 ring-1 ring-[var(--line)]">
+          <div className="text-[12px] text-zinc-500">采集会话</div>
+          <div className="mt-1 font-mono text-[22px] font-semibold tabular-nums text-zinc-100">
+            {data ? `${data.sessions.length}` : "—"}
           </div>
-          <div className="mt-0.5 text-[11px] text-zinc-500">
+          <div className="mt-0.5 text-[12px] text-zinc-500">
             已落盘 {formatBytesCompact(totalBytesCaptured)} · 告警 {alertedSessions.length} 项
           </div>
         </div>
@@ -217,8 +216,8 @@ export function TrafficAuditExplorer({
       ) : loading ? (
         <div className="p-8 text-center font-mono text-[12px] text-zinc-500">正在加载网络流量证据…</div>
       ) : !data || data.items.length === 0 ? (
-        <div className="theme-surface rounded-xl p-8 text-center text-[12px] text-zinc-500 ring-1 ring-white/[.06]">
-          {stateMeta ? `${stateMeta.label}：${stateMeta.hint}` : "当前筛选下没有流量记录"}
+        <div className="theme-surface rounded-2xl p-8 text-center text-[13px] text-zinc-500 ring-1 ring-[var(--line)]">
+          {stateMeta?.hint ?? "当前筛选下没有流量记录"}
         </div>
       ) : (
         <>

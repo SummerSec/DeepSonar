@@ -378,10 +378,15 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .deep-sonar-mark__tail,
 .deep-sonar-mark__fin { stroke: none; }
 .deep-sonar-mark__belly,
-.deep-sonar-mark__eye { fill: var(--deep-sonar-mark-highlight, #fff); stroke: none; }
-.deep-sonar-mark__pulse { fill: none; stroke: var(--deep-sonar-mark-highlight, #fff); stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.55; }
-.deep-sonar-mark__pupil { fill: var(--deep-sonar-mark-end, #0052b4); stroke: none; }
-.deep-sonar-mark__smile { fill: none; stroke: var(--deep-sonar-mark-end, #0052b4); stroke-linecap: round; stroke-width: 1.05; }
+.deep-sonar-mark__sonar-core { fill: var(--deep-sonar-mark-highlight, #fff); stroke: none; }
+.deep-sonar-mark__loop,
+.deep-sonar-mark__pulse,
+.deep-sonar-mark__echo { fill: none; stroke: var(--deep-sonar-mark-highlight, #fff); stroke-linecap: round; stroke-linejoin: round; }
+.deep-sonar-mark__loop { stroke-width: 1.25; }
+.deep-sonar-mark__pulse { stroke-width: 1.45; }
+.deep-sonar-mark__echo { stroke-width: 1.05; opacity: .72; }
+.deep-sonar-mark__loop-node { fill: var(--deep-sonar-mark-highlight, #fff); stroke: var(--deep-sonar-mark-end, #0052b4); stroke-width: .72; }
+.deep-sonar-mark__sonar-core-inner { fill: var(--deep-sonar-mark-end, #0052b4); stroke: none; }
 .brand-lockup strong { display: block; color: #f2f4f5; font: 600 14px/1.1 var(--font-mono); letter-spacing: -.04em; text-transform: uppercase; }
 .brand-lockup span { display: block; margin-top: 5px; color: #636c71; font: 500 8px/1 var(--font-mono); letter-spacing: .2em; }
 
@@ -867,16 +872,20 @@ input[type="checkbox"], input[type="radio"] { width: 15px; height: 15px; border:
 .module-meta small { font: 400 8px var(--font-mono); }
 .role-card { position: relative; border: 1px solid var(--line) !important; background: var(--surface-control) !important; box-shadow: none !important; }
 .role-card:hover { border-color: var(--line-strong) !important; background: var(--surface-hover) !important; }
-.role-card::before { content: "ROLE"; position: absolute; top: -1px; right: -1px; padding: 2px 5px; color: #747d82; background: #181d20; font: 500 7px var(--font-mono); letter-spacing: .13em; }
-.settings-tabs { position: relative; min-height: 47px; align-items: stretch; border-bottom: 1px solid var(--line-strong); }
+.kind-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 9px; font-size: 11px; font-weight: 600; line-height: 1.4; }
+.kind-badge-hub { background: rgba(139, 92, 246, .16); color: #ddd6fe; border: 1px solid rgba(196, 181, 253, .35); }
+.kind-badge-system { background: rgba(245, 158, 11, .16); color: #fde68a; border: 1px solid rgba(252, 211, 77, .38); }
+html[data-color-scheme="light"] .kind-badge-hub { background: rgba(124, 58, 237, .12); color: #5b21b6; border-color: rgba(124, 58, 237, .28); }
+html[data-color-scheme="light"] .kind-badge-system { background: rgba(217, 119, 6, .12); color: #92400e; border-color: rgba(217, 119, 6, .28); }
+.settings-tabs { position: relative; min-height: 44px; align-items: stretch; border-bottom: 1px solid var(--line-strong); overflow-y: hidden; }
 .settings-tabs button { position: relative; border: 0; background: transparent; cursor: pointer; font-weight: 500; }
-.settings-tabs button::after { content: ""; position: absolute; right: 12px; bottom: -1px; left: 12px; height: 2px; background: transparent; transform: scaleX(.45); transition: background-color 180ms var(--ease-decel), transform 180ms var(--ease-snap); }
+.settings-tabs button::after { content: ""; position: absolute; right: 12px; bottom: 0; left: 12px; height: 2px; background: transparent; transform: scaleX(.45); transition: background-color 180ms var(--ease-decel), transform 180ms var(--ease-snap); }
 .settings-tabs button:hover { background: rgb(255 255 255 / .025); }
 .settings-tabs button.is-active { color: #eef2f1; background: rgb(var(--accent-rgb) / .045); }
 .settings-tabs button.is-active::after { background: var(--accent); transform: scaleX(1); }
-.settings-content { max-width: 1320px; }
-.settings-role-intro { max-width: 900px; padding: 13px 15px; border-left: 2px solid rgb(var(--accent-rgb) / .62); background: rgb(var(--accent-rgb) / .035); }
-.role-form-panel { max-width: 1120px; }
+.settings-content { max-width: none; }
+.settings-role-intro { max-width: none; padding: 13px 15px; border-left: 2px solid rgb(var(--accent-rgb) / .62); background: rgb(var(--accent-rgb) / .035); }
+.role-form-panel { max-width: none; }
 
 .agents-page-header .page-header { align-items: center; margin-bottom: 22px; padding-bottom: 18px; }
 .agents-page-header .page-header h1 { margin-top: 7px; font-size: clamp(30px, 3vw, 42px); }
@@ -1540,7 +1549,6 @@ input:not([type="checkbox"]):not([type="radio"]):focus, textarea:focus, select:f
 .settings-panel > div:nth-child(2) { border-radius: 10px !important; }
 .settings-panel > div:nth-child(2) button, .role-card button { border-radius: 7px !important; }
 .role-card { border-radius: 12px !important; }
-.role-card::before { border-radius: 0 10px 0 6px !important; }
 
 /* Role runtime configuration is a full-width operations workbench, not a long inline form. */
 .role-config-editor {
@@ -2781,7 +2789,6 @@ input[type="password"]::-webkit-textfield-decoration-container {
 /* Dashboard quick-start: a compact intent rail, not a generic form card. */
 .intent-launch-rail { margin-bottom: 14px; }
 .intent-launch-core { position: relative; overflow: hidden; padding: 22px 24px 20px; background: var(--panel-raised); }
-.intent-launch-core::after { content: ""; position: absolute; top: 0; right: 13%; width: 1px; height: 100%; background: linear-gradient(180deg, transparent, rgb(var(--accent-rgb) / .19), transparent); opacity: .55; pointer-events: none; }
 .intent-launch-header { position: relative; z-index: 1; display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; }
 .intent-launch-header h2 { margin-top: 10px; color: var(--text); font-size: clamp(22px, 2.4vw, 31px); font-weight: 600; letter-spacing: -.04em; line-height: 1.12; }
 .intent-launch-header p { max-width: 680px; margin-top: 9px; color: var(--muted); font-size: 12px; line-height: 1.75; }
@@ -2885,7 +2892,6 @@ input[type="password"]::-webkit-textfield-decoration-container {
 
 @media (max-width: 767px) {
   .intent-launch-core { padding: 18px 15px 16px; }
-  .intent-launch-core::after { right: 4%; }
   .intent-launch-header { gap: 8px; }
   .intent-launch-cancel { top: 15px; right: 15px; }
   .intent-launch-header h2 { font-size: 24px; }
@@ -3082,7 +3088,6 @@ html[data-color-scheme="light"] .surface-shell.is-selected .surface-core { backg
 html[data-color-scheme="light"] .data-table td { border-color: rgba(28,36,48,.08); }
 html[data-color-scheme="light"] .role-card { background: #f4f5f7 !important; }
 html[data-color-scheme="light"] .role-card:hover { background: #fafbfc !important; }
-html[data-color-scheme="light"] .role-card::before { color: #65707c; background: #e0e3e8; }
 html[data-color-scheme="light"] .selector-trigger,
 html[data-color-scheme="light"] .selector-search,
 html[data-color-scheme="light"] .selector-popover,
@@ -3485,24 +3490,25 @@ html[data-color-scheme="light"] .command-trigger:focus-visible {
 .help-tip-mark {
   display: inline-grid;
   place-items: center;
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
   position: relative;
-  top: -0.2em; /* 轻微上标，避免被 overflow-hidden 卡片顶边裁切 */
-  border: 1px solid color-mix(in srgb, var(--accent, #ff5a50) 35%, #3f4a4f);
+  top: -0.1em;
+  border: 1px solid var(--line-strong);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent, #ff5a50) 10%, #0d1214);
-  color: color-mix(in srgb, var(--accent, #ff5a50) 75%, #9aa6ac);
-  font: 700 9px/1 var(--font-mono, ui-monospace, monospace);
+  background: var(--surface-control);
+  color: var(--muted);
+  font: 600 10px/1 var(--font-sans, system-ui, sans-serif);
   cursor: help;
   padding: 0;
   flex: none;
+  transition: border-color 140ms, color 140ms, background-color 140ms;
 }
 .help-tip-mark:hover,
 .help-tip-mark:focus-visible {
-  border-color: color-mix(in srgb, var(--accent, #ff5a50) 65%, #3f4a4f);
-  background: color-mix(in srgb, var(--accent, #ff5a50) 18%, #0d1214);
-  color: #e8f0ed;
+  border-color: var(--accent);
+  background: var(--surface-selected);
+  color: var(--accent);
   outline: none;
 }
 .help-tip-bubble {

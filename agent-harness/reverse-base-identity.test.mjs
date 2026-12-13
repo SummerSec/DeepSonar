@@ -20,7 +20,7 @@ import {
 
 const WORKFLOW = fileURLToPath(new URL("../.github/workflows/reverse-runtime.yml", import.meta.url));
 const CLI = fileURLToPath(new URL("./reverse-base-identity.mjs", import.meta.url));
-const CONSUMERS = ["reverse-runtime-images", "claude-budget-acceptance", "pi-om-acceptance"];
+const CONSUMERS = ["reverse-runtime-images", "pi-om-acceptance"];
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const PLATFORM = "linux/amd64";
@@ -265,19 +265,19 @@ test("original native base build stays as the default path", () => {
 test("consumers keep consuming the mutable tag they always consumed", () => {
   const text = workflowText();
   assert.match(jobBlock(text, "reverse-runtime-images"), /--build-arg BASE_IMAGE=deepsonar-base:reverse-ci/);
-  assert.match(jobBlock(text, "claude-budget-acceptance"), /CLAUDE_BUDGET_IMAGE: deepsonar-base:reverse-ci/);
+  assert.match(jobBlock(text, "pi-om-acceptance"), /deepsonar-base:reverse-ci/);
 });
 
-test("acceptance keeps its four dependency results and per-suite verdicts", () => {
+test("acceptance keeps its dependency results and per-suite verdicts", () => {
   const text = workflowText();
   const block = jobBlock(text, "reverse-runtime-acceptance");
-  assert.match(block, /needs: \[plan, reverse-runtime-images, claude-budget-acceptance, pi-om-acceptance\]/);
+  assert.match(block, /needs: \[plan, reverse-runtime-images, pi-om-acceptance\]/);
   // #976: each planned suite is judged individually; a skipped planned suite or
   // a suite that ran while unplanned still fails the summary.
-  for (const result of ["PLAN_RESULT", "REVERSE_RESULT", "CLAUDE_RESULT", "PI_OM_RESULT"]) {
+  for (const result of ["PLAN_RESULT", "REVERSE_RESULT", "PI_OM_RESULT"]) {
     assert.ok(block.includes(`${result}: `), `${result} must stay wired`);
   }
-  for (const suite of ["reverse", "claude", "pi-om"]) {
+  for (const suite of ["reverse", "pi-om"]) {
     assert.ok(block.includes(`$(planned ${suite})`), `${suite} must be gated on the plan`);
   }
   assert.ok(block.includes('[ "$PLAN_RESULT" = success ]'));

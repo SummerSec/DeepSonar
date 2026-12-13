@@ -32,7 +32,7 @@ function baseInput(overrides: Partial<ReadinessEvaluationInput> = {}): Readiness
         project_model: null,
         project_runtime_image_key: null,
         global_config_id: hubConfigId,
-        global_agent_cli: "claude-code",
+        global_agent_cli: "pi",
         global_model: "claude-sonnet-4-5",
         global_runtime_image_key: "deepsonar-base",
       },
@@ -43,7 +43,7 @@ function baseInput(overrides: Partial<ReadinessEvaluationInput> = {}): Readiness
         kind: "role",
         project_config_id: workerConfigId,
         project_config_scope: "project",
-        project_agent_cli: "claude-code",
+        project_agent_cli: "pi",
         project_model: "claude-sonnet-4-5",
         project_runtime_image_key: "deepsonar-audit",
         global_config_id: null,
@@ -63,7 +63,7 @@ function baseInput(overrides: Partial<ReadinessEvaluationInput> = {}): Readiness
         project_id: null,
         status: "active",
         public_metadata_json: {},
-        agent_cli: "claude-code",
+        agent_cli: "pi",
       },
       {
         role_config_id: workerConfigId,
@@ -75,7 +75,7 @@ function baseInput(overrides: Partial<ReadinessEvaluationInput> = {}): Readiness
         project_id: projectId,
         status: "active",
         public_metadata_json: {},
-        agent_cli: "claude-code",
+        agent_cli: "pi",
       },
     ],
     runtimeImages: [
@@ -261,8 +261,8 @@ test("real preflight resolves a model from Credential settings when RoleConfig m
     })),
     credentials: baseInput().credentials?.map((credential) => ({
       ...credential,
-      agent_cli: "claude-code",
-      settings_config_json: { env: { ANTHROPIC_MODEL: "claude-sonnet-4-5" } },
+      agent_cli: "pi",
+      settings_config_json: { provider: "anthropic", api: "anthropic-messages", models: [{ id: "claude-sonnet-4-5" }] },
     })),
   });
   const result = evaluateReadiness(input);
@@ -375,24 +375,24 @@ test("real preflight rejects drift from the kernel-resolved CLI", () => {
       : role),
     credentials: baseInput().credentials?.map((credential) => ({
       ...credential,
-      agent_cli: "claude-code",
-      settings_config_json: { env: { ANTHROPIC_MODEL: "grok-4.6" } },
+      agent_cli: "dsh",
+      settings_config_json: { config: "agent-default-model:\n  provider: anthropic\n  model: grok-4.6\n" },
     })),
   }));
   assert.equal(result.ready, false);
   const incompatible = result.checks.find((check) => check.code === "CREDENTIAL_CLI_INCOMPATIBLE" && check.role?.name === "audit");
   assert.ok(incompatible);
   assert.equal(incompatible?.state, "fail");
-  assert.match(incompatible?.message ?? "", /独占绑定|agent_cli=claude-code/);
+  assert.match(incompatible?.message ?? "", /独占绑定|agent_cli=dsh/);
   assert.equal(result.checks.some((check) => check.code === "CREDENTIAL_CLI_HINT_DRIFT"), false);
 });
 
 test("real preflight fails closed for CLI/provider and untrusted image mismatches", () => {
   const input = baseInput({
     roles: baseInput().roles.map((role) => role.name === "audit"
-      ? { ...role, project_agent_cli: "claude-code", project_model: "claude-opus-4-1" }
+      ? { ...role, project_agent_cli: "pi", project_model: "claude-opus-4-1" }
       : role),
-    credentials: baseInput().credentials?.map((credential) => ({ ...credential, provider: "openai" })) ,
+    credentials: baseInput().credentials?.map((credential) => ({ ...credential, agent_cli: "dsh", provider: "openai" })),
     runtimeImages: baseInput().runtimeImages?.map((image) => image.image_key === "deepsonar-audit"
       ? { ...image, trust_status: "quarantined", admission_scan_id: null }
       : image),
@@ -489,7 +489,7 @@ test("global real readiness leaves project-scoped runtime images unresolved", ()
           project_config_id: null,
           project_config_scope: "none",
           global_config_id: workerConfigId,
-          global_agent_cli: "claude-code",
+          global_agent_cli: "pi",
           global_model: "claude-sonnet-4-5",
           global_runtime_image_key: "deepsonar-audit",
         }
@@ -612,7 +612,7 @@ test("all actionable readiness checks carry stable repair metadata by scope", ()
     baseInput({ credentials: [...(baseInput().credentials ?? []), { ...(baseInput().credentials ?? [])[0]!, role_config_id: workerConfigId, purpose: "llm" }] }),
     baseInput({ credentials: baseInput().credentials?.map((credential) => credential.role_config_id === workerConfigId ? { ...credential, project_id: "99999999-9999-4999-8999-999999999999" } : credential) }),
     baseInput({ credentials: baseInput().credentials?.map((credential) => credential.role_config_id === workerConfigId ? { ...credential, provider: "unknown-provider" } : credential) }),
-    baseInput({ credentials: baseInput().credentials?.map((credential) => credential.role_config_id === workerConfigId ? { ...credential, provider: "openai" } : credential) }),
+    baseInput({ credentials: baseInput().credentials?.map((credential) => credential.role_config_id === workerConfigId ? { ...credential, agent_cli: "dsh", provider: "openai" } : credential) }),
     baseInput({ credentials: baseInput().credentials?.map((credential) => credential.role_config_id === workerConfigId ? { ...credential, status: "disabled" } : credential) }),
     baseInput({ credentials: baseInput().credentials?.map((credential) => credential.role_config_id === workerConfigId ? { ...credential, kind: "git" } : credential) }),
     baseInput({ audits: baseInput().audits?.map((audit) => audit.action === "credential.test" ? { ...audit, result: "error" } : audit) }),
@@ -665,7 +665,7 @@ test("all actionable readiness checks carry stable repair metadata by scope", ()
       project_model: null,
       project_runtime_image_key: null,
       global_config_id: role.name === "hub_reason" ? hubConfigId : workerConfigId,
-      global_agent_cli: "claude-code",
+      global_agent_cli: "pi",
       global_model: "claude-sonnet-4-5",
       global_runtime_image_key: role.name === "hub_reason" ? "deepsonar-base" : "deepsonar-audit",
     })),
@@ -813,20 +813,24 @@ async function credentialFirstReadiness(
 function readinessCandidate(id: string, agentCli: string, project: string | null = null) {
   return {
     id, name: "Fake provider", provider: "anthropic", status: "active", project_id: project,
-    agent_cli: agentCli, settings_config_json: {}, public_metadata_json: {}, meta_json: {},
+    agent_cli: agentCli,
+    settings_config_json: agentCli === "dsh"
+      ? { config: "llm-pi-ai:\n  providers:\n    anthropic:\n      api: anthropic-messages\n      baseURL: https://api.anthropic.com\n      models:\n        - id: claude-sonnet-4-5\nagent-default-model:\n  provider: anthropic\n  model: claude-sonnet-4-5\n" }
+      : {},
+    public_metadata_json: {}, meta_json: {},
     model_catalog_json: [], model_catalog_fetched_at: null, health_status: "ok",
   };
 }
 
 test("#757 readiness adopts a unique credential CLI and ignores stale project RoleConfig identity", async () => {
-  const result = await credentialFirstReadiness([readinessCandidate(credentialId, "pi")], {}, "claude-code");
+  const result = await credentialFirstReadiness([readinessCandidate(credentialId, "pi")], {}, "dsh");
   assert.equal(result.checks.some((check) => check.code === "CREDENTIAL_MISSING" || check.code === "CREDENTIAL_CLI_INCOMPATIBLE"), false);
   assert.ok(result.checks.filter((check) => check.role).every((check) => check.role?.agent_cli === "pi"));
 });
 
 test("#757 readiness reports credential ambiguity with resolver RepairFeedback", async () => {
   const result = await credentialFirstReadiness([
-    readinessCandidate(credentialId, "pi"), readinessCandidate(scanId, "claude-code"),
+    readinessCandidate(credentialId, "pi"), readinessCandidate(scanId, "dsh"),
   ]);
   const ambiguous = result.checks.find((check) => check.code === "CREDENTIAL_BINDING_AMBIGUOUS");
   assert.equal(ambiguous?.repair?.code, "provider_credential_multi_match");
@@ -835,10 +839,10 @@ test("#757 readiness reports credential ambiguity with resolver RepairFeedback",
 });
 
 test("#757 readiness resolves project preference before explicit global preference", async () => {
-  const candidates = [readinessCandidate(credentialId, "pi"), readinessCandidate(scanId, "claude-code")];
-  const global = await credentialFirstReadiness(candidates, {}, "claude-code");
-  assert.ok(global.checks.filter((check) => check.role).every((check) => check.role?.agent_cli === "claude-code"));
-  const project = await credentialFirstReadiness(candidates, { default_agent_cli: "pi" }, "claude-code");
+  const candidates = [readinessCandidate(credentialId, "pi"), readinessCandidate(scanId, "dsh")];
+  const global = await credentialFirstReadiness(candidates, {}, "dsh");
+  assert.ok(global.checks.filter((check) => check.role).every((check) => check.role?.agent_cli === "dsh"));
+  const project = await credentialFirstReadiness(candidates, { default_agent_cli: "pi" }, "dsh");
   assert.ok(project.checks.filter((check) => check.role).every((check) => check.role?.agent_cli === "pi"));
 });
 
@@ -860,7 +864,7 @@ test("#757 a project credential can satisfy an inherited global RoleConfig withi
 
 
 test("#1078 readiness treats capacity as waiting without reporting missing configuration", async () => {
-  const result = await credentialFirstReadiness([{ ...readinessCandidate(credentialId, "claude-code"),
+  const result = await credentialFirstReadiness([{ ...readinessCandidate(credentialId, "pi"),
     public_metadata_json: { max_concurrent: 0 } }]);
   const capacity = result.checks.find(check => check.code === "CREDENTIAL_AT_CAPACITY");
   assert.equal(capacity?.state, "attention");
@@ -870,7 +874,7 @@ test("#1078 readiness treats capacity as waiting without reporting missing confi
 });
 
 test("#1078 readiness exposes temporary health failure with its precise repair", async () => {
-  const result = await credentialFirstReadiness([{ ...readinessCandidate(credentialId, "claude-code"),
+  const result = await credentialFirstReadiness([{ ...readinessCandidate(credentialId, "pi"),
     health_status: "error", health_error_category: "network" }]);
   const health = result.checks.find(check => check.code === "CREDENTIAL_HEALTH_UNAVAILABLE");
   assert.equal(health?.state, "fail");

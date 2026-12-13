@@ -1,8 +1,8 @@
-import { BookOpen, CaretRight, Crosshair, Database, Gear, Globe, Receipt } from "@phosphor-icons/react";
+import { BookOpen, CaretRight, Crosshair, Database, Gear, Receipt } from "@phosphor-icons/react";
 import { useCallback, useEffect, useRef, useState, type ComponentType } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useParams } from "react-router-dom";
 import { api, type Project } from "../api";
-import { Finding } from "../components/BusinessIcons";
+import { Audit, Finding } from "../components/BusinessIcons";
 
 type TabIcon = ComponentType<{ size?: number }>;
 
@@ -10,7 +10,7 @@ const TABS: { to: string; label: string; icon: TabIcon }[] = [
   { to: "tasks", label: "任务", icon: Crosshair },
   { to: "usage", label: "账本", icon: Receipt },
   { to: "findings", label: "风险报告", icon: Finding },
-  { to: "traffic", label: "流量", icon: Globe },
+  { to: "traffic", label: "审计", icon: Audit },
   { to: "data", label: "数据", icon: Database },
   { to: "knowledge", label: "知识", icon: BookOpen },
   { to: "settings", label: "设置", icon: Gear },
@@ -69,13 +69,13 @@ export function ProjectLayout() {
       {!onCanvas && (
         <header className="mx-3 mt-3 flex shrink-0 flex-col items-stretch gap-2 rounded-[20px] bg-white/[.025] px-3 py-2 ring-1 ring-white/[.055] sm:min-h-14 sm:flex-row sm:items-center sm:gap-3 sm:px-4">
           <div className="flex min-w-0 shrink items-center gap-2">
-            <span className="hidden shrink-0 font-mono text-[9px] tracking-[.16em] text-zinc-700 sm:inline">PROJECT</span>
-            <CaretRight size={11} className="hidden shrink-0 text-zinc-700 sm:block" />
-            <div className="truncate text-[12px] font-medium text-zinc-200">
+            <span className="hidden shrink-0 text-[11px] text-zinc-500 sm:inline">项目</span>
+            <CaretRight size={11} className="hidden shrink-0 text-zinc-600 sm:block" />
+            <div className="truncate text-[13px] font-medium text-zinc-200">
               {project?.name ?? "加载中…"}
             </div>
           </div>
-          {project?.status === "archived" && <span className="hidden shrink-0 rounded-full bg-white/[.03] px-2 py-1 font-mono text-[8px] text-zinc-600 md:inline">ARCHIVED</span>}
+          {project?.status === "archived" && <span className="hidden shrink-0 rounded-full bg-white/[.03] px-2 py-0.5 text-[11px] text-zinc-500 md:inline">已归档</span>}
           <div className="relative -mx-1 min-w-0 max-w-full sm:mx-0 sm:ml-auto">
             <nav
               ref={navRef}

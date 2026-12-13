@@ -42,11 +42,11 @@ test("manual repair generation: HTTP admission, Gateway accounting and final set
     await sql`INSERT INTO agent_roles(id,name,title,description,builtin,kind,ui_color)
       VALUES(${roleId},${roleName},'repair fixture','synthetic only',false,'role','#c084fc')`;
     await sql`INSERT INTO role_configs(id,role_id,project_id,agent_cli,model)
-      VALUES(${roleConfigId},${roleId},NULL,'claude-code','model-a')`;
+      VALUES(${roleConfigId},${roleId},NULL,'pi','model-a')`;
     const encrypted = encryptSecret("synthetic-credential-only");
     await sql`INSERT INTO credentials(id,name,kind,provider,project_id,ciphertext,nonce,auth_tag,fingerprint,last4,status,agent_cli,settings_config_json,public_metadata_json)
       VALUES(${credentialId},'synthetic repair','llm_provider','anthropic',${projectId},${encrypted.ciphertext},${encrypted.nonce},${encrypted.auth_tag},
-        'synthetic','only','active','claude-code',${sql.json({ env: { ANTHROPIC_MODEL: "model-a", ANTHROPIC_DEFAULT_SONNET_MODEL: "model-b" } })},
+        'synthetic','only','active','pi',${sql.json({ provider: "anthropic", api: "anthropic-messages", models: [{ id: "model-a" }, { id: "model-b" }] })},
         ${sql.json({ base_url: `http://127.0.0.1:${address.port}` })})`;
     // Catalog admission is real SQL; runner remains the fake instance created at
     // module import. Never call Dispatcher/provision/model execution in this scope.
@@ -1455,7 +1455,7 @@ test("manual repair generation: HTTP admission, Gateway accounting and final set
         }
       } finally {
         responseTokens = 4;
-        await sql`UPDATE role_configs SET agent_cli='claude-code' WHERE id=${roleConfigId}`;
+        await sql`UPDATE role_configs SET agent_cli='pi' WHERE id=${roleConfigId}`;
         await sql`UPDATE credentials SET agent_cli=${originalCredential.agent_cli},settings_config_json=${sql.json(originalCredential.settings_config_json)} WHERE id=${credentialId}`;
       }
     });

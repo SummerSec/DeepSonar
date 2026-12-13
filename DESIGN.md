@@ -195,7 +195,7 @@ Task Report / Finding Report / SARIF 导出 / 人工处置
 
 - Hub 仅能提出工作角色 Intent，`verify_finding` 与 `report` 为 Scheduler 派生系统 Job；单 Canvas 同时最多一个活跃 Hub。
 - Hub 仅可引用当前画布已投影的 canonical UUID 与数据库 Finding UUID；字段名、别名、跨画布 ID 与占位符均拒绝。
-- 当前治理新执行 CLI 为 **Claude Code、Pi、DSH**；历史 Codex/OpenCode 归档仅供只读查看。
+- 当前治理新执行 CLI 为 **Pi（默认）、DSH**；历史 Claude Code/Codex/OpenCode 归档仅供只读查看。
 
 ---
 
@@ -281,8 +281,8 @@ pending → claimed → provisioning → running → succeeded
 - **终态快照归档第一阶段（#1313）**：已接线的终态路径在状态事务内将 `jobs.agent_snapshot_json` 归档至 `job_snapshots`；仅在摘要变化时刷新归档。读路径仍使用 `jobs`，未回填历史终态。镜像自动撤销路径不写归档，归档不能当作完整终态历史。见[归档实现](apps/scheduler/src/domains/job-lifecycle/terminal-snapshot.ts)与[数据库基线](database/schema.sql)。
 - **提示词组合（`prompt.composition` v1，#594）**：平台必需协议恒纳入不可覆盖；业务顺序为 **任务派发 → 项目 RoleConfig → 全局默认**；记录各层版本、摘要与注入通道（CLI 不支持则拒绝），自然语言不扩权。
 - **统一网关优先与 CLI 无关共享凭据（#690 / #757 / #1078 / #1554）**：
-  - 新增首选 `gateway` Provider（支持 Magpie 等多协议统一网关，同时兼容 `claude-code` / `pi` / `dsh`），并保留直连单协议 `anthropic` 与 `openai`。`llm_provider` 凭据默认 `agent_cli = null`（按协议兼容矩阵跨 CLI 共享；`gateway` 禁止限定单一 CLI，显式设置 `agent_cli` 时保留单 CLI 锁定，已退役值仍 fail closed）；`role_credentials` / `batch-bind` 已删。
-  - Scheduler 先按项目作用域、active、Provider、模型与显式白名单筛选凭据，结合项目/Hub CLI 偏好确定目标 CLI，并在快照阶段按目标 CLI 自动合成 `.claude/settings.json`、`.pi/agent/models.json` 或 DSH `llm-pi-ai` 配置；多账号池按三层（凭据/模型/Provider）最小余量比例降序、在途数升序等规则排序，全满则冻结等待并合并唤醒，不计排队时间为执行超时；无法消歧返 `provider_credential_multi_match`，失效白名单返 `provider_credential_allowlist_stale`。详见[运行时视图](docs/architecture/06-runtime-view.md#凭据与-cli-解析757)与 [ADR 0028](docs/architecture/adr/0028-unified-gateway-provider-model.md)。
+  - 新增首选 `gateway` Provider（支持 Magpie 等多协议统一网关，同时兼容 `pi` / `dsh`），并保留直连单协议 `anthropic` 与 `openai`。`llm_provider` 凭据默认 `agent_cli = null`（按协议兼容矩阵跨 CLI 共享；`gateway` 禁止限定单一 CLI，显式设置 `agent_cli` 时保留单 CLI 锁定，已退役值仍 fail closed）；`role_credentials` / `batch-bind` 已删。
+  - Scheduler 先按项目作用域、active、Provider、模型与显式白名单筛选凭据，结合项目/Hub CLI 偏好确定目标 CLI（默认 `pi`），并在快照阶段按目标 CLI 自动合成 `.pi/agent/models.json` 或 DSH `llm-pi-ai` 配置；多账号池按三层（凭据/模型/Provider）最小余量比例降序、在途数升序等规则排序，全满则冻结等待并合并唤醒，不计排队时间为执行超时；无法消歧返 `provider_credential_multi_match`，失效白名单返 `provider_credential_allowlist_stale`。详见[运行时视图](docs/architecture/06-runtime-view.md#凭据与-cli-解析757)与 [ADR 0028](docs/architecture/adr/0028-unified-gateway-provider-model.md)。
   - 选模支持 `model_selection_mode`（`all_discovered` 默认同步 `/v1/models` 并优先展示 Magpie 路由组 ID 如 `group/*`，或 `allowlist` 仅启用已选子集）与 `default_model`；历史固定方言凭据仍按 `settings_config_json` 解析。无论何种模式，Job 创建仍将单一模型/路由组与预算冻结进不可变快照；项目默认模型与创建诊断见 [#966](docs/architecture/09-interface-specs.md#项目默认模型与创建冲突966)。
 - **凭据引用保护与安全删除（#914 / #925 / #1002 P1-7A）**：凭据删除与项目设置/OCI 扫描共用凭据行锁，活动引用与未结束 Job 阻止删除（[凭据引用保护](docs/architecture/09-interface-specs.md#项目凭据引用保护914-切片)）；删除事务先撤销全部 Gateway token 再删秘密，保留历史 token/usage ledger 身份与已用额度（[删除凭据与历史预算](docs/MODEL_GATEWAY_TRANSPARENCY.md#删除凭据与历史预算1002-p1-7a)）。
 - **数据库重建身份与 ACL 保全（#757 / #1002 P1-6 & P2-13）**：旧库跨 v60 重建执行角色身份复核，仅管理员显式 `--reset-role-identity` 重置（[database/README.md](database/README.md#v60-角色身份复核757)）；直接重建同事务保存并恢复 `public` 有效 ACL、默认授权与列级 grant option（[重建授权保全](database/README.md#重建授权保全1002-p2-13)）；Canvas/Finding 级联外键补全前导列索引（[节点引用索引](database/README.md#canvas-节点引用索引1002-p1-6)）。
@@ -314,7 +314,7 @@ pending → claimed → provisioning → running → succeeded
 **受治理断点续做（#1181）**：只写续做审计不能授权执行。Dispatcher 在分配凭据或启动沙箱前拒绝仅有审计的后继。
 
 - [内部 SQL 摘要](docs/architecture/06-runtime-view.md#内部平台状态摘要的断点续做1181)由 Scheduler 注册，只统计当前项目的待处理与运行中 Job。启动对账核对审计断点与原预算，只登记一次后继。
-- [内部只读原生摘要](docs/architecture/06-runtime-view.md#内部只读原生会话续做1181)只支持 Pi 和 Claude Code，经 Management 由已认证管理员显式授权一次。创建时冻结项目准入的 CLI、模型、镜像与许可；没有工具或外部目标执行权限。仅在重验原生完整回合、封存字节、清理、撤权、效果与账本后，后继领取事务才消费许可。仍使用原预算与截止时间。
+- [内部只读原生摘要](docs/architecture/06-runtime-view.md#内部只读原生会话续做1181)支持 Pi，经 Management 由已认证管理员显式授权一次。创建时冻结项目准入的 CLI、模型、镜像与许可；没有工具或外部目标执行权限。仅在重验原生完整回合、封存字节、清理、撤权、效果与账本后，后继领取事务才消费许可。仍使用原预算与截止时间。
 - 不自动重跑普通业务 Job，不从断点推断旧效果可重放。后继再次中断时保留证据并停止。
 
 ---

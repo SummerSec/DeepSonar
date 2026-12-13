@@ -101,7 +101,7 @@ test("base CLI and OM locks cover the full npm graph and retain declared root/SD
   const docker = readFileSync(new URL("../deploy/Dockerfile.agent", import.meta.url), "utf8");
   const arg = name => docker.match(new RegExp(`^ARG ${name}=(.+)$`, "m"))?.[1];
   for (const [directory, roots] of [
-    ["base-cli-runtime", [["@anthropic-ai/claude-code", "CLAUDE_CODE"], ["@earendil-works/pi-coding-agent", "PI_CODING_AGENT"]]],
+    ["base-cli-runtime", [["@earendil-works/pi-coding-agent", "PI_CODING_AGENT"]]],
     ["pi-extensions-base-runtime", [["pi-observational-memory", "PI_OBSERVATIONAL_MEMORY"]]],
   ]) {
     const manifest = JSON.parse(readFileSync(new URL(`./${directory}/package.json`, import.meta.url), "utf8"));

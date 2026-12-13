@@ -397,29 +397,9 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
         readSession:async()=>{reads++;return {cli:"pi" as const,sessionId,artifacts:[{name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:native}]};}};
       assert.equal(await sealPtyCheckpoint(tx,{...input,attemptId:randomUUID()}),false);
       assert.equal(await sealPtyCheckpoint(tx,{...input,secrets:["local notes"]}),false);
-      // The human importer can discard these storage rows. The automatic
-      // checkpoint projector must not mistake their absence from the projected
-      // conversation for proof that no tool ran.
-      const claudeRows=[
-        {type:"user",uuid:"u",parentUuid:null,sessionId,message:{role:"user",content:"local note"}},
-        {type:"assistant",uuid:"a",parentUuid:"u",sessionId,message:{role:"assistant",stop_reason:"end_turn",content:[{type:"text",text:"text only"}]}},
-      ];
-      const claudeBundle=(rows:unknown[])=>({cli:"claude-code" as const,sessionId,artifacts:[{
-        name:"main.jsonl",sourcePath:"fixture",kind:"main" as const,content:rows.map(row=>JSON.stringify(row)).join("\n")+"\n",
-      }]});
-      assert.match(projectPtyCheckpointSession(claudeBundle(claudeRows),sessionId,"claude-code","2.1.312",[]).toString(),/text only/);
-      for(const type of ["tools-used","progress"]) {
-        assert.throws(()=>projectPtyCheckpointSession(claudeBundle([...claudeRows,{type,sessionId}]),
-          sessionId,"claude-code","2.1.312",[]),/PTY_CHECKPOINT_NATIVE_EFFECT_UNPROVEN/);
-      }
       // The human importer rewrites assistant stop metadata to end_turn/stop.
       // Automatic checkpoints must reject even stable, well-formed JSONL that
       // contains a partial/error/truncated turn before this lossy projection.
-      for(const reason of [undefined,null,"max_tokens","stop_sequence","error","unknown"]) {
-        const partial=[claudeRows[0],{...claudeRows[1],message:{...claudeRows[1]!.message,stop_reason:reason}}];
-        assert.throws(()=>projectPtyCheckpointSession(claudeBundle(partial),sessionId,"claude-code","2.1.312",[]),
-          /PTY_CHECKPOINT_ASSISTANT_UNFINALIZED/);
-      }
       for(const reason of [undefined,null,"length","aborted","error","unknown"]) {
         const partial=native.trimEnd().split("\n").map(line=>{
           const row=JSON.parse(line);
@@ -437,12 +417,6 @@ test("#1181 host checkpoint captures guarded workspace/session and validates ori
       }
       // Normal stop on an earlier assistant is not proof the current leaf
       // completed. Projection also discards empty/thinking-only messages.
-      for(const rows of [[claudeRows[0]],
-        [...claudeRows,{type:"user",uuid:"u2",parentUuid:"a",sessionId,message:{role:"user",content:""}}],
-        [...claudeRows,{type:"assistant",uuid:"a2",parentUuid:"a",sessionId,message:{role:"assistant",stop_reason:"end_turn",content:[{type:"thinking",thinking:"unfinished visible answer"}]}}]]) {
-        assert.throws(()=>projectPtyCheckpointSession(claudeBundle(rows),sessionId,"claude-code","2.1.312",[]),
-          /PTY_CHECKPOINT_ASSISTANT_UNFINALIZED/);
-      }
       const piRows=native.trimEnd().split("\n").map(line=>JSON.parse(line));
       for(const rows of [piRows.slice(0,2),
         [...piRows,{type:"message",id:"c",parentId:"b",message:{role:"user",content:""}}],

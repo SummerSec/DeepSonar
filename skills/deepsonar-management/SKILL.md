@@ -110,8 +110,8 @@ python scripts/deepsonar-api.py settings get
 python scripts/deepsonar-api.py settings update --rules '{"maxHubRounds": 8}'
 # 调度并发：库内 global_settings.rules_json 优先；.env 仅在库未配置时提供启动默认
 # 代码/env 默认 maxGlobalJobs=20、maxJobsPerProject=5（0 仅暂停对应 CLI）
-python scripts/deepsonar-api.py settings update --rules '{"maxGlobalJobs": 20, "maxJobsPerProject": 5, "maxConcurrentProvisioning": 2, "maxConcurrentByAgentCli": {"claude-code": 4}}'
-python scripts/deepsonar-api.py settings update --max-global-jobs 20 --max-jobs-per-project 5 --max-concurrent-provisioning 2 --cli-limits '{"claude-code": 4}'
+python scripts/deepsonar-api.py settings update --rules '{"maxGlobalJobs": 20, "maxJobsPerProject": 5, "maxConcurrentProvisioning": 2, "maxConcurrentByAgentCli": {"pi": 4}}'
+python scripts/deepsonar-api.py settings update --max-global-jobs 20 --max-jobs-per-project 5 --max-concurrent-provisioning 2 --cli-limits '{"pi": 4}'
 # rootless Docker + vfs 主机建议把持久化值设为 1
 python scripts/deepsonar-api.py settings update --max-concurrent-provisioning 1
 python scripts/deepsonar-api.py project-settings get <projectId>
@@ -142,7 +142,7 @@ python scripts/deepsonar-api.py role-configs global
 python scripts/deepsonar-api.py role-configs global-put <roleId> --data @role-config.json
 python scripts/deepsonar-api.py role-configs bindable
 # 全局 RoleConfig 的 CLI/镜像轻量 PATCH；不改 Credential/config_files；<roleConfigId> 是 bindable.id
-python scripts/deepsonar-api.py role-configs agent-cli <roleConfigId> --agent-cli claude-code
+python scripts/deepsonar-api.py role-configs agent-cli <roleConfigId> --agent-cli pi
 python scripts/deepsonar-api.py role-configs runtime-image <roleConfigId> --image-key deepsonar-audit
 python scripts/deepsonar-api.py role-configs runtime-image <roleConfigId> --image-key null   # 系统底座
 python scripts/deepsonar-api.py role-configs sync-builtin-prompts [--dry-run] [--schema database/schema.sql]
@@ -163,9 +163,8 @@ python scripts/deepsonar-api.py credentials list
 python scripts/deepsonar-api.py credentials providers
 python scripts/deepsonar-api.py credentials get <id>
 python scripts/deepsonar-api.py credentials impact <id>
-python scripts/deepsonar-api.py credentials create --name claude-proxy --provider anthropic --agent-cli claude-code --secret '...' --settings-config @claude-settings.json [--base-url 'https://...']
 python scripts/deepsonar-api.py credentials create --name pi-proxy --provider openai --agent-cli pi --secret '...' --settings-config @pi-settings.json [--base-url 'https://...']
-python scripts/deepsonar-api.py credentials models-preview --provider anthropic --agent-cli claude-code --secret '...' --base-url 'https://...' --settings-config @claude-settings.json
+python scripts/deepsonar-api.py credentials models-preview --provider anthropic --agent-cli pi --secret '...' --base-url 'https://...' --settings-config @pi-settings.json
 python scripts/deepsonar-api.py credentials update <id> --data '{"metadata":{"base_url":"http://127.0.0.1/v1"}}'
 python scripts/deepsonar-api.py credentials rotate <id> --secret '...'
 python scripts/deepsonar-api.py credentials status <id> --status active|disabled
@@ -173,7 +172,7 @@ python scripts/deepsonar-api.py credentials delete <id>
 python scripts/deepsonar-api.py credentials test <id>
 python scripts/deepsonar-api.py credentials models <id>   # 已缓存模型目录
 python scripts/deepsonar-api.py credentials models-refresh <id>   # 连接 Provider 刷新目录
-python scripts/deepsonar-api.py credentials compatibility <id> [--agent-cli claude-code] [--model ...]
+python scripts/deepsonar-api.py credentials compatibility <id> [--agent-cli pi] [--model ...]
 
 # 运行时镜像市场（images:*）
 python scripts/deepsonar-api.py runtime-images list [--search <kw>] [--project <projectId>]
@@ -236,7 +235,7 @@ CLI 只覆盖日常主路径。**下列区域没有 CLI 子命令，直接用 `r
 ```
 
 - **凭据先行（credential-first）**：Scheduler 按项目范围、CLI/Provider 白名单、Hub selector 与模型目录筛选 active Credential，再由账号决定 CLI。RoleConfig 不再绑定账号；`credentials`、`reasoning` 不是合法 PUT 字段，服务端严格拒绝。
-- 全局 `agent_cli: null` 表示没有 CLI 偏好，不隐式指定 Claude Code；`model: null` 表示没有全局角色模型覆盖。项目默认账号/模型与 Hub 提案仍按[接口契约](references/api.md#设置规则与项目-agent-授权)解析；`reasoning` 来自 Credential 的 `settings_config_json`。
+- 全局 `agent_cli: null` 表示没有 CLI 偏好，不隐式指定默认 CLI；`model: null` 表示没有全局角色模型覆盖。项目默认账号/模型与 Hub 提案仍按[接口契约](references/api.md#设置规则与项目-agent-授权)解析；`reasoning` 来自 Credential 的 `settings_config_json`。
 - 项目 RoleConfig 不接受 `agent_cli` / `model`；不要直接提交上面的全局示例。项目也不能指定 `runtime_image_key`，非空 `sandbox_limits` 只用于项目资源覆盖，受平台上限约束。
 - 全局 `runtime_image_key: null` 表示系统底座。镜像候选以市场可信目录为准；官方镜像默认可用，第三方须平台可见且项目已启用，项目不能钉版本。
 - `dsh_task_mode` 为 `standard` 或 `ptc`；上下文窗口、runtime knobs、工具/能力与配置文件都是独立设置，更新 Prompt 不应重置它们。

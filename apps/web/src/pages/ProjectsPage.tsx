@@ -211,56 +211,60 @@ export function ProjectsPage() {
         />
       )}
 
-      <div className="mb-4 flex flex-wrap gap-2">
-        {[
-          { label: "进行中", value: activeCount },
-          { label: "已归档", value: archivedCount },
-          { label: "全部", value: projects.length },
-        ].map((item) => (
-          <div
-            key={item.label}
-            className="rounded-full bg-white/[.025] px-3 py-1.5 font-mono text-[10px] text-zinc-500 ring-1 ring-white/[.045]"
-          >
-            <strong className="mr-1.5 tabular-nums text-zinc-300">{item.value}</strong>
-            {item.label}
+      {projects.length > 0 && (
+        <>
+          <div className="mb-4 flex flex-wrap gap-2">
+            {[
+              { label: "进行中", value: activeCount },
+              { label: "已归档", value: archivedCount },
+              { label: "全部", value: projects.length },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="rounded-full bg-white/[.025] px-3 py-1.5 font-mono text-[11px] text-zinc-500 ring-1 ring-white/[.045]"
+              >
+                <strong className="mr-1.5 tabular-nums text-zinc-300">{item.value}</strong>
+                {item.label}
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
 
-      <FilterBar label="项目筛选" summary={!error && `显示 ${filtered.length} / ${projects.length} 个项目`}
-        onClear={query || statusFilter.length ? () => { setQuery(""); setStatusFilter([]); } : undefined}>
-        <div className="filter-control project-search">
-          <span>搜索项目</span>
-          <MagnifyingGlass size={16} />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            className="border"
-            placeholder="搜索项目名称或说明"
-            aria-label="搜索项目"
-          />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery("")}
-              className="mr-1 rounded p-1 text-zinc-600 hover:text-zinc-300"
-              aria-label="清除搜索"
-            >
-              <X size={12} />
-            </button>
-          )}
-        </div>
-          <SearchableMultiSelect
-            label="项目状态"
-            value={statusFilter}
-            onChange={(value) => setStatusFilter(value as StatusFilter[])}
-            placeholder="全部状态"
-            options={[
-              { value: "active", label: "进行中" },
-              { value: "archived", label: "已归档" },
-            ]}
-          />
-      </FilterBar>
+          <FilterBar label="项目筛选" summary={!error && `显示 ${filtered.length} / ${projects.length} 个项目`}
+            onClear={query || statusFilter.length ? () => { setQuery(""); setStatusFilter([]); } : undefined}>
+            <div className="filter-control project-search">
+              <span>搜索项目</span>
+              <MagnifyingGlass size={16} />
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="border"
+                placeholder="搜索项目名称或说明"
+                aria-label="搜索项目"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  className="mr-1 rounded p-1 text-zinc-600 hover:text-zinc-300"
+                  aria-label="清除搜索"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+              <SearchableMultiSelect
+                label="项目状态"
+                value={statusFilter}
+                onChange={(value) => setStatusFilter(value as StatusFilter[])}
+                placeholder="全部状态"
+                options={[
+                  { value: "active", label: "进行中" },
+                  { value: "archived", label: "已归档" },
+                ]}
+              />
+          </FilterBar>
+        </>
+      )}
 
       {error && (
         <div
@@ -280,14 +284,12 @@ export function ProjectsPage() {
       <FeedbackNotice message={msg} kind={kind} onDismiss={clear} />
 
       {filtered.length === 0 && !error ? (
-        <EmptyState
-          title={projects.length ? emptyTitle : "创建你的第一个项目空间"}
-          hint={
-            projects.length
-              ? "试试调整搜索关键词或筛选条件。"
-              : "项目只定义长期边界；创建后进入空的任务列表，再下达第一项任务。"
-          }
-        />
+        projects.length > 0 ? (
+          <EmptyState
+            title={emptyTitle}
+            hint="调整搜索关键词或状态筛选。"
+          />
+        ) : null
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {filtered.map((project, index) => (

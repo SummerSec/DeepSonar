@@ -14,36 +14,39 @@ import {
 } from "./provider-effective-model.js";
 import { projectProviderRuntimeSnapshot } from "./provider-settings.js";
 
-test("claude-code builtin default is pinned for empty RoleConfig/settings", () => {
-  assert.equal(AGENT_CLI_BUILTIN_DEFAULT_MODELS["claude-code"], "claude-opus-5");
+test("active CLIs (pi/dsh) have no implicit builtin default model; retired claude-code is absent", () => {
+  assert.equal(AGENT_CLI_BUILTIN_DEFAULT_MODELS["claude-code"], undefined);
+  assert.equal(AGENT_CLI_BUILTIN_DEFAULT_MODELS.pi, undefined);
+  assert.equal(AGENT_CLI_BUILTIN_DEFAULT_MODELS.dsh, undefined);
   assert.equal(
     resolveRequestedModel({
       roleModel: null,
-      agentCli: "claude-code",
+      agentCli: "pi",
       settingsConfig: {},
       includeCliDefault: true,
     }),
-    "claude-opus-5",
+    null,
   );
   assert.equal(
-    resolveModelSource({ roleModel: null, agentCli: "claude-code", settingsConfig: {} }),
-    "cli_default",
+    resolveModelSource({ roleModel: null, agentCli: "pi", settingsConfig: {} }),
+    "none",
   );
 });
 
-test("projectProviderRuntimeSnapshot freezes cli-default marker when model unspecified", () => {
+test("cli-default marker helpers remain consistent for legacy snapshots while active CLIs freeze null", () => {
   const projection = projectProviderRuntimeSnapshot({
-    agentCli: "claude-code",
+    agentCli: "pi",
     roleModel: null,
     settingsConfig: {},
     defaultModel: null,
   });
   assert.equal(projection.model, null);
-  assert.equal(projection.upstream_model, "cli-default:claude-opus-5");
-  assert.equal(isCliDefaultUpstreamModel(projection.upstream_model), true);
-  assert.equal(snapshotUpstreamModel(projection), "claude-opus-5");
-  assert.equal(bareUpstreamModelId(projection.upstream_model), "claude-opus-5");
-  assert.equal(formatCliDefaultUpstreamModel("claude-opus-5"), "cli-default:claude-opus-5");
+  assert.equal(projection.upstream_model, null);
+  const legacyMarker = formatCliDefaultUpstreamModel("claude-opus-5");
+  assert.equal(legacyMarker, "cli-default:claude-opus-5");
+  assert.equal(isCliDefaultUpstreamModel(legacyMarker), true);
+  assert.equal(bareUpstreamModelId(legacyMarker), "claude-opus-5");
+  assert.equal(snapshotUpstreamModel({ model: null, upstream_model: legacyMarker }), "claude-opus-5");
 });
 
 test("configured-allowlist fail-closed when CLI default not in account models", () => {

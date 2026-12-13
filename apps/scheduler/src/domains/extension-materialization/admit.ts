@@ -17,7 +17,7 @@ import {
 export type MaterializeAdmitRequest = {
   componentId: string;
   imageKey: string;
-  agentCli: "claude-code" | "pi" | "dsh";
+  agentCli: "pi" | "dsh";
   /** Agents must never request runtime npm/npx/pip/remote installs. */
   installRequested?: boolean;
   installCommand?: string;
@@ -38,7 +38,7 @@ export type MaterializePackAdmitRequest = {
   componentIds?: readonly string[];
   piExtensionIds?: readonly string[];
   imageKey: string;
-  agentCli: "claude-code" | "pi" | "dsh";
+  agentCli: "pi" | "dsh";
   /** Snapshot skills that still carry a `repo` field (legacy dynamic install). */
   repoSkills?: readonly { name: string; repo?: string }[];
   installRequested?: boolean;
@@ -292,7 +292,7 @@ export function materializeDeclaredComponents(input: {
         pack: freezeMaterializationPack({
           frozen: [],
           imageKey: "none",
-          agentCli: "claude-code",
+          agentCli: "pi",
         }),
       };
     }

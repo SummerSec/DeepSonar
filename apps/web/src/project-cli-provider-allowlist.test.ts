@@ -16,7 +16,7 @@ function renderCredentialPanel(credentialLoadState: "loading" | "error" | "loade
   return renderToStaticMarkup(createElement(ProjectCliProviderAllowlistPanel, {
     projectId: "project-a",
     credentials: [],
-    enabledAgentClis: ["claude-code"],
+    enabledAgentClis: ["pi"],
     enabledCredentialIds: ["missing"],
     credentialIdsConfigured: true,
     defaultCredentialId: "missing",

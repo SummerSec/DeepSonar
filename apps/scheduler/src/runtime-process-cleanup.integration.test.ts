@@ -30,7 +30,7 @@ test("#1143 host observation → terminal finally → exact destroy → HTTP evi
     const encrypted = encryptSecret("controlled-provider-secret");
     await sql`INSERT INTO credentials(id,name,kind,provider,project_id,ciphertext,nonce,auth_tag,fingerprint,last4,status,agent_cli)
       VALUES(${credentialId},'controlled','llm_provider','anthropic',${projectId},${encrypted.ciphertext},${encrypted.nonce},${encrypted.auth_tag},
-        'controlled','only','active','claude-code')`;
+        'controlled','only','active','pi')`;
     const token = generateToken();
     await sql`INSERT INTO api_tokens(name,project_id,token_prefix,token_hash,scopes)
       VALUES('process evidence',${projectId},${token.prefix},${token.hash},${['tasks:read']})`;

@@ -45,9 +45,9 @@ test("completion recovery: durable PostgreSQL authority, directed admission, rec
     };
     api.registerPlatformControlRoutes(app);
     await app.ready();
-    const targetSnapshot = { name: "audit", agent_cli: "claude-code", platform_tools: ["mark_job_done"], network_policy: { allow_egress: false } };
+    const targetSnapshot = { name: "audit", agent_cli: "pi", pi_extensions: [], platform_tools: ["mark_job_done"], network_policy: { allow_egress: false } };
     // This resolver fixture must supply the same frozen creation contract as core.
-    const hubSnapshot = { name: "hub_reason", role_kind: "hub", agent_cli: "claude-code", platform_tools: ["submit_hub_decision", "mark_job_done"],
+    const hubSnapshot = { name: "hub_reason", role_kind: "hub", agent_cli: "pi", pi_extensions: [], platform_tools: ["submit_hub_decision", "mark_job_done"],
       network_policy: { allow_egress: false },
       runtime_knobs: freezeRuntimeKnobs(resolveRuntimeKnobs({ jobType: "hub_reason", job: { timeoutSec: 3600 } })) };
     const readJob = async (id: string, db = sql) => (await db`SELECT * FROM jobs WHERE id=${id}`)[0]!;

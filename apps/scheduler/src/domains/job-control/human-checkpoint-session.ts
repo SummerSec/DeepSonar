@@ -8,7 +8,7 @@ import { redactJobHumanRequestText } from "./job-human-request.js";
 
 const Binding = z.object({
   v:z.literal(1),request_id:z.string().uuid(),job_id:z.string().uuid(),attempt_id:z.string().uuid(),
-  snapshot_sha256:z.string().regex(/^[a-f0-9]{64}$/u),cli:z.enum(["pi","claude-code","dsh"]),version:z.string().max(32),
+  snapshot_sha256:z.string().regex(/^[a-f0-9]{64}$/u),cli:z.enum(["pi","dsh"]),version:z.string().max(32),
   status:z.enum(["supported","unsupported","rejected"]),reason:z.string().max(96),
   session_id:z.string().uuid().optional(),bytes:z.number().int().min(1).max(8*1024*1024).optional(),
   sha256:z.string().regex(/^[a-f0-9]{64}$/u).optional(),

@@ -32,7 +32,7 @@ describe("Pi session and RPC evidence", { skip: !process.env.TEST_DATABASE_URL }
     // explicitly selected earlier archive still has its own Pi header.
     await h.sql`UPDATE jobs SET agent_snapshot_json=agent_snapshot_json || ${h.sql.json({ agent_cli: "claude-code" })} WHERE id=${f.hub}`;
     const writer = new JobEvidenceWriter(f.hub, "claude-code", "historical-session");
-    writer.setSession({ cli: "claude-code", sessionId: "later-cli", artifacts: [{
+    writer.setSession({ cli: "dsh", sessionId: "later-cli", artifacts: [{
       name: "historical-pi.jsonl", sourcePath: "/tmp/historical-pi.jsonl", kind: "main", content: source.toString("utf8"),
     }] });
     const { manifest } = await writer.finalize();
@@ -64,7 +64,7 @@ describe("Pi session and RPC evidence", { skip: !process.env.TEST_DATABASE_URL }
     const quotedExample = JSON.stringify({ customType: "om.observations.recorded", data: { content: "ordinary quoted code example" } });
     const nativeContent = JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: quotedExample }] } }) + "\n";
     const nativeWriter = new JobEvidenceWriter(native.hub, "claude-code", "native-session");
-    nativeWriter.setSession({ cli: "claude-code", sessionId: "native", artifacts: [{ name: "native.jsonl", sourcePath: "/tmp/native.jsonl", kind: "main", content: nativeContent }] });
+    nativeWriter.setSession({ cli: "dsh", sessionId: "native", artifacts: [{ name: "native.jsonl", sourcePath: "/tmp/native.jsonl", kind: "main", content: nativeContent }] });
     await nativeWriter.finalize();
     const nativeDownload = await h.app.inject({ method: "GET", url: `/jobs/${native.hub}/evidence/session/download` });
     assert.equal(nativeDownload.statusCode, 200);

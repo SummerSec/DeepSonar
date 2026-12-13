@@ -289,7 +289,7 @@ activity读面同时要求项目scope和projects:read；计数仅来自本项目
 
 Job 类型候选和用户续做许可是两层事实，均不能覆盖旧 effect 的 `never`。仅 Management 认证的 admin 用户可为新建离线候选显式 consent；事务重核 DB 主体、project/Canvas、业务输入与冻结快照摘要、原 timeout，追加宿主审计。
 
-创建、读回和封存共用冻结 adapter 准入：仅身份/版本匹配当前注册实现且具备持久会话捕获与恢复的 Pi/Claude Code；DSH、缺失及不匹配拒绝，不以 adapter 能力证明业务幂等或授予重放。冻结共享资产数组必须明确为空，封存与读回额外要求原 provision 明确记录无共享资产 generation（JSON null）；旧 sandbox 清理不是独立资产卷清理凭据。
+创建、读回和封存共用冻结 adapter 准入：仅身份/版本匹配当前注册实现且具备持久会话捕获与恢复的 Pi；DSH、停用 CLI、缺失及不匹配拒绝，不以 adapter 能力证明业务幂等或授予重放。冻结共享资产数组必须明确为空，封存与读回额外要求原 provision 明确记录无共享资产 generation（JSON null）；旧 sandbox 清理不是独立资产卷清理凭据。
 
 只有创建前禁止传入的三个顶层运行时投影（runtime_evidence、dispatched_prompt、runtime_activity）在首次 Attempt 后不计入业务输入摘要；不排除任何嵌套输入，不以这些投影证明退出、预算结清或重放授权。
 

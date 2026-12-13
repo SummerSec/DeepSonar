@@ -1,4 +1,4 @@
-import { ArrowUpRight, CircleNotch } from "@phosphor-icons/react";
+import { CircleNotch } from "@phosphor-icons/react";
 import {
   type KeyboardEvent,
   useCallback,
@@ -112,7 +112,6 @@ export function PageHeader({
   title,
   subtitle,
   actions,
-  eyebrow = "OPERATIONS",
 }: {
   title: string;
   /** 支持字符串或 React 节点（如标题旁 HelpTip） */
@@ -123,7 +122,6 @@ export function PageHeader({
   return (
     <header className="page-header deepsonar-reveal">
       <div className="min-w-0 max-w-3xl">
-        <div className="eyebrow"><span />{eyebrow}</div>
         <h1>{title}</h1>
         {subtitle != null && subtitle !== "" && <p>{subtitle}</p>}
       </div>
@@ -260,10 +258,8 @@ export function HelpTip({
 export function PrimaryButton({ children, busy, className = "", ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { busy?: boolean }) {
   return (
     <button {...props} disabled={busy || props.disabled} className={`primary-button group ${className}`}>
+      {busy && <CircleNotch size={15} className="animate-spin" aria-hidden="true" />}
       <span className="primary-button-label">{busy ? "处理中…" : children}</span>
-      <span className="button-orb" aria-hidden="true">
-        {busy ? <CircleNotch size={15} className="animate-spin" /> : <ArrowUpRight size={15} weight="light" />}
-      </span>
     </button>
   );
 }

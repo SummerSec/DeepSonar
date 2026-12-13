@@ -18,14 +18,14 @@ const canvasId = randomUUID();
 export const rootId = randomUUID();
 const operations = ["mark_job_done", "request_human", "submit_plan", "submit_hub_decision", "publish_shared_asset", "list_shared_assets"];
 const snapshot = {
-  name: "audit", role_kind: "role", agent_cli: "claude-code",
+  name: "audit", role_kind: "role", agent_cli: "pi",
   model_budget: undefined as import("@deepsonar/shared-types").ModelTokenBudget | undefined,
-  agent_runtime: runtime.freezeAgentCliRuntime(runtime.AGENT_CLI_RUNTIME_ADAPTERS["claude-code"]),
+  agent_runtime: runtime.freezeAgentCliRuntime(runtime.AGENT_CLI_RUNTIME_ADAPTERS.pi),
   platform_tools: operations, network_policy: { allow_egress: false },
   env_vars: {}, env_keys: [], config_files: [], skills: [], commands: [], mcps: [], subagents: [],
   instructions_markdown: "Offline terminal race verification.",
   shared_assets: [] as Array<Record<string, unknown>>,
-  runtime_image: { image_key: "default", image_ref: "offline:fixture", image_digest: "sha256:offline" },
+  runtime_image: { image_key: "deepsonar-base", image_ref: "offline:fixture", image_digest: "sha256:offline" },
 };
 const job = { id: jobId, project_id: projectId, canvas_id: canvasId, sandbox_id: "offline-sandbox",
   payload_json: {}, agent_snapshot_json: snapshot };
@@ -208,7 +208,7 @@ export async function sharedAssetControlApp() {
   return { app, clearCache: clearPlatformApiIdempotencyCache };
 }
 export async function runExecutor(act: () => Promise<void | RealAgentResult>, roleKind = "role", skipRunnerDispose = false,
-  agentCli: "claude-code" | "pi" = "claude-code", modelBudget?: import("@deepsonar/shared-types").ModelTokenBudget,
+  agentCli: "pi" | "dsh" = "pi", modelBudget?: import("@deepsonar/shared-types").ModelTokenBudget,
   resources: { assets: Array<Record<string, unknown>>; files: Record<string, Buffer> } = { assets: [], files: {} }) {
   omitRunnerDispose = skipRunnerDispose;
   snapshot.role_kind = roleKind;

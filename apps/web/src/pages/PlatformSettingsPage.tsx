@@ -1,4 +1,3 @@
-import { Database, Key, ShieldCheck } from "@phosphor-icons/react";
 import { Navigate, NavLink, useParams } from "react-router-dom";
 import { SettingsPanel, type GlobalSettingsSection } from "../SettingsPanel";
 import { useAuth } from "../auth";
@@ -7,30 +6,22 @@ import { PageHeader } from "../ui";
 
 const SECTIONS: Record<string, {
   title: string;
-  eyebrow: string;
   section: GlobalSettingsSection;
-  icon: typeof ShieldCheck;
   scopes: string[];
 }> = {
   access: {
     title: "安全与访问",
-    eyebrow: "PLATFORM / IAM",
     section: "access",
-    icon: ShieldCheck,
     scopes: ["projects:read", "tokens:manage"],
   },
   credentials: {
     title: "Provider 凭据",
-    eyebrow: "PLATFORM / SECRETS",
     section: "credentials",
-    icon: Key,
     scopes: ["agents:read"],
   },
   platform: {
     title: "配置中心与调度",
-    eyebrow: "PLATFORM / OPERATIONS",
     section: "platform",
-    icon: Database,
     scopes: ["agents:read", "exports:read", "imports:read"],
   },
 };
@@ -40,19 +31,14 @@ export function PlatformSettingsPage() {
   const { section } = useParams<{ section: string }>();
   const config = section ? SECTIONS[section] : undefined;
   if (!config) return <Navigate to="/settings/access" replace />;
-  const Icon = config.icon;
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-x-hidden overflow-y-auto">
-      <div className="w-full max-w-[1320px] shrink-0 px-5 pt-7 sm:px-9 sm:pt-9">
-        <PageHeader
-          title={config.title}
-          eyebrow={config.eyebrow}
-          actions={<span className="theme-chip grid size-9 place-items-center rounded-md text-zinc-500 ring-1"><Icon size={17} /></span>}
-        />
+      <div className="w-full shrink-0 px-5 pt-7 sm:px-9 sm:pt-9">
+        <PageHeader title={config.title} />
         <nav aria-label="平台设置分区" className="mt-5 flex gap-1 overflow-x-auto border-b border-[var(--line)]">
           {Object.entries(SECTIONS).filter(([, item]) => canAccessAnyScope(me, item.scopes)).map(([key, item]) => (
-            <NavLink key={key} to={`/settings/${key}`} className={({ isActive }) => `shrink-0 px-3 py-2 text-[11px] ${isActive ? "border-b border-acc-400 text-zinc-100" : "text-zinc-600 hover:text-zinc-300"}`}>
+            <NavLink key={key} to={`/settings/${key}`} className={({ isActive }) => `shrink-0 px-3 py-2 text-[12px] font-medium ${isActive ? "border-b-2 border-acc-400 text-[var(--text)]" : "text-[var(--muted)] hover:text-[var(--text)]"}`}>
               {item.title}
             </NavLink>
           ))}

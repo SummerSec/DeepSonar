@@ -67,9 +67,9 @@ if (!testDatabaseUrl) {
       const otherRoleConfigId = randomUUID();
       await sql`
         INSERT INTO role_configs (id, role_id, project_id, agent_cli, model)
-        VALUES (${globalRoleConfigId}, ${roleId}, NULL, 'claude-code', 'claude-sonnet-4-5'),
-               (${ownRoleConfigId}, ${roleId}, ${ownProjectId}, 'claude-code', 'claude-sonnet-4-5'),
-               (${otherRoleConfigId}, ${roleId}, ${otherProjectId}, 'claude-code', 'claude-sonnet-4-5')`;
+        VALUES (${globalRoleConfigId}, ${roleId}, NULL, 'pi', 'claude-sonnet-4-5'),
+               (${ownRoleConfigId}, ${roleId}, ${ownProjectId}, 'pi', 'claude-sonnet-4-5'),
+               (${otherRoleConfigId}, ${roleId}, ${otherProjectId}, 'pi', 'claude-sonnet-4-5')`;
 
       const createCredential = async (name: string, projectId: string | null) => {
         const id = randomUUID();
@@ -124,7 +124,7 @@ if (!testDatabaseUrl) {
       const visibleCredentialIds = JSON.parse(credentialsResponse.payload).map((row: { id: string }) => row.id);
       assert.deepEqual(new Set(visibleCredentialIds), new Set([globalCredentialId, ownCredentialId]));
 
-      for (const suffix of ["", "/impact", "/models", "/compatibility?agent_cli=claude-code"]) {
+      for (const suffix of ["", "/impact", "/models", "/compatibility?agent_cli=pi"]) {
         const globalRead = await inject("GET", `/credentials/${globalCredentialId}${suffix}`);
         assert.equal(globalRead.statusCode, 200, `global read ${suffix}: ${globalRead.payload}`);
         if (suffix === "" || suffix === "/impact") {
@@ -164,7 +164,7 @@ if (!testDatabaseUrl) {
           assert.equal(JSON.parse(response.payload).error_code, "PROJECT_MISMATCH");
         }
       }
-      for (const suffix of ["", "/impact", "/models", "/compatibility?agent_cli=claude-code"]) {
+      for (const suffix of ["", "/impact", "/models", "/compatibility?agent_cli=pi"]) {
         const response = await inject("GET", `/credentials/${otherCredentialId}${suffix}`);
         assert.equal(response.statusCode, 404, `GET ${suffix}: ${response.payload}`);
       }
@@ -173,7 +173,7 @@ if (!testDatabaseUrl) {
         name: "forced-own",
         kind: "llm_provider",
         provider: "anthropic",
-        agent_cli: "claude-code",
+        agent_cli: "pi",
         secret: "forced-own-secret",
         project_id: null,
       });
@@ -184,7 +184,7 @@ if (!testDatabaseUrl) {
         name: "omitted-own",
         kind: "llm_provider",
         provider: "anthropic",
-        agent_cli: "claude-code",
+        agent_cli: "pi",
         secret: "omitted-own-secret",
       });
       assert.equal(omittedProjectResponse.statusCode, 201, omittedProjectResponse.payload);
@@ -195,7 +195,7 @@ if (!testDatabaseUrl) {
           name: "forbidden-other",
           kind: "llm_provider",
           provider: "anthropic",
-          agent_cli: "claude-code",
+          agent_cli: "pi",
           secret: "forbidden-secret",
           project_id: otherProjectId,
         });
@@ -206,7 +206,7 @@ if (!testDatabaseUrl) {
         name: "created-own",
         kind: "llm_provider",
         provider: "anthropic",
-        agent_cli: "claude-code",
+        agent_cli: "pi",
         secret: "own-secret",
         project_id: ownProjectId,
       });
@@ -295,13 +295,13 @@ if (!testDatabaseUrl) {
         ) VALUES (
           ${credId}, 'inuse-account', 'llm_provider', 'anthropic', ${projectId},
           ${enc.ciphertext}, ${enc.nonce}, ${enc.auth_tag}, 'fp-inuse', 'cret',
-          'active', 'claude-code'
+          'active', 'pi'
         )`;
       await sql`
         INSERT INTO jobs (id, project_id, type, status, agent_snapshot_json)
         VALUES (${randomUUID()}, ${projectId}, 'inuse', 'running', ${sql.json({
           credential_id: credId,
-          agent_cli: 'claude-code',
+          agent_cli: 'pi',
           credential_provider: 'anthropic',
         } as never)})`;
 
@@ -309,7 +309,7 @@ if (!testDatabaseUrl) {
       const patch = await (app.inject({
         method: "PATCH",
         url: `/credentials/${credId}`,
-        payload: { agent_cli: "pi" },
+        payload: { agent_cli: "dsh" },
       }) as unknown as Promise<InjectResponse>);
       assert.equal(patch.statusCode, 409, patch.payload);
       const body = JSON.parse(patch.payload) as Record<string, unknown>;

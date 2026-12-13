@@ -24,7 +24,7 @@ const assetProposal = { scope: "project", source_path: "/workspace/trial.txt", k
 const assetIdentity = { asset: { id: "00000000-0000-4000-8000-000000000201" },
   version: { id: "00000000-0000-4000-8000-000000000202", content_sha256: "a".repeat(64) } };
 
-for (const agentCli of ["claude-code", "pi"] as const) {
+for (const agentCli of ["pi"] as const) {
   test(`executeReal: ${agentCli} can read an authorized resource and complete without asking again`, async () => {
     const path = "/workspace/.deepsonar/shared/project/task-inputs.json";
     const resources = { assets: [{ key: "task-inputs.json", scope: "project", mount_path: path,

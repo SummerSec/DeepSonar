@@ -45,7 +45,7 @@ export function TaskContractEditor({ value, onChange, disabled = false }: {
       <button type="button" disabled={disabled || !value} className="text-xs text-zinc-400" onClick={() => onChange("")}>清空契约</button>
     </div>
     {parsed.contract && <fieldset className="mb-3 border-0 p-0">
-      <legend className="text-xs text-zinc-300">成果模式（不会从任务描述自动推断）</legend>
+      <legend className="text-xs text-zinc-300">成果模式</legend>
       <div className="my-2 flex flex-wrap gap-2" role="radiogroup" aria-label="成果模式">
         {([
           { mode: undefined, label: "未指定" },
@@ -53,15 +53,14 @@ export function TaskContractEditor({ value, onChange, disabled = false }: {
           { mode: "bounty_submission", label: "赏金提交" },
         ] as const).map(({ mode, label }) => <button key={mode ?? "unspecified"} type="button" role="radio" aria-checked={parsed.contract?.outcome?.mode === mode} disabled={disabled} className="rounded border border-white/10 px-3 py-1 text-xs text-zinc-300 aria-checked:border-acc-400 disabled:opacity-50" onClick={() => onChange(taskContractWithOutcomeMode(parsed.contract!, mode))}>{label}</button>)}
       </div>
-      <p className="text-xs leading-6 text-zinc-400">{modeNotes.base}</p>
-      {modeNotes.bounty && <p className="mt-1 text-xs leading-6 text-zinc-400">{modeNotes.bounty}</p>}
-      {modeNotes.loss && <p className="mt-1 text-xs leading-6 text-zinc-400">{modeNotes.loss}</p>}
-      {parsed.contract.outcome?.mode === "bounty_submission" && parsed.contract.outcome.rules_status === "unknown" && <p className="mt-1 text-xs leading-6 text-amber-200" role="status">成果规则未知：当前仅可观察和补证，不能计为 Finding 或声称已满足提交条件。</p>}
+      {modeNotes.bounty && <p className="mt-1 text-xs leading-5 text-zinc-400">{modeNotes.bounty}</p>}
+      {modeNotes.loss && <p className="mt-1 text-xs leading-5 text-zinc-400">{modeNotes.loss}</p>}
+      {parsed.contract.outcome?.mode === "bounty_submission" && parsed.contract.outcome.rules_status === "unknown" && <p className="mt-1 text-xs leading-5 text-amber-200" role="status">成果规则未知：当前仅可观察与补证。</p>}
     </fieldset>}
-    {parsed.contract && <div className="mb-3 text-xs leading-6 text-zinc-400">
-      <p>验收建议（仅供参考，不会自动写入）：</p>
-      <ul className="list-disc pl-5">{TASK_CONTRACT_TEMPLATES[parsed.contract.template_id].acceptance_suggestions.map((suggestion) => <li key={suggestion}>{suggestion}</li>)}</ul>
-    </div>}
+    {parsed.contract && <details className="mb-3 text-xs leading-5 text-zinc-400">
+      <summary className="cursor-pointer text-zinc-400">验收建议</summary>
+      <ul className="mt-1.5 list-disc pl-5">{TASK_CONTRACT_TEMPLATES[parsed.contract.template_id].acceptance_suggestions.map((suggestion) => <li key={suggestion}>{suggestion}</li>)}</ul>
+    </details>}
     <label className="block text-xs text-zinc-400">任务契约 JSON
       <textarea value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} rows={10} maxLength={30000} spellCheck={false} className="theme-input-surface mt-2 w-full rounded border p-3 font-mono text-xs text-zinc-200" placeholder="留空沿用自由文本任务（未评估）" />
     </label>

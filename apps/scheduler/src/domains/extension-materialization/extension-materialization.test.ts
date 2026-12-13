@@ -109,7 +109,7 @@ test("freezeMaterializationPackAtJobCreate freezes Pi extensions and rejects rep
 
   const rejected = freezeMaterializationPackAtJobCreate({
     imageKey: "deepsonar-audit",
-    agentCli: "claude-code",
+    agentCli: "pi",
     repoSkills: [{ name: "remote-skill", repo: "org/skills" }],
   });
   assert.equal(rejected.ok, false);

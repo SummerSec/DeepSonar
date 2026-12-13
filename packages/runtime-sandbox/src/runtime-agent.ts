@@ -55,7 +55,7 @@ export interface RealAgentSpec {
   nativeCheckpointSession?: NativeHumanSession;
   /** 导入现场后、启动进程前的调度器归属复核。 */
   beforeNativeConversationStart?: () => Promise<void>;
-  provider: "claude-code" | "dsh" | "pi";
+  provider: "dsh" | "pi";
   adapter?: AgentCliRuntimeSnapshot;
   /** Scheduler-frozen unified Provider/CLI launch contract (#613/#617). */
   agentRuntimeLaunch?: AgentRuntimeLaunchSpecification;

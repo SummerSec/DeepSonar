@@ -22,7 +22,7 @@ DeepSonar 是面向安全研究和工程任务的 **AI 可信执行平台**。�
 | **多步骤任务编排** | 围绕项目创建任务（Canvas）；Hub 依据图状态提案下一步工作，Scheduler 校验权限、预算与配置后调度 Worker 执行。 |
 | **全链路可核查证据** | 持久化 Job、Attempt、Agent Session、工具调用与运行产物；每条 Finding 均可追溯至结构化 Fact、原始观察与验证轮次。 |
 | **发现、验证与处置分离** | 严格区分模型自述、独立技术验证（Verify）与人工处置（Disposition）；生成版本化任务报告、发现报告与 SARIF 导出。 |
-| **受治理的 Agent 与能力组合** | 接入 **Claude Code**、**Pi Coding Agent** 与 **DeepSeek Harness（DSH）**，组合受准入的 Skill、Capability Pack 与专项运行镜像（不同 CLI 能力边界以适配器文档为准）。 |
+| **受治理的 Agent 与能力组合** | 接入 **Pi Coding Agent（默认）** 与 **DeepSeek Harness（DSH）**，组合受准入的 Skill、Capability Pack 与专项运行镜像（不同 CLI 能力边界以适配器文档为准）。 |
 | **版本化项目知识** | 操作员可维护 Memory 与 Skill，使用方按精确版本反馈；跨项目共享仅授权指定 Skill 版本，不暴露来源数据与凭据。 |
 | **可观测与受控长任务** | 统一查看用量账本、预算、质量指标、决策回放与人工请求；通过六档并发限制、暂停、租约、对账与断点续做管理长任务。 |
 | **专项沙箱环境** | 按需启用审计、测试、移动端、二进制逆向、Chrome、OpenHarmony 等不可变 digest 镜像（镜像包含工具不等于输出已完成安全验证）。 |
@@ -243,7 +243,7 @@ pnpm ci:images
 | [文档索引](docs/README.md) | 全部专题文档及 as-built / 进行中状态 |
 | [DESIGN](DESIGN.md) · [系统架构](docs/architecture/README.md) | 系统模型、四层真相、十二视图、追溯矩阵与 ADR |
 | [一键部署](docs/ONE_CLICK_DEPLOYMENT.md) · [部署与升级](deploy/README.md) | 环境准备、启动、运维检查与维护模式升级 |
-| [Agent CLI 适配器](docs/AGENT_CLI_RUNTIME_ADAPTERS.md) | Claude Code / Pi / DSH 能力边界、归档与恢复 |
+| [Agent CLI 适配器](docs/AGENT_CLI_RUNTIME_ADAPTERS.md) | Pi / DSH 能力边界、归档与恢复（含历史 CLI 只读归档） |
 | [Provider 与模型契约](docs/PROVIDER_ADAPTER_MODEL_DESCRIPTOR.md) | 凭据管理、模型目录准入与透明 Gateway |
 | [项目知识](docs/PROJECT_KNOWLEDGE.md) | Memory、Skill、不可变版本、评测与授权 |
 | [运行时镜像发布](docs/RELEASE_RUNTIME_IMAGES.md) | 多架构镜像、发布清单与双平台门禁 |

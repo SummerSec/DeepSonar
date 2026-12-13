@@ -31,7 +31,7 @@ if (!testDatabaseUrl) {
     const originalRules = rulesBefore[0]?.rules_json ?? {};
 
     const snapshot = {
-      agent_cli: "claude-code",
+      agent_cli: "pi",
       credential_provider: "anthropic",
       credential_id: credentialId,
       model: "dispatch-limits-test-model",
@@ -218,7 +218,7 @@ if (!testDatabaseUrl) {
         await patch("/global-settings", unlimited);
         assert.equal((await claimPendingJobs()).filter(job => provisionIds.includes(job.id)).length, 1);
         await sql`DELETE FROM jobs WHERE id = ANY(${provisionIds}::uuid[])`;
-        await patch("/global-settings", { ...unlimited, maxConcurrentByAgentCli: { "claude-code": 1 } });
+        await patch("/global-settings", { ...unlimited, maxConcurrentByAgentCli: { pi: 1 } });
         const cliIds = await Promise.all(Array.from({ length: 2 }, () => insertJob(projectIds[0])));
         assert.equal((await claimPendingJobs()).filter(job => cliIds.includes(job.id)).length, 1,
           "global unlimited still enforces CLI admission");
@@ -231,7 +231,7 @@ if (!testDatabaseUrl) {
         maxGlobalJobs: 4,
         maxJobsPerProject: 4,
         maxConcurrentProvisioning: 4,
-        maxConcurrentByAgentCli: { "claude-code": 4 },
+        maxConcurrentByAgentCli: { pi: 4 },
       });
       const firstIds = await Promise.all(Array.from({ length: 4 }, () => insertJob(projectIds[0])));
       const firstClaim = await claimPendingJobs();
@@ -249,7 +249,7 @@ if (!testDatabaseUrl) {
         maxGlobalJobs: 4,
         maxJobsPerProject: 2,
         maxConcurrentProvisioning: 4,
-        maxConcurrentByAgentCli: { "claude-code": 4 },
+        maxConcurrentByAgentCli: { pi: 4 },
       });
       const secondIds = await Promise.all(Array.from({ length: 3 }, () => insertJob(projectIds[0])));
       const secondClaim = await claimPendingJobs();
@@ -270,7 +270,7 @@ if (!testDatabaseUrl) {
         maxGlobalJobs: 3,
         maxJobsPerProject: 1,
         maxConcurrentProvisioning: 3,
-        maxConcurrentByAgentCli: { "claude-code": 4 },
+        maxConcurrentByAgentCli: { pi: 4 },
       });
       await insertJob(projectIds[0], { status: "claimed" });
       const headIds = await insertPendingBatch(
@@ -303,7 +303,7 @@ if (!testDatabaseUrl) {
         maxGlobalJobs: 8,
         maxJobsPerProject: 8,
         maxConcurrentProvisioning: 2,
-        maxConcurrentByAgentCli: { "claude-code": 8 },
+        maxConcurrentByAgentCli: { pi: 8 },
       });
       await insertJob(projectIds[0], { status: "claimed" });
       await insertJob(projectIds[0], { status: "provisioning" });
@@ -321,7 +321,7 @@ if (!testDatabaseUrl) {
         maxGlobalJobs: 8,
         maxJobsPerProject: 4,
         maxConcurrentProvisioning: 8,
-        maxConcurrentByAgentCli: { "claude-code": 8 },
+        maxConcurrentByAgentCli: { pi: 8 },
       });
       await sql`
         UPDATE projects
@@ -366,7 +366,7 @@ if (!testDatabaseUrl) {
       // Old pending time is not execution time. Each quota gate retries without cancelling.
       for (const gate of ["provider", "credential", "model"] as const) {
         await setRules({ maxGlobalJobs: 8, maxJobsPerProject: 8, maxConcurrentProvisioning: 8,
-          maxConcurrentByAgentCli: { "claude-code": 8 },
+          maxConcurrentByAgentCli: { pi: 8 },
           maxConcurrentByProvider: gate === "provider" ? { anthropic: 0 } : {} });
         await sql`UPDATE credentials SET public_metadata_json=${sql.json(gate === "credential"
           ? { max_concurrent: 0 } : gate === "model"

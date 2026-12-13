@@ -122,14 +122,17 @@ export async function historicalContinuationCases(context: TestContext, sql: typ
     const { captureHumanSession, loadHumanSession } = await import("./human-checkpoint-session.js");
     const sessionId = randomUUID();
     const [source] = await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${f.jobId}`;
-    assert.equal(source.agent_snapshot_json.agent_cli, "claude-code");
-    assert.equal(source.agent_snapshot_json.agent_runtime.adapter_version, "2.1.312");
+    assert.equal(source.agent_snapshot_json.agent_cli, "pi");
+    const adapterVersion = String(source.agent_snapshot_json.agent_runtime.adapter_version);
     const { updateAttemptResource } = await import("../job-attempt/index.js");
     assert.ok(await updateAttemptResource(sql, f.attemptId, { sessionId }));
-    const writer = new JobEvidenceWriter(f.jobId, "claude-code", f.attemptId);
-    writer.setSession({ cli: "claude-code", sessionId, artifacts: [{ name: `${sessionId}.jsonl`, sourcePath: "/unused", kind: "main",
-      content: JSON.stringify({ type: "user", uuid: "history-source", parentUuid: null, sessionId, cwd: "/workspace", version: "2.1.312",
-        timestamp: new Date().toISOString(), message: { role: "user", content: "Retain the authorized historical decision" } }) }] });
+    const writer = new JobEvidenceWriter(f.jobId, "pi", f.attemptId);
+    const ts = new Date().toISOString();
+    writer.setSession({ cli: "pi", sessionId, artifacts: [{ name: `${sessionId}.jsonl`, sourcePath: "/unused", kind: "main",
+      content: [
+        { type: "session", version: 3, id: sessionId, cwd: "/workspace", timestamp: ts },
+        { type: "message", id: "history-source", parentId: null, timestamp: ts, message: { role: "user", content: "Retain the authorized historical decision" } },
+      ].map((row) => JSON.stringify(row)).join("\n") }] });
     await writer.finalize();
     await captureHumanSession(f.jobId, f.attemptId, []);
     const [captured] = await sql`SELECT session_id,state_json FROM job_attempts WHERE id=${f.attemptId}`;
@@ -137,7 +140,7 @@ export async function historicalContinuationCases(context: TestContext, sql: typ
     assert.equal(captured.state_json.session_id, sessionId);
     assert.equal(captured.state_json.human_session.status, "supported");
     assert.equal(captured.state_json.human_session.session_id, sessionId);
-    assert.equal(captured.state_json.human_session.version, source.agent_snapshot_json.agent_runtime.adapter_version);
+    assert.equal(captured.state_json.human_session.version, adapterVersion);
     await f.seal(); await f.close();
     const [closed] = await sql`SELECT session_id,state_json FROM job_attempts WHERE id=${f.attemptId}`;
     assert.equal(closed.session_id, sessionId, "closing the source Attempt must retain its native session identity");
