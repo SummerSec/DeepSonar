@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -17,7 +17,7 @@
 5. [当前执行闭环](#5-当前执行闭环)
 6. [Finding、Verify、Research 与报告](#6-findingverifyresearch-和报告)
 7. [Job、Attempt、调度与恢复](#7-jobattempt-和恢复)（含全局暂停、维护升级、历史库回收与 OpenSandbox 熔断）
-8. [配置、快照与运行时](#8-配置快照和运行时)（含凭据先行解析、透明 Model Gateway、DSH/Pi/Claude 与镜像治理）
+8. [配置、快照与运行时](#8-配置快照和运行时)（含凭据先行解析、透明 Model Gateway、Pi/DSH 与镜像治理）
 9. [读图、事件、过程流与人工续做](#9-读图事件与证据)
 10. [前端信息架构](#10-前端信息架构)
 11. [安全与授权硬门](#11-安全与授权硬门)
@@ -289,7 +289,7 @@ pending → claimed → provisioning → running → succeeded
 
 ### 8.2 Model Gateway 透明传输与凭据防泄（#923 / #1032 / #1082 / #1097 / #1230 / #1252）
 
-- **透明原字节传输（#923 / #1554 / ADR 0017 / ADR 0028）**：新 Job 冻结非秘密 provider 配置摘要（支持 secret-only 轮换与模型目录刷新，目标或业务头变更拒绝）；已授权请求保持原方法/路径/头/body，认证、目标、framing 与逐跳连接策略（[#1097](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的逐跳连接策略1097)）由内核控制；`gateway` 凭据按请求路径（`/v1/messages*` vs OpenAI 路径）自动切换协议与鉴权头（Magpie 实例附带 `User-Agent: DeepSonar` 归因），响应/SSE 原字节流式转发，usage 旁路观察。Pi 与 DSH 通过原生/锁版本 SDK hook 逐次协商预算；Claude Code 保留启动/resume 原生上限，运行中余额不足直接拒绝提示（用户已接受此限制）。
+- **透明原字节传输（#923 / #1554 / ADR 0017 / ADR 0028）**：新 Job 冻结非秘密 provider 配置摘要（支持 secret-only 轮换与模型目录刷新，目标或业务头变更拒绝）；已授权请求保持原方法/路径/头/body，认证、目标、framing 与逐跳连接策略（[#1097](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的逐跳连接策略1097)）由内核控制；`gateway` 凭据按请求路径（`/v1/messages*` vs OpenAI 路径）自动切换协议与鉴权头（Magpie 实例附带 `User-Agent: DeepSonar` 归因），响应/SSE 原字节流式转发，usage 旁路观察。Pi 与 DSH 通过原生/锁版本 SDK hook 逐次协商预算（历史 Claude Code 归档仅只读保留，不再用于新执行）。
 - **额度咨询与结算探针（#1260 / #1262）**：`GET /gateway/_allowance` 只投影所需快照字段，不锁 Job/Attempt/token 行，也不预留额度。正式模型请求仍在锁内重新准入。Pi 结算探针收到 `404` 时按无证据处理：不得据此重试，也不将其转成 Job 终态错误。详见 [Gateway 接口](docs/architecture/09-interface-specs.md#gateway流和导入接口) 与 [探针与日志](docs/MODEL_GATEWAY_TRANSPARENCY.md#managed-proxy-的访问日志1262)。
 - **结算时序、用量诊断与同 Job 恢复（#1002 P1-9 / #1082 / #1230 / #1252）**：
   - 结算回执按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` 唯一持久身份查询（[#1230](docs/architecture/09-interface-specs.md#gateway流和导入接口)）；未压缩 Responses SSE 完成块有界暂存至上游结束与账本落盘（[#1252](docs/MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)）；最终用量与安全形态诊断保留 ≤2 KiB 无秘密摘要（[#1082](docs/MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)）。
