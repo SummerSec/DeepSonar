@@ -7,6 +7,7 @@ import { baselineTransactionBody, MIGRATE_LOCK_ID, parseTableManifest, runMigrat
 import { assertOwnedSequencesAligned, preparePublicSearchPath, reconcileOwnedSequences } from "./owned-sequences.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 import { capturePublicAcl, restorePublicSchemaAcl, restorePublicObjectAcl } from "./schema-rebuild-acl.js";
+import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -421,12 +422,90 @@ WHERE project_id IS NULL
   AND modules_json = '["f150e774-d237-57e4-847c-4800722f88ee:vuln-definitions"]'::jsonb;`;
 }
 
-/** #1569: decouple legacy f150... builtin official catalog identity from DeepSonar-Skills.git during rebuild without changing trust/enabled/deletion state. */
+const OFFICIAL_BUILTIN_REPO_URL = "https://github.com/SummerSec/DeepSonar.git";
+const OFFICIAL_SKILLS_SOURCE_NAME = "DeepSonar-Skills";
+const OFFICIAL_SKILLS_REPO_URL = "https://github.com/SummerSec/DeepSonar-Skills.git";
+const OFFICIAL_SKILLS_BRANCH = "main";
+
+/** 与 registration.ts canonicalSkillSourceIdentity 对齐的 DeepSonar-Skills.git 规范地址匹配式。 */
+export const OFFICIAL_SKILLS_CANONICAL_URL_PATTERN =
+  "^https://github\\.com(?::443)?/summersec/deepsonar-skills(?:\\.git)?/*$";
+
+/**
+ * #1569 旧库升级补建：单条原子 DO 块内完成旧内置源解耦与独立业务源补建（不发额外 COMMIT，保持 #1002 ACL 发布事务边界）。
+ * 仅当本次重建实际将 f150... 从 DeepSonar-Skills.git 改指向 DeepSonar.git 时才补建 f250...，
+ * 继承平台信任/启用状态并复制 project_skill_sources 的停用行；已删源、已完成解耦或存在同 ID/同名/同规范地址冲突时跳过。
+ */
 export function officialSkillSourceIdentityBackfillSql(): string {
-  return `UPDATE skill_sources
-SET name = CASE WHEN name = 'DeepSonar-Skills' AND NOT EXISTS (SELECT 1 FROM skill_sources s2 WHERE s2.name = 'DeepSonar-Builtin' AND s2.id <> skill_sources.id) THEN 'DeepSonar-Builtin' ELSE name END,
-    repo_url = 'https://github.com/SummerSec/DeepSonar.git'
-WHERE id = 'f150e774-d237-57e4-847c-4800722f88ee' AND repo_url = 'https://github.com/SummerSec/DeepSonar-Skills.git' AND branch = 'main';`;
+  return `DO $$
+DECLARE
+  legacy_trust text;
+  legacy_enabled boolean;
+  inherited_trust text;
+  inherited_enabled boolean;
+  inherited_auto_update text;
+  inserted_id uuid;
+BEGIN
+  UPDATE skill_sources
+  SET name = CASE
+        WHEN name = '${OFFICIAL_SKILLS_SOURCE_NAME}'
+         AND NOT EXISTS (
+           SELECT 1 FROM skill_sources s2
+           WHERE s2.name = 'DeepSonar-Builtin' AND s2.id <> skill_sources.id
+         )
+        THEN 'DeepSonar-Builtin'
+        ELSE name
+      END,
+      repo_url = '${OFFICIAL_BUILTIN_REPO_URL}'
+  WHERE id = '${OFFICIAL_SKILL_SOURCE_ID}'
+    AND repo_url = '${OFFICIAL_SKILLS_REPO_URL}'
+    AND branch = '${OFFICIAL_SKILLS_BRANCH}'
+  RETURNING trust_status, enabled INTO legacy_trust, legacy_enabled;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM skill_sources s
+    WHERE s.id = '${DEEPSONAR_SKILLS_SOURCE_ID}'
+       OR s.name = '${OFFICIAL_SKILLS_SOURCE_NAME}'
+       OR (
+         lower(regexp_replace(s.repo_url, '^\\s+|\\s+$', '', 'g')) ~ '${OFFICIAL_SKILLS_CANONICAL_URL_PATTERN}'
+         AND regexp_replace(s.branch, '^refs/heads/', '') = '${OFFICIAL_SKILLS_BRANCH}'
+       )
+  ) THEN
+    RETURN;
+  END IF;
+
+  inherited_trust := CASE
+    WHEN legacy_trust IN ('trusted', 'disabled', 'quarantined') THEN legacy_trust
+    ELSE 'disabled'
+  END;
+  inherited_enabled := (inherited_trust = 'trusted' AND legacy_enabled IS TRUE);
+  inherited_auto_update := CASE WHEN inherited_enabled THEN 'on' ELSE 'default' END;
+
+  INSERT INTO skill_sources (id, name, repo_url, branch, trust_status, enabled, auto_update)
+  VALUES (
+    '${DEEPSONAR_SKILLS_SOURCE_ID}',
+    '${OFFICIAL_SKILLS_SOURCE_NAME}',
+    '${OFFICIAL_SKILLS_REPO_URL}',
+    '${OFFICIAL_SKILLS_BRANCH}',
+    inherited_trust,
+    inherited_enabled,
+    inherited_auto_update
+  )
+  ON CONFLICT DO NOTHING
+  RETURNING id INTO inserted_id;
+
+  IF inserted_id IS NOT NULL THEN
+    INSERT INTO project_skill_sources (project_id, skill_source_id, enabled)
+    SELECT project_id, '${DEEPSONAR_SKILLS_SOURCE_ID}', false
+    FROM project_skill_sources
+    WHERE skill_source_id = '${OFFICIAL_SKILL_SOURCE_ID}' AND enabled = false
+    ON CONFLICT (project_id, skill_source_id) DO NOTHING;
+  END IF;
+END $$;`;
 }
 
 async function ensureOfficialSeeds(db: MigrationConnection, schemaSql: string): Promise<void> {
