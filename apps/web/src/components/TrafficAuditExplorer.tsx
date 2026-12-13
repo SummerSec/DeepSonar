@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   CAPTURE_STATE_COPY,
@@ -24,6 +24,34 @@ const MATCH_LOCATION_LABEL: Record<string, string> = {
   resp_headers: "响应头",
   resp_body: "响应体",
 };
+
+const CAPTURE_STATUS_LABEL: Record<string, string> = {
+  complete: "完整",
+  truncated: "截断",
+  interrupted: "中断",
+  handshake_only: "仅握手",
+  control_frames_omitted: "略控制帧",
+  capture_failed: "采集失败",
+  plaintext_unavailable: "明文不可见",
+  expired: "已过期",
+  deleted: "已删除",
+};
+
+const TRAFFIC_CLASS_LABEL: Record<string, string> = {
+  target: "目标流量",
+  platform_control: "平台控制",
+  model_gateway: "模型网关",
+  dns: "DNS",
+  other: "其他",
+};
+
+function statusBadgeTone(code: number | null): string {
+  if (code === null) return "is-muted";
+  if (code >= 200 && code < 300) return "is-ok";
+  if (code >= 300 && code < 400) return "is-info";
+  if (code >= 400 && code < 500) return "is-warn";
+  return "is-danger";
+}
 
 export interface TrafficAuditExplorerProps {
   scope: "task" | "project" | "global";
@@ -156,50 +184,58 @@ export function TrafficAuditExplorer({
 
   return (
     <div className="flex flex-col gap-4">
-      {/* KPI Dashboard Strip */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="theme-surface rounded-2xl px-4 py-3.5 ring-1 ring-[var(--line)]">
-          <div className="text-[12px] text-zinc-500">采集状态</div>
-          <div className={`mt-1.5 text-[16px] font-semibold ${stateMeta?.tone === "danger" ? "text-red-300" : stateMeta?.tone === "warn" ? "text-amber-300" : "text-zinc-100"}`}>
+      {/* 单表面指标条 */}
+      <div className="traffic-kpi-strip">
+        <div className="traffic-kpi-cell">
+          <span className="traffic-kpi-label">采集状态</span>
+          <span
+            className={`traffic-kpi-value ${
+              stateMeta?.tone === "danger"
+                ? "is-danger"
+                : stateMeta?.tone === "warn"
+                  ? "is-warn"
+                  : stateMeta?.tone === "ok"
+                    ? "is-ok"
+                    : ""
+            }`}
+          >
             {stateMeta?.label ?? "加载中…"}
-          </div>
+          </span>
+          {stateMeta?.hint && <span className="traffic-kpi-meta">{stateMeta.hint}</span>}
         </div>
-        <div className="theme-surface rounded-2xl px-4 py-3.5 ring-1 ring-[var(--line)]">
-          <div className="text-[12px] text-zinc-500">匹配记录</div>
-          <div className="mt-1 font-mono text-[22px] font-semibold tabular-nums text-zinc-100">{data ? data.total : "—"}</div>
-          <div className="mt-0.5 text-[12px] text-zinc-500">
-            本页 {data?.items.length ?? 0} 条 · 归属未知 {unknownAttributionCount} 条
-          </div>
+        <div className="traffic-kpi-cell">
+          <span className="traffic-kpi-label">匹配记录</span>
+          <span className="traffic-kpi-value">{data ? data.total : "—"}</span>
+          <span className="traffic-kpi-meta">
+            当前页 {data?.items.length ?? 0} · 未知归属 {unknownAttributionCount}
+          </span>
         </div>
-        <div className="theme-surface rounded-2xl px-4 py-3.5 ring-1 ring-[var(--line)]">
-          <div className="text-[12px] text-zinc-500">异常记录</div>
-          <div className={`mt-1 font-mono text-[22px] font-semibold tabular-nums ${incompleteCount > 0 ? "text-amber-300" : "text-emerald-300"}`}>
+        <div className="traffic-kpi-cell">
+          <span className="traffic-kpi-label">缺口与异常</span>
+          <span className={`traffic-kpi-value ${data ? (incompleteCount > 0 ? "is-warn" : "is-ok") : ""}`}>
             {data ? incompleteCount : "—"}
-          </div>
-          <div className="mt-0.5 text-[12px] text-zinc-500">中断、截断或采集失败</div>
+          </span>
+          <span className="traffic-kpi-meta">中断、截断或明文不可见</span>
         </div>
-        <div className="theme-surface rounded-2xl px-4 py-3.5 ring-1 ring-[var(--line)]">
-          <div className="text-[12px] text-zinc-500">采集会话</div>
-          <div className="mt-1 font-mono text-[22px] font-semibold tabular-nums text-zinc-100">
-            {data ? `${data.sessions.length}` : "—"}
-          </div>
-          <div className="mt-0.5 text-[12px] text-zinc-500">
-            已落盘 {formatBytesCompact(totalBytesCaptured)} · 告警 {alertedSessions.length} 项
-          </div>
+        <div className="traffic-kpi-cell">
+          <span className="traffic-kpi-label">采集会话</span>
+          <span className="traffic-kpi-value">{data ? `${data.sessions.length} 会话` : "—"}</span>
+          <span className="traffic-kpi-meta">
+            {formatBytesCompact(totalBytesCaptured)} · 告警 {alertedSessions.length}
+          </span>
         </div>
       </div>
 
       {alertedSessions.length > 0 && (
-        <div className="rounded-xl bg-amber-500/10 px-4 py-2.5 text-[12px] text-amber-200 ring-1 ring-amber-500/30">
+        <div role="status" className="ds-inline-warn">
           {alertedSessions.map((s) => (
-            <div key={s.id} className="font-mono text-[11px]">
-              [会话告警 {s.status}] job:{s.job_id.slice(0, 8)} / att:{s.attempt_id.slice(0, 8)} — {s.alert_message ?? s.alert_code}（丢弃 {s.records_dropped} 条）
+            <div key={s.id} className="font-mono text-[12px]">
+              [{s.status}] job:{s.job_id.slice(0, 8)} / att:{s.attempt_id.slice(0, 8)} — {s.alert_message ?? s.alert_code}（丢弃 {s.records_dropped} 条）
             </div>
           ))}
         </div>
       )}
 
-      {/* Burp-Aligned Filter & Search Bar */}
       <TrafficBurpFilterBar
         value={filter}
         facets={data?.facets}
@@ -210,119 +246,116 @@ export function TrafficAuditExplorer({
       />
 
       {error ? (
-        <div className="rounded-xl bg-red-500/10 p-4 text-[12px] text-red-300 ring-1 ring-red-500/25">
+        <div role="alert" className="ds-inline-alert">
           流量证据加载失败：{error}
         </div>
       ) : loading ? (
-        <div className="p-8 text-center font-mono text-[12px] text-zinc-500">正在加载网络流量证据…</div>
+        <div role="status" className="traffic-empty">正在加载流量证据…</div>
       ) : !data || data.items.length === 0 ? (
-        <div className="theme-surface rounded-2xl p-8 text-center text-[13px] text-zinc-500 ring-1 ring-[var(--line)]">
-          {stateMeta?.hint ?? "当前筛选下没有流量记录"}
+        <div className="traffic-empty">
+          {stateMeta ? `${stateMeta.label}：${stateMeta.hint}` : "当前筛选下没有流量记录"}
         </div>
       ) : (
         <>
-          <div className="overflow-x-auto rounded-xl ring-1 ring-white/[.07]">
-            <table className="w-full border-collapse text-left text-[12px]">
-              <thead className="bg-white/[.03] font-mono text-[10px] uppercase text-zinc-500">
-                <tr>
-                  <th className="px-2.5 py-2">时间</th>
-                  <th className="px-2.5 py-2">协议</th>
-                  <th className="px-2.5 py-2">请求目标</th>
-                  <th className="px-2.5 py-2">状态</th>
-                  <th className="px-2.5 py-2">归属</th>
-                  <th className="px-2.5 py-2">采集</th>
-                  <th className="px-2.5 py-2">路径（目标 → 出口）</th>
-                  <th className="px-2.5 py-2">任务</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-white/[.05]">
-                {data.items.map((item) => {
-                  const active = selectedId === item.id;
-                  return (
-                    <Fragment key={item.id}>
+          <div className="traffic-table-wrap">
+            <div className="traffic-table-scroll">
+              <table className="traffic-table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>协议</th>
+                    <th>请求目标</th>
+                    <th>状态</th>
+                    <th>归属</th>
+                    <th>采集</th>
+                    <th>路径（目标 → 出口）</th>
+                    <th>任务</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.items.map((item) => {
+                    const active = selectedId === item.id;
+                    const targetDisplay = `${item.method ? `${item.method} ` : ""}${item.target_host ?? "—"}${item.target_port ? `:${item.target_port}` : ""}${item.path_query ?? ""}`;
+                    const pathDisplay = `${item.observed_target_ip} → ${item.observed_egress_ip}`;
+                    return (
                       <tr
+                        key={item.id}
                         onClick={() => setSelectedId(active ? null : item.id)}
-                        className={`cursor-pointer transition-colors ${active ? "bg-white/[.07]" : "hover:bg-white/[.03]"}`}
+                        aria-selected={active}
+                        className={`traffic-table-row ${active ? "is-selected" : ""}`}
                       >
-                        <td title={item.observed_at} className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-400">
+                        <td title={item.observed_at} className="whitespace-nowrap font-mono text-[12px] text-[var(--muted)]">
                           {item.observed_at.slice(11, 19)}
                         </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px]">
-                          <span className="rounded bg-white/[.06] px-1.5 py-0.5 text-zinc-200">{item.protocol.toUpperCase()}</span>
-                          <div className="mt-0.5 text-[10px] text-zinc-500">{item.traffic_class}</div>
+                        <td className="whitespace-nowrap">
+                          <span className="traffic-badge">{item.protocol.toUpperCase()}</span>
+                          <div className="mt-1 text-[11px] text-[var(--muted)]">
+                            {TRAFFIC_CLASS_LABEL[item.traffic_class] ?? item.traffic_class}
+                          </div>
                         </td>
-                        <td
-                          title={`${item.method ? `${item.method} ` : ""}${item.target_host ?? ""}${item.target_port ? `:${item.target_port}` : ""}${item.path_query ?? ""}`}
-                          className="max-w-[230px] px-2.5 py-2 font-mono text-[11px] text-zinc-200"
-                        >
-                          <div className="truncate">
-                            {item.method ? `${item.method} ` : ""}
+                        <td title={targetDisplay} className="traffic-col-target">
+                          <div className="truncate font-mono text-[12px] text-[var(--text)]">
+                            {item.method && <span className="mr-1.5 font-semibold text-[var(--accent)]">{item.method}</span>}
                             {item.target_host ?? "—"}
                             {item.target_port ? `:${item.target_port}` : ""}
-                            {item.path_query ? item.path_query : ""}
+                            {item.path_query ?? ""}
                           </div>
                           {item.matched_in && item.matched_in.length > 0 && (
-                            <div className="mt-0.5 flex flex-wrap gap-1">
+                            <div className="mt-1 flex flex-wrap gap-1">
                               {item.matched_in.map((loc) => (
-                                <span key={loc} className="rounded bg-acc-400/20 px-1 py-0.5 text-[9px] text-acc-300">
-                                  命中:{MATCH_LOCATION_LABEL[loc] ?? loc}
+                                <span key={loc} className="traffic-badge is-info text-[10px]">
+                                  命中 {MATCH_LOCATION_LABEL[loc] ?? loc}
                                 </span>
                               ))}
                             </div>
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-300">
-                          {item.status_code ?? (item.dns_evidence ? String(item.dns_evidence.rcode ?? "—") : "—")}
+                        <td className="whitespace-nowrap">
+                          <span className={`traffic-badge ${statusBadgeTone(item.status_code)}`}>
+                            {item.status_code ?? (item.dns_evidence ? String(item.dns_evidence.rcode ?? "—") : "—")}
+                          </span>
                         </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-400">
-                          <div className={item.attribution_status === "unknown" ? "text-amber-300" : "text-zinc-200"}>
+                        <td className="whitespace-nowrap">
+                          <div className={`font-mono text-[12px] ${item.attribution_status === "unknown" ? "text-[var(--badge-warn)]" : "text-[var(--text)]"}`}>
                             {item.agent_instance_id ?? "归属未知"}
                           </div>
-                          <div className="text-[10px] text-zinc-500">
+                          <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
                             {item.job_id.slice(0, 8)}/{item.attempt_id.slice(0, 6)}
                           </div>
                         </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px]">
-                          <span className={item.capture_status === "complete" ? "text-emerald-300" : "text-amber-300"}>
-                            {item.capture_status}
+                        <td className="whitespace-nowrap" title={item.capture_status}>
+                          <span className={`traffic-badge ${item.capture_status === "complete" ? "is-ok" : "is-warn"}`}>
+                            {CAPTURE_STATUS_LABEL[item.capture_status] ?? item.capture_status}
                           </span>
-                          {item.visibility_reason && <div className="max-w-[130px] truncate text-[10px] text-zinc-500">{item.visibility_reason}</div>}
+                          {item.visibility_reason && (
+                            <div className="mt-0.5 max-w-[120px] truncate text-[11px] text-[var(--muted)]" title={item.visibility_reason}>
+                              {item.visibility_reason}
+                            </div>
+                          )}
                         </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] text-zinc-400">
-                          <span className={item.observed_target_ip === "unknown" ? "text-amber-300" : ""}>
-                            {item.observed_target_ip}
-                          </span>
-                          {" → "}
-                          {item.observed_egress_ip}
+                        <td title={pathDisplay} className="traffic-col-path whitespace-nowrap font-mono text-[12px] text-[var(--muted)]">
+                          <div className="truncate">
+                            <span className={item.observed_target_ip === "unknown" ? "text-[var(--badge-warn)]" : "text-[var(--text)]"}>
+                              {item.observed_target_ip}
+                            </span>
+                            {" → "}
+                            <span>{item.observed_egress_ip}</span>
+                          </div>
                         </td>
-                        <td className="whitespace-nowrap px-2.5 py-2 text-[11px]" onClick={(e) => e.stopPropagation()}>
+                        <td className="whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                           <Link
                             to={buildTrafficEvidenceTaskLink(item.project_id, item.canvas_id, item.id)}
-                            className="text-acc-300 hover:underline"
+                            className="ds-field-link text-[12px]"
                           >
                             打开
                           </Link>
                         </td>
                       </tr>
-                      {active && (
-                        <tr>
-                          <td colSpan={8} className="p-3">
-                            <TrafficEvidenceDetailPane
-                              detail={detail}
-                              rawPayload={rawPayload}
-                              rawLoading={rawLoading}
-                              rawError={rawError}
-                              onClose={() => setSelectedId(null)}
-                              onDeleted={loadList}
-                            />
-                          </td>
-                        </tr>
-                      )}
-                    </Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
 
           {data.has_more && (
@@ -330,16 +363,16 @@ export function TrafficAuditExplorer({
               <button
                 type="button"
                 onClick={() => setLimit((n) => Math.min(200, n + 50))}
-                className="rounded-full bg-white/[.05] px-4 py-1.5 font-mono text-[11px] text-acc-300 ring-1 ring-acc-400/25 hover:bg-white/[.1]"
+                className="traffic-btn"
               >
-                加载更多（当前 {data.items.length} / {data.total}）
+                加载更多（{data.items.length} / {data.total}）
               </button>
             </div>
           )}
         </>
       )}
 
-      {selectedId && (!data || !data.items.some((i) => i.id === selectedId)) && (
+      {selectedId && (
         <TrafficEvidenceDetailPane
           detail={detail}
           rawPayload={rawPayload}
@@ -347,6 +380,7 @@ export function TrafficAuditExplorer({
           rawError={rawError}
           onClose={() => setSelectedId(null)}
           onDeleted={loadList}
+          standalone
         />
       )}
     </div>
