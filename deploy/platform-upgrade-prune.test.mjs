@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {collectRuntimeDatabaseReferences} from './platform-upgrade-prune-host.mjs';
 import {planGenerationPrune, applyGenerationPrune} from './platform-upgrade-prune.mjs';
 
@@ -74,7 +78,9 @@ test('official backup PGDATABASE protects a zero-session generation even when st
   const compose = readFileSync(new URL('./docker-compose.prod.yml', import.meta.url), 'utf8');
   const backup = compose.split('\n  backup:')[1].split('\n  silo:')[0];
   assert.match(backup, /PGDATABASE: \$\{DEEPSONAR_DATABASE_NAME:-deepsonar\}/);
-  assert.match(backup, /pg_dump -h postgres/);
+  assert.match(backup, /pg_dump -h postgres "\$\$@" --format=plain --compress=6/);
+  assert.match(backup, /WHERE nspname <> 'public'/);
+  assert.doesNotMatch(backup, /--schema=public/);
   const snapshot = pruneFixture();
   assert.equal(planGenerationPrune(snapshot).candidates.length, 1, 'fixture is otherwise eligible');
   const id = 'a'.repeat(64);
@@ -154,5 +160,69 @@ test('changed cluster, recovery refs or ownership between plan and apply prevent
     change(snapshot);
     await assert.rejects(applyGenerationPrune(f.io, plan), /PRUNE_/);
     assert.equal(f.events.includes('drop'), false);
+  }
+});
+
+test('#1597 backup command excludes non-public schemas while keeping full-DB restore compatibility', {
+  skip: process.platform === 'win32',
+}, () => {
+  const yaml = createRequire(new URL('../apps/scheduler/package.json', import.meta.url))('yaml');
+  const compose = yaml.parse(readFileSync(new URL('./docker-compose.prod.yml', import.meta.url), 'utf8'));
+  const rawScript = compose.services.backup.command[0];
+  assert.equal(typeof rawScript, 'string');
+  const dir = mkdtempSync(join(tmpdir(), 'ds-backup-cmd-'));
+  try {
+    const binDir = join(dir, 'bin');
+    const outDir = join(dir, 'backups');
+    const argsFile = join(dir, 'pg_dump.args');
+    execFileSync('mkdir', ['-p', binDir, outDir]);
+    const writeStub = (name, body) => {
+      const target = join(binDir, name);
+      writeFileSync(target, `#!/bin/sh\n${body}\n`);
+      chmodSync(target, 0o755);
+    };
+    writeStub('pg_dump', `printf '%s\\n' "$@" > "${argsFile}"\nprintf 'DUMP-OK\\n'`);
+    writeStub('sleep', 'exit 0');
+    const oneShotScript = rawScript
+      .replaceAll('$$', '$')
+      .replaceAll('/backups', outDir)
+      .replace(/\bsleep 86400\b/, 'break');
+    const run = (psqlBody) => {
+      writeStub('psql', psqlBody);
+      return execFileSync('/bin/sh', ['-ec', oneShotScript], {
+        env: {PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`},
+        encoding: 'utf8',
+      });
+    };
+
+    // 1. With staging + mixed-case/space/wildcard non-public schemas present:
+    // reads line-by-line without word splitting or globbing and passes literal double-quoted
+    // identifiers to --exclude-schema without passing --schema=public.
+    const outWithExcludes = run('printf \'"deepsonar_rebuild_src"\\n"Mixed Case*Schema"\\n\'');
+    assert.match(outWithExcludes, /\[backup\] done/);
+    assert.deepEqual(
+      readFileSync(argsFile, 'utf8').trim().split('\n'),
+      [
+        '-h', 'postgres',
+        '--exclude-schema="deepsonar_rebuild_src"',
+        '--exclude-schema="Mixed Case*Schema"',
+        '--format=plain', '--compress=6',
+      ],
+    );
+    assert.equal(readdirSync(outDir).filter(name => name.endsWith('.sql.gz')).length, 1);
+    assert.equal(readdirSync(outDir).some(name => name.includes('.schemas.')), false);
+
+    // 2. With only public schema present: omits --exclude-schema cleanly.
+    run('exit 0');
+    assert.deepEqual(
+      readFileSync(argsFile, 'utf8').trim().split('\n'),
+      ['-h', 'postgres', '--format=plain', '--compress=6'],
+    );
+
+    // 3. When psql fails (e.g. role revoked): exits non-zero and cleans up temporary files.
+    assert.throws(() => run('echo "FATAL: role cannot login" >&2; exit 2'));
+    assert.equal(readdirSync(outDir).some(name => name.includes('.partial.') || name.includes('.schemas.')), false);
+  } finally {
+    rmSync(dir, {recursive: true, force: true});
   }
 });
