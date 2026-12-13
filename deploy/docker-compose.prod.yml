@@ -44,7 +44,14 @@ services:
           archive="/backups/deepsonar-$$(date +%Y%m%d-%H%M%S).sql.gz"
           partial=$$(mktemp "$${archive}.partial.XXXXXX")
           trap 'rm -f "$$partial"' EXIT
-          pg_dump -h postgres --format=plain --compress=6 > "$$partial"
+          # 仅导出受支持的 public 应用数据及安装在 public 内的扩展（如 pg_trgm），
+          # 不触碰维护角色保留的 deepsonar_rebuild_src 暂存 schema（#1597）。
+          public_exts=$$(psql -h postgres -XAtc "SELECT e.extname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE n.nspname = 'public' ORDER BY e.extname")
+          set --
+          for ext in $$public_exts; do
+            set -- "$$@" "--extension=$$ext"
+          done
+          pg_dump -h postgres --schema=public "$$@" --format=plain --compress=6 > "$$partial"
           mv "$$partial" "$$archive"
           echo "[backup] done $$(date)"
           find /backups -name 'deepsonar-*.sql.gz' -mtime +7 -delete
