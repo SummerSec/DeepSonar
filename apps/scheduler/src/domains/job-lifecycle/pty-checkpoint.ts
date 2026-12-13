@@ -23,7 +23,7 @@ const Bytes=z.object({bytes:z.number().int().min(1).max(HUMAN_CHECKPOINT_FILE_BY
 const Manifest=z.object({
   schema:z.literal("deepsonar.pty-checkpoint/v1"),checkpoint_id:Uuid,job_id:Uuid,attempt_id:Uuid,
   project_id:Uuid,canvas_id:z.string().min(1).max(512),sandbox_id:z.string().min(1).max(255),
-  session_id:Uuid,cli:z.enum(["pi","claude-code"]),adapter_version:z.string().min(1).max(64),
+  session_id:Uuid,cli:z.enum(["pi"]),adapter_version:z.string().min(1).max(64),
   snapshot_sha256:Digest,payload_sha256:Digest,canvas_target_sha256:Digest,consent_sha256:Digest,
   other_effects_sha256:Digest,usage_sha256:Digest,events_sha256:Digest,observation_audit_id:z.string().regex(/^\d+$/u),
   deadline:z.string(),session:Bytes,files:CheckpointFiles,
@@ -110,10 +110,6 @@ export function projectPtyCheckpointSession(bundle:SessionBundle,sessionId:strin
   if(rows.some(value=>{
     if(!value||typeof value!=="object"||Array.isArray(value)) return true;
     const row=value as Record<string,any>,m=row.message;
-    // The human-import projector deliberately discards Claude storage metadata.
-    // For automatic capture these records are positive or ambiguous execution
-    // evidence even if the ordinary message history omits the actual tool block.
-    if(cli==="claude-code" && ["tools-used","progress"].includes(row.type)) return true;
     return m?.role==="toolResult"||m?.role==="tool"||m?.stopReason==="toolUse"||m?.stop_reason==="tool_use"||
       (Array.isArray(m?.content)&&m.content.some((block:any)=>["toolCall","tool_use","tool_result"].includes(block?.type)));
   })) throw new Error("PTY_CHECKPOINT_NATIVE_EFFECT_UNPROVEN");
@@ -123,8 +119,6 @@ export function projectPtyCheckpointSession(bundle:SessionBundle,sessionId:strin
   // lossy projection; do not turn missing/unknown stop metadata into success.
   if(rows.some(value=>{
     const row=value as Record<string,any>,m=row.message;
-    if(cli==="claude-code" && row.type==="assistant")
-      return m?.role!=="assistant"||m.stop_reason!=="end_turn";
     if(m?.role==="assistant")
       return cli!=="pi"||row.type!=="message"||m.stopReason!=="stop";
     return false;

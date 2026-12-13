@@ -265,15 +265,33 @@ for (const intentional of [false, true]) for (const terminalError of [false, tru
     let handle: Awaited<ReturnType<typeof openOpenSandboxPty>>;
     let prompted = false;
     const fixture = await ptyFixture((data, emit) => {
-      if (!(data instanceof Uint8Array) || prompted) return;
-      prompted = true;
-      const output = [
-        { type: "system", subtype: "init", session_id: "session-pty" },
-        { type: "result", subtype: terminalError ? "error" : "success", is_error: terminalError, result: terminalError ? "fixture model failed" : "complete" },
-      ].map(record => JSON.stringify(record) + "\n").join("");
-      emit("message", { data: Buffer.concat([Buffer.from([PTY_BIN_STDOUT]), Buffer.from(output)]) });
-      if (intentional) setTimeout(() => { void handle.kill(); }, 20);
-      else emit("close", { code: 1006, reason: "network timeout", wasClean: false });
+      if (!(data instanceof Uint8Array)) return;
+      const payload = data[0] === PTY_BIN_STDIN ? data.subarray(1) : data;
+      for (const rawLine of Buffer.from(payload).toString("utf8").split("\n")) {
+        const line = rawLine.trim();
+        if (!line.startsWith("{")) continue;
+        let frame: { id?: string; type?: string };
+        try { frame = JSON.parse(line); } catch { continue; }
+        if (frame.type === "get_state") {
+          const resp = JSON.stringify({ id: frame.id, type: "response", command: "get_state", success: true, data: { sessionId: "session-pty", sessionFile: "/workspace/.deepsonar-home/.pi/agent/session-pty.jsonl" } }) + "\n";
+          emit("message", { data: Buffer.concat([Buffer.from([PTY_BIN_STDOUT]), Buffer.from(resp)]) });
+        } else if (frame.type === "prompt" && !prompted) {
+          prompted = true;
+          const lines: Record<string, unknown>[] = [
+            { id: frame.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+          { type: "agent_start" },
+            ...(terminalError
+              ? [{ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "fixture model failed", content: [] } }]
+              : [{ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "complete" }] } }]),
+            { type: "agent_end" },
+            { type: "agent_settled" },
+          ];
+          const output = lines.map(record => JSON.stringify(record) + "\n").join("");
+          emit("message", { data: Buffer.concat([Buffer.from([PTY_BIN_STDOUT]), Buffer.from(output)]) });
+          if (intentional) setTimeout(() => { void handle.kill(); }, 20);
+          else emit("close", { code: 1006, reason: "network timeout", wasClean: false });
+        }
+      }
     });
     handle = fixture.handle;
     let starts = 0;
@@ -285,7 +303,7 @@ for (const intentional of [false, true]) for (const terminalError of [false, tru
     };
     const events: Record<string, unknown>[] = [];
     const result = await runRealAgent(createOpenSandboxRuntimeHost(session), {
-      provider: "claude-code", env: {}, input: "test", onEvent: event => events.push(event),
+      provider: "pi", env: {}, input: "test", onEvent: event => events.push(event),
     });
     assert.equal(result.terminalOutcome, intentional && !terminalError ? "success" : "failure");
     assert.equal(Boolean(result.error), !intentional || terminalError);
@@ -347,7 +365,7 @@ test("PTY initial stdin send failure is persisted before run initialization reth
   };
   const events: Record<string, unknown>[] = [];
   await assert.rejects(runRealAgent(createOpenSandboxRuntimeHost(session), {
-    provider: "claude-code", env: {}, input: "test", onEvent: event => events.push(event),
+    provider: "pi", env: {}, input: "test", onEvent: event => events.push(event),
   }), /OPENSANDBOX_PTY_/);
   const diagnostics = events.filter(event => event.code === "OPENSANDBOX_PTY_TERMINATION");
   assert.equal(diagnostics.length, 1);
@@ -406,13 +424,29 @@ test("PTY terminal diagnostic is immutable across subsequent cleanup kills", asy
 test("PTY ordinary callback failure after a successful terminal is not intentional shutdown", async () => {
   let prompted = false;
   const { handle } = await ptyFixture((data, emit) => {
-    if (!(data instanceof Uint8Array) || prompted) return;
-    prompted = true;
-    const output = [
-      { type: "result", subtype: "success", is_error: false, result: "complete" },
-      { type: "assistant", message: { content: [{ type: "text", text: "late delta" }] } },
-    ].map(record => JSON.stringify(record) + "\n").join("");
-    emit("message", { data: Buffer.concat([Buffer.from([PTY_BIN_STDOUT]), Buffer.from(output)]) });
+    if (!(data instanceof Uint8Array)) return;
+    const payload = data[0] === PTY_BIN_STDIN ? data.subarray(1) : data;
+    for (const rawLine of Buffer.from(payload).toString("utf8").split("\n")) {
+      const line = rawLine.trim();
+      if (!line.startsWith("{")) continue;
+      let frame: { id?: string; type?: string };
+      try { frame = JSON.parse(line); } catch { continue; }
+      if (frame.type === "get_state") {
+        const resp = JSON.stringify({ id: frame.id, type: "response", command: "get_state", success: true, data: { sessionId: "session-pty", sessionFile: "/workspace/.deepsonar-home/.pi/agent/session-pty.jsonl" } }) + "\n";
+        emit("message", { data: Buffer.concat([Buffer.from([PTY_BIN_STDOUT]), Buffer.from(resp)]) });
+      } else if (frame.type === "prompt" && !prompted) {
+        prompted = true;
+        const output = [
+          { id: frame.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+          { type: "agent_start" },
+          { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "complete" }] } },
+          { type: "agent_end" },
+          { type: "agent_settled" },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "late delta" } },
+        ].map(record => JSON.stringify(record) + "\n").join("");
+        emit("message", { data: Buffer.concat([Buffer.from([PTY_BIN_STDOUT]), Buffer.from(output)]) });
+      }
+    }
   });
   const session: OpenSandboxSession = {
     id: "callback-failure", async run() { return { exitCode: 0, stdout: "", stderr: "" }; },
@@ -420,8 +454,8 @@ test("PTY ordinary callback failure after a successful terminal is not intention
     async getState() { return "Running"; }, async kill() {}, async close() {},
   };
   const result = await runRealAgent(createOpenSandboxRuntimeHost(session), {
-    provider: "claude-code", env: {}, input: "test",
-    onEvent: event => { if (event.type === "text.delta") throw new Error("fixture callback failure"); },
+    provider: "pi", env: {}, input: "test",
+    onEvent: event => { if (event.type === "text.delta" && event.delta === "late delta") throw new Error("fixture callback failure"); },
   });
   assert.equal(result.terminalOutcome, "failure");
   assert.equal(result.runnerErrorSource, "process");
@@ -559,33 +593,48 @@ test("#1339 真实 PTY 路径冻结首次终止时刻：观察窗口与后续清
     "后续清理与重复读取不得改变首次终止冻结的 connection_lifetime_ms");
 });
 
-// Exercise the actual Claude runner / PTY consumer, rather than the archive
+// Exercise the actual Pi runner / PTY consumer, rather than the archive
 // projection helper alone: partial tool frames are intentionally normalized away.
-const checkpointTextTail = JSON.stringify({type:"assistant",message:{role:"assistant",content:[{type:"text",text:"note"}]}})+"\n";
+const checkpointTextTail = JSON.stringify({type:"message_update",assistantMessageEvent:{type:"text_delta",delta:"note"}})+"\n";
 for (const [kind, tail] of Object.entries({
   text: checkpointTextTail,
   text_error: checkpointTextTail,
   late_exit: checkpointTextTail,
-  start: JSON.stringify({type:"stream_event",event:{type:"content_block_start",content_block:{type:"tool_use",id:"t",name:"fixture"}}})+"\n",
-  delta: JSON.stringify({type:"stream_event",event:{type:"content_block_delta",delta:{type:"input_json_delta",partial_json:"{"}}})+"\n",
-  result: JSON.stringify({type:"user",message:{role:"user",content:[{type:"tool_result",tool_use_id:"t",content:"done"}]}})+"\n",
-  partial: '{"type":"assistant"',
+  start: JSON.stringify({type:"message_update",assistantMessageEvent:{type:"toolcall_start"}})+"\n",
+  delta: JSON.stringify({type:"message_update",assistantMessageEvent:{type:"toolcall_delta"}})+"\n",
+  result: JSON.stringify({type:"tool_execution_end",toolCallId:"t",toolName:"bash",result:"done"})+"\n",
+  partial: '{"type":"message_update"',
   noise: "not a JSON record\n",
-  terminal: JSON.stringify({type:"result",subtype:"success",is_error:false,result:"complete"})+"\n",
+  terminal: JSON.stringify({type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:"complete"}]}})+"\n"
+    + JSON.stringify({type:"agent_end"})+"\n"
+    + JSON.stringify({type:"agent_settled"})+"\n",
 })) {
   test("#1181 live PTY checkpoint gate: "+kind, async () => {
     let prompted=false, captured=0, observed=false, observedAtCapture=false;
     const {handle}=await ptyFixture((data,emit)=>{
-      if(!(data instanceof Uint8Array)||prompted)return;
-      prompted=true;
-      const init=JSON.stringify({type:"system",subtype:"init",session_id:"session-pty"})+"\n";
-      emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDOUT]),Buffer.from(init+tail)])});
-      if(kind==="text_error") {
-        emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDERR]),Buffer.from("context window exceeded")])});
-        emit("error",{error:new Error("peer reset")});
+      if(!(data instanceof Uint8Array))return;
+      const payload = data[0] === PTY_BIN_STDIN ? data.subarray(1) : data;
+      for (const rawLine of Buffer.from(payload).toString("utf8").split("\n")) {
+        const line = rawLine.trim();
+        if (!line.startsWith("{")) continue;
+        let frame: { id?: string; type?: string };
+        try { frame = JSON.parse(line); } catch { continue; }
+        if (frame.type === "get_state") {
+          const resp = JSON.stringify({id:frame.id,type:"response",command:"get_state",success:true,data:{sessionId:"session-pty",sessionFile:"/workspace/.deepsonar-home/.pi/agent/session-pty.jsonl"}})+"\n";
+          emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDOUT]),Buffer.from(resp)])});
+        } else if (frame.type === "prompt" && !prompted) {
+          prompted=true;
+          const init=JSON.stringify({id:frame.id,type:"response",command:"prompt",success:true,data:{disposition:"started"}})+"\n"
+            +JSON.stringify({type:"agent_start"})+"\n";
+          emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDOUT]),Buffer.from(init+tail)])});
+          if(kind==="text_error") {
+            emit("message",{data:Buffer.concat([Buffer.from([PTY_BIN_STDERR]),Buffer.from("context window exceeded")])});
+            emit("error",{error:new Error("peer reset")});
+          }
+          else emit("close",{code:1006,reason:"network timeout",wasClean:false});
+          if(kind==="late_exit") emit("message",{data:JSON.stringify({type:"exit",exit_code:0})});
+        }
       }
-      else emit("close",{code:1006,reason:"network timeout",wasClean:false});
-      if(kind==="late_exit") emit("message",{data:JSON.stringify({type:"exit",exit_code:0})});
     });
     const session:OpenSandboxSession={
       id:"checkpoint-pty",async run(){return {exitCode:0,stdout:"",stderr:""};},
@@ -593,7 +642,7 @@ for (const [kind, tail] of Object.entries({
       async getState(){return "Running";},async kill(){},async close(){},
     };
     const result=await runRealAgent(createOpenSandboxRuntimeHost(session),{
-      provider:"claude-code",env:{},input:"test",
+      provider:"pi",env:{},input:"test",
       onProcessDiagnostic:async({diagnostic})=>{
         assert.equal(diagnostic.host_kill_requested,false);
         assert.equal(diagnostic.close_requested,false);
@@ -605,9 +654,16 @@ for (const [kind, tail] of Object.entries({
     });
     assert.equal(result.terminalOutcome,"failure");
     assert.equal(result.runnerErrorSource,"process");
-    assert.equal(result.error,kind==="text_error"?"OPENSANDBOX_PTY_TRANSPORT_ERROR":"OPENSANDBOX_PTY_TRANSPORT_CLOSED");
+    const expectedError = kind === "text_error"
+      ? "OPENSANDBOX_PTY_TRANSPORT_ERROR"
+      : kind === "partial"
+        ? "PI_RPC_TRUNCATED_FRAME: 24"
+        : kind === "noise"
+          ? "PI_RPC_INVALID_JSON"
+          : "OPENSANDBOX_PTY_TRANSPORT_CLOSED";
+    assert.equal(result.error, expectedError);
     const expectedCapture=kind==="text"||kind==="text_error";
-    assert.equal(observed,true,"trusted host observation must be published even when capture is denied");
+    assert.equal(observed,kind!=="noise","trusted host observation must be published even when capture is denied");
     assert.equal(captured,expectedCapture?1:0);
     if(expectedCapture)assert.equal(observedAtCapture,true);
   });

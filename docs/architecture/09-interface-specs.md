@@ -134,8 +134,8 @@ readiness 与严格 resolver 在全部候选满额时返回稳定 `provider_cred
 
 `POST /jobs` 支持可选 `pty_continuation: "checkpoint_once"`，仅真实认证的 admin 用户可提交（内部调用、API token、其他角色、历史导入与任意 payload 字段均不授予许可）：
 
-- **固定只读摘要入口**：`type: "platform_status_native_summary"` 只接受 `project_id`、`type`、许可与可选空 `payload`，禁止调用方提供提示、外部目标、模型、镜像、工具或运行预算；服务端从项目准入目录冻结 Pi 或 Claude Code、Anthropic 模型与可信 base 镜像，成功返 201（含 Job ID、项目、画布、类型、状态），权限不足返 401/403、输入不符返 400、准入缺失返 409（拒绝不建画布、Job 或许可）。验收入口见[隔离 HTTP 与 Dispatcher 验收](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)。
-- **常规候选约束**：仅限显式 `network_policy.allow_egress=false` 的 `explore` / `analyze` / `review` 新建候选；冻结 `shared_assets` 须明确为空数组；须冻结身份/版本匹配当前注册实现且支持持久会话捕获与恢复的 Pi / Claude Code adapter（DSH、缺失或不匹配在创建事务内返 409，不留记录）；创建 payload 禁止含顶层 `runtime_evidence`、`dispatched_prompt`、`runtime_activity`（409，运行期宿主写入不影响原业务输入摘要）。不可变许可审计与新 Job 同事务提交，显式手动重跑作废原许可，adapter 升级后旧快照退出 PTY 续做准备；该字段仅记意图，不启动自动恢复，原 effect `never` 不变。
+- **固定只读摘要入口**：`type: "platform_status_native_summary"` 只接受 `project_id`、`type`、许可与可选空 `payload`，禁止调用方提供提示、外部目标、模型、镜像、工具或运行预算；服务端从项目准入目录冻结 Pi、Anthropic 模型与可信 base 镜像，成功返 201（含 Job ID、项目、画布、类型、状态），权限不足返 401/403、输入不符返 400、准入缺失返 409（拒绝不建画布、Job 或许可）。验收入口见[隔离 HTTP 与 Dispatcher 验收](../../agent-harness/opensandbox/native-status-recovery.e2e.ts)。
+- **常规候选约束**：仅限显式 `network_policy.allow_egress=false` 的 `explore` / `analyze` / `review` 新建候选；冻结 `shared_assets` 须明确为空数组；须冻结身份/版本匹配当前注册实现且支持持久会话捕获与恢复的 Pi adapter（DSH、停用 CLI、缺失或不匹配在创建事务内返 409，不留记录）；创建 payload 禁止含顶层 `runtime_evidence`、`dispatched_prompt`、`runtime_activity`（409，运行期宿主写入不影响原业务输入摘要）。不可变许可审计与新 Job 同事务提交，显式手动重跑作废原许可，adapter 升级后旧快照退出 PTY 续做准备；该字段仅记意图，不启动自动恢复，原 effect `never` 不变。
 
 #### Pi RPC 完整归档回读（#990 切片）
 

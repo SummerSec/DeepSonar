@@ -21,7 +21,7 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
   list_available_agent_clis: [
     "### `list_available_agent_clis` — 查询 Hub 当前可提案的 Agent CLI",
     "- 参数：无参数，调用时传空对象 `{}`。",
-    "- 时机：Hub 派发 Worker 前调用；返回本项目已启用的 Agent CLI（claude-code / pi / dsh）及软缺省标记。",
+    "- 时机：Hub 派发 Worker 前调用；返回本项目已启用的 Agent CLI（pi / dsh）及软缺省标记。",
     "- 边界：intent 可选字段 `agent_cli` 只能原样使用返回值；省略时平台用项目软缺省或 RoleConfig 回退。不得猜测或使用未启用 CLI（`invalid_agent_cli`）。CLI×Provider×镜像在已启用集合内可自由组合。",
     "- 示例：`{}`",
   ].join("\n"),

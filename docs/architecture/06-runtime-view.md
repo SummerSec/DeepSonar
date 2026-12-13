@@ -183,7 +183,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 - **透明转发与 OM 结算查询**：请求按原 token、Job/Attempt、冻结模型与预算准入后，经单次 HTTP 交换转发原始 body、路径/query 和端到端头；客户端请求流先有界收全，响应/SSE 即时发送并遵守背压与取消，usage 仅旁路观察。CLI alias 移至请求生成层，预算不符出站前拒绝。
 - **OM 唯一身份结算查询（#1230）**：OM wrapper 为请求登记 UUID，收到终止结果后按同 Job、原 token、请求 ID、workload 与 `gateway_model_request` effect 的唯一身份查询持久 effect/usage 状态（原 Attempt 终态及后续活动 Attempt 均可读，多条匹配保持 `unknown`），仅 `settled` 才提交，未知保持硬失败。详见[透明传输](../MODEL_GATEWAY_TRANSPARENCY.md)、[OM Gateway](../PI_OBSERVATIONAL_MEMORY_GATEWAY.md)与 [ADR 0017](adr/0017-transparent-gateway-settlement.md)。
 - **Responses 完成尾部与结算时序（#1252）**：[Responses 完成尾部与结算时序](../MODEL_GATEWAY_TRANSPARENCY.md#responses-完成尾部与结算时序1252)在已验证完成后允许单个精确结束标记。未压缩 Responses SSE 暂存当前完成块，待原流结束及 usage/effect 事务处理后再交付；前序内容保持流式，原 deadline、取消、回显与未知效果规则不变。
-- **主执行准入适配器与预算限制**：主执行启动/恢复由上传的[请求准入适配器](../../packages/runtime-sandbox/src/model-request-policy.ts)包装，三 CLI 主 endpoint 在运行时投影到 loopback，OM 保持真实 Gateway。每次模型 JSON 查询自身 workload allowance，cap/usage 合规才原字节转发。Pi 与 DSH 已接 SDK 生成前逐次配置，Claude 接启动/resume 静态 cap（Claude Code 2.1.312 启动上限与运行中余额不足时明确拒绝并提示，为已接受范围边界，不修改已形成 body）。未准入 quota/DB 回滚拒绝以原 `events` 的 scoped kernel 回执确认 `not_started`，保存失败为 `unknown`，同 UUID 不重发。
+- **主执行准入适配器与预算限制**：主执行启动/恢复由上传的[请求准入适配器](../../packages/runtime-sandbox/src/model-request-policy.ts)包装，Pi 与 DSH 主 endpoint 在运行时投影到 loopback，OM 保持真实 Gateway。每次模型 JSON 查询自身 workload allowance，cap/usage 合规才原字节转发。Pi 与 DSH 均已接 SDK 生成前逐次配置。未准入 quota/DB 回滚拒绝以原 `events` 的 scoped kernel 回执确认 `not_started`，保存失败为 `unknown`，同 UUID 不重发。
 - **完成拒绝与终态时序（#1011 / #1072）**：主扩展仅以私有宿主错误身份保留 HTTP 409 / `COMPLETION_ALREADY_ACCEPTED`，SDK 抛出的同名异常不升级为可信拒绝，既有 yielded event 转发保持独立信任边界。SDK 完整 assistant error update 等待 `message_end` 保留结构化消息错误来源，#1072 将执行终态延至 `agent_settled`；实际持久完成回执与既有 executor 门共同决定原结算。缺终态、非零退出、未知用量与其他预算拒绝均不放行，不重放模型或效果。详见[CLI 契约](../AGENT_CLI_RUNTIME_ADAPTERS.md#runner-failure-provenance-919)。
 - **凭据文件通道与文本出口脱敏（#1032）**：
   - **三 CLI 私有凭据文件通道（A1）**：文件创建、认证读取、清理及 P0-1 / P1-3 / P1-4 覆盖边界见[凭据文件通道](../MODEL_GATEWAY_TRANSPARENCY.md#三-cli-私有凭据文件通道1032-a1)（同 UID 工具可读，A2 未交付）。
@@ -231,7 +231,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 - **恢复准入与锁序**：`requeuePtyRecovery` 复用 `requeueJob` 的 Dispatcher admission 及 `Canvas → 预算根 → Job → Attempt → effect` 锁序，在同一事务内核验当前宿主 PTY 与清理归属、持久 `safe`、效果类型允许名单、取消、一次性许可、原截止时间与已封存断点。仅入队事务成功时写恢复审计，后继 Attempt 受原硬期限约束。当前内核仅 `sandbox_destroy` 声明可安全重放，`agent_run` 明确禁止；合成 `safe` 行不作生产许可，Reaper 不扫描历史 Job 自动重跑。
 - **创建期 `job_replay_policy` 与独立续做许可**：创建期 runtime freeze 写入宿主自有 `job_replay_policy`（v1：Job type、候选上限、有效 `never`）；类型只决定候选上限而非授权，重跑保留原有效声明，历史与导入不追授。独立续做许可仅由已认证 admin 在 Management 创建事务显式选择 `checkpoint_once` 授予，将原 Job/项目/Canvas/快照/业务输入与原 timeout 摘要绑定至追加审计（重跑作废，读回重核 grantor）。创建期拒绝顶层 `runtime_evidence`、`dispatched_prompt`、`runtime_activity`；首次 Attempt 后仅这三个真实投影不计入创建期业务输入摘要，其余字段（含同名嵌套）仍精确绑定，checkpoint 另行绑定封存期完整 payload。
-- **adapter 与共享资产硬边界**：创建、许可读回及封存/材料读回共用冻结 adapter 准入，仅接受身份/版本匹配当前注册实现且支持持久会话捕获与恢复的 Pi / Claude Code（DSH、缺失或不匹配均拒绝，adapter 升级使旧快照退出 PTY 续做准备）。首批仅接受冻结 `shared_assets` 明确为空数组且原 provision `shared_assets_generation` 为 JSON `null`（避免独立资产卷清理晚于 sandbox confirmed 产生竞态）。清理证据同时要求 confirmed fence、精确结算证明、无活动旧 grant 或 `worker_sandbox_leases`（sandbox、Job 文本 ID、Attempt 文本 ID 任一命中即阻挡）。
+- **adapter 与共享资产硬边界**：创建、许可读回及封存/材料读回共用冻结 adapter 准入，仅接受身份/版本匹配当前注册实现且支持持久会话捕获与恢复的 Pi（DSH、停用 CLI、缺失或不匹配均拒绝，adapter 升级使旧快照退出 PTY 续做准备）。首批仅接受冻结 `shared_assets` 明确为空数组且原 provision `shared_assets_generation` 为 JSON `null`（避免独立资产卷清理晚于 sandbox confirmed 产生竞态）。清理证据同时要求 confirmed fence、精确结算证明、无活动旧 grant 或 `worker_sandbox_leases`（sandbox、Job 文本 ID、Attempt 文本 ID 任一命中即阻挡）。
 - **自动 checkpoint 封存条件**：挂载于真实 runner PTY 失败、消息源退出后及 runtime-home 移除前的宿主回调，复用进程静止/文件变更 guard，捕获有界工作区文件与同窗口稳定受限原生会话。终止诊断须先于本地 dispose 冻结，避免将远端断连后的必经清理误认成宿主主动 close；typed PTY transport 错误码跨终态保持稳定，stderr 与普通错误文本不作授权；原 Attempt/`agent_run` 保持 `never` 且 sandbox 精确归属。
 - **封存拒绝边界**：以下情形均阻断自动封存：归档与宿主流中的 tool blocks（含 Claude/Pi 部分工具帧及被人工投影丢弃的 tools-used/progress 记录）、宿主终态/主动 kill/迟到有效退出帧/残帧/解析异常/同进程恢复、数据库出现 `runtime_activity`、缺失/截断/错误等非明确完成 turn（须为 Pi `stop` 或 Claude `end_turn`），以及末条消息非投影后仍保留的同一 assistant（纯用户输入、末尾用户输入、空/纯思考 assistant 均拒绝）。
 - **清理后材料复核与正常退出兜底**：恢复材料读端独立复核同 owner 的 confirmed fence、审计/精确结算、旧 grant/lease 消失与 active Canvas；拒绝非 progress 事件（含 knowledge/`control_receipt`/未知类型）、非 provision/`gateway_model_request` 效果与孤立/未结清用量；核验真实 Dispatcher `provision:1`、restricted 网络、精确 sandbox 结算及有效非负 Gateway 用量；读端拒绝硬链接并通过同一文件描述符逐文件有界重验字节与安全路径/模式/摘要。Dispatcher 正常退出兜底 done 在事件事务内检查原 Attempt 与 running 状态，过期回执不追加事件、不消耗 dedup key、不终结后继。原子消费、真实正向 Dispatcher 与完整晚回执端到端验收仍属 #1181 后续边界。
@@ -243,11 +243,11 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 该入口不接收命令、目标或自由文本，仅执行 SQL 读取与本 Job 状态/审计写入。启动对账最多检查 32 个候选，超过 5 秒不再启动新候选事务，并为候选查询、单条事务 SQL 与锁等待设置时限；格式错误、重复断点、事务失败或未处理候选均交既有启动对账保守进入 `orphan`，单条回滚不阻塞其他候选。回归入口见 [job-rerun.integration.test.ts](../../apps/scheduler/src/job-rerun.integration.test.ts)。
 
-另有[原生 CLI 断点回归](../../agent-harness/native-pty-checkpoint.test.ts)：固定版本 Pi 与 Claude Code 各执行一轮无工具只读摘要，关闭实际 PTY 并等待旧进程退出后，经断点投影与字节校验启动独立进程，由回环模型验证后继请求仅带入一份原摘要。调度器授权、原预算与一次性后继的原生会话全链路验收见下一小节。
+另有[原生 CLI 断点回归](../../agent-harness/native-pty-checkpoint.test.ts)：固定版本 Pi 执行一轮无工具只读摘要，关闭实际 PTY 并等待旧进程退出后，经断点投影与字节校验启动独立进程，由回环模型验证后继请求仅带入一份原摘要。调度器授权、原预算与一次性后继的原生会话全链路验收见下一小节。
 
 #### 内部只读原生会话续做（#1181）
 
-Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)仅限于 `platform_status_native_summary`，由已认证管理员经既有 `POST /jobs` 显式授权。创建事务从项目准入目录冻结 Pi 或 Claude Code、Anthropic 模型与可信 base 镜像，同事务保存画布、Job、原始预算与许可。作业只读本项目待处理与运行中计数，关闭工具、MCP、额外技能、设备与外部目标网络，模型请求仅走当前 Attempt 的 Gateway 凭据。
+Scheduler 的[私有注册入口](../../apps/scheduler/src/domains/job-lifecycle/native-status-recovery.ts)仅限于 `platform_status_native_summary`，由已认证管理员经既有 `POST /jobs` 显式授权。创建事务从项目准入目录冻结 Pi、Anthropic 模型与可信 base 镜像，同事务保存画布、Job、原始预算与许可。作业只读本项目待处理与运行中计数，关闭工具、MCP、额外技能、设备与外部目标网络，模型请求仅走当前 Attempt 的 Gateway 凭据。
 
 原会话须具备原生完整 assistant 回合和可信传输中断。启动对账与运行期 Reaper 共用有界准入：清理确认后核验旧沙箱销毁、凭据撤销、效果结清、原画布与原许可；只读候选拒绝工作区文件；事务外读取封存会话并校验字节，事务内复核同一封存清单；原内核 Gateway 预算回执须匹配原事件身份与冻结快照。后继领取后同事务消耗一次许可并保留原截止时间与累计预算；分配沙箱、启动 CLI 与 Gateway 接单前均重核权限；再次中断时保留证据并停止。
 

@@ -105,7 +105,7 @@ if (!testDatabaseUrl) {
       assert.deepEqual(wake.json().stale_fields, ["current_snapshot_unresolvable"]);
       assert.match(
         String(wake.json().resolution_error),
-        /协议不兼容|claude-code 仅兼容 anthropic|不能使用 provider openai/,
+        /没有兼容当前已启用 Agent CLI 的凭据|不再支持新配置|协议不兼容/,
       );
       const [wakeJob] = await sql`SELECT count(*)::int AS count FROM jobs WHERE canvas_id = ${canvasId}`;
       assert.equal(wakeJob.count, 1, "force-wake must not insert a Hub Job when the snapshot is unresolvable");

@@ -53,7 +53,7 @@ function ToneBadge({ tone, children }: { tone: string; children: React.ReactNode
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <label className="flex flex-col gap-1.5">
-      <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-zinc-500">{label}</span>
+      <span className="text-[12px] text-zinc-500">{label}</span>
       {children}
     </label>
   );
@@ -193,35 +193,35 @@ export function DevicesPage() {
         eyebrow="PLATFORM / DEVICES"
       />
 
-      <section className="flex flex-col gap-2 rounded-lg border border-zinc-800/70 bg-zinc-900/30 p-4">
-        <SectionHeading title="rig 准入" meta={registry?.rig.enabled ? "enabled" : "disabled"} />
+      <section className="flex flex-col gap-2 rounded-2xl border border-[var(--line)] bg-[var(--panel-raised)] p-4">
+        <SectionHeading title="设备准入" meta={registry?.rig.enabled ? "已启用" : "未启用"} />
         <p className="text-[13px] text-zinc-400">{rigAdmissionSummary(registry?.rig)}</p>
         {registry?.rig.rigs.map((rig) => (
-          <p key={rig.id} className="font-mono text-[11px] text-zinc-500">
+          <p key={rig.id} className="font-mono text-[12px] text-zinc-500">
             {rig.id} · {rigAdmissionLine(rig)}
           </p>
         ))}
         {registry && registry.rig.invalid_entries.length > 0 ? (
           <p className="text-[12px] text-amber-300">
-            DEEPSONAR_DEVICE_RIGS 有 {registry.rig.invalid_entries.length} 条被丢弃：
+            DEEPSONAR_DEVICE_RIGS 有 {registry.rig.invalid_entries.length} 条无效配置：
             {registry.rig.invalid_entries.join("；")}
           </p>
         ) : null}
-        <p className="font-mono text-[11px] text-zinc-500">
-          transports={registry?.rig.transports.join(",") ?? "-"} · devices={devices.length} · active_leases={activeLeaseCount}
+        <p className="text-[12px] text-zinc-500">
+          支持协议：{registry?.rig.transports.join(" / ") || "—"} · 已登记 {devices.length} 台 · 活跃租约 {activeLeaseCount} 个
         </p>
       </section>
 
       {canManage ? (
-        <section className="flex flex-col gap-3 rounded-lg border border-zinc-800/70 bg-zinc-900/30 p-4">
-          <SectionHeading title="登记设备" meta="POST /devices" />
+        <section className="flex flex-col gap-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-raised)] p-4">
+          <SectionHeading title="登记设备" />
           <form className="flex flex-wrap items-end gap-3" onSubmit={submitRegister}>
-            <Field label="key（broker 侧设备句柄）">
+            <Field label="设备标识">
               <input
                 className={INPUT_CLS}
                 value={form.key}
                 onChange={(changeEvent) => setForm({ ...form, key: changeEvent.target.value })}
-                placeholder="EE5TAEYLRK6XQGZP"
+                placeholder="例如 EE5TAEYLRK6XQGZP"
               />
             </Field>
             {/* Web 守则：下拉必须用可搜索选择原语（`ci:unit:searchable-selects`），不用原生 select。 */}
@@ -229,31 +229,28 @@ export function DevicesPage() {
               value={form.transport}
               onChange={(value) => setForm({ ...form, transport: value })}
               options={DEVICE_TRANSPORT_OPTIONS}
-              placeholder="transport"
-              label="transport"
+              placeholder="传输协议"
+              label="传输协议"
             />
-            <Field label="model（可选）">
+            <Field label="设备型号（可选）">
               <input
                 className={INPUT_CLS}
                 value={form.model}
                 onChange={(changeEvent) => setForm({ ...form, model: changeEvent.target.value })}
-                placeholder="Pixel-7"
+                placeholder="例如 Pixel-7"
               />
             </Field>
             <FilterSelect
               value={form.rig_id}
               onChange={(value) => setForm({ ...form, rig_id: value })}
               options={deviceRigOptions(configuredRigs)}
-              placeholder="目标 rig"
-              label="目标 rig"
+              placeholder="目标节点"
+              label="目标节点"
             />
             <PrimaryButton type="submit" busy={busy === "register"}>
-              登记并同步 rig
+              登记并同步
             </PrimaryButton>
           </form>
-          <p className="text-[12px] text-zinc-500">
-            留空 project 表示平台共享池；登记是幂等 upsert（同一 key 覆盖 transport、rig 与状态）。
-          </p>
         </section>
       ) : (
         <p className="rounded-lg border border-zinc-800/70 bg-zinc-900/30 p-4 text-[13px] text-zinc-400">
@@ -278,7 +275,7 @@ export function DevicesPage() {
         ) : devices.length === 0 ? (
           <EmptyState
             title="还没有登记设备"
-            hint={canManage ? "用上方表单登记设备的 broker 侧句柄；登记后平台会把它下发给 rig。" : "当前没有登记项。"}
+            hint={canManage ? "可在上方登记新设备。" : "当前没有已登记设备。"}
           />
         ) : (
           <DataTable>
@@ -399,7 +396,7 @@ export function DevicesPage() {
       <section className="flex flex-col gap-3">
         <SectionHeading title="设备租约" meta={`${leases.length} 条（在途 ${activeLeaseCount}）`} />
         {leases.length === 0 ? (
-          <EmptyState title="还没有设备租约" hint="Job 命中设备需求时会在这里出现租约；人工抢回也在这里操作。" />
+          <EmptyState title="暂无设备租约" hint="任务使用真机时会在此显示租约记录。" />
         ) : (
           <DataTable>
             <thead>
@@ -453,7 +450,7 @@ export function DevicesPage() {
       </section>
 
       <p className="text-[12px] text-zinc-500">
-        提示：下架（{deviceActionLabel("revoke")}）会把设备移出 rig 准入集合但保留审计；删除只适用于从未租用过的登记项。
+        {deviceActionLabel("revoke")}会保留审计记录；仅从未租用过的设备可直接删除。
       </p>
     </div>
   );

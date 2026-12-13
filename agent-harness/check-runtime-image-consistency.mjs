@@ -269,29 +269,17 @@ expect(openHarmonyWorkflow.includes("check_args: --check --hdc"), "OpenHarmony T
 expect(localDefinition.includes('runtime-images.json'), "agent-harness/image.mjs must consume runtime-images.json");
 expect(dockerfile.includes(`ARG BASE_IMAGE=${config.baseImage}`), "Dockerfile.agent base image differs from runtime-images.json");
 expect(dockerfile.includes("FROM ${BASE_IMAGE}"), "Dockerfile.agent must consume the pinned BASE_IMAGE arg");
-expect(dockerfile.includes(`ARG CLAUDE_CODE_VERSION=${config.npm["@anthropic-ai/claude-code"].version}`), "Claude Code version drift");
 for (const [packageName, entry] of Object.entries(config.npm)) {
   if (!entry.agent_cli) continue;
   expect(Array.isArray(entry.compatible_image_keys) && entry.compatible_image_keys.includes("deepsonar-base"), `${packageName} base compatibility missing`);
   expect(Array.isArray(kaliConfig.npm[packageName]?.compatible_image_keys) && kaliConfig.npm[packageName].compatible_image_keys.includes("deepsonar-kali-minimal"), `${packageName} Kali compatibility missing`);
 }
-for (const leftover of ["@openai/codex", "opencode-ai"]) {
+for (const leftover of ["@anthropic-ai/claude-code", "@openai/codex", "opencode-ai"]) {
   expect(!config.npm[leftover], `${leftover} leftover CLI must not remain in official base/audit manifest`);
   expect(!kaliConfig.npm[leftover], `${leftover} leftover CLI must not remain in official Kali manifest`);
 }
-expect(!dockerfile.includes("CODEX_VERSION") && !dockerfile.includes("@openai/codex") && !dockerfile.includes("opencode-ai"), "Dockerfile.agent must not install leftover Codex/OpenCode");
-expect(!kaliDockerfile.includes("CODEX_VERSION") && !kaliDockerfile.includes("@openai/codex") && !kaliDockerfile.includes("opencode-ai"), "Dockerfile.agent-kali-minimal must not install leftover Codex/OpenCode");
-const claudePackage = "@anthropic-ai/claude-code";
-const claudeManifest = config.npm[claudePackage];
-expect(claudeManifest?.version === "2.1.312", "Claude Code version must remain pinned");
-expect(claudeManifest?.integrity === "sha512-/gx8byG8VOm4YoNuT5tal/Ov5Z5oydJzZkmHCJcBFLbNGGpyYDbKA/CNdB+iIKwcLQC8pVwBoj6Dt7H3L2J5bw==", "Claude Code integrity drift");
-expect(kaliConfig.npm[claudePackage]?.integrity === claudeManifest?.integrity, "base/Kali Claude Code integrity must match");
-for (const imageDockerfile of [dockerfile, kaliDockerfile]) {
-  expect(imageDockerfile.includes(`ARG CLAUDE_CODE_INTEGRITY=${claudeManifest.integrity}`), "Claude Code integrity must be pinned in Docker ARG");
-  if (imageDockerfile === kaliDockerfile) {
-    expect(imageDockerfile.includes("npm view @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} dist.integrity"), "Kali Claude Code integrity must be verified during the image build");
-  }
-}
+expect(!dockerfile.includes("CLAUDE_CODE_VERSION") && !dockerfile.includes("@anthropic-ai/claude-code") && !dockerfile.includes("CODEX_VERSION") && !dockerfile.includes("@openai/codex") && !dockerfile.includes("opencode-ai"), "Dockerfile.agent must not install leftover Claude Code/Codex/OpenCode");
+expect(!kaliDockerfile.includes("CLAUDE_CODE_VERSION") && !kaliDockerfile.includes("@anthropic-ai/claude-code") && !kaliDockerfile.includes("CODEX_VERSION") && !kaliDockerfile.includes("@openai/codex") && !kaliDockerfile.includes("opencode-ai"), "Dockerfile.agent-kali-minimal must not install leftover Claude Code/Codex/OpenCode");
 const piPackage = "@earendil-works/pi-coding-agent";
 const piManifest = config.npm[piPackage];
 expect(piManifest?.version === "1.10.0", "Pi Coding Agent version must remain pinned");
@@ -309,7 +297,7 @@ const expectBaseLock = (manifest, lock, name, entry) => {
     && locked?.resolved === `https://registry.npmjs.org/${name}/-/${name.split("/").at(-1)}-${entry.version}.tgz`,
   `${name} must have the exact declared version/resolved/SRI in its private complete lock`);
 };
-for (const [name, entry] of [[claudePackage, claudeManifest], [piPackage, piManifest]]) {
+for (const [name, entry] of [[piPackage, piManifest]]) {
   expectBaseLock(baseCliPackage, baseCliLock, name, entry);
 }
 for (const file of ["package.json", "package-lock.json"]) {
@@ -318,10 +306,10 @@ for (const file of ["package.json", "package-lock.json"]) {
 const cliInstallLine = dockerfile.split(/\r?\n/).find((line) => line.includes("npm ci") && line.includes("--prefix /opt/deepsonar/base-cli"));
 expect(cliInstallLine?.trim() === 'npm ci --omit=dev --no-audit --no-fund --prefix /opt/deepsonar/base-cli; \\', "base CLI must actually install the frozen lock with lifecycle scripts enabled and no dry-run");
 expect(dockerfile.includes('node /opt/deepsonar/base-cli-install.mjs "$(npm root -g)" /opt/deepsonar/base-cli/package-lock.json /usr/local/bin "$TARGETARCH"'), "base CLI must verify installed native identities after its standard global hoist");
-const cliLockCommand = dockerfile.match(/node -e '([^']*BASE_CLI_LOCK_IDENTITY_MISMATCH[^']*)' "\$CLAUDE_CODE_VERSION" "\$CLAUDE_CODE_INTEGRITY" "\$PI_CODING_AGENT_VERSION" "\$PI_CODING_AGENT_INTEGRITY";\s*\\/);
-expect(Boolean(cliLockCommand), "base CLI lock predicate and all four runtime Docker ARGs must be bound in the same command");
+const cliLockCommand = dockerfile.match(/node -e '([^']*BASE_CLI_LOCK_IDENTITY_MISMATCH[^']*)' "\$PI_CODING_AGENT_VERSION" "\$PI_CODING_AGENT_INTEGRITY";\s*\\/);
+expect(Boolean(cliLockCommand), "base CLI lock predicate and runtime Docker ARGs must be bound in the same command");
 if (cliLockCommand) {
-  const cliArgs = [claudeManifest.version, claudeManifest.integrity, piManifest.version, piManifest.integrity];
+  const cliArgs = [piManifest.version, piManifest.integrity];
   const checkCliLock = (lock, args = cliArgs) => new Script(cliLockCommand[1]).runInNewContext({
     process: { argv: ["node", ...args] },
     require: (name) => {
@@ -330,7 +318,7 @@ if (cliLockCommand) {
     },
   });
   checkCliLock(baseCliLock);
-  for (const name of [claudePackage, piPackage]) {
+  for (const name of [piPackage]) {
     for (const patch of [{ version: "0.0.0" }, { integrity: "sha512-unadmitted" }]) {
       const changed = { ...baseCliLock, packages: { ...baseCliLock.packages, [`node_modules/${name}`]: { ...baseCliLock.packages[`node_modules/${name}`], ...patch } } };
       let rejected = false;
@@ -338,7 +326,7 @@ if (cliLockCommand) {
       expect(rejected, `base CLI install predicate must reject changed ${name} ${Object.keys(patch)[0]}`);
     }
   }
-  for (const index of [0, 1, 2, 3]) {
+  for (const index of [0, 1]) {
     const args = [...cliArgs];
     args[index] = index % 2 ? "sha512-unadmitted" : "0.0.0";
     let rejected = false;
@@ -528,7 +516,6 @@ expect(kaliDockerfile.includes("apt-get install -y --no-install-recommends ca-ce
 expect(kaliDockerfile.includes("COPY --from=ca-bootstrap /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt"), "Kali minimal HTTPS APT must use the pinned CA bootstrap");
 expect(kaliDockerfile.includes("COPY --from=ca-bootstrap /usr/lib/ssl/ /usr/lib/ssl/"), "Kali minimal HTTPS APT must include the pinned OpenSSL trust paths");
 expect(!kaliDockerfile.includes("http://http.kali.org/kali"), "Kali minimal APT sources must not fall back to the mutable HTTP mirror");
-expect(kaliDockerfile.includes(`ARG CLAUDE_CODE_VERSION=${kaliConfig.npm["@anthropic-ai/claude-code"].version}`), "Kali minimal Claude Code version drift");
 for (const [name, entry] of Object.entries(kaliConfig.downloads)) {
   expect(kaliDockerfile.includes(`ARG ${name.toUpperCase()}_VERSION=${entry.version}`), `Kali minimal ${name} version drift`);
   for (const asset of Object.values(entry.assets)) {
@@ -733,7 +720,7 @@ expect(mobileDockerfile.includes("ARG APKCHECKPACK_SHA256=c045efb53ca016c047e0ef
 expect(mobileDockerfile.includes("APKCHECKPACK_URL") && mobileDockerfile.includes("moyuwa/ApkCheckPack"), "Mobile Dockerfile must download pinned ApkCheckPack from GitHub Release");
 expect(mobileDockerfile.includes("mobile-apkcheckpack-bin.sh") && mobileDockerfile.includes("/opt/deepsonar/bin/apkcheckpack"), "Mobile must install the ApkCheckPack qemu wrapper");
 expect(
-  /"claude"\],device:\{/.test(mobileDockerfile) && !/"claude"\]\},device:\{/.test(mobileDockerfile),
+  /"pi"\],device:\{/.test(mobileDockerfile) && !/"pi"\]\},device:\{/.test(mobileDockerfile),
   "Mobile tool-manifest node -e must keep tools as an object field, not close const m before device",
 );
 expect(!existsSync(new URL("../deploy/mobile-apkcheckpack-scan.sh", import.meta.url)), "Mobile must not add a platform-prescribed ApkCheckPack scan entry");

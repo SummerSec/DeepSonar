@@ -13,7 +13,7 @@ import {
 test("parse: 缺键视为未配置，CLI 全集，凭据空", () => {
   const allowlist = parseProjectAgentAllowlist({});
   assert.equal(allowlist.configured, false);
-  assert.deepEqual(allowlist.enabled_agent_clis, ["claude-code", "pi", "dsh"]);
+  assert.deepEqual(allowlist.enabled_agent_clis, ["pi", "dsh"]);
   assert.deepEqual(allowlist.enabled_credential_ids, []);
 });
 
@@ -24,7 +24,7 @@ test("patch: 缺省必须 ∈ 白名单；至少一种 CLI", () => {
     /至少启用一种 Agent CLI/,
   );
   const allowlist = applyProjectAgentAllowlistPatch(cfg, {
-    enabled_agent_clis: ["claude-code", "pi"],
+    enabled_agent_clis: ["pi"],
     enabled_credential_ids: ["11111111-1111-4111-8111-111111111111"],
     default_agent_cli: "pi",
     default_credential_id: "11111111-1111-4111-8111-111111111111",
@@ -80,7 +80,7 @@ test("assert: 未配置不阻断；配置后 fail-closed", () => {
   assert.doesNotThrow(() => assertCredentialAllowlisted(open, "11111111-1111-4111-8111-111111111111"));
 
   const closed = parseProjectAgentAllowlist({
-    enabled_agent_clis: ["claude-code"],
+    enabled_agent_clis: ["dsh"],
     enabled_credential_ids: ["11111111-1111-4111-8111-111111111111"],
   });
   assert.throws(() => assertAgentCliAllowlisted(closed, "pi"), /不在本项目已启用白名单/);
@@ -88,28 +88,28 @@ test("assert: 未配置不阻断；配置后 fail-closed", () => {
     () => assertCredentialAllowlisted(closed, "22222222-2222-4222-8222-222222222222"),
     /不在本项目已启用 Provider/,
   );
-  assert.doesNotThrow(() => assertAgentCliAllowlisted(closed, "claude-code"));
+  assert.doesNotThrow(() => assertAgentCliAllowlisted(closed, "dsh"));
   assert.doesNotThrow(() => assertCredentialAllowlisted(closed, "11111111-1111-4111-8111-111111111111"));
 });
 
 test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () => {
   const cred = "11111111-1111-4111-8111-111111111111";
   const allowlist = parseProjectAgentAllowlist({
-    enabled_agent_clis: ["claude-code", "pi"],
+    enabled_agent_clis: ["pi", "dsh"],
     enabled_credential_ids: [cred],
-    default_agent_cli: "claude-code",
+    default_agent_cli: "pi",
     default_credential_id: cred,
   });
   const clis = toHubAgentCliCatalog(allowlist);
-  assert.equal(clis.find((c) => c.agent_cli === "claude-code")?.is_default, true);
-  assert.equal(clis.find((c) => c.agent_cli === "pi")?.is_default, false);
+  assert.equal(clis.find((c) => c.agent_cli === "pi")?.is_default, true);
+  assert.equal(clis.find((c) => c.agent_cli === "dsh")?.is_default, false);
 
   const entry = toHubProviderCatalogEntry({
     id: cred,
     name: "main",
     provider: "anthropic",
     status: "active",
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     public_metadata_json: { max_concurrent: 2, model_concurrency: { "claude-opus": 1 } },
     model_catalog_json: ["claude-opus"],
   }, allowlist);
@@ -117,18 +117,18 @@ test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () =>
   assert.equal(entry!.is_default, true);
   assert.equal(entry!.max_concurrent, 2);
   assert.deepEqual(entry!.model_concurrency, { "claude-opus": 1 });
-  assert.deepEqual(entry!.compatible_agent_clis, ["claude-code"]);
+  assert.deepEqual(entry!.compatible_agent_clis, ["pi"]);
   assert.equal(entry!.models[0]?.model_id, "claude-opus");
   // anthropic provider catalog still supports multiple CLIs, but saved pin stays singleton.
   assert.deepEqual(
     toHubProviderCatalogEntry({
       id: cred,
-      name: "pi-only",
+      name: "dsh-only",
       provider: "anthropic",
       status: "active",
-      agent_cli: "pi",
+      agent_cli: "dsh",
     }, allowlist)!.compatible_agent_clis,
-    ["pi"],
+    ["dsh"],
   );
   // CLI-agnostic credentials (`agent_cli = null`) serve all enabled CLIs supported by their provider.
   assert.deepEqual(
@@ -139,7 +139,7 @@ test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () =>
       status: "active",
       agent_cli: null,
     }, allowlist)!.compatible_agent_clis,
-    ["claude-code", "pi"],
+    ["pi", "dsh"],
   );
   assert.deepEqual(
     toHubProviderCatalogEntry({
@@ -149,7 +149,7 @@ test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () =>
       status: "active",
       agent_cli: null,
     }, allowlist)!.compatible_agent_clis,
-    ["claude-code", "pi"],
+    ["pi", "dsh"],
   );
   assert.equal(
     toHubProviderCatalogEntry({
@@ -157,7 +157,7 @@ test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () =>
       name: "other",
       provider: "anthropic",
       status: "active",
-      agent_cli: "claude-code",
+      agent_cli: "pi",
     }, allowlist),
     null,
   );
@@ -165,10 +165,10 @@ test("Hub catalog: CLI 与 Provider 条目含缺省标记与并发摘要", () =>
 
 
 test("provider catalog keeps multi-CLI protocol capability without leaking onto credential pin", () => {
-  assert.deepEqual(compatibleAgentClisForProvider("anthropic"), ["claude-code", "pi", "dsh"]);
+  assert.deepEqual(compatibleAgentClisForProvider("anthropic"), ["pi", "dsh"]);
   assert.ok(compatibleAgentClisForProvider("anthropic").includes("pi"));
   const allowlist = parseProjectAgentAllowlist({
-    enabled_agent_clis: ["claude-code", "pi", "dsh"],
+    enabled_agent_clis: ["pi", "dsh"],
     enabled_credential_ids: ["11111111-1111-4111-8111-111111111111"],
   });
   const pinned = toHubProviderCatalogEntry({
@@ -179,7 +179,7 @@ test("provider catalog keeps multi-CLI protocol capability without leaking onto 
     agent_cli: "pi",
   }, allowlist);
   assert.deepEqual(pinned!.compatible_agent_clis, ["pi"]);
-  assert.ok(!pinned!.compatible_agent_clis.includes("claude-code"));
+  assert.ok(!pinned!.compatible_agent_clis.includes("dsh"));
 });
 
 test("CLI-only restrictions and preference patches do not freeze credential authorization", () => {

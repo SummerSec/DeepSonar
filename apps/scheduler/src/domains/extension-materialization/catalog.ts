@@ -66,7 +66,7 @@ export function validateMaterializationManifest(value: unknown): Manifest {
 export function freezeMaterializationComponent(input: {
   module: Manifest;
   imageKey: string;
-  agentCli: "claude-code" | "pi" | "dsh";
+  agentCli: "pi" | "dsh";
 }): FrozenMaterializationComponent {
   const { module, imageKey, agentCli } = input;
   return {
@@ -110,7 +110,7 @@ export function materializationPackFingerprint(
 export function freezeMaterializationPack(input: {
   frozen: readonly FrozenMaterializationComponent[];
   imageKey: string;
-  agentCli: "claude-code" | "pi" | "dsh";
+  agentCli: "pi" | "dsh";
 }): FrozenMaterializationPack {
   return {
     schema: EXTENSION_MATERIALIZATION_PACK_SCHEMA,

@@ -692,8 +692,8 @@ test("#624 distinguishes unsupported protocol, auth failure, and inference timeo
 test("#736 anthropic-messages probe and catalog carry Claude CLI fingerprint headers", async () => {
   const { encryptSecret } = await import("./credentials.js");
   const { authHeadersForProtocol, listCredentialModels, testCredential } = await import("./credential-test.js");
-  const { AGENT_CLI_RUNTIME_ADAPTERS } = await import("@deepsonar/runtime-sandbox");
-  const expectedUa = `claude-cli/${AGENT_CLI_RUNTIME_ADAPTERS["claude-code"].version} (external, cli)`;
+  const { CLAUDE_CLI_USER_AGENT } = await import("./claude-cli-fingerprint.js");
+  const expectedUa = CLAUDE_CLI_USER_AGENT;
 
   const anthropic = authHeadersForProtocol("anthropic-messages", "sk-test");
   assert.match(anthropic["user-agent"] ?? "", /^claude-cli\//u);
@@ -1067,5 +1067,48 @@ test("#1554 gateway probe detects Magpie /api/hello and syncs routing groups & m
     assert.match(tested.detail, /Magpie 网关 v0\.9\.4/);
     assert.ok(tested.model_catalog?.includes("group/daily-coding"));
     assert.ok(seenUrls.includes("http://127.0.0.1:3425/api/hello"));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("gateway catalog probe follows same-origin redirect and falls back past HTML SPA pages", async () => {
+  const { listCredentialModelsPreview } = await import("./credential-test.js");
+  const originalFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url === "http://127.0.0.1:18081/api/hello") {
+      return new Response(JSON.stringify({ name: "magpie", version: "0.1.6343" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url === "http://127.0.0.1:18081/ui/v1/models") {
+      return new Response("<!doctype html><html><body>SPA</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    if (url === "http://127.0.0.1:18081/ui/models") {
+      return new Response(null, { status: 307, headers: { location: "/v1/models" } });
+    }
+    if (url === "http://127.0.0.1:18081/v1/models") {
+      return new Response(JSON.stringify({ data: [{ id: "group/group-2" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  try {
+    const res = await listCredentialModelsPreview({
+      provider: "gateway",
+      kind: "llm_provider",
+      public_metadata_json: { base_url: "http://127.0.0.1:18081/ui/" },
+      settings_config_json: {},
+    }, "magpie-key");
+    assert.equal(res.available, true);
+    assert.deepEqual(res.models, ["group/group-2"]);
+    assert.ok(seenUrls.includes("http://127.0.0.1:18081/v1/models"));
   } finally { globalThis.fetch = originalFetch; }
 });

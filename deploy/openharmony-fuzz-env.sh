@@ -26,7 +26,7 @@ required_commands=(
   clang clang++ llvm-symbolizer
   afl-fuzz afl-clang-fast afl-clang-fast++ afl-showmap
   gdb objdump addr2line file readelf
-  node claude
+  node pi
 )
 for command_name in "${required_commands[@]}"; do
   if ! command -v "$command_name" >/dev/null 2>&1; then

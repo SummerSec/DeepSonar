@@ -22,13 +22,13 @@ export function descriptorsFromStringCatalog(input: {
   provider: string;
   catalogJson: unknown;
   catalogRevision: string;
-  compatibleAgentClis?: Array<"claude-code" | "pi" | "dsh">;
+  compatibleAgentClis?: Array<"pi" | "dsh">;
   healthStatus?: ModelCatalogHealthStatus;
   contextWindow?: number | null;
 }): Descriptor[] {
   const models = normalizeModelCatalog(input.catalogJson);
   const health = input.healthStatus ?? "verified";
-  const clis = input.compatibleAgentClis ?? (["claude-code", "pi", "dsh"] as const);
+  const clis = input.compatibleAgentClis ?? (["pi", "dsh"] as const);
   const revision = input.catalogRevision.trim() || `legacy:${input.provider}`;
   return models.map((modelId) =>
     ModelDescriptor.parse({
@@ -63,7 +63,7 @@ export function resolveModelDescriptorCatalog(input: {
   catalogJson: unknown;
   descriptorsJson?: unknown;
   catalogRevision?: string | null;
-  compatibleAgentClis?: Array<"claude-code" | "pi" | "dsh">;
+  compatibleAgentClis?: Array<"pi" | "dsh">;
   healthStatus?: ModelCatalogHealthStatus;
   contextWindow?: number | null;
 }): Descriptor[] {

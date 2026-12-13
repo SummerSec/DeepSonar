@@ -41,7 +41,6 @@ export function validateEnvVars(env: Record<string, string>): string | null {
 
 /** 各 CLI 允许上传的 Provider 配置文件固定相对路径 */
 export const CONFIG_FILE_PATHS: Record<string, string> = {
-  "claude-code": ".claude/settings.json",
   pi: ".pi/agent/models.json",
   dsh: ".dsh/settings.yaml",
 };

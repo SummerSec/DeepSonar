@@ -44,13 +44,15 @@ export async function startReaJobModel() {
       calls++;
       assert.ok(calls <= 50, "deterministic model request budget exhausted");
       const messages = body.messages ?? [];
+      const bashToolName = (Array.isArray(body.tools) ? body.tools : [])
+        .map((tool: any) => typeof tool?.name === "string" ? tool.name : "")
+        .find((name: string) => name.toLowerCase() === "bash") || "bash";
       const actor = actorToolResult(messages);
       let content: Array<{ type: "text"; text: string } | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }>;
       let stop: "end_turn" | "tool_use";
       if (!actor.seen) {
-        content = [{ type: "tool_use", id: "toolu_rea_e2e", name: "Bash", input: {
-          command: "python3 /workspace/rea-job-actor.py", timeout: 600000,
-          description: "Run deterministic REA integration actor with real tools and governed Control API",
+        content = [{ type: "tool_use", id: "toolu_rea_e2e", name: bashToolName, input: {
+          command: "python3 /workspace/rea-job-actor.py", timeout: 600,
         } }];
         stop = "tool_use";
       } else if (actor.failed && !failReportSeen(messages)) {
@@ -67,10 +69,9 @@ export async function startReaJobModel() {
           " print('emit_progress_failed', exc)",
           "raise SystemExit(1)",
         ].join("\n");
-        content = [{ type: "tool_use", id: "toolu_rea_fail_report", name: "Bash", input: {
+        content = [{ type: "tool_use", id: "toolu_rea_fail_report", name: bashToolName, input: {
           command: `python3 -c ${JSON.stringify(reportPy)}`,
-          timeout: 30000,
-          description: "Report actor failure through Control API without marking the Job done",
+          timeout: 30,
         } }];
         stop = "tool_use";
       } else if (actor.failed) {

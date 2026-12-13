@@ -169,17 +169,17 @@ test("human continuation: durable seal, resource release, overdue, late reply, s
       const {checkpointManagedSecrets}=await import('./human-checkpoint.js');
       const sessionId=randomUUID();
       const [job]=await sql`SELECT agent_snapshot_json FROM jobs WHERE id=${fixture.jobId}`;
-      assert.equal(job.agent_snapshot_json.agent_cli,'claude-code');
-      assert.equal(job.agent_snapshot_json.agent_runtime.adapter_version,'2.1.312');
+      assert.equal(job.agent_snapshot_json.agent_cli,'pi');
       const privateKey='-----BEGIN PRIVATE KEY-----\nMANAGED_PEM_BODY_MUST_DISAPPEAR\n-----END PRIVATE KEY-----';
       await attempts.updateAttemptResource(sql,fixture.attemptId,{sessionId});
-      const writer=new JobEvidenceWriter(fixture.jobId,'claude-code',fixture.attemptId);
-      writer.setSession({cli:'claude-code',sessionId,artifacts:[{name:`${sessionId}.jsonl`,sourcePath:'/unused',kind:'main',content:[
-        {type:'user',uuid:'entry',parentUuid:null,sessionId,cwd:'/workspace',version:'2.1.312',
-          timestamp:new Date().toISOString(),message:{role:'user',content:`Safe decision with output cap 8\nAuthorization: Bearer old-checkpoint-control\nprivate_key=${privateKey}\nsynthetic credential=true`}},
+      const writer=new JobEvidenceWriter(fixture.jobId,'pi',fixture.attemptId);
+      const ts=new Date().toISOString();
+      writer.setSession({cli:'pi',sessionId,artifacts:[{name:`${sessionId}.jsonl`,sourcePath:'/unused',kind:'main',content:[
+        {type:'session',version:3,id:sessionId,cwd:'/workspace',timestamp:ts},
+        {type:'message',id:'entry',parentId:null,timestamp:ts,message:{role:'user',content:`Safe decision with output cap 8\nAuthorization: Bearer old-checkpoint-control\nprivate_key=${privateKey}\nsynthetic credential=true`}},
       ].map(value=>JSON.stringify(value)).join('\n')}]});
       await writer.finalize();
-      const secrets=checkpointManagedSecrets({CLAUDE_CODE_MAX_OUTPUT_TOKENS:'8',API_TOKEN_ENABLED:'true'}, {}, ['old-checkpoint-control',privateKey], 'claude-code');
+      const secrets=checkpointManagedSecrets({API_TOKEN_ENABLED:'true'}, {}, ['old-checkpoint-control',privateKey], 'pi');
       await captureHumanSession(fixture.jobId,fixture.attemptId,secrets);
       const [captured]=await sql`SELECT state_json->'human_session' AS binding FROM job_attempts WHERE id=${fixture.attemptId}`;
       assert.equal(captured.binding.status,'supported',JSON.stringify(captured.binding));

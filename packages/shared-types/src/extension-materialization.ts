@@ -55,7 +55,7 @@ export const MaterializationComponentManifest = z
     version: z.string().min(1).max(80),
     /** Prefer sha256; npm integrity (sha512-…) also accepted for image-preinstalled packages. */
     digest: z.union([Sha256Digest, Integrity]),
-    compatible_agent_clis: z.array(z.enum(["claude-code", "pi", "dsh"])).max(8),
+    compatible_agent_clis: z.array(z.enum(["pi", "dsh"])).max(8),
     compatible_image_keys: z.array(z.string().min(1).max(80)).max(32),
     permissions: z.array(z.string().min(1).max(80)).max(16),
     /** When false, materialization must not perform network I/O. */
@@ -90,7 +90,7 @@ export const FrozenMaterializationComponent = z
     entry: z.string().min(1).max(240).nullable(),
     manuals_path: z.string().min(1).max(240).nullable(),
     image_key: z.string().min(1).max(80),
-    agent_cli: z.enum(["claude-code", "pi", "dsh"]),
+    agent_cli: z.enum(["pi", "dsh"]),
   })
   .strict();
 export type FrozenMaterializationComponent = z.infer<typeof FrozenMaterializationComponent>;
@@ -101,7 +101,7 @@ export const FrozenMaterializationPack = z
     components: z.array(FrozenMaterializationComponent).max(64),
     pack_fingerprint: Sha256Digest,
     image_key: z.string().min(1).max(80),
-    agent_cli: z.enum(["claude-code", "pi", "dsh"]),
+    agent_cli: z.enum(["pi", "dsh"]),
   })
   .strict();
 export type FrozenMaterializationPack = z.infer<typeof FrozenMaterializationPack>;

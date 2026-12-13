@@ -1,14 +1,14 @@
 import { shellQuote } from "./runtime-host.js";
-import { CLAUDE_PRIVATE_HELPER_PATH, PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
+import { PRIVATE_CREDENTIAL_READER_SOURCE } from "./private-credential-reader.js";
 
 export const MODEL_REQUEST_POLICY_BASE_URL = "http://127.0.0.1:38127/gateway";
 export const MODEL_REQUEST_POLICY_PATH = "/workspace/.deepsonar/model-request-policy.mjs";
 
 /** Explicit client admission policy; formed HTTP requests are never rewritten. */
-export function modelRequestPolicyCommand(command: string, env: Record<string, string>, cli?: "claude-code"): string {
+export function modelRequestPolicyCommand(command: string, env: Record<string, string>): string {
   if (!env.DEEPSONAR_REQUEST_POLICY_UPSTREAM) return command;
   if (!env.DEEPSONAR_GATEWAY_TOKEN_FILE) throw new Error("MODEL_REQUEST_POLICY_TOKEN_MISSING");
-  return `node ${shellQuote(MODEL_REQUEST_POLICY_PATH)}${cli ? " --claude-launch-budget" : ""} -- ${shellQuote(command)}`;
+  return `node ${shellQuote(MODEL_REQUEST_POLICY_PATH)} -- ${shellQuote(command)}`;
 }
 
 /** Uploaded as a standalone Node module; no SDK, package install or image rebuild is required. */
@@ -19,8 +19,6 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
 
 ${PRIVATE_CREDENTIAL_READER_SOURCE}
 const LIMIT = 16 * 1024 * 1024;
@@ -289,47 +287,6 @@ export async function readLaunchAllowance(base, token) {
   }
 }
 
-/** Single source of truth for the native Claude output cap: fresh allowance in,
- * stricter existing configuration preserved, unlimited only when the Gateway says so. */
-export function claudeOutputCap(allowance, ceilings = []) {
-  if (allowance.remaining_tokens === null) return null;
-  if (allowance.remaining_tokens === 0) fail('MODEL_REQUEST_POLICY_EXHAUSTED', 429);
-  let cap = allowance.remaining_tokens;
-  for (const value of ceilings) {
-    if (value === undefined) continue;
-    const parsed = Number(value);
-    if (!Number.isSafeInteger(parsed) || parsed < 1) fail('MODEL_REQUEST_POLICY_CLAUDE_CAP_INVALID');
-    cap = Math.min(cap, parsed);
-  }
-  return cap;
-}
-
-// Claude Code 2.1.312 reads this cap from its process environment when it forms a
-// request, so it is re-derived from a fresh bounded allowance at every generation
-// boundary the platform owns: the initial start and each --resume. Requests formed
-// inside one process (tool loops, automatic compaction, Task subagents inheriting the
-// environment) keep that cap; when the allowance shrank, the admission layer refuses
-// them locally with zero egress instead of rewriting a formed body. Adapting inside a
-// live process would require rewriting the body or restarting the CLI mid-turn, which
-// the accepted 2026-11-06 scope excludes; session resume is the supported boundary.
-export async function prepareClaudeLaunch(command, environment, settings = []) {
-  const hookSettings = settings.findLast(setting => setting && Object.hasOwn(setting, 'disableAllHooks'));
-  if (hookSettings && hookSettings.disableAllHooks !== false) fail('MODEL_REQUEST_POLICY_HOOKS_DISABLED');
-  const allowance = await readLaunchAllowance(new URL(environment.DEEPSONAR_REQUEST_POLICY_UPSTREAM), readPrivateCredential(environment.DEEPSONAR_GATEWAY_TOKEN_FILE));
-  const cap = claudeOutputCap(allowance, [environment.CLAUDE_CODE_MAX_OUTPUT_TOKENS, ...settings.map(setting => setting?.env?.CLAUDE_CODE_MAX_OUTPUT_TOKENS)]);
-  const configuration = JSON.stringify({
-    apiKeyHelper: ${JSON.stringify("node " + CLAUDE_PRIVATE_HELPER_PATH)},
-    hooks: { PostToolUse: [{ hooks: [{ type: 'command',
-      command: ${JSON.stringify("node " + CLAUDE_PRIVATE_HELPER_PATH + " --post-tool-use")}, timeout: 10 }] }] },
-    ...(cap === null ? {} : { env: { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) } }),
-  });
-  // The CLI keeps only the final --settings argument. Keep the trusted file
-  // helper, success-output hook and numeric launch cap in one generated override.
-  // The image helper's content hash is checked before start and resume.
-  return { command: command + " --settings '" + configuration + "'",
-    env: cap === null ? environment : { ...environment, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) } };
-}
-
 async function launch() {
   const delimiter = process.argv.indexOf('--');
   if (delimiter < 0 || !process.argv[delimiter + 1]) fail('MODEL_REQUEST_POLICY_COMMAND');
@@ -337,21 +294,8 @@ async function launch() {
   const secretValues = [token, readPrivateCredential(process.env.DEEPSONAR_CONTROL_TOKEN_FILE, true),
     readPrivateCredential(process.env.DEEPSONAR_OM_GATEWAY_TOKEN_FILE, true)];
   const policy = await startModelRequestPolicy({ upstream: process.env.DEEPSONAR_REQUEST_POLICY_UPSTREAM, token, secretValues });
-  let launchCommand = process.argv.slice(delimiter+1).join(' '), launchEnv = process.env;
-  if (process.argv.slice(2,delimiter).includes('--claude-launch-budget')) {
-    try {
-      const settings = [];
-      const configDirectory = process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME ?? '/workspace/.deepsonar-home','.claude');
-      for (const file of new Set([path.join(configDirectory,'settings.json'),
-        path.join(process.cwd(),'.claude/settings.json'), path.join(process.cwd(),'.claude/settings.local.json')])) {
-        // Only an absent file is ignored. Validation and policy failures propagate.
-        try { settings.push(JSON.parse(await readFile(file,'utf8'))); }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
-      }
-      const prepared = await prepareClaudeLaunch(launchCommand, launchEnv, settings);
-      launchCommand = prepared.command; launchEnv = prepared.env;
-    } catch (error) { await policy.close(); throw error; }
-  }
+  const launchCommand = process.argv.slice(delimiter+1).join(' ');
+  const launchEnv = process.env;
   let child;
   try { child = spawn('/bin/sh',['-c',launchCommand], { stdio:'inherit', detached:true, env:launchEnv }); }
   catch (error) { await policy.close(); throw error; }

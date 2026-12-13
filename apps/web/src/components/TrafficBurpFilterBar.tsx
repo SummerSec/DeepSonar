@@ -261,88 +261,92 @@ export function TrafficBurpFilterBar({
         </div>
       </div>
 
-      {/* Row 2: Burp Search Bar + Multi-select Target IP shortcut + Filter Drawer Toggle */}
+      {/* Row 2: Search Bar + Target IP + Filter Drawer Toggle */}
       <div className="flex flex-wrap items-center gap-2">
-        <div className="theme-input-surface flex h-9 min-w-[240px] flex-1 items-center gap-1 rounded-lg px-2 ring-1 ring-white/[.08]">
+        <div className="theme-input-surface flex h-9 min-w-[260px] flex-[2_1_320px] items-center gap-1 rounded-lg px-2.5 ring-1 ring-[var(--line)]">
           <input
             value={value.q}
             onChange={(e) => patch({ q: e.target.value })}
-            placeholder="Burp 风格搜索：URL / 请求头 / 请求体 / 响应头 / 响应体 / WS / SSE（支持正则）"
-            className="h-full min-w-0 flex-1 bg-transparent px-1 text-[12px] text-zinc-100 outline-none placeholder:text-zinc-500"
+            placeholder="搜索 URL、请求头、请求体或响应…"
+            className="h-full min-w-0 flex-1 bg-transparent px-1 text-[13px] text-zinc-100 outline-none placeholder:text-zinc-500"
           />
           <button
             type="button"
-            title="正则表达式（Regex）"
+            title="正则表达式"
             onClick={() => patch({ regex: !value.regex })}
-            className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${value.regex ? "bg-acc-400/25 text-acc-300 ring-1 ring-acc-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
+            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] ${value.regex ? "bg-acc-400/25 text-acc-300 ring-1 ring-acc-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
           >
             .*
           </button>
           <button
             type="button"
-            title="区分大小写（Case sensitive）"
+            title="区分大小写"
             onClick={() => patch({ caseSensitive: !value.caseSensitive })}
-            className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${value.caseSensitive ? "bg-acc-400/25 text-acc-300 ring-1 ring-acc-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
+            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] ${value.caseSensitive ? "bg-acc-400/25 text-acc-300 ring-1 ring-acc-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
           >
             Aa
           </button>
           <button
             type="button"
-            title="反选排除匹配项（Negative search）"
+            title="反选排除匹配项"
             onClick={() => patch({ negativeSearch: !value.negativeSearch })}
-            className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${value.negativeSearch ? "bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
+            className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${value.negativeSearch ? "bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/40" : "text-zinc-500 hover:text-zinc-200"}`}
           >
             反选
           </button>
         </div>
 
         <SearchableMultiSelect
-          label="目标 IP"
           placeholder="全部目标 IP"
+          ariaLabel="筛选目标 IP"
           searchable
           clearable
           value={value.targetIps}
           onChange={(targetIps) => patch({ targetIps })}
           options={targetIpOptions}
+          className="shrink-0"
         />
 
-        <div className="flex flex-wrap items-center gap-1 text-[10px]">
-          <span className="text-zinc-500">搜位置:</span>
-          {SEARCH_IN_LIST.map((loc) => {
-            const on = value.searchIn.includes(loc.id);
-            return (
-              <button
-                key={loc.id}
-                type="button"
-                onClick={() => {
-                  const next = toggleArrayItem(value.searchIn, loc.id);
-                  if (next.length > 0) patch({ searchIn: next });
-                }}
-                className={`rounded-md px-2 py-1 ${on ? "bg-white/[.1] text-zinc-100" : "bg-white/[.02] text-zinc-500 hover:text-zinc-300"}`}
-              >
-                {loc.label}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className={`h-9 shrink-0 rounded-lg px-3 text-[12px] ring-1 ${
+              expanded || activeChips.length > 0
+                ? "bg-acc-400/15 text-acc-300 ring-acc-400/35"
+                : "bg-white/[.05] text-zinc-300 ring-[var(--line)] hover:bg-white/[.1]"
+            }`}
+          >
+            {expanded ? "收起筛选" : `更多筛选${activeChips.length > 0 ? ` (${activeChips.length})` : ""}`}
+          </button>
+          <button type="button" onClick={onReset} className="h-9 shrink-0 rounded-lg bg-white/[.05] px-3 text-[12px] text-zinc-300 ring-1 ring-[var(--line)] hover:bg-white/[.1]">
+            重置
+          </button>
+          <button type="button" onClick={onRefresh} className="h-9 shrink-0 rounded-lg bg-white/[.05] px-3 text-[12px] text-zinc-300 ring-1 ring-[var(--line)] hover:bg-white/[.1]">
+            刷新
+          </button>
         </div>
+      </div>
 
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className={`h-9 rounded-lg px-3 text-[11px] ring-1 ${
-            expanded || activeChips.length > 0
-              ? "bg-acc-400/15 text-acc-300 ring-acc-400/35"
-              : "bg-white/[.05] text-zinc-300 ring-white/[.08] hover:bg-white/[.1]"
-          }`}
-        >
-          {expanded ? "收起过滤器" : `完整过滤器${activeChips.length > 0 ? ` (${activeChips.length})` : ""}`}
-        </button>
-        <button type="button" onClick={onReset} className="h-9 rounded-lg bg-white/[.05] px-2.5 text-[11px] text-zinc-300 hover:bg-white/[.1]">
-          重置
-        </button>
-        <button type="button" onClick={onRefresh} className="h-9 rounded-lg bg-white/[.05] px-2.5 text-[11px] text-zinc-300 hover:bg-white/[.1]">
-          刷新
-        </button>
+      {/* Row 3: Search scope pills */}
+      <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+        <span className="text-zinc-500">检索位置</span>
+        {SEARCH_IN_LIST.map((loc) => {
+          const on = value.searchIn.includes(loc.id);
+          return (
+            <button
+              key={loc.id}
+              type="button"
+              onClick={() => {
+                const next = toggleArrayItem(value.searchIn, loc.id);
+                if (next.length > 0) patch({ searchIn: next });
+              }}
+              className={`rounded-full px-2.5 py-0.5 text-[11px] transition-colors ${on ? "bg-acc-500/[.14] text-acc-400 ring-1 ring-acc-400/25" : "bg-white/[.03] text-zinc-500 hover:text-zinc-300"}`}
+            >
+              {loc.label}
+            </button>
+          );
+        })}
       </div>
 
       {/* Active Filter Summary Strip */}

@@ -358,7 +358,7 @@ function effectiveRole(row: ReadinessRoleRow, projectImagePolicy?: ProjectImageP
     ...row,
     configId: project ? row.project_config_id : row.global_config_id,
     configScope: project ? "project" : global ? "global" : "platform_default",
-    agentCli: row.resolved_agent_cli ?? row.global_agent_cli ?? "claude-code",
+    agentCli: row.resolved_agent_cli ?? row.global_agent_cli ?? "pi",
     model: row.resolved_model !== undefined ? row.resolved_model : row.global_model,
     runtimeImageKey,
   };

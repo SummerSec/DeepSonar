@@ -4,7 +4,7 @@ import { PtyCheckpointManifest, type readPtyCheckpointMaterial } from "./pty-che
 
 /** In-memory material only, never an authorization or a destination writer. */
 export type RestoredCheckpointSession = {
-  cli: "pi" | "claude-code";
+  cli: "pi";
   version: string;
   sessionId: string;
   content: string;

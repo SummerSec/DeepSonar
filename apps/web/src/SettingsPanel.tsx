@@ -373,7 +373,7 @@ export function SettingsPanel({
     </div>
   );
 
-  const setCliLimit = (cli: "claude-code" | "pi" | "dsh", raw: string) => {
+  const setCliLimit = (cli: "pi" | "dsh", raw: string) => {
     setRules((current) => {
       if (!current) return current;
       const next = { ...(current.maxConcurrentByAgentCli ?? {}) };
@@ -398,15 +398,15 @@ export function SettingsPanel({
   const globalConfigOf = (roleId: string): RoleConfigView | null =>
     globalConfigs.find((c) => c.role_id === roleId) ?? null;
   const projConfigOf = (roleId: string) => projConfigs.find((c) => c.role_id === roleId) ?? null;
-  /** kind 只读徽标：Hub 品红 / 系统角色琥珀；普通角色不展示 */
+  /** kind 只读徽标：Hub / 系统角色；普通角色不展示 */
   const kindBadge = (kind: string) =>
     kind === "hub" ? (
-      <span className="rounded-full bg-violet-400/[.14] px-2 py-1 font-mono text-[9px] font-semibold text-violet-200 ring-1 ring-violet-300/35">
+      <span className="kind-badge kind-badge-hub">
         Hub 中枢
       </span>
     ) : kind === "system" ? (
-      <span className="rounded-full bg-amber-400/[.14] px-2 py-1 font-mono text-[9px] font-semibold text-amber-200 ring-1 ring-amber-300/40">
-        系统角色（调度内核）
+      <span className="kind-badge kind-badge-system">
+        系统角色
       </span>
     ) : null;
 
@@ -607,25 +607,27 @@ export function SettingsPanel({
         </div>
       )}
 
-      <div className={`settings-tabs flex shrink-0 gap-1 overflow-x-auto ${variant === "page" ? "mx-5 sm:mx-9" : "px-3 py-1.5"}`}>
-        {tabList.map((t) => (
-          <button
-            key={t.key}
-            onClick={() => {
-              setTab(t.key);
-              const next = new URLSearchParams(searchParams);
-              next.set("tab", t.key);
-              setSearchParams(next, { replace: true });
-            }}
-            aria-current={activeTab === t.key ? "page" : undefined}
-            className={`shrink-0 px-3 py-2 text-[11px] transition-colors ${
-              activeTab === t.key ? "is-active text-zinc-100" : "text-zinc-600 hover:text-zinc-300"
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+      {(variant !== "page" || tabList.length > 1) && (
+        <div className={`settings-tabs flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden ${variant === "page" ? "mx-5 sm:mx-9" : "px-3 py-1.5"}`}>
+          {tabList.map((t) => (
+            <button
+              key={t.key}
+              onClick={() => {
+                setTab(t.key);
+                const next = new URLSearchParams(searchParams);
+                next.set("tab", t.key);
+                setSearchParams(next, { replace: true });
+              }}
+              aria-current={activeTab === t.key ? "page" : undefined}
+              className={`shrink-0 px-3 py-2 text-[12px] transition-colors ${
+                activeTab === t.key ? "is-active text-zinc-100" : "text-zinc-600 hover:text-zinc-300"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className={`max-h-[40%] min-w-0 shrink-0 space-y-2 overflow-y-auto whitespace-pre-wrap break-words ${variant === "page" ? "px-5 sm:px-9" : "px-4"}`}>
         <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
@@ -680,7 +682,7 @@ export function SettingsPanel({
                   credentialLoadState={projectSettingsLoad?.projectId !== projectId ? "loading"
                     : projectSettingsLoad.status !== "loaded" ? projectSettingsLoad.status
                     : credentialLoad?.projectId === projectId ? credentialLoad.status : "loading"}
-                  enabledAgentClis={settings?.enabled_agent_clis ?? ["claude-code"]}
+                  enabledAgentClis={settings?.enabled_agent_clis ?? ["pi"]}
                   enabledCredentialIds={settings?.enabled_credential_ids ?? []}
                   credentialIdsConfigured={settings?.credential_ids_configured ?? false}
                   defaultCredentialId={settings?.default_credential_id ?? null}
@@ -706,8 +708,8 @@ export function SettingsPanel({
                   </div>
                 </div>
                 <div className="px-4 py-4">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    {(["claude-code", "pi", "dsh"] as const).map((cli) => (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {(["pi", "dsh"] as const).map((cli) => (
                       <div key={cli}>
                         <label className={labelCls}>{cli}</label>
                         <input

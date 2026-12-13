@@ -53,12 +53,12 @@ if (!testDatabaseUrl) {
       const setConfig = async (value: Record<string, unknown>) => {
         await sql`UPDATE projects SET config_json = ${sql.json(value as never)} WHERE id = ${projectId}`;
       };
-      const insertCredential = async (cli: "pi" | "claude-code", scope = projectId, model = "claude-sonnet-4", plaintext = "757-fake-test-secret") => {
+      const insertCredential = async (cli: "pi" | "dsh", scope = projectId, model = "claude-sonnet-4", plaintext = "757-fake-test-secret") => {
         const id = randomUUID();
         const secret = credentialModule.encryptSecret(plaintext);
         const settings = cli === "pi"
           ? { provider: "anthropic", api: "anthropic-messages", baseUrl: "http://127.0.0.1:9", models: [{ id: model }] }
-          : { env: { ANTHROPIC_MODEL: model, ANTHROPIC_BASE_URL: "http://127.0.0.1:9" } };
+          : { config: `llm-pi-ai:\n  providers:\n    anthropic:\n      api: anthropic-messages\n      baseURL: http://127.0.0.1:9\n      models:\n        - id: ${model}\nagent-default-model:\n  provider: anthropic\n  model: ${model}\n` };
         await sql`INSERT INTO credentials (id, name, kind, provider, project_id, ciphertext, nonce, auth_tag, fingerprint, last4, status, agent_cli, settings_config_json)
           VALUES (${id}, ${`757-${cli}-${id}`}, 'llm_provider', 'anthropic', ${scope}, ${secret.ciphertext}, ${secret.nonce}, ${secret.auth_tag}, ${id}, 'fake', 'active', ${cli}, ${sql.json(settings as never)})`;
         return id;
@@ -88,7 +88,7 @@ if (!testDatabaseUrl) {
         assert.ok(check.repair?.next_action);
       };
       const piId = await insertCredential("pi");
-      await insertCredential("claude-code", otherProjectId);
+      await insertCredential("dsh", otherProjectId);
       const first = await snapshot();
       assert.equal(first.agent_cli, "pi");
       assert.equal(first.credential_id, piId);
@@ -100,32 +100,33 @@ if (!testDatabaseUrl) {
       await sql`INSERT INTO canvases (id, project_id, title, target_json) VALUES (${canvasId}, ${projectId}, '757 history', ${sql.json({})})`;
       await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
         VALUES (${jobId}, ${projectId}, ${canvasId}, 'audit', 'succeeded', ${sql.json(first as never)})`;
-      await assertResolveError("provider_credential_cli_mismatch", { agentCli: "claude-code" });
+      await assertResolveError("provider_credential_cli_mismatch", { agentCli: "dsh" });
 
-      const modelOnlyId = await insertCredential("claude-code", projectId, "claude-opus-4");
+      const modelOnlyId = await insertCredential("dsh", projectId, "claude-opus-4");
       assert.equal((await snapshot({ modelRef: "claude-sonnet-4" })).credential_id, piId, "model filters candidates before CLI preference");
       assert.equal((await snapshot({ modelRef: "claude-opus-4" })).credential_id, modelOnlyId);
       await sql`DELETE FROM credentials WHERE id = ${modelOnlyId}`;
-      const claudeId = await insertCredential("claude-code");
+      const dshId = await insertCredential("dsh");
       await assertResolveError("provider_credential_multi_match");
       await assertReadinessError("provider_credential_multi_match");
       await setConfig({ default_agent_cli: "pi" });
       assert.equal((await snapshot()).credential_id, piId);
       await assertReadinessCli("pi");
-      assert.equal((await snapshot({ agentCli: "claude-code" })).credential_id, claudeId);
+      assert.equal((await snapshot({ agentCli: "dsh" })).credential_id, dshId);
       await setConfig({});
-      await sql`UPDATE role_configs SET agent_cli = 'claude-code' WHERE role_id = ${role.id} AND project_id IS NULL`;
-      assert.equal((await snapshot()).credential_id, claudeId, "explicit Claude preference differs from NULL seed");
-      await assertReadinessCli("claude-code");
-      await sql`UPDATE credentials SET status = 'disabled' WHERE id = ${claudeId}`;
+      await sql`UPDATE role_configs SET agent_cli = 'dsh' WHERE role_id = ${role.id} AND project_id IS NULL`;
+      assert.equal((await snapshot()).credential_id, dshId, "explicit DSH preference differs from NULL seed");
+      await assertReadinessCli("dsh");
+      await sql`UPDATE credentials SET status = 'disabled' WHERE id = ${dshId}`;
       assert.equal((await snapshot()).credential_id, piId, "soft global preference cannot exclude unique credential");
       await assertReadinessCli("pi");
-      await setConfig({ enabled_credential_ids: [claudeId] });
+      await setConfig({ enabled_credential_ids: [dshId] });
       await assertResolveError("provider_credential_allowlist_stale");
       await assertReadinessError("provider_credential_allowlist_stale");
-      await sql`DELETE FROM credentials WHERE id = ${claudeId}`;
+      await sql`DELETE FROM credentials WHERE id = ${dshId}`;
       await assertResolveError("provider_credential_allowlist_stale");
       await assertReadinessError("provider_credential_allowlist_stale");
+      await sql`UPDATE role_configs SET agent_cli = NULL WHERE role_id = ${role.id} AND project_id IS NULL`;
       await setConfig({ enabled_credential_ids: [] });
       assert.equal((await snapshot()).credential_id, null, "fake mode may run without a provider but must never widen an empty whitelist");
       await setConfig({});
@@ -203,12 +204,12 @@ if (!testDatabaseUrl) {
         }
       });
       // #1096：缺省满额时选了余量同伴并冻结，缺省之后腾出容量也不得把恢复 Job 换回缺省。
-      const defaultFull = await insertCredential("claude-code");
-      const frozenPeer = await insertCredential("claude-code");
+      const defaultFull = await insertCredential("pi");
+      const frozenPeer = await insertCredential("pi");
       const quotaUpdate = await app.inject({ method: "PATCH", url: `/credentials/${defaultFull}`,
         payload: { metadata: { max_concurrent: 1 } } });
       assert.equal(quotaUpdate.statusCode, 200, quotaUpdate.payload);
-      await setConfig({ enabled_credential_ids: [defaultFull, frozenPeer], default_agent_cli: "claude-code",
+      await setConfig({ enabled_credential_ids: [defaultFull, frozenPeer], default_agent_cli: "pi",
         default_model_ref: "claude-sonnet-4", default_credential_id: defaultFull });
       const fillDefault = await sql`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
         VALUES (${randomUUID()}, ${projectId}, ${canvasId}, 'audit', 'running', ${sql.json({ credential_id: defaultFull } as never)}) RETURNING id`;
@@ -295,12 +296,12 @@ if (!testDatabaseUrl) {
         }
       });
       await t.test("#1078 fallback model capacity matches the final frozen upstream model", async () => {
-        const fallbackSettings = { env: { ANTHROPIC_MODEL: "primary", ANTHROPIC_DEFAULT_SONNET_MODEL: "fallback" } };
+        const fallbackSettings = { provider: "anthropic", api: "anthropic-messages", baseUrl: "http://127.0.0.1:9", models: [{ id: "primary" }, { id: "fallback" }] };
         await sql`UPDATE credentials SET settings_config_json=${sql.json(fallbackSettings)},
           public_metadata_json=${sql.json({ model_concurrency: { fallback: 0 } })} WHERE id=${defaultFull}`;
         await sql`UPDATE credentials SET settings_config_json=${sql.json(fallbackSettings)}, public_metadata_json='{}'::jsonb
           WHERE id=${frozenPeer}`;
-        await setConfig({ enabled_credential_ids: [defaultFull, frozenPeer], default_agent_cli: "claude-code",
+        await setConfig({ enabled_credential_ids: [defaultFull, frozenPeer], default_agent_cli: "pi",
           default_credential_id: defaultFull, fallback_model_refs: ["fallback"] });
         const selected = await snapshot();
         assert.equal(selected.credential_id, frozenPeer);
@@ -319,7 +320,7 @@ if (!testDatabaseUrl) {
       await t.test("#1078 ten sequential creations use both 3/10 pools and concurrent claims respect their limits", async () => {
         const { createJob } = await import("./core.js");
         const { claimPendingJobs } = await import("./dispatcher.js");
-        const ids = [await insertCredential("claude-code"), await insertCredential("claude-code")];
+        const ids = [await insertCredential("pi"), await insertCredential("pi")];
         const limits = [3, 10];
         const [beforeRules] = await sql`SELECT rules_json FROM global_settings WHERE id='global'`;
         // Only this isolated test database is affected. Earlier fixture Jobs cannot compete for slots.
@@ -327,13 +328,13 @@ if (!testDatabaseUrl) {
         try {
           await sql`UPDATE global_settings SET rules_json=${sql.json({ ...beforeRules.rules_json,
             maxGlobalJobs: 20, maxJobsPerProject: 20, maxConcurrentProvisioning: 20,
-            maxConcurrentByAgentCli: { "claude-code": 20 }, maxConcurrentByProvider: { anthropic: 20 },
+            maxConcurrentByAgentCli: { pi: 20 }, maxConcurrentByProvider: { anthropic: 20 },
           })} WHERE id='global'`;
           for (const [index, id] of ids.entries()) {
             await sql`UPDATE credentials SET public_metadata_json=${sql.json({ max_concurrent: limits[index] })} WHERE id=${id}`;
           }
           await setConfig({ enabled_credential_ids: ids, default_credential_id: ids[0],
-            default_agent_cli: "claude-code", default_model_ref: "claude-sonnet-4" });
+            default_agent_cli: "pi", default_model_ref: "claude-sonnet-4" });
           const selected: string[] = [];
           for (let index = 0; index < 10; index++) {
             const job = (await createJob({ projectId, canvasId, type: "audit" })).job!;
@@ -357,10 +358,10 @@ if (!testDatabaseUrl) {
       await t.test("#1078 full homogeneous pool freezes a releasable peer rather than a paused default", async () => {
         const { createJob } = await import("./core.js");
         const { claimPendingJobs } = await import("./dispatcher.js");
-        const paused = await insertCredential("claude-code");
-        const busy = await insertCredential("claude-code");
+        const paused = await insertCredential("pi");
+        const busy = await insertCredential("pi");
         await setConfig({ enabled_credential_ids: [paused, busy], default_credential_id: paused,
-          default_agent_cli: "claude-code", default_model_ref: "claude-sonnet-4" });
+          default_agent_cli: "pi", default_model_ref: "claude-sonnet-4" });
         await sql`UPDATE credentials SET public_metadata_json='{"max_concurrent":1}' WHERE id=${busy}`;
         try {
           for (const metadata of [{ max_concurrent: 0 }, { model_concurrency: { "claude-sonnet-4": 0 } }]) {
@@ -388,16 +389,16 @@ if (!testDatabaseUrl) {
       await t.test("#1078 concurrent creation, transaction rollback and duplicate ingress preserve claim capacity", async () => {
         const { createJob, createJobInTransaction } = await import("./core.js");
         const { claimPendingJobs } = await import("./dispatcher.js");
-        const credentialId = await insertCredential("claude-code");
+        const credentialId = await insertCredential("pi");
         const [beforeRules] = await sql`SELECT rules_json FROM global_settings WHERE id='global'`;
         await sql`UPDATE jobs SET status='succeeded' WHERE status IN ('pending','claimed','provisioning','running','waiting_human')`;
         await sql`UPDATE credentials SET public_metadata_json='{"max_concurrent":1}' WHERE id=${credentialId}`;
         await setConfig({ enabled_credential_ids: [credentialId], default_credential_id: credentialId,
-          default_agent_cli: "claude-code", default_model_ref: "claude-sonnet-4" });
+          default_agent_cli: "pi", default_model_ref: "claude-sonnet-4" });
         try {
           await sql`UPDATE global_settings SET rules_json=${sql.json({ ...beforeRules.rules_json,
             maxGlobalJobs: 8, maxJobsPerProject: 8, maxConcurrentProvisioning: 8,
-            maxConcurrentByAgentCli: { "claude-code": 8 }, maxConcurrentByProvider: { anthropic: 1 },
+            maxConcurrentByAgentCli: { pi: 8 }, maxConcurrentByProvider: { anthropic: 1 },
           })} WHERE id='global'`;
           const beforeCapacity = (await snapshot()).credential_selection?.candidates[0]?.capacity;
           assert.equal(beforeCapacity?.credential.in_use, 0);

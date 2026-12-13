@@ -6,7 +6,7 @@ if [[ "${1:-}" != "--check" || $# -ne 1 ]]; then
   exit 2
 fi
 
-for command_name in chromium node jq claude; do
+for command_name in chromium node jq pi; do
   command -v "$command_name" >/dev/null 2>&1 || {
     printf 'Chrome Test 环境检查失败：缺少命令 %s\n' "$command_name" >&2
     exit 1

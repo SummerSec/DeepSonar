@@ -10,7 +10,7 @@ if (!image || !["base", "audit", "kali-minimal"].includes(toolset)) {
   throw new Error("usage: node test-runtime-image.mjs <image> <base|audit|kali-minimal> [config-json]");
 }
 const commands = [
-  "git --version", "rg --version", "jq --version", "file --version", "python3 --version", "node --version", "claude --version",
+  "git --version", "rg --version", "jq --version", "file --version", "python3 --version", "node --version", "pi --version",
   "test -f /opt/deepsonar/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js",
   `test "$(node -p "require('/opt/deepsonar/dsh/node_modules/@deepseek-ai/dsh/package.json').version")" = ${config.npm["@deepseek-ai/dsh"].version}`,
   "dsh --version",

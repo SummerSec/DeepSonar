@@ -1,13 +1,14 @@
 import { CliIcon } from "./components/CliBadge";
-import { ArrowsClockwise, CaretRight, Eye, EyeSlash, Plus, PlugsConnected } from "@phosphor-icons/react";
+import { ArrowsClockwise, CaretRight, Eye, EyeSlash, Plus, PlugsConnected, X } from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
 import type { Project, ProviderAccountCatalogItemView } from "./api";
-import { SearchableSelect } from "./SearchableSelect";
+import { SearchableMultiSelect, SearchableSelect } from "./SearchableSelect";
 import { ModelConcurrencyFields } from "./ModelConcurrencyFields";
 import type { ModelConcurrencyDraftRow } from "./provider-account-concurrency";
 import {
   formatModelOptionLabel,
   isMagpieRoutingGroup,
+  normalizeProviderBaseUrl,
   sortModelsWithGroupsFirst,
 } from "./provider-account-helpers";
 import { validateJsonObjectText } from "./json-text";
@@ -70,7 +71,7 @@ const PROVIDER_MODES: ReadonlyArray<{
   badge?: string;
   baseUrlPlaceholder: string;
   secretPlaceholder: string;
-  compatibleClis: readonly ("claude-code" | "pi" | "dsh")[];
+  compatibleClis: readonly ("pi" | "dsh")[];
   hint: string;
 }> = [
   {
@@ -79,16 +80,16 @@ const PROVIDER_MODES: ReadonlyArray<{
     badge: "Magpie 推荐",
     baseUrlPlaceholder: "http://127.0.0.1:3425",
     secretPlaceholder: "magpie-deepsonar 或 Magpie Gateway Key",
-    compatibleClis: ["claude-code", "pi", "dsh"],
-    hint: "填一次网关地址与密钥，Claude Code、Pi 与 DSH 全部共用，自动适配路径（含 /v1 去重）。",
+    compatibleClis: ["pi", "dsh"],
+    hint: "填一次网关地址与密钥，Pi 与 DSH 全部共用，自动适配路径（含 /v1 去重）。",
   },
   {
     value: "anthropic",
     label: "Anthropic 直连",
     baseUrlPlaceholder: "https://api.anthropic.com",
     secretPlaceholder: "sk-ant-...",
-    compatibleClis: ["claude-code", "pi", "dsh"],
-    hint: "Anthropic Messages 协议，兼容 Claude Code、Pi 与 DSH。",
+    compatibleClis: ["pi", "dsh"],
+    hint: "Anthropic Messages 协议，兼容 Pi 与 DSH。",
   },
   {
     value: "openai",
@@ -196,7 +197,6 @@ export function CredentialConfigEditor({
   submitLabel?: string;
 }) {
   const [showSecret, setShowSecret] = useState(false);
-  const [modelFilter, setModelFilter] = useState("");
   const [manualModelInput, setManualModelInput] = useState("");
 
   const activeMode = PROVIDER_MODES.find((item) => item.value === provider) ?? PROVIDER_MODES[0]!;
@@ -208,11 +208,14 @@ export function CredentialConfigEditor({
     () => allCandidates.filter((id) => isMagpieRoutingGroup(id)),
     [allCandidates],
   );
-  const filteredCandidates = useMemo(() => {
-    const q = modelFilter.trim().toLowerCase();
-    if (!q) return allCandidates;
-    return allCandidates.filter((id) => id.toLowerCase().includes(q));
-  }, [allCandidates, modelFilter]);
+  const candidateSelectOptions = useMemo(
+    () => allCandidates.map((id) => ({
+      value: id,
+      label: formatModelOptionLabel(id),
+      keywords: isMagpieRoutingGroup(id) ? ["路由组", "group", "auto", id] : [id],
+    })),
+    [allCandidates],
+  );
 
   const contextValid = useMemo(() => {
     try { parseContextWindowTokens(contextWindowTokens); return true; } catch { return false; }
@@ -272,13 +275,11 @@ export function CredentialConfigEditor({
           {activeMode.compatibleClis.map((cli) => (
             <span key={cli} className="provider-badge-pill is-muted">
               <CliIcon cli={cli} />
-              <span>{cli === "claude-code" ? "Claude Code" : cli === "pi" ? "Pi" : "DSH"}</span>
+              <span>{cli === "pi" ? "Pi" : "DSH"}</span>
             </span>
           ))}
         </div>
       </div>
-
-      <p className="provider-field-hint">{activeMode.hint}</p>
 
       <div className="provider-form-grid is-connection">
         <label className="provider-field">
@@ -288,6 +289,10 @@ export function CredentialConfigEditor({
           <input
             value={baseUrl}
             onChange={(e) => onBaseUrlChange(e.target.value)}
+            onBlur={() => {
+              const normalized = normalizeProviderBaseUrl(baseUrl);
+              if (normalized !== baseUrl) onBaseUrlChange(normalized);
+            }}
             className="theme-input-surface provider-input provider-input-mono"
             placeholder={activeMode.baseUrlPlaceholder}
             aria-label="Provider Base URL"
@@ -391,17 +396,12 @@ export function CredentialConfigEditor({
               <SearchableSelect
                 value={allCandidates.includes(defaultModel.trim()) ? defaultModel.trim() : ""}
                 onChange={(id) => { if (id) onDefaultModelChange(id); }}
-                options={allCandidates.map((id) => ({ value: id, label: formatModelOptionLabel(id) }))}
+                options={candidateSelectOptions}
                 placeholder="从列表选择路由组或模型"
                 ariaLabel="Provider 模型 从列表选择"
               />
             )}
           </div>
-          <p className="provider-field-hint">
-            {activeMode.value === "gateway"
-              ? "指定 Magpie 路由组 ID（如 group/daily-coding）后，Magpie 会自动将符合规则的新 Provider 纳入该路由组。"
-              : "指定该凭据的默认模型 ID；可点击「连接并拉取模型」后直接从列表选择，或手动填写。"}
-          </p>
         </div>
       </div>
 
@@ -448,50 +448,93 @@ export function CredentialConfigEditor({
 
         {modelSelectionMode === "allowlist" && (
           <div className="provider-allowlist-box">
-            <div className="flex flex-wrap gap-2">
-              <input
-                value={modelFilter}
-                onChange={(e) => setModelFilter(e.target.value)}
-                className="theme-input-surface provider-input flex-1"
-                placeholder="搜索路由组或模型 ID…"
-                aria-label="搜索可选模型"
-              />
-              <div className="flex gap-2">
-                <input
-                  value={manualModelInput}
-                  onChange={(e) => setManualModelInput(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addManualModel(); } }}
-                  className="theme-input-surface provider-input provider-input-mono"
-                  placeholder="手动添加模型或路由组 ID"
-                  aria-label="手动添加模型 ID"
-                  spellCheck={false}
+            <div className="provider-allowlist-toolbar">
+              <div className="min-w-[240px] flex-1">
+                <SearchableMultiSelect
+                  value={enabledModels}
+                  onChange={onEnabledModelsChange}
+                  options={candidateSelectOptions}
+                  placeholder={allCandidates.length > 0 ? "搜索并多选路由组或模型…" : "请先拉取模型或手动添加"}
+                  ariaLabel="选择启用的模型与路由组"
+                  className="w-full [&>button]:min-h-[40px] [&>button]:w-full [&>button]:rounded-xl [&>button]:text-[13px]"
                 />
-                <button type="button" className="secondary-button !min-h-[40px] !px-3" onClick={addManualModel}>
-                  <Plus size={14} /> 添加
-                </button>
               </div>
+              {allCandidates.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    className="secondary-button !min-h-[36px] !px-3 !text-[12px]"
+                    onClick={() => onEnabledModelsChange([...allCandidates])}
+                    disabled={enabledModels.length === allCandidates.length}
+                  >
+                    全选（{allCandidates.length}）
+                  </button>
+                  {routingGroups.length > 0 && (
+                    <button
+                      type="button"
+                      className="secondary-button !min-h-[36px] !px-3 !text-[12px]"
+                      onClick={() => onEnabledModelsChange([...routingGroups])}
+                    >
+                      仅选路由组（{routingGroups.length}）
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="secondary-button !min-h-[36px] !px-3 !text-[12px]"
+                    onClick={() => onEnabledModelsChange(allCandidates.filter((id) => !enabledModels.includes(id)))}
+                  >
+                    反选
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button !min-h-[36px] !px-3 !text-[12px]"
+                    onClick={() => onEnabledModelsChange([])}
+                    disabled={enabledModels.length === 0}
+                  >
+                    全不选
+                  </button>
+                </div>
+              )}
             </div>
-            {filteredCandidates.length > 0 ? (
-              <div className="provider-allowlist-grid">
-                {filteredCandidates.map((id) => {
-                  const checked = enabledModels.includes(id);
-                  return (
-                    <label key={id} className="provider-allowlist-item">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleEnabledModel(id)}
-                      />
-                      <span className="truncate font-mono text-[12px]" title={id}>
-                        {formatModelOptionLabel(id)}
-                      </span>
-                    </label>
-                  );
-                })}
+
+            {enabledModels.length > 0 ? (
+              <div className="provider-selected-chips" aria-label="已启用的模型与路由组">
+                {enabledModels.map((id) => (
+                  <span key={id} className="provider-selected-chip" title={id}>
+                    <span className="truncate font-mono">{formatModelOptionLabel(id)}</span>
+                    <button
+                      type="button"
+                      className="provider-selected-chip-remove"
+                      onClick={() => toggleEnabledModel(id)}
+                      aria-label={`移除 ${id}`}
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                ))}
               </div>
             ) : (
-              <p className="provider-field-hint">先点击「连接并拉取模型」同步目录，或在上方手动添加模型 / 路由组 ID。</p>
+              <p className="provider-field-hint">
+                {allCandidates.length > 0
+                  ? "当前未选模型，请从上方下拉框搜索多选或点击快捷选择。"
+                  : "点击「连接并拉取模型」同步目录，或在下方手动添加模型 ID。"}
+              </p>
             )}
+
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={manualModelInput}
+                onChange={(e) => setManualModelInput(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addManualModel(); } }}
+                className="theme-input-surface provider-input provider-input-mono flex-1"
+                placeholder="手动添加自定义模型或路由组 ID"
+                aria-label="手动添加模型 ID"
+                spellCheck={false}
+              />
+              <button type="button" className="secondary-button !min-h-[40px] !px-3" onClick={addManualModel}>
+                <Plus size={14} /> 添加
+              </button>
+            </div>
           </div>
         )}
       </div>

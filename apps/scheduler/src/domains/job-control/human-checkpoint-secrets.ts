@@ -13,12 +13,6 @@ export function collectCheckpointCredentialValues(value: unknown, path: readonly
     collectCheckpointCredentialValues(entry, [...path, key])))];
 }
 
-/** Only the executing Claude adapter validates this exact launch environment field. */
-export function checkpointRuntimeEnvironmentSecrets(environment: Record<string, unknown>, agentCli?: string): string[] {
-  const cap = environment.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
-  if (agentCli === "claude-code" && typeof cap === "string" && /^[1-9]\d*$/u.test(cap) && Number.isSafeInteger(Number(cap))) {
-    const { CLAUDE_CODE_MAX_OUTPUT_TOKENS: _cap, ...remaining } = environment;
-    return collectCheckpointCredentialValues(remaining);
-  }
+export function checkpointRuntimeEnvironmentSecrets(environment: Record<string, unknown>, _agentCli?: string): string[] {
   return collectCheckpointCredentialValues(environment);
 }

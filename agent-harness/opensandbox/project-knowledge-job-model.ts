@@ -17,10 +17,12 @@ export async function startKnowledgeJobModel() {
       const result = results[0];
       const detail = typeof result?.content === "string" ? result.content : JSON.stringify(result?.content ?? "");
       const failed = result && (result.is_error || /Exit code\s+(?!0\b)\d+|AssertionError|Traceback|KNOWLEDGE_ACTOR_FAILED/i.test(detail));
+      const bashToolName = (Array.isArray(body.tools) ? body.tools : [])
+        .map((tool: any) => typeof tool?.name === "string" ? tool.name : "")
+        .find((name: string) => name.toLowerCase() === "bash") || "bash";
       const content = !result
-        ? { type: "tool_use", id: "toolu_knowledge_actor", name: "Bash", input: {
-          command: "python3 /workspace/knowledge-job-actor.py", timeout: 600000,
-          description: "Execute real knowledge Control API checks in the sandbox",
+        ? { type: "tool_use", id: "toolu_knowledge_actor", name: bashToolName, input: {
+          command: "python3 /workspace/knowledge-job-actor.py", timeout: 600,
         } }
         : { type: "text", text: failed ? `KNOWLEDGE_ACTOR_FAILED ${detail.slice(0, 500)}` : "Knowledge actor finished; Scheduler owns the outcome." };
       const stop = content.type === "tool_use" ? "tool_use" : "end_turn";

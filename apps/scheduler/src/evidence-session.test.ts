@@ -16,7 +16,7 @@ test("session artifacts list main and subagent, default to main, and reject unkn
   const root = path.join(config.storage.blobDir, "jobs", JOB_ID);
   const writer = new JobEvidenceWriter(JOB_ID, "claude-code", "attempt-session");
   writer.setSession({
-    cli: "claude-code",
+    cli: "pi",
     sessionId: "sess-1",
     artifacts: [
       { name: "sess-1.jsonl", sourcePath: "/tmp/sess-1.jsonl", content: '{"type":"user","message":{"role":"user","content":"main"}}\n', kind: "main" },
@@ -54,7 +54,7 @@ test("default session is the last main in manifest order, not path sort", async 
   const root = path.join(config.storage.blobDir, "jobs", laterJob);
   const older = new JobEvidenceWriter(laterJob, "claude-code", "zzz-old");
   older.setSession({
-    cli: "claude-code",
+    cli: "pi",
     sessionId: "old",
     artifacts: [
       { name: "old.jsonl", sourcePath: "/tmp/old.jsonl", content: '{"type":"user","message":{"role":"user","content":"old"}}\n', kind: "main" },
@@ -63,7 +63,7 @@ test("default session is the last main in manifest order, not path sort", async 
   await older.finalize();
   const newer = new JobEvidenceWriter(laterJob, "claude-code", "aaa-new");
   newer.setSession({
-    cli: "claude-code",
+    cli: "pi",
     sessionId: "new",
     artifacts: [
       { name: "new.jsonl", sourcePath: "/tmp/new.jsonl", content: '{"type":"user","message":{"role":"user","content":"new"}}\n', kind: "main" },

@@ -11,7 +11,7 @@ type Claim = () => Promise<{ id: string }[]>;
 export async function runDispatchFairnessFixture(db: typeof sql, claim: Claim, credentialId: string): Promise<void> {
   const projects = Array.from({ length: 37 }, () => randomUUID()).sort();
   const wrapCanvasId = `fairness-wrap-${randomUUID()}`;
-  const snapshot = { agent_cli: "claude-code", credential_provider: "anthropic", credential_id: credentialId, model: "fairness-model" };
+  const snapshot = { agent_cli: "pi", credential_provider: "anthropic", credential_id: credentialId, model: "fairness-model" };
   const childClaim = async () => {
     const source = `const {claimPendingJobs}=await import(${JSON.stringify(new URL("./dispatcher.ts", import.meta.url).href)});
       const {sql}=await import(${JSON.stringify(new URL("./db.ts", import.meta.url).href)});
@@ -23,13 +23,13 @@ export async function runDispatchFairnessFixture(db: typeof sql, claim: Claim, c
   };
   const rules = async (slots: number) => {
     await db`UPDATE global_settings SET rules_json = ${db.json({ maxGlobalJobs: slots,
-      maxJobsPerProject: slots, maxConcurrentProvisioning: slots, maxConcurrentByAgentCli: { "claude-code": slots, pi: 0 } })},
+      maxJobsPerProject: slots, maxConcurrentProvisioning: slots, maxConcurrentByAgentCli: { pi: slots, dsh: 0 } })},
       dispatch_scan_served = NULL, dispatch_scan_project_id = NULL WHERE id = 'global'`;
   };
   const pending = async (projectId: string, priority: number, count = 1, valid = true): Promise<string[]> => {
     const rows = Array.from({ length: count }, () => ({ id: randomUUID(), project_id: projectId,
       type: "audit", status: "pending", priority,
-      agent_snapshot_json: { ...snapshot, ...(valid ? {} : { agent_cli: "pi" }) } }));
+      agent_snapshot_json: { ...snapshot, ...(valid ? {} : { agent_cli: "dsh" }) } }));
     await db`INSERT INTO jobs ${db(rows, "id", "project_id", "type", "status", "priority", "agent_snapshot_json")}`;
     return rows.map(row => row.id);
   };

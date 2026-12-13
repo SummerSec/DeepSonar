@@ -65,10 +65,12 @@ if (!testDatabaseUrl) {
       }) as typeof fetch;
 
       const settings = {
-        env: {
-          ANTHROPIC_AUTH_TOKEN: "local-gateway-key",
-          ANTHROPIC_BASE_URL: "http://127.0.0.1:8088",
-          ANTHROPIC_MODEL: "grok-4.6",
+        providers: {
+          deepsonar: {
+            baseUrl: "http://127.0.0.1:8088",
+            api: "anthropic-messages",
+            models: [{ id: "grok-4.6" }],
+          },
         },
       };
       const created = await request("POST", "/credentials", {
@@ -77,7 +79,7 @@ if (!testDatabaseUrl) {
         provider: "anthropic",
         secret: "local-gateway-key",
         metadata: { base_url: "http://127.0.0.1:8088" },
-        agent_cli: "claude-code",
+        agent_cli: "pi",
         settings_config: settings,
       });
       assert.equal(created.statusCode, 201, created.payload);
@@ -92,10 +94,7 @@ if (!testDatabaseUrl) {
       assert.equal(createdRow?.model_catalog_fetched_at, null);
 
       const patched = await request("PATCH", `/credentials/${credentialId}`, {
-        settings_config: {
-          ...settings,
-          env: { ...settings.env, ANTHROPIC_MODEL: "grok-4.6" },
-        },
+        settings_config: settings,
         metadata: { base_url: "http://127.0.0.1:8088" },
       });
       assert.equal(patched.statusCode, 200, patched.payload);
@@ -113,13 +112,13 @@ if (!testDatabaseUrl) {
       // #690: RoleConfig no longer accepts credential bindings; catalog soft-degrade
       // must still allow RoleConfig upsert with a model string.
       const rejectedBind = await request("PUT", `/role-configs/global/${explore.id}`, {
-        agent_cli: "claude-code",
+        agent_cli: "pi",
         model: "grok-4.6",
         credentials: [{ credential_id: credentialId, purpose: "llm" }],
       });
       assert.equal(rejectedBind.statusCode, 400, rejectedBind.payload);
       const roleConfig = await request("PUT", `/role-configs/global/${explore.id}`, {
-        agent_cli: "claude-code",
+        agent_cli: "pi",
         model: "grok-4.6",
       });
       assert.equal(roleConfig.statusCode, 200, roleConfig.payload);

@@ -36,7 +36,7 @@ if (!testDatabaseUrl) {
     const secondProjectId = randomUUID();
     const secondCanvasId = `convergence-recovery-${randomUUID()}`;
     const snapshot = {
-      agent_cli: "claude-code",
+      agent_cli: "pi",
       credential_id: null,
       credential_provider: null,
       model: null,
@@ -238,7 +238,7 @@ if (!testDatabaseUrl) {
         SET rules_json = ${sql.json({
           maxGlobalJobs: 4,
           maxJobsPerProject: 4,
-          maxConcurrentByAgentCli: { "claude-code": 4 },
+          maxConcurrentByAgentCli: { pi: 4 },
         })}, updated_at = now()
         WHERE id = 'global'`;
       await sql`UPDATE jobs SET status = 'succeeded', finished_at = now() WHERE id = ANY(${[roleId, internalFollowupId, verifyId, reportId, resumeLegacyId]}::uuid[])`;

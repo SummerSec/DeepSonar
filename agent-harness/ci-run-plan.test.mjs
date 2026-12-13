@@ -145,7 +145,7 @@ test("#992 #994 documents drive the actual classifier-to-plan path without heavy
     assert.equal(plan.status, PLAN_STATUSES.FAILED);
     assert.equal(plan.docsOnly, false);
     assert.equal(plan.chromeFuzzArm, true);
-    assert.deepEqual(plan.reverseSuites, ["reverse", "claude", "pi-om"]);
+    assert.deepEqual(plan.reverseSuites, ["reverse", "pi-om"]);
   }
 });
 
@@ -263,7 +263,7 @@ test("every specialist workflow gates its heavy matrix on the same run plan", ()
     for (const [id, job] of Object.entries(workflow.jobs)) {
       if (id === "plan") continue;
       if (suite === "reverse" && id === "reverse-runtime-acceptance") {
-        assert.deepEqual(job.needs, ["plan", "reverse-runtime-images", "claude-budget-acceptance", "pi-om-acceptance"]);
+        assert.deepEqual(job.needs, ["plan", "reverse-runtime-images", "pi-om-acceptance"]);
         assert.equal(job.if, "always() && (needs.plan.result != 'success' || needs.plan.outputs.mode == 'ready-full')");
         assert.equal(job.strategy, undefined, "the summary must not start another heavy matrix");
         assert.equal(job.services, undefined, "the summary must not start services");
@@ -275,12 +275,12 @@ test("every specialist workflow gates its heavy matrix on the same run plan", ()
         assert.equal(step["continue-on-error"], undefined);
         for (const [variable, dependency] of [
           ["PLAN", "plan"], ["REVERSE", "reverse-runtime-images"],
-          ["CLAUDE", "claude-budget-acceptance"], ["PI_OM", "pi-om-acceptance"],
+          ["PI_OM", "pi-om-acceptance"],
         ]) {
           assert.equal(step.env[`${variable}_RESULT`], "${{ needs." + dependency + ".result }}");
         }
         assert.equal(step.env.PLANNED_SUITES, "${{ needs.plan.outputs.reverse_suites }}");
-        for (const suite of ["reverse", "claude", "pi-om"]) {
+        for (const suite of ["reverse", "pi-om"]) {
           assert.ok(step.run.includes(`$(planned ${suite})`), `the summary must gate ${suite} on the plan`);
         }
         assert.ok(step.run.includes('[ "$PLAN_RESULT" = success ]'), "a failed plan cannot satisfy the summary");
@@ -483,10 +483,10 @@ const diff = (...records) => Buffer.from(records.map(([status, ...paths]) => [
   const base = { ...pr, suitePaths: SUITE_PATHS };
 
   const shared = buildRunPlan({ ...base, diffBytes: diff(record("M", "packages/runtime-sandbox/src/a.ts")) });
-  assert.deepEqual(shared.reverseSuites, ["reverse", "claude", "pi-om"], "a shared base input keeps every suite");
+  assert.deepEqual(shared.reverseSuites, ["reverse", "pi-om"], "a shared base input keeps every suite");
 
-  const claudeOnly = buildRunPlan({ ...base, diffBytes: diff(record("M", "agent-harness/run-claude-budget-isolated.mjs")) });
-  assert.deepEqual(claudeOnly.reverseSuites, ["claude"]);
+  const piOmOnly = buildRunPlan({ ...base, diffBytes: diff(record("M", "apps/scheduler/src/pi-extensions.ts")) });
+  assert.deepEqual(piOmOnly.reverseSuites, ["pi-om"]);
 
   const docs = buildRunPlan({ ...base, diffBytes: diff(record("M", "docs/README.md")) });
   assert.deepEqual(docs.reverseSuites, []);
@@ -509,7 +509,7 @@ const diff = (...records) => Buffer.from(records.map(([status, ...paths]) => [
 
   // Same diff without readable contents must keep every suite (fail closed).
   const unknown = buildRunPlan({ ...base, diffBytes: diff(record("M", "package.json")) });
-  assert.deepEqual(unknown.reverseSuites, ["reverse", "claude", "pi-om"]);
+  assert.deepEqual(unknown.reverseSuites, ["reverse", "pi-om"]);
 });
 
 test("#992 explanations retain exact configuration, status and trigger beyond the bounded preview", () => {
@@ -534,7 +534,7 @@ test("#992 explanations retain exact configuration, status and trigger beyond th
 // #992: the plan must explain itself in the summary instead of leaving reviewers
 // to decode a comma-separated token list.
 test("#992 the plan explanation renders the decision and its reasons", () => {
-  const plan = buildRunPlan({ ...pr, diffBytes: diff(change("agent-harness/run-claude-budget-isolated.mjs")), suitePaths: SUITE_PATHS });
+  const plan = buildRunPlan({ ...pr, diffBytes: diff(change("apps/scheduler/src/pi-extensions.ts")), suitePaths: SUITE_PATHS });
   const text = explainRunPlan(plan);
   assert.match(text, /### CI 运行计划/);
   assert.match(text, new RegExp(`\\| 模式 \\| \`${plan.mode}\` \\|`, "u"));
@@ -545,10 +545,10 @@ test("#992 the plan explanation renders the decision and its reasons", () => {
   // Known tokens are decoded; the raw token stays next to its explanation.
   assert.match(text, /`ready_for_review_full_path`：Ready PR：走完整验收/u);
   assert.match(text, /`suite:reverse`：命中专项 workflow：reverse/u);
-  assert.match(text, /`reverse:reverse_suite:claude`：计划执行 Reverse 子套件：claude/u);
+  assert.match(text, /`reverse:reverse_suite:pi-om`：计划执行 Reverse 子套件：pi-om/u);
   // Planned vs skipped suites are stated explicitly.
-  assert.match(text, /\*\*Reverse 子套件\*\*：`claude`/u);
-  assert.match(text, /\*\*Reverse 跳过\*\*：`reverse`、`pi-om`/u);
+  assert.match(text, /\*\*Reverse 子套件\*\*：`pi-om`/u);
+  assert.match(text, /\*\*Reverse 跳过\*\*：`reverse`/u);
 });
 
 test("#992 unknown reasons stay visible instead of being dropped", () => {
@@ -718,7 +718,7 @@ test("#992 the CLI writes the explanation to GITHUB_STEP_SUMMARY", () => {
   writeFileSync(summary, "");
   try {
     const diffFile = join(dir, "diff.bin");
-    writeFileSync(diffFile, diff(change("agent-harness/run-claude-budget-isolated.mjs")));
+    writeFileSync(diffFile, diff(change("apps/scheduler/src/pi-extensions.ts")));
     const result = spawnSync(process.execPath, [join(ROOT, "agent-harness/ci-run-plan.mjs"), "--event-name", "pull_request",
       "--base", "b", "--head", "h", "--ci-pr-mode", "tiered", "--root", ROOT, "--diff-file", diffFile], {
       cwd: ROOT,
@@ -729,7 +729,7 @@ test("#992 the CLI writes the explanation to GITHUB_STEP_SUMMARY", () => {
     const written = readFileSync(summary, "utf8");
     assert.match(written, /### CI 运行计划/u);
     assert.match(written, /判定依据/u);
-    assert.match(readFileSync(output, "utf8"), /reverse_suites=claude/u);
+    assert.match(readFileSync(output, "utf8"), /reverse_suites=pi-om/u);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

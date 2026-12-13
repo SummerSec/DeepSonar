@@ -203,7 +203,7 @@ try {
   });
   let checkedAdmission = false;
 
-  async function enqueue(cli: "pi" | "claude-code") {
+  async function enqueue(cli: "pi") {
     const projectId = randomUUID(), credentialId = randomUUID();
     const encrypted = credentials.encryptSecret(modelSecret);
     await sql`INSERT INTO projects(id,name,config_json) VALUES(${projectId},'PTY 只读验收',${sql.json({
@@ -274,7 +274,7 @@ try {
          OR dispatch_probe_attempted_at IS NOT NULL
          OR dispatch_probe_unknown_at IS NOT NULL`;
   };
-  for (const [cli, trigger] of [["pi", "重启"], ["claude-code", "重启"], ["pi", "运行期回收"]] as const) {
+  for (const [cli, trigger] of [["pi", "重启"], ["pi", "运行期回收"]] as const) {
     await resetWorkerIsolation();
     const job = await enqueue(cli);
     const start = modelCalls.length;
@@ -348,7 +348,7 @@ try {
     rejectCleanup = false;
     console.log(`#1181 ${blocker} 时拒绝后继启动`);
   }
-  assert.equal(drops, 7);
+  assert.equal(drops, 6);
 } finally {
   rejectCleanup = false;
   for (const sandboxId of sandboxIds) await destroy({ sandboxId }).catch(() => {});

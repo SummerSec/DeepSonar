@@ -52,7 +52,7 @@ function snapshotPolicy(snapshot: unknown): GatewayRequestBudget {
     if (!knobs) throw new GatewayRequestBudgetError("GATEWAY_REQUEST_BUDGET_INVALID", missingFrozenKnobFields(snapshot));
     const row = record(snapshot);
     const main = cap(knobs.job_token_max_requests);
-    if (!["pi", "claude-code", "dsh"].includes(String(row.agent_cli))) throw invalid();
+    if (!["pi", "dsh"].includes(String(row.agent_cli))) throw invalid();
     if ((row.agent_cli === "pi" || row.pi_extensions !== undefined) && !Array.isArray(row.pi_extensions)) throw invalid();
     // A valid OM configuration may omit request_budget only with explicit
     // total=0: freezeObservationalMemoryQuota and its shared schema define this

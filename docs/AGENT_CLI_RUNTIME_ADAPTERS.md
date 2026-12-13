@@ -2,7 +2,7 @@
 
 > **实现状态：已落地（Issue #100、Pi #140、DSH 0.2.1-rc.2 迁移）。**
 > CLI 版本固定在 `agent-harness/runtime-images.json` 和 `packages/runtime-sandbox/src/runtime-adapters.ts`。接入新 CLI 时，还必须实现 Session 归档和 Web 会话查看器（见下文）。索引：[`README.md`](README.md)。
-> 同步日期：2026-11-12；#1083 Pi 请求错误诊断与分类。
+> 同步日期：2026-12-13；停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`）。
 
 Issue #100 划分了 Scheduler 执行策略与各 Provider 的 CLI 协议之间的职责。
 
@@ -20,17 +20,16 @@ Issue #100 划分了 Scheduler 执行策略与各 Provider 的 CLI 协议之间�
 
 适配器只负责协议转换和 Provider 配置物化。宿主负责沙箱生命周期、Job 级 HTTP Control API、事件校验、完成门、租约和全部状态转换。宿主只消费结构化 JSON 事件，不从终端文本提取事件。
 
-注册表（`AGENT_CLI_RUNTIME_ADAPTERS`）允许下列三种 CLI 写入配置并执行。新 RoleConfig/Job 不再接受 `codex` / `open-code`，历史快照和 Session 归档仍可读取。官方镜像不再安装 `@openai/codex` / `opencode-ai`。新增 CLI 必须遵循下文的接入清单，并在同一张表中注册。
+注册表（`AGENT_CLI_RUNTIME_ADAPTERS`）允许下列两种 CLI 写入配置并执行（默认 `pi`）。新 RoleConfig/Job 不再接受 `claude-code` / `codex` / `open-code`，历史快照和 Session 归档仍可读取。官方镜像不再安装 `@anthropic-ai/claude-code` / `@openai/codex` / `opencode-ai`。新增 CLI 必须遵循下文的接入清单，并在同一张表中注册。
 
 | Adapter | CLI | Protocol | Incremental messages | Context policy | `context_window_tokens` materialization | Structured reasoning |
 | --- | --- | --- | --- | --- | --- | --- |
-| `claude-code` | Claude Code 2.1.312 | `stream-json` + governed `--include-partial-messages` | yes | Automatic compaction; defaults `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` to `70`, with an explicit environment value taking precedence | 无受支持的绝对窗口落点；只冻结/展示，不注入伪造 flag/env | `stream_event` thinking/text deltas and complete assistant blocks |
-| `pi` | Pi Coding Agent 1.4.0（核对 2026-11-08） | `pi --mode rpc --no-approve` 严格 LF JSONL | yes | 自动上下文策略由 Pi 管理；恢复只接受 `get_state` 返回的精确 `sessionFile` | `models.json` model `contextWindow` | `message_update` 的结构化文本/思考事件 |
-| `dsh` | DeepSeek Harness 0.2.1-rc.2 | 官方 `dsh --profile` SDK JSON-RPC launcher，严格 LF JSONL；RoleConfig 可冻结 Standard（native tools）或 PTC（`run_code`） | yes | `compaction-basic` 自动压缩；同进程 `session/prompt` follow-up；跨进程持久 Session resume 不支持 | DSH profile / Gateway model 配置 | `session.event` 的结构化 reasoning 事件 |
+| `pi` | Pi Coding Agent 1.6.1（默认） | `pi --mode rpc --no-approve` 严格 LF JSONL | yes | 自动上下文策略由 Pi 管理；恢复只接受 `get_state` 返回的精确 `sessionFile` | `models.json` model `contextWindow` | `message_update` 的结构化文本/思考事件 |
+| `dsh` | DeepSeek Harness 0.2.2-rc.1 | 官方 `dsh --profile` SDK JSON-RPC launcher，严格 LF JSONL；RoleConfig 可冻结 Standard（native tools）或 PTC（`run_code`） | yes | `compaction-basic` 自动压缩；同进程 `session/prompt` follow-up；跨进程持久 Session resume 不支持 | DSH profile / Gateway model 配置 | `session.event` 的结构化 reasoning 事件 |
 
 ### 共用能力、上下文预算与恢复
 
-当前三类适配器均声明 `contextCompaction: true` 与 `platformControlApi: true`，只有上下文
+当前两类适配器均声明 `contextCompaction: true` 与 `platformControlApi: true`，只有上下文
 策略受支持时才准入。语义事件只走 Job 级 HTTP Control API，不注入控制 MCP，也不把伪造
 MCP tool call 映射为语义事件。
 

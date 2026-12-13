@@ -20,7 +20,7 @@ function dbWith(rows: Array<Record<string, unknown>>, loads: Array<Record<string
       });
     }
     if (sql.includes("COUNT(*)::int AS count")) return loads.map(load => ({
-      status: "running", project_id: "project-1", credential_provider: "anthropic", agent_cli: "claude-code",
+      status: "running", project_id: "project-1", credential_provider: "anthropic", agent_cli: "pi",
       model: "claude-sonnet-4", count: load.active_jobs, ...load,
     }));
     if (sql.includes("FROM jobs")) return loads.filter(load => load.total_jobs !== 0)
@@ -32,12 +32,16 @@ function dbWith(rows: Array<Record<string, unknown>>, loads: Array<Record<string
 
 function allowlist(partial: Record<string, unknown>) {
   return parseProjectAgentAllowlist({
-    enabled_agent_clis: ["claude-code", "pi", "dsh"],
+    enabled_agent_clis: ["pi", "dsh"],
     enabled_credential_ids: [CRED_A, CRED_B],
     agent_allowlist_configured: true,
     ...partial,
   });
 }
+
+const dshSettings = (model = "claude-sonnet-4") => ({
+  config: `llm-pi-ai:\n  providers:\n    anthropic:\n      api: anthropic-messages\n      baseURL: https://api.anthropic.com\n      models:\n        - id: ${model}\nagent-default-model:\n  provider: anthropic\n  model: ${model}\n`,
+});
 
 const baseRow = (id: string, provider = "anthropic") => ({
   id,
@@ -45,8 +49,8 @@ const baseRow = (id: string, provider = "anthropic") => ({
   provider,
   status: "active",
   project_id: null,
-  agent_cli: "claude-code",
-  settings_config_json: { env: { ANTHROPIC_MODEL: "claude-sonnet-4" } },
+  agent_cli: "pi",
+  settings_config_json: { provider, models: [{ id: "claude-sonnet-4" }] },
   public_metadata_json: {},
   meta_json: {},
   model_catalog_json: ["claude-sonnet-4"],
@@ -58,7 +62,7 @@ test("#690 resolve: unique match returns credential", async () => {
   const resolved = await resolveProviderCredentialForJob({
     db: dbWith([baseRow(CRED_A)]) as never,
     projectId: "project-1",
-    agentCli: "claude-code",
+    agentCli: "pi",
     allowlist: allowlist({ enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
     provider: "anthropic",
     modelRef: "claude-sonnet-4",
@@ -71,7 +75,7 @@ test("#690 resolve: no match fail-closed", async () => {
     () => resolveProviderCredentialForJob({
       db: dbWith([baseRow(CRED_A, "openai")]) as never,
       projectId: "project-1",
-      agentCli: "claude-code",
+      agentCli: "pi",
       allowlist: allowlist({ enabled_credential_ids: [CRED_A] }),
       provider: "anthropic",
     }),
@@ -84,7 +88,7 @@ test("#1002 resolve: an explicitly authorized homogeneous pool can select withou
   const rows = [baseRow(CRED_B), baseRow(CRED_A)];
   const before = structuredClone(rows);
   const resolved = await resolveProviderCredentialForJob({
-    db: dbWith(rows) as never, projectId: "project-1", agentCli: "claude-code",
+    db: dbWith(rows) as never, projectId: "project-1", agentCli: "pi",
     allowlist: allowlist({ enabled_credential_ids: [CRED_A, CRED_B], default_credential_id: null }), provider: "anthropic",
   });
   assert.equal(resolved?.id, CRED_A);
@@ -97,25 +101,25 @@ test("#1002 resolve: pool selection prefers active load, then lifetime assignmen
     [[{ credential_id: CRED_A, active_jobs: 0, total_jobs: 2 }, { credential_id: CRED_B, active_jobs: 0, total_jobs: 3 }], CRED_A],
   ] as const) {
     const result = await resolveProviderCredentialForJob({ db: dbWith([baseRow(CRED_B), baseRow(CRED_A)], [...loads]) as never,
-      projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ default_credential_id: null }), provider: "anthropic" });
+      projectId: "project-1", agentCli: "pi", allowlist: allowlist({ default_credential_id: null }), provider: "anthropic" });
     assert.equal(result?.id, expected);
   }
 });
 
 test("#1002 resolve: an existing authorized Job identity does not rotate with load", async () => {
   const result = await resolveProviderCredentialForJob({ db: dbWith([baseRow(CRED_A), baseRow(CRED_B)],
-    [{ credential_id: CRED_A, active_jobs: 20, total_jobs: 20 }]) as never, projectId: "project-1", agentCli: "claude-code",
+    [{ credential_id: CRED_A, active_jobs: 20, total_jobs: 20 }]) as never, projectId: "project-1", agentCli: "pi",
     allowlist: allowlist({ default_credential_id: null }), provider: "anthropic", existingCredentialId: CRED_A });
   assert.equal(result?.id, CRED_A);
   // #1078/#1096：合法恢复身份始终保持，满额时等待原账号，
   // 不再把缺省变化当成切换凭据的授权。
   const overridden = await resolveProviderCredentialForJob({ db: dbWith([baseRow(CRED_A), baseRow(CRED_B)]) as never,
-    projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ default_credential_id: CRED_B }), existingCredentialId: CRED_A });
+    projectId: "project-1", agentCli: "pi", allowlist: allowlist({ default_credential_id: CRED_B }), existingCredentialId: CRED_A });
   assert.equal(overridden?.id, CRED_A, "a recovery identity with room beats even an explicit default");
   const frozenFull = { ...baseRow(CRED_A), public_metadata_json: { max_concurrent: 2 } };
   const fallbackToDefault = await resolveProviderCredentialForJob({ db: dbWith([frozenFull, baseRow(CRED_B)],
     [{ credential_id: CRED_A, active_jobs: 2, total_jobs: 2 }]) as never,
-    projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ default_credential_id: CRED_B }), existingCredentialId: CRED_A,
+    projectId: "project-1", agentCli: "pi", allowlist: allowlist({ default_credential_id: CRED_B }), existingCredentialId: CRED_A,
     allowCapacityWait: true });
   assert.equal(fallbackToDefault?.id, CRED_A, "a full frozen identity waits without switching accounts");
   assert.equal(fallbackToDefault?.selection?.reason, "capacity_wait");
@@ -123,20 +127,20 @@ test("#1002 resolve: an existing authorized Job identity does not rotate with lo
 
 test("#1002 resolve: heterogeneous model defaults and unconfigured pools retain ambiguity refusal", async () => {
   for (const [rows, policy] of [
-    [[baseRow(CRED_A), { ...baseRow(CRED_B), settings_config_json: { env: { ANTHROPIC_MODEL: "another-model" } } }], allowlist({ default_credential_id: null })],
+    [[baseRow(CRED_A), { ...baseRow(CRED_B), settings_config_json: { provider: "anthropic", models: [{ id: "another-model" }] }, model_catalog_json: ["another-model"] }], allowlist({ default_credential_id: null })],
     [[baseRow(CRED_A), baseRow(CRED_B)], allowlist({ enabled_credential_ids: undefined, default_credential_id: null })],
   ] as const) await assert.rejects(() => resolveProviderCredentialForJob({ db: dbWith([...rows]) as never, projectId: "project-1",
-    agentCli: "claude-code", allowlist: policy, provider: "anthropic" }),
+    agentCli: "pi", allowlist: policy, provider: "anthropic" }),
     error => error instanceof ProviderCredentialResolveError && error.code === "provider_credential_multi_match");
 });
 
 test("#1002 resolve: an out-of-pool old identity cannot widen scope and unknown load fails closed", async () => {
   const chosen = await resolveProviderCredentialForJob({ db: dbWith([baseRow(CRED_A), baseRow(CRED_B)]) as never,
-    projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ enabled_credential_ids: [CRED_B], default_credential_id: null }),
+    projectId: "project-1", agentCli: "pi", allowlist: allowlist({ enabled_credential_ids: [CRED_B], default_credential_id: null }),
     provider: "anthropic", existingCredentialId: CRED_A });
   assert.equal(chosen?.id, CRED_B);
   await assert.rejects(() => resolveProviderCredentialForJob({ db: dbWith([baseRow(CRED_A), baseRow(CRED_B)],
-    [{ credential_id: CRED_A, active_jobs: "unknown", total_jobs: 1 }]) as never, projectId: "project-1", agentCli: "claude-code",
+    [{ credential_id: CRED_A, active_jobs: "unknown", total_jobs: 1 }]) as never, projectId: "project-1", agentCli: "pi",
     allowlist: allowlist({ default_credential_id: null }), provider: "anthropic" }),
     error => error instanceof ProviderCredentialResolveError && error.code === "provider_credential_load_unknown");
 });
@@ -145,7 +149,7 @@ test("#690 resolve: default credential wins among multi-match", async () => {
   const resolved = await resolveProviderCredentialForJob({
     db: dbWith([baseRow(CRED_A), baseRow(CRED_B)]) as never,
     projectId: "project-1",
-    agentCli: "claude-code",
+    agentCli: "pi",
     allowlist: allowlist({
       enabled_credential_ids: [CRED_A, CRED_B],
       default_credential_id: CRED_B,
@@ -158,7 +162,7 @@ test("#690 resolve: default credential wins among multi-match", async () => {
 test("#1078 heterogeneous identities retain the configured default instead of ranking another model", async () => {
   const chosen = await resolveProviderCredentialForJob({ db: dbWith([
     { ...baseRow(CRED_A), public_metadata_json: { max_concurrent: 3 } },
-    { ...baseRow(CRED_B), settings_config_json: { env: { ANTHROPIC_MODEL: "another-model" } } },
+    { ...baseRow(CRED_B), settings_config_json: { provider: "anthropic", models: [{ id: "another-model" }] }, model_catalog_json: ["another-model"] },
   ], [{ credential_id: CRED_A, active_jobs: 2, total_jobs: 2 }]) as never,
   projectId: "project-1", allowlist: allowlist({ default_credential_id: CRED_A }) });
   assert.equal(chosen?.id, CRED_A, "spare capacity does not authorize switching model identity");
@@ -169,7 +173,7 @@ test("#690 resolve: cross-project credential excluded", async () => {
     () => resolveProviderCredentialForJob({
       db: dbWith([{ ...baseRow(CRED_A), project_id: "other-project" }]) as never,
       projectId: "project-1",
-      agentCli: "claude-code",
+      agentCli: "pi",
       allowlist: allowlist({ enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
       provider: "anthropic",
     }),
@@ -183,7 +187,7 @@ test("#690 resolve: inactive/revoked credential excluded", async () => {
     () => resolveProviderCredentialForJob({
       db: dbWith([{ ...baseRow(CRED_A), status: "revoked" }]) as never,
       projectId: "project-1",
-      agentCli: "claude-code",
+      agentCli: "pi",
       allowlist: allowlist({ enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
       provider: "anthropic",
     }),
@@ -194,11 +198,11 @@ test("#690 resolve: inactive/revoked credential excluded", async () => {
 
 test("#690 resolve: CLI-incompatible credential excluded when alternative exists", async () => {
   const piOnly = { ...baseRow(CRED_A), agent_cli: "pi" };
-  const claude = { ...baseRow(CRED_B), agent_cli: "claude-code" };
+  const dshOnly = { ...baseRow(CRED_B), agent_cli: "dsh", settings_config_json: dshSettings() };
   const resolved = await resolveProviderCredentialForJob({
-    db: dbWith([piOnly, claude]) as never,
+    db: dbWith([piOnly, dshOnly]) as never,
     projectId: "project-1",
-    agentCli: "claude-code",
+    agentCli: "dsh",
     allowlist: allowlist({ enabled_credential_ids: [CRED_A, CRED_B], default_credential_id: null }),
     provider: "anthropic",
   });
@@ -209,12 +213,13 @@ test("#690 resolve: model filter narrows pool; default still wins", async () => 
   const withModel = baseRow(CRED_A);
   const withoutModel = {
     ...baseRow(CRED_B),
-    settings_config_json: { env: { ANTHROPIC_MODEL: "other-model" } },
+    settings_config_json: { provider: "anthropic", models: [{ id: "other-model" }] },
+    model_catalog_json: ["other-model"],
   };
   const resolved = await resolveProviderCredentialForJob({
     db: dbWith([withModel, withoutModel]) as never,
     projectId: "project-1",
-    agentCli: "claude-code",
+    agentCli: "pi",
     allowlist: allowlist({ enabled_credential_ids: [CRED_A, CRED_B], default_credential_id: null }),
     provider: "anthropic",
     modelRef: "claude-sonnet-4",
@@ -228,7 +233,7 @@ test("#707 resolve: CLI mismatch fail-closed (no soft fallback to candidates)", 
     () => resolveProviderCredentialForJob({
       db: dbWith([piOnly]) as never,
       projectId: "project-1",
-      agentCli: "claude-code",
+      agentCli: "dsh",
       allowlist: allowlist({ enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
       provider: "anthropic",
     }),
@@ -255,11 +260,11 @@ test("#707 resolve: CLI mismatch fail-closed (no soft fallback to candidates)", 
 
 test("#707 resolve: default_credential_id pointing at CLI-mismatched account does not side-path win", async () => {
   const piDefault = { ...baseRow(CRED_A), agent_cli: "pi" };
-  const claudeAlt = { ...baseRow(CRED_B), agent_cli: "claude-code" };
+  const dshAlt = { ...baseRow(CRED_B), agent_cli: "dsh", settings_config_json: dshSettings() };
   const resolved = await resolveProviderCredentialForJob({
-    db: dbWith([piDefault, claudeAlt]) as never,
+    db: dbWith([piDefault, dshAlt]) as never,
     projectId: "project-1",
-    agentCli: "claude-code",
+    agentCli: "dsh",
     allowlist: allowlist({
       enabled_credential_ids: [CRED_A, CRED_B],
       default_credential_id: CRED_A,
@@ -275,7 +280,7 @@ test("#707 resolve: default_credential_id CLI mismatch with no alternative fail-
     () => resolveProviderCredentialForJob({
       db: dbWith([piDefault]) as never,
       projectId: "project-1",
-      agentCli: "claude-code",
+      agentCli: "dsh",
       allowlist: allowlist({ enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
       provider: "anthropic",
     }),
@@ -299,12 +304,12 @@ test("#1554 resolve: CLI-agnostic credential (agent_cli=null) serves all compati
     settings_config_json: {},
     model_catalog_json: ["group/daily-coding", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],
   };
-  for (const cli of ["claude-code", "pi", "dsh"] as const) {
+  for (const cli of ["pi", "dsh"] as const) {
     const resolved = await resolveProviderCredentialForJob({
       db: dbWith([gatewayCred]) as never,
       projectId: "project-1",
       agentCli: cli,
-      allowlist: allowlist({ enabled_agent_clis: ["claude-code", "pi", "dsh"], enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
+      allowlist: allowlist({ enabled_agent_clis: ["pi", "dsh"], enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
       modelRef: "group/daily-coding",
     });
     assert.equal(resolved?.id, CRED_A);
@@ -312,20 +317,18 @@ test("#1554 resolve: CLI-agnostic credential (agent_cli=null) serves all compati
   }
 });
 
-test("#707 resolve: protocol incompatible (claude-code × openai) is model_correctable", async () => {
-  // Pin matches role CLI, but provider protocol does not — blocked at resolve layer.
-  const bad = { ...baseRow(CRED_A), agent_cli: "claude-code", provider: "openai" };
+test("#707 resolve: retired claude-code credential is rejected at resolve layer", async () => {
+  const retired = { ...baseRow(CRED_A), agent_cli: "claude-code", provider: "anthropic" };
   await assert.rejects(
     () => resolveProviderCredentialForJob({
-      db: dbWith([bad]) as never,
+      db: dbWith([retired]) as never,
       projectId: "project-1",
-      agentCli: "claude-code",
+      agentCli: "pi",
       allowlist: allowlist({ enabled_credential_ids: [CRED_A], default_credential_id: CRED_A }),
-      provider: "openai",
+      provider: "anthropic",
     }),
     (error: unknown) => error instanceof ProviderCredentialResolveError
-      && error.code === "provider_credential_protocol_incompatible"
-      && error.repair.category === "model_correctable",
+      && error.code === "provider_credential_cli_mismatch",
   );
 });
 
@@ -333,7 +336,7 @@ test("#757 unique credential supplies CLI despite a different soft preference", 
   const resolved = await resolveProviderCredentialForJob({
     db: dbWith([{ ...baseRow(CRED_A), agent_cli: "pi" }]) as never,
     projectId: "project-1",
-    preferredAgentCli: "claude-code",
+    preferredAgentCli: "dsh",
     allowlist: parseProjectAgentAllowlist({}),
   });
   assert.equal(resolved?.agent_cli, "pi");
@@ -341,7 +344,7 @@ test("#757 unique credential supplies CLI despite a different soft preference", 
 
 test("#757 cross-CLI ambiguity requires an explicit preference", async () => {
   const input = {
-    db: dbWith([baseRow(CRED_A), { ...baseRow(CRED_B), agent_cli: "pi" }]) as never,
+    db: dbWith([{ ...baseRow(CRED_A), agent_cli: "dsh", settings_config_json: dshSettings() }, { ...baseRow(CRED_B), agent_cli: "pi" }]) as never,
     projectId: "project-1",
     allowlist: parseProjectAgentAllowlist({}),
   };
@@ -350,18 +353,18 @@ test("#757 cross-CLI ambiguity requires an explicit preference", async () => {
       && error.code === "provider_credential_multi_match"
       && error.repair.category === "model_correctable");
   assert.equal((await resolveProviderCredentialForJob({ ...input, preferredAgentCli: "pi" }))?.id, CRED_B);
-  assert.equal((await resolveProviderCredentialForJob({ ...input, preferredAgentCli: "claude-code" }))?.id, CRED_A);
+  assert.equal((await resolveProviderCredentialForJob({ ...input, preferredAgentCli: "dsh" }))?.id, CRED_A);
   assert.equal((await resolveProviderCredentialForJob({
     ...input, allowlist: parseProjectAgentAllowlist({ default_agent_cli: "pi" }),
   }))?.id, CRED_B);
 });
 
 test("#757 provider and model narrow candidates before CLI preference", async () => {
-  const rows = [baseRow(CRED_A), {
+  const rows = [{ ...baseRow(CRED_A), agent_cli: "dsh", settings_config_json: dshSettings() }, {
     ...baseRow(CRED_B, "openai"), agent_cli: "pi",
     settings_config_json: { providers: { openai: { models: [{ id: "selected-model" }] } } },
   }];
-  const input = { db: dbWith(rows) as never, projectId: "project-1", allowlist: parseProjectAgentAllowlist({}), preferredAgentCli: "claude-code" };
+  const input = { db: dbWith(rows) as never, projectId: "project-1", allowlist: parseProjectAgentAllowlist({}), preferredAgentCli: "dsh" };
   assert.equal((await resolveProviderCredentialForJob({ ...input, provider: "openai" }))?.id, CRED_B);
   assert.equal((await resolveProviderCredentialForJob({ ...input, modelRef: "selected-model" }))?.id, CRED_B);
   await assert.rejects(() => resolveProviderCredentialForJob({ ...input, modelRef: "missing-model" }), (error: unknown) =>
@@ -370,7 +373,7 @@ test("#757 provider and model narrow candidates before CLI preference", async ()
 
 test("#757 CLI-only restriction does not implicitly deny every credential", async () => {
   const resolved = await resolveProviderCredentialForJob({
-    db: dbWith([baseRow(CRED_A), { ...baseRow(CRED_B), agent_cli: "pi" }]) as never,
+    db: dbWith([{ ...baseRow(CRED_A), agent_cli: "dsh", settings_config_json: dshSettings() }, { ...baseRow(CRED_B), agent_cli: "pi" }]) as never,
     projectId: "project-1",
     allowlist: parseProjectAgentAllowlist({ enabled_agent_clis: ["pi"] }),
   });
@@ -395,19 +398,7 @@ test("#757 unconfigured scope follows replacement credentials without mutating p
   const policy = parseProjectAgentAllowlist(cfg);
   const input = { projectId: "project-1", allowlist: policy };
   assert.equal((await resolveProviderCredentialForJob({ ...input, db: dbWith([baseRow(CRED_A)]) as never }))?.id, CRED_A);
-  const replacement = { ...baseRow(CRED_B), agent_cli: "dsh", settings_config_json: {
-    config: `llm-pi-ai:
-  providers:
-    anthropic:
-      api: anthropic-messages
-      baseURL: https://api.anthropic.com
-      models:
-        - id: claude-sonnet-4
-agent-default-model:
-  provider: anthropic
-  model: claude-sonnet-4
-`,
-  } };
+  const replacement = { ...baseRow(CRED_B), agent_cli: "dsh", settings_config_json: dshSettings() };
   assert.equal((await resolveProviderCredentialForJob({ ...input, db: dbWith([replacement]) as never }))?.id, CRED_B);
   assert.deepEqual(cfg, {});
   assert.equal(policy.credential_ids_configured, false);
@@ -415,12 +406,12 @@ agent-default-model:
 
 test("#757 project preference precedes global preference; explicit Hub precedes both", async () => {
   const input = {
-    db: dbWith([baseRow(CRED_A), { ...baseRow(CRED_B), agent_cli: "pi" }]) as never,
-    projectId: "project-1", preferredAgentCli: "claude-code",
+    db: dbWith([{ ...baseRow(CRED_A), agent_cli: "dsh", settings_config_json: dshSettings() }, { ...baseRow(CRED_B), agent_cli: "pi" }]) as never,
+    projectId: "project-1", preferredAgentCli: "dsh",
     allowlist: parseProjectAgentAllowlist({ default_agent_cli: "pi" }),
   };
   assert.equal((await resolveProviderCredentialForJob(input))?.id, CRED_B);
-  assert.equal((await resolveProviderCredentialForJob({ ...input, agentCli: "claude-code" }))?.id, CRED_A);
+  assert.equal((await resolveProviderCredentialForJob({ ...input, agentCli: "dsh" }))?.id, CRED_A);
 });
 
 test("#757 global readiness scope excludes project-owned credentials", async () => {
@@ -432,17 +423,13 @@ test("#757 global readiness scope excludes project-owned credentials", async () 
   assert.equal(resolved?.id, CRED_A);
 });
 
-test("#757 model candidate filter preserves Claude configured selectors", async () => {
-  for (const selector of ["fable", "sonnet", "opus", "haiku"]) {
-    const resolved = await resolveProviderCredentialForJob({
-      db: dbWith([{ ...baseRow(CRED_A), settings_config_json: { env: {
-        ANTHROPIC_MODEL: "default-model", [`ANTHROPIC_DEFAULT_${selector.toUpperCase()}_MODEL`]: "mapped-model",
-      } } }]) as never,
-      projectId: "project-1", modelRef: selector,
-      allowlist: parseProjectAgentAllowlist({}),
-    });
-    assert.equal(resolved?.id, CRED_A);
-  }
+test("#757 model candidate filter preserves DSH configured selectors", async () => {
+  const resolved = await resolveProviderCredentialForJob({
+    db: dbWith([{ ...baseRow(CRED_A), agent_cli: "dsh", settings_config_json: dshSettings("mapped-model") }]) as never,
+    projectId: "project-1", modelRef: "mapped-model",
+    allowlist: parseProjectAgentAllowlist({}),
+  });
+  assert.equal(resolved?.id, CRED_A);
 });
 
 test("#757 Pi model candidate filter handles route prefixes and exact slash ids", async () => {
@@ -530,7 +517,7 @@ test("#1078 resolve: a full default credential yields to a roomy same-identity p
   const roomy = baseRow(CRED_B);
   const resolved = await resolveProviderCredentialForJob({
     db: dbWith([full, roomy], [{ credential_id: CRED_A, active_jobs: 3, total_jobs: 3 }]) as never,
-    projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ default_credential_id: CRED_A }),
+    projectId: "project-1", agentCli: "pi", allowlist: allowlist({ default_credential_id: CRED_A }),
     provider: "anthropic",
   });
   assert.equal(resolved?.id, CRED_B, "max_concurrent capacity is respected even for the configured default");
@@ -542,14 +529,14 @@ test("#1078/#1096 冻结的是满额缺省下的余量同伴，缺省腾出容�
   // 首次解析：缺省满额 → 按余量选同伴并冻结（existing 进快照）。
   const firstPick = await resolveProviderCredentialForJob({
     db: dbWith([defaultRow, baseRow(CRED_B)], [{ credential_id: CRED_A, active_jobs: 2, total_jobs: 2 }]) as never,
-    projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ default_credential_id: CRED_A }),
+    projectId: "project-1", agentCli: "pi", allowlist: allowlist({ default_credential_id: CRED_A }),
     provider: "anthropic",
   });
   assert.equal(firstPick?.id, CRED_B, "a full default yields the roomy peer first");
   // 恢复：缺省已腾出容量，恢复身份仍保持同伴，不切回缺省（避免 SNAPSHOT_STALE）。
   const resumed = await resolveProviderCredentialForJob({
     db: dbWith([defaultRow, baseRow(CRED_B)], [{ credential_id: CRED_A, active_jobs: 0, total_jobs: 5 }]) as never,
-    projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ default_credential_id: CRED_A }),
+    projectId: "project-1", agentCli: "pi", allowlist: allowlist({ default_credential_id: CRED_A }),
     provider: "anthropic", existingCredentialId: CRED_B,
   });
   assert.equal(resumed?.id, CRED_B, "a freed default must not rotate the frozen recovery identity");
@@ -561,7 +548,7 @@ test("#1078 resolve: new Jobs rank spare capacity before the default; all-full r
   // 新 Job 的默认 A 剩 1/3，B 剩 10/10，优先 B。恢复身份单独固定。
   const headroom = await resolveProviderCredentialForJob({
     db: dbWith([defaultRow, peer], [{ credential_id: CRED_A, active_jobs: 2, total_jobs: 5 }]) as never,
-    projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ default_credential_id: CRED_A }),
+    projectId: "project-1", agentCli: "pi", allowlist: allowlist({ default_credential_id: CRED_A }),
     provider: "anthropic",
   });
   assert.equal(headroom?.id, CRED_B, "10/10 spare capacity beats the default's 1/3");
@@ -571,7 +558,7 @@ test("#1078 resolve: new Jobs rank spare capacity before the default; all-full r
     db: dbWith([defaultRow, crowded], [
       { credential_id: CRED_A, active_jobs: 3, total_jobs: 3 },
       { credential_id: CRED_B, active_jobs: 2, total_jobs: 2 },
-    ]) as never, projectId: "project-1", agentCli: "claude-code",
+    ]) as never, projectId: "project-1", agentCli: "pi",
     allowlist: allowlist({ default_credential_id: CRED_A }), provider: "anthropic", allowCapacityWait: true,
   });
   assert.equal(full?.id, CRED_A);
@@ -583,7 +570,7 @@ test("#1078 resolve: new Jobs rank spare capacity before the default; all-full r
     db: dbWith([tight, spread], [
       { credential_id: CRED_A, active_jobs: 1, total_jobs: 2 },
       { credential_id: CRED_B, active_jobs: 2, total_jobs: 2 },
-    ]) as never, projectId: "project-1", agentCli: "claude-code",
+    ]) as never, projectId: "project-1", agentCli: "pi",
     allowlist: allowlist({ default_credential_id: null }), provider: "anthropic",
   });
   assert.equal(byRatio?.id, CRED_B, "free-capacity ratio orders a pool without default or recovery identity");
@@ -614,7 +601,7 @@ test("#1078 resolve: recovery identity does not bypass capacity limits", async (
   const roomy = baseRow(CRED_B);
   const recovered = await resolveProviderCredentialForJob({
     db: dbWith([full, roomy], [{ credential_id: CRED_A, active_jobs: 2, total_jobs: 2 }]) as never,
-    projectId: "project-1", agentCli: "claude-code", allowlist: allowlist({ default_credential_id: CRED_A }),
+    projectId: "project-1", agentCli: "pi", allowlist: allowlist({ default_credential_id: CRED_A }),
     provider: "anthropic", existingCredentialId: CRED_A, allowCapacityWait: true,
   });
   assert.equal(recovered?.id, CRED_A, "recovery preserves the full frozen identity for claim to recheck");
@@ -628,7 +615,7 @@ test("#1078 P1 评审：仍有余量的恢复身份不因负载比例被替换",
     db: dbWith([left, right], [
       { credential_id: CRED_A, active_jobs: 2, total_jobs: 2 },
       { credential_id: CRED_B, active_jobs: 0, total_jobs: 0 },
-    ]) as never, projectId: "project-1", agentCli: "claude-code",
+    ]) as never, projectId: "project-1", agentCli: "pi",
     allowlist: allowlist({ default_credential_id: null }), provider: "anthropic",
     existingCredentialId: CRED_A,
   });
@@ -640,7 +627,7 @@ test("#1078 resolve: capacity uses managed metadata instead of arbitrary account
   const peer = { ...baseRow(CRED_B), meta_json: { max_concurrent: 0 } };
   const result = await resolveProviderCredentialForJob({
     db: dbWith([full, peer], [{ credential_id: CRED_A, active_jobs: 1, total_jobs: 0, assigned_jobs: 0 }]) as never,
-    projectId: "project-1", agentCli: "claude-code", provider: "anthropic",
+    projectId: "project-1", agentCli: "pi", provider: "anthropic",
     allowlist: allowlist({ default_credential_id: CRED_A }),
   });
   assert.equal(result?.id, CRED_B, "global credential occupancy can exceed this project's history");
@@ -649,7 +636,7 @@ test("#1078 resolve: capacity uses managed metadata instead of arbitrary account
 test("#1078 resolve: a managed zero limit yields even with no running Jobs", async () => {
   const result = await resolveProviderCredentialForJob({
     db: dbWith([{ ...baseRow(CRED_A), public_metadata_json: { max_concurrent: 0 } }, baseRow(CRED_B)]) as never,
-    projectId: "project-1", agentCli: "claude-code", provider: "anthropic",
+    projectId: "project-1", agentCli: "pi", provider: "anthropic",
     allowlist: allowlist({ default_credential_id: CRED_A }),
   });
   assert.equal(result?.id, CRED_B);
@@ -732,15 +719,15 @@ test("#1078 a single credential obeys zero model and Provider limits", async () 
   }
 });
 
-test("#1078 capacity normalizes Claude aliases and Pi routes to the admitted upstream model", async () => {
+test("#1078 capacity normalizes DSH and Pi routes to the admitted upstream model", async () => {
   for (const row of [
-    { ...baseRow(CRED_A), settings_config_json: { env: { ANTHROPIC_MODEL: "sonnet", ANTHROPIC_DEFAULT_SONNET_MODEL: "upstream" } } },
+    { ...baseRow(CRED_A), agent_cli: "dsh", settings_config_json: dshSettings("upstream") },
     { ...baseRow(CRED_A), agent_cli: "pi", settings_config_json: { providers: { deepsonar: { models: [{ id: "upstream" }] } } } },
   ]) {
     await assert.rejects(() => resolveProviderCredentialForJob({
       db: dbWith([{ ...row, public_metadata_json: { model_concurrency: { upstream: 0 } } }]) as never,
       projectId: "project-1", allowlist: allowlist({ enabled_credential_ids: [CRED_A] }),
-      modelRef: row.agent_cli === "pi" ? "deepsonar/upstream" : "sonnet",
+      modelRef: row.agent_cli === "pi" ? "deepsonar/upstream" : "upstream",
     }), error => error instanceof ProviderCredentialResolveError && error.code === "provider_credential_all_at_capacity");
   }
 });

@@ -51,7 +51,6 @@ const baseApt = [
   ["node", "22 (base image digest pinned)", ["node"], "Run JavaScript smoke checks, local parsers, or an installed Agent CLI.", "Use Node for JavaScript and package entrypoints; use Python or a format-specific tool for other data models.", "node --version", ["--version", "-e", "script path"]],
   ["npm", "bundled with Node 22 base image", ["npm"], "Inspect or run an already-installed package entrypoint in the image.", "Do not install packages during a job; the image snapshot is the authority.", "npm --version", ["--version", "exec", "prefix"]],
   ["npx", "bundled with Node 22 base image", ["npx"], "Invoke a package binary only when it is already present in the frozen image.", "Do not let npx download from the network; use a declared image package.", "npx --no-install --help", ["--no-install", "--package"]],
-  ["claude-code", "2.1.312", ["claude"], "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.", "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.", "claude --version", ["--version", "working directory", "job runtime options"]],
   ["pi-coding-agent", "1.10.0", ["pi"], "Run the declared Pi Agent runtime for an image-compatible job.", "Use Pi when the frozen snapshot selects it; its web extension is available only in the audit variant.", "pi --version", ["--version", "working directory", "session options"]],
   ["dsh", "0.2.2-rc.1", ["dsh"], "Run the official DSH Agent runtime and its governed control surface.", "Use DSH only through the Scheduler-provided job token and control API; ordinary text or shell output is not a control event.", "dsh --help", ["--help", "workspace", "session"]],
   ["ca-certificates", "20230311+deb12u1", [], "Provide TLS trust for permitted HTTPS operations.", "This is a runtime dependency; it is not a substitute for the Scheduler network policy.", "not directly callable", [], true],
@@ -60,10 +59,9 @@ const baseApt = [
 
 const baseSourcePointers = {
   git: "apt.git", python3: "apt.python3", curl: "apt.curl", ripgrep: "apt.ripgrep", jq: "apt.jq", file: "apt.file", unzip: "apt.unzip", "xz-utils": "apt.xz-utils",
-  node: "baseImage", npm: "baseImage", npx: "baseImage", "claude-code": "npm.@anthropic-ai/claude-code", "pi-coding-agent": "npm.@earendil-works/pi-coding-agent", dsh: "npm.@deepseek-ai/dsh"
+  node: "baseImage", npm: "baseImage", npx: "baseImage", "pi-coding-agent": "npm.@earendil-works/pi-coding-agent", dsh: "npm.@deepseek-ai/dsh"
 };
 const baseManifestCovers = {
-  "claude-code": ["@anthropic-ai/claude-code"],
   "pi-coding-agent": ["@earendil-works/pi-coding-agent"],
   dsh: ["@deepseek-ai/dsh"]
 };
@@ -254,7 +252,6 @@ const makeKaliCommon = () => kaliCommon.map(([id, version, commands, usage, sele
 const kaliExtras = [
   def("deepsonar-kali-minimal", "node", "22.23.2", "agent-harness/kali-minimal-runtime.json#/downloads.node", ["node"], "Run JavaScript tooling and installed Agent package entrypoints.", "Use Node for JavaScript; do not download packages during a job.", "node --version", ["--version", "-e"]),
   def("deepsonar-kali-minimal", "npm", "22.23.2 bundled npm", "agent-harness/kali-minimal-runtime.json#/downloads.node", ["npm", "npx"], "Inspect or run already-installed JavaScript packages.", "Use only frozen package contents; npx must not fetch.", "npm --version", ["--version", "exec", "--no-install"]),
-  def("deepsonar-kali-minimal", "claude-code", "2.1.312", "agent-harness/kali-minimal-runtime.json#/npm.@anthropic-ai/claude-code", ["claude"], "Run the declared Claude Code Agent runtime.", "Use the CLI selected in the frozen job snapshot.", "claude --version", ["--version"], { covers: ["@anthropic-ai/claude-code"] }),
   def("deepsonar-kali-minimal", "pi-coding-agent", "1.10.0", "agent-harness/kali-minimal-runtime.json#/npm.@earendil-works/pi-coding-agent", ["pi"], "Run the declared Pi Agent runtime.", "Use the CLI selected in the frozen job snapshot.", "pi --version", ["--version"], { covers: ["@earendil-works/pi-coding-agent"] }),
   def("deepsonar-kali-minimal", "dsh", "0.2.1-rc.2", "agent-harness/kali-minimal-runtime.json#/npm.@deepseek-ai/dsh", ["dsh"], "Run the governed DSH Agent runtime.", "Use only Scheduler-issued control credentials and operations.", "dsh --help", ["--help"], { covers: ["@deepseek-ai/dsh"] }),
   def("deepsonar-kali-minimal", "uv", "0.11.32", "agent-harness/kali-minimal-runtime.json#/downloads.uv", ["uv"], "Select a declared Python version or resolve packages from an already-authorized source.", "Use uv for managed Python versions and offline or lockfile-bound environments; do not bootstrap arbitrary packages.", "uv --version", ["python", "venv", "pip", "--offline"]),

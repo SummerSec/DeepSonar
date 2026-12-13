@@ -34,40 +34,40 @@ function cred(overrides: Partial<ProviderCredential> = {}): ProviderCredential {
       adapter_version: "1",
       provider: "anthropic",
       label: "Anthropic",
-      compatible_agent_clis: ["claude-code", "pi", "dsh"],
+      compatible_agent_clis: ["pi", "dsh"],
       gateway: {},
     },
     ...overrides,
   };
 }
 
-test("pi-only credential cannot claim claude-code compatibility", () => {
+test("pi-only credential cannot claim dsh compatibility", () => {
   const credential = cred({ agent_cli: "pi", provider: "anthropic" });
   assert.deepEqual(compatibleAgentClisForCredential(credential), ["pi"]);
   assert.equal(credentialSupportsCli(credential, "pi"), true);
-  assert.equal(credentialSupportsCli(credential, "claude-code"), false);
   assert.equal(credentialSupportsCli(credential, "dsh"), false);
 });
 
-test("claude-code-only credential cannot claim pi compatibility", () => {
-  const credential = cred({ agent_cli: "claude-code", provider: "anthropic" });
-  assert.deepEqual(compatibleAgentClisForCredential(credential), ["claude-code"]);
-  assert.equal(credentialSupportsCli(credential, "claude-code"), true);
+test("dsh-only credential cannot claim pi compatibility", () => {
+  const credential = cred({ agent_cli: "dsh", provider: "anthropic" });
+  assert.deepEqual(compatibleAgentClisForCredential(credential), ["dsh"]);
+  assert.equal(credentialSupportsCli(credential, "dsh"), true);
   assert.equal(credentialSupportsCli(credential, "pi"), false);
 });
 
 test("CLI-agnostic credentials (agent_cli=null) serve all protocol-compatible CLIs; retired pins fail closed (#1554)", () => {
   assert.deepEqual(
     compatibleAgentClisForCredential(cred({ provider: "gateway", agent_cli: null })),
-    ["claude-code", "pi", "dsh"],
+    ["pi", "dsh"],
   );
   assert.deepEqual(
     compatibleAgentClisForCredential(cred({ provider: "anthropic", agent_cli: null })),
-    ["claude-code", "pi", "dsh"],
+    ["pi", "dsh"],
   );
   assert.deepEqual(
     compatibleAgentClisForCredential(cred({ provider: "openai", agent_cli: null })),
     ["pi", "dsh"],
   );
+  assert.deepEqual(compatibleAgentClisForCredential(cred({ agent_cli: "claude-code" as never })), []);
   assert.deepEqual(compatibleAgentClisForCredential(cred({ agent_cli: "codex" as never })), []);
 });

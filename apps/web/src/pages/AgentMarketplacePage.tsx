@@ -95,8 +95,7 @@ export function AgentMarketplacePage() {
   return (
     <div className="page-scroll">
       <PageHeader
-        title="Agent 市场"
-        eyebrow="CAPABILITY REGISTRY"
+        title="市场"
         actions={tab === "catalog" ? (
           <label className={`secondary-button ${!canInstall ? "pointer-events-none opacity-50" : ""}`} title="上传 deepsonar.agentpack/v1 JSON">
             <UploadSimple size={14} /> 上传配置包
@@ -142,13 +141,13 @@ export function AgentMarketplacePage() {
                 <article key={pack.name} className="surface-shell">
                   <div className="surface-core flex min-h-[210px] flex-col p-5">
                     <div className="flex items-start justify-between gap-3">
-                      <span className="inline-flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[.12em] text-emerald-300"><SealCheck size={13} weight="fill" /> Official</span>
-                      <span className="font-mono text-[9px] text-zinc-700">v{pack.version}</span>
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-500"><SealCheck size={14} weight="fill" /> 官方</span>
+                      <span className="font-mono text-[11px] text-zinc-500">v{pack.version}</span>
                     </div>
-                    <h2 className="mt-5 text-[17px] font-medium text-zinc-100">{pack.title}</h2>
-                    <p className="mt-2 text-[12px] leading-6 text-zinc-500">{pack.description}</p>
+                    <h2 className="mt-4 text-[17px] font-medium text-zinc-100">{pack.title}</h2>
+                    <p className="mt-2 text-[13px] leading-6 text-zinc-500">{pack.description}</p>
                     <div className="mt-auto flex items-center justify-between gap-3 pt-5">
-                      <span className="font-mono text-[10px] text-zinc-700">{pack.name} · {pack.config.agent_cli}</span>
+                      <span className="font-mono text-[11px] text-zinc-500">{[pack.name, pack.config.agent_cli].filter(Boolean).join(" · ")}</span>
                       <button className={installed ? "secondary-button" : "primary-button"} disabled={busy !== null || !canInstall} onClick={() => void install(pack)}><DownloadSimple size={14} /> {busy === pack.name ? "安装中…" : installed ? "重新采用" : "采用"}</button>
                     </div>
                   </div>

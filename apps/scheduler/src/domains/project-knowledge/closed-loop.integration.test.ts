@@ -38,14 +38,14 @@ function scheduler(db: TestSql) {
       return String(canvas!.id);
     },
     createJobInTransaction: async (tx, input, assignment?: KnowledgeJobAssignment) => {
-      const snapshot = { agent_cli: "claude-code", runtime_image: { image_key: "deepsonar-base" },
+      const snapshot = { agent_cli: "pi", runtime_image: { image_key: "deepsonar-base" },
         settings_config_json: {}, config_files: [], pi_extensions: [], platform_tools: tools,
         shared_assets: [], skills: [], commands: [], mcps: [], subagents: [],
         job_skill_catalog: { project_id: input.projectId, sources: [], extensions: [] },
         runtime_profile: freezeAgentRuntimeProfile({ schema: "deepsonar.agent-runtime-profile/v1", profile_version: 1,
-          agent_cli: "claude-code", provider_ref: null, model_ref: null, reasoning_effort: null, context_window_tokens: null,
+          agent_cli: "pi", provider_ref: null, model_ref: null, reasoning_effort: null, context_window_tokens: null,
           extensions: [], system_prompt_ref: null, env_refs: [],
-          native_options: { claude_code: { model_env: null, effort_level: null }, pi: null, dsh: null },
+          native_options: { pi: { model: null, provider: null, extensions: [], observational_memory: null }, dsh: null },
           resolution_order: ["global", "project", "role", "task", "job"] }),
       } as unknown as AgentRuntimeSnapshot;
       return persistPreparedJob(tx, input, { snapshot, payload: input.payload ?? {}, priority: 0, assignment });

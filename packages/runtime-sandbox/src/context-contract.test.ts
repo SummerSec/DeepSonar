@@ -31,7 +31,7 @@ test("上下文身份对同一冻结输入稳定且不包含原文", () => {
   assert.equal(JSON.stringify(left).includes("输入摘要"), false);
   assert.notEqual(left.context_id, createContextState({
     ...{
-      adapter_id: "claude-code",
+      adapter_id: "dsh",
       adapter_version: "0.1.0",
       runtime_identity: left.runtime_identity,
       policy: left.policy,

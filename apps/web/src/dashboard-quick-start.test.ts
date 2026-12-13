@@ -300,7 +300,6 @@ test("ProjectsPage creates an empty project without hijacking new-project into a
   assert.match(page, /quickStartRailIntentSearch/);
   assert.match(form, /createProjectSpace/);
   assert.match(form, /navigate\(`\/projects\/\$\{result\.project\.id\}\/tasks`\)/);
-  assert.match(form, /不会创建任务、画布或 Job/);
   assert.doesNotMatch(form, /createTask/);
 });
 

@@ -10,24 +10,32 @@ import type { sql } from "./db.js";
 import { deleteDispatchFixtureRows } from "./dispatch-create-circuit.fixture.js";
 
 /** Controlled transport only. The production runner still frames and decodes
- * Claude stream-json, handles process exit and decides whether to resume. */
+ * Pi RPC events, handles process exit and decides whether to resume. */
 class RefusalProcess implements RuntimeProcess {
   stdinClosed = false;
   writes = 0;
   private ended = false;
   private queue: RuntimeProcessChunk[] = [];
   private wake?: () => void;
-  constructor(private readonly reply: () => Promise<{ stdout: string; exitCode: number }>) {}
-  async write() {
+  constructor(
+    private readonly onWrite: (data: string) => Promise<{ stdout: string; exitCode?: number; end?: boolean }>,
+  ) {}
+  async write(data: string) {
     try {
-      assert.equal(++this.writes, 1, "no prompt or private-file operation may be replayed");
-      const { stdout, exitCode } = await this.reply();
-      const split = Math.floor(stdout.length / 2);
-      this.queue.push({ type: "stdout", chunk: stdout.slice(0, split) }, { type: "stdout", chunk: stdout.slice(split) },
-        { type: "exit", exitCode });
-    } finally {
+      const { stdout, exitCode, end = false } = await this.onWrite(data);
+      if (stdout) {
+        const split = Math.floor(stdout.length / 2);
+        this.queue.push({ type: "stdout", chunk: stdout.slice(0, split) }, { type: "stdout", chunk: stdout.slice(split) });
+      }
+      if (end) {
+        this.queue.push({ type: "exit", exitCode: exitCode ?? 0 });
+        this.ended = true;
+      }
+      this.wake?.();
+    } catch (error) {
       this.ended = true;
       this.wake?.();
+      throw error;
     }
   }
   async closeStdin() { this.stdinClosed = true; }
@@ -42,8 +50,7 @@ class RefusalProcess implements RuntimeProcess {
 }
 
 /** Real dispatch -> executeReal -> runRealAgent -> classifier -> PostgreSQL.
- * Native CLI behavior is covered separately by claude-request-budget-cli.test.ts.
- * This fixture uses synthetic public CLI records and the actual local refusal. */
+ * This fixture uses synthetic public Pi RPC records and the actual local refusal. */
 export async function runCredentialRefusalDispatchFixture(
   db: typeof sql, projectId: string, roleName: string, snapshot: AgentRuntimeSnapshot,
 ): Promise<void> {
@@ -76,23 +83,38 @@ export async function runCredentialRefusalDispatchFixture(
       uploadFile: async () => {}, readWorkspaceFile: async () => Buffer.alloc(0), writeHumanInboxFile: async () => {},
       runAsync: async command => {
         if (command.startsWith("python3 -c ") && command.includes("PRIVATE_JOB_FILES_REJECTED")) {
-          return new RefusalProcess(async () => ({ stdout: "ok\n", exitCode: 0 }));
+          return new RefusalProcess(async () => ({ stdout: "ok\n", exitCode: 0, end: true }));
         }
-        assert.match(command, /claude -p/u);
+        assert.match(command, /pi --mode rpc/u);
         launches++;
-        const process = new RefusalProcess(async () => {
+        const process: RefusalProcess = new RefusalProcess(async (data): Promise<{ stdout: string; exitCode?: number; end?: boolean }> => {
+          const record = JSON.parse(data.trim()) as { id?: string; type?: string };
+          if (record.type === "get_state") {
+            const stateReply = JSON.stringify({
+              type: "response", id: record.id, command: "get_state", success: true,
+              data: { sessionId, sessionFile: "/workspace/.deepsonar-home/.pi/agent/s.jsonl" },
+            });
+            return { stdout: `${stateReply}\n` };
+          }
+          assert.equal(record.type, "prompt");
+          assert.equal(++process.writes, 1, "no prompt or private-file operation may be replayed");
           const response = await fetch(url, { method: "POST", signal: AbortSignal.timeout(5_000), headers: { authorization: `Bearer ${secret}`,
             "content-type": "application/json" }, body: JSON.stringify({ messages: [{ role: "user", content: secret }] }) });
           assert.equal(response.status, 400);
           assert.equal(response.headers.get("x-should-retry"), "false");
           const body = await response.text();
-          assert.equal(JSON.parse(body).error.type, "credential_in_business_data");
+          const parsedBody = JSON.parse(body);
+          assert.equal(parsedBody.error.type, "credential_in_business_data");
           assert.ok(!body.includes(secret));
           refusals++;
-          const init = JSON.stringify({ type: "system", subtype: "init", session_id: sessionId });
-          const result = JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true,
-            session_id: sessionId, result: `API Error: ${response.status} ${body}` });
-          return { stdout: `${init}\n${result}\n`, exitCode: 1 };
+          const lines = [
+            JSON.stringify({ type: "response", id: record.id, command: "prompt", success: true, data: { disposition: "started" } }),
+            JSON.stringify({ type: "agent_start" }),
+            JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: `400: ${parsedBody.error.message}` } }),
+            JSON.stringify({ type: "agent_end" }),
+            JSON.stringify({ type: "agent_settled" }),
+          ];
+          return { stdout: `${lines.join("\n")}\n`, exitCode: 1, end: true };
         });
         processes.push(process);
         return process;

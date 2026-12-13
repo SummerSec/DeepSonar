@@ -32,7 +32,6 @@ const PROVIDER_ADAPTER_SEED: readonly Manifest[] = [
     base_url_env_key: PROVIDER_ENV_MAP.gateway.baseUrlKey ?? null,
     default_base_url: PROVIDER_ENV_MAP.gateway.defaultBaseUrl ?? null,
     cli_compatibility: [
-      { agent_cli: "claude-code", compatible: true, notes: null },
       { agent_cli: "pi", compatible: true, notes: null },
       { agent_cli: "dsh", compatible: true, notes: null },
     ],
@@ -43,7 +42,7 @@ const PROVIDER_ADAPTER_SEED: readonly Manifest[] = [
     },
     model_catalog_capability: credentialModelCatalogCapability("llm_provider", "gateway"),
     summary:
-      "Unified multi-protocol gateway adapter (Magpie-compatible): single URL + key serving Claude Code, Pi, and DSH with /v1/models discovery.",
+      "Unified multi-protocol gateway adapter (Magpie-compatible): single URL + key serving Pi and DSH with /v1/models discovery.",
   }),
   manifest({
     adapter_id: "provider.anthropic",
@@ -57,7 +56,6 @@ const PROVIDER_ADAPTER_SEED: readonly Manifest[] = [
     base_url_env_key: PROVIDER_ENV_MAP.anthropic.baseUrlKey ?? null,
     default_base_url: PROVIDER_ENV_MAP.anthropic.defaultBaseUrl ?? null,
     cli_compatibility: [
-      { agent_cli: "claude-code", compatible: true, notes: null },
       { agent_cli: "pi", compatible: true, notes: null },
       { agent_cli: "dsh", compatible: true, notes: null },
     ],
@@ -82,7 +80,6 @@ const PROVIDER_ADAPTER_SEED: readonly Manifest[] = [
     base_url_env_key: PROVIDER_ENV_MAP.openai.baseUrlKey ?? null,
     default_base_url: PROVIDER_ENV_MAP.openai.defaultBaseUrl ?? null,
     cli_compatibility: [
-      { agent_cli: "claude-code", compatible: false, notes: "claude-code requires anthropic" },
       { agent_cli: "pi", compatible: true, notes: null },
       { agent_cli: "dsh", compatible: true, notes: null },
     ],
@@ -192,7 +189,7 @@ export function adapterEmptyCatalogDiscovery(provider: string): ProviderCatalogD
 
 export function adapterDeclaresCliCompatible(
   provider: string,
-  agentCli: "claude-code" | "pi" | "dsh",
+  agentCli: "pi" | "dsh",
 ): boolean {
   const adapter = findProviderAdapter(provider);
   if (!adapter) return false;

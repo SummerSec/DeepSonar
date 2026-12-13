@@ -2,7 +2,7 @@
  * Parse Agent CLI session archives (JSONL / NDJSON / leftover OpenCode export JSON)
  * into a timeline suitable for the Job Session viewer.
  *
- * Current write/run CLIs: claude-code / pi / dsh.
+ * Current write/run CLIs: pi / dsh (claude-code / codex / open-code archives stay read-only viewable).
  * Leftover Codex/OpenCode types and parsers live in `legacy-session/`.
  * UX inspiration only: github.com/cuteribs/agent-session-viewer (do not vendor).
  *

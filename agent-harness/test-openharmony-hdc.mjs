@@ -150,7 +150,7 @@ if (missing.status === 0) throw new Error("missing hdc must fail closed");
 
 function runEnvCheck({ hdcScript, includeHdc = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "oh-env-"));
-  for (const name of ["git", "git-lfs", "repo", "cmake", "ninja", "ccache", "node", "claude"]) {
+  for (const name of ["git", "git-lfs", "repo", "cmake", "ninja", "ccache", "node", "pi"]) {
     writeStub(dir, name);
   }
   if (includeHdc) writeStub(dir, "hdc", hdcScript);

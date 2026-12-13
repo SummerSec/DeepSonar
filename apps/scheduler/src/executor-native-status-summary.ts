@@ -28,7 +28,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
   const snapshot = job.agent_snapshot_json as AgentRuntimeSnapshot;
   const provider = snapshot.agent_cli;
   const model = snapshot.model;
-  if ((provider !== "pi" && provider !== "claude-code") || !model || snapshot.credential_provider !== "anthropic" || !snapshot.credential_id) {
+  if (provider !== "pi" || !model || snapshot.credential_provider !== "anthropic" || !snapshot.credential_id) {
     throw new Error("NATIVE_STATUS_SUMMARY_PROVIDER_DENIED");
   }
 
@@ -69,9 +69,7 @@ export async function executeNativeStatusSummary(job: Record<string, unknown>, a
   const token = await mintJobToken({ jobId, projectId, credentialId: snapshot.credential_id,
     allowedModels: [...new Set([model, snapshot.upstream_model ?? model])], workload: "main" });
   registerJobEvidenceSecrets(jobId, [token.plaintext]);
-  const env = { DEEPSONAR_ALLOW_EGRESS: "0", DEEPSONAR_REQUEST_POLICY_UPSTREAM: config.gateway.sandboxUrl,
-    ...(provider === "claude-code" ? { ANTHROPIC_BASE_URL: MODEL_REQUEST_POLICY_BASE_URL,
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1" } : { PI_OFFLINE: "1" }) };
+  const env = { DEEPSONAR_ALLOW_EGRESS: "0", DEEPSONAR_REQUEST_POLICY_UPSTREAM: config.gateway.sandboxUrl, PI_OFFLINE: "1" };
   const workspaceFiles: Record<string, string> = {};
   if (provider === "pi") {
     const files = materializeProviderSettings({ agentCli: provider, overrides: { model, frozen_provider: "anthropic" },

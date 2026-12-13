@@ -21,7 +21,7 @@ export function freezeProviderModelSnapshot(input: {
   catalogRevision?: string | null;
   contextWindow?: number | null;
   modelBudget?: ModelTokenBudget;
-  compatibleAgentClis?: Array<"claude-code" | "pi" | "dsh">;
+  compatibleAgentClis?: Array<"pi" | "dsh">;
   /** Explicit project/platform passthrough opt-in; default false. */
   passthrough?: boolean;
   /** Optional frozen wire route style (used by multi-protocol `gateway` credentials). */

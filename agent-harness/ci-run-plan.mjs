@@ -505,7 +505,7 @@ export function explainRunPlan(plan = {}) {
   const required = Array.isArray(plan.requiredSuites) ? plan.requiredSuites : [];
   const fast = Array.isArray(plan.fastSuites) ? plan.fastSuites : [];
   const reverse = Array.isArray(plan.reverseSuites) ? plan.reverseSuites : [];
-  const skippedReverse = ["reverse", "claude", "pi-om"].filter((suite) => !reverse.includes(suite));
+  const skippedReverse = ["reverse", "pi-om"].filter((suite) => !reverse.includes(suite));
   const lines = [
     "### CI 运行计划（#992）",
     "",

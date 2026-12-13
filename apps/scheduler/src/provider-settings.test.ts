@@ -1,4 +1,3 @@
-import { frozenClaudeLaunchModel } from "./provider-effective-model.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -49,54 +48,11 @@ function leftoverCodexSettings(input: {
   };
 }
 
-test("legacySettingsConfig builds Claude env dialect", () => {
-  const settings = legacySettingsConfig({
-    provider: "anthropic",
-    secret: "sk-test",
-    metadata: { base_url: "http://127.0.0.1/anthropic" },
-    agentCli: "claude-code",
-    model: "claude-sonnet-4-5",
-    reasoning: "high",
-  });
-  assert.deepEqual(settings.env, {
-    ANTHROPIC_API_KEY: "sk-test",
-    ANTHROPIC_BASE_URL: "http://127.0.0.1/anthropic",
-    ANTHROPIC_MODEL: "claude-sonnet-4-5",
-  });
-  assert.equal(settings.reasoning, "high");
-});
-
-test("materializeProviderSettings writes Claude settings.json", () => {
-  const files = materializeProviderSettings({
-    agentCli: "claude-code",
-    settingsConfig: {
-      env: {
-        ANTHROPIC_API_KEY: "sk-live",
-        ANTHROPIC_BASE_URL: "https://api.anthropic.com",
-      },
-      reasoning: "medium",
-    },
-    overrides: { model: "claude-opus-4", reasoning: "xhigh", context_window_tokens: 128000 },
-  });
-  assert.equal(files.length, 1);
-  assert.equal(files[0]?.path, ".claude/settings.json");
-  const parsed = JSON.parse(files[0]!.content) as { env: Record<string, string>; effortLevel?: string; reasoning?: string };
-  assert.equal(parsed.env.ANTHROPIC_API_KEY, "sk-live");
-  assert.equal(parsed.env.ANTHROPIC_MODEL, "claude-opus-4");
-  assert.equal(parsed.env.ANTHROPIC_DEFAULT_FABLE_MODEL, "claude-opus-4");
-  assert.equal(parsed.env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "claude-opus-4");
-  assert.equal(parsed.env.CLAUDE_CODE_SUBAGENT_MODEL, "claude-opus-4");
-  assert.equal(parsed.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, "128000");
-  assert.equal(parsed.effortLevel, "xhigh");
-  assert.equal(parsed.reasoning, undefined);
-  assert.match(files[0]!.content_sha256, /^[0-9a-f]{64}$/);
-});
-
-test("Claude Code normalizes Provider reasoning to official effort levels", () => {
-  const normalized = normalizeProviderSettings("claude-code", { env: {}, effortLevel: "high" });
-  assert.equal(normalized.reasoning, "high");
-  assert.equal(normalized.effortLevel, undefined);
-  assert.throws(() => normalizeProviderSettings("claude-code", { env: {}, reasoning: "max" }), /low \| medium \| high \| xhigh/);
+test("leftover Claude Code settings cannot materialize new jobs", () => {
+  assert.throws(
+    () => materializeProviderSettings({ agentCli: "claude-code", settingsConfig: { env: { ANTHROPIC_API_KEY: "x" } } }),
+    /不再支持新配置/,
+  );
 });
 
 test("leftover Codex settings stay readable; Pi still normalizes current reasoning", () => {
@@ -281,7 +237,7 @@ test("OM rejects missing frozen model/provider, non-Gateway protocols, and nonis
       ...input, observationalMemory: { ...input.observationalMemory, backgroundToken },
     }), /PI_OM_GATEWAY_TOKEN_(?:MISSING|NOT_ISOLATED)/);
   }
-  assert.throws(() => routeMaterializedProviderFilesThroughGateway({ ...input, agentCli: "claude-code" }), /PI_OM_REQUIRES_PI/);
+  assert.throws(() => routeMaterializedProviderFilesThroughGateway({ ...input, agentCli: "dsh" }), /PI_OM_REQUIRES_PI/);
   assert.throws(() => routeMaterializedProviderFilesThroughGateway({
     ...input, observationalMemory: { ...input.observationalMemory, config: { ...config, workload: "main" } as typeof config },
   }), /unrecognized key/i);
@@ -535,7 +491,7 @@ test("Pi unavailable model fails at snapshot freeze with provider/model feedback
 });
 
 test("materializeProviderSettings returns empty for empty settings", () => {
-  assert.deepEqual(materializeProviderSettings({ agentCli: "claude-code", settingsConfig: {} }), []);
+  assert.deepEqual(materializeProviderSettings({ agentCli: "pi", settingsConfig: {} }), []);
   assert.equal(hasProviderSettingsConfig({}), false);
   assert.equal(hasProviderSettingsConfig({ env: { ANTHROPIC_API_KEY: "x" } }), true);
 });
@@ -566,29 +522,20 @@ test("extract model and reasoning from settings", () => {
   );
 });
 
-test("Claude settings persist CC Switch fallback models", () => {
+test("retired Claude settings fail closed on materialization and pass through raw on read", () => {
   assert.deepEqual(
     normalizeProviderSettings("claude-code", {
       env: { ANTHROPIC_MODEL: "claude-sonnet-4-5" },
     }),
-    {
-      env: {
-        ANTHROPIC_MODEL: "claude-sonnet-4-5",
-        ANTHROPIC_DEFAULT_FABLE_MODEL: "claude-sonnet-4-5",
-        ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: "claude-sonnet-4-5",
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude-sonnet-4-5",
-        ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME: "claude-sonnet-4-5",
-        ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-5",
-        ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: "claude-sonnet-4-5",
-        ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-sonnet-4-5",
-        ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: "claude-sonnet-4-5",
-        CLAUDE_CODE_SUBAGENT_MODEL: "claude-sonnet-4-5",
-      },
-    },
+    { env: { ANTHROPIC_MODEL: "claude-sonnet-4-5" } },
+  );
+  assert.throws(
+    () => materializeProviderSettings({ agentCli: "claude-code", settingsConfig: { env: { ANTHROPIC_MODEL: "claude-sonnet-4-5" } } }),
+    /不再支持新配置/,
   );
 });
 
-test("Claude aliases preserve the CLI selector and resolve the actual upstream model", () => {
+test("retired Claude aliases remain readable for legacy rows while runtime projection rejects claude-code", () => {
   const settings = {
     env: {
       ANTHROPIC_MODEL: "grok-4.6",
@@ -597,19 +544,29 @@ test("Claude aliases preserve the CLI selector and resolve the actual upstream m
   };
   assert.equal(resolveRequestedModel({ roleModel: "fable", agentCli: "claude-code", settingsConfig: settings }), "fable");
   assert.equal(resolveEffectiveModel({ roleModel: "fable", agentCli: "claude-code", settingsConfig: settings }), "grok-4.5");
-  const projection = projectProviderRuntimeSnapshot({
-    agentCli: "claude-code",
-    roleModel: "fable",
+  assert.throws(
+    () => projectProviderRuntimeSnapshot({
+      agentCli: "claude-code",
+      roleModel: "fable",
+      roleContextWindowTokens: 200_000,
+      settingsConfig: { ...settings, reasoning: "high" },
+      defaultModel: null,
+    }),
+    /不再支持新配置/,
+  );
+  const piProjection = projectProviderRuntimeSnapshot({
+    agentCli: "pi",
+    roleModel: "grok-4.5",
     roleContextWindowTokens: 200_000,
-    settingsConfig: { ...settings, reasoning: "high" },
+    settingsConfig: { provider: "anthropic", models: [{ id: "grok-4.5" }], reasoning: "high" },
     defaultModel: null,
   });
-  assert.equal(projection.model, "fable");
-  assert.equal(projection.upstream_model, "grok-4.5");
-  assert.equal(projection.reasoning, "high");
-  assert.equal(projection.context_window_tokens, 200_000);
-  assert.equal(projection.config_files.length, 1);
-  assert.equal(snapshotUpstreamModel(projection), "grok-4.5");
+  assert.equal(piProjection.model, "grok-4.5");
+  assert.equal(piProjection.upstream_model, "grok-4.5");
+  assert.equal(piProjection.reasoning, "high");
+  assert.equal(piProjection.context_window_tokens, 200_000);
+  assert.equal(piProjection.config_files.length, 1);
+  assert.equal(snapshotUpstreamModel(piProjection), "grok-4.5");
   assert.equal(snapshotUpstreamModel({ model: "legacy-model" }), "legacy-model");
   assert.equal(
     resolveEffectiveModel({
@@ -674,27 +631,12 @@ test("job token allowlist includes Claude alias and resolved fable model", () =>
   );
 });
 
-test("restricted Claude config replaces direct credentials with the Job Gateway", () => {
-  const files = materializeProviderSettings({
-    agentCli: "claude-code",
-    settingsConfig: { env: { ANTHROPIC_API_KEY: "long-lived", ANTHROPIC_BASE_URL: "http://127.0.0.1" } },
-  });
-  const [routed] = routeMaterializedProviderFilesThroughGateway({
-    agentCli: "claude-code",
-    files,
-    gatewayBaseUrl: "http://deepsonar-gateway-proxy:3100/gateway/",
-    jobToken: "deepsonarjob_12345678_test-token-value",
-  });
-  const settings = JSON.parse(routed!.content) as { env: Record<string, string>; apiKeyHelper?: string };
-  assert.equal(settings.env.ANTHROPIC_API_KEY, undefined);
-  assert.equal(settings.env.ANTHROPIC_AUTH_TOKEN, undefined);
-  assert.equal(settings.apiKeyHelper, "node /opt/deepsonar/dsh/deepsonar-claude-key.mjs");
-  assert.equal(settings.env.ANTHROPIC_BASE_URL, "http://deepsonar-gateway-proxy:3100/gateway");
-  assert.doesNotMatch(routed!.content, /long-lived|provider\.example/);
-});
-
-test("leftover Codex and OpenCode configs cannot route through the Job Gateway", () => {
+test("leftover Claude Code, Codex and OpenCode configs cannot route through the Job Gateway", () => {
   const leftover = leftoverCodexSettings({ secret: "long-lived" });
+  assert.throws(
+    () => materializeProviderSettings({ agentCli: "claude-code", settingsConfig: { env: { ANTHROPIC_API_KEY: "long-lived" } } }),
+    /不再支持新配置/,
+  );
   assert.throws(
     () => materializeProviderSettings({ agentCli: "codex", settingsConfig: leftover }),
     /不再支持新配置/,
@@ -710,7 +652,7 @@ test("leftover Codex and OpenCode configs cannot route through the Job Gateway",
 
 test("restricted routing fails closed when the frozen CLI file is missing", () => {
   assert.throws(() => routeMaterializedProviderFilesThroughGateway({
-    agentCli: "claude-code",
+    agentCli: "pi",
     files: [],
     gatewayBaseUrl: "http://deepsonar-gateway-proxy:3100/gateway",
     jobToken: "deepsonarjob_12345678_test-token-value",
@@ -878,9 +820,10 @@ test("context_window_tokens validates, scrubs, and maps supported CLIs", () => {
   const pi = materializeProviderSettings({ agentCli: "pi", settingsConfig: { context_window_tokens: 32000, provider: "openai", models: [{ id: "gpt-5" }] } });
   const piModel = (JSON.parse(pi[0]!.content) as { providers: { deepsonar: { models: Array<{ contextWindow: number }> } } }).providers.deepsonar.models[0];
   assert.equal(piModel.contextWindow, 32000);
-  const claude = materializeProviderSettings({ agentCli: "claude-code", settingsConfig: { context_window_tokens: 32000, env: { ANTHROPIC_MODEL: "claude" } } });
-  const claudeConfig = JSON.parse(claude[0]!.content) as Record<string, unknown>;
-  assert.equal(claudeConfig.context_window_tokens, undefined);
+  assert.throws(
+    () => materializeProviderSettings({ agentCli: "claude-code", settingsConfig: { context_window_tokens: 32000, env: { ANTHROPIC_MODEL: "claude" } } }),
+    /不再支持新配置/,
+  );
 });
 
 test("#624 extractInferenceProtocol prefers settings api and rejects unsupported values", async () => {
@@ -937,17 +880,6 @@ test("extractModelsFromSettings is CLI-dialect aware (#679)", () => {
   const mixed = extractModelsFromSettings(claudeSettings);
   assert.ok(mixed.includes("claude-sonnet-4-5"));
   assert.ok(mixed.includes("pi-only-id"));
-});
-
-
-test("Claude request generation selects the frozen wire model before the transparent gateway", () => {
-  for (const model of ["fable", "sonnet", "opus", "haiku"]) {
-    assert.equal(frozenClaudeLaunchModel({ model, upstream_model: "fixture-upstream" }), "fixture-upstream");
-  }
-  assert.equal(frozenClaudeLaunchModel({ model: null, upstream_model: "cli-default:claude-opus-5" }), "claude-opus-5");
-  assert.equal(frozenClaudeLaunchModel({ model: "fixture-native" }), "fixture-native");
-  assert.equal(frozenClaudeLaunchModel({}), undefined);
-  assert.equal(frozenClaudeLaunchModel({ model: "fixture[1m]", upstream_model: "fixture[1m]" }), "fixture[1m]");
 });
 
 

@@ -2312,9 +2312,9 @@ const OPS: Op[] = [
     body: {
       type: "object",
       properties: {
-        enabled_agent_clis: { type: "array", minItems: 1, items: { type: "string", enum: ["claude-code", "pi", "dsh"] } },
+        enabled_agent_clis: { type: "array", minItems: 1, items: { type: "string", enum: ["pi", "dsh"] } },
         enabled_credential_ids: { type: "array", items: { type: "string", format: "uuid" }, description: "显式收紧凭据范围；省略不改变，空数组禁止所有凭据。" },
-        default_agent_cli: { type: "string", enum: ["claude-code", "pi", "dsh"], nullable: true, description: "仅跨CLI候选的明确偏好；null清除" },
+        default_agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "仅跨CLI候选的明确偏好；null清除" },
         default_credential_id: { type: "string", format: "uuid", nullable: true },
         default_model_ref: { type: "string", nullable: true, description: "绑定缺省账号的模型 ID；null 清除，省略时保留并按账号模型配置重验。" },
         fallback_model_refs: { type: "array", maxItems: 16, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 200 }, description: "绑定缺省账号的有序回退模型；清除缺省账号时一起清除。" },
@@ -2412,7 +2412,7 @@ const OPS: Op[] = [
       additionalProperties: false,
       required: ["agent_cli"],
       properties: {
-        agent_cli: { type: "string", enum: ["claude-code", "pi", "dsh"], nullable: true },
+        agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true },
       },
     },
   },
@@ -2996,7 +2996,7 @@ const OPS: Op[] = [
         provider: { type: "string", description: "LLM 允许统一网关 gateway（Magpie / 多协议，推荐）、anthropic（Anthropic Messages）或 openai（OpenAI 兼容）；OCI 使用 registry host" },
         secret: { type: "string" },
         project_id: { type: "string", format: "uuid", nullable: true },
-        agent_cli: { type: "string", enum: ["claude-code", "pi", "dsh"], nullable: true, description: "可选；默认为 null（CLI 无关共享凭据，按 Provider 协议兼容全部支持 CLI；gateway 禁止限定单一 CLI，#1554）" },
+        agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；默认为 null（CLI 无关共享凭据，按 Provider 协议兼容全部支持 CLI；gateway 禁止限定单一 CLI，#1554）" },
         settings_config: { type: "object", additionalProperties: true, description: "可选扩展配置（例如自定义 headers）；未提供方言配置时运行时按目标 CLI 自动合成" },
         meta: { type: "object", additionalProperties: true },
         metadata: {
@@ -3035,7 +3035,7 @@ const OPS: Op[] = [
         provider: { type: "string" },
         project_id: { type: "string", format: "uuid", nullable: true },
         metadata: { $ref: "#/components/schemas/CredentialMetadata" },
-        agent_cli: { type: "string", enum: ["claude-code", "pi", "dsh"], nullable: true, description: "可选；设为 null 表示 CLI 无关共享凭据（#1554）；gateway 不可绑定单一 CLI" },
+        agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "可选；设为 null 表示 CLI 无关共享凭据（#1554）；gateway 不可绑定单一 CLI" },
         settings_config: { type: "object", additionalProperties: true, description: "完整 CLI 配置（可含明文 API Key）；空字段或 [已保存密钥] 表示保留原值" },
         meta: { type: "object", additionalProperties: true },
       },
@@ -3125,7 +3125,7 @@ const OPS: Op[] = [
       type: "object",
       required: ["agent_cli", "provider", "secret"],
       properties: {
-        agent_cli: { type: "string", enum: ["claude-code", "pi", "dsh"] },
+        agent_cli: { type: "string", enum: ["pi", "dsh"] },
         provider: { type: "string", enum: ["anthropic", "openai"] },
         secret: { type: "string", minLength: 1, maxLength: 4096 },
         base_url: { type: "string", format: "uri" },
@@ -3142,7 +3142,7 @@ const OPS: Op[] = [
     scope: "agents:read",
     tags: ["Credentials"],
     query: {
-      agent_cli: { type: "string", enum: ["claude-code", "pi", "dsh"] },
+      agent_cli: { type: "string", enum: ["pi", "dsh"] },
       model: { type: "string", minLength: 1, maxLength: 200 },
     },
   },
@@ -4017,7 +4017,7 @@ export function buildOpenApiDocument(): Record<string, unknown> {
         RoleConfigInput: {
           type: "object",
           properties: {
-            agent_cli: { type: "string", enum: ["claude-code", "pi", "dsh"], nullable: true, description: "仅全局；null/省略清除显式CLI偏好" },
+            agent_cli: { type: "string", enum: ["pi", "dsh"], nullable: true, description: "仅全局；null/省略清除显式CLI偏好" },
             dsh_task_mode: { type: "string", enum: ["standard", "ptc"], default: "standard" },
             model: { type: "string", nullable: true, description: "仅全局模型偏好；项目 RoleConfig 不接受" },
             context_window_tokens: { type: "integer", minimum: 1024, maximum: 10000000, nullable: true, description: "客户端预算，不会提升上游模型能力；Claude 仅冻结展示" },

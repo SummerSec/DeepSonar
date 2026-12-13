@@ -38,13 +38,13 @@ async function freezeSnapshot(tx: typeof sql, projectId: string): Promise<AgentR
   const [project] = await tx`SELECT config_json FROM projects WHERE id=${projectId} AND status='active' FOR SHARE`;
   if (!project) return null;
   const allowlist = parseProjectAgentAllowlist(project.config_json);
-  allowlist.enabled_agent_clis = allowlist.enabled_agent_clis.filter(cli => cli === "pi" || cli === "claude-code");
+  allowlist.enabled_agent_clis = allowlist.enabled_agent_clis.filter(cli => cli === "pi");
   const snapshotDb = tx as unknown as RoleRuntimeSnapshotTransaction;
   const credential = await resolveProviderCredentialForJob({
     db: snapshotDb, projectId, allowlist, provider: "anthropic", allowCapacityWait: true, modelRef: allowlist.default_model_ref,
   });
   const cli = credential?.agent_cli;
-  if (!credential || (cli !== "pi" && cli !== "claude-code")) return null;
+  if (!credential || cli !== "pi") return null;
   const selected = selectCredentialSnapshotModel({
     credential, modelRef: allowlist.default_model_ref, explicitModelRef: allowlist.default_model_ref,
     fallbackModelRefs: allowlist.fallback_model_refs,
@@ -59,8 +59,7 @@ async function freezeSnapshot(tx: typeof sql, projectId: string): Promise<AgentR
     reasoning_effort: null, context_window_tokens: null, extensions: [], system_prompt_ref: null,
     env_refs: [{ name: "DEEPSONAR_GATEWAY_TOKEN_FILE", source: "gateway" }],
     native_options: {
-      pi: cli === "pi" ? { model, provider: "anthropic", extensions: [], observational_memory: null } : null,
-      claude_code: cli === "claude-code" ? { model_env: "ANTHROPIC_MODEL", effort_level: null } : null,
+      pi: { model, provider: "anthropic", extensions: [], observational_memory: null },
       dsh: null,
     },
     resolution_order: ["global", "project", "role", "task", "job"],
@@ -118,7 +117,7 @@ export async function createNativeStatusSummary(req: FastifyRequest, reply: Fast
     if (!(error instanceof ProviderCredentialResolveError || error instanceof ModelCatalogMismatchError)) throw error;
   }
   return reply.code(409).send({
-    error: "固定只读摘要要求启用的项目与已准入的 Pi 或 Claude Code Anthropic 模型",
+    error: "固定只读摘要要求启用的项目与已准入的 Pi Anthropic 模型",
     error_code: "NATIVE_STATUS_SUMMARY_UNAVAILABLE",
   });
 }

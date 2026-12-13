@@ -3,6 +3,7 @@ import { useParams, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { TrafficAuditExplorer } from "../components/TrafficAuditExplorer";
 import { trafficAuditApi, type TrafficAuditPolicyDto } from "../traffic-audit-api";
+import { PageHeader } from "../ui";
 
 export function ProjectTrafficPage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -77,16 +78,11 @@ export function ProjectTrafficPage() {
   };
 
   return (
-    <div className="h-full overflow-y-auto p-4 sm:p-6">
-      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-[16px] font-medium text-zinc-100">项目网络流量证据</h1>
-          <p className="mt-0.5 text-[12px] text-zinc-500">
-            汇总本项目下全部任务的授权可见流量；无策略行默认关闭，仅在显式授权开启且任务允许出网时生效，可按项目随时关闭。
-          </p>
-        </div>
-        {policy && (
-          <div className="theme-surface flex flex-wrap items-center gap-3 rounded-xl px-3 py-2 text-[11px] ring-1 ring-white/[.08]">
+    <div className="page-scroll">
+      <PageHeader
+        title="审计"
+        actions={policy ? (
+          <div className="theme-surface flex flex-wrap items-center gap-3 rounded-xl px-3 py-2 text-[12px] ring-1 ring-[var(--line)]">
             <label className="flex items-center gap-1.5 text-zinc-300">
               <input
                 type="checkbox"
@@ -115,8 +111,8 @@ export function ProjectTrafficPage() {
             </button>
             {policyMsg && <span className="text-acc-300">{policyMsg}</span>}
           </div>
-        )}
-      </div>
+        ) : undefined}
+      />
 
       {allowEgress === false && (
         <div
