@@ -1,7 +1,7 @@
 # 架构决策记录（ADR）
 
 > 状态：**现行决策与历史记录索引**。采纳一项决策，不代表已经通过工程验收或部署。0001–0006 为历史回填，0009 仍是提议。查阅原始决定前，先核对下表中的取代关系。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 
 **项目知识**：0020、0021、0023、0024 记录从自动整理到项目批次的演变。#1219 已退役自动来源登记与批量整理。现行入口及历史记录的读取限制见[项目知识专题](../../PROJECT_KNOWLEDGE.md)。
 
@@ -63,7 +63,7 @@ ADR 记录**已定案**的架构决策及其理由，让「为什么这样建」
 | [0009](0009-finding-source-identity.md) | Finding 来源身份与跨任务关联分离 | 提议；未在本次资格变更中改写原决策 | #770 |
 | [0010](0010-program-eligibility-authority.md) | 程序资格由授权操作员独立评审并绑定当前证据 | 已采纳 | #822 / FR-FIND-008 |
 | [0011](0011-trusted-target-authorization.md) | 只读 authority 与不可变 grant 约束目标执行授权 | 已采纳；实际目标写操作不由授权适配器执行 | #767 / FR-TASK-006 |
-| [0012](0012-plan-v2-execution.md) | 用户 objective CAS 与 lifetime 预算约束既有 Intent 的 Plan v2 执行 | 已采纳；v1 历史只读，writer 已于 2026-10-31 物理删除；根本地 normal→all7negative→normal replay 与七故障负例门禁已核验；历史 report provenance 为 dirty 的非 HEAD 提交；本轮工程已随 #831 Actions 验收，后续修复 SHA 另验 | #775 / FR-CAP-006 |
+| [0012](0012-plan-v2-execution.md) | 用户 objective CAS 与 lifetime 预算约束既有 Intent 的 Plan v2 执行 | 已采纳（目标初始化与人工签收门解耦由 [0030](0030-plan-v2-autonomous-dag-and-attestation-gate.md) 扩展细化）；v1 历史只读，writer 已于 2026-10-31 物理删除；根本地 normal→all7negative→normal replay 与七故障负例门禁已核验；历史 report provenance 为 dirty 的非 HEAD 提交；本轮工程已随 #831 Actions 验收，后续修复 SHA 另验 | #775 / FR-CAP-006 |
 | [0013](0013-governed-pi-memory.md) | Pi 会话观测记忆受冻结策略、独立 Gateway workload 和有限额度治理 | 已采纳边界不变；实际本地 base 镜像 canonical RPC、独立生产 guard 与 OM 专属版本准入及 Gateway/Session 已验，集中见 [RPC 证据](../../PI_OBSERVATIONAL_MEMORY_RPC.md#2026-10-31-主线程-built-image-验收)；本轮工程已随 #831 Actions 验收，后续修复 SHA/正式发布另验，质量/成本收益 unknown | #815 / FR-CAP-009 |
 | [0014](0014-operator-finding-identity.md) | 操作员见证身份以不可变 manifest、CAS 和失效检查支持关系计算 | 已采纳工程边界；外部官方真实性未认证，独立质量未交付，强关系不发布 | #819 / FR-FIND-009 |
 | [0015](0015-governed-completion-recovery.md) | 完成未知效果由持久宿主事实、去重 Hub 与受治理对账/停止处理 | 已采纳；退出会话/新 Attempt 的完整继续执行保留缺口 | #874 / FR-CTRL-010 / FR-JOB-006 |
@@ -79,6 +79,7 @@ ADR 记录**已定案**的架构决策及其理由，让「为什么这样建」
 | [0026](0026-remove-project-task-queue.md) | 删除项目任务队列并统一普通调度 | 已采纳；取代 0019 及 0022 的 FIFO 部分，历史决定保留 | #1180 / FR-TASK-008；schema 79 停止意图保全 |
 | [0027](0027-repair-usage-unknown-reconciliation.md) | 修复窗口内未知用量按冻结上界保守预留与显式无限准入（口径 A） | 已采纳（口径 A），不表示已部署 | #1475 / #1397 / NFR-REL-009 |
 | [0028](0028-unified-gateway-provider-model.md) | 统一网关优先（Magpie 风格）与 CLI 无关共享凭据模型 | 已采纳；不改变 Model Gateway 密钥隔离与不可变快照边界 | #1554 / FR-CRED-002 / NFR-UX-001 |
+| [0030](0030-plan-v2-autonomous-dag-and-attestation-gate.md) | 解耦 Plan v2 DAG 编排与人工签收门，允许 Hub 按默认预算自主启用 | 已采纳；扩展细化 0012，分离 `origin`（`user`/`scheduler_default`）与 `require_operator_attestation` | #1589 / FR-CAP-006 / FR-CANVAS-002 / NFR-UX-001 |
 
 ---
 

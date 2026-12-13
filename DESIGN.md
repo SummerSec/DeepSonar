@@ -153,9 +153,9 @@ Project 1 ── * finding dedupe clusters
 
 ### 4.2 Plan（v2）
 
-- **严格 v2 契约（#775）**：新执行仅接收 [`Plan v2`](packages/shared-types/src/plan.ts)；v1 与 `hub_intent_adapter` 仅保留于不可变历史审计只读解析，旧适配代码已物理删除。授权用户以 CAS 写入 Canvas objective、完成策略与有限预算（初始创建携带 objective 时绑定最终冻结后的 Canvas/root 输入 SHA）；模型只能提出与当前 objective/revision 一致的路线，不能重写目标或重置 lifetime 计数。
-- **多轮推进与依赖核验**：在累计任务、轮次、并行与无进展护栏内支持多轮重规划；已消费的 continue 语义事件按绑定 owner/Canvas/Plan 身份的持久水位去重。普通自动 Hub 唤醒不复活 `status=stopped` 的 objective（Finding 评论 `request_hub` 亦明确拒绝唤醒）。PlanTask 复用既有 Hub Intent admission，依赖就绪须核对当前成功 Attempt、来源事件、未替代 Artifact、`plan.output` 关联与宿主留存字节/hash；`plan_execution.stop_reason=complete` 仅表示工程路线条件满足，**最终完成仍要求操作员全判据授权与完成门**。详见 [ADR 0012](docs/architecture/adr/0012-plan-v2-execution.md)、[Plan 重建规则](docs/PLAN_GAP_PROJECTION.md#多轮推进重启与停止)。
-- **按需读图与预算门控**：Hub 初始只读有界 L0/overview，通过 `graph_query(kind=plan_objective)` 按需获取完整持久化 objective tuple（预算或 hash 不满足直接失败）。用量额度采用显式配置（普通请求、修正 token、验证轮数、图查询与 LSP 未配置不限，显式正数生效，详见 [USAGE_LIMITS.md](docs/USAGE_LIMITS.md)）；Gateway 额度跨 token/Attempt 累计，OM 与主请求上限取历史与当前有限值最小值（[透明网关预算](docs/MODEL_GATEWAY_TRANSPARENCY.md#预算与-om-迁移)）。
+- **严格 v2 契约与目标来源解耦（#775 / #1589）**：新执行仅接收 [`Plan v2`](packages/shared-types/src/plan.ts)；v1 与 `hub_intent_adapter` 仅保留于不可变历史审计只读解析，旧适配代码已物理删除。目标区分 `origin`（`user` | `scheduler_default`）与独立开关 `require_operator_attestation`：授权用户可通过 CAS 写入或接管 Canvas objective、完成策略、有限预算与签收要求（默认 `require_operator_attestation=true`，允许显式关闭）；无持久化目标且无损坏键/历史 v1 时，Hub 可在多阶段依赖场景下自主读取内核按项目规则派生的默认目标（`origin=scheduler_default`、`require_operator_attestation=false`）并在 `submit_plan` 事务内原子落库，简单任务继续直接走普通 `submit_hub_decision`。模型只能提出与当前 objective/revision 逐字节一致的路线，不能重写目标、放大预算或重置 lifetime 计数。
+- **多轮推进、依赖核验与签收门分离**：在累计任务、轮次、并行与无进展护栏内支持多轮重规划；已消费的 continue 语义事件按绑定 owner/Canvas/Plan 身份的持久水位去重。普通自动 Hub 唤醒不复活 `status=stopped` 的 objective（Finding 评论 `request_hub` 亦明确拒绝唤醒）。PlanTask 复用既有 Hub Intent admission，依赖就绪须核对当前成功 Attempt、来源事件、未替代 Artifact、`plan.output` 关联与宿主留存字节/hash；`plan_execution.stop_reason=complete` 表示工程路线留存输出齐全。当 `require_operator_attestation=true` 时，最终完成仍要求操作员全判据正向授权；当 `require_operator_attestation=false` 时，DAG 完成后 Hub 可恢复常规 `submit_hub_decision` 响应 Verify 补证或提交 `complete`，最终仍受既有 Verify、活跃工作与未结算效果硬门约束。详见 [ADR 0012](docs/architecture/adr/0012-plan-v2-execution.md)、[ADR 0030](docs/architecture/adr/0030-plan-v2-autonomous-dag-and-attestation-gate.md)、[Plan 重建规则](docs/PLAN_GAP_PROJECTION.md#多轮推进重启与停止)。
+- **按需读图与预算门控**：Hub 初始只读有界 L0/overview（暴露 `available` / `origin` / `require_operator_attestation` 或 `autonomous_allowed` handle），通过 `graph_query(kind=plan_objective)` 按需只读获取完整 objective tuple（持久化目标或内核派生默认目标；预算、损坏记录、历史 v1 或 hash 不满足直接失败）。用量额度采用显式配置（普通请求、修正 token、验证轮数、图查询与 LSP 未配置不限，显式正数生效，详见 [USAGE_LIMITS.md](docs/USAGE_LIMITS.md)）；Gateway 额度跨 token/Attempt 累计，OM 与主请求上限取历史与当前有限值最小值（[透明网关预算](docs/MODEL_GATEWAY_TRANSPARENCY.md#预算与-om-迁移)）。
 - **内核平台门禁非成功出口（#1002 P0-3）**：Reaper 对内核证实的 stopped objective 或完成修正次数/已知 token/原 deadline 耗尽的活动 Hub 提供受控非成功终止出口，保留已接受人工等待与同伴/报告阶段共享状态，不把 unknown 用量或销毁当作成功。详见 [AGENT_REPAIR_LIFECYCLE.md](docs/AGENT_REPAIR_LIFECYCLE.md#kernel-平台门禁出口1002-p0-3)。
 
 ### 4.3 失败反馈与修正
@@ -372,7 +372,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 | RepairFeedback（#446/#776） | Control 严格拒绝、完成回执/revision、独立 repair-token 额度与 Web 只读四类投影已落地 | 通用 Completion Gate、完整 Proposal/Receipt/Settlement |
 | Capability Pack（#447/#603/#611） | Manifest、Job 级发现、Skill 源候选审批、LSP/CLI 模块与快照冻结已落地 | live catalog 漂移门禁、task/session Pack 生命周期、评估晋升与推荐 |
 | Pi 会话观测记忆（#815） | 受审 wrapper、独立 workload 凭据、Gateway 归因/额度与脱敏预览已合入主线 | 真实模型质量与成本收益 `unknown` |
-| Plan v2（#443/#775） | 用户 objective CAS、lifetime 预算、多轮推进、留存输出核验与 Reaper 非成功出口已落地 | 模型规划收益 `unknown`；完成仍独立受操作员判据门控 |
+| Plan v2（#443/#775/#1589） | 用户 objective CAS、Hub 自主默认预算 DAG、独立 `require_operator_attestation` 开关、多轮推进、留存输出核验与 Reaper 非成功出口已落地 | 模型规划收益 `unknown`；Verify/报告硬门不变，开启人工验签时另受操作员判据门控 |
 | 项目知识（#752 / #1219 / #1256 / #1308 / #1321） | 显式沉淀、人类维护、软件版本过滤、按版本反馈与可恢复下架已落地；旧批量整理已退役，只保留只读历史 | 真实模型闭环与知识复用收益未实测（`unknown`） |
 | Finding Research（#448/#770/#819） | 项目级语义聚类、来源身份、项目筛选、可重建特征、词法候选与操作员身份/关系账本已落地 | 独立人工标注/留出质量门、Host 外部证据证书、CAS 晋升与公开强关系暂缓（`published=false`） |
 | Quality / Replay（#445/#580） | 只读指标与 Hub replay 基线已落地；人工标签为质量真值 | Experience、成本感知计划与冻结基线对比 |

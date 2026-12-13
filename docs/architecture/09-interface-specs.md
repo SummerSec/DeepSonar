@@ -371,10 +371,10 @@ Control API 由 Scheduler 动态注册 operation、schema 与当前 Job 的 allo
 
 ### Plan 协议、成果候选与目标评审
 
-#### Plan v2 目标与路线 CAS（#775）
+#### Plan v2 目标与路线 CAS（#775 / #1589）
 
-- **创建与修改目标**：`POST /projects/:id/tasks` 可带初始 `plan_objective`（`expected_revision` 为 `null` 或 `0`），在 protocol/网络/compose 种子冻结后绑定最终输入 SHA 并与 Canvas/root 同事务持久化（非法初始 revision 不留画布，见[用户目标与路线身份](../PLAN_GAP_PROJECTION.md#用户目标与路线身份)）。`PATCH /tasks/:canvasId`（Management `tasks:write`）在项目权限与 Canvas 行锁下校验 `plan_objective.expected_revision`，显式更新 goal、completion 与有限 lifetime budget；不编辑活跃/历史快照、Attempt 或事件，模型不可调用。
-- **路线提交与历史隔离**：Job-scoped `submit_plan` 严格要求 `{plan: PlanV2, revision: execution_route}`，`submit_plan_result` 仅收 v2；objective/revision、owner、route CAS、Plan SHA 与已派发 task 字节身份均须匹配，模型只可调整未派发路线且不能重置 lifetime 计数。
+- **创建、修改与自主默认目标**：`POST /projects/:id/tasks` 可带初始 `plan_objective`（`expected_revision` 为 `null` 或 `0`，可选 `require_operator_attestation` 默认 `true`），在 protocol/网络/compose 种子冻结后绑定最终输入 SHA 并与 Canvas/root 同事务持久化（`origin=user`，非法初始 revision 不留画布，见[用户目标与路线身份](../PLAN_GAP_PROJECTION.md#用户目标与路线身份)）。`PATCH /tasks/:canvasId`（Management `tasks:write`）在项目权限与 Canvas 行锁下校验 `plan_objective.expected_revision`，显式更新 goal、completion、`require_operator_attestation` 与有限 lifetime budget，也可接管 `origin=scheduler_default` 目标升级为 `origin=user`；不编辑活跃/历史快照、Attempt 或事件，模型不可调用。省略 `plan_objective` 时，Hub 可在多阶段任务中经 `graph_query(kind=plan_objective)` 读取内核按项目规则派生的默认目标（`origin=scheduler_default`、`require_operator_attestation=false`）并在 `submit_plan` 事务内原子落库。
+- **路线提交、签收门分离与历史隔离**：Job-scoped `submit_plan` 严格要求 `{plan: PlanV2, revision: execution_route}`，`submit_plan_result` 仅收 v2；objective/revision、owner、route CAS、Plan SHA 与已派发 task 字节身份均须匹配，模型只可调整未派发路线且不能修改 goal/completion/budget 或重置 lifetime 计数。`require_operator_attestation=false` 且 DAG 完成后，Hub 可恢复普通 `submit_hub_decision` 响应 Verify 补证或提交 `complete`。
 
   v1 Plan/Result 只作历史读，普通 HubIntent 沿用原处理器，不生成 v1 `plan_protocol`。`hub_intent_adapter` 只作历史审计解析。接纳 receipt 查询仅恢复原响应而不证明执行或语义完成。机器字段见 [plan.ts](../../packages/shared-types/src/plan.ts)、[objective](../../apps/scheduler/src/domains/plan-protocol/objective.ts) 与[任务路由](../../apps/scheduler/src/domains/project-task/routes.ts)。
 
@@ -386,7 +386,7 @@ Job 详情暴露 Plan 内容 SHA 与判据，Fact 详情暴露当前来源版本
 
 Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `request_human` 可带严格版本化 `plan_basis`（OpenAPI schema 由 shared-types 派生，无新写入 API，见[Plan 协议范围](../PLAN_GAP_PROJECTION.md#b既有-intent-上的一次补证)）。带 `plan_basis` 的 `submit_hub_decision` / `request_human`（含 `payload_file`）返回 `persisted_deferred` 接纳回执，`GET receipt_key` 只读原响应，完全相同 POST 仅尝试恢复原活动 Attempt，改输入/操作返 409（见[持久化边界](../PLAN_BOUNDED_INTENT_DESIGN.md#持久化与原子性)）。
 
-`graph_query(kind=plan_objective)` 为独立 Job-scoped 只读入口：初始 L0/overview 仅返有界 handle，objective 查询独立于已接受 Plan 返回 `items[0]` 完整持久化 tuple，不提供 selectors、cross-scope 或 wholeGraph；预算或 input hash 不满足时明确失败。
+`graph_query(kind=plan_objective)` 为独立 Job-scoped 纯只读入口：初始 L0/overview 仅返有界 handle（含 `available`、`origin`、`require_operator_attestation` 或 `autonomous_allowed`），objective 查询独立于已接受 Plan 返回 `items[0]` 完整持久化 tuple 或无持久化目标时的内核确定性派生默认 tuple（损坏 `plan_objective` 与历史 v1 fail closed），不提供 selectors、cross-scope 或 wholeGraph；预算或 input hash 不满足时明确失败。
 
 `graph_query(kind=delta, since_revision)`（#1580）为 Job-scoped 增量新息只读入口：在单个 `REPEATABLE READ READ ONLY` 事务快照内读取 `canvases.change_revision`、`canvas_changes`（含 `applyHumanDisposition` 写入的 `meta(kind="finding_disposition")` 处置变更及时间兜底）与同一快照的 `hub_decision_revision`，不再触发全量 `loadCanvas`；按 `revision` 原子递增顺序分页交付，返回 `delivered_revision` / `has_more` / `next_cursor` / `resync_required`，严格禁止在截断或响应超字节被拒时推进至 `upper_revision` 跳过未交付记录。未完整交付的增量页（`has_more=true` 或 `resync_required=true`）严禁返回 `hub_decision_revision` 且绝不回退到快照外二次读取，仅在读完末页（`has_more=false && resync_required=false`）时发放同快照 `hub_decision_revision` 供 Hub 提交决策。同时遵守 `GraphScope` 盲审隔离（`verify` scope 隐藏 maker 标题、摘要与严重度，所有 scope 排除内部 `job` 节点与敏感键）及字节预算；水位越界返回可修正 `graph_query_cursor_gap` 指引先经 `overview`/`index` 重同步。`overview` 与初始图快照附带 `canvas_revision` 供后续增量续读。
 
