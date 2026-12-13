@@ -97,6 +97,14 @@ export function short(value: unknown, max: number): string {
   return valueText.length > max ? valueText.slice(0, Math.max(0, max - 1)) + "…" : valueText;
 }
 
+/** 归一化画布节点来源角色名，去除控制字符并统一 verify_finding 到 verify。 */
+export function normalizeCanvasSourceRole(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").trim();
+  if (!cleaned) return null;
+  return short(cleaned === "verify_finding" ? "verify" : cleaned, 100);
+}
+
 export function humanHintProjection(hint: {
   id?: unknown;
   title?: unknown;
@@ -283,9 +291,12 @@ export async function buildGraphSnapshot(
   const [canvas] = await sql`
     SELECT title, target_json FROM canvases WHERE id = ${canvasId}`;
   const nodes = await sql`
-    SELECT id, node_type, title, body_json, status, verification_status, job_id, created_at
-    FROM canvas_nodes WHERE canvas_id = ${canvasId}
-    ORDER BY created_at`;
+    SELECT n.id, n.node_type, n.title, n.body_json, n.status, n.verification_status, n.job_id, n.created_at,
+           COALESCE(NULLIF(BTRIM(j.agent_snapshot_json->>'name'), ''), NULLIF(BTRIM(j.type), '')) AS source_role
+    FROM canvas_nodes n
+    LEFT JOIN jobs j ON j.id = n.job_id
+    WHERE n.canvas_id = ${canvasId}
+    ORDER BY n.created_at`;
   const edges = await sql`
     SELECT from_node_id, to_node_id, edge_type
     FROM canvas_edges WHERE canvas_id = ${canvasId}`;
@@ -499,10 +510,12 @@ export async function buildGraphSnapshot(
       factNodes.map((fact) => {
         const body = (fact.body_json ?? {}) as Record<string, unknown>;
         const quantities = projectedQuantities(body);
+        const sourceRole = normalizeCanvasSourceRole(fact.source_role);
         return row({
           id: fact.id,
           title: short(fact.title, 140),
           status: fact.status,
+          ...(sourceRole ? { source_role: sourceRole } : {}),
           verification_status: factTrustStatus(fact),
           location: short(body.location, 140),
           ...(quantities ? { quantities } : {}),
@@ -600,11 +613,13 @@ export async function buildGraphSnapshot(
           const finding = findingByNode.get(String(node?.id));
           const quantities = projectedQuantities(body);
           const verificationStatus = node ? factTrustStatus(node) : undefined;
+          const sourceRole = node ? normalizeCanvasSourceRole(node.source_role) : null;
           return row({
             id: node?.id,
             kind: node?.node_type,
             title: short(node?.title, 160),
             status: node?.status,
+            ...(sourceRole ? { source_role: sourceRole } : {}),
             ...(verificationStatus ? { verification_status: verificationStatus } : {}),
             description: short(body.description ?? body.summary ?? finding?.summary, 520),
             ...(quantities ? { quantities } : {}),
