@@ -4,6 +4,7 @@ import {
   PlanAuditRecord,
   SubmitPlanPayload,
   SubmitPlanResultPayload,
+  resolvePlanConvergenceMode,
 } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
 import type { EventIngestionTransaction } from "../event-ingestion/application.js";
@@ -66,12 +67,19 @@ async function latestPlanV2(
   return parsed.success && parsed.data.plan.v === 2 ? parsed.data.plan : null;
 }
 
+function canonicalCompletion(completion: V2Plan["completion"]) {
+  return {
+    ...completion,
+    convergence_mode: resolvePlanConvergenceMode(completion),
+  };
+}
+
 function immutablePlanV2Shape(plan: V2Plan) {
   return {
     objective_id: plan.objective_id,
     objective_revision: plan.objective_revision,
     goal: plan.goal,
-    completion: plan.completion,
+    completion: canonicalCompletion(plan.completion),
     budget: plan.budget,
   };
 }
@@ -177,7 +185,7 @@ async function validateAndPreparePlanV2(
     objective_id: objective.objective_id,
     objective_revision: objective.revision,
     goal: objective.goal,
-    completion: objective.completion,
+    completion: canonicalCompletion(objective.completion),
     budget: objective.budget,
   })) {
     throw new ControlInputError("invalid_payload", "模型只能调整 Plan 路线与任务，不能修改用户目标、完成判据或预算", "plan");

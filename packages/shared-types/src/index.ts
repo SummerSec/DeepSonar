@@ -7,6 +7,12 @@ export * from "./workspace-snapshots.js";
 import { TaskResultProposal } from "./task-result.js";
 export * from "./task-result.js";
 import { z } from "zod";
+export * from "./coverage.js";
+import {
+  FactPreconditions,
+  ListCoverageFrontierPayload,
+  UpsertCoverageItemsPayload,
+} from "./coverage.js";
 import { CandidateOutcomeClaim } from "./task-outcome.js";
 export * from "./task-outcome.js";
 import { ACTIVE_KNOWLEDGE_OPERATION_IDS, KnowledgeControlPayloadSchemas, KNOWLEDGE_OPERATION_IDS, KnowledgeMutationPayload, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "./project-knowledge.js";
@@ -678,6 +684,7 @@ export const FactPayload = z
     /** Scheduler-owned association; Agent input is ignored and overwritten. */
     intent_node_id: z.string().uuid().nullable().optional(),
     verification: VerificationEvidence.optional(),
+    preconditions: FactPreconditions.optional(),
     artifact: optionalArtifact,
   })
   .strict();
@@ -691,6 +698,7 @@ export const EmitFactDirectPayload = z
     description: meaningfulFactDescription,
     quantities: optionalQuantities,
     verification: VerificationEvidence.optional(),
+    preconditions: FactPreconditions.optional(),
     artifact: optionalArtifact,
   })
   .strict();
@@ -702,6 +710,7 @@ export const EmitFactPayload = z
     description: meaningfulFactDescription.optional(),
     quantities: optionalQuantities,
     verification: VerificationEvidence.optional(),
+    preconditions: FactPreconditions.optional(),
     artifact: optionalArtifact,
     payload_file: z.string().min(1).max(200).regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]+$/).optional(),
   })
@@ -1462,6 +1471,8 @@ export const ControlToolPayloadSchemas = {
   preview_materialization: PreviewMaterializationPayload,
   list_shared_assets: ListSharedAssetsPayload,
   graph_query: GraphQueryPayload,
+  list_coverage_frontier: ListCoverageFrontierPayload,
+  upsert_coverage_items: UpsertCoverageItemsPayload,
   publish_shared_asset: PublishSharedAssetPayload,
   publish_workspace_snapshot: PublishWorkspaceSnapshotPayload,
   emit_progress: ProgressPayload,
@@ -1588,6 +1599,8 @@ export const PlatformToolName = z.enum([
   "request_human",
   "list_shared_assets",
   "graph_query",
+  "list_coverage_frontier",
+  "upsert_coverage_items",
   "publish_shared_asset",
   "publish_workspace_snapshot",
   "ack_human_message",
@@ -1725,6 +1738,8 @@ export const ALL_PLATFORM_TOOLS: PlatformToolName[] = [
   "preview_materialization",
   "list_shared_assets",
   "graph_query",
+  "list_coverage_frontier",
+  "upsert_coverage_items",
   "publish_shared_asset",
   "publish_workspace_snapshot",
   "emit_progress",
@@ -1849,6 +1864,8 @@ export {
   PlanExecutionBudget,
   PlanObjective,
   PlanObjectivePatch,
+  PlanConvergenceMode,
+  resolvePlanConvergenceMode,
   PlanV2,
   PlanResultV2,
   PlanRouteRevisionV2,
