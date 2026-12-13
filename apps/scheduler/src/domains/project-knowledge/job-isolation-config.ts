@@ -10,7 +10,7 @@ function object(value: unknown): Record<string, unknown> {
 /** Keep provider connectivity, discard role files/hooks/extensions, then fingerprint the actual launch. */
 export function isolateKnowledgeConfiguration(snapshot: AgentRuntimeSnapshot) {
   if (!snapshot.runtime_profile) throw new Error("KNOWLEDGE_RUNTIME_PROFILE_MISSING");
-  const settings = object(snapshot.settings_config_json);
+  const { hooks: _hooks, ...settings } = object(snapshot.settings_config_json);
   let configFiles = hasProviderSettingsConfig(settings)
     ? materializeProviderSettings({ agentCli: snapshot.agent_cli, settingsConfig: settings,
       overrides: { model: snapshot.model, frozen_provider: snapshot.pi_provider,

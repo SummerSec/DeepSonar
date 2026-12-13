@@ -61,11 +61,11 @@ export function providerDisplayLabel(credential: Pick<ProviderCredential, "provi
 export function compatibleClisForCredentialView(
   credential: Pick<ProviderCredential, "provider" | "agent_cli" | "compatible_agent_clis">,
 ): CurrentAgentCli[] {
+  if (credential.agent_cli && !isCurrentAgentCli(credential.agent_cli)) return [];
   if (Array.isArray(credential.compatible_agent_clis) && credential.compatible_agent_clis.length > 0) {
     return credential.compatible_agent_clis.filter(isCurrentAgentCli);
   }
   if (isCurrentAgentCli(credential.agent_cli)) return [credential.agent_cli];
-  if (credential.agent_cli && !isCurrentAgentCli(credential.agent_cli)) return [];
   if (credential.provider === "gateway" || credential.provider === "anthropic" || credential.provider === "openai") {
     return ["pi", "dsh"];
   }

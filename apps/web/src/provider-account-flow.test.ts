@@ -248,3 +248,35 @@ test("Magpie allowlist defaults to empty selection and supports searchable multi
   assert.match(allowlistHtml, /全不选/);
   assert.doesNotMatch(flow, /enabledModels: prev\.enabledModels\.length > 0 \? prev\.enabledModels : sorted/);
 });
+
+test("historical claude-code web read-only matrix: session viewer parses legacy archive, retired label stays explicit, credential stays non-runnable", async () => {
+  const { parseAgentSession } = await import("./session-viewer/parseAgentSession.js");
+  const { CLI_LABEL } = await import("./provider-account-helpers.js");
+
+  const legacyJsonl = [
+    JSON.stringify({
+      type: "user",
+      timestamp: "2026-10-01T10:00:00.000Z",
+      message: { role: "user", content: "Inspect legacy audit target" },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-10-01T10:00:05.000Z",
+      message: {
+        role: "assistant",
+        model: "claude-sonnet-4-5",
+        content: [{ type: "text", text: "Legacy Claude Code analysis completed." }],
+        usage: { input_tokens: 120, output_tokens: 45 },
+      },
+    }),
+  ].join("\n");
+
+  const parsed = parseAgentSession(legacyJsonl, { cli: "claude-code" });
+  assert.equal(parsed.format, "claude-code");
+  assert.ok(parsed.items.length >= 2);
+  assert.ok(parsed.items.some((item) => (item.body ?? "").includes("Legacy Claude Code analysis completed.")));
+
+  assert.equal(CLI_LABEL["claude-code"], "Claude Code（已停用）");
+  const legacyCred = sampleCred({ provider: "anthropic", agent_cli: "claude-code" });
+  assert.deepEqual(compatibleClisForCredentialView(legacyCred), []);
+});

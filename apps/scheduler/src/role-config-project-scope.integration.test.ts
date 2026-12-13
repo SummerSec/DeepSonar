@@ -194,7 +194,7 @@ if (!testDatabaseUrl) {
       assert.equal(roleAfterDeniedMutation.description, "before");
 
       const rejectedImagePut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
-        agent_cli: "claude-code",
+        agent_cli: "pi",
         runtime_image_key: "deepsonar-chrome-audit",
       });
       assert.equal(rejectedImagePut.statusCode, 400, rejectedImagePut.payload);
@@ -210,7 +210,7 @@ if (!testDatabaseUrl) {
       assert.match(JSON.parse(rejectedImagePatch.payload).error, /不接受 runtime_image_key/);
 
       const ownPut = await inject("PUT", `/projects/${ownProjectId}/role-configs/${roleId}`, {
-        agent_cli: "claude-code",
+        agent_cli: "pi",
       });
       assert.equal(ownPut.statusCode, 200, ownPut.payload);
       const ownPutView = JSON.parse(ownPut.payload);
@@ -233,7 +233,7 @@ const ownDelete = await inject("DELETE", `/projects/${ownProjectId}/role-configs
       assert.equal(unscopedGlobalView.credentials, undefined);
       const rejectedCredentials = await inject("PUT", `/role-configs/global/${roleId}`, { credentials: [] }, adminHeaders);
       assert.equal(rejectedCredentials.statusCode, 400, rejectedCredentials.payload);
-      const unscopedPut = await inject("PUT", `/role-configs/global/${roleId}`, { agent_cli: "claude-code" }, adminHeaders);
+      const unscopedPut = await inject("PUT", `/role-configs/global/${roleId}`, { agent_cli: "pi" }, adminHeaders);
       assert.equal(unscopedPut.statusCode, 200, unscopedPut.payload);
       const createdRole = await inject("POST", "/agent-roles", {
         name: `unscoped_${roleId.replaceAll("-", "").slice(0, 20)}`,

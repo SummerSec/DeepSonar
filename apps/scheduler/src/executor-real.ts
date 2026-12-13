@@ -11,7 +11,7 @@ import { normalizeArchivedReaFact } from "./domains/cli-capability/rea-cli-fact.
 import { assertFrozenCliCapabilities } from "./domains/cli-capability/frozen.js";
 import { createHash, randomUUID } from "node:crypto";
 import { MODEL_REQUEST_POLICY_BASE_URL, contextIdentity, normalizeRuntimeErrorDetails, requireAgentCliRuntimeAdapter, runRealAgent, type ContextState, type RealAgentResult } from "@deepsonar/runtime-sandbox";
-import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "@deepsonar/shared-types";
+import { ControlEventEnvelope, EmitFactDirectPayload, EventEnvelope, type EventEnvelopeInput, FindingPayload, HumanPayload, ProgressPayload, AckHumanMessagePayload, allowedPlatformTools, CAPABILITY_DISCOVERY_TOOLS_LIST, type PlatformToolName, type VerifyVerdict, isSafeWorkspacePayloadFile, WORKSPACE_PAYLOAD_FILE_MAX_BYTES, TASK_KNOWLEDGE_SUGGESTION_OPERATION, rejectNonCurrentAgentCli } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import {
   compactPromptForContextWindowRetry,
@@ -687,6 +687,8 @@ export async function executeReal(
   const disabledControlToolNames = allowedControlToolNames.filter((name) => !controlToolNames.includes(name));
   const platformOperations = frozenPlatformOperations(controlToolNames);
   const cliName = snapshot.agent_cli;
+  const rejectedCli = rejectNonCurrentAgentCli(cliName);
+  if (rejectedCli) throw new Error(`job ${jobId}: ${rejectedCli}`);
   const provider = cliName as "pi" | "dsh";
   const adapterCapabilities = snapshot.agent_runtime?.capabilities;
   const platformApiEnabled = adapterCapabilities?.platformControlApi === true && platformOperations.length > 0;

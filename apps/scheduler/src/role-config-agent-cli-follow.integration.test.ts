@@ -80,7 +80,7 @@ if (!testDatabaseUrl) {
           )`;
         return id;
       };
-      const anthropicId = await insertCredential("follow-anthropic", "anthropic", "claude-code");
+      const anthropicId = await insertCredential("follow-anthropic", "anthropic", "dsh");
       const openaiId = await insertCredential("reject-openai", "openai", "codex");
 
       type InjectResponse = { statusCode: number; payload: string };
@@ -112,14 +112,17 @@ if (!testDatabaseUrl) {
       const projectPatch = await app.inject({ method: "PATCH", url: `/role-configs/${savedBody.id}/agent-cli`, payload: { agent_cli: "pi" } });
       assert.equal(projectPatch.statusCode, 400, projectPatch.payload);
       assert.equal(projectPatch.json().error_code, "PROJECT_ROLE_IDENTITY_FORBIDDEN");
-      const globalSave = await app.inject({ method: "PUT", url: `/role-configs/global/${roleId}`, payload: { agent_cli: "claude-code" } });
+      const retiredSave = await app.inject({ method: "PUT", url: `/role-configs/global/${roleId}`, payload: { agent_cli: "claude-code" } });
+      assert.equal(retiredSave.statusCode, 400, retiredSave.payload);
+      assert.match(retiredSave.payload, /不再支持新配置/);
+      const globalSave = await app.inject({ method: "PUT", url: `/role-configs/global/${roleId}`, payload: { agent_cli: "dsh" } });
       assert.equal(globalSave.statusCode, 200, globalSave.payload);
-      assert.equal(globalSave.json().agent_cli, "claude-code", "explicit Claude preference is distinct from seed NULL");
+      assert.equal(globalSave.json().agent_cli, "dsh", "explicit DSH preference is distinct from seed NULL");
       const clear = await app.inject({ method: "PATCH", url: `/role-configs/${globalSave.json().id}/agent-cli`, payload: { agent_cli: null } });
       assert.equal(clear.statusCode, 200, clear.payload);
       assert.equal(clear.json().agent_cli, null);
       const [credStill] = await sql`SELECT agent_cli FROM credentials WHERE id = ${anthropicId}`;
-      assert.equal(credStill.agent_cli, "claude-code", "RoleConfig writes must not rewrite Credential.agent_cli");
+      assert.equal(credStill.agent_cli, "dsh", "RoleConfig writes must not rewrite Credential.agent_cli");
 
       // #1219 迁移窗口：已保存配置里的旧工具键在保存时归一化成新键，
       // 否则升级后编辑页改一项无关设置既可能存不下来，也可能把原先关掉的读取重新打开。

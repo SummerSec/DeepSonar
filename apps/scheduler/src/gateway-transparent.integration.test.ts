@@ -212,7 +212,7 @@ test("transparent Gateway preserves admitted HTTP requests and responses", { ski
     const [boundCredential] = await sql`SELECT * FROM credentials WHERE id=${credentialId}`;
     const binding = freezeGatewayProviderBinding(boundCredential as never);
     await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec,lease_expires_at)
-      VALUES(${jobId},${projectId},'audit','running',${sql.json({ name: "audit", agent_cli: "claude-code", runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} }, upstream_model: "not-an-alias", credential_id: credentialId, credential_provider: "openai", settings_config_json: {}, gateway_provider_binding: binding })},
+      VALUES(${jobId},${projectId},'audit','running',${sql.json({ name: "audit", agent_cli: "pi", runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} }, upstream_model: "not-an-alias", credential_id: credentialId, credential_provider: "openai", settings_config_json: {}, gateway_provider_binding: binding })},
         now(),3600,now()+interval '1 hour')`;
     await sql.begin(tx => createAttempt(tx as unknown as typeof sql, jobId));
     const token = await gateway.mintJobToken({ jobId, projectId, credentialId, maxRequests: 0, maxTokens: 0 });
@@ -231,7 +231,7 @@ test("transparent Gateway preserves admitted HTTP requests and responses", { ski
         for (const fixture of anthropicUsageShapeCases()) {
           const shapeJobId = randomUUID();
           await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec,lease_expires_at)
-            VALUES(${shapeJobId},${projectId},'audit','running',${sql.json({ name: "audit", agent_cli: "claude-code",
+            VALUES(${shapeJobId},${projectId},'audit','running',${sql.json({ name: "audit", agent_cli: "pi",
               runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} },
               credential_id: shapeCredentialId, credential_provider: provider, settings_config_json: {},
               gateway_provider_binding: freezeGatewayProviderBinding(credential as never) })},now(),3600,now()+interval '1 hour')`;
@@ -666,7 +666,7 @@ test("transparent Gateway preserves admitted HTTP requests and responses", { ski
         await writeFile(modulePath, MODEL_REQUEST_POLICY_SOURCE);
         const { startModelRequestPolicy } = await import(pathToFileURL(modulePath).href);
         const fixtures = [
-          { cli: "claude-code", route: "/v1/messages", field: "max_tokens",
+          { cli: "pi", route: "/v1/messages", field: "max_tokens",
             body: { model: "fixture-model", max_tokens: 100, messages: [], extension: { preserve: true } } },
           { cli: "pi", route: "/v1/chat/completions", field: "max_tokens",
             body: { model: "fixture-model", max_tokens: 100, stream: true, stream_options: { future: "keep" },
@@ -745,7 +745,7 @@ test("transparent Gateway preserves admitted HTTP requests and responses", { ski
       assert.equal(repeated.status, 400, "Node header normalization must not hide conflicting duplicate authorization");
       const frozenJobId = randomUUID();
       await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec,lease_expires_at)
-        VALUES(${frozenJobId},${projectId},'audit','running',${sql.json({ agent_cli: "claude-code", runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} }, credential_id: credentialId,
+        VALUES(${frozenJobId},${projectId},'audit','running',${sql.json({ agent_cli: "pi", runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} }, credential_id: credentialId,
           credential_provider: "openai", settings_config_json: {}, gateway_provider_binding: binding,
           provider_model: { provider: "openai", cli_model_id: "allowed", upstream_model_id: "allowed", passthrough: false },
         })},now(),3600,now()+interval '1 hour')`;
@@ -778,7 +778,7 @@ test("transparent Gateway preserves admitted HTTP requests and responses", { ski
       const staleJobId = randomUUID();
       await sql`INSERT INTO jobs(id,project_id,type,status,agent_snapshot_json,started_at,timeout_sec)
         VALUES(${staleJobId},${projectId},'audit','running',${sql.json({
-          name: "audit", agent_cli: "claude-code", credential_id: credentialId, credential_provider: "openai",
+          name: "audit", agent_cli: "pi", credential_id: credentialId, credential_provider: "openai",
           gateway_provider_binding: binding,
           runtime_knobs: { job_token_max_requests: 0, stall_sec: 600, timeout_sec: 3600, provision_timeout_sec: 600, sources: {} },
         })},now(),3600)`;

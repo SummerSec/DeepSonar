@@ -21,7 +21,7 @@ function fixture(): PreflightSnapshot {
     global_settings: [{ id: "global", rules_json: {}, runtime_registry_channel: "github" }],
     projects: [{ id: projectId, config_json: { skill_source_allowlist_configured: true } }],
     agent_roles: [{ id: roleId, name: "audit", kind: "role", project_id: null }],
-    role_configs: [{ id: configId, role_id: roleId, project_id: null, agent_cli: "claude-code" }],
+    role_configs: [{ id: configId, role_id: roleId, project_id: null, agent_cli: "pi" }],
     role_config_files: [], runtime_images: [], runtime_image_versions: [], credentials: [],
   };
 }
@@ -60,7 +60,7 @@ function encryptedFixture(plaintext = "private-credential", key = Buffer.from("a
 test("offline defaults use the complete credential-first resolver and never mutate stored inputs", async () => {
   const snapshot = fixture(), id = "44444444-4444-4444-8444-444444444444";
   snapshot.environment.DEEPSONAR_MASTER_KEY = "a".repeat(64);
-  snapshot.credentials = [{id, kind: "llm_provider", provider: "anthropic", project_id: null, status: "active", agent_cli: "claude-code", public_metadata_json: {}, meta_json: {}, settings_config_json: {env: {ANTHROPIC_MODEL: "model"}}, ...encryptedFixture()}];
+  snapshot.credentials = [{id, kind: "llm_provider", provider: "anthropic", project_id: null, status: "active", agent_cli: "dsh", public_metadata_json: {}, meta_json: {}, settings_config_json: {config: "llm-pi-ai:\n  providers:\n    anthropic:\n      api: anthropic-messages\n      baseURL: https://api.anthropic.com\n      models:\n        - id: model\nagent-default-model:\n  provider: anthropic\n  model: model\n"}, ...encryptedFixture()}];
   snapshot.projects[0].config_json = {enabled_agent_clis: ["pi"], default_credential_id: id, default_model_ref: "model"};
   assert.ok((await validatePlatformUpgradeConfiguration(snapshot)).blocking_errors.some(error => error.code === "PROVIDER_CREDENTIAL_CLI_MISMATCH"));
   const cliMismatch = runCli(JSON.stringify(snapshot));
@@ -85,11 +85,11 @@ test("offline defaults use the complete credential-first resolver and never muta
 
 test("projects without an account or model default retain future Job selection, and default resolution stays scoped", async () => {
   const snapshot = fixture(); snapshot.environment.DEEPSONAR_MASTER_KEY = "a".repeat(64);
-  const credential = (id: string, extra = {}) => ({id, kind: "llm_provider", provider: "anthropic", project_id: null, status: "active", agent_cli: "claude-code", public_metadata_json: {}, meta_json: {}, settings_config_json: {env: {ANTHROPIC_MODEL: "model"}}, ...encryptedFixture(), ...extra});
+  const credential = (id: string, extra = {}) => ({id, kind: "llm_provider", provider: "anthropic", project_id: null, status: "active", agent_cli: "pi", public_metadata_json: {}, meta_json: {}, settings_config_json: {providers: {deepsonar: {models: [{id: "model"}]}}}, ...encryptedFixture(), ...extra});
   const first = "44444444-4444-4444-8444-444444444444", second = "55555555-5555-4555-8555-555555555555";
   assert.equal((await validatePlatformUpgradeConfiguration(snapshot)).ok, true);
   snapshot.credentials = [credential(first), credential(second)];
-  snapshot.projects[0].config_json = {enabled_credential_ids: [first, second], default_agent_cli: "claude-code"};
+  snapshot.projects[0].config_json = {enabled_credential_ids: [first, second], default_agent_cli: "pi"};
   assert.equal((await validatePlatformUpgradeConfiguration(snapshot)).ok, true);
   snapshot.projects[0].config_json = {};
   snapshot.role_configs[0].model = "model";
@@ -110,7 +110,7 @@ test("projects without an account or model default retain future Job selection, 
 
 test("offline GCM authenticates stored credentials without reporting key, plaintext or ciphertext", async () => {
   const snapshot = fixture(); snapshot.environment.DEEPSONAR_MASTER_KEY = "a".repeat(64);
-  snapshot.credentials = [{id: "44444444-4444-4444-8444-444444444444", kind: "llm_provider", provider: "anthropic", project_id: null, status: "disabled", agent_cli: "claude-code", public_metadata_json: {}, meta_json: {}, settings_config_json: {}, ...encryptedFixture()}];
+  snapshot.credentials = [{id: "44444444-4444-4444-8444-444444444444", kind: "llm_provider", provider: "anthropic", project_id: null, status: "disabled", agent_cli: "pi", public_metadata_json: {}, meta_json: {}, settings_config_json: {}, ...encryptedFixture()}];
   assert.equal((await validatePlatformUpgradeConfiguration(snapshot)).ok, true);
   for (const change of [{auth_tag: Buffer.alloc(16).toString("base64")}, {nonce: ""}, {ciphertext: "broken-private-value"}]) {
     const bad = structuredClone(snapshot); Object.assign(bad.credentials[0], change);
@@ -268,7 +268,7 @@ test("CLI ignores .env and inherited secrets; malformed JSON returns sanitized b
 
 test("offline validator leaves the entire input snapshot unchanged", () => {
   const snapshot = fixture();
-  snapshot.credentials = [{ id: "credential", kind: "llm_provider", provider: "anthropic", project_id: null, status: "active", agent_cli: "claude-code", public_metadata_json: {}, settings_config_json: { env: { ANTHROPIC_MODEL: "example-model" } }, meta_json: {} }];
+  snapshot.credentials = [{ id: "credential", kind: "llm_provider", provider: "anthropic", project_id: null, status: "active", agent_cli: "pi", public_metadata_json: {}, settings_config_json: { providers: { deepsonar: { models: [{ id: "example-model" }] } } }, meta_json: {} }];
   const before = structuredClone(snapshot);
   validatePlatformUpgradeSnapshot(snapshot);
   assert.deepEqual(snapshot, before);
@@ -328,7 +328,7 @@ test("credential-first defaults distinguish absent and empty allowlist and permi
   const id = "44444444-4444-4444-8444-444444444444";
   snapshot.environment.DEEPSONAR_MASTER_KEY = "a".repeat(64);
   snapshot.role_configs[0].agent_cli = null;
-  snapshot.credentials = [{ id, kind: "llm_provider", provider: "anthropic", project_id: null, status: "active", agent_cli: "claude-code", public_metadata_json: {}, settings_config_json: { env: { ANTHROPIC_MODEL: "example-model" } }, meta_json: {} }];
+  snapshot.credentials = [{ id, kind: "llm_provider", provider: "anthropic", project_id: null, status: "active", agent_cli: "dsh", public_metadata_json: {}, settings_config_json: { config: "llm-pi-ai:\n  providers:\n    anthropic:\n      api: anthropic-messages\n      baseURL: https://api.anthropic.com\n      models:\n        - id: example-model\nagent-default-model:\n  provider: anthropic\n  model: example-model\n" }, meta_json: {} }];
   const settings = {default_credential_id: id, default_agent_cli: "pi", default_model_ref: "example-model"};
   snapshot.projects[0].config_json = settings;
   assert.deepEqual(codes(snapshot), []);
@@ -338,10 +338,10 @@ test("credential-first defaults distinguish absent and empty allowlist and permi
   assert.ok(codes(snapshot).includes("PROJECT_CREDENTIAL_UNAVAILABLE"));
 });
 
-test("preflight uses canonical Pi route and Claude selector model resolution", () => {
+test("preflight uses canonical Pi route and DSH model resolution", () => {
   for (const [agent_cli, settings_config_json, model] of [
     ["pi", { providers: { deepsonar: { models: [{ id: "example-model" }] } } }, "deepsonar/example-model"],
-    ["claude-code", { env: { ANTHROPIC_MODEL: "other-model", ANTHROPIC_DEFAULT_SONNET_MODEL: "example-model" } }, "sonnet"],
+    ["dsh", { config: "llm-pi-ai:\n  providers:\n    anthropic:\n      api: anthropic-messages\n      baseURL: https://api.anthropic.com\n      models:\n        - id: example-model\nagent-default-model:\n  provider: anthropic\n  model: example-model\n" }, "example-model"],
   ] as const) {
     const snapshot = fixture(); const id = "44444444-4444-4444-8444-444444444444";
     snapshot.environment.DEEPSONAR_MASTER_KEY = "a".repeat(64);

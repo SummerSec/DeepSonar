@@ -216,7 +216,7 @@ if (!testDatabaseUrl) {
         'active', 'dsh', ${sql.json(settings as never)})`;
       await sql`
         UPDATE projects SET config_json = config_json || ${sql.json({
-          enabled_agent_clis: ["claude-code", "pi", "dsh"],
+          enabled_agent_clis: ["pi", "dsh"],
           default_agent_cli: "dsh",
         })}
         WHERE id = ${projectId}`;

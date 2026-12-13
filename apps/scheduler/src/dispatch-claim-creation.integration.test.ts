@@ -23,7 +23,7 @@ if (testDatabaseUrl) {
     const canvasId = `claim-creation-${randomUUID()}`;
     const credentialId = randomUUID();
     const snapshot = {
-      agent_cli: "claude-code",
+      agent_cli: "pi",
       credential_provider: "anthropic",
       credential_id: credentialId,
       model: "claim-creation-test-model",
@@ -49,7 +49,7 @@ if (testDatabaseUrl) {
         VALUES (${canvasId}, ${projectId}, '并发建单', '{}'::jsonb)`;
       await sql`UPDATE global_settings SET rules_json = ${sql.json({
         maxGlobalJobs: 4, maxJobsPerProject: 4, maxConcurrentProvisioning: 4,
-        maxConcurrentByAgentCli: { "claude-code": 4 },
+        maxConcurrentByAgentCli: { pi: 4 },
       } as never)}, updated_at = now() WHERE id = 'global'`;
 
       const pendingId = await insertJob();

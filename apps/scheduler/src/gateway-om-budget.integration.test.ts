@@ -671,7 +671,7 @@ test("OM Gateway enforces frozen workload quotas and durable attribution over of
     }
     const unlimitedOm = makeSnapshot(credentialId, { totalRequests: 0, backgroundMaxTokens: 0 });
     for (const [label, snapshot] of [
-      ["explicit zero ordinary", { ...unlimitedOm, agent_cli: "claude-code", pi_extensions: [] }],
+      ["explicit zero ordinary", { ...unlimitedOm, agent_cli: "dsh", pi_extensions: [] }],
       ["Pi empty extensions", { ...unlimitedOm, pi_extensions: [] }],
       ["unlimited OM without request_budget", unlimitedOm],
     ] as const) {

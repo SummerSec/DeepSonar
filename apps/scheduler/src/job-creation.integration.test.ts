@@ -85,7 +85,7 @@ test("trial creation strips answer and external capability channels without gran
     assert.deepEqual(actual.runtime_profile.extensions, []);
     assert.ok(!JSON.stringify(actual.config_files).includes("private"));
     assert.ok(!JSON.stringify(actual.settings_config_json).includes("hooks"));
-    assert.ok(JSON.stringify(actual.config_files).includes("ANTHROPIC_MODEL"), "provider connection materialization is retained");
+    assert.ok(JSON.stringify(actual.config_files).includes("anthropic-messages"), "provider connection materialization is retained");
     assert.equal(actual.instructions_markdown, null);
     assert.deepEqual(actual.platform_tools, ["mark_job_done", "read_knowledge_input", "publish_shared_asset"]);
     assert.deepEqual(actual.job_skill_catalog.sources, []);
