@@ -85,6 +85,8 @@ test("semantic clusters fold >4 low-priority siblings while keeping critical, hi
   const projected = buildClusterProjection({
     nodes,
     edges,
+    graphNodes: nodes,
+    graphEdges: edges,
     enabled: true,
     expandedClusterIds: new Set(),
   });
@@ -108,6 +110,8 @@ test("semantic clusters fold >4 low-priority siblings while keeping critical, hi
   const expanded = buildClusterProjection({
     nodes,
     edges,
+    graphNodes: nodes,
+    graphEdges: edges,
     enabled: true,
     expandedClusterIds: new Set([cluster.id]),
   });
@@ -131,11 +135,94 @@ test("semantic clusters keep any branch visible if its exclusive descendant is r
   const projected = buildClusterProjection({
     nodes,
     edges,
+    graphNodes: nodes,
+    graphEdges: edges,
     enabled: true,
     expandedClusterIds: new Set(),
   });
   assert.equal(projected.clusters.length, 0);
   assert.equal(projected.nodes.some((n) => n.id === runningVerify.id), true);
+});
+
+test("semantic clusters evaluate protection and shared edges on the complete loaded graph even when truncated", () => {
+  const root = makeNode("root", "root");
+  const hub = makeNode("hub", "job", { status: "running", body_json: { type: "hub_reason" } });
+  const truncatedOtherParent = makeNode("other-hidden", "intent");
+  const intents = Array.from({ length: 8 }, (_, i) => makeNode(`intent-${i}`, "intent"));
+  const hiddenCrit = makeNode("hidden-crit", "finding", { body_json: { severity: "critical" } });
+  const hiddenNeedsHuman = makeNode("hidden-nh", "finding", { body_json: { severity: "low", verify_status: "needs_human" } });
+  const sharedChild = makeNode("shared-fact", "fact");
+  const safeHiddenChild = makeNode("safe-fact", "fact");
+
+  const fullNodes = [
+    root,
+    hub,
+    truncatedOtherParent,
+    ...intents,
+    hiddenCrit,
+    hiddenNeedsHuman,
+    sharedChild,
+    safeHiddenChild,
+  ];
+  const fullEdges = [
+    makeEdge("root", "hub", "child"),
+    makeEdge("root", truncatedOtherParent.id, "child"),
+    ...intents.map((item) => makeEdge("hub", item.id, "child")),
+    // intent-0 / intent-1 拥有位于截断线之外的高危/待人工后代
+    makeEdge("intent-0", hiddenCrit.id, "produces"),
+    makeEdge("intent-1", hiddenNeedsHuman.id, "produces"),
+    // intent-2 拥有被截断父节点共享的后代，且该共享边不在当前渲染子图中
+    makeEdge("intent-2", sharedChild.id, "produces"),
+    makeEdge(truncatedOtherParent.id, sharedChild.id, "produces"),
+    // intent-3 仅拥有低风险独占隐藏后代（仍可安全折拢）
+    makeEdge("intent-3", safeHiddenChild.id, "produces"),
+  ];
+
+  // 模拟深度/预算截断后的当前渲染子图：只保留 root、hub 与 8 个 intent，截掉所有 depth-4 与 other-hidden。
+  const renderedNodes = [root, hub, ...intents];
+  const renderedIds = new Set(renderedNodes.map((n) => n.id));
+  const renderedEdges = fullEdges.filter((e) => renderedIds.has(e.from_node_id) && renderedIds.has(e.to_node_id));
+
+  const projected = buildClusterProjection({
+    nodes: renderedNodes,
+    edges: renderedEdges,
+    graphNodes: fullNodes,
+    graphEdges: fullEdges,
+    enabled: true,
+    expandedClusterIds: new Set(),
+  });
+
+  const keptIds = new Set(projected.nodes.map((n) => n.id));
+  assert.equal(keptIds.has("intent-0"), true, "branch with truncated critical descendant must not fold");
+  assert.equal(keptIds.has("intent-1"), true, "branch with truncated needs_human descendant must not fold");
+  assert.equal(keptIds.has("intent-2"), true, "branch sharing a descendant with a truncated parent must not fold");
+  assert.equal(projected.clusters.length, 1);
+  assert.deepEqual(
+    projected.clusters[0]!.memberIds,
+    ["intent-3", "intent-4", "intent-5", "intent-6", "intent-7"],
+  );
+
+  // 信息不足时（graphComplete=false 或边指向未载入节点）必须保守不折拢。
+  const incomplete = buildClusterProjection({
+    nodes: renderedNodes,
+    edges: renderedEdges,
+    graphNodes: fullNodes,
+    graphEdges: fullEdges,
+    graphComplete: false,
+    enabled: true,
+    expandedClusterIds: new Set(),
+  });
+  assert.equal(incomplete.clusters.length, 0);
+
+  const dangling = buildClusterProjection({
+    nodes: renderedNodes,
+    edges: renderedEdges,
+    graphNodes: fullNodes,
+    graphEdges: [...fullEdges, makeEdge("intent-3", "unloaded-node-999", "produces")],
+    enabled: true,
+    expandedClusterIds: new Set(),
+  });
+  assert.equal(dangling.clusters.length, 0, "dangling edge to unloaded node leaves only 4 safe siblings, must not fold");
 });
 
 test("toFlow materializes cluster nodes and edges alongside real topology", () => {
@@ -145,6 +232,8 @@ test("toFlow materializes cluster nodes and edges alongside real topology", () =
   const projected = buildClusterProjection({
     nodes: [intent, ...lows],
     edges,
+    graphNodes: [intent, ...lows],
+    graphEdges: edges,
     enabled: true,
     expandedClusterIds: new Set(),
   });

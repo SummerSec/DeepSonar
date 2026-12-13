@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CanvasData } from "../api";
 import {
-  budgetAfterNodeExpand,
   buildOutgoing,
   childLimitFor,
   CHILD_REVEAL_STEP,
@@ -10,6 +9,7 @@ import {
   computeVisibleIds,
   DEFAULT_MAX_DEPTH,
   DEFAULT_VISIBLE_NODE_BUDGET,
+  effectiveVisibleNodeBudget,
   MAX_RENDERED_NODES,
   maxDepthOf,
   nextVisibleNodeBudget,
@@ -71,36 +71,31 @@ export function useCanvasProjectionState(data: CanvasData | null) {
   const graphMaxDepth = useMemo(() => maxDepthOf(depths), [depths]);
   const effectiveMaxDepth = Math.min(maxDepth, graphMaxDepth);
 
-  const childExtraRef = useRef(childExtra);
-  childExtraRef.current = childExtra;
-  const outgoingRef = useRef(outgoing);
-  outgoingRef.current = outgoing;
+  const depthsRef = useRef(depths);
+  depthsRef.current = depths;
+  const effectiveMaxDepthRef = useRef(effectiveMaxDepth);
+  effectiveMaxDepthRef.current = effectiveMaxDepth;
 
   const expandNode = useCallback((id: string) => {
-    setExpandedIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
+    const depth = depthsRef.current.get(id) ?? 1;
     setCollapsedIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
       next.delete(id);
       return next;
     });
-    setVisibleNodeBudget((current) =>
-      budgetAfterNodeExpand(current, outgoingRef.current, id, childExtraRef.current),
-    );
+    if (depth >= effectiveMaxDepthRef.current) {
+      setExpandedIds((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.add(id);
+        return next;
+      });
+    }
   }, []);
 
   const collapseNode = useCallback((id: string) => {
-    setCollapsedIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
+    const depth = depthsRef.current.get(id) ?? 1;
     setExpandedIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
@@ -113,6 +108,14 @@ export function useCanvasProjectionState(data: CanvasData | null) {
       next.delete(id);
       return next;
     });
+    if (depth < effectiveMaxDepthRef.current) {
+      setCollapsedIds((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.add(id);
+        return next;
+      });
+    }
   }, []);
 
   const revealMoreChildren = useCallback((id: string) => {
@@ -133,7 +136,6 @@ export function useCanvasProjectionState(data: CanvasData | null) {
       next.add(id);
       return next;
     });
-    setVisibleNodeBudget((current) => Math.min(MAX_RENDERED_NODES, current + CHILD_REVEAL_STEP));
   }, []);
 
   const expandCluster = useCallback((clusterId: string) => {
@@ -210,6 +212,22 @@ export function useCanvasProjectionState(data: CanvasData | null) {
     [childExtra, expandedIds, outgoing],
   );
 
+  const effectiveVisibleBudget = useMemo(
+    () =>
+      fullProjectionRequested
+        ? MAX_RENDERED_NODES
+        : effectiveVisibleNodeBudget(
+            visibleNodeBudget,
+            expandedIds,
+            layeredVisible,
+            depths,
+            effectiveMaxDepth,
+            outgoing,
+            childExtra,
+          ),
+    [childExtra, depths, effectiveMaxDepth, expandedIds, fullProjectionRequested, layeredVisible, outgoing, visibleNodeBudget],
+  );
+
   const revealMoreProjection = useCallback(() => {
     setVisibleNodeBudget((current) => nextVisibleNodeBudget(current, layeredVisible.size));
   }, [layeredVisible.size]);
@@ -233,6 +251,7 @@ export function useCanvasProjectionState(data: CanvasData | null) {
     setMaxDepth,
     blurMaxDepth,
     visibleNodeBudget,
+    effectiveVisibleBudget,
     fullProjectionRequested,
     expandedIds,
     collapsedIds,

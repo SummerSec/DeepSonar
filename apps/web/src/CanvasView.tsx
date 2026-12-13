@@ -15,7 +15,7 @@ import "@xyflow/react/dist/style.css";
 import "./canvas-motion.css";
 import type { CanvasData, CanvasNode, FindingTrace } from "./api";
 import { deriveCanvasBroadcasts, visibleBroadcastOverlayEdges } from "./canvas-broadcasts";
-import { capRenderedIds, MAX_RENDERED_NODES } from "./graph-depth";
+import { capRenderedIds } from "./graph-depth";
 import { canvasEdgeTypes, ORTHOGONAL_EDGE_TYPE } from "./orthogonal-edge";
 import { JobDetailPanel } from "./JobDetailPanel";
 import { nodeTypes } from "./nodes";
@@ -182,7 +182,7 @@ export function CanvasView({
         projection.layeredVisible,
         data.nodes,
         projection.depths,
-        projection.fullProjectionRequested ? MAX_RENDERED_NODES : projection.visibleNodeBudget,
+        projection.effectiveVisibleBudget,
         projection.expandedPriorityIds,
       );
       return {
@@ -211,10 +211,9 @@ export function CanvasView({
     matchedIds.length,
     projection.depthReachable,
     projection.depths,
+    projection.effectiveVisibleBudget,
     projection.expandedPriorityIds,
-    projection.fullProjectionRequested,
     projection.layeredVisible,
-    projection.visibleNodeBudget,
     query,
     roleFilter,
     severityFilter,
@@ -263,12 +262,16 @@ export function CanvasView({
       buildClusterProjection({
         nodes: rawVisibleNodes,
         edges: visibleTopology,
+        graphNodes: data?.nodes ?? [],
+        graphEdges: data?.edges ?? [],
+        graphComplete: Boolean(data),
         enabled: !isolateFilterActive && !(traceActive && traceMode === "hide") && !projection.fullProjectionRequested,
         expandedClusterIds: projection.expandedClusterIds,
         pinnedIds: clusterPinnedIds,
       }),
     [
       clusterPinnedIds,
+      data,
       isolateFilterActive,
       projection.expandedClusterIds,
       projection.fullProjectionRequested,
