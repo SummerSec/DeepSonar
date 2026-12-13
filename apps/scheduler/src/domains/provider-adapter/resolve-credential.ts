@@ -10,7 +10,7 @@ import type { ProjectAgentAllowlist } from "../project-agent-allowlist/policy.js
 import { readCredentialCapacities, type CredentialCapacity } from "./credential-capacity.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { bareUpstreamModelId, ModelCatalogMismatchError } from "../../provider-effective-model.js";
-import { resolveCredentialSelectableModels, resolveEffectiveAgentCliForCredential } from "./unified-gateway.js";
+import { resolveCredentialSelectableModels } from "./unified-gateway.js";
 
 export type ResolveProviderCredentialInput = {
   db: RoleRuntimeSnapshotTransaction;
@@ -238,16 +238,37 @@ export async function resolveProviderCredentialForJob(
     });
   }
 
+  type CliMatchRow = {
+    id: string;
+    provider: string;
+    agent_cli: string | null;
+    public_metadata_json: unknown;
+    settings_config_json: unknown;
+    model_catalog_json: unknown;
+  };
   const explicitCli = input.agentCli?.trim() || null;
   const preferredCli = input.allowlist.default_agent_cli ?? (input.preferredAgentCli?.trim() || null);
-  const resolveCliForRow = (row: { provider: string; agent_cli: string | null }): CurrentAgentCli | null =>
-    resolveEffectiveAgentCliForCredential({
-      provider: row.provider,
-      credentialAgentCli: row.agent_cli,
-      enabledClis: input.allowlist.enabled_agent_clis,
-      explicitCli,
-      preferredCli,
-    });
+  const enabledCompatibleClisForRow = (row: { provider: string; agent_cli: string | null }): CurrentAgentCli[] =>
+    compatibleAgentClisForCredential(row.provider, row.agent_cli)
+      .filter((cli) => input.allowlist.enabled_agent_clis.includes(cli));
+  const matchingClisForRow = (row: CliMatchRow): CurrentAgentCli[] => {
+    const compatible = enabledCompatibleClisForRow(row);
+    if (explicitCli) {
+      if (!isCurrentAgentCli(explicitCli) || !compatible.includes(explicitCli)) return [];
+      return modelMatches(row, explicitCli, modelNeed, allowPassthrough) ? [explicitCli] : [];
+    }
+    return compatible.filter((cli) => modelMatches(row, cli, modelNeed, allowPassthrough));
+  };
+  const orderedClisForRow = (row: CliMatchRow): CurrentAgentCli[] => {
+    const matched = matchingClisForRow(row);
+    if (!preferredCli || !isCurrentAgentCli(preferredCli) || !matched.includes(preferredCli)) {
+      return matched;
+    }
+    return [preferredCli, ...matched.filter((cli) => cli !== preferredCli)];
+  };
+  const chosenCliByRow = new Map<string, CurrentAgentCli>();
+  const resolveCliForRow = (row: CliMatchRow): CurrentAgentCli | null =>
+    chosenCliByRow.get(row.id) ?? orderedClisForRow(row)[0] ?? null;
 
   // #1554: CLI-agnostic credentials (`agent_cli = null`) pass CLI filter and are checked by protocol compatibility below;
   // an explicit `agent_cli` pin remains respected and fail-closed when invalid/retired or disabled in project allowlist.
@@ -296,9 +317,17 @@ export async function resolveProviderCredentialForJob(
   }
 
   let pool = protocolCompatible.filter((row) => {
-    const effectiveCli = resolveCliForRow(row)
-      ?? compatibleAgentClisForCredential(row.provider, row.agent_cli).find((cli) => input.allowlist.enabled_agent_clis.includes(cli));
-    return Boolean(effectiveCli && modelMatches(row, effectiveCli, modelNeed, allowPassthrough));
+    const effectiveCli = resolveCliForRow(row);
+    if (effectiveCli) return true;
+    // Preserve `provider_credential_cli_mismatch` when an explicit CLI conflicts with a
+    // pinned credential whose own pinned CLI does satisfy the requested model.
+    if (explicitCli) {
+      const compatible = enabledCompatibleClisForRow(row);
+      if (!isCurrentAgentCli(explicitCli) || !compatible.includes(explicitCli)) {
+        return compatible.some((cli) => modelMatches(row, cli, modelNeed, allowPassthrough));
+      }
+    }
+    return false;
   });
   if (pool.length === 0) {
     throwResolve("provider_credential_no_match", {
@@ -307,15 +336,19 @@ export async function resolveProviderCredentialForJob(
       expected: {
         kind: "project_authorized_model",
         model_ref: modelNeed,
-        sample: [...new Set(protocolCompatible.flatMap((row) =>
-          resolveCredentialSelectableModels({
+        sample: [...new Set(protocolCompatible.flatMap((row) => {
+          const sampleClis = explicitCli
+            ? (isCurrentAgentCli(explicitCli) ? [explicitCli] : [])
+            : enabledCompatibleClisForRow(row);
+          return sampleClis.flatMap((cli) => resolveCredentialSelectableModels({
             provider: row.provider,
             agentCli: row.agent_cli,
-            effectiveAgentCli: resolveCliForRow(row) ?? undefined,
+            effectiveAgentCli: cli,
             publicMetadata: row.public_metadata_json,
             settingsConfig: row.settings_config_json,
             modelCatalog: row.model_catalog_json,
-          })))].slice(0, 12),
+          }));
+        }))].slice(0, 12),
       },
       observed: { match_count: 0 },
       next_action: "enable_healthy_provider_credential_or_relax_model_requirements",
@@ -360,17 +393,33 @@ export async function resolveProviderCredentialForJob(
   const modelErrors = new Map<string, ModelCatalogMismatchError>();
   if (input.selectModel) {
     for (const row of pool) {
-      try {
-        selectedModels.set(row.id, input.selectModel({ ...row, resolved_agent_cli: resolveCliForRow(row) ?? undefined }));
-      } catch (error) {
-        if (!(error instanceof ModelCatalogMismatchError)) throw error;
-        modelErrors.set(row.id, error);
+      const candidateClis = orderedClisForRow(row);
+      let firstError: ModelCatalogMismatchError | null = null;
+      let matched = false;
+      for (const cli of candidateClis) {
+        try {
+          selectedModels.set(row.id, input.selectModel({ ...row, resolved_agent_cli: cli }));
+          chosenCliByRow.set(row.id, cli);
+          matched = true;
+          break;
+        } catch (error) {
+          if (!(error instanceof ModelCatalogMismatchError)) throw error;
+          if (!firstError) firstError = error;
+        }
       }
+      if (!matched && firstError) modelErrors.set(row.id, firstError);
     }
     const frozenModelError = modelErrors.get(input.existingCredentialId ?? "");
     if (frozenModelError) throw frozenModelError;
     pool = pool.filter(row => !modelErrors.has(row.id));
     if (pool.length === 0) throw modelErrors.values().next().value!;
+    if (!explicitCli && preferredCli) {
+      const resolvedClis = new Set(pool.map((row) => resolveCliForRow(row)).filter(Boolean));
+      if (resolvedClis.size > 1) {
+        const preferred = pool.filter((row) => resolveCliForRow(row) === preferredCli);
+        if (preferred.length > 0) pool = preferred;
+      }
+    }
   }
   const defaultId = input.allowlist.default_credential_id;
   const preferred = pool.find(row => row.id === defaultId);

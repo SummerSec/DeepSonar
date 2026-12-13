@@ -713,4 +713,48 @@ test("#1598 resolver checks effectiveCli against auto-discovered mixed structure
       assert.equal(matched?.resolved_agent_cli, cli);
     }
   }
+
+  // Default CLI preference is only a tie-breaker, never a hard constraint:
+  // when project enables Pi/DSH and prefers DSH without explicit agentCli, a Pi-only mixed model
+  // resolves to Pi on the same shared credential (keeping the requested model unchanged), while
+  // explicit agentCli="dsh" still rejects, and models compatible with both still tie-break to DSH.
+  const dshPreferredAllowlist = {
+    ...allowlist,
+    default_agent_cli: "dsh" as const,
+  };
+  const autoPiFallback = await resolveProviderCredentialForJob({
+    db: fakeDb,
+    projectId: "22222222-2222-4222-8222-222222222222",
+    allowlist: dshPreferredAllowlist,
+    provider: "openai",
+    modelRef: "m-mixed-pi-only",
+  });
+  assert.equal(autoPiFallback?.id, sharedCredId);
+  assert.equal(autoPiFallback?.resolved_agent_cli, "pi");
+
+  const tieBreakToDsh = await resolveProviderCredentialForJob({
+    db: fakeDb,
+    projectId: "22222222-2222-4222-8222-222222222222",
+    allowlist: dshPreferredAllowlist,
+    provider: "openai",
+    modelRef: "m-legacy-string",
+  });
+  assert.equal(tieBreakToDsh?.id, sharedCredId);
+  assert.equal(tieBreakToDsh?.resolved_agent_cli, "dsh");
+
+  await assert.rejects(
+    resolveProviderCredentialForJob({
+      db: fakeDb,
+      projectId: "22222222-2222-4222-8222-222222222222",
+      allowlist: dshPreferredAllowlist,
+      provider: "openai",
+      agentCli: "dsh",
+      modelRef: "m-mixed-pi-only",
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderCredentialResolveError);
+      assert.equal(error.code, "provider_credential_no_match");
+      return true;
+    },
+  );
 });
