@@ -165,6 +165,7 @@ export interface TrafficQueryParams {
   negative_search?: boolean;
   from?: string;
   to?: string;
+  sort_dir?: "asc" | "desc";
   limit?: number;
   offset?: number;
 }

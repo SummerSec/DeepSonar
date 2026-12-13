@@ -189,7 +189,11 @@ test("inline traffic detail expands directly below the activated row, keeps focu
 
   const original = { list: trafficAuditApi.list, detail: trafficAuditApi.detail, raw: trafficAuditApi.raw };
   let resolveDetail!: (rec: TrafficEvidenceRecord) => void;
-  trafficAuditApi.list = async () => listResponse;
+  const listCalls: Array<Record<string, unknown>> = [];
+  trafficAuditApi.list = async (_scope, _ids, params) => {
+    listCalls.push((params ?? {}) as Record<string, unknown>);
+    return listResponse;
+  };
   trafficAuditApi.detail = (id) => {
     const rec = items.find((item) => item.id === id) ?? items[0];
     return new Promise((resolve) => {
@@ -220,6 +224,21 @@ test("inline traffic detail expands directly below the activated row, keeps focu
 
     const rowButtons = Array.from(container.querySelectorAll<HTMLButtonElement>("button.traffic-row-detail-btn"));
     assert.equal(rowButtons.length, 30, "every row exposes a real keyboard-operable detail trigger button");
+    // 0. Time column header exposes an accessible asc/desc sort toggle defaulting to desc
+    const sortBtn = container.querySelector<HTMLButtonElement>("th button.traffic-sort-btn");
+    assert.ok(sortBtn, "time column renders a sort button");
+    assert.equal(sortBtn.closest("th")?.getAttribute("aria-sort"), "descending");
+    assert.equal(listCalls.at(-1)?.sort_dir, "desc");
+    await act(async () => {
+      sortBtn.click();
+    });
+    assert.equal(sortBtn.closest("th")?.getAttribute("aria-sort"), "ascending");
+    assert.equal(listCalls.at(-1)?.sort_dir, "asc");
+    await act(async () => {
+      sortBtn.click();
+    });
+    assert.equal(sortBtn.closest("th")?.getAttribute("aria-sort"), "descending");
+    assert.equal(listCalls.at(-1)?.sort_dir, "desc");
     const firstBtn = rowButtons[0];
     const secondBtn = rowButtons[1];
     const firstRow = firstBtn.closest("tr")!;
@@ -317,7 +336,14 @@ test("inline traffic detail expands directly below the activated row, keeps focu
 
 test("inline traffic CSS constrains expanded row frame to visible container width and pins mobile actions", () => {
   const css = readFileSync(new URL("./traffic-audit.css", import.meta.url), "utf8");
+  const pane = readFileSync(new URL("./components/TrafficEvidenceDetailPane.tsx", import.meta.url), "utf8");
   assert.match(css, /\.traffic-table-wrap[\s\S]*container-type:\s*inline-size;/);
   assert.match(css, /\.traffic-detail-inline-frame[\s\S]*position:\s*sticky;[\s\S]*left:\s*0;[\s\S]*width:\s*100cqi;/);
   assert.match(css, /@media \(max-width: 960px\)[\s\S]*\.traffic-col-actions[\s\S]*position:\s*sticky;[\s\S]*right:\s*0;/);
+  assert.match(css, /\.traffic-payload-grid > \.traffic-payload-pane\s*\{[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+  assert.match(pane, /min-w-0 flex-1 break-all[\s\S]*reqPart\?\.url/);
+  assert.equal(
+    buildTrafficListEndpoint("global", {}, { sort_dir: "asc" }),
+    "/traffic-audit?sort_dir=asc",
+  );
 });
