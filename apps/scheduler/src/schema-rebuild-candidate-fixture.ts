@@ -32,6 +32,7 @@ const NEW_TABLES = [
   "workspace_snapshot_blobs",
   "canvas_workspace_snapshots",
   "job_workspace_snapshots",
+  "canvas_coverage_items",
 ];
 const CANDIDATE_INDEXES = ["project_finding_candidate_work_due", "project_finding_candidate_edges_right"];
 

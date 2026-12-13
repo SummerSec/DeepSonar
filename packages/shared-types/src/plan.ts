@@ -107,9 +107,21 @@ export const PlanTask = z
   .strict();
 export type PlanTask = z.infer<typeof PlanTask>;
 
+/** #1579 收敛模式：reachability（默认，达成目标即可停机）或 coverage（要求覆盖前沿清零）。 */
+export const PlanConvergenceMode = z.enum(["reachability", "coverage"]);
+export type PlanConvergenceMode = z.infer<typeof PlanConvergenceMode>;
+
+/** 解析 Plan 收敛模式：未显式声明时默认 reachability，避免普通任务增加必填项。 */
+export function resolvePlanConvergenceMode(
+  policy?: { convergence_mode?: PlanConvergenceMode } | null,
+): PlanConvergenceMode {
+  return policy?.convergence_mode ?? "reachability";
+}
+
 export const CompletionPolicy = z
   .object({
     mode: z.enum(["all_tasks", "any_blocking_resolved", "explicit_result"]),
+    convergence_mode: PlanConvergenceMode.optional(),
     description: z.string().min(8).max(4_000).regex(/\S/),
     required_outputs: z.array(z.string().min(1).max(500).regex(/\S/)).max(32).default([]),
   })

@@ -25,6 +25,7 @@ import {
   normalizeCanvasSourceRole,
   planObjectiveReadHandle,
   projectVerifyFinding,
+  projectedFactPreconditions,
   projectedQuantities,
   serializeFindingStatusIndex,
   short,
@@ -468,6 +469,7 @@ export function projectNodeBody(
       summary: short(body.description ?? body.summary ?? finding?.summary, 420),
       location: short(body.location ?? finding?.location, 140),
       ...(projectedQuantities(body) ? { quantities: projectedQuantities(body) } : {}),
+      ...(projectedFactPreconditions(body) ? { preconditions: projectedFactPreconditions(body) } : {}),
       ...(projectCompletionRecovery(body.recovery) ? { recovery: projectCompletionRecovery(body.recovery) } : {}),
       ...(finding
         ? {

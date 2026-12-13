@@ -71,6 +71,7 @@ GET /canvases/:id
 GET /canvases/:id/broadcasts
 GET /canvases/:id/messages
 GET /canvases/:id/convergence
+GET /canvases/:id/coverage
 GET /control/v1/jobs/:jobId/capabilities
 GET /control/v1/jobs/:jobId/agent/capabilities_list
 GET /control/v1/jobs/:jobId/openapi.json
@@ -359,6 +360,7 @@ GET /auth/status
 GET /canvases/{id}
 GET /canvases/{id}/broadcasts
 GET /canvases/{id}/convergence
+GET /canvases/{id}/coverage
 GET /canvases/{id}/delta
 GET /canvases/{id}/facts
 GET /canvases/{id}/facts/summary

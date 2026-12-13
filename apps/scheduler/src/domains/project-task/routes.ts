@@ -190,6 +190,8 @@ async function canvasKnowledgeRetention(tx: any, canvasId: string): Promise<Reco
 }
 
 async function wipeCanvasRuntimeData(tx: any, canvasId: string): Promise<void> {
+  // #1579: 覆盖前沿属于当前画布运行态视图；在清除节点与 Job 前同事务清空，避免旧状态失去引用后残留在重跑视图中。
+  await tx`DELETE FROM canvas_coverage_items WHERE canvas_id = ${canvasId}`;
   await tx`UPDATE canvas_nodes SET job_id = NULL WHERE canvas_id = ${canvasId}`;
   await tx`DELETE FROM canvas_edges WHERE canvas_id = ${canvasId}`;
   await tx`DELETE FROM canvas_nodes WHERE canvas_id = ${canvasId}`;
@@ -1317,7 +1319,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
 
   /**
    * 重试任务 = 清空本画布历史后从意图重新执行。
-   * 保留 canvas 行与 target_json（任务意图）；删除 jobs/nodes/edges/findings/events/reports。
+   * 保留 canvas 行与 target_json（任务意图）；删除 jobs/nodes/edges/findings/events/reports/canvas_coverage_items。
    */
   app.post("/tasks/:canvasId/retry", async (req, reply) => {
     const { canvasId } = req.params as { canvasId: string };

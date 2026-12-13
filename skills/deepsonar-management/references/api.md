@@ -98,6 +98,7 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET | /canvases/:id | tasks:read | 画布节点/边；`canvas` 含任务执行控制投影 |
 | GET | /canvases/:id/summary | tasks:read | 画布摘要 |
 | GET | /canvases/:id/delta | tasks:read | `?since=` 增量图数据 |
+| GET | /canvases/:id/coverage | tasks:read | 分页查询画布覆盖前沿定列条目与五态统计（`status`/`surface_kind`/`limit`/`offset`）；仅作覆盖视图，不替代 Verify 与 goal_review |
 | GET | /canvases/:id/nodes/:nodeId | tasks:read | 节点详情 |
 | GET | /canvases/:id/facts | tasks:read | Fact keyset 分页；支持 `after/limit`，`verification_status/evidence_kind/finding_id/job_id` 接受逗号分隔多值并按同维度 OR |
 | GET | /canvases/:id/facts/summary | tasks:read | 任务级 Fact 只读聚合统计：返回 `canvas_id`、`total`、`verification_status` 计数、canonical Finding 同时含 supports/refutes 的 `conflict_count` 与 `latest_updated_at`，不受 50 条分页或列表筛选影响 |

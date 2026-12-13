@@ -1656,6 +1656,7 @@ export function createEventIngestionSideEffectApplication(
         description?: string;
         quantities?: FactPayload["quantities"];
         verification?: VerificationEvidence;
+        preconditions?: FactPayload["preconditions"];
         artifact?: FactPayload["artifact"];
       };
       if (!p.description) return;
@@ -1687,7 +1688,7 @@ export function createEventIngestionSideEffectApplication(
       const review = p.artifact?.goal_review ? await prepareTaskGoalReview(tx, job, services.attemptId ?? null, p.artifact.goal_review) : undefined;
       if (review?.duplicate) return;
       const document = factProposalToArtifact({ title: p.title ?? p.description.slice(0, 60), description: p.description,
-        quantities: p.quantities, verification: p.verification, artifact: p.artifact });
+        quantities: p.quantities, verification: p.verification, preconditions: p.preconditions, artifact: p.artifact });
       if (review) {
         document.kind = "task.goal_evaluation";
         document.extensions.task_goal_review = { ...review.extension };
@@ -1720,6 +1721,7 @@ export function createEventIngestionSideEffectApplication(
           ...(review ? { goal_review: p.artifact?.goal_review } : {}),
           ...(taskResult ? { task_result: taskResult.extension } : {}),
           ...(p.quantities && p.quantities.length > 0 ? { quantities: p.quantities } : {}),
+          ...(p.preconditions ? { preconditions: p.preconditions } : {}),
         } as never,
         x: ((intentNode?.x as number) ?? 100) + 340,
         y: ((intentNode?.y as number) ?? 100) + count * 140,

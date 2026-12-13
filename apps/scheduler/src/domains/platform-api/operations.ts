@@ -117,6 +117,18 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
     readOnly: true,
     eventType: null,
   },
+  list_coverage_frontier: {
+    summary: "List the current Job canvas coverage frontier items",
+    description: "Return paginated coverage frontier items and five-state counts (untested, in_progress, tested, blocked, ruled_out) for this Job's frozen canvas. Supports optional status, surface_kind, limit, and offset filters; canvas_id and project_id are not accepted.",
+    readOnly: true,
+    eventType: null,
+  },
+  upsert_coverage_items: {
+    summary: "Register or transition coverage frontier items in the current canvas",
+    description: "Batch upsert up to 50 canonical coverage frontier items for this Job's canvas under row locks. Scheduler validates allowed status transitions and ensures any evidence_fact_id belongs to a Fact node in the same canvas; coverage frontier never replaces goal_review or independent Verify.",
+    readOnly: false,
+    eventType: "coverage",
+  },
   publish_shared_asset: {
     summary: "Publish a shared asset proposal",
     description: "Submit a shared asset proposal for Scheduler validation and persistence.",

@@ -12,12 +12,15 @@ import {
   buildCopyInsertSql,
   CATALOG_TABLES,
   intersectColumns,
+  OFFICIAL_SKILLS_CANONICAL_URL_PATTERN,
   officialCatalogBackfillSql,
+  officialSkillSourceIdentityBackfillSql,
   agentRoleDescriptionOverwriteSql,
   roleConfigBackfillSql,
   roleConfigModuleBackfillSql,
   topologicalCopyOrder,
 } from "./schema-rebuild.js";
+import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
 import { parseTableManifest, SCHEMA_FILE } from "./migration-runner.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
 
@@ -90,7 +93,7 @@ test("rebuild plan treats catalog tables as baseline-owned when source is empty"
      CREATE TABLE role_configs (id uuid);`,
   );
   assert.equal(manifest.has("schema_meta"), true);
-  assert.equal(SCHEMA_VERSION, 89);
+  assert.equal(SCHEMA_VERSION, 90);
 });
 
 test("role prompt backfill accepts LF and Windows CRLF baselines", async () => {
@@ -303,4 +306,35 @@ test("CI uses installed PG16 without apt and rejects mismatched clients", async 
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("#1569 official skill source backfill runs as one atomic DO block without extra COMMIT and matches canonical aliases", () => {
+  const sql = officialSkillSourceIdentityBackfillSql();
+  assert.match(sql, /^DO \$\$/);
+  assert.match(sql, /END \$\$;$/);
+  assert.doesNotMatch(sql, /\bCOMMIT\b/i, "must not issue standalone COMMIT outside baseline publication (#1002)");
+  assert.match(sql, new RegExp(`WHERE id = '${OFFICIAL_SKILL_SOURCE_ID}'`));
+  assert.match(sql, /AND repo_url = 'https:\/\/github\.com\/SummerSec\/DeepSonar-Skills\.git'/);
+  assert.match(sql, /RETURNING trust_status, enabled INTO legacy_trust, legacy_enabled;/);
+  assert.match(sql, /IF NOT FOUND THEN\s+RETURN;\s+END IF;/);
+  assert.match(sql, new RegExp(`WHERE s\\.id = '${DEEPSONAR_SKILLS_SOURCE_ID}'`));
+  assert.match(sql, /inherited_enabled := \(inherited_trust = 'trusted' AND legacy_enabled IS TRUE\);/);
+  assert.match(sql, /inherited_auto_update := CASE WHEN inherited_enabled THEN 'on' ELSE 'default' END;/);
+  assert.match(sql, /ON CONFLICT DO NOTHING\s+RETURNING id INTO inserted_id;/);
+  assert.match(sql, /IF inserted_id IS NOT NULL THEN/);
+  assert.match(sql, new RegExp(`SELECT project_id, '${DEEPSONAR_SKILLS_SOURCE_ID}', false`));
+  assert.match(sql, new RegExp(`WHERE skill_source_id = '${OFFICIAL_SKILL_SOURCE_ID}' AND enabled = false`));
+  assert.match(sql, /ON CONFLICT \(project_id, skill_source_id\) DO NOTHING;/);
+
+  const canonicalUrlRe = new RegExp(OFFICIAL_SKILLS_CANONICAL_URL_PATTERN);
+  const matchesAlias = (url: string) => canonicalUrlRe.test(url.trim().toLowerCase());
+  assert.equal(matchesAlias("https://github.com/SummerSec/DeepSonar-Skills.git"), true);
+  assert.equal(matchesAlias("https://GITHUB.COM/summersec/deepsonar-skills/"), true);
+  assert.equal(matchesAlias("https://github.com:443/SummerSec/DeepSonar-Skills"), true);
+  assert.equal(matchesAlias("  https://github.com:443/SummerSec/DeepSonar-Skills.git///  "), true);
+  assert.equal(matchesAlias("https://github.com/SummerSec/DeepSonar.git"), false);
+  assert.equal(matchesAlias("https://127.0.0.1/SummerSec/DeepSonar-Skills.git"), false);
+  assert.equal(matchesAlias("https://github.com/SummerSec/DeepSonar-Skills.git?x=1"), false);
+  assert.equal(matchesAlias("https://user@github.com/SummerSec/DeepSonar-Skills.git"), false);
+  assert.equal(matchesAlias("http://github.com/SummerSec/DeepSonar-Skills.git"), false);
 });

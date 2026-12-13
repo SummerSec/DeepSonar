@@ -401,3 +401,9 @@ Management API 的[单条效果结清接口](../../deploy/README.md#管理-api-�
 普通平台暂停仍允许入队；[维护升级](adr/0008-maintenance-candidate-upgrade.md)额外引入数据库身份隔离，按「只读核验 → 暂停/排空 → 旧身份 `NOLOGIN` 与会话清退 → 验证备份 → 候选重建 → preparing 服务与节点验证 → 激活」推进，不得以中止 Job 伪造排空。目标 preparing 状态关闭业务 HTTP/WebSocket 与后台任务，世代或版本不匹配时保持关闭，以数据库隔离保证旧节点无法写入。
 
 中断续做读取固定目标 journal，重复步骤前核对实际回执；激活前失败回源并保持暂停，激活成功或结果不明时禁止自动回切旧数据。维护状态机、宿主/受管 SSH 与显式恢复领取均已实现；schema 61 → 62 的 16 项 Compose 场景与独立知识后台停写场景已通过并清理，历史基线与隔离环境见[升级演练](../../deploy/UPGRADE_REHEARSAL.md)（不等同于 Windows Docker 全流程、断电或真实模型验证）。
+
+### 覆盖前沿收口与乐观锁联动（#1579）
+
+- **行锁状态迁移与跨画布校验**：工作角色通过受治理 Control API `upsert_coverage_items` 在当前 Canvas 登记与推进暴露面分母；Scheduler 按排序后的 `item_key` 逐条 `SELECT ... FOR UPDATE` 校验合法状态迁移并核对 `evidence_fact_id` 属于当前 Canvas 的 Fact 节点，同事务记录 `coverage` 语义事件。`verify` / `report` 系统角色禁止写入覆盖前沿。
+- **收口门与乐观锁**：仅当用户 CAS 锁定的 `PlanObjective.completion.convergence_mode === "coverage"` 且预算未耗尽时，`evaluateAnalysisCompleteGate` 在存在 `untested` / `in_progress` 条目时附加 `coverage_frontier_incomplete` 阻断并向 Hub 返回有界五态汇总 `RepairFeedback`；`reachability`（默认）不触发覆盖门阻断。`canvas_coverage_items` 关键列纳入 `hub_decision_revision` 摘要。覆盖前沿仅作辅助规划与收口视图，绝不替代 `goal_review` 与独立 `Verify` 硬门。
+- **重置与历史保留边界**：`canvas_coverage_items` 属于当前画布运行态视图，不纳入不可删治理留存；`POST /tasks/:canvasId/retry` 与硬删除调用 `wipeCanvasRuntimeData` 时在删除节点与 Job 前同事务清空本画布 `canvas_coverage_items`，防止断开 `evidence_fact_id`/`source_job_id`/`last_job_id` 引用的旧状态残留在新轮次视图中。重试前置拒绝或事务失败回滚时，旧覆盖条目及其节点/Job 引用保持完整。

@@ -31,6 +31,8 @@ export const CAPABILITY_TOKENS = [
   "validate_composition",
   "preview_materialization",
   "list_shared_assets",
+  "list_coverage_frontier",
+  "upsert_coverage_items",
   "publish_shared_asset",
   "publish_workspace_snapshot",
   "ack_human_message",
