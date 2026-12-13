@@ -1,44 +1,30 @@
 import type { CanvasEdge, CanvasNode } from "./api";
 import {
-  collectElkSectionPoints,
+  buildElkGraph,
+  extractElkLayoutEntries,
+  hydrateElkLayoutResult,
+  NODE_H,
+  NODE_W,
+  type ElkLayoutResult,
+  type ElkRawResult,
+} from "./canvas/elk-graph";
+import type { ElkWorkerRequest, ElkWorkerResponse } from "./canvas/elk-layout.worker";
+import {
   orthogonalBusPoints,
   simplifyPolyline,
   type LayoutPoint,
 } from "./edge-path";
 
-export type { LayoutPoint };
+export { NODE_H, NODE_W };
+export type { ElkLayoutResult, LayoutPoint };
 
 /**
  * elkjs 分层 DAG 自动布局（§8.3 Phase ③）：
  * 从 root 向右自由生长，层级由图的拓扑决定（不再是固定语义列）。
+ * 浏览器环境默认在单例 Web Worker 中执行，不阻塞主线程交互；无 Worker 环境回退单例主线程实例。
  * 调用方从布局约束中排除 fact/finding → root 的完成反馈边，避免展示回边扭曲主 DAG。
- * layoutNodes（固定列）保留为首帧占位，elk 算完即替换。
- *
- * 高度按实际卡片估算；间距必须覆盖渲染高度，否则会视觉重合。
- * 调用方应只传入当前展示子图（深度 + 筛选后）；集合变化时重算，自适应最优排布。
+ * layoutNodes（动态列宽兜底）保留为首帧占位与超大/失败回退，elk 算完即替换。
  */
-
-export const NODE_W = 280;
-
-/**
- * 节点高度估算（含类型徽章与展开按钮余量）。
- */
-export const NODE_H: Record<string, number> = {
-  root: 172,
-  job: 172,
-  intent: 180,
-  fact: 172,
-  finding: 172,
-  human: 172,
-  note: 164,
-  report: 172,
-  knowledge_closeout: 172,
-};
-
-export type ElkLayoutResult = {
-  positions: Map<string, LayoutPoint>;
-  edgePoints: Map<string, LayoutPoint[]>;
-};
 
 export function layoutConstraintEdges(
   edges: readonly CanvasEdge[],
@@ -48,73 +34,101 @@ export function layoutConstraintEdges(
   return edges.filter((edge) => !rootIds.has(edge.to_node_id));
 }
 
+type PendingElkRequest = {
+  resolve: (result: ElkLayoutResult) => void;
+  reject: (reason: Error) => void;
+};
+
+type MainThreadElk = {
+  layout: (graph: ReturnType<typeof buildElkGraph>) => Promise<unknown>;
+};
+
+let elkWorker: Worker | null = null;
+let elkWorkerDisabled = false;
+let elkWorkerSeq = 0;
+const pendingWorkerRequests = new Map<number, PendingElkRequest>();
+let mainThreadElkPromise: Promise<MainThreadElk> | null = null;
+
+function resetElkWorker(reason: Error): void {
+  if (elkWorker) {
+    elkWorker.terminate();
+    elkWorker = null;
+  }
+  for (const [, pending] of pendingWorkerRequests) {
+    pending.reject(reason);
+  }
+  pendingWorkerRequests.clear();
+}
+
+function getOrCreateElkWorker(): Worker | null {
+  if (elkWorkerDisabled || typeof Worker !== "function") return null;
+  if (elkWorker) return elkWorker;
+  try {
+    const worker = new Worker(new URL("./canvas/elk-layout.worker.ts", import.meta.url), {
+      type: "module",
+    });
+    worker.onmessage = (event: MessageEvent<ElkWorkerResponse>) => {
+      const payload = event.data;
+      const pending = pendingWorkerRequests.get(payload.id);
+      if (!pending) return;
+      pendingWorkerRequests.delete(payload.id);
+      if (payload.ok) {
+        pending.resolve(hydrateElkLayoutResult(payload.result));
+      } else {
+        pending.reject(new Error(payload.error));
+      }
+    };
+    worker.onerror = (event: ErrorEvent) => {
+      resetElkWorker(new Error(event.message || "ELK worker failed"));
+    };
+    elkWorker = worker;
+    return worker;
+  } catch {
+    elkWorkerDisabled = true;
+    return null;
+  }
+}
+
+async function runMainThreadElk(nodes: CanvasNode[], edges: CanvasEdge[]): Promise<ElkLayoutResult> {
+  const promise = mainThreadElkPromise ?? (
+    mainThreadElkPromise = import("elkjs/lib/elk.bundled.js").then(
+      ({ default: ELK }) => new ELK() as unknown as MainThreadElk,
+    )
+  );
+  const elk = await promise;
+  const res = (await elk.layout(buildElkGraph(nodes, edges))) as ElkRawResult;
+  return hydrateElkLayoutResult(extractElkLayoutEntries(res));
+}
+
 export async function elkLayout(
   nodes: CanvasNode[],
   edges: CanvasEdge[],
 ): Promise<ElkLayoutResult> {
-  // ELK 约 1.5 MB，仅在真正打开过程画布后异步加载，避免拖慢总览/项目/配置首屏。
-  const { default: ELK } = await import("elkjs/lib/elk.bundled.js");
-  const elk = new ELK();
-  // 节点少时略收紧间距，多时保持宽松，减少空洞与交叉。层间要留垂直总线。
-  const n = Math.max(nodes.length, 1);
-  const layerGap = n <= 6 ? "96" : n <= 20 ? "140" : "180";
-  const nodeGap = n <= 6 ? "56" : n <= 20 ? "72" : "88";
-  const res = await elk.layout({
-    id: "canvas",
-    layoutOptions: {
-      "elk.algorithm": "layered",
-      "elk.direction": "RIGHT",
-      "elk.layered.spacing.nodeNodeBetweenLayers": layerGap,
-      "elk.spacing.nodeNode": nodeGap,
-      "elk.layered.spacing.edgeNodeBetweenLayers": "48",
-      "elk.layered.spacing.edgeEdgeBetweenLayers": "16",
-      "elk.spacing.edgeEdge": "12",
-      "elk.spacing.edgeNode": "20",
-      "elk.layered.crossingMinimization.strategy": "LAYER_SWEEP",
-      "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
-      "elk.layered.cycleBreaking.strategy": "GREEDY",
-      "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
-      "elk.edgeRouting": "ORTHOGONAL",
-      "elk.padding": "[top=48,left=48,bottom=48,right=48]",
-      "elk.separateConnectedComponents": "true",
-      "elk.spacing.componentComponent": "72",
-    },
-    children: nodes.map((node) => ({
-      id: node.id,
-      width: NODE_W,
-      height: NODE_H[node.node_type] ?? 172,
-      layoutOptions: { "elk.portConstraints": "FIXED_SIDE" },
-      ports: [
-        { id: `${node.id}:in`, width: 1, height: 1, layoutOptions: { "elk.port.side": "WEST" } },
-        { id: `${node.id}:out`, width: 1, height: 1, layoutOptions: { "elk.port.side": "EAST" } },
-      ],
-    })),
-    edges: edges.map((e) => ({
-      id: e.id,
-      sources: [`${e.from_node_id}:out`],
-      targets: [`${e.to_node_id}:in`],
-    })),
-  });
-  const positions = new Map<string, LayoutPoint>();
-  for (const child of res.children ?? []) positions.set(child.id, { x: child.x ?? 0, y: child.y ?? 0 });
-  type ElkLaidEdge = {
-    id?: string;
-    sections?: Parameters<typeof collectElkSectionPoints>[0][];
-    edges?: ElkLaidEdge[];
-  };
-  const laidOutEdges: ElkLaidEdge[] = [
-    ...((res.edges ?? []) as ElkLaidEdge[]),
-    ...(res.children ?? []).flatMap((child) => ((child as ElkLaidEdge).edges ?? [])),
-  ];
-  const edgePoints = new Map<string, LayoutPoint[]>();
-  for (const edge of laidOutEdges) {
-    if (!edge.id) continue;
-    const section = edge.sections?.[0];
-    if (!section) continue;
-    const points = collectElkSectionPoints(section);
-    if (points.length >= 2) edgePoints.set(edge.id, points);
+  const worker = getOrCreateElkWorker();
+  if (!worker) {
+    return runMainThreadElk(nodes, edges);
   }
-  return { positions, edgePoints };
+  const id = ++elkWorkerSeq;
+  const request: ElkWorkerRequest = {
+    id,
+    nodes: nodes.map((node) => ({ id: node.id, node_type: node.node_type })),
+    edges: edges.map((edge) => ({
+      id: edge.id,
+      from_node_id: edge.from_node_id,
+      to_node_id: edge.to_node_id,
+    })),
+  };
+  return new Promise<ElkLayoutResult>((resolve, reject) => {
+    pendingWorkerRequests.set(id, { resolve, reject });
+    try {
+      worker.postMessage(request);
+    } catch (cause) {
+      pendingWorkerRequests.delete(id);
+      resetElkWorker(cause instanceof Error ? cause : new Error(String(cause)));
+      elkWorkerDisabled = true;
+      void runMainThreadElk(nodes, edges).then(resolve, reject);
+    }
+  });
 }
 
 export function orthogonalRoutesFromPositions(
@@ -207,22 +221,34 @@ export function renderedEdgeRoutes(
   nodes: CanvasNode[],
   elkEdgePoints: ReadonlyMap<string, LayoutPoint[]> | null,
 ): Map<string, LayoutPoint[]> {
-  const fallback = orthogonalRoutesFromPositions([...edges], positions, nodes);
   const feedback = rootFeedbackRoutesFromPositions(edges, positions, nodes);
   const routes = new Map<string, LayoutPoint[]>();
+  const missingEdges: CanvasEdge[] = [];
   for (const edge of edges) {
-    const points = feedback.get(edge.id) ?? elkEdgePoints?.get(edge.id) ?? fallback.get(edge.id);
-    if (points) routes.set(edge.id, points);
+    const primary = feedback.get(edge.id) ?? elkEdgePoints?.get(edge.id);
+    if (primary) {
+      routes.set(edge.id, primary);
+    } else {
+      missingEdges.push(edge);
+    }
+  }
+  if (missingEdges.length > 0) {
+    const fallback = orthogonalRoutesFromPositions(missingEdges, positions, nodes);
+    for (const [id, points] of fallback) routes.set(id, points);
   }
   return routes;
 }
 
 /**
- * 语义分层布局（固定列，首帧占位 / elk 失败兜底）：
+ * 语义分层布局（动态列宽兜底，首帧占位 / elk 失败或超阈值回退）：
  *   列0 root → 列1 审计/普通 job（含 hub）→ 列2 finding → 列3 verify job / intent → 列4 fact → 列5 其他
  */
 
-const COL_X = [80, 460, 840, 1220, 1600, 1980];
+const COL_START_X = 80;
+/** 同列折出子列时的水平步进 */
+const SUB_COL_STEP = NODE_W + 48;
+/** 相邻语义列之间的固定净空，保证折列后不与右邻列重叠 */
+const COL_GAP = 100;
 /** 行距 = 节点高度 + 间隙，避免固定列兜底时重叠 */
 const ROW_GAP = 220;
 const TOP = 90;
@@ -271,17 +297,21 @@ export function layoutNodes(nodes: CanvasNode[], edges: CanvasEdge[]): Map<strin
   const maxRows = Math.max(...[...cols.values()].map((c) => Math.min(c.length, COL_WRAP)), 1);
 
   const pos = new Map<string, { x: number; y: number }>();
-  for (const [c, list] of cols) {
+  const orderedCols = [...cols.entries()].sort(([a], [b]) => a - b);
+  let cursorX = COL_START_X;
+  for (const [, list] of orderedCols) {
     const rows = Math.min(list.length, COL_WRAP);
+    const subCols = Math.max(1, Math.ceil(list.length / COL_WRAP));
     const offset = ((maxRows - rows) * ROW_GAP) / 2;
     list.forEach((n, i) => {
       const subCol = Math.floor(i / COL_WRAP);
       const row = i % COL_WRAP;
       pos.set(n.id, {
-        x: (COL_X[c] ?? 80) + subCol * (NODE_W + 48),
+        x: cursorX + subCol * SUB_COL_STEP,
         y: TOP + offset + row * ROW_GAP,
       });
     });
+    cursorX += (subCols - 1) * SUB_COL_STEP + NODE_W + COL_GAP;
   }
   return pos;
 }

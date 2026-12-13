@@ -2,7 +2,20 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const source = readFileSync(new URL("./CanvasView.tsx", import.meta.url), "utf8");
+const source = [
+  "./CanvasView.tsx",
+  "./canvas/canvas-filter.ts",
+  "./canvas/canvas-projection.ts",
+  "./canvas/CanvasFilterPanel.tsx",
+  "./canvas/CanvasLedgerStack.tsx",
+  "./canvas/CanvasMiniMap.tsx",
+  "./canvas/CanvasViewportController.tsx",
+  "./canvas/useCanvasExportImage.ts",
+  "./canvas/useCanvasLayout.ts",
+  "./canvas/useCanvasSync.ts",
+]
+  .map((rel) => readFileSync(new URL(rel, import.meta.url), "utf8"))
+  .join("\n");
 
 test("画布只为活跃目标和计划中的广播显示流动信号，保留原始路径与静态模式", () => {
   const edge = readFileSync(new URL("./orthogonal-edge.tsx", import.meta.url), "utf8");
@@ -27,7 +40,7 @@ test("canvas utilities expose accessible toggles and image export", () => {
   assert.match(source, /getViewportForBounds\(bounds,/);
   assert.match(source, /toPng\(viewport,/);
   assert.match(source, /aria-label=\{exportingImage \? "正在导出当前可见投影" : "导出当前可见投影图片"\}/);
-  assert.match(source, /height: NODE_H\[n\.node_type\] \?\? 172/);
+  assert.match(source, /height: nodeHeight/);
   assert.match(source, /<CanvasMiniMap nodes=\{visibleNodes\} \/>/);
   assert.match(source, /pannable/);
   assert.match(source, /zoomable/);
@@ -56,8 +69,9 @@ test("canvas utilities expose accessible toggles and image export", () => {
   assert.match(source, /hasPositiveNodeBounds\(fitTargets\)/);
   assert.match(source, /resolveFitMinZoom\(/);
   assert.match(source, /applyEdgeZoomBoostVar\(/);
-  // 显式提供 React Flow 节点 handles，避免受控 nodes 重建清空 handleBounds 导致连线消失
-  assert.match(source, /handles:\s*\[\s*\{\s*type:\s*"target"(?:\s+as\s+const)?,\s*position:\s*Position\.Left/);
+  // 显式提供 React Flow 节点 handles 并缓存复用，避免受控 nodes 重建清空 handleBounds 导致连线消失
+  assert.match(source, /handles:\s*cachedNodeHandles\(nodeHeight\)/);
+  assert.match(source, /\{\s*type:\s*"target"(?:\s+as\s+const)?,\s*position:\s*Position\.Left/);
   assert.match(source, /\{\s*type:\s*"source"(?:\s+as\s+const)?,\s*position:\s*Position\.Right/);
   // ELK 增量更新保留上一份布局坐标，避免先清空再跳回列布局
   assert.doesNotMatch(source, /setElkResult\(null\);\s*\n\s*let alive = true;/);

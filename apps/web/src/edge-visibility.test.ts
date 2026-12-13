@@ -76,7 +76,13 @@ test("zoom boost writes the CSS var onto .react-flow even when given a sibling p
 });
 
 test("canvas view compensates fitView crush instead of remounting the graph", () => {
-  const canvas = readFileSync(new URL("./CanvasView.tsx", import.meta.url), "utf8");
+  const canvas = [
+    "./CanvasView.tsx",
+    "./canvas/CanvasViewportController.tsx",
+    "./canvas/canvas-projection.ts",
+  ]
+    .map((rel) => readFileSync(new URL(rel, import.meta.url), "utf8"))
+    .join("\n");
   const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   const layers = readFileSync(new URL("./task-workbench-layers.ts", import.meta.url), "utf8");
   assert.match(canvas, /applyEdgeZoomBoostVar\(flowPane, flowZoom\)/);

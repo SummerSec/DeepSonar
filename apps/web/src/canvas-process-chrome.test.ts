@@ -89,7 +89,13 @@ test("broadcast ledger stays mounted at total=0", () => {
 });
 
 test("canvas view wires discoverable chrome instead of silent unmount", () => {
-  const source = readFileSync(new URL("./CanvasView.tsx", import.meta.url), "utf8");
+  const source = [
+    "./CanvasView.tsx",
+    "./canvas/CanvasFilterPanel.tsx",
+    "./canvas/CanvasLedgerStack.tsx",
+  ]
+    .map((rel) => readFileSync(new URL(rel, import.meta.url), "utf8"))
+    .join("\n");
   const legend = readFileSync(new URL("./CanvasLegend.tsx", import.meta.url), "utf8");
   assert.match(source, /defaultCanvasFiltersOpen\(/);
   assert.match(source, /CANVAS_FILTER_TOGGLE_LABEL/);
