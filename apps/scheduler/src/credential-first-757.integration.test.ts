@@ -126,6 +126,7 @@ if (!testDatabaseUrl) {
       await sql`DELETE FROM credentials WHERE id = ${dshId}`;
       await assertResolveError("provider_credential_allowlist_stale");
       await assertReadinessError("provider_credential_allowlist_stale");
+      await sql`UPDATE role_configs SET agent_cli = NULL WHERE role_id = ${role.id} AND project_id IS NULL`;
       await setConfig({ enabled_credential_ids: [] });
       assert.equal((await snapshot()).credential_id, null, "fake mode may run without a provider but must never widen an empty whitelist");
       await setConfig({});

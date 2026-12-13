@@ -114,7 +114,8 @@ if (!testDatabaseUrl) {
       assert.equal(projectPatch.json().error_code, "PROJECT_ROLE_IDENTITY_FORBIDDEN");
       const retiredSave = await app.inject({ method: "PUT", url: `/role-configs/global/${roleId}`, payload: { agent_cli: "claude-code" } });
       assert.equal(retiredSave.statusCode, 400, retiredSave.payload);
-      assert.match(retiredSave.payload, /不再支持新配置/);
+      assert.equal(retiredSave.json().error_code, "invalid_payload");
+      assert.ok(retiredSave.json().issues.some((issue: { path?: string }) => issue.path === "agent_cli"), retiredSave.payload);
       const globalSave = await app.inject({ method: "PUT", url: `/role-configs/global/${roleId}`, payload: { agent_cli: "dsh" } });
       assert.equal(globalSave.statusCode, 200, globalSave.payload);
       assert.equal(globalSave.json().agent_cli, "dsh", "explicit DSH preference is distinct from seed NULL");
