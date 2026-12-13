@@ -557,6 +557,61 @@ if (!testDatabaseUrl) {
       assert.equal(legacyAfter?.binding_count, 1);
       const auditAfterRepair = await request("GET", "/audit-logs");
       assertNoLegacyProvider(auditAfterRepair.payload);
+
+      // #1598: persisted v0.8.2 model_catalog_json with retired CLIs must not break GET /credentials
+      // with 500 SCHEMA_DRIFT; mixed entries retain active CLIs and retired-only entries stay [].
+      const makeLegacyDescriptor = (modelId: string, clis: string[]) => ({
+        schema: "deepsonar.model-descriptor/v1",
+        provider: "openai",
+        model_id: modelId,
+        display_name: modelId,
+        context_window: 128_000,
+        max_output_tokens: 4096,
+        supports_tools: true,
+        supports_streaming: true,
+        supports_structured_output: false,
+        reasoning_efforts: [],
+        input_modalities: ["text"],
+        output_modalities: ["text"],
+        cost: null,
+        rate_limits: null,
+        compatible_agent_clis: clis,
+        health_status: "verified",
+        catalog_revision: "v0.8.2-fixture",
+      });
+      const legacyCatalogCases = [
+        { id: randomUUID(), name: "v082-current", clis: ["pi", "dsh"], modelId: "m-current" },
+        { id: randomUUID(), name: "v082-mixed", clis: ["claude-code", "pi", "codex"], modelId: "m-mixed" },
+        { id: randomUUID(), name: "v082-retired-only", clis: ["claude-code", "open-code"], modelId: "m-retired" },
+      ] as const;
+      for (const item of legacyCatalogCases) {
+        const enc = encryptSecret(`sk-${item.name}`);
+        await sql`
+          INSERT INTO credentials (
+            id, name, kind, provider, ciphertext, nonce, auth_tag, fingerprint, last4,
+            health_status, model_catalog_json, model_catalog_fetched_at
+          ) VALUES (
+            ${item.id}, ${item.name}, 'llm_provider', 'openai',
+            ${enc.ciphertext}, ${enc.nonce}, ${enc.auth_tag}, ${fingerprintOf(`sk-${item.name}`)}, ${last4Of(`sk-${item.name}`)},
+            'ok', ${sql.json([makeLegacyDescriptor(item.modelId, [...item.clis])] as never)}, now()
+          )`;
+      }
+      const listWithLegacy = await request("GET", "/credentials");
+      assert.equal(listWithLegacy.statusCode, 200, listWithLegacy.payload);
+      const listedRows = json(listWithLegacy) as Array<Record<string, any>>;
+      const byName = new Map(listedRows.map((row) => [String(row.name), row]));
+      assert.deepEqual(byName.get("v082-current")?.model_descriptors?.[0]?.compatible_agent_clis, ["pi", "dsh"]);
+      assert.deepEqual(byName.get("v082-current")?.model_catalog_json, ["m-current"]);
+      assert.deepEqual(byName.get("v082-mixed")?.model_descriptors?.[0]?.compatible_agent_clis, ["pi"]);
+      assert.deepEqual(byName.get("v082-mixed")?.model_catalog_json, ["m-mixed"]);
+      assert.deepEqual(byName.get("v082-retired-only")?.model_descriptors?.[0]?.compatible_agent_clis, []);
+      assert.deepEqual(byName.get("v082-retired-only")?.model_catalog_json, []);
+      assert.deepEqual(byName.get("v082-retired-only")?.selectable_models, []);
+
+      const retiredModelsRes = await request("GET", `/credentials/${legacyCatalogCases[2].id}/models`);
+      assert.equal(retiredModelsRes.statusCode, 200, retiredModelsRes.payload);
+      assert.deepEqual(json(retiredModelsRes).models, []);
+      assert.deepEqual(json(retiredModelsRes).model_descriptors?.[0]?.compatible_agent_clis, []);
     } finally {
       globalThis.fetch = originalFetch;
     }

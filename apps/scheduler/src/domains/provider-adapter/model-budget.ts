@@ -1,5 +1,5 @@
 import { ModelTokenBudget, type ModelDescriptor, type ModelTokenBudget as Budget } from "@deepsonar/shared-types";
-import { resolveModelDescriptorCatalog } from "./descriptors.js";
+import { resolvePersistedModelDescriptorCatalog } from "./descriptors.js";
 
 function configuredLimit(value: unknown, minimum: number, field: string): number | null {
   if (value == null) return null;
@@ -20,7 +20,7 @@ export function resolveModelTokenBudget(input: {
   nativeContextWindow?: unknown;
   nativeMaxTokens?: unknown;
 }): Budget {
-  const catalog = input.provider ? resolveModelDescriptorCatalog({ provider: input.provider, catalogJson: input.catalogJson }) : [];
+  const catalog = input.provider ? resolvePersistedModelDescriptorCatalog({ provider: input.provider, catalogJson: input.catalogJson }) : [];
   const descriptor = catalog.find((row) => row.model_id === input.modelId);
   const declared = (key: "context_window" | "max_output_tokens"): number | null => {
     if (descriptor?.limit_source?.trust !== "provider_declared" || descriptor.limit_source[key].status !== "declared") return null;

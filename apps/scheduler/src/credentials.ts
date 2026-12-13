@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   CONTEXT_WINDOW_TOKENS_MAX,
   CONTEXT_WINDOW_TOKENS_MIN,
+  LEFTOVER_AGENT_CLIS,
   isCurrentAgentCli,
   isReasoningValue,
   rejectNonCurrentAgentCli,
@@ -393,12 +394,43 @@ export function projectCredentialMetadata(kind: string, provider: string, input:
 }
 
 /** Bound and normalize model IDs persisted from a Provider response. */
+const LEFTOVER_AGENT_CLI_SET: ReadonlySet<string> = new Set(LEFTOVER_AGENT_CLIS);
+
+/**
+ * Persisted-cache read boundary only (#1598): strip retired historical CLIs
+ * (`claude-code` / `codex` / `open-code`) from cached ModelDescriptor objects.
+ * Mixed entries retain remaining supported CLIs; retired-only entries become `[]`
+ * (never broadened to "any CLI"); unknown non-retired strings stay untouched so
+ * strict Zod parsing still rejects malformed entries.
+ */
+export function normalizePersistedModelDescriptorRow(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.compatible_agent_clis)) return value;
+  let changed = false;
+  const filtered: unknown[] = [];
+  for (const entry of record.compatible_agent_clis) {
+    if (typeof entry === "string" && LEFTOVER_AGENT_CLI_SET.has(entry)) {
+      changed = true;
+      continue;
+    }
+    if (!filtered.includes(entry)) filtered.push(entry);
+    else changed = true;
+  }
+  return changed ? { ...record, compatible_agent_clis: filtered } : value;
+}
+
 export function normalizeModelCatalog(input: unknown): string[] {
   if (!Array.isArray(input)) return [];
   const output: string[] = [];
   for (const value of input) {
-    const descriptor = typeof value === "string" ? null : ModelDescriptor.safeParse(value);
-    const id = typeof value === "string" ? value : descriptor?.success ? descriptor.data.model_id : null;
+    const normalized = typeof value === "string" ? null : normalizePersistedModelDescriptorRow(value);
+    const descriptor = normalized === null ? null : ModelDescriptor.safeParse(normalized);
+    const id = typeof value === "string"
+      ? value
+      : descriptor?.success && descriptor.data.compatible_agent_clis.length > 0
+        ? descriptor.data.model_id
+        : null;
     if (id === null) continue;
     const model = id.trim();
     if (!model || model.length > CREDENTIAL_MODEL_ID_MAX_LENGTH || CONTROL_CHARACTER.test(model)) continue;

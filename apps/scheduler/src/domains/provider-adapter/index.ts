@@ -12,7 +12,9 @@ export {
 } from "./catalog.js";
 export {
   descriptorsFromStringCatalog,
+  normalizePersistedModelDescriptorRow,
   resolveModelDescriptorCatalog,
+  resolvePersistedModelDescriptorCatalog,
   validateModelDescriptor,
   selectModelsForRequirements,
   findDescriptorForModel,

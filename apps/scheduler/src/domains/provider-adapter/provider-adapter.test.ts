@@ -10,6 +10,8 @@ import {
   ProviderAdapterManifest,
   selectModelDescriptors,
 } from "@deepsonar/shared-types";
+import { normalizeModelCatalog } from "../../credentials.js";
+import { detectCredentialSchemaDrift } from "../credential/routes.js";
 import { upstreamAuthHeaders } from "../../gateway.js";
 import {
   assertResolvedModelInCredentialCatalog,
@@ -36,6 +38,8 @@ import {
   listProviderAdapters,
   registerProviderAdapter,
   resetProviderAdapterRegistryForTests,
+  resolveModelDescriptorCatalog,
+  resolvePersistedModelDescriptorCatalog,
   selectModelsForRequirements,
   validateModelDescriptor,
   validateProviderAdapterManifest,
@@ -473,5 +477,112 @@ test("#1554 bare credentials preserve empty settings and explicit models fail cl
         }),
       }),
     /尚未配置/,
+  );
+});
+
+test("#1598 persisted model catalog normalizes retired CLIs without relaxing fresh writes or misreporting SCHEMA_DRIFT", () => {
+  const makeRow = (modelId: string, clis: unknown[]) => ({
+    schema: MODEL_DESCRIPTOR_SCHEMA,
+    provider: "openai",
+    model_id: modelId,
+    display_name: modelId,
+    context_window: 128_000,
+    max_output_tokens: 4096,
+    supports_tools: true,
+    supports_streaming: true,
+    supports_structured_output: false,
+    reasoning_efforts: [],
+    input_modalities: ["text"],
+    output_modalities: ["text"],
+    cost: null,
+    rate_limits: null,
+    compatible_agent_clis: clis,
+    health_status: "verified",
+    catalog_revision: "v0.8.2-cache",
+  });
+
+  const currentRow = makeRow("gpt-current", ["pi", "dsh"]);
+  const mixedRow = makeRow("gpt-mixed", ["claude-code", "pi", "codex"]);
+  const retiredOnlyRow = makeRow("gpt-retired-only", ["claude-code", "codex", "open-code"]);
+  const unknownCliRow = makeRow("gpt-corrupt", ["not-a-real-cli"]);
+
+  // Fresh/new catalog validation remains strictly fail-closed on retired CLIs.
+  assert.throws(() => validateModelDescriptor(mixedRow), /Invalid option|pi|dsh/i);
+  assert.throws(
+    () => resolveModelDescriptorCatalog({ provider: "openai", catalogJson: [mixedRow] }),
+    /Invalid option|pi|dsh/i,
+  );
+  assert.throws(
+    () => resolveModelDescriptorCatalog({ provider: "openai", catalogJson: [retiredOnlyRow] }),
+    /Invalid option|pi|dsh/i,
+  );
+
+  // Persisted-cache read boundary normalizes the three historical record shapes.
+  const persisted = resolvePersistedModelDescriptorCatalog({
+    provider: "openai",
+    catalogJson: [currentRow, mixedRow, retiredOnlyRow],
+    catalogRevision: "v0.8.2-cache",
+  });
+  assert.deepEqual(
+    persisted.map((row) => ({ id: row.model_id, clis: row.compatible_agent_clis })),
+    [
+      { id: "gpt-current", clis: ["pi", "dsh"] },
+      { id: "gpt-mixed", clis: ["pi"] },
+      { id: "gpt-retired-only", clis: [] },
+    ],
+  );
+
+  // Retired-only entries normalize to [] and must NEVER become selectable by active CLIs.
+  assert.deepEqual(
+    selectModelsForRequirements(persisted, { agent_cli: "pi" }).map((row) => row.model_id),
+    ["gpt-current", "gpt-mixed"],
+  );
+  assert.deepEqual(
+    selectModelsForRequirements(persisted, { agent_cli: "dsh" }).map((row) => row.model_id),
+    ["gpt-current"],
+  );
+  assert.deepEqual(
+    normalizeModelCatalog([currentRow, mixedRow, retiredOnlyRow]),
+    ["gpt-current", "gpt-mixed"],
+  );
+  assert.deepEqual(
+    resolveCredentialSelectableModels({
+      provider: "openai",
+      publicMetadata: { model_selection_mode: "all_discovered" },
+      settingsConfig: {},
+      modelCatalog: [currentRow, mixedRow, retiredOnlyRow],
+    }),
+    ["gpt-current", "gpt-mixed"],
+  );
+
+  // Unknown non-retired CLI strings are still rejected even on persisted reads.
+  assert.throws(
+    () => resolvePersistedModelDescriptorCatalog({ provider: "openai", catalogJson: [unknownCliRow] }),
+    /Invalid option|pi|dsh/i,
+  );
+
+  // SCHEMA_DRIFT detection requires PostgreSQL 42703 on a known credentials column.
+  let zodErr: unknown = null;
+  try {
+    validateModelDescriptor(retiredOnlyRow);
+  } catch (error) {
+    zodErr = error;
+  }
+  assert.equal(detectCredentialSchemaDrift(zodErr), null);
+  assert.equal(
+    detectCredentialSchemaDrift(new Error('invalid compatible_agent_clis and settings_config_json')),
+    null,
+  );
+  assert.deepEqual(
+    detectCredentialSchemaDrift(Object.assign(new Error('column "settings_config_json" does not exist'), { code: "42703" })),
+    { missingColumn: "settings_config_json" },
+  );
+  assert.deepEqual(
+    detectCredentialSchemaDrift(Object.assign(new Error('column credentials.agent_cli does not exist'), { code: "42703" })),
+    { missingColumn: "agent_cli" },
+  );
+  assert.equal(
+    detectCredentialSchemaDrift(Object.assign(new Error('column "unrelated_table_col" does not exist'), { code: "42703" })),
+    null,
   );
 });

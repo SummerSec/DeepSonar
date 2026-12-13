@@ -5,7 +5,7 @@ import {
   type ModelDescriptor,
 } from "@deepsonar/shared-types";
 import { PROVIDER_CATALOG, compatibleAgentClisForCredential, credentialConcurrencyPolicy } from "../../credentials.js";
-import { resolveModelDescriptorCatalog } from "../provider-adapter/index.js";
+import { resolvePersistedModelDescriptorCatalog } from "../provider-adapter/index.js";
 
 export interface ProjectAgentAllowlist {
   /** Whether either optional allowlist has been explicitly configured. */
@@ -290,7 +290,7 @@ export function toHubProviderCatalogEntry(
   if (compatible.length === 0) return null;
   if (row.status !== "active") return null;
   const policy = credentialConcurrencyPolicy(row.public_metadata_json);
-  const models = resolveModelDescriptorCatalog({
+  const models = resolvePersistedModelDescriptorCatalog({
     provider: row.provider,
     catalogJson: row.model_catalog_json,
     catalogRevision: typeof row.model_catalog_fetched_at === "string"
