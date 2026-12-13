@@ -10,3 +10,30 @@ export const EDGE_STYLE: Record<string, { dash: string; speed: string }> = {
   to: { dash: "3 4", speed: "2.5s" },
   depends_on: { dash: "6 3 2 3", speed: "2.8s" },
 };
+
+export type EdgeVisualFamily = "decision" | "execution" | "evidence";
+
+export const EDGE_FAMILY_META: Record<
+  EdgeVisualFamily,
+  { label: string; strokePx: number; opacity: number }
+> = {
+  decision: { label: "决策主干", strokePx: 2.8, opacity: 1 },
+  execution: { label: "执行验证", strokePx: 2.2, opacity: 0.88 },
+  evidence: { label: "证据回边", strokePx: 1.6, opacity: 0.64 },
+};
+
+/**
+ * 将 9 类机器边归入 3 个视觉家族：
+ * - 决策主干：child / from / 非回边 to
+ * - 执行验证：produces / verifies / next / depends_on
+ * - 证据回边：reviewed_by / tested_by / 指向 root 的收敛回边
+ */
+export function edgeVisualFamily(
+  edgeType: string,
+  targetNodeType?: string,
+): EdgeVisualFamily {
+  if (targetNodeType === "root") return "evidence";
+  if (edgeType === "reviewed_by" || edgeType === "tested_by") return "evidence";
+  if (edgeType === "child" || edgeType === "from" || edgeType === "to") return "decision";
+  return "execution";
+}

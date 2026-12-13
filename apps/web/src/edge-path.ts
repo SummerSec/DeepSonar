@@ -95,6 +95,45 @@ export function polylinePath(points: readonly LayoutPoint[]): string {
   return `M ${first.x} ${first.y}${rest.map((point) => ` L ${point.x} ${point.y}`).join("")}`;
 }
 
+function fmtCoord(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? "0" : String(rounded);
+}
+
+/**
+ * 为正交折线拐点添加平滑二次贝塞尔圆角；短段自动钳位半径避免越界回折。
+ */
+export function roundedPolylinePath(points: readonly LayoutPoint[], radius = 8): string {
+  if (points.length < 2) return "";
+  if (points.length === 2 || radius <= 0) return polylinePath(points);
+  const segments: string[] = [`M ${fmtCoord(points[0]!.x)} ${fmtCoord(points[0]!.y)}`];
+  for (let i = 1; i < points.length - 1; i += 1) {
+    const prev = points[i - 1]!;
+    const cur = points[i]!;
+    const next = points[i + 1]!;
+    const dxIn = cur.x - prev.x;
+    const dyIn = cur.y - prev.y;
+    const dxOut = next.x - cur.x;
+    const dyOut = next.y - cur.y;
+    const lenIn = Math.hypot(dxIn, dyIn);
+    const lenOut = Math.hypot(dxOut, dyOut);
+    const r = Math.min(radius, lenIn / 2, lenOut / 2);
+    if (r < 0.5 || lenIn < EPS || lenOut < EPS) {
+      segments.push(`L ${fmtCoord(cur.x)} ${fmtCoord(cur.y)}`);
+      continue;
+    }
+    const enterX = cur.x - (dxIn / lenIn) * r;
+    const enterY = cur.y - (dyIn / lenIn) * r;
+    const exitX = cur.x + (dxOut / lenOut) * r;
+    const exitY = cur.y + (dyOut / lenOut) * r;
+    segments.push(`L ${fmtCoord(enterX)} ${fmtCoord(enterY)}`);
+    segments.push(`Q ${fmtCoord(cur.x)} ${fmtCoord(cur.y)} ${fmtCoord(exitX)} ${fmtCoord(exitY)}`);
+  }
+  const last = points[points.length - 1]!;
+  segments.push(`L ${fmtCoord(last.x)} ${fmtCoord(last.y)}`);
+  return segments.join(" ");
+}
+
 export function pathMidpoint(points: readonly LayoutPoint[]): LayoutPoint {
   if (points.length === 0) return { x: 0, y: 0 };
   if (points.length === 1) return { x: points[0].x, y: points[0].y };
