@@ -219,6 +219,11 @@ export function ProjectSkillSourceAllowlistPanel({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--text)]">
                         <span className="font-medium">{source.name}</span>
+                        {source.official && (
+                          <span className="rounded-full border border-[var(--line-strong)] bg-[var(--surface-tint-strong)] px-2 py-px text-[10px] text-[var(--muted)]">
+                            内置离线目录
+                          </span>
+                        )}
                         <span className={`rounded-full border px-2 py-px font-mono text-[10px] ${TONE_CLASS[readiness.tone]}`}>
                           {readiness.label}
                         </span>
@@ -248,12 +253,16 @@ export function ProjectSkillSourceAllowlistPanel({
                       source={{
                         id: source.skill_source_id,
                         name: source.name,
+                        repo_url: source.repo_url,
+                        branch: source.branch,
                         official: source.official,
                         official_catalog_version: source.official_catalog_version,
                         last_checked_at: source.last_checked_at,
                         last_sync_error: source.last_sync_error,
                         trust_status: source.trust_status,
                         enabled: source.source_enabled,
+                        auto_update: source.auto_update,
+                        effective_auto_update: source.effective_auto_update,
                         source_instance_id: source.source_instance_id,
                         revocation_epoch: source.revocation_epoch,
                         candidate_hash: source.candidate_hash,
