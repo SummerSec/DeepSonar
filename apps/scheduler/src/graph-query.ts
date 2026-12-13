@@ -841,15 +841,26 @@ export async function executeGraphQuery(input: {
   const referable = isDelta
     ? unique(projection.referable_ids.filter((id) => UUID_RE.test(id)))
     : unique(projection.referable_ids.filter((id) => UUID_RE.test(id) && membership.has(id)));
+  const deltaEnvelope =
+    isDelta && projection.items.length > 0 && typeof projection.items[0] === "object" && projection.items[0] !== null
+      ? (projection.items[0] as Record<string, unknown>)
+      : null;
+  const deltaIncomplete =
+    isDelta &&
+    (Boolean(projection.next_cursor) ||
+      deltaEnvelope?.has_more === true ||
+      deltaEnvelope?.resync_required === true);
   const snapshotRevision = isDelta
-    ? ("hub_decision_revision" in projection && typeof projection.hub_decision_revision === "string"
+    ? (!deltaIncomplete && "hub_decision_revision" in projection && typeof projection.hub_decision_revision === "string"
         ? projection.hub_decision_revision
         : undefined)
     : graph?.hubDecisionRevision;
-  const hubDecisionRevision = planObjective
-    ? undefined
-    : snapshotRevision ??
-      (store.loadHubDecisionRevision ? await store.loadHubDecisionRevision(input.canvasId, input.jobId) : undefined);
+  // delta 永不回退到快照外二次读取 HREV；未完整交付页（has_more / resync_required）严禁发放决策版本。
+  const hubDecisionRevision =
+    planObjective || isDelta
+      ? (isDelta ? snapshotRevision : undefined)
+      : snapshotRevision ??
+        (store.loadHubDecisionRevision ? await store.loadHubDecisionRevision(input.canvasId, input.jobId) : undefined);
   const result: GraphQueryResult = {
     accepted: true,
     operation: "graph_query",

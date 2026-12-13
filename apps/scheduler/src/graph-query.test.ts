@@ -882,13 +882,15 @@ test("#1580 P1-1 delta paginates 51 changes by delivered_revision without skippi
     floorRevision: "0",
     rows,
     findings: [],
+    hubDecisionRevision: "hrev:5151515151515151",
   };
 
-  // Page 1: cap=50 delivers revisions 1..50 and sets delivered_revision="50" (NOT upper_revision="51")
+  // Page 1: cap=50 delivers revisions 1..50, sets delivered_revision="50" and MUST NOT issue hub_decision_revision
   const page1 = projectScopedGraphDelta({ source: baseSource, sinceRevision: "0", scope: "hub", limit: 50 });
   assert.equal(page1.truncated, true);
   assert.equal(page1.next_cursor, "50");
   assert.equal(page1.omitted.changes, 1);
+  assert.equal(page1.hub_decision_revision, undefined);
   const env1 = page1.items[0] as Record<string, unknown>;
   assert.equal(env1.delivered_revision, "50");
   assert.equal(env1.upper_revision, "51");
@@ -897,7 +899,7 @@ test("#1580 P1-1 delta paginates 51 changes by delivered_revision without skippi
   const page1Nodes = env1.upsert_nodes as Array<Record<string, unknown>>;
   assert.equal(page1Nodes.length, 50);
 
-  // Page 2: resume from delivered_revision="50" receives the 51st record with zero skips and zero duplicates
+  // Page 2: resume from delivered_revision="50" receives the 51st record and NOW issues the same-snapshot HREV
   const page2Source: ScopedGraphDeltaSource = {
     ...baseSource,
     rows: rows.filter((r) => BigInt(r.revision) > 50n),
@@ -905,6 +907,7 @@ test("#1580 P1-1 delta paginates 51 changes by delivered_revision without skippi
   const page2 = projectScopedGraphDelta({ source: page2Source, sinceRevision: "50", scope: "hub", limit: 50 });
   assert.equal(page2.truncated, false);
   assert.equal(page2.next_cursor, undefined);
+  assert.equal(page2.hub_decision_revision, "hrev:5151515151515151");
   const env2 = page2.items[0] as Record<string, unknown>;
   assert.equal(env2.delivered_revision, "51");
   assert.equal(env2.has_more, false);
@@ -912,6 +915,86 @@ test("#1580 P1-1 delta paginates 51 changes by delivered_revision without skippi
   assert.equal(page2Nodes.length, 1);
   const combinedIds = new Set([...page1Nodes, ...page2Nodes].map((n) => String(n.id)));
   assert.equal(combinedIds.size, 51);
+
+  // Through executeGraphQuery: incomplete page1 and resync_required MUST NOT emit HREV or fall back to loadHubDecisionRevision
+  const pagingStore = memoryStore(fixtureGraph());
+  pagingStore.loadCanvas = async () => {
+    throw new Error("delta must never call loadCanvas");
+  };
+  pagingStore.loadHubDecisionRevision = async () => {
+    throw new Error("delta must never fall back to out-of-snapshot loadHubDecisionRevision");
+  };
+  pagingStore.loadCanvasDelta = async (_canvasId, sinceRevision, scope, limit) => {
+    if (sinceRevision === "99") {
+      return projectScopedGraphDelta({
+        source: {
+          canvasId: CANVAS,
+          upperRevision: "99",
+          floorRevision: "0",
+          sinceChangedAt: "2026-12-13T00:00:00.000Z",
+          rows: [],
+          findings: [
+            {
+              id: id(801),
+              node_id: id(901),
+              title: "f1",
+              severity: "high",
+              verify_status: "pending",
+              disposition: "open",
+              updated_at: "2026-12-13T00:01:00.000Z",
+            },
+            {
+              id: id(802),
+              node_id: id(902),
+              title: "f2",
+              severity: "high",
+              verify_status: "pending",
+              disposition: "open",
+              updated_at: "2026-12-13T00:02:00.000Z",
+            },
+          ],
+          hubDecisionRevision: "hrev:9999999999999999",
+        },
+        sinceRevision: "99",
+        scope,
+        limit,
+      });
+    }
+    return projectScopedGraphDelta({
+      source: sinceRevision === "50" ? page2Source : baseSource,
+      sinceRevision,
+      scope,
+      limit,
+    });
+  };
+  const qPage1 = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "0", limit: 50 },
+    scope: "hub",
+    store: pagingStore,
+  });
+  assert.equal(qPage1.hub_decision_revision, undefined);
+  assert.equal(qPage1.next_cursor, "50");
+
+  const qResync = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "99", limit: 1 },
+    scope: "hub",
+    store: pagingStore,
+  });
+  assert.equal((qResync.items[0] as Record<string, unknown>).resync_required, true);
+  assert.equal(qResync.hub_decision_revision, undefined);
+
+  const qPage2 = await executeGraphQuery({
+    jobId: JOB,
+    canvasId: CANVAS,
+    payload: { kind: "delta", since_revision: "50", limit: 50 },
+    scope: "hub",
+    store: pagingStore,
+  });
+  assert.equal(qPage2.hub_decision_revision, "hrev:5151515151515151");
 
   // Oversized byte payload rejects before authorizing referable_ids or persisting counters
   const oversizedStore = memoryStore(fixtureGraph());

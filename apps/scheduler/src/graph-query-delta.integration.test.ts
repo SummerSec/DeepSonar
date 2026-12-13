@@ -95,7 +95,8 @@ if (!testDatabaseUrl) {
       });
       assert.equal(page1.truncated, true);
       assert.ok(page1.next_cursor);
-      assert.ok(page1.hub_decision_revision?.startsWith("hrev:"));
+      // 未完整交付的第一页（has_more=true）严禁发放决策 HREV，避免 Hub 跳过第 51 条变更提交决策
+      assert.equal(page1.hub_decision_revision, undefined);
       const env1 = page1.items[0] as Record<string, unknown>;
       assert.equal(env1.has_more, true);
       assert.notEqual(env1.delivered_revision, env1.upper_revision);
@@ -109,8 +110,10 @@ if (!testDatabaseUrl) {
         scope: "hub",
       });
       assert.equal(page2.truncated, false);
+      assert.ok(page2.hub_decision_revision?.startsWith("hrev:"));
       const env2 = page2.items[0] as Record<string, unknown>;
       assert.equal(env2.has_more, false);
+      assert.equal(env2.resync_required, false);
       assert.equal(env2.delivered_revision, env2.upper_revision);
       const nodes2 = env2.upsert_nodes as Array<Record<string, unknown>>;
       assert.equal(nodes2.length, 1);
@@ -166,6 +169,35 @@ if (!testDatabaseUrl) {
       // 3. 验证单快照读取直接绑定了 hubDecisionRevision
       const rawSource = await loadCanvasDeltaForGraphQuery(sql, canvasId, revBeforeDisposition, hubJobId);
       assert.equal(rawSource.hubDecisionRevision, afterDisp.hub_decision_revision);
+
+      // 4. 验证 resync_required=true 响应也不得发放决策 HREV（且不回退读取 HREV）
+      const resyncCanvasId = randomUUID();
+      const resyncHubJobId = randomUUID();
+      const resyncWorkerJobId = randomUUID();
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES (${resyncCanvasId}, ${projectId}, 'Resync delta canvas', ${sql.json({ kind: "source" } as never)})`;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${resyncHubJobId}, ${projectId}, ${resyncCanvasId}, 'hub_reason', 'running', ${sql.json({ name: "hub_reason", kind: "hub" } as never)})`;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${resyncWorkerJobId}, ${projectId}, ${resyncCanvasId}, 'audit', 'succeeded', ${sql.json({ name: "audit", kind: "role" } as never)})`;
+      for (const fp of ["fp-resync-1", "fp-resync-2"]) {
+        await sql`
+          INSERT INTO findings (id, project_id, job_id, title, severity, fingerprint, verify_status, disposition)
+          VALUES (${randomUUID()}, ${projectId}, ${resyncWorkerJobId}, ${fp}, 'high', ${fp}, 'pending', 'open')`;
+      }
+      const resyncRes = await executeGraphQuery({
+        jobId: resyncHubJobId,
+        canvasId: resyncCanvasId,
+        payload: { kind: "delta", since_revision: "0", limit: 1 },
+        scope: "hub",
+      });
+      const resyncEnv = resyncRes.items[0] as Record<string, unknown>;
+      assert.equal(resyncEnv.resync_required, true);
+      assert.equal(resyncEnv.delivered_revision, "0");
+      assert.equal(resyncRes.hub_decision_revision, undefined);
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});

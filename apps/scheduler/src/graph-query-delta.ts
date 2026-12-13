@@ -366,6 +366,7 @@ export function projectScopedGraphDelta(input: {
     })
     .map((node) => String(node.id));
 
+  const completeSnapshot = !hasMore && !resyncRequired;
   return {
     items: [
       {
@@ -388,7 +389,10 @@ export function projectScopedGraphDelta(input: {
     omitted,
     referable_ids: referableIds,
     ...(hasMore ? { next_cursor: deliveredRevision.toString() } : {}),
-    ...(input.source.hubDecisionRevision ? { hub_decision_revision: input.source.hubDecisionRevision } : {}),
+    // 仅当本页已完整交付至 upper_revision（无后续分页且无需重同步）时，才发放同快照 HREV 供决策提交。
+    ...(completeSnapshot && input.source.hubDecisionRevision
+      ? { hub_decision_revision: input.source.hubDecisionRevision }
+      : {}),
   };
 }
 
