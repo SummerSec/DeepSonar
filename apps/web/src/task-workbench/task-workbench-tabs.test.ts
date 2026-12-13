@@ -126,8 +126,8 @@ test("项目二级导航同步展示在左侧边栏并带图标，且全站关�
   assert.match(shell, /<MainNav projectId=\{projectId\} \/>/);
   assert.match(shell, /<MainNav projectId=\{projectId\} onNavigate=/);
 
-  assert.match(projectLayout, /icon:\s*Crosshair/);
-  assert.match(projectLayout, /icon:\s*Gear/);
+  assert.match(projectLayout, /icon:\s*Target/);
+  assert.match(projectLayout, /icon:\s*Settings/);
   assert.match(projectLayout, /scrollIntoView\(\{/);
   assert.match(projectLayout, /ResizeObserver/);
 

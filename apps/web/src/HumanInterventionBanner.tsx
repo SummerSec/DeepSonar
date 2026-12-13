@@ -9,6 +9,7 @@ import {
   visibleHumanInterventions,
 } from "./human-messages";
 import { HumanRequestDetails } from "./HumanRequestDetails";
+import { UndoBar } from "./components/interactions/UndoBar";
 
 export function HumanInterventionBanner({
   items,
@@ -43,6 +44,7 @@ export function HumanInterventionBanner({
   // 0 待处理时只是「默认收起」，不是「禁止展开」：历史请求的详情与 Finding/Job
   // 链接仍必须可达；有待处理项时继续尊重用户的 bannerCollapsed 偏好。
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [undoPrefs, setUndoPrefs] = useState<{ prev: HumanInterventionPrefs; label: string } | null>(null);
   const collapsed = needsAttention ? prefs.bannerCollapsed : !historyOpen;
   const toggleCollapsed = () => {
     if (needsAttention) {
@@ -152,13 +154,17 @@ export function HumanInterventionBanner({
                   {!item.pending && !hasReplied && <span className="font-mono text-[10px] text-zinc-600">{item.node.status === "ignored" ? "已忽略" : "已处理"}</span>}
                   <button
                     type="button"
-                    onClick={() => onPrefsChange({
-                      ...prefs,
-                      hideProcessed: isHidden ? prefs.hideProcessed : true,
-                      hiddenIds: isHidden
-                        ? prefs.hiddenIds.filter((id) => id !== item.node.id)
-                        : [...new Set([...prefs.hiddenIds, item.node.id])].slice(-100),
-                    })}
+                    onClick={() => {
+                      const nextPrefs: HumanInterventionPrefs = {
+                        ...prefs,
+                        hideProcessed: isHidden ? prefs.hideProcessed : true,
+                        hiddenIds: isHidden
+                          ? prefs.hiddenIds.filter((id) => id !== item.node.id)
+                          : [...new Set([...prefs.hiddenIds, item.node.id])].slice(-100),
+                      };
+                      if (!isHidden) setUndoPrefs({ prev: prefs, label: "已隐藏该条介入记录" });
+                      onPrefsChange(nextPrefs);
+                    }}
                     className="inline-flex items-center gap-1 font-mono text-[10px] text-zinc-500 hover:text-zinc-300"
                   >
                     {isHidden ? <Eye size={12} /> : <EyeSlash size={12} />}
@@ -172,6 +178,14 @@ export function HumanInterventionBanner({
           })}
         </div>
       )}
+      <UndoBar
+        open={undoPrefs !== null}
+        message={undoPrefs?.label ?? ""}
+        onUndo={() => {
+          if (undoPrefs) onPrefsChange(undoPrefs.prev);
+        }}
+        onDismiss={() => setUndoPrefs(null)}
+      />
     </section>
   );
 }

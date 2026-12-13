@@ -1,7 +1,7 @@
-/** 项目侧合并后的「风险与报告」交付台文案（#561）。 */
-export const PROJECT_DELIVERY_TITLE = "风险与报告";
+/** 项目侧合并后的「报告」交付台文案（#561）。 */
+export const PROJECT_DELIVERY_TITLE = "报告";
 export const PROJECT_DELIVERY_CAPTION = "风险发现与交付结论";
-export const PROJECT_DELIVERY_NAV_SHORT = "风险报告";
+export const PROJECT_DELIVERY_NAV_SHORT = "报告";
 export const PROJECT_DELIVERY_EYEBROW = "PROJECT DELIVERY";
 export const PROJECT_DELIVERY_SUBTITLE =
   "本项目风险发现与报告交付闭环。跨项目检索请用「跨项目发现」。";

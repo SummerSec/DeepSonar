@@ -69,7 +69,7 @@ test("project delivery desk merges risk and reports and stays distinct from cros
   assert.match(shell, /跨项目发现/);
   assert.match(layout, /to: "findings"/);
   assert.doesNotMatch(layout, /to: "reports"/);
-  assert.match(layout, /风险报告/);
+  assert.match(layout, /label:\s*"报告"/);
   assert.match(app, /ProjectDeliveryPage/);
   assert.match(app, /panel=reports/);
   assert.match(delivery, /FindingsPage scope="project" hidePageChrome/);
