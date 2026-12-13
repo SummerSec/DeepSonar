@@ -47,6 +47,8 @@ import { CanvasLegend } from "./CanvasLegend";
 import { findingTraceIds, traceDisplayIds, type TraceFocusMode } from "./finding-trace-focus";
 import { shouldRenderCanvasOverlays } from "./task-workbench-layers";
 import { filterCanvasNodeIds } from "./canvas/canvas-filter";
+import { useCanvasHighlight } from "./canvas/canvas-highlight";
+import { CanvasNodeActionsProvider } from "./canvas/canvas-node-context";
 import { toFlow } from "./canvas/canvas-projection";
 import { CanvasFilterPanel } from "./canvas/CanvasFilterPanel";
 import { CanvasLedgerStack } from "./canvas/CanvasLedgerStack";
@@ -65,8 +67,8 @@ import {
 export { EDGE_STYLE } from "./edge-style";
 export { CANVAS_BROADCAST_POLL_MS, CANVAS_DELTA_POLL_MS, CANVAS_MESSAGE_POLL_MS };
 
-/** Avoid a main-thread ELK layout spike on large topology snapshots. */
-export const ELK_NODE_THRESHOLD = 200;
+/** ELK 已迁入单例 Web Worker，避免主线程卡顿，支持更高节点阈值后才回退动态列布局。 */
+export const ELK_NODE_THRESHOLD = 600;
 
 export function CanvasView({
   canvasId,
@@ -96,8 +98,6 @@ export function CanvasView({
   humanMessagePanelCollapsed?: boolean;
   onToggleHumanMessagePanel?: () => void;
 }) {
-  const [hovered, setHovered] = useState<string | null>(null);
-  const [focused, setFocused] = useState<string | null>(null);
   const [localMessagePanelCollapsed, setLocalMessagePanelCollapsed] = useState(true);
   const messagePanelCollapsed = onToggleHumanMessagePanel ? humanMessagePanelCollapsed : localMessagePanelCollapsed;
   const toggleMessagePanel = onToggleHumanMessagePanel ?? (() => setLocalMessagePanelCollapsed((open) => !open));
@@ -125,10 +125,10 @@ export function CanvasView({
   const [childExtra, setChildExtra] = useState<Map<string, number>>(() => new Map());
   const canvasRootRef = useRef<HTMLDivElement>(null);
   const resetLayoutRef = useRef<() => void>(() => {});
+  const resetHighlightRef = useRef<() => void>(() => {});
 
   const resetProjectionState = useCallback(() => {
-    setHovered(null);
-    setFocused(null);
+    resetHighlightRef.current();
     resetLayoutRef.current();
     setMaxDepth(DEFAULT_MAX_DEPTH);
     setVisibleNodeBudget(DEFAULT_VISIBLE_NODE_BUDGET);
@@ -151,6 +151,7 @@ export function CanvasView({
     messageError,
   } = useCanvasSync({
     canvasId,
+    active,
     focusNodeId,
     onData,
     onResetCanvas: resetProjectionState,
@@ -159,6 +160,7 @@ export function CanvasView({
   useEffect(() => {
     if (!active) {
       clearSelected();
+      canvasRootRef.current?.classList.remove("is-viewport-moving");
     }
   }, [active, clearSelected]);
 
@@ -424,7 +426,7 @@ export function CanvasView({
     [broadcastProjection, selectedBroadcastOverlayNodeId],
   );
 
-  // 只物化当前展示子图的 flow 节点，坐标来自最新布局
+  // 只物化当前展示子图的 flow 节点，坐标来自最新布局；操作回调由稳定 Context 派发。
   const { visibleNodes, visibleEdges } = useMemo(() => {
     if (!data || displayIds.size === 0) return { visibleNodes: [] as Node[], visibleEdges: [] as Edge[] };
     const subset: CanvasData = {
@@ -443,7 +445,7 @@ export function CanvasView({
       collapsedIds,
       outgoing,
       childExtra,
-      handlers,
+      null,
       traceActive ? traceIds.nodeIds : new Set<string>(),
       traceActive ? traceIds.edgeIds : new Set<string>(),
       traceMode,
@@ -466,7 +468,6 @@ export function CanvasView({
     expandedIds,
     fallbackPos,
     filterActive,
-    handlers,
     outgoing,
     traceActive,
     traceIds.edgeIds,
@@ -475,22 +476,28 @@ export function CanvasView({
     visibleTopology,
   ]);
 
-  // 只更新高亮样式，不因指针经过而重算布局或连线路径。
-  const highlight = active ? hovered ?? focused : null;
-  const projected = useMemo(() => {
-    if (!highlight || !displayIds.has(highlight)) return { nodes: visibleNodes, edges: visibleEdges };
-    const adjacent = new Set([highlight]);
-    const edges = visibleEdges.map((edge) => {
-      const match = edge.source === highlight || edge.target === highlight;
-      if (match) adjacent.add(edge.source).add(edge.target);
-      return { ...edge, className: `${edge.className} ${match ? "is-related" : "is-dimmed"}` };
-    });
-    const nodes = visibleNodes.map((node) => ({
-      ...node,
-      className: node.id === highlight ? "is-highlighted" : adjacent.has(node.id) ? undefined : "is-dimmed",
-    }));
-    return { nodes, edges };
-  }, [highlight, displayIds, visibleEdges, visibleNodes]);
+  const {
+    resetHighlight,
+    onNodeMouseEnter,
+    onNodeMouseLeave,
+    onFocusCapture,
+    onBlurCapture,
+  } = useCanvasHighlight({
+    active,
+    canvasRootRef,
+    displayIds,
+    visibleEdges,
+    visibleNodes,
+  });
+  resetHighlightRef.current = resetHighlight;
+
+  const onMoveStart = useCallback(() => {
+    canvasRootRef.current?.classList.add("is-viewport-moving");
+  }, []);
+
+  const onMoveEnd = useCallback(() => {
+    canvasRootRef.current?.classList.remove("is-viewport-moving");
+  }, []);
 
   const { exportingImage, exportImageError, exportCanvasImage } = useCanvasExportImage({
     canvasId,
@@ -615,107 +622,111 @@ export function CanvasView({
         onToggleMessagePanel={toggleMessagePanel}
         onSelectNode={setSelected}
       />
-      <ReactFlow
-        className={active && visibleNodes.length <= 80 ? "h-full w-full" : "h-full w-full is-static"}
-        nodes={projected.nodes}
-        edges={projected.edges}
-        onNodeMouseEnter={(_, node) => setHovered(node.id)}
-        onNodeMouseLeave={() => setHovered(null)}
-        onFocusCapture={(event) => setFocused(event.target.closest<HTMLElement>(".react-flow__node")?.dataset.id ?? null)}
-        onBlurCapture={() => setFocused(null)}
-        nodeTypes={nodeTypes}
-        edgeTypes={canvasEdgeTypes}
-        defaultEdgeOptions={{ type: ORTHOGONAL_EDGE_TYPE }}
-        onNodeClick={onNodeClick}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        elementsSelectable
-        minZoom={FULL_GRAPH_MIN_ZOOM}
-        maxZoom={2}
-        proOptions={{ hideAttribution: false }}
-      >
-        <CanvasViewportController
-          generation={viewportGeneration}
+      <CanvasNodeActionsProvider actions={handlers}>
+        <ReactFlow
+          className={active && visibleNodes.length <= 80 ? "h-full w-full" : "h-full w-full is-static"}
           nodes={visibleNodes}
-          traceNodeIds={traceIds.nodeIds}
-          traceActive={traceActive}
-          focusNodeId={focusNodeId}
-        />
-        <Background variant={BackgroundVariant.Dots} gap={28} size={1.2} color="var(--deepsonar-canvas-grid-dot)" />
-        <Controls showInteractive={false} position="bottom-right" />
-        <CanvasMiniMap nodes={visibleNodes} />
-        <Panel position="top-left" className="canvas-chrome-panel pointer-events-none">
-          <CanvasFilterPanel
+          edges={visibleEdges}
+          onNodeMouseEnter={onNodeMouseEnter}
+          onNodeMouseLeave={onNodeMouseLeave}
+          onFocusCapture={onFocusCapture}
+          onBlurCapture={onBlurCapture}
+          onMoveStart={onMoveStart}
+          onMoveEnd={onMoveEnd}
+          nodeTypes={nodeTypes}
+          edgeTypes={canvasEdgeTypes}
+          defaultEdgeOptions={{ type: ORTHOGONAL_EDGE_TYPE }}
+          onNodeClick={onNodeClick}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          elementsSelectable
+          minZoom={FULL_GRAPH_MIN_ZOOM}
+          maxZoom={2}
+          proOptions={{ hideAttribution: false }}
+        >
+          <CanvasViewportController
+            generation={viewportGeneration}
+            nodes={visibleNodes}
+            traceNodeIds={traceIds.nodeIds}
             traceActive={traceActive}
-            traceNodeCount={traceIds.nodeIds.size}
-            traceEdgeCount={traceIds.edgeIds.size}
-            traceMode={traceMode}
-            onChangeTraceMode={setTraceMode}
-            onExitTrace={onExitTrace}
-            filtersOpen={filtersOpen}
-            onSetFiltersOpen={setFiltersOpen}
-            filterActive={filterActive}
-            matchedCount={matchedCount}
-            visibleNodeCount={visibleNodes.length}
-            totalNodeCount={totalNodeCount}
-            depthHiddenCount={depthHiddenCount}
-            layeredHiddenCount={layeredHiddenCount}
-            renderTruncated={renderTruncated}
-            fullProjectionRequested={fullProjectionRequested}
-            manualOverrideCount={manualOverrideCount}
-            expandedCount={expandedIds.size}
-            collapsedCount={collapsedIds.size}
-            manualOverrideHint={manualOverrideHint}
-            hiddenEdgesLabel={hiddenEdgesLabel}
-            elkSkipped={layoutSubgraph.nodes.length > ELK_NODE_THRESHOLD}
-            depthSummary={depthSummary}
-            maxDepth={maxDepth}
-            graphMaxDepth={graphMaxDepth}
-            onChangeMaxDepth={setMaxDepth}
-            onBlurMaxDepth={() => {
-              // 失焦兜底：非法/空 → 默认 3；超出图深 → 夹到图深
-              setMaxDepth((d) => {
-                if (!Number.isFinite(d) || d < 1) return DEFAULT_MAX_DEPTH;
-                return Math.max(1, Math.min(graphMaxDepth, Math.trunc(d)));
-              });
-            }}
-            isFullyOpen={isFullyOpen}
-            isDefaultCollapsed={isDefaultCollapsed}
-            onExpandAll={expandAll}
-            onCollapseToDefault={collapseToDefault}
-            canRevealMoreProjection={canRevealMoreProjection}
-            onRevealMoreProjection={revealMoreProjection}
-            kindFilter={kindFilter}
-            onChangeKindFilter={setKindFilter}
-            severityFilter={severityFilter}
-            onChangeSeverityFilter={setSeverityFilter}
-            roleFilter={roleFilter}
-            roleOptions={roleOptions}
-            onChangeRoleFilter={setRoleFilter}
-            statusFilter={statusFilter}
-            statusOptions={statusOptions}
-            onChangeStatusFilter={setStatusFilter}
-            query={query}
-            onChangeQuery={setQuery}
-            showContext={showContext}
-            onChangeShowContext={setShowContext}
-            onClearFilters={() => {
-              setKindFilter([]);
-              setSeverityFilter([]);
-              setRoleFilter([]);
-              setStatusFilter([]);
-              setQuery("");
-            }}
-            exportingImage={exportingImage}
-            onExportImage={() => void exportCanvasImage()}
+            focusNodeId={focusNodeId}
           />
-        </Panel>
-        <Panel position="bottom-left" className="canvas-legend-panel pointer-events-none">
-          <div className="pointer-events-auto">
-            <CanvasLegend />
-          </div>
-        </Panel>
-      </ReactFlow>
+          <Background variant={BackgroundVariant.Dots} gap={28} size={1.2} color="var(--deepsonar-canvas-grid-dot)" />
+          <Controls showInteractive={false} position="bottom-right" />
+          <CanvasMiniMap nodes={visibleNodes} />
+          <Panel position="top-left" className="canvas-chrome-panel pointer-events-none">
+            <CanvasFilterPanel
+              traceActive={traceActive}
+              traceNodeCount={traceIds.nodeIds.size}
+              traceEdgeCount={traceIds.edgeIds.size}
+              traceMode={traceMode}
+              onChangeTraceMode={setTraceMode}
+              onExitTrace={onExitTrace}
+              filtersOpen={filtersOpen}
+              onSetFiltersOpen={setFiltersOpen}
+              filterActive={filterActive}
+              matchedCount={matchedCount}
+              visibleNodeCount={visibleNodes.length}
+              totalNodeCount={totalNodeCount}
+              depthHiddenCount={depthHiddenCount}
+              layeredHiddenCount={layeredHiddenCount}
+              renderTruncated={renderTruncated}
+              fullProjectionRequested={fullProjectionRequested}
+              manualOverrideCount={manualOverrideCount}
+              expandedCount={expandedIds.size}
+              collapsedCount={collapsedIds.size}
+              manualOverrideHint={manualOverrideHint}
+              hiddenEdgesLabel={hiddenEdgesLabel}
+              elkSkipped={layoutSubgraph.nodes.length > ELK_NODE_THRESHOLD}
+              depthSummary={depthSummary}
+              maxDepth={maxDepth}
+              graphMaxDepth={graphMaxDepth}
+              onChangeMaxDepth={setMaxDepth}
+              onBlurMaxDepth={() => {
+                // 失焦兜底：非法/空 → 默认 3；超出图深 → 夹到图深
+                setMaxDepth((d) => {
+                  if (!Number.isFinite(d) || d < 1) return DEFAULT_MAX_DEPTH;
+                  return Math.max(1, Math.min(graphMaxDepth, Math.trunc(d)));
+                });
+              }}
+              isFullyOpen={isFullyOpen}
+              isDefaultCollapsed={isDefaultCollapsed}
+              onExpandAll={expandAll}
+              onCollapseToDefault={collapseToDefault}
+              canRevealMoreProjection={canRevealMoreProjection}
+              onRevealMoreProjection={revealMoreProjection}
+              kindFilter={kindFilter}
+              onChangeKindFilter={setKindFilter}
+              severityFilter={severityFilter}
+              onChangeSeverityFilter={setSeverityFilter}
+              roleFilter={roleFilter}
+              roleOptions={roleOptions}
+              onChangeRoleFilter={setRoleFilter}
+              statusFilter={statusFilter}
+              statusOptions={statusOptions}
+              onChangeStatusFilter={setStatusFilter}
+              query={query}
+              onChangeQuery={setQuery}
+              showContext={showContext}
+              onChangeShowContext={setShowContext}
+              onClearFilters={() => {
+                setKindFilter([]);
+                setSeverityFilter([]);
+                setRoleFilter([]);
+                setStatusFilter([]);
+                setQuery("");
+              }}
+              exportingImage={exportingImage}
+              onExportImage={() => void exportCanvasImage()}
+            />
+          </Panel>
+          <Panel position="bottom-left" className="canvas-legend-panel pointer-events-none">
+            <div className="pointer-events-auto">
+              <CanvasLegend />
+            </div>
+          </Panel>
+        </ReactFlow>
+      </CanvasNodeActionsProvider>
       {/*
         节点详情分流：
         - fact/finding/root/note/human/report：优先看节点 body（description/summary 等）
