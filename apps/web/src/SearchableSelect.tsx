@@ -1,7 +1,15 @@
 import { CaretDown, Check, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { filterSelectOptions, optionTitle, selectKeyAction, toggleMultiValue, type SelectOption } from "./searchable-select-model";
+import {
+  filterSelectOptions,
+  invertVisibleValues,
+  optionTitle,
+  selectAllVisibleValues,
+  selectKeyAction,
+  toggleMultiValue,
+  type SelectOption,
+} from "./searchable-select-model";
 
 interface BaseProps {
   options: readonly SelectOption[];
@@ -48,7 +56,7 @@ function moveFocusFrom(anchor: HTMLElement, direction: 1 | -1): void {
   (next ?? anchor).focus();
 }
 
-function SelectPopup({ options, optionIcon, selected, multiple, clearable, searchable, onSelect, onClear, onClose, anchor, popupId, emptyText }: {
+function SelectPopup({ options, optionIcon, selected, multiple, clearable, searchable, onSelect, onReplace, onClear, onClose, anchor, popupId, emptyText }: {
   options: readonly SelectOption[];
   optionIcon?: BaseProps["optionIcon"];
   selected: readonly string[];
@@ -56,6 +64,7 @@ function SelectPopup({ options, optionIcon, selected, multiple, clearable, searc
   clearable: boolean;
   searchable: boolean;
   onSelect: (value: string) => void;
+  onReplace?: (values: string[]) => void;
   onClear: () => void;
   onClose: () => void;
   anchor: HTMLElement;
@@ -186,11 +195,15 @@ function SelectPopup({ options, optionIcon, selected, multiple, clearable, searc
           </button>;
         }) : <div className="theme-muted px-3 py-8 text-center text-[11px]">{emptyText}</div>}
       </div>
-      {(multiple || (clearable && selected.length > 0)) && <div className="theme-divider flex shrink-0 flex-wrap items-center justify-between gap-1 border-t px-2 py-1.5">
-        <span className="theme-muted font-mono text-[9px]">{multiple ? `已选 ${selected.length} 项` : "单选"}</span>
-        <div className="flex items-center gap-1.5">
-          {clearable && selected.length > 0 && <button type="button" onClick={onClear} className="theme-muted rounded px-2 py-1 text-[10px] hover:bg-[var(--surface-tint-strong)] hover:text-[var(--text)]">清空</button>}
-          {multiple && <button type="button" onClick={() => { onClose(); anchor.focus(); }} className="rounded bg-acc-500/[.12] px-2.5 py-1 text-[10px] text-acc-400 ring-1 ring-acc-400/20">完成</button>}
+      {(multiple || (clearable && selected.length > 0)) && <div className="theme-divider flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t px-2.5 py-2">
+        <span className="theme-muted font-mono text-[10px]">{multiple ? `已选 ${selected.length} / ${options.length}` : "单选"}</span>
+        <div className="flex flex-wrap items-center gap-1">
+          {multiple && onReplace && visible.some((o) => !o.disabled) && <>
+            <button type="button" onClick={() => onReplace(selectAllVisibleValues(selected, visible))} className="theme-muted rounded px-2 py-1 text-[11px] hover:bg-[var(--surface-tint-strong)] hover:text-[var(--text)]">{query.trim() ? "全选匹配" : "全选"}</button>
+            <button type="button" onClick={() => onReplace(invertVisibleValues(selected, visible))} className="theme-muted rounded px-2 py-1 text-[11px] hover:bg-[var(--surface-tint-strong)] hover:text-[var(--text)]">反选</button>
+          </>}
+          {clearable && selected.length > 0 && <button type="button" onClick={onClear} className="theme-muted rounded px-2 py-1 text-[11px] hover:bg-[var(--surface-tint-strong)] hover:text-[var(--text)]">{multiple ? "全不选" : "清空"}</button>}
+          {multiple && <button type="button" onClick={() => { onClose(); anchor.focus(); }} className="rounded bg-acc-500/[.14] px-2.5 py-1 text-[11px] font-medium text-acc-400 ring-1 ring-acc-400/25">完成</button>}
         </div>
       </div>}
     </div>, document.body,
@@ -250,6 +263,6 @@ export function SearchableMultiSelect({ value, onChange, options, optionIcon, pl
   return <>
     <Trigger selectedOptions={selectedOptions} selectionCount={value.length} placeholder={placeholder} label={label} ariaLabel={ariaLabel} open={open} popupId={popupId} triggerRef={triggerRef} onToggle={() => setOpen((current) => !current)} className={className} />
     {open && triggerRef.current && <SelectPopup options={options} optionIcon={optionIcon} selected={value} multiple clearable searchable
-      onSelect={(next) => onChange(toggleMultiValue(value, next))} onClear={() => onChange([])} onClose={() => setOpen(false)} anchor={triggerRef.current} popupId={popupId} emptyText={emptyText} />}
+      onSelect={(next) => onChange(toggleMultiValue(value, next))} onReplace={onChange} onClear={() => onChange([])} onClose={() => setOpen(false)} anchor={triggerRef.current} popupId={popupId} emptyText={emptyText} />}
   </>;
 }

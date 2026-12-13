@@ -27,6 +27,7 @@ import {
   healthStatusLabel,
   isMagpieRoutingGroup,
   modelIds,
+  normalizeProviderBaseUrl,
   providerDisplayLabel,
   sameLast4CredentialCount,
   sortModelsWithGroupsFirst,
@@ -136,7 +137,7 @@ function draftFromCredential(credential: ProviderCredential): CredentialDraft {
     baseUrl: resolveCredentialBaseUrl(credential),
     defaultModel,
     modelSelectionMode: mode,
-    enabledModels: enabled.length > 0 ? enabled : selectable,
+    enabledModels: mode === "allowlist" ? enabled : [],
     discoveredModels: sortModelsWithGroupsFirst(discovered, defaultModel),
     gatewayVendor: meta.gateway_vendor === "magpie" ? "magpie" : meta.gateway_vendor === "generic" ? "generic" : undefined,
     gatewayVersion: typeof meta.gateway_version === "string" ? meta.gateway_version : null,
@@ -155,7 +156,10 @@ function buildPayloadFromDraft(draft: CredentialDraft): {
   metadata: Record<string, unknown>;
   settingsConfig: Record<string, unknown>;
 } {
-  const baseUrl = draft.baseUrl.trim().replace(/\/+$/u, "");
+  const baseUrl = normalizeProviderBaseUrl(draft.baseUrl).replace(/\/+$/u, "");
+  if (draft.modelSelectionMode === "allowlist" && draft.enabledModels.length === 0) {
+    throw new Error("已选择「仅启用已选模型」，请至少选择 1 个模型或路由组。");
+  }
   const maxConcurrent = parseCredentialConcurrency(draft.maxConcurrent);
   const allKnownModels = sortModelsWithGroupsFirst([
     ...draft.discoveredModels,
@@ -233,7 +237,10 @@ export function ProviderAccountFlow({
       flash("请先填写密钥再测试连接。", "error");
       return;
     }
-    const baseUrl = createDraft.baseUrl.trim().replace(/\/+$/u, "");
+    const baseUrl = normalizeProviderBaseUrl(createDraft.baseUrl).replace(/\/+$/u, "");
+    if (baseUrl !== createDraft.baseUrl) {
+      setCreateDraft((prev) => ({ ...prev, baseUrl }));
+    }
     if (createDraft.provider === "gateway" && !baseUrl) {
       flash("请先填写网关地址（例如 http://127.0.0.1:3425）。", "error");
       return;
@@ -251,9 +258,10 @@ export function ProviderAccountFlow({
       const suggestedModel = firstGroup ?? sorted[0] ?? "";
       setCreateDraft((prev) => ({
         ...prev,
+        baseUrl,
         name: prev.name.trim() || suggestNameFromProbe(baseUrl, result.gateway_vendor, prev.provider),
         discoveredModels: sorted,
-        enabledModels: prev.enabledModels.length > 0 ? prev.enabledModels : sorted,
+        enabledModels: prev.enabledModels,
         defaultModel: prev.defaultModel.trim() || suggestedModel,
         gatewayVendor: result.gateway_vendor ?? prev.gatewayVendor,
         gatewayVersion: result.gateway_version ?? prev.gatewayVersion,
@@ -279,7 +287,10 @@ export function ProviderAccountFlow({
   const probeEditDraft = async (credential: ProviderCredential) => {
     clear();
     const newSecret = effectiveEditorSecret(editDraft.secret);
-    const baseUrl = editDraft.baseUrl.trim().replace(/\/+$/u, "");
+    const baseUrl = normalizeProviderBaseUrl(editDraft.baseUrl).replace(/\/+$/u, "");
+    if (baseUrl !== editDraft.baseUrl) {
+      setEditDraft((prev) => ({ ...prev, baseUrl }));
+    }
     setProbing(true);
     try {
       const result = newSecret
@@ -492,9 +503,6 @@ export function ProviderAccountFlow({
       <div className="provider-page-header">
         <div>
           <h2 className="provider-page-title">模型网关与 Provider</h2>
-          <p className="provider-page-subtitle">
-            推荐使用 Magpie 统一网关：填写一次网关地址、密钥与路由组 ID，Claude Code、Pi 与 DSH 即可共享全部模型。
-          </p>
         </div>
         {!isEmpty && (
           <button
@@ -517,10 +525,7 @@ export function ProviderAccountFlow({
       {createVisible && (
         <div className="provider-surface">
           <div className="provider-surface-head">
-            <div>
-              <h3>{isEmpty ? "连接模型网关" : "添加新连接"}</h3>
-              <p>填写网关地址与密钥后点击「连接并拉取模型」，即可选择 Magpie 路由组或模型 ID。</p>
-            </div>
+            <h3>{isEmpty ? "连接模型网关" : "添加新连接"}</h3>
           </div>
           <CredentialConfigEditor
             mode="create"
@@ -570,10 +575,7 @@ export function ProviderAccountFlow({
       {llmCredentials.length > 0 && (
         <div className="provider-surface">
           <div className="provider-surface-head">
-            <div>
-              <h3>已保存的连接（{llmCredentials.length}）</h3>
-              <p>所有沙箱任务均经 DeepSonar Model Gateway 转发，密钥仅在服务端加密使用。</p>
-            </div>
+            <h3>已保存的连接（{llmCredentials.length}）</h3>
           </div>
           <div className="provider-list" role="list">
             {llmCredentials.map((credential) => {

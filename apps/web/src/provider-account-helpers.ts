@@ -11,7 +11,19 @@ export const CLI_LABEL: Record<string, string> = {
 };
 
 export function isMagpieRoutingGroup(modelId: string): boolean {
-  return modelId.trim().startsWith("group/");
+  const id = modelId.trim();
+  return id.startsWith("group/") || id.startsWith("auto/");
+}
+
+export function normalizeProviderBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)
+    ? trimmed
+    : (/^(?:localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[::1\]|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/|$)/iu.test(trimmed)
+      ? `http://${trimmed}`
+      : `https://${trimmed}`);
+  return withScheme.replace(/\/+$/u, "");
 }
 
 export function sortModelsWithGroupsFirst(models: readonly string[], preferredFirst?: string | null): string[] {

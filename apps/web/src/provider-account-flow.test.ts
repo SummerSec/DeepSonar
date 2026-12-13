@@ -192,3 +192,59 @@ test("#914 deletion reference navigation links only the visible projects and bot
   assert.match(html, /不修改历史 Job 或自动重跑/);
   assert.equal(renderToStaticMarkup(createElement(ProjectCredentialRepairLinks, { references: { count: 0, items: [] } })), "");
 });
+
+test("Magpie allowlist defaults to empty selection and supports searchable multi-select bulk actions", async () => {
+  const { normalizeProviderBaseUrl } = await import("./provider-account-helpers");
+  const { invertVisibleValues, selectAllVisibleValues } = await import("./searchable-select-model");
+  assert.equal(normalizeProviderBaseUrl("http://192.168.3.99:18081/"), "http://192.168.3.99:18081");
+  assert.equal(normalizeProviderBaseUrl("192.168.3.99:18081///"), "http://192.168.3.99:18081");
+  assert.equal(isMagpieRoutingGroup("auto/claude-opus-4-7"), true);
+
+  const opts = [{ value: "group/g1", label: "g1" }, { value: "m1", label: "m1" }, { value: "m2", label: "m2", disabled: true }];
+  assert.deepEqual(selectAllVisibleValues(["existing"], opts), ["existing", "group/g1", "m1"]);
+  assert.deepEqual(invertVisibleValues(["group/g1"], opts), ["m1"]);
+
+  const allowlistHtml = renderToStaticMarkup(createElement(CredentialConfigEditor, {
+    mode: "create",
+    name: "Magpie",
+    onNameChange: () => {},
+    provider: "gateway",
+    onProviderChange: () => {},
+    projectId: "",
+    onProjectIdChange: () => {},
+    projects: [],
+    actorProjectId: null,
+    secret: "magpie-key",
+    onSecretChange: () => {},
+    baseUrl: "http://192.168.3.99:18081",
+    onBaseUrlChange: () => {},
+    defaultModel: "group/group-2",
+    onDefaultModelChange: () => {},
+    modelSelectionMode: "allowlist",
+    onModelSelectionModeChange: () => {},
+    enabledModels: [],
+    onEnabledModelsChange: () => {},
+    discoveredModels: ["group/group-2", "auto/claude-opus-4-7", "openai/gpt-5"],
+    probeStatus: { ok: true, vendor: "magpie", version: "0.1.6343", message: "已拉取 3 个模型" },
+    onProbe: () => {},
+    maxConcurrent: "",
+    onMaxConcurrentChange: () => {},
+    modelConcurrency: [],
+    onModelConcurrencyChange: () => {},
+    wireProtocol: "",
+    onWireProtocolChange: () => {},
+    contextWindowTokens: "",
+    onContextWindowTokensChange: () => {},
+    reasoning: "",
+    onReasoningChange: () => {},
+    customHeadersJson: "",
+    onCustomHeadersJsonChange: () => {},
+    onSubmit: () => {},
+  }));
+  assert.match(allowlistHtml, /搜索并多选路由组或模型/);
+  assert.match(allowlistHtml, /全选（3）/);
+  assert.match(allowlistHtml, /仅选路由组（2）/);
+  assert.match(allowlistHtml, /反选/);
+  assert.match(allowlistHtml, /全不选/);
+  assert.doesNotMatch(flow, /enabledModels: prev\.enabledModels\.length > 0 \? prev\.enabledModels : sorted/);
+});

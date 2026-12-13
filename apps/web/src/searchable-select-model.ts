@@ -37,6 +37,30 @@ export function toggleMultiValue(values: readonly string[], value: string): stri
   return values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
 }
 
+export function selectAllVisibleValues(
+  values: readonly string[],
+  visible: readonly SelectOption[],
+): string[] {
+  const next = new Set(values);
+  for (const option of visible) {
+    if (!option.disabled) next.add(option.value);
+  }
+  return [...next];
+}
+
+export function invertVisibleValues(
+  values: readonly string[],
+  visible: readonly SelectOption[],
+): string[] {
+  const next = new Set(values);
+  for (const option of visible) {
+    if (option.disabled) continue;
+    if (next.has(option.value)) next.delete(option.value);
+    else next.add(option.value);
+  }
+  return [...next];
+}
+
 export function readMultiSearchParam(params: URLSearchParams, key: string): string[] {
   return [...new Set(params.getAll(key).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean))];
 }
