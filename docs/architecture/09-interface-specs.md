@@ -388,7 +388,7 @@ Control `graph_query` 支持分页只读 `plan_gap`，`submit_hub_decision` / `r
 
 `graph_query(kind=plan_objective)` 为独立 Job-scoped 只读入口：初始 L0/overview 仅返有界 handle，objective 查询独立于已接受 Plan 返回 `items[0]` 完整持久化 tuple，不提供 selectors、cross-scope 或 wholeGraph；预算或 input hash 不满足时明确失败。
 
-`graph_query(kind=delta, since_revision)`（#1580）为 Job-scoped 增量新息只读入口：复用 `canvases.change_revision` 与 `canvas_changes` 水位返回自 `since_revision` 以来的新增/变更节点、边与 Finding 状态变化，同时遵守 `GraphScope` 盲审隔离（`verify` scope 隐藏 maker 标题、摘要与严重度，所有 scope 排除内部 `job` 节点与敏感键）及字节预算；水位落后保留下界或超前当前版本时返回可修正 `graph_query_cursor_gap` 指引先经 `overview`/`index` 重同步。`overview` 与初始图快照附带 `canvas_revision` 供后续增量续读。
+`graph_query(kind=delta, since_revision)`（#1580）为 Job-scoped 增量新息只读入口：在单个 `REPEATABLE READ READ ONLY` 事务快照内读取 `canvases.change_revision`、`canvas_changes`（含 `applyHumanDisposition` 写入的 `meta(kind="finding_disposition")` 处置变更及时间兜底）与同一快照的 `hub_decision_revision`，不再触发全量 `loadCanvas`；按 `revision` 原子递增顺序分页交付，返回 `delivered_revision` / `has_more` / `next_cursor` / `resync_required`，严格禁止在截断或响应超字节被拒时推进至 `upper_revision` 跳过未交付记录。同时遵守 `GraphScope` 盲审隔离（`verify` scope 隐藏 maker 标题、摘要与严重度，所有 scope 排除内部 `job` 节点与敏感键）及字节预算；水位越界返回可修正 `graph_query_cursor_gap` 指引先经 `overview`/`index` 重同步。`overview` 与初始图快照附带 `canvas_revision` 供后续增量续读。
 
 #### 成果候选入口（#767）
 
