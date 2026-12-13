@@ -1,7 +1,7 @@
 # 运行时镜像发布
 
 > 状态：**运维契约与历史发布记录**。正式版本和附件以 [GitHub Releases](https://github.com/SummerSec/DeepSonar/releases) 为准。已发布的 tag 与镜像不可变。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 
 | 场景 | 先查什么 |
 | --- | --- |
@@ -83,7 +83,7 @@ schema 仍为 67（2026-11-06 对照 `apps/scheduler/src/schema-version.ts` 与 
 | `deepsonar-scheduler` / `deepsonar-web` / `deepsonar-image-admission` | `linux/amd64,linux/arm64` |
 | `deepsonar-assets-helper` / `deepsonar-silo` | `linux/amd64,linux/arm64`（上游 busybox / pgsty/silo digest 已含 arm64） |
 
-控制面 Dockerfile 的 `node:24-alpine` pin 必须是含 amd64+arm64 的 OCI index；静态门禁见 `pnpm ci:unit:control-plane-platforms`（亦挂入 `pnpm ci:images`）。发布后可用 `docker buildx imagetools inspect` 验收 index 同时含两平台。
+控制面 Dockerfile 基础镜像均为含 `amd64+arm64` 的不可变 OCI index digest：`deepsonar-scheduler` 使用 `node:24-bookworm-slim`（内置 glibc / Lean 4 `vulnology` 二进制，由构建期与 CI 双架构原生 `serve` 冒烟验证，#1581），`deepsonar-web` 与 `deepsonar-image-admission` 使用 `node:24-alpine`；静态门禁见 `pnpm ci:unit:control-plane-platforms`（亦挂入 `pnpm ci:images`）。发布后可用 `docker buildx imagetools inspect` 验收 index 同时含两平台。
 
 ## Web 隔离构建回归
 
