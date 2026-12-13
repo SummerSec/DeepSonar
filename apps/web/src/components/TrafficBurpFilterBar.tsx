@@ -233,7 +233,7 @@ export function TrafficBurpFilterBar({
     <div className="traffic-filter-bar">
       {/* Row 1: 协议分段与快捷开关 */}
       <div className="traffic-filter-row">
-        <div className="ds-segmented" role="tablist" aria-label="流量协议分类">
+        <div className="ds-segmented max-w-full flex-nowrap overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="流量协议分类">
           {HISTORY_TABS.map((tab) => (
             <button
               key={tab.id}

@@ -90,6 +90,17 @@
   border-top: 1px solid var(--line);
 }
 
+.traffic-filter-row .ds-segmented {
+  flex-wrap: nowrap;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.traffic-filter-row .ds-segmented::-webkit-scrollbar {
+  display: none;
+}
+
 .traffic-quick-checks {
   display: flex;
   flex-wrap: wrap;
@@ -302,6 +313,8 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
 
 /* 表格表面 */
 .traffic-table-wrap {
+  width: 100%;
+  container-type: inline-size;
   background: var(--panel-raised);
   border: 1px solid var(--line);
   border-radius: 18px;
@@ -349,12 +362,58 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
 }
 
 .traffic-col-target {
-  width: 34%;
+  width: 30%;
+  min-width: 200px;
   max-width: 0;
 }
 
 .traffic-col-path {
-  max-width: 210px;
+  max-width: 185px;
+}
+
+.traffic-col-actions {
+  white-space: nowrap;
+}
+
+.traffic-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.traffic-row-detail-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-control);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms var(--ease-decel), background-color 120ms var(--ease-decel), color 120ms var(--ease-decel);
+}
+
+.traffic-row-detail-btn:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+  color: var(--accent);
+}
+
+.traffic-row-detail-btn.is-active {
+  border-color: rgb(var(--accent-rgb) / 0.55);
+  background: var(--surface-selected);
+  color: var(--accent);
+}
+
+.traffic-row-detail-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .traffic-table tbody tr:last-child td {
@@ -374,23 +433,60 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
   background: var(--surface-selected);
 }
 
+.traffic-detail-row:hover {
+  background: transparent;
+}
+
 .traffic-detail-cell {
   padding: 0 !important;
+  border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
 
-/* 证据详情面板：内嵌展开，零多余外框 */
+/* 行下展开容器：以表格外框可视宽度为基准左贴齐，窄屏横滚表格时详情不裁切 */
+.traffic-detail-inline-frame {
+  position: sticky;
+  left: 0;
+  width: 100cqi;
+  max-width: 100%;
+  box-sizing: border-box;
+  border-top: 2px solid color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+/* 证据详情面板：行下内联展开，零多余外框 */
 .traffic-detail {
   display: flex;
   flex-direction: column;
   background: var(--panel);
+  scroll-margin-top: 16px;
 }
 
 .traffic-detail.is-standalone {
+  min-height: 240px;
   border: 1px solid var(--line);
   border-radius: 18px;
   overflow: hidden;
   background: var(--panel-raised);
+  scroll-margin-top: 16px;
+}
+
+.traffic-detail-heading {
+  margin: 0;
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text);
+  outline: none;
+  border-radius: 8px;
+}
+
+.traffic-detail-heading:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
 }
 
 .traffic-detail-head {
@@ -569,6 +665,25 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
   }
 }
 
+@media (max-width: 960px) {
+  .traffic-col-actions {
+    position: sticky;
+    right: 0;
+    z-index: 1;
+    background: var(--panel-raised);
+    box-shadow: -1px 0 0 var(--line);
+  }
+
+  .traffic-table thead .traffic-col-actions {
+    background: var(--panel-raised);
+    background-image: linear-gradient(var(--surface-thead), var(--surface-thead));
+  }
+
+  .traffic-table-row.is-selected .traffic-col-actions {
+    background: color-mix(in srgb, var(--panel-raised) 88%, var(--accent) 12%);
+  }
+}
+
 @media (max-width: 640px) {
   .traffic-page {
     padding: 16px;
@@ -587,7 +702,8 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
 @media (pointer: coarse) {
   .traffic-btn,
   .traffic-search-box,
-  .traffic-toggle-chip {
+  .traffic-toggle-chip,
+  .traffic-row-detail-btn {
     min-height: 44px;
   }
 }

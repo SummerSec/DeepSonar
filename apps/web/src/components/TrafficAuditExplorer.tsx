@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   CAPTURE_STATE_COPY,
@@ -53,6 +53,13 @@ function statusBadgeTone(code: number | null): string {
   return "is-danger";
 }
 
+function preferredScrollBehavior(): ScrollBehavior {
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    return "auto";
+  }
+  return "smooth";
+}
+
 export interface TrafficAuditExplorerProps {
   scope: "task" | "project" | "global";
   projectId?: string;
@@ -74,11 +81,37 @@ export function TrafficAuditExplorer({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const detailPanelId = useId();
+  const detailSectionRef = useRef<HTMLElement | null>(null);
+  const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const triggerRefs = useRef(new Map<string, HTMLButtonElement>());
+  const lastTriggerIdRef = useRef<string | null>(initialEvidenceId ?? null);
+  const pendingRestoreFocusIdRef = useRef<string | null>(null);
+  const pendingLoadedScrollIdRef = useRef<string | null>(null);
+
   const [selectedId, setSelectedId] = useState<string | null>(initialEvidenceId ?? null);
+  const [detailFocusSeq, setDetailFocusSeq] = useState(0);
   const [detail, setDetail] = useState<TrafficEvidenceRecord | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [rawPayload, setRawPayload] = useState<TrafficRawPayloadResponse | null>(null);
   const [rawError, setRawError] = useState<string | null>(null);
   const [rawLoading, setRawLoading] = useState(false);
+
+  const openDetail = useCallback((id: string) => {
+    lastTriggerIdRef.current = id;
+    pendingRestoreFocusIdRef.current = null;
+    pendingLoadedScrollIdRef.current = id;
+    setSelectedId(id);
+    setDetailFocusSeq((seq) => seq + 1);
+  }, []);
+
+  const closeDetail = useCallback((options?: { restoreFocus?: boolean }) => {
+    pendingLoadedScrollIdRef.current = null;
+    pendingRestoreFocusIdRef.current = options?.restoreFocus === false
+      ? null
+      : (lastTriggerIdRef.current ?? selectedId);
+    setSelectedId(null);
+  }, [selectedId]);
 
   const loadList = useCallback(() => {
     setRefreshTick((t) => t + 1);
@@ -138,11 +171,14 @@ export function TrafficAuditExplorer({
   useEffect(() => {
     if (!selectedId) {
       setDetail(null);
+      setDetailLoading(false);
       setRawPayload(null);
       setRawError(null);
       return;
     }
     let cancelled = false;
+    setDetail(null);
+    setDetailLoading(true);
     setRawLoading(true);
     setRawError(null);
     setRawPayload(null);
@@ -151,6 +187,7 @@ export function TrafficAuditExplorer({
       .then(async (rec) => {
         if (cancelled) return;
         setDetail(rec);
+        setDetailLoading(false);
         if (rec.raw_visibility === "available") {
           try {
             const raw = await trafficAuditApi.raw(selectedId);
@@ -161,7 +198,10 @@ export function TrafficAuditExplorer({
         }
       })
       .catch((err) => {
-        if (!cancelled) setRawError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) {
+          setDetailLoading(false);
+          setRawError(err instanceof Error ? err.message : String(err));
+        }
       })
       .finally(() => {
         if (!cancelled) setRawLoading(false);
@@ -170,6 +210,36 @@ export function TrafficAuditExplorer({
       cancelled = true;
     };
   }, [selectedId, refreshTick]);
+
+  // 激活某行详情后，将焦点交接至紧随该行展开的详情标题，仅在详情超出视口边缘时轻柔对齐
+  useEffect(() => {
+    if (!selectedId || detailFocusSeq === 0) return;
+    const section = detailSectionRef.current;
+    const heading = detailHeadingRef.current;
+    section?.scrollIntoView?.({ behavior: preferredScrollBehavior(), block: "nearest" });
+    heading?.focus?.({ preventScroll: true });
+  }, [selectedId, detailFocusSeq]);
+
+  // 详情与原文加载完成高度变化后，若底部贴近视口外沿则顺带对齐
+  useEffect(() => {
+    if (!selectedId || detailLoading || rawLoading) return;
+    if (detail?.id !== selectedId && !rawError) return;
+    if (pendingLoadedScrollIdRef.current !== selectedId) return;
+    pendingLoadedScrollIdRef.current = null;
+    detailSectionRef.current?.scrollIntoView?.({ behavior: preferredScrollBehavior(), block: "nearest" });
+  }, [selectedId, detail?.id, detailLoading, rawLoading, rawError]);
+
+  // 收起详情后将焦点交还至原触发行按钮
+  useEffect(() => {
+    if (selectedId !== null) return;
+    const targetId = pendingRestoreFocusIdRef.current;
+    if (!targetId) return;
+    pendingRestoreFocusIdRef.current = null;
+    const trigger = triggerRefs.current.get(targetId);
+    if (!trigger || !trigger.isConnected) return;
+    trigger.scrollIntoView?.({ behavior: preferredScrollBehavior(), block: "nearest" });
+    trigger.focus?.({ preventScroll: true });
+  }, [selectedId]);
 
   const resetFilters = () => {
     setFilter(INITIAL_BURP_FILTER);
@@ -181,6 +251,7 @@ export function TrafficAuditExplorer({
   const unknownAttributionCount = data ? data.items.filter((i) => i.attribution_status === "unknown").length : 0;
   const totalBytesCaptured = data ? data.sessions.reduce((sum, s) => sum + s.bytes_captured, 0) : 0;
   const alertedSessions = data ? data.sessions.filter((s) => s.alert_code || s.records_dropped > 0) : [];
+  const selectedInVisibleList = Boolean(selectedId && data?.items.some((item) => item.id === selectedId));
 
   return (
     <div className="flex flex-col gap-4">
@@ -269,7 +340,7 @@ export function TrafficAuditExplorer({
                     <th>归属</th>
                     <th>采集</th>
                     <th>路径（目标 → 出口）</th>
-                    <th>任务</th>
+                    <th className="traffic-col-actions">操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -278,79 +349,124 @@ export function TrafficAuditExplorer({
                     const targetDisplay = `${item.method ? `${item.method} ` : ""}${item.target_host ?? "—"}${item.target_port ? `:${item.target_port}` : ""}${item.path_query ?? ""}`;
                     const pathDisplay = `${item.observed_target_ip} → ${item.observed_egress_ip}`;
                     return (
-                      <tr
-                        key={item.id}
-                        onClick={() => setSelectedId(active ? null : item.id)}
-                        aria-selected={active}
-                        className={`traffic-table-row ${active ? "is-selected" : ""}`}
-                      >
-                        <td title={item.observed_at} className="whitespace-nowrap font-mono text-[12px] text-[var(--muted)]">
-                          {item.observed_at.slice(11, 19)}
-                        </td>
-                        <td className="whitespace-nowrap">
-                          <span className="traffic-badge">{item.protocol.toUpperCase()}</span>
-                          <div className="mt-1 text-[11px] text-[var(--muted)]">
-                            {TRAFFIC_CLASS_LABEL[item.traffic_class] ?? item.traffic_class}
-                          </div>
-                        </td>
-                        <td title={targetDisplay} className="traffic-col-target">
-                          <div className="truncate font-mono text-[12px] text-[var(--text)]">
-                            {item.method && <span className="mr-1.5 font-semibold text-[var(--accent)]">{item.method}</span>}
-                            {item.target_host ?? "—"}
-                            {item.target_port ? `:${item.target_port}` : ""}
-                            {item.path_query ?? ""}
-                          </div>
-                          {item.matched_in && item.matched_in.length > 0 && (
-                            <div className="mt-1 flex flex-wrap gap-1">
-                              {item.matched_in.map((loc) => (
-                                <span key={loc} className="traffic-badge is-info text-[10px]">
-                                  命中 {MATCH_LOCATION_LABEL[loc] ?? loc}
-                                </span>
-                              ))}
+                      <Fragment key={item.id}>
+                        <tr
+                          onClick={() => {
+                            if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
+                            if (active) closeDetail({ restoreFocus: true });
+                            else openDetail(item.id);
+                          }}
+                          aria-selected={active}
+                          className={`traffic-table-row ${active ? "is-selected" : ""}`}
+                        >
+                          <td title={item.observed_at} className="whitespace-nowrap font-mono text-[12px] text-[var(--muted)]">
+                            {item.observed_at.slice(11, 19)}
+                          </td>
+                          <td className="whitespace-nowrap">
+                            <span className="traffic-badge">{item.protocol.toUpperCase()}</span>
+                            <div className="mt-1 text-[11px] text-[var(--muted)]">
+                              {TRAFFIC_CLASS_LABEL[item.traffic_class] ?? item.traffic_class}
                             </div>
-                          )}
-                        </td>
-                        <td className="whitespace-nowrap">
-                          <span className={`traffic-badge ${statusBadgeTone(item.status_code)}`}>
-                            {item.status_code ?? (item.dns_evidence ? String(item.dns_evidence.rcode ?? "—") : "—")}
-                          </span>
-                        </td>
-                        <td className="whitespace-nowrap">
-                          <div className={`font-mono text-[12px] ${item.attribution_status === "unknown" ? "text-[var(--badge-warn)]" : "text-[var(--text)]"}`}>
-                            {item.agent_instance_id ?? "归属未知"}
-                          </div>
-                          <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
-                            {item.job_id.slice(0, 8)}/{item.attempt_id.slice(0, 6)}
-                          </div>
-                        </td>
-                        <td className="whitespace-nowrap" title={item.capture_status}>
-                          <span className={`traffic-badge ${item.capture_status === "complete" ? "is-ok" : "is-warn"}`}>
-                            {CAPTURE_STATUS_LABEL[item.capture_status] ?? item.capture_status}
-                          </span>
-                          {item.visibility_reason && (
-                            <div className="mt-0.5 max-w-[120px] truncate text-[11px] text-[var(--muted)]" title={item.visibility_reason}>
-                              {item.visibility_reason}
+                          </td>
+                          <td title={targetDisplay} className="traffic-col-target">
+                            <div className="truncate font-mono text-[12px] text-[var(--text)]">
+                              {item.method && <span className="mr-1.5 font-semibold text-[var(--accent)]">{item.method}</span>}
+                              {item.target_host ?? "—"}
+                              {item.target_port ? `:${item.target_port}` : ""}
+                              {item.path_query ?? ""}
                             </div>
-                          )}
-                        </td>
-                        <td title={pathDisplay} className="traffic-col-path whitespace-nowrap font-mono text-[12px] text-[var(--muted)]">
-                          <div className="truncate">
-                            <span className={item.observed_target_ip === "unknown" ? "text-[var(--badge-warn)]" : "text-[var(--text)]"}>
-                              {item.observed_target_ip}
+                            {item.matched_in && item.matched_in.length > 0 && (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {item.matched_in.map((loc) => (
+                                  <span key={loc} className="traffic-badge is-info text-[10px]">
+                                    命中 {MATCH_LOCATION_LABEL[loc] ?? loc}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap">
+                            <span className={`traffic-badge ${statusBadgeTone(item.status_code)}`}>
+                              {item.status_code ?? (item.dns_evidence ? String(item.dns_evidence.rcode ?? "—") : "—")}
                             </span>
-                            {" → "}
-                            <span>{item.observed_egress_ip}</span>
-                          </div>
-                        </td>
-                        <td className="whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                          <Link
-                            to={buildTrafficEvidenceTaskLink(item.project_id, item.canvas_id, item.id)}
-                            className="ds-field-link text-[12px]"
-                          >
-                            打开
-                          </Link>
-                        </td>
-                      </tr>
+                          </td>
+                          <td className="whitespace-nowrap">
+                            <div className={`font-mono text-[12px] ${item.attribution_status === "unknown" ? "text-[var(--badge-warn)]" : "text-[var(--text)]"}`}>
+                              {item.agent_instance_id ?? "归属未知"}
+                            </div>
+                            <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
+                              {item.job_id.slice(0, 8)}/{item.attempt_id.slice(0, 6)}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap" title={item.capture_status}>
+                            <span className={`traffic-badge ${item.capture_status === "complete" ? "is-ok" : "is-warn"}`}>
+                              {CAPTURE_STATUS_LABEL[item.capture_status] ?? item.capture_status}
+                            </span>
+                            {item.visibility_reason && (
+                              <div className="mt-0.5 max-w-[120px] truncate text-[11px] text-[var(--muted)]" title={item.visibility_reason}>
+                                {item.visibility_reason}
+                              </div>
+                            )}
+                          </td>
+                          <td title={pathDisplay} className="traffic-col-path whitespace-nowrap font-mono text-[12px] text-[var(--muted)]">
+                            <div className="truncate">
+                              <span className={item.observed_target_ip === "unknown" ? "text-[var(--badge-warn)]" : "text-[var(--text)]"}>
+                                {item.observed_target_ip}
+                              </span>
+                              {" → "}
+                              <span>{item.observed_egress_ip}</span>
+                            </div>
+                          </td>
+                          <td className="traffic-col-actions" onClick={(e) => e.stopPropagation()}>
+                            <div className="traffic-row-actions">
+                              <button
+                                type="button"
+                                ref={(el) => {
+                                  if (el) triggerRefs.current.set(item.id, el);
+                                  else triggerRefs.current.delete(item.id);
+                                }}
+                                aria-expanded={active}
+                                aria-controls={active ? detailPanelId : undefined}
+                                aria-label={`${active ? "收起" : "查看"}流量详情：${targetDisplay}`}
+                                onClick={() => {
+                                  if (active) closeDetail({ restoreFocus: false });
+                                  else openDetail(item.id);
+                                }}
+                                className={`traffic-row-detail-btn ${active ? "is-active" : ""}`}
+                              >
+                                {active ? "收起" : "详情"}
+                              </button>
+                              <Link
+                                to={buildTrafficEvidenceTaskLink(item.project_id, item.canvas_id, item.id)}
+                                className="ds-field-link text-[12px]"
+                                title="跳转到来源任务"
+                              >
+                                任务
+                              </Link>
+                            </div>
+                          </td>
+                        </tr>
+                        {active && (
+                          <tr className="traffic-detail-row">
+                            <td colSpan={8} className="traffic-detail-cell">
+                              <div className="traffic-detail-inline-frame">
+                                <TrafficEvidenceDetailPane
+                                  id={detailPanelId}
+                                  sectionRef={detailSectionRef}
+                                  headingRef={detailHeadingRef}
+                                  detail={detail}
+                                  loading={detailLoading}
+                                  rawPayload={rawPayload}
+                                  rawLoading={rawLoading}
+                                  rawError={rawError}
+                                  onClose={() => closeDetail({ restoreFocus: true })}
+                                  onDeleted={loadList}
+                                />
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
                     );
                   })}
                 </tbody>
@@ -372,13 +488,17 @@ export function TrafficAuditExplorer({
         </>
       )}
 
-      {selectedId && (
+      {selectedId && !selectedInVisibleList && (
         <TrafficEvidenceDetailPane
+          id={detailPanelId}
+          sectionRef={detailSectionRef}
+          headingRef={detailHeadingRef}
           detail={detail}
+          loading={detailLoading}
           rawPayload={rawPayload}
           rawLoading={rawLoading}
           rawError={rawError}
-          onClose={() => setSelectedId(null)}
+          onClose={() => closeDetail({ restoreFocus: true })}
           onDeleted={loadList}
           standalone
         />

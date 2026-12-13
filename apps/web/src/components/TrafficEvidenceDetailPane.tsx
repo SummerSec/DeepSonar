@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useId, useState, type RefObject } from "react";
 import { Link } from "react-router-dom";
 import {
   buildTrafficEvidenceTaskLink,
@@ -10,7 +10,11 @@ import {
 } from "../traffic-audit-api";
 
 export interface TrafficEvidenceDetailPaneProps {
+  id?: string;
+  sectionRef?: RefObject<HTMLElement | null>;
+  headingRef?: RefObject<HTMLHeadingElement | null>;
   detail: TrafficEvidenceRecord | null;
+  loading?: boolean;
   rawPayload: TrafficRawPayloadResponse | null;
   rawLoading: boolean;
   rawError: string | null;
@@ -107,7 +111,11 @@ function DecodedBodyBlock({ label, base64 }: { label: string; base64?: string | 
 }
 
 export function TrafficEvidenceDetailPane({
+  id,
+  sectionRef,
+  headingRef,
   detail,
+  loading = false,
   rawPayload,
   rawLoading,
   rawError,
@@ -115,6 +123,7 @@ export function TrafficEvidenceDetailPane({
   onDeleted,
   standalone = false,
 }: TrafficEvidenceDetailPaneProps) {
+  const headingId = useId();
   const [activeTab, setActiveTab] = useState<InspectorTab>("payload");
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteReason, setDeleteReason] = useState("");
@@ -122,13 +131,21 @@ export function TrafficEvidenceDetailPane({
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
 
-  if (!detail) {
-    return (
-      <section aria-label="网络流量证据详情" className={`traffic-detail ${standalone ? "is-standalone" : ""}`}>
-        <div className="p-5 text-[13px] text-[var(--muted)]">正在加载证据详情…</div>
-      </section>
-    );
-  }
+  useEffect(() => {
+    setDeleteOpen(false);
+    setDeleteReason("");
+    setDeleteErr(null);
+  }, [detail?.id]);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    if (deleteOpen) {
+      setDeleteOpen(false);
+      return;
+    }
+    onClose();
+  };
 
   const payload = (rawPayload?.payload ?? null) as Record<string, unknown> | null;
   const reqPart = (payload?.request ?? null) as DecodedHttpPart | null;
@@ -136,10 +153,11 @@ export function TrafficEvidenceDetailPane({
   const sseEvents = (payload?.sse_events ?? null) as SseEvent[] | null;
   const wsFrames = (payload?.ws_frames ?? null) as WsFrame[] | null;
   const wsClose = (payload?.ws_close ?? null) as { code: number | null; reason: string; abnormal: boolean } | null;
-  const dnsData = (payload?.dns ?? detail.dns_evidence ?? null) as Record<string, unknown> | null;
+  const dnsData = (payload?.dns ?? detail?.dns_evidence ?? null) as Record<string, unknown> | null;
   const transportData = (payload?.transport ?? null) as { protocol_hint?: string; bytes_sent: number; bytes_received: number } | null;
 
   const copyId = async () => {
+    if (!detail) return;
     try {
       await navigator.clipboard.writeText(detail.id);
       setCopiedId(true);
@@ -150,7 +168,7 @@ export function TrafficEvidenceDetailPane({
   };
 
   const downloadRaw = () => {
-    if (!rawPayload) return;
+    if (!detail || !rawPayload) return;
     const blob = new Blob([JSON.stringify(rawPayload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -161,6 +179,7 @@ export function TrafficEvidenceDetailPane({
   };
 
   const confirmDelete = async () => {
+    if (!detail) return;
     const trimmed = deleteReason.trim();
     if (!trimmed) {
       setDeleteErr("请填写删除原因");
@@ -180,53 +199,77 @@ export function TrafficEvidenceDetailPane({
     }
   };
 
-  const pe = detail.path_evidence;
-  const canDelete = detail.capture_status !== "deleted";
-  const egressBadge = sourceBadge(pe.evidence_sources?.observed_egress_ip);
-  const proxyBadge = sourceBadge(pe.evidence_sources?.observed_proxy_entry);
-  const targetBadge = sourceBadge(pe.evidence_sources?.observed_target_ip);
-  const dnsBadge = sourceBadge(pe.evidence_sources?.dns_candidates);
+  const pe = detail?.path_evidence;
+  const canDelete = detail ? detail.capture_status !== "deleted" : false;
+  const egressBadge = sourceBadge(pe?.evidence_sources?.observed_egress_ip);
+  const proxyBadge = sourceBadge(pe?.evidence_sources?.observed_proxy_entry);
+  const targetBadge = sourceBadge(pe?.evidence_sources?.observed_target_ip);
+  const dnsBadge = sourceBadge(pe?.evidence_sources?.dns_candidates);
+  const detailReady = Boolean(detail && !loading);
 
   return (
-    <section aria-label="网络流量证据详情" className={`traffic-detail ${standalone ? "is-standalone" : ""}`}>
-      {/* 头部信息与操作 */}
+    <section
+      id={id}
+      ref={sectionRef}
+      aria-labelledby={headingId}
+      onKeyDown={handleKeyDown}
+      className={`traffic-detail ${standalone ? "is-standalone" : ""}`}
+    >
+      {/* 头部信息与操作（加载中与已加载共用同一持久化标题节点，避免异步加载完成丢失焦点） */}
       <div className="traffic-detail-head">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="traffic-badge">{detail.protocol.toUpperCase()}</span>
-          {detail.method && <span className="traffic-badge is-info">{detail.method}</span>}
-          {detail.status_code !== null && (
-            <span className={`traffic-badge ${statusTone(detail.status_code)}`}>{detail.status_code}</span>
+        <h2 id={headingId} ref={headingRef} tabIndex={-1} className="traffic-detail-heading">
+          {detailReady && detail ? (
+            <>
+              <span className="traffic-badge">{detail.protocol.toUpperCase()}</span>
+              {detail.method && <span className="traffic-badge is-info">{detail.method}</span>}
+              {detail.status_code !== null && (
+                <span className={`traffic-badge ${statusTone(detail.status_code)}`}>{detail.status_code}</span>
+              )}
+              <span className={`traffic-badge ${detail.capture_status === "complete" ? "is-ok" : "is-warn"}`}>
+                {detail.capture_status}
+              </span>
+              <span className="truncate font-mono text-[12px] font-normal text-[var(--text)]">
+                {detail.target_host ?? "—"}{detail.target_port ? `:${detail.target_port}` : ""}{detail.path_query ?? ""}
+              </span>
+            </>
+          ) : (
+            <span>网络流量证据详情</span>
           )}
-          <span className={`traffic-badge ${detail.capture_status === "complete" ? "is-ok" : "is-warn"}`}>
-            {detail.capture_status}
-          </span>
-          <span className="truncate font-mono text-[12px] text-[var(--text)]">
-            {detail.target_host ?? "—"}{detail.target_port ? `:${detail.target_port}` : ""}{detail.path_query ?? ""}
-          </span>
-        </div>
+        </h2>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <button type="button" onClick={() => void copyId()} className="traffic-btn is-compact font-mono" title={detail.id}>
-            {copiedId ? "已复制" : detail.id.slice(0, 8)}
-          </button>
-          <Link to={buildTrafficEvidenceTaskLink(detail.project_id, detail.canvas_id, detail.id)} className="traffic-btn is-compact">
-            来源任务
-          </Link>
-          {rawPayload && (
-            <button type="button" onClick={downloadRaw} className="traffic-btn is-compact">
-              下载原件
-            </button>
-          )}
-          {canDelete && (
-            <button type="button" onClick={() => setDeleteOpen((v) => !v)} className="traffic-btn is-compact is-danger">
-              删除原文
-            </button>
+          {detailReady && detail && (
+            <>
+              <button type="button" onClick={() => void copyId()} className="traffic-btn is-compact font-mono" title={detail.id}>
+                {copiedId ? "已复制" : detail.id.slice(0, 8)}
+              </button>
+              <Link to={buildTrafficEvidenceTaskLink(detail.project_id, detail.canvas_id, detail.id)} className="traffic-btn is-compact">
+                来源任务
+              </Link>
+              {rawPayload && (
+                <button type="button" onClick={downloadRaw} className="traffic-btn is-compact">
+                  下载原件
+                </button>
+              )}
+              {canDelete && (
+                <button type="button" onClick={() => setDeleteOpen((v) => !v)} className="traffic-btn is-compact is-danger">
+                  删除原文
+                </button>
+              )}
+            </>
           )}
           <button type="button" onClick={onClose} className="traffic-btn is-compact">
             收起
           </button>
         </div>
       </div>
+
+      {!detailReady || !detail || !pe ? (
+        <div role="status" className="p-5 text-[13px] text-[var(--muted)]">
+          {rawError ? `证据详情加载失败：${rawError}` : "正在加载证据详情…"}
+        </div>
+      ) : (
+        <>
 
       {/* 删除确认栏 */}
       {deleteOpen && (
@@ -472,6 +515,8 @@ export function TrafficEvidenceDetailPane({
           )
         )}
       </div>
+        </>
+      )}
     </section>
   );
 }
