@@ -202,6 +202,29 @@ export function projectedQuantities(body: Record<string, unknown> | null | undef
   return quantities.length > 0 ? quantities : undefined;
 }
 
+/** #1579：在图投影与摘要中透传负向/受阻 Fact 的结构化前提边界，避免压缩丢失未测维度。 */
+export function projectedFactPreconditions(
+  body: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | undefined {
+  const raw = body?.preconditions;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of ["identity", "role", "environment", "request_context", "blocking_reason"] as const) {
+    if (typeof src[key] === "string" && src[key].trim()) {
+      out[key] = short(src[key], key === "request_context" ? 240 : 120);
+    }
+  }
+  if (Array.isArray(src.untested_dimensions)) {
+    const dims = src.untested_dimensions
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .slice(0, 16)
+      .map((item) => short(item, 120));
+    if (dims.length > 0) out.untested_dimensions = dims;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Fit an optional YAML section under a character budget. Quantity-bearing
  * rows use the same truncated/omitted markers as every other dropped section
@@ -516,6 +539,7 @@ export async function buildGraphSnapshot(
       factNodes.map((fact) => {
         const body = (fact.body_json ?? {}) as Record<string, unknown>;
         const quantities = projectedQuantities(body);
+        const preconditions = projectedFactPreconditions(body);
         const sourceRole = normalizeCanvasSourceRole(fact.source_role);
         return row({
           id: fact.id,
@@ -525,6 +549,7 @@ export async function buildGraphSnapshot(
           verification_status: factTrustStatus(fact),
           location: short(body.location, 140),
           ...(quantities ? { quantities } : {}),
+          ...(preconditions ? { preconditions } : {}),
         });
       }),
     );
@@ -567,6 +592,7 @@ export async function buildGraphSnapshot(
         const body = (node.body_json ?? {}) as Record<string, unknown>;
         const finding = findingByNode.get(String(node.id));
         const quantities = projectedQuantities(body);
+        const preconditions = projectedFactPreconditions(body);
         const verificationStatus = factTrustStatus(node);
         return row({
           id: node.id,
@@ -576,6 +602,7 @@ export async function buildGraphSnapshot(
           ...(verificationStatus ? { verification_status: verificationStatus } : {}),
           summary: short(body.description ?? body.summary ?? finding?.summary, 420),
           ...(quantities ? { quantities } : {}),
+          ...(preconditions ? { preconditions } : {}),
           ...(finding
             ? {
                 ...(finding.imported ? { imported: true, readonly: true } : { finding_id: finding.id }),
@@ -618,6 +645,7 @@ export async function buildGraphSnapshot(
           const body = (node?.body_json ?? {}) as Record<string, unknown>;
           const finding = findingByNode.get(String(node?.id));
           const quantities = projectedQuantities(body);
+          const preconditions = projectedFactPreconditions(body);
           const verificationStatus = node ? factTrustStatus(node) : undefined;
           const sourceRole = node ? normalizeCanvasSourceRole(node.source_role) : null;
           return row({
@@ -629,6 +657,7 @@ export async function buildGraphSnapshot(
             ...(verificationStatus ? { verification_status: verificationStatus } : {}),
             description: short(body.description ?? body.summary ?? finding?.summary, 520),
             ...(quantities ? { quantities } : {}),
+            ...(preconditions ? { preconditions } : {}),
             ...(finding
               ? {
                   ...(finding.imported ? { imported: true, readonly: true } : { finding_id: finding.id }),

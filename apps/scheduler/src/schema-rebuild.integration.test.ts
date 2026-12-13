@@ -411,7 +411,12 @@ if (testDatabaseUrl) {
     }
   });
 
-  test("#1569 非空 v0.8.2（schema 88）升级到 schema 89 补齐双官方源并保留平台/项目停用与删除", async t => {
+  test("#1579 非空 schema 89 → 90 受控重建保留历史数据并建立 canvas_coverage_items", async () => {
+    const { runCoverageSchema89To90RebuildFixture } = await import("./schema-rebuild-coverage-fixture.js");
+    await runCoverageSchema89To90RebuildFixture(testDatabaseUrl);
+  });
+
+  test("#1569/#1579 非空 v0.8.2（schema 88）直升当前基线（schema 90）补齐双官方源、保留停用/删除并建立覆盖前沿表", async t => {
     // v0.8.2 tag 指向的真实提交基线（schema 88，仅有单条 f150... DeepSonar-Skills 种子）。从本地 Git 对象读取，不访问远端。
     const baseline88 = execFileSync("git", ["show", "28e5812aea18b66336a342a562b0423f2ba79831:database/schema.sql"], {
       cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8",
@@ -433,7 +438,7 @@ if (testDatabaseUrl) {
       );
 
     try {
-      await t.test("默认启用：补建自动更新 DeepSonar-Skills，保留项目停用与历史数据，且后续删源不复活", async () => {
+      await t.test("默认启用：补建自动更新 DeepSonar-Skills，保留项目停用与历史数据，建立 canvas_coverage_items 且后续删源不复活", async () => {
         const target = await createDatabase(admin);
         const db = postgres(target.url, { max: 1 });
         try {
@@ -457,6 +462,10 @@ if (testDatabaseUrl) {
           const sourcePlan = result.plan.tables.find(table => table.table === "skill_sources");
           assert.equal(sourcePlan?.action, "copy");
           assert.deepEqual(sourcePlan?.added, ["auto_update"]);
+          const coveragePlan = result.plan.tables.find(table => table.table === "canvas_coverage_items");
+          assert.equal(coveragePlan?.action, "new-empty");
+          const [metaAfter] = await db`SELECT version FROM schema_meta WHERE id = 'global'`;
+          assert.equal(Number(metaAfter?.version), SCHEMA_VERSION);
 
           const sources = await db`SELECT id, name, repo_url, branch, trust_status, enabled, auto_update, source_instance_id, revocation_epoch::text
             FROM skill_sources ORDER BY id`;
@@ -481,9 +490,13 @@ if (testDatabaseUrl) {
           assert.equal(shouldAutoCheckSkillSource(skills), true);
           assert.equal(shouldAutoPublishSkillSourceUpdate(skills), true);
 
-          // 历史业务数据保持完整。
+          // 历史业务数据保持完整，且新表 canvas_coverage_items 可直接关联历史实体读写。
           const [preservedJob] = await db`SELECT id, status FROM jobs WHERE id=${jobId}`;
           assert.deepEqual({ ...preservedJob }, { id: jobId, status: "succeeded" });
+          await db`INSERT INTO canvas_coverage_items(project_id, canvas_id, item_key, surface_kind, title, status, source_job_id, last_job_id)
+            VALUES(${enabledProjectId}, ${canvasId}, 'GET /api/v082-direct-v90', 'endpoint', 'v0.8.2 direct v90', 'tested', ${jobId}, ${jobId})`;
+          const [cov] = await db`SELECT item_key, status FROM canvas_coverage_items WHERE canvas_id=${canvasId}`;
+          assert.deepEqual({ ...cov }, { item_key: "GET /api/v082-direct-v90", status: "tested" });
 
           // 启动引导仅发布内置编排目录，不影响 DeepSonar-Skills。
           await bootstrapOfficialSkillCatalog(db);
@@ -498,7 +511,7 @@ if (testDatabaseUrl) {
             FROM project_skill_sources WHERE project_id=${disabledProjectId} AND skill_source_id=${DEEPSONAR_SKILLS_SOURCE_ID}`;
           assert.deepEqual({ ...copiedProjectDisable }, { enabled: false, revocation_epoch: "1" });
 
-          // 模拟后续在 schema 89+ 删除 DeepSonar-Skills 后再次重建：不得复活已删业务源。
+          // 模拟后续在 schema 90 删除 DeepSonar-Skills 后再次重建：不得复活已删业务源。
           await db`DELETE FROM skill_sources WHERE id=${DEEPSONAR_SKILLS_SOURCE_ID}`;
           const second = await runRebuild(db, true);
           assert.equal(second.applied, true);

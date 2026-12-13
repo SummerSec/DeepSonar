@@ -39,6 +39,14 @@ export type HubCanvasJobTerminalStatus =
 export interface HubAnalysisCompleteGate {
   ok: boolean;
   blockers: string[];
+  coverage_frontier?: {
+    untested: number;
+    in_progress: number;
+    tested: number;
+    blocked: number;
+    ruled_out: number;
+    total: number;
+  };
 }
 
 export interface HubOrchestrationPorts {

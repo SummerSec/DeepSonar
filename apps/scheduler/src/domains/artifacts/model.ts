@@ -101,6 +101,7 @@ export function factProposalToArtifact(fact: {
   description: string;
   quantities?: FactPayload["quantities"];
   verification?: VerificationEvidence;
+  preconditions?: FactPayload["preconditions"];
   artifact?: ArtifactInput;
 }): ArtifactWrite {
   const input = fact.artifact ?? {};
@@ -141,6 +142,7 @@ export function factProposalToArtifact(fact: {
       title: fact.title,
       description: fact.description,
       quantities: fact.quantities && fact.quantities.length > 0 ? fact.quantities : undefined,
+      preconditions: fact.preconditions,
     }),
   };
 }

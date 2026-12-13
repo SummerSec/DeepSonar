@@ -11,7 +11,7 @@
 
 议题 #1082 未确认用量诊断沿用 `audit_logs.after_json`。宿主绑定 Job/Attempt/token/effect，固定形态及形态哈希总计最多 2 KiB，权限复用原审计入口。诊断与账本独立、尽力写入，不作为用量证明或重试授权，数据边界见[专题](../MODEL_GATEWAY_TRANSPARENCY.md#anthropic-最终用量与安全形态诊断1082)。
 
-[`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v89 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。改表必须先改基线、同步版本、执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
+[`database/schema.sql`](../../database/schema.sql) 是唯一基线；[`schema-version.ts`](../../apps/scheduler/src/schema-version.ts) 必须与基线的版本字面量同步，当前 schema v90 是本分支的集成基线，不代表已发布版本。空库启动直接套用基线；非空库的版本或结构不匹配时 fail closed。改表必须先改基线、同步版本、执行 rebuild plan/apply 并验证备份和列交集回填，不能建立未经审计的增量 ALTER 链。稳定状态、外键、幂等键和权限骨架使用定列；开放内容使用 JSONB；状态字段保持可演进字符串而非被数据库 enum 锁死。
 
 
 ### 直接重建的授权保全（#1002 P2-13）
@@ -28,6 +28,7 @@
 | --- | --- | --- |
 | `projects`、`canvases` | 项目 scope 和任务过程容器 | Canvas 隶属项目；用户、API token、Job 和导入导出均按项目授权 |
 | `canvas_nodes`、`canvas_edges`、`canvas_changes` | Intent、Fact、Artifact、Finding、Job 等过程图和 revision | 节点/边由拥有域写入；变更日志有可见 floor；Agent 不能提交坐标或任意终态 |
+| `canvas_coverage_items` | Canvas 级显式覆盖前沿定列骨架（#1579） | 复合外键绑定 `(project_id, canvas_id)`，`(canvas_id, item_key)` 唯一约束，五态 `CHECK`（`untested`/`in_progress`/`tested`/`blocked`/`ruled_out`）支持行锁状态迁移、跨 Canvas 统计与服务端分页；`evidence_fact_id`/`source_job_id`/`last_job_id` 均建前导列索引；属于画布运行态数据，`wipeCanvasRuntimeData`（任务重试/硬删除）同事务清空本画布行，失败回滚保全旧行与引用；不替代 Verify 与 goal_review |
 | `jobs`、`job_attempts` | 逻辑任务和一次执行尝试 | Job 有冻结 `agent_snapshot_json`；一个 Job 同时最多一个 active Attempt |
 | `job_attempt_effects` | provision、agent run、清理等外部效果意图和 settlement | `effect_pending`/`unknown` 保护崩溃恢复；effect id 幂等；未知不得自动重放；#1002 [管理员单条见证](../../deploy/README.md#管理-api-的单条效果结清1002-p1-9)复用原 settlement_json 保留依据、操作 id 与认证主体，不覆盖已结清证据/ledger/预算，无 schema 变更 |
 | `job_tokens`、`job_capability_tokens` | Gateway workload 凭据与独立 Job-scoped Control 能力 | Gateway 区分 `main` / `observational_memory`、冻结 provider/model/route 及有限分配；终态撤销。凭据删除先撤销全部 token，再由 `ON DELETE SET NULL` 脱离秘密凭据；只有 revoked token 可无凭据，历史身份、累计用量和有限额度保留；Job token 不取得管理权限 |
@@ -50,7 +51,7 @@
 
 本批从已发布 v0.6.2 的基线推进一次集成基线，纳入身份 manifest、mapping、关系计算及质量协议/观察账本；最终编号与 DDL 只按 [`SCHEMA_VERSION`](../../apps/scheduler/src/schema-version.ts) 和 [`database/schema.sql`](../../database/schema.sql)核对，不为并行未发布编号建立增量迁移链。#831 合入的工程基线 `fdb55a01` 已在 [Actions CI](https://github.com/SummerSec/DeepSonar/actions/runs/41298113058) 完成真实 schema67 rebuild、PGDMP 备份/pg_restore 恢复及 Finding-quality PostgreSQL/HTTP/worker 验收；历史本地结果见[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)，不能代替后续 SHA 的检查。
 
-保鲜门禁的单处编号核对：当前 schema v89（#1569 为 `skill_sources` 新增三态 `auto_update` 列，将内置随包目录 `DeepSonar-Builtin` 与真实 Git 源 `DeepSonar-Skills` 解耦并为 `DeepSonar-Skills` 默认开启 `auto_update='on'`；承接 schema v88 #1512 三类工作区快照类别约束、schema v87 #1512 首切片三表与 schema v86 #1484 三张网络流量审计表），沿用既有基线重建纪律，不自动升级非空库，不改写历史用量或冻结快照。历史 schema 77–88 变更与回填约束保持。
+保鲜门禁的单处编号核对：当前 schema v90（#1579 新增 `canvas_coverage_items` 定列骨架表支撑显式覆盖前沿、行锁状态迁移与服务端分页；承接 schema v89 #1569 `skill_sources.auto_update`、schema v88 #1512 三类工作区快照类别约束、schema v87 #1512 首切片三表与 schema v86 #1484 三张网络流量审计表），沿用既有基线重建纪律，不自动升级非空库，不改写历史用量或冻结快照。历史 schema 77–89 变更与回填约束保持。
 
 
 ### Canvas 节点引用索引（#1002 P1-6）

@@ -1,4 +1,6 @@
 import type { sql } from "../../db.js";
+import { evaluateCoverageCloseBlocker } from "../coverage-frontier/store.js";
+import type { CoverageFrontierCounts } from "../coverage-frontier/model.js";
 
 export type CloseGateTx = typeof sql;
 
@@ -106,4 +108,36 @@ export async function evaluateAttemptAndEffectCloseBlockers(
   }
 
   return { blockers, problems };
+}
+
+/**
+ * #1579：覆盖前沿收口门（仅 convergence_mode=coverage 且预算未耗尽时生效）。
+ * 覆盖前沿只作附加阻塞，绝不替代 goal_review 与 Verify 硬门。
+ */
+export async function evaluateCoverageFrontierCloseBlockers(
+  tx: CloseGateTx,
+  canvasId: string,
+): Promise<{
+  blockers: string[];
+  problems: CloseGateProblem[];
+  coverage_frontier?: CoverageFrontierCounts;
+}> {
+  const evaluated = await evaluateCoverageCloseBlocker(tx, canvasId);
+  if (!evaluated.blocked) {
+    return { blockers: [], problems: [] };
+  }
+  return {
+    blockers: evaluated.blockers,
+    problems: [
+      {
+        finding_id: "",
+        title: "",
+        severity: "",
+        verify_status: "",
+        issue: `coverage 模式仍有未清零覆盖前沿条目（untested=${evaluated.summary.untested}, in_progress=${evaluated.summary.in_progress}）`,
+        in_care_scope: false,
+      },
+    ],
+    coverage_frontier: evaluated.summary,
+  };
 }

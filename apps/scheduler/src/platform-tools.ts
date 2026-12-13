@@ -177,6 +177,18 @@ const PLATFORM_TOOL_USAGE: Record<string, string> = {
     "- 单 Job 默认最多 40 次、累计 512 KB；超限返回 RepairFeedback `graph_query_budget_exceeded`。",
     '- 示例：`{"kind":"overview"}` 或 `{"kind":"delta","since_revision":"12","limit":50}` 或 `{"kind":"index","node_type":"fact","limit":50}` 或 `{"kind":"node","ids":["<uuid>"]}`',
   ].join("\n"),
+  list_coverage_frontier: [
+    "### `list_coverage_frontier` — 分页查询当前画布的显式覆盖前沿与五态统计",
+    "- 参数（均可选）：`status`（untested|in_progress|tested|blocked|ruled_out）、`surface_kind`（endpoint|module|boundary|role_matrix|asset|other）、`limit`（1..100）、`offset`。",
+    "- 范围固定到当前 Job 画布；不得传 `canvas_id` / `project_id`。覆盖前沿用于规划与收口检查，不替代 `goal_review` 与 `Verify`。",
+    '- 示例：`{"status":"untested","limit":50}`',
+  ].join("\n"),
+  upsert_coverage_items: [
+    "### `upsert_coverage_items` — 登记暴露面分母并按行锁迁移覆盖状态",
+    "- 参数：`items`（1..50 项，每项含 `item_key`、`surface_kind`、`status`，可选 `title`、`evidence_fact_id`、`details`）。",
+    "- 边界：所有写入由 Scheduler 事务内校验合法状态迁移并核对 `evidence_fact_id` 属于当前画布 Fact；非法迁移或越权引用返回可修正 RepairFeedback。",
+    '- 示例：`{"items":[{"item_key":"POST /api/v1/orders","surface_kind":"endpoint","status":"untested"}]}`',
+  ].join("\n"),
   list_shared_assets: [
     "### `list_shared_assets` — 查询本 Job 冻结的只读共享资产目录",
     "- 参数（均可选）：`scope`（platform|project|finding）、`prefix`（逻辑 key 前缀）、`limit`、`offset`。",
@@ -233,6 +245,8 @@ const PLATFORM_TOOL_CAUTIONS: Record<string, string> = {
   mark_job_done: "注意：仅主协调 Agent 在所有子代理结束后调用，子代理不得调用；完成提案按持久回执处理；响应丢失先用原 key 查询，persisted_deferred 仅在原 Job/执行器仍活动时按 Skill 用原 key、revision、payload 恢复本地门；明确可修正拒绝才用新 key/下一 revision。",
   request_human: "注意：这是终态人工阻塞请求；reason、subject 和四字段 guidance 均必填。先说明缺失输入、影响和具体决定，再写逐项操作、回复格式/可选决定与回复后的业务计划。凭据只引用已知治理配置，不回显秘密或捏造入口；回复不扩权、不代表 ACK 或完成，平台问题不能伪装为业务决定。接纳后停止；拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
   graph_query: "注意：先 overview 再收窄；不要用多次查询拼回全图。from 只能引用返回的 referable_ids。超限后收窄查询或改用 overview，不要换 canvas。",
+  list_coverage_frontier: "注意：按状态与表面类型分页读取当前画布覆盖前沿；只作规划与收口视图，不替代 Verify 与 goal_review。",
+  upsert_coverage_items: "注意：仅在当前画布登记与推进暴露面状态；tested/ruled_out 回开须先迁入 in_progress，evidence_fact_id 必须属于当前画布 Fact。",
   list_shared_assets: "注意：只读取返回的冻结挂载路径；不得修改共享挂载，也不得通过 HTTP、curl 或 S3 另行获取。",
   publish_shared_asset: "注意：只发布普通 /workspace 工作文件；不得发布平台运行目录或 CLI 用户/配置目录中的内容，拒绝按 repair.category/next_action 处理，结果未知按该 operation 契约查询回执或状态。",
   publish_workspace_snapshot: "注意：仅发布 /workspace 下不含符号链接、硬链接与凭据文件的普通目录为只读 source_baseline；快照仅作输入基线，不构成 Fact/Finding。",

@@ -18,12 +18,14 @@ import { buildCanvasDelta, cursorGap, parseCanvasRevision } from "../../canvas-d
 import { parseCanvasBroadcastLimit } from "./broadcast-contract.js";
 import { createHumanMessage, HumanInterventionError, ignoreHumanIntervention, listHumanMessages } from "./human-messages.js";
 import { registerCanvasFactRoutes } from "./facts.js";
+import { registerCanvasCoverageRoutes } from "../coverage-frontier/routes.js";
 import { projectTaskExecution } from "../../task-execution-control.js";
 
 const ACTIVE_JOB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
 export function registerCanvasRoutes(app: FastifyInstance): void {
   registerCanvasFactRoutes(app);
+  registerCanvasCoverageRoutes(app);
   // ---------- 任务画布（§3.2：一任务一画布） ----------
   // 列表：项目下所有任务画布 + rollup 计数
   app.get("/projects/:id/canvases", async (req) => {

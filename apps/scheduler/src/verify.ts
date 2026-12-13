@@ -9,7 +9,7 @@ import { VerificationEvidence, type VerificationEvidence as VerificationEvidence
 import { sql } from "./db.js";
 import { freezeJobRuntimeConfiguration } from "./job-runtime-freeze.js";
 import { planCompletionBlockers } from "./domains/plan-protocol/decision.js";
-import { evaluateAttemptAndEffectCloseBlockers } from "./domains/hub-orchestration/close-gate.js";
+import { evaluateAttemptAndEffectCloseBlockers, evaluateCoverageFrontierCloseBlockers } from "./domains/hub-orchestration/close-gate.js";
 import { invalidVerification } from "./control-input.js";
 import {
   careSeverities,
@@ -1606,7 +1606,19 @@ export async function evaluateAnalysisCompleteGate(
   tx: Tx,
   canvasId: string,
   opts?: { excludeJobId?: string | null },
-): Promise<{ ok: boolean; blockers: string[]; problems: FindingStatusProblem[] }> {
+): Promise<{
+  ok: boolean;
+  blockers: string[];
+  problems: FindingStatusProblem[];
+  coverage_frontier?: {
+    untested: number;
+    in_progress: number;
+    tested: number;
+    blocked: number;
+    ruled_out: number;
+    total: number;
+  };
+}> {
   const conv = await canvasFindingsConverged(tx, canvasId);
   const blockers = [...conv.blockers, ...await planCompletionBlockers(tx as unknown as typeof sql,canvasId)];
   const problems = [...conv.problems];
@@ -1617,11 +1629,14 @@ export async function evaluateAnalysisCompleteGate(
   const attemptEffects = await evaluateAttemptAndEffectCloseBlockers(tx as unknown as typeof sql, canvasId, opts?.excludeJobId);
   blockers.push(...attemptEffects.blockers);
   problems.push(...attemptEffects.problems);
+  const coverage = await evaluateCoverageFrontierCloseBlockers(tx as unknown as typeof sql, canvasId);
+  blockers.push(...coverage.blockers);
+  problems.push(...coverage.problems);
   if (!(await hasSucceededRoleWork(tx, canvasId))) {
     blockers.push("no_role_work");
     problems.push({ finding_id: "", title: "", severity: "", verify_status: "", issue: "尚未执行任何普通角色 Job（空图不可 complete/Report）", in_care_scope: false });
   }
-  return { ok: blockers.length === 0, blockers, problems };
+  return { ok: blockers.length === 0, blockers, problems, ...(coverage.coverage_frontier ? { coverage_frontier: coverage.coverage_frontier } : {}) };
 }
 
 // ---------- internals ----------
