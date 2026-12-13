@@ -4,6 +4,7 @@ import { normalizeTaskContract, type ArtifactInput } from "@deepsonar/shared-typ
 import type { sql } from "./db.js";
 import { prepareTaskResult } from "./task-result-ingestion.js";
 import { ControlInputError } from "./control-input.js";
+import { controlRuntimeRejection } from "./domains/platform-api/repair.js";
 import { assertNoGoalReviewAuthority } from "./task-goal-review-input.js";
 import { taskContractDigest } from "./task-outcome-snapshot.js";
 import { goalReviewDigest } from "./task-goal-review-source.js";
@@ -86,4 +87,112 @@ test("存在但无效的冻结契约与正常省略分别拒绝", async () => {
       return true;
     });
   }
+});
+
+test("契约未声明 baseline 却提交 baseline 时给出可定位 RepairFeedback，按反馈删除后接受", async () => {
+  const { db } = fixture();
+  const secretLikeBaseline = "invented-baseline-should-not-echo";
+  const badProposal = { ...proposal, baseline: secretLikeBaseline };
+  let caught: ControlInputError | undefined;
+  await assert.rejects(prepareTaskResult(db, job, id(3), "event", badProposal), (error: unknown) => {
+    assert.ok(error instanceof ControlInputError);
+    caught = error;
+    return true;
+  });
+  assert.ok(caught);
+  assert.equal(caught.code, "invalid_payload");
+  assert.equal(caught.retryable, true);
+  assert.equal(caught.path, "artifact.task_result.baseline");
+  assert.match(caught.message, /task_result_scope_mismatch/);
+  assert.match(caught.message, /必须省略 baseline 字段/);
+  assert.equal(caught.message.includes(secretLikeBaseline), false, "不得将不可信输入回显到宿主错误中");
+  assert.deepEqual(caught.details?.task_result, { code: "task_result_scope_mismatch", field: "baseline" });
+  assert.deepEqual(caught.details?.expected, { baseline_required: false, baseline: null });
+
+  const body = controlRuntimeRejection({
+    operation: "emit_fact",
+    code: caught.code,
+    message: caught.message,
+    retryable: caught.retryable,
+    path: caught.path,
+    details: caught.details,
+    rawInput: { artifact: { task_result: badProposal } },
+    idempotencyKey: id(9),
+  });
+  assert.equal(body.repair.category, "model_correctable");
+  assert.equal(body.repair.path, "artifact.task_result.baseline");
+  assert.deepEqual(body.repair.expected, { baseline_required: false, baseline: null });
+  assert.deepEqual(body.details?.task_result, { code: "task_result_scope_mismatch", field: "baseline" });
+
+  // 按反馈省略 baseline 后重新提交被接受
+  const fixed = await prepareTaskResult(db, job, id(3), "event-fixed", proposal);
+  assert.equal(fixed.extension.proposal.baseline, undefined);
+});
+
+test("target、已声明 baseline、criterion_ids 与契约摘要不匹配时均返回精确修正字段与期望值", async () => {
+  const { db } = fixture();
+  const withBaselineContract = normalizeTaskContract({
+    ...contract,
+    baseline: "commit-abc123",
+  });
+  const withBaselineDigest = taskContractDigest(withBaselineContract);
+  const withBaselineJob = { ...job, agent_snapshot_json: { task_contract: withBaselineContract } };
+  const baseValid = { ...proposal, task_contract_sha256: withBaselineDigest, baseline: "commit-abc123" };
+
+  // 1) target 不匹配
+  await assert.rejects(
+    prepareTaskResult(db, withBaselineJob, id(3), "e1", { ...baseValid, target: "untrusted-outside-target" }),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlInputError);
+      assert.equal(error.path, "artifact.task_result.target");
+      assert.match(error.message, /parser/);
+      assert.equal(error.message.includes("untrusted-outside-target"), false);
+      assert.deepEqual(error.details?.task_result, { code: "task_result_scope_mismatch", field: "target" });
+      assert.deepEqual(error.details?.expected, { targets: "parser" });
+      return true;
+    },
+  );
+
+  // 2) 契约已声明 baseline 但提案缺失/不匹配
+  await assert.rejects(
+    prepareTaskResult(db, withBaselineJob, id(3), "e2", { ...proposal, task_contract_sha256: withBaselineDigest }),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlInputError);
+      assert.equal(error.path, "artifact.task_result.baseline");
+      assert.match(error.message, /commit-abc123/);
+      assert.deepEqual(error.details?.task_result, { code: "task_result_scope_mismatch", field: "baseline" });
+      assert.deepEqual(error.details?.expected, { baseline_required: true, baseline: "commit-abc123" });
+      return true;
+    },
+  );
+
+  // 3) criterion_ids 含未知 ID
+  await assert.rejects(
+    prepareTaskResult(db, withBaselineJob, id(3), "e3", { ...baseValid, criterion_ids: ["acceptance:99"] }),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlInputError);
+      assert.equal(error.path, "artifact.task_result.criterion_ids");
+      assert.match(error.message, /goal_review_criterion_unknown/);
+      assert.match(error.message, /acceptance:0/);
+      assert.deepEqual(error.details?.task_result, { code: "goal_review_criterion_unknown" });
+      return true;
+    },
+  );
+
+  // 4) task_contract_sha256 不匹配
+  await assert.rejects(
+    prepareTaskResult(db, withBaselineJob, id(3), "e4", { ...baseValid, task_contract_sha256: `sha256:${"b".repeat(64)}` }),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlInputError);
+      assert.equal(error.path, "artifact.task_result.task_contract_sha256");
+      assert.match(error.message, /task_result_contract_mismatch/);
+      assert.deepEqual(error.details?.task_result, { code: "task_result_contract_mismatch" });
+      assert.deepEqual(error.details?.expected, { task_contract_sha256: withBaselineDigest });
+      return true;
+    },
+  );
+
+  // 按反馈修正后成功提交
+  const accepted = await prepareTaskResult(db, withBaselineJob, id(3), "e5", baseValid);
+  assert.equal(accepted.extension.proposal.baseline, "commit-abc123");
 });

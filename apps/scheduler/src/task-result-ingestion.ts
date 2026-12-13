@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { normalizeTaskResultProposal, normalizeTaskContract, taskResultContractIssues } from "@deepsonar/shared-types";
+import {
+  deriveTaskGoalCriteria,
+  normalizeTaskResultProposal,
+  normalizeTaskContract,
+  taskResultContractIssues,
+} from "@deepsonar/shared-types";
 import type { sql } from "./db.js";
 import { CONTROL_INPUT_ERROR_CODES, ControlInputError } from "./control-input.js";
 import { goalReviewDigest } from "./task-goal-review-source.js";
@@ -16,6 +21,80 @@ const contractMissing = (): never => { throw new ControlInputError(
 ); };
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+function compactList(items: readonly string[], maxItems: number, maxChars: number): string {
+  const joined = items.slice(0, maxItems).join(" / ");
+  const suffix = items.length > maxItems ? `（共 ${items.length} 项）` : "";
+  const text = `${joined}${suffix}`;
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
+}
+
+function rejectContractMismatch(expectedDigest: string): never {
+  throw new ControlInputError(
+    "invalid_payload",
+    `artifact.task_result.task_contract_sha256 与本 Job 冻结任务契约摘要不一致（task_result_contract_mismatch）。请原样使用冻结摘要 ${expectedDigest}，并用新的 Idempotency-Key 重新提交。`,
+    "artifact.task_result.task_contract_sha256",
+    {
+      task_result: { code: "task_result_contract_mismatch" },
+      expected: { task_contract_sha256: expectedDigest },
+    },
+  );
+}
+
+function rejectContractIssue(
+  issue: string,
+  contract: ReturnType<typeof normalizeTaskContract>,
+  proposal: ReturnType<typeof normalizeTaskResultProposal>,
+): never {
+  if (issue === "task_result_scope_mismatch") {
+    const targetMismatch = !contract.targets?.includes(proposal.target);
+    const contractBaseline = contract.baseline ?? undefined;
+    const baselineMismatch = contractBaseline !== proposal.baseline;
+    const allowedTargets = compactList(contract.targets ?? [], 12, 200);
+    const targetHint = `target 必须精确匹配冻结契约 targets 之一（${allowedTargets}）`;
+    const baselineHint = contractBaseline === undefined
+      ? "本 Job 冻结契约未声明 baseline，提交 artifact.task_result 时必须省略 baseline 字段（不要填写或猜测 baseline）"
+      : `baseline 必须精确匹配冻结契约值「${contractBaseline}」`;
+    const path = targetMismatch && !baselineMismatch
+      ? "artifact.task_result.target"
+      : !targetMismatch && baselineMismatch
+        ? "artifact.task_result.baseline"
+        : "artifact.task_result";
+    const field = targetMismatch && !baselineMismatch
+      ? "target"
+      : !targetMismatch && baselineMismatch
+        ? "baseline"
+        : "target,baseline";
+    const reason = targetMismatch && baselineMismatch
+      ? `${targetHint}；同时${baselineHint}`
+      : targetMismatch
+        ? targetHint
+        : baselineHint;
+    const expected: Record<string, unknown> = {
+      ...(targetMismatch ? { targets: allowedTargets } : {}),
+      ...(baselineMismatch ? { baseline_required: contractBaseline !== undefined, baseline: contractBaseline ?? null } : {}),
+    };
+    throw new ControlInputError(
+      "invalid_payload",
+      `artifact.task_result 范围与冻结任务契约不匹配（task_result_scope_mismatch）：${reason}。修正后请使用新的 Idempotency-Key 重新提交。`,
+      path,
+      { task_result: { code: "task_result_scope_mismatch", field }, expected },
+    );
+  }
+  if (issue === "goal_review_criterion_unknown") {
+    const validText = compactList(deriveTaskGoalCriteria(contract).map((item) => item.id), 24, 200);
+    throw new ControlInputError(
+      "invalid_payload",
+      `artifact.task_result.criterion_ids 包含冻结契约中不存在的判据 ID（goal_review_criterion_unknown）。请只使用冻结契约派生的判据 ID（${validText}），并用新的 Idempotency-Key 重新提交。`,
+      "artifact.task_result.criterion_ids",
+      {
+        task_result: { code: "goal_review_criterion_unknown" },
+        expected: { criterion_ids: validText },
+      },
+    );
+  }
+  return denied(issue);
+}
+
 /** A declaration is provenance, not a verdict. Existing event receipts own replay. */
 export async function prepareTaskResult(db: typeof sql, job: Record<string, unknown>, attemptId: string | null, eventId: string | null, raw: unknown) {
   if (!attemptId || !eventId) return denied("task_result_execution_identity_missing");
@@ -30,9 +109,10 @@ export async function prepareTaskResult(db: typeof sql, job: Record<string, unkn
       "本 Job 已冻结的 task_contract 不符合当前契约，当前 Agent 无权修改历史快照。停止提交任务声明，由任务创建方核对当前契约并创建有效的新任务。",
       "artifact.task_result", { task_result: { code: "task_result_contract_invalid" } });
   }
-  if (taskContractDigest(contract) !== proposal.task_contract_sha256) denied("task_result_contract_mismatch");
+  const expectedDigest = taskContractDigest(contract);
+  if (expectedDigest !== proposal.task_contract_sha256) rejectContractMismatch(expectedDigest);
   const contractIssues = taskResultContractIssues(contract, proposal);
-  if (contractIssues.length) denied(contractIssues[0]);
+  if (contractIssues.length) rejectContractIssue(contractIssues[0], contract, proposal);
   const jobId = String(job.id);
   const [attempt] = await db`SELECT a.status,latest.id AS latest_id,
     EXISTS(SELECT 1 FROM job_attempt_effects x WHERE x.job_id=${jobId} AND x.status='unknown') AS unsafe_effect
