@@ -1079,6 +1079,240 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_shipper_splits_batches_by_byte_budget_and_recovers_from_http_413(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        delivered: list[dict[str, object]] = []
+        raw_sizes: list[int] = []
+        status_log: list[int] = []
+        lock = threading.Lock()
+        server_max_bytes = 6000
+
+        class _CappedHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                if self.path.endswith("/ingest") and len(raw) > server_max_bytes:
+                    with lock:
+                        status_log.append(413)
+                    self.send_response(413)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"payload too large"}')
+                    return
+                body = json.loads(raw.decode("utf-8"))
+                with lock:
+                    status_log.append(200)
+                    if self.path.endswith("/ingest"):
+                        raw_sizes.append(len(raw))
+                        delivered.extend(body.get("records") or [])
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _CappedHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    # Intentionally larger than server_max_bytes so 413 split + single-record downgrade both trigger.
+                    shipper_max_batch_bytes=20000,
+                    shipper_max_record_bytes=20000,
+                    shipper_poll_interval_s=0.05,
+                    shipper_retry_delays_s=(0.0,),
+                )
+                try:
+                    # 2 medium records (~3.5 KB each -> combined > 6000 -> 413 split into 1+1)
+                    addon.record_http_flow(_make_flow(path="/med-1", resp_body=b"A" * 2200))
+                    addon.record_http_flow(_make_flow(path="/med-2", resp_body=b"B" * 2200))
+                    # 1 oversized single record (~9 KB -> 413 on single -> downgraded to metadata-only truncated)
+                    addon.record_http_flow(_make_flow(path="/huge-1", resp_body=b"C" * 7000))
+                    cfg_path.write_text(
+                        json.dumps({
+                            "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                            "ingest_token": "ds_ta_413_recovery_token_12345",
+                        }),
+                        encoding="utf-8",
+                    )
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=4.0))
+                    self.assertEqual(addon._shipper._total_dropped, 0)
+                finally:
+                    addon.done()
+
+                self.assertIn(413, status_log)
+                by_path = {str(rec.get("path_query")): rec for rec in delivered}
+                self.assertEqual(set(by_path.keys()), {"/med-1", "/med-2", "/huge-1"})
+                self.assertEqual(by_path["/med-1"]["capture_status"], "complete")
+                self.assertEqual(by_path["/med-2"]["capture_status"], "complete")
+                self.assertEqual(by_path["/huge-1"]["capture_status"], "truncated")
+                self.assertEqual(by_path["/huge-1"]["visibility_reason"], "ingest_payload_too_large")
+                self.assertNotIn("raw_payload", by_path["/huge-1"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_tls_error_classification_session_pooling_and_safe_handshake_retry(self) -> None:
+        class _CurlErr(RuntimeError):
+            def __init__(self, code: int, msg: str) -> None:
+                super().__init__(msg)
+                self.code = code
+
+        self.assertEqual(
+            _MOD.classify_tls_failure(_CurlErr(60, "SSL certificate problem: self signed certificate")),
+            ("tls_verify_failed", "plaintext_unavailable"),
+        )
+        self.assertEqual(
+            _MOD.classify_tls_failure(_CurlErr(35, "Failed to perform, curl: (35) BoringSSL SSL_connect: SSL_ERROR_SYSCALL")),
+            ("tls_handshake_failed", "interrupted"),
+        )
+        self.assertEqual(
+            _MOD.classify_tls_failure(_CurlErr(28, "Failed to perform, curl: (28) SSL connection timeout")),
+            ("tls_handshake_timeout", "interrupted"),
+        )
+        self.assertEqual(
+            _MOD.classify_tls_failure("connection closed"),
+            ("tls_handshake_failed", "interrupted"),
+        )
+
+        async def _scenario() -> None:
+            counters = {"created": 0, "closed": 0, "requests": 0}
+            fail_first = {"remaining": 1}
+
+            class _PooledSession:
+                def __init__(self, impersonate: str) -> None:
+                    self.impersonate = impersonate
+                    counters["created"] += 1
+
+                async def __aenter__(self) -> "_PooledSession":
+                    return self
+
+                async def __aexit__(self, *_args: object) -> None:
+                    counters["closed"] += 1
+
+                async def request(self, **_kwargs: object) -> SimpleNamespace:
+                    counters["requests"] += 1
+                    if fail_first["remaining"] > 0:
+                        fail_first["remaining"] -= 1
+                        raise _CurlErr(35, "Failed to perform, curl: (35) BoringSSL SSL_connect: SSL_ERROR_SYSCALL")
+
+                    async def _acontent() -> bytes:
+                        return b"ok"
+
+                    async def _aclose() -> None:
+                        return None
+
+                    return SimpleNamespace(
+                        status_code=200,
+                        headers=SimpleNamespace(fields=[(b"Content-Type", b"text/plain")]),
+                        primary_ip="23.51.60.61",
+                        local_ip="172.17.0.4",
+                        acontent=_acontent,
+                        aclose=_aclose,
+                    )
+
+            def _mk_resp(status: int, content: bytes, headers: list[tuple[str, str]]) -> SimpleNamespace:
+                return SimpleNamespace(status_code=status, raw_content=content, headers=headers, stream=False)
+
+            def _make_req_flow(path: str) -> SimpleNamespace:
+                return SimpleNamespace(
+                    request=SimpleNamespace(
+                        pretty_host="auth.tesla.com",
+                        host="auth.tesla.com",
+                        port=443,
+                        scheme="https",
+                        method="GET",
+                        path=path,
+                        pretty_url=f"https://auth.tesla.com{path}",
+                        headers={"Accept": "*/*"},
+                        raw_content=b"",
+                    ),
+                    response=None,
+                    error=None,
+                    server_conn=None,
+                    metadata={},
+                )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    response_factory=_mk_resp,
+                    async_session_factory=_PooledSession,
+                    handshake_retry_delays_s=(0.0, 0.0),
+                )
+                try:
+                    # First flow hits transient curl(35), closes stale session, retries once, succeeds.
+                    f1 = _make_req_flow("/one")
+                    await addon.request(f1)
+                    self.assertIsNotNone(f1.response)
+                    self.assertEqual(f1.response.status_code, 200)
+                    self.assertEqual(counters["created"], 2)
+                    self.assertEqual(counters["closed"], 1)
+                    self.assertEqual(counters["requests"], 2)
+
+                    # Second flow reuses the healthy pooled session without creating a 3rd session.
+                    f2 = _make_req_flow("/two")
+                    await addon.request(f2)
+                    self.assertIsNotNone(f2.response)
+                    self.assertEqual(counters["created"], 2)
+                    self.assertEqual(counters["closed"], 1)
+                    self.assertEqual(counters["requests"], 3)
+
+                    # tls_failed_server with plain connection closed reports tls_handshake_failed, not tls_verify_failed.
+                    addon.tls_failed_server(
+                        SimpleNamespace(conn=SimpleNamespace(sni="auth.tesla.com", address=("23.51.60.61", 443), error="connection closed"))
+                    )
+                    lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+                    last = json.loads(lines[-1])
+                    self.assertEqual(last["capture_status"], "interrupted")
+                    self.assertEqual(last["visibility_reason"], "tls_handshake_failed:connection closed")
+                finally:
+                    await addon.aclose()
+                self.assertEqual(counters["closed"], 2)
+
+                # Certificate verification errors (curl 60) must NOT retry.
+                cert_calls = {"n": 0}
+
+                class _CertFailSession:
+                    def __init__(self, impersonate: str) -> None:
+                        self.impersonate = impersonate
+
+                    async def __aenter__(self) -> "_CertFailSession":
+                        return self
+
+                    async def __aexit__(self, *_args: object) -> None:
+                        return None
+
+                    async def request(self, **_kwargs: object) -> SimpleNamespace:
+                        cert_calls["n"] += 1
+                        raise _CurlErr(60, "Failed to perform, curl: (60) SSL certificate problem: self signed certificate")
+
+                cert_addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    response_factory=_mk_resp,
+                    async_session_factory=_CertFailSession,
+                    handshake_retry_delays_s=(0.0, 0.0),
+                )
+                try:
+                    cf = _make_req_flow("/bad-cert")
+                    await cert_addon.request(cf)
+                    self.assertEqual(cert_calls["n"], 1)
+                    lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+                    cert_rec = json.loads(lines[-1])
+                    self.assertEqual(cert_rec["capture_status"], "plaintext_unavailable")
+                    self.assertIn("tls_verify_failed:", cert_rec["visibility_reason"])
+                finally:
+                    await cert_addon.aclose()
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
