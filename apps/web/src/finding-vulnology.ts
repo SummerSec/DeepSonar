@@ -1,0 +1,164 @@
+/**
+ * Finding 详情中的 DeepSonar-Vulnology 形式化验证只读视图投影（#1581）。
+ * - 纯读取 `finding.raw_json.verification_state.vulnology` 或最近验证轮次快照；
+ * - 绝不改写 Finding 的 `verify_status` 或人工 `disposition`；
+ * - 显式区分平台验证器不可用（`unavailable`）与证据前提未通过（`rejected`）。
+ */
+import type { FindingDetail } from "./api";
+
+export type VulnologyStatus =
+  | "proved"
+  | "safe"
+  | "rejected"
+  | "skipped_no_request"
+  | "unavailable"
+  | "unknown";
+
+export type VulnologyVerifiedSourceView = {
+  path: string;
+  sha256: string;
+  start_byte: number;
+  end_byte: number;
+  byte_count: number;
+};
+
+export type VulnologyProjection = {
+  status: VulnologyStatus;
+  mode: "advisory" | "enforce";
+  formal_verified: boolean;
+  blocking: boolean;
+  is_platform_fault: boolean;
+  status_label: string;
+  mode_label: string;
+  summary: string;
+  boundary_note: string;
+  rule: string | null;
+  verdict: string | null;
+  lifted_parents: string[];
+  failed_gates: string[];
+  axioms: string[];
+  verified_sources: VulnologyVerifiedSourceView[];
+  elapsed_ms: number | null;
+  reason: string | null;
+  correction_hint: string | null;
+};
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
+function parseSources(value: unknown): VulnologyVerifiedSourceView[] {
+  if (!Array.isArray(value)) return [];
+  const out: VulnologyVerifiedSourceView[] = [];
+  for (const item of value) {
+    const rec = asRecord(item);
+    if (!rec || typeof rec.path !== "string" || typeof rec.sha256 !== "string") continue;
+    out.push({
+      path: rec.path,
+      sha256: rec.sha256,
+      start_byte: Number.isFinite(Number(rec.start_byte)) ? Number(rec.start_byte) : 0,
+      end_byte: Number.isFinite(Number(rec.end_byte)) ? Number(rec.end_byte) : 0,
+      byte_count: Number.isFinite(Number(rec.byte_count)) ? Number(rec.byte_count) : 0,
+    });
+  }
+  return out;
+}
+
+function normalizeStatus(raw: unknown): VulnologyStatus | "disabled" {
+  if (raw === "disabled") return "disabled";
+  if (
+    raw === "proved" ||
+    raw === "safe" ||
+    raw === "rejected" ||
+    raw === "skipped_no_request" ||
+    raw === "unavailable"
+  ) {
+    return raw;
+  }
+  return "unknown";
+}
+
+const STATUS_META: Record<VulnologyStatus, { label: string; summary: string }> = {
+  proved: {
+    label: "形式化证成",
+    summary: "在提交的结构化证据与源码锚定前提下，Lean 4 内核完成定理检验。",
+  },
+  safe: {
+    label: "规则判安全",
+    summary: "Lean 4 内核按当前证据前提判定为安全状态，未构成漏洞证成。",
+  },
+  rejected: {
+    label: "门禁未通过",
+    summary: "提交的证据前提或门禁不满足规则要求，需要核实真实前提或补证。",
+  },
+  skipped_no_request: {
+    label: "未提交证明块",
+    summary: "本次核验未附带结构化 vulnology 证据块，未触发 Lean 4 核验。",
+  },
+  unavailable: {
+    label: "验证器暂不可用",
+    summary: "平台侧 Lean 4 验证进程异常或环境未就绪，属于平台故障，非证据错误。",
+  },
+  unknown: {
+    label: "状态未知",
+    summary: "已记录形式化验证审计字段，但未返回可识别结论。",
+  },
+};
+
+export function extractRawVulnologyAudit(
+  detail: Pick<FindingDetail, "finding" | "verification_rounds"> | null | undefined,
+): Record<string, unknown> | null {
+  if (!detail) return null;
+  const rawJson = asRecord(detail.finding?.raw_json);
+  const state = asRecord(rawJson?.verification_state);
+  const direct = asRecord(state?.vulnology);
+  if (direct) return direct;
+  const rounds = Array.isArray(detail.verification_rounds) ? detail.verification_rounds : [];
+  for (let i = rounds.length - 1; i >= 0; i -= 1) {
+    const snap = asRecord((rounds[i] as unknown as Record<string, unknown>)?.evidence_snapshot_json);
+    const fromRound = asRecord(snap?.vulnology);
+    if (fromRound) return fromRound;
+  }
+  return null;
+}
+
+export function projectFindingVulnology(
+  detail: Pick<FindingDetail, "finding" | "verification_rounds"> | null | undefined,
+): VulnologyProjection | null {
+  const raw = extractRawVulnologyAudit(detail);
+  if (!raw) return null;
+  const status = normalizeStatus(raw.status);
+  if (status === "disabled") return null;
+  const mode: "advisory" | "enforce" = raw.mode === "enforce" ? "enforce" : "advisory";
+  const meta = STATUS_META[status];
+  return {
+    status,
+    mode,
+    formal_verified: raw.formal_verified === true,
+    blocking: raw.blocking === true,
+    is_platform_fault: status === "unavailable",
+    status_label: meta.label,
+    mode_label: mode === "enforce" ? "强制硬门" : "观察兼容模式",
+    summary: meta.summary,
+    boundary_note: "条件可靠性边界：仅验证给定证据前提下的推导严密性，不替代动态复现、独立 Verify 或人工处置。",
+    rule: typeof raw.rule === "string" && raw.rule.trim() ? raw.rule.trim() : null,
+    verdict: typeof raw.verdict === "string" && raw.verdict.trim() ? raw.verdict.trim() : null,
+    lifted_parents: stringList(raw.lifted_parents),
+    failed_gates: stringList(raw.failed_gates),
+    axioms: stringList(raw.axioms),
+    verified_sources: parseSources(raw.verified_sources),
+    elapsed_ms: typeof raw.elapsed_ms === "number" && Number.isFinite(raw.elapsed_ms) ? raw.elapsed_ms : null,
+    reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : null,
+    correction_hint:
+      typeof raw.correction_hint === "string" && raw.correction_hint.trim()
+        ? raw.correction_hint.trim()
+        : null,
+  };
+}

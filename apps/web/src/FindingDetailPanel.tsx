@@ -33,6 +33,7 @@ import { FindingLexicalSearch } from "./FindingLexicalSearch";
 import { SearchableSelect } from "./SearchableSelect";
 import { DISPOSITION_OPTIONS, SeverityBadge, StatusBadge, formatTime } from "./ui";
 import { FindingDispositionHistory } from "./FindingDispositionHistory";
+import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
 import { FindingSharedAssets } from "./SharedAssetsPanel";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import { RepairFeedbackPanel } from "./task-workbench/RepairFeedbackPanel";
@@ -592,6 +593,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
                   </section>
                 )}
 
+                <FindingVulnologyPanel detail={detail} />
                 <section className="mt-6" aria-label="验证追踪">
                   <div className="mb-4 flex flex-wrap items-center gap-2">
                     <TreeStructure size={16} className="text-acc-400" />
