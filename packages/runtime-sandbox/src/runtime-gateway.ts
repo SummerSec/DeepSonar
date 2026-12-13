@@ -255,6 +255,7 @@ const server = http.createServer((req, res) => {
     // upstream EPIPE into a truncated response or 502.
     if (!req.complete && status >= 400) {
       req.unpipe(target);
+      req.pause();
       res.shouldKeepAlive = false;
     }
     const bodyAllowed = req.method !== "HEAD" && status !== 204 && status !== 304 && status >= 200;
@@ -293,6 +294,7 @@ const server = http.createServer((req, res) => {
     target.end();
   });
   req.pipe(target, { end: false });
+  target.flushHeaders();
 });
 server.on("connect", (_req, socket) => socket.destroy());
 server.listen(3100, "0.0.0.0");

@@ -756,10 +756,10 @@ test("proxy preserves early 413 response while client is still streaming a large
       const next = body.subarray(sent, Math.min(body.length, sent + chunk.length));
       sent += next.length;
       req.write(next, () => {
-        if (!settled) timer = setTimeout(pump, 1);
+        if (!settled) timer = setTimeout(pump, 5);
       });
     };
-    timer = setTimeout(pump, 1);
+    timer = setTimeout(pump, 5);
   });
   assert.equal(result.status, 413);
   assert.equal(result.body, '{"error":"too_large"}');
