@@ -226,6 +226,78 @@ test("credential CLI and provider settings use current validators without decryp
   snapshot.credentials[0].settings_config_json = { reasoning: "not-supported" };
   assert.ok(codes(snapshot).includes("INVALID_PROVIDER_SETTINGS"));
 });
+test("CLI-agnostic llm_provider and gateway credentials with null agent_cli pass preflight while invalid pins or settings fail closed (#1596)", async () => {
+  const gatewayId = "44444444-4444-4444-8444-444444444444";
+  const gatewaySnapshot = fixture();
+  gatewaySnapshot.environment.DEEPSONAR_MASTER_KEY = "a".repeat(64);
+  gatewaySnapshot.credentials = [{
+    id: gatewayId,
+    kind: "llm_provider",
+    provider: "gateway",
+    project_id: null,
+    status: "active",
+    agent_cli: null,
+    public_metadata_json: {
+      base_url: "https://gateway.example.com",
+      default_model: "group/security",
+      enabled_models: ["group/security"],
+      gateway_vendor: "generic",
+      model_selection_mode: "allowlist",
+    },
+    settings_config_json: {},
+    meta_json: {},
+    ...encryptedFixture(),
+  }];
+  gatewaySnapshot.projects[0].config_json = { enabled_agent_clis: ["pi"] };
+  assert.deepEqual(codes(gatewaySnapshot), []);
+  assert.equal((await validatePlatformUpgradeConfiguration(gatewaySnapshot)).ok, true);
+
+  // Explicit default credential/model pointing to unified gateway resolves without CLI pin.
+  gatewaySnapshot.projects[0].config_json = {
+    enabled_agent_clis: ["pi", "dsh"],
+    default_credential_id: gatewayId,
+    default_model_ref: "group/security",
+  };
+  assert.equal((await validatePlatformUpgradeConfiguration(gatewaySnapshot)).ok, true);
+
+  // Unified gateway must fail closed if pinned to a single CLI.
+  const pinnedGateway = structuredClone(gatewaySnapshot);
+  pinnedGateway.credentials[0].agent_cli = "pi";
+  assert.deepEqual(codes(pinnedGateway), ["CREDENTIAL_CLI_INCOMPATIBLE"]);
+
+  const retiredPinnedGateway = structuredClone(gatewaySnapshot);
+  retiredPinnedGateway.credentials[0].agent_cli = "claude-code";
+  assert.ok(codes(retiredPinnedGateway).includes("INVALID_AGENT_CLI"));
+  assert.ok(codes(retiredPinnedGateway).includes("CREDENTIAL_CLI_INCOMPATIBLE"));
+
+  // Single-protocol CLI-agnostic credential (agent_cli = null) passes when settings are valid
+  // and fails closed on empty-string agent_cli or malformed settings_config_json.
+  const cliAgnosticOpenAi = fixture();
+  cliAgnosticOpenAi.environment.DEEPSONAR_MASTER_KEY = "a".repeat(64);
+  cliAgnosticOpenAi.credentials = [{
+    id: "55555555-5555-4555-8555-555555555555",
+    kind: "llm_provider",
+    provider: "openai",
+    project_id: null,
+    status: "active",
+    agent_cli: null,
+    public_metadata_json: {},
+    settings_config_json: {},
+    meta_json: {},
+    ...encryptedFixture(),
+  }];
+  assert.deepEqual(codes(cliAgnosticOpenAi), []);
+  assert.equal((await validatePlatformUpgradeConfiguration(cliAgnosticOpenAi)).ok, true);
+
+  const invalidNullCliSettings = structuredClone(cliAgnosticOpenAi);
+  invalidNullCliSettings.credentials[0].settings_config_json = { context_window_tokens: 100 };
+  assert.deepEqual(codes(invalidNullCliSettings), ["INVALID_PROVIDER_SETTINGS"]);
+
+  const emptyStringCli = structuredClone(cliAgnosticOpenAi);
+  emptyStringCli.credentials[0].agent_cli = "";
+  assert.ok(codes(emptyStringCli).includes("INVALID_AGENT_CLI"));
+  assert.ok(codes(emptyStringCli).includes("CREDENTIAL_CLI_INCOMPATIBLE"));
+});
 test("input values and attacker-controlled keys never appear in errors", () => {
   const snapshot = fixture(); const secret = "secret-marker-that-must-not-leak";
   snapshot.role_configs[0].env_vars_json = { [secret]: secret };
