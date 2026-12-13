@@ -70,7 +70,7 @@ export async function runCoverageSchema89To90RebuildFixture(databaseUrl: string)
       VALUES (${findingNodeId}, ${canvasId}, ${jobId}, 'finding', 'v89 historical finding', ${db.json({ severity: "high" })}, 'open')`;
     await db`
       INSERT INTO findings (id, project_id, job_id, node_id, title, severity, fingerprint, verify_status)
-      VALUES (${findingId}, ${projectId}, ${jobId}, ${findingNodeId}, 'v89 historical finding', 'high', 'fp-v89-rebuild', 'verified')`;
+      VALUES (${findingId}, ${projectId}, ${jobId}, ${findingNodeId}, 'v89 historical finding', 'high', 'fp-v89-rebuild', 'confirmed')`;
 
     const result = await rebuildSchemaOnReservedSession(
       () => db.reserve() as unknown as Promise<MigrationConnection & { release: () => void }>,
@@ -108,7 +108,7 @@ export async function runCoverageSchema89To90RebuildFixture(databaseUrl: string)
     assert.equal(preservedFact?.verification_status, "verified");
     const [preservedFinding] = await db`SELECT title, verify_status FROM findings WHERE id = ${findingId}`;
     assert.equal(preservedFinding?.title, "v89 historical finding");
-    assert.equal(preservedFinding?.verify_status, "verified");
+    assert.equal(preservedFinding?.verify_status, "confirmed");
 
     // 验证重建后的 canvas_coverage_items 可引用历史实体，且唯一键、状态 CHECK 与 FK 索引齐全
     await db`
