@@ -11,7 +11,7 @@ import { GlobalRulesPatch, SettingsPatchBody } from "./settings-validation.js";
 import { RoleConfigPutBody } from "./role-config-schema.js";
 import { validateRoleConfigValues } from "./role-config-values.js";
 import { providerCatalogEntry, sanitizeCredentialMetadata, validateCredentialCompatibility } from "./credentials.js";
-import { normalizeProviderSettings, materializeProviderSettings } from "./provider-settings.js";
+import { normalizeProviderSettings, materializeProviderSettings, providerSettingsForJobSnapshot } from "./provider-settings.js";
 import { PREFLIGHT_SCHEMA, PREFLIGHT_RESULT_SCHEMA, PREFLIGHT_TABLES, type PreflightSnapshot, type PreflightResult, type PreflightRow } from "./platform-upgrade-preflight-contract.js";
 
 const Row = z.record(z.string(), z.unknown());
@@ -107,12 +107,21 @@ export function validatePlatformUpgradeSnapshot(input: unknown): PreflightResult
     if (!record(row.public_metadata_json) || !record(row.meta_json)) block("INVALID_CREDENTIAL_METADATA", location);
     check("INVALID_CREDENTIAL_METADATA", location + ".public_metadata_json", () => sanitizeCredentialMetadata(row.public_metadata_json, { kind: String(row.kind), provider: String(row.provider) }));
     if (row.kind === "llm_provider") {
-      check("INVALID_AGENT_CLI", location + ".agent_cli", () => AgentCliWriteSchema.parse(row.agent_cli));
-      check("CREDENTIAL_CLI_INCOMPATIBLE", location + ".agent_cli", () => validateCredentialCompatibility(String(row.agent_cli), String(row.provider)) === null);
+      const provider = String(row.provider);
+      const hasAgentCli = row.agent_cli !== null && row.agent_cli !== undefined;
+      if (hasAgentCli) {
+        check("INVALID_AGENT_CLI", location + ".agent_cli", () => AgentCliWriteSchema.parse(row.agent_cli));
+        check("CREDENTIAL_CLI_INCOMPATIBLE", location + ".agent_cli", () => provider !== "gateway" && validateCredentialCompatibility(String(row.agent_cli), provider) === null);
+      }
       check("INVALID_PROVIDER_SETTINGS", location + ".settings_config_json", () => {
         if (!record(row.settings_config_json) || !validateNativeProviderStructure(row.settings_config_json)) return false;
-        normalizeProviderSettings(String(row.agent_cli), row.settings_config_json, String(row.provider));
-        materializeProviderSettings({ agentCli: String(row.agent_cli), settingsConfig: row.settings_config_json });
+        const agentCli = hasAgentCli ? String(row.agent_cli) : null;
+        normalizeProviderSettings(agentCli, row.settings_config_json, provider);
+        if (agentCli !== null) {
+          materializeProviderSettings({ agentCli, settingsConfig: row.settings_config_json });
+        } else {
+          providerSettingsForJobSnapshot(row.settings_config_json, null);
+        }
         return true;
       });
     }
