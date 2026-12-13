@@ -1,5 +1,6 @@
-import { Check, Copy, Eye, FileCode } from "@phosphor-icons/react";
+import { Eye, FileCode } from "@phosphor-icons/react";
 import { useState, type ReactNode } from "react";
+import { CopyMorphButton } from "./components/interactions/CopyMorphButton";
 
 /**
  * 极简 Markdown 渲染（报告专用）：
@@ -71,6 +72,7 @@ export function MarkdownView({
   placeholder,
   rows = 12,
   scrollable = true,
+  headingAnchorPrefix,
 }: {
   markdown: string;
   controls?: boolean;
@@ -82,13 +84,15 @@ export function MarkdownView({
   rows?: number;
   /** Keep vertical scrolling in the caller when this view is inside a larger result pane. */
   scrollable?: boolean;
+  /** 为 # ~ ### 标题生成稳定锚点 id，配合 ScrollSpyToc 联动高亮。 */
+  headingAnchorPrefix?: string;
 }) {
   const [mode, setMode] = useState<"rendered" | "source">(editable ? "source" : "rendered");
-  const [copied, setCopied] = useState(false);
   const lines = markdown.split(/\r?\n/);
   const blocks: ReactNode[] = [];
   let i = 0;
   let key = 0;
+  let headingIdx = 0;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -117,8 +121,9 @@ export function MarkdownView({
     const h = /^(#{1,4})\s+(.*)$/.exec(line);
     if (h) {
       const level = h[1].length;
+      const anchorId = headingAnchorPrefix && level <= 3 ? `${headingAnchorPrefix}-${headingIdx++}` : undefined;
       blocks.push(
-        <div key={key++} className={HEADING_CLS[level]}>
+        <div key={key++} id={anchorId} className={`${HEADING_CLS[level]} scroll-mt-4`}>
           {renderInline(h[2])}
         </div>,
       );
@@ -209,23 +214,6 @@ export function MarkdownView({
     );
   }
 
-  const copySource = async () => {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(markdown);
-    } else {
-      const area = document.createElement("textarea");
-      area.value = markdown;
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand("copy");
-      area.remove();
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-  };
-
   const empty = !markdown.trim();
   const showControls = controls || editable;
 
@@ -247,14 +235,13 @@ export function MarkdownView({
           >
             <FileCode size={12} /> {editable ? "编辑" : "原文"}
           </button>
-          <button
-            type="button"
-            onClick={() => void copySource().catch(() => setCopied(false))}
-            className="ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 font-mono text-[10px] text-zinc-500 ring-1 ring-white/[.07] hover:text-zinc-200"
-          >
-            {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
-            {copied ? "已复制" : "复制"}
-          </button>
+          <CopyMorphButton
+            text={markdown}
+            label="复制"
+            copiedLabel="已复制"
+            ariaLabel="复制 Markdown 原文"
+            className="ml-auto"
+          />
         </div>
       )}
       {mode === "rendered" ? (

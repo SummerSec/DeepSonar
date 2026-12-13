@@ -101,16 +101,14 @@
 .trend-plot strong { position: absolute; bottom: 32px; color: var(--text); font-weight: 600; font-size: 14px; }
 .trend-dates { position: absolute; top: calc(100% + 8px); inset-inline: -18px; display: flex; justify-content: space-between; }
 .trend-dates span { width: 36px; text-align: center; white-space: nowrap; }
-.overview-focus, .overview-aggregate { margin: 32px 0 14px; }
-.overview-focus-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 12px; }
-.overview-focus-list > a { display: flex; }
-.overview-focus .task-action-card { width: 100%; justify-content: space-between; gap: 6px; padding: 16px 18px; background: var(--panel-raised); border-radius: 20px; border: 1px solid var(--line); transition: border-color 150ms var(--ease-decel), background-color 150ms var(--ease-decel); }
+.overview-focus, .overview-aggregate { margin: 28px 0 14px; min-width: 0; }
+.overview-focus-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 12px; margin-top: 12px; min-width: 0; }
+.overview-focus-list > * { min-width: 0; max-width: 100%; }
+.overview-focus-list > a { display: flex; min-width: 0; }
+.overview-focus .task-action-card { width: 100%; min-width: 0; max-width: 100%; overflow: hidden; justify-content: space-between; gap: 6px; padding: 14px 16px; background: var(--panel-raised); border-radius: 18px; border: 1px solid var(--line); transition: border-color 150ms var(--ease-decel), background-color 150ms var(--ease-decel); }
 .overview-focus a:hover .task-action-card { border-color: var(--line-strong); background: var(--surface-hover); }
 .overview-focus a:hover h3, .overview-focus a:hover .task-action-chevron { color: var(--accent); }
 .overview-focus .task-action-card .font-mono { font: 400 12px/1.5 var(--font-sans); overflow-wrap: anywhere; }
-@media (max-width: 960px) {
-  .overview-focus-list { grid-template-columns: minmax(0, 1fr); }
-}
 .overview-page .dashboard-chart { background: var(--panel); border-radius: var(--ui-radius); }
 .overview-page .dashboard-chart h3 { color: var(--text); font: 500 15px/1.5 var(--font-sans); }
 .overview-page .dashboard-chart-legend li { font: 400 13px/1.5 var(--font-sans); color: var(--muted); }

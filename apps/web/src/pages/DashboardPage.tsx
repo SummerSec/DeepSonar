@@ -1,8 +1,8 @@
-import { Project as FolderGlyph } from "../components/BusinessIcons";
-import { ArrowRight, ArrowUpRight, Warning } from "@phosphor-icons/react";
+import { ArrowRight, ArrowUpRight, Folder, TriangleAlert } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type DashboardOverview, type FindingSummary, type JobSummary, type Project } from "../api";
+import { HealthTelemetryStrip } from "../components/interactions/HealthTelemetryStrip";
 import { DistributionChart, TrendChart } from "../dashboard-charts";
 import {
   activityHref,
@@ -20,7 +20,7 @@ const ACTIVE = new Set(["pending", "claimed", "provisioning", "running", "waitin
 const FAILURE = new Set(["failed", "timeout", "orphan"]);
 
 function SectionLink({ to, children }: { to: string; children: React.ReactNode }) {
-  return <Link to={to} className="group inline-flex items-center gap-2 text-[11px] text-zinc-500 transition-colors hover:text-acc-300">{children}<ArrowRight size={13} weight="light" className="transition-transform group-hover:translate-x-1" /></Link>;
+  return <Link to={to} className="group inline-flex items-center gap-2 text-[11px] text-zinc-500 transition-colors hover:text-acc-300">{children}<ArrowRight size={13} trigger="auto" className="transition-transform group-hover:translate-x-1" /></Link>;
 }
 
 export function DashboardPage() {
@@ -30,6 +30,7 @@ export function DashboardPage() {
   const [findings, setFindings] = useState<FindingSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [showAllFocus, setShowAllFocus] = useState(false);
 
   useEffect(() => {
     let stop = false;
@@ -42,6 +43,7 @@ export function DashboardPage() {
   }, []);
 
   const focusItems = useMemo(() => projectDashboardActions({ jobs, findings }).slice(0, 5), [jobs, findings]);
+  const visibleFocusItems = showAllFocus ? focusItems : focusItems.slice(0, 2);
   const emptyKind = overview ? dashboardEmptyKind(overview.totals) : "none";
 
   if (loading) return <PageSkeleton />;
@@ -55,7 +57,7 @@ export function DashboardPage() {
     <div className="page-scroll overview-page">
       <header className="overview-title">
         <h1>运行态势</h1>
-        {focusItems.length > 0 && <a className="focus-jump" href="#attention">查看待办 <ArrowRight size={14} /></a>}
+        {focusItems.length > 0 && <a className="focus-jump" href="#attention">查看待办 <ArrowRight size={14} trigger="auto" /></a>}
         <SectionLink to="/projects">查看项目</SectionLink>
       </header>
       {error && <p className="app-feedback is-error" role="alert">刷新失败，当前保留上次数据。连接恢复后会自动更新。</p>}
@@ -80,9 +82,24 @@ export function DashboardPage() {
             </section>}
           </div>
           {focusItems.length > 0 && <section id="attention" className="overview-focus" tabIndex={-1}>
-            <h2>优先处理</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2>优先处理</h2>
+                <span className="ds-pill font-mono">{focusItems.length} 项</span>
+              </div>
+              {focusItems.length > 2 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllFocus((current) => !current)}
+                  className="ds-field-link text-[12px]"
+                  aria-expanded={showAllFocus}
+                >
+                  {showAllFocus ? "收起" : `展开其余 ${focusItems.length - 2} 项`}
+                </button>
+              )}
+            </div>
             <div className="overview-focus-list">
-              {focusItems.map(item => <TaskActionCard key={item.id} action={item} />)}
+              {visibleFocusItems.map(item => <TaskActionCard key={item.id} action={item} />)}
             </div>
           </section>}
           {emptyKind !== "none" && <p className="theme-text-muted">项目 {overview.totals.projects} · 任务 {overview.totals.tasks} · 运行 {overview.totals.jobs} · 发现 {overview.totals.findings}</p>}
@@ -110,6 +127,7 @@ export function DashboardPage() {
                 <DistributionChart title="发现验证" totalCount={overview.totals.findings} slices={toSlices("findings", overview.distributions.findings)} />
               </div>
               <UsageLedgerBoard scope="global" />
+              <HealthTelemetryStrip jobs={jobs} />
               {/* TODO(#242 P1): Finding severity/disposition 分布、未闭环高风险列表、按项目/资产仓覆盖 */}
               {/* TODO(#242 P2): Job 成功率与耗时、角色对比、并发水位、失败原因摘要 */}
             </>
@@ -126,7 +144,7 @@ export function DashboardPage() {
                 <Link key={project.id} to={`/projects/${project.id}/tasks`} className="surface-shell group">
                   <article className="surface-core p-4">
                     <div className="flex items-start gap-4">
-                      <div className="theme-chip grid size-10 shrink-0 place-items-center rounded-[14px] text-zinc-400 ring-1"><FolderGlyph /></div>
+                      <div className="theme-chip grid size-10 shrink-0 place-items-center rounded-[14px] text-zinc-400 ring-1"><Folder size={20} trigger="auto" /></div>
                       <div className="min-w-0 flex-1">
                         <h3 className="truncate text-[13px] font-medium text-zinc-200 transition-colors group-hover:text-[var(--text)]">{project.name}</h3>
                         <p className="mt-1 truncate font-mono text-[9px] text-zinc-600">{relativeTime(project.last_activity_at)}</p>
@@ -136,7 +154,7 @@ export function DashboardPage() {
                       <span className={project.active_jobs ? "text-run-400" : ""}>{project.active_jobs} 运行中</span>
                       <span>{project.task_count} 任务</span>
                       <span>{project.finding_count} 发现</span>
-                      <ArrowUpRight size={13} className="ml-auto transition-transform group-hover:translate-x-1 group-hover:-translate-y-0.5" />
+                      <ArrowUpRight size={13} trigger="auto" className="ml-auto transition-transform group-hover:translate-x-1 group-hover:-translate-y-0.5" />
                     </div>
                   </article>
                 </Link>
@@ -159,7 +177,7 @@ export function DashboardPage() {
         const active = projectJobs.filter((job) => ACTIVE.has(job.status)).length;
         const projectFindings = findings.filter((finding) => finding.project_id === project.id).length;
         const failed = projectJobs.filter((job) => FAILURE.has(job.status)).length;
-        return <Link key={project.id} to={`/projects/${project.id}/tasks`} className="surface-shell group"><article className="surface-core p-4"><div className="flex items-start gap-4"><div className="theme-chip grid size-10 shrink-0 place-items-center rounded-[14px] text-zinc-400 ring-1"><FolderGlyph /></div><div className="min-w-0 flex-1"><h3 className="truncate text-[13px] font-medium text-zinc-200 transition-colors group-hover:text-[var(--text)]">{project.name}</h3><p className="mt-1 truncate font-mono text-[9px] text-zinc-600">{formatTime(project.created_at)}</p></div>{failed > 0 && <Warning size={15} className="text-crit-500" />}</div><div className="mt-5 flex gap-5 font-mono text-[10px] text-zinc-600"><span className={active ? "text-run-400" : ""}>{active} 运行中</span><span>{projectFindings} 发现</span><ArrowUpRight size={13} className="ml-auto transition-transform group-hover:translate-x-1 group-hover:-translate-y-0.5" /></div></article></Link>;
+        return <Link key={project.id} to={`/projects/${project.id}/tasks`} className="surface-shell group"><article className="surface-core p-4"><div className="flex items-start gap-4"><div className="theme-chip grid size-10 shrink-0 place-items-center rounded-[14px] text-zinc-400 ring-1"><Folder size={20} trigger="auto" /></div><div className="min-w-0 flex-1"><h3 className="truncate text-[13px] font-medium text-zinc-200 transition-colors group-hover:text-[var(--text)]">{project.name}</h3><p className="mt-1 truncate font-mono text-[9px] text-zinc-600">{formatTime(project.created_at)}</p></div>{failed > 0 && <TriangleAlert size={15} trigger="none" className="text-crit-500" />}</div><div className="mt-5 flex gap-5 font-mono text-[10px] text-zinc-600"><span className={active ? "text-run-400" : ""}>{active} 运行中</span><span>{projectFindings} 发现</span><ArrowUpRight size={13} trigger="auto" className="ml-auto transition-transform group-hover:translate-x-1 group-hover:-translate-y-0.5" /></div></article></Link>;
       })}</div> : <EmptyState title="从一个项目空间开始" hint="项目负责长期边界，任务负责一次明确意图。创建项目后即可下达第一项任务。" action={<Link to={newProjectHref()}><PrimaryButton>创建项目</PrimaryButton></Link>} />}
     </div>
   );
