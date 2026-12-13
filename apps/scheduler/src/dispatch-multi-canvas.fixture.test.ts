@@ -12,7 +12,7 @@ export async function runMultiCanvasDispatchFixture(
   const projects = [randomUUID(), randomUUID()];
   const canvases = Array.from({ length: 4 }, () => randomUUID());
   const jobIds: string[] = [];
-  const snapshot = { agent_cli: "claude-code", credential_provider: "anthropic", credential_id: credentialId, model: "multi-canvas" };
+  const snapshot = { agent_cli: "pi", credential_provider: "anthropic", credential_id: credentialId, model: "multi-canvas" };
   const [settings] = await db`SELECT rules_json FROM global_settings WHERE id='global'`;
   const [credential] = await db`SELECT public_metadata_json FROM credentials WHERE id=${credentialId}`;
   const limits = async (overrides: Record<string, unknown> = {}) => {
@@ -66,7 +66,7 @@ export async function runMultiCanvasDispatchFixture(
         ...(gate === "global" ? { maxGlobalJobs: 1 } : {}),
         ...(gate === "provisioning" ? { maxConcurrentProvisioning: 1 } : {}),
         ...(gate === "provider" ? { maxConcurrentByProvider: { anthropic: 1 } } : {}),
-        ...(gate === "cli" ? { maxConcurrentByAgentCli: { "claude-code": 1 } } : {}),
+        ...(gate === "cli" ? { maxConcurrentByAgentCli: { pi: 1 } } : {}),
       });
       await db`UPDATE credentials SET public_metadata_json=${db.json(gate === "credential"
         ? { max_concurrent: 1 } : gate === "model" ? { model_concurrency: { "multi-canvas": 1 } } : {})}

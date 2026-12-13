@@ -17,7 +17,7 @@ export async function verifyDispatchCreationLocks(db: typeof sql, projectId: str
   await db`INSERT INTO credentials (name, kind, provider, project_id, ciphertext, nonce, auth_tag, fingerprint,
       last4, agent_cli, settings_config_json)
     VALUES ('fixture', 'llm_provider', 'anthropic', ${projectId}, 'fixture', 'fixture', 'fixture', ${randomUUID()},
-      'test', 'claude-code', ${db.json({ env: { ANTHROPIC_MODEL: "claude-sonnet-4" } })})`;
+      'test', 'pi', ${db.json({ provider: "anthropic", api: "anthropic-messages", baseUrl: "https://api.anthropic.com", models: [{ id: "claude-sonnet-4" }] })})`;
   await db`INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
     VALUES (${pendingId}, ${projectId}, ${canvasId}, 'audit', 'pending', '{}')`;
 
