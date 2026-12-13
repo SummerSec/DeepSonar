@@ -826,7 +826,7 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
     env.DEEPSONAR_REQUEST_POLICY_UPSTREAM = config.gateway.sandboxUrl; env.DEEPSONAR_MODEL_RETRY_MAX_ATTEMPTS = config.gateway.modelRetryMaxAttempts; // #1476 同一注入路径
     applyJobDeadlineEnv(job, env);
     if (provider === "pi" && !materializedProviderConfig) {
-      runtimeConfigFiles = materializeProviderSettings({
+      const synthesized = materializeProviderSettings({
         agentCli: "pi",
         settingsConfig: {
           provider: currentCredentialProvider,
@@ -836,6 +836,11 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
         },
         overrides: { model },
       });
+      const synthesizedPaths = new Set(synthesized.map((item) => item.path));
+      runtimeConfigFiles = [
+        ...runtimeConfigFiles.filter((item) => !synthesizedPaths.has(item.path)),
+        ...synthesized,
+      ];
     }
     if (materializedProviderConfig || provider === "pi") {
       runtimeConfigFiles = routeMaterializedProviderFilesThroughGateway({

@@ -1182,7 +1182,10 @@ if (!testDatabaseUrl) {
       });
       const quotaUrl = await quotaUpstream.listen({ host: "127.0.0.1", port: 0 });
       try {
-        await sql`UPDATE credentials SET public_metadata_json=${sql.json({ base_url: quotaUrl })} WHERE id=${baselineCredentialId}`;
+        await sql`UPDATE credentials
+          SET public_metadata_json=${sql.json({ base_url: quotaUrl })},
+              settings_config_json=jsonb_set(COALESCE(settings_config_json, '{}'::jsonb), '{baseUrl}', to_jsonb(${quotaUrl}::text))
+          WHERE id=${baselineCredentialId}`;
         const quotaRoleId = randomUUID(), quotaConfigId = randomUUID();
         const quotaRole = `quota_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
         await sql.begin(async tx => {
