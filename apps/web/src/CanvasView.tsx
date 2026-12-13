@@ -221,12 +221,16 @@ export function CanvasView({
       buildClusterProjection({
         nodes: rawVisibleNodes,
         edges: visibleTopology,
+        graphNodes: data?.nodes ?? [],
+        graphEdges: data?.edges ?? [],
+        graphComplete: Boolean(data),
         enabled: !filterActive && !(traceActive && traceMode === "hide") && !projection.fullProjectionRequested,
         expandedClusterIds: projection.expandedClusterIds,
         pinnedIds: clusterPinnedIds,
       }),
     [
       clusterPinnedIds,
+      data,
       filterActive,
       projection.expandedClusterIds,
       projection.fullProjectionRequested,

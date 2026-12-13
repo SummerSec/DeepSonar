@@ -96,12 +96,17 @@ function collectSummaryBadges(members: readonly CanvasNode[], groupKind: Semanti
 
 /**
  * 纯 UI 投影层语义聚合：把同父同类且超过阈值的低优先级扇出节点折叠为聚合簇。
- * 不改动底层节点/边真相、不改 Hub 快照；若某个候选成员的独占后代里包含高危/活跃/聚焦节点，
- * 该成员同样保持外露，确保关键信号永不被遮蔽。
+ * 「能不能安全折拢」与「当前渲染子图截断多少」严格分离：
+ * - 始终使用当前已载入的完整图关系（graphNodes / graphEdges）校验入度、独占子树与受保护后代；
+ * - 即使高风险、待人工、运行中后代或共享入边落在深度/预算截断线之外，也绝不把其父分支误折进簇；
+ * - 当 graphComplete=false 或边指向未载入节点（信息不足）时，保守 fail closed 不折拢。
  */
 export function buildClusterProjection({
   nodes,
   edges,
+  graphNodes,
+  graphEdges,
+  graphComplete = true,
   enabled,
   expandedClusterIds,
   pinnedIds,
@@ -109,12 +114,15 @@ export function buildClusterProjection({
 }: {
   nodes: readonly CanvasNode[];
   edges: readonly CanvasEdge[];
+  graphNodes: readonly CanvasNode[];
+  graphEdges: readonly CanvasEdge[];
+  graphComplete?: boolean;
   enabled: boolean;
   expandedClusterIds: ReadonlySet<string>;
   pinnedIds?: ReadonlySet<string>;
   threshold?: number;
 }): ClusterProjectionResult {
-  if (!enabled || nodes.length <= threshold + 1) {
+  if (!enabled || !graphComplete || nodes.length <= threshold + 1) {
     return {
       nodes: [...nodes],
       edges: [...edges],
@@ -123,44 +131,52 @@ export function buildClusterProjection({
     };
   }
 
-  const nodeById = new Map(nodes.map((n) => [n.id, n]));
-  const incoming = new Map<string, CanvasEdge[]>();
-  const outgoing = new Map<string, CanvasEdge[]>();
-  for (const edge of edges) {
-    if (!nodeById.has(edge.from_node_id) || !nodeById.has(edge.to_node_id)) continue;
-    const inList = incoming.get(edge.to_node_id);
+  const visibleNodeIds = new Set(nodes.map((n) => n.id));
+  const visibleEdgeIds = new Set(edges.map((e) => e.id));
+  const fullNodeById = new Map(graphNodes.map((n) => [n.id, n]));
+  const fullIncoming = new Map<string, CanvasEdge[]>();
+  const fullOutgoing = new Map<string, CanvasEdge[]>();
+
+  // 保留指向缺失/未载入节点的边：后续在校验入度与子树时遇到缺失节点立即保守放弃折拢。
+  for (const edge of graphEdges) {
+    const inList = fullIncoming.get(edge.to_node_id);
     if (inList) inList.push(edge);
-    else incoming.set(edge.to_node_id, [edge]);
-    const outList = outgoing.get(edge.from_node_id);
+    else fullIncoming.set(edge.to_node_id, [edge]);
+    const outList = fullOutgoing.get(edge.from_node_id);
     if (outList) outList.push(edge);
-    else outgoing.set(edge.from_node_id, [edge]);
+    else fullOutgoing.set(edge.from_node_id, [edge]);
   }
 
-  // 计算某个单入度候选节点的独占后代集合（所有入边均来自当前子树且子树中无 pinned 节点）。
-  const exclusiveSubtreeOf = (rootId: string): { safe: boolean; descendants: string[] } => {
+  // 基于完整已载入图计算单入度候选节点是否拥有安全独占子树，并返回其中当前可见的后代。
+  const exclusiveSubtreeOf = (rootId: string): { safe: boolean; visibleDescendants: string[] } => {
     const visited = new Set<string>([rootId]);
     const queue = [rootId];
     let head = 0;
     while (head < queue.length) {
       const current = queue[head++]!;
-      for (const outEdge of outgoing.get(current) ?? []) {
+      for (const outEdge of fullOutgoing.get(current) ?? []) {
         const nextId = outEdge.to_node_id;
         if (visited.has(nextId)) continue;
-        const nextNode = nodeById.get(nextId);
+        const nextNode = fullNodeById.get(nextId);
+        // 信息不足（目标节点未载入）或后代命中保护红线（即便被深度/预算截断）时保守不折拢。
         if (!nextNode || isPinnedVisibleNode(nextNode, pinnedIds)) {
-          return { safe: false, descendants: [] };
+          return { safe: false, visibleDescendants: [] };
         }
-        // 只允许独占子树（外部有其他父边指向 nextId 时放弃收拢，避免断链）
-        const inEdges = incoming.get(nextId) ?? [];
+        // 在完整图上校验独占性：若存在来自子树外部（含截断线外或未载入父节点）的入边，则放弃折拢。
+        const inEdges = fullIncoming.get(nextId) ?? [];
         if (inEdges.some((e) => !visited.has(e.from_node_id))) {
-          return { safe: false, descendants: [] };
+          return { safe: false, visibleDescendants: [] };
         }
         visited.add(nextId);
         queue.push(nextId);
       }
     }
     visited.delete(rootId);
-    return { safe: true, descendants: [...visited] };
+    const visibleDescendants: string[] = [];
+    for (const id of visited) {
+      if (visibleNodeIds.has(id)) visibleDescendants.push(id);
+    }
+    return { safe: true, visibleDescendants };
   };
 
   // 按 (parentId, semanticKind) 收集可折拢候选
@@ -173,24 +189,26 @@ export function buildClusterProjection({
   const groups = new Map<string, CandidateGroup>();
 
   for (const node of nodes) {
+    if (!fullNodeById.has(node.id)) continue;
     if (isPinnedVisibleNode(node, pinnedIds)) continue;
-    const inEdges = incoming.get(node.id) ?? [];
+    const inEdges = fullIncoming.get(node.id) ?? [];
     if (inEdges.length !== 1) continue;
     const parentEdge = inEdges[0]!;
     if (parentEdge.from_node_id === node.id) continue;
+    if (!visibleNodeIds.has(parentEdge.from_node_id) || !visibleEdgeIds.has(parentEdge.id)) continue;
     const subtree = exclusiveSubtreeOf(node.id);
     if (!subtree.safe) continue;
     const groupKind = semanticNodeKind(node);
     const key = `cluster:${parentEdge.from_node_id}:${groupKind}`;
     const existing = groups.get(key);
     if (existing) {
-      existing.members.push({ node, descendants: subtree.descendants });
+      existing.members.push({ node, descendants: subtree.visibleDescendants });
     } else {
       groups.set(key, {
         parentId: parentEdge.from_node_id,
         groupKind,
         edgeType: parentEdge.edge_type,
-        members: [{ node, descendants: subtree.descendants }],
+        members: [{ node, descendants: subtree.visibleDescendants }],
       });
     }
   }
