@@ -110,6 +110,18 @@ export interface PathEvidence {
   };
 }
 
+export const CreateProjectTrafficAuditSchema = z.object({
+  enabled: z.boolean(),
+  allow_tls_decryption: z.boolean().optional(),
+}).strict().refine(
+  (value) => value.enabled || value.allow_tls_decryption !== true,
+  {
+    message: "allow_tls_decryption requires enabled=true",
+    path: ["allow_tls_decryption"],
+  },
+);
+export type CreateProjectTrafficAuditInput = z.infer<typeof CreateProjectTrafficAuditSchema>;
+
 export const TrafficAuditPolicyPatchSchema = z.object({
   enabled: z.boolean().optional(),
   allow_tls_decryption: z.boolean().optional(),

@@ -5,7 +5,7 @@ import { admitRepairGeneration } from "../job-attempt/repair-generation.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { DeviceRequirement, FindingProtocolConfig, RuntimeProfileOverridePayload, TaskContract, normalizeTaskContract, taskContractWarnings } from "@deepsonar/shared-types";
 import { z } from "zod";
-import { audit } from "../../audit.js";
+import { audit, recordDurableAudit } from "../../audit.js";
 import { freezeJobRuntimeConfiguration } from "../../job-runtime-freeze.js";
 import {
   DISPATCH_CLAIM_ADVISORY_KEY,
@@ -84,10 +84,12 @@ import { classifyRetryRetention, retryRetentionGuidance } from "./retry-retentio
 import { SharedAssetScopeError } from "../shared-assets/application.js";
 import { normalizeEnvironment, type MergedEnvironment } from "../../target-environment-merge.js";
 import { readProjectEnvironment } from "./project-environment.js";
+import { CreateProjectTrafficAuditSchema, upsertProjectTrafficAuditPolicyInTx } from "../traffic-audit/index.js";
 
 const CreateProjectBody = z.object({
   name: z.string().min(1),
   description: z.string().default(""),
+  traffic_audit: CreateProjectTrafficAuditSchema.optional(),
 });
 const ProjectEnvironmentBody = z.object({
   software: z.string().trim().min(1).max(80).optional(),
@@ -324,6 +326,40 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
 
   app.post("/projects", async (req, reply) => {
     const body = CreateProjectBody.parse(req.body);
+    if (body.traffic_audit) {
+      const enabled = body.traffic_audit.enabled;
+      const allowTlsDecryption = enabled ? (body.traffic_audit.allow_tls_decryption ?? false) : false;
+      const project = await sql.begin(async (txRaw) => {
+        const tx = txRaw as unknown as typeof sql;
+        const [created] = await tx`
+          INSERT INTO projects ${tx({
+            name: body.name,
+            description: body.description,
+            config_json: {} as never,
+          })}
+          RETURNING *`;
+        const projectId = String(created.id);
+        await recordDurableAudit(req, {
+          action: "project.create",
+          resourceType: "project",
+          resourceId: projectId,
+          projectId,
+          after: {
+            name: created.name,
+            traffic_audit: { enabled, allow_tls_decryption: allowTlsDecryption },
+          },
+        }, tx);
+        await upsertProjectTrafficAuditPolicyInTx(
+          tx,
+          projectId,
+          { enabled, allow_tls_decryption: allowTlsDecryption },
+          req.actor?.name ?? "anonymous",
+          req,
+        );
+        return created;
+      });
+      return reply.code(201).send(project);
+    }
     const [project] = await sql`
       INSERT INTO projects ${sql({
         name: body.name,

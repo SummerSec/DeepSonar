@@ -8,6 +8,10 @@ import {
   extractPathExtension,
 } from "./burp-filter.js";
 import {
+  CreateProjectTrafficAuditSchema,
+  DEFAULT_MAX_BYTES_PER_ATTEMPT,
+  DEFAULT_MAX_BYTES_PER_PROJECT,
+  DEFAULT_RETENTION_DAYS,
   TrafficAuditPolicyPatchSchema,
   normalizePathEvidence,
   resolveAttribution,
@@ -285,18 +289,47 @@ test("#1546 Phase 2 ingest token lease enforces per-attempt binding, attach trac
   assert.equal(parsed.rawPayload?.kind, "dns");
 });
 
-test("#1567 default project traffic audit policy enables capture and TLS decryption only when egress is allowed", async () => {
+test("#1567 missing project traffic audit policy stays fail-closed and explicit authorization still obeys allowEgress", async () => {
   const projectId = "11111111-1111-4111-8111-111111111111";
   const policy = defaultTrafficAuditPolicy(projectId);
-  assert.equal(policy.enabled, true);
-  assert.equal(policy.allow_tls_decryption, true);
+  assert.equal(policy.enabled, false);
+  assert.equal(policy.allow_tls_decryption, false);
 
   const emptyDb = (async () => []) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
-  const withEgress = await freezeTrafficAuditPolicyForProject(projectId, true, emptyDb);
-  assert.equal(withEgress.enabled, true);
-  assert.equal(withEgress.allow_tls_decryption, true);
+  const missingWithEgress = await freezeTrafficAuditPolicyForProject(projectId, true, emptyDb);
+  assert.equal(missingWithEgress.enabled, false);
+  assert.equal(missingWithEgress.allow_tls_decryption, false);
 
-  const withoutEgress = await freezeTrafficAuditPolicyForProject(projectId, false, emptyDb);
-  assert.equal(withoutEgress.enabled, false);
-  assert.equal(withoutEgress.allow_tls_decryption, false);
+  const authorizedDb = (async () => [{
+    project_id: projectId,
+    enabled: true,
+    allow_tls_decryption: true,
+    authorized_scope_json: {},
+    retention_days: DEFAULT_RETENTION_DAYS,
+    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
+    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
+    updated_by: "operator",
+    updated_at: "2026-12-13T00:00:00.000Z",
+  }]) as unknown as Parameters<typeof freezeTrafficAuditPolicyForProject>[2];
+
+  const authorizedWithEgress = await freezeTrafficAuditPolicyForProject(projectId, true, authorizedDb);
+  assert.equal(authorizedWithEgress.enabled, true);
+  assert.equal(authorizedWithEgress.allow_tls_decryption, true);
+
+  const authorizedWithoutEgress = await freezeTrafficAuditPolicyForProject(projectId, false, authorizedDb);
+  assert.equal(authorizedWithoutEgress.enabled, false);
+  assert.equal(authorizedWithoutEgress.allow_tls_decryption, false);
+
+  assert.equal(
+    CreateProjectTrafficAuditSchema.safeParse({ enabled: true, allow_tls_decryption: true }).success,
+    true,
+  );
+  assert.equal(
+    CreateProjectTrafficAuditSchema.safeParse({ enabled: false, allow_tls_decryption: true }).success,
+    false,
+  );
+  assert.equal(
+    CreateProjectTrafficAuditSchema.safeParse({ enabled: true, extra: 1 }).success,
+    false,
+  );
 });

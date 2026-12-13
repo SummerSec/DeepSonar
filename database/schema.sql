@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 89);
+INSERT INTO schema_meta (id, version) VALUES ('global', 88);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3210,11 +3210,11 @@ CREATE INDEX project_knowledge_search_hits_project_idx ON project_knowledge_sear
 CREATE INDEX project_knowledge_search_hits_version_idx ON project_knowledge_search_hits (project_id, version_id);
 CREATE INDEX project_knowledge_search_hits_item_idx ON project_knowledge_search_hits (project_id, item_id);
 
--- #1484 / #1567：受管授权环境下的网络流量审计策略、采集会话与统一流量证据表。
+-- #1484：受管授权环境下的网络流量审计策略、采集会话与统一流量证据表。
 CREATE TABLE project_traffic_audit_policies (
   project_id uuid PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
-  enabled boolean NOT NULL DEFAULT true,
-  allow_tls_decryption boolean NOT NULL DEFAULT true,
+  enabled boolean NOT NULL DEFAULT false,
+  allow_tls_decryption boolean NOT NULL DEFAULT false,
   authorized_scope_json jsonb NOT NULL DEFAULT '{}',
   retention_days integer NOT NULL DEFAULT 30 CHECK (retention_days >= 1 AND retention_days <= 3650),
   max_bytes_per_attempt bigint NOT NULL DEFAULT 67108864 CHECK (max_bytes_per_attempt >= 1024 AND max_bytes_per_attempt <= 2147483648),
