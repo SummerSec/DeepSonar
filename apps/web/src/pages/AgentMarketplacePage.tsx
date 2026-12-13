@@ -104,16 +104,26 @@ export function AgentMarketplacePage() {
         ) : undefined}
       />
 
-      <div className="mb-5 flex gap-1 border-b border-white/[.055]">
-        {([[
-          "catalog", "官方与本地包",
-        ], ["modules", "模块源"]] as const).map(([key, label]) => (
-          <button key={key} className={`px-3 py-2 text-[11px] ${tab === key ? "border-b border-acc-400 text-zinc-100" : "text-zinc-600 hover:text-zinc-300"}`} onClick={() => setParams(key === "catalog" ? {} : { tab: key })}>{label}</button>
+      <div className="ds-segmented mb-5" role="tablist" aria-label="市场分区">
+        {([
+          ["catalog", "官方与本地包"],
+          ["modules", "模块源"],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className="ds-segmented-btn"
+            onClick={() => setParams(key === "catalog" ? {} : { tab: key })}
+          >
+            {label}
+          </button>
         ))}
       </div>
 
-      {error && <div role="alert" className="mb-4 border border-red-400/20 bg-red-400/[.06] px-4 py-3 text-[12px] text-red-200">{error}</div>}
-      {notice && <div className="mb-4 border border-emerald-400/20 bg-emerald-400/[.06] px-4 py-3 text-[12px] text-emerald-200">{notice}</div>}
+      {error && <div role="alert" className="ds-inline-alert mb-4">{error}</div>}
+      {notice && <div role="status" className="ds-inline-success mb-4">{notice}</div>}
 
       {tab === "modules" ? (
         <div className="-mx-5 sm:-mx-9">
@@ -122,40 +132,47 @@ export function AgentMarketplacePage() {
       ) : (
         <>
           {pendingPack && (
-            <section className="mb-5 grid gap-4 border border-amber-300/20 bg-amber-300/[.05] p-4 sm:grid-cols-[1fr_auto] sm:items-center">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 text-[11px] text-amber-200"><Warning size={14} /> 本地未验证包</div>
-                <h2 className="mt-2 text-[15px] text-zinc-100">{pendingPack.title} <span className="font-mono text-[10px] text-zinc-600">{pendingPack.version}</span></h2>
-                <p className="mt-1 text-[12px] leading-5 text-zinc-500">{pendingPack.description}</p>
-                <p className="mt-2 font-mono text-[10px] text-zinc-700">{pendingPack.publisher} / {pendingPack.name}</p>
+            <section className="ds-surface mb-5">
+              <div className="ds-surface-head">
+                <h3 className="ds-surface-title text-[var(--badge-warn)]">
+                  <Warning size={15} />
+                  本地未验证包
+                </h3>
+                <button className="ds-primary-btn" disabled={busy !== null || !canInstall} onClick={() => void install(pendingPack)}>
+                  <DownloadSimple size={14} /> {busy === pendingPack.name ? "安装中…" : "安装本地包"}
+                </button>
               </div>
-              <button className="primary-button" disabled={busy !== null || !canInstall} onClick={() => void install(pendingPack)}><DownloadSimple size={14} /> {busy === pendingPack.name ? "安装中…" : "安装本地包"}</button>
+              <div className="ds-surface-body gap-1.5">
+                <h2 className="text-[15px] font-medium text-[var(--text)]">
+                  {pendingPack.title} <span className="font-mono text-[11px] text-[var(--muted)]">{pendingPack.version}</span>
+                </h2>
+                <p className="text-[13px] leading-5 text-[var(--muted)]">{pendingPack.description}</p>
+                <p className="font-mono text-[11px] text-[var(--muted-soft)]">{pendingPack.publisher} / {pendingPack.name}</p>
+              </div>
             </section>
           )}
 
-          <div className="mb-3 flex items-center gap-2 text-[11px] text-zinc-500"><Books size={15} /> 官方目录</div>
+          <div className="mb-3 flex items-center gap-2 text-[12px] font-medium text-[var(--muted)]"><Books size={15} /> 官方目录</div>
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             {OFFICIAL_AGENT_PACKS.map((pack) => {
               const installed = roles.some((role) => role.name === pack.name);
               return (
-                <article key={pack.name} className="surface-shell">
-                  <div className="surface-core flex min-h-[210px] flex-col p-5">
-                    <div className="flex items-start justify-between gap-3">
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-500"><SealCheck size={14} weight="fill" /> 官方</span>
-                      <span className="font-mono text-[11px] text-zinc-500">v{pack.version}</span>
-                    </div>
-                    <h2 className="mt-4 text-[17px] font-medium text-zinc-100">{pack.title}</h2>
-                    <p className="mt-2 text-[13px] leading-6 text-zinc-500">{pack.description}</p>
-                    <div className="mt-auto flex items-center justify-between gap-3 pt-5">
-                      <span className="font-mono text-[11px] text-zinc-500">{[pack.name, pack.config.agent_cli].filter(Boolean).join(" · ")}</span>
-                      <button className={installed ? "secondary-button" : "primary-button"} disabled={busy !== null || !canInstall} onClick={() => void install(pack)}><DownloadSimple size={14} /> {busy === pack.name ? "安装中…" : installed ? "重新采用" : "采用"}</button>
-                    </div>
+                <article key={pack.name} className="ds-surface flex min-h-[200px] flex-col p-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-500"><SealCheck size={14} weight="fill" /> 官方</span>
+                    <span className="font-mono text-[12px] text-[var(--muted)]">v{pack.version}</span>
+                  </div>
+                  <h2 className="mt-3.5 text-[16px] font-semibold text-[var(--text)]">{pack.title}</h2>
+                  <p className="mt-2 text-[13px] leading-6 text-[var(--muted)]">{pack.description}</p>
+                  <div className="mt-auto flex items-center justify-between gap-3 pt-5">
+                    <span className="font-mono text-[11px] text-[var(--muted)]">{[pack.name, pack.config.agent_cli].filter(Boolean).join(" · ")}</span>
+                    <button className={installed ? "secondary-button" : "primary-button"} disabled={busy !== null || !canInstall} onClick={() => void install(pack)}><DownloadSimple size={14} /> {busy === pack.name ? "安装中…" : installed ? "重新采用" : "采用"}</button>
                   </div>
                 </article>
               );
             })}
           </div>
-          {!canInstall && <p className="mt-4 text-[11px] text-amber-300/80">当前账号可浏览目录；安装需要 agents:write 权限。</p>}
+          {!canInstall && <p className="mt-4 text-[12px] text-[var(--badge-warn)]">当前账号可浏览目录；安装需要 agents:write 权限。</p>}
         </>
       )}
     </div>

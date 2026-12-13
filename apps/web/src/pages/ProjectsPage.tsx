@@ -179,7 +179,6 @@ export function ProjectsPage() {
     <div className="page-scroll">
       <PageHeader
         title="项目空间"
-        eyebrow="WORKSPACES"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <SecondaryButton type="button" onClick={openQuickStartIntent}>

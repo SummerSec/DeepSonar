@@ -264,7 +264,6 @@ export function JobsPage() {
     <div className="page-scroll">
       <PageHeader
         title="调度队列"
-        eyebrow="EXECUTION LEDGER"
       />
 
       <FilterBar

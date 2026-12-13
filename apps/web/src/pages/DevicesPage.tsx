@@ -3,6 +3,7 @@ import { api } from "../api";
 import type { DeviceEvent, DeviceLease, DeviceRegistry, DeviceRigPush, DeviceSummary } from "../api";
 import { useAuth } from "../auth";
 import { canAccessAnyScope } from "../permissions";
+import { SearchableSelect } from "../SearchableSelect";
 import {
   DEVICE_TRANSPORT_OPTIONS,
   deviceActionLabel,
@@ -22,7 +23,6 @@ import {
 import {
   DataTable,
   EmptyState,
-  FilterSelect,
   PageHeader,
   PrimaryButton,
   SecondaryButton,
@@ -34,33 +34,23 @@ import {
 } from "../ui";
 
 const TONE_CLS: Record<string, string> = {
-  ok: "border-emerald-400/30 bg-emerald-400/10 text-emerald-300",
-  warn: "border-amber-400/30 bg-amber-400/10 text-amber-300",
-  danger: "border-rose-400/30 bg-rose-400/10 text-rose-300",
-  muted: "border-zinc-600/40 bg-zinc-600/10 text-zinc-400",
+  ok: "border-emerald-500/35 bg-emerald-500/10 text-emerald-500",
+  warn: "border-amber-500/35 bg-amber-500/10 text-amber-500",
+  danger: "border-rose-500/35 bg-rose-500/10 text-rose-500",
+  muted: "border-[var(--line-strong)] bg-[var(--surface-tint)] text-[var(--muted)]",
 };
 
 function ToneBadge({ tone, children }: { tone: string; children: React.ReactNode }) {
   return (
     <span
-      className={`inline-flex items-center rounded-full border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.16em] ${TONE_CLS[tone] ?? TONE_CLS.muted}`}
+      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium ${TONE_CLS[tone] ?? TONE_CLS.muted}`}
     >
       {children}
     </span>
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <label className="flex flex-col gap-1.5">
-      <span className="text-[12px] text-zinc-500">{label}</span>
-      {children}
-    </label>
-  );
-}
-
-const INPUT_CLS =
-  "rounded-md border border-zinc-700/60 bg-zinc-900/60 px-3 py-2 text-[13px] text-zinc-100 outline-none focus:border-zinc-500";
+const INPUT_CLS = "theme-input-surface ds-input";
 
 /**
  * 真实设备准入（#505）：平台是权威 —— 登记 / 下架 / 删除都会把期望集合重推给 rig。
@@ -176,102 +166,129 @@ export function DevicesPage() {
 
   if (!canRead) {
     return (
-      <div className="page-scroll px-5 pt-7 sm:px-9 sm:pt-9">
-        <PageHeader
-          title="设备"
-          eyebrow="PLATFORM / DEVICES"
-        />
+      <div className="page-scroll">
+        <PageHeader title="设备" />
         <EmptyState title="无权访问设备准入" hint="当前主体的 scope 不包含 tasks:read。" />
       </div>
     );
   }
 
   return (
-    <div className="page-scroll flex flex-col gap-6 px-5 pt-7 pb-10 sm:px-9 sm:pt-9">
-      <PageHeader
-        title="设备"
-        eyebrow="PLATFORM / DEVICES"
-      />
+    <div className="page-scroll">
+      <div className="flex flex-col gap-5">
+      <PageHeader title="设备" />
 
-      <section className="flex flex-col gap-2 rounded-2xl border border-[var(--line)] bg-[var(--panel-raised)] p-4">
-        <SectionHeading title="设备准入" meta={registry?.rig.enabled ? "已启用" : "未启用"} />
-        <p className="text-[13px] text-zinc-400">{rigAdmissionSummary(registry?.rig)}</p>
-        {registry?.rig.rigs.map((rig) => (
-          <p key={rig.id} className="font-mono text-[12px] text-zinc-500">
-            {rig.id} · {rigAdmissionLine(rig)}
+      <section className="ds-surface">
+        <div className="ds-surface-head">
+          <h3 className="ds-surface-title">设备准入</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`ds-pill ${registry?.rig.enabled ? "is-accent" : ""}`}>
+              {registry?.rig.enabled ? "已启用" : "未启用"}
+            </span>
+            <span className="ds-pill">已登记 {devices.length} 台</span>
+            <span className="ds-pill">活跃租约 {activeLeaseCount} 个</span>
+          </div>
+        </div>
+        <div className="ds-surface-body gap-2">
+          <p className="text-[13px] text-[var(--text)]">{rigAdmissionSummary(registry?.rig)}</p>
+          {registry?.rig.rigs.map((rig) => (
+            <p key={rig.id} className="font-mono text-[12px] text-[var(--muted)]">
+              {rig.id} · {rigAdmissionLine(rig)}
+            </p>
+          ))}
+          {registry && registry.rig.invalid_entries.length > 0 ? (
+            <div className="ds-inline-warn">
+              DEEPSONAR_DEVICE_RIGS 有 {registry.rig.invalid_entries.length} 条无效配置：
+              {registry.rig.invalid_entries.join("；")}
+            </div>
+          ) : null}
+          <p className="ds-field-hint">
+            支持协议：{registry?.rig.transports.join(" / ") || "—"}
           </p>
-        ))}
-        {registry && registry.rig.invalid_entries.length > 0 ? (
-          <p className="text-[12px] text-amber-300">
-            DEEPSONAR_DEVICE_RIGS 有 {registry.rig.invalid_entries.length} 条无效配置：
-            {registry.rig.invalid_entries.join("；")}
-          </p>
-        ) : null}
-        <p className="text-[12px] text-zinc-500">
-          支持协议：{registry?.rig.transports.join(" / ") || "—"} · 已登记 {devices.length} 台 · 活跃租约 {activeLeaseCount} 个
-        </p>
+        </div>
       </section>
 
       {canManage ? (
-        <section className="flex flex-col gap-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-raised)] p-4">
-          <SectionHeading title="登记设备" />
-          <form className="flex flex-wrap items-end gap-3" onSubmit={submitRegister}>
-            <Field label="设备标识">
-              <input
-                className={INPUT_CLS}
-                value={form.key}
-                onChange={(changeEvent) => setForm({ ...form, key: changeEvent.target.value })}
-                placeholder="例如 EE5TAEYLRK6XQGZP"
-              />
-            </Field>
-            {/* Web 守则：下拉必须用可搜索选择原语（`ci:unit:searchable-selects`），不用原生 select。 */}
-            <FilterSelect
-              value={form.transport}
-              onChange={(value) => setForm({ ...form, transport: value })}
-              options={DEVICE_TRANSPORT_OPTIONS}
-              placeholder="传输协议"
-              label="传输协议"
-            />
-            <Field label="设备型号（可选）">
-              <input
-                className={INPUT_CLS}
-                value={form.model}
-                onChange={(changeEvent) => setForm({ ...form, model: changeEvent.target.value })}
-                placeholder="例如 Pixel-7"
-              />
-            </Field>
-            <FilterSelect
-              value={form.rig_id}
-              onChange={(value) => setForm({ ...form, rig_id: value })}
-              options={deviceRigOptions(configuredRigs)}
-              placeholder="目标节点"
-              label="目标节点"
-            />
-            <PrimaryButton type="submit" busy={busy === "register"}>
-              登记并同步
-            </PrimaryButton>
+        <section className="ds-surface">
+          <div className="ds-surface-head">
+            <h3 className="ds-surface-title">登记设备</h3>
+          </div>
+          <form onSubmit={submitRegister}>
+            <div className="ds-surface-body">
+              <div className="ds-grid-4">
+                <label className="ds-field">
+                  <span className="ds-field-label">设备标识</span>
+                  <input
+                    className={`${INPUT_CLS} ds-input-mono`}
+                    value={form.key}
+                    onChange={(changeEvent) => setForm({ ...form, key: changeEvent.target.value })}
+                    placeholder="例如 EE5TAEYLRK6XQGZP"
+                  />
+                </label>
+                {/* Web 守则：下拉必须用可搜索选择原语（`ci:unit:searchable-selects`），不用原生 select。 */}
+                <div className="ds-field">
+                  <span className="ds-field-label">传输协议</span>
+                  <SearchableSelect
+                    value={form.transport}
+                    onChange={(value) => setForm({ ...form, transport: value })}
+                    options={DEVICE_TRANSPORT_OPTIONS}
+                    placeholder="传输协议"
+                    ariaLabel="传输协议"
+                    clearable={false}
+                    className="block w-full [&>button]:min-h-[40px] [&>button]:w-full"
+                  />
+                </div>
+                <label className="ds-field">
+                  <span className="ds-field-label">设备型号（可选）</span>
+                  <input
+                    className={INPUT_CLS}
+                    value={form.model}
+                    onChange={(changeEvent) => setForm({ ...form, model: changeEvent.target.value })}
+                    placeholder="例如 Pixel-7"
+                  />
+                </label>
+                <div className="ds-field">
+                  <span className="ds-field-label">目标节点</span>
+                  <SearchableSelect
+                    value={form.rig_id}
+                    onChange={(value) => setForm({ ...form, rig_id: value })}
+                    options={deviceRigOptions(configuredRigs)}
+                    placeholder="目标节点"
+                    ariaLabel="目标节点"
+                    clearable={false}
+                    className="block w-full [&>button]:min-h-[40px] [&>button]:w-full"
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="ds-surface-footer">
+              <span className="ds-surface-meta">登记后自动同步到目标节点</span>
+              <PrimaryButton type="submit" busy={busy === "register"}>
+                登记并同步
+              </PrimaryButton>
+            </div>
           </form>
         </section>
       ) : (
-        <p className="rounded-lg border border-zinc-800/70 bg-zinc-900/30 p-4 text-[13px] text-zinc-400">
-          当前主体没有 <span className="font-mono text-zinc-300">admin</span> scope，只能查看设备与租约。
-        </p>
+        <div className="ds-empty-box">
+          当前主体没有 <span className="font-mono text-[var(--text)]">admin</span> 权限，仅可查看设备与租约。
+        </div>
       )}
 
       {notice ? (
-        <p className="rounded-md border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-[13px] text-emerald-200">{notice}</p>
+        <div role="status" className="ds-inline-success">{notice}</div>
       ) : null}
       {error ? (
-        <div className="rounded-md border border-rose-400/30 bg-rose-400/10 px-3 py-2 text-[13px] text-rose-200">
-          <p className="font-mono text-[11px]">{error}</p>
-          {remedy ? <p className="mt-1 text-rose-100">{remedy}</p> : null}
+        <div role="alert" className="ds-inline-alert flex-col">
+          <p className="m-0 font-mono text-[12px]">{error}</p>
+          {remedy ? <p className="m-0">{remedy}</p> : null}
         </div>
       ) : null}
 
       <section className="flex flex-col gap-3">
         <SectionHeading title="登记项" meta={`${devices.length} 台`} action={<SecondaryButton onClick={() => void load()}>刷新</SecondaryButton>} />
         {loading ? (
-          <p className="text-[13px] text-zinc-500">加载中…</p>
+          <p className="text-[13px] text-[var(--muted)]">加载中…</p>
         ) : devices.length === 0 ? (
           <EmptyState
             title="还没有登记设备"
@@ -281,10 +298,10 @@ export function DevicesPage() {
           <DataTable>
             <thead>
               <tr>
-                <th className={thCls}>key</th>
-                <th className={thCls}>rig</th>
-                <th className={thCls}>transport</th>
-                <th className={thCls}>model</th>
+                <th className={thCls}>设备标识</th>
+                <th className={thCls}>节点</th>
+                <th className={thCls}>协议</th>
+                <th className={thCls}>型号</th>
                 <th className={thCls}>状态</th>
                 <th className={thCls}>在途租约</th>
                 <th className={thCls}>更新时间</th>
@@ -295,25 +312,25 @@ export function DevicesPage() {
               {devices.map((device) => (
                 <tr key={device.id} className={trHover}>
                   <td className={tdCls}>
-                    <span className="font-mono text-[12px] text-zinc-200">{device.key}</span>
-                    <p className="font-mono text-[10px] text-zinc-500">{device.project_id ?? "平台共享池"}</p>
+                    <span className="font-mono text-[12px] text-[var(--text)]">{device.key}</span>
+                    <p className="font-mono text-[11px] text-[var(--muted)]">{device.project_id ?? "平台共享池"}</p>
                   </td>
                   <td className={tdCls}>
-                    <span className="font-mono text-[11px] text-zinc-300">{device.rig_id}</span>
+                    <span className="font-mono text-[12px] text-[var(--text)]">{device.rig_id}</span>
                   </td>
                   <td className={tdCls}>{device.transport}</td>
-                  <td className={tdCls}>{device.model ?? "-"}</td>
+                  <td className={tdCls}>{device.model ?? "—"}</td>
                   <td className={tdCls}>
                     <ToneBadge tone={deviceStatusTone(device.status)}>{deviceStatusLabel(device.status)}</ToneBadge>
-                    <p className="mt-1 text-[11px] text-zinc-400">{deviceAdmissionLabel(device, registry?.rig)}</p>
+                    <p className="mt-1 text-[11px] text-[var(--muted)]">{deviceAdmissionLabel(device, registry?.rig)}</p>
                   </td>
                   <td className={tdCls}>
                     {device.lease_id ? (
-                      <span className="font-mono text-[11px] text-amber-200">
+                      <span className="font-mono text-[11px] text-[var(--badge-warn)]">
                         {leaseStateLabel(device.lease_state)} · {device.lease_job_id?.slice(0, 8)}
                       </span>
                     ) : (
-                      <span className="text-zinc-500">-</span>
+                      <span className="text-[var(--muted)]">—</span>
                     )}
                   </td>
                   <td className={tdCls}>{formatTime(device.updated_at)}</td>
@@ -373,12 +390,12 @@ export function DevicesPage() {
                       ) : null}
                     </div>
                     {eventsFor === device.id ? (
-                      <div className="mt-2 flex flex-col gap-1 rounded-md border border-zinc-800/70 bg-zinc-950/40 p-2">
+                      <div className="mt-2 flex flex-col gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2.5">
                         {events.length === 0 ? (
-                          <p className="text-[12px] text-zinc-500">没有事件。</p>
+                          <p className="text-[12px] text-[var(--muted)]">没有事件。</p>
                         ) : (
                           events.map((deviceEvent) => (
-                            <p key={deviceEvent.id} className="font-mono text-[11px] text-zinc-400">
+                            <p key={deviceEvent.id} className="font-mono text-[11px] text-[var(--muted)]">
                               {formatTime(deviceEvent.created_at)} · {deviceEvent.action} · {deviceEvent.actor}
                             </p>
                           ))
@@ -403,7 +420,7 @@ export function DevicesPage() {
               <tr>
                 <th className={thCls}>设备</th>
                 <th className={thCls}>状态</th>
-                <th className={thCls}>job</th>
+                <th className={thCls}>任务 Job</th>
                 <th className={thCls}>到期</th>
                 <th className={thCls}>释放原因</th>
                 <th className={thCls}>操作</th>
@@ -413,17 +430,17 @@ export function DevicesPage() {
               {leases.map((lease) => (
                 <tr key={lease.id} className={trHover}>
                   <td className={tdCls}>
-                    <span className="font-mono text-[12px] text-zinc-200">{lease.device_key}</span>
-                    <p className="font-mono text-[10px] text-zinc-500">{lease.device_transport}</p>
+                    <span className="font-mono text-[12px] text-[var(--text)]">{lease.device_key}</span>
+                    <p className="font-mono text-[11px] text-[var(--muted)]">{lease.device_transport}</p>
                   </td>
                   <td className={tdCls}>
                     <ToneBadge tone={leaseIsActive(lease.state) ? "warn" : "muted"}>{leaseStateLabel(lease.state)}</ToneBadge>
                   </td>
                   <td className={tdCls}>
-                    <span className="font-mono text-[11px] text-zinc-400">{lease.job_id.slice(0, 8)}</span>
+                    <span className="font-mono text-[11px] text-[var(--muted)]">{lease.job_id.slice(0, 8)}</span>
                   </td>
-                  <td className={tdCls}>{lease.expires_at ? formatTime(lease.expires_at) : "-"}</td>
-                  <td className={tdCls}>{lease.release_reason ?? "-"}</td>
+                  <td className={tdCls}>{lease.expires_at ? formatTime(lease.expires_at) : "—"}</td>
+                  <td className={tdCls}>{lease.release_reason ?? "—"}</td>
                   <td className={tdCls}>
                     {canManage && leaseIsActive(lease.state) ? (
                       <SecondaryButton
@@ -439,7 +456,7 @@ export function DevicesPage() {
                         强制释放
                       </SecondaryButton>
                     ) : (
-                      <span className="text-zinc-500">-</span>
+                      <span className="text-[var(--muted)]">—</span>
                     )}
                   </td>
                 </tr>
@@ -449,9 +466,10 @@ export function DevicesPage() {
         )}
       </section>
 
-      <p className="text-[12px] text-zinc-500">
+      <p className="ds-field-hint">
         {deviceActionLabel("revoke")}会保留审计记录；仅从未租用过的设备可直接删除。
       </p>
+      </div>
     </div>
   );
 }

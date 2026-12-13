@@ -1,6 +1,5 @@
 import { useParams, useSearchParams } from "react-router-dom";
 import {
-  PROJECT_DELIVERY_EYEBROW,
   PROJECT_DELIVERY_TITLE,
   readProjectDeliveryPanel,
   writeProjectDeliveryPanel,
@@ -29,12 +28,9 @@ export function ProjectDeliveryPage() {
 
   return (
     <div className="page-scroll">
-      <PageHeader
-        title={PROJECT_DELIVERY_TITLE}
-        eyebrow={PROJECT_DELIVERY_EYEBROW}
-      />
+      <PageHeader title={PROJECT_DELIVERY_TITLE} />
       <nav
-        className="theme-surface mb-4 inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-full p-1 [scrollbar-width:none]"
+        className="ds-segmented mb-5 max-w-full overflow-x-auto [scrollbar-width:none]"
         role="tablist"
         aria-label="风险与报告分区"
       >
@@ -48,11 +44,7 @@ export function ProjectDeliveryPage() {
               aria-selected={active}
               title={item.caption}
               onClick={() => setPanel(item.id)}
-              className={`shrink-0 rounded-full px-3 py-1.5 text-[11px] transition-colors ${
-                active
-                  ? "theme-chip text-zinc-100"
-                  : "text-zinc-600 hover:bg-white/[.04] hover:text-zinc-300"
-              }`}
+              className="ds-segmented-btn"
             >
               {item.label}
             </button>

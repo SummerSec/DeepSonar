@@ -124,20 +124,13 @@ export function UsageLedgerBoard({
   const mainWorkload = usage?.workloads.main;
   const memoryWorkload = usage?.workloads.observational_memory;
   const title = scope === "task" ? "本任务用量账本" : scope === "project" ? "项目账本" : "用量账本";
-  const hint = scope === "task"
-    ? "只统计挂在本画布上的 Gateway 账本，不对账 Session 归档，也不计价。"
-    : scope === "project"
-      ? "按本项目 Job 的 Gateway 账本聚合；自定义时间为 Asia/Shanghai 日历日。"
-      : "全局 Gateway 账本按日 / 周 / 月或自定义时间查看，可下钻到项目与任务。";
 
   return (
     <section className={`usage-ledger surface-shell${collapsed ? " is-collapsed" : ""}`}>
       <div className="surface-core usage-ledger__core">
         <div className="usage-ledger__head">
           <div>
-            <div className="eyebrow"><span style={{ background: "#75cfff" }} />USAGE LEDGER</div>
             <h2>{title}</h2>
-            <p>{hint}</p>
           </div>
           <div className="usage-ledger__toolbar">
             {!collapsed && (

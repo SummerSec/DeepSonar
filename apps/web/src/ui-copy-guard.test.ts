@@ -76,3 +76,29 @@ test("#1438 任务创建面板可见文案不含 Issue 号、数学符号与后�
     assert.doesNotMatch(text, rule.pattern, `任务创建面板可见文案含${rule.label}`);
   }
 });
+
+test("下发任务与配置中心可见文案不含冗长宣导、Issue 号和内部变量名", () => {
+  const tasksText = renderedCopy(read("pages/TasksPage.tsx"));
+  assert.doesNotMatch(tasksText, /NEW INTENT|描述结果，而不是编排步骤|系统会从意图推导/u);
+  assert.match(tasksText, /执行选项/u);
+  assert.match(tasksText, /创建任务/u);
+
+  const settingsText = renderedCopy(read("SettingsPanel.tsx"));
+  assert.doesNotMatch(settingsText, /#\d{3,4}|只配这一项|本批未前端化|\bstallSec\b|\bjobTokenMaxRequests\b/u);
+
+  const imageAuthText = renderedCopy(read("components/ProjectRuntimeImageAuthority.tsx"));
+  assert.doesNotMatch(imageAuthText, /\blist_available_runtime_images\b/u);
+
+  const devicesText = renderedCopy(read("pages/DevicesPage.tsx"));
+  assert.match(devicesText, /设备标识/u);
+  assert.doesNotMatch(devicesText, /^transport$/mu);
+
+  const usageText = renderedCopy(read("UsageLedgerBoard.tsx"));
+  assert.doesNotMatch(usageText, /USAGE LEDGER/u);
+
+  const handoffText = renderedCopy(read("pages/TaskCanvasRoute.tsx"));
+  assert.doesNotMatch(handoffText, /TASK HANDOFF/u);
+
+  const loginText = renderedCopy(read("pages/LoginPage.tsx"));
+  assert.doesNotMatch(loginText, /CREATE FIRST ADMIN|SIGN IN/u);
+});
