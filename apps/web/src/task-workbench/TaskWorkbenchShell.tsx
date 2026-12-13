@@ -48,7 +48,11 @@ export function TaskWorkbenchShell({
     syncEdges();
     const node = listRef.current;
     if (!node) return;
-    const observer = new ResizeObserver(syncEdges);
+    const observer = new ResizeObserver(() => {
+      const active = node.querySelector('[aria-selected="true"]');
+      active?.scrollIntoView({ behavior: "instant", inline: "center", block: "nearest" });
+      syncEdges();
+    });
     observer.observe(node);
     return () => observer.disconnect();
   }, [syncEdges, tabs.length]);
@@ -56,7 +60,8 @@ export function TaskWorkbenchShell({
   useEffect(() => {
     const active = listRef.current?.querySelector('[aria-selected="true"]');
     active?.scrollIntoView({ behavior: reduceMotion ? "instant" : "smooth", inline: "center", block: "nearest" });
-  }, [view, reduceMotion]);
+    syncEdges();
+  }, [view, reduceMotion, syncEdges]);
 
   return (
     <div className="task-workbench flex h-full min-h-0 flex-col bg-[var(--bg)]">

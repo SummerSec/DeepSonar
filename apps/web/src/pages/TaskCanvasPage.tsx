@@ -38,6 +38,7 @@ import { VERIFICATION_META } from "../semantics";
 import { RunActions } from "../components/RunActions";
 import { CliBadge } from "../components/CliBadge";
 import { FilterBar } from "../components/FilterBar";
+import { TaskFindingMobileCards, TaskJobMobileCards } from "../task-workbench/TaskWorkbenchMobileCards";
 import { FACT_FILTER_KEYS, factPageFilterKey, readFactPageFilters, updateFactPageQuery, type FactFilterKey } from "../fact-page-state";
 import { HumanInterventionBanner } from "../HumanInterventionBanner";
 import { HumanFactCard } from "../HumanFactCard";
@@ -1327,16 +1328,16 @@ export function TaskCanvasPage() {
               <EmptyState title="当前筛选暂无发现" hint="可以清空筛选或返回第一页，查看本任务的其他发现。" />
             ) : (
               <>
-              <DataTable>
-                <table className="w-full min-w-[860px]">
+              <div className="hidden min-w-0 md:block"><DataTable>
+                <table className="w-full min-w-[780px]">
                   <thead>
                     <tr>
-                      <th className={thCls}>Severity</th>
-                      <th className={thCls}>Profile / Score</th>
+                      <th className={`${thCls} whitespace-nowrap`}>Severity</th>
+                      <th className={`${thCls} whitespace-nowrap`}>Profile / Score</th>
                       <th className={thCls}>标题</th>
-                      <th className={thCls}>位置</th>
-                      <th className={thCls}>验证</th>
-                      <th className={thCls}>时间</th>
+                      <th className={`${thCls} whitespace-nowrap`}>位置</th>
+                      <th className={`${thCls} whitespace-nowrap`}>验证</th>
+                      <th className={`${thCls} whitespace-nowrap`}>时间</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1375,7 +1376,8 @@ export function TaskCanvasPage() {
                     ))}
                   </tbody>
                 </table>
-              </DataTable>
+              </DataTable></div>
+              <TaskFindingMobileCards findings={visibleFindings} onOpenFinding={(id) => setQuery("finding", id)} />
               </>
             )}
             <nav aria-label="任务发现分页" className="mt-3 flex gap-2">
@@ -1423,10 +1425,11 @@ export function TaskCanvasPage() {
             ) : visibleJobs.length === 0 ? (
               <EmptyState title="没有匹配的运行记录" hint="调整或清空上方筛选条件后重试。" />
             ) : (
-              <DataTable>
-                <table className="w-full min-w-[800px]">
+              <>
+              <div className="hidden min-w-0 md:block"><DataTable>
+                <table className="w-full min-w-[780px]">
                   <thead>
-                    <tr>
+                    <tr className="[&>th]:whitespace-nowrap">
                       <th className={thCls}>状态</th>
                       <th className={thCls}>类型</th>
                       <th className={thCls}>CLI 工具</th>
@@ -1563,7 +1566,9 @@ export function TaskCanvasPage() {
                     ))}
                   </tbody>
                 </table>
-              </DataTable>
+              </DataTable></div>
+              <TaskJobMobileCards jobs={visibleJobs} elapsedOf={jobElapsed} onOpenJob={(id) => setQuery("job", id)} />
+              </>
             )}
             <CursorPageControls kind="运行" hasMore={jobsHasMore} loading={jobsPage.loading} error={jobsPageError} onLoad={() => void loadMoreJobs()} />
             </>)}
