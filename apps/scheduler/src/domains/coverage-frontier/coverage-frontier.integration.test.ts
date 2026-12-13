@@ -130,8 +130,8 @@ if (!testDatabaseUrl) {
         VALUES (${otherCanvasId}, ${projectId}, 'Other canvas', ${sql.json({ kind: "source" } as never)})`;
 
       await sql`
-        INSERT INTO jobs (id, project_id, canvas_id, type, status)
-        VALUES (${workerJobId}, ${projectId}, ${canvasId}, 'explore', 'succeeded')`;
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${workerJobId}, ${projectId}, ${canvasId}, 'explore', 'succeeded', ${sql.json({ name: "explore", kind: "role" } as never)})`;
 
       await sql`
         INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, body_json, status, verification_status)

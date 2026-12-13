@@ -171,6 +171,8 @@ assert.deepEqual(restrictedTools, [
   "preview_materialization",
   "list_shared_assets",
   "graph_query",
+  "list_coverage_frontier",
+  "upsert_coverage_items",
   "publish_shared_asset",
   "publish_workspace_snapshot",
   "emit_fact",
