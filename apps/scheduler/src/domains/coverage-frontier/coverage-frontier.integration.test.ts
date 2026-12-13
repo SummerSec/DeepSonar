@@ -97,6 +97,8 @@ if (!testDatabaseUrl) {
         v: 1,
         objective_id: objectiveId,
         revision: "1",
+        origin: "user",
+        require_operator_attestation: true,
         goal: "Audit all registered API endpoints with coverage frontier",
         completion: CompletionPolicy.parse({
           mode: "all_tasks",

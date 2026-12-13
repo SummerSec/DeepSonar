@@ -416,6 +416,11 @@ if (testDatabaseUrl) {
     await runCoverageSchema89To90RebuildFixture(testDatabaseUrl);
   });
 
+  test("#1589 非空 v0.8.3/v0.8.4 旧库升级至 schema 91 保留旧版 plan_objective、人工签收与审计且不降级授权", async () => {
+    const { runPlanObjectiveUpgradeTo91Fixtures } = await import("./schema-rebuild-plan-objective-fixture.js");
+    await runPlanObjectiveUpgradeTo91Fixtures(testDatabaseUrl);
+  });
+
   test("#1569/#1579 非空 v0.8.2（schema 88）直升当前基线（schema 90）补齐双官方源、保留停用/删除并建立覆盖前沿表", async t => {
     // v0.8.2 tag 指向的真实提交基线（schema 88，仅有单条 f150... DeepSonar-Skills 种子）。从本地 Git 对象读取，不访问远端。
     const baseline88 = execFileSync("git", ["show", "28e5812aea18b66336a342a562b0423f2ba79831:database/schema.sql"], {

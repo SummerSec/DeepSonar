@@ -1879,6 +1879,7 @@ export {
   PlanAuditSource,
   PlanExecutionBudget,
   PlanObjective,
+  PlanObjectiveOrigin,
   PlanObjectivePatch,
   PlanConvergenceMode,
   resolvePlanConvergenceMode,

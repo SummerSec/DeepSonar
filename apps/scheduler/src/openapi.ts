@@ -1094,6 +1094,38 @@ const OPS: Op[] = [
             },
           },
         },
+        plan_objective: {
+          type: "object",
+          additionalProperties: false,
+          required: ["expected_revision", "goal", "completion", "budget"],
+          description: "可选授权用户 Plan v2 目标（初始 expected_revision 为 null 或 \"0\"）；省略时 Hub 仍可按平台/项目默认预算自主启用 Plan v2（origin=scheduler_default，require_operator_attestation=false）。",
+          properties: {
+            expected_revision: { type: ["string", "null"], pattern: "^(?:0|[1-9][0-9]{0,19})$" },
+            goal: { type: "string", minLength: 8, maxLength: 4000 },
+            require_operator_attestation: { type: "boolean", default: true, description: "为 true 时收口强制要求每条判据具备操作员正向评价；为 false 时 DAG 完成后按常规 Verify/报告门收口" },
+            completion: {
+              type: "object",
+              additionalProperties: false,
+              required: ["mode", "description"],
+              properties: {
+                mode: { type: "string", enum: ["all_tasks", "any_blocking_resolved", "explicit_result"] },
+                description: { type: "string", minLength: 8, maxLength: 4000 },
+                required_outputs: { type: "array", maxItems: 32, items: { type: "string", minLength: 1, maxLength: 500 } },
+              },
+            },
+            budget: {
+              type: "object",
+              additionalProperties: false,
+              required: ["max_tasks", "max_rounds", "max_no_progress_rounds", "max_parallel_tasks"],
+              properties: {
+                max_tasks: { type: "integer", minimum: 1, maximum: 1000 },
+                max_rounds: { type: "integer", minimum: 1, maximum: 1000 },
+                max_no_progress_rounds: { type: "integer", minimum: 0, maximum: 100 },
+                max_parallel_tasks: { type: "integer", minimum: 1, maximum: 32 },
+              },
+            },
+          },
+        },
       },
     },
   },
@@ -1473,10 +1505,11 @@ const OPS: Op[] = [
           type: "object",
           additionalProperties: false,
           required: ["expected_revision", "goal", "completion", "budget"],
-          description: "授权用户的目标 CAS 修订；模型不能提交或弱化此对象。历史 Job/Attempt 保持不可变。",
+          description: "授权用户的目标 CAS 修订（可接管 scheduler_default 目标并升级为 origin=user，不重置 lifetime 预算）；模型不能提交或弱化此对象。历史 Job/Attempt 保持不可变。",
           properties: {
             expected_revision: { type: ["string", "null"], pattern: "^(?:0|[1-9][0-9]{0,19})$" },
             goal: { type: "string", minLength: 8, maxLength: 4000 },
+            require_operator_attestation: { type: "boolean", default: true, description: "为 true 时收口强制要求每条判据具备操作员正向评价；为 false 时 DAG 完成后按常规 Verify/报告门收口" },
             completion: {
               type: "object",
               additionalProperties: false,

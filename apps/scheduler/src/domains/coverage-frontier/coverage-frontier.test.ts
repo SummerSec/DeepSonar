@@ -34,6 +34,8 @@ function makeObjective(convergenceMode: "reachability" | "coverage"): PersistedP
     v: 1,
     objective_id: OBJECTIVE_ID,
     revision: "1",
+    origin: "user",
+    require_operator_attestation: true,
     goal: "Audit every exposed API endpoint with evidence",
     completion: CompletionPolicy.parse({
       mode: "all_tasks",

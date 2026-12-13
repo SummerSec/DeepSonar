@@ -8,7 +8,7 @@ const REPO_ID = 1242501120;
 const WORKFLOW_ID = 325183280;
 const GITHUB_ACTIONS_ID = 41898282;
 const CATALOG_PATH = "agent-harness/official-skill-catalog.json";
-const BUNDLED_SHA256 = "82c9ce758a383051eddf9878aee40f8feffb638ff95c081037925af758cff4c1";
+const BUNDLED_SHA256 = "61dcf65842ef782b497c8441972fc52e4ba0a90bc094fc3bba0388f2c5eb3de8";
 const MAX_BYTES = 2 * 1024 * 1024;
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 

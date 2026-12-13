@@ -356,6 +356,8 @@ export async function drivePlanExecution(
     || contentSha256({
       objective_id: persistedObjective.objective_id,
       revision: persistedObjective.revision,
+      origin: persistedObjective.origin,
+      require_operator_attestation: persistedObjective.require_operator_attestation,
       goal: persistedObjective.goal,
       completion: persistedObjective.completion,
       budget: persistedObjective.budget,
@@ -363,6 +365,8 @@ export async function drivePlanExecution(
     }) !== contentSha256({
       objective_id: input.objective.objective_id,
       revision: input.objective.revision,
+      origin: input.objective.origin,
+      require_operator_attestation: input.objective.require_operator_attestation,
       goal: input.objective.goal,
       completion: input.objective.completion,
       budget: input.objective.budget,

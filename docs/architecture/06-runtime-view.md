@@ -45,7 +45,7 @@ sequenceDiagram
 - **入口与 Hub 编排**：任务入口创建 Canvas 根与 Hub Job。Hub 不直接写入 Job 终态，而是提交经引用和预算校验的意图。
 - **领取与执行**：Dispatcher 按冻结快照领取 Job、创建唯一 active Attempt、登记 provisioning/agent 外部效果，并在 Agent 结束后由 Scheduler 收敛终态。
 - **Control 校验与事务提交**：所有 Control operation 先由 [`executor-real.ts`](../../apps/scheduler/src/executor-real.ts) 和 Control registry 完成入口校验；只读 discovery 返回有界投影，不进入 event-ingestion 语义事件事务。改变语义或外部效果的 operation 由 event-ingestion 在持久化事务内锁 Job 并复验角色、scope、引用、状态与协议，非法输入回滚该事务全部副作用。
-- **Plan v2 与派发**：Plan v1 历史记录仅只读，`submit_plan` / `submit_plan_result` 的新写入和执行只接纳 v2。授权用户以 Canvas `plan_objective.expected_revision` 做目标 CAS，模型以 `execution_route` 做路线 CAS；Scheduler 在同一事件事务内复用既有 Hub Intent materializer 计算 ready task、校验完整路线并创建普通 Worker Job，不建立第二队列或执行通道。
+- **Plan v2 与派发**：Plan v1 历史记录仅只读，`submit_plan` / `submit_plan_result` 的新写入和执行只接纳 v2。授权用户以 Canvas `plan_objective.expected_revision` 做目标 CAS，无持久化目标时 Hub 也可按内核派生的 `scheduler_default` 默认预算自主启用；模型以 `execution_route` 做路线 CAS；Scheduler 在同一事件事务内复用既有 Hub Intent materializer 计算 ready task、校验完整路线并创建普通 Worker Job，不建立第二队列或执行通道。
 - **Artifact、Verify、Research 与 Report**：`emit_fact` / `emit_finding` 的 side-effects 调用 Artifact 持久化后再绑定 Canvas Fact/Finding，来源操作与绑定关系由 [`side-effects.ts`](../../apps/scheduler/src/domains/event-ingestion/side-effects.ts) 保存。Verify 只消费 Fact、Artifact、Evidence 和独立 Evaluation；Research 只写语义聚类与相对优先级结果；Report 只把冻结输入投影给用户。
 
 ### 创建入口的完整运行冻结（#943 / #948）
@@ -79,18 +79,18 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 - **目标结果与 Plan 显式关联**：Task result 通过 `emit_fact` 写入版本 Artifact；`delivery` / `negative_result` 可由隔离来源 Job 评审，`blocked` / `not_executed` 仅留缺口。报告重核最新来源、实际字节与完整评价集合。Plan 可选关联由操作员显式选择任务判据，接纳后失效仍阻止最终完成，持久接纳不是执行结算。详见[结果评审](../TASK_RESULT_REVIEW.md)、[Plan 关联](../PLAN_GAP_PROJECTION.md#可选目标评审关联767)及[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
 - **程序规则附加评审与补证投影**：程序规则附加评审复用普通 `goal_review` Job 与既有 Artifact/Evidence，不增加执行通道；仅适用于 supplied bounty Finding，`program_rule:<ruleid>` 与通用目标 criteria 分开，报告按同 Finding 与整契约重核完整规则评价集合，失效、冲突或预算不足均不得提升。Plan 的 `supplementation_execution` 从已提交 continue 决策及完整 child/Intent/Attempt 关联重建一次补证生命周期，接纳回执不算执行，后续 Hub 不算补证 child。详见[目标评审](../TASK_GOAL_REVIEW.md)、[Plan 执行投影](../PLAN_GAP_PROJECTION.md#一次补证的执行投影)及[验收矩阵](../TASK_DISPATCH_ACCEPTANCE.md)。
 
-### Plan v2 执行（#775 C）
+### Plan v2 执行（#775 C / #1589）
 
-Plan v2 bootstrap 只约束执行型 Plan。没有持久 objective、活动 Plan basis 或显式 Plan owner 的普通 Hub 任务仍沿既有 Intent 路径推进，平台下发文案不把可选 objective 缺失扩大为人工阻塞；已有 Plan 上下文继续 fail closed，适用范围见 [Plan 专题](../PLAN_GAP_PROJECTION.md#job-scoped-objective-读取与首个-hub-submit)。
+没有持久化 `plan_objective`、活动 Plan basis 或历史显式 Plan owner 的普通 Hub 任务，由 Hub 按任务复杂度自主决定编排方式：简单任务继续沿普通 `submit_hub_decision` 路径推进，未启用 Plan 不构成人工阻塞；多阶段依赖任务可只读查询 `graph_query(kind=plan_objective)` 获取内核按项目规则派生的默认目标（`origin=scheduler_default`、`require_operator_attestation=false`）并通过 `submit_plan` 原子落库与派发。已有持久化目标或活动 Plan 上下文在活动期间继续 fail closed，适用范围见 [Plan 专题](../PLAN_GAP_PROJECTION.md#job-scoped-objective-读取与首个-hub-submit)与 [ADR 0030](adr/0030-plan-v2-autonomous-dag-and-attestation-gate.md)。
 
-本节「执行完成」专指 `plan_execution.stop_reason=complete` 和 objective `status=completed` 的工程投影，表示依赖输出条件已满足，不授予任务语义完成。后续 Hub/Report 仍由 `criteriaAuthorizeCompletion` 和当前来源重验阻断未获操作员正向授权的收敛。
+本节「执行完成」专指 `plan_execution.stop_reason=complete` 和 objective `status=completed` 的工程投影，表示依赖输出条件已满足，不单独授予任务语义完成。当 `require_operator_attestation=true` 时，后续 Hub/Report 仍由 `criteriaAuthorizeCompletion` 和当前来源重验阻断未获操作员正向授权的收敛；当 `require_operator_attestation=false` 时，DAG 完成后 Hub 可恢复常规 `submit_hub_decision` 响应 Verify 补证或提交 `complete`，仍受既有 Verify、活跃工作与未结算效果硬门约束。
 
-- **目标与路线 CAS**：授权用户通过 `PATCH /tasks/{canvasId}` 提交 `plan_objective.expected_revision` CAS，Scheduler 在 Canvas 行锁内保存目标 ID/revision、完整 CompletionPolicy、生命周期预算、输入 SHA 与状态。模型只能提交与当前用户目标恒等的 v2 Plan，`submit_plan` 必须带 `execution_route` CAS，校验目标 revision、路线 revision、Plan SHA 及已派发 task 字节身份。
+- **目标与路线 CAS**：授权用户通过 `POST /projects/{id}/tasks` 或 `PATCH /tasks/{canvasId}` 提交 `plan_objective.expected_revision` CAS（含可选 `require_operator_attestation`，默认 `true`），也可接管 `scheduler_default` 目标升级为 `origin=user`。Scheduler 在 Canvas 行锁内保存目标 ID/revision、`origin`、`require_operator_attestation`、完整 CompletionPolicy、生命周期预算、输入 SHA 与状态。模型只能提交与当前目标逐字节恒等的 v2 Plan，`submit_plan` 必须带 `execution_route` CAS，校验目标 revision、路线 revision、Plan SHA 及已派发 task 字节身份。
 - **预算与事件水位去重**：用户目标修订、路线重提或新 `Idempotency-Key` 均不重置已消耗的 lifetime task/round/no-progress 预算，也不让旧目标 Job/Attempt 输出成为新目标依赖。已消费的 continue 结果以同 owner/Canvas/项目及 Plan 身份的持久 semantic event 水位去重，活动/ready 工作延后评估；相同事件在回调与进程重建中不重计，新事件即使正文相同仍可计入下一轮，缺失或不一致来源 fail closed。详见 [Plan 专题](../PLAN_GAP_PROJECTION.md#多轮推进重启与停止)。
 - **统一准入与物化**：Scheduler 先对完整路线做 Hub Intent admission，再在同一 event-ingestion 事务中调用现有 Hub Intent materializer。任一延迟 task 越权或快照、镜像、CLI、Provider、model、Finding、Verify、网络、共享资产检查失败，整条提案拒绝且不留部分 child Job。Plan v2 不设专属队列或第二执行通道。
 - **依赖释放条件**：`depends_on` 仅在前置 Job 与最新 Attempt 成功、当前目标 revision/task SHA 匹配、submitted 且未 superseded 的 Artifact/Finding/Fact 有效，且 Artifact 与对应 semantic event 的严格 `plan.output` 绑定覆盖全部 `expected_outputs` 时才释放。每项输出还须经当前 Attempt 留存 Evidence 的路径、finalized manifest、长度与 SHA 校验；这仅是工程留存关联，不是语义完成 authority，单独的 done、PlanResult 或 Artifact 绑定不能释放依赖。
 - **停止与收敛**：Scheduler 将取消、超时、失败、缺失输出、无进展、预算耗尽与 unknown external effect 持久写入停止状态，未知效果 fail closed。普通 Hub 的自动、idle 与非人工 force 唤醒在 Canvas 锁内检查当前 objective，`status=stopped` 时不创建后继 Hub、不改写停止原因或累计预算；显式人工与受治理 completion recovery 仍走原准入，不自动关闭已接受的人工等待。
-- **完成门与授权失效**：只有当前目标全部 task 输出齐全，且通过完整、当前、正向、操作员授权的必要判据及既有 Verify/Report/Task 完成门，才能收敛为 complete；`PlanResult.complete` 只是模型提案。target authorization grant 在后置 Hub/Report admission 失效时，savepoint 回滚该批新 Job、保留前驱 terminal result 并暂停 Canvas；Plan 依赖 admission 使用同一 `target_authorization_grant_invalid` 持久停止，不撤销前驱已证明输出。
+- **完成门与授权失效**：`require_operator_attestation=true` 时，只有当前目标全部 task 输出齐全且通过完整、当前、正向、操作员授权的必要判据及既有 Verify/Report/Task 完成门，才能收敛为 complete；`require_operator_attestation=false` 时，全部 task 留存输出齐全后不再要求手动 `operator_attestation`，仍须通过既有 Verify/Report/Task 硬门；`PlanResult.complete` 只是模型提案。target authorization grant 在后置 Hub/Report admission 失效时，savepoint 回滚该批新 Job、保留前驱 terminal result 并暂停 Canvas；Plan 依赖 admission 使用同一 `target_authorization_grant_invalid` 持久停止，不撤销前驱已证明输出。
 
 实现入口位于 [`plan.ts`](../../packages/shared-types/src/plan.ts)、[`objective.ts`](../../apps/scheduler/src/domains/plan-protocol/objective.ts)、[`execution.ts`](../../apps/scheduler/src/domains/plan-protocol/execution.ts)、[`execution-output.ts`](../../apps/scheduler/src/domains/plan-protocol/execution-output.ts) 与 [`side-effects.ts`](../../apps/scheduler/src/domains/event-ingestion/side-effects.ts)。
 
@@ -105,7 +105,7 @@ Plan v2 bootstrap 只约束执行型 Plan。没有持久 objective、活动 Plan
 
 ### 有界读取和语义事件
 
-真实执行器按 `hub`、`agent`、`verify`、`report` scope 构造各自的服务端图快照：Hub 启动指令将静态协议、约束与任务目标严格置顶，将动态画布 YAML 与触发上下文置底以维持前缀缓存稳定性（[`prompt-prefix-stability.ts`](../../apps/scheduler/src/prompt-prefix-stability.ts)，#1580），并要求在增量到达后调用 `graph_query(overview)` 或携带已知 `canvas_revision` 调用 `graph_query(delta)` 只读增量新息；Worker/Verify/Report 使用各自的任务快照与证据输入。初始 L0/overview 仅提供有界 handle；`graph_query(kind=plan_objective)` 为独立的 Job-scoped 读取，返回 `items[0]` 持久化 objective tuple，不提供 selectors、cross-scope 或 wholeGraph，预算或 input hash 不满足时明确失败且不写入部分 Plan 读取证明。单任务按轮次输入上下文增长与缓存命中趋势由既有 Gateway `job_usage_ledger` 只读聚合（[`context-cache-trend.ts`](../../apps/scheduler/src/domains/dashboard/context-cache-trend.ts)），不新建第二套账本。
+真实执行器按 `hub`、`agent`、`verify`、`report` scope 构造各自的服务端图快照：Hub 启动指令将静态协议、约束与任务目标严格置顶，将动态画布 YAML 与触发上下文置底以维持前缀缓存稳定性（[`prompt-prefix-stability.ts`](../../apps/scheduler/src/prompt-prefix-stability.ts)，#1580），并要求在增量到达后调用 `graph_query(overview)` 或携带已知 `canvas_revision` 调用 `graph_query(delta)` 只读增量新息；Worker/Verify/Report 使用各自的任务快照与证据输入。初始 L0/overview 仅提供有界 handle；`graph_query(kind=plan_objective)` 为独立的 Job-scoped 纯只读读取，返回 `items[0]` 持久化 objective tuple 或无持久化目标时的内核确定性派生默认 tuple（损坏键与历史 v1 仍拒绝），不提供 selectors、cross-scope 或 wholeGraph，预算或 input hash 不满足时明确失败且不写入部分 Plan 读取证明。单任务按轮次输入上下文增长与缓存命中趋势由既有 Gateway `job_usage_ledger` 只读聚合（[`context-cache-trend.ts`](../../apps/scheduler/src/domains/dashboard/context-cache-trend.ts)），不新建第二套账本。
 
 所有 `graph_query` 均受 kind、引用、脱敏和单次投影硬上限约束；累计字节/调用额度默认不限，仅在显式配置正整数时生效：
 

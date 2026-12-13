@@ -396,9 +396,9 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-CAP-006 Plan 协议的当前边界
 
-- **规范要求**：新执行只接收当前 Plan v2，v1 不可变历史只读。授权用户以 CAS 定义 objective、完成策略与有限 lifetime 预算；模型路线必须绑定当前版本，不得改变用户目标或重置计数。依赖任务必须复用现有 Hub Intent admission 与 Job/Attempt/effect，先核对实际成功 Attempt、来源及留存输出。PlanResult 和输出关联不得取得语义完成 authority。
-- **决策来源**：#775；[ADR-0012](adr/0012-plan-v2-execution.md)；模型提案与内核执行、操作员完成判据分责。
-- **实现状态**：v2 objective CAS、多轮路线、累计预算、依赖/输出校验、停止原因及持久接纳回执已接线；当前 owner/Canvas/项目与 Plan 身份一致的 continue 语义事件以字符串消费水位防止终态/重启重计，活动或 ready 工作延后评估，新事件仍计数，来源不一致 fail closed；执行投影的 complete/completed 只表达工程路线输出条件，任务完成仍要求完整当前正向操作员判据和来源读取。
+- **规范要求**：新执行只接收当前 Plan v2，v1 不可变历史只读。目标区分 `origin`（`user` | `scheduler_default`）与独立开关 `require_operator_attestation`：授权用户以 CAS 定义或接管 objective、完成策略、有限 lifetime 预算与签收要求；无持久化目标且无损坏键/历史 v1 时，Scheduler 按冻结输入与项目规则确定性派生 `origin=scheduler_default`、`require_operator_attestation=false` 默认目标供 Hub 自主启用。模型路线必须绑定当前版本，不得改变目标或重置计数。依赖任务必须复用现有 Hub Intent admission 与 Job/Attempt/effect，先核对实际成功 Attempt、来源及留存输出。PlanResult 和输出关联不得取得语义完成 authority。
+- **决策来源**：#775 / #1589；[ADR-0012](adr/0012-plan-v2-execution.md)、[ADR-0030](adr/0030-plan-v2-autonomous-dag-and-attestation-gate.md)；模型提案、内核预算与可选操作员完成判据分责。
+- **实现状态**：v2 objective CAS、内核默认目标派生与自主启用、`require_operator_attestation` 独立签收门开关、多轮路线、累计预算、依赖/输出校验、停止原因及持久接纳回执已接线；当前 owner/Canvas/项目与 Plan 身份一致的 continue 语义事件以字符串消费水位防止终态/重启重计，活动或 ready 工作延后评估，新事件仍计数，来源不一致 fail closed；执行投影的 complete/completed 只表达工程路线输出条件，`require_operator_attestation=true` 时任务完成要求完整当前正向操作员判据和来源读取，`require_operator_attestation=false` 时 DAG 完成后允许 Hub 恢复普通 `submit_hub_decision` 响应 Verify 补证或收口并继续受既有 Verify/报告硬门约束。
 
   输出关联不证明语义。2026-10-31 已物理删除 `applyHubPlanAdapter`、`persistPlanAudit`、side-effect writer 及纯 legacy adapt helpers/types/exports；普通 HubIntent 仍走原 handler，不制造新的 v1 `plan_protocol` 或 audit，immutable v1（含 `hub_intent_adapter`）仅供历史读取。
 
@@ -1314,7 +1314,7 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 
 - **规范要求**：Hub 启动输入只能包含任务目标和有界 Canvas 骨架/小图投影，大图必须通过当前 Job 的只读 `graph_query` 按需读取；角色 Agent 只能读取其 Job scope、角色快照和 operation 允许的任务/证据上下文，不得默认获得整张 Canvas 或能力目录。所有 graph 查询保留单次响应硬上限；累计调用/字节额度仅在显式配置时限制，耗尽时返回可修复反馈。
 - **决策来源**：上下文成本、数据泄漏和引用校验需要由平台控制而不是靠模型自律。
-- **实现状态**：as-built；Graph Query 有 Job-scoped `plan_objective`、`plan_gap`、overview/index/node/edges/findings/evidence/intents 分层。`plan_objective` 不依赖 acceptedPlan，完整返回当前 Canvas 持久化 objective tuple，并校验 `input_sha256`；initial L0/overview 只返回有界 handle，不接受 selectors、cross-scope 或 whole-graph 读取。
+- **实现状态**：as-built；Graph Query 有 Job-scoped `plan_objective`、`plan_gap`、overview/index/delta/node/edges/findings/evidence/intents 分层。`plan_objective` 不依赖 acceptedPlan，纯只读返回当前 Canvas 持久化 objective tuple 或无持久化目标时的内核确定性派生默认 tuple，并校验 `input_sha256`（损坏键与历史 v1 fail closed）；initial L0/overview 只返回有界 handle（含 `available`、`origin`、`require_operator_attestation` 或 `autonomous_allowed`），不接受 selectors、cross-scope 或 whole-graph 读取。
 - **代码入口**：[graph query](../../apps/scheduler/src/graph-query.ts)、[graph budget tests](../../apps/scheduler/src/graph-budget.test.ts)、[设计摘要](../../DESIGN.md)。
 - **验证证据**：`pnpm ci:unit:graph-references`、`pnpm ci:integration:graph-references`、`pnpm ci:smoke:hub`；完整 objective tuple、`input_sha256` 漂移和累计 budget/单次响应超限均按稳定错误失败，非 Job scope/selector/cross-scope/whole-graph 输入不放行。
 

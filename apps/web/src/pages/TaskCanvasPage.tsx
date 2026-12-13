@@ -754,13 +754,13 @@ export function TaskCanvasPage() {
   const trace = useMemo(() => projectTaskTrace({
     objective: outcome.objective,
     createdAt: meta?.created_at ?? outcome.last_updated_at,
-    jobs,
+    jobs, targetJson: meta?.target_json,
     facts: factsForProjection,
     findings: findingsForProjection,
     report: taskReport,
     lifecycleLabel: taskLifecycle.label,
     lifecycleReason: outcome.lifecycle_reason,
-  }), [factsForProjection, findingsForProjection, jobs, meta?.created_at, outcome.last_updated_at, outcome.lifecycle_reason, outcome.objective, taskLifecycle.label, taskReport]);
+  }), [factsForProjection, findingsForProjection, jobs, meta?.created_at, meta?.target_json, outcome.last_updated_at, outcome.lifecycle_reason, outcome.objective, taskLifecycle.label, taskReport]);
 
   const setTab = (next: TaskWorkbenchView) => {
     setSearchParams(writeTaskWorkbenchView(searchParams, next), { replace: true });

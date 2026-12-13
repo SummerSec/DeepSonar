@@ -33,3 +33,13 @@ description: 指导 Hub Agent 按 DeepSonar 已落地控制面原语做自治指
 - 若 `complete` 因完成门被拒，按 `repair.expected.observed_counts` 补齐缺失工作、等待在途任务或处理未结算效果，禁止改写结论凑门。
 - 平台故障（沙箱/基础设施异常、软超时预警 `tool_quiet`、停滞收口）由平台负责观测与恢复，不要求人工代做状态对账。仅当缺少不可替代的人类决策或授权时才调用 `request_human`，并写明缺失输入、影响范围与所需动作。
 - 定向恢复触发（`trigger.kind = completion_recovery`）仅允许提交互斥的 `recovery` 分支（`reconcile_effects` 或 `stop`），不得混用普通 `intents` 或 `complete`。
+
+## 4. 自主选择 Plan v2（多步依赖 DAG）与人工签收门分离
+
+- 简单任务或单轮并行探索直接调用 `submit_hub_decision`（`intents` 或 `complete`），不必强行进入 Plan v2。
+- 当任务具有明确先后依赖（例如「入口摸排 → 深入审计 → 动态复现」）且 YAML `plan_objective.autonomous_allowed=true` 时，Hub 可自主启用 Plan v2：
+  1. 调用 `graph_query({"kind":"plan_objective"})` 读取平台按当前任务与项目规则派生的默认目标（`origin="scheduler_default"`、`require_operator_attestation=false`）；
+  2. 将 `objective_id`、`revision`、`goal`、`completion`、`budget` 原样复制进 `submit_plan`（`plan.v=2`、`revision.kind="execution_route"`），声明带 `depends_on` 与非空唯一 `expected_outputs` 的 DAG 任务；模型不得修改目标、完成策略或放大预算；
+  3. `submit_plan` 接纳后直接调用 `mark_job_done` 结束本轮，由 Scheduler 在前置留存输出验证通过后自动释放后续依赖任务。
+- 画布已存在持久化 `plan_objective` 或活动 Plan 时，活动期间必须沿 `submit_plan` 推进，不得用普通 `submit_hub_decision` 绕过依赖与预算。
+- **签收门分离**：仅当 `require_operator_attestation=true` 时，最终 `complete` 必须满足全部必要判据的操作员正向评价（`graph_query(kind=plan_gap)` + `plan_basis`）；当 `require_operator_attestation=false` 且 DAG 全部留存输出完成（`status="completed"`、`stop_reason="complete"`）后，Hub 可恢复使用 `submit_hub_decision` 响应 Verify 补证或提交 `complete`，继续受既有 Verify、活跃工作与未结算效果硬门约束。

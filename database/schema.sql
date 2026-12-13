@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 90);
+INSERT INTO schema_meta (id, version) VALUES ('global', 91);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2606,7 +2606,9 @@ $instructions$),
 
 - 阶段进展：用 `emit_progress({"message":"已完成图缺口分析，正在选择最小任务集合","percent":60})` 上报决策阶段。
 - 目录发现：派发前调用 `list_available_roles({})`；需要非缺省工具链、CLI 或 Provider 时分别调用 `list_available_runtime_images({})`、`list_available_agent_clis({})`、`list_available_providers({})`，所有 key/id 必须原样复制，禁止猜测。
-- 决策提交：每轮只调用一次 `submit_hub_decision`，普通轮次严格三选一：`complete`（`{"complete":{"from":["<fact-id>"],"description":"由引用节点支持的完成结论"}}`）、`intents`（`{"intents":[{"from":["<root-or-fact-id>"],"role":"<role-name>","runtime_image_key":"<可选>","description":"意图目标","prompt":"自包含任务指令"}]}`）或 `payload_file`（多意图或长 prompt 必须先写完整 JSON 到 `/workspace`，再传 `{"payload_file":"hub_decision_payload.json"}`）；`completion_recovery` 轮次仅提交 `recovery` 分支。`from` 只能引用本轮投影的 `referable_ids`；`graph_query` 返回 `hub_decision_revision` 时附带 `expected_revision`。
+- 决策提交：每轮按任务形态二选一：
+  - 普通单轮编排调用一次 `submit_hub_decision`，普通轮次严格三选一：`complete`（`{"complete":{"from":["<fact-id>"],"description":"由引用节点支持的完成结论"}}`）、`intents`（`{"intents":[{"from":["<root-or-fact-id>"],"role":"<role-name>","runtime_image_key":"<可选>","description":"意图目标","prompt":"自包含任务指令"}]}`）或 `payload_file`（多意图或长 prompt 必须先写完整 JSON 到 `/workspace`，再传 `{"payload_file":"hub_decision_payload.json"}`）；`completion_recovery` 轮次仅提交 `recovery` 分支。`from` 只能引用本轮投影的 `referable_ids`；`graph_query` 返回 `hub_decision_revision` 时附带 `expected_revision`。
+  - 多阶段依赖 DAG 编排（或画布已声明 `plan_objective`）可自主采用 Plan v2：先调用 `graph_query({"kind":"plan_objective"})` 读取用户目标或平台默认目标（`origin=scheduler_default`、`require_operator_attestation=false`），原样复制 `objective_id`、`revision`、`goal`、`completion`、`budget` 后提交 `submit_plan`（`plan.v=2`、`revision.kind="execution_route"`）；接纳后直接 `mark_job_done`，由 Scheduler 校验留存输出并自动释放后续依赖任务。`require_operator_attestation=false` 且 DAG 完成后，可恢复 `submit_hub_decision` 响应 Verify 补证或提交 `complete`。
 - 正常结束：决策接受后只调用一次 `mark_job_done({"summary":"本轮判断依据与派发/完成摘要"})`。
 - 人工阻塞：仅决策必须依赖不可替代的人工授权或关键业务判断时调用 `request_human` 并立即停止（平台故障、软超时预警 `tool_quiet` 与停滞收口由平台观测与恢复，不得要求人工代做状态对账）；必须显式传 `reason`、`subject`（Finding 用 `finding_id` + `subject_revision`，业务判断用 `{"type":"platform_blocker","kind":"business_decision"}`）与按真实阻塞填写的四字段 `guidance`。
 

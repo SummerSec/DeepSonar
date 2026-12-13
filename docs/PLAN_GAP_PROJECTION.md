@@ -1,7 +1,7 @@
 # Plan 缺口投影与操作员证据绑定（#775 A）
 
-> 状态：**as-built（A 审计可见性与操作员判据绑定、#767 可选目标评审关联、C/v2 执行型闭环）**；B/v1 仅保留只读历史，新写入与执行仅允许 C/v2。真实模型效果与非模型语义质量未验证。
-> 同步日期：2026-11-08
+> 状态：**as-built（A 审计可见性与操作员判据绑定、#767 可选目标评审关联、C/v2 执行型闭环、#1589 自主默认预算 DAG 与独立人工签收门开关）**；B/v1 仅保留只读历史，新写入与执行仅允许 C/v2。真实模型效果与非模型语义质量未验证。
+> 同步日期：2026-12-13
 
 ## 读取与报告
 
@@ -82,8 +82,8 @@ expected_review_sha256: <当前评审依据摘要>
 
 ### 用户目标与路线身份
 
-- **创建时声明目标（#1002）**：授权用户可在 `POST /projects/{id}/tasks` 直接声明初始 `plan_objective`。Scheduler 先冻结 Finding protocol、网络策略与 compose 种子摘要，再用最终 title / target 计算 objective 输入 SHA，并在同一事务写入 Canvas 与 root；初始 CAS 使用 expected revision `null` 或 `0`，无需二次 `PATCH`。后续输入漂移拒绝读取与执行，不自动重绑历史 objective，也不放宽冻结字段校验。对应创建、首个 Job-scoped 读取 / 路线接纳、传输重放、compose 与漂移负例接入 `pnpm ci:integration:plan-protocol`。
-- **目标修订 CAS**：授权用户可通过 `PATCH /tasks/{canvasId}` 提交严格 `plan_objective` CAS。服务端在 Canvas 行锁内递增 `objective.revision`，保存目标、`CompletionPolicy`、生命周期预算、目标输入 SHA 与状态。objective 内部 `v:1` 等字段仅作读取 metadata，模型提交的 Plan 严格要求 `v:2`，不得回退使用 metadata。模型只能提交与当前目标完整 `goal` / `completion` / `budget` 恒等的 v2 Plan；目标修订不改写历史 Jobs / Attempts / 事件 / Artifact / 报告，也不重置已消耗任务数、轮数、无进展计数或 unknown-effect 账本，模型亦不得借新标题、新 key、`next_goal` 或路线理由弱化用户标准或重置预算。
+- **创建时声明目标与独立签收开关（#1002 / #1589）**：授权用户可在 `POST /projects/{id}/tasks` 直接声明初始 `plan_objective`（含可选 `require_operator_attestation`，默认 `true`）。Scheduler 先冻结 Finding protocol、网络策略与 compose 种子摘要，再用最终 title / target 计算 objective 输入 SHA，并在同一事务写入 Canvas 与 root（`origin="user"`）；初始 CAS 使用 expected revision `null` 或 `0`，无需二次 `PATCH`。省略 `plan_objective` 时创建期不写入目标，后续 Hub 可按任务复杂度自由选择普通 `submit_hub_decision` 或自主启用 Plan v2。后续输入漂移拒绝读取与执行，不自动重绑历史 objective，也不放宽冻结字段校验。对应创建、自主派生、首个 Job-scoped 读取 / 路线接纳、传输重放、compose 与漂移负例接入 `pnpm ci:integration:plan-protocol`。
+- **目标修订 CAS 与接管默认目标**：授权用户可通过 `PATCH /tasks/{canvasId}` 提交严格 `plan_objective` CAS（含可选 `require_operator_attestation`，默认 `true`），也可在 Hub 自主启用 `origin="scheduler_default"` 后用 `expected_revision: "1"` 接管升级为 `origin="user"`。服务端在 Canvas 行锁内递增 `objective.revision`，保存目标、`origin`、`require_operator_attestation`、`CompletionPolicy`、生命周期预算、目标输入 SHA 与状态。objective 内部 `v:1`、`origin`、`require_operator_attestation`、`input_sha256`、`status`、`updated_at` 仅作读取 metadata，模型提交的 Plan 严格要求 `v:2`，不得回退使用 metadata。模型只能提交与当前目标完整 `goal` / `completion` / `budget` 恒等的 v2 Plan；目标修订不改写历史 Jobs / Attempts / 事件 / Artifact / 报告，也不重置已消耗任务数、轮数、无进展计数或 unknown-effect 账本，模型亦不得借新标题、新 key、`next_goal` 或路线理由弱化标准或重置预算。
 - **路线修订 CAS**：v2 `submit_plan` 必须携带 `execution_route` revision，显式绑定 `plan_job_id`、目标 ID / revision、期望路线 revision（首次为 `0`，后续由 Scheduler CAS 单调递增）及期望当前 Plan SHA；v1 新写入一律拒绝。同一目标 revision 内已派发 task 的不可变 SHA 必须在后继路线中保留，仅允许调整未派发 task。用户 CAS 至新目标 revision 后，旧 Job 仍不可变并计入 lifetime 预算，旧输出不可作为新目标前置结果。
 
 ### 现有 Intent/Job 路径与依赖释放
@@ -93,8 +93,8 @@ expected_review_sha256: <当前评审依据摘要>
 
 ### Job-scoped objective 读取与首个 Hub submit
 
-- **适用范围（[#910](https://github.com/SummerSec/DeepSonar/issues/910)）**：Plan v2 的 bootstrap 要求仅适用于执行型 Plan。未声明 `plan_objective`、无活动 Plan basis 且无显式 Plan owner 的普通任务继续通过 `submit_hub_decision` 提交 Intent，缺少可选 objective 不构成人工阻塞。已有目标、活动或历史显式 Plan 上下文的任务继续受 Plan 校验约束，读取失败、内容无效或预算不足时停止，不得降级走普通 Intent。Hub 下发提示与控制 Skill 同步表达该边界。
-- **只读读取协议**：初始 L0 / overview 仅提供有界 handle；`graph_query(kind=plan_objective)` 在当前 Job scope 内独立于已接受 Plan 执行只读读取，返回 `items[0]` 完整持久化 objective tuple。不接受 `selectors`、cross-scope 或 `wholeGraph` 形态；预算不足或 input hash 不匹配时明确失败，不将部分 tuple 当作完整读取。
+- **适用范围与自主启用（[#910](https://github.com/SummerSec/DeepSonar/issues/910) / [#1589](https://github.com/SummerSec/DeepSonar/issues/1589)）**：未声明持久化 `plan_objective`、无活动 Plan basis 且无历史显式 Plan owner 的普通任务，由 Hub 按任务复杂度自主决定编排方式：简单任务继续通过 `submit_hub_decision` 提交 Intent 或 complete，未启用 Plan 不构成人工阻塞；多阶段依赖任务可调用 `graph_query(kind=plan_objective)` 获取内核按项目规则派生的默认目标（`origin="scheduler_default"`、`require_operator_attestation=false`）并通过 `submit_plan` 原子落库与派发。已有持久化目标、活动 Plan 或历史显式 Plan owner 的任务在活动期间继续受 Plan 校验约束，读取失败、内容无效或预算不足时停止，不得降级走普通 Intent。Hub 下发提示、官方编排 Skill 与控制 Skill 同步表达该边界。
+- **只读读取协议**：初始 L0 / overview 仅提供有界 handle（含 `available`、`origin`、`require_operator_attestation` 或 `autonomous_allowed`）；`graph_query(kind=plan_objective)` 在当前 Job scope 内独立于已接受 Plan 执行纯只读查询，返回 `items[0]` 完整持久化 tuple 或无持久化目标时的内核确定性派生默认 tuple（损坏 `plan_objective` 键与历史 v1 仍 fail closed）。不接受 `selectors`、cross-scope 或 `wholeGraph` 形态；预算不足或 input hash 不匹配时明确失败，不将部分 tuple 当作完整读取。
 
 ### 多轮推进、重启与停止
 
@@ -107,7 +107,7 @@ expected_review_sha256: <当前评审依据摘要>
   既有 `waiting_human` 不因 Agent 报告 `platform_blocker` 自动关闭，`unknown effect` 不转为成功。
 - **跨目标回调与撤权隔离**：旧目标 revision 的 child 回调仅释放其占用的并发槽位，不能用旧输出满足新依赖或完成新目标；历史记录不可改写，历史 unknown effect 继续 fail closed。后继任务被撤权时，通过 savepoint 原子撤销整批新派发并持久停止，不回滚前置 Job 已确认的终态成功。
 - **预算与无进展水位**：Scheduler 依据用户授权的 `max_tasks`、`max_rounds`、`max_parallel_tasks` 与 `max_no_progress_rounds` 控制推进。存在活动 Job 时不误判无进展；仅当路线或目标确有变化且无新可派发进展时累计无进展轮。持久 `continue` 结果仅在无活动 Job 且无新 ready task 时消费：Scheduler 从与当前 owner、Canvas / 项目及 objective / route / Plan SHA 严格一致的 `plan_result` 事件解析身份，并以精确十进制字符串保存 `plan_execution.last_no_progress_result_event_id` 水位（不经 JavaScript `number` 转换）。同一事件在终态、重复回调或重启重建中不重复计数；新事件即使正文相同仍计入下一轮。水位随 lifetime 计数保留，目标 CAS、路线或 owner 变化均不重置；缺失、外域或与当前 audit 不一致的来源 fail closed。
-- **停止与完成判定**：触及预算上限、无进展上限、依赖失败、缺失结构化输出、任务终态失败或 unknown external effect 时持久写入停止原因。仅当所有当前 task 的权威输出齐全且满足当前 `CompletionPolicy` 的 positive authority 时，才可写入 `complete`；模型 `PlanResult.complete` 不能替代 Worker 输出、Verify 门或报告门。
+- **停止、签收门解耦与完成判定（#1589）**：触及预算上限、无进展上限、依赖失败、缺失结构化输出、任务终态失败或 unknown external effect 时持久写入停止原因。所有当前 task 的权威留存输出齐全后，执行投影写入 `stop_reason=complete` 与 `objective.status=completed`。仅当 `require_operator_attestation=true` 时，完成门与报告门强制要求全判据操作员正向评价（`operator_attestation` + `satisfies`）；当 `require_operator_attestation=false` 时，DAG 完成后不再阻塞 `planCompletionBlockers`，允许 Hub 恢复普通 `submit_hub_decision` 响应 Verify 补证或提交 `complete`，最终仍须通过既有 Verify、活跃工作与未结算效果硬门；模型 `PlanResult.complete` 仍不能替代 Worker 输出、Verify 门或报告门。
 
 ### 实现位置与工程验证边界
 
