@@ -166,7 +166,7 @@ test("parses concatenated Claude session objects without newlines", () => {
 });
 
 test("Claude 只把带前缀的 enqueue 归一化为画布广播", () => {
-  const broadcast = "[DeepSonar 画布增量通知]\nnode_id: node-1\ntitle: 登录旁路\nsource_job_id: job-1";
+  const broadcast = "[DeepSonar 画布增量通知]\nnode_id: node-1\ntitle: 登录旁路\nsource_job_id: job-1\nsource_role: explore";
   const text = [
     JSON.stringify({ type: "queue-operation", operation: "enqueue", content: "初始任务 prompt" }),
     JSON.stringify({ type: "queue-operation", operation: "enqueue", content: `  ${broadcast}` }),
