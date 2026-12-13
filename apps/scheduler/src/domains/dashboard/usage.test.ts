@@ -220,3 +220,54 @@ test("unconfirmed model usage remains visible when zero tokens falls outside the
   assert.equal(usage.totals.not_reported, 2);
   assert.equal(usage.totals.unknown, 1);
 });
+
+test("#1580 task_context_trend tracks per-job prompt context growth and cache hit rate from Gateway ledger", () => {
+  const window = resolveUsageWindow({ period: "week", now: NOW });
+  assert.ok(!("error_code" in window));
+  const usage = buildDashboardUsage({
+    window,
+    canvasId: "canvas-1",
+    rows: [
+      row({
+        canvas_id: "canvas-1",
+        job_id: "job-round-1",
+        observed_at: "2026-08-18T01:00:00.000Z",
+        input_tokens: 1000,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 1000,
+        total_tokens: 2100,
+      }),
+      row({
+        canvas_id: "canvas-1",
+        job_id: "job-round-2",
+        observed_at: "2026-08-18T02:00:00.000Z",
+        input_tokens: 400,
+        cache_read_input_tokens: 3200,
+        cache_creation_input_tokens: 400,
+        total_tokens: 4100,
+      }),
+      row({
+        canvas_id: "canvas-1",
+        job_id: "job-round-2",
+        workload: "observational_memory",
+        observed_at: "2026-08-18T02:05:00.000Z",
+        input_tokens: 9999,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        total_tokens: 9999,
+      }),
+    ],
+  });
+  assert.ok(usage.task_context_trend);
+  assert.equal(usage.task_context_trend.canvas_id, "canvas-1");
+  assert.equal(usage.task_context_trend.rounds.length, 2);
+  assert.equal(usage.task_context_trend.rounds[0]!.prompt_tokens, 2000);
+  assert.equal(usage.task_context_trend.rounds[0]!.cache_hit_rate, 0);
+  assert.equal(usage.task_context_trend.rounds[0]!.context_growth_ratio, 1);
+  assert.equal(usage.task_context_trend.rounds[1]!.prompt_tokens, 4000);
+  assert.equal(usage.task_context_trend.rounds[1]!.cache_hit_rate, 0.8);
+  assert.equal(usage.task_context_trend.rounds[1]!.context_growth_ratio, 2);
+  assert.equal(usage.task_context_trend.peak_prompt_tokens, 4000);
+  assert.equal(usage.task_context_trend.overall_growth_ratio, 2);
+  assert.equal(usage.task_context_trend.overall_cache_hit_rate, 0.5333);
+});
