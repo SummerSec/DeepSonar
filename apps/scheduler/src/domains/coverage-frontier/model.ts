@@ -119,7 +119,7 @@ export function isPlanBudgetExhausted(
   if (execution.objective_id !== objective.objective_id || execution.objective_revision !== objective.revision) {
     return false;
   }
-  if (execution.stop_reason !== null) return true;
+  if (execution.stop_reason === "budget_exhausted" || execution.stop_reason === "no_progress") return true;
   if (execution.lifetime_tasks_dispatched >= objective.budget.max_tasks) return true;
   if (execution.lifetime_rounds >= objective.budget.max_rounds) return true;
   if (objective.budget.max_no_progress_rounds > 0 && execution.no_progress_rounds >= objective.budget.max_no_progress_rounds) {

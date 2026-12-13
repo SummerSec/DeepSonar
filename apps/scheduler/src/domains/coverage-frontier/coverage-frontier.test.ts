@@ -293,6 +293,18 @@ test("#1579 Coverage close gate blocks only coverage mode with open items and re
 
   // coverage mode + budget exhausted -> unblocked so existing gates can settle
   assert.equal(isPlanBudgetExhausted(makeObjective("coverage"), makeExecution({ lifetime_tasks_dispatched: 5 })), true);
+  assert.equal(isPlanBudgetExhausted(makeObjective("coverage"), makeExecution({ stop_reason: "budget_exhausted" })), true);
+  assert.equal(isPlanBudgetExhausted(makeObjective("coverage"), makeExecution({ stop_reason: "no_progress" })), true);
+  // stop_reason=complete is a completion claim, NOT budget exhaustion: coverage gate MUST still block open items
+  assert.equal(isPlanBudgetExhausted(makeObjective("coverage"), makeExecution({ stop_reason: "complete" })), false);
+  const completeClaimBlocked = evaluateCoverageCloseGateFromState({
+    objective: makeObjective("coverage"),
+    execution: makeExecution({ stop_reason: "complete" }),
+    counts: openCounts,
+  });
+  assert.equal(completeClaimBlocked.blocked, true);
+  assert.deepEqual(completeClaimBlocked.blockers, ["coverage_frontier_incomplete"]);
+
   const budgetExhausted = evaluateCoverageCloseGateFromState({
     objective: makeObjective("coverage"),
     execution: makeExecution({ lifetime_rounds: 4 }),

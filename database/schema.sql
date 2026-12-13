@@ -3357,5 +3357,11 @@ CREATE INDEX canvas_coverage_items_canvas_status_idx
   ON canvas_coverage_items (canvas_id, status, updated_at DESC, id ASC);
 CREATE INDEX canvas_coverage_items_project_idx
   ON canvas_coverage_items (project_id, canvas_id, surface_kind);
+CREATE INDEX canvas_coverage_items_evidence_fact_idx
+  ON canvas_coverage_items (evidence_fact_id);
+CREATE INDEX canvas_coverage_items_source_job_idx
+  ON canvas_coverage_items (source_job_id);
+CREATE INDEX canvas_coverage_items_last_job_idx
+  ON canvas_coverage_items (last_job_id);
 
 COMMIT;

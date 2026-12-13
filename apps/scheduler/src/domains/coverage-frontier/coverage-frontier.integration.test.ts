@@ -27,6 +27,7 @@ if (!testDatabaseUrl) {
       process.env.DATABASE_URL = targetUrl.toString();
       process.env.DEEPSONAR_AUTH_REQUIRED = "false";
       process.env.AGENT_MODE = "fake";
+      process.env.DEEPSONAR_MASTER_KEY = "22".repeat(32);
 
       const [
         fastifyModule,
@@ -35,9 +36,11 @@ if (!testDatabaseUrl) {
         routesModule,
         coverageStoreModule,
         verifyModule,
+        closeGateModule,
         revisionModule,
         controlInputModule,
         schemaVersionModule,
+        credentialsModule,
       ] = await Promise.all([
         import("fastify"),
         import("@fastify/websocket"),
@@ -45,9 +48,11 @@ if (!testDatabaseUrl) {
         import("../../routes.js"),
         import("./store.js"),
         import("../../verify.js"),
+        import("../hub-orchestration/close-gate.js"),
         import("../hub-orchestration/decision-revision.js"),
         import("../../control-input.js"),
         import("../../schema-version.js"),
+        import("../../credentials.js"),
       ]);
 
       const { default: Fastify } = fastifyModule;
@@ -56,6 +61,7 @@ if (!testDatabaseUrl) {
       const { registerRoutes } = routesModule;
       const { upsertCoverageItemsTx } = coverageStoreModule;
       const { evaluateAnalysisCompleteGate } = verifyModule;
+      const { evaluateCoverageFrontierCloseBlockers } = closeGateModule;
       const { computeHubDecisionRevision } = revisionModule;
       const { ControlInputError } = controlInputModule;
       const { SCHEMA_VERSION } = schemaVersionModule;
@@ -237,9 +243,30 @@ if (!testDatabaseUrl) {
         (err: unknown) => err instanceof ControlInputError && err.code === "invalid_payload" && err.retryable,
       );
 
-      // 6. Cleared coverage frontier passes when no unconverged findings exist
+      // 6. Cleared coverage frontier removes coverage_frontier_incomplete, yet NEVER bypasses Plan v2 / goal_review
+      const coverageOnlyAfterClear = await evaluateCoverageFrontierCloseBlockers(sql, canvasId);
+      assert.deepEqual(coverageOnlyAfterClear.blockers, []);
       const clearedGate = await evaluateAnalysisCompleteGate(sql, canvasId);
-      assert.equal(clearedGate.ok, true);
+      assert.equal(clearedGate.blockers.includes("coverage_frontier_incomplete"), false);
+      assert.equal(clearedGate.ok, false);
+      assert.ok(clearedGate.blockers.includes("plan_objective_unavailable"));
+
+      // 6b. Default reachability canvas (no coverage mode) passes complete gate even with open coverage items
+      const otherWorkerJobId = randomUUID();
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${otherWorkerJobId}, ${projectId}, ${otherCanvasId}, 'explore', 'succeeded', ${sql.json({ name: "explore", kind: "role" } as never)})`;
+      await sql.begin(async (tx) =>
+        upsertCoverageItemsTx(tx as unknown as typeof sql, {
+          projectId,
+          canvasId: otherCanvasId,
+          jobId: otherWorkerJobId,
+          items: [{ item_key: "GET /api/reachability-open", surface_kind: "endpoint", status: "untested" }],
+        }),
+      );
+      const reachabilityGate = await evaluateAnalysisCompleteGate(sql, otherCanvasId);
+      assert.equal(reachabilityGate.ok, true);
+      assert.deepEqual(reachabilityGate.blockers, []);
 
       // 7. Coverage frontier NEVER bypasses Verify hard gate
       const findingNodeId = randomUUID();
@@ -273,6 +300,203 @@ if (!testDatabaseUrl) {
         url: `/canvases/${canvasId}/coverage?status=invalid`,
       });
       assert.equal(badQuery.statusCode, 400);
+
+      // 9. #1579 review P1: POST /tasks/:canvasId/retry 事务失败回滚保全旧行与引用；成功重试清空本画布旧覆盖状态且不影响其他画布
+      const retryProjectId = randomUUID();
+      const retryCanvasId = randomUUID();
+      const unrelatedCanvasId = randomUUID();
+      const retryWorkerJobId = randomUUID();
+      const unrelatedJobId = randomUUID();
+      const retryFactId = randomUUID();
+      const unrelatedFactId = randomUUID();
+      const credentialId = randomUUID();
+      const modelId = "vendor/model-a";
+      const encrypted = credentialsModule.encryptSecret("coverage-retry-secret");
+
+      await sql`
+        INSERT INTO credentials (
+          id, name, kind, provider, project_id, ciphertext, nonce, auth_tag,
+          fingerprint, last4, status, agent_cli, settings_config_json
+        ) VALUES (
+          ${credentialId}, 'coverage retry cred', 'llm_provider', 'openai', NULL,
+          ${encrypted.ciphertext}, ${encrypted.nonce}, ${encrypted.auth_tag},
+          ${credentialId.slice(0, 16)}, 'covr', 'active', 'pi',
+          ${sql.json({ providers: { custom: { api: "openai-completions", models: [{ id: modelId }] } } })}
+        )`;
+      await sql`
+        UPDATE role_configs SET agent_cli = 'pi', model = ${modelId}, version = version + 1
+        WHERE project_id IS NULL
+          AND role_id = (SELECT id FROM agent_roles WHERE name = 'hub_reason')`;
+      await sql`
+        INSERT INTO projects (id, name, config_json)
+        VALUES (${retryProjectId}, 'Coverage retry project', ${sql.json({
+          enabled_agent_clis: ["pi"],
+          default_agent_cli: "pi",
+          default_credential_id: credentialId,
+          default_model_ref: modelId,
+        })})`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES (
+          ${retryCanvasId}, ${retryProjectId}, 'Retry target canvas',
+          ${sql.json({ content: "retry coverage intent", network_policy: { allow_egress: false } } as never)}
+        )`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json)
+        VALUES (
+          ${unrelatedCanvasId}, ${retryProjectId}, 'Unrelated canvas',
+          ${sql.json({ content: "unrelated intent", network_policy: { allow_egress: false } } as never)}
+        )`;
+      await sql`
+        INSERT INTO canvas_nodes (canvas_id, node_type, title, body_json, status)
+        VALUES (${retryCanvasId}, 'root', 'retry root', ${sql.json({} as never)}, 'active')`;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, finished_at)
+        VALUES (
+          ${retryWorkerJobId}, ${retryProjectId}, ${retryCanvasId}, 'explore', 'succeeded',
+          ${sql.json({ name: "explore", kind: "role" } as never)}, now()
+        )`;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json, finished_at)
+        VALUES (
+          ${unrelatedJobId}, ${retryProjectId}, ${unrelatedCanvasId}, 'explore', 'succeeded',
+          ${sql.json({ name: "explore", kind: "role" } as never)}, now()
+        )`;
+      await sql`
+        INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, body_json, status, verification_status)
+        VALUES (
+          ${retryFactId}, ${retryCanvasId}, ${retryWorkerJobId}, 'fact', 'Old round fact',
+          ${sql.json({ description: "old round evidence" } as never)}, 'open', 'verified'
+        )`;
+      await sql`
+        INSERT INTO canvas_nodes (id, canvas_id, job_id, node_type, title, body_json, status, verification_status)
+        VALUES (
+          ${unrelatedFactId}, ${unrelatedCanvasId}, ${unrelatedJobId}, 'fact', 'Unrelated fact',
+          ${sql.json({ description: "unrelated evidence" } as never)}, 'open', 'verified'
+        )`;
+
+      await sql.begin(async (tx) => {
+        await upsertCoverageItemsTx(tx as unknown as typeof sql, {
+          projectId: retryProjectId,
+          canvasId: retryCanvasId,
+          jobId: retryWorkerJobId,
+          eventId: randomUUID(),
+          items: [
+            {
+              item_key: "POST /api/retry-orders",
+              surface_kind: "endpoint",
+              title: "Retry orders",
+              status: "tested",
+              evidence_fact_id: retryFactId,
+            },
+            {
+              item_key: "GET /api/retry-admin",
+              surface_kind: "endpoint",
+              title: "Retry admin",
+              status: "blocked",
+            },
+          ],
+        });
+        await upsertCoverageItemsTx(tx as unknown as typeof sql, {
+          projectId: retryProjectId,
+          canvasId: unrelatedCanvasId,
+          jobId: unrelatedJobId,
+          eventId: randomUUID(),
+          items: [
+            {
+              item_key: "GET /api/unrelated",
+              surface_kind: "endpoint",
+              title: "Unrelated endpoint",
+              status: "tested",
+              evidence_fact_id: unrelatedFactId,
+            },
+          ],
+        });
+      });
+
+      // 9a. 在 wipeCanvasRuntimeData 之后注入事务失败，验证整笔重试回滚，旧覆盖行及其全部引用完整保留
+      await sql.unsafe(`
+        CREATE FUNCTION reject_coverage_retry_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.payload_json #>> '{trigger,restart}' = 'true' THEN
+            RAISE EXCEPTION 'injected coverage retry rollback';
+          END IF;
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER reject_coverage_retry_fixture
+          BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION reject_coverage_retry_fixture()`);
+      try {
+        const failedRetry = await app.inject({ method: "POST", url: `/tasks/${retryCanvasId}/retry` });
+        assert.equal(failedRetry.statusCode, 500, failedRetry.payload);
+      } finally {
+        await sql.unsafe("DROP TRIGGER IF EXISTS reject_coverage_retry_fixture ON jobs; DROP FUNCTION IF EXISTS reject_coverage_retry_fixture()");
+      }
+
+      const afterRollbackRows = await sql<{
+        item_key: string;
+        status: string;
+        evidence_fact_id: string | null;
+        source_job_id: string | null;
+        last_job_id: string | null;
+      }[]>`
+        SELECT item_key, status, evidence_fact_id::text, source_job_id::text, last_job_id::text
+        FROM canvas_coverage_items
+        WHERE canvas_id = ${retryCanvasId}
+        ORDER BY item_key ASC`;
+      assert.deepEqual([...afterRollbackRows], [
+        {
+          item_key: "GET /api/retry-admin",
+          status: "blocked",
+          evidence_fact_id: null,
+          source_job_id: retryWorkerJobId,
+          last_job_id: retryWorkerJobId,
+        },
+        {
+          item_key: "POST /api/retry-orders",
+          status: "tested",
+          evidence_fact_id: retryFactId,
+          source_job_id: retryWorkerJobId,
+          last_job_id: retryWorkerJobId,
+        },
+      ]);
+      const [factAfterRollback] = await sql`SELECT id::text FROM canvas_nodes WHERE id = ${retryFactId}`;
+      assert.equal(factAfterRollback?.id, retryFactId);
+
+      // 9b. 正常执行重试：旧覆盖状态随运行态数据一并清空，不得残留断开引用的旧行，且无关画布不受影响
+      const okRetry = await app.inject({ method: "POST", url: `/tasks/${retryCanvasId}/retry` });
+      assert.equal(okRetry.statusCode, 201, okRetry.payload);
+
+      const afterRetryCoverage = await app.inject({ method: "GET", url: `/canvases/${retryCanvasId}/coverage` });
+      assert.equal(afterRetryCoverage.statusCode, 200, afterRetryCoverage.payload);
+      const afterRetryBody = afterRetryCoverage.json() as {
+        items: unknown[];
+        summary: { total: number; tested: number; blocked: number };
+      };
+      assert.equal(afterRetryBody.items.length, 0);
+      assert.equal(afterRetryBody.summary.total, 0);
+      assert.equal(afterRetryBody.summary.tested, 0);
+      assert.equal(afterRetryBody.summary.blocked, 0);
+
+      const [remainingCount] = await sql`SELECT count(*)::int AS n FROM canvas_coverage_items WHERE canvas_id = ${retryCanvasId}`;
+      assert.equal(remainingCount?.n, 0);
+
+      const [unrelatedAfterRetry] = await sql<{
+        item_key: string;
+        status: string;
+        evidence_fact_id: string | null;
+        source_job_id: string | null;
+        last_job_id: string | null;
+      }[]>`
+        SELECT item_key, status, evidence_fact_id::text, source_job_id::text, last_job_id::text
+        FROM canvas_coverage_items
+        WHERE canvas_id = ${unrelatedCanvasId}`;
+      assert.deepEqual(unrelatedAfterRetry, {
+        item_key: "GET /api/unrelated",
+        status: "tested",
+        evidence_fact_id: unrelatedFactId,
+        source_job_id: unrelatedJobId,
+        last_job_id: unrelatedJobId,
+      });
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});

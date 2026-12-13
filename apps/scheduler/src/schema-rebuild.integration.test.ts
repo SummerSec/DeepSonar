@@ -409,4 +409,9 @@ if (testDatabaseUrl) {
       await admin.end();
     }
   });
+
+  test("#1579 非空 schema 89 → 90 受控重建保留历史数据并建立 canvas_coverage_items", async () => {
+    const { runCoverageSchema89To90RebuildFixture } = await import("./schema-rebuild-coverage-fixture.js");
+    await runCoverageSchema89To90RebuildFixture(testDatabaseUrl);
+  });
 }
