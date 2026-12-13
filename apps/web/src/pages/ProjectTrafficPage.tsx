@@ -65,7 +65,7 @@ export function ProjectTrafficPage() {
         <div>
           <h1 className="text-[16px] font-medium text-zinc-100">项目网络流量证据</h1>
           <p className="mt-0.5 text-[12px] text-zinc-500">
-            汇总本项目下全部任务的授权可见流量；仅登记审计范围不会自动开启 TLS 解密。
+            汇总本项目下全部任务的授权可见流量；默认开启流量审计与 TLS 解密（仅在允许出网时生效），可按项目随时关闭。
           </p>
         </div>
         {policy && (
