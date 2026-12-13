@@ -23,11 +23,6 @@
       "maxLines": 1921,
       "issue": "#544"
     },
-    "apps/web/src/CanvasView.tsx": {
-      "class": "web",
-      "maxLines": 1671,
-      "issue": "#544"
-    },
     "apps/web/src/pages/RuntimeImagesPage.tsx": {
       "class": "web",
       "maxLines": 1656,

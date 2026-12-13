@@ -2,7 +2,20 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const source = readFileSync(new URL("./CanvasView.tsx", import.meta.url), "utf8");
+const source = [
+  "./CanvasView.tsx",
+  "./canvas/canvas-filter.ts",
+  "./canvas/canvas-projection.ts",
+  "./canvas/CanvasFilterPanel.tsx",
+  "./canvas/CanvasLedgerStack.tsx",
+  "./canvas/CanvasMiniMap.tsx",
+  "./canvas/CanvasViewportController.tsx",
+  "./canvas/useCanvasExportImage.ts",
+  "./canvas/useCanvasLayout.ts",
+  "./canvas/useCanvasSync.ts",
+]
+  .map((rel) => readFileSync(new URL(rel, import.meta.url), "utf8"))
+  .join("\n");
 
 test("画布只为活跃目标和计划中的广播显示流动信号，保留原始路径与静态模式", () => {
   const edge = readFileSync(new URL("./orthogonal-edge.tsx", import.meta.url), "utf8");

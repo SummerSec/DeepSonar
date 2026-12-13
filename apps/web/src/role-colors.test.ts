@@ -31,7 +31,7 @@ test("edge style keeps exact dash patterns and independent animation speeds", ()
 });
 
 test("canvas edges use the source node color for stroke and marker, with SVG legend patterns", () => {
-  const canvasSource = readFileSync(new URL("./CanvasView.tsx", import.meta.url), "utf8");
+  const canvasSource = readFileSync(new URL("./canvas/canvas-projection.ts", import.meta.url), "utf8");
   const canvasLegendSource = readFileSync(new URL("./CanvasLegend.tsx", import.meta.url), "utf8");
   assert.match(canvasSource, /stroke: sourceColor/);
   assert.match(canvasSource, /markerEnd:\s*\{[^}]*color: sourceColor/s);
