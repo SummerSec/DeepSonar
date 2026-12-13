@@ -83,7 +83,7 @@ test("#1554 Magpie routing groups sort first and display routing-group labels", 
     ["group/daily-coding", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],
   );
   assert.equal(providerDisplayLabel(sampleCred()), "Magpie 网关 v0.9.4");
-  assert.deepEqual(compatibleClisForCredentialView(sampleCred()), ["claude-code", "pi", "dsh"]);
+  assert.deepEqual(compatibleClisForCredentialView(sampleCred()), ["pi", "dsh"]);
 });
 
 test("#1554 CredentialConfigEditor renders Magpie-first gateway UX with routing group picker and collapsible advanced section", () => {
@@ -178,7 +178,7 @@ test("legacy helper projections remain consistent", () => {
     credential_project_id: null,
     credential_project_name: null,
   }, null), /Magpie · 全局/);
-  assert.match(roleModelLabel({ agent_cli: "claude-code", model: "group/daily-coding" }, null), /group\/daily-coding/);
+  assert.match(roleModelLabel({ agent_cli: "pi", model: "group/daily-coding" }, null), /group\/daily-coding/);
 });
 
 test("#914 deletion reference navigation links only the visible projects and both reference fields", async () => {

@@ -1165,12 +1165,12 @@ export interface ProjectSettings {
   finding_protocol: FindingProtocolConfig | null;
   effective_finding_protocol: EffectiveFindingProtocol;
   /** 项目启用的 Agent CLI 白名单（组合积木）。 */
-  enabled_agent_clis: Array<"claude-code" | "pi" | "dsh">;
+  enabled_agent_clis: Array<"pi" | "dsh">;
   /** 项目启用的 Provider Credential 白名单。 */
   enabled_credential_ids: string[];
   credential_ids_configured: boolean;
   /** Hub 省略时的软缺省 CLI。 */
-  default_agent_cli: "claude-code" | "pi" | "dsh" | null;
+  default_agent_cli: "pi" | "dsh" | null;
   /** Hub 省略时的软缺省 Provider。 */
   default_credential_id: string | null;
   default_model_ref: string | null;
@@ -1305,7 +1305,7 @@ export interface BindableRoleConfig {
   role_ui_color?: string | null;
   project_id: string | null;
   project_name: string | null;
-  agent_cli?: "claude-code" | "pi" | "dsh" | null;
+  agent_cli?: "pi" | "dsh" | null;
   dsh_task_mode: "standard" | "ptc";
   model?: string | null;
   context_window_tokens: number | null;
@@ -1704,7 +1704,7 @@ export interface RuntimeKnobOverride {
 }
 
 export type RoleConfigInput = {
-  agent_cli?: "claude-code" | "pi" | "dsh" | null;
+  agent_cli?: "pi" | "dsh" | null;
   dsh_task_mode?: "standard" | "ptc";
   model?: string | null;
   /** #570：关闭凭据模型目录 fail-closed（alias 直通） */
@@ -1737,7 +1737,7 @@ export interface RoleConfigView {
   id: string;
   role_id: string;
   project_id: string | null;
-  agent_cli?: "claude-code" | "pi" | "dsh" | null;
+  agent_cli?: "pi" | "dsh" | null;
   dsh_task_mode: "standard" | "ptc";
   model?: string | null;
   allow_model_catalog_passthrough?: boolean;
@@ -2751,9 +2751,9 @@ export const api = {
     body: {
       rules?: Record<string, unknown>;
       finding_protocol?: FindingProtocolConfig | null;
-      enabled_agent_clis?: Array<"claude-code" | "pi" | "dsh">;
+      enabled_agent_clis?: Array<"pi" | "dsh">;
       enabled_credential_ids?: string[];
-      default_agent_cli?: "claude-code" | "pi" | "dsh" | null;
+      default_agent_cli?: "pi" | "dsh" | null;
       default_credential_id?: string | null;
       default_model_ref?: string | null;
       fallback_model_refs?: string[];

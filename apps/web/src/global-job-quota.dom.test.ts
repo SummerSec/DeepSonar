@@ -75,8 +75,8 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
     effective_finding_protocol: { mode: "fixed", default_profile: "security", allowed_profiles: ["security"],
       scoring: { default_standard: "CVSS", default_version: "3.1", accepted_versions: ["3.1"], require_scoring_for_profiles: [] },
       display_name: "Security", source: "global" },
-    enabled_agent_clis: ["claude-code"], enabled_credential_ids: [], credential_ids_configured: false,
-    default_agent_cli: "claude-code", default_credential_id: null, default_model_ref: null,
+    enabled_agent_clis: ["pi"], enabled_credential_ids: [], credential_ids_configured: false,
+    default_agent_cli: "pi", default_credential_id: null, default_model_ref: null,
     fallback_model_refs: [], allow_model_catalog_passthrough: false };
     api.patchSettings = async (_id, body) => {
       projectWrites.push(body.rules);
@@ -141,7 +141,7 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
     // request through its declared record type after the asynchronous save.
     const mainWrite: Record<string, unknown> = writes.at(-1)!;
     assert.equal(mainWrite.allowEgress, false);
-    assert.deepEqual(mainWrite.maxConcurrentByAgentCli, { "claude-code": 2 });
+    assert.deepEqual(mainWrite.maxConcurrentByAgentCli, { pi: 2 });
     assert.equal(Object.hasOwn(writes.at(-1)!, "maxGlobalJobs"), false, "main save does not persist quota effective values");
   } finally {
     await act(async () => root.unmount());

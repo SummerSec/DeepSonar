@@ -622,7 +622,7 @@ export function ProviderAccountFlow({
                             {clis.map((cli) => (
                               <span key={cli} className="inline-flex items-center gap-1">
                                 <CliIcon cli={cli} />
-                                <span>{cli === "claude-code" ? "Claude Code" : cli === "pi" ? "Pi" : "DSH"}</span>
+                                <span>{cli === "pi" ? "Pi" : "DSH"}</span>
                               </span>
                             ))}
                           </span>

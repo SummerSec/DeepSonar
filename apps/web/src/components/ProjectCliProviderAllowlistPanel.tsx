@@ -13,7 +13,7 @@ import { compatibleClisForCredentialView, modelIds, providerDisplayLabel } from 
 import { ProjectDefaultModelSelect } from "./ProjectDefaultModelSelect";
 import { CliIcon } from "./CliBadge";
 
-const AGENT_CLIS = ["claude-code", "pi", "dsh"] as const;
+const AGENT_CLIS = ["pi", "dsh"] as const;
 type AgentCli = (typeof AGENT_CLIS)[number];
 
 /**
@@ -80,7 +80,7 @@ export function ProjectCliProviderAllowlistPanel({
   onSaved: (settings?: ProjectSettings) => void;
 }) {
   const { message, kind, flash, clear } = useOperationFeedback(projectId);
-  const [clis, setClis] = useState<AgentCli[]>(enabledAgentClis.length ? enabledAgentClis : ["claude-code"]);
+  const [clis, setClis] = useState<AgentCli[]>(enabledAgentClis.length ? enabledAgentClis : ["pi"]);
   const [credIds, setCredIds] = useState<string[]>(enabledCredentialIds);
   const [credentialSelectionChanged, setCredentialSelectionChanged] = useState(false);
   const [selectedDefaultCredentialId, setSelectedDefaultCredentialId] = useState(defaultCredentialId);
@@ -111,7 +111,7 @@ export function ProjectCliProviderAllowlistPanel({
   }, [projectId]);
 
   const resetDraft = () => {
-    setClis(enabledAgentClis.length ? enabledAgentClis : ["claude-code"]);
+    setClis(enabledAgentClis.length ? enabledAgentClis : ["pi"]);
     setCredIds(enabledCredentialIds);
     setCredentialSelectionChanged(false);
     setSelectedDefaultCredentialId(defaultCredentialId);

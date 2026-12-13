@@ -71,7 +71,7 @@ const PROVIDER_MODES: ReadonlyArray<{
   badge?: string;
   baseUrlPlaceholder: string;
   secretPlaceholder: string;
-  compatibleClis: readonly ("claude-code" | "pi" | "dsh")[];
+  compatibleClis: readonly ("pi" | "dsh")[];
   hint: string;
 }> = [
   {
@@ -80,16 +80,16 @@ const PROVIDER_MODES: ReadonlyArray<{
     badge: "Magpie 推荐",
     baseUrlPlaceholder: "http://127.0.0.1:3425",
     secretPlaceholder: "magpie-deepsonar 或 Magpie Gateway Key",
-    compatibleClis: ["claude-code", "pi", "dsh"],
-    hint: "填一次网关地址与密钥，Claude Code、Pi 与 DSH 全部共用，自动适配路径（含 /v1 去重）。",
+    compatibleClis: ["pi", "dsh"],
+    hint: "填一次网关地址与密钥，Pi 与 DSH 全部共用，自动适配路径（含 /v1 去重）。",
   },
   {
     value: "anthropic",
     label: "Anthropic 直连",
     baseUrlPlaceholder: "https://api.anthropic.com",
     secretPlaceholder: "sk-ant-...",
-    compatibleClis: ["claude-code", "pi", "dsh"],
-    hint: "Anthropic Messages 协议，兼容 Claude Code、Pi 与 DSH。",
+    compatibleClis: ["pi", "dsh"],
+    hint: "Anthropic Messages 协议，兼容 Pi 与 DSH。",
   },
   {
     value: "openai",
@@ -275,7 +275,7 @@ export function CredentialConfigEditor({
           {activeMode.compatibleClis.map((cli) => (
             <span key={cli} className="provider-badge-pill is-muted">
               <CliIcon cli={cli} />
-              <span>{cli === "claude-code" ? "Claude Code" : cli === "pi" ? "Pi" : "DSH"}</span>
+              <span>{cli === "pi" ? "Pi" : "DSH"}</span>
             </span>
           ))}
         </div>

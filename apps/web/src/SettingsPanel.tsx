@@ -373,7 +373,7 @@ export function SettingsPanel({
     </div>
   );
 
-  const setCliLimit = (cli: "claude-code" | "pi" | "dsh", raw: string) => {
+  const setCliLimit = (cli: "pi" | "dsh", raw: string) => {
     setRules((current) => {
       if (!current) return current;
       const next = { ...(current.maxConcurrentByAgentCli ?? {}) };
@@ -682,7 +682,7 @@ export function SettingsPanel({
                   credentialLoadState={projectSettingsLoad?.projectId !== projectId ? "loading"
                     : projectSettingsLoad.status !== "loaded" ? projectSettingsLoad.status
                     : credentialLoad?.projectId === projectId ? credentialLoad.status : "loading"}
-                  enabledAgentClis={settings?.enabled_agent_clis ?? ["claude-code"]}
+                  enabledAgentClis={settings?.enabled_agent_clis ?? ["pi"]}
                   enabledCredentialIds={settings?.enabled_credential_ids ?? []}
                   credentialIdsConfigured={settings?.credential_ids_configured ?? false}
                   defaultCredentialId={settings?.default_credential_id ?? null}
@@ -708,8 +708,8 @@ export function SettingsPanel({
                   </div>
                 </div>
                 <div className="px-4 py-4">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    {(["claude-code", "pi", "dsh"] as const).map((cli) => (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {(["pi", "dsh"] as const).map((cli) => (
                       <div key={cli}>
                         <label className={labelCls}>{cli}</label>
                         <input

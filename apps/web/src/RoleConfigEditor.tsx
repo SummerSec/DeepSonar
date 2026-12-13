@@ -408,7 +408,7 @@ export function RoleConfigEditor({
             <div className="space-y-3">
               <label className={labelCls}>跨 CLI 候选的全局偏好</label>
               <SearchableSelect value={form.agent_cli} onChange={(agent_cli) => setForm({ ...form, agent_cli })}
-                options={[{ value: "claude-code", label: "Claude Code" }, { value: "pi", label: "Pi" }, { value: "dsh", label: "DSH" }]}
+                options={[{ value: "pi", label: "Pi" }, { value: "dsh", label: "DSH" }]}
                 optionIcon={cli => <CliIcon cli={cli} />} placeholder="未指定（由可用凭据决定）" ariaLabel="全局 CLI 偏好" clearable />
               <label className={labelCls}>全局模型偏好</label>
               <input className={inputCls} value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })}

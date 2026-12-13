@@ -3,9 +3,9 @@ import { isCurrentAgentCli, type CurrentAgentCli } from "@deepsonar/shared-types
 import { extractModelsFromSettingsClient, type AgentCli } from "./credential-config-settings";
 
 export const CLI_LABEL: Record<string, string> = {
-  "claude-code": "Claude Code",
   pi: "Pi Coding Agent",
   dsh: "DeepSeek Harness",
+  "claude-code": "Claude Code（已停用）",
   "open-code": "OpenCode（已停用）",
   codex: "Codex（已停用）",
 };
@@ -66,15 +66,13 @@ export function compatibleClisForCredentialView(
   }
   if (isCurrentAgentCli(credential.agent_cli)) return [credential.agent_cli];
   if (credential.agent_cli && !isCurrentAgentCli(credential.agent_cli)) return [];
-  if (credential.provider === "gateway" || credential.provider === "anthropic") {
-    return ["claude-code", "pi", "dsh"];
+  if (credential.provider === "gateway" || credential.provider === "anthropic" || credential.provider === "openai") {
+    return ["pi", "dsh"];
   }
-  if (credential.provider === "openai") return ["pi", "dsh"];
   return [];
 }
 
 export const AGENT_CLI_OPTIONS: ReadonlyArray<{ value: AgentCli; label: string }> = [
-  { value: "claude-code", label: "claude-code（Claude Code）" },
   { value: "pi", label: "pi（Pi Coding Agent）" },
   { value: "dsh", label: "dsh（DeepSeek Harness）" },
 ];
@@ -198,7 +196,7 @@ export function rawModelCatalog(credential: ProviderCredential | null): string[]
 }
 
 export function asRoleCli(agentCli: string): AgentCli {
-  return (["claude-code", "pi", "dsh", "codex", "open-code"].includes(agentCli) ? agentCli : "claude-code") as AgentCli;
+  return (["pi", "dsh", "claude-code", "codex", "open-code"].includes(agentCli) ? agentCli : "pi") as AgentCli;
 }
 
 export function filterEligibleRoleConfigs(
