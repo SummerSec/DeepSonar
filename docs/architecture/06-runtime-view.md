@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-13
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -401,3 +401,8 @@ Management API 的[单条效果结清接口](../../deploy/README.md#管理-api-�
 普通平台暂停仍允许入队；[维护升级](adr/0008-maintenance-candidate-upgrade.md)额外引入数据库身份隔离，按「只读核验 → 暂停/排空 → 旧身份 `NOLOGIN` 与会话清退 → 验证备份 → 候选重建 → preparing 服务与节点验证 → 激活」推进，不得以中止 Job 伪造排空。目标 preparing 状态关闭业务 HTTP/WebSocket 与后台任务，世代或版本不匹配时保持关闭，以数据库隔离保证旧节点无法写入。
 
 中断续做读取固定目标 journal，重复步骤前核对实际回执；激活前失败回源并保持暂停，激活成功或结果不明时禁止自动回切旧数据。维护状态机、宿主/受管 SSH 与显式恢复领取均已实现；schema 61 → 62 的 16 项 Compose 场景与独立知识后台停写场景已通过并清理，历史基线与隔离环境见[升级演练](../../deploy/UPGRADE_REHEARSAL.md)（不等同于 Windows Docker 全流程、断电或真实模型验证）。
+
+### 覆盖前沿收口与乐观锁联动（#1579）
+
+- **行锁状态迁移与跨画布校验**：工作角色通过受治理 Control API `upsert_coverage_items` 在当前 Canvas 登记与推进暴露面分母；Scheduler 按排序后的 `item_key` 逐条 `SELECT ... FOR UPDATE` 校验合法状态迁移并核对 `evidence_fact_id` 属于当前 Canvas 的 Fact 节点，同事务记录 `coverage` 语义事件。`verify` / `report` 系统角色禁止写入覆盖前沿。
+- **收口门与乐观锁**：仅当用户 CAS 锁定的 `PlanObjective.completion.convergence_mode === "coverage"` 且预算未耗尽时，`evaluateAnalysisCompleteGate` 在存在 `untested` / `in_progress` 条目时附加 `coverage_frontier_incomplete` 阻断并向 Hub 返回有界五态汇总 `RepairFeedback`；`reachability`（默认）不触发覆盖门阻断。`canvas_coverage_items` 关键列纳入 `hub_decision_revision` 摘要。覆盖前沿仅作辅助规划与收口视图，绝不替代 `goal_review` 与独立 `Verify` 硬门。

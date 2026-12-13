@@ -474,6 +474,14 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 - **代码入口**：[human messages](../../apps/scheduler/src/domains/canvas/human-messages.ts)、[schema](../../database/schema.sql)、[Web message tests](../../apps/web/src/human-messages.test.ts)。
 - **验证证据**：`pnpm ci:unit:canvas-facts`、`pnpm ci:unit:web-facts`、`pnpm ci:integration:canvas-facts`；`pnpm ci:integration:recovery` 的真实 HTTP 回复/忽略 → 领取/新 owner → Gateway → 完成，以及阻塞无写入回归。
 
+### FR-CANVAS-005 覆盖前沿定列骨架、Plan v2 收敛模式与带前提负向 Fact
+
+- **规范要求**：Canvas 必须以定列骨架表持久化显式覆盖前沿（`canvas_coverage_items`），支持规范唯一键、五态合法行锁迁移、跨画布防越权引用与服务端分页筛选；`Plan v2` / `CompletionPolicy` 必须支持用户 CAS 锁定的 `convergence_mode`（默认 `reachability` 零额外负担，`coverage` 模式下未清零且预算未耗尽时阻断 Hub 提前完成）；`emit_fact` 必须支持可选严格字段 `preconditions` 并在 Artifact 与图投影中透传未测维度。覆盖前沿不得绕过 `goal_review` 与独立 `Verify` 硬门。
+- **决策来源**：[ADR 0029](adr/0029-coverage-frontier-and-convergence-mode.md)（#1578 / #1579）。
+- **实现状态**：as-built（工程实现）；真实模型召回率收益在独立基准实测前保持 `unknown`。
+- **代码入口**：[Coverage model](../../apps/scheduler/src/domains/coverage-frontier/model.ts)、[Coverage store](../../apps/scheduler/src/domains/coverage-frontier/store.ts)、[Close gate](../../apps/scheduler/src/domains/hub-orchestration/close-gate.ts)、[Shared coverage schemas](../../packages/shared-types/src/coverage.ts)。
+- **验证证据**：`pnpm ci:unit:canvas-facts`、`pnpm ci:integration:canvas-facts`、`pnpm ci:unit:plan-protocol`、`pnpm ci:unit:migrations`。
+
 ### FR-ART-001 Artifact 作为内部写入真相
 
 - **规范要求**：`emit_fact`/`emit_finding` 必须先写入版本化 Artifact，再投影 Canvas Fact/Finding；Artifact 必须包含 kind、schema_version、claims、evidence、relations 和 provenance，不能只保存 maker 文本。

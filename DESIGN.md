@@ -226,7 +226,7 @@ Task Report / Finding Report / SARIF 导出 / 人工处置
 
 ### 6.2 Research
 
-- **假设循环与已知性（#579 / #581）**：`research.hypothesis_loop` v1 支持正向论据、替代解释、保护条件、反例与父命题派生；「未找到反证」≠ `confirmed`。known issue 在 pinned revision 仍受影响时不得自动降级；覆盖率须有可解释分母。
+- **假设循环与已知性（#579 / #581 / #1579）**：`research.hypothesis_loop` v1 支持正向论据、替代解释、保护条件、反例与父命题派生；「未找到反证」≠ `confirmed`。known issue 在 pinned revision 仍受影响时不得自动降级；覆盖率须有可解释分母（#1579 已落地 `canvas_coverage_items` 定列骨架、`CompletionPolicy.convergence_mode` 默认 `reachability` / 显式 `coverage` 收口门、受治理 `list_coverage_frontier` / `upsert_coverage_items` 与 `GET /canvases/:id/coverage`，以及带 `preconditions` 前提边界的负向 `Fact`；覆盖前沿只作规划与收口辅助视图，不替代 `goal_review` 与 `Verify` 硬门，真实模型召回率收益保持 `unknown`）。
 - **项目级聚类（#1294 / #1318）**：同项目跨 Canvas 的重复 Finding 共用 canonical anchor，原始 Finding 与证据保留。画布接口 `GET /canvases/:id/finding-research` 只投影本画布成员引用的组。相似度保留 CJK 文本，按相邻双字切分（单字保留）。标题和摘要无共同词元时，同文件、同类别也不得单独触发合并。
 - **只读辅助层**：`dedupe_reason` 和相对 `priority_score` 用于研究排序，不改 severity、`verify_status` 或报告收敛。写失败须显式记录并用 savepoint 隔离，不回滚主 Finding/Report 写入。
 
