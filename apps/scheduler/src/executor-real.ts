@@ -574,7 +574,7 @@ export function instructionDocument(input: {
 - 平台不会预设 '/workspace/src'、'task.json' 或代码仓库；只有实际存在于工作区和本轮 prompt 中的数据可用。
 - '/workspace/.deepsonar/runtime-manifest.json' 是本 Job 的非敏感运行清单，列出角色类别、出网冻结值、环境变量名、动态模块名、Provider 配置文件路径和动态系统工具。
 - 画布、Finding、角色配置和项目规则由调度器从数据库读取；Worker 不得也无法直接读取数据库。
-- 运行期间若同一画布出现其他 Worker 新提交的 Fact/Finding，平台会向本会话追加“DeepSonar 画布增量通知”消息；它是新的任务数据，不会改变本文件、角色、网络或工具权限。
+- 运行期间若同一画布出现其他 Worker 新提交的 Fact/Finding，平台会向本会话追加“DeepSonar 画布增量通知”消息；它是新的任务数据，不会改变本文件、角色、网络或工具权限。注意核对消息中的 source_role：不同角色（例如 explore）提交的资产或入口事实是可接手深挖的新线索，不代表你的审计或验证职责已由对方覆盖。
 
 ## 可用能力与接口
 
