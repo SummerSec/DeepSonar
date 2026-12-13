@@ -277,6 +277,19 @@ export function mapOpenSandboxNetworkPolicy(
 export const OPENSANDBOX_TRAFFIC_AUDIT_META = "deepsonar.traffic_audit";
 export const OPENSANDBOX_TRAFFIC_DECRYPT_META = "deepsonar.traffic_decrypt";
 
+/**
+ * OpenSandbox 1.3.0 validates metadata values with Kubernetes label-value syntax:
+ * <= 63 chars, alphanumeric start/end, only `[A-Za-z0-9._-]`.
+ */
+export function sanitizeOpenSandboxMetadataLabelValue(raw: string): string | undefined {
+  const sanitized = raw
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "")
+    .slice(0, 63)
+    .replace(/[^A-Za-z0-9]+$/g, "");
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
 export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jobId" | "attemptId" | "network" | "trafficAudit">): {
   env: Record<string, string>;
   metadata: Record<string, string>;
@@ -291,8 +304,10 @@ export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jo
     [OPENSANDBOX_TRAFFIC_AUDIT_META]: "enabled",
     [OPENSANDBOX_TRAFFIC_DECRYPT_META]: decrypt ? "true" : "false",
   };
-  if (cfg.agentInstanceId) metadata["deepsonar.agent_instance"] = cfg.agentInstanceId;
-  if (cfg.agentRole) metadata["deepsonar.agent_role"] = cfg.agentRole;
+  const instanceLabel = cfg.agentInstanceId ? sanitizeOpenSandboxMetadataLabelValue(cfg.agentInstanceId) : undefined;
+  const roleLabel = cfg.agentRole ? sanitizeOpenSandboxMetadataLabelValue(cfg.agentRole) : undefined;
+  if (instanceLabel) metadata["deepsonar.agent_instance"] = instanceLabel;
+  if (roleLabel) metadata["deepsonar.agent_role"] = roleLabel;
   const env: Record<string, string> = {
     DEEPSONAR_TRAFFIC_AUDIT_ENABLED: "1",
     DEEPSONAR_TRAFFIC_AUDIT_JOB_ID: input.jobId,
