@@ -34,6 +34,7 @@ const NOW = "2026-11-30T12:00:00.000Z";
 const PROJECT_ID = "proj-browser-canvas";
 const CANVAS_ID = "canvas-browser-regression";
 const BUDGET_CANVAS_ID = "canvas-budget-regression";
+const CLUSTER_CANVAS_ID = "canvas-cluster-protection-regression";
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -214,20 +215,26 @@ function makeBudgetRegressionGraph() {
     });
     edges.push({ id: `e-root-${intentId}`, from_node_id: "b-root", to_node_id: intentId, edge_type: "child" });
   }
+  const mixedKinds = ["fact", "finding", "note"];
   for (let i = 0; i < 28; i += 1) {
     const factId = `b-fact-${i}`;
     const parentId = `b-intent-${i % 3}`;
+    const slotInParent = Math.floor(i / 3);
+    // 每父节点按 fact(4) / finding(4) / note(2) 分配，保证单类数量 <= 4，纯粹验证预算截断与展开收起。
+    const nodeType = slotInParent < 4 ? mixedKinds[0] : slotInParent < 8 ? mixedKinds[1] : mixedKinds[2];
     nodes.push({
       id: factId,
-      node_type: "fact",
-      title: `Shallow Fact ${i}`,
-      body_json: { description: `Fact ${i}` },
+      node_type: nodeType,
+      title: `Shallow Node ${i}`,
+      body_json: nodeType === "finding"
+        ? { severity: "low", verify_status: "confirmed" }
+        : { description: `Node ${i}` },
       x: 640,
       y: i * 60,
       w: 240,
       h: 120,
       status: "done",
-      verification_status: "unverified",
+      verification_status: nodeType === "fact" ? "unverified" : null,
       job_id: null,
       updated_at: NOW,
     });
@@ -251,6 +258,170 @@ function makeBudgetRegressionGraph() {
     });
     edges.push({ id: `e-b-fact-0-${deepId}`, from_node_id: "b-fact-0", to_node_id: deepId, edge_type: "produces" });
   }
+  return { nodes, edges };
+}
+
+function makeClusterProtectionGraph() {
+  const nodes = [
+    {
+      id: "c-root",
+      node_type: "root",
+      title: "Cluster Protection Root",
+      body_json: { summary: "Verify truncated cluster protection" },
+      x: 40,
+      y: 120,
+      w: 240,
+      h: 120,
+      status: "running",
+      verification_status: null,
+      job_id: null,
+      updated_at: NOW,
+    },
+    {
+      id: "c-hub",
+      node_type: "job",
+      title: "Primary Hub",
+      body_json: { type: "hub_reason" },
+      x: 320,
+      y: 80,
+      w: 240,
+      h: 120,
+      status: "running",
+      verification_status: null,
+      job_id: "job-c-hub",
+      updated_at: NOW,
+    },
+    {
+      id: "c-filler-parent-a",
+      node_type: "job",
+      title: "Side Branch A",
+      body_json: { type: "hub_reason" },
+      x: 320,
+      y: 360,
+      w: 240,
+      h: 120,
+      status: "running",
+      verification_status: null,
+      job_id: "job-c-side-a",
+      updated_at: NOW,
+    },
+    {
+      id: "c-filler-parent-b",
+      node_type: "job",
+      title: "Side Branch B",
+      body_json: { type: "hub_reason" },
+      x: 320,
+      y: 620,
+      w: 240,
+      h: 120,
+      status: "running",
+      verification_status: null,
+      job_id: "job-c-side-b",
+      updated_at: NOW,
+    },
+  ];
+  const edges = [
+    { id: "ce-root-hub", from_node_id: "c-root", to_node_id: "c-hub", edge_type: "child" },
+    { id: "ce-root-side-a", from_node_id: "c-root", to_node_id: "c-filler-parent-a", edge_type: "child" },
+    { id: "ce-root-side-b", from_node_id: "c-root", to_node_id: "c-filler-parent-b", edge_type: "child" },
+  ];
+
+  // c-hub 下 8 个已完成 intent（depth=3，全部落在初始 24 节点预算内）：
+  // - c-intent-0 有位于截断线外(depth=4) 的 critical finding -> 不得折拢
+  // - c-intent-1 有位于截断线外(depth=4) 的 needs_human finding -> 不得折拢
+  // - c-intent-2 拥有被截断父节点共享的 depth=4 后代 -> 不得折拢
+  // - c-intent-3..7（5 个安全低风险独占分支 > 4）-> 正常折拢为 cluster:c-hub:intent
+  for (let i = 0; i < 8; i += 1) {
+    const id = `c-intent-${i}`;
+    nodes.push({
+      id,
+      node_type: "intent",
+      title: `Audit Intent ${i}`,
+      body_json: { role_type: "web_audit" },
+      x: 640,
+      y: i * 90,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: null,
+      job_id: `job-c-intent-${i}`,
+      updated_at: NOW,
+    });
+    edges.push({ id: `ce-hub-${id}`, from_node_id: "c-hub", to_node_id: id, edge_type: "child" });
+  }
+
+  // 额外 20 个 depth=3 填充节点（超过默认 24 预算，触发真实预算截断；末节点 c-filler-19 落于截断线外）。
+  for (let i = 0; i < 20; i += 1) {
+    const id = `c-filler-${i}`;
+    const parentId = i < 10 ? "c-filler-parent-a" : "c-filler-parent-b";
+    nodes.push({
+      id,
+      node_type: "fact",
+      title: `Background Fact ${i}`,
+      body_json: { description: `Filler ${i}` },
+      x: 640,
+      y: 780 + i * 50,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: "unverified",
+      job_id: null,
+      updated_at: NOW,
+    });
+    edges.push({ id: `ce-${parentId}-${id}`, from_node_id: parentId, to_node_id: id, edge_type: "produces" });
+  }
+
+  // depth=4 受保护后代与共享后代（全部处于默认深度与预算截断线之外）
+  nodes.push(
+    {
+      id: "c-hidden-crit",
+      node_type: "finding",
+      title: "Hidden Critical RCE",
+      body_json: { severity: "critical", verify_status: "pending" },
+      x: 960,
+      y: 40,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: null,
+      job_id: null,
+      updated_at: NOW,
+    },
+    {
+      id: "c-hidden-nh",
+      node_type: "finding",
+      title: "Hidden Needs Human",
+      body_json: { severity: "low", verify_status: "needs_human" },
+      x: 960,
+      y: 160,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: null,
+      job_id: null,
+      updated_at: NOW,
+    },
+    {
+      id: "c-shared-desc",
+      node_type: "fact",
+      title: "Shared Cross-Branch Fact",
+      body_json: { description: "Shared with truncated c-filler-19" },
+      x: 960,
+      y: 280,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: "unverified",
+      job_id: null,
+      updated_at: NOW,
+    },
+  );
+  edges.push(
+    { id: "ce-intent-0-crit", from_node_id: "c-intent-0", to_node_id: "c-hidden-crit", edge_type: "produces" },
+    { id: "ce-intent-1-nh", from_node_id: "c-intent-1", to_node_id: "c-hidden-nh", edge_type: "produces" },
+    { id: "ce-intent-2-shared", from_node_id: "c-intent-2", to_node_id: "c-shared-desc", edge_type: "produces" },
+    { id: "ce-filler-19-shared", from_node_id: "c-filler-19", to_node_id: "c-shared-desc", edge_type: "produces" },
+  );
   return { nodes, edges };
 }
 
@@ -392,6 +563,82 @@ function startHarnessServer(state) {
       }
       if (apiPath === `/projects/${PROJECT_ID}/reports`) {
         return sendJson(res, 200, { project_id: PROJECT_ID, tasks: [] });
+      }
+      if (apiPath === `/canvases/${CLUSTER_CANVAS_ID}/summary`) {
+        const graph = makeClusterProtectionGraph();
+        return sendJson(res, 200, {
+          canvas_id: CLUSTER_CANVAS_ID,
+          revision: "1",
+          floor_revision: "0",
+          projection: "L0",
+          watermark: NOW,
+          live: true,
+          canvas: {
+            id: CLUSTER_CANVAS_ID,
+            title: "Cluster Protection Regression Task",
+            project_id: PROJECT_ID,
+            target_json: { intent: { title: "Cluster Protection", content: "Truncated budget must not hide risky paths" } },
+            change_revision: "1",
+            change_floor_revision: "0",
+            active_count: 3,
+            execution_active_count: 3,
+            pending_count: 0,
+            job_count: 8,
+            started_at: NOW,
+            ended_at: null,
+            root_status: "running",
+            report_status: null,
+          },
+          nodes: graph.nodes,
+          edges: graph.edges,
+          convergence: { hub_paused: false, auto_stopped: false },
+        });
+      }
+      if (apiPath === `/canvases/${CLUSTER_CANVAS_ID}/delta`) {
+        return sendJson(res, 200, {
+          canvas_id: CLUSTER_CANVAS_ID,
+          since: reqUrl.searchParams.get("since") ?? "0",
+          upper_revision: "1",
+          floor_revision: "0",
+          upsert_nodes: [],
+          delete_node_ids: [],
+          upsert_edges: [],
+          delete_edge_ids: [],
+          upsert_meta: [],
+          active_count: 3,
+          execution_active_count: 3,
+          pending_count: 0,
+          job_count: 8,
+          started_at: NOW,
+          ended_at: null,
+          root_status: "running",
+          report_status: null,
+          projection: "L0_DELTA",
+          live: true,
+        });
+      }
+      if (apiPath === `/canvases/${CLUSTER_CANVAS_ID}/messages` || apiPath === `/canvases/${CLUSTER_CANVAS_ID}/broadcasts`) {
+        return sendJson(res, 200, { canvas_id: CLUSTER_CANVAS_ID, items: [], total: 0, truncated: false });
+      }
+      if (apiPath === `/canvases/${CLUSTER_CANVAS_ID}/facts`) {
+        return sendJson(res, 200, emptyPage());
+      }
+      if (apiPath === `/canvases/${CLUSTER_CANVAS_ID}/facts/summary`) {
+        return sendJson(res, 200, {
+          canvas_id: CLUSTER_CANVAS_ID,
+          total: 21,
+          verification_status: [],
+          conflict_count: 0,
+          latest_updated_at: NOW,
+        });
+      }
+      if (apiPath === `/canvases/${CLUSTER_CANVAS_ID}/convergence`) {
+        return sendJson(res, 200, {
+          canvas_id: CLUSTER_CANVAS_ID,
+          convergence: { hub_paused: false, auto_stopped: false },
+          minVerifySeverity: "high",
+          careSeverities: ["critical", "high"],
+        });
       }
       if (apiPath === `/canvases/${BUDGET_CANVAS_ID}/summary`) {
         const graph = makeBudgetRegressionGraph();
@@ -1188,6 +1435,48 @@ async function run() {
       { timeoutMs: 8000, label: "explicit reveal-more renders all 32 depth<=3 nodes" },
     );
     console.log("[canvas-browser] Scenario 3 passed: repeated expand/collapse restores exact 24-node set, explicit reveal-more reaches 32");
+
+    // -------------------------------------------------------------------------
+    // Scenario 4: Default budget truncation + semantic clustering protection —
+    // branches leading to truncated critical / needs_human / shared descendants
+    // must remain directly visible outside the cluster card.
+    // -------------------------------------------------------------------------
+    await cdp.send("Page.navigate", {
+      url: `${baseUrl}/projects/${PROJECT_ID}/tasks/${CLUSTER_CANVAS_ID}?tab=canvas`,
+    });
+
+    const clusterSnap = await waitFor(
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const ids = Array.from(document.querySelectorAll('.react-flow__node')).map((el) => el.getAttribute('data-id')).filter(Boolean);
+          const toggleText = document.querySelector('button.canvas-filter-toggle')?.textContent || '';
+          return ids.includes('cluster:c-hub:intent') ? { ids, toggleText } : null;
+        })()`);
+        return snap;
+      },
+      { timeoutMs: 12000, label: "cluster projection under truncated default budget" },
+    );
+    assert.match(
+      clusterSnap.toggleText,
+      /可继续加载/,
+      `Scenario 4 must trigger default budget truncation (toggle text: ${clusterSnap.toggleText})`,
+    );
+    assert.equal(clusterSnap.ids.includes("c-intent-0"), true, "branch with hidden critical child must stay outside cluster");
+    assert.equal(clusterSnap.ids.includes("c-intent-1"), true, "branch with hidden needs_human child must stay outside cluster");
+    assert.equal(clusterSnap.ids.includes("c-intent-2"), true, "branch sharing a child with truncated parent must stay outside cluster");
+    assert.equal(clusterSnap.ids.includes("c-intent-3"), false, "safe low-priority sibling c-intent-3 must be folded in cluster");
+
+    // Clicking the cluster card reveals the 5 safe folded siblings.
+    await cdp.evaluate(`document.querySelector('.react-flow__node[data-id="cluster:c-hub:intent"]')?.click()`);
+    await waitFor(
+      async () =>
+        cdp.evaluate(`(() => {
+          const ids = Array.from(document.querySelectorAll('.react-flow__node')).map((el) => el.getAttribute('data-id'));
+          return ids.includes('c-intent-3') && ids.includes('c-intent-7') && !ids.includes('cluster:c-hub:intent');
+        })()`),
+      { timeoutMs: 8000, label: "clicking cluster card expands safe folded siblings" },
+    );
+    console.log("[canvas-browser] Scenario 4 passed: truncated budget preserves critical/needs_human/shared branches outside clusters");
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));
