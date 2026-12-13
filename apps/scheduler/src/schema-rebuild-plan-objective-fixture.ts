@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
-import { PlanAuditRecordV2, PlanV2 } from "@deepsonar/shared-types";
+import { PlanAuditRecordV2, SubmitPlanPayload } from "@deepsonar/shared-types";
 import { config } from "./config.js";
 import { ControlInputError } from "./control-input.js";
 import { planObjectiveReadHandle } from "./graph.js";
@@ -66,32 +66,48 @@ function makeLegacyObjective(input: {
   };
 }
 
-function makeV2Plan(objective: ReturnType<typeof makeLegacyObjective>, rootNodeId: string) {
-  return PlanV2.parse({
-    v: 2,
-    objective_id: objective.objective_id,
-    objective_revision: objective.revision,
-    route_revision: "1",
-    goal: objective.goal,
-    assumptions: [],
-    tasks: [{
-      id: "collect",
-      title: "Collect retained evidence",
-      role: "explore",
-      description: "Execute bounded legacy collection step and retain output",
-      prompt: "Read only the authorized legacy Canvas scope and retain verifiable evidence bytes.",
-      from: [rootNodeId],
-      depends_on: [],
-      inputs: [],
-      expected_outputs: ["retained output"],
-    }],
-    completion: objective.completion,
-    budget: objective.budget,
-    open_questions: [],
+function makeV2PlanSubmission(
+  objective: ReturnType<typeof makeLegacyObjective>,
+  planJobId: string,
+  rootNodeId: string,
+) {
+  return SubmitPlanPayload.parse({
+    plan: {
+      v: 2,
+      objective_id: objective.objective_id,
+      objective_revision: objective.revision,
+      route_revision: "1",
+      goal: objective.goal,
+      assumptions: [],
+      tasks: [{
+        id: "collect",
+        title: "Collect retained evidence",
+        role: "explore",
+        description: "Execute bounded legacy collection step and retain output",
+        prompt: "Read only the authorized legacy Canvas scope and retain verifiable evidence bytes.",
+        from: [rootNodeId],
+        depends_on: [],
+        inputs: [],
+        expected_outputs: ["retained output"],
+      }],
+      completion: objective.completion,
+      budget: objective.budget,
+      open_questions: [],
+    },
+    revision: {
+      v: 2,
+      kind: "execution_route",
+      plan_job_id: planJobId,
+      objective_id: objective.objective_id,
+      expected_objective_revision: objective.revision,
+      expected_route_revision: "0",
+      expected_plan_sha256: null,
+      rationale: "Seed legacy pre-v91 execution route",
+    },
   });
 }
 
-function makeV2PlanAudit(plan: ReturnType<typeof makeV2Plan>) {
+function makeV2PlanAudit(plan: ReturnType<typeof makeV2PlanSubmission>["plan"]) {
   return PlanAuditRecordV2.parse({
     v: 2,
     source: "submit_plan",
@@ -147,7 +163,8 @@ async function runSingleBaselineDrill(
       goal: "Collect legacy evidence and wait for operator attestation",
       description: "Require explicit operator attestation before closing legacy task",
     });
-    const unattestedPlan = makeV2Plan(unattestedLegacyObj, unattestedRoot);
+    const unattestedSubmission = makeV2PlanSubmission(unattestedLegacyObj, unattestedHub, unattestedRoot);
+    const unattestedPlan = unattestedSubmission.plan;
     const unattestedTarget = {
       ...unattestedBaseTarget,
       plan_objective: unattestedLegacyObj,
@@ -177,7 +194,7 @@ async function runSingleBaselineDrill(
           plan_input_sha256: unattestedLegacyObj.input_sha256,
         } as never)})`;
     await db`INSERT INTO events (job_id, event_id, job_seq, type, payload_json)
-      VALUES (${unattestedHub}, ${randomUUID()}, 1, 'plan', ${db.json({ plan: unattestedPlan } as never)})`;
+      VALUES (${unattestedHub}, ${randomUUID()}, 1, 'plan', ${db.json(unattestedSubmission as never)})`;
     await db`INSERT INTO audit_logs (project_id, actor_type, actor_id, action, resource_type, resource_id, after_json, result)
       VALUES (${projectId}, 'user', 'legacy-operator', 'task.plan_objective.update', 'canvas', ${unattestedCanvas},
         ${db.json({ plan_objective: unattestedLegacyObj } as never)}, 'ok')`;
@@ -203,7 +220,8 @@ async function runSingleBaselineDrill(
       goal: "Preserve existing operator attestation across upgrade",
       description: "Existing operator attestation must remain valid after schema 91 rebuild",
     });
-    const attestedPlan = makeV2Plan(attestedLegacyObj, attestedRoot);
+    const attestedSubmission = makeV2PlanSubmission(attestedLegacyObj, attestedHub, attestedRoot);
+    const attestedPlan = attestedSubmission.plan;
     const attestedTarget = {
       ...attestedBaseTarget,
       plan_objective: attestedLegacyObj,
@@ -249,7 +267,7 @@ async function runSingleBaselineDrill(
       VALUES (${attestedAttempt}, ${attestedWorker}, 1, 'succeeded', 'terminal')`;
     await db`INSERT INTO events (job_id, attempt_id, event_id, job_seq, type, payload_json)
       VALUES
-        (${attestedHub}, NULL, ${randomUUID()}, 1, 'plan', ${db.json({ plan: attestedPlan } as never)}),
+        (${attestedHub}, NULL, ${randomUUID()}, 1, 'plan', ${db.json(attestedSubmission as never)}),
         (${attestedWorker}, ${attestedAttempt}, ${attestedEventId}, 1, 'fact', '{}'::jsonb)`;
     await db`INSERT INTO artifacts (id, project_id, canvas_id, job_id, node_id, artifact_key, kind, source_event_id, source_operation)
       VALUES (${attestedArtifact}, ${projectId}, ${attestedCanvas}, ${attestedWorker}, ${attestedFact}, ${`legacy/${attestedFact}`}, 'fact', ${attestedEventId}, 'emit_fact')`;
