@@ -76,6 +76,7 @@ export function wireProtocolToRouteStyle(
 export function resolveCredentialSelectableModels(input: {
   provider: string;
   agentCli?: string | null;
+  effectiveAgentCli?: CurrentAgentCli | null;
   publicMetadata?: unknown;
   settingsConfig?: unknown;
   modelCatalog?: unknown;
@@ -86,8 +87,9 @@ export function resolveCredentialSelectableModels(input: {
   const enabledModels = Array.isArray(meta.enabled_models)
     ? meta.enabled_models.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
     : [];
-  const discoveredModels = normalizeModelCatalog(input.modelCatalog);
   const pinnedCli = typeof input.agentCli === "string" && input.agentCli.trim() ? input.agentCli.trim() : null;
+  const effectiveCli = input.effectiveAgentCli ?? (isCurrentAgentCli(pinnedCli) ? pinnedCli : null);
+  const discoveredModels = normalizeModelCatalog(input.modelCatalog, { agentCli: effectiveCli });
   const settingsModels = extractModelsFromSettings(input.settingsConfig, pinnedCli);
 
   const out: string[] = [];
@@ -208,6 +210,7 @@ export function synthesizeCliSettingsForCredential(input: {
   const selectableModels = resolveCredentialSelectableModels({
     provider: input.provider,
     agentCli: null,
+    effectiveAgentCli: input.agentCli,
     publicMetadata: input.publicMetadata,
     settingsConfig: input.settingsConfig,
     modelCatalog: input.modelCatalog,

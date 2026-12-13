@@ -142,6 +142,7 @@ function modelMatches(
   const ids = resolveCredentialSelectableModels({
     provider: row.provider,
     agentCli: row.agent_cli,
+    effectiveAgentCli: effectiveCli,
     publicMetadata: row.public_metadata_json,
     settingsConfig: row.settings_config_json,
     modelCatalog: row.model_catalog_json,
@@ -310,6 +311,7 @@ export async function resolveProviderCredentialForJob(
           resolveCredentialSelectableModels({
             provider: row.provider,
             agentCli: row.agent_cli,
+            effectiveAgentCli: resolveCliForRow(row) ?? undefined,
             publicMetadata: row.public_metadata_json,
             settingsConfig: row.settings_config_json,
             modelCatalog: row.model_catalog_json,

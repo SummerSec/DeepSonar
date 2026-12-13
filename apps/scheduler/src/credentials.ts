@@ -420,15 +420,21 @@ export function normalizePersistedModelDescriptorRow(value: unknown): unknown {
   return changed ? { ...record, compatible_agent_clis: filtered } : value;
 }
 
-export function normalizeModelCatalog(input: unknown): string[] {
+export function normalizeModelCatalog(
+  input: unknown,
+  options?: { agentCli?: CurrentAgentCli | null },
+): string[] {
   if (!Array.isArray(input)) return [];
+  const targetCli = options?.agentCli ?? null;
   const output: string[] = [];
   for (const value of input) {
     const normalized = typeof value === "string" ? null : normalizePersistedModelDescriptorRow(value);
     const descriptor = normalized === null ? null : ModelDescriptor.safeParse(normalized);
     const id = typeof value === "string"
       ? value
-      : descriptor?.success && descriptor.data.compatible_agent_clis.length > 0
+      : descriptor?.success
+        && descriptor.data.compatible_agent_clis.length > 0
+        && (!targetCli || descriptor.data.compatible_agent_clis.includes(targetCli))
         ? descriptor.data.model_id
         : null;
     if (id === null) continue;
