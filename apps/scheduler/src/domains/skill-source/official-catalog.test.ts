@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { moduleDigest, parseOfficialCatalog, type OfficialCatalog } from "./official-catalog.js";
+import {
+  DEEPSONAR_SKILLS_SOURCE_ID,
+  OFFICIAL_SKILL_SOURCE_ID,
+  isOfficialSkillSource,
+  moduleDigest,
+  parseOfficialCatalog,
+  type OfficialCatalog,
+} from "./official-catalog.js";
+import {
+  normalizeSkillSourceAutoUpdate,
+  shouldAutoCheckSkillSource,
+  shouldAutoPublishSkillSourceUpdate,
+} from "./auto-update.js";
+import { skillSourceMetadata } from "./metadata.js";
 
 const bundled = (): OfficialCatalog =>
   JSON.parse(readFileSync(new URL("../../../../../agent-harness/official-skill-catalog.json", import.meta.url), "utf8")) as OfficialCatalog;
@@ -92,4 +105,51 @@ test("#1478 摘要编码不接受字段边界混用：自由文本里的 NUL 不
   assert.equal(result.ok, false);
   if (result.ok) return;
   assert.equal(result.reason, "module_digest_mismatch");
+});
+
+test("#1569 内置官方目录与 DeepSonar-Skills.git 身份解耦，三态自动更新策略符合 Magpie 边界", () => {
+  const builtin = {
+    id: OFFICIAL_SKILL_SOURCE_ID,
+    repo_url: "https://github.com/SummerSec/DeepSonar.git",
+    branch: "main",
+    trust_status: "trusted",
+    enabled: true,
+    auto_update: "default",
+  };
+  const skillsRepo = {
+    id: DEEPSONAR_SKILLS_SOURCE_ID,
+    repo_url: "https://github.com/SummerSec/DeepSonar-Skills.git",
+    branch: "main",
+    trust_status: "trusted",
+    enabled: true,
+    auto_update: "on",
+  };
+  const thirdParty = {
+    id: "33333333-3333-4333-8333-333333333333",
+    repo_url: "https://github.com/example/custom-skills.git",
+    branch: "main",
+    trust_status: "trusted",
+    enabled: true,
+    auto_update: "default",
+  };
+
+  assert.equal(isOfficialSkillSource(builtin), true);
+  assert.equal(isOfficialSkillSource(skillsRepo), false);
+  assert.equal(shouldAutoPublishSkillSourceUpdate(builtin), true);
+  assert.equal(shouldAutoPublishSkillSourceUpdate({ ...builtin, auto_update: "off" }), false);
+  assert.equal(shouldAutoCheckSkillSource({ ...builtin, auto_update: "off" }), false);
+
+  assert.equal(shouldAutoPublishSkillSourceUpdate(skillsRepo), true);
+  assert.equal(shouldAutoCheckSkillSource(skillsRepo), true);
+  assert.equal(shouldAutoPublishSkillSourceUpdate({ ...skillsRepo, trust_status: "quarantined" }), false);
+  assert.equal(shouldAutoPublishSkillSourceUpdate({ ...skillsRepo, enabled: false }), false);
+
+  assert.equal(shouldAutoPublishSkillSourceUpdate(thirdParty), false);
+  assert.equal(shouldAutoPublishSkillSourceUpdate({ ...thirdParty, auto_update: "on" }), true);
+  assert.equal(normalizeSkillSourceAutoUpdate("invalid"), "default");
+
+  const meta = skillSourceMetadata(skillsRepo);
+  assert.equal(meta.official, false);
+  assert.equal(meta.auto_update, "on");
+  assert.equal(meta.effective_auto_update, true);
 });
