@@ -56,13 +56,25 @@ export function resolveEdgeZoomBoostTargets(
   return root && root !== pane ? [root, pane] : [pane];
 }
 
+const lastAppliedBoost = new WeakMap<StyleTarget, number>();
+const BOOST_WRITE_EPSILON = 0.04;
+
 export function applyEdgeZoomBoostVar(
   pane: StyleTarget | null | undefined,
   zoom: number,
 ): number {
   const boost = edgeZoomBoost(zoom);
+  const targets = resolveEdgeZoomBoostTargets(pane);
   const stroke = `calc(${TOPOLOGY_STROKE_PX}px * ${boost})`;
-  for (const target of resolveEdgeZoomBoostTargets(pane)) {
+  for (const target of targets) {
+    const previous = lastAppliedBoost.get(target);
+    if (
+      previous !== undefined &&
+      ((boost === 1 && previous === 1) || Math.abs(boost - previous) < BOOST_WRITE_EPSILON)
+    ) {
+      continue;
+    }
+    lastAppliedBoost.set(target, boost);
     target.style.setProperty(EDGE_ZOOM_BOOST_CSS_VAR, String(boost));
     target.style.setProperty(XY_EDGE_STROKE_WIDTH_CSS_VAR, stroke);
   }

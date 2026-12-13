@@ -2,6 +2,19 @@ import { useCallback, useState, type RefObject } from "react";
 import { getNodesBounds, getViewportForBounds, type Node } from "@xyflow/react";
 import { toPng } from "html-to-image";
 
+const MAX_EXPORT_EDGE_PX = 4096;
+
+export function computeExportPixelRatio(
+  imageWidth: number,
+  imageHeight: number,
+  devicePixelRatio = 1,
+): number {
+  const maxDim = Math.max(imageWidth, imageHeight, 1);
+  const desired = Math.min(2, Math.max(1, Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1));
+  const bounded = MAX_EXPORT_EDGE_PX / maxDim;
+  return Math.max(1, Math.min(desired, bounded));
+}
+
 export function useCanvasExportImage({
   canvasId,
   canvasRootRef,
@@ -26,14 +39,19 @@ export function useCanvasExportImage({
     setExportImageError(null);
     try {
       const bounds = getNodesBounds(visibleNodes);
-      const imageWidth = Math.min(4096, Math.max(1600, Math.ceil(bounds.width + 240)));
-      const imageHeight = Math.min(4096, Math.max(900, Math.ceil(bounds.height + 240)));
+      const imageWidth = Math.min(MAX_EXPORT_EDGE_PX, Math.max(1600, Math.ceil(bounds.width + 240)));
+      const imageHeight = Math.min(MAX_EXPORT_EDGE_PX, Math.max(900, Math.ceil(bounds.height + 240)));
       const exportViewport = getViewportForBounds(bounds, imageWidth, imageHeight, 0.2, 1.5, 0.08);
+      const pixelRatio = computeExportPixelRatio(
+        imageWidth,
+        imageHeight,
+        typeof window !== "undefined" ? window.devicePixelRatio : 1,
+      );
       const dataUrl = await toPng(viewport, {
         backgroundColor: getComputedStyle(flow).backgroundColor || "#080a0b",
         cacheBust: true,
         height: imageHeight,
-        pixelRatio: 1,
+        pixelRatio,
         style: {
           height: `${imageHeight}px`,
           transform: `translate(${exportViewport.x}px, ${exportViewport.y}px) scale(${exportViewport.zoom})`,
