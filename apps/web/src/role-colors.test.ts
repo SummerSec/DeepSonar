@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { cachedArrowMarker } from "./canvas/canvas-projection";
 import { EDGE_STYLE } from "./edge-style";
 import { nodeDisplayColor, SEMANTIC_STYLE } from "./nodes";
 
@@ -34,7 +35,8 @@ test("canvas edges use the source node color for stroke and marker, with SVG leg
   const canvasSource = readFileSync(new URL("./canvas/canvas-projection.ts", import.meta.url), "utf8");
   const canvasLegendSource = readFileSync(new URL("./CanvasLegend.tsx", import.meta.url), "utf8");
   assert.match(canvasSource, /stroke: sourceColor/);
-  assert.match(canvasSource, /markerEnd:\s*\{[^}]*color: sourceColor/s);
+  assert.match(canvasSource, /markerEnd:\s*cachedArrowMarker\(sourceColor,\s*14\)/);
+  assert.deepEqual(cachedArrowMarker("#38bdf8", 14), { type: "arrowclosed", width: 14, height: 14, color: "#38bdf8" });
   assert.match(canvasSource, /strokeDasharray: boostedDashCss\(st\.dash\)/);
   assert.match(canvasLegendSource, /<svg[^>]*>\s*<line[\s\S]*strokeDasharray=\{it\.dash \|\| undefined\}/);
   assert.match(canvasLegendSource, /EDGE_STYLE\.reviewed_by\.dash/);

@@ -1,3 +1,4 @@
+import { memo, type CSSProperties, type ReactNode } from "react";
 import { Handle, Position, type NodeProps, type Node } from "@xyflow/react";
 import {
   ArrowDownLeft,
@@ -13,10 +14,10 @@ import {
   Target,
   UserCircle,
 } from "@phosphor-icons/react";
-import type { CSSProperties, ReactNode } from "react";
 import { ROLE_UI_COLOR_PATTERN } from "@deepsonar/shared-types";
 import type { CanvasNode } from "./api";
 import type { BroadcastNodeStats } from "./canvas-broadcasts";
+import { useCanvasNodeActions } from "./canvas/canvas-node-context";
 import { Agent, Evidence, Finding, Report } from "./components/BusinessIcons";
 import { STATUS_LABEL } from "./ui";
 import { SEVERITY_COLOR, STATUS_COLOR, VERIFICATION_META } from "./semantics";
@@ -134,7 +135,8 @@ function broadcastStatsTitle(stats: BroadcastNodeStats, direction: "发出" | "�
 
 const closeoutStatus: Record<string, string> = { suggestions_available: "有建议", no_new: "无新增", not_submitted: "未提交" };
 
-function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
+const BaseNode = memo(function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
+  const actions = useCanvasNodeActions();
   const n = data.canvas;
   const semantic = semanticNodeKind(n);
   const style = SEMANTIC_STYLE[semantic];
@@ -184,7 +186,7 @@ function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
 
   return (
     <div
-      className={`deepsonar-node deepsonar-node--${semantic}${isLive ? " deepsonar-node--live" : ""} w-full overflow-hidden rounded-[16px] ${typeBorder}`}
+      className={`deepsonar-node deepsonar-node--${semantic}${isLive ? " deepsonar-node--live" : ""} relative w-full overflow-hidden rounded-[16px] ${typeBorder}`}
       style={{
         "--deepsonar-node-color": displayColor,
         border: `1.5px solid color-mix(in srgb, ${displayColor} 55%, transparent)`,
@@ -330,8 +332,14 @@ function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
                 onClick={(e) => {
                   e.stopPropagation();
                   e.preventDefault();
-                  if (isExpanded) data.onCollapseNode?.();
-                  else data.onExpandNode?.();
+                  if (isExpanded) {
+                    if (actions) actions.collapseNode(n.id);
+                    else data.onCollapseNode?.();
+                  } else if (actions) {
+                    actions.expandNode(n.id);
+                  } else {
+                    data.onExpandNode?.();
+                  }
                 }}
                 onMouseDown={(e) => e.stopPropagation()}
                 aria-expanded={isExpanded}
@@ -353,7 +361,8 @@ function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
                   onClick={(e) => {
                     e.stopPropagation();
                     e.preventDefault();
-                    data.onRevealMoreChildren?.();
+                    if (actions) actions.revealMoreChildren(n.id);
+                    else data.onRevealMoreChildren?.();
                   }}
                   onMouseDown={(e) => e.stopPropagation()}
                 >
@@ -368,7 +377,7 @@ function BaseNode({ data }: NodeProps<DEEPSONARNode>) {
       <Handle type="source" position={Position.Right} isConnectable={false} />
     </div>
   );
-}
+});
 
 // 每种 node_type 一个组件（§3.2 固定节点类型 + §8.3 图语义节点 + §8.4 报告节点）
 export const nodeTypes = {
