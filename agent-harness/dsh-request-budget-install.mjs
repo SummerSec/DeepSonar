@@ -56,7 +56,6 @@ if (budgetSdk.name !== '@earendil-works/pi-ai' || !${JSON.stringify(SDK_VERSIONS
   const output = root + '/lib/deepsonar-index.js';
   await writeFile(root + '/lib/deepsonar-request-budget.mjs', helper);
   await writeFile(resolve(installRoot, 'node_modules/@deepseek-ai/dsh-credentials/deepsonar-job-credentials.mjs'), privateArtifacts.DSH_PRIVATE_CREDENTIALS_SOURCE);
-  await writeFile(resolve(installRoot, 'deepsonar-claude-key.mjs'), privateArtifacts.CLAUDE_PRIVATE_KEY_HELPER_SOURCE);
   await writeFile(resolve(installRoot, 'deepsonar-private-reader.mjs'), privateArtifacts.PRIVATE_CREDENTIAL_READER_SOURCE);
   await writeFile(output, patched);
   await writeFile(root + '/lib/deepsonar-request-budget.manifest.json', JSON.stringify({ version: 1, vendorVersion: manifest.version, vendorSha256: expected, artifactSha256: hash(patched), helperSha256: hash(helper), sdkVersion: sdk.version }, null, 2) + '\n');

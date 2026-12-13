@@ -515,7 +515,7 @@ jobs:
       - name: Locked native SDK and DSH CLI budget regression (synthetic upstream only)
         run: pnpm ci:integration:request-budget-sdk
       # 复用上一步通过 npm ci 安装的固定 CLI 字节。
-      - name: Pi and Claude Code read-only native PTY checkpoint
+      - name: Pi read-only native PTY checkpoint
         env:
           DEEPSONAR_NATIVE_PTY_CWD: /workspace
         run: |

@@ -322,7 +322,6 @@ const acceptanceJobs = {
     "node agent-harness/reverse-native-smoke.mjs",
     "pnpm ci:integration:rea-job",
   ],
-  "claude-budget-acceptance": ["pnpm ci:integration:claude-request-budget"],
   "pi-om-acceptance": [
     "Prepare immutable loopback image for OM Job creation",
     "pnpm ci:integration:om-provider-headers",
@@ -362,12 +361,12 @@ for (const [name, acceptanceMarkers] of Object.entries(acceptanceJobs)) {
 
 test("native acceptance summary requires every planned matrix to succeed", () => {
   const job = reverseJob("reverse-runtime-acceptance");
-  assert.match(job, /needs: \[plan, reverse-runtime-images, claude-budget-acceptance, pi-om-acceptance\]/);
+  assert.match(job, /needs: \[plan, reverse-runtime-images, pi-om-acceptance\]/);
   assert.match(job, /if: always\(\) && \(needs\.plan\.result != 'success' \|\| needs\.plan\.outputs\.mode == 'ready-full'\)/);
   assert.doesNotMatch(job, /continue-on-error:/);
   for (const [variable, dependency] of [
     ["PLAN", "plan"], ["REVERSE", "reverse-runtime-images"],
-    ["CLAUDE", "claude-budget-acceptance"], ["PI_OM", "pi-om-acceptance"],
+    ["PI_OM", "pi-om-acceptance"],
   ]) {
     assert.ok(job.includes(`${variable}_RESULT: ` + "${{ needs." + dependency + ".result }}"));
   }
@@ -375,7 +374,7 @@ test("native acceptance summary requires every planned matrix to succeed", () =>
   // every matrix, and an unplanned suite that ran is still a failure.
   assert.ok(job.includes("PLANNED_SUITES: " + "${{ needs.plan.outputs.reverse_suites }}"));
   assert.ok(job.includes('[ "$PLAN_RESULT" = success ]'));
-  for (const suite of ["reverse", "claude", "pi-om"]) {
+  for (const suite of ["reverse", "pi-om"]) {
     assert.ok(job.includes(`$(planned ${suite})`), `the summary must gate ${suite} on the plan`);
   }
   assert.match(job, /ran even though the run plan skipped it/);

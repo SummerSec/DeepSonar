@@ -11,7 +11,7 @@ fail_check() {
   exit 1
 }
 
-for command_name in clang clang++ lld llvm-symbolizer afl-fuzz afl-clang-fast d8 v8_json_libfuzzer objdump readelf jq node claude; do
+for command_name in clang clang++ lld llvm-symbolizer afl-fuzz afl-clang-fast d8 v8_json_libfuzzer objdump readelf jq node pi; do
   command -v "$command_name" >/dev/null 2>&1 || fail_check "缺少命令 $command_name"
 done
 

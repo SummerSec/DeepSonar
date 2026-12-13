@@ -23,7 +23,7 @@ if [[ $# -eq 2 ]]; then
   require_hdc=1
 fi
 
-required_commands=(git git-lfs repo python3 cmake ninja ccache node claude)
+required_commands=(git git-lfs repo python3 cmake ninja ccache node pi)
 if (( require_hdc )); then
   required_commands+=(hdc)
 fi
@@ -41,7 +41,7 @@ cmake --version >/dev/null
 ninja --version >/dev/null
 ccache --version >/dev/null
 node --version >/dev/null
-claude --version >/dev/null
+pi --version >/dev/null
 if (( require_hdc )); then
   hdc_version="$(hdc version 2>&1 || true)"
   hdc_verbose="$(hdc -v 2>&1 || true)"

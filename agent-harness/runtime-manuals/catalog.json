@@ -536,53 +536,6 @@
         },
         {
           "image_key": "deepsonar-base",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
-        },
-        {
-          "image_key": "deepsonar-base",
           "id": "pi-coding-agent",
           "kind": "tool",
           "agent_visible": true,
@@ -2197,8 +2150,8 @@
           ]
         }
       ],
-      "entry_count": 58,
-      "agent_visible_entry_count": 15,
+      "entry_count": 57,
+      "agent_visible_entry_count": 14,
       "implementation_only_entry_count": 43
     },
     {
@@ -2715,53 +2668,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-audit",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-audit",
@@ -4478,8 +4384,8 @@
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         }
       ],
-      "entry_count": 60,
-      "agent_visible_entry_count": 17,
+      "entry_count": 59,
+      "agent_visible_entry_count": 16,
       "implementation_only_entry_count": 43
     },
     {
@@ -5557,50 +5463,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-kali-minimal",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/kali-minimal-runtime.json#/npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime.",
-          "selection_basis": "Use the CLI selected in the frozen job snapshot.",
-          "prerequisites": [
-            "Read the frozen job image manifest and work under the job workspace."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-kali-minimal",
@@ -7629,8 +7491,8 @@
           "verification_note": "Package is declared in the runtime manifest and has no standalone Agent command."
         }
       ],
-      "entry_count": 80,
-      "agent_visible_entry_count": 37,
+      "entry_count": 79,
+      "agent_visible_entry_count": 36,
       "implementation_only_entry_count": 43
     },
     {
@@ -8143,53 +8005,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-chrome-test",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-chrome-test",
@@ -10061,8 +9876,8 @@
           ]
         }
       ],
-      "entry_count": 64,
-      "agent_visible_entry_count": 20,
+      "entry_count": 63,
+      "agent_visible_entry_count": 19,
       "implementation_only_entry_count": 44
     },
     {
@@ -10572,53 +10387,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-chrome-audit",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-chrome-audit",
@@ -12495,8 +12263,8 @@
           "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
         }
       ],
-      "entry_count": 64,
-      "agent_visible_entry_count": 21,
+      "entry_count": 63,
+      "agent_visible_entry_count": 20,
       "implementation_only_entry_count": 43
     },
     {
@@ -13009,53 +12777,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-chrome-fuzz",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-chrome-fuzz",
@@ -15217,8 +14938,8 @@
           "verification_note": "Dockerfile uses it in the builder stage only."
         }
       ],
-      "entry_count": 71,
-      "agent_visible_entry_count": 26,
+      "entry_count": 70,
+      "agent_visible_entry_count": 25,
       "implementation_only_entry_count": 45
     },
     {
@@ -15731,53 +15452,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-openharmony-test",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-openharmony-test",
@@ -18017,8 +17691,8 @@
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         }
       ],
-      "entry_count": 72,
-      "agent_visible_entry_count": 29,
+      "entry_count": 71,
+      "agent_visible_entry_count": 28,
       "implementation_only_entry_count": 43
     },
     {
@@ -18531,53 +18205,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-openharmony-audit",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-openharmony-audit",
@@ -21080,8 +20707,8 @@
           "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
         }
       ],
-      "entry_count": 78,
-      "agent_visible_entry_count": 35,
+      "entry_count": 77,
+      "agent_visible_entry_count": 34,
       "implementation_only_entry_count": 43
     },
     {
@@ -21594,53 +21221,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-openharmony-fuzz",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-openharmony-fuzz",
@@ -24120,8 +23700,8 @@
           "verification_note": "Wrapper source was reviewed; no Docker image was built or executed by this catalog generation."
         }
       ],
-      "entry_count": 77,
-      "agent_visible_entry_count": 34,
+      "entry_count": 76,
+      "agent_visible_entry_count": 33,
       "implementation_only_entry_count": 43
     },
     {
@@ -24639,53 +24219,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-mobile",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-mobile",
@@ -27927,8 +27460,8 @@
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         }
       ],
-      "entry_count": 94,
-      "agent_visible_entry_count": 50,
+      "entry_count": 93,
+      "agent_visible_entry_count": 49,
       "implementation_only_entry_count": 44
     },
     {
@@ -28439,53 +27972,6 @@
           "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
           "verification_status": "source_declared_unexecuted",
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
-        },
-        {
-          "image_key": "deepsonar-reverse",
-          "id": "claude-code",
-          "kind": "tool",
-          "agent_visible": true,
-          "implementation_only": false,
-          "version": "2.1.312",
-          "version_source": "agent-harness/runtime-images.json#npm.@anthropic-ai/claude-code",
-          "commands": [
-            "claude"
-          ],
-          "usage_scenario": "Run the declared Claude Code Agent runtime within the Scheduler-controlled job.",
-          "selection_basis": "Use the CLI selected in the job snapshot; the CLI is an Agent runtime, not an audit result generator.",
-          "prerequisites": [
-            "Use a frozen job workspace.",
-            "Check the command version before relying on output."
-          ],
-          "minimal_invocation": "claude --version",
-          "common_parameters": [
-            "--version",
-            "working directory",
-            "job runtime options"
-          ],
-          "output_interpretation": "Treat stdout/stderr and exit code as observations. A successful process does not prove a security conclusion by itself.",
-          "failure_handling": {
-            "normal_empty": "A successful command with no match, no rows, or no device is an empty observation; save it as empty and do not turn it into a failure.",
-            "model_correctable": "For an invalid path, option, format, or query, read stderr, correct the input, and retry with a new command and recorded revision.",
-            "transient_retryable": "For a busy process, temporary network error, or service startup race, retain logs and retry within the job budget after checking for duplicate side effects.",
-            "missing_condition": "If a required file, device, authorization, service, network permission, or architecture is absent, record inconclusive/needs_human with the missing condition.",
-            "permanent": "For unsupported input, corrupt artifacts, an unavailable binary, or an unrecoverable exit, stop and record permanent_failure with stderr and the exact command."
-          },
-          "composition_flow": "Save the raw output, normalize only with a documented transformation, then pass the artifact to the next tool or verifier.",
-          "evidence_retention": [
-            "Exact command and arguments",
-            "image key and digest",
-            "tool version",
-            "stdout/stderr",
-            "exit code",
-            "input and output hashes"
-          ],
-          "version_limits_side_effects_cleanup": "Version is bound to the image manifest. Use a workspace-local output directory, bound resources, and remove temporary files after evidence is retained.",
-          "verification_status": "source_declared_unexecuted",
-          "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image.",
-          "covers": [
-            "@anthropic-ai/claude-code"
-          ]
         },
         {
           "image_key": "deepsonar-reverse",
@@ -30283,15 +29769,15 @@
           "verification_note": "Entry is derived from the pinned source manifest; this catalog run did not build or execute the image."
         }
       ],
-      "entry_count": 62,
-      "agent_visible_entry_count": 19,
+      "entry_count": 61,
+      "agent_visible_entry_count": 18,
       "implementation_only_entry_count": 43
     }
   ],
   "totals": {
     "image_count": 11,
-    "entry_count": 780,
-    "agent_visible_entry_count": 303,
+    "entry_count": 769,
+    "agent_visible_entry_count": 292,
     "implementation_only_entry_count": 477
   }
 }

@@ -18,8 +18,6 @@ FROM ${JDK17_IMAGE} AS jdk17
 FROM ${BASE_IMAGE} AS runtime-rootfs
 
 ARG KALI_MIRROR=https://kali.download/kali
-ARG CLAUDE_CODE_VERSION=2.1.312
-ARG CLAUDE_CODE_INTEGRITY=sha512-/gx8byG8VOm4YoNuT5tal/Ov5Z5oydJzZkmHCJcBFLbNGGpyYDbKA/CNdB+iIKwcLQC8pVwBoj6Dt7H3L2J5bw==
 ARG PI_CODING_AGENT_VERSION=1.6.1
 ARG PI_CODING_AGENT_INTEGRITY=sha512-+VSb95N4PB+G7TLceg7wkbJT31BEeIBnUT9500g9a1rOsCx78CUw1YFGtLcRhS6jj8pdfm0fFwrakrMLu6lVAQ==
 ARG DSH_VERSION=0.2.2-rc.1
@@ -73,7 +71,6 @@ COPY agent-harness/dsh-request-budget-install.mjs /opt/deepsonar/dsh-request-bud
 COPY packages/runtime-sandbox/src/dsh-request-budget.ts packages/runtime-sandbox/src/pi-main-request-budget.ts packages/runtime-sandbox/src/model-retry-policy.ts packages/runtime-sandbox/src/private-credential-reader.ts /opt/deepsonar/request-budget-source/
 
 RUN set -eu; \
-  test "$(npm view @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} dist.integrity)" = "$CLAUDE_CODE_INTEGRITY"; \
   test "$(npm view @earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION} dist.integrity)" = "$PI_CODING_AGENT_INTEGRITY"; \
   test "$(node -e 'const p=require("/opt/deepsonar/dsh/package-lock.json").packages["node_modules/@deepseek-ai/dsh"]; process.stdout.write(p?.version ?? "")')" = "$DSH_VERSION"; \
   test "$(node -e 'const p=require("/opt/deepsonar/dsh/package-lock.json").packages["node_modules/@deepseek-ai/dsh"]; process.stdout.write(p?.integrity ?? "")')" = "$DSH_INTEGRITY"; \
@@ -81,7 +78,6 @@ RUN set -eu; \
   npm ci --omit=dev --ignore-scripts --no-audit --no-fund; \
   node /opt/deepsonar/dsh-request-budget-install.mjs /opt/deepsonar/dsh /opt/deepsonar/request-budget-source; \
   npm install -g --omit=dev --no-audit --no-fund \
-    @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
     @earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION}; \
   test -x node_modules/@deepseek-ai/dsh/lib/bin.js; \
   ln -sf /opt/deepsonar/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js /usr/local/bin/dsh; \

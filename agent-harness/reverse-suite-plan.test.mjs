@@ -46,13 +46,12 @@ test("docs and draft tiers skip the heavy suites", () => {
 });
 
 test("each suite is hit by its own inputs and only its own", () => {
-  assert.deepEqual(plan({ paths: ["agent-harness/run-claude-budget-isolated.mjs"] }).suites, ["claude"]);
   assert.deepEqual(plan({ paths: ["apps/scheduler/src/gateway-provider-headers.integration.test.ts"] }).suites, ["pi-om"]);
   assert.deepEqual(plan({ paths: ["agent-harness/rea-runtime/loop.ts"] }).suites, ["reverse"]);
   assert.deepEqual(plan({ paths: ["skills/deepsonar-rea-cli/SKILL.md"] }).suites, ["reverse"]);
   assert.deepEqual(
-    plan({ paths: ["agent-harness/run-claude-budget-isolated.mjs", "agent-harness/rea-runtime/loop.ts"] }).suites,
-    ["reverse", "claude"],
+    plan({ paths: ["apps/scheduler/src/gateway-provider-headers.integration.test.ts", "agent-harness/rea-runtime/loop.ts"] }).suites,
+    ["reverse", "pi-om"],
   );
 });
 
@@ -95,7 +94,7 @@ test("#992 image consumers are separated without exempting unknown or unsafe inp
     const result = plan({ paths: [path], records: [record("M", path)] });
     assert.deepEqual(result.suites, [], path);
     assert.deepEqual(result.reasons, ["reverse_reviewed_other_image_only"]);
-    assert.deepEqual(plan({ paths: [path, "agent-harness/run-claude-budget-isolated.mjs"] }).suites, ["claude"]);
+    assert.deepEqual(plan({ paths: [path, "apps/scheduler/src/pi-extensions.ts"] }).suites, ["pi-om"]);
     assert.deepEqual(plan({ paths: [path, "deploy/Dockerfile.agent-reverse"] }).suites, ["reverse"]);
     for (const shared of ["deploy/Dockerfile.agent", "deploy/Dockerfile.agent-new-unknown", "pnpm-lock.yaml", "agent-harness/ci-run-plan.mjs"]) {
       assert.deepEqual(plan({ paths: [path, shared] }).suites, REVERSE_SUITES);
@@ -154,7 +153,7 @@ test("#992 other-image changes retain core acceptance and the actual specialist 
 test("delete, rename and copy records fail closed", () => {
   for (const status of ["D", "R100", "C75"]) {
     assert.deepEqual(
-      plan({ paths: ["agent-harness/run-claude-budget-isolated.mjs"], records: [record(status, "a", "b")] }).suites,
+      plan({ paths: ["apps/scheduler/src/pi-extensions.ts"], records: [record(status, "a", "b")] }).suites,
       REVERSE_SUITES,
       `${status} must keep every suite`,
     );
@@ -212,15 +211,15 @@ test("every specialist-consumed script is named in the plan", () => {
 });
 
 test("acceptance verifies the plan item by item", () => {
-  assert.deepEqual(verifyReverseSuiteResults({ planStatus: "ok", planned: ["claude"], results: { reverse: "skipped", claude: "success", "pi-om": "skipped" } }), { ok: true, planned: ["claude"] });
-  assert.deepEqual(verifyReverseSuiteResults({ planStatus: "ok", planned: [], results: { reverse: "skipped", claude: "skipped", "pi-om": "skipped" } }), { ok: true, planned: [] });
+  assert.deepEqual(verifyReverseSuiteResults({ planStatus: "ok", planned: ["pi-om"], results: { reverse: "skipped", "pi-om": "success" } }), { ok: true, planned: ["pi-om"] });
+  assert.deepEqual(verifyReverseSuiteResults({ planStatus: "ok", planned: [], results: { reverse: "skipped", "pi-om": "skipped" } }), { ok: true, planned: [] });
   assert.throws(() => verifyReverseSuiteResults({ planStatus: "failed", planned: [], results: {} }), /plan did not succeed/);
-  assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: ["claude"], results: { claude: "skipped" } }), /result mismatch/);
-  assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: [], results: { claude: "success" } }), /result mismatch/);
-  assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: ["claude"], results: { claude: "cancelled" } }), /did not complete cleanly/);
+  assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: ["pi-om"], results: { "pi-om": "skipped" } }), /result mismatch/);
+  assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: [], results: { "pi-om": "success" } }), /result mismatch/);
+  assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: ["pi-om"], results: { "pi-om": "cancelled" } }), /did not complete cleanly/);
   assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: ["bogus"], results: {} }), /unknown reverse suite/);
   assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: [], results: { bogus: "skipped" } }), /unknown reverse suite result/);
-  assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: ["claude"], results: {} }), /missing result/);
+  assert.throws(() => verifyReverseSuiteResults({ planStatus: "ok", planned: ["pi-om"], results: {} }), /missing result/);
 });
 
 test("the Reverse workflow consumes the plan instead of running every matrix", () => {
@@ -232,10 +231,9 @@ test("the Reverse workflow consumes the plan instead of running every matrix", (
       `${suite} job must gate on the plan`,
     );
   }
-  // Acceptance still requires the three matrices and verifies them individually.
-  assert.match(workflow, /needs: \[plan, reverse-runtime-images, claude-budget-acceptance, pi-om-acceptance\]/u);
+  // Acceptance still requires the two matrices and verifies them individually.
+  assert.match(workflow, /needs: \[plan, reverse-runtime-images, pi-om-acceptance\]/u);
   assert.match(workflow, /check_suite reverse\/REA "\$\(planned reverse\)"/u);
-  assert.match(workflow, /check_suite claude "\$\(planned claude\)"/u);
   assert.match(workflow, /check_suite pi-om "\$\(planned pi-om\)"/u);
   assert.match(workflow, /PLANNED_SUITES: \$\{\{ needs\.plan\.outputs\.reverse_suites \}\}/u);
   // No silent weakening.

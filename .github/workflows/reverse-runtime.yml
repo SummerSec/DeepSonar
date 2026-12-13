@@ -18,9 +18,6 @@ on:
       - "agent-harness/ci-run-cost.mjs"
       - "agent-harness/classify-ci-changes.mjs"
       - "agent-harness/path-match.mjs"
-      - "agent-harness/claude-request-budget-cli.test.ts"
-      - "agent-harness/tsconfig.claude-budget.json"
-      - "agent-harness/run-claude-budget-isolated.mjs"
       - "agent-harness/rea-runtime/**"
       - "agent-harness/opensandbox/*rea*"
       - "agent-harness/opensandbox/*om-provider-headers*"
@@ -80,9 +77,6 @@ on:
       - "agent-harness/ci-run-cost.mjs"
       - "agent-harness/classify-ci-changes.mjs"
       - "agent-harness/path-match.mjs"
-      - "agent-harness/claude-request-budget-cli.test.ts"
-      - "agent-harness/tsconfig.claude-budget.json"
-      - "agent-harness/run-claude-budget-isolated.mjs"
       - "agent-harness/rea-runtime/**"
       - "agent-harness/opensandbox/*rea*"
       - "agent-harness/opensandbox/*om-provider-headers*"
@@ -395,73 +389,6 @@ jobs:
         run: |
           docker compose -f deploy/docker-compose.opensandbox.yml down -v
 
-  claude-budget-acceptance:
-    needs: [plan, reverse-base]
-    if: always() && !cancelled() && needs.plan.outputs.mode == 'ready-full' && contains(format(',{0},', needs.plan.outputs.reverse_suites), ',claude,')
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            platform: linux/amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            platform: linux/arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-      # Each independent matrix builds the exact checkout on its native host.
-      - name: Prepare hosted runner disk for native base
-        run: node .github/ci/prepare-hosted-runner-disk.mjs
-      - name: Install Job integration dependencies
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm --filter @deepsonar/shared-types build
-          pnpm --filter @deepsonar/runtime-manual-contract build
-          pnpm --filter @deepsonar/runtime-sandbox build
-      # #975: shared-base path, gated by REVERSE_BASE_REUSE; when off the
-      # original local build below runs unchanged.
-      - uses: actions/download-artifact@v4
-        if: ${{ vars.REVERSE_BASE_REUSE == 'on' }}
-        with:
-          name: reverse-base-${{ matrix.arch }}
-          path: ${{ runner.temp }}/reverse-base
-      - name: Load and verify shared base
-        if: ${{ vars.REVERSE_BASE_REUSE == 'on' }}
-        run: |
-          set -euo pipefail
-          gzip -dc "$RUNNER_TEMP/reverse-base/reverse-base-${{ matrix.arch }}.tar.gz" | docker load
-          docker image inspect --format '{{json .Config.Labels}}' "deepsonar-base:reverse-ci-${{ matrix.arch }}" > "$RUNNER_TEMP/base-labels.json"
-          node agent-harness/reverse-base-identity.mjs --verify \
-            --labels-json-file "$RUNNER_TEMP/base-labels.json" \
-            --sha "${{ github.sha }}" --arch "${{ matrix.arch }}" --platform "${{ matrix.platform }}"
-          docker tag "deepsonar-base:reverse-ci-${{ matrix.arch }}" deepsonar-base:reverse-ci
-      - name: Build current native base
-        if: ${{ vars.REVERSE_BASE_REUSE != 'on' }}
-        run: |
-          set -euo pipefail
-          docker buildx build --builder default --load --platform "${{ matrix.platform }}" \
-            --build-arg TOOLSET=base --tag deepsonar-base:reverse-ci --file deploy/Dockerfile.agent .
-      - name: Locked Claude CLI static budget acceptance (synthetic upstream only)
-        id: acceptance
-        env:
-          CLAUDE_BUDGET_IMAGE: deepsonar-base:reverse-ci
-        run: pnpm ci:integration:claude-request-budget
-      - name: Report Claude acceptance
-        if: ${{ always() }}
-        env:
-          ACCEPTANCE_RESULT: ${{ steps.acceptance.outcome }}
-        run: |
-          echo "### Claude native budget acceptance (${{ matrix.arch }})" >> "$GITHUB_STEP_SUMMARY"
-          echo "Result: ${ACCEPTANCE_RESULT}; network-none container, synthetic upstream only." >> "$GITHUB_STEP_SUMMARY"
-
   pi-om-acceptance:
     needs: [plan, reverse-base]
     if: always() && !cancelled() && needs.plan.outputs.mode == 'ready-full' && contains(format(',{0},', needs.plan.outputs.reverse_suites), ',pi-om,')
@@ -581,7 +508,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    needs: [plan, reverse-runtime-images, claude-budget-acceptance, pi-om-acceptance]
+    needs: [plan, reverse-runtime-images, pi-om-acceptance]
     if: always() && (needs.plan.result != 'success' || needs.plan.outputs.mode == 'ready-full')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -592,21 +519,20 @@ jobs:
           PLAN_STATUS: ${{ needs.plan.outputs.plan_status }}
           PLANNED_SUITES: ${{ needs.plan.outputs.reverse_suites }}
           REVERSE_RESULT: ${{ needs.reverse-runtime-images.result }}
-          CLAUDE_RESULT: ${{ needs.claude-budget-acceptance.result }}
           PI_OM_RESULT: ${{ needs.pi-om-acceptance.result }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
 
-          printf '### Native runtime acceptance\n\n| Check | Result |\n| --- | --- |\n| Plan | %s |\n| Reverse/REA | %s |\n| Claude | %s |\n| Pi/OM | %s |\n' \
-            "$PLAN_RESULT" "$REVERSE_RESULT" "$CLAUDE_RESULT" "$PI_OM_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          printf '### Native runtime acceptance\n\n| Check | Result |\n| --- | --- |\n| Plan | %s |\n| Reverse/REA | %s |\n| Pi/OM | %s |\n' \
+            "$PLAN_RESULT" "$REVERSE_RESULT" "$PI_OM_RESULT" >> "$GITHUB_STEP_SUMMARY"
 
           [ "$PLAN_RESULT" = success ] || fail "reverse run plan did not succeed: $PLAN_RESULT"
           [ "$PLAN_STATUS" = ok ] || fail "reverse run plan status is not ok: ${PLAN_STATUS:-<empty>}"
 
           # #976: 只有计划中的专项才允许运行。计划外的 skipped 才是合法跳过；
           # 失败/取消/超时永远不能放行，计划内缺跑同样拒绝。不能只看聚合结果。
-          KNOWN_SUITES="reverse claude pi-om"
+          KNOWN_SUITES="reverse pi-om"
           KNOWN_RESULTS="success failure cancelled skipped timed_out action_required neutral"
           for suite in ${PLANNED_SUITES//,/ }; do
             case " $KNOWN_SUITES " in
@@ -640,7 +566,6 @@ jobs:
 
           # base 复用开启时由各消费者在 load 后校验 SHA/架构/平台/工具集标签，缺失或不匹配即该 job 失败，这里的逐项 success 已覆盖。
           check_suite reverse/REA "$(planned reverse)" "$REVERSE_RESULT"
-          check_suite claude "$(planned claude)" "$CLAUDE_RESULT"
           check_suite pi-om "$(planned pi-om)" "$PI_OM_RESULT"
 
           echo "reverse acceptance: planned=[$PLANNED_SUITES]; every planned suite succeeded, every unplanned suite stayed skipped"

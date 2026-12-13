@@ -17,8 +17,6 @@ ARG TARGETARCH
 ARG FD_VERSION=10.3.0
 ARG FD_AMD64_SHA256=2b6bfaae8c48f12050813c2ffe1884c61ea26e750d803df9c9114550a314cd14
 ARG FD_ARM64_SHA256=996b9b1366433b211cb3bbedba91c9dbce2431842144d925428ead0adf32020b
-ARG CLAUDE_CODE_VERSION=2.1.312
-ARG CLAUDE_CODE_INTEGRITY=sha512-/gx8byG8VOm4YoNuT5tal/Ov5Z5oydJzZkmHCJcBFLbNGGpyYDbKA/CNdB+iIKwcLQC8pVwBoj6Dt7H3L2J5bw==
 ARG PI_CODING_AGENT_VERSION=1.6.1
 ARG PI_CODING_AGENT_INTEGRITY=sha512-+VSb95N4PB+G7TLceg7wkbJT31BEeIBnUT9500g9a1rOsCx78CUw1YFGtLcRhS6jj8pdfm0fFwrakrMLu6lVAQ==
 ARG DSH_VERSION=0.2.2-rc.1
@@ -75,7 +73,7 @@ COPY agent-harness/dsh-request-budget-install.mjs /opt/deepsonar/dsh-request-bud
 COPY packages/runtime-sandbox/src/dsh-request-budget.ts packages/runtime-sandbox/src/pi-main-request-budget.ts packages/runtime-sandbox/src/model-retry-policy.ts packages/runtime-sandbox/src/private-credential-reader.ts /opt/deepsonar/request-budget-source/
 
 RUN set -eu; \
-  node -e 'const p=require("/opt/deepsonar/base-cli/package-lock.json").packages; for(const [name,version,integrity] of [["@anthropic-ai/claude-code",process.argv[1],process.argv[2]],["@earendil-works/pi-coding-agent",process.argv[3],process.argv[4]]]) if(p["node_modules/"+name]?.version!==version||p["node_modules/"+name]?.integrity!==integrity) throw new Error("BASE_CLI_LOCK_IDENTITY_MISMATCH");' "$CLAUDE_CODE_VERSION" "$CLAUDE_CODE_INTEGRITY" "$PI_CODING_AGENT_VERSION" "$PI_CODING_AGENT_INTEGRITY"; \
+  node -e 'const p=require("/opt/deepsonar/base-cli/package-lock.json").packages; for(const [name,version,integrity] of [["@earendil-works/pi-coding-agent",process.argv[1],process.argv[2]]]) if(p["node_modules/"+name]?.version!==version||p["node_modules/"+name]?.integrity!==integrity) throw new Error("BASE_CLI_LOCK_IDENTITY_MISMATCH");' "$PI_CODING_AGENT_VERSION" "$PI_CODING_AGENT_INTEGRITY"; \
   test "$(node -e 'const p=require("/opt/deepsonar/dsh/package-lock.json").packages["node_modules/@deepseek-ai/dsh"]; process.stdout.write(p?.version ?? "")')" = "$DSH_VERSION"; \
   test "$(node -e 'const p=require("/opt/deepsonar/dsh/package-lock.json").packages["node_modules/@deepseek-ai/dsh"]; process.stdout.write(p?.integrity ?? "")')" = "$DSH_INTEGRITY"; \
   cd /opt/deepsonar/dsh; \
@@ -84,7 +82,6 @@ RUN set -eu; \
   npm ci --omit=dev --no-audit --no-fund --prefix /opt/deepsonar/base-cli; \
   cp -a /opt/deepsonar/base-cli/node_modules/. "$(npm root -g)/"; \
   rm -rf /opt/deepsonar/base-cli/node_modules; \
-  ln -sf /usr/local/lib/node_modules/.bin/claude /usr/local/bin/claude; \
   ln -sf /usr/local/lib/node_modules/.bin/pi /usr/local/bin/pi; \
   node /opt/deepsonar/base-cli-install.mjs "$(npm root -g)" /opt/deepsonar/base-cli/package-lock.json /usr/local/bin "$TARGETARCH"; \
   test -x node_modules/@deepseek-ai/dsh/lib/bin.js; \

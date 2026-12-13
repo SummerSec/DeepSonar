@@ -158,7 +158,7 @@ DSH 的完整受治理 adapter 已接入；#903 的恢复联合验收和对应�
 
 `ci:unit:runtime-sandbox` 中的启动/恢复选项回归与静态 cap→余额下降合成 HTTP 回归分别验证生成前选项、合规原字节（含大整数）、不足额度和耗尽时本地 400 零出站；本地确定预算拒绝返回 `invalid_request_error`、`x-should-retry: false`，稳定标识位于 `error.code`，`error.message` 同时包含标识与行动说明，不修改上游错误正文。这些是合成适配器验收，不是实际 Claude 多轮进程验收。
 
-`ci:integration:claude-request-budget` 的[真实锁定 CLI 验收](../agent-harness/claude-request-budget-cli.test.ts)，由 Reverse 工作流在两种原生架构的当前 base 镜像构建后执行。运行器把编译后的用例与生产策略/输入编码结果放入只读夹具目录，整个测试（CLI、捕获代理、准入服务及假上游）在同一个 `--network none` 容器的 loopback 内执行；不挂载 Docker socket、不使用 host 网络，且用例断言没有非内部网络接口。它使用合成认证，核对 Claude 2.1.312 版本、启动输出上限、工具续轮后余额下降的零上游拒绝与 CLI 可见提示，并对照已准入请求的原始字节；不要求真实账号、不允许跳过替代通过。
+> 历史说明：原 `ci:integration:claude-request-budget`（`agent-harness/claude-request-budget-cli.test.ts`）已随 `claude-code` 运行时停用一并移除；当前受治理运行时仅保留 Pi 与 DSH，本地准入与 SDK 预算回归由 `ci:unit:runtime-sandbox` 与 `ci:integration:request-budget-sdk` 守卫。
 
 84da699 双架构已实际进入真实 CLI 工具循环：首请求到达合成上游，随后本地 409 被重复请求，120 秒超时，不能算提示可见或终态通过。84ac8a7 双架构已达到可见错误提示和原生错误终态（退出码 1、无信号），但三次请求与 sentinel 不匹配仍使专项失败。66c3e24 双架构进一步证明三次请求均为 stream，第二/第三 body 逐字节相同；非流式恢复假设已被否定。
 
