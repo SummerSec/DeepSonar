@@ -10,10 +10,11 @@ export const OFFICIAL_CATALOG_SCHEMA = "deepsonar.official-skill-catalog/1";
 export const OFFICIAL_CATALOG_PUBLISHER = "DeepSonar-Skills";
 
 export const OFFICIAL_SKILL_SOURCE_ID = "f150e774-d237-57e4-847c-4800722f88ee";
+export const DEEPSONAR_SKILLS_SOURCE_ID = "f250e774-d237-57e4-847c-4800722f88ee";
 
 export function isOfficialSkillSource(source: { id?: unknown; repo_url?: unknown; branch?: unknown }): boolean {
   return source.id === OFFICIAL_SKILL_SOURCE_ID
-    && source.repo_url === "https://github.com/SummerSec/DeepSonar-Skills.git" && source.branch === "main";
+    && source.repo_url === "https://github.com/SummerSec/DeepSonar.git" && source.branch === "main";
 }
 
 const DOC_PATH = /^(?:SKILL\.md|references\/[A-Za-z0-9._-]+\.md)$/u;

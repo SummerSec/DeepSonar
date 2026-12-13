@@ -1,4 +1,5 @@
 import postgres from "postgres";
+import { shouldAutoPublishSkillSourceUpdate } from "./domains/skill-source/auto-update.js";
 import { isOfficialSkillSource } from "./domains/skill-source/official-catalog.js";
 import { config } from "./config.js";
 import { sql } from "./db.js";
@@ -31,6 +32,7 @@ export interface SkillSourceState {
   revocation_epoch: string | number | bigint;
   enabled: boolean;
   trust_status: string;
+  auto_update?: string;
   catalog_json: SourceModule[];
   catalog_snapshot_hash: string | null;
   official_catalog_version?: number | string | null;
@@ -145,15 +147,21 @@ export async function healthySkillSourceRevision(source: SkillSourceState, remot
   return null;
 }
 
-/** Stage only: no trust/live/RoleConfig/epoch writes, even for a trusted source. */
-export async function stageSkillSourceCandidate(input: {
+/** Stage candidate, or atomically auto-publish when trusted+enabled source has auto_update enabled (#1569). */
+export async function stageOrAutoPublishSkillSourceCandidate(input: {
   captured: SkillSourceState; hash: string; candidate: SkillSourceCandidate;
-  signal?: AbortSignal; assertLock: () => Promise<void>;
-}, db: typeof sql = sql): Promise<string | null> {
+  signal?: AbortSignal; assertLock: () => Promise<void>; allowAutoPublish?: boolean;
+}, db: typeof sql = sql): Promise<{
+  candidateHash: string | null;
+  autoPublished: boolean;
+  selectorCleanup: Awaited<ReturnType<typeof healRoleConfigSelectorsAfterSync>>;
+}> {
+  const emptyCleanup = { role_configs_updated: 0, migrated: [], removed: [] };
   assertSkillSourceSyncActive(input.signal);
   if (!parseSkillSourceCandidate(input.candidate)) throw new SkillSourceCandidateError("SKILL_SOURCE_MANIFEST_INVALID");
+  let verifiedCatalog: SourceModule[];
   try {
-    await readSkillSourceManifest({ hash: input.hash, sourceId: input.captured.id,
+    verifiedCatalog = await readSkillSourceManifest({ hash: input.hash, sourceId: input.captured.id,
       commitSha: input.candidate.commit_sha, moduleCount: input.candidate.module_count, contentHash: input.candidate.content_hash });
   } catch { throw new SkillSourceCandidateError("SKILL_SOURCE_MANIFEST_INVALID"); }
   assertSkillSourceSyncActive(input.signal);
@@ -164,8 +172,6 @@ export async function stageSkillSourceCandidate(input: {
       || !candidateMatchesSource(input.candidate, current)) throw new SkillSourceCandidateError("SKILL_SOURCE_CANDIDATE_CONFLICT");
     if (current.trust_status === "disabled") throw new SkillSourceCandidateError("SKILL_SOURCE_DISABLED");
     await input.assertLock();
-    // Only re-observing the exact healthy published bytes may refresh live age.
-    // A pending different candidate must never make the old publication look fresh.
     const sameLive = current.enabled && current.trust_status === "trusted"
       && current.catalog_snapshot_hash === input.hash
       && current.last_commit_sha === input.candidate.commit_sha
@@ -175,22 +181,64 @@ export async function stageSkillSourceCandidate(input: {
       await tx`UPDATE skill_sources SET candidate_hash = NULL, candidate_json = NULL,
         synced_at = ${input.candidate.synced_at}, synced_by = ${input.candidate.synced_by},
         last_checked_at = ${input.candidate.synced_at}, last_sync_error = NULL WHERE id = ${current.id}`;
-    } else {
-      await tx`UPDATE skill_sources SET candidate_hash = ${input.hash}, candidate_json = ${tx.json(input.candidate as never)},
-        last_checked_at = ${input.candidate.synced_at}, last_sync_error = NULL WHERE id = ${current.id}`;
-      if (current.candidate_hash !== input.hash) {
-        // SAFETY: the transaction exposes the tagged-query/json/insert helpers;
-        // recordSystemAudit does not use pool operations through this view.
-        await recordSystemAudit({ action: "skill_source.candidate_staged", resourceType: "skill_source", resourceId: current.id,
-          actorId: input.candidate.synced_by ?? "skill-source-sync",
-          after: { candidate_hash: input.hash, commit_sha: input.candidate.commit_sha, content_hash: input.candidate.content_hash,
-            module_count: input.candidate.module_count, revocation_epoch: input.candidate.revocation_epoch } }, tx as unknown as typeof sql);
+      await input.assertLock();
+      assertSkillSourceSyncActive(input.signal);
+      return { candidateHash: null, autoPublished: false, selectorCleanup: emptyCleanup };
+    }
+    if (input.allowAutoPublish === true && !isOfficialSkillSource(current) && shouldAutoPublishSkillSourceUpdate(current)) {
+      const before = Array.isArray(current.catalog_json) ? current.catalog_json : [];
+      const oldIds = new Set(before.map((m) => m.id));
+      const newIds = new Set(verifiedCatalog.map((m) => m.id));
+      await tx`UPDATE skill_sources SET catalog_json = ${tx.json(verifiedCatalog as never)},
+        catalog_snapshot_hash = ${input.hash}, last_commit_sha = ${input.candidate.commit_sha},
+        last_content_hash = ${input.candidate.content_hash}, synced_at = ${input.candidate.synced_at},
+        synced_by = ${input.candidate.synced_by}, last_checked_at = ${input.candidate.synced_at},
+        last_sync_error = NULL, candidate_hash = NULL, candidate_json = NULL WHERE id = ${current.id}`;
+      const transactionDb = tx as unknown as typeof sql;
+      const actorId = input.candidate.synced_by ?? "skill-source-auto-update";
+      const recordAudit = async (entry: { action: string; resourceType: string; resourceId: string; projectId?: string | null; after: unknown }) => {
+        await recordSystemAudit({ ...entry, actorId }, transactionDb);
+      };
+      const selectorCleanup = await healRoleConfigSelectorsAfterSync({ sourceId: current.id,
+        newCatalogIds: newIds, db: transactionDb, recordAudit });
+      await recordAudit({ action: "skill_source.auto_published", resourceType: "skill_source", resourceId: current.id,
+        after: { manifest_hash: input.hash, commit_sha: input.candidate.commit_sha, content_hash: input.candidate.content_hash,
+          module_count: input.candidate.module_count, source_instance_id: current.source_instance_id,
+          revocation_epoch: String(current.revocation_epoch) } });
+      if (current.catalog_snapshot_hash !== input.hash || contentHashOf(before) !== input.candidate.content_hash) {
+        await recordAudit({ action: "skill_source.catalog_diff", resourceType: "skill_source", resourceId: current.id,
+          after: { previous_manifest_hash: current.catalog_snapshot_hash, manifest_hash: input.hash,
+            previous_content_hash: current.last_content_hash, content_hash: input.candidate.content_hash,
+            added_module_ids: [...newIds].filter((id) => !oldIds.has(id)),
+            removed_module_ids: [...oldIds].filter((id) => !newIds.has(id)) } });
       }
+      await input.assertLock();
+      assertSkillSourceSyncActive(input.signal);
+      return { candidateHash: null, autoPublished: true, selectorCleanup };
+    }
+    await tx`UPDATE skill_sources SET candidate_hash = ${input.hash}, candidate_json = ${tx.json(input.candidate as never)},
+      last_checked_at = ${input.candidate.synced_at}, last_sync_error = NULL WHERE id = ${current.id}`;
+    if (current.candidate_hash !== input.hash) {
+      // SAFETY: the transaction exposes the tagged-query/json/insert helpers;
+      // recordSystemAudit does not use pool operations through this view.
+      await recordSystemAudit({ action: "skill_source.candidate_staged", resourceType: "skill_source", resourceId: current.id,
+        actorId: input.candidate.synced_by ?? "skill-source-sync",
+        after: { candidate_hash: input.hash, commit_sha: input.candidate.commit_sha, content_hash: input.candidate.content_hash,
+          module_count: input.candidate.module_count, revocation_epoch: input.candidate.revocation_epoch } }, tx as unknown as typeof sql);
     }
     await input.assertLock();
     assertSkillSourceSyncActive(input.signal);
-    return sameLive ? null : input.hash;
+    return { candidateHash: input.hash, autoPublished: false, selectorCleanup: emptyCleanup };
   });
+}
+
+/** Stage only: no trust/live/RoleConfig/epoch writes, even for a trusted source. */
+export async function stageSkillSourceCandidate(input: {
+  captured: SkillSourceState; hash: string; candidate: SkillSourceCandidate;
+  signal?: AbortSignal; assertLock: () => Promise<void>;
+}, db: typeof sql = sql): Promise<string | null> {
+  const result = await stageOrAutoPublishSkillSourceCandidate({ ...input, allowAutoPublish: false }, db);
+  return result.candidateHash;
 }
 
 /** Safe fixed vocabulary only; never persist git stderr, credentials or URL queries. */

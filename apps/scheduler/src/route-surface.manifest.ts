@@ -197,6 +197,7 @@ PATCH /projects/:id/traffic-audit-policy
 PATCH /projects/:id/shared-assets/policy
 PATCH /runtime-images/registry/channel
 PATCH /runtime-images/:id([0-9a-fA-F-]{36})/visibility
+PATCH /skill-sources/:id/auto-update
 PATCH /tasks/:canvasId
 PATCH /users/:id
 POST /agent-roles
@@ -475,6 +476,7 @@ PATCH /role-configs/{id}/agent-cli
 PATCH /role-configs/{id}/runtime-image
 PATCH /runtime-images/registry/channel
 PATCH /runtime-images/{id}/visibility
+PATCH /skill-sources/{id}/auto-update
 PATCH /tasks/{canvasId}
 PATCH /users/{id}
 POST /agent-roles

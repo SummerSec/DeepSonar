@@ -82,7 +82,7 @@ function defaultListSources(): Promise<SkillSourceRefreshTarget[]> {
   return (async () => {
     const rows = await sql`
       SELECT id, name, repo_url, branch, last_commit_sha FROM skill_sources
-      WHERE enabled = true AND trust_status = 'trusted'
+      WHERE enabled = true AND trust_status = 'trusted' AND auto_update <> 'off'
       ORDER BY created_at ASC, id ASC`;
     return rows.map((row) => ({
       id: String(row.id),

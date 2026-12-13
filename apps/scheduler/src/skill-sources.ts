@@ -22,7 +22,7 @@ import { persistSkillSourceManifest } from "./job-skill-catalog.js";
 import { probeSkillSourceRemoteHead } from "./skill-source-drift.js";
 import { inc } from "./metrics.js";
 import {
-  healthySkillSourceRevision, parseSkillSourceCandidate, recordSkillSourceSyncFailure, stageSkillSourceCandidate,
+  healthySkillSourceRevision, parseSkillSourceCandidate, recordSkillSourceSyncFailure, stageOrAutoPublishSkillSourceCandidate,
   withSkillSourceSyncLock, skillSourceSyncErrorCode, SkillSourceCandidateError,
   SKILL_SOURCE_CANDIDATE_SCHEMA, type SkillSourceCandidate, type SkillSourceState,
 } from "./skill-source-catalog-lifecycle.js";
@@ -731,9 +731,11 @@ export interface SkillSourceSyncResult {
   synced_at: string;
   /** #954: 探针判定远端 HEAD 与本地 `last_commit_sha` 相同，未重新拉取内容。 */
   skipped: boolean;
-  /** Null when the checked bytes already equal the live publication. */
+  /** Null when the checked bytes already equal or were auto-published as the live publication. */
   candidate_hash?: string | null;
-  /** Sync never heals selectors; only explicit candidate approval may do so. */
+  /** True when #1569 auto_update='on' automatically published the verified revision live. */
+  auto_published?: boolean;
+  /** Healed selectors when auto_published or explicit approval updated live modules. */
   selector_cleanup: SkillSourceSelectorCleanupSummary;
 }
 
@@ -813,16 +815,19 @@ export async function syncSkillSource(
           synced_at: new Date().toISOString(), synced_by: syncedBy ?? null,
         };
       }
-      const candidateHash = await stageSkillSourceCandidate({ captured: src, hash, candidate, signal, assertLock }, db);
-      const changed = skillSourceCatalogChanged({ previousCommitSha, previousContentHash,
+      const outcome = await stageOrAutoPublishSkillSourceCandidate({
+        captured: src, hash, candidate, signal, assertLock, allowAutoPublish: true,
+      }, db);
+      const changed = outcome.autoPublished || skillSourceCatalogChanged({ previousCommitSha, previousContentHash,
         lastCommitSha: candidate.commit_sha, lastContentHash: candidate.content_hash });
       if (changed) inc("deepsonar_skill_catalog_changed_total", { source: src.name });
       return {
         modules: candidate.module_count, changed, skipped,
-        candidate_hash: candidateHash,
+        candidate_hash: outcome.candidateHash,
+        auto_published: outcome.autoPublished,
         previous_commit_sha: previousCommitSha, last_commit_sha: candidate.commit_sha,
         previous_content_hash: previousContentHash, last_content_hash: candidate.content_hash,
-        synced_at: candidate.synced_at, selector_cleanup: { role_configs_updated: 0, migrated: [], removed: [] },
+        synced_at: candidate.synced_at, selector_cleanup: outcome.selectorCleanup,
       };
     } catch (error) {
       await recordSkillSourceSyncFailure(src, signal?.aborted ? new SkillSourceCandidateError("SKILL_SOURCE_SYNC_CANCELLED") : error, db);
@@ -1110,7 +1115,7 @@ export function startSkillSourceBootSync(deps: {
   const listSources = deps.listSources ?? (async () => {
     const rows = await sql`
       SELECT id, name FROM skill_sources
-      WHERE enabled = true AND trust_status = 'trusted'
+      WHERE enabled = true AND trust_status = 'trusted' AND auto_update <> 'off'
       ORDER BY created_at ASC`;
     return rows.map((row) => ({ id: String(row.id), name: String(row.name) }));
   });
