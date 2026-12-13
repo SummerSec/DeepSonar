@@ -87,7 +87,7 @@ test("canvas view compensates fitView crush instead of remounting the graph", ()
   const layers = readFileSync(new URL("./task-workbench-layers.ts", import.meta.url), "utf8");
   assert.match(canvas, /applyEdgeZoomBoostVar\(flowPane, flowZoom\)/);
   assert.match(canvas, /resolveFitMinZoom\(Boolean\(requestNodeIds\?\.length\)\)/);
-  assert.match(canvas, /strokeWidth: boostedStrokeCss\(\)/);
+  assert.match(canvas, /strokeWidth:\s*family === "execution" \? boostedStrokeCss\(\) : boostedStrokeCss\(familyMeta\.strokePx\)/);
   assert.match(canvas, /strokeDasharray: boostedDashCss\(st\.dash\)/);
   assert.match(canvas, /minZoom=\{FULL_GRAPH_MIN_ZOOM\}/);
   assert.match(css, /--deepsonar-edge-zoom-boost/);

@@ -12,30 +12,13 @@ import "@xyflow/react/dist/style.css";
 import "./canvas-motion.css";
 import type { CanvasData, CanvasNode, FindingTrace } from "./api";
 import { deriveCanvasBroadcasts, visibleBroadcastOverlayEdges } from "./canvas-broadcasts";
-import {
-  budgetAfterNodeExpand,
-  buildOutgoing,
-  capRenderedIds,
-  childLimitFor,
-  CHILD_REVEAL_STEP,
-  collectExpandedPriorityIds,
-  computeNodeDepths,
-  computeVisibleIds,
-  DEFAULT_MAX_DEPTH,
-  DEFAULT_VISIBLE_NODE_BUDGET,
-  MAX_RENDERED_NODES,
-  maxDepthOf,
-  nextVisibleNodeBudget,
-} from "./graph-depth";
+import { capRenderedIds, MAX_RENDERED_NODES } from "./graph-depth";
 import { canvasEdgeTypes, ORTHOGONAL_EDGE_TYPE } from "./orthogonal-edge";
 import { JobDetailPanel } from "./JobDetailPanel";
 import { nodeTypes } from "./nodes";
 import { isActiveHumanMessageTarget, messagesForCanvasNode } from "./human-messages";
 import { Sidebar } from "./Sidebar";
-import {
-  FULL_GRAPH_MIN_ZOOM,
-  resolveViewportGeneration,
-} from "./canvas-viewport";
+import { FULL_GRAPH_MIN_ZOOM, resolveViewportGeneration } from "./canvas-viewport";
 import {
   CANVAS_FILTER_DESKTOP_MQ,
   countHiddenTopologyEdges,
@@ -46,6 +29,7 @@ import {
 import { CanvasLegend } from "./CanvasLegend";
 import { findingTraceIds, traceDisplayIds, type TraceFocusMode } from "./finding-trace-focus";
 import { shouldRenderCanvasOverlays } from "./task-workbench-layers";
+import { buildClusterProjection } from "./canvas/canvas-clusters";
 import { filterCanvasNodeIds } from "./canvas/canvas-filter";
 import { useCanvasHighlight } from "./canvas/canvas-highlight";
 import { CanvasNodeActionsProvider } from "./canvas/canvas-node-context";
@@ -56,6 +40,7 @@ import { CanvasMiniMap } from "./canvas/CanvasMiniMap";
 import { CanvasViewportController } from "./canvas/CanvasViewportController";
 import { useCanvasExportImage } from "./canvas/useCanvasExportImage";
 import { useCanvasLayout } from "./canvas/useCanvasLayout";
+import { useCanvasProjectionState } from "./canvas/useCanvasProjectionState";
 import {
   CANVAS_BROADCAST_POLL_MS,
   CANVAS_DELTA_POLL_MS,
@@ -112,30 +97,15 @@ export function CanvasView({
   );
   const [broadcastLedgerOpen, setBroadcastLedgerOpen] = useState(false);
   const [traceMode, setTraceMode] = useState<TraceFocusMode>("hide");
-  /** 全局深度上限；默认前 3 层。展开全部深度 = graphMax；回到默认 = 3 并清空手动覆盖 */
-  const [maxDepth, setMaxDepth] = useState(DEFAULT_MAX_DEPTH);
-  /** Default depth is still too broad for shallow graphs; reveal a stable batch at a time. */
-  const [visibleNodeBudget, setVisibleNodeBudget] = useState(DEFAULT_VISIBLE_NODE_BUDGET);
-  const [fullProjectionRequested, setFullProjectionRequested] = useState(false);
-  /** 用户强制展开（覆盖默认 depth 折叠） */
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
-  /** 用户强制收起（覆盖默认 depth 展开） */
-  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
-  /** 父节点在默认 12 个后继之上再揭开的数量 */
-  const [childExtra, setChildExtra] = useState<Map<string, number>>(() => new Map());
   const canvasRootRef = useRef<HTMLDivElement>(null);
   const resetLayoutRef = useRef<() => void>(() => {});
   const resetHighlightRef = useRef<() => void>(() => {});
+  const resetProjectionRef = useRef<() => void>(() => {});
 
   const resetProjectionState = useCallback(() => {
     resetHighlightRef.current();
     resetLayoutRef.current();
-    setMaxDepth(DEFAULT_MAX_DEPTH);
-    setVisibleNodeBudget(DEFAULT_VISIBLE_NODE_BUDGET);
-    setFullProjectionRequested(false);
-    setExpandedIds(new Set());
-    setCollapsedIds(new Set());
-    setChildExtra(new Map());
+    resetProjectionRef.current();
   }, []);
 
   const {
@@ -164,166 +134,11 @@ export function CanvasView({
     }
   }, [active, clearSelected]);
 
-  // 节点消失时清理手动覆盖，避免悬空 id 堆积
-  useEffect(() => {
-    if (!data) return;
-    const alive = new Set(data.nodes.map((n) => n.id));
-    const prune = (prev: Set<string>) => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (alive.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    };
-    setExpandedIds(prune);
-    setCollapsedIds(prune);
-    setChildExtra((prev) => {
-      let changed = false;
-      const next = new Map<string, number>();
-      for (const [id, extra] of prev) {
-        if (alive.has(id)) next.set(id, extra);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [data]);
-
-  const outgoing = useMemo(
-    () => (data ? buildOutgoing(data.edges, data.nodes) : new Map<string, string[]>()),
-    [data],
-  );
-  const depths = useMemo(
-    () => (data ? computeNodeDepths(data.nodes, data.edges, outgoing) : new Map<string, number>()),
-    [data, outgoing],
-  );
-  const graphMaxDepth = useMemo(() => maxDepthOf(depths), [depths]);
-  const effectiveMaxDepth = Math.min(maxDepth, graphMaxDepth);
-
-  const childExtraRef = useRef(childExtra);
-  childExtraRef.current = childExtra;
-  const outgoingRef = useRef(outgoing);
-  outgoingRef.current = outgoing;
-
-  const expandNode = useCallback((id: string) => {
-    setExpandedIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
-    setCollapsedIds((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
-    });
-    setVisibleNodeBudget((current) =>
-      budgetAfterNodeExpand(current, outgoingRef.current, id, childExtraRef.current),
-    );
-  }, []);
-
-  const collapseNode = useCallback((id: string) => {
-    setCollapsedIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
-    setExpandedIds((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
-    });
-    setChildExtra((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Map(prev);
-      next.delete(id);
-      return next;
-    });
-  }, []);
-
-  const revealMoreChildren = useCallback((id: string) => {
-    setChildExtra((prev) => {
-      const next = new Map(prev);
-      next.set(id, (prev.get(id) ?? 0) + CHILD_REVEAL_STEP);
-      return next;
-    });
-    setCollapsedIds((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
-    });
-    setExpandedIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
-    setVisibleNodeBudget((current) => Math.min(MAX_RENDERED_NODES, current + CHILD_REVEAL_STEP));
-  }, []);
-
-  const expandAll = useCallback(() => {
-    setMaxDepth(graphMaxDepth);
-    setVisibleNodeBudget(MAX_RENDERED_NODES);
-    setFullProjectionRequested(true);
-    setExpandedIds(new Set());
-    setCollapsedIds(new Set());
-    setChildExtra(new Map());
-  }, [graphMaxDepth]);
-
-  /** 隐藏深层：回到默认前 3 层，并清掉所有手动展开/收起 */
-  const collapseToDefault = useCallback(() => {
-    setMaxDepth(DEFAULT_MAX_DEPTH);
-    setVisibleNodeBudget(DEFAULT_VISIBLE_NODE_BUDGET);
-    setFullProjectionRequested(false);
-    setExpandedIds(new Set());
-    setCollapsedIds(new Set());
-    setChildExtra(new Map());
-  }, []);
-
-  const depthReachable = useMemo(() => {
-    if (!data) return new Set<string>();
-    return computeVisibleIds(
-      data.nodes,
-      data.edges,
-      depths,
-      effectiveMaxDepth,
-      expandedIds,
-      collapsedIds,
-      undefined,
-      outgoing,
-    );
-  }, [collapsedIds, data, depths, effectiveMaxDepth, expandedIds, outgoing]);
-
-  const layeredVisible = useMemo(() => {
-    if (!data) return new Set<string>();
-    if (fullProjectionRequested) return depthReachable;
-    return computeVisibleIds(
-      data.nodes,
-      data.edges,
-      depths,
-      effectiveMaxDepth,
-      expandedIds,
-      collapsedIds,
-      (id) => childLimitFor(id, childExtra),
-      outgoing,
-    );
-  }, [childExtra, collapsedIds, data, depthReachable, depths, effectiveMaxDepth, expandedIds, fullProjectionRequested, outgoing]);
+  const projection = useCanvasProjectionState(data);
+  resetProjectionRef.current = projection.resetProjection;
 
   const filterActive = Boolean(
     kindFilter.length || severityFilter.length || roleFilter.length || statusFilter.length || query.trim(),
-  );
-
-  const expandedPriorityIds = useMemo(
-    () =>
-      expandedIds.size > 0
-        ? collectExpandedPriorityIds(expandedIds, outgoing, (id) => childLimitFor(id, childExtra))
-        : undefined,
-    [childExtra, expandedIds, outgoing],
   );
 
   /**
@@ -335,19 +150,19 @@ export function CanvasView({
 
     if (!filterActive) {
       const capped = capRenderedIds(
-        layeredVisible,
+        projection.layeredVisible,
         data.nodes,
-        depths,
-        fullProjectionRequested ? MAX_RENDERED_NODES : visibleNodeBudget,
-        expandedPriorityIds,
+        projection.depths,
+        projection.fullProjectionRequested ? MAX_RENDERED_NODES : projection.visibleNodeBudget,
+        projection.expandedPriorityIds,
       );
-      return { displayIds: capped.ids, matchedCount: layeredVisible.size, renderTruncated: capped.truncated };
+      return { displayIds: capped.ids, matchedCount: projection.layeredVisible.size, renderTruncated: capped.truncated };
     }
 
     return filterCanvasNodeIds({
       data,
-      depthReachable,
-      depths,
+      depthReachable: projection.depthReachable,
+      depths: projection.depths,
       kindFilter,
       severityFilter,
       roleFilter,
@@ -357,19 +172,19 @@ export function CanvasView({
     });
   }, [
     data,
-    depthReachable,
-    depths,
-    expandedPriorityIds,
     filterActive,
-    fullProjectionRequested,
     kindFilter,
-    layeredVisible,
+    projection.depthReachable,
+    projection.depths,
+    projection.expandedPriorityIds,
+    projection.fullProjectionRequested,
+    projection.layeredVisible,
+    projection.visibleNodeBudget,
     query,
     roleFilter,
     severityFilter,
     showContext,
     statusFilter,
-    visibleNodeBudget,
   ]);
 
   const traceIds = useMemo(() => findingTraceIds(trace, data), [data, trace]);
@@ -390,6 +205,43 @@ export function CanvasView({
     return visibleTopologyEdges(data.edges, displayIds, topologyTrace);
   }, [data, displayIds, topologyTrace]);
 
+  const rawVisibleNodes = useMemo(
+    () => (data && displayIds.size > 0 ? data.nodes.filter((n) => displayIds.has(n.id)) : []),
+    [data, displayIds],
+  );
+
+  const clusterPinnedIds = useMemo(() => {
+    const pinned = new Set<string>(traceIds.nodeIds);
+    if (focusNodeId) pinned.add(focusNodeId);
+    if (selected?.id) pinned.add(selected.id);
+    return pinned;
+  }, [focusNodeId, selected?.id, traceIds.nodeIds]);
+
+  const clusterProjection = useMemo(
+    () =>
+      buildClusterProjection({
+        nodes: rawVisibleNodes,
+        edges: visibleTopology,
+        enabled: !filterActive && !(traceActive && traceMode === "hide") && !projection.fullProjectionRequested,
+        expandedClusterIds: projection.expandedClusterIds,
+        pinnedIds: clusterPinnedIds,
+      }),
+    [
+      clusterPinnedIds,
+      filterActive,
+      projection.expandedClusterIds,
+      projection.fullProjectionRequested,
+      rawVisibleNodes,
+      traceActive,
+      traceMode,
+      visibleTopology,
+    ],
+  );
+
+  const expandAllClusters = useCallback(() => {
+    projection.expandClusterIds(clusterProjection.clusters.map((cluster) => cluster.id));
+  }, [clusterProjection.clusters, projection]);
+
   const {
     layoutSubgraph,
     fallbackPos,
@@ -398,16 +250,21 @@ export function CanvasView({
     layoutReady,
     resetLayout,
   } = useCanvasLayout({
-    data,
-    displayIds,
-    visibleTopology,
+    nodes: clusterProjection.nodes,
+    edges: clusterProjection.edges,
+    clusters: clusterProjection.clusters,
     elkNodeThreshold: ELK_NODE_THRESHOLD,
   });
   resetLayoutRef.current = resetLayout;
 
   const handlers = useMemo(
-    () => ({ expandNode, collapseNode, revealMoreChildren }),
-    [collapseNode, expandNode, revealMoreChildren],
+    () => ({
+      expandNode: projection.expandNode,
+      collapseNode: projection.collapseNode,
+      revealMoreChildren: projection.revealMoreChildren,
+      expandCluster: projection.expandCluster,
+    }),
+    [projection.collapseNode, projection.expandCluster, projection.expandNode, projection.revealMoreChildren],
   );
 
   const broadcastProjection = useMemo(
@@ -426,25 +283,25 @@ export function CanvasView({
     [broadcastProjection, selectedBroadcastOverlayNodeId],
   );
 
-  // 只物化当前展示子图的 flow 节点，坐标来自最新布局；操作回调由稳定 Context 派发。
+  // 只物化当前展示子图的 flow 节点（含语义聚合簇），坐标来自最新布局；操作回调由稳定 Context 派发。
   const { visibleNodes, visibleEdges } = useMemo(() => {
     if (!data || displayIds.size === 0) return { visibleNodes: [] as Node[], visibleEdges: [] as Edge[] };
     const subset: CanvasData = {
       ...data,
-      nodes: data.nodes.filter((n) => displayIds.has(n.id)),
-      edges: visibleTopology,
+      nodes: clusterProjection.nodes,
+      edges: clusterProjection.edges,
     };
     const flow = toFlow(
       subset,
       elkPos,
       elkEdgePoints,
       fallbackPos,
-      depths,
-      effectiveMaxDepth,
-      expandedIds,
-      collapsedIds,
-      outgoing,
-      childExtra,
+      projection.depths,
+      projection.effectiveMaxDepth,
+      projection.expandedIds,
+      projection.collapsedIds,
+      projection.outgoing,
+      projection.childExtra,
       null,
       traceActive ? traceIds.nodeIds : new Set<string>(),
       traceActive ? traceIds.edgeIds : new Set<string>(),
@@ -452,29 +309,37 @@ export function CanvasView({
       broadcasts,
       active && subset.nodes.length <= 80 && subset.edges.length <= 160,
       !filterActive,
+      clusterProjection.clusters,
     );
     return { visibleNodes: flow.nodes, visibleEdges: flow.edges };
   }, [
     active,
     broadcasts,
-    childExtra,
-    collapsedIds,
+    clusterProjection.clusters,
+    clusterProjection.edges,
+    clusterProjection.nodes,
     data,
-    depths,
     displayIds,
-    effectiveMaxDepth,
     elkEdgePoints,
     elkPos,
-    expandedIds,
     fallbackPos,
     filterActive,
-    outgoing,
+    projection.childExtra,
+    projection.collapsedIds,
+    projection.depths,
+    projection.effectiveMaxDepth,
+    projection.expandedIds,
+    projection.outgoing,
     traceActive,
     traceIds.edgeIds,
     traceIds.nodeIds,
     traceMode,
-    visibleTopology,
   ]);
+
+  const highlightVisibleIds = useMemo(
+    () => new Set(visibleNodes.map((node) => node.id)),
+    [visibleNodes],
+  );
 
   const {
     resetHighlight,
@@ -485,7 +350,7 @@ export function CanvasView({
   } = useCanvasHighlight({
     active,
     canvasRootRef,
-    displayIds,
+    displayIds: highlightVisibleIds,
     visibleEdges,
     visibleNodes,
   });
@@ -524,23 +389,13 @@ export function CanvasView({
 
   const depthHiddenCount = useMemo(() => {
     if (!data) return 0;
-    return data.nodes.length - depthReachable.size;
-  }, [data, depthReachable]);
+    return data.nodes.length - projection.depthReachable.size;
+  }, [data, projection.depthReachable]);
   const layeredHiddenCount = useMemo(() => {
     if (filterActive) return 0;
-    return Math.max(0, depthReachable.size - layeredVisible.size);
-  }, [depthReachable, filterActive, layeredVisible]);
-  const canRevealMoreProjection = !filterActive && !fullProjectionRequested && renderTruncated > 0;
-  const revealMoreProjection = useCallback(() => {
-    setVisibleNodeBudget((current) => nextVisibleNodeBudget(current, layeredVisible.size));
-  }, [layeredVisible.size]);
-
-  const manualOverrideCount = expandedIds.size + collapsedIds.size;
-  const isFullyOpen =
-    fullProjectionRequested && effectiveMaxDepth >= graphMaxDepth && expandedIds.size === 0 && collapsedIds.size === 0;
-  const isDefaultCollapsed =
-    !fullProjectionRequested && visibleNodeBudget === DEFAULT_VISIBLE_NODE_BUDGET &&
-    maxDepth === DEFAULT_MAX_DEPTH && expandedIds.size === 0 && collapsedIds.size === 0;
+    return Math.max(0, projection.depthReachable.size - projection.layeredVisible.size);
+  }, [filterActive, projection.depthReachable, projection.layeredVisible]);
+  const canRevealMoreProjection = !filterActive && !projection.fullProjectionRequested && renderTruncated > 0;
 
   const visibleFocusNodeId = focusNodeId && displayIds.has(focusNodeId) ? focusNodeId : null;
   const viewportGeneration = resolveViewportGeneration(
@@ -553,6 +408,10 @@ export function CanvasView({
 
   const onNodeClick = useCallback(
     (_: unknown, node: Node) => {
+      if (node.type === "cluster") {
+        projection.expandCluster(node.id);
+        return;
+      }
       const found = data?.nodes.find((n) => n.id === node.id) ?? null;
       if (found?.node_type === "fact" && onOpenFact) {
         clearSelected();
@@ -565,7 +424,7 @@ export function CanvasView({
       }
       hydrateAndSelectNode(found, true);
     },
-    [clearSelected, data, hydrateAndSelectNode, onOpenFact, setSelected],
+    [clearSelected, data, hydrateAndSelectNode, onOpenFact, projection, setSelected],
   );
 
   if (!data && error)
@@ -590,15 +449,13 @@ export function CanvasView({
   const hiddenEdgesLabel = hiddenEdgeHint(hiddenEdgeCount);
   const depthSummary =
     [
-      `深度 ≤${effectiveMaxDepth}`,
-      depthHiddenCount > 0 ? `藏 ${depthHiddenCount}` : null,
-      layeredHiddenCount > 0 ? `分层 ${layeredHiddenCount}` : null,
-      renderTruncated > 0
-        ? `${fullProjectionRequested || filterActive ? "上限截" : "批次藏"} ${renderTruncated}`
-        : null,
+      `显示 ${visibleNodes.length} / ${totalNodeCount}`,
+      clusterProjection.clusters.length > 0 ? `收拢 ${clusterProjection.clusters.length} 组` : null,
+      depthHiddenCount > 0 ? `未展开 ${depthHiddenCount}` : null,
+      renderTruncated > 0 ? `可继续加载 ${renderTruncated}` : null,
     ].filter(Boolean).join(" · ");
   const manualOverrideHint =
-    manualOverrideCount > 0 ? ` · 手调 ${manualOverrideCount}` : "";
+    projection.manualOverrideCount > 0 ? ` · 手调 ${projection.manualOverrideCount}` : "";
 
   return (
     <div ref={canvasRootRef} className="canvas-view-root relative h-full w-full">
@@ -671,30 +528,27 @@ export function CanvasView({
               depthHiddenCount={depthHiddenCount}
               layeredHiddenCount={layeredHiddenCount}
               renderTruncated={renderTruncated}
-              fullProjectionRequested={fullProjectionRequested}
-              manualOverrideCount={manualOverrideCount}
-              expandedCount={expandedIds.size}
-              collapsedCount={collapsedIds.size}
+              clusterCount={clusterProjection.clusters.length}
+              clusteredNodeCount={clusterProjection.clusteredNodeCount}
+              onExpandAllClusters={expandAllClusters}
+              fullProjectionRequested={projection.fullProjectionRequested}
+              manualOverrideCount={projection.manualOverrideCount}
+              expandedCount={projection.expandedIds.size}
+              collapsedCount={projection.collapsedIds.size}
               manualOverrideHint={manualOverrideHint}
               hiddenEdgesLabel={hiddenEdgesLabel}
               elkSkipped={layoutSubgraph.nodes.length > ELK_NODE_THRESHOLD}
               depthSummary={depthSummary}
-              maxDepth={maxDepth}
-              graphMaxDepth={graphMaxDepth}
-              onChangeMaxDepth={setMaxDepth}
-              onBlurMaxDepth={() => {
-                // 失焦兜底：非法/空 → 默认 3；超出图深 → 夹到图深
-                setMaxDepth((d) => {
-                  if (!Number.isFinite(d) || d < 1) return DEFAULT_MAX_DEPTH;
-                  return Math.max(1, Math.min(graphMaxDepth, Math.trunc(d)));
-                });
-              }}
-              isFullyOpen={isFullyOpen}
-              isDefaultCollapsed={isDefaultCollapsed}
-              onExpandAll={expandAll}
-              onCollapseToDefault={collapseToDefault}
+              maxDepth={projection.maxDepth}
+              graphMaxDepth={projection.graphMaxDepth}
+              onChangeMaxDepth={projection.setMaxDepth}
+              onBlurMaxDepth={projection.blurMaxDepth}
+              isFullyOpen={projection.isFullyOpen}
+              isDefaultCollapsed={projection.isDefaultCollapsed}
+              onExpandAll={projection.expandAll}
+              onCollapseToDefault={projection.collapseToDefault}
               canRevealMoreProjection={canRevealMoreProjection}
-              onRevealMoreProjection={revealMoreProjection}
+              onRevealMoreProjection={projection.revealMoreProjection}
               kindFilter={kindFilter}
               onChangeKindFilter={setKindFilter}
               severityFilter={severityFilter}

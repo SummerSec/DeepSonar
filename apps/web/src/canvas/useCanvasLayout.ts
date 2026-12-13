@@ -1,21 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CanvasData, CanvasNode } from "../api";
+import type { CanvasEdge, CanvasNode } from "../api";
 import {
   elkLayout,
   layoutConstraintEdges,
   layoutNodes,
+  nodeDimensionsFor,
+  type ElkInputNode,
   type LayoutPoint,
 } from "../layout";
+import type { CanvasClusterGroup } from "./canvas-clusters";
+import { clusterEdgeId } from "./canvas-projection";
 
 export function useCanvasLayout({
-  data,
-  displayIds,
-  visibleTopology,
+  nodes,
+  edges,
+  clusters,
   elkNodeThreshold,
 }: {
-  data: CanvasData | null;
-  displayIds: ReadonlySet<string>;
-  visibleTopology: CanvasData["edges"];
+  nodes: readonly CanvasNode[];
+  edges: readonly CanvasEdge[];
+  clusters: readonly CanvasClusterGroup[];
   elkNodeThreshold: number;
 }) {
   const [elkResult, setElkResult] = useState<{
@@ -30,28 +34,48 @@ export function useCanvasLayout({
     setElkResult(null);
   }, []);
 
-  const primaryLayoutEdges = useMemo(
-    () => layoutConstraintEdges(visibleTopology, data?.nodes ?? []),
-    [data?.nodes, visibleTopology],
-  );
+  const layoutSubgraph = useMemo(() => {
+    if (nodes.length === 0) {
+      return {
+        nodes: [] as ElkInputNode[],
+        edges: [] as CanvasEdge[],
+      };
+    }
+    const clusterDims = nodeDimensionsFor({
+      node_type: "cluster" as unknown as CanvasNode["node_type"],
+    });
+    const combinedNodes: ElkInputNode[] = [
+      ...nodes,
+      ...clusters.map((cluster) => ({
+        id: cluster.id,
+        node_type: "cluster" as const,
+        width: clusterDims.width,
+        height: clusterDims.height,
+      })),
+    ];
+    const combinedEdges: CanvasEdge[] = [
+      ...edges,
+      ...clusters.map((cluster) => ({
+        id: clusterEdgeId(cluster.id),
+        from_node_id: cluster.parentId,
+        to_node_id: cluster.id,
+        edge_type: cluster.edgeType,
+      })),
+    ];
+    return {
+      nodes: combinedNodes,
+      edges: layoutConstraintEdges(combinedEdges, combinedNodes),
+    };
+  }, [clusters, edges, nodes]);
 
   const layoutKey = useMemo(() => {
-    if (!data || displayIds.size === 0) return "";
-    const nids = [...displayIds].sort().join(",");
-    const eids = primaryLayoutEdges.map((edge) => edge.id).sort().join(",");
+    if (layoutSubgraph.nodes.length === 0) return "";
+    const nids = layoutSubgraph.nodes.map((n) => n.id).sort().join(",");
+    const eids = layoutSubgraph.edges.map((edge) => edge.id).sort().join(",");
     return `${nids}|${eids}`;
-  }, [data, displayIds, primaryLayoutEdges]);
+  }, [layoutSubgraph]);
 
-  const layoutSubgraph = useMemo(() => {
-    if (!data || !layoutKey) return { nodes: [] as CanvasNode[], edges: [] as CanvasData["edges"] };
-    return {
-      nodes: data.nodes.filter((n) => displayIds.has(n.id)),
-      edges: primaryLayoutEdges,
-    };
-  }, [data, displayIds, layoutKey, primaryLayoutEdges]);
-
-  // elkjs：在单例 Web Worker 中对当前展示子图重算最优分层布局。超过阈值跳过 ELK，用列布局兜底，
-  // 不再使用服务端默认 (0,0) 叠在一起。
+  // elkjs：在单例 Web Worker 中对当前展示子图（含语义聚合簇）重算最优分层布局。
   useEffect(() => {
     const seq = ++requestSeqRef.current;
     if (layoutSubgraph.nodes.length === 0 || layoutSubgraph.nodes.length > elkNodeThreshold) {

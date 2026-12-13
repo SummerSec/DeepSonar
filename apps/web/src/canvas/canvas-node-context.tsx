@@ -4,6 +4,7 @@ export type CanvasNodeActions = {
   expandNode: (id: string) => void;
   collapseNode: (id: string) => void;
   revealMoreChildren: (id: string) => void;
+  expandCluster?: (clusterId: string) => void;
 };
 
 const CanvasNodeActionsContext = createContext<CanvasNodeActions | null>(null);
@@ -25,6 +26,7 @@ export function CanvasNodeActionsProvider({
       expandNode: (id: string) => latestRef.current.expandNode(id),
       collapseNode: (id: string) => latestRef.current.collapseNode(id),
       revealMoreChildren: (id: string) => latestRef.current.revealMoreChildren(id),
+      expandCluster: (clusterId: string) => latestRef.current.expandCluster?.(clusterId),
     }),
     [],
   );

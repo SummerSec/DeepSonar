@@ -27,6 +27,9 @@ export function CanvasFilterPanel({
   depthHiddenCount,
   layeredHiddenCount,
   renderTruncated,
+  clusterCount,
+  clusteredNodeCount,
+  onExpandAllClusters,
   fullProjectionRequested,
   manualOverrideCount,
   expandedCount,
@@ -78,6 +81,9 @@ export function CanvasFilterPanel({
   depthHiddenCount: number;
   layeredHiddenCount: number;
   renderTruncated: number;
+  clusterCount: number;
+  clusteredNodeCount: number;
+  onExpandAllClusters: () => void;
   fullProjectionRequested: boolean;
   manualOverrideCount: number;
   expandedCount: number;
@@ -167,6 +173,7 @@ export function CanvasFilterPanel({
                 {filterActive
                   ? `命中 ${matchedCount} / ${totalNodeCount}`
                   : `显示 ${visibleNodeCount} / ${totalNodeCount}`}
+                {clusterCount > 0 ? ` · 收拢 ${clusterCount} 组（${clusteredNodeCount} 个）` : ""}
                 {depthHiddenCount > 0 ? ` · 深度藏 ${depthHiddenCount}` : ""}
                 {layeredHiddenCount > 0 ? ` · 首批隐藏 ${layeredHiddenCount}` : ""}
                 {renderTruncated > 0
@@ -262,6 +269,16 @@ export function CanvasFilterPanel({
                   title={`按稳定顺序继续显示最多 ${Math.min(renderTruncated, VISIBLE_NODE_REVEAL_STEP)} 个节点`}
                 >
                   继续显示 {Math.min(renderTruncated, VISIBLE_NODE_REVEAL_STEP)} 个
+                </button>
+              )}
+              {clusterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onExpandAllClusters}
+                  className="rounded-full px-2.5 py-1 font-mono text-[10px] text-acc-400 ring-1 ring-acc-400/25 transition-colors hover:bg-acc-400/[.08]"
+                  title={`展开当前收拢的 ${clusterCount} 个语义分组（共 ${clusteredNodeCount} 个节点）`}
+                >
+                  展开收拢分组 · {clusterCount}
                 </button>
               )}
               {depthHiddenCount > 0 && (
