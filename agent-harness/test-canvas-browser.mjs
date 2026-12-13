@@ -33,6 +33,7 @@ const WEB_DIST_DIR = path.join(REPO_ROOT, "apps", "web", "dist");
 const NOW = "2026-11-30T12:00:00.000Z";
 const PROJECT_ID = "proj-browser-canvas";
 const CANVAS_ID = "canvas-browser-regression";
+const BUDGET_CANVAS_ID = "canvas-budget-regression";
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -177,6 +178,82 @@ function makeDeltaEdges() {
   ];
 }
 
+function makeBudgetRegressionGraph() {
+  const nodes = [
+    {
+      id: "b-root",
+      node_type: "root",
+      title: "Budget Regression Root",
+      body_json: { summary: "Verify paired expand/collapse budget" },
+      x: 40,
+      y: 120,
+      w: 240,
+      h: 120,
+      status: "running",
+      verification_status: null,
+      job_id: null,
+      updated_at: NOW,
+    },
+  ];
+  const edges = [];
+  for (let i = 0; i < 3; i += 1) {
+    const intentId = `b-intent-${i}`;
+    nodes.push({
+      id: intentId,
+      node_type: "intent",
+      title: `Intent ${i}`,
+      body_json: { role_type: "web_audit" },
+      x: 320,
+      y: i * 160,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: null,
+      job_id: `job-b-intent-${i}`,
+      updated_at: NOW,
+    });
+    edges.push({ id: `e-root-${intentId}`, from_node_id: "b-root", to_node_id: intentId, edge_type: "child" });
+  }
+  for (let i = 0; i < 28; i += 1) {
+    const factId = `b-fact-${i}`;
+    const parentId = `b-intent-${i % 3}`;
+    nodes.push({
+      id: factId,
+      node_type: "fact",
+      title: `Shallow Fact ${i}`,
+      body_json: { description: `Fact ${i}` },
+      x: 640,
+      y: i * 60,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: "unverified",
+      job_id: null,
+      updated_at: NOW,
+    });
+    edges.push({ id: `e-${parentId}-${factId}`, from_node_id: parentId, to_node_id: factId, edge_type: "produces" });
+  }
+  for (let i = 0; i < 4; i += 1) {
+    const deepId = `b-deep-${i}`;
+    nodes.push({
+      id: deepId,
+      node_type: "finding",
+      title: `Deep Finding ${i}`,
+      body_json: { severity: "low", verify_status: "confirmed" },
+      x: 960,
+      y: i * 100,
+      w: 240,
+      h: 120,
+      status: "done",
+      verification_status: null,
+      job_id: null,
+      updated_at: NOW,
+    });
+    edges.push({ id: `e-b-fact-0-${deepId}`, from_node_id: "b-fact-0", to_node_id: deepId, edge_type: "produces" });
+  }
+  return { nodes, edges };
+}
+
 function makeMessages() {
   return Array.from({ length: 6 }, (_, index) => ({
     id: `msg-${index + 1}`,
@@ -315,6 +392,82 @@ function startHarnessServer(state) {
       }
       if (apiPath === `/projects/${PROJECT_ID}/reports`) {
         return sendJson(res, 200, { project_id: PROJECT_ID, tasks: [] });
+      }
+      if (apiPath === `/canvases/${BUDGET_CANVAS_ID}/summary`) {
+        const graph = makeBudgetRegressionGraph();
+        return sendJson(res, 200, {
+          canvas_id: BUDGET_CANVAS_ID,
+          revision: "1",
+          floor_revision: "0",
+          projection: "L0",
+          watermark: NOW,
+          live: true,
+          canvas: {
+            id: BUDGET_CANVAS_ID,
+            title: "Budget Regression Task",
+            project_id: PROJECT_ID,
+            target_json: { intent: { title: "Budget Regression", content: "Paired expand and collapse" } },
+            change_revision: "1",
+            change_floor_revision: "0",
+            active_count: 1,
+            execution_active_count: 1,
+            pending_count: 0,
+            job_count: 3,
+            started_at: NOW,
+            ended_at: null,
+            root_status: "running",
+            report_status: null,
+          },
+          nodes: graph.nodes,
+          edges: graph.edges,
+          convergence: { hub_paused: false, auto_stopped: false },
+        });
+      }
+      if (apiPath === `/canvases/${BUDGET_CANVAS_ID}/delta`) {
+        return sendJson(res, 200, {
+          canvas_id: BUDGET_CANVAS_ID,
+          since: reqUrl.searchParams.get("since") ?? "0",
+          upper_revision: "1",
+          floor_revision: "0",
+          upsert_nodes: [],
+          delete_node_ids: [],
+          upsert_edges: [],
+          delete_edge_ids: [],
+          upsert_meta: [],
+          active_count: 1,
+          execution_active_count: 1,
+          pending_count: 0,
+          job_count: 3,
+          started_at: NOW,
+          ended_at: null,
+          root_status: "running",
+          report_status: null,
+          projection: "L0_DELTA",
+          live: true,
+        });
+      }
+      if (apiPath === `/canvases/${BUDGET_CANVAS_ID}/messages` || apiPath === `/canvases/${BUDGET_CANVAS_ID}/broadcasts`) {
+        return sendJson(res, 200, { canvas_id: BUDGET_CANVAS_ID, items: [], total: 0, truncated: false });
+      }
+      if (apiPath === `/canvases/${BUDGET_CANVAS_ID}/facts`) {
+        return sendJson(res, 200, emptyPage());
+      }
+      if (apiPath === `/canvases/${BUDGET_CANVAS_ID}/facts/summary`) {
+        return sendJson(res, 200, {
+          canvas_id: BUDGET_CANVAS_ID,
+          total: 28,
+          verification_status: [],
+          conflict_count: 0,
+          latest_updated_at: NOW,
+        });
+      }
+      if (apiPath === `/canvases/${BUDGET_CANVAS_ID}/convergence`) {
+        return sendJson(res, 200, {
+          canvas_id: BUDGET_CANVAS_ID,
+          convergence: { hub_paused: false, auto_stopped: false },
+          minVerifySeverity: "high",
+          careSeverities: ["critical", "high"],
+        });
       }
       if (apiPath === `/canvases/${CANVAS_ID}/summary`) {
         state.summaryRequestCount += 1;
@@ -948,6 +1101,93 @@ async function run() {
     );
     assert.equal(collapsed, true, "Both ledgers must collapse after clicking their toggle buttons");
     console.log("[canvas-browser] Scenario 2 passed: stack bounded, scrollable, both toggles clickable at ~310px canvas & 320px viewport");
+
+    // -------------------------------------------------------------------------
+    // Scenario 3: Truncated default budget — repeated expand/collapse restores
+    // exact initial visible set without leaking unrelated branches, while
+    // explicit "继续显示" still raises base budget cleanly.
+    // -------------------------------------------------------------------------
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await cdp.send("Page.navigate", {
+      url: `${baseUrl}/projects/${PROJECT_ID}/tasks/${BUDGET_CANVAS_ID}?tab=canvas`,
+    });
+
+    const initialBudgetIds = await waitFor(
+      async () => {
+        const ids = await cdp.evaluate(`Array.from(document.querySelectorAll('.react-flow__node')).map((el) => el.getAttribute('data-id')).filter(Boolean).sort()`);
+        return ids.length === 24 && ids.includes("b-fact-0") ? ids : null;
+      },
+      { timeoutMs: 12000, label: "initial truncated 24-node budget projection" },
+    );
+    assert.equal(initialBudgetIds.includes("b-deep-0"), false, "depth-4 children must start hidden");
+
+    for (let round = 1; round <= 2; round += 1) {
+      const clickedExpand = await cdp.evaluate(`(() => {
+        const btn = document.querySelector('.react-flow__node[data-id="b-fact-0"] button[aria-expanded="false"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert.equal(clickedExpand, true, `round ${round}: expand button on b-fact-0 must be clickable`);
+
+      const expandedIds = await waitFor(
+        async () => {
+          const ids = await cdp.evaluate(`Array.from(document.querySelectorAll('.react-flow__node')).map((el) => el.getAttribute('data-id')).filter(Boolean).sort()`);
+          return ids.length === 28 && ids.includes("b-deep-0") && ids.includes("b-deep-3") ? ids : null;
+        },
+        { timeoutMs: 8000, label: `round ${round}: all 4 direct children visible after expand` },
+      );
+      for (let i = 0; i < 4; i += 1) {
+        assert.equal(expandedIds.includes(`b-deep-${i}`), true, `round ${round}: b-deep-${i} must be visible`);
+      }
+
+      const clickedCollapse = await cdp.evaluate(`(() => {
+        const btn = document.querySelector('.react-flow__node[data-id="b-fact-0"] button[aria-expanded="true"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert.equal(clickedCollapse, true, `round ${round}: collapse button on b-fact-0 must be clickable`);
+
+      const collapsedIds = await waitFor(
+        async () => {
+          const ids = await cdp.evaluate(`Array.from(document.querySelectorAll('.react-flow__node')).map((el) => el.getAttribute('data-id')).filter(Boolean).sort()`);
+          return ids.length === 24 ? ids : null;
+        },
+        { timeoutMs: 8000, label: `round ${round}: visible node count restored to 24 after collapse` },
+      );
+      assert.deepEqual(
+        collapsedIds,
+        initialBudgetIds,
+        `round ${round}: collapsing b-fact-0 must restore the exact initial visible node set`,
+      );
+    }
+
+    // Explicit "继续显示" still increases the base budget and survives expand/collapse.
+    await cdp.evaluate(`document.querySelector('button.canvas-filter-toggle')?.click()`);
+    await waitFor(
+      async () =>
+        cdp.evaluate(`Array.from(document.querySelectorAll('.canvas-filter-panel button')).some((b) => (b.textContent || '').includes('继续显示'))`),
+      { timeoutMs: 5000, label: "reveal more button visible in filter panel" },
+    );
+    await cdp.evaluate(`(() => {
+      const btn = Array.from(document.querySelectorAll('.canvas-filter-panel button'))
+        .find((b) => (b.textContent || '').includes('继续显示'));
+      btn?.click();
+    })()`);
+    await waitFor(
+      async () => {
+        const count = await cdp.evaluate(`document.querySelectorAll('.react-flow__node').length`);
+        return count === 32 ? count : null;
+      },
+      { timeoutMs: 8000, label: "explicit reveal-more renders all 32 depth<=3 nodes" },
+    );
+    console.log("[canvas-browser] Scenario 3 passed: repeated expand/collapse restores exact 24-node set, explicit reveal-more reaches 32");
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));

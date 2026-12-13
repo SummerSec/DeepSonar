@@ -12,7 +12,7 @@ import "@xyflow/react/dist/style.css";
 import "./canvas-motion.css";
 import type { CanvasData, CanvasNode, FindingTrace } from "./api";
 import { deriveCanvasBroadcasts, visibleBroadcastOverlayEdges } from "./canvas-broadcasts";
-import { capRenderedIds, MAX_RENDERED_NODES } from "./graph-depth";
+import { capRenderedIds } from "./graph-depth";
 import { canvasEdgeTypes, ORTHOGONAL_EDGE_TYPE } from "./orthogonal-edge";
 import { JobDetailPanel } from "./JobDetailPanel";
 import { nodeTypes } from "./nodes";
@@ -153,7 +153,7 @@ export function CanvasView({
         projection.layeredVisible,
         data.nodes,
         projection.depths,
-        projection.fullProjectionRequested ? MAX_RENDERED_NODES : projection.visibleNodeBudget,
+        projection.effectiveVisibleBudget,
         projection.expandedPriorityIds,
       );
       return { displayIds: capped.ids, matchedCount: projection.layeredVisible.size, renderTruncated: capped.truncated };
@@ -176,10 +176,9 @@ export function CanvasView({
     kindFilter,
     projection.depthReachable,
     projection.depths,
+    projection.effectiveVisibleBudget,
     projection.expandedPriorityIds,
-    projection.fullProjectionRequested,
     projection.layeredVisible,
-    projection.visibleNodeBudget,
     query,
     roleFilter,
     severityFilter,

@@ -124,19 +124,65 @@ export function isEffectivelyExpanded(
   return depth < maxDepth;
 }
 
-export function budgetAfterNodeExpand(
-  currentBudget: number,
+/**
+ * 收集由用户手动展开（或父节点「再显示」）在当前可见子图中额外揭开的直接子节点，
+ * 仅作派生临时预算，不永久改写全局 visibleNodeBudget；收起父节点或祖先时自动归还。
+ */
+export function collectManualExpandRevealIds(
+  expandedIds: ReadonlySet<string>,
+  visibleIds: ReadonlySet<string>,
+  depths: ReadonlyMap<string, number>,
+  maxDepth: number,
   outgoing: ReadonlyMap<string, string[]>,
-  expandedNodeId: string,
+  extraByParent: ReadonlyMap<string, number>,
+): Set<string> {
+  const revealed = new Set<string>();
+  for (const parentId of expandedIds) {
+    if (!visibleIds.has(parentId)) continue;
+    const children = outgoing.get(parentId) ?? [];
+    if (children.length === 0) continue;
+    const limit = childLimitFor(parentId, extraByParent);
+    const parentDepth = depths.get(parentId) ?? 1;
+    if (parentDepth >= maxDepth) {
+      for (const childId of children.slice(0, limit)) {
+        // 排除指向浅层/根节点的回边与横边，避免已默认可见节点重复占用派生预算
+        if (visibleIds.has(childId) && (depths.get(childId) ?? 1) > maxDepth) {
+          revealed.add(childId);
+        }
+      }
+    } else {
+      const extra = extraByParent.get(parentId) ?? 0;
+      if (extra > 0) {
+        for (const childId of children.slice(DEFAULT_CHILD_LIMIT, limit)) {
+          if (visibleIds.has(childId)) revealed.add(childId);
+        }
+      }
+    }
+  }
+  return revealed;
+}
+
+export function effectiveVisibleNodeBudget(
+  baseBudget: number,
+  expandedIds: ReadonlySet<string>,
+  visibleIds: ReadonlySet<string>,
+  depths: ReadonlyMap<string, number>,
+  maxDepth: number,
+  outgoing: ReadonlyMap<string, string[]>,
   extraByParent: ReadonlyMap<string, number>,
   maximum = MAX_RENDERED_NODES,
 ): number {
-  const directChildren = outgoing.get(expandedNodeId)?.length ?? 0;
-  const limit = childLimitFor(expandedNodeId, extraByParent);
-  const revealed = Math.min(directChildren, limit);
-  const safeCurrent = Math.max(1, Math.trunc(currentBudget));
+  const safeBase = Math.max(1, Math.trunc(baseBudget));
   const safeMax = Math.max(1, Math.trunc(maximum));
-  return Math.min(safeMax, safeCurrent + revealed);
+  const revealed = collectManualExpandRevealIds(
+    expandedIds,
+    visibleIds,
+    depths,
+    maxDepth,
+    outgoing,
+    extraByParent,
+  );
+  return Math.min(safeMax, safeBase + revealed.size);
 }
 
 export function collectExpandedPriorityIds(
