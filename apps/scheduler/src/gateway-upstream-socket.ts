@@ -51,23 +51,73 @@ export async function startGatewayUpstreamSocket(input: {
   const path = join(input.dir, input.socketName);
   removeStaleSocket(path);
   const sockets = new Set<net.Socket>();
-  // allowHalfOpen: a client FIN after the request must not cut off the response.
+  // allowHalfOpen: a client FIN after the request must not cut off the response,
+  // and an early upstream reject+close (e.g. Fastify 413 while request body is
+  // still streaming) must flush buffered response bytes to the proxy instead of
+  // resetting the client socket before the status line arrives.
   const server = net.createServer({ allowHalfOpen: true }, (client) => {
     const upstream = net.connect({ host: input.targetHost, port: input.targetPort, allowHalfOpen: true });
     sockets.add(client);
     sockets.add(upstream);
-    const teardown = () => {
+    let clientClosed = false;
+    let upstreamClosed = false;
+    let drainTimer: NodeJS.Timeout | null = null;
+    const clearDrainTimer = () => {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+    };
+    const teardownBoth = () => {
+      clearDrainTimer();
+      clientClosed = true;
+      upstreamClosed = true;
       client.destroy();
       upstream.destroy();
       sockets.delete(client);
       sockets.delete(upstream);
     };
-    client.on("error", teardown);
-    upstream.on("error", teardown);
-    client.on("close", teardown);
-    upstream.on("close", teardown);
-    client.pipe(upstream);
-    upstream.pipe(client);
+    const finishClientAfterUpstream = () => {
+      upstreamClosed = true;
+      sockets.delete(upstream);
+      client.unpipe(upstream);
+      if (clientClosed) return;
+      if (upstream.bytesRead > 0) {
+        // Drain unread client request bytes while flushing queued upstream response bytes.
+        client.resume();
+        if (!client.writableEnded) client.end();
+        if (!drainTimer) {
+          drainTimer = setTimeout(() => {
+            if (!clientClosed) client.destroy();
+          }, 2_000);
+          drainTimer.unref();
+        }
+        return;
+      }
+      client.destroy();
+    };
+    client.on("end", () => {
+      if (!upstreamClosed && !upstream.writableEnded) upstream.end();
+    });
+    upstream.on("end", () => {
+      if (!clientClosed && !client.writableEnded) client.end();
+    });
+    client.on("error", teardownBoth);
+    client.on("close", () => {
+      clearDrainTimer();
+      clientClosed = true;
+      sockets.delete(client);
+      if (!upstreamClosed) upstream.destroy();
+    });
+    upstream.on("error", () => {
+      // Stop pushing client bytes into a broken/half-closed upstream without tearing down
+      // client yet so any buffered upstream response (e.g. early 413) can still drain
+      // before upstream emits "close".
+      client.unpipe(upstream);
+    });
+    upstream.on("close", finishClientAfterUpstream);
+    client.pipe(upstream, { end: false });
+    upstream.pipe(client, { end: false });
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

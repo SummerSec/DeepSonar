@@ -3,7 +3,7 @@ import path from "node:path";
 import { sql } from "../../db.js";
 import { DnsEvidenceSchema, type CaptureStatus, type IngestTrafficRecordInput, type RawTrafficPayload, type TrafficClass, type TrafficProtocol } from "./contract.js";
 import { isTrafficAuditAttemptAttached, revokeTrafficAuditIngestToken } from "./ingest-auth.js";
-import { finalizeTrafficCaptureSession, ingestTrafficRecord } from "./store.js";
+import { finalizeTrafficCaptureSession, ingestTrafficRecordIdempotent } from "./store.js";
 
 const CLASSES = new Set(["target", "platform_control", "model_gateway", "dns", "other"]);
 const PROTOCOLS = new Set(["http", "https", "ws", "wss", "sse", "dns_udp", "dns_tcp", "doh_dot", "tcp", "udp", "unknown"]);
@@ -127,8 +127,8 @@ export async function ingestTrafficAuditCaptureDir(
       ? (parsed as { blob_path: string }).blob_path
       : "";
     if (blobPath && !input.rawPayload) input.rawPayload = await readAddonBlob(path.dirname(file), blobPath);
-    await ingestTrafficRecord(input);
-    ingested += 1;
+    const result = await ingestTrafficRecordIdempotent(input);
+    if (result.outcome === "inserted") ingested += 1;
   }
   return { ingested, skipped };
 }

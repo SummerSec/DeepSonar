@@ -288,6 +288,7 @@ export const TrafficAuditAttachBodySchema = z.object({
 export const TrafficAuditIngestBatchBodySchema = z.object({
   records: z.array(z.record(z.string(), z.unknown())).max(100).default([]),
   dropped_delta: z.number().int().min(0).max(1_000_000).optional(),
+  dropped_total: z.number().int().min(0).max(1_000_000).optional(),
   alert_code: z.string().trim().min(1).max(120).optional(),
   alert_message: z.string().trim().min(1).max(1000).optional(),
   session_status: z.enum(["incomplete", "failed", "storage_full", "restarted"]).optional(),

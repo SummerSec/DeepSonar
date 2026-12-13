@@ -17,17 +17,17 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import deque
+import errno
 import hashlib
 from http import HTTPStatus
+import http.client
 import json
 import os
 import re
 import secrets
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -98,6 +98,9 @@ _SHIPPER_MAX_QUEUE = 2000
 _SHIPPER_BATCH_SIZE = 20
 _SHIPPER_MAX_BATCH_BYTES = 4 * 1024 * 1024
 _SHIPPER_MAX_RECORD_BYTES = 8 * 1024 * 1024
+_SHIPPER_SPLIT_RETRY_MIN_BYTES = 256 * 1024
+_SHIPPER_WRITE_CHUNK_BYTES = 64 * 1024
+_SHIPPER_MAX_BATCH_REQUEUES = 3
 _SHIPPER_POLL_INTERVAL_S = 0.2
 _SHIPPER_HTTP_TIMEOUT_S = 10.0
 _SHIPPER_RETRY_DELAYS_S = (0.1, 0.3, 0.7)
@@ -769,6 +772,36 @@ def parse_egress_trace_line(line: str) -> dict[str, Any] | None:
     return None
 
 
+def _is_payload_reset_error(err: str | None) -> bool:
+    if not err:
+        return False
+    if err in ("http_413", "http_502"):
+        return True
+    low = err.lower()
+    return any(
+        token in low
+        for token in (
+            "broken pipe",
+            "brokenpipeerror",
+            "connectionreseterror",
+            "connection reset",
+            "remotedisconnected",
+            "epipe",
+            "econnreset",
+        )
+    )
+
+
+def _is_transient_shipper_error(err: str | None) -> bool:
+    if not err:
+        return False
+    if err in ("http_429", "http_500", "http_502", "http_503", "http_504"):
+        return True
+    if err.startswith("http_"):
+        return False
+    return err not in ("missing_config", "invalid_ingest_url")
+
+
 class _SchedulerIngestShipper:
     """Non-blocking background shipper that hot-loads sidecar ingest.json and pushes batches to Scheduler."""
 
@@ -783,6 +816,8 @@ class _SchedulerIngestShipper:
         batch_size: int = _SHIPPER_BATCH_SIZE,
         max_batch_bytes: int = _SHIPPER_MAX_BATCH_BYTES,
         max_record_bytes: int = _SHIPPER_MAX_RECORD_BYTES,
+        split_retry_min_bytes: int = _SHIPPER_SPLIT_RETRY_MIN_BYTES,
+        max_batch_requeues: int = _SHIPPER_MAX_BATCH_REQUEUES,
         poll_interval_s: float = _SHIPPER_POLL_INTERVAL_S,
         retry_delays_s: tuple[float, ...] = _SHIPPER_RETRY_DELAYS_S,
         http_timeout_s: float = _SHIPPER_HTTP_TIMEOUT_S,
@@ -795,6 +830,8 @@ class _SchedulerIngestShipper:
         self._batch_size = max(1, batch_size)
         self._max_batch_bytes = max(1024, max_batch_bytes)
         self._max_record_bytes = max(1024, max_record_bytes)
+        self._split_retry_min_bytes = max(1024, split_retry_min_bytes)
+        self._max_batch_requeues = max(0, max_batch_requeues)
         self._poll_interval_s = max(0.02, poll_interval_s)
         self._retry_delays_s = retry_delays_s
         self._http_timeout_s = http_timeout_s
@@ -805,7 +842,9 @@ class _SchedulerIngestShipper:
         self._drained = threading.Event()
         self._drained.set()
         self._queue: deque[dict[str, Any]] = deque()
+        self._item_retries: dict[int, int] = {}
         self._pending_dropped = 0
+        self._acked_dropped = 0
         self._total_dropped = 0
         self._total_shipped = 0
         self._last_error: str | None = None
@@ -918,52 +957,84 @@ class _SchedulerIngestShipper:
                 pass
         return True
 
-    def _post_json(self, suffix: str, body: dict[str, Any]) -> tuple[bool, bool, str | None]:
+    def _post_json(
+        self,
+        suffix: str,
+        body: dict[str, Any],
+        *,
+        retry_delays_s: tuple[float, ...] | None = None,
+    ) -> tuple[bool, bool, str | None]:
         with self._lock:
             base_url = self._ingest_url
             token = self._ingest_token
         if not base_url or not token:
             return False, False, "missing_config"
         url = f"{base_url}/{suffix.lstrip('/')}"
+        parsed = urllib.parse.urlparse(url)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname or ""
+        if scheme not in ("http", "https") or not host:
+            return False, False, "invalid_ingest_url"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
         raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        # Bypass any proxy env vars when calling the internal Scheduler/gateway endpoint.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        delays = self._retry_delays_s if retry_delays_s is None else retry_delays_s
         last_err: str | None = None
-        for attempt in range(len(self._retry_delays_s) + 1):
-            req = urllib.request.Request(
-                url,
-                data=raw,
-                method="POST",
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {token}",
-                },
+        for attempt in range(len(delays) + 1):
+            # Direct http.client connection bypasses proxy env vars and lets us read an
+            # early HTTP response (e.g. 413/401/502) if the peer closes mid-upload.
+            conn: http.client.HTTPConnection = (
+                http.client.HTTPSConnection(host, port, timeout=self._http_timeout_s)
+                if scheme == "https"
+                else http.client.HTTPConnection(host, port, timeout=self._http_timeout_s)
             )
             try:
-                with opener.open(req, timeout=self._http_timeout_s) as resp:
-                    status = int(getattr(resp, "status", 200))
-                    if 200 <= status < 300:
-                        return True, False, None
-                    last_err = f"http_{status}"
-                    if status in (401, 403):
-                        return False, True, last_err
-                    if 400 <= status < 500:
-                        return False, False, last_err
-            except urllib.error.HTTPError as exc:
-                last_err = f"http_{exc.code}"
-                status_code = exc.code
+                conn.putrequest("POST", path)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Authorization", f"Bearer {token}")
+                conn.putheader("Content-Length", str(len(raw)))
+                conn.putheader("Connection", "close")
+                conn.endheaders()
+                early_resp: http.client.HTTPResponse | None = None
+                view = memoryview(raw)
+                for offset in range(0, len(raw), _SHIPPER_WRITE_CHUNK_BYTES):
+                    try:
+                        conn.send(view[offset : offset + _SHIPPER_WRITE_CHUNK_BYTES])
+                    except OSError as write_exc:
+                        is_peer_close = isinstance(
+                            write_exc, (BrokenPipeError, ConnectionResetError)
+                        ) or getattr(write_exc, "errno", None) in (errno.EPIPE, errno.ECONNRESET)
+                        if not is_peer_close:
+                            raise
+                        try:
+                            early_resp = conn.getresponse()
+                        except Exception:
+                            raise write_exc from None
+                        break
+                resp = early_resp if early_resp is not None else conn.getresponse()
+                status = int(resp.status)
                 try:
-                    exc.close()
+                    resp.read()
                 except Exception:
                     pass
-                if status_code in (401, 403):
+                if 200 <= status < 300:
+                    return True, False, None
+                last_err = f"http_{status}"
+                if status in (401, 403):
                     return False, True, last_err
-                if 400 <= status_code < 500:
+                if 400 <= status < 500:
                     return False, False, last_err
             except Exception as exc:
                 last_err = f"{type(exc).__name__}:{exc}"
-            if attempt < len(self._retry_delays_s) and not self._stop.is_set():
-                time.sleep(self._retry_delays_s[attempt])
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if attempt < len(delays) and not self._stop.is_set():
+                time.sleep(delays[attempt])
         return False, False, last_err
 
     def _send_attach(self) -> None:
@@ -1033,12 +1104,14 @@ class _SchedulerIngestShipper:
                 batch_bytes += est + 1
             dropped_delta = self._pending_dropped
             self._pending_dropped = 0
+            dropped_total = self._acked_dropped + dropped_delta
             err_msg = self._last_error
 
         while True:
             payload: dict[str, Any] = {"records": batch}
             if dropped_delta > 0:
                 payload["dropped_delta"] = dropped_delta
+                payload["dropped_total"] = dropped_total
                 payload["alert_code"] = "shipper_dropped"
                 payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
                 payload["session_status"] = "incomplete"
@@ -1046,20 +1119,29 @@ class _SchedulerIngestShipper:
             ok, revoked, err = self._post_json("ingest", payload)
             if ok:
                 with self._lock:
+                    for item in batch:
+                        self._item_retries.pop(id(item), None)
                     self._attached = True
                     self._total_shipped += len(batch)
+                    self._acked_dropped += dropped_delta
                     if not self._queue and self._pending_dropped == 0:
                         self._drained.set()
                     return bool(self._queue)
             if revoked:
                 with self._lock:
+                    self._item_retries.clear()
                     self._revoked = True
                     self._last_error = err
                     self._drained.set()
                 return False
-            # Recover from 413 Payload Too Large by splitting multi-record batches or
-            # downgrading a single oversized record to metadata-only instead of dropping.
-            if err == "http_413" and len(batch) > 1:
+            # Recover from 413 Payload Too Large — or large-body 502/Broken pipe/reset when
+            # an intermediate proxy or older Scheduler cuts the socket on an oversized batch —
+            # by splitting multi-record batches without losing raw_payload.
+            payload_bytes = self._estimate_item_bytes(payload)
+            size_related_reset = _is_payload_reset_error(err) and (
+                err == "http_413" or payload_bytes > self._split_retry_min_bytes
+            )
+            if size_related_reset and len(batch) > 1:
                 mid = max(1, len(batch) // 2)
                 overflow = batch[mid:]
                 batch = batch[:mid]
@@ -1068,9 +1150,63 @@ class _SchedulerIngestShipper:
                         self._queue.appendleft(item)
                 continue
             if err == "http_413" and len(batch) == 1 and "raw_payload" in batch[0]:
-                batch = [self._strip_oversized_raw_payload(batch[0])]
+                stripped = self._strip_oversized_raw_payload(batch[0])
+                with self._lock:
+                    self._item_retries.pop(id(batch[0]), None)
+                batch = [stripped]
                 continue
+            if (
+                batch
+                and _is_transient_shipper_error(err)
+                and not self._stop.is_set()
+                and self._max_batch_requeues > 0
+            ):
+                requeued = False
+                with self._lock:
+                    max_seen = max((self._item_retries.get(id(item), 0) for item in batch), default=0)
+                    if max_seen < self._max_batch_requeues and len(self._queue) + len(batch) <= self._max_queue:
+                        for item in batch:
+                            self._item_retries[id(item)] = self._item_retries.get(id(item), 0) + 1
+                        for item in reversed(batch):
+                            self._queue.appendleft(item)
+                        self._pending_dropped += dropped_delta
+                        self._last_error = err or "shipper_post_failed"
+                        requeued = True
+                if requeued:
+                    return False
+            if size_related_reset and len(batch) == 1 and "raw_payload" in batch[0]:
+                # Only after transient retries of the intact single record are exhausted
+                # (or during shutdown), probe once with a metadata-only copy so a genuine
+                # brief outage never strips raw_payload, while a persistent size-induced
+                # 502/reset still preserves the audit record instead of dropping it.
+                stripped = self._strip_oversized_raw_payload(batch[0])
+                probe_payload: dict[str, Any] = {"records": [stripped]}
+                if dropped_delta > 0:
+                    probe_payload["dropped_delta"] = dropped_delta
+                    probe_payload["dropped_total"] = dropped_total
+                    probe_payload["alert_code"] = "shipper_dropped"
+                    probe_payload["alert_message"] = err_msg or f"sidecar shipper dropped {dropped_delta} record(s)"
+                    probe_payload["session_status"] = "incomplete"
+                probe_ok, probe_revoked, probe_err = self._post_json("ingest", probe_payload, retry_delays_s=())
+                if probe_ok:
+                    with self._lock:
+                        self._item_retries.pop(id(batch[0]), None)
+                        self._attached = True
+                        self._total_shipped += 1
+                        self._acked_dropped += dropped_delta
+                        if not self._queue and self._pending_dropped == 0:
+                            self._drained.set()
+                        return bool(self._queue)
+                if probe_revoked:
+                    with self._lock:
+                        self._item_retries.clear()
+                        self._revoked = True
+                        self._last_error = probe_err
+                        self._drained.set()
+                    return False
             with self._lock:
+                for item in batch:
+                    self._item_retries.pop(id(item), None)
                 self._pending_dropped += dropped_delta + len(batch)
                 self._total_dropped += len(batch)
                 self._last_error = err or "shipper_post_failed"
@@ -1108,6 +1244,8 @@ class DeepSonarTrafficAuditAddon:
         shipper_max_queue: int = _SHIPPER_MAX_QUEUE,
         shipper_max_batch_bytes: int = _SHIPPER_MAX_BATCH_BYTES,
         shipper_max_record_bytes: int = _SHIPPER_MAX_RECORD_BYTES,
+        shipper_split_retry_min_bytes: int = _SHIPPER_SPLIT_RETRY_MIN_BYTES,
+        shipper_max_batch_requeues: int = _SHIPPER_MAX_BATCH_REQUEUES,
         shipper_poll_interval_s: float = _SHIPPER_POLL_INTERVAL_S,
         shipper_retry_delays_s: tuple[float, ...] = _SHIPPER_RETRY_DELAYS_S,
         handshake_retry_delays_s: tuple[float, ...] = _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S,
@@ -1177,6 +1315,8 @@ class DeepSonarTrafficAuditAddon:
                 max_queue=shipper_max_queue,
                 max_batch_bytes=shipper_max_batch_bytes,
                 max_record_bytes=shipper_max_record_bytes,
+                split_retry_min_bytes=shipper_split_retry_min_bytes,
+                max_batch_requeues=shipper_max_batch_requeues,
                 poll_interval_s=shipper_poll_interval_s,
                 retry_delays_s=shipper_retry_delays_s,
             )

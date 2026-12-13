@@ -703,3 +703,64 @@ test("#1097 unsupported transfer coding fails closed without killing the proxy",
   assert.equal((await headerProxyExchange(port)).status, 502);
   assert.equal((await proxyRequest(port, "GET", "/_deepsonar_health")).status, 200);
 });
+
+test("proxy preserves early 413 response while client is still streaming a large POST body", { timeout: 10000 }, async t => {
+  const port = await liveHeaderProxy(t, (req, res) => {
+    // Reject immediately on headers without waiting for request end.
+    req.resume();
+    res.writeHead(413, { "content-type": "application/json", connection: "close" });
+    res.end('{"error":"too_large"}');
+  });
+  const attemptId = "22222222-2222-4222-8222-222222222222";
+  const body = Buffer.alloc(1_200_000, 120);
+  const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: `/internal/traffic-audit/v1/attempts/${attemptId}/ingest`,
+        method: "POST",
+        agent: false,
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(body.length),
+        },
+      },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { text += chunk; });
+        res.on("end", () => {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          resolve({ status: res.statusCode ?? 0, body: text });
+          req.destroy();
+        });
+      },
+    );
+    req.on("error", (err) => {
+      if (timer) clearTimeout(timer);
+      if (!settled) reject(err);
+    });
+    req.flushHeaders();
+    // Stream chunks slowly so upstream 413 arrives before client finishes sending.
+    const chunk = body.subarray(0, 65536);
+    let sent = 0;
+    const pump = () => {
+      if (settled || req.destroyed || sent >= body.length) {
+        if (!settled && !req.destroyed) req.end();
+        return;
+      }
+      const next = body.subarray(sent, Math.min(body.length, sent + chunk.length));
+      sent += next.length;
+      req.write(next, () => {
+        if (!settled) timer = setTimeout(pump, 5);
+      });
+    };
+    timer = setTimeout(pump, 5);
+  });
+  assert.equal(result.status, 413);
+  assert.equal(result.body, '{"error":"too_large"}');
+});

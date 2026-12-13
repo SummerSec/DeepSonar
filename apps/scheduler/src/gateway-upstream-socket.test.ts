@@ -135,3 +135,59 @@ test("#685 sandbox -> managed proxy -> socket relay -> Scheduler TCP, with Sched
   relay = await startGatewayUpstreamSocket({ dir, socketName: GATEWAY_UPSTREAM_SOCKET_NAME, targetHost: "127.0.0.1", targetPort: port });
   assert.deepEqual(await get("/control/v1/jobs/j1"), { status: 200, body: "scheduler /control/v1/jobs/j1" });
 });
+
+test("upstream socket flushes early 413 response bytes instead of resetting client mid-upload", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ds-gw-early-413-"));
+  const { server, port } = await listenHttp((req, res) => {
+    // Reject immediately on headers while client request body is still open.
+    req.resume();
+    res.writeHead(413, { "content-type": "application/json", connection: "close" });
+    res.end('{"error":"payload too large"}');
+  });
+  const relay = await startGatewayUpstreamSocket({
+    dir,
+    socketName: GATEWAY_UPSTREAM_SOCKET_NAME,
+    targetHost: "127.0.0.1",
+    targetPort: port,
+  });
+  t.after(async () => {
+    await relay.close();
+    server.closeAllConnections();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const reply = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    let settled = false;
+    const req = http.request(
+      {
+        socketPath: relay.path,
+        path: "/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222/ingest",
+        method: "POST",
+        agent: false,
+        headers: {
+          host: "scheduler:3100",
+          "content-type": "application/json",
+          "content-length": "1500000",
+        },
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { body += chunk; });
+        res.on("end", () => {
+          settled = true;
+          resolve({ status: res.statusCode ?? 0, body });
+          req.destroy();
+        });
+      },
+    );
+    req.on("error", (err) => {
+      if (!settled) reject(err);
+    });
+    // Send headers + first chunk and keep the upload stream open while waiting for the early 413.
+    req.write(Buffer.alloc(16 * 1024, 97));
+  });
+  assert.equal(reply.status, 413);
+  assert.equal(reply.body, '{"error":"payload too large"}');
+});

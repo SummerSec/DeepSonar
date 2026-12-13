@@ -46,6 +46,13 @@ import {
   type TrafficProtocol,
   type TrafficSortDir,
 } from "./contract.js";
+import {
+  TrafficAuditSeqConflictError,
+  compareExistingTrafficRecord,
+  type IncomingTrafficRecordFingerprint,
+} from "./ingest-idempotency.js";
+
+export { TrafficAuditSeqConflictError };
 
 type Db = typeof defaultSql;
 
@@ -504,10 +511,15 @@ export async function finalizeTrafficCaptureSession(
   return row ? mapSessionRow(row as Record<string, unknown>) : null;
 }
 
-export async function ingestTrafficRecord(
+export interface IngestTrafficRecordResult {
+  record: TrafficEvidenceSummary;
+  outcome: "inserted" | "duplicate" | "degraded_duplicate";
+}
+
+export async function ingestTrafficRecordIdempotent(
   input: IngestTrafficRecordInput,
   options: { db?: Db; blobStore?: BlobStore; retentionDays?: number; maxBytesPerAttempt?: number; maxBytesPerProject?: number } = {},
-): Promise<TrafficEvidenceSummary> {
+): Promise<IngestTrafficRecordResult> {
   const db = options.db ?? defaultSql;
   const store = options.blobStore ?? getTrafficEvidenceBlobStore();
   const policy = await getProjectTrafficAuditPolicy(input.projectId, db);
@@ -528,6 +540,47 @@ export async function ingestTrafficRecord(
   );
   scrubbedSummary.has_params = detectHasParams(cleanedPathQuery, scrubbedSummary, scrubbedPayload);
 
+  const serializedPayload = scrubbedPayload ? Buffer.from(JSON.stringify(scrubbedPayload), "utf8") : null;
+  const candidateBlobSha256 = serializedPayload
+    ? createHash("sha256").update(serializedPayload).digest("hex")
+    : null;
+  const incomingFingerprint: IncomingTrafficRecordFingerprint = {
+    agentInstanceId,
+    agentRole: input.agentRole ?? "unknown",
+    attributionStatus,
+    observedAt: input.observedAt ?? null,
+    trafficClass: input.trafficClass,
+    protocol: input.protocol,
+    captureStatus: input.captureStatus,
+    visibilityReason: input.visibilityReason ?? null,
+    method: input.method ?? null,
+    scheme: input.scheme ?? null,
+    targetHost: pathEvidence.target_host,
+    targetPort: pathEvidence.target_port,
+    pathQuery: cleanedPathQuery,
+    statusCode: input.statusCode ?? null,
+    dnsEvidence: scrubbedDns as Record<string, unknown> | null,
+    blobSha256: candidateBlobSha256,
+  };
+
+  // Fast idempotency check before evaluating quotas or writing blobs: an already-committed
+  // identical seq is acknowledged once without double-charging quota or session counters,
+  // while differing attribution, observed_at, metadata, or payload fails explicitly with 409.
+  const [existingBefore] = await db`
+    SELECT * FROM traffic_evidence_records
+    WHERE job_id = ${input.jobId} AND attempt_id = ${input.attemptId} AND seq = ${input.seq}
+    LIMIT 1`;
+  if (existingBefore) {
+    const verdict = compareExistingTrafficRecord(existingBefore as Record<string, unknown>, incomingFingerprint);
+    if (verdict.kind === "conflict") {
+      throw new TrafficAuditSeqConflictError(input.jobId, input.attemptId, input.seq, verdict.mismatchedFields);
+    }
+    return {
+      record: mapEvidenceRow(existingBefore as Record<string, unknown>),
+      outcome: verdict.kind === "degraded_duplicate" ? "degraded_duplicate" : "duplicate",
+    };
+  }
+
   // Check bounded storage quota before writing blob bytes.
   const [usage] = await db`
     SELECT
@@ -545,29 +598,33 @@ export async function ingestTrafficRecord(
   let visibilityReason = input.visibilityReason ?? null;
   let quotaHit: "attempt" | "project" | null = null;
 
-  if (scrubbedPayload) {
-    const serialized = Buffer.from(JSON.stringify(scrubbedPayload), "utf8");
-    if (attemptBytes + serialized.byteLength > maxAttemptBytes) {
+  if (serializedPayload && candidateBlobSha256) {
+    if (attemptBytes + serializedPayload.byteLength > maxAttemptBytes) {
       quotaHit = "attempt";
-    } else if (projectBytes + serialized.byteLength > maxProjectBytes) {
+    } else if (projectBytes + serializedPayload.byteLength > maxProjectBytes) {
       quotaHit = "project";
     } else {
-      blobSha256 = createHash("sha256").update(serialized).digest("hex");
+      blobSha256 = candidateBlobSha256;
       blobKey = trafficEvidenceBlobUri(input.projectId, input.attemptId, blobSha256);
-      await store.put(blobKey, serialized, { contentType: "application/json" });
-      blobBytes = serialized.byteLength;
+      await store.put(blobKey, serializedPayload, { contentType: "application/json" });
+      blobBytes = serializedPayload.byteLength;
     }
   }
 
   if (quotaHit) {
     captureStatus = "truncated";
     visibilityReason = quotaHit === "attempt" ? "attempt_storage_quota_exceeded" : "project_storage_quota_exceeded";
+    if (candidateBlobSha256) {
+      // Preserve the unpersisted payload digest so retries can cryptographically prove
+      // identical input vs differing body on the same seq without storing the oversized blob.
+      scrubbedSummary.unpersisted_payload_sha256 = candidateBlobSha256;
+    }
   }
 
   const observedAt = input.observedAt ? new Date(input.observedAt) : new Date();
   const expiresAt = new Date(observedAt.getTime() + retentionDays * 86_400_000);
 
-  const [inserted] = await db.begin(async (txRaw) => {
+  const txResult = await db.begin(async (txRaw) => {
     const tx = txRaw as unknown as Db;
     const [row] = await tx`
       INSERT INTO traffic_evidence_records (
@@ -593,7 +650,26 @@ export async function ingestTrafficRecord(
         ${tx.json(scrubbedSummary as never)},
         ${blobKey}, ${blobSha256}, ${blobBytes}, ${expiresAt}, ${observedAt}
       )
+      ON CONFLICT (job_id, attempt_id, seq) DO NOTHING
       RETURNING *`;
+
+    if (!row) {
+      const [existingRace] = await tx`
+        SELECT * FROM traffic_evidence_records
+        WHERE job_id = ${input.jobId} AND attempt_id = ${input.attemptId} AND seq = ${input.seq}
+        LIMIT 1`;
+      if (!existingRace) {
+        throw new Error(`traffic evidence seq ${input.seq} conflict lookup returned no row`);
+      }
+      const verdict = compareExistingTrafficRecord(existingRace as Record<string, unknown>, incomingFingerprint);
+      if (verdict.kind === "conflict") {
+        throw new TrafficAuditSeqConflictError(input.jobId, input.attemptId, input.seq, verdict.mismatchedFields);
+      }
+      return {
+        row: existingRace as Record<string, unknown>,
+        outcome: verdict.kind === "degraded_duplicate" ? ("degraded_duplicate" as const) : ("duplicate" as const),
+      };
+    }
 
     await tx`
       INSERT INTO traffic_capture_sessions (
@@ -628,10 +704,20 @@ export async function ingestTrafficRecord(
         ),
         updated_at = now()`;
 
-    return [row];
+    return { row: row as Record<string, unknown>, outcome: "inserted" as const };
   });
 
-  return mapEvidenceRow(inserted as Record<string, unknown>);
+  return {
+    record: mapEvidenceRow(txResult.row),
+    outcome: txResult.outcome,
+  };
+}
+
+export async function ingestTrafficRecord(
+  input: IngestTrafficRecordInput,
+  options: { db?: Db; blobStore?: BlobStore; retentionDays?: number; maxBytesPerAttempt?: number; maxBytesPerProject?: number } = {},
+): Promise<TrafficEvidenceSummary> {
+  return (await ingestTrafficRecordIdempotent(input, options)).record;
 }
 
 function computeCaptureState(

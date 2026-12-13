@@ -18,6 +18,8 @@ export interface AttemptIngestLease {
   attachedAt: string | null;
   lastSeenAt: string | null;
   ingestedCount: number;
+  appliedShipperDroppedTotal: number;
+  dropChain: Promise<void>;
 }
 
 const activeLeases = new Map<string, AttemptIngestLease>();
@@ -65,6 +67,8 @@ export function issueTrafficAuditIngestToken(input: {
     attachedAt: null,
     lastSeenAt: null,
     ingestedCount: 0,
+    appliedShipperDroppedTotal: 0,
+    dropChain: Promise.resolve(),
   };
   activeLeases.set(input.attemptId, lease);
   return { token, lease };
@@ -105,6 +109,57 @@ export function markTrafficAuditAttemptAttached(attemptId: string, ingestedDelta
 export function isTrafficAuditAttemptAttached(attemptId: string): boolean {
   const lease = activeLeases.get(attemptId);
   return Boolean(lease?.attached);
+}
+
+/**
+ * Serialize monotonic shipper drop-total accounting on the Attempt lease so retried or
+ * concurrent batches never double-count `records_dropped`, and failed DB writes never
+ * advance the watermark.
+ */
+export async function applyIdempotentShipperDropTotal<T>(
+  attemptId: string,
+  droppedTotal: number,
+  applyDelta: (effectiveDelta: number, previousTotal: number) => Promise<T>,
+): Promise<{ effectiveDelta: number; previousTotal: number; result: T | null }> {
+  const lease = activeLeases.get(attemptId);
+  if (!lease) return { effectiveDelta: 0, previousTotal: 0, result: null };
+  const target = Math.max(0, Math.floor(droppedTotal));
+  let outcome: { effectiveDelta: number; previousTotal: number; result: T | null } = {
+    effectiveDelta: 0,
+    previousTotal: lease.appliedShipperDroppedTotal,
+    result: null,
+  };
+  const next = lease.dropChain.catch(() => undefined).then(async () => {
+    const previousTotal = lease.appliedShipperDroppedTotal;
+    const effectiveDelta = Math.max(0, target - previousTotal);
+    const result = await applyDelta(effectiveDelta, previousTotal);
+    if (target > lease.appliedShipperDroppedTotal) {
+      lease.appliedShipperDroppedTotal = target;
+    }
+    outcome = { effectiveDelta, previousTotal, result };
+  });
+  lease.dropChain = next;
+  await next;
+  return outcome;
+}
+
+/** Serialize legacy `dropped_delta`-only calls on the same lease watermark. */
+export async function recordLegacyShipperDropDelta<T>(
+  attemptId: string,
+  droppedDelta: number,
+  applyDelta: (delta: number) => Promise<T>,
+): Promise<T | null> {
+  const lease = activeLeases.get(attemptId);
+  if (!lease) return null;
+  const delta = Math.max(0, Math.floor(droppedDelta));
+  let result: T | null = null;
+  const next = lease.dropChain.catch(() => undefined).then(async () => {
+    result = await applyDelta(delta);
+    if (delta > 0) lease.appliedShipperDroppedTotal += delta;
+  });
+  lease.dropChain = next;
+  await next;
+  return result;
 }
 
 export function revokeTrafficAuditIngestToken(attemptId: string): boolean {
