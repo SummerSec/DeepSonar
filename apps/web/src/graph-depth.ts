@@ -8,8 +8,9 @@ import type { CanvasEdge, CanvasNode } from "./api";
 export function computeNodeDepths(
   nodes: CanvasNode[],
   edges: CanvasEdge[],
+  prebuiltOutgoing?: Map<string, string[]>,
 ): Map<string, number> {
-  const outgoing = buildOutgoing(edges, nodes);
+  const outgoing = prebuiltOutgoing ?? buildOutgoing(edges, nodes);
   const depth = new Map<string, number>();
   const queue: string[] = [];
 
@@ -26,8 +27,9 @@ export function computeNodeDepths(
     return depth;
   }
 
-  while (queue.length > 0) {
-    const id = queue.shift()!;
+  let head = 0;
+  while (head < queue.length) {
+    const id = queue[head++]!;
     const d = depth.get(id)!;
     for (const to of outgoing.get(id) ?? []) {
       if (depth.has(to)) continue;
@@ -122,6 +124,37 @@ export function isEffectivelyExpanded(
   return depth < maxDepth;
 }
 
+export function budgetAfterNodeExpand(
+  currentBudget: number,
+  outgoing: ReadonlyMap<string, string[]>,
+  expandedNodeId: string,
+  extraByParent: ReadonlyMap<string, number>,
+  maximum = MAX_RENDERED_NODES,
+): number {
+  const directChildren = outgoing.get(expandedNodeId)?.length ?? 0;
+  const limit = childLimitFor(expandedNodeId, extraByParent);
+  const revealed = Math.min(directChildren, limit);
+  const safeCurrent = Math.max(1, Math.trunc(currentBudget));
+  const safeMax = Math.max(1, Math.trunc(maximum));
+  return Math.min(safeMax, safeCurrent + revealed);
+}
+
+export function collectExpandedPriorityIds(
+  expandedIds: ReadonlySet<string>,
+  outgoing: ReadonlyMap<string, string[]>,
+  childLimitForParent?: (parentId: string) => number,
+): Set<string> {
+  const priority = new Set<string>();
+  for (const parentId of expandedIds) {
+    priority.add(parentId);
+    const children = outgoing.get(parentId) ?? [];
+    const limit = childLimitForParent?.(parentId);
+    const capped = limit == null || children.length <= limit ? children : children.slice(0, limit);
+    for (const childId of capped) priority.add(childId);
+  }
+  return priority;
+}
+
 /**
  * 从 root 出发：仅当父节点有效展开时揭开直接后继。
  * 任意有后继的节点都可被用户展开/收起，覆盖默认深度行为。
@@ -135,8 +168,9 @@ export function computeVisibleIds(
   expandedIds: ReadonlySet<string>,
   collapsedIds: ReadonlySet<string>,
   childLimitForParent?: (parentId: string) => number,
+  prebuiltOutgoing?: Map<string, string[]>,
 ): Set<string> {
-  const outgoing = buildOutgoing(edges, nodes);
+  const outgoing = prebuiltOutgoing ?? buildOutgoing(edges, nodes);
   const visible = new Set<string>();
   const queue: string[] = [];
 
@@ -158,8 +192,9 @@ export function computeVisibleIds(
     }
   }
 
-  while (queue.length > 0) {
-    const id = queue.shift()!;
+  let head = 0;
+  while (head < queue.length) {
+    const id = queue[head++]!;
     const d = depths.get(id) ?? 1;
     if (!isEffectivelyExpanded(id, d, maxDepth, expandedIds, collapsedIds)) continue;
     const children = outgoing.get(id) ?? [];
@@ -184,12 +219,13 @@ export function remainingCappedChildren(
   return Math.max(0, total - Math.max(0, Math.trunc(limit)));
 }
 
-/** 筛选命中过大时保留 root 与浅层，截断深层。 */
+/** 筛选命中过大时保留 root、手动展开优先集与浅层，截断其余深层。 */
 export function capRenderedIds(
   ids: ReadonlySet<string>,
   nodes: CanvasNode[],
   depths: Map<string, number>,
   max: number,
+  priorityIds?: ReadonlySet<string>,
 ): { ids: Set<string>; truncated: number } {
   if (ids.size <= max) return { ids: new Set(ids), truncated: 0 };
   const nodeRank = new Map(nodes.map((node, index) => [node.id, index]));
@@ -198,6 +234,11 @@ export function capRenderedIds(
     .sort((a, b) => {
       if (a.node_type === "root" && b.node_type !== "root") return -1;
       if (b.node_type === "root" && a.node_type !== "root") return 1;
+      if (priorityIds && priorityIds.size > 0) {
+        const aPriority = priorityIds.has(a.id) ? 0 : 1;
+        const bPriority = priorityIds.has(b.id) ? 0 : 1;
+        if (aPriority !== bPriority) return aPriority - bPriority;
+      }
       return (depths.get(a.id) ?? 99) - (depths.get(b.id) ?? 99) ||
         (nodeRank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (nodeRank.get(b.id) ?? Number.MAX_SAFE_INTEGER) ||
         a.id.localeCompare(b.id);

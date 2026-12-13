@@ -33,7 +33,6 @@
     "apps/scheduler/src/ws-tickets.test.ts",
     "apps/web/src/app-shell-nav.test.ts",
     "apps/web/src/compatible-agent-clis-for-credential.test.ts",
-    "apps/web/src/graph-depth.test.ts",
     "apps/web/src/json-text.test.ts",
     "apps/web/src/layout/AppShellEscape.test.ts",
     "apps/web/src/login-error.test.ts",
