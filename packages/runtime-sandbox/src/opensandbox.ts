@@ -2,6 +2,7 @@
  * OpenSandbox adapter (#162 Phase 2). Scheduler still owns Job/Attempt state.
  * Provider SDK types stay in this module; callers only see RuntimeHost / SandboxRunner.
  */
+import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   DEEPSONAR_GATEWAY_PROXY_HOST,
@@ -280,14 +281,26 @@ export const OPENSANDBOX_TRAFFIC_DECRYPT_META = "deepsonar.traffic_decrypt";
 /**
  * OpenSandbox 1.3.0 validates metadata values with Kubernetes label-value syntax:
  * <= 63 chars, alphanumeric start/end, only `[A-Za-z0-9._-]`.
+ * Non-empty inputs without ASCII alphanumerics fall back to a deterministic hash label.
  */
 export function sanitizeOpenSandboxMetadataLabelValue(raw: string): string | undefined {
+  if (raw.trim().length === 0) return undefined;
   const sanitized = raw
     .replace(/[^A-Za-z0-9._-]+/g, "-")
     .replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "")
     .slice(0, 63)
     .replace(/[^A-Za-z0-9]+$/g, "");
-  return sanitized.length > 0 ? sanitized : undefined;
+  if (sanitized.length > 0) return sanitized;
+  return `h-${createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 12)}`;
+}
+
+function sanitizeOpenSandboxMetadataMap(entries: Record<string, string>): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(entries)) {
+    const clean = sanitizeOpenSandboxMetadataLabelValue(value);
+    if (clean !== undefined) result[key] = clean;
+  }
+  return result;
 }
 
 export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jobId" | "attemptId" | "network" | "trafficAudit">): {
@@ -339,12 +352,12 @@ export function mapOpenSandboxCreateInput(input: ProvisionInput): OpenSandboxCre
   return {
     image: input.image,
     env: mergedEnv,
-    metadata: {
+    metadata: sanitizeOpenSandboxMetadataMap({
       [OPENSANDBOX_JOB_META]: input.jobId,
       [OPENSANDBOX_ATTEMPT_META]: input.attemptId,
       ...(input.resourceLabels ?? {}),
       ...trafficAudit.metadata,
-    },
+    }),
     resource: {
       cpu: input.kubernetesResources && !Number.isInteger(limits.cpu)
         ? `${Math.max(1, Math.round(limits.cpu * 1000))}m`
