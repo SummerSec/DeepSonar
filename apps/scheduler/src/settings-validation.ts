@@ -32,7 +32,7 @@ const GLOBAL_ONLY_RULE_KEYS = new Set([
   "knowledge_retirement_idle_days",
   "knowledge_retirement_grace_days",
 ]);
-const CLI_CONCURRENCY_KEYS = new Set(["claude-code", "pi", "dsh"]);
+const CLI_CONCURRENCY_KEYS = new Set(["pi", "dsh"]);
 const RulesPatch = z.record(z.string(), z.unknown()).superRefine((rules, ctx) => {
   for (const key of LEFTOVER_RULE_ALIAS_KEYS) {
     if (Object.hasOwn(rules, key)) {
@@ -177,11 +177,11 @@ export const SettingsPatchBody = z.object({
   /** 真实设备接入（#495）项目级 opt-in；null = 清除（默认关）。 */
   device_access_enabled: z.boolean().nullable().optional(),
   /** 项目启用的 Agent CLI 白名单（组合积木）；Hub 只能从中提案。 */
-  enabled_agent_clis: z.array(z.enum(["claude-code", "pi", "dsh"])).min(1).optional(),
+  enabled_agent_clis: z.array(z.enum(["pi", "dsh"])).min(1).optional(),
   /** 项目启用的 Provider Credential 白名单。 */
   enabled_credential_ids: z.array(z.string().uuid()).optional(),
   /** Hub 省略时的软缺省 CLI（必须 ∈ 白名单）。 */
-  default_agent_cli: z.enum(["claude-code", "pi", "dsh"]).nullable().optional(),
+  default_agent_cli: z.enum(["pi", "dsh"]).nullable().optional(),
   /** Hub 省略时的软缺省 Provider（必须 ∈ 白名单）。 */
   default_credential_id: z.string().uuid().nullable().optional(),
   /** Hub/Scheduler soft default model paired with default_credential_id. */

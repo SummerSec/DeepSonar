@@ -692,8 +692,8 @@ test("#624 distinguishes unsupported protocol, auth failure, and inference timeo
 test("#736 anthropic-messages probe and catalog carry Claude CLI fingerprint headers", async () => {
   const { encryptSecret } = await import("./credentials.js");
   const { authHeadersForProtocol, listCredentialModels, testCredential } = await import("./credential-test.js");
-  const { AGENT_CLI_RUNTIME_ADAPTERS } = await import("@deepsonar/runtime-sandbox");
-  const expectedUa = `claude-cli/${AGENT_CLI_RUNTIME_ADAPTERS["claude-code"].version} (external, cli)`;
+  const { CLAUDE_CLI_USER_AGENT } = await import("./claude-cli-fingerprint.js");
+  const expectedUa = CLAUDE_CLI_USER_AGENT;
 
   const anthropic = authHeadersForProtocol("anthropic-messages", "sk-test");
   assert.match(anthropic["user-agent"] ?? "", /^claude-cli\//u);

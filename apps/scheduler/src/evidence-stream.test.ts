@@ -59,12 +59,25 @@ test("PTY transport diagnosis survives wrapper, runner and finalized Evidence wi
               if (type === "open") queueMicrotask(() => emit("open"));
             },
             send(data: unknown) {
-              if (!(data instanceof Uint8Array) || prompted) return;
-              prompted = true;
-              const frame = JSON.stringify({ type: "system", subtype: "init", session_id: "session-pty" }) + "\n";
-              emit("message", { data: Buffer.concat([Buffer.from([1]), Buffer.from(frame)]) });
-              emit("error", { error: Object.assign(new Error(`network timeout ${endpointSecret} ${jobSecret} https://host/?token=private`), { code: "ECONNRESET" }) });
-              emit("close", { code: 1006, reason: `${endpointSecret} ${jobSecret}`, wasClean: false });
+              if (!(data instanceof Uint8Array)) return;
+              const payload = data[0] === 0 ? data.subarray(1) : data;
+              for (const rawLine of Buffer.from(payload).toString("utf8").split("\n")) {
+                const line = rawLine.trim();
+                if (!line.startsWith("{")) continue;
+                let frame: { id?: string; type?: string };
+                try { frame = JSON.parse(line); } catch { continue; }
+                if (frame.type === "get_state") {
+                  const resp = JSON.stringify({ id: frame.id, type: "response", command: "get_state", success: true, data: { sessionId: "session-pty", sessionFile: "/workspace/.deepsonar-home/.pi/agent/session-pty.jsonl" } }) + "\n";
+                  emit("message", { data: Buffer.concat([Buffer.from([1]), Buffer.from(resp)]) });
+                } else if (frame.type === "prompt" && !prompted) {
+                  prompted = true;
+                  const resp = JSON.stringify({ id: frame.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\n"
+                    + JSON.stringify({ type: "agent_start" }) + "\n";
+                  emit("message", { data: Buffer.concat([Buffer.from([1]), Buffer.from(resp)]) });
+                  emit("error", { error: Object.assign(new Error(`network timeout ${endpointSecret} ${jobSecret} https://host/?token=private`), { code: "ECONNRESET" }) });
+                  emit("close", { code: 1006, reason: `${endpointSecret} ${jobSecret}`, wasClean: false });
+                }
+              }
             },
             close() {},
           }),
@@ -76,7 +89,7 @@ test("PTY transport diagnosis survives wrapper, runner and finalized Evidence wi
   };
   try {
     const result = await runRealAgent(createOpenSandboxRuntimeHost(session), {
-      provider: "claude-code", env: {}, input: "test", secretValues: [jobSecret],
+      provider: "pi", env: {}, input: "test", secretValues: [jobSecret],
       onProcessDiagnostic: async observation => { observations.push(observation); },
       onEvent: event => { pending.push(writer.appendNormalized(event)); },
     });

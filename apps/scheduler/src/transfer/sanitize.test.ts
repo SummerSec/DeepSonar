@@ -52,5 +52,6 @@ test("project role imports reject identity fields including null instead of igno
     assert.throws(() => assertProjectRoleIdentityAbsent(value), /不接受 agent_cli \/ model/);
   }
   assert.equal(parseTransferredAgentCli(null, "global"), null);
-  assert.equal(parseTransferredAgentCli("claude-code", "global"), "claude-code");
+  assert.equal(parseTransferredAgentCli("pi", "global"), "pi");
+  assert.throws(() => parseTransferredAgentCli("claude-code", "global"), /不再支持新配置/);
 });

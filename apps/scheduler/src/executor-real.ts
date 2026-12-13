@@ -94,7 +94,7 @@ import {
   materializeProviderSettings,
   routeMaterializedProviderFilesThroughGateway,
 } from "./provider-settings.js";
-import { frozenClaudeLaunchModel, snapshotUpstreamModel } from "./provider-effective-model.js";
+import { snapshotUpstreamModel } from "./provider-effective-model.js";
 import { buildJobSharedAssetCatalog, SHARED_ASSETS_READONLY_ROOT, SHARED_ASSETS_WORKSPACE_CATALOG } from "./domains/shared-assets/index.js";
 import { buildWorkspaceSnapshotSandboxExtras, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
 import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/index.js";
@@ -687,7 +687,7 @@ export async function executeReal(
   const disabledControlToolNames = allowedControlToolNames.filter((name) => !controlToolNames.includes(name));
   const platformOperations = frozenPlatformOperations(controlToolNames);
   const cliName = snapshot.agent_cli;
-  const provider = cliName as "claude-code" | "pi" | "dsh";
+  const provider = cliName as "pi" | "dsh";
   const adapterCapabilities = snapshot.agent_runtime?.capabilities;
   const platformApiEnabled = adapterCapabilities?.platformControlApi === true && platformOperations.length > 0;
   if (adapterCapabilities?.platformControlApi !== true) throw new Error(`job ${jobId} 的冻结 Agent adapter 不支持 Job-scoped control API`);
@@ -859,21 +859,6 @@ emit_finding 必须遵守以上范围；Scheduler 会校验 profile、重算受�
       for (const key of mapping.secretKeys) delete env[key];
       if (mapping.baseUrlKey) delete env[mapping.baseUrlKey];
       runtimeGatewayRouted = true;
-    }
-    if (provider === "claude-code") {
-      env.CLAUDE_CODE_ENABLE_TELEMETRY = "1";
-      env.OTEL_METRICS_EXPORTER = "otlp";
-      env.OTEL_LOGS_EXPORTER = "otlp";
-      env.OTEL_TRACES_EXPORTER = "otlp";
-      env.OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf";
-      env.OTEL_EXPORTER_OTLP_ENDPOINT = `${MODEL_REQUEST_POLICY_BASE_URL}/otel`;
-      env.OTEL_RESOURCE_ATTRIBUTES = [
-        `deepsonar.job.id=${jobId}`,
-        `deepsonar.project.id=${String(job.project_id)}`,
-        `deepsonar.canvas.id=${canvasId ?? "none"}`,
-        `agent.cli=${provider}`,
-        `agent.role=${snapshot.name}`,
-      ].join(",");
     }
     void sql`UPDATE credentials SET last_used_at = now() WHERE id = ${cred.id as string}`.catch(() => {});
   }
@@ -1730,7 +1715,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     settings_config_json: snapshot.settings_config_json,
     config_files: runtimeConfigFiles,
   });
-  const runtimeModel = provider === "claude-code" ? frozenClaudeLaunchModel(snapshot) : piLaunch?.cliModel ?? model;
+  const runtimeModel = piLaunch?.cliModel ?? model;
   const dshProvider = runtimeAdapter.projectRuntime?.({
     settingsConfig: snapshot.settings_config_json,
     credentialProvider: activeCredentialProvider ?? "",

@@ -232,18 +232,18 @@ test("CLI cap blocks the fifth job even when project cap is higher", async () =>
           maxGlobalJobs: 8,
           maxJobsPerProject: 8,
           maxConcurrentProvisioning: 4,
-          maxConcurrentByAgentCli: { "claude-code": 4 },
+          maxConcurrentByAgentCli: { pi: 4 },
         },
       },
     ]),
   );
   const counts = emptyCounts();
-  counts.cli.set("claude-code", 4);
+  counts.cli.set("pi", 4);
   assert.equal(
     dispatchSkipReason(
       {
         project_id: "project-1",
-        agent_cli: "claude-code",
+        agent_cli: "pi",
         credential_provider: "",
         credential_id: "",
         model: "",
@@ -414,10 +414,10 @@ test("concurrency caps accept null and reject invalid finite values", () => {
   });
   assert.deepEqual(parseConcurrencyRulesPatch({ maxConcurrentJobs: 0 }), { maxConcurrentJobs: 0 });
   assert.deepEqual(parseConcurrencyRulesPatch({ maxConcurrentJobs: null }), { maxConcurrentJobs: null });
-  assert.deepEqual(parseConcurrencyRulesPatch({ maxGlobalJobs: 4, maxConcurrentProvisioning: 3, maxConcurrentByAgentCli: { "claude-code": 4 } }), {
+  assert.deepEqual(parseConcurrencyRulesPatch({ maxGlobalJobs: 4, maxConcurrentProvisioning: 3, maxConcurrentByAgentCli: { pi: 4 } }), {
     maxGlobalJobs: 4,
     maxConcurrentProvisioning: 3,
-    maxConcurrentByAgentCli: { "claude-code": 4 },
+    maxConcurrentByAgentCli: { pi: 4 },
   });
   assert.throws(() => parseConcurrencyRulesPatch({ autoVerifySeverities: ["info"] }), /minVerifySeverity/);
   assert.throws(() => parseConcurrencyRulesPatch({ hubWaitSeverities: ["low"] }), /minVerifySeverity/);
@@ -450,17 +450,17 @@ test("verify scope only reads minVerifySeverity; leftover list aliases are ignor
   assert.equal(aliasOnly.minVerifySeverity, "high");
 });
 
-test("leftover Codex/OpenCode CLI caps are not first-class concurrency keys", async () => {
+test("leftover Claude/Codex/OpenCode CLI caps are not first-class concurrency keys", async () => {
   const rules = await globalRules(
     fakeDb([
       {
         rules_json: {
-          maxConcurrentByAgentCli: { "claude-code": 4, codex: 2, "open-code": 1 },
+          maxConcurrentByAgentCli: { pi: 4, "claude-code": 3, codex: 2, "open-code": 1 },
         },
       },
     ]),
   );
-  assert.deepEqual(rules.maxConcurrentByAgentCli, { "claude-code": 4 });
+  assert.deepEqual(rules.maxConcurrentByAgentCli, { pi: 4 });
 });
 
 test("scrubLeftoverRulesJson deletes leftover aliases and leftover CLI caps", () => {
@@ -469,18 +469,19 @@ test("scrubLeftoverRulesJson deletes leftover aliases and leftover CLI caps", ()
     autoVerifySeverities: ["info"],
     hubWaitSeverities: ["low"],
     AUTO_VERIFY_SEVERITIES: ["info"],
-    maxConcurrentByAgentCli: { "claude-code": 4, codex: 2, "open-code": 1 },
+    maxConcurrentByAgentCli: { pi: 4, "claude-code": 3, codex: 2, "open-code": 1 },
     finding_protocol: { profiles: [] },
   });
   assert.deepEqual(rules, {
     minVerifySeverity: "high",
-    maxConcurrentByAgentCli: { "claude-code": 4 },
+    maxConcurrentByAgentCli: { pi: 4 },
     finding_protocol: { profiles: [] },
   });
   assert.deepEqual(removedKeys, [
     "autoVerifySeverities",
     "hubWaitSeverities",
     "AUTO_VERIFY_SEVERITIES",
+    "maxConcurrentByAgentCli.claude-code",
     "maxConcurrentByAgentCli.codex",
     "maxConcurrentByAgentCli.open-code",
   ]);
@@ -490,13 +491,13 @@ test("mergeGlobalRulesPatch physically drops leftover keys instead of keeping th
   const merged = mergeGlobalRulesPatch(
     {
       autoVerifySeverities: ["info"],
-      maxConcurrentByAgentCli: { "claude-code": 4, codex: 2 },
+      maxConcurrentByAgentCli: { pi: 4, "claude-code": 3, codex: 2 },
       maxGlobalJobs: 6,
     },
     { maxGlobalJobs: 8, maxConcurrentByAgentCli: { dsh: 1 } },
   );
   assert.equal(merged.maxGlobalJobs, 8);
-  assert.deepEqual(merged.maxConcurrentByAgentCli, { "claude-code": 4, dsh: 1 });
+  assert.deepEqual(merged.maxConcurrentByAgentCli, { pi: 4, dsh: 1 });
   assert.equal(Object.prototype.hasOwnProperty.call(merged, "autoVerifySeverities"), false);
 });
 
@@ -508,7 +509,7 @@ test("scrubLeftoverStoredRules updates global and project leftover rules", async
       return [{
         rules_json: {
           autoVerifySeverities: ["info"],
-          maxConcurrentByAgentCli: { "claude-code": 3, codex: 9 },
+          maxConcurrentByAgentCli: { pi: 3, "claude-code": 4, codex: 9 },
         },
       }];
     }
@@ -521,7 +522,7 @@ test("scrubLeftoverStoredRules updates global and project leftover rules", async
     if (sql.includes("UPDATE global_settings")) {
       updates.push("global");
       const payload = values[0];
-      assert.deepEqual(payload, { maxConcurrentByAgentCli: { "claude-code": 3 } });
+      assert.deepEqual(payload, { maxConcurrentByAgentCli: { pi: 3 } });
       return [];
     }
     if (sql.includes("UPDATE projects")) {
@@ -643,18 +644,18 @@ test("scheduler boot and transfer persist leftover rules scrub", async () => {
 test("global settings patches deep-merge CLI and provider maps", () => {
   const merged = mergeGlobalRulesPatch(
     {
-      maxConcurrentByAgentCli: { "claude-code": 4, dsh: 2 },
+      maxConcurrentByAgentCli: { pi: 4, dsh: 2 },
       maxConcurrentByProvider: { anthropic: 3 },
       maxGlobalJobs: 6,
       maxConcurrentProvisioning: 2,
     },
     {
-      maxConcurrentByAgentCli: { "claude-code": 5 },
+      maxConcurrentByAgentCli: { pi: 5 },
       maxConcurrentByProvider: { openai: 2 },
       maxConcurrentProvisioning: 5,
     },
   );
-  assert.deepEqual(merged.maxConcurrentByAgentCli, { "claude-code": 5, dsh: 2 });
+  assert.deepEqual(merged.maxConcurrentByAgentCli, { pi: 5, dsh: 2 });
   assert.deepEqual(merged.maxConcurrentByProvider, { anthropic: 3, openai: 2 });
   assert.equal(merged.maxConcurrentProvisioning, 5);
 });

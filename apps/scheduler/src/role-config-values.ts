@@ -68,7 +68,7 @@ export function validateRoleConfigValues(
     }
     let totalBytes = 0;
     for (const f of body.config_files) {
-      const pathErrors = (body.agent_cli ? [body.agent_cli] : ["claude-code", "pi", "dsh"])
+      const pathErrors = (body.agent_cli ? [body.agent_cli] : ["pi", "dsh"])
         .map((cli) => validateConfigFilePath(cli, f.path));
       const pathErr = pathErrors.some((error) => error === null) ? null : pathErrors[0];
       if (pathErr) return { error: `配置文件 ${f.path}: ${pathErr}` };

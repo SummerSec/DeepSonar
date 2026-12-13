@@ -20,7 +20,7 @@ test("role/runtime snapshot keeps scheduler-owned role aliases and toolchain pol
   assert.equal(roleNameForJobType("hub_reason"), "hub_reason");
   assert.equal(roleNameForJobType("verify_finding"), "verify");
   assert.equal(roleNameForJobType("report"), "report");
-  assert.equal(PLATFORM_DEFAULT_AGENT_CLI, "claude-code");
+  assert.equal(PLATFORM_DEFAULT_AGENT_CLI, "pi");
   assert.match(withRuntimeTestToolchainPolicy("test", null, "deepsonar-base") ?? "", /Runtime test toolchain/);
   assert.match(
     withRuntimeTestToolchainPolicy("test", null, "deepsonar-openharmony-test") ?? "",
@@ -137,10 +137,10 @@ test("#674 项目镜像策略已移除：解析恒为平台权威，缺省只认
 });
 
 test("#674 项目 RoleConfig 的 model 与默认 CLI 一律忽略，只认全局", () => {
-  const leftover = { model: "grok-4.5", agent_cli: "pi" };
-  const global = { model: "grok-4.6", agent_cli: "claude-code" };
+  const leftover = { model: "grok-4.5", agent_cli: "dsh" };
+  const global = { model: "grok-4.6", agent_cli: "pi" };
   const inherited = roleIdentityForProjectPolicy(parseProjectImagePolicy(undefined), leftover, global);
-  assert.deepEqual(inherited, { model: "grok-4.6", agent_cli: "claude-code" });
+  assert.deepEqual(inherited, { model: "grok-4.6", agent_cli: "pi" });
   assert.deepEqual(
     roleIdentityForProjectPolicy(parseProjectImagePolicy({ image_strategy: "project_managed" }), leftover, global),
     inherited,

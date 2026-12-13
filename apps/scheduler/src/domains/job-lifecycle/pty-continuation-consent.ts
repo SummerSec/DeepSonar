@@ -76,7 +76,7 @@ export function ptyConsentScopeEligible(type: string, payload: unknown): boolean
 export function ptyCheckpointAdapter(snapshotValue: unknown) {
   const snapshot = record(snapshotValue);
   const cli = snapshot.agent_cli;
-  if (cli !== "pi" && cli !== "claude-code") return null;
+  if (cli !== "pi") return null;
   const frozen = record(snapshot.agent_runtime);
   const adapter = getAgentCliRuntimeAdapter(cli);
   if (!adapter || !adapter.persistentSessionResume || !adapter.capabilities.sessionCapture

@@ -769,14 +769,14 @@ test("real fact ingress rejects malformed verification before convergence", asyn
 });
 
 test("runtime rejects stale or incompatible credential providers", () => {
-  assert.equal(runtimeCredentialProviderError("claude-code", "anthropic", "anthropic"), null);
+  assert.equal(runtimeCredentialProviderError("pi", "anthropic", "anthropic"), null);
   assert.match(
-    runtimeCredentialProviderError("claude-code", "openai", "anthropic") ?? "",
+    runtimeCredentialProviderError("pi", "openai", "anthropic") ?? "",
     /Job 快照已过期/,
   );
   assert.match(
-    runtimeCredentialProviderError("claude-code", "openai", "openai") ?? "",
-    /claude-code.*anthropic/,
+    runtimeCredentialProviderError("claude-code", "anthropic", "anthropic") ?? "",
+    /不再支持新配置/,
   );
 });
 

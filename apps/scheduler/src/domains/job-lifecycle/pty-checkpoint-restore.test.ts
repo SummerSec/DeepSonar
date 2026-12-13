@@ -58,7 +58,7 @@ test("#1181 文件长度、摘要、会话身份或会话字节不符 fail close
   input.manifest.files[0].sha256 = "b".repeat(64);
   assert.equal(await materializePtyCheckpoint(input), null);
   for (const nativeSession of [
-    { ...source().nativeSession, cli: "claude-code" as const },
+    { ...source().nativeSession, cli: "dsh" as unknown as "pi" },
     { ...source().nativeSession, version: "wrong" },
     { ...source().nativeSession, sessionId: id(7) },
     { ...source().nativeSession, content: "" },

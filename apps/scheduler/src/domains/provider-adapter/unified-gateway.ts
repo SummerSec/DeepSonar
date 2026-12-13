@@ -44,7 +44,6 @@ export function resolveWireProtocolForJob(input: {
 }): InferenceWireProtocol {
   const meta = asRecord(input.publicMetadata);
   const preferred = typeof meta.wire_protocol === "string" ? meta.wire_protocol.trim() : "";
-  if (input.agentCli === "claude-code") return "anthropic-messages";
   if (input.provider === "anthropic") return "anthropic-messages";
   if (input.provider === "openai") {
     if (preferred === "openai-responses" || preferred === "openai-completions") return preferred;
@@ -140,10 +139,6 @@ export function resolveEffectiveAgentCliForCredential(input: {
 function hasNativeDialectForCli(agentCli: CurrentAgentCli, settingsConfig: unknown): boolean {
   const settings = asRecord(settingsConfig);
   if (Object.keys(settings).length === 0) return false;
-  if (agentCli === "claude-code") {
-    const env = asRecord(settings.env);
-    return Object.keys(env).length > 0 || typeof settings.apiKeyHelper === "string";
-  }
   if (agentCli === "pi") {
     if (readOfficialLlmPiAiSettings(settings)) return true;
     const providers = asRecord(settings.providers);
@@ -241,19 +236,6 @@ export function synthesizeCliSettingsForCredential(input: {
   });
   const selectedModel = explicitOrCatalogModel
     || (protocol === "anthropic-messages" ? "claude-sonnet-4-5" : "gpt-5");
-
-  if (input.agentCli === "claude-code") {
-    const env: Record<string, string> = {
-      ANTHROPIC_BASE_URL: baseUrl,
-      ...(explicitOrCatalogModel ? { ANTHROPIC_MODEL: explicitOrCatalogModel } : {}),
-    };
-    return {
-      env,
-      ...(shared.headers ? { headers: shared.headers } : {}),
-      ...(shared.reasoning ? { reasoning: shared.reasoning } : {}),
-      ...(shared.contextWindowTokens != null ? { context_window_tokens: shared.contextWindowTokens } : {}),
-    };
-  }
 
   if (input.agentCli === "pi") {
     return {

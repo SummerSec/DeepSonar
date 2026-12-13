@@ -138,8 +138,8 @@ export const UNKNOWN_PROVIDER_ERROR = "未知 provider（固定映射表外的 p
 /** Scheduler-owned Provider catalog. Keep capability flags beside the runtime
  * mapping so API/UI choices cannot drift from credential-test behavior. */
 export const PROVIDER_CATALOG = [
-  { provider: "gateway", label: "统一网关（Magpie / 多协议）", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["claude-code", "pi", "dsh"], supports_base_url: true },
-  { provider: "anthropic", label: "Anthropic Messages", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["claude-code", "pi", "dsh"], supports_base_url: true },
+  { provider: "gateway", label: "统一网关（Magpie / 多协议）", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["pi", "dsh"], supports_base_url: true },
+  { provider: "anthropic", label: "Anthropic Messages", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["pi", "dsh"], supports_base_url: true },
   { provider: "openai", label: "OpenAI-compatible", kind: "llm_provider", auth_methods: ["api_key"], compatible_agent_cli: ["pi", "dsh"], supports_base_url: true },
   { provider: "git", label: "Git repository", kind: "git", auth_methods: ["api_key"], compatible_agent_cli: [], supports_base_url: false },
   { provider: "docker", label: "OCI Registry", kind: "oci_registry", auth_methods: ["api_key"], compatible_agent_cli: [], supports_base_url: false },
@@ -611,9 +611,6 @@ export function validateCredentialCompatibility(agentCli: string, provider: stri
   if (!isProviderKnown(provider)) return UNKNOWN_PROVIDER_ERROR;
   const leftover = rejectNonCurrentAgentCli(agentCli);
   if (leftover) return leftover;
-  if (agentCli === "claude-code" && provider !== "gateway" && provider !== "anthropic") {
-    return `agent_cli claude-code 仅兼容 gateway/anthropic，不能使用 provider ${provider}`;
-  }
   if (agentCli === "pi" && provider !== "gateway" && provider !== "anthropic" && provider !== "openai") {
     return `agent_cli pi 仅兼容 gateway/anthropic/openai，不能使用 provider ${provider}`;
   }

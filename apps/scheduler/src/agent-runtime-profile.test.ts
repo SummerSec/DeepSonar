@@ -14,7 +14,7 @@ function profile(overrides: Record<string, unknown> = {}) {
   return {
     schema: "deepsonar.agent-runtime-profile/v1",
     profile_version: 1,
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     provider_ref: { credential_id: "credential-1", provider: "anthropic" },
     model_ref: "claude-sonnet-4-5",
     reasoning_effort: "high",
@@ -23,8 +23,7 @@ function profile(overrides: Record<string, unknown> = {}) {
     system_prompt_ref: null,
     env_refs: [{ name: "ANTHROPIC_MODEL", source: "provider_profile" }],
     native_options: {
-      claude_code: { model_env: "ANTHROPIC_MODEL", effort_level: "high" },
-      pi: null,
+      pi: { model: "claude-sonnet-4-5", provider: "anthropic", extensions: [], observational_memory: null },
       dsh: null,
     },
     resolution_order: ["global", "project", "role", "task", "job"],

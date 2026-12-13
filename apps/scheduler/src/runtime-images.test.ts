@@ -1273,7 +1273,7 @@ test("Hub catalog entries require a compatible governance CLI and omit executabl
     source_kind: "official",
   });
   assert.ok(kali);
-  assert.deepEqual(kali.compatible_agent_clis, ["claude-code", "dsh", "pi"]);
+  assert.deepEqual(kali.compatible_agent_clis, ["dsh", "pi"]);
   assert.equal("image_ref" in kali, false);
   assert.equal("digest" in kali, false);
   assert.equal("immutable_ref" in kali, false);
@@ -1294,7 +1294,7 @@ test("Hub catalog entries require a compatible governance CLI and omit executabl
     source_kind: "official",
   });
   assert.ok(chrome);
-  assert.deepEqual(chrome.compatible_agent_clis, ["claude-code", "pi"]);
+  assert.deepEqual(chrome.compatible_agent_clis, ["pi"]);
   assert.match(chrome.purpose, /fuzz|d8|V8/i);
   assert.ok(chrome.capabilities.includes("d8"));
   assert.match(chrome.not_included, /toy|浏览器|V8/);

@@ -58,11 +58,10 @@ export {
 
 /** Keep in sync with core.CONFIG_FILE_PATHS (avoid circular import via core). */
 const CONFIG_FILE_PATHS: Record<string, string> = {
-  "claude-code": ".claude/settings.json",
   pi: ".pi/agent/models.json",
 };
 
-export type ProviderAgentCli = "claude-code" | "pi" | "dsh";
+export type ProviderAgentCli = "pi" | "dsh";
 
 export interface MaterializedConfigFile {
   path: string;
@@ -99,7 +98,7 @@ export function resolveContextWindowTokens(input: {
   return parseContextWindowTokens(settings.context_window_tokens);
 }
 
-const AGENT_CLIS = new Set<string>(["claude-code", "pi", "dsh"]);
+const AGENT_CLIS = new Set<string>(["pi", "dsh"]);
 
 export function isProviderAgentCli(value: unknown): value is ProviderAgentCli {
   return typeof value === "string" && AGENT_CLIS.has(value);
@@ -229,22 +228,6 @@ export function routeMaterializedProviderFilesThroughGateway(input: {
   if (!gatewayBaseUrl || !jobToken) throw new Error("受限网络缺少 Gateway URL 或 Job token");
   const byPath = new Map(input.files.map((item) => [item.path, item]));
 
-  if (input.agentCli === "claude-code") {
-    const source = byPath.get(".claude/settings.json");
-    if (!source) throw new Error("受限网络缺少冻结的 Claude settings.json");
-    const settings = scrubRuntimeSecretFields(parseJsonObject(source.content, source.path)) as Record<string, unknown>;
-    delete settings[PI_OBSERVATIONAL_MEMORY_SETTINGS_KEY];
-    const env = asObject(settings.env);
-    delete env.ANTHROPIC_API_KEY;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    env.ANTHROPIC_BASE_URL = gatewayBaseUrl;
-    settings.env = env;
-    settings.apiKeyHelper = "node /opt/deepsonar/dsh/deepsonar-claude-key.mjs";
-    return input.files.map((item) => item.path === source.path
-      ? file(item.path, `${JSON.stringify(settings, null, 2)}\n`)
-      : { ...item });
-  }
-
   if (input.agentCli === "pi") {
     const source = byPath.get(".pi/agent/models.json");
     if (!source) throw new Error("受限网络缺少冻结的 Pi models.json");
@@ -340,23 +323,6 @@ function asObject(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function syncClaudeModelEnv(env: Record<string, unknown>, model: string): void {
-  const value = model.trim();
-  if (!value) return;
-  for (const key of [
-    "ANTHROPIC_MODEL",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-  ]) env[key] = value;
-}
-
 /** Match CC Switch save semantics for CLI-specific provider fragments. */
 export function normalizeProviderSettings(
   agentCli: string | null | undefined,
@@ -381,33 +347,6 @@ export function normalizeProviderSettings(
     if (configuredReasoning && !isPiReasoningEffort(configuredReasoning)) throw new Error(`Pi reasoning 必须是 ${PI_REASONING_EFFORTS.join(" | ")}`);
     return clone;
   }
-  if (agentCli !== "claude-code") return clone;
-  const configuredEffort = clone.reasoning ?? clone.effortLevel;
-  if (configuredEffort != null && !isClaudeCodeReasoningEffort(String(configuredEffort).trim())) {
-    throw new Error(`Claude Code reasoning 必须是 ${CLAUDE_CODE_REASONING_EFFORTS.join(" | ")}`);
-  }
-  if (configuredEffort != null) clone.reasoning = String(configuredEffort).trim();
-  delete clone.effortLevel;
-  const env = asObject(clone.env);
-  const main = typeof env.ANTHROPIC_MODEL === "string" && env.ANTHROPIC_MODEL.trim()
-    ? env.ANTHROPIC_MODEL.trim()
-    : null;
-  const smallFast = typeof env.ANTHROPIC_SMALL_FAST_MODEL === "string" && env.ANTHROPIC_SMALL_FAST_MODEL.trim()
-    ? env.ANTHROPIC_SMALL_FAST_MODEL.trim()
-    : null;
-  const setFallback = (key: string, fallback: string | null) => {
-    if (typeof env[key] !== "string" || !String(env[key]).trim()) {
-      if (fallback) env[key] = fallback;
-    }
-  };
-  setFallback("ANTHROPIC_DEFAULT_HAIKU_MODEL", smallFast ?? main);
-  setFallback("ANTHROPIC_DEFAULT_SONNET_MODEL", main ?? smallFast);
-  setFallback("ANTHROPIC_DEFAULT_OPUS_MODEL", main ?? smallFast);
-  setFallback("ANTHROPIC_DEFAULT_FABLE_MODEL", main ?? smallFast);
-  setFallback("CLAUDE_CODE_SUBAGENT_MODEL", main ?? smallFast);
-  if (main) syncClaudeModelEnv(env, main);
-  delete env.ANTHROPIC_SMALL_FAST_MODEL;
-  clone.env = env;
   return clone;
 }
 
@@ -430,14 +369,6 @@ export function legacySettingsConfig(input: {
     : undefined;
   const mapping = PROVIDER_ENV_MAP[input.provider];
   const defaultBase = mapping?.defaultBaseUrl;
-  if (input.agentCli === "claude-code") {
-    const env: Record<string, string> = {
-      ANTHROPIC_API_KEY: input.secret,
-    };
-    if (baseUrl || defaultBase) env.ANTHROPIC_BASE_URL = baseUrl || defaultBase!;
-    if (input.model?.trim()) env.ANTHROPIC_MODEL = input.model.trim();
-    return { env, ...(input.reasoning?.trim() ? { reasoning: input.reasoning.trim() } : {}) };
-  }
   if (input.agentCli === "pi") {
     const endpoint = baseUrl || defaultBase || "https://api.openai.com/v1";
     const model = input.model?.trim() || (input.provider === "anthropic" ? "claude-sonnet-4-5" : "gpt-5");
@@ -488,24 +419,6 @@ export function materializeProviderSettings(input: {
   const contextWindowTokens = input.overrides?.context_window_tokens != null
     ? parseContextWindowTokens(input.overrides.context_window_tokens)
     : extractContextWindowTokens(settings);
-  if (input.agentCli === "claude-code") {
-    const clone = structuredClone(settings) as Record<string, unknown>;
-    delete clone.context_window_tokens;
-    const reasoning = input.overrides?.reasoning?.trim() || (typeof clone.reasoning === "string" ? clone.reasoning.trim() : "");
-    delete clone.reasoning;
-    if (reasoning) {
-      if (!isClaudeCodeReasoningEffort(reasoning)) throw new Error(`Claude Code reasoning 必须是 ${CLAUDE_CODE_REASONING_EFFORTS.join(" | ")}`);
-      clone.effortLevel = reasoning;
-    }
-    const env = asObject(clone.env);
-    if (input.overrides?.model?.trim()) env.ANTHROPIC_MODEL = input.overrides.model.trim();
-    if (typeof env.ANTHROPIC_MODEL === "string") syncClaudeModelEnv(env, env.ANTHROPIC_MODEL);
-    if (contextWindowTokens != null) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(contextWindowTokens);
-    else delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
-    clone.env = env;
-    const content = `${JSON.stringify(clone, null, 2)}\n`;
-    return [file(expectedPath, content)];
-  }
   if (input.agentCli === "pi") {
     const official = readOfficialLlmPiAiSettings(settings);
     const source = structuredClone(settings) as Record<string, unknown>;

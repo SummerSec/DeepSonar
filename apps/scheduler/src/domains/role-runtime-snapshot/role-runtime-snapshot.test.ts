@@ -141,7 +141,7 @@ test("Hub taskPromptOverride replaces business instructions only in the new snap
   const globalCfg = {
     id: "global-audit-cfg",
     project_id: null,
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     model: null,
     version: 4,
     instructions_markdown: "Base role instructions",
@@ -170,7 +170,7 @@ test("inherit_global leftover project RoleConfig.model does not steal snapshot m
   const leftoverProject = {
     id: "project-audit-cfg",
     project_id: "project-1",
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     model: "grok-4.5",
     version: 3,
     env_vars_json: {},
@@ -184,7 +184,7 @@ test("inherit_global leftover project RoleConfig.model does not steal snapshot m
   const globalCfg = {
     id: "global-audit-cfg",
     project_id: null,
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     model: "grok-4.6",
     version: 8,
     env_vars_json: {},
@@ -201,8 +201,8 @@ test("inherit_global leftover project RoleConfig.model does not steal snapshot m
     provider: "anthropic",
     status: "active",
     cred_project_id: null,
-    agent_cli: "claude-code",
-    settings_config_json: { env: { ANTHROPIC_MODEL: "grok-4.6" } },
+    agent_cli: "pi",
+    settings_config_json: { provider: "anthropic", models: [{ id: "grok-4.6" }] },
     meta_json: {},
     public_metadata_json: {},
   };
@@ -215,7 +215,7 @@ test("inherit_global leftover project RoleConfig.model does not steal snapshot m
     );
     assert.equal(snapshot.model, "grok-4.6", `model under ${JSON.stringify(projectConfig)}`);
     assert.equal(snapshot.upstream_model, "grok-4.6", `upstream_model under ${JSON.stringify(projectConfig)}`);
-    assert.equal(snapshot.agent_cli, "claude-code");
+    assert.equal(snapshot.agent_cli, "pi");
     assert.equal(snapshot.capability_pack?.id, "role.audit");
     assert.equal(snapshot.capability_pack?.scope, "task");
     assert.match(snapshot.capability_pack?.digest ?? "", /^sha256:[a-f0-9]{64}$/);
@@ -243,8 +243,20 @@ test("#757 单凭据覆盖软偏好，Hub 显式 CLI 冲突仍 fail-closed", asy
     provider: "anthropic",
     status: "active",
     cred_project_id: null,
-    agent_cli: "claude-code",
-    settings_config_json: { env: { ANTHROPIC_MODEL: "grok-4.6" } },
+    agent_cli: "dsh",
+    settings_config_json: {
+      config: `llm-pi-ai:
+  providers:
+    anthropic:
+      api: anthropic-messages
+      baseURL: http://127.0.0.1
+      models:
+        - id: grok-4.6
+agent-default-model:
+  provider: anthropic
+  model: grok-4.6
+`,
+    },
     meta_json: {},
     public_metadata_json: {},
   };
@@ -252,12 +264,12 @@ test("#757 单凭据覆盖软偏好，Hub 显式 CLI 冲突仍 fail-closed", asy
     snapshotDb({ projectConfig: {}, projectCfg: undefined, globalCfg: projectCfg, credential }),
     "project-1", "audit",
   );
-  assert.equal(snapshot.agent_cli, "claude-code");
+  assert.equal(snapshot.agent_cli, "dsh");
   const unconfigured = await resolveAgentSnapshotForJob(
     snapshotDb({ projectConfig: {}, projectCfg: undefined, globalCfg: { ...projectCfg, agent_cli: null }, credential }),
     "project-1", "audit",
   );
-  assert.equal(unconfigured.agent_cli, "claude-code");
+  assert.equal(unconfigured.agent_cli, "dsh");
   await assert.rejects(
     () => resolveAgentSnapshotForJob(
       snapshotDb({
@@ -272,7 +284,7 @@ test("#757 单凭据覆盖软偏好，Hub 显式 CLI 冲突仍 fail-closed", asy
     ),
     (error: unknown) => {
       assert.ok(error instanceof SnapshotUnresolvableError);
-      assert.match(error.message, /独占绑定|agent_cli=claude-code.*pi/);
+      assert.match(error.message, /独占绑定|agent_cli=dsh.*pi/);
       return true;
     },
   );
@@ -543,7 +555,7 @@ test("#681 模型不在账号名单时 SnapshotUnresolvableError 保留可用的
   const globalCfg = {
     id: "global-hub-cfg",
     project_id: null,
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     model: null,
     version: 1,
     env_vars_json: {},
@@ -560,8 +572,8 @@ test("#681 模型不在账号名单时 SnapshotUnresolvableError 保留可用的
     provider: "anthropic",
     status: "active",
     cred_project_id: null,
-    agent_cli: "claude-code",
-    settings_config_json: { env: { ANTHROPIC_MODEL: "model-a" } },
+    agent_cli: "pi",
+    settings_config_json: { provider: "anthropic", models: [{ id: "model-a" }] },
     meta_json: {},
     public_metadata_json: {},
   };
@@ -585,7 +597,7 @@ test("#681 模型不在账号名单时 SnapshotUnresolvableError 保留可用的
   );
 });
 
-test("凭据 Provider 与角色 CLI 不兼容时是 SnapshotUnresolvableError", async () => {
+test("停用 CLI 的存量凭据无法解析新快照，返回 SnapshotUnresolvableError", async () => {
   const projectCfg = {
     id: "project-hub-cfg",
     project_id: "project-1",
@@ -606,7 +618,6 @@ test("凭据 Provider 与角色 CLI 不兼容时是 SnapshotUnresolvableError", 
     provider: "openai",
     status: "active",
     cred_project_id: null,
-    // #707: pin 必须与角色 CLI 一致才会进入协议校验；claude-code × openai 在候选层挡掉。
     agent_cli: "claude-code",
     settings_config_json: {
       env: { ANTHROPIC_MODEL: "grok-4.6" },
@@ -629,10 +640,8 @@ test("凭据 Provider 与角色 CLI 不兼容时是 SnapshotUnresolvableError", 
       assert.ok(error instanceof SnapshotUnresolvableError);
       assert.match(
         error.message,
-        /协议不兼容|claude-code 仅兼容 anthropic|不能使用 provider openai/,
+        /没有兼容当前已启用 Agent CLI 的凭据|不再支持新配置/,
       );
-      assert.equal(error.code, "provider_credential_protocol_incompatible");
-      assert.equal(error.repair?.category, "model_correctable");
       return true;
     },
   );
@@ -642,7 +651,7 @@ test("Hub runtime_image_key 提案压过角色缺省，省略时跟随平台/全
   const globalCfg = {
     id: "global-audit-cfg",
     project_id: null,
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     model: "grok-4.6",
     version: 8,
     env_vars_json: {},
@@ -659,8 +668,8 @@ test("Hub runtime_image_key 提案压过角色缺省，省略时跟随平台/全
     provider: "anthropic",
     status: "active",
     cred_project_id: null,
-    agent_cli: "claude-code",
-    settings_config_json: { env: { ANTHROPIC_MODEL: "grok-4.6" } },
+    agent_cli: "pi",
+    settings_config_json: { provider: "anthropic", models: [{ id: "grok-4.6" }] },
     meta_json: {},
     public_metadata_json: {},
   };
@@ -735,7 +744,7 @@ test("empty modules_json leaves business skills empty; explicit list unchanged",
   const projectCfg = {
     id: "project-audit-cfg",
     project_id: "project-1",
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     model: "grok-4.6",
     version: 1,
     env_vars_json: {},
@@ -752,8 +761,8 @@ test("empty modules_json leaves business skills empty; explicit list unchanged",
     provider: "anthropic",
     status: "active",
     cred_project_id: null,
-    agent_cli: "claude-code",
-    settings_config_json: { env: { ANTHROPIC_MODEL: "grok-4.6" } },
+    agent_cli: "pi",
+    settings_config_json: { provider: "anthropic", models: [{ id: "grok-4.6" }] },
     meta_json: {},
     public_metadata_json: {},
   };
@@ -859,7 +868,19 @@ test("empty modules_json leaves business skills empty; explicit list unchanged",
 test("#757 Hub model selectors use the same normalization for credential and capability admission", async () => {
   const globalCfg = { id: "global-audit-cfg", version: 1, agent_cli: null, model: null, modules_json: [] };
   for (const [cli, modelRef, settings] of [
-    ["claude-code", "sonnet", { env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "model-a" } }],
+    ["dsh", "model-a", {
+      config: `llm-pi-ai:
+  providers:
+    anthropic:
+      api: anthropic-messages
+      baseURL: http://127.0.0.1
+      models:
+        - id: model-a
+agent-default-model:
+  provider: anthropic
+  model: model-a
+`,
+    }],
     ["pi", "deepsonar/model-a", { provider: "anthropic", models: [{ id: "model-a" }] }],
   ] as const) {
     const credential = {
@@ -939,13 +960,13 @@ test("Job freezes raw credential binding independently of the selected role mode
   const { freezeGatewayProviderBinding } = await import("../../gateway-provider-binding.js");
   const credential = {
     id: "cred-bound", name: "synthetic", provider: "anthropic", status: "active", project_id: null,
-    agent_cli: "claude-code", public_metadata_json: {}, meta_json: {},
-    settings_config_json: { env: { ANTHROPIC_MODEL: "model-a", ANTHROPIC_DEFAULT_HAIKU_MODEL: "model-b" } },
+    agent_cli: "pi", public_metadata_json: {}, meta_json: {},
+    settings_config_json: { provider: "anthropic", models: [{ id: "model-a" }, { id: "model-b" }] },
   };
   const bindings = [];
   for (const model of ["model-a", "model-b"]) {
     const snapshot = await resolveAgentSnapshotForJob(snapshotDb({ projectCfg: undefined,
-      globalCfg: { id: "global-bound", version: 1, agent_cli: "claude-code", model, modules_json: [] }, credential }),
+      globalCfg: { id: "global-bound", version: 1, agent_cli: "pi", model, modules_json: [] }, credential }),
     "project-1", "audit", { modelRef: model });
     assert.deepEqual(snapshot.gateway_provider_binding, freezeGatewayProviderBinding(credential));
     bindings.push(snapshot.gateway_provider_binding);

@@ -463,7 +463,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   const configuredDefaultModel = agentAllowlist.default_model_ref;
   if (requestedModelRef && !llm) throw new Error(`模型 ${requestedModelRef} 需要可用的 LLM Provider`);
   const selectedModel = llm ? selectedCredentialModel : requestedModelRef ?? configuredDefaultModel ?? identity.model;
-  const settingsConfig = llm && (agentCli === "claude-code" || agentCli === "pi" || agentCli === "dsh")
+  const settingsConfig = llm && (agentCli === "pi" || agentCli === "dsh")
     ? synthesizeCliSettingsForCredential({
       provider: String(llm.provider ?? ""),
       agentCli,
@@ -592,12 +592,6 @@ async function resolveAgentSnapshotForJobUnchecked(
     { name: "DEEPSONAR_GATEWAY_TOKEN_FILE", source: "gateway" as const },
   ].filter((item, index, all) => all.findIndex((candidate) => candidate.name === item.name && candidate.source === item.source) === index);
   const nativeOptions = {
-    claude_code: agentCli === "claude-code"
-      ? {
-          model_env: "ANTHROPIC_MODEL",
-          effort_level: providerSnapshot.reasoning,
-        }
-      : null,
     pi: agentCli === "pi"
       ? {
           model: providerSnapshot.model,
@@ -616,7 +610,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   const runtime_profile: FrozenAgentRuntimeProfile = freezeAgentRuntimeProfile({
     schema: "deepsonar.agent-runtime-profile/v1",
     profile_version: 1,
-    agent_cli: agentCli as "claude-code" | "pi" | "dsh",
+    agent_cli: agentCli as "pi" | "dsh",
     provider_ref: llm
       ? { credential_id: String(llm.id), provider: String(llm.provider) }
       : null,
@@ -683,7 +677,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   const materialization = freezeMaterializationPackAtJobCreate({
     piExtensionIds: frozenPiExtensions.map((extension) => extension.id),
     imageKey: runtimeImage.image_key,
-    agentCli: agentCli as "claude-code" | "pi" | "dsh",
+    agentCli: agentCli as "pi" | "dsh",
     repoSkills,
   });
   if (!materialization.ok) {
@@ -697,7 +691,7 @@ async function resolveAgentSnapshotForJobUnchecked(
   if (llm) {
     const allowPassthroughForFreeze = config.allowModelCatalogPassthrough
       || agentAllowlist.allow_model_catalog_passthrough;
-    const frozenRouteStyle = String(llm.provider ?? "") === "gateway" && (agentCli === "claude-code" || agentCli === "pi" || agentCli === "dsh")
+    const frozenRouteStyle = String(llm.provider ?? "") === "gateway" && (agentCli === "pi" || agentCli === "dsh")
       ? wireProtocolToRouteStyle(resolveWireProtocolForJob({
         provider: "gateway",
         agentCli,
@@ -713,7 +707,7 @@ async function resolveAgentSnapshotForJobUnchecked(
       catalogRevision: `credential:${String(llm.id)}`,
       contextWindow: providerSnapshot.context_window_tokens,
       modelBudget: providerSnapshot.model_budget,
-      compatibleAgentClis: agentCli === "claude-code" || agentCli === "pi" || agentCli === "dsh"
+      compatibleAgentClis: agentCli === "pi" || agentCli === "dsh"
         ? [agentCli]
         : undefined,
       passthrough: allowPassthroughForFreeze,

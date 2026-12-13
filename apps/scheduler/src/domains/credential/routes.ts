@@ -1155,7 +1155,7 @@ export function registerCredentialRoutes(app: FastifyInstance): void {
     const { id } = req.params as { id: string };
     const actorProjectId = req.actor?.projectId ?? null;
     const queryResult = z.object({
-      agent_cli: AgentCliWriteSchema.default("claude-code"),
+      agent_cli: AgentCliWriteSchema.default("pi"),
       model: z.string().trim().min(1).max(200).optional(),
     }).safeParse(req.query);
     if (!queryResult.success) return reply.code(400).send({ error: "兼容性查询参数非法" });

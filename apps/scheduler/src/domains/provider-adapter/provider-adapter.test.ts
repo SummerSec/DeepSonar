@@ -52,7 +52,7 @@ test("registry seeds anthropic/openai/git adapters from existing provider map", 
   assert.equal(anthropic.adapter_id, "provider.anthropic");
   assert.equal(anthropic.gateway.enforce_frozen_model, true);
   assert.equal(anthropic.gateway.route_style, "anthropic_messages");
-  assert.equal(adapterDeclaresCliCompatible("openai", "claude-code"), false);
+  assert.equal(adapterDeclaresCliCompatible("openai", "dsh"), true);
   assert.equal(adapterDeclaresCliCompatible("openai", "pi"), true);
 });
 
@@ -117,7 +117,7 @@ test("ModelDescriptor validates structured capability fields", () => {
     output_modalities: ["text"],
     cost: { input_per_1m_usd: 5, output_per_1m_usd: 25, currency: "USD" },
     rate_limits: { requests_per_minute: 60, tokens_per_minute: null, max_concurrent: 4 },
-    compatible_agent_clis: ["claude-code", "pi"],
+    compatible_agent_clis: ["pi", "dsh"],
     health_status: "verified",
     catalog_revision: "probe:2026-09-18",
   });
@@ -148,7 +148,7 @@ test("selectModelDescriptors filters by tools/context/health", () => {
       output_modalities: ["text"],
       cost: { input_per_1m_usd: 3, output_per_1m_usd: 15, currency: "USD" },
       rate_limits: null,
-      compatible_agent_clis: ["claude-code"],
+      compatible_agent_clis: ["pi"],
       health_status: "verified",
       catalog_revision: "r1",
     }),
@@ -167,7 +167,7 @@ test("selectModelDescriptors filters by tools/context/health", () => {
       output_modalities: ["text"],
       cost: null,
       rate_limits: null,
-      compatible_agent_clis: ["claude-code"],
+      compatible_agent_clis: ["pi"],
       health_status: "verified",
       catalog_revision: "r1",
     }),
@@ -186,7 +186,7 @@ test("selectModelDescriptors filters by tools/context/health", () => {
       output_modalities: ["text"],
       cost: null,
       rate_limits: null,
-      compatible_agent_clis: ["claude-code"],
+      compatible_agent_clis: ["pi"],
       health_status: "stale",
       catalog_revision: "r0",
     }),
@@ -205,14 +205,14 @@ test("selectModelDescriptors filters by tools/context/health", () => {
       output_modalities: ["text"],
       cost: null,
       rate_limits: null,
-      compatible_agent_clis: ["claude-code"],
+      compatible_agent_clis: ["pi"],
       health_status: "passthrough_allowed",
       catalog_revision: "r-pass",
     }),
   ];
 
   const selected = selectModelsForRequirements(catalog, {
-    agent_cli: "claude-code",
+    agent_cli: "pi",
     min_context_window: 100_000,
     require_tools: true,
   });
@@ -340,7 +340,7 @@ test("Credential agent_cli binding note documents shared default and RoleConfig 
   assert.match(CREDENTIAL_AGENT_CLI_BINDING_NOTE, /must not rewrite Credential\.agent_cli/);
 });
 
-test("#1554 unified gateway adapter serves claude-code, pi, dsh and preserves Magpie routing group IDs", () => {
+test("#1554 unified gateway adapter serves pi and dsh and preserves Magpie routing group IDs", () => {
   const gateway = findProviderAdapter("gateway");
   assert.ok(gateway);
   assert.equal(gateway.adapter_id, "provider.gateway");
@@ -348,7 +348,7 @@ test("#1554 unified gateway adapter serves claude-code, pi, dsh and preserves Ma
   assert.equal(gateway.gateway.enforce_frozen_model, true);
   assert.deepEqual(
     gateway.cli_compatibility.filter((row) => row.compatible).map((row) => row.agent_cli),
-    ["claude-code", "pi", "dsh"],
+    ["pi", "dsh"],
   );
 
   const discovered = descriptorsFromModelDiscovery({
@@ -391,21 +391,10 @@ test("#1554 unified gateway adapter serves claude-code, pi, dsh and preserves Ma
   });
   assert.deepEqual(allowlistOnly, ["group/daily-coding"]);
 
-  assert.equal(resolveWireProtocolForJob({ provider: "gateway", agentCli: "claude-code", model: "group/daily-coding" }), "anthropic-messages");
   assert.equal(resolveWireProtocolForJob({ provider: "gateway", agentCli: "pi", model: "group/daily-coding" }), "openai-responses");
   assert.equal(resolveWireProtocolForJob({ provider: "gateway", agentCli: "pi", model: "anthropic/claude-sonnet-4-5" }), "anthropic-messages");
   assert.equal(resolveWireProtocolForJob({ provider: "gateway", agentCli: "dsh", model: "group/daily-coding" }), "openai-completions");
   assert.equal(wireProtocolToRouteStyle("openai-responses"), "openai_responses");
-
-  const claudeSynth = synthesizeCliSettingsForCredential({
-    provider: "gateway",
-    agentCli: "claude-code",
-    model: "group/daily-coding",
-    publicMetadata: { base_url: "http://127.0.0.1:3425", default_model: "group/daily-coding" },
-    settingsConfig: {},
-    modelCatalog: discovered,
-  });
-  assert.equal((claudeSynth.env as Record<string, string>).ANTHROPIC_MODEL, "group/daily-coding");
 
   const piSynth = synthesizeCliSettingsForCredential({
     provider: "gateway",
@@ -450,10 +439,10 @@ test("adapter credential validate hook checks required secret keys", () => {
   assert.equal(ok.ok, true);
 });
 
-test("#1554 bare credentials preserve cli_default semantics instead of falsely failing model_allowlist_unconfigured", () => {
+test("#1554 bare credentials preserve empty settings and explicit models fail closed on empty catalog", () => {
   const bareSynth = synthesizeCliSettingsForCredential({
     provider: "anthropic",
-    agentCli: "claude-code",
+    agentCli: "pi",
     model: null,
     publicMetadata: {},
     settingsConfig: {},
@@ -461,43 +450,15 @@ test("#1554 bare credentials preserve cli_default semantics instead of falsely f
   });
   assert.deepEqual(bareSynth, {});
 
-  const bareSnapshot = projectProviderRuntimeSnapshot({
-    agentCli: "claude-code",
-    roleModel: null,
-    credentialProvider: "anthropic",
-    catalogJson: [],
-    settingsConfig: bareSynth,
-    defaultModel: null,
-  });
-  assert.equal(bareSnapshot.model, null);
-  assert.match(String(bareSnapshot.upstream_model), /^cli-default:/);
-
-  const bareModelSource = resolveModelSource({
-    roleModel: null,
-    agentCli: "claude-code",
-    settingsConfig: {},
-  });
-  assert.equal(bareModelSource, "cli_default");
-  assert.doesNotThrow(() =>
-    assertResolvedModelInCredentialCatalog({
-      resolvedModel: snapshotUpstreamModel(bareSnapshot) ?? bareSnapshot.model,
-      catalogJson: [],
-      allowPassthrough: false,
-      modelSource: bareModelSource,
-    }),
-  );
-
-  // Gateway with base_url only (empty catalog, no default_model) sets ANTHROPIC_BASE_URL
-  // without inventing ANTHROPIC_MODEL, while explicit roleModel still fails closed.
   const emptyGatewaySynth = synthesizeCliSettingsForCredential({
     provider: "gateway",
-    agentCli: "claude-code",
+    agentCli: "pi",
     model: null,
     publicMetadata: { base_url: "http://127.0.0.1:3425" },
     settingsConfig: {},
     modelCatalog: [],
   });
-  assert.deepEqual(emptyGatewaySynth.env, { ANTHROPIC_BASE_URL: "http://127.0.0.1:3425" });
+  assert.equal(((emptyGatewaySynth.providers as Record<string, { baseUrl: string }>).deepsonar).baseUrl, "http://127.0.0.1:3425");
 
   assert.throws(
     () =>
@@ -507,7 +468,7 @@ test("#1554 bare credentials preserve cli_default semantics instead of falsely f
         allowPassthrough: false,
         modelSource: resolveModelSource({
           roleModel: "claude-sonnet-4-5",
-          agentCli: "claude-code",
+          agentCli: "pi",
           settingsConfig: {},
         }),
       }),
