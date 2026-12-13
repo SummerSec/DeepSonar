@@ -14,7 +14,7 @@ CREATE TABLE schema_meta (
   applied_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT schema_meta_id_check CHECK (id = 'global')
 );
-INSERT INTO schema_meta (id, version) VALUES ('global', 89);
+INSERT INTO schema_meta (id, version) VALUES ('global', 90);
 
 CREATE TABLE projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3322,5 +3322,40 @@ CREATE INDEX traffic_evidence_job_attempt_idx ON traffic_evidence_records (job_i
 CREATE INDEX traffic_evidence_host_idx ON traffic_evidence_records (target_host) WHERE target_host IS NOT NULL;
 CREATE INDEX traffic_evidence_egress_ip_idx ON traffic_evidence_records (observed_egress_ip) WHERE observed_egress_ip IS NOT NULL;
 CREATE INDEX traffic_evidence_expiry_idx ON traffic_evidence_records (expires_at) WHERE deleted_at IS NULL AND blob_key IS NOT NULL;
+
+-- #1579：Canvas 级显式覆盖前沿定列骨架（骨架进定列、领域扩展进 details_json）。
+CREATE TABLE canvas_coverage_items (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  canvas_id text NOT NULL,
+  item_key text NOT NULL,
+  surface_kind text NOT NULL,
+  title text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'untested',
+  source_job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
+  last_job_id uuid REFERENCES jobs(id) ON DELETE SET NULL,
+  evidence_fact_id uuid REFERENCES canvas_nodes(id) ON DELETE SET NULL,
+  details_json jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT canvas_coverage_items_key_check CHECK (
+    length(item_key) BETWEEN 1 AND 256 AND item_key !~ '[[:cntrl:]]'
+  ),
+  CONSTRAINT canvas_coverage_items_surface_kind_check CHECK (
+    surface_kind IN ('endpoint', 'module', 'boundary', 'role_matrix', 'asset', 'other')
+  ),
+  CONSTRAINT canvas_coverage_items_title_check CHECK (
+    length(title) <= 200 AND title !~ '[[:cntrl:]]'
+  ),
+  CONSTRAINT canvas_coverage_items_status_check CHECK (
+    status IN ('untested', 'in_progress', 'tested', 'blocked', 'ruled_out')
+  ),
+  FOREIGN KEY (project_id, canvas_id) REFERENCES canvases (project_id, id) ON DELETE CASCADE,
+  UNIQUE (canvas_id, item_key)
+);
+CREATE INDEX canvas_coverage_items_canvas_status_idx
+  ON canvas_coverage_items (canvas_id, status, updated_at DESC, id ASC);
+CREATE INDEX canvas_coverage_items_project_idx
+  ON canvas_coverage_items (project_id, canvas_id, surface_kind);
 
 COMMIT;
