@@ -23,6 +23,7 @@ import {
 import { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } from "./domains/skill-source/official-catalog.js";
 import { parseTableManifest, SCHEMA_FILE } from "./migration-runner.js";
 import { SCHEMA_VERSION } from "./schema-version.js";
+import { LEGACY_PLAN_OBJECTIVE_KEYS, legacyPlanObjectiveBackfillSql } from "./schema-rebuild-plan-objective.js";
 
 test("intersectColumns keeps only shared names in stable order", () => {
   assert.deepEqual(intersectColumns(["b", "a", "gone"], ["a", "b", "new"]), ["a", "b"]);
@@ -93,7 +94,7 @@ test("rebuild plan treats catalog tables as baseline-owned when source is empty"
      CREATE TABLE role_configs (id uuid);`,
   );
   assert.equal(manifest.has("schema_meta"), true);
-  assert.equal(SCHEMA_VERSION, 90);
+  assert.equal(SCHEMA_VERSION, 91);
 });
 
 test("role prompt backfill accepts LF and Windows CRLF baselines", async () => {
@@ -337,4 +338,21 @@ test("#1569 official skill source backfill runs as one atomic DO block without e
   assert.equal(matchesAlias("https://github.com/SummerSec/DeepSonar-Skills.git?x=1"), false);
   assert.equal(matchesAlias("https://user@github.com/SummerSec/DeepSonar-Skills.git"), false);
   assert.equal(matchesAlias("http://github.com/SummerSec/DeepSonar-Skills.git"), false);
+});
+
+test("#1589 legacy plan_objective backfill runs as one atomic DO block without extra COMMIT and guards exact pre-v91 keys", () => {
+  const sql = legacyPlanObjectiveBackfillSql();
+  assert.match(sql, /^DO \$\$/);
+  assert.match(sql, /END \$\$;$/);
+  assert.doesNotMatch(sql, /\bCOMMIT\b/i, "must not issue standalone COMMIT outside baseline publication (#1002)");
+  assert.match(sql, /UPDATE canvases/);
+  assert.match(sql, /UPDATE canvas_nodes/);
+  assert.match(sql, /WHERE node_type = 'root'/);
+  assert.match(sql, /'\{"origin":"user","require_operator_attestation":true\}'::jsonb/);
+  assert.match(sql, /NOT \(\(target_json->'plan_objective'\) \? 'origin'\)/);
+  assert.match(sql, /NOT \(\(target_json->'plan_objective'\) \? 'require_operator_attestation'\)/);
+  for (const key of LEGACY_PLAN_OBJECTIVE_KEYS) {
+    assert.ok(sql.includes(`'${key}'`), `backfill predicate must check pre-v91 key ${key}`);
+  }
+  assert.match(sql, /-\s*ARRAY\[[^\]]+\]\)\s*=\s*'\{\}'::jsonb/);
 });
