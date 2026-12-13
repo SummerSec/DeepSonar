@@ -134,6 +134,17 @@
   color: var(--text) !important;
   border-color: var(--line-strong) !important;
 }
+/* Tailwind v4 ring-1 defaults to currentColor (dark text in light mode); bind theme-aware ring defaults in @layer components so explicit ring-* utilities still win. */
+@layer components {
+  .theme-surface,
+  .theme-surface-raised,
+  .theme-chip {
+    --tw-ring-color: var(--line);
+  }
+  .theme-input-surface {
+    --tw-ring-color: var(--line-strong);
+  }
+}
 .theme-divider {
   border-color: var(--line);
 }

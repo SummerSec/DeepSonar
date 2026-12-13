@@ -112,7 +112,7 @@ test("results keep one vertical scroller while Markdown remains fully visible", 
   assert.doesNotMatch(result, /max-h-\[40vh\]\s+overflow-y-auto/);
   assert.match(result, /MarkdownView markdown=\{dispatchPrompt\} scrollable=\{false\}/);
   assert.match(result, /MarkdownView markdown=\{runSummary\} scrollable=\{false\}/);
-  assert.match(result, /navigator\.clipboard\?\.writeText\(dispatchPrompt\)/);
+  assert.doesNotMatch(result, /navigator\.clipboard\?\.writeText\(dispatchPrompt\)/);
   assert.match(panel, /detail\.dispatched_prompt/);
   assert.match(panel, /extractDispatchPrompt\(detail\.job\.type, detail\.job\.payload_json\)/);
   assert.match(panel, /没有可展示的下发 prompt/);
@@ -160,4 +160,18 @@ test("运行详情展示 Attempt、外部效果、投递和用量摘要", () => 
   assert.match(ledger, /output_tokens/);
   assert.match(ledger, /total_tokens/);
   assert.match(panel, /gatewayUsage=\{detail\.usage\}/);
+});
+
+test("全屏详情抽屉通过 Portal 挂到 document.body，元数据格不复用带阴影的 theme-drawer", () => {
+  const factPanel = readFileSync(path.join(sourceRoot, "FactDetailPanel.tsx"), "utf8");
+  const findingPanel = readFileSync(path.join(sourceRoot, "FindingDetailPanel.tsx"), "utf8");
+  for (const [name, src] of [["JobDetailPanel", panel], ["FactDetailPanel", factPanel], ["FindingDetailPanel", findingPanel]] as const) {
+    assert.match(src, /createPortal\(drawer,\s*document\.body\)/, `${name} must portal out of ancestor stacking contexts`);
+  }
+  const metaStart = panel.indexOf('["JOB ID", jobId]');
+  const navStart = panel.indexOf("<nav", metaStart);
+  assert.ok(metaStart >= 0 && navStart > metaStart);
+  const metaBlock = panel.slice(metaStart, navStart);
+  assert.doesNotMatch(metaBlock, /\btheme-drawer\b/, "metadata strip cells must not apply drawer drop shadow");
+  assert.match(metaBlock, /bg-\[var\(--panel-raised\)\]/);
 });

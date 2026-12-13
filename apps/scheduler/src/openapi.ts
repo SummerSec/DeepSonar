@@ -2928,7 +2928,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/projects/{id}/skill-sources",
     summary: "项目 Skill 源可用性（#691：trust 源默认可用，仅可显式停用）",
-    description: "返回平台 Skill 源及本项目启用态；首次读取会把历史 RoleConfig modules_json 引用的源种子为启用（#603）。",
+    description: "返回平台 Skill 源（含 auto_update 与 effective_auto_update 状态）及本项目启用态；首次读取会把历史 RoleConfig modules_json 引用的源种子为启用（#603）。",
     scope: "skills:read",
     tags: ["Skills"],
   },
@@ -3268,7 +3268,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/canvases/{id}/traffic",
     summary: "任务视角网络流量证据",
-    description: "汇总任务及其子 Job 的授权可见网络流量记录与采集会话状态，区分未观察到流量与未接入/不完整/失败；支持按 job_id/job_ids、attempt_id/attempt_ids 多选筛选并返回级联范围分面与可读名称。",
+    description: "汇总任务及其子 Job 的授权可见网络流量记录与采集会话状态，区分未观察到流量与未接入/不完整/失败；支持按 job_id/job_ids、attempt_id/attempt_ids 多选筛选，支持 sort_dir=asc|desc 控制按观测时间升序或倒序（默认 desc），并返回级联范围分面与可读名称。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
     query: {
@@ -3276,13 +3276,14 @@ const OPS: Op[] = [
       job_ids: { type: "string", description: "逗号分隔的 Job UUID 列表（上限 100）" },
       attempt_id: { type: "string", format: "uuid" },
       attempt_ids: { type: "string", description: "逗号分隔的 Attempt UUID 列表（上限 100）" },
+      sort_dir: { type: "string", enum: ["asc", "desc"] },
     },
   },
   {
     method: "get",
     path: "/projects/{id}/traffic",
     summary: "项目视角网络流量证据",
-    description: "仅汇总本项目下全部任务的授权可见流量记录，无项目权限拒绝返回列表、计数或详情；支持按 canvas_id/canvas_ids、job_id/job_ids、attempt_id/attempt_ids 多选筛选并返回级联范围分面与可读名称。",
+    description: "仅汇总本项目下全部任务的授权可见流量记录，无项目权限拒绝返回列表、计数或详情；支持按 canvas_id/canvas_ids、job_id/job_ids、attempt_id/attempt_ids 多选筛选，支持 sort_dir=asc|desc 控制按观测时间升序或倒序（默认 desc），并返回级联范围分面与可读名称。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
     query: {
@@ -3292,13 +3293,14 @@ const OPS: Op[] = [
       job_ids: { type: "string", description: "逗号分隔的 Job UUID 列表（上限 100）" },
       attempt_id: { type: "string", format: "uuid" },
       attempt_ids: { type: "string", description: "逗号分隔的 Attempt UUID 列表（上限 100）" },
+      sort_dir: { type: "string", enum: ["asc", "desc"] },
     },
   },
   {
     method: "get",
     path: "/traffic-audit",
     summary: "全局视角网络流量审计检索",
-    description: "权限范围内的跨项目/任务检索，列表、搜索、计数与项目视角共用同一访问边界，不绕过项目隔离；支持 project_ids、canvas_ids、job_ids、attempt_ids 多选范围过滤，返回带项目名/任务标题/Attempt 序号的级联范围分面。",
+    description: "权限范围内的跨项目/任务检索，列表、搜索、计数与项目视角共用同一访问边界，不绕过项目隔离；支持 project_ids、canvas_ids、job_ids、attempt_ids 多选范围过滤与 sort_dir=asc|desc 排序（默认 desc），返回带项目名/任务标题/Attempt 序号的级联范围分面。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
     query: {
@@ -3310,6 +3312,7 @@ const OPS: Op[] = [
       job_ids: { type: "string", description: "逗号分隔的 Job UUID 列表（上限 100）" },
       attempt_id: { type: "string", format: "uuid" },
       attempt_ids: { type: "string", description: "逗号分隔的 Attempt UUID 列表（上限 100）" },
+      sort_dir: { type: "string", enum: ["asc", "desc"] },
     },
   },
   {

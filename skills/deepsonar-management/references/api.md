@@ -409,19 +409,19 @@ DEEPSONAR_OFFICIAL_KALI_MINIMAL_IMAGE=...   # 可选，项目 opt-in
 
 ### Skill 模块源
 
-数据库基线内置 `DeepSonar-Skills`：稳定 source id 为 `f150e774-d237-57e4-847c-4800722f88ee`，仓库为 `https://github.com/SummerSec/DeepSonar-Skills.git`，分支 `main`，默认 trusted + enabled。catalog 不嵌入 schema，需经同步接口获取当前仓库内容。
+数据库基线内置两个官方源：`DeepSonar-Builtin`（`f150e774-d237-57e4-847c-4800722f88ee`，`https://github.com/SummerSec/DeepSonar.git`，随镜像离线携带）与 `DeepSonar-Skills`（`f250e774-d237-57e4-847c-4800722f88ee`，`https://github.com/SummerSec/DeepSonar-Skills.git`，默认 `trusted + enabled + auto_update='on'`；手工登记同规范地址在 `trusted + enabled` 且 `auto_update='default'` 时亦默认开启自动更新）。
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| GET | /skill-sources | skills:read | 源列表 |
+| GET | /skill-sources | skills:read | 源列表（含 `auto_update` 与 `effective_auto_update`） |
 | GET | /skill-sources/:id | skills:read | 目录详情（无文件内容） |
 | POST | /skill-sources | skills:write | `{name, repo_url, branch?}`；https + host 白名单；默认 quarantined |
 | POST | /skill-sources/:id/sync | skills:write | 浅克隆同步（无 body；Git 不可达 502） |
 | POST | /skill-sources/:id/trust | skills:write | `{trust_status, enabled?}` |
 | PATCH | /skill-sources/:id/auto-update | skills:write | `{auto_update: 'default'|'on'|'off', expected_epoch, expected_instance_id}`；平台级权限，切为 `on` 时立即触发同步 |
 | DELETE | /skill-sources/:id | skills:write | 删除 |
-| GET | /projects/:id/skill-sources | skills:read | 项目级启用白名单（镜像 / CLI·Provider 同构：平台控制面启用，Hub 只在已启用集合里选型）；项目级 token 的 `:id` 必须匹配 |
-| PUT | /projects/:id/skill-sources/:sourceId | skills:write | `{enabled}`；只改本项目白名单，不改变源自身的 trust/enabled |
+| GET | /projects/:id/skill-sources | skills:read | 项目级启用白名单（含 `auto_update` 与 `effective_auto_update`；平台控制面启用，Hub 只在已启用集合里选型）；项目级 token 的 `:id` 必须匹配 |
+| PUT | /projects/:id/skill-sources/:sourceId | skills:write | `{enabled}`；只改本项目白名单（返回最新绑定含 `auto_update` 与 `effective_auto_update`），不改变源自身的 trust/enabled |
 
 ### Provider / OCI Registry Credential（密钥加密；明文不回显）
 

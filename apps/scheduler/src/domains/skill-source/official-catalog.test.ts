@@ -5,6 +5,7 @@ import {
   DEEPSONAR_SKILLS_SOURCE_ID,
   OFFICIAL_SKILL_SOURCE_ID,
   isOfficialSkillSource,
+  isOfficialSkillsRepoSource,
   moduleDigest,
   parseOfficialCatalog,
   type OfficialCatalog,
@@ -15,6 +16,7 @@ import {
   shouldAutoPublishSkillSourceUpdate,
 } from "./auto-update.js";
 import { skillSourceMetadata } from "./metadata.js";
+import { listProjectSkillSourceBindings, setProjectSkillSourceEnabled } from "../project-skill-allowlist/catalog.js";
 
 const bundled = (): OfficialCatalog =>
   JSON.parse(readFileSync(new URL("../../../../../agent-harness/official-skill-catalog.json", import.meta.url), "utf8")) as OfficialCatalog;
@@ -152,4 +154,77 @@ test("#1569 内置官方目录与 DeepSonar-Skills.git 身份解耦，三态自�
   assert.equal(meta.official, false);
   assert.equal(meta.auto_update, "on");
   assert.equal(meta.effective_auto_update, true);
+});
+
+test("DeepSonar-Skills 手工登记或 default 策略在 trusted+enabled 时默认开启自动更新，显式 off 可关闭", () => {
+  const manualSkills = {
+    id: "44444444-4444-4444-8444-444444444444",
+    repo_url: "https://github.com/SummerSec/DeepSonar-Skills",
+    branch: "refs/heads/main",
+    trust_status: "trusted",
+    enabled: true,
+    auto_update: "default",
+  };
+  assert.equal(isOfficialSkillsRepoSource(manualSkills), true);
+  assert.equal(isOfficialSkillsRepoSource({ ...manualSkills, repo_url: "https://github.com/summersec/deepsonar-skills.git/" }), true);
+  assert.equal(isOfficialSkillsRepoSource({ ...manualSkills, branch: "dev" }), false);
+  assert.equal(isOfficialSkillsRepoSource({ ...manualSkills, repo_url: "https://127.0.0.1/SummerSec/DeepSonar-Skills.git" }), false);
+  assert.equal(isOfficialSkillsRepoSource({ ...manualSkills, repo_url: "https://github.com/other/DeepSonar-Skills.git" }), false);
+
+  assert.equal(shouldAutoPublishSkillSourceUpdate(manualSkills), true);
+  assert.equal(shouldAutoPublishSkillSourceUpdate({ ...manualSkills, auto_update: "off" }), false);
+  assert.equal(shouldAutoPublishSkillSourceUpdate({ ...manualSkills, trust_status: "quarantined" }), false);
+  assert.equal(shouldAutoPublishSkillSourceUpdate({ ...manualSkills, enabled: false }), false);
+
+  const meta = skillSourceMetadata(manualSkills);
+  assert.equal(meta.auto_update, "default");
+  assert.equal(meta.effective_auto_update, true);
+});
+
+test("项目 Skill 源绑定接口透出 auto_update 与 effective_auto_update", async () => {
+  const projectId = "11111111-1111-4111-8111-111111111111";
+  const sourceRow = {
+    id: "55555555-5555-4555-8555-555555555555",
+    name: "DeepSonar-Skills",
+    repo_url: "https://github.com/SummerSec/DeepSonar-Skills.git",
+    branch: "main",
+    trust_status: "trusted",
+    enabled: true,
+    auto_update: "default",
+    last_commit_sha: "a".repeat(40),
+    last_content_hash: "b".repeat(64),
+    synced_at: "2026-12-13T14:00:00.000Z",
+    official_catalog_version: null,
+    source_instance_id: "66666666-6666-4666-8666-666666666666",
+    revocation_epoch: "0",
+    catalog_snapshot_hash: "c".repeat(64),
+    candidate_hash: null,
+    candidate_json: null,
+    last_checked_at: "2026-12-13T14:00:00.000Z",
+    last_sync_error: null,
+    project_selected: true,
+    module_count: 23,
+  };
+  const mockDb = Object.assign(
+    (strings: TemplateStringsArray | Record<string, unknown>) => {
+      if (!Array.isArray(strings)) return strings;
+      const query = strings.join(" ");
+      if (query.includes("SELECT config_json FROM projects")) return Promise.resolve([{ config_json: { skill_allowlist_configured: true } }]);
+      if (query.includes("FROM skill_sources ss") && query.includes("LEFT JOIN project_skill_sources")) return Promise.resolve([sourceRow]);
+      if (query.includes("FROM skill_sources WHERE id =")) return Promise.resolve([sourceRow]);
+      if (query.includes("FROM project_skill_sources")) return Promise.resolve([]);
+      return Promise.resolve([]);
+    },
+    { json: (v: unknown) => v },
+  );
+
+  const listed = await listProjectSkillSourceBindings(mockDb as never, projectId);
+  assert.equal(listed.sources.length, 1);
+  assert.equal(listed.sources[0]?.auto_update, "default");
+  assert.equal(listed.sources[0]?.effective_auto_update, true);
+
+  const toggled = await setProjectSkillSourceEnabled(mockDb as never, projectId, sourceRow.id, false);
+  assert.equal(toggled.auto_update, "default");
+  assert.equal(toggled.effective_auto_update, true);
+  assert.equal(toggled.project_enabled, false);
 });

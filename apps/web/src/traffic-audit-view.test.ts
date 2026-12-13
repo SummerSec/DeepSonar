@@ -275,9 +275,9 @@ test("inline traffic detail expands directly below the activated row, keeps focu
 
   const original = { list: trafficAuditApi.list, detail: trafficAuditApi.detail, raw: trafficAuditApi.raw };
   let resolveDetail!: (rec: TrafficEvidenceRecord) => void;
-  const listCalls: Array<Parameters<typeof trafficAuditApi.list>> = [];
-  trafficAuditApi.list = async (...args) => {
-    listCalls.push(args);
+  const listCalls: Array<Record<string, unknown>> = [];
+  trafficAuditApi.list = async (_scope, _ids, params) => {
+    listCalls.push((params ?? {}) as Record<string, unknown>);
     return listResponse;
   };
   trafficAuditApi.detail = (id) => {
@@ -308,7 +308,7 @@ test("inline traffic detail expands directly below the activated row, keeps focu
       root.render(createElement(MemoryRouter, { initialEntries: ["/traffic-audit?project_ids=proj-1"] }, createElement(TrafficAuditExplorer, { scope: "global" })));
     });
 
-    assert.equal(listCalls[0]?.[2]?.project_ids, "proj-1", "URL scope params are forwarded to the traffic query");
+    assert.equal(listCalls[0]?.project_ids, "proj-1", "URL scope params are forwarded to the traffic query");
     const scopeGroup = container.querySelector('[aria-label="流量审计查看范围"]');
     assert.ok(scopeGroup, "global traffic page mounts visible scope filter controls on first screen");
     assert.ok(scopeGroup.querySelector('[aria-label="按项目筛选范围"]'));
@@ -320,6 +320,21 @@ test("inline traffic detail expands directly below the activated row, keeps focu
 
     const rowButtons = Array.from(container.querySelectorAll<HTMLButtonElement>("button.traffic-row-detail-btn"));
     assert.equal(rowButtons.length, 30, "every row exposes a real keyboard-operable detail trigger button");
+    // 0. Time column header exposes an accessible asc/desc sort toggle defaulting to desc
+    const sortBtn = container.querySelector<HTMLButtonElement>("th button.traffic-sort-btn");
+    assert.ok(sortBtn, "time column renders a sort button");
+    assert.equal(sortBtn.closest("th")?.getAttribute("aria-sort"), "descending");
+    assert.equal(listCalls.at(-1)?.sort_dir, "desc");
+    await act(async () => {
+      sortBtn.click();
+    });
+    assert.equal(sortBtn.closest("th")?.getAttribute("aria-sort"), "ascending");
+    assert.equal(listCalls.at(-1)?.sort_dir, "asc");
+    await act(async () => {
+      sortBtn.click();
+    });
+    assert.equal(sortBtn.closest("th")?.getAttribute("aria-sort"), "descending");
+    assert.equal(listCalls.at(-1)?.sort_dir, "desc");
     const firstBtn = rowButtons[0];
     const secondBtn = rowButtons[1];
     const firstRow = firstBtn.closest("tr")!;
@@ -417,7 +432,14 @@ test("inline traffic detail expands directly below the activated row, keeps focu
 
 test("inline traffic CSS constrains expanded row frame to visible container width and pins mobile actions", () => {
   const css = readFileSync(new URL("./traffic-audit.css", import.meta.url), "utf8");
+  const pane = readFileSync(new URL("./components/TrafficEvidenceDetailPane.tsx", import.meta.url), "utf8");
   assert.match(css, /\.traffic-table-wrap[\s\S]*container-type:\s*inline-size;/);
   assert.match(css, /\.traffic-detail-inline-frame[\s\S]*position:\s*sticky;[\s\S]*left:\s*0;[\s\S]*width:\s*100cqi;/);
   assert.match(css, /@media \(max-width: 960px\)[\s\S]*\.traffic-col-actions[\s\S]*position:\s*sticky;[\s\S]*right:\s*0;/);
+  assert.match(css, /\.traffic-payload-grid > \.traffic-payload-pane\s*\{[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+  assert.match(pane, /min-w-0 flex-1 break-all[\s\S]*reqPart\?\.url/);
+  assert.equal(
+    buildTrafficListEndpoint("global", {}, { sort_dir: "asc" }),
+    "/traffic-audit?sort_dir=asc",
+  );
 });

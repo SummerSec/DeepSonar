@@ -1,5 +1,6 @@
 import { ArrowSquareOut, Briefcase, FileText, Link as LinkIcon, Prohibit, SealCheck, Warning, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, type FactDetail } from "./api";
 import { factHumanActions, type HumanFactVerificationStatus } from "./fact-verification";
 import { VERIFICATION_META } from "./semantics";
@@ -109,7 +110,7 @@ export function FactDetailPanel({
     }
   };
 
-  return (
+  const drawer = (
     <div
       className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
       role="dialog"
@@ -294,4 +295,5 @@ export function FactDetailPanel({
       </aside>
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
 }

@@ -12,10 +12,13 @@ import {
   DEFAULT_MAX_BYTES_PER_ATTEMPT,
   DEFAULT_MAX_BYTES_PER_PROJECT,
   DEFAULT_RETENTION_DAYS,
+  TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES,
   TrafficAuditPolicyPatchSchema,
   normalizePathEvidence,
+  parseTrafficSortDir,
   resolveAttribution,
 } from "./contract.js";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -379,4 +382,20 @@ test("traffic scope resolver merges single and multi IDs while preserving actor 
   assert.deepEqual(taskLocked.baseCanvasIds, ["c1"]);
   assert.deepEqual(taskLocked.canvasIds, ["c1"]);
   assert.deepEqual(taskLocked.jobIds, ["j1"]);
+});
+
+test("traffic sort_dir validation fails closed and ingest route raises bodyLimit above 1 MiB default", () => {
+  assert.equal(parseTrafficSortDir(undefined), "desc");
+  assert.equal(parseTrafficSortDir(""), "desc");
+  assert.equal(parseTrafficSortDir("asc"), "asc");
+  assert.equal(parseTrafficSortDir("desc"), "desc");
+  assert.equal(parseTrafficSortDir("ASC"), null);
+  assert.equal(parseTrafficSortDir("random"), null);
+
+  assert.ok(TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES >= 16 * 1024 * 1024);
+  const routesSrc = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
+  assert.match(
+    routesSrc,
+    /\/internal\/traffic-audit\/v1\/attempts\/:attemptId\/ingest"[\s\S]*?bodyLimit:\s*TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES/,
+  );
 });

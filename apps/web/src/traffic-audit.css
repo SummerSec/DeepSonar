@@ -367,6 +367,31 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
   border-bottom: 1px solid var(--line);
 }
 
+.traffic-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: -4px -6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-decel), color 120ms var(--ease-decel);
+}
+
+.traffic-sort-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.traffic-sort-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .traffic-table td {
   padding: 10px 10px;
   border-bottom: 1px solid var(--line);
@@ -575,6 +600,7 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
 
 .traffic-payload-grid > .traffic-payload-pane {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: subgrid;
   grid-row: span 3;
   row-gap: 10px;
@@ -585,6 +611,8 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
 }
 
 .traffic-header-table {
+  min-width: 0;
+  max-width: 100%;
   max-height: 192px;
   overflow-y: auto;
   border: 1px solid var(--line);

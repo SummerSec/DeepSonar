@@ -1,4 +1,9 @@
 import { isOfficialSkillSource } from "../skill-source/official-catalog.js";
+import {
+  normalizeSkillSourceAutoUpdate,
+  shouldAutoPublishSkillSourceUpdate,
+  type SkillSourceAutoUpdateMode,
+} from "../skill-source/auto-update.js";
 import { safeSkillSourceCandidate } from "../skill-source/metadata.js";
 import type { RoleRuntimeSnapshotTransaction } from "../role-runtime-snapshot/ports.js";
 import { loadJobSkillCatalog, type FrozenJobSkillCatalog } from "../../job-skill-catalog.js";
@@ -123,6 +128,8 @@ export interface ProjectSkillSourceBindingView {
   trust_status: string;
   source_enabled: boolean;
   project_enabled: boolean;
+  auto_update?: SkillSourceAutoUpdateMode;
+  effective_auto_update?: boolean;
   module_count: number;
   last_commit_sha: string | null;
   last_content_hash: string | null;
@@ -144,7 +151,7 @@ export async function listProjectSkillSourceBindings(
   const { allowlist } = await ensureProjectSkillAllowlist(db, projectId, { persist: true });
 
   const rows = await db`
-    SELECT ss.id, ss.name, ss.repo_url, ss.branch, ss.trust_status, ss.enabled,
+    SELECT ss.id, ss.name, ss.repo_url, ss.branch, ss.trust_status, ss.enabled, ss.auto_update,
            ss.last_commit_sha, ss.last_content_hash, ss.synced_at, ss.official_catalog_version,
             ss.source_instance_id, ss.revocation_epoch::text, ss.catalog_snapshot_hash,
             ss.candidate_hash, ss.candidate_json, ss.last_checked_at, ss.last_sync_error,
@@ -159,6 +166,7 @@ export async function listProjectSkillSourceBindings(
     branch: string;
     trust_status: string;
     enabled: boolean;
+    auto_update?: string | null;
     last_commit_sha: string | null;
     last_content_hash: string | null;
     synced_at: string | Date | null;
@@ -182,6 +190,8 @@ export async function listProjectSkillSourceBindings(
       source_enabled: row.enabled === true,
       // This is the persisted project choice; trust/enabled/catalog remain independent runtime gates.
       project_enabled: row.project_selected === true,
+      auto_update: normalizeSkillSourceAutoUpdate(row.auto_update),
+      effective_auto_update: shouldAutoPublishSkillSourceUpdate(row),
       source_instance_id: row.source_instance_id, revocation_epoch: row.revocation_epoch,
       catalog_snapshot_hash: row.catalog_snapshot_hash, candidate_hash: row.candidate_hash,
       candidate_json: safeSkillSourceCandidate(row.candidate_json),
@@ -203,7 +213,7 @@ export async function setProjectSkillSourceEnabled(
 ): Promise<ProjectSkillSourceBindingView> {
   if (!isSkillSourceUuid(skillSourceId)) throw new Error("skill_source_id 必须是 UUID");
   const [src] = await db`
-    SELECT id, name, repo_url, branch, trust_status, enabled,
+    SELECT id, name, repo_url, branch, trust_status, enabled, auto_update,
            last_commit_sha, last_content_hash, synced_at, official_catalog_version,
             source_instance_id, revocation_epoch::text, catalog_snapshot_hash,
             candidate_hash, candidate_json, last_checked_at, last_sync_error,
@@ -215,6 +225,7 @@ export async function setProjectSkillSourceEnabled(
     branch: string;
     trust_status: string;
     enabled: boolean;
+    auto_update?: string | null;
     last_commit_sha: string | null;
     last_content_hash: string | null;
     synced_at: string | Date | null;
@@ -258,6 +269,8 @@ export async function setProjectSkillSourceEnabled(
     trust_status: src.trust_status,
     source_enabled: src.enabled === true,
     project_enabled: enabled,
+    auto_update: normalizeSkillSourceAutoUpdate(src.auto_update),
+    effective_auto_update: shouldAutoPublishSkillSourceUpdate(src),
     source_instance_id: src.source_instance_id, revocation_epoch: src.revocation_epoch,
     catalog_snapshot_hash: src.catalog_snapshot_hash, candidate_hash: src.candidate_hash,
     candidate_json: safeSkillSourceCandidate(src.candidate_json),

@@ -12,9 +12,19 @@ export const OFFICIAL_CATALOG_PUBLISHER = "DeepSonar-Skills";
 export const OFFICIAL_SKILL_SOURCE_ID = "f150e774-d237-57e4-847c-4800722f88ee";
 export const DEEPSONAR_SKILLS_SOURCE_ID = "f250e774-d237-57e4-847c-4800722f88ee";
 
+const OFFICIAL_SKILLS_CANONICAL_URL_RE = /^https:\/\/github\.com(?::443)?\/summersec\/deepsonar-skills(?:\.git)?\/*$/iu;
+
 export function isOfficialSkillSource(source: { id?: unknown; repo_url?: unknown; branch?: unknown }): boolean {
   return source.id === OFFICIAL_SKILL_SOURCE_ID
     && source.repo_url === "https://github.com/SummerSec/DeepSonar.git" && source.branch === "main";
+}
+
+/** 识别官方业务 Skill 仓库（SummerSec/DeepSonar-Skills@main），覆盖种子 ID 与手工登记的规范地址。 */
+export function isOfficialSkillsRepoSource(source: { id?: unknown; repo_url?: unknown; branch?: unknown }): boolean {
+  if (typeof source.repo_url !== "string" || typeof source.branch !== "string") return false;
+  const branch = source.branch.trim().replace(/^refs\/heads\//, "");
+  if (branch !== "main") return false;
+  return OFFICIAL_SKILLS_CANONICAL_URL_RE.test(source.repo_url.trim());
 }
 
 const DOC_PATH = /^(?:SKILL\.md|references\/[A-Za-z0-9._-]+\.md)$/u;

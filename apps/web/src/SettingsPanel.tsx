@@ -1078,69 +1078,79 @@ export function SettingsPanel({
                 <div>
                   {sources.map((s) => (
                     <div key={s.id} className="ds-surface-section">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[14px] font-medium text-[var(--text)]">{s.name}</span>
-                        <span className="font-mono text-[12px] text-[var(--muted)]">{s.branch}</span>
-                        {(() => {
-                          const trust = s.trust_status;
-                          const badge =
-                            trust === "trusted" && s.enabled
-                              ? { text: "已信任", cls: "border-emerald-500/35 bg-emerald-500/10 text-emerald-500" }
-                              : trust === "disabled"
-                                ? { text: "已禁用", cls: "border-red-500/35 bg-red-500/10 text-red-400" }
-                                : { text: trust ? "待审批" : "状态未知", cls: "border-amber-500/35 bg-amber-500/10 text-amber-500" };
-                          return (
-                            <span className={`rounded-full border px-2 py-0.5 font-mono text-[11px] ${badge.cls}`}>
-                              {badge.text}
-                            </span>
-                          );
-                        })()}
-                        <span className="ml-auto font-mono text-[12px] text-[var(--muted)]">
-                          {s.module_count ?? sourceDetails[s.id]?.catalog_json.length ?? "未知"} 模块
-                        </span>
-                      </div>
-                      <div className="mt-1 truncate font-mono text-[12px] text-[var(--muted)]">{s.repo_url}</div>
-                      {!s.official && (
-                        <div className="mt-1 truncate font-mono text-[11px] text-[var(--muted-soft)]">
-                          {s.last_commit_sha ? `commit ${s.last_commit_sha.slice(0, 10)}` : "无 commit 记录"}
-                          {s.last_content_hash ? ` · hash ${s.last_content_hash.slice(0, 10)}` : ""}
-                          {s.synced_by ? ` · by ${s.synced_by}` : ""}
-                        </div>
-                      )}
-                      {!s.official && (
-                        <div className="mt-1 font-mono text-[11px] text-[var(--muted)]">
-                          最近检查：{s.last_checked_at ? new Date(s.last_checked_at).toLocaleString() : "未知"}
-                          {s.last_sync_error && <span className="text-amber-500"> · {s.last_sync_error}</span>}
-                        </div>
-                      )}
-                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                        {!s.official && (
-                          <span className="font-mono text-[12px] text-[var(--muted)]">
-                            {`${s.synced_at ? `live 核验于 ${new Date(s.synced_at).toLocaleString()}` : "live 未核验"}${s.age_seconds === undefined ? " · 新鲜度未知" : s.age_seconds === null ? " · 从未成功核验" : ` · ${s.stale === undefined ? "状态未知" : s.stale ? "陈旧" : "新鲜"}（${Math.floor(s.age_seconds / 3600)}h）`}`}
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] font-semibold text-[var(--text)]">{s.name}</span>
+                          <span className="rounded bg-[var(--surface-tint-strong)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted)]">
+                            {s.branch}
                           </span>
-                        )}
-                        <div className="ml-auto flex items-center gap-1.5">
-                          <SkillSourceCatalogActions source={s} scopeKey={projectId ?? globalSection}
-                            onChanged={async () => {
-                              const request = credentialRequestId.current;
-                              const list = await api.skillSources();
-                              if (request === credentialRequestId.current) setSources(list);
-                            }} />
-                          {canManageSources && (
-                            <button
-                              title="删除平台源"
-                              onClick={async () => {
-                                try { await api.deleteSkillSource(s.id); }
-                                catch (e) { flash(`删除失败：${String(e)}`, "error"); return; }
-                                flash("已删除平台源");
-                                reload();
-                              }}
-                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-red-500/35 px-2 text-[12px] text-red-400 transition-colors hover:bg-red-500/10"
-                            >
-                              <Trash size={12} />
-                            </button>
+                          {s.official && (
+                            <span className="rounded-full border border-[var(--line-strong)] bg-[var(--surface-tint-strong)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
+                              内置离线目录
+                            </span>
                           )}
+                          {(() => {
+                            const trust = s.trust_status;
+                            const badge =
+                              trust === "trusted" && s.enabled
+                                ? { text: "已信任", cls: "border-[var(--toast-ok-border)] bg-[var(--toast-ok-bg)] text-[var(--toast-ok-fg)]" }
+                                : trust === "disabled"
+                                  ? { text: "已禁用", cls: "border-[var(--toast-error-border)] bg-[var(--toast-error-bg)] text-[var(--toast-error-fg)]" }
+                                  : { text: trust ? "待审批" : "状态未知", cls: "border-[var(--toast-warn-border)] bg-[var(--toast-warn-bg)] text-[var(--toast-warn-fg)]" };
+                            return (
+                              <span className={`rounded-full border px-2 py-0.5 font-mono text-[11px] ${badge.cls}`}>
+                                {badge.text}
+                              </span>
+                            );
+                          })()}
+                          <span className="ml-auto font-mono text-[12px] text-[var(--muted)]">
+                            {s.module_count ?? sourceDetails[s.id]?.catalog_json.length ?? "未知"} 模块
+                          </span>
                         </div>
+                        {s.official && (
+                          <p className="text-[12px] text-[var(--muted)]">
+                            随 DeepSonar 镜像离线内置，提供 Hub 编排与结果摘要基础能力，不依赖外网克隆。
+                          </p>
+                        )}
+                        <div className="truncate font-mono text-[12px] text-[var(--muted)]" title={s.repo_url}>
+                          {s.repo_url}
+                        </div>
+                        {!s.official && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-[var(--muted)]">
+                            <span>
+                              {s.last_commit_sha ? `commit ${s.last_commit_sha.slice(0, 10)}` : "无 commit 记录"}
+                              {s.last_content_hash ? ` · hash ${s.last_content_hash.slice(0, 10)}` : ""}
+                              {s.synced_by ? ` · by ${s.synced_by}` : ""}
+                            </span>
+                            <span>
+                              最近检查：{s.last_checked_at ? new Date(s.last_checked_at).toLocaleString() : "未知"}
+                              {s.last_sync_error && <span className="text-[var(--toast-warn-fg)]"> · {s.last_sync_error}</span>}
+                            </span>
+                            <span>
+                              {`${s.synced_at ? `live 核验于 ${new Date(s.synced_at).toLocaleString()}` : "live 未核验"}${s.age_seconds === undefined ? " · 新鲜度未知" : s.age_seconds === null ? " · 从未成功核验" : ` · ${s.stale === undefined ? "状态未知" : s.stale ? "陈旧" : "新鲜"}（${Math.floor(s.age_seconds / 3600)}h）`}`}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      <div className="border-t border-[var(--line)] pt-2.5">
+                        <SkillSourceCatalogActions
+                          source={s}
+                          scopeKey={projectId ?? globalSection}
+                          onChanged={async () => {
+                            const request = credentialRequestId.current;
+                            const list = await api.skillSources();
+                            if (request === credentialRequestId.current) setSources(list);
+                          }}
+                          onDelete={
+                            canManageSources
+                              ? async () => {
+                                  await api.deleteSkillSource(s.id);
+                                  flash("已删除平台源");
+                                  reload();
+                                }
+                              : undefined
+                          }
+                        />
                       </div>
                     </div>
                   ))}

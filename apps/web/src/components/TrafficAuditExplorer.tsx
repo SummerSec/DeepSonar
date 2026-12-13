@@ -129,6 +129,7 @@ export function TrafficAuditExplorer({
     [scopeSelection],
   );
   const [filter, setFilter] = useState<BurpFilterState>(INITIAL_BURP_FILTER);
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [limit, setLimit] = useState(50);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -239,6 +240,7 @@ export function TrafficAuditExplorer({
         attempt_ids: scopeSelection.attemptIds.length ? scopeSelection.attemptIds.join(",") : undefined,
         from: filter.fromTime.trim() || undefined,
         to: filter.toTime.trim() || undefined,
+        sort_dir: sortDir,
         limit,
       })
       .then((res) => {
@@ -253,7 +255,7 @@ export function TrafficAuditExplorer({
     return () => {
       cancelled = true;
     };
-  }, [scope, projectId, canvasId, scopeKey, filter, limit, refreshTick]);
+  }, [scope, projectId, canvasId, scopeKey, filter, sortDir, limit, refreshTick]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -491,7 +493,7 @@ export function TrafficAuditExplorer({
         <div role="alert" className="ds-inline-alert">
           流量证据加载失败：{error}
         </div>
-      ) : loading ? (
+      ) : loading && !data ? (
         <div role="status" className="traffic-empty">正在加载流量证据…</div>
       ) : !data || data.items.length === 0 ? (
         <div className="traffic-empty">
@@ -505,7 +507,18 @@ export function TrafficAuditExplorer({
                 <table className="traffic-table">
                   <thead>
                     <tr>
-                      <th>时间</th>
+                      <th aria-sort={sortDir === "asc" ? "ascending" : "descending"}>
+                        <button
+                          type="button"
+                          className="traffic-sort-btn"
+                          onClick={() => setSortDir((cur) => (cur === "desc" ? "asc" : "desc"))}
+                          aria-label={sortDir === "desc" ? "按时间降序排列，点击切换升序" : "按时间升序排列，点击切换降序"}
+                          title={sortDir === "desc" ? "当前按时间倒序（最新在前），点击切为升序" : "当前按时间升序（最早在前），点击切为倒序"}
+                        >
+                          <span>时间</span>
+                          <span aria-hidden="true" className="font-mono text-[11px]">{sortDir === "desc" ? "↓" : "↑"}</span>
+                        </button>
+                      </th>
                       {showCol("protocol") && <th>协议</th>}
                       <th>请求目标</th>
                       {showCol("status") && <th>状态</th>}
