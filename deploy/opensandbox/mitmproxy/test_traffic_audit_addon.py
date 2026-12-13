@@ -1313,6 +1313,158 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_shipper_recovers_from_size_induced_502_early_close_and_transient_502_outage(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        # Part A: Proxy/old-Scheduler rejects oversized payloads with 502 (or early 413 + close).
+        # Multi-record batch splits cleanly; small records keep full payload; single oversized
+        # record downgrades to metadata-only truncated with 0 dropped records.
+        delivered_a: list[dict[str, object]] = []
+        status_log_a: list[int] = []
+        lock_a = threading.Lock()
+        limit_a = 6000
+
+        class _Size502Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.path.endswith("/ingest") and length > limit_a:
+                    # Simulate early close without reading body (triggers BrokenPipe on naive urllib).
+                    with lock_a:
+                        status_log_a.append(502)
+                    self.send_response(502)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"gateway unavailable")
+                    self.close_connection = True
+                    return
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8"))
+                with lock_a:
+                    status_log_a.append(200)
+                    if self.path.endswith("/ingest"):
+                        delivered_a.extend(body.get("records") or [])
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        srv_a = ThreadingHTTPServer(("127.0.0.1", 0), _Size502Handler)
+        port_a = srv_a.server_address[1]
+        threading.Thread(target=srv_a.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    shipper_max_batch_bytes=300000,
+                    shipper_max_record_bytes=300000,
+                    shipper_split_retry_min_bytes=2000,
+                    shipper_poll_interval_s=0.04,
+                    shipper_retry_delays_s=(0.0,),
+                )
+                try:
+                    addon.record_http_flow(_make_flow(path="/small-1", resp_body=b"ok-1"))
+                    # > 128 KiB so chunked write hits BrokenPipe when server closes early without reading.
+                    addon.record_http_flow(_make_flow(path="/giant-early-close", resp_body=b"Z" * 160_000))
+                    addon.record_http_flow(_make_flow(path="/small-2", resp_body=b"ok-2"))
+                    cfg_path.write_text(
+                        json.dumps({
+                            "ingest_url": f"http://127.0.0.1:{port_a}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                            "ingest_token": "ds_ta_502_split_token_12345",
+                        }),
+                        encoding="utf-8",
+                    )
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=5.0))
+                    self.assertEqual(addon._shipper._total_dropped, 0)
+                finally:
+                    addon.done()
+
+                self.assertIn(502, status_log_a)
+                by_path_a = {str(rec.get("path_query")): rec for rec in delivered_a}
+                self.assertEqual(set(by_path_a.keys()), {"/small-1", "/giant-early-close", "/small-2"})
+                self.assertEqual(by_path_a["/small-1"]["capture_status"], "complete")
+                self.assertEqual(by_path_a["/small-2"]["capture_status"], "complete")
+                self.assertEqual(by_path_a["/giant-early-close"]["capture_status"], "truncated")
+                self.assertEqual(by_path_a["/giant-early-close"]["visibility_reason"], "ingest_payload_too_large")
+                self.assertNotIn("raw_payload", by_path_a["/giant-early-close"])
+        finally:
+            srv_a.shutdown()
+            srv_a.server_close()
+
+        # Part B: Genuine transient outage (502 for ALL ingest requests regardless of size).
+        # Shipper must NOT strip raw_payload and must requeue until Scheduler recovers.
+        delivered_b: list[dict[str, object]] = []
+        state_b = {"ingest_failures_left": 3}
+        lock_b = threading.Lock()
+
+        class _TransientOutageHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                if self.path.endswith("/ingest"):
+                    with lock_b:
+                        if state_b["ingest_failures_left"] > 0:
+                            state_b["ingest_failures_left"] -= 1
+                            self.send_response(502)
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(b"gateway unavailable")
+                            return
+                        body = json.loads(raw.decode("utf-8"))
+                        delivered_b.extend(body.get("records") or [])
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        srv_b = ThreadingHTTPServer(("127.0.0.1", 0), _TransientOutageHandler)
+        port_b = srv_b.server_address[1]
+        threading.Thread(target=srv_b.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    shipper_max_batch_bytes=50000,
+                    shipper_max_record_bytes=50000,
+                    shipper_split_retry_min_bytes=2000,
+                    shipper_max_batch_requeues=4,
+                    shipper_poll_interval_s=0.04,
+                    shipper_retry_delays_s=(),
+                )
+                try:
+                    addon.record_http_flow(_make_flow(path="/outage-keep-body", resp_body=b"P" * 4000))
+                    cfg_path.write_text(
+                        json.dumps({
+                            "ingest_url": f"http://127.0.0.1:{port_b}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                            "ingest_token": "ds_ta_502_outage_token_12345",
+                        }),
+                        encoding="utf-8",
+                    )
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=5.0))
+                    self.assertEqual(addon._shipper._total_dropped, 0)
+                finally:
+                    addon.done()
+
+                self.assertEqual(len(delivered_b), 1)
+                self.assertEqual(delivered_b[0]["path_query"], "/outage-keep-body")
+                self.assertEqual(delivered_b[0]["capture_status"], "complete")
+                self.assertIn("raw_payload", delivered_b[0])
+        finally:
+            srv_b.shutdown()
+            srv_b.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
