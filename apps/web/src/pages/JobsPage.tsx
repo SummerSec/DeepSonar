@@ -339,6 +339,7 @@ export function JobsPage() {
                 <th className={`${thCls} whitespace-nowrap`}>类型</th>
                 <th className={`${thCls} whitespace-nowrap`}>CLI 工具</th>
                 <th className={`${thCls} whitespace-nowrap`}>模型</th>
+                <th className={`${thCls} whitespace-nowrap`}>镜像</th>
                 <th className={`${thCls} whitespace-nowrap`}>项目</th>
                 <th className={`${thCls} min-w-[180px] whitespace-nowrap`}>任务画布</th>
                 <th className={`${thCls} whitespace-nowrap`}>开始</th>
@@ -349,7 +350,7 @@ export function JobsPage() {
             <tbody>
               {visible.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-12 text-center text-[13px] text-zinc-600">
+                  <td colSpan={10} className="px-4 py-12 text-center text-[13px] text-zinc-600">
                     {rows.length
                       ? `没有匹配当前筛选的运行（0 / 全量 ${totalCount}），可调整或清空上方条件`
                       : "队列为空 · 没有匹配的 Job"}
@@ -407,6 +408,9 @@ export function JobsPage() {
                           via {j.credential_provider}
                         </div>
                       )}
+                    </td>
+                    <td className={`${tdCls} max-w-[170px] truncate font-mono text-[12px] text-zinc-400`} title={j.runtime_image_key ?? undefined}>
+                      {j.runtime_image_key ?? "—"}
                     </td>
                     <td className={`${tdCls} max-w-[140px] truncate`}>
                       <Link
@@ -478,6 +482,7 @@ export function JobsPage() {
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-zinc-500">
                         <CliBadge cli={j.agent_cli} />
                         <span className="min-w-0 truncate">{j.model ?? "模型未冻结"}</span>
+                        {j.runtime_image_key && <span className="min-w-0 truncate text-zinc-400">{j.runtime_image_key}</span>}
                       </div>
                       <p className="mt-1 truncate text-[11px] text-zinc-600">
                         {j.project_name} · {relativeTime(j.created_at)}

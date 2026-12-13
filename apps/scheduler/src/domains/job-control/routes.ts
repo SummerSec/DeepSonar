@@ -310,7 +310,11 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
              j.agent_snapshot_json->>'upstream_model' AS upstream_model,
              j.agent_snapshot_json->>'name' AS role_name,
              j.agent_snapshot_json->>'credential_provider' AS credential_provider,
-             NULLIF(j.agent_snapshot_json->>'role_config_version', '')::int AS role_config_version
+             NULLIF(j.agent_snapshot_json->>'role_config_version', '')::int AS role_config_version,
+             COALESCE(
+               NULLIF(j.agent_snapshot_json->'runtime_image'->>'image_key', ''),
+               NULLIF(j.agent_snapshot_json->>'runtime_image_key', '')
+             ) AS runtime_image_key
       FROM jobs j
       JOIN projects p ON p.id = j.project_id
       LEFT JOIN canvases c ON c.id = j.canvas_id

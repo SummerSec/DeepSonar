@@ -726,6 +726,8 @@ export interface JobSummary {
   credential_provider?: string | null;
   /** 冻结快照：RoleConfig 版本号 */
   role_config_version?: number | null;
+  /** 冻结快照：所用运行时镜像 key */
+  runtime_image_key?: string | null;
 }
 
 /** 人工处置态（验证完成后的业务闭环） */

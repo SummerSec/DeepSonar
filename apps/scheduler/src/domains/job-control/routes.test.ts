@@ -71,3 +71,10 @@ test("#1136 不带 status 的 Job 列表有匹配排序的索引基线", () => {
   assert.match(routes, /ORDER BY j\.created_at DESC, j\.id DESC/u);
   assert.match(schema, /CREATE INDEX jobs_list_idx ON jobs \(project_id, status, created_at DESC\);/u);
 });
+
+test("GET /jobs 列表从冻结快照投影 runtime_image_key", () => {
+  const routes = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
+  assert.match(routes, /j\.agent_snapshot_json->'runtime_image'->>'image_key'/u);
+  assert.match(routes, /j\.agent_snapshot_json->>'runtime_image_key'/u);
+  assert.match(routes, /AS runtime_image_key/u);
+});

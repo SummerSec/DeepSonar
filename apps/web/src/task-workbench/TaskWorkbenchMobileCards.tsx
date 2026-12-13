@@ -83,6 +83,7 @@ export function TaskJobMobileCards({
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-zinc-500">
               <CliBadge cli={j.agent_cli} />
               <span className="min-w-0 truncate">{j.model ?? "—"}</span>
+              {j.runtime_image_key && <span className="min-w-0 truncate text-zinc-400">{j.runtime_image_key}</span>}
             </div>
             {j.error && (
               <p className="line-clamp-2 break-words rounded-lg bg-red-400/[.06] px-2.5 py-1.5 font-mono text-[11px] leading-4 text-red-400">
