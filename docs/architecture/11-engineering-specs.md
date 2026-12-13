@@ -172,7 +172,7 @@ APT 快照预检遇到连接或请求超时时，在[同一固定地址](../../a
 
 #1221 及后续白名单评审明确了文档快车道边界：根目录 `AGENTS.md` / `DESIGN.md` / `README.md` / `CHANGELOG.md` / `LICENSE` / `THIRD_PARTY_NOTICES.md` 与已逐份核对无构建/打包/运行时/非文档测试消费方的 `docs/` 专题文档采用显式白名单，外加三个受控单层目录规则——`docs/superpowers/plans/`、`docs/superpowers/specs/`（ASCII 名、必须 `.md`、无子目录、无前导点）与 `docs/architecture/adr/` 下的 4 位编号 ADR（`[0-9]{4}-[a-z0-9-]+\.md`）。
 
-`docs/DEPRECATIONS.md` 刻意排除在白名单之外（`agent-harness/retired-runtime-cleanup.test.mjs` 会在 `gate-db-domain` 提取其中的 SQL 并在 PostgreSQL 集成测试中执行）；根目录 `CLAUDE.md`（Git 符号链接）、`skills/**`、`.agents/skills/**`、`docs/brand/**`、`docs/evidence/**`、`database/README.md` 与 `deploy/*.md` 也保持排除。
+`docs/DEPRECATIONS.md` 刻意排除在白名单之外（`agent-harness/retired-runtime-cleanup.test.mjs` 会在 `gate-db-domain` 提取其中的 SQL 并在 PostgreSQL 集成测试中执行）；`.agents/skills/architecture-doc-sync/SKILL.md` 为纯仓库文档治理 Skill（仅由 `docs-freshness` 消费、无构建或运行时消费方），以精确路径纳入白名单；根目录 `CLAUDE.md`（Git 符号链接）、`skills/**`、其余 `.agents/skills/**`、`docs/brand/**`、`docs/evidence/**`、`database/README.md` 与 `deploy/*.md` 保持排除。
 
 上述三条目录规则也会匹配未来符合命名的文件，而非逐份预审；因此一旦为其中任何文档新增打包、运行时或非文档快车道测试消费方，必须在同一 PR 收紧快车道规则并补充反例测试，证明该文档的纯改动会回到完整门禁。删除/改名/复制/类型变更仍在更早分支 fail closed，`docs-freshness`（含共享对外文案守卫，覆盖 `AGENTS.md`、`DESIGN.md`、`README.md` 与 `docs/**/*.md`）与 `pnpm ci:unit:ci-routing` 在文档快车道照常执行，因此原有检查不减，schema/版本字面量、链接、对外文案与分支策略引用仍受机检。
 

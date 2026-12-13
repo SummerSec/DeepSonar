@@ -33,7 +33,11 @@ export const CLASSIFIER_STATUSES = Object.freeze({
 //  - `docs/DEPRECATIONS.md` is intentionally EXCLUDED because
 //    `agent-harness/retired-runtime-cleanup.test.mjs` extracts its SQL cleanup
 //    snippet and executes it against PostgreSQL in `gate-db-domain`.
-//  - `skills/**`, `.agents/skills/**`, `docs/brand/**`, `docs/evidence/**`,
+//  - `.agents/skills/architecture-doc-sync/SKILL.md` is a repo-dev-only
+//    documentation skill checked by `docs-freshness` with zero build/runtime
+//    consumers and is explicitly allowlisted; other `.agents/skills/**` stay
+//    excluded so new agent skills fail closed until reviewed.
+//  - `skills/**`, other `.agents/skills/**`, `docs/brand/**`, `docs/evidence/**`,
 //    `agent-harness/**`, `database/README.md`, and `deploy/*.md` stay excluded.
 //  - Three reviewed single-level directories (`docs/superpowers/plans/`,
 //    `docs/superpowers/specs/`, and numbered ADRs under `docs/architecture/adr/`)
@@ -46,6 +50,7 @@ export const CLASSIFIER_STATUSES = Object.freeze({
 //    non-A/M git status (delete, rename, copy, type change, unknown) and every
 //    non-100644 blob mode still fail closed before any allowlist entry is consulted.
 export const DOCS_ONLY_PATHS = Object.freeze([
+  ".agents/skills/architecture-doc-sync/SKILL.md",
   "AGENTS.md",
   "CHANGELOG.md",
   "DESIGN.md",
@@ -160,8 +165,8 @@ export function isDocsOnlyPath(path) {
   const normalized = normalizePath(path);
   if (!normalized || normalized.startsWith("/") || normalized.includes("\0") || normalized.includes("\\")) return false;
   if (normalized.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) return false;
-  if (pathHasAlwaysFullSegment(normalized)) return false;
   if (DOCS_ONLY_SET.has(normalized)) return true;
+  if (pathHasAlwaysFullSegment(normalized)) return false;
   return REVIEWED_DOC_DIRECTORIES.some((pattern) => pattern.test(normalized));
 }
 

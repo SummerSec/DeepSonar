@@ -223,7 +223,7 @@ test("expanded docs allowlist covers AGENTS.md, audited docs/, numbered ADRs and
     "docs/brand/deepsonar-icon-brandkit-prompt.md",
     "docs/evidence/report.md",
     "skills/deepsonar-management/SKILL.md",
-    ".agents/skills/architecture-doc-sync/SKILL.md",
+    ".agents/skills/other-skill/SKILL.md",
     "database/README.md",
     "deploy/README.md",
   ]) {
@@ -231,6 +231,7 @@ test("expanded docs allowlist covers AGENTS.md, audited docs/, numbered ADRs and
   }
 
   assert.deepEqual(classifyRecords([
+    record("M", ".agents/skills/architecture-doc-sync/SKILL.md"),
     record("M", "AGENTS.md"),
     record("M", "DESIGN.md"),
     record("M", "README.md"),
@@ -240,7 +241,7 @@ test("expanded docs allowlist covers AGENTS.md, audited docs/, numbered ADRs and
     mode: CLASSIFIER_MODES.DOCS_ONLY,
     status: CLASSIFIER_STATUSES.OK,
     reason: "all_paths_allowlisted",
-    changedCount: 5,
+    changedCount: 6,
   });
 
   // AGENTS.md symlink/exec mode or delete/rename and docs/DEPRECATIONS.md edits must fail closed.
