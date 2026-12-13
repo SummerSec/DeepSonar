@@ -64,8 +64,45 @@
 }
 
 .react-flow__node.is-dimmed .deepsonar-node,
-.react-flow.has-canvas-highlight .react-flow__node:not(.is-highlighted):not(.is-adjacent) .deepsonar-node {
+.react-flow.has-canvas-highlight .react-flow__node:not(.is-highlighted):not(.is-adjacent):not(.is-lineage) .deepsonar-node {
   opacity: .34 !important;
+}
+
+/* 定位模式搜索高亮：不重排布局，淡化非命中节点并强调当前定位项。 */
+.react-flow.has-search-locate .react-flow__node:not(.is-search-match):not(.is-search-current) .deepsonar-node {
+  opacity: .28 !important;
+}
+
+.react-flow.has-search-locate .react-flow__edge .react-flow__edge-path {
+  opacity: .22 !important;
+}
+
+.react-flow__node.is-search-match .deepsonar-node {
+  outline: 2px solid color-mix(in srgb, var(--accent-bright) 72%, transparent);
+  outline-offset: 2px;
+}
+
+.react-flow__node.is-search-current .deepsonar-node {
+  outline: 3px solid var(--accent-bright);
+  outline-offset: 4px;
+}
+
+/* 触控板 / 鼠标操控模式切换按钮激活态 */
+.react-flow .react-flow__controls-button.canvas-input-mode-btn.is-trackpad svg {
+  fill: var(--accent-bright);
+}
+
+/* 矮视口下收敛顶部导航条，优先保证画布和底部账本无遮挡。 */
+@container canvas-stage (max-height: 400px) {
+  .canvas-nav-bar .canvas-breadcrumb {
+    display: none;
+  }
+}
+
+@container canvas-stage (max-height: 180px) {
+  .canvas-nav-bar {
+    display: none;
+  }
 }
 
 /* 语义聚合簇卡 */

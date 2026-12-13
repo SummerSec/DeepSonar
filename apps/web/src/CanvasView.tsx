@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
+  ControlButton,
   Controls,
   Panel,
+  PanOnScrollMode,
   ReactFlow,
   type Edge,
   type Node,
 } from "@xyflow/react";
+import { Hand, MouseSimple } from "@phosphor-icons/react";
 import "@xyflow/react/dist/style.css";
 import "./canvas-motion.css";
 import type { CanvasData, CanvasNode, FindingTrace } from "./api";
@@ -30,16 +33,19 @@ import { CanvasLegend } from "./CanvasLegend";
 import { findingTraceIds, traceDisplayIds, type TraceFocusMode } from "./finding-trace-focus";
 import { shouldRenderCanvasOverlays } from "./task-workbench-layers";
 import { buildClusterProjection } from "./canvas/canvas-clusters";
-import { filterCanvasNodeIds } from "./canvas/canvas-filter";
+import { filterCanvasNodeIds, matchCanvasNodeIds } from "./canvas/canvas-filter";
 import { useCanvasHighlight } from "./canvas/canvas-highlight";
+import type { CanvasFilterDisplayMode } from "./canvas/canvas-navigation";
 import { CanvasNodeActionsProvider } from "./canvas/canvas-node-context";
 import { toFlow } from "./canvas/canvas-projection";
 import { CanvasFilterPanel } from "./canvas/CanvasFilterPanel";
 import { CanvasLedgerStack } from "./canvas/CanvasLedgerStack";
 import { CanvasMiniMap } from "./canvas/CanvasMiniMap";
+import { CanvasNavigationBar } from "./canvas/CanvasNavigationBar";
 import { CanvasViewportController } from "./canvas/CanvasViewportController";
 import { useCanvasExportImage } from "./canvas/useCanvasExportImage";
 import { useCanvasLayout } from "./canvas/useCanvasLayout";
+import { useCanvasNavigation } from "./canvas/useCanvasNavigation";
 import { useCanvasProjectionState } from "./canvas/useCanvasProjectionState";
 import {
   CANVAS_BROADCAST_POLL_MS,
@@ -91,18 +97,24 @@ export function CanvasView({
   const [roleFilter, setRoleFilter] = useState<string[]>([]);
   const [statusFilter, setStatusFilter] = useState<string[]>([]);
   const [query, setQuery] = useState("");
+  const [filterDisplayMode, setFilterDisplayMode] = useState<CanvasFilterDisplayMode>("locate");
   const [showContext, setShowContext] = useState(true);
+  const [pinnedJumpIds, setPinnedJumpIds] = useState<Set<string>>(() => new Set());
   const [filtersOpen, setFiltersOpen] = useState(() =>
     defaultCanvasFiltersOpen(typeof window === "undefined" ? null : window.matchMedia(CANVAS_FILTER_DESKTOP_MQ)),
   );
   const [broadcastLedgerOpen, setBroadcastLedgerOpen] = useState(false);
   const [traceMode, setTraceMode] = useState<TraceFocusMode>("hide");
   const canvasRootRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const resetLayoutRef = useRef<() => void>(() => {});
   const resetHighlightRef = useRef<() => void>(() => {});
   const resetProjectionRef = useRef<() => void>(() => {});
+  const resetNavigationRef = useRef<() => void>(() => {});
 
   const resetProjectionState = useCallback(() => {
+    setPinnedJumpIds(new Set());
+    resetNavigationRef.current();
     resetHighlightRef.current();
     resetLayoutRef.current();
     resetProjectionRef.current();
@@ -140,15 +152,32 @@ export function CanvasView({
   const filterActive = Boolean(
     kindFilter.length || severityFilter.length || roleFilter.length || statusFilter.length || query.trim(),
   );
+  const isolateFilterActive = filterActive && filterDisplayMode === "isolate";
+  const locateFilterActive = filterActive && filterDisplayMode === "locate";
+
+  const matchedIds = useMemo(() => {
+    if (!data || !filterActive) return [] as string[];
+    return matchCanvasNodeIds({
+      data,
+      depthReachable: projection.depthReachable,
+      depths: projection.depths,
+      kindFilter,
+      severityFilter,
+      roleFilter,
+      statusFilter,
+      query,
+    });
+  }, [data, filterActive, kindFilter, projection.depthReachable, projection.depths, query, roleFilter, severityFilter, statusFilter]);
 
   /**
-   * 最终展示集合 = 深度门控 ∩ 属性筛选（可含一跳上下文）。
-   * 未筛选时再按每父节点 12 条分层加载；筛选在完整深度可达集上匹配。
+   * 最终展示集合：
+   * - 默认或「定位高亮」模式：保留原分层布局不动，只通过 DOM class 标出命中项。
+   * - 「仅看命中」隔离模式：裁剪并重排命中节点（可选含一跳上下文）。
    */
   const { displayIds: baseDisplayIds, matchedCount, renderTruncated } = useMemo(() => {
     if (!data) return { displayIds: new Set<string>(), matchedCount: 0, renderTruncated: 0 };
 
-    if (!filterActive) {
+    if (!isolateFilterActive) {
       const capped = capRenderedIds(
         projection.layeredVisible,
         data.nodes,
@@ -156,7 +185,11 @@ export function CanvasView({
         projection.fullProjectionRequested ? MAX_RENDERED_NODES : projection.visibleNodeBudget,
         projection.expandedPriorityIds,
       );
-      return { displayIds: capped.ids, matchedCount: projection.layeredVisible.size, renderTruncated: capped.truncated };
+      return {
+        displayIds: capped.ids,
+        matchedCount: filterActive ? matchedIds.length : projection.layeredVisible.size,
+        renderTruncated: capped.truncated,
+      };
     }
 
     return filterCanvasNodeIds({
@@ -173,7 +206,9 @@ export function CanvasView({
   }, [
     data,
     filterActive,
+    isolateFilterActive,
     kindFilter,
+    matchedIds.length,
     projection.depthReachable,
     projection.depths,
     projection.expandedPriorityIds,
@@ -192,8 +227,14 @@ export function CanvasView({
   const displayIds = useMemo(() => {
     const projected = traceActive ? traceDisplayIds(baseDisplayIds, traceIds.nodeIds, traceMode) : new Set(baseDisplayIds);
     if (focusNodeId && data?.nodes.some((node) => node.id === focusNodeId)) projected.add(focusNodeId);
+    if (pinnedJumpIds.size > 0 && data) {
+      const alive = new Set(data.nodes.map((node) => node.id));
+      for (const id of pinnedJumpIds) {
+        if (alive.has(id)) projected.add(id);
+      }
+    }
     return projected;
-  }, [baseDisplayIds, data?.nodes, focusNodeId, traceActive, traceIds.nodeIds, traceMode]);
+  }, [baseDisplayIds, data, focusNodeId, pinnedJumpIds, traceActive, traceIds.nodeIds, traceMode]);
 
   const topologyTrace = useMemo(
     () => ({ active: traceActive, mode: traceMode, edgeIds: traceIds.edgeIds }),
@@ -222,13 +263,13 @@ export function CanvasView({
       buildClusterProjection({
         nodes: rawVisibleNodes,
         edges: visibleTopology,
-        enabled: !filterActive && !(traceActive && traceMode === "hide") && !projection.fullProjectionRequested,
+        enabled: !isolateFilterActive && !(traceActive && traceMode === "hide") && !projection.fullProjectionRequested,
         expandedClusterIds: projection.expandedClusterIds,
         pinnedIds: clusterPinnedIds,
       }),
     [
       clusterPinnedIds,
-      filterActive,
+      isolateFilterActive,
       projection.expandedClusterIds,
       projection.fullProjectionRequested,
       rawVisibleNodes,
@@ -244,6 +285,7 @@ export function CanvasView({
 
   const {
     layoutSubgraph,
+    layoutKey,
     fallbackPos,
     elkPos,
     elkEdgePoints,
@@ -256,16 +298,6 @@ export function CanvasView({
     elkNodeThreshold: ELK_NODE_THRESHOLD,
   });
   resetLayoutRef.current = resetLayout;
-
-  const handlers = useMemo(
-    () => ({
-      expandNode: projection.expandNode,
-      collapseNode: projection.collapseNode,
-      revealMoreChildren: projection.revealMoreChildren,
-      expandCluster: projection.expandCluster,
-    }),
-    [projection.collapseNode, projection.expandCluster, projection.expandNode, projection.revealMoreChildren],
-  );
 
   const broadcastProjection = useMemo(
     () => deriveCanvasBroadcasts(broadcastPage?.items ?? [], data?.nodes ?? []),
@@ -308,7 +340,7 @@ export function CanvasView({
       traceMode,
       broadcasts,
       active && subset.nodes.length <= 80 && subset.edges.length <= 160,
-      !filterActive,
+      !isolateFilterActive,
       clusterProjection.clusters,
     );
     return { visibleNodes: flow.nodes, visibleEdges: flow.edges };
@@ -323,7 +355,7 @@ export function CanvasView({
     elkEdgePoints,
     elkPos,
     fallbackPos,
-    filterActive,
+    isolateFilterActive,
     projection.childExtra,
     projection.collapsedIds,
     projection.depths,
@@ -335,6 +367,55 @@ export function CanvasView({
     traceIds.nodeIds,
     traceMode,
   ]);
+
+  const clearAllFilters = useCallback(() => {
+    setKindFilter([]);
+    setSeverityFilter([]);
+    setRoleFilter([]);
+    setStatusFilter([]);
+    setQuery("");
+  }, []);
+
+  const pinJumpNodeIds = useCallback((ids: readonly string[]) => {
+    setPinnedJumpIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      return next;
+    });
+  }, []);
+
+  const rawVisibleNodeIds = useMemo(() => new Set(rawVisibleNodes.map((n) => n.id)), [rawVisibleNodes]);
+
+  const nav = useCanvasNavigation({
+    active,
+    data,
+    visibleNodes,
+    visibleEdges,
+    rawVisibleNodeIds,
+    clusters: clusterProjection.clusters,
+    layoutKey,
+    outgoing: projection.outgoing,
+    collapsedIds: projection.collapsedIds,
+    selected,
+    setSelected,
+    clearSelected,
+    hydrateAndSelectNode,
+    onOpenFact,
+    filtersOpen,
+    setFiltersOpen,
+    filterActive,
+    locateFilterActive,
+    matchedIds,
+    onClearFilters: clearAllFilters,
+    searchInputRef,
+    onExpandNode: projection.expandNode,
+    onCollapseNode: projection.collapseNode,
+    onRevealMoreChildren: projection.revealMoreChildren,
+    onExpandCluster: projection.expandCluster,
+    onPinJumpNodeIds: pinJumpNodeIds,
+    onResetHighlight: () => resetHighlightRef.current(),
+  });
+  resetNavigationRef.current = nav.resetNavigation;
 
   const highlightVisibleIds = useMemo(
     () => new Set(visibleNodes.map((node) => node.id)),
@@ -353,6 +434,10 @@ export function CanvasView({
     displayIds: highlightVisibleIds,
     visibleEdges,
     visibleNodes,
+    lineageNodeId: nav.lineageNodeId,
+    searchLocateActive: locateFilterActive,
+    searchMatchIds: nav.visualSearchMatchIds,
+    activeSearchMatchId: nav.activeVisualSearchMatchId,
   });
   resetHighlightRef.current = resetHighlight;
 
@@ -392,10 +477,10 @@ export function CanvasView({
     return data.nodes.length - projection.depthReachable.size;
   }, [data, projection.depthReachable]);
   const layeredHiddenCount = useMemo(() => {
-    if (filterActive) return 0;
+    if (isolateFilterActive) return 0;
     return Math.max(0, projection.depthReachable.size - projection.layeredVisible.size);
-  }, [filterActive, projection.depthReachable, projection.layeredVisible]);
-  const canRevealMoreProjection = !filterActive && !projection.fullProjectionRequested && renderTruncated > 0;
+  }, [isolateFilterActive, projection.depthReachable, projection.layeredVisible]);
+  const canRevealMoreProjection = !isolateFilterActive && !projection.fullProjectionRequested && renderTruncated > 0;
 
   const visibleFocusNodeId = focusNodeId && displayIds.has(focusNodeId) ? focusNodeId : null;
   const viewportGeneration = resolveViewportGeneration(
@@ -404,27 +489,6 @@ export function CanvasView({
     traceIds.nodeIds,
     traceActive,
     visibleFocusNodeId,
-  );
-
-  const onNodeClick = useCallback(
-    (_: unknown, node: Node) => {
-      if (node.type === "cluster") {
-        projection.expandCluster(node.id);
-        return;
-      }
-      const found = data?.nodes.find((n) => n.id === node.id) ?? null;
-      if (found?.node_type === "fact" && onOpenFact) {
-        clearSelected();
-        onOpenFact(found.id);
-        return;
-      }
-      if (!found) {
-        setSelected(null);
-        return;
-      }
-      hydrateAndSelectNode(found, true);
-    },
-    [clearSelected, data, hydrateAndSelectNode, onOpenFact, projection, setSelected],
   );
 
   if (!data && error)
@@ -479,7 +543,7 @@ export function CanvasView({
         onToggleMessagePanel={toggleMessagePanel}
         onSelectNode={setSelected}
       />
-      <CanvasNodeActionsProvider actions={handlers}>
+      <CanvasNodeActionsProvider actions={nav.anchoredHandlers}>
         <ReactFlow
           className={active && visibleNodes.length <= 80 ? "h-full w-full" : "h-full w-full is-static"}
           nodes={visibleNodes}
@@ -493,7 +557,16 @@ export function CanvasView({
           nodeTypes={nodeTypes}
           edgeTypes={canvasEdgeTypes}
           defaultEdgeOptions={{ type: ORTHOGONAL_EDGE_TYPE }}
-          onNodeClick={onNodeClick}
+          onNodeClick={nav.onNodeClick}
+          onNodeDoubleClick={nav.onNodeDoubleClick}
+          onPaneClick={nav.onPaneClick}
+          panOnScroll={nav.interactionMode === "trackpad"}
+          panOnScrollMode={PanOnScrollMode.Free}
+          zoomOnScroll
+          zoomOnPinch
+          zoomActivationKeyCode={["Meta", "Control"]}
+          panOnDrag
+          panActivationKeyCode="Space"
           nodesDraggable={false}
           nodesConnectable={false}
           elementsSelectable
@@ -503,76 +576,113 @@ export function CanvasView({
         >
           <CanvasViewportController
             generation={viewportGeneration}
+            layoutKey={layoutKey}
+            layoutReady={layoutReady}
             nodes={visibleNodes}
             traceNodeIds={traceIds.nodeIds}
             traceActive={traceActive}
             focusNodeId={focusNodeId}
+            anchorRequest={nav.anchorRequest}
+            flyToRequest={nav.flyToRequest}
+            fitAllRequestSeq={nav.fitAllRequestSeq}
           />
           <Background variant={BackgroundVariant.Dots} gap={28} size={1.2} color="var(--deepsonar-canvas-grid-dot)" />
-          <Controls showInteractive={false} position="bottom-right" />
+          <Controls showInteractive={false} position="bottom-right">
+            <ControlButton
+              onClick={nav.toggleInteractionMode}
+              className={`canvas-input-mode-btn ${nav.interactionMode === "trackpad" ? "is-trackpad" : "is-mouse"}`}
+              aria-pressed={nav.interactionMode === "trackpad"}
+              aria-label={nav.interactionMode === "trackpad" ? "切换为鼠标滚轮缩放模式" : "切换为触控板双指平移模式"}
+              title={
+                nav.interactionMode === "trackpad"
+                  ? "触控板模式：双指滑动平移，捏合或 Cmd/Ctrl+滚轮缩放（点击切至鼠标模式）"
+                  : "鼠标模式：滚轮缩放，左键拖拽平移（点击切至触控板模式）"
+              }
+            >
+              {nav.interactionMode === "trackpad" ? <Hand size={14} /> : <MouseSimple size={14} />}
+            </ControlButton>
+          </Controls>
           <CanvasMiniMap nodes={visibleNodes} />
           <Panel position="top-left" className="canvas-chrome-panel pointer-events-none">
-            <CanvasFilterPanel
-              traceActive={traceActive}
-              traceNodeCount={traceIds.nodeIds.size}
-              traceEdgeCount={traceIds.edgeIds.size}
-              traceMode={traceMode}
-              onChangeTraceMode={setTraceMode}
-              onExitTrace={onExitTrace}
-              filtersOpen={filtersOpen}
-              onSetFiltersOpen={setFiltersOpen}
-              filterActive={filterActive}
-              matchedCount={matchedCount}
-              visibleNodeCount={visibleNodes.length}
-              totalNodeCount={totalNodeCount}
-              depthHiddenCount={depthHiddenCount}
-              layeredHiddenCount={layeredHiddenCount}
-              renderTruncated={renderTruncated}
-              clusterCount={clusterProjection.clusters.length}
-              clusteredNodeCount={clusterProjection.clusteredNodeCount}
-              onExpandAllClusters={expandAllClusters}
-              fullProjectionRequested={projection.fullProjectionRequested}
-              manualOverrideCount={projection.manualOverrideCount}
-              expandedCount={projection.expandedIds.size}
-              collapsedCount={projection.collapsedIds.size}
-              manualOverrideHint={manualOverrideHint}
-              hiddenEdgesLabel={hiddenEdgesLabel}
-              elkSkipped={layoutSubgraph.nodes.length > ELK_NODE_THRESHOLD}
-              depthSummary={depthSummary}
-              maxDepth={projection.maxDepth}
-              graphMaxDepth={projection.graphMaxDepth}
-              onChangeMaxDepth={projection.setMaxDepth}
-              onBlurMaxDepth={projection.blurMaxDepth}
-              isFullyOpen={projection.isFullyOpen}
-              isDefaultCollapsed={projection.isDefaultCollapsed}
-              onExpandAll={projection.expandAll}
-              onCollapseToDefault={projection.collapseToDefault}
-              canRevealMoreProjection={canRevealMoreProjection}
-              onRevealMoreProjection={projection.revealMoreProjection}
-              kindFilter={kindFilter}
-              onChangeKindFilter={setKindFilter}
-              severityFilter={severityFilter}
-              onChangeSeverityFilter={setSeverityFilter}
-              roleFilter={roleFilter}
-              roleOptions={roleOptions}
-              onChangeRoleFilter={setRoleFilter}
-              statusFilter={statusFilter}
-              statusOptions={statusOptions}
-              onChangeStatusFilter={setStatusFilter}
-              query={query}
-              onChangeQuery={setQuery}
-              showContext={showContext}
-              onChangeShowContext={setShowContext}
-              onClearFilters={() => {
-                setKindFilter([]);
-                setSeverityFilter([]);
-                setRoleFilter([]);
-                setStatusFilter([]);
-                setQuery("");
-              }}
-              exportingImage={exportingImage}
-              onExportImage={() => void exportCanvasImage()}
-            />
+            <div className="flex max-w-full flex-col gap-1.5">
+              <CanvasFilterPanel
+                traceActive={traceActive}
+                traceNodeCount={traceIds.nodeIds.size}
+                traceEdgeCount={traceIds.edgeIds.size}
+                traceMode={traceMode}
+                onChangeTraceMode={setTraceMode}
+                onExitTrace={onExitTrace}
+                filtersOpen={filtersOpen}
+                onSetFiltersOpen={setFiltersOpen}
+                filterActive={filterActive}
+                matchedCount={matchedCount}
+                visibleNodeCount={visibleNodes.length}
+                totalNodeCount={totalNodeCount}
+                depthHiddenCount={depthHiddenCount}
+                layeredHiddenCount={layeredHiddenCount}
+                renderTruncated={renderTruncated}
+                clusterCount={clusterProjection.clusters.length}
+                clusteredNodeCount={clusterProjection.clusteredNodeCount}
+                onExpandAllClusters={expandAllClusters}
+                fullProjectionRequested={projection.fullProjectionRequested}
+                manualOverrideCount={projection.manualOverrideCount}
+                expandedCount={projection.expandedIds.size}
+                collapsedCount={projection.collapsedIds.size}
+                manualOverrideHint={manualOverrideHint}
+                hiddenEdgesLabel={hiddenEdgesLabel}
+                elkSkipped={layoutSubgraph.nodes.length > ELK_NODE_THRESHOLD}
+                depthSummary={depthSummary}
+                maxDepth={projection.maxDepth}
+                graphMaxDepth={projection.graphMaxDepth}
+                onChangeMaxDepth={projection.setMaxDepth}
+                onBlurMaxDepth={projection.blurMaxDepth}
+                isFullyOpen={projection.isFullyOpen}
+                isDefaultCollapsed={projection.isDefaultCollapsed}
+                onExpandAll={projection.expandAll}
+                onCollapseToDefault={() => {
+                  setPinnedJumpIds(new Set());
+                  projection.collapseToDefault();
+                }}
+                canRevealMoreProjection={canRevealMoreProjection}
+                onRevealMoreProjection={projection.revealMoreProjection}
+                kindFilter={kindFilter}
+                onChangeKindFilter={setKindFilter}
+                severityFilter={severityFilter}
+                onChangeSeverityFilter={setSeverityFilter}
+                roleFilter={roleFilter}
+                roleOptions={roleOptions}
+                onChangeRoleFilter={setRoleFilter}
+                statusFilter={statusFilter}
+                statusOptions={statusOptions}
+                onChangeStatusFilter={setStatusFilter}
+                query={query}
+                onChangeQuery={setQuery}
+                searchInputRef={searchInputRef}
+                filterDisplayMode={filterDisplayMode}
+                onChangeFilterDisplayMode={setFilterDisplayMode}
+                onStepSearchMatch={nav.stepLocateMatch}
+                showContext={showContext}
+                onChangeShowContext={setShowContext}
+                onClearFilters={clearAllFilters}
+                exportingImage={exportingImage}
+                onExportImage={() => void exportCanvasImage()}
+              />
+              <CanvasNavigationBar
+                runningCount={nav.attentionTargets.runningIds.length}
+                humanCount={nav.attentionTargets.humanIds.length}
+                onJumpRunning={nav.jumpNextRunning}
+                onJumpHuman={nav.jumpNextHuman}
+                breadcrumb={nav.breadcrumb}
+                onClickBreadcrumb={nav.onClickBreadcrumb}
+                locateActive={locateFilterActive}
+                locateIndex={nav.locateIndex}
+                locateTotal={matchedIds.length}
+                onPrevLocate={() => nav.stepLocateMatch(-1)}
+                onNextLocate={() => nav.stepLocateMatch(1)}
+                onSwitchToIsolate={() => setFilterDisplayMode("isolate")}
+                onClearLocate={clearAllFilters}
+              />
+            </div>
           </Panel>
           <Panel position="bottom-left" className="canvas-legend-panel pointer-events-none">
             <div className="pointer-events-auto">
