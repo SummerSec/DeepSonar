@@ -292,7 +292,7 @@ for (const transport of ["", "hdc", "adb"] as const) {
       assert.ok(option);
       await act(async () => option.click());
     }
-    await env.click("交给系统");
+    await env.click("创建任务");
     assert.equal(requests.length, 1);
     assert.equal(requests[0].allow_egress, undefined, "device selection preserves the chosen network policy");
     if (transport) assert.deepEqual(requests[0].device, parseTaskDevice({ ...EMPTY_TASK_DEVICE, transport }).device);

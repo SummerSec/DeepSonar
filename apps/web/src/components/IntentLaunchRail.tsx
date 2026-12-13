@@ -13,7 +13,6 @@ import {
   CircleNotch,
   LockKey,
   ShieldWarning,
-  Sparkle,
   Target,
   WarningCircle,
 } from "@phosphor-icons/react";
@@ -273,11 +272,8 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
       <div className="intent-launch-core surface-core">
         <div className="intent-launch-header">
           <div>
-            <div className="eyebrow"><span style={{ background: "var(--accent)" }} />QUICK START / INTENT LAUNCH</div>
-            <h2 id={`intent-launch-title-${instanceId}`}>从一句目标开始</h2>
-            <p>只描述你想解决的事情。Hub、角色、凭据与运行时由平台预检并决定，快捷入口不会绕过治理边界。</p>
+            <h2 id={`intent-launch-title-${instanceId}`}>快速下达任务</h2>
           </div>
-          <div className="intent-launch-signal" aria-hidden="true"><Sparkle size={22} weight="light" /><span>LOCAL TRUTH</span></div>
         </div>
 
         {canCancel && onCancel && <button type="button" className="intent-launch-cancel" onClick={onCancel} disabled={busy}>
@@ -301,20 +297,16 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                 <input ref={titleInputRef} id={`quick-start-title-${instanceId}`} value={title} onChange={(event) => { setTitle(event.target.value); setPreset("custom"); }} maxLength={200} placeholder="例如：确认登录边界是否存在越权路径" required autoComplete="off" />
               </div>
               <div className="intent-launch-field intent-launch-field-wide">
-                <label htmlFor={`quick-start-goal-${instanceId}`}>目标与背景 <span>必填</span></label>
-                <textarea id={`quick-start-goal-${instanceId}`} value={goal} onChange={(event) => { setGoal(event.target.value); setPreset("custom"); }} maxLength={20_000} rows={4} placeholder="告诉平台要解决什么、已知边界是什么，以及什么证据能让你相信结果。" required />
+                <label htmlFor={`quick-start-goal-${instanceId}`}>任务描述 <span>必填</span></label>
+                <textarea id={`quick-start-goal-${instanceId}`} value={goal} onChange={(event) => { setGoal(event.target.value); setPreset("custom"); }} maxLength={20_000} rows={4} placeholder="填写目标范围、已知边界与期望证据" required />
               </div>
             </div>
 
-            <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={busy || Boolean(createdTaskHref)} />
-            <TaskContractFeedbackView feedback={contractFeedback} />
-
             <div className="intent-launch-presets" aria-label="目标预设">
-              <span className="intent-launch-field-caption">快速填入意图</span>
+              <span className="intent-launch-field-caption">快速填入</span>
               <div className="intent-launch-preset-list">
                 {QUICK_START_PRESETS.map((item) => <button key={item.id} type="button" className={preset === item.id ? "is-selected" : ""} aria-pressed={preset === item.id} onClick={() => choosePreset(item.id)}>{item.label}</button>)}
               </div>
-              <span className="intent-launch-preset-note">预设只填充标题与目标，不会选择角色、镜像或凭据。</span>
             </div>
 
             <div className="intent-launch-form-grid intent-launch-context-grid">
@@ -338,13 +330,13 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                 <label htmlFor={`quick-start-new-project-${instanceId}`}>新项目名称 <span>必填</span></label>
                 <input id={`quick-start-new-project-${instanceId}`} value={newProjectName} onChange={(event) => setNewProjectName(event.target.value)} maxLength={120} placeholder="例如：登录边界复核" required autoComplete="off" />
                 <input className="intent-launch-secondary-input" value={newProjectDescription} onChange={(event) => setNewProjectDescription(event.target.value)} maxLength={500} placeholder="一句话说明（可选）" autoComplete="off" aria-label="项目说明，可选" />
-                <label className="mt-2 flex items-start gap-2 text-[11px] text-zinc-300">
+                <label className="mt-2 flex items-start gap-2 text-[12px] text-[var(--muted)]">
                   <input
                     type="checkbox"
                     checked={newProjectTrafficAudit}
                     onChange={(event) => setNewProjectTrafficAudit(event.target.checked)}
                     disabled={busy}
-                    className="mt-0.5"
+                    className="mt-0.5 accent-[var(--accent)]"
                   />
                   <span>创建时显式授权开启流量审计与 TLS 解密（仅在允许出网时生效，可随时关闭）</span>
                 </label>
@@ -352,16 +344,12 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
             </div>
 
             <details className="intent-launch-advanced" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
-              <summary><span><Target size={15} weight="light" />高级边界</span><strong>网络策略 · {networkOverrideLabel(networkOverride)}</strong></summary>
+              <summary><span><Target size={15} weight="light" />执行选项</span><strong>网络 · {networkOverrideLabel(networkOverride)}</strong></summary>
               <div className="intent-launch-advanced-body">
                 <fieldset>
-                  <legend>本次任务网络策略</legend>
+                  <legend>外部网络</legend>
                   {(["inherit", "allow", "deny"] as NetworkOverride[]).map((value) => <label key={value} className={networkOverride === value ? "is-selected" : ""}><input type="radio" name={`quick-start-network-${instanceId}`} value={value} checked={networkOverride === value} onChange={() => setNetworkOverride(value)} /><span>{networkOverrideLabel(value)}</span></label>)}
                 </fieldset>
-                <p>默认继承项目设置。覆盖只写入本次任务快照，不能指定镜像、凭据或 Agent 角色。</p>
-                <div className="intent-launch-advanced-section">
-                  <TaskDeviceEditor value={deviceDraft} onChange={setDeviceDraft} />
-                </div>
                 <div className="intent-launch-advanced-section">
                   <TaskEnvironmentFields
                     software={targetSoftware}
@@ -372,9 +360,16 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                     disabled={busy || Boolean(createdTaskHref)}
                   />
                 </div>
-                {isCreatingProject && <p>设备任务需要先选择已有项目，并在该项目设置中启用设备接入。</p>}
+                <div className="intent-launch-advanced-section">
+                  <TaskDeviceEditor value={deviceDraft} onChange={setDeviceDraft} />
+                </div>
+                <div className="intent-launch-advanced-section">
+                  <TaskContractEditor value={contractDraft} onChange={setContractDraft} disabled={busy || Boolean(createdTaskHref)} />
+                </div>
+                {isCreatingProject && <p>设备任务需先选择已有项目并在项目设置中启用设备接入。</p>}
               </div>
             </details>
+            <TaskContractFeedbackView feedback={contractFeedback} />
 
             {currentReadiness && !currentReadiness.ready && <div className="intent-launch-readiness" role="alert">
               <div className="intent-launch-alert-title"><ShieldWarning size={18} weight="light" /><div><strong>平台暂时不能启动这个任务</strong><span>预检发现 {failures.length} 项需要处理，项目已保留，你可以修复后重试。</span></div></div>
@@ -429,7 +424,7 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
             <SnapshotConfigurationNotice feedback={failedProjectId === configurationProjectId ? contractFeedback : {}}
               projectId={configurationProjectId} readiness={currentReadiness} />
             <div className="intent-launch-submit-row">
-              <div><span className="intent-launch-submit-note"><span className="intent-launch-live-dot" />预检通过后才会创建任务与 Job</span><span className="intent-launch-submit-note">{networkOverrideLabel(networkOverride)}</span></div>
+              <div><span className="intent-launch-submit-note">{networkOverrideLabel(networkOverride)}</span></div>
               {createdTaskHref ? <PrimaryButton type="button" onClick={() => navigate(createdTaskHref)}>进入已创建任务</PrimaryButton> : <PrimaryButton type="submit" busy={busy} disabled={!canStart || permissionLoading || Boolean(parsedContract.error || parsedDevice.error)}>{busy ? "检查并进入画布" : <><span>开始任务</span><ArrowRight size={15} weight="light" /></>}</PrimaryButton>}
             </div>
           </form>
