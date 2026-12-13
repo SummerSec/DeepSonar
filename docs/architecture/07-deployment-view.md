@@ -11,7 +11,7 @@
 
 ## Scheduler 内置 Vulnology 运行基线（#1581）
 
-`deploy/Dockerfile.scheduler` 采用与运行时基础镜像一致的多架构 glibc 基底（`node:24-bookworm-slim` 固定 OCI digest，见 [`check-control-plane-platforms.mjs`](../../agent-harness/check-control-plane-platforms.mjs)），并在多阶段构建中按固定 SHA-256 校验安装 Lean 4.19.0 工具链与固定 SHA-256 提交的 `SummerSec/DeepSonar-Vulnology`，将编译产物安装至 `/usr/local/bin/deepsonar-vulnology`、`/usr/local/lib/lean` 与最小 `Init` sysroot `/usr/local/lib/lean-sysroot`（设置 `ENV LEAN_SYSROOT=/usr/local/lib/lean-sysroot`），构建阶段直接执行 `verify` 冒烟校验。`kubectl` 与静态 `docker` CLI 均按 `TARGETARCH`（`amd64`/`arm64`）校验 SHA-256。控制面仍保持 `scheduler`、`web`、`image-admission` 三镜像不可变发布契约，不新增独立平台服务；`web`、`image-admission`、`device-broker` 继续共享多架构 `node:24-alpine` 摘要。
+`deploy/Dockerfile.scheduler` 采用与运行时基础镜像一致的多架构 glibc 基底（`node:24-bookworm-slim` 固定 OCI digest，见 [`check-control-plane-platforms.mjs`](../../agent-harness/check-control-plane-platforms.mjs)），并在多阶段构建中按固定 SHA-256 校验安装 Lean 4.19.0 工具链与固定 SHA-256 提交的 `SummerSec/DeepSonar-Vulnology`，将编译产物安装至 `/usr/local/bin/deepsonar-vulnology`、`/usr/local/lib/lean` 与最小 `Init` sysroot `/usr/local/lib/lean-sysroot`（设置 `ENV LEAN_SYSROOT=/usr/local/lib/lean-sysroot`），构建阶段同时执行一次性 `verify` 与基于真实 Scheduler 客户端的常驻 `serve` 冒烟（[`smoke-vulnology-serve.mjs`](../../agent-harness/smoke-vulnology-serve.mjs)），并在 `.github/workflows/control-plane-image-versions.yml` 的原生 `linux/amd64` 与 `linux/arm64` 矩阵中对最终镜像执行同一离线 `serve` 客户端验证。`kubectl` 与静态 `docker` CLI 均按 `TARGETARCH`（`amd64`/`arm64`）校验 SHA-256。控制面仍保持 `scheduler`、`web`、`image-admission` 三镜像不可变发布契约，不新增独立平台服务；`web`、`image-admission`、`device-broker` 继续共享多架构 `node:24-alpine` 摘要。
 
 ## 官方 Skill 发行目录（#1478）
 

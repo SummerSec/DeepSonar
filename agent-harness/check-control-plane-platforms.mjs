@@ -106,6 +106,25 @@ assert.match(
   /ENV LEAN_SYSROOT=\/usr\/local\/lib\/lean-sysroot/,
   "scheduler must set LEAN_SYSROOT for built-in Lean 4 Vulnology kernel (#1581)",
 );
+assert.match(
+  scheduler,
+  /RUN node agent-harness\/smoke-vulnology-serve\.mjs/,
+  "scheduler Dockerfile must run Scheduler serve client offline smoke (#1581)",
+);
+
+const controlPlaneWorkflow = read(".github/workflows/control-plane-image-versions.yml");
+assert.match(
+  controlPlaneWorkflow,
+  /scheduler-vulnology-serve-smoke:/,
+  "control-plane-image-versions.yml must define dual-arch scheduler-vulnology-serve-smoke job (#1581)",
+);
+assert.match(controlPlaneWorkflow, /platform:\s*linux\/amd64/, "serve smoke matrix must cover linux/amd64");
+assert.match(controlPlaneWorkflow, /platform:\s*linux\/arm64/, "serve smoke matrix must cover linux/arm64");
+assert.match(
+  controlPlaneWorkflow,
+  /smoke-vulnology-serve\.mjs/,
+  "serve smoke matrix must execute smoke-vulnology-serve.mjs inside final image",
+);
 
 const release = read(".github/workflows/release.yml");
 const requiredMatrix = [
