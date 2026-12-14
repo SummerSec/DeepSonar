@@ -1476,6 +1476,23 @@ test("#1546 Phase 2 delivers sidecar-only 0600 ingest config via stdin and never
     },
   });
   assert.ok(payload);
+  assert.equal(payload.allow_tls_decryption, true);
+  const metadataOnlyPayload = buildSidecarTrafficAuditConfigPayload({
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    trafficAudit: {
+      enabled: true,
+      allowTlsDecryption: false,
+      maxBytes: 32768,
+      platformHosts: ["deepsonar-gateway-proxy"],
+      agentInstanceId: "audit:11111111:22222222",
+      agentRole: "audit",
+      ingestUrl,
+      ingestToken: secretToken,
+    },
+  });
+  assert.ok(metadataOnlyPayload);
+  assert.equal(metadataOnlyPayload.allow_tls_decryption, false);
   const payloadJson = JSON.stringify(payload);
   const payloadB64 = Buffer.from(payloadJson, "utf8").toString("base64");
   assert.equal(openSandboxEgressDockerContainerName("sbx-42"), "sandbox-egress-sbx-42");
