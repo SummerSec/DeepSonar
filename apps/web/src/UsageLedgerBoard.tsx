@@ -7,6 +7,7 @@ import { formatTrendDay } from "./dashboard-overview";
 import { humanInterventionUiPrefUserKey } from "./human-messages";
 import { formatTokenCount } from "./session-viewer/parseAgentSession";
 import { SegmentedBar } from "./components/interactions/SegmentedBar";
+import { SlidingTabPill } from "./components/interactions/ActionPrimitives";
 import {
   USAGE_PERIOD_OPTIONS,
   defaultCustomRange,
@@ -103,6 +104,9 @@ export function UsageLedgerBoard({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [collapsed, setCollapsed] = useState(() => readUsageLedgerCollapsed(userKey, pageKey));
+  const [breakdownTab, setBreakdownTab] = useState<"projects" | "tasks" | "models" | "unconfirmed">(
+    scope === "global" ? "projects" : scope === "project" ? "tasks" : "models",
+  );
 
   useEffect(() => {
     setCollapsed(readUsageLedgerCollapsed(userKey, pageKey));
@@ -257,56 +261,124 @@ export function UsageLedgerBoard({
                   <p className="usage-ledger__empty">该时间范围内没有 Gateway 用量行。</p>
                 ) : (
                   <>
-                    <div className="usage-ledger__series" aria-label="按日消耗">
-                      {usage.series.map((day) => (
-                        <div key={day.date} className="usage-ledger__col" title={`${day.date} · ${day.total_tokens} tokens`}>
-                          <div className="usage-ledger__bar">
-                            <span style={{ height: `${Math.max(2, (day.total_tokens / peak) * 72)}px` }} />
-                          </div>
-                          <small>{formatTrendDay(day.date)}</small>
-                        </div>
-                      ))}
+                    <div className="usage-ledger__series-box">
+                      <div className="usage-ledger__series-head">
+                        <span>按日 Token 消耗</span>
+                        <small>峰值 {formatTokenCount(peak)}</small>
+                      </div>
+                      <div
+                        className={`usage-ledger__series${usage.series.length > 14 ? " is-dense" : ""}`}
+                        aria-label="按日消耗"
+                      >
+                        {usage.series.map((day) => {
+                          const pct = peak > 0 ? Math.max(6, Math.round((day.total_tokens / peak) * 100)) : 6;
+                          return (
+                            <div
+                              key={day.date}
+                              className="usage-ledger__col"
+                              title={`${day.date} · ${day.requests} 次请求 · ${day.total_tokens} tokens`}
+                            >
+                              {usage.series.length <= 14 && (
+                                <span className="usage-ledger__val">
+                                  {day.total_tokens > 0 ? formatTokenCount(day.total_tokens) : "0"}
+                                </span>
+                              )}
+                              <div className="usage-ledger__bar">
+                                <span style={{ height: `${day.total_tokens > 0 ? pct : 3}%` }} />
+                              </div>
+                              <small>{formatTrendDay(day.date)}</small>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
 
-                    <div className={`usage-ledger__tables${scope === "global" ? " is-global" : ""}`}>
-                      {scope === "global" && (
-                        <UsageTable
-                          title="项目（主任务）"
-                          empty="该窗口没有项目主任务消耗"
-                          rows={usage.projects.map((item) => ({
-                            key: item.id,
-                            name: item.name,
-                            href: `/projects/${item.id}/usage`,
-                            meta: `${item.jobs} Job · ${item.tasks} 任务`,
-                            tokens: item,
-                          }))}
-                        />
-                      )}
-                      {scope !== "task" && (
-                        <UsageTable
-                          title="任务（主任务）"
-                          empty="该窗口没有任务主任务消耗"
-                          rows={usage.tasks.map((item) => ({
-                            key: item.canvas_id ?? item.title,
-                            name: item.title,
-                            href: item.canvas_id ? `/projects/${item.project_id}/tasks/${item.canvas_id}` : `/projects/${item.project_id}/usage`,
-                            meta: `${item.project_name} · ${item.jobs} Job`,
-                            tokens: item,
-                          }))}
-                        />
-                      )}
-                      <UsageTable
-                        title="模型"
-                        empty="该窗口没有模型拆分"
-                        rows={usage.models.map((item) => ({
-                          key: `${item.workload}:${item.provider}:${item.model}`,
-                          name: `${item.provider} / ${item.model}`,
-                          meta: `${item.workload === "observational_memory" ? "记忆后台" : "主任务"} · ${item.requests} 次请求 · 未上报 ${item.not_reported} · 待对账 ${item.unknown}`,
-                          tokens: item,
-                        }))}
-                      />
-                      <UnconfirmedModelUsage rows={usage.unconfirmed_models} />
-                    </div>
+                    {(() => {
+                      const breakdownTabs: Array<{
+                        key: "projects" | "tasks" | "models" | "unconfirmed";
+                        label: string;
+                        count: number;
+                      }> = [
+                        ...(scope === "global" ? [{ key: "projects" as const, label: "项目（主任务）", count: usage.projects.length }] : []),
+                        ...(scope !== "task" ? [{ key: "tasks" as const, label: "任务（主任务）", count: usage.tasks.length }] : []),
+                        { key: "models" as const, label: "模型", count: usage.models.length },
+                        ...(usage.unconfirmed_models.length > 0
+                          ? [{ key: "unconfirmed" as const, label: "待确认模型", count: usage.unconfirmed_models.length }]
+                          : []),
+                      ];
+                      const activeBreakdown = breakdownTabs.some((t) => t.key === breakdownTab)
+                        ? breakdownTab
+                        : breakdownTabs[0]!.key;
+                      return (
+                        <div className="usage-ledger__tables">
+                          {breakdownTabs.length > 1 && (
+                            <div className="usage-ledger__subtabs" role="tablist" aria-label="用量明细维度">
+                              {breakdownTabs.map((tab) => {
+                                const selected = activeBreakdown === tab.key;
+                                return (
+                                  <button
+                                    key={tab.key}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={selected}
+                                    className={`usage-ledger__subtab${selected ? " is-active" : ""}`}
+                                    onClick={() => setBreakdownTab(tab.key)}
+                                  >
+                                    {selected && <SlidingTabPill layoutId={`usage-subtab-${pageKey}`} className="usage-ledger__subtab-pill" />}
+                                    <span className="relative z-10 inline-flex items-center gap-1.5">
+                                      <span>{tab.label}</span>
+                                      <small>{tab.count}</small>
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {activeBreakdown === "projects" && scope === "global" && (
+                            <UsageTable
+                              title="项目（主任务）"
+                              empty="该窗口没有项目主任务消耗"
+                              rows={usage.projects.map((item) => ({
+                                key: item.id,
+                                name: item.name,
+                                href: `/projects/${item.id}/usage`,
+                                meta: `${item.jobs} Job · ${item.tasks} 任务`,
+                                tokens: item,
+                              }))}
+                            />
+                          )}
+                          {activeBreakdown === "tasks" && scope !== "task" && (
+                            <UsageTable
+                              title="任务（主任务）"
+                              empty="该窗口没有任务主任务消耗"
+                              rows={usage.tasks.map((item) => ({
+                                key: item.canvas_id ?? item.title,
+                                name: item.title,
+                                href: item.canvas_id ? `/projects/${item.project_id}/tasks/${item.canvas_id}` : `/projects/${item.project_id}/usage`,
+                                meta: `${item.project_name} · ${item.jobs} Job`,
+                                tokens: item,
+                              }))}
+                            />
+                          )}
+                          {activeBreakdown === "models" && (
+                            <UsageTable
+                              title="模型"
+                              empty="该窗口没有模型拆分"
+                              rows={usage.models.map((item) => ({
+                                key: `${item.workload}:${item.provider}:${item.model}`,
+                                name: `${item.provider} / ${item.model}`,
+                                meta: `${item.workload === "observational_memory" ? "记忆后台" : "主任务"} · ${item.requests} 次请求 · 未上报 ${item.not_reported} · 待对账 ${item.unknown}`,
+                                tokens: item,
+                              }))}
+                            />
+                          )}
+                          {activeBreakdown === "unconfirmed" && (
+                            <UnconfirmedModelUsage rows={usage.unconfirmed_models} />
+                          )}
+                        </div>
+                      );
+                    })()}
                   </>
                 )}
               </>
