@@ -152,6 +152,8 @@ const restrictedTools = resolvePlatformTools("explore", "role", {
 });
 assert.deepEqual(restrictedTools, [
   "submit_task_knowledge_suggestion",
+  "suggest_project_skills",
+  "record_skill_choice",
   "request_project_knowledge",
   "search_project_knowledge",
   "read_project_knowledge",
