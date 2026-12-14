@@ -1,7 +1,7 @@
 # DeepSonar 文档索引
 
 > 状态：**现行文档与历史资料索引**。代码实现、工程验收、独立质量验收与正式发行分别记录。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-14
 
 | 你要解决的问题 | 阅读顺序 |
 | --- | --- |
@@ -44,7 +44,7 @@
 | [项目知识](PROJECT_KNOWLEDGE.md) | 任务收尾显式沉淀、人类维护和卡片、软件版本过滤、按版本反馈及阅读/采纳。自动下架可在符合条件时恢复；旧批量整理退役，`backfill` 只读历史。 |
 | [官方 Skill 发行目录](architecture/07-deployment-view.md#官方-skill-发行目录1478) | Scheduler 随包离线引导、正式发布同步和失败保留。 |
 | [Skill 条件建议](SKILL_SUGGESTIONS.md)、[能力证据检查](../agent-harness/capability-evidence/README.md)、[适用证据检查](../agent-harness/capability-applicability/README.md) | 精确版本匹配和选择回执；离线工具不证明真实模型收益。 |
-| [审计范围、证据可见性与留存](AUDIT_EVIDENCE_RETENTION.md) | 审计写入与 append-only、证据可见性（`BLOB_DIR` / 4415）、人工续做封存限制与已知边界（#1484 现状整理）。 |
+| [审计范围、证据可见性与留存](AUDIT_EVIDENCE_RETENTION.md) | 审计写入与 append-only、证据可见性（`BLOB_DIR` / 4415）、人工续做封存限制与受管网络流量审计（#1484 / #1546 / #1567）。 |
 | [Finding 查询与研究](PROJECT_FINDING_RESEARCH.md)、[去重实现](../apps/scheduler/src/domains/finding-research/policy.ts)、[离线评估](PROJECT_FINDING_EVALUATION.md) | 项目级聚类与 CJK 分词护栏；来源、独立技术验证与人工处置不合并。独立质量与公开强关系不由工程验收证明。 |
 | [人工确认漏洞](architecture/09-interface-specs.md#人工确认漏洞存在1264)、[证据追踪](EVIDENCE_TRACE.md)、[程序资格](PROGRAM_ELIGIBILITY.md) | 人工 `confirmed_vuln`、逐次处置证据、Fact 用途和 Artifact 字节来源；三者不代替平台技术验证。 |
 | [任务总报告](architecture/09-interface-specs.md#任务总报告的读者口径125012512026-11-24)、[任务结果声明](TASK_OUTCOME_REPORT.md) | 先给平台结论，再给审计和原始投影；可信区块全部置于不可信正文之前。 |
@@ -56,7 +56,7 @@
 | 文档 | 查什么 |
 | --- | --- |
 | [可信内核](AI_NATIVE_TRUSTED_KERNEL.md)、[Scheduler 领域边界](ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md) | 可信内核的现行边界、演进范围、领域所有权与数据库锁序。 |
-| [Agent CLI 适配器](AGENT_CLI_RUNTIME_ADAPTERS.md)、[运行上下文](AGENT_RUNTIME_CONTEXT.md)、[运行时 Profile](AGENT_RUNTIME_PROFILES.md) | 三种 CLI 的能力、失败来源、提示注入、快照、归档与历史解码范围。 |
+| [Agent CLI 适配器](AGENT_CLI_RUNTIME_ADAPTERS.md)、[运行上下文](AGENT_RUNTIME_CONTEXT.md)、[运行时 Profile](AGENT_RUNTIME_PROFILES.md) | 受治理 CLI（Pi、DSH）的能力、失败来源、提示注入、快照、归档与历史 CLI 只读解码范围。 |
 | [人工断点续做](HUMAN_CONTINUATION.md)、[Job 修复与生命周期](AGENT_REPAIR_LIFECYCLE.md) | 人工请求、等待、晚回复、清理、授权和恢复；与内部只读摘要的续做分开。 |
 | [PTY 清理](AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)、[内部原生摘要续做](architecture/06-runtime-view.md#内部只读原生会话续做1181) | PTY 退出和清理证据不授予续做权；Pi/Claude 固定内部只读摘要须经管理员显式授权一次。 |
 | [完成修正回执](REPAIR_FEEDBACK_DONE_REPAIR.md)、[验收边界](REPAIR_FEEDBACK_ACCEPTANCE.md)、[CLI 回归矩阵](REPAIR_FEEDBACK_CLI_MATRIX.md) | Control 拒绝、持久回执、修正预算与下一步；回执不等于效果或完成。 |
