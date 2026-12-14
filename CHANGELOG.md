@@ -7,7 +7,7 @@
 - **任务群聊、Pi 对话过程流与三层 Hub 人工消息协作**：任务工作台新增一级「群聊」页签并升级 Pi 客户端风格对话过程流（含流式工具输出与终态卡顿修复），优化全站状态语义层级、明暗主题与运行态势数据看板（#1611、#1630）；落地 `#1629` 三层 Hub 协作：非运行态发消息即时可见性联动、单次刷新去重与唤醒 `409` 细化（#1633）；支持人工消息双模式唤醒 Hub（`fresh` 新开干净 / `resume` 续接指定历史 Hub，群聊默认新开、终态 Hub 单聊默认续接，严格限定历史消息导入范围为 `selected_hub_only` 并按能力矩阵在 Pi 优先受限原生续接或如实降级摘录续接，#1636）；普通消息保持 `canvas_busy` 与 `waiting_human` 门禁不变，支持显式勾选 `parallel_dispatch: true` 在活跃 Worker 期间并行增派新方向并保留既有 `waiting_human` 与内核门禁（#1634）。
 - **项目「数据」页升级、共享资产治理与默认知识能力增强**：业务角色默认启用 `submit_task_knowledge_suggestion` 与 `suggest_project_skills` / `record_skill_choice`（全局或项目角色 `platform_tools` 可显式设 `false` 收紧，`hub` 与系统角色维持禁用边界），并将默认自动验证级别 `minVerifySeverity` 调整为 `medium`（#1615、#1632）；升级项目「数据」页与共享资产发现管理，新增 `PATCH`/`DELETE` 共享资产元数据并发保护（独立 `sharedAssetMetadataEtag` / `expected_metadata_etag`）、同事务持久审计与锁序统一（先取 `shared-assets:<scopeKey>` advisory lock 再锁行防死锁，#1632）。
 - **Control API `vulnology` 结构化契约与平台 CAS 锚定**：补齐 `emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 有界 Zod 契约、可修正 `RepairFeedback` 与 Verify Prompt 投影隔离，门禁严格按选定独立支持 Fact 精确绑定平台 CAS 冻结清单区分 `proved` / `deduction_only` / `rejected`（#1615）。
-- **架构提议 ADR-0031**：新增项目级目标对象台账架构提议 [ADR 0031](docs/architecture/adr/0031-project-target-surface-ledger.md)（提案状态，尚未实施，#1631、#1635）。
+- **架构提议 ADR-0031**：新增项目级目标对象台账架构提议 [ADR 0031](docs/architecture/adr/0031-project-surface-ledger.md)（提案状态，尚未实施，#1631、#1635）。
 
 ### 变更
 
@@ -16,18 +16,19 @@
 
 ### 修复
 
-- **Provision 前置检查点与重试/对账路径持久化网关预算回执**：在沙箱 `provision` 前置检查点、重试与启动对账路径持久化网关预算回执，避免前序失败或重启丢失已核实预算状态（#1618、#1620）。
+- **Provision 前置检查点与重试/对账路径持久化网关预算回执**：在沙箱 `provision` 前置检查点、重试与启动对账路径持久化网关预算回执，防止新 Job 因前序失败或重启丢失已核实预算状态；本修复不自动回填或恢复 `v0.8.5` 及之前已缺账的历史 Job（#1618、#1620）。
 - **画布收口门待核实用量谓词对齐与未决效果分列展示**：按 `NFR-REL-009` 对齐画布收口门待核实用量谓词，在 Web 清晰分列展示未决外部效果与待核实用量（#1624、#1627）。
 - **沙箱就绪竞态、默认启动并发限流与跨 CLI 单条 Shell 命令超时**：修复沙箱冷启动就绪竞态，将 `maxConcurrentProvisioning` 默认值设为 `2`（显式库值 `null` 或 `PROVISION_CONCURRENCY=unlimited` 维持不限），并统一冻结跨 CLI（Pi/DSH）单条 Shell 命令超时 `shell_command_timeout_sec`（默认 `300s`，#1612）。
-- **流量审计安全边界、游标分页与交互修复**：更新 `deepsonar-egress` 镜像不可变 digest 并改用微秒级稳定游标分页（#1626）；仅在显式授权 `target` 流量下留存 TLS 失败脱敏请求原文并补齐安全回归（#1628）；分离项目创建流量审计与 TLS 解密开关并区分服务端观察审计（#1619）；兼容旧流量深链并解耦后过滤搜索窗口与展示排序（#1616）；补齐长连接分段留存与真实 Addon 隔离端到端流量验收（#1609、#1625）。
+- **流量审计安全边界、游标分页与交互修复**：更新 `deepsonar-egress` 镜像不可变 digest 并改用微秒级稳定游标分页（#1626）；仅在显式授权 `target` 流量下留存 TLS 失败脱敏请求原文并补齐合成授权与脱敏安全回归（#1628）；分离项目创建流量审计与 TLS 解密开关并区分服务端观察审计（#1619）；兼容旧流量深链并解耦后过滤搜索窗口与展示排序（#1616）；补齐长连接分段留存与隔离夹具中 Addon/shipper 经 HTTP 上报至 Scheduler 入库的验收（不覆盖实跑 OpenSandbox 透明代理采集全链路、完整凭据交付与代理进程总内存，详见 #1609、#1625）。
 - **Web 布局、Canvas Worker、镜像/知识/Token 与 Pi 诊断修复**：修复 Pi `clamp` 异常专属宿主错误码在序列化诊断投影中丢失（#1614）；修复 Canvas ELK Worker 异步回退、快速切离补刷与键盘焦点所有权回归（#1617）；修复镜像页过期覆盖、知识撤销失败与关闭状态、以及连续创建/轮换 Token 时 `SecretRevealRow` 遮罩状态继承（解决 `v0.8.4` 已知问题，#1621）；折叠流量审计告警区、统一设置页全尺寸自适应布局并修复发现表溢出（#1609、#1610）。
-- **受控重建回滚与 Finding 研究隔离回归补齐**：补齐单隔离实例 `v0.8.2` 受控重建、预激活原库回滚与受限角色备份恢复验收（#1623），以及历史单成员组、跨任务新候选与常规报告不改写历史验收（#1609、#1622）。
+- **受控重建回滚与 Finding 研究隔离回归补齐**：补齐单隔离实例 `v0.8.2` 受控重建、预激活原库回滚与受限角色备份恢复数据库演练验收（其中 Scheduler / Web / Image Admission 使用占位容器，属隔离数据库与备份恢复演练，不代表真实控制面升级验收，#1623），以及历史单成员组、跨任务新候选与常规报告不改写历史验收（#1609、#1622）。
 
 ### 升级
 
 - 数据库基线与 `v0.8.5` 相同（schema 91）：从 `v0.8.5` 升级属同基线不可变镜像更新，无需重建表结构；从 `v0.8.4`（schema 90）及更早版本升级前必须先备份、验证备份可还原，并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`），不执行自动迁移。
+- **新缺账预防与历史缺账边界（#1618、#1620）**：本版本仅防止升级后新建/新执行的 Job 在 provision 失败、重试或对账路径丢失网关预算回执，**不会自动修复或补齐 `v0.8.5` 及之前已经缺账的旧 Job**，不得将本修复误读为升级后即可救回历史缺账任务。
 - 平台默认行为变更：未落库覆盖 `maxConcurrentProvisioning` 的旧部署升级后按默认值 `2` 生效（如需不限可显式配置库值 `null` 或 `PROVISION_CONCURRENCY=unlimited`）；业务角色默认启用 `submit_task_knowledge_suggestion`、`suggest_project_skills` 与 `record_skill_choice`，默认自动验证级别 `minVerifySeverity` 调整为 `medium`（均可通过全局或项目角色配置收紧或调整）。
-- 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离环境完成，生产宿主机部署与真实模型效果未执行实测。
+- 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离环境完成，生产宿主机部署、真实控制面升级演练、OpenSandbox 透明代理采集全链路及真实模型效果未执行实测。
 
 ## [0.8.5] - 2026-12-14
 
