@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   DEFAULT_TASK_WORKBENCH_VIEW,
+  normalizeLegacyTaskWorkbenchSearchParams,
   readTaskWorkbenchView,
   TASK_WORKBENCH_VIEWS,
   TASK_WORKBENCH_VIEW_META,
@@ -26,6 +27,29 @@ test("explicit tab values stay put and old canvas URLs still work", () => {
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=overview")), "overview");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=research-map")), "canvas");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=unknown")), "overview");
+});
+
+test("#1609 legacy tab=facts&sub=traffic deep links open traffic tab while preserving evidence and other params", () => {
+  const legacy = new URLSearchParams("tab=facts&sub=traffic&evidence=ev-42&job_ids=j-1&from=2026-12-01");
+  assert.equal(readTaskWorkbenchView(legacy), "traffic");
+  const normalized = normalizeLegacyTaskWorkbenchSearchParams(legacy);
+  assert.ok(normalized, "legacy traffic facts link should normalize to tab=traffic");
+  assert.equal(normalized.get("tab"), "traffic");
+  assert.equal(normalized.has("sub"), false);
+  assert.equal(normalized.get("evidence"), "ev-42");
+  assert.equal(normalized.get("job_ids"), "j-1");
+  assert.equal(normalized.get("from"), "2026-12-01");
+
+  // Ordinary facts links remain unchanged.
+  assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=facts")), "facts");
+  assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=facts&fact=n-1")), "facts");
+  assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=facts&sub=other")), "facts");
+  assert.equal(normalizeLegacyTaskWorkbenchSearchParams(new URLSearchParams("tab=facts")), null);
+  assert.equal(normalizeLegacyTaskWorkbenchSearchParams(new URLSearchParams("tab=facts&fact=n-1")), null);
+  assert.equal(normalizeLegacyTaskWorkbenchSearchParams(new URLSearchParams("tab=traffic&evidence=ev-42")), null);
+
+  const page = readFileSync(new URL("../pages/TaskCanvasPage.tsx", import.meta.url), "utf8");
+  assert.match(page, /normalizeLegacyTaskWorkbenchSearchParams\(searchParams\)/);
 });
 
 test("writing a view only changes tab and keeps filters plus selected objects", () => {

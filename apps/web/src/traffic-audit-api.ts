@@ -141,6 +141,14 @@ export interface TrafficQueryFacets {
   attempts?: TrafficScopeAttemptFacet[];
 }
 
+export interface TrafficSearchWindowMeta {
+  truncated: boolean;
+  scanned_records: number;
+  total_candidates: number;
+  scan_limit: number;
+  window_order: "newest_first";
+}
+
 export interface TrafficQueryResponse {
   items: TrafficEvidenceRecord[];
   total: number;
@@ -148,6 +156,7 @@ export interface TrafficQueryResponse {
   capture_state: "observed" | "no_traffic_observed" | "not_attached" | "incomplete" | "failed";
   sessions: TrafficCaptureSessionItem[];
   facets?: TrafficQueryFacets;
+  search_window?: TrafficSearchWindowMeta;
 }
 
 export interface TrafficRawPayloadResponse {

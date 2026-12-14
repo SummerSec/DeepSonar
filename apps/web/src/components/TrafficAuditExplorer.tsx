@@ -30,6 +30,7 @@ import {
   TrafficSessionAlertBanner,
   isAlertedTrafficSession,
 } from "./TrafficSessionAlertBanner";
+import { TrafficSearchWindowNotice, formatTrafficEmptyStateMessage } from "./TrafficSearchWindowNotice";
 import { SplitPane } from "./interactions/SplitPane";
 import {
   ColumnToggleMenu,
@@ -135,6 +136,7 @@ export function TrafficAuditExplorer({
   );
   const [filter, setFilter] = useState<BurpFilterState>(INITIAL_BURP_FILTER);
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const [renderedSortDir, setRenderedSortDir] = useState<"asc" | "desc">("desc");
   const [limit, setLimit] = useState(50);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -151,6 +153,9 @@ export function TrafficAuditExplorer({
   const pendingLoadedScrollIdRef = useRef<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(initialEvidenceId ?? null);
+  useEffect(() => {
+    if (initialEvidenceId) setSelectedId(initialEvidenceId);
+  }, [initialEvidenceId]);
   const [detailFocusSeq, setDetailFocusSeq] = useState(0);
   const [detail, setDetail] = useState<TrafficEvidenceRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -249,7 +254,10 @@ export function TrafficAuditExplorer({
         limit,
       })
       .then((res) => {
-        if (!cancelled) setData(res);
+        if (!cancelled) {
+          setData(res);
+          setRenderedSortDir(sortDir);
+        }
       })
       .catch((err) => {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -434,6 +442,7 @@ export function TrafficAuditExplorer({
       </div>
 
       <TrafficSessionAlertBanner sessions={data?.sessions ?? []} />
+      <TrafficSearchWindowNotice window={data?.search_window} />
 
       <TrafficBurpFilterBar
         value={filter}
@@ -504,7 +513,7 @@ export function TrafficAuditExplorer({
         <div role="status" className="traffic-empty">正在加载流量证据…</div>
       ) : !data || data.items.length === 0 ? (
         <div className="traffic-empty">
-          {stateMeta ? `${stateMeta.label}：${stateMeta.hint}` : "当前筛选下没有流量记录"}
+          {formatTrafficEmptyStateMessage(data, stateMeta)}
         </div>
       ) : (() => {
         const tableSection = (
@@ -514,7 +523,7 @@ export function TrafficAuditExplorer({
                 <table className="traffic-table">
                   <thead>
                     <tr>
-                      <th aria-sort={sortDir === "asc" ? "ascending" : "descending"}>
+                      <th aria-sort={renderedSortDir === "asc" ? "ascending" : "descending"}>
                         <button
                           type="button"
                           className="traffic-sort-btn"

@@ -727,3 +727,162 @@ test("101 synthetic sessions truncated to the newest 100 never present hidden ol
     }
   }
 });
+
+test("#1609 truncated search discloses incomplete window on empty results and aria-sort tracks rendered data", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/traffic-audit" });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+  const originalList = trafficAuditApi.list;
+  const emptyFacets = {
+    target_ips: [],
+    egress_ips: [],
+    proxy_entries: [],
+    target_hosts: [],
+    agent_instance_ids: [],
+    job_ids: [],
+    attempt_ids: [],
+    projects: [],
+    canvases: [],
+    jobs: [],
+    attempts: [],
+  };
+  const record1: TrafficEvidenceRecord = {
+    id: "ev-sort-1",
+    project_id: "proj-1",
+    canvas_id: "canvas-1",
+    job_id: "job-1",
+    attempt_id: "att-1",
+    seq: 1,
+    agent_instance_id: "agent-1",
+    agent_role: "audit",
+    attribution_status: "verified",
+    traffic_class: "target",
+    protocol: "https",
+    capture_status: "complete",
+    visibility_reason: null,
+    method: "GET",
+    scheme: "https",
+    target_host: "target.internal",
+    target_port: 443,
+    path_query: "/a",
+    status_code: 200,
+    observed_proxy_entry: null,
+    observed_target_ip: "10.0.0.1",
+    observed_egress_ip: "172.16.0.1",
+    path_evidence: {
+      target_host: "target.internal",
+      target_port: 443,
+      dns_candidates: [],
+      configured_proxy_hops: [],
+      observed_proxy_entry: null,
+      observed_target_ip: "10.0.0.1",
+      observed_egress_ip: "172.16.0.1",
+    },
+    dns_evidence: null,
+    summary: {},
+    has_raw_payload: false,
+    blob_sha256: null,
+    blob_bytes: 0,
+    expires_at: "2027-01-01T00:00:00.000Z",
+    deleted_at: null,
+    deleted_by: null,
+    deletion_reason: null,
+    observed_at: "2026-12-14T10:00:00.000Z",
+  };
+
+  let callCount = 0;
+  let resolvePendingSort: ((res: TrafficQueryResponse) => void) | null = null;
+  trafficAuditApi.list = async () => {
+    callCount += 1;
+    if (callCount === 1) {
+      return {
+        items: [],
+        total: 0,
+        has_more: false,
+        capture_state: "observed",
+        sessions: [],
+        facets: emptyFacets,
+        search_window: {
+          truncated: true,
+          scanned_records: 500,
+          total_candidates: 620,
+          scan_limit: 500,
+          window_order: "newest_first",
+        },
+      };
+    }
+    if (callCount === 2) {
+      return {
+        items: [record1],
+        total: 1,
+        has_more: false,
+        capture_state: "observed",
+        sessions: [],
+        facets: emptyFacets,
+      };
+    }
+    return new Promise<TrafficQueryResponse>((resolve) => {
+      resolvePendingSort = resolve;
+    });
+  };
+
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  try {
+    // 1. Truncated empty search must disclose incomplete coverage rather than claiming no evidence exists.
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/traffic-audit"] }, createElement(TrafficAuditExplorer, { scope: "global" })));
+    });
+    const banner = container.querySelector<HTMLElement>('[data-search-truncated="true"]');
+    assert.ok(banner, "truncated search window banner must render");
+    assert.match(banner.textContent ?? "", /500 \/ 620/);
+    assert.match(banner.textContent ?? "", /120 条更早记录未扫描/);
+    const emptyBox = container.querySelector<HTMLElement>(".traffic-empty");
+    assert.ok(emptyBox);
+    assert.match(emptyBox.textContent ?? "", /不代表全库不存在该证据/);
+
+    // 2. Refresh to load table, then trigger sort toggle whose response stays in flight:
+    //    aria-sort must stay "descending" until the ascending payload actually resolves.
+    const refreshBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("刷新"));
+    assert.ok(refreshBtn);
+    await act(async () => { refreshBtn.click(); });
+    const timeHeader = () => container.querySelector<HTMLTableCellElement>("th[aria-sort]");
+    assert.equal(timeHeader()?.getAttribute("aria-sort"), "descending");
+
+    const sortBtn = container.querySelector<HTMLButtonElement>(".traffic-sort-btn");
+    assert.ok(sortBtn);
+    await act(async () => { sortBtn.click(); });
+    assert.ok(resolvePendingSort, "sort flip should issue a new request");
+    assert.equal(timeHeader()?.getAttribute("aria-sort"), "descending", "aria-sort must describe rendered data while refresh is in flight");
+
+    await act(async () => {
+      resolvePendingSort!({
+        items: [record1],
+        total: 1,
+        has_more: false,
+        capture_state: "observed",
+        sessions: [],
+        facets: emptyFacets,
+      });
+    });
+    assert.equal(timeHeader()?.getAttribute("aria-sort"), "ascending", "aria-sort updates once sorted response renders");
+  } finally {
+    await act(async () => root.unmount());
+    trafficAuditApi.list = originalList;
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
