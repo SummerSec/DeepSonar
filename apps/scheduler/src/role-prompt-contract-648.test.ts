@@ -372,4 +372,21 @@ test("builtin role prompts stay aligned with current platform capabilities and d
     assert.ok(prompt.includes("list_shared_assets"), `${name} prompt missing list_shared_assets`);
     assert.ok(prompt.includes("publish_workspace_snapshot"), `${name} prompt missing publish_workspace_snapshot`);
   }
+
+  // All 6 built-in working roles include concise project knowledge query, feedback, and closeout distillation guidance.
+  for (const name of ["explore", "analyze", "review", "test", "code", "audit"] as const) {
+    const prompt = seededRole(name);
+    for (const token of [
+      "search_project_knowledge",
+      "read_project_knowledge",
+      "record_knowledge_feedback",
+      "submit_task_knowledge_suggestion",
+      "knowledge_source_refs",
+    ]) {
+      assert.ok(prompt.includes(token), `${name} prompt missing ${token}`);
+    }
+  }
+  for (const name of ["verify", "report", "hub_reason"] as const) {
+    assert.equal(seededRole(name).includes("submit_task_knowledge_suggestion"), false, `${name} must not suggest task knowledge`);
+  }
 });
