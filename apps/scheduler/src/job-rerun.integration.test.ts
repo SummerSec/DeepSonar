@@ -1362,21 +1362,35 @@ if (!testDatabaseUrl) {
       // 持有内核 gateway_request_budget 回执，避免后继 Attempt 在 mintJobToken 永久撞
       // GATEWAY_REQUEST_BUDGET_HISTORY_MISSING；同时无回执多 Attempt 仍严格 fail closed。
       await t.test("#1618 pre-IO 预算回执覆盖 provision 重试、reconcileProvisioning 且保持缺历史 fail-closed", async () => {
-        const finite1618 = { ...baselineSnapshot, runtime_knobs: { ...baselineSnapshot.runtime_knobs, job_token_max_requests: 5 } };
+        // 清理前序用例遗留的 pending/claimed/provisioning 任务，隔离 dispatchOnce 与 reconcileProvisioning。
+        await sql`UPDATE jobs SET status='cancelled', finished_at=COALESCE(finished_at, now())
+          WHERE status IN ('pending', 'claimed', 'provisioning')`;
+        const readyTimeoutCanvas = `issue1618-timeout-${randomUUID()}`;
+        const deferredCanvas = `issue1618-deferred-${randomUUID()}`;
+        for (const [cid, title] of [
+          [readyTimeoutCanvas, "1618 timeout fixture"],
+          [deferredCanvas, "1618 deferred fixture"],
+        ] as const) {
+          await sql`INSERT INTO canvases(id,project_id,title,target_json)
+            VALUES(${cid},${projectId},${title},${sql.json({ network_policy: { allow_egress: false } })})`;
+        }
+        const current1618 = JSON.parse(
+          JSON.stringify(await currentSnapshot(deferredCanvas)),
+        ) as Awaited<ReturnType<typeof currentSnapshot>>;
+        const finite1618 = { ...current1618, runtime_knobs: { ...current1618.runtime_knobs, job_token_max_requests: 5 } };
         const budgetReceipts = (jobId: string) => sql`SELECT event_id, payload_json FROM events
           WHERE job_id=${jobId} AND type='control_receipt' AND payload_json->>'operation'='gateway_request_budget' ORDER BY job_seq`;
 
         // 1) 真实 dispatchOnce 遇 provision READY_TIMEOUT：首个 pre-call 检查点在 provision 之前
         //    即落盘 gateway_request_budget 回执，后续 resume/rerun 与 mintJobToken 保留上限 5。
-        const readyTimeoutCanvas = `issue1618-timeout-${randomUUID()}`;
-        await sql`INSERT INTO canvases(id,project_id,title,target_json)
-          VALUES(${readyTimeoutCanvas},${projectId},'1618 timeout fixture',${sql.json({ network_policy: { allow_egress: false } })})`;
         const timeoutJob = await insertJob({ canvas: readyTimeoutCanvas, status: "pending", snapshot: finite1618 });
         const timeoutId = String(timeoutJob.id);
         await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${timeoutId}`;
         let timeoutProvisions = 0;
+        const previousHubEnabled = config.hub.enabled;
         fixtureRuntime.agentMode = "real";
         fixtureRuntime.provider = "fake";
+        Object.assign(config.hub, { enabled: false });
         runner.provision = async () => {
           timeoutProvisions += 1;
           // 断言回执已在进入 runner.provision 之前落库。
@@ -1386,8 +1400,9 @@ if (!testDatabaseUrl) {
         };
         try {
           assert.equal(await dispatcherModule.dispatchOnce(), 1);
-          await dispatcherModule.drainInFlight();
         } finally {
+          await dispatcherModule.drainInFlight();
+          Object.assign(config.hub, { enabled: previousHubEnabled });
           fixtureRuntime.agentMode = previousMode;
           fixtureRuntime.provider = previousProvider;
           runner.provision = previousProvision;
@@ -1398,9 +1413,6 @@ if (!testDatabaseUrl) {
 
         // 2) 自动 provision 重试（provision_admission_deferred）：Attempt 1 经过 pre-call 检查点
         //    后由 retryProvisioningJob 创建 Attempt 2，Attempt 2 经 dispatch 预检与 mintJobToken 均通过。
-        const deferredCanvas = `issue1618-deferred-${randomUUID()}`;
-        await sql`INSERT INTO canvases(id,project_id,title,target_json)
-          VALUES(${deferredCanvas},${projectId},'1618 deferred fixture',${sql.json({ network_policy: { allow_egress: false } })})`;
         const deferredJob = await insertJob({ canvas: deferredCanvas, status: "claimed", snapshot: finite1618 });
         const deferredId = String(deferredJob.id);
         await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${deferredId}`;
