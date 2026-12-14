@@ -297,6 +297,7 @@ export function RuntimeImagesPage() {
   const [localCandidates, setLocalCandidates] = useState<Record<string, RuntimeImageLocalCandidate | null>>({});
   const [platformFilter, setPlatformFilter] = useState<string | null>(null);
   const marketplaceRequestGeneration = useRef(0);
+  const registryRequestGeneration = useRef(0);
   const autoPersistedPullTaskId = useRef<string | null>(null);
   const previousPullRef = useRef<{ taskId: string | null; status: RuntimeImagePullTask["status"] | undefined; completed: number }>({
     taskId: null,
@@ -345,16 +346,29 @@ export function RuntimeImagesPage() {
     }
   };
 
+  const refreshRegistry = async () => {
+    const generation = ++registryRequestGeneration.current;
+    const nextRegistry = await api.runtimeImagesRegistry();
+    if (generation !== registryRequestGeneration.current) return;
+    setRegistry(nextRegistry);
+    setRegistryLoadError(null);
+    setRegistryLoading(false);
+  };
+
   /** Refresh both the selected-channel metadata and the image rows after a catalog mutation. */
   const refreshMarketplace = async () => {
     const generation = ++marketplaceRequestGeneration.current;
+    const registryGeneration = ++registryRequestGeneration.current;
     const [nextRegistry, list] = await Promise.all([
       api.runtimeImagesRegistry(),
       api.runtimeImages(projectId, search || undefined),
     ]);
+    if (registryGeneration === registryRequestGeneration.current) {
+      setRegistry(nextRegistry);
+      setRegistryLoadError(null);
+      setRegistryLoading(false);
+    }
     if (generation !== marketplaceRequestGeneration.current) return;
-    setRegistry(nextRegistry);
-    setRegistryLoadError(null);
     setRows(list);
     if (selected) {
       const detail = await api.runtimeImage(selected.image.id);
@@ -375,6 +389,7 @@ export function RuntimeImagesPage() {
   }, []);
   useEffect(() => {
     if (projectId) {
+      ++registryRequestGeneration.current;
       setRegistry(null);
       setRegistryLoading(false);
       setRegistryLoadError(null);
@@ -385,22 +400,23 @@ export function RuntimeImagesPage() {
       return;
     }
     let active = true;
+    const generation = ++registryRequestGeneration.current;
     setRegistryLoading(true);
     setRegistryLoadError(null);
     void api.runtimeImagesRegistry()
       .then((value) => {
-        if (!active) return;
+        if (!active || generation !== registryRequestGeneration.current) return;
         setRegistry(value);
       })
       .catch((cause) => {
-        if (!active) return;
+        if (!active || generation !== registryRequestGeneration.current) return;
         const message = cause instanceof Error ? cause.message : String(cause);
         setRegistryLoadError(/\b403\b|PROJECT_SCOPE_FORBIDDEN|images:read|权限|forbidden/i.test(message)
           ? "无法读取官方仓库通道（需要 images:read 权限）"
           : `获取市场清单失败：${message || "请稍后重试"}`);
       })
       .finally(() => {
-        if (active) setRegistryLoading(false);
+        if (active && generation === registryRequestGeneration.current) setRegistryLoading(false);
       });
     return () => {
       active = false;
@@ -434,7 +450,7 @@ export function RuntimeImagesPage() {
       void refreshMarketplace().catch(() => {});
       return;
     }
-    void api.runtimeImagesRegistry().then(setRegistry).catch(() => {});
+    void refreshRegistry().catch(() => {});
   }, [projectId, pullStatus?.task_id, pullStatus?.status, pullStatus?.completed]);
   useEffect(() => {
     const timer = setInterval(() => void reload(), 5_000);
@@ -568,6 +584,7 @@ export function RuntimeImagesPage() {
     const selectedChannel = result.selected_channel;
     setPendingChannel(null);
     autoPersistedPullTaskId.current = null;
+    ++registryRequestGeneration.current;
     setRegistry((current) => current ? { ...current, selected_channel: selectedChannel } : current);
     try {
       await refreshMarketplace();
@@ -686,7 +703,7 @@ export function RuntimeImagesPage() {
     try {
       const result = await api.pullRuntimeImagesRegistry();
       setPullStatus(result.task);
-      void api.runtimeImagesRegistry().then(setRegistry).catch(() => {});
+      void refreshRegistry().catch(() => {});
       setNotice(`已启动异步拉取：${result.task.total} 个最新远程不可变版本（每产品一条）`);
       setError(null);
     } catch (cause) {
