@@ -326,7 +326,14 @@ export function RuntimeImagesPage() {
   const canManageCatalog = Boolean(me && (!me.auth_required || me.actor?.role === "admin" || me.actor?.scopes.includes("admin") || me.actor?.scopes.includes("images:manage") || me.actor?.scopes.includes("images:approve")));
   const canManageRegistryChannel = Boolean(me && (!me.auth_required || me.actor?.role === "admin" || me.actor?.scopes.includes("admin") || me.actor?.scopes.includes("images:manage")));
 
-  const reload = async (keepSelected = true) => {
+  const formatRegistryLoadError = (cause: unknown) => {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    return /\b403\b|PROJECT_SCOPE_FORBIDDEN|images:read|权限|forbidden/i.test(message)
+      ? "无法读取官方仓库通道（需要 images:read 权限）"
+      : `获取市场清单失败：${message || "请稍后重试"}`;
+  };
+
+  const reload = async (keepSelected = true, rethrow = false) => {
     const generation = ++marketplaceRequestGeneration.current;
     try {
       const list = await api.runtimeImages(projectId, search || undefined);
@@ -341,45 +348,42 @@ export function RuntimeImagesPage() {
     } catch (cause) {
       if (generation !== marketplaceRequestGeneration.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
+      if (rethrow) throw cause;
     } finally {
       if (generation === marketplaceRequestGeneration.current) setLoading(false);
     }
   };
 
-  const refreshRegistry = async () => {
+  const refreshRegistry = async (rethrow = false) => {
     const generation = ++registryRequestGeneration.current;
-    const nextRegistry = await api.runtimeImagesRegistry();
-    if (generation !== registryRequestGeneration.current) return;
-    setRegistry(nextRegistry);
-    setRegistryLoadError(null);
-    setRegistryLoading(false);
+    try {
+      const nextRegistry = await api.runtimeImagesRegistry();
+      if (generation !== registryRequestGeneration.current) return;
+      setRegistry(nextRegistry);
+      setRegistryLoadError(null);
+    } catch (cause) {
+      if (generation !== registryRequestGeneration.current) return;
+      setRegistryLoadError(formatRegistryLoadError(cause));
+      if (rethrow) throw cause;
+    } finally {
+      if (generation === registryRequestGeneration.current) setRegistryLoading(false);
+    }
   };
 
   /** Refresh both the selected-channel metadata and the image rows after a catalog mutation. */
-  const refreshMarketplace = async () => {
-    const generation = ++marketplaceRequestGeneration.current;
-    const registryGeneration = ++registryRequestGeneration.current;
-    const [nextRegistry, list] = await Promise.all([
-      api.runtimeImagesRegistry(),
-      api.runtimeImages(projectId, search || undefined),
-    ]);
-    if (registryGeneration === registryRequestGeneration.current) {
-      setRegistry(nextRegistry);
-      setRegistryLoadError(null);
-      setRegistryLoading(false);
+  const refreshMarketplace = async (rethrow = true) => {
+    const results = await Promise.allSettled([refreshRegistry(true), reload(true, true)]);
+    if (!rethrow) return;
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
     }
-    if (generation !== marketplaceRequestGeneration.current) return;
-    setRows(list);
-    if (selected) {
-      const detail = await api.runtimeImage(selected.image.id);
-      if (generation !== marketplaceRequestGeneration.current) return;
-      setSelected(detail);
-    }
-    setLoading(false);
   };
 
   useEffect(() => {
     void reload(false);
+    return () => {
+      ++marketplaceRequestGeneration.current;
+    };
   }, [projectId, search]);
   useEffect(() => {
     api
@@ -399,27 +403,11 @@ export function RuntimeImagesPage() {
       autoPersistedPullTaskId.current = null;
       return;
     }
-    let active = true;
-    const generation = ++registryRequestGeneration.current;
     setRegistryLoading(true);
     setRegistryLoadError(null);
-    void api.runtimeImagesRegistry()
-      .then((value) => {
-        if (!active || generation !== registryRequestGeneration.current) return;
-        setRegistry(value);
-      })
-      .catch((cause) => {
-        if (!active || generation !== registryRequestGeneration.current) return;
-        const message = cause instanceof Error ? cause.message : String(cause);
-        setRegistryLoadError(/\b403\b|PROJECT_SCOPE_FORBIDDEN|images:read|权限|forbidden/i.test(message)
-          ? "无法读取官方仓库通道（需要 images:read 权限）"
-          : `获取市场清单失败：${message || "请稍后重试"}`);
-      })
-      .finally(() => {
-        if (active && generation === registryRequestGeneration.current) setRegistryLoading(false);
-      });
+    void refreshRegistry();
     return () => {
-      active = false;
+      ++registryRequestGeneration.current;
     };
   }, [projectId]);
   useEffect(() => {
@@ -447,10 +435,10 @@ export function RuntimeImagesPage() {
     };
     if (!shouldRefresh) return;
     if (pullStatus && (pullStatus.status === "succeeded" || pullStatus.status === "failed" || pullStatus.status === "interrupted")) {
-      void refreshMarketplace().catch(() => {});
+      void refreshMarketplace(false);
       return;
     }
-    void refreshRegistry().catch(() => {});
+    void refreshRegistry();
   }, [projectId, pullStatus?.task_id, pullStatus?.status, pullStatus?.completed]);
   useEffect(() => {
     const timer = setInterval(() => void reload(), 5_000);
@@ -703,7 +691,7 @@ export function RuntimeImagesPage() {
     try {
       const result = await api.pullRuntimeImagesRegistry();
       setPullStatus(result.task);
-      void refreshRegistry().catch(() => {});
+      void refreshRegistry();
       setNotice(`已启动异步拉取：${result.task.total} 个最新远程不可变版本（每产品一条）`);
       setError(null);
     } catch (cause) {
@@ -943,7 +931,10 @@ export function RuntimeImagesPage() {
                     : registry
                       ? <span className={`text-[12px] ${registry.stale ? "text-amber-400" : "text-emerald-500"}`}>{registry.stale ? "受信目录（上次成功）" : "受信目录"}</span>
                       : registryLoadError
-                        ? <span className="text-[12px] text-red-400">{registryLoadError}</span>
+                        ? <span className="inline-flex items-center gap-2 text-[12px] text-red-400">
+                            <span>{registryLoadError}</span>
+                            <button type="button" className="underline hover:text-red-300" onClick={() => { setRegistryLoading(true); setRegistryLoadError(null); void refreshRegistry(); }}>重试</button>
+                          </span>
                         : null}
                   {(registry?.checked_at || (registry?.metadata && typeof registry.metadata.fetched_at === "string" && registry.metadata.fetched_at)) && (
                     <span className="font-mono text-[11px] text-zinc-500">检查于 {formatTime(registry.checked_at ?? String(registry.metadata?.fetched_at))}</span>

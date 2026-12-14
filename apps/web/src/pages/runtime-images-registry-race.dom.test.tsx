@@ -216,3 +216,143 @@ test("#1609 stale pull-start and pull-progress registry responses arriving after
     env.restore();
   }
 });
+
+test("#1609 first entry preempted by failing pull-triggered refresh settles error+retry and ignores late initial response", async () => {
+  for (const scenario of ["progress-refreshRegistry", "terminal-refreshMarketplace"] as const) {
+    const env = installDom();
+    const { createRoot } = await import("react-dom/client");
+    const { MemoryRouter, Route, Routes } = await import("react-router-dom");
+    const { AuthProvider } = await import("../auth");
+    const { ConfirmDialogProvider } = await import("../components/ConfirmDialog");
+    const { RuntimeImagesPage } = await import("./RuntimeImagesPage");
+
+    const origApi = { ...api };
+    const origWinSetInterval = env.dom.window.setInterval;
+    const origWinClearInterval = env.dom.window.clearInterval;
+    const origGlobalSetInterval = globalThis.setInterval;
+    const origGlobalClearInterval = globalThis.clearInterval;
+
+    const intervals = new Map<number, { fn: () => void; ms: number }>();
+    let nextTimerId = 1;
+    const fakeSetInterval = ((fn: () => void, ms?: number) => {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, ms: ms ?? 0 });
+      return id as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval;
+    const fakeClearInterval = ((id: ReturnType<typeof setInterval>) => {
+      intervals.delete(id as unknown as number);
+    }) as typeof clearInterval;
+
+    env.dom.window.setInterval = fakeSetInterval as unknown as typeof env.dom.window.setInterval;
+    env.dom.window.clearInterval = fakeClearInterval as unknown as typeof env.dom.window.clearInterval;
+    globalThis.setInterval = fakeSetInterval;
+    globalThis.clearInterval = fakeClearInterval;
+
+    const registryQueue: Array<{ resolve: (value: RuntimeImageRegistry) => void; reject: (err: Error) => void }> = [];
+    let currentPullStatus: RuntimeImagePullTask = makePullTask("running", 0, 2);
+
+    Object.assign(api, {
+      authStatus: async () => ({
+        auth_required: false,
+        has_users: true,
+        bootstrap_available: false,
+        default_admin_credentials_active: false,
+        session_ttl_days: 7,
+      }),
+      authMe: async () => ({
+        auth_required: false,
+        authenticated: true,
+        user: null,
+        actor: { type: "internal", name: "admin", role: "admin", scopes: ["admin"] },
+      }),
+      credentials: async () => [],
+      runtimeImages: async () => [],
+      runtimeImagesRegistry: async () => new Promise<RuntimeImageRegistry>((resolve, reject) => {
+        registryQueue.push({ resolve, reject });
+      }),
+      runtimeImagesPullStatus: async () => currentPullStatus,
+    });
+
+    const container = env.dom.window.document.getElementById("root")!;
+    const root = createRoot(container);
+    const flush = async () => { await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
+    const firePullPoll = async () => {
+      await act(async () => {
+        for (const entry of [...intervals.values()]) {
+          if (entry.ms === 2000) entry.fn();
+        }
+      });
+      await flush();
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            MemoryRouter,
+            { initialEntries: ["/images"] },
+            createElement(
+              AuthProvider,
+              null,
+              createElement(
+                ConfirmDialogProvider,
+                null,
+                createElement(Routes, null, createElement(Route, { path: "/images", element: createElement(RuntimeImagesPage) })),
+              ),
+            ),
+          ),
+        );
+      });
+      await flush();
+
+      // 1. Initial load (#0) is still pending while page displays 加载中…
+      assert.equal(registryQueue.length, 1, `${scenario}: initial mount should start first registry fetch`);
+      assert.match(container.textContent ?? "", /目录来源：加载中/u);
+
+      // 2. Existing running pull task advances before initial load settles -> triggers newer registry refresh (#1).
+      currentPullStatus = scenario === "progress-refreshRegistry"
+        ? makePullTask("running", 1, 2)
+        : makePullTask("succeeded", 2, 2);
+      await firePullPoll();
+      assert.equal(registryQueue.length, 2, `${scenario}: pull update must preempt initial load with a newer generation`);
+
+      // 3. Newer generation (#1) fails -> must clear loading and surface error + retry button (never stuck in 加载中…).
+      await act(async () => {
+        registryQueue[1]!.reject(new Error(`upstream timeout (${scenario})`));
+      });
+      await flush();
+      assert.doesNotMatch(container.textContent ?? "", /目录来源：加载中/u, `${scenario}: failed current generation must clear loading`);
+      assert.match(container.textContent ?? "", /目录来源：暂不可用/u);
+      assert.match(container.textContent ?? "", new RegExp(`获取市场清单失败：upstream timeout \\(${scenario}\\)`, "u"));
+
+      // 4. Stale initial load (#0) finally resolves late -> must be discarded and must not overwrite error state.
+      await act(async () => {
+        registryQueue[0]!.resolve(makeRegistry("unavailable"));
+      });
+      await flush();
+      assert.match(container.textContent ?? "", /目录来源：暂不可用/u, `${scenario}: late initial load must not overwrite failed newer generation`);
+      assert.match(container.textContent ?? "", new RegExp(`获取市场清单失败：upstream timeout \\(${scenario}\\)`, "u"));
+
+      // 5. Clicking 重试 starts generation #2 and recovers cleanly to 就绪.
+      const retryBtn = [...container.querySelectorAll("button")].find((btn) => (btn.textContent ?? "").trim() === "重试");
+      assert.ok(retryBtn, `${scenario}: retry button must render after failed registry load`);
+      await act(async () => { retryBtn!.click(); });
+      await flush();
+      assert.equal(registryQueue.length, 3, `${scenario}: clicking retry must issue a fresh generation`);
+      await act(async () => {
+        registryQueue[2]!.resolve(makeRegistry("ready"));
+      });
+      await flush();
+      assert.match(container.textContent ?? "", /deepsonar-base\s*就绪/u, `${scenario}: retry must recover to ready`);
+      assert.doesNotMatch(container.textContent ?? "", /获取市场清单失败/u);
+    } finally {
+      env.dom.window.setInterval = origWinSetInterval;
+      env.dom.window.clearInterval = origWinClearInterval;
+      globalThis.setInterval = origGlobalSetInterval;
+      globalThis.clearInterval = origGlobalClearInterval;
+      Object.assign(api, origApi);
+      await act(async () => root.unmount());
+      env.restore();
+    }
+  }
+});
