@@ -224,6 +224,8 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
 
   const host = maintenanceHostAdapter({ directory, projectName: project, composeFiles: ['compose.yml'] });
   const admin = databaseIdentity('ds_admin');
+  const adminOperationIdRef = { value: null };
+  const clusterIdRef = { value: null };
   const binding = { project };
   const bindingHash = createHash('sha256').update(JSON.stringify(binding)).digest('hex');
 
@@ -250,11 +252,19 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
   };
 
   const inspectCandidateActivation = async (state, candidateDatabase, runtimeRole) => {
+    if (!adminOperationIdRef.value) {
+      return { status: 'inactive', generation: state.generation };
+    }
     const exists = await adminScalar({
       database: 'postgres',
       sql: `SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = '${candidateDatabase}')`,
     });
     if (!exists) return { status: 'inactive', generation: state.generation };
+    const hasTable = await adminScalar({
+      database: candidateDatabase,
+      sql: "SELECT to_regclass('public.platform_upgrade_state') IS NOT NULL",
+    });
+    if (!hasTable) return { status: 'inactive', generation: state.generation };
     const row = (await adminRows({
       database: candidateDatabase,
       sql: "SELECT phase || '|' || generation || '|' || runtime_role || '|' || target_version FROM platform_upgrade_state WHERE id = 'global'",
@@ -448,9 +458,6 @@ SELECT true;`,
       getFence: () => fence,
     };
   };
-
-  const adminOperationIdRef = { value: null };
-  const clusterIdRef = { value: null };
 
   // 2) 独立预激活回滚演练（候选库 1）：从真实控制器 runMaintenanceUpgrade 的 pre-activation 失败进入回滚，
   //    再经 resumeRollback 切回原库（v0.8.2 schema 88）并启动原库备份，绝不用激活后备份冒充回滚。
