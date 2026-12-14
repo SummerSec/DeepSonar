@@ -11,7 +11,7 @@ import { assertObservationalMemoryQuota, freezeObservationalMemoryQuotas,
 /** Shared read-only freeze for creation and explicit rerun. Fresh extensions are
  * admitted before this step; only platform settings supply OM quota allocations. */
 export async function freezeJobRuntimeConfiguration(tx: typeof sql,
-  input: Pick<CreateJobInput, "projectId" | "type" | "timeoutSec" | "stallSec" | "maxRequests">,
+  input: Pick<CreateJobInput, "projectId" | "type" | "timeoutSec" | "stallSec" | "toolTimeoutSec" | "maxRequests">,
   snapshot: AgentRuntimeSnapshot, existing?: { snapshot: unknown }) {
   const [projectRow, globalRow] = await Promise.all([
     tx`SELECT config_json FROM projects WHERE id = ${input.projectId}`,
@@ -21,7 +21,7 @@ export async function freezeJobRuntimeConfiguration(tx: typeof sql,
   const platformRules = (globalRow[0]?.rules_json ?? {}) as Record<string, unknown>;
   const knobs = resolveRuntimeKnobs({
     jobType: input.type, imageKey: snapshot.runtime_image?.image_key ?? snapshot.runtime_image_key,
-    job: { timeoutSec: input.timeoutSec, stallSec: input.stallSec, jobTokenMaxRequests: input.maxRequests },
+    job: { timeoutSec: input.timeoutSec, stallSec: input.stallSec, toolTimeoutSec: input.toolTimeoutSec, jobTokenMaxRequests: input.maxRequests },
     role: mergeRoleRuntimeKnobOverrides(snapshot.role_runtime_knobs?.global, snapshot.role_runtime_knobs?.project),
     project: projectRules, platform: platformRules,
   });

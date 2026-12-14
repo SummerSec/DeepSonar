@@ -108,6 +108,8 @@ export interface AdapterStartContext {
   contextIdentity?: ContextIdentity;
   /** 仅允许加载已由 Scheduler 冻结的 Pi Extension 绝对路径。 */
   piExtensions?: readonly string[];
+  /** 平台冻结的单次命令/工具超时（秒）；所有受治理 CLI 适配器必须消费此契约。 */
+  toolTimeoutSec?: number;
 }
 
 export interface AdapterResumeContext extends AdapterStartContext {
@@ -775,6 +777,7 @@ async function materializeDsh(context: AdapterStartContext): Promise<void> {
     governedRequestBudget: Boolean(context.env.DEEPSONAR_REQUEST_POLICY_UPSTREAM),
     privateCredentialPath: context.env.DEEPSONAR_GATEWAY_TOKEN_FILE,
     credentialProvider: context.dshProvider.provider,
+    toolTimeoutSec: context.toolTimeoutSec,
   }), `${profilePath}/cordis.patch.yml`);
   // Re-materialize every launch so an old home-level override cannot augment the
   // frozen Job composition. The profile itself has no inherited bundles.

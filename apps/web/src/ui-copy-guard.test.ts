@@ -84,7 +84,7 @@ test("下发任务与配置中心可见文案不含冗长宣导、Issue 号和�
   assert.match(tasksText, /创建任务/u);
 
   const settingsText = renderedCopy(read("SettingsPanel.tsx"));
-  assert.doesNotMatch(settingsText, /#\d{3,4}|只配这一项|本批未前端化|\bstallSec\b|\bjobTokenMaxRequests\b/u);
+  assert.doesNotMatch(settingsText, /#\d{3,4}|只配这一项|本批未前端化|\bstallSec\b|\btoolTimeoutSec\b|\bjobTokenMaxRequests\b/u);
 
   const imageAuthText = renderedCopy(read("components/ProjectRuntimeImageAuthority.tsx"));
   assert.doesNotMatch(imageAuthText, /\blist_available_runtime_images\b/u);

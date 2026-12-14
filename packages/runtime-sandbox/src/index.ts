@@ -191,6 +191,7 @@ export type {
 } from "./runtime-host.js";
 export { assertWorkspaceWritePath, shellQuote } from "./runtime-host.js";
 export { MODEL_REQUEST_POLICY_BASE_URL, MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE, modelRequestPolicyCommand } from "./model-request-policy.js";
+export { DEFAULT_TOOL_TIMEOUT_SEC, PI_TOOL_TIMEOUT_ENV, PI_TOOL_TIMEOUT_PATH, PI_TOOL_TIMEOUT_SOURCE } from "./pi-tool-timeout.js";
 export type {
   AgentCommandConfig,
   AgentMcpConfig,

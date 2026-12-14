@@ -39,6 +39,7 @@ test("primary settings save buttons expose busy and saved labels", () => {
 test("config center exposes batch-1 runtime knobs with toast save feedback", () => {
   assert.match(panel, /配置中心 · 运行时护栏/);
   assert.match(panel, /stallSec/);
+  assert.match(panel, /toolTimeoutSec/);
   assert.match(panel, /jobTokenMaxRequests/);
   assert.match(panel, /provisionTimeoutSec/);
   assert.match(panel, /useOperationFeedback\(/);

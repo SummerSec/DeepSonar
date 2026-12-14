@@ -1094,3 +1094,89 @@ test("DSH failed/cancelled children release only their own work and leave recove
     assert.equal(decode("session.status", { sessionId: "root", status: "idle" })[0]?.type, "agent_settled");
   }
 });
+
+test("Pi tool-timeout extension injects default timeout and clamps oversized timeouts on shell tools", async () => {
+  const { PI_TOOL_TIMEOUT_SOURCE, DEFAULT_TOOL_TIMEOUT_SEC } = await import("./pi-tool-timeout.js");
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(PI_TOOL_TIMEOUT_SOURCE).toString("base64")}`);
+  assert.equal(mod.resolvePiToolTimeoutLimitSec({}), DEFAULT_TOOL_TIMEOUT_SEC);
+  assert.equal(mod.resolvePiToolTimeoutLimitSec({ DEEPSONAR_TOOL_TIMEOUT_SEC: "180" }), 180);
+  assert.equal(mod.resolvePiToolTimeoutLimitSec({ DEEPSONAR_TOOL_TIMEOUT_SEC: "0" }), DEFAULT_TOOL_TIMEOUT_SEC);
+  assert.equal(mod.resolvePiToolTimeoutLimitSec({ DEEPSONAR_TOOL_TIMEOUT_SEC: "bad" }), DEFAULT_TOOL_TIMEOUT_SEC);
+
+  const handlers: Array<(event: any) => void> = [];
+  const install = mod.createPiToolTimeoutExtension({ DEEPSONAR_TOOL_TIMEOUT_SEC: "180" });
+  install({ on: (name: string, fn: (event: any) => void) => { if (name === "tool_call") handlers.push(fn); } });
+  assert.equal(handlers.length, 1);
+
+  const omitted = { toolName: "bash", input: { command: "python3 -c 'while True: pass'" } as Record<string, unknown> };
+  handlers[0]!(omitted);
+  assert.equal(omitted.input.timeout, 180, "缺失 timeout 时注入平台上限");
+
+  const oversized = { toolName: "bash", input: { command: "sleep 999", timeout: 9999 } as Record<string, unknown> };
+  handlers[0]!(oversized);
+  assert.equal(oversized.input.timeout, 180, "超出平台上限时封顶");
+
+  const invalid = { toolName: "powershell", input: { command: "Start-Sleep 99", timeout: -5 } as Record<string, unknown> };
+  handlers[0]!(invalid);
+  assert.equal(invalid.input.timeout, 180, "非正数 timeout 替换为平台上限");
+
+  const tighter = { toolName: "bash", input: { command: "curl https://example.com", timeout: 30 } as Record<string, unknown> };
+  handlers[0]!(tighter);
+  assert.equal(tighter.input.timeout, 30, "更短的显式 timeout 保持不变");
+
+  const nonShell = { toolName: "read", input: { path: "/workspace/a.txt" } as Record<string, unknown> };
+  handlers[0]!(nonShell);
+  assert.equal("timeout" in nonShell.input, false, "非 shell 工具不被篡改");
+});
+
+test("every governed Agent CLI adapter consumes frozen toolTimeoutSec (DSH bash-local + Pi extension)", async () => {
+  const { PI_TOOL_TIMEOUT_ENV, PI_TOOL_TIMEOUT_PATH } = await import("./pi-tool-timeout.js");
+  const { runRealAgent } = await import("./runtime-agent.js");
+  const adapters = Object.keys(AGENT_CLI_RUNTIME_ADAPTERS).sort();
+  assert.deepEqual(adapters, ["dsh", "pi"], "新增受治理 CLI 时必须同步加入本工具超时契约回归");
+
+  const dshUploads = new Map<string, string>();
+  const dshHost = {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async () => ({
+      stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+      async *[Symbol.asyncIterator]() { yield { type: "exit" as const, exitCode: 0 }; },
+    }),
+    uploadFile: async (content: string | Buffer, destPath: string) => { dshUploads.set(destPath, String(content)); },
+    readWorkspaceFile: async () => Buffer.alloc(0),
+    writeHumanInboxFile: async () => {},
+  };
+  await AGENT_CLI_RUNTIME_ADAPTERS.dsh.materialize!({
+    host: dshHost, cwd: "/workspace", env: {}, input: "test", mcpConfigPath: "/workspace/.deepsonar/mcp.json",
+    dshProvider: { provider: "openai", model: "gpt-5", config: { providers: { openai: { api: "openai-responses", baseURL: "http://gw" } } } },
+    toolTimeoutSec: 5400,
+  });
+  const patchYaml = dshUploads.get("/workspace/.deepsonar-home/.dsh/profiles/deepsonar/cordis.patch.yml") ?? "";
+  assert.match(patchYaml, /timeoutMs: 5400000/);
+  assert.match(patchYaml, /maxTimeoutMs: 5400000/);
+
+  const piUploads = new Map<string, string>();
+  const piCommands: string[] = [];
+  const piEnvs: Array<Record<string, string> | undefined> = [];
+  const piHost = {
+    run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    runAsync: async (command: string, options?: { env?: Record<string, string> }) => {
+      piCommands.push(command);
+      piEnvs.push(options?.env);
+      return {
+        stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+        async *[Symbol.asyncIterator]() {
+          yield { type: "stdout" as const, chunk: `${JSON.stringify({ type: "agent_settled", result: "ok" })}\n` };
+          yield { type: "exit" as const, exitCode: 0 };
+        },
+      };
+    },
+    uploadFile: async (content: string | Buffer, destPath: string) => { piUploads.set(destPath, String(content)); },
+    readWorkspaceFile: async () => Buffer.alloc(0),
+    writeHumanInboxFile: async () => {},
+  };
+  await runRealAgent(piHost, { provider: "pi", env: {}, input: "hi", toolTimeoutSec: 420 });
+  assert.ok(piUploads.has(PI_TOOL_TIMEOUT_PATH), "Pi 必须上传平台内置工具超时扩展");
+  assert.equal(piEnvs[0]?.[PI_TOOL_TIMEOUT_ENV], "420");
+  assert.match(piCommands[0] ?? "", new RegExp(`-e '${PI_TOOL_TIMEOUT_PATH.replaceAll(".", "\\.")}'`));
+});

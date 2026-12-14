@@ -1,6 +1,7 @@
 import { stringify } from "yaml";
 import { DSH_PI_COMPAT_SYSTEM_PROMPT } from "./dsh-request-frame.js";
 import { DSH_REQUEST_BUDGET_PLUGIN } from "./dsh-request-budget.js";
+import { DEFAULT_TOOL_TIMEOUT_SEC } from "./pi-tool-timeout.js";
 
 export const DSH_VERSION = "0.2.2-rc.1";
 export const DSH_HOME = "/workspace/.deepsonar-home/.dsh";
@@ -20,6 +21,8 @@ export function buildDshProfilePatch(options: {
   governedRequestBudget?: boolean;
   privateCredentialPath?: string;
   credentialProvider?: string;
+  /** 平台冻结的单次命令超时（秒），映射到 bash-local 的 timeoutMs 与 maxTimeoutMs。 */
+  toolTimeoutSec?: number;
 }): string {
   const home = options.home ?? DSH_HOME;
   const rows: Plugin[] = [];
@@ -52,7 +55,12 @@ export function buildDshProfilePatch(options: {
   add("sandbox-policy", "sandbox-policy", { mode: "danger-full-access", workspaceRoot: options.cwd });
   add("subprocess", "subprocess-local");
   add("shell-env");
-  add("bash-local", "bash-local", { cwd: options.cwd, timeoutMs: 300000 });
+  const toolTimeoutSec =
+    typeof options.toolTimeoutSec === "number" && Number.isInteger(options.toolTimeoutSec) && options.toolTimeoutSec > 0
+      ? options.toolTimeoutSec
+      : DEFAULT_TOOL_TIMEOUT_SEC;
+  const toolTimeoutMs = toolTimeoutSec * 1000;
+  add("bash-local", "bash-local", { cwd: options.cwd, timeoutMs: toolTimeoutMs, maxTimeoutMs: toolTimeoutMs });
   add("fs-local", "fs-local", { cwd: options.cwd });
   // DSH 0.2.1-rc.2 起 `workingDirectory` 是独立服务（inject: fs / sessionProjections / systemPrompt），
   // 不再由旧插件顺带提供：漏声明会让 tool-bash / tool-fs / tool-skill / subagent 与
