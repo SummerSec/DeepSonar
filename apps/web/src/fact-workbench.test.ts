@@ -223,9 +223,11 @@ test("Fact 人工动作按证据信任态开放，rejected 不能直接升为 ve
 
 test("Fact 详情覆盖三段内容、关闭状态与待人工裁决", () => {
   const panel = source("FactDetailPanel.tsx");
+  const primitives = source("components/interactions/ActionPrimitives.tsx");
   assert.match(panel, /aria-label="Fact 详情"/);
   assert.match(panel, /event\.key !== "Escape"/);
-  assert.match(panel, /event\.target === event\.currentTarget && onClose\(\)/);
+  assert.match(panel, /<MotionDrawerShell[\s\S]*onClose=\{onClose\}/);
+  assert.match(primitives, /event\.target === event\.currentTarget && onClose\(\)/);
   assert.match(panel, /Fact 不存在或已从当前画布删除/);
   assert.match(panel, />详情</);
   assert.match(panel, />结构化证据</);

@@ -1,15 +1,29 @@
 /* 工作空间：内容保持实底，模糊仅用于覆盖内容的工具层。 */
 .app-frame {
   --ui-radius: 18px;
-  background: var(--bg);
+  background:
+    radial-gradient(ellipse 84% 48% at 54% -12%, rgb(var(--accent-rgb) / .18), transparent 72%),
+    radial-gradient(ellipse 52% 36% at 12% 18%, rgb(var(--accent-rgb) / .08), transparent 68%),
+    var(--bg);
   font-variant-numeric: tabular-nums;
+}
+html[data-color-scheme="light"] .app-frame {
+  background:
+    radial-gradient(ellipse 78% 40% at 56% -8%, rgb(var(--accent-rgb) / .065), transparent 70%),
+    var(--bg);
+}
+html[data-effect="weak"] .app-frame {
+  background: var(--bg);
 }
 .app-frame .app-stage, .app-frame .rail-core { background: transparent; }
 .app-frame .desktop-rail {
   padding: 0;
   border-right: 1px solid var(--line);
   border-radius: 0 !important;
-  background: linear-gradient(145deg, var(--haze), var(--panel) 56%);
+  background: linear-gradient(155deg, color-mix(in srgb, var(--haze) 82%, transparent), color-mix(in srgb, var(--panel) 88%, transparent) 54%);
+}
+html[data-color-scheme="light"] .app-frame .desktop-rail {
+  background: linear-gradient(165deg, #eaf3ff 0%, #f7faff 50%, #ffffff 100%);
 }
 .rail-core .brand-lockup, .mobile-island .brand-lockup { border: 0; margin: 0; padding-inline: 6px; gap: 11px; }
 .rail-core .brand-lockup { min-height: 78px; }
@@ -66,7 +80,8 @@
 .app-frame .command-panel :is(small, em, footer), .app-frame .command-input input::placeholder { color: var(--muted); font: 400 12px/1.5 var(--font-sans); letter-spacing: 0; }
 .app-frame .command-results button.is-active { transform: none; color: var(--text); }
 .app-frame .command-layer { overflow: auto; }
-.app-frame .task-workbench-tabs { background: var(--surface-tint-strong); }
+.app-frame .task-workbench-tabs { background: color-mix(in srgb, var(--panel) 72%, transparent); }
+html[data-color-scheme="light"] .app-frame .task-workbench-tabs { background: rgba(255, 255, 255, .9); }
 .task-workbench-tabs button[aria-selected=true], .task-workbench-tabs button[aria-selected=true] span { color: var(--accent); }
 .task-workbench-tabs button { font-size: .875rem; }
 .task-workbench-tabs button:focus-visible { outline-offset: -2px; }

@@ -72,7 +72,8 @@ import { useCursorPageLoad } from "../useCursorPageLoad";
 import { CursorPageControls } from "../components/CursorPageControls";
 import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskJobsSubTabs, WorkspaceSnapshotsPanel } from "../task-workbench/WorkspaceSnapshotsPanel";
-import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
+import { ActionButton, SmoothCollapse } from "../components/interactions/ActionPrimitives";
+import { TaskWorkbenchHeader, useTaskHeaderCollapsed } from "../task-workbench/TaskWorkbenchHeader";
 import { Activity, ActivitySearch, Clipboard, FileText, LayoutDashboard, MessagesSquare, Network, ShieldAlert } from "kubai-icons-react";
 import { TaskGroupChat } from "../task-workbench/TaskGroupChat";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
@@ -214,6 +215,7 @@ export function TaskCanvasPage() {
   const [clock, setClock] = useState(() => Date.now());
   /** 任务内容 / 审计范围：默认折叠，避免挤占画布 */
   const [scopeOpen, setScopeOpen] = useState(false);
+  const [headerCollapsed, toggleHeaderCollapsed] = useTaskHeaderCollapsed();
   const [intentTitle, setIntentTitle] = useState("");
   const [intentContent, setIntentContent] = useState("");
   const [intentDirty, setIntentDirty] = useState(false);
@@ -975,28 +977,31 @@ export function TaskCanvasPage() {
           endValue={isScheduled ? "定时等待" : lifecycleActive ? "进行中" : taskLifecycle.endedAt ? formatTime(taskLifecycle.endedAt) : "—"}
           endTitle={taskLifecycle.endedAt && !lifecycleActive ? formatTime(taskLifecycle.endedAt) : undefined}
           countsReady={Boolean(meta)}
+          onOpenStat={openOverviewStat}
+          onOpenReport={() => setTab("report")}
+          collapsed={headerCollapsed}
+          onToggleCollapsed={toggleHeaderCollapsed}
           actions={(
             <>
           {!taskArchived && (
-            <button
-              type="button"
+            <ActionButton
+              variant={executionPaused ? "primary" : "warn"}
+              size="sm"
               disabled={convBusy || executionPausing || !meta}
               onClick={() => void toggleTaskExecution()}
-              className="flex items-center gap-1.5 rounded-full bg-white/[.04] px-3 py-1.5 text-[11px] text-zinc-300 ring-1 ring-white/[.08] transition-colors hover:bg-white/[.07] hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+              icon={executionPaused ? <Play size={12} /> : <Pause size={12} />}
               title={executionPausing
                 ? `暂停中，尚有 ${meta?.execution_active_count ?? 0} 个 Job 安全收尾`
                 : executionPaused
                   ? "解除任务执行门禁；不会清除定时计划或重试失败 Job"
                   : "阻止领取新 Job；已运行 Job 会安全收尾"}
             >
-              {executionPausing ? (
-                <><Pause size={12} /> 暂停中 · {meta?.execution_active_count ?? 0} 个收尾</>
-              ) : executionPaused ? (
-                <><Play size={12} /> 开始</>
-              ) : (
-                <><Pause size={12} /> 暂停</>
-              )}
-            </button>
+              {executionPausing
+                ? `暂停中 · ${meta?.execution_active_count ?? 0} 个收尾`
+                : executionPaused
+                  ? "开始"
+                  : "暂停"}
+            </ActionButton>
           )}
           <div className="relative" ref={moreRef}>
             <button
@@ -1004,17 +1009,17 @@ export function TaskCanvasPage() {
               disabled={convBusy}
               onClick={() => setMoreOpen((v) => !v)}
               aria-label="更多"
-              className="flex size-8 items-center justify-center rounded-full text-zinc-500 ring-1 ring-white/[.06] transition-colors hover:bg-white/[.05] hover:text-zinc-300 disabled:opacity-40"
+              className="flex size-8 items-center justify-center rounded-full text-zinc-400 ring-1 ring-[var(--line)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-strong)] disabled:opacity-40"
             >
               <DotsThree size={16} weight="bold" />
             </button>
             {moreOpen && (
-              <div className="theme-drawer absolute right-0 top-full z-20 mt-1 min-w-[13rem] overflow-hidden rounded-xl py-1 shadow-xl ring-1 ring-[var(--line-strong)]">
+              <div className="theme-drawer absolute right-0 top-full z-20 mt-1 min-w-[13.5rem] overflow-hidden rounded-xl py-1 shadow-xl ring-1 ring-[var(--line-strong)]">
                 <button
                   type="button"
                   disabled={convBusy || !convergence}
                   onClick={() => runConvergence(convergence?.hub_paused ? "resume" : "pause")}
-                  className="block w-full px-3 py-2 text-left text-[12px] text-zinc-300 hover:bg-white/[.05] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="block w-full px-3 py-2 text-left text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {convergence?.hub_paused ? "继续 Hub 自动决策" : "暂停 Hub 自动决策"}
                 </button>
@@ -1029,10 +1034,27 @@ export function TaskCanvasPage() {
                         : "还没有执行记录"
                   }
                   onClick={() => void resumeSession()}
-                  className="block w-full px-3 py-2 text-left text-[12px] text-zinc-300 hover:bg-white/[.05] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="block w-full px-3 py-2 text-left text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   旧快照继续执行
                 </button>
+                <button
+                  type="button"
+                  disabled={convBusy}
+                  onClick={() => runConvergence("hub-now")}
+                  className="block w-full px-3 py-2 text-left text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)]"
+                >
+                  立即跑一轮 Hub
+                </button>
+                <button
+                  type="button"
+                  disabled={convBusy}
+                  onClick={() => runConvergence("drain")}
+                  className="block w-full px-3 py-2 text-left text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)]"
+                >
+                  清理低优先级 verify
+                </button>
+                <div className="ds-menu-divider" role="separator" />
                 <button
                   type="button"
                   disabled={convBusy || !hasActiveJob}
@@ -1042,17 +1064,9 @@ export function TaskCanvasPage() {
                       : "当前没有活动 Job"
                   }
                   onClick={() => void forceExitActive()}
-                  className="block w-full px-3 py-2 text-left text-[12px] text-red-300/90 hover:bg-red-500/[.08] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="block w-full px-3 py-2 text-left text-[12px] text-[var(--badge-failed)] hover:bg-red-500/[.08] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   强制退出活动 Job{hasActiveJob ? ` (${activeJobs.length})` : ""}
-                </button>
-                <button
-                  type="button"
-                  disabled={convBusy}
-                  onClick={() => runConvergence("hub-now")}
-                  className="block w-full px-3 py-2 text-left text-[12px] text-zinc-300 hover:bg-white/[.05]"
-                >
-                  立即跑一轮 Hub
                 </button>
                 <button
                   type="button"
@@ -1065,17 +1079,9 @@ export function TaskCanvasPage() {
                         : "清空本任务全部历史后从意图重跑"
                   }
                   onClick={() => void retryTaskHard()}
-                  className="block w-full px-3 py-2 text-left text-[12px] text-red-300/90 hover:bg-red-500/[.08] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="block w-full px-3 py-2 text-left text-[12px] text-[var(--badge-failed)] hover:bg-red-500/[.08] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   重试任务
-                </button>
-                <button
-                  type="button"
-                  disabled={convBusy}
-                  onClick={() => runConvergence("drain")}
-                  className="block w-full px-3 py-2 text-left text-[12px] text-zinc-300 hover:bg-white/[.05]"
-                >
-                  清理低优先级 verify
                 </button>
               </div>
             )}
@@ -1084,7 +1090,7 @@ export function TaskCanvasPage() {
           )}
         />
       )}
-      belowHeader={(scopeEntries.length > 0 || canEditIntent) ? (
+      belowHeader={!headerCollapsed && (scopeEntries.length > 0 || canEditIntent) ? (
         <div className="task-workbench-scope mx-3 mt-2 shrink-0 rounded-2xl bg-white/[.018] ring-1 ring-white/[.04]">
           <button
             type="button"
@@ -1110,7 +1116,7 @@ export function TaskCanvasPage() {
               className={`shrink-0 text-zinc-600 transition-transform ${scopeOpen ? "rotate-180" : ""}`}
             />
           </button>
-          {scopeOpen && (
+          <SmoothCollapse open={scopeOpen}>
             <div className="flex flex-wrap gap-2 border-t border-white/[.04] px-4 py-2.5">
               {canEditIntent ? (
                 <form
@@ -1180,7 +1186,7 @@ export function TaskCanvasPage() {
                 )
               )}
             </div>
-          )}
+          </SmoothCollapse>
         </div>
       ) : null}
       notices={(
@@ -1255,7 +1261,7 @@ export function TaskCanvasPage() {
           </div>
         )}
 
-        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} findingIdByNodeId={findingIdByNodeId} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onMessageCreated={() => flash("消息已写入投递账本")} /></div>)}
+        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 min-w-0 w-full overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} findingIdByNodeId={findingIdByNodeId} executionPaused={executionPaused} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onMessageCreated={() => flash("消息已写入投递账本")} /></div>)}
         {tab === "report" && (
           <div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}>
             <ReportPanel canvasId={canvasId} projectId={projectId} onOpenFinding={(findingId) => setQuery("finding", findingId)} />
@@ -1365,7 +1371,9 @@ export function TaskCanvasPage() {
                           </div>
                         </td>
                         <td className={`${tdCls} align-top truncate font-mono text-[12px] text-zinc-500`} title={f.location || undefined}>{f.location || "—"}</td>
-                        <td className={`${tdCls} align-top truncate font-mono text-[12px]`} title={FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status}>{FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status}</td>
+                        <td className={`${tdCls} align-top whitespace-nowrap`}>
+                          <StatusBadge status={f.verify_status} label={FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status} live={false} />
+                        </td>
                         <td className={`${tdCls} align-top whitespace-nowrap font-mono text-[12px] text-zinc-500`} title={formatTime(f.created_at)}>{relativeTime(f.created_at)}</td>
                       </tr>
                     ))}

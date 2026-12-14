@@ -41,6 +41,11 @@ import {
   compareExistingTrafficRecord,
 } from "./ingest-idempotency.js";
 import {
+  decodeTrafficCursor,
+  encodeTrafficCursor,
+  isAfterTrafficCursor,
+} from "./cursor.js";
+import {
   normalizeScopeIdList,
   resolveTrafficScope,
 } from "./scope-facets.js";
@@ -716,4 +721,226 @@ test("#1609 post-filter scan window stays newest-first across sort_dir flips (>5
   assert.equal(oldDesc.capture_state, "observed");
   assert.equal(oldAsc.capture_state, "observed");
   assert.ok(orderSqlFragments.every((frag) => frag.includes("observed_at DESC")), "post-filter DB scan must stay newest-first");
+});
+
+test("keyset cursor preserves microsecond ordering, rejects tampered/mismatched cursors, and never skips rows across inter-page mutations", async () => {
+  const idA = "11111111-1111-4111-8111-111111111111";
+  const idB = "22222222-2222-4222-8222-222222222222";
+  const cursorDesc = encodeTrafficCursor({
+    sortDir: "desc",
+    observedAtUs: "2026-12-14T10:00:00.123456Z",
+    seq: 10,
+    id: idA,
+  });
+  const decodedDesc = decodeTrafficCursor(cursorDesc, "desc");
+  assert.deepEqual(decodedDesc, {
+    sortDir: "desc",
+    observedAtUs: "2026-12-14T10:00:00.123456Z",
+    seq: 10,
+    id: idA,
+  });
+
+  // Same millisecond (123ms), smaller microsecond (123100us) is strictly after 123456us in DESC order.
+  assert.equal(
+    isAfterTrafficCursor({ observedAtUs: "2026-12-14T10:00:00.123100Z", seq: 99, id: idB }, decodedDesc),
+    true,
+  );
+  assert.equal(
+    isAfterTrafficCursor({ observedAtUs: "2026-12-14T10:00:00.123456Z", seq: 10, id: idA }, decodedDesc),
+    false,
+  );
+  // Tie-break on seq then id
+  assert.equal(
+    isAfterTrafficCursor({ observedAtUs: "2026-12-14T10:00:00.123456Z", seq: 9, id: idB }, decodedDesc),
+    true,
+  );
+  assert.equal(
+    isAfterTrafficCursor({ observedAtUs: "2026-12-14T10:00:00.123456Z", seq: 11, id: idB }, decodedDesc),
+    false,
+  );
+
+  // Strict fail-closed validation
+  assert.throws(() => decodeTrafficCursor(cursorDesc, "asc"), (err: unknown) =>
+    err instanceof InvalidTrafficFilterError && err.code === "INVALID_CURSOR",
+  );
+  assert.throws(() => decodeTrafficCursor("not-valid-base64!", "desc"), (err: unknown) =>
+    err instanceof InvalidTrafficFilterError && err.code === "INVALID_CURSOR",
+  );
+  const badDateCursor = Buffer.from(
+    JSON.stringify({ v: 1, d: "desc", t: "2026-02-31T00:00:00.000000Z", s: 1, id: idA }),
+    "utf8",
+  ).toString("base64url");
+  assert.throws(() => decodeTrafficCursor(badDateCursor, "desc"), (err: unknown) =>
+    err instanceof InvalidTrafficFilterError && err.code === "INVALID_CURSOR",
+  );
+  const extraFieldCursor = Buffer.from(
+    JSON.stringify({ v: 1, d: "desc", t: "2026-12-14T10:00:00.000000Z", s: 1, id: idA, extra: true }),
+    "utf8",
+  ).toString("base64url");
+  assert.throws(() => decodeTrafficCursor(extraFieldCursor, "desc"), (err: unknown) =>
+    err instanceof InvalidTrafficFilterError && err.code === "INVALID_CURSOR",
+  );
+
+  // Combining cursor and offset fails closed before querying DB.
+  const unusedDb = (() => {
+    throw new Error("db should not be called");
+  }) as unknown as Parameters<typeof queryTrafficEvidence>[1];
+  await assert.rejects(
+    () => queryTrafficEvidence({ cursor: cursorDesc, offset: 10 }, unusedDb),
+    (err: unknown) => err instanceof InvalidTrafficFilterError && err.code === "INVALID_CURSOR",
+  );
+
+  // Simulate a mutable backing store across cursor pages (both unfiltered SQL path and Burp post-filter path):
+  // between page 1 and page 2, delete rows from page 1 and insert a newer row at the top.
+  const projectId = "11111111-1111-4111-8111-111111111111";
+  const canvasId = "canvas-cursor";
+  const jobId = "22222222-2222-4222-8222-222222222222";
+  const attemptId = "33333333-3333-4333-8333-333333333333";
+  const makeRow = (seq: number, microsOffset: number) => {
+    const sec = String(Math.floor(microsOffset / 1_000_000)).padStart(2, "0");
+    const us = String(microsOffset % 1_000_000).padStart(6, "0");
+    const observedUs = `2026-12-14T10:00:${sec}.${us}Z`;
+    const observedMs = `${observedUs.slice(0, 23)}Z`;
+    return {
+      id: `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`,
+      project_id: projectId,
+      canvas_id: canvasId,
+      job_id: jobId,
+      attempt_id: attemptId,
+      project_name: "Cursor Project",
+      canvas_title: "Cursor Task",
+      job_type: "audit",
+      job_role_name: "audit",
+      attempt_no: 1,
+      seq,
+      agent_instance_id: "agent-1",
+      agent_role: "audit",
+      attribution_status: "verified",
+      traffic_class: "target",
+      protocol: "https",
+      capture_status: "complete",
+      visibility_reason: null,
+      method: "GET",
+      scheme: "https",
+      target_host: "target.internal",
+      target_port: 443,
+      path_query: `/item/${seq}`,
+      status_code: 200,
+      observed_proxy_entry: null,
+      observed_target_ip: "10.0.0.1",
+      observed_egress_ip: "172.16.0.2",
+      path_evidence_json: {
+        target_host: "target.internal",
+        target_port: 443,
+        dns_candidates: [],
+        configured_proxy_hops: [],
+        observed_proxy_entry: null,
+        observed_target_ip: "10.0.0.1",
+        observed_egress_ip: "172.16.0.2",
+        evidence_sources: {
+          dns_candidates: "none",
+          configured_proxy_hops: "none",
+          observed_proxy_entry: "unknown",
+          observed_target_ip: "observed",
+          observed_egress_ip: "observed",
+        },
+      },
+      dns_evidence_json: null,
+      summary_json: {},
+      blob_key: null,
+      blob_sha256: null,
+      blob_bytes: 0,
+      expires_at: "2027-01-01T00:00:00.000Z",
+      deleted_at: null,
+      deleted_by: null,
+      deletion_reason: null,
+      observed_at: observedMs,
+      _cursor_observed_at: observedUs,
+      created_at: observedMs,
+    };
+  };
+
+  // 7 records where seq 4 and 5 share the exact same millisecond (00.500xxx) with distinct microseconds.
+  let liveRows = [
+    makeRow(1, 100_000),
+    makeRow(2, 200_000),
+    makeRow(3, 300_000),
+    makeRow(4, 500_100),
+    makeRow(5, 500_456),
+    makeRow(6, 600_000),
+    makeRow(7, 700_000),
+  ];
+
+  const mutableDb = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+    const text = strings.join(" ");
+    if (text.startsWith("ORDER BY ")) return { __sqlFragment: text };
+    if (text.includes("SELECT COUNT(*)::int AS total")) {
+      return Promise.resolve([{ total: liveRows.length }]);
+    }
+    if (text.includes("FROM traffic_evidence_records r") && text.includes("COUNT(*) OVER()")) {
+      const orderFrag = values.find((v): v is { __sqlFragment: string } => Boolean(v && typeof v === "object" && "__sqlFragment" in v));
+      const isAsc = (orderFrag?.__sqlFragment ?? "").includes("observed_at ASC");
+      const limit = Number(values[values.length - 2] ?? 50);
+      const offset = Number(values[values.length - 1] ?? 0);
+      // Cursor params appear right before orderByClause: (cursorTs, isAscBool, cursorTs, cursorSeq, cursorId, isDescBool, cursorTs, cursorSeq, cursorId)
+      const orderIdx = values.indexOf(orderFrag);
+      const cursorTs = values[orderIdx - 9] as string | null;
+      const cursorSeq = values[orderIdx - 6] as number | null;
+      const cursorId = values[orderIdx - 5] as string | null;
+      const sorted = [...liveRows].sort((a, b) => {
+        const cmp = a._cursor_observed_at.localeCompare(b._cursor_observed_at)
+          || (a.seq - b.seq)
+          || a.id.localeCompare(b.id);
+        return isAsc ? cmp : -cmp;
+      });
+      const filtered = cursorTs
+        ? sorted.filter((row) => isAfterTrafficCursor(
+            { observedAtUs: row._cursor_observed_at, seq: row.seq, id: row.id },
+            { sortDir: isAsc ? "asc" : "desc", observedAtUs: cursorTs, seq: Number(cursorSeq), id: String(cursorId) },
+          ))
+        : sorted;
+      return Promise.resolve(
+        filtered.slice(offset, offset + limit).map((row) => ({ ...row, _total: liveRows.length })),
+      );
+    }
+    return Promise.resolve([]);
+  }) as unknown as Parameters<typeof queryTrafficEvidence>[1];
+
+  // Page 1 (desc, limit 3) -> [7, 6, 5]
+  const page1 = await queryTrafficEvidence({ projectId, sortDir: "desc", limit: 3 }, mutableDb);
+  assert.deepEqual(page1.items.map((i) => i.seq), [7, 6, 5]);
+  assert.equal(page1.has_more, true);
+  assert.ok(page1.next_cursor);
+  assert.equal(page1.total, 7);
+
+  // Inter-page mutation: delete seq 6 & 7 (from page 1) and insert newer seq 8 at the top!
+  liveRows = [...liveRows.filter((r) => r.seq !== 6 && r.seq !== 7), makeRow(8, 800_000)];
+
+  // Page 2 with cursor from seq 5 (same millisecond as seq 4!) must return [4, 3, 2] without skipping seq 4!
+  const page2 = await queryTrafficEvidence({ projectId, sortDir: "desc", limit: 3, cursor: page1.next_cursor! }, mutableDb);
+  assert.deepEqual(page2.items.map((i) => i.seq), [4, 3, 2]);
+  assert.equal(page2.has_more, true);
+  assert.ok(page2.next_cursor);
+  assert.equal(page2.total, 6);
+
+  // Page 3 -> [1], has_more=false, next_cursor=null
+  const page3 = await queryTrafficEvidence({ projectId, sortDir: "desc", limit: 3, cursor: page2.next_cursor! }, mutableDb);
+  assert.deepEqual(page3.items.map((i) => i.seq), [1]);
+  assert.equal(page3.has_more, false);
+  assert.equal(page3.next_cursor, null);
+  assert.equal(page3.total, 6);
+
+  // Same stability check through Burp post-filter path (q="/item/") in asc order
+  const postPage1 = await queryTrafficEvidence({ projectId, q: "/item/", searchIn: ["url"], sortDir: "asc", limit: 2 }, mutableDb);
+  assert.deepEqual(postPage1.items.map((i) => i.seq), [1, 2]);
+  assert.ok(postPage1.next_cursor);
+  // Delete seq 1 before loading page 2 -> cursor still resumes cleanly at [3, 4] without skipping seq 3
+  liveRows = liveRows.filter((r) => r.seq !== 1);
+  const postPage2 = await queryTrafficEvidence(
+    { projectId, q: "/item/", searchIn: ["url"], sortDir: "asc", limit: 2, cursor: postPage1.next_cursor! },
+    mutableDb,
+  );
+  assert.deepEqual(postPage2.items.map((i) => i.seq), [3, 4]);
+  assert.equal(postPage2.has_more, true);
+  assert.ok(postPage2.next_cursor);
 });

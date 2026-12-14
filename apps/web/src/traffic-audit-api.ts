@@ -153,6 +153,7 @@ export interface TrafficQueryResponse {
   items: TrafficEvidenceRecord[];
   total: number;
   has_more: boolean;
+  next_cursor?: string | null;
   capture_state: "observed" | "no_traffic_observed" | "not_attached" | "incomplete" | "failed";
   sessions: TrafficCaptureSessionItem[];
   facets?: TrafficQueryFacets;
@@ -227,6 +228,7 @@ export interface TrafficQueryParams {
   sort_dir?: "asc" | "desc";
   limit?: number;
   offset?: number;
+  cursor?: string;
 }
 
 export const CAPTURE_STATE_COPY: Record<
@@ -239,6 +241,170 @@ export const CAPTURE_STATE_COPY: Record<
   incomplete: { label: "采集不完整", hint: "存在截断、丢弃、重启或存储上限触发，部分原文未留存。", tone: "warn" },
   failed: { label: "采集失败", hint: "采集会话出现失败，当前记录不可视为完整流量账。", tone: "danger" },
 };
+
+export const TRAFFIC_MATCH_LOCATION_LABEL: Record<string, string> = {
+  url: "URL",
+  req_headers: "请求头",
+  req_body: "请求体",
+  resp_headers: "响应头",
+  resp_body: "响应体",
+};
+
+export const TRAFFIC_CAPTURE_STATUS_LABEL: Record<string, string> = {
+  complete: "完整",
+  truncated: "截断",
+  interrupted: "中断",
+  handshake_only: "仅握手",
+  control_frames_omitted: "略控制帧",
+  capture_failed: "采集失败",
+  plaintext_unavailable: "明文不可见",
+  expired: "已过期",
+  deleted: "已删除",
+};
+
+export const TRAFFIC_CLASS_LABEL: Record<string, string> = {
+  target: "目标流量",
+  platform_control: "平台控制",
+  model_gateway: "模型网关",
+  dns: "DNS",
+  other: "其他",
+};
+
+export const TRAFFIC_PAGE_SIZE = 50;
+
+export type TrafficPresetId = "all" | "target_errors" | "target_only" | "capture_issues";
+
+export function detectTrafficPreset(filter: Pick<TrafficExplorerFilterInput, "captureStatuses" | "trafficClasses" | "statusClasses">): TrafficPresetId {
+  if (filter.captureStatuses.length > 0 && filter.captureStatuses.includes("truncated")) return "capture_issues";
+  if (filter.trafficClasses.length === 1 && filter.trafficClasses[0] === "target" && filter.statusClasses.includes("4xx") && filter.statusClasses.includes("5xx")) return "target_errors";
+  if (filter.trafficClasses.length === 1 && filter.trafficClasses[0] === "target" && filter.statusClasses.length === 0) return "target_only";
+  return "all";
+}
+
+export function trafficStatusBadgeTone(code: number | null): string {
+  if (code === null) return "is-muted";
+  if (code >= 200 && code < 300) return "is-ok";
+  if (code >= 300 && code < 400) return "is-info";
+  if (code >= 400 && code < 500) return "is-warn";
+  return "is-danger";
+}
+
+export function preferredTrafficScrollBehavior(): ScrollBehavior {
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    return "auto";
+  }
+  return "smooth";
+}
+
+export interface TrafficExplorerFilterInput {
+  historyTab: "all" | "http" | "websocket" | "dns" | "other";
+  inScopeOnly: boolean;
+  hasParams: boolean;
+  hideStatic: boolean;
+  methods: string[];
+  statusClasses: string[];
+  mimeTypes: string[];
+  showExtensions: string;
+  hideExtensions: string;
+  q: string;
+  searchIn: string[];
+  regex: boolean;
+  caseSensitive: boolean;
+  negativeSearch: boolean;
+  protocols: string[];
+  captureStatuses: string[];
+  trafficClasses: string[];
+  targetHosts: string[];
+  targetIps: string[];
+  egressIps: string[];
+  agentInstanceIds: string[];
+  fromTime: string;
+  toTime: string;
+}
+
+export interface TrafficExplorerScopeInput {
+  projectIds: string[];
+  canvasIds: string[];
+  jobIds: string[];
+  attemptIds: string[];
+}
+
+export function buildTrafficQueryParams(input: {
+  scope: "task" | "project" | "global";
+  scopeSelection: TrafficExplorerScopeInput;
+  filter: TrafficExplorerFilterInput;
+  staticExtensionsCsv: string;
+  sortDir: "asc" | "desc";
+  limit?: number;
+  cursor?: string | null;
+}): TrafficQueryParams {
+  const { scope, scopeSelection, filter, staticExtensionsCsv, sortDir } = input;
+  const mergedHideExt = [
+    filter.hideStatic ? staticExtensionsCsv : "",
+    filter.hideExtensions.trim(),
+  ].filter(Boolean).join(",");
+  const cursor = input.cursor?.trim();
+  return {
+    history_tab: filter.historyTab !== "all" ? filter.historyTab : undefined,
+    in_scope_only: filter.inScopeOnly || undefined,
+    has_params: filter.hasParams || undefined,
+    methods: filter.methods.length ? filter.methods.join(",") : undefined,
+    status_classes: filter.statusClasses.length ? filter.statusClasses.join(",") : undefined,
+    mime_types: filter.mimeTypes.length ? filter.mimeTypes.join(",") : undefined,
+    show_extensions: filter.showExtensions.trim() || undefined,
+    hide_extensions: mergedHideExt || undefined,
+    q: filter.q.trim() || undefined,
+    search_in: filter.q.trim() ? filter.searchIn.join(",") : undefined,
+    regex: filter.q.trim() && filter.regex ? true : undefined,
+    case_sensitive: filter.q.trim() && filter.caseSensitive ? true : undefined,
+    negative_search: filter.q.trim() && filter.negativeSearch ? true : undefined,
+    protocols: filter.protocols.length ? filter.protocols.join(",") : undefined,
+    capture_statuses: filter.captureStatuses.length ? filter.captureStatuses.join(",") : undefined,
+    traffic_classes: filter.trafficClasses.length ? filter.trafficClasses.join(",") : undefined,
+    target_hosts: filter.targetHosts.length ? filter.targetHosts.join(",") : undefined,
+    target_ips: filter.targetIps.length ? filter.targetIps.join(",") : undefined,
+    egress_ips: filter.egressIps.length ? filter.egressIps.join(",") : undefined,
+    agent_instance_ids: filter.agentInstanceIds.length ? filter.agentInstanceIds.join(",") : undefined,
+    project_ids: scope === "global" && scopeSelection.projectIds.length ? scopeSelection.projectIds.join(",") : undefined,
+    canvas_ids: scope !== "task" && scopeSelection.canvasIds.length ? scopeSelection.canvasIds.join(",") : undefined,
+    job_ids: scopeSelection.jobIds.length ? scopeSelection.jobIds.join(",") : undefined,
+    attempt_ids: scopeSelection.attemptIds.length ? scopeSelection.attemptIds.join(",") : undefined,
+    from: filter.fromTime.trim() || undefined,
+    to: filter.toTime.trim() || undefined,
+    sort_dir: sortDir,
+    limit: input.limit ?? TRAFFIC_PAGE_SIZE,
+    ...(cursor ? { cursor } : {}),
+  };
+}
+
+export function mergeTrafficQueryPage(
+  previous: TrafficQueryResponse,
+  nextPage: TrafficQueryResponse,
+): TrafficQueryResponse {
+  const seen = new Set(previous.items.map((item) => item.id));
+  const mergedItems = [...previous.items];
+  for (const item of nextPage.items) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      mergedItems.push(item);
+    }
+  }
+  const nextCursor = nextPage.items.length > 0 && nextPage.has_more && nextPage.next_cursor
+    ? nextPage.next_cursor
+    : null;
+  const total = nextPage.items.length === 0 && nextPage.total === 0 && previous.items.length > 0
+    ? previous.total
+    : nextPage.total;
+  return {
+    ...nextPage,
+    items: mergedItems,
+    total,
+    has_more: Boolean(nextCursor),
+    next_cursor: nextCursor,
+    facets: nextPage.facets ?? previous.facets,
+    search_window: nextPage.search_window ?? previous.search_window,
+  };
+}
 
 export function buildTrafficEvidenceTaskLink(projectId: string, canvasId: string, evidenceId: string): string {
   const qs = new URLSearchParams({ tab: "traffic", evidence: evidenceId });

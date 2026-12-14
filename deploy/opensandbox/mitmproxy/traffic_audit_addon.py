@@ -50,6 +50,102 @@ def sanitize_headers(headers: list[tuple[str, str]], _traffic_class: str) -> lis
     return [[k, v] for k, v in headers]
 
 
+_PLATFORM_CREDENTIAL_REDACTION = "[REDACTED_PLATFORM_CREDENTIAL]"
+_PLATFORM_CREDENTIAL_REDACTION_BYTES = _PLATFORM_CREDENTIAL_REDACTION.encode("ascii")
+_PLATFORM_CREDENTIAL_HEADERS = frozenset({
+    "x-deepsonar-bridge-token",
+    "x-deepsonar-job-token",
+    "x-deepsonar-control-token",
+    "x-deepsonar-ingest-token",
+    "x-deepsonar-gateway-token",
+    "x-deepsonar-token",
+    "x-deepsonar-api-key",
+})
+_PLATFORM_CREDENTIAL_PATTERNS_TEXT = (
+    re.compile(r"(?<![A-Za-z0-9_-])deepsonar_[a-z0-9]+_[0-9a-f]{8}_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])deepsonar_user_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])deepsonarjob_[0-9a-f]{8}_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])ds_ta_[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])ds_(?:job|gw|ctl|tok|api)_[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"),
+)
+_PLATFORM_CREDENTIAL_PATTERNS_BYTES = tuple(
+    re.compile(pattern.pattern.encode("ascii")) for pattern in _PLATFORM_CREDENTIAL_PATTERNS_TEXT
+)
+
+
+def _secret_variants(extra_secrets: frozenset[str] | tuple[str, ...]) -> list[str]:
+    variants: list[str] = []
+    seen: set[str] = set()
+    for secret in extra_secrets:
+        s = (secret or "").strip()
+        if len(s) < 6:
+            continue
+        for cand in (s, urllib.parse.quote(s, safe=""), urllib.parse.quote_plus(s)):
+            if cand and cand not in seen:
+                seen.add(cand)
+                variants.append(cand)
+    variants.sort(key=len, reverse=True)
+    return variants
+
+
+def scrub_platform_credentials_text(
+    text: str,
+    extra_secrets: frozenset[str] | tuple[str, ...] = (),
+) -> tuple[str, bool]:
+    if not text:
+        return text, False
+    out = text
+    for variant in _secret_variants(extra_secrets):
+        if variant in out:
+            out = out.replace(variant, _PLATFORM_CREDENTIAL_REDACTION)
+    for pattern in _PLATFORM_CREDENTIAL_PATTERNS_TEXT:
+        out = pattern.sub(_PLATFORM_CREDENTIAL_REDACTION, out)
+    return out, out != text
+
+
+def scrub_platform_credentials_bytes(
+    raw: bytes,
+    extra_secrets: frozenset[str] | tuple[str, ...] = (),
+) -> tuple[bytes, bool]:
+    if not raw:
+        return raw, False
+    out = raw
+    for variant in _secret_variants(extra_secrets):
+        vb = variant.encode("utf-8", errors="ignore")
+        if vb and vb in out:
+            out = out.replace(vb, _PLATFORM_CREDENTIAL_REDACTION_BYTES)
+    for pattern in _PLATFORM_CREDENTIAL_PATTERNS_BYTES:
+        out = pattern.sub(_PLATFORM_CREDENTIAL_REDACTION_BYTES, out)
+    return out, out != raw
+
+
+def scrub_platform_credentials_from_request(
+    *,
+    url: str,
+    path: str,
+    headers: list[tuple[str, str]],
+    body: bytes,
+    extra_secrets: frozenset[str] | tuple[str, ...] = (),
+) -> tuple[str, str, list[tuple[str, str]], bytes, bool]:
+    scrubbed_url, url_hit = scrub_platform_credentials_text(url, extra_secrets)
+    scrubbed_path, path_hit = scrub_platform_credentials_text(path, extra_secrets)
+    scrubbed_headers: list[tuple[str, str]] = []
+    header_hit = False
+    for k, v in headers:
+        if k.strip().lower() in _PLATFORM_CREDENTIAL_HEADERS:
+            scrubbed_headers.append((k, _PLATFORM_CREDENTIAL_REDACTION))
+            header_hit = True
+            continue
+        clean_v, hit = scrub_platform_credentials_text(v, extra_secrets)
+        if hit:
+            header_hit = True
+        scrubbed_headers.append((k, clean_v))
+    scrubbed_body, body_hit = scrub_platform_credentials_bytes(body, extra_secrets)
+    return scrubbed_url, scrubbed_path, scrubbed_headers, scrubbed_body, (
+        url_hit or path_hit or header_hit or body_hit
+    )
+
+
 _TLS_VERSIONS = {
     "TLS1.2": "TLS1_2",
     "TLS1_2": "TLS1_2",
@@ -1241,6 +1337,7 @@ class DeepSonarTrafficAuditAddon:
         ingest_url: str | None = None,
         ingest_token: str | None = None,
         ingest_config_path: str | None = None,
+        allow_tls_decryption: bool | None = None,
         shipper_max_queue: int = _SHIPPER_MAX_QUEUE,
         shipper_max_batch_bytes: int = _SHIPPER_MAX_BATCH_BYTES,
         shipper_max_record_bytes: int = _SHIPPER_MAX_RECORD_BYTES,
@@ -1278,6 +1375,25 @@ class DeepSonarTrafficAuditAddon:
             or bool(resolved_cfg_path)
             or transparent_enabled
         )
+        # Fail closed: OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT only indicates the proxy is running.
+        # TLS-failure decrypted request payload archival requires explicit per-Attempt authorization
+        # via allow_tls_decryption=True or a valid sidecar ingest.json with boolean allow_tls_decryption=true.
+        self._explicit_tls_decryption_arg = allow_tls_decryption
+        self._tls_decryption_authorized = (
+            bool(allow_tls_decryption) if allow_tls_decryption is not None else False
+        )
+        initial_secrets = {
+            s.strip()
+            for s in (
+                resolved_ingest_token,
+                os.environ.get("DEEPSONAR_CONTROL_TOKEN"),
+                os.environ.get("DEEPSONAR_GATEWAY_TOKEN"),
+            )
+            if isinstance(s, str) and s.strip()
+        }
+        self._known_platform_secrets: frozenset[str] = frozenset(initial_secrets)
+        if resolved_cfg_path:
+            self._try_load_initial_sidecar_config(resolved_cfg_path)
         self.output_dir = Path(output_dir or env_out_dir or "/tmp/deepsonar-traffic-audit")
         if self._capture_enabled:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1334,6 +1450,22 @@ class DeepSonarTrafficAuditAddon:
             )
             self._shipper.start()
 
+    def _try_load_initial_sidecar_config(self, cfg_path: str) -> None:
+        try:
+            path = Path(cfg_path)
+            if not path.is_file():
+                return
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        url = str(data.get("ingest_url") or "").strip()
+        token = str(data.get("ingest_token") or "").strip()
+        if not url or not token:
+            return
+        self._apply_sidecar_config(data)
+
     def _apply_sidecar_config(self, cfg: dict[str, Any]) -> None:
         if cfg.get("job_id"):
             self.job_id = str(cfg["job_id"])
@@ -1343,6 +1475,13 @@ class DeepSonarTrafficAuditAddon:
             self.agent_instance_id = str(cfg["agent_instance_id"]) or None
         if cfg.get("agent_role"):
             self.agent_role = str(cfg["agent_role"])
+        if self._explicit_tls_decryption_arg is None:
+            self._tls_decryption_authorized = cfg.get("allow_tls_decryption") is True
+        elif isinstance(cfg.get("allow_tls_decryption"), bool):
+            self._tls_decryption_authorized = bool(cfg["allow_tls_decryption"])
+        token = cfg.get("ingest_token")
+        if isinstance(token, str) and token.strip():
+            self._known_platform_secrets = self._known_platform_secrets | {token.strip()}
         raw_max = cfg.get("max_bytes")
         if isinstance(raw_max, int) and raw_max >= 1024:
             self.max_bytes = raw_max
@@ -1352,6 +1491,13 @@ class DeepSonarTrafficAuditAddon:
                 s = str(h).strip().lower()
                 if s:
                     self.control_hosts.add(s)
+
+    def _can_retain_tls_failure_request_payload(self, traffic_class: str) -> bool:
+        return (
+            self._capture_enabled
+            and self._tls_decryption_authorized
+            and traffic_class == "target"
+        )
 
     def _is_internal_ingest_request(self, req: Any) -> bool:
         path = str(getattr(req, "path", "") or "")
@@ -1568,6 +1714,8 @@ class DeepSonarTrafficAuditAddon:
         segment_index: int | None = None,
         segment_final: bool = True,
         stream_id: str | None = None,
+        capture_status_override: str | None = None,
+        scrub_platform_credentials: bool = False,
     ) -> dict[str, Any] | None:
         if not self._capture_enabled:
             return None
@@ -1636,7 +1784,7 @@ class DeepSonarTrafficAuditAddon:
         capture_status = "complete"
         visibility_reason = "stream_segment" if is_intermediate_segment else None
         if error_override is not None:
-            capture_status = "interrupted"
+            capture_status = capture_status_override or "interrupted"
             visibility_reason = error_override
         elif not is_intermediate_segment and stream_err:
             capture_status = "interrupted"
@@ -1662,6 +1810,20 @@ class DeepSonarTrafficAuditAddon:
                 resp_raw = b""
             else:
                 resp_raw = (getattr(resp, "raw_content", b"") or b"") if resp is not None else b""
+
+        if scrub_platform_credentials:
+            req_url, req_path, req_headers, req_raw, _ = scrub_platform_credentials_from_request(
+                url=req_url,
+                path=req_path,
+                headers=req_headers,
+                body=req_raw,
+                extra_secrets=self._known_platform_secrets,
+            )
+            if visibility_reason:
+                visibility_reason, _ = scrub_platform_credentials_text(
+                    visibility_reason,
+                    self._known_platform_secrets,
+                )
 
         payload = {
             "kind": "dns" if is_doh else protocol,
@@ -1736,7 +1898,7 @@ class DeepSonarTrafficAuditAddon:
             "summary": {
                 "request_bytes": len(req_raw),
                 "response_bytes": len(resp_raw),
-                "platform_credentials_scrubbed": False,
+                "platform_credentials_scrubbed": bool(scrub_platform_credentials),
                 "tls_profile": meta.get("deepsonar_tls_profile"),
                 "streaming": bool(meta.get("deepsonar_streaming")),
                 **({"truncated": True} if meta.get("deepsonar_stream_truncated") or truncated else {}),
@@ -1770,31 +1932,52 @@ class DeepSonarTrafficAuditAddon:
         meta = _flow_meta(flow)
         meta["deepsonar_recorded"] = True
         reason_prefix, capture_status = classify_tls_failure(exc)
+        raw_reason = f"{reason_prefix}:{exc}"
+        reason, _ = scrub_platform_credentials_text(raw_reason, self._known_platform_secrets)
         if reason_prefix in ("tls_verify_failed", "tls_handshake_failed", "tls_handshake_timeout"):
-            scheme = str(getattr(req, "scheme", "https") or "https").lower()
-            rec = self._base_record(
-                traffic_class=traffic_class,
-                protocol="https" if scheme == "https" else "http",
-                capture_status=capture_status,
-                target_host=host,
-                target_port=getattr(req, "port", None),
-                visibility_reason=f"{reason_prefix}:{exc}",
-                observed_proxy_entry=os.environ.get("OPENSANDBOX_EGRESS_UPSTREAM_PROXY") or "mitmproxy:18081",
-            )
-            rec.update({
-                "method": getattr(req, "method", None),
-                "scheme": scheme,
-                "path_query": getattr(req, "path", "/"),
-            })
-            self._append_record(rec)
+            if self._can_retain_tls_failure_request_payload(traffic_class):
+                # Persist the already-decrypted target request (response=None) only when capture and
+                # TLS decryption are explicitly authorized, after scrubbing any platform credentials.
+                self.record_http_flow(
+                    flow,
+                    error_override=reason,
+                    capture_status_override=capture_status,
+                    scrub_platform_credentials=True,
+                )
+            else:
+                scheme = str(getattr(req, "scheme", "https") or "https").lower()
+                raw_path = str(getattr(req, "path", "/") or "/")
+                clean_path, _ = scrub_platform_credentials_text(raw_path, self._known_platform_secrets)
+                rec = self._base_record(
+                    traffic_class=traffic_class,
+                    protocol="https" if scheme == "https" else "http",
+                    capture_status=capture_status,
+                    target_host=host,
+                    target_port=getattr(req, "port", None),
+                    visibility_reason=reason,
+                    observed_proxy_entry=os.environ.get("OPENSANDBOX_EGRESS_UPSTREAM_PROXY") or "mitmproxy:18081",
+                )
+                rec.update({
+                    "method": getattr(req, "method", None),
+                    "scheme": scheme,
+                    "path_query": clean_path,
+                    "summary": {
+                        "platform_credentials_scrubbed": True,
+                        "tls_profile": meta.get("deepsonar_tls_profile"),
+                    },
+                })
+                self._append_record(rec)
         else:
-            reason = f"upstream_error:{exc}"
             try:
                 flow_mod = __import__("mitmproxy.flow", fromlist=["Error"])
                 flow.error = flow_mod.Error(reason)
             except Exception:
                 pass
-            self.record_http_flow(flow, error_override=reason)
+            self.record_http_flow(
+                flow,
+                error_override=reason,
+                scrub_platform_credentials=True,
+            )
         if hasattr(flow, "kill"):
             flow.kill()
 

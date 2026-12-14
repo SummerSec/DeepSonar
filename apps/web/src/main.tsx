@@ -16,6 +16,7 @@ import "./provider-settings.css";
 import "./forms-settings.css";
 import "./traffic-audit.css";
 import "./interactions.css";
+import "./ux-hierarchy.css";
 
 applyEffect(readEffect());
 installTouchLight();

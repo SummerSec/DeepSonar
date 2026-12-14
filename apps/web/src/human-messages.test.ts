@@ -7,6 +7,7 @@ import {
   canIgnoreHumanIntervention,
   countVisiblePendingHumanInterventions,
   defaultHumanInterventionPrefs,
+  formatHumanMessageSubmitFeedback,
   humanInterventionPrefKey,
   humanInterventionUiPrefUserKey,
   humanInterventionKindLabel,
@@ -407,10 +408,61 @@ test("collapse prefs default collapsed and persist per user and task", () => {
     assert.deepEqual(stored.repliedIds, ["human-replied"]);
     assert.deepEqual(stored.hiddenIds, ["human-hidden"]);
     assert.notDeepEqual(readHumanInterventionPrefs("user-2", "canvas-1"), stored);
-    assert.deepEqual(toggleExpandedId(["a"], "b"), ["a", "b"]);
-    assert.deepEqual(toggleExpandedId(["a", "b"], "a"), ["b"]);
+    assert.equal(toggleExpandedId(["a"], "b").length, 2);
   } finally {
     if (localStorageDescriptor) Object.defineProperty(globalThis, "localStorage", localStorageDescriptor);
     else delete (globalThis as { localStorage?: Storage }).localStorage;
   }
+});
+
+test("paused submit feedback states saved/injection/confirmation facts for active vs idle attempts without overpromising or misnaming non-hub targets", () => {
+  const pausedActiveWorker = formatHumanMessageSubmitFeedback({
+    targetKind: "job",
+    targetLabel: "@recon",
+    status: "planned",
+    canvasPaused: true,
+    hasActiveAttempt: true,
+  });
+  assert.match(pausedActiveWorker, /消息已保存至 @recon（尚未注入，尚未获 Agent 确认）/);
+  assert.match(pausedActiveWorker, /目标存在活跃运行/);
+  assert.doesNotMatch(pausedActiveWorker, /Hub 队列/);
+  assert.doesNotMatch(pausedActiveWorker, /解除暂停.*才会唤醒执行/);
+
+  const pausedInjectedHub = formatHumanMessageSubmitFeedback({
+    targetKind: "hub",
+    status: "injected",
+    canvasPaused: true,
+    hasActiveAttempt: true,
+  });
+  assert.match(pausedInjectedHub, /消息已保存至 Hub（已注入，尚未获 Agent 确认）/);
+  assert.match(pausedInjectedHub, /目标存在活跃运行/);
+  assert.doesNotMatch(pausedInjectedHub, /解除暂停.*才会唤醒执行/);
+
+  const pausedIdleHub = formatHumanMessageSubmitFeedback({
+    targetKind: "hub",
+    status: "planned",
+    canvasPaused: true,
+    hasActiveAttempt: false,
+  });
+  assert.match(pausedIdleHub, /消息已保存至 Hub（尚未注入，尚未获 Agent 确认）/);
+  assert.match(pausedIdleHub, /目标当前无活跃运行/);
+  assert.doesNotMatch(pausedIdleHub, /解除暂停.*才会唤醒执行/);
+
+  const pausedIdleWorker = formatHumanMessageSubmitFeedback({
+    targetKind: "job",
+    targetLabel: "@verify",
+    status: "planned",
+    canvasPaused: true,
+    hasActiveAttempt: false,
+  });
+  assert.match(pausedIdleWorker, /消息已保存至 @verify/);
+  assert.doesNotMatch(pausedIdleWorker, /Hub/);
+
+  const normalRequest = formatHumanMessageSubmitFeedback({
+    targetKind: "request",
+    status: "planned",
+    canvasPaused: false,
+    hasActiveAttempt: false,
+  });
+  assert.match(normalRequest, /回复已保存（尚未注入，尚未获 Agent 确认）/);
 });

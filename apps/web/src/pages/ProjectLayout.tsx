@@ -12,6 +12,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useMatch, useParams } from "react-router-dom";
 import { api, type Project } from "../api";
+import { SlidingTabPill } from "../components/interactions/ActionPrimitives";
 
 type TabIcon = KubaiIconComponent;
 
@@ -97,15 +98,22 @@ export function ProjectLayout() {
                   key={t.to}
                   to={`/projects/${projectId}/${t.to}`}
                   className={({ isActive }) =>
-                    `inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[11px] transition-colors ${
+                    `relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[11px] transition-colors ${
                       isActive
-                        ? "theme-chip text-zinc-100"
-                        : "text-zinc-600 hover:bg-white/[.04] hover:text-zinc-300"
+                        ? "text-[var(--text-strong)]"
+                        : "text-zinc-500 hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
                     }`
                   }
                 >
-                  <t.icon size={15} trigger="auto" />
-                  {t.label}
+                  {({ isActive }) => (
+                    <>
+                      {isActive && <SlidingTabPill layoutId="project-section-selection" />}
+                      <span className="relative z-[1] inline-flex items-center gap-1.5">
+                        <t.icon size={15} trigger="auto" />
+                        {t.label}
+                      </span>
+                    </>
+                  )}
                 </NavLink>
               ))}
             </nav>

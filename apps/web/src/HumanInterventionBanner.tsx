@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { CaretDown, CaretRight, Eye, EyeSlash, HandPalm, PaperPlaneTilt, Prohibit } from "@phosphor-icons/react";
+import { ActionButton, SemanticChip, SmoothCollapse } from "./components/interactions/ActionPrimitives";
+import { UndoBar } from "./components/interactions/UndoBar";
 import type { HumanInterventionItem, HumanInterventionPrefs } from "./human-messages";
 import {
   countVisiblePendingHumanInterventions,
@@ -9,7 +11,6 @@ import {
   visibleHumanInterventions,
 } from "./human-messages";
 import { HumanRequestDetails } from "./HumanRequestDetails";
-import { UndoBar } from "./components/interactions/UndoBar";
 
 export function HumanInterventionBanner({
   items,
@@ -61,7 +62,7 @@ export function HumanInterventionBanner({
   return (
     <section
       className={`relative z-20 mx-3 mb-2 rounded-2xl px-3 sm:px-4 ${
-        needsAttention ? "bg-amber-400/[.06] py-2 ring-1 ring-amber-300/20" : "bg-white/[.015] py-1 ring-1 ring-[var(--line)]"
+        needsAttention ? "bg-amber-400/[.06] py-2 ring-1 ring-amber-300/20" : "bg-white/[.015] py-1.5 ring-1 ring-[var(--line)]"
       }`}
       aria-label="人工介入"
     >
@@ -72,88 +73,122 @@ export function HumanInterventionBanner({
           aria-expanded={!collapsed}
           onClick={toggleCollapsed}
         >
-          {prefs.bannerCollapsed ? <CaretRight size={12} className="text-amber-300" /> : <CaretDown size={12} className="text-amber-300" />}
-          <HandPalm size={14} className={needsAttention ? "text-amber-300" : "text-zinc-600"} />
-          <h2 className={`text-[12px] font-medium ${needsAttention ? "text-zinc-300" : "text-zinc-500"}`}>人工介入</h2>
+          {collapsed
+            ? <CaretRight size={12} className={needsAttention ? "text-[var(--badge-warn)]" : "text-[var(--text-muted)]"} />
+            : <CaretDown size={12} className={needsAttention ? "text-[var(--badge-warn)]" : "text-[var(--text-muted)]"} />}
+          <HandPalm size={14} className={needsAttention ? "text-[var(--badge-warn)]" : "text-zinc-500"} />
+          <h2 className={`text-[12px] font-semibold ${needsAttention ? "text-[var(--text-strong)]" : "text-zinc-500"}`}>人工介入</h2>
         </button>
-        <span className="font-mono text-[9px] text-zinc-600">
-          {pendingCount} 条待处理{undisplayedPendingCount > 0 ? ` · 另有 ${undisplayedPendingCount} 条待处理未展示` : hiddenCount > 0 ? ` · 已隐藏 ${hiddenCount} 条历史` : items.length > pendingCount ? ` · 共 ${items.length} 条` : ""}
-        </span>
-        <button
-          type="button"
-          className="ml-auto font-mono text-[10px] text-zinc-500 hover:text-zinc-300"
+        <SemanticChip
+          tone={needsAttention ? "warn" : "neutral"}
+          dot={needsAttention}
+          live={needsAttention}
+          compact
+          value={`${pendingCount} 条待处理`}
+        />
+        {(undisplayedPendingCount > 0 || hiddenCount > 0 || items.length > pendingCount) && (
+          <span className="font-mono text-[10px] text-zinc-500">
+            {undisplayedPendingCount > 0
+              ? `另有 ${undisplayedPendingCount} 条待处理未展示`
+              : hiddenCount > 0
+                ? `已隐藏 ${hiddenCount} 条历史`
+                : `共 ${items.length} 条`}
+          </span>
+        )}
+        <ActionButton
+          variant="ghost"
+          size="xs"
+          className="ml-auto font-mono"
           aria-pressed={prefs.hideProcessed}
           onClick={() => onPrefsChange({ ...prefs, hideProcessed: !prefs.hideProcessed })}
         >
           {prefs.hideProcessed ? "显示历史" : "隐藏已处理"}
-        </button>
+        </ActionButton>
       </div>
-      {!collapsed && (
-        <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
+      <SmoothCollapse open={!collapsed}>
+        <div className="mt-2.5 flex gap-2.5 overflow-x-auto pb-1">
           {visible.length === 0 ? (
-            <p className="px-1 py-2 font-mono text-[10px] text-zinc-600">介入项已隐藏，可显示历史恢复查看。</p>
+            <p className="px-1 py-2 font-mono text-[11px] text-zinc-500">介入项已隐藏，可显示历史恢复查看。</p>
           ) : visible.map((item) => {
             const expanded = prefs.expandedIds.includes(item.node.id);
             const hasReplied = replied.has(item.node.id);
             const isHidden = hidden.has(item.node.id);
+            const canReply = item.detailStatus === "loaded" && item.detailVersionMatches === true;
             return (
-              <div key={item.node.id} className="theme-surface flex min-w-[260px] max-w-[420px] flex-1 items-start gap-3 rounded-lg px-3 py-2 ring-1">
-                <div className="min-w-0 flex-1">
+              <div
+                key={item.node.id}
+                className={`theme-surface flex min-w-[290px] max-w-[460px] flex-1 flex-col gap-2.5 rounded-xl px-3.5 py-2.5 ring-1 ${
+                  item.pending ? "border-l-[3px] border-l-[var(--badge-warn)]" : ""
+                }`}
+              >
+                <div className="min-w-0">
                   <button
                     type="button"
-                    className="flex w-full items-start gap-1 text-left"
+                    className="flex w-full items-start gap-1.5 text-left"
                     aria-expanded={expanded}
                     onClick={() => onPrefsChange({ ...prefs, expandedIds: toggleExpandedId(prefs.expandedIds, item.node.id) })}
                   >
-                    {expanded ? <CaretDown size={11} className="mt-0.5 shrink-0 text-zinc-500" /> : <CaretRight size={11} className="mt-0.5 shrink-0 text-zinc-500" />}
-                    <span className="min-w-0">
-                      <span className="block text-[12px] text-zinc-300">{humanInterventionKindLabel(item.node)} · 查看请求</span>
+                    {expanded ? <CaretDown size={12} className="mt-0.5 shrink-0 text-zinc-500" /> : <CaretRight size={12} className="mt-0.5 shrink-0 text-zinc-500" />}
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[12px] font-medium text-[var(--text-strong)]">{humanInterventionKindLabel(item.node)} · 查看请求</span>
+                        {hasReplied && <SemanticChip tone="running" compact value="已发送消息" />}
+                        {!item.pending && !hasReplied && (
+                          <SemanticChip tone="neutral" compact value={item.node.status === "ignored" ? "已忽略" : "已处理"} />
+                        )}
+                      </span>
                       {item.detailStatus === "loading" && <span className="mt-1 block text-[10px] text-zinc-500">正在读取完整请求内容…</span>}
-                      {item.detailStatus === "loaded" && item.detailVersionMatches === false && <span className="mt-1 block text-[10px] text-amber-300">请求已更新，正在等画布同步最新状态。</span>}
+                      {item.detailStatus === "loaded" && item.detailVersionMatches === false && <span className="mt-1 block text-[10px] text-[var(--badge-warn)]">请求已更新，正在等画布同步最新状态。</span>}
                     </span>
                   </button>
                   {item.detailStatus === "error" && (
-                    <p role="alert" className="mt-1 text-[10px] text-amber-300">
+                    <p role="alert" className="mt-1.5 text-[11px] text-[var(--badge-warn)]">
                       完整请求读取失败；当前仅显示 500 字摘要。{" "}
                       <button type="button" className="underline underline-offset-2" onClick={() => onRetryDetail?.(item)}>重试</button>
                     </p>
                   )}
-                  {expanded && <HumanRequestDetails
-                    reason={item.reason}
-                    guidance={item.guidance ?? null}
-                    guidanceStatus={item.guidanceStatus ?? "loading"}
-                    detailStatus={item.detailStatus ?? "loading"}
-                    detailVersionMatches={item.detailVersionMatches === true}
-                    detailError={item.detailError}
-                    subjectKind={humanInterventionSubjectKind(item.node)}
-                    onRetry={() => onRetryDetail?.(item)}
-                  />}
+                  <SmoothCollapse open={expanded}>
+                    <div className="mt-1.5">
+                      <HumanRequestDetails
+                        reason={item.reason}
+                        guidance={item.guidance ?? null}
+                        guidanceStatus={item.guidanceStatus ?? "loading"}
+                        detailStatus={item.detailStatus ?? "loading"}
+                        detailVersionMatches={item.detailVersionMatches === true}
+                        detailError={item.detailError}
+                        subjectKind={humanInterventionSubjectKind(item.node)}
+                        onRetry={() => onRetryDetail?.(item)}
+                      />
+                    </div>
+                  </SmoothCollapse>
                 </div>
-                <div className="flex shrink-0 flex-col gap-1">
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line)] pt-2">
                   {item.pending && item.jobId && (
-                    <button
-                      type="button"
-                      disabled={item.detailStatus !== "loaded" || item.detailVersionMatches !== true}
+                    <ActionButton
+                      variant="warn"
+                      size="xs"
+                      disabled={!canReply}
                       onClick={() => onReply(item)}
-                      className="inline-flex items-center gap-1 font-mono text-[10px] text-amber-300 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
+                      icon={<PaperPlaneTilt size={12} />}
                     >
-                      <PaperPlaneTilt size={12} /> {item.detailStatus === "loaded" && item.detailVersionMatches ? "回复" : "读取完整内容后回复"}
-                    </button>
+                      {canReply ? "回复" : "读取完整内容后回复"}
+                    </ActionButton>
                   )}
                   {item.pending && item.jobId && (
-                    <button
-                      type="button"
-                      disabled={ignoreBusyId === item.node.id}
+                    <ActionButton
+                      variant="secondary"
+                      size="xs"
+                      busy={ignoreBusyId === item.node.id}
+                      busyLabel="忽略中…"
                       onClick={() => onIgnore(item)}
-                      className="inline-flex items-center gap-1 font-mono text-[10px] text-zinc-500 hover:text-zinc-300 disabled:opacity-50"
+                      icon={<Prohibit size={12} />}
                     >
-                      <Prohibit size={12} /> {ignoreBusyId === item.node.id ? "忽略中…" : "忽略"}
-                    </button>
+                      忽略
+                    </ActionButton>
                   )}
-                  {hasReplied && <span className="font-mono text-[10px] text-zinc-600">已发送消息</span>}
-                  {!item.pending && !hasReplied && <span className="font-mono text-[10px] text-zinc-600">{item.node.status === "ignored" ? "已忽略" : "已处理"}</span>}
-                  <button
-                    type="button"
+                  <ActionButton
+                    variant="ghost"
+                    size="xs"
                     onClick={() => {
                       const nextPrefs: HumanInterventionPrefs = {
                         ...prefs,
@@ -165,19 +200,28 @@ export function HumanInterventionBanner({
                       if (!isHidden) setUndoPrefs({ prev: prefs, label: "已隐藏该条介入记录" });
                       onPrefsChange(nextPrefs);
                     }}
-                    className="inline-flex items-center gap-1 font-mono text-[10px] text-zinc-500 hover:text-zinc-300"
+                    icon={isHidden ? <Eye size={12} /> : <EyeSlash size={12} />}
                   >
-                    {isHidden ? <Eye size={12} /> : <EyeSlash size={12} />}
                     {isHidden ? "取消隐藏" : "隐藏"}
-                  </button>
-                  {item.findingId && <button type="button" onClick={() => onOpenFinding(item.findingId!)} className="font-mono text-[10px] text-acc-400 hover:text-acc-300">Finding</button>}
-                  {item.jobId && <button type="button" onClick={() => onOpenJob(item.jobId!)} className="font-mono text-[10px] text-acc-400 hover:text-acc-300">Job</button>}
+                  </ActionButton>
+                  <div className="ml-auto flex items-center gap-1">
+                    {item.findingId && (
+                      <ActionButton variant="ghost" size="xs" className="font-mono text-[var(--accent)]" onClick={() => onOpenFinding(item.findingId!)}>
+                        Finding
+                      </ActionButton>
+                    )}
+                    {item.jobId && (
+                      <ActionButton variant="ghost" size="xs" className="font-mono text-[var(--accent)]" onClick={() => onOpenJob(item.jobId!)}>
+                        Job
+                      </ActionButton>
+                    )}
+                  </div>
                 </div>
               </div>
             );
           })}
         </div>
-      )}
+      </SmoothCollapse>
       <UndoBar
         open={undoPrefs !== null}
         message={undoPrefs?.label ?? ""}

@@ -5,10 +5,10 @@ import { TaskNetworkEditor } from "../components/TaskNetworkEditor";
 import { SnapshotConfigurationNotice } from "../components/SnapshotConfigurationNotice";
 import { parseTaskContractDraft, taskFeedbackItems, type TaskContractFeedback } from "../task-contract-editor";
 import { ApiRequestError } from "../login-error";
-import { AirplaneTakeoff, Archive, ArrowClockwise, ArrowUpRight, CaretRight, GitMerge, Pause, Play, Plus, Trash, WarningCircle, X } from "@phosphor-icons/react";
+import { CaretRight, GitMerge, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, type EffectiveFindingProtocol, type FindingProtocolConfig, type FindingSummary, type Project } from "../api";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { api, type CanvasSummary, type EffectiveFindingProtocol, type FindingProtocolConfig, type FindingSummary, type Project } from "../api";
 import { useTaskCanvasList } from "./useTaskCanvasList";
 import { useOperationFeedback } from "../use-operation-feedback";
 import { FeedbackNotice } from "../FeedbackNotice";
@@ -16,13 +16,13 @@ import { DatetimeLocalPicker } from "../DatetimeLocalPicker";
 import { FindingProtocolEditor } from "../FindingProtocolEditor";
 import { SearchableMultiSelect } from "../SearchableSelect";
 import { useConfirmDialog } from "../components/ConfirmDialog";
-import { targetLine } from "../TaskList";
-import { ACTIVE_TASK_JOB_STATUSES, deriveTaskLifecycle, readScheduledStartAt } from "../task-lifecycle";
+import { deriveTaskLifecycle, readScheduledStartAt } from "../task-lifecycle";
 import { formatBeijingTime, nextBeijing8amLocalValue, parseDatetimeLocalToIso, scheduleTimeIssue } from "../task-schedule";
 import { SEED_SEVERITY_OPTIONS, composeRetryErrorMessage, COMPOSE_SEED_VERIFY_OPTIONS, filterComposeSeedCandidates, MAX_COMPOSE_SEEDS, parseComposeSeedQuery } from "../composeTaskModel";
 import { useTaskRetry } from "../use-task-retry";
-import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge, formatDate, formatElapsed, formatTime, relativeTime } from "../ui";
+import { DISPOSITION_OPTIONS, EmptyState, FilterSelect, PageHeader, PageSkeleton, PrimaryButton, SecondaryButton, SeverityBadge } from "../ui";
 import { TaskEnvironmentFields } from "./TaskEnvironmentFields.js";
+import { TaskListCard } from "./TaskListCard";
 import { useProjectDefault } from "./use-project-default.js";
 
 type Filter = "" | "active" | "findings" | "archived" | "knowledge_history";
@@ -535,6 +535,128 @@ export function TasksPage() {
   const findingCount = canvases.reduce((total, canvas) => total + canvas.finding_count, 0);
   const visibleCount = canvases.length;
 
+  const handleToggleExecution = async (canvas: CanvasSummary, executionPaused: boolean) => {
+    try {
+      const result = executionPaused
+        ? await api.startTask(canvas.id)
+        : await api.pauseTask(canvas.id);
+      setCanvases((list) => list.map((item) => item.id === canvas.id ? {
+        ...item,
+        execution_state: result.execution_state,
+        execution_active_count: result.active_count,
+        pending_count: result.pending_count,
+      } : item));
+      if (result.execution_state === "pausing") {
+        flash(`暂停中，尚有 ${result.active_count} 个 Job 安全收尾`, "warn");
+      } else {
+        flash(result.execution_state === "paused" ? "任务已暂停" : "任务已开始");
+      }
+    } catch (e) {
+      flash(`任务控制失败：${e instanceof Error ? e.message : e}`, "error");
+    }
+  };
+
+  const handleCancelLastJob = async (jobId: string) => {
+    try {
+      await api.cancelJob(jobId);
+      flash("已提交取消请求");
+    } catch (e) {
+      flash(`取消失败：${e instanceof Error ? e.message : e}`, "error");
+    }
+  };
+
+  const handleStartNow = async (canvasId: string) => {
+    try {
+      const r = await api.resumeTaskSession(canvasId);
+      if (r.action === "start_now") flash(r.message ?? "已立即开始");
+      else if (r.action === "already_running") flash(r.message ?? "任务已在执行");
+      else flash("已提交启动请求");
+    } catch (e) {
+      flash(`立即开始失败：${e instanceof Error ? e.message : e}`, "error");
+    }
+  };
+
+  const handleResume = async (canvasId: string) => {
+    try {
+      const r = await api.resumeTaskSession(canvasId);
+      if (r.action === "already_running") flash(r.message ?? "任务已在执行");
+      else if (r.action === "rerun_interrupted_jobs") {
+        flash(r.message ?? `已重新入队 ${r.jobs?.length ?? 0} 个中断 Worker（同 Job ID、新 Attempt）`);
+      }
+      else if (r.action === "resume_job") flash("已恢复单个可恢复 Job");
+      else if (r.action === "start_now") flash(r.message ?? "已立即开始");
+      else flash("没有中断 Worker；已唤醒 Hub 继续决策");
+    } catch (e) {
+      flash(`继续执行失败：${e instanceof Error ? e.message : e}`, "error");
+    }
+  };
+
+  const handleRetry = async (canvas: CanvasSummary, isCompose: boolean) => {
+    try {
+      if (!await retryAction.run(canvas.id, {
+        title: `清空「${canvas.title}」的历史并重新执行？`,
+        description: isCompose
+          ? "将清空本画布的运行数据，并按冻结种子重新投影后执行。项目历史 Finding 库存不会删除；若种子已失效，系统会拒绝重试。"
+          : "将删除本任务的全部运行历史和本轮 Finding，并按原意图从零重跑。此操作不可撤销。",
+        confirmLabel: "清空并重试",
+        tone: "danger",
+      })) return;
+      flash("已清空历史并重新开始执行");
+    } catch (e) {
+      flash(composeRetryErrorMessage(e), "error");
+    }
+  };
+
+  const handleArchive = async (canvasId: string) => {
+    if (!await confirm({
+      title: "归档该任务？",
+      description: "任务将停止调度并从默认列表隐藏，历史数据会保留。",
+      confirmLabel: "归档任务",
+      tone: "danger",
+    })) return;
+    try {
+      const r = await api.archiveTask(canvasId);
+      flash(r.cancelled_jobs > 0 ? `已归档（取消 ${r.cancelled_jobs} 个活动 Job）` : "已归档");
+      setCanvases((list) =>
+        filter === "archived"
+          ? list
+          : list.filter((c) => c.id !== canvasId),
+      );
+    } catch (e) {
+      flash(`归档失败：${e instanceof Error ? e.message : e}`, "error");
+    }
+  };
+
+  const handleUnarchive = async (canvasId: string) => {
+    try {
+      await api.unarchiveTask(canvasId);
+      flash("已取消归档");
+      setCanvases((list) =>
+        filter === "archived"
+          ? list.filter((c) => c.id !== canvasId)
+          : list.map((c) => (c.id === canvasId ? { ...c, status: "active" as const, archived_at: null } : c)),
+      );
+    } catch (e) {
+      flash(`取消归档失败：${e instanceof Error ? e.message : e}`, "error");
+    }
+  };
+
+  const handleDelete = async (canvas: CanvasSummary) => {
+    if (!await confirm({
+      title: `永久删除任务「${canvas.title}」？`,
+      description: "该任务及其全部 Job、Finding、画布与报告都会被永久删除，无法恢复。",
+      confirmLabel: "永久删除",
+      tone: "danger",
+    })) return;
+    try {
+      await api.deleteTask(canvas.id);
+      flash("任务已永久删除");
+      setCanvases((list) => list.filter((c) => c.id !== canvas.id));
+    } catch (e) {
+      flash(`删除失败：${e instanceof Error ? e.message : e}`, "error");
+    }
+  };
+
   return (
     <div className="page-scroll">
       <PageHeader title="任务工作台" actions={<><FilterSelect value={filter} onChange={(value) => setFilter(value as Filter)} placeholder="全部任务" options={[{ value: "active", label: "正在推进" }, { value: "findings", label: "已有发现" }, { value: "knowledge_history", label: "知识整理历史" }, { value: "archived", label: "已归档" }]} />{project?.status === "active" && <PrimaryButton onClick={() => setCreating(true)}><Plus size={15} weight="bold" />下达任务</PrimaryButton>}</>} />
@@ -546,359 +668,25 @@ export function TasksPage() {
 
       {loading ? <div role="status" aria-label="正在加载任务列表"><PageSkeleton rows={3} /></div> : !hasData ? null : filtered.length === 0 ? <EmptyState title={listStatus === "knowledge_history" ? "暂无知识整理历史" : canvases.length ? "没有匹配当前筛选的任务" : "下达第一项任务"} hint={canvases.length || listStatus === "knowledge_history" ? "切换筛选条件查看其它任务。" : "新建任务后将在这里展示进度与发现。"} action={!canvases.length && project?.status === "active" && listStatus === "active" && <PrimaryButton onClick={() => setCreating(true)}>下达任务</PrimaryButton>} /> : (
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
-          {filtered.map((canvas, index) => {
-            const scheduledStartAt = readScheduledStartAt(canvas.target_json);
-            const lifecycle = deriveTaskLifecycle({
-              status: canvas.status,
-              activeCount: canvas.active_count,
-              jobCount: canvas.job_count,
-              rootStatus: canvas.root_status,
-              reportStatus: canvas.report_status,
-              endedAt: canvas.ended_at,
-              startedAt: canvas.started_at,
-              scheduledStartAt,
-              executionState: canvas.execution_state,
-              executionActiveCount: canvas.execution_active_count,
-              pendingCount: canvas.pending_count,
-              nowMs: clock,
-            });
-            const isActive = lifecycle.isActive;
-            const isScheduled = lifecycle.status === "scheduled";
-            const isArchived = lifecycle.status === "archived";
-            const executionState = canvas.execution_state;
-            const executionPausing = executionState === "pausing";
-            const executionPaused = executionState === "paused";
-            const isCompose = canvas.target_json?.kind === "compose";
-            // 生命周期从「实际开始执行」起算，未真正开始则为「未开始」。
-            const executionElapsed = canvas.started_at
-              ? formatElapsed(canvas.started_at, lifecycle.isActive ? null : lifecycle.endedAt, clock)
-              : "未开始";
-            // 开始执行：已开始显示实际时刻；定时未开始显示计划时刻；其它未开始显示 —。
-            const startExecValue = canvas.started_at
-              ? relativeTime(canvas.started_at)
-              : isScheduled && scheduledStartAt
-                ? (formatBeijingTime(scheduledStartAt) ?? "定时等待")
-                : isActive
-                  ? "等待启动"
-                  : "—";
-            const startExecTitle = canvas.started_at
-              ? `实际开始 ${formatTime(canvas.started_at)}`
-              : isScheduled && scheduledStartAt
-                ? `计划开始 ${formatBeijingTime(scheduledStartAt) ?? scheduledStartAt}`
-                : "尚未有 Job 实际开始";
-            const scheduleLabel = isScheduled ? formatBeijingTime(scheduledStartAt) : null;
-            return (
-              <article key={canvas.id} className="surface-shell deepsonar-reveal" style={{ animationDelay: `${index * 40}ms` }}>
-                <div className="surface-core flex flex-col gap-2.5 p-3">
-                  <div className="flex items-start gap-2">
-                    <div
-                      className={`relative mt-0.5 grid size-6 shrink-0 place-items-center rounded-md ring-1 ${
-                        isArchived
-                          ? "bg-zinc-500/[.08] text-zinc-500 ring-white/[.06]"
-                          : isScheduled
-                            ? "bg-violet-400/[.08] text-violet-300 ring-violet-400/15"
-                            : isActive
-                              ? "bg-run-400/[.08] text-run-400 ring-run-400/15"
-                              : "bg-white/[.03] text-zinc-500 ring-white/[.055]"
-                      }`}
-                    >
-                      {isActive && !isArchived
-                        ? <span className="deepsonar-live-dot size-1.5 rounded-full bg-current" />
-                        : <span className="size-1.5 rounded-full bg-current" />}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <Link
-                        to={`/projects/${projectId}/tasks/${canvas.id}`}
-                        className="line-clamp-1 text-[13px] font-medium leading-4 tracking-[-.01em] text-zinc-100 hover:text-acc-300"
-                      >
-                        {canvas.title}
-                      </Link>
-                      <div className="mt-1 flex items-center gap-2">
-                        <span className="theme-chip rounded border px-1.5 py-0.5 font-mono text-[9px] text-zinc-500" title={`完整任务编号：${canvas.id}`}>
-                          编号 · {canvas.id.slice(0, 8)}
-                        </span>
-                      </div>
-                      <p className="mt-1 line-clamp-1 text-[10px] leading-4 text-zinc-600">
-                        {scheduleLabel
-                          ? `计划 ${scheduleLabel} 开始`
-                          : targetLine(canvas.target_json) || "任务正在等待范围解析"}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 flex-col items-end gap-0.5">
-                      <span
-                        className="rounded-full px-1.5 py-0.5 font-mono text-[8px] ring-1"
-                        style={{ color: lifecycle.color, background: `${lifecycle.color}18`, borderColor: `${lifecycle.color}35` }}
-                      >
-                        {lifecycle.label}
-                      </span>
-                      {isCompose && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/[.08] px-1.5 py-0.5 font-mono text-[8px] text-amber-300 ring-1 ring-amber-400/20">
-                          <GitMerge size={9} aria-hidden="true" />
-                          组合续挖
-                        </span>
-                      )}
-                      {canvas.last_job_status && (
-                        <span className="font-mono text-[8px] text-zinc-600">Job · {canvas.last_job_status}</span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <Metric label="运行" value={canvas.job_count} />
-                    <Metric label="发现" value={canvas.finding_count} tone={canvas.finding_count ? "#ec8c5d" : undefined} />
-                    <Metric label="已确认" value={canvas.confirmed_count} tone={canvas.confirmed_count ? "#65e6b4" : undefined} />
-                  </div>
-                  <div className="grid grid-cols-3 gap-x-2 gap-y-1 border-t border-white/[.045] pt-2">
-                    <LifecycleValue label="创建" value={formatDate(canvas.created_at)} title={formatTime(canvas.created_at)} />
-                    <LifecycleValue
-                      label="开始执行"
-                      value={startExecValue}
-                      title={startExecTitle}
-                      tone={isScheduled ? "#a78bfa" : canvas.started_at && isActive ? "#65e6b4" : undefined}
-                    />
-                    <LifecycleValue
-                      label="生命周期"
-                      value={executionElapsed}
-                      title={
-                        canvas.started_at
-                          ? (lifecycle.isActive ? "从实际开始执行到现在" : "从实际开始执行到终态结束")
-                          : "生命周期从实际开始执行起算；尚未开始"
-                      }
-                      tone={canvas.started_at && isActive ? "#65e6b4" : undefined}
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1 border-t border-white/[.045] pt-2">
-                <span className="font-mono text-[8px] text-zinc-700">
-                  P{canvas.last_job_priority ?? "—"}
-                </span>
-                <div className="ml-auto flex flex-wrap items-center justify-end gap-0.5">
-                  {!isArchived && (
-                    <button
-                      disabled={executionPausing}
-                      title={executionPausing
-                        ? `暂停中，尚有 ${canvas.execution_active_count} 个 Job 安全收尾`
-                        : executionPaused
-                          ? "解除任务暂停；不会清除定时计划或重试失败 Job"
-                          : "阻止领取新 Job；已运行 Job 会安全收尾"}
-                      onClick={async () => {
-                        if (executionPausing) return;
-                        try {
-                          const result = executionPaused
-                            ? await api.startTask(canvas.id)
-                            : await api.pauseTask(canvas.id);
-                          setCanvases((list) => list.map((item) => item.id === canvas.id ? {
-                            ...item,
-                            execution_state: result.execution_state,
-                            execution_active_count: result.active_count,
-                            pending_count: result.pending_count,
-                          } : item));
-                          if (result.execution_state === "pausing") {
-                            flash(`暂停中，尚有 ${result.active_count} 个 Job 安全收尾`, "warn");
-                          } else {
-                            flash(result.execution_state === "paused" ? "任务已暂停" : "任务已开始");
-                          }
-                        } catch (e) {
-                          flash(`任务控制失败：${e instanceof Error ? e.message : e}`, "error");
-                        }
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-1 text-[9px] text-amber-300 transition-colors hover:bg-amber-500/[.08] hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {executionPausing
-                        ? <><Pause size={11} /> 暂停中 · {canvas.execution_active_count} 个收尾</>
-                        : executionPaused
-                          ? <><Play size={11} /> 开始</>
-                          : <><Pause size={11} /> 暂停</>}
-                    </button>
-                  )}
-                  {!isArchived && canvas.last_job_id && canvas.last_job_status && ACTIVE_TASK_JOB_STATUSES.has(canvas.last_job_status) && (
-                    <button
-                      onClick={async () => {
-                        try {
-                          await api.cancelJob(canvas.last_job_id!);
-                          flash("已提交取消请求");
-                        } catch (e) {
-                          flash(`取消失败：${e instanceof Error ? e.message : e}`, "error");
-                        }
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-1 text-[9px] text-zinc-600 transition-colors hover:bg-red-500/[.07] hover:text-red-300"
-                    >
-                      <Pause size={11} />
-                      取消
-                    </button>
-                  )}
-                  {!isArchived && isScheduled && (
-                    <button
-                      title="清除定时门禁，立即进入调度"
-                      onClick={async () => {
-                        try {
-                          const r = await api.resumeTaskSession(canvas.id);
-                          if (r.action === "start_now") flash(r.message ?? "已立即开始");
-                          else if (r.action === "already_running") flash(r.message ?? "任务已在执行");
-                          else flash("已提交启动请求");
-                        } catch (e) {
-                          flash(`立即开始失败：${e instanceof Error ? e.message : e}`, "error");
-                        }
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-1 text-[9px] text-violet-300 transition-colors hover:bg-violet-500/[.08] hover:text-violet-200"
-                    >
-                      <AirplaneTakeoff size={11} />
-                      立即开始
-                    </button>
-                  )}
-                  {!isArchived && !isActive && !executionPaused && canvas.job_count > 0 && (
-                    <button
-                      title="优先重新执行全部启动中断 Worker（同 Job ID、新 Attempt）；否则恢复单个 Job 或唤醒 Hub"
-                      onClick={async () => {
-                        try {
-                          const r = await api.resumeTaskSession(canvas.id);
-                          if (r.action === "already_running") flash(r.message ?? "任务已在执行");
-                          else if (r.action === "rerun_interrupted_jobs") {
-                            flash(r.message ?? `已重新入队 ${r.jobs?.length ?? 0} 个中断 Worker（同 Job ID、新 Attempt）`);
-                          }
-                          else if (r.action === "resume_job") flash("已恢复单个可恢复 Job");
-                          else if (r.action === "start_now") flash(r.message ?? "已立即开始");
-                          else flash("没有中断 Worker；已唤醒 Hub 继续决策");
-                        } catch (e) {
-                          flash(`继续执行失败：${e instanceof Error ? e.message : e}`, "error");
-                        }
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-1 text-[9px] text-zinc-600 transition-colors hover:bg-white/5 hover:text-zinc-200"
-                    >
-                      <ArrowClockwise size={11} />
-                      恢复
-                    </button>
-                  )}
-                  {!isArchived && !isActive && !executionPaused && canvas.job_count > 0 && (
-                    <button
-                      title="清空历史后从意图重新执行"
-                      onClick={async () => {
-                        try {
-                          if (!await retryAction.run(canvas.id, {
-                            title: `清空「${canvas.title}」的历史并重新执行？`,
-                            description: isCompose
-                              ? "将清空本画布的运行数据，并按冻结种子重新投影后执行。项目历史 Finding 库存不会删除；若种子已失效，系统会拒绝重试。"
-                              : "将删除本任务的全部运行历史和本轮 Finding，并按原意图从零重跑。此操作不可撤销。",
-                            confirmLabel: "清空并重试",
-                            tone: "danger",
-                          })) return;
-                          flash("已清空历史并重新开始执行");
-                        } catch (e) {
-                          flash(composeRetryErrorMessage(e), "error");
-                        }
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-1 text-[9px] text-zinc-600 transition-colors hover:bg-red-500/[.07] hover:text-red-300"
-                    >
-                      <ArrowClockwise size={11} />
-                      重试
-                    </button>
-                  )}
-                  {!isArchived && (
-                    <button
-                      title="归档任务：停止调度，历史保留，列表默认隐藏"
-                      onClick={async () => {
-                        if (!await confirm({
-                          title: "归档该任务？",
-                          description: "任务将停止调度并从默认列表隐藏，历史数据会保留。",
-                          confirmLabel: "归档任务",
-                          tone: "danger",
-                        })) return;
-                        try {
-                          const r = await api.archiveTask(canvas.id);
-                          flash(r.cancelled_jobs > 0 ? `已归档（取消 ${r.cancelled_jobs} 个活动 Job）` : "已归档");
-                          setCanvases((list) =>
-                            filter === "archived"
-                              ? list
-                              : list.filter((c) => c.id !== canvas.id),
-                          );
-                        } catch (e) {
-                          flash(`归档失败：${e instanceof Error ? e.message : e}`, "error");
-                        }
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-1 text-[9px] text-zinc-600 transition-colors hover:bg-white/5 hover:text-zinc-200"
-                    >
-                      <Archive size={11} />
-                      归档
-                    </button>
-                  )}
-                  {isArchived && (
-                    <button
-                      title="取消归档，恢复为可调度任务（需手动继续执行）"
-                      onClick={async () => {
-                        try {
-                          await api.unarchiveTask(canvas.id);
-                          flash("已取消归档");
-                          setCanvases((list) =>
-                            filter === "archived"
-                              ? list.filter((c) => c.id !== canvas.id)
-                              : list.map((c) => (c.id === canvas.id ? { ...c, status: "active" as const, archived_at: null } : c)),
-                          );
-                        } catch (e) {
-                          flash(`取消归档失败：${e instanceof Error ? e.message : e}`, "error");
-                        }
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-1 text-[9px] text-zinc-600 transition-colors hover:bg-white/5 hover:text-zinc-200"
-                    >
-                      <Archive size={11} />
-                      取消归档
-                    </button>
-                  )}
-                  <button
-                    title="永久删除任务及全部运行数据（不可恢复）"
-                    onClick={async () => {
-                      if (!await confirm({
-                        title: `永久删除任务「${canvas.title}」？`,
-                        description: "该任务及其全部 Job、Finding、画布与报告都会被永久删除，无法恢复。",
-                        confirmLabel: "永久删除",
-                        tone: "danger",
-                      })) return;
-                      try {
-                        await api.deleteTask(canvas.id);
-                        flash("任务已永久删除");
-                        setCanvases((list) => list.filter((c) => c.id !== canvas.id));
-                      } catch (e) {
-                        flash(`删除失败：${e instanceof Error ? e.message : e}`, "error");
-                      }
-                    }}
-                    className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-1 text-[9px] text-zinc-600 transition-colors hover:bg-red-500/[.07] hover:text-red-300"
-                  >
-                    <Trash size={11} />
-                    删除
-                  </button>
-                  <Link
-                    to={`/projects/${projectId}/tasks/${canvas.id}`}
-                    className="group ml-0.5 inline-flex items-center gap-1 rounded-full bg-white/[.045] px-2 py-1 text-[9px] text-zinc-300 ring-1 ring-white/[.06] transition-all hover:bg-white/[.075] hover:text-white"
-                  >
-                    打开
-                    <ArrowUpRight
-                      size={11}
-                      className="transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-                    />
-                  </Link>
-                </div>
-              </div>
-            </div>
-              </article>
-            );
-          })}
+          {filtered.map((canvas, index) => (
+            <TaskListCard
+              key={canvas.id}
+              projectId={projectId}
+              canvas={canvas}
+              index={index}
+              clock={clock}
+              onToggleExecution={(item, paused) => void handleToggleExecution(item, paused)}
+              onCancelLastJob={(jobId) => void handleCancelLastJob(jobId)}
+              onStartNow={(id) => void handleStartNow(id)}
+              onResume={(id) => void handleResume(id)}
+              onRetry={(item, isCompose) => void handleRetry(item, isCompose)}
+              onArchive={(id) => void handleArchive(id)}
+              onUnarchive={(id) => void handleUnarchive(id)}
+              onDelete={(item) => void handleDelete(item)}
+            />
+          ))}
         </div>
       )}
-    </div>
-  );
-}
-
-function Metric({ label, value, tone }: { label: string; value: number; tone?: string }) {
-  return (
-    <div className="rounded-lg bg-white/[.018] px-2 py-1.5 ring-1 ring-white/[.04]">
-      <span className="block font-mono text-[7px] tracking-[.12em] text-zinc-700">{label}</span>
-      <strong className="mt-0.5 block text-[13px] font-medium tabular-nums leading-none text-zinc-300" style={{ color: tone }}>{value}</strong>
-    </div>
-  );
-}
-
-function LifecycleValue({ label, value, title, tone }: { label: string; value: string; title?: string; tone?: string }) {
-  return (
-    <div className="min-w-0">
-      <span className="block font-mono text-[7px] uppercase tracking-[.1em] text-zinc-700">{label}</span>
-      <strong className="mt-0.5 block truncate text-[10px] font-medium tabular-nums text-zinc-400" style={{ color: tone }} title={title}>{value}</strong>
     </div>
   );
 }

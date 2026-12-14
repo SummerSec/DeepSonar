@@ -1210,7 +1210,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/canvases/{id}/messages",
     summary: "发送人工消息或回复指定人工请求",
-    description: "message_id 是客户端 UUID 幂等键；同 ID 更改目标、版本、正文或附件返回 409。target.kind=request 须携带 request_id/expected_revision，先保存回复并返回 202/reply_saved；断点准备、暂停或外部效果阻塞时回复仍保留。Scheduler 经文件完整性、旧进程退出、预算、快照、授权及队列准入后分配唯一新执行；泛 job/hub 消息不能恢复 waiting_human。附件仍需同项目 active project-scope 与 assets:read。注入 unknown 不自动重发，ACK 与完成分别记账。",
+    description: "message_id 是客户端 UUID 幂等键；同 ID 更改目标、版本、正文或附件返回 409。target.kind=hub 在无活跃 Hub 时尝试自动唤醒，若任务已归档、已完成交付或 Hub 轮次达上限则返回结构化 409（HUB_WAKE_CANVAS_ARCHIVED / HUB_WAKE_TASK_FINISHED / HUB_WAKE_BUDGET_EXHAUSTED / HUB_WAKE_UNAVAILABLE）；若任务处于暂停态，202 响应携带 canvas_paused=true 仅标明保存时的画布暂停状态，不阻止已有活跃 Attempt 接收投递，也不承诺解除暂停后的具体调度时机。target.kind=request 须携带 request_id/expected_revision，先保存回复并返回 202/reply_saved；断点准备、暂停或外部效果阻塞时回复仍保留。Scheduler 经文件完整性、旧进程退出、预算、快照、授权及队列准入后分配唯一新执行；泛 job/hub 消息不能恢复 waiting_human。附件仍需同项目 active project-scope 与 assets:read。注入 unknown 不自动重发，ACK 与完成分别记账。",
     scope: "tasks:write",
     tags: ["Tasks"],
     body: {
@@ -3367,7 +3367,7 @@ const OPS: Op[] = [
     method: "get",
     path: "/canvases/{id}/traffic",
     summary: "任务视角网络流量证据",
-    description: "汇总任务及其子 Job 的授权可见网络流量记录与采集会话状态，区分未观察到流量与未接入/不完整/失败；支持按 job_id/job_ids、attempt_id/attempt_ids 多选筛选，支持 sort_dir=asc|desc 控制按观测时间升序或倒序（默认 desc），并返回级联范围分面与可读名称。",
+    description: "汇总任务及其子 Job 的授权可见网络流量记录与采集会话状态，区分未观察到流量与未接入/不完整/失败；支持按 job_id/job_ids、attempt_id/attempt_ids 多选筛选、sort_dir=asc|desc 排序（默认 desc）与按 (observed_at, seq, id) 的稳定 keyset 游标分页（cursor / next_cursor），并返回级联范围分面与可读名称。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
     query: {
@@ -3376,13 +3376,15 @@ const OPS: Op[] = [
       attempt_id: { type: "string", format: "uuid" },
       attempt_ids: { type: "string", description: "逗号分隔的 Attempt UUID 列表（上限 100）" },
       sort_dir: { type: "string", enum: ["asc", "desc"] },
+      limit: { type: "integer", minimum: 1, maximum: 200 },
+      cursor: { type: "string", maxLength: 512, description: "上一页返回的 next_cursor，不得与 offset 混用" },
     },
   },
   {
     method: "get",
     path: "/projects/{id}/traffic",
     summary: "项目视角网络流量证据",
-    description: "仅汇总本项目下全部任务的授权可见流量记录，无项目权限拒绝返回列表、计数或详情；支持按 canvas_id/canvas_ids、job_id/job_ids、attempt_id/attempt_ids 多选筛选，支持 sort_dir=asc|desc 控制按观测时间升序或倒序（默认 desc），并返回级联范围分面与可读名称。",
+    description: "仅汇总本项目下全部任务的授权可见流量记录，无项目权限拒绝返回列表、计数或详情；支持按 canvas_id/canvas_ids、job_id/job_ids、attempt_id/attempt_ids 多选筛选、sort_dir=asc|desc 排序（默认 desc）与按 (observed_at, seq, id) 的稳定 keyset 游标分页（cursor / next_cursor），并返回级联范围分面与可读名称。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
     query: {
@@ -3393,13 +3395,15 @@ const OPS: Op[] = [
       attempt_id: { type: "string", format: "uuid" },
       attempt_ids: { type: "string", description: "逗号分隔的 Attempt UUID 列表（上限 100）" },
       sort_dir: { type: "string", enum: ["asc", "desc"] },
+      limit: { type: "integer", minimum: 1, maximum: 200 },
+      cursor: { type: "string", maxLength: 512, description: "上一页返回的 next_cursor，不得与 offset 混用" },
     },
   },
   {
     method: "get",
     path: "/traffic-audit",
     summary: "全局视角网络流量审计检索",
-    description: "权限范围内的跨项目/任务检索，列表、搜索、计数与项目视角共用同一访问边界，不绕过项目隔离；支持 project_ids、canvas_ids、job_ids、attempt_ids 多选范围过滤与 sort_dir=asc|desc 排序（默认 desc），返回带项目名/任务标题/Attempt 序号的级联范围分面。",
+    description: "权限范围内的跨项目/任务检索，列表、搜索、计数与项目视角共用同一访问边界，不绕过项目隔离；支持 project_ids、canvas_ids、job_ids、attempt_ids 多选范围过滤、sort_dir=asc|desc 排序（默认 desc）与按 (observed_at, seq, id) 的稳定 keyset 游标分页（cursor / next_cursor），返回带项目名/任务标题/Attempt 序号的级联范围分面。",
     scope: "tasks:read",
     tags: ["TrafficAudit"],
     query: {
@@ -3412,6 +3416,8 @@ const OPS: Op[] = [
       attempt_id: { type: "string", format: "uuid" },
       attempt_ids: { type: "string", description: "逗号分隔的 Attempt UUID 列表（上限 100）" },
       sort_dir: { type: "string", enum: ["asc", "desc"] },
+      limit: { type: "integer", minimum: 1, maximum: 200 },
+      cursor: { type: "string", maxLength: 512, description: "上一页返回的 next_cursor，不得与 offset 混用" },
     },
   },
   {
