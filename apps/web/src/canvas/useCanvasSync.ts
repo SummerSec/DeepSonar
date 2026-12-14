@@ -83,6 +83,7 @@ export function useCanvasSync({
       const requestGeneration = syncGenerationRef.current;
       const requestRevision = revisionRef.current;
       void api.canvasNode(canvasId, found.id).then((result) => {
+        if (!result?.node?.id) return;
         if (!shouldApplyHydratedNode(
           requestGeneration,
           syncGenerationRef.current,

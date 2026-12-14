@@ -850,6 +850,13 @@ function startHarnessServer(state) {
           careSeverities: ["critical", "high"],
         });
       }
+      if (apiPath.startsWith(`/canvases/${CANVAS_ID}/nodes/`)) {
+        const nodeId = decodeURIComponent(apiPath.slice(`/canvases/${CANVAS_ID}/nodes/`.length));
+        const allNodes = state.deltaReady ? [...state.baseNodes, ...state.deltaNodes] : state.baseNodes;
+        const found = allNodes.find((n) => n.id === nodeId);
+        if (!found) return sendJson(res, 404, { error: "node not found" });
+        return sendJson(res, 200, { node: found });
+      }
       return sendJson(res, 200, {});
     }
 
