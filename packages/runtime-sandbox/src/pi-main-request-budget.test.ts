@@ -39,18 +39,19 @@ export function setTimeout(ms, value, options) {
 }
 `;
 
-async function load() {
+async function load(cacheKey?: string) {
   const sdkUrl = `data:text/javascript;base64,${Buffer.from(streamDouble).toString("base64")}`;
   const timersUrl = `data:text/javascript;base64,${Buffer.from(timersDouble).toString("base64")}`;
   const source = PI_MAIN_REQUEST_BUDGET_SOURCE
     .replace("'@earendil-works/pi-ai/compat'", JSON.stringify(sdkUrl))
-    .replace("'node:timers/promises'", JSON.stringify(timersUrl));
+    .replace("'node:timers/promises'", JSON.stringify(timersUrl))
+    + (cacheKey ? `\n// instance:${cacheKey}\n` : "");
   (globalThis as any).__deepsonarRetryWaits = retryWaits;
   return await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 }
 
-async function fixture(api = "openai-completions", delegateFailure?: Error) {
-  const module = await load();
+async function fixture(api = "openai-completions", delegateFailure?: Error, cacheKey?: string) {
+  const module = await load(cacheKey);
   const queries: string[] = [];
   const delegates: Array<{ model: any; context: any; options: any }> = [];
   const replies: Array<{ status: number; body: unknown }> = [];
@@ -826,4 +827,108 @@ test("#1262 无 HTTP 状态时只投影有明确证据的来源枚举", () => {
   assert.equal(/flags\.responses <= /u.test(source), false, "计数字段不设上限，避免截断与缺席混淆");
   assert.ok(/const response = await fetch\([\s\S]{0,400}?responses \+= 1;/u.test(source), "计数必须在收到响应之后");
   assert.ok(!source.includes("signal.aborted) source"), "不得按抓到的 aborted 快照猜来源");
+});
+
+test("#1609 Pi clamp 块异常保留专属宿主码与安全投影，保留 thinking-minimum 原码且不误标无关 prepare", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+
+  async function withFakePiAiClamp(clampBody: string, run: () => Promise<void>) {
+    const dir = mkdtempSync(path.join(tmpdir(), "pi-clamp-diag-"));
+    const originalArgv1 = process.argv[1];
+    try {
+      const piAiRoot = path.join(dir, "node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai");
+      const cliEntry = path.join(dir, "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+      mkdirSync(path.join(piAiRoot, "api"), { recursive: true });
+      mkdirSync(path.dirname(cliEntry), { recursive: true });
+      writeFileSync(cliEntry, "// synthetic cli entry\n");
+      writeFileSync(path.join(piAiRoot, "package.json"), JSON.stringify({
+        name: "@earendil-works/pi-ai",
+        version: "1.10.0",
+        type: "module",
+        exports: { "./api/*": { import: "./api/*.js" } },
+      }));
+      writeFileSync(path.join(piAiRoot, "api/simple-options.js"), `export function clampMaxTokensToContext(model, context, maxTokens) {\n${clampBody}\n}\n`);
+      process.argv[1] = cliEntry;
+      await run();
+    } finally {
+      process.argv[1] = originalArgv1;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 1. 普通错误对象与冻结只读对象：序列化投影必须保留 PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED，
+  //    且不得泄漏错误正文或外部 reason，也不得调用 Provider delegate。
+  await withFakePiAiClamp(
+    `const err = new TypeError("clamp-secret-body-123"); err.reason = "external-secret-reason"; throw Object.freeze(err);`,
+    async () => {
+      const f = await fixture("anthropic-messages", undefined, "1609-clamp-object");
+      try {
+        Object.assign(f.model, { reasoning: true, maxTokens: 4096 });
+        f.allowance(4096);
+        const events = await f.request({ reasoning: "high", maxTokens: 4096 });
+        const message = String(events[0]?.error?.errorMessage ?? "");
+        assert.match(message, /^PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED; diagnostic=\{/u);
+        const detail = JSON.parse(message.slice(message.indexOf("{")));
+        assert.equal(detail.stage, "prepare");
+        assert.equal(detail.phase, "clamp-call");
+        assert.equal(detail.category, "permanent_failure");
+        assert.equal(detail.name, "TypeError");
+        assert.equal("reason" in detail, false, "不得扩大诊断投影字段白名单");
+        assert.doesNotMatch(message, /clamp-secret-body-123|external-secret-reason/u, "不得扩大日志中的错误正文");
+        assert.equal(f.delegates.length, 0, "clamp 失败不得调用 Provider");
+      } finally { await f.close(); }
+    },
+  );
+
+  // 2. 非对象原始抛出：产出专属宿主码，不泄漏原始字符串内容。
+  await withFakePiAiClamp(`throw "raw-clamp-secret-text";`, async () => {
+    const f = await fixture("anthropic-messages", undefined, "1609-clamp-primitive");
+    try {
+      Object.assign(f.model, { reasoning: true, maxTokens: 4096 });
+      f.allowance(4096);
+      const events = await f.request({ reasoning: "high", maxTokens: 4096 });
+      const message = String(events[0]?.error?.errorMessage ?? "");
+      assert.equal(message, "PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED");
+      assert.doesNotMatch(message, /raw-clamp-secret-text/u);
+      assert.equal(f.delegates.length, 0);
+    } finally { await f.close(); }
+  });
+
+  // 3. clamp 缩紧后触发原有 thinking-minimum：保留 PI_MAIN_BUDGET_THINKING_MINIMUM 原码。
+  await withFakePiAiClamp(`return 1024;`, async () => {
+    const f = await fixture("anthropic-messages", undefined, "1609-clamp-thinking-min");
+    try {
+      Object.assign(f.model, { reasoning: true, maxTokens: 4096 });
+      f.allowance(4096);
+      const events = await f.request({ reasoning: "high", maxTokens: 4096 });
+      const message = String(events[0]?.error?.errorMessage ?? "");
+      assert.equal(message, "PI_MAIN_BUDGET_THINKING_MINIMUM");
+      assert.doesNotMatch(message, /PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED/u);
+      assert.equal(f.delegates.length, 0);
+    } finally { await f.close(); }
+  });
+
+  // 4. 无关 prepare 异常（om-auth 失败与 sampling 冲突）不得误标为 clamp 失败，且不泄漏正文。
+  {
+    const f = await fixture("anthropic-messages", undefined, "1609-clamp-unrelated-prepare");
+    try {
+      Object.assign(f.model, { reasoning: true, maxTokens: 4096 });
+      f.allowance(4096);
+      const samplingMsg = String((await f.request({ reasoning: "high", samplingParams: { max_tokens: 9999 } }))[0]?.error?.errorMessage ?? "");
+      assert.equal(samplingMsg, "PI_MAIN_BUDGET_SAMPLING_CONFLICT");
+      assert.doesNotMatch(samplingMsg, /PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED/u);
+
+      f.ctx.modelRegistry.getApiKeyAndHeaders = async () => { throw new RangeError("om-auth-secret-body"); };
+      const omMsg = String((await f.request({ reasoning: "high" }))[0]?.error?.errorMessage ?? "");
+      assert.match(omMsg, /^PI_MAIN_BUDGET_REQUEST_FAILED; diagnostic=\{/u);
+      assert.doesNotMatch(omMsg, /PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED|om-auth-secret-body/u);
+      const detail = JSON.parse(omMsg.slice(omMsg.indexOf("{")));
+      assert.equal(detail.stage, "prepare");
+      assert.equal(detail.phase, "om-auth");
+      assert.equal(detail.name, "RangeError");
+      assert.equal(f.delegates.length, 0);
+    } finally { await f.close(); }
+  }
 });
