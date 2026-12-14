@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { CanvasBroadcastItem, CanvasHumanMessage, CanvasNode, JobSummary } from "../api";
 import {
@@ -209,4 +210,29 @@ test("buildGroupChatTimeline aggregates human messages, grouped broadcasts, inte
   assert.equal(filterGroupChatTimeline(entries, "broadcast", "未鉴权").length, 1);
   assert.equal(filterGroupChatTimeline(entries, "intervention", "凭证").length, 0);
   assert.equal(filterGroupChatTimeline(entries, "intervention", "测试账号").length, 1);
+});
+
+test("group chat timeline cards disable flex-shrink so overflow:hidden never collapses card height", () => {
+  const interactionsCss = readFileSync(new URL("../interactions.css", import.meta.url), "utf8");
+  const chatCardRule = interactionsCss.slice(
+    interactionsCss.indexOf(".ds-chat-card {"),
+    interactionsCss.indexOf(".ds-chat-card--human {"),
+  );
+  assert.match(chatCardRule, /flex-shrink:\s*0/);
+  const chatShellRule = interactionsCss.slice(
+    interactionsCss.indexOf(".ds-chat-shell {"),
+    interactionsCss.indexOf("@media (max-width: 820px)"),
+  );
+  assert.match(chatShellRule, /min-width:\s*0/);
+
+  const groupChatSource = readFileSync(new URL("./TaskGroupChat.tsx", import.meta.url), "utf8");
+  assert.match(groupChatSource, /aria-label="收起成员栏"/);
+  assert.match(groupChatSource, /aria-label="展开成员栏"/);
+  assert.match(groupChatSource, /ds-chat-rail-selection/);
+  assert.match(groupChatSource, /ds-chat-member-status/);
+  assert.match(groupChatSource, /handoffEndedMemberToHub/);
+  assert.match(groupChatSource, /当前任务处于暂停状态/);
+
+  const composerSource = readFileSync(new URL("../components/InlineJobMessageComposer.tsx", import.meta.url), "utf8");
+  assert.match(composerSource, /带此成员上下文转交 Hub/);
 });
