@@ -13,7 +13,7 @@ export type SettingsTab =
   | "assets";
 export type GlobalSettingsSection = "agents" | "modules" | "access" | "credentials" | "platform";
 
-export const PROJECT_TAB_KEYS: readonly SettingsTab[] = ["rules", "roles", "assets"];
+export const PROJECT_TAB_KEYS: readonly SettingsTab[] = ["rules", "roles"];
 export const GLOBAL_TAB_KEYS: readonly SettingsTab[] = [
   "roles", "sources", "rules", "assets", "account", "users", "transfer", "credentials", "tokens",
 ];
