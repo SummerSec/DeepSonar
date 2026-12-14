@@ -32,6 +32,7 @@ import {
   DEFAULT_MAX_BYTES_PER_ATTEMPT,
   DEFAULT_MAX_BYTES_PER_PROJECT,
   DEFAULT_RETENTION_DAYS,
+  TRAFFIC_POST_FILTER_SCAN_LIMIT,
   normalizePathEvidence,
   resolveAttribution,
   type CaptureMode,
@@ -42,8 +43,10 @@ import {
   type PathEvidence,
   type RawTrafficPayload,
   type TrafficAuditPolicy,
+  type TrafficAuditPolicySource,
   type TrafficClass,
   type TrafficProtocol,
+  type TrafficSearchWindowMeta,
   type TrafficSortDir,
 } from "./contract.js";
 import {
@@ -200,6 +203,7 @@ export interface TrafficQueryResult {
   capture_state: TaskTrafficCaptureState;
   sessions: TrafficCaptureSessionRecord[];
   facets: TrafficQueryFacets;
+  search_window?: TrafficSearchWindowMeta;
 }
 
 export function defaultTrafficAuditPolicy(projectId: string): TrafficAuditPolicy {
@@ -351,6 +355,7 @@ export async function upsertProjectTrafficAuditPolicyInTx(
   patch: TrafficAuditPolicyPatch,
   actorName: string,
   req?: FastifyRequest,
+  options?: { policySource?: TrafficAuditPolicySource },
 ): Promise<TrafficAuditPolicy | null> {
   const [project] = await tx`SELECT id FROM projects WHERE id = ${projectId} FOR SHARE`;
   if (!project) return null;
@@ -387,6 +392,9 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       updated_at = now()
     RETURNING *`;
   const after = mapPolicyRow(projectId, saved as Record<string, unknown>);
+  const auditAfter = options?.policySource
+    ? { ...after, policy_source: options.policySource }
+    : after;
   if (req) {
     await recordDurableAudit(req, {
       action: "traffic_audit.policy.update",
@@ -394,7 +402,7 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       resourceType: "project_traffic_audit_policy",
       resourceId: projectId,
       before,
-      after,
+      after: auditAfter,
     }, tx);
   } else {
     await recordDurableSystemAudit({
@@ -404,7 +412,7 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       resourceType: "project_traffic_audit_policy",
       resourceId: projectId,
       before,
-      after,
+      after: auditAfter,
     }, tx);
   }
   return after;
@@ -785,11 +793,14 @@ export async function queryTrafficEvidence(
     || (filters.trafficClasses && filters.trafficClasses.length > 0)
     || (filters.agentInstanceIds && filters.agentInstanceIds.length > 0),
   );
-  const fetchLimit = hasBurpPostFilter ? 500 : limit;
+  const scanLimit = TRAFFIC_POST_FILTER_SCAN_LIMIT;
+  const fetchLimit = hasBurpPostFilter ? scanLimit : limit;
   const fetchOffset = hasBurpPostFilter ? 0 : offset;
 
   const sortDir: TrafficSortDir = filters.sortDir === "asc" ? "asc" : "desc";
-  const orderByClause = sortDir === "asc"
+  // Post-filter queries always scan a fixed newest-first candidate window so switching display
+  // sort_dir reverses presentation order without changing which records are searched (#1609).
+  const orderByClause = !hasBurpPostFilter && sortDir === "asc"
     ? db`ORDER BY r.observed_at ASC, r.seq ASC, r.id ASC`
     : db`ORDER BY r.observed_at DESC, r.seq DESC, r.id DESC`;
 
@@ -843,9 +854,11 @@ export async function queryTrafficEvidence(
 
   let total: number;
   let items: TrafficEvidenceSummary[];
+  let searchWindow: TrafficSearchWindowMeta | undefined;
+  const scopeTotalCandidates = rows.length > 0 ? Number((rows[0] as Record<string, unknown>)._total ?? rows.length) : 0;
 
   if (!hasBurpPostFilter) {
-    total = rows.length > 0 ? Number((rows[0] as Record<string, unknown>)._total ?? 0) : 0;
+    total = scopeTotalCandidates;
     items = rows.map((row) => mapEvidenceRow(row as Record<string, unknown>));
   } else {
     const scopeTargetsByProject = new Map<string, string[]>();
@@ -917,8 +930,18 @@ export async function queryTrafficEvidence(
         matched.push(verdict.matchedIn.length > 0 ? { ...mapped, matched_in: verdict.matchedIn } : mapped);
       }
     }
+    if (sortDir === "asc") {
+      matched.reverse();
+    }
     total = matched.length;
     items = matched.slice(offset, offset + limit);
+    searchWindow = {
+      truncated: scopeTotalCandidates > rows.length,
+      scanned_records: rows.length,
+      total_candidates: scopeTotalCandidates,
+      scan_limit: scanLimit,
+      window_order: "newest_first",
+    };
   }
 
   const [sessionRows, facetRows, scopeFacets] = await Promise.all([
@@ -984,9 +1007,10 @@ export async function queryTrafficEvidence(
     items,
     total,
     has_more: offset + items.length < total,
-    capture_state: computeCaptureState(total, sessions),
+    capture_state: computeCaptureState(Math.max(total, scopeTotalCandidates), sessions),
     sessions,
     facets,
+    ...(searchWindow ? { search_window: searchWindow } : {}),
   };
 }
 

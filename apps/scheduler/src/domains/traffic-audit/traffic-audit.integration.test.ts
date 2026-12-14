@@ -177,8 +177,52 @@ if (!testDatabaseUrl) {
       });
       assert.equal(invalidCreate.statusCode, 400);
 
-      // 1d. New project created with explicit traffic_audit authorization writes policy + audit_logs atomically,
-      // enables capture/TLS only when allowEgress=true, and revokes cleanly via PATCH.
+  // 1d. New project created with form_default or explicit traffic_audit writes policy + audit_logs atomically,
+  // preserves policy_source in audit_logs, enables capture/TLS only when allowEgress=true, and revokes cleanly via PATCH.
+      const formDefaultCreate = await app.inject({
+        method: "POST",
+        url: "/projects",
+        headers: { authorization: adminTok.header },
+        payload: {
+          name: "Form Default New Project",
+          traffic_audit: { enabled: true, allow_tls_decryption: true, policy_source: "form_default" },
+        },
+      });
+      assert.equal(formDefaultCreate.statusCode, 201);
+      const formDefaultProjectId = String(formDefaultCreate.json().id);
+      const formDefaultAudits = await sql`
+        SELECT action, after_json FROM audit_logs
+        WHERE project_id = ${formDefaultProjectId} AND action IN ('project.create', 'traffic_audit.policy.update')
+        ORDER BY action ASC`;
+      assert.equal(formDefaultAudits.length, 2);
+      assert.equal((formDefaultAudits[0].after_json as { traffic_audit?: { policy_source?: string } })?.traffic_audit?.policy_source, "form_default");
+      assert.equal((formDefaultAudits[1].after_json as { policy_source?: string })?.policy_source, "form_default");
+
+      const explicitOffCreate = await app.inject({
+        method: "POST",
+        url: "/projects",
+        headers: { authorization: adminTok.header },
+        payload: {
+          name: "Explicitly Disabled New Project",
+          traffic_audit: { enabled: false, allow_tls_decryption: false, policy_source: "explicit" },
+        },
+      });
+      assert.equal(explicitOffCreate.statusCode, 201);
+      const explicitOffProjectId = String(explicitOffCreate.json().id);
+      const explicitOffPolicy = await app.inject({
+        method: "GET",
+        url: `/projects/${explicitOffProjectId}/traffic-audit-policy`,
+        headers: { authorization: adminTok.header },
+      });
+      assert.equal(explicitOffPolicy.statusCode, 200);
+      assert.equal(explicitOffPolicy.json().enabled, false);
+      assert.equal(explicitOffPolicy.json().allow_tls_decryption, false);
+      const explicitOffAudits = await sql`
+        SELECT after_json FROM audit_logs
+        WHERE project_id = ${explicitOffProjectId} AND action = 'traffic_audit.policy.update'`;
+      assert.equal(explicitOffAudits.length, 1);
+      assert.equal((explicitOffAudits[0].after_json as { policy_source?: string })?.policy_source, "explicit");
+
       const authCreate = await app.inject({
         method: "POST",
         url: "/projects",
@@ -199,9 +243,10 @@ if (!testDatabaseUrl) {
       assert.equal(authPolicyGet.json().enabled, true);
       assert.equal(authPolicyGet.json().allow_tls_decryption, true);
       const authAudits = await sql`
-        SELECT action FROM audit_logs
+        SELECT action, after_json FROM audit_logs
         WHERE project_id = ${authProjectId} AND action = 'traffic_audit.policy.update'`;
       assert.equal(authAudits.length, 1);
+      assert.equal((authAudits[0].after_json as { policy_source?: string })?.policy_source, "explicit");
       const authFrozenWithEgress = await freezeTrafficAuditPolicyForProject(authProjectId, true, sql);
       assert.equal(authFrozenWithEgress.enabled, true);
       assert.equal(authFrozenWithEgress.allow_tls_decryption, true);
@@ -685,6 +730,102 @@ if (!testDatabaseUrl) {
       });
       assert.equal(badSort.statusCode, 400);
       assert.equal(badSort.json().error_code, "INVALID_SORT_DIR");
+
+      // #1609: >500 synthetic records in real PostgreSQL — post-filter search window must stay identical across sort_dir flips.
+      const bulkCanvasId = `canvas-bulk-window-${Date.now()}`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title)
+        VALUES (${bulkCanvasId}, ${projectB}, 'Bulk Window Canvas')`;
+      const [bulkJob] = await sql`
+        INSERT INTO jobs (project_id, canvas_id, type, status)
+        VALUES (${projectB}, ${bulkCanvasId}, 'audit', 'running')
+        RETURNING id`;
+      const [bulkAttempt] = await sql`
+        INSERT INTO job_attempts (job_id, attempt_no, status)
+        VALUES (${bulkJob.id}, 1, 'running')
+        RETURNING id`;
+      const bulkBase = Date.parse("2026-12-10T00:00:00.000Z");
+      const bulkRows = Array.from({ length: 520 }, (_, i) => {
+        const seq = i + 1;
+        return {
+          project_id: projectB,
+          canvas_id: bulkCanvasId,
+          job_id: bulkJob.id,
+          attempt_id: bulkAttempt.id,
+          seq,
+          agent_instance_id: "bulk-agent",
+          agent_role: "audit",
+          attribution_status: "verified",
+          traffic_class: "target",
+          protocol: "https",
+          capture_status: "complete",
+          method: "GET",
+          scheme: "https",
+          target_host: "bulk.internal",
+          target_port: 443,
+          path_query: seq === 3 ? "/bulk-old-only" : seq === 515 || seq === 518 ? `/bulk-new-only/${seq}` : `/bulk/${seq}`,
+          status_code: 200,
+          path_evidence_json: {
+            target_host: "bulk.internal",
+            target_port: 443,
+            dns_candidates: [],
+            configured_proxy_hops: [],
+            observed_proxy_entry: null,
+            observed_target_ip: "10.0.0.2",
+            observed_egress_ip: "172.16.0.2",
+            evidence_sources: {
+              dns_candidates: "none",
+              configured_proxy_hops: "none",
+              observed_proxy_entry: "unknown",
+              observed_target_ip: "observed",
+              observed_egress_ip: "observed",
+            },
+          },
+          summary_json: {},
+          blob_bytes: 0,
+          expires_at: new Date(bulkBase + 86_400_000 * 30).toISOString(),
+          observed_at: new Date(bulkBase + seq * 1000).toISOString(),
+        };
+      });
+      await sql`INSERT INTO traffic_evidence_records ${sql(bulkRows)}`;
+
+      const bulkNewDesc = await app.inject({
+        method: "GET",
+        url: `/canvases/${bulkCanvasId}/traffic?q=bulk-new-only&search_in=url&sort_dir=desc`,
+        headers: { authorization: tokenB.header },
+      });
+      const bulkNewAsc = await app.inject({
+        method: "GET",
+        url: `/canvases/${bulkCanvasId}/traffic?q=bulk-new-only&search_in=url&sort_dir=asc`,
+        headers: { authorization: tokenB.header },
+      });
+      assert.equal(bulkNewDesc.statusCode, 200);
+      assert.equal(bulkNewAsc.statusCode, 200);
+      assert.deepEqual(bulkNewDesc.json().items.map((r: { seq: number }) => r.seq), [518, 515]);
+      assert.deepEqual(bulkNewAsc.json().items.map((r: { seq: number }) => r.seq), [515, 518]);
+      assert.equal(bulkNewDesc.json().search_window.truncated, true);
+      assert.equal(bulkNewDesc.json().search_window.scanned_records, 500);
+      assert.equal(bulkNewDesc.json().search_window.total_candidates, 520);
+      assert.deepEqual(bulkNewAsc.json().search_window, bulkNewDesc.json().search_window);
+
+      const bulkOldDesc = await app.inject({
+        method: "GET",
+        url: `/canvases/${bulkCanvasId}/traffic?q=bulk-old-only&search_in=url&sort_dir=desc`,
+        headers: { authorization: tokenB.header },
+      });
+      const bulkOldAsc = await app.inject({
+        method: "GET",
+        url: `/canvases/${bulkCanvasId}/traffic?q=bulk-old-only&search_in=url&sort_dir=asc`,
+        headers: { authorization: tokenB.header },
+      });
+      assert.equal(bulkOldDesc.statusCode, 200);
+      assert.equal(bulkOldAsc.statusCode, 200);
+      assert.equal(bulkOldDesc.json().total, 0);
+      assert.equal(bulkOldAsc.json().total, 0);
+      assert.equal(bulkOldDesc.json().search_window.truncated, true);
+      assert.equal(bulkOldAsc.json().search_window.truncated, true);
+      assert.equal(bulkOldDesc.json().capture_state, "observed");
+      assert.equal(bulkOldAsc.json().capture_state, "observed");
 
       // Closing the Attempt finalizes session and revokes the short-lived token
       await closeTrafficAuditAttempt(jobA1, phase2Att);
