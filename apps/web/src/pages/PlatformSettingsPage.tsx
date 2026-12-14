@@ -34,7 +34,7 @@ export function PlatformSettingsPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-x-hidden overflow-y-auto">
-      <div className="w-full max-w-[1320px] shrink-0 px-5 pt-7 sm:px-9 sm:pt-9">
+      <div className="ds-settings-page-head">
         <PageHeader title={config.title} />
         <nav aria-label="平台设置分区" className="platform-settings-nav">
           {Object.entries(SECTIONS)

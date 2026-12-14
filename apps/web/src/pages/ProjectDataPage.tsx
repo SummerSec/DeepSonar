@@ -12,10 +12,10 @@ export function ProjectDataPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      <div className="shrink-0 px-5 pt-7 sm:px-9 sm:pt-9">
+      <div className="ds-settings-page-head">
         <PageHeader title="项目数据" />
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-10 sm:px-9">
+      <div className="ds-settings-page-body min-h-0 flex-1 overflow-y-auto pb-10">
         <TransferPanel projectId={projectId} scope="project" />
       </div>
     </div>
