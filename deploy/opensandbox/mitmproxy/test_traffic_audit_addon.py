@@ -1941,8 +1941,10 @@ class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
             self.assertNotIn("do-not-archive", manifest_text)
             self.assertNotIn("SyntheticGatewaySecret0001", manifest_text)
 
-        # 4. Sidecar ingest.json allow_tls_decryption=false explicitly overrides OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true
-        #    and ensures shipped records carry no raw_payload; flipping to true in ingest.json authorizes target payload retention.
+        # 4. Transparent proxy running != per-Attempt retention authorized:
+        #    Test (a) startup before ingest.json exists (then later valid allow_tls_decryption=true),
+        #    (b) invalid/malformed/missing-bool/non-bool/partial ingest.json, and
+        #    (c) explicit allow_tls_decryption=false — all while OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true.
         shipped: list[dict[str, object]] = []
         lock = threading.Lock()
 
@@ -1966,6 +1968,107 @@ class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
         old_trans = os.environ.get("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT")
         os.environ["OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"] = "true"
         try:
+            # (4a) Startup before ingest.json arrives: pre-config TLS failure MUST stay metadata-only;
+            #      once valid ingest.json with boolean allow_tls_decryption=true is delivered, subsequent
+            #      TLS failure retains the scrubbed target request payload.
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    async_session_factory=_TlsFailSession,
+                    handshake_retry_delays_s=(),
+                    shipper_poll_interval_s=0.03,
+                    shipper_retry_delays_s=(0.01,),
+                )
+                try:
+                    self.assertFalse(addon._tls_decryption_authorized)
+                    asyncio.run(addon.request(_target_flow()))
+                    self.assertEqual(list((Path(tmp) / "blobs").glob("*")), [])
+                    # Deliver valid per-Attempt authorization config and wait for shipper hot-load.
+                    cfg_path.write_text(
+                        json.dumps({
+                            "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                            "ingest_token": "ds_ta_SyntheticHotLoadAllowToken0001",
+                            "allow_tls_decryption": True,
+                        }),
+                        encoding="utf-8",
+                    )
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=3.0))
+                    self.assertTrue(addon._tls_decryption_authorized)
+                    asyncio.run(addon.request(_target_flow()))
+                    self.assertTrue(addon._shipper.flush(timeout_s=3.0))
+                finally:
+                    addon.done()
+                self.assertEqual(len(list((Path(tmp) / "blobs").glob("*.json"))), 1)
+                self.assertEqual(len(shipped), 2)
+                self.assertNotIn("raw_payload", shipped[0], "pre-config TLS failure must not ship raw_payload")
+                self.assertNotIn("must-not-archive-when-denied", json.dumps(shipped[0]))
+                self.assertIn("raw_payload", shipped[1], "post-authorization TLS failure retains target request payload")
+
+            # (4b) Invalid configs under OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true must fail closed:
+            #      malformed JSON, partial config missing token/url, missing boolean field, and non-bool string/int.
+            invalid_configs = [
+                ("malformed_json", "{not-json"),
+                ("non_dict_json", '["allow_tls_decryption", true]'),
+                ("partial_missing_token", json.dumps({"allow_tls_decryption": True})),
+                (
+                    "missing_bool_field",
+                    json.dumps({
+                        "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                        "ingest_token": "ds_ta_SyntheticMissingBoolToken0002",
+                    }),
+                ),
+                (
+                    "string_true_not_bool",
+                    json.dumps({
+                        "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                        "ingest_token": "ds_ta_SyntheticStringBoolToken0003",
+                        "allow_tls_decryption": "true",
+                    }),
+                ),
+                (
+                    "int_one_not_bool",
+                    json.dumps({
+                        "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                        "ingest_token": "ds_ta_SyntheticIntBoolToken0004",
+                        "allow_tls_decryption": 1,
+                    }),
+                ),
+            ]
+            for case_name, cfg_content in invalid_configs:
+                with self.subTest(invalid_config=case_name):
+                    with lock:
+                        shipped.clear()
+                    with tempfile.TemporaryDirectory() as tmp:
+                        cfg_path = Path(tmp) / "ingest.json"
+                        cfg_path.write_text(cfg_content, encoding="utf-8")
+                        addon = DeepSonarTrafficAuditAddon(
+                            output_dir=tmp,
+                            ingest_config_path=str(cfg_path),
+                            async_session_factory=_TlsFailSession,
+                            handshake_retry_delays_s=(),
+                            shipper_poll_interval_s=0.03,
+                            shipper_retry_delays_s=(0.01,),
+                        )
+                        try:
+                            self.assertFalse(addon._tls_decryption_authorized)
+                            asyncio.run(addon.request(_target_flow()))
+                            if addon._shipper is not None:
+                                addon._shipper.flush(timeout_s=1.0)
+                        finally:
+                            addon.done()
+                        self.assertEqual(list((Path(tmp) / "blobs").glob("*")), [])
+                        manifest_text = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8")
+                        self.assertNotIn("must-not-archive-when-denied", manifest_text)
+                        for rec in shipped:
+                            self.assertNotIn("raw_payload", rec)
+                            self.assertNotIn("must-not-archive-when-denied", json.dumps(rec))
+
+            # (4c) Explicit allow_tls_decryption=false in valid ingest.json stays metadata-only.
+            with lock:
+                shipped.clear()
             with tempfile.TemporaryDirectory() as tmp:
                 cfg_path = Path(tmp) / "ingest.json"
                 cfg_path.write_text(
@@ -1985,6 +2088,7 @@ class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
                     shipper_retry_delays_s=(0.01,),
                 )
                 try:
+                    self.assertFalse(addon._tls_decryption_authorized)
                     asyncio.run(addon.request(_target_flow()))
                     assert addon._shipper is not None
                     self.assertTrue(addon._shipper.flush(timeout_s=3.0))

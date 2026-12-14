@@ -1375,10 +1375,12 @@ class DeepSonarTrafficAuditAddon:
             or bool(resolved_cfg_path)
             or transparent_enabled
         )
-        # Fail closed: TLS-failure decrypted request payload retention requires explicit
-        # TLS decryption authorization (constructor, ingest.json, or transparent MITM env).
+        # Fail closed: OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT only indicates the proxy is running.
+        # TLS-failure decrypted request payload archival requires explicit per-Attempt authorization
+        # via allow_tls_decryption=True or a valid sidecar ingest.json with boolean allow_tls_decryption=true.
+        self._explicit_tls_decryption_arg = allow_tls_decryption
         self._tls_decryption_authorized = (
-            bool(allow_tls_decryption) if allow_tls_decryption is not None else transparent_enabled
+            bool(allow_tls_decryption) if allow_tls_decryption is not None else False
         )
         initial_secrets = {
             s.strip()
@@ -1456,8 +1458,13 @@ class DeepSonarTrafficAuditAddon:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return
-        if isinstance(data, dict):
-            self._apply_sidecar_config(data)
+        if not isinstance(data, dict):
+            return
+        url = str(data.get("ingest_url") or "").strip()
+        token = str(data.get("ingest_token") or "").strip()
+        if not url or not token:
+            return
+        self._apply_sidecar_config(data)
 
     def _apply_sidecar_config(self, cfg: dict[str, Any]) -> None:
         if cfg.get("job_id"):
@@ -1468,7 +1475,9 @@ class DeepSonarTrafficAuditAddon:
             self.agent_instance_id = str(cfg["agent_instance_id"]) or None
         if cfg.get("agent_role"):
             self.agent_role = str(cfg["agent_role"])
-        if isinstance(cfg.get("allow_tls_decryption"), bool):
+        if self._explicit_tls_decryption_arg is None:
+            self._tls_decryption_authorized = cfg.get("allow_tls_decryption") is True
+        elif isinstance(cfg.get("allow_tls_decryption"), bool):
             self._tls_decryption_authorized = bool(cfg["allow_tls_decryption"])
         token = cfg.get("ingest_token")
         if isinstance(token, str) and token.strip():
