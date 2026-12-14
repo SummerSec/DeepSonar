@@ -60,6 +60,13 @@ import { buildVerifyJobPrompt } from "./verify-prompt.js";
 import { readFrozenReportInput } from "./report-input.js";
 import { REPORT_QUANTITY_VERBATIM_NOTE } from "./report-numeric-fidelity.js";
 import { publishStream } from "./stream-bus.js";
+import {
+  buildInjectedMessageEvent,
+  buildToolCompletedStreamFrame,
+  buildToolProgressStreamFrame,
+  buildToolStartedStreamFrame,
+  buildUserMessageStreamFrame,
+} from "./process-stream-events.js";
 import { CONTROL_MCP_NAME, CONTROL_SEMANTIC_EVENT_TYPES } from "./platform-control.js";
 import { subscribeCanvasUpdates } from "./canvas-updates.js";
 import { persistJobToolProgress } from "./domains/canvas/job-tool-progress.js";
@@ -1747,6 +1754,41 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
   });
   if (provider === "dsh" && !dshProvider) throw new Error("DSH_RUNTIME_PROJECTION_UNSUPPORTED");
 
+  const emitNormalizedStreamEvent = (e: Record<string, unknown>) => {
+    const type = String(e.type ?? "");
+    const persisted = evidenceWriter.appendNormalized(e);
+    streamPublishTail = streamPublishTail
+      .then(() => persisted)
+      .then((evidenceSeq) => {
+        completionDiagnostics.observePersisted(e, evidenceSeq);
+        // 实时流：选择性字段转发（输入/输出可能很大，只取摘要）
+        if (type === "tool.call.started") {
+          const toolName = String(e.toolName ?? "tool");
+          const action = actionOf(toolName, e.input);
+          publishStream(jobId, buildToolStartedStreamFrame(e, toolName, action), evidenceAttemptId, evidenceSeq);
+          recordToolCallActivity("started", toolName, typeof e.callId === "string" ? e.callId : null);
+          const now = Date.now();
+          if (now - lastActionPush > 1500) {
+            lastActionPush = now;
+            void persistJobToolProgress(sql, { canvasId, jobId, action }).catch(() => {});
+          }
+        } else if (type === "tool.call.progress") {
+          publishStream(jobId, buildToolProgressStreamFrame(e), evidenceAttemptId, evidenceSeq);
+        } else if (type === "tool.call.completed") {
+          const toolName = String(e.toolName ?? "tool");
+          publishStream(jobId, buildToolCompletedStreamFrame(e), evidenceAttemptId, evidenceSeq);
+          recordToolCallActivity("completed", toolName, typeof e.callId === "string" ? e.callId : null);
+        } else if (type === "text.delta" || type === "reasoning.delta") {
+          publishStream(jobId, { type, delta: String(e.delta ?? "").slice(0, 500) }, evidenceAttemptId, evidenceSeq);
+        } else if (type === "message.user") {
+          publishStream(jobId, buildUserMessageStreamFrame(e), evidenceAttemptId, evidenceSeq);
+        } else if (type.startsWith("run.") || type.startsWith("message.")) {
+          publishStream(jobId, { type, text: typeof e.text === "string" ? e.text.slice(0, 300) : undefined }, evidenceAttemptId, evidenceSeq);
+        }
+      })
+      .catch(() => {});
+  };
+
   let result: Awaited<ReturnType<typeof runRealAgent>>;
   let checkpointContext: Awaited<ReturnType<typeof prepareHumanCheckpointContext>> | undefined;
   try {
@@ -1837,9 +1879,13 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
             : semanticState.done ? "done" : semanticState.hub ? "hub_decision" : null, () => semanticState.human?.payload.subject ?? null);
           platformRuntimeRegistered = true;
         }
-        const disposeHumanMessages = await registerHumanMessageRuntime(jobId, { sendMessage, writeWorkspaceFile },attemptId!);
+        const sendRecorded = (source: "human" | "broadcast") => async (content: string) => {
+          await sendMessage(content);
+          emitNormalizedStreamEvent(buildInjectedMessageEvent(source, content));
+        };
+        const disposeHumanMessages = await registerHumanMessageRuntime(jobId, { sendMessage: sendRecorded("human"), writeWorkspaceFile },attemptId!);
         const disposeCanvas = canvasId && snapshot.agent_runtime?.capabilities.incrementalMessages === true
-          ? await subscribeCanvasUpdates(canvasId, jobId, sendMessage)
+          ? await subscribeCanvasUpdates(canvasId, jobId, sendRecorded("broadcast"))
           : undefined;
         return async () => {
           await disposeHumanMessages();
@@ -1861,50 +1907,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
         console.warn(`[real-agent] ${warning.code} in job ${jobId}: ${warning.detail ?? ""}`);
       },
       onRuntimeArtifact: (artifact) => evidenceWriter.appendRuntimeArtifact(artifact),
-      onEvent: (e) => {
-        const type = String(e.type ?? "");
-        const persisted = evidenceWriter.appendNormalized(e);
-        streamPublishTail = streamPublishTail
-          .then(() => persisted)
-          .then((evidenceSeq) => {
-        completionDiagnostics.observePersisted(e, evidenceSeq);
-        // 实时流：选择性字段转发（输入/输出可能很大，只取摘要）
-        if (type === "tool.call.started") {
-          const toolName = String(e.toolName ?? "tool");
-          const action = actionOf(toolName, e.input);
-          publishStream(jobId, {
-            type,
-            toolName,
-            action,
-            callId: typeof e.callId === "string" ? e.callId : undefined,
-            input: e.input,
-          }, evidenceAttemptId, evidenceSeq);
-          recordToolCallActivity("started", toolName, typeof e.callId === "string" ? e.callId : null);
-          const now = Date.now();
-          if (now - lastActionPush > 1500) {
-            lastActionPush = now;
-            void persistJobToolProgress(sql, { canvasId, jobId, action }).catch(() => {});
-          }
-        } else if (type === "tool.call.completed") {
-          const toolName = String(e.toolName ?? "tool");
-          publishStream(jobId, {
-            type,
-            toolName: e.toolName,
-            callId: e.callId,
-            isError: e.isError === true,
-            result: e.result,
-            error: e.error,
-            exit: e.exit,
-          }, evidenceAttemptId, evidenceSeq);
-          recordToolCallActivity("completed", toolName, typeof e.callId === "string" ? e.callId : null);
-        } else if (type === "text.delta" || type === "reasoning.delta") {
-          publishStream(jobId, { type, delta: String(e.delta ?? "").slice(0, 500) }, evidenceAttemptId, evidenceSeq);
-        } else if (type.startsWith("run.") || type.startsWith("message.")) {
-          publishStream(jobId, { type, text: typeof e.text === "string" ? e.text.slice(0, 300) : undefined }, evidenceAttemptId, evidenceSeq);
-        }
-          })
-          .catch(() => {});
-      },
+      onEvent: emitNormalizedStreamEvent,
     },
   ).catch(async (error) => {
     const message = error instanceof Error ? error.message : String(error);

@@ -29,6 +29,11 @@ import {
   streamCursor,
 } from "./stream-bus.js";
 import {
+  buildInjectedMessageEvent,
+  buildToolProgressStreamFrame,
+  buildUserMessageStreamFrame,
+} from "./process-stream-events.js";
+import {
   PROCESS_STREAM_TOPOLOGY_CONCLUSIONS,
   STREAM_WS_UNAVAILABLE_CODE,
   STREAM_WS_UNAVAILABLE_REASON,
@@ -271,4 +276,44 @@ test("publish path waits for persistence ack before bus delivery", () => {
   assert.match(source, /appendNormalized\(e\)/);
   assert.match(source, /streamPublishTail[\s\S]*?persisted[\s\S]*?publishStream/);
   assert.match(source, /evidenceSeq/);
+  assert.match(source, /type === "tool\.call\.progress"/);
+  assert.match(source, /type === "message\.user"/);
+});
+
+test("process-stream-events projects bounded tool progress and injected human/broadcast messages", () => {
+  const progress = buildToolProgressStreamFrame({
+    callId: "call-42",
+    toolName: "bash",
+    content: { content: [{ type: "text", text: "line 1" }, { type: "text", text: "line 2" }] },
+  });
+  assert.deepEqual(progress, {
+    type: "tool.call.progress",
+    callId: "call-42",
+    toolName: "bash",
+    content: "line 1\nline 2",
+  });
+
+  const human = buildInjectedMessageEvent(
+    "human",
+    "[DeepSonar 人工消息]\nmessage_id: msg-1\n\n请重点检查 /api/admin 鉴权\n\n不可变附件：\n无\n\n请明确处理",
+  );
+  assert.deepEqual(human, {
+    type: "message.user",
+    source: "human",
+    sender: "人工",
+    messageId: "msg-1",
+    text: "请重点检查 /api/admin 鉴权",
+  });
+
+  const broadcast = buildInjectedMessageEvent(
+    "broadcast",
+    "[DeepSonar 画布增量通知]\nnode_id: n1\ntitle: 发现越权入口\nsource_job_id: j1\nsource_role: recon\ncreated_at: 2026-12-14\ndata: {\"path\":\"/admin\"}",
+  );
+  assert.deepEqual(buildUserMessageStreamFrame(broadcast), {
+    type: "message.user",
+    source: "broadcast",
+    sender: "recon",
+    title: "发现越权入口",
+    text: "{\"path\":\"/admin\"}",
+  });
 });
