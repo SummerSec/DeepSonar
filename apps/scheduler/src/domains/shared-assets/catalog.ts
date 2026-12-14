@@ -33,7 +33,9 @@ export interface JobSharedAssetCatalogEntry {
   bytes?: number;
   content_type?: string;
   origin?: string;
+  summary?: string | null;
   labels?: Record<string, string>;
+  updated_at?: string | null;
   mount_path: string;
   /** Alias of mount_path for agents that look for a "read" path. */
   read_path: string;
@@ -59,9 +61,24 @@ export function buildJobSharedAssetCatalog(input: {
     const mountPath = typeof rest.mount_path === "string" && rest.mount_path
       ? rest.mount_path
       : `${SHARED_ASSETS_READONLY_ROOT}/unknown`;
+    const labels = (rest.labels && typeof rest.labels === "object" && !Array.isArray(rest.labels))
+      ? rest.labels as Record<string, string>
+      : undefined;
+    const summary = typeof rest.summary === "string" && rest.summary.trim()
+      ? rest.summary.trim()
+      : typeof labels?.summary === "string" && labels.summary.trim()
+        ? labels.summary.trim()
+        : undefined;
+    const updatedAt = rest.updated_at instanceof Date
+      ? rest.updated_at.toISOString()
+      : typeof rest.updated_at === "string" && rest.updated_at.trim()
+        ? rest.updated_at
+        : undefined;
     return {
       ...rest,
       key: typeof rest.key === "string" ? rest.key : "unknown",
+      ...(summary ? { summary } : {}),
+      ...(updatedAt ? { updated_at: updatedAt } : {}),
       mount_path: mountPath,
       read_path: mountPath,
     } as JobSharedAssetCatalogEntry;

@@ -36,6 +36,8 @@ export interface SharedAssetSelection {
   content_type: string;
   origin: SharedAssetOrigin;
   labels: Record<string, string>;
+  summary?: string | null;
+  updated_at?: string;
   blob_uri: string;
   mount_path: string;
 }
@@ -250,15 +252,161 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
   }
 }
 
-export async function listSharedAssets(input: { scope: SharedAssetScope; projectId?: string; findingId?: string; limit?: number; offset?: number }) {
+export async function listSharedAssets(input: { scope: SharedAssetScope; projectId?: string; findingId?: string; query?: string; limit?: number; offset?: number }) {
   const limit = Math.min(Math.max(input.limit ?? 50, 1), 100);
   const offset = Math.max(input.offset ?? 0, 0);
+  const query = input.query?.trim();
+  const pattern = query ? `%${query.replace(/[\\%_]/g, "\\$&")}%` : null;
   const rows = input.scope === "platform"
-    ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='platform' AND a.status<>'archived' ORDER BY a.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
+    ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='platform' AND a.status<>'archived' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
     : input.scope === "finding"
-      ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='finding' AND a.project_id=${input.projectId!} AND a.finding_id=${input.findingId!} AND a.status<>'archived' ORDER BY a.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
-      : await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='project' AND a.project_id=${input.projectId!} AND a.status<>'archived' ORDER BY a.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`;
+      ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='finding' AND a.project_id=${input.projectId!} AND a.finding_id=${input.findingId!} AND a.status<>'archived' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
+      : await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='project' AND a.project_id=${input.projectId!} AND a.status<>'archived' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`;
   return { items: rows, limit, offset };
+}
+
+export interface UpdateSharedAssetInput {
+  id: string;
+  expectedVersion: number;
+  actor: string;
+  content?: string;
+  contentType?: string;
+  summary?: string | null;
+  labels?: Record<string, string>;
+}
+
+/** 人工在线编辑共享资产：内容变化时追加新版本（旧版本不可变），摘要或标签可独立更新。 */
+export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<Record<string, unknown>> {
+  const hasContent = typeof input.content === "string";
+  const bytes = hasContent ? Buffer.from(input.content!, "utf8") : null;
+  if (bytes && bytes.byteLength > config.sharedAssets.maxFileBytes) throw new Error("asset_file_too_large");
+  const sha256 = bytes ? createHash("sha256").update(bytes).digest("hex") : null;
+  const blobUri = sha256 ? sharedAssetBlobUri(sha256) : null;
+  const store = bytes ? getSharedAssetBlobStore() : null;
+
+  return sql.begin(async (tx) => {
+    const [existing] = await tx`
+      SELECT a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type, v.created_at AS version_created_at
+      FROM shared_assets a
+      JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
+      WHERE a.id=${input.id} AND a.status='active'
+      FOR UPDATE OF a`;
+    if (!existing) throw new Error("asset_not_found");
+    if (Number(existing.current_version) !== input.expectedVersion) throw new Error("asset_version_conflict");
+
+    const quotaScopeKey = existing.scope_type === "platform"
+      ? "platform"
+      : existing.scope_type === "finding"
+        ? `finding:${String(existing.finding_id)}`
+        : `project:${String(existing.project_id)}`;
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`shared-assets:${quotaScopeKey}`}, 0))`;
+
+    const currentLabels = (existing.labels_json && typeof existing.labels_json === "object" && !Array.isArray(existing.labels_json))
+      ? { ...(existing.labels_json as Record<string, string>) }
+      : {};
+    const nextLabels = input.labels ? { ...input.labels } : currentLabels;
+    if (input.summary !== undefined) {
+      const trimmed = input.summary?.trim() ?? "";
+      if (trimmed) nextLabels.summary = trimmed;
+      else delete nextLabels.summary;
+    }
+
+    const contentChanged = Boolean(bytes && sha256 && sha256 !== String(existing.content_sha256));
+    if (!contentChanged) {
+      const [updated] = await tx`
+        UPDATE shared_assets SET labels_json=${tx.json(nextLabels)}
+        WHERE id=${existing.id}
+        RETURNING *`;
+      return {
+        ...updated,
+        current_version: Number(updated.current_version),
+        version_id: existing.version_id,
+        version: Number(existing.version),
+        content_sha256: existing.content_sha256,
+        bytes: Number(existing.bytes),
+        content_type: existing.content_type,
+        updated_at: existing.version_created_at,
+      };
+    }
+
+    const [sameHistorical] = await tx`
+      SELECT id, version FROM shared_asset_versions
+      WHERE asset_id=${existing.id} AND content_sha256=${sha256!}`;
+    if (sameHistorical) throw new Error("asset_content_version_exists");
+
+    const quota = existing.scope_type === "finding" ? config.sharedAssets.findingQuotaBytes
+      : existing.scope_type === "platform" ? config.sharedAssets.platformQuotaBytes
+        : config.sharedAssets.projectQuotaBytes;
+    const [usage] = existing.scope_type === "platform"
+      ? await tx`SELECT COALESCE(sum(v.bytes),0)::bigint AS bytes FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id WHERE a.scope_type='platform'`
+      : existing.scope_type === "finding"
+        ? await tx`SELECT COALESCE(sum(v.bytes),0)::bigint AS bytes FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id WHERE a.finding_id=${existing.finding_id}`
+        : await tx`SELECT COALESCE(sum(v.bytes),0)::bigint AS bytes FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id WHERE a.project_id=${existing.project_id} AND a.scope_type='project'`;
+    if (Number(usage?.bytes ?? 0) + bytes!.byteLength > quota) throw new Error("asset_quota_exceeded");
+
+    const contentType = validateAssetContentType(input.contentType ?? String(existing.content_type), String(existing.logical_key));
+    if (!(await store!.exists(blobUri!))) {
+      await store!.put(blobUri!, bytes!, { contentType });
+    }
+    await tx`INSERT INTO shared_asset_blobs (content_sha256,bytes,content_type,blob_uri) VALUES (${sha256!},${bytes!.byteLength},${contentType},${blobUri!}) ON CONFLICT (content_sha256) DO NOTHING`;
+    const nextVersion = Number(existing.current_version) + 1;
+    const [createdVersion] = await tx`
+      INSERT INTO shared_asset_versions ${tx({
+        asset_id: existing.id,
+        version: nextVersion,
+        content_sha256: sha256!,
+        bytes: bytes!.byteLength,
+        content_type: contentType,
+        origin: "human",
+        created_by: input.actor,
+        created_by_job_id: null,
+      })} RETURNING id, created_at`;
+    const [updated] = await tx`
+      UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
+      WHERE id=${existing.id}
+      RETURNING *`;
+    return {
+      ...updated,
+      current_version: nextVersion,
+      version_id: createdVersion.id,
+      version: nextVersion,
+      content_sha256: sha256!,
+      bytes: bytes!.byteLength,
+      content_type: contentType,
+      updated_at: createdVersion.created_at,
+    };
+  });
+}
+
+/**
+ * 删除共享资产：未被历史 Job 或人工消息引用时物理删除主记录与版本行（CAS blob 交由 GC）；
+ * 已有历史引用时转为归档，立即移出活跃列表、释放逻辑路径并保留审计追溯链。
+ */
+export async function deleteSharedAsset(id: string): Promise<{ deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null }> {
+  return sql.begin(async (tx) => {
+    const [existing] = await tx`SELECT id, status FROM shared_assets WHERE id=${id} FOR UPDATE`;
+    if (!existing) throw new Error("asset_not_found");
+    const [ref] = await tx`
+      SELECT 1 AS referenced
+      FROM shared_asset_versions v
+      WHERE v.asset_id=${id}
+        AND (
+          EXISTS (SELECT 1 FROM job_shared_asset_versions jv WHERE jv.version_id=v.id)
+          OR EXISTS (SELECT 1 FROM human_message_attachments ha WHERE ha.version_id=v.id)
+        )
+      LIMIT 1`;
+    if (ref) {
+      await tx`UPDATE shared_assets SET status='archived', archived_at=COALESCE(archived_at, now()) WHERE id=${id}`;
+      return {
+        deleted: true as const,
+        mode: "archived" as const,
+        id,
+        reason: "该数据已被历史任务或人工消息引用，已移出活跃数据列表并保留历史追溯记录。",
+      };
+    }
+    await tx`DELETE FROM shared_assets WHERE id=${id}`;
+    return { deleted: true as const, mode: "deleted" as const, id, reason: null };
+  });
 }
 
 export async function resolveSharedAssetSelection(db: typeof sql, projectId: string, findingIds: string[] = []): Promise<{ revision: string; assets: SharedAssetSelection[] }> {
@@ -269,7 +417,8 @@ export async function resolveSharedAssetSelection(db: typeof sql, projectId: str
   }
   const rows = await db`
     SELECT a.id AS asset_id,v.id AS version_id,v.version,a.scope_type AS scope,a.project_id,a.finding_id,
-           a.logical_key AS key,v.content_sha256 AS sha256,v.bytes,v.content_type,v.origin,a.labels_json AS labels,b.blob_uri
+           a.logical_key AS key,v.content_sha256 AS sha256,v.bytes,v.content_type,v.origin,a.labels_json AS labels,
+           v.created_at AS updated_at,b.blob_uri
     FROM shared_assets a
     JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version
     JOIN shared_asset_blobs b ON b.content_sha256=v.content_sha256
@@ -279,11 +428,23 @@ export async function resolveSharedAssetSelection(db: typeof sql, projectId: str
       OR (a.scope_type='platform' AND COALESCE(p.platform_enabled,false))
       OR (a.scope_type='finding' AND a.project_id=${projectId} AND a.finding_id=ANY(${ids.length ? ids : ["00000000-0000-0000-0000-000000000000"]}::uuid[]))
     ) ORDER BY a.scope_type,a.finding_id NULLS FIRST,a.logical_key,v.version`;
-  const assets = rows.map((row) => ({
-    ...row,
-    version: Number(row.version), bytes: Number(row.bytes),
-    mount_path: mountPathFor(row.scope as SharedAssetScope, row.finding_id as string | null, row.key as string),
-  })) as unknown as SharedAssetSelection[];
+  const assets = rows.map((row) => {
+    const labels = (row.labels && typeof row.labels === "object" && !Array.isArray(row.labels))
+      ? row.labels as Record<string, string>
+      : {};
+    const summary = typeof labels.summary === "string" && labels.summary.trim() ? labels.summary.trim() : null;
+    const updatedAt = row.updated_at instanceof Date
+      ? row.updated_at.toISOString()
+      : typeof row.updated_at === "string" ? row.updated_at : undefined;
+    return {
+      ...row,
+      version: Number(row.version), bytes: Number(row.bytes),
+      labels,
+      ...(summary ? { summary } : {}),
+      ...(updatedAt ? { updated_at: updatedAt } : {}),
+      mount_path: mountPathFor(row.scope as SharedAssetScope, row.finding_id as string | null, row.key as string),
+    };
+  }) as unknown as SharedAssetSelection[];
   const revision = createHash("sha256").update(JSON.stringify(assets.map(({ version_id, sha256, mount_path }) => ({ version_id, sha256, mount_path })))).digest("hex");
   return { revision, assets };
 }
