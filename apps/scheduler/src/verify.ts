@@ -54,7 +54,11 @@ import {
   shouldCreateHumanBlocker,
   type VerifySettleTerminal,
 } from "./verify-terminal.js";
-import { applyVulnologyGateToConfirm, hubVulnologySummary } from "./vulnology-gate.js";
+import {
+  applyVulnologyGateToConfirm,
+  createAuthoritativeVulnologyDigestResolver,
+  hubVulnologySummary,
+} from "./vulnology-gate.js";
 import {
   evidenceSignature,
   verificationState,
@@ -231,6 +235,7 @@ export function buildEvidenceSnapshot(
       limitations: verification.limitations ?? null,
       attempted_refutation: verification.attempted_refutation ?? [],
       environment: verification.environment ?? null,
+      ...(verification.vulnology !== undefined ? { vulnology: verification.vulnology } : {}),
       observed_content_digests: verification.observed_content_digests ?? null,
       content_readable: verification.content_readable !== false,
       content_unreadable_reason: verification.content_unreadable_reason ?? null,
@@ -524,7 +529,11 @@ export async function createVerifyRound(
   const originJobId = (opts.finding.job_id as string) ?? null;
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(opts.finding, evidence, originJobId);
   if (strategy.ok && !opts.manualOverride) {
-    await applyVulnologyGateToConfirm(opts.finding, evidence, gate, strategy);
+    await applyVulnologyGateToConfirm(opts.finding, evidence, gate, strategy, {
+      subjectRevision,
+      originJobId,
+      resolveAuthoritativeDigests: createAuthoritativeVulnologyDigestResolver(tx, opts.projectId),
+    });
   }
   await recordVerifyGateAudit(tx, {
     projectId: opts.projectId,
@@ -1023,7 +1032,11 @@ export async function closeVerifyRound(
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
-    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy);
+    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy, {
+      subjectRevision,
+      originJobId,
+      resolveAuthoritativeDigests: createAuthoritativeVulnologyDigestResolver(tx, String(job.project_id ?? "")),
+    });
   }
   await recordVerifyGateAudit(tx, {
     projectId: job.project_id as string,
@@ -1271,7 +1284,11 @@ export async function maybeReverifyAfterFollowup(
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (strategy.ok) {
-    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy);
+    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy, {
+      subjectRevision,
+      originJobId,
+      resolveAuthoritativeDigests: createAuthoritativeVulnologyDigestResolver(tx, String(job.project_id ?? "")),
+    });
   }
   await recordVerifyGateAudit(tx, {
     projectId: job.project_id as string,
@@ -1469,7 +1486,7 @@ export async function canvasFindingsConverged(
   const rules = projectId
     ? await rulesForProject(tx as unknown as typeof sql, String(projectId))
     : null;
-  const minVerifySeverity = rules?.minVerifySeverity ?? "high";
+  const minVerifySeverity = rules?.minVerifySeverity ?? "medium";
 
   const findings = await tx`
     SELECT f.id, f.verify_status, f.title, f.severity

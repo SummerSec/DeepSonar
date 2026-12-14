@@ -16,8 +16,16 @@ export type VulnologyReportSource = {
 export type VulnologyReportSummary = {
   status: string;
   mode: "advisory" | "enforce";
+  /** 三态：旧记录缺此字段时保持 null（unknown），绝不按旧 formal_verified 推断为 true。 */
+  deduction_proved: boolean | null;
+  independent_evidence_bound: boolean | null;
+  sources_anchored: boolean | null;
+  artifact_anchored: boolean | null;
   formal_verified: boolean;
   blocking: boolean;
+  request_source: string | null;
+  source_fact_id: string | null;
+  subject_revision: string | null;
   rule: string | null;
   verdict: string | null;
   lifted_parents: string[];
@@ -72,17 +80,27 @@ export function extractVulnologyReportSummary(
   if (!raw) return null;
   const status = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim() : "unknown";
   if (status === "disabled") return null;
+  const verifiedSources = normalizeSources(raw.verified_sources);
+  const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
   return {
     status,
     mode: raw.mode === "enforce" ? "enforce" : "advisory",
+    deduction_proved: optBool(raw.deduction_proved),
+    independent_evidence_bound: optBool(raw.independent_evidence_bound),
+    sources_anchored: optBool(raw.sources_anchored),
+    artifact_anchored: optBool(raw.artifact_anchored),
     formal_verified: raw.formal_verified === true,
     blocking: raw.blocking === true,
+    request_source: typeof raw.request_source === "string" && raw.request_source.trim() ? raw.request_source.trim() : null,
+    source_fact_id: typeof raw.source_fact_id === "string" && raw.source_fact_id.trim() ? raw.source_fact_id.trim() : null,
+    subject_revision:
+      typeof raw.subject_revision === "string" && raw.subject_revision.trim() ? raw.subject_revision.trim() : null,
     rule: typeof raw.rule === "string" && raw.rule.trim() ? raw.rule.trim() : null,
     verdict: typeof raw.verdict === "string" && raw.verdict.trim() ? raw.verdict.trim() : null,
     lifted_parents: stringList(raw.lifted_parents),
     failed_gates: stringList(raw.failed_gates),
     axioms: stringList(raw.axioms),
-    verified_sources: normalizeSources(raw.verified_sources),
+    verified_sources: verifiedSources,
     elapsed_ms: typeof raw.elapsed_ms === "number" && Number.isFinite(raw.elapsed_ms) ? raw.elapsed_ms : null,
     reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : null,
     correction_hint:
@@ -94,11 +112,18 @@ export function extractVulnologyReportSummary(
 
 const STATUS_LABEL: Record<string, string> = {
   proved: "已形式化证成（proved）",
+  deduction_only: "仅推导成立（未锚定源码，deduction_only）",
   safe: "规则判定安全（safe）",
   rejected: "前提或门禁未通过（rejected）",
   skipped_no_request: "未提交结构化证明请求（skipped_no_request）",
   unavailable: "平台形式化验证器暂不可用（unavailable）",
 };
+
+function triLabel(value: boolean | null, yes: string, no: string): string {
+  if (value === true) return yes;
+  if (value === false) return no;
+  return "unknown (legacy)";
+}
 
 /** 渲染单条 Finding 的形式化验证只读章节（无记录时返回空数组）。 */
 export function renderVulnologyReportLines(summary: VulnologyReportSummary | null | undefined): string[] {
@@ -112,6 +137,14 @@ export function renderVulnologyReportLines(summary: VulnologyReportSummary | nul
     `- Mode: ${modeLabel}${summary.blocking ? " · blocking" : ""}`,
   ];
   if (summary.rule) lines.push(`- Rule: \`${summary.rule}\``);
+  lines.push(
+    `- Proof split: deduction=${triLabel(summary.deduction_proved, "proved", "not_proved")} · independent_fact=${triLabel(summary.independent_evidence_bound, "bound", "unbound")} · sources_anchored=${triLabel(summary.sources_anchored, "yes", "no")} · artifact_anchored=${triLabel(summary.artifact_anchored, "yes", "no")}`,
+  );
+  if (summary.source_fact_id || summary.subject_revision) {
+    lines.push(
+      `- Provenance: source=${summary.request_source ?? "unknown"}${summary.source_fact_id ? ` · fact=${summary.source_fact_id}` : ""}${summary.subject_revision ? ` · revision=${summary.subject_revision}` : ""}`,
+    );
+  }
   if (summary.lifted_parents.length > 0) {
     lines.push(`- Lifted parents: ${summary.lifted_parents.map((p) => `\`${p}\``).join(", ")}`);
   }

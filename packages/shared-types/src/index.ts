@@ -13,6 +13,8 @@ import {
   ListCoverageFrontierPayload,
   UpsertCoverageItemsPayload,
 } from "./coverage.js";
+export * from "./vulnology.js";
+import { VulnologyEvidenceRequest } from "./vulnology.js";
 import { CandidateOutcomeClaim } from "./task-outcome.js";
 export * from "./task-outcome.js";
 import { ACTIVE_KNOWLEDGE_OPERATION_IDS, KnowledgeControlPayloadSchemas, KNOWLEDGE_OPERATION_IDS, KnowledgeMutationPayload, TASK_KNOWLEDGE_SUGGESTION_OPERATION } from "./project-knowledge.js";
@@ -388,6 +390,8 @@ export const VerificationEvidence = z
   exit_code: z.number().int().min(-2147483648).max(2147483647).optional(),
   attempted_refutation: z.array(nonEmptyText(2000)).max(20).optional(),
   limitations: z.array(z.string().max(1000).regex(/\S/)).max(20).optional(),
+  /** 显式提交的 DeepSonar-Vulnology Lean 4 形式化验证请求块。 */
+  vulnology: VulnologyEvidenceRequest.optional(),
   })
   .strict();
 export type VerificationEvidence = z.infer<typeof VerificationEvidence>;
@@ -518,6 +522,7 @@ export const FindingPayload = z
     quantities: optionalQuantities,
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
+    vulnology: VulnologyEvidenceRequest.optional(),
     raw: z.record(z.string(), z.unknown()).optional(), // SARIF result 原文
   })
   .strict()
@@ -545,6 +550,7 @@ export const EmitFindingDirectPayload = z
     quantities: optionalQuantities,
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
+    vulnology: VulnologyEvidenceRequest.optional(),
   })
   .strict();
 export type EmitFindingDirectPayload = z.infer<typeof EmitFindingDirectPayload>;
@@ -564,6 +570,7 @@ export const EmitFindingPayload = z
     quantities: optionalQuantities,
     impact: FindingImpact.optional(),
     outcome_claim: CandidateOutcomeClaim.optional(),
+    vulnology: VulnologyEvidenceRequest.optional(),
     payload_file: z.string().min(1).max(200).regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._/-]+$/).optional(),
   })
   .strict()
@@ -1834,7 +1841,7 @@ function platformToolDecision(name: PlatformToolName, config: PlatformToolConfig
   return inherited;
 }
 
-/** Ordinary optional tools default on; experimental knowledge tools require explicit opt-in. */
+/** Ordinary optional tools (including task knowledge suggestions) default on; experimental skill-suggestion tools require explicit opt-in. */
 export function resolvePlatformTools(
   roleName: string,
   roleKind: "role" | "hub" | "system",
@@ -1842,7 +1849,7 @@ export function resolvePlatformTools(
 ): PlatformToolName[] {
   const required = new Set(requiredPlatformTools(roleKind));
   return allowedPlatformTools(roleName, roleKind).filter((name) => required.has(name)
-    || (name === "suggest_project_skills" || name === "record_skill_choice" || name === TASK_KNOWLEDGE_SUGGESTION_OPERATION
+    || (name === "suggest_project_skills" || name === "record_skill_choice"
       ? platformToolDecision(name, config) === true : platformToolDecision(name, config) !== false));
 }
 

@@ -799,7 +799,7 @@ export function SettingsPanel({
                 </div>
                 <div className="ds-setting-row-control">
                   <SearchableSelect
-                    value={rules.minVerifySeverity ?? "high"}
+                    value={rules.minVerifySeverity ?? "medium"}
                     onChange={(next) =>
                       setRules({
                         ...rules,
@@ -808,8 +808,8 @@ export function SettingsPanel({
                     }
                     options={[
                       { value: "critical", label: "critical · 仅严重" },
-                      { value: "high", label: "high · 高危及以上（推荐）" },
-                      { value: "medium", label: "medium · 中危及以上" },
+                      { value: "high", label: "high · 高危及以上" },
+                      { value: "medium", label: "medium · 中危及以上（推荐）" },
                       { value: "low", label: "low · 低危及以上" },
                       { value: "info", label: "info · 全部" },
                     ]}

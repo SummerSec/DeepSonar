@@ -8,6 +8,7 @@ import type { FindingDetail } from "./api";
 
 export type VulnologyStatus =
   | "proved"
+  | "deduction_only"
   | "safe"
   | "rejected"
   | "skipped_no_request"
@@ -25,13 +26,21 @@ export type VulnologyVerifiedSourceView = {
 export type VulnologyProjection = {
   status: VulnologyStatus;
   mode: "advisory" | "enforce";
+  deduction_proved: boolean | null;
+  independent_evidence_bound: boolean | null;
+  sources_anchored: boolean | null;
+  artifact_anchored: boolean | null;
   formal_verified: boolean;
   blocking: boolean;
   is_platform_fault: boolean;
   status_label: string;
   mode_label: string;
+  grounding_label: string;
   summary: string;
   boundary_note: string;
+  request_source: string | null;
+  source_fact_id: string | null;
+  subject_revision: string | null;
   rule: string | null;
   verdict: string | null;
   lifted_parents: string[];
@@ -75,6 +84,7 @@ function normalizeStatus(raw: unknown): VulnologyStatus | "disabled" {
   if (raw === "disabled") return "disabled";
   if (
     raw === "proved" ||
+    raw === "deduction_only" ||
     raw === "safe" ||
     raw === "rejected" ||
     raw === "skipped_no_request" ||
@@ -88,7 +98,11 @@ function normalizeStatus(raw: unknown): VulnologyStatus | "disabled" {
 const STATUS_META: Record<VulnologyStatus, { label: string; summary: string }> = {
   proved: {
     label: "形式化证成",
-    summary: "在提交的结构化证据与源码锚定前提下，Lean 4 内核完成定理检验。",
+    summary: "在独立证据与冻结源码 SHA-256 锚定前提下，Lean 4 内核完成定理检验。",
+  },
+  deduction_only: {
+    label: "仅推导通过",
+    summary: "Lean 4 在独立 Fact 给定的结构化前提下完成推导，但未附带已核验源码与冻结 Artifact 摘要锚定，不构成源码证据确认。",
   },
   safe: {
     label: "规则判安全",
@@ -138,22 +152,56 @@ export function projectFindingVulnology(
   if (status === "disabled") return null;
   const mode: "advisory" | "enforce" = raw.mode === "enforce" ? "enforce" : "advisory";
   const meta = STATUS_META[status];
+  const verifiedSources = parseSources(raw.verified_sources);
+  const formalVerified = raw.formal_verified === true;
+  const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+  const deductionProved = optBool(raw.deduction_proved);
+  const independentBound = optBool(raw.independent_evidence_bound);
+  const sourcesAnchored = optBool(raw.sources_anchored);
+  const artifactAnchored = optBool(raw.artifact_anchored);
+  const requestSource =
+    typeof raw.request_source === "string" && raw.request_source.trim() ? raw.request_source.trim() : null;
+  const groundingLabel =
+    independentBound === null
+      ? "历史记录（未经独立绑定与锚定校验）"
+      : formalVerified && independentBound && sourcesAnchored === true && artifactAnchored === true
+        ? "推导成立 · 独立证据与冻结源码锚定"
+        : status === "deduction_only"
+          ? sourcesAnchored === true && artifactAnchored === false
+            ? "仅推导通过（缺少平台权威冻结附件锚定）"
+            : "仅纯逻辑推导通过（未锚定源码）"
+          : deductionProved === true && !independentBound
+            ? "仅创建方候选推导（非独立核验）"
+            : deductionProved === true && sourcesAnchored === true && artifactAnchored === false
+              ? "源码摘要与平台权威清单不一致"
+              : requestSource === "maker_finding_candidate"
+                ? "来源：创建方只读候选"
+                : "未正式证成";
   return {
     status,
     mode,
-    formal_verified: raw.formal_verified === true,
+    deduction_proved: deductionProved,
+    independent_evidence_bound: independentBound,
+    sources_anchored: sourcesAnchored,
+    artifact_anchored: artifactAnchored,
+    formal_verified: formalVerified,
     blocking: raw.blocking === true,
     is_platform_fault: status === "unavailable",
     status_label: meta.label,
     mode_label: mode === "enforce" ? "强制硬门" : "观察兼容模式",
+    grounding_label: groundingLabel,
     summary: meta.summary,
     boundary_note: "条件可靠性边界：仅验证给定证据前提下的推导严密性，不替代动态复现、独立 Verify 或人工处置。",
+    request_source: requestSource,
+    source_fact_id: typeof raw.source_fact_id === "string" && raw.source_fact_id.trim() ? raw.source_fact_id.trim() : null,
+    subject_revision:
+      typeof raw.subject_revision === "string" && raw.subject_revision.trim() ? raw.subject_revision.trim() : null,
     rule: typeof raw.rule === "string" && raw.rule.trim() ? raw.rule.trim() : null,
     verdict: typeof raw.verdict === "string" && raw.verdict.trim() ? raw.verdict.trim() : null,
     lifted_parents: stringList(raw.lifted_parents),
     failed_gates: stringList(raw.failed_gates),
     axioms: stringList(raw.axioms),
-    verified_sources: parseSources(raw.verified_sources),
+    verified_sources: verifiedSources,
     elapsed_ms: typeof raw.elapsed_ms === "number" && Number.isFinite(raw.elapsed_ms) ? raw.elapsed_ms : null,
     reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : null,
     correction_hint:

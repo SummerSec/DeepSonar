@@ -2679,7 +2679,7 @@ WHERE r.builtin = true;
 INSERT INTO global_settings (id, rules_json) VALUES (
   'global',
   '{
-    "minVerifySeverity": "high",
+    "minVerifySeverity": "medium",
     "maxFollowupsPerJob": 60,
     "maxFollowupDepth": 12,
     "maxAutoRetries": 6,

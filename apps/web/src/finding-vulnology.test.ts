@@ -170,4 +170,51 @@ test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and un
     assert.match(html, /条件可靠性边界/);
     assert.equal(detail.finding.verify_status, item.verifyStatus);
   }
+
+  // Legacy audit record missing new provenance fields MUST keep null and never upgrade to bound
+  const legacyDetail = makeDetail({
+    status: "proved",
+    mode: "advisory",
+    formal_verified: true,
+    rule: "CWE-125",
+  });
+  const legacyProjection = projectFindingVulnology(legacyDetail);
+  assert.ok(legacyProjection);
+  assert.equal(legacyProjection.independent_evidence_bound, null);
+  assert.equal(legacyProjection.deduction_proved, null);
+  assert.equal(legacyProjection.sources_anchored, null);
+  assert.equal(legacyProjection.artifact_anchored, null);
+  assert.match(renderPanel(legacyDetail), /历史记录（未经独立绑定与锚定校验）/);
+
+  // Explicitly distinguish unanchored deduction_only vs maker-only candidate deduction
+  const unanchoredHtml = renderPanel(
+    makeDetail({
+      status: "deduction_only",
+      mode: "advisory",
+      deduction_proved: true,
+      independent_evidence_bound: true,
+      sources_anchored: false,
+      artifact_anchored: false,
+      formal_verified: false,
+      request_source: "independent_fact",
+      rule: "synthetic.bounds.check",
+    }),
+  );
+  assert.match(unanchoredHtml, /仅推导通过.*仅纯逻辑推导通过（未锚定源码）/s);
+
+  const candidateHtml = renderPanel(
+    makeDetail({
+      status: "rejected",
+      mode: "advisory",
+      deduction_proved: true,
+      independent_evidence_bound: false,
+      sources_anchored: false,
+      artifact_anchored: false,
+      formal_verified: false,
+      request_source: "maker_finding_candidate",
+      rule: "synthetic.bounds.check",
+      failed_gates: ["Vulnology.independent_evidence_required"],
+    }),
+  );
+  assert.match(candidateHtml, /仅创建方候选推导（非独立核验）/);
 });

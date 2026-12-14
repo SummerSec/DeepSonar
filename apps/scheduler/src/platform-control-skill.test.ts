@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { ControlToolInputSchemasJson, HumanPayload, resolvePlatformTools, SubmitTaskKnowledgeSuggestionPayload } from "@deepsonar/shared-types";
+import { ControlToolInputSchemasJson, HumanPayload, resolvePlatformTools, resolvePlatformToolsTightened, SubmitTaskKnowledgeSuggestionPayload } from "@deepsonar/shared-types";
 import {
   DEEPSONAR_CONTROL_SKILL,
   DEEPSONAR_CONTROL_SKILL_NAME,
@@ -15,10 +15,15 @@ import { platformToolGuide } from "./platform-tools.js";
 test("任务知识建议使用严格的普通业务 Job 契约", () => {
   const operation = "submit_task_knowledge_suggestion";
   const enabled = { [operation]: true };
+  const disabled = { [operation]: false };
   assert.equal(ControlToolInputSchemasJson[operation].type, "object");
+  assert.ok(resolvePlatformTools("explore", "role", {}).includes(operation));
   assert.ok(resolvePlatformTools("explore", "role", enabled).includes(operation));
-  assert.ok(!resolvePlatformTools("explore", "role", {}).includes(operation));
+  assert.ok(!resolvePlatformTools("explore", "role", disabled).includes(operation));
+  assert.ok(!resolvePlatformToolsTightened("explore", "role", {}, disabled).includes(operation));
+  assert.ok(!resolvePlatformToolsTightened("explore", "role", disabled, enabled).includes(operation));
   assert.ok(!resolvePlatformTools("hub_reason", "hub", enabled).includes(operation));
+  assert.ok(!resolvePlatformTools("verify", "system", enabled).includes(operation));
   assert.ok(!resolvePlatformTools("report", "system", enabled).includes(operation));
   const evidence = { kind: "fact", ref: "9d4a640a-f1ae-4e61-8d0c-e5f86e2c580f" };
   const item = { kind: "memory", title: "导出格式", scope: "v2 的离线导出", content: "使用 UTF-8。", evidence_refs: [evidence] };

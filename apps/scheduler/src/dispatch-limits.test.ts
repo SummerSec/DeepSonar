@@ -455,7 +455,7 @@ test("verify scope only reads minVerifySeverity; leftover list aliases are ignor
   const aliasOnly = await globalRules(
     fakeDb([{ rules_json: { autoVerifySeverities: ["info"], hubWaitSeverities: ["low"] } }]),
   );
-  assert.equal(aliasOnly.minVerifySeverity, "high");
+  assert.equal(aliasOnly.minVerifySeverity, "medium");
 });
 
 test("leftover Claude/Codex/OpenCode CLI caps are not first-class concurrency keys", async () => {

@@ -1589,6 +1589,7 @@ export function createEventIngestionSideEffectApplication(
         raw_json: {
           ...sourceRaw,
           ...(outcomeAdmission ? { task_outcome_admission: outcomeAdmission } : {}),
+          ...(normalized.vulnology ? { vulnology: normalized.vulnology } : {}),
           impact: normalized.impact ?? null,
           ...(normalized.quantities && normalized.quantities.length > 0 ? { quantities: normalized.quantities } : {}),
         } as never,

@@ -3,6 +3,7 @@ import { projectFindingVulnology, type VulnologyStatus } from "./finding-vulnolo
 
 const BADGE_CLASS: Record<VulnologyStatus, string> = {
   proved: "bg-emerald-500/15 text-emerald-300 ring-emerald-400/30",
+  deduction_only: "bg-indigo-500/15 text-indigo-200 ring-indigo-400/30",
   safe: "bg-sky-500/15 text-sky-300 ring-sky-400/30",
   rejected: "bg-amber-500/15 text-amber-200 ring-amber-400/30",
   skipped_no_request: "bg-zinc-500/15 text-zinc-300 ring-zinc-400/25",
@@ -37,6 +38,9 @@ export function FindingVulnologyPanel({ detail }: { detail: FindingDetail }) {
         </span>
         <span className="rounded-full bg-white/[.035] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400 ring-1 ring-white/[.07]">
           {view.mode_label}
+        </span>
+        <span className="rounded-full bg-white/[.035] px-2.5 py-0.5 text-[11px] text-zinc-300 ring-1 ring-white/[.07]">
+          {view.grounding_label}
         </span>
         {view.blocking && (
           <span className="rounded-full bg-red-500/15 px-2 py-0.5 font-mono text-[10px] text-red-300 ring-1 ring-red-400/30">
