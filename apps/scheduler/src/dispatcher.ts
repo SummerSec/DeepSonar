@@ -163,7 +163,7 @@ import {
 import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimContentionWake, noteCredentialCapacityWake } from "./schedule-wake.js";
 import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
-import { isHumanMessageHubTrigger, parseJobPayloadObject } from "./domains/hub-orchestration/human-message-hub.js";
+import { isParallelDispatchAuthorizedHub, parseJobPayloadObject } from "./domains/hub-orchestration/human-message-hub.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
 import { hostDiskAllowsDispatch, refreshHostDiskPressure } from "./host-disk.js";
 import { openSandboxAllowsDispatch, refreshOpenSandboxServerStatus } from "./opensandbox-health.js";
@@ -237,7 +237,6 @@ export interface GraphEligibilityState {
   waitingEvidence?: boolean;
   rootStatus?: string | null;
   activeCanvasJob?: boolean;
-  hasPlannedHumanMessage?: boolean;
 }
 
 /** Page-scoped graph facts loaded once before candidate evaluation. */
@@ -314,9 +313,6 @@ export async function loadGraphEligibilityBatch(
       ? tx`
           SELECT canvas_id,
                  (array_agg(id ORDER BY created_at ASC, id ASC) FILTER (WHERE type = 'hub_reason'))[1] AS oldest_hub_id,
-                 COALESCE(array_agg(id) FILTER (WHERE type = 'hub_reason' AND EXISTS (
-                   SELECT 1 FROM human_messages hm WHERE hm.target_job_id = jobs.id AND hm.delivery_status = 'planned'
-                 )), ARRAY[]::uuid[]) AS planned_human_hub_ids,
                  (array_agg(id ORDER BY created_at ASC, id ASC) FILTER (
                    WHERE type = 'report'
                      AND COALESCE(payload_json->>'kind', 'task_report') <> 'finding_report'
@@ -353,7 +349,6 @@ export async function loadGraphEligibilityBatch(
     const oldestReportId = reportScope === "finding_report"
       ? oldest?.oldest_finding_report_id
       : oldest?.oldest_task_report_id;
-    const plannedHumanHubIds = Array.isArray(oldest?.planned_human_hub_ids) ? oldest.planned_human_hub_ids : [];
     systemStates.set(String(job.id ?? ""), {
       activeHub: Boolean(current.active_hub),
       activeWaitingHuman: Boolean(current.active_waiting_human),
@@ -362,7 +357,6 @@ export async function loadGraphEligibilityBatch(
       rootStatus: (current.root_status as string | null) ?? null,
       pendingHubOlder: Boolean(oldest?.oldest_hub_id && oldest.oldest_hub_id !== job.id),
       pendingReportOlder: Boolean(oldestReportId && oldestReportId !== job.id),
-      hasPlannedHumanMessage: plannedHumanHubIds.some((hubId) => String(hubId) === String(job.id ?? "")),
     });
   }
   return {
@@ -378,11 +372,13 @@ export function graphEligibilityReason(
 ): string | null {
   const type = String(job.type ?? "");
   if (type === "hub_reason") {
-    const humanMessageHub = isHumanMessageHubTrigger(job.payload_json) || Boolean(state.hasPlannedHumanMessage);
+    // 仅显式授权并行增派（parallel_dispatch=true）的 Hub 豁免 canvas_busy；
+    // 普通人工消息与自动收敛 Hub 均遵守 canvas_busy，且任何 Hub 均不得绕过 activeHub / waiting_human / pendingHubOlder / root_finished。
+    const parallelDispatchHub = isParallelDispatchAuthorizedHub(job.payload_json);
     if (state.activeHub) return "hub_active";
-    if (!humanMessageHub && state.activeWaitingHuman) return "waiting_human";
+    if (state.activeWaitingHuman) return "waiting_human";
     if (state.pendingHubOlder) return "hub_pending_older";
-    if (!humanMessageHub && state.activeRole) return "canvas_busy";
+    if (!parallelDispatchHub && state.activeRole) return "canvas_busy";
     if (state.rootStatus && ["analysis_complete", "reporting", "succeeded"].includes(state.rootStatus)) {
       return "root_finished";
     }
@@ -539,7 +535,7 @@ async function graphEligibilityReasonFromDb(
     });
   }
 
-  const [activeHub, activeWaitingHuman, activeRole, root, oldestPendingHub, plannedHumanMsg] = await Promise.all([
+  const [activeHub, activeWaitingHuman, activeRole, root, oldestPendingHub] = await Promise.all([
     tx`SELECT 1 FROM jobs WHERE canvas_id = ${canvasId} AND id <> ${id} AND type = 'hub_reason'
        AND status = ANY(${["claimed", "provisioning", "running", "waiting_human"]}) LIMIT 1`,
     tx`SELECT 1 FROM jobs WHERE canvas_id = ${canvasId} AND id <> ${id} AND status = 'waiting_human' LIMIT 1`,
@@ -550,7 +546,6 @@ async function graphEligibilityReasonFromDb(
     tx`SELECT id FROM jobs
        WHERE canvas_id = ${canvasId} AND type = 'hub_reason' AND status = 'pending'
        ORDER BY created_at ASC, id ASC LIMIT 1`,
-    tx`SELECT 1 FROM human_messages WHERE target_job_id = ${id} AND delivery_status = 'planned' LIMIT 1`,
   ]);
   return graphEligibilityReason(
     { type, payload_json: job.payload_json },
@@ -560,7 +555,6 @@ async function graphEligibilityReasonFromDb(
       pendingHubOlder: Boolean(oldestPendingHub[0]?.id && oldestPendingHub[0].id !== id),
       activeRole: recoveryTarget ? otherWork?.active_role !== false : activeRole.length > 0,
       rootStatus: (root[0]?.status as string | null) ?? null,
-      hasPlannedHumanMessage: plannedHumanMsg.length > 0,
     },
   );
 }

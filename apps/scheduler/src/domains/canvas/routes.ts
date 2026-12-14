@@ -312,7 +312,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
     const body = z.object({
       message_id: z.string().uuid(),
       target: z.discriminatedUnion("kind", [
-        z.object({ kind: z.literal("hub") }).strict(),
+        z.object({ kind: z.literal("hub"), parallel_dispatch: z.boolean().optional() }).strict(),
         z.object({ kind: z.literal("job"), node_id: z.string().uuid() }).strict(),
         z.object({kind:z.literal("request"),request_id:z.string().uuid(),expected_revision:z.number().int().min(0)}).strict(),
       ]),
@@ -343,7 +343,12 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         projectId: String(messageCanvas.project_id),
         resourceType: "human_message",
         result: "ok",
-        after: { canvas_id: id, target_kind: body.target.kind, attachment_count: body.attachment_version_ids.length },
+        after: {
+          canvas_id: id,
+          target_kind: body.target.kind,
+          parallel_dispatch: body.target.kind === "hub" && body.target.parallel_dispatch === true,
+          attachment_count: body.attachment_version_ids.length,
+        },
       });
       return reply.code(202).send(message);
     } catch (error) {
