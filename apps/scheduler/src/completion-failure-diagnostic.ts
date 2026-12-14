@@ -4,7 +4,35 @@ import { sql } from "./db.js";
 import type { JobEvidenceWriter } from "./evidence.js";
 import { PlatformRuntimeHandlerError, type PlatformRuntimeHandlerContext } from "./domains/platform-api/registry.js";
 import { completionDoneEventId, completionInputDigest, completionReceiptId } from "./domains/event-ingestion/completion-receipt.js";
-import { completionUnobservedMessage, type CompletionDiagnosticState } from "./completion-unobserved-message.js";
+import { completionUnobservedMessage, type CompletionDiagnosticState, type CompletionHostRejectionSummary } from "./completion-unobserved-message.js";
+
+const ANALYSIS_GATE_BLOCKER_KEYS = [
+  "active_work",
+  "active_attempt",
+  "unsettled_effect",
+  "no_role_work",
+  "coverage_frontier_incomplete",
+  "finding_not_converged",
+  "missing_verification_round",
+  "missing_human_blocker",
+  "open_round",
+  "other",
+] as const;
+
+function extractAnalysisGateBlockers(details: Record<string, unknown> | undefined): string[] {
+  const expected = details?.expected;
+  if (!expected || typeof expected !== "object" || Array.isArray(expected)) return [];
+  const rec = expected as Record<string, unknown>;
+  if (rec.kind !== "analysis_complete_gate") return [];
+  const counts = rec.observed_counts;
+  if (!counts || typeof counts !== "object" || Array.isArray(counts)) return [];
+  const out: string[] = [];
+  for (const key of ANALYSIS_GATE_BLOCKER_KEYS) {
+    const val = (counts as Record<string, unknown>)[key];
+    if (typeof val === "number" && Number.isSafeInteger(val) && val > 0) out.push(key);
+  }
+  return out;
+}
 
 const COMPLETION_STATES = new Set<CompletionDiagnosticState>([
   "no_durable_receipt_observed",
@@ -90,7 +118,7 @@ export function createCompletionFailureDiagnostics(input: {
   database?: typeof sql;
 }) {
   let lastTool: Record<string, unknown> | null = null;
-  let lastHostRejection: Record<string, unknown> | null = null;
+  let lastHostRejection: (CompletionHostRejectionSummary & { observed_at: string }) | null = null;
   let completionState: CompletionDiagnosticState | undefined;
   let acceptedReceiptEventId: string | null = null;
   let rejectedReceiptEventId: string | null = null;
@@ -109,9 +137,15 @@ export function createCompletionFailureDiagnostics(input: {
     wrapControlHandler(handler: (context: PlatformRuntimeHandlerContext) => Promise<Record<string, unknown>>) {
       return async (context: PlatformRuntimeHandlerContext) => {
         try { return await handler(context); } catch (error) {
-          lastHostRejection = { operation: code(context.operationId),
+          const gateBlockers = error instanceof PlatformRuntimeHandlerError
+            ? extractAnalysisGateBlockers(error.rejection?.details)
+            : [];
+          lastHostRejection = {
+            operation: code(context.operationId),
             code: error instanceof PlatformRuntimeHandlerError ? code(error.rejection?.errorCode ?? error.code) : "UNCLASSIFIED",
-            observed_at: new Date().toISOString() };
+            ...(gateBlockers.length ? { gateBlockers } : {}),
+            observed_at: new Date().toISOString(),
+          };
           throw error;
         }
       };
@@ -140,7 +174,10 @@ export function createCompletionFailureDiagnostics(input: {
     },
     missingCompletionError() {
       const error = new Error(completionUnobservedMessage({ jobId: input.jobId, attemptId: input.attemptId,
-        diagnostic: captureState, completionState, acceptedReceiptEventId, rejectedReceiptEventId, rejectionCode }));
+        diagnostic: captureState, completionState, acceptedReceiptEventId, rejectedReceiptEventId, rejectionCode,
+        lastHostRejection: lastHostRejection
+          ? { operation: lastHostRejection.operation, code: lastHostRejection.code, gateBlockers: lastHostRejection.gateBlockers }
+          : null }));
       Object.assign(error, { code: "AGENT_COMPLETION_UNOBSERVED" });
       return error;
     },
