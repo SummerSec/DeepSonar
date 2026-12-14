@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -301,7 +301,7 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 ### 任务会话收尾（#1197）
 
-`submit_task_knowledge_suggestion` 为可选 Job 控制操作，要求当前 Attempt 冻结工具授权与幂等键，返回持久回执。`GET /projects/:id/knowledge/closeout/:rootId` 返回该任务汇总状态、分页建议与评测摘要，详情重验来源与修订目标访问权限（已送评候选无法重验时，有任务读取权者仅见来源不可用通用状态；通用知识活动页不返回该送评工作或计入专用草稿）。`POST /projects/:id/knowledge/closeout/:rootId/evaluate` 以 `candidate_ref` 送评，要求项目读写与任务读权限，同候选复用原评测工作并写审计（以 `reused` 区分新建与复用）。
+`submit_task_knowledge_suggestion` 对普通业务角色默认启用（可通过全局/项目 `platform_tools` 收紧关闭，`hub`/`system` 角色不可用），要求当前 Attempt 冻结工具授权与幂等键，返回持久回执。`GET /projects/:id/knowledge/closeout/:rootId` 返回该任务汇总状态、分页建议与评测摘要，详情重验来源与修订目标访问权限（已送评候选无法重验时，有任务读取权者仅见来源不可用通用状态；通用知识活动页不返回该送评工作或计入专用草稿）。`POST /projects/:id/knowledge/closeout/:rootId/evaluate` 以 `candidate_ref` 送评，要求项目读写与任务读权限，同候选复用原评测工作并写审计（以 `reused` 区分新建与复用）。
 
 ### 项目知识来源与历史资格（#1035）
 
@@ -333,7 +333,7 @@ Control API 由 Scheduler 动态注册 operation、schema 与当前 Job 的 allo
 
 - **认证与逐层校验**：Agent 持短期 capability Bearer token 访问 `/control/v1/jobs/{jobId}/capabilities`、`/openapi.json` 与 `/control/v1/jobs/{jobId}/operations/{operationId}`。宿主依次校验 token hash、Job/project/canvas、Job active 状态、过期/撤销、snapshot hash、operation allowlist、共享 Zod schema、可见引用与业务状态；Job 终态后 token 失效，只读 graph/capability/Skill 查询同样受预算与脱敏约束。
 - **幂等键与两类操作**：全部 operation POST（含只读查询与 Skill 拉取）均要求 UUID `Idempotency-Key`。同 Scheduler 进程内接口缓存存活时，同 key、同 operation、同输入返回已有结果，改变 operation 或输入返回冲突；只读 key 仅作进程内请求缓存/冲突检查，不生成 durable receipt 且不跨重启保证幂等；改变语义或外部效果的操作依赖领域事件 dedup、唯一键或 effect settlement。
-- **读写分离**：能力发现、graph 查询与 Skill 拉取返回受治理只读结果；`emit_progress`、`emit_fact`、`emit_finding`、`submit_hub_decision`、`mark_job_done`、`request_human`、人工 ACK 与 Plan/PlanResult 为语义提交。v2 Plan/Result 在事件事务内复用 Hub Intent admission/materializer 派发依赖任务，complete/报告仍经全判据 authority 校验；v1 历史只读不作新执行输入。operation 不直接暴露数据库、容器、长期凭据、快照或终态修改。
+- **读写分离**：能力发现、graph 查询与 Skill 拉取返回受治理只读结果；`emit_progress`、`emit_fact`、`emit_finding`、`submit_hub_decision`、`mark_job_done`、`request_human`、人工 ACK 与 Plan/PlanResult 为语义提交。其中 `emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 接受严格 [VulnologyEvidenceRequest](../../packages/shared-types/src/vulnology.ts)（未知字段、非法路径或空前提返回 `model_correctable` `RepairFeedback`），合法载荷写入 Fact/Finding/Artifact 并透传至 Verify 形式化校验门禁。v2 Plan/Result 在事件事务内复用 Hub Intent admission/materializer 派发依赖任务，complete/报告仍经全判据 authority 校验；v1 历史只读不作新执行输入。operation 不直接暴露数据库、容器、长期凭据、快照或终态修改。
 
 ### 可行动人工请求（2026-11-09）
 

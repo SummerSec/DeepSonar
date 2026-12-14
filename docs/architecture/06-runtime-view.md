@@ -1,7 +1,7 @@
 # 06 运行时视图
 
 > 状态：**as-built**（#741；#767/#775 同步）。描述任务从入口到报告的正常链路，以及越权、超时、取消、重启、未知效果和人工路径。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 运行时主线由 Scheduler 编排，Hub 和 Agent 均通过有界上下文与 Job-scoped Control 操作参与。四层真相各自独立、不得以制造者文本互相替代：Canvas 为过程与观察真相，Artifact 为结构化内部写入真相，Evidence 为沙箱执行与原始证据真相，Report 为冻结输入后的对外投影。Job 与 Attempt 状态的完整规则见 [Scheduler 限界上下文](../ARCHITECTURE_SCHEDULER_BOUNDED_CONTEXTS.md)。
 
@@ -316,7 +316,7 @@ PostgreSQL 生命周期夹具通过真实 `closeVerifyRound` 事务覆盖 0 下�
 现行项目知识运行链路由以下五段组成（详见[项目知识专题](../PROJECT_KNOWLEDGE.md)）：
 
 - **冻结目录与适用性检索（#752 / #1219 / #1286 / #1320）**：Job 创建时冻结本项目 active 知识目录与明确授权的精确 Skill 版本，同时冻结创建期 `environment`（未声明时继承项目默认 `target_environment`；读取项目默认失败返回 `503 project_environment_unavailable` 且不建任务）。普通 Job 按需搜索、读取 Memory 或拉取 Skill，实际使用生成稳定 `usage_ref`；检索按冻结可信环境做「适用 / 不适用 / 未知」三态过滤，并沿来源原权限与治理 `audience` 复核可见性（不放宽原权限）。
-- **任务会话收尾显式沉淀（#1197 / #1219）**：获授权的业务 Job 可在原会话调用 `submit_task_knowledge_suggestion` 提交待核验建议或声明无新增（每 Attempt 最多一次，≤2 项、每项 ≤4 条本 Attempt Fact/Evidence 引用、合计 ≤4 KiB，拒绝凭据内容）。正式报告与根任务成功后，Scheduler 在同一画布、同一根任务下只投影一个知识沉淀节点（投影失败可从已提交结算补登，建议失败不阻塞正式报告）：
+- **任务会话收尾显式沉淀（#1197 / #1219）**：`submit_task_knowledge_suggestion` 对普通业务角色默认启用（可通过全局/项目 `platform_tools` 收紧关闭，`hub`/`system` 角色不可用），获授权的业务 Job 可在原会话提交待核验建议或声明无新增（每 Attempt 最多一次，≤2 项、每项 ≤4 条本 Attempt Fact/Evidence 引用、合计 ≤4 KiB，拒绝凭据内容）。正式报告与根任务成功后，Scheduler 在同一画布、同一根任务下只投影一个知识沉淀节点（投影失败可从已提交结算补登，建议失败不阻塞正式报告）：
   - **Memory 直接入库**：同一次提交在写回执的同事务内生成可检索条目与版本（逻辑键 `task/<slug>`，同标题追加版本并切 `active`，同内容返回 `unchanged`），不启动额外模型评测 Job，仅对之后创建的新 Job 可见；
   - **Skill 显式送评**：由持项目读写与任务读权限的操作员在原画布选条送评，复用既有独立试验与评测工作，结果绑定 evaluator 最新成功 Attempt，评测后停在草稿。详见[任务会话收尾](../PROJECT_KNOWLEDGE.md#任务会话收尾1197)。
 - **人类直接维护（#1256）**：持 `projects:write` 的非 viewer 操作员可直接新建、按 `expected_version` 编辑、下架（`retired_reason=archived_by_user`）与恢复知识条目；版本以 `created_by_type='human'` 记录作者，不伪造 Job/Attempt，不放宽来源授权与可见性。

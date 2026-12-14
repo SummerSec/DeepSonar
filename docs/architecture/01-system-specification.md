@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -423,7 +423,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 ### FR-KNOW-001 项目知识的受治理生命周期
 
 - **规范要求**：项目 Memory 和 Skill 必须保持稳定身份和不可变版本。草稿、候选和评测输入不得进入普通 Job 目录。读取时必须同时满足 Job 冻结权限与当前授权，不得复活原 Job 的 token。
-  - **任务收尾**：普通业务 Job 可以在原会话中通过 `submit_task_knowledge_suggestion` 提交有证据的建议。任务成功后在原画布汇总。符合条件的 Memory 直接入库，Skill 保留为候选。操作员可以单独送评，评测结果不自动发布。见[现行契约](../PROJECT_KNOWLEDGE.md)。
+  - **任务收尾**：`submit_task_knowledge_suggestion` 对普通业务角色默认启用（可通过全局/项目 `platform_tools` 收紧关闭，`hub`/`system` 角色不可用），获授权的业务 Job 可以在原会话中提交有证据的建议。任务成功后在原画布汇总。符合条件的 Memory 直接入库，Skill 保留为候选。操作员可以单独送评，评测结果不自动发布。见[现行契约](../PROJECT_KNOWLEDGE.md)。
   - **显式整理**：`request_project_knowledge` 仍须校验来源、版本摘要、权限、预算、幂等和未决效果。不得通过反馈绕过准入。
   - **用后评价**：实际使用后必须评价所用版本，修订不替代评价。`record_knowledge_feedback` 仅记录反馈，返回 `{usage_ref,state:"recorded"}`，不返回 `work_ref`，不创建整理工作。缺评不阻止业务完成；仅拉取不能证明采纳或收益。
   - **独立评测**：需要治理的非复用提案须经过 maker、六类场景各两个独立试验组、evaluator 和 reviewer，才可原子激活。共同材料须显式选择并冻结 `task_inputs`。试验不能读取评分规则或另一组输入；快照收紧工具、网络和角色预加载权限。
@@ -590,7 +590,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 - **规范要求**：关注级别内的 Finding 必须由 Scheduler 派生 `verify_finding` Job 进行独立复核；证据不足、冲突或版本不匹配时 Finding 不得被确认为 `confirmed`。
 - **决策来源**：验证必须与产生 Finding 的工作角色解耦，避免 maker 自证。
-- **实现状态**：as-built；Verify 路由与收口路径由 Scheduler 派生独立 Job。
+- **实现状态**：as-built；Verify 路由与收口路径由 Scheduler 派生独立 Job，默认 `minVerifySeverity` 为 `medium`（见[配置](../../apps/scheduler/src/config.ts)与[数据库基线](../../database/schema.sql)，核对日期 2026-12-14）。
 - **代码入口**：[Verify](../../apps/scheduler/src/verify.ts)、[Finding verification](../../apps/scheduler/src/domains/finding-verification/)、[Job lifecycle](../../apps/scheduler/src/domains/job-lifecycle/application.ts)。
 - **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:integration:verify-eligibility`；人工核对无独立 Verify Job 时不能 confirmed。
 
@@ -630,10 +630,10 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-VERIFY-007 DeepSonar-Vulnology 形式化验证门禁与只读投影（#1553 / #1581）
 
-- **规范要求**：Verify 确认主路径必须支持可选的 Lean 4 形式化验证桥接（`deepsonar-vulnology serve`），仅消费显式提交的结构化 `vulnology` 证据块与源码 SHA-256 锚定，不得替模型伪造布尔前提；拒因必须区分可修正证据前提失败与平台验证器 `unavailable` 故障，并通过只读视图在 Web Finding 详情与报告中投影，不得改写 `verify_status` 或 `disposition`。
+- **规范要求**：Verify 确认主路径必须支持可选的 Lean 4 形式化验证桥接（`deepsonar-vulnology serve`），Control API `emit_fact.verification.vulnology` 与 `emit_finding.vulnology` 必须以严格契约校验结构化 `vulnology` 证据块与安全相对路径 + SHA-256 源码锚定并落库透传至 Verify 快照，非法输入返回可修正 `RepairFeedback`，不得替模型伪造布尔前提；拒因必须区分可修正证据前提失败与平台验证器 `unavailable` 故障，并通过只读视图在 Web Finding 详情与报告中投影，不得改写 `verify_status` 或 `disposition`。
 - **决策来源**：以条件可靠性辅助拦截过度断言与前提缺失，同时遵守平台故障隔离原则与观察期渐进演进边界（见 #1578 / #1581 维护者裁决）。
-- **实现状态**：as-built；默认启用观察兼容模式（配置见[配置](../../apps/scheduler/src/config.ts) `config.vulnology`），`Dockerfile.scheduler` 内置多架构 glibc 二进制与最小 `LEAN_SYSROOT`；观察期真实任务拦截率与成本收益保持 `unknown`。
-- **代码入口**：[Vulnology client](../../apps/scheduler/src/vulnology-client.ts)、[Vulnology gate](../../apps/scheduler/src/vulnology-gate.ts)、[Vulnology report projection](../../apps/scheduler/src/vulnology-report-projection.ts)、[FindingVulnologyPanel](../../apps/web/src/FindingVulnologyPanel.tsx)、[Dockerfile.scheduler](../../deploy/Dockerfile.scheduler)。
+- **实现状态**：as-built；Control API 严格契约、拒绝修正反馈与 Fact/Finding/Artifact/Verify 快照持久化透传已落地，默认启用观察兼容模式（配置见[配置](../../apps/scheduler/src/config.ts) `config.vulnology`），`Dockerfile.scheduler` 内置多架构 glibc 二进制与最小 `LEAN_SYSROOT`；观察期真实任务拦截率与成本收益保持 `unknown`。
+- **代码入口**：[Vulnology contract](../../packages/shared-types/src/vulnology.ts)、[Verify attach evidence](../../apps/scheduler/src/verify-attach-evidence.ts)、[Vulnology client](../../apps/scheduler/src/vulnology-client.ts)、[Vulnology gate](../../apps/scheduler/src/vulnology-gate.ts)、[Vulnology report projection](../../apps/scheduler/src/vulnology-report-projection.ts)、[FindingVulnologyPanel](../../apps/web/src/FindingVulnologyPanel.tsx)、[Dockerfile.scheduler](../../deploy/Dockerfile.scheduler)。
 - **验证证据**：`pnpm ci:unit:verify-eligibility`、`pnpm ci:unit:web-facts`、`pnpm ci:unit:control-plane-platforms`、`pnpm ci:unit:docs-freshness`。
 
 ### FR-RSCH-001 Finding 语义去重
