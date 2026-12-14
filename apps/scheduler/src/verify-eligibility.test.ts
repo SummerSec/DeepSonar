@@ -159,6 +159,19 @@ test("Hub eligibility blocks active Hub, role, and waiting-human work", () => {
   assert.equal(graphEligibilityReason(base, { activeWaitingHuman: true }), "waiting_human");
   assert.equal(graphEligibilityReason(base, { activeRole: true }), "canvas_busy");
   assert.equal(graphEligibilityReason(base, {}), null);
+
+  // #1629: human_message Hub (or a pending Hub bound to a planned human message) bypasses
+  // canvas_busy and non-Hub waiting_human so human guidance can dispatch parallel work immediately,
+  // while activeHub, pendingHubOlder, and root_finished remain enforced.
+  const humanHub = { type: "hub_reason", payload_json: { trigger: { kind: "human_message", message_id: "m-1" } } } as const;
+  assert.equal(graphEligibilityReason(humanHub, { activeRole: true }), null);
+  assert.equal(graphEligibilityReason(humanHub, { activeRole: true, activeWaitingHuman: true }), null);
+  assert.equal(graphEligibilityReason(humanHub, { activeHub: true }), "hub_active");
+  assert.equal(graphEligibilityReason(humanHub, { pendingHubOlder: true }), "hub_pending_older");
+  assert.equal(graphEligibilityReason(humanHub, { rootStatus: "analysis_complete" }), "root_finished");
+  assert.equal(graphEligibilityReason(base, { activeRole: true, hasPlannedHumanMessage: true }), null);
+  assert.equal(graphEligibilityReason(base, { activeWaitingHuman: true, hasPlannedHumanMessage: true }), null);
+  assert.equal(graphEligibilityReason(base, { activeHub: true, hasPlannedHumanMessage: true }), "hub_active");
   assert.equal(graphEligibilityReason({ type: "report" }, { pendingReportOlder: true }), "report_pending_older");
   assert.equal(graphEligibilityReason({ type: "report" }, { rootStatus: "analysis_complete" }), null);
   assert.equal(
@@ -249,6 +262,7 @@ test("Hub and Report graph facts are batched per canvas without join fanout", as
       return Promise.resolve([{
         canvas_id: canvasId,
         oldest_hub_id: hubIds[0],
+        planned_human_hub_ids: [hubIds[0]],
         oldest_task_report_id: reportIds[0],
         oldest_finding_report_id: reportIds[0],
       }]);
@@ -260,7 +274,9 @@ test("Hub and Report graph facts are batched per canvas without join fanout", as
   assert.equal(calls, 2, "one pre-aggregated system query plus one oldest query per page");
   assert.equal(batch.systemStates.size, pending.length);
   assert.equal(batch.systemStates.get(hubIds[0])?.pendingHubOlder, false);
+  assert.equal(batch.systemStates.get(hubIds[0])?.hasPlannedHumanMessage, true);
   assert.equal(batch.systemStates.get(hubIds[1])?.pendingHubOlder, true);
+  assert.equal(batch.systemStates.get(hubIds[1])?.hasPlannedHumanMessage, false);
   assert.equal(batch.systemStates.get(reportIds[0])?.pendingReportOlder, false);
   assert.equal(batch.systemStates.get(reportIds[1])?.pendingReportOlder, true);
 });

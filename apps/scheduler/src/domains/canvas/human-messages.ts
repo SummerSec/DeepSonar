@@ -327,6 +327,12 @@ export async function createHumanMessage(input: {
     } else if (String(targetJob.status) === "waiting_human") {
       throw new HumanInterventionError(409,"HUMAN_REQUEST_REFERENCE_REQUIRED","请在对应人工请求中回复，携带请求引用和版本；消息尚未保存。");
     }
+    if (input.target.kind === "hub" && String(targetJob.status) === "pending") {
+      if (!triggeredNewHub) {
+        await tx`UPDATE jobs SET payload_json = COALESCE(payload_json, '{}'::jsonb) || '{"human_message_attached":true}'::jsonb WHERE id = ${String(targetJob.id)} AND status = 'pending'`;
+      }
+      await tx`SELECT pg_notify('deepsonar_jobs', 'human_message')`;
+    }
     return { message, created: true };
   });
   if (result.created) {
