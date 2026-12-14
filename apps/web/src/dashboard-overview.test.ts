@@ -12,6 +12,7 @@ import {
   newProjectHref,
   periodHint,
   stackedPercents,
+  summarizeDashboardMetrics,
   toSlices,
   trendBarHeight,
   trendPeak,
@@ -81,6 +82,7 @@ test("dashboard leads with data board, links chart slices to key signals, and op
   const page = readFileSync(new URL("./pages/DashboardPage.tsx", import.meta.url), "utf8");
   const signals = readFileSync(new URL("./components/dashboard/DashboardKeySignals.tsx", import.meta.url), "utf8");
   assert.match(page, /api\.dashboardOps\(\)/);
+  assert.match(page, /summarizeDashboardMetrics/);
   assert.match(page, /projectDashboardActions/);
   assert.match(signals, /<TaskActionCard/);
   assert.doesNotMatch(page, /type: "人工介入"/);
@@ -98,4 +100,49 @@ test("dashboard leads with data board, links chart slices to key signals, and op
   assert.doesNotMatch(page, /title="活跃项目"/);
   assert.doesNotMatch(page, /title="项目空间"/);
   assert.match(signals, /aria-label="项目工作区"/);
+});
+
+test("older pending/failed items outside the 200-job window are never reported as zero and fallback metrics use server aggregates", () => {
+  const recent200Succeeded = Array.from({ length: 200 }, () => ({ status: "succeeded" }));
+  const summary = summarizeDashboardMetrics({
+    overview: {
+      totals: { projects: 2, tasks: 12, jobs: 250, findings: 45 },
+      distributions: {
+        projects: [{ key: "active", count: 2 }],
+        tasks: [{ key: "running", count: 2 }, { key: "completed", count: 10 }],
+        jobs: [
+          { key: "succeeded", count: 240 },
+          { key: "running", count: 5 },
+          { key: "waiting_human", count: 2 },
+          { key: "failed", count: 3 },
+        ],
+        findings: [
+          { key: "confirmed", count: 9 },
+          { key: "needs_human", count: 1 },
+          { key: "pending", count: 35 },
+        ],
+      },
+    },
+    ops: null,
+    jobs: recent200Succeeded,
+    findings: [{ severity: "low", verify_status: "pending", disposition: "open" }],
+    loadedFocusCount: 0,
+  });
+
+  assert.equal(summary.jobsTruncated, true);
+  assert.equal(summary.findingsTruncated, true);
+  assert.equal(summary.activeJobCount, 7, "降级并发计数必须来自服务端全量分布，而非 200 条窗口");
+  assert.equal(summary.waitingHumanCount, 2);
+  assert.equal(summary.confirmedFindingCount, 9);
+  assert.equal(summary.outsideWindowWaitingHuman, 2);
+  assert.equal(summary.outsideWindowFailedJobs, 3);
+  assert.equal(summary.outsideWindowNeedsHumanFindings, 1);
+  assert.equal(summary.outsideWindowAttentionCount, 6);
+  assert.equal(summary.hasOutsideWindowAttention, true);
+  assert.equal(summary.attentionDisplayValue, "窗口外 +6", "窗口外存在更早待办时不得显示为 0");
+  assert.equal(summary.openHighRisk.exact, false);
+  assert.equal(summary.openHighRisk.displayValue, "未全量加载", "ops 缺失且发现截断时不得将 0 冒充全局无高危");
+  assert.equal(summary.throughput.title, "全量终态通过率");
+  assert.equal(summary.throughput.succeeded, 240);
+  assert.equal(summary.throughput.failed, 3);
 });

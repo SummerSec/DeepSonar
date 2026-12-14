@@ -1,8 +1,11 @@
 import type {
   DashboardActivityItem,
+  DashboardOps,
   DashboardOverview,
   DashboardPeriodCounts,
   DashboardStatusBucket,
+  FindingSummary,
+  JobSummary,
 } from "./api";
 import { newProjectIntentSearch } from "./dashboard-quick-start";
 import { SEVERITY_COLOR, STATUS_COLOR } from "./semantics";
@@ -173,6 +176,169 @@ export function defaultDashboardSignalTab(counts: {
   if (counts.attention > 0) return "attention";
   if (counts.notableJobs > 0) return "jobs";
   return "projects";
+}
+
+function bucketCount(buckets: readonly DashboardStatusBucket[], keys: readonly string[]): number {
+  const wanted = new Set(keys);
+  return buckets.reduce((sum, item) => (wanted.has(item.key) ? sum + item.count : sum), 0);
+}
+
+export interface DashboardWindowSummary {
+  jobsLoaded: number;
+  jobsTotal: number;
+  jobsTruncated: boolean;
+  findingsLoaded: number;
+  findingsTotal: number;
+  findingsTruncated: boolean;
+  activeJobCount: number;
+  waitingHumanCount: number;
+  confirmedFindingCount: number;
+  outsideWindowWaitingHuman: number;
+  outsideWindowFailedJobs: number;
+  outsideWindowNeedsHumanFindings: number;
+  outsideWindowAttentionCount: number;
+  hasOutsideWindowAttention: boolean;
+  attentionDisplayValue: string;
+  attentionWindowPartial: boolean;
+  openHighRisk: {
+    count: number;
+    displayValue: string;
+    exact: boolean;
+    windowPartial: boolean;
+  };
+  throughput: {
+    title: string;
+    rateText: string;
+    rateNum: number | null;
+    succeeded: number;
+    failed: number;
+    finished: number;
+    p50Text: string | null;
+  };
+}
+
+/**
+ * 严格区分服务端同权限全量聚合（overview / ops）与前端有限列表窗口（jobs 最多 200 条、findings 窗口）：
+ * 不把窗口截断后的 0 冒充全局无待办，并显式暴露窗口外更早的待人工与异常数量。
+ */
+export function summarizeDashboardMetrics(input: {
+  overview: Pick<DashboardOverview, "totals" | "distributions">;
+  ops: DashboardOps | null;
+  jobs: readonly Pick<JobSummary, "status">[];
+  findings: readonly Pick<FindingSummary, "severity" | "verify_status" | "disposition">[];
+  loadedFocusCount: number;
+}): DashboardWindowSummary {
+  const { overview, ops, jobs, findings, loadedFocusCount } = input;
+  const jobsTotal = overview.totals.jobs;
+  const findingsTotal = overview.totals.findings;
+  const jobsTruncated = jobsTotal > jobs.length;
+  const findingsTruncated = findingsTotal > findings.length;
+  const verifyBuckets = ops?.findings.verify_status ?? overview.distributions.findings;
+
+  const activeJobCount = ops?.jobs.concurrency.active
+    ?? bucketCount(overview.distributions.jobs, ["pending", "claimed", "provisioning", "running", "waiting_human"]);
+  const waitingHumanCount = ops?.jobs.concurrency.waiting_human
+    ?? bucketCount(overview.distributions.jobs, ["waiting_human"]);
+  const confirmedFindingCount = bucketCount(verifyBuckets, ["confirmed"]);
+
+  const serverWaitingHumanJobs = bucketCount(overview.distributions.jobs, ["waiting_human"]);
+  const serverFailedJobs = bucketCount(overview.distributions.jobs, ["failed", "timeout", "orphan"]);
+  const serverNeedsHumanFindings = bucketCount(verifyBuckets, ["needs_human"]);
+
+  const loadedWaitingHumanJobs = jobs.filter((job) => job.status === "waiting_human").length;
+  const loadedFailedJobs = jobs.filter((job) => ["failed", "timeout", "orphan"].includes(job.status)).length;
+  const loadedNeedsHumanFindings = findings.filter((finding) => finding.verify_status === "needs_human").length;
+
+  const outsideWindowWaitingHuman = Math.max(0, serverWaitingHumanJobs - loadedWaitingHumanJobs);
+  const outsideWindowFailedJobs = Math.max(0, serverFailedJobs - loadedFailedJobs);
+  const outsideWindowNeedsHumanFindings = Math.max(0, serverNeedsHumanFindings - loadedNeedsHumanFindings);
+  const outsideWindowAttentionCount = outsideWindowWaitingHuman + outsideWindowFailedJobs + outsideWindowNeedsHumanFindings;
+  const hasOutsideWindowAttention = outsideWindowAttentionCount > 0;
+  const attentionWindowPartial = jobsTruncated || findingsTruncated;
+
+  const attentionDisplayValue = loadedFocusCount === 0 && hasOutsideWindowAttention
+    ? `窗口外 +${outsideWindowAttentionCount}`
+    : hasOutsideWindowAttention
+      ? `${loadedFocusCount}+`
+      : String(loadedFocusCount);
+
+  const openHighRisk = (() => {
+    if (ops?.findings.open_high_risk) {
+      return {
+        count: ops.findings.open_high_risk.total,
+        displayValue: String(ops.findings.open_high_risk.total),
+        exact: true,
+        windowPartial: false,
+      };
+    }
+    const loadedHighRisk = findings.filter(
+      (f) => ["critical", "high"].includes((f.severity ?? "").toLowerCase()) && f.disposition !== "false_positive",
+    ).length;
+    if (findingsTruncated) {
+      return {
+        count: loadedHighRisk,
+        displayValue: loadedHighRisk > 0 ? `${loadedHighRisk}+` : "未全量加载",
+        exact: false,
+        windowPartial: true,
+      };
+    }
+    return {
+      count: loadedHighRisk,
+      displayValue: String(loadedHighRisk),
+      exact: true,
+      windowPartial: false,
+    };
+  })();
+
+  const throughput = (() => {
+    if (ops?.jobs.throughput) {
+      const t = ops.jobs.throughput;
+      return {
+        title: "近 7 日执行通过率",
+        rateText: t.success_rate == null ? "暂无终态" : `${Math.round(t.success_rate * 100)}%`,
+        rateNum: t.success_rate,
+        succeeded: t.succeeded,
+        failed: t.failed,
+        finished: t.finished,
+        p50Text: ops.jobs.duration.p50_ms != null ? formatDurationMs(ops.jobs.duration.p50_ms) : null,
+      };
+    }
+    const succeeded = bucketCount(overview.distributions.jobs, ["succeeded", "completed"]);
+    const failed = serverFailedJobs;
+    const cancelled = bucketCount(overview.distributions.jobs, ["cancelled"]);
+    const finished = succeeded + failed + cancelled;
+    const rateNum = finished > 0 ? succeeded / finished : null;
+    return {
+      title: "全量终态通过率",
+      rateText: rateNum == null ? "暂无终态" : `${Math.round(rateNum * 100)}%`,
+      rateNum,
+      succeeded,
+      failed,
+      finished,
+      p50Text: null,
+    };
+  })();
+
+  return {
+    jobsLoaded: jobs.length,
+    jobsTotal,
+    jobsTruncated,
+    findingsLoaded: findings.length,
+    findingsTotal,
+    findingsTruncated,
+    activeJobCount,
+    waitingHumanCount,
+    confirmedFindingCount,
+    outsideWindowWaitingHuman,
+    outsideWindowFailedJobs,
+    outsideWindowNeedsHumanFindings,
+    outsideWindowAttentionCount,
+    hasOutsideWindowAttention,
+    attentionDisplayValue,
+    attentionWindowPartial,
+    openHighRisk,
+    throughput,
+  };
 }
 
 /** P1/P2 服务端契约已由 GET /dashboard/ops 提供（#400）；已交付 Dashboard UI 不重建。 */

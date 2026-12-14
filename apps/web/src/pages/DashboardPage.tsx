@@ -24,8 +24,8 @@ import { DistributionChart, TrendChart } from "../dashboard-charts";
 import {
   dashboardEmptyKind,
   defaultDashboardSignalTab,
-  formatDurationMs,
   newProjectHref,
+  summarizeDashboardMetrics,
   toSlices,
   type DashboardSignalTab,
   type DashboardSlice,
@@ -88,7 +88,7 @@ export function DashboardPage() {
     return () => { stop = true; clearInterval(timer); };
   }, []);
 
-  // 诚实口径：保留全量待处理动作总数，不在数据源层提前截断。
+  // 诚实口径：保留全量待处理动作总数，不在数据源层提前截断；同时对照服务端全量聚合识别 200 条列表窗口外的更早待办。
   const allFocusItems = useMemo(() => projectDashboardActions({ jobs, findings }), [jobs, findings]);
   const humanFocusCount = useMemo(
     () => allFocusItems.filter((item) => item.kind === "human_decision").length,
@@ -98,57 +98,18 @@ export function DashboardPage() {
     () => allFocusItems.filter((item) => item.kind === "platform_blocker" || item.kind === "unknown_effect").length,
     [allFocusItems],
   );
-  const activeJobCount = useMemo(
-    () => ops?.jobs.concurrency.active ?? jobs.filter((job) => ACTIVE.has(job.status)).length,
-    [jobs, ops?.jobs.concurrency.active],
+  const metrics = useMemo(
+    () => (overview ? summarizeDashboardMetrics({ overview, ops, jobs, findings, loadedFocusCount: allFocusItems.length }) : null),
+    [allFocusItems.length, findings, jobs, ops, overview],
   );
-  const waitingHumanCount = useMemo(
-    () => ops?.jobs.concurrency.waiting_human ?? jobs.filter((job) => job.status === "waiting_human").length,
-    [jobs, ops?.jobs.concurrency.waiting_human],
-  );
-  const confirmedFindingCount = useMemo(
-    () => findings.filter((finding) => (finding.verify_status ?? "").toLowerCase() === "confirmed").length,
-    [findings],
-  );
-  const openHighRiskCount = useMemo(
-    () => ops?.findings.open_high_risk.total
-      ?? findings.filter((f) => ["critical", "high"].includes((f.severity ?? "").toLowerCase()) && f.disposition !== "false_positive").length,
-    [findings, ops?.findings.open_high_risk.total],
-  );
-
-  const throughputStats = useMemo(() => {
-    if (ops?.jobs.throughput) {
-      const t = ops.jobs.throughput;
-      return {
-        rateText: t.success_rate == null ? "暂无终态" : `${Math.round(t.success_rate * 100)}%`,
-        rateNum: t.success_rate,
-        succeeded: t.succeeded,
-        failed: t.failed,
-        finished: t.finished,
-        p50Text: ops.jobs.duration.p50_ms != null ? formatDurationMs(ops.jobs.duration.p50_ms) : null,
-      };
-    }
-    const settled = jobs.filter((j) => ["succeeded", "completed", "failed", "timeout", "orphan", "cancelled"].includes(j.status));
-    const succeeded = settled.filter((j) => ["succeeded", "completed"].includes(j.status)).length;
-    const failed = settled.filter((j) => FAILURE.has(j.status)).length;
-    const rateNum = settled.length > 0 ? succeeded / settled.length : null;
-    return {
-      rateText: rateNum == null ? "暂无终态" : `${Math.round(rateNum * 100)}%`,
-      rateNum,
-      succeeded,
-      failed,
-      finished: settled.length,
-      p50Text: null,
-    };
-  }, [jobs, ops?.jobs.duration.p50_ms, ops?.jobs.throughput]);
 
   const notableJobCount = useMemo(
     () => jobs.filter((job) => FAILURE.has(job.status) || ACTIVE.has(job.status)).length,
     [jobs],
   );
   const activeTab: DashboardSignalTab = userTab ?? defaultDashboardSignalTab({
-    highRisk: openHighRiskCount,
-    attention: allFocusItems.length,
+    highRisk: metrics?.openHighRisk.count ?? 0,
+    attention: allFocusItems.length + (metrics?.outsideWindowAttentionCount ?? 0),
     notableJobs: notableJobCount,
   });
 
@@ -204,31 +165,31 @@ export function DashboardPage() {
       <header className="ds-dash-header">
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <h1>运行态势</h1>
-          {overview && emptyKind === "none" && (
+          {overview && metrics && emptyKind === "none" && (
             <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="全局实时摘要">
               <SemanticChip
                 label="运行中"
-                value={activeJobCount}
-                tone={activeJobCount > 0 ? "running" : "neutral"}
-                dot={activeJobCount > 0}
-                live={activeJobCount > 0}
+                value={metrics.activeJobCount}
+                tone={metrics.activeJobCount > 0 ? "running" : "neutral"}
+                dot={metrics.activeJobCount > 0}
+                live={metrics.activeJobCount > 0}
                 compact
                 onClick={() => drillToSignals("jobs")}
               />
               <SemanticChip
                 label="高危未闭环"
-                value={openHighRiskCount}
-                tone={openHighRiskCount > 0 ? "danger" : "neutral"}
-                dot={openHighRiskCount > 0}
+                value={metrics.openHighRisk.displayValue}
+                tone={metrics.openHighRisk.count > 0 || metrics.openHighRisk.windowPartial ? "danger" : "neutral"}
+                dot={metrics.openHighRisk.count > 0}
                 compact
                 onClick={() => drillToSignals("high_risk")}
               />
               <SemanticChip
-                label="待人工与阻塞"
-                value={allFocusItems.length}
-                tone={allFocusItems.length > 0 ? (blockerFocusCount > 0 ? "danger" : "warn") : "neutral"}
-                dot={allFocusItems.length > 0}
-                live={humanFocusCount > 0}
+                label={metrics.attentionWindowPartial ? `待人工与阻塞（近 ${metrics.jobsLoaded} 条）` : "待人工与阻塞"}
+                value={metrics.attentionDisplayValue}
+                tone={allFocusItems.length > 0 || metrics.hasOutsideWindowAttention ? (blockerFocusCount > 0 || metrics.outsideWindowFailedJobs > 0 ? "danger" : "warn") : "neutral"}
+                dot={allFocusItems.length > 0 || metrics.hasOutsideWindowAttention}
+                live={humanFocusCount > 0 || metrics.outsideWindowWaitingHuman > 0}
                 compact
                 onClick={() => drillToSignals("attention")}
               />
@@ -268,62 +229,68 @@ export function DashboardPage() {
           )}
 
           {/* 第一层：数据看板（核心指标 + 趋势与稳定性 + 可下钻状态分布） */}
-          {emptyKind === "none" && (
+          {emptyKind === "none" && metrics && (
             <section className="ds-dash-section" aria-label="运行态势数据看板">
               <div className="ds-dash-kpi-grid" role="group" aria-label="核心运行指标">
                 <button
                   type="button"
-                  className={`ds-dash-kpi-card${openHighRiskCount > 0 ? " is-danger" : " is-live"}${activeTab === "high_risk" ? " is-active" : ""}`}
+                  className={`ds-dash-kpi-card${metrics.openHighRisk.count > 0 ? " is-danger" : metrics.openHighRisk.windowPartial ? " is-warn" : " is-live"}${activeTab === "high_risk" ? " is-active" : ""}`}
                   onClick={() => drillToSignals("high_risk")}
                 >
-                  <span className="ds-dash-kpi-label">高危未闭环</span>
-                  <strong className="ds-dash-kpi-value">{openHighRiskCount}</strong>
+                  <span className="ds-dash-kpi-label">
+                    {metrics.openHighRisk.windowPartial ? `高危未闭环（近 ${metrics.findingsLoaded} 条发现）` : "高危未闭环"}
+                  </span>
+                  <strong className="ds-dash-kpi-value">{metrics.openHighRisk.displayValue}</strong>
                   <span className="ds-dash-kpi-meta">
-                    已确认 {confirmedFindingCount} · 总发现 {overview.totals.findings}
+                    已确认 {metrics.confirmedFindingCount} · 总发现 {overview.totals.findings}
                     {ops?.findings.coverage ? ` · 覆盖 ${ops.findings.coverage.projects_with_findings}/${ops.findings.coverage.projects} 项目` : ""}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  className={`ds-dash-kpi-card${blockerFocusCount > 0 ? " is-danger" : humanFocusCount > 0 ? " is-warn" : " is-neutral"}${activeTab === "attention" ? " is-active" : ""}`}
+                  className={`ds-dash-kpi-card${blockerFocusCount > 0 || metrics.outsideWindowFailedJobs > 0 ? " is-danger" : humanFocusCount > 0 || metrics.hasOutsideWindowAttention ? " is-warn" : " is-neutral"}${activeTab === "attention" ? " is-active" : ""}`}
                   onClick={() => drillToSignals("attention")}
                 >
-                  <span className="ds-dash-kpi-label">待人工与阻塞</span>
-                  <strong className="ds-dash-kpi-value">{allFocusItems.length}</strong>
+                  <span className="ds-dash-kpi-label">
+                    {metrics.attentionWindowPartial ? `待人工与阻塞（最近 ${metrics.jobsLoaded} 条运行）` : "待人工与阻塞"}
+                  </span>
+                  <strong className="ds-dash-kpi-value">{metrics.attentionDisplayValue}</strong>
                   <span className="ds-dash-kpi-meta">
-                    待人工 {humanFocusCount} · 异常阻塞 {blockerFocusCount} · 点击查看
+                    {metrics.hasOutsideWindowAttention
+                      ? `窗口内 ${allFocusItems.length} · 窗口外更早 ${metrics.outsideWindowAttentionCount} 项未展开`
+                      : `待人工 ${humanFocusCount} · 异常阻塞 ${blockerFocusCount}${metrics.jobsTruncated ? ` · 全量 ${metrics.jobsTotal} 条运行` : " · 点击查看"}`}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  className={`ds-dash-kpi-card${activeJobCount > 0 ? " is-running" : " is-neutral"}${activeTab === "jobs" && !sliceFilter ? " is-active" : ""}`}
+                  className={`ds-dash-kpi-card${metrics.activeJobCount > 0 ? " is-running" : " is-neutral"}${activeTab === "jobs" && !sliceFilter ? " is-active" : ""}`}
                   onClick={() => drillToSignals("jobs")}
                 >
                   <span className="ds-dash-kpi-label">当前执行并发</span>
-                  <strong className="ds-dash-kpi-value">{activeJobCount}</strong>
+                  <strong className="ds-dash-kpi-value">{metrics.activeJobCount}</strong>
                   <span className="ds-dash-kpi-meta">
-                    待人工 {waitingHumanCount}
+                    待人工 {metrics.waitingHumanCount}
                     {ops?.jobs.concurrency.global_cap
-                      ? ` · 配额 ${activeJobCount}/${ops.jobs.concurrency.global_cap} (${Math.round((ops.jobs.concurrency.utilization ?? 0) * 100)}%)`
+                      ? ` · 配额 ${metrics.activeJobCount}/${ops.jobs.concurrency.global_cap} (${Math.round((ops.jobs.concurrency.utilization ?? 0) * 100)}%)`
                       : ` · 累计运行 ${overview.totals.jobs}`}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  className={`ds-dash-kpi-card${throughputStats.failed > 0 ? " is-warn" : throughputStats.rateNum != null && throughputStats.rateNum >= 0.85 ? " is-live" : " is-neutral"}`}
+                  className={`ds-dash-kpi-card${metrics.throughput.failed > 0 ? " is-warn" : metrics.throughput.rateNum != null && metrics.throughput.rateNum >= 0.85 ? " is-live" : " is-neutral"}`}
                   onClick={() => drillToSignals(
                     "jobs",
-                    throughputStats.failed > 0 ? { group: "jobs", key: "failed", label: "失败" } : null,
+                    metrics.throughput.failed > 0 ? { group: "jobs", key: "failed", label: "失败" } : null,
                   )}
                 >
-                  <span className="ds-dash-kpi-label">近 7 日执行通过率</span>
-                  <strong className="ds-dash-kpi-value">{throughputStats.rateText}</strong>
+                  <span className="ds-dash-kpi-label">{metrics.throughput.title}</span>
+                  <strong className="ds-dash-kpi-value">{metrics.throughput.rateText}</strong>
                   <span className="ds-dash-kpi-meta">
-                    成 {throughputStats.succeeded} · 败 {throughputStats.failed}
-                    {throughputStats.p50Text ? ` · P50 ${throughputStats.p50Text}` : ` · 任务 ${overview.totals.tasks}`}
+                    成 {metrics.throughput.succeeded} · 败 {metrics.throughput.failed}
+                    {metrics.throughput.p50Text ? ` · P50 ${metrics.throughput.p50Text}` : ` · 任务 ${overview.totals.tasks}`}
                   </span>
                 </button>
               </div>
@@ -385,7 +352,7 @@ export function DashboardPage() {
           )}
 
           {/* 第二层：从数据中发现关键内容（按视角切换 + 分布图切片联动下钻） */}
-          {emptyKind !== "no_projects" && (
+          {emptyKind !== "no_projects" && metrics && (
             <div ref={signalsRef}>
               <DashboardKeySignals
                 activeTab={activeTab}
@@ -393,6 +360,7 @@ export function DashboardPage() {
                 sliceFilter={sliceFilter}
                 onClearSliceFilter={() => setSliceFilter(null)}
                 ops={ops}
+                windowSummary={metrics}
                 findings={findings}
                 jobs={jobs}
                 focusItems={allFocusItems}

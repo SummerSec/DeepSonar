@@ -13,6 +13,7 @@ import {
   activityKindLabel,
   formatDurationMs,
   type DashboardSignalTab,
+  type DashboardWindowSummary,
 } from "../../dashboard-overview";
 import { TaskActionCard } from "../../task-workbench/TaskActionCard";
 import type { TaskAction } from "../../task-workbench/types";
@@ -67,6 +68,7 @@ export function DashboardKeySignals({
   sliceFilter,
   onClearSliceFilter,
   ops,
+  windowSummary,
   findings,
   jobs,
   focusItems,
@@ -79,6 +81,7 @@ export function DashboardKeySignals({
   sliceFilter: DashboardSliceFilter | null;
   onClearSliceFilter: () => void;
   ops: DashboardOps | null;
+  windowSummary: DashboardWindowSummary;
   findings: readonly FindingSummary[];
   jobs: readonly JobSummary[];
   focusItems: readonly TaskAction[];
@@ -143,24 +146,32 @@ export function DashboardKeySignals({
   const humanFocusCount = focusItems.filter((item) => item.kind === "human_decision").length;
   const blockerFocusCount = focusItems.filter((item) => item.kind === "platform_blocker" || item.kind === "unknown_effect").length;
 
-  const tabs: Array<{ key: DashboardSignalTab; label: string; count: number; alert?: "danger" | "warn" }> = [
+  const tabs: Array<{ key: DashboardSignalTab; label: string; count: string | number; alert?: "danger" | "warn" }> = [
     {
       key: "high_risk",
       label: "关键风险发现",
-      count: sliceFilter?.group === "severity" || sliceFilter?.group === "findings" ? visibleFindings.length : highRiskCount || rankedFindings.length,
-      alert: highRiskCount > 0 ? "danger" : undefined,
+      count: sliceFilter?.group === "severity" || sliceFilter?.group === "findings"
+        ? visibleFindings.length
+        : windowSummary.openHighRisk.exact
+          ? highRiskCount || rankedFindings.length
+          : windowSummary.openHighRisk.displayValue,
+      alert: highRiskCount > 0 || windowSummary.openHighRisk.windowPartial ? "danger" : undefined,
     },
     {
       key: "attention",
       label: "待人工与阻塞",
-      count: focusItems.length,
-      alert: blockerFocusCount > 0 ? "danger" : humanFocusCount > 0 ? "warn" : undefined,
+      count: windowSummary.attentionDisplayValue,
+      alert: blockerFocusCount > 0 || windowSummary.outsideWindowFailedJobs > 0
+        ? "danger"
+        : humanFocusCount > 0 || windowSummary.hasOutsideWindowAttention
+          ? "warn"
+          : undefined,
     },
     {
       key: "jobs",
       label: "异常与活跃运行",
-      count: notableJobs.length,
-      alert: jobs.some((j) => FAILURE_STATUSES.has(j.status)) ? "danger" : undefined,
+      count: windowSummary.jobsTruncated ? `${notableJobs.length}/${windowSummary.jobsLoaded}` : notableJobs.length,
+      alert: jobs.some((j) => FAILURE_STATUSES.has(j.status)) || windowSummary.outsideWindowFailedJobs > 0 ? "danger" : undefined,
     },
     {
       key: "projects",
@@ -285,13 +296,28 @@ export function DashboardKeySignals({
 
       {activeTab === "attention" && (
         <div id="attention" className="space-y-3">
+          {windowSummary.hasOutsideWindowAttention && (
+            <div className="ds-dash-calm-bar border-[var(--badge-warn)]/40 text-[var(--text)]" role="status">
+              <TriangleAlert size={15} trigger="none" className="shrink-0 text-[var(--badge-warn)]" />
+              <span className="min-w-0 flex-1">
+                当前仅加载最近 {windowSummary.jobsLoaded} 条运行（共 {windowSummary.jobsTotal} 条）；窗口外仍有 {windowSummary.outsideWindowAttentionCount} 项更早的待人工或异常记录（待人工运行 {windowSummary.outsideWindowWaitingHuman} · 异常运行 {windowSummary.outsideWindowFailedJobs} · 待人工发现 {windowSummary.outsideWindowNeedsHumanFindings}）。
+              </span>
+              <span className="flex shrink-0 items-center gap-3">
+                <PanelLink to="/jobs">全部运行</PanelLink>
+                <PanelLink to="/findings">全部发现</PanelLink>
+              </span>
+            </div>
+          )}
           {focusItems.length > 0 ? (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[13px] font-semibold text-[var(--text-strong)]">
-                    优先处理（{focusItems.length}）
+                    优先处理（{windowSummary.attentionDisplayValue}）
                   </span>
+                  {windowSummary.attentionWindowPartial && (
+                    <SemanticChip tone="neutral" compact value={`最近 ${windowSummary.jobsLoaded} 条运行窗口`} />
+                  )}
                   {humanFocusCount > 0 && <SemanticChip tone="warn" dot live compact value={`${humanFocusCount} 项需人工判断`} />}
                   {blockerFocusCount > 0 && <SemanticChip tone="danger" dot compact value={`${blockerFocusCount} 项异常阻塞`} />}
                 </div>
@@ -310,12 +336,16 @@ export function DashboardKeySignals({
                 {visibleFocusItems.map((item) => <TaskActionCard key={item.id} action={item} />)}
               </div>
             </>
-          ) : (
+          ) : !windowSummary.hasOutsideWindowAttention ? (
             <div className="ds-dash-calm-bar" role="status">
               <CheckCircle size={15} className="shrink-0 text-[var(--live)]" />
-              <span>当前没有待人工决策或阻塞异常。</span>
+              <span>
+                {windowSummary.attentionWindowPartial
+                  ? `最近 ${windowSummary.jobsLoaded} 条运行窗口与全量状态聚合均未发现待人工决策或异常阻塞。`
+                  : "当前没有待人工决策或阻塞异常。"}
+              </span>
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -324,6 +354,9 @@ export function DashboardKeySignals({
           <div className="ds-dash-panel-head">
             <div className="flex flex-wrap items-center gap-2">
               <h3>{sliceFilter?.group === "jobs" ? `状态为「${sliceFilter.label}」的运行（${notableJobs.length}）` : "异常与活跃运行"}</h3>
+              {windowSummary.jobsTruncated && (
+                <SemanticChip tone="neutral" compact value={`基于最近 ${windowSummary.jobsLoaded} 条运行（共 ${windowSummary.jobsTotal} 条）`} />
+              )}
               {ops && ops.jobs.failure_reasons.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {ops.jobs.failure_reasons.slice(0, 4).map((reason) => (
