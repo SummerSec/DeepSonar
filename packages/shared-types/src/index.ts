@@ -1842,7 +1842,7 @@ export function resolvePlatformTools(
 ): PlatformToolName[] {
   const required = new Set(requiredPlatformTools(roleKind));
   return allowedPlatformTools(roleName, roleKind).filter((name) => required.has(name)
-    || (name === "suggest_project_skills" || name === "record_skill_choice" || name === TASK_KNOWLEDGE_SUGGESTION_OPERATION
+    || (name === "suggest_project_skills" || name === "record_skill_choice"
       ? platformToolDecision(name, config) === true : platformToolDecision(name, config) !== false));
 }
 
