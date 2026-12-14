@@ -404,11 +404,15 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
         if (rejectPreparing) {
           throw new Error('pre-activation candidate check rejected');
         }
-        const privs = (await adminRows({
+        const privs = JSON.parse(await adminScalar({
           database: candidateDatabase,
-          sql: `SELECT (SELECT rolsuper FROM pg_roles WHERE rolname='${runtime.role}') || '|' || (SELECT rolinherit FROM pg_roles WHERE rolname='${runtime.role}') || '|' || has_schema_privilege('${runtime.role}','public','CREATE') || '|' || has_schema_privilege('${runtime.role}','deepsonar_rebuild_src','USAGE')`,
-        })).trim();
-        assert.equal(privs, 'f|f|f|f', '受限运行角色不得拥有 superuser/inherit/public CREATE/deepsonar_rebuild_src 权限');
+          sql: `SELECT json_build_object('super',(SELECT rolsuper FROM pg_roles WHERE rolname='${runtime.role}'),'inherit',(SELECT rolinherit FROM pg_roles WHERE rolname='${runtime.role}'),'public_create',has_schema_privilege('${runtime.role}','public','CREATE'),'staging_usage',has_schema_privilege('${runtime.role}','deepsonar_rebuild_src','USAGE'))::text`,
+        }));
+        assert.deepEqual(
+          privs,
+          { super: false, inherit: false, public_create: false, staging_usage: false },
+          '受限运行角色不得拥有 superuser/inherit/public CREATE/deepsonar_rebuild_src 权限',
+        );
         return { ok: true, generation: state.generation };
       },
       inspectActivation: (state) => inspectCandidateActivation(state, candidateDatabase, runtime.role),
@@ -418,7 +422,9 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
           () => runPsql({ role: runtime.role, password: runtime.password, database: candidateDatabase, sql: 'SELECT 1;' }),
           /not permitted to log in/,
         );
-        await fence.createRuntime(rollbackRuntime);
+        if (rollbackRuntime) {
+          await fence.createRuntime(rollbackRuntime);
+        }
         await writeIdentity(state.generation);
         return { paused: true, source_selected: true, receipt_id: state.generation };
       },
@@ -426,8 +432,8 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
         const activated = await adminScalar({
           database: candidateDatabase,
           sql: `BEGIN;
-SELECT id FROM platform_upgrade_state WHERE id = 'global' FOR UPDATE;
 DO $$ BEGIN
+  PERFORM id FROM platform_upgrade_state WHERE id = 'global' FOR UPDATE;
   IF NOT EXISTS (
     SELECT 1 FROM platform_upgrade_state
     WHERE id = 'global' AND phase = 'preparing' AND generation = '${state.generation}'
