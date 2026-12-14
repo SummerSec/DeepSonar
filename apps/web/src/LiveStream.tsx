@@ -1,13 +1,35 @@
 import { Funnel, TextAlignLeft, X } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type StreamPage } from "./api";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { api, type CanvasHumanMessage, type StreamPage } from "./api";
+import {
+  describeProcessStreamPage,
+  filterStreamBlocks,
+  reduceStreamItem,
+  type StreamBlock,
+  type StreamItem,
+  type StreamKindFilter,
+} from "./live-stream-model";
 import { MarkdownView } from "./MarkdownView";
 import {
+  AssistantTurnHeader,
   countStreamKinds,
   groupStreamBlocks,
   ReasoningAccordionCard,
   ToolTraceGroupCard,
+  UserMessageCard,
 } from "./components/interactions/StreamTraceBlocks";
+
+export {
+  describeProcessStreamPage,
+  filterStreamBlocks,
+  recordsToStreamBlocks,
+  redactToolValue,
+  reduceStreamItem,
+  streamItemKey,
+  type StreamBlock,
+  type StreamItem,
+  type StreamKindFilter,
+} from "./live-stream-model";
 
 /**
  * Agent 过程流视图：HTTP 补读只认 evidence，WS 只投递已落盘帧。
@@ -15,223 +37,40 @@ import {
  * - 终态 4409 后再补一次归档；跨副本不可见 4415 / visibility=unavailable 显式停 WS；未落盘要显式报告
  */
 
-export interface StreamItem {
-  type: string;
-  attempt_id?: string;
-  seq: number;
-  at: number;
-  cursor?: string;
-  delta?: string;
-  toolName?: string;
-  action?: string;
-  text?: string;
-  input?: unknown;
-  result?: unknown;
-  output?: unknown;
-  error?: unknown;
-  exit?: unknown;
-  exitCode?: unknown;
-  isError?: boolean;
-  callId?: string;
-}
-
-/** 渲染单元：text 段落会随 delta 追加增长；tool 卡片 started→completed 置完成态 */
-export type StreamBlock =
-  | { kind: "text"; key: string; text: string; reasoning: boolean }
-  | {
-      kind: "tool";
-      key: string;
-      callId?: string;
-      name: string;
-      action: string;
-      input?: string;
-      result?: string;
-      error?: string;
-      exit?: number;
-      done: boolean;
-      failed?: boolean;
-    }
-  | { kind: "meta"; key: string; text: string };
-
-export type StreamKindFilter = "all" | "text" | "reasoning" | "tool" | "meta";
-
-export function streamItemKey(item: Pick<StreamItem, "attempt_id" | "seq">): string {
-  return `${item.attempt_id ?? "legacy"}:${item.seq}`;
-}
-
-export function describeProcessStreamPage(
-  page: Pick<StreamPage, "visibility" | "unpersisted" | "truncated" | "gap">,
-): string | null {
-  if (page.visibility === "unavailable") {
-    return "本副本看不到已确认的过程证据（未共享 BLOB_DIR，或 Job 在其他 Scheduler）";
-  }
-  if (page.unpersisted) return "仍有未落盘窗口，不保证零丢失";
-  if (page.gap) return "实时流存在 CURSOR_GAP，请从归档首帧重新加载";
-  if (page.truncated) return "实时流归档已截断，较早帧可能存在 CURSOR_GAP";
-  return null;
-}
-
-export function reduceStreamItem(blocks: StreamBlock[], item: StreamItem): StreamBlock[] {
-  const key = streamItemKey(item);
-  const namespace = `${item.attempt_id ?? "legacy"}:`;
-  if (item.type === "text.delta" || item.type === "reasoning.delta") {
-    const reasoning = item.type === "reasoning.delta";
-    if (typeof item.delta !== "string" || item.delta.length === 0) return blocks;
-    const last = blocks[blocks.length - 1];
-    if (last?.kind === "text" && last.reasoning === reasoning && last.key.startsWith(namespace)) {
-      return [...blocks.slice(0, -1), { ...last, text: last.text + (item.delta ?? "") }];
-    }
-    return [...blocks, { kind: "text", key, text: item.delta ?? "", reasoning }];
-  }
-  if (item.type === "tool.call.started") {
-    return [
-      ...blocks,
-      {
-        kind: "tool",
-        key,
-        callId: item.callId,
-        name: item.toolName ?? "tool",
-        action: item.action ?? "",
-        input: formatToolValue(item.input),
-        done: false,
-      },
-    ];
-  }
-  if (item.type === "tool.call.completed") {
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      const b = blocks[i];
-      if (b.kind === "tool" && !b.done && (!item.callId || !b.callId || b.callId === item.callId)) {
-        return [
-          ...blocks.slice(0, i),
-          {
-            ...b,
-            done: true,
-            result: formatToolValue(item.result ?? item.output),
-            error: formatToolValue(item.error),
-            exit: boundedExit(item.exit ?? item.exitCode),
-            failed: item.isError === true || item.error !== undefined,
-          },
-          ...blocks.slice(i + 1),
-        ];
-      }
-    }
-    // A paginated archive may begin at a completion frame. Keep that frame
-    // visible instead of silently dropping the result.
-    return [
-      ...blocks,
-      {
-        kind: "tool",
-        key,
-        callId: item.callId,
-        name: item.toolName ?? "tool",
-        action: item.action ?? "",
-        result: formatToolValue(item.result ?? item.output),
-        error: formatToolValue(item.error),
-        exit: boundedExit(item.exit ?? item.exitCode),
-        done: true,
-        failed: item.isError === true || item.error !== undefined,
-      },
-    ];
-  }
-  if (item.type === "run.started") return [...blocks, { kind: "meta", key, text: "agent 开始运行" }];
-  if (item.type === "run.completed") return [...blocks, { kind: "meta", key, text: "运行结束" }];
-  if (item.type === "run.error") return [...blocks, { kind: "meta", key, text: `运行出错：${item.text ?? ""}` }];
-  return blocks;
-}
-
-/** 将持久化 stream 记录还原为与实时流相同的 block 列表 */
-export function recordsToStreamBlocks(records: Array<Record<string, unknown>>): StreamBlock[] {
-  let blocks: StreamBlock[] = [];
-  for (const record of records) {
-    const payload =
-      record.payload_json && typeof record.payload_json === "object"
-        ? (record.payload_json as Record<string, unknown>)
-        : record;
-    const type = String(record.type ?? payload.type ?? "");
-    const item: StreamItem = {
-      type,
-      attempt_id: typeof record.attempt_id === "string"
-        ? record.attempt_id
-        : typeof payload.attempt_id === "string"
-          ? payload.attempt_id
-          : undefined,
-      seq: Number(record.seq ?? record.job_seq ?? blocks.length + 1),
-      at: Number(record.at ?? record.ts ?? Date.now()),
-      delta: typeof payload.delta === "string" ? payload.delta : undefined,
-      toolName: typeof payload.toolName === "string" ? payload.toolName : typeof payload.tool_name === "string" ? payload.tool_name : undefined,
-      action: typeof payload.action === "string" ? payload.action : typeof payload.message === "string" ? payload.message : undefined,
-      input: payload.input,
-      result: payload.result,
-      output: payload.output,
-      error: payload.error,
-      exit: payload.exit,
-      exitCode: payload.exitCode,
-      isError: payload.isError === true || payload.is_error === true,
-      callId: typeof payload.callId === "string" ? payload.callId : typeof payload.call_id === "string" ? payload.call_id : undefined,
-      text:
-        typeof payload.text === "string"
-          ? payload.text
-          : typeof payload.message === "string"
-            ? payload.message
-            : undefined,
-    };
-    // 非标准帧：尽量落到 text/meta
-    if (
-      !type.includes("delta") &&
-      !type.startsWith("tool.") &&
-      !type.startsWith("run.") &&
-      !type.startsWith("text") &&
-      !type.startsWith("reasoning")
-    ) {
-      const text =
-        [payload.message, payload.text, payload.summary, payload.title]
-          .find((v): v is string => typeof v === "string" && v.trim().length > 0) ??
-        JSON.stringify(payload);
-      blocks = [...blocks, { kind: "meta", key: streamItemKey(item), text: `${type}: ${text}` }];
-      continue;
-    }
-    blocks = reduceStreamItem(blocks, item);
-  }
-  return blocks;
-}
-
-export function filterStreamBlocks(
-  blocks: StreamBlock[],
-  kind: StreamKindFilter,
-  query: string,
-): StreamBlock[] {
-  const needle = query.trim().toLowerCase();
-  return blocks.filter((b) => {
-    const blockKind = b.kind === "text" && b.reasoning ? "reasoning" : b.kind;
-    if (kind !== "all" && blockKind !== kind) return false;
-    if (!needle) return true;
-    if (b.kind === "text") return b.text.toLowerCase().includes(needle);
-    if (b.kind === "tool") {
-      return `${b.name} ${b.action} ${b.input ?? ""} ${b.result ?? ""} ${b.error ?? ""} ${b.exit ?? ""}`.toLowerCase().includes(needle);
-    }
-    return b.text.toLowerCase().includes(needle);
-  });
-}
-
 const KIND_OPTIONS: { value: StreamKindFilter; label: string }[] = [
   { value: "all", label: "全部" },
+  { value: "user", label: "消息" },
   { value: "text", label: "文本" },
   { value: "reasoning", label: "思考" },
   { value: "tool", label: "工具" },
   { value: "meta", label: "系统" },
 ];
 
-/** 过程流筛选条 + 列表（实时 / 归档共用） */
+/** 过程流筛选条 + Pi 风格对话列表（实时 / 归档共用） */
 export function StreamView({
   blocks,
   live,
   connected,
+  runEnded = false,
+  hasMore = false,
   emptyHint,
+  agentLabel,
+  modelLabel,
+  dispatchedPrompt,
+  humanMessages,
+  composer,
 }: {
   blocks: StreamBlock[];
   live?: boolean;
   connected?: boolean;
+  runEnded?: boolean;
+  hasMore?: boolean;
   emptyHint?: string;
+  agentLabel?: string;
+  modelLabel?: string;
+  dispatchedPrompt?: string | null;
+  humanMessages?: readonly CanvasHumanMessage[];
+  composer?: ReactNode;
 }) {
   const [kind, setKind] = useState<StreamKindFilter>("all");
   const [query, setQuery] = useState("");
@@ -240,9 +79,53 @@ export function StreamView({
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [expandedReasoning, setExpandedReasoning] = useState<Set<string>>(() => new Set());
 
-  const counts = useMemo(() => countStreamKinds(blocks), [blocks]);
-  const visible = useMemo(() => filterStreamBlocks(blocks, kind, query), [blocks, kind, query]);
+  const humanById = useMemo(() => {
+    const map = new Map<string, CanvasHumanMessage>();
+    for (const msg of humanMessages ?? []) map.set(msg.id, msg);
+    return map;
+  }, [humanMessages]);
+
+  const enrichedBlocks = useMemo(() => {
+    const streamMessageIds = new Set<string>();
+    for (const b of blocks) {
+      if (b.kind === "user" && b.messageId) streamMessageIds.add(b.messageId);
+    }
+    const prefix: StreamBlock[] = [];
+    if (dispatchedPrompt?.trim()) {
+      prefix.push({
+        kind: "user",
+        key: "prompt:initial",
+        source: "prompt",
+        sender: "任务下发",
+        text: dispatchedPrompt.trim(),
+      });
+    }
+    const extraMessages: StreamBlock[] = (humanMessages ?? [])
+      .filter((msg) => !streamMessageIds.has(msg.id))
+      .sort((a, b) => a.planned_at.localeCompare(b.planned_at))
+      .map((msg) => ({
+        kind: "user" as const,
+        key: `human-ledger:${msg.id}`,
+        source: "human" as const,
+        sender: "人工",
+        messageId: msg.id,
+        text: msg.body,
+        at: Date.parse(msg.planned_at) || undefined,
+      }));
+    return [...prefix, ...blocks, ...extraMessages];
+  }, [blocks, dispatchedPrompt, humanMessages]);
+
+  const counts = useMemo(() => countStreamKinds(enrichedBlocks), [enrichedBlocks]);
+  const visible = useMemo(() => filterStreamBlocks(enrichedBlocks, kind, query), [enrichedBlocks, kind, query]);
   const grouped = useMemo(() => groupStreamBlocks(visible), [visible]);
+  const activeRunningTool = useMemo(() => {
+    if (runEnded) return null;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.kind === "tool" && !b.done && !b.endedWithoutResult) return b;
+    }
+    return null;
+  }, [blocks, runEnded]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -325,7 +208,7 @@ export function StreamView({
           </button>
         )}
         <span className="font-mono text-[10px] text-zinc-600">
-          {visible.length}/{blocks.length}
+          {visible.length}/{enrichedBlocks.length}
         </span>
         {!follow && (
           <button
@@ -345,83 +228,129 @@ export function StreamView({
         }}
         className="flex-1 overflow-y-auto px-3 py-2"
       >
-        {blocks.length === 0 && (
+        {enrichedBlocks.length === 0 && (
           <div className="py-8 text-center font-mono text-[13px] text-zinc-600">
             {emptyHint ?? "等待 agent 事件…"}
           </div>
         )}
-        {blocks.length > 0 && visible.length === 0 && (
+        {enrichedBlocks.length > 0 && visible.length === 0 && (
           <div className="py-8 text-center font-mono text-[13px] text-zinc-600">没有匹配当前筛选的过程</div>
         )}
-        {grouped.map((entry) => {
+        {grouped.map((entry, idx) => {
+          const prev = idx > 0 ? grouped[idx - 1] : null;
+          const isAssistantEntry = entry.kind === "tool-group" || entry.block.kind === "text";
+          const prevWasAssistant = prev != null && (prev.kind === "tool-group" || prev.block.kind === "text");
+          const isLastEntry = idx === grouped.length - 1;
+          const showTurnHead = isAssistantEntry && !prevWasAssistant;
+
           if (entry.kind === "tool-group") {
             return (
-              <ToolTraceGroupCard
-                key={entry.key}
-                steps={entry.steps}
-                expandedStepKeys={expanded}
-                onToggleStep={toggleToolStep}
-              />
+              <div key={entry.key} className="ds-pi-turn-item">
+                {showTurnHead && (
+                  <AssistantTurnHeader
+                    agentLabel={agentLabel}
+                    modelLabel={modelLabel}
+                    streaming={Boolean(live && !runEnded && isLastEntry)}
+                  />
+                )}
+                <ToolTraceGroupCard
+                  steps={entry.steps}
+                  expandedStepKeys={expanded}
+                  onToggleStep={toggleToolStep}
+                  runEnded={runEnded}
+                  hasMore={hasMore}
+                />
+              </div>
             );
           }
           const b = entry.block;
-          if (b.kind === "text") {
-            return b.reasoning ? (
-              <ReasoningAccordionCard
+          if (b.kind === "user") {
+            return (
+              <UserMessageCard
                 key={b.key}
                 block={b}
-                expanded={expandedReasoning.has(b.key)}
-                onToggle={() => toggleReasoning(b.key)}
+                ledgerMessage={b.messageId ? humanById.get(b.messageId) : undefined}
+                defaultCollapsed={b.source === "prompt"}
               />
-            ) : (
-              <MarkdownView key={b.key} markdown={b.text} controls={false} className="mb-2" />
+            );
+          }
+          if (b.kind === "text") {
+            return (
+              <div key={b.key} className="ds-pi-turn-item">
+                {showTurnHead && (
+                  <AssistantTurnHeader
+                    agentLabel={agentLabel}
+                    modelLabel={modelLabel}
+                    streaming={Boolean(live && !runEnded && isLastEntry)}
+                  />
+                )}
+                {b.reasoning ? (
+                  <ReasoningAccordionCard
+                    block={b}
+                    expanded={expandedReasoning.has(b.key)}
+                    streaming={Boolean(live && !runEnded && isLastEntry)}
+                    onToggle={() => toggleReasoning(b.key)}
+                  />
+                ) : (
+                  <div className="ds-pi-assistant-body">
+                    <MarkdownView markdown={b.text} controls={false} scrollable={false} />
+                  </div>
+                )}
+              </div>
             );
           }
           return (
-            <div key={b.key} className="mb-2 flex items-center gap-1.5 font-mono text-[12px] text-zinc-600">
+            <div key={b.key} className="ds-pi-meta-line">
               <TextAlignLeft size={11} />
-              {b.text}
+              <span>{b.text}</span>
             </div>
           );
         })}
-        {live && blocks.length > 0 && blocks[blocks.length - 1]?.kind === "text" && (
+        {live && !runEnded && blocks.length > 0 && blocks[blocks.length - 1]?.kind === "text" && (
           <span className="inline-block h-3 w-1.5 animate-pulse bg-acc-500/70" />
         )}
       </div>
+      {live && (
+        <div className="ds-pi-status-footer">
+          <span className={`inline-block size-1.5 rounded-full ${!runEnded && connected ? "deepsonar-live-dot bg-acc-500" : "bg-zinc-600"}`} />
+          <span className="min-w-0 flex-1 truncate">
+            {runEnded
+              ? "会话已结束"
+              : activeRunningTool
+                ? `正在执行工具：${activeRunningTool.action || activeRunningTool.name}`
+                : connected
+                  ? "Pi 对话实时同步中"
+                  : "连接重连中…"}
+          </span>
+          {modelLabel && <span className="shrink-0 opacity-75">{modelLabel}</span>}
+        </div>
+      )}
+      {composer}
     </div>
   );
 }
 
-function boundedExit(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= -255 && value <= 255 ? value : undefined;
-}
-
-function formatToolValue(value: unknown): string | undefined {
-  if (value === undefined || value === null) return undefined;
-  const redacted = redactToolValue(value);
-  const text = typeof redacted === "string" ? redacted : JSON.stringify(redacted);
-  return text && text.length > 4000 ? `${text.slice(0, 4000)}...` : text;
-}
-
-/** Display-side defense for archives created before runtime redaction. */
-export function redactToolValue(value: unknown, key?: string): unknown {
-  if (key && /pass(word)?|secret|token|api[-_]?key|authorization|cookie|credential|private[-_]?key|client[-_]?secret/i.test(key)) return "[REDACTED]";
-  if (typeof value === "string") {
-    return value
-      .replace(/\b(?:deepsonar_(?:prod|dev|user|job)_[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b/gi, "[REDACTED]")
-      .replace(/(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
-      .replace(/((?:api[-_]?key|token|secret|password|authorization|cookie)\s*[:=]\s*)(?!Bearer\b|Basic\b)([^\s,;]+)/gi, "$1[REDACTED]");
-  }
-  if (Array.isArray(value)) return value.slice(0, 50).map((entry) => redactToolValue(entry));
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).slice(0, 100).map(([entryKey, entryValue]) => [entryKey, redactToolValue(entryValue, entryKey)]));
-  }
-  return value;
-}
-
-export function LiveStream({ jobId, active }: { jobId: string; active: boolean }) {
+export function LiveStream({
+  jobId,
+  active,
+  agentLabel,
+  modelLabel,
+  dispatchedPrompt,
+  humanMessages,
+  composer,
+}: {
+  jobId: string;
+  active: boolean;
+  agentLabel?: string;
+  modelLabel?: string;
+  dispatchedPrompt?: string | null;
+  humanMessages?: readonly CanvasHumanMessage[];
+  composer?: ReactNode;
+}) {
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
   const [connected, setConnected] = useState(false);
+  const [runEnded, setRunEnded] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const [status, setStatus] = useState("正在申请实时流凭证…");
 
   useEffect(() => {
@@ -434,6 +363,8 @@ export function LiveStream({ jobId, active }: { jobId: string; active: boolean }
     const seen = new Set<string>();
     setBlocks([]);
     setConnected(false);
+    setRunEnded(false);
+    setHasMore(false);
 
     const appendPage = (page: StreamPage) => {
       const items = page.items ?? [];
@@ -446,8 +377,25 @@ export function LiveStream({ jobId, active }: { jobId: string; active: boolean }
       });
       setBlocks((before) => fresh.reduce((next, item) => reduceStreamItem(next, item as unknown as StreamItem), before));
       if (page.next_cursor) cursor = page.next_cursor;
+      setHasMore(Boolean(page.has_more));
+      if (page.live === false) setRunEnded(true);
       const notice = describeProcessStreamPage(page);
       if (notice) setStatus(notice);
+    };
+
+    const drainTerminalArchive = async () => {
+      let lastNotice: string | null = null;
+      for (let pageNo = 0; pageNo < 20; pageNo += 1) {
+        const previousCursor = cursor;
+        const last = await api.jobStreamPage(jobId, { after: cursor, limit: 50 });
+        if (!alive) return;
+        appendPage(last);
+        lastNotice = describeProcessStreamPage(last);
+        if (!last.has_more || !last.next_cursor || last.next_cursor === previousCursor) break;
+      }
+      if (!alive) return;
+      setRunEnded(true);
+      setStatus(lastNotice ?? "Job 已结束，实时流已关闭；可查看归档过程");
     };
 
     const connect = async () => {
@@ -492,12 +440,11 @@ export function LiveStream({ jobId, active }: { jobId: string; active: boolean }
           else if (event.code === 1013) setStatus("实时流背压，正在通过 HTTP 补齐…");
           else if (event.code !== 4409) setStatus("实时流已断开，正在重连…");
           if (event.code === 4409) {
-            void api.jobStreamPage(jobId, { after: cursor, limit: 50 }).then((last) => {
-              if (!alive) return;
-              appendPage(last);
-              setStatus(describeProcessStreamPage(last) ?? "Job 已结束，实时流已关闭；可查看归档过程");
-            }).catch(() => {
-              if (alive) setStatus("Job 已结束，实时流已关闭；可查看归档过程");
+            void drainTerminalArchive().catch(() => {
+              if (alive) {
+                setRunEnded(true);
+                setStatus("Job 已结束，实时流已关闭；可查看归档过程");
+              }
             });
             return;
           }
@@ -530,7 +477,9 @@ export function LiveStream({ jobId, active }: { jobId: string; active: boolean }
         setConnected(false);
         const message = error instanceof Error ? error.message : String(error);
         const cursorError = message.includes("INVALID_CURSOR") || message.includes("CURSOR_GAP");
-        setStatus(message.includes("JOB_NOT_RUNNING") || message.includes("job is not running")
+        const notRunning = message.includes("JOB_NOT_RUNNING") || message.includes("job is not running");
+        if (notRunning) setRunEnded(true);
+        setStatus(notRunning
           ? "Job 已结束，实时流已关闭；可查看归档过程"
           : message.includes("CURSOR_GAP")
             ? "实时流游标 CURSOR_GAP，请刷新归档"
@@ -561,6 +510,13 @@ export function LiveStream({ jobId, active }: { jobId: string; active: boolean }
         blocks={blocks}
         live
         connected={connected}
+        runEnded={runEnded}
+        hasMore={hasMore}
+        agentLabel={agentLabel}
+        modelLabel={modelLabel}
+        dispatchedPrompt={dispatchedPrompt}
+        humanMessages={humanMessages}
+        composer={composer}
         emptyHint="等待 agent 事件…（实时流与归档会自动补齐）"
       />
     </div>

@@ -704,6 +704,7 @@ export function CanvasView({
           <JobDetailPanel
             jobId={selected.job_id}
             onClose={clearSelected}
+            targetNodeId={selected.id}
             messages={(messagePage?.items ?? []).filter((message) => message.target_job_id === selected.job_id)}
             onSendMessage={onSendHumanMessage ? () => onSendHumanMessage(selected) : undefined}
           />

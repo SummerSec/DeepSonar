@@ -1,5 +1,6 @@
 import { TerminalWindow, Waveform, X } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { CanvasHumanMessage } from "./api";
 import { LiveStream } from "./LiveStream";
 import { TerminalPanel } from "./TerminalPanel";
 
@@ -7,10 +8,20 @@ export function LiveTerminalWorkspace({
   jobId,
   terminalAllowed,
   terminalSupported = true,
+  agentLabel,
+  modelLabel,
+  dispatchedPrompt,
+  humanMessages,
+  composer,
 }: {
   jobId: string;
   terminalAllowed: boolean;
   terminalSupported?: boolean;
+  agentLabel?: string;
+  modelLabel?: string;
+  dispatchedPrompt?: string | null;
+  humanMessages?: readonly CanvasHumanMessage[];
+  composer?: ReactNode;
 }) {
   const canOpenTerminal = terminalAllowed && terminalSupported;
   const [mobileView, setMobileView] = useState<"stream" | "terminal">("stream");
@@ -57,10 +68,22 @@ export function LiveTerminalWorkspace({
     window.addEventListener("pointerup", end, { once: true });
   };
 
+  const streamNode = (
+    <LiveStream
+      jobId={jobId}
+      active
+      agentLabel={agentLabel}
+      modelLabel={modelLabel}
+      dispatchedPrompt={dispatchedPrompt}
+      humanMessages={humanMessages}
+      composer={composer}
+    />
+  );
+
   if (desktop && canOpenTerminal && desktopTerminalOpen && terminalJobId === jobId) {
     return (
       <div ref={hostRef} className="grid h-full min-h-0" style={{ gridTemplateColumns: `${streamPercent}% 8px minmax(0, 1fr)` }}>
-        <div className="min-h-0 overflow-hidden"><LiveStream jobId={jobId} active /></div>
+        <div className="min-h-0 overflow-hidden">{streamNode}</div>
         <button
           type="button"
           aria-label="调整实时流与终端宽度"
@@ -112,7 +135,7 @@ export function LiveTerminalWorkspace({
             </button>
           </div>
         )}
-        <div className="min-h-0 flex-1 overflow-hidden"><LiveStream jobId={jobId} active /></div>
+        <div className="min-h-0 flex-1 overflow-hidden">{streamNode}</div>
       </div>
     );
   }
@@ -147,7 +170,7 @@ export function LiveTerminalWorkspace({
       {mobileView === "terminal" && canOpenTerminal && terminalJobId === jobId ? (
         <div className="min-h-0 flex-1 overflow-hidden"><TerminalPanel key={jobId} jobId={jobId} active allowed /></div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-hidden"><LiveStream jobId={jobId} active /></div>
+        <div className="min-h-0 flex-1 overflow-hidden">{streamNode}</div>
       )}
     </div>
   );
