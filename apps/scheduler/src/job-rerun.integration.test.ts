@@ -1516,7 +1516,7 @@ if (!testDatabaseUrl) {
         assert.equal(await budgetModule.ensureDispatchGatewayRequestBudget(sql, {
           jobId: staleId, attemptId: randomUUID(), snapshot: finite1618,
         }), false);
-        await sql`UPDATE job_attempts SET cancel_requested=true WHERE id=${String(staleAttempt.id)}`;
+        await sql`UPDATE job_attempts SET cancel_requested=true, cancel_requested_at=now() WHERE id=${String(staleAttempt.id)}`;
         assert.equal(await budgetModule.ensureDispatchGatewayRequestBudget(sql, {
           jobId: staleId, attemptId: String(staleAttempt.id), snapshot: finite1618,
         }), false);
