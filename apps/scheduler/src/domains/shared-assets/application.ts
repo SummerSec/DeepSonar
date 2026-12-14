@@ -203,6 +203,7 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
             content_sha256: sameContentVersion.content_sha256,
             bytes: Number(sameContentVersion.bytes),
             content_type: sameContentVersion.content_type,
+            metadata_etag: sharedAssetMetadataEtag(Number(existing.current_version), existing.labels_json),
           };
         }
       }
@@ -236,8 +237,18 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
         content_type: contentType, origin: input.origin, created_by: input.actor,
         created_by_job_id: input.jobId ?? null,
       })} RETURNING *`;
-      if (existing) await tx`UPDATE shared_assets SET current_version=${version}, labels_json=${tx.json(input.labels ?? existing.labels_json ?? {})} WHERE id=${asset.id}`;
-      return { ...asset, current_version: version, version_id: createdVersion.id, content_sha256: sha256, bytes: input.bytes.byteLength, content_type: contentType };
+      const finalLabels = existing ? (input.labels ?? existing.labels_json ?? {}) : (input.labels ?? {});
+      if (existing) await tx`UPDATE shared_assets SET current_version=${version}, labels_json=${tx.json(finalLabels)} WHERE id=${asset.id}`;
+      return {
+        ...asset,
+        labels_json: finalLabels,
+        current_version: version,
+        version_id: createdVersion.id,
+        content_sha256: sha256,
+        bytes: input.bytes.byteLength,
+        content_type: contentType,
+        metadata_etag: sharedAssetMetadataEtag(version, finalLabels),
+      };
     });
     const output = result as Record<string, unknown>;
     if (input.origin === "agent" && input.jobId) {
@@ -252,6 +263,28 @@ export async function createSharedAsset(input: CreateSharedAssetInput): Promise<
   }
 }
 
+function canonicalizeSharedAssetLabels(raw: unknown): Record<string, string> {
+  const record = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? raw as Record<string, unknown>
+    : {};
+  const normalized: Record<string, string> = {};
+  for (const key of Object.keys(record).sort()) {
+    const value = record[key];
+    if (typeof value === "string") normalized[key] = value;
+  }
+  return normalized;
+}
+
+/**
+ * 计算共享资产元数据条件更新 ETag（覆盖内容版本与规范化标签/摘要）。
+ * 仅编辑摘要或标签时不推进不可变内容版本号，但仍以独立 ETag 防止并发静默覆盖。
+ */
+export function sharedAssetMetadataEtag(currentVersion: number, labels: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ version: Number(currentVersion), labels: canonicalizeSharedAssetLabels(labels) }), "utf8")
+    .digest("hex");
+}
+
 export async function listSharedAssets(input: { scope: SharedAssetScope; projectId?: string; findingId?: string; query?: string; limit?: number; offset?: number }) {
   const limit = Math.min(Math.max(input.limit ?? 50, 1), 100);
   const offset = Math.max(input.offset ?? 0, 0);
@@ -262,20 +295,32 @@ export async function listSharedAssets(input: { scope: SharedAssetScope; project
     : input.scope === "finding"
       ? await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='finding' AND a.project_id=${input.projectId!} AND a.finding_id=${input.findingId!} AND a.status<>'archived' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`
       : await sql`SELECT a.*,v.id AS version_id,v.version,v.content_sha256,v.bytes,v.content_type,v.created_by_job_id,v.created_at AS updated_at FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id AND v.version=a.current_version WHERE a.scope_type='project' AND a.project_id=${input.projectId!} AND a.status<>'archived' AND (${pattern}::text IS NULL OR a.logical_key ILIKE ${pattern} ESCAPE '\' OR a.labels_json::text ILIKE ${pattern} ESCAPE '\') ORDER BY v.created_at DESC,a.id DESC LIMIT ${limit} OFFSET ${offset}`;
-  return { items: rows, limit, offset };
+  return {
+    items: rows.map((row) => ({
+      ...row,
+      metadata_etag: sharedAssetMetadataEtag(Number(row.current_version), row.labels_json),
+    })),
+    limit,
+    offset,
+  };
 }
 
 export interface UpdateSharedAssetInput {
   id: string;
   expectedVersion: number;
+  expectedMetadataEtag: string;
   actor: string;
   content?: string;
   contentType?: string;
   summary?: string | null;
   labels?: Record<string, string>;
+  onBeforeCommit?: (tx: typeof sql, outcome: {
+    before: { version: number; sha256: string; metadata_etag: string };
+    updated: Record<string, unknown>;
+  }) => Promise<void>;
 }
 
-/** 人工在线编辑共享资产：内容变化时追加新版本（旧版本不可变），摘要或标签可独立更新。 */
+/** 人工在线编辑共享资产：内容变化时追加新版本（旧版本不可变），摘要或标签可独立更新并受独立 ETag 并发保护。 */
 export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<Record<string, unknown>> {
   const hasContent = typeof input.content === "string";
   const bytes = hasContent ? Buffer.from(input.content!, "utf8") : null;
@@ -292,8 +337,12 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       WHERE a.id=${input.id} AND a.status='active'
       FOR UPDATE OF a`;
     if (!existing) throw new Error("asset_not_found");
-    if (Number(existing.current_version) !== input.expectedVersion) throw new Error("asset_version_conflict");
+    const currentVersion = Number(existing.current_version);
+    const currentEtag = sharedAssetMetadataEtag(currentVersion, existing.labels_json);
+    if (currentVersion !== input.expectedVersion) throw new Error("asset_version_conflict");
+    if (currentEtag !== input.expectedMetadataEtag) throw new Error("asset_metadata_conflict");
 
+    const before = { version: currentVersion, sha256: String(existing.content_sha256), metadata_etag: currentEtag };
     const quotaScopeKey = existing.scope_type === "platform"
       ? "platform"
       : existing.scope_type === "finding"
@@ -301,9 +350,7 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         : `project:${String(existing.project_id)}`;
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`shared-assets:${quotaScopeKey}`}, 0))`;
 
-    const currentLabels = (existing.labels_json && typeof existing.labels_json === "object" && !Array.isArray(existing.labels_json))
-      ? { ...(existing.labels_json as Record<string, string>) }
-      : {};
+    const currentLabels = canonicalizeSharedAssetLabels(existing.labels_json);
     const nextLabels = input.labels ? { ...input.labels } : currentLabels;
     if (input.summary !== undefined) {
       const trimmed = input.summary?.trim() ?? "";
@@ -317,7 +364,7 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         UPDATE shared_assets SET labels_json=${tx.json(nextLabels)}
         WHERE id=${existing.id}
         RETURNING *`;
-      return {
+      const payload: Record<string, unknown> = {
         ...updated,
         current_version: Number(updated.current_version),
         version_id: existing.version_id,
@@ -326,7 +373,10 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
         bytes: Number(existing.bytes),
         content_type: existing.content_type,
         updated_at: existing.version_created_at,
+        metadata_etag: sharedAssetMetadataEtag(Number(updated.current_version), updated.labels_json),
       };
+      if (input.onBeforeCommit) await input.onBeforeCommit(tx as unknown as typeof sql, { before, updated: payload });
+      return payload;
     }
 
     const [sameHistorical] = await tx`
@@ -349,7 +399,7 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       await store!.put(blobUri!, bytes!, { contentType });
     }
     await tx`INSERT INTO shared_asset_blobs (content_sha256,bytes,content_type,blob_uri) VALUES (${sha256!},${bytes!.byteLength},${contentType},${blobUri!}) ON CONFLICT (content_sha256) DO NOTHING`;
-    const nextVersion = Number(existing.current_version) + 1;
+    const nextVersion = currentVersion + 1;
     const [createdVersion] = await tx`
       INSERT INTO shared_asset_versions ${tx({
         asset_id: existing.id,
@@ -365,7 +415,7 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       UPDATE shared_assets SET current_version=${nextVersion}, labels_json=${tx.json(nextLabels)}
       WHERE id=${existing.id}
       RETURNING *`;
-    return {
+    const payload: Record<string, unknown> = {
       ...updated,
       current_version: nextVersion,
       version_id: createdVersion.id,
@@ -374,18 +424,36 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
       bytes: bytes!.byteLength,
       content_type: contentType,
       updated_at: createdVersion.created_at,
+      metadata_etag: sharedAssetMetadataEtag(nextVersion, updated.labels_json),
     };
+    if (input.onBeforeCommit) await input.onBeforeCommit(tx as unknown as typeof sql, { before, updated: payload });
+    return payload;
   });
+}
+
+export interface DeleteSharedAssetOptions {
+  onBeforeCommit?: (tx: typeof sql, outcome: {
+    before: { status: string; key: string; version: number };
+    deleted: { deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null };
+  }) => Promise<void>;
 }
 
 /**
  * 删除共享资产：未被历史 Job 或人工消息引用时物理删除主记录与版本行（CAS blob 交由 GC）；
  * 已有历史引用时转为归档，立即移出活跃列表、释放逻辑路径并保留审计追溯链。
  */
-export async function deleteSharedAsset(id: string): Promise<{ deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null }> {
+export async function deleteSharedAsset(
+  id: string,
+  options?: DeleteSharedAssetOptions,
+): Promise<{ deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null }> {
   return sql.begin(async (tx) => {
-    const [existing] = await tx`SELECT id, status FROM shared_assets WHERE id=${id} FOR UPDATE`;
+    const [existing] = await tx`SELECT id, status, logical_key, current_version FROM shared_assets WHERE id=${id} FOR UPDATE`;
     if (!existing) throw new Error("asset_not_found");
+    const before = {
+      status: String(existing.status),
+      key: String(existing.logical_key),
+      version: Number(existing.current_version),
+    };
     const [ref] = await tx`
       SELECT 1 AS referenced
       FROM shared_asset_versions v
@@ -397,15 +465,19 @@ export async function deleteSharedAsset(id: string): Promise<{ deleted: true; mo
       LIMIT 1`;
     if (ref) {
       await tx`UPDATE shared_assets SET status='archived', archived_at=COALESCE(archived_at, now()) WHERE id=${id}`;
-      return {
+      const outcome = {
         deleted: true as const,
         mode: "archived" as const,
         id,
         reason: "该数据已被历史任务或人工消息引用，已移出活跃数据列表并保留历史追溯记录。",
       };
+      if (options?.onBeforeCommit) await options.onBeforeCommit(tx as unknown as typeof sql, { before, deleted: outcome });
+      return outcome;
     }
     await tx`DELETE FROM shared_assets WHERE id=${id}`;
-    return { deleted: true as const, mode: "deleted" as const, id, reason: null };
+    const outcome = { deleted: true as const, mode: "deleted" as const, id, reason: null };
+    if (options?.onBeforeCommit) await options.onBeforeCommit(tx as unknown as typeof sql, { before, deleted: outcome });
+    return outcome;
   });
 }
 

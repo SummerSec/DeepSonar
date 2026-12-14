@@ -126,8 +126,8 @@ Scope 列以 `apps/scheduler/src/auth.ts` 的 `ROUTE_SCOPES` 为准；未列出�
 | GET / POST | /platform/shared-assets | assets:manage + admin actor | 平台管理员目录与上传；GET 支持 `query/limit/offset` |
 | GET | /shared-assets/:id/content | assets:read | 鉴权下载；项目 token 读取 platform 资产还要求项目 opt-in |
 | GET | /shared-assets/:id/preview | assets:read | 有界文本预览（128 KiB UTF-8 截断，显式拒绝二进制与非法 UTF-8）；项目 token 读取 platform 资产要求项目 opt-in |
-| PATCH | /shared-assets/:id | assets:write | 更新元数据/摘要或文本内容（要求 `expected_version` 乐观锁；改内容追加不可变新版本；platform 资产另须 `assets:manage` + admin） |
-| DELETE | /shared-assets/:id | assets:write | 删除资产（无历史 Job/消息引用时硬删，已被引用时归档保留审计；platform 资产另须 `assets:manage` + admin） |
+| PATCH | /shared-assets/:id | assets:write | 更新元数据/摘要或文本内容（要求 `expected_version` 与 `expected_metadata_etag` 并发条件更新；改内容追加不可变新版本；变更与审计同事务提交；platform 资产另须 `assets:manage` + admin） |
+| DELETE | /shared-assets/:id | assets:write | 删除资产（无历史 Job/消息引用时硬删，已被引用时归档；变更与审计同事务提交；platform 资产另须 `assets:manage` + admin） |
 | POST | /shared-assets/:id/archive | assets:write | 归档逻辑对象，保留不可变版本和 Job 引用 |
 
 Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻结的 `list_shared_assets` / `publish_shared_asset`。前者支持 `scope/prefix/query/labels/sort/limit/offset` 并投影 `summary/updated_at`，后者支持可选 `summary` 且只能发布普通 `/workspace` 正则文件到 project 或当前绑定 Finding，不能写 platform。

@@ -7,6 +7,7 @@ import {
   findSharedAssetPathConflict,
   mountPathFor,
   normalizeAssetKey,
+  sharedAssetMetadataEtag,
   sharedAssetPathConflictMessage,
   validateAssetContentType,
 } from "./domains/shared-assets/index.js";
@@ -116,6 +117,7 @@ test("buildSharedAssetPreview classifies text/markdown/json, truncates on UTF-8 
     id: "11111111-1111-4111-8111-111111111111",
     logical_key,
     version: 1,
+    metadata_etag: sharedAssetMetadataEtag(1, {}),
     content_sha256: "a".repeat(64),
     content_type,
     total_bytes: bytes.byteLength,
@@ -185,4 +187,13 @@ test("related Finding declarations are bounded, canonical, and normalized before
   );
   assert.throws(() => parseRelatedFindingIds({ related_finding_ids: [ids[0], ids[0].toLowerCase()] }), /related_finding_ids_duplicate/);
   assert.throws(() => parseRelatedFindingIds({ related_finding_ids: [" 123e4567-e89b-12d3-a456-426614174000"] }), /related_finding_ids_invalid/);
+});
+
+test("sharedAssetMetadataEtag canonicalizes label keys and changes on summary, label, or version mutation", () => {
+  const base = sharedAssetMetadataEtag(1, { b: "2", a: "1" });
+  assert.match(base, /^[0-9a-f]{64}$/);
+  assert.equal(base, sharedAssetMetadataEtag(1, { a: "1", b: "2" }));
+  assert.notEqual(base, sharedAssetMetadataEtag(1, { a: "1", b: "2", summary: "新摘要" }));
+  assert.notEqual(base, sharedAssetMetadataEtag(1, { a: "1", b: "3" }));
+  assert.notEqual(base, sharedAssetMetadataEtag(2, { a: "1", b: "2" }));
 });

@@ -78,6 +78,7 @@ export function SharedAssetDetailDrawer({
     try {
       const updated = await api.updateSharedAsset(asset.id, {
         expected_version: asset.version,
+        expected_metadata_etag: asset.metadata_etag,
         summary: draftSummary.trim() || null,
         ...(canEditContent ? { content: draftContent } : {}),
       });

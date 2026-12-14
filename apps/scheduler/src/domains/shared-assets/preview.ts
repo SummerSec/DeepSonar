@@ -10,6 +10,7 @@ export interface SharedAssetPreviewMeta {
   id: string;
   logical_key: string;
   version: number;
+  metadata_etag: string;
   content_sha256: string;
   content_type: string;
   total_bytes: number;

@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { audit } from "../../audit.js";
+import { audit, recordDurableAudit } from "../../audit.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
 import { validationHttpError } from "../../http-validation-error.js";
@@ -10,6 +10,7 @@ import {
   deleteSharedAsset,
   listSharedAssets,
   readSharedAssetBlob,
+  sharedAssetMetadataEtag,
   updateSharedAsset,
   type SharedAssetScope,
 } from "./application.js";
@@ -23,6 +24,7 @@ const ListQuery = z.object({
 });
 const UpdateAssetBody = z.object({
   expected_version: z.number().int().min(1),
+  expected_metadata_etag: z.string().regex(/^[0-9a-f]{64}$/),
   content: z.string().optional(),
   content_type: z.string().trim().min(1).max(160).optional(),
   summary: z.string().trim().max(200).nullable().optional(),
@@ -44,11 +46,14 @@ function errorReply(reply: FastifyReply, error: unknown) {
   const mapped = validationHttpError(error);
   if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
   const code = error instanceof Error ? error.message : "shared_asset_error";
-  const status = code.includes("not_in_project") || code.includes("forbidden") ? 403
-    : code.includes("not_found") ? 404
-      : code.includes("quota") || code.includes("too_large") ? 413
-        : code.includes("exists") || code.includes("conflict") ? 409 : 400;
-  return reply.code(status).send({ error: code });
+  if (code.includes("not_in_project") || code.includes("forbidden")) return reply.code(403).send({ error: code });
+  if (code.includes("not_found")) return reply.code(404).send({ error: code });
+  if (code.includes("quota") || code.includes("too_large")) return reply.code(413).send({ error: code });
+  if (code.includes("exists") || code.includes("conflict")) return reply.code(409).send({ error: code });
+  if (/^(asset_|invalid_|shared_asset_|related_finding_|immutable_)/.test(code)) {
+    return reply.code(400).send({ error: code });
+  }
+  return reply.code(500).send({ error: "shared_asset_persistence_failed" });
 }
 
 function requireProject(req: FastifyRequest, reply: FastifyReply, projectId: string): boolean {
@@ -213,6 +218,7 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
         id: String(asset.id),
         logical_key: String(asset.logical_key),
         version: Number(asset.current_version),
+        metadata_etag: sharedAssetMetadataEtag(Number(asset.current_version), asset.labels_json),
         content_sha256: String(asset.content_sha256),
         content_type: String(asset.content_type),
         total_bytes: Number(asset.bytes),
@@ -237,19 +243,27 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       const updated = await updateSharedAsset({
         id,
         expectedVersion: body.expected_version,
+        expectedMetadataEtag: body.expected_metadata_etag,
         actor: req.actor?.name ?? "anonymous",
         content: body.content,
         contentType: body.content_type,
         summary: body.summary,
         labels: body.labels,
-      });
-      await audit(req, {
-        action: "shared_asset.update",
-        projectId: asset.project_id as string | null,
-        resourceType: "shared_asset",
-        resourceId: id,
-        before: { version: Number(asset.current_version), sha256: asset.content_sha256 },
-        after: { version: Number(updated.current_version), sha256: updated.content_sha256, bytes: updated.bytes },
+        onBeforeCommit: async (tx, { before, updated: next }) => {
+          await recordDurableAudit(req, {
+            action: "shared_asset.update",
+            projectId: asset.project_id as string | null,
+            resourceType: "shared_asset",
+            resourceId: id,
+            before,
+            after: {
+              version: Number(next.current_version),
+              sha256: next.content_sha256,
+              bytes: next.bytes,
+              metadata_etag: next.metadata_etag,
+            },
+          }, tx);
+        },
       });
       return updated;
     } catch (error) { return errorReply(reply, error); }
@@ -260,14 +274,17 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       const id = Id.parse((req.params as { id: string }).id);
       const asset = await resolveAsset(req, id);
       if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
-      const deleted = await deleteSharedAsset(id);
-      await audit(req, {
-        action: "shared_asset.delete",
-        projectId: asset.project_id as string | null,
-        resourceType: "shared_asset",
-        resourceId: id,
-        before: { status: asset.status, key: asset.logical_key, version: Number(asset.current_version) },
-        after: deleted,
+      const deleted = await deleteSharedAsset(id, {
+        onBeforeCommit: async (tx, { before, deleted: outcome }) => {
+          await recordDurableAudit(req, {
+            action: "shared_asset.delete",
+            projectId: asset.project_id as string | null,
+            resourceType: "shared_asset",
+            resourceId: id,
+            before,
+            after: outcome,
+          }, tx);
+        },
       });
       return deleted;
     } catch (error) { return errorReply(reply, error); }

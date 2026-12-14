@@ -235,6 +235,7 @@ export interface SharedAsset {
   labels_json: Record<string, string>;
   status: "active" | "archived" | "quarantined";
   current_version: number;
+  metadata_etag: string;
   version_id: string;
   version: number;
   content_sha256: string;
@@ -249,6 +250,7 @@ export interface SharedAssetPreview {
   id: string;
   logical_key: string;
   version: number;
+  metadata_etag: string;
   content_sha256: string;
   content_type: string;
   total_bytes: number;
@@ -262,6 +264,7 @@ export interface SharedAssetPreview {
 
 export interface SharedAssetUpdateBody {
   expected_version: number;
+  expected_metadata_etag: string;
   content?: string;
   content_type?: string;
   summary?: string | null;
