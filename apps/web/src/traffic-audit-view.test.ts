@@ -16,6 +16,7 @@ import {
   type TrafficQueryResponse,
 } from "./traffic-audit-api";
 import { TrafficAuditExplorer } from "./components/TrafficAuditExplorer";
+import { summarizeTrafficSessionAlerts } from "./components/TrafficSessionAlertBanner";
 import {
   buildTrafficScopeOptions,
   pruneTrafficScopeSelection,
@@ -434,6 +435,10 @@ test("inline traffic CSS constrains expanded row frame to visible container widt
   const css = readFileSync(new URL("./traffic-audit.css", import.meta.url), "utf8");
   const pane = readFileSync(new URL("./components/TrafficEvidenceDetailPane.tsx", import.meta.url), "utf8");
   assert.match(css, /\.traffic-table-wrap[\s\S]*container-type:\s*inline-size;/);
+  assert.match(css, /\.traffic-explorer[\s\S]*container-type:\s*inline-size;/);
+  assert.doesNotMatch(css, /\.traffic-shell\s*\{[^}]*max-width:\s*1440px/);
+  assert.match(css, /\.traffic-alert-list[\s\S]*max-height:[\s\S]*overflow-y:\s*auto;/);
+  assert.match(css, /\.traffic-alert-msg[\s\S]*overflow-wrap:\s*anywhere;/);
   assert.match(css, /\.traffic-detail-inline-frame[\s\S]*position:\s*sticky;[\s\S]*left:\s*0;[\s\S]*width:\s*100cqi;/);
   assert.match(css, /@media \(max-width: 960px\)[\s\S]*\.traffic-col-actions[\s\S]*position:\s*sticky;[\s\S]*right:\s*0;/);
   assert.match(css, /\.traffic-payload-grid > \.traffic-payload-pane\s*\{[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
@@ -442,4 +447,150 @@ test("inline traffic CSS constrains expanded row frame to visible container widt
     buildTrafficListEndpoint("global", {}, { sort_dir: "asc" }),
     "/traffic-audit?sort_dir=asc",
   );
+});
+
+test("session alert banner aggregates incomplete drop alerts, collapses by default, and toggles detail rows", async () => {
+  const sessions: TrafficQueryResponse["sessions"] = [
+    {
+      id: "sess-1",
+      project_id: "proj-1",
+      canvas_id: "canvas-1",
+      job_id: "a8dea82b-0000-4000-8000-000000000001",
+      attempt_id: "a00905c3-0000-4000-8000-000000000001",
+      agent_instance_id: "auditor-1",
+      agent_role: "auditor",
+      capture_mode: "mitmproxy_transparent",
+      status: "incomplete",
+      decryption_authorized: true,
+      records_captured: 12,
+      records_dropped: 2,
+      bytes_captured: 4096,
+      bytes_limit: 65536,
+      alert_code: "shipper_dropped",
+      alert_message: "http_502",
+      started_at: "2026-12-13T07:00:00.000Z",
+      ended_at: "2026-12-13T07:05:00.000Z",
+    },
+    {
+      id: "sess-2",
+      project_id: "proj-1",
+      canvas_id: "canvas-1",
+      job_id: "f0879b82-0000-4000-8000-000000000002",
+      attempt_id: "c0e2072e-0000-4000-8000-000000000002",
+      agent_instance_id: "auditor-2",
+      agent_role: "auditor",
+      capture_mode: "mitmproxy_transparent",
+      status: "incomplete",
+      decryption_authorized: true,
+      records_captured: 9,
+      records_dropped: 1,
+      bytes_captured: 2048,
+      bytes_limit: 65536,
+      alert_code: "shipper_dropped",
+      alert_message: "URLError:<urlopen error [Errno 32] Broken pipe>",
+      started_at: "2026-12-13T07:06:00.000Z",
+      ended_at: "2026-12-13T07:10:00.000Z",
+    },
+    {
+      id: "sess-3",
+      project_id: "proj-1",
+      canvas_id: "canvas-1",
+      job_id: "d6bea457-0000-4000-8000-000000000003",
+      attempt_id: "237fc4fe-0000-4000-8000-000000000003",
+      agent_instance_id: "auditor-3",
+      agent_role: "auditor",
+      capture_mode: "mitmproxy_transparent",
+      status: "incomplete",
+      decryption_authorized: true,
+      records_captured: 8,
+      records_dropped: 2,
+      bytes_captured: 1024,
+      bytes_limit: 65536,
+      alert_code: "shipper_dropped",
+      alert_message: "http_502",
+      started_at: "2026-12-13T07:11:00.000Z",
+      ended_at: "2026-12-13T07:15:00.000Z",
+    },
+  ];
+
+  const summary = summarizeTrafficSessionAlerts(sessions);
+  assert.equal(summary.sessionCount, 3);
+  assert.equal(summary.totalDropped, 5);
+  assert.deepEqual(summary.reasonGroups, [
+    { reason: "http_502", count: 2, dropped: 4 },
+    { reason: "URLError:<urlopen error [Errno 32] Broken pipe>", count: 1, dropped: 1 },
+  ]);
+
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/traffic-audit" });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+  const originalList = trafficAuditApi.list;
+  trafficAuditApi.list = async () => ({
+    items: [makeRecord(1)],
+    total: 1,
+    has_more: false,
+    capture_state: "incomplete",
+    sessions,
+    facets: {
+      target_ips: [],
+      egress_ips: [],
+      proxy_entries: [],
+      target_hosts: [],
+      agent_instance_ids: [],
+      job_ids: [],
+      attempt_ids: [],
+      projects: [],
+      canvases: [],
+      jobs: [],
+      attempts: [],
+    },
+  });
+
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/traffic-audit"] }, createElement(TrafficAuditExplorer, { scope: "global" })));
+    });
+
+    const toggle = container.querySelector<HTMLButtonElement>("button.traffic-alert-toggle");
+    assert.ok(toggle, "alert banner renders a collapse/expand button");
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "alert list starts collapsed to protect first-screen space");
+    assert.equal(container.querySelector(".traffic-alert-list"), null);
+    assert.match(container.textContent ?? "", /3 个采集会话告警 · 共丢弃 5 条/);
+    assert.match(container.textContent ?? "", /http_502/);
+
+    await act(async () => {
+      toggle.click();
+    });
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    const rows = container.querySelectorAll(".traffic-alert-row");
+    assert.equal(rows.length, 3);
+    assert.match(rows[0].textContent ?? "", /job:a8dea82b \/ att:a00905c3/);
+    assert.match(rows[1].textContent ?? "", /Broken pipe/);
+
+    await act(async () => {
+      toggle.click();
+    });
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(container.querySelector(".traffic-alert-list"), null);
+  } finally {
+    await act(async () => root.unmount());
+    trafficAuditApi.list = originalList;
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });

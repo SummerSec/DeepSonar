@@ -25,6 +25,7 @@ import {
 } from "./TrafficBurpFilterBar";
 import { TrafficScopeFilterBar } from "./TrafficScopeFilterBar";
 import { TrafficEvidenceDetailPane } from "./TrafficEvidenceDetailPane";
+import { TrafficSessionAlertBanner } from "./TrafficSessionAlertBanner";
 import { SplitPane } from "./interactions/SplitPane";
 import {
   ColumnToggleMenu,
@@ -375,7 +376,7 @@ export function TrafficAuditExplorer({
   const selectedInVisibleList = Boolean(selectedId && data?.items.some((item) => item.id === selectedId));
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="traffic-explorer flex min-w-0 flex-col gap-4">
       {/* 单表面指标条 */}
       <div className="traffic-kpi-strip">
         <div className="traffic-kpi-cell">
@@ -418,15 +419,7 @@ export function TrafficAuditExplorer({
         </div>
       </div>
 
-      {alertedSessions.length > 0 && (
-        <div role="status" className="ds-inline-warn">
-          {alertedSessions.map((s) => (
-            <div key={s.id} className="font-mono text-[12px]">
-              [{s.status}] job:{s.job_id.slice(0, 8)} / att:{s.attempt_id.slice(0, 8)} — {s.alert_message ?? s.alert_code}（丢弃 {s.records_dropped} 条）
-            </div>
-          ))}
-        </div>
-      )}
+      <TrafficSessionAlertBanner sessions={alertedSessions} />
 
       <TrafficBurpFilterBar
         value={filter}
