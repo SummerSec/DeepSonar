@@ -1358,6 +1358,171 @@ if (!testDatabaseUrl) {
         { software: "openharmony", version: "2.0" },
         "只有旧字段时也必须保留 2.0，不能被 Canvas 的 1.0 覆盖");
 
+      // #1618：provision 前置失败/自动重试与启动 reconcileProvisioning 在创建 Attempt 2 前必须
+      // 持有内核 gateway_request_budget 回执，避免后继 Attempt 在 mintJobToken 永久撞
+      // GATEWAY_REQUEST_BUDGET_HISTORY_MISSING；同时无回执多 Attempt 仍严格 fail closed。
+      await t.test("#1618 pre-IO 预算回执覆盖 provision 重试、reconcileProvisioning 且保持缺历史 fail-closed", async () => {
+        // 清理前序用例遗留的 pending/claimed/provisioning 任务，隔离 dispatchOnce 与 reconcileProvisioning。
+        await sql`UPDATE jobs SET status='cancelled', finished_at=COALESCE(finished_at, now())
+          WHERE status IN ('pending', 'claimed', 'provisioning')`;
+        const readyTimeoutCanvas = `issue1618-timeout-${randomUUID()}`;
+        const deferredCanvas = `issue1618-deferred-${randomUUID()}`;
+        for (const [cid, title] of [
+          [readyTimeoutCanvas, "1618 timeout fixture"],
+          [deferredCanvas, "1618 deferred fixture"],
+        ] as const) {
+          await sql`INSERT INTO canvases(id,project_id,title,target_json)
+            VALUES(${cid},${projectId},${title},${sql.json({ network_policy: { allow_egress: false } })})`;
+        }
+        const current1618 = JSON.parse(
+          JSON.stringify(await currentSnapshot(deferredCanvas)),
+        ) as Awaited<ReturnType<typeof currentSnapshot>>;
+        const finite1618 = { ...current1618, runtime_knobs: { ...current1618.runtime_knobs, job_token_max_requests: 5 } };
+        const budgetReceipts = (jobId: string) => sql`SELECT event_id, payload_json FROM events
+          WHERE job_id=${jobId} AND type='control_receipt' AND payload_json->>'operation'='gateway_request_budget' ORDER BY job_seq`;
+
+        // 1) 真实 dispatchOnce 遇 provision READY_TIMEOUT：首个 pre-call 检查点在 provision 之前
+        //    即落盘 gateway_request_budget 回执，后续 resume/rerun 与 mintJobToken 保留上限 5。
+        const timeoutJob = await insertJob({ canvas: readyTimeoutCanvas, status: "pending", snapshot: finite1618 });
+        const timeoutId = String(timeoutJob.id);
+        await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${timeoutId}`;
+        let timeoutProvisions = 0;
+        const previousHubEnabled = config.hub.enabled;
+        const [savedGlobalSettings] = await sql`SELECT rules_json FROM global_settings WHERE id='global'`;
+        fixtureRuntime.agentMode = "real";
+        fixtureRuntime.provider = "fake";
+        Object.assign(config.hub, { enabled: false });
+        await sql`UPDATE global_settings SET rules_json=${sql.json({ ...savedGlobalSettings!.rules_json, hubEnabled: false })} WHERE id='global'`;
+        runner.provision = async () => {
+          timeoutProvisions += 1;
+          // 断言回执已在进入 runner.provision 之前落库。
+          const seen = await budgetReceipts(timeoutId);
+          assert.equal(seen.length, 1, "gateway_request_budget 回执必须在 provision 之前写入");
+          throw new Error("Sandbox health check timed out after 30s");
+        };
+        try {
+          assert.equal(await dispatcherModule.dispatchOnce(), 1);
+        } finally {
+          await dispatcherModule.drainInFlight();
+          await sql`UPDATE global_settings SET rules_json=${sql.json(savedGlobalSettings!.rules_json)} WHERE id='global'`;
+          Object.assign(config.hub, { enabled: previousHubEnabled });
+          fixtureRuntime.agentMode = previousMode;
+          fixtureRuntime.provider = previousProvider;
+          runner.provision = previousProvision;
+        }
+        assert.equal(timeoutProvisions, 1);
+        assert.equal((await sql`SELECT status FROM jobs WHERE id=${timeoutId}`)[0].status, "failed");
+        assert.equal((await budgetReceipts(timeoutId)).length, 1);
+
+        // 2) 自动 provision 重试（provision_admission_deferred）：Attempt 1 经过 pre-call 检查点
+        //    后由 retryProvisioningJob 创建 Attempt 2，Attempt 2 经 dispatch 预检与 mintJobToken 均通过。
+        const deferredJob = await insertJob({ canvas: deferredCanvas, status: "claimed", snapshot: finite1618 });
+        const deferredId = String(deferredJob.id);
+        await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${deferredId}`;
+        const firstAttempt = await attemptModule.createAttempt(sql, deferredId, attemptIdentity(finite1618));
+        assert.equal(await budgetModule.ensureDispatchGatewayRequestBudget(sql, {
+          jobId: deferredId, attemptId: String(firstAttempt.id), snapshot: finite1618,
+        }), true);
+        await sql`UPDATE jobs SET status='provisioning' WHERE id=${deferredId}`;
+        assert.equal(await dispatcherModule.retryProvisioningJob(
+          deferredId, firstAttempt as unknown as Record<string, unknown>, "create admission expired", "provision_admission_deferred",
+        ), true);
+        assert.equal((await sql`SELECT count(*)::int AS n FROM job_attempts WHERE job_id=${deferredId}`)[0].n, 2);
+        const [secondAttempt] = await sql`SELECT id FROM job_attempts WHERE job_id=${deferredId} AND attempt_no=2`;
+        await sql`UPDATE jobs SET status='claimed' WHERE id=${deferredId}`;
+        assert.equal(await budgetModule.ensureDispatchGatewayRequestBudget(sql, {
+          jobId: deferredId, attemptId: String(secondAttempt.id), snapshot: finite1618,
+        }), true);
+        await sql`UPDATE jobs SET status='running',started_at=now(),lease_expires_at=now()+interval '1 hour' WHERE id=${deferredId}`;
+        const deferredToken = await gatewayModule.mintJobToken({
+          jobId: deferredId, projectId, credentialId: baselineCredentialId, maxRequests: 99,
+        });
+        const [deferredCap] = await sql`SELECT max_requests,request_total_limit FROM job_tokens WHERE id=${deferredToken.id}`;
+        assert.equal(deferredCap.max_requests, 5);
+        assert.equal(deferredCap.request_total_limit, 5);
+        assert.equal((await budgetReceipts(deferredId)).length, 1, "重复 ensure 不产生重复回执");
+
+        // 3) 直接调用 retryProvisioningJob（尚未运行 pre-call 检查点的 Attempt 1）也会在建 Attempt 2 前落回执。
+        const directRetryJob = await insertJob({ canvas: deferredCanvas, status: "provisioning", snapshot: finite1618 });
+        const directRetryId = String(directRetryJob.id);
+        await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${directRetryId}`;
+        const directA1 = await attemptModule.createAttempt(sql, directRetryId, attemptIdentity(finite1618));
+        assert.equal((await budgetReceipts(directRetryId)).length, 0);
+        assert.equal(await dispatcherModule.retryProvisioningJob(
+          directRetryId, directA1 as unknown as Record<string, unknown>, "transient pre-create failure", "provision_retry",
+        ), true);
+        assert.equal((await budgetReceipts(directRetryId)).length, 1);
+        await sql`UPDATE jobs SET status='running',started_at=now(),lease_expires_at=now()+interval '1 hour' WHERE id=${directRetryId}`;
+        const directToken = await gatewayModule.mintJobToken({
+          jobId: directRetryId, projectId, credentialId: baselineCredentialId, maxRequests: 99,
+        });
+        assert.equal((await sql`SELECT request_total_limit FROM job_tokens WHERE id=${directToken.id}`)[0].request_total_limit, 5);
+
+        // 4) 启动 reconcileProvisioning 覆盖 claim -> pre-call 之间的崩溃窗口：重排回 pending 前先落回执。
+        const { createSqlJobLifecycleApplication } = await import("./domains/job-lifecycle/index.js");
+        const lifecycleApp = createSqlJobLifecycleApplication();
+        const bootCrashJob = await insertJob({ canvas: deferredCanvas, status: "claimed", snapshot: finite1618 });
+        const bootCrashId = String(bootCrashJob.id);
+        await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${bootCrashId}`;
+        await attemptModule.createAttempt(sql, bootCrashId, attemptIdentity(finite1618));
+        const reconciled = await lifecycleApp.reconcileProvisioning();
+        assert.equal(reconciled.requeued.some((r) => String(r.id) === bootCrashId), true);
+        assert.equal((await budgetReceipts(bootCrashId)).length, 1);
+        const bootA2 = await attemptModule.createAttempt(sql, bootCrashId, attemptIdentity(finite1618));
+        await sql`UPDATE jobs SET status='claimed' WHERE id=${bootCrashId}`;
+        assert.equal(await budgetModule.ensureDispatchGatewayRequestBudget(sql, {
+          jobId: bootCrashId, attemptId: String(bootA2.id), snapshot: finite1618,
+        }), true);
+        await sql`UPDATE jobs SET status='running',started_at=now(),lease_expires_at=now()+interval '1 hour' WHERE id=${bootCrashId}`;
+        const bootToken = await gatewayModule.mintJobToken({
+          jobId: bootCrashId, projectId, credentialId: baselineCredentialId, maxRequests: 99,
+        });
+        assert.equal((await sql`SELECT request_total_limit FROM job_tokens WHERE id=${bootToken.id}`)[0].request_total_limit, 5);
+
+        // 5) 负例：无回执多 Attempt（篡改/丢失历史）仍严格 fail closed，不得放行重试、启动对账、dispatch 或 rerun。
+        const missingHistoryJob = await insertJob({ canvas: deferredCanvas, status: "claimed", snapshot: finite1618 });
+        const missingId = String(missingHistoryJob.id);
+        await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${missingId}`;
+        await attemptModule.createAttempt(sql, missingId, attemptIdentity(finite1618));
+        await attemptModule.settleAttemptTerminal(sql, missingId, "failed", { reason: "unreceipted_legacy" });
+        const missingA2 = await attemptModule.createAttempt(sql, missingId, attemptIdentity(finite1618));
+        await assert.rejects(
+          budgetModule.ensureDispatchGatewayRequestBudget(sql, {
+            jobId: missingId, attemptId: String(missingA2.id), snapshot: finite1618,
+          }),
+          /GATEWAY_REQUEST_BUDGET_HISTORY_MISSING/,
+        );
+        await sql`UPDATE jobs SET status='provisioning' WHERE id=${missingId}`;
+        assert.equal(await dispatcherModule.retryProvisioningJob(
+          missingId, missingA2 as unknown as Record<string, unknown>, "should refuse", "provision_admission_deferred",
+        ), false, "无回执多 Attempt 不得放行自动 provision 重试");
+        const orphanReconciled = await lifecycleApp.reconcileProvisioning();
+        assert.equal(orphanReconciled.orphaned.some((r) => String(r.id) === missingId), true);
+        assert.equal(orphanReconciled.requeued.some((r) => String(r.id) === missingId), false);
+        const [orphanedMissing] = await sql`SELECT status, error FROM jobs WHERE id=${missingId}`;
+        assert.equal(orphanedMissing.status, "orphan");
+        assert.match(String(orphanedMissing.error), /GATEWAY_REQUEST_BUDGET_HISTORY_MISSING/);
+        for (const action of ["resume", "rerun-current"] as const) {
+          const denied = await post(missingId, action);
+          assert.equal(denied.statusCode, 409, denied.payload);
+          assert.equal(denied.json().error_code, "GATEWAY_REQUEST_BUDGET_HISTORY_MISSING");
+        }
+
+        // 6) 过期/已取消 Attempt 调用 ensureDispatchGatewayRequestBudget 返回 false 且不落回执。
+        const staleJob = await insertJob({ canvas: deferredCanvas, status: "claimed", snapshot: finite1618 });
+        const staleId = String(staleJob.id);
+        await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${staleId}`;
+        const staleAttempt = await attemptModule.createAttempt(sql, staleId, attemptIdentity(finite1618));
+        assert.equal(await budgetModule.ensureDispatchGatewayRequestBudget(sql, {
+          jobId: staleId, attemptId: randomUUID(), snapshot: finite1618,
+        }), false);
+        await sql`UPDATE job_attempts SET cancel_requested=true, cancel_requested_at=now() WHERE id=${String(staleAttempt.id)}`;
+        assert.equal(await budgetModule.ensureDispatchGatewayRequestBudget(sql, {
+          jobId: staleId, attemptId: String(staleAttempt.id), snapshot: finite1618,
+        }), false);
+        assert.equal((await budgetReceipts(staleId)).length, 0);
+      });
+
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});

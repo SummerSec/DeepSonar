@@ -11,7 +11,7 @@ import { runPlatformStatusSummary } from "./domains/job-lifecycle/platform-statu
 import { NATIVE_PLATFORM_STATUS_SUMMARY } from "./domains/job-lifecycle/replay-licence.js";
 import { canStartNativeStatusSummary, consumeNativeStatusSummaryRecovery, type NativeSummaryResume } from "./domains/job-lifecycle/native-status-recovery.js";
 import { executeNativeStatusSummary } from "./executor-native-status-summary.js";
-import { frozenGatewayRequestBudget, GatewayRequestBudgetError } from "./gateway-request-policy.js";
+import { ensureDispatchGatewayRequestBudget, ensureGatewayRequestBudget, GatewayRequestBudgetError, hasValidFrozenGatewayRequestBudget } from "./gateway-request-policy.js";
 import { recordGatewaySnapshotNoStart } from "./gateway-snapshot-no-start.js";
 import { frozenTaskContract, taskContractPreflight, TaskContractBlockedError } from "./task-contract-preflight.js";
 import {requestKnowledgeAdvance} from "./dispatcher-knowledge-gate.js";
@@ -861,8 +861,9 @@ export async function retryProvisioningJob(
     const [locator] = await tx<{ canvas_id: string | null }[]>`
       SELECT canvas_id FROM jobs WHERE id = ${jobId}`;
     await lockCanvasForConvergence(tx, locator?.canvas_id ?? null);
+    try { await lockContinuationBudget(tx, jobId); } catch { return false; }
     const [owner] = await tx`
-      SELECT j.canvas_id, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
+      SELECT j.canvas_id, j.agent_snapshot_json, (SELECT id FROM job_attempts WHERE job_id = j.id ORDER BY attempt_no DESC LIMIT 1) AS latest_attempt_id
       FROM jobs j WHERE j.id = ${jobId} FOR UPDATE OF j`;
     const current = await getActiveAttempt(tx, jobId, true);
     if (!owner || owner.canvas_id !== (locator?.canvas_id ?? null) || owner.latest_attempt_id !== attempt.id
@@ -885,6 +886,10 @@ export async function retryProvisioningJob(
       WHERE job_id = ${jobId} AND status <> 'active'`;
     const plan = planAutomaticProvisionRetry(countConsumedProvisionRetries(previous));
     if (reason === "provision_retry" && !plan.retry) return false;
+    if (hasValidFrozenGatewayRequestBudget(owner.agent_snapshot_json)) {
+      try { await ensureGatewayRequestBudget(tx, jobId, owner.agent_snapshot_json); }
+      catch (error) { if (error instanceof GatewayRequestBudgetError) return false; throw error; }
+    }
     const txLifecycle = createSqlJobLifecycleApplication(tx);
     return txLifecycle.retryProvisioning(
       jobId,
@@ -1005,10 +1010,10 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
     const snapshot = job.agent_snapshot_json as AgentRuntimeSnapshot | null;
     if (!snapshot) throw new Error(`job ${jobId} 缺少冻结的 Agent 运行快照`);
     await preflightHumanContinuation(job,attemptId);
-    // First pre-call checkpoint: establish durable no-start authority before any
-    // runtime IO. The failed admission never starts an Agent or guesses a budget.
+    // First pre-call checkpoint: persist the kernel budget receipt or durable
+    // no-start authority before any runtime IO; never start an Agent on invalid history.
     if (useReal) {
-      try { frozenGatewayRequestBudget(snapshot); }
+      try { if (!await ensureDispatchGatewayRequestBudget(sql, { jobId, attemptId, snapshot })) return; }
       catch (error) {
         gatewaySnapshotPreflightRejected = error instanceof GatewayRequestBudgetError;
         if (error instanceof GatewayRequestBudgetError && error.missing_fields.length) {

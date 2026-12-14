@@ -1,4 +1,4 @@
-import { continuationBudgetScope } from "./domains/job-control/continuation-budget.js";
+import { continuationBudgetScope, lockContinuationBudget } from "./domains/job-control/continuation-budget.js";
 import { createHash } from "node:crypto";
 import type { sql } from "./db.js";
 import { observationalMemoryConfig, parseFrozenPiExtensions } from "./pi-extensions.js";
@@ -121,6 +121,52 @@ export async function inspectGatewayRequestBudget(db: Database, jobId: string, p
 
 /** Dispatch's first checkpoint: validation has no external IO or fallback. */
 export const frozenGatewayRequestBudget = snapshotPolicy;
+
+/** Pure structural check for whether a frozen snapshot carries a valid governed
+ * Pi/DSH request-budget policy (without mutating DB or guessing defaults). */
+export function hasValidFrozenGatewayRequestBudget(snapshot: unknown): boolean {
+  try {
+    frozenGatewayRequestBudget(snapshot);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Dispatcher's first pre-call checkpoint for real Jobs, before any runtime IO (#1618).
+ * Persists the immutable kernel `gateway_request_budget` receipt under
+ * Canvas -> BudgetRoot -> Job -> Attempt locks so pre-mint automatic retries
+ * (provision_retry / provision_admission_deferred) and subsequent Attempts keep
+ * authoritative policy history without relaxing multi-Attempt fail-closed gates.
+ *
+ * Returns false when the Job/Attempt is no longer the active claimed owner;
+ * throws GatewayRequestBudgetError without mutating DB when the snapshot is
+ * malformed or multi-Attempt policy history is missing/corrupted.
+ */
+export async function ensureDispatchGatewayRequestBudget(
+  db: Database,
+  input: { jobId: string; attemptId: string; snapshot: unknown },
+): Promise<boolean> {
+  frozenGatewayRequestBudget(input.snapshot);
+  return db.begin(async (rawTx) => {
+    const tx = rawTx as unknown as Database;
+    const [locator] = await tx`SELECT canvas_id FROM jobs WHERE id=${input.jobId}`;
+    if (!locator) return false;
+    if (locator.canvas_id) {
+      const [canvas] = await tx`SELECT id FROM canvases WHERE id=${String(locator.canvas_id)} FOR UPDATE`;
+      if (!canvas) return false;
+    }
+    await lockContinuationBudget(tx, input.jobId);
+    const [job] = await tx`SELECT canvas_id,status,agent_snapshot_json FROM jobs WHERE id=${input.jobId} FOR UPDATE`;
+    if (!job || job.canvas_id !== locator.canvas_id || job.status !== "claimed") return false;
+    const [attempt] = await tx`SELECT id,status,cancel_requested FROM job_attempts
+      WHERE job_id=${input.jobId} ORDER BY attempt_no DESC LIMIT 1 FOR UPDATE`;
+    if (!attempt || String(attempt.id) !== input.attemptId || attempt.status !== "active" || attempt.cancel_requested) return false;
+    await ensureGatewayRequestBudget(tx, input.jobId, job.agent_snapshot_json);
+    return true;
+  });
+}
 
 /** Explicit rerun only, under Canvas -> Job -> all Attempts. A complete kernel
  * receipt preserves ALL workload caps; otherwise a durable host pre-call witness
