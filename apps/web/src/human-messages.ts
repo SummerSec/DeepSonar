@@ -36,6 +36,7 @@ export function formatHumanMessageSubmitFeedback(input: {
   status: CanvasHumanMessageStatus;
   canvasPaused?: boolean;
   hasActiveAttempt?: boolean;
+  parallelDispatch?: boolean;
 }): string {
   const recipient = input.targetKind === "hub" ? "Hub" : (input.targetLabel?.trim() || "目标成员");
   const statusFact = input.status === "injected"
@@ -46,9 +47,10 @@ export function formatHumanMessageSubmitFeedback(input: {
         ? "尚未注入"
         : humanMessageStatusLabel(input.status);
   const confirmFact = input.status === "acknowledged" ? "Agent 已确认" : "尚未获 Agent 确认";
+  const parallelFact = input.targetKind === "hub" && input.parallelDispatch ? "已标记并行增派，" : "";
   const base = input.targetKind === "request"
     ? `回复已保存（${statusFact}，${confirmFact}）。`
-    : `消息已保存至 ${recipient}（${statusFact}，${confirmFact}）。`;
+    : `消息已保存至 ${recipient}（${parallelFact}${statusFact}，${confirmFact}）。`;
   if (!input.canvasPaused) return base;
   if (input.hasActiveAttempt || input.status === "injected") {
     return `${base}当前任务处于暂停状态，目标存在活跃运行，实际投递结果以账本状态为准。`;

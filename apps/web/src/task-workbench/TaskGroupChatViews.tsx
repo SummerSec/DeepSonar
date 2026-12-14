@@ -25,6 +25,7 @@ export function ArchivedMemberChat({
   canvasId,
   projectId,
   humanMessages,
+  offerParallelDispatch = false,
   onHandoffToHub,
   onSent,
 }: {
@@ -32,6 +33,7 @@ export function ArchivedMemberChat({
   canvasId: string;
   projectId: string | null;
   humanMessages: readonly CanvasHumanMessage[];
+  offerParallelDispatch?: boolean;
   onHandoffToHub?: (member: GroupChatMember) => void;
   onSent: (msg: CanvasHumanMessage) => void;
 }) {
@@ -109,6 +111,7 @@ export function ArchivedMemberChat({
               targetNodeId={member.nodeId}
               targetLabel={member.isHub ? "Hub（将自动唤醒新会话）" : `@${member.handle}`}
               allowWakeHub={member.isHub}
+              offerParallelDispatch={member.isHub && offerParallelDispatch}
               onHandoffToHub={!member.isHub && onHandoffToHub ? () => onHandoffToHub(member) : undefined}
               onSent={onSent}
             />

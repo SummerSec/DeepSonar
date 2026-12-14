@@ -31,6 +31,7 @@ import { useHumanMessageRequest } from "../use-human-message-request";
 import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
+  canOfferParallelHubDispatch,
   filterGroupChatTimeline,
   parseGroupChatMention,
   type GroupChatFilter,
@@ -120,6 +121,7 @@ export function TaskGroupChat({
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
+  const [parallelDispatch, setParallelDispatch] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "info" | "ok" | "error"; text: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -174,13 +176,41 @@ export function TaskGroupChat({
   const mention = useMemo(() => parseGroupChatMention(draft, members), [draft, members]);
   const waitingRequestJobId = mention.target?.kind === "waiting_request" ? mention.target.jobId : null;
   const boundRequest = useHumanMessageRequest(canvasId, waitingRequestJobId);
+  const hasActiveHub = useMemo(() => hubMembers.some((m) => m.active), [hubMembers]);
+  const hasWaitingHuman = useMemo(() => members.some((m) => m.status === "waiting_human"), [members]);
+  const offerParallelDispatch = useMemo(
+    () => canOfferParallelHubDispatch({
+      targetKind: mention.target?.kind ?? null,
+      hasActiveHub,
+      activeWorkerCount: activeWorkers.length,
+      hasWaitingHuman,
+      executionPaused,
+    }),
+    [activeWorkers.length, executionPaused, hasActiveHub, hasWaitingHuman, mention.target?.kind],
+  );
+  const offerArchivedHubParallelDispatch = useMemo(
+    () => canOfferParallelHubDispatch({
+      targetKind: "hub",
+      hasActiveHub,
+      activeWorkerCount: activeWorkers.length,
+      hasWaitingHuman,
+      executionPaused,
+    }),
+    [activeWorkers.length, executionPaused, hasActiveHub, hasWaitingHuman],
+  );
+
+  useEffect(() => {
+    if (!offerParallelDispatch) setParallelDispatch(false);
+  }, [offerParallelDispatch]);
 
   const resolvedTarget: CreateCanvasHumanMessage["target"] | null = useMemo(() => {
     if (mention.error || !mention.target) return null;
-    if (mention.target.kind === "hub") return { kind: "hub" };
+    if (mention.target.kind === "hub") {
+      return offerParallelDispatch && parallelDispatch ? { kind: "hub", parallel_dispatch: true } : { kind: "hub" };
+    }
     if (mention.target.kind === "job") return { kind: "job", node_id: mention.target.node_id };
     return boundRequest.target;
-  }, [boundRequest.target, mention.error, mention.target]);
+  }, [boundRequest.target, mention.error, mention.target, offerParallelDispatch, parallelDispatch]);
 
   const canSendGroup = Boolean(
     projectId && resolvedTarget && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
@@ -258,6 +288,7 @@ export function TaskGroupChat({
       setMessages((prev) => [...prev, { ...created, status: normalizedStatus, attachments: created.attachments ?? [] }]);
       setDraft("");
       setFiles([]);
+      setParallelDispatch(false);
       const targetJobHasActiveAttempt = Boolean(
         (created.target_job_id
           && jobs.some((job) => job.id === created.target_job_id && ACTIVE_ATTEMPT_JOB_STATUSES.has(job.status)))
@@ -272,6 +303,7 @@ export function TaskGroupChat({
           status: normalizedStatus,
           canvasPaused: Boolean(created.canvas_paused || executionPaused),
           hasActiveAttempt: targetJobHasActiveAttempt,
+          parallelDispatch: Boolean(created.parallel_dispatch),
         }),
       });
       onMessageCreated?.();
@@ -495,6 +527,7 @@ export function TaskGroupChat({
                 canvasId={canvasId}
                 projectId={projectId}
                 humanMessages={memberMessages}
+                offerParallelDispatch={selectedMember.isHub && offerArchivedHubParallelDispatch}
                 onHandoffToHub={handoffEndedMemberToHub}
                 onSent={(msg) => {
                   setMessages((prev) => [...prev, msg]);
@@ -633,6 +666,36 @@ export function TaskGroupChat({
                       </button>
                     </span>
                   ))}
+                </div>
+              )}
+
+              {offerParallelDispatch && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1.5 font-mono text-[10px]">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={parallelDispatch}
+                    disabled={busy}
+                    onClick={() => setParallelDispatch((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 transition-colors ${
+                      parallelDispatch
+                        ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40"
+                        : "text-[var(--muted)] hover:text-[var(--text)] ring-1 ring-[var(--line)]"
+                    }`}
+                  >
+                    <span>{parallelDispatch ? "已授权并行增派（单次生效）" : "授权并行增派给 Hub"}</span>
+                  </button>
+                  <span className="text-[var(--muted)]">
+                    {parallelDispatch
+                      ? "本次消息将授权 Hub 豁免活跃 Worker 忙碌门禁并立即调度增派"
+                      : "默认普通消息遵守画布忙碌门禁，不立即发起新并行工作"}
+                  </span>
+                </div>
+              )}
+
+              {mention.target?.kind === "hub" && !hasActiveHub && activeWorkers.length > 0 && hasWaitingHuman && (
+                <div className="font-mono text-[10px] text-amber-400">
+                  当前存在待回复人工请求，Hub 保持等待人工门禁，直到对应请求处理完成。
                 </div>
               )}
 

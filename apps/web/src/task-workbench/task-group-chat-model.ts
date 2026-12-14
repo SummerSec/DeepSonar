@@ -388,3 +388,23 @@ export function filterGroupChatTimeline(
     return `${entry.sender} ${entry.title} ${entry.summary}`.toLowerCase().includes(needle);
   });
 }
+
+/**
+ * 仅当消息指向 Hub、画布无活跃 Hub、存在活跃 Worker、且无待回复人工请求或暂停态时，
+ * 才提供显式「授权并行增派给 Hub」开关（默认关闭，普通消息始终遵守 canvas_busy 门禁）。
+ */
+export function canOfferParallelHubDispatch(input: {
+  targetKind?: string | null;
+  hasActiveHub: boolean;
+  activeWorkerCount: number;
+  hasWaitingHuman: boolean;
+  executionPaused: boolean;
+}): boolean {
+  return (
+    input.targetKind === "hub"
+    && !input.hasActiveHub
+    && input.activeWorkerCount > 0
+    && !input.hasWaitingHuman
+    && !input.executionPaused
+  );
+}

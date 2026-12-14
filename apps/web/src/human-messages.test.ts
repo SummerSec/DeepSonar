@@ -465,4 +465,14 @@ test("paused submit feedback states saved/injection/confirmation facts for activ
     hasActiveAttempt: false,
   });
   assert.match(normalRequest, /回复已保存（尚未注入，尚未获 Agent 确认）/);
+
+  const parallelHub = formatHumanMessageSubmitFeedback({
+    targetKind: "hub",
+    status: "planned",
+    canvasPaused: false,
+    hasActiveAttempt: false,
+    parallelDispatch: true,
+  });
+  assert.match(parallelHub, /消息已保存至 Hub（已标记并行增派，尚未注入，尚未获 Agent 确认）/);
+  assert.doesNotMatch(parallelHub, /已启动|已派发/);
 });
