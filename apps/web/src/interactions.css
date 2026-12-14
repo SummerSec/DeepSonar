@@ -398,10 +398,19 @@
   transition: background-color 140ms var(--ease-decel), color 140ms var(--ease-decel);
 }
 .ds-undo-btn:hover { background: rgb(var(--accent-rgb) / .24); }
+.ds-undo-btn:disabled { opacity: 0.65; cursor: default; }
 .ds-undo-btn.is-done {
   border-color: color-mix(in srgb, var(--badge-success) 45%, transparent);
   background: color-mix(in srgb, var(--badge-success) 16%, transparent);
   color: var(--badge-success);
+}
+.ds-undo-pill.is-error {
+  border-color: color-mix(in srgb, var(--badge-failed) 50%, transparent);
+}
+.ds-undo-btn.is-error {
+  border-color: color-mix(in srgb, var(--badge-failed) 45%, transparent);
+  background: color-mix(in srgb, var(--badge-failed) 14%, transparent);
+  color: var(--badge-failed);
 }
 .ds-undo-close {
   flex: none;

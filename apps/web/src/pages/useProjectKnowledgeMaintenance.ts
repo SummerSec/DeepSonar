@@ -97,7 +97,11 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const [editError, setEditError] = useState<string | null>(null);
 
   // 下架/恢复反馈独立存放，不借用 createError，避免报错跑到新建表单里。
+  // 拆开「可恢复资格 archiveReceipts」与「短时浮条已关闭 dismissedArchiveReceipts」：
+  // 关掉浮条只收起短时提示，不删页内「撤销下架」恢复入口。
+  const archiveSeqRef = useRef(0);
   const [archiveReceipts, setArchiveReceipts] = useState<Record<string, { receiptId: string }>>({});
+  const [dismissedArchiveReceipts, setDismissedArchiveReceipts] = useState<Record<string, string>>({});
   const [itemActionBusy, setItemActionBusy] = useState(false);
   const [itemActionNotice, setItemActionNotice] = useState<string | null>(null);
   const [itemActionError, setItemActionError] = useState<string | null>(null);
@@ -123,6 +127,16 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
   const editBusy = Boolean(busyEdits[busyKey(projectId, editDraft?.itemId ?? selectedId)]);
   const draftKey = useMemo(() => generatedLogicalKey(draftTitle, draftSuffix), [draftTitle, draftSuffix]);
   const canUndoArchive = useCallback((itemId: string) => Boolean(archiveReceipts[itemId]), [archiveReceipts]);
+  const undoBarReceiptId = useCallback((itemId: string) => archiveReceipts[itemId]?.receiptId ?? null, [archiveReceipts]);
+  const isUndoBarOpen = useCallback((itemId: string) => {
+    const receipt = archiveReceipts[itemId];
+    return Boolean(receipt && dismissedArchiveReceipts[itemId] !== receipt.receiptId);
+  }, [archiveReceipts, dismissedArchiveReceipts]);
+  const dismissUndoBar = useCallback((itemId: string) => {
+    const receipt = archiveReceipts[itemId];
+    if (!receipt) return;
+    setDismissedArchiveReceipts((map) => ({ ...map, [itemId]: receipt.receiptId }));
+  }, [archiveReceipts]);
 
   const currentProject = useRef(projectId);
   const selectedIdRef = useRef(selectedId);
@@ -213,47 +227,64 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
       .finally(() => { editBusyRef.current = false; });
   }, [projectId, editDraft, settleEdit, failEdit]);
 
-  const archiveItem = useCallback((itemId: string) => {
+  const archiveItem = useCallback(async (itemId: string): Promise<void> => {
     const requestProject = projectId;
     setItemActionBusy(true);
     setItemActionNotice(null);
     setItemActionError(null);
-    projectKnowledgeApi.archive(requestProject, itemId)
-      .then(() => {
-        setArchiveReceipts((map) => ({ ...map, [itemId]: { receiptId: `${itemId}:${Date.now()}` } }));
-        if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
-          setEditDraft(null);
-          setItemActionNotice("已下架该条目，可随时恢复生效。");
-        }
-        onRefresh();
-      })
-      .catch((error) => {
-        if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
-          setItemActionError(formatKnowledgeError(error));
-        }
-      })
-      .finally(() => setItemActionBusy(false));
+    try {
+      await projectKnowledgeApi.archive(requestProject, itemId);
+      const receiptId = `${itemId}:${Date.now()}:${++archiveSeqRef.current}`;
+      setArchiveReceipts((map) => ({ ...map, [itemId]: { receiptId } }));
+      setDismissedArchiveReceipts((map) => {
+        if (!(itemId in map)) return map;
+        const next = { ...map };
+        delete next[itemId];
+        return next;
+      });
+      if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
+        setEditDraft(null);
+        setItemActionNotice("已下架该条目，可随时恢复生效。");
+      }
+      onRefresh();
+    } catch (error) {
+      const formatted = formatKnowledgeError(error);
+      if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
+        setItemActionError(formatted);
+      }
+      throw new Error(formatted);
+    } finally {
+      setItemActionBusy(false);
+    }
   }, [projectId, onRefresh]);
 
-  const restoreItem = useCallback((itemId: string) => {
+  const restoreItem = useCallback(async (itemId: string): Promise<void> => {
     const requestProject = projectId;
     setItemActionBusy(true);
     setItemActionNotice(null);
     setItemActionError(null);
-    projectKnowledgeApi.restore(requestProject, itemId)
-      .then(() => {
-        setArchiveReceipts((map) => { const next = { ...map }; delete next[itemId]; return next; });
-        if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
-          setItemActionNotice("已恢复生效。");
-        }
-        onRefresh();
-      })
-      .catch((error) => {
-        if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
-          setItemActionError(formatKnowledgeError(error));
-        }
-      })
-      .finally(() => setItemActionBusy(false));
+    try {
+      await projectKnowledgeApi.restore(requestProject, itemId);
+      setArchiveReceipts((map) => { const next = { ...map }; delete next[itemId]; return next; });
+      setDismissedArchiveReceipts((map) => {
+        if (!(itemId in map)) return map;
+        const next = { ...map };
+        delete next[itemId];
+        return next;
+      });
+      if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
+        setItemActionNotice("已恢复生效。");
+      }
+      onRefresh();
+    } catch (error) {
+      const formatted = formatKnowledgeError(error);
+      if (currentProject.current === requestProject && selectedIdRef.current === itemId) {
+        setItemActionError(formatted);
+      }
+      throw new Error(formatted);
+    } finally {
+      setItemActionBusy(false);
+    }
   }, [projectId, onRefresh]);
 
   const openEdit = useCallback((draftToOpen: EditDraft) => {
@@ -266,7 +297,7 @@ export function useProjectKnowledgeMaintenance(input: MaintenanceInput) {
     createOpen, setCreateOpen, draftTitle, setDraftTitle, draftContent, setDraftContent, draftKey,
     createBusy, createNotice, createError, submitCreate,
     editDraft, setEditDraft, editActive, editBusy, editNotice, editError, submitEdit, openEdit,
-    archiveReceipts, canUndoArchive,
+    archiveReceipts, canUndoArchive, isUndoBarOpen, undoBarReceiptId, dismissUndoBar,
     undoBusy: itemActionBusy, itemActionBusy, itemActionNotice, itemActionError,
     archiveItem, restoreItem, undoArchive: restoreItem,
   };
