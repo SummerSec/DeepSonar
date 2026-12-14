@@ -11,7 +11,12 @@ import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } 
 import { MarkdownView } from "../MarkdownView";
 import { STATUS_COLOR } from "../semantics";
 import { SeverityBadge, STATUS_LABEL } from "../ui";
-import type { GroupChatMember, GroupChatTimelineEntry } from "./task-group-chat-model";
+import {
+  describeHubResumeHint,
+  type GroupChatMember,
+  type GroupChatTimelineEntry,
+  type HubWakeSelectionMode,
+} from "./task-group-chat-model";
 
 function shortTime(iso?: string): string {
   if (!iso) return "";
@@ -109,6 +114,7 @@ export function ArchivedMemberChat({
               jobId={member.jobId}
               jobType={member.jobType}
               jobStatus={member.status}
+              agentCli={member.cli}
               targetNodeId={member.nodeId}
               targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
               allowWakeHub={member.isHub}
@@ -473,5 +479,73 @@ export function SelectedMemberChatPane({
         />
       )}
     </>
+  );
+}
+/** 群聊无活跃 Hub 时的双模式唤醒选择器（新开干净 Hub / 续接指定历史 Hub）。 */
+export function GroupHubWakeModePicker({
+  mode,
+  endedHubs,
+  selectedResumeHub,
+  onChangeMode,
+  onSelectResumeHub,
+}: {
+  mode: HubWakeSelectionMode;
+  endedHubs: readonly GroupChatMember[];
+  selectedResumeHub: GroupChatMember | null;
+  onChangeMode: (mode: HubWakeSelectionMode) => void;
+  onSelectResumeHub: (jobId: string) => void;
+}) {
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px]" role="group" aria-label="群聊 Hub 唤醒方式">
+      <span className="text-[var(--muted)]">Hub 唤醒：</span>
+      <button
+        type="button"
+        aria-pressed={mode === "fresh"}
+        onClick={() => onChangeMode("fresh")}
+        className={`rounded-full px-2 py-0.5 transition-colors ${
+          mode === "fresh"
+            ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
+            : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+        }`}
+      >
+        新开干净 Hub
+      </button>
+      <button
+        type="button"
+        aria-pressed={mode === "resume"}
+        onClick={() => {
+          onChangeMode("resume");
+          if (!selectedResumeHub && endedHubs[0]) onSelectResumeHub(endedHubs[0].jobId);
+        }}
+        className={`rounded-full px-2 py-0.5 transition-colors ${
+          mode === "resume"
+            ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
+            : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+        }`}
+      >
+        续接旧 Hub
+      </button>
+      {mode === "resume" && endedHubs.slice(0, 5).map((hub) => {
+        const picked = selectedResumeHub?.jobId === hub.jobId;
+        return (
+          <button
+            key={hub.jobId}
+            type="button"
+            aria-pressed={picked}
+            onClick={() => onSelectResumeHub(hub.jobId)}
+            className={`rounded-md border px-1.5 py-0.5 transition-colors ${
+              picked
+                ? "border-[var(--accent)] text-[var(--text)]"
+                : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
+            }`}
+          >
+            Hub {hub.jobId.slice(0, 8)}{hub.cli ? ` · ${hub.cli}` : ""}
+          </button>
+        );
+      })}
+      {mode === "resume" && selectedResumeHub && (
+        <span className="w-full text-[var(--muted)]">{describeHubResumeHint(selectedResumeHub.cli)}</span>
+      )}
+    </div>
   );
 }

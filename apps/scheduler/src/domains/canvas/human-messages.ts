@@ -5,6 +5,7 @@ import path from "node:path";
 import { sql } from "../../db.js";
 import { canvasExecutionIsPaused } from "../../task-execution-control.js";
 import { hubRoundLimitLabel, isHubRoundWithinBudget } from "../hub-orchestration/policy.js";
+import { previewHubResumeForTarget, type HubResumePreview } from "../hub-orchestration/hub-session-resume.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "../job-attempt/index.js";
 import { readSharedAssetBlob } from "../shared-assets/index.js";
 import { pumpHumanContinuations } from "../job-control/human-continuation-pump.js";
@@ -214,14 +215,26 @@ export async function registerHumanMessageRuntime(jobId: string, control: HumanM
 export async function createHumanMessage(input: {
   id: string;
   canvasId: string;
-  target: { kind: "hub"; parallel_dispatch?: boolean } | { kind: "job"; node_id: string }
-    | {kind:"request";request_id:string;expected_revision:number};
+  target:
+    | { kind: "hub"; hub_mode?: "auto" | "fresh" | "resume"; resume_from_job_id?: string; parallel_dispatch?: boolean }
+    | { kind: "job"; node_id: string }
+    | { kind: "request"; request_id: string; expected_revision: number };
   body: string;
   attachmentVersionIds: string[];
   historicalContinuation?: boolean;
 }): Promise<Record<string, unknown>> {
   const attachmentVersionIds = [...new Set(input.attachmentVersionIds)].sort();
+  const requestedResumeJobId = input.target.kind === "hub" ? (input.target.resume_from_job_id ?? null) : null;
+  const requestedHubMode = input.target.kind === "hub"
+    ? (input.target.hub_mode ?? (requestedResumeJobId ? "resume" : "auto"))
+    : null;
   const parallelDispatch = input.target.kind === "hub" && input.target.parallel_dispatch === true;
+  if (input.target.kind === "hub" && requestedHubMode === "resume" && !requestedResumeJobId) {
+    throw new HumanInterventionError(400, "HUB_RESUME_SOURCE_REQUIRED", "续接旧 Hub 必须提供 resume_from_job_id。");
+  }
+  if (input.target.kind === "hub" && requestedHubMode === "fresh" && requestedResumeJobId) {
+    throw new HumanInterventionError(400, "HUB_RESUME_MODE_CONFLICT", "新开干净 Hub 不得携带 resume_from_job_id。");
+  }
   const result = await sql.begin(async (tx) => {
     if (input.target.kind === "request") await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
     const [canvas] = await tx`SELECT id, project_id, status, target_json FROM canvases WHERE id=${input.canvasId} FOR UPDATE`;
@@ -229,13 +242,32 @@ export async function createHumanMessage(input: {
     const canvasPaused = canvasExecutionIsPaused(canvas.target_json);
     const [existing] = await tx`SELECT * FROM human_messages WHERE id=${input.id}`;
     if (existing) {
-      const [existingNode] = await tx`SELECT body_json FROM canvas_nodes WHERE id=${existing.human_node_id}`;
-      const existingParallelDispatch = Boolean((existingNode?.body_json as Record<string, unknown> | null)?.parallel_dispatch);
+      let existingResumeJobId: string | null = null;
+      let existingHubMode: string | null = null;
+      let existingHubResume: HubResumePreview | null = null;
+      let existingParallelDispatch = false;
+      if (existing.human_node_id) {
+        const [existingNode] = await tx`SELECT body_json FROM canvas_nodes WHERE id=${existing.human_node_id}`;
+        const bodyObj = existingNode?.body_json as {
+          hub_mode?: unknown;
+          resume_from_job_id?: unknown;
+          hub_resume?: unknown;
+          parallel_dispatch?: unknown;
+        } | undefined;
+        existingParallelDispatch = Boolean(bodyObj?.parallel_dispatch);
+        if (existing.target_kind === "hub") {
+          existingResumeJobId = typeof bodyObj?.resume_from_job_id === "string" ? bodyObj.resume_from_job_id : null;
+          existingHubMode = typeof bodyObj?.hub_mode === "string" ? bodyObj.hub_mode : (existingResumeJobId ? "resume" : "auto");
+          if (bodyObj?.hub_resume && typeof bodyObj.hub_resume === "object" && !Array.isArray(bodyObj.hub_resume)) {
+            existingHubResume = bodyObj.hub_resume as HubResumePreview;
+          }
+        }
+      }
       const sameTarget = input.target.kind==='request'
         ? existing.request_id===input.target.request_id&&Number(existing.request_revision)===input.target.expected_revision
         : !existing.request_id && existing.target_kind === input.target.kind &&
           (input.target.kind === "hub"
-            ? existingParallelDispatch === parallelDispatch
+            ? existingResumeJobId === requestedResumeJobId && existingHubMode === requestedHubMode && existingParallelDispatch === parallelDispatch
             : String(existing.target_node_id ?? "") === input.target.node_id);
       if (String(existing.canvas_id) !== input.canvasId || String(existing.body) !== input.body || !sameTarget) {
         throw Object.assign(new Error("message_id 已用于不同消息"), { statusCode: 409 });
@@ -245,7 +277,7 @@ export async function createHumanMessage(input: {
       if (existingVersionIds.length !== attachmentVersionIds.length || existingVersionIds.some((id, index) => id !== attachmentVersionIds[index])) {
         throw Object.assign(new Error("message_id 已用于不同附件集合"), { statusCode: 409 });
       }
-      return { message: existing, created: false, canvasPaused, parallelDispatch: existingParallelDispatch };
+      return { message: existing, created: false, canvasPaused, hubResume: existingHubResume, parallelDispatch: existingParallelDispatch };
     }
     let targetNode: Record<string, unknown> | undefined;
     let targetJob: Record<string, unknown> | undefined;
@@ -278,8 +310,28 @@ export async function createHumanMessage(input: {
       [targetJob] = await tx`SELECT id, status FROM jobs WHERE id=${String(targetNode.job_id)}`;
     } else {
       [targetJob] = await tx`
-        SELECT id, status FROM jobs WHERE canvas_id=${input.canvasId} AND type='hub_reason'
+        SELECT id, status, agent_snapshot_json FROM jobs WHERE canvas_id=${input.canvasId} AND type='hub_reason'
           AND status=ANY(${ACTIVE_STATUSES}) ORDER BY created_at DESC LIMIT 1 FOR UPDATE`;
+      if (requestedResumeJobId) {
+        if (targetJob) {
+          throw new HumanInterventionError(
+            409,
+            "HUB_RESUME_CONFLICT_ACTIVE_HUB",
+            "当前画布已有活跃 Hub，无法同时唤起旧 Hub；请直接发给当前活跃 Hub，或待其结束后再续接旧 Hub。",
+          );
+        }
+        const [sourceHub] = await tx`
+          SELECT id, status FROM jobs
+          WHERE id=${requestedResumeJobId} AND canvas_id=${input.canvasId} AND type='hub_reason'
+          LIMIT 1`;
+        if (!sourceHub || ACTIVE_STATUSES.includes(String(sourceHub.status))) {
+          throw new HumanInterventionError(
+            409,
+            "HUB_RESUME_SOURCE_INVALID",
+            "指定的历史 Hub 不存在、不属于当前任务或仍在运行中，无法续接。",
+          );
+        }
+      }
     }
 
     const triggeredNewHub = !targetJob && input.target.kind === "hub";
@@ -302,11 +354,14 @@ export async function createHumanMessage(input: {
         body_json: {
           message_id: input.id,
           target_kind: input.target.kind,
+          ...(requestedHubMode ? { hub_mode: requestedHubMode } : {}),
+          ...(requestedResumeJobId ? { resume_from_job_id: requestedResumeJobId } : {}),
           ...(parallelDispatch ? { parallel_dispatch: true } : {}),
         } as never,
         status: "planned",
       })} RETURNING id`;
 
+    let hubResume: HubResumePreview | null = null;
     if (triggeredNewHub) {
       await maybeTriggerHub(tx as unknown as typeof sql, {
         id: null,
@@ -317,13 +372,28 @@ export async function createHumanMessage(input: {
         force: true,
         manual: true,
         sourceNodeIds: [humanNodeId],
-        trigger: parallelDispatch
-          ? { kind: "human_message", message_id: input.id, parallel_dispatch: true }
-          : { kind: "human_message", message_id: input.id },
+        trigger: {
+          kind: "human_message",
+          message_id: input.id,
+          ...(requestedHubMode ? { hub_mode: requestedHubMode } : {}),
+          ...(requestedResumeJobId ? { resume_from_job_id: requestedResumeJobId } : {}),
+          ...(parallelDispatch ? { parallel_dispatch: true } : {}),
+        },
       });
       [targetJob] = await tx`
-        SELECT id, status FROM jobs WHERE canvas_id=${input.canvasId} AND type='hub_reason'
+        SELECT id, status, agent_snapshot_json FROM jobs WHERE canvas_id=${input.canvasId} AND type='hub_reason'
           AND status IN ('pending','claimed','provisioning','running') ORDER BY created_at DESC LIMIT 1`;
+      if (targetJob && requestedResumeJobId) {
+        hubResume = await previewHubResumeForTarget(tx as unknown as typeof sql, {
+          canvasId: input.canvasId,
+          sourceJobId: requestedResumeJobId,
+          targetSnapshot: targetJob.agent_snapshot_json,
+        });
+        await tx`
+          UPDATE canvas_nodes
+          SET body_json = body_json || ${tx.json({ hub_resume: hubResume } as never)}, updated_at = now()
+          WHERE id = ${humanNodeId}`;
+      }
     }
     if (!targetJob) {
       if (input.target.kind === "hub") {
@@ -411,7 +481,7 @@ export async function createHumanMessage(input: {
       }
       await tx`SELECT pg_notify('deepsonar_jobs', 'human_message')`;
     }
-    return { message, created: true, canvasPaused, parallelDispatch };
+    return { message, created: true, canvasPaused, hubResume, parallelDispatch };
   });
   if (result.created) {
     if(result.message.request_id) void pumpHumanContinuations(1,String(result.message.request_id)).catch(()=>{});
@@ -425,6 +495,7 @@ export async function createHumanMessage(input: {
   return {
     ...payload,
     ...(result.canvasPaused ? { canvas_paused: true } : {}),
+    ...(result.hubResume ? { hub_resume: result.hubResume } : {}),
     ...(result.parallelDispatch ? { parallel_dispatch: true } : {}),
   };
 }

@@ -81,12 +81,10 @@ import {
   unregisterRuntimeHandler,
   type PlatformRuntimeHandlerContext,
 } from "./domains/platform-api/registry.js";
-import {
-  mintJobCapabilityToken,
-} from "./domains/platform-api/tokens.js";
+import { mintJobCapabilityToken } from "./domains/platform-api/tokens.js";
 import { inc } from "./metrics.js";
 import { acknowledgeHumanMessage, registerHumanMessageRuntime } from "./domains/canvas/human-messages.js";
-import { evaluateHumanMessageHubDoneWithoutDecision, humanMessageHubPromptSuffix } from "./domains/hub-orchestration/human-message-hub.js";
+import { evaluateHumanMessageHubDoneWithoutDecision, humanMessageHubPromptSuffix, prepareHubResumeContext } from "./domains/hub-orchestration/index.js";
 import { composeHubInstruction, composeScopeForPrompt, composeWorkerInstruction } from "./compose-scope.js";
 import { frozenTaskSeeds } from "./task-compose.js";
 import {
@@ -1801,12 +1799,18 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       publishStream(jobId, safeDiagnostic as { type: string } & Record<string, unknown>, evidenceAttemptId, sequence);
     }
     if(checkpointContext.continuationInput) initialInput=`${checkpointContext.continuationInput}\n${initialInput}`;
+    const hubResume = isHub && !checkpointContext.nativeSession ? await prepareHubResumeContext(sql, { jobId, canvasId, payloadJson: job.payload_json, snapshot, managedSecrets: [platformToken, gatewayToken, observationalMemoryGatewayToken].filter((v): v is string => Boolean(v)) }) : null;
+    if (hubResume) {
+      const { seq: sequence, event: safeDiag } = await evidenceWriter.appendNormalizedPersisted({ type: "runtime.diagnostic", code: "HUB_RESUME_SESSION_MODE", source_job_id: hubResume.sourceJobId, mode: hubResume.mode, status: hubResume.status, reason: hubResume.reason, scope: hubResume.scope });
+      publishStream(jobId, safeDiag as { type: string } & Record<string, unknown>, evidenceAttemptId, sequence);
+      initialInput = `${hubResume.continuationInput}\n\n${initialInput}`;
+    }
     result = await runRealAgent(
     host,
     {
       provider,
       adapter: snapshot.agent_runtime,
-      humanSession: checkpointContext.nativeSession,
+      humanSession: checkpointContext.nativeSession ?? hubResume?.nativeSession,
       agentRuntimeLaunch: snapshot.agent_runtime_launch,
       runtimeImageKey: snapshot.runtime_image.image_key,
       model: runtimeModel,

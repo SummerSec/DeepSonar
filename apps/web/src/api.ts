@@ -400,6 +400,14 @@ export interface CanvasHumanMessageAttachment {
   content_type?: string;
 }
 
+export interface CanvasHubResumeInfo {
+  source_job_id: string;
+  mode: "restricted_native" | "structured_excerpt";
+  status: "supported" | "unsupported" | "rejected";
+  reason: string;
+  scope?: "selected_hub_only";
+}
+
 /** Durable human-to-runtime ledger. `injected` is transport-only; only `acknowledged` is an Agent ACK. */
 export interface CanvasHumanMessage {
   id: string;
@@ -418,6 +426,7 @@ export interface CanvasHumanMessage {
   ack_summary: string | null;
   error: string | null;
   canvas_paused?: boolean;
+  hub_resume?: CanvasHubResumeInfo | null;
   parallel_dispatch?: boolean;
 }
 
@@ -435,7 +444,9 @@ export interface CanvasHumanMessagePage {
 
 export interface CreateCanvasHumanMessage {
   message_id: string;
-  target: { kind: "hub"; parallel_dispatch?: boolean } | { kind: "job"; node_id: string }
+  target:
+    | { kind: "hub"; hub_mode?: "auto" | "fresh" | "resume"; resume_from_job_id?: string; parallel_dispatch?: boolean }
+    | { kind: "job"; node_id: string }
     | { kind: "request"; request_id: string; expected_revision: number };
   body: string;
   attachment_version_ids: string[];

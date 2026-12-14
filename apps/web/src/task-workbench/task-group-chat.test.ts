@@ -4,14 +4,18 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { CanvasBroadcastItem, CanvasHumanMessage, CanvasNode, JobSummary } from "../api";
+import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
 import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
   canOfferParallelHubDispatch,
+  describeHubResumeHint,
   describeHumanMessageTargetStage,
   filterGroupChatTimeline,
+  formatHubResumeFeedback,
   mergeOptimisticHubJobs,
   parseGroupChatMention,
+  resolveHubMessageTarget,
   resolveNextChannelAfterHubSend,
 } from "./task-group-chat-model";
 import { GroupTimelineCard } from "./TaskGroupChatViews";
@@ -394,4 +398,68 @@ test("canOfferParallelHubDispatch is opt-in and only offered for Hub targets whe
     hasWaitingHuman: false,
     executionPaused: false,
   }), false);
+});
+
+test("dual-mode Hub target builder and archived Hub composer expose fresh vs resume selection honestly", () => {
+  const sourceId = "11111111-1111-4111-8111-111111111111";
+  assert.deepEqual(
+    resolveHubMessageTarget({ hasActiveHub: true, mode: "resume", resumeFromJobId: sourceId }),
+    { kind: "hub" },
+  );
+  assert.deepEqual(
+    resolveHubMessageTarget({ hasActiveHub: false, mode: "fresh", resumeFromJobId: sourceId }),
+    { kind: "hub", hub_mode: "fresh" },
+  );
+  assert.deepEqual(
+    resolveHubMessageTarget({ hasActiveHub: false, mode: "resume", resumeFromJobId: sourceId }),
+    { kind: "hub", hub_mode: "resume", resume_from_job_id: sourceId },
+  );
+
+  assert.match(describeHubResumeHint("pi"), /原生续接优先/);
+  assert.match(describeHubResumeHint("dsh"), /摘录续接.*DSH/);
+  const nativeFeedback = formatHubResumeFeedback({
+    source_job_id: sourceId,
+    mode: "restricted_native",
+    status: "supported",
+    reason: "text_history_only",
+    scope: "selected_hub_only",
+  }) ?? "";
+  assert.match(nativeFeedback, /原生受限对话续接/);
+  assert.match(nativeFeedback, /仅导入该历史 Hub 自身记录，不含其他成员或轮次/);
+  assert.doesNotMatch(nativeFeedback, /将在新容器启动/);
+  const excerptFeedback = formatHubResumeFeedback({
+    source_job_id: sourceId,
+    mode: "structured_excerpt",
+    status: "unsupported",
+    reason: "adapter_has_no_persistent_resume",
+    scope: "selected_hub_only",
+  }) ?? "";
+  assert.match(excerptFeedback, /结构化摘录续接.*adapter_has_no_persistent_resume/);
+  assert.match(excerptFeedback, /仅导入该历史 Hub 自身记录，不含其他成员或轮次/);
+  assert.doesNotMatch(excerptFeedback, /将在新容器启动/);
+
+  const piHtml = renderToStaticMarkup(createElement(InlineJobMessageComposer, {
+    canvasId: "c-1",
+    projectId: "p-1",
+    jobId: sourceId,
+    jobType: "hub_reason",
+    jobStatus: "succeeded",
+    agentCli: "pi",
+    allowWakeHub: true,
+  }));
+  assert.match(piHtml, /续接此 Hub（11111111）/);
+  assert.match(piHtml, /新开干净 Hub/);
+  assert.match(piHtml, /原生续接优先/);
+  assert.doesNotMatch(piHtml, /<select/i);
+
+  const dshHtml = renderToStaticMarkup(createElement(InlineJobMessageComposer, {
+    canvasId: "c-1",
+    projectId: "p-1",
+    jobId: sourceId,
+    jobType: "hub_reason",
+    jobStatus: "succeeded",
+    agentCli: "dsh",
+    allowWakeHub: true,
+  }));
+  assert.match(dshHtml, /DSH 不支持原生会话导入/);
 });

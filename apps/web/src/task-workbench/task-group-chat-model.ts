@@ -1,4 +1,4 @@
-import type { CanvasBroadcastItem, CanvasHumanMessage, CanvasNode, JobSummary } from "../api";
+import type { CanvasBroadcastItem, CanvasHubResumeInfo, CanvasHumanMessage, CanvasNode, CreateCanvasHumanMessage, JobSummary } from "../api";
 import { HUMAN_MESSAGE_ACTIVE_STATUSES, isPendingHumanIntervention } from "../human-messages";
 
 export interface GroupChatMember {
@@ -477,6 +477,43 @@ export function filterGroupChatTimeline(
     }
     return `${entry.sender} ${entry.title} ${entry.summary}`.toLowerCase().includes(needle);
   });
+}
+
+export type HubWakeSelectionMode = "fresh" | "resume";
+
+/** Describe expected continuation fidelity and strict scope honestly before sending to a historical Hub. */
+export function describeHubResumeHint(cli?: string | null): string {
+  if (cli === "dsh") {
+    return "摘录续接：DSH 不支持原生会话导入，仅携带所选历史 Hub 自身对话摘录与该轮消息启动新 Hub（不混入其他成员或轮次消息，不修改旧记录）。";
+  }
+  return "原生续接优先：仅导入所选历史 Hub 自身受限对话与该轮消息（不混入其他成员或轮次消息）；若该轮含压缩或 OM 记录，将自动降级为摘录续接并如实标注。";
+}
+
+/** Format post-send factual continuation note appended to standard submit receipt. */
+export function formatHubResumeFeedback(resume?: CanvasHubResumeInfo | null): string | null {
+  if (!resume) return null;
+  const shortId = resume.source_job_id.slice(0, 8);
+  const scopeNote = "仅导入该历史 Hub 自身记录，不含其他成员或轮次，不修改历史";
+  if (resume.mode === "restricted_native") {
+    return `续接模式：基于旧 Hub（${shortId}）的原生受限对话续接（${scopeNote}）。`;
+  }
+  return `续接模式：基于旧 Hub（${shortId}）的结构化摘录续接（降级原因：${resume.reason}；${scopeNote}）。`;
+}
+
+/** Build the strict POST /canvases/:id/messages Hub target from user dual-mode selection. */
+export function resolveHubMessageTarget(input: {
+  hasActiveHub: boolean;
+  mode: HubWakeSelectionMode;
+  resumeFromJobId?: string | null;
+  parallelDispatch?: boolean;
+}): Extract<CreateCanvasHumanMessage["target"], { kind: "hub" }> {
+  if (input.hasActiveHub) return { kind: "hub" };
+  const parallel = input.parallelDispatch ? { parallel_dispatch: true as const } : {};
+  const sourceId = input.resumeFromJobId?.trim() ?? "";
+  if (input.mode === "resume" && sourceId) {
+    return { kind: "hub", hub_mode: "resume", resume_from_job_id: sourceId, ...parallel };
+  }
+  return { kind: "hub", hub_mode: "fresh", ...parallel };
 }
 
 /**

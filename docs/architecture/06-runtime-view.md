@@ -112,7 +112,8 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 - 完整响应（含引用与元数据）超过 [graph-query.ts](../../apps/scheduler/src/graph-query.ts) 的单次响应硬上限时先拒绝，不写入计数、引用或 Plan 读取证明；
 - 已接受响应按最终序列化字节计数，反馈剩余字节可保守少报几个字节以避免自引用计数，证据预览不授权被截断的 Fact 引用；
 - 单次响应上限不限制跨成功查询累积的已见引用集合，也不约束完整 Canvas 加载内存；返回投影记录本轮可见引用，禁止凭猜测提交节点 ID；
-- 语义事件必须通过 shared Zod schema、入口 handler 和 event-ingestion 事务三层校验；CLI 文本、伪造工具调用、Shell 控制文件与管理 API 猜测均不构成事件。实现入口见 [`executor-real.ts`](../../apps/scheduler/src/executor-real.ts) 和 [`graph-query.ts`](../../apps/scheduler/src/graph-query.ts)。
+- **语义事件边界**：语义事件必须通过 shared Zod schema、入口 handler 和 event-ingestion 事务三层校验；CLI 文本、伪造工具调用、Shell 控制文件与管理 API 猜测均不构成事件。实现入口见 [`executor-real.ts`](../../apps/scheduler/src/executor-real.ts) 和 [`graph-query.ts`](../../apps/scheduler/src/graph-query.ts)。
+- **Hub 跨轮双模式续接（#1629）**：人工消息唤醒新 Hub 时可选择全新干净轮次（`hub_mode=fresh`）或续接同画布指定终态历史 Hub（`hub_mode=resume` + `resume_from_job_id`）。不保活旧容器，也不原地修改历史终态 Job / Attempt / Evidence；新容器创建独立执行身份，导入范围严格限定于所选历史 Hub 自身对话与发往该历史 Hub 的消息记录（`scope=selected_hub_only`，默认绝不混入同画布其他成员私聊或其他历史轮次消息）。符合 `projectNativeHumanSession` 边界的 Pi 历史归档优先复用 `evidence` 中的 `session.jsonl` 经 `spec.humanSession` 做受限原生对话导入（`restricted_native`），DSH 及含压缩/OM/超限的历史 Hub 自动降级为结构化对话摘录与该历史 Hub 自身近期人工消息（`structured_excerpt`），并强制在初始输入声明所有决策与 `from` 引用以本轮最新画布 YAML / `graph_query` 为准。实现见 [`hub-session-resume.ts`](../../apps/scheduler/src/domains/hub-orchestration/hub-session-resume.ts)。
 
 平台暂停领取的排空判定同时检查在途 Job 与所有 Attempt（含已终结 Attempt）的 `effect_pending` / `unknown` 外部效果；Attempt 结束不等于效果已结算，全部结算前保持 `pausing`（FR-JOB-004 / FR-JOB-006 / FR-JOB-010）。
 

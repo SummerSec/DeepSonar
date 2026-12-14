@@ -31,13 +31,16 @@ import {
   buildGroupChatTimeline,
   canOfferParallelHubDispatch,
   filterGroupChatTimeline,
+  formatHubResumeFeedback,
   mergeOptimisticHubJobs,
   parseGroupChatMention,
+  resolveHubMessageTarget,
   resolveNextChannelAfterHubSend,
   type GroupChatFilter,
   type GroupChatMember,
+  type HubWakeSelectionMode,
 } from "./task-group-chat-model";
-import { GroupTimelineCard, SelectedMemberChatPane } from "./TaskGroupChatViews";
+import { GroupHubWakeModePicker, GroupTimelineCard, SelectedMemberChatPane } from "./TaskGroupChatViews";
 
 const MAX_ATTACHMENTS = 20;
 const CHAT_RAIL_COLLAPSE_KEY = "deepsonar:chat-rail-collapsed";
@@ -120,6 +123,8 @@ export function TaskGroupChat({
 
   // 群聊输入状态
   const [draft, setDraft] = useState("");
+  const [groupHubMode, setGroupHubMode] = useState<HubWakeSelectionMode>("fresh");
+  const [resumeHubJobId, setResumeHubJobId] = useState<string | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [parallelDispatch, setParallelDispatch] = useState(false);
@@ -169,6 +174,12 @@ export function TaskGroupChat({
   );
   const members = useMemo(() => buildGroupChatMembers(effectiveJobs, nodes), [effectiveJobs, nodes]);
   const hubMembers = useMemo(() => members.filter((m) => m.isHub), [members]);
+  const hasActiveHub = useMemo(() => hubMembers.some((m) => m.active), [hubMembers]);
+  const endedHubs = useMemo(() => hubMembers.filter((m) => !m.active), [hubMembers]);
+  const selectedResumeHub = useMemo(
+    () => endedHubs.find((m) => m.jobId === resumeHubJobId) ?? endedHubs[0] ?? null,
+    [endedHubs, resumeHubJobId],
+  );
   const activeWorkers = useMemo(() => members.filter((m) => !m.isHub && m.active), [members]);
   const endedWorkers = useMemo(() => members.filter((m) => !m.isHub && !m.active), [members]);
   const selectedMember = useMemo(
@@ -182,21 +193,9 @@ export function TaskGroupChat({
     setOptimisticHubJobs((prev) => {
       if (prev.some((job) => job.id === msg.target_job_id)) return prev;
       return [{
-        id: msg.target_job_id,
-        project_id: projectId ?? "",
-        canvas_id: canvasId,
-        type: "hub_reason",
-        status: "pending",
-        priority: 0,
-        created_at: msg.planned_at || new Date().toISOString(),
-        started_at: null,
-        finished_at: null,
-        role_name: "Hub",
-        agent_cli: null,
-        model: null,
-        runtime_image_key: null,
-        credential_provider: null,
-        error: null,
+        id: msg.target_job_id, project_id: projectId ?? "", canvas_id: canvasId, type: "hub_reason", status: "pending",
+        priority: 0, created_at: msg.planned_at || new Date().toISOString(), started_at: null, finished_at: null,
+        role_name: "Hub", agent_cli: null, model: null, runtime_image_key: null, credential_provider: null, error: null,
       }, ...prev];
     });
   }, [canvasId, jobs, projectId]);
@@ -235,28 +234,13 @@ export function TaskGroupChat({
   const mention = useMemo(() => parseGroupChatMention(draft, members), [draft, members]);
   const waitingRequestJobId = mention.target?.kind === "waiting_request" ? mention.target.jobId : null;
   const boundRequest = useHumanMessageRequest(canvasId, waitingRequestJobId);
-  const hasActiveHub = useMemo(() => hubMembers.some((m) => m.active), [hubMembers]);
   const hasWaitingHuman = useMemo(() => members.some((m) => m.status === "waiting_human"), [members]);
-  const offerParallelDispatch = useMemo(
-    () => canOfferParallelHubDispatch({
-      targetKind: mention.target?.kind ?? null,
-      hasActiveHub,
-      activeWorkerCount: activeWorkers.length,
-      hasWaitingHuman,
-      executionPaused,
-    }),
-    [activeWorkers.length, executionPaused, hasActiveHub, hasWaitingHuman, mention.target?.kind],
-  );
-  const offerArchivedHubParallelDispatch = useMemo(
-    () => canOfferParallelHubDispatch({
-      targetKind: "hub",
-      hasActiveHub,
-      activeWorkerCount: activeWorkers.length,
-      hasWaitingHuman,
-      executionPaused,
-    }),
-    [activeWorkers.length, executionPaused, hasActiveHub, hasWaitingHuman],
-  );
+  const offerParallelDispatch = useMemo(() => canOfferParallelHubDispatch({
+    targetKind: mention.target?.kind ?? null, hasActiveHub, activeWorkerCount: activeWorkers.length, hasWaitingHuman, executionPaused,
+  }), [activeWorkers.length, executionPaused, hasActiveHub, hasWaitingHuman, mention.target?.kind]);
+  const offerArchivedHubParallelDispatch = useMemo(() => canOfferParallelHubDispatch({
+    targetKind: "hub", hasActiveHub, activeWorkerCount: activeWorkers.length, hasWaitingHuman, executionPaused,
+  }), [activeWorkers.length, executionPaused, hasActiveHub, hasWaitingHuman]);
 
   useEffect(() => {
     if (!offerParallelDispatch) setParallelDispatch(false);
@@ -265,11 +249,16 @@ export function TaskGroupChat({
   const resolvedTarget: CreateCanvasHumanMessage["target"] | null = useMemo(() => {
     if (mention.error || !mention.target) return null;
     if (mention.target.kind === "hub") {
-      return offerParallelDispatch && parallelDispatch ? { kind: "hub", parallel_dispatch: true } : { kind: "hub" };
+      return resolveHubMessageTarget({
+        hasActiveHub,
+        mode: groupHubMode,
+        resumeFromJobId: selectedResumeHub?.jobId ?? null,
+        parallelDispatch: offerParallelDispatch && parallelDispatch,
+      });
     }
     if (mention.target.kind === "job") return { kind: "job", node_id: mention.target.node_id };
     return boundRequest.target;
-  }, [boundRequest.target, mention.error, mention.target, offerParallelDispatch, parallelDispatch]);
+  }, [boundRequest.target, groupHubMode, hasActiveHub, mention.error, mention.target, offerParallelDispatch, parallelDispatch, selectedResumeHub?.jobId]);
 
   const canSendGroup = Boolean(
     projectId && resolvedTarget && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
@@ -361,16 +350,18 @@ export function TaskGroupChat({
         || (resolvedTarget.kind === "hub" && hubMembers.some((member) => ACTIVE_ATTEMPT_JOB_STATUSES.has(member.status)))
         || (resolvedTarget.kind === "job" && members.some((member) => member.nodeId === resolvedTarget.node_id && ACTIVE_ATTEMPT_JOB_STATUSES.has(member.status))),
       );
+      const baseFeedback = formatHumanMessageSubmitFeedback({
+        targetKind: resolvedTarget.kind,
+        targetLabel: mention.mentionToken ?? "目标成员",
+        status: normalizedStatus,
+        canvasPaused: Boolean(created.canvas_paused || executionPaused),
+        hasActiveAttempt: targetJobHasActiveAttempt,
+        parallelDispatch: Boolean(created.parallel_dispatch),
+      });
+      const resumeFeedback = formatHubResumeFeedback(created.hub_resume);
       setFeedback({
         tone: "ok",
-        text: formatHumanMessageSubmitFeedback({
-          targetKind: resolvedTarget.kind,
-          targetLabel: mention.mentionToken ?? "目标成员",
-          status: normalizedStatus,
-          canvasPaused: Boolean(created.canvas_paused || executionPaused),
-          hasActiveAttempt: targetJobHasActiveAttempt,
-          parallelDispatch: Boolean(created.parallel_dispatch),
-        }),
+        text: resumeFeedback ? `${baseFeedback}${resumeFeedback}` : baseFeedback,
       });
       onMessageCreated?.(normalized);
       void refreshFeed();
@@ -633,6 +624,16 @@ export function TaskGroupChat({
                 ))}
               </div>
 
+              {mention.target?.kind === "hub" && !hasActiveHub && endedHubs.length > 0 && (
+                <GroupHubWakeModePicker
+                  mode={groupHubMode}
+                  endedHubs={endedHubs}
+                  selectedResumeHub={selectedResumeHub}
+                  onChangeMode={setGroupHubMode}
+                  onSelectResumeHub={setResumeHubJobId}
+                />
+              )}
+
               {waitingRequestJobId && (
                 <div className="ds-pi-composer-request">
                   <span className="font-mono text-[10px] uppercase text-amber-400">绑定人工请求</span>
@@ -757,9 +758,13 @@ export function TaskGroupChat({
                   {mention.error
                     ? <span className="text-red-400">{mention.error}</span>
                     : mention.target?.kind === "hub"
-                      ? executionPaused
-                        ? "路由：Hub（当前任务已暂停；消息先入队，点击顶栏「开始」后唤醒执行）"
-                        : "路由：Hub（无活跃 Hub 时自动唤醒）"
+                      ? `${
+                          hasActiveHub
+                            ? "路由：当前活跃 Hub"
+                            : groupHubMode === "resume" && selectedResumeHub
+                              ? `路由：续接旧 Hub（${selectedResumeHub.jobId.slice(0, 8)}）`
+                              : "路由：新开干净 Hub"
+                        }${executionPaused ? "（当前任务已暂停；消息先保存至账本）" : ""}`
                       : mention.member
                         ? `路由：定向注入 @${mention.member.handle}（${STATUS_LABEL[mention.member.status] ?? mention.member.status}）`
                         : "路由：Hub"}

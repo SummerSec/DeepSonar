@@ -124,6 +124,19 @@ test("classifyHubWakeBlocker maps archived, finished, and budget-exhausted tasks
   );
 });
 
+test("dual-mode Hub resume validates source, conflicts active Hub, checks idempotency, and audits hub_mode", () => {
+  const service = readFileSync(new URL("./human-messages.ts", import.meta.url), "utf8");
+  const routes = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
+  assert.match(routes, /hub_mode:\s*z\.enum\(\["auto", "fresh", "resume"\]\)\.optional\(\)/);
+  assert.match(routes, /resume_from_job_id:\s*z\.string\(\)\.uuid\(\)\.optional\(\)/);
+  assert.match(routes, /hub_resume_mode/);
+  assert.match(service, /HUB_RESUME_SOURCE_REQUIRED/);
+  assert.match(service, /HUB_RESUME_MODE_CONFLICT/);
+  assert.match(service, /HUB_RESUME_CONFLICT_ACTIVE_HUB/);
+  assert.match(service, /HUB_RESUME_SOURCE_INVALID/);
+  assert.match(service, /existingResumeJobId === requestedResumeJobId && existingHubMode === requestedHubMode/);
+});
+
 test("parallel_dispatch authorization is explicit, idempotency-checked, audited, and never applied to ordinary messages", () => {
   const service = readFileSync(new URL("./human-messages.ts", import.meta.url), "utf8");
   const routes = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
