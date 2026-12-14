@@ -3,7 +3,7 @@
 # OpenSandbox 升级与恢复边界
 
 > 状态：**源码已升级，受管资源声明预检和 provision 失败诊断已接入。当前版本见 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
-> 同步日期：2026-11-20
+> 同步日期：2026-12-14
 
 **验证基线**：2026-11-01 的集成工作树，不代表已发布或已在原生平台验证的部署。升级涉及 [IR-001](architecture/01-system-specification.md#ir-001-scheduler-runtime-adapter-与-model-gateway) 和 [IR-003](architecture/01-system-specification.md#ir-003-opensandbox-与-worker-node)，不改变 Scheduler 的恢复职责或执行权限。参见[运行时视图](architecture/06-runtime-view.md)、[部署视图](architecture/07-deployment-view.md)和[安全视图](architecture/10-security-and-trust-boundaries.md)。
 
@@ -29,6 +29,12 @@
 实际收益是 [SDK #2914](https://github.com/opensandbox-group/OpenSandbox/pull/2914)：合成服务只返回部分输出且无终态时，1.2.0 的前台调用误报成功，1.3.0 拒绝。两版各只发送一次命令；合成未确认创建请求也各发送一次。调度器仍不自动重做未知创建结果。默认部署没有启用 secure-access 签名、Fast Sandbox 或流量录制。#1309、#1432、#1473 的缺口仍未解决。
 
 1.3.0 的上游默认值会让 execd 成为 init。三个部署配置显式设为 `execd_run_as_init = false`，保持原进程行为。现有 direct ingress、DNS egress、权限与历史 Job 快照不改写。
+
+### 就绪超时对齐与私有凭据 PTY 探活
+
+- **沙箱创建就绪超时**：`OpenSandboxSdkClient.create` 不再沿用 SDK 默认的 30 秒固定上限，改为传入由 `resolveOpenSandboxReadyTimeoutSeconds(provisionTimeoutSec)` 推导的有界 `readyTimeoutSeconds`（默认 90 秒，上界随冻结 `provisionTimeoutSec` 收口），避免多沙箱并发启动时因 30 秒健康检查窗口过窄触发 `READY_TIMEOUT`。
+- **Egress 侧车就绪窗口**：三份部署模板（`deploy/opensandbox/config.toml`、`config.k8s.toml`、`config.k8s.external.toml`）将 `readiness_timeout_seconds` 从 `30.0` 放宽至 `60.0`，降低并发冷启动时 egress 侧车被过早判失败的概率。
+- **私有文件协议 PTY 通道探活与握手重试**：`waitForSandboxReady` 在校验普通 `/command` 通道后额外执行只读 PTY 通道探活（`runAsync("true", { pty: false })`），确认 execd 双通道就绪再进入私有凭据写入；`runPrivateFileProtocol` 仅对 `host.runAsync` 进程握手建连阶段的瞬时传输失败执行有界退避重试（50/100/200/400/800ms），`process.write` 发出凭据后仍严格 fail closed、未知外部效果不自动重放（保持 `#1309` 边界不变）。回归覆盖 `packages/runtime-sandbox/src/private-job-files.test.ts` 与 `opensandbox-sdk-client.test.ts`（`pnpm ci:unit:runtime-sandbox`）。
 
 **回退条件**：就绪、PTY、文件往返、DNS 策略、回收或未知效果守卫出现回归时，停止推进。回退前必须停领并排空受影响工作，单独对账未知创建；保留原配置、原 SDK 与三个原镜像摘要，并验证升级前 SQLite 一致性备份可以恢复。1.3.0 会给上游快照表增加 `mode` 字段。未验证 1.2.0 可以直接复用升级后的非空库。不得把只换镜像、清库或改写 Job 快照视为回退。对照试验不代替最终提交的全量门禁，也不授权部署。
 

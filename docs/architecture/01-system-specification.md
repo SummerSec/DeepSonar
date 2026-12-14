@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -174,7 +174,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-JOB-010 Claim、并发和 Lease
 
-- **规范要求**：Scheduler 必须在持久化 claim、全局/项目并发和 lease 约束内领取 Job；#1123 三项全局并发配额缺省且未配环境变量时为 null（不限），显式 null 覆盖环境变量，显式数字保留，0 拒绝；项目 null 继承，0 暂停新领取。Lease 续期必须绑定有效 Job/Attempt，过期或迟到回调不得重新取得执行权。
+- **规范要求**：Scheduler 必须在持久化 claim、全局/项目并发和 lease 约束内领取 Job；#1123 下 `maxGlobalJobs` 与 `maxJobsPerProject` 缺省且未配环境变量时为 null（不限），`maxConcurrentProvisioning` 缺省且未配环境变量时默认为 `2`（显式库值 `null` 或 `PROVISION_CONCURRENCY=unlimited` 覆盖为不限），显式数字保留，0 拒绝；项目 null 继承，0 暂停新领取。Lease 续期必须绑定有效 Job/Attempt，过期或迟到回调不得重新取得执行权。
 - **决策来源**：多 Scheduler 副本、重试和迟到网络回调不能造成双执行或跨项目资源占用。
 - **实现状态**：as-built；claim 使用持久状态和锁，跨项目按持久服务序号公平轮转，项目内沿持久游标按优先级循环扫描，前页资格变化在回绕后重新核验；有界扫描位置跨 Scheduler 与重启推进，拒绝资格不消耗服务轮次（#1118）。Lease TTL 以[配置](../../apps/scheduler/src/config.ts)为准。
 - **代码入口**：[Dispatch 控制](../../apps/scheduler/src/task-execution-control.ts)、[Job lifecycle](../../apps/scheduler/src/domains/job-lifecycle/application.ts)、[全局设置](../../apps/scheduler/src/config.ts)。
@@ -252,7 +252,7 @@ DeepSonar 的四层真相是：PostgreSQL/API 保存管理与审计真相，Canv
 
 ### FR-JOB-013 运行时配置按层收紧并冻结
 
-- **规范要求**：对支持覆盖的 runtime knobs，解析顺序必须为 Job > role/project > platform > env，最终值必须冻结到 Job；普通请求次数未配置或显式 0 时不限，显式正数才限制；非法 bootstrap 额度拒绝启动。完整用量分类见[用量限制](../USAGE_LIMITS.md)。role/project 只能在平台上限内收紧，env 仅作引导回退，`provisionTimeoutSec` 目前只接受 platform/env；未知或非法字段必须 fail closed。
+- **规范要求**：对支持覆盖的 runtime knobs（含跨 CLI 单次工具超时 `toolTimeoutSec` / `tool_timeout_sec`，默认 `300s`，合法范围 `10–10800s`，Chrome 长工具镜像按 `CHROME_JOB_STALL_SEC` 兜底），解析顺序必须为 Job > role/project > platform > env，最终值必须冻结到 Job；普通请求次数未配置或显式 0 时不限，显式正数才限制；非法 bootstrap 额度拒绝启动。完整用量分类见[用量限制](../USAGE_LIMITS.md)。role/project 只能在平台上限内收紧，env 仅作引导回退，`provisionTimeoutSec` 目前只接受 platform/env；未知或非法字段必须 fail closed。历史不可变冻结快照缺失新增字段时保持可读并在运行时按兜底策略生效，不改写旧快照。
 - **决策来源**：配置覆盖是权限和资源边界，运行时隐式回退会绕过审计。
 - **实现状态**：as-built；合法范围与覆盖能力见[runtime knobs](../../apps/scheduler/src/runtime-knobs.ts)及[快照限制](../../apps/scheduler/src/domains/role-runtime-snapshot/sandbox-limits.ts)，并非所有 knobs 都支持 Job/role/project 覆盖。观测记忆在有限 Job 总额下必须显式分配总/主/后台额度，不能按比例猜测或省略分配后放行；冻结总额不限时保持不限，可选后台 cap 只收紧。
 - **代码入口**：[runtime knobs](../../apps/scheduler/src/runtime-knobs.ts)、[runtime knob tests](../../apps/scheduler/src/runtime-knobs.test.ts)、[sandbox limits](../../apps/scheduler/src/domains/role-runtime-snapshot/sandbox-limits.ts)。
