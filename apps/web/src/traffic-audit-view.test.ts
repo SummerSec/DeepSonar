@@ -7,10 +7,12 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import {
   CAPTURE_STATE_COPY,
+  TRAFFIC_PAGE_SIZE,
   buildTrafficEvidenceTaskLink,
   buildTrafficListEndpoint,
   decodeBase64Payload,
   formatBytesCompact,
+  mergeTrafficQueryPage,
   trafficAuditApi,
   type TrafficEvidenceRecord,
   type TrafficQueryResponse,
@@ -876,6 +878,250 @@ test("#1609 truncated search discloses incomplete window on empty results and ar
       });
     });
     assert.equal(timeHeader()?.getAttribute("aria-sort"), "ascending", "aria-sort updates once sorted response renders");
+  } finally {
+    await act(async () => root.unmount());
+    trafficAuditApi.list = originalList;
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("mergeTrafficQueryPage deduplicates by ID, forwards next_cursor, reflects live total, and stops on empty tail", () => {
+  const page1: TrafficQueryResponse = {
+    items: [makeRecord(1), makeRecord(2), makeRecord(3)],
+    total: 6,
+    has_more: true,
+    next_cursor: "cur-3",
+    capture_state: "observed",
+    sessions: [],
+    facets: {
+      target_ips: ["10.20.0.11"],
+      egress_ips: [],
+      proxy_entries: [],
+      target_hosts: [],
+      agent_instance_ids: [],
+      job_ids: [],
+      attempt_ids: [],
+    },
+  };
+  // Overlap on record 3 plus updated lower total (e.g. an earlier record expired)
+  const page2: TrafficQueryResponse = {
+    items: [makeRecord(3), makeRecord(4), makeRecord(5)],
+    total: 5,
+    has_more: false,
+    next_cursor: null,
+    capture_state: "observed",
+    sessions: [],
+  };
+  const merged = mergeTrafficQueryPage(page1, page2);
+  assert.deepEqual(merged.items.map((r) => r.id), ["ev-01", "ev-02", "ev-03", "ev-04", "ev-05"]);
+  assert.equal(merged.total, 5);
+  assert.equal(merged.has_more, false);
+  assert.equal(merged.next_cursor, null);
+  assert.deepEqual(merged.facets?.target_ips, ["10.20.0.11"]);
+
+  // Empty tail response preserves previous total and stops pagination even if backend flags has_more
+  const emptyTail: TrafficQueryResponse = {
+    items: [],
+    total: 0,
+    has_more: true,
+    next_cursor: "cur-stale",
+    capture_state: "observed",
+    sessions: [],
+  };
+  const mergedEmpty = mergeTrafficQueryPage(merged, emptyTail);
+  assert.equal(mergedEmpty.items.length, 5);
+  assert.equal(mergedEmpty.total, 5);
+  assert.equal(mergedEmpty.has_more, false);
+  assert.equal(mergedEmpty.next_cursor, null);
+});
+
+test("TrafficAuditExplorer paginates beyond 200 records via keyset cursor, retries failures, drops stale responses, and survives inter-page deletions & insertions without skipping rows", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/traffic" });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+
+  // Descending live list: seq 260 (newest) down to seq 1 (oldest)
+  let liveRecords = Array.from({ length: 260 }, (_, idx) => makeRecord(260 - idx));
+  const originalList = trafficAuditApi.list;
+  const calls: Array<{ limit?: number; offset?: number; cursor?: string; sort_dir?: string }> = [];
+  let failNextCursor: string | null = "desc:111"; // page 4 after loading 150 rows (260..111)
+  let holdLoadMoreResolver: ((res: TrafficQueryResponse) => void) | null = null;
+  let holdNextCursor: string | null = null;
+
+  const emptyFacets = {
+    target_ips: [],
+    egress_ips: [],
+    proxy_entries: [],
+    target_hosts: [],
+    agent_instance_ids: [],
+    job_ids: [],
+    attempt_ids: [],
+    projects: [],
+    canvases: [],
+    jobs: [],
+    attempts: [],
+  };
+
+  trafficAuditApi.list = async (_scope, _ids, params) => {
+    const limit = params.limit ?? TRAFFIC_PAGE_SIZE;
+    const sortDir = params.sort_dir === "asc" ? "asc" : "desc";
+    const cursor = params.cursor;
+    calls.push({ limit: params.limit, offset: params.offset, cursor, sort_dir: params.sort_dir });
+    if (failNextCursor !== null && cursor === failNextCursor) {
+      failNextCursor = null;
+      throw new Error("temporary network hiccup");
+    }
+    const ordered = [...liveRecords].sort((a, b) => (sortDir === "asc" ? a.seq - b.seq : b.seq - a.seq));
+    let remaining = ordered;
+    if (cursor) {
+      const [curDir, curSeqRaw] = cursor.split(":");
+      assert.equal(curDir, sortDir, "cursor sort direction must match request sort_dir");
+      const curSeq = Number(curSeqRaw);
+      remaining = ordered.filter((r) => (sortDir === "asc" ? r.seq > curSeq : r.seq < curSeq));
+    }
+    const slice = remaining.slice(0, limit);
+    const hasMore = remaining.length > slice.length;
+    const nextCursor = hasMore && slice.length > 0 ? `${sortDir}:${slice[slice.length - 1]!.seq}` : null;
+    const response: TrafficQueryResponse = {
+      items: slice,
+      total: ordered.length,
+      has_more: hasMore,
+      next_cursor: nextCursor,
+      capture_state: "observed",
+      sessions: [],
+      facets: emptyFacets,
+    };
+    if (holdNextCursor !== null && cursor === holdNextCursor) {
+      holdNextCursor = null;
+      return new Promise((resolve) => {
+        holdLoadMoreResolver = () => resolve(response);
+      });
+    }
+    return response;
+  };
+
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  const findLoadMoreBtn = () =>
+    Array.from(container.querySelectorAll<HTMLButtonElement>("button.traffic-btn"))
+      .find((b) => b.textContent?.includes("加载更多") || b.textContent?.includes("加载中"));
+
+  try {
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/traffic"] }, createElement(TrafficAuditExplorer, { scope: "task", projectId: "proj-1", canvasId: "canvas-1" })));
+    });
+
+    assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, 50);
+    assert.equal(calls[0]?.cursor, undefined);
+    assert.equal(calls[0]?.offset, undefined);
+    assert.equal(calls[0]?.limit, 50);
+    assert.equal(container.querySelector('[data-live-pagination-note="true"]'), null, "no multi-page notice on page 1");
+
+    // Load page 2 & 3 -> 150 rows (260..111)
+    for (const expectedCount of [100, 150]) {
+      await act(async () => {
+        findLoadMoreBtn()!.click();
+      });
+      assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, expectedCount);
+    }
+    assert.ok(container.querySelector('[data-live-pagination-note="true"]'), "multi-page live-list disclosure renders after page 2");
+
+    // Cursor desc:111 fails once -> keeps 150 rows, shows inline error, retry sends exact same cursor -> 200 rows
+    await act(async () => {
+      findLoadMoreBtn()!.click();
+    });
+    assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, 150);
+    assert.match(container.textContent ?? "", /加载更多流量失败：temporary network hiccup/);
+
+    for (const expectedCount of [200, 250, 260]) {
+      const btn = findLoadMoreBtn();
+      assert.ok(btn, `load-more button stays available until ${expectedCount}`);
+      await act(async () => {
+        btn.click();
+      });
+      assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, expectedCount);
+    }
+    assert.equal(findLoadMoreBtn(), undefined, "load-more button disappears once all 260 rows are loaded");
+    assert.ok(calls.every((c) => c.offset === undefined), "frontend pagination never falls back to offset");
+    assert.deepEqual(
+      calls.map((c) => c.cursor ?? null),
+      [null, "desc:211", "desc:161", "desc:111", "desc:111", "desc:61", "desc:11"],
+    );
+
+    // Inter-page deletion & insertion test: reset to a fresh page 1 (260..211), then delete 3 rows from page 1
+    // (259, 258, 257) AND insert a new row 261 at the top (total drops from 260 -> 258) before clicking Load More.
+    const refreshBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.trim() === "刷新");
+    assert.ok(refreshBtn);
+    await act(async () => {
+      refreshBtn.click();
+    });
+    assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, 50);
+    assert.equal(container.querySelector('[data-pagination-drift="true"]'), null);
+
+    liveRecords = [
+      makeRecord(261),
+      ...liveRecords.filter((r) => r.seq !== 259 && r.seq !== 258 && r.seq !== 257),
+    ];
+
+    await act(async () => {
+      findLoadMoreBtn()!.click();
+    });
+    const renderedPaths = Array.from(container.querySelectorAll("tbody tr.traffic-table-row")).map((row) => row.textContent ?? "");
+    assert.equal(renderedPaths.length, 100);
+    // Row #51 (seq 210) MUST NOT be skipped despite 3 earlier rows being deleted!
+    assert.ok(renderedPaths.some((text) => text.includes("/v1/item/210")), "row right after cursor (seq 210) must not be skipped on inter-page deletion");
+    assert.ok(renderedPaths.some((text) => text.includes("/v1/item/161")), "tail of page 2 (seq 161) is loaded");
+
+    // Live-drift notice appears disclosing baseline 260 -> current 258 and offers one-click refresh
+    const driftBanner = container.querySelector<HTMLElement>('[data-pagination-drift="true"]');
+    assert.ok(driftBanner, "live total drift banner renders when total changes between pages");
+    assert.match(driftBanner.textContent ?? "", /首屏 260 → 当前 258/);
+    const driftRefreshBtn = Array.from(driftBanner.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("刷新重查"));
+    assert.ok(driftRefreshBtn);
+    await act(async () => {
+      driftRefreshBtn.click();
+    });
+    assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, 50);
+    assert.equal(container.querySelector('[data-pagination-drift="true"]'), null, "drift banner clears after refresh");
+    assert.match(container.querySelector("tbody tr.traffic-table-row")?.textContent ?? "", /\/v1\/item\/261/, "refresh brings in newly inserted top record");
+
+    // Switch sort direction -> resets to page 1 (50 rows, cursor omitted); stale in-flight loadMore is ignored.
+    const sortBtn = container.querySelector<HTMLButtonElement>("th button.traffic-sort-btn")!;
+    await act(async () => {
+      sortBtn.click();
+    });
+    assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, 50);
+    assert.equal(calls.at(-1)?.cursor, undefined);
+    assert.equal(calls.at(-1)?.sort_dir, "asc");
+
+    holdNextCursor = "asc:50";
+    await act(async () => {
+      findLoadMoreBtn()!.click();
+    });
+    assert.ok(holdLoadMoreResolver);
+    await act(async () => {
+      sortBtn.click();
+    });
+    await act(async () => {
+      holdLoadMoreResolver!({} as TrafficQueryResponse);
+    });
+    assert.equal(container.querySelectorAll("tbody tr.traffic-table-row").length, 50);
+    assert.equal(calls.at(-1)?.sort_dir, "desc");
+    assert.equal(calls.at(-1)?.cursor, undefined);
   } finally {
     await act(async () => root.unmount());
     trafficAuditApi.list = originalList;
