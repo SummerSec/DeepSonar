@@ -69,6 +69,8 @@ Worker 在一次性隔离沙箱中执行（受控 Control API + Model Gateway）
 - 请先阅读 [许可证](LICENSE)——当前源码**未授予通用开源许可**。
 - 生产或试用部署请使用 [Releases](https://github.com/SummerSec/DeepSonar/releases) 已发布的完整版本，并配套使用同版本源码、文档与镜像清单（`main` 分支可能先于正式产物更新）。
 
+> **首次安装前核对（`fake` / `real` 共用，执行下方任一命令前必读）**：`vX.Y.Z` tag 快照内的 `deploy/.env.example` 可能滞后于对应 Release（例如含上一版本镜像 pin），且部署脚本校验不核对目标版本一致性。运行下方任一启动命令前，请先按 [一键部署指南 · 首次安装前核对](docs/ONE_CLICK_DEPLOYMENT.md#3-默认路径从-acr-拉取后-real-启动) 从目标 Release 附件 `runtime-image-registry.json`（`platform` 段）核对四项版本/镜像引用（空机首次安装保持 `deploy/.env` 尚不存在，先更新 `deploy/.env.example` 四行以保留自动初始化），并提前阅读 [部署指南 · 登录](docs/ONE_CLICK_DEPLOYMENT.md#登录) 了解首个管理员密码初始化方式。
+
 以下命令均在所选版本的仓库根目录执行。
 
 ### 方式一：体验流程（`fake` 模式，不调用上游模型）
