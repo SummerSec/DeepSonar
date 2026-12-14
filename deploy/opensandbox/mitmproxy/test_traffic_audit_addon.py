@@ -1534,6 +1534,111 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_long_connections_persist_incrementally_in_segments_before_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = DeepSonarTrafficAuditAddon(
+                output_dir=tmp,
+                stream_segment_bytes=24,
+                ws_segment_frames=2,
+            )
+            # 1) Long-lived SSE flushes segment 0 while still open, then final segment on EOF.
+            sse_flow = _make_flow(
+                host="stream.target.local",
+                path="/events/live",
+                resp_headers={"Content-Type": "text/event-stream"},
+                resp_body=b"",
+            )
+            addon.responseheaders(sse_flow)
+            chunk_a = b"event: tick\ndata: seg-0-payload\n\n"
+            self.assertEqual(sse_flow.response.stream(chunk_a), chunk_a)
+            mid_lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(mid_lines), 1, "SSE segment 0 must persist while stream is still open")
+            seg0 = json.loads(mid_lines[0])
+            self.assertEqual(seg0["protocol"], "sse")
+            self.assertEqual(seg0["visibility_reason"], "stream_segment")
+            self.assertEqual(seg0["summary"]["segment_index"], 0)
+            self.assertIs(seg0["summary"]["segment_final"], False)
+            stream_id = seg0["summary"]["stream_id"]
+            self.assertTrue(bool(stream_id))
+
+            chunk_b = b"data: tail\n\n"
+            self.assertEqual(sse_flow.response.stream(chunk_b), chunk_b)
+            self.assertEqual(sse_flow.response.stream(b""), b"")
+            addon.response(sse_flow)
+            after_sse_lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(after_sse_lines), 2)
+            seg1 = json.loads(after_sse_lines[1])
+            self.assertEqual(seg1["summary"]["stream_id"], stream_id)
+            self.assertEqual(seg1["summary"]["segment_index"], 1)
+            self.assertIs(seg1["summary"]["segment_final"], True)
+            self.assertEqual(seg1["capture_status"], "complete")
+            b0 = base64.b64decode(json.loads(Path(seg0["blob_path"]).read_text(encoding="utf-8"))["response"]["body_base64"])
+            b1 = base64.b64decode(json.loads(Path(seg1["blob_path"]).read_text(encoding="utf-8"))["response"]["body_base64"])
+            self.assertEqual(b0 + b1, chunk_a + chunk_b)
+
+            # 1b) Mid-stream interruption after segment 0 flushed keeps segment 0 intact and marks final segment interrupted.
+            drop_flow = _make_flow(
+                host="stream.target.local",
+                path="/events/drop",
+                resp_headers={"Content-Type": "text/event-stream"},
+                resp_body=b"",
+            )
+            addon.responseheaders(drop_flow)
+            drop_seg0_bytes = b"event: part\ndata: kept-before-reset\n\n"
+            self.assertEqual(drop_flow.response.stream(drop_seg0_bytes), drop_seg0_bytes)
+            drop_flow.error = SimpleNamespace(msg="upstream reset")
+            addon.error(drop_flow)
+            after_drop_lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(after_drop_lines), 4)
+            drop0 = json.loads(after_drop_lines[2])
+            drop1 = json.loads(after_drop_lines[3])
+            self.assertEqual(drop0["summary"]["segment_index"], 0)
+            self.assertIs(drop0["summary"]["segment_final"], False)
+            self.assertEqual(drop1["summary"]["stream_id"], drop0["summary"]["stream_id"])
+            self.assertEqual(drop1["summary"]["segment_index"], 1)
+            self.assertIs(drop1["summary"]["segment_final"], True)
+            self.assertEqual(drop1["capture_status"], "interrupted")
+
+            # 2) Long-lived WebSocket flushes frames 0..1 mid-connection via websocket_message,
+            #    then remaining frame + close status on websocket_end.
+            ws_messages = [
+                SimpleNamespace(from_client=True, type="text", is_text=True, content=b"frame-0"),
+                SimpleNamespace(from_client=False, type="binary", is_text=False, content=b"\xde\xad\xbe\xef"),
+            ]
+            ws_flow = SimpleNamespace(
+                request=SimpleNamespace(host="ws.target.local", pretty_host="ws.target.local", port=443, scheme="https", path="/ws/live"),
+                websocket=SimpleNamespace(messages=ws_messages, close_code=None, close_reason=""),
+                metadata={},
+            )
+            addon.websocket_message(ws_flow)
+            mid_ws_lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(mid_ws_lines), 5, "WS segment 0 must persist mid-connection before websocket_end")
+            ws_seg0 = json.loads(mid_ws_lines[4])
+            self.assertEqual(ws_seg0["protocol"], "wss")
+            self.assertEqual(ws_seg0["visibility_reason"], "ws_segment")
+            self.assertEqual(ws_seg0["summary"]["segment_index"], 0)
+            self.assertIs(ws_seg0["summary"]["segment_final"], False)
+            self.assertEqual(ws_seg0["summary"]["frame_count"], 2)
+
+            ws_messages.append(SimpleNamespace(from_client=True, type="text", is_text=True, content=b"frame-2-tail"))
+            ws_flow.websocket.close_code = 1000
+            ws_flow.websocket.close_reason = "normal"
+            addon.websocket_end(ws_flow)
+            final_ws_lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(final_ws_lines), 6)
+            ws_seg1 = json.loads(final_ws_lines[5])
+            self.assertEqual(ws_seg1["summary"]["stream_id"], ws_seg0["summary"]["stream_id"])
+            self.assertEqual(ws_seg1["summary"]["segment_index"], 1)
+            self.assertIs(ws_seg1["summary"]["segment_final"], True)
+            self.assertEqual(ws_seg1["summary"]["frame_count"], 1)
+            self.assertEqual(ws_seg1["capture_status"], "complete")
+            ws_blob0 = json.loads(Path(ws_seg0["blob_path"]).read_text(encoding="utf-8"))
+            ws_blob1 = json.loads(Path(ws_seg1["blob_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                [base64.b64decode(f["payload_base64"]) for f in ws_blob0["ws_frames"] + ws_blob1["ws_frames"]],
+                [b"frame-0", b"\xde\xad\xbe\xef", b"frame-2-tail"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

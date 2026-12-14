@@ -1249,6 +1249,9 @@ class DeepSonarTrafficAuditAddon:
         shipper_poll_interval_s: float = _SHIPPER_POLL_INTERVAL_S,
         shipper_retry_delays_s: tuple[float, ...] = _SHIPPER_RETRY_DELAYS_S,
         handshake_retry_delays_s: tuple[float, ...] = _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S,
+        stream_segment_bytes: int | None = None,
+        ws_segment_frames: int | None = None,
+        ws_segment_bytes: int | None = None,
     ) -> None:
         self._response_factory = response_factory
         self._async_session_factory = async_session_factory
@@ -1289,6 +1292,15 @@ class DeepSonarTrafficAuditAddon:
         except ValueError:
             env_max = 64 * 1024 * 1024
         self.max_bytes = max(1024, max_bytes if max_bytes is not None else env_max)
+        self.stream_segment_bytes = self._parse_segment_threshold(
+            stream_segment_bytes, "DEEPSONAR_TRAFFIC_AUDIT_STREAM_SEGMENT_BYTES", 256 * 1024
+        )
+        self.ws_segment_frames = self._parse_segment_threshold(
+            ws_segment_frames, "DEEPSONAR_TRAFFIC_AUDIT_WS_SEGMENT_FRAMES", 64, minimum=1
+        )
+        self.ws_segment_bytes = self._parse_segment_threshold(
+            ws_segment_bytes, "DEEPSONAR_TRAFFIC_AUDIT_WS_SEGMENT_BYTES", 256 * 1024
+        )
         self.bytes_written = 0
         self.seq = 0
         self.quota_exceeded = False
@@ -1423,11 +1435,27 @@ class DeepSonarTrafficAuditAddon:
             "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
+    @staticmethod
+    def _parse_segment_threshold(explicit: int | None, env_name: str, default: int, *, minimum: int = 16) -> int:
+        if explicit is not None:
+            return 0 if explicit <= 0 else max(minimum, int(explicit))
+        raw = os.environ.get(env_name)
+        if raw is None or not raw.strip():
+            return default
+        try:
+            parsed = int(raw.strip())
+        except ValueError:
+            return default
+        return 0 if parsed <= 0 else max(minimum, parsed)
+
     def _make_stream_tap(self, flow: Any) -> Any:
         meta = _flow_meta(flow)
         chunks: list[bytes] = meta.setdefault("deepsonar_stream_chunks", [])
         limit = min(self.max_bytes, _MAX_IMPERSONATED_BODY_BYTES)
-        state = {"bytes": sum(len(c) for c in chunks)}
+        state = {
+            "total_bytes": int(meta.get("deepsonar_stream_total_bytes", sum(len(c) for c in chunks))),
+            "segment_bytes": sum(len(c) for c in chunks),
+        }
 
         def _tap(chunk: bytes) -> bytes:
             if not chunk:
@@ -1435,9 +1463,25 @@ class DeepSonarTrafficAuditAddon:
                 return b""
             raw = bytes(chunk)
             if not meta.get("deepsonar_stream_truncated"):
-                if state["bytes"] + len(raw) <= limit:
+                if state["total_bytes"] + len(raw) <= limit:
                     chunks.append(raw)
-                    state["bytes"] += len(raw)
+                    state["total_bytes"] += len(raw)
+                    state["segment_bytes"] += len(raw)
+                    meta["deepsonar_stream_total_bytes"] = state["total_bytes"]
+                    if self.stream_segment_bytes > 0 and state["segment_bytes"] >= self.stream_segment_bytes:
+                        stream_id = meta.setdefault("deepsonar_stream_id", secrets.token_hex(8))
+                        seg_idx = int(meta.get("deepsonar_stream_segment_index", 0))
+                        seg_body = b"".join(chunks)
+                        chunks.clear()
+                        state["segment_bytes"] = 0
+                        meta["deepsonar_stream_segment_index"] = seg_idx + 1
+                        self.record_http_flow(
+                            flow,
+                            segment_body=seg_body,
+                            segment_index=seg_idx,
+                            segment_final=False,
+                            stream_id=stream_id,
+                        )
                 else:
                     meta["deepsonar_stream_truncated"] = True
             return raw
@@ -1515,7 +1559,16 @@ class DeepSonarTrafficAuditAddon:
                 except Exception:
                     pass
 
-    def record_http_flow(self, flow: Any, *, error_override: str | None = None) -> dict[str, Any] | None:
+    def record_http_flow(
+        self,
+        flow: Any,
+        *,
+        error_override: str | None = None,
+        segment_body: bytes | None = None,
+        segment_index: int | None = None,
+        segment_final: bool = True,
+        stream_id: str | None = None,
+    ) -> dict[str, Any] | None:
         if not self._capture_enabled:
             return None
         req = flow.request
@@ -1523,7 +1576,9 @@ class DeepSonarTrafficAuditAddon:
             return None
         resp = getattr(flow, "response", None)
         meta = _flow_meta(flow)
-        meta["deepsonar_recorded"] = True
+        is_intermediate_segment = segment_body is not None and not segment_final
+        if not is_intermediate_segment:
+            meta["deepsonar_recorded"] = True
         orig = meta.get("deepsonar_orig_request")
         if isinstance(orig, dict):
             host = orig.get("pretty_host") or orig.get("host") or ""
@@ -1579,14 +1634,14 @@ class DeepSonarTrafficAuditAddon:
 
         stream_err = meta.get("deepsonar_stream_error")
         capture_status = "complete"
-        visibility_reason = None
+        visibility_reason = "stream_segment" if is_intermediate_segment else None
         if error_override is not None:
             capture_status = "interrupted"
             visibility_reason = error_override
-        elif stream_err:
+        elif not is_intermediate_segment and stream_err:
             capture_status = "interrupted"
             visibility_reason = str(stream_err)
-        elif getattr(flow, "error", None) is not None:
+        elif not is_intermediate_segment and getattr(flow, "error", None) is not None:
             capture_status = "interrupted"
             flow_err = getattr(flow, "error", None)
             visibility_reason = str(getattr(flow_err, "msg", flow_err))
@@ -1597,11 +1652,16 @@ class DeepSonarTrafficAuditAddon:
             capture_status = "truncated"
             visibility_reason = "stream_capture_limit_exceeded"
 
-        stream_chunks = meta.get("deepsonar_stream_chunks")
-        if isinstance(stream_chunks, list) and stream_chunks:
-            resp_raw = b"".join(stream_chunks)
+        if segment_body is not None:
+            resp_raw = segment_body
         else:
-            resp_raw = (getattr(resp, "raw_content", b"") or b"") if resp is not None else b""
+            stream_chunks = meta.get("deepsonar_stream_chunks")
+            if isinstance(stream_chunks, list) and stream_chunks:
+                resp_raw = b"".join(stream_chunks)
+            elif meta.get("deepsonar_stream_segment_index", 0) > 0:
+                resp_raw = b""
+            else:
+                resp_raw = (getattr(resp, "raw_content", b"") or b"") if resp is not None else b""
 
         payload = {
             "kind": "dns" if is_doh else protocol,
@@ -1648,6 +1708,21 @@ class DeepSonarTrafficAuditAddon:
             observed_target_ip=observed_target_ip,
             observed_egress_ip=observed_egress_ip,
         )
+        prior_segments = int(meta.get("deepsonar_stream_segment_index", 0))
+        resolved_stream_id = stream_id or meta.get("deepsonar_stream_id")
+        segment_summary: dict[str, Any] = {}
+        if segment_index is not None:
+            segment_summary = {
+                "stream_id": resolved_stream_id,
+                "segment_index": segment_index,
+                "segment_final": segment_final,
+            }
+        elif prior_segments > 0:
+            segment_summary = {
+                "stream_id": resolved_stream_id,
+                "segment_index": prior_segments,
+                "segment_final": True,
+            }
         rec.update({
             "method": req_method,
             "scheme": scheme,
@@ -1664,6 +1739,7 @@ class DeepSonarTrafficAuditAddon:
                 "platform_credentials_scrubbed": False,
                 "tls_profile": meta.get("deepsonar_tls_profile"),
                 "streaming": bool(meta.get("deepsonar_streaming")),
+                **segment_summary,
             },
         })
         return self._append_record(rec, raw_payload=None if truncated else payload)
@@ -1975,6 +2051,89 @@ class DeepSonarTrafficAuditAddon:
         rec["summary"] = {"egress_trace_state": parsed.get("state"), "egress_trace_detail": parsed.get("detail")}
         return self._append_record(rec)
 
+    @staticmethod
+    def _encode_ws_messages(raw_messages: list[Any]) -> list[dict[str, Any]]:
+        encoded: list[dict[str, Any]] = []
+        for msg in raw_messages:
+            content = getattr(msg, "content", b"") or b""
+            raw_type = str(getattr(msg, "type", "")).lower()
+            if "ping" in raw_type:
+                opcode = "ping"
+            elif "pong" in raw_type:
+                opcode = "pong"
+            elif "close" in raw_type:
+                opcode = "close"
+            elif "binary" in raw_type or not bool(getattr(msg, "is_text", True)):
+                opcode = "binary"
+            else:
+                opcode = "text"
+            encoded.append({
+                "from_client": bool(getattr(msg, "from_client", False)),
+                "opcode": opcode,
+                "payload_base64": base64.b64encode(
+                    content if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8")
+                ).decode("ascii"),
+            })
+        return encoded
+
+    def websocket_message(self, flow: Any) -> None:
+        if not self._capture_enabled:
+            return
+        ws = getattr(flow, "websocket", None)
+        if ws is None:
+            return
+        all_messages = list(getattr(ws, "messages", []) or [])
+        meta = _flow_meta(flow)
+        flushed = int(meta.get("deepsonar_ws_flushed_count", 0))
+        pending = all_messages[flushed:]
+        if not pending:
+            return
+        pending_bytes = sum(len(getattr(m, "content", b"") or b"") for m in pending)
+        hit_frames = self.ws_segment_frames > 0 and len(pending) >= self.ws_segment_frames
+        hit_bytes = self.ws_segment_bytes > 0 and pending_bytes >= self.ws_segment_bytes
+        if not (hit_frames or hit_bytes):
+            return
+        req = flow.request
+        host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
+        port = getattr(req, "port", None)
+        scheme = getattr(req, "scheme", "https")
+        traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
+        stream_id = meta.setdefault("deepsonar_stream_id", secrets.token_hex(8))
+        seg_idx = int(meta.get("deepsonar_ws_segment_index", 0))
+        encoded = self._encode_ws_messages(pending)
+        payload = {
+            "kind": "wss" if scheme == "https" else "ws",
+            "ws_frames": encoded,
+        }
+        sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
+        capture_status = "truncated" if truncated else "complete"
+        rec = self._base_record(
+            traffic_class=traffic_class,
+            protocol="wss" if scheme == "https" else "ws",
+            capture_status=capture_status,
+            target_host=host,
+            target_port=port,
+            visibility_reason="storage_quota_exceeded" if truncated else "ws_segment",
+            observed_proxy_entry="mitmproxy:18081",
+        )
+        rec.update({
+            "method": "GET",
+            "scheme": "wss" if scheme == "https" else "ws",
+            "path_query": getattr(req, "path", "/"),
+            "blob_sha256": sha256,
+            "blob_bytes": blob_bytes,
+            "blob_path": blob_path,
+            "summary": {
+                "frame_count": len(encoded),
+                "stream_id": stream_id,
+                "segment_index": seg_idx,
+                "segment_final": False,
+            },
+        })
+        meta["deepsonar_ws_flushed_count"] = len(all_messages)
+        meta["deepsonar_ws_segment_index"] = seg_idx + 1
+        self._append_record(rec, raw_payload=None if truncated else payload)
+
     def websocket_end(self, flow: Any) -> None:
         if not self._capture_enabled:
             return
@@ -1984,28 +2143,11 @@ class DeepSonarTrafficAuditAddon:
         port = getattr(req, "port", None)
         scheme = getattr(req, "scheme", "https")
         traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
-        messages = []
-        if ws is not None:
-            for msg in getattr(ws, "messages", []):
-                content = getattr(msg, "content", b"") or b""
-                raw_type = str(getattr(msg, "type", "")).lower()
-                if "ping" in raw_type:
-                    opcode = "ping"
-                elif "pong" in raw_type:
-                    opcode = "pong"
-                elif "close" in raw_type:
-                    opcode = "close"
-                elif "binary" in raw_type or not bool(getattr(msg, "is_text", True)):
-                    opcode = "binary"
-                else:
-                    opcode = "text"
-                messages.append({
-                    "from_client": bool(getattr(msg, "from_client", False)),
-                    "opcode": opcode,
-                    "payload_base64": base64.b64encode(
-                        content if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8")
-                    ).decode("ascii"),
-                })
+        meta = _flow_meta(flow)
+        flushed = int(meta.get("deepsonar_ws_flushed_count", 0))
+        seg_idx = int(meta.get("deepsonar_ws_segment_index", 0))
+        raw_messages = list(getattr(ws, "messages", []) or []) if ws is not None else []
+        messages = self._encode_ws_messages(raw_messages[flushed:])
         close_code = getattr(ws, "close_code", None) if ws is not None else None
         close_reason = getattr(ws, "close_reason", "") if ws is not None else ""
         abnormal = close_code is None or close_code not in (1000, 1001)
@@ -2027,6 +2169,13 @@ class DeepSonarTrafficAuditAddon:
             visibility_reason="storage_quota_exceeded" if truncated else ("abnormal_close" if abnormal else None),
             observed_proxy_entry="mitmproxy:18081",
         )
+        segment_summary: dict[str, Any] = {}
+        if seg_idx > 0:
+            segment_summary = {
+                "stream_id": meta.get("deepsonar_stream_id"),
+                "segment_index": seg_idx,
+                "segment_final": True,
+            }
         rec.update({
             "method": "GET",
             "scheme": "wss" if scheme == "https" else "ws",
@@ -2034,7 +2183,12 @@ class DeepSonarTrafficAuditAddon:
             "blob_sha256": sha256,
             "blob_bytes": blob_bytes,
             "blob_path": blob_path,
-            "summary": {"frame_count": len(messages), "close_code": close_code, "close_reason": close_reason},
+            "summary": {
+                "frame_count": len(messages),
+                "close_code": close_code,
+                "close_reason": close_reason,
+                **segment_summary,
+            },
         })
         self._append_record(rec, raw_payload=None if truncated else payload)
 

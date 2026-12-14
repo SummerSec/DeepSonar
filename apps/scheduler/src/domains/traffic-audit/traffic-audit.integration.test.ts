@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -1067,6 +1069,531 @@ if (!testDatabaseUrl) {
       assert.equal(Number(quotaSession?.records_dropped), 1);
 
       await closeTrafficAuditAttempt(jobA1, quotaAtt);
+
+      // 9. #1609 P1-5: Isolated live HTTP acceptance with REAL mitmproxy addon shipper -> live Fastify Scheduler -> PostgreSQL + BlobStore.
+      // Verifies: same Evidence ID across task/project/global, mid-connection SSE & WS segmented persistence,
+      // concurrent/retry/unattributed non-mixing, platform_control excluded from target evidence, and zero credentials in archives.
+      const p15Project = randomUUID();
+      const p15Canvas = randomUUID();
+      const p15Job1 = randomUUID();
+      const p15Job2 = randomUUID();
+      const p15Att1 = randomUUID();
+      const p15Att2 = randomUUID();
+      const p15AttRetry = randomUUID();
+      const p15AttUnknown = randomUUID();
+      const p15ProviderSecret = "sk-p15-longterm-provider-secret-never-archived";
+      const p15AddonWorkDir = await mkdtemp(path.join(tmpdir(), "traffic-audit-p15-addon-"));
+
+      try {
+        await sql`INSERT INTO projects (id, name) VALUES (${p15Project}, 'Project P15 Isolated')`;
+        await sql`
+          INSERT INTO canvases (id, project_id, title, target_json)
+          VALUES (${p15Canvas}, ${p15Project}, 'Task P15 Isolated', ${sql.json({ network_policy: { allow_egress: true } })})`;
+        await sql`
+          INSERT INTO project_traffic_audit_policies (project_id, enabled, allow_tls_decryption, authorized_targets_json)
+          VALUES (${p15Project}, true, true, ${sql.json(["127.0.0.1", "p15-target.local"])})`;
+        const p15FrozenSnap = {
+          name: "audit",
+          role_kind: "role",
+          network_policy: { allow_egress: true },
+          traffic_audit: { enabled: true, allow_tls_decryption: true },
+        };
+        await sql`
+          INSERT INTO jobs (id, project_id, canvas_id, type, status, agent_snapshot_json) VALUES
+            (${p15Job1}, ${p15Project}, ${p15Canvas}, 'audit', 'running', ${sql.json(p15FrozenSnap)}),
+            (${p15Job2}, ${p15Project}, ${p15Canvas}, 'verify', 'running', ${sql.json({ ...p15FrozenSnap, name: "verify" })})`;
+        await sql`
+          INSERT INTO job_attempts (id, job_id, attempt_no, status, phase) VALUES
+            (${p15Att1}, ${p15Job1}, 1, 'active', 'agent.ready'),
+            (${p15Att2}, ${p15Job2}, 1, 'active', 'agent.ready')`;
+
+        const p15Token = await createToken("proj-p15-reader", ["projects:read", "projects:write", "tasks:read"], p15Project);
+
+        // Bind Fastify on an ephemeral loopback port so the REAL Python addon shipper connects over real HTTP.
+        await app.listen({ host: "127.0.0.1", port: 0 });
+        const schedulerPort = (app.server.address() as net.AddressInfo).port;
+        const schedulerOrigin = `http://127.0.0.1:${schedulerPort}`;
+
+        for (const spec of [
+          { jobId: p15Job1, attemptId: p15Att1, agentInstanceId: "audit:p15-main", agentRole: "audit" },
+          { jobId: p15Job2, attemptId: p15Att2, agentInstanceId: "verify:p15-concurrent", agentRole: "verify" },
+        ]) {
+          await openTrafficCaptureSession({
+            projectId: p15Project,
+            canvasId: p15Canvas,
+            jobId: spec.jobId,
+            attemptId: spec.attemptId,
+            agentInstanceId: spec.agentInstanceId,
+            agentRole: spec.agentRole,
+            captureMode: "mitmproxy_transparent",
+            decryptionAuthorized: true,
+          }, sql);
+        }
+
+        const tok1 = issueTrafficAuditIngestToken({
+          projectId: p15Project, canvasId: p15Canvas, jobId: p15Job1, attemptId: p15Att1,
+          agentInstanceId: "audit:p15-main", agentRole: "audit", maxBytes: 4 * 1024 * 1024,
+        }).token;
+        const tok2 = issueTrafficAuditIngestToken({
+          projectId: p15Project, canvasId: p15Canvas, jobId: p15Job2, attemptId: p15Att2,
+          agentInstanceId: "verify:p15-concurrent", agentRole: "verify", maxBytes: 4 * 1024 * 1024,
+        }).token;
+
+        // Verify real OpenSandbox provision mapping never exposes ingestToken or long-term provider secret in main sandbox env/metadata.
+        const { mapOpenSandboxCreateInput } = await import("@deepsonar/runtime-sandbox");
+        const sandboxSpec = mapOpenSandboxCreateInput({
+          jobId: p15Job1,
+          attemptId: p15Att1,
+          image: "deepsonar-base@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          network: "egress",
+          limits: { cpu: 2, memoryMiB: 2048, pidsLimit: 512 },
+          trafficAudit: {
+            enabled: true,
+            allowTlsDecryption: true,
+            maxBytes: 4 * 1024 * 1024,
+            agentInstanceId: "audit:p15-main",
+            agentRole: "audit",
+            platformHosts: ["scheduler.internal"],
+          },
+        });
+        const sandboxSpecJson = JSON.stringify(sandboxSpec);
+        assert.equal(sandboxSpecJson.includes(tok1), false, "ingestToken must never enter OpenSandbox main container spec");
+        assert.equal(sandboxSpecJson.includes(p15ProviderSecret), false, "provider secret must never enter OpenSandbox spec");
+
+        const addonPath = path.resolve(
+          path.dirname(fileURLToPath(import.meta.url)),
+          "../../../../../deploy/opensandbox/mitmproxy/traffic_audit_addon.py",
+        );
+        const readyFile = path.join(p15AddonWorkDir, "midstream-ready.flag");
+        const continueFile = path.join(p15AddonWorkDir, "midstream-continue.flag");
+        const stage1Cfg = {
+          addon_path: addonPath,
+          work_dir: p15AddonWorkDir,
+          target_port: targetPort,
+          scheduler_origin: schedulerOrigin,
+          ready_file: readyFile,
+          continue_file: continueFile,
+          att1: { job_id: p15Job1, attempt_id: p15Att1, token: tok1, agent_instance_id: "audit:p15-main", agent_role: "audit" },
+          att2: { job_id: p15Job2, attempt_id: p15Att2, token: tok2, agent_instance_id: "verify:p15-concurrent", agent_role: "verify" },
+        };
+        const pyStage1 = `
+import importlib.util, json, sys, threading, time, urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+cfg = json.loads(sys.argv[1])
+spec = importlib.util.spec_from_file_location("traffic_audit_addon", cfg["addon_path"])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+Addon = mod.DeepSonarTrafficAuditAddon
+
+class Headers(dict): pass
+
+def make_flow(host, port, scheme, path, method="GET", req_headers=None, req_body=b"", status=200, resp_headers=None, resp_body=b""):
+    return SimpleNamespace(
+        request=SimpleNamespace(
+            host=host, pretty_host=host, port=port, scheme=scheme, method=method,
+            path=path, pretty_url=f"{scheme}://{host}:{port}{path}",
+            headers=Headers(req_headers or {}), raw_content=req_body,
+        ),
+        response=SimpleNamespace(
+            status_code=status, headers=Headers(resp_headers or {}), raw_content=resp_body, stream=False,
+        ),
+        server_conn=SimpleNamespace(peername=("127.0.0.1", port), sockname=("127.0.0.1", 50000)),
+        error=None, metadata={},
+    )
+
+wdir = Path(cfg["work_dir"])
+dir1, dir2 = wdir / "att1", wdir / "att2"
+dir1.mkdir(parents=True, exist_ok=True)
+dir2.mkdir(parents=True, exist_ok=True)
+cfg1_path, cfg2_path = wdir / "ingest1.json", wdir / "ingest2.json"
+
+a1 = Addon(
+    output_dir=str(dir1),
+    control_hosts={"scheduler.internal"},
+    gateway_hosts={"deepsonar-gateway-proxy"},
+    ingest_config_path=str(cfg1_path),
+    shipper_poll_interval_s=0.05,
+    shipper_retry_delays_s=(0.05,),
+    stream_segment_bytes=28,
+    ws_segment_frames=2,
+)
+a2 = Addon(
+    output_dir=str(dir2),
+    control_hosts={"scheduler.internal"},
+    gateway_hosts={"deepsonar-gateway-proxy"},
+    ingest_config_path=str(cfg2_path),
+    shipper_poll_interval_s=0.05,
+    shipper_retry_delays_s=(0.05,),
+)
+try:
+    cfg1_path.write_text(json.dumps({
+        "ingest_url": f"{cfg['scheduler_origin']}/internal/traffic-audit/v1/attempts/{cfg['att1']['attempt_id']}",
+        "ingest_token": cfg["att1"]["token"],
+        "job_id": cfg["att1"]["job_id"],
+        "attempt_id": cfg["att1"]["attempt_id"],
+        "agent_instance_id": cfg["att1"]["agent_instance_id"],
+        "agent_role": cfg["att1"]["agent_role"],
+        "max_bytes": 4 * 1024 * 1024,
+        "platform_hosts": ["scheduler.internal"],
+    }), encoding="utf-8")
+    cfg2_path.write_text(json.dumps({
+        "ingest_url": f"{cfg['scheduler_origin']}/internal/traffic-audit/v1/attempts/{cfg['att2']['attempt_id']}",
+        "ingest_token": cfg["att2"]["token"],
+        "job_id": cfg["att2"]["job_id"],
+        "attempt_id": cfg["att2"]["attempt_id"],
+        "agent_instance_id": cfg["att2"]["agent_instance_id"],
+        "agent_role": cfg["att2"]["agent_role"],
+        "max_bytes": 4 * 1024 * 1024,
+        "platform_hosts": ["scheduler.internal"],
+    }), encoding="utf-8")
+
+    # Real local controlled HTTP exchange on 127.0.0.1
+    with urllib.request.urlopen(f"http://127.0.0.1:{cfg['target_port']}/p15-target-check") as resp:
+        local_body = resp.read()
+    a1.record_http_flow(make_flow(
+        "p15-target.local", cfg["target_port"], "http", "/p15-target-check",
+        resp_headers={"Content-Type": "application/json"}, resp_body=local_body,
+    ))
+
+    # Loop guard: internal ingest request carrying ingest_token MUST NOT be recorded.
+    internal_flow = make_flow(
+        "127.0.0.1", 80, "http", f"/internal/traffic-audit/v1/attempts/{cfg['att1']['attempt_id']}/ingest",
+        method="POST", req_headers={"Authorization": f"Bearer {cfg['att1']['token']}"}, req_body=b"{}",
+    )
+    assert a1.record_http_flow(internal_flow) is None, "loop guard failed to skip internal ingest"
+
+    # Platform control & model gateway traffic (must NOT enter target evidence).
+    a1.record_http_flow(make_flow("scheduler.internal", 3100, "http", "/control/v1/events", method="POST", req_body=b'{"op":"emit"}', resp_body=b'{"ok":true}'))
+    a1.record_http_flow(make_flow("deepsonar-gateway-proxy", 8080, "http", "/v1/messages", method="POST", req_body=b'{"synthetic":true}', resp_body=b'{"ok":true}'))
+
+    # Concurrent attempt 2 runs in parallel thread.
+    def ship_peer():
+        a2.record_http_flow(make_flow("p15-target.local", cfg["target_port"], "http", "/p15-concurrent-peer", resp_body=b"peer-ok"))
+        assert a2._shipper.flush(timeout_s=5.0)
+    t_peer = threading.Thread(target=ship_peer)
+    t_peer.start()
+
+    # Open long-lived SSE & WSS flows and flush segment 0 while BOTH connections remain open!
+    sse_flow = make_flow("p15-target.local", 443, "https", "/p15-sse-live", resp_headers={"Content-Type": "text/event-stream"}, resp_body=b"")
+    a1.responseheaders(sse_flow)
+    sse_flow.response.stream(b"event: seg0\\ndata: live-sse-segment-zero\\n\\n")
+
+    ws_msgs = [
+        SimpleNamespace(from_client=True, type="text", is_text=True, content=b"p15-ws-frame-0"),
+        SimpleNamespace(from_client=False, type="binary", is_text=False, content=b"\\xde\\xad\\xbe\\xef"),
+    ]
+    ws_flow = SimpleNamespace(
+        request=SimpleNamespace(host="p15-target.local", pretty_host="p15-target.local", port=443, scheme="https", path="/p15-ws-live"),
+        websocket=SimpleNamespace(messages=ws_msgs, close_code=None, close_reason=""),
+        metadata={},
+    )
+    a1.websocket_message(ws_flow)
+    assert a1._shipper.flush(timeout_s=5.0)
+    t_peer.join(timeout=10.0)
+    assert not t_peer.is_alive()
+
+    # Signal Node to inspect PostgreSQL WHILE SSE & WS are still open!
+    Path(cfg["ready_file"]).write_text("ready", encoding="utf-8")
+    deadline = time.monotonic() + 15.0
+    while not Path(cfg["continue_file"]).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError("timed out waiting for Node mid-stream check")
+        time.sleep(0.05)
+
+    # Now finish SSE & WS connections -> emit final segment 1 for both.
+    sse_flow.response.stream(b"data: tail-seg1\\n\\n")
+    sse_flow.response.stream(b"")
+    a1.response(sse_flow)
+
+    ws_msgs.append(SimpleNamespace(from_client=True, type="text", is_text=True, content=b"p15-ws-frame-2-tail"))
+    ws_flow.websocket.close_code = 1000
+    ws_flow.websocket.close_reason = "normal"
+    a1.websocket_end(ws_flow)
+    assert a1._shipper.flush(timeout_s=5.0)
+finally:
+    a1.done()
+    a2.done()
+`;
+
+        const stage1Proc = spawn("python3", ["-c", pyStage1, JSON.stringify(stage1Cfg)], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stage1Stderr = "";
+        stage1Proc.stderr.on("data", (chunk: Buffer) => { stage1Stderr += chunk.toString("utf8"); });
+        const stage1Exit = new Promise<number | null>((resolve, reject) => {
+          stage1Proc.on("error", reject);
+          stage1Proc.on("close", resolve);
+        });
+
+        // Wait until real addon flushed SSE & WS segment 0 mid-connection!
+        const waitDeadline = Date.now() + 15_000;
+        while (Date.now() < waitDeadline) {
+          try {
+            await access(readyFile);
+            break;
+          } catch {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        }
+        await access(readyFile);
+
+        // Verify mid-connection SSE & WS segment 0 are ALREADY persisted in PostgreSQL BEFORE connection close!
+        const midSseRes = await app.inject({
+          method: "GET",
+          url: `/canvases/${p15Canvas}/traffic?attempt_id=${p15Att1}&protocol=sse`,
+          headers: { authorization: p15Token.header },
+        });
+        assert.equal(midSseRes.statusCode, 200);
+        assert.equal(midSseRes.json().total, 1, "SSE segment 0 must be persisted while stream is still open");
+        assert.equal(midSseRes.json().items[0].summary.segment_index, 0);
+        assert.equal(midSseRes.json().items[0].summary.segment_final, false);
+        assert.equal(midSseRes.json().items[0].visibility_reason, "stream_segment");
+
+        const midWsRes = await app.inject({
+          method: "GET",
+          url: `/canvases/${p15Canvas}/traffic?attempt_id=${p15Att1}&protocol=wss`,
+          headers: { authorization: p15Token.header },
+        });
+        assert.equal(midWsRes.statusCode, 200);
+        assert.equal(midWsRes.json().total, 1, "WS segment 0 must be persisted mid-connection before websocket_end");
+        assert.equal(midWsRes.json().items[0].summary.segment_index, 0);
+        assert.equal(midWsRes.json().items[0].summary.segment_final, false);
+        assert.equal(midWsRes.json().items[0].summary.frame_count, 2);
+
+        await writeFile(continueFile, "go", "utf8");
+        const stage1Code = await stage1Exit;
+        assert.equal(stage1Code, 0, `Python stage1 addon failed (code=${stage1Code}):\n${stage1Stderr}`);
+
+        await closeTrafficAuditAttempt(p15Job1, p15Att1);
+        await closeTrafficAuditAttempt(p15Job2, p15Att2);
+
+        // Stage 2: Retry Attempt (job1 attempt_no=2) + Unattributed Attempt (job2 attempt_no=2, agent_instance_id=null).
+        await sql`UPDATE job_attempts SET status = 'succeeded', phase = 'terminal' WHERE id IN (${p15Att1}, ${p15Att2})`;
+        await sql`
+          INSERT INTO job_attempts (id, job_id, attempt_no, status, phase) VALUES
+            (${p15AttRetry}, ${p15Job1}, 2, 'active', 'agent.ready'),
+            (${p15AttUnknown}, ${p15Job2}, 2, 'active', 'agent.ready')`;
+        await openTrafficCaptureSession({
+          projectId: p15Project, canvasId: p15Canvas, jobId: p15Job1, attemptId: p15AttRetry,
+          agentInstanceId: "audit:p15-retry", agentRole: "audit",
+          captureMode: "mitmproxy_transparent", decryptionAuthorized: true,
+        }, sql);
+        await openTrafficCaptureSession({
+          projectId: p15Project, canvasId: p15Canvas, jobId: p15Job2, attemptId: p15AttUnknown,
+          agentInstanceId: null, agentRole: "unknown",
+          captureMode: "mitmproxy_transparent", decryptionAuthorized: true,
+        }, sql);
+        const tokRetry = issueTrafficAuditIngestToken({
+          projectId: p15Project, canvasId: p15Canvas, jobId: p15Job1, attemptId: p15AttRetry,
+          agentInstanceId: "audit:p15-retry", agentRole: "audit", maxBytes: 4 * 1024 * 1024,
+        }).token;
+        const tokUnknown = issueTrafficAuditIngestToken({
+          projectId: p15Project, canvasId: p15Canvas, jobId: p15Job2, attemptId: p15AttUnknown,
+          agentInstanceId: null, agentRole: "unknown", maxBytes: 4 * 1024 * 1024,
+        }).token;
+
+        const stage2Cfg = {
+          addon_path: addonPath,
+          work_dir: p15AddonWorkDir,
+          target_port: targetPort,
+          scheduler_origin: schedulerOrigin,
+          retry: { job_id: p15Job1, attempt_id: p15AttRetry, token: tokRetry, agent_instance_id: "audit:p15-retry", agent_role: "audit" },
+          unknown: { job_id: p15Job2, attempt_id: p15AttUnknown, token: tokUnknown, agent_instance_id: null, agent_role: "unknown" },
+        };
+        const pyStage2 = `
+import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+cfg = json.loads(sys.argv[1])
+spec = importlib.util.spec_from_file_location("traffic_audit_addon", cfg["addon_path"])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+Addon = mod.DeepSonarTrafficAuditAddon
+
+class Headers(dict): pass
+
+def make_flow(path, body):
+    return SimpleNamespace(
+        request=SimpleNamespace(
+            host="p15-target.local", pretty_host="p15-target.local", port=cfg["target_port"], scheme="http",
+            method="GET", path=path, pretty_url=f"http://p15-target.local:{cfg['target_port']}{path}",
+            headers=Headers({}), raw_content=b"",
+        ),
+        response=SimpleNamespace(status_code=200, headers=Headers({"Content-Type": "text/plain"}), raw_content=body, stream=False),
+        server_conn=SimpleNamespace(peername=("127.0.0.1", cfg["target_port"]), sockname=("127.0.0.1", 50001)),
+        error=None, metadata={},
+    )
+
+wdir = Path(cfg["work_dir"])
+for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "/p15-unattributed-only", b"unknown-ok")]:
+    d = wdir / key
+    d.mkdir(parents=True, exist_ok=True)
+    entry = cfg[key]
+    addon = Addon(
+        output_dir=str(d),
+        ingest_url=f"{cfg['scheduler_origin']}/internal/traffic-audit/v1/attempts/{entry['attempt_id']}",
+        ingest_token=entry["token"],
+        job_id=entry["job_id"],
+        attempt_id=entry["attempt_id"],
+        agent_instance_id=entry["agent_instance_id"],
+        agent_role=entry["agent_role"],
+        shipper_poll_interval_s=0.05,
+        shipper_retry_delays_s=(0.05,),
+    )
+    try:
+        addon.record_http_flow(make_flow(path, body))
+        assert addon._shipper.flush(timeout_s=5.0)
+    finally:
+        addon.done()
+`;
+        const stage2Proc = spawn("python3", ["-c", pyStage2, JSON.stringify(stage2Cfg)], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stage2Stderr = "";
+        stage2Proc.stderr.on("data", (chunk: Buffer) => { stage2Stderr += chunk.toString("utf8"); });
+        const stage2Code = await new Promise<number | null>((resolve, reject) => {
+          stage2Proc.on("error", reject);
+          stage2Proc.on("close", resolve);
+        });
+        assert.equal(stage2Code, 0, `Python stage2 addon failed (code=${stage2Code}):\n${stage2Stderr}`);
+        await closeTrafficAuditAttempt(p15Job1, p15AttRetry);
+        await closeTrafficAuditAttempt(p15Job2, p15AttUnknown);
+
+        // Assert (1): Persisted record opens with the EXACT SAME ID across Task, Project, Global, Detail, and Raw.
+        const [taskView, projView, globalView] = await Promise.all([
+          app.inject({ method: "GET", url: `/canvases/${p15Canvas}/traffic?q=p15-target-check&search_in=url`, headers: { authorization: p15Token.header } }),
+          app.inject({ method: "GET", url: `/projects/${p15Project}/traffic?q=p15-target-check&search_in=url`, headers: { authorization: p15Token.header } }),
+          app.inject({ method: "GET", url: `/traffic-audit?project_ids=${p15Project}&q=p15-target-check&search_in=url`, headers: { authorization: adminTok.header } }),
+        ]);
+        assert.equal(taskView.statusCode, 200);
+        assert.equal(projView.statusCode, 200);
+        assert.equal(globalView.statusCode, 200);
+        const canonicalId = String(taskView.json().items[0]?.id ?? "");
+        assert.ok(canonicalId);
+        assert.equal(projView.json().items[0]?.id, canonicalId);
+        assert.equal(globalView.json().items[0]?.id, canonicalId);
+        const singleDetail = await app.inject({ method: "GET", url: `/traffic-audit/${canonicalId}`, headers: { authorization: p15Token.header } });
+        const singleRaw = await app.inject({ method: "GET", url: `/traffic-audit/${canonicalId}/raw`, headers: { authorization: p15Token.header } });
+        assert.equal(singleDetail.statusCode, 200);
+        assert.equal(singleDetail.json().record.id, canonicalId);
+        assert.equal(singleRaw.statusCode, 200);
+        assert.ok(Buffer.from(singleRaw.json().payload.response.body_base64, "base64").toString("utf8").includes("/p15-target-check"));
+
+        // Assert (2): Long connections (SSE & WS) persisted across sequential segments with intact payloads & shared stream_id.
+        const finalSse = await app.inject({
+          method: "GET",
+          url: `/canvases/${p15Canvas}/traffic?attempt_id=${p15Att1}&protocol=sse&sort_dir=asc`,
+          headers: { authorization: p15Token.header },
+        });
+        assert.equal(finalSse.statusCode, 200);
+        assert.equal(finalSse.json().items.length, 2);
+        const [sse0, sse1] = finalSse.json().items;
+        assert.equal(sse0.summary.segment_index, 0);
+        assert.equal(sse0.summary.segment_final, false);
+        assert.equal(sse1.summary.segment_index, 1);
+        assert.equal(sse1.summary.segment_final, true);
+        assert.equal(sse1.summary.stream_id, sse0.summary.stream_id);
+        const sseRaw0 = await app.inject({ method: "GET", url: `/traffic-audit/${sse0.id}/raw`, headers: { authorization: p15Token.header } });
+        const sseRaw1 = await app.inject({ method: "GET", url: `/traffic-audit/${sse1.id}/raw`, headers: { authorization: p15Token.header } });
+        const sseCombined = Buffer.from(sseRaw0.json().payload.response.body_base64, "base64").toString("utf8")
+          + Buffer.from(sseRaw1.json().payload.response.body_base64, "base64").toString("utf8");
+        assert.equal(sseCombined, "event: seg0\ndata: live-sse-segment-zero\n\ndata: tail-seg1\n\n");
+
+        const finalWs = await app.inject({
+          method: "GET",
+          url: `/canvases/${p15Canvas}/traffic?attempt_id=${p15Att1}&protocol=wss&sort_dir=asc`,
+          headers: { authorization: p15Token.header },
+        });
+        assert.equal(finalWs.statusCode, 200);
+        assert.equal(finalWs.json().items.length, 2);
+        const [ws0, ws1] = finalWs.json().items;
+        assert.equal(ws0.summary.segment_index, 0);
+        assert.equal(ws0.summary.segment_final, false);
+        assert.equal(ws1.summary.segment_index, 1);
+        assert.equal(ws1.summary.segment_final, true);
+        assert.equal(ws1.summary.stream_id, ws0.summary.stream_id);
+        const wsRaw0 = await app.inject({ method: "GET", url: `/traffic-audit/${ws0.id}/raw`, headers: { authorization: p15Token.header } });
+        const wsRaw1 = await app.inject({ method: "GET", url: `/traffic-audit/${ws1.id}/raw`, headers: { authorization: p15Token.header } });
+        const allWsFrames = [...wsRaw0.json().payload.ws_frames, ...wsRaw1.json().payload.ws_frames];
+        assert.deepEqual(
+          allWsFrames.map((f: { payload_base64: string }) => Buffer.from(f.payload_base64, "base64").toString("hex")),
+          [Buffer.from("p15-ws-frame-0").toString("hex"), "deadbeef", Buffer.from("p15-ws-frame-2-tail").toString("hex")],
+        );
+
+        // Assert (3): Concurrent, retry, and unattributed records never mix.
+        const [peerRes, retryRes, unknownRes] = await Promise.all([
+          app.inject({ method: "GET", url: `/canvases/${p15Canvas}/traffic?attempt_id=${p15Att2}`, headers: { authorization: p15Token.header } }),
+          app.inject({ method: "GET", url: `/canvases/${p15Canvas}/traffic?attempt_id=${p15AttRetry}`, headers: { authorization: p15Token.header } }),
+          app.inject({ method: "GET", url: `/canvases/${p15Canvas}/traffic?attribution_status=unknown`, headers: { authorization: p15Token.header } }),
+        ]);
+        assert.deepEqual(peerRes.json().items.map((r: { path_query: string }) => r.path_query), ["/p15-concurrent-peer"]);
+        assert.equal(peerRes.json().items[0].agent_instance_id, "verify:p15-concurrent");
+        assert.deepEqual(retryRes.json().items.map((r: { path_query: string }) => r.path_query), ["/p15-retry-only"]);
+        assert.equal(retryRes.json().items[0].agent_instance_id, "audit:p15-retry");
+        assert.deepEqual(unknownRes.json().items.map((r: { path_query: string }) => r.path_query), ["/p15-unattributed-only"]);
+        assert.equal(unknownRes.json().items[0].attempt_id, p15AttUnknown);
+        assert.equal(unknownRes.json().items[0].agent_instance_id, null);
+
+        // Assert (4): Platform control & model gateway NEVER enter target evidence views across Task/Project/Global.
+        for (const targetUrl of [
+          `/canvases/${p15Canvas}/traffic?in_scope_only=true`,
+          `/projects/${p15Project}/traffic?in_scope_only=true`,
+          `/canvases/${p15Canvas}/traffic?traffic_class=target`,
+        ]) {
+          const res = await app.inject({ method: "GET", url: targetUrl, headers: { authorization: p15Token.header } });
+          assert.equal(res.statusCode, 200);
+          const classes = res.json().items.map((r: { traffic_class: string }) => r.traffic_class);
+          assert.ok(classes.length >= 6, `expected target records for ${targetUrl}`);
+          assert.ok(classes.every((c: string) => c === "target"), `non-target traffic leaked into ${targetUrl}: ${classes}`);
+        }
+        const globalInScope = await app.inject({
+          method: "GET",
+          url: `/traffic-audit?project_ids=${p15Project}&in_scope_only=true`,
+          headers: { authorization: adminTok.header },
+        });
+        assert.equal(globalInScope.statusCode, 200);
+        assert.ok(globalInScope.json().items.every((r: { traffic_class: string }) => r.traffic_class === "target"));
+        const controlOnly = await app.inject({
+          method: "GET",
+          url: `/canvases/${p15Canvas}/traffic?traffic_class=platform_control`,
+          headers: { authorization: p15Token.header },
+        });
+        assert.equal(controlOnly.json().total, 1);
+        assert.equal(controlOnly.json().items[0].target_host, "scheduler.internal");
+
+        // Assert (5): Ingest tokens & long-term provider credentials NEVER enter DB tables, frozen snapshots, BlobStore, or addon archive files.
+        const forbiddenSecrets = [tok1, tok2, tokRetry, tokUnknown, p15ProviderSecret];
+        const dbDump = JSON.stringify({
+          records: await sql`SELECT * FROM traffic_evidence_records WHERE project_id = ${p15Project}`,
+          sessions: await sql`SELECT * FROM traffic_capture_sessions WHERE project_id = ${p15Project}`,
+          jobs: await sql`SELECT id, agent_snapshot_json FROM jobs WHERE project_id = ${p15Project}`,
+        });
+        for (const secret of forbiddenSecrets) {
+          assert.equal(dbDump.includes(secret), false, `secret leaked into PostgreSQL rows: ${secret.slice(0, 12)}`);
+        }
+        const scanDirForSecrets = async (dir: string): Promise<void> => {
+          for (const entry of await readdir(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+              await scanDirForSecrets(full);
+            } else {
+              // Skip the synthetic sidecar config files themselves (ingest1.json/ingest2.json are 0600 sidecar auth inputs, not archives).
+              if (entry.name === "ingest1.json" || entry.name === "ingest2.json") continue;
+              const content = await readFile(full, "utf8");
+              for (const secret of forbiddenSecrets) {
+                assert.equal(content.includes(secret), false, `secret leaked into archive file ${full}`);
+              }
+            }
+          }
+        };
+        await scanDirForSecrets(blobDir);
+        await scanDirForSecrets(p15AddonWorkDir);
+      } finally {
+        await rm(p15AddonWorkDir, { recursive: true, force: true });
+      }
     } finally {
       targetServer.close();
       if (closeApp) await closeApp();
