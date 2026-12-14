@@ -4,6 +4,7 @@ import { AckHumanMessagePayload, resolvePlatformTools } from "@deepsonar/shared-
 import { readFileSync } from "node:fs";
 import {
   canIgnoreHumanNode,
+  classifyHubWakeBlocker,
   HUMAN_IGNORE_CONTINUE_HINT,
   humanIgnoreBodyPatch,
   humanMessageWorkspacePath,
@@ -76,4 +77,26 @@ test("human messages link created human nodes into the canvas edge graph", () =>
   assert.match(source, /node_type IN \('job','intent'\)/);
   assert.match(source, /INSERT INTO canvas_edges \(canvas_id, from_node_id, to_node_id, edge_type\)/);
   assert.match(source, /incomingSourceId.*humanNodeId.*'next'/);
+  assert.match(source, /canvas_paused:\s*true/);
+});
+
+test("hub wake blockers classify archived, finished, exhausted budget, and fallback states as explicit 409 reasons", () => {
+  assert.equal(
+    classifyHubWakeBlocker({ canvasStatus: "archived", rootStatus: "running", succeededHubRounds: 0, maxHubRounds: 10 }).code,
+    "HUB_WAKE_CANVAS_ARCHIVED",
+  );
+  for (const rootStatus of ["analysis_complete", "reporting", "succeeded"]) {
+    assert.equal(
+      classifyHubWakeBlocker({ canvasStatus: "active", rootStatus, succeededHubRounds: 1, maxHubRounds: 10 }).code,
+      "HUB_WAKE_TASK_FINISHED",
+    );
+  }
+  assert.equal(
+    classifyHubWakeBlocker({ canvasStatus: "active", rootStatus: "running", succeededHubRounds: 5, maxHubRounds: 5 }).code,
+    "HUB_WAKE_BUDGET_EXHAUSTED",
+  );
+  assert.equal(
+    classifyHubWakeBlocker({ canvasStatus: "active", rootStatus: "running", succeededHubRounds: 99, maxHubRounds: 0 }).code,
+    "HUB_WAKE_UNAVAILABLE",
+  );
 });
