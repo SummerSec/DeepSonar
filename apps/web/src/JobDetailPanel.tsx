@@ -919,7 +919,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
           {/* 实时流常驻挂载：切换结果/事件 tab 只隐藏，不销毁 WS。 */}
           {detail && active && (
             <div className={`relative flex h-full min-h-0 flex-col overflow-hidden ${tab === "live" ? "" : "hidden"}`}>
-              <LiveTerminalWorkspace jobId={jobId} terminalAllowed={terminalAllowed} terminalSupported={terminalSupported} agentLabel={agentLabel} modelLabel={model !== "—" ? model : undefined} dispatchedPrompt={dispatchPrompt} humanMessages={mergedMessages} composer={inlineComposer} />
+              <LiveTerminalWorkspace jobId={jobId} jobStatus={detail.job.status} terminalAllowed={terminalAllowed} terminalSupported={terminalSupported} agentLabel={agentLabel} modelLabel={model !== "—" ? model : undefined} dispatchedPrompt={dispatchPrompt} humanMessages={mergedMessages} composer={inlineComposer} />
             </div>
           )}
           {detail && !active && tab === "live" && (

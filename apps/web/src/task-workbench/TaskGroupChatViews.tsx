@@ -1,4 +1,4 @@
-import { CaretDown, File } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowSquareOut, CaretDown, CaretRight, File } from "@phosphor-icons/react";
 import { Bot, Radio, ShieldAlert, User, UserAlert } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, type CanvasHumanMessage } from "../api";
@@ -6,11 +6,17 @@ import { broadcastStatusLabel } from "../canvas-broadcasts";
 import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
 import { ActionButton, SemanticChip, SmoothCollapse } from "../components/interactions/ActionPrimitives";
 import { humanMessageStatusLabel } from "../human-messages";
-import { StreamView } from "../LiveStream";
+import { LiveStream, StreamView } from "../LiveStream";
 import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } from "../live-stream-model";
 import { MarkdownView } from "../MarkdownView";
+import { STATUS_COLOR } from "../semantics";
 import { SeverityBadge, STATUS_LABEL } from "../ui";
-import type { GroupChatMember, GroupChatTimelineEntry } from "./task-group-chat-model";
+import {
+  describeHubResumeHint,
+  type GroupChatMember,
+  type GroupChatTimelineEntry,
+  type HubWakeSelectionMode,
+} from "./task-group-chat-model";
 
 function shortTime(iso?: string): string {
   if (!iso) return "";
@@ -108,7 +114,7 @@ export function ArchivedMemberChat({
               jobStatus={member.status}
               agentCli={member.cli}
               targetNodeId={member.nodeId}
-              targetLabel={member.isHub ? "Hub（可续接此轮或新开会话）" : `@${member.handle}`}
+              targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
               allowWakeHub={member.isHub}
               onHandoffToHub={!member.isHub && onHandoffToHub ? () => onHandoffToHub(member) : undefined}
               onSent={onSent}
@@ -139,6 +145,14 @@ export function GroupTimelineCard({
 
   if (entry.kind === "human") {
     const msg = entry.message;
+    const stage = entry.targetStage;
+    const stageToneClass = stage?.tone === "active"
+      ? "text-emerald-400"
+      : stage?.tone === "paused"
+        ? "text-amber-400"
+        : stage?.tone === "waiting"
+          ? "text-sky-400"
+          : "text-[var(--muted)]";
     return (
       <article className="ds-chat-card ds-chat-card--human">
         <header className="ds-chat-card-head">
@@ -147,7 +161,14 @@ export function GroupTimelineCard({
             <span>{entry.sender}</span>
           </span>
           <span className="ds-chat-target-pill">→ {entry.targetLabel}</span>
-          <span className={`ds-pi-delivery-badge is-${msg.status}`}>{humanMessageStatusLabel(msg.status)}</span>
+          <span className={`ds-pi-delivery-badge is-${msg.status}`} title="已注入仅表示写入会话，不代表 Agent 已确认">
+            {humanMessageStatusLabel(msg.status)}
+          </span>
+          {stage && (
+            <span className={`font-mono text-[10px] ${stageToneClass}`}>
+              · {stage.label}
+            </span>
+          )}
           <span className="ml-auto font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
         </header>
         <div className="ds-chat-card-body">
@@ -169,6 +190,17 @@ export function GroupTimelineCard({
           )}
           {msg.error && (
             <div className="mt-1.5 font-mono text-[10px] text-red-400">投递异常：{msg.error}</div>
+          )}
+          {entry.targetJobId && stage && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectMember(entry.targetJobId!)}
+                className={`ds-chat-inline-btn${stage.active ? " is-accent" : ""}`}
+              >
+                {stage.openLabel}
+              </button>
+            </div>
           )}
         </div>
       </article>
@@ -329,5 +361,186 @@ export function GroupTimelineCard({
         </div>
       </div>
     </article>
+  );
+}
+
+/** 成员单聊视图（含顶栏、活跃流与归档对话）。 */
+export function SelectedMemberChatPane({
+  member,
+  memberCount,
+  railCollapsed,
+  toggleRailCollapsed,
+  canvasId,
+  projectId,
+  executionPaused,
+  memberMessages,
+  onBackToGroup,
+  onOpenJob,
+  onHandoffToHub,
+  onSent,
+}: {
+  member: GroupChatMember;
+  memberCount: number;
+  railCollapsed: boolean;
+  toggleRailCollapsed: () => void;
+  canvasId: string;
+  projectId: string | null;
+  executionPaused: boolean;
+  memberMessages: readonly CanvasHumanMessage[];
+  onBackToGroup: () => void;
+  onOpenJob: (jobId: string) => void;
+  onHandoffToHub?: (member: GroupChatMember) => void;
+  onSent: (msg: CanvasHumanMessage) => void;
+}) {
+  return (
+    <>
+      <header className="ds-chat-header">
+        {railCollapsed && (
+          <button
+            type="button"
+            onClick={toggleRailCollapsed}
+            aria-expanded={false}
+            aria-label="展开成员栏"
+            title="展开群聊成员栏"
+            className="ds-chat-rail-toggle"
+          >
+            <CaretRight size={11} />
+            <span>成员 ({memberCount})</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onBackToGroup}
+          className="ds-chat-inline-btn"
+        >
+          <ArrowLeft size={12} />
+          返回群聊
+        </button>
+        <span
+          className={`inline-block size-2 rounded-full ${member.active ? "deepsonar-live-dot" : ""}`}
+          style={{ background: STATUS_COLOR[member.status] ?? "#71717a" }}
+        />
+        <strong className="font-mono text-[13px] text-[var(--text)]">
+          {member.isHub ? "Hub" : `@${member.handle}`}
+        </strong>
+        <span className="font-mono text-[11px] text-[var(--muted)]">
+          {STATUS_LABEL[member.status] ?? member.status}
+          {member.cli ? ` · ${member.cli}` : ""}
+          {member.model ? ` · ${member.model}` : ""}
+        </span>
+        <button
+          type="button"
+          onClick={() => onOpenJob(member.jobId)}
+          className="ml-auto inline-flex items-center gap-1 rounded-md border border-[var(--line)] px-2 py-1 font-mono text-[10px] text-[var(--muted)] hover:text-[var(--text)]"
+        >
+          <ArrowSquareOut size={12} />
+          完整详情
+        </button>
+      </header>
+      {member.active ? (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <LiveStream
+            jobId={member.jobId}
+            active
+            jobStatus={member.status}
+            canvasPaused={executionPaused}
+            agentLabel={`${member.cli ?? "agent"} · ${member.role}`}
+            modelLabel={member.model ?? undefined}
+            humanMessages={memberMessages}
+            composer={
+              <InlineJobMessageComposer
+                canvasId={canvasId}
+                projectId={projectId}
+                jobId={member.jobId}
+                jobType={member.jobType}
+                jobStatus={member.status}
+                targetNodeId={member.nodeId}
+                targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
+                allowWakeHub={member.isHub}
+                onSent={onSent}
+              />
+            }
+          />
+        </div>
+      ) : (
+        <ArchivedMemberChat
+          member={member}
+          canvasId={canvasId}
+          projectId={projectId}
+          humanMessages={memberMessages}
+          onHandoffToHub={onHandoffToHub}
+          onSent={onSent}
+        />
+      )}
+    </>
+  );
+}
+
+/** 群聊无活跃 Hub 时的双模式唤醒选择器（新开干净 Hub / 续接指定历史 Hub）。 */
+export function GroupHubWakeModePicker({
+  mode,
+  endedHubs,
+  selectedResumeHub,
+  onChangeMode,
+  onSelectResumeHub,
+}: {
+  mode: HubWakeSelectionMode;
+  endedHubs: readonly GroupChatMember[];
+  selectedResumeHub: GroupChatMember | null;
+  onChangeMode: (mode: HubWakeSelectionMode) => void;
+  onSelectResumeHub: (jobId: string) => void;
+}) {
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px]" role="group" aria-label="群聊 Hub 唤醒方式">
+      <span className="text-[var(--muted)]">Hub 唤醒：</span>
+      <button
+        type="button"
+        aria-pressed={mode === "fresh"}
+        onClick={() => onChangeMode("fresh")}
+        className={`rounded-full px-2 py-0.5 transition-colors ${
+          mode === "fresh"
+            ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
+            : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+        }`}
+      >
+        新开干净 Hub
+      </button>
+      <button
+        type="button"
+        aria-pressed={mode === "resume"}
+        onClick={() => {
+          onChangeMode("resume");
+          if (!selectedResumeHub && endedHubs[0]) onSelectResumeHub(endedHubs[0].jobId);
+        }}
+        className={`rounded-full px-2 py-0.5 transition-colors ${
+          mode === "resume"
+            ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
+            : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+        }`}
+      >
+        续接旧 Hub
+      </button>
+      {mode === "resume" && endedHubs.slice(0, 5).map((hub) => {
+        const picked = selectedResumeHub?.jobId === hub.jobId;
+        return (
+          <button
+            key={hub.jobId}
+            type="button"
+            aria-pressed={picked}
+            onClick={() => onSelectResumeHub(hub.jobId)}
+            className={`rounded-md border px-1.5 py-0.5 transition-colors ${
+              picked
+                ? "border-[var(--accent)] text-[var(--text)]"
+                : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
+            }`}
+          >
+            Hub {hub.jobId.slice(0, 8)}{hub.cli ? ` · ${hub.cli}` : ""}
+          </button>
+        );
+      })}
+      {mode === "resume" && selectedResumeHub && (
+        <span className="w-full text-[var(--muted)]">{describeHubResumeHint(selectedResumeHub.cli)}</span>
+      )}
+    </div>
   );
 }

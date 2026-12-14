@@ -1,19 +1,38 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { audit } from "../../audit.js";
+import { audit, recordDurableAudit } from "../../audit.js";
 import { config } from "../../config.js";
 import { sql } from "../../db.js";
 import { validationHttpError } from "../../http-validation-error.js";
 import { projectScopeAllows } from "../../project-scope.js";
 import {
   createSharedAsset,
+  deleteSharedAsset,
   listSharedAssets,
   readSharedAssetBlob,
+  sharedAssetMetadataEtag,
+  updateSharedAsset,
   type SharedAssetScope,
 } from "./application.js";
+import { buildSharedAssetPreview } from "./preview.js";
 
 const Id = z.string().uuid();
-const ListQuery = z.object({ limit: z.coerce.number().int().min(1).max(100).default(50), offset: z.coerce.number().int().min(0).default(0) });
+const ListQuery = z.object({
+  query: z.string().trim().min(1).max(120).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+const UpdateAssetBody = z.object({
+  expected_version: z.number().int().min(1),
+  expected_metadata_etag: z.string().regex(/^[0-9a-f]{64}$/),
+  content: z.string().optional(),
+  content_type: z.string().trim().min(1).max(160).optional(),
+  summary: z.string().trim().max(200).nullable().optional(),
+  labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
+}).strict().refine(
+  (value) => value.content !== undefined || value.summary !== undefined || value.labels !== undefined,
+  { message: "至少提供 content、summary 或 labels 之一" },
+);
 const UploadHeaders = z.object({
   "x-asset-key": z.string().min(1).max(240),
   "content-type": z.string().min(1).max(160),
@@ -27,11 +46,14 @@ function errorReply(reply: FastifyReply, error: unknown) {
   const mapped = validationHttpError(error);
   if (mapped) return reply.code(mapped.statusCode).send(mapped.body);
   const code = error instanceof Error ? error.message : "shared_asset_error";
-  const status = code.includes("not_in_project") || code.includes("forbidden") ? 403
-    : code.includes("not_found") ? 404
-      : code.includes("quota") || code.includes("too_large") ? 413
-        : code.includes("exists") || code.includes("path_conflict") ? 409 : 400;
-  return reply.code(status).send({ error: code });
+  if (code.includes("not_in_project") || code.includes("forbidden")) return reply.code(403).send({ error: code });
+  if (code.includes("not_found")) return reply.code(404).send({ error: code });
+  if (code.includes("quota") || code.includes("too_large")) return reply.code(413).send({ error: code });
+  if (code.includes("exists") || code.includes("conflict")) return reply.code(409).send({ error: code });
+  if (/^(asset_|invalid_|shared_asset_|related_finding_|immutable_)/.test(code)) {
+    return reply.code(400).send({ error: code });
+  }
+  return reply.code(500).send({ error: "shared_asset_persistence_failed" });
 }
 
 function requireProject(req: FastifyRequest, reply: FastifyReply, projectId: string): boolean {
@@ -184,6 +206,87 @@ export function registerSharedAssetRoutes(app: FastifyInstance): void {
       const bytes = await readSharedAssetBlob(String(asset.blob_uri));
       await audit(req, { action: "shared_asset.download", projectId: asset.project_id as string | null, resourceType: "shared_asset", resourceId: id, after: { sha256: asset.content_sha256, bytes: asset.bytes } });
       return reply.header("content-type", String(asset.content_type)).header("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(String(asset.logical_key).split("/").at(-1) ?? "asset")}`).send(bytes);
+    } catch (error) { return errorReply(reply, error); }
+  });
+
+  app.get("/shared-assets/:id/preview", async (req, reply) => {
+    try {
+      const id = Id.parse((req.params as { id: string }).id);
+      const asset = await resolveAsset(req, id);
+      const bytes = await readSharedAssetBlob(String(asset.blob_uri));
+      const preview = buildSharedAssetPreview({
+        id: String(asset.id),
+        logical_key: String(asset.logical_key),
+        version: Number(asset.current_version),
+        metadata_etag: sharedAssetMetadataEtag(Number(asset.current_version), asset.labels_json),
+        content_sha256: String(asset.content_sha256),
+        content_type: String(asset.content_type),
+        total_bytes: Number(asset.bytes),
+      }, bytes);
+      await audit(req, {
+        action: "shared_asset.preview",
+        projectId: asset.project_id as string | null,
+        resourceType: "shared_asset",
+        resourceId: id,
+        after: { sha256: asset.content_sha256, bytes: asset.bytes, previewable: preview.previewable, truncated: preview.truncated },
+      });
+      return reply.header("x-content-type-options", "nosniff").header("cache-control", "no-store").send(preview);
+    } catch (error) { return errorReply(reply, error); }
+  });
+
+  app.patch("/shared-assets/:id", { bodyLimit: config.sharedAssets.maxFileBytes + 16_384 }, async (req, reply) => {
+    try {
+      const id = Id.parse((req.params as { id: string }).id);
+      const asset = await resolveAsset(req, id);
+      if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
+      const body = UpdateAssetBody.parse(req.body);
+      const updated = await updateSharedAsset({
+        id,
+        expectedVersion: body.expected_version,
+        expectedMetadataEtag: body.expected_metadata_etag,
+        actor: req.actor?.name ?? "anonymous",
+        content: body.content,
+        contentType: body.content_type,
+        summary: body.summary,
+        labels: body.labels,
+        onBeforeCommit: async (tx, { before, updated: next }) => {
+          await recordDurableAudit(req, {
+            action: "shared_asset.update",
+            projectId: asset.project_id as string | null,
+            resourceType: "shared_asset",
+            resourceId: id,
+            before,
+            after: {
+              version: Number(next.current_version),
+              sha256: next.content_sha256,
+              bytes: next.bytes,
+              metadata_etag: next.metadata_etag,
+            },
+          }, tx);
+        },
+      });
+      return updated;
+    } catch (error) { return errorReply(reply, error); }
+  });
+
+  app.delete("/shared-assets/:id", async (req, reply) => {
+    try {
+      const id = Id.parse((req.params as { id: string }).id);
+      const asset = await resolveAsset(req, id);
+      if (!requireWriter(req, reply, asset.scope_type === "platform")) return;
+      const deleted = await deleteSharedAsset(id, {
+        onBeforeCommit: async (tx, { before, deleted: outcome }) => {
+          await recordDurableAudit(req, {
+            action: "shared_asset.delete",
+            projectId: asset.project_id as string | null,
+            resourceType: "shared_asset",
+            resourceId: id,
+            before,
+            after: outcome,
+          }, tx);
+        },
+      });
+      return deleted;
     } catch (error) { return errorReply(reply, error); }
   });
 }

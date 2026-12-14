@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowSquareOut, CaretDown, CaretLeft, CaretRight, File, UploadSimple, X } from "@phosphor-icons/react";
+import { CaretDown, CaretLeft, CaretRight, File, UploadSimple, X } from "@phosphor-icons/react";
 import { AtSign, Bot, MessagesSquare, Send, Users } from "kubai-icons-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
@@ -10,7 +10,6 @@ import {
   type JobSummary,
 } from "../api";
 import { createClientUuid } from "../client-uuid";
-import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
 import {
   ActionButton,
   SemanticChip,
@@ -24,23 +23,23 @@ import {
   HUMAN_MESSAGE_MAX_LENGTH,
   humanMessageAssetKey,
 } from "../human-messages";
-import { LiveStream } from "../LiveStream";
 import { STATUS_COLOR } from "../semantics";
 import { STATUS_LABEL } from "../ui";
 import { useHumanMessageRequest } from "../use-human-message-request";
 import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
-  describeHubResumeHint,
   filterGroupChatTimeline,
   formatHubResumeFeedback,
+  mergeOptimisticHubJobs,
   parseGroupChatMention,
   resolveHubMessageTarget,
+  resolveNextChannelAfterHubSend,
   type GroupChatFilter,
   type GroupChatMember,
   type HubWakeSelectionMode,
 } from "./task-group-chat-model";
-import { ArchivedMemberChat, GroupTimelineCard } from "./TaskGroupChatViews";
+import { GroupHubWakeModePicker, GroupTimelineCard, SelectedMemberChatPane } from "./TaskGroupChatViews";
 
 const MAX_ATTACHMENTS = 20;
 const CHAT_RAIL_COLLAPSE_KEY = "deepsonar:chat-rail-collapsed";
@@ -71,7 +70,7 @@ export interface TaskGroupChatProps {
   onOpenJob: (jobId: string) => void;
   onOpenFinding?: (findingId: string) => void;
   onOpenFact?: (factId: string) => void;
-  onMessageCreated?: () => void;
+  onMessageCreated?: (message?: CanvasHumanMessage) => void;
 }
 
 /**
@@ -95,6 +94,7 @@ export function TaskGroupChat({
   const filterLayoutId = useId();
   const railLayoutId = useId();
   const [selectedChannel, setSelectedChannel] = useState<"group" | string>("group");
+  const [optimisticHubJobs, setOptimisticHubJobs] = useState<JobSummary[]>([]);
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try {
       return typeof window !== "undefined" && window.localStorage.getItem(CHAT_RAIL_COLLAPSE_KEY) === "1";
@@ -131,17 +131,23 @@ export function TaskGroupChat({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
+  const feedReqSeqRef = useRef(0);
+  const appliedFeedSeqRef = useRef(0);
 
   const refreshFeed = useCallback(async () => {
+    const seq = ++feedReqSeqRef.current;
     try {
       const [msgPage, bcastPage] = await Promise.all([
         api.canvasMessages(canvasId, 200),
         api.canvasBroadcasts(canvasId, 500),
       ]);
+      if (seq < appliedFeedSeqRef.current) return;
+      appliedFeedSeqRef.current = seq;
       setMessages(msgPage.items);
       setBroadcasts(bcastPage.items);
       setLoadError(null);
     } catch (err) {
+      if (seq < appliedFeedSeqRef.current) return;
       setLoadError(err instanceof Error ? err.message : String(err));
     }
   }, [canvasId]);
@@ -152,7 +158,19 @@ export function TaskGroupChat({
     return () => window.clearInterval(timer);
   }, [refreshFeed]);
 
-  const members = useMemo(() => buildGroupChatMembers(jobs, nodes), [jobs, nodes]);
+  useEffect(() => {
+    const known = new Set(jobs.map((job) => job.id));
+    setOptimisticHubJobs((prev) => {
+      const remaining = prev.filter((job) => job.canvas_id === canvasId && !known.has(job.id));
+      return remaining.length === prev.length ? prev : remaining;
+    });
+  }, [canvasId, jobs]);
+
+  const effectiveJobs = useMemo(
+    () => mergeOptimisticHubJobs(jobs, optimisticHubJobs),
+    [jobs, optimisticHubJobs],
+  );
+  const members = useMemo(() => buildGroupChatMembers(effectiveJobs, nodes), [effectiveJobs, nodes]);
   const hubMembers = useMemo(() => members.filter((m) => m.isHub), [members]);
   const hasActiveHub = useMemo(() => hubMembers.some((m) => m.active), [hubMembers]);
   const endedHubs = useMemo(() => hubMembers.filter((m) => !m.active), [hubMembers]);
@@ -167,9 +185,49 @@ export function TaskGroupChat({
     [members, selectedChannel],
   );
 
+  const registerAwakenedHub = useCallback((msg: CanvasHumanMessage) => {
+    if (msg.target_kind !== "hub" || !msg.target_job_id) return;
+    if (jobs.some((job) => job.id === msg.target_job_id)) return;
+    setOptimisticHubJobs((prev) => {
+      if (prev.some((job) => job.id === msg.target_job_id)) return prev;
+      return [{
+        id: msg.target_job_id,
+        project_id: projectId ?? "",
+        canvas_id: canvasId,
+        type: "hub_reason",
+        status: "pending",
+        priority: 0,
+        created_at: msg.planned_at || new Date().toISOString(),
+        started_at: null,
+        finished_at: null,
+        role_name: "Hub",
+        agent_cli: null,
+        model: null,
+        runtime_image_key: null,
+        credential_provider: null,
+        error: null,
+      }, ...prev];
+    });
+  }, [canvasId, jobs, projectId]);
+
+  const handleMemberMessageSent = useCallback((msg: CanvasHumanMessage) => {
+    // 推进局部代际序号，防止早于本次发送发出的在途轮询响应覆盖新写入消息。
+    appliedFeedSeqRef.current = ++feedReqSeqRef.current;
+    setMessages((prev) => (prev.some((item) => item.id === msg.id) ? prev : [...prev, msg]));
+    registerAwakenedHub(msg);
+    const nextChannel = resolveNextChannelAfterHubSend({
+      currentChannel: selectedChannel,
+      currentMember: selectedMember,
+      sentMessage: msg,
+    });
+    if (nextChannel !== selectedChannel) setSelectedChannel(nextChannel);
+    onMessageCreated?.(msg);
+    void refreshFeed();
+  }, [onMessageCreated, refreshFeed, registerAwakenedHub, selectedChannel, selectedMember]);
+
   const timeline = useMemo(
-    () => buildGroupChatTimeline({ messages, broadcasts, nodes, members, findingIdByNodeId }),
-    [messages, broadcasts, nodes, members, findingIdByNodeId],
+    () => buildGroupChatTimeline({ messages, broadcasts, nodes, members, findingIdByNodeId, canvasPaused: executionPaused }),
+    [messages, broadcasts, nodes, members, findingIdByNodeId, executionPaused],
   );
   const visibleTimeline = useMemo(() => filterGroupChatTimeline(timeline, filter, query), [timeline, filter, query]);
   const pendingInterventions = useMemo(
@@ -273,7 +331,14 @@ export function TaskGroupChat({
         attachment_version_ids: versionIds,
       });
       const normalizedStatus = created.status ?? created.delivery_status ?? "planned";
-      setMessages((prev) => [...prev, { ...created, status: normalizedStatus, attachments: created.attachments ?? [] }]);
+      const normalized: CanvasHumanMessage = {
+        ...created,
+        status: normalizedStatus,
+        attachments: created.attachments ?? [],
+      };
+      appliedFeedSeqRef.current = ++feedReqSeqRef.current;
+      setMessages((prev) => (prev.some((item) => item.id === normalized.id) ? prev : [...prev, normalized]));
+      registerAwakenedHub(normalized);
       setDraft("");
       setFiles([]);
       const targetJobHasActiveAttempt = Boolean(
@@ -294,7 +359,7 @@ export function TaskGroupChat({
         tone: "ok",
         text: resumeFeedback ? `${baseFeedback}${resumeFeedback}` : baseFeedback,
       });
-      onMessageCreated?.();
+      onMessageCreated?.(normalized);
       void refreshFeed();
     } catch (err) {
       setFeedback({
@@ -439,90 +504,20 @@ export function TaskGroupChat({
 
       <section className="ds-chat-main" aria-label={selectedMember ? `成员 ${selectedMember.handle} 单聊` : "任务群聊"}>
         {selectedMember ? (
-          <>
-            <header className="ds-chat-header">
-              {railCollapsed && (
-                <button
-                  type="button"
-                  onClick={toggleRailCollapsed}
-                  aria-expanded={false}
-                  aria-label="展开成员栏"
-                  title="展开群聊成员栏"
-                  className="ds-chat-rail-toggle"
-                >
-                  <CaretRight size={11} />
-                  <span>成员 ({members.length})</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSelectedChannel("group")}
-                className="ds-chat-inline-btn"
-              >
-                <ArrowLeft size={12} />
-                返回群聊
-              </button>
-              <span
-                className={`inline-block size-2 rounded-full ${selectedMember.active ? "deepsonar-live-dot" : ""}`}
-                style={{ background: STATUS_COLOR[selectedMember.status] ?? "#71717a" }}
-              />
-              <strong className="font-mono text-[13px] text-[var(--text)]">
-                {selectedMember.isHub ? "Hub" : `@${selectedMember.handle}`}
-              </strong>
-              <span className="font-mono text-[11px] text-[var(--muted)]">
-                {STATUS_LABEL[selectedMember.status] ?? selectedMember.status}
-                {selectedMember.cli ? ` · ${selectedMember.cli}` : ""}
-                {selectedMember.model ? ` · ${selectedMember.model}` : ""}
-              </span>
-              <button
-                type="button"
-                onClick={() => onOpenJob(selectedMember.jobId)}
-                className="ml-auto inline-flex items-center gap-1 rounded-md border border-[var(--line)] px-2 py-1 font-mono text-[10px] text-[var(--muted)] hover:text-[var(--text)]"
-              >
-                <ArrowSquareOut size={12} />
-                完整详情
-              </button>
-            </header>
-            {selectedMember.active ? (
-              <div className="min-h-0 flex-1 overflow-hidden">
-                <LiveStream
-                  jobId={selectedMember.jobId}
-                  active
-                  agentLabel={`${selectedMember.cli ?? "agent"} · ${selectedMember.role}`}
-                  modelLabel={selectedMember.model ?? undefined}
-                  humanMessages={memberMessages}
-                  composer={
-                    <InlineJobMessageComposer
-                      canvasId={canvasId}
-                      projectId={projectId}
-                      jobId={selectedMember.jobId}
-                      jobType={selectedMember.jobType}
-                      jobStatus={selectedMember.status}
-                      targetNodeId={selectedMember.nodeId}
-                      targetLabel={selectedMember.isHub ? "Hub" : `@${selectedMember.handle}`}
-                      allowWakeHub={selectedMember.isHub}
-                      onSent={(msg) => {
-                        setMessages((prev) => [...prev, msg]);
-                        onMessageCreated?.();
-                      }}
-                    />
-                  }
-                />
-              </div>
-            ) : (
-              <ArchivedMemberChat
-                member={selectedMember}
-                canvasId={canvasId}
-                projectId={projectId}
-                humanMessages={memberMessages}
-                onHandoffToHub={handoffEndedMemberToHub}
-                onSent={(msg) => {
-                  setMessages((prev) => [...prev, msg]);
-                  onMessageCreated?.();
-                }}
-              />
-            )}
-          </>
+          <SelectedMemberChatPane
+            member={selectedMember}
+            memberCount={members.length}
+            railCollapsed={railCollapsed}
+            toggleRailCollapsed={toggleRailCollapsed}
+            canvasId={canvasId}
+            projectId={projectId}
+            executionPaused={executionPaused}
+            memberMessages={memberMessages}
+            onBackToGroup={() => setSelectedChannel("group")}
+            onOpenJob={onOpenJob}
+            onHandoffToHub={handoffEndedMemberToHub}
+            onSent={handleMemberMessageSent}
+          />
         ) : (
           <>
             <header className="ds-chat-header">
@@ -625,57 +620,13 @@ export function TaskGroupChat({
               </div>
 
               {mention.target?.kind === "hub" && !hasActiveHub && endedHubs.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px]" role="group" aria-label="群聊 Hub 唤醒方式">
-                  <span className="text-[var(--muted)]">Hub 唤醒：</span>
-                  <button
-                    type="button"
-                    aria-pressed={groupHubMode === "fresh"}
-                    onClick={() => setGroupHubMode("fresh")}
-                    className={`rounded-full px-2 py-0.5 transition-colors ${
-                      groupHubMode === "fresh"
-                        ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
-                        : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-                    }`}
-                  >
-                    新开干净 Hub
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={groupHubMode === "resume"}
-                    onClick={() => {
-                      setGroupHubMode("resume");
-                      if (!resumeHubJobId && endedHubs[0]) setResumeHubJobId(endedHubs[0].jobId);
-                    }}
-                    className={`rounded-full px-2 py-0.5 transition-colors ${
-                      groupHubMode === "resume"
-                        ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
-                        : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-                    }`}
-                  >
-                    续接旧 Hub
-                  </button>
-                  {groupHubMode === "resume" && endedHubs.slice(0, 5).map((hub) => {
-                    const picked = selectedResumeHub?.jobId === hub.jobId;
-                    return (
-                      <button
-                        key={hub.jobId}
-                        type="button"
-                        aria-pressed={picked}
-                        onClick={() => setResumeHubJobId(hub.jobId)}
-                        className={`rounded-md border px-1.5 py-0.5 transition-colors ${
-                          picked
-                            ? "border-[var(--accent)] text-[var(--text)]"
-                            : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
-                        }`}
-                      >
-                        Hub {hub.jobId.slice(0, 8)}{hub.cli ? ` · ${hub.cli}` : ""}
-                      </button>
-                    );
-                  })}
-                  {groupHubMode === "resume" && selectedResumeHub && (
-                    <span className="w-full text-[var(--muted)]">{describeHubResumeHint(selectedResumeHub.cli)}</span>
-                  )}
-                </div>
+                <GroupHubWakeModePicker
+                  mode={groupHubMode}
+                  endedHubs={endedHubs}
+                  selectedResumeHub={selectedResumeHub}
+                  onChangeMode={setGroupHubMode}
+                  onSelectResumeHub={setResumeHubJobId}
+                />
               )}
 
               {waitingRequestJobId && (

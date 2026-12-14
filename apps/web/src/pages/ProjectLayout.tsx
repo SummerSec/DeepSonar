@@ -1,5 +1,6 @@
 import {
   ActivitySearch,
+  ArrowLeftRight,
   BookOpen,
   ChevronRight,
   Database,
@@ -23,6 +24,7 @@ const TABS: { to: string; label: string; icon: TabIcon }[] = [
   { to: "traffic", label: "审计", icon: ActivitySearch },
   { to: "data", label: "数据", icon: Database },
   { to: "knowledge", label: "知识", icon: BookOpen },
+  { to: "transfer", label: "导入导出", icon: ArrowLeftRight },
   { to: "settings", label: "设置", icon: Settings },
 ];
 

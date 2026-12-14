@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describeProcessStreamPage, filterStreamBlocks, recordsToStreamBlocks, reduceStreamItem, redactToolValue, streamItemKey, StreamView, type StreamItem } from "./LiveStream.js";
+import { classifyWsTicketFailure, describeProcessStreamPage, describeStartingJobStatus, filterStreamBlocks, isStartingJobStatus, recordsToStreamBlocks, reduceStreamItem, redactToolValue, streamItemKey, StreamView, type StreamItem } from "./LiveStream.js";
+import { ApiRequestError } from "./login-error.js";
 import {
   computeToolStepDurationMs,
   formatPiToolHeadline,
@@ -205,6 +206,63 @@ test("Pi conversation stream renders live tool progress, human messages with hon
   assert.match(html, /已注入会话，等待 Agent 确认/);
   assert.match(html, /协同广播 · recon/);
   assert.match(html, /pi · audit/);
+});
+
+test("starting job statuses never misclassify 409 JOB_NOT_RUNNING as runEnded", () => {
+  assert.equal(isStartingJobStatus("pending"), true);
+  assert.equal(isStartingJobStatus("claimed"), true);
+  assert.equal(isStartingJobStatus("provisioning"), true);
+  assert.equal(isStartingJobStatus("running"), false);
+  assert.equal(isStartingJobStatus("succeeded"), false);
+
+  const pendingErr = new ApiRequestError({
+    method: "POST",
+    path: "/auth/ws-ticket",
+    status: 409,
+    errorCode: "JOB_NOT_RUNNING",
+    serverMessage: "job is not running",
+    jobStatus: "pending",
+  });
+  const pendingResult = classifyWsTicketFailure(pendingErr);
+  assert.equal(pendingResult.runEnded, false);
+  assert.equal(pendingResult.retryable, true);
+  assert.match(pendingResult.statusText, /等待调度认领/);
+
+  const pausedPending = classifyWsTicketFailure(pendingErr, { canvasPaused: true });
+  assert.equal(pausedPending.runEnded, false);
+  assert.equal(pausedPending.retryable, true);
+  assert.match(pausedPending.statusText, /任务处于暂停状态/);
+  assert.doesNotMatch(pausedPending.statusText, /恢复执行后将自动启动/);
+
+  const provisioningResult = classifyWsTicketFailure(new Error("JOB_NOT_RUNNING"), { jobStatus: "provisioning" });
+  assert.equal(provisioningResult.runEnded, false);
+  assert.equal(provisioningResult.retryable, true);
+  assert.match(provisioningResult.statusText, /准备沙箱/);
+
+  const terminalErr = new ApiRequestError({
+    method: "POST",
+    path: "/auth/ws-ticket",
+    status: 409,
+    errorCode: "JOB_NOT_RUNNING",
+    serverMessage: "job is not running",
+    jobStatus: "succeeded",
+  });
+  const terminalResult = classifyWsTicketFailure(terminalErr);
+  assert.equal(terminalResult.runEnded, true);
+  assert.equal(terminalResult.retryable, false);
+  assert.match(terminalResult.statusText, /Job 已结束/);
+
+  const startingHtml = renderToStaticMarkup(createElement(StreamView, {
+    blocks: [],
+    live: true,
+    connected: false,
+    runEnded: false,
+    pendingStatusLabel: describeStartingJobStatus("provisioning"),
+    emptyHint: describeStartingJobStatus("provisioning") ?? undefined,
+  }));
+  assert.match(startingHtml, /启动中/);
+  assert.match(startingHtml, /准备沙箱/);
+  assert.doesNotMatch(startingHtml, /会话已结束|连接重连中/);
 });
 
 test("tool trace computes honest durations and splits structured input/result/error sections", () => {

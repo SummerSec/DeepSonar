@@ -569,24 +569,23 @@ export function SettingsPanel({
       ? "settings-panel flex h-full w-full flex-col bg-transparent"
       : "theme-drawer deepsonar-sidebar absolute inset-y-2 right-2 z-30 flex w-[calc(100%-1rem)] max-w-[440px] flex-col overflow-hidden rounded-[22px] ring-1 ring-[var(--line-strong)]";
 
-  // 全局模式：角色注册表（含运行配置）/ 模块源 / 全局规则；项目模式：规则覆盖 / 角色启用与覆盖
-  // 项目数据包在项目模块「数据」页；此处项目设置只做策略。平台包仅在全局 Agent 管理。
+  // 全局模式：角色注册表（含运行配置）/ 模块源 / 全局规则 / 平台共享数据 / 平台导入导出；项目模式：规则覆盖 / 角色启用与覆盖
+  // 项目共享数据在项目模块「数据」页，项目数据包在「导入导出」页；此处项目设置只做策略。
   const globalTabList: { key: Tab; label: string }[] = [
     { key: "roles", label: "角色注册表" },
     { key: "sources", label: "模块源" },
     { key: "rules", label: "调度策略" },
     { key: "account", label: "我的账号" },
     { key: "users", label: "用户" },
-    { key: "transfer", label: "平台数据" },
+    { key: "transfer", label: "导入导出" },
     { key: "credentials", label: "Provider 凭据" },
     { key: "tokens", label: "API Token" },
-    { key: "assets", label: "共享资产" },
+    { key: "assets", label: "平台共享数据" },
   ];
   const tabList: { key: Tab; label: string }[] = projectId
     ? [
         { key: "rules", label: "规则配置" },
         { key: "roles", label: "角色配置" },
-        { key: "assets", label: "共享资产" },
       ]
     : globalTabList.filter((item) => visibleGlobalTabs.includes(item.key));
   const activeTab = projectId
@@ -894,7 +893,7 @@ export function SettingsPanel({
             </div>
           </div>
         )}
-        {activeTab === "assets" && <SharedAssetsPanel projectId={projectId} />}
+        {activeTab === "assets" && !projectId && <SharedAssetsPanel projectId={null} />}
 
         {activeTab === "roles" && (
           <div className="flex flex-col gap-3">

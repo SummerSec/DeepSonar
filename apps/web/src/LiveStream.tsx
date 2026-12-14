@@ -3,8 +3,11 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "rea
 import { api, type CanvasHumanMessage, type StreamPage } from "./api";
 import { SlidingTabPill, ThinkingPill } from "./components/interactions/ActionPrimitives";
 import {
+  classifyWsTicketFailure,
   describeProcessStreamPage,
+  describeStartingJobStatus,
   filterStreamBlocks,
+  isStartingJobStatus,
   reduceStreamItem,
   type StreamBlock,
   type StreamItem,
@@ -21,8 +24,11 @@ import {
 } from "./components/interactions/StreamTraceBlocks";
 
 export {
+  classifyWsTicketFailure,
   describeProcessStreamPage,
+  describeStartingJobStatus,
   filterStreamBlocks,
+  isStartingJobStatus,
   recordsToStreamBlocks,
   redactToolValue,
   reduceStreamItem,
@@ -60,6 +66,7 @@ export function StreamView({
   dispatchedPrompt,
   humanMessages,
   composer,
+  pendingStatusLabel,
 }: {
   blocks: StreamBlock[];
   live?: boolean;
@@ -72,6 +79,7 @@ export function StreamView({
   dispatchedPrompt?: string | null;
   humanMessages?: readonly CanvasHumanMessage[];
   composer?: ReactNode;
+  pendingStatusLabel?: string | null;
 }) {
   const filterLayoutId = useId();
   const [kind, setKind] = useState<StreamKindFilter>("all");
@@ -157,7 +165,7 @@ export function StreamView({
               className={`inline-block size-1.5 rounded-full ${connected ? "deepsonar-live-dot bg-acc-500" : "bg-zinc-600"}`}
             />
             <span className="font-mono text-[11px] uppercase tracking-[0.14em] text-zinc-500">
-              {connected ? "live" : "已断开"}
+              {connected ? "live" : pendingStatusLabel ? "启动中" : "已断开"}
             </span>
             <span className="mx-0.5 h-3 w-px bg-white/[.08]" />
           </>
@@ -336,7 +344,7 @@ export function StreamView({
                 ? `正在执行工具：${activeRunningTool.action || activeRunningTool.name}`
                 : connected
                   ? "Pi 对话实时同步中"
-                  : "连接重连中…"}
+                  : pendingStatusLabel || "连接重连中…"}
           </span>
           {modelLabel && <span className="shrink-0 opacity-75">{modelLabel}</span>}
         </div>
@@ -349,6 +357,8 @@ export function StreamView({
 export function LiveStream({
   jobId,
   active,
+  jobStatus,
+  canvasPaused,
   agentLabel,
   modelLabel,
   dispatchedPrompt,
@@ -357,20 +367,36 @@ export function LiveStream({
 }: {
   jobId: string;
   active: boolean;
+  jobStatus?: string | null;
+  canvasPaused?: boolean;
   agentLabel?: string;
   modelLabel?: string;
   dispatchedPrompt?: string | null;
   humanMessages?: readonly CanvasHumanMessage[];
   composer?: ReactNode;
 }) {
+  const waitingForStart = isStartingJobStatus(jobStatus);
+  const startingNotice = waitingForStart ? describeStartingJobStatus(jobStatus, { canvasPaused }) : null;
+  const jobStatusRef = useRef(jobStatus);
+  const canvasPausedRef = useRef(canvasPaused);
+  jobStatusRef.current = jobStatus;
+  canvasPausedRef.current = canvasPaused;
+
   const [blocks, setBlocks] = useState<StreamBlock[]>([]);
   const [connected, setConnected] = useState(false);
   const [runEnded, setRunEnded] = useState(false);
   const [hasMore, setHasMore] = useState(false);
-  const [status, setStatus] = useState("正在申请实时流凭证…");
+  const [status, setStatus] = useState(() => startingNotice ?? "正在申请实时流凭证…");
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !waitingForStart) return;
+    setConnected(false);
+    setRunEnded(false);
+    setStatus(startingNotice ?? "正在启动运行，等待连接实时流…");
+  }, [active, waitingForStart, startingNotice]);
+
+  useEffect(() => {
+    if (!active || waitingForStart) return;
     let alive = true;
     let ws: WebSocket | null = null;
     let retryTimer: number | undefined;
@@ -491,20 +517,13 @@ export function LiveStream({
       } catch (error) {
         if (!alive) return;
         setConnected(false);
-        const message = error instanceof Error ? error.message : String(error);
-        const cursorError = message.includes("INVALID_CURSOR") || message.includes("CURSOR_GAP");
-        const notRunning = message.includes("JOB_NOT_RUNNING") || message.includes("job is not running");
-        if (notRunning) setRunEnded(true);
-        setStatus(notRunning
-          ? "Job 已结束，实时流已关闭；可查看归档过程"
-          : message.includes("CURSOR_GAP")
-            ? "实时流游标 CURSOR_GAP，请刷新归档"
-            : message.includes("INVALID_CURSOR")
-              ? "实时流游标 INVALID_CURSOR，请刷新归档"
-          : message.includes("401") || message.includes("AUTH")
-            ? "实时流鉴权失败，请重新登录"
-            : "实时流暂不可用，正在重试…");
-        if (!cursorError && !message.includes("JOB_NOT_RUNNING") && !message.includes("job is not running")) {
+        const failure = classifyWsTicketFailure(error, {
+          jobStatus: jobStatusRef.current,
+          canvasPaused: canvasPausedRef.current,
+        });
+        if (failure.runEnded) setRunEnded(true);
+        setStatus(failure.statusText);
+        if (failure.retryable) {
           retryTimer = window.setTimeout(connect, Math.min(5000, 500 * 2 ** retry++));
         }
       }
@@ -515,7 +534,7 @@ export function LiveStream({
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [active, jobId]);
+  }, [active, jobId, waitingForStart]);
 
   if (!active) return null;
 
@@ -543,7 +562,8 @@ export function LiveStream({
         dispatchedPrompt={dispatchedPrompt}
         humanMessages={humanMessages}
         composer={composer}
-        emptyHint="等待 agent 事件…（实时流与归档会自动补齐）"
+        pendingStatusLabel={waitingForStart ? startingNotice : null}
+        emptyHint={startingNotice ?? "等待 agent 事件…（实时流与归档会自动补齐）"}
       />
     </div>
   </div>;
