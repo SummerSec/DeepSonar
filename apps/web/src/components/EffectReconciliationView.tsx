@@ -82,6 +82,12 @@ export function splitJobUnsettledEffects(detail: JobDetail): JobEffectReconcilia
   return { blocking_effects, usage_awaiting_verification };
 }
 
+const ALLOWED_OUTCOMES = new Set<OperatorEffectSettlementOutcome>([
+  "not_applied",
+  "applied_run_terminated",
+  "delivered",
+]);
+
 function OperatorSettlementRow({
   item,
   onSettled,
@@ -90,14 +96,20 @@ function OperatorSettlementRow({
   onSettled?: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [outcome, setOutcome] = useState<OperatorEffectSettlementOutcome>("not_applied");
+  // 不可覆盖的管理员见证不得预选结论；必须由操作者按宿主证据主动选择。
+  const [outcome, setOutcome] = useState<OperatorEffectSettlementOutcome | "">("");
   const [evidence, setEvidence] = useState("");
   const [operationId, setOperationId] = useState(() => `operator.${item.effect_row_id.slice(0, 8)}`);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [doneMsg, setDoneMsg] = useState<string | null>(null);
+  const validOutcome = outcome !== "" && ALLOWED_OUTCOMES.has(outcome);
 
   const submit = async () => {
+    if (!validOutcome) {
+      setError("请先按核验依据主动选择结清结论（outcome），不得凭默认值提交。");
+      return;
+    }
     setBusy(true);
     setError(null);
     setDoneMsg(null);
@@ -134,17 +146,17 @@ function OperatorSettlementRow({
       {open && (
         <div className="theme-surface mt-2 space-y-2 rounded-xl border border-amber-400/25 p-3 text-[12px] text-zinc-300">
           <p className="text-[11px] leading-5 text-amber-200/90">
-            高风险操作说明：仅对本条效果（{item.effect_row_id}）记录管理员书面见证；不会重放外部效果、不会改写用量账本、不会重跑 Job，提交后不可覆盖。
+            高风险操作说明：仅对本条效果（{item.effect_row_id}）记录管理员书面见证；不会重放外部效果、不会改写用量账本、不会重跑 Job，提交后不可覆盖。前端按钮不代表授权证明，提交时以服务端重验当前管理员身份、非活跃状态与允许结论为准。
           </p>
           <SearchableSelect
-            label="结清结论（outcome）"
+            label="结清结论（outcome，必选）"
             ariaLabel="结清结论"
-            placeholder="选择结清结论"
+            placeholder="请按核验依据主动选择结清结论"
             searchable={false}
             value={outcome}
-            onChange={(next) => setOutcome((next || "not_applied") as OperatorEffectSettlementOutcome)}
+            onChange={(next) => setOutcome(next as OperatorEffectSettlementOutcome | "")}
             options={OUTCOME_OPTIONS}
-            clearable={false}
+            clearable
           />
           <div>
             <label className="block text-[11px] text-zinc-400">
@@ -173,7 +185,7 @@ function OperatorSettlementRow({
           <div className="flex flex-wrap gap-2 pt-1">
             <button
               type="button"
-              disabled={busy || evidence.trim().length < 8 || !operationId.trim()}
+              disabled={busy || !validOutcome || evidence.trim().length < 8 || !operationId.trim()}
               onClick={() => void submit()}
               className="rounded-full bg-amber-500/20 px-3 py-1.5 font-mono text-[11px] text-amber-100 ring-1 ring-amber-400/40 hover:bg-amber-500/30 disabled:opacity-50"
             >
@@ -196,13 +208,17 @@ function OperatorSettlementRow({
 
 export function EffectReconciliationView({
   blockingEffects,
+  blockingEffectsTruncated = false,
   usageAwaitingVerification,
+  usageAwaitingVerificationTruncated = false,
   showJobMeta = false,
   canAdminSettle = false,
   onSettled,
 }: {
   blockingEffects: readonly EffectReconciliationItem[];
+  blockingEffectsTruncated?: boolean;
   usageAwaitingVerification: readonly EffectReconciliationItem[];
+  usageAwaitingVerificationTruncated?: boolean;
   showJobMeta?: boolean;
   canAdminSettle?: boolean;
   onSettled?: () => void;
@@ -213,7 +229,7 @@ export function EffectReconciliationView({
       {blockingEffects.length > 0 && (
         <div>
           <div className="mb-1 text-[12px] font-medium text-amber-300">
-            阻塞收口的未决外部效果（{blockingEffects.length}）
+            阻塞收口的未决外部效果（{blockingEffectsTruncated ? `已展示前 ${blockingEffects.length} 条，已截断` : blockingEffects.length}）
           </div>
           <p className="mb-2 text-[11px] leading-5 text-zinc-400">
             以下外部效果结果未确认，会阻塞画布收口与报告生成；禁止自动重放（replay_policy 保持原值）。
@@ -242,13 +258,18 @@ export function EffectReconciliationView({
               );
             })}
           </ol>
+          {blockingEffectsTruncated && (
+            <p className="mt-1.5 font-mono text-[10px] text-amber-300/90">
+              列表已按上限截断，仍有更多阻塞收口的未决外部效果未展示，请以单 Job 恢复诊断为准。
+            </p>
+          )}
         </div>
       )}
 
       {usageAwaitingVerification.length > 0 && (
         <div>
           <div className="mb-1 text-[12px] font-medium text-sky-300">
-            待核实用量的网关请求（{usageAwaitingVerification.length} · 不阻塞业务收口）
+            待核实用量的网关请求（{usageAwaitingVerificationTruncated ? `已展示前 ${usageAwaitingVerification.length} 条，已截断` : usageAwaitingVerification.length} · 不阻塞业务收口）
           </div>
           <p className="mb-2 text-[11px] leading-5 text-zinc-400">
             已有业务结果可独立推进；以下模型请求的完整用量尚未与上游核实，原效果与账本持续保持 unknown 且不得重放。
@@ -274,6 +295,11 @@ export function EffectReconciliationView({
               </li>
             ))}
           </ol>
+          {usageAwaitingVerificationTruncated && (
+            <p className="mt-1.5 font-mono text-[10px] text-sky-300/90">
+              列表已按上限截断，仍有更多待核实用量的网关请求未展示。
+            </p>
+          )}
         </div>
       )}
     </div>

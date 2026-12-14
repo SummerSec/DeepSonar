@@ -213,7 +213,9 @@ export function ReportPanel({
             <div className="mt-5">
               <EffectReconciliationView
                 blockingEffects={missing.blocking_effects ?? []}
+                blockingEffectsTruncated={missing.blocking_effects_truncated === true}
                 usageAwaitingVerification={missing.usage_awaiting_verification ?? []}
+                usageAwaitingVerificationTruncated={missing.usage_awaiting_verification_truncated === true}
                 showJobMeta
               />
             </div>

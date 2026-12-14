@@ -1895,7 +1895,9 @@ export interface TaskReportAvailability {
   blockers: string[];
   blocking_findings: TaskReportBlockingFinding[];
   blocking_effects?: EffectReconciliationItem[];
+  blocking_effects_truncated?: boolean;
   usage_awaiting_verification?: EffectReconciliationItem[];
+  usage_awaiting_verification_truncated?: boolean;
 }
 
 export class TaskReportUnavailableError extends Error {

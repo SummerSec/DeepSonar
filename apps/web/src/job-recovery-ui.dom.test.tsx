@@ -234,17 +234,23 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         0,
       );
 
-      // admin：仅阻塞项出现结清按钮，待核实用量项不出现结清按钮
+      // admin：仅阻塞项出现结清按钮，待核实用量项不出现结清按钮；截断标志须显式提示
       await act(async () => {
         root.render(
           <EffectReconciliationView
             blockingEffects={fallbackSplit.blocking_effects}
+            blockingEffectsTruncated
             usageAwaitingVerification={fallbackSplit.usage_awaiting_verification}
+            usageAwaitingVerificationTruncated
             canAdminSettle
             onSettled={() => { refreshed += 1; }}
           />,
         );
       });
+      assert.match(dom.window.document.body.textContent!, /已展示前 1 条，已截断/);
+      assert.match(dom.window.document.body.textContent!, /仍有更多阻塞收口的未决外部效果未展示/);
+      assert.match(dom.window.document.body.textContent!, /仍有更多待核实用量的网关请求未展示/);
+
       const toggleButtons = [...dom.window.document.querySelectorAll("button")].filter((b) =>
         b.textContent?.includes("管理员单条见证结清"),
       );
@@ -258,6 +264,23 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
         nativeValueSetter.call(inputs[0]!, "verified container destroy receipt");
         inputs[0]!.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
       });
+      // 未主动选择 outcome 时，确认按钮必须保持禁用且不得提交默认结论
+      const confirmBeforeSelect = [...dom.window.document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("确认提交管理员见证"),
+      );
+      assert.ok(confirmBeforeSelect && confirmBeforeSelect.hasAttribute("disabled"));
+      assert.equal(settleCalls.length, 0);
+
+      // 通过 SearchableSelect 主动点选 applied_run_terminated 后才允许提交
+      const outcomeTrigger = dom.window.document.querySelector('button[aria-label="结清结论"]') as HTMLButtonElement | null;
+      assert.ok(outcomeTrigger);
+      await act(async () => { outcomeTrigger.click(); });
+      const targetOption = [...dom.window.document.querySelectorAll('[role="option"]')].find((el) =>
+        el.textContent?.includes("applied_run_terminated"),
+      ) as HTMLElement | undefined;
+      assert.ok(targetOption);
+      await act(async () => { targetOption.click(); });
+
       const confirmBtn = [...dom.window.document.querySelectorAll("button")].find((b) =>
         b.textContent?.includes("确认提交管理员见证"),
       );
@@ -266,7 +289,7 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       assert.equal(settleCalls.length, 1);
       assert.equal(settleCalls[0]?.jobId, "ended");
       assert.equal(settleCalls[0]?.effectRowId, "eff-row-block");
-      assert.equal(settleCalls[0]?.body.outcome, "not_applied");
+      assert.equal(settleCalls[0]?.body.outcome, "applied_run_terminated");
       assert.equal(settleCalls[0]?.body.evidence, "verified container destroy receipt");
       assert.equal(refreshed, 1);
     });
