@@ -926,9 +926,84 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.equal(strategy.ok, false);
   }
 
-  // 1e. Platform CAS resolver scopes by project_id, finding_id, active status, and independent job_ids
+  // 1e. Two distinct review Facts: unselected Fact B's frozen CAS attachment MUST NOT satisfy selected Fact A
+  {
+    const { gate, strategy } = makePassingGate();
+    gate.used_fact_ids = ["fact-a", "fact-b"];
+    strategy.used_fact_ids = ["fact-a", "fact-b"];
+    const resolvedBindings: Array<{ findingId: string; factId: string; sourceJobId: string; subjectRevision: string | null }> = [];
+    const perJobAuthoritative: Record<string, string[]> = {
+      "job-review-a": [],
+      "job-review-b": [sha],
+    };
+    const audit = await applyVulnologyGateToConfirm(
+      { id: findingId, job_id: "job-maker" },
+      {
+        review: [
+          {
+            node_id: "fact-a",
+            finding_id: findingId,
+            source_job_id: "job-review-a",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "rev-2",
+            vulnology: syntheticReqWithSource,
+          },
+          {
+            node_id: "fact-b",
+            finding_id: findingId,
+            source_job_id: "job-review-b",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "rev-2",
+          },
+        ],
+        test: [],
+      },
+      gate,
+      strategy,
+      {
+        enabled: true,
+        enforce: true,
+        subjectRevision: "rev-2",
+        originJobId: "job-maker",
+        resolveAuthoritativeDigests: async (binding) => {
+          resolvedBindings.push(binding);
+          return perJobAuthoritative[binding.sourceJobId] ?? [];
+        },
+        client: {
+          async verify() {
+            return {
+              verdict: "proved",
+              rule: "synthetic.bounds.check",
+              reportable: true,
+              lifted_parents: [],
+              failed_gates: [],
+              axioms: ["propext"],
+              verified_sources: [{ path: "synthetic/sample.txt", sha256: sha, start_byte: 0, end_byte: 16, byte_count: 16 }],
+              elapsed_ms: 1.0,
+            };
+          },
+        },
+      },
+    );
+    assert.deepEqual(resolvedBindings, [
+      { findingId, factId: "fact-a", sourceJobId: "job-review-a", subjectRevision: "rev-2" },
+    ]);
+    assert.equal(audit.status, "deduction_only");
+    assert.equal(audit.deduction_proved, true);
+    assert.equal(audit.independent_evidence_bound, true);
+    assert.equal(audit.sources_anchored, true);
+    assert.equal(audit.artifact_anchored, false);
+    assert.equal(audit.formal_verified, false);
+    assert.ok(audit.failed_gates.includes("Vulnology.authoritative_anchor_unavailable"));
+    assert.equal(strategy.ok, false);
+  }
+
+  // 1f. Platform CAS resolver binds strictly to exact factId, sourceJobId, findingId, subjectRevision, and non-null sa.finding_id
   {
     const projectUuid = "00000000-0000-4000-8000-000000000001";
+    const factUuid = "00000000-0000-4000-8000-000000000009";
     const reviewJobUuid = "00000000-0000-4000-8000-000000000002";
     let capturedSql = "";
     let capturedParams: unknown[] = [];
@@ -937,16 +1012,39 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
       capturedParams = values;
       return [{ content_sha256: sha.toUpperCase() }, { content_sha256: "not-a-sha" }];
     };
-    const digests = await resolveAuthoritativeVulnologyDigests(mockTx, projectUuid, findingId, {
-      review: [{ source_job_id: reviewJobUuid }],
-      test: [],
+    const digests = await resolveAuthoritativeVulnologyDigests(mockTx, projectUuid, {
+      findingId,
+      factId: factUuid,
+      sourceJobId: reviewJobUuid,
+      subjectRevision: "rev-2",
     });
+    assert.match(capturedSql, /FROM canvas_nodes n/);
     assert.match(capturedSql, /job_shared_asset_versions/);
+    assert.match(capturedSql, /n\.id = \?::uuid/);
+    assert.match(capturedSql, /n\.job_id = \?::uuid/);
+    assert.match(capturedSql, /subject_revision/);
+    assert.match(capturedSql, /sa\.finding_id = \?::uuid/);
+    assert.doesNotMatch(capturedSql, /sa\.finding_id IS NULL/);
     assert.match(capturedSql, /sa\.status = 'active'/);
-    assert.deepEqual(capturedParams, [projectUuid, findingId, [reviewJobUuid]]);
+    assert.deepEqual(capturedParams, [factUuid, reviewJobUuid, projectUuid, findingId, "rev-2", projectUuid, findingId]);
     assert.deepEqual(digests, [sha]);
+    // Missing subjectRevision or non-UUID ids must fail closed to []
     assert.deepEqual(
-      await resolveAuthoritativeVulnologyDigests(mockTx, "non-uuid", findingId, { review: [], test: [] }),
+      await resolveAuthoritativeVulnologyDigests(mockTx, projectUuid, {
+        findingId,
+        factId: factUuid,
+        sourceJobId: reviewJobUuid,
+        subjectRevision: null,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      await resolveAuthoritativeVulnologyDigests(mockTx, "non-uuid", {
+        findingId,
+        factId: factUuid,
+        sourceJobId: reviewJobUuid,
+        subjectRevision: "rev-2",
+      }),
       [],
     );
   }

@@ -69,6 +69,13 @@ export type VulnologyGateOptions = {
   qualifiedFactIds?: readonly string[];
   /** 仅由平台基于同项目/同 Finding CAS 冻结记录解析的权威 SHA-256 清单，严禁混入提交方自报 JSON。 */
   authoritativeFrozenDigests?: readonly string[];
+  /** 按最终选定的唯一独立 Fact（factId、sourceJobId、findingId、subjectRevision）延迟解析平台权威冻结附件 SHA-256。 */
+  resolveAuthoritativeDigests?: (binding: {
+    findingId: string;
+    factId: string;
+    sourceJobId: string;
+    subjectRevision: string | null;
+  }) => Promise<readonly string[]>;
   bin?: string;
   baseDir?: string;
   oleanDir?: string;
@@ -88,6 +95,7 @@ type ResolvedVulnologyCandidate = {
   request_source: VulnologyRequestSource;
   independent_evidence_bound: boolean;
   source_fact_id: string | null;
+  source_job_id: string | null;
   subject_revision: string | null;
   provenance_rejection: ProvenanceRejection | null;
 };
@@ -143,41 +151,63 @@ function normalizeAuthoritativeDigests(digests: readonly string[] | undefined): 
 }
 
 /**
- * 仅从平台 CAS 冻结表（`job_shared_asset_versions` + `shared_asset_versions` + `shared_assets`）
- * 读取当前项目、当前 Finding 与独立复核 Job 绑定的活跃附件 SHA-256，不读取提交方自报 JSON。
+ * 仅按最终采纳的单个独立 Fact（`factId`、`sourceJobId`、`findingId`、`subjectRevision`）
+ * 从平台 CAS 冻结表解析活跃附件 SHA-256；绝不跨其他未采纳 Fact/Job 合并摘要，也不放宽 `sa.finding_id IS NULL`。
  */
 export async function resolveAuthoritativeVulnologyDigests(
   tx: unknown,
   projectId: string | null | undefined,
-  findingId: string | null | undefined,
-  evidence: { review: Array<Record<string, unknown>>; test: Array<Record<string, unknown>> },
+  binding: {
+    findingId: string;
+    factId: string;
+    sourceJobId: string;
+    subjectRevision: string | null;
+  },
 ): Promise<string[]> {
   if (typeof tx !== "function") return [];
   const pid = nonEmptyText(projectId);
-  const fid = nonEmptyText(findingId);
-  if (!UUID_RE.test(pid) || !UUID_RE.test(fid)) return [];
-  const jobIds = Array.from(
-    new Set(
-      [...evidence.review, ...evidence.test]
-        .map((row) => nonEmptyText(row.source_job_id) || nonEmptyText(row.job_id))
-        .filter((id) => UUID_RE.test(id)),
-    ),
-  );
-  if (jobIds.length === 0) return [];
+  const fid = nonEmptyText(binding.findingId);
+  const factId = nonEmptyText(binding.factId);
+  const sourceJobId = nonEmptyText(binding.sourceJobId);
+  const revision = nonEmptyText(binding.subjectRevision);
+  if (
+    !UUID_RE.test(pid) ||
+    !UUID_RE.test(fid) ||
+    !UUID_RE.test(factId) ||
+    !UUID_RE.test(sourceJobId) ||
+    !revision
+  ) {
+    return [];
+  }
   const sqlTag = tx as (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
   const rows = await sqlTag`
     SELECT DISTINCT jsv.content_sha256
-    FROM job_shared_asset_versions jsv
+    FROM canvas_nodes n
+    JOIN jobs j ON j.id = n.job_id
+    JOIN job_shared_asset_versions jsv ON jsv.job_id = n.job_id
     JOIN shared_asset_versions sav ON sav.id = jsv.version_id
     JOIN shared_assets sa ON sa.id = sav.asset_id
-    WHERE sa.project_id = ${pid}::uuid
-      AND (sa.finding_id IS NULL OR sa.finding_id = ${fid}::uuid)
-      AND sa.status = 'active'
-      AND jsv.job_id = ANY(${jobIds}::uuid[])`;
+    WHERE n.id = ${factId}::uuid
+      AND n.node_type = 'fact'
+      AND n.job_id = ${sourceJobId}::uuid
+      AND j.project_id = ${pid}::uuid
+      AND j.status = 'succeeded'
+      AND n.body_json->'verification'->>'finding_id' = ${fid}
+      AND n.body_json->'verification'->>'subject_revision' = ${revision}
+      AND sa.project_id = ${pid}::uuid
+      AND sa.finding_id = ${fid}::uuid
+      AND sa.status = 'active'`;
   if (!Array.isArray(rows)) return [];
   return rows
     .map((r) => (isObject(r) ? extractHexSha256(r.content_sha256) : null))
     .filter((h): h is string => h !== null);
+}
+
+export function createAuthoritativeVulnologyDigestResolver(
+  tx: unknown,
+  projectId: string | null | undefined,
+): NonNullable<VulnologyGateOptions["resolveAuthoritativeDigests"]> {
+  return (binding) => resolveAuthoritativeVulnologyDigests(tx, projectId, binding);
 }
 
 /** 按共享严格有界契约解析单个显式提交的 vulnology 请求对象；不伪造缺失前提。 */
@@ -274,6 +304,7 @@ export function resolveVulnologyCandidate(
       request_source: "independent_fact",
       independent_evidence_bound: true,
       source_fact_id: factId,
+      source_job_id: rowJobId || null,
       subject_revision: rowRevision || expectedRevision || null,
       provenance_rejection: null,
     };
@@ -285,6 +316,7 @@ export function resolveVulnologyCandidate(
       request_source: "none",
       independent_evidence_bound: false,
       source_fact_id: rejectionState.first.source_fact_id,
+      source_job_id: null,
       subject_revision: expectedRevision || null,
       provenance_rejection: rejectionState.first,
     };
@@ -299,6 +331,7 @@ export function resolveVulnologyCandidate(
         request_source: "maker_finding_candidate",
         independent_evidence_bound: false,
         source_fact_id: null,
+        source_job_id: null,
         subject_revision: expectedRevision || null,
         provenance_rejection: null,
       };
@@ -310,6 +343,7 @@ export function resolveVulnologyCandidate(
     request_source: "none",
     independent_evidence_bound: false,
     source_fact_id: null,
+    source_job_id: null,
     subject_revision: expectedRevision || null,
     provenance_rejection: null,
   };
@@ -566,7 +600,21 @@ export async function evaluateVulnologyGate(
     const independentBound = candidate.independent_evidence_bound;
     const verifiedSources = Array.isArray(resp.verified_sources) ? resp.verified_sources : [];
     const sourcesAnchored = verifiedSources.length > 0;
-    const authoritativeDigests = normalizeAuthoritativeDigests(opts.authoritativeFrozenDigests);
+    let resolvedAuthoritative: readonly string[] | undefined = opts.authoritativeFrozenDigests;
+    if (opts.resolveAuthoritativeDigests) {
+      const findingIdStr = nonEmptyText(finding.id);
+      if (independentBound && findingIdStr && candidate.source_fact_id && candidate.source_job_id) {
+        resolvedAuthoritative = await opts.resolveAuthoritativeDigests({
+          findingId: findingIdStr,
+          factId: candidate.source_fact_id,
+          sourceJobId: candidate.source_job_id,
+          subjectRevision: candidate.subject_revision,
+        });
+      } else {
+        resolvedAuthoritative = [];
+      }
+    }
+    const authoritativeDigests = normalizeAuthoritativeDigests(resolvedAuthoritative);
     const hasAuthoritativeList = authoritativeDigests.size > 0;
     const artifactAnchored =
       sourcesAnchored &&
