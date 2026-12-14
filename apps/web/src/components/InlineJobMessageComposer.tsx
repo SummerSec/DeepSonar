@@ -4,6 +4,8 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, type CanvasHumanMessage, type CreateCanvasHumanMessage } from "../api";
 import { createClientUuid } from "../client-uuid";
 import {
+  ACTIVE_ATTEMPT_JOB_STATUSES,
+  formatHumanMessageSubmitFeedback,
   HUMAN_MESSAGE_ACTIVE_STATUSES,
   HUMAN_MESSAGE_MAX_LENGTH,
   humanMessageAssetKey,
@@ -157,11 +159,13 @@ export function InlineJobMessageComposer({
       setFiles([]);
       setFeedback({
         tone: "ok",
-        text: isWaitingHuman
-          ? "回复已记录，平台正在核验恢复条件并重新排队（不代表 Agent 已确认）。"
-          : created.canvas_paused
-            ? "已写入 Hub 队列，但当前任务处于暂停状态，解除暂停（点击顶栏「开始」）后才会唤醒执行。"
-            : "已写入消息账本并进入注入队列（已注入不代表 Agent 已确认）。",
+        text: formatHumanMessageSubmitFeedback({
+          targetKind: isWaitingHuman ? "request" : target.kind,
+          targetLabel: displayTarget,
+          status: normalized.status,
+          canvasPaused: Boolean(created.canvas_paused),
+          hasActiveAttempt: Boolean(jobStatus && ACTIVE_ATTEMPT_JOB_STATUSES.has(jobStatus)),
+        }),
       });
       onSent?.(normalized);
     } catch (cause) {

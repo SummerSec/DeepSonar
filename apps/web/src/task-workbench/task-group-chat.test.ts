@@ -231,8 +231,9 @@ test("group chat timeline cards disable flex-shrink so overflow:hidden never col
   assert.match(groupChatSource, /ds-chat-rail-selection/);
   assert.match(groupChatSource, /ds-chat-member-status/);
   assert.match(groupChatSource, /handoffEndedMemberToHub/);
-  assert.match(groupChatSource, /当前任务处于暂停状态/);
+  assert.match(groupChatSource, /formatHumanMessageSubmitFeedback/);
 
   const composerSource = readFileSync(new URL("../components/InlineJobMessageComposer.tsx", import.meta.url), "utf8");
   assert.match(composerSource, /带此成员上下文转交 Hub/);
+  assert.match(composerSource, /formatHumanMessageSubmitFeedback/);
 });

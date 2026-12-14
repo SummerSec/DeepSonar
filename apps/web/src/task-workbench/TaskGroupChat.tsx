@@ -18,7 +18,12 @@ import {
   SmoothCollapse,
   type SemanticTone,
 } from "../components/interactions/ActionPrimitives";
-import { HUMAN_MESSAGE_MAX_LENGTH, humanMessageAssetKey } from "../human-messages";
+import {
+  ACTIVE_ATTEMPT_JOB_STATUSES,
+  formatHumanMessageSubmitFeedback,
+  HUMAN_MESSAGE_MAX_LENGTH,
+  humanMessageAssetKey,
+} from "../human-messages";
 import { LiveStream } from "../LiveStream";
 import { STATUS_COLOR } from "../semantics";
 import { STATUS_LABEL } from "../ui";
@@ -249,16 +254,25 @@ export function TaskGroupChat({
         body: mention.body,
         attachment_version_ids: versionIds,
       });
-      setMessages((prev) => [...prev, { ...created, status: created.status ?? created.delivery_status ?? "planned", attachments: created.attachments ?? [] }]);
+      const normalizedStatus = created.status ?? created.delivery_status ?? "planned";
+      setMessages((prev) => [...prev, { ...created, status: normalizedStatus, attachments: created.attachments ?? [] }]);
       setDraft("");
       setFiles([]);
+      const targetJobHasActiveAttempt = Boolean(
+        (created.target_job_id
+          && jobs.some((job) => job.id === created.target_job_id && ACTIVE_ATTEMPT_JOB_STATUSES.has(job.status)))
+        || (resolvedTarget.kind === "hub" && hubMembers.some((member) => ACTIVE_ATTEMPT_JOB_STATUSES.has(member.status)))
+        || (resolvedTarget.kind === "job" && members.some((member) => member.nodeId === resolvedTarget.node_id && ACTIVE_ATTEMPT_JOB_STATUSES.has(member.status))),
+      );
       setFeedback({
         tone: "ok",
-        text: resolvedTarget.kind === "hub"
-          ? created.canvas_paused || executionPaused
-            ? "已写入 Hub 队列，但当前任务处于暂停状态，解除暂停（点击顶栏「开始」）后才会唤醒执行。"
-            : "已发送至 Hub（若当前无活跃 Hub，系统将自动唤醒；已注入不代表 Agent 已确认）。"
-          : `已写入 ${mention.mentionToken ?? "目标成员"} 的投递账本（已注入不代表 Agent 已确认）。`,
+        text: formatHumanMessageSubmitFeedback({
+          targetKind: resolvedTarget.kind,
+          targetLabel: mention.mentionToken ?? "目标成员",
+          status: normalizedStatus,
+          canvasPaused: Boolean(created.canvas_paused || executionPaused),
+          hasActiveAttempt: targetJobHasActiveAttempt,
+        }),
       });
       onMessageCreated?.();
       void refreshFeed();
