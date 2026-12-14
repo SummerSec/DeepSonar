@@ -737,8 +737,8 @@ if (!testDatabaseUrl) {
         INSERT INTO canvases (id, project_id, title)
         VALUES (${bulkCanvasId}, ${projectB}, 'Bulk Window Canvas')`;
       const [bulkJob] = await sql`
-        INSERT INTO jobs (project_id, canvas_id, type, status)
-        VALUES (${projectB}, ${bulkCanvasId}, 'audit', 'running')
+        INSERT INTO jobs (project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${projectB}, ${bulkCanvasId}, 'audit', 'running', ${sql.json({ name: "audit", role_kind: "role", network_policy: { allow_egress: true } })})
         RETURNING id`;
       const [bulkAttempt] = await sql`
         INSERT INTO job_attempts (job_id, attempt_no, status)
