@@ -298,9 +298,9 @@ if (!testDatabaseUrl) {
       await sql`INSERT INTO projects (id, name) VALUES (${p29ProjectId}, 'research-history-p29')`;
       await sql`
         INSERT INTO canvases (id, project_id, title, target_json) VALUES
-          (${canvasHist1}, ${p29ProjectId}, 'historical task 1', ${sql.json({})}),
-          (${canvasHist2}, ${p29ProjectId}, 'historical task 2', ${sql.json({})}),
-          (${canvasNew}, ${p29ProjectId}, 'new cross-task audit', ${sql.json({})})`;
+          (${canvasHist1}, ${p29ProjectId}, 'historical task 1', ${sql.json({ network_policy: { allow_egress: false } })}),
+          (${canvasHist2}, ${p29ProjectId}, 'historical task 2', ${sql.json({ network_policy: { allow_egress: false } })}),
+          (${canvasNew}, ${p29ProjectId}, 'new cross-task audit', ${sql.json({ network_policy: { allow_egress: false } })})`;
       await sql`
         INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json) VALUES
           (${canvasHist1}, 'root', 'root', 'analysis_complete', ${sql.json({})}),
@@ -317,6 +317,10 @@ if (!testDatabaseUrl) {
             'high', 'src/auth/login.ts:42', 'login handler concatenates username input into sql query', 'injection', 'confirmed', ${"2026-09-01T00:00:00.000Z"}),
           (${histBId}, ${p29ProjectId}, ${jobHist2}, 'fp-p29-hist-b', 'SQL injection in login query',
             'medium', 'src/auth/login.ts:42', 'login handler concatenates username input directly', 'injection', 'confirmed', ${"2026-09-02T00:00:00.000Z"})`;
+      await sql`
+        INSERT INTO finding_verification_rounds (finding_id, attempt, status, final_outcome, finished_at) VALUES
+          (${histAId}, 1, 'confirmed', 'confirmed', now()),
+          (${histBId}, 1, 'confirmed', 'confirmed', now())`;
       // 模拟历史阶段各自已成组的两个相似单成员组（不得被后续增量或常规报告重跑默认合并/改写）。
       await sql`
         INSERT INTO finding_dedupe_clusters (id, project_id, canvas_id, canonical_finding_id) VALUES
@@ -392,6 +396,11 @@ if (!testDatabaseUrl) {
             'medium', 'src/auth/login.ts:185', 'password reset handler allows unlimited attempts without lockout', 'auth', 'confirmed', ${"2026-09-12T00:01:00.000Z"}),
           (${newSameFileDiffId}, ${p29ProjectId}, ${jobNew}, 'fp-p29-samefile-diff', 'Predictable CSRF nonce in cookie store',
             'low', 'src/auth/login.ts:42', 'static seed reused across sessions', 'injection', 'confirmed', ${"2026-09-12T00:02:00.000Z"})`;
+      await sql`
+        INSERT INTO finding_verification_rounds (finding_id, attempt, status, final_outcome, finished_at) VALUES
+          (${newCrossDupId}, 1, 'confirmed', 'confirmed', now()),
+          (${newSimilarDiffId}, 1, 'confirmed', 'confirmed', now()),
+          (${newSameFileDiffId}, 1, 'confirmed', 'confirmed', now())`;
 
       const incRun = await research.runFindingResearch(sql, {
         canvasId: canvasNew,
