@@ -155,7 +155,7 @@ test("terminal run events settle unclosed tool calls as incomplete instead of sp
 
 test("Pi conversation stream renders live tool progress, human messages with honest delivery status, and broadcast cards", () => {
   const blocks = recordsToStreamBlocks([
-    { type: "message.user", attempt_id: "att-1", seq: 1, source: "human", sender: "人工", messageId: "m-1", text: "请重点看鉴权绕过" },
+    { type: "message.user", attempt_id: "att-1", seq: 1, source: "human", sender: "人工", messageId: "m-1", text: "请重点看鉴权绕过（凭据=[REDACTED]）" },
     { type: "tool.call.started", attempt_id: "att-1", seq: 2, callId: "c-bash", toolName: "bash", action: "bash rg -n auth", input: { command: "rg -n auth" } },
     { type: "tool.call.progress", attempt_id: "att-1", seq: 3, callId: "c-bash", toolName: "bash", content: "src/auth.ts:12: bypass" },
     { type: "message.user", attempt_id: "att-1", seq: 4, source: "broadcast", sender: "recon", title: "新发现接口", text: "{\"path\":\"/admin\"}" },
@@ -193,6 +193,7 @@ test("Pi conversation stream renders live tool progress, human messages with hon
   assert.match(html, /\$ rg -n auth/);
   assert.match(html, /src\/auth\.ts:12: bypass/);
   assert.match(html, /请重点看鉴权绕过/);
+  assert.match(html, /\[REDACTED\]/);
   assert.match(html, /已注入会话，等待 Agent 确认/);
   assert.match(html, /协同广播 · recon/);
   assert.match(html, /pi · audit/);

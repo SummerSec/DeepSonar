@@ -81,6 +81,21 @@ export function clearJobEvidenceSecrets(jobId: string): void {
   jobEvidenceSecrets.delete(jobId);
 }
 
+/** Redact registered Job secrets without stripping newlines (for pre-parse / pre-slice text). */
+export function redactJobEvidenceValue<T>(jobId: string, value: T): T {
+  return redactEvidenceValue(value, exactSecrets(jobId)) as T;
+}
+
+/** Produce the single redacted and control-char-scrubbed event shared by persistence and live stream projection. */
+export function sanitizeNormalizedEvidenceEvent(
+  jobId: string,
+  event: Record<string, unknown>,
+): Record<string, unknown> {
+  return scrubEvidenceControlChars(
+    redactEvidenceValue(event, exactSecrets(jobId)),
+  ) as Record<string, unknown>;
+}
+
 export interface EvidenceFileMeta {
   name: string;
   path: string;
@@ -195,10 +210,15 @@ export class JobEvidenceWriter {
   /** Resolve only after this event's line is persisted. Stream publication
    * uses the promise as its cursor visibility gate. */
   appendNormalized(event: Record<string, unknown>): Promise<number> {
+    return this.appendNormalizedPersisted(event).then((entry) => entry.seq);
+  }
+
+  /** Persist one normalized frame and resolve with both its monotonic seq and the sanitized event written to disk. */
+  appendNormalizedPersisted(
+    event: Record<string, unknown>,
+  ): Promise<{ seq: number; event: Record<string, unknown> }> {
     const seq = ++this.sequence;
-    const safeEvent = scrubEvidenceControlChars(
-      redactEvidenceValue(event, exactSecrets(this.jobId)),
-    ) as Record<string, unknown>;
+    const safeEvent = sanitizeNormalizedEvidenceEvent(this.jobId, event);
     const line = JSON.stringify({ ...safeEvent, at: Date.now(), attempt_id: this.safeAttemptId, seq }) + "\n";
     this.pending += 1;
     this.queue = this.queue.then(async () => {
@@ -210,7 +230,7 @@ export class JobEvidenceWriter {
         this.pending -= 1;
       }
     });
-    return this.queue.then(() => seq);
+    return this.queue.then(() => ({ seq, event: safeEvent }));
   }
 
   get attemptId(): string {
