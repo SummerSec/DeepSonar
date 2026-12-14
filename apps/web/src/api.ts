@@ -1950,8 +1950,16 @@ export interface ProjectReportAggregation {
   tasks: ProjectReportTaskGroup[];
 }
 
-async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(`/api${path}`, { headers: authHeaders(), ...(signal ? { signal } : {}) });
+async function get<T>(
+  path: string,
+  signalOrOpts?: AbortSignal | { signal?: AbortSignal; cache?: RequestCache },
+): Promise<T> {
+  const opts = signalOrOpts && "aborted" in signalOrOpts ? { signal: signalOrOpts } : signalOrOpts;
+  const res = await fetch(`/api${path}`, {
+    headers: authHeaders(),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+    ...(opts?.cache ? { cache: opts.cache } : {}),
+  });
   if (!res.ok) {
     let detail = "";
     try {
@@ -2490,10 +2498,12 @@ export const api = {
   canvasBroadcasts: (canvasId: string, limit = 500) =>
     get<CanvasBroadcastPage>(
       `/canvases/${canvasId}/broadcasts${qs({ limit: String(Math.min(1_000, Math.max(1, Math.trunc(limit)))) })}`,
+      { cache: "no-store" },
     ),
   canvasMessages: async (canvasId: string, limit = 100) => {
     const page = await get<Omit<CanvasHumanMessagePage, "items"> & { items: CanvasHumanMessageWire[] }>(
       `/canvases/${canvasId}/messages${qs({ limit: String(Math.min(500, Math.max(1, Math.trunc(limit)))) })}`,
+      { cache: "no-store" },
     );
     return {
       ...page,
