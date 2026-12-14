@@ -1,0 +1,1063 @@
+/* ==========================================================================
+   全站状态语义层级、统一按钮变体、#1611 Agent 对话流升级与动效样式
+   全部颜色基于 styles.css 的双主题 CSS 令牌，严禁硬编码脱离主题的背景色。
+   ========================================================================== */
+
+/* 1. 语义状态胶囊（任务工作台顶栏、核心计数与全站高关注状态） */
+.ds-sem-chip {
+  --chip-color: var(--text-muted);
+  --chip-bg: var(--surface-control);
+  --chip-border: var(--line);
+  --chip-value: var(--text-strong);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 999px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  padding: 2px 9px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--chip-value);
+  transition: background-color 140ms var(--ease-decel), border-color 140ms var(--ease-decel), transform 100ms var(--ease-snap);
+}
+.ds-sem-chip.is-compact {
+  padding: 1.5px 8px;
+  font-size: 10px;
+}
+.ds-sem-chip.is-interactive {
+  cursor: pointer;
+}
+.ds-sem-chip.is-interactive:hover {
+  border-color: color-mix(in srgb, var(--chip-color) 52%, var(--line-strong));
+  background: color-mix(in srgb, var(--chip-color) 16%, var(--surface-control));
+}
+.ds-sem-chip.is-interactive:active {
+  transform: scale(0.98);
+}
+.ds-sem-chip.is-interactive:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ds-sem-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--chip-color);
+}
+.ds-sem-chip-label {
+  color: var(--text-muted);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.ds-sem-chip-value {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ds-sem-chip[data-tone="running"] {
+  --chip-color: var(--badge-running);
+  --chip-bg: color-mix(in srgb, var(--badge-running) 14%, transparent);
+  --chip-border: color-mix(in srgb, var(--badge-running) 36%, var(--line));
+  --chip-value: var(--badge-running);
+}
+.ds-sem-chip[data-tone="success"] {
+  --chip-color: var(--badge-success);
+  --chip-bg: color-mix(in srgb, var(--badge-success) 13%, transparent);
+  --chip-border: color-mix(in srgb, var(--badge-success) 36%, var(--line));
+  --chip-value: var(--badge-success);
+}
+.ds-sem-chip[data-tone="warn"] {
+  --chip-color: var(--badge-warn);
+  --chip-bg: color-mix(in srgb, var(--badge-warn) 14%, transparent);
+  --chip-border: color-mix(in srgb, var(--badge-warn) 40%, var(--line));
+  --chip-value: var(--badge-warn);
+}
+.ds-sem-chip[data-tone="danger"] {
+  --chip-color: var(--badge-failed);
+  --chip-bg: color-mix(in srgb, var(--badge-failed) 14%, transparent);
+  --chip-border: color-mix(in srgb, var(--badge-failed) 40%, var(--line));
+  --chip-value: var(--badge-failed);
+}
+.ds-sem-chip[data-tone="neutral"] {
+  --chip-color: var(--badge-pending);
+  --chip-bg: var(--surface-control);
+  --chip-border: var(--line);
+  --chip-value: var(--text-muted);
+}
+
+html[data-color-scheme="light"] .ds-sem-chip[data-tone="running"] {
+  --chip-bg: color-mix(in srgb, #0284c7 9%, #ffffff);
+  --chip-border: color-mix(in srgb, #0284c7 26%, transparent);
+}
+html[data-color-scheme="light"] .ds-sem-chip[data-tone="success"] {
+  --chip-bg: color-mix(in srgb, #0d9488 9%, #ffffff);
+  --chip-border: color-mix(in srgb, #0f766e 26%, transparent);
+}
+html[data-color-scheme="light"] .ds-sem-chip[data-tone="warn"] {
+  --chip-bg: color-mix(in srgb, #f59e0b 6%, #ffffff);
+  --chip-border: color-mix(in srgb, #d97706 28%, transparent);
+}
+html[data-color-scheme="light"] .ds-sem-chip[data-tone="danger"] {
+  --chip-bg: color-mix(in srgb, #e11d48 7%, #ffffff);
+  --chip-border: color-mix(in srgb, #be123c 26%, transparent);
+}
+html[data-color-scheme="light"] .ds-sem-chip[data-tone="neutral"] {
+  --chip-bg: #f0f5fc;
+  --chip-border: rgba(15, 39, 74, .11);
+}
+
+/* 协议等次要元信息标签：降权为柔和中性，不抢核心状态的焦点 */
+.ds-protocol-chip {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 999px;
+  border: 1px dashed var(--line);
+  background: var(--surface-tint);
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+/* 红框 2：工作台顶栏指标下钻条 */
+.ds-header-metrics-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+}
+.ds-header-metrics-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--line);
+  flex-shrink: 0;
+}
+
+/* 2. 统一语义动作按钮（吸收 affectui/button 变体与微按压） */
+.ds-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-control);
+  color: var(--text-strong);
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background-color 140ms var(--ease-decel), border-color 140ms var(--ease-decel), color 140ms var(--ease-decel), transform 100ms var(--ease-snap), opacity 120ms ease;
+}
+.ds-action-btn[data-size="xs"] {
+  min-height: 26px;
+  padding: 3px 9px;
+  font-size: 11px;
+}
+.ds-action-btn[data-size="sm"] {
+  min-height: 30px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+.ds-action-btn[data-size="md"] {
+  min-height: 36px;
+  padding: 7px 15px;
+  font-size: 13px;
+}
+.ds-action-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.ds-action-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.ds-action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ds-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+.ds-action-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ds-action-btn[data-variant="primary"] {
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.ds-action-btn[data-variant="primary"]:hover:not(:disabled) {
+  background: var(--accent-bright);
+  border-color: var(--accent-bright);
+}
+html[data-color-scheme="light"] .ds-action-btn[data-variant="primary"] {
+  background: var(--accent-deep);
+  border-color: var(--accent-deep);
+  color: #ffffff;
+}
+html[data-color-scheme="light"] .ds-action-btn[data-variant="primary"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-deep) 88%, #000000);
+}
+
+.ds-action-btn[data-variant="secondary"] {
+  border-color: var(--line-strong);
+  background: var(--surface-control);
+  color: var(--text-strong);
+}
+
+.ds-action-btn[data-variant="ghost"] {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+.ds-action-btn[data-variant="ghost"]:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+}
+
+.ds-action-btn[data-variant="success"] {
+  border-color: color-mix(in srgb, var(--badge-success) 44%, var(--line));
+  background: color-mix(in srgb, var(--badge-success) 14%, transparent);
+  color: var(--badge-success);
+}
+.ds-action-btn[data-variant="success"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--badge-success) 68%, var(--line));
+  background: color-mix(in srgb, var(--badge-success) 22%, transparent);
+}
+html[data-color-scheme="light"] .ds-action-btn[data-variant="success"] {
+  border-color: color-mix(in srgb, #059669 30%, transparent);
+  background: color-mix(in srgb, #10b981 10%, #ffffff);
+}
+html[data-color-scheme="light"] .ds-action-btn[data-variant="success"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, #059669 48%, transparent);
+  background: color-mix(in srgb, #10b981 16%, #ffffff);
+}
+
+.ds-action-btn[data-variant="warn"] {
+  border-color: color-mix(in srgb, var(--badge-warn) 46%, var(--line));
+  background: color-mix(in srgb, var(--badge-warn) 15%, transparent);
+  color: var(--badge-warn);
+}
+.ds-action-btn[data-variant="warn"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--badge-warn) 72%, var(--line));
+  background: color-mix(in srgb, var(--badge-warn) 23%, transparent);
+}
+html[data-color-scheme="light"] .ds-action-btn[data-variant="warn"] {
+  border-color: color-mix(in srgb, #d97706 32%, transparent);
+  background: color-mix(in srgb, #f59e0b 6%, #ffffff);
+}
+html[data-color-scheme="light"] .ds-action-btn[data-variant="warn"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, #d97706 50%, transparent);
+  background: color-mix(in srgb, #f59e0b 12%, #ffffff);
+}
+
+.ds-action-btn[data-variant="danger"] {
+  border-color: color-mix(in srgb, var(--badge-failed) 44%, var(--line));
+  background: color-mix(in srgb, var(--badge-failed) 13%, transparent);
+  color: var(--badge-failed);
+}
+.ds-action-btn[data-variant="danger"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--badge-failed) 68%, var(--line));
+  background: color-mix(in srgb, var(--badge-failed) 21%, transparent);
+}
+html[data-color-scheme="light"] .ds-action-btn[data-variant="danger"] {
+  border-color: color-mix(in srgb, #dc2626 30%, transparent);
+  background: color-mix(in srgb, #ef4444 9%, #ffffff);
+}
+html[data-color-scheme="light"] .ds-action-btn[data-variant="danger"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, #dc2626 48%, transparent);
+  background: color-mix(in srgb, #ef4444 15%, #ffffff);
+}
+
+/* 3. 共享布局滑块承托层（项目分区、Job 详情分页、筛选条） */
+.ds-sliding-tab-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--surface-selected);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* 4. 任务动作卡（TaskActionCard）语义左边框与优先级区分 */
+.task-action-card[data-tone="warn"] {
+  border-left: 3px solid var(--badge-warn);
+  background: color-mix(in srgb, var(--badge-warn) 6%, var(--surface-control));
+}
+.task-action-card[data-tone="danger"] {
+  border-left: 3px solid var(--badge-failed);
+  background: color-mix(in srgb, var(--badge-failed) 6%, var(--surface-control));
+}
+.task-action-card[data-tone="running"] {
+  border-left: 3px solid var(--badge-running);
+  background: color-mix(in srgb, var(--badge-running) 5%, var(--surface-control));
+}
+.task-action-card[data-tone="neutral"] {
+  border-left: 3px solid var(--line-strong);
+}
+
+/* 5. 任务列表卡片动作分区（主控组 vs 维护/危险组） */
+.ds-task-card-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.ds-task-card-ops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.ds-task-card-sep {
+  width: 1px;
+  height: 14px;
+  margin-inline: 2px;
+  background: var(--line);
+}
+
+/* 6. 工作台「更多」菜单危险分组分隔线 */
+.ds-menu-divider {
+  margin: 4px 0;
+  height: 1px;
+  background: var(--line);
+}
+
+/* 7. AI Agent 阶段状态胶囊（affectui/thinking-loader 风格） */
+.ds-thinking-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--badge-running) 34%, var(--line));
+  background: color-mix(in srgb, var(--badge-running) 10%, var(--panel));
+  padding: 2px 9px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--badge-running);
+}
+.ds-thinking-pill.is-compact {
+  padding: 1px 7px;
+  font-size: 10px;
+}
+.ds-thinking-pill.is-done {
+  border-color: color-mix(in srgb, var(--badge-success) 34%, var(--line));
+  background: color-mix(in srgb, var(--badge-success) 10%, var(--panel));
+  color: var(--badge-success);
+}
+.ds-thinking-pill.is-active .ds-thinking-pill-text {
+  background: linear-gradient(
+    90deg,
+    var(--badge-running) 0%,
+    var(--text-strong) 45%,
+    var(--badge-running) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ds-shimmer-text 1.8s linear infinite;
+}
+@keyframes ds-shimmer-text {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
+/* 8. #1611 工具调用卡片结构化分节与超长渐隐（affectui/tool-call-card 模式） */
+.ds-tool-duration {
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.ds-tool-duration.is-running {
+  border-color: color-mix(in srgb, var(--badge-running) 40%, var(--line));
+  color: var(--badge-running);
+}
+.ds-tool-sections {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.ds-tool-section {
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  overflow: hidden;
+}
+.ds-tool-section.is-error {
+  border-color: color-mix(in srgb, var(--badge-failed) 44%, var(--line));
+}
+.ds-tool-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-tint);
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.ds-tool-section.is-error .ds-tool-section-head {
+  color: var(--badge-failed);
+}
+.ds-tool-code-wrap {
+  position: relative;
+}
+.ds-tool-code-wrap.is-capped {
+  max-height: 180px;
+  overflow: hidden;
+}
+.ds-tool-code-wrap.is-capped::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 44px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--panel));
+}
+.ds-tool-code {
+  margin: 0;
+  padding: 7px 9px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+.ds-tool-expand-btn {
+  display: block;
+  width: 100%;
+  border-top: 1px solid var(--line);
+  background: var(--surface-tint);
+  padding: 4px 8px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.ds-tool-expand-btn:hover {
+  background: var(--surface-hover);
+}
+
+/* 9. #1611 单聊与群聊升级：人工气泡 vs Agent 气泡分层（防 flex 压缩与横向溢出） */
+.ds-pi-turn-item,
+.ds-pi-msg,
+.ds-trace-group,
+.ds-reasoning-pill,
+.ds-pi-meta-line {
+  flex-shrink: 0;
+  min-width: 0;
+}
+.ds-pi-msg--human {
+  margin-left: auto;
+  width: fit-content;
+  max-width: min(90%, 680px);
+  border-left-width: 1px;
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  border-radius: 16px 16px 4px 16px;
+}
+.ds-pi-msg--human .ds-pi-msg-head {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+}
+.ds-chat-card--human {
+  align-self: flex-end;
+  width: fit-content;
+  max-width: min(86%, 680px);
+  border-left-width: 1px;
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  border-radius: 16px 16px 4px 16px;
+}
+.ds-chat-card--broadcast,
+.ds-chat-card--milestone,
+.ds-chat-card--intervention {
+  align-self: flex-start;
+  width: min(100%, 820px);
+  border-radius: 14px;
+}
+.ds-chat-card--intervention.is-resolved {
+  opacity: 0.82;
+  border-left-color: var(--line-strong);
+}
+.ds-chat-card-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 升级发送按钮：浅色与深色模式都具有清晰的主操作权重 */
+.ds-pi-composer-send {
+  border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  transition: background-color 140ms var(--ease-decel), transform 100ms var(--ease-snap), opacity 120ms ease;
+}
+.ds-pi-composer-send:hover:not(:disabled) {
+  background: var(--accent-bright);
+}
+.ds-pi-composer-send:active:not(:disabled) {
+  transform: scale(0.98);
+}
+html[data-color-scheme="light"] .ds-pi-composer-send {
+  background: var(--accent-deep);
+  border-color: var(--accent-deep);
+  color: #ffffff;
+}
+html[data-color-scheme="light"] .ds-pi-composer-send:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-deep) 88%, #000000);
+}
+
+/* 10. 深色通透层级 & 浅色明亮表面精修（遵循 UI_DESIGN_SPEC：工具层透出冷色环境光，正文实底清晰） */
+html:not([data-color-scheme="light"]) .task-workbench {
+  background: transparent;
+}
+html:not([data-color-scheme="light"]) .task-workbench-header,
+html:not([data-color-scheme="light"]) .task-workbench-scope {
+  background: color-mix(in srgb, var(--panel) 78%, transparent);
+  box-shadow: inset 0 1px 0 rgba(220, 238, 255, .09), inset 0 0 0 1px var(--line), 0 8px 24px -14px rgba(0, 4, 14, .58);
+}
+html:not([data-color-scheme="light"]):not([data-effect="weak"]) .task-workbench-header,
+html:not([data-color-scheme="light"]):not([data-effect="weak"]) .task-workbench-scope {
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  backdrop-filter: blur(14px) saturate(150%);
+}
+html:not([data-color-scheme="light"]) .task-workbench-content {
+  background: color-mix(in srgb, var(--panel) 90%, var(--bg));
+  box-shadow: inset 0 1px 0 rgba(220, 238, 255, .08), 0 14px 36px -16px rgba(0, 4, 14, .65);
+}
+html:not([data-color-scheme="light"]) .ds-chat-main {
+  background: color-mix(in srgb, var(--bg) 52%, var(--panel));
+}
+html:not([data-color-scheme="light"]) .ds-chat-rail {
+  background: color-mix(in srgb, var(--panel) 84%, transparent);
+}
+html:not([data-color-scheme="light"]) .ds-chat-header,
+html:not([data-color-scheme="light"]) .ds-pi-composer {
+  background: color-mix(in srgb, var(--panel-raised) 82%, transparent);
+  box-shadow: inset 0 1px 0 rgba(220, 238, 255, .06);
+}
+html:not([data-color-scheme="light"]) .ds-chat-card,
+html:not([data-color-scheme="light"]) .ds-trace-group {
+  background: color-mix(in srgb, var(--panel-raised) 80%, transparent);
+  box-shadow: inset 0 1px 0 rgba(220, 238, 255, .055);
+}
+html:not([data-color-scheme="light"]) .ds-chat-card--human,
+html:not([data-color-scheme="light"]) .ds-pi-msg--human {
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel-raised));
+}
+html:not([data-color-scheme="light"]) section[aria-label="人工介入请求"].bg-amber-400\/\[\.06\] {
+  background: linear-gradient(90deg, rgba(245, 158, 11, .12), rgba(245, 158, 11, .05));
+  box-shadow: inset 0 1px 0 rgba(253, 224, 148, .12);
+}
+
+/* 浅色明亮去灰：群聊画布纯白、成员栏浅冰白、卡片清透抬升、人工介入条暖白不发土 */
+html[data-color-scheme="light"] .ds-chat-main {
+  background: #ffffff;
+}
+html[data-color-scheme="light"] .ds-chat-rail {
+  background: #f8fafd;
+}
+html[data-color-scheme="light"] .ds-chat-header,
+html[data-color-scheme="light"] .ds-pi-composer {
+  background: #ffffff;
+}
+html[data-color-scheme="light"] .ds-chat-card,
+html[data-color-scheme="light"] .ds-trace-group {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .035), 0 4px 12px -8px rgba(15, 23, 42, .08);
+}
+html[data-color-scheme="light"] .ds-chat-card--human,
+html[data-color-scheme="light"] .ds-pi-msg--human {
+  background: color-mix(in srgb, #0ea5e9 7%, #ffffff);
+  border-color: color-mix(in srgb, #0284c7 30%, transparent);
+}
+html[data-color-scheme="light"] .ds-chat-card--intervention.is-pending {
+  background: #ffffff;
+  border-color: color-mix(in srgb, #d97706 22%, rgba(15, 39, 74, .09));
+  border-left-color: #d97706;
+}
+html[data-color-scheme="light"] section[aria-label="人工介入请求"].bg-amber-400\/\[\.06\] {
+  background: #ffffff;
+  border-left: 3px solid #d97706;
+  box-shadow: 0 1px 2px rgba(15, 39, 74, .04);
+}
+html[data-color-scheme="light"] section[aria-label="人工介入请求"].bg-white\/\[\.015\] {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 39, 74, .04);
+}
+html[data-color-scheme="light"] .ds-pi-composer-row {
+  background: #f4f8fd;
+}
+html[data-color-scheme="light"] .ds-pi-composer-row:focus-within {
+  background: #ffffff;
+}
+html[data-color-scheme="light"] .task-action-card[data-tone="warn"] {
+  background: #ffffff;
+}
+html[data-color-scheme="light"] .task-action-card[data-tone="danger"] {
+  background: #ffffff;
+}
+html[data-color-scheme="light"] .task-action-card[data-tone="running"] {
+  background: #ffffff;
+}
+
+/* 11. 群聊成员栏折叠与滑块选中层 + 任务顶栏紧凑收起态 */
+.ds-chat-shell.is-rail-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ds-chat-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ds-chat-rail-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  padding: 3px 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-decel), color 140ms var(--ease-decel), border-color 140ms var(--ease-decel);
+}
+.ds-chat-rail-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+  border-color: var(--line-strong);
+}
+.ds-chat-room-btn,
+.ds-chat-member {
+  position: relative;
+  isolation: isolate;
+}
+.ds-chat-room-btn.is-selected,
+.ds-chat-member.is-selected {
+  border-color: transparent;
+  background: transparent;
+}
+.ds-sliding-tab-bg.ds-chat-rail-selection,
+.ds-chat-rail-selection {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--surface-selected);
+  border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--line));
+  z-index: 0;
+  pointer-events: none;
+}
+.ds-chat-room-btn > :not(.ds-chat-rail-selection),
+.ds-chat-member > :not(.ds-chat-rail-selection) {
+  position: relative;
+  z-index: 1;
+}
+.ds-chat-member-status {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 500;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+.ds-chat-member-status[data-tone="running"] {
+  color: var(--badge-running);
+  background: color-mix(in srgb, var(--badge-running) 14%, transparent);
+}
+.ds-chat-member-status[data-tone="warn"] {
+  color: var(--badge-warn);
+  background: color-mix(in srgb, var(--badge-warn) 16%, transparent);
+}
+.ds-chat-member-status[data-tone="success"] {
+  color: var(--badge-success);
+  background: color-mix(in srgb, var(--badge-success) 13%, transparent);
+}
+.ds-chat-member-status[data-tone="danger"] {
+  color: var(--badge-failed);
+  background: color-mix(in srgb, var(--badge-failed) 14%, transparent);
+}
+.ds-chat-member-status[data-tone="neutral"] {
+  color: var(--text-muted);
+  background: var(--surface-control);
+}
+html[data-color-scheme="light"] .ds-chat-member-status[data-tone="warn"] {
+  background: color-mix(in srgb, #f59e0b 8%, #ffffff);
+}
+html[data-color-scheme="light"] .ds-chat-member-status[data-tone="running"] {
+  background: color-mix(in srgb, #0ea5e9 11%, #ffffff);
+}
+html[data-color-scheme="light"] .ds-chat-member-status[data-tone="success"] {
+  background: color-mix(in srgb, #10b981 11%, #ffffff);
+}
+html[data-color-scheme="light"] .ds-chat-member-status[data-tone="danger"] {
+  background: color-mix(in srgb, #ef4444 10%, #ffffff);
+}
+
+.task-workbench-header.is-collapsed {
+  min-height: 46px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+/* 11b. 任务总览人类关注层级（待处理区块、KPI 语义着色、已确认发现与缺口醒目标识） */
+.task-overview-card.is-attention {
+  border-color: color-mix(in srgb, var(--badge-warn) 36%, var(--line));
+  border-left: 3px solid var(--badge-warn);
+  background: color-mix(in srgb, var(--badge-warn) 7%, var(--panel));
+}
+html[data-color-scheme="light"] .task-overview-card.is-attention {
+  border-color: color-mix(in srgb, #d97706 22%, rgba(15, 39, 74, .09));
+  border-left: 3px solid #d97706;
+  background: #ffffff;
+}
+.task-overview-stat-value.is-neutral { color: var(--text-strong); }
+.task-overview-stat-value.is-live { color: var(--badge-success); }
+.task-overview-stat-value.is-accent { color: var(--badge-running); }
+.task-overview-stat-value.is-warn { color: var(--badge-warn); }
+.task-overview-stat-value.is-crit { color: var(--badge-critical); }
+
+.task-overview-stat.is-live {
+  border-color: color-mix(in srgb, var(--badge-success) 32%, var(--line));
+  border-top: 2.5px solid var(--badge-success);
+  background: color-mix(in srgb, var(--badge-success) 8%, var(--panel));
+}
+.task-overview-stat.is-accent {
+  border-color: color-mix(in srgb, var(--badge-running) 32%, var(--line));
+  border-top: 2.5px solid var(--badge-running);
+  background: color-mix(in srgb, var(--badge-running) 8%, var(--panel));
+}
+.task-overview-stat.is-warn {
+  border-color: color-mix(in srgb, var(--badge-warn) 40%, var(--line));
+  border-top: 2.5px solid var(--badge-warn);
+  background: color-mix(in srgb, var(--badge-warn) 10%, var(--panel));
+}
+.task-overview-stat.is-crit {
+  border-color: color-mix(in srgb, var(--badge-critical) 40%, var(--line));
+  border-top: 2.5px solid var(--badge-critical);
+  background: color-mix(in srgb, var(--badge-critical) 10%, var(--panel));
+}
+html[data-color-scheme="light"] .task-overview-stat.is-live {
+  border-color: color-mix(in srgb, #0f766e 22%, rgba(15, 39, 74, .08));
+  border-top: 2.5px solid #0c7c52;
+  background: color-mix(in srgb, #0d9488 4%, #ffffff);
+}
+html[data-color-scheme="light"] .task-overview-stat.is-accent {
+  border-color: color-mix(in srgb, #0284c7 24%, rgba(15, 39, 74, .08));
+  border-top: 2.5px solid #0270a8;
+  background: color-mix(in srgb, #0ea5e9 5%, #ffffff);
+}
+html[data-color-scheme="light"] .task-overview-stat.is-warn {
+  border-color: color-mix(in srgb, #d97706 24%, rgba(15, 39, 74, .08));
+  border-top: 2.5px solid #d97706;
+  background: #ffffff;
+}
+html[data-color-scheme="light"] .task-overview-stat.is-crit {
+  border-color: color-mix(in srgb, #e11d48 24%, rgba(15, 39, 74, .08));
+  border-top: 2.5px solid #c81e3a;
+  background: color-mix(in srgb, #e11d48 4%, #ffffff);
+}
+.task-overview-stat.is-warn .task-overview-stat-cta { color: var(--badge-warn); }
+.task-overview-stat.is-live .task-overview-stat-cta { color: var(--badge-success); }
+.task-overview-stat.is-accent .task-overview-stat-cta { color: var(--badge-running); }
+.task-overview-stat.is-interactive:hover {
+  transform: translateY(-1px);
+}
+.task-overview-item.is-confirmed {
+  border-left: 3px solid var(--badge-success);
+}
+html[data-color-scheme="light"] .task-overview-item.is-confirmed {
+  background: color-mix(in srgb, #10b981 4%, #ffffff);
+  border-color: color-mix(in srgb, #059669 22%, transparent);
+  border-left: 3px solid #0d7d4d;
+}
+.task-overview-gap-item {
+  border-left: 3px solid var(--badge-warn);
+}
+html[data-color-scheme="light"] .task-overview-gap-item {
+  background: color-mix(in srgb, #f59e0b 6%, #ffffff);
+  border-color: color-mix(in srgb, #d97706 24%, transparent);
+  border-left: 3px solid #d97706;
+}
+
+/* 11c. 单表面去套框与自适应多列动作网格（无外层冗余框，卡片按屏宽与数量自适应 1 / 2 / 3 列） */
+.task-overview-section {
+  min-width: 0;
+}
+.ds-action-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px;
+  align-items: start;
+}
+@media (min-width: 720px) {
+  .ds-action-grid.is-pair-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.ds-overview-list {
+  display: flex;
+  flex-direction: column;
+}
+.ds-overview-list > * + * {
+  border-top: 1px solid var(--line);
+}
+.ds-inline-priority {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.ds-inline-priority[data-tone="danger"] { color: var(--badge-failed); }
+.ds-inline-priority[data-tone="warn"] { color: var(--badge-warn); }
+.ds-inline-priority[data-tone="running"] { color: var(--badge-running); }
+
+.task-overview-item.is-flat,
+html[data-color-scheme="light"] .task-overview-item.is-flat {
+  position: relative;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  padding: 10px 8px 10px 14px;
+}
+.task-overview-item.is-flat.is-confirmed::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 12px;
+  bottom: 12px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--badge-success);
+}
+.task-overview-item.is-flat:hover,
+html[data-color-scheme="light"] .task-overview-item.is-flat:hover {
+  border-color: transparent;
+  background: var(--surface-hover);
+}
+.task-overview-gap-item.is-flat,
+html[data-color-scheme="light"] .task-overview-gap-item.is-flat {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 9px 4px;
+}
+.task-overview-stage.is-flat,
+html[data-color-scheme="light"] .task-overview-stage.is-flat {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  padding: 10px 2px;
+}
+
+/* 11d. 运行态势（DashboardPage）注意力优先重设计样式 */
+.ds-dashboard {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+.ds-dash-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+}
+.ds-dash-header h1 {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: clamp(1.5rem, 2.2vw, 1.95rem);
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+.ds-dash-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.ds-dash-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ds-dash-section-head h2,
+.ds-dash-panel-head h2 {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.ds-dash-calm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 11px 16px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.ds-dash-panel {
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 18px 20px;
+  min-width: 0;
+}
+html:not([data-color-scheme="light"]) .ds-dash-panel {
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  box-shadow: inset 0 1px 0 rgba(214, 234, 255, .07);
+}
+html[data-color-scheme="light"] .ds-dash-panel {
+  box-shadow: 0 1px 2px rgba(15, 39, 74, .035), 0 8px 20px -14px rgba(15, 39, 74, .08);
+}
+.ds-dash-panel.overview-trend {
+  padding: 18px 20px 8px;
+}
+.ds-dash-panel.overview-activity {
+  border-radius: 18px;
+  padding: 18px 20px 10px;
+}
+.ds-dash-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.ds-dash-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+@media (max-width: 1080px) {
+  .ds-dash-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.ds-dash-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 6px;
+  border-radius: 10px;
+  text-decoration: none;
+  transition: background-color 140ms var(--ease-decel);
+}
+.ds-dash-row:hover {
+  background: var(--surface-hover);
+}
+.ds-dash-row-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  color: var(--accent);
+}
+.ds-dash-diagnostics {
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  overflow: hidden;
+}
+.ds-dash-diagnostics-trigger {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 18px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-decel);
+}
+.ds-dash-diagnostics-trigger:hover {
+  background: var(--surface-hover);
+}
+.ds-dash-diagnostics-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  border-top: 1px solid var(--line);
+  padding: 16px 18px 18px;
+}
+
+/* 12. 减少动态效果与减少透明降级 */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  html:not([data-color-scheme="light"]) .task-workbench-header,
+  html:not([data-color-scheme="light"]) .task-workbench-scope,
+  html:not([data-color-scheme="light"]) .task-workbench-content {
+    background: var(--panel);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ds-thinking-pill.is-active .ds-thinking-pill-text {
+    animation: none;
+    background: none;
+    color: var(--badge-running);
+  }
+  .ds-sem-chip,
+  .ds-action-btn,
+  .ds-pi-composer-send,
+  .ds-chat-rail-toggle {
+    transition: none !important;
+    transform: none !important;
+  }
+}

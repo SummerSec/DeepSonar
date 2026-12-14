@@ -49,9 +49,9 @@ test("theme overlay and drawer tokens remap for light consoles", () => {
   assert.match(styles, /\.theme-drawer \{\s*background: var\(--panel-raised\);/);
   assert.match(styles, /html\[data-color-scheme="light"\] \{/);
   const light = styles.slice(styles.indexOf('html[data-color-scheme="light"] {'));
-  assert.match(light, /--panel-raised: #fafbfc;/);
-  assert.match(light, /--text: #1a212b;/);
-  assert.match(light, /--overlay: rgba\(22, 32, 42, \.34\);/);
+  assert.match(light, /--panel-raised: #ffffff;/);
+  assert.match(light, /--text: #0f1b2d;/);
+  assert.match(light, /--overlay: rgba\(12, 26, 48, \.26\);/);
 });
 
 test("#1020 project navigation has no route-less runtime image tab", () => {

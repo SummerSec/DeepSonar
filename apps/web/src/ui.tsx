@@ -256,8 +256,30 @@ export function HelpTip({
 }
 
 export function PrimaryButton({ children, busy, className = "", ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { busy?: boolean }) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const lastWidthRef = useRef(0);
+  const morphKey = `${busy ? "1" : "0"}|${typeof children === "string" ? children : ""}`;
+  const lastKeyRef = useRef(morphKey);
+
+  useLayoutEffect(() => {
+    const el = buttonRef.current;
+    if (!el || typeof window === "undefined") return;
+    const width = el.getBoundingClientRect().width;
+    const prevWidth = lastWidthRef.current;
+    const changed = lastKeyRef.current !== morphKey;
+    lastWidthRef.current = width;
+    lastKeyRef.current = morphKey;
+    if (!changed || !prevWidth || Math.abs(prevWidth - width) < 0.5) return;
+    if (typeof el.animate !== "function") return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    el.animate([{ width: `${prevWidth}px` }, { width: `${width}px` }], {
+      duration: 240,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    });
+  }, [morphKey]);
+
   return (
-    <button {...props} disabled={busy || props.disabled} className={`primary-button group ${className}`}>
+    <button ref={buttonRef} {...props} disabled={busy || props.disabled} className={`primary-button group ${className}`}>
       {busy && <CircleNotch size={15} className="animate-spin" aria-hidden="true" />}
       <span className="primary-button-label">{busy ? "处理中…" : children}</span>
     </button>
