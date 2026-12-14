@@ -65,6 +65,13 @@ export function isTargetInCanvasGraphRegion(
   return true;
 }
 
+function focusedCanvasNodeId(target: EventTarget | null): string | null {
+  if (!target || typeof target !== "object") return null;
+  const el = target as { closest?: (selector: string) => Element | null };
+  if (typeof el.closest !== "function") return null;
+  return el.closest(".react-flow__node")?.getAttribute("data-id") || null;
+}
+
 const ARROW_TO_DIR: Record<string, TreeNavDirection> = {
   ArrowLeft: "left",
   ArrowRight: "right",
@@ -182,9 +189,10 @@ export function useCanvasKeyboardNav({
         return;
       }
 
+      const anchorNodeId = focusedCanvasNodeId(event.target) ?? s.currentNodeId;
       const direction = ARROW_TO_DIR[event.key];
       if (direction) {
-        const targetId = resolveTreeNavTarget(s.currentNodeId, direction, s.visibleNodes, s.visibleEdges);
+        const targetId = resolveTreeNavTarget(anchorNodeId, direction, s.visibleNodes, s.visibleEdges);
         if (targetId) {
           event.preventDefault();
           s.onNavigateNode(targetId);
@@ -193,9 +201,9 @@ export function useCanvasKeyboardNav({
       }
 
       if (event.key === "Enter" && !isInteractiveControlTarget(event.target)) {
-        if (s.currentNodeId) {
+        if (anchorNodeId) {
           event.preventDefault();
-          s.onOpenNode(s.currentNodeId);
+          s.onOpenNode(anchorNodeId);
         }
         return;
       }
@@ -227,14 +235,15 @@ export function useCanvasKeyboardNav({
       const inRegion = canvasRoot
         ? isTargetInCanvasGraphRegion(event.target, canvasRoot)
         : !isInsideOverlayPanel(event.target);
+      const toggleNodeId = focusedCanvasNodeId(event.target) ?? s.currentNodeId;
       if (
         shouldToggle
-        && s.currentNodeId
+        && toggleNodeId
         && inRegion
         && !isEditableEventTarget(event.target)
         && !isInteractiveControlTarget(event.target)
       ) {
-        s.onToggleExpandNode(s.currentNodeId);
+        s.onToggleExpandNode(toggleNodeId);
       }
     };
 

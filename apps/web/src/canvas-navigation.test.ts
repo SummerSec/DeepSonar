@@ -338,7 +338,7 @@ test("#1609 canvas shortcuts stay scoped to focused graph region, respect defaul
     useCanvasKeyboardNav({
       active: true,
       canvasRootRef,
-      currentNodeId: "n-root",
+      currentNodeId: null,
       visibleNodes,
       visibleEdges,
       onNavigateNode: (id) => {
@@ -406,12 +406,20 @@ test("#1609 canvas shortcuts stay scoped to focused graph region, respect defaul
     nodeBtn.dispatchEvent(handledEsc);
     assert.deepEqual(calls, [], "defaultPrevented Escape must not close outer canvas layer");
 
-    // ArrowRight from a focused node child button moves actual DOM focus to the target node.
+    // ArrowRight from a focused node works even when React currentNodeId is null (pure keyboard Tab focus).
+    const rootNodeEl = container.querySelector<HTMLElement>('.react-flow__node[data-id="n-root"]')!;
+    rootNodeEl.focus();
+    rootNodeEl.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    assert.deepEqual(calls, ["nav:n-child"]);
+    assert.equal(dom.window.document.activeElement, childNode, "ArrowRight must move actual DOM focus to target node");
+
+    // ArrowRight from a focused node child button also moves actual DOM focus to the target node.
+    calls.length = 0;
     nodeBtn.focus();
     assert.equal(dom.window.document.activeElement, nodeBtn);
     nodeBtn.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
     assert.deepEqual(calls, ["nav:n-child"]);
-    assert.equal(dom.window.document.activeElement, childNode, "ArrowRight must move actual DOM focus to target node");
+    assert.equal(dom.window.document.activeElement, childNode, "ArrowRight from node child must move DOM focus to target node");
 
     // Shortcuts inside focused graph node work normally.
     childNode.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "0", bubbles: true, cancelable: true }));
@@ -465,36 +473,74 @@ test("#1609 rapid tab leave-and-return immediately refreshes broadcasts/messages
 
   let latestBroadcastCount = -1;
   let latestMessageCount = -1;
-  function SyncHarness({ active }: { active: boolean }) {
-    const sync = useCanvasSync({ canvasId: "c-rapid", active });
+  let latestSelectedId: string | null = null;
+  let selectRootNode: (() => void) | null = null;
+  const scheduledPolls: Array<() => void> = [];
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const activeTimers = new Map<number, () => void>();
+  let nextTimerId = 1;
+  globalThis.setInterval = ((fn: () => void) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, fn);
+    scheduledPolls.push(fn);
+    return id as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+    activeTimers.delete(id as unknown as number);
+  }) as typeof clearInterval;
+
+  function SyncHarness({ canvasId = "c-rapid", active }: { canvasId?: string; active: boolean }) {
+    const canvasRootRef = useRef<HTMLDivElement>(null);
+    const sync = useCanvasSync({ canvasId, active, canvasRootRef });
     latestBroadcastCount = sync.broadcastPage?.total ?? -1;
     latestMessageCount = sync.messagePage?.total ?? -1;
-    return createElement("div", null, `${latestBroadcastCount}:${latestMessageCount}`);
+    latestSelectedId = sync.selected?.id ?? null;
+    selectRootNode = () => sync.setSelected(makeNode("n-root", "root"));
+    return createElement(
+      "div",
+      null,
+      createElement("button", { id: "sync-outer-btn", type: "button" }, "外部按钮"),
+      createElement(
+        "div",
+        { ref: canvasRootRef, className: "canvas-view-root" },
+        createElement("aside", { className: "deepsonar-sidebar" }, createElement("button", { id: "sync-drawer-btn", type: "button" }, "抽屉按钮")),
+      ),
+    );
   }
 
   try {
-    // 1. Mount active -> issues initial requests (while pending).
-    await act(async () => root.render(createElement(SyncHarness, { active: true })));
-    const countAfterFirstActive = broadcastResolvers.length;
-    assert.ok(countAfterFirstActive >= 1);
+    // 1. Initial active mount must issue ONLY ONE broadcast and ONE message request (not duplicate).
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-rapid", active: true })));
+    assert.equal(broadcastResolvers.length, 1, "initial active mount must issue exactly one broadcast request");
+    assert.equal(messageResolvers.length, 1, "initial active mount must issue exactly one message request");
 
-    // 2. Rapidly switch away and immediately switch back while first requests are still in flight.
-    await act(async () => root.render(createElement(SyncHarness, { active: false })));
-    await act(async () => root.render(createElement(SyncHarness, { active: true })));
-    assert.ok(
-      broadcastResolvers.length > countAfterFirstActive,
-      "returning to canvas must immediately issue a fresh broadcast request instead of being blocked by in-flight flag",
-    );
-    assert.ok(
-      messageResolvers.length > countAfterFirstActive,
-      "returning to canvas must immediately issue a fresh message request",
-    );
+    // 2. Detail drawer Escape ownership: outer button Escape must NOT close drawer or preventDefault;
+    //    Escape inside drawer aside closes drawer and calls preventDefault.
+    await act(async () => { selectRootNode?.(); });
+    assert.equal(latestSelectedId, "n-root");
+    const outerBtn = dom.window.document.getElementById("sync-outer-btn")!;
+    const drawerBtn = dom.window.document.getElementById("sync-drawer-btn")!;
+    const outerEsc = new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => { outerBtn.focus(); outerBtn.dispatchEvent(outerEsc); });
+    assert.equal(outerEsc.defaultPrevented, false, "Escape on outer button must not be prevented");
+    assert.equal(latestSelectedId, "n-root", "Escape on outer button must not close detail drawer");
+    const drawerEsc = new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => { drawerBtn.focus(); drawerBtn.dispatchEvent(drawerEsc); });
+    assert.equal(drawerEsc.defaultPrevented, true, "unhandled Escape inside drawer must be prevented");
+    assert.equal(latestSelectedId, null, "unhandled Escape inside drawer must close detail drawer");
 
-    // 3. Latest response arrives first (total=7), then stale earlier response arrives later (total=1):
+    // 3. Rapidly switch away and immediately switch back while first requests are still in flight.
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-rapid", active: false })));
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-rapid", active: true })));
+    assert.equal(broadcastResolvers.length, 2, "returning to canvas must immediately issue a fresh broadcast request");
+    assert.equal(messageResolvers.length, 2, "returning to canvas must immediately issue a fresh message request");
+
+    // 4. Latest response arrives first (total=7), then stale earlier response arrives later (total=1):
     //    UI must render total=7 and never regress to stale total=1.
-    const latestBroadcast = broadcastResolvers[broadcastResolvers.length - 1]!;
+    const latestBroadcast = broadcastResolvers[1]!;
     const staleBroadcast = broadcastResolvers[0]!;
-    const latestMessage = messageResolvers[messageResolvers.length - 1]!;
+    const latestMessage = messageResolvers[1]!;
     const staleMessage = messageResolvers[0]!;
     await act(async () => {
       latestBroadcast({ canvas_id: "c-rapid", items: [], total: 7, truncated: false });
@@ -509,7 +555,30 @@ test("#1609 rapid tab leave-and-return immediately refreshes broadcasts/messages
     });
     assert.equal(latestBroadcastCount, 7, "stale broadcast response must not overwrite newer reactivation data");
     assert.equal(latestMessageCount, 5, "stale message response must not overwrite newer reactivation data");
+
+    // 5. Cross-canvas switch while an old request is in flight: when old request settles in finally,
+    //    it must NOT clear the new canvas's in-flight identity and trigger overlapping polls.
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-next", active: true })));
+    assert.equal(broadcastResolvers.length, 3, "switching canvas issues exactly one new broadcast request");
+    assert.equal(messageResolvers.length, 3, "switching canvas issues exactly one new message request");
+    // Switch to c-third while c-next's request (index 2) is still pending, then settle c-next's request.
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-third", active: true })));
+    assert.equal(broadcastResolvers.length, 4);
+    assert.equal(messageResolvers.length, 4);
+    await act(async () => {
+      broadcastResolvers[2]!({ canvas_id: "c-next", items: [], total: 99, truncated: false });
+      messageResolvers[2]!({ canvas_id: "c-next", items: [], total: 99, truncated: false });
+    });
+    // Fire all active polling intervals while c-third's request (index 3) is still pending:
+    // none may launch overlapping broadcast/message polls because index 3 is still in flight.
+    await act(async () => {
+      for (const fn of [...activeTimers.values()]) fn();
+    });
+    assert.equal(broadcastResolvers.length, 4, "settling an older canvas request must not unlock polling while current request is in flight");
+    assert.equal(messageResolvers.length, 4, "settling an older canvas message request must not unlock polling while current request is in flight");
   } finally {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
     await act(async () => root.unmount());
     api.canvasSummary = origSummary;
     api.canvasDelta = origDelta;

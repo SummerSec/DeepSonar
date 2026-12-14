@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { api, type CanvasBroadcastPage, type CanvasData, type CanvasHumanMessagePage, type CanvasNode } from "../api";
 import {
   applyCanvasDelta,
@@ -26,12 +26,14 @@ export function shouldPollCanvasAuxiliary(active: boolean, documentHidden: boole
 export function useCanvasSync({
   canvasId,
   active = true,
+  canvasRootRef,
   focusNodeId,
   onData,
   onResetCanvas,
 }: {
   canvasId: string;
   active?: boolean;
+  canvasRootRef?: RefObject<HTMLDivElement | null>;
   focusNodeId?: string | null;
   onData?: (data: CanvasData) => void;
   onResetCanvas?: () => void;
@@ -50,10 +52,11 @@ export function useCanvasSync({
   const syncGenerationRef = useRef(0);
   const deltaInFlightRef = useRef<number | null>(null);
   const summaryInFlightRef = useRef<number | null>(null);
-  const broadcastInFlightRef = useRef(0);
+  const broadcastInFlightSeqRef = useRef<number | null>(null);
   const broadcastReqSeqRef = useRef(0);
-  const messageInFlightRef = useRef(0);
+  const messageInFlightSeqRef = useRef<number | null>(null);
   const messageReqSeqRef = useRef(0);
+  const prevActiveStateRef = useRef<{ canvasId: string; active: boolean }>({ canvasId, active });
   const mountedRef = useRef(true);
   const focusedNodeRef = useRef("");
   const activeRef = useRef(active);
@@ -121,7 +124,7 @@ export function useCanvasSync({
   );
 
   useEffect(() => {
-    if (!selected) return;
+    if (!active || !selected) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         event.key !== "Escape" ||
@@ -132,13 +135,18 @@ export function useCanvasSync({
         event.shiftKey
       ) return;
       const target = event.target as HTMLElement | null;
-      if (target?.closest("input, textarea, select, [contenteditable=\"true\"], [role=\"dialog\"], [role=\"alertdialog\"], [role=\"listbox\"], [role=\"menu\"]")) return;
+      if (!target) return;
+      const canvasRoot = canvasRootRef?.current ?? null;
+      // 详情抽屉的 Escape 仅消费属于本抽屉（aside）的事件；外部按钮聚焦不关闭抽屉也不抢占 Escape (#1601 / #1609)。
+      if (canvasRoot && !canvasRoot.contains(target)) return;
+      if (!target.closest("aside")) return;
+      if (target.closest("input, textarea, select, [contenteditable=\"true\"], [role=\"dialog\"], [role=\"alertdialog\"], [role=\"listbox\"], [role=\"menu\"]")) return;
       event.preventDefault();
       clearSelected();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [clearSelected, selected]);
+  }, [active, canvasRootRef, clearSelected, selected]);
 
   useEffect(() => {
     if (!focusNodeId || !data) return;
@@ -252,9 +260,9 @@ export function useCanvasSync({
   const fetchBroadcasts = useCallback(
     async (force: boolean) => {
       const generation = syncGenerationRef.current;
-      if (!force && broadcastInFlightRef.current > 0) return;
+      if (!force && broadcastInFlightSeqRef.current !== null) return;
       const reqSeq = ++broadcastReqSeqRef.current;
-      broadcastInFlightRef.current += 1;
+      broadcastInFlightSeqRef.current = reqSeq;
       try {
         const next = await api.canvasBroadcasts(canvasId);
         if (!mountedRef.current || generation !== syncGenerationRef.current || reqSeq !== broadcastReqSeqRef.current) return;
@@ -265,7 +273,9 @@ export function useCanvasSync({
           setBroadcastError(String(cause));
         }
       } finally {
-        broadcastInFlightRef.current = Math.max(0, broadcastInFlightRef.current - 1);
+        if (broadcastInFlightSeqRef.current === reqSeq) {
+          broadcastInFlightSeqRef.current = null;
+        }
       }
     },
     [canvasId],
@@ -274,9 +284,9 @@ export function useCanvasSync({
   const fetchMessages = useCallback(
     async (force: boolean) => {
       const generation = syncGenerationRef.current;
-      if (!force && messageInFlightRef.current > 0) return;
+      if (!force && messageInFlightSeqRef.current !== null) return;
       const reqSeq = ++messageReqSeqRef.current;
-      messageInFlightRef.current += 1;
+      messageInFlightSeqRef.current = reqSeq;
       try {
         const next = await api.canvasMessages(canvasId, 100);
         if (!mountedRef.current || generation !== syncGenerationRef.current || reqSeq !== messageReqSeqRef.current) return;
@@ -287,7 +297,9 @@ export function useCanvasSync({
           setMessageError(String(cause));
         }
       } finally {
-        messageInFlightRef.current = Math.max(0, messageInFlightRef.current - 1);
+        if (messageInFlightSeqRef.current === reqSeq) {
+          messageInFlightSeqRef.current = null;
+        }
       }
     },
     [canvasId],
@@ -296,10 +308,10 @@ export function useCanvasSync({
   // 广播账本独立于 topology delta 轮询；仅在画布活跃且页面可见时轮询。
   useEffect(() => {
     broadcastReqSeqRef.current += 1;
-    broadcastInFlightRef.current = 0;
+    broadcastInFlightSeqRef.current = null;
     setBroadcastPage(null);
     setBroadcastError(null);
-    if (!isDocumentHidden()) {
+    if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
       void fetchBroadcasts(true);
     }
     const timer = setInterval(() => {
@@ -326,10 +338,10 @@ export function useCanvasSync({
   // 人工消息账本与 topology/broadcast 各自轮询；仅在画布活跃且页面可见时轮询。
   useEffect(() => {
     messageReqSeqRef.current += 1;
-    messageInFlightRef.current = 0;
+    messageInFlightSeqRef.current = null;
     setMessagePage(null);
     setMessageError(null);
-    if (!isDocumentHidden()) {
+    if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
       void fetchMessages(true);
     }
     const timer = setInterval(() => {
@@ -354,11 +366,14 @@ export function useCanvasSync({
   }, [canvasId, fetchMessages]);
 
   // 从非画布 Tab 切回过程画布时，立即按最新序号补刷广播与人工消息账本；
-  // 快速切离再切回时旧请求不会阻塞本次激活补刷，且旧响应晚到时会被序号挡住 (#1609)。
+  // 首次活跃挂载和切换 canvasId 已由主 effect 发首轮请求，不重复触发 (#1609)。
   useEffect(() => {
-    if (!active || isDocumentHidden()) return;
-    void fetchBroadcasts(true);
-    void fetchMessages(true);
+    const prev = prevActiveStateRef.current;
+    prevActiveStateRef.current = { canvasId, active };
+    if (prev.canvasId === canvasId && !prev.active && active && !isDocumentHidden()) {
+      void fetchBroadcasts(true);
+      void fetchMessages(true);
+    }
   }, [active, canvasId, fetchBroadcasts, fetchMessages]);
 
   useEffect(() => {

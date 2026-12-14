@@ -134,6 +134,7 @@ export function CanvasView({
   } = useCanvasSync({
     canvasId,
     active,
+    canvasRootRef,
     focusNodeId,
     onData,
     onResetCanvas: resetProjectionState,
