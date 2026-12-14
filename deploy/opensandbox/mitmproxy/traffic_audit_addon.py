@@ -1739,6 +1739,7 @@ class DeepSonarTrafficAuditAddon:
                 "platform_credentials_scrubbed": False,
                 "tls_profile": meta.get("deepsonar_tls_profile"),
                 "streaming": bool(meta.get("deepsonar_streaming")),
+                **({"truncated": True} if meta.get("deepsonar_stream_truncated") or truncated else {}),
                 **segment_summary,
             },
         })
@@ -2076,22 +2077,61 @@ class DeepSonarTrafficAuditAddon:
             })
         return encoded
 
+    def _advance_ws_window(self, flow: Any, raw_messages: Any) -> tuple[int, int, int, int, bool, int]:
+        """Inspect only newly arrived WS frames in O(delta) time without copying history."""
+        meta = _flow_meta(flow)
+        total = len(raw_messages) if raw_messages is not None else 0
+        seen = int(meta.get("deepsonar_ws_seen_count", 0))
+        flushed = int(meta.get("deepsonar_ws_flushed_count", 0))
+        accepted_end = int(meta.get("deepsonar_ws_accepted_count", flushed))
+        pending_bytes = int(meta.get("deepsonar_ws_pending_bytes", 0))
+        total_bytes = int(meta.get("deepsonar_ws_total_bytes", 0))
+        dropped_frames = int(meta.get("deepsonar_ws_dropped_frames", 0))
+        ws_truncated = bool(meta.get("deepsonar_ws_truncated", False))
+        limit = min(self.max_bytes, _MAX_IMPERSONATED_BODY_BYTES)
+
+        for idx in range(seen, total):
+            if ws_truncated:
+                dropped_frames += 1
+                continue
+            msg = raw_messages[idx]
+            content = getattr(msg, "content", b"") or b""
+            frame_bytes = len(content) if isinstance(content, (bytes, bytearray)) else len(str(content).encode("utf-8"))
+            if total_bytes + frame_bytes > limit:
+                ws_truncated = True
+                dropped_frames += 1
+                continue
+            total_bytes += frame_bytes
+            pending_bytes += frame_bytes
+            accepted_end = idx + 1
+
+        meta["deepsonar_ws_seen_count"] = total
+        meta["deepsonar_ws_accepted_count"] = accepted_end
+        meta["deepsonar_ws_pending_bytes"] = pending_bytes
+        meta["deepsonar_ws_total_bytes"] = total_bytes
+        meta["deepsonar_ws_dropped_frames"] = dropped_frames
+        meta["deepsonar_ws_truncated"] = ws_truncated
+        return flushed, accepted_end, pending_bytes, total_bytes, ws_truncated, dropped_frames
+
     def websocket_message(self, flow: Any) -> None:
         if not self._capture_enabled:
             return
         ws = getattr(flow, "websocket", None)
         if ws is None:
             return
-        all_messages = list(getattr(ws, "messages", []) or [])
-        meta = _flow_meta(flow)
-        flushed = int(meta.get("deepsonar_ws_flushed_count", 0))
-        pending = all_messages[flushed:]
-        if not pending:
+        raw_messages = getattr(ws, "messages", None)
+        if not raw_messages:
             return
-        pending_bytes = sum(len(getattr(m, "content", b"") or b"") for m in pending)
-        hit_frames = self.ws_segment_frames > 0 and len(pending) >= self.ws_segment_frames
+        meta = _flow_meta(flow)
+        was_truncated = bool(meta.get("deepsonar_ws_truncated", False))
+        flushed, accepted_end, pending_bytes, _total_bytes, ws_truncated, dropped_frames = self._advance_ws_window(flow, raw_messages)
+        pending_count = max(0, accepted_end - flushed)
+        just_truncated = ws_truncated and not was_truncated
+        if pending_count == 0 and not just_truncated:
+            return
+        hit_frames = self.ws_segment_frames > 0 and pending_count >= self.ws_segment_frames
         hit_bytes = self.ws_segment_bytes > 0 and pending_bytes >= self.ws_segment_bytes
-        if not (hit_frames or hit_bytes):
+        if not (hit_frames or hit_bytes or just_truncated):
             return
         req = flow.request
         host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
@@ -2100,20 +2140,26 @@ class DeepSonarTrafficAuditAddon:
         traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
         stream_id = meta.setdefault("deepsonar_stream_id", secrets.token_hex(8))
         seg_idx = int(meta.get("deepsonar_ws_segment_index", 0))
-        encoded = self._encode_ws_messages(pending)
+        encoded = self._encode_ws_messages(raw_messages[flushed:accepted_end])
         payload = {
             "kind": "wss" if scheme == "https" else "ws",
             "ws_frames": encoded,
         }
-        sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
-        capture_status = "truncated" if truncated else "complete"
+        sha256, blob_bytes, blob_path, quota_truncated = self._persist_blob(payload)
+        is_truncated = quota_truncated or ws_truncated
+        capture_status = "truncated" if is_truncated else "complete"
+        visibility_reason = (
+            "storage_quota_exceeded"
+            if quota_truncated
+            else ("ws_capture_limit_exceeded" if ws_truncated else "ws_segment")
+        )
         rec = self._base_record(
             traffic_class=traffic_class,
             protocol="wss" if scheme == "https" else "ws",
             capture_status=capture_status,
             target_host=host,
             target_port=port,
-            visibility_reason="storage_quota_exceeded" if truncated else "ws_segment",
+            visibility_reason=visibility_reason,
             observed_proxy_entry="mitmproxy:18081",
         )
         rec.update({
@@ -2128,11 +2174,13 @@ class DeepSonarTrafficAuditAddon:
                 "stream_id": stream_id,
                 "segment_index": seg_idx,
                 "segment_final": False,
+                **({"truncated": True, "dropped_frames": dropped_frames} if is_truncated else {}),
             },
         })
-        meta["deepsonar_ws_flushed_count"] = len(all_messages)
+        meta["deepsonar_ws_flushed_count"] = accepted_end
+        meta["deepsonar_ws_pending_bytes"] = 0
         meta["deepsonar_ws_segment_index"] = seg_idx + 1
-        self._append_record(rec, raw_payload=None if truncated else payload)
+        self._append_record(rec, raw_payload=None if quota_truncated else payload)
 
     def websocket_end(self, flow: Any) -> None:
         if not self._capture_enabled:
@@ -2144,10 +2192,10 @@ class DeepSonarTrafficAuditAddon:
         scheme = getattr(req, "scheme", "https")
         traffic_class = classify_traffic(host, self.control_hosts, self.gateway_hosts)
         meta = _flow_meta(flow)
-        flushed = int(meta.get("deepsonar_ws_flushed_count", 0))
         seg_idx = int(meta.get("deepsonar_ws_segment_index", 0))
-        raw_messages = list(getattr(ws, "messages", []) or []) if ws is not None else []
-        messages = self._encode_ws_messages(raw_messages[flushed:])
+        raw_messages = getattr(ws, "messages", None) if ws is not None else None
+        flushed, accepted_end, _pending_bytes, _total_bytes, ws_truncated, dropped_frames = self._advance_ws_window(flow, raw_messages)
+        messages = self._encode_ws_messages(raw_messages[flushed:accepted_end]) if raw_messages and accepted_end > flushed else []
         close_code = getattr(ws, "close_code", None) if ws is not None else None
         close_reason = getattr(ws, "close_reason", "") if ws is not None else ""
         abnormal = close_code is None or close_code not in (1000, 1001)
@@ -2157,16 +2205,22 @@ class DeepSonarTrafficAuditAddon:
             "ws_frames": messages,
             "ws_close": {"code": close_code, "reason": close_reason or "", "abnormal": abnormal},
         }
-        sha256, blob_bytes, blob_path, truncated = self._persist_blob(payload)
-        if truncated:
+        sha256, blob_bytes, blob_path, quota_truncated = self._persist_blob(payload)
+        is_truncated = quota_truncated or ws_truncated
+        if is_truncated:
             capture_status = "truncated"
+        visibility_reason = (
+            "storage_quota_exceeded"
+            if quota_truncated
+            else ("ws_capture_limit_exceeded" if ws_truncated else ("abnormal_close" if abnormal else None))
+        )
         rec = self._base_record(
             traffic_class=traffic_class,
             protocol="wss" if scheme == "https" else "ws",
             capture_status=capture_status,
             target_host=host,
             target_port=port,
-            visibility_reason="storage_quota_exceeded" if truncated else ("abnormal_close" if abnormal else None),
+            visibility_reason=visibility_reason,
             observed_proxy_entry="mitmproxy:18081",
         )
         segment_summary: dict[str, Any] = {}
@@ -2187,10 +2241,13 @@ class DeepSonarTrafficAuditAddon:
                 "frame_count": len(messages),
                 "close_code": close_code,
                 "close_reason": close_reason,
+                **({"truncated": True, "dropped_frames": dropped_frames} if is_truncated else {}),
                 **segment_summary,
             },
         })
-        self._append_record(rec, raw_payload=None if truncated else payload)
+        meta["deepsonar_ws_flushed_count"] = accepted_end
+        meta["deepsonar_ws_pending_bytes"] = 0
+        self._append_record(rec, raw_payload=None if quota_truncated else payload)
 
     def tls_failed_server(self, data: Any) -> None:
         if not self._capture_enabled:

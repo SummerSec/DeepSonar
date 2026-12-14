@@ -1070,9 +1070,9 @@ if (!testDatabaseUrl) {
 
       await closeTrafficAuditAttempt(jobA1, quotaAtt);
 
-      // 9. #1609 P1-5: Isolated live HTTP acceptance with REAL mitmproxy addon shipper -> live Fastify Scheduler -> PostgreSQL + BlobStore.
-      // Verifies: same Evidence ID across task/project/global, mid-connection SSE & WS segmented persistence,
-      // concurrent/retry/unattributed non-mixing, platform_control excluded from target evidence, and zero credentials in archives.
+      // 9. #1609 P1-5: Isolated shipper -> live Fastify Scheduler -> PostgreSQL + BlobStore acceptance.
+      // Scope: exercises REAL traffic_audit_addon.py hooks/shipper over live HTTP against local target/Scheduler
+      // without real mitmdump CAP_NET_ADMIN proxy container, external targets, or real model calls.
       const p15Project = randomUUID();
       const p15Canvas = randomUUID();
       const p15Job1 = randomUUID();
@@ -1086,6 +1086,11 @@ if (!testDatabaseUrl) {
 
       try {
         await sql`INSERT INTO projects (id, name) VALUES (${p15Project}, 'Project P15 Isolated')`;
+        // Seed a synthetic long-term provider credential row in the isolated project DB boundary
+        // to prove long-term provider secrets never leak into sandbox specs, snapshots, or traffic archives.
+        await sql`
+          INSERT INTO credentials (name, kind, provider, project_id, ciphertext, nonce, auth_tag, fingerprint, last4)
+          VALUES ('p15-synth-provider', 'llm_provider', 'openai', ${p15Project}, 'enc-ciphertext-fixture', 'enc-nonce', 'enc-tag', 'p15-fp', '9999')`;
         await sql`
           INSERT INTO canvases (id, project_id, title, target_json)
           VALUES (${p15Canvas}, ${p15Project}, 'Task P15 Isolated', ${sql.json({ network_policy: { allow_egress: true } })})`;
@@ -1173,6 +1178,7 @@ if (!testDatabaseUrl) {
           scheduler_origin: schedulerOrigin,
           ready_file: readyFile,
           continue_file: continueFile,
+          provider_secret: p15ProviderSecret,
           att1: { job_id: p15Job1, attempt_id: p15Att1, token: tok1, agent_instance_id: "audit:p15-main", agent_role: "audit" },
           att2: { job_id: p15Job2, attempt_id: p15Att2, token: tok2, agent_instance_id: "verify:p15-concurrent", agent_role: "verify" },
         };
@@ -1257,10 +1263,15 @@ try:
         resp_headers={"Content-Type": "application/json"}, resp_body=local_body,
     ))
 
-    # Loop guard: internal ingest request carrying ingest_token MUST NOT be recorded.
+    # Loop guard: internal ingest request carrying ingest_token and synthetic provider secret MUST NOT be recorded.
     internal_flow = make_flow(
         "127.0.0.1", 80, "http", f"/internal/traffic-audit/v1/attempts/{cfg['att1']['attempt_id']}/ingest",
-        method="POST", req_headers={"Authorization": f"Bearer {cfg['att1']['token']}"}, req_body=b"{}",
+        method="POST",
+        req_headers={
+            "Authorization": f"Bearer {cfg['att1']['token']}",
+            "X-Synthetic-Provider-Key": cfg["provider_secret"],
+        },
+        req_body=json.dumps({"token": cfg["att1"]["token"], "provider_key": cfg["provider_secret"]}).encode("utf-8"),
     )
     assert a1.record_http_flow(internal_flow) is None, "loop guard failed to skip internal ingest"
 
@@ -1564,15 +1575,55 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
         assert.equal(controlOnly.json().total, 1);
         assert.equal(controlOnly.json().items[0].target_host, "scheduler.internal");
 
-        // Assert (5): Ingest tokens & long-term provider credentials NEVER enter DB tables, frozen snapshots, BlobStore, or addon archive files.
+        // Assert (5): Ingest tokens & synthetic provider credentials NEVER enter DB tables, frozen snapshots,
+        // BlobStore (checked after decoding Base64 request/response/WS payloads as well as raw text), or addon archives.
         const forbiddenSecrets = [tok1, tok2, tokRetry, tokUnknown, p15ProviderSecret];
+        const containsSecretInDecodedArchive = (rawContent: string, secret: string): boolean => {
+          const b64Secret = Buffer.from(secret, "utf8").toString("base64");
+          if (rawContent.includes(secret) || rawContent.includes(b64Secret)) return true;
+          const inspectPayload = (obj: unknown): boolean => {
+            if (!obj || typeof obj !== "object") return false;
+            const rec = obj as Record<string, unknown>;
+            for (const key of ["body_base64", "payload_base64"]) {
+              if (typeof rec[key] === "string") {
+                const decoded = Buffer.from(rec[key] as string, "base64").toString("utf8");
+                if (decoded.includes(secret)) return true;
+              }
+            }
+            for (const val of Object.values(rec)) {
+              if (Array.isArray(val) && val.some((item) => inspectPayload(item))) return true;
+              if (val && typeof val === "object" && inspectPayload(val)) return true;
+            }
+            return false;
+          };
+          for (const line of rawContent.split(/\r?\n/u)) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("{")) continue;
+            try {
+              if (inspectPayload(JSON.parse(trimmed))) return true;
+            } catch {
+              // Non-JSON lines already checked by raw/base64 substring scans above.
+            }
+          }
+          return false;
+        };
+        // Self-check: prove the archive scanner catches a Base64-encoded secret inside body_base64.
+        assert.equal(
+          containsSecretInDecodedArchive(
+            JSON.stringify({ request: { body_base64: Buffer.from(`x=${p15ProviderSecret}`).toString("base64") } }),
+            p15ProviderSecret,
+          ),
+          true,
+          "decoded archive scanner must detect Base64-encoded secrets",
+        );
+
         const dbDump = JSON.stringify({
           records: await sql`SELECT * FROM traffic_evidence_records WHERE project_id = ${p15Project}`,
           sessions: await sql`SELECT * FROM traffic_capture_sessions WHERE project_id = ${p15Project}`,
           jobs: await sql`SELECT id, agent_snapshot_json FROM jobs WHERE project_id = ${p15Project}`,
         });
         for (const secret of forbiddenSecrets) {
-          assert.equal(dbDump.includes(secret), false, `secret leaked into PostgreSQL rows: ${secret.slice(0, 12)}`);
+          assert.equal(containsSecretInDecodedArchive(dbDump, secret), false, `secret leaked into PostgreSQL rows: ${secret.slice(0, 12)}`);
         }
         const scanDirForSecrets = async (dir: string): Promise<void> => {
           for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -1584,7 +1635,11 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
               if (entry.name === "ingest1.json" || entry.name === "ingest2.json") continue;
               const content = await readFile(full, "utf8");
               for (const secret of forbiddenSecrets) {
-                assert.equal(content.includes(secret), false, `secret leaked into archive file ${full}`);
+                assert.equal(
+                  containsSecretInDecodedArchive(content, secret),
+                  false,
+                  `secret leaked into archive file (raw or decoded Base64): ${full}`,
+                );
               }
             }
           }

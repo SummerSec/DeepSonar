@@ -1639,6 +1639,59 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
                 [b"frame-0", b"\xde\xad\xbe\xef", b"frame-2-tail"],
             )
 
+            # 3) Bounded WS capture: websocket_message must inspect only newly arrived frames (never copy full history)
+            #    and mark capture_status="truncated" + dropped_frames when max_bytes is exceeded.
+            class _TrackedMessages:
+                def __init__(self) -> None:
+                    self._items: list[SimpleNamespace] = []
+                    self.index_reads: dict[int, int] = {}
+
+                def append(self, item: SimpleNamespace) -> None:
+                    self._items.append(item)
+
+                def __len__(self) -> int:
+                    return len(self._items)
+
+                def __iter__(self):
+                    raise AssertionError("websocket_message must not iterate or copy the entire history list")
+
+                def __getitem__(self, key: int | slice):
+                    if isinstance(key, slice):
+                        start, stop, step = key.indices(len(self._items))
+                        for idx in range(start, stop, step):
+                            self.index_reads[idx] = self.index_reads.get(idx, 0) + 1
+                        return self._items[key]
+                    self.index_reads[key] = self.index_reads.get(key, 0) + 1
+                    return self._items[key]
+
+            bounded_dir = Path(tmp) / "bounded_ws"
+            bounded_addon = DeepSonarTrafficAuditAddon(
+                output_dir=str(bounded_dir),
+                max_bytes=1024,
+                ws_segment_frames=2,
+            )
+            tracked = _TrackedMessages()
+            bounded_flow = SimpleNamespace(
+                request=SimpleNamespace(host="ws.target.local", pretty_host="ws.target.local", port=443, scheme="https", path="/ws/bounded"),
+                websocket=SimpleNamespace(messages=tracked, close_code=None, close_reason=""),
+                metadata={},
+            )
+            for idx in range(4):
+                tracked.append(SimpleNamespace(from_client=True, type="text", is_text=True, content=(f"f{idx}-".encode() + b"x" * 350)))
+                bounded_addon.websocket_message(bounded_flow)
+            bounded_flow.websocket.close_code = 1000
+            bounded_flow.websocket.close_reason = "normal"
+            bounded_addon.websocket_end(bounded_flow)
+
+            # Each accepted frame is read at most twice (once for ceiling check, once on segment slice); dropped frames never sliced.
+            self.assertLessEqual(max(tracked.index_reads.values()), 2)
+            bounded_lines = [json.loads(line) for line in (bounded_dir / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()]
+            self.assertGreaterEqual(len(bounded_lines), 2)
+            self.assertEqual(bounded_lines[-1]["capture_status"], "truncated")
+            self.assertEqual(bounded_lines[-1]["visibility_reason"], "ws_capture_limit_exceeded")
+            self.assertIs(bounded_lines[-1]["summary"]["truncated"], True)
+            self.assertGreater(bounded_lines[-1]["summary"]["dropped_frames"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
