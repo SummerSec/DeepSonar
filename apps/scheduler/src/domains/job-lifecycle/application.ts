@@ -1,4 +1,5 @@
 import { revokeJobTokensInTransaction } from "../../gateway-token-revocation.js";
+import { ensureGatewayRequestBudget, GatewayRequestBudgetError, hasValidFrozenGatewayRequestBudget } from "../../gateway-request-policy.js";
 import { revokeJobCapabilityTokens } from "../platform-api/tokens.js";
 import { sql } from "../../db.js";
 import { inc } from "../../metrics.js";
@@ -1012,7 +1013,7 @@ export function createSqlJobLifecycleApplication(
     async reconcileProvisioning() {
       return atomically(async (tx) => {
         const candidates = await tx`
-          SELECT j.id, j.type, j.status, j.sandbox_id, a.id AS attempt_id, a.phase,
+          SELECT j.id, j.type, j.status, j.sandbox_id, j.agent_snapshot_json, a.id AS attempt_id, a.phase,
                  EXISTS (
                    SELECT 1 FROM job_attempt_effects e
                     WHERE e.attempt_id = a.id
@@ -1033,7 +1034,13 @@ export function createSqlJobLifecycleApplication(
           const statusSummaryInterrupted = preparingWithoutEffects && row.type === PLATFORM_STATUS_SUMMARY;
           const ptyRecoveryDenied = preparingWithoutEffects && !statusSummaryInterrupted
             && await hasPtyRecoveryReceipt(tx, jobId, String(row.attempt_id));
-          const recoveryDenied = ptyRecoveryDenied || statusSummaryInterrupted;
+          let budgetError: GatewayRequestBudgetError | null = null;
+          if (preparingWithoutEffects && !statusSummaryInterrupted && !ptyRecoveryDenied
+            && hasValidFrozenGatewayRequestBudget(row.agent_snapshot_json)) {
+            try { await ensureGatewayRequestBudget(tx as unknown as typeof sql, jobId, row.agent_snapshot_json); }
+            catch (error) { if (error instanceof GatewayRequestBudgetError) budgetError = error; else throw error; }
+          }
+          const recoveryDenied = ptyRecoveryDenied || statusSummaryInterrupted || budgetError !== null;
           if (preparingWithoutEffects && !recoveryDenied) {
             const [reset] = await tx`
               UPDATE jobs SET status = 'pending', claimed_at = NULL, lease_expires_at = NULL
@@ -1047,9 +1054,11 @@ export function createSqlJobLifecycleApplication(
           }
 
           const error = statusSummaryInterrupted ? "PLATFORM_STATUS_SUMMARY_INTERRUPTED_AFTER_CLAIM"
-            : ptyRecoveryDenied ? PTY_RECOVERY_EXECUTION_UNAUTHORIZED : "调度器重启（provision 外部效果状态未知）";
+            : ptyRecoveryDenied ? PTY_RECOVERY_EXECUTION_UNAUTHORIZED
+            : budgetError ? budgetError.message : "调度器重启（provision 外部效果状态未知）";
           const reason = statusSummaryInterrupted ? "platform_status_summary_interrupted_after_claim"
-            : ptyRecoveryDenied ? "pty_recovery_execution_unauthorized" : "provision_effect_unknown";
+            : ptyRecoveryDenied ? "pty_recovery_execution_unauthorized"
+            : budgetError ? budgetError.code.toLowerCase() : "provision_effect_unknown";
           const [orphaned] = await tx`
             UPDATE jobs SET status = 'orphan', finished_at = now(),
               error = CASE WHEN ${recoveryDenied}::boolean THEN ${error} ELSE COALESCE(error, ${error}) END,
