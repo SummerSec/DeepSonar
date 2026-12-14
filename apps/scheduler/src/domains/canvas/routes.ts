@@ -316,6 +316,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
           kind: z.literal("hub"),
           hub_mode: z.enum(["auto", "fresh", "resume"]).optional(),
           resume_from_job_id: z.string().uuid().optional(),
+          parallel_dispatch: z.boolean().optional(),
         }).strict(),
         z.object({ kind: z.literal("job"), node_id: z.string().uuid() }).strict(),
         z.object({ kind: z.literal("request"), request_id: z.string().uuid(), expected_revision: z.number().int().min(0) }).strict(),
@@ -359,6 +360,7 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         after: {
           canvas_id: id,
           target_kind: body.target.kind,
+          parallel_dispatch: body.target.kind === "hub" && body.target.parallel_dispatch === true,
           attachment_count: body.attachment_version_ids.length,
           ...(body.target.kind === "hub" && body.target.hub_mode ? { hub_mode: body.target.hub_mode } : {}),
           ...(body.target.kind === "hub" && body.target.resume_from_job_id ? { resume_from_job_id: body.target.resume_from_job_id } : {}),

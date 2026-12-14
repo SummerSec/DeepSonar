@@ -427,6 +427,7 @@ export interface CanvasHumanMessage {
   error: string | null;
   canvas_paused?: boolean;
   hub_resume?: CanvasHubResumeInfo | null;
+  parallel_dispatch?: boolean;
 }
 
 type CanvasHumanMessageWire = Omit<CanvasHumanMessage, "status"> & {
@@ -444,7 +445,7 @@ export interface CanvasHumanMessagePage {
 export interface CreateCanvasHumanMessage {
   message_id: string;
   target:
-    | { kind: "hub"; hub_mode?: "auto" | "fresh" | "resume"; resume_from_job_id?: string }
+    | { kind: "hub"; hub_mode?: "auto" | "fresh" | "resume"; resume_from_job_id?: string; parallel_dispatch?: boolean }
     | { kind: "job"; node_id: string }
     | { kind: "request"; request_id: string; expected_revision: number };
   body: string;

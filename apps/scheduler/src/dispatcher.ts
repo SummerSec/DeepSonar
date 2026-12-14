@@ -163,6 +163,7 @@ import {
 import { bindScheduleWake, unbindScheduleWake, listenForJobSchedules, noteClaimContentionWake, noteCredentialCapacityWake } from "./schedule-wake.js";
 import { canvasScheduleBlocksDispatch } from "./task-schedule.js";
 import { canvasExecutionIsPaused } from "./task-execution-control.js";
+import { isParallelDispatchAuthorizedHub, parseJobPayloadObject } from "./domains/hub-orchestration/human-message-hub.js";
 import { readPlatformClaimsControl } from "./domains/platform-claims/store.js";
 import { hostDiskAllowsDispatch, refreshHostDiskPressure } from "./host-disk.js";
 import { openSandboxAllowsDispatch, refreshOpenSandboxServerStatus } from "./opensandbox-health.js";
@@ -342,7 +343,7 @@ export async function loadGraphEligibilityBatch(
     const current = systemByCanvas.get(canvasId);
     const oldest = oldestByCanvas.get(canvasId);
     if (!current) continue;
-    const reportScope = type === "report" && parseDispatchPayload(job.payload_json).kind === "finding_report"
+    const reportScope = type === "report" && parseJobPayloadObject(job.payload_json).kind === "finding_report"
       ? "finding_report"
       : "task_report";
     const oldestReportId = reportScope === "finding_report"
@@ -371,10 +372,13 @@ export function graphEligibilityReason(
 ): string | null {
   const type = String(job.type ?? "");
   if (type === "hub_reason") {
+    // 仅显式授权并行增派（parallel_dispatch=true）的 Hub 豁免 canvas_busy；
+    // 普通人工消息与自动收敛 Hub 均遵守 canvas_busy，且任何 Hub 均不得绕过 activeHub / waiting_human / pendingHubOlder / root_finished。
+    const parallelDispatchHub = isParallelDispatchAuthorizedHub(job.payload_json);
     if (state.activeHub) return "hub_active";
     if (state.activeWaitingHuman) return "waiting_human";
     if (state.pendingHubOlder) return "hub_pending_older";
-    if (state.activeRole) return "canvas_busy";
+    if (!parallelDispatchHub && state.activeRole) return "canvas_busy";
     if (state.rootStatus && ["analysis_complete", "reporting", "succeeded"].includes(state.rootStatus)) {
       return "root_finished";
     }
@@ -382,32 +386,13 @@ export function graphEligibilityReason(
   if (type === "verify_finding" && state.waitingEvidence) return "waiting_evidence";
   if (type === "report") {
     if (state.pendingReportOlder) return "report_pending_older";
-    const payload = parseDispatchPayload(job.payload_json);
+    const payload = parseJobPayloadObject(job.payload_json);
     const findingScoped = payload.kind === "finding_report";
     if (!findingScoped && (state.activeCanvasJob || !["analysis_complete", "reporting"].includes(String(state.rootStatus)))) {
       return "report_gate";
     }
   }
   return null;
-}
-
-/** JSONB is normally decoded by postgres.js, but characterize legacy/string
- * snapshots too so the report scope is never silently lost at the gate. */
-function parseDispatchPayload(value: unknown): Record<string, unknown> {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-  if (typeof value === "string") {
-    try {
-      const parsed: unknown = JSON.parse(value);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      // Invalid/legacy payloads retain the task-report default gate.
-    }
-  }
-  return {};
 }
 
 export type { DispatchCandidate, DispatchCounts } from "./dispatch-active-concurrency.js";
@@ -508,7 +493,7 @@ async function graphEligibilityReasonFromDb(
     if (batchedState) {
       return graphEligibilityReason({ type, payload_json: job.payload_json }, batchedState);
     }
-    const reportScope = parseDispatchPayload(job.payload_json).kind === "finding_report"
+    const reportScope = parseJobPayloadObject(job.payload_json).kind === "finding_report"
       ? "finding_report"
       : "task_report";
     const [root, activeCanvas, oldestPendingReport] = await Promise.all([

@@ -1213,7 +1213,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/canvases/{id}/messages",
     summary: "发送人工消息或回复指定人工请求",
-    description: "message_id 是客户端 UUID 幂等键；同 ID 更改目标、hub_mode、resume_from_job_id、版本、正文或附件返回 409。target.kind=hub 在无活跃 Hub 时尝试自动唤醒，若任务已归档、已完成交付或 Hub 轮次达上限则返回结构化 409（HUB_WAKE_CANVAS_ARCHIVED / HUB_WAKE_TASK_FINISHED / HUB_WAKE_BUDGET_EXHAUSTED / HUB_WAKE_UNAVAILABLE）；支持可选 hub_mode（auto | fresh | resume）与 resume_from_job_id（仅限同画布终态历史 Hub）：底层仍创建新 hub_reason Job 并保持历史只读不可变，导入范围严格限定于所选历史 Hub 自身对话与该轮消息（scope=selected_hub_only，不混入其他成员或其他轮次消息），画布已有活跃 Hub 时携带 resume_from_job_id 返回 409 HUB_RESUME_CONFLICT_ACTIVE_HUB，源无效返回 409 HUB_RESUME_SOURCE_INVALID；符合安全投影边界的 Pi 旧 Hub 优先走 restricted_native 受限原生对话导入，DSH 或含压缩/OM 的旧 Hub 自动降级为 structured_excerpt 结构化摘录续接并在 202 回执（hub_resume）、审计及过程流诊断中如实标注；若任务处于暂停态，202 响应携带 canvas_paused=true 仅标明保存时的画布暂停状态，不阻止已有活跃 Attempt 接收投递，也不承诺解除暂停后的具体调度时机。target.kind=request 须携带 request_id/expected_revision，先保存回复并返回 202/reply_saved；断点准备、暂停或外部效果阻塞时回复仍保留。Scheduler 经文件完整性、旧进程退出、预算、快照、授权及队列准入后分配唯一新执行；泛 job/hub 消息不能恢复 waiting_human。附件仍需同项目 active project-scope 与 assets:read。注入 unknown 不自动重发，ACK 与完成分别记账。",
+    description: "message_id 是客户端 UUID 幂等键；同 ID 更改目标、hub_mode、resume_from_job_id、parallel_dispatch 授权位、版本、正文或附件返回 409。target.kind=hub 在无活跃 Hub 时尝试自动唤醒，若任务已归档、已完成交付或 Hub 轮次达上限则返回结构化 409（HUB_WAKE_CANVAS_ARCHIVED / HUB_WAKE_TASK_FINISHED / HUB_WAKE_BUDGET_EXHAUSTED / HUB_WAKE_UNAVAILABLE）；支持可选 hub_mode（auto | fresh | resume）与 resume_from_job_id（仅限同画布终态历史 Hub）：底层仍创建新 hub_reason Job 并保持历史只读不可变，导入范围严格限定于所选历史 Hub 自身对话与该轮消息（scope=selected_hub_only，不混入其他成员或其他轮次消息），画布已有活跃 Hub 时携带 resume_from_job_id 返回 409 HUB_RESUME_CONFLICT_ACTIVE_HUB，源无效返回 409 HUB_RESUME_SOURCE_INVALID；符合安全投影边界的 Pi 旧 Hub 优先走 restricted_native 受限原生对话导入，DSH 或含压缩/OM 的旧 Hub 自动降级为 structured_excerpt 结构化摘录续接并在 202 回执（hub_resume）、审计及过程流诊断中如实标注；普通消息（parallel_dispatch 省略或 false）严格保持 canvas_busy 与 waiting_human 调度门禁不变，仅显式传入 target.parallel_dispatch=true 时才授权目标 Hub 豁免 canvas_busy（仍遵守 activeHub、waiting_human、pendingHubOlder、root_finished 与 Plan v2 约束）并记入审计；若任务处于暂停态，202 响应携带 canvas_paused=true 仅标明保存时的画布暂停状态，不阻止已有活跃 Attempt 接收投递，也不承诺解除暂停后的具体调度时机。target.kind=request 须携带 request_id/expected_revision，先保存回复并返回 202/reply_saved；断点准备、暂停或外部效果阻塞时回复仍保留。Scheduler 经文件完整性、旧进程退出、预算、快照、授权及队列准入后分配唯一新执行；泛 job/hub 消息不能恢复 waiting_human。附件仍需同项目 active project-scope 与 assets:read。注入 unknown 不自动重发，ACK 与完成分别记账。",
     scope: "tasks:write",
     tags: ["Tasks"],
     body: {
@@ -1230,6 +1230,7 @@ const OPS: Op[] = [
             kind: { type: "string", enum: ["hub", "job", "request"] },
             hub_mode: { type: "string", enum: ["auto", "fresh", "resume"], description: "kind=hub 时可选：auto（默认）、fresh（新开干净 Hub）、resume（续接指定历史 Hub，须配合 resume_from_job_id）" },
             resume_from_job_id: { type: "string", format: "uuid", description: "kind=hub 且续接历史 Hub 时指定同画布终态 hub_reason Job ID" },
+            parallel_dispatch: { type: "boolean", description: "kind=hub 时可选，默认 false；仅显式为 true 时授权 Hub 豁免 canvas_busy 并行增派新工作（仍遵守 waiting_human 与既有内核门禁）" },
             node_id: { type: "string", format: "uuid", description: "kind=job 时必填" },
             request_id: { type: "string", format: "uuid", description: "kind=request 时必填，精确绑定当前人工请求" },
             expected_revision: { type: "integer", minimum: 0, description: "kind=request 时必填，请求当前 revision" },

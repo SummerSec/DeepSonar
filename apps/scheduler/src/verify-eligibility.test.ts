@@ -159,6 +159,32 @@ test("Hub eligibility blocks active Hub, role, and waiting-human work", () => {
   assert.equal(graphEligibilityReason(base, { activeWaitingHuman: true }), "waiting_human");
   assert.equal(graphEligibilityReason(base, { activeRole: true }), "canvas_busy");
   assert.equal(graphEligibilityReason(base, {}), null);
+
+  // #1629: ordinary human_message Hub MUST NOT bypass canvas_busy or waiting_human —
+  // asking progress or leaving a note cannot silently spawn parallel execution or mutate plans.
+  const ordinaryHumanHub = { type: "hub_reason", payload_json: { trigger: { kind: "human_message", message_id: "m-ordinary" } } } as const;
+  assert.equal(graphEligibilityReason(ordinaryHumanHub, { activeRole: true }), "canvas_busy");
+  assert.equal(graphEligibilityReason(ordinaryHumanHub, { activeWaitingHuman: true }), "waiting_human");
+  assert.equal(graphEligibilityReason(ordinaryHumanHub, { activeRole: true, activeWaitingHuman: true }), "waiting_human");
+  assert.equal(graphEligibilityReason(ordinaryHumanHub, {}), null);
+
+  // ONLY explicitly authorized parallel_dispatch Hub bypasses canvas_busy,
+  // while activeHub, waiting_human, pendingHubOlder, and root_finished remain strictly enforced.
+  const parallelHub = {
+    type: "hub_reason",
+    payload_json: { trigger: { kind: "human_message", message_id: "m-parallel", parallel_dispatch: true } },
+  } as const;
+  assert.equal(graphEligibilityReason(parallelHub, { activeRole: true }), null);
+  assert.equal(graphEligibilityReason(parallelHub, { activeRole: true, activeWaitingHuman: true }), "waiting_human");
+  assert.equal(graphEligibilityReason(parallelHub, { activeWaitingHuman: true }), "waiting_human");
+  assert.equal(graphEligibilityReason(parallelHub, { activeHub: true }), "hub_active");
+  assert.equal(graphEligibilityReason(parallelHub, { pendingHubOlder: true }), "hub_pending_older");
+  assert.equal(graphEligibilityReason(parallelHub, { rootStatus: "analysis_complete" }), "root_finished");
+
+  const upgradedPendingHub = { type: "hub_reason", payload_json: { parallel_dispatch_authorized: true } } as const;
+  assert.equal(graphEligibilityReason(upgradedPendingHub, { activeRole: true }), null);
+  assert.equal(graphEligibilityReason(upgradedPendingHub, { activeWaitingHuman: true }), "waiting_human");
+  assert.equal(graphEligibilityReason(upgradedPendingHub, { activeHub: true }), "hub_active");
   assert.equal(graphEligibilityReason({ type: "report" }, { pendingReportOlder: true }), "report_pending_older");
   assert.equal(graphEligibilityReason({ type: "report" }, { rootStatus: "analysis_complete" }), null);
   assert.equal(

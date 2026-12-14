@@ -31,6 +31,7 @@ export function ArchivedMemberChat({
   canvasId,
   projectId,
   humanMessages,
+  offerParallelDispatch = false,
   onHandoffToHub,
   onSent,
 }: {
@@ -38,6 +39,7 @@ export function ArchivedMemberChat({
   canvasId: string;
   projectId: string | null;
   humanMessages: readonly CanvasHumanMessage[];
+  offerParallelDispatch?: boolean;
   onHandoffToHub?: (member: GroupChatMember) => void;
   onSent: (msg: CanvasHumanMessage) => void;
 }) {
@@ -116,6 +118,7 @@ export function ArchivedMemberChat({
               targetNodeId={member.nodeId}
               targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
               allowWakeHub={member.isHub}
+              offerParallelDispatch={member.isHub && offerParallelDispatch}
               onHandoffToHub={!member.isHub && onHandoffToHub ? () => onHandoffToHub(member) : undefined}
               onSent={onSent}
             />
@@ -374,6 +377,7 @@ export function SelectedMemberChatPane({
   projectId,
   executionPaused,
   memberMessages,
+  offerParallelDispatch = false,
   onBackToGroup,
   onOpenJob,
   onHandoffToHub,
@@ -387,6 +391,7 @@ export function SelectedMemberChatPane({
   projectId: string | null;
   executionPaused: boolean;
   memberMessages: readonly CanvasHumanMessage[];
+  offerParallelDispatch?: boolean;
   onBackToGroup: () => void;
   onOpenJob: (jobId: string) => void;
   onHandoffToHub?: (member: GroupChatMember) => void;
@@ -468,6 +473,7 @@ export function SelectedMemberChatPane({
           canvasId={canvasId}
           projectId={projectId}
           humanMessages={memberMessages}
+          offerParallelDispatch={member.isHub && offerParallelDispatch}
           onHandoffToHub={onHandoffToHub}
           onSent={onSent}
         />
@@ -475,7 +481,6 @@ export function SelectedMemberChatPane({
     </>
   );
 }
-
 /** 群聊无活跃 Hub 时的双模式唤醒选择器（新开干净 Hub / 续接指定历史 Hub）。 */
 export function GroupHubWakeModePicker({
   mode,

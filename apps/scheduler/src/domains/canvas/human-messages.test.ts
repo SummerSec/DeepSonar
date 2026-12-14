@@ -136,3 +136,14 @@ test("dual-mode Hub resume validates source, conflicts active Hub, checks idempo
   assert.match(service, /HUB_RESUME_SOURCE_INVALID/);
   assert.match(service, /existingResumeJobId === requestedResumeJobId && existingHubMode === requestedHubMode/);
 });
+
+test("parallel_dispatch authorization is explicit, idempotency-checked, audited, and never applied to ordinary messages", () => {
+  const service = readFileSync(new URL("./human-messages.ts", import.meta.url), "utf8");
+  const routes = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
+  assert.match(routes, /parallel_dispatch:\s*z\.boolean\(\)\.optional\(\)/);
+  assert.match(routes, /parallel_dispatch:\s*body\.target\.kind === "hub" && body\.target\.parallel_dispatch === true/);
+  assert.match(service, /existingParallelDispatch === parallelDispatch/);
+  assert.match(service, /if \(parallelDispatch && String\(targetJob\.status\) === "pending"\)/);
+  assert.match(service, /parallel_dispatch_authorized/);
+  assert.doesNotMatch(service, /human_message_attached/);
+});

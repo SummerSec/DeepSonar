@@ -32,6 +32,8 @@ export interface InlineJobMessageComposerProps {
   targetLabel?: string;
   /** 允许对 Hub 即使在终态也直接发消息（后端自动唤醒新 Hub）。 */
   allowWakeHub?: boolean;
+  /** 画布是否存在活跃 Worker 且无活跃 Hub，用于决定是否提供显式并行增派开关（默认关闭）。 */
+  offerParallelDispatch?: boolean;
   /** 终态普通 Worker 无法直接注入时，提供带上下文一键转交 Hub 的快捷入口。 */
   onHandoffToHub?: () => void;
   onSent?: (message: CanvasHumanMessage) => void;
@@ -53,6 +55,7 @@ export function InlineJobMessageComposer({
   targetNodeId,
   targetLabel,
   allowWakeHub = false,
+  offerParallelDispatch = false,
   onHandoffToHub,
   onSent,
 }: InlineJobMessageComposerProps) {
@@ -69,12 +72,18 @@ export function InlineJobMessageComposer({
   const [body, setBody] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
+  const [parallelDispatch, setParallelDispatch] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "info" | "ok" | "error"; text: string } | null>(null);
 
   const isHub = jobType === "hub_reason";
   const isWaitingHuman = jobStatus === "waiting_human";
   const isActive = Boolean(jobStatus && HUMAN_MESSAGE_ACTIVE_STATUSES.has(jobStatus));
   const showArchivedHubModeSwitch = isHub && !isActive && allowWakeHub;
+  const showParallelToggle = Boolean(isHub && !isActive && allowWakeHub && offerParallelDispatch);
+
+  useEffect(() => {
+    if (!showParallelToggle) setParallelDispatch(false);
+  }, [showParallelToggle]);
 
   useEffect(() => {
     setResolvedNodeId(targetNodeId ?? null);
@@ -100,11 +109,16 @@ export function InlineJobMessageComposer({
     if (isWaitingHuman) return request.target;
     if (isHub && isActive) return { kind: "hub" };
     if (isHub && allowWakeHub) {
-      return resolveHubMessageTarget({ hasActiveHub: false, mode: hubWakeMode, resumeFromJobId: jobId });
+      return resolveHubMessageTarget({
+        hasActiveHub: false,
+        mode: hubWakeMode,
+        resumeFromJobId: jobId,
+        parallelDispatch: showParallelToggle && parallelDispatch,
+      });
     }
     if (isActive && resolvedNodeId) return { kind: "job", node_id: resolvedNodeId };
     return null;
-  }, [allowWakeHub, canvasId, hubWakeMode, isActive, isHub, isWaitingHuman, jobId, projectId, request.target, resolvedNodeId]);
+  }, [allowWakeHub, canvasId, hubWakeMode, isActive, isHub, isWaitingHuman, jobId, parallelDispatch, projectId, request.target, resolvedNodeId, showParallelToggle]);
 
   const trimmed = body.trim();
   const canSubmit = Boolean(
@@ -171,12 +185,14 @@ export function InlineJobMessageComposer({
       };
       setBody("");
       setFiles([]);
+      setParallelDispatch(false);
       const baseFeedback = formatHumanMessageSubmitFeedback({
         targetKind: isWaitingHuman ? "request" : target.kind,
         targetLabel: displayTarget,
         status: normalized.status,
         canvasPaused: Boolean(created.canvas_paused),
         hasActiveAttempt: Boolean(jobStatus && ACTIVE_ATTEMPT_JOB_STATUSES.has(jobStatus)),
+        parallelDispatch: Boolean(created.parallel_dispatch),
       });
       const resumeFeedback = formatHubResumeFeedback(normalized.hub_resume);
       setFeedback({
@@ -283,6 +299,30 @@ export function InlineJobMessageComposer({
               </button>
             </span>
           ))}
+        </div>
+      )}
+
+      {showParallelToggle && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1.5 font-mono text-[10px]">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={parallelDispatch}
+            disabled={busy}
+            onClick={() => setParallelDispatch((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 transition-colors ${
+              parallelDispatch
+                ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40"
+                : "text-[var(--muted)] hover:text-[var(--text)] ring-1 ring-[var(--line)]"
+            }`}
+          >
+            <span>{parallelDispatch ? "已授权并行增派（单次生效）" : "授权并行增派给 Hub"}</span>
+          </button>
+          <span className="text-[var(--muted)]">
+            {parallelDispatch
+              ? "本次消息将授权 Hub 豁免活跃 Worker 忙碌门禁并立即调度增派"
+              : "默认普通消息遵守画布忙碌门禁，不立即发起新并行工作"}
+          </span>
         </div>
       )}
 

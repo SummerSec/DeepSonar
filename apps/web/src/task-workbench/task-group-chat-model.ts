@@ -505,11 +505,33 @@ export function resolveHubMessageTarget(input: {
   hasActiveHub: boolean;
   mode: HubWakeSelectionMode;
   resumeFromJobId?: string | null;
+  parallelDispatch?: boolean;
 }): Extract<CreateCanvasHumanMessage["target"], { kind: "hub" }> {
   if (input.hasActiveHub) return { kind: "hub" };
+  const parallel = input.parallelDispatch ? { parallel_dispatch: true as const } : {};
   const sourceId = input.resumeFromJobId?.trim() ?? "";
   if (input.mode === "resume" && sourceId) {
-    return { kind: "hub", hub_mode: "resume", resume_from_job_id: sourceId };
+    return { kind: "hub", hub_mode: "resume", resume_from_job_id: sourceId, ...parallel };
   }
-  return { kind: "hub", hub_mode: "fresh" };
+  return { kind: "hub", hub_mode: "fresh", ...parallel };
+}
+
+/**
+ * 仅当消息指向 Hub、画布无活跃 Hub、存在活跃 Worker、且无待回复人工请求或暂停态时，
+ * 才提供显式「授权并行增派给 Hub」开关（默认关闭，普通消息始终遵守 canvas_busy 门禁）。
+ */
+export function canOfferParallelHubDispatch(input: {
+  targetKind?: string | null;
+  hasActiveHub: boolean;
+  activeWorkerCount: number;
+  hasWaitingHuman: boolean;
+  executionPaused: boolean;
+}): boolean {
+  return (
+    input.targetKind === "hub"
+    && !input.hasActiveHub
+    && input.activeWorkerCount > 0
+    && !input.hasWaitingHuman
+    && !input.executionPaused
+  );
 }
