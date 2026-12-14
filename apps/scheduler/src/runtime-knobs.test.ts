@@ -281,3 +281,36 @@ test("unlimited bootstrap respects explicit layers and frozen historical limits"
   resolveRuntimeKnobs({ jobType: "audit", env: unlimited });
   assert.equal(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: old })?.job_token_max_requests, 500);
 });
+
+test("#1618 dispatch budget preflight rejects malformed snapshots before DB IO and classifies valid policies", async () => {
+  const {
+    ensureDispatchGatewayRequestBudget,
+    GatewayRequestBudgetError,
+    hasValidFrozenGatewayRequestBudget,
+  } = await import("./gateway-request-policy.js");
+  const validKnobs = freezeRuntimeKnobs(resolveRuntimeKnobs({ jobType: "audit", env }));
+  assert.equal(hasValidFrozenGatewayRequestBudget({ agent_cli: "pi", pi_extensions: [], runtime_knobs: validKnobs }), true);
+  assert.equal(hasValidFrozenGatewayRequestBudget({ agent_cli: "dsh", runtime_knobs: validKnobs }), true);
+  assert.equal(hasValidFrozenGatewayRequestBudget({ agent_cli: "claude-code", runtime_knobs: validKnobs }), false);
+  assert.equal(hasValidFrozenGatewayRequestBudget({ agent_cli: "pi", pi_extensions: [] }), false);
+  assert.equal(hasValidFrozenGatewayRequestBudget(null), false);
+
+  let transactions = 0;
+  const noDb = {
+    begin: async () => { transactions += 1; assert.fail("malformed snapshot must fail before opening DB transaction"); },
+  } as unknown as Parameters<typeof ensureDispatchGatewayRequestBudget>[0];
+  await assert.rejects(
+    ensureDispatchGatewayRequestBudget(noDb, {
+      jobId: "job-fixture",
+      attemptId: "attempt-fixture",
+      snapshot: { agent_cli: "pi", pi_extensions: [] },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof GatewayRequestBudgetError);
+      assert.equal(error.code, "GATEWAY_REQUEST_BUDGET_INVALID");
+      assert.deepEqual(error.missing_fields, ["agent_snapshot_json.runtime_knobs"]);
+      return true;
+    },
+  );
+  assert.equal(transactions, 0);
+});

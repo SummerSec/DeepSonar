@@ -219,3 +219,24 @@ test("#1309 adopt only exact Job/Attempt ownership, and never guess on duplicate
     assert.equal(classifyProvisionAdoption([foreign], job, attempt).outcome, "absent");
   }
 });
+
+test("#1618 预算回执必须在运行 IO 与自动 provision 重试建新 Attempt 之前持久落库，且不放宽多 Attempt 缺失历史门禁", () => {
+  const dispatcher = readFileSync(new URL("./dispatcher.ts", import.meta.url), "utf8");
+  const retrySection = dispatcher.slice(
+    dispatcher.indexOf("export async function retryProvisioningJob"),
+    dispatcher.indexOf("async function retryTruncatedExecutionJob"),
+  );
+  assert.match(retrySection, /lockContinuationBudget\(tx, jobId\)/);
+  assert.match(retrySection, /ensureGatewayRequestBudget\(tx, jobId, owner\.agent_snapshot_json\)/);
+  assert.ok(
+    retrySection.indexOf("ensureGatewayRequestBudget") < retrySection.indexOf("txLifecycle.retryProvisioning"),
+    "retryProvisioningJob 必须在创建后继 Attempt 前落预算回执",
+  );
+  assert.match(dispatcher, /ensureDispatchGatewayRequestBudget\(sql, \{ jobId, attemptId, snapshot \}\)/);
+  assert.ok(
+    dispatcher.indexOf("ensureDispatchGatewayRequestBudget") < dispatcher.indexOf("runner.provision("),
+    "dispatch 首个检查点必须在 provision 之前持久写预算回执",
+  );
+  const policy = readFileSync(new URL("./gateway-request-policy.ts", import.meta.url), "utf8");
+  assert.match(policy, /if \(Number\(attempts\.count\) > 1\) throw new GatewayRequestBudgetError\("GATEWAY_REQUEST_BUDGET_HISTORY_MISSING"\)/);
+});
