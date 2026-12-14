@@ -18,14 +18,14 @@ DEEPSONAR_WEB_IMAGE=<registry>/deepsonar-web@sha256:<digest>
 DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/deepsonar-image-admission@sha256:<digest>
 ```
 
-四行随 Release 回写到 `.env.example`。`deploy.sh` / `deploy.ps1`（共享校验见 `platform-images.sh` 与
-`Assert-PlatformImageContract`）发现旧变量、可变 tag、仓库名不符、重复/非规范平台变量或缺版本时 fail closed，并打印应复制的四行；
+四行在 Release 构建并发布完成后，由 `release-writeback` 事后回写到默认分支 `.env.example`；由于已发布的 `vX.Y.Z` Git tag 不可变，**tag 快照里的 `.env.example` 仍为上一版本**（如 `v0.8.5` tag 内为 `0.8.4`）。查询某指定版本的平台不可变镜像引用时，必须以该版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform.images.*.registry_refs`）为准，不要直接从目标 tag 的 `.env.example` 抄写。`deploy.sh` / `deploy.ps1`（共享校验见 `platform-images.sh` 与
+`Assert-PlatformImageContract`）发现旧变量、可变 tag、仓库名不符、重复/非规范平台变量或缺版本时 fail closed，并打印校验提示；
 不自动补写、不回退 tag。`worker-join` 不运行平台镜像，只拒绝旧变量。`up real build` 临时把平台镜像标记为
 `deepsonar-*:local-build`，不改写 `.env`。受控维护升级入口见下节。
 
 ## 受控升级与中断恢复（#740）
 
-Shell 和 PowerShell 共用维护升级控制器 `platform-upgrade-maintenance-host.mjs`，宿主需 Node.js >=22、Docker Compose/buildx，以及进程环境中的 `DEEPSONAR_ADMIN_TOKEN`。目标必须是官方清单的不可变平台镜像和向前的稳定版本。维护路径已接入数据库身份隔离、候选库 schema 重建、同目标续做和受管 SSH 节点；**真实单机/多节点成功场景已通过，选定 11 项中断、排空、备份损坏与多节点恢复场景已通过，最终组合基线镜像待验收；证据范围见 [隔离演练](UPGRADE_REHEARSAL.md)**。默认使用 prod + real + OpenSandbox overlay；其他布局由 Node CLI 重复 `--compose-file` 明确绑定。
+Shell 和 PowerShell 共用维护升级控制器 `platform-upgrade-maintenance-host.mjs`，宿主需 Node.js >=22、Docker Compose/buildx，以及进程环境中的 `DEEPSONAR_ADMIN_TOKEN`。目标必须是官方 Release 清单（`runtime-image-registry.json`）中的同版本不可变平台镜像和向前的稳定版本；更换镜像不会替换宿主机 Compose 文件，开始维护前必须对照目标版本更新并核对实际生效的 Compose（含所有 `-f` 覆盖文件，例如 #1604 对 `docker-compose.prod.yml` 中 `backup` 服务的修复），激活后须以受限运行角色产出新 `deepsonar-*.sql.gz` 归档并在独立空库恢复核验通过为准，不能以容器已启动代替。维护路径已接入数据库身份隔离、候选库 schema 重建、同目标续做和受管 SSH 节点；**真实单机/多节点成功场景已通过，选定 11 项中断、排空、备份损坏与多节点恢复场景已通过，最终组合基线镜像待验收；证据范围见 [隔离演练](UPGRADE_REHEARSAL.md)**。默认使用 prod + real + OpenSandbox overlay；其他布局由 Node CLI 重复 `--compose-file` 明确绑定。
 
 Linux 使用 `flock` 和文件/目录 `fsync`；Windows 原生后端使用本地 NTFS 的独占内核句柄、受保护私有 DACL、write-through 替换及 flush。锁由宿主进程持有，写文件的子进程借用同一锁直到 I/O 结束，避免宿主崩溃后孤儿写入与下一代交错；不需手删锁文件。Windows 拒绝网络盘、非 NTFS 与 reparse 路径。原生 Windows CI 单独验证锁竞争、进程终止、ACL 与文件替换；Linux PowerShell 测试不代替原生证据，也不证明真实 Windows Docker 部署或断电恢复验收。
 
