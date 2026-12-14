@@ -672,15 +672,16 @@ export function createPiMainRequestBudgetExtension(env = process.env, delegate =
                   phase = 'thinking';
                   assertPiAnthropicThinkingBudget(prepared.model, prepared.options, clamped);
                 } catch (error) {
-                  // #1228: 这一段失败时，既保留分段宿主码（便于稳定识别），
-                  // 也让原始错误名进入诊断（名称是标识符，不含正文）。
+                  // #1228 / #1609: 内层已标宿主码（如 PI_MAIN_BUDGET_THINKING_MINIMUM、
+                  // PI_MAIN_BUDGET_CLAMP_NO_CANDIDATE）原样透传；其余异常用宿主码包装
+                  // 同一白名单诊断投影，确保 PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED 进入序列化
+                  // errorMessage（只读/冻结对象同样生效），且不扩大日志错误内容。
                   if (error && typeof error === 'object' && hostFailures.has(error)) throw error;
-                  // 只在没有既有 reason 时补标：内层宿主码（如 THINKING_MINIMUM）与 SDK 自带 reason
-                  // 都是更精确的失败原因，不能被这里覆盖；只读对象写不进去也不算新失败。
-                  if (error && typeof error === 'object' && error.reason == null) {
-                    try { error.reason = 'PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED'; } catch { /* 只读错误对象保持原样 */ }
+                  if (error && typeof error === 'object') {
+                    const detail = requestDiagnostic(error, stage, options?.signal, phase);
+                    hostFailures.set(error, 'PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED; diagnostic=' + JSON.stringify(detail));
+                    throw error;
                   }
-                  if (error && typeof error === 'object') throw error;
                   fail('PI_MAIN_BUDGET_CLAMP_BLOCK_FAILED');
                 }
               }
