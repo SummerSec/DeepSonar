@@ -43,8 +43,10 @@ Image Admission       PGSTY Silo（共享资产 S3 API，默认 127.0.0.1:9000�
 
 **首次安装前核对（不可跳过）**：
 
-1. **先从目标官方 Release 清单获取并核对四项配置**：从目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform.version` 与 `platform.images.{scheduler,web,image-admission}.registry_refs.<channel>`）取得同版本的 `DEEPSONAR_VERSION` 与三条不可变 `@sha256:` 平台镜像引用。若当前检出的是某个 `vX.Y.Z` tag 快照，其 `deploy/.env.example` 与 `deploy/runtime-image-registry.json` 可能滞后于对应 Release（例如 `v0.8.5` tag 中均为 `0.8.4`）。首次启动前请先由模板准备 `deploy/.env` 并写入目标 Release 的上述四行，或在启动前核对 `deploy/.env` 中的生效值确为目标版本。
-2. **首次启动前核对实际生效的宿主 Compose（含全部覆盖文件）**：使用 `docker compose -p deepsonar --env-file deploy/.env -f ... config` 检查合并后的编排与镜像引用，确认与目标版本一致后再启动。
+1. **先从目标官方 Release 清单获取并核对四项配置**：从目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform.version` 与 `platform.images.{scheduler,web,image-admission}.registry_refs.<channel>`）取得同版本的 `DEEPSONAR_VERSION` 与三条不可变 `@sha256:` 平台镜像引用。若当前检出的是某个 `vX.Y.Z` tag 快照，其 `deploy/.env.example` 与 `deploy/runtime-image-registry.json` 可能滞后于对应 Release（例如 `v0.8.5` tag 中均为 `0.8.4`）。
+   - **空机首次安装（保留自动初始化）**：保持 `deploy/.env` **尚不存在**，先仅将 `deploy/.env.example` 中的上述四行更新为目标 Release 值（或使用已合入该版 `release-writeback` 的默认分支），再运行下方一键命令；这样脚本才会执行首次初始化（生成 `deploy/bootstrap-admin/password`、随机数据库口令与引导 Token、`deploy/master.key`）并写入目标版本镜像。**不要**先手抄 `cp deploy/.env.example deploy/.env` 再改四行（残留 `change-me-*` 会被脚本直接拒绝，且不会生成管理员初始密码文件），也**不要**为绕过初始化而删除已有部署的 `deploy/.env`。
+   - **由外部秘密管理器预先提供完整 `deploy/.env`**：若运行脚本前 `deploy/.env` 已存在，必须一并写入目标 Release 的四项引用、替换全部 `change-me-*` 占位符并自行准备 `deploy/bootstrap-admin/password`（详见 [登录](#登录)）。
+2. **首次启动前核对实际生效的宿主 Compose（含全部覆盖文件）**：使用 `docker compose -p deepsonar --env-file deploy/.env -f ... config`（若 `deploy/.env` 尚未生成，可先用已更新四行的 `--env-file deploy/.env.example` 预览合并结果）检查编排与镜像引用，确认与目标版本一致后再启动。
 3. **不要依赖部署脚本校验来发现旧模板**：`deploy.sh` / `deploy.ps1` 在 `deploy/.env` 不存在时会直接复制 `deploy/.env.example`，且镜像契约校验（`platform-images.sh` / `Assert-PlatformImageContract`）仅检查仓库名、digest 语法与版本格式，**不会将四项绑定核对到目标 Release**；格式合法的旧版本 pin 会通过校验并静默安装旧版本。若校验报错，脚本打印的参考四行同样来自本地 `deploy/.env.example`，切勿照抄其中的旧值。
 
 ```bash
@@ -66,7 +68,7 @@ pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real p
 
 脚本按顺序执行以下步骤：
 
-1. **初始化配置与密钥**：若 `deploy/.env` 尚不存在，脚本直接复制 `deploy/.env.example` 生成 `deploy/.env`（填充随机库密码、引导 Token、Silo 凭据）并生成 `deploy/master.key`（凭据加密主密钥，勿提交 Git）；若已按上述前置步骤预置包含目标 Release 四项引用的 `deploy/.env`，脚本保留这些镜像与版本值并仅补齐缺失密钥与 `change-me-*` 占位符。
+1. **初始化配置与密钥**：仅当 `deploy/.env` 尚不存在时，脚本执行首次初始化——生成 `deploy/bootstrap-admin/password`、复制 `deploy/.env.example` 为 `deploy/.env` 并自动替换其中的 `change-me-postgres-password` 与 `change-me-bootstrap-admin-token`，随后补齐 Silo / Worker 密钥并生成 `deploy/master.key`（凭据加密主密钥，勿提交 Git）。若 `deploy/.env` 已存在，脚本会跳过首次管理员密码文件生成与数据库口令/引导 Token 替换，仅补齐缺失的 Silo / Worker 密钥；文件若仍残留任何 `change-me-*` 占位符，`deploy.sh` 与 `deploy.ps1` 均直接拒绝继续。
 2. **校验平台镜像契约（#740）**：检查 `DEEPSONAR_SCHEDULER_IMAGE`、`DEEPSONAR_WEB_IMAGE`、`DEEPSONAR_IMAGE_ADMISSION_IMAGE` 均为对应仓库的不可变引用 `<registry>/<name>@sha256:<64 位小写 hex>`，且显式声明无 `v` 前缀的 `DEEPSONAR_VERSION`。若 `deploy/.env` 或进程环境残留已删除的 `DEEPSONAR_IMAGE_TAG`、可变 tag、仓库名不符或缺版本，脚本会拒绝继续（fail closed）；但该校验不核对目标 Release 版本一致性，报错时打印的参考四行也可能来自滞后的本地 `.env.example`，不可直接采用其中的旧值，须以目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准。通过后按 digest 从选定通道（默认阿里云 ACR）拉取。
 3. **拉取 Silo 镜像**：优先拉取同 registry、带 `DEEPSONAR_VERSION` 标签的 `deepsonar-silo`，将 RepoDigest（或 tag）写入 `SILO_IMAGE`；标签不存在时回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。若用户已覆盖为其它镜像，脚本不改写。
 4. **拉取共享资产 helper（仅 real）**：优先拉取同 registry、`DEEPSONAR_VERSION` 标签的 `deepsonar-assets-helper`，将 RepoDigest 写入 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`；标签不存在时回退 busybox pin。用户覆盖值必须是不可变 `sha256` digest，拉取失败即停止部署。
