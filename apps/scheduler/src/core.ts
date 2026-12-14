@@ -16,7 +16,7 @@ import {
   type EventEnvelopeInput,
   type EffectiveFindingProtocol,
 } from "@deepsonar/shared-types";
-import { config } from "./config.js";
+import { config, DEFAULT_PROVISION_CONCURRENCY } from "./config.js";
 import {
   RUNTIME_KNOB_BOUNDS,
   asBoundedInt,
@@ -607,7 +607,7 @@ function envDefaultRules(): ProjectRules {
     maxJobsPerProject: asConcurrencyLimit(config.limits.maxJobsPerProject, null),
     maxConcurrentJobs: asConcurrencyLimit(config.limits.maxJobsPerProject, null),
     maxConcurrentJobsSource: "global",
-    maxConcurrentProvisioning: asConcurrencyLimit(config.limits.maxConcurrentProvisioning, null),
+    maxConcurrentProvisioning: asConcurrencyLimit(config.limits.maxConcurrentProvisioning, DEFAULT_PROVISION_CONCURRENCY),
     maxConcurrentByProvider: {},
     maxConcurrentByAgentCli: {},
   };

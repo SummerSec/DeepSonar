@@ -44,7 +44,11 @@ test("quota preflight accepts unlimited defaults and explicit values without mig
       const snapshot = fixture(); snapshot.environment[key] = value;
       assert.deepEqual(codes(snapshot), []);
     }
-    for (const value of ["0", "-1", "1.5", "1001", "private-invalid"]) {
+    if (key === "PROVISION_CONCURRENCY") {
+      const snapshot = fixture(); snapshot.environment[key] = "unlimited";
+      assert.deepEqual(codes(snapshot), []);
+    }
+    for (const value of ["0", "-1", "1.5", "1001", "private-invalid", ...(key === "PROVISION_CONCURRENCY" ? [] : ["unlimited"])]) {
       const snapshot = fixture(); snapshot.environment[key] = value;
       const result = validatePlatformUpgradeSnapshot(snapshot);
       assert.ok(result.blocking_errors.some(error => error.location === `environment.${key}`));

@@ -54,15 +54,25 @@ function usageLimit(name: string, max: number, allowUnlimited = false): number {
   if (process.env.DEEPSONAR_OFFLINE_PREFLIGHT === "1") return 0;
   throw new Error(`[config] ${name} must be an integer between 0 and ${max}`);
 }
-/** Missing concurrency caps are unlimited. Explicit invalid caps reject startup. */
-function concurrencyLimit(name: string): number | null {
+/** 沙箱启动并发默认值（覆盖 #1123 单项）：削平并发冷启动尖峰，显式 unlimited 或库内 null 仍表示不限。 */
+export const DEFAULT_PROVISION_CONCURRENCY = 2;
+
+/** Missing concurrency caps use defaultValue (null=unlimited). Explicit invalid caps reject startup. */
+function concurrencyLimit(
+  name: string,
+  defaultValue: number | null = null,
+  options?: { allowUnlimitedKeyword?: boolean },
+): number | null {
   const raw = process.env[name];
-  if (raw === undefined || raw.trim() === "") return null;
+  if (raw === undefined || raw.trim() === "") return defaultValue;
+  if (options?.allowUnlimitedKeyword && /^unlimited$/i.test(raw.trim())) return null;
   const value = Number(raw);
   if (Number.isInteger(value) && value >= 1 && value <= 1000) return value;
   configInputErrors.add(name);
-  if (process.env.DEEPSONAR_OFFLINE_PREFLIGHT === "1") return null;
-  throw new Error(`[config] ${name} must be an integer between 1 and 1000, or blank for unlimited`);
+  if (process.env.DEEPSONAR_OFFLINE_PREFLIGHT === "1") return defaultValue;
+  throw new Error(
+    `[config] ${name} must be an integer between 1 and 1000${options?.allowUnlimitedKeyword ? ", unlimited" : ""}, or blank`,
+  );
 }
 /** Bounded positive integer configuration; invalid or out-of-range values use the safe default. */
 function boundedInt(name: string, dflt: number, max: number): number {
@@ -200,8 +210,10 @@ export const config = {
   limits: {
     maxGlobalJobs: concurrencyLimit("MAX_GLOBAL_JOBS"),
     maxJobsPerProject: concurrencyLimit("MAX_JOBS_PER_PROJECT"),
-    /** Provisioning admission 兜底；落库的全局规则拥有最终权威。 */
-    maxConcurrentProvisioning: concurrencyLimit("PROVISION_CONCURRENCY"),
+    /** Provisioning admission 兜底（默认 2）；落库的全局规则拥有最终权威，显式 null 表示不限。 */
+    maxConcurrentProvisioning: concurrencyLimit("PROVISION_CONCURRENCY", DEFAULT_PROVISION_CONCURRENCY, {
+      allowUnlimitedKeyword: true,
+    }),
     maxFollowupsPerJob: int("MAX_FOLLOWUPS_PER_JOB", 60),
     maxFollowupDepth: int("MAX_FOLLOWUP_DEPTH", 12),
     maxAutoRetries: int("MAX_AUTO_RETRIES", 6),
