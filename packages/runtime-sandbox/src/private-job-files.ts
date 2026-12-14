@@ -216,6 +216,9 @@ export function privateFilesDeadlineMs(env: Record<string, string | undefined> =
   return Number.isSafeInteger(raw) && raw >= 100 && raw < 15_000 ? raw : 15_000;
 }
 
+/** 握手/建连（process.write 之前）的瞬态重试退避；写入凭据后绝不重试。 */
+const START_RETRY_BACKOFF_MS = [50, 100, 200, 400, 800] as const;
+
 async function runPrivateFileProtocol(
   host: RuntimeHost,
   operation: "create" | "check" | "cleanup" | "pi-auth",
@@ -240,12 +243,35 @@ async function runPrivateFileProtocol(
   // #1311：截止时间必须覆盖整个操作。此前从 runAsync 返回后才开始计时，
   // 宿主启动慢、或启动阶段卡住时永远等不到 15 秒边界。
   const deadlineMs = privateFilesDeadlineMs();
+  const deadlineAt = Date.now() + deadlineMs;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(privateFilesRejected("timeout", operation, { timeout_ms: deadlineMs })), deadlineMs);
   });
+  const startProcess = async (): Promise<Awaited<ReturnType<RuntimeHost["runAsync"]>>> => {
+    for (let attempt = 0; ; attempt += 1) {
+      if (settled) throw privateFilesRejected("timeout", operation, { timeout_ms: deadlineMs });
+      if (attempt > 0) {
+        const delayMs = START_RETRY_BACKOFF_MS[attempt - 1];
+        const remainingMs = deadlineAt - Date.now();
+        if (delayMs === undefined || remainingMs <= 0) {
+          throw privateFilesRejected("transport_unreachable", operation, { exited: false, stderr_present: stderrSeen });
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(delayMs, remainingMs)));
+        if (settled) throw privateFilesRejected("timeout", operation, { timeout_ms: deadlineMs });
+      }
+      try {
+        return await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
+      } catch (error) {
+        if (settled) throw privateFilesRejected("timeout", operation, { timeout_ms: deadlineMs });
+        if (error instanceof Error && rejectedByProtocol.has(error)) throw error;
+        // 仅在尚未调用 process.write 发送任何凭据字节前重试握手/建连（零副作用）。
+        if (attempt >= START_RETRY_BACKOFF_MS.length || Date.now() >= deadlineAt) throw error;
+      }
+    }
+  };
   const run = async (): Promise<void> => {
     // 宿主启动也在 try 内：启动失败同样是可归因的协议异常，不能裸抛原始消息。
-    process = await host.runAsync(command, { pty: false, diagnosticSecrets: Object.values(files) });
+    process = await startProcess();
     if (settled) { await killOnce(); return; }
     const completion = (async () => {
       let output = "";
@@ -299,10 +325,48 @@ async function runPrivateFileProtocol(
   }
 }
 
-// #1394：刚创建的沙箱里 execd 可能还没开始监听，此时 create 会以「没有 exit 帧」失败，
-// 被归因成 transport_unreachable 并直接报废任务。这里先做只读探活（执行 `true`，
-// 不写任何文件），在同一个 15s 预算内退避重试，等宿主真正可用再写凭据。
+// #1394：刚创建的沙箱里 execd（/command 与 /pty WebSocket）可能还没开始监听，
+// 此时 create 会以「没有 exit 帧」失败并直接报废任务。这里先做只读探活（执行 `true`，
+// 不写任何文件），同时覆盖 HTTP /command 与 PTY WebSocket，在同一个 15s 预算内退避重试。
 const READY_PROBE_BACKOFF_MS = [50, 100, 200, 400, 800, 1600, 3200] as const;
+
+async function probePtyReady(host: RuntimeHost, deadlineAt: number): Promise<boolean> {
+  if (typeof host.runAsync !== "function") return true;
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 0) return false;
+  let proc: Awaited<ReturnType<RuntimeHost["runAsync"]>> | undefined;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const killProbe = async (): Promise<void> => {
+    const late = proc;
+    proc = undefined;
+    try { await late?.kill(); } catch { /* 清理失败不影响探活结果 */ }
+  };
+  const expired = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      void killProbe();
+      resolve(false);
+    }, remainingMs);
+  });
+  const runProbe = (async (): Promise<boolean> => {
+    proc = await host.runAsync("true", { pty: false });
+    if (timedOut) { await killProbe(); return false; }
+    let exitCode: number | null = null;
+    for await (const chunk of proc) {
+      if (chunk.type === "exit") exitCode = chunk.exitCode;
+    }
+    return exitCode === 0 && Date.now() < deadlineAt;
+  })().catch(async () => {
+    await killProbe();
+    return false;
+  });
+  try {
+    return await Promise.race([runProbe, expired]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /**
  * #1394 关单口径：探活必须在预算内给出结论。单次探活卡住不能无限等，超期才返回的
@@ -318,6 +382,7 @@ export async function waitForSandboxReady(
   const unavailable = (count: number): Error =>
     privateFilesRejected("host_unavailable", "create", { timeout_ms: deadlineMs, count });
   let attempts = 0;
+  let commandReady = false;
   for (let index = 0; index < READY_PROBE_BACKOFF_MS.length; index += 1) {
     const budgetMs = deadlineAt - Date.now();
     if (budgetMs <= 0) throw unavailable(attempts);
@@ -334,9 +399,14 @@ export async function waitForSandboxReady(
     });
     let ready = false;
     try {
-      const probe = await Promise.race([host.run("true"), expired]);
-      // 成功必须发生在期限内：超期后迟到的成功不改判（否则会继续写凭据）。
-      ready = probe.exitCode === 0 && Date.now() < deadlineAt;
+      if (!commandReady) {
+        const probe = await Promise.race([host.run("true"), expired]);
+        // 成功必须发生在期限内：超期后迟到的成功不改判（否则会继续写凭据）。
+        commandReady = probe.exitCode === 0 && Date.now() < deadlineAt;
+      }
+      if (commandReady) {
+        ready = await probePtyReady(host, deadlineAt);
+      }
     } catch (error) {
       // 预算内的传输失败只说明还没就绪，继续退避；超期与自有错误直接上抛。
       if (Date.now() >= deadlineAt) throw unavailable(attempts);
