@@ -232,8 +232,8 @@ export const config = {
   },
 
   rules: {
-    /** 默认只自动验证高危；项目/全局 `minVerifySeverity` 可覆盖 */
-    minVerifySeverity: str("MIN_VERIFY_SEVERITY", "high"),
+    /** 默认自动验证中危及以上；项目/全局 `minVerifySeverity` 可覆盖 */
+    minVerifySeverity: str("MIN_VERIFY_SEVERITY", "medium"),
     /**
      * wait_evidence 门禁结论不变的连续轮次上限（#519）。
      * 默认 2；0 关闭该刹车。范围 0..5。

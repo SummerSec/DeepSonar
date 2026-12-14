@@ -181,7 +181,7 @@ export async function preflightDeferredSemanticEvent(
 //   · Hub 等 care verify 跑完再决策（含 confirmed）
 //   · verify 调度永远 critical > high > …
 
-/** 严重度从高到低；minVerifySeverity=high 表示 critical+high */
+/** 严重度从高到低；minVerifySeverity=medium 表示 critical+high+medium */
 export const SEVERITY_RANK = ["critical", "high", "medium", "low", "info"] as const;
 export type SeverityRank = (typeof SEVERITY_RANK)[number];
 export type ConcurrentJobsSource = "project" | "global";
@@ -582,7 +582,7 @@ export async function normalizePendingJobPriority(jobId: string, db: typeof sql 
 }
 
 function defaultMinVerifySeverity(): SeverityRank {
-  return asSeverityRank(config.rules.minVerifySeverity, "high");
+  return asSeverityRank(config.rules.minVerifySeverity, "medium");
 }
 
 /** env 兜底默认值（全局规则未配置时的最终回落） */

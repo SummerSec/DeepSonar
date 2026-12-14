@@ -1469,7 +1469,7 @@ export async function canvasFindingsConverged(
   const rules = projectId
     ? await rulesForProject(tx as unknown as typeof sql, String(projectId))
     : null;
-  const minVerifySeverity = rules?.minVerifySeverity ?? "high";
+  const minVerifySeverity = rules?.minVerifySeverity ?? "medium";
 
   const findings = await tx`
     SELECT f.id, f.verify_status, f.title, f.severity
