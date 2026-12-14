@@ -36,7 +36,7 @@ address = "opensandbox.example.com"
 mode = "header"
 
 [egress]
-image = "ghcr.io/summersec/deepsonar-egress@sha256:e0726bbbacd5f63ba7383d22513b0f3614dc3006e9255b899a8e187557b75ae9"
+image = "ghcr.io/summersec/deepsonar-egress@sha256:74668494e254f9e64dc84c86e18613a0adc02e7194156e7f9ab17232a4fbbbbf"
 mode = "dns"
 disable_ipv6 = true
 readiness_timeout_seconds = 30.0
