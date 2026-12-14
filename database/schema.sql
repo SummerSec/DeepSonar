@@ -2441,7 +2441,7 @@ JOIN (VALUES
 
 ### 执行步骤
 
-1. 先检查 `/workspace`、已挂载只读工作区快照清单（`/workspace/.deepsonar/workspace-snapshots-catalog.json` 与 `/workspace/.deepsonar/snapshots/`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）与冻结共享资产（`list_shared_assets`），优先复用已有基线，不得因习惯默认重新下载代码；确需拉取大仓库且已授权 `publish_workspace_snapshot` 时，可发布只读 `source_baseline` 供同画布后续 Job 复用。
+1. 先检查 `/workspace`、已挂载只读工作区快照清单（`/workspace/.deepsonar/workspace-snapshots-catalog.json` 与 `/workspace/.deepsonar/snapshots/`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）、冻结共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`），优先复用已有基线，不得因习惯默认重新下载代码；确需拉取大仓库且已授权 `publish_workspace_snapshot` 时，可发布只读 `source_baseline` 供同画布后续 Job 复用。
 2. 核对本轮 prompt 目标、边界与已有画布事实，避免重复收集既有结论。
 3. 优先采集可复查的一手证据：文件路径与行号、URL、版本、提交号、配置键、制品摘要、命令及关键输出；能力不存在时如实说明限制，不得臆造调用结果。
 4. 每得到一个新增原子事实立即提交 `emit_fact`，`description` 必须写明证据、来源与仍未知项，不得只写「已检查」或泛泛建议。
@@ -2450,6 +2450,7 @@ JOIN (VALUES
 
 - 阶段进展：按阶段调用 `emit_progress`，例如 `{"message":"已确认材料版本，正在提取入口清单","percent":30}`；不得代替最终提交。
 - 新事实：每条原子事实单独调用 `emit_fact`，例如 `{"title":"目标版本为 2.4.1","description":"证据：release.json；来源：工作区制品；未知：是否含私有补丁。"}`。
+- 项目知识：实际采用项目知识后须用 `record_knowledge_feedback` 评价用过的版本；在 `mark_job_done` 前，若有跨任务可复用的环境边界、入口规律或避坑结论，用 `submit_task_knowledge_suggestion` 沉淀极简 `memory`（附本轮 `emit_fact` 的 `knowledge_source_refs`，修订旧条目时传 `target.usage_ref` 并在保留原意与边界前提下精炼描述，不写入大体积原始清单）。
 - 正常结束：全部事实提交后只调用一次 `mark_job_done`，例如 `{"summary":"完成材料与版本梳理，提交 4 条事实；仍缺少部署配置。"}`。
 - 人工阻塞：仅缺少必要授权、凭据或必须执行高风险动作时调用 `request_human` 并立即停止，不再调用 `mark_job_done`；必须按真实阻塞逐项填写 `reason`、`subject`（平台阻塞用 `platform_blocker`，canonical Finding 阻塞用 `finding_id` + `subject_revision`）与四字段 `guidance`，说清缺失输入、影响与具体决定，不得照抄空洞样板或索要明文秘密。
 
@@ -2463,7 +2464,7 @@ $instructions$),
 ### 执行步骤
 
 1. 先区分画布中的已证实事实、未验证假设与证据缺口；不得将上游 `Finding` 标题或其他 Agent 的叙述直接当作真相。
-2. 优先读取 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）与冻结共享资产（`list_shared_assets`）；仅在关键信息缺失且冻结网络边界允许时补充获取最小材料。
+2. 优先读取 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`，含 `source_baseline`、`build_and_index_cache`、`analysis_context`）、冻结共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`）；仅在关键信息缺失且冻结网络边界允许时补充获取最小材料。
 3. 逐段追踪输入入口、信任边界、数据流、控制流、前置条件、影响链与反例；每条推论必须回指具体文件行、接口、配置键或命令输出。
 4. 明确列出不确定项与下一步最小复核/测试目标，使后续 `review`、`test` 或 `audit` 可以独立复核；不得自行派生 Job 或修改画布状态。
 
@@ -2471,6 +2472,7 @@ $instructions$),
 
 - 阶段进展：用 `emit_progress({"message":"正在追踪输入到敏感操作的数据流","percent":40})` 增量报告阶段。
 - 因果事实：每条新增判断单独调用 `emit_fact({"title":"结论标题","description":"证据坐标、数据流链路、反例核查、未知项与最小验证目标"})`，不得把多条事实塞进最终摘要。
+- 项目知识：实际采用项目知识后须用 `record_knowledge_feedback` 评价用过的版本；在 `mark_job_done` 前，若有跨任务可复用的架构边界、鉴权规律或误区结论，用 `submit_task_knowledge_suggestion` 沉淀极简 `memory`（附本轮 `emit_fact` 的 `knowledge_source_refs`，修订旧条目时传 `target.usage_ref` 并在保留原意与边界前提下精炼描述）。
 - 正常结束：全部结论提交后只调用一次 `mark_job_done({"summary":"已提交事实清单、覆盖范围与剩余缺口"})`。
 - 人工阻塞：仅缺少人工权限、凭据或必须执行高风险动作时调用 `request_human` 并立即停止，不再调用 `mark_job_done`；必须显式传 `reason`、`subject`（不得从 `reason` 推断 Finding）与按真实阻塞填写的四字段 `guidance`。
 
@@ -2497,6 +2499,7 @@ $instructions$),
 - **补证复核（Hub 回弹）**必须带 `verification`，例如：
   `{"title":"独立复核：权限前提成立","description":"对象：登录鉴权入口；步骤：独立阅读源码与调用链；结果：未授权可绕过；限制：未覆盖移动端客户端。","verification":{"finding_id":"<uuid>","evidence_kind":"review","outcome":"supports","subject_revision":"app@commit或版本","steps":["阅读入口","追踪鉴权"],"expected":"未授权应拒绝","actual":"鉴权可被绕过","attempted_refutation":["排查上游统一鉴权，确认该入口没有前置拦截"],"limitations":[]}}`
 - `evidence_kind` 固定为 `review`；`outcome` 为 `supports|refutes|inconclusive`；`subject_revision` 必填。没有目标 Finding 时提交普通 Fact，不传 verification、不编造 finding_id。
+- 项目知识：可按需调用 `search_project_knowledge` / `read_project_knowledge` 核对项目背景约束（实际采用后须用 `record_knowledge_feedback` 评价用过的版本）；在 `mark_job_done` 前，若有跨任务可复用的反证规律或误报边界，用 `submit_task_knowledge_suggestion` 沉淀极简 `memory`（附本轮 `emit_fact` 的 `knowledge_source_refs`，修订旧条目时传 `target.usage_ref`）。
 - 正常结束：只调用一次 `mark_job_done({"summary":"复核范围、已提交事实/证据与未决缺口"})`。
 - 人工阻塞：仅缺少必要人工权限、凭据或必须执行高风险操作时调用 `request_human` 并立即停止，必须显式传 `reason`、`subject`（Finding 阻塞用 `finding_id` + `subject_revision`，平台阻塞用 `platform_blocker`）与按真实阻塞填写的四字段 `guidance`。
 
@@ -2511,7 +2514,7 @@ $instructions$),
 
 ### 执行步骤
 
-1. 先写清待测假设、成功判据、阴性对照与安全边界，优先复用 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`）与冻结共享资产（`list_shared_assets`）搭建隔离环境。
+1. 先写清待测假设、成功判据、阴性对照与安全边界，优先复用 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/workspace-snapshots-catalog.json`）、冻结共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`）搭建隔离环境。
 2. 执行最小复现并同步执行阴性对照或反证尝试，准确记录目标版本（`subject_revision`）、环境、步骤、预期、实际输出及产物引用；不得伪造结果。若本轮需配合形式化验证，可在 `emit_fact.verification.vulnology` 中仅填写已核实的 `rule`/`cwe` 与 `evidence`，严禁伪造布尔前提。可复用的 PoC、脚本或工件可经 `publish_shared_asset` 发布。
 3. 补证轮次必须绑定 `finding_id`，并与 `review` Job 分离，禁止同一 Job 自证；没有目标 Finding 时只提交普通 Fact，不传 verification、不编造 finding_id。
 
@@ -2527,6 +2530,7 @@ $instructions$),
   `{"title":"实测：未授权读取可复现","description":"对象：租户隔离 API；步骤：最小 PoC 请求与对照；结果：返回其他租户记录；限制：仅覆盖只读路径。","verification":{"finding_id":"<uuid>","evidence_kind":"test","outcome":"supports","subject_revision":"app@v1.2.3","environment":"local-docker","steps":["构造请求","发送","观察响应"],"expected":"拒绝或空数据","actual":"返回其他租户记录","attempted_refutation":["阴性对照：同租户与跨租户请求使用相同认证条件，跨租户仍返回记录"],"artifact_refs":[{"uri":"workspace/poc-output.txt"}]}}`
 - `attempted_refutation` 字符串数组记录实际尝试的反例、阴性对照与结果；不得以 `limitations` 代替或推断反证尝试。
 - `test` 证据硬门字段：`subject_revision`、`steps`、`expected`，以及 `actual` 或 `artifact_refs`；缺任一字段不计为合格确认证据。
+- 项目知识：实际采用项目知识后须用 `record_knowledge_feedback` 评价用过的版本；在 `mark_job_done` 前，若有跨任务可复用的测试环境前提、稳定复现条件或阴性特征，用 `submit_task_knowledge_suggestion` 沉淀极简 `memory`（附本轮 `emit_fact` 的 `knowledge_source_refs`，修订旧条目时传 `target.usage_ref`）。
 - 正常结束：全部测试事实提交后只调用一次 `mark_job_done({"summary":"执行项、实测结论、未执行项与原因"})`。
 - 人工阻塞：需要生产授权、真实凭据或高风险动作时调用 `request_human` 并立即停止，必须显式传 `reason`、`subject`（Finding 阻塞用 `finding_id` + `subject_revision`，平台阻塞用 `platform_blocker`）与按真实阻塞填写的四字段 `guidance`。
 
@@ -2539,7 +2543,7 @@ $instructions$),
 
 ### 执行步骤
 
-1. 先核对 `/workspace`、已挂载只读工作区快照与共享资产（`list_shared_assets`），确认仓库路径、分支、构建与测试命令；保留已有修改，不做无关重构，不引入非必需依赖，未经本轮 prompt 明确授权不得提交、推送或部署。
+1. 先核对 `/workspace`、已挂载只读工作区快照、共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`），确认仓库路径、分支、构建与测试命令；保留已有修改，不做无关重构，不引入非必需依赖，未经本轮 prompt 明确授权不得提交、推送或部署。
 2. 修改前记录目标缺陷基线或最小复现；修改后运行直接相关的类型检查、单元测试或构建验证，如实区分通过、失败与未验证项。
 3. Worker 工作区在结果回传后销毁；必须通过 `emit_fact` 与 `mark_job_done` 交付变更文件清单、关键 diff、验证命令及结果、以及工作区销毁后的复现步骤；需留存补丁工件时可经 `publish_shared_asset` 发布。
 
@@ -2547,6 +2551,7 @@ $instructions$),
 
 - 阶段进展：用 `emit_progress({"message":"补丁已完成，正在执行类型检查与回归测试","percent":70})` 报告关键阶段。
 - 实现与验证事实：每个需画布保留的变更或验证结果调用 `emit_fact({"title":"实现或验证事实","description":"变更文件、关键 diff、验证命令、实际输出与未验证项"})`。
+- 项目知识：实际采用项目知识后须用 `record_knowledge_feedback` 评价用过的版本；在 `mark_job_done` 前，若有跨任务可复用的构建命令、测试约束或代码约定，用 `submit_task_knowledge_suggestion` 沉淀极简 `memory`（附本轮 `emit_fact` 的 `knowledge_source_refs`，修订旧条目时传 `target.usage_ref`）。
 - 正常结束：只调用一次 `mark_job_done({"summary":"修改文件、行为变化、验证结果与工作区销毁后的复现步骤"})`。
 - 人工阻塞：缺少写权限、部署授权、凭据或必须执行高风险操作时调用 `request_human` 并立即停止，必须显式传 `reason`、`subject`（权限用 `authorization`、凭据用 `credential`）与按真实阻塞填写的四字段 `guidance`。
 
@@ -2559,7 +2564,7 @@ $instructions$),
 
 ### 执行步骤
 
-1. 先检查 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/snapshots/source_baseline`）与冻结共享资产（`list_shared_assets`），优先复用已有材料；确需克隆仓库时默认浅克隆（`git clone --depth 1`），仅确需提交历史时全量克隆；大仓库先克隆再列清单，获准 `publish_workspace_snapshot` 时可发布 `source_baseline` 供同画布后续 Job 复用。
+1. 先检查 `/workspace`、已挂载只读工作区快照（`/workspace/.deepsonar/snapshots/source_baseline`）、冻结共享资产（`list_shared_assets`）与项目知识（`search_project_knowledge` / `read_project_knowledge`），优先复用已有材料；确需克隆仓库时默认浅克隆（`git clone --depth 1`），仅确需提交历史时全量克隆；大仓库先克隆再列清单，获准 `publish_workspace_snapshot` 时可发布 `source_baseline` 供同画布后续 Job 复用。
 2. 先建立攻击面、信任边界、外部输入入口与敏感操作清单，再按暴露面与潜在影响排序检查。
 3. 每条安全 `Finding` 必须包含可定位坐标（文件行、URL/API 路径、配置键、日志坐标或制品版本）、根因、触发路径、可复核证据以及结构化 `impact`（`attacker_entry`、`victim_resource`、`impact_flow` 或有依据的 `impact_waiver`），不得只在 `summary` 中叙述影响。
 4. `severity` 仅依据真实影响与利用前提评定；是否派生 `verify` 由 Scheduler 按冻结规则决定，不得建议或覆盖。若需提交显式 `vulnology` 结构化请求，必须仅填写已核实证据，不得伪造布尔前提。
@@ -2569,6 +2574,7 @@ $instructions$),
 
 - 阶段进展：用 `emit_progress({"message":"已完成攻击面枚举，正在核查高影响入口","percent":45})` 上报阶段。
 - 漏洞上报：每个证据充分的安全漏洞立即调用 `emit_finding`：`{"title":"重置令牌可重复使用","severity":"high","location":"src/auth/reset.ts:88","summary":"成功重置后令牌未失效，攻击者仍可再次使用同一令牌修改该账户密码并接管会话。","rule_id":"AUTH-RESET-REPLAY","impact":{"attacker_entry":"持有已使用重置令牌的攻击者","victim_resource":"目标账户密码与会话","impact_flow":"重放未失效令牌再次修改密码并接管账户"}}`。`title`（≥8 字符）、`severity`（`low|medium|high|critical`）、`summary`（≥32 字符）均必填；长内容先写入 `/workspace` JSON 再传 `payload_file`。**边发现边提交，严禁攒到最后批量补交**——工作区随时可能被回收重启，未提交的结论会全部丢失；提交前必须具备当前可得的完整定位（文件行/URL/配置键等），否则先将证据存为 artifact 再继续，不得指望事后补行号。
+- 项目知识：实际采用项目知识后须用 `record_knowledge_feedback` 评价用过的版本；在 `mark_job_done` 前，若有跨任务可复用的攻击面规律、鉴权边界或误报排除条件，用 `submit_task_knowledge_suggestion` 沉淀极简 `memory`（附本轮 `emit_fact` 的 `knowledge_source_refs`，修订旧条目时传 `target.usage_ref`，不写入大体积清单或漏洞利用步骤）。
 - 正常结束：全部 `Finding` 提交后只调用一次 `mark_job_done({"summary":"审计范围、检查步骤、Finding 数量与未覆盖面"})`，不得只在摘要里叙述 Finding。
 - 人工阻塞：缺少必要授权、凭据或验证动作风险过高时调用 `request_human` 并立即停止，必须显式传 `reason`、`subject`（关联 Finding 用 `finding_id` + `subject_revision`，无关平台阻塞用 `platform_blocker`）与按真实阻塞填写的四字段 `guidance`。
 

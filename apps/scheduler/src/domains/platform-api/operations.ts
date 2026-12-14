@@ -107,7 +107,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   list_shared_assets: {
     summary: "List shared assets available to the current Job",
-    description: "Return the frozen read-only shared asset catalog for this Job.",
+    description: "Return the frozen read-only shared asset catalog for this Job with optional scope, prefix, keyword query, exact labels filter, sort (key/newest), and pagination. Entries include summary, labels, updated_at, and mount_path.",
     readOnly: true,
     eventType: null,
   },
@@ -131,7 +131,7 @@ const OPERATION_DESCRIPTIONS: Record<string, { summary: string; description: str
   },
   publish_shared_asset: {
     summary: "Publish a shared asset proposal",
-    description: "Submit a shared asset proposal for Scheduler validation and persistence.",
+    description: "Submit a shared asset proposal (with optional concise summary and labels) for Scheduler validation and persistence.",
     readOnly: false,
     eventType: "shared_asset_publish",
   },

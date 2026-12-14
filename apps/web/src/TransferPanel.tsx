@@ -181,15 +181,15 @@ export function TransferPanel({
       const p = await api.previewImport(row.id);
       const packIsPlatform = p.kind === "platform";
 
-      // 入口与包类型必须一致：项目数据只在项目模块，平台配置只在平台数据页
+      // 入口与包类型必须一致：项目数据包只在项目「导入导出」页，平台配置只在配置中心「导入导出」页
       if (isPlatform && !packIsPlatform) {
         await api.deleteImport(row.id).catch(() => {});
-        flash("这是项目数据包。请到对应项目 → 数据 页面导入。", "warn");
+        flash("这是项目数据包。请到对应项目 → 导入导出 页面导入。", "warn");
         return;
       }
       if (!isPlatform && packIsPlatform) {
         await api.deleteImport(row.id).catch(() => {});
-        flash("这是平台配置包。请到平台数据与调度。", "warn");
+        flash("这是平台配置包。请到配置中心 → 导入导出 页面导入。", "warn");
         return;
       }
 
@@ -376,8 +376,8 @@ export function TransferPanel({
             导入
             <HelpTip>
               {isPlatform
-                ? "仅接受平台配置文件；项目数据请到「项目 → 数据」。"
-                : "仅接受本项目数据文件；平台配置请到「平台数据与调度」。"}
+                ? "仅接受平台配置文件；项目数据包请到「项目 → 导入导出」。"
+                : "仅接受本项目数据包；平台配置请到「配置中心 → 导入导出」。"}
             </HelpTip>
           </h3>
           <label className="ds-chip-btn cursor-pointer">

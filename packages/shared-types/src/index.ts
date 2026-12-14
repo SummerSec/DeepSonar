@@ -876,6 +876,9 @@ export {
 export const ListSharedAssetsPayload = z.object({
   scope: z.enum(["platform", "project", "finding"]).optional(),
   prefix: z.string().trim().min(1).max(120).optional(),
+  query: z.string().trim().min(1).max(120).optional(),
+  labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
+  sort: z.enum(["key", "newest"]).optional(),
   // Host listSharedAssets caps at 100.
   limit: z.number().int().min(1).max(100).optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),
@@ -1045,6 +1048,7 @@ export const PublishSharedAssetPayload = z.object({
   ),
   key: z.string().trim().min(1).max(240),
   content_type: z.string().trim().min(1).max(160).default("application/octet-stream"),
+  summary: z.string().trim().min(1).max(200).optional(),
   labels: z.record(z.string().min(1).max(60), z.string().max(200)).optional(),
 }).strict();
 export type PublishSharedAssetPayload = z.infer<typeof PublishSharedAssetPayload>;
@@ -1841,16 +1845,16 @@ function platformToolDecision(name: PlatformToolName, config: PlatformToolConfig
   return inherited;
 }
 
-/** Ordinary optional tools (including task knowledge suggestions) default on; experimental skill-suggestion tools require explicit opt-in. */
+/** 角色允许集合内的可选平台工具默认开启；显式配置为 false 时关闭，必需工具不可关闭。 */
 export function resolvePlatformTools(
   roleName: string,
   roleKind: "role" | "hub" | "system",
   config: PlatformToolConfig,
 ): PlatformToolName[] {
   const required = new Set(requiredPlatformTools(roleKind));
-  return allowedPlatformTools(roleName, roleKind).filter((name) => required.has(name)
-    || (name === "suggest_project_skills" || name === "record_skill_choice"
-      ? platformToolDecision(name, config) === true : platformToolDecision(name, config) !== false));
+  return allowedPlatformTools(roleName, roleKind).filter(
+    (name) => required.has(name) || platformToolDecision(name, config) !== false,
+  );
 }
 
 /**

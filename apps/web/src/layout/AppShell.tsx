@@ -2,6 +2,7 @@ import { X } from "@phosphor-icons/react";
 import {
   Activity,
   ActivitySearch,
+  ArrowLeftRight,
   BookOpen,
   Bot,
   ChevronLeft,
@@ -70,8 +71,9 @@ const PROJECT_TABS: { seg: string; label: string; caption: string; icon: Icon }[
   { seg: "usage", label: "账本", caption: "用量与缓存命中", icon: Receipt },
   { seg: "findings", label: "报告", caption: "风险发现与交付结论", icon: ShieldAlert },
   { seg: "traffic", label: "审计", caption: "授权网络流量证据", icon: ActivitySearch },
-  { seg: "data", label: "数据", caption: "导入与导出", icon: Database },
+  { seg: "data", label: "数据", caption: "项目共享数据与文件", icon: Database },
   { seg: "knowledge", label: "知识", caption: "记忆与 Skill", icon: BookOpen },
+  { seg: "transfer", label: "导入导出", caption: "项目包导入与导出", icon: ArrowLeftRight },
   { seg: "settings", label: "设置", caption: "角色与规则覆盖", icon: Settings },
 ];
 
