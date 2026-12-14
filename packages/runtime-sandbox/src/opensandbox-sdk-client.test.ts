@@ -263,3 +263,40 @@ test("installed SDK managers close owned clones but not caller-initialized trans
     await initialized.closeTransport();
   }
 });
+
+test("OpenSandbox SDK create forwards bounded readyTimeoutSeconds instead of SDK 30s default", async (t) => {
+  const { DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS, mapOpenSandboxCreateInput, resolveOpenSandboxReadyTimeoutSeconds } = await import("./opensandbox.js");
+  assert.equal(DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS, 90);
+  assert.equal(resolveOpenSandboxReadyTimeoutSeconds(undefined), 90);
+  assert.equal(resolveOpenSandboxReadyTimeoutSeconds(300), 90);
+  assert.equal(resolveOpenSandboxReadyTimeoutSeconds(45), 45);
+  assert.equal(resolveOpenSandboxReadyTimeoutSeconds(5), 15);
+
+  const mapped = mapOpenSandboxCreateInput({
+    jobId: "j-ready",
+    attemptId: "a-ready",
+    image: `registry.invalid/unit@sha256:${"a".repeat(64)}`,
+    network: "egress",
+    limits: { cpu: 1, memoryMiB: 256, pidsLimit: 64 },
+    provisionTimeoutSec: 60,
+  });
+  assert.equal(mapped.readyTimeoutSeconds, 60);
+
+  const seenTimeouts: Array<number | undefined> = [];
+  t.mock.method(Sandbox, "create", async (options: { readyTimeoutSeconds?: number }) => {
+    seenTimeouts.push(options.readyTimeoutSeconds);
+    throw new Error("stop before network");
+  });
+  const client = createSdkOpenSandboxClient({ domain: "127.0.0.1:1", apiKey: "" });
+  await assert.rejects(client.create({
+    image: `registry.invalid/unit@sha256:${"a".repeat(64)}`,
+    env: {}, metadata: {}, resource: { cpu: "1", memory: "128Mi" },
+    timeoutSeconds: null, networkPolicy: { defaultAction: "deny", egress: [] }, volumes: [],
+  }), /stop before network/);
+  await assert.rejects(client.create({
+    image: `registry.invalid/unit@sha256:${"a".repeat(64)}`,
+    env: {}, metadata: {}, resource: { cpu: "1", memory: "128Mi" },
+    timeoutSeconds: null, readyTimeoutSeconds: 45, networkPolicy: { defaultAction: "deny", egress: [] }, volumes: [],
+  }), /stop before network/);
+  assert.deepEqual(seenTimeouts, [90, 45]);
+});

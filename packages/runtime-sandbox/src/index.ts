@@ -62,6 +62,8 @@ export interface ProvisionInput {
    * 仍要求冻结 pidsLimit；只是不要写进 Pod resources。
    */
   kubernetesResources?: boolean;
+  /** 冻结的 provision 总超时预算（秒）；用于对齐沙箱健康检查就绪超时。 */
+  provisionTimeoutSec?: number;
   /** provision 超时/取消时必须中止外部资源创建。 */
   signal?: AbortSignal;
   /** Host-only diagnostic sink; never forwarded to the provider or Job snapshot. */
@@ -196,6 +198,7 @@ export type {
   AgentSubAgentConfig,
 } from "./runtime-agent-config.js";
 export {
+  DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS,
   GATEWAY_HOSTS_ROOT_GID,
   GATEWAY_HOSTS_ROOT_UID,
   GatewayHostsBindError,
@@ -219,6 +222,7 @@ export {
   openSandboxCreateExtensions,
   openSandboxDockerContainerName,
   requireOpenSandboxLimits,
+  resolveOpenSandboxReadyTimeoutSeconds,
 } from "./opensandbox.js";
 export {
   TRANSIENT_UPLOAD_RE,

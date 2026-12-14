@@ -84,6 +84,8 @@ export interface OpenSandboxCreateInput {
    * 探针必须给有限值，否则客户端拿不到句柄时宿主上的沙箱会一直留着。
    */
   timeoutSeconds: null | number;
+  /** SDK 健康检查就绪超时（秒）；缺省回落 DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS。 */
+  readyTimeoutSeconds?: number;
   networkPolicy: { defaultAction: "deny" | "allow"; egress: Array<{ action: "allow" | "deny"; target: string }> };
   volumes: Array<{
     name: string;
@@ -342,6 +344,20 @@ export function mapOpenSandboxTrafficAuditConfig(input: Pick<ProvisionInput, "jo
   return { env, metadata };
 }
 
+/** SDK 沙箱健康检查默认就绪超时（秒）：覆盖 SDK 30s 硬编码，兼顾并发冷启动与快速失败。 */
+export const DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS = 90;
+const MIN_OPENSANDBOX_READY_TIMEOUT_SECONDS = 15;
+
+export function resolveOpenSandboxReadyTimeoutSeconds(provisionTimeoutSec?: number): number {
+  if (typeof provisionTimeoutSec !== "number" || !Number.isFinite(provisionTimeoutSec) || provisionTimeoutSec <= 0) {
+    return DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS;
+  }
+  return Math.max(
+    MIN_OPENSANDBOX_READY_TIMEOUT_SECONDS,
+    Math.min(Math.trunc(provisionTimeoutSec), DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS),
+  );
+}
+
 export function mapOpenSandboxCreateInput(input: ProvisionInput): OpenSandboxCreateInput {
   const limits = requireOpenSandboxLimits(input.limits);
   const extensions = openSandboxCreateExtensions(undefined, { kubernetes: Boolean(input.kubernetesResources) });
@@ -366,6 +382,7 @@ export function mapOpenSandboxCreateInput(input: ProvisionInput): OpenSandboxCre
       ...(input.kubernetesResources ? {} : { pids: String(limits.pidsLimit) }),
     },
     timeoutSeconds: null,
+    readyTimeoutSeconds: resolveOpenSandboxReadyTimeoutSeconds(input.provisionTimeoutSec),
     networkPolicy: mapOpenSandboxNetworkPolicy(input.network, input.gatewayUpstreamUrl),
     ...(extensions ? { extensions } : {}),
     volumes: [
