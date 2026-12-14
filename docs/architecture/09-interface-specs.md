@@ -323,9 +323,14 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 
 任务工作台按项目与列表状态绑定结果、计数与错误：切换后等待当前读取，首次失败仅报错、成功空结果才示零计数；同列表定时刷新保留已有结果，刷新失败叠加报错，迟到旧响应不覆盖当前列表。
 
+### 共享资产预览、编辑、删除与发现增强
+
+- **Management API**：项目/平台/Finding 列表接口支持可选 `query`（按 `logical_key` 与 `labels_json` 过滤）；新增 `GET /shared-assets/:id/preview`（`assets:read`，UTF-8 128 KiB 有界文本/Markdown/JSON 预览，二进制或非法 UTF-8 明确返回 `previewable=false`，`x-content-type-options: nosniff`）、`PATCH /shared-assets/:id`（`assets:write`，平台资产须 `assets:manage`；严格 `expected_version` 乐观锁，仅改 `summary`/`labels` 就地更新，改内容追加不可变新版本并复核配额）与 `DELETE /shared-assets/:id`（未引用硬删元数据行、已被 Job 或消息附件引用时归档保留历史外键与审计）。三项操作均按作用域校验项目边界并写审计。
+- **Job Control API**：`publish_shared_asset` 支持可选 `summary`（1–200 字符，落入 `labels.summary`）；`list_shared_assets` 在冻结快照内支持 `query`、`labels` 与 `sort`（`key` / `newest`），目录投影 `summary` 与 `updated_at`，不扩大只读授权边界。详见[共享资产专题](../SHARED_ASSET_BLOB_STORE.md)。
+
 ### Skill 条件建议接口（#778）
 
-Job-scoped 新增只读 `suggest_project_skills` 与写事件及 durable receipt 的 `record_skill_choice`，采用 shared strict schema 与动态 OpenAPI。`target` 由调用方声明，策略/context/catalog 摘要绑定上下文且由宿主在选择时重算（摘要不授权限）；两项操作须在冻结 allowlist 中，无隐式启用；候选完整有界过滤后分页，超限整次拒绝。详见[Skill 建议专题](../SKILL_SUGGESTIONS.md)。
+Job-scoped 新增只读 `suggest_project_skills` 与写事件及 durable receipt 的 `record_skill_choice`，采用 shared strict schema 与动态 OpenAPI。`target` 由调用方声明，策略/context/catalog 摘要绑定上下文且由宿主在选择时重算（摘要不授权限）；两项操作对普通业务角色默认启用（全局或项目角色配置可显式设为 `false` 收紧，`verify` / `report` 系统角色不可用），运行时仍须位于当前 Job 冻结 allowlist 中；候选完整有界过滤后分页，超限整次拒绝。详见[Skill 建议专题](../SKILL_SUGGESTIONS.md)。
 
 ## Job-scoped Control API
 
