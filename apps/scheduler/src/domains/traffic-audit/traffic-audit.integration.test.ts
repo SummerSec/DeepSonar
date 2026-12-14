@@ -1086,8 +1086,8 @@ if (!testDatabaseUrl) {
 
       try {
         await sql`INSERT INTO projects (id, name) VALUES (${p15Project}, 'Project P15 Isolated')`;
-        // Seed a synthetic long-term provider credential row in the isolated project DB boundary
-        // to prove long-term provider secrets never leak into sandbox specs, snapshots, or traffic archives.
+        // Seed a synthetic provider credential row in the isolated project DB boundary
+        // for internal ingest loop-protection and archive-scanner regression checks (not full sandbox delivery isolation).
         await sql`
           INSERT INTO credentials (name, kind, provider, project_id, ciphertext, nonce, auth_tag, fingerprint, last4)
           VALUES ('p15-synth-provider', 'llm_provider', 'openai', ${p15Project}, 'enc-ciphertext-fixture', 'enc-nonce', 'enc-tag', 'p15-fp', '9999')`;
@@ -1095,8 +1095,8 @@ if (!testDatabaseUrl) {
           INSERT INTO canvases (id, project_id, title, target_json)
           VALUES (${p15Canvas}, ${p15Project}, 'Task P15 Isolated', ${sql.json({ network_policy: { allow_egress: true } })})`;
         await sql`
-          INSERT INTO project_traffic_audit_policies (project_id, enabled, allow_tls_decryption, authorized_targets_json)
-          VALUES (${p15Project}, true, true, ${sql.json(["127.0.0.1", "p15-target.local"])})`;
+          INSERT INTO project_traffic_audit_policies (project_id, enabled, allow_tls_decryption, authorized_scope_json)
+          VALUES (${p15Project}, true, true, ${sql.json({ targets: ["127.0.0.1", "p15-target.local"] })})`;
         const p15FrozenSnap = {
           name: "audit",
           role_kind: "role",
@@ -1575,8 +1575,8 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
         assert.equal(controlOnly.json().total, 1);
         assert.equal(controlOnly.json().items[0].target_host, "scheduler.internal");
 
-        // Assert (5): Ingest tokens & synthetic provider credentials NEVER enter DB tables, frozen snapshots,
-        // BlobStore (checked after decoding Base64 request/response/WS payloads as well as raw text), or addon archives.
+        // Assert (5): Internal ingest loop-protection & archive scanner checks (raw text + decoded Base64 payloads)
+        // confirm ingest tokens and the synthetic placeholder header are not archived in DB, BlobStore, or addon files.
         const forbiddenSecrets = [tok1, tok2, tokRetry, tokUnknown, p15ProviderSecret];
         const containsSecretInDecodedArchive = (rawContent: string, secret: string): boolean => {
           const b64Secret = Buffer.from(secret, "utf8").toString("base64");
