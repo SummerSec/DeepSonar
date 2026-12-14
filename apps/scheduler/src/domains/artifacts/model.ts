@@ -184,6 +184,7 @@ export function findingProposalToArtifact(finding: NormalizedFindingProposal, ou
         rule_id: finding.rule_id,
         quantities: finding.quantities,
         impact: finding.impact,
+        vulnology: finding.vulnology,
       }),
     },
     body: compact({

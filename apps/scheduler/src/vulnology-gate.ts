@@ -217,7 +217,7 @@ export function formatVulnologyCorrectionHint(
   if (status === "disabled" || status === "proved") return null;
   if (status === "skipped_no_request") {
     return (
-      "缺少结构化 vulnology 证据块：请在支持 Fact 的 body_json.vulnology（或 Finding raw_json.vulnology）中补充 " +
+      "缺少结构化 vulnology 证据块：请在 emit_fact.verification.vulnology（对应支持 Fact 的 body_json.verification.vulnology / body_json.vulnology）或 emit_finding.vulnology（对应 Finding raw_json.vulnology）中补充 " +
       '{"rule":"finding.gate"|"severity.matrix"|"CWE-xxx","evidence":{...}}（可参考 DeepSonar-Skills/shared/finding-schema.md），然后重新提交验证。'
     );
   }

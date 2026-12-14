@@ -2,9 +2,24 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import {
+  ControlToolInputSchemasJson,
+  EmitFactDirectPayload,
+  EmitFactPayload,
+  EmitFindingDirectPayload,
+  EmitFindingPayload,
+  EventEnvelope,
+  FactPayload,
+  FindingPayload,
+} from "@deepsonar/shared-types";
 import { config } from "./config.js";
+import { findingProposalToArtifact, findingSourceDigest } from "./domains/artifacts/model.js";
+import { controlSchemaRejection } from "./domains/platform-api/repair.js";
+import { normalizeFindingProposal, resolveFindingProtocol } from "./finding-protocol.js";
 import { renderMetrics } from "./metrics.js";
 import { finalizeFindingReportMarkdown, type FindingReportInput } from "./report.js";
+import { buildEvidenceSnapshot } from "./verify.js";
+import { attachVerificationEvidence } from "./verify-attach-evidence.js";
 import type { FactFirstGateResult, VerificationStrategyDecision } from "./verify-fact-gate.js";
 import {
   attachVulnologyToFindingMarkdown,
@@ -391,6 +406,215 @@ test("vulnology report projection: extracts audit and attaches read-only section
   assert.match(finalized.markdown, /src\/buf\.c/);
   assert.equal(attachVulnologyToFindingMarkdown(finalized.markdown, summary), finalized.markdown);
   assert.equal(input.finding.verify_status, "confirmed");
+});
+
+test("vulnology control API contract: reject -> RepairFeedback -> correct -> accept across emit_fact and emit_finding", () => {
+  const findingId = "00000000-0000-4000-8000-000000000125";
+  const eventId = "00000000-0000-4000-8000-000000000126";
+  const sha = "a".repeat(64);
+  const validVulnology = {
+    cwe: "CWE-125",
+    expect: "vulnerable" as const,
+    sources: [{ path: "src/buf.c", sha256: sha, start_byte: 10, end_byte: 42 }],
+    evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
+  };
+
+  // JSON Schema for agent discovery exposes vulnology on both emit_fact.verification and emit_finding
+  const factProps = (ControlToolInputSchemasJson.emit_fact as { properties?: Record<string, any> }).properties;
+  const findingProps = (ControlToolInputSchemasJson.emit_finding as { properties?: Record<string, any> }).properties;
+  assert.ok(factProps?.verification?.properties?.vulnology);
+  assert.ok(findingProps?.vulnology);
+
+  // 1. Reject malformed vulnology inputs with model_correctable RepairFeedback
+  const invalidFactCases: Array<{ name: string; vulnology: unknown; expectedPath: string }> = [
+    { name: "missing rule and cwe", vulnology: { evidence: { in_scope: true } }, expectedPath: "verification.vulnology.rule" },
+    { name: "empty evidence object", vulnology: { cwe: "CWE-125", evidence: {} }, expectedPath: "verification.vulnology.evidence" },
+    { name: "unknown top-level key", vulnology: { ...validVulnology, forged: true }, expectedPath: "verification.vulnology" },
+    { name: "path traversal source", vulnology: { ...validVulnology, sources: [{ path: "../etc/passwd", sha256: sha }] }, expectedPath: "verification.vulnology.sources.0.path" },
+    { name: "bad sha256", vulnology: { ...validVulnology, sources: [{ path: "src/buf.c", sha256: "not-hex" }] }, expectedPath: "verification.vulnology.sources.0.sha256" },
+    { name: "reversed byte range", vulnology: { ...validVulnology, sources: [{ path: "src/buf.c", sha256: sha, start_byte: 50, end_byte: 10 }] }, expectedPath: "verification.vulnology.sources.0.end_byte" },
+  ];
+  for (const tc of invalidFactCases) {
+    const invalidFact = {
+      title: "独立复核缓冲区越界读",
+      description: "通过静态边界与运行时日志确认存在越界读取偏移 16。",
+      verification: {
+        finding_id: findingId,
+        evidence_kind: "review",
+        outcome: "supports",
+        subject_revision: "app@deadbeef",
+        vulnology: tc.vulnology,
+      },
+    };
+    const parsed = EmitFactPayload.safeParse(invalidFact);
+    assert.equal(parsed.success, false, `emit_fact must reject: ${tc.name}`);
+    const rejection = controlSchemaRejection({
+      operation: "emit_fact",
+      code: "invalid_payload",
+      issues: parsed.error.issues,
+      rawInput: invalidFact,
+      idempotencyKey: eventId,
+    });
+    assert.equal(rejection.accepted, false);
+    assert.equal(rejection.repair.category, "model_correctable");
+    assert.equal(rejection.repair.path, tc.expectedPath, `unexpected repair path for ${tc.name}`);
+  }
+
+  // 2. Corrected emit_fact passes all strict schemas and EventEnvelope
+  const correctedFact = {
+    title: "独立复核缓冲区越界读",
+    description: "通过静态边界与运行时日志确认存在越界读取偏移 16。",
+    verification: {
+      finding_id: findingId,
+      evidence_kind: "review" as const,
+      outcome: "supports" as const,
+      subject_revision: "app@deadbeef",
+      vulnology: validVulnology,
+    },
+  };
+  for (const schema of [EmitFactPayload, EmitFactDirectPayload, FactPayload]) {
+    assert.equal(schema.safeParse(correctedFact).success, true);
+  }
+  assert.equal(EventEnvelope.safeParse({ v: 1, event_id: eventId, type: "fact", payload: correctedFact }).success, true);
+
+  // 3. Reject malformed emit_finding.vulnology -> RepairFeedback -> correct -> accept
+  const invalidFinding = {
+    title: "解析器缓冲区越界读取漏洞",
+    severity: "medium",
+    location: "src/buf.c:10",
+    summary: "在解析输入报文时未校验偏移量与缓冲区长度边界，导致越界读取相邻内存字节。",
+    vulnology: { evidence: { in_scope: true } },
+  };
+  const parsedFinding = EmitFindingPayload.safeParse(invalidFinding);
+  assert.equal(parsedFinding.success, false);
+  const findingRejection = controlSchemaRejection({
+    operation: "emit_finding",
+    code: "invalid_payload",
+    issues: parsedFinding.error.issues,
+    rawInput: invalidFinding,
+    idempotencyKey: eventId,
+  });
+  assert.equal(findingRejection.accepted, false);
+  assert.equal(findingRejection.repair.category, "model_correctable");
+  assert.equal(findingRejection.repair.path, "vulnology.rule");
+
+  const correctedFinding = { ...invalidFinding, vulnology: validVulnology };
+  for (const schema of [EmitFindingPayload, EmitFindingDirectPayload, FindingPayload]) {
+    assert.equal(schema.safeParse(correctedFinding).success, true);
+  }
+  assert.equal(EventEnvelope.safeParse({ v: 1, event_id: eventId, type: "finding", payload: correctedFinding }).success, true);
+});
+
+test("vulnology persistence pipeline: attachVerificationEvidence and Finding artifact flow into extractVulnologyRequest and gate", async () => {
+  const findingId = "00000000-0000-4000-8000-000000000225";
+  const sha = "c".repeat(64);
+  const vulnology = {
+    cwe: "CWE-125",
+    sources: [{ path: "src/buf.c", sha256: sha, start_byte: 10, end_byte: 42 }],
+    evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
+  };
+
+  // A. Fact verification persistence -> buildEvidenceSnapshot -> projectVerifyEvidenceForPrompt -> applyVulnologyGateToConfirm
+  const writes: Array<Record<string, unknown>> = [];
+  const tx: any = (parts: any, ...values: any[]) => {
+    if (!Array.isArray(parts)) return parts;
+    const query = parts.join("?");
+    if (query.includes("SELECT id, node_id, project_id")) {
+      return Promise.resolve([{ id: findingId, node_id: "finding-node", project_id: "project", job_id: "origin", raw_json: {} }]);
+    }
+    if (query.includes("SELECT raw_json FROM findings")) {
+      return Promise.resolve([{ raw_json: {} }]);
+    }
+    if (query.includes("FROM jobs")) return Promise.resolve([{ id: "origin", project_id: "project" }]);
+    if (query.includes("SELECT canvas_id")) return Promise.resolve([{ canvas_id: "canvas" }]);
+    if (query.includes("SELECT id, canvas_id, job_id")) return Promise.resolve([{ id: "fact-1", canvas_id: "canvas", job_id: "review-job" }]);
+    if (query.includes("UPDATE canvas_nodes")) {
+      writes.push(values[0] as Record<string, unknown>);
+      return Promise.resolve([{ id: "fact-1" }]);
+    }
+    return Promise.resolve([]);
+  };
+  tx.json = (value: unknown) => value;
+
+  await attachVerificationEvidence(tx, { id: "review-job", type: "review", project_id: "project" }, "fact-1", "canvas", {
+    finding_id: findingId,
+    evidence_kind: "review",
+    outcome: "supports",
+    subject_revision: "app@rev1",
+    attempted_refutation: ["negative control"],
+    vulnology,
+  });
+  assert.deepEqual((writes[0]?.verification as Record<string, unknown>)?.vulnology, vulnology);
+
+  const snapshot = buildEvidenceSnapshot(
+    [
+      {
+        id: "fact-1",
+        job_id: "review-job",
+        job_type: "review",
+        job_status: "succeeded",
+        title: "review fact",
+        body_json: { description: "verified oob read", verification: writes[0]!.verification },
+      },
+    ],
+    "origin",
+  );
+  assert.deepEqual(snapshot.review[0]?.vulnology, vulnology);
+  const projected = projectVerifyEvidenceForPrompt(snapshot);
+  assert.deepEqual((projected.review as Array<Record<string, unknown>>)[0]?.vulnology, vulnology);
+
+  const { gate, strategy } = makePassingGate();
+  let capturedReq: Record<string, unknown> | null = null;
+  const audit = await applyVulnologyGateToConfirm({ id: findingId }, snapshot, gate, strategy, {
+    enabled: true,
+    enforce: true,
+    client: {
+      async verify(req) {
+        capturedReq = req as unknown as Record<string, unknown>;
+        return {
+          verdict: "proved",
+          rule: "CWE-125",
+          reportable: true,
+          lifted_parents: ["CWE-119"],
+          failed_gates: [],
+          axioms: ["propext"],
+          verified_sources: [{ path: "src/buf.c", sha256: sha, start_byte: 10, end_byte: 42, byte_count: 32 }],
+          elapsed_ms: 2.1,
+        };
+      },
+    },
+  });
+  assert.deepEqual(capturedReq, vulnology);
+  assert.equal(audit.status, "proved");
+  assert.equal(audit.formal_verified, true);
+  assert.equal(strategy.ok, true);
+
+  // B. Finding normalization + artifact + sourceDigest + raw_json extraction
+  const protocol = resolveFindingProtocol();
+  const normalizedA = normalizeFindingProposal(
+    {
+      title: "解析器缓冲区越界读取漏洞",
+      severity: "medium",
+      location: "src/buf.c:10",
+      summary: "在解析输入报文时未校验偏移量与缓冲区长度边界，导致越界读取相邻内存字节。",
+      vulnology,
+    },
+    protocol,
+  );
+  const normalizedB = normalizeFindingProposal(
+    {
+      title: "解析器缓冲区越界读取漏洞",
+      severity: "medium",
+      location: "src/buf.c:10",
+      summary: "在解析输入报文时未校验偏移量与缓冲区长度边界，导致越界读取相邻内存字节。",
+      vulnology: { ...vulnology, evidence: { in_scope: true, extent: 32, offset: 32, op: "read" } },
+    },
+    protocol,
+  );
+  assert.notEqual(findingSourceDigest(normalizedA), findingSourceDigest(normalizedB));
+  const artifact = findingProposalToArtifact(normalizedA);
+  assert.deepEqual((artifact.extensions[normalizedA.profile] as Record<string, unknown>).vulnology, vulnology);
+  assert.deepEqual(extractVulnologyRequest({ id: findingId, raw_json: { vulnology: normalizedA.vulnology } }, []), vulnology);
 });
 
 const ENV_BIN = (process.env.DEEPSONAR_VULNOLOGY_BIN ?? "").trim();

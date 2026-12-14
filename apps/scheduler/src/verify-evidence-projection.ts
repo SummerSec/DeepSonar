@@ -22,6 +22,7 @@ export function projectVerifyEvidenceForPrompt(evidence: EvidenceSnapshot): Reco
     limitations: row.limitations,
     attempted_refutation: row.attempted_refutation,
     environment: row.environment,
+    ...(row.vulnology !== undefined ? { vulnology: row.vulnology } : {}),
   });
   return {
     qualified: evidence.gate?.ok ?? evidence.qualified,

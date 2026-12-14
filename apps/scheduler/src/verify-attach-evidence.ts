@@ -122,10 +122,11 @@ export async function attachVerificationEvidence(
         exit_code: typeof ver.exit_code === "number" ? ver.exit_code : null,
         limitations: ver.limitations ?? [],
         attempted_refutation: ver.attempted_refutation ?? [],
+        ...(ver.vulnology ? { vulnology: ver.vulnology } : {}),
         source_job_id: String(job.id),
         source_role: String(job.type),
       },
-    })}
+    } as never)}
     WHERE id = ${nodeId} AND job_id = ${job.id as string} AND canvas_id = ${canvasId}
     RETURNING id`;
   if (updated.length === 0) throw invalidVerification("验证事实节点不存在，证据未附着。", "verification");
