@@ -86,6 +86,7 @@ import {
 } from "./domains/platform-api/tokens.js";
 import { inc } from "./metrics.js";
 import { acknowledgeHumanMessage, registerHumanMessageRuntime } from "./domains/canvas/human-messages.js";
+import { evaluateHumanMessageHubDoneWithoutDecision, humanMessageHubPromptSuffix } from "./domains/hub-orchestration/human-message-hub.js";
 import { composeHubInstruction, composeScopeForPrompt, composeWorkerInstruction } from "./compose-scope.js";
 import { frozenTaskSeeds } from "./task-compose.js";
 import {
@@ -347,6 +348,7 @@ export function buildDeferredSemanticTerminalEvents(input: {
   maxIntentsPerDecision: number;
   factCount: number;
   findingCount: number;
+  allowHubDoneWithoutDecision?: boolean;
 }): EventEnvelopeInput[] {
   const { state } = input;
   if (state.human) {
@@ -360,7 +362,7 @@ export function buildDeferredSemanticTerminalEvents(input: {
   if (!state.done) throw new Error("Agent 未通过 mark_job_done 提交最终摘要");
 
   const events: EventEnvelopeInput[] = [];
-  if (input.isHub && (state.hub || !state.executionPlan)) {
+  if (input.isHub && (state.hub || (!state.executionPlan && !input.allowHubDoneWithoutDecision))) {
     const decision = input.hubDecision;
     if (!decision || !state.hub) throw new Error("Hub 未通过 submit_hub_decision 提交合法决策");
     if (decision.recovery) {
@@ -1032,6 +1034,7 @@ Finding：${trigger.finding_id ?? "未知"}
         initialInput += "\n这是外部事件触发；先判断风险和所需动作，不要把事件字段机械当成人工指令。";
       }
     }
+    initialInput += await humanMessageHubPromptSuffix(sql, canvasId, jobId, job.payload_json);
   } else if (isRole) {
     if (!graph) throw new Error(`${type} job 缺 canvas_id，无法读图`);
     if (!intent.prompt?.trim()) throw new Error(`${type} job 缺少 Hub 下发的 prompt`);
@@ -1379,8 +1382,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     message: `真实 agent 启动（${provider}${model ? ` / model=${model}` : ""}${reasoning ? ` / reasoning=${reasoning}` : ""} / role=${snapshot.name}）`,
   });
 
-  let findingCount = 0;
-  let factCount = 0;
+  let findingCount = 0, factCount = 0, acknowledgedHumanMessages = 0, allowHubDoneWithoutDecision = false;
   const semanticState: DeferredSemanticState = { done: null, hub: null, human: null };
   let completionReservation: string | null = null;
   let planReservation: {eventId:string;type:string} | null = null;
@@ -1442,6 +1444,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       const payload = AckHumanMessagePayload.parse(event.payload);
       try {
         await acknowledgeHumanMessage(jobId, payload.message_id, payload.summary);
+        acknowledgedHumanMessages += 1;
       } catch (error) {
         const code = String((error as { code?: string }).code ?? "HUMAN_MESSAGE_ACK_REJECTED");
         throw invalidToolPayload("ack_human_message", `${code}: ${error instanceof Error ? error.message : "ack rejected"}`, "message_id");
@@ -1521,8 +1524,11 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       const p = prepareCompletionPayload(event.payload, isVerify);
       const { verdict, missing_evidence: missingEvidence } = p;
       assertSemanticTerminalExclusivity(semanticState, "done");
-      // #1373：Hub 缺决策且无 Plan 时必须先拒绝，别先接纳完成再在收尾判失败。
-      if (isHub && !semanticState.hub && !semanticState.executionPlan) throw invalidToolPayload("mark_job_done","Hub 需要先通过 submit_hub_decision 提交合法决策，再提交 mark_job_done。","payload");
+      if (isHub && !semanticState.hub && !semanticState.executionPlan) {
+        const deferCheck = await evaluateHumanMessageHubDoneWithoutDecision(sql, { jobId, canvasId, payloadJson: job.payload_json, acknowledgedInSession: acknowledgedHumanMessages });
+        if (!deferCheck.allowed) throw invalidToolPayload("mark_job_done", deferCheck.reason ?? "Hub 需要先通过 submit_hub_decision 提交合法决策，再提交 mark_job_done。", "payload");
+        allowHubDoneWithoutDecision = true;
+      }
       if (runtimeControl.completionPhase === "prepare") { completionReservation = eventId; return; }
       recordFirstSemanticDone(semanticState, {
         eventId,
@@ -1971,6 +1977,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     maxIntentsPerDecision: rules.maxIntentsPerDecision,
     factCount,
     findingCount,
+    allowHubDoneWithoutDecision,
   });
   // Hub decision + done are one terminal bundle.  The event-ingestion
   // transaction appends both and runs their side effects before commit, so a

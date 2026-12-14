@@ -7,6 +7,7 @@ import type { CanvasBroadcastItem, CanvasHumanMessage, CanvasNode, JobSummary } 
 import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
+  canOfferParallelHubDispatch,
   describeHumanMessageTargetStage,
   filterGroupChatTimeline,
   mergeOptimisticHubJobs,
@@ -346,4 +347,51 @@ test("group chat timeline cards disable flex-shrink so overflow:hidden never col
   const composerSource = readFileSync(new URL("../components/InlineJobMessageComposer.tsx", import.meta.url), "utf8");
   assert.match(composerSource, /带此成员上下文转交 Hub/);
   assert.match(composerSource, /formatHumanMessageSubmitFeedback/);
+  assert.match(groupChatSource, /授权并行增派给 Hub/);
+  assert.match(composerSource, /授权并行增派给 Hub/);
+});
+
+test("canOfferParallelHubDispatch is opt-in and only offered for Hub targets when active workers exist without waiting_human or pause", () => {
+  assert.equal(canOfferParallelHubDispatch({
+    targetKind: "hub",
+    hasActiveHub: false,
+    activeWorkerCount: 1,
+    hasWaitingHuman: false,
+    executionPaused: false,
+  }), true);
+  assert.equal(canOfferParallelHubDispatch({
+    targetKind: "hub",
+    hasActiveHub: true,
+    activeWorkerCount: 1,
+    hasWaitingHuman: false,
+    executionPaused: false,
+  }), false);
+  assert.equal(canOfferParallelHubDispatch({
+    targetKind: "hub",
+    hasActiveHub: false,
+    activeWorkerCount: 0,
+    hasWaitingHuman: false,
+    executionPaused: false,
+  }), false);
+  assert.equal(canOfferParallelHubDispatch({
+    targetKind: "hub",
+    hasActiveHub: false,
+    activeWorkerCount: 1,
+    hasWaitingHuman: true,
+    executionPaused: false,
+  }), false);
+  assert.equal(canOfferParallelHubDispatch({
+    targetKind: "hub",
+    hasActiveHub: false,
+    activeWorkerCount: 1,
+    hasWaitingHuman: false,
+    executionPaused: true,
+  }), false);
+  assert.equal(canOfferParallelHubDispatch({
+    targetKind: "job",
+    hasActiveHub: false,
+    activeWorkerCount: 1,
+    hasWaitingHuman: false,
+    executionPaused: false,
+  }), false);
 });

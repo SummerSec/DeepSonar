@@ -1,4 +1,4 @@
-import { CaretDown, File } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowSquareOut, CaretDown, CaretRight, File } from "@phosphor-icons/react";
 import { Bot, Radio, ShieldAlert, User, UserAlert } from "kubai-icons-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, type CanvasHumanMessage } from "../api";
@@ -6,9 +6,10 @@ import { broadcastStatusLabel } from "../canvas-broadcasts";
 import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
 import { ActionButton, SemanticChip, SmoothCollapse } from "../components/interactions/ActionPrimitives";
 import { humanMessageStatusLabel } from "../human-messages";
-import { StreamView } from "../LiveStream";
+import { LiveStream, StreamView } from "../LiveStream";
 import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } from "../live-stream-model";
 import { MarkdownView } from "../MarkdownView";
+import { STATUS_COLOR } from "../semantics";
 import { SeverityBadge, STATUS_LABEL } from "../ui";
 import type { GroupChatMember, GroupChatTimelineEntry } from "./task-group-chat-model";
 
@@ -25,6 +26,7 @@ export function ArchivedMemberChat({
   canvasId,
   projectId,
   humanMessages,
+  offerParallelDispatch = false,
   onHandoffToHub,
   onSent,
 }: {
@@ -32,6 +34,7 @@ export function ArchivedMemberChat({
   canvasId: string;
   projectId: string | null;
   humanMessages: readonly CanvasHumanMessage[];
+  offerParallelDispatch?: boolean;
   onHandoffToHub?: (member: GroupChatMember) => void;
   onSent: (msg: CanvasHumanMessage) => void;
 }) {
@@ -109,6 +112,7 @@ export function ArchivedMemberChat({
               targetNodeId={member.nodeId}
               targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
               allowWakeHub={member.isHub}
+              offerParallelDispatch={member.isHub && offerParallelDispatch}
               onHandoffToHub={!member.isHub && onHandoffToHub ? () => onHandoffToHub(member) : undefined}
               onSent={onSent}
             />
@@ -354,5 +358,120 @@ export function GroupTimelineCard({
         </div>
       </div>
     </article>
+  );
+}
+
+/** 成员单聊视图（含顶栏、活跃流与归档对话）。 */
+export function SelectedMemberChatPane({
+  member,
+  memberCount,
+  railCollapsed,
+  toggleRailCollapsed,
+  canvasId,
+  projectId,
+  executionPaused,
+  memberMessages,
+  offerParallelDispatch = false,
+  onBackToGroup,
+  onOpenJob,
+  onHandoffToHub,
+  onSent,
+}: {
+  member: GroupChatMember;
+  memberCount: number;
+  railCollapsed: boolean;
+  toggleRailCollapsed: () => void;
+  canvasId: string;
+  projectId: string | null;
+  executionPaused: boolean;
+  memberMessages: readonly CanvasHumanMessage[];
+  offerParallelDispatch?: boolean;
+  onBackToGroup: () => void;
+  onOpenJob: (jobId: string) => void;
+  onHandoffToHub?: (member: GroupChatMember) => void;
+  onSent: (msg: CanvasHumanMessage) => void;
+}) {
+  return (
+    <>
+      <header className="ds-chat-header">
+        {railCollapsed && (
+          <button
+            type="button"
+            onClick={toggleRailCollapsed}
+            aria-expanded={false}
+            aria-label="展开成员栏"
+            title="展开群聊成员栏"
+            className="ds-chat-rail-toggle"
+          >
+            <CaretRight size={11} />
+            <span>成员 ({memberCount})</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onBackToGroup}
+          className="ds-chat-inline-btn"
+        >
+          <ArrowLeft size={12} />
+          返回群聊
+        </button>
+        <span
+          className={`inline-block size-2 rounded-full ${member.active ? "deepsonar-live-dot" : ""}`}
+          style={{ background: STATUS_COLOR[member.status] ?? "#71717a" }}
+        />
+        <strong className="font-mono text-[13px] text-[var(--text)]">
+          {member.isHub ? "Hub" : `@${member.handle}`}
+        </strong>
+        <span className="font-mono text-[11px] text-[var(--muted)]">
+          {STATUS_LABEL[member.status] ?? member.status}
+          {member.cli ? ` · ${member.cli}` : ""}
+          {member.model ? ` · ${member.model}` : ""}
+        </span>
+        <button
+          type="button"
+          onClick={() => onOpenJob(member.jobId)}
+          className="ml-auto inline-flex items-center gap-1 rounded-md border border-[var(--line)] px-2 py-1 font-mono text-[10px] text-[var(--muted)] hover:text-[var(--text)]"
+        >
+          <ArrowSquareOut size={12} />
+          完整详情
+        </button>
+      </header>
+      {member.active ? (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <LiveStream
+            jobId={member.jobId}
+            active
+            jobStatus={member.status}
+            canvasPaused={executionPaused}
+            agentLabel={`${member.cli ?? "agent"} · ${member.role}`}
+            modelLabel={member.model ?? undefined}
+            humanMessages={memberMessages}
+            composer={
+              <InlineJobMessageComposer
+                canvasId={canvasId}
+                projectId={projectId}
+                jobId={member.jobId}
+                jobType={member.jobType}
+                jobStatus={member.status}
+                targetNodeId={member.nodeId}
+                targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
+                allowWakeHub={member.isHub}
+                onSent={onSent}
+              />
+            }
+          />
+        </div>
+      ) : (
+        <ArchivedMemberChat
+          member={member}
+          canvasId={canvasId}
+          projectId={projectId}
+          humanMessages={memberMessages}
+          offerParallelDispatch={member.isHub && offerParallelDispatch}
+          onHandoffToHub={onHandoffToHub}
+          onSent={onSent}
+        />
+      )}
+    </>
   );
 }

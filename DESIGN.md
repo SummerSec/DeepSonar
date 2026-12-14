@@ -340,7 +340,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 - **一级导航**：态势、项目、Agent、Agent 市场、镜像。治理域拆为 `/settings/credentials`（Provider 账号）与 `/agents?tab=roles`（角色职责/指令/工具）。项目工作区不单设镜像页签，由项目设置跳往平台 `/images?project_id=` 统一管理（#1020）；项目 Provider 默认账号显式选择、不重复建账号编辑器（[#914](docs/architecture/09-interface-specs.md#项目默认-provider-账号选择914)）。
 - **任务工作台八个固定一级视图**（选中 `tab` / `panel` 写入 URL，后台刷新不得强制切换）：
   1. **总览**：目标、当前阶段、活跃工作、人工介入、质量与下一步动作；
-  2. **群聊**：参考协调者-成员模式，左侧列出 Hub 与各 Worker 成员（点成员切换至 Pi 客户端风格单聊并内联发消息），右侧主时间线汇聚人工消息、跨 Agent 广播、人工求助与关键产出；默认发给 Hub（无活跃 Hub 时自动唤醒），`@活跃成员` 定向注入，拒绝 `@all` 群发打断；
+  2. **群聊**：参考协调者-成员模式，左侧列出 Hub 与各 Worker 成员（点成员切换至 Pi 客户端风格单聊并内联发消息），右侧主时间线汇聚人工消息、跨 Agent 广播、人工求助与关键产出；默认发给 Hub（普通消息保持 `canvas_busy` 与 `waiting_human` 门禁不变；用户显式勾选「授权并行增派给 Hub」即 `parallel_dispatch: true` 时可豁免 `canvas_busy` 立即并发增派新方向，仍遵守 `waiting_human` 与既有内核门禁，#1629），`@活跃成员` 定向注入，拒绝 `@all` 群发打断；
   3. **研究地图**：Finding cluster、canonical anchor、priority 与语义关系；
   4. **事实证据**：Fact、Artifact、验证状态、证据边与来源；
   5. **任务发现**：服务端筛选与游标分页（URL 持久化）、中文技术验证状态、disposition 与追踪入口（[#1199](docs/architecture/09-interface-specs.md#任务发现的状态显示与筛选1199)）；

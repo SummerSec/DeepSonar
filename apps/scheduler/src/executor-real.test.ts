@@ -346,6 +346,41 @@ test("deferred Hub terminal events preserve decision-before-done ordering", () =
   assert.deepEqual(events.map((event) => event.type), ["hub_decision", "done"]);
   assert.deepEqual((events[0]?.payload as { intents?: unknown[] } | undefined)?.intents, [intent]);
   assert.equal((events[1]?.payload as { summary?: string } | undefined)?.summary, "Hub completed");
+
+  // #1629: concurrent human-message Hub may finish with done-only when explicitly authorized,
+  // while ordinary Hubs without submit_hub_decision still fail closed.
+  const ackOnlyEvents = buildDeferredSemanticTerminalEvents({
+    state: {
+      hub: null,
+      done: { eventId: "00000000-0000-4000-8000-000000000024", summary: "已回应人工询问，继续等待现有 Worker" },
+      human: null,
+    },
+    isHub: true,
+    isVerify: false,
+    hubDecision: null,
+    maxIntentsPerDecision: 10,
+    factCount: 0,
+    findingCount: 0,
+    allowHubDoneWithoutDecision: true,
+  });
+  assert.deepEqual(ackOnlyEvents.map((event) => event.type), ["done"]);
+  assert.throws(
+    () => buildDeferredSemanticTerminalEvents({
+      state: {
+        hub: null,
+        done: { eventId: "00000000-0000-4000-8000-000000000025", summary: "缺少决策" },
+        human: null,
+      },
+      isHub: true,
+      isVerify: false,
+      hubDecision: null,
+      maxIntentsPerDecision: 10,
+      factCount: 0,
+      findingCount: 0,
+      allowHubDoneWithoutDecision: false,
+    }),
+    /submit_hub_decision/,
+  );
 });
 
 test("deferred Hub and Worker terminal events preserve an exact 8192-byte summary", () => {

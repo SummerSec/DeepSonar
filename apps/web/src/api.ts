@@ -418,6 +418,7 @@ export interface CanvasHumanMessage {
   ack_summary: string | null;
   error: string | null;
   canvas_paused?: boolean;
+  parallel_dispatch?: boolean;
 }
 
 type CanvasHumanMessageWire = Omit<CanvasHumanMessage, "status"> & {
@@ -434,7 +435,7 @@ export interface CanvasHumanMessagePage {
 
 export interface CreateCanvasHumanMessage {
   message_id: string;
-  target: { kind: "hub" } | { kind: "job"; node_id: string }
+  target: { kind: "hub"; parallel_dispatch?: boolean } | { kind: "job"; node_id: string }
     | { kind: "request"; request_id: string; expected_revision: number };
   body: string;
   attachment_version_ids: string[];
