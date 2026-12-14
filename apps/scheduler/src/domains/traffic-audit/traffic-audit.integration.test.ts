@@ -153,7 +153,8 @@ if (!testDatabaseUrl) {
       assert.equal(legacyFrozenEgress.enabled, false);
       assert.equal(legacyFrozenEgress.allow_tls_decryption, false);
 
-      // 1b. New project created via POST /projects without traffic_audit stays fail-closed (no policy row).
+      // 1b. New project created via POST /projects without traffic_audit stays fail-closed (no policy row)
+      // and records server-observed omission instead of mislabeling omission as authorization.
       const plainCreate = await app.inject({
         method: "POST",
         url: "/projects",
@@ -164,11 +165,25 @@ if (!testDatabaseUrl) {
       const plainProjectId = String(plainCreate.json().id);
       const plainPolicyRows = await sql`SELECT project_id FROM project_traffic_audit_policies WHERE project_id = ${plainProjectId}`;
       assert.equal(plainPolicyRows.length, 0);
+      const plainAudits = await sql`
+        SELECT action, after_json FROM audit_logs
+        WHERE project_id = ${plainProjectId} AND action IN ('project.create', 'traffic_audit.policy.update')`;
+      assert.equal(plainAudits.length, 1);
+      assert.equal(plainAudits[0].action, "project.create");
+      const plainCreateAfter = plainAudits[0].after_json as {
+        traffic_audit_policy_provided?: boolean;
+        traffic_audit_basis?: string;
+        traffic_audit?: { enabled?: boolean; allow_tls_decryption?: boolean };
+      };
+      assert.equal(plainCreateAfter.traffic_audit_policy_provided, false);
+      assert.equal(plainCreateAfter.traffic_audit_basis, "omitted_fail_closed");
+      assert.deepEqual(plainCreateAfter.traffic_audit, { enabled: false, allow_tls_decryption: false });
       const plainFrozen = await freezeTrafficAuditPolicyForProject(plainProjectId, true, sql);
       assert.equal(plainFrozen.enabled, false);
       assert.equal(plainFrozen.allow_tls_decryption, false);
 
-      // 1c. Invalid creation payload (allow_tls_decryption=true without enabled=true) fails closed with 400.
+      // 1c. Invalid creation payload (allow_tls_decryption=true without enabled=true, or caller-invented policy_source)
+      // fails closed with 400.
       const invalidCreate = await app.inject({
         method: "POST",
         url: "/projects",
@@ -176,8 +191,51 @@ if (!testDatabaseUrl) {
         payload: { name: "Invalid Auth Project", traffic_audit: { enabled: false, allow_tls_decryption: true } },
       });
       assert.equal(invalidCreate.statusCode, 400);
+      const unknownFieldCreate = await app.inject({
+        method: "POST",
+        url: "/projects",
+        headers: { authorization: adminTok.header },
+        payload: { name: "Spoofed Source Project", traffic_audit: { enabled: true, policy_source: "explicit" } },
+      });
+      assert.equal(unknownFieldCreate.statusCode, 400);
 
-      // 1d. New project created with explicit traffic_audit authorization writes policy + audit_logs atomically,
+      // 1c-2. Capture-only without TLS decryption + explicit deny both record server-observed caller_supplied_on_project_create.
+      const captureOnlyCreate = await app.inject({
+        method: "POST",
+        url: "/projects",
+        headers: { authorization: adminTok.header },
+        payload: { name: "Capture Only Project", traffic_audit: { enabled: true, allow_tls_decryption: false } },
+      });
+      assert.equal(captureOnlyCreate.statusCode, 201);
+      const captureOnlyProjectId = String(captureOnlyCreate.json().id);
+      const captureOnlyFrozenWithEgress = await freezeTrafficAuditPolicyForProject(captureOnlyProjectId, true, sql);
+      assert.equal(captureOnlyFrozenWithEgress.enabled, true);
+      assert.equal(captureOnlyFrozenWithEgress.allow_tls_decryption, false);
+      const captureOnlyFrozenNoEgress = await freezeTrafficAuditPolicyForProject(captureOnlyProjectId, false, sql);
+      assert.equal(captureOnlyFrozenNoEgress.enabled, false);
+      assert.equal(captureOnlyFrozenNoEgress.allow_tls_decryption, false);
+      const captureOnlyAudits = await sql`
+        SELECT action, after_json FROM audit_logs
+        WHERE project_id = ${captureOnlyProjectId} AND action IN ('project.create', 'traffic_audit.policy.update')
+        ORDER BY action ASC`;
+      assert.equal(captureOnlyAudits.length, 2);
+      assert.equal((captureOnlyAudits[0].after_json as { traffic_audit_policy_provided?: boolean }).traffic_audit_policy_provided, true);
+      assert.equal((captureOnlyAudits[0].after_json as { traffic_audit_basis?: string }).traffic_audit_basis, "caller_supplied_on_project_create");
+      assert.equal((captureOnlyAudits[1].after_json as { policy_basis?: string }).policy_basis, "caller_supplied_on_project_create");
+
+      const explicitDenyCreate = await app.inject({
+        method: "POST",
+        url: "/projects",
+        headers: { authorization: adminTok.header },
+        payload: { name: "Explicit Deny Project", traffic_audit: { enabled: false, allow_tls_decryption: false } },
+      });
+      assert.equal(explicitDenyCreate.statusCode, 201);
+      const explicitDenyProjectId = String(explicitDenyCreate.json().id);
+      const explicitDenyFrozen = await freezeTrafficAuditPolicyForProject(explicitDenyProjectId, true, sql);
+      assert.equal(explicitDenyFrozen.enabled, false);
+      assert.equal(explicitDenyFrozen.allow_tls_decryption, false);
+
+      // 1d. New project created with traffic_audit capture + TLS decryption writes policy + audit_logs atomically,
       // enables capture/TLS only when allowEgress=true, and revokes cleanly via PATCH.
       const authCreate = await app.inject({
         method: "POST",
@@ -199,9 +257,10 @@ if (!testDatabaseUrl) {
       assert.equal(authPolicyGet.json().enabled, true);
       assert.equal(authPolicyGet.json().allow_tls_decryption, true);
       const authAudits = await sql`
-        SELECT action FROM audit_logs
+        SELECT action, after_json FROM audit_logs
         WHERE project_id = ${authProjectId} AND action = 'traffic_audit.policy.update'`;
       assert.equal(authAudits.length, 1);
+      assert.equal((authAudits[0].after_json as { policy_basis?: string }).policy_basis, "caller_supplied_on_project_create");
       const authFrozenWithEgress = await freezeTrafficAuditPolicyForProject(authProjectId, true, sql);
       assert.equal(authFrozenWithEgress.enabled, true);
       assert.equal(authFrozenWithEgress.allow_tls_decryption, true);

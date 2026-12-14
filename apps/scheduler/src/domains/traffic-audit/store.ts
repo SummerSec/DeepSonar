@@ -345,12 +345,15 @@ export type TrafficAuditPolicyPatch = Partial<{
   max_bytes_per_project: number;
 }>;
 
+export type TrafficAuditPolicyBasis = "caller_supplied_on_project_create";
+
 export async function upsertProjectTrafficAuditPolicyInTx(
   tx: Db,
   projectId: string,
   patch: TrafficAuditPolicyPatch,
   actorName: string,
   req?: FastifyRequest,
+  options?: { policyBasis?: TrafficAuditPolicyBasis },
 ): Promise<TrafficAuditPolicy | null> {
   const [project] = await tx`SELECT id FROM projects WHERE id = ${projectId} FOR SHARE`;
   if (!project) return null;
@@ -387,6 +390,9 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       updated_at = now()
     RETURNING *`;
   const after = mapPolicyRow(projectId, saved as Record<string, unknown>);
+  const auditAfter = options?.policyBasis
+    ? { ...after, policy_basis: options.policyBasis }
+    : after;
   if (req) {
     await recordDurableAudit(req, {
       action: "traffic_audit.policy.update",
@@ -394,7 +400,7 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       resourceType: "project_traffic_audit_policy",
       resourceId: projectId,
       before,
-      after,
+      after: auditAfter,
     }, tx);
   } else {
     await recordDurableSystemAudit({
@@ -404,7 +410,7 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       resourceType: "project_traffic_audit_policy",
       resourceId: projectId,
       before,
-      after,
+      after: auditAfter,
     }, tx);
   }
   return after;
