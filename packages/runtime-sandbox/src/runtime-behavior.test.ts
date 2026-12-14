@@ -1563,6 +1563,43 @@ test("组件 materialize 在任何写入前拒绝路径穿越与控制字符", (
 });
 
 
+test("ordinary tool telemetry deduplicates repeated tool_use for the same callId (Pi toolcall_end + tool_execution_start / DSH assistant/message + tool/call)", () => {
+  const events: Record<string, unknown>[] = [];
+  const state = createSemanticToolState();
+  mapCliEvent({
+    type: "assistant",
+    message: { content: [{ type: "tool_use", id: "dup-call-1", name: "bash", input: { command: "id" } }] },
+  }, (event) => events.push(event), state);
+  mapCliEvent({
+    type: "assistant",
+    message: { content: [{ type: "tool_use", id: "dup-call-1", name: "bash", input: { command: "id" } }] },
+  }, (event) => events.push(event), state);
+  mapCliEvent({
+    type: "user",
+    message: { content: [{ type: "tool_result", tool_use_id: "dup-call-1", is_error: false, content: "uid=0" }] },
+  }, (event) => events.push(event), state);
+  mapCliEvent({
+    type: "assistant",
+    message: { content: [{ type: "tool_use", id: "dup-call-1", name: "bash", input: { command: "id" } }] },
+  }, (event) => events.push(event), state);
+
+  assert.equal(events.filter((e) => e.type === "tool.call.started").length, 1);
+  assert.equal(events.filter((e) => e.type === "tool.call.completed").length, 1);
+  assert.deepEqual(events[0], {
+    type: "tool.call.started",
+    toolName: "bash",
+    callId: "dup-call-1",
+    input: { command: "id" },
+  });
+  assert.deepEqual(events[1], {
+    type: "tool.call.completed",
+    callId: "dup-call-1",
+    toolName: "bash",
+    result: "uid=0",
+    isError: false,
+  });
+});
+
 test("Job runtime refuses repo skill dynamic install (#615)", () => {
   const source = readFileSync(new URL("./runtime-agent.ts", import.meta.url), "utf8");
   assert.match(source, /component_materialization_failed: runtime_install_forbidden/);

@@ -4,7 +4,7 @@ description: 在 DeepSonar 前端引入、查询和规范使用 Kubai Icons（ku
 ---
 
 > 状态：**as-built（仓库开发 Skill）**。本 Skill 仅用于 DeepSonar 仓库前端图标开发与规范治理，不注入生产 Job，不授予外部系统权限。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 # Kubai Icons 图标使用规范
 
@@ -73,6 +73,7 @@ pnpm --filter @deepsonar/web add kubai-icons-react
 | 平台治理 | 安全与访问 | `ShieldCheck` | 账号与访问控制 |
 | 平台治理 | 凭据 | `Key` | Provider 密钥边界 |
 | 任务工作台 | 总览 | `LayoutDashboard` | 任务总览 |
+| 任务工作台 | 群聊 | `MessagesSquare` | 多 Agent 协作群聊与单聊切换 |
 | 任务工作台 | 研究地图 | `Network` | 拓扑关系图 |
 | 任务工作台 | 事实证据 | `Clipboard` | 独立证据记录 |
 | 任务工作台 / 跨项目运行 | 任务运行 | `Activity` | 运行脉冲与状态 |
@@ -80,6 +81,7 @@ pnpm --filter @deepsonar/web add kubai-icons-react
 | 主操作 | 搜索 / 外观 / 退出 / 折叠 | `Search`、`Monitor`、`Sun`、`Moon`、`User`、`LogOut`、`ChevronLeft`、`ChevronRight` | 保持原尺寸与颜色 |
 | 主操作 | 更多操作 / 组合任务 / 下载 / 刷新 / 删除 / 吊销 | `MoreHorizontal`、`GitMerge`、`Download`、`FileDown`、`RotateCw`、`Trash`、`Ban` | 保持原尺寸与颜色 |
 | 优先处理与市场 | 待办状态 / 可逆锁 / 官方目录 / 告警 | `UserAlert`、`ActivityAlert`、`TriangleAlert`、`Wrench`、`Lock`、`LockOpen`、`Library`、`CircleCheck` | 保持原尺寸与颜色 |
+| 群聊与对话输入 | 发送 / 成员列表 / `@` 定向 / 广播 | `Send`、`Users`、`AtSign`、`Radio` | 遵循父级悬停与主题颜色令牌 |
 
 - **无准确匹配、保留原图标的类别**：无边框关闭 `X`（Kubai 仅提供 `CircleX`）、旋转加载 `CircleNotch`、人工审批手势 `HandPalm`、上传图标 `UploadSimple`（Kubai 暂未提供通用 `Upload`）。
 

@@ -7,9 +7,12 @@ import test from "node:test";
 import { config } from "./config.js";
 import {
   JobEvidenceWriter,
+  clearJobEvidenceSecrets,
   clearJobEvidenceWritersForTests,
   inspectProcessStreamWriter,
   readNormalizedStreamPage,
+  redactJobEvidenceValue,
+  registerJobEvidenceSecrets,
 } from "./evidence.js";
 import { encodeCursor } from "./pagination.js";
 import {
@@ -27,7 +30,15 @@ import {
   publishStream,
   streamBuffer,
   streamCursor,
+  subscribeStream,
+  type StreamItem,
 } from "./stream-bus.js";
+import {
+  buildInjectedMessageEvent,
+  buildToolProgressStreamFrame,
+  buildUserMessageStreamFrame,
+  projectSafeNormalizedStreamFrame,
+} from "./process-stream-events.js";
 import {
   PROCESS_STREAM_TOPOLOGY_CONCLUSIONS,
   STREAM_WS_UNAVAILABLE_CODE,
@@ -41,6 +52,7 @@ const JOB_B = "00000000-0000-0000-0000-000000000389";
 const JOB_C = "00000000-0000-0000-0000-000000000390";
 const JOB_D = "00000000-0000-0000-0000-000000000391";
 const JOB_E = "00000000-0000-0000-0000-000000000392";
+const JOB_F = "00000000-0000-0000-0000-000000000393";
 
 async function wipe(jobId: string): Promise<void> {
   clearStreamForTests();
@@ -266,9 +278,177 @@ test("topology recoverability conclusions are explicit and refuse zero-loss", ()
   assert.match(isolated.backfill_confirmed, /unavailable/);
 });
 
-test("publish path waits for persistence ack before bus delivery", () => {
+test("publish path waits for persistence ack and projects live frames only from redacted safeEvent", () => {
   const source = readFileSync(new URL("./executor-real.ts", import.meta.url), "utf8");
-  assert.match(source, /appendNormalized\(e\)/);
-  assert.match(source, /streamPublishTail[\s\S]*?persisted[\s\S]*?publishStream/);
+  const eventsSource = readFileSync(new URL("./process-stream-events.ts", import.meta.url), "utf8");
+  assert.match(source, /appendNormalizedPersisted\(e\)/);
+  assert.match(source, /streamPublishTail[\s\S]*?persisted[\s\S]*?safeEvent[\s\S]*?projectSafeNormalizedStreamFrame\(safeEvent[\s\S]*?publishStream/);
   assert.match(source, /evidenceSeq/);
+  assert.match(source, /buildInjectedMessageEvent\(source,\s*content,\s*\(value\)\s*=>\s*redactJobEvidenceValue\(jobId,\s*value\)\)/);
+  assert.match(eventsSource, /type === "tool\.call\.progress"/);
+  assert.match(eventsSource, /type === "message\.user"/);
+});
+
+test("process-stream-events projects bounded tool progress and injected human/broadcast messages", () => {
+  const progress = buildToolProgressStreamFrame({
+    callId: "call-42",
+    toolName: "bash",
+    content: { content: [{ type: "text", text: "line 1" }, { type: "text", text: "line 2" }] },
+  });
+  assert.deepEqual(progress, {
+    type: "tool.call.progress",
+    callId: "call-42",
+    toolName: "bash",
+    content: "line 1\nline 2",
+  });
+
+  const human = buildInjectedMessageEvent(
+    "human",
+    "[DeepSonar 人工消息]\nmessage_id: msg-1\n\n请重点检查 /api/admin 鉴权\n\n不可变附件：\n无\n\n请明确处理",
+  );
+  assert.deepEqual(human, {
+    type: "message.user",
+    source: "human",
+    sender: "人工",
+    messageId: "msg-1",
+    text: "请重点检查 /api/admin 鉴权",
+  });
+
+  const broadcast = buildInjectedMessageEvent(
+    "broadcast",
+    "[DeepSonar 画布增量通知]\nnode_id: n1\ntitle: 发现越权入口\nsource_job_id: j1\nsource_role: recon\ncreated_at: 2026-12-14\ndata: {\"path\":\"/admin\"}",
+  );
+  assert.deepEqual(buildUserMessageStreamFrame(broadcast), {
+    type: "message.user",
+    source: "broadcast",
+    sender: "recon",
+    title: "发现越权入口",
+    text: "{\"path\":\"/admin\"}",
+  });
+});
+
+test("live subscription and HTTP replay share identical secret redaction for human/broadcast messages and tool progress", async () => {
+  await wipe(JOB_F);
+  const secretPrimary = "synth_cap_secret_primary_9f8e7d6c5b4a";
+  const secretBoundary = "synth_cap_secret_boundary_1a2b3c4d5e6f";
+  registerJobEvidenceSecrets(JOB_F, [secretPrimary, secretBoundary]);
+  const writer = new JobEvidenceWriter(JOB_F, "pi", "attempt-redact-parity");
+  const liveItems: StreamItem[] = [];
+  const unsubscribe = subscribeStream(JOB_F, (item) => liveItems.push(item));
+  const redact = (value: string) => redactJobEvidenceValue(JOB_F, value);
+
+  try {
+    const emitLikeExecutor = async (event: Record<string, unknown>) => {
+      const { seq, event: safeEvent } = await writer.appendNormalizedPersisted(event);
+      const projected = projectSafeNormalizedStreamFrame(safeEvent);
+      assert.ok(projected.frame, `expected frame for ${String(event.type)}`);
+      publishStream(JOB_F, projected.frame, writer.attemptId, seq);
+    };
+
+    await emitLikeExecutor(
+      buildInjectedMessageEvent(
+        "human",
+        `[DeepSonar 人工消息]\nmessage_id: msg-redact-1\n\n请核查鉴权路径，凭据=${secretPrimary}\n\n不可变附件：\n无\n\n请明确处理`,
+        redact,
+      ),
+    );
+    await emitLikeExecutor(
+      buildInjectedMessageEvent(
+        "human",
+        `[DeepSonar 人工消息]\nmessage_id: msg-redact-boundary\n\n${"x".repeat(3985)}${secretBoundary}保留前缀不可截断泄露\n\n不可变附件：\n无`,
+        redact,
+      ),
+    );
+    await emitLikeExecutor(
+      buildInjectedMessageEvent(
+        "broadcast",
+        `[DeepSonar 画布增量通知]\nnode_id: n-bc-1\ntitle: 发现鉴权异常 ${secretPrimary} 保留标题\nsource_job_id: j-recon\nsource_role: recon\ncreated_at: 2026-12-14\ndata: {"token":"${secretBoundary}","note":"保留普通广播说明"}`,
+        redact,
+      ),
+    );
+    await emitLikeExecutor({
+      type: "tool.call.progress",
+      callId: "call-redact-1",
+      toolName: "bash",
+      content: `stdout 正常输出 token=${secretPrimary}`,
+    });
+
+    const replay = await readNormalizedStreamPage(JOB_F, { expectLocal: true, live: true, limit: 50 });
+    assert.equal(liveItems.length, 4);
+    assert.equal(replay.items.length, 4);
+
+    const liveSerialized = JSON.stringify(liveItems);
+    const replaySerialized = JSON.stringify(replay.items);
+    for (const serialized of [liveSerialized, replaySerialized]) {
+      assert.equal(serialized.includes(secretPrimary), false, "primary secret leaked");
+      assert.equal(serialized.includes(secretBoundary), false, "boundary secret leaked");
+      assert.equal(serialized.includes(secretBoundary.slice(0, 16)), false, "truncated boundary secret prefix leaked");
+      assert.equal(serialized.includes("[REDACTED]"), true, "redaction marker missing");
+    }
+
+    // 校验人工消息与广播消息的普通文字、角色元数据与投递关联键（messageId）在实时和回放均一致保留
+    const checkPair = (index: number) => {
+      const liveItem = liveItems[index] as Record<string, unknown>;
+      const replayItem = replay.items[index] as Record<string, unknown>;
+      assert.equal(liveItem.seq, replayItem.seq);
+      assert.equal(liveItem.attempt_id, replayItem.attempt_id);
+      assert.equal(liveItem.type, replayItem.type);
+      return { liveItem, replayItem };
+    };
+
+    const humanPair = checkPair(0);
+    for (const item of [humanPair.liveItem, humanPair.replayItem]) {
+      assert.equal(item.source, "human");
+      assert.equal(item.sender, "人工");
+      assert.equal(item.messageId, "msg-redact-1");
+      assert.equal(item.text, "请核查鉴权路径，凭据=[REDACTED]");
+    }
+
+    const boundaryPair = checkPair(1);
+    for (const item of [boundaryPair.liveItem, boundaryPair.replayItem]) {
+      assert.equal(item.source, "human");
+      assert.equal(item.messageId, "msg-redact-boundary");
+      assert.match(String(item.text), /\[REDACTED\]/);
+    }
+
+    const broadcastPair = checkPair(2);
+    for (const item of [broadcastPair.liveItem, broadcastPair.replayItem]) {
+      assert.equal(item.source, "broadcast");
+      assert.equal(item.sender, "recon");
+      assert.equal(item.title, "发现鉴权异常 [REDACTED] 保留标题");
+      assert.equal(item.text, "{\"token\":\"[REDACTED]\",\"note\":\"保留普通广播说明\"}");
+    }
+
+    const progressPair = checkPair(3);
+    for (const item of [progressPair.liveItem, progressPair.replayItem]) {
+      assert.equal(item.callId, "call-redact-1");
+      assert.equal(item.toolName, "bash");
+      assert.equal(item.content, "stdout 正常输出 token=[REDACTED]");
+    }
+
+    // 校验实时总线超体积降级仍保留 messageId / source / sender / title
+    publishStream(
+      JOB_F,
+      {
+        type: "message.user",
+        source: "human",
+        sender: "人工",
+        messageId: "msg-oversized-1",
+        title: "超长消息",
+        text: "普通文字".repeat(4000),
+        extra: "e".repeat(20_000),
+      },
+      writer.attemptId,
+      99,
+    );
+    const oversized = liveItems.at(-1) as Record<string, unknown>;
+    assert.equal(oversized.source, "human");
+    assert.equal(oversized.sender, "人工");
+    assert.equal(oversized.messageId, "msg-oversized-1");
+    assert.equal(oversized.title, "超长消息");
+  } finally {
+    unsubscribe();
+    clearJobEvidenceSecrets(JOB_F);
+    await wipe(JOB_F);
+  }
 });

@@ -4,6 +4,7 @@ import { api, type CanvasBroadcastItem, type CanvasHumanMessage, type CanvasNode
 import { factHumanActions } from "./fact-verification";
 import { broadcastStatusLabel, BROADCAST_STATUS_COLOR } from "./canvas-broadcasts";
 import { LiveStream } from "./LiveStream";
+import { InlineJobMessageComposer } from "./components/InlineJobMessageComposer";
 import { KnowledgeCloseoutDetails } from "./KnowledgeCloseoutDetails";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 import { MarkdownView } from "./MarkdownView";
@@ -235,7 +236,23 @@ export function Sidebar({
       {/* 实时流：常驻挂载，切 tab 不断连，只隐藏 */}
       {node.job_id && (
         <div className={`min-h-0 min-w-0 flex-1 overflow-hidden ${tab === "stream" ? "" : "hidden"}`}>
-          <LiveStream jobId={node.job_id} active={tab === "stream"} />
+          <LiveStream
+            jobId={node.job_id}
+            active={tab === "stream"}
+            agentLabel={node.title}
+            humanMessages={messages}
+            composer={
+              <InlineJobMessageComposer
+                canvasId={canvasId}
+                projectId={projectId}
+                jobId={node.job_id}
+                jobType={job?.job.type ?? String(node.body_json?.type ?? "")}
+                jobStatus={jobStatus}
+                targetNodeId={node.id}
+                targetLabel={node.title}
+              />
+            }
+          />
         </div>
       )}
 

@@ -1,7 +1,7 @@
 # DeepSonar 系统规格
 
 > 状态：**as-built + 规范缺口登记**（#741）。正文把规范要求、当前代码事实和验收入口分开；“进行中/实现违约”不表示已达标。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 本文是编号需求的唯一权威位置。规范要求使用“必须/不得”；“代码入口”指向实际代码、schema 或 OpenAPI，“决策来源”记录约束依据，“实现状态”描述当前实现是否满足该陈述，“验证证据”是可复现入口或人工核查方法，不是本次已经执行的结果。schema 主线版本以 [schema-version.ts](../../apps/scheduler/src/schema-version.ts) 和 [database/schema.sql](../../database/schema.sql) 为准。
 
@@ -801,12 +801,12 @@ Web 回归随 `pnpm ci:unit:credential-compatibility`，resolver/rerun 回归随
 - **代码入口**：[CLI adapters](../../packages/runtime-sandbox/src)、[Agent CLI 文档](../AGENT_CLI_RUNTIME_ADAPTERS.md)、[adapter tests](../../apps/scheduler/src/agent-cli-convergence.test.ts)。
 - **验证证据**：`pnpm ci:unit:credential-compatibility`、`pnpm ci:unit:runtime-sandbox`、`pnpm ci:unit:web-session-viewer`。
 
-### FR-WEB-001 六个任务工作台视图与 URL 真相
+### FR-WEB-001 任务工作台一级视图与 URL 真相
 
-- **规范要求**：Web 必须提供 overview、canvas、facts、findings、jobs、report 六个一级视图，当前视图由 URL `tab` 决定；后台刷新不得强制切换用户视图，缺省必须进入 overview。
-- **决策来源**：任务工作台需要稳定导航、可分享 URL 和刷新后上下文一致。
-- **实现状态**：as-built；旧研究地图/运行别名只解析到 canonical key，不改变当前六视图。#1199 任务发现按整个任务范围服务端筛选后分页，筛选变化清除 URL 游标，迟到响应不能覆盖当前查询；中文状态字典与详情处置前置提示见[接口视图](09-interface-specs.md#任务发现的状态显示与筛选1199)，最终 SHA Actions 另验。
-- **代码入口**：[workbench tabs](../../apps/web/src/task-workbench/task-workbench-tabs.ts)、[workbench shell](../../apps/web/src/task-workbench/TaskWorkbenchShell.tsx)、[tab tests](../../apps/web/src/task-workbench/task-workbench-tabs.test.ts)。
+- **规范要求**：Web 必须提供 `overview`、`chat`、`canvas`、`facts`、`findings`、`jobs`、`traffic`、`report` 八个一级视图，当前视图由 URL `tab` 决定；后台刷新不得强制切换用户视图，缺省必须进入 `overview`。
+- **决策来源**：任务工作台需要稳定导航、可分享 URL、刷新后上下文一致，以及独立的多 Agent 群聊协作与流量审计入口。
+- **实现状态**：as-built；旧研究地图/运行别名只解析到 canonical key。`chat` 视图左侧列出 Hub 与成员状态（点成员切换至 Pi 客户端风格单聊并内联发消息），右侧主群聊汇聚人工消息、跨 Agent 广播、人工求助与关键产出；群聊输入默认发给 Hub（无活跃 Hub 时自动唤醒），`@活跃成员` 定向注入并拒绝 `@all` 全员打断群发。#1199 任务发现按整个任务范围服务端筛选后分页，筛选变化清除 URL 游标，迟到响应不能覆盖当前查询；中文状态字典与详情处置前置提示见[接口视图](09-interface-specs.md#任务发现的状态显示与筛选1199)，最终 SHA Actions 另验。
+- **代码入口**：[workbench tabs](../../apps/web/src/task-workbench/task-workbench-tabs.ts)、[workbench shell](../../apps/web/src/task-workbench/TaskWorkbenchShell.tsx)、[group chat](../../apps/web/src/task-workbench/TaskGroupChat.tsx)、[tab tests](../../apps/web/src/task-workbench/task-workbench-tabs.test.ts)、[group chat tests](../../apps/web/src/task-workbench/task-group-chat.test.ts)。
 - **验证证据**：`pnpm ci:unit:web-facts`；人工直接打开含 `tab`、筛选和选中对象的 URL 后刷新核对状态。
 
 ### FR-WEB-002 Canvas 只读投影与可见布局

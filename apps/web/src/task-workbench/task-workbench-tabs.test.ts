@@ -14,13 +14,15 @@ test("first open without tab defaults to overview", () => {
   assert.equal(DEFAULT_TASK_WORKBENCH_VIEW, "overview");
   assert.equal(readTaskWorkbenchView(new URLSearchParams()), "overview");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("finding=abc")), "overview");
-  assert.deepEqual([...TASK_WORKBENCH_VIEWS], ["overview", "canvas", "facts", "findings", "jobs", "traffic", "report"]);
+  assert.deepEqual([...TASK_WORKBENCH_VIEWS], ["overview", "chat", "canvas", "facts", "findings", "jobs", "traffic", "report"]);
   assert.equal(TASK_WORKBENCH_VIEW_META.overview.label, "总览");
+  assert.equal(TASK_WORKBENCH_VIEW_META.chat.label, "群聊");
   assert.equal(TASK_WORKBENCH_VIEW_META.traffic.label, "流量审计");
 });
 
 test("explicit tab values stay put and old canvas URLs still work", () => {
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=canvas")), "canvas");
+  assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=chat")), "chat");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=facts")), "facts");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=traffic")), "traffic");
   assert.equal(readTaskWorkbenchView(new URLSearchParams("tab=overview")), "overview");
@@ -149,6 +151,8 @@ test("任务工作台顶栏提供一级流量审计页签、任务运行显示�
   const mobileCards = readFileSync(new URL("./TaskWorkbenchMobileCards.tsx", import.meta.url), "utf8");
   const jobsPage = readFileSync(new URL("../pages/JobsPage.tsx", import.meta.url), "utf8");
 
+  assert.match(page, /\{\s*key:\s*"chat",\s*icon:\s*MessagesSquare\s*\}/);
+  assert.match(page, /\{tab === "chat" && \(/);
   assert.match(page, /\{\s*key:\s*"traffic",\s*icon:\s*ActivitySearch\s*\}/);
   assert.match(page, /\{tab === "traffic" && \(/);
   assert.doesNotMatch(page, /searchParams\.get\("sub"\) === "traffic"/);

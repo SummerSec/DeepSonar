@@ -1024,13 +1024,22 @@ export function mapCliEvent(
             warnings.push({ code: "unknown_control_tool", detail: "control_namespace" });
           }
         } else {
-          emit({ type: "tool.call.started", toolName: block.name, callId: block.id, input: redactToolTelemetry(block.input, undefined, 0, secretValues) });
-          if (callId) {
-            rememberToolHash(state.observedNonControlToolUseHashes, callId);
-            state.observedNonControlToolUseNames.set(telemetryToolHash(callId), toolName || "tool");
-            if (state.observedNonControlToolUseNames.size > SETTLED_CONTROL_TOOL_LIMIT) {
-              const oldest = state.observedNonControlToolUseNames.keys().next().value;
-              if (typeof oldest === "string") state.observedNonControlToolUseNames.delete(oldest);
+          const nonControlHash = callId ? telemetryToolHash(callId) : "";
+          const duplicateToolStart = Boolean(
+            nonControlHash && (
+              state.observedNonControlToolUseHashes.has(nonControlHash)
+              || state.settledNonControlToolUseHashes.has(nonControlHash)
+            ),
+          );
+          if (!duplicateToolStart) {
+            emit({ type: "tool.call.started", toolName: block.name, callId: block.id, input: redactToolTelemetry(block.input, undefined, 0, secretValues) });
+            if (nonControlHash) {
+              rememberToolHash(state.observedNonControlToolUseHashes, callId);
+              state.observedNonControlToolUseNames.set(nonControlHash, toolName || "tool");
+              if (state.observedNonControlToolUseNames.size > SETTLED_CONTROL_TOOL_LIMIT) {
+                const oldest = state.observedNonControlToolUseNames.keys().next().value;
+                if (typeof oldest === "string") state.observedNonControlToolUseNames.delete(oldest);
+              }
             }
           }
         }

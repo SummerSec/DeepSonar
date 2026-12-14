@@ -9,6 +9,8 @@ import { api, type CanvasHumanMessage, type ContextDiagnostics, type JobDetail, 
 import { formatSnapshotModelField } from "./snapshot-model-label";
 import { FrozenProviderModelHealthSection } from "./FrozenProviderModelHealth";
 import { StreamView, recordsToStreamBlocks } from "./LiveStream";
+import { describeProcessStreamPage, mergeStreamRecords } from "./live-stream-model";
+import { InlineJobMessageComposer } from "./components/InlineJobMessageComposer";
 import { LiveTerminalWorkspace } from "./LiveTerminalWorkspace";
 import { JobUsageLedgerView } from "./UsageLedgerBoard";
 import { appendUniqueRows, loadNextPageWithCursorRecovery, mergeRefreshedPage } from "./canvas-page-sync";
@@ -170,7 +172,8 @@ function ExecutionLedgerView({ detail }: { detail: JobDetail }) {
   );
 }
 
-export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }: { jobId: string; onClose: () => void; messages?: readonly CanvasHumanMessage[]; onSendMessage?: () => void }) {
+export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, onSendMessage, onMessageSent }: { jobId: string; onClose: () => void; messages?: readonly CanvasHumanMessage[]; targetNodeId?: string | null; onSendMessage?: () => void; onMessageSent?: (message: CanvasHumanMessage) => void }) {
+  const [localMessages, setLocalMessages] = useState<CanvasHumanMessage[]>([]);
   const confirm = useConfirmDialog();
   const [detail, setDetail] = useState<JobDetail | null>(null);
   const [evidence, setEvidence] = useState<JobEvidence | null>(null);
@@ -244,16 +247,27 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
       setTerminalAllowed(canAccessAnyScope(me, ["jobs:control"]));
     }).catch(() => alive && setTerminalAllowed(false));
 
+    let wasActive = false;
+    const appendStreamPage = (s: { items: Array<Record<string, unknown>>; next_cursor: string | null; has_more: boolean; truncated?: boolean; gap?: boolean; visibility?: "local" | "unavailable"; unpersisted?: boolean }) => {
+      if (s.items.length > 0) setStream((before) => mergeStreamRecords(before, s.items));
+      if (s.next_cursor) { streamCursorRef.current = s.next_cursor; setStreamCursor(s.next_cursor); }
+      setStreamHasMore(s.has_more);
+      setStreamTruncated((before) => before || Boolean(s.truncated || s.gap || s.visibility === "unavailable" || s.unpersisted));
+      const notice = describeProcessStreamPage(s);
+      if (notice) setStreamError(notice);
+    };
+
     const loadCore = () =>
       api
         .job(jobId)
         .then((v) => {
           if (!alive) return;
+          wasActive = ACTIVE.has(v.job.status);
           setDetail(v);
           setJobEvents((before) => before.length > 0 ? before : v.events);
           setError(null);
           // 运行中默认实时流；已结束默认「结果」（prompt + 摘要 + 产出）
-          setTab(ACTIVE.has(v.job.status) ? "live" : "result");
+          setTab(wasActive ? "live" : "result");
         })
         .catch((e) => alive && setError(String(e)));
 
@@ -311,31 +325,28 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
           if (!alive) return;
           setDetail(v);
           setJobEvents((before) => before.length > 0 ? before : v.events);
-          if (ACTIVE.has(v.job.status)) {
+          const nowActive = ACTIVE.has(v.job.status);
+          if (nowActive) {
+            wasActive = true;
             // 运行中：过程流持续刷新（事件随 job 详情一起更新）
             const after = streamCursorRef.current;
             api.jobStreamPage(jobId, { after, limit: 50, tail: after === null }).then((s) => {
               if (!alive) return;
-              if (s.items.length > 0) {
-                setStream((before) => {
-                  const seen = new Set(before.map((item) => `${String(item.attempt_id ?? "legacy")}:${String(item.seq ?? "")}`));
-                  return [...before, ...s.items.filter((item) => {
-                    const key = `${String(item.attempt_id ?? "legacy")}:${String(item.seq ?? "")}`;
-                    if (seen.has(key)) return false;
-                    seen.add(key);
-                    return true;
-                  })];
-                });
-              }
-              if (s.next_cursor) {
-                streamCursorRef.current = s.next_cursor;
-                setStreamCursor(s.next_cursor);
-              }
-              setStreamHasMore(s.has_more);
-              setStreamTruncated((before) => before || Boolean(s.truncated || s.gap || s.visibility === "unavailable" || s.unpersisted));
-              if (s.visibility === "unavailable") setStreamError("本副本看不到已确认的过程证据（未共享 BLOB_DIR，或 Job 在其他 Scheduler）");
-              else if (s.unpersisted) setStreamError("仍有未落盘窗口，不保证零丢失");
+              appendStreamPage(s);
             }).catch((e) => alive && setStreamError(String(e)));
+            api.jobEventsPage(jobId, { limit: 50 }).then((s) => alive && setJobEvents((before) => mergeRefreshedPage(s.items, before))).catch(() => {});
+          } else if (wasActive) {
+            wasActive = false;
+            // 刚进入终态时补齐最后几页过程流与事件，避免尾部的工具完成帧丢失。
+            void (async () => {
+              for (let pageNo = 0; pageNo < 10; pageNo += 1) {
+                const after = streamCursorRef.current;
+                const s = await api.jobStreamPage(jobId, { after, limit: 50 });
+                if (!alive) return;
+                appendStreamPage(s);
+                if (!s.has_more || !s.next_cursor || s.next_cursor === after) break;
+              }
+            })().catch((e) => alive && setStreamError(String(e)));
             api.jobEventsPage(jobId, { limit: 50 }).then((s) => alive && setJobEvents((before) => mergeRefreshedPage(s.items, before))).catch(() => {});
           }
         })
@@ -372,26 +383,12 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
     if (!streamCursor || !streamHasMore) return;
     try {
       const next = await api.jobStreamPage(jobId, { after: streamCursor, limit: 50 });
-      setStream((before) => {
-        const seen = new Set(before.map((item) => `${String(item.attempt_id ?? "legacy")}:${String(item.seq ?? "")}`));
-        return [...before, ...next.items.filter((item) => {
-          const key = `${String(item.attempt_id ?? "legacy")}:${String(item.seq ?? "")}`;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        })];
-      });
+      setStream((before) => mergeStreamRecords(before, next.items));
       setStreamCursor(next.next_cursor);
       streamCursorRef.current = next.next_cursor;
       setStreamHasMore(next.has_more);
       setStreamTruncated((before) => before || Boolean(next.truncated || next.gap || next.visibility === "unavailable" || next.unpersisted));
-      setStreamError(
-        next.visibility === "unavailable"
-          ? "本副本看不到已确认的过程证据（未共享 BLOB_DIR，或 Job 在其他 Scheduler）"
-          : next.unpersisted
-            ? "仍有未落盘窗口，不保证零丢失"
-            : null,
-      );
+      setStreamError(describeProcessStreamPage(next));
     } catch (e) {
       setStreamError(String(e));
     }
@@ -561,6 +558,27 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
     ["findings", "产出发现", detail?.findings.length ?? null, true],
     ["config", "运行配置", snapshot ? 1 : 0, true],
   ];
+
+  useEffect(() => { setLocalMessages([]); }, [jobId]);
+  const mergedMessages = useMemo(() => {
+    const byId = new Map<string, CanvasHumanMessage>();
+    for (const msg of localMessages) byId.set(msg.id, msg);
+    for (const msg of messages) byId.set(msg.id, msg);
+    return [...byId.values()];
+  }, [localMessages, messages]);
+  const agentLabel = roleName !== "—" ? `${agentCli} · ${roleName}` : `${agentCli} · ${detail?.job.type ?? "Agent"}`;
+  const inlineComposer = detail ? (
+    <InlineJobMessageComposer
+      canvasId={detail.job.canvas_id}
+      projectId={detail.job.project_id}
+      jobId={jobId}
+      jobType={detail.job.type}
+      jobStatus={detail.job.status}
+      targetNodeId={targetNodeId}
+      targetLabel={roleName !== "—" ? roleName : detail.job.type}
+      onSent={(msg) => { setLocalMessages((prev) => [...prev, msg]); onMessageSent?.(msg); }}
+    />
+  ) : null;
 
   const drawer = (
     <div
@@ -892,10 +910,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
                     </button>
                   </div>
                   <div className="max-h-[280px] overflow-hidden">
-                    <StreamView
-                      blocks={archivedBlocks.slice(-40)}
-                      emptyHint="无过程流"
-                    />
+                    <StreamView blocks={archivedBlocks.slice(-40)} runEnded={!active} hasMore={streamHasMore} agentLabel={agentLabel} modelLabel={model !== "—" ? model : undefined} humanMessages={mergedMessages} emptyHint="无过程流" />
                   </div>
                 </section>
               )}
@@ -905,16 +920,14 @@ export function JobDetailPanel({ jobId, onClose, messages = [], onSendMessage }:
           {/* 实时流常驻挂载：切换结果/事件 tab 只隐藏，不销毁 WS。 */}
           {detail && active && (
             <div className={`relative flex h-full min-h-0 flex-col overflow-hidden ${tab === "live" ? "" : "hidden"}`}>
-              <LiveTerminalWorkspace jobId={jobId} terminalAllowed={terminalAllowed} terminalSupported={terminalSupported} />
+              <LiveTerminalWorkspace jobId={jobId} terminalAllowed={terminalAllowed} terminalSupported={terminalSupported} agentLabel={agentLabel} modelLabel={model !== "—" ? model : undefined} dispatchedPrompt={dispatchPrompt} humanMessages={mergedMessages} composer={inlineComposer} />
             </div>
           )}
           {detail && !active && tab === "live" && (
             <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
-              <div className="border-b border-white/[.06] px-3 py-1.5 font-mono text-[10px] text-zinc-600">
-                运行已结束 · 显示归档过程
-              </div>
+              <div className="border-b border-white/[.06] px-3 py-1.5 font-mono text-[10px] text-zinc-600">运行已结束 · 显示归档过程</div>
               <div className="min-h-0 flex-1">
-                <StreamView blocks={archivedBlocks} emptyHint="此运行没有归档过程记录" />
+                <StreamView blocks={archivedBlocks} runEnded={!active} hasMore={streamHasMore} agentLabel={agentLabel} modelLabel={model !== "—" ? model : undefined} dispatchedPrompt={dispatchPrompt} humanMessages={mergedMessages} composer={inlineComposer} emptyHint="此运行没有归档过程记录" />
               </div>
               <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-white/[.06] px-3 py-2">
                 {streamHasMore && (

@@ -1,5 +1,6 @@
 export const TASK_WORKBENCH_VIEWS = [
   "overview",
+  "chat",
   "canvas",
   "facts",
   "findings",
@@ -23,6 +24,7 @@ const VIEW_ALIASES: Record<string, TaskWorkbenchView> = {
 
 export const TASK_WORKBENCH_VIEW_META: Record<TaskWorkbenchView, { label: string; hint: string }> = {
   overview: { label: "总览", hint: "结果、证据缺口与下一步" },
+  chat: { label: "群聊", hint: "多 Agent 协作群聊与单聊切换" },
   canvas: { label: "研究地图", hint: "过程画布，高级调查" },
   facts: { label: "事实证据", hint: "观察、验证与冲突" },
   findings: { label: "任务发现", hint: "验证与人工处置" },

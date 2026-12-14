@@ -808,6 +808,7 @@
 .ds-trace-step-node.is-running { border-color: var(--badge-running); }
 .ds-trace-step-node.is-ok { border-color: var(--badge-success); background: var(--badge-success); }
 .ds-trace-step-node.is-failed { border-color: var(--badge-failed); background: var(--badge-failed); }
+.ds-trace-step-node.is-incomplete { border-color: var(--badge-warn, #f59e0b); background: transparent; }
 
 .ds-reasoning-pill {
   margin-bottom: 8px;
@@ -1017,4 +1018,507 @@ html[data-effect="weak"] .ds-glide-tooltip {
   .ds-pod-cell {
     transition: none !important;
   }
+}
+
+/* 15. Pi 客户端风格对话流 & 内联发消息输入区 */
+.ds-pi-turn-item {
+  margin-bottom: 8px;
+}
+.ds-pi-turn-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.ds-pi-turn-item:first-child .ds-pi-turn-head {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+.ds-pi-assistant-body {
+  padding: 2px 4px 4px;
+}
+.ds-pi-meta-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.ds-pi-msg {
+  margin-bottom: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  background: var(--surface-tint);
+  overflow: hidden;
+}
+.ds-pi-msg--broadcast {
+  border-left-color: color-mix(in srgb, var(--accent) 60%, #38bdf8);
+}
+.ds-pi-msg--prompt {
+  border-left-color: var(--muted);
+}
+.ds-pi-msg-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.ds-pi-msg-role {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+}
+.ds-pi-msg-preview {
+  padding: 7px 11px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ds-pi-msg-body {
+  padding: 9px 12px;
+  font-size: 13px;
+  color: var(--text);
+}
+.ds-pi-delivery-badge {
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  padding: 1px 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+.ds-pi-delivery-badge.is-acknowledged {
+  color: var(--badge-success);
+  border-color: color-mix(in srgb, var(--badge-success) 45%, var(--line));
+}
+.ds-pi-delivery-badge.is-injected {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.ds-pi-delivery-badge.is-failed,
+.ds-pi-delivery-badge.is-unknown {
+  color: var(--badge-failed);
+  border-color: color-mix(in srgb, var(--badge-failed) 45%, var(--line));
+}
+.ds-trace-step.is-failed-card {
+  border-color: color-mix(in srgb, var(--badge-failed) 45%, var(--line));
+}
+.ds-pi-tool-live-out {
+  margin-top: 6px;
+  max-height: 10rem;
+  overflow: auto;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ds-pi-status-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  padding: 5px 12px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+.ds-pi-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  border-top: 1px solid var(--line);
+  background: var(--panel-raised);
+  padding: 9px 12px;
+}
+.ds-pi-composer--readonly {
+  background: var(--panel);
+  padding: 8px 12px;
+}
+.ds-pi-composer-request {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, #f59e0b 35%, var(--line));
+  background: color-mix(in srgb, #f59e0b 8%, var(--panel));
+  padding: 6px 9px;
+}
+.ds-pi-composer-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ds-pi-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text);
+}
+.ds-pi-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 6px 8px;
+}
+.ds-pi-composer-row:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.ds-pi-prompt-sigil {
+  align-self: flex-start;
+  padding-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.ds-pi-composer-input {
+  min-width: 0;
+  flex: 1;
+  resize: vertical;
+  max-height: 10rem;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  outline: none;
+}
+.ds-pi-composer-input::placeholder {
+  color: var(--muted);
+}
+.ds-pi-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ds-pi-composer-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  color: var(--muted);
+  cursor: pointer;
+}
+.ds-pi-composer-icon-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.ds-pi-composer-send {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  padding: 0 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+}
+.ds-pi-composer-send:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 26%, var(--panel));
+}
+.ds-pi-composer-send:disabled,
+.ds-pi-composer-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ds-pi-composer-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+.ds-pi-composer-feedback {
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface-tint);
+}
+.ds-pi-composer-feedback.is-ok {
+  color: var(--badge-success);
+}
+.ds-pi-composer-feedback.is-error {
+  color: var(--badge-failed);
+}
+
+/* 16. 任务工作台多 Agent 群聊（Orca 协调模式） */
+.ds-chat-shell {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+@media (max-width: 820px) {
+  .ds-chat-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .ds-chat-rail {
+    max-height: 180px;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+}
+.ds-chat-rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+  padding: 10px;
+  gap: 10px;
+}
+.ds-chat-room-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-tint);
+  padding: 8px 10px;
+  color: var(--text);
+  cursor: pointer;
+}
+.ds-chat-room-btn.is-selected {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+}
+.ds-chat-rail-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+}
+.ds-chat-rail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ds-chat-rail-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+.ds-chat-member {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+}
+.ds-chat-member:hover {
+  background: var(--surface-hover);
+}
+.ds-chat-member.is-selected {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+.ds-chat-member-main {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+.ds-chat-member-at {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 4px;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ds-chat-member-at:hover {
+  background: var(--surface-control);
+  color: var(--accent);
+}
+.ds-chat-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+.ds-chat-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  padding: 10px 14px;
+}
+.ds-chat-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px;
+}
+.ds-chat-card {
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  background: var(--panel);
+  overflow: hidden;
+}
+.ds-chat-card--human {
+  border-left-color: var(--accent);
+  background: var(--surface-tint);
+}
+.ds-chat-card--broadcast {
+  border-left-color: color-mix(in srgb, var(--accent) 55%, #38bdf8);
+}
+.ds-chat-card--intervention.is-pending {
+  border-left-color: #f59e0b;
+  background: color-mix(in srgb, #f59e0b 6%, var(--panel));
+}
+.ds-chat-card--milestone {
+  border-left-color: var(--badge-success);
+}
+.ds-chat-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.ds-chat-sender {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+.ds-chat-target-pill {
+  border-radius: 999px;
+  background: var(--surface-control);
+  padding: 1px 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--accent);
+}
+.ds-chat-card-body {
+  padding: 9px 12px;
+}
+.ds-chat-delivery-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text);
+  cursor: pointer;
+}
+.ds-chat-delivery-chip:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.ds-chat-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  padding: 3px 9px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text);
+  cursor: pointer;
+}
+.ds-chat-inline-btn:hover {
+  background: var(--surface-hover);
+}
+.ds-chat-inline-btn.is-accent {
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--line));
+  color: #fbbf24;
+}
+.ds-chat-mention-chip {
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-control);
+  padding: 1px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.ds-chat-mention-chip:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
 }

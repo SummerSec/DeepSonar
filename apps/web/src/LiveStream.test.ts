@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { describeProcessStreamPage, filterStreamBlocks, recordsToStreamBlocks, reduceStreamItem, redactToolValue, streamItemKey, type StreamItem } from "./LiveStream.js";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describeProcessStreamPage, filterStreamBlocks, recordsToStreamBlocks, reduceStreamItem, redactToolValue, streamItemKey, StreamView, type StreamItem } from "./LiveStream.js";
+import { formatPiToolHeadline, resolveToolStepStatus, ToolTraceGroupCard } from "./components/interactions/StreamTraceBlocks.js";
 
 const item = (attempt_id: string, seq: number, delta: string): StreamItem => ({
   attempt_id,
@@ -100,4 +103,98 @@ test("display redaction removes secret-like keys and bearer values", () => {
     api_key: "[REDACTED]",
     command: "curl -H 'Authorization: Bearer [REDACTED]' -H x-token:[REDACTED]",
   });
+});
+
+test("duplicate tool.call.started frames with the same callId coalesce and close on a single completion", () => {
+  const blocks = recordsToStreamBlocks([
+    { type: "tool.call.started", attempt_id: "att-1", seq: 1, callId: "call-dup", toolName: "bash", input: { command: "ls" } },
+    { type: "tool.call.started", attempt_id: "att-1", seq: 2, callId: "call-dup", toolName: "bash", action: "ls", input: { command: "ls" } },
+    { type: "tool.call.completed", attempt_id: "att-1", seq: 3, callId: "call-dup", toolName: "bash", result: "ok", exit: 0 },
+  ]);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0]?.kind, "tool");
+  if (blocks[0]?.kind !== "tool") return;
+  assert.equal(blocks[0].done, true);
+  assert.equal(blocks[0].action, "ls");
+  assert.equal(blocks[0].result, "ok");
+  assert.equal(blocks[0].exit, 0);
+});
+
+test("terminal run events settle unclosed tool calls as incomplete instead of spinning forever", () => {
+  const blocks = recordsToStreamBlocks([
+    { type: "tool.call.started", attempt_id: "att-1", seq: 1, callId: "call-open", toolName: "bash", action: "sleep 60" },
+    { type: "run.settled", attempt_id: "att-1", seq: 2 },
+  ]);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0]?.kind, "tool");
+  if (blocks[0]?.kind !== "tool") return;
+  assert.equal(blocks[0].done, false);
+  assert.equal(blocks[0].endedWithoutResult, true);
+  assert.equal(resolveToolStepStatus(blocks[0]), "incomplete");
+
+  const endedHtml = renderToStaticMarkup(createElement(ToolTraceGroupCard, {
+    steps: [blocks[0]],
+    expandedStepKeys: new Set<string>(),
+    onToggleStep: () => {},
+    runEnded: true,
+    hasMore: false,
+  }));
+  assert.doesNotMatch(endedHtml, /工具调用进行中|animate-spin/);
+  assert.match(endedHtml, /未收到结束回执/);
+
+  const paginatedHtml = renderToStaticMarkup(createElement(ToolTraceGroupCard, {
+    steps: [{ kind: "tool", key: "att-2:1", callId: "c2", name: "bash", action: "rg", done: false }],
+    expandedStepKeys: new Set<string>(),
+    onToggleStep: () => {},
+    runEnded: true,
+    hasMore: true,
+  }));
+  assert.doesNotMatch(paginatedHtml, /工具调用进行中|animate-spin/);
+  assert.match(paginatedHtml, /待加载后续页/);
+});
+
+test("Pi conversation stream renders live tool progress, human messages with honest delivery status, and broadcast cards", () => {
+  const blocks = recordsToStreamBlocks([
+    { type: "message.user", attempt_id: "att-1", seq: 1, source: "human", sender: "人工", messageId: "m-1", text: "请重点看鉴权绕过（凭据=[REDACTED]）" },
+    { type: "tool.call.started", attempt_id: "att-1", seq: 2, callId: "c-bash", toolName: "bash", action: "bash rg -n auth", input: { command: "rg -n auth" } },
+    { type: "tool.call.progress", attempt_id: "att-1", seq: 3, callId: "c-bash", toolName: "bash", content: "src/auth.ts:12: bypass" },
+    { type: "message.user", attempt_id: "att-1", seq: 4, source: "broadcast", sender: "recon", title: "新发现接口", text: "{\"path\":\"/admin\"}" },
+  ]);
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks[1]?.kind, "tool");
+  if (blocks[1]?.kind !== "tool") return;
+  assert.equal(blocks[1].partialOutput, "src/auth.ts:12: bypass");
+  assert.equal(formatPiToolHeadline(blocks[1]), "$ rg -n auth");
+  assert.equal(filterStreamBlocks(blocks, "user", "").length, 2);
+
+  const html = renderToStaticMarkup(createElement(StreamView, {
+    blocks,
+    live: true,
+    connected: true,
+    agentLabel: "pi · audit",
+    modelLabel: "claude-sonnet",
+    humanMessages: [{
+      id: "m-1",
+      canvas_id: "c-1",
+      human_node_id: "hn-1",
+      target_kind: "job",
+      target_node_id: "n-1",
+      target_job_id: "j-1",
+      body: "请重点看鉴权绕过",
+      status: "injected",
+      planned_at: "2026-12-14T10:00:00.000Z",
+      delivered_at: "2026-12-14T10:00:01.000Z",
+      acknowledged_at: null,
+      ack_summary: null,
+      error: null,
+      attachments: [],
+    }],
+  }));
+  assert.match(html, /\$ rg -n auth/);
+  assert.match(html, /src\/auth\.ts:12: bypass/);
+  assert.match(html, /请重点看鉴权绕过/);
+  assert.match(html, /\[REDACTED\]/);
+  assert.match(html, /已注入会话，等待 Agent 确认/);
+  assert.match(html, /协同广播 · recon/);
+  assert.match(html, /pi · audit/);
 });

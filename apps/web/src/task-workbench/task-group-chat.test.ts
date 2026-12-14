@@ -1,0 +1,212 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { CanvasBroadcastItem, CanvasHumanMessage, CanvasNode, JobSummary } from "../api";
+import {
+  buildGroupChatMembers,
+  buildGroupChatTimeline,
+  filterGroupChatTimeline,
+  parseGroupChatMention,
+} from "./task-group-chat-model";
+
+const makeJob = (overrides: Partial<JobSummary> & Pick<JobSummary, "id" | "type" | "status">): JobSummary => ({
+  project_id: "proj-1",
+  canvas_id: "c-1",
+  priority: 50,
+  created_at: "2026-12-14T10:00:00.000Z",
+  started_at: null,
+  finished_at: null,
+  role_name: null,
+  agent_cli: "pi",
+  model: "claude-sonnet",
+  runtime_image_key: "deepsonar-audit",
+  credential_provider: "anthropic",
+  error: null,
+  ...overrides,
+});
+
+const makeNode = (overrides: Partial<CanvasNode> & Pick<CanvasNode, "id" | "node_type" | "title">): CanvasNode => ({
+  job_id: null,
+  x: 0,
+  y: 0,
+  w: 240,
+  h: 100,
+  status: "running",
+  verification_status: null,
+  body_json: {},
+  updated_at: "2026-12-14T10:00:00.000Z",
+  ...overrides,
+});
+
+test("buildGroupChatMembers orders Hub first, active workers next, and disambiguates duplicate handles", () => {
+  const jobs: JobSummary[] = [
+    makeJob({ id: "aaaa-1111", type: "role_run", role_name: "audit", status: "succeeded", created_at: "2026-12-14T10:00:00.000Z" }),
+    makeJob({ id: "bbbb-2222", type: "role_run", role_name: "audit", status: "running", created_at: "2026-12-14T10:05:00.000Z" }),
+    makeJob({ id: "cccc-3333", type: "hub_reason", role_name: "hub", status: "running", created_at: "2026-12-14T10:01:00.000Z" }),
+    makeJob({ id: "dddd-4444", type: "role_run", role_name: "verify", status: "waiting_human", created_at: "2026-12-14T10:04:00.000Z" }),
+  ];
+  const nodes: CanvasNode[] = [
+    makeNode({ id: "node-b", node_type: "job", job_id: "bbbb-2222", title: "审计认证模块" }),
+    makeNode({ id: "node-d", node_type: "job", job_id: "dddd-4444", title: "复核漏洞", status: "waiting_human" }),
+  ];
+
+  const members = buildGroupChatMembers(jobs, nodes);
+  assert.deepEqual(
+    members.map((m) => [m.handle, m.status, m.isHub]),
+    [
+      ["hub", "running", true],
+      ["verify", "waiting_human", false],
+      ["audit", "running", false],
+      ["audit-aaaa", "succeeded", false],
+    ],
+  );
+  assert.equal(members[2]?.nodeId, "node-b");
+  assert.equal(members[1]?.waitingHuman, true);
+});
+
+test("parseGroupChatMention defaults to Hub, routes @active worker, binds waiting_human, and rejects @all or ended worker", () => {
+  const members = buildGroupChatMembers(
+    [
+      makeJob({ id: "hub-1", type: "hub_reason", status: "succeeded" }),
+      makeJob({ id: "w-run", type: "role_run", role_name: "recon", status: "running" }),
+      makeJob({ id: "w-wait", type: "role_run", role_name: "verify", status: "waiting_human" }),
+      makeJob({ id: "w-done", type: "role_run", role_name: "audit", status: "succeeded" }),
+    ],
+    [
+      makeNode({ id: "n-run", node_type: "job", job_id: "w-run", title: "侦察" }),
+      makeNode({ id: "n-wait", node_type: "job", job_id: "w-wait", title: "验证", status: "waiting_human" }),
+    ],
+  );
+
+  const defaultHub = parseGroupChatMention("请汇总当前进度", members);
+  assert.deepEqual(defaultHub.target, { kind: "hub" });
+  assert.equal(defaultHub.body, "请汇总当前进度");
+  assert.equal(defaultHub.error, null);
+
+  const directWorker = parseGroupChatMention("@recon 检查 /api/admin", members);
+  assert.deepEqual(directWorker.target, { kind: "job", node_id: "n-run", jobId: "w-run" });
+  assert.equal(directWorker.body, "检查 /api/admin");
+  assert.equal(directWorker.error, null);
+
+  const waitingWorker = parseGroupChatMention("@verify 使用测试账号继续", members);
+  assert.deepEqual(waitingWorker.target, { kind: "waiting_request", jobId: "w-wait" });
+  assert.equal(waitingWorker.body, "使用测试账号继续");
+  assert.equal(waitingWorker.error, null);
+
+  const allBlocked = parseGroupChatMention("@all 全部停下", members);
+  assert.equal(allBlocked.target, null);
+  assert.match(allBlocked.error ?? "", /不支持 @all/);
+
+  const endedBlocked = parseGroupChatMention("@audit 重查一下", members);
+  assert.equal(endedBlocked.target, null);
+  assert.match(endedBlocked.error ?? "", /已结束/);
+
+  const unknownBlocked = parseGroupChatMention("@ghost hi", members);
+  assert.equal(unknownBlocked.target, null);
+  assert.match(unknownBlocked.error ?? "", /未找到成员/);
+});
+
+test("buildGroupChatTimeline aggregates human messages, grouped broadcasts, interventions, and milestones in order", () => {
+  const members = buildGroupChatMembers(
+    [
+      makeJob({ id: "j-hub", type: "hub_reason", status: "running" }),
+      makeJob({ id: "j-recon", type: "role_run", role_name: "recon", status: "running" }),
+      makeJob({ id: "j-audit", type: "role_run", role_name: "audit", status: "running" }),
+    ],
+    [],
+  );
+  const messages: CanvasHumanMessage[] = [{
+    id: "m-1",
+    canvas_id: "c-1",
+    human_node_id: "hn-1",
+    target_kind: "hub",
+    target_node_id: null,
+    target_job_id: "j-hub",
+    body: "先查认证接口",
+    status: "acknowledged",
+    planned_at: "2026-12-14T10:01:00.000Z",
+    delivered_at: "2026-12-14T10:01:01.000Z",
+    acknowledged_at: "2026-12-14T10:01:05.000Z",
+    ack_summary: "已安排 recon",
+    error: null,
+    attachments: [],
+  }];
+  const broadcasts: CanvasBroadcastItem[] = [
+    {
+      id: "b-1",
+      source_job_id: "j-recon",
+      source_node_id: "fact-1",
+      target_job_id: "j-audit",
+      target_node_id: "n-audit",
+      target_node_type: "job",
+      target_node_title: "审计",
+      target_role: "audit",
+      target_role_kind: "worker",
+      attempt: 1,
+      source_node_type: "fact",
+      delivery_status: "injected",
+      title: "发现未鉴权管理接口",
+      error: null,
+      planned_at: "2026-12-14T10:02:00.000Z",
+      delivered_at: "2026-12-14T10:02:01.000Z",
+    },
+    {
+      id: "b-2",
+      source_job_id: "j-recon",
+      source_node_id: "fact-1",
+      target_job_id: "j-hub",
+      target_node_id: "n-hub",
+      target_node_type: "job",
+      target_node_title: "Hub",
+      target_role: "hub",
+      target_role_kind: "hub",
+      attempt: 1,
+      source_node_type: "fact",
+      delivery_status: "planned",
+      title: "发现未鉴权管理接口",
+      error: null,
+      planned_at: "2026-12-14T10:02:01.000Z",
+      delivered_at: null,
+    },
+  ];
+  const nodes: CanvasNode[] = [
+    makeNode({
+      id: "req-1",
+      node_type: "human",
+      job_id: "j-audit",
+      title: "需要测试凭证",
+      status: "open",
+      body_json: { reason: "请提供低权限测试账号" },
+      updated_at: "2026-12-14T10:03:00.000Z",
+    }),
+    makeNode({
+      id: "find-node-1",
+      node_type: "finding",
+      job_id: "j-audit",
+      title: "管理后台未授权访问",
+      status: "confirmed",
+      body_json: { severity: "high", verify_status: "confirmed", summary: "直接访问 /admin 返回 200" },
+      updated_at: "2026-12-14T10:04:00.000Z",
+    }),
+    makeNode({
+      id: "seed-node-1",
+      node_type: "finding",
+      title: "只读历史种子",
+      body_json: { origin: "seed", readonly: true },
+      updated_at: "2026-12-14T10:00:30.000Z",
+    }),
+  ];
+
+  const entries = buildGroupChatTimeline({
+    messages,
+    broadcasts,
+    nodes,
+    members,
+    findingIdByNodeId: new Map([["find-node-1", "finding-uuid-1"]]),
+  });
+  assert.deepEqual(entries.map((e) => e.kind), ["human", "broadcast", "intervention", "milestone"]);
+  assert.equal(entries[1]?.kind === "broadcast" ? entries[1].deliveries.length : 0, 2);
+  assert.equal(entries[3]?.kind === "milestone" ? entries[3].findingId : null, "finding-uuid-1");
+  assert.equal(filterGroupChatTimeline(entries, "broadcast", "未鉴权").length, 1);
+  assert.equal(filterGroupChatTimeline(entries, "intervention", "凭证").length, 0);
+  assert.equal(filterGroupChatTimeline(entries, "intervention", "测试账号").length, 1);
+});

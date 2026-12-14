@@ -67,7 +67,7 @@ function boundedItem(item: Record<string, unknown>): Record<string, unknown> {
   // in a supposedly small frame.  Prefer preserving the event identity fields.
   if (Buffer.byteLength(JSON.stringify(next), "utf8") <= STREAM_ITEM_MAX_BYTES) return next;
   const reduced: Record<string, unknown> = {};
-  for (const key of ["type", "attempt_id", "seq", "at", "toolName", "callId", "action", "text", "delta"]) {
+  for (const key of ["type", "attempt_id", "seq", "at", "toolName", "callId", "action", "text", "delta", "content", "source", "sender", "title", "messageId"]) {
     if (next[key] !== undefined) reduced[key] = typeof next[key] === "string" ? boundString(String(next[key]), 1800) : next[key];
   }
   return reduced;

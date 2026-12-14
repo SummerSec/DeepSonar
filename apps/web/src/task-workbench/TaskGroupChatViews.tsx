@@ -1,0 +1,306 @@
+import { CaretDown, File } from "@phosphor-icons/react";
+import { Bot, Radio, ShieldAlert, User, UserAlert } from "kubai-icons-react";
+import { useEffect, useMemo, useState } from "react";
+import { api, type CanvasHumanMessage } from "../api";
+import { broadcastStatusLabel } from "../canvas-broadcasts";
+import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
+import { humanMessageStatusLabel } from "../human-messages";
+import { StreamView } from "../LiveStream";
+import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } from "../live-stream-model";
+import { MarkdownView } from "../MarkdownView";
+import { SeverityBadge, STATUS_LABEL } from "../ui";
+import type { GroupChatMember, GroupChatTimelineEntry } from "./task-group-chat-model";
+
+function shortTime(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+/** 已结束成员的归档 Pi 对话视图（支持按页加载与 Hub 唤醒续聊）。 */
+export function ArchivedMemberChat({
+  member,
+  canvasId,
+  projectId,
+  humanMessages,
+  onSent,
+}: {
+  member: GroupChatMember;
+  canvasId: string;
+  projectId: string | null;
+  humanMessages: readonly CanvasHumanMessage[];
+  onSent: (msg: CanvasHumanMessage) => void;
+}) {
+  const [records, setRecords] = useState<Array<Record<string, unknown>>>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let alive = true;
+    setRecords([]);
+    setCursor(null);
+    setHasMore(false);
+    setNotice(null);
+    setLoading(true);
+    void api.jobStreamPage(member.jobId, { limit: 50 }).then((page) => {
+      if (!alive) return;
+      setRecords(page.items);
+      setCursor(page.next_cursor);
+      setHasMore(page.has_more);
+      setNotice(describeProcessStreamPage(page));
+      setLoading(false);
+    }).catch((err) => {
+      if (!alive) return;
+      setNotice(err instanceof Error ? err.message : String(err));
+      setLoading(false);
+    });
+    return () => { alive = false; };
+  }, [member.jobId]);
+
+  const loadMore = async () => {
+    if (!cursor || !hasMore) return;
+    try {
+      const next = await api.jobStreamPage(member.jobId, { after: cursor, limit: 50 });
+      setRecords((before) => mergeStreamRecords(before, next.items));
+      setCursor(next.next_cursor);
+      setHasMore(next.has_more);
+      setNotice(describeProcessStreamPage(next));
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const blocks = useMemo(() => recordsToStreamBlocks(records), [records]);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] px-3 py-1.5 font-mono text-[10px] text-[var(--muted)]">
+        <span>{loading ? "正在加载归档对话…" : `运行已结束 · 已加载 ${records.length} 条归档帧`}</span>
+        <div className="flex items-center gap-2">
+          {notice && <span className="text-amber-400">{notice}</span>}
+          {hasMore && (
+            <button type="button" onClick={() => void loadMore()} className="text-acc-300 hover:underline">
+              加载更多
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="min-h-0 flex-1">
+        <StreamView
+          blocks={blocks}
+          runEnded
+          hasMore={hasMore}
+          agentLabel={`${member.cli ?? "agent"} · ${member.role}`}
+          modelLabel={member.model ?? undefined}
+          humanMessages={humanMessages}
+          composer={
+            <InlineJobMessageComposer
+              canvasId={canvasId}
+              projectId={projectId}
+              jobId={member.jobId}
+              jobType={member.jobType}
+              jobStatus={member.status}
+              targetNodeId={member.nodeId}
+              targetLabel={member.isHub ? "Hub（将自动唤醒新会话）" : `@${member.handle}`}
+              allowWakeHub={member.isHub}
+              onSent={onSent}
+            />
+          }
+          emptyHint="此成员没有归档过程流"
+        />
+      </div>
+    </div>
+  );
+}
+
+/** 群聊单条时间线卡片。 */
+export function GroupTimelineCard({
+  entry,
+  onMentionJob,
+  onSelectMember,
+  onOpenFinding,
+  onOpenFact,
+}: {
+  entry: GroupChatTimelineEntry;
+  onMentionJob: (jobId: string | null) => void;
+  onSelectMember: (jobId: string) => void;
+  onOpenFinding?: (findingId: string) => void;
+  onOpenFact?: (factId: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (entry.kind === "human") {
+    const msg = entry.message;
+    return (
+      <article className="ds-chat-card ds-chat-card--human">
+        <header className="ds-chat-card-head">
+          <span className="ds-chat-sender">
+            <User size={12} trigger="none" />
+            <span>{entry.sender}</span>
+          </span>
+          <span className="ds-chat-target-pill">→ {entry.targetLabel}</span>
+          <span className={`ds-pi-delivery-badge is-${msg.status}`}>{humanMessageStatusLabel(msg.status)}</span>
+          <span className="ml-auto font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
+        </header>
+        <div className="ds-chat-card-body">
+          <MarkdownView markdown={msg.body} controls={false} scrollable={false} />
+          {msg.attachments.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {msg.attachments.map((att) => (
+                <span key={att.version_id} className="ds-pi-file-chip">
+                  <File size={11} />
+                  <span>{att.filename ?? att.logical_key ?? att.version_id}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          {msg.ack_summary && (
+            <div className="mt-1.5 font-mono text-[10px] text-emerald-400/90">
+              Agent 确认摘要：{msg.ack_summary}
+            </div>
+          )}
+          {msg.error && (
+            <div className="mt-1.5 font-mono text-[10px] text-red-400">投递异常：{msg.error}</div>
+          )}
+        </div>
+      </article>
+    );
+  }
+
+  if (entry.kind === "broadcast") {
+    return (
+      <article className="ds-chat-card ds-chat-card--broadcast">
+        <header className="ds-chat-card-head">
+          <button
+            type="button"
+            disabled={!entry.sourceJobId}
+            onClick={() => entry.sourceJobId && onSelectMember(entry.sourceJobId)}
+            className="ds-chat-sender hover:underline disabled:no-underline"
+          >
+            <Radio size={12} trigger="none" />
+            <span>{entry.sender}</span>
+          </button>
+          <span className="font-mono text-[10px] text-[var(--muted)]">广播 {entry.sourceNodeType}</span>
+          <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--text)]">{entry.title}</span>
+          <span className="font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
+        </header>
+        <div className="ds-chat-card-body">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {entry.deliveries.map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                onClick={() => onSelectMember(d.targetJobId)}
+                className="ds-chat-delivery-chip"
+                title="已注入仅表示写入会话，不代表模型已读"
+              >
+                <span>→ {d.targetLabel}</span>
+                <span className="opacity-75">· {broadcastStatusLabel(d.status)}</span>
+              </button>
+            ))}
+            {entry.preview && (
+              <button
+                type="button"
+                onClick={() => setExpanded((v) => !v)}
+                className="ml-auto inline-flex items-center gap-1 font-mono text-[10px] text-[var(--muted)] hover:text-[var(--text)]"
+              >
+                <CaretDown size={11} className={expanded ? "" : "-rotate-90"} />
+                {expanded ? "收起载荷" : "查看载荷"}
+              </button>
+            )}
+          </div>
+          {expanded && entry.preview && (
+            <pre className="ds-pi-tool-live-out mt-2">{entry.preview}</pre>
+          )}
+        </div>
+      </article>
+    );
+  }
+
+  if (entry.kind === "intervention") {
+    return (
+      <article className={`ds-chat-card ds-chat-card--intervention${entry.pending ? " is-pending" : ""}`}>
+        <header className="ds-chat-card-head">
+          <button
+            type="button"
+            disabled={!entry.jobId}
+            onClick={() => entry.jobId && onSelectMember(entry.jobId)}
+            className="ds-chat-sender hover:underline disabled:no-underline"
+          >
+            <UserAlert size={12} trigger="none" />
+            <span>{entry.sender}</span>
+          </button>
+          <span className="font-mono text-[10px] text-amber-400">
+            {entry.pending ? "等待人工回复" : `人工请求 · ${STATUS_LABEL[entry.status] ?? entry.status}`}
+          </span>
+          <span className="ml-auto font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
+        </header>
+        <div className="ds-chat-card-body">
+          <p className="text-[13px] leading-relaxed text-[var(--text)]">{entry.reason}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {entry.pending && entry.jobId && (
+              <button
+                type="button"
+                onClick={() => onMentionJob(entry.jobId)}
+                className="ds-chat-inline-btn is-accent"
+              >
+                @ 回复此请求
+              </button>
+            )}
+            {entry.jobId && (
+              <button type="button" onClick={() => onSelectMember(entry.jobId!)} className="ds-chat-inline-btn">
+                进入单聊查看上下文
+              </button>
+            )}
+          </div>
+        </div>
+      </article>
+    );
+  }
+
+  return (
+    <article className="ds-chat-card ds-chat-card--milestone">
+      <header className="ds-chat-card-head">
+        <button
+          type="button"
+          disabled={!entry.jobId}
+          onClick={() => entry.jobId && onSelectMember(entry.jobId)}
+          className="ds-chat-sender hover:underline disabled:no-underline"
+        >
+          {entry.nodeType === "finding" ? <ShieldAlert size={12} trigger="none" /> : <Bot size={12} trigger="none" />}
+          <span>{entry.sender}</span>
+        </button>
+        <span className="font-mono text-[10px] uppercase text-[var(--muted)]">{entry.nodeType}</span>
+        {entry.severity && <SeverityBadge severity={entry.severity} />}
+        {entry.status && (
+          <span className="font-mono text-[10px] text-[var(--muted)]">{STATUS_LABEL[entry.status] ?? entry.status}</span>
+        )}
+        <span className="ml-auto font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
+      </header>
+      <div className="ds-chat-card-body">
+        <div className="text-[13px] font-medium text-[var(--text)]">{entry.title}</div>
+        {entry.summary && <p className="mt-1 line-clamp-3 text-[12px] text-[var(--muted)]">{entry.summary}</p>}
+        <div className="mt-2 flex flex-wrap gap-2">
+          {entry.nodeType === "finding" && entry.findingId && onOpenFinding && (
+            <button type="button" onClick={() => onOpenFinding(entry.findingId!)} className="ds-chat-inline-btn">
+              查看发现详情
+            </button>
+          )}
+          {entry.nodeType === "fact" && onOpenFact && (
+            <button type="button" onClick={() => onOpenFact(entry.nodeId)} className="ds-chat-inline-btn">
+              查看事实详情
+            </button>
+          )}
+          {entry.jobId && (
+            <button type="button" onClick={() => onSelectMember(entry.jobId!)} className="ds-chat-inline-btn">
+              打开成员单聊
+            </button>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+}

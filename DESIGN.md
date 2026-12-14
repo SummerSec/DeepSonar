@@ -338,14 +338,15 @@ pending → claimed → provisioning → running → succeeded
 Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。外观支持跟随系统、浅色与深色。画布动效只表达已有状态和操作，不产生业务事件。
 
 - **一级导航**：态势、项目、Agent、Agent 市场、镜像。治理域拆为 `/settings/credentials`（Provider 账号）与 `/agents?tab=roles`（角色职责/指令/工具）。项目工作区不单设镜像页签，由项目设置跳往平台 `/images?project_id=` 统一管理（#1020）；项目 Provider 默认账号显式选择、不重复建账号编辑器（[#914](docs/architecture/09-interface-specs.md#项目默认-provider-账号选择914)）。
-- **任务工作台七个固定一级视图**（选中 `tab` / `panel` 写入 URL，后台刷新不得强制切换）：
+- **任务工作台八个固定一级视图**（选中 `tab` / `panel` 写入 URL，后台刷新不得强制切换）：
   1. **总览**：目标、当前阶段、活跃工作、人工介入、质量与下一步动作；
-  2. **研究地图**：Finding cluster、canonical anchor、priority 与语义关系；
-  3. **事实证据**：Fact、Artifact、验证状态、证据边与来源；
-  4. **任务发现**：服务端筛选与游标分页（URL 持久化）、中文技术验证状态、disposition 与追踪入口（[#1199](docs/architecture/09-interface-specs.md#任务发现的状态显示与筛选1199)）；
-  5. **任务运行**：Job、Attempt、Session、过程流、广播与用量；
-  6. **流量审计**：任务级受管出站网络流量、多选范围筛选、时间排序与报文证据（`tab=traffic`，#1484 / #1606）；
-  7. **报告**：Finding Report 与 Task Report 版本、checksum 与正文。项目侧「风险与报告」统一台（`/projects/:id/findings`，`?panel=reports`）复用同一 `ReportDeliverable` 投影（旧 `/projects/:id/reports` 重定向）。
+  2. **群聊**：参考协调者-成员模式，左侧列出 Hub 与各 Worker 成员（点成员切换至 Pi 客户端风格单聊并内联发消息），右侧主时间线汇聚人工消息、跨 Agent 广播、人工求助与关键产出；默认发给 Hub（无活跃 Hub 时自动唤醒），`@活跃成员` 定向注入，拒绝 `@all` 群发打断；
+  3. **研究地图**：Finding cluster、canonical anchor、priority 与语义关系；
+  4. **事实证据**：Fact、Artifact、验证状态、证据边与来源；
+  5. **任务发现**：服务端筛选与游标分页（URL 持久化）、中文技术验证状态、disposition 与追踪入口（[#1199](docs/architecture/09-interface-specs.md#任务发现的状态显示与筛选1199)）；
+  6. **任务运行**：Job、Attempt、Session、Pi 风格对话过程流（含流式工具输出与内联发消息）、广播与用量；
+  7. **流量审计**：任务级受管出站网络流量、多选范围筛选、时间排序与报文证据（`tab=traffic`，#1484 / #1606）；
+  8. **报告**：Finding Report 与 Task Report 版本、checksum 与正文。项目侧「风险与报告」统一台（`/projects/:id/findings`，`?panel=reports`）复用同一 `ReportDeliverable` 投影（旧 `/projects/:id/reports` 重定向）。
 - **Canvas 与列表约束**：Canvas 为只读高级审计视图，前端在 Web Worker 中运行 elkjs 布局并支持语义聚合簇、三档缩放 LOD、触控板操控与键盘导图导航（超阈值/失败退固定列；服务端 `x/y` 仅 hint，全图服务端布局按 #148 暂缓，见 [12-risks-and-tech-debt.md](docs/architecture/12-risks-and-tech-debt.md#31-全图服务端权威布局148)）。列表用服务端分页与可搜索多选（跨维度 AND、同维度 OR）。
 
 ---
@@ -377,7 +378,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 | 项目知识（#752 / #1219 / #1256 / #1308 / #1321） | 显式沉淀、人类维护、软件版本过滤、按版本反馈与可恢复下架已落地；旧批量整理已退役，只保留只读历史 | 真实模型闭环与知识复用收益未实测（`unknown`） |
 | Finding Research（#448/#770/#819） | 项目级语义聚类、来源身份、项目筛选、可重建特征、词法候选与操作员身份/关系账本已落地 | 独立人工标注/留出质量门、Host 外部证据证书、CAS 晋升与公开强关系暂缓（`published=false`） |
 | Quality / Replay（#445/#580） | 只读指标与 Hub replay 基线已落地；人工标签为质量真值 | Experience、成本感知计划与冻结基线对比 |
-| 任务与报告工作台（#449/#561/#1606） | 七视图工作台（含一级流量审计页签）、「风险与报告」统一台、恢复面板与重试前检已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合 |
+| 任务与报告工作台（#449/#561/#1606） | 八视图工作台（含群聊与一级流量审计页签）、「风险与报告」统一台、恢复面板与重试前检已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合 |
 | 平台升级与运维（#740/#1124） | 全局暂停、不可变 digest 契约、维护模式候选库重建、历史库回收与受管 SSH 已落地 | P3 Web 发起升级未实现；正式发布签名以对应 Release 证据为准 |
 | 真实设备接入（#494/#505/#1211） | device broker 租约、多 rig 准入、任务创建冻结与补证继承已落地 | 真机 rig 验收、Phase 2 hdc/串口/电源、跨 rig 调度 |
 | CI 治理与成本（#836/#972/#992） | Draft/Ready 分层、五片 gate、Reverse 子套件分流、构建输入冻结与只读成本观测已落地 | PR→main 同 tree 结论复用未实现，详见 [CI 验收记录](docs/CI_COST_ACCEPTANCE_992.md) |

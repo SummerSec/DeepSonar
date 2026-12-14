@@ -73,7 +73,8 @@ import { CursorPageControls } from "../components/CursorPageControls";
 import { TaskOverview, type OverviewStatKind } from "../task-workbench/TaskOverview";
 import { TaskJobsSubTabs, WorkspaceSnapshotsPanel } from "../task-workbench/WorkspaceSnapshotsPanel";
 import { TaskWorkbenchHeader } from "../task-workbench/TaskWorkbenchHeader";
-import { Activity, ActivitySearch, Clipboard, FileText, LayoutDashboard, Network, ShieldAlert } from "kubai-icons-react";
+import { Activity, ActivitySearch, Clipboard, FileText, LayoutDashboard, MessagesSquare, Network, ShieldAlert } from "kubai-icons-react";
+import { TaskGroupChat } from "../task-workbench/TaskGroupChat";
 import { TaskWorkbenchShell } from "../task-workbench/TaskWorkbenchShell";
 import { formatHubDecisionLabel } from "../task-workbench/hub-decision-label";
 import { projectTaskActions } from "../task-workbench/task-actions";
@@ -939,6 +940,7 @@ export function TaskCanvasPage() {
 
   const tabs: { key: TaskWorkbenchView; countLabel?: string; icon: typeof LayoutDashboard }[] = [
     { key: "overview", icon: LayoutDashboard },
+    { key: "chat", icon: MessagesSquare },
     { key: "canvas", icon: Network },
     { key: "facts", countLabel: taskWorkbenchTabCountLabel(facts.length, factsHasMore), icon: Clipboard },
     { key: "findings", countLabel: taskWorkbenchTabCountLabel(findings.length, findingsHasMore), icon: ShieldAlert },
@@ -1249,6 +1251,7 @@ export function TaskCanvasPage() {
           </div>
         )}
 
+        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} findingIdByNodeId={findingIdByNodeId} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onMessageCreated={() => flash("消息已写入投递账本")} /></div>)}
         {tab === "report" && (
           <div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}>
             <ReportPanel canvasId={canvasId} projectId={projectId} onOpenFinding={(findingId) => setQuery("finding", findingId)} />
@@ -1576,13 +1579,7 @@ export function TaskCanvasPage() {
         />
       )}
       {!selectedFact && selectedFinding && <FindingDetailPanel findingId={selectedFinding} onClose={() => setQuery("finding", null)} />}
-      {!selectedFact && selectedJob && (
-        <JobDetailPanel
-          jobId={selectedJob}
-          onClose={() => setQuery("job", null)}
-          onSendMessage={() => openHumanReply(humanMessageTargetNodeForJobId(selectedJob, nodes, jobs))}
-        />
-      )}
+      {!selectedFact && selectedJob && <JobDetailPanel jobId={selectedJob} targetNodeId={humanMessageTargetNodeForJobId(selectedJob, nodes, jobs)?.id ?? null} onClose={() => setQuery("job", null)} onSendMessage={() => openHumanReply(humanMessageTargetNodeForJobId(selectedJob, nodes, jobs))} onMessageSent={() => flash("消息已写入投递账本")} />}
       {composerOpen && composerCanvasId === canvasId && (
         <HumanMessageComposer
           key={`${canvasId}:${composerNode?.id ?? "unresolved"}`}

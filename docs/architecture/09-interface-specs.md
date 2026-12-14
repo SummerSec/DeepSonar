@@ -1,7 +1,7 @@
 # 09 接口与协议边界
 
 > 状态：**as-built**（#741）。说明 Management、Control、Gateway、流和导入接口的认证、幂等、错误和修复反馈边界；字段细节以 OpenAPI 与 shared schema 为准。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 完整 HTTP 路由和字段只在 [`openapi.ts`](../../apps/scheduler/src/openapi.ts) 及其 shared Zod schema 中维护；路由面与 OpenAPI 一致性由 [`route-surface.test.ts`](../../apps/scheduler/src/route-surface.test.ts) 与 [`openapi.test.ts`](../../apps/scheduler/src/openapi.test.ts) 覆盖。本文解释协议语义，不复制全部请求字段。
 
@@ -446,7 +446,7 @@ Gateway 在 Job 锁内按首个完成拒绝回执识别修正请求，并复用 
 
 ### 过程流
 
-WS 使用一次性 ticket、项目/Job scope 与本地 Evidence catch-up。`stream-bus` 仅作实时投递，本地副本不可见时返回 `visibility=unavailable`，不得从另一副本补造原始流。终端 WS 另有更严格的 control/admin scope、lease、帧大小与空闲限制。
+WS 使用一次性 ticket、项目/Job scope 与本地 Evidence catch-up。`stream-bus` 仅作实时投递，本地副本不可见时返回 `visibility=unavailable`，不得从另一副本补造原始流。运行时在 `mapCliEvent` 按 `callId` 对 `tool.call.started` 去重（防止 Pi `toolcall_end`+`tool_execution_start` 或 DSH `assistant/message`+`tool/call` 发出双开始帧），执行器同步落盘并有界转发 `tool.call.progress` 与成功注入后的 `message.user`（人工消息 / 跨 Agent 广播）；过程流仅用于类 Pi 客户端对话展示，不替代 `human_messages` 投递/确认账本或语义 `events`，且在 Job 终态后对未闭合工具项诚实标注「未收到结束回执」或「待加载后续页」。终端 WS 另有更严格的 control/admin scope、lease、帧大小与空闲限制。
 
 ### 导入/导出与修复基线
 
