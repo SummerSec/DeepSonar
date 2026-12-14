@@ -112,7 +112,7 @@ test("complete .env.example loads with unlimited usage defaults and strict overr
   const run = readConfig({}, example, true);
   assert.equal(run.status, 0, run.stderr);
   const result = JSON.parse(run.stdout);
-  assert.deepEqual([result.quotas.maxGlobalJobs, result.quotas.maxJobsPerProject, result.quotas.maxConcurrentProvisioning], [null, null, null]);
+  assert.deepEqual([result.quotas.maxGlobalJobs, result.quotas.maxJobsPerProject, result.quotas.maxConcurrentProvisioning], [null, null, 2]);
   assert.deepEqual([result.requests, result.repair, result.rounds, result.calls, result.bytes], [0, 0, 0, 0, 0]);
   assert.equal(result.errors.some((key: string) => keys.includes(key)), false);
   const configured = readConfig({ DEEPSONAR_HUB_MAX_ROUNDS: "17" }, example);
@@ -124,13 +124,16 @@ test("complete .env.example loads with unlimited usage defaults and strict overr
   assert.equal(invalid.stderr.includes("invalid-explicit-limit"), false);
 });
 
-test("job concurrency defaults are null, explicit env caps survive and malformed input fails closed", () => {
+test("job concurrency defaults keep global/project null and provision 2, explicit env caps survive and malformed input fails closed", () => {
   for (const value of [undefined, "", "  "]) {
     const run = readConfig(value === undefined ? {} : Object.fromEntries(concurrencyKeys.map(key => [key, value])), undefined, true);
     assert.equal(run.status, 0, run.stderr);
     const limits = JSON.parse(run.stdout).quotas;
-    assert.deepEqual([limits.maxGlobalJobs, limits.maxJobsPerProject, limits.maxConcurrentProvisioning], [null, null, null]);
+    assert.deepEqual([limits.maxGlobalJobs, limits.maxJobsPerProject, limits.maxConcurrentProvisioning], [null, null, 2]);
   }
+  const unlimitedProvision = readConfig({ PROVISION_CONCURRENCY: "unlimited" }, undefined, true);
+  assert.equal(unlimitedProvision.status, 0, unlimitedProvision.stderr);
+  assert.equal(JSON.parse(unlimitedProvision.stdout).quotas.maxConcurrentProvisioning, null);
   const finite = readConfig(Object.fromEntries(concurrencyKeys.map(key => [key, "7"])), undefined, true);
   assert.equal(finite.status, 0, finite.stderr);
   const limits = JSON.parse(finite.stdout).quotas;

@@ -24,6 +24,7 @@ test("human native import uses the normal runner resume path with fresh executio
     else if(command.type==='prompt')turn(proc,command);
   });
   const runtime:RuntimeHost={run:async()=>({exitCode:0,stdout:'',stderr:''}),runAsync:async(command,options)=>{
+    if(command==="true"){return{stdinClosed:false,write:async()=>{},closeStdin:async()=>{},kill:async()=>{},async*[Symbol.asyncIterator](){yield{type:"exit" as const,exitCode:0};}};}
     if(command.startsWith("python3 -c ")) {
       if(command.includes(" create "))order.push("fresh-credentials");
       let stdinClosed = false;
@@ -176,6 +177,10 @@ for (const outcome of ["success", "failure", "startup"] as const) {
     }));
     const originalStart = fake.runtime.runAsync;
     fake.runtime.runAsync = async (command, options) => {
+      if (command === "true") return {
+        stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+        async *[Symbol.asyncIterator]() { yield { type: "exit" as const, exitCode: 0 }; },
+      };
       if (command.startsWith("python3 -c ")) return {
         stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
         async *[Symbol.asyncIterator]() {

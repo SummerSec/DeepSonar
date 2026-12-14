@@ -16,7 +16,7 @@ import {
   type EventEnvelopeInput,
   type EffectiveFindingProtocol,
 } from "@deepsonar/shared-types";
-import { config } from "./config.js";
+import { config, DEFAULT_PROVISION_CONCURRENCY } from "./config.js";
 import {
   RUNTIME_KNOB_BOUNDS,
   asBoundedInt,
@@ -210,6 +210,8 @@ export interface ProjectRules {
   jobTokenMaxRequests: number;
   /** provision（起沙箱）超时；项目可覆盖，Reaper/Dispatcher 热读。 */
   provisionTimeoutSec: number;
+  /** 单条 Shell 命令执行超时（秒，仅限 bash/shell 命令）；跨受治理 CLI 统一冻结生效。 */
+  shellCommandTimeoutSec: number;
   hubEnabled: boolean;
   maxHubRounds: number;
   maxIntentsPerDecision: number;
@@ -599,6 +601,7 @@ function envDefaultRules(): ProjectRules {
     stallSec: config.timeouts.stallSec,
     jobTokenMaxRequests: config.gateway.maxRequests,
     provisionTimeoutSec: config.timeouts.provisionSec,
+    shellCommandTimeoutSec: config.timeouts.shellCommandTimeoutSec,
     hubEnabled: config.hub.enabled,
     maxHubRounds: config.hub.maxRounds,
     maxIntentsPerDecision: config.hub.maxIntents,
@@ -607,7 +610,7 @@ function envDefaultRules(): ProjectRules {
     maxJobsPerProject: asConcurrencyLimit(config.limits.maxJobsPerProject, null),
     maxConcurrentJobs: asConcurrencyLimit(config.limits.maxJobsPerProject, null),
     maxConcurrentJobsSource: "global",
-    maxConcurrentProvisioning: asConcurrencyLimit(config.limits.maxConcurrentProvisioning, null),
+    maxConcurrentProvisioning: asConcurrencyLimit(config.limits.maxConcurrentProvisioning, DEFAULT_PROVISION_CONCURRENCY),
     maxConcurrentByProvider: {},
     maxConcurrentByAgentCli: {},
   };
@@ -649,6 +652,12 @@ function mergeRulesLayer(raw: Record<string, unknown>, base: ProjectRules): Proj
       base.provisionTimeoutSec,
       RUNTIME_KNOB_BOUNDS.provisionTimeoutSec.min,
       RUNTIME_KNOB_BOUNDS.provisionTimeoutSec.max,
+    ),
+    shellCommandTimeoutSec: asBoundedInt(
+      raw.shellCommandTimeoutSec,
+      base.shellCommandTimeoutSec,
+      RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.min,
+      RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.max,
     ),
     hubEnabled: (raw.hubEnabled as boolean) ?? base.hubEnabled,
     maxHubRounds: maxHubRounds ?? base.maxHubRounds,
@@ -900,6 +909,7 @@ export interface CreateJobInput {
   payload?: Record<string, unknown>;
   timeoutSec?: number;
   stallSec?: number;
+  shellCommandTimeoutSec?: number;
   maxRequests?: number;
   followupDepth?: number;
   /** 外部入口幂等键；仅入口 job 使用。 */

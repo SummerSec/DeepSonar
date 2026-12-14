@@ -54,15 +54,25 @@ function usageLimit(name: string, max: number, allowUnlimited = false): number {
   if (process.env.DEEPSONAR_OFFLINE_PREFLIGHT === "1") return 0;
   throw new Error(`[config] ${name} must be an integer between 0 and ${max}`);
 }
-/** Missing concurrency caps are unlimited. Explicit invalid caps reject startup. */
-function concurrencyLimit(name: string): number | null {
+/** 沙箱启动并发默认值（覆盖 #1123 单项）：削平并发冷启动尖峰，显式 unlimited 或库内 null 仍表示不限。 */
+export const DEFAULT_PROVISION_CONCURRENCY = 2;
+
+/** Missing concurrency caps use defaultValue (null=unlimited). Explicit invalid caps reject startup. */
+function concurrencyLimit(
+  name: string,
+  defaultValue: number | null = null,
+  options?: { allowUnlimitedKeyword?: boolean },
+): number | null {
   const raw = process.env[name];
-  if (raw === undefined || raw.trim() === "") return null;
+  if (raw === undefined || raw.trim() === "") return defaultValue;
+  if (options?.allowUnlimitedKeyword && /^unlimited$/i.test(raw.trim())) return null;
   const value = Number(raw);
   if (Number.isInteger(value) && value >= 1 && value <= 1000) return value;
   configInputErrors.add(name);
-  if (process.env.DEEPSONAR_OFFLINE_PREFLIGHT === "1") return null;
-  throw new Error(`[config] ${name} must be an integer between 1 and 1000, or blank for unlimited`);
+  if (process.env.DEEPSONAR_OFFLINE_PREFLIGHT === "1") return defaultValue;
+  throw new Error(
+    `[config] ${name} must be an integer between 1 and 1000${options?.allowUnlimitedKeyword ? ", unlimited" : ""}, or blank`,
+  );
 }
 /** Bounded positive integer configuration; invalid or out-of-range values use the safe default. */
 function boundedInt(name: string, dflt: number, max: number): number {
@@ -200,8 +210,10 @@ export const config = {
   limits: {
     maxGlobalJobs: concurrencyLimit("MAX_GLOBAL_JOBS"),
     maxJobsPerProject: concurrencyLimit("MAX_JOBS_PER_PROJECT"),
-    /** Provisioning admission 兜底；落库的全局规则拥有最终权威。 */
-    maxConcurrentProvisioning: concurrencyLimit("PROVISION_CONCURRENCY"),
+    /** Provisioning admission 兜底（默认 2）；落库的全局规则拥有最终权威，显式 null 表示不限。 */
+    maxConcurrentProvisioning: concurrencyLimit("PROVISION_CONCURRENCY", DEFAULT_PROVISION_CONCURRENCY, {
+      allowUnlimitedKeyword: true,
+    }),
     maxFollowupsPerJob: int("MAX_FOLLOWUPS_PER_JOB", 60),
     maxFollowupDepth: int("MAX_FOLLOWUP_DEPTH", 12),
     maxAutoRetries: int("MAX_AUTO_RETRIES", 6),
@@ -212,6 +224,8 @@ export const config = {
     verifySec: int("DEFAULT_VERIFY_TIMEOUT_SEC", 10_800),
     /** provision（起沙箱）独立超时（§8.3）；claimed/provisioning 超过该时长由 reaper 判 failed */
     provisionSec: int("PROVISION_TIMEOUT_SEC", 300),
+    /** 单条 Shell 命令执行默认超时（秒，仅限 bash/shell 命令，跨受治理 CLI 统一生效）；Chrome 镜像另有 per-image 下限。 */
+    shellCommandTimeoutSec: Math.max(10, boundedInt("DEFAULT_SHELL_COMMAND_TIMEOUT_SEC", 300, 10_800)),
     leaseTtlSec: int("LEASE_TTL_SEC", 120),
     reaperIntervalSec: int("REAPER_INTERVAL_SEC", 30),
     /** running Job 无语义事件且无在飞 tool.call 超过此时长则判失败；0 关闭。默认 15 分钟。chrome 镜像另有 per-image 下限。 */

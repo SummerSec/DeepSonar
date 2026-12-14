@@ -20,6 +20,7 @@ const env = {
   auditTimeoutSec: 18_000,
   verifyTimeoutSec: 10_800,
   provisionTimeoutSec: 300,
+  shellCommandTimeoutSec: 300,
 };
 
 test("runtime knobs follow job > role > project > platform > env with role/project tighten-only (#697)", () => {
@@ -117,26 +118,78 @@ test("changing platform layer without process restart is visible to the next res
 
 test("#697 role knobs merge project over global with tighten-only (0=unlimited)", () => {
   assert.deepEqual(
-    mergeRoleRuntimeKnobOverrides({ stallSec: 1_200, jobTokenMaxRequests: 80 }, { stallSec: 4_000 }),
-    { stallSec: 1_200, jobTokenMaxRequests: 80, timeoutSec: undefined },
+    mergeRoleRuntimeKnobOverrides({ stallSec: 1_200, jobTokenMaxRequests: 80, shellCommandTimeoutSec: 300 }, { stallSec: 4_000, shellCommandTimeoutSec: 600 }),
+    { stallSec: 1_200, jobTokenMaxRequests: 80, timeoutSec: undefined, shellCommandTimeoutSec: 300 },
   );
   assert.deepEqual(
-    mergeRoleRuntimeKnobOverrides({ stallSec: 1_200, jobTokenMaxRequests: 80 }, { stallSec: 600, jobTokenMaxRequests: 0 }),
-    { stallSec: 600, jobTokenMaxRequests: 80, timeoutSec: undefined },
+    mergeRoleRuntimeKnobOverrides({ stallSec: 1_200, jobTokenMaxRequests: 80, shellCommandTimeoutSec: 300 }, { stallSec: 600, jobTokenMaxRequests: 0, shellCommandTimeoutSec: 120 }),
+    { stallSec: 600, jobTokenMaxRequests: 80, timeoutSec: undefined, shellCommandTimeoutSec: 120 },
   );
   assert.deepEqual(
     mergeRoleRuntimeKnobOverrides({ stallSec: 0, jobTokenMaxRequests: 0 }, { stallSec: 900, jobTokenMaxRequests: 40 }),
-    { stallSec: 900, jobTokenMaxRequests: 40, timeoutSec: undefined },
+    { stallSec: 900, jobTokenMaxRequests: 40, timeoutSec: undefined, shellCommandTimeoutSec: undefined },
   );
   assert.equal(tightenRuntimeKnobValue(0, 800, { zeroIsUnlimited: true }), 800);
   assert.equal(tightenRuntimeKnobValue(400, 0, { zeroIsUnlimited: true }), 400);
-  assert.deepEqual(parseRuntimeKnobOverride({ stallSec: -1, jobTokenMaxRequests: 12 }), { jobTokenMaxRequests: 12 });
+  assert.deepEqual(parseRuntimeKnobOverride({ stallSec: -1, jobTokenMaxRequests: 12, shellCommandTimeoutSec: 5 }), { jobTokenMaxRequests: 12 });
 });
 
 test("RoleConfig runtime_knobs reject snake_case aliases on write", () => {
   assert.match(validateRuntimeKnobOverride({ stall_sec: 900 }) ?? "", /stallSec/);
   assert.match(validateRuntimeKnobOverride({ job_token_max_requests: 12 }) ?? "", /jobTokenMaxRequests/);
-  assert.equal(validateRuntimeKnobOverride({ stallSec: 900 }), null);
+  assert.match(validateRuntimeKnobOverride({ shell_command_timeout_sec: 120 }) ?? "", /shellCommandTimeoutSec/);
+  assert.match(validateRuntimeKnobOverride({ shellCommandTimeoutSec: 5 }) ?? "", /10-10800/);
+  assert.equal(validateRuntimeKnobOverride({ stallSec: 900, shellCommandTimeoutSec: 180 }), null);
+});
+
+test("shellCommandTimeoutSec follows job > role > project > platform > env, tightens lower layers and applies Chrome floor", () => {
+  const clamped = resolveRuntimeKnobs({
+    jobType: "audit",
+    env,
+    platform: { shellCommandTimeoutSec: 240 },
+    project: { shellCommandTimeoutSec: 600 },
+    role: { shellCommandTimeoutSec: 180 },
+    imageKey: "deepsonar-audit",
+  });
+  assert.equal(clamped.shellCommandTimeoutSec, 180);
+  assert.equal(clamped.sources.shellCommandTimeoutSec, "role");
+
+  const projectClamped = resolveRuntimeKnobs({
+    jobType: "audit",
+    env,
+    platform: { shellCommandTimeoutSec: 240 },
+    project: { shellCommandTimeoutSec: 600 },
+    imageKey: "deepsonar-audit",
+  });
+  assert.equal(projectClamped.shellCommandTimeoutSec, 240);
+  assert.equal(projectClamped.sources.shellCommandTimeoutSec, "project");
+
+  const jobOverride = resolveRuntimeKnobs({
+    jobType: "audit",
+    env,
+    platform: { shellCommandTimeoutSec: 240 },
+    job: { shellCommandTimeoutSec: 900 },
+    imageKey: "deepsonar-audit",
+  });
+  assert.equal(jobOverride.shellCommandTimeoutSec, 900);
+  assert.equal(jobOverride.sources.shellCommandTimeoutSec, "job");
+
+  const chromeFloor = resolveRuntimeKnobs({
+    jobType: "test",
+    env,
+    imageKey: "deepsonar-chrome-audit",
+  });
+  assert.equal(chromeFloor.shellCommandTimeoutSec, CHROME_JOB_STALL_SEC["deepsonar-chrome-audit"]);
+  const frozen = freezeRuntimeKnobs(clamped);
+  assert.equal(frozen.shell_command_timeout_sec, 180);
+  assert.deepEqual(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: frozen }), frozen);
+  const { shell_command_timeout_sec: _legacy, ...historicalWithoutShellTimeout } = frozen;
+  assert.equal(frozenRuntimeKnobsFromSnapshot({ runtime_knobs: historicalWithoutShellTimeout })?.shell_command_timeout_sec, undefined);
+  assert.deepEqual(missingFrozenKnobFields({ runtime_knobs: historicalWithoutShellTimeout }), []);
+  assert.deepEqual(
+    missingFrozenKnobFields({ runtime_knobs: { ...frozen, shell_command_timeout_sec: 5 } }),
+    ["agent_snapshot_json.runtime_knobs.shell_command_timeout_sec"],
+  );
 });
 
 test("frozen snapshot knobs round-trip and reject partial blobs", () => {

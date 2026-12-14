@@ -156,6 +156,30 @@ if (!testDatabaseUrl) {
           assert.equal(response.statusCode, 200, response.body);
           return response.json();
         };
+        // 非空旧库三种存量状态验收：未存覆盖按默认 2 生效、已配正数保留、显式 null 保持不限。
+        await setRules({});
+        const legacyEmptyRead = await app.inject({ method: "GET", url: "/global-settings" });
+        assert.equal(legacyEmptyRead.statusCode, 200, legacyEmptyRead.body);
+        assert.equal(legacyEmptyRead.json().effective_rules.maxGlobalJobs, null);
+        assert.equal(legacyEmptyRead.json().effective_rules.maxJobsPerProject, null);
+        assert.equal(legacyEmptyRead.json().effective_rules.maxConcurrentProvisioning, 2);
+        const legacyHealth = await app.inject({ method: "GET", url: "/health" });
+        assert.deepEqual(legacyHealth.json().concurrency_limits, {
+          maxGlobalJobs: null, maxJobsPerProject: null, maxConcurrentProvisioning: 2,
+        });
+        const defaultCapIds = await Promise.all(Array.from({ length: 3 }, () => insertJob(projectIds[0])));
+        assert.equal((await claimPendingJobs()).filter(job => defaultCapIds.includes(job.id)).length, 2,
+          "未落库覆盖的旧库按默认沙箱启动并发 2 领取");
+        await sql`DELETE FROM jobs WHERE id = ANY(${defaultCapIds}::uuid[])`;
+
+        await setRules({ maxConcurrentProvisioning: 4 });
+        const legacyConfiguredRead = await app.inject({ method: "GET", url: "/global-settings" });
+        assert.equal(legacyConfiguredRead.json().effective_rules.maxConcurrentProvisioning, 4);
+        const configuredCapIds = await Promise.all(Array.from({ length: 5 }, () => insertJob(projectIds[0])));
+        assert.equal((await claimPendingJobs()).filter(job => configuredCapIds.includes(job.id)).length, 4,
+          "旧库显式正整数沙箱启动并发保持不变");
+        await sql`DELETE FROM jobs WHERE id = ANY(${configuredCapIds}::uuid[])`;
+
         const unlimited = { maxGlobalJobs: null, maxJobsPerProject: null, maxConcurrentProvisioning: null };
         const saved = await patch("/global-settings", unlimited);
         for (const key of Object.keys(unlimited)) {

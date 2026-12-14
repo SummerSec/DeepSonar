@@ -24,6 +24,7 @@ export function validatePreflightEnvironment(snapshot: PreflightSnapshot, block:
   for (const key of ["MAX_GLOBAL_JOBS", "MAX_JOBS_PER_PROJECT", "PROVISION_CONCURRENCY"]) {
     const raw = env[key];
     if (raw === undefined || raw.trim() === "") continue;
+    if (key === "PROVISION_CONCURRENCY" && /^unlimited$/i.test(raw.trim())) continue;
     const value = Number(raw);
     if (!Number.isInteger(value) || value < 1 || value > 1000) invalid(key);
   }

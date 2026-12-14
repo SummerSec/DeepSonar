@@ -53,6 +53,14 @@ export function resolveJobStallSec(imageKey: unknown, defaultStallSec: number, j
   return Math.max(defaultStallSec, override, typeFloor);
 }
 
+/** 单条 Shell 命令超时按镜像下限兜底：Chrome 长工具镜像沿用 CHROME_JOB_STALL_SEC，防止合法长编译/模糊测试被默认 300s 误杀。 */
+export function resolveJobShellCommandTimeoutSec(imageKey: unknown, defaultShellCommandTimeoutSec: number): number {
+  const base = Number.isSafeInteger(defaultShellCommandTimeoutSec) && defaultShellCommandTimeoutSec > 0 ? defaultShellCommandTimeoutSec : 300;
+  const key = typeof imageKey === "string" ? imageKey : "";
+  const override = SPECIALIST_JOB_STALL_SEC[key as keyof typeof SPECIALIST_JOB_STALL_SEC] ?? 0;
+  return Math.max(base, override);
+}
+
 /** 同一 floor 派生出的 in-flight tool 时长预算（秒），与 stall 下限共用单一实现。 */
 export function inflightToolBudgetSec(imageKey: unknown, defaultStallSec: number, jobType?: unknown): number {
   const floor = resolveJobStallSec(imageKey, defaultStallSec, jobType);

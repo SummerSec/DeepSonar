@@ -155,6 +155,14 @@ function fakeDb(result: unknown, projectResult?: unknown) {
 test("stored null overrides finite environment and omission preserves explicit environment", async () => {
   const previous = { ...config.limits };
   try {
+    Object.assign(config.limits, { maxGlobalJobs: null, maxJobsPerProject: null, maxConcurrentProvisioning: 2 });
+    const legacyEmpty = await globalRules(fakeDb([{ rules_json: {} }]));
+    assert.deepEqual([legacyEmpty.maxGlobalJobs, legacyEmpty.maxJobsPerProject, legacyEmpty.maxConcurrentProvisioning], [null, null, 2]);
+    const legacyConfigured = await globalRules(fakeDb([{ rules_json: { maxConcurrentProvisioning: 4 } }]));
+    assert.deepEqual([legacyConfigured.maxGlobalJobs, legacyConfigured.maxJobsPerProject, legacyConfigured.maxConcurrentProvisioning], [null, null, 4]);
+    const legacyUnlimited = await globalRules(fakeDb([{ rules_json: { maxConcurrentProvisioning: null } }]));
+    assert.deepEqual([legacyUnlimited.maxGlobalJobs, legacyUnlimited.maxJobsPerProject, legacyUnlimited.maxConcurrentProvisioning], [null, null, null]);
+
     Object.assign(config.limits, { maxGlobalJobs: 20, maxJobsPerProject: 5, maxConcurrentProvisioning: 2 });
     const inherited = await globalRules(fakeDb([{ rules_json: {} }]));
     assert.deepEqual([inherited.maxGlobalJobs, inherited.maxJobsPerProject, inherited.maxConcurrentProvisioning], [20, 5, 2]);

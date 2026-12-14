@@ -67,6 +67,11 @@ export function GlobalJobQuotaSection({ storedRules, rules, activeJobs, onSaved,
       onFlash(`保存失败：${error instanceof Error ? error.message : error}`, "error");
     } finally { setBusy(false); }
   };
+  const quotaPlaceholder = (key: QuotaKey) => {
+    if (key !== "maxConcurrentProvisioning") return "不限";
+    if (edited[key] || storedRules[key] === null || rules[key] === null) return "不限";
+    return `默认 ${rules[key]}`;
+  };
   return (
     <section className="ds-surface">
       <div className="ds-surface-head">
@@ -98,7 +103,7 @@ export function GlobalJobQuotaSection({ storedRules, rules, activeJobs, onSaved,
                 min={1}
                 max={1000}
                 step={1}
-                placeholder="不限"
+                placeholder={quotaPlaceholder(key)}
                 value={draft[key]}
                 disabled={busy}
                 aria-invalid={Boolean(errors[index])}
@@ -116,7 +121,7 @@ export function GlobalJobQuotaSection({ storedRules, rules, activeJobs, onSaved,
         </div>
       </div>
       <div className="ds-surface-footer">
-        <span className="ds-surface-meta">留空表示不限 · 影响后续领取</span>
+        <span className="ds-surface-meta">留空保存为不限（沙箱启动并发未存覆盖时默认 2）· 影响后续领取</span>
         <button
           type="button"
           onClick={() => void save()}

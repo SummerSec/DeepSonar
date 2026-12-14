@@ -68,6 +68,7 @@ const CreateJobBody = z.object({
   priority: z.number().int().optional(),
   timeout_sec: z.number().int().positive().optional(),
   stall_sec: z.number().int().min(0).max(172_800).optional(),
+  shell_command_timeout_sec: z.number().int().min(10).max(10_800).optional(),
   max_requests: z.number().int().min(0).max(1_000_000).optional(),
   pty_continuation: z.literal(PTY_CONSENT_MODE).optional(),
 });
@@ -268,6 +269,7 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
         priority: body.priority,
         timeoutSec: body.timeout_sec,
         stallSec: body.stall_sec,
+        shellCommandTimeoutSec: body.shell_command_timeout_sec,
         maxRequests: body.max_requests,
         targetAuthorization,
         ...(consentActorId ? { ptyContinuationConsentActorId: consentActorId } : {}),

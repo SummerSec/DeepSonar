@@ -12,7 +12,7 @@ import {
   SandboxManager,
 } from "@alibaba-group/opensandbox";
 import { WebSocket as UndiciWebSocket } from "undici";
-import type { OpenSandboxClient, OpenSandboxConnection, OpenSandboxCreateInput, OpenSandboxSession } from "./opensandbox.js";
+import { DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS, type OpenSandboxClient, type OpenSandboxConnection, type OpenSandboxCreateInput, type OpenSandboxSession } from "./opensandbox.js";
 import { OPENSANDBOX_ATTEMPT_META, OPENSANDBOX_JOB_META, OPENSANDBOX_SDK_VERSION, assertOpenSandboxSdkVersion } from "./opensandbox-version.js";
 import { openOpenSandboxPty } from "./opensandbox-pty.js";
 import { shellQuote } from "./runtime-host.js";
@@ -292,6 +292,7 @@ export function createSdkOpenSandboxClient(connection: OpenSandboxConnection): O
         // request; forcing it here would grant CAP_SYS_ADMIN on Docker too.
         ...(input.extensions ? { extensions: input.extensions } : {}),
         skipHealthCheck: false,
+        readyTimeoutSeconds: input.readyTimeoutSeconds ?? DEFAULT_OPENSANDBOX_READY_TIMEOUT_SECONDS,
       });
       if (input.signal?.aborted) {
         await sandbox.kill().catch(() => undefined);

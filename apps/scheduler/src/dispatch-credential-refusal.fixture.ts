@@ -82,6 +82,12 @@ export async function runCredentialRefusalDispatchFixture(
       run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
       uploadFile: async () => {}, readWorkspaceFile: async () => Buffer.alloc(0), writeHumanInboxFile: async () => {},
       runAsync: async command => {
+        if (command === "true") {
+          return {
+            stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+            async *[Symbol.asyncIterator]() { yield { type: "exit" as const, exitCode: 0 }; },
+          };
+        }
         if (command.startsWith("python3 -c ") && command.includes("PRIVATE_JOB_FILES_REJECTED")) {
           return new RefusalProcess(async () => ({ stdout: "ok\n", exitCode: 0, end: true }));
         }

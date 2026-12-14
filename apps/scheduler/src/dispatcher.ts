@@ -1218,6 +1218,7 @@ async function runJob(jobId: string, attemptId: string, createProbe: CreateCircu
         const provisionSec = typeof frozenProvisionSec === "number" && frozenProvisionSec > 0
           ? frozenProvisionSec
           : (await globalRules(sql)).provisionTimeoutSec;
+        provisionInput.provisionTimeoutSec = provisionSec;
         const provider = config.runtime.agentMode !== "real"
           ? "noop"
           : "opensandbox";

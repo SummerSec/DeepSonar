@@ -476,7 +476,18 @@ test("#1394 冷启动探活在预算内重试，宿主可用后照常写凭据",
       if (probes <= 2) throw new Error("connection refused");
       return { exitCode: 0, stdout: "", stderr: "" };
     },
-    runAsync: async () => {
+    runAsync: async (command: string) => {
+      if (command === "true") {
+        return {
+          stdinClosed: false,
+          write: async () => {},
+          closeStdin: async () => {},
+          kill: async () => {},
+          async *[Symbol.asyncIterator]() {
+            yield { type: "exit", exitCode: 0 };
+          },
+        };
+      }
       writes += 1;
       // 完整 RuntimeProcess 形状：协议要写 stdin 才能走完 create。
       return {
@@ -573,7 +584,18 @@ test("#1394 探活退出码非零不算就绪，重试到零才写凭据", async
       probes += 1;
       return { exitCode: probes <= 2 ? 1 : 0, stdout: "", stderr: "" };
     },
-    runAsync: async () => {
+    runAsync: async (command: string) => {
+      if (command === "true") {
+        return {
+          stdinClosed: false,
+          write: async () => {},
+          closeStdin: async () => {},
+          kill: async () => {},
+          async *[Symbol.asyncIterator]() {
+            yield { type: "exit", exitCode: 0 };
+          },
+        };
+      }
       writes += 1;
       // 完整 RuntimeProcess 形状：协议要写 stdin 才能走完 create。
       return {
@@ -591,4 +613,114 @@ test("#1394 探活退出码非零不算就绪，重试到零才写凭据", async
   await materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" });
   assert.equal(probes, 3, "退出码非零属未就绪，必须重试");
   assert.equal(writes, 1, "真正就绪后只发起一次 create");
+});
+
+test("PTY 只读探活失败时继续退避，PTY 就绪前不得发起 create", async () => {
+  let commandProbes = 0;
+  let ptyProbes = 0;
+  let creates = 0;
+  const host = {
+    run: async () => {
+      commandProbes += 1;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    runAsync: async (command: string) => {
+      if (command === "true") {
+        ptyProbes += 1;
+        if (ptyProbes <= 2) throw new Error("OPENSANDBOX_PTY_CREATE_FAILED HTTP_502");
+        return {
+          stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+          async *[Symbol.asyncIterator]() { yield { type: "exit", exitCode: 0 }; },
+        };
+      }
+      creates += 1;
+      return {
+        stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+        async *[Symbol.asyncIterator]() {
+          yield { type: "stdout", chunk: "ok\n" };
+          yield { type: "exit", exitCode: 0 };
+        },
+      };
+    },
+  };
+  await materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" });
+  assert.equal(commandProbes, 1, "HTTP /command 就绪后无需重复探活");
+  assert.equal(ptyProbes, 3, "PTY 通道前两次 502 后在第三次就绪");
+  assert.equal(creates, 1, "PTY 就绪后只发起一次 create");
+});
+
+test("PTY 只读探活持续失败或超时时按 host_unavailable 终止，绝不发起 create", async () => {
+  let creates = 0;
+  let probeKills = 0;
+  await withProbeBudget(250, async () => {
+    const host = {
+      run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      runAsync: async (command: string) => {
+        if (command === "true") {
+          return {
+            stdinClosed: false, write: async () => {}, closeStdin: async () => {},
+            kill: async () => { probeKills += 1; },
+            async *[Symbol.asyncIterator]() { await new Promise<never>(() => {}); },
+          };
+        }
+        creates += 1;
+        return {
+          stdinClosed: false, write: async () => {}, closeStdin: async () => {}, kill: async () => {},
+          async *[Symbol.asyncIterator]() { yield { type: "stdout", chunk: "ok\n" }; yield { type: "exit", exitCode: 0 }; },
+        };
+      },
+    };
+    await assert.rejects(
+      materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" }),
+      /^Error: PRIVATE_JOB_FILES_REJECTED reason=host_unavailable operation=create/u,
+    );
+  });
+  assert.equal(creates, 0, "PTY 探活未通过时不得发起 create");
+  assert.ok(probeKills >= 1, "超时挂死的探活句柄必须被清理");
+});
+
+test("create 握手阶段（write 之前）瞬时失败在预算内自动重试并成功，write 后断连仍绝不重试", async () => {
+  let handshakeAttempts = 0;
+  const writes: string[] = [];
+  const host = {
+    runAsync: async () => {
+      handshakeAttempts += 1;
+      if (handshakeAttempts <= 2) throw new Error("OPENSANDBOX_PTY_TRANSPORT_ERROR");
+      return {
+        stdinClosed: false,
+        write: async (data: string) => { writes.push(data); },
+        closeStdin: async () => {},
+        kill: async () => {},
+        async *[Symbol.asyncIterator]() {
+          yield { type: "stdout", chunk: "ok\n" };
+          yield { type: "exit", exitCode: 0 };
+        },
+      };
+    },
+  };
+  const files = await materializePrivateJobFiles(host as never, { "control-token": "synthetic-control" });
+  assert.equal(handshakeAttempts, 3, "write 前握手失败允许在退避内重试");
+  assert.equal(writes.length, 1, "凭据只发送一次");
+  assert.ok(files.paths["control-token"]);
+
+  let postWriteRuns = 0;
+  let postWriteSent = 0;
+  const failAfterWriteHost = {
+    runAsync: async () => {
+      postWriteRuns += 1;
+      return {
+        stdinClosed: false,
+        write: async () => { postWriteSent += 1; },
+        closeStdin: async () => {},
+        kill: async () => {},
+        async *[Symbol.asyncIterator]() { /* 缺 exit 帧 */ },
+      };
+    },
+  };
+  await assert.rejects(
+    materializePrivateJobFiles(failAfterWriteHost as never, { "control-token": "synthetic-control" }),
+    /^Error: PRIVATE_JOB_FILES_REJECTED reason=transport_unreachable operation=create detail=exited=false,stderr_present=false$/u,
+  );
+  assert.equal(postWriteSent, 1);
+  assert.equal(postWriteRuns, 1, "凭据发出后断连必须保持 fail closed，绝不重试");
 });

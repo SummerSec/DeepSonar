@@ -37,7 +37,8 @@ export function buildDshProfilePatch(options) {
   add("sandbox-policy", "sandbox-policy", { mode: "danger-full-access", workspaceRoot: options.cwd });
   add("subprocess", "subprocess-local");
   add("shell-env");
-  add("bash-local", "bash-local", { cwd: options.cwd, timeoutMs: 300000 });
+  const shellCommandTimeoutMs = Number.isInteger(options.shellCommandTimeoutSec) && options.shellCommandTimeoutSec > 0 ? options.shellCommandTimeoutSec * 1000 : 300000;
+  add("bash-local", "bash-local", { cwd: options.cwd, timeoutMs: shellCommandTimeoutMs, maxTimeoutMs: shellCommandTimeoutMs });
   add("fs-local", "fs-local", { cwd: options.cwd });
   // DSH 0.2.1-rc.2 起 `workingDirectory` 是独立服务（inject: fs / sessionProjections / systemPrompt），
   // 不再由旧插件顺带提供：漏声明会让 tool-bash / tool-fs / tool-skill / subagent 与

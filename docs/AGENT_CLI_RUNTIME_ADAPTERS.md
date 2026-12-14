@@ -2,7 +2,7 @@
 
 > **实现状态：已落地（Issue #100、Pi #140、DSH 0.2.1-rc.2 迁移）。**
 > CLI 版本固定在 `agent-harness/runtime-images.json` 和 `packages/runtime-sandbox/src/runtime-adapters.ts`。接入新 CLI 时，还必须实现 Session 归档和 Web 会话查看器（见下文）。索引：[`README.md`](README.md)。
-> 同步日期：2026-12-13；停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`）。
+> 同步日期：2026-12-14；停用 `claude-code` 运行时，默认 CLI 收敛为 `pi`（仅保留 `pi` / `dsh`），新增跨 CLI 平台统一单条 Shell 命令超时契约（`shellCommandTimeoutSec`）。
 
 Issue #100 划分了 Scheduler 执行策略与各 Provider 的 CLI 协议之间的职责。
 
@@ -42,6 +42,12 @@ network）。支持持久恢复的适配器在同一沙箱内按已捕获的精�
 不支持以及次数耗尽均 fail closed。
 
 `reasoningEffort` 只表示输入或配置能力，不保证 Provider 输出内部推理。运行时只归一化显式的结构化推理事件（`reasoning.delta`），不得从普通文本、工具输出或终端行推断或虚构推理。所选 CLI 或模型不输出受支持的推理事件时，实时流和归档流均不显示推理块。
+
+**跨 CLI 平台统一单条 Shell 命令超时（`shellCommandTimeoutSec` / `shell_command_timeout_sec`）**：单条 bash/shell 命令超时由平台统一解析并冻结进新 Job 快照（默认 `300s`，合法范围 `10–10800s`，优先级 `Job > role > project > platform > env`，role/project 只收紧不放宽；Chrome 长工具镜像按 `CHROME_JOB_STALL_SEC` 兜底；历史冻结快照缺失该字段时按运行时默认兜底而不改写旧快照）。该设置**仅限制受治理 CLI 的 Shell 命令执行，不覆盖文件读写、MCP 或子代理调用**。执行器通过 `AdapterStartContext.shellCommandTimeoutSec` 传给运行时适配层，作为所有受治理 Agent CLI 的统一契约：
+
+- **`pi`**：非只读模式下由 `runtime-agent` 注入 `DEEPSONAR_SHELL_COMMAND_TIMEOUT_SEC` 并上传加载受治理扩展 `/workspace/.deepsonar-home/.pi/agent/extensions/deepsonar-shell-timeout.mjs`，在 `tool_call` 拦截中仅对 `bash`/`powershell` 缺省超时补齐默认值、对超过上限的 `timeout` 向下封顶（命令超时后终止单次命令并返回错误，不中断会话）。
+- **`dsh`**：由 `dsh-profile.ts` 将冻结值折算为毫秒写入 `bash-local` 插件的 `timeoutMs` 与 `maxTimeoutMs`（与 `agent-harness/dsh-cordis-smoke-config.mjs` 保持结构一致）。
+- 契约守卫位于 `packages/runtime-sandbox/src/runtime-adapters.test.ts`（遍历 `AGENT_CLI_RUNTIME_ADAPTERS`），不向 `AgentCliCapabilities` 追加破坏旧冻结快照的必填键。
 
 ## Snapshot and admission
 
@@ -450,7 +456,8 @@ workspace 文件可用现有 shell/read 工具按字节/行读取；evidence 文
 1. 声明 `contextCompaction: true`，写明上游或适配器的具体策略，包括默认值和显式覆盖方式。
 2. 用适配器测试验证自动压缩行为，确认不会注入 Provider 不支持的参数或环境变量。
 3. 如果上游 CLI 不支持自动压缩，适配器必须通过有界摘要交接到新会话，并声明 `bounded-session-summary` 策略。
-4. 声明、测试和必要的有界会话交接全部完成前，不得准入。
+4. 必须接入跨 CLI 平台统一单条 Shell 命令超时 `AdapterStartContext.shellCommandTimeoutSec`（通过原生配置、受治理插件或工具钩子对单条 bash/shell 命令注入默认超时并封顶），并补齐 `packages/runtime-sandbox/src/runtime-adapters.test.ts` 的跨 CLI 契约覆盖，防止单条挂死命令耗尽 1 小时 Reaper `in-flight tool` 预算。
+5. 声明、测试和必要的有界会话交接与 Shell 命令超时接线全部完成前，不得准入。
 
 ### Session 归档 + Web 查看器（必做，勿只接运行时）
 

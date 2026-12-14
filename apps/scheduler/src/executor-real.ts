@@ -106,6 +106,7 @@ import { buildJobSharedAssetCatalog, SHARED_ASSETS_READONLY_ROOT, SHARED_ASSETS_
 import { buildWorkspaceSnapshotSandboxExtras, executeAgentPublishWorkspaceSnapshot } from "./domains/workspace-snapshots/index.js";
 import { assertChromeRuntimeEgressAllowed, requireFrozenSnapshotAllowEgress } from "./domains/role-runtime-snapshot/index.js";
 import { createToolCallActivityRecorder } from "./domains/job-lifecycle/tool-call-activity.js";
+import { resolveJobShellCommandTimeoutSec } from "./domains/job-lifecycle/stall-policy.js";
 import {
   CONTROL_INPUT_ERROR_CODES,
   ControlInputError,
@@ -1811,6 +1812,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
       reasoning,
       dshProvider,
       dshTaskMode: snapshot.dsh_task_mode,
+      shellCommandTimeoutSec: snapshot.runtime_knobs?.shell_command_timeout_sec ?? resolveJobShellCommandTimeoutSec(snapshot.runtime_image.image_key, config.timeouts.shellCommandTimeoutSec),
       env,
       input: initialInput,
       contextIdentity: runtimeContextIdentity,
