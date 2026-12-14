@@ -59,9 +59,19 @@ test("趋势按选中指标缩放，空序列不除以零", () => {
   assert.equal(formatTrendDay("2026-08-19"), "8/19");
 });
 
-test("attention queue uses the shared TaskAction card", () => {
+test("attention queue uses the shared TaskAction card, leads the page, reports honest totals, and merges duplicate project lists", () => {
   const page = readFileSync(new URL("./pages/DashboardPage.tsx", import.meta.url), "utf8");
   assert.match(page, /projectDashboardActions/);
   assert.match(page, /<TaskActionCard/);
   assert.doesNotMatch(page, /type: "人工介入"/);
+  // 优先处理必须排在趋势图之前，且不再静默 slice(0, 5) 掩盖真实待办总数
+  const attentionIdx = page.indexOf('id="attention"');
+  const trendIdx = page.indexOf("<TrendChart");
+  assert.ok(attentionIdx > 0 && trendIdx > attentionIdx, "优先处理必须位于近 7 日趋势之前");
+  assert.doesNotMatch(page, /projectDashboardActions\([^)]*\)\.slice\(/, "待处理总数不得被提前静默截断");
+  // 消除重复的「活跃项目」与「项目空间」双列表
+  assert.doesNotMatch(page, /title="活跃项目"/);
+  assert.doesNotMatch(page, /title="项目空间"/);
+  assert.match(page, /aria-label="项目工作区"/);
+  assert.match(page, /aria-label="运行诊断与用量明细"/);
 });
