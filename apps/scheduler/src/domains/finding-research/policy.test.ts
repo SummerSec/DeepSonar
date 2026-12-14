@@ -238,3 +238,85 @@ test("#1318 同文件且文本相关时仍要合并", () => {
   const verdict = heuristicCompare(peer, [anchor]);
   assert.equal(verdict.matchAnchorId, "cjk-anchor", "同文件且文本相关的记录必须认领同一根因");
 });
+
+test("#1609 合成夹具区分历史单成员组、跨任务新候选与相似但不同候选，且常规无新候选重跑不改写历史", () => {
+  const histA = finding({
+    id: "hist-a",
+    title: "SQL injection in login handler",
+    location: "src/auth/login.ts:42",
+    summary: "login handler concatenates username input into sql query",
+    category: "injection",
+    severity: "high",
+    createdAt: "2026-09-01T00:00:00.000Z",
+  });
+  const histB = finding({
+    id: "hist-b",
+    title: "SQL injection in login query",
+    location: "src/auth/login.ts:42",
+    summary: "login handler concatenates username input directly",
+    category: "injection",
+    severity: "medium",
+    createdAt: "2026-09-02T00:00:00.000Z",
+  });
+  const newCrossDup = finding({
+    id: "new-cross-dup",
+    title: "SQL injection in login handler (repeat scan)",
+    location: "src/auth/login.ts:42",
+    summary: "login handler concatenates username input into sql query",
+    category: "injection",
+    severity: "high",
+    createdAt: "2026-09-12T00:00:00.000Z",
+  });
+  const newSimilarDiff = finding({
+    id: "new-similar-diff",
+    title: "Login password reset lacks brute-force rate limit",
+    location: "src/auth/login.ts:185",
+    summary: "password reset handler allows unlimited attempts without lockout",
+    category: "auth",
+    severity: "medium",
+    createdAt: "2026-09-12T00:01:00.000Z",
+  });
+  const newSameFileZeroOverlap = finding({
+    id: "new-same-file-diff",
+    title: "Predictable CSRF nonce in cookie store",
+    location: "src/auth/login.ts:42",
+    summary: "static seed reused across sessions",
+    category: "injection",
+    severity: "low",
+    createdAt: "2026-09-12T00:02:00.000Z",
+  });
+
+  // 证明两个历史单成员组若做全量历史重算会被合并；但增量策略把既有历史单成员组视作锚点而不改写。
+  assert.ok(semanticSimilarity(histA, histB) >= FINDING_RESEARCH_MERGE_THRESHOLD,
+    "夹具前提：两条历史单成员组彼此相似且高于合并阈值");
+  assert.ok(semanticSimilarity(newCrossDup, histA) > semanticSimilarity(newCrossDup, histB),
+    "夹具前提：跨任务新重复候选与 histA 匹配度高于 histB");
+  assert.ok(semanticSimilarity(newCrossDup, histA) >= FINDING_RESEARCH_MERGE_THRESHOLD);
+  const simOverlapA = semanticSimilarity(newSimilarDiff, histA);
+  const simOverlapB = semanticSimilarity(newSimilarDiff, histB);
+  assert.ok(simOverlapA > 0 && simOverlapA < FINDING_RESEARCH_MERGE_THRESHOLD,
+    `相似但不同候选应存在部分词元交集但低于阈值，实测=${simOverlapA.toFixed(4)}`);
+  assert.ok(simOverlapB > 0 && simOverlapB < FINDING_RESEARCH_MERGE_THRESHOLD,
+    `相似但不同候选应低于 histB 阈值，实测=${simOverlapB.toFixed(4)}`);
+  assert.equal(semanticSimilarity(newSameFileZeroOverlap, histA), 0, "同文件同行但无文本交集不得越过阈值");
+
+  // 常规报告重跑在无未聚类候选时只产出相对优先级，绝不产出历史成员改写分配。
+  const rerunWithoutNew = runResearchPipeline([], [histA, histB]);
+  assert.deepEqual(rerunWithoutNew.assignments, [], "无新候选时不得改写历史单成员组");
+  assert.deepEqual(rerunWithoutNew.priorities.map((p) => p.findingId).sort(), ["hist-a", "hist-b"]);
+
+  // 新增跨任务候选与相似但不同候选：只处理新候选，历史单成员组 histA/histB 都不出现在 assignments 中。
+  const incremental = runResearchPipeline(
+    [newCrossDup, newSimilarDiff, newSameFileZeroOverlap],
+    [histA, histB],
+  );
+  const byId = Object.fromEntries(incremental.assignments.map((a) => [a.findingId, a]));
+  assert.equal(byId["hist-a"], undefined, "历史单成员组 hist-a 不得被改写");
+  assert.equal(byId["hist-b"], undefined, "历史单成员组 hist-b 不得被改写");
+  assert.equal(byId["new-cross-dup"]?.canonicalFindingId, "hist-a");
+  assert.equal(byId["new-cross-dup"]?.isCanonical, false);
+  assert.equal(byId["new-similar-diff"]?.canonicalFindingId, "new-similar-diff");
+  assert.equal(byId["new-similar-diff"]?.isCanonical, true);
+  assert.equal(byId["new-same-file-diff"]?.canonicalFindingId, "new-same-file-diff");
+  assert.equal(byId["new-same-file-diff"]?.isCanonical, true);
+});
