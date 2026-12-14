@@ -124,6 +124,8 @@ Hub/Report follow-on admission 在 savepoint 内处理该拒绝：回滚本批�
 
 项目任务队列的资格、占位、推进、对账与重试依赖已全部删除；创建及待运行任务统一经原 Dispatcher claim、全局/项目/Provider/凭据/模型/CLI 并发与 provisioning 门控制。多任务在额度内并发执行、上限外等待、额度释放后继续；统一锁、租约与唯一归属防止多 Scheduler 超发或重复领取。定时、任务暂停/取消、归档、重试与报告治理保持原语义，未知效果不重放。升级停止意图与旧库夹具见[删除专题](../PROJECT_TASK_QUEUE.md#升级安全)（工程验收以最终 SHA 的 GitHub Actions 为准）。
 
+- **人工指引并发唤醒 Hub（#1629）**：普通自动收敛 `hub_reason` 仍受 `canvas_busy`（活跃 Worker）与 `waiting_human` 门禁约束，防止并行 Worker 尚未结束时自动抢跑收口；由人类消息唤醒（`trigger.kind="human_message"`）或绑定有 `planned` 人工消息的待调度 `hub_reason` 豁免 `canvas_busy` 与非 Hub 角色的 `waiting_human`（同时在向既有 `pending` Hub 写入消息时通过 `pg_notify('deepsonar_jobs')` 立即触发认领），让人类补充的新探索/测试方向可立即唤醒 Hub 并行增派 Worker。同一画布最多 1 个活跃 Hub（`activeHub` 含 Hub 自身 `waiting_human`）、`pendingHubOlder`、终态 `root_finished`、活跃工作期间禁止 `complete`（`evaluateAnalysisCompleteGate`）、Plan v2 路线约束及 `expected_revision` CAS 全部不变。执行器向该轮 Hub 注入当前活跃 Worker 概况；仅当画布仍有其他活跃工作或活动 Plan 且至少 1 条人工消息已显式 `ack_human_message` 时，Hub 允许不调用 `submit_hub_decision` 直接 `mark_job_done` 结束本轮（画布无其他活跃工作时仍强制走常规收敛决策，避免 `idleWake` 自循环）。实现见 [`human-message-hub.ts`](../../apps/scheduler/src/domains/hub-orchestration/human-message-hub.ts)、[`dispatcher.ts`](../../apps/scheduler/src/dispatcher.ts) 与 [`executor-real.ts`](../../apps/scheduler/src/executor-real.ts)。
+
 ### 持久跨项目公平领取（#1118）
 
 Scheduler 在现有 claim advisory 锁内，先按项目 `dispatch_last_served` 与项目 ID 选择项目，再按项目内 `priority` 降序、`created_at` 与 Job ID 升序选择候选。成功 claim 与项目服务序号更新在同一事务提交，序号来自 `global_settings` 的单调计数器，供多 Scheduler 与重启共享。资格拒绝不计入服务，项目内高优先级不能持续压制其他合格项目。
