@@ -17,7 +17,16 @@ import {
   resolveTreeNavTarget,
   writeCanvasInteractionMode,
 } from "./canvas/canvas-navigation";
-import { isEditableEventTarget, isInteractiveControlTarget } from "./canvas/useCanvasKeyboardNav";
+import {
+  isEditableEventTarget,
+  isInteractiveControlTarget,
+  isTargetInCanvasGraphRegion,
+  useCanvasKeyboardNav,
+} from "./canvas/useCanvasKeyboardNav";
+import { focusCanvasNodeElement } from "./canvas/useCanvasNavigation";
+import { useCanvasSync } from "./canvas/useCanvasSync";
+import { api } from "./api";
+import { act, createElement, useRef } from "react";
 
 function makeNode(
   id: string,
@@ -292,4 +301,293 @@ test("CanvasView wires trackpad-first input mode, anchor controller, double-clic
   assert.match(viewSrc, /onPaneClick=\{nav\.onPaneClick\}/);
   assert.match(viewSrc, /<CanvasNavigationBar/);
   assert.match(viewSrc, /useState<CanvasFilterDisplayMode>\("locate"\)/);
+});
+
+test("#1609 canvas shortcuts stay scoped to focused graph region, respect defaultPrevented, and sync DOM focus", async () => {
+  const dom = new JSDOM(`
+    <!doctype html>
+    <div>
+      <button id="outer-tab">总览</button>
+      <div id="root"></div>
+    </div>
+  `, { url: "http://127.0.0.1/", pretendToBeVisual: true });
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    KeyboardEvent: dom.window.KeyboardEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  for (const [k, v] of Object.entries(globals)) Object.defineProperty(globalThis, k, { value: v, writable: true, configurable: true });
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+
+  const calls: string[] = [];
+  const visibleNodes = [
+    { id: "n-root", position: { x: 0, y: 0 }, data: {} },
+    { id: "n-child", position: { x: 300, y: 0 }, data: {} },
+  ] as unknown as Parameters<typeof useCanvasKeyboardNav>[0]["visibleNodes"];
+  const visibleEdges = [{ id: "e1", source: "n-root", target: "n-child" }] as unknown as Parameters<typeof useCanvasKeyboardNav>[0]["visibleEdges"];
+
+  function Harness() {
+    const canvasRootRef = useRef<HTMLDivElement>(null);
+    useCanvasKeyboardNav({
+      active: true,
+      canvasRootRef,
+      currentNodeId: null,
+      visibleNodes,
+      visibleEdges,
+      onNavigateNode: (id) => {
+        calls.push(`nav:${id}`);
+        focusCanvasNodeElement(canvasRootRef.current, id);
+      },
+      onToggleExpandNode: (id) => calls.push(`toggle:${id}`),
+      onOpenNode: (id) => calls.push(`open:${id}`),
+      onFitAll: () => calls.push("fit"),
+      onCenterCurrent: () => calls.push("center"),
+      onFocusSearch: () => calls.push("search"),
+      onEscape: () => calls.push("escape"),
+    });
+    return createElement(
+      "div",
+      { ref: canvasRootRef, className: "canvas-view-root", tabIndex: -1 },
+      createElement(
+        "div",
+        { className: "react-flow" },
+        createElement(
+          "div",
+          { className: "react-flow__node", "data-id": "n-root", tabIndex: 0 },
+          createElement("button", { id: "node-expand-btn", type: "button" }, "展开"),
+        ),
+        createElement("div", { className: "react-flow__node", "data-id": "n-child", tabIndex: 0 }, "子节点"),
+      ),
+      createElement(
+        "aside",
+        { className: "deepsonar-sidebar" },
+        createElement("button", { id: "drawer-btn", type: "button" }, "详情内按钮"),
+      ),
+      createElement(
+        "div",
+        { role: "dialog" },
+        createElement("button", { id: "dialog-btn", type: "button" }, "弹窗按钮"),
+      ),
+    );
+  }
+
+  try {
+    await act(async () => root.render(createElement(Harness)));
+    const canvasRoot = container.querySelector<HTMLElement>(".canvas-view-root")!;
+    const outerTab = dom.window.document.getElementById("outer-tab")!;
+    const drawerBtn = dom.window.document.getElementById("drawer-btn")!;
+    const dialogBtn = dom.window.document.getElementById("dialog-btn")!;
+    const nodeBtn = dom.window.document.getElementById("node-expand-btn")!;
+    const childNode = container.querySelector<HTMLElement>('.react-flow__node[data-id="n-child"]')!;
+
+    assert.equal(isTargetInCanvasGraphRegion(outerTab, canvasRoot), false);
+    assert.equal(isTargetInCanvasGraphRegion(drawerBtn, canvasRoot), false);
+    assert.equal(isTargetInCanvasGraphRegion(dialogBtn, canvasRoot), false);
+    assert.equal(isTargetInCanvasGraphRegion(nodeBtn, canvasRoot), true);
+
+    // Shortcuts inside outer button, drawer, or dialog must not hijack keys.
+    for (const el of [outerTab, drawerBtn, dialogBtn]) {
+      for (const key of ["/", "0", "f", "ArrowRight", "Escape"]) {
+        el.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      }
+    }
+    assert.deepEqual(calls, [], "shortcuts must not trigger from outside graph region, drawer, or dialog");
+
+    // Already-handled (defaultPrevented) events inside graph region must also be ignored.
+    const handledEsc = new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    handledEsc.preventDefault();
+    nodeBtn.dispatchEvent(handledEsc);
+    assert.deepEqual(calls, [], "defaultPrevented Escape must not close outer canvas layer");
+
+    // ArrowRight from a focused node works even when React currentNodeId is null (pure keyboard Tab focus).
+    const rootNodeEl = container.querySelector<HTMLElement>('.react-flow__node[data-id="n-root"]')!;
+    rootNodeEl.focus();
+    rootNodeEl.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    assert.deepEqual(calls, ["nav:n-child"]);
+    assert.equal(dom.window.document.activeElement, childNode, "ArrowRight must move actual DOM focus to target node");
+
+    // ArrowRight from a focused node child button also moves actual DOM focus to the target node.
+    calls.length = 0;
+    nodeBtn.focus();
+    assert.equal(dom.window.document.activeElement, nodeBtn);
+    nodeBtn.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    assert.deepEqual(calls, ["nav:n-child"]);
+    assert.equal(dom.window.document.activeElement, childNode, "ArrowRight from node child must move DOM focus to target node");
+
+    // Shortcuts inside focused graph node work normally.
+    childNode.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "0", bubbles: true, cancelable: true }));
+    childNode.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true }));
+    assert.deepEqual(calls, ["nav:n-child", "fit", "search"]);
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const [k, desc] of previous) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else Reflect.deleteProperty(globalThis, k);
+    }
+  }
+});
+
+test("#1609 rapid tab leave-and-return immediately refreshes broadcasts/messages without stale overwrite", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/", pretendToBeVisual: true });
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  for (const [k, v] of Object.entries(globals)) Object.defineProperty(globalThis, k, { value: v, writable: true, configurable: true });
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+
+  const origSummary = api.canvasSummary;
+  const origDelta = api.canvasDelta;
+  const origBroadcasts = api.canvasBroadcasts;
+  const origMessages = api.canvasMessages;
+
+  const broadcastResolvers: Array<(v: any) => void> = [];
+  const messageResolvers: Array<(v: any) => void> = [];
+  api.canvasSummary = async () => ({ canvas_id: "c-rapid", revision: "1", nodes: [], edges: [] } as never);
+  api.canvasDelta = async () => ({
+    canvas_id: "c-rapid",
+    upper_revision: "1",
+    upsert_nodes: [],
+    delete_node_ids: [],
+    upsert_edges: [],
+    delete_edge_ids: [],
+    upsert_meta: [],
+  } as never);
+  api.canvasBroadcasts = async () => new Promise((resolve) => { broadcastResolvers.push(resolve); });
+  api.canvasMessages = async () => new Promise((resolve) => { messageResolvers.push(resolve); });
+
+  let latestBroadcastCount = -1;
+  let latestMessageCount = -1;
+  let latestSelectedId: string | null = null;
+  let selectRootNode: (() => void) | null = null;
+  const scheduledPolls: Array<() => void> = [];
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const activeTimers = new Map<number, () => void>();
+  let nextTimerId = 1;
+  globalThis.setInterval = ((fn: () => void) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, fn);
+    scheduledPolls.push(fn);
+    return id as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+    activeTimers.delete(id as unknown as number);
+  }) as typeof clearInterval;
+
+  function SyncHarness({ canvasId = "c-rapid", active }: { canvasId?: string; active: boolean }) {
+    const canvasRootRef = useRef<HTMLDivElement>(null);
+    const sync = useCanvasSync({ canvasId, active, canvasRootRef });
+    latestBroadcastCount = sync.broadcastPage?.total ?? -1;
+    latestMessageCount = sync.messagePage?.total ?? -1;
+    latestSelectedId = sync.selected?.id ?? null;
+    selectRootNode = () => sync.setSelected(makeNode("n-root", "root"));
+    return createElement(
+      "div",
+      null,
+      createElement("button", { id: "sync-outer-btn", type: "button" }, "外部按钮"),
+      createElement(
+        "div",
+        { ref: canvasRootRef, className: "canvas-view-root" },
+        createElement("aside", { className: "deepsonar-sidebar" }, createElement("button", { id: "sync-drawer-btn", type: "button" }, "抽屉按钮")),
+      ),
+    );
+  }
+
+  try {
+    // 1. Initial active mount must issue ONLY ONE broadcast and ONE message request (not duplicate).
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-rapid", active: true })));
+    assert.equal(broadcastResolvers.length, 1, "initial active mount must issue exactly one broadcast request");
+    assert.equal(messageResolvers.length, 1, "initial active mount must issue exactly one message request");
+
+    // 2. Detail drawer Escape ownership: outer button Escape must NOT close drawer or preventDefault;
+    //    Escape inside drawer aside closes drawer and calls preventDefault.
+    await act(async () => { selectRootNode?.(); });
+    assert.equal(latestSelectedId, "n-root");
+    const outerBtn = dom.window.document.getElementById("sync-outer-btn")!;
+    const drawerBtn = dom.window.document.getElementById("sync-drawer-btn")!;
+    const outerEsc = new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => { outerBtn.focus(); outerBtn.dispatchEvent(outerEsc); });
+    assert.equal(outerEsc.defaultPrevented, false, "Escape on outer button must not be prevented");
+    assert.equal(latestSelectedId, "n-root", "Escape on outer button must not close detail drawer");
+    const drawerEsc = new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => { drawerBtn.focus(); drawerBtn.dispatchEvent(drawerEsc); });
+    assert.equal(drawerEsc.defaultPrevented, true, "unhandled Escape inside drawer must be prevented");
+    assert.equal(latestSelectedId, null, "unhandled Escape inside drawer must close detail drawer");
+
+    // 3. Rapidly switch away and immediately switch back while first requests are still in flight.
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-rapid", active: false })));
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-rapid", active: true })));
+    assert.equal(broadcastResolvers.length, 2, "returning to canvas must immediately issue a fresh broadcast request");
+    assert.equal(messageResolvers.length, 2, "returning to canvas must immediately issue a fresh message request");
+
+    // 4. Latest response arrives first (total=7), then stale earlier response arrives later (total=1):
+    //    UI must render total=7 and never regress to stale total=1.
+    const latestBroadcast = broadcastResolvers[1]!;
+    const staleBroadcast = broadcastResolvers[0]!;
+    const latestMessage = messageResolvers[1]!;
+    const staleMessage = messageResolvers[0]!;
+    await act(async () => {
+      latestBroadcast({ canvas_id: "c-rapid", items: [], total: 7, truncated: false });
+      latestMessage({ canvas_id: "c-rapid", items: [], total: 5, truncated: false });
+    });
+    assert.equal(latestBroadcastCount, 7);
+    assert.equal(latestMessageCount, 5);
+
+    await act(async () => {
+      staleBroadcast({ canvas_id: "c-rapid", items: [], total: 1, truncated: false });
+      staleMessage({ canvas_id: "c-rapid", items: [], total: 1, truncated: false });
+    });
+    assert.equal(latestBroadcastCount, 7, "stale broadcast response must not overwrite newer reactivation data");
+    assert.equal(latestMessageCount, 5, "stale message response must not overwrite newer reactivation data");
+
+    // 5. Cross-canvas switch while an old request is in flight: when old request settles in finally,
+    //    it must NOT clear the new canvas's in-flight identity and trigger overlapping polls.
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-next", active: true })));
+    assert.equal(broadcastResolvers.length, 3, "switching canvas issues exactly one new broadcast request");
+    assert.equal(messageResolvers.length, 3, "switching canvas issues exactly one new message request");
+    // Switch to c-third while c-next's request (index 2) is still pending, then settle c-next's request.
+    await act(async () => root.render(createElement(SyncHarness, { canvasId: "c-third", active: true })));
+    assert.equal(broadcastResolvers.length, 4);
+    assert.equal(messageResolvers.length, 4);
+    await act(async () => {
+      broadcastResolvers[2]!({ canvas_id: "c-next", items: [], total: 99, truncated: false });
+      messageResolvers[2]!({ canvas_id: "c-next", items: [], total: 99, truncated: false });
+    });
+    // Fire all active polling intervals while c-third's request (index 3) is still pending:
+    // none may launch overlapping broadcast/message polls because index 3 is still in flight.
+    await act(async () => {
+      for (const fn of [...activeTimers.values()]) fn();
+    });
+    assert.equal(broadcastResolvers.length, 4, "settling an older canvas request must not unlock polling while current request is in flight");
+    assert.equal(messageResolvers.length, 4, "settling an older canvas message request must not unlock polling while current request is in flight");
+  } finally {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    await act(async () => root.unmount());
+    api.canvasSummary = origSummary;
+    api.canvasDelta = origDelta;
+    api.canvasBroadcasts = origBroadcasts;
+    api.canvasMessages = origMessages;
+    dom.window.close();
+    for (const [k, desc] of previous) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else Reflect.deleteProperty(globalThis, k);
+    }
+  }
 });

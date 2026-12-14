@@ -134,6 +134,7 @@ export function CanvasView({
   } = useCanvasSync({
     canvasId,
     active,
+    canvasRootRef,
     focusNodeId,
     onData,
     onResetCanvas: resetProjectionState,
@@ -391,6 +392,7 @@ export function CanvasView({
 
   const nav = useCanvasNavigation({
     active,
+    canvasRootRef,
     data,
     visibleNodes,
     visibleEdges,
@@ -525,7 +527,7 @@ export function CanvasView({
     projection.manualOverrideCount > 0 ? ` · 手调 ${projection.manualOverrideCount}` : "";
 
   return (
-    <div ref={canvasRootRef} className="canvas-view-root relative h-full w-full">
+    <div ref={canvasRootRef} tabIndex={-1} className="canvas-view-root relative h-full w-full outline-none">
       {error && (
         <div className="absolute right-4 top-4 z-20 rounded-md border border-red-900/60 bg-red-950/80 px-3 py-2 font-mono text-[10px] text-red-300">
           同步失败：{error}
