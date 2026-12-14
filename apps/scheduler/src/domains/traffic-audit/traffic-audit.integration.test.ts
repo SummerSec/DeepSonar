@@ -1808,6 +1808,110 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
       } finally {
         await rm(p15AddonWorkDir, { recursive: true, force: true });
       }
+
+      // Step 14: Stable keyset cursor pagination on real PostgreSQL across inter-page deletions & insertions
+      // (including records sharing the same millisecond with distinct microseconds).
+      const cursorAtt = randomUUID();
+      await sql`
+        UPDATE job_attempts SET status = 'succeeded', phase = 'terminal'
+        WHERE id = ${quotaAtt}`;
+      await sql`
+        INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
+        VALUES (${cursorAtt}, ${jobA1}, 102, 'active', 'agent.ready')`;
+      const cursorSpecs: Array<{ seq: number; observedUs: string }> = [
+        { seq: 1, observedUs: "2026-12-14T11:00:01.000000Z" },
+        { seq: 2, observedUs: "2026-12-14T11:00:02.000000Z" },
+        { seq: 3, observedUs: "2026-12-14T11:00:03.123100Z" },
+        { seq: 4, observedUs: "2026-12-14T11:00:03.123456Z" },
+        { seq: 5, observedUs: "2026-12-14T11:00:05.000000Z" },
+        { seq: 6, observedUs: "2026-12-14T11:00:06.000000Z" },
+      ];
+      const insertedBySeq = new Map<number, string>();
+      for (const spec of cursorSpecs) {
+        const [inserted] = await sql<{ id: string }[]>`
+          INSERT INTO traffic_evidence_records (
+            project_id, canvas_id, job_id, attempt_id, seq,
+            agent_instance_id, agent_role, attribution_status,
+            traffic_class, protocol, capture_status, method, scheme,
+            target_host, target_port, path_query, status_code,
+            observed_at, expires_at
+          ) VALUES (
+            ${projectA}, ${canvasA1}, ${jobA1}, ${cursorAtt}, ${spec.seq},
+            'audit:cursor', 'audit', 'verified',
+            'target', 'https', 'complete', 'GET', 'https',
+            'cursor.lab.internal', 443, ${`/cursor/${spec.seq}`}, 200,
+            ${spec.observedUs}::timestamptz, '2027-01-01T00:00:00Z'::timestamptz
+          ) RETURNING id`;
+        insertedBySeq.set(spec.seq, String(inserted.id));
+      }
+
+      // Page 1 (desc, limit 3) -> [6, 5, 4] (seq 4 ends at .123456Z, same ms as seq 3's .123100Z)
+      const cursorPage1Res = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?attempt_id=${cursorAtt}&limit=3&sort_dir=desc`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(cursorPage1Res.statusCode, 200, cursorPage1Res.payload);
+      const cursorPage1 = cursorPage1Res.json();
+      assert.deepEqual(cursorPage1.items.map((r: { seq: number }) => r.seq), [6, 5, 4]);
+      assert.equal(cursorPage1.has_more, true);
+      assert.equal(typeof cursorPage1.next_cursor, "string");
+      assert.equal(cursorPage1.total, 6);
+
+      // Mutate live table between page 1 and page 2: delete seq 5 & 6 and insert newer seq 7.
+      await sql`DELETE FROM traffic_evidence_records WHERE id = ANY(${[insertedBySeq.get(5)!, insertedBySeq.get(6)!]}::uuid[])`;
+      await sql`
+        INSERT INTO traffic_evidence_records (
+          project_id, canvas_id, job_id, attempt_id, seq,
+          agent_instance_id, agent_role, attribution_status,
+          traffic_class, protocol, capture_status, method, scheme,
+          target_host, target_port, path_query, status_code,
+          observed_at, expires_at
+        ) VALUES (
+          ${projectA}, ${canvasA1}, ${jobA1}, ${cursorAtt}, 7,
+          'audit:cursor', 'audit', 'verified',
+          'target', 'https', 'complete', 'GET', 'https',
+          'cursor.lab.internal', 443, '/cursor/7', 200,
+          '2026-12-14T11:00:07.000000Z'::timestamptz, '2027-01-01T00:00:00Z'::timestamptz
+        )`;
+
+      // Page 2 with cursor must start at seq 3 (.123100Z) without skipping or duplicating any row.
+      const cursorPage2Res = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?attempt_id=${cursorAtt}&limit=3&sort_dir=desc&cursor=${encodeURIComponent(cursorPage1.next_cursor)}`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(cursorPage2Res.statusCode, 200, cursorPage2Res.payload);
+      const cursorPage2 = cursorPage2Res.json();
+      assert.deepEqual(cursorPage2.items.map((r: { seq: number }) => r.seq), [3, 2, 1]);
+      assert.equal(cursorPage2.has_more, false);
+      assert.equal(cursorPage2.next_cursor, null);
+      assert.equal(cursorPage2.total, 5);
+
+      // Fail-closed cursor errors: sort_dir mismatch, malformed cursor, and cursor+offset combination -> 400 INVALID_CURSOR.
+      const mismatchCursorRes = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?attempt_id=${cursorAtt}&limit=3&sort_dir=asc&cursor=${encodeURIComponent(cursorPage1.next_cursor)}`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(mismatchCursorRes.statusCode, 400);
+      assert.equal(mismatchCursorRes.json().error_code, "INVALID_CURSOR");
+
+      const badCursorRes = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?attempt_id=${cursorAtt}&cursor=bad!cursor`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(badCursorRes.statusCode, 400);
+      assert.equal(badCursorRes.json().error_code, "INVALID_CURSOR");
+
+      const mixedCursorOffsetRes = await app.inject({
+        method: "GET",
+        url: `/canvases/${canvasA1}/traffic?attempt_id=${cursorAtt}&offset=1&cursor=${encodeURIComponent(cursorPage1.next_cursor)}`,
+        headers: { authorization: tokenA.header },
+      });
+      assert.equal(mixedCursorOffsetRes.statusCode, 400);
+      assert.equal(mixedCursorOffsetRes.json().error_code, "INVALID_CURSOR");
     } finally {
       targetServer.close();
       if (closeApp) await closeApp();

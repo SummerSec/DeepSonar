@@ -2,9 +2,18 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } fr
 import { Link, useSearchParams } from "react-router-dom";
 import {
   CAPTURE_STATE_COPY,
+  TRAFFIC_CAPTURE_STATUS_LABEL,
+  TRAFFIC_CLASS_LABEL,
+  TRAFFIC_MATCH_LOCATION_LABEL,
+  TRAFFIC_PAGE_SIZE,
   buildTrafficEvidenceTaskLink,
+  buildTrafficQueryParams,
+  detectTrafficPreset,
   formatBytesCompact,
+  mergeTrafficQueryPage,
+  preferredTrafficScrollBehavior,
   trafficAuditApi,
+  trafficStatusBadgeTone,
   type TrafficEvidenceRecord,
   type TrafficQueryResponse,
   type TrafficRawPayloadResponse,
@@ -30,7 +39,11 @@ import {
   TrafficSessionAlertBanner,
   isAlertedTrafficSession,
 } from "./TrafficSessionAlertBanner";
-import { TrafficSearchWindowNotice, formatTrafficEmptyStateMessage } from "./TrafficSearchWindowNotice";
+import {
+  TrafficPaginationDriftNotice,
+  TrafficSearchWindowNotice,
+  formatTrafficEmptyStateMessage,
+} from "./TrafficSearchWindowNotice";
 import { SplitPane } from "./interactions/SplitPane";
 import {
   ColumnToggleMenu,
@@ -60,58 +73,6 @@ function columnsForScope(scope: "task" | "project" | "global"): readonly TableCo
   ];
 }
 
-type TrafficPresetId = "all" | "target_errors" | "target_only" | "capture_issues";
-
-function detectTrafficPreset(filter: BurpFilterState): TrafficPresetId {
-  if (filter.captureStatuses.length > 0 && filter.captureStatuses.includes("truncated")) return "capture_issues";
-  if (filter.trafficClasses.length === 1 && filter.trafficClasses[0] === "target" && filter.statusClasses.includes("4xx") && filter.statusClasses.includes("5xx")) return "target_errors";
-  if (filter.trafficClasses.length === 1 && filter.trafficClasses[0] === "target" && filter.statusClasses.length === 0) return "target_only";
-  return "all";
-}
-
-const MATCH_LOCATION_LABEL: Record<string, string> = {
-  url: "URL",
-  req_headers: "请求头",
-  req_body: "请求体",
-  resp_headers: "响应头",
-  resp_body: "响应体",
-};
-
-const CAPTURE_STATUS_LABEL: Record<string, string> = {
-  complete: "完整",
-  truncated: "截断",
-  interrupted: "中断",
-  handshake_only: "仅握手",
-  control_frames_omitted: "略控制帧",
-  capture_failed: "采集失败",
-  plaintext_unavailable: "明文不可见",
-  expired: "已过期",
-  deleted: "已删除",
-};
-
-const TRAFFIC_CLASS_LABEL: Record<string, string> = {
-  target: "目标流量",
-  platform_control: "平台控制",
-  model_gateway: "模型网关",
-  dns: "DNS",
-  other: "其他",
-};
-
-function statusBadgeTone(code: number | null): string {
-  if (code === null) return "is-muted";
-  if (code >= 200 && code < 300) return "is-ok";
-  if (code >= 300 && code < 400) return "is-info";
-  if (code >= 400 && code < 500) return "is-warn";
-  return "is-danger";
-}
-
-function preferredScrollBehavior(): ScrollBehavior {
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    return "auto";
-  }
-  return "smooth";
-}
-
 export interface TrafficAuditExplorerProps {
   scope: "task" | "project" | "global";
   projectId?: string;
@@ -137,12 +98,17 @@ export function TrafficAuditExplorer({
   const [filter, setFilter] = useState<BurpFilterState>(INITIAL_BURP_FILTER);
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [renderedSortDir, setRenderedSortDir] = useState<"asc" | "desc">("desc");
-  const [limit, setLimit] = useState(50);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const [data, setData] = useState<TrafficQueryResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadedPages, setLoadedPages] = useState(1);
   const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const queryEpochRef = useRef(0);
+  const nextCursorRef = useRef<string | null>(null);
+  const baselineTotalRef = useRef<number | null>(null);
 
   const detailPanelId = useId();
   const detailSectionRef = useRef<HTMLElement | null>(null);
@@ -176,7 +142,6 @@ export function TrafficAuditExplorer({
 
   const updateScope = useCallback((next: TrafficScopeSelection) => {
     setSearchParams((prev) => writeTrafficScopeToParams(prev, scope, next), { replace: true });
-    setLimit(50);
   }, [scope, setSearchParams]);
 
   const switchDetailLayout = useCallback((next: "inline" | "split") => {
@@ -213,62 +178,76 @@ export function TrafficAuditExplorer({
     setRefreshTick((t) => t + 1);
   }, []);
 
+  const listQueryParams = useMemo(
+    () => buildTrafficQueryParams({
+      scope,
+      scopeSelection,
+      filter,
+      staticExtensionsCsv: STATIC_EXTENSIONS_CSV,
+      sortDir,
+      limit: TRAFFIC_PAGE_SIZE,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- scopeKey tracks deep scopeSelection changes
+    [scope, scopeKey, filter, sortDir],
+  );
+
   useEffect(() => {
     let cancelled = false;
+    const epoch = queryEpochRef.current + 1;
+    queryEpochRef.current = epoch;
+    nextCursorRef.current = null;
+    baselineTotalRef.current = null;
+    setLoadedPages(1);
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
-    const mergedHideExt = [
-      filter.hideStatic ? STATIC_EXTENSIONS_CSV : "",
-      filter.hideExtensions.trim(),
-    ].filter(Boolean).join(",");
+    setLoadMoreError(null);
 
     trafficAuditApi
-      .list(scope, { projectId, canvasId }, {
-        history_tab: filter.historyTab !== "all" ? filter.historyTab : undefined,
-        in_scope_only: filter.inScopeOnly || undefined,
-        has_params: filter.hasParams || undefined,
-        methods: filter.methods.length ? filter.methods.join(",") : undefined,
-        status_classes: filter.statusClasses.length ? filter.statusClasses.join(",") : undefined,
-        mime_types: filter.mimeTypes.length ? filter.mimeTypes.join(",") : undefined,
-        show_extensions: filter.showExtensions.trim() || undefined,
-        hide_extensions: mergedHideExt || undefined,
-        q: filter.q.trim() || undefined,
-        search_in: filter.q.trim() ? filter.searchIn.join(",") : undefined,
-        regex: filter.q.trim() && filter.regex ? true : undefined,
-        case_sensitive: filter.q.trim() && filter.caseSensitive ? true : undefined,
-        negative_search: filter.q.trim() && filter.negativeSearch ? true : undefined,
-        protocols: filter.protocols.length ? filter.protocols.join(",") : undefined,
-        capture_statuses: filter.captureStatuses.length ? filter.captureStatuses.join(",") : undefined,
-        traffic_classes: filter.trafficClasses.length ? filter.trafficClasses.join(",") : undefined,
-        target_hosts: filter.targetHosts.length ? filter.targetHosts.join(",") : undefined,
-        target_ips: filter.targetIps.length ? filter.targetIps.join(",") : undefined,
-        egress_ips: filter.egressIps.length ? filter.egressIps.join(",") : undefined,
-        agent_instance_ids: filter.agentInstanceIds.length ? filter.agentInstanceIds.join(",") : undefined,
-        project_ids: scope === "global" && scopeSelection.projectIds.length ? scopeSelection.projectIds.join(",") : undefined,
-        canvas_ids: scope !== "task" && scopeSelection.canvasIds.length ? scopeSelection.canvasIds.join(",") : undefined,
-        job_ids: scopeSelection.jobIds.length ? scopeSelection.jobIds.join(",") : undefined,
-        attempt_ids: scopeSelection.attemptIds.length ? scopeSelection.attemptIds.join(",") : undefined,
-        from: filter.fromTime.trim() || undefined,
-        to: filter.toTime.trim() || undefined,
-        sort_dir: sortDir,
-        limit,
-      })
+      .list(scope, { projectId, canvasId }, listQueryParams)
       .then((res) => {
-        if (!cancelled) {
-          setData(res);
-          setRenderedSortDir(sortDir);
-        }
+        if (cancelled || queryEpochRef.current !== epoch) return;
+        nextCursorRef.current = res.has_more && res.next_cursor ? res.next_cursor : null;
+        baselineTotalRef.current = res.total;
+        setData(res);
+        setRenderedSortDir(sortDir);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (cancelled || queryEpochRef.current !== epoch) return;
+        setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && queryEpochRef.current === epoch) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [scope, projectId, canvasId, scopeKey, filter, sortDir, limit, refreshTick]);
+  }, [scope, projectId, canvasId, listQueryParams, sortDir, refreshTick]);
+
+  const loadMore = useCallback(() => {
+    const cursor = nextCursorRef.current;
+    if (!data?.has_more || !cursor || loading || loadingMore) return;
+    const epoch = queryEpochRef.current;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    trafficAuditApi
+      .list(scope, { projectId, canvasId }, { ...listQueryParams, cursor })
+      .then((nextPage) => {
+        if (queryEpochRef.current !== epoch) return;
+        nextCursorRef.current = nextPage.items.length > 0 && nextPage.has_more && nextPage.next_cursor
+          ? nextPage.next_cursor
+          : null;
+        setLoadedPages((n) => n + 1);
+        setData((current) => (current ? mergeTrafficQueryPage(current, nextPage) : nextPage));
+      })
+      .catch((err) => {
+        if (queryEpochRef.current !== epoch) return;
+        setLoadMoreError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (queryEpochRef.current === epoch) setLoadingMore(false);
+      });
+  }, [canvasId, data?.has_more, listQueryParams, loading, loadingMore, projectId, scope]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -318,7 +297,7 @@ export function TrafficAuditExplorer({
     if (!selectedId || detailFocusSeq === 0) return;
     const section = detailSectionRef.current;
     const heading = detailHeadingRef.current;
-    section?.scrollIntoView?.({ behavior: preferredScrollBehavior(), block: "nearest" });
+    section?.scrollIntoView?.({ behavior: preferredTrafficScrollBehavior(), block: "nearest" });
     heading?.focus?.({ preventScroll: true });
   }, [selectedId, detailFocusSeq]);
 
@@ -328,7 +307,7 @@ export function TrafficAuditExplorer({
     if (detail?.id !== selectedId && !rawError) return;
     if (pendingLoadedScrollIdRef.current !== selectedId) return;
     pendingLoadedScrollIdRef.current = null;
-    detailSectionRef.current?.scrollIntoView?.({ behavior: preferredScrollBehavior(), block: "nearest" });
+    detailSectionRef.current?.scrollIntoView?.({ behavior: preferredTrafficScrollBehavior(), block: "nearest" });
   }, [selectedId, detail?.id, detailLoading, rawLoading, rawError]);
 
   // 收起详情后将焦点交还至原触发行按钮
@@ -339,7 +318,7 @@ export function TrafficAuditExplorer({
     pendingRestoreFocusIdRef.current = null;
     const trigger = triggerRefs.current.get(targetId);
     if (!trigger || !trigger.isConnected) return;
-    trigger.scrollIntoView?.({ behavior: preferredScrollBehavior(), block: "nearest" });
+    trigger.scrollIntoView?.({ behavior: preferredTrafficScrollBehavior(), block: "nearest" });
     trigger.focus?.({ preventScroll: true });
   }, [selectedId]);
 
@@ -349,7 +328,6 @@ export function TrafficAuditExplorer({
     if (hasTrafficScopeSelection(scopeSelection)) {
       setSearchParams((prev) => writeTrafficScopeToParams(prev, scope, EMPTY_TRAFFIC_SCOPE), { replace: true });
     }
-    setLimit(50);
   };
 
   const applyPreset = (presetId: string) => {
@@ -443,6 +421,12 @@ export function TrafficAuditExplorer({
 
       <TrafficSessionAlertBanner sessions={data?.sessions ?? []} />
       <TrafficSearchWindowNotice window={data?.search_window} />
+      <TrafficPaginationDriftNotice
+        baselineTotal={loadedPages > 1 ? baselineTotalRef.current : null}
+        currentTotal={data?.total ?? 0}
+        loadedCount={data?.items.length ?? 0}
+        onRefresh={loadList}
+      />
 
       <TrafficBurpFilterBar
         value={filter}
@@ -583,7 +567,7 @@ export function TrafficAuditExplorer({
                                 <div className="mt-1 flex flex-wrap gap-1">
                                   {item.matched_in.map((loc) => (
                                     <span key={loc} className="traffic-badge is-info text-[10px]">
-                                      命中 {MATCH_LOCATION_LABEL[loc] ?? loc}
+                                      命中 {TRAFFIC_MATCH_LOCATION_LABEL[loc] ?? loc}
                                     </span>
                                   ))}
                                 </div>
@@ -591,7 +575,7 @@ export function TrafficAuditExplorer({
                             </td>
                             {showCol("status") && (
                               <td className="whitespace-nowrap">
-                                <span className={`traffic-badge ${statusBadgeTone(item.status_code)}`}>
+                                <span className={`traffic-badge ${trafficStatusBadgeTone(item.status_code)}`}>
                                   {item.status_code ?? (item.dns_evidence ? String(item.dns_evidence.rcode ?? "—") : "—")}
                                 </span>
                               </td>
@@ -630,7 +614,7 @@ export function TrafficAuditExplorer({
                             {showCol("capture") && (
                               <td className="whitespace-nowrap" title={item.capture_status}>
                                 <span className={`traffic-badge ${item.capture_status === "complete" ? "is-ok" : "is-warn"}`}>
-                                  {CAPTURE_STATUS_LABEL[item.capture_status] ?? item.capture_status}
+                                  {TRAFFIC_CAPTURE_STATUS_LABEL[item.capture_status] ?? item.capture_status}
                                 </span>
                                 {item.visibility_reason && (
                                   <div className="mt-0.5 max-w-[120px] truncate text-[11px] text-[var(--muted)]" title={item.visibility_reason}>
@@ -707,16 +691,29 @@ export function TrafficAuditExplorer({
               </div>
             </div>
 
-            {data.has_more && (
+            {loadMoreError && (
+              <div role="alert" className="ds-inline-alert">
+                加载更多流量失败：{loadMoreError}
+              </div>
+            )}
+
+            {data.has_more && Boolean(nextCursorRef.current) && (
               <div className="flex justify-center">
                 <button
                   type="button"
-                  onClick={() => setLimit((n) => Math.min(200, n + 50))}
+                  disabled={loadingMore}
+                  onClick={loadMore}
                   className="traffic-btn"
                 >
-                  加载更多（{data.items.length} / {data.total}）
+                  {loadingMore ? "加载中…" : `加载更多（${data.items.length} / ${data.total}）`}
                 </button>
               </div>
+            )}
+
+            {loadedPages > 1 && (
+              <p className="text-center text-[12px] text-[var(--muted)]" data-live-pagination-note="true">
+                按稳定游标加载的实时列表（非冻结全量证据快照），如需最新全量视图请点击刷新。
+              </p>
             )}
           </div>
         );
