@@ -75,9 +75,6 @@ export type TrafficSortDir = (typeof TRAFFIC_SORT_DIRS)[number];
 /** Maximum candidate rows inspected per post-filtered traffic query (newest-first fixed window). */
 export const TRAFFIC_POST_FILTER_SCAN_LIMIT = 500;
 
-export const TRAFFIC_AUDIT_POLICY_SOURCES = ["form_default", "explicit"] as const;
-export type TrafficAuditPolicySource = (typeof TRAFFIC_AUDIT_POLICY_SOURCES)[number];
-
 export interface TrafficSearchWindowMeta {
   truncated: boolean;
   scanned_records: number;
@@ -138,7 +135,6 @@ export interface PathEvidence {
 export const CreateProjectTrafficAuditSchema = z.object({
   enabled: z.boolean(),
   allow_tls_decryption: z.boolean().optional(),
-  policy_source: z.enum(TRAFFIC_AUDIT_POLICY_SOURCES).optional(),
 }).strict().refine(
   (value) => value.enabled || value.allow_tls_decryption !== true,
   {

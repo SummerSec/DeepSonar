@@ -345,18 +345,6 @@ test("#1567 missing project traffic audit policy stays fail-closed and explicit 
     false,
   );
   assert.equal(
-    CreateProjectTrafficAuditSchema.safeParse({ enabled: true, allow_tls_decryption: true, policy_source: "form_default" }).success,
-    true,
-  );
-  assert.equal(
-    CreateProjectTrafficAuditSchema.safeParse({ enabled: false, allow_tls_decryption: false, policy_source: "explicit" }).success,
-    true,
-  );
-  assert.equal(
-    CreateProjectTrafficAuditSchema.safeParse({ enabled: true, policy_source: "unknown" }).success,
-    false,
-  );
-  assert.equal(
     CreateProjectTrafficAuditSchema.safeParse({ enabled: true, extra: 1 }).success,
     false,
   );

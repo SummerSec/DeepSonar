@@ -43,7 +43,6 @@ import {
   type PathEvidence,
   type RawTrafficPayload,
   type TrafficAuditPolicy,
-  type TrafficAuditPolicySource,
   type TrafficClass,
   type TrafficProtocol,
   type TrafficSearchWindowMeta,
@@ -355,7 +354,6 @@ export async function upsertProjectTrafficAuditPolicyInTx(
   patch: TrafficAuditPolicyPatch,
   actorName: string,
   req?: FastifyRequest,
-  options?: { policySource?: TrafficAuditPolicySource },
 ): Promise<TrafficAuditPolicy | null> {
   const [project] = await tx`SELECT id FROM projects WHERE id = ${projectId} FOR SHARE`;
   if (!project) return null;
@@ -392,9 +390,6 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       updated_at = now()
     RETURNING *`;
   const after = mapPolicyRow(projectId, saved as Record<string, unknown>);
-  const auditAfter = options?.policySource
-    ? { ...after, policy_source: options.policySource }
-    : after;
   if (req) {
     await recordDurableAudit(req, {
       action: "traffic_audit.policy.update",
@@ -402,7 +397,7 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       resourceType: "project_traffic_audit_policy",
       resourceId: projectId,
       before,
-      after: auditAfter,
+      after,
     }, tx);
   } else {
     await recordDurableSystemAudit({
@@ -412,7 +407,7 @@ export async function upsertProjectTrafficAuditPolicyInTx(
       resourceType: "project_traffic_audit_policy",
       resourceId: projectId,
       before,
-      after: auditAfter,
+      after,
     }, tx);
   }
   return after;

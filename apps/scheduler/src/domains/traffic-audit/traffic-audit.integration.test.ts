@@ -177,52 +177,8 @@ if (!testDatabaseUrl) {
       });
       assert.equal(invalidCreate.statusCode, 400);
 
-  // 1d. New project created with form_default or explicit traffic_audit writes policy + audit_logs atomically,
-  // preserves policy_source in audit_logs, enables capture/TLS only when allowEgress=true, and revokes cleanly via PATCH.
-      const formDefaultCreate = await app.inject({
-        method: "POST",
-        url: "/projects",
-        headers: { authorization: adminTok.header },
-        payload: {
-          name: "Form Default New Project",
-          traffic_audit: { enabled: true, allow_tls_decryption: true, policy_source: "form_default" },
-        },
-      });
-      assert.equal(formDefaultCreate.statusCode, 201);
-      const formDefaultProjectId = String(formDefaultCreate.json().id);
-      const formDefaultAudits = await sql`
-        SELECT action, after_json FROM audit_logs
-        WHERE project_id = ${formDefaultProjectId} AND action IN ('project.create', 'traffic_audit.policy.update')
-        ORDER BY action ASC`;
-      assert.equal(formDefaultAudits.length, 2);
-      assert.equal((formDefaultAudits[0].after_json as { traffic_audit?: { policy_source?: string } })?.traffic_audit?.policy_source, "form_default");
-      assert.equal((formDefaultAudits[1].after_json as { policy_source?: string })?.policy_source, "form_default");
-
-      const explicitOffCreate = await app.inject({
-        method: "POST",
-        url: "/projects",
-        headers: { authorization: adminTok.header },
-        payload: {
-          name: "Explicitly Disabled New Project",
-          traffic_audit: { enabled: false, allow_tls_decryption: false, policy_source: "explicit" },
-        },
-      });
-      assert.equal(explicitOffCreate.statusCode, 201);
-      const explicitOffProjectId = String(explicitOffCreate.json().id);
-      const explicitOffPolicy = await app.inject({
-        method: "GET",
-        url: `/projects/${explicitOffProjectId}/traffic-audit-policy`,
-        headers: { authorization: adminTok.header },
-      });
-      assert.equal(explicitOffPolicy.statusCode, 200);
-      assert.equal(explicitOffPolicy.json().enabled, false);
-      assert.equal(explicitOffPolicy.json().allow_tls_decryption, false);
-      const explicitOffAudits = await sql`
-        SELECT after_json FROM audit_logs
-        WHERE project_id = ${explicitOffProjectId} AND action = 'traffic_audit.policy.update'`;
-      assert.equal(explicitOffAudits.length, 1);
-      assert.equal((explicitOffAudits[0].after_json as { policy_source?: string })?.policy_source, "explicit");
-
+      // 1d. New project created with explicit traffic_audit authorization writes policy + audit_logs atomically,
+      // enables capture/TLS only when allowEgress=true, and revokes cleanly via PATCH.
       const authCreate = await app.inject({
         method: "POST",
         url: "/projects",
@@ -243,10 +199,9 @@ if (!testDatabaseUrl) {
       assert.equal(authPolicyGet.json().enabled, true);
       assert.equal(authPolicyGet.json().allow_tls_decryption, true);
       const authAudits = await sql`
-        SELECT action, after_json FROM audit_logs
+        SELECT action FROM audit_logs
         WHERE project_id = ${authProjectId} AND action = 'traffic_audit.policy.update'`;
       assert.equal(authAudits.length, 1);
-      assert.equal((authAudits[0].after_json as { policy_source?: string })?.policy_source, "explicit");
       const authFrozenWithEgress = await freezeTrafficAuditPolicyForProject(authProjectId, true, sql);
       assert.equal(authFrozenWithEgress.enabled, true);
       assert.equal(authFrozenWithEgress.allow_tls_decryption, true);
