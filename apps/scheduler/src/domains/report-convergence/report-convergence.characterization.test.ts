@@ -137,3 +137,63 @@ test("failed task reports settle Root instead of leaving reporting forever", () 
   assert.match(source, /ROOT_STATUS_REPORT_FAILED/);
   assert.doesNotMatch(source, /Root 保持 reporting/);
 });
+
+test("#1624 report availability and dispatch distinguish active_attempt and unsettled_effect from findings_not_converged", () => {
+  const activeAttempt = classifyTaskReportAvailability({
+    rootStatus: "analysis_complete",
+    minVerifySeverity: "high",
+    blockers: ["active_attempt"],
+    problems: [],
+  });
+  assert.equal(activeAttempt.reason, "active_work");
+
+  const unsettled = classifyTaskReportAvailability({
+    rootStatus: "analysis_complete",
+    minVerifySeverity: "high",
+    blockers: ["unsettled_effect"],
+    problems: [],
+    blockingEffects: [{
+      effect_row_id: "eff-row-1",
+      effect_id: "agent_run:1",
+      job_id: "job-1",
+      job_type: "audit",
+      job_status: "failed",
+      attempt_id: "attempt-1",
+      effect_kind: "agent_run",
+      status: "unknown",
+      replay_policy: "never",
+      ledger_settlement_status: null,
+      missing_evidence: "exact_host_destroy_receipt",
+      owner_role: "admin",
+      diagnostics_path: "/jobs/job-1/recovery-diagnostics",
+      settlement_path: "/jobs/job-1/effects/eff-row-1/settlement",
+    }],
+    usageAwaitingVerification: [{
+      effect_row_id: "eff-row-2",
+      effect_id: "gateway_model_request:tok:103",
+      job_id: "job-2",
+      job_type: "audit",
+      job_status: "succeeded",
+      attempt_id: "attempt-2",
+      effect_kind: "gateway_model_request",
+      status: "unknown",
+      replay_policy: "never",
+      ledger_settlement_status: "unknown",
+      missing_evidence: "job_usage_ledger_settled",
+      owner_role: "platform_administrator",
+      diagnostics_path: "/jobs/job-2/recovery-diagnostics",
+      settlement_path: null,
+    }],
+    blockingEffectsTruncated: false,
+    usageAwaitingVerificationTruncated: true,
+  });
+  assert.equal(unsettled.reason, "unsettled_effect");
+  assert.equal(unsettled.blocking_effects.length, 1);
+  assert.equal(unsettled.blocking_effects_truncated, false);
+  assert.equal(unsettled.usage_awaiting_verification.length, 1);
+  assert.equal(unsettled.usage_awaiting_verification_truncated, true);
+
+  const source = readFileSync(new URL("../../report.ts", import.meta.url), "utf8");
+  assert.match(source, /gate\.blockers\.includes\("unsettled_effect"\)/);
+  assert.match(source, /gate\.blockers\.includes\("active_attempt"\)/);
+});

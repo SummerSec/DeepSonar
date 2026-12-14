@@ -162,6 +162,137 @@ test("JobDetail recovery uses current actions and permission, with collapsed dia
       jobError = true; await mount(); assert.equal(recoveryButtons().length, 0);
       assert.match(dom.window.document.body.textContent!, /读取失败/);
     });
+    await context.test("#1624 EffectReconciliationView separates blocking effects and awaiting usage and gates operator settlement by admin", async () => {
+      const { EffectReconciliationView, splitJobUnsettledEffects } = await import("./components/EffectReconciliationView");
+      const fallbackSplit = splitJobUnsettledEffects({
+        ...detail,
+        effect_reconciliation: undefined,
+        effects: [
+          {
+            id: "eff-row-usage",
+            attempt_id: "att-1",
+            effect_id: "gateway_model_request:tok:103",
+            effect_kind: "gateway_model_request",
+            replay_policy: "never",
+            status: "unknown",
+            error: "模型请求完整用量无法确认",
+            effect_started_at: null,
+            settled_at: null,
+            ledger_settlement_status: "unknown",
+            usage_awaiting_verification: true,
+          },
+          {
+            id: "eff-row-block",
+            attempt_id: "att-1",
+            effect_id: "agent_run:1",
+            effect_kind: "agent_run",
+            replay_policy: "never",
+            status: "unknown",
+            error: null,
+            effect_started_at: null,
+            settled_at: null,
+          },
+        ],
+      });
+      assert.equal(fallbackSplit.blocking_effects.length, 1);
+      assert.equal(fallbackSplit.usage_awaiting_verification.length, 1);
+      assert.equal(fallbackSplit.usage_awaiting_verification[0]?.settlement_path, null);
+      assert.equal(fallbackSplit.blocking_effects[0]?.settlement_path, "/jobs/ended/effects/eff-row-block/settlement");
+
+      const settleCalls: Array<{ jobId: string; effectRowId: string; body: Record<string, unknown> }> = [];
+      let refreshed = 0;
+      api.settleJobEffect = async (jobId, effectRowId, body) => {
+        settleCalls.push({ jobId, effectRowId, body });
+        return {
+          job_id: jobId,
+          effect_id: effectRowId,
+          effect_status: "settled",
+          outcome: body.outcome,
+          operation_id: body.operation_id,
+          replayed: false,
+          job_requeued: false,
+          effects_replayed: false,
+          usage_ledger_changed: false,
+        };
+      };
+
+      // 非 admin：两者分列可见，但无管理员结清按钮
+      await act(async () => {
+        root.render(
+          <EffectReconciliationView
+            blockingEffects={fallbackSplit.blocking_effects}
+            usageAwaitingVerification={fallbackSplit.usage_awaiting_verification}
+            canAdminSettle={false}
+          />,
+        );
+      });
+      assert.match(dom.window.document.body.textContent!, /阻塞收口的未决外部效果（1）/);
+      assert.match(dom.window.document.body.textContent!, /待核实用量的网关请求（1 · 不阻塞业务收口）/);
+      assert.match(dom.window.document.body.textContent!, /replay=never/);
+      assert.equal(
+        [...dom.window.document.querySelectorAll("button")].filter((b) => b.textContent?.includes("管理员单条见证结清")).length,
+        0,
+      );
+
+      // admin：仅阻塞项出现结清按钮，待核实用量项不出现结清按钮；截断标志须显式提示
+      await act(async () => {
+        root.render(
+          <EffectReconciliationView
+            blockingEffects={fallbackSplit.blocking_effects}
+            blockingEffectsTruncated
+            usageAwaitingVerification={fallbackSplit.usage_awaiting_verification}
+            usageAwaitingVerificationTruncated
+            canAdminSettle
+            onSettled={() => { refreshed += 1; }}
+          />,
+        );
+      });
+      assert.match(dom.window.document.body.textContent!, /已展示前 1 条，已截断/);
+      assert.match(dom.window.document.body.textContent!, /仍有更多阻塞收口的未决外部效果未展示/);
+      assert.match(dom.window.document.body.textContent!, /仍有更多待核实用量的网关请求未展示/);
+
+      const toggleButtons = [...dom.window.document.querySelectorAll("button")].filter((b) =>
+        b.textContent?.includes("管理员单条见证结清"),
+      );
+      assert.equal(toggleButtons.length, 1);
+      await act(async () => { toggleButtons[0]!.click(); });
+
+      const inputs = [...dom.window.document.querySelectorAll("input")];
+      assert.ok(inputs.length >= 2);
+      const nativeValueSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+      await act(async () => {
+        nativeValueSetter.call(inputs[0]!, "verified container destroy receipt");
+        inputs[0]!.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      });
+      // 未主动选择 outcome 时，确认按钮必须保持禁用且不得提交默认结论
+      const confirmBeforeSelect = [...dom.window.document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("确认提交管理员见证"),
+      );
+      assert.ok(confirmBeforeSelect && confirmBeforeSelect.hasAttribute("disabled"));
+      assert.equal(settleCalls.length, 0);
+
+      // 通过 SearchableSelect 主动点选 applied_run_terminated 后才允许提交
+      const outcomeTrigger = dom.window.document.querySelector('button[aria-label="结清结论"]') as HTMLButtonElement | null;
+      assert.ok(outcomeTrigger);
+      await act(async () => { outcomeTrigger.click(); });
+      const targetOption = [...dom.window.document.querySelectorAll('[role="option"]')].find((el) =>
+        el.textContent?.includes("applied_run_terminated"),
+      ) as HTMLElement | undefined;
+      assert.ok(targetOption);
+      await act(async () => { targetOption.click(); });
+
+      const confirmBtn = [...dom.window.document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("确认提交管理员见证"),
+      );
+      assert.ok(confirmBtn && !confirmBtn.hasAttribute("disabled"));
+      await act(async () => { confirmBtn.click(); });
+      assert.equal(settleCalls.length, 1);
+      assert.equal(settleCalls[0]?.jobId, "ended");
+      assert.equal(settleCalls[0]?.effectRowId, "eff-row-block");
+      assert.equal(settleCalls[0]?.body.outcome, "applied_run_terminated");
+      assert.equal(settleCalls[0]?.body.evidence, "verified container destroy receipt");
+      assert.equal(refreshed, 1);
+    });
   } finally {
     await act(async () => root.unmount()); Object.assign(api, original); dom.window.close();
     for (const [key, value] of previous) {

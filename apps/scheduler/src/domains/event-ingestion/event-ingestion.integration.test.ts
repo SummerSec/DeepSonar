@@ -848,6 +848,113 @@ if (!testDatabaseUrl) {
       const gateAfterSettled = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
       assert.equal(gateAfterSettled.blockers.includes("active_attempt"), false);
       assert.equal(gateAfterSettled.blockers.includes("unsettled_effect"), false);
+
+      // #1624：succeeded 兄弟 Job 遗留满足 gatewayUsageAwaitingVerification 的网关请求，不得锁死画布收口门，
+      // 但原账本与 replay_policy 必须保持 unknown/never，并在只读分列投影持续可见；
+      // 同一 succeeded 兄弟 Job 若遗留无匹配账本或非网关 unknown 效果，仍必须阻塞收口门。
+      const { readCanvasEffectCloseSummary } = await import("../hub-orchestration/close-gate.js");
+      const gatewayTokenId = randomUUID();
+      await sql`
+        INSERT INTO job_tokens (id, job_id, project_id, token_prefix, token_hash, max_requests, workload, status, expires_at)
+        VALUES (${gatewayTokenId}, ${probeAttemptJobId}, ${projectId}, ${`tok1624_${gatewayTokenId.slice(0, 8)}`},
+          'hash-1624', 100, 'main', 'revoked', now() + interval '1 hour')`;
+      const awaitingEffectId = `gateway_model_request:${gatewayTokenId}:103`;
+      const [awaitingEffect] = await sql<{ id: string }[]>`
+        INSERT INTO job_attempt_effects (
+          attempt_id, job_id, effect_id, effect_kind, step, replay_policy, status,
+          resource_identity_json, intent_json, settlement_json, error
+        )
+        VALUES (
+          ${probeAttempt.id}, ${probeAttemptJobId}, ${awaitingEffectId}, 'gateway_model_request', 2, 'never', 'unknown',
+          ${sql.json({ job_token_id: gatewayTokenId, request_no: 103 })},
+          ${sql.json({ workload: "main" })},
+          ${sql.json({ result: "unknown_effect" })},
+          '模型请求完整用量无法确认'
+        )
+        RETURNING id`;
+      await sql`
+        INSERT INTO job_usage_ledger (
+          job_id, project_id, attempt_id, job_token_id, effect_id, request_no,
+          provider, model, settlement_status, source, workload
+        )
+        VALUES (
+          ${probeAttemptJobId}, ${projectId}, ${probeAttempt.id}, ${gatewayTokenId}, ${awaitingEffectId}, 103,
+          'openai', 'gpt-test', 'unknown', 'gateway_stream', 'main'
+        )`;
+
+      const gateWithAwaitingUsage = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
+      assert.equal(
+        gateWithAwaitingUsage.blockers.includes("unsettled_effect"),
+        false,
+        "gatewayUsageAwaitingVerification on succeeded sibling job must not block canvas close gate",
+      );
+      const [unchangedEffect] = await sql<{ status: string; replay_policy: string }[]>`
+        SELECT status, replay_policy FROM job_attempt_effects WHERE id = ${awaitingEffect.id}`;
+      assert.equal(unchangedEffect?.status, "unknown");
+      assert.equal(unchangedEffect?.replay_policy, "never");
+      const [unchangedLedger] = await sql<{ settlement_status: string }[]>`
+        SELECT settlement_status FROM job_usage_ledger WHERE attempt_id = ${probeAttempt.id} AND effect_id = ${awaitingEffectId}`;
+      assert.equal(unchangedLedger?.settlement_status, "unknown");
+
+      const summaryAwaitingOnly = await readCanvasEffectCloseSummary(sql as never, canvasId, { excludeJobId: jobId });
+      assert.equal(summaryAwaitingOnly.blocking_effects.length, 0);
+      assert.equal(summaryAwaitingOnly.blocking_effects_truncated, false);
+      assert.equal(summaryAwaitingOnly.usage_awaiting_verification.length, 1);
+      assert.equal(summaryAwaitingOnly.usage_awaiting_verification_truncated, false);
+      assert.equal(summaryAwaitingOnly.usage_awaiting_verification[0]?.effect_row_id, awaitingEffect.id);
+      assert.equal(summaryAwaitingOnly.usage_awaiting_verification[0]?.settlement_path, null);
+
+      // 构造 24 条较旧的待核实用量在前（共 25 条超过单页上限 20）、1 条较新的真实阻塞在后，
+      // 验证两组独立查询：真实阻塞项不会被较旧的待核实用量挤出展示窗口，且截断标志如实披露。
+      const extraAwaitingEffectIds: string[] = [];
+      for (let i = 0; i < 24; i += 1) {
+        const reqNo = 200 + i;
+        const effId = `gateway_model_request:${gatewayTokenId}:${reqNo}`;
+        extraAwaitingEffectIds.push(effId);
+        await sql`
+          INSERT INTO job_attempt_effects (
+            attempt_id, job_id, effect_id, effect_kind, step, replay_policy, status,
+            resource_identity_json, intent_json, settlement_json, error, created_at
+          )
+          VALUES (
+            ${probeAttempt.id}, ${probeAttemptJobId}, ${effId}, 'gateway_model_request', ${10 + i}, 'never', 'unknown',
+            ${sql.json({ job_token_id: gatewayTokenId, request_no: reqNo })},
+            ${sql.json({ workload: "main" })},
+            ${sql.json({ result: "unknown_effect" })},
+            '模型请求完整用量无法确认',
+            now() - interval '10 minutes' + (${i} * interval '1 second')
+          )`;
+        await sql`
+          INSERT INTO job_usage_ledger (
+            job_id, project_id, attempt_id, job_token_id, effect_id, request_no,
+            provider, model, settlement_status, source, workload
+          )
+          VALUES (
+            ${probeAttemptJobId}, ${projectId}, ${probeAttempt.id}, ${gatewayTokenId}, ${effId}, ${reqNo},
+            'openai', 'gpt-test', 'unknown', 'gateway_stream', 'main'
+          )`;
+      }
+
+      const [unmatchedUnknown] = await sql<{ id: string }[]>`
+        INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, replay_policy, status, created_at)
+        VALUES (${probeAttempt.id}, ${probeAttemptJobId}, 'agent_run:unverified-1624', 'agent_run', 3, 'never', 'unknown', now() + interval '1 minute')
+        RETURNING id`;
+      const gateWithRealUnknown = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
+      assert.equal(
+        gateWithRealUnknown.blockers.includes("unsettled_effect"),
+        true,
+        "non-usage unknown effect on succeeded sibling job must keep blocking canvas close gate",
+      );
+      const summaryMixed = await readCanvasEffectCloseSummary(sql as never, canvasId, { excludeJobId: jobId, limit: 20 });
+      assert.equal(summaryMixed.blocking_effects.length, 1);
+      assert.equal(summaryMixed.blocking_effects_truncated, false);
+      assert.equal(summaryMixed.blocking_effects[0]?.effect_row_id, unmatchedUnknown.id);
+      assert.equal(summaryMixed.usage_awaiting_verification.length, 20);
+      assert.equal(summaryMixed.usage_awaiting_verification_truncated, true);
+      await sql`DELETE FROM job_attempt_effects WHERE id = ${unmatchedUnknown.id}`;
+      await sql`DELETE FROM job_usage_ledger WHERE attempt_id = ${probeAttempt.id} AND effect_id = ANY(${[awaitingEffectId, ...extraAwaitingEffectIds]})`;
+      await sql`DELETE FROM job_attempt_effects WHERE attempt_id = ${probeAttempt.id} AND effect_id = ANY(${[awaitingEffectId, ...extraAwaitingEffectIds]})`;
+      await sql`DELETE FROM job_tokens WHERE id = ${gatewayTokenId}`;
     } finally {
       for (const eventId of fixture.eventIds) {
         await sql`DELETE FROM event_dedup WHERE event_id = ${eventId}`;

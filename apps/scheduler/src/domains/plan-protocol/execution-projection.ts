@@ -1,5 +1,6 @@
 import { HumanPayload, PlanDecisionBasis } from '@deepsonar/shared-types';
 import type { sql } from '../../db.js';
+import { gatewayUsageAwaitingVerification } from '../job-attempt/gateway-usage-evidence.js';
 import { contentSha256 } from './criterion-model.js';
 
 export type SupplementationState = 'not_dispatched' | 'queued' | 'preparing' | 'running' | 'waiting_human' | 'succeeded' | 'failed' | 'cancelled' | 'timeout' | 'unknown';
@@ -39,7 +40,10 @@ export async function loadPlanExecution(db: typeof sql, canvasId: string, projec
       a.cancel_requested,a.outcome_json->>'reason' AS attempt_reason,
       ARRAY(SELECT n.id::text FROM canvas_nodes n WHERE n.canvas_id=j.canvas_id AND n.job_id=j.id AND n.node_type='intent' ORDER BY n.id LIMIT 2) AS intent_ids,
       EXISTS(SELECT 1 FROM job_attempt_effects e JOIN job_attempts owner ON owner.id=e.attempt_id
-        WHERE (e.job_id=j.id OR owner.job_id=j.id) AND (e.job_id<>owner.job_id OR e.status='unknown'
+        LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+          AND l.job_id=e.job_id AND l.project_id=j.project_id
+        WHERE (e.job_id=j.id OR owner.job_id=j.id) AND (e.job_id<>owner.job_id
+          OR (e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})
           OR (e.status='effect_pending' AND (owner.status<>'active' OR j.status NOT IN ('pending','claimed','provisioning','running','waiting_human'))))) AS unknown_effect,
       h.event_id AS human_event_id,h.payload_json AS human_payload
     FROM jobs j

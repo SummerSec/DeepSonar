@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { completionUnobservedMessage } from "./completion-unobserved-message.js";
+import { createCompletionFailureDiagnostics } from "./completion-failure-diagnostic.js";
+import { PlatformRuntimeHandlerError } from "./domains/platform-api/registry.js";
 
 test("#1457 有接受回执时措辞指向 commit 未落地，而不是「未观察到提交」", () => {
   const message = completionUnobservedMessage({ jobId: "job-1", attemptId: "attempt-1",
@@ -60,4 +62,79 @@ test("#1498 明确区分未观察到持久回执、已拒绝、已接受未结�
   assert.match(unknown, /completion_state=unknown/);
   assert.match(unknown, /无法证明未提交，也不能推定已接受或成功/);
   assert.doesNotMatch(unknown, /receipt_event=|已收到完成提交但已拒绝|已接受完成回执/);
+});
+
+test("#1624 结束前存在宿主控制面拒绝时，AGENT_COMPLETION_UNOBSERVED 必须透传脱敏操作码与收口门阻塞项", async () => {
+  const message = completionUnobservedMessage({
+    jobId: "job-1624",
+    attemptId: "attempt-1624",
+    diagnostic: "persisted",
+    completionState: "no_durable_receipt_observed",
+    acceptedReceiptEventId: null,
+    lastHostRejection: {
+      operation: "submit_hub_decision",
+      code: "invalid_payload",
+      gateBlockers: ["unsettled_effect", "active_attempt", "bad;inject"],
+    },
+  });
+  assert.match(message, /^AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交/);
+  assert.match(message, /completion_state=no_durable_receipt_observed/);
+  assert.match(message, /last_host_rejection=submit_hub_decision:invalid_payload/);
+  assert.match(message, /gate_blockers=unsettled_effect,active_attempt/);
+  assert.doesNotMatch(message, /bad;inject/);
+  assert.match(message, /结束前最后一次宿主拒绝来自 submit_hub_decision（invalid_payload，收口门阻塞：unsettled_effect, active_attempt）/);
+  assert.match(message, /不得更换 key 重放或重置额度/);
+
+  const persisted: Record<string, unknown>[] = [];
+  const diagnostics = createCompletionFailureDiagnostics({
+    jobId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    snapshot: { name: "hub_reason" },
+    writer: {
+      appendNormalized: async (entry) => {
+        persisted.push(entry);
+        return persisted.length;
+      },
+    },
+    database: ((strings: TemplateStringsArray) => {
+      const text = strings.join(" ");
+      if (text.includes("FROM jobs j JOIN job_attempts a")) return Promise.resolve([{ id: "11111111-1111-4111-8111-111111111111" }]);
+      if (text.includes("FROM artifacts a JOIN events")) return Promise.resolve([{ artifacts: 0, findings: 0, facts: 0, unattributed_job_artifacts: 0 }]);
+      return Promise.resolve([]);
+    }) as never,
+  });
+
+  const wrapped = diagnostics.wrapControlHandler(async () => {
+    throw new PlatformRuntimeHandlerError("OPERATION_REJECTED", "Hub complete rejected", {
+      statusCode: 422,
+      errorCode: "invalid_payload",
+      retryable: true,
+      category: "model_correctable",
+      details: {
+        expected: {
+          kind: "analysis_complete_gate",
+          observed_counts: { unsettled_effect: 1, active_work: 0, unknown_extra: 99 },
+        },
+      },
+    });
+  });
+
+  await assert.rejects(
+    wrapped({
+      jobId: "11111111-1111-4111-8111-111111111111",
+      projectId: "33333333-3333-4333-8333-333333333333",
+      canvasId: "canvas-1624",
+      operationId: "submit_hub_decision",
+      input: {},
+      eventId: "44444444-4444-4444-8444-444444444444",
+      tokenId: "55555555-5555-4555-8555-555555555555",
+      idempotencyKey: "66666666-6666-4666-8666-666666666666",
+    }),
+  );
+
+  await diagnostics.capture({ phase: "completion_missing", host_done_observed: false });
+  const err = diagnostics.missingCompletionError();
+  assert.match(err.message, /last_host_rejection=submit_hub_decision:invalid_payload/);
+  assert.match(err.message, /gate_blockers=unsettled_effect/);
+  assert.doesNotMatch(err.message, /unknown_extra/);
 });

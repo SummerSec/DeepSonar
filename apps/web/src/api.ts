@@ -591,10 +591,52 @@ export interface JobEffectSummary {
   attempt_id: string;
   effect_id: string;
   effect_kind: string;
+  replay_policy?: string;
   status: "planned" | "effect_pending" | "settled" | "unknown";
   error: string | null;
   effect_started_at: string | null;
   settled_at: string | null;
+  ledger_settlement_status?: string | null;
+  usage_awaiting_verification?: boolean;
+}
+
+export interface EffectReconciliationItem {
+  effect_row_id: string;
+  effect_id: string;
+  job_id: string;
+  job_type: string;
+  job_status: string;
+  attempt_id: string;
+  effect_kind: string;
+  status: "effect_pending" | "unknown";
+  replay_policy: string;
+  ledger_settlement_status: string | null;
+  missing_evidence: string;
+  owner_role: "admin" | "platform_administrator";
+  diagnostics_path: string;
+  settlement_path: string | null;
+}
+
+export interface JobEffectReconciliationSummary {
+  blocking_effects: EffectReconciliationItem[];
+  usage_awaiting_verification: EffectReconciliationItem[];
+}
+
+export type OperatorEffectSettlementOutcome =
+  | "not_applied"
+  | "applied_run_terminated"
+  | "delivered";
+
+export interface OperatorEffectSettlementResult {
+  job_id: string;
+  effect_id: string;
+  effect_status: "settled";
+  outcome: OperatorEffectSettlementOutcome;
+  operation_id: string;
+  replayed: boolean;
+  job_requeued: false;
+  effects_replayed: false;
+  usage_ledger_changed: false;
 }
 
 export interface CanvasBroadcastSummary {
@@ -688,6 +730,7 @@ export interface JobDetail {
   findings: { id: string; severity: string; title: string; verify_status: string }[];
   attempts: JobAttemptSummary[];
   effects: JobEffectSummary[];
+  effect_reconciliation?: JobEffectReconciliationSummary;
   broadcasts: CanvasBroadcastSummary[];
   usage: JobUsageSummary[];
   /** Structured module omissions copied from the frozen snapshot (old jobs: []). */
@@ -1830,6 +1873,7 @@ export type TaskReportAvailabilityReason =
   | "root_not_found"
   | "root_not_ready"
   | "active_work"
+  | "unsettled_effect"
   | "no_role_work"
   | "plan_not_ready"
   | "findings_not_converged"
@@ -1850,6 +1894,10 @@ export interface TaskReportAvailability {
   min_verify_severity: string | null;
   blockers: string[];
   blocking_findings: TaskReportBlockingFinding[];
+  blocking_effects?: EffectReconciliationItem[];
+  blocking_effects_truncated?: boolean;
+  usage_awaiting_verification?: EffectReconciliationItem[];
+  usage_awaiting_verification_truncated?: boolean;
 }
 
 export class TaskReportUnavailableError extends Error {
@@ -2806,6 +2854,19 @@ export const api = {
     get<ProjectReportAggregation>(`/projects/${projectId}/reports${qs({ canvas_id: opts?.canvas_id })}`),
   canvasReportAvailability: (canvasId: string) =>
     get<TaskReportAvailability>(`/canvases/${canvasId}/report/availability`),
+  settleJobEffect: (
+    jobId: string,
+    effectRowId: string,
+    body: {
+      outcome: OperatorEffectSettlementOutcome;
+      evidence: string;
+      operation_id: string;
+    },
+  ) => send<OperatorEffectSettlementResult>(
+    "POST",
+    `/jobs/${encodeURIComponent(jobId)}/effects/${encodeURIComponent(effectRowId)}/settlement`,
+    body,
+  ),
   retryReport: (canvasId: string) =>
     send<{ ok: boolean; report_id: string }>("POST", `/canvases/${canvasId}/report/retry`),
   refreshReport: (canvasId: string) =>

@@ -18,7 +18,8 @@ import {
   UNLIMITED_HUB_ROUNDS,
 } from "./application.js";
 import { hubDecisionRevisionFromState } from "./decision-revision.js";
-import { evaluateAttemptAndEffectCloseBlockers } from "./close-gate.js";
+import { evaluateAttemptAndEffectCloseBlockers, readCanvasEffectCloseSummary } from "./close-gate.js";
+import { describeMissingEffectEvidence, isGatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { parseHubDecisionPayload } from "../../graph.js";
 import { controlRuntimeRejection, withScopedReferenceRefresh } from "../platform-api/repair.js";
 
@@ -453,18 +454,134 @@ test("#1543 expected_revision parsing and hub_decision_revision_conflict same-se
   assert.match(withoutQuery.repair.next_action ?? "", /没有可用的画布查询权限/);
 });
 
-test("#1543 evaluateAttemptAndEffectCloseBlockers detects active_attempt and unsettled_effect", async () => {
-  const calls: string[] = [];
-  const fakeTx = ((strings: TemplateStringsArray) => {
+test("#1543 / #1624 evaluateAttemptAndEffectCloseBlockers detects active_attempt and unsettled_effect with NFR-REL-009 gateway predicate", async () => {
+  const mainQueries: string[] = [];
+  const fragments: string[] = [];
+  const fakeTx = ((strings: TemplateStringsArray, ...values: unknown[]) => {
     const sqlText = strings.join(" ");
-    calls.push(sqlText);
-    if (sqlText.includes("FROM job_attempts")) return Promise.resolve([{ "?column?": 1 }]);
-    if (sqlText.includes("FROM job_attempt_effects")) return Promise.resolve([{ "?column?": 1 }]);
-    return Promise.resolve([]);
+    if (sqlText.includes("FROM job_attempts") || sqlText.includes("FROM job_attempt_effects")) {
+      mainQueries.push(sqlText);
+      return Promise.resolve([{ "?column?": 1 }]);
+    }
+    fragments.push(sqlText);
+    return { sqlText, values };
   }) as never;
 
   const result = await evaluateAttemptAndEffectCloseBlockers(fakeTx, "canvas-1", "hub-job-1");
   assert.deepEqual(result.blockers, ["active_attempt", "unsettled_effect"]);
   assert.equal(result.problems.length, 2);
-  assert.ok(calls.every((q) => q.includes("j.id <>")), "must exclude current Hub job to prevent self-deadlock");
+  assert.equal(mainQueries.length, 2);
+  assert.ok(mainQueries.every((q) => q.includes("j.id <>")), "must exclude current Hub job to prevent self-deadlock");
+  assert.ok(
+    mainQueries[1]!.includes("LEFT JOIN job_usage_ledger l") && mainQueries[1]!.includes("AND NOT"),
+    "hasUnsettledWorkEffects must exclude gatewayUsageAwaitingVerification via LEFT JOIN job_usage_ledger",
+  );
+  assert.ok(
+    fragments.some((f) => f.includes("gateway_model_request") && f.includes("unknown_effect") && f.includes("settlement_status='unknown'")),
+    "must reuse gatewayUsageAwaitingVerification predicate",
+  );
+});
+
+test("#1624 isGatewayUsageAwaitingVerification enforces exact ledger/effect binding and never sweeps unrelated unknown effects", () => {
+  const tokenId = "11111111-1111-4111-8111-111111111111";
+  const baseEffect = {
+    job_id: "job-1",
+    attempt_id: "attempt-1",
+    effect_id: `gateway_model_request:${tokenId}:103`,
+    effect_kind: "gateway_model_request",
+    status: "unknown",
+    settlement_json: { result: "unknown_effect" },
+    resource_identity_json: { job_token_id: tokenId, request_no: 103 },
+    intent_json: { workload: "main" },
+  };
+  const baseLedger = {
+    job_id: "job-1",
+    attempt_id: "attempt-1",
+    effect_id: `gateway_model_request:${tokenId}:103`,
+    settlement_status: "unknown",
+    source: "gateway_stream",
+    job_token_id: tokenId,
+    request_no: 103,
+    workload: "main",
+  };
+
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, baseLedger), true);
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, { ...baseLedger, source: "gateway_response" }), true);
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, { ...baseLedger, source: "gateway_error" }), true);
+
+  // 反例：缺失账本、非网关效果、effect_pending、终态 fence 覆盖、字段错配均不得放行
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, null), false);
+  assert.equal(isGatewayUsageAwaitingVerification({ ...baseEffect, effect_kind: "agent_run" }, baseLedger), false);
+  assert.equal(isGatewayUsageAwaitingVerification({ ...baseEffect, status: "effect_pending" }, baseLedger), false);
+  assert.equal(isGatewayUsageAwaitingVerification({ ...baseEffect, settlement_json: { job_status: "failed" } }, baseLedger), false);
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, { ...baseLedger, settlement_status: "not_reported" }), false);
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, { ...baseLedger, settlement_status: "settled" }), false);
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, { ...baseLedger, request_no: 104 }), false);
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, { ...baseLedger, workload: "observational_memory" }), false);
+  assert.equal(isGatewayUsageAwaitingVerification(baseEffect, { ...baseLedger, job_id: "job-other" }), false);
+
+  assert.equal(describeMissingEffectEvidence("gateway_model_request", "unknown", true), "job_usage_ledger_settled");
+  assert.equal(describeMissingEffectEvidence("gateway_model_request", "unknown", false), "job_usage_ledger_row");
+  assert.equal(describeMissingEffectEvidence("agent_run", "unknown", false), "exact_host_destroy_receipt");
+  assert.equal(describeMissingEffectEvidence("external_write", "effect_pending", false), "effect_settlement_receipt");
+});
+
+test("#1624 readCanvasEffectCloseSummary queries blocking and awaiting-usage sets independently with explicit truncation", async () => {
+  const olderAwaitingRows = Array.from({ length: 25 }, (_, i) => ({
+    effect_row_id: `62dc74f4-cd7f-4681-bba2-${String(i + 1).padStart(12, "0")}`,
+    effect_id: `gateway_model_request:tok-1:${i + 1}`,
+    job_id: "c390407b-b7b4-4cf1-a301-046ae4098dbd",
+    job_type: "audit",
+    job_status: "succeeded",
+    attempt_id: "a1000000-0000-4000-8000-000000000001",
+    effect_kind: "gateway_model_request",
+    status: "unknown",
+    replay_policy: "never",
+    ledger_settlement_status: "unknown",
+  }));
+  const newerBlockingRow = {
+    effect_row_id: "72dc74f4-cd7f-4681-bba2-55dab682d652",
+    effect_id: "agent_run:run-2",
+    job_id: "d390407b-b7b4-4cf1-a301-046ae4098dbe",
+    job_type: "audit",
+    job_status: "failed",
+    attempt_id: "a1000000-0000-4000-8000-000000000002",
+    effect_kind: "agent_run",
+    status: "unknown",
+    replay_policy: "never",
+    ledger_settlement_status: null,
+  };
+  const mainQueries: string[] = [];
+  const fakeTx = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+    const sqlText = strings.join(" ");
+    if (sqlText.includes("FROM job_attempt_effects")) {
+      mainQueries.push(sqlText);
+      const probeLimit = Number(values[values.length - 1]);
+      if (sqlText.includes("AND NOT")) {
+        return Promise.resolve([newerBlockingRow].slice(0, probeLimit));
+      }
+      return Promise.resolve(olderAwaitingRows.slice(0, probeLimit));
+    }
+    return { sqlText };
+  }) as never;
+
+  const summary = await readCanvasEffectCloseSummary(fakeTx, "canvas-1", { limit: 20 });
+  assert.equal(mainQueries.length, 2, "must execute two independent bounded queries so awaiting usage cannot crowd out blocking effects");
+  assert.equal(summary.usage_awaiting_verification.length, 20);
+  assert.equal(summary.usage_awaiting_verification_truncated, true);
+  assert.equal(summary.usage_awaiting_verification[0]?.status, "unknown");
+  assert.equal(summary.usage_awaiting_verification[0]?.replay_policy, "never");
+  assert.equal(summary.usage_awaiting_verification[0]?.missing_evidence, "job_usage_ledger_settled");
+  assert.equal(summary.usage_awaiting_verification[0]?.owner_role, "platform_administrator");
+  assert.equal(summary.usage_awaiting_verification[0]?.settlement_path, null);
+
+  assert.equal(summary.blocking_effects.length, 1);
+  assert.equal(summary.blocking_effects_truncated, false);
+  assert.equal(summary.blocking_effects[0]?.effect_row_id, "72dc74f4-cd7f-4681-bba2-55dab682d652");
+  assert.equal(summary.blocking_effects[0]?.missing_evidence, "exact_host_destroy_receipt");
+  assert.equal(summary.blocking_effects[0]?.owner_role, "admin");
+  assert.equal(
+    summary.blocking_effects[0]?.settlement_path,
+    "/jobs/d390407b-b7b4-4cf1-a301-046ae4098dbe/effects/72dc74f4-cd7f-4681-bba2-55dab682d652/settlement",
+  );
 });

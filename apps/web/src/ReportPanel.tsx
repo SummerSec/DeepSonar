@@ -6,6 +6,7 @@ import { MarkdownView } from "./MarkdownView";
 import { CitationChip } from "./components/interactions/CitationChip";
 import { ScrollSpyToc } from "./components/interactions/ScrollSpyToc";
 import { ReportPanelAsyncGuard, resetReportPanelState, taskReportAvailabilityLabel } from "./report-panel-state";
+import { EffectReconciliationView } from "./components/EffectReconciliationView";
 import { resolveSelectedTaskReport } from "./report-views";
 import { SEVERITY_COLOR } from "./semantics";
 import { SearchableSelect } from "./SearchableSelect";
@@ -206,6 +207,17 @@ export function ReportPanel({
                   </li>
                 ))}
               </ul>
+            </div>
+          )}
+          {((missing.blocking_effects?.length ?? 0) > 0 || (missing.usage_awaiting_verification?.length ?? 0) > 0) && (
+            <div className="mt-5">
+              <EffectReconciliationView
+                blockingEffects={missing.blocking_effects ?? []}
+                blockingEffectsTruncated={missing.blocking_effects_truncated === true}
+                usageAwaitingVerification={missing.usage_awaiting_verification ?? []}
+                usageAwaitingVerificationTruncated={missing.usage_awaiting_verification_truncated === true}
+                showJobMeta
+              />
             </div>
           )}
         </div>

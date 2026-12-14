@@ -45,6 +45,7 @@ import { recoverCancelledDerivedJob } from "./recovery.js";
 import { projectJobProviderFields, projectJobSnapshot } from "../credential/projection.js";
 import { projectContextDiagnostics } from "../context/index.js";
 import { readProvisionFailureEvidence } from "../../provision-failure-evidence.js";
+import { describeMissingEffectEvidence, gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { readRuntimeProcessEvidence } from "../../runtime-process-evidence.js";
 import {
   JOB_NOT_CANCELLABLE,
@@ -573,10 +574,19 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
                  snapshot_identity_json, state_json, sandbox_id, session_id, outcome_json, error,
                  started_at, finished_at, created_at, updated_at
             FROM job_attempts WHERE job_id = ${id} ORDER BY attempt_no DESC`,
-      sql`SELECT id, attempt_id, effect_id, effect_kind, step, replay_policy, status,
-                 resource_identity_json, intent_json, settlement_json, evidence_ref, error,
-                 created_at, effect_started_at, settled_at, updated_at
-            FROM job_attempt_effects WHERE job_id = ${id} ORDER BY step, created_at`,
+      sql`SELECT e.id, e.attempt_id, e.effect_id, e.effect_kind, e.step, e.replay_policy, e.status,
+                 e.resource_identity_json, e.intent_json, e.settlement_json, e.evidence_ref, e.error,
+                 e.created_at, e.effect_started_at, e.settled_at, e.updated_at,
+                 l.settlement_status AS ledger_settlement_status,
+                 ${gatewayUsageAwaitingVerification(sql)} AS usage_awaiting_verification
+            FROM job_attempt_effects e
+            LEFT JOIN job_usage_ledger l
+              ON l.attempt_id = e.attempt_id
+             AND l.effect_id = e.effect_id
+             AND l.job_id = e.job_id
+             AND l.project_id = ${String(job.project_id)}
+           WHERE e.job_id = ${id}
+           ORDER BY e.step, e.created_at`,
       sql`SELECT id, source_job_id, source_node_id, target_job_id, attempt_id, effect_id,
                  source_node_type, target_role, target_role_kind, attempt, delivery_status,
                  title, preview, payload_sha256, payload_chars, error, planned_at, delivered_at,
@@ -636,6 +646,34 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
     // 没有任何按次证据能把 rerun 审计绑到某一次失败（audit 只记 Job 级状态），
     // 所以不做时间窗猜测：之后还有 Attempt 但无按次证据时如实留 unknown。
     const failedAttemptStatuses = new Set(["failed", "timeout", "cancelled", "orphan", "interrupted", "unknown"]);
+    const blockingEffects: Array<Record<string, unknown>> = [];
+    const usageAwaitingVerification: Array<Record<string, unknown>> = [];
+    for (const effect of effects) {
+      const effectStatus = String(effect.status);
+      if (effectStatus !== "unknown" && effectStatus !== "effect_pending") continue;
+      const awaitingUsage = effect.usage_awaiting_verification === true;
+      const effectRowId = String(effect.id);
+      const item = {
+        effect_row_id: effectRowId,
+        effect_id: String(effect.effect_id),
+        job_id: String(job.id),
+        job_type: String(job.type),
+        job_status: String(job.status),
+        attempt_id: String(effect.attempt_id),
+        effect_kind: String(effect.effect_kind),
+        status: effectStatus,
+        replay_policy: String(effect.replay_policy),
+        ledger_settlement_status: effect.ledger_settlement_status === null || effect.ledger_settlement_status === undefined
+          ? null
+          : String(effect.ledger_settlement_status),
+        missing_evidence: describeMissingEffectEvidence(String(effect.effect_kind), effectStatus, awaitingUsage),
+        owner_role: awaitingUsage ? "platform_administrator" : "admin",
+        diagnostics_path: `/jobs/${String(job.id)}/recovery-diagnostics`,
+        settlement_path: awaitingUsage ? null : `/jobs/${String(job.id)}/effects/${effectRowId}/settlement`,
+      };
+      if (awaitingUsage) usageAwaitingVerification.push(item);
+      else blockingEffects.push(item);
+    }
     return {
       query_plane: "current",
       provenance: jobProvenance(String(job.status), job.payload_json),
@@ -653,6 +691,10 @@ export function registerJobControlRoutes(app: FastifyInstance): void {
       provision_diagnostics: provisionDiagnostics,
       process_diagnostics: await readRuntimeProcessEvidence(sql, String(job.id), String(job.project_id)),
       effects,
+      effect_reconciliation: {
+        blocking_effects: blockingEffects,
+        usage_awaiting_verification: usageAwaitingVerification,
+      },
       broadcasts,
       usage,
       missing_modules: missingModules,

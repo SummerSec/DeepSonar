@@ -23,8 +23,8 @@ import {
 import { recordJobSharedAssets } from "./domains/shared-assets/index.js";
 import { freezeAgentSnapshotNetworkPolicy } from "./domains/role-runtime-snapshot/index.js";
 import { runFindingResearchBestEffort } from "./domains/finding-research/index.js";
-import { careSeverityMeta, evaluateAnalysisCompleteGate } from "./verify.js";
-import type { FindingStatusProblem } from "./verify.js";
+import { careSeverityMeta, evaluateAnalysisCompleteGate, type FindingStatusProblem } from "./verify.js";
+import { readCanvasEffectCloseSummary, type CanvasEffectVisibilityItem } from "./domains/hub-orchestration/close-gate.js";
 import { planTaskReportVersion } from "./task-report-version.js";
 import {
   planTaskReportFailureRecovery,
@@ -1250,11 +1250,13 @@ export async function maybeDispatchReport(
   if (!gate.ok) {
     const planBlocker=gate.blockers.find(reason=>reason.startsWith('plan_'));
     if(planBlocker) return {dispatched:false,reason:planBlocker,problems:gate.problems};
-    // active_work：保持 analysis_complete，等当前 Job 终态后再派（不 bounce）
-    if (gate.blockers.includes("active_work")) {
-      return { dispatched: false, reason: "active_work", problems: gate.problems };
+    // active_work / active_attempt / unsettled_effect：保持 analysis_complete，不误回弹 Hub（#1624）
+    if (gate.blockers.includes("active_work") || gate.blockers.includes("active_attempt")) {
+      return { dispatched: false, reason: gate.blockers.includes("active_work") ? "active_work" : "active_attempt", problems: gate.problems };
     }
-    // 空图：不回弹空转
+    if (gate.blockers.includes("unsettled_effect")) {
+      return { dispatched: false, reason: "unsettled_effect", problems: gate.problems };
+    }
     if (gate.blockers.includes("no_role_work")) {
       return { dispatched: false, reason: "no_role_work", problems: gate.problems };
     }
@@ -1772,22 +1774,12 @@ export async function listTaskReports(canvasId: string) {
 }
 
 export type TaskReportAvailabilityReason =
-  | "canvas_not_found"
-  | "root_not_found"
-  | "root_not_ready"
-  | "active_work"
-  | "no_role_work"
-  | "plan_not_ready"
-  | "findings_not_converged"
-  | "report_not_dispatched"
-  | "report_failed";
+  | "canvas_not_found" | "root_not_found" | "root_not_ready" | "active_work"
+  | "unsettled_effect" | "no_role_work" | "plan_not_ready"
+  | "findings_not_converged" | "report_not_dispatched" | "report_failed";
 
 export interface TaskReportBlockingFinding {
-  finding_id: string;
-  title: string;
-  severity: string | null;
-  verify_status: string;
-  issue: string;
+  finding_id: string; title: string; severity: string | null; verify_status: string; issue: string;
 }
 
 export interface TaskReportAvailability {
@@ -1796,6 +1788,10 @@ export interface TaskReportAvailability {
   min_verify_severity: string | null;
   blockers: string[];
   blocking_findings: TaskReportBlockingFinding[];
+  blocking_effects: CanvasEffectVisibilityItem[];
+  blocking_effects_truncated: boolean;
+  usage_awaiting_verification: CanvasEffectVisibilityItem[];
+  usage_awaiting_verification_truncated: boolean;
 }
 
 /** 将完成门结果转换成报告面板可直接展示的服务端状态。 */
@@ -1805,45 +1801,45 @@ export function classifyTaskReportAvailability(input: {
   minVerifySeverity: string | null;
   blockers: string[];
   problems: FindingStatusProblem[];
+  blockingEffects?: CanvasEffectVisibilityItem[];
+  blockingEffectsTruncated?: boolean;
+  usageAwaitingVerification?: CanvasEffectVisibilityItem[];
+  usageAwaitingVerificationTruncated?: boolean;
 }): TaskReportAvailability {
   let reason: TaskReportAvailabilityReason = "report_not_dispatched";
   if (input.canvasExists === false) reason = "canvas_not_found";
   else if (input.rootStatus === null) reason = "root_not_found";
-  else if (![
-    "analysis_complete",
-    "reporting",
-    "succeeded",
-    ROOT_STATUS_REPORT_FAILED,
-  ].includes(input.rootStatus)) reason = "root_not_ready";
-  else if (input.rootStatus === ROOT_STATUS_REPORT_FAILED) reason = "report_failed";
-  else if (input.blockers.includes("active_work")) reason = "active_work";
+  else if (!["analysis_complete", "reporting", "succeeded", ROOT_STATUS_REPORT_FAILED].includes(input.rootStatus)) {
+    reason = "root_not_ready";
+  } else if (input.rootStatus === ROOT_STATUS_REPORT_FAILED) reason = "report_failed";
+  else if (input.blockers.includes("active_work") || input.blockers.includes("active_attempt")) reason = "active_work";
+  else if (input.blockers.includes("unsettled_effect")) reason = "unsettled_effect";
   else if (input.blockers.includes("no_role_work")) reason = "no_role_work";
-  else if (input.blockers.some(reason=>reason.startsWith("plan_"))) reason = "plan_not_ready";
+  else if (input.blockers.some((item) => item.startsWith("plan_"))) reason = "plan_not_ready";
   else if (input.blockers.length > 0) reason = "findings_not_converged";
 
   const seen = new Set<string>();
   const blockingFindings = input.problems
     .filter((problem) => problem.finding_id && problem.in_care_scope)
-    .filter((problem) => {
-      if (seen.has(problem.finding_id)) return false;
-      seen.add(problem.finding_id);
-      return true;
-    })
+    .filter((problem) => { if (seen.has(problem.finding_id)) return false; seen.add(problem.finding_id); return true; })
     .slice(0, 20)
     .map((problem) => ({
-      finding_id: problem.finding_id,
-      title: problem.title,
-      severity: problem.severity || null,
-      verify_status: problem.verify_status,
-      issue: problem.issue,
+      finding_id: problem.finding_id, title: problem.title, severity: problem.severity || null,
+      verify_status: problem.verify_status, issue: problem.issue,
     }));
 
+  const rawBlocking = input.blockingEffects ?? [];
+  const rawAwaiting = input.usageAwaitingVerification ?? [];
   return {
     reason,
     root_status: input.rootStatus,
     min_verify_severity: input.minVerifySeverity,
     blockers: input.blockers.slice(0, 20),
     blocking_findings: blockingFindings,
+    blocking_effects: rawBlocking.slice(0, 20),
+    blocking_effects_truncated: Boolean(input.blockingEffectsTruncated || rawBlocking.length > 20),
+    usage_awaiting_verification: rawAwaiting.slice(0, 20),
+    usage_awaiting_verification_truncated: Boolean(input.usageAwaitingVerificationTruncated || rawAwaiting.length > 20),
   };
 }
 
@@ -1851,34 +1847,26 @@ export function classifyTaskReportAvailability(input: {
 export async function getTaskReportAvailability(canvasId: string): Promise<TaskReportAvailability> {
   const [canvas] = await sql`SELECT id, project_id FROM canvases WHERE id = ${canvasId}`;
   if (!canvas) {
-    return classifyTaskReportAvailability({
-      canvasExists: false,
-      rootStatus: null,
-      minVerifySeverity: null,
-      blockers: [],
-      problems: [],
-    });
+    return classifyTaskReportAvailability({ canvasExists: false, rootStatus: null, minVerifySeverity: null, blockers: [], problems: [] });
   }
-
-  const [root] = await sql`
-    SELECT status FROM canvas_nodes
-    WHERE canvas_id = ${canvasId} AND node_type = 'root' LIMIT 1`;
+  const [root] = await sql`SELECT status FROM canvas_nodes WHERE canvas_id = ${canvasId} AND node_type = 'root' LIMIT 1`;
   if (!root) {
-    return classifyTaskReportAvailability({
-      rootStatus: null,
-      minVerifySeverity: null,
-      blockers: [],
-      problems: [],
-    });
+    return classifyTaskReportAvailability({ rootStatus: null, minVerifySeverity: null, blockers: [], problems: [] });
   }
-
-  const meta = await careSeverityMeta(sql, canvas.project_id as string);
-  const gate = await evaluateAnalysisCompleteGate(sql, canvasId);
+  const [meta, gate, effectSummary] = await Promise.all([
+    careSeverityMeta(sql, canvas.project_id as string),
+    evaluateAnalysisCompleteGate(sql, canvasId),
+    readCanvasEffectCloseSummary(sql, canvasId),
+  ]);
   return classifyTaskReportAvailability({
     rootStatus: String(root.status),
     minVerifySeverity: meta.minVerifySeverity,
     blockers: gate.blockers,
     problems: gate.problems,
+    blockingEffects: effectSummary.blocking_effects,
+    blockingEffectsTruncated: effectSummary.blocking_effects_truncated,
+    usageAwaitingVerification: effectSummary.usage_awaiting_verification,
+    usageAwaitingVerificationTruncated: effectSummary.usage_awaiting_verification_truncated,
   });
 }
 

@@ -6,6 +6,7 @@ import { freezeAgentSnapshotNetworkPolicy } from "../role-runtime-snapshot/index
 import { extractDispatchPrompt } from "../../job-dispatch-prompt.js";
 import { CompletionRecoveryGrant } from "@deepsonar/shared-types";
 import { completionRecoveryCanWake, completionRecoveryVerifyBlocked, recordCompletionRecoveryWake, type CompletionRecoveryState } from "../job-attempt/recovery.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { inc } from "../../metrics.js";
 import { isRetryableDatabaseConflict } from "../../db-conflict-retry.js";
 import {
@@ -815,9 +816,11 @@ export function createHubOrchestrationApplication(
       AND status IN ('pending','claimed','provisioning','running','waiting_human') LIMIT 1`;
     if (existingHub) return false; // Leave this fingerprint unconsumed, including human-wait Hubs.
     const [foreignEffect] = await tx`SELECT e.id FROM job_attempt_effects e JOIN jobs owner ON owner.id=e.job_id
+      LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+        AND l.job_id=e.job_id AND l.project_id=owner.project_id
       WHERE owner.canvas_id=${canvasId} AND owner.project_id=${state.project_id}
       AND NOT (e.job_id=${state.target_job_id} AND e.attempt_id=${state.target_attempt_id})
-      AND (e.status='unknown' OR (e.status='effect_pending' AND NOT (owner.status='running'
+      AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(tx as unknown as typeof sql)}) OR (e.status='effect_pending' AND NOT (owner.status='running'
         AND e.effect_kind IN ('agent_run','agent_resume') AND EXISTS (SELECT 1 FROM job_attempts a
           WHERE a.id=e.attempt_id AND a.job_id=e.job_id AND a.status='active' AND NOT a.cancel_requested)))) LIMIT 1`;
     if (foreignEffect) return false;

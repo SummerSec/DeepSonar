@@ -80,10 +80,18 @@ export function extractFieldPath(error: string | null | undefined): string | nul
   return match?.[1] ?? match?.[0] ?? null;
 }
 
-export function describeUnknownEffect(kind: string | null | undefined): string {
+export function describeUnknownEffect(
+  kind: string | null | undefined,
+  options?: { usageAwaitingVerification?: boolean },
+): string {
   const normalized = (kind ?? "").trim();
   if (normalized === "provision") return "沙箱创建结果未确认，可能残留沙箱，请谨慎确认后再重试";
   if (normalized === "agent_run" || normalized === "agent_resume") return "进程可能已产生影响，请人工判断";
+  if (normalized === "gateway_model_request") {
+    return options?.usageAwaitingVerification
+      ? "模型请求完整用量尚未核实，不阻塞业务完成；原账本保持 unknown 且不得重放"
+      : "模型请求结果未确认，请核对网关账本与效果记录，不得自动重放";
+  }
   return "未决外部效果，请人工判断";
 }
 
@@ -117,7 +125,7 @@ export function projectRepairFeedback(input: {
   status?: string | null;
   error?: string | null;
   stage?: string | null;
-  unknownEffects?: readonly { effect_kind?: string | null; effect_id?: string | null; status?: string | null }[];
+  unknownEffects?: readonly { effect_kind?: string | null; effect_id?: string | null; status?: string | null; usage_awaiting_verification?: boolean }[];
   acceptedEffects?: readonly { effect_kind?: string | null; effect_id?: string | null; status?: string | null }[];
   remainingBudget?: string | null;
   hasEffectLedger?: boolean;
@@ -140,7 +148,9 @@ export function projectRepairFeedback(input: {
     effect_id: effect.effect_id ?? null,
     effect_kind: effect.effect_kind ?? null,
     status: effect.status ?? "unknown",
-    summary: describeUnknownEffect(effect.effect_kind),
+    summary: describeUnknownEffect(effect.effect_kind, {
+      usageAwaitingVerification: effect.usage_awaiting_verification === true,
+    }),
   }));
   return {
     summary: hasUnknownEffects || current?.allowed_actions.includes("reconcile_effects")

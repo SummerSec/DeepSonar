@@ -10,6 +10,12 @@ export type CompletionDiagnosticState =
   | "done_event_persisted"
   | "unknown";
 
+export interface CompletionHostRejectionSummary {
+  operation: string | null;
+  code: string | null;
+  gateBlockers?: readonly string[];
+}
+
 export interface CompletionUnobservedInput {
   jobId: string;
   attemptId: string;
@@ -22,6 +28,8 @@ export interface CompletionUnobservedInput {
   rejectedReceiptEventId?: string | null;
   /** 已核验拒绝回执中的受控错误码（已脱敏）。 */
   rejectionCode?: string | null;
+  /** 结束前最近一次被宿主拒绝的控制操作摘要（已脱敏，不含业务自由文本，#1624）。 */
+  lastHostRejection?: CompletionHostRejectionSummary | null;
 }
 
 export function completionUnobservedMessage(input: CompletionUnobservedInput): string {
@@ -53,6 +61,16 @@ export function completionUnobservedMessage(input: CompletionUnobservedInput): s
   const stateSuffix = state === "no_durable_receipt_observed"
     ? " completion_state=no_durable_receipt_observed（仅表示未观察到持久完成回执，不等于证明从未尝试提交）"
     : "";
-  return `AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交。 ${head}${stateSuffix}。`
-    + "检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。不得更换 key 重放或重置额度。";
+  const hostRejection = input.lastHostRejection;
+  const hostOp = hostRejection?.operation ?? null;
+  const hostCode = hostRejection?.code ?? null;
+  const gateBlockers = (hostRejection?.gateBlockers ?? []).filter((item) => /^[a-z0-9_]{1,48}$/.test(item));
+  const hostRejectionSuffix = hostOp && hostCode
+    ? ` last_host_rejection=${hostOp}:${hostCode}${gateBlockers.length ? ` gate_blockers=${gateBlockers.join(",")}` : ""}`
+    : "";
+  const hostRejectionHint = hostOp && hostCode
+    ? `结束前最后一次宿主拒绝来自 ${hostOp}（${hostCode}${gateBlockers.length ? `，收口门阻塞：${gateBlockers.join(", ")}` : ""}）。`
+    : "";
+  return `AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交。 ${head}${stateSuffix}${hostRejectionSuffix}。`
+    + `${hostRejectionHint}检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。不得更换 key 重放或重置额度。`;
 }

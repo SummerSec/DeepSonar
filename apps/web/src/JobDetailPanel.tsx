@@ -32,6 +32,7 @@ import { canAccessAnyScope } from "./permissions";
 import { SeverityBadge, StatusBadge, formatTime } from "./ui";
 import { AuditTimelineList } from "./components/interactions/AuditTimelineList";
 import { ContextBudgetPanel } from "./components/interactions/ContextBudgetPanel";
+import { EffectReconciliationView, splitJobUnsettledEffects } from "./components/EffectReconciliationView";
 
 /**
  * 运行详情（画布节点 / 运行列表共用）：
@@ -122,9 +123,11 @@ function ContextDiagnosticsView({ diagnostics }: { diagnostics: ContextDiagnosti
   );
 }
 
-function ExecutionLedgerView({ detail }: { detail: JobDetail }) {
+function ExecutionLedgerView({ detail, canAdminSettle = false, onSettled }: {
+  detail: JobDetail; canAdminSettle?: boolean; onSettled?: () => void;
+}) {
   const latestAttempt = detail.attempts[0] ?? null;
-  const unknownEffects = detail.effects.filter((effect) => effect.status === "unknown" || effect.status === "effect_pending");
+  const { blocking_effects, usage_awaiting_verification } = splitJobUnsettledEffects(detail);
   const deliveryCounts = detail.broadcasts.reduce<Record<string, number>>((counts, delivery) => {
     counts[delivery.delivery_status] = (counts[delivery.delivery_status] ?? 0) + 1;
     return counts;
@@ -132,19 +135,16 @@ function ExecutionLedgerView({ detail }: { detail: JobDetail }) {
   if (!latestAttempt && detail.effects.length === 0 && detail.broadcasts.length === 0 && detail.usage.length === 0) {
     return <p className="font-mono text-[12px] text-zinc-600">该运行尚未记录执行账本。</p>;
   }
+  const effectSummary = usage_awaiting_verification.length > 0
+    ? `${detail.effects.length} · 阻塞 ${blocking_effects.length} · 待核实用量 ${usage_awaiting_verification.length}`
+    : `${detail.effects.length} · 未决 ${blocking_effects.length}`;
   return (
     <div className="space-y-3">
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        <ConfigField
-          label="最新 Attempt"
-          value={latestAttempt ? `#${latestAttempt.attempt_no} · ${latestAttempt.status}` : "—"}
-        />
+        <ConfigField label="最新 Attempt" value={latestAttempt ? `#${latestAttempt.attempt_no} · ${latestAttempt.status}` : "—"} />
         <ConfigField label="执行阶段" value={latestAttempt?.phase ?? "—"} />
-        <ConfigField label="外部效果" value={`${detail.effects.length} · 未决 ${unknownEffects.length}`} />
-        <ConfigField
-          label="用量记录"
-          value={detail.usage.length ? `最近 ${detail.usage.length} 条` : "—"}
-        />
+        <ConfigField label="外部效果" value={effectSummary} />
+        <ConfigField label="用量记录" value={detail.usage.length ? `最近 ${detail.usage.length} 条` : "—"} />
       </div>
       <JobUsageLedgerView usage={detail.usage} />
       <div className="font-mono text-[11px] text-zinc-400">
@@ -154,20 +154,7 @@ function ExecutionLedgerView({ detail }: { detail: JobDetail }) {
         <span className="ml-3">failed {deliveryCounts.failed ?? 0}</span>
         <span className="ml-3">unknown {deliveryCounts.unknown ?? 0}</span>
       </div>
-      {unknownEffects.length > 0 && (
-        <div>
-          <div className="mb-1 font-mono text-[10px] text-amber-300">未决或未知效果</div>
-          <ol className="space-y-1 font-mono text-[10px] text-zinc-500">
-            {unknownEffects.slice(0, 5).map((effect) => (
-              <li key={effect.id} className="flex flex-wrap gap-x-2 border-l border-amber-400/30 pl-3">
-                <span className="text-zinc-300">{effect.effect_kind}</span>
-                <span>{effect.status}</span>
-                <span className="break-all">{effect.effect_id}</span>
-              </li>
-            ))}
-          </ol>
-        </div>
-      )}
+      <EffectReconciliationView blockingEffects={blocking_effects} usageAwaitingVerification={usage_awaiting_verification} canAdminSettle={canAdminSettle} onSettled={onSettled} />
     </div>
   );
 }
@@ -204,6 +191,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
   const rerunAction = useJobRerun(jobId);
   const rerunBusy = rerunAction.busy;
   const [terminalAllowed, setTerminalAllowed] = useState(false);
+  const [adminAllowed, setAdminAllowed] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -241,11 +229,17 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
     setEventQuery("");
     setExpandedMessageIds([]);
     setTerminalAllowed(false);
+    setAdminAllowed(false);
     api.credentials().then((list) => alive && setCredentials(list)).catch(() => {});
     api.authMe().then((me) => {
       if (!alive) return;
       setTerminalAllowed(canAccessAnyScope(me, ["jobs:control"]));
-    }).catch(() => alive && setTerminalAllowed(false));
+      setAdminAllowed(canAccessAnyScope(me, ["admin"]));
+    }).catch(() => {
+      if (!alive) return;
+      setTerminalAllowed(false);
+      setAdminAllowed(false);
+    });
 
     let wasActive = false;
     const appendStreamPage = (s: { items: Array<Record<string, unknown>>; next_cursor: string | null; has_more: boolean; truncated?: boolean; gap?: boolean; visibility?: "local" | "unavailable"; unpersisted?: boolean }) => {
@@ -883,7 +877,13 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
                 <div className="mb-2 font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-500">
                   执行账本
                 </div>
-                <ExecutionLedgerView detail={detail} />
+                <ExecutionLedgerView
+                  detail={detail}
+                  canAdminSettle={adminAllowed}
+                  onSettled={() => {
+                    void api.job(jobId).then((next) => setDetail(next)).catch(() => {});
+                  }}
+                />
                 <DeviceBindingView binding={detail.device_binding} />
                 <RuntimeProcessEvidenceView rows={detail.process_diagnostics} />
               </section>

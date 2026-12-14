@@ -149,10 +149,11 @@ test("运行详情把错误投影为 RepairFeedback，未知效果不提供无�
   assert.match(panel, /RESUMABLE\.has\(detail\.job\.status\) && allowJobRetry/);
 });
 
-test("运行详情展示 Attempt、外部效果、投递和用量摘要", () => {
+test("运行详情展示 Attempt、外部效果、投递和用量摘要，并分列阻塞效果与待核实用量", () => {
   assert.match(panel, /执行账本/);
   assert.match(panel, /latestAttempt/);
-  assert.match(panel, /unknownEffects/);
+  assert.match(panel, /splitJobUnsettledEffects/);
+  assert.match(panel, /<EffectReconciliationView/);
   assert.match(panel, /deliveryCounts/);
   assert.match(panel, /<JobUsageLedgerView usage=\{detail\.usage\}/);
   const ledger = readFileSync(new URL("./UsageLedgerBoard.tsx", import.meta.url), "utf8");
@@ -160,6 +161,16 @@ test("运行详情展示 Attempt、外部效果、投递和用量摘要", () => 
   assert.match(ledger, /output_tokens/);
   assert.match(ledger, /total_tokens/);
   assert.match(panel, /gatewayUsage=\{detail\.usage\}/);
+  const recon = readFileSync(new URL("./components/EffectReconciliationView.tsx", import.meta.url), "utf8");
+  assert.match(recon, /阻塞收口的未决外部效果/);
+  assert.match(recon, /待核实用量的网关请求（.*不阻塞业务收口/);
+  assert.match(recon, /管理员单条见证结清/);
+  assert.match(recon, /SearchableSelect/);
+  assert.doesNotMatch(recon, /<select[\s>]/);
+  const reportPanel = readFileSync(new URL("./ReportPanel.tsx", import.meta.url), "utf8");
+  assert.match(reportPanel, /<EffectReconciliationView/);
+  assert.match(reportPanel, /missing\.blocking_effects/);
+  assert.match(reportPanel, /missing\.usage_awaiting_verification/);
 });
 
 test("全屏详情抽屉通过 Portal 挂到 document.body，元数据格不复用带阴影的 theme-drawer", () => {
