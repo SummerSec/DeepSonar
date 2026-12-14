@@ -2,6 +2,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router-dom";
+import { actionCardTone, priorityChipTone, TaskActionCard } from "./TaskActionCard.js";
+import {
+  cognitionChipTone,
+  decisionChipTone,
+  deliveryChipTone,
+  executionChipTone,
+  TaskWorkbenchHeader,
+} from "./TaskWorkbenchHeader.js";
 
 test("task canvas decision overview passes report version and last-updated inputs", () => {
   const page = readFileSync(path.resolve(import.meta.dirname, "../pages/TaskCanvasPage.tsx"), "utf8");
@@ -124,4 +135,212 @@ test("target_json.intent 嵌套对象在顶部范围条中可读展示，不泄�
     }),
     [["目标环境", "openharmony 16.0"], ["repo", "org/app"]],
   );
+});
+
+test("TaskWorkbenchHeader 与 TaskActionCard 按状态与优先级区分语义色调，且 Finding 协议降权", () => {
+  assert.equal(executionChipTone("running"), "running");
+  assert.equal(executionChipTone("paused"), "warn");
+  assert.equal(executionChipTone("failed"), "danger");
+  assert.equal(executionChipTone("completed"), "success");
+  assert.equal(executionChipTone("idle"), "neutral");
+
+  assert.equal(cognitionChipTone("needs_human"), "warn");
+  assert.equal(cognitionChipTone("conflict"), "danger");
+  assert.equal(cognitionChipTone("supported"), "success");
+  assert.equal(cognitionChipTone("unknown"), "neutral");
+
+  assert.equal(deliveryChipTone("delivered"), "success");
+  assert.equal(deliveryChipTone("stale"), "warn");
+  assert.equal(deliveryChipTone("draft"), "running");
+  assert.equal(deliveryChipTone("none"), "neutral");
+
+  assert.equal(decisionChipTone("自驱中", true), "running");
+  assert.equal(decisionChipTone("Hub 已暂停", true), "warn");
+  assert.equal(decisionChipTone("自驱中", false), "neutral");
+
+  const headerHtml = renderToStaticMarkup(
+    createElement(
+      MemoryRouter,
+      null,
+      createElement(TaskWorkbenchHeader, {
+        projectId: "proj-1",
+        title: "定向验证任务",
+        outcome: {
+          objective: "目标",
+          lifecycle: "running",
+          lifecycle_reason: "进行中",
+          confirmed_count: 2,
+          pending_verification_count: 0,
+          needs_human_count: 1,
+          needs_human_fact_count: 1,
+          conflict_count: 0,
+          covered_scope: [],
+          uncovered_scope: [],
+          current_report_version: null,
+          current_report_status: null,
+          report_stale: false,
+          last_updated_at: "2026-12-14T10:00:00Z",
+        },
+        statusLines: {
+          execution: { status: "running", label: "进行中" },
+          cognition: { status: "needs_human", label: "待人工" },
+          delivery: { status: "none", label: "未生成" },
+        },
+        findingProtocol: {
+          profile_id: "security.vulnerability",
+          display_name: "安全漏洞 · CVSS 3.1",
+          allowed_profiles: ["security.vulnerability"],
+          source: "global",
+        } as never,
+        decisionLabel: "自驱中",
+        startExecValue: "1 小时前",
+        lifecycleActive: true,
+        executionElapsed: "1 小时",
+        endValue: "进行中",
+        onOpenStat: () => {},
+        onOpenReport: () => {},
+      }),
+    ),
+  );
+  assert.match(headerHtml, /data-tone="running"[^>]*>.*执行.*进行中/);
+  assert.match(headerHtml, /data-tone="warn"[^>]*>.*认知.*待人工/);
+  assert.match(headerHtml, /ds-protocol-chip/);
+  assert.match(headerHtml, /<button[^>]*data-tone="success"[^>]*>.*已确认.*2/);
+  assert.match(headerHtml, /<button[^>]*data-tone="warn"[^>]*>.*待人工.*1/);
+
+  const collapsedHeaderHtml = renderToStaticMarkup(
+    createElement(
+      MemoryRouter,
+      null,
+      createElement(TaskWorkbenchHeader, {
+        projectId: "proj-1",
+        title: "定向验证任务",
+        outcome: {
+          objective: "目标",
+          lifecycle: "running",
+          lifecycle_reason: "进行中",
+          confirmed_count: 2,
+          pending_verification_count: 0,
+          needs_human_count: 1,
+          needs_human_fact_count: 1,
+          conflict_count: 0,
+          covered_scope: [],
+          uncovered_scope: [],
+          current_report_version: null,
+          current_report_status: null,
+          report_stale: false,
+          last_updated_at: "2026-12-14T10:00:00Z",
+        },
+        statusLines: {
+          execution: { status: "running", label: "进行中" },
+          cognition: { status: "needs_human", label: "待人工" },
+          delivery: { status: "none", label: "未生成" },
+        },
+        findingProtocol: {
+          profile_id: "security.vulnerability",
+          display_name: "安全漏洞 · CVSS 3.1",
+          allowed_profiles: ["security.vulnerability"],
+          source: "global",
+        } as never,
+        decisionLabel: "自驱中",
+        startExecValue: "1 小时前",
+        lifecycleActive: true,
+        executionElapsed: "1 小时",
+        endValue: "进行中",
+        collapsed: true,
+        onToggleCollapsed: () => {},
+        onOpenStat: () => {},
+        onOpenReport: () => {},
+      }),
+    ),
+  );
+  assert.match(collapsedHeaderHtml, /is-collapsed/);
+  assert.match(collapsedHeaderHtml, /aria-expanded="false"/);
+  assert.match(collapsedHeaderHtml, /展开/);
+  assert.match(collapsedHeaderHtml, /待人工.*1/);
+  assert.doesNotMatch(collapsedHeaderHtml, /Finding 协议/);
+
+  assert.equal(actionCardTone("human_decision"), "warn");
+  assert.equal(actionCardTone("platform_blocker"), "danger");
+  assert.equal(priorityChipTone("critical"), "danger");
+  assert.equal(priorityChipTone("high"), "warn");
+
+  const cardHtml = renderToStaticMarkup(
+    createElement(TaskActionCard, {
+      action: {
+        id: "act-1",
+        kind: "human_decision",
+        title: "等待人工确认测试账号",
+        reason: "缺少账号",
+        impact: "阻塞验证",
+        evidence_refs: ["job:12345678-aaaa"],
+        recommended_action: "reply_to_agent",
+        reversible: true,
+        next_state: "running",
+        priority: "high",
+      },
+      onOpen: () => {},
+    }),
+  );
+  assert.match(cardHtml, /data-tone="warn"/);
+  assert.match(cardHtml, /data-variant="warn"[^>]*>.*去回复/);
+});
+
+test("TaskOverview 在待处理超 6 项时提供展开全部入口，并以自适应多列无外框网格渲染", async () => {
+  const { TaskOverview } = await import("./TaskOverview.js");
+  const actions = Array.from({ length: 8 }, (_, idx) => ({
+    id: `act-${idx + 1}`,
+    kind: idx === 0 ? ("human_decision" as const) : ("model_repair" as const),
+    title: `待处理事项 ${idx + 1}`,
+    reason: "原因",
+    impact: "影响",
+    evidence_refs: [],
+    recommended_action: idx === 0 ? ("reply_to_agent" as const) : ("inspect" as const),
+    reversible: true,
+    next_state: "running",
+    priority: idx === 0 ? ("high" as const) : ("normal" as const),
+  }));
+  const html = renderToStaticMarkup(
+    createElement(TaskOverview, {
+      outcome: {
+        objective: "验证总览人类关注层级",
+        lifecycle: "running",
+        lifecycle_reason: "进行中",
+        confirmed_count: 1,
+        pending_verification_count: 1,
+        needs_human_count: 2,
+        needs_human_fact_count: 1,
+        conflict_count: 0,
+        covered_scope: [],
+        uncovered_scope: ["待复核导出路由"],
+        current_report_version: 1,
+        current_report_status: "succeeded",
+        report_stale: true,
+        last_updated_at: "2026-12-14T10:00:00Z",
+      },
+      actions,
+      trace: [],
+      confirmedFindings: [
+        {
+          id: "f-1",
+          title: "已确认权限边界问题",
+          severity: "high",
+          profile: "security.vulnerability",
+          location: "routes/export.ts:42",
+        } as never,
+      ],
+      onOpenStat: () => {},
+      onOpenView: () => {},
+      onOpenFinding: () => {},
+      onOpenAction: () => {},
+    }),
+  );
+  assert.match(html, /1 项需你判断/);
+  assert.match(html, /ds-action-grid/);
+  assert.match(html, /展开其余 2 项/);
+  assert.match(html, /1 条已确认/);
+  assert.match(html, /task-overview-item is-confirmed/);
+  assert.match(html, /1 项缺口/);
+  assert.match(html, /已过时/);
+  assert.match(html, /task-overview-stat-value is-warn/);
 });

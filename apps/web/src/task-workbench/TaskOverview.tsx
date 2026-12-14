@@ -1,6 +1,7 @@
 import { ArrowRight, CaretDown, CheckCircle, WarningCircle } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { FindingSummary } from "../api";
+import { ActionButton, SemanticChip, type SemanticTone } from "../components/interactions/ActionPrimitives";
 import { SeverityBadge, relativeTime } from "../ui";
 import { TaskActionCard } from "./TaskActionCard";
 import type { TaskWorkbenchView } from "./task-workbench-tabs";
@@ -89,6 +90,18 @@ function reportSummaryText(outcome: TaskOutcomeSummary): { heading: string; deta
   };
 }
 
+function reportStatusBadge(outcome: TaskOutcomeSummary): { label: string; tone: SemanticTone } {
+  if (outcome.current_report_version == null) return { label: "未生成", tone: "neutral" };
+  const status = (outcome.current_report_status ?? "").toLowerCase();
+  if (status === "failed") return { label: "生成失败", tone: "danger" };
+  if (status === "pending" || status === "generating" || status === "running") return { label: "生成中", tone: "running" };
+  if (status && status !== "succeeded") return { label: traceStatusLabel(status), tone: "warn" };
+  if (outcome.report_stale) return { label: "已过时", tone: "warn" };
+  return { label: "已同步", tone: "success" };
+}
+
+const DEFAULT_VISIBLE_ACTIONS = 6;
+
 export function TaskOverview({
   outcome,
   actions,
@@ -110,11 +123,16 @@ export function TaskOverview({
 }) {
   const [goalExpanded, setGoalExpanded] = useState(false);
   const [goalTruncated, setGoalTruncated] = useState(false);
+  const [showAllActions, setShowAllActions] = useState(false);
   const goalRef = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
     setGoalExpanded(false);
   }, [outcome.objective]);
+
+  useEffect(() => {
+    if (actions.length <= DEFAULT_VISIBLE_ACTIONS) setShowAllActions(false);
+  }, [actions.length]);
 
   // Goal 常是整段 markdown（取证步骤 / 包名 / 渠道…），默认只留 1 行。是否被截断用实测
   // 判定（任何屏宽都准确），并随容器宽度变化复测；展开态不再复测，否则 scrollHeight 等于
@@ -137,6 +155,9 @@ export function TaskOverview({
     (item): item is TaskTraceEntry & { kind: Exclude<TaskTraceEntry["kind"], "intent"> } => item.kind !== "intent",
   );
   const reportCopy = reportSummaryText(outcome);
+  const reportBadge = reportStatusBadge(outcome);
+  const humanActionCount = actions.filter((item) => item.kind === "human_decision").length;
+  const blockerActionCount = actions.filter((item) => item.kind === "platform_blocker" || item.kind === "unknown_effect").length;
   const gapItems: string[] = [...outcome.uncovered_scope.slice(0, 8)];
   if (outcome.uncovered_scope.length === 0 && outcome.pending_verification_count > 0) {
     gapItems.push(`${outcome.pending_verification_count} 条发现仍在等待验证证据`);
@@ -175,13 +196,26 @@ export function TaskOverview({
 
         <OverviewBlock
           title={actions.length > 0 ? `当前需要处理（${actions.length}）` : "当前状态"}
+          badge={actions.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {humanActionCount > 0 && (
+                <SemanticChip tone="warn" dot live compact value={`${humanActionCount} 项需你判断`} />
+              )}
+              {blockerActionCount > 0 && (
+                <SemanticChip tone="danger" dot compact value={`${blockerActionCount} 项阻塞/异常`} />
+              )}
+              {humanActionCount === 0 && blockerActionCount === 0 && (
+                <SemanticChip tone="running" dot compact value={`${actions.length} 项待处理`} />
+              )}
+            </div>
+          ) : null}
           action={
             actions.length > 0 && onOpenView ? (
               <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>
             ) : null
           }
           compact={actions.length === 0}
-          className={actions.length > 0 ? "is-attention" : undefined}
+          frameless={actions.length > 0}
         >
           {actions.length === 0 ? (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] leading-5">
@@ -192,16 +226,37 @@ export function TaskOverview({
               {onOpenView && <ViewLink onClick={() => onOpenView("jobs")}>查看任务运行</ViewLink>}
             </div>
           ) : (
-            <div className="grid gap-3 lg:grid-cols-2">
-              {actions.slice(0, 4).map((action) => (
-                <TaskActionCard key={action.id} action={action} onOpen={onOpenAction} />
-              ))}
-            </div>
-          )}
-          {actions.length > 4 && (
-            <p className="mt-3 text-[11px] text-[var(--text-muted)]">
-              按优先级显示前 4 项，共 {actions.length} 项待处理。
-            </p>
+            <>
+              <div
+                className={`ds-action-grid${
+                  (showAllActions ? actions.length : Math.min(actions.length, DEFAULT_VISIBLE_ACTIONS)) === 2
+                  || (showAllActions ? actions.length : Math.min(actions.length, DEFAULT_VISIBLE_ACTIONS)) === 4
+                    ? " is-pair-grid"
+                    : ""
+                }`}
+              >
+                {(showAllActions ? actions : actions.slice(0, DEFAULT_VISIBLE_ACTIONS)).map((action) => (
+                  <TaskActionCard key={action.id} action={action} onOpen={onOpenAction} />
+                ))}
+              </div>
+              {actions.length > DEFAULT_VISIBLE_ACTIONS && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {showAllActions
+                      ? `已按优先级展示全部 ${actions.length} 项待处理。`
+                      : `按优先级显示前 ${DEFAULT_VISIBLE_ACTIONS} 项，另有 ${actions.length - DEFAULT_VISIBLE_ACTIONS} 项待处理。`}
+                  </span>
+                  <ActionButton
+                    variant="warn"
+                    size="xs"
+                    aria-expanded={showAllActions}
+                    onClick={() => setShowAllActions((v) => !v)}
+                  >
+                    {showAllActions ? "收起其余事项" : `展开其余 ${actions.length - DEFAULT_VISIBLE_ACTIONS} 项`}
+                  </ActionButton>
+                </div>
+              )}
+            </>
           )}
         </OverviewBlock>
 
@@ -239,6 +294,9 @@ export function TaskOverview({
         <div className="grid gap-4 lg:grid-cols-2">
           <OverviewBlock
             title="得到了什么"
+            badge={confirmedFindings.length > 0 ? (
+              <SemanticChip tone="success" dot compact value={`${confirmedFindings.length} 条已确认`} />
+            ) : null}
             action={onOpenView ? <ViewLink onClick={() => onOpenView("findings")}>全部发现</ViewLink> : null}
           >
             {confirmedFindings.length === 0 ? (
@@ -249,19 +307,22 @@ export function TaskOverview({
                 </p>
               </div>
             ) : (
-              <ul className="flex flex-col gap-2">
+              <ul className="ds-overview-list">
                 {confirmedFindings.slice(0, 8).map((finding) => (
                   <li key={finding.id}>
                     <button
                       type="button"
                       onClick={() => onOpenFinding?.(finding.id)}
-                      className="task-overview-item w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                      className="task-overview-item is-confirmed is-flat w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <span className="min-w-0 flex-1 break-words text-[13px] font-medium leading-5 text-[var(--text-strong)]">
                           {finding.title}
                         </span>
-                        {finding.severity && <SeverityBadge severity={finding.severity} />}
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <SemanticChip tone="success" dot compact value="已确认" />
+                          {finding.severity && <SeverityBadge severity={finding.severity} />}
+                        </div>
                       </div>
                       <div className="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
                         {[finding.profile, finding.location].filter(Boolean).join(" · ") || finding.id.slice(0, 8)}
@@ -275,6 +336,14 @@ export function TaskOverview({
 
           <OverviewBlock
             title="还缺什么"
+            badge={gapItems.length > 0 ? (
+              <SemanticChip
+                tone={outcome.conflict_count > 0 ? "danger" : "warn"}
+                dot
+                compact
+                value={`${gapItems.length} 项缺口`}
+              />
+            ) : null}
             action={
               gapItems.length > 0 && onOpenView ? (
                 <ViewLink onClick={() => onOpenView("facts")}>查看事实证据</ViewLink>
@@ -289,9 +358,9 @@ export function TaskOverview({
                 </p>
               </div>
             ) : (
-              <ul className="flex flex-col gap-2 text-[13px] leading-6 text-[var(--text)]">
+              <ul className="ds-overview-list text-[13px] leading-6 text-[var(--text)]">
                 {gapItems.map((item) => (
-                  <li key={item} className="task-overview-gap-item">
+                  <li key={item} className="task-overview-gap-item is-flat">
                     <WarningCircle size={14} className="mt-1 shrink-0 text-[var(--badge-warn)]" />
                     <span className="min-w-0 flex-1 break-words">{item}</span>
                   </li>
@@ -308,11 +377,11 @@ export function TaskOverview({
 
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(17rem,0.85fr)]">
           <OverviewBlock title="任务阶段" description="阶段状态汇总，不代表逐条运行事件。">
-            <ol className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+            <ol className="ds-overview-stage-grid grid gap-x-5 gap-y-0 sm:grid-cols-2 xl:grid-cols-3">
               {stages.map((item, index) => {
                 const tone = traceStatusTone(item.status);
                 return (
-                  <li key={item.id} className="task-overview-stage min-w-0">
+                  <li key={item.id} className="task-overview-stage is-flat min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
                         <span className="task-overview-stage-index font-mono">{String(index + 1).padStart(2, "0")}</span>
@@ -332,6 +401,7 @@ export function TaskOverview({
 
           <OverviewBlock
             title="报告"
+            badge={<SemanticChip tone={reportBadge.tone} dot={reportBadge.tone !== "neutral"} compact value={reportBadge.label} />}
             action={onOpenView ? <ViewLink onClick={() => onOpenView("report")}>打开报告</ViewLink> : null}
           >
             <div className="flex flex-col gap-2">
@@ -366,20 +436,29 @@ function OverviewStat({
   onClick?: () => void;
 }) {
   const valueClass = typeof value === "number"
-    ? "mt-1.5 font-mono text-[24px] font-semibold leading-none tracking-[-0.03em] text-[var(--text-strong)]"
+    ? `task-overview-stat-value is-${tone} mt-1.5 font-mono text-[24px] font-semibold leading-none tracking-[-0.03em]`
     : "mt-1.5 font-mono text-[15px] font-medium leading-6 text-[var(--text-muted)]";
+  const pulseDot = tone === "warn" || tone === "crit";
   const inner = (
     <>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-[var(--text-muted)]">{label}</span>
-        <span className={`task-overview-stat-dot is-${tone}`} aria-hidden="true" />
+        <span
+          className={`task-overview-stat-dot is-${tone}${pulseDot ? " deepsonar-live-dot" : ""}`}
+          aria-hidden="true"
+        />
       </div>
       <div className={valueClass}>
         {value}
       </div>
       <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
         <span className="truncate" title={hint}>{hint}</span>
-        {onClick && <ArrowRight size={11} className="task-overview-stat-arrow shrink-0" />}
+        {onClick && (
+          <span className="task-overview-stat-cta inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium">
+            {tone === "warn" ? "去处理" : "查看"}
+            <ArrowRight size={11} className="task-overview-stat-arrow shrink-0" />
+          </span>
+        )}
       </div>
     </>
   );
@@ -399,26 +478,37 @@ function OverviewStat({
 
 function OverviewBlock({
   title,
+  badge,
   description,
   action,
   compact = false,
+  frameless = false,
   className,
   children,
 }: {
   title: string;
+  badge?: ReactNode;
   description?: string;
   action?: ReactNode;
   compact?: boolean;
+  frameless?: boolean;
   className?: string;
   children: ReactNode;
 }) {
   return (
     <section
-      className={`task-overview-card${compact ? " is-compact" : ""}${className ? ` ${className}` : ""}`}
+      className={
+        frameless
+          ? `task-overview-section${className ? ` ${className}` : ""}`
+          : `task-overview-card${compact ? " is-compact" : ""}${className ? ` ${className}` : ""}`
+      }
     >
       <div className={`flex flex-wrap items-start justify-between gap-3${compact ? " mb-2" : " mb-3"}`}>
         <div className="min-w-0">
-          <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-strong)]">{title}</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-strong)]">{title}</h2>
+            {badge}
+          </div>
           {description && <p className="mt-0.5 text-[11px] leading-5 text-[var(--text-muted)]">{description}</p>}
         </div>
         {action}
