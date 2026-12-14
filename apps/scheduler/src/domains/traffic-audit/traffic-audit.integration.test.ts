@@ -1489,7 +1489,7 @@ for key, path, body in [("retry", "/p15-retry-only", b"retry-ok"), ("unknown", "
         const singleDetail = await app.inject({ method: "GET", url: `/traffic-audit/${canonicalId}`, headers: { authorization: p15Token.header } });
         const singleRaw = await app.inject({ method: "GET", url: `/traffic-audit/${canonicalId}/raw`, headers: { authorization: p15Token.header } });
         assert.equal(singleDetail.statusCode, 200);
-        assert.equal(singleDetail.json().record.id, canonicalId);
+        assert.equal(singleDetail.json().id, canonicalId);
         assert.equal(singleRaw.statusCode, 200);
         assert.ok(Buffer.from(singleRaw.json().payload.response.body_base64, "base64").toString("utf8").includes("/p15-target-check"));
 
