@@ -193,7 +193,7 @@ CLI、模型与长期密钥**不在**部署环境变量中选择，而是由 Cre
 
 **Provision 并发门控与 Gateway 管理**：
 
-- **数据库级 claim admission**：Provision 并发不是进程内信号量，超出 `global_settings.maxConcurrentProvisioning` 的 Job 保持 `pending` 且不消耗 `claimed_at`；槽位释放后由调度器显式唤醒 `pending` 队列，重新 claim 后再进入 `running`。全局配置缺失且未设 `PROVISION_CONCURRENCY` 时默认生效值为 `2`（避免大批任务并发冷启动冲击宿主）；`PROVISION_CONCURRENCY` 接受 `1–1000` 正整数或 `unlimited`（显式不限），数据库显式写入 `null` 或正整数优先。
+- **数据库级 claim admission**：Provision 并发不是进程内信号量，超出 `global_settings.maxConcurrentProvisioning` 的 Job 保持 `pending` 且不消耗 `claimed_at`；槽位释放后由调度器显式唤醒 `pending` 队列，重新 claim 后再进入 `running`。全局配置缺失且未设 `PROVISION_CONCURRENCY` 时默认生效值为 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效，避免大批任务并发冷启动冲击宿主）；`PROVISION_CONCURRENCY` 接受 `1–1000` 正整数或 `unlimited`（显式不限），数据库显式写入 `null` 或正整数优先。
 - **VFS 存储驱动建议**：rootless Docker 使用 `vfs` 驱动时，GB 级镜像冷 `create` 会全量拷贝文件层；建议将数据库 `global_settings.maxConcurrentProvisioning` 设为 `1`，并保持生产默认 `PROVISION_TIMEOUT_SEC=900`。
 - **环境变量生效方式**：仅修改 `deploy/.env` 后运行 `docker compose restart` 不会刷新容器环境，须执行 `docker compose up -d --force-recreate scheduler`（或重跑 `deploy.sh up real pull`）。
 - **受管沙箱 Gateway**：由 Scheduler 动态创建并接入普通 bridge 与 restricted internal bridge，切勿手工 `docker run`，也不要将 upstream 改为无路径的 Scheduler 根 URL。受管代理仅开放 `/gateway` 与 `/control/v1`；代理脚本或 upstream 指纹变化时会在下一次 provision 前自动重建。

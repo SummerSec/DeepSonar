@@ -33,7 +33,7 @@ Fact 列表、详情与人工动作响应的只读 `usage` 投影分别描述用
 
 ### 不限配额接口（#1123）
 
-`PATCH /global-settings` 的三个并发键接受 `null` 或 `1–1000` 整数；`0`、负数、小数、字符串和越界数返回 400 并指出字段。`rules` 表示已存声明，`effective_rules` 表示含环境变量与有限全局上限约束的生效投影：其中 `maxGlobalJobs` 与 `maxJobsPerProject` 未持久化且未配环境变量时为 `null`（不限），`maxConcurrentProvisioning` 未持久化且未配环境变量时默认 `2`（显式写入 `null` 或 `PROVISION_CONCURRENCY=unlimited` 为不限）；未修改字段不回写生效值，显式 `null` 持久化并覆盖环境变量限制。全局/项目/角色/Job 运行时护栏同时支持 `toolTimeoutSec` / `tool_timeout_sec`（`10–10800` 秒整数，默认 `300`，非法值返回 400）。
+`PATCH /global-settings` 的三个并发键接受 `null` 或 `1–1000` 整数；`0`、负数、小数、字符串和越界数返回 400 并指出字段。`rules` 表示已存声明，`effective_rules` 表示含环境变量与有限全局上限约束的生效投影：其中 `maxGlobalJobs` 与 `maxJobsPerProject` 未持久化且未配环境变量时为 `null`（不限），`maxConcurrentProvisioning` 未持久化且未配环境变量时默认 `2`（未落库覆盖的旧部署升级后同样按 `2` 生效；显式写入 `null` 或 `PROVISION_CONCURRENCY=unlimited` 维持不限）；未修改字段不回写生效值，显式 `null` 持久化并覆盖环境变量限制。全局/项目/角色/Job 运行时护栏同时支持 `shellCommandTimeoutSec` / `shell_command_timeout_sec`（`10–10800` 秒整数，默认 `300`，仅作用于受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用，非法值返回 400）。
 
 项目设置 `maxConcurrentJobs=null` 清除项目覆盖并继承全局，`0` 暂停新 claim；全局不限时仍允许显式有限项目值。项目列表 `max_concurrent_jobs` 与 Dashboard `global_cap` 均可为 `null`（无有限分母时 `utilization` 为 `null`）。`GET /health` 的 `concurrency_limits` 暴露三项当前全局生效值（字段 `null` 为不限，整对象 `null` 表示读数不可用），权限与就绪条件不变。
 
