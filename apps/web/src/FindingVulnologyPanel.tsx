@@ -38,6 +38,9 @@ export function FindingVulnologyPanel({ detail }: { detail: FindingDetail }) {
         <span className="rounded-full bg-white/[.035] px-2.5 py-0.5 font-mono text-[10px] text-zinc-400 ring-1 ring-white/[.07]">
           {view.mode_label}
         </span>
+        <span className="rounded-full bg-white/[.035] px-2.5 py-0.5 text-[11px] text-zinc-300 ring-1 ring-white/[.07]">
+          {view.grounding_label}
+        </span>
         {view.blocking && (
           <span className="rounded-full bg-red-500/15 px-2 py-0.5 font-mono text-[10px] text-red-300 ring-1 ring-red-400/30">
             已阻断确认

@@ -170,4 +170,34 @@ test("FindingVulnologyPanel renders proved, rejected, skipped_no_request, and un
     assert.match(html, /条件可靠性边界/);
     assert.equal(detail.finding.verify_status, item.verifyStatus);
   }
+
+  // Explicitly distinguish anchored proof, unanchored independent proof, and maker-only candidate deduction
+  const unanchoredHtml = renderPanel(
+    makeDetail({
+      status: "proved",
+      mode: "advisory",
+      deduction_proved: true,
+      independent_evidence_bound: true,
+      sources_anchored: false,
+      formal_verified: true,
+      request_source: "independent_fact",
+      rule: "synthetic.bounds.check",
+    }),
+  );
+  assert.match(unanchoredHtml, /推导成立 · 独立证据未附源码锚定/);
+
+  const candidateHtml = renderPanel(
+    makeDetail({
+      status: "rejected",
+      mode: "advisory",
+      deduction_proved: true,
+      independent_evidence_bound: false,
+      sources_anchored: false,
+      formal_verified: false,
+      request_source: "maker_finding_candidate",
+      rule: "synthetic.bounds.check",
+      failed_gates: ["Vulnology.independent_evidence_required"],
+    }),
+  );
+  assert.match(candidateHtml, /仅创建方候选推导（非独立核验）/);
 });

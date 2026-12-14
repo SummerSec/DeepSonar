@@ -25,13 +25,20 @@ export type VulnologyVerifiedSourceView = {
 export type VulnologyProjection = {
   status: VulnologyStatus;
   mode: "advisory" | "enforce";
+  deduction_proved: boolean;
+  independent_evidence_bound: boolean;
+  sources_anchored: boolean;
   formal_verified: boolean;
   blocking: boolean;
   is_platform_fault: boolean;
   status_label: string;
   mode_label: string;
+  grounding_label: string;
   summary: string;
   boundary_note: string;
+  request_source: string | null;
+  source_fact_id: string | null;
+  subject_revision: string | null;
   rule: string | null;
   verdict: string | null;
   lifted_parents: string[];
@@ -138,22 +145,47 @@ export function projectFindingVulnology(
   if (status === "disabled") return null;
   const mode: "advisory" | "enforce" = raw.mode === "enforce" ? "enforce" : "advisory";
   const meta = STATUS_META[status];
+  const verifiedSources = parseSources(raw.verified_sources);
+  const formalVerified = raw.formal_verified === true;
+  const deductionProved = raw.deduction_proved === true || (raw.deduction_proved === undefined && formalVerified);
+  const independentBound =
+    raw.independent_evidence_bound === true || (raw.independent_evidence_bound === undefined && formalVerified);
+  const sourcesAnchored = raw.sources_anchored === true || verifiedSources.length > 0;
+  const requestSource =
+    typeof raw.request_source === "string" && raw.request_source.trim() ? raw.request_source.trim() : null;
+  const groundingLabel = formalVerified
+    ? sourcesAnchored
+      ? "推导成立 · 独立证据与源码锚定"
+      : "推导成立 · 独立证据未附源码锚定"
+    : deductionProved && !independentBound
+      ? "仅创建方候选推导（非独立核验）"
+      : requestSource === "maker_finding_candidate"
+        ? "来源：创建方只读候选"
+        : "未独立证成";
   return {
     status,
     mode,
-    formal_verified: raw.formal_verified === true,
+    deduction_proved: deductionProved,
+    independent_evidence_bound: independentBound,
+    sources_anchored: sourcesAnchored,
+    formal_verified: formalVerified,
     blocking: raw.blocking === true,
     is_platform_fault: status === "unavailable",
     status_label: meta.label,
     mode_label: mode === "enforce" ? "强制硬门" : "观察兼容模式",
+    grounding_label: groundingLabel,
     summary: meta.summary,
     boundary_note: "条件可靠性边界：仅验证给定证据前提下的推导严密性，不替代动态复现、独立 Verify 或人工处置。",
+    request_source: requestSource,
+    source_fact_id: typeof raw.source_fact_id === "string" && raw.source_fact_id.trim() ? raw.source_fact_id.trim() : null,
+    subject_revision:
+      typeof raw.subject_revision === "string" && raw.subject_revision.trim() ? raw.subject_revision.trim() : null,
     rule: typeof raw.rule === "string" && raw.rule.trim() ? raw.rule.trim() : null,
     verdict: typeof raw.verdict === "string" && raw.verdict.trim() ? raw.verdict.trim() : null,
     lifted_parents: stringList(raw.lifted_parents),
     failed_gates: stringList(raw.failed_gates),
     axioms: stringList(raw.axioms),
-    verified_sources: parseSources(raw.verified_sources),
+    verified_sources: verifiedSources,
     elapsed_ms: typeof raw.elapsed_ms === "number" && Number.isFinite(raw.elapsed_ms) ? raw.elapsed_ms : null,
     reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : null,
     correction_hint:

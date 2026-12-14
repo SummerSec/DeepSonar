@@ -16,8 +16,14 @@ export type VulnologyReportSource = {
 export type VulnologyReportSummary = {
   status: string;
   mode: "advisory" | "enforce";
+  deduction_proved: boolean;
+  independent_evidence_bound: boolean;
+  sources_anchored: boolean;
   formal_verified: boolean;
   blocking: boolean;
+  request_source: string | null;
+  source_fact_id: string | null;
+  subject_revision: string | null;
   rule: string | null;
   verdict: string | null;
   lifted_parents: string[];
@@ -72,17 +78,27 @@ export function extractVulnologyReportSummary(
   if (!raw) return null;
   const status = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim() : "unknown";
   if (status === "disabled") return null;
+  const verifiedSources = normalizeSources(raw.verified_sources);
+  const formalVerified = raw.formal_verified === true;
   return {
     status,
     mode: raw.mode === "enforce" ? "enforce" : "advisory",
-    formal_verified: raw.formal_verified === true,
+    deduction_proved: raw.deduction_proved === true || (raw.deduction_proved === undefined && formalVerified),
+    independent_evidence_bound:
+      raw.independent_evidence_bound === true || (raw.independent_evidence_bound === undefined && formalVerified),
+    sources_anchored: raw.sources_anchored === true || verifiedSources.length > 0,
+    formal_verified: formalVerified,
     blocking: raw.blocking === true,
+    request_source: typeof raw.request_source === "string" && raw.request_source.trim() ? raw.request_source.trim() : null,
+    source_fact_id: typeof raw.source_fact_id === "string" && raw.source_fact_id.trim() ? raw.source_fact_id.trim() : null,
+    subject_revision:
+      typeof raw.subject_revision === "string" && raw.subject_revision.trim() ? raw.subject_revision.trim() : null,
     rule: typeof raw.rule === "string" && raw.rule.trim() ? raw.rule.trim() : null,
     verdict: typeof raw.verdict === "string" && raw.verdict.trim() ? raw.verdict.trim() : null,
     lifted_parents: stringList(raw.lifted_parents),
     failed_gates: stringList(raw.failed_gates),
     axioms: stringList(raw.axioms),
-    verified_sources: normalizeSources(raw.verified_sources),
+    verified_sources: verifiedSources,
     elapsed_ms: typeof raw.elapsed_ms === "number" && Number.isFinite(raw.elapsed_ms) ? raw.elapsed_ms : null,
     reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : null,
     correction_hint:
@@ -112,6 +128,14 @@ export function renderVulnologyReportLines(summary: VulnologyReportSummary | nul
     `- Mode: ${modeLabel}${summary.blocking ? " · blocking" : ""}`,
   ];
   if (summary.rule) lines.push(`- Rule: \`${summary.rule}\``);
+  lines.push(
+    `- Proof split: deduction=${summary.deduction_proved ? "proved" : "not_proved"} · independent_fact=${summary.independent_evidence_bound ? "bound" : "unbound"} · sources_anchored=${summary.sources_anchored ? "yes" : "no"}`,
+  );
+  if (summary.source_fact_id || summary.subject_revision) {
+    lines.push(
+      `- Provenance: source=${summary.request_source ?? "unknown"}${summary.source_fact_id ? ` · fact=${summary.source_fact_id}` : ""}${summary.subject_revision ? ` · revision=${summary.subject_revision}` : ""}`,
+    );
+  }
   if (summary.lifted_parents.length > 0) {
     lines.push(`- Lifted parents: ${summary.lifted_parents.map((p) => `\`${p}\``).join(", ")}`);
   }

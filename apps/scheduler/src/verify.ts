@@ -525,7 +525,10 @@ export async function createVerifyRound(
   const originJobId = (opts.finding.job_id as string) ?? null;
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(opts.finding, evidence, originJobId);
   if (strategy.ok && !opts.manualOverride) {
-    await applyVulnologyGateToConfirm(opts.finding, evidence, gate, strategy);
+    await applyVulnologyGateToConfirm(opts.finding, evidence, gate, strategy, {
+      subjectRevision,
+      originJobId,
+    });
   }
   await recordVerifyGateAudit(tx, {
     projectId: opts.projectId,
@@ -1024,7 +1027,10 @@ export async function closeVerifyRound(
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
-    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy);
+    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy, {
+      subjectRevision,
+      originJobId,
+    });
   }
   await recordVerifyGateAudit(tx, {
     projectId: job.project_id as string,
@@ -1272,7 +1278,10 @@ export async function maybeReverifyAfterFollowup(
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (strategy.ok) {
-    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy);
+    await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy, {
+      subjectRevision,
+      originJobId,
+    });
   }
   await recordVerifyGateAudit(tx, {
     projectId: job.project_id as string,
