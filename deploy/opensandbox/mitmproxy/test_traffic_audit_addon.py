@@ -1693,5 +1693,474 @@ class Phase2ShipperAndProtocolsTests(unittest.TestCase):
             self.assertGreater(bounded_lines[-1]["summary"]["dropped_frames"], 0)
 
 
+class TlsFailureRequestRetentionSecurityTests(unittest.TestCase):
+    def test_authorized_tls_failures_retain_decrypted_request_payload_respect_verify_true_and_enforce_quota(self) -> None:
+        observed_verify_flags: list[object] = []
+
+        def _make_failing_session(err_msg: str):
+            class _FailSession:
+                def __init__(self, impersonate: str) -> None:
+                    self.impersonate = impersonate
+
+                async def __aenter__(self) -> "_FailSession":
+                    return self
+
+                async def __aexit__(self, *_args: object) -> None:
+                    return None
+
+                async def request(self, **kwargs: object) -> SimpleNamespace:
+                    observed_verify_flags.append(kwargs.get("verify"))
+                    raise RuntimeError(err_msg)
+
+            return _FailSession
+
+        cases = [
+            (
+                "curl: (60) SSL certificate problem: unable to get local issuer certificate",
+                "plaintext_unavailable",
+                "tls_verify_failed:",
+            ),
+            (
+                "curl: (35) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading",
+                "interrupted",
+                "tls_handshake_failed:",
+            ),
+            (
+                "curl: (28) SSL connection timeout",
+                "interrupted",
+                "tls_handshake_timeout:",
+            ),
+        ]
+
+        for err_msg, expected_status, expected_prefix in cases:
+            with self.subTest(expected_prefix=expected_prefix):
+                with tempfile.TemporaryDirectory() as tmp:
+                    addon = DeepSonarTrafficAuditAddon(
+                        output_dir=tmp,
+                        allow_tls_decryption=True,
+                        async_session_factory=_make_failing_session(err_msg),
+                        handshake_retry_delays_s=(),
+                    )
+                    killed: list[bool] = []
+                    flow = SimpleNamespace(
+                        request=SimpleNamespace(
+                            pretty_host="target.local",
+                            host="target.local",
+                            port=443,
+                            scheme="https",
+                            method="POST",
+                            path="/api/login?debug=1",
+                            pretty_url="https://target.local/api/login?debug=1",
+                            headers=_Headers({
+                                "Content-Type": "application/json",
+                                "X-Target-Trace": "trace-auth-ok",
+                            }),
+                            raw_content=b'{"user":"lab-tester"}',
+                        ),
+                        response=None,
+                        error=None,
+                        server_conn=None,
+                        metadata={},
+                        kill=lambda: killed.append(True),
+                    )
+                    asyncio.run(addon.request(flow))
+                    addon.error(flow)
+                    lines = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()
+                    self.assertEqual(len(lines), 1)
+                    rec = json.loads(lines[0])
+                    self.assertEqual(rec["capture_status"], expected_status)
+                    self.assertTrue(str(rec["visibility_reason"]).startswith(expected_prefix))
+                    self.assertIsNotNone(rec["blob_sha256"])
+                    self.assertGreater(rec["blob_bytes"], 0)
+                    self.assertEqual(rec["summary"]["request_bytes"], len(b'{"user":"lab-tester"}'))
+                    self.assertEqual(rec["summary"]["response_bytes"], 0)
+                    self.assertIs(rec["summary"]["platform_credentials_scrubbed"], True)
+                    blob = json.loads(Path(rec["blob_path"]).read_text(encoding="utf-8"))
+                    self.assertEqual(blob["request"]["method"], "POST")
+                    self.assertEqual(blob["request"]["url"], "https://target.local/api/login?debug=1")
+                    self.assertIn(["X-Target-Trace", "trace-auth-ok"], blob["request"]["headers"])
+                    self.assertEqual(base64.b64decode(blob["request"]["body_base64"]), b'{"user":"lab-tester"}')
+                    self.assertIsNone(blob["response"])
+                    self.assertEqual(killed, [True])
+
+        self.assertTrue(observed_verify_flags)
+        self.assertTrue(all(flag is True for flag in observed_verify_flags), "upstream TLS verify must stay True")
+
+        # Byte quota ceiling must still degrade to truncated/storage_quota_exceeded on authorized TLS failure.
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = DeepSonarTrafficAuditAddon(
+                output_dir=tmp,
+                max_bytes=1024,
+                allow_tls_decryption=True,
+                async_session_factory=_make_failing_session(
+                    "curl: (60) SSL certificate problem: self-signed certificate"
+                ),
+                handshake_retry_delays_s=(),
+            )
+            flow = SimpleNamespace(
+                request=SimpleNamespace(
+                    pretty_host="target.local",
+                    host="target.local",
+                    port=443,
+                    scheme="https",
+                    method="POST",
+                    path="/upload",
+                    pretty_url="https://target.local/upload",
+                    headers=_Headers({"Content-Type": "application/octet-stream"}),
+                    raw_content=b"Z" * 4096,
+                ),
+                response=None,
+                error=None,
+                server_conn=None,
+                metadata={},
+            )
+            asyncio.run(addon.request(flow))
+            rec = json.loads((Path(tmp) / "records.ndjson").read_text(encoding="utf-8").strip().splitlines()[0])
+            self.assertEqual(rec["capture_status"], "truncated")
+            self.assertEqual(rec["visibility_reason"], "storage_quota_exceeded")
+            self.assertIsNone(rec["blob_sha256"])
+            self.assertEqual(list((Path(tmp) / "blobs").glob("*")), [])
+
+    def test_tls_failure_retention_fails_closed_when_capture_or_decryption_denied_or_non_target_class(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        class _TlsFailSession:
+            def __init__(self, impersonate: str) -> None:
+                self.impersonate = impersonate
+
+            async def __aenter__(self) -> "_TlsFailSession":
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def request(self, **_kwargs: object) -> SimpleNamespace:
+                raise RuntimeError("curl: (60) SSL certificate problem: unable to get local issuer certificate")
+
+        def _target_flow() -> SimpleNamespace:
+            return SimpleNamespace(
+                request=SimpleNamespace(
+                    pretty_host="target.local",
+                    host="target.local",
+                    port=443,
+                    scheme="https",
+                    method="POST",
+                    path="/sensitive",
+                    pretty_url="https://target.local/sensitive",
+                    headers=_Headers({"X-Target-Secret": "must-not-archive-when-denied"}),
+                    raw_content=b'{"secret":"must-not-archive-when-denied"}',
+                ),
+                response=None,
+                error=None,
+                server_conn=None,
+                metadata={},
+            )
+
+        # 1. Capture disabled -> writes nothing at all.
+        old_out = os.environ.pop("DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR", None)
+        old_trans = os.environ.pop("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT", None)
+        try:
+            dormant = DeepSonarTrafficAuditAddon(async_session_factory=_TlsFailSession)
+            self.assertFalse(dormant._capture_enabled)
+            self.assertFalse(dormant._can_retain_tls_failure_request_payload("target"))
+            asyncio.run(dormant.request(_target_flow()))
+            self.assertFalse(dormant.manifest_path.exists())
+        finally:
+            if old_out is not None:
+                os.environ["DEEPSONAR_TRAFFIC_AUDIT_OUT_DIR"] = old_out
+            if old_trans is not None:
+                os.environ["OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"] = old_trans
+
+        # 2. Explicit allow_tls_decryption=False and default-omitted (without transparent env) stay metadata-only.
+        for kwarg in ({"allow_tls_decryption": False}, {}):
+            with self.subTest(kwarg=kwarg):
+                old_trans = os.environ.pop("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT", None)
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        addon = DeepSonarTrafficAuditAddon(
+                            output_dir=tmp,
+                            async_session_factory=_TlsFailSession,
+                            handshake_retry_delays_s=(),
+                            **kwarg,
+                        )
+                        asyncio.run(addon.request(_target_flow()))
+                        manifest_text = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8")
+                        rec = json.loads(manifest_text.strip().splitlines()[0])
+                        self.assertEqual(rec["capture_status"], "plaintext_unavailable")
+                        self.assertIsNone(rec.get("blob_sha256"))
+                        self.assertEqual(list((Path(tmp) / "blobs").glob("*")), [])
+                        self.assertNotIn("must-not-archive-when-denied", manifest_text)
+                finally:
+                    if old_trans is not None:
+                        os.environ["OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"] = old_trans
+
+        # 3. Non-target classes (platform_control / model_gateway) never persist TLS-failure payloads even if decryption is authorized.
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = DeepSonarTrafficAuditAddon(
+                output_dir=tmp,
+                allow_tls_decryption=True,
+                control_hosts={"scheduler.internal"},
+                gateway_hosts={"deepsonar-gateway-proxy"},
+                async_session_factory=_TlsFailSession,
+                handshake_retry_delays_s=(),
+            )
+            for host, expected_class in (
+                ("scheduler.internal", "platform_control"),
+                ("deepsonar-gateway-proxy", "model_gateway"),
+            ):
+                flow = SimpleNamespace(
+                    request=SimpleNamespace(
+                        pretty_host=host,
+                        host=host,
+                        port=443,
+                        scheme="https",
+                        method="POST",
+                        path="/internal/op",
+                        pretty_url=f"https://{host}/internal/op",
+                        headers=_Headers({"Authorization": "Bearer deepsonarjob_12345678_SyntheticGatewaySecret0001"}),
+                        raw_content=b'{"internal":"do-not-archive"}',
+                    ),
+                    response=None,
+                    error=None,
+                    server_conn=None,
+                    metadata={},
+                )
+                addon._record_impersonation_failure(
+                    flow,
+                    flow.request,
+                    host,
+                    expected_class,
+                    RuntimeError("curl: (60) SSL certificate problem: verify failed"),
+                )
+            manifest_text = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8")
+            recs = [json.loads(line) for line in manifest_text.strip().splitlines()]
+            self.assertEqual([r["traffic_class"] for r in recs], ["platform_control", "model_gateway"])
+            self.assertTrue(all(r.get("blob_sha256") is None for r in recs))
+            self.assertEqual(list((Path(tmp) / "blobs").glob("*")), [])
+            self.assertNotIn("do-not-archive", manifest_text)
+            self.assertNotIn("SyntheticGatewaySecret0001", manifest_text)
+
+        # 4. Sidecar ingest.json allow_tls_decryption=false explicitly overrides OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true
+        #    and ensures shipped records carry no raw_payload; flipping to true in ingest.json authorizes target payload retention.
+        shipped: list[dict[str, object]] = []
+        lock = threading.Lock()
+
+        class _IngestHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                with lock:
+                    if self.path.endswith("/ingest"):
+                        shipped.extend(body.get("records", []))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _IngestHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        old_trans = os.environ.get("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT")
+        os.environ["OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"] = "true"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                cfg_path.write_text(
+                    json.dumps({
+                        "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                        "ingest_token": "ds_ta_SyntheticDeniedConfigToken0001",
+                        "allow_tls_decryption": False,
+                    }),
+                    encoding="utf-8",
+                )
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    async_session_factory=_TlsFailSession,
+                    handshake_retry_delays_s=(),
+                    shipper_poll_interval_s=0.04,
+                    shipper_retry_delays_s=(0.01,),
+                )
+                try:
+                    asyncio.run(addon.request(_target_flow()))
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=3.0))
+                finally:
+                    addon.done()
+                self.assertEqual(list((Path(tmp) / "blobs").glob("*")), [])
+                self.assertEqual(len(shipped), 1)
+                self.assertNotIn("raw_payload", shipped[0])
+                self.assertNotIn("must-not-archive-when-denied", json.dumps(shipped[0]))
+        finally:
+            if old_trans is None:
+                os.environ.pop("OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT", None)
+            else:
+                os.environ["OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"] = old_trans
+            server.shutdown()
+            server.server_close()
+
+    def test_tls_failure_archive_never_persists_synthetic_platform_credentials_across_disk_and_shipper(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import urllib.parse
+
+        synthetic_ingest_token = "ds_ta_SyntheticSidecarIngestToken-0001"
+        synthetic_api_token = "deepsonar_test_deadbeef_SyntheticApiTokenSecret-0002"
+        synthetic_user_token = "deepsonar_user_SyntheticUserSessionSecret-0003"
+        synthetic_job_token = "deepsonarjob_cafebabe_SyntheticJobGatewaySecret-0004"
+        synthetic_ctl_token = "ds_ctl_SyntheticControlToken-0005"
+        synthetic_bridge_val = "SyntheticBridgeHeaderSecret0006"
+        synthetic_job_hdr_val = "SyntheticJobHeaderSecret0007"
+        synthetic_runtime_ctl = "SyntheticRuntimeEnvControlSecret0008"
+        target_app_token = "target-lab-app-jwt-keep-me"
+
+        all_forbidden_secrets = [
+            synthetic_ingest_token,
+            synthetic_api_token,
+            synthetic_user_token,
+            synthetic_job_token,
+            synthetic_ctl_token,
+            synthetic_bridge_val,
+            synthetic_job_hdr_val,
+            synthetic_runtime_ctl,
+        ]
+
+        shipped_raw_bodies: list[str] = []
+        shipped_records: list[dict[str, object]] = []
+        lock = threading.Lock()
+
+        class _IngestHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return None
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_text = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                body = json.loads(raw_text)
+                with lock:
+                    if self.path.endswith("/ingest"):
+                        shipped_raw_bodies.append(raw_text)
+                        shipped_records.extend(body.get("records", []))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        class _TlsFailWithLeakyMessageSession:
+            def __init__(self, impersonate: str) -> None:
+                self.impersonate = impersonate
+
+            async def __aenter__(self) -> "_TlsFailWithLeakyMessageSession":
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def request(self, **kwargs: object) -> SimpleNamespace:
+                assert kwargs.get("verify") is True
+                raise RuntimeError(
+                    f"curl: (60) SSL certificate problem for https://target.local/debug?t={synthetic_ingest_token}&u={synthetic_api_token}"
+                )
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _IngestHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        old_ctl = os.environ.get("DEEPSONAR_CONTROL_TOKEN")
+        os.environ["DEEPSONAR_CONTROL_TOKEN"] = synthetic_runtime_ctl
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "ingest.json"
+                cfg_path.write_text(
+                    json.dumps({
+                        "ingest_url": f"http://127.0.0.1:{port}/internal/traffic-audit/v1/attempts/22222222-2222-4222-8222-222222222222",
+                        "ingest_token": synthetic_ingest_token,
+                        "allow_tls_decryption": True,
+                    }),
+                    encoding="utf-8",
+                )
+                addon = DeepSonarTrafficAuditAddon(
+                    output_dir=tmp,
+                    ingest_config_path=str(cfg_path),
+                    async_session_factory=_TlsFailWithLeakyMessageSession,
+                    handshake_retry_delays_s=(),
+                    shipper_poll_interval_s=0.04,
+                    shipper_retry_delays_s=(0.01,),
+                )
+                try:
+                    encoded_ingest = urllib.parse.quote(synthetic_ingest_token, safe="")
+                    leaky_path = f"/v1/probe?a={synthetic_api_token}&b={encoded_ingest}&keep=ok"
+                    leaky_body = (
+                        b'{"job":"' + synthetic_job_token.encode("ascii")
+                        + b'","user":"' + synthetic_user_token.encode("ascii")
+                        + b'","ctl":"' + synthetic_ctl_token.encode("ascii")
+                        + b'","env":"' + synthetic_runtime_ctl.encode("ascii")
+                        + b'","target_note":"keep-body-context"}\xff\xfe'
+                    )
+                    flow = SimpleNamespace(
+                        request=SimpleNamespace(
+                            pretty_host="target.local",
+                            host="target.local",
+                            port=443,
+                            scheme="https",
+                            method="POST",
+                            path=leaky_path,
+                            pretty_url=f"https://target.local{leaky_path}",
+                            headers=_Headers({
+                                "Authorization": f"Bearer {synthetic_api_token}",
+                                "Cookie": f"sid={synthetic_user_token}; target_cookie=keep",
+                                "X-DeepSonar-Bridge-Token": synthetic_bridge_val,
+                                "X-DeepSonar-Job-Token": synthetic_job_hdr_val,
+                                "X-Target-Auth": f"Bearer {target_app_token}",
+                            }),
+                            raw_content=leaky_body,
+                        ),
+                        response=None,
+                        error=None,
+                        server_conn=None,
+                        metadata={},
+                    )
+                    asyncio.run(addon.request(flow))
+                    assert addon._shipper is not None
+                    self.assertTrue(addon._shipper.flush(timeout_s=3.0))
+                finally:
+                    addon.done()
+
+                manifest_text = (Path(tmp) / "records.ndjson").read_text(encoding="utf-8")
+                blob_files = list((Path(tmp) / "blobs").glob("*.json"))
+                self.assertEqual(len(blob_files), 1)
+                blob_text = blob_files[0].read_text(encoding="utf-8")
+                blob_json = json.loads(blob_text)
+                decoded_body = base64.b64decode(blob_json["request"]["body_base64"])
+                self.assertEqual(len(shipped_records), 1)
+                shipped_text = "\n".join(shipped_raw_bodies)
+
+                # Zero synthetic platform credentials may appear anywhere in manifest, disk blob, decoded body, or shipped payload.
+                for secret in all_forbidden_secrets:
+                    self.assertNotIn(secret, manifest_text, f"manifest leaked {secret}")
+                    self.assertNotIn(secret, blob_text, f"blob leaked {secret}")
+                    self.assertNotIn(secret.encode("utf-8"), decoded_body, f"decoded body leaked {secret}")
+                    self.assertNotIn(secret, shipped_text, f"shipped batch leaked {secret}")
+
+                # Redaction markers and truthful summary flag are present; target debug context survives intact.
+                rec = json.loads(manifest_text.strip().splitlines()[0])
+                self.assertIs(rec["summary"]["platform_credentials_scrubbed"], True)
+                self.assertIn("[REDACTED_PLATFORM_CREDENTIAL]", rec["path_query"])
+                self.assertIn("[REDACTED_PLATFORM_CREDENTIAL]", rec["visibility_reason"])
+                self.assertIn(["X-Target-Auth", f"Bearer {target_app_token}"], blob_json["request"]["headers"])
+                self.assertIn(["X-DeepSonar-Bridge-Token", "[REDACTED_PLATFORM_CREDENTIAL]"], blob_json["request"]["headers"])
+                self.assertIn(["X-DeepSonar-Job-Token", "[REDACTED_PLATFORM_CREDENTIAL]"], blob_json["request"]["headers"])
+                self.assertIn(b"keep-body-context", decoded_body)
+                self.assertIsNone(blob_json["response"])
+        finally:
+            if old_ctl is None:
+                os.environ.pop("DEEPSONAR_CONTROL_TOKEN", None)
+            else:
+                os.environ["DEEPSONAR_CONTROL_TOKEN"] = old_ctl
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
