@@ -9,7 +9,7 @@ export function SettingsPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      <div className="shrink-0 px-5 pt-7 sm:px-9 sm:pt-9">
+      <div className="ds-settings-page-head">
         <PageHeader title="项目策略" />
       </div>
       <div className="min-h-0 flex-1 overflow-hidden">

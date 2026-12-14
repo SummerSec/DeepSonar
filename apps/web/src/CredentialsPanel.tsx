@@ -19,7 +19,7 @@ export function CredentialsPanel() {
   useEffect(load, []);
 
   return (
-    <div className="flex flex-col gap-4 p-4 text-[13px]">
+    <div className="flex min-w-0 flex-col gap-4 text-[13px]">
       <ProviderAccountFlow credentials={creds} projects={projects} onChanged={load} />
       {error && <div className="text-[12px] text-red-400">{error}</div>}
     </div>

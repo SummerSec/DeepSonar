@@ -611,7 +611,7 @@ export function SettingsPanel({
       )}
 
       {(variant !== "page" || tabList.length > 1) && (
-        <div className={`settings-tabs flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden ${variant === "page" ? "is-segmented mx-5 sm:mx-9" : "px-3 py-1.5"}`}>
+        <div className={`settings-tabs flex shrink-0 gap-1 overflow-x-auto overflow-y-hidden ${variant === "page" ? "is-segmented" : "px-3 py-1.5"}`}>
           {tabList.map((t) => (
             <button
               key={t.key}
@@ -632,12 +632,12 @@ export function SettingsPanel({
         </div>
       )}
 
-      <div className={`max-h-[40%] min-w-0 shrink-0 space-y-2 overflow-y-auto whitespace-pre-wrap break-words ${variant === "page" ? "px-5 sm:px-9" : "px-4"}`}>
+      <div className={`max-h-[40%] min-w-0 shrink-0 space-y-2 overflow-y-auto whitespace-pre-wrap break-words ${variant === "page" ? "ds-settings-feedback" : "px-4"}`}>
         <FeedbackNotice message={message} kind={kind} onDismiss={clear} />
         <FeedbackNotice message={agentLoadError} kind={loadKind} onDismiss={clearLoadError} action={{ label: "重试", onClick: reload }} />
       </div>
 
-      <div className={`settings-content flex-1 overflow-y-auto py-5 ${variant === "page" ? "w-full px-5 sm:px-9" : "px-4"}`}>
+      <div className={`settings-content flex-1 overflow-y-auto py-5 ${variant === "page" ? "ds-settings-content" : "px-4"}`}>
         {!projectId && tabList.length === 0 && (
           <div role="alert" className="ds-inline-warn">当前身份没有访问此配置域的权限。</div>
         )}
@@ -934,7 +934,7 @@ export function SettingsPanel({
                     <HelpTip>决策与派发；与调度内核系统角色不同色</HelpTip>
                   </span>
                 </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                <div className="ds-role-card-grid">
                   {roles.filter((r) => r.kind === "hub").map(renderRoleRow)}
                 </div>
               </>
@@ -947,7 +947,7 @@ export function SettingsPanel({
                     <HelpTip>verify / report 等由调度器调用，非 Hub 派发</HelpTip>
                   </span>
                 </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                <div className="ds-role-card-grid">
                   {roles.filter((r) => r.kind === "system").map(renderRoleRow)}
                 </div>
               </>
@@ -957,10 +957,10 @@ export function SettingsPanel({
             <div className="mt-1 font-mono text-[12px] uppercase tracking-[0.14em] text-zinc-500">
               {projectId ? "工作角色（Hub 可下发）" : "工作角色注册表（Hub 可下发）"}
             </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            <div className="ds-role-card-grid">
               {roles.filter((r) => r.kind === "role").map(renderRoleRow)}
               {!agentLoadError && roles.filter((r) => r.kind === "role").length === 0 && (
-                <div className="py-2 font-mono text-[13px] text-zinc-600 sm:col-span-2 xl:col-span-3">角色注册表为空，请检查当前 schema 基线数据</div>
+                <div className="col-span-full py-2 font-mono text-[13px] text-zinc-600">角色注册表为空，请检查当前 schema 基线数据</div>
               )}
             </div>
 

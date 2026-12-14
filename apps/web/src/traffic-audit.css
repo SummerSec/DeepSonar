@@ -3,21 +3,30 @@
 .traffic-page {
   height: 100%;
   overflow-y: auto;
-  padding: 24px 28px 36px;
+  padding: clamp(16px, 2vw, 32px) clamp(16px, 2.4vw, 48px) 36px;
 }
 
 .traffic-shell {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: 1440px;
+  width: 100%;
+  min-width: 0;
+}
+
+.traffic-explorer {
+  width: 100%;
+  min-width: 0;
+  container-type: inline-size;
+  container-name: traffic-explorer;
 }
 
 /* 顶部统一摘要条：一组内容一个表面，靠细分隔线分列 */
 .traffic-kpi-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  background: var(--panel-raised);
+  gap: 1px;
+  background: var(--line);
   border: 1px solid var(--line);
   border-radius: 18px;
   overflow: hidden;
@@ -29,10 +38,7 @@
   gap: 4px;
   padding: 14px 18px;
   min-width: 0;
-}
-
-.traffic-kpi-cell + .traffic-kpi-cell {
-  border-left: 1px solid var(--line);
+  background: var(--panel-raised);
 }
 
 .traffic-kpi-label {
@@ -262,10 +268,201 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
   cursor: not-allowed;
 }
 
+/* 采集会话告警摘要条：默认折叠为单行，展开后限高滚动且支持窄屏断行 */
+.traffic-alert-banner {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.traffic-alert-banner.is-window-note {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-tint);
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.traffic-alert-banner.is-window-note .traffic-alert-title {
+  color: var(--text);
+  font-weight: 550;
+}
+
+.traffic-alert-scope-hint {
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
+.traffic-alert-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  min-width: 0;
+}
+
+.traffic-alert-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.traffic-alert-title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-alert-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.traffic-alert-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: min(260px, 100%);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--badge-warn) 28%, transparent);
+  background: color-mix(in srgb, var(--badge-warn) 10%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.traffic-alert-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.traffic-alert-chip-count {
+  flex: none;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-alert-chip.is-more {
+  font-family: var(--font-sans);
+}
+
+.traffic-alert-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--badge-warn) 34%, transparent);
+  background: color-mix(in srgb, var(--panel-raised) 82%, transparent);
+  color: inherit;
+  font-size: 0.75rem;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-decel), border-color 140ms var(--ease-decel);
+}
+
+.traffic-alert-toggle:hover {
+  background: color-mix(in srgb, var(--badge-warn) 14%, var(--panel-raised));
+}
+
+.traffic-alert-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.traffic-alert-caret {
+  flex: none;
+  transition: transform 160ms var(--ease-decel);
+}
+
+.traffic-alert-caret.is-open {
+  transform: rotate(90deg);
+}
+
+.traffic-alert-list {
+  display: flex;
+  flex-direction: column;
+  max-height: clamp(160px, 32vh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid color-mix(in srgb, var(--badge-warn) 24%, transparent);
+  background: color-mix(in srgb, var(--panel-raised) 76%, transparent);
+}
+
+.traffic-alert-list:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.traffic-alert-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 6px 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--badge-warn) 16%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.traffic-alert-row:last-child {
+  border-bottom: 0;
+}
+
+.traffic-alert-status {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.traffic-alert-ids {
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.traffic-alert-msg {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.traffic-alert-dropped {
+  flex: none;
+  white-space: nowrap;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+}
+
 /* 展开过滤器：细分隔线分块，无嵌套卡片 */
 .traffic-filter-drawer {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
   border-top: 1px solid var(--line);
 }
 
@@ -275,14 +472,7 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
   gap: 10px;
   padding: 16px;
   min-width: 0;
-}
-
-.traffic-filter-group:nth-child(2n) {
-  border-left: 1px solid var(--line);
-}
-
-.traffic-filter-group:nth-child(n + 3) {
-  border-top: 1px solid var(--line);
+  background: var(--panel-raised);
 }
 
 .traffic-filter-group-title {
@@ -705,17 +895,23 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
   gap: 10px 16px;
 }
 
-@media (max-width: 1024px) {
+@container traffic-explorer (min-width: 1600px) {
+  .traffic-filter-drawer {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .traffic-col-source {
+    max-width: 280px;
+  }
+
+  .traffic-col-path {
+    max-width: 260px;
+  }
+}
+
+@container traffic-explorer (max-width: 920px) {
   .traffic-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .traffic-kpi-cell:nth-child(3) {
-    border-left: 0;
-  }
-
-  .traffic-kpi-cell:nth-child(n + 3) {
-    border-top: 1px solid var(--line);
   }
 
   .traffic-filter-drawer,
@@ -734,13 +930,55 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
     flex-direction: column;
     grid-row: auto;
   }
+}
 
-  .traffic-filter-group:nth-child(2n) {
-    border-left: 0;
+@container traffic-explorer (max-width: 720px) {
+  .traffic-alert-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
   }
 
-  .traffic-filter-group + .traffic-filter-group {
-    border-top: 1px solid var(--line);
+  .traffic-alert-dropped {
+    margin-left: auto;
+  }
+
+  .traffic-alert-msg {
+    flex: 1 0 100%;
+    order: 4;
+  }
+}
+
+@container traffic-explorer (max-width: 560px) {
+  .traffic-kpi-strip,
+  .traffic-scope-grid.is-cols-4,
+  .traffic-scope-grid.is-cols-3,
+  .traffic-scope-grid.is-cols-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 1024px) {
+  .traffic-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .traffic-filter-drawer,
+  .traffic-payload-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+
+  .traffic-scope-grid.is-cols-4,
+  .traffic-scope-grid.is-cols-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .traffic-payload-grid > .traffic-payload-pane {
+    display: flex;
+    flex-direction: column;
+    grid-row: auto;
   }
 }
 
@@ -774,18 +1012,20 @@ html[data-color-scheme] .traffic-search-box input:not([type="checkbox"]):not([ty
   .traffic-scope-grid.is-cols-2 {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  .traffic-kpi-cell + .traffic-kpi-cell {
-    border-left: 0;
-    border-top: 1px solid var(--line);
-  }
 }
 
 @media (pointer: coarse) {
   .traffic-btn,
   .traffic-search-box,
   .traffic-toggle-chip,
-  .traffic-row-detail-btn {
+  .traffic-row-detail-btn,
+  .traffic-alert-toggle {
     min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .traffic-alert-caret {
+    transition: none;
   }
 }

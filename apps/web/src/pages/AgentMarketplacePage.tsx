@@ -127,7 +127,7 @@ export function AgentMarketplacePage() {
       {notice && <div role="status" className="ds-inline-success mb-4">{notice}</div>}
 
       {tab === "modules" ? (
-        <div className="-mx-5 sm:-mx-9">
+        <div className="[&_.ds-settings-content]:px-0 [&_.ds-settings-feedback]:px-0">
           <SettingsPanel projectId={null} variant="page" globalSection="modules" />
         </div>
       ) : (

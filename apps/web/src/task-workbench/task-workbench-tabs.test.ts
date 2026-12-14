@@ -160,5 +160,27 @@ test("任务工作台顶栏提供一级流量审计页签、任务运行显示�
   assert.match(jobsPage, /j\.runtime_image_key \?\? "—"/);
 
   assert.match(page, /table className="w-full min-w-\[780px\] table-fixed"/);
-  assert.match(page, /block w-full line-clamp-2 break-words \[overflow-wrap:anywhere\]/);
+  assert.match(page, /<th className=\{`\$\{thCls\} w-\[136px\] whitespace-nowrap`\}>风险等级<\/th>/);
+  assert.match(page, /<th className=\{`\$\{thCls\} w-\[108px\] whitespace-nowrap`\}>时间<\/th>/);
+  assert.match(page, /<span className="line-clamp-2 break-words \[overflow-wrap:anywhere\]">\{f\.title\}<\/span>/);
+  assert.doesNotMatch(page, /block w-full line-clamp-2/);
+});
+
+test("发现表格标题正确截断不冲突，设置页采用全尺寸容器查询自适应", () => {
+  const findingsPage = readFileSync(new URL("../pages/FindingsPage.tsx", import.meta.url), "utf8");
+  const platformSettings = readFileSync(new URL("../pages/PlatformSettingsPage.tsx", import.meta.url), "utf8");
+  const credentialsPanel = readFileSync(new URL("../CredentialsPanel.tsx", import.meta.url), "utf8");
+  const formsCss = readFileSync(new URL("../forms-settings.css", import.meta.url), "utf8");
+
+  assert.match(findingsPage, /<span className="line-clamp-2 break-words \[overflow-wrap:anywhere\]">\{f\.title\}<\/span>/);
+  assert.doesNotMatch(findingsPage, /block w-full line-clamp-2/);
+  assert.doesNotMatch(findingsPage, /min-w-\[220px\] max-w-\[420px\]/);
+
+  assert.doesNotMatch(platformSettings, /max-w-\[1320px\]/);
+  assert.doesNotMatch(credentialsPanel, /\bp-4\b/);
+  assert.match(formsCss, /container-name:\s*settings-stage;/);
+  assert.match(formsCss, /container-name:\s*ds-surface;/);
+  assert.match(formsCss, /@container settings-stage \(min-width: 1280px\)/);
+  assert.match(formsCss, /\.ds-role-card-grid\s*\{[\s\S]*repeat\(auto-fill,\s*minmax\(min\(100%,\s*340px\),\s*1fr\)\)/);
+  assert.doesNotMatch(formsCss, /\.ds-settings-(?:column|wide|two-col)\s*\{[^}]*max-width:\s*(?:980|1320)px/);
 });
