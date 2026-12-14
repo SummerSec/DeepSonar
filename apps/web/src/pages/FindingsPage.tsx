@@ -440,7 +440,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                     onClick={() => openFinding(f.id)}
                   >
                     {scope === "project" && (
-                      <td className={tdCls}>
+                      <td className={`${tdCls} align-top`}>
                         <input
                           type="checkbox"
                           aria-label={`选择 ${f.title}`}
@@ -452,10 +452,10 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                         />
                       </td>
                     )}
-                    <td className={`${tdCls} whitespace-nowrap`}>
+                    <td className={`${tdCls} align-top whitespace-nowrap`}>
                       <SeverityBadge severity={f.severity} />
                     </td>
-                    <td className={`${tdCls} min-w-[220px] max-w-[420px]`}>
+                    <td className={`${tdCls} align-top min-w-[260px]`}>
                       <button
                         type="button"
                         title={f.title}
@@ -463,17 +463,17 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                           e.stopPropagation();
                           openFinding(f.id);
                         }}
-                        className="block w-full line-clamp-2 break-words [overflow-wrap:anywhere] text-left font-medium text-zinc-100 hover:text-acc-400"
+                        className="block w-full text-left font-medium leading-snug text-zinc-100 hover:text-acc-400"
                       >
-                        {f.title}
+                        <span className="line-clamp-2 break-words [overflow-wrap:anywhere]">{f.title}</span>
                       </button>
                       {f.summary && (
-                        <div className="mt-0.5 line-clamp-1 text-[13px] text-zinc-600">
+                        <div className="mt-1 line-clamp-2 break-words [overflow-wrap:anywhere] text-[12px] leading-5 text-zinc-500">
                           {f.summary}
                         </div>
                       )}
-                      <div className="mt-1 flex flex-wrap gap-2 font-mono text-[9px] text-zinc-500">
-                        <span>{f.profile}</span>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] text-zinc-500">
+                        <span className="text-zinc-400">{f.profile}</span>
                         {f.category && <span>{f.category}</span>}
                         <span>
                           {f.scoring_json?.base_score == null
@@ -483,7 +483,7 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                       </div>
                     </td>
                     {showCol("source") && scope === "global" && (
-                      <td className={`${tdCls} max-w-[160px] truncate font-mono text-[13px] text-zinc-500`}>
+                      <td className={`${tdCls} align-top max-w-[180px] 2xl:max-w-[260px] truncate font-mono text-[12px] text-zinc-500`}>
                         <Link
                           to={`/projects/${f.project_id}/findings`}
                           className="hover:text-acc-400"
@@ -494,19 +494,19 @@ export function FindingsPage({ scope, hidePageChrome = false }: { scope: "global
                       </td>
                     )}
                     {showCol("source") && scope === "project" && (
-                      <td className={`${tdCls} max-w-[180px] truncate font-mono text-[13px] text-zinc-500`}>
+                      <td className={`${tdCls} align-top max-w-[200px] 2xl:max-w-[280px] truncate font-mono text-[12px] text-zinc-500`}>
                         {f.canvas_id ? <Link to={`/projects/${f.project_id}/tasks/${f.canvas_id}`} onClick={(event) => event.stopPropagation()} className="hover:text-acc-400">{f.canvas_title || f.canvas_id.slice(0, 8)}</Link> : "—"}
                       </td>
                     )}
                     {showCol("location") && (
-                      <td className={`${tdCls} max-w-[200px] truncate font-mono text-[13px] text-zinc-500`}>
+                      <td className={`${tdCls} align-top max-w-[220px] 2xl:max-w-[400px] truncate font-mono text-[12px] text-zinc-500`} title={f.location || undefined}>
                         {f.location || "—"}
                       </td>
                     )}
-                    {showCol("state") && <td className={tdCls}><FindingStateBadges finding={f} /></td>}
+                    {showCol("state") && <td className={`${tdCls} align-top`}><FindingStateBadges finding={f} /></td>}
                     {showCol("updated_at") && (
                       <td
-                        className={`${tdCls} whitespace-nowrap font-mono text-[13px] text-zinc-500`}
+                        className={`${tdCls} align-top whitespace-nowrap font-mono text-[12px] text-zinc-500`}
                         title={formatTime(f.updated_at ?? f.created_at)}
                       >
                         {relativeTime(f.updated_at ?? f.created_at)}

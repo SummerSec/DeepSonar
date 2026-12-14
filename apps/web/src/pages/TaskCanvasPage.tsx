@@ -1332,33 +1332,34 @@ export function TaskCanvasPage() {
                 <table className="w-full min-w-[780px] table-fixed">
                   <thead>
                     <tr>
-                      <th className={`${thCls} w-[88px] whitespace-nowrap`}>Severity</th>
-                      <th className={`${thCls} w-[156px] whitespace-nowrap`}>Profile / Score</th>
+                      <th className={`${thCls} w-[136px] whitespace-nowrap`}>风险等级</th>
                       <th className={thCls}>标题</th>
                       <th className={`${thCls} w-[22%] whitespace-nowrap`}>位置</th>
-                      <th className={`${thCls} w-[88px] whitespace-nowrap`}>验证</th>
-                      <th className={`${thCls} w-[84px] whitespace-nowrap`}>时间</th>
+                      <th className={`${thCls} w-[104px] whitespace-nowrap`}>验证</th>
+                      <th className={`${thCls} w-[108px] whitespace-nowrap`}>时间</th>
                     </tr>
                   </thead>
                   <tbody>
                     {visibleFindings.map((f) => (
                       <tr key={f.id} onClick={() => setQuery("finding", f.id)} className="cursor-pointer transition-colors hover:bg-ink-850/80">
-                        <td className={`${tdCls} whitespace-nowrap`}><SeverityBadge severity={f.severity} /></td>
-                        <td className={`${tdCls} break-words font-mono text-[10px] text-zinc-500`}>
-                          <div className="truncate text-zinc-300" title={f.profile}>{f.profile}</div>
-                          <div>
-                            {f.scoring_json?.base_score == null
-                              ? "未评分"
-                              : `${String(f.scoring_json.standard)} ${String(f.scoring_json.version)} · ${String(f.scoring_json.base_score)} · ${String(f.scoring_json.exploitability_label ?? "难度未知")}`}
+                        <td className={`${tdCls} align-top whitespace-nowrap`}><SeverityBadge severity={f.severity} /></td>
+                        <td className={`${tdCls} align-top min-w-0`}>
+                          <button type="button" title={f.title} className="block w-full text-left font-medium leading-snug text-zinc-100 hover:text-acc-400">
+                            <span className="line-clamp-2 break-words [overflow-wrap:anywhere]">{f.title}</span>
+                          </button>
+                          {f.summary && <div className="mt-1 line-clamp-2 break-words [overflow-wrap:anywhere] text-[12px] leading-5 text-zinc-500">{f.summary}</div>}
+                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] text-zinc-500">
+                            <span className="max-w-full truncate text-zinc-400" title={f.profile}>{f.profile}</span>
+                            <span>
+                              {f.scoring_json?.base_score == null
+                                ? "未评分"
+                                : `${String(f.scoring_json.standard)} ${String(f.scoring_json.version)} · ${String(f.scoring_json.base_score)} · ${String(f.scoring_json.exploitability_label ?? "难度未知")}`}
+                            </span>
                           </div>
                         </td>
-                        <td className={`${tdCls} min-w-0`}>
-                          <button type="button" title={f.title} className="block w-full line-clamp-2 break-words [overflow-wrap:anywhere] text-left font-medium text-zinc-100 hover:text-acc-400">{f.title}</button>
-                          {f.summary && <div className="mt-0.5 line-clamp-2 break-words [overflow-wrap:anywhere] text-[13px] text-zinc-600">{f.summary}</div>}
-                        </td>
-                        <td className={`${tdCls} truncate font-mono text-[13px] text-zinc-500`} title={f.location || undefined}>{f.location || "—"}</td>
-                        <td className={`${tdCls} whitespace-nowrap font-mono text-[13px]`}>{FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status}</td>
-                        <td className={`${tdCls} whitespace-nowrap font-mono text-[13px] text-zinc-500`} title={formatTime(f.created_at)}>{relativeTime(f.created_at)}</td>
+                        <td className={`${tdCls} align-top truncate font-mono text-[12px] text-zinc-500`} title={f.location || undefined}>{f.location || "—"}</td>
+                        <td className={`${tdCls} align-top truncate font-mono text-[12px]`} title={FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status}>{FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status}</td>
+                        <td className={`${tdCls} align-top whitespace-nowrap font-mono text-[12px] text-zinc-500`} title={formatTime(f.created_at)}>{relativeTime(f.created_at)}</td>
                       </tr>
                     ))}
                   </tbody>
