@@ -36,7 +36,9 @@ export interface CanvasEffectVisibilityItem {
 
 export interface CanvasEffectCloseSummary {
   blocking_effects: CanvasEffectVisibilityItem[];
+  blocking_effects_truncated: boolean;
   usage_awaiting_verification: CanvasEffectVisibilityItem[];
+  usage_awaiting_verification_truncated: boolean;
 }
 
 export const CANVAS_EFFECT_VISIBILITY_LIMIT = 20;
@@ -128,11 +130,36 @@ type CanvasEffectVisibilityRaw = {
   status: string;
   replay_policy: string;
   ledger_settlement_status: string | null;
-  usage_awaiting_verification: boolean;
 };
+
+function toCanvasEffectVisibilityItem(
+  row: CanvasEffectVisibilityRaw,
+  awaitingUsage: boolean,
+): CanvasEffectVisibilityItem {
+  const status = row.status === "effect_pending" ? "effect_pending" : "unknown";
+  const jobId = String(row.job_id);
+  const effectRowId = String(row.effect_row_id);
+  return {
+    effect_row_id: effectRowId,
+    effect_id: String(row.effect_id),
+    job_id: jobId,
+    job_type: String(row.job_type),
+    job_status: String(row.job_status),
+    attempt_id: String(row.attempt_id),
+    effect_kind: String(row.effect_kind),
+    status,
+    replay_policy: String(row.replay_policy),
+    ledger_settlement_status: row.ledger_settlement_status === null ? null : String(row.ledger_settlement_status),
+    missing_evidence: describeMissingEffectEvidence(String(row.effect_kind), status, awaitingUsage),
+    owner_role: awaitingUsage ? "platform_administrator" : "admin",
+    diagnostics_path: `/jobs/${jobId}/recovery-diagnostics`,
+    settlement_path: awaitingUsage ? null : `/jobs/${jobId}/effects/${effectRowId}/settlement`,
+  };
+}
 
 /**
  * #1624：只读分列画布上未决记录，严格区分「阻塞收口的外部效果」与「待核实用量的网关请求」。
+ * 两组分别独立按 LIMIT (limit + 1) 查询并显式披露截断，避免较旧的待核实用量挤占真实阻塞项窗口；
  * 只返回脱敏结构化字段与既有管理只读/结清路径，不修改任何账本或授权。
  */
 export async function readCanvasEffectCloseSummary(
@@ -141,8 +168,10 @@ export async function readCanvasEffectCloseSummary(
   opts?: { excludeJobId?: string | null; limit?: number },
 ): Promise<CanvasEffectCloseSummary> {
   const limit = Math.max(1, Math.min(CANVAS_EFFECT_VISIBILITY_LIMIT, opts?.limit ?? CANVAS_EFFECT_VISIBILITY_LIMIT));
-  const queryLimit = limit * 2;
-  const rows = opts?.excludeJobId
+  const probeLimit = limit + 1;
+  const excludeJobId = opts?.excludeJobId ?? null;
+
+  const blockingRows = excludeJobId
     ? await tx<CanvasEffectVisibilityRaw[]>`
         SELECT e.id::text AS effect_row_id,
                e.effect_id,
@@ -153,8 +182,7 @@ export async function readCanvasEffectCloseSummary(
                e.effect_kind,
                e.status,
                e.replay_policy,
-               l.settlement_status AS ledger_settlement_status,
-               ${gatewayUsageAwaitingVerification(tx)} AS usage_awaiting_verification
+               l.settlement_status AS ledger_settlement_status
         FROM job_attempt_effects e
         JOIN jobs j ON j.id = e.job_id
         LEFT JOIN job_usage_ledger l
@@ -163,11 +191,14 @@ export async function readCanvasEffectCloseSummary(
          AND l.job_id = e.job_id
          AND l.project_id = j.project_id
         WHERE j.canvas_id = ${canvasId}
-          AND j.id <> ${opts.excludeJobId}
+          AND j.id <> ${excludeJobId}
           AND j.type NOT IN ('report')
-          AND e.status IN ('effect_pending', 'unknown')
+          AND (
+            e.status = 'effect_pending'
+            OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(tx)})
+          )
         ORDER BY e.created_at ASC, e.id ASC
-        LIMIT ${queryLimit}`
+        LIMIT ${probeLimit}`
     : await tx<CanvasEffectVisibilityRaw[]>`
         SELECT e.id::text AS effect_row_id,
                e.effect_id,
@@ -178,8 +209,7 @@ export async function readCanvasEffectCloseSummary(
                e.effect_kind,
                e.status,
                e.replay_policy,
-               l.settlement_status AS ledger_settlement_status,
-               ${gatewayUsageAwaitingVerification(tx)} AS usage_awaiting_verification
+               l.settlement_status AS ledger_settlement_status
         FROM job_attempt_effects e
         JOIN jobs j ON j.id = e.job_id
         LEFT JOIN job_usage_ledger l
@@ -189,40 +219,70 @@ export async function readCanvasEffectCloseSummary(
          AND l.project_id = j.project_id
         WHERE j.canvas_id = ${canvasId}
           AND j.type NOT IN ('report')
-          AND e.status IN ('effect_pending', 'unknown')
+          AND (
+            e.status = 'effect_pending'
+            OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(tx)})
+          )
         ORDER BY e.created_at ASC, e.id ASC
-        LIMIT ${queryLimit}`;
+        LIMIT ${probeLimit}`;
 
-  const blocking_effects: CanvasEffectVisibilityItem[] = [];
-  const usage_awaiting_verification: CanvasEffectVisibilityItem[] = [];
-  for (const row of rows) {
-    const status = row.status === "effect_pending" ? "effect_pending" : "unknown";
-    const awaitingUsage = row.usage_awaiting_verification === true;
-    const jobId = String(row.job_id);
-    const effectRowId = String(row.effect_row_id);
-    const item: CanvasEffectVisibilityItem = {
-      effect_row_id: effectRowId,
-      effect_id: String(row.effect_id),
-      job_id: jobId,
-      job_type: String(row.job_type),
-      job_status: String(row.job_status),
-      attempt_id: String(row.attempt_id),
-      effect_kind: String(row.effect_kind),
-      status,
-      replay_policy: String(row.replay_policy),
-      ledger_settlement_status: row.ledger_settlement_status === null ? null : String(row.ledger_settlement_status),
-      missing_evidence: describeMissingEffectEvidence(String(row.effect_kind), status, awaitingUsage),
-      owner_role: awaitingUsage ? "platform_administrator" : "admin",
-      diagnostics_path: `/jobs/${jobId}/recovery-diagnostics`,
-      settlement_path: awaitingUsage ? null : `/jobs/${jobId}/effects/${effectRowId}/settlement`,
-    };
-    if (awaitingUsage) {
-      if (usage_awaiting_verification.length < limit) usage_awaiting_verification.push(item);
-    } else if (blocking_effects.length < limit) {
-      blocking_effects.push(item);
-    }
-  }
-  return { blocking_effects, usage_awaiting_verification };
+  const awaitingRows = excludeJobId
+    ? await tx<CanvasEffectVisibilityRaw[]>`
+        SELECT e.id::text AS effect_row_id,
+               e.effect_id,
+               j.id::text AS job_id,
+               j.type AS job_type,
+               j.status AS job_status,
+               e.attempt_id::text AS attempt_id,
+               e.effect_kind,
+               e.status,
+               e.replay_policy,
+               l.settlement_status AS ledger_settlement_status
+        FROM job_attempt_effects e
+        JOIN jobs j ON j.id = e.job_id
+        LEFT JOIN job_usage_ledger l
+          ON l.attempt_id = e.attempt_id
+         AND l.effect_id = e.effect_id
+         AND l.job_id = e.job_id
+         AND l.project_id = j.project_id
+        WHERE j.canvas_id = ${canvasId}
+          AND j.id <> ${excludeJobId}
+          AND j.type NOT IN ('report')
+          AND e.status = 'unknown'
+          AND ${gatewayUsageAwaitingVerification(tx)}
+        ORDER BY e.created_at ASC, e.id ASC
+        LIMIT ${probeLimit}`
+    : await tx<CanvasEffectVisibilityRaw[]>`
+        SELECT e.id::text AS effect_row_id,
+               e.effect_id,
+               j.id::text AS job_id,
+               j.type AS job_type,
+               j.status AS job_status,
+               e.attempt_id::text AS attempt_id,
+               e.effect_kind,
+               e.status,
+               e.replay_policy,
+               l.settlement_status AS ledger_settlement_status
+        FROM job_attempt_effects e
+        JOIN jobs j ON j.id = e.job_id
+        LEFT JOIN job_usage_ledger l
+          ON l.attempt_id = e.attempt_id
+         AND l.effect_id = e.effect_id
+         AND l.job_id = e.job_id
+         AND l.project_id = j.project_id
+        WHERE j.canvas_id = ${canvasId}
+          AND j.type NOT IN ('report')
+          AND e.status = 'unknown'
+          AND ${gatewayUsageAwaitingVerification(tx)}
+        ORDER BY e.created_at ASC, e.id ASC
+        LIMIT ${probeLimit}`;
+
+  return {
+    blocking_effects: blockingRows.slice(0, limit).map((row) => toCanvasEffectVisibilityItem(row, false)),
+    blocking_effects_truncated: blockingRows.length > limit,
+    usage_awaiting_verification: awaitingRows.slice(0, limit).map((row) => toCanvasEffectVisibilityItem(row, true)),
+    usage_awaiting_verification_truncated: awaitingRows.length > limit,
+  };
 }
 
 /**

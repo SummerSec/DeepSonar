@@ -2195,13 +2195,21 @@ const OPS: Op[] = [
           },
           blocking_effects: {
             type: "array",
-            description: "#1624 阻塞画布收口与报告生成的未决外部效果（不含仅待核实用量的网关请求）。",
+            description: "#1624 阻塞画布收口与报告生成的未决外部效果（独立窗口查询，不含仅待核实用量的网关请求）。",
             items: { type: "object" },
+          },
+          blocking_effects_truncated: {
+            type: "boolean",
+            description: "#1624 blocking_effects 是否超出返回上限被截断。",
           },
           usage_awaiting_verification: {
             type: "array",
-            description: "#1624 不阻塞业务收口但仍待核实用量的网关请求（原账本与 replay_policy 保持不变）。",
+            description: "#1624 不阻塞业务收口但仍待核实用量的网关请求（独立窗口查询，原账本与 replay_policy 保持不变）。",
             items: { type: "object" },
+          },
+          usage_awaiting_verification_truncated: {
+            type: "boolean",
+            description: "#1624 usage_awaiting_verification 是否超出返回上限被截断。",
           },
         },
       },
@@ -2246,13 +2254,21 @@ const OPS: Op[] = [
           },
           blocking_effects: {
             type: "array",
-            description: "#1624 阻塞画布收口与报告生成的未决外部效果（不含仅待核实用量的网关请求）。",
+            description: "#1624 阻塞画布收口与报告生成的未决外部效果（独立窗口查询，不含仅待核实用量的网关请求）。",
             items: { type: "object" },
+          },
+          blocking_effects_truncated: {
+            type: "boolean",
+            description: "#1624 blocking_effects 是否超出返回上限被截断。",
           },
           usage_awaiting_verification: {
             type: "array",
-            description: "#1624 不阻塞业务收口但仍待核实用量的网关请求（原账本与 replay_policy 保持不变）。",
+            description: "#1624 不阻塞业务收口但仍待核实用量的网关请求（独立窗口查询，原账本与 replay_policy 保持不变）。",
             items: { type: "object" },
+          },
+          usage_awaiting_verification_truncated: {
+            type: "boolean",
+            description: "#1624 usage_awaiting_verification 是否超出返回上限被截断。",
           },
         },
       },

@@ -184,10 +184,14 @@ test("#1624 report availability and dispatch distinguish active_attempt and unse
       diagnostics_path: "/jobs/job-2/recovery-diagnostics",
       settlement_path: null,
     }],
+    blockingEffectsTruncated: false,
+    usageAwaitingVerificationTruncated: true,
   });
   assert.equal(unsettled.reason, "unsettled_effect");
   assert.equal(unsettled.blocking_effects.length, 1);
+  assert.equal(unsettled.blocking_effects_truncated, false);
   assert.equal(unsettled.usage_awaiting_verification.length, 1);
+  assert.equal(unsettled.usage_awaiting_verification_truncated, true);
 
   const source = readFileSync(new URL("../../report.ts", import.meta.url), "utf8");
   assert.match(source, /gate\.blockers\.includes\("unsettled_effect"\)/);

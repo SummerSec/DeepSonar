@@ -526,44 +526,49 @@ test("#1624 isGatewayUsageAwaitingVerification enforces exact ledger/effect bind
   assert.equal(describeMissingEffectEvidence("external_write", "effect_pending", false), "effect_settlement_receipt");
 });
 
-test("#1624 readCanvasEffectCloseSummary separates blocking external effects from usage awaiting verification without mutating ledger", async () => {
-  const fakeRows = [
-    {
-      effect_row_id: "62dc74f4-cd7f-4681-bba2-55dab682d651",
-      effect_id: "gateway_model_request:tok-1:103",
-      job_id: "c390407b-b7b4-4cf1-a301-046ae4098dbd",
-      job_type: "audit",
-      job_status: "succeeded",
-      attempt_id: "a1000000-0000-4000-8000-000000000001",
-      effect_kind: "gateway_model_request",
-      status: "unknown",
-      replay_policy: "never",
-      ledger_settlement_status: "unknown",
-      usage_awaiting_verification: true,
-    },
-    {
-      effect_row_id: "72dc74f4-cd7f-4681-bba2-55dab682d652",
-      effect_id: "agent_run:run-2",
-      job_id: "d390407b-b7b4-4cf1-a301-046ae4098dbe",
-      job_type: "audit",
-      job_status: "failed",
-      attempt_id: "a1000000-0000-4000-8000-000000000002",
-      effect_kind: "agent_run",
-      status: "unknown",
-      replay_policy: "never",
-      ledger_settlement_status: null,
-      usage_awaiting_verification: false,
-    },
-  ];
-  const fakeTx = ((strings: TemplateStringsArray) => {
+test("#1624 readCanvasEffectCloseSummary queries blocking and awaiting-usage sets independently with explicit truncation", async () => {
+  const olderAwaitingRows = Array.from({ length: 25 }, (_, i) => ({
+    effect_row_id: `62dc74f4-cd7f-4681-bba2-${String(i + 1).padStart(12, "0")}`,
+    effect_id: `gateway_model_request:tok-1:${i + 1}`,
+    job_id: "c390407b-b7b4-4cf1-a301-046ae4098dbd",
+    job_type: "audit",
+    job_status: "succeeded",
+    attempt_id: "a1000000-0000-4000-8000-000000000001",
+    effect_kind: "gateway_model_request",
+    status: "unknown",
+    replay_policy: "never",
+    ledger_settlement_status: "unknown",
+  }));
+  const newerBlockingRow = {
+    effect_row_id: "72dc74f4-cd7f-4681-bba2-55dab682d652",
+    effect_id: "agent_run:run-2",
+    job_id: "d390407b-b7b4-4cf1-a301-046ae4098dbe",
+    job_type: "audit",
+    job_status: "failed",
+    attempt_id: "a1000000-0000-4000-8000-000000000002",
+    effect_kind: "agent_run",
+    status: "unknown",
+    replay_policy: "never",
+    ledger_settlement_status: null,
+  };
+  const mainQueries: string[] = [];
+  const fakeTx = ((strings: TemplateStringsArray, ...values: unknown[]) => {
     const sqlText = strings.join(" ");
-    if (sqlText.includes("FROM job_attempt_effects")) return Promise.resolve(fakeRows);
+    if (sqlText.includes("FROM job_attempt_effects")) {
+      mainQueries.push(sqlText);
+      const probeLimit = Number(values[values.length - 1]);
+      if (sqlText.includes("AND NOT")) {
+        return Promise.resolve([newerBlockingRow].slice(0, probeLimit));
+      }
+      return Promise.resolve(olderAwaitingRows.slice(0, probeLimit));
+    }
     return { sqlText };
   }) as never;
 
-  const summary = await readCanvasEffectCloseSummary(fakeTx, "canvas-1");
-  assert.equal(summary.usage_awaiting_verification.length, 1);
-  assert.equal(summary.usage_awaiting_verification[0]?.effect_row_id, "62dc74f4-cd7f-4681-bba2-55dab682d651");
+  const summary = await readCanvasEffectCloseSummary(fakeTx, "canvas-1", { limit: 20 });
+  assert.equal(mainQueries.length, 2, "must execute two independent bounded queries so awaiting usage cannot crowd out blocking effects");
+  assert.equal(summary.usage_awaiting_verification.length, 20);
+  assert.equal(summary.usage_awaiting_verification_truncated, true);
   assert.equal(summary.usage_awaiting_verification[0]?.status, "unknown");
   assert.equal(summary.usage_awaiting_verification[0]?.replay_policy, "never");
   assert.equal(summary.usage_awaiting_verification[0]?.missing_evidence, "job_usage_ledger_settled");
@@ -571,6 +576,7 @@ test("#1624 readCanvasEffectCloseSummary separates blocking external effects fro
   assert.equal(summary.usage_awaiting_verification[0]?.settlement_path, null);
 
   assert.equal(summary.blocking_effects.length, 1);
+  assert.equal(summary.blocking_effects_truncated, false);
   assert.equal(summary.blocking_effects[0]?.effect_row_id, "72dc74f4-cd7f-4681-bba2-55dab682d652");
   assert.equal(summary.blocking_effects[0]?.missing_evidence, "exact_host_destroy_receipt");
   assert.equal(summary.blocking_effects[0]?.owner_role, "admin");

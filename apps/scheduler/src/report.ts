@@ -1789,7 +1789,9 @@ export interface TaskReportAvailability {
   blockers: string[];
   blocking_findings: TaskReportBlockingFinding[];
   blocking_effects: CanvasEffectVisibilityItem[];
+  blocking_effects_truncated: boolean;
   usage_awaiting_verification: CanvasEffectVisibilityItem[];
+  usage_awaiting_verification_truncated: boolean;
 }
 
 /** 将完成门结果转换成报告面板可直接展示的服务端状态。 */
@@ -1800,7 +1802,9 @@ export function classifyTaskReportAvailability(input: {
   blockers: string[];
   problems: FindingStatusProblem[];
   blockingEffects?: CanvasEffectVisibilityItem[];
+  blockingEffectsTruncated?: boolean;
   usageAwaitingVerification?: CanvasEffectVisibilityItem[];
+  usageAwaitingVerificationTruncated?: boolean;
 }): TaskReportAvailability {
   let reason: TaskReportAvailabilityReason = "report_not_dispatched";
   if (input.canvasExists === false) reason = "canvas_not_found";
@@ -1824,14 +1828,18 @@ export function classifyTaskReportAvailability(input: {
       verify_status: problem.verify_status, issue: problem.issue,
     }));
 
+  const rawBlocking = input.blockingEffects ?? [];
+  const rawAwaiting = input.usageAwaitingVerification ?? [];
   return {
     reason,
     root_status: input.rootStatus,
     min_verify_severity: input.minVerifySeverity,
     blockers: input.blockers.slice(0, 20),
     blocking_findings: blockingFindings,
-    blocking_effects: (input.blockingEffects ?? []).slice(0, 20),
-    usage_awaiting_verification: (input.usageAwaitingVerification ?? []).slice(0, 20),
+    blocking_effects: rawBlocking.slice(0, 20),
+    blocking_effects_truncated: Boolean(input.blockingEffectsTruncated || rawBlocking.length > 20),
+    usage_awaiting_verification: rawAwaiting.slice(0, 20),
+    usage_awaiting_verification_truncated: Boolean(input.usageAwaitingVerificationTruncated || rawAwaiting.length > 20),
   };
 }
 
@@ -1856,7 +1864,9 @@ export async function getTaskReportAvailability(canvasId: string): Promise<TaskR
     blockers: gate.blockers,
     problems: gate.problems,
     blockingEffects: effectSummary.blocking_effects,
+    blockingEffectsTruncated: effectSummary.blocking_effects_truncated,
     usageAwaitingVerification: effectSummary.usage_awaiting_verification,
+    usageAwaitingVerificationTruncated: effectSummary.usage_awaiting_verification_truncated,
   });
 }
 
