@@ -18,9 +18,9 @@ DEEPSONAR_WEB_IMAGE=<registry>/deepsonar-web@sha256:<digest>
 DEEPSONAR_IMAGE_ADMISSION_IMAGE=<registry>/deepsonar-image-admission@sha256:<digest>
 ```
 
-四行在 Release 构建并发布完成后，由 `release-writeback` 事后回写到默认分支 `.env.example`；由于已发布的 `vX.Y.Z` Git tag 不可变，**tag 快照里的 `.env.example` 仍为上一版本**（如 `v0.8.5` tag 内为 `0.8.4`）。查询某指定版本的平台不可变镜像引用时，必须以该版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform.images.*.registry_refs`）为准，不要直接从目标 tag 的 `.env.example` 抄写。`deploy.sh` / `deploy.ps1`（共享校验见 `platform-images.sh` 与
-`Assert-PlatformImageContract`）发现旧变量、可变 tag、仓库名不符、重复/非规范平台变量或缺版本时 fail closed，并打印校验提示；
-不自动补写、不回退 tag。`worker-join` 不运行平台镜像，只拒绝旧变量。`up real build` 临时把平台镜像标记为
+四行在 Release 构建并发布完成后，由 `release-writeback` 事后回写到默认分支 `.env.example`；按工作流维护约定，发布后不重打既有 `vX.Y.Z` tag、回写只进默认分支，因此 **tag 快照里的 `.env.example` 与 bundled 清单可能滞后于对应 Release**（如已核对 `v0.8.5` tag 内两者均为 `0.8.4`）。首次安装或查询某指定版本的平台不可变镜像引用时，必须在启动前以目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform.images.*.registry_refs`）确认四项并核对有效配置，不要直接采用 tag 快照中的 `.env.example`。`deploy.sh` / `deploy.ps1`（共享校验见 `platform-images.sh` 与
+`Assert-PlatformImageContract`）仅检查旧变量、不可变 digest 语法、仓库名、重复/非规范平台变量与版本格式，**不会将四项绑定核对到目标 Release**——首次运行若直接复制滞后的 `.env.example`，格式合法的旧 pin 会通过校验并静默安装旧版；校验失败时脚本打印的参考四行同样来自本地 `.env.example`，切勿照抄其中的旧值。
+脚本不自动补写、不回退 tag。`worker-join` 不运行平台镜像，只拒绝旧变量。`up real build` 临时把平台镜像标记为
 `deepsonar-*:local-build`，不改写 `.env`。受控维护升级入口见下节。
 
 ## 受控升级与中断恢复（#740）

@@ -145,7 +145,7 @@ Compose 测试保证业务服务只加入 `deepsonar`、共享网关 socket 不�
 
 ## 维护升级的部署边界
 
-[ADR 0008](adr/0008-maintenance-candidate-upgrade.md) 扩展原同 schema 路径：官方目标镜像引用取自目标版本 GitHub Release 附件清单（`runtime-image-registry.json`，不依赖不可变 tag 快照中滞后的 `deploy/.env.example`），开始维护前须核对宿主机实际生效的 Compose 及覆盖文件（更换镜像不会更新宿主 Compose 变更），配置预检先于暂停，排空后以独立维护身份关闭旧数据库运行身份，验证备份并创建候选库。目标 Scheduler/ImageAdmission 的 generation、版本、运行角色和数据库 preparing/active 状态必须一致。受管节点清单记录固定 SSH 主机身份与部署路径，并与登记 worker 集合及本地部署绑定；不是任意 SSH 主机的远程执行入口。节点准备和版本验证在激活前完成；激活后须验证受限运行角色产出新的周期备份归档并可在独立空库恢复，不以容器已启动代替。
+[ADR 0008](adr/0008-maintenance-candidate-upgrade.md) 扩展原同 schema 路径：官方目标镜像引用取自目标版本 GitHub Release 附件清单（`runtime-image-registry.json`；按发布维护约定，发布后不重打 tag、回写只进默认分支，不依赖可能滞后的 tag 快照 `deploy/.env.example`），首次启动与开始维护前须核对宿主机实际生效的 Compose 及覆盖文件（更换镜像不会更新宿主 Compose 变更），配置预检先于暂停，排空后以独立维护身份关闭旧数据库运行身份，验证备份并创建候选库。目标 Scheduler/ImageAdmission 的 generation、版本、运行角色和数据库 preparing/active 状态必须一致。受管节点清单记录固定 SSH 主机身份与部署路径，并与登记 worker 集合及本地部署绑定；不是任意 SSH 主机的远程执行入口。节点准备和版本验证在激活前完成；激活后须验证受限运行角色产出新的周期备份归档并可在独立空库恢复，不以容器已启动代替。
 
 源库保全与候选目录需要额外存储。恢复 journal 绑定 Compose 内容、Docker 目标、固定镜像、plan hash 和 generation；秘密放独立私有文件，SQL/CLI连接参数经 stdin 传递。备份切点后的业务写入只应在激活代发生；激活后失败不再自动切旧库。显式回滚恢复领取及多节点编排已接线，最终 schema 61 → 62 组合镜像的 16 项 Compose 场景及独立知识后台停写场景已通过并清理，最终运行命令以 [部署说明](../../deploy/README.md) 为准。
 

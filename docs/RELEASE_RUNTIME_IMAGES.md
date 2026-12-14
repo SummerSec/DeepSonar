@@ -20,7 +20,7 @@
 
 独立 `release-writeback` 在校验通过后，会把生成的 `deploy/runtime-image-registry.json` 与 `deploy/.env.example` 中的 `DEEPSONAR_VERSION` 及三条平台镜像 digest 引用（`DEEPSONAR_SCHEDULER_IMAGE` / `DEEPSONAR_WEB_IMAGE` / `DEEPSONAR_IMAGE_ADMISSION_IMAGE`，按本次发布的 index digest 重新 inspect 写入，#740）**通过 bot 分支 PR 与必需检查合入仓库默认分支**（`chore(release): sync runtime-image-registry.json and image tag for vX.Y.Z`），用于更新内置 bundled 回退清单与部署示例版本。
 
-> **升级物入口边界（#1609）**：因为正式 `vX.Y.Z` tag 在构建前创建且不可变，`release-writeback` 只回写默认分支而不会改写既有 tag，所以**任何 `vX.Y.Z` tag 快照中的 `deploy/.env.example` 与 `deploy/runtime-image-registry.json` 都停留在上一版本**。生产升级与手工核对同版本不可变镜像引用，必须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，并在维护前对照该版本仓库中的 `deploy/docker-compose*.yml` 核对宿主机实际生效的 Compose（含覆盖文件）；激活后须确认产出新备份归档并可在独立空库恢复，不以容器已启动代替。
+> **升级物入口边界（#1609）**：按工作流维护约定，正式 `vX.Y.Z` tag 在构建前创建、发布后不重打 tag，`release-writeback` 只回写默认分支，因此 **tag 快照中的 `deploy/.env.example` 与 `deploy/runtime-image-registry.json` 可能滞后于对应 Release**（例如已核对 `v0.8.5` tag 中两者均为 `0.8.4`）。首次安装、生产升级与手工核对同版本不可变镜像引用，必须在启动或维护前以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，不要依赖部署脚本的格式校验或报错提示中的本地模板来发现旧版本，并在维护前对照该版本仓库中的 `deploy/docker-compose*.yml` 核对宿主机实际生效的 Compose（含覆盖文件）；激活后须确认产出新备份归档并可在独立空库恢复，不以容器已启动代替。
 
 发布准备阶段不得手写运行镜像 digest 或提前改写 bundled 清单。历史 v0.5.3 的 Chrome / ClickHouse 产品选择曾陈旧；当前 ClickHouse 专项已按 #952 下线，不再列入新 Release 产品集合。
 

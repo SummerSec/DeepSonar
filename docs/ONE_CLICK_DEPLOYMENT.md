@@ -24,7 +24,7 @@ Image Admission       PGSTY Silo（共享资产 S3 API，默认 127.0.0.1:9000�
 | `deploy/docker-compose.real.yml` | real 模式：挂载 Docker Socket |
 | `deploy/Dockerfile.scheduler` / `.web` / `.image-admission` / `.assets-helper` / `.silo` | 平台服务镜像 |
 | `deploy/Dockerfile.agent*` | Agent 运行时（base / audit / Kali / Chrome / OpenHarmony / Android） |
-| `deploy/.env.example` | 环境变量模板（由 `release-writeback` 事后回写至默认分支；不可变 `vX.Y.Z` tag 内的该文件停留在上一版，升级镜像引用以对应官方 Release 清单为准） |
+| `deploy/.env.example` | 环境变量模板（按工作流维护约定，发布后不重打 tag、`release-writeback` 只回写默认分支，tag 快照内的该文件可能滞后于对应 Release；目标版本镜像引用以对应官方 Release 清单为准） |
 | `deploy/runtime-image-registry.json` | 官方运行时清单（bundled fallback） |
 | `deploy/deploy.sh` / `deploy.ps1` | 一键脚本（`up real` 单机；`up worker-join` 远程执行面） |
 | `deploy/docker-compose.worker.yml` | 远程 worker：OpenSandbox + 注册/心跳 agent |
@@ -40,6 +40,12 @@ Image Admission       PGSTY Silo（共享资产 S3 API，默认 127.0.0.1:9000�
 ## 3. 默认路径：从 ACR 拉取后 real 启动
 
 **默认模式为 `real` + `pull`，不是 `fake`，也不是本地 `build`。**
+
+**首次安装前核对（不可跳过）**：
+
+1. **先从目标官方 Release 清单获取并核对四项配置**：从目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform.version` 与 `platform.images.{scheduler,web,image-admission}.registry_refs.<channel>`）取得同版本的 `DEEPSONAR_VERSION` 与三条不可变 `@sha256:` 平台镜像引用。若当前检出的是某个 `vX.Y.Z` tag 快照，其 `deploy/.env.example` 与 `deploy/runtime-image-registry.json` 可能滞后于对应 Release（例如 `v0.8.5` tag 中均为 `0.8.4`）。首次启动前请先由模板准备 `deploy/.env` 并写入目标 Release 的上述四行，或在启动前核对 `deploy/.env` 中的生效值确为目标版本。
+2. **首次启动前核对实际生效的宿主 Compose（含全部覆盖文件）**：使用 `docker compose -p deepsonar --env-file deploy/.env -f ... config` 检查合并后的编排与镜像引用，确认与目标版本一致后再启动。
+3. **不要依赖部署脚本校验来发现旧模板**：`deploy.sh` / `deploy.ps1` 在 `deploy/.env` 不存在时会直接复制 `deploy/.env.example`，且镜像契约校验（`platform-images.sh` / `Assert-PlatformImageContract`）仅检查仓库名、digest 语法与版本格式，**不会将四项绑定核对到目标 Release**；格式合法的旧版本 pin 会通过校验并静默安装旧版本。若校验报错，脚本打印的参考四行同样来自本地 `deploy/.env.example`，切勿照抄其中的旧值。
 
 ```bash
 # Linux / macOS
@@ -60,8 +66,8 @@ pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real p
 
 脚本按顺序执行以下步骤：
 
-1. **初始化配置与密钥**：从 `deploy/.env.example` 生成 `deploy/.env`（随机库密码、引导 Token、Silo 凭据），并生成 `deploy/master.key`（凭据加密主密钥，勿提交 Git）。
-2. **校验平台镜像契约（#740）**：检查 `DEEPSONAR_SCHEDULER_IMAGE`、`DEEPSONAR_WEB_IMAGE`、`DEEPSONAR_IMAGE_ADMISSION_IMAGE` 均为对应仓库的不可变引用 `<registry>/<name>@sha256:<64 位小写 hex>`，且显式声明无 `v` 前缀的 `DEEPSONAR_VERSION`。若 `deploy/.env` 或进程环境残留已删除的 `DEEPSONAR_IMAGE_TAG`、可变 tag、仓库名不符或缺版本，脚本直接 fail closed；请以目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）中的同版本不可变镜像引用为准，不要从 `vX.Y.Z` tag 快照中的 `deploy/.env.example` 抄写。通过后按 digest 从选定通道（默认阿里云 ACR）拉取。
+1. **初始化配置与密钥**：若 `deploy/.env` 尚不存在，脚本直接复制 `deploy/.env.example` 生成 `deploy/.env`（填充随机库密码、引导 Token、Silo 凭据）并生成 `deploy/master.key`（凭据加密主密钥，勿提交 Git）；若已按上述前置步骤预置包含目标 Release 四项引用的 `deploy/.env`，脚本保留这些镜像与版本值并仅补齐缺失密钥与 `change-me-*` 占位符。
+2. **校验平台镜像契约（#740）**：检查 `DEEPSONAR_SCHEDULER_IMAGE`、`DEEPSONAR_WEB_IMAGE`、`DEEPSONAR_IMAGE_ADMISSION_IMAGE` 均为对应仓库的不可变引用 `<registry>/<name>@sha256:<64 位小写 hex>`，且显式声明无 `v` 前缀的 `DEEPSONAR_VERSION`。若 `deploy/.env` 或进程环境残留已删除的 `DEEPSONAR_IMAGE_TAG`、可变 tag、仓库名不符或缺版本，脚本会拒绝继续（fail closed）；但该校验不核对目标 Release 版本一致性，报错时打印的参考四行也可能来自滞后的本地 `.env.example`，不可直接采用其中的旧值，须以目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准。通过后按 digest 从选定通道（默认阿里云 ACR）拉取。
 3. **拉取 Silo 镜像**：优先拉取同 registry、带 `DEEPSONAR_VERSION` 标签的 `deepsonar-silo`，将 RepoDigest（或 tag）写入 `SILO_IMAGE`；标签不存在时回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`。若用户已覆盖为其它镜像，脚本不改写。
 4. **拉取共享资产 helper（仅 real）**：优先拉取同 registry、`DEEPSONAR_VERSION` 标签的 `deepsonar-assets-helper`，将 RepoDigest 写入 `DEEPSONAR_SHARED_ASSETS_HELPER_IMAGE`；标签不存在时回退 busybox pin。用户覆盖值必须是不可变 `sha256` digest，拉取失败即停止部署。
 5. **启动 Compose 服务**：启动控制面栈，`real` 模式自动叠加 `docker-compose.real.yml`。
@@ -123,7 +129,7 @@ pwsh -NoProfile -File .\deploy\deploy.ps1                  # 等价于 up real p
 
 - **仅接受不可变 digest**：平台镜像（`scheduler` / `web` / `image-admission`）仅按不可变 `@sha256:` digest 部署；`DEEPSONAR_IMAGE_TAG` 已删除且无兼容层。Compose 缺任一变量即启动失败，`deploy.sh` / `deploy.ps1` 额外拦截旧变量与非 digest 引用。
 - **版本汇报口径**：`/health.version` 只读取 `DEEPSONAR_VERSION`，不再回退镜像 tag；未设置时返回空值。
-- **官方 Release 清单为权威镜像入口（与 tag 模板的时序边界）**：由于 `vX.Y.Z` Git tag 不可变且 `release-writeback` 在镜像构建并发布之后才把新 digest 回写到默认分支，**目标版本 tag 快照里的 `deploy/.env.example` 仍停留在上一版本**（例如 `v0.8.5` tag 中仍为 `0.8.4`，#1608 只回写了默认分支）。因此，获取指定版本的平台版本与三条不可变镜像引用，必须以该版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform.version` 与 `platform.images.{scheduler,web,image-admission}.registry_refs.<channel>`）为准，切勿手改为可变 tag，也不要直接从 `vX.Y.Z` tag 的 `deploy/.env.example` 复制：
+- **官方 Release 清单为权威镜像入口（与 tag 模板的时序边界）**：按工作流维护约定，发布后不重打既有 `vX.Y.Z` tag，`release-writeback` 在镜像构建并发布之后才把新 digest 与清单回写到默认分支，因此 **tag 快照里的 `deploy/.env.example` 与 bundled 清单可能滞后于对应 Release**（例如已核对 `v0.8.5` tag 中两者均为 `0.8.4`，#1608 只回写了默认分支）。因此，获取指定版本的平台版本与三条不可变镜像引用，必须以该版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform.version` 与 `platform.images.{scheduler,web,image-admission}.registry_refs.<channel>`）为准，切勿手改为可变 tag，也不要直接采用 `vX.Y.Z` tag 快照中 `deploy/.env.example` 或脚本报错提示打印的旧值：
 
 ```dotenv
 DEEPSONAR_VERSION=<release-version-without-v>
@@ -337,7 +343,7 @@ docker compose -p deepsonar --env-file deploy/.env \
 | Scheduler 报 `BOOTSTRAP_ADMIN_PASSWORD_FILE_REQUIRED` / `BOOTSTRAP_ADMIN_PASSWORD_FILE_INVALID` / `BOOTSTRAP_ADMIN_PASSWORD_INVALID` | 空库缺少合规管理员密码文件；按 [登录](#登录) 准备秘密文件后重启，勿删 `deploy/.env` |
 | Scheduler 不健康 | 运行 `./deploy/deploy.sh logs`，重点核查数据库密码、schema 版本、`change-me` 占位符与宿主机资源 |
 | `real` 模式无 Docker 环境 | 核对 `docker-compose.real.yml` 覆盖层与 `docker.sock` 挂载 |
-| 部署报 `DEEPSONAR_IMAGE_TAG` 或非 digest 平台镜像引用 | #740 已移除 tag 部署：删除 `DEEPSONAR_IMAGE_TAG`，从目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）或已合入该版 `release-writeback` 的默认分支 `deploy/.env.example` 填入 `DEEPSONAR_VERSION` 与三条 `DEEPSONAR_*_IMAGE` digest 引用（勿从 `vX.Y.Z` tag 快照的 `.env.example` 复制）；保留原 `deploy/.env` 其余内容 |
+| 部署报 `DEEPSONAR_IMAGE_TAG` 或非 digest 平台镜像引用 | #740 已移除 tag 部署：删除 `DEEPSONAR_IMAGE_TAG`，从目标版本官方 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）或已合入该版 `release-writeback` 的默认分支 `deploy/.env.example` 填入 `DEEPSONAR_VERSION` 与三条 `DEEPSONAR_*_IMAGE` digest 引用（勿从滞后的 `vX.Y.Z` tag 快照 `.env.example` 或脚本报错提示打印的旧值复制）；保留原 `deploy/.env` 其余内容 |
 | `real` 模式 helper 拉取失败 | 官方 `deepsonar-assets-helper:$DEEPSONAR_VERSION` 不存在时自动回退 busybox pin；自定义覆盖值必须是可达的不可变 digest，否则脚本 fail closed |
 | Silo 拉取失败 | 官方 `deepsonar-silo:$DEEPSONAR_VERSION` 不存在时自动回退 `docker.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z`；自定义 `SILO_IMAGE` 覆盖仍有效 |
 | `image-admission` 持续 `Restarting (1)` / 缺 scanner digest | 四个 `DEEPSONAR_{COSIGN,SYFT,TRIVY,CLAMAV}_IMAGE` 必须为 `@sha256:` digest；未设或留空使用官方默认 pin，填 tag 或非法值将拒绝启动 |
