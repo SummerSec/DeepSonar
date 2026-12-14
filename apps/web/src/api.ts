@@ -405,6 +405,7 @@ export interface CanvasHubResumeInfo {
   mode: "restricted_native" | "structured_excerpt";
   status: "supported" | "unsupported" | "rejected";
   reason: string;
+  scope?: "selected_hub_only";
 }
 
 /** Durable human-to-runtime ledger. `injected` is transport-only; only `acknowledged` is an Agent ACK. */

@@ -36,19 +36,42 @@ test("extractAssistantTextExcerpt keeps recent assistant turns bounded and separ
   assert.ok(capped.includes("/api/v2/admin"));
 });
 
-test("formatRecentHumanMessagesSection preserves full bounded body, ack_summary, and redacts secrets", () => {
+test("formatRecentHumanMessagesSection scopes strictly to selected historical Hub, keeps ack_summary, and redacts secrets", () => {
+  const hubA = "aaaaaaaa-1111-4111-8111-111111111111";
+  const workerB = "bbbbbbbb-2222-4222-8222-222222222222";
+  const hubC = "cccccccc-3333-4333-8333-333333333333";
   const text = formatRecentHumanMessagesSection([
     {
       id: "m-1",
       target_kind: "hub",
+      target_job_id: hubA,
       body: "请重点看 /api/v2/admin，顺便不要泄露 Authorization: Bearer secret_token_12345",
       delivery_status: "acknowledged",
       ack_summary: "已派发 recon 排查 admin",
     },
-  ]);
+    {
+      id: "m-2",
+      target_kind: "job",
+      target_job_id: workerB,
+      body: "给 Worker B 的私聊：内部调试口令 private-worker-note",
+      delivery_status: "acknowledged",
+      ack_summary: "worker B 已收到",
+    },
+    {
+      id: "m-3",
+      target_kind: "hub",
+      target_job_id: hubC,
+      body: "另一历史 Hub C 的指令：other-hub-round-note",
+      delivery_status: "acknowledged",
+      ack_summary: "hub C 已收到",
+    },
+  ], { sourceJobId: hubA });
   assert.match(text, /\/api\/v2\/admin/);
   assert.match(text, /ack_summary=已派发 recon 排查 admin/);
+  assert.match(text, /仅限此轮，不含其他成员或其他轮次/);
   assert.doesNotMatch(text, /secret_token_12345/);
+  assert.doesNotMatch(text, /private-worker-note/);
+  assert.doesNotMatch(text, /other-hub-round-note/);
 });
 
 test("inspectHubResumeArchiveEligibility enforces Pi version, CLI match, and archive integrity", () => {
@@ -139,9 +162,12 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
     });
     await omWriter.finalize();
 
+    const workerBId = "99999999-9999-4999-8999-999999999999";
+    const otherHubId = "88888888-8888-4888-8888-888888888888";
+    const observedMessageSql: Array<{ sqlText: string; values: unknown[] }> = [];
     const makeFakeDb = (targetSourceId: string, cli: "pi" | "dsh", summary: string | null) =>
-      ((strings: TemplateStringsArray) => {
-        const text = strings.join("");
+      ((strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join("?");
         if (text.includes("FROM jobs j")) {
           return Promise.resolve([{
             id: targetSourceId,
@@ -153,14 +179,37 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
           }]);
         }
         if (text.includes("FROM human_messages")) {
-          return Promise.resolve([{
-            id: "11111111-2222-4333-8444-555555555555",
-            target_kind: "hub",
-            body: "请顺着上次第 2 个疑点继续深挖",
-            delivery_status: "acknowledged",
-            ack_summary: "已记录并纳入分析",
-            planned_at: "2026-12-14T10:05:00.000Z",
-          }]);
+          observedMessageSql.push({ sqlText: text, values });
+          // Intentionally return mixed same-canvas recipients to verify defense-in-depth filtering as well as SQL scoping.
+          return Promise.resolve([
+            {
+              id: "11111111-2222-4333-8444-555555555555",
+              target_kind: "hub",
+              target_job_id: targetSourceId,
+              body: "请顺着上次第 2 个疑点继续深挖",
+              delivery_status: "acknowledged",
+              ack_summary: "已记录并纳入分析",
+              planned_at: "2026-12-14T10:05:00.000Z",
+            },
+            {
+              id: "22222222-2222-4333-8444-555555555555",
+              target_kind: "job",
+              target_job_id: workerBId,
+              body: "发给 Worker B 的独立私聊内容 LEAK_WORKER_B",
+              delivery_status: "acknowledged",
+              ack_summary: "worker ack",
+              planned_at: "2026-12-14T10:06:00.000Z",
+            },
+            {
+              id: "33333333-2222-4333-8444-555555555555",
+              target_kind: "hub",
+              target_job_id: otherHubId,
+              body: "发给另一轮历史 Hub 的内容 LEAK_OTHER_HUB",
+              delivery_status: "acknowledged",
+              ack_summary: "other hub ack",
+              planned_at: "2026-12-14T10:07:00.000Z",
+            },
+          ]);
         }
         return Promise.resolve([]);
       }) as never;
@@ -173,6 +222,7 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
     });
     assert.equal(preview.mode, "restricted_native");
     assert.equal(preview.status, "supported");
+    assert.equal(preview.scope, "selected_hub_only");
 
     const nativeCtx = await prepareHubResumeContext(makeFakeDb(sourceHubId, "pi", "旧轮摘要"), {
       jobId: newHubId,
@@ -183,11 +233,18 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
     });
     assert.ok(nativeCtx);
     assert.equal(nativeCtx.mode, "restricted_native");
+    assert.equal(nativeCtx.scope, "selected_hub_only");
     assert.ok(nativeCtx.nativeSession);
     assert.equal(nativeCtx.nativeSession.cli, "pi");
     assert.match(nativeCtx.nativeSession.content, /\/api\/v2\/admin/);
     assert.match(nativeCtx.continuationInput, /必须以本轮最新画布 YAML/);
     assert.match(nativeCtx.continuationInput, /请顺着上次第 2 个疑点继续深挖/);
+    assert.doesNotMatch(nativeCtx.continuationInput, /LEAK_WORKER_B/);
+    assert.doesNotMatch(nativeCtx.continuationInput, /LEAK_OTHER_HUB/);
+    assert.ok(observedMessageSql.length > 0);
+    assert.match(observedMessageSql[0]!.sqlText, /target_kind = 'hub'/);
+    assert.match(observedMessageSql[0]!.sqlText, /target_job_id = \?/);
+    assert.deepEqual(observedMessageSql[0]!.values, [canvasId, sourceHubId]);
 
     const omDegraded = await prepareHubResumeContext(makeFakeDb(omHubId, "pi", "OM 轮次摘要"), {
       jobId: newHubId,
@@ -198,10 +255,13 @@ test("prepareHubResumeContext imports clean Pi evidence session natively and deg
     });
     assert.ok(omDegraded);
     assert.equal(omDegraded.mode, "structured_excerpt");
+    assert.equal(omDegraded.scope, "selected_hub_only");
     assert.equal(omDegraded.nativeSession, undefined);
     assert.equal(omDegraded.reason, "transformed_context_requires_structured");
     assert.match(omDegraded.continuationInput, /发现 SSRF 线索/);
     assert.match(omDegraded.continuationInput, /OM 轮次摘要/);
+    assert.doesNotMatch(omDegraded.continuationInput, /LEAK_WORKER_B/);
+    assert.doesNotMatch(omDegraded.continuationInput, /LEAK_OTHER_HUB/);
   } finally {
     await wipe(sourceHubId);
     await wipe(omHubId);

@@ -1798,7 +1798,7 @@ ${graph ? `\n任务画布（YAML）：\n${graph.yaml}` : taskGoal ? `\n任务目
     if(checkpointContext.continuationInput) initialInput=`${checkpointContext.continuationInput}\n${initialInput}`;
     const hubResume = isHub && !checkpointContext.nativeSession ? await prepareHubResumeContext(sql, { jobId, canvasId, payloadJson: job.payload_json, snapshot, managedSecrets: [platformToken, gatewayToken, observationalMemoryGatewayToken].filter((v): v is string => Boolean(v)) }) : null;
     if (hubResume) {
-      const { seq: sequence, event: safeDiag } = await evidenceWriter.appendNormalizedPersisted({ type: "runtime.diagnostic", code: "HUB_RESUME_SESSION_MODE", source_job_id: hubResume.sourceJobId, mode: hubResume.mode, status: hubResume.status, reason: hubResume.reason });
+      const { seq: sequence, event: safeDiag } = await evidenceWriter.appendNormalizedPersisted({ type: "runtime.diagnostic", code: "HUB_RESUME_SESSION_MODE", source_job_id: hubResume.sourceJobId, mode: hubResume.mode, status: hubResume.status, reason: hubResume.reason, scope: hubResume.scope });
       publishStream(jobId, safeDiag as { type: string } & Record<string, unknown>, evidenceAttemptId, sequence);
       initialInput = `${hubResume.continuationInput}\n\n${initialInput}`;
     }

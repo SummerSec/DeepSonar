@@ -481,22 +481,23 @@ export function filterGroupChatTimeline(
 
 export type HubWakeSelectionMode = "fresh" | "resume";
 
-/** Describe expected continuation fidelity honestly before sending to a historical Hub. */
+/** Describe expected continuation fidelity and strict scope honestly before sending to a historical Hub. */
 export function describeHubResumeHint(cli?: string | null): string {
   if (cli === "dsh") {
-    return "摘录续接：DSH 不支持原生会话导入，将携带此 Hub 对话摘录与近期人工消息启动新 Hub（不修改旧记录）。";
+    return "摘录续接：DSH 不支持原生会话导入，仅携带所选历史 Hub 自身对话摘录与该轮消息启动新 Hub（不混入其他成员或轮次消息，不修改旧记录）。";
   }
-  return "原生续接优先：将启动新容器导入此 Hub 受限对话历史；若该轮含压缩或 OM 记录，将自动降级为摘录续接并如实标注。";
+  return "原生续接优先：仅导入所选历史 Hub 自身受限对话与该轮消息（不混入其他成员或轮次消息）；若该轮含压缩或 OM 记录，将自动降级为摘录续接并如实标注。";
 }
 
 /** Format post-send factual continuation note appended to standard submit receipt. */
 export function formatHubResumeFeedback(resume?: CanvasHubResumeInfo | null): string | null {
   if (!resume) return null;
   const shortId = resume.source_job_id.slice(0, 8);
+  const scopeNote = "仅导入该历史 Hub 自身记录，不含其他成员或轮次，不修改历史";
   if (resume.mode === "restricted_native") {
-    return `续接模式：基于旧 Hub（${shortId}）的原生受限对话续接（新建 Hub 记录，不修改历史）。`;
+    return `续接模式：基于旧 Hub（${shortId}）的原生受限对话续接（${scopeNote}）。`;
   }
-  return `续接模式：基于旧 Hub（${shortId}）的结构化摘录续接（降级原因：${resume.reason}；新建 Hub 记录，不修改历史）。`;
+  return `续接模式：基于旧 Hub（${shortId}）的结构化摘录续接（降级原因：${resume.reason}；${scopeNote}）。`;
 }
 
 /** Build the strict POST /canvases/:id/messages Hub target from user dual-mode selection. */

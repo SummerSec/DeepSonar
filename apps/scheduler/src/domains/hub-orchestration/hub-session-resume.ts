@@ -17,12 +17,14 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const ACTIVE_HUB_STATUSES = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
 export type HubResumeMode = "restricted_native" | "structured_excerpt";
+export type HubResumeScope = "selected_hub_only";
 
 export interface HubResumePreview {
   source_job_id: string;
   mode: HubResumeMode;
   status: "supported" | "unsupported" | "rejected";
   reason: string;
+  scope: HubResumeScope;
 }
 
 export interface PreparedHubResumeContext {
@@ -30,6 +32,7 @@ export interface PreparedHubResumeContext {
   mode: HubResumeMode;
   status: "supported" | "unsupported" | "rejected";
   reason: string;
+  scope: HubResumeScope;
   continuationInput: string;
   nativeSession?: NativeHumanSession;
 }
@@ -113,22 +116,29 @@ export function extractAssistantTextExcerpt(
   return selected.join("\n\n");
 }
 
-/** Format recent canvas human messages (full bounded body + ack_summary) for Hub continuity. */
+/** Format bounded human messages belonging strictly to the selected historical Hub. */
 export function formatRecentHumanMessagesSection(
   messages: ReadonlyArray<{
     id: string;
     target_kind: string;
+    target_job_id?: string | null;
     body: string;
     delivery_status: string;
     ack_summary?: string | null;
     planned_at?: string | Date | null;
   }>,
-  maxChars = 3_600,
+  options: { sourceJobId?: string; maxChars?: number } = {},
 ): string {
-  if (messages.length === 0) return "";
+  const maxChars = options.maxChars ?? 3_600;
+  const scoped = options.sourceJobId
+    ? messages.filter(
+        (msg) => msg.target_kind === "hub" && String(msg.target_job_id ?? "") === options.sourceJobId,
+      )
+    : messages;
+  if (scoped.length === 0) return "";
   const lines: string[] = [];
   let used = 0;
-  for (const msg of messages) {
+  for (const msg of scoped) {
     const body = String(redactJobHumanRequestText(String(msg.body ?? ""))).trim().slice(0, 900);
     const ack = msg.ack_summary
       ? ` | ack_summary=${String(redactJobHumanRequestText(String(msg.ack_summary))).trim().slice(0, 300)}`
@@ -138,7 +148,10 @@ export function formatRecentHumanMessagesSection(
     lines.push(line);
     used += line.length + 1;
   }
-  return lines.length > 0 ? `近期人工消息完整记录（按时间升序，已脱敏）：\n${lines.join("\n")}` : "";
+  const header = options.sourceJobId
+    ? `所选历史 Hub（${options.sourceJobId.slice(0, 8)}）收到的近期人工消息记录（仅限此轮，不含其他成员或其他轮次，已脱敏）：`
+    : "所选历史 Hub 收到的近期人工消息记录（按时间升序，已脱敏）：";
+  return lines.length > 0 ? `${header}\n${lines.join("\n")}` : "";
 }
 
 /** Pure pre-check of whether a finished source Hub archive is eligible for native Pi import. */
@@ -293,6 +306,7 @@ export async function previewHubResumeForTarget(
       mode: "structured_excerpt",
       status: "rejected",
       reason: "source_hub_not_terminal",
+      scope: "selected_hub_only",
     };
   }
   const targetSnap = (input.targetSnapshot ?? {}) as {
@@ -318,6 +332,7 @@ export async function previewHubResumeForTarget(
     mode: resolved.mode,
     status: resolved.status,
     reason: resolved.reason,
+    scope: "selected_hub_only",
   };
 }
 
@@ -357,6 +372,7 @@ export async function prepareHubResumeContext(
       mode: "structured_excerpt",
       status: "rejected",
       reason: "source_hub_not_terminal",
+      scope: "selected_hub_only",
       continuationInput: `[Scheduler Hub continuation: source Hub ${sourceJobId.slice(0, 8)} unavailable; running with current canvas state only]`,
     };
   }
@@ -381,30 +397,35 @@ export async function prepareHubResumeContext(
     managedSecrets: input.managedSecrets,
   });
 
+  // 严格限定收件范围：只读取用户显式选定的历史 Hub 自身收到的消息，
+  // 绝不把同画布其他成员私聊或其他历史 Hub 轮次的正文混入新会话。
   const recentMessages = await db`
-    SELECT id, target_kind, body, delivery_status, ack_summary, planned_at
+    SELECT id, target_kind, target_job_id, body, delivery_status, ack_summary, planned_at
     FROM human_messages
     WHERE canvas_id = ${input.canvasId}
-      AND target_job_id <> ${input.jobId}
+      AND target_kind = 'hub'
+      AND target_job_id = ${sourceJobId}
     ORDER BY planned_at DESC, id DESC
     LIMIT 8`;
   const recentSection = formatRecentHumanMessagesSection(
     [...recentMessages].reverse().map((row) => ({
       id: String(row.id),
       target_kind: String(row.target_kind),
+      target_job_id: row.target_job_id ? String(row.target_job_id) : null,
       body: String(row.body ?? ""),
       delivery_status: String(row.delivery_status ?? "planned"),
       ack_summary: row.ack_summary ? String(row.ack_summary) : null,
       planned_at: row.planned_at ? String(row.planned_at) : null,
     })),
+    { sourceJobId },
   );
 
   const freshnessGuard =
-    "重要边界：以下导入的历史对话或摘录仅用于延续你之前的分析语境与人工沟通脉络；期间画布可能已产生新事实/新发现。本轮所有决策、`from` 节点引用与状态判断必须以本轮最新画布 YAML 及 `graph_query` 结果为准，不得沿用历史轮次中已过时的节点状态或旧凭据。";
+    "重要边界：以下导入内容严格限定于所选历史 Hub 自身对话与消息（不含其他成员或轮次），仅用于延续该轮分析语境；期间画布可能已产生新事实/新发现。本轮所有决策、`from` 节点引用与状态判断必须以本轮最新画布 YAML 及 `graph_query` 结果为准，不得沿用历史轮次中已过时的节点状态或旧凭据。";
 
   if (resolved.mode === "restricted_native" && resolved.nativeSession) {
     const sections = [
-      `[Scheduler Hub continuation: restricted native conversation from Hub ${sourceJobId.slice(0, 8)}; new execution identity]`,
+      `[Scheduler Hub continuation: restricted native conversation from Hub ${sourceJobId.slice(0, 8)}; scope=selected_hub_only; new execution identity]`,
       freshnessGuard,
       recentSection,
     ].filter(Boolean);
@@ -413,6 +434,7 @@ export async function prepareHubResumeContext(
       mode: "restricted_native",
       status: resolved.status,
       reason: resolved.reason,
+      scope: "selected_hub_only",
       continuationInput: sections.join("\n\n"),
       nativeSession: resolved.nativeSession,
     };
@@ -429,7 +451,7 @@ export async function prepareHubResumeContext(
     ? String(redactJobHumanRequestText(String(source.summary))).trim().slice(0, 1_200)
     : "";
   const excerptParts = [
-    `[Scheduler Hub continuation: structured excerpt from Hub ${sourceJobId.slice(0, 8)}; reason=${resolved.reason}; new execution identity]`,
+    `[Scheduler Hub continuation: structured excerpt from Hub ${sourceJobId.slice(0, 8)}; scope=selected_hub_only; reason=${resolved.reason}; new execution identity]`,
     freshnessGuard,
     sourceSummary ? `上一轮 Hub 结束摘要：\n${sourceSummary}` : "",
     assistantExcerpt ? `上一轮 Hub 助手回复摘录：\n${assistantExcerpt}` : "",
@@ -441,6 +463,7 @@ export async function prepareHubResumeContext(
     mode: "structured_excerpt",
     status: resolved.status,
     reason: resolved.reason,
+    scope: "selected_hub_only",
     continuationInput: excerptParts.join("\n\n"),
   };
 }

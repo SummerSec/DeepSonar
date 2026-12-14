@@ -374,16 +374,20 @@ test("dual-mode Hub target builder and archived Hub composer expose fresh vs res
     mode: "restricted_native",
     status: "supported",
     reason: "text_history_only",
+    scope: "selected_hub_only",
   }) ?? "";
   assert.match(nativeFeedback, /原生受限对话续接/);
+  assert.match(nativeFeedback, /仅导入该历史 Hub 自身记录，不含其他成员或轮次/);
   assert.doesNotMatch(nativeFeedback, /将在新容器启动/);
   const excerptFeedback = formatHubResumeFeedback({
     source_job_id: sourceId,
     mode: "structured_excerpt",
     status: "unsupported",
     reason: "adapter_has_no_persistent_resume",
+    scope: "selected_hub_only",
   }) ?? "";
   assert.match(excerptFeedback, /结构化摘录续接.*adapter_has_no_persistent_resume/);
+  assert.match(excerptFeedback, /仅导入该历史 Hub 自身记录，不含其他成员或轮次/);
   assert.doesNotMatch(excerptFeedback, /将在新容器启动/);
 
   const piHtml = renderToStaticMarkup(createElement(InlineJobMessageComposer, {
