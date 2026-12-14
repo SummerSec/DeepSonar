@@ -5,7 +5,15 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { classifyWsTicketFailure, describeProcessStreamPage, describeStartingJobStatus, filterStreamBlocks, isStartingJobStatus, recordsToStreamBlocks, reduceStreamItem, redactToolValue, streamItemKey, StreamView, type StreamItem } from "./LiveStream.js";
 import { ApiRequestError } from "./login-error.js";
-import { formatPiToolHeadline, resolveToolStepStatus, ToolTraceGroupCard } from "./components/interactions/StreamTraceBlocks.js";
+import {
+  computeToolStepDurationMs,
+  formatPiToolHeadline,
+  formatToolDuration,
+  prettyFormatToolText,
+  resolveToolStepStatus,
+  splitToolDetails,
+  ToolTraceGroupCard,
+} from "./components/interactions/StreamTraceBlocks.js";
 
 const item = (attempt_id: string, seq: number, delta: string): StreamItem => ({
   attempt_id,
@@ -223,7 +231,8 @@ test("starting job statuses never misclassify 409 JOB_NOT_RUNNING as runEnded", 
   const pausedPending = classifyWsTicketFailure(pendingErr, { canvasPaused: true });
   assert.equal(pausedPending.runEnded, false);
   assert.equal(pausedPending.retryable, true);
-  assert.match(pausedPending.statusText, /任务已暂停/);
+  assert.match(pausedPending.statusText, /任务处于暂停状态/);
+  assert.doesNotMatch(pausedPending.statusText, /恢复执行后将自动启动/);
 
   const provisioningResult = classifyWsTicketFailure(new Error("JOB_NOT_RUNNING"), { jobStatus: "provisioning" });
   assert.equal(provisioningResult.runEnded, false);
@@ -254,4 +263,34 @@ test("starting job statuses never misclassify 409 JOB_NOT_RUNNING as runEnded", 
   assert.match(startingHtml, /启动中/);
   assert.match(startingHtml, /准备沙箱/);
   assert.doesNotMatch(startingHtml, /会话已结束|连接重连中/);
+});
+
+test("tool trace computes honest durations and splits structured input/result/error sections", () => {
+  assert.equal(formatToolDuration(420), "420ms");
+  assert.equal(formatToolDuration(2350), "2.4s");
+  assert.equal(formatToolDuration(75_000), "1m 15s");
+  assert.equal(formatToolDuration(null), null);
+
+  const blocks = recordsToStreamBlocks([
+    { type: "tool.call.started", attempt_id: "att-3", seq: 1, at: 1_760_000_000_000, callId: "c-1", toolName: "bash", action: "curl /health", input: { url: "https://example.com/health" } },
+    { type: "tool.call.completed", attempt_id: "att-3", seq: 2, at: 1_760_000_002_400, callId: "c-1", toolName: "bash", result: "{\"ok\":true}", exit: 0 },
+  ]);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0]?.kind, "tool");
+  if (blocks[0]?.kind !== "tool") return;
+  assert.equal(computeToolStepDurationMs(blocks[0], "succeeded", 1_760_000_010_000), 2400);
+  const sections = splitToolDetails(blocks[0]);
+  assert.deepEqual(sections.map((s) => s.label), ["输入参数", "执行结果"]);
+  assert.match(prettyFormatToolText("{\"ok\":true}"), /"ok": true/);
+
+  const html = renderToStaticMarkup(createElement(ToolTraceGroupCard, {
+    steps: [blocks[0]],
+    expandedStepKeys: new Set([blocks[0].key]),
+    onToggleStep: () => {},
+    runEnded: true,
+    hasMore: false,
+  }));
+  assert.match(html, /2\.4s/);
+  assert.match(html, /输入参数/);
+  assert.match(html, /执行结果/);
 });

@@ -1,6 +1,7 @@
 import { Funnel, TextAlignLeft, X } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type CanvasHumanMessage, type StreamPage } from "./api";
+import { SlidingTabPill, ThinkingPill } from "./components/interactions/ActionPrimitives";
 import {
   classifyWsTicketFailure,
   describeProcessStreamPage,
@@ -80,6 +81,7 @@ export function StreamView({
   composer?: ReactNode;
   pendingStatusLabel?: string | null;
 }) {
+  const filterLayoutId = useId();
   const [kind, setKind] = useState<StreamKindFilter>("all");
   const [query, setQuery] = useState("");
   const [follow, setFollow] = useState(true);
@@ -155,7 +157,7 @@ export function StreamView({
   });
 
   return (
-    <div className="flex h-full min-h-[320px] flex-col">
+    <div className="flex h-full min-h-0 min-w-0 flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b border-white/[.06] px-3 py-2">
         {live && (
           <>
@@ -173,22 +175,24 @@ export function StreamView({
           {KIND_OPTIONS.map((opt) => {
             const count = counts[opt.value];
             const hasToolErrors = opt.value === "tool" && counts.failedTools > 0;
+            const selected = kind === opt.value;
             return (
               <button
                 key={opt.value}
                 type="button"
-                aria-pressed={kind === opt.value}
+                aria-pressed={selected}
                 onClick={() => setKind(opt.value)}
-                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[10px] transition-colors ${
-                  kind === opt.value
-                    ? "bg-white/[.12] text-zinc-100 ring-1 ring-white/[.14]"
-                    : "text-zinc-500 hover:bg-white/[.04] hover:text-zinc-300"
+                className={`relative inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[10px] transition-colors ${
+                  selected
+                    ? "text-[var(--text-strong)]"
+                    : "text-zinc-500 hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
                 }`}
               >
-                <span>{opt.label}</span>
-                <span className="opacity-70">{count}</span>
+                {selected && <SlidingTabPill layoutId={`stream-filter-${filterLayoutId}`} />}
+                <span className="relative z-[1]">{opt.label}</span>
+                <span className="relative z-[1] opacity-70">{count}</span>
                 {hasToolErrors && (
-                  <span className="rounded-full bg-red-500/20 px-1 text-[9px] text-red-300">
+                  <span className="relative z-[1] rounded-full bg-red-500/20 px-1 text-[9px] text-[var(--badge-failed)]">
                     {counts.failedTools} 错
                   </span>
                 )}
@@ -234,7 +238,7 @@ export function StreamView({
           const el = e.currentTarget;
           setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
         }}
-        className="flex-1 overflow-y-auto px-3 py-2"
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-2"
       >
         {enrichedBlocks.length === 0 && (
           <div className="py-8 text-center font-mono text-[13px] text-zinc-600">
@@ -259,6 +263,7 @@ export function StreamView({
                     agentLabel={agentLabel}
                     modelLabel={modelLabel}
                     streaming={Boolean(live && !runEnded && isLastEntry)}
+                    phaseLabel={activeRunningTool ? `调用 ${activeRunningTool.name}` : "输出中"}
                   />
                 )}
                 <ToolTraceGroupCard
@@ -290,6 +295,7 @@ export function StreamView({
                     agentLabel={agentLabel}
                     modelLabel={modelLabel}
                     streaming={Boolean(live && !runEnded && isLastEntry)}
+                    phaseLabel={b.reasoning ? "思考中" : "生成回复"}
                   />
                 )}
                 {b.reasoning ? (
@@ -314,9 +320,19 @@ export function StreamView({
             </div>
           );
         })}
-        {live && !runEnded && blocks.length > 0 && blocks[blocks.length - 1]?.kind === "text" && (
-          <span className="inline-block h-3 w-1.5 animate-pulse bg-acc-500/70" />
-        )}
+        {live && !runEnded && blocks.length > 0 && (() => {
+          const lastBlock = blocks[blocks.length - 1];
+          const phase = activeRunningTool
+            ? `执行 ${activeRunningTool.action || activeRunningTool.name}`
+            : lastBlock?.kind === "text" && lastBlock.reasoning
+              ? "正在推理…"
+              : "正在生成回复…";
+          return (
+            <div className="mt-2 pb-1">
+              <ThinkingPill compact label={phase} />
+            </div>
+          );
+        })()}
       </div>
       {live && (
         <div className="ds-pi-status-footer">
@@ -522,8 +538,18 @@ export function LiveStream({
 
   if (!active) return null;
 
+  const showStatusNotice = status !== "实时流已连接";
   return <div className="flex h-full min-h-0 flex-col">
-    <div className="border-b border-white/[.06] px-3 py-1.5 font-mono text-[10px] text-zinc-600">{status}</div>
+    {showStatusNotice && (
+      <div
+        role="status"
+        className={`border-b border-[var(--line)] px-3 py-1.5 font-mono text-[10px] ${
+          runEnded ? "text-[var(--muted)]" : "text-[var(--badge-warn)]"
+        }`}
+      >
+        {status}
+      </div>
+    )}
     <div className="min-h-0 flex-1">
       <StreamView
         blocks={blocks}

@@ -82,6 +82,7 @@ type TrafficQueryParams = {
   sort_dir?: string;
   limit?: string;
   offset?: string;
+  cursor?: string;
 };
 
 function parseOptionalInt(raw: string | undefined): number | undefined {
@@ -152,6 +153,10 @@ function buildBurpQueryFields(
   if (!sortDir) {
     throw new InvalidTrafficFilterError("INVALID_SORT_DIR", 'sort_dir must be "asc" or "desc"');
   }
+  const cursor = q.cursor?.trim() || undefined;
+  if (cursor && q.offset !== undefined && q.offset.trim() !== "") {
+    throw new InvalidTrafficFilterError("INVALID_CURSOR", "cursor and offset cannot be combined");
+  }
   return {
     jobIds: jobIds.length > 0 ? jobIds : undefined,
     attemptIds: attemptIds.length > 0 ? attemptIds : undefined,
@@ -187,6 +192,7 @@ function buildBurpQueryFields(
     sortDir,
     limit: parseOptionalInt(q.limit),
     offset: parseOptionalInt(q.offset),
+    cursor,
   };
 }
 

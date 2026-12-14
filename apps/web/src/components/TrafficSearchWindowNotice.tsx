@@ -28,3 +28,27 @@ export function TrafficSearchWindowNotice({ window: win }: { window?: TrafficSea
     </div>
   );
 }
+
+export function TrafficPaginationDriftNotice({
+  baselineTotal,
+  currentTotal,
+  loadedCount,
+  onRefresh,
+}: {
+  baselineTotal: number | null;
+  currentTotal: number;
+  loadedCount: number;
+  onRefresh: () => void;
+}) {
+  if (baselineTotal === null || baselineTotal === currentTotal) return null;
+  return (
+    <div role="status" className="traffic-alert-banner is-warn flex flex-wrap items-center justify-between gap-2" data-pagination-drift="true">
+      <span>
+        浏览期间实时列表总数已变化（首屏 {baselineTotal} → 当前 {currentTotal}，已载 {loadedCount} 条）；后续翻页已按稳定游标衔接（未因页间删除或过期跳漏），但已加载页不自动同步新增或删除，完整核对请刷新重查。
+      </span>
+      <button type="button" className="traffic-btn" onClick={onRefresh}>
+        刷新重查
+      </button>
+    </div>
+  );
+}

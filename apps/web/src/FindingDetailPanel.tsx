@@ -25,6 +25,7 @@ import { FindingDispositionHistory } from "./FindingDispositionHistory";
 import { FindingVulnologyPanel } from "./FindingVulnologyPanel";
 import { FindingSharedAssets } from "./SharedAssetsPanel";
 import { useConfirmDialog } from "./components/ConfirmDialog";
+import { MotionDrawerShell } from "./components/interactions/ActionPrimitives";
 import { RepairFeedbackPanel } from "./task-workbench/RepairFeedbackPanel";
 import { TaskActionCard } from "./task-workbench/TaskActionCard";
 import {
@@ -362,14 +363,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
   };
 
   const drawer = (
-    <div
-      className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Finding 详情"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
-    >
-      <aside className="theme-drawer flex h-full min-h-0 min-w-0 w-full max-w-[1040px] flex-col border-l">
+    <MotionDrawerShell aria-label="Finding 详情" maxWidthClass="max-w-[1040px]" onClose={onClose}>
         {/* Issue header */}
         <header className="theme-drawer-header theme-divider shrink-0 border-b px-4 py-3.5 sm:px-6 sm:py-4">
           <div className="flex items-start gap-3">
@@ -1129,8 +1123,7 @@ export function FindingDetailPanel({ findingId, onClose }: { findingId: string; 
             </div>
           </div>
         )}
-      </aside>
-    </div>
+    </MotionDrawerShell>
   );
   return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
 }

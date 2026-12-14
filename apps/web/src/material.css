@@ -1,35 +1,35 @@
 /* 只让工具层透出背景。内容区不参与模糊合成。 */
 :root {
-  --glass-base: #242d39;
-  --rim: rgb(255 255 255 / .24);
-  --shine: rgb(240 249 255 / .15);
-  --glass-shadow: rgb(0 5 18 / .24);
+  --glass-base: #1e2e45;
+  --rim: rgb(224 242 255 / .24);
+  --shine: rgb(206 234 255 / .12);
+  --glass-shadow: rgb(6 14 28 / .34);
   --halo: rgb(147 210 255 / .34);
   --blur-factor: 1;
 }
 html[data-color-scheme="light"] {
-  --glass-base: #f9fcff;
-  --rim: rgb(255 255 255 / .92);
-  --shine: rgb(255 255 255 / .68);
-  --glass-shadow: rgb(33 57 91 / .13);
-  --halo: rgb(62 155 255 / .25);
+  --glass-base: #ffffff;
+  --rim: rgb(255 255 255 / .96);
+  --shine: rgb(255 255 255 / .78);
+  --glass-shadow: rgb(15 23 42 / .08);
+  --halo: rgb(62 155 255 / .22);
 }
 html[data-effect="balanced"] { --blur-factor: .55; }
-[data-glass="ultra-thin"] { --density: 34%; --blur: 10px; }
-[data-glass="thin"], .canvas-filter-panel, .react-flow__controls { --density: 52%; --blur: 15px; }
-[data-glass="regular"], .broadcast-status-panel, .human-message-status-panel { --density: 68%; --blur: 20px; }
-[data-glass="thick"] { --density: 83%; --blur: 26px; }
-[data-glass="ultra-thick"], [role="alertdialog"].theme-drawer { --density: 94%; --blur: 32px; }
+[data-glass="ultra-thin"] { --density: 32%; --blur: 10px; }
+[data-glass="thin"], .canvas-filter-panel, .react-flow__controls { --density: 46%; --blur: 15px; }
+[data-glass="regular"], .broadcast-status-panel, .human-message-status-panel { --density: 58%; --blur: 20px; }
+[data-glass="thick"] { --density: 78%; --blur: 26px; }
+[data-glass="ultra-thick"], [role="alertdialog"].theme-drawer { --density: 92%; --blur: 32px; }
 
 html[data-effect] :is([data-glass], .canvas-filter-panel, .react-flow__controls, .broadcast-status-panel, .human-message-status-panel, [role="alertdialog"].theme-drawer) {
   background:
-    linear-gradient(155deg, var(--shine), transparent 31%, transparent 82%, var(--shine)),
-    linear-gradient(110deg, rgb(var(--accent-rgb) / .08), transparent 66%),
+    linear-gradient(155deg, var(--shine), transparent 34%, transparent 82%, var(--shine)),
+    linear-gradient(110deg, rgb(var(--accent-rgb) / .09), transparent 66%),
     color-mix(in srgb, var(--glass-base) var(--density), transparent);
-  -webkit-backdrop-filter: blur(calc(var(--blur) * var(--blur-factor))) saturate(145%);
-  backdrop-filter: blur(calc(var(--blur) * var(--blur-factor))) saturate(145%);
+  -webkit-backdrop-filter: blur(calc(var(--blur) * var(--blur-factor))) saturate(160%);
+  backdrop-filter: blur(calc(var(--blur) * var(--blur-factor))) saturate(160%);
   border-color: transparent;
-  box-shadow: inset 0 1px 0 var(--rim), inset 0 0 0 1px var(--line), 0 4px 14px -5px var(--glass-shadow);
+  box-shadow: inset 0 1px 0 var(--rim), inset 0 0 0 1px var(--line), 0 6px 18px -6px var(--glass-shadow);
 }
 html[data-effect] :is(.canvas-filter-panel .surface-core, .canvas-filter-toggle, .react-flow .react-flow__controls-button, [role="alertdialog"] .theme-drawer-header) { background: transparent; }
 html[data-effect] .react-flow .react-flow__controls-button:hover { background: var(--surface-hover); }

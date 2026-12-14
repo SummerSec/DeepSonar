@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -251,6 +252,7 @@ test("human message timeline cards show live target Hub stage and jump button wi
   const members = buildGroupChatMembers([
     makeJob({ id: "hub-prov", type: "hub_reason", status: "provisioning" }),
     makeJob({ id: "hub-pend", type: "hub_reason", status: "pending" }),
+    makeJob({ id: "worker-run", type: "explore", role_name: "Explore", status: "running" }),
     makeJob({ id: "hub-done", type: "hub_reason", status: "succeeded" }),
   ], []);
   const byId = new Map(members.map((m) => [m.jobId, m]));
@@ -268,8 +270,16 @@ test("human message timeline cards show live target Hub stage and jump button wi
     targetMember: byId.get("hub-pend") ?? null,
     canvasPaused: true,
   });
-  assert.equal(pausedStage?.label, "任务已暂停，待恢复启动");
+  assert.equal(pausedStage?.label, "Hub 待调度（任务已暂停）");
   assert.equal(pausedStage?.tone, "paused");
+
+  const pausedActiveWorkerStage = describeHumanMessageTargetStage({
+    message: { target_kind: "job", target_job_id: "worker-run", canvas_paused: true },
+    targetMember: byId.get("worker-run") ?? null,
+    canvasPaused: true,
+  });
+  assert.equal(pausedActiveWorkerStage?.label, "@explore 运行中（任务已暂停）");
+  assert.equal(pausedActiveWorkerStage?.tone, "active");
 
   const doneStage = describeHumanMessageTargetStage({
     message: { target_kind: "hub", target_job_id: "hub-done" },
@@ -310,4 +320,30 @@ test("human message timeline cards show live target Hub stage and jump button wi
   assert.match(html, /查看 Hub 实时流/);
   assert.match(html, /不代表 Agent 已确认/);
   assert.doesNotMatch(html, /Agent 确认摘要|is-acknowledged/);
+});
+
+test("group chat timeline cards disable flex-shrink so overflow:hidden never collapses card height", () => {
+  const interactionsCss = readFileSync(new URL("../interactions.css", import.meta.url), "utf8");
+  const chatCardRule = interactionsCss.slice(
+    interactionsCss.indexOf(".ds-chat-card {"),
+    interactionsCss.indexOf(".ds-chat-card--human {"),
+  );
+  assert.match(chatCardRule, /flex-shrink:\s*0/);
+  const chatShellRule = interactionsCss.slice(
+    interactionsCss.indexOf(".ds-chat-shell {"),
+    interactionsCss.indexOf("@media (max-width: 820px)"),
+  );
+  assert.match(chatShellRule, /min-width:\s*0/);
+
+  const groupChatSource = readFileSync(new URL("./TaskGroupChat.tsx", import.meta.url), "utf8");
+  assert.match(groupChatSource, /aria-label="收起成员栏"/);
+  assert.match(groupChatSource, /aria-label="展开成员栏"/);
+  assert.match(groupChatSource, /ds-chat-rail-selection/);
+  assert.match(groupChatSource, /ds-chat-member-status/);
+  assert.match(groupChatSource, /handoffEndedMemberToHub/);
+  assert.match(groupChatSource, /formatHumanMessageSubmitFeedback/);
+
+  const composerSource = readFileSync(new URL("../components/InlineJobMessageComposer.tsx", import.meta.url), "utf8");
+  assert.match(composerSource, /带此成员上下文转交 Hub/);
+  assert.match(composerSource, /formatHumanMessageSubmitFeedback/);
 });

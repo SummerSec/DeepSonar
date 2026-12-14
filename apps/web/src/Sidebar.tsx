@@ -10,7 +10,8 @@ import { useConfirmDialog } from "./components/ConfirmDialog";
 import { MarkdownView } from "./MarkdownView";
 import { HumanEventSummary } from "./HumanEventSummary";
 import { HumanMessageList } from "./HumanMessageList";
-import { SEVERITY_COLOR, STATUS_COLOR, VERIFICATION_META } from "./semantics";
+import { SEVERITY_COLOR, VERIFICATION_META } from "./semantics";
+import { StatusBadge } from "./ui";
 
 const CANCELLABLE_NODE = new Set(["pending", "claimed", "provisioning", "running", "waiting_human"]);
 
@@ -23,13 +24,7 @@ const EVENT_COLOR: Record<string, string> = {
 };
 
 function StatusDot({ status }: { status: string }) {
-  const c = STATUS_COLOR[status] ?? "#71717a";
-  return (
-    <span className="flex items-center gap-1.5">
-      <span className="inline-block size-1.5 rounded-full" style={{ background: c }} />
-      <span className="font-mono text-[13px]" style={{ color: c }}>{status}</span>
-    </span>
-  );
+  return <StatusBadge status={status} />;
 }
 
 function Field({ k, v, markdown = true }: { k: string; v: string; markdown?: boolean }) {

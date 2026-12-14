@@ -31,6 +31,7 @@ import { projectJobActions } from "./task-workbench/task-actions";
 import { canAccessAnyScope } from "./permissions";
 import { SeverityBadge, StatusBadge, formatTime } from "./ui";
 import { AuditTimelineList } from "./components/interactions/AuditTimelineList";
+import { ActionButton, MotionDrawerShell, SlidingTabPill } from "./components/interactions/ActionPrimitives";
 import { ContextBudgetPanel } from "./components/interactions/ContextBudgetPanel";
 import { EffectReconciliationView, splitJobUnsettledEffects } from "./components/EffectReconciliationView";
 
@@ -575,30 +576,17 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
   ) : null;
 
   const drawer = (
-    <div
-      className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
-      role="dialog"
-      aria-modal="true"
-      aria-label="运行详情"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
-    >
-      <aside className="theme-drawer flex h-full min-h-0 min-w-0 w-full max-w-[1320px] flex-col border-l">
+    <MotionDrawerShell aria-label="运行详情" maxWidthClass="max-w-[1320px]" onClose={onClose}>
         <header className="theme-drawer-header theme-divider flex shrink-0 flex-wrap items-start gap-3 border-b px-5 py-4">
           <div className="min-w-0 flex-1">
             <div className="font-mono text-[10px] uppercase tracking-[.18em] text-zinc-600">
               运行详情
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-2">
-              <span className="font-mono text-[13px] text-zinc-200">
+              <span className="font-mono text-[13px] font-medium text-[var(--text-strong)]">
                 {detail?.job.type ?? "加载运行…"}
               </span>
               {detail && <StatusBadge status={detail.job.status} />}
-              {active && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-acc-500/10 px-2 py-0.5 font-mono text-[10px] text-acc-300 ring-1 ring-acc-400/20">
-                  <span className="deepsonar-live-dot inline-block size-1.5 rounded-full bg-acc-400" />
-                  运行中
-                </span>
-              )}
             </div>
             {detail && (
               <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px]">
@@ -619,42 +607,47 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
               </button>
             )}
           </div>
-          <div className="flex w-full shrink-0 items-center justify-end gap-2 sm:w-auto">
+          <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:w-auto">
             {detail && RESUMABLE.has(detail.job.status) && allowJobRetry && (
               <>
-                <button
-                  type="button"
+                <ActionButton
+                  variant="secondary"
+                  size="sm"
+                  busy={rerunBusy === "resume"}
+                  busyLabel="入队中…"
                   disabled={rerunBusy !== null}
                   onClick={() => void rerun("resume")}
                   title="使用该 Job 创建时的旧冻结快照；身份漂移时拒绝"
-                  className="inline-flex items-center gap-1.5 rounded-full bg-white/[.04] px-3 py-2 font-mono text-[11px] text-zinc-300 ring-1 ring-white/[.08] transition-colors hover:bg-white/[.08] disabled:opacity-50"
+                  icon={<ArrowClockwise size={14} />}
                 >
-                  <ArrowClockwise size={14} />
-                  {rerunBusy === "resume" ? "入队中…" : "旧快照重跑"}
-                </button>
-                <button
-                  type="button"
+                  旧快照重跑
+                </ActionButton>
+                <ActionButton
+                  variant="primary"
+                  size="sm"
+                  busy={rerunBusy === "current"}
+                  busyLabel="入队中…"
                   disabled={rerunBusy !== null}
                   onClick={() => void rerun("current")}
                   title="按当前 RoleConfig、凭据和运行镜像重冻快照"
-                  className="inline-flex items-center gap-1.5 rounded-full bg-acc-500/[.08] px-3 py-2 font-mono text-[11px] text-acc-300 ring-1 ring-acc-400/20 transition-colors hover:bg-acc-500/[.14] disabled:opacity-50"
+                  icon={<ArrowClockwise size={14} weight="bold" />}
                 >
-                  <ArrowClockwise size={14} weight="bold" />
-                  {rerunBusy === "current" ? "入队中…" : "当前配置重跑"}
-                </button>
+                  当前配置重跑
+                </ActionButton>
               </>
             )}
             {detail && ACTIVE.has(detail.job.status) && (
-              <button
-                type="button"
-                disabled={forceBusy}
+              <ActionButton
+                variant="danger"
+                size="sm"
+                busy={forceBusy}
+                busyLabel="退出中…"
                 onClick={() => void forceExit()}
                 title="强制退出：取消 Job 并回收沙箱"
-                className="inline-flex items-center gap-1.5 rounded-full bg-red-500/[.08] px-3 py-2 font-mono text-[11px] text-red-300 ring-1 ring-red-400/20 transition-colors hover:bg-red-500/[.14] disabled:opacity-50"
+                icon={<Stop size={14} weight="fill" />}
               >
-                <Stop size={14} weight="fill" />
-                {forceBusy ? "退出中…" : "强制退出"}
-              </button>
+                强制退出
+              </ActionButton>
             )}
             <button
               type="button"
@@ -709,24 +702,30 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
         )}
 
         <nav className="theme-divider flex min-w-0 shrink-0 gap-1 overflow-x-auto border-b p-2">
-          {tabs.map(([key, label, count]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setTab(key)}
-              className={`shrink-0 whitespace-nowrap rounded-full px-3 py-2 text-[11px] ${
-                tab === key ? "theme-chip" : "text-zinc-600 hover:opacity-80"
-              }`}
-            >
-              {label}
-              {key === "live" && active && (
-                <span className="ml-1.5 inline-block size-1.5 rounded-full bg-acc-400 deepsonar-live-dot" />
-              )}
-              {count !== null ? (
-                <span className="ml-1.5 font-mono text-[9px] text-zinc-600">{count}</span>
-              ) : null}
-            </button>
-          ))}
+          {tabs.map(([key, label, count]) => {
+            const selected = tab === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setTab(key)}
+                className={`relative shrink-0 whitespace-nowrap rounded-full px-3 py-2 text-[11px] transition-colors ${
+                  selected ? "text-[var(--text-strong)]" : "text-zinc-500 hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                }`}
+              >
+                {selected && <SlidingTabPill layoutId="job-detail-tab-selection" />}
+                <span className="relative z-[1] inline-flex items-center">
+                  {label}
+                  {key === "live" && active && (
+                    <span className="ml-1.5 inline-block size-1.5 rounded-full bg-[var(--badge-running)] deepsonar-live-dot" />
+                  )}
+                  {count !== null ? (
+                    <span className="ml-1.5 font-mono text-[9px] text-zinc-500">{count}</span>
+                  ) : null}
+                </span>
+              </button>
+            );
+          })}
         </nav>
 
         <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
@@ -1244,8 +1243,7 @@ export function JobDetailPanel({ jobId, onClose, messages = [], targetNodeId, on
             </div>
           )}
         </div>
-      </aside>
-    </div>
+    </MotionDrawerShell>
   );
   return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
 }

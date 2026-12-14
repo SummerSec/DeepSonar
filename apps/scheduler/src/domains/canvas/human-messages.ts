@@ -287,7 +287,6 @@ export async function createHumanMessage(input: {
       });
       throw new HumanInterventionError(409, blocker.code, blocker.message);
     }
-
     const humanNodeId = randomUUID();
     const [humanNode] = await tx`
       INSERT INTO canvas_nodes ${tx({
@@ -311,21 +310,21 @@ export async function createHumanMessage(input: {
           AND status IN ('pending','claimed','provisioning','running') ORDER BY created_at DESC LIMIT 1`;
     }
     if (!targetJob) {
-      if (triggeredNewHub) {
+      if (input.target.kind === "hub") {
         const [root] = await tx`SELECT status FROM canvas_nodes WHERE canvas_id=${input.canvasId} AND node_type='root' LIMIT 1`;
-        const [{ count }] = await tx<[{ count: number }]>`
+        const [hubRounds] = await tx<[{ count: number }]>`
           SELECT COUNT(*)::int AS count FROM jobs
           WHERE canvas_id=${input.canvasId} AND type='hub_reason' AND status='succeeded'`;
         const rules = await rulesForProject(tx as unknown as typeof sql, String(canvas.project_id));
         const blocker = classifyHubWakeBlocker({
           canvasStatus: String(canvas.status ?? ""),
-          rootStatus: (root?.status as string | null) ?? null,
-          succeededHubRounds: Number(count ?? 0),
+          rootStatus: root ? String(root.status ?? "") : null,
+          succeededHubRounds: Number(hubRounds?.count ?? 0),
           maxHubRounds: rules.maxHubRounds,
         });
         throw new HumanInterventionError(409, blocker.code, blocker.message);
       }
-      throw new HumanInterventionError(409, "HUMAN_MESSAGE_TARGET_UNAVAILABLE", "无法建立人类消息目标 Job，请核对目标运行状态后重试。");
+      throw new HumanInterventionError(409, "TARGET_NOT_ACTIVE", "无法建立人类消息目标 Job。");
     }
 
     // 保证人工消息节点在研究地图拓扑中有入边，不被 BFS 判为不可达孤岛
@@ -396,8 +395,10 @@ export async function createHumanMessage(input: {
       console.error(`[human-message] unexpected delivery rejection message=${input.id}:`, boundedError(error));
     });
   }
-  const enriched = result.canvasPaused ? { ...result.message, canvas_paused: true } : result.message;
-  return result.message.request_id ? { ...enriched, reply_state: "reply_saved" } : enriched;
+  const payload = result.message.request_id
+    ? { ...result.message, reply_state: "reply_saved" }
+    : { ...result.message };
+  return result.canvasPaused ? { ...payload, canvas_paused: true } : payload;
 }
 
 export async function acknowledgeHumanMessage(jobId: string, messageId: string, summary?: string): Promise<Record<string, unknown>> {

@@ -11,22 +11,15 @@ import { projectScopeAllows } from "../../project-scope.js";
 import {
   queryTrafficScopeFacets,
   resolveTrafficScope,
-  type TrafficScopeAttemptFacet,
-  type TrafficScopeCanvasFacet,
-  type TrafficScopeJobFacet,
-  type TrafficScopeProjectFacet,
 } from "./scope-facets.js";
 import {
+  InvalidTrafficFilterError,
   classifyMimeCategory,
   compileSearchMatcher,
   detectHasParams,
   evaluateBurpFilters,
   extractResponseContentType,
   needsPayloadForBurpFilter,
-  type BurpHistoryTab,
-  type BurpMimeType,
-  type BurpSearchLocation,
-  type BurpStatusClass,
 } from "./burp-filter.js";
 import {
   DEFAULT_MAX_BYTES_PER_ATTEMPT,
@@ -40,275 +33,49 @@ import {
   type CaptureStatus,
   type FrozenTrafficAuditSnapshot,
   type IngestTrafficRecordInput,
-  type PathEvidence,
   type RawTrafficPayload,
   type TrafficAuditPolicy,
-  type TrafficClass,
-  type TrafficProtocol,
   type TrafficSearchWindowMeta,
   type TrafficSortDir,
 } from "./contract.js";
+import {
+  decodeTrafficCursor,
+  encodeTrafficCursor,
+  extractRowCursorKey,
+  isAfterTrafficCursor,
+  type TrafficCursorKey,
+} from "./cursor.js";
 import {
   TrafficAuditSeqConflictError,
   compareExistingTrafficRecord,
   type IncomingTrafficRecordFingerprint,
 } from "./ingest-idempotency.js";
+import {
+  defaultTrafficAuditPolicy,
+  mapEvidenceRow,
+  mapPolicyRow,
+  mapSessionRow,
+  type TaskTrafficCaptureState,
+  type TrafficCaptureSessionRecord,
+  type TrafficEvidenceDetail,
+  type TrafficEvidenceSummary,
+  type TrafficQueryFacets,
+  type TrafficQueryFilters,
+  type TrafficQueryResult,
+} from "./mappers.js";
 
-export { TrafficAuditSeqConflictError };
+export { TrafficAuditSeqConflictError, defaultTrafficAuditPolicy };
+export type {
+  TaskTrafficCaptureState,
+  TrafficCaptureSessionRecord,
+  TrafficEvidenceDetail,
+  TrafficEvidenceSummary,
+  TrafficQueryFacets,
+  TrafficQueryFilters,
+  TrafficQueryResult,
+};
 
 type Db = typeof defaultSql;
-
-export interface TrafficCaptureSessionRecord {
-  id: string;
-  project_id: string;
-  canvas_id: string;
-  job_id: string;
-  attempt_id: string;
-  agent_instance_id: string | null;
-  agent_role: string;
-  capture_mode: CaptureMode;
-  status: CaptureSessionStatus;
-  decryption_authorized: boolean;
-  records_captured: number;
-  records_dropped: number;
-  bytes_captured: number;
-  bytes_limit: number;
-  alert_code: string | null;
-  alert_message: string | null;
-  started_at: string;
-  ended_at: string | null;
-  updated_at: string;
-}
-
-export interface TrafficEvidenceSummary {
-  id: string;
-  project_id: string;
-  canvas_id: string;
-  job_id: string;
-  attempt_id: string;
-  project_name?: string | null;
-  canvas_title?: string | null;
-  job_type?: string | null;
-  job_role_name?: string | null;
-  attempt_no?: number | null;
-  seq: number;
-  agent_instance_id: string | null;
-  agent_role: string;
-  attribution_status: "verified" | "sandbox_shared" | "unknown";
-  traffic_class: TrafficClass;
-  protocol: TrafficProtocol;
-  capture_status: CaptureStatus;
-  visibility_reason: string | null;
-  method: string | null;
-  scheme: string | null;
-  target_host: string | null;
-  target_port: number | null;
-  path_query: string | null;
-  status_code: number | null;
-  observed_proxy_entry: string | null;
-  observed_target_ip: string | "unknown";
-  observed_egress_ip: string | "unknown";
-  path_evidence: PathEvidence;
-  dns_evidence: Record<string, unknown> | null;
-  summary: Record<string, unknown>;
-  has_raw_payload: boolean;
-  blob_sha256: string | null;
-  blob_bytes: number;
-  expires_at: string;
-  deleted_at: string | null;
-  deleted_by: string | null;
-  deletion_reason: string | null;
-  observed_at: string;
-  created_at: string;
-  /** Non-empty when a Burp search query matched specific sections (url, req_headers, req_body, resp_headers, resp_body). */
-  matched_in?: BurpSearchLocation[];
-}
-
-export interface TrafficEvidenceDetail extends TrafficEvidenceSummary {
-  raw_visibility: "available" | "unavailable" | "expired" | "deleted" | "metadata_only";
-}
-
-export interface TrafficQueryFilters {
-  actorProjectId?: string | null;
-  lockedProjectId?: string;
-  lockedCanvasId?: string;
-  projectId?: string;
-  projectIds?: string[];
-  canvasId?: string;
-  canvasIds?: string[];
-  jobId?: string;
-  jobIds?: string[];
-  attemptId?: string;
-  attemptIds?: string[];
-  agentInstanceId?: string;
-  attributionStatus?: string;
-  trafficClass?: string;
-  trafficClasses?: string[];
-  protocol?: string;
-  protocols?: string[];
-  captureStatus?: string;
-  captureStatuses?: string[];
-  targetHost?: string;
-  targetHosts?: string[];
-  targetIps?: string[];
-  egressIps?: string[];
-  agentInstanceIds?: string[];
-  proxyOrEgressIp?: string;
-  historyTab?: BurpHistoryTab;
-  inScopeOnly?: boolean;
-  hasParams?: boolean;
-  methods?: string[];
-  statusClasses?: BurpStatusClass[];
-  mimeTypes?: BurpMimeType[];
-  showExtensions?: string[];
-  hideExtensions?: string[];
-  q?: string;
-  searchIn?: BurpSearchLocation[];
-  regex?: boolean;
-  caseSensitive?: boolean;
-  negativeSearch?: boolean;
-  from?: string;
-  to?: string;
-  sortDir?: TrafficSortDir;
-  limit?: number;
-  offset?: number;
-}
-
-export type TaskTrafficCaptureState =
-  | "observed"
-  | "no_traffic_observed"
-  | "not_attached"
-  | "incomplete"
-  | "failed";
-
-export interface TrafficQueryFacets {
-  target_ips: string[];
-  egress_ips: string[];
-  proxy_entries: string[];
-  target_hosts: string[];
-  agent_instance_ids: string[];
-  job_ids: string[];
-  attempt_ids: string[];
-  projects: TrafficScopeProjectFacet[];
-  canvases: TrafficScopeCanvasFacet[];
-  jobs: TrafficScopeJobFacet[];
-  attempts: TrafficScopeAttemptFacet[];
-}
-
-export interface TrafficQueryResult {
-  items: TrafficEvidenceSummary[];
-  total: number;
-  has_more: boolean;
-  capture_state: TaskTrafficCaptureState;
-  sessions: TrafficCaptureSessionRecord[];
-  facets: TrafficQueryFacets;
-  search_window?: TrafficSearchWindowMeta;
-}
-
-export function defaultTrafficAuditPolicy(projectId: string): TrafficAuditPolicy {
-  return {
-    project_id: projectId,
-    enabled: false,
-    allow_tls_decryption: false,
-    authorized_scope: {},
-    retention_days: DEFAULT_RETENTION_DAYS,
-    max_bytes_per_attempt: DEFAULT_MAX_BYTES_PER_ATTEMPT,
-    max_bytes_per_project: DEFAULT_MAX_BYTES_PER_PROJECT,
-    updated_by: null,
-    updated_at: null,
-  };
-}
-
-function mapPolicyRow(projectId: string, row: Record<string, unknown> | undefined): TrafficAuditPolicy {
-  if (!row) return defaultTrafficAuditPolicy(projectId);
-  return {
-    project_id: String(row.project_id),
-    enabled: Boolean(row.enabled),
-    allow_tls_decryption: Boolean(row.allow_tls_decryption),
-    authorized_scope: (row.authorized_scope_json ?? {}) as TrafficAuditPolicy["authorized_scope"],
-    retention_days: Number(row.retention_days ?? DEFAULT_RETENTION_DAYS),
-    max_bytes_per_attempt: Number(row.max_bytes_per_attempt ?? DEFAULT_MAX_BYTES_PER_ATTEMPT),
-    max_bytes_per_project: Number(row.max_bytes_per_project ?? DEFAULT_MAX_BYTES_PER_PROJECT),
-    updated_by: row.updated_by ? String(row.updated_by) : null,
-    updated_at: row.updated_at ? new Date(String(row.updated_at)).toISOString() : null,
-  };
-}
-
-function mapSessionRow(row: Record<string, unknown>): TrafficCaptureSessionRecord {
-  return {
-    id: String(row.id),
-    project_id: String(row.project_id),
-    canvas_id: String(row.canvas_id),
-    job_id: String(row.job_id),
-    attempt_id: String(row.attempt_id),
-    agent_instance_id: row.agent_instance_id ? String(row.agent_instance_id) : null,
-    agent_role: String(row.agent_role ?? "unknown"),
-    capture_mode: String(row.capture_mode) as CaptureMode,
-    status: String(row.status) as CaptureSessionStatus,
-    decryption_authorized: Boolean(row.decryption_authorized),
-    records_captured: Number(row.records_captured ?? 0),
-    records_dropped: Number(row.records_dropped ?? 0),
-    bytes_captured: Number(row.bytes_captured ?? 0),
-    bytes_limit: Number(row.bytes_limit ?? DEFAULT_MAX_BYTES_PER_ATTEMPT),
-    alert_code: row.alert_code ? String(row.alert_code) : null,
-    alert_message: row.alert_message ? String(row.alert_message) : null,
-    started_at: new Date(String(row.started_at)).toISOString(),
-    ended_at: row.ended_at ? new Date(String(row.ended_at)).toISOString() : null,
-    updated_at: new Date(String(row.updated_at)).toISOString(),
-  };
-}
-
-function mapEvidenceRow(row: Record<string, unknown>): TrafficEvidenceSummary {
-  const pathEvidence = (row.path_evidence_json ?? {}) as PathEvidence;
-  const expired = new Date(String(row.expires_at)).getTime() <= Date.now();
-  const effectiveStatus: CaptureStatus = row.deleted_at
-    ? "deleted"
-    : expired && row.capture_status !== "deleted"
-      ? "expired"
-      : (String(row.capture_status) as CaptureStatus);
-
-  return {
-    id: String(row.id),
-    project_id: String(row.project_id),
-    canvas_id: String(row.canvas_id),
-    job_id: String(row.job_id),
-    attempt_id: String(row.attempt_id),
-    project_name: row.project_name ? String(row.project_name) : null,
-    canvas_title: row.canvas_title ? String(row.canvas_title) : null,
-    job_type: row.job_type ? String(row.job_type) : null,
-    job_role_name: row.job_role_name ? String(row.job_role_name) : null,
-    attempt_no: row.attempt_no === null || row.attempt_no === undefined ? null : Number(row.attempt_no),
-    seq: Number(row.seq),
-    agent_instance_id: row.agent_instance_id ? String(row.agent_instance_id) : null,
-    agent_role: String(row.agent_role ?? "unknown"),
-    attribution_status: String(row.attribution_status) as TrafficEvidenceSummary["attribution_status"],
-    traffic_class: String(row.traffic_class) as TrafficClass,
-    protocol: String(row.protocol) as TrafficProtocol,
-    capture_status: effectiveStatus,
-    visibility_reason: row.visibility_reason ? String(row.visibility_reason) : null,
-    method: row.method ? String(row.method) : null,
-    scheme: row.scheme ? String(row.scheme) : null,
-    target_host: row.target_host ? String(row.target_host) : null,
-    target_port: row.target_port === null || row.target_port === undefined ? null : Number(row.target_port),
-    path_query: row.path_query ? String(row.path_query) : null,
-    status_code: row.status_code === null || row.status_code === undefined ? null : Number(row.status_code),
-    observed_proxy_entry: row.observed_proxy_entry ? String(row.observed_proxy_entry) : null,
-    observed_target_ip: row.observed_target_ip ? String(row.observed_target_ip) : "unknown",
-    observed_egress_ip: row.observed_egress_ip ? String(row.observed_egress_ip) : "unknown",
-    path_evidence: pathEvidence,
-    dns_evidence: (row.dns_evidence_json ?? null) as Record<string, unknown> | null,
-    summary: (row.summary_json ?? {}) as Record<string, unknown>,
-    has_raw_payload: Boolean(row.blob_key) && !row.deleted_at && !expired,
-    blob_sha256: row.blob_sha256 ? String(row.blob_sha256) : null,
-    blob_bytes: Number(row.blob_bytes ?? 0),
-    expires_at: new Date(String(row.expires_at)).toISOString(),
-    deleted_at: row.deleted_at ? new Date(String(row.deleted_at)).toISOString() : null,
-    deleted_by: row.deleted_by ? String(row.deleted_by) : null,
-    deletion_reason: row.deletion_reason ? String(row.deletion_reason) : null,
-    observed_at: new Date(String(row.observed_at)).toISOString(),
-    created_at: new Date(String(row.created_at)).toISOString(),
-  };
-}
 
 export async function getProjectTrafficAuditPolicy(
   projectId: string,
@@ -750,7 +517,12 @@ export async function queryTrafficEvidence(
   blobStore?: BlobStore,
 ): Promise<TrafficQueryResult> {
   const limit = Math.min(200, Math.max(1, filters.limit ?? 50));
-  const offset = Math.max(0, filters.offset ?? 0);
+  const sortDir: TrafficSortDir = filters.sortDir === "asc" ? "asc" : "desc";
+  if (filters.cursor && filters.offset !== undefined) {
+    throw new InvalidTrafficFilterError("INVALID_CURSOR", "cursor and offset cannot be combined");
+  }
+  const decodedCursor = filters.cursor ? decodeTrafficCursor(filters.cursor, sortDir) : null;
+  const offset = decodedCursor ? 0 : Math.max(0, filters.offset ?? 0);
   // Compile & validate regex before querying so malformed patterns fail fast with 400.
   const searchMatcher = compileSearchMatcher({
     q: filters.q,
@@ -795,10 +567,15 @@ export async function queryTrafficEvidence(
     || (filters.agentInstanceIds && filters.agentInstanceIds.length > 0),
   );
   const scanLimit = TRAFFIC_POST_FILTER_SCAN_LIMIT;
-  const fetchLimit = hasBurpPostFilter ? scanLimit : limit;
-  const fetchOffset = hasBurpPostFilter ? 0 : offset;
+  // Post-filter queries scan a fixed newest-first window without SQL cursor narrowing;
+  // cursor filtering is then applied in memory so sort_dir flips never change scan coverage.
+  const sqlCursor = hasBurpPostFilter ? null : decodedCursor;
+  const cursorObservedAtUs = sqlCursor?.observedAtUs ?? null;
+  const cursorSeq = sqlCursor?.seq ?? null;
+  const cursorId = sqlCursor?.id ?? null;
+  const fetchLimit = hasBurpPostFilter ? scanLimit : limit + 1;
+  const fetchOffset = hasBurpPostFilter || sqlCursor ? 0 : offset;
 
-  const sortDir: TrafficSortDir = filters.sortDir === "asc" ? "asc" : "desc";
   // Post-filter queries always scan a fixed newest-first candidate window so switching display
   // sort_dir reverses presentation order without changing which records are searched (#1609).
   const orderByClause = !hasBurpPostFilter && sortDir === "asc"
@@ -809,6 +586,7 @@ export async function queryTrafficEvidence(
   const rows = await db`
     SELECT
       r.*,
+      to_char(r.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_observed_at,
       p.name AS project_name,
       c.title AS canvas_title,
       j.type AS job_type,
@@ -850,17 +628,30 @@ export async function queryTrafficEvidence(
       )
       AND (${fromTs}::timestamptz IS NULL OR r.observed_at >= ${fromTs})
       AND (${toTs}::timestamptz IS NULL OR r.observed_at <= ${toTs})
+      AND (
+        ${cursorObservedAtUs}::timestamptz IS NULL
+        OR (${sortDir === "asc"}::boolean AND (r.observed_at, r.seq, r.id) > (${cursorObservedAtUs}::timestamptz, ${cursorSeq}::integer, ${cursorId}::uuid))
+        OR (${sortDir === "desc"}::boolean AND (r.observed_at, r.seq, r.id) < (${cursorObservedAtUs}::timestamptz, ${cursorSeq}::integer, ${cursorId}::uuid))
+      )
     ${orderByClause}
     LIMIT ${fetchLimit} OFFSET ${fetchOffset}`;
 
   let total: number;
   let items: TrafficEvidenceSummary[];
+  let hasMore: boolean;
+  let nextCursor: string | null = null;
   let searchWindow: TrafficSearchWindowMeta | undefined;
-  const scopeTotalCandidates = rows.length > 0 ? Number((rows[0] as Record<string, unknown>)._total ?? rows.length) : 0;
+  let scopeTotalCandidates = rows.length > 0 ? Number((rows[0] as Record<string, unknown>)._total ?? rows.length) : 0;
 
   if (!hasBurpPostFilter) {
+    hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
     total = scopeTotalCandidates;
-    items = rows.map((row) => mapEvidenceRow(row as Record<string, unknown>));
+    items = pageRows.map((row) => mapEvidenceRow(row as Record<string, unknown>));
+    if (hasMore && pageRows.length > 0) {
+      const tailKey = extractRowCursorKey(pageRows[pageRows.length - 1] as Record<string, unknown>);
+      nextCursor = encodeTrafficCursor({ ...tailKey, sortDir });
+    }
   } else {
     const scopeTargetsByProject = new Map<string, string[]>();
     if (filters.inScopeOnly) {
@@ -885,7 +676,7 @@ export async function queryTrafficEvidence(
       mimeTypes: filters.mimeTypes,
     });
     const store = needPayload ? (blobStore ?? getTrafficEvidenceBlobStore()) : null;
-    const matched: TrafficEvidenceSummary[] = [];
+    const matched: Array<{ item: TrafficEvidenceSummary; cursorKey: TrafficCursorKey }> = [];
 
     for (const rawRow of rows) {
       const row = rawRow as Record<string, unknown>;
@@ -928,14 +719,25 @@ export async function queryTrafficEvidence(
         searchMatcher,
       );
       if (verdict.matched) {
-        matched.push(verdict.matchedIn.length > 0 ? { ...mapped, matched_in: verdict.matchedIn } : mapped);
+        matched.push({
+          item: verdict.matchedIn.length > 0 ? { ...mapped, matched_in: verdict.matchedIn } : mapped,
+          cursorKey: extractRowCursorKey(row),
+        });
       }
     }
     if (sortDir === "asc") {
       matched.reverse();
     }
     total = matched.length;
-    items = matched.slice(offset, offset + limit);
+    const pageCandidates = decodedCursor
+      ? matched.filter((entry) => isAfterTrafficCursor(entry.cursorKey, decodedCursor)).slice(0, limit + 1)
+      : matched.slice(offset, offset + limit + 1);
+    hasMore = pageCandidates.length > limit;
+    const pageEntries = hasMore ? pageCandidates.slice(0, limit) : pageCandidates;
+    items = pageEntries.map((entry) => entry.item);
+    if (hasMore && pageEntries.length > 0) {
+      nextCursor = encodeTrafficCursor({ ...pageEntries[pageEntries.length - 1]!.cursorKey, sortDir });
+    }
     searchWindow = {
       truncated: scopeTotalCandidates > rows.length,
       scanned_records: rows.length,
@@ -945,7 +747,7 @@ export async function queryTrafficEvidence(
     };
   }
 
-  const [sessionRows, facetRows, scopeFacets] = await Promise.all([
+  const [sessionRows, facetRows, scopeFacets, fullCountRows] = await Promise.all([
     db`
       SELECT * FROM traffic_capture_sessions s
       WHERE (${resolvedScope.projectIds}::uuid[] IS NULL OR s.project_id = ANY(${resolvedScope.projectIds}::uuid[]))
@@ -986,7 +788,46 @@ export async function queryTrafficEvidence(
         AND (${resolvedScope.attemptIds}::uuid[] IS NULL OR r.attempt_id = ANY(${resolvedScope.attemptIds}::uuid[]))
       LIMIT 500`,
     queryTrafficScopeFacets(db, resolvedScope),
+    sqlCursor
+      ? db`
+          SELECT COUNT(*)::int AS total
+          FROM traffic_evidence_records r
+          WHERE (${resolvedScope.projectIds}::uuid[] IS NULL OR r.project_id = ANY(${resolvedScope.projectIds}::uuid[]))
+            AND (
+              ${resolvedScope.canvasIds}::text[] IS NULL
+              OR r.canvas_id = ANY(${resolvedScope.canvasIds}::text[])
+              OR r.job_id IN (
+                SELECT child.id FROM jobs child
+                JOIN jobs parent ON parent.id = child.parent_job_id
+                WHERE parent.canvas_id = ANY(${resolvedScope.canvasIds}::text[])
+              )
+            )
+            AND (${resolvedScope.jobIds}::uuid[] IS NULL OR r.job_id = ANY(${resolvedScope.jobIds}::uuid[]))
+            AND (${resolvedScope.attemptIds}::uuid[] IS NULL OR r.attempt_id = ANY(${resolvedScope.attemptIds}::uuid[]))
+            AND (
+              ${filters.agentInstanceId ?? null}::text IS NULL
+              OR (${filters.agentInstanceId ?? null} = '__unknown__' AND r.agent_instance_id IS NULL)
+              OR r.agent_instance_id = ${filters.agentInstanceId ?? null}
+            )
+            AND (${filters.attributionStatus ?? null}::text IS NULL OR r.attribution_status = ${filters.attributionStatus ?? null})
+            AND (${filters.trafficClass ?? null}::text IS NULL OR r.traffic_class = ${filters.trafficClass ?? null})
+            AND (${filters.protocol ?? null}::text IS NULL OR r.protocol = ${filters.protocol ?? null})
+            AND (${filters.captureStatus ?? null}::text IS NULL OR r.capture_status = ${filters.captureStatus ?? null})
+            AND (${targetHostPattern}::text IS NULL OR r.target_host ILIKE ${targetHostPattern})
+            AND (
+              ${ipFilter}::text IS NULL
+              OR r.observed_proxy_entry ILIKE ${ipFilter ? `%${ipFilter}%` : null}
+              OR r.observed_egress_ip = ${ipFilter}
+              OR r.observed_target_ip = ${ipFilter}
+            )
+            AND (${fromTs}::timestamptz IS NULL OR r.observed_at >= ${fromTs})
+            AND (${toTs}::timestamptz IS NULL OR r.observed_at <= ${toTs})`
+      : Promise.resolve(null),
   ]);
+  if (sqlCursor && fullCountRows && fullCountRows.length > 0) {
+    scopeTotalCandidates = Number((fullCountRows[0] as Record<string, unknown>).total ?? 0);
+    total = scopeTotalCandidates;
+  }
   const sessions = sessionRows.map((row) => mapSessionRow(row as Record<string, unknown>));
   const collectUnique = (key: string) =>
     [...new Set(facetRows.map((r) => (r as Record<string, unknown>)[key]).filter((v): v is string => typeof v === "string" && v.length > 0))].sort();
@@ -1007,7 +848,8 @@ export async function queryTrafficEvidence(
   return {
     items,
     total,
-    has_more: offset + items.length < total,
+    has_more: hasMore,
+    next_cursor: nextCursor,
     capture_state: computeCaptureState(Math.max(total, scopeTotalCandidates), sessions),
     sessions,
     facets,

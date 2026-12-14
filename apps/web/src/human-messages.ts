@@ -24,6 +24,38 @@ export function humanMessageStatusLabel(status: CanvasHumanMessageStatus): strin
   return HUMAN_MESSAGE_STATUS_META[status].label;
 }
 
+export const ACTIVE_ATTEMPT_JOB_STATUSES = new Set(["claimed", "provisioning", "running"]);
+
+/**
+ * 仅陈述已观测到的事实（已保存、是否已注入、是否已获 Agent 确认、任务是否处于暂停状态），
+ * 不替暂停系统承诺未保证的调度或唤醒行为，也不将非 Hub 目标误称为 Hub 队列。
+ */
+export function formatHumanMessageSubmitFeedback(input: {
+  targetKind: "hub" | "job" | "request";
+  targetLabel?: string | null;
+  status: CanvasHumanMessageStatus;
+  canvasPaused?: boolean;
+  hasActiveAttempt?: boolean;
+}): string {
+  const recipient = input.targetKind === "hub" ? "Hub" : (input.targetLabel?.trim() || "目标成员");
+  const statusFact = input.status === "injected"
+    ? "已注入"
+    : input.status === "acknowledged"
+      ? "已确认"
+      : input.status === "planned"
+        ? "尚未注入"
+        : humanMessageStatusLabel(input.status);
+  const confirmFact = input.status === "acknowledged" ? "Agent 已确认" : "尚未获 Agent 确认";
+  const base = input.targetKind === "request"
+    ? `回复已保存（${statusFact}，${confirmFact}）。`
+    : `消息已保存至 ${recipient}（${statusFact}，${confirmFact}）。`;
+  if (!input.canvasPaused) return base;
+  if (input.hasActiveAttempt || input.status === "injected") {
+    return `${base}当前任务处于暂停状态，目标存在活跃运行，实际投递结果以账本状态为准。`;
+  }
+  return `${base}当前任务处于暂停状态，目标当前无活跃运行，实际投递结果以队列与账本状态为准。`;
+}
+
 export function isActiveHumanMessageTarget(node: CanvasNode | null | undefined): node is CanvasNode {
   return Boolean(
     node

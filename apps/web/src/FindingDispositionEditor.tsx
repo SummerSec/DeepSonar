@@ -1,6 +1,22 @@
 import type { FindingDisposition } from "./api";
 import { DISPOSITION_OPTIONS } from "./ui";
 
+function dispositionActiveStyle(value: string): string {
+  if (value === "confirmed_vuln" || value === "resolved") {
+    return "border-[color-mix(in_srgb,var(--badge-success)_48%,var(--line))] bg-[color-mix(in_srgb,var(--badge-success)_14%,var(--panel))] text-[var(--badge-success)] font-medium";
+  }
+  if (value === "rejected_fp") {
+    return "border-[color-mix(in_srgb,var(--badge-failed)_48%,var(--line))] bg-[color-mix(in_srgb,var(--badge-failed)_14%,var(--panel))] text-[var(--badge-failed)] font-medium";
+  }
+  if (value === "open" || value === "human_reproducing") {
+    return "border-[color-mix(in_srgb,var(--badge-warn)_48%,var(--line))] bg-[color-mix(in_srgb,var(--badge-warn)_14%,var(--panel))] text-[var(--badge-warn)] font-medium";
+  }
+  if (value === "accepted") {
+    return "border-[color-mix(in_srgb,var(--badge-running)_48%,var(--line))] bg-[color-mix(in_srgb,var(--badge-running)_14%,var(--panel))] text-[var(--badge-running)] font-medium";
+  }
+  return "border-[var(--line-strong)] bg-[var(--surface-selected)] text-[var(--text-strong)] font-medium";
+}
+
 export function FindingDispositionEditor({ disposition, verifyStatus, busy, note, onNoteChange, onChange }: {
   disposition: string;
   verifyStatus: string;
@@ -19,13 +35,17 @@ export function FindingDispositionEditor({ disposition, verifyStatus, busy, note
           key={option.value}
           type="button"
           disabled={busy}
+          aria-pressed={active}
           title={option.value === "confirmed_vuln" ? confirmationHint : undefined}
           onClick={() => void onChange(option.value as FindingDisposition)}
-          className={`rounded-lg px-2.5 py-1.5 text-left text-[12px] ring-1 transition-colors disabled:opacity-50 ${
-            active ? "bg-acc-500/15 text-acc-300 ring-acc-400/30" : "theme-surface text-zinc-500 hover:opacity-90"
+          className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[12px] transition-colors disabled:opacity-50 ${
+            active
+              ? dispositionActiveStyle(option.value)
+              : "theme-surface border-[var(--line)] text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-strong)]"
           }`}
         >
-          {option.label}
+          <span>{option.label}</span>
+          {active && <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
         </button>;
       })}
     </div>

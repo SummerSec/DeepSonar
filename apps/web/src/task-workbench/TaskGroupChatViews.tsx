@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, type CanvasHumanMessage } from "../api";
 import { broadcastStatusLabel } from "../canvas-broadcasts";
 import { InlineJobMessageComposer } from "../components/InlineJobMessageComposer";
+import { ActionButton, SemanticChip, SmoothCollapse } from "../components/interactions/ActionPrimitives";
 import { humanMessageStatusLabel } from "../human-messages";
 import { StreamView } from "../LiveStream";
 import { describeProcessStreamPage, mergeStreamRecords, recordsToStreamBlocks } from "../live-stream-model";
@@ -24,12 +25,14 @@ export function ArchivedMemberChat({
   canvasId,
   projectId,
   humanMessages,
+  onHandoffToHub,
   onSent,
 }: {
   member: GroupChatMember;
   canvasId: string;
   projectId: string | null;
   humanMessages: readonly CanvasHumanMessage[];
+  onHandoffToHub?: (member: GroupChatMember) => void;
   onSent: (msg: CanvasHumanMessage) => void;
 }) {
   const [records, setRecords] = useState<Array<Record<string, unknown>>>([]);
@@ -104,8 +107,9 @@ export function ArchivedMemberChat({
               jobType={member.jobType}
               jobStatus={member.status}
               targetNodeId={member.nodeId}
-              targetLabel={member.isHub ? "Hub（将自动唤醒新会话）" : `@${member.handle}`}
+              targetLabel={member.isHub ? "Hub" : `@${member.handle}`}
               allowWakeHub={member.isHub}
+              onHandoffToHub={!member.isHub && onHandoffToHub ? () => onHandoffToHub(member) : undefined}
               onSent={onSent}
             />
           }
@@ -233,22 +237,23 @@ export function GroupTimelineCard({
                 onClick={() => setExpanded((v) => !v)}
                 className="ml-auto inline-flex items-center gap-1 font-mono text-[10px] text-[var(--muted)] hover:text-[var(--text)]"
               >
-                <CaretDown size={11} className={expanded ? "" : "-rotate-90"} />
+                <CaretDown size={11} className={`transition-transform ${expanded ? "" : "-rotate-90"}`} />
                 {expanded ? "收起载荷" : "查看载荷"}
               </button>
             )}
           </div>
-          {expanded && entry.preview && (
-            <pre className="ds-pi-tool-live-out mt-2">{entry.preview}</pre>
-          )}
+          <SmoothCollapse open={expanded && Boolean(entry.preview)}>
+            {entry.preview && <pre className="ds-pi-tool-live-out mt-2">{entry.preview}</pre>}
+          </SmoothCollapse>
         </div>
       </article>
     );
   }
 
   if (entry.kind === "intervention") {
+    const showBody = entry.pending || expanded;
     return (
-      <article className={`ds-chat-card ds-chat-card--intervention${entry.pending ? " is-pending" : ""}`}>
+      <article className={`ds-chat-card ds-chat-card--intervention${entry.pending ? " is-pending" : " is-resolved"}`}>
         <header className="ds-chat-card-head">
           <button
             type="button"
@@ -259,30 +264,51 @@ export function GroupTimelineCard({
             <UserAlert size={12} trigger="none" />
             <span>{entry.sender}</span>
           </button>
-          <span className="font-mono text-[10px] text-amber-400">
-            {entry.pending ? "等待人工回复" : `人工请求 · ${STATUS_LABEL[entry.status] ?? entry.status}`}
-          </span>
+          <SemanticChip
+            tone={entry.pending ? "warn" : "neutral"}
+            dot={entry.pending}
+            live={entry.pending}
+            compact
+            value={entry.pending ? "等待人工回复" : `人工请求 · ${STATUS_LABEL[entry.status] ?? entry.status}`}
+          />
+          {!entry.pending && (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((v) => !v)}
+              className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--muted)] hover:text-[var(--text)]"
+            >
+              <CaretDown size={11} className={`transition-transform ${expanded ? "" : "-rotate-90"}`} />
+              {expanded ? "收起" : "查看详情"}
+            </button>
+          )}
           <span className="ml-auto font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
         </header>
-        <div className="ds-chat-card-body">
-          <p className="text-[13px] leading-relaxed text-[var(--text)]">{entry.reason}</p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {entry.pending && entry.jobId && (
-              <button
-                type="button"
-                onClick={() => onMentionJob(entry.jobId)}
-                className="ds-chat-inline-btn is-accent"
-              >
-                @ 回复此请求
-              </button>
-            )}
-            {entry.jobId && (
-              <button type="button" onClick={() => onSelectMember(entry.jobId!)} className="ds-chat-inline-btn">
-                进入单聊查看上下文
-              </button>
-            )}
+        <SmoothCollapse open={showBody}>
+          <div className="ds-chat-card-body">
+            <p className="text-[13px] leading-relaxed text-[var(--text)]">{entry.reason}</p>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              {entry.pending && entry.jobId && (
+                <ActionButton
+                  variant="warn"
+                  size="xs"
+                  onClick={() => onMentionJob(entry.jobId)}
+                >
+                  @ 回复此请求
+                </ActionButton>
+              )}
+              {entry.jobId && (
+                <ActionButton
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => onSelectMember(entry.jobId!)}
+                >
+                  进入单聊查看上下文
+                </ActionButton>
+              )}
+            </div>
           </div>
-        </div>
+        </SmoothCollapse>
       </article>
     );
   }
@@ -302,28 +328,28 @@ export function GroupTimelineCard({
         <span className="font-mono text-[10px] uppercase text-[var(--muted)]">{entry.nodeType}</span>
         {entry.severity && <SeverityBadge severity={entry.severity} />}
         {entry.status && (
-          <span className="font-mono text-[10px] text-[var(--muted)]">{STATUS_LABEL[entry.status] ?? entry.status}</span>
+          <SemanticChip tone="neutral" compact value={STATUS_LABEL[entry.status] ?? entry.status} />
         )}
         <span className="ml-auto font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
       </header>
       <div className="ds-chat-card-body">
         <div className="text-[13px] font-medium text-[var(--text)]">{entry.title}</div>
         {entry.summary && <p className="mt-1 line-clamp-3 text-[12px] text-[var(--muted)]">{entry.summary}</p>}
-        <div className="mt-2 flex flex-wrap gap-2">
+        <div className="mt-2.5 flex flex-wrap gap-2">
           {entry.nodeType === "finding" && entry.findingId && onOpenFinding && (
-            <button type="button" onClick={() => onOpenFinding(entry.findingId!)} className="ds-chat-inline-btn">
+            <ActionButton variant="secondary" size="xs" onClick={() => onOpenFinding(entry.findingId!)}>
               查看发现详情
-            </button>
+            </ActionButton>
           )}
           {entry.nodeType === "fact" && onOpenFact && (
-            <button type="button" onClick={() => onOpenFact(entry.nodeId)} className="ds-chat-inline-btn">
+            <ActionButton variant="secondary" size="xs" onClick={() => onOpenFact(entry.nodeId)}>
               查看事实详情
-            </button>
+            </ActionButton>
           )}
           {entry.jobId && (
-            <button type="button" onClick={() => onSelectMember(entry.jobId!)} className="ds-chat-inline-btn">
+            <ActionButton variant="ghost" size="xs" onClick={() => onSelectMember(entry.jobId!)}>
               打开成员单聊
-            </button>
+            </ActionButton>
           )}
         </div>
       </div>

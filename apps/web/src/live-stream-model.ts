@@ -43,6 +43,8 @@ export type StreamBlock =
       done: boolean;
       failed?: boolean;
       endedWithoutResult?: boolean;
+      startedAt?: number;
+      completedAt?: number;
     }
   | {
       kind: "user";
@@ -127,6 +129,10 @@ function settleOpenToolsInAttempt(blocks: StreamBlock[], namespace: string): Str
   return changed ? next : blocks;
 }
 
+function validTimestamp(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 export function reduceStreamItem(blocks: StreamBlock[], item: StreamItem): StreamBlock[] {
   const key = streamItemKey(item);
   const namespace = `${item.attempt_id ?? "legacy"}:`;
@@ -141,6 +147,7 @@ export function reduceStreamItem(blocks: StreamBlock[], item: StreamItem): Strea
   }
   if (item.type === "tool.call.started") {
     const formattedInput = formatToolValue(item.input);
+    const startedAt = validTimestamp(item.at);
     if (item.callId) {
       for (let i = blocks.length - 1; i >= 0; i--) {
         const b = blocks[i];
@@ -152,6 +159,7 @@ export function reduceStreamItem(blocks: StreamBlock[], item: StreamItem): Strea
               name: b.name && b.name !== "tool" ? b.name : (item.toolName ?? b.name),
               action: b.action || item.action || "",
               input: b.input ?? formattedInput,
+              startedAt: b.startedAt ?? startedAt,
             },
             ...blocks.slice(i + 1),
           ];
@@ -168,6 +176,7 @@ export function reduceStreamItem(blocks: StreamBlock[], item: StreamItem): Strea
         action: item.action ?? "",
         input: formattedInput,
         done: false,
+        startedAt,
       },
     ];
   }
@@ -187,6 +196,7 @@ export function reduceStreamItem(blocks: StreamBlock[], item: StreamItem): Strea
     return blocks;
   }
   if (item.type === "tool.call.completed") {
+    const completedAt = validTimestamp(item.at);
     const closeAt = (index: number): StreamBlock[] => {
       const b = blocks[index] as Extract<StreamBlock, { kind: "tool" }>;
       return [
@@ -200,6 +210,7 @@ export function reduceStreamItem(blocks: StreamBlock[], item: StreamItem): Strea
           error: formatToolValue(item.error),
           exit: boundedExit(item.exit ?? item.exitCode),
           failed: item.isError === true || item.error !== undefined,
+          completedAt: completedAt ?? b.completedAt,
         },
         ...blocks.slice(index + 1),
       ];
@@ -283,7 +294,7 @@ export function recordsToStreamBlocks(records: Array<Record<string, unknown>>): 
           ? payload.attempt_id
           : undefined,
       seq: Number(record.seq ?? record.job_seq ?? blocks.length + 1),
-      at: Number(record.at ?? record.ts ?? Date.now()),
+      at: record.at != null || record.ts != null ? Number(record.at ?? record.ts) : 0,
       delta: typeof payload.delta === "string" ? payload.delta : undefined,
       toolName: typeof payload.toolName === "string" ? payload.toolName : typeof payload.tool_name === "string" ? payload.tool_name : undefined,
       action: typeof payload.action === "string" ? payload.action : typeof payload.message === "string" ? payload.message : undefined,
@@ -358,7 +369,7 @@ export function describeStartingJobStatus(
 ): string | null {
   if (status === "pending") {
     return options?.canvasPaused
-      ? "任务已暂停，恢复执行后将自动启动并连接实时流"
+      ? "当前任务处于暂停状态，目标尚在等待调度；进入运行态后将连接实时流"
       : "等待调度认领中…（进入运行态后自动连接实时流）";
   }
   if (status === "claimed") return "调度器已认领，正在分配执行资源…（就绪后自动连接实时流）";

@@ -4,11 +4,14 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, type CanvasHumanMessage, type CreateCanvasHumanMessage } from "../api";
 import { createClientUuid } from "../client-uuid";
 import {
+  ACTIVE_ATTEMPT_JOB_STATUSES,
+  formatHumanMessageSubmitFeedback,
   HUMAN_MESSAGE_ACTIVE_STATUSES,
   HUMAN_MESSAGE_MAX_LENGTH,
   humanMessageAssetKey,
 } from "../human-messages";
 import { useHumanMessageRequest } from "../use-human-message-request";
+import { ActionButton } from "./interactions/ActionPrimitives";
 
 const MAX_ATTACHMENTS = 20;
 
@@ -22,6 +25,8 @@ export interface InlineJobMessageComposerProps {
   targetLabel?: string;
   /** 允许对 Hub 即使在终态也直接发消息（后端自动唤醒新 Hub）。 */
   allowWakeHub?: boolean;
+  /** 终态普通 Worker 无法直接注入时，提供带上下文一键转交 Hub 的快捷入口。 */
+  onHandoffToHub?: () => void;
   onSent?: (message: CanvasHumanMessage) => void;
 }
 
@@ -40,6 +45,7 @@ export function InlineJobMessageComposer({
   targetNodeId,
   targetLabel,
   allowWakeHub = false,
+  onHandoffToHub,
   onSent,
 }: InlineJobMessageComposerProps) {
   const inputId = useId();
@@ -153,9 +159,13 @@ export function InlineJobMessageComposer({
       setFiles([]);
       setFeedback({
         tone: "ok",
-        text: isWaitingHuman
-          ? "回复已记录，平台正在核验恢复条件并重新排队（不代表 Agent 已确认）。"
-          : "已写入消息账本并进入注入队列（已注入不代表 Agent 已确认）。",
+        text: formatHumanMessageSubmitFeedback({
+          targetKind: isWaitingHuman ? "request" : target.kind,
+          targetLabel: displayTarget,
+          status: normalized.status,
+          canvasPaused: Boolean(created.canvas_paused),
+          hasActiveAttempt: Boolean(jobStatus && ACTIVE_ATTEMPT_JOB_STATUSES.has(jobStatus)),
+        }),
       });
       onSent?.(normalized);
     } catch (cause) {
@@ -173,10 +183,15 @@ export function InlineJobMessageComposer({
 
   if (!isActive && !(isHub && allowWakeHub)) {
     return (
-      <div className="ds-pi-composer ds-pi-composer--readonly">
-        <span className="font-mono text-[11px] text-[var(--muted)]">
-          当前运行已结束，无法直接向已结束的运行会话注入消息；可在任务「群聊」中发送给 Hub 统筹处理。
+      <div className="ds-pi-composer ds-pi-composer--readonly flex-row flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 font-mono text-[11px] text-[var(--muted)]">
+          当前运行已结束，沙箱已回收且无法直接注入；可转交 Hub 统筹或挂载已有工作区快照派发新运行。
         </span>
+        {onHandoffToHub && (
+          <ActionButton variant="secondary" size="xs" onClick={onHandoffToHub}>
+            带此成员上下文转交 Hub
+          </ActionButton>
+        )}
       </div>
     );
   }
@@ -266,15 +281,18 @@ export function InlineJobMessageComposer({
           >
             <UploadSimple size={14} />
           </button>
-          <button
-            type="button"
+          <ActionButton
+            variant="primary"
+            size="xs"
+            busy={busy}
+            busyLabel="发送中…"
             disabled={!canSubmit}
             onClick={() => void submit()}
+            icon={<Send size={13} trigger="auto" />}
             className="ds-pi-composer-send"
           >
-            <Send size={13} trigger="auto" />
-            <span>{busy ? "发送中…" : "发送"}</span>
-          </button>
+            发送
+          </ActionButton>
         </div>
       </div>
 

@@ -306,25 +306,26 @@ export function describeHumanMessageTargetStage(input: {
 }): GroupChatTargetStage | null {
   if (!input.message.target_job_id) return null;
   const paused = Boolean(input.canvasPaused || input.message.canvas_paused);
+  const pausedSuffix = paused ? "（任务已暂停）" : "";
   const isHub = input.targetMember ? input.targetMember.isHub : input.message.target_kind === "hub";
   const prefix = isHub ? "Hub" : (input.targetMember ? `@${input.targetMember.handle}` : "目标成员");
   const status = input.targetMember?.status ?? "pending";
   if (status === "pending") {
     return paused
-      ? { label: "任务已暂停，待恢复启动", tone: "paused", openLabel: isHub ? "查看 Hub 会话" : "查看目标会话", active: true }
+      ? { label: `${prefix} 待调度（任务已暂停）`, tone: "paused", openLabel: isHub ? "查看 Hub 会话" : "查看目标会话", active: true }
       : { label: `${prefix} 待调度`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
   }
   if (status === "claimed") {
-    return { label: `${prefix} 已认领`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+    return { label: `${prefix} 已认领${pausedSuffix}`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
   }
   if (status === "provisioning") {
-    return { label: `${prefix} 准备沙箱中`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+    return { label: `${prefix} 准备沙箱中${pausedSuffix}`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
   }
   if (status === "running") {
-    return { label: isHub ? "Hub 思考运行中" : `${prefix} 运行中`, tone: "active", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+    return { label: `${isHub ? "Hub 思考运行中" : `${prefix} 运行中`}${pausedSuffix}`, tone: "active", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
   }
   if (status === "waiting_human") {
-    return { label: `${prefix} 等待人工回复`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+    return { label: `${prefix} 等待人工回复${pausedSuffix}`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
   }
   const terminalLabel = TERMINAL_STAGE_LABELS[status] ?? status;
   return {
