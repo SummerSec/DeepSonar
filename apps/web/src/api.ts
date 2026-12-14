@@ -383,6 +383,7 @@ export interface CanvasHumanMessage {
   acknowledged_at: string | null;
   ack_summary: string | null;
   error: string | null;
+  canvas_paused?: boolean;
 }
 
 type CanvasHumanMessageWire = Omit<CanvasHumanMessage, "status"> & {

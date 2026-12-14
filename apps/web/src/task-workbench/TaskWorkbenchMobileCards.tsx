@@ -40,7 +40,7 @@ export function TaskFindingMobileCards({
             {f.summary && <p className="line-clamp-2 break-words text-[12px] leading-5 text-zinc-600">{f.summary}</p>}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[.05] pt-2 text-[11px] text-zinc-500">
               <span className="min-w-0 truncate font-mono">{f.location || "—"}</span>
-              <span className="shrink-0 font-mono">{FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status}</span>
+              <StatusBadge status={f.verify_status} label={FINDING_VERIFY_LABELS[f.verify_status] ?? f.verify_status} live={false} />
             </div>
           </div>
         </article>

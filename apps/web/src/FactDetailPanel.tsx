@@ -7,6 +7,7 @@ import { VERIFICATION_META } from "./semantics";
 import { FactUsagePanel } from "./FactUsagePanel";
 import { MarkdownView } from "./MarkdownView";
 import { SeverityBadge, StatusBadge, formatTime } from "./ui";
+import { ActionButton, MotionDrawerShell } from "./components/interactions/ActionPrimitives";
 import { useConfirmDialog } from "./components/ConfirmDialog";
 
 function shortId(id: string): string {
@@ -111,14 +112,7 @@ export function FactDetailPanel({
   };
 
   const drawer = (
-    <div
-      className="theme-overlay fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Fact 详情"
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-    >
-      <aside className="theme-drawer flex h-full min-h-0 w-full min-w-0 flex-col border-l sm:max-w-[760px]">
+    <MotionDrawerShell aria-label="Fact 详情" maxWidthClass="sm:max-w-[760px]" onClose={onClose}>
         <header className="theme-drawer-header theme-divider shrink-0 border-b px-4 py-4 sm:px-6">
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1">
@@ -138,34 +132,43 @@ export function FactDetailPanel({
               {humanActions.length > 0 && (
                 <div id="fact-trust-actions" className="mt-3 flex flex-wrap gap-2">
                   {humanActions.includes("verified") && (
-                    <button
-                      type="button"
+                    <ActionButton
+                      variant="success"
+                      size="sm"
+                      busy={verificationAction === "verified"}
+                      busyLabel="处理中…"
                       disabled={verificationAction !== null}
                       onClick={() => void resolveFact("verified")}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-acc-500 px-3 py-1.5 text-[11px] font-medium text-ink-950 disabled:opacity-40"
+                      icon={<SealCheck size={13} />}
                     >
-                      <SealCheck size={13} /> {verificationAction === "verified" ? "处理中…" : "确认事实"}
-                    </button>
-                  )}
-                  {humanActions.includes("rejected") && (
-                    <button
-                      type="button"
-                      disabled={verificationAction !== null}
-                      onClick={() => void resolveFact("rejected")}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-red-950/40 px-3 py-1.5 text-[11px] text-red-300 ring-1 ring-red-400/25 disabled:opacity-40"
-                    >
-                      <Prohibit size={13} /> {verificationAction === "rejected" ? "处理中…" : "排除事实"}
-                    </button>
+                      确认事实
+                    </ActionButton>
                   )}
                   {humanActions.includes("needs_human") && (
-                    <button
-                      type="button"
+                    <ActionButton
+                      variant="warn"
+                      size="sm"
+                      busy={verificationAction === "needs_human"}
+                      busyLabel="处理中…"
                       disabled={verificationAction !== null}
                       onClick={() => void resolveFact("needs_human")}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-amber-950/40 px-3 py-1.5 text-[11px] text-amber-200 ring-1 ring-amber-400/25 disabled:opacity-40"
+                      icon={<Warning size={13} />}
                     >
-                      <Warning size={13} /> {verificationAction === "needs_human" ? "处理中…" : "标记待人工"}
-                    </button>
+                      标记待人工
+                    </ActionButton>
+                  )}
+                  {humanActions.includes("rejected") && (
+                    <ActionButton
+                      variant="danger"
+                      size="sm"
+                      busy={verificationAction === "rejected"}
+                      busyLabel="处理中…"
+                      disabled={verificationAction !== null}
+                      onClick={() => void resolveFact("rejected")}
+                      icon={<Prohibit size={13} />}
+                    >
+                      排除事实
+                    </ActionButton>
                   )}
                 </div>
               )}
@@ -292,8 +295,7 @@ export function FactDetailPanel({
             </section>
           </div>
         )}
-      </aside>
-    </div>
+    </MotionDrawerShell>
   );
   return typeof document !== "undefined" ? createPortal(drawer, document.body) : drawer;
 }

@@ -10,9 +10,10 @@ import {
   type KubaiIconComponent,
 } from "kubai-icons-react";
 import { Link } from "react-router-dom";
-import type { TaskAction } from "./types";
+import { ActionButton, SemanticChip, type SemanticTone } from "../components/interactions/ActionPrimitives";
 import { HumanRequestDetails } from "../HumanRequestDetails";
 import { STATUS_LABEL } from "../ui";
+import type { TaskAction } from "./types";
 
 const NEXT_STATE_LABEL: Record<string, string> = {
   ...STATUS_LABEL,
@@ -50,6 +51,19 @@ const PRIORITY_LABEL: Record<TaskAction["priority"], string> = {
   low: "低",
 };
 
+export function actionCardTone(kind: TaskAction["kind"]): SemanticTone {
+  if (kind === "human_decision") return "warn";
+  if (kind === "platform_blocker" || kind === "unknown_effect") return "danger";
+  if (kind === "model_repair" || kind === "transient_retry") return "running";
+  return "neutral";
+}
+
+export function priorityChipTone(priority: TaskAction["priority"]): SemanticTone {
+  if (priority === "critical") return "danger";
+  if (priority === "high") return "warn";
+  return "neutral";
+}
+
 export function TaskActionCard({
   action,
   onOpen,
@@ -58,22 +72,38 @@ export function TaskActionCard({
   onOpen?: (action: TaskAction) => void;
 }) {
   const KindIcon = KIND_ICON[action.kind];
+  const tone = actionCardTone(action.kind);
+  const priorityTone = priorityChipTone(action.priority);
+  const isReply = action.recommended_action === "reply_to_agent";
   const card = (
-    <article className="task-action-card flex min-w-0 flex-col gap-1.5 rounded-2xl px-4 py-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="theme-chip inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium">
-          <KindIcon size={12} trigger="none" aria-hidden="true" />
-          {action.human_request?.subjectLabel ?? KIND_LABEL[action.kind]}
+    <article
+      data-tone={tone}
+      className="task-action-card flex min-w-0 flex-col gap-2 rounded-2xl px-4 py-3"
+    >
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        <SemanticChip
+          tone={tone}
+          dot
+          live={action.kind === "human_decision"}
+          compact
+          value={(
+            <span className="inline-flex items-center gap-1">
+              <KindIcon size={12} trigger="none" aria-hidden="true" />
+              {action.human_request?.subjectLabel ?? KIND_LABEL[action.kind]}
+            </span>
+          )}
+        />
+        <span className="ds-inline-priority" data-tone={priorityTone}>
+          {PRIORITY_LABEL[action.priority]}优先
         </span>
-        <span className="font-mono text-[9px] text-[var(--text-muted)]">{PRIORITY_LABEL[action.priority]}</span>
         {action.reversible ? (
-          <span className="inline-flex items-center gap-1 font-mono text-[9px] text-[var(--text-muted)]">
+          <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--text-muted)]">
             <LockOpen size={11} trigger="none" aria-hidden="true" />
             可撤销
           </span>
         ) : (
-          <span className="inline-flex items-center gap-1 font-mono text-[9px] text-[var(--badge-warn)]">
-            <Lock size={11} trigger="none" aria-hidden="true" />
+          <span className="ds-inline-priority inline-flex items-center gap-1" data-tone="warn">
+            <Lock size={10} trigger="none" aria-hidden="true" />
             不可撤销
           </span>
         )}
@@ -86,7 +116,7 @@ export function TaskActionCard({
       {action.human_request && (
         <>
           <HumanRequestDetails {...action.human_request} />
-          {action.recommended_action === "reply_to_agent" && <p className="break-words text-[11px] leading-5 text-[var(--text-muted)] [overflow-wrap:anywhere]">
+          {isReply && <p className="break-words text-[11px] leading-5 text-[var(--text-muted)] [overflow-wrap:anywhere]">
             回复会进入消息投递；若运行正在等待此回复，平台核验当前权限和恢复条件后，才会重新排队。消息送达、Agent 确认和任务完成分别更新；回复本身不会批准授权。
           </p>}
         </>
@@ -102,14 +132,14 @@ export function TaskActionCard({
           )}
         </div>
         {onOpen && (
-          <button
-            type="button"
+          <ActionButton
+            variant={isReply ? "warn" : tone === "danger" ? "danger" : "secondary"}
+            size="xs"
             onClick={() => onOpen(action)}
-            className="task-action-card-btn inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            iconRight={<ChevronRight size={12} trigger="auto" />}
           >
-            {action.recommended_action === "reply_to_agent" ? "去回复" : "查看"}
-            <ChevronRight size={12} trigger="auto" />
-          </button>
+            {isReply ? "去回复" : "查看"}
+          </ActionButton>
         )}
       </div>
     </article>

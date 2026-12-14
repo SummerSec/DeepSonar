@@ -14,20 +14,50 @@ const DONUT_SIZE = 132;
 const DONUT_RADIUS = 46;
 const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 
-function Legend({ slices, total }: { slices: readonly DashboardSlice[]; total: number }) {
+function Legend({
+  slices,
+  total,
+  activeSliceKey,
+  onSelectSlice,
+}: {
+  slices: readonly DashboardSlice[];
+  total: number;
+  activeSliceKey?: string | null;
+  onSelectSlice?: (slice: DashboardSlice) => void;
+}) {
   if (!slices.length) {
     return <p className="dashboard-chart-empty">暂无分布</p>;
   }
   return (
     <ul className="dashboard-chart-legend">
-      {slices.map((slice) => (
-        <li key={slice.key}>
-          <span className="dashboard-swatch" style={{ background: slice.color }} />
-          <span>{slice.label}</span>
-          <strong>{slice.count}</strong>
-          <small>{total ? Math.round((slice.count / total) * 100) : 0}%</small>
-        </li>
-      ))}
+      {slices.map((slice) => {
+        const active = activeSliceKey === slice.key;
+        if (onSelectSlice) {
+          return (
+            <li key={slice.key} className="is-interactive">
+              <button
+                type="button"
+                aria-pressed={active}
+                className={`dashboard-chart-legend-btn${active ? " is-active" : ""}`}
+                onClick={() => onSelectSlice(slice)}
+              >
+                <span className="dashboard-swatch" style={{ background: slice.color }} />
+                <span>{slice.label}</span>
+                <strong>{slice.count}</strong>
+                <small>{total ? Math.round((slice.count / total) * 100) : 0}%</small>
+              </button>
+            </li>
+          );
+        }
+        return (
+          <li key={slice.key}>
+            <span className="dashboard-swatch" style={{ background: slice.color }} />
+            <span>{slice.label}</span>
+            <strong>{slice.count}</strong>
+            <small>{total ? Math.round((slice.count / total) * 100) : 0}%</small>
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -36,17 +66,26 @@ export function DistributionChart({
   title,
   totalCount,
   slices,
+  activeSliceKey,
+  onSelectSlice,
+  hint,
 }: {
   title: string;
   totalCount: number;
   slices: readonly DashboardSlice[];
+  activeSliceKey?: string | null;
+  onSelectSlice?: (slice: DashboardSlice) => void;
+  hint?: string;
 }) {
   const total = slices.reduce((sum, slice) => sum + slice.count, 0);
   const segments = donutSegments(slices, DONUT_CIRCUMFERENCE);
   const stacked = stackedPercents(slices);
   return (
-    <article className="dashboard-chart">
-      <h3>{title}</h3>
+    <article className={`dashboard-chart${activeSliceKey ? " is-filtered" : ""}`}>
+      <div className="dashboard-chart-head">
+        <h3>{title}</h3>
+        {hint && <span className="dashboard-chart-hint">{hint}</span>}
+      </div>
       <div className="dashboard-chart-body">
         <svg className="dashboard-donut" viewBox={`0 0 ${DONUT_SIZE} ${DONUT_SIZE}`} role="img" aria-label={`${title} ${totalCount}`}>
           <circle className="dashboard-donut-track" cx={DONUT_SIZE / 2} cy={DONUT_SIZE / 2} r={DONUT_RADIUS} />
@@ -57,6 +96,7 @@ export function DistributionChart({
               cy={DONUT_SIZE / 2}
               r={DONUT_RADIUS}
               stroke={segment.color}
+              strokeOpacity={activeSliceKey && activeSliceKey !== segment.key ? 0.3 : 1}
               strokeDasharray={`${segment.dash} ${DONUT_CIRCUMFERENCE - segment.dash}`}
               strokeDashoffset={segment.offset}
             />
@@ -67,10 +107,23 @@ export function DistributionChart({
         <div className="dashboard-chart-side">
           <div className="dashboard-stacked" aria-hidden={stacked.length === 0}>
             {stacked.map((slice) => (
-              <span key={slice.key} style={{ width: `${slice.percent}%`, background: slice.color }} title={`${slice.label} ${slice.count}`} />
+              <span
+                key={slice.key}
+                style={{
+                  width: `${slice.percent}%`,
+                  background: slice.color,
+                  opacity: activeSliceKey && activeSliceKey !== slice.key ? 0.35 : 1,
+                }}
+                title={`${slice.label} ${slice.count}`}
+              />
             ))}
           </div>
-          <Legend slices={slices} total={total} />
+          <Legend
+            slices={slices}
+            total={total}
+            activeSliceKey={activeSliceKey}
+            onSelectSlice={onSelectSlice}
+          />
         </div>
       </div>
     </article>
