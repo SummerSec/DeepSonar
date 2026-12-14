@@ -1388,9 +1388,11 @@ if (!testDatabaseUrl) {
         await sql`UPDATE jobs SET started_at=NULL,finished_at=NULL,error=NULL WHERE id=${timeoutId}`;
         let timeoutProvisions = 0;
         const previousHubEnabled = config.hub.enabled;
+        const [savedGlobalSettings] = await sql`SELECT rules_json FROM global_settings WHERE id='global'`;
         fixtureRuntime.agentMode = "real";
         fixtureRuntime.provider = "fake";
         Object.assign(config.hub, { enabled: false });
+        await sql`UPDATE global_settings SET rules_json=${sql.json({ ...savedGlobalSettings!.rules_json, hubEnabled: false })} WHERE id='global'`;
         runner.provision = async () => {
           timeoutProvisions += 1;
           // 断言回执已在进入 runner.provision 之前落库。
@@ -1402,6 +1404,7 @@ if (!testDatabaseUrl) {
           assert.equal(await dispatcherModule.dispatchOnce(), 1);
         } finally {
           await dispatcherModule.drainInFlight();
+          await sql`UPDATE global_settings SET rules_json=${sql.json(savedGlobalSettings!.rules_json)} WHERE id='global'`;
           Object.assign(config.hub, { enabled: previousHubEnabled });
           fixtureRuntime.agentMode = previousMode;
           fixtureRuntime.provider = previousProvider;
