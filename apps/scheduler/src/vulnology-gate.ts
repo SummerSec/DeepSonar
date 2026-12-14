@@ -1,12 +1,13 @@
 /**
  * DeepSonar 调度器 Verify 与 DeepSonar-Vulnology 形式化验证内核的桥接门禁。
  * - 试用阶段默认观察兼容模式（`DEEPSONAR_VULNOLOGY_ENABLED=true`, `DEEPSONAR_VULNOLOGY_ENFORCE=false`）：
- *   与原有 `fact_first` 流程并行兼容，始终记录 `deduction_proved`、`independent_evidence_bound`、`sources_anchored`、
- *   `formal_verified`、`failed_gates` 与 `correction_hint` 供 Agent 查看，不阻断收口。
- * - 显式开启 `DEEPSONAR_VULNOLOGY_ENFORCE=true` 后切入硬门阻断；未提交 `vulnology` 块时按 `requireRequest` / `requireForProfiles` 决定放行或阻断。
- * - 绝不伪造布尔前提，也不接受 maker 自证或修订版失配的证据计为 `formal_verified`：
- *   仅来自独立成功、支持当前 Finding 且修订版匹配的 Fact 的请求才可计入 `formal_verified`；
- *   来自 `finding.raw_json.vulnology` 的创建方提交仅作只读候选推导检查。
+ *   与原有 `fact_first` 流程并行兼容，拆分记录 `deduction_proved`、`independent_evidence_bound`、
+ *   `sources_anchored`、`artifact_anchored`、`formal_verified`、`failed_gates` 与 `correction_hint`。
+ * - `formal_verified=true`（`status="proved"`）仅在四项同时成立时授出：
+ *   1) Lean 4 推导成立；2) 独立成功且绑定当前 Finding 与修订版的支持 Fact；
+ *   3) Lean 4 完成源码 SHA-256 核验；4) 核验摘要命中当前 Fact 或 Finding 冻结的 Artifact/观测摘要。
+ * - 无源码锚定的纯逻辑独立推导记为 `status="deduction_only"`、`formal_verified=false`，不冒充源码证据确认；
+ *   创建方 `finding.raw_json.vulnology` 仅作只读候选检查，绝不计为 `formal_verified=true`。
  */
 import { VulnologyEvidenceRequest } from "@deepsonar/shared-types";
 import { config } from "./config.js";
@@ -22,6 +23,7 @@ export type VulnologyGateStatus =
   | "disabled"
   | "skipped_no_request"
   | "proved"
+  | "deduction_only"
   | "safe"
   | "rejected"
   | "unavailable";
@@ -31,13 +33,10 @@ export type VulnologyRequestSource = "independent_fact" | "maker_finding_candida
 export type VulnologyGateAudit = {
   status: VulnologyGateStatus;
   mode: "advisory" | "enforce";
-  /** Lean 4 内核是否基于提交前提完成形式化推导（不单独代表源证据成立）。 */
   deduction_proved: boolean;
-  /** 请求是否绑定到独立成功、支持当前 Finding 且修订版匹配的 Fact。 */
   independent_evidence_bound: boolean;
-  /** Lean 4 是否完成至少一处源码区间 SHA-256 核验。 */
   sources_anchored: boolean;
-  /** 仅当 `deduction_proved && independent_evidence_bound` 同时成立时为 true。 */
+  artifact_anchored: boolean;
   formal_verified: boolean;
   enforced: boolean;
   blocking: boolean;
@@ -83,6 +82,7 @@ type ProvenanceRejection = {
 
 type ResolvedVulnologyCandidate = {
   request: VulnologyRequest | null;
+  source_row: Record<string, unknown> | null;
   request_source: VulnologyRequestSource;
   independent_evidence_bound: boolean;
   source_fact_id: string | null;
@@ -120,6 +120,57 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function nonEmptyText(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function extractHexSha256(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().replace(/^sha256:/i, "");
+  return /^[0-9a-f]{64}$/i.test(normalized) ? normalized.toLowerCase() : null;
+}
+
+function collectDigestsInto(target: Set<string>, value: unknown): void {
+  if (!value) return;
+  const direct = extractHexSha256(value);
+  if (direct) {
+    target.add(direct);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectDigestsInto(target, item);
+    return;
+  }
+  if (isObject(value)) {
+    for (const key of ["sha256", "content_sha256", "digest"]) {
+      const hit = extractHexSha256(value[key]);
+      if (hit) target.add(hit);
+    }
+    for (const nested of Object.values(value)) {
+      const hit = extractHexSha256(nested);
+      if (hit) target.add(hit);
+    }
+  }
+}
+
+/** 汇总当前独立 Fact 与 Finding 上冻结的 Artifact/观测 SHA-256 摘要集合。 */
+function collectFrozenArtifactDigests(
+  finding: Record<string, unknown>,
+  sourceRow: Record<string, unknown> | null,
+): Set<string> {
+  const digests = new Set<string>();
+  collectDigestsInto(digests, finding.evidence_refs_json);
+  collectDigestsInto(digests, finding.evidence_refs);
+  collectDigestsInto(digests, finding.artifact_refs);
+  if (sourceRow) {
+    collectDigestsInto(digests, sourceRow.artifact_refs);
+    collectDigestsInto(digests, sourceRow.observed_content_digests);
+    const body = isObject(sourceRow.body_json) ? sourceRow.body_json : isObject(sourceRow.body) ? sourceRow.body : null;
+    const ver = body && isObject(body.verification) ? body.verification : null;
+    if (ver) {
+      collectDigestsInto(digests, ver.artifact_refs);
+      collectDigestsInto(digests, ver.observed_content_digests);
+    }
+  }
+  return digests;
 }
 
 /** 按共享严格有界契约解析单个显式提交的 vulnology 请求对象；不伪造缺失前提。 */
@@ -172,19 +223,9 @@ export function resolveVulnologyCandidate(
       : null;
 
   const rejectionState: { first: ProvenanceRejection | null } = { first: null };
-  const recordRejection = (
-    gate: string,
-    request: VulnologyRequest,
-    factId: string | null,
-    error: string,
-  ) => {
+  const recordRejection = (gate: string, request: VulnologyRequest, factId: string | null, error: string) => {
     if (!rejectionState.first) {
-      rejectionState.first = {
-        gate,
-        rule: request.rule ?? request.cwe ?? null,
-        source_fact_id: factId,
-        error,
-      };
+      rejectionState.first = { gate, rule: request.rule ?? request.cwe ?? null, source_fact_id: factId, error };
     }
   };
 
@@ -194,65 +235,36 @@ export function resolveVulnologyCandidate(
     const factId = nonEmptyText(row.node_id) || null;
     const rowJobId = nonEmptyText(row.source_job_id) || nonEmptyText(row.job_id);
     if (originJobId && (!rowJobId || rowJobId === originJobId)) {
-      recordRejection(
-        "Vulnology.self_attestation_rejected",
-        request,
-        factId,
-        "提交 vulnology 的 Fact 缺少独立来源或与 Finding 创建 Job 相同，禁止自证",
-      );
+      recordRejection("Vulnology.self_attestation_rejected", request, factId, "提交 vulnology 的 Fact 缺少独立来源或与 Finding 创建 Job 相同，禁止自证");
       continue;
     }
     const rowFindingId = nonEmptyText(row.finding_id);
     if (findingId && rowFindingId && rowFindingId !== findingId) {
-      recordRejection(
-        "Vulnology.finding_id_mismatch",
-        request,
-        factId,
-        `Fact 绑定的 finding_id（${rowFindingId}）与当前 Finding（${findingId}）不一致`,
-      );
+      recordRejection("Vulnology.finding_id_mismatch", request, factId, `Fact 绑定的 finding_id（${rowFindingId}）与当前 Finding（${findingId}）不一致`);
       continue;
     }
     const rowJobStatus = nonEmptyText(row.job_status);
     if (rowJobStatus && rowJobStatus !== "succeeded") {
-      recordRejection(
-        "Vulnology.source_job_not_succeeded",
-        request,
-        factId,
-        `提交 vulnology 的来源 Job 状态为 ${rowJobStatus}，非已成功终态`,
-      );
+      recordRejection("Vulnology.source_job_not_succeeded", request, factId, `提交 vulnology 的来源 Job 状态为 ${rowJobStatus}，非已成功终态`);
       continue;
     }
     const rowOutcome = nonEmptyText(row.outcome);
     if (rowOutcome && rowOutcome !== "supports") {
-      recordRejection(
-        "Vulnology.non_supporting_fact",
-        request,
-        factId,
-        `仅支持当前 Finding（outcome="supports"）的独立 Fact 可作为形式化证据来源`,
-      );
+      recordRejection("Vulnology.non_supporting_fact", request, factId, "仅支持当前 Finding（outcome=\"supports\"）的独立 Fact 可作为形式化证据来源");
       continue;
     }
     if (qualifiedIds && factId && !qualifiedIds.has(factId)) {
-      recordRejection(
-        "Vulnology.unqualified_fact",
-        request,
-        factId,
-        `Fact ${factId} 未被当前 fact_first 确认门采纳`,
-      );
+      recordRejection("Vulnology.unqualified_fact", request, factId, `Fact ${factId} 未被当前 fact_first 确认门采纳`);
       continue;
     }
     const rowRevision = nonEmptyText(row.subject_revision);
     if (expectedRevision && rowRevision !== expectedRevision) {
-      recordRejection(
-        "Vulnology.subject_revision_mismatch",
-        request,
-        factId,
-        `Fact 的 subject_revision（${rowRevision || "缺失"}）与当前 Finding 修订版（${expectedRevision}）不一致`,
-      );
+      recordRejection("Vulnology.subject_revision_mismatch", request, factId, `Fact 的 subject_revision（${rowRevision || "缺失"}）与当前 Finding 修订版（${expectedRevision}）不一致`);
       continue;
     }
     return {
       request,
+      source_row: row,
       request_source: "independent_fact",
       independent_evidence_bound: true,
       source_fact_id: factId,
@@ -264,6 +276,7 @@ export function resolveVulnologyCandidate(
   if (rejectionState.first) {
     return {
       request: null,
+      source_row: null,
       request_source: "none",
       independent_evidence_bound: false,
       source_fact_id: rejectionState.first.source_fact_id,
@@ -278,6 +291,7 @@ export function resolveVulnologyCandidate(
     if (fromRaw) {
       return {
         request: fromRaw,
+        source_row: null,
         request_source: "maker_finding_candidate",
         independent_evidence_bound: false,
         source_fact_id: null,
@@ -289,6 +303,7 @@ export function resolveVulnologyCandidate(
 
   return {
     request: null,
+    source_row: null,
     request_source: "none",
     independent_evidence_bound: false,
     source_fact_id: null,
@@ -327,6 +342,7 @@ function emptyAudit(
     deduction_proved: false,
     independent_evidence_bound: false,
     sources_anchored: false,
+    artifact_anchored: false,
     formal_verified: false,
     enforced,
     blocking,
@@ -356,6 +372,9 @@ export function formatVulnologyFailureReason(
   error: string | null,
 ): string | null {
   if (status === "disabled" || status === "proved") return null;
+  if (status === "deduction_only") {
+    return `规则 ${rule ?? "unknown"} 仅完成纯逻辑推导检查，未附带已核验源码与冻结 Artifact SHA-256 锚定，不计为正式证成`;
+  }
   if (status === "skipped_no_request") {
     return "未提交结构化 vulnology 证据块，未执行 Lean 4 形式化验证";
   }
@@ -367,6 +386,9 @@ export function formatVulnologyFailureReason(
   }
   if (failedGates.includes("Vulnology.independent_evidence_required")) {
     return `规则 ${rule ?? "unknown"} 仅基于 Finding 创建方自报候选完成推导，缺少独立复核 Fact 绑定，不得计为形式化证成`;
+  }
+  if (failedGates.includes("Vulnology.unfrozen_source_digest")) {
+    return `规则 ${rule ?? "unknown"} 锚定的源码 SHA-256 未匹配当前冻结 Artifact 或观测摘要，不得计为形式化证成`;
   }
   const gatesPart = failedGates.length > 0 ? `未通过门禁 [${failedGates.join(", ")}]` : "证明前提不满足";
   return `Lean 4 内核拒绝规则 ${rule ?? "unknown"}：${gatesPart}${error ? `（${error}）` : ""}`;
@@ -381,6 +403,7 @@ export function hubVulnologySummary(
     deduction_proved: vulnology.deduction_proved === true,
     independent_evidence_bound: vulnology.independent_evidence_bound === true,
     sources_anchored: vulnology.sources_anchored === true,
+    artifact_anchored: vulnology.artifact_anchored === true,
     formal_verified: vulnology.formal_verified === true,
     mode: vulnology.mode ?? "advisory",
     status: vulnology.status ?? "unknown",
@@ -396,10 +419,7 @@ export function hubVulnologySummary(
   };
 }
 
-/**
- * 为可修正的内核拒绝生成面向 Agent 的明确修改指引（遵循 DeepSonar 平台 API 可修正拒绝原则）。
- * 平台侧验证器故障（unavailable）明确区分，不要求 Agent 盲目重试。
- */
+/** 为可修正拒绝与未锚定推导生成面向 Agent 的明确修改指引。 */
 export function formatVulnologyCorrectionHint(
   status: VulnologyGateStatus,
   failedGates: readonly string[],
@@ -407,10 +427,13 @@ export function formatVulnologyCorrectionHint(
   error: string | null,
 ): string | null {
   if (status === "disabled" || status === "proved") return null;
+  if (status === "deduction_only" || failedGates.includes("Vulnology.unanchored_deduction")) {
+    return "当前仅证实纯逻辑推导；如需源码锚定形式化证成，请在独立 Fact 的 emit_fact.verification.vulnology.sources 附带源码 SHA-256 区间，并与冻结 artifact_refs 摘要保持一致。";
+  }
   if (status === "skipped_no_request") {
     return (
       "缺少结构化 vulnology 证据块：请在独立复核 Fact 的 emit_fact.verification.vulnology（对应 body_json.verification.vulnology / body_json.vulnology）中补充 " +
-      '{"rule":"finding.gate"|"severity.matrix"|"CWE-xxx","evidence":{...}}（可参考 DeepSonar-Skills/shared/finding-schema.md），然后重新提交验证。'
+      '{"rule":"finding.gate"|"severity.matrix"|"CWE-xxx","sources":[...],"evidence":{...}}（可参考 DeepSonar-Skills/shared/finding-schema.md），然后重新提交验证。'
     );
   }
   if (status === "unavailable") {
@@ -418,6 +441,9 @@ export function formatVulnologyCorrectionHint(
   }
   if (failedGates.includes("Vulnology.independent_evidence_required")) {
     return "Finding 创建方提交的 emit_finding.vulnology 仅作只读候选，不能替代独立核验；请由独立 review/test Job 在匹配当前 subject_revision 的 emit_fact.verification.vulnology 中提交核实后的证据前提与源码锚定。";
+  }
+  if (failedGates.includes("Vulnology.unfrozen_source_digest")) {
+    return "Lean 4 核验的源码 SHA-256 未出现在当前 Fact 或 Finding 冻结的 artifact_refs / observed_content_digests 中；请提交匹配冻结 Artifact 摘要的 sources 区间后重新验证。";
   }
   if (failedGates.includes("Vulnology.subject_revision_mismatch")) {
     return `vulnology 证据所属 Fact 的 subject_revision 与当前 Finding 修订版不匹配（${error ?? "版本不符"}）；请在当前修订版下由独立 review/test 重新核验并提交 emit_fact.verification.vulnology。`;
@@ -467,9 +493,7 @@ function recordVulnologyMetric(audit: VulnologyGateAudit): VulnologyGateAudit {
     inc("deepsonar_vulnology_platform_unavailable_total");
   }
   if (typeof audit.elapsed_ms === "number" && Number.isFinite(audit.elapsed_ms) && audit.elapsed_ms >= 0) {
-    observe("deepsonar_vulnology_duration_seconds", audit.elapsed_ms / 1000, {
-      status: audit.status,
-    });
+    observe("deepsonar_vulnology_duration_seconds", audit.elapsed_ms / 1000, { status: audit.status });
   }
   return audit;
 }
@@ -488,9 +512,8 @@ export async function evaluateVulnologyGate(
     opts.requireRequest ?? config.vulnology.requireRequest,
     opts.requireForProfiles ?? config.vulnology.requireForProfiles,
   );
-  if (!enabled) {
-    return emptyAudit("disabled", enforced, false);
-  }
+  if (!enabled) return emptyAudit("disabled", enforced, false);
+
   const candidate = resolveVulnologyCandidate(finding, rows, opts);
   if (candidate.provenance_rejection) {
     const rej = candidate.provenance_rejection;
@@ -504,12 +527,7 @@ export async function evaluateVulnologyGate(
         failedGates,
         formatVulnologyFailureReason("rejected", failedGates, rej.rule, rej.error),
         formatVulnologyCorrectionHint("rejected", failedGates, rej.rule, rej.error),
-        {
-          request_source: "none",
-          source_fact_id: rej.source_fact_id,
-          subject_revision: candidate.subject_revision,
-          rule: rej.rule,
-        },
+        { request_source: "none", source_fact_id: rej.source_fact_id, subject_revision: candidate.subject_revision, rule: rej.rule },
       ),
     );
   }
@@ -526,14 +544,11 @@ export async function evaluateVulnologyGate(
         missingBlocks ? ["Vulnology.request_missing"] : [],
         reason,
         formatVulnologyCorrectionHint("skipped_no_request", ["Vulnology.request_missing"], null, null),
-        {
-          request_source: "none",
-          source_fact_id: null,
-          subject_revision: candidate.subject_revision,
-        },
+        { request_source: "none", source_fact_id: null, subject_revision: candidate.subject_revision },
       ),
     );
   }
+
   const startedAt = Date.now();
   try {
     const client = getSharedClient(opts);
@@ -542,22 +557,37 @@ export async function evaluateVulnologyGate(
     const independentBound = candidate.independent_evidence_bound;
     const verifiedSources = Array.isArray(resp.verified_sources) ? resp.verified_sources : [];
     const sourcesAnchored = verifiedSources.length > 0;
-    const formalVerified = deductionProved && independentBound;
+    const frozenDigests = collectFrozenArtifactDigests(finding, candidate.source_row);
+    const artifactAnchored =
+      sourcesAnchored &&
+      frozenDigests.size > 0 &&
+      verifiedSources.every((src) => frozenDigests.has(src.sha256.toLowerCase()));
+    const formalVerified = deductionProved && independentBound && sourcesAnchored && artifactAnchored;
+
     const rawFailedGates = Array.isArray(resp.failed_gates) ? resp.failed_gates : [];
-    const failedGates =
-      deductionProved && !independentBound
-        ? Array.from(new Set([...rawFailedGates, "Vulnology.independent_evidence_required"]))
-        : rawFailedGates;
-    const status: VulnologyGateStatus = formalVerified
-      ? "proved"
-      : resp.verdict === "safe"
-        ? "safe"
-        : "rejected";
+    const extraGates: string[] = [];
+    let status: VulnologyGateStatus;
+    let errMsg = resp.error ?? null;
+    if (formalVerified) {
+      status = "proved";
+    } else if (deductionProved && !independentBound) {
+      status = "rejected";
+      extraGates.push("Vulnology.independent_evidence_required");
+      errMsg = "Finding 创建方自报候选缺少独立复核 Fact 绑定，不能计为形式化证成";
+    } else if (deductionProved && independentBound && !sourcesAnchored) {
+      status = "deduction_only";
+      extraGates.push("Vulnology.unanchored_deduction");
+      errMsg = "仅完成纯逻辑推导检查，未附带已核验源码 SHA-256 锚定";
+    } else if (deductionProved && independentBound && sourcesAnchored && !artifactAnchored) {
+      status = "rejected";
+      extraGates.push("Vulnology.unfrozen_source_digest");
+      errMsg = "核验源码 SHA-256 未匹配当前冻结 Artifact 或观测摘要";
+    } else {
+      status = resp.verdict === "safe" ? "safe" : "rejected";
+    }
+
+    const failedGates = Array.from(new Set([...rawFailedGates, ...extraGates]));
     const rule = resp.rule ?? request.rule ?? request.cwe ?? null;
-    const errMsg =
-      deductionProved && !independentBound
-        ? "Finding 创建方自报候选缺少独立复核 Fact 绑定，不能计为形式化证成"
-        : (resp.error ?? null);
     const elapsedMs = typeof resp.elapsed_ms === "number" ? resp.elapsed_ms : Math.max(0, Date.now() - startedAt);
     return recordVulnologyMetric({
       status,
@@ -565,6 +595,7 @@ export async function evaluateVulnologyGate(
       deduction_proved: deductionProved,
       independent_evidence_bound: independentBound,
       sources_anchored: sourcesAnchored,
+      artifact_anchored: artifactAnchored,
       formal_verified: formalVerified,
       enforced,
       blocking: enforced && !formalVerified,
@@ -595,12 +626,7 @@ export async function evaluateVulnologyGate(
       ["Vulnology.verifier_unavailable"],
       formatVulnologyFailureReason("unavailable", ["Vulnology.verifier_unavailable"], rule, msg),
       formatVulnologyCorrectionHint("unavailable", ["Vulnology.verifier_unavailable"], rule, msg),
-      {
-        request_source: candidate.request_source,
-        source_fact_id: candidate.source_fact_id,
-        subject_revision: candidate.subject_revision,
-        rule,
-      },
+      { request_source: candidate.request_source, source_fact_id: candidate.source_fact_id, subject_revision: candidate.subject_revision, rule },
     );
     audit.elapsed_ms = Math.max(0, Date.now() - startedAt);
     return recordVulnologyMetric(audit);
@@ -663,7 +689,6 @@ export async function applyVulnologyGateToConfirm(
       new Set([...gate.reasons, ...markers, ...(audit.reason ? [`vulnology_reason:${audit.reason}`] : [])]),
     );
   } else if (!audit.formal_verified) {
-    // 试用兼容模式：不阻断原有 fact_first 收口，但将未通过原因与修正指引写入 advisory_missing 与 reasons 供 Hub / Agent 决定是否返工
     strategy.advisory_missing = Array.from(new Set([...strategy.advisory_missing, ...markers]));
     strategy.reasons = Array.from(
       new Set([

@@ -94,12 +94,14 @@ export function projectVulnologyAuditForPrompt(raw: unknown): Record<string, unk
         .filter((entry): entry is string => entry !== null)
         .slice(0, PROMPT_MAX_FAILED_GATES)
     : [];
+  const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
   return {
     status,
     mode: rec.mode === "enforce" ? "enforce" : "advisory",
-    deduction_proved: rec.deduction_proved === true,
-    independent_evidence_bound: rec.independent_evidence_bound === true,
-    sources_anchored: rec.sources_anchored === true,
+    deduction_proved: optBool(rec.deduction_proved),
+    independent_evidence_bound: optBool(rec.independent_evidence_bound),
+    sources_anchored: optBool(rec.sources_anchored),
+    artifact_anchored: optBool(rec.artifact_anchored),
     formal_verified: rec.formal_verified === true,
     blocking: rec.blocking === true,
     rule: boundedText(rec.rule, 200),

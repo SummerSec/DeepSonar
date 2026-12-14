@@ -325,6 +325,7 @@ test("vulnology gate metrics: records advisory/enforce verification counts, late
         job_status: "succeeded",
         outcome: "supports",
         subject_revision: "rev-m3",
+        artifact_refs: [{ uri: "artifact://src/buf.c", sha256: "a".repeat(64) }],
         vulnology: { rule: "CWE-125", evidence: { in_scope: true } },
       },
     ],
@@ -382,13 +383,39 @@ test("vulnology report projection: extracts audit and attaches read-only section
   });
   assert.ok(summary);
   assert.equal(summary.status, "proved");
+  // Legacy audit record missing new provenance/anchoring fields MUST keep null (unknown), never upgrade to true
+  assert.equal(summary.deduction_proved, null);
+  assert.equal(summary.independent_evidence_bound, null);
+  assert.equal(summary.sources_anchored, null);
+  assert.equal(summary.artifact_anchored, null);
   assert.deepEqual(summary.lifted_parents, ["CWE-119"]);
   assert.equal(extractVulnologyReportSummary({ vulnology: { status: "disabled" } }), null);
 
   const lines = renderVulnologyReportLines(summary);
   assert.ok(lines.some((line) => line.includes("CWE-125")));
   assert.ok(lines.some((line) => line.includes("propext")));
+  assert.ok(lines.some((line) => line.includes("independent_fact=unknown (legacy)")));
   assert.ok(lines.some((line) => line.includes("条件可靠性")));
+
+  const deductionOnlySummary = extractVulnologyReportSummary({
+    vulnology: {
+      status: "deduction_only",
+      mode: "advisory",
+      deduction_proved: true,
+      independent_evidence_bound: true,
+      sources_anchored: false,
+      artifact_anchored: false,
+      formal_verified: false,
+      blocking: false,
+      rule: "synthetic.logic.only",
+      verdict: "proved",
+    },
+  });
+  assert.ok(deductionOnlySummary);
+  assert.equal(deductionOnlySummary.status, "deduction_only");
+  assert.equal(deductionOnlySummary.formal_verified, false);
+  assert.equal(deductionOnlySummary.sources_anchored, false);
+  assert.ok(renderVulnologyReportLines(deductionOnlySummary).some((l) => l.includes("仅推导成立（未锚定源码，deduction_only）")));
 
   const input: FindingReportInput = {
     scope: "finding",
@@ -573,6 +600,7 @@ test("vulnology persistence pipeline: attachVerificationEvidence and Finding art
     evidence_kind: "review",
     outcome: "supports",
     subject_revision: "app@rev1",
+    artifact_refs: [{ uri: "artifact://src/buf.c", sha256: sha }],
     attempted_refutation: ["negative control"],
     vulnology,
   });
@@ -630,6 +658,7 @@ test("vulnology persistence pipeline: attachVerificationEvidence and Finding art
   assert.equal(audit.deduction_proved, true);
   assert.equal(audit.independent_evidence_bound, true);
   assert.equal(audit.sources_anchored, true);
+  assert.equal(audit.artifact_anchored, true);
   assert.equal(audit.formal_verified, true);
   assert.equal(audit.request_source, "independent_fact");
   assert.equal(audit.source_fact_id, "fact-1");
@@ -676,7 +705,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     sources: [{ path: "synthetic/sample.txt", sha256: sha, start_byte: 0, end_byte: 16 }],
   };
 
-  // 1a. Complete independent bound Fact WITH verified source anchoring
+  // 1a. Complete independent bound Fact WITH verified source anchoring matching frozen artifact_refs
   {
     const { gate, strategy } = makePassingGate();
     const audit = await applyVulnologyGateToConfirm(
@@ -690,6 +719,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
             job_status: "succeeded",
             outcome: "supports",
             subject_revision: "rev-2",
+            artifact_refs: [{ uri: "artifact://synthetic/sample.txt", sha256: sha }],
             vulnology: syntheticReqWithSource,
           },
         ],
@@ -722,6 +752,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.equal(audit.deduction_proved, true);
     assert.equal(audit.independent_evidence_bound, true);
     assert.equal(audit.sources_anchored, true);
+    assert.equal(audit.artifact_anchored, true);
     assert.equal(audit.formal_verified, true);
     assert.equal(audit.request_source, "independent_fact");
     assert.equal(audit.source_fact_id, "fact-1");
@@ -729,7 +760,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.equal(strategy.ok, true);
   }
 
-  // 1b. Independent bound Fact WITHOUT source anchoring explicitly keeps sources_anchored=false
+  // 1b. Independent bound Fact WITHOUT source anchoring -> deduction_only, formal_verified=false (never masquerades as proved)
   {
     const { gate, strategy } = makePassingGate();
     const audit = await applyVulnologyGateToConfirm(
@@ -771,11 +802,68 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
         },
       },
     );
-    assert.equal(audit.status, "proved");
+    assert.equal(audit.status, "deduction_only");
     assert.equal(audit.deduction_proved, true);
     assert.equal(audit.independent_evidence_bound, true);
     assert.equal(audit.sources_anchored, false);
-    assert.equal(audit.formal_verified, true);
+    assert.equal(audit.artifact_anchored, false);
+    assert.equal(audit.formal_verified, false);
+    assert.equal(audit.blocking, true);
+    assert.ok(audit.failed_gates.includes("Vulnology.unanchored_deduction"));
+    assert.equal(strategy.ok, false);
+  }
+
+  // 1c. Independent bound Fact WITH source SHA-256 NOT matching any frozen Artifact digest -> rejected (unfrozen_source_digest)
+  {
+    const { gate, strategy } = makePassingGate();
+    const audit = await applyVulnologyGateToConfirm(
+      { id: findingId, job_id: "job-maker", evidence_refs_json: [{ uri: "artifact://other.txt", sha256: "f".repeat(64) }] },
+      {
+        review: [
+          {
+            node_id: "fact-1",
+            finding_id: findingId,
+            source_job_id: "job-review",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "rev-2",
+            vulnology: syntheticReqWithSource,
+          },
+        ],
+        test: [],
+      },
+      gate,
+      strategy,
+      {
+        enabled: true,
+        enforce: true,
+        subjectRevision: "rev-2",
+        originJobId: "job-maker",
+        client: {
+          async verify() {
+            return {
+              verdict: "proved",
+              rule: "synthetic.bounds.check",
+              reportable: true,
+              lifted_parents: [],
+              failed_gates: [],
+              axioms: ["propext"],
+              verified_sources: [{ path: "synthetic/sample.txt", sha256: sha, start_byte: 0, end_byte: 16, byte_count: 16 }],
+              elapsed_ms: 1.0,
+            };
+          },
+        },
+      },
+    );
+    assert.equal(audit.status, "rejected");
+    assert.equal(audit.deduction_proved, true);
+    assert.equal(audit.independent_evidence_bound, true);
+    assert.equal(audit.sources_anchored, true);
+    assert.equal(audit.artifact_anchored, false);
+    assert.equal(audit.formal_verified, false);
+    assert.equal(audit.blocking, true);
+    assert.ok(audit.failed_gates.includes("Vulnology.unfrozen_source_digest"));
+    assert.equal(strategy.ok, false);
   }
 
   // 2. Missing request counterexample
@@ -1080,12 +1168,14 @@ test(
       };
       const liveAudit = await applyVulnologyGateToConfirm({ id: "f-live" }, evidence, gate, strategy, {
         enabled: true,
-        enforce: true,
+        enforce: false,
         client,
       });
-      assert.equal(liveAudit.status, "proved");
-      assert.equal(liveAudit.formal_verified, true);
-      assert.equal(liveAudit.mode, "enforce");
+      assert.equal(liveAudit.status, "deduction_only");
+      assert.equal(liveAudit.deduction_proved, true);
+      assert.equal(liveAudit.sources_anchored, false);
+      assert.equal(liveAudit.formal_verified, false);
+      assert.equal(liveAudit.mode, "advisory");
       assert.equal(liveAudit.blocking, false);
       assert.deepEqual(liveAudit.lifted_parents, ["CWE-77", "CWE-74"]);
       assert.equal(strategy.ok, true);

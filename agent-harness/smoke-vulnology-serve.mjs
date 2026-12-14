@@ -4,38 +4,75 @@
  * 直接驱动已编译的 Scheduler 真实客户端（VulnologyServeClient / evaluateVulnologyGate），
  * 使用预制离线正反例 fixture 连续走同一常驻子进程，验证：
  *   1. 默认自动探测命中容器内置 `/usr/local/bin/deepsonar-vulnology` 与 `/usr/local/lib/lean`；
- *   2. CWE-125 正例返回 proved 且 formal_verified=true（不被判为 unavailable）；
- *   3. 同一常驻进程上二次发送 CWE-362 反例返回 rejected 与精确 failed_gates。
+ *   2. 独立 Fact + 真实源码 SHA-256 + 匹配冻结 artifact_refs 的 CWE-125 正例返回 proved 且 formal_verified=true；
+ *   3. 无源码锚定的独立 Fact CWE-125 返回 deduction_only 且 formal_verified=false（不冒充源码证据确认）；
+ *   4. 同一常驻进程上发送 CWE-362 反例返回 rejected 与精确 failed_gates。
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { resolveVulnologyBinary } from "../apps/scheduler/dist/vulnology-client.js";
 import {
   disposeSharedVulnologyClient,
   evaluateVulnologyGate,
 } from "../apps/scheduler/dist/vulnology-gate.js";
 
-const FIXTURE_PROVED = {
+const ANCHOR_REL_PATH = "agent-harness/smoke-vulnology-serve.mjs";
+const ANCHOR_SHA256 = createHash("sha256").update(readFileSync(ANCHOR_REL_PATH)).digest("hex");
+
+const FINDING_PROVED = {
   id: "smoke-cwe-125",
-  raw_json: {
-    vulnology: {
-      cwe: "CWE-125",
-      evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
-    },
+  job_id: "smoke-origin-1",
+};
+
+const FACT_PROVED_ANCHORED = {
+  node_id: "smoke-fact-1",
+  finding_id: "smoke-cwe-125",
+  source_job_id: "smoke-review-1",
+  job_status: "succeeded",
+  outcome: "supports",
+  subject_revision: "smoke-rev-1",
+  artifact_refs: [{ uri: `file://${ANCHOR_REL_PATH}`, sha256: ANCHOR_SHA256 }],
+  vulnology: {
+    cwe: "CWE-125",
+    sources: [{ path: ANCHOR_REL_PATH, sha256: ANCHOR_SHA256 }],
+    evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
   },
 };
 
-const FIXTURE_REJECTED = {
+const FACT_UNANCHORED = {
+  node_id: "smoke-fact-2",
+  finding_id: "smoke-cwe-125",
+  source_job_id: "smoke-review-2",
+  job_status: "succeeded",
+  outcome: "supports",
+  subject_revision: "smoke-rev-1",
+  vulnology: {
+    cwe: "CWE-125",
+    evidence: { in_scope: true, extent: 16, offset: 16, op: "read" },
+  },
+};
+
+const FINDING_REJECTED = {
   id: "smoke-cwe-362",
-  raw_json: {
-    vulnology: {
-      cwe: "CWE-362",
-      expect: "safe",
-      evidence: {
-        in_scope: true,
-        shared_resource: true,
-        requires_exclusive_window: true,
-        events: [],
-      },
+  job_id: "smoke-origin-2",
+};
+
+const FACT_REJECTED = {
+  node_id: "smoke-fact-3",
+  finding_id: "smoke-cwe-362",
+  source_job_id: "smoke-review-3",
+  job_status: "succeeded",
+  outcome: "supports",
+  subject_revision: "smoke-rev-2",
+  vulnology: {
+    cwe: "CWE-362",
+    expect: "safe",
+    evidence: {
+      in_scope: true,
+      shared_resource: true,
+      requires_exclusive_window: true,
+      events: [],
     },
   },
 };
@@ -46,22 +83,50 @@ async function main() {
   assert.equal(resolved.oleanDir, "/usr/local/lib/lean", `unexpected oleanDir: ${resolved.oleanDir}`);
 
   try {
-    const proved = await evaluateVulnologyGate(FIXTURE_PROVED, [], {
+    const proved = await evaluateVulnologyGate(FINDING_PROVED, [FACT_PROVED_ANCHORED], {
       enabled: true,
       enforce: false,
+      baseDir: process.cwd(),
+      subjectRevision: "smoke-rev-1",
+      originJobId: "smoke-origin-1",
+      qualifiedFactIds: ["smoke-fact-1"],
       timeoutMs: 15_000,
     });
     assert.notEqual(proved.status, "unavailable", `serve client unavailable: ${proved.error}`);
     assert.equal(proved.status, "proved", `expected proved, got ${JSON.stringify(proved)}`);
     assert.equal(proved.verdict, "proved");
+    assert.equal(proved.deduction_proved, true);
+    assert.equal(proved.independent_evidence_bound, true);
+    assert.equal(proved.sources_anchored, true);
+    assert.equal(proved.artifact_anchored, true);
     assert.equal(proved.formal_verified, true);
 
-    const rejected = await evaluateVulnologyGate(FIXTURE_REJECTED, [], {
+    const unanchored = await evaluateVulnologyGate(FINDING_PROVED, [FACT_UNANCHORED], {
       enabled: true,
       enforce: false,
+      baseDir: process.cwd(),
+      subjectRevision: "smoke-rev-1",
+      originJobId: "smoke-origin-1",
+      qualifiedFactIds: ["smoke-fact-2"],
       timeoutMs: 15_000,
     });
-    assert.notEqual(rejected.status, "unavailable", `serve client unavailable on 2nd call: ${rejected.error}`);
+    assert.equal(unanchored.status, "deduction_only", `expected deduction_only, got ${JSON.stringify(unanchored)}`);
+    assert.equal(unanchored.deduction_proved, true);
+    assert.equal(unanchored.independent_evidence_bound, true);
+    assert.equal(unanchored.sources_anchored, false);
+    assert.equal(unanchored.artifact_anchored, false);
+    assert.equal(unanchored.formal_verified, false);
+
+    const rejected = await evaluateVulnologyGate(FINDING_REJECTED, [FACT_REJECTED], {
+      enabled: true,
+      enforce: false,
+      baseDir: process.cwd(),
+      subjectRevision: "smoke-rev-2",
+      originJobId: "smoke-origin-2",
+      qualifiedFactIds: ["smoke-fact-3"],
+      timeoutMs: 15_000,
+    });
+    assert.notEqual(rejected.status, "unavailable", `serve client unavailable on 3rd call: ${rejected.error}`);
     assert.equal(rejected.status, "rejected", `expected rejected, got ${JSON.stringify(rejected)}`);
     assert.equal(rejected.verdict, "rejected");
     assert.equal(rejected.formal_verified, false);
@@ -81,7 +146,15 @@ async function main() {
           status: proved.status,
           rule: proved.rule,
           formal_verified: proved.formal_verified,
+          sources_anchored: proved.sources_anchored,
+          artifact_anchored: proved.artifact_anchored,
           elapsed_ms: proved.elapsed_ms,
+        },
+        deduction_only: {
+          status: unanchored.status,
+          rule: unanchored.rule,
+          formal_verified: unanchored.formal_verified,
+          elapsed_ms: unanchored.elapsed_ms,
         },
         rejected: {
           status: rejected.status,

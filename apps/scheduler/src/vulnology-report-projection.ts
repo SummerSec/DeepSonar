@@ -16,9 +16,11 @@ export type VulnologyReportSource = {
 export type VulnologyReportSummary = {
   status: string;
   mode: "advisory" | "enforce";
-  deduction_proved: boolean;
-  independent_evidence_bound: boolean;
-  sources_anchored: boolean;
+  /** 三态：旧记录缺此字段时保持 null（unknown），绝不按旧 formal_verified 推断为 true。 */
+  deduction_proved: boolean | null;
+  independent_evidence_bound: boolean | null;
+  sources_anchored: boolean | null;
+  artifact_anchored: boolean | null;
   formal_verified: boolean;
   blocking: boolean;
   request_source: string | null;
@@ -79,15 +81,15 @@ export function extractVulnologyReportSummary(
   const status = typeof raw.status === "string" && raw.status.trim() ? raw.status.trim() : "unknown";
   if (status === "disabled") return null;
   const verifiedSources = normalizeSources(raw.verified_sources);
-  const formalVerified = raw.formal_verified === true;
+  const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
   return {
     status,
     mode: raw.mode === "enforce" ? "enforce" : "advisory",
-    deduction_proved: raw.deduction_proved === true || (raw.deduction_proved === undefined && formalVerified),
-    independent_evidence_bound:
-      raw.independent_evidence_bound === true || (raw.independent_evidence_bound === undefined && formalVerified),
-    sources_anchored: raw.sources_anchored === true || verifiedSources.length > 0,
-    formal_verified: formalVerified,
+    deduction_proved: optBool(raw.deduction_proved),
+    independent_evidence_bound: optBool(raw.independent_evidence_bound),
+    sources_anchored: optBool(raw.sources_anchored),
+    artifact_anchored: optBool(raw.artifact_anchored),
+    formal_verified: raw.formal_verified === true,
     blocking: raw.blocking === true,
     request_source: typeof raw.request_source === "string" && raw.request_source.trim() ? raw.request_source.trim() : null,
     source_fact_id: typeof raw.source_fact_id === "string" && raw.source_fact_id.trim() ? raw.source_fact_id.trim() : null,
@@ -110,11 +112,18 @@ export function extractVulnologyReportSummary(
 
 const STATUS_LABEL: Record<string, string> = {
   proved: "已形式化证成（proved）",
+  deduction_only: "仅推导成立（未锚定源码，deduction_only）",
   safe: "规则判定安全（safe）",
   rejected: "前提或门禁未通过（rejected）",
   skipped_no_request: "未提交结构化证明请求（skipped_no_request）",
   unavailable: "平台形式化验证器暂不可用（unavailable）",
 };
+
+function triLabel(value: boolean | null, yes: string, no: string): string {
+  if (value === true) return yes;
+  if (value === false) return no;
+  return "unknown (legacy)";
+}
 
 /** 渲染单条 Finding 的形式化验证只读章节（无记录时返回空数组）。 */
 export function renderVulnologyReportLines(summary: VulnologyReportSummary | null | undefined): string[] {
@@ -129,7 +138,7 @@ export function renderVulnologyReportLines(summary: VulnologyReportSummary | nul
   ];
   if (summary.rule) lines.push(`- Rule: \`${summary.rule}\``);
   lines.push(
-    `- Proof split: deduction=${summary.deduction_proved ? "proved" : "not_proved"} · independent_fact=${summary.independent_evidence_bound ? "bound" : "unbound"} · sources_anchored=${summary.sources_anchored ? "yes" : "no"}`,
+    `- Proof split: deduction=${triLabel(summary.deduction_proved, "proved", "not_proved")} · independent_fact=${triLabel(summary.independent_evidence_bound, "bound", "unbound")} · sources_anchored=${triLabel(summary.sources_anchored, "yes", "no")} · artifact_anchored=${triLabel(summary.artifact_anchored, "yes", "no")}`,
   );
   if (summary.source_fact_id || summary.subject_revision) {
     lines.push(

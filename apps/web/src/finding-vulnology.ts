@@ -8,6 +8,7 @@ import type { FindingDetail } from "./api";
 
 export type VulnologyStatus =
   | "proved"
+  | "deduction_only"
   | "safe"
   | "rejected"
   | "skipped_no_request"
@@ -25,9 +26,10 @@ export type VulnologyVerifiedSourceView = {
 export type VulnologyProjection = {
   status: VulnologyStatus;
   mode: "advisory" | "enforce";
-  deduction_proved: boolean;
-  independent_evidence_bound: boolean;
-  sources_anchored: boolean;
+  deduction_proved: boolean | null;
+  independent_evidence_bound: boolean | null;
+  sources_anchored: boolean | null;
+  artifact_anchored: boolean | null;
   formal_verified: boolean;
   blocking: boolean;
   is_platform_fault: boolean;
@@ -82,6 +84,7 @@ function normalizeStatus(raw: unknown): VulnologyStatus | "disabled" {
   if (raw === "disabled") return "disabled";
   if (
     raw === "proved" ||
+    raw === "deduction_only" ||
     raw === "safe" ||
     raw === "rejected" ||
     raw === "skipped_no_request" ||
@@ -95,7 +98,11 @@ function normalizeStatus(raw: unknown): VulnologyStatus | "disabled" {
 const STATUS_META: Record<VulnologyStatus, { label: string; summary: string }> = {
   proved: {
     label: "形式化证成",
-    summary: "在提交的结构化证据与源码锚定前提下，Lean 4 内核完成定理检验。",
+    summary: "在独立证据与冻结源码 SHA-256 锚定前提下，Lean 4 内核完成定理检验。",
+  },
+  deduction_only: {
+    label: "仅推导通过",
+    summary: "Lean 4 在独立 Fact 给定的结构化前提下完成推导，但未附带已核验源码与冻结 Artifact 摘要锚定，不构成源码证据确认。",
   },
   safe: {
     label: "规则判安全",
@@ -147,27 +154,34 @@ export function projectFindingVulnology(
   const meta = STATUS_META[status];
   const verifiedSources = parseSources(raw.verified_sources);
   const formalVerified = raw.formal_verified === true;
-  const deductionProved = raw.deduction_proved === true || (raw.deduction_proved === undefined && formalVerified);
-  const independentBound =
-    raw.independent_evidence_bound === true || (raw.independent_evidence_bound === undefined && formalVerified);
-  const sourcesAnchored = raw.sources_anchored === true || verifiedSources.length > 0;
+  const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+  const deductionProved = optBool(raw.deduction_proved);
+  const independentBound = optBool(raw.independent_evidence_bound);
+  const sourcesAnchored = optBool(raw.sources_anchored);
+  const artifactAnchored = optBool(raw.artifact_anchored);
   const requestSource =
     typeof raw.request_source === "string" && raw.request_source.trim() ? raw.request_source.trim() : null;
-  const groundingLabel = formalVerified
-    ? sourcesAnchored
-      ? "推导成立 · 独立证据与源码锚定"
-      : "推导成立 · 独立证据未附源码锚定"
-    : deductionProved && !independentBound
-      ? "仅创建方候选推导（非独立核验）"
-      : requestSource === "maker_finding_candidate"
-        ? "来源：创建方只读候选"
-        : "未独立证成";
+  const groundingLabel =
+    independentBound === null
+      ? "历史记录（未经独立绑定与锚定校验）"
+      : formalVerified && independentBound && sourcesAnchored === true && artifactAnchored === true
+        ? "推导成立 · 独立证据与冻结源码锚定"
+        : status === "deduction_only"
+          ? "仅纯逻辑推导通过（未锚定源码）"
+          : deductionProved === true && !independentBound
+            ? "仅创建方候选推导（非独立核验）"
+            : deductionProved === true && sourcesAnchored === true && artifactAnchored === false
+              ? "源码摘要未匹配冻结 Artifact"
+              : requestSource === "maker_finding_candidate"
+                ? "来源：创建方只读候选"
+                : "未正式证成";
   return {
     status,
     mode,
     deduction_proved: deductionProved,
     independent_evidence_bound: independentBound,
     sources_anchored: sourcesAnchored,
+    artifact_anchored: artifactAnchored,
     formal_verified: formalVerified,
     blocking: raw.blocking === true,
     is_platform_fault: status === "unavailable",

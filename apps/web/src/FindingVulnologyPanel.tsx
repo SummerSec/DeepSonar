@@ -3,6 +3,7 @@ import { projectFindingVulnology, type VulnologyStatus } from "./finding-vulnolo
 
 const BADGE_CLASS: Record<VulnologyStatus, string> = {
   proved: "bg-emerald-500/15 text-emerald-300 ring-emerald-400/30",
+  deduction_only: "bg-indigo-500/15 text-indigo-200 ring-indigo-400/30",
   safe: "bg-sky-500/15 text-sky-300 ring-sky-400/30",
   rejected: "bg-amber-500/15 text-amber-200 ring-amber-400/30",
   skipped_no_request: "bg-zinc-500/15 text-zinc-300 ring-zinc-400/25",
