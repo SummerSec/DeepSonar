@@ -1,7 +1,7 @@
 # 10 安全与信任边界
 
 > 状态：**as-built**（#741；#767/#775 同步）。标出用户、模型、执行环境、镜像、导入包和设备之间的信任边界及跨界校验点。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 DeepSonar 把用户输入、模型输出、第三方镜像、导入包、设备和外部 Provider 都当作不可信或可能失效的边界对象。Scheduler 是可信执行内核，持有最小必要的控制权；PostgreSQL、Canvas、Evidence 和 Sandbox 各自保存不同真相。安全设计事实见 [DESIGN.md](../../DESIGN.md)、[DEVICE_ACCESS.md](../DEVICE_ACCESS.md) 和 [AI_NATIVE_TRUSTED_KERNEL.md](../AI_NATIVE_TRUSTED_KERNEL.md)。
 
@@ -303,7 +303,7 @@ IR-013 的[归属与恢复契约](../../deploy/GENERATION_GC.md)要求 operation
 
 受管流量审计严格区分「网络出网开关（`allow_egress`）」与「项目级采集/TLS 解密授权（`project_traffic_audit_policies`）」：
 
-- **缺省 fail-closed**：数据库中不存在项目策略行时，`enabled` 与 `allow_tls_decryption` 均为 `false`；存量项目与未显式传入 `traffic_audit` 的 `POST /projects` 调用不会自动开启采集或 HTTPS 解密。
-- **显式授权与同事务审计**：`POST /projects` 的可选显式字段 `traffic_audit`（Web 新建项目表单默认勾选并可提交前取消；禁止 `enabled=false` 时单独开启 `allow_tls_decryption=true`）与 `PATCH /projects/:id/traffic-audit-policy` 均与 `audit_logs` 同事务落库；关闭 `enabled` 同步关闭 `allow_tls_decryption`。
+- **缺省 fail-closed**：数据库中不存在项目策略行时，`enabled` 与 `allow_tls_decryption` 均为 `false`；存量项目与未传入 `traffic_audit` 的 `POST /projects` 调用不会自动开启采集或 HTTPS 解密，且 `project.create` 审计明确记录 `traffic_audit_policy_provided: false` 与 `traffic_audit_basis: "omitted_fail_closed"`，不将字段省略记成授权。
+- **采集与 TLS 解密分离、调用方申报与服务端观察区分**：`POST /projects` 的可选严格字段 `traffic_audit`（仅接受 `enabled` 与可选 `allow_tls_decryption`，拒绝未知字段且禁止 `enabled=false` 时开启 `allow_tls_decryption=true`）与 `PATCH /projects/:id/traffic-audit-policy` 均与 `audit_logs` 同事务落库；服务端审计仅如实记录观察到的调用方提交策略（`traffic_audit_policy_provided: true` / `traffic_audit_basis: "caller_supplied_on_project_create"`），不把调用方字段冒充为服务端验证过的 UI 授权。Web 新建项目与快捷启动两处表单均清楚披露基础采集默认开启（创建前可取消），而 TLS 解密保持独立开关且默认关闭，需单独勾选；关闭 `enabled` 同步关闭 `allow_tls_decryption`。
 - **出网与上游校验硬门**：`freezeTrafficAuditPolicyForProject` 在 `allow_egress=false` 时强制不启用目标流量采集，不扩大出网权限；透明解密严格禁止设置 `OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE`，不跳过上游 TLS 证书校验。
 - **凭据隔离与原文留存**：per-Attempt `ingestToken` 与 `ingestUrl` 不进入主沙箱环境变量或冻结快照，仅在 provision 后通过 stdin 原子写入隔离 egress sidecar 的 `0600` 文件并在 Attempt 收口时立即吊销；请求头、查询串、正文与 WebSocket 帧按原样写入项目隔离 `BlobStore`（见[审计范围与留存专题](../AUDIT_EVIDENCE_RETENTION.md#5-网络流量审计1484)）。真实 Linux `CAP_NET_ADMIN` 宿主机上的 OpenSandbox 1.3.0 容器实时 mitmproxy 采集仍未完成真机实测。
