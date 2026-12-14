@@ -21,6 +21,7 @@ import {
 import { computeExportPixelRatio } from "./canvas/useCanvasExportImage";
 import { shouldPollCanvasAuxiliary } from "./canvas/useCanvasSync";
 import { applyEdgeZoomBoostVar } from "./edge-visibility";
+import { _resetElkWorkerStateForTests, elkLayout } from "./layout";
 
 function makeNode(id: string, title = id, body: Record<string, unknown> = {}): CanvasNode {
   return {
@@ -216,4 +217,83 @@ test("canvas components use React.memo and motion CSS avoids box-shadow/filter r
   assert.doesNotMatch(motionCss, /\bfilter:\s*(?:saturate|brightness|drop-shadow)/);
   assert.match(motionCss, /\.canvas-view-root\.is-viewport-moving[\s\S]*backdrop-filter:\s*none/);
   assert.match(motionCss, /\.react-flow\.has-canvas-highlight/);
+});
+
+test("#1609 ELK worker async startup/runtime failures transparently fall back to main-thread ELK", async () => {
+  const nodes = [
+    { ...makeNode("root"), node_type: "root" as const },
+    { ...makeNode("hub"), node_type: "job" as const },
+    { ...makeNode("fact"), node_type: "fact" as const },
+  ];
+  const edges = [
+    { id: "e1", from_node_id: "root", to_node_id: "hub" },
+    { id: "e2", from_node_id: "hub", to_node_id: "fact" },
+  ];
+
+  // Baseline main-thread ELK coordinates (no Worker global).
+  const originalWorker = (globalThis as { Worker?: unknown }).Worker;
+  Reflect.deleteProperty(globalThis, "Worker");
+  _resetElkWorkerStateForTests();
+  const baseline = await elkLayout(nodes, edges);
+  assert.equal(baseline.positions.size, 3);
+
+  try {
+    // 1. Worker async onerror (e.g. script load/CSP failure) falls back to main thread and disables broken Worker.
+    let workerConstructions = 0;
+    let terminatedCount = 0;
+    class AsyncFailingWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: ErrorEvent) => void) | null = null;
+      onmessageerror: ((ev: ErrorEvent) => void) | null = null;
+      constructor() {
+        workerConstructions += 1;
+      }
+      postMessage() {
+        setTimeout(() => {
+          this.onerror?.({ message: "Failed to load module worker" } as ErrorEvent);
+        }, 5);
+      }
+      terminate() {
+        terminatedCount += 1;
+      }
+    }
+    (globalThis as { Worker?: unknown }).Worker = AsyncFailingWorker;
+    _resetElkWorkerStateForTests();
+
+    const recovered = await elkLayout(nodes, edges);
+    assert.equal(workerConstructions, 1);
+    assert.equal(terminatedCount, 1);
+    assert.deepEqual(recovered.positions, baseline.positions, "async worker error must resolve with main-thread ELK positions");
+
+    // Subsequent layouts stay on main thread instead of spawning broken workers again.
+    const second = await elkLayout(nodes, edges);
+    assert.equal(workerConstructions, 1, "disabled worker must not be reconstructed");
+    assert.deepEqual(second.positions, baseline.positions);
+
+    // 2. Worker response { ok: false } also falls back to main-thread ELK.
+    let payloadFailConstructions = 0;
+    class PayloadErrorWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: ErrorEvent) => void) | null = null;
+      onmessageerror: ((ev: ErrorEvent) => void) | null = null;
+      constructor() {
+        payloadFailConstructions += 1;
+      }
+      postMessage(req: { id: number }) {
+        queueMicrotask(() => {
+          this.onmessage?.({ data: { id: req.id, ok: false, error: "worker internal crash" } } as MessageEvent);
+        });
+      }
+      terminate() {}
+    }
+    (globalThis as { Worker?: unknown }).Worker = PayloadErrorWorker;
+    _resetElkWorkerStateForTests();
+    const recoveredFromPayloadError = await elkLayout(nodes, edges);
+    assert.equal(payloadFailConstructions, 1);
+    assert.deepEqual(recoveredFromPayloadError.positions, baseline.positions);
+  } finally {
+    _resetElkWorkerStateForTests();
+    if (originalWorker === undefined) Reflect.deleteProperty(globalThis, "Worker");
+    else (globalThis as { Worker?: unknown }).Worker = originalWorker;
+  }
 });

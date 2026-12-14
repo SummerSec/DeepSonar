@@ -37,6 +37,8 @@ export function layoutConstraintEdges(
 }
 
 type PendingElkRequest = {
+  nodes: ReadonlyArray<ElkInputNode>;
+  edges: ReadonlyArray<Pick<CanvasEdge, "id" | "from_node_id" | "to_node_id">>;
   resolve: (result: ElkLayoutResult) => void;
   reject: (reason: Error) => void;
 };
@@ -51,15 +53,28 @@ let elkWorkerSeq = 0;
 const pendingWorkerRequests = new Map<number, PendingElkRequest>();
 let mainThreadElkPromise: Promise<MainThreadElk> | null = null;
 
-function resetElkWorker(reason: Error): void {
+/** 仅用于测试重置模块级 Worker 单例状态。 */
+export function _resetElkWorkerStateForTests(): void {
   if (elkWorker) {
     elkWorker.terminate();
     elkWorker = null;
   }
-  for (const [, pending] of pendingWorkerRequests) {
-    pending.reject(reason);
-  }
+  elkWorkerDisabled = false;
+  elkWorkerSeq = 0;
   pendingWorkerRequests.clear();
+}
+
+function fallbackElkWorkerToMainThread(): void {
+  elkWorkerDisabled = true;
+  if (elkWorker) {
+    elkWorker.terminate();
+    elkWorker = null;
+  }
+  const queued = Array.from(pendingWorkerRequests.values());
+  pendingWorkerRequests.clear();
+  for (const pending of queued) {
+    void runMainThreadElk(pending.nodes, pending.edges).then(pending.resolve, pending.reject);
+  }
 }
 
 function getOrCreateElkWorker(): Worker | null {
@@ -73,15 +88,20 @@ function getOrCreateElkWorker(): Worker | null {
       const payload = event.data;
       const pending = pendingWorkerRequests.get(payload.id);
       if (!pending) return;
-      pendingWorkerRequests.delete(payload.id);
       if (payload.ok) {
+        pendingWorkerRequests.delete(payload.id);
         pending.resolve(hydrateElkLayoutResult(payload.result));
       } else {
-        pending.reject(new Error(payload.error));
+        // Worker 内部执行失败时禁用 Worker 并透明回退主线程 ELK，避免画布退成固定列 (#1609)。
+        fallbackElkWorkerToMainThread();
       }
     };
-    worker.onerror = (event: ErrorEvent) => {
-      resetElkWorker(new Error(event.message || "ELK worker failed"));
+    worker.onerror = () => {
+      // Worker 异步启动/加载失败（如 CSP、MIME 或脚本错误）时禁用 Worker 并回退主线程 ELK (#1609)。
+      fallbackElkWorkerToMainThread();
+    };
+    worker.onmessageerror = () => {
+      fallbackElkWorkerToMainThread();
     };
     elkWorker = worker;
     return worker;
@@ -130,14 +150,11 @@ export async function elkLayout(
     })),
   };
   return new Promise<ElkLayoutResult>((resolve, reject) => {
-    pendingWorkerRequests.set(id, { resolve, reject });
+    pendingWorkerRequests.set(id, { nodes, edges, resolve, reject });
     try {
       worker.postMessage(request);
-    } catch (cause) {
-      pendingWorkerRequests.delete(id);
-      resetElkWorker(cause instanceof Error ? cause : new Error(String(cause)));
-      elkWorkerDisabled = true;
-      void runMainThreadElk(nodes, edges).then(resolve, reject);
+    } catch {
+      fallbackElkWorkerToMainThread();
     }
   });
 }
