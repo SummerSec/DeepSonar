@@ -914,7 +914,7 @@ const OPS: Op[] = [
     method: "post",
     path: "/projects",
     summary: "创建项目",
-    description: "创建项目空间；未传 traffic_audit 时不创建流量审计策略行（fail-closed 默认关闭）；显式传入 traffic_audit 时与 audit_logs 同事务落库。",
+    description: "创建项目空间；未传 traffic_audit 时不创建流量审计策略行（fail-closed 默认关闭，审计记录 traffic_audit_policy_provided=false / omitted_fail_closed）；传入 traffic_audit 时按调用方提交值与 audit_logs 同事务落库（仅记录服务端观察到的调用方提交策略，不替代 UI 交互证明）。",
     scope: "projects:write",
     tags: ["Projects"],
     body: {

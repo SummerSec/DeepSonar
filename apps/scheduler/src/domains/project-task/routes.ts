@@ -348,6 +348,8 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
           projectId,
           after: {
             name: created.name,
+            traffic_audit_policy_provided: true,
+            traffic_audit_basis: "caller_supplied_on_project_create",
             traffic_audit: { enabled, allow_tls_decryption: allowTlsDecryption },
           },
         }, tx);
@@ -357,6 +359,7 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
           { enabled, allow_tls_decryption: allowTlsDecryption },
           req.actor?.name ?? "anonymous",
           req,
+          { policyBasis: "caller_supplied_on_project_create" },
         );
         return created;
       });
@@ -373,7 +376,12 @@ export function registerProjectTaskRoutes(app: FastifyInstance): void {
       resourceType: "project",
       resourceId: project.id as string,
       projectId: project.id as string,
-      after: { name: project.name },
+      after: {
+        name: project.name,
+        traffic_audit_policy_provided: false,
+        traffic_audit_basis: "omitted_fail_closed",
+        traffic_audit: { enabled: false, allow_tls_decryption: false },
+      },
     });
     return reply.code(201).send(project);
   });

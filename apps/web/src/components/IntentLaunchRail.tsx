@@ -22,6 +22,8 @@ import { api, type Project } from "../api";
 import { useAuth } from "../auth";
 import { SearchableSelect } from "../SearchableSelect";
 import {
+  buildNewProjectTrafficAuditPayload,
+  DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT,
   errorMessage,
   hasLaunchWritePermission,
   isPermissionError,
@@ -109,7 +111,8 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
   const [preset, setPreset] = useState<(typeof QUICK_START_PRESETS)[number]["id"]>("custom");
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectDescription, setNewProjectDescription] = useState("");
-  const [newProjectTrafficAudit, setNewProjectTrafficAudit] = useState(true);
+  const [newProjectTrafficAudit, setNewProjectTrafficAudit] = useState<boolean>(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT.enabled);
+  const [newProjectTrafficTlsDecrypt, setNewProjectTrafficTlsDecrypt] = useState<boolean>(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT.allowTlsDecryption);
   const [networkOverride, setNetworkOverride] = useState<NetworkOverride>("inherit");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [stage, setStage] = useState<LaunchStage>("describe");
@@ -201,7 +204,10 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
             ? {
                 name: newProjectName,
                 description: newProjectDescription,
-                ...(newProjectTrafficAudit ? { trafficAudit: { enabled: true, allow_tls_decryption: true } } : {}),
+                trafficAudit: buildNewProjectTrafficAuditPayload({
+                  enabled: newProjectTrafficAudit,
+                  allowTlsDecryption: newProjectTrafficTlsDecrypt,
+                }),
               }
             : null,
           networkOverride,
@@ -334,11 +340,25 @@ export function IntentLaunchRail({ projects, forcedNewProject = true, onProjectC
                   <input
                     type="checkbox"
                     checked={newProjectTrafficAudit}
-                    onChange={(event) => setNewProjectTrafficAudit(event.target.checked)}
+                    onChange={(event) => {
+                      const next = event.target.checked;
+                      setNewProjectTrafficAudit(next);
+                      if (!next) setNewProjectTrafficTlsDecrypt(false);
+                    }}
                     disabled={busy}
                     className="mt-0.5 accent-[var(--accent)]"
                   />
-                  <span>创建时显式授权开启流量审计与 TLS 解密（仅在允许出网时生效，可随时关闭）</span>
+                  <span>默认开启网络流量审计（创建前可取消；仅在允许外部网络时生效）</span>
+                </label>
+                <label className={`mt-1.5 flex items-start gap-2 pl-5 text-[12px] ${newProjectTrafficAudit ? "text-[var(--muted)]" : "opacity-60 text-[var(--muted)]"}`}>
+                  <input
+                    type="checkbox"
+                    checked={newProjectTrafficAudit && newProjectTrafficTlsDecrypt}
+                    onChange={(event) => setNewProjectTrafficTlsDecrypt(event.target.checked)}
+                    disabled={busy || !newProjectTrafficAudit}
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>同时授权 TLS 解密（可选，默认关闭；未勾选时仅采集元信息与明文）</span>
                 </label>
               </div>}
             </div>

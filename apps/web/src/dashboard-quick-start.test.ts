@@ -4,7 +4,9 @@ import { act, createElement } from "react";
 import { JSDOM } from "jsdom";
 import { api, type AuthMe, type AuthStatus, type Project } from "./api.js";
 import {
+  buildNewProjectTrafficAuditPayload,
   createProjectSpace,
+  DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT,
   hasActiveProjects,
   hasLaunchWritePermission,
   hasProjectWritePermission,
@@ -103,6 +105,22 @@ test("empty project space creates a project without readiness or a task", async 
   const created = await createProjectSpace({ name: " 空项目 ", description: "边界" }, client);
   assert.equal(created.kind, "success");
   assert.deepEqual(calls, ["project:空项目:边界"]);
+});
+
+test("#1609 new project traffic audit helper separates capture default-on from opt-in TLS decryption", () => {
+  assert.deepEqual(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT, { enabled: true, allowTlsDecryption: false });
+  assert.deepEqual(
+    buildNewProjectTrafficAuditPayload(DEFAULT_NEW_PROJECT_TRAFFIC_AUDIT),
+    { enabled: true, allow_tls_decryption: false },
+  );
+  assert.deepEqual(
+    buildNewProjectTrafficAuditPayload({ enabled: true, allowTlsDecryption: true }),
+    { enabled: true, allow_tls_decryption: true },
+  );
+  assert.deepEqual(
+    buildNewProjectTrafficAuditPayload({ enabled: false, allowTlsDecryption: true }),
+    { enabled: false, allow_tls_decryption: false },
+  );
 });
 
 test("empty quick-start input requires an inline project before any API call", async () => {
@@ -516,6 +534,8 @@ test("#1567 项目创建入口透传显式流量审计授权，未勾选时不�
 
   const form = readFileSync(new URL("./components/NewProjectForm.tsx", import.meta.url), "utf8");
   const rail = readFileSync(new URL("./components/IntentLaunchRail.tsx", import.meta.url), "utf8");
-  assert.match(form, /创建时显式授权开启网络流量审计与 TLS 解密/);
-  assert.match(rail, /创建时显式授权开启流量审计与 TLS 解密/);
+  assert.match(form, /默认开启网络流量审计（创建前可取消）/);
+  assert.match(form, /同时授权 TLS 解密（可选，默认关闭）/);
+  assert.match(rail, /默认开启网络流量审计（创建前可取消；仅在允许外部网络时生效）/);
+  assert.match(rail, /同时授权 TLS 解密（可选，默认关闭；未勾选时仅采集元信息与明文）/);
 });
