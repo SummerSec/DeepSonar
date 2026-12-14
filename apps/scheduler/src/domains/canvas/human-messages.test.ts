@@ -100,3 +100,26 @@ test("hub wake blockers classify archived, finished, exhausted budget, and fallb
     "HUB_WAKE_UNAVAILABLE",
   );
 });
+
+test("classifyHubWakeBlocker maps archived, finished, and budget-exhausted tasks to explicit 409 codes", () => {
+  assert.equal(
+    classifyHubWakeBlocker({ canvasStatus: "archived", rootStatus: "running", succeededHubRounds: 0, maxHubRounds: 5 }).code,
+    "HUB_WAKE_CANVAS_ARCHIVED",
+  );
+  assert.equal(
+    classifyHubWakeBlocker({ canvasStatus: "active", rootStatus: "analysis_complete", succeededHubRounds: 1, maxHubRounds: 5 }).code,
+    "HUB_WAKE_TASK_FINISHED",
+  );
+  assert.equal(
+    classifyHubWakeBlocker({ canvasStatus: "active", rootStatus: "succeeded", succeededHubRounds: 1, maxHubRounds: 5 }).code,
+    "HUB_WAKE_TASK_FINISHED",
+  );
+  assert.equal(
+    classifyHubWakeBlocker({ canvasStatus: "active", rootStatus: "running", succeededHubRounds: 5, maxHubRounds: 5 }).code,
+    "HUB_WAKE_BUDGET_EXHAUSTED",
+  );
+  assert.equal(
+    classifyHubWakeBlocker({ canvasStatus: "active", rootStatus: "running", succeededHubRounds: 1, maxHubRounds: 0 }).code,
+    "HUB_WAKE_UNAVAILABLE",
+  );
+});

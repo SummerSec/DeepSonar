@@ -32,7 +32,9 @@ import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
   filterGroupChatTimeline,
+  mergeOptimisticHubJobs,
   parseGroupChatMention,
+  resolveNextChannelAfterHubSend,
   type GroupChatFilter,
   type GroupChatMember,
 } from "./task-group-chat-model";
@@ -67,7 +69,7 @@ export interface TaskGroupChatProps {
   onOpenJob: (jobId: string) => void;
   onOpenFinding?: (findingId: string) => void;
   onOpenFact?: (factId: string) => void;
-  onMessageCreated?: () => void;
+  onMessageCreated?: (message?: CanvasHumanMessage) => void;
 }
 
 /**
@@ -91,6 +93,7 @@ export function TaskGroupChat({
   const filterLayoutId = useId();
   const railLayoutId = useId();
   const [selectedChannel, setSelectedChannel] = useState<"group" | string>("group");
+  const [optimisticHubJobs, setOptimisticHubJobs] = useState<JobSummary[]>([]);
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try {
       return typeof window !== "undefined" && window.localStorage.getItem(CHAT_RAIL_COLLAPSE_KEY) === "1";
@@ -125,17 +128,23 @@ export function TaskGroupChat({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
+  const feedReqSeqRef = useRef(0);
+  const appliedFeedSeqRef = useRef(0);
 
   const refreshFeed = useCallback(async () => {
+    const seq = ++feedReqSeqRef.current;
     try {
       const [msgPage, bcastPage] = await Promise.all([
         api.canvasMessages(canvasId, 200),
         api.canvasBroadcasts(canvasId, 500),
       ]);
+      if (seq < appliedFeedSeqRef.current) return;
+      appliedFeedSeqRef.current = seq;
       setMessages(msgPage.items);
       setBroadcasts(bcastPage.items);
       setLoadError(null);
     } catch (err) {
+      if (seq < appliedFeedSeqRef.current) return;
       setLoadError(err instanceof Error ? err.message : String(err));
     }
   }, [canvasId]);
@@ -146,7 +155,19 @@ export function TaskGroupChat({
     return () => window.clearInterval(timer);
   }, [refreshFeed]);
 
-  const members = useMemo(() => buildGroupChatMembers(jobs, nodes), [jobs, nodes]);
+  useEffect(() => {
+    const known = new Set(jobs.map((job) => job.id));
+    setOptimisticHubJobs((prev) => {
+      const remaining = prev.filter((job) => job.canvas_id === canvasId && !known.has(job.id));
+      return remaining.length === prev.length ? prev : remaining;
+    });
+  }, [canvasId, jobs]);
+
+  const effectiveJobs = useMemo(
+    () => mergeOptimisticHubJobs(jobs, optimisticHubJobs),
+    [jobs, optimisticHubJobs],
+  );
+  const members = useMemo(() => buildGroupChatMembers(effectiveJobs, nodes), [effectiveJobs, nodes]);
   const hubMembers = useMemo(() => members.filter((m) => m.isHub), [members]);
   const activeWorkers = useMemo(() => members.filter((m) => !m.isHub && m.active), [members]);
   const endedWorkers = useMemo(() => members.filter((m) => !m.isHub && !m.active), [members]);
@@ -155,9 +176,49 @@ export function TaskGroupChat({
     [members, selectedChannel],
   );
 
+  const registerAwakenedHub = useCallback((msg: CanvasHumanMessage) => {
+    if (msg.target_kind !== "hub" || !msg.target_job_id) return;
+    if (jobs.some((job) => job.id === msg.target_job_id)) return;
+    setOptimisticHubJobs((prev) => {
+      if (prev.some((job) => job.id === msg.target_job_id)) return prev;
+      return [{
+        id: msg.target_job_id,
+        project_id: projectId ?? "",
+        canvas_id: canvasId,
+        type: "hub_reason",
+        status: "pending",
+        priority: 0,
+        created_at: msg.planned_at || new Date().toISOString(),
+        started_at: null,
+        finished_at: null,
+        role_name: "Hub",
+        agent_cli: null,
+        model: null,
+        runtime_image_key: null,
+        credential_provider: null,
+        error: null,
+      }, ...prev];
+    });
+  }, [canvasId, jobs, projectId]);
+
+  const handleMemberMessageSent = useCallback((msg: CanvasHumanMessage) => {
+    // 推进局部代际序号，防止早于本次发送发出的在途轮询响应覆盖新写入消息。
+    appliedFeedSeqRef.current = ++feedReqSeqRef.current;
+    setMessages((prev) => (prev.some((item) => item.id === msg.id) ? prev : [...prev, msg]));
+    registerAwakenedHub(msg);
+    const nextChannel = resolveNextChannelAfterHubSend({
+      currentChannel: selectedChannel,
+      currentMember: selectedMember,
+      sentMessage: msg,
+    });
+    if (nextChannel !== selectedChannel) setSelectedChannel(nextChannel);
+    onMessageCreated?.(msg);
+    void refreshFeed();
+  }, [onMessageCreated, refreshFeed, registerAwakenedHub, selectedChannel, selectedMember]);
+
   const timeline = useMemo(
-    () => buildGroupChatTimeline({ messages, broadcasts, nodes, members, findingIdByNodeId }),
-    [messages, broadcasts, nodes, members, findingIdByNodeId],
+    () => buildGroupChatTimeline({ messages, broadcasts, nodes, members, findingIdByNodeId, canvasPaused: executionPaused }),
+    [messages, broadcasts, nodes, members, findingIdByNodeId, executionPaused],
   );
   const visibleTimeline = useMemo(() => filterGroupChatTimeline(timeline, filter, query), [timeline, filter, query]);
   const pendingInterventions = useMemo(
@@ -255,7 +316,14 @@ export function TaskGroupChat({
         attachment_version_ids: versionIds,
       });
       const normalizedStatus = created.status ?? created.delivery_status ?? "planned";
-      setMessages((prev) => [...prev, { ...created, status: normalizedStatus, attachments: created.attachments ?? [] }]);
+      const normalized: CanvasHumanMessage = {
+        ...created,
+        status: normalizedStatus,
+        attachments: created.attachments ?? [],
+      };
+      appliedFeedSeqRef.current = ++feedReqSeqRef.current;
+      setMessages((prev) => (prev.some((item) => item.id === normalized.id) ? prev : [...prev, normalized]));
+      registerAwakenedHub(normalized);
       setDraft("");
       setFiles([]);
       const targetJobHasActiveAttempt = Boolean(
@@ -274,7 +342,7 @@ export function TaskGroupChat({
           hasActiveAttempt: targetJobHasActiveAttempt,
         }),
       });
-      onMessageCreated?.();
+      onMessageCreated?.(normalized);
       void refreshFeed();
     } catch (err) {
       setFeedback({
@@ -468,6 +536,8 @@ export function TaskGroupChat({
                 <LiveStream
                   jobId={selectedMember.jobId}
                   active
+                  jobStatus={selectedMember.status}
+                  canvasPaused={executionPaused}
                   agentLabel={`${selectedMember.cli ?? "agent"} · ${selectedMember.role}`}
                   modelLabel={selectedMember.model ?? undefined}
                   humanMessages={memberMessages}
@@ -481,10 +551,7 @@ export function TaskGroupChat({
                       targetNodeId={selectedMember.nodeId}
                       targetLabel={selectedMember.isHub ? "Hub" : `@${selectedMember.handle}`}
                       allowWakeHub={selectedMember.isHub}
-                      onSent={(msg) => {
-                        setMessages((prev) => [...prev, msg]);
-                        onMessageCreated?.();
-                      }}
+                      onSent={handleMemberMessageSent}
                     />
                   }
                 />
@@ -496,10 +563,7 @@ export function TaskGroupChat({
                 projectId={projectId}
                 humanMessages={memberMessages}
                 onHandoffToHub={handoffEndedMemberToHub}
-                onSent={(msg) => {
-                  setMessages((prev) => [...prev, msg]);
-                  onMessageCreated?.();
-                }}
+                onSent={handleMemberMessageSent}
               />
             )}
           </>

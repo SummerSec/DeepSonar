@@ -231,6 +231,7 @@ export function TaskCanvasPage() {
   const [ignoreBusyId, setIgnoreBusyId] = useState<string | null>(null);
   const prefUserKey = humanInterventionUiPrefUserKey(me);
   const jobsPage = useCursorPageLoad(JSON.stringify([projectId, canvasId, prefUserKey]));
+  const refreshJobsRef = useRef<() => void>(() => {});
   const scopedNodes = useMemo(() => nodesCanvasId === canvasId ? nodes : [], [canvasId, nodes, nodesCanvasId]);
   const humanInterventionSources = useMemo(() => listHumanInterventions(scopedNodes), [scopedNodes]);
   const humanDetailNodes = useMemo(() => humanInterventionSources.map((item) => item.node), [humanInterventionSources]);
@@ -281,34 +282,26 @@ export function TaskCanvasPage() {
     setIgnoreBusyId(null);
     setInterventionPrefs(readHumanInterventionPrefs(prefUserKey, canvasId));
     loadFindingIndex(canvasId)
-      .then((rows) => {
-        if (!stop) setFindingIndex((before) => mergeRefreshedPage(before, rows));
-      })
-      .catch((e) => {
-        if (!stop) setFindingIndexError(String(e));
-      });
+      .then((rows) => { if (!stop) setFindingIndex((before) => mergeRefreshedPage(before, rows)); })
+      .catch((e) => { if (!stop) setFindingIndexError(String(e)); });
+    let jobsReqSeq = 0, latestAppliedJobsSeq = 0;
     const tick = () => {
-      api.jobsPage({ canvas_id: canvasId, limit: 50 })
-        .then((js) => {
-          if (stop) return;
-          setJobs((before) => mergeRefreshedPage(js.items, before));
-          if (!paginationRef.current.jobs) {
-            paginationRef.current.jobs = initializePageProgress(null, js);
-            setJobsCursor(paginationRef.current.jobs.cursor);
-            setJobsHasMore(paginationRef.current.jobs.hasMore);
-          }
-          setJobsError(null);
-        })
-        .catch((e) => {
-          if (!stop) setJobsError(String(e));
-        });
+      api.jobsPage({ canvas_id: canvasId, limit: 50 }).then(((seq) => (js) => {
+        if (stop || seq < latestAppliedJobsSeq) return;
+        latestAppliedJobsSeq = seq;
+        setJobs((before) => mergeRefreshedPage(js.items, before));
+        if (!paginationRef.current.jobs) {
+          paginationRef.current.jobs = initializePageProgress(null, js);
+          setJobsCursor(paginationRef.current.jobs.cursor);
+          setJobsHasMore(paginationRef.current.jobs.hasMore);
+        }
+        setJobsError(null);
+      })(++jobsReqSeq), ((seq) => (e) => { if (!stop && seq >= latestAppliedJobsSeq) setJobsError(String(e)); })(jobsReqSeq));
     };
+    refreshJobsRef.current = tick;
     tick();
     const t = setInterval(tick, 5000);
-    return () => {
-      stop = true;
-      clearInterval(t);
-    };
+    return () => { stop = true; refreshJobsRef.current = () => {}; clearInterval(t); };
   }, [canvasId, projectId, prefUserKey]);
 
   useEffect(() => {
@@ -1261,7 +1254,7 @@ export function TaskCanvasPage() {
           </div>
         )}
 
-        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 min-w-0 w-full overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} findingIdByNodeId={findingIdByNodeId} executionPaused={executionPaused} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onMessageCreated={() => flash("消息已写入投递账本")} /></div>)}
+        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 min-w-0 w-full overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} findingIdByNodeId={findingIdByNodeId} executionPaused={executionPaused} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onMessageCreated={(msg) => { refreshJobsRef.current(); flash(msg?.canvas_paused || executionPaused ? "消息已写入投递账本（当前任务处于暂停状态，实际投递以账本为准）" : "消息已写入投递账本"); }} /></div>)}
         {tab === "report" && (
           <div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}>
             <ReportPanel canvasId={canvasId} projectId={projectId} onOpenFinding={(findingId) => setQuery("finding", findingId)} />

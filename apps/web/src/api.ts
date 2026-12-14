@@ -2325,6 +2325,7 @@ async function send<T>(method: string, path: string, body?: unknown): Promise<T>
       status: res.status,
       errorCode: errorBody?.error_code ?? null,
       serverMessage: errorBody?.error ?? errorBody?.message ?? null,
+      jobStatus: typeof errorBody?.status === "string" ? errorBody.status : null,
       retryAfterSec: parseRetryAfterSec(errorBody, res.headers.get("retry-after")),
       taskContractFeedback: errorBody ?? undefined,
       retryFeedback: errorBody ?? undefined,
