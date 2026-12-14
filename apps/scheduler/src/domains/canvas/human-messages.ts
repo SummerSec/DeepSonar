@@ -1,12 +1,46 @@
-import { DISPATCH_CLAIM_ADVISORY_KEY } from "../../core.js";
+import { DISPATCH_CLAIM_ADVISORY_KEY, maybeTriggerHub, rulesForProject } from "../../core.js";
 import { lockContinuationBudget } from "../job-control/continuation-budget.js";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import { maybeTriggerHub } from "../../core.js";
 import { sql } from "../../db.js";
+import { canvasExecutionIsPaused } from "../../task-execution-control.js";
+import { hubRoundLimitLabel, isHubRoundWithinBudget } from "../hub-orchestration/policy.js";
 import { beginEffect, markEffectUnknown, settleEffect } from "../job-attempt/index.js";
 import { readSharedAssetBlob } from "../shared-assets/index.js";
 import { pumpHumanContinuations } from "../job-control/human-continuation-pump.js";
+
+const HUB_WAKE_FINISHED_ROOT_STATUSES = new Set(["analysis_complete", "reporting", "succeeded"]);
+
+export function classifyHubWakeBlocker(input: {
+  canvasStatus?: string | null;
+  rootStatus?: string | null;
+  succeededHubRounds: number;
+  maxHubRounds: number;
+}): { code: string; message: string } {
+  if (String(input.canvasStatus ?? "") === "archived") {
+    return {
+      code: "HUB_WAKE_CANVAS_ARCHIVED",
+      message: "该任务已归档，无法自动唤醒 Hub；请先恢复归档或新建任务。",
+    };
+  }
+  if (HUB_WAKE_FINISHED_ROOT_STATUSES.has(String(input.rootStatus ?? ""))) {
+    return {
+      code: "HUB_WAKE_TASK_FINISHED",
+      message: "该任务已完成分析或已进入交付阶段，无法再唤醒 Hub；如需补充排查，请新建任务或显式重试。",
+    };
+  }
+  if (!isHubRoundWithinBudget(input.succeededHubRounds, input.maxHubRounds)) {
+    const limitLabel = hubRoundLimitLabel(input.maxHubRounds);
+    return {
+      code: "HUB_WAKE_BUDGET_EXHAUSTED",
+      message: `该任务 Hub 决策轮次已达上限（${limitLabel}），无法自动唤醒新 Hub；请调整项目轮次上限或新建任务。`,
+    };
+  }
+  return {
+    code: "HUB_WAKE_UNAVAILABLE",
+    message: "当前任务状态不允许自动唤醒 Hub，请核对任务执行与决策状态后重试。",
+  };
+}
 
 export type HumanMessageStatus = "planned" | "injected" | "acknowledged" | "unknown" | "failed";
 
@@ -189,8 +223,9 @@ export async function createHumanMessage(input: {
   const attachmentVersionIds = [...new Set(input.attachmentVersionIds)].sort();
   const result = await sql.begin(async (tx) => {
     if (input.target.kind === "request") await tx`SELECT pg_advisory_xact_lock(hashtext(${DISPATCH_CLAIM_ADVISORY_KEY}))`;
-    const [canvas] = await tx`SELECT id, project_id FROM canvases WHERE id=${input.canvasId} FOR UPDATE`;
+    const [canvas] = await tx`SELECT id, project_id, status, target_json FROM canvases WHERE id=${input.canvasId} FOR UPDATE`;
     if (!canvas) throw Object.assign(new Error("canvas not found"), { statusCode: 404 });
+    const canvasPaused = canvasExecutionIsPaused(canvas.target_json);
     const [existing] = await tx`SELECT * FROM human_messages WHERE id=${input.id}`;
     if (existing) {
       const sameTarget = input.target.kind==='request'
@@ -205,7 +240,7 @@ export async function createHumanMessage(input: {
       if (existingVersionIds.length !== attachmentVersionIds.length || existingVersionIds.some((id, index) => id !== attachmentVersionIds[index])) {
         throw Object.assign(new Error("message_id 已用于不同附件集合"), { statusCode: 409 });
       }
-      return { message: existing, created: false };
+      return { message: existing, created: false, canvasPaused };
     }
     let targetNode: Record<string, unknown> | undefined;
     let targetJob: Record<string, unknown> | undefined;
@@ -242,6 +277,17 @@ export async function createHumanMessage(input: {
           AND status=ANY(${ACTIVE_STATUSES}) ORDER BY created_at DESC LIMIT 1 FOR UPDATE`;
     }
 
+    const triggeredNewHub = !targetJob && input.target.kind === "hub";
+    if (triggeredNewHub && String(canvas.status ?? "") === "archived") {
+      const blocker = classifyHubWakeBlocker({
+        canvasStatus: String(canvas.status),
+        rootStatus: null,
+        succeededHubRounds: 0,
+        maxHubRounds: 1,
+      });
+      throw new HumanInterventionError(409, blocker.code, blocker.message);
+    }
+
     const humanNodeId = randomUUID();
     const [humanNode] = await tx`
       INSERT INTO canvas_nodes ${tx({
@@ -253,7 +299,6 @@ export async function createHumanMessage(input: {
         status: "planned",
       })} RETURNING id`;
 
-    const triggeredNewHub = !targetJob && input.target.kind === "hub";
     if (triggeredNewHub) {
       await maybeTriggerHub(tx as unknown as typeof sql, {
         id: null,
@@ -265,7 +310,23 @@ export async function createHumanMessage(input: {
         SELECT id, status FROM jobs WHERE canvas_id=${input.canvasId} AND type='hub_reason'
           AND status IN ('pending','claimed','provisioning','running') ORDER BY created_at DESC LIMIT 1`;
     }
-    if (!targetJob) throw new Error("无法建立人类消息目标 Job");
+    if (!targetJob) {
+      if (triggeredNewHub) {
+        const [root] = await tx`SELECT status FROM canvas_nodes WHERE canvas_id=${input.canvasId} AND node_type='root' LIMIT 1`;
+        const [{ count }] = await tx<[{ count: number }]>`
+          SELECT COUNT(*)::int AS count FROM jobs
+          WHERE canvas_id=${input.canvasId} AND type='hub_reason' AND status='succeeded'`;
+        const rules = await rulesForProject(tx as unknown as typeof sql, String(canvas.project_id));
+        const blocker = classifyHubWakeBlocker({
+          canvasStatus: String(canvas.status ?? ""),
+          rootStatus: (root?.status as string | null) ?? null,
+          succeededHubRounds: Number(count ?? 0),
+          maxHubRounds: rules.maxHubRounds,
+        });
+        throw new HumanInterventionError(409, blocker.code, blocker.message);
+      }
+      throw new HumanInterventionError(409, "HUMAN_MESSAGE_TARGET_UNAVAILABLE", "无法建立人类消息目标 Job，请核对目标运行状态后重试。");
+    }
 
     // 保证人工消息节点在研究地图拓扑中有入边，不被 BFS 判为不可达孤岛
     let incomingSourceId = targetNode?.id ? String(targetNode.id) : null;
@@ -327,7 +388,7 @@ export async function createHumanMessage(input: {
     } else if (String(targetJob.status) === "waiting_human") {
       throw new HumanInterventionError(409,"HUMAN_REQUEST_REFERENCE_REQUIRED","请在对应人工请求中回复，携带请求引用和版本；消息尚未保存。");
     }
-    return { message, created: true };
+    return { message, created: true, canvasPaused };
   });
   if (result.created) {
     if(result.message.request_id) void pumpHumanContinuations(1,String(result.message.request_id)).catch(()=>{});
@@ -335,7 +396,8 @@ export async function createHumanMessage(input: {
       console.error(`[human-message] unexpected delivery rejection message=${input.id}:`, boundedError(error));
     });
   }
-  return result.message.request_id ? {...result.message,reply_state:"reply_saved"} : result.message;
+  const enriched = result.canvasPaused ? { ...result.message, canvas_paused: true } : result.message;
+  return result.message.request_id ? { ...enriched, reply_state: "reply_saved" } : enriched;
 }
 
 export async function acknowledgeHumanMessage(jobId: string, messageId: string, summary?: string): Promise<Record<string, unknown>> {
