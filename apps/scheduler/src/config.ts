@@ -224,8 +224,8 @@ export const config = {
     verifySec: int("DEFAULT_VERIFY_TIMEOUT_SEC", 10_800),
     /** provision（起沙箱）独立超时（§8.3）；claimed/provisioning 超过该时长由 reaper 判 failed */
     provisionSec: int("PROVISION_TIMEOUT_SEC", 300),
-    /** 单次命令/工具执行默认超时（秒），跨 CLI 统一生效；Chrome 镜像另有 per-image 下限。 */
-    toolTimeoutSec: Math.max(10, boundedInt("DEFAULT_TOOL_TIMEOUT_SEC", 300, 10_800)),
+    /** 单条 Shell 命令执行默认超时（秒，仅限 bash/shell 命令，跨受治理 CLI 统一生效）；Chrome 镜像另有 per-image 下限。 */
+    shellCommandTimeoutSec: Math.max(10, boundedInt("DEFAULT_SHELL_COMMAND_TIMEOUT_SEC", 300, 10_800)),
     leaseTtlSec: int("LEASE_TTL_SEC", 120),
     reaperIntervalSec: int("REAPER_INTERVAL_SEC", 30),
     /** running Job 无语义事件且无在飞 tool.call 超过此时长则判失败；0 关闭。默认 15 分钟。chrome 镜像另有 per-image 下限。 */

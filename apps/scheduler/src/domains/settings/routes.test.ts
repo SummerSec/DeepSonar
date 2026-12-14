@@ -87,19 +87,19 @@ test("运行时护栏 PATCH 拒绝非法值，项目不能写 provisionTimeoutSe
   });
   assert.equal(hubRounds.statusCode, 400);
 
-  const toolTimeoutLow = await app.inject({
+  const shellTimeoutLow = await app.inject({
     method: "PATCH",
     url: "/global-settings",
-    payload: { rules: { toolTimeoutSec: 5 } },
+    payload: { rules: { shellCommandTimeoutSec: 5 } },
   });
-  assert.equal(toolTimeoutLow.statusCode, 400);
+  assert.equal(shellTimeoutLow.statusCode, 400);
 
-  const projectToolTimeoutHigh = await app.inject({
+  const projectShellTimeoutHigh = await app.inject({
     method: "PATCH",
     url: "/projects/11111111-1111-4111-8111-111111111111/settings",
-    payload: { rules: { toolTimeoutSec: 10_801 } },
+    payload: { rules: { shellCommandTimeoutSec: 10_801 } },
   });
-  assert.equal(projectToolTimeoutHigh.statusCode, 400);
+  assert.equal(projectShellTimeoutHigh.statusCode, 400);
   await app.close();
 });
 

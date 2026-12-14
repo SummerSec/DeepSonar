@@ -36,7 +36,7 @@ import { canRetainTerminalResult, observeRuntimeProcesses, ptyCheckpointOutputBl
 import { createRuntimeStreamCheckpoint } from "./runtime-stream-fairness.js";
 import { MODEL_REQUEST_POLICY_PATH, MODEL_REQUEST_POLICY_SOURCE } from "./model-request-policy.js";
 import { PI_MAIN_REQUEST_BUDGET_PATH, PI_MAIN_REQUEST_BUDGET_SOURCE } from "./pi-main-request-budget.js";
-import { DEFAULT_TOOL_TIMEOUT_SEC, PI_TOOL_TIMEOUT_ENV, PI_TOOL_TIMEOUT_PATH, PI_TOOL_TIMEOUT_SOURCE } from "./pi-tool-timeout.js";
+import { DEFAULT_SHELL_COMMAND_TIMEOUT_SEC, PI_SHELL_COMMAND_TIMEOUT_ENV, PI_SHELL_COMMAND_TIMEOUT_PATH, PI_SHELL_COMMAND_TIMEOUT_SOURCE } from "./pi-shell-timeout.js";
 import { createRuntimeWarningReporter, type RuntimeWarning } from "./runtime-warnings.js";
 import { classifyCliSessionResumeError, runtimeErrorText } from "./runtime-error-classification.js";
 import { materializePrivateJobFiles, privateCredentialEnvironment } from "./private-job-files.js";
@@ -85,8 +85,8 @@ export interface RealAgentSpec {
   subAgents?: AgentSubAgentConfig[];
   /** Pi 仅显式加载由 Scheduler 冻结的 Extension，项目 .pi 不参与自动发现。 */
   piExtensions?: readonly string[];
-  /** 平台冻结的单次命令/工具超时（秒），跨 CLI 统一生效。 */
-  toolTimeoutSec?: number;
+  /** 平台冻结的单条 Shell 命令超时（秒），跨受治理 CLI 统一生效（仅限 bash/shell 命令）。 */
+  shellCommandTimeoutSec?: number;
   /** 本 Job 动态工作区：指令文件、Provider 配置等；只允许 /workspace 下的绝对路径。 */
   workspaceFiles?: Record<string, string>;
   /** 运行后要读回的文件 */
@@ -1202,14 +1202,14 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
 
   // 2. Runtime Adapter 驱动官方 CLI 协议；HTTP 准入层不改写已形成请求。
   //    语义事件只接受 Job 级控制 API；CLI 流里的伪造控制 MCP tool call 只告警，不映射为事件。
-  const resolvedToolTimeoutSec =
-    typeof spec.toolTimeoutSec === "number" && Number.isInteger(spec.toolTimeoutSec) && spec.toolTimeoutSec > 0
-      ? spec.toolTimeoutSec
-      : DEFAULT_TOOL_TIMEOUT_SEC;
-  const piToolTimeoutEnabled = spec.provider === "pi" && !spec.readOnlyConversation;
+  const resolvedShellCommandTimeoutSec =
+    typeof spec.shellCommandTimeoutSec === "number" && Number.isInteger(spec.shellCommandTimeoutSec) && spec.shellCommandTimeoutSec > 0
+      ? spec.shellCommandTimeoutSec
+      : DEFAULT_SHELL_COMMAND_TIMEOUT_SEC;
+  const piShellTimeoutEnabled = spec.provider === "pi" && !spec.readOnlyConversation;
   const cliEnv: Record<string, string> = {
     ...runtimeCliEnv(spec.env),
-    ...(piToolTimeoutEnabled ? { [PI_TOOL_TIMEOUT_ENV]: String(resolvedToolTimeoutSec) } : {}),
+    ...(piShellTimeoutEnabled ? { [PI_SHELL_COMMAND_TIMEOUT_ENV]: String(resolvedShellCommandTimeoutSec) } : {}),
   };
   const piMainBudgetEnabled = spec.provider === "pi" && Boolean(cliEnv.DEEPSONAR_REQUEST_POLICY_UPSTREAM);
   if (cliEnv.DEEPSONAR_REQUEST_POLICY_UPSTREAM) {
@@ -1218,14 +1218,14 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     await host.uploadFile(MODEL_REQUEST_POLICY_SOURCE, MODEL_REQUEST_POLICY_PATH);
   }
   await ensureRuntimeHome(host);
-  if (piMainBudgetEnabled || piToolTimeoutEnabled) {
+  if (piMainBudgetEnabled || piShellTimeoutEnabled) {
     await host.run(`mkdir -p -- ${shellQuote(path.posix.dirname(PI_MAIN_REQUEST_BUDGET_PATH))}`);
   }
   if (piMainBudgetEnabled) {
     await host.uploadFile(PI_MAIN_REQUEST_BUDGET_SOURCE, PI_MAIN_REQUEST_BUDGET_PATH);
   }
-  if (piToolTimeoutEnabled) {
-    await host.uploadFile(PI_TOOL_TIMEOUT_SOURCE, PI_TOOL_TIMEOUT_PATH);
+  if (piShellTimeoutEnabled) {
+    await host.uploadFile(PI_SHELL_COMMAND_TIMEOUT_SOURCE, PI_SHELL_COMMAND_TIMEOUT_PATH);
   }
   await materializeAgentFiles(host, spec, cliEnv);
   const mcpConfigPath = `${RUNTIME_DIR}/mcp.json`;
@@ -1248,7 +1248,7 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     dshTaskMode: spec.dshTaskMode,
     input: spec.input,
     mcpConfigPath,
-    toolTimeoutSec: resolvedToolTimeoutSec,
+    shellCommandTimeoutSec: resolvedShellCommandTimeoutSec,
     ...(systemPromptPath ? { systemPromptPath } : {}),
   });
 
@@ -1277,16 +1277,16 @@ async function runAgentWithPrivateFiles(host: RuntimeHost, spec: RealAgentSpec):
     dshTaskMode: spec.dshTaskMode,
     input: spec.input,
     mcpConfigPath,
-    toolTimeoutSec: resolvedToolTimeoutSec,
+    shellCommandTimeoutSec: resolvedShellCommandTimeoutSec,
     ...(spec.readOnlyConversation ? { readOnlyConversation: spec.readOnlyConversation } : {}),
     ...(systemPromptPath ? { systemPromptPath } : {}),
     ...(spec.contextIdentity ? { contextIdentity: spec.contextIdentity } : {}),
     // Runtime-owned protocol adapter, separate from optional frozen capability extensions.
-    ...(spec.piExtensions || piMainBudgetEnabled || piToolTimeoutEnabled ? {
+    ...(spec.piExtensions || piMainBudgetEnabled || piShellTimeoutEnabled ? {
       piExtensions: [
         ...(spec.piExtensions ?? []),
         ...(piMainBudgetEnabled ? [PI_MAIN_REQUEST_BUDGET_PATH] : []),
-        ...(piToolTimeoutEnabled ? [PI_TOOL_TIMEOUT_PATH] : []),
+        ...(piShellTimeoutEnabled ? [PI_SHELL_COMMAND_TIMEOUT_PATH] : []),
       ],
     } : {}),
   };

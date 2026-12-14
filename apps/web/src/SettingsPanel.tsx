@@ -263,7 +263,7 @@ export function SettingsPanel({
       verifyTimeoutSec: rules.verifyTimeoutSec,
       stallSec: rules.stallSec,
       jobTokenMaxRequests: rules.jobTokenMaxRequests,
-      toolTimeoutSec: rules.toolTimeoutSec,
+      shellCommandTimeoutSec: rules.shellCommandTimeoutSec,
       hubEnabled: rules.hubEnabled,
       maxHubRounds: rules.maxHubRounds,
       maxIntentsPerDecision: rules.maxIntentsPerDecision,
@@ -875,7 +875,7 @@ export function SettingsPanel({
               <div className="ds-surface-body">
                 <div className={projectId ? "ds-grid-3" : "ds-grid-4"}>
                   {numField("stallSec", "产出停滞窗口（秒）", "运行中任务超过此时长无有效输出则判失败，0 关闭。")}
-                  {numField("toolTimeoutSec", "单次工具超时（秒）", "单条命令超过此时长自动终止并返回模型，跨 CLI 生效（10–10800 秒）。")}
+                  {numField("shellCommandTimeoutSec", "单条 Shell 命令超时（秒）", "仅限制受治理 CLI 的 bash/shell 命令，不覆盖文件读写、MCP 或子代理调用（10–10800 秒）。")}
                   {numField("jobTokenMaxRequests", "Job Token 请求上限", "单个 Job 经模型网关的请求上限，0 不限。")}
                   {!projectId && numField("provisionTimeoutSec", "起沙箱超时（秒）", "准备沙箱超过此时长判失败，仅平台可配。")}
                 </div>

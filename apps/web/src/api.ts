@@ -947,7 +947,7 @@ export interface EffectiveRules {
   stallSec: number;
   jobTokenMaxRequests: number;
   provisionTimeoutSec: number;
-  toolTimeoutSec: number;
+  shellCommandTimeoutSec: number;
   hubEnabled: boolean;
   /** Hub 决策轮次上限；0 = unlimited，正整数才是可选护栏。 */
   maxHubRounds: number;
@@ -1710,7 +1710,7 @@ export interface RuntimeKnobOverride {
   stallSec?: number | null;
   jobTokenMaxRequests?: number | null;
   timeoutSec?: number | null;
-  toolTimeoutSec?: number | null;
+  shellCommandTimeoutSec?: number | null;
 }
 
 export type RoleConfigInput = {

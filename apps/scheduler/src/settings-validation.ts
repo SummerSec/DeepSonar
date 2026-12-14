@@ -14,7 +14,7 @@ const RUNTIME_KNOB_RULE_KEYS = {
   auditTimeoutSec: RUNTIME_KNOB_BOUNDS.timeoutSec,
   verifyTimeoutSec: RUNTIME_KNOB_BOUNDS.timeoutSec,
   provisionTimeoutSec: RUNTIME_KNOB_BOUNDS.provisionTimeoutSec,
-  toolTimeoutSec: RUNTIME_KNOB_BOUNDS.toolTimeoutSec,
+  shellCommandTimeoutSec: RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec,
 } as const;
 const KNOWLEDGE_RETIREMENT_INT_KEYS = {
   knowledge_retirement_negative_tasks: KNOWLEDGE_RETIRE_BOUNDS.negativeTasks,

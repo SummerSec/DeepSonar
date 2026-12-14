@@ -1,5 +1,5 @@
 import { config } from "./config.js";
-import { resolveJobStallSec, resolveJobToolTimeoutSec } from "./domains/job-lifecycle/stall-policy.js";
+import { resolveJobStallSec, resolveJobShellCommandTimeoutSec } from "./domains/job-lifecycle/stall-policy.js";
 
 /** Precedence for batch-1 runtime knobs: job > role > project > platform > env bootstrap. */
 export const RUNTIME_KNOB_SOURCES = ["job", "role", "project", "platform", "env"] as const;
@@ -10,7 +10,7 @@ export const RUNTIME_KNOB_BOUNDS = Object.freeze({
   jobTokenMaxRequests: { min: 0, max: 1_000_000 },
   timeoutSec: { min: 60, max: 172_800 },
   provisionTimeoutSec: { min: 30, max: 7_200 },
-  toolTimeoutSec: { min: 10, max: 10_800 },
+  shellCommandTimeoutSec: { min: 10, max: 10_800 },
 });
 
 /** Job 创建覆盖可短于角色/平台默认（测试与短任务）；上限与平台一致。 */
@@ -20,7 +20,7 @@ export interface RuntimeKnobOverride {
   stallSec?: number | null;
   jobTokenMaxRequests?: number | null;
   timeoutSec?: number | null;
-  toolTimeoutSec?: number | null;
+  shellCommandTimeoutSec?: number | null;
 }
 
 export interface RuntimeKnobLayer {
@@ -29,7 +29,7 @@ export interface RuntimeKnobLayer {
   auditTimeoutSec?: number | null;
   verifyTimeoutSec?: number | null;
   provisionTimeoutSec?: number | null;
-  toolTimeoutSec?: number | null;
+  shellCommandTimeoutSec?: number | null;
 }
 
 export interface ResolvedRuntimeKnobs {
@@ -37,13 +37,13 @@ export interface ResolvedRuntimeKnobs {
   jobTokenMaxRequests: number;
   timeoutSec: number;
   provisionTimeoutSec: number;
-  toolTimeoutSec: number;
+  shellCommandTimeoutSec: number;
   sources: {
     stallSec: RuntimeKnobSource;
     jobTokenMaxRequests: RuntimeKnobSource;
     timeoutSec: RuntimeKnobSource;
     provisionTimeoutSec: RuntimeKnobSource;
-    toolTimeoutSec: RuntimeKnobSource;
+    shellCommandTimeoutSec: RuntimeKnobSource;
   };
 }
 
@@ -57,7 +57,7 @@ export interface FrozenRuntimeKnobs {
   job_token_max_requests: number;
   timeout_sec: number;
   provision_timeout_sec: number;
-  tool_timeout_sec?: number;
+  shell_command_timeout_sec?: number;
   sources: ResolvedRuntimeKnobs["sources"];
 }
 
@@ -67,7 +67,7 @@ export function envRuntimeKnobDefaults(): {
   auditTimeoutSec: number;
   verifyTimeoutSec: number;
   provisionTimeoutSec: number;
-  toolTimeoutSec: number;
+  shellCommandTimeoutSec: number;
 } {
   return {
     stallSec: config.timeouts.stallSec,
@@ -75,7 +75,7 @@ export function envRuntimeKnobDefaults(): {
     auditTimeoutSec: config.timeouts.auditSec,
     verifyTimeoutSec: config.timeouts.verifySec,
     provisionTimeoutSec: config.timeouts.provisionSec,
-    toolTimeoutSec: config.timeouts.toolTimeoutSec,
+    shellCommandTimeoutSec: config.timeouts.shellCommandTimeoutSec,
   };
 }
 
@@ -109,10 +109,10 @@ export function parseRuntimeKnobLayer(value: unknown): RuntimeKnobLayer {
     RUNTIME_KNOB_BOUNDS.provisionTimeoutSec.min,
     RUNTIME_KNOB_BOUNDS.provisionTimeoutSec.max,
   );
-  const toolTimeoutSec = parseOptionalBoundedInt(
-    raw.toolTimeoutSec,
-    RUNTIME_KNOB_BOUNDS.toolTimeoutSec.min,
-    RUNTIME_KNOB_BOUNDS.toolTimeoutSec.max,
+  const shellCommandTimeoutSec = parseOptionalBoundedInt(
+    raw.shellCommandTimeoutSec,
+    RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.min,
+    RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.max,
   );
   return {
     ...(stallSec === undefined ? {} : { stallSec }),
@@ -120,16 +120,16 @@ export function parseRuntimeKnobLayer(value: unknown): RuntimeKnobLayer {
     ...(auditTimeoutSec === undefined ? {} : { auditTimeoutSec }),
     ...(verifyTimeoutSec === undefined ? {} : { verifyTimeoutSec }),
     ...(provisionTimeoutSec === undefined ? {} : { provisionTimeoutSec }),
-    ...(toolTimeoutSec === undefined ? {} : { toolTimeoutSec }),
+    ...(shellCommandTimeoutSec === undefined ? {} : { shellCommandTimeoutSec }),
   };
 }
 
-const ROLE_KNOB_WRITE_KEYS = new Set(["stallSec", "jobTokenMaxRequests", "timeoutSec", "toolTimeoutSec"]);
+const ROLE_KNOB_WRITE_KEYS = new Set(["stallSec", "jobTokenMaxRequests", "timeoutSec", "shellCommandTimeoutSec"]);
 const ROLE_KNOB_SNAKE_KEYS: Record<string, keyof RuntimeKnobOverride> = {
   stall_sec: "stallSec",
   job_token_max_requests: "jobTokenMaxRequests",
   timeout_sec: "timeoutSec",
-  tool_timeout_sec: "toolTimeoutSec",
+  shell_command_timeout_sec: "shellCommandTimeoutSec",
 };
 
 export function validateRuntimeKnobOverride(value: unknown): string | null {
@@ -150,8 +150,8 @@ export function validateRuntimeKnobOverride(value: unknown): string | null {
   if (hasInvalidOptionalInt(raw, ["timeoutSec", "timeout_sec"], parsed.timeoutSec)) {
     return `timeoutSec 必须是 ${RUNTIME_KNOB_BOUNDS.timeoutSec.min}-${RUNTIME_KNOB_BOUNDS.timeoutSec.max} 的整数`;
   }
-  if (hasInvalidOptionalInt(raw, ["toolTimeoutSec", "tool_timeout_sec"], parsed.toolTimeoutSec)) {
-    return `toolTimeoutSec 必须是 ${RUNTIME_KNOB_BOUNDS.toolTimeoutSec.min}-${RUNTIME_KNOB_BOUNDS.toolTimeoutSec.max} 的整数`;
+  if (hasInvalidOptionalInt(raw, ["shellCommandTimeoutSec", "shell_command_timeout_sec"], parsed.shellCommandTimeoutSec)) {
+    return `shellCommandTimeoutSec 必须是 ${RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.min}-${RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.max} 的整数`;
   }
   return null;
 }
@@ -196,16 +196,16 @@ export function parseRuntimeKnobOverride(
     timeoutBounds.min,
     timeoutBounds.max,
   );
-  const toolTimeoutSec = parseOptionalBoundedInt(
-    raw.toolTimeoutSec,
-    RUNTIME_KNOB_BOUNDS.toolTimeoutSec.min,
-    RUNTIME_KNOB_BOUNDS.toolTimeoutSec.max,
+  const shellCommandTimeoutSec = parseOptionalBoundedInt(
+    raw.shellCommandTimeoutSec,
+    RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.min,
+    RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.max,
   );
   return {
     ...(stallSec === undefined ? {} : { stallSec }),
     ...(jobTokenMaxRequests === undefined ? {} : { jobTokenMaxRequests }),
     ...(timeoutSec === undefined ? {} : { timeoutSec }),
-    ...(toolTimeoutSec === undefined ? {} : { toolTimeoutSec }),
+    ...(shellCommandTimeoutSec === undefined ? {} : { shellCommandTimeoutSec }),
   };
 }
 
@@ -275,7 +275,7 @@ export function resolveRuntimeKnobs(input: {
     auditTimeoutSec: envLayer.auditTimeoutSec ?? envDefaults.auditTimeoutSec,
     verifyTimeoutSec: envLayer.verifyTimeoutSec ?? envDefaults.verifyTimeoutSec,
     provisionTimeoutSec: envLayer.provisionTimeoutSec ?? envDefaults.provisionTimeoutSec,
-    toolTimeoutSec: envLayer.toolTimeoutSec ?? envDefaults.toolTimeoutSec,
+    shellCommandTimeoutSec: envLayer.shellCommandTimeoutSec ?? envDefaults.shellCommandTimeoutSec,
   };
   const job = parseRuntimeKnobOverride(input.job, JOB_TIMEOUT_BOUNDS);
   const role = parseRuntimeKnobOverride(input.role);
@@ -289,7 +289,9 @@ export function resolveRuntimeKnobs(input: {
   const timeoutCeiling = defaultTimeoutForJobType(input.jobType, platform)
     ?? defaultTimeoutForJobType(input.jobType, env)
     ?? env.auditTimeoutSec;
-  const toolTimeoutCeiling = typeof platform.toolTimeoutSec === "number" ? platform.toolTimeoutSec : env.toolTimeoutSec;
+  const shellCommandTimeoutCeiling = typeof platform.shellCommandTimeoutSec === "number"
+    ? platform.shellCommandTimeoutSec
+    : env.shellCommandTimeoutSec;
 
   const roleStall = tightenRuntimeKnobValue(role.stallSec, stallCeiling, { zeroIsUnlimited: true });
   const projectStall = tightenRuntimeKnobValue(project.stallSec, stallCeiling, { zeroIsUnlimited: true });
@@ -301,8 +303,8 @@ export function resolveRuntimeKnobs(input: {
     timeoutCeiling,
     { zeroIsUnlimited: false },
   );
-  const roleToolTimeout = tightenRuntimeKnobValue(role.toolTimeoutSec, toolTimeoutCeiling, { zeroIsUnlimited: false });
-  const projectToolTimeout = tightenRuntimeKnobValue(project.toolTimeoutSec, toolTimeoutCeiling, { zeroIsUnlimited: false });
+  const roleShellCommandTimeout = tightenRuntimeKnobValue(role.shellCommandTimeoutSec, shellCommandTimeoutCeiling, { zeroIsUnlimited: false });
+  const projectShellCommandTimeout = tightenRuntimeKnobValue(project.shellCommandTimeoutSec, shellCommandTimeoutCeiling, { zeroIsUnlimited: false });
 
   const stall = pickLayerValue(
     [
@@ -339,14 +341,14 @@ export function resolveRuntimeKnobs(input: {
     env.provisionTimeoutSec,
     "env",
   );
-  const toolTimeout = pickLayerValue(
+  const shellCommandTimeout = pickLayerValue(
     [
-      { value: job.toolTimeoutSec, source: "job" },
-      { value: roleToolTimeout, source: "role" },
-      { value: projectToolTimeout, source: "project" },
-      { value: platform.toolTimeoutSec, source: "platform" },
+      { value: job.shellCommandTimeoutSec, source: "job" },
+      { value: roleShellCommandTimeout, source: "role" },
+      { value: projectShellCommandTimeout, source: "project" },
+      { value: platform.shellCommandTimeoutSec, source: "platform" },
     ],
-    env.toolTimeoutSec,
+    env.shellCommandTimeoutSec,
     "env",
   );
 
@@ -355,13 +357,13 @@ export function resolveRuntimeKnobs(input: {
     jobTokenMaxRequests: requests.value,
     timeoutSec: timeout.value,
     provisionTimeoutSec: provision.value,
-    toolTimeoutSec: resolveJobToolTimeoutSec(input.imageKey, toolTimeout.value),
+    shellCommandTimeoutSec: resolveJobShellCommandTimeoutSec(input.imageKey, shellCommandTimeout.value),
     sources: {
       stallSec: stall.source,
       jobTokenMaxRequests: requests.source,
       timeoutSec: timeout.source,
       provisionTimeoutSec: provision.source,
-      toolTimeoutSec: toolTimeout.source,
+      shellCommandTimeoutSec: shellCommandTimeout.source,
     },
   };
 }
@@ -373,7 +375,7 @@ export function freezeRuntimeKnobs(resolved: ResolvedRuntimeKnobs): FrozenRuntim
     job_token_max_requests: resolved.jobTokenMaxRequests,
     timeout_sec: resolved.timeoutSec,
     provision_timeout_sec: resolved.provisionTimeoutSec,
-    tool_timeout_sec: resolved.toolTimeoutSec,
+    shell_command_timeout_sec: resolved.shellCommandTimeoutSec,
     sources: resolved.sources,
   };
 }
@@ -403,9 +405,9 @@ export function missingFrozenKnobFields(snapshot: unknown): string[] {
   if (parseOptionalBoundedInt(value.provision_timeout_sec, RUNTIME_KNOB_BOUNDS.provisionTimeoutSec.min, RUNTIME_KNOB_BOUNDS.provisionTimeoutSec.max) === undefined) {
     missing.push("agent_snapshot_json.runtime_knobs.provision_timeout_sec");
   }
-  if (value.tool_timeout_sec !== undefined
-    && parseOptionalBoundedInt(value.tool_timeout_sec, RUNTIME_KNOB_BOUNDS.toolTimeoutSec.min, RUNTIME_KNOB_BOUNDS.toolTimeoutSec.max) === undefined) {
-    missing.push("agent_snapshot_json.runtime_knobs.tool_timeout_sec");
+  if (value.shell_command_timeout_sec !== undefined
+    && parseOptionalBoundedInt(value.shell_command_timeout_sec, RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.min, RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.max) === undefined) {
+    missing.push("agent_snapshot_json.runtime_knobs.shell_command_timeout_sec");
   }
   return missing;
 }
@@ -429,12 +431,12 @@ export function frozenRuntimeKnobsFromSnapshot(snapshot: unknown): FrozenRuntime
     RUNTIME_KNOB_BOUNDS.provisionTimeoutSec.min,
     RUNTIME_KNOB_BOUNDS.provisionTimeoutSec.max,
   );
-  const toolTimeoutSec = parseOptionalBoundedInt(
-    value.tool_timeout_sec,
-    RUNTIME_KNOB_BOUNDS.toolTimeoutSec.min,
-    RUNTIME_KNOB_BOUNDS.toolTimeoutSec.max,
+  const shellCommandTimeoutSec = parseOptionalBoundedInt(
+    value.shell_command_timeout_sec,
+    RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.min,
+    RUNTIME_KNOB_BOUNDS.shellCommandTimeoutSec.max,
   );
-  if (value.tool_timeout_sec !== undefined && toolTimeoutSec === undefined) return null;
+  if (value.shell_command_timeout_sec !== undefined && shellCommandTimeoutSec === undefined) return null;
   if (
     stallSec === undefined
     || jobTokenMaxRequests === undefined
@@ -449,7 +451,7 @@ export function frozenRuntimeKnobsFromSnapshot(snapshot: unknown): FrozenRuntime
     job_token_max_requests: jobTokenMaxRequests,
     timeout_sec: timeoutSec,
     provision_timeout_sec: provisionTimeoutSec,
-    ...(toolTimeoutSec === undefined ? {} : { tool_timeout_sec: toolTimeoutSec }),
+    ...(shellCommandTimeoutSec === undefined ? {} : { shell_command_timeout_sec: shellCommandTimeoutSec }),
     sources: parseFrozenKnobSources(value.sources),
   };
 }
@@ -467,7 +469,7 @@ function parseFrozenKnobSources(value: unknown): FrozenRuntimeKnobs["sources"] {
     jobTokenMaxRequests: pick("jobTokenMaxRequests"),
     timeoutSec: pick("timeoutSec"),
     provisionTimeoutSec: pick("provisionTimeoutSec"),
-    toolTimeoutSec: pick("toolTimeoutSec"),
+    shellCommandTimeoutSec: pick("shellCommandTimeoutSec"),
   };
 }
 
@@ -502,8 +504,8 @@ export function mergeRoleRuntimeKnobOverrides(
     timeoutSec: project.timeoutSec === undefined
       ? global.timeoutSec
       : tightenRuntimeKnobValue(project.timeoutSec, global.timeoutSec, { zeroIsUnlimited: false }),
-    toolTimeoutSec: project.toolTimeoutSec === undefined
-      ? global.toolTimeoutSec
-      : tightenRuntimeKnobValue(project.toolTimeoutSec, global.toolTimeoutSec, { zeroIsUnlimited: false }),
+    shellCommandTimeoutSec: project.shellCommandTimeoutSec === undefined
+      ? global.shellCommandTimeoutSec
+      : tightenRuntimeKnobValue(project.shellCommandTimeoutSec, global.shellCommandTimeoutSec, { zeroIsUnlimited: false }),
   };
 }
