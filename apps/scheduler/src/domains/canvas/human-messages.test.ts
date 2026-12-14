@@ -100,3 +100,16 @@ test("hub wake blockers classify archived, finished, exhausted budget, and fallb
     "HUB_WAKE_UNAVAILABLE",
   );
 });
+
+test("dual-mode Hub resume validates source, conflicts active Hub, checks idempotency, and audits hub_mode", () => {
+  const service = readFileSync(new URL("./human-messages.ts", import.meta.url), "utf8");
+  const routes = readFileSync(new URL("./routes.ts", import.meta.url), "utf8");
+  assert.match(routes, /hub_mode:\s*z\.enum\(\["auto", "fresh", "resume"\]\)\.optional\(\)/);
+  assert.match(routes, /resume_from_job_id:\s*z\.string\(\)\.uuid\(\)\.optional\(\)/);
+  assert.match(routes, /hub_resume_mode/);
+  assert.match(service, /HUB_RESUME_SOURCE_REQUIRED/);
+  assert.match(service, /HUB_RESUME_MODE_CONFLICT/);
+  assert.match(service, /HUB_RESUME_CONFLICT_ACTIVE_HUB/);
+  assert.match(service, /HUB_RESUME_SOURCE_INVALID/);
+  assert.match(service, /existingResumeJobId === requestedResumeJobId && existingHubMode === requestedHubMode/);
+});

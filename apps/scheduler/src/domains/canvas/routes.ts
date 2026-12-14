@@ -312,13 +312,26 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
     const body = z.object({
       message_id: z.string().uuid(),
       target: z.discriminatedUnion("kind", [
-        z.object({ kind: z.literal("hub") }).strict(),
+        z.object({
+          kind: z.literal("hub"),
+          hub_mode: z.enum(["auto", "fresh", "resume"]).optional(),
+          resume_from_job_id: z.string().uuid().optional(),
+        }).strict(),
         z.object({ kind: z.literal("job"), node_id: z.string().uuid() }).strict(),
-        z.object({kind:z.literal("request"),request_id:z.string().uuid(),expected_revision:z.number().int().min(0)}).strict(),
+        z.object({ kind: z.literal("request"), request_id: z.string().uuid(), expected_revision: z.number().int().min(0) }).strict(),
       ]),
       body: z.string().min(1).max(8_000).regex(/\S/u),
       attachment_version_ids: z.array(z.string().uuid()).max(20).default([]),
-    }).strict().parse(req.body);
+    }).strict().superRefine((value, ctx) => {
+      if (value.target.kind === "hub") {
+        if (value.target.hub_mode === "resume" && !value.target.resume_from_job_id) {
+          ctx.addIssue({ code: "custom", path: ["target", "resume_from_job_id"], message: "hub_mode=resume 必须提供 resume_from_job_id" });
+        }
+        if (value.target.hub_mode === "fresh" && value.target.resume_from_job_id) {
+          ctx.addIssue({ code: "custom", path: ["target", "resume_from_job_id"], message: "hub_mode=fresh 不得携带 resume_from_job_id" });
+        }
+      }
+    }).parse(req.body);
     if (body.attachment_version_ids.length > 0 && (!req.actor || !actorHasScope(req.actor, "assets:read"))) {
       await audit(req, {
         action: "canvas.human_message.create",
@@ -343,7 +356,16 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
         projectId: String(messageCanvas.project_id),
         resourceType: "human_message",
         result: "ok",
-        after: { canvas_id: id, target_kind: body.target.kind, attachment_count: body.attachment_version_ids.length },
+        after: {
+          canvas_id: id,
+          target_kind: body.target.kind,
+          attachment_count: body.attachment_version_ids.length,
+          ...(body.target.kind === "hub" && body.target.hub_mode ? { hub_mode: body.target.hub_mode } : {}),
+          ...(body.target.kind === "hub" && body.target.resume_from_job_id ? { resume_from_job_id: body.target.resume_from_job_id } : {}),
+          ...(message.hub_resume && typeof message.hub_resume === "object"
+            ? { hub_resume_mode: (message.hub_resume as { mode?: string }).mode ?? null }
+            : {}),
+        },
       });
       return reply.code(202).send(message);
     } catch (error) {
