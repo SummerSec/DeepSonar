@@ -311,7 +311,7 @@ export function useCanvasSync({
     broadcastInFlightSeqRef.current = null;
     setBroadcastPage(null);
     setBroadcastError(null);
-    if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
+    if (!isDocumentHidden()) {
       void fetchBroadcasts(true);
     }
     const timer = setInterval(() => {
@@ -341,7 +341,7 @@ export function useCanvasSync({
     messageInFlightSeqRef.current = null;
     setMessagePage(null);
     setMessageError(null);
-    if (shouldPollCanvasAuxiliary(activeRef.current, isDocumentHidden())) {
+    if (!isDocumentHidden()) {
       void fetchMessages(true);
     }
     const timer = setInterval(() => {
