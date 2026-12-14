@@ -747,12 +747,12 @@ if (!testDatabaseUrl) {
       const bulkNewDesc = await app.inject({
         method: "GET",
         url: `/canvases/${bulkCanvasId}/traffic?q=bulk-new-only&search_in=url&sort_dir=desc`,
-        headers: { authorization: tokenB.header },
+        headers: { authorization: adminTok.header },
       });
       const bulkNewAsc = await app.inject({
         method: "GET",
         url: `/canvases/${bulkCanvasId}/traffic?q=bulk-new-only&search_in=url&sort_dir=asc`,
-        headers: { authorization: tokenB.header },
+        headers: { authorization: adminTok.header },
       });
       assert.equal(bulkNewDesc.statusCode, 200);
       assert.equal(bulkNewAsc.statusCode, 200);
@@ -766,12 +766,12 @@ if (!testDatabaseUrl) {
       const bulkOldDesc = await app.inject({
         method: "GET",
         url: `/canvases/${bulkCanvasId}/traffic?q=bulk-old-only&search_in=url&sort_dir=desc`,
-        headers: { authorization: tokenB.header },
+        headers: { authorization: adminTok.header },
       });
       const bulkOldAsc = await app.inject({
         method: "GET",
         url: `/canvases/${bulkCanvasId}/traffic?q=bulk-old-only&search_in=url&sort_dir=asc`,
-        headers: { authorization: tokenB.header },
+        headers: { authorization: adminTok.header },
       });
       assert.equal(bulkOldDesc.statusCode, 200);
       assert.equal(bulkOldAsc.statusCode, 200);
