@@ -79,11 +79,14 @@ export function createSharedAssetPublisher(scope: {
       const sandboxId = scope.sandboxId;
       if (!sandboxId) throw reject("SHARED_ASSET_PUBLISH_ATTEMPT_CHANGED", "当前发布执行已失效，停止提交。");
       try {
+        const mergedLabels = proposal.summary
+          ? { ...(proposal.labels ?? {}), summary: proposal.summary }
+          : proposal.labels;
         const created = await createSharedAsset({
           scope: proposal.scope, projectId: scope.projectId,
           findingId: proposal.scope === "finding" ? scope.findingId : null,
           key: assetKey, contentType: proposal.content_type, bytes, origin: "agent",
-          actor: `job:${scope.jobId}`, jobId: scope.jobId, labels: proposal.labels,
+          actor: `job:${scope.jobId}`, jobId: scope.jobId, labels: mergedLabels,
           attemptId: scope.attemptId, sandboxId,
         });
         // Whitelist actual persistence fields. Neither numeric current_version

@@ -13,6 +13,7 @@ const ProjectLayout = lazy(() => import("./pages/ProjectLayout").then((module) =
 const ProjectsPage = lazy(() => import("./pages/ProjectsPage").then((module) => ({ default: module.ProjectsPage })));
 const SettingsPage = lazy(() => import("./pages/SettingsPage").then((module) => ({ default: module.SettingsPage })));
 const ProjectDataPage = lazy(() => import("./pages/ProjectDataPage").then((module) => ({ default: module.ProjectDataPage })));
+const ProjectTransferPage = lazy(() => import("./pages/ProjectTransferPage").then((module) => ({ default: module.ProjectTransferPage })));
 const ProjectKnowledgePage = lazy(() => import("./pages/ProjectKnowledgePage").then((module) => ({ default: module.ProjectKnowledgePage })));
 const ProjectUsagePage = lazy(() => import("./pages/ProjectUsagePage").then((module) => ({ default: module.ProjectUsagePage })));
 const ProjectDeliveryPage = lazy(() => import("./pages/ProjectDeliveryPage").then((module) => ({ default: module.ProjectDeliveryPage })));
@@ -183,6 +184,14 @@ export default function App() {
             element={
               <Deferred>
                 <ProjectDataPage />
+              </Deferred>
+            }
+          />
+          <Route
+            path="transfer"
+            element={
+              <Deferred>
+                <ProjectTransferPage />
               </Deferred>
             }
           />

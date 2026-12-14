@@ -172,30 +172,83 @@ export function platformApiBaseUrl(input: PlatformApiBaseOptions): string {
   return `${raw}/jobs/${encodeURIComponent(input.jobId)}`;
 }
 
-export interface FrozenSharedAsset { [key: string]: unknown; scope?: string; key?: string; mount_path?: string; read_path?: string; }
+export interface FrozenSharedAsset {
+  [key: string]: unknown;
+  scope?: string;
+  key?: string;
+  summary?: string | null;
+  labels?: Record<string, unknown>;
+  updated_at?: string | null;
+  mount_path?: string;
+  read_path?: string;
+}
 
-/** 按范围和前缀筛选已经清洗、冻结的共享资产目录。 */
+function sharedAssetMatchesQuery(candidate: FrozenSharedAsset, needle: string): boolean {
+  const haystack: string[] = [String(candidate.key ?? "")];
+  if (typeof candidate.summary === "string") haystack.push(candidate.summary);
+  if (candidate.labels && typeof candidate.labels === "object" && !Array.isArray(candidate.labels)) {
+    for (const [labelKey, labelValue] of Object.entries(candidate.labels)) {
+      haystack.push(labelKey, String(labelValue ?? ""));
+    }
+  }
+  return haystack.join(" ").toLocaleLowerCase().includes(needle);
+}
+
+function sharedAssetMatchesLabels(candidate: FrozenSharedAsset, required: Record<string, string>): boolean {
+  const entries = Object.entries(required);
+  if (entries.length === 0) return true;
+  if (!candidate.labels || typeof candidate.labels !== "object" || Array.isArray(candidate.labels)) return false;
+  return entries.every(([k, v]) => String((candidate.labels as Record<string, unknown>)[k] ?? "") === v);
+}
+
+function sharedAssetUpdatedMs(candidate: FrozenSharedAsset): number {
+  if (typeof candidate.updated_at !== "string") return 0;
+  const parsed = Date.parse(candidate.updated_at);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** 按范围、前缀、关键词、标签与排序筛选已经清洗、冻结的共享资产目录。 */
 export function filterFrozenSharedAssets(
   catalog: Record<string, unknown>,
-  input: { scope?: unknown; prefix?: unknown; limit?: unknown; offset?: unknown } = {},
+  input: { scope?: unknown; prefix?: unknown; query?: unknown; labels?: unknown; sort?: unknown; limit?: unknown; offset?: unknown } = {},
 ): Record<string, unknown> {
   const scope = typeof input.scope === "string" ? input.scope : undefined;
   const prefix = typeof input.prefix === "string" ? input.prefix : undefined;
+  const query = typeof input.query === "string" && input.query.trim() ? input.query.trim().toLocaleLowerCase() : undefined;
+  const labels = (input.labels && typeof input.labels === "object" && !Array.isArray(input.labels))
+    ? Object.fromEntries(
+        Object.entries(input.labels as Record<string, unknown>)
+          .filter(([, value]) => typeof value === "string")
+          .map(([key, value]) => [key, value as string]),
+      )
+    : undefined;
+  const sort = input.sort === "newest" ? "newest" : "key";
   const all = Array.isArray(catalog.assets) ? catalog.assets : [];
   const matched = all.filter((asset): asset is FrozenSharedAsset => {
     if (!asset || typeof asset !== "object" || Array.isArray(asset)) return false;
     const candidate = asset as FrozenSharedAsset;
-    return (!scope || candidate.scope === scope) && (!prefix || String(candidate.key ?? "").startsWith(prefix));
+    return (!scope || candidate.scope === scope)
+      && (!prefix || String(candidate.key ?? "").startsWith(prefix))
+      && (!query || sharedAssetMatchesQuery(candidate, query))
+      && (!labels || sharedAssetMatchesLabels(candidate, labels));
   });
+  const ordered = sort === "newest"
+    ? [...matched].sort((a, b) => {
+        const diff = sharedAssetUpdatedMs(b) - sharedAssetUpdatedMs(a);
+        return diff !== 0 ? diff : String(a.key ?? "").localeCompare(String(b.key ?? ""));
+      })
+    : input.sort === "key"
+      ? [...matched].sort((a, b) => String(a.key ?? "").localeCompare(String(b.key ?? "")))
+      : matched;
   const rawLimit = Number.isSafeInteger(input.limit) ? Number(input.limit) : 100;
   const rawOffset = Number.isSafeInteger(input.offset) ? Number(input.offset) : 0;
   const limit = Math.max(0, Math.min(rawLimit, 500));
   const offset = Math.max(0, rawOffset);
-  const assets = matched.slice(offset, offset + limit).map((asset) => ({
+  const assets = ordered.slice(offset, offset + limit).map((asset) => ({
     ...asset,
     mount_path: asset.mount_path ?? asset.read_path ?? null,
     read_path: asset.read_path ?? asset.mount_path ?? null,
   }));
-  return { ...catalog, readonly: true, assets, total: matched.length, limit, offset,
-    next_offset: offset + assets.length < matched.length ? offset + assets.length : null };
+  return { ...catalog, readonly: true, assets, total: ordered.length, limit, offset,
+    next_offset: offset + assets.length < ordered.length ? offset + assets.length : null };
 }

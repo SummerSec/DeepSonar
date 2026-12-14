@@ -8,15 +8,18 @@ import { assessSkillApplicability, type SuggestionEnvironment } from "./skill-su
 // Independent, frozen engineering expectations. These are not production efficacy labels.
 const fixture = JSON.parse(readFileSync(new URL("../../../../../agent-harness/capability-applicability/online-fixtures/acceptance.json", import.meta.url), "utf8"));
 
-test("suggestions require explicit global opt-in and project overrides can only tighten it", () => {
+test("suggestions default on for business roles and project overrides can only tighten it", () => {
   for (const name of ["suggest_project_skills", "record_skill_choice"] as const) {
-    assert.ok(!resolvePlatformTools("explore", "role", {}).includes(name));
+    assert.ok(resolvePlatformTools("explore", "role", {}).includes(name));
     assert.ok(resolvePlatformTools("explore", "role", { [name]: true }).includes(name));
-    assert.ok(!resolvePlatformToolsTightened("explore", "role", {}, { [name]: true }).includes(name));
+    assert.ok(!resolvePlatformTools("explore", "role", { [name]: false }).includes(name));
+    assert.ok(resolvePlatformToolsTightened("explore", "role", {}, {}).includes(name));
+    assert.ok(!resolvePlatformToolsTightened("explore", "role", {}, { [name]: false }).includes(name));
     assert.ok(!resolvePlatformToolsTightened("explore", "role", { [name]: false }, { [name]: true }).includes(name));
     assert.ok(resolvePlatformToolsTightened("explore", "role", { [name]: true }, {}).includes(name));
     assert.ok(!resolvePlatformToolsTightened("explore", "role", { [name]: true }, { [name]: false }).includes(name));
     assert.ok(!resolvePlatformTools("verify", "system", { [name]: true }).includes(name));
+    assert.ok(!resolvePlatformTools("report", "system", { [name]: true }).includes(name));
   }
   assert.ok(resolvePlatformTools("explore", "role", {}).includes("pull_skill"));
   assert.ok(!resolvePlatformToolsTightened("explore", "role", { pull_skill: false }, {}).includes("pull_skill"));

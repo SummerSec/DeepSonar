@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { filterFrozenSharedAssets } from "../../platform-control-skill.js";
 import {
   SHARED_ASSETS_READONLY_ROOT,
   SHARED_ASSETS_WORKSPACE_CATALOG,
   buildJobSharedAssetCatalog,
 } from "./catalog.js";
 
-test("buildJobSharedAssetCatalog strips blob_uri and adds read_path + access guide", () => {
+test("buildJobSharedAssetCatalog strips blob_uri and adds read_path + summary + updated_at + access guide", () => {
   const catalog = buildJobSharedAssetCatalog({
     revision: "abc",
     assets: [{
@@ -15,6 +16,8 @@ test("buildJobSharedAssetCatalog strips blob_uri and adds read_path + access gui
       blob_uri: "shared-assets/sha256/aa/" + "a".repeat(64),
       sha256: "a".repeat(64),
       scope: "project",
+      summary: "复现支付越权脚本",
+      updated_at: "2026-12-14T10:00:00.000Z",
     }],
   });
   assert.equal(catalog.version, 1);
@@ -25,6 +28,63 @@ test("buildJobSharedAssetCatalog strips blob_uri and adds read_path + access gui
   assert.equal(catalog.assets.length, 1);
   assert.equal(catalog.assets[0]?.key, "scripts/repro.sh");
   assert.equal(catalog.assets[0]?.read_path, catalog.assets[0]?.mount_path);
+  assert.equal(catalog.assets[0]?.summary, "复现支付越权脚本");
+  assert.equal(catalog.assets[0]?.updated_at, "2026-12-14T10:00:00.000Z");
   assert.equal("blob_uri" in (catalog.assets[0] as object), false);
   assert.match(SHARED_ASSETS_WORKSPACE_CATALOG, /\.deepsonar\/shared-assets-catalog\.json$/);
+});
+
+test("filterFrozenSharedAssets filters by query and labels and supports newest sorting", () => {
+  const catalog: Record<string, unknown> = {
+    version: 1,
+    assets: [
+      {
+        key: "recon/a-domains.json",
+        scope: "project",
+        summary: "子域名全量清单",
+        labels: { kind: "recon", domain: "api" },
+        updated_at: "2026-12-10T08:00:00.000Z",
+      },
+      {
+        key: "recon/b-auth.md",
+        scope: "project",
+        summary: "登录与 OAuth 认证入口",
+        labels: { kind: "auth", domain: "sso" },
+        updated_at: "2026-12-14T09:00:00.000Z",
+      },
+      {
+        key: "platform/wordlist.txt",
+        scope: "platform",
+        summary: "通用字典",
+        labels: { kind: "wordlist" },
+        updated_at: "2026-12-12T08:00:00.000Z",
+      },
+    ],
+  };
+
+  const keysOf = (result: Record<string, unknown>) =>
+    (result.assets as Array<{ key: string }>).map((item) => item.key);
+
+  const byQuery = filterFrozenSharedAssets(catalog, { query: "oauth" });
+  assert.equal(byQuery.total, 1);
+  assert.deepEqual(keysOf(byQuery), ["recon/b-auth.md"]);
+
+  const byLabel = filterFrozenSharedAssets(catalog, { labels: { kind: "recon", domain: "api" } });
+  assert.equal(byLabel.total, 1);
+  assert.deepEqual(keysOf(byLabel), ["recon/a-domains.json"]);
+
+  const newest = filterFrozenSharedAssets(catalog, { sort: "newest" });
+  assert.deepEqual(keysOf(newest), [
+    "recon/b-auth.md",
+    "platform/wordlist.txt",
+    "recon/a-domains.json",
+  ]);
+
+  const byKey = filterFrozenSharedAssets(catalog, { sort: "key", limit: 2, offset: 1 });
+  assert.equal(byKey.total, 3);
+  assert.equal(byKey.next_offset, null);
+  assert.deepEqual(keysOf(byKey), [
+    "recon/a-domains.json",
+    "recon/b-auth.md",
+  ]);
 });

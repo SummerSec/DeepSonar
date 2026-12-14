@@ -59,6 +59,7 @@ DELETE /findings/:id/links/:linkId
 DELETE /gateway/*
 DELETE /imports/:id
 DELETE /projects/:id/role-configs/:roleId
+DELETE /shared-assets/:id
 DELETE /skill-sources/:id
 DELETE /tasks/:canvasId
 DELETE /traffic-audit/:id
@@ -170,6 +171,7 @@ GET /runtime-image-versions/:id/usage
 GET /schema
 GET /schema.md
 GET /shared-assets/:id/content
+GET /shared-assets/:id/preview
 GET /skill-sources
 GET /skill-sources/:id
 GET /tasks/:canvasId/retry-availability
@@ -198,6 +200,7 @@ PATCH /projects/:id/traffic-audit-policy
 PATCH /projects/:id/shared-assets/policy
 PATCH /runtime-images/registry/channel
 PATCH /runtime-images/:id([0-9a-fA-F-]{36})/visibility
+PATCH /shared-assets/:id
 PATCH /skill-sources/:id/auto-update
 PATCH /tasks/:canvasId
 PATCH /users/:id
@@ -349,6 +352,7 @@ DELETE /findings/{id}/comments/{commentId}
 DELETE /findings/{id}/links/{linkId}
 DELETE /imports/{id}
 DELETE /projects/{id}/role-configs/{roleId}
+DELETE /shared-assets/{id}
 DELETE /skill-sources/{id}
 DELETE /tasks/{canvasId}
 DELETE /traffic-audit/{id}
@@ -452,6 +456,7 @@ GET /runtime-images/{id}
 GET /schema
 GET /schema.md
 GET /shared-assets/{id}/content
+GET /shared-assets/{id}/preview
 GET /tasks/{canvasId}/retry-availability
 GET /skill-sources
 GET /skill-sources/{id}
@@ -478,6 +483,7 @@ PATCH /role-configs/{id}/agent-cli
 PATCH /role-configs/{id}/runtime-image
 PATCH /runtime-images/registry/channel
 PATCH /runtime-images/{id}/visibility
+PATCH /shared-assets/{id}
 PATCH /skill-sources/{id}/auto-update
 PATCH /tasks/{canvasId}
 PATCH /users/{id}

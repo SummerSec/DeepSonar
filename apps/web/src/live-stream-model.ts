@@ -1,4 +1,5 @@
 import type { StreamPage } from "./api";
+import { ApiRequestError } from "./login-error";
 
 export interface StreamItem {
   type: string;
@@ -354,4 +355,83 @@ export function filterStreamBlocks(
     }
     return b.text.toLowerCase().includes(needle);
   });
+}
+
+const STARTING_JOB_STATUSES = new Set(["pending", "claimed", "provisioning"]);
+
+export function isStartingJobStatus(status?: string | null): boolean {
+  return Boolean(status && STARTING_JOB_STATUSES.has(status));
+}
+
+export function describeStartingJobStatus(
+  status?: string | null,
+  options?: { canvasPaused?: boolean },
+): string | null {
+  if (status === "pending") {
+    return options?.canvasPaused
+      ? "当前任务处于暂停状态，目标尚在等待调度；进入运行态后将连接实时流"
+      : "等待调度认领中…（进入运行态后自动连接实时流）";
+  }
+  if (status === "claimed") return "调度器已认领，正在分配执行资源…（就绪后自动连接实时流）";
+  if (status === "provisioning") return "正在准备沙箱与运行环境…（就绪后自动连接实时流）";
+  return null;
+}
+
+export function classifyWsTicketFailure(
+  error: unknown,
+  options?: { jobStatus?: string | null; canvasPaused?: boolean },
+): { runEnded: boolean; retryable: boolean; statusText: string } {
+  const message = error instanceof Error ? error.message : String(error);
+  const errorCode = error instanceof ApiRequestError ? error.errorCode : null;
+  const reportedJobStatus =
+    (error instanceof ApiRequestError ? error.jobStatus : null) ?? options?.jobStatus ?? null;
+  const cursorError =
+    errorCode === "INVALID_CURSOR" ||
+    errorCode === "CURSOR_GAP" ||
+    message.includes("INVALID_CURSOR") ||
+    message.includes("CURSOR_GAP");
+  if (cursorError) {
+    return {
+      runEnded: false,
+      retryable: false,
+      statusText:
+        errorCode === "CURSOR_GAP" || message.includes("CURSOR_GAP")
+          ? "实时流游标 CURSOR_GAP，请刷新归档"
+          : "实时流游标 INVALID_CURSOR，请刷新归档",
+    };
+  }
+  const notRunning =
+    errorCode === "JOB_NOT_RUNNING" ||
+    message.includes("JOB_NOT_RUNNING") ||
+    message.includes("job is not running");
+  if (notRunning) {
+    if (isStartingJobStatus(reportedJobStatus)) {
+      return {
+        runEnded: false,
+        retryable: true,
+        statusText: describeStartingJobStatus(reportedJobStatus, options) ?? "正在启动运行，等待连接实时流…",
+      };
+    }
+    return {
+      runEnded: true,
+      retryable: false,
+      statusText: "Job 已结束，实时流已关闭；可查看归档过程",
+    };
+  }
+  const authError =
+    (error instanceof ApiRequestError && error.status === 401) ||
+    message.includes("401") ||
+    message.includes("AUTH");
+  if (authError) {
+    return {
+      runEnded: false,
+      retryable: false,
+      statusText: "实时流鉴权失败，请重新登录",
+    };
+  }
+  return {
+    runEnded: false,
+    retryable: true,
+    statusText: "实时流暂不可用，正在重试…",
+  };
 }

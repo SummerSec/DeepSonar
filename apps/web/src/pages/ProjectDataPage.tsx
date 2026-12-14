@@ -1,10 +1,10 @@
 import { useParams } from "react-router-dom";
-import { TransferPanel } from "../TransferPanel";
+import { SharedAssetsPanel } from "../SharedAssetsPanel";
 import { PageHeader } from "../ui";
 
 /**
- * 项目数据模块：本项目的 .deepsonarpack 导入/导出。
- * 平台级配置请到「配置中心与调度」。
+ * 项目数据模块：本项目共享数据的预览、查看、编辑、下载、删除与上传。
+ * 平台共享数据请到「配置中心与调度」。
  */
 export function ProjectDataPage() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -16,7 +16,7 @@ export function ProjectDataPage() {
         <PageHeader title="项目数据" />
       </div>
       <div className="ds-settings-page-body min-h-0 flex-1 overflow-y-auto pb-10">
-        <TransferPanel projectId={projectId} scope="project" />
+        <SharedAssetsPanel projectId={projectId} />
       </div>
     </div>
   );

@@ -207,6 +207,184 @@ if (!testDatabaseUrl) {
         SELECT id,1,${first.content_sha256},${firstBytes.byteLength},'text/plain','system' FROM inserted`;
       const largeCatalog = await sharedModule.resolveSharedAssetSelection(sql, projectId, []);
       assert.ok(largeCatalog.assets.length > 500, "large active catalogs must stay usable instead of blocking Job creation");
+
+      // 元数据并发条件更新（ETag）与不可变内容版本回归：仅改摘要/标签不推进 current_version，但过期 ETag 返回 409 且保留首笔结果。
+      const editableUpload = await app.inject({
+        method: "POST",
+        url: `/projects/${projectId}/shared-assets`,
+        headers: { ...headers, "x-asset-key": "notes/concurrent.md", "x-asset-content-type": "text/markdown", "x-asset-labels": JSON.stringify({ kind: "note" }) },
+        payload: Buffer.from("# 初始正文\n"),
+      });
+      assert.equal(editableUpload.statusCode, 201, editableUpload.payload);
+      const editable = editableUpload.json() as { id: string; current_version: number; metadata_etag: string };
+      assert.equal(editable.current_version, 1);
+      assert.match(editable.metadata_etag, /^[0-9a-f]{64}$/);
+
+      const previewBefore = await app.inject({
+        method: "GET",
+        url: `/shared-assets/${editable.id}/preview`,
+        headers: { authorization: `Bearer ${token.plaintext}` },
+      });
+      assert.equal(previewBefore.statusCode, 200, previewBefore.payload);
+      assert.equal(previewBefore.json().metadata_etag, editable.metadata_etag);
+
+      const firstMetaPatch = await app.inject({
+        method: "PATCH",
+        url: `/shared-assets/${editable.id}`,
+        headers: { authorization: `Bearer ${token.plaintext}`, "content-type": "application/json" },
+        payload: { expected_version: 1, expected_metadata_etag: editable.metadata_etag, summary: "首笔摘要" },
+      });
+      assert.equal(firstMetaPatch.statusCode, 200, firstMetaPatch.payload);
+      const afterFirstMeta = firstMetaPatch.json() as { current_version: number; metadata_etag: string; labels_json: Record<string, string> };
+      assert.equal(afterFirstMeta.current_version, 1, "仅改元数据不得推进不可变内容版本");
+      assert.notEqual(afterFirstMeta.metadata_etag, editable.metadata_etag);
+      assert.equal(afterFirstMeta.labels_json.summary, "首笔摘要");
+
+      const staleSummaryPatch = await app.inject({
+        method: "PATCH",
+        url: `/shared-assets/${editable.id}`,
+        headers: { authorization: `Bearer ${token.plaintext}`, "content-type": "application/json" },
+        payload: { expected_version: 1, expected_metadata_etag: editable.metadata_etag, summary: "过期覆盖摘要" },
+      });
+      assert.equal(staleSummaryPatch.statusCode, 409, staleSummaryPatch.payload);
+      assert.equal(staleSummaryPatch.json().error, "asset_metadata_conflict");
+
+      const staleLabelsPatch = await app.inject({
+        method: "PATCH",
+        url: `/shared-assets/${editable.id}`,
+        headers: { authorization: `Bearer ${token.plaintext}`, "content-type": "application/json" },
+        payload: { expected_version: 1, expected_metadata_etag: editable.metadata_etag, labels: { kind: "stale" } },
+      });
+      assert.equal(staleLabelsPatch.statusCode, 409, staleLabelsPatch.payload);
+      assert.equal(staleLabelsPatch.json().error, "asset_metadata_conflict");
+
+      const [persistedAfterConflict] = await sql`SELECT current_version, labels_json FROM shared_assets WHERE id=${editable.id}`;
+      assert.equal(Number(persistedAfterConflict.current_version), 1);
+      assert.deepEqual(persistedAfterConflict.labels_json, { kind: "note", summary: "首笔摘要" });
+
+      const contentPatch = await app.inject({
+        method: "PATCH",
+        url: `/shared-assets/${editable.id}`,
+        headers: { authorization: `Bearer ${token.plaintext}`, "content-type": "application/json" },
+        payload: { expected_version: 1, expected_metadata_etag: afterFirstMeta.metadata_etag, content: "# 第二版正文\n", summary: "第二版摘要" },
+      });
+      assert.equal(contentPatch.statusCode, 200, contentPatch.payload);
+      const afterContentPatch = contentPatch.json() as { current_version: number; metadata_etag: string };
+      assert.equal(afterContentPatch.current_version, 2);
+      assert.notEqual(afterContentPatch.metadata_etag, afterFirstMeta.metadata_etag);
+      assert.equal((await sql`SELECT count(*)::int AS count FROM shared_asset_versions WHERE asset_id=${editable.id}`)[0].count, 2);
+
+      // 审计写入故障夹具：验证 PATCH 与 DELETE 与 audit_logs 同事务原子提交，审计失败时业务变更全部回滚且不留无审计变更。
+      const [{ count: updateAuditsBeforeFault }] = await sql`
+        SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${editable.id} AND action='shared_asset.update'`;
+      assert.equal(updateAuditsBeforeFault, 2);
+      await sql.unsafe(`
+        CREATE OR REPLACE FUNCTION shared_asset_test_fail_audit() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.action IN ('shared_asset.update', 'shared_asset.delete') THEN
+            RAISE EXCEPTION 'forced_audit_write_failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER shared_asset_test_fail_audit_trg
+          BEFORE INSERT ON audit_logs
+          FOR EACH ROW EXECUTE FUNCTION shared_asset_test_fail_audit();
+      `);
+      try {
+        const failedUpdate = await app.inject({
+          method: "PATCH",
+          url: `/shared-assets/${editable.id}`,
+          headers: { authorization: `Bearer ${token.plaintext}`, "content-type": "application/json" },
+          payload: { expected_version: 2, expected_metadata_etag: afterContentPatch.metadata_etag, summary: "审计失败不得落库" },
+        });
+        assert.equal(failedUpdate.statusCode, 500, failedUpdate.payload);
+        assert.equal(failedUpdate.json().error, "shared_asset_persistence_failed");
+        const [rowAfterFailedUpdate] = await sql`SELECT current_version, labels_json FROM shared_assets WHERE id=${editable.id}`;
+        assert.equal(Number(rowAfterFailedUpdate.current_version), 2);
+        assert.equal((rowAfterFailedUpdate.labels_json as Record<string, string>).summary, "第二版摘要");
+        assert.equal((await sql`SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${editable.id} AND action='shared_asset.update'`)[0].count, 2);
+
+        const failedDelete = await app.inject({
+          method: "DELETE",
+          url: `/shared-assets/${editable.id}`,
+          headers: { authorization: `Bearer ${token.plaintext}` },
+        });
+        assert.equal(failedDelete.statusCode, 500, failedDelete.payload);
+        assert.equal(failedDelete.json().error, "shared_asset_persistence_failed");
+        const [rowAfterFailedDelete] = await sql`SELECT id, status FROM shared_assets WHERE id=${editable.id}`;
+        assert.ok(rowAfterFailedDelete, "审计失败时硬删除必须整笔回滚");
+        assert.equal(rowAfterFailedDelete.status, "active");
+        assert.equal((await sql`SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${editable.id} AND action='shared_asset.delete'`)[0].count, 0);
+      } finally {
+        await sql.unsafe(`
+          DROP TRIGGER IF EXISTS shared_asset_test_fail_audit_trg ON audit_logs;
+          DROP FUNCTION IF EXISTS shared_asset_test_fail_audit();
+        `);
+      }
+
+      const cleanDelete = await app.inject({
+        method: "DELETE",
+        url: `/shared-assets/${editable.id}`,
+        headers: { authorization: `Bearer ${token.plaintext}` },
+      });
+      assert.equal(cleanDelete.statusCode, 200, cleanDelete.payload);
+      assert.equal(cleanDelete.json().mode, "deleted");
+      assert.equal((await sql`SELECT count(*)::int AS count FROM shared_assets WHERE id=${editable.id}`)[0].count, 0);
+      assert.equal((await sql`SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${editable.id} AND action='shared_asset.delete'`)[0].count, 1);
+
+      // 统一锁序并发回归：同项目内并发上载（createSharedAsset）与在线编辑（PATCH）不得触发 PostgreSQL 40P01 死锁，版本、配额与审计保持一致。
+      const lockRaceUpload = await app.inject({
+        method: "POST",
+        url: `/projects/${projectId}/shared-assets`,
+        headers: { ...headers, "x-asset-key": "notes/lock-order.md", "x-asset-content-type": "text/markdown" },
+        payload: Buffer.from("lock-v1\n"),
+      });
+      assert.equal(lockRaceUpload.statusCode, 201, lockRaceUpload.payload);
+      const lockAsset = lockRaceUpload.json() as { id: string; current_version: number; metadata_etag: string };
+      const [{ bytes: usageBeforeRace }] = await sql`
+        SELECT COALESCE(sum(v.bytes),0)::bigint AS bytes
+        FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id
+        WHERE a.project_id=${projectId} AND a.scope_type='project'`;
+      const peerPayload = Buffer.from("concurrent-peer-upload\n");
+      const editPayload = "lock-v2-after-concurrent-edit\n";
+      const [concurrentUpload, concurrentPatch, sameKeyConflict] = await Promise.all([
+        app.inject({
+          method: "POST",
+          url: `/projects/${projectId}/shared-assets`,
+          headers: { ...headers, "x-asset-key": "notes/lock-peer.md", "x-asset-content-type": "text/markdown" },
+          payload: peerPayload,
+        }),
+        app.inject({
+          method: "PATCH",
+          url: `/shared-assets/${lockAsset.id}`,
+          headers: { authorization: `Bearer ${token.plaintext}`, "content-type": "application/json" },
+          payload: { expected_version: 1, expected_metadata_etag: lockAsset.metadata_etag, content: editPayload, summary: "并发编辑摘要" },
+        }),
+        app.inject({
+          method: "POST",
+          url: `/projects/${projectId}/shared-assets`,
+          headers: { ...headers, "x-asset-key": "notes/lock-order.md", "x-asset-content-type": "text/markdown" },
+          payload: Buffer.from("duplicate-upload-same-key\n"),
+        }),
+      ]);
+      assert.equal(concurrentUpload.statusCode, 201, concurrentUpload.payload);
+      assert.equal(concurrentPatch.statusCode, 200, concurrentPatch.payload);
+      assert.equal(sameKeyConflict.statusCode, 409, sameKeyConflict.payload);
+      assert.equal(sameKeyConflict.json().error, "immutable_asset_key_exists");
+      const [lockAssetAfter] = await sql`SELECT current_version, labels_json FROM shared_assets WHERE id=${lockAsset.id}`;
+      assert.equal(Number(lockAssetAfter.current_version), 2);
+      assert.equal((lockAssetAfter.labels_json as Record<string, string>).summary, "并发编辑摘要");
+      assert.equal((await sql`SELECT count(*)::int AS count FROM shared_asset_versions WHERE asset_id=${lockAsset.id}`)[0].count, 2);
+      const [{ bytes: usageAfterRace }] = await sql`
+        SELECT COALESCE(sum(v.bytes),0)::bigint AS bytes
+        FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id
+        WHERE a.project_id=${projectId} AND a.scope_type='project'`;
+      assert.equal(
+        Number(usageAfterRace) - Number(usageBeforeRace),
+        peerPayload.byteLength + Buffer.byteLength(editPayload, "utf8"),
+      );
+      assert.equal((await sql`SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${lockAsset.id} AND action='shared_asset.update'`)[0].count, 1);
     } finally {
       if (closeApp) await closeApp();
       if (endSql) await endSql();

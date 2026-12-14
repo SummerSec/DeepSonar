@@ -308,7 +308,7 @@ Memory 类任务沉淀不再只停在画布节点上。同一次提交在写回�
 
 ### #778 条件建议与选择声明
 
-当前 Job 可在显式授权后使用 `suggest_project_skills` 查看本项目精确 Skill 的条件匹配，再用 `record_skill_choice` 记录 select/reject/none。宿主重算和撤权复查；选择回执不生成 usage 或触发 work，实际拉取/反馈仍走原链路。作者条件、调用者目标和独立效果分开，token 余额与质量未知时不伪造证据。协议、非模型验收和后续边界见[Skill 建议专题](SKILL_SUGGESTIONS.md)。
+当前普通业务 Job 默认启用 `suggest_project_skills` 与 `record_skill_choice`（全局或项目角色配置可显式设为 `false` 收紧，`verify` / `report` 系统角色不可用），在当前 Job 冻结 allowlist 内查看本项目精确 Skill 的条件匹配并记录 select/reject/none。宿主重算和撤权复查；选择回执不生成 usage 或触发 work，实际拉取/反馈仍走原链路。作者条件、调用者目标和独立效果分开，token 余额与质量未知时不伪造证据。协议、非模型验收和后续边界见[Skill 建议专题](SKILL_SUGGESTIONS.md)。
 
 ## 来源登记与项目批量整理（已退役）
 

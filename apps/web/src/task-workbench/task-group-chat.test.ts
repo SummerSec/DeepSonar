@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { CanvasBroadcastItem, CanvasHumanMessage, CanvasNode, JobSummary } from "../api";
 import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
   canOfferParallelHubDispatch,
+  describeHumanMessageTargetStage,
   filterGroupChatTimeline,
+  mergeOptimisticHubJobs,
   parseGroupChatMention,
+  resolveNextChannelAfterHubSend,
 } from "./task-group-chat-model";
+import { GroupTimelineCard } from "./TaskGroupChatViews";
 
 const makeJob = (overrides: Partial<JobSummary> & Pick<JobSummary, "id" | "type" | "status">): JobSummary => ({
   project_id: "proj-1",
@@ -211,6 +217,110 @@ test("buildGroupChatTimeline aggregates human messages, grouped broadcasts, inte
   assert.equal(filterGroupChatTimeline(entries, "broadcast", "未鉴权").length, 1);
   assert.equal(filterGroupChatTimeline(entries, "intervention", "凭证").length, 0);
   assert.equal(filterGroupChatTimeline(entries, "intervention", "测试账号").length, 1);
+});
+
+test("archived Hub single chat auto-follows newly awakened target_job_id and merges optimistic Hub cleanly", () => {
+  const archivedHubJob = makeJob({ id: "hub-old", type: "hub_reason", status: "succeeded", created_at: "2026-12-14T10:00:00.000Z" });
+  const optimisticNewHub = makeJob({ id: "hub-new", type: "hub_reason", status: "pending", created_at: "2026-12-14T10:06:00.000Z" });
+  const mergedBeforePoll = mergeOptimisticHubJobs([archivedHubJob], [optimisticNewHub]);
+  assert.deepEqual(mergedBeforePoll.map((j) => j.id), ["hub-new", "hub-old"]);
+
+  const realNewHub = makeJob({ id: "hub-new", type: "hub_reason", status: "provisioning", created_at: "2026-12-14T10:06:00.000Z" });
+  const mergedAfterPoll = mergeOptimisticHubJobs([realNewHub, archivedHubJob], [optimisticNewHub]);
+  assert.deepEqual(mergedAfterPoll.map((j) => [j.id, j.status]), [["hub-new", "provisioning"], ["hub-old", "succeeded"]]);
+
+  const members = buildGroupChatMembers([archivedHubJob], []);
+  const archivedMember = members[0]!;
+  assert.equal(
+    resolveNextChannelAfterHubSend({
+      currentChannel: "hub-old",
+      currentMember: archivedMember,
+      sentMessage: { target_kind: "hub", target_job_id: "hub-new" },
+    }),
+    "hub-new",
+  );
+  assert.equal(
+    resolveNextChannelAfterHubSend({
+      currentChannel: "group",
+      currentMember: null,
+      sentMessage: { target_kind: "hub", target_job_id: "hub-new" },
+    }),
+    "group",
+  );
+});
+
+test("human message timeline cards show live target Hub stage and jump button without misrepresenting delivery status", () => {
+  const members = buildGroupChatMembers([
+    makeJob({ id: "hub-prov", type: "hub_reason", status: "provisioning" }),
+    makeJob({ id: "hub-pend", type: "hub_reason", status: "pending" }),
+    makeJob({ id: "worker-run", type: "explore", role_name: "Explore", status: "running" }),
+    makeJob({ id: "hub-done", type: "hub_reason", status: "succeeded" }),
+  ], []);
+  const byId = new Map(members.map((m) => [m.jobId, m]));
+
+  const provStage = describeHumanMessageTargetStage({
+    message: { target_kind: "hub", target_job_id: "hub-prov" },
+    targetMember: byId.get("hub-prov") ?? null,
+  });
+  assert.equal(provStage?.label, "Hub 准备沙箱中");
+  assert.equal(provStage?.openLabel, "查看 Hub 实时流");
+  assert.equal(provStage?.active, true);
+
+  const pausedStage = describeHumanMessageTargetStage({
+    message: { target_kind: "hub", target_job_id: "hub-pend" },
+    targetMember: byId.get("hub-pend") ?? null,
+    canvasPaused: true,
+  });
+  assert.equal(pausedStage?.label, "Hub 待调度（任务已暂停）");
+  assert.equal(pausedStage?.tone, "paused");
+
+  const pausedActiveWorkerStage = describeHumanMessageTargetStage({
+    message: { target_kind: "job", target_job_id: "worker-run", canvas_paused: true },
+    targetMember: byId.get("worker-run") ?? null,
+    canvasPaused: true,
+  });
+  assert.equal(pausedActiveWorkerStage?.label, "@explore 运行中（任务已暂停）");
+  assert.equal(pausedActiveWorkerStage?.tone, "active");
+
+  const doneStage = describeHumanMessageTargetStage({
+    message: { target_kind: "hub", target_job_id: "hub-done" },
+    targetMember: byId.get("hub-done") ?? null,
+  });
+  assert.equal(doneStage?.label, "Hub 已结束（已完成）");
+  assert.equal(doneStage?.openLabel, "查看该轮对话");
+  assert.equal(doneStage?.active, false);
+
+  const [entry] = buildGroupChatTimeline({
+    messages: [{
+      id: "m-prov",
+      canvas_id: "c-1",
+      human_node_id: "hn-prov",
+      target_kind: "hub",
+      target_node_id: null,
+      target_job_id: "hub-prov",
+      body: "补充排查 /api/v2/admin",
+      status: "planned",
+      planned_at: "2026-12-14T10:10:00.000Z",
+      delivered_at: null,
+      acknowledged_at: null,
+      ack_summary: null,
+      error: null,
+      attachments: [],
+    }],
+    broadcasts: [],
+    nodes: [],
+    members,
+  });
+  const html = renderToStaticMarkup(createElement(GroupTimelineCard, {
+    entry: entry!,
+    onMentionJob: () => {},
+    onSelectMember: () => {},
+  }));
+  assert.match(html, /等待注入/);
+  assert.match(html, /Hub 准备沙箱中/);
+  assert.match(html, /查看 Hub 实时流/);
+  assert.match(html, /不代表 Agent 已确认/);
+  assert.doesNotMatch(html, /Agent 确认摘要|is-acknowledged/);
 });
 
 test("group chat timeline cards disable flex-shrink so overflow:hidden never collapses card height", () => {

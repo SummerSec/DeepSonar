@@ -234,6 +234,7 @@ export function Sidebar({
           <LiveStream
             jobId={node.job_id}
             active={tab === "stream"}
+            jobStatus={jobStatus}
             agentLabel={node.title}
             humanMessages={messages}
             composer={

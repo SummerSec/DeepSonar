@@ -1,0 +1,543 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { act, createElement } from "react";
+import { JSDOM } from "jsdom";
+import { api, type CanvasHumanMessage, type CanvasNode, type JobSummary } from "../api";
+import { ApiRequestError } from "../login-error";
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+class FakeWebSocket {
+  static instances: FakeWebSocket[] = [];
+  readonly url: string;
+  onopen: (() => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  closed = false;
+
+  constructor(url: string) {
+    this.url = url;
+    FakeWebSocket.instances.push(this);
+  }
+
+  emitOpen() {
+    this.onopen?.();
+  }
+
+  emitMessage(payload: unknown) {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  close() {
+    this.closed = true;
+  }
+}
+
+function makeJob(overrides: Partial<JobSummary> & { id: string }): JobSummary {
+  return {
+    project_id: "proj-1",
+    canvas_id: "canvas-1",
+    type: "explore",
+    status: "running",
+    priority: 0,
+    created_at: "2026-12-14T10:00:00.000Z",
+    started_at: "2026-12-14T10:00:05.000Z",
+    finished_at: null,
+    role_name: "Explore",
+    agent_cli: "pi",
+    model: "test-model",
+    runtime_image_key: "base",
+    credential_provider: "openai",
+    error: null,
+    ...overrides,
+  };
+}
+
+function makeNode(overrides: Partial<CanvasNode> & { id: string }): CanvasNode {
+  return {
+    node_type: "job",
+    title: "Explore",
+    body_json: {},
+    x: 0,
+    y: 0,
+    w: 200,
+    h: 100,
+    status: "running",
+    verification_status: null,
+    job_id: "worker-1",
+    updated_at: "2026-12-14T10:00:05.000Z",
+    ...overrides,
+  };
+}
+
+async function setupDom(context: TestContext) {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1:5173" });
+  dom.window.Element.prototype.scrollIntoView = () => {};
+  FakeWebSocket.instances = [];
+  const replacements: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    location: dom.window.location,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    localStorage: dom.window.localStorage,
+    WebSocket: FakeWebSocket,
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(replacements).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(replacements)) {
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  const originalApi = { ...api };
+  const [{ createRoot }, { TaskGroupChat }, { LiveStream }] = await Promise.all([
+    import("react-dom/client"),
+    import("./TaskGroupChat"),
+    import("../LiveStream"),
+  ]);
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  context.after(async () => {
+    await act(async () => { root.unmount(); });
+    Object.assign(api, originalApi);
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as Record<string, unknown>)[key];
+    }
+    dom.window.close();
+  });
+  return { dom, container, root, TaskGroupChat, LiveStream };
+}
+
+async function setTextareaValue(dom: JSDOM, textarea: HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")?.set;
+  await act(async () => {
+    setter?.call(textarea, value);
+    textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    textarea.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  });
+}
+
+test("#1633 暂停时给已有活跃成员和 Hub 发消息分别报告事实口径，且只触发单次消息后刷新", async (t) => {
+  const { dom, container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  const workerJob = makeJob({ id: "worker-1", type: "explore", role_name: "Explore", status: "running" });
+  const workerNode = makeNode({ id: "node-worker-1", job_id: "worker-1", status: "running" });
+  const archivedHub = makeJob({ id: "hub-old", type: "hub_reason", role_name: "Hub", status: "succeeded" });
+
+  const sentRequests: Array<{ target: unknown; body: string }> = [];
+  const createdMessages: CanvasHumanMessage[] = [];
+  let onMessageCreatedCount = 0;
+
+  const createdCanvasMessages: CanvasHumanMessage[] = [];
+  Object.assign(api, {
+    canvasMessages: async () => ({ items: [...createdMessages], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    createCanvasMessage: async (_canvasId: string, body: { message_id: string; target: { kind: "hub" | "job" | "request"; node_id?: string }; body: string }) => {
+      sentRequests.push({ target: body.target, body: body.body });
+      const msg: CanvasHumanMessage = {
+        id: body.message_id,
+        canvas_id: "canvas-1",
+        human_node_id: `hn-${sentRequests.length}`,
+        target_kind: body.target.kind === "job" ? "job" : "hub",
+        target_node_id: body.target.kind === "job" ? (body.target.node_id ?? null) : null,
+        target_job_id: body.target.kind === "job" ? "worker-1" : "hub-new",
+        body: body.body,
+        status: "planned",
+        delivery_status: "planned",
+        canvas_paused: true,
+        planned_at: `2026-12-14T10:0${sentRequests.length}:00.000Z`,
+        delivered_at: null,
+        acknowledged_at: null,
+        ack_summary: null,
+        error: null,
+        attachments: [],
+      };
+      createdMessages.push(msg);
+      return msg;
+    },
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobs: [workerJob, archivedHub],
+      nodes: [workerNode],
+      executionPaused: true,
+      onOpenJob: () => {},
+      onMessageCreated: () => { onMessageCreatedCount += 1; },
+    }));
+  });
+
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  assert.ok(textarea, "群聊输入框必须渲染");
+  const sendBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("发送")) as HTMLButtonElement;
+  assert.ok(sendBtn, "发送按钮必须渲染");
+
+  // 1) 暂停态下给已有活跃成员 @explore 发消息：陈述目标存在活跃运行，不误称 Hub 队列，也不承诺恢复后启动 Hub。
+  await setTextareaValue(dom, textarea, "@explore 请重点核对会话接口");
+  await act(async () => { sendBtn.click(); });
+  const textAfterWorker = container.textContent ?? "";
+  assert.match(textAfterWorker, /消息已保存至 @explore（尚未注入，尚未获 Agent 确认）/);
+  assert.match(textAfterWorker, /当前任务处于暂停状态，目标存在活跃运行，实际投递结果以账本状态为准/);
+  assert.doesNotMatch(textAfterWorker, /恢复执行后将自动启动|写入 Hub 队列/);
+  assert.equal(onMessageCreatedCount, 1);
+
+  // 2) 暂停态下给 Hub 发消息（当前仅有已结束 Hub）：陈述目标当前无活跃运行，不承诺恢复后自动启动并注入。
+  await setTextareaValue(dom, textarea, "排查完权限后再查导入导出");
+  await act(async () => { sendBtn.click(); });
+  const textAfterHub = container.textContent ?? "";
+  assert.match(textAfterHub, /消息已保存至 Hub（尚未注入，尚未获 Agent 确认）/);
+  assert.match(textAfterHub, /当前任务处于暂停状态，目标当前无活跃运行，实际投递结果以队列与账本状态为准/);
+  assert.doesNotMatch(textAfterHub, /恢复执行后将自动启动/);
+  assert.match(textAfterHub, /Hub 待调度（任务已暂停）/);
+  assert.equal(onMessageCreatedCount, 2);
+});
+
+test("#1633 重叠的慢轮询响应晚于新消息与后续刷新到达时，不得覆盖新消息或倒退投递状态", async (t) => {
+  const { dom, container, root, TaskGroupChat } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+
+  const oldMsg: CanvasHumanMessage = {
+    id: "msg-old",
+    canvas_id: "canvas-1",
+    human_node_id: "hn-old",
+    target_kind: "hub",
+    target_node_id: null,
+    target_job_id: "hub-old",
+    body: "旧消息正文",
+    status: "acknowledged",
+    planned_at: "2026-12-14T10:00:00.000Z",
+    delivered_at: "2026-12-14T10:00:01.000Z",
+    acknowledged_at: "2026-12-14T10:00:02.000Z",
+    ack_summary: "已收到",
+    error: null,
+    attachments: [],
+  };
+
+  let feedCall = 0;
+  const slowPollMessages = deferred<{ items: CanvasHumanMessage[]; limit: number }>();
+  const postSendMessages = deferred<{ items: CanvasHumanMessage[]; limit: number }>();
+
+  const createdCanvasMessages: CanvasHumanMessage[] = [];
+  Object.assign(api, {
+    canvasMessages: async () => {
+      feedCall += 1;
+      if (feedCall === 1) return { items: [oldMsg], limit: 200 };
+      if (feedCall === 2) return slowPollMessages.promise;
+      return postSendMessages.promise;
+    },
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    createCanvasMessage: async (_canvasId: string, body: { message_id: string; body: string }) => ({
+      id: body.message_id,
+      canvas_id: "canvas-1",
+      human_node_id: "hn-new",
+      target_kind: "hub",
+      target_node_id: null,
+      target_job_id: "hub-new",
+      body: body.body,
+      status: "planned",
+      delivery_status: "planned",
+      planned_at: "2026-12-14T10:05:00.000Z",
+      delivered_at: null,
+      acknowledged_at: null,
+      ack_summary: null,
+      error: null,
+      attachments: [],
+    }),
+  });
+
+  await act(async () => {
+    root.render(createElement(TaskGroupChat, {
+      canvasId: "canvas-1",
+      projectId: "proj-1",
+      jobs: [makeJob({ id: "hub-old", type: "hub_reason", role_name: "Hub", status: "succeeded" })],
+      nodes: [],
+      onOpenJob: () => {},
+    }));
+  });
+  assert.equal(feedCall, 1);
+
+  // 触发一次 4s 轮询，但让它在途挂起（返回旧快照 [oldMsg]）。
+  await act(async () => { t.mock.timers.tick(4000); });
+  assert.equal(feedCall, 2);
+
+  // 慢轮询尚未返回时发送一条新消息，触发第 3 次刷新。
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  const sendBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("发送")) as HTMLButtonElement;
+  await setTextareaValue(dom, textarea, "并发期间发送的新消息");
+  await act(async () => { sendBtn.click(); });
+  assert.equal(feedCall, 3);
+  assert.match(container.textContent ?? "", /并发期间发送的新消息/);
+
+  // 第 3 次刷新先返回，携带已注入的新消息状态。
+  const injectedNewMsg: CanvasHumanMessage = {
+    id: "msg-injected",
+    canvas_id: "canvas-1",
+    human_node_id: "hn-new",
+    target_kind: "hub",
+    target_node_id: null,
+    target_job_id: "hub-new",
+    body: "并发期间发送的新消息",
+    status: "injected",
+    planned_at: "2026-12-14T10:05:00.000Z",
+    delivered_at: "2026-12-14T10:05:01.000Z",
+    acknowledged_at: null,
+    ack_summary: null,
+    error: null,
+    attachments: [],
+  };
+  await act(async () => {
+    postSendMessages.resolve({ items: [oldMsg, injectedNewMsg], limit: 200 });
+    await Promise.resolve();
+  });
+  assert.match(container.textContent ?? "", /已注入会话，等待 Agent 确认/);
+
+  // 较早发出的慢轮询（第 2 次）此时晚到，仅含旧消息 [oldMsg]，必须被代际序号丢弃。
+  await act(async () => {
+    slowPollMessages.resolve({ items: [oldMsg], limit: 200 });
+    await Promise.resolve();
+  });
+  const finalText = container.textContent ?? "";
+  assert.match(finalText, /并发期间发送的新消息/);
+  assert.match(finalText, /已注入会话，等待 Agent 确认/);
+});
+
+test("#1633 启动中 Hub 从 provisioning 平滑过渡到实时流连接且不被 409 JOB_NOT_RUNNING 误判为结束", async (t) => {
+  const { container, root, LiveStream } = await setupDom(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+
+  let ticketCalls = 0;
+  const createdCanvasMessages: CanvasHumanMessage[] = [];
+  Object.assign(api, {
+    jobStreamPage: async () => ({
+      items: [],
+      next_cursor: null,
+      has_more: false,
+      visibility: "available",
+      live: true,
+      unpersisted: false,
+      truncated: false,
+      gap: false,
+    }),
+    createWsTicket: async () => {
+      ticketCalls += 1;
+      if (ticketCalls === 1) {
+        throw new ApiRequestError({
+          method: "POST",
+          path: "/auth/ws-ticket",
+          status: 409,
+          errorCode: "JOB_NOT_RUNNING",
+          serverMessage: "job is not running",
+          jobStatus: "provisioning",
+        });
+      }
+      return { ticket: "ws-ticket-ok", expires_at: "2026-12-14T10:10:00.000Z" };
+    },
+  });
+
+  // 阶段 1：provisioning 启动态，展示启动提示，不显示已结束。
+  await act(async () => {
+    root.render(createElement(LiveStream, {
+      jobId: "hub-new",
+      active: true,
+      jobStatus: "provisioning",
+      agentLabel: "pi · Hub",
+    }));
+  });
+  assert.match(container.textContent ?? "", /正在准备沙箱与运行环境/);
+  assert.doesNotMatch(container.textContent ?? "", /Job 已结束|会话已结束/);
+  assert.equal(ticketCalls, 0);
+
+  // 阶段 2：切入 running，首次申请 ws-ticket 遭遇过渡态 409 JOB_NOT_RUNNING(provisioning)，保持可重试而不误判结束。
+  await act(async () => {
+    root.render(createElement(LiveStream, {
+      jobId: "hub-new",
+      active: true,
+      jobStatus: "running",
+      agentLabel: "pi · Hub",
+    }));
+  });
+  assert.equal(ticketCalls, 1);
+  assert.match(container.textContent ?? "", /正在准备沙箱与运行环境/);
+  assert.doesNotMatch(container.textContent ?? "", /Job 已结束|会话已结束/);
+
+  // 阶段 3：退避重试拿到票据并建立 WebSocket，收到实时帧后正确渲染流内容。
+  await act(async () => {
+    t.mock.timers.tick(600);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.equal(ticketCalls, 2);
+  assert.equal(FakeWebSocket.instances.length, 1);
+  await act(async () => {
+    FakeWebSocket.instances[0]!.emitOpen();
+    FakeWebSocket.instances[0]!.emitMessage({
+      attempt_id: "att-1",
+      seq: 1,
+      at: 1_760_000_000_000,
+      type: "text.delta",
+      delta: "Hub 已连接并开始分析",
+    });
+  });
+  const liveText = container.textContent ?? "";
+  assert.match(liveText, /live/);
+  assert.match(liveText, /Pi 对话实时同步中/);
+  assert.match(liveText, /Hub 已连接并开始分析/);
+  assert.doesNotMatch(liveText, /Job 已结束|会话已结束/);
+});
+
+test("#1633 TaskCanvasPage 群聊发消息仅触发单次 jobs 刷新，且早发慢响应不会覆盖新唤醒 Hub 状态", async (t) => {
+  const { registerHooks } = await import("node:module");
+  const { createMemoryRouter, RouterProvider } = await import("react-router-dom");
+  const { AuthProvider, RequireAuth } = await import("../auth");
+  const { ConfirmDialogProvider } = await import("../components/ConfirmDialog");
+
+  const hooks = registerHooks({
+    load(url, options, nextLoad) {
+      for (const name of ["CanvasView", "TerminalPanel"]) {
+        if (url.endsWith(`/${name}.tsx`)) return { format: "module", source: `export function ${name}() { return null; }`, shortCircuit: true };
+      }
+      if (url.endsWith(".css")) return { format: "module", source: "export {};", shortCircuit: true };
+      return nextLoad(url, options);
+    },
+  });
+  t.after(() => hooks.deregister());
+
+  const { dom, container, root } = await setupDom(t);
+  const { TaskCanvasPage } = await import("../pages/TaskCanvasPage");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+
+  const archivedHub = makeJob({ id: "hub-old", project_id: "proj-1", canvas_id: "canvas-1", type: "hub_reason", role_name: "Hub", status: "succeeded", created_at: "2026-12-14T10:00:00.000Z" });
+  const awakenedHub = makeJob({ id: "hub-new", project_id: "proj-1", canvas_id: "canvas-1", type: "hub_reason", role_name: "Hub", status: "provisioning", created_at: "2026-12-14T10:05:00.000Z" });
+
+  let jobsCalls = 0;
+  const slowPollJobs = deferred<{ items: JobSummary[]; after: null; has_more: boolean; next_cursor: null }>();
+  const postSendJobs = deferred<{ items: JobSummary[]; after: null; has_more: boolean; next_cursor: null }>();
+
+  const createdCanvasMessages: CanvasHumanMessage[] = [];
+  Object.assign(api, {
+    authStatus: async () => ({ auth_required: false }),
+    projects: async () => [{ id: "proj-1", name: "测试项目", created_at: "2026-12-14T09:00:00.000Z" }],
+    canvas: async () => ({
+      id: "canvas-1",
+      project_id: "proj-1",
+      title: "联调任务",
+      status: "active",
+      execution_state: "running",
+      created_at: "2026-12-14T09:00:00.000Z",
+      target_json: {},
+    }),
+    canvasGraph: async () => ({ nodes: [], edges: [] }),
+    canvasJobs: async () => [archivedHub],
+    jobsPage: async () => {
+      jobsCalls += 1;
+      if (jobsCalls === 1) return { items: [archivedHub], after: null, has_more: false, next_cursor: null };
+      if (jobsCalls === 2) return slowPollJobs.promise;
+      return postSendJobs.promise;
+    },
+    findingsPage: async () => ({ items: [], after: null, next_cursor: null, has_more: false, watermark: "now", live: false }),
+    factsPage: async () => ({ items: [], has_more: false, next_cursor: null }),
+    factsSummary: async () => ({ canvas_id: "canvas-1", total: 0, verification_status: [], conflict_count: 0, latest_updated_at: null }),
+    projectFindingsSummary: async () => ({ total: 0, by_severity: {}, by_verify_status: {}, by_disposition: {} }),
+    projectReports: async () => ({ tasks: [] }),
+    canvasReports: async () => [],
+    canvasConvergence: async () => ({
+      canvas_id: "canvas-1",
+      ready: false,
+      blocking_reasons: [],
+      open_findings: 0,
+      unverified_findings: 0,
+      pending_human_requests: 0,
+      active_jobs: 0,
+      blocking_effects: [],
+      blocking_effects_truncated: false,
+      usage_awaiting_verification: [],
+      usage_awaiting_verification_truncated: false,
+      report_available: false,
+      latest_report_id: null,
+    }),
+    canvasMessages: async () => ({ items: [...createdCanvasMessages], limit: 200 }),
+    canvasBroadcasts: async () => ({ items: [], limit: 500 }),
+    createCanvasMessage: async (_canvasId: string, body: { message_id: string; body: string }) => {
+      const created: CanvasHumanMessage = {
+        id: body.message_id,
+        canvas_id: "canvas-1",
+        human_node_id: "hn-wake",
+        target_kind: "hub",
+        target_node_id: null,
+        target_job_id: "hub-new",
+        body: body.body,
+        status: "planned",
+        delivery_status: "planned",
+        planned_at: "2026-12-14T10:05:00.000Z",
+        delivered_at: null,
+        acknowledged_at: null,
+        ack_summary: null,
+        error: null,
+        attachments: [],
+      };
+      createdCanvasMessages.push(created);
+      return created;
+    },
+  });
+
+  const router = createMemoryRouter([{
+    path: "/projects/:projectId/tasks/:canvasId",
+    element: createElement(RequireAuth, null, createElement(TaskCanvasPage)),
+  }], { initialEntries: ["/projects/proj-1/tasks/canvas-1?tab=chat"] });
+
+  await act(async () => {
+    root.render(createElement(AuthProvider, null, createElement(ConfirmDialogProvider, null, createElement(RouterProvider, { router }))));
+  });
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  assert.equal(jobsCalls, 1);
+
+  // 触发 5 秒定时轮询（第 2 次 jobsPage），让它在途挂起。
+  await act(async () => { t.mock.timers.tick(5000); });
+  assert.equal(jobsCalls, 2);
+
+  // 发送群聊消息：TaskCanvasPage 只能触发 1 次消息后 jobsPage 刷新（jobsCalls 2 -> 3，而非 2 -> 4）。
+  const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+  assert.ok(textarea, "TaskCanvasPage 群聊页签输入框必须渲染");
+  const sendBtn = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes("发送")) as HTMLButtonElement;
+  await setTextareaValue(dom, textarea, "请并行核查越权路径");
+  await act(async () => { sendBtn.click(); });
+  assert.equal(jobsCalls, 3, "发送消息后必须仅触发单次 jobs 刷新，避免重复请求");
+
+  // 第 3 次刷新先返回（新 Hub 已进入 provisioning），随后早发的第 2 次慢轮询返回旧状态（仅 archivedHub）。
+  await act(async () => {
+    postSendJobs.resolve({ items: [awakenedHub, archivedHub], after: null, has_more: false, next_cursor: null });
+    await Promise.resolve();
+  });
+  assert.match(container.textContent ?? "", /Hub准备环境/);
+  assert.match(container.textContent ?? "", /Hub 准备沙箱中/);
+
+  await act(async () => {
+    slowPollJobs.resolve({ items: [archivedHub], after: null, has_more: false, next_cursor: null });
+    await Promise.resolve();
+  });
+  assert.match(container.textContent ?? "", /Hub准备环境/, "晚到的旧 jobs 轮询响应不得回退新唤醒 Hub 状态");
+  assert.match(container.textContent ?? "", /Hub 准备沙箱中/, "晚到的旧 jobs 轮询响应不得回退消息卡片上的新 Hub 阶段");
+});

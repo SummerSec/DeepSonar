@@ -6,6 +6,7 @@ import { TerminalPanel } from "./TerminalPanel";
 
 export function LiveTerminalWorkspace({
   jobId,
+  jobStatus,
   terminalAllowed,
   terminalSupported = true,
   agentLabel,
@@ -15,6 +16,7 @@ export function LiveTerminalWorkspace({
   composer,
 }: {
   jobId: string;
+  jobStatus?: string | null;
   terminalAllowed: boolean;
   terminalSupported?: boolean;
   agentLabel?: string;
@@ -72,6 +74,7 @@ export function LiveTerminalWorkspace({
     <LiveStream
       jobId={jobId}
       active
+      jobStatus={jobStatus}
       agentLabel={agentLabel}
       modelLabel={modelLabel}
       dispatchedPrompt={dispatchedPrompt}

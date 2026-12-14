@@ -1,7 +1,7 @@
 # Shared Asset BlobStore
 
 > 状态：**as-built（#41/#158/#871/#1039/#1144/#1489/#1512）**；索引见 [`README.md`](README.md)。
-> 同步日期：2026-12-12
+> 同步日期：2026-12-14
 
 共享资产采用**元数据存 PostgreSQL、字节存可插拔 BlobStore** 的分层存储方案：
 
@@ -97,9 +97,14 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 ## 运行时行为
 
-1. **上传 / Agent 发布**：HTTP 上传或 Agent 调用 `publish_shared_asset` → Scheduler 读取 `/workspace/...` → BlobStore 按 CAS 键写入（`put`）→ 写入 Postgres 元数据。
-2. **人工下载**：人工下载 API → BlobStore `get`。
-3. **Job 准备**：Job provision → BlobStore `materializeLocal`（S3 模式下载至 `BLOB_S3_CACHE_DIR`）→ 写入命名卷并以只读（`:ro`）挂载至 `/workspace/.deepsonar/shared`。
+1. **上传 / Agent 发布**：HTTP 上传或 Agent 调用 `publish_shared_asset`（支持可选 `summary` 摘要，落入 `labels.summary`）→ Scheduler 读取 `/workspace/...` → BlobStore 按 CAS 键写入（`put`）→ 写入 Postgres 元数据。
+2. **人工预览、编辑、删除与下载**：
+   - `GET /shared-assets/:id/preview`（`assets:read`）：按 UTF-8 128 KiB 有界截断返回 `markdown | json | text | binary` 预览，拒绝二进制/压缩包/NUL 字节/非法 UTF-8 并附 `x-content-type-options: nosniff`。
+   - `PATCH /shared-assets/:id`（`assets:write` / 平台级需 `assets:manage`）：带 `expected_version` 乐观锁；仅改元数据/摘要时就地更新，修改文本内容时追加不可变新版本（`origin="human"`）并复核空间配额。
+   - `DELETE /shared-assets/:id`（`assets:write` / 平台级需 `assets:manage`）：未被历史 Job 或人类消息附件引用时硬删资产元数据行（CAS Blob 保留供后续 GC）；已被引用时切换 `status='archived'`，保全历史外键与审计。
+   - `GET /shared-assets/:id/download`：人工下载 API → BlobStore `get`。列表查询支持可选 `query` 模糊搜索（匹配 `logical_key` 与 `labels_json`）。
+   - Web 项目级共享数据入口位于项目一级导航「数据」（`/projects/:projectId/data`）；`.deepsonarpack` 项目包入口独立为「导入导出」（`/projects/:projectId/transfer`）。
+3. **Job 准备**：Job provision → BlobStore `materializeLocal`（S3 模式下载至 `BLOB_S3_CACHE_DIR`）→ 写入命名卷并以只读（`:ro`）挂载至 `/workspace/.deepsonar/shared`，同时在目录清单中投影 `summary` 与 `updated_at`。
 
 数据库中的 `blob_uri` 始终保存逻辑 CAS 路径；设置 `BLOB_S3_PREFIX` 后，桶内实际对象键为 `BLOB_S3_PREFIX` 与该逻辑路径的拼接。
 
@@ -114,9 +119,9 @@ export BLOB_S3_FORCE_PATH_STYLE=true
 
 | 工具 | Agent 视角 | 存储后端（fs / S3） |
 | --- | --- | --- |
-| `list_shared_assets` | 查看冻结目录清单及 `mount_path` / `read_path` | 透明：清单来自挂载卷或工作区副本 |
+| `list_shared_assets` | 查看冻结目录清单及 `mount_path` / `read_path` / `summary` / `updated_at`；支持按 `scope`、`prefix`、`query`、`labels` 筛选与 `sort`（`key` / `newest`）排序 | 透明：清单来自挂载卷或工作区副本 |
 | *（无下载工具）* | 用常规 `Read` / `cat` 读取 `mount_path` 下的文件 | Scheduler 已预先将字节物化进只读卷 |
-| `publish_shared_asset` | 提案工作区文件路径 | Scheduler `createSharedAsset` → BlobStore `put` |
+| `publish_shared_asset` | 提案工作区文件路径与可选 `summary` / `labels` | Scheduler `createSharedAsset` → BlobStore `put` |
 
 Agent 不会获得任何 S3 凭据，也不得直接访问对象存储。平台有意**不提供** `download_shared_asset` 控制工具：预挂载保持「Agent 只提案、Scheduler 拥有字节与外部访问」的安全边界。
 

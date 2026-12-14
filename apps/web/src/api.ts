@@ -235,6 +235,7 @@ export interface SharedAsset {
   labels_json: Record<string, string>;
   status: "active" | "archived" | "quarantined";
   current_version: number;
+  metadata_etag: string;
   version_id: string;
   version: number;
   content_sha256: string;
@@ -242,6 +243,39 @@ export interface SharedAsset {
   content_type: string;
   created_by_job_id: string | null;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface SharedAssetPreview {
+  id: string;
+  logical_key: string;
+  version: number;
+  metadata_etag: string;
+  content_sha256: string;
+  content_type: string;
+  total_bytes: number;
+  previewable: boolean;
+  format: "markdown" | "json" | "text" | "binary";
+  truncated: boolean;
+  preview_bytes: number;
+  reason: string | null;
+  content: string | null;
+}
+
+export interface SharedAssetUpdateBody {
+  expected_version: number;
+  expected_metadata_etag: string;
+  content?: string;
+  content_type?: string;
+  summary?: string | null;
+  labels?: Record<string, string>;
+}
+
+export interface SharedAssetDeleteResult {
+  deleted: true;
+  mode: "deleted" | "archived";
+  id: string;
+  reason: string | null;
 }
 
 export interface SharedAssetPolicy {
@@ -2065,7 +2099,12 @@ async function uploadSharedAsset(path: string, file: File, key: string, labels: 
     "x-asset-key": key,
   };
   if (file.type) headers["x-asset-content-type"] = file.type;
-  if (Object.keys(labels).length) headers["x-asset-labels"] = JSON.stringify(labels);
+  if (Object.keys(labels).length) {
+    headers["x-asset-labels"] = JSON.stringify(labels).replace(
+      /[^\x20-\x7e]/g,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    );
+  }
   const res = await fetch(`/api${path}`, { method: "POST", headers, body: file });
   if (!res.ok) throw new Error(await responseErrorDetail(res));
   return res.json() as Promise<SharedAsset>;
@@ -2287,6 +2326,7 @@ async function send<T>(method: string, path: string, body?: unknown): Promise<T>
       status: res.status,
       errorCode: errorBody?.error_code ?? null,
       serverMessage: errorBody?.error ?? errorBody?.message ?? null,
+      jobStatus: typeof errorBody?.status === "string" ? errorBody.status : null,
       retryAfterSec: parseRetryAfterSec(errorBody, res.headers.get("retry-after")),
       taskContractFeedback: errorBody ?? undefined,
       retryFeedback: errorBody ?? undefined,
@@ -2733,12 +2773,12 @@ export const api = {
     if (!response.ok) throw Object.assign(new Error("词法检索读取失败"), { status: response.status });
     return response.json() as Promise<FindingLexicalSearchResult>;
   },
-  projectSharedAssets: (projectId: string, page: { limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/projects/${projectId}/shared-assets${qs({ limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
-  findingSharedAssets: (findingId: string, page: { limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/findings/${findingId}/shared-assets${qs({ limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
-  platformSharedAssets: (page: { limit?: number; offset?: number } = {}) =>
-    get<SharedAssetPage>(`/platform/shared-assets${qs({ limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
+  projectSharedAssets: (projectId: string, page: { query?: string; limit?: number; offset?: number } = {}) =>
+    get<SharedAssetPage>(`/projects/${projectId}/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
+  findingSharedAssets: (findingId: string, page: { query?: string; limit?: number; offset?: number } = {}) =>
+    get<SharedAssetPage>(`/findings/${findingId}/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
+  platformSharedAssets: (page: { query?: string; limit?: number; offset?: number } = {}) =>
+    get<SharedAssetPage>(`/platform/shared-assets${qs({ query: page.query, limit: page.limit?.toString(), offset: page.offset?.toString() })}`),
   sharedAssetPolicy: (projectId: string) => get<SharedAssetPolicy>(`/projects/${projectId}/shared-assets/policy`),
   updateSharedAssetPolicy: (projectId: string, platform_enabled: boolean) =>
     send<SharedAssetPolicy>("PATCH", `/projects/${projectId}/shared-assets/policy`, { platform_enabled }),
@@ -2748,6 +2788,9 @@ export const api = {
     uploadSharedAsset(`/findings/${findingId}/shared-assets`, file, key, labels),
   uploadPlatformSharedAsset: (file: File, key: string, labels?: Record<string, string>) =>
     uploadSharedAsset("/platform/shared-assets", file, key, labels),
+  previewSharedAsset: (id: string) => get<SharedAssetPreview>(`/shared-assets/${id}/preview`),
+  updateSharedAsset: (id: string, body: SharedAssetUpdateBody) => send<SharedAsset>("PATCH", `/shared-assets/${id}`, body),
+  deleteSharedAsset: (id: string) => send<SharedAssetDeleteResult>("DELETE", `/shared-assets/${id}`),
   archiveSharedAsset: (id: string) => send<SharedAsset>("POST", `/shared-assets/${id}/archive`),
   downloadSharedAsset: (asset: SharedAsset) =>
     downloadAuthenticatedFile(`/shared-assets/${asset.id}/content`, safeDownloadFilename(asset.logical_key.split("/").at(-1), "asset")),
