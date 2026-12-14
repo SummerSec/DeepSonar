@@ -41,6 +41,7 @@ import {
   formatVulnologyCorrectionHint,
   hubVulnologySummary,
   profileRequiresVulnology,
+  resolveAuthoritativeVulnologyDigests,
 } from "./vulnology-gate.js";
 
 function makePassingGate(): {
@@ -335,6 +336,7 @@ test("vulnology gate metrics: records advisory/enforce verification counts, late
       subjectRevision: "rev-m3",
       originJobId: "origin-m3",
       qualifiedFactIds: ["fact-m3"],
+      authoritativeFrozenDigests: ["a".repeat(64)],
       client: {
         async verify() {
           return {
@@ -637,6 +639,7 @@ test("vulnology persistence pipeline: attachVerificationEvidence and Finding art
     enforce: true,
     subjectRevision: "app@rev1",
     originJobId: "origin",
+    authoritativeFrozenDigests: [sha],
     client: {
       async verify(req) {
         capturedReq = req as unknown as Record<string, unknown>;
@@ -705,7 +708,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     sources: [{ path: "synthetic/sample.txt", sha256: sha, start_byte: 0, end_byte: 16 }],
   };
 
-  // 1a. Complete independent bound Fact WITH verified source anchoring matching frozen artifact_refs
+  // 1a. Complete independent bound Fact WITH verified source anchoring matching platform authoritativeFrozenDigests (no submitter artifact_refs required)
   {
     const { gate, strategy } = makePassingGate();
     const audit = await applyVulnologyGateToConfirm(
@@ -719,7 +722,6 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
             job_status: "succeeded",
             outcome: "supports",
             subject_revision: "rev-2",
-            artifact_refs: [{ uri: "artifact://synthetic/sample.txt", sha256: sha }],
             vulnology: syntheticReqWithSource,
           },
         ],
@@ -732,6 +734,7 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
         enforce: true,
         subjectRevision: "rev-2",
         originJobId: "job-maker",
+        authoritativeFrozenDigests: [sha],
         client: {
           async verify() {
             return {
@@ -813,11 +816,11 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.equal(strategy.ok, false);
   }
 
-  // 1c. Independent bound Fact WITH source SHA-256 NOT matching any frozen Artifact digest -> rejected (unfrozen_source_digest)
+  // 1c. Submitter self-declared artifact_refs & observed_content_digests WITHOUT authoritative platform manifest -> stays deduction_only (never formal_verified)
   {
     const { gate, strategy } = makePassingGate();
     const audit = await applyVulnologyGateToConfirm(
-      { id: findingId, job_id: "job-maker", evidence_refs_json: [{ uri: "artifact://other.txt", sha256: "f".repeat(64) }] },
+      { id: findingId, job_id: "job-maker", evidence_refs_json: [{ uri: "artifact://synthetic/sample.txt", sha256: sha }] },
       {
         review: [
           {
@@ -827,6 +830,8 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
             job_status: "succeeded",
             outcome: "supports",
             subject_revision: "rev-2",
+            artifact_refs: [{ uri: "artifact://synthetic/sample.txt", sha256: sha }],
+            observed_content_digests: { "synthetic/sample.txt": sha },
             vulnology: syntheticReqWithSource,
           },
         ],
@@ -855,6 +860,61 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
         },
       },
     );
+    assert.equal(audit.status, "deduction_only");
+    assert.equal(audit.deduction_proved, true);
+    assert.equal(audit.independent_evidence_bound, true);
+    assert.equal(audit.sources_anchored, true);
+    assert.equal(audit.artifact_anchored, false);
+    assert.equal(audit.formal_verified, false);
+    assert.equal(audit.blocking, true);
+    assert.ok(audit.failed_gates.includes("Vulnology.authoritative_anchor_unavailable"));
+    assert.equal(strategy.ok, false);
+  }
+
+  // 1d. Submitter self-declared artifact_refs match sources, BUT contradict platform authoritativeFrozenDigests -> rejected (unfrozen_source_digest)
+  {
+    const { gate, strategy } = makePassingGate();
+    const audit = await applyVulnologyGateToConfirm(
+      { id: findingId, job_id: "job-maker", evidence_refs_json: [{ uri: "artifact://synthetic/sample.txt", sha256: sha }] },
+      {
+        review: [
+          {
+            node_id: "fact-1",
+            finding_id: findingId,
+            source_job_id: "job-review",
+            job_status: "succeeded",
+            outcome: "supports",
+            subject_revision: "rev-2",
+            artifact_refs: [{ uri: "artifact://synthetic/sample.txt", sha256: sha }],
+            vulnology: syntheticReqWithSource,
+          },
+        ],
+        test: [],
+      },
+      gate,
+      strategy,
+      {
+        enabled: true,
+        enforce: true,
+        subjectRevision: "rev-2",
+        originJobId: "job-maker",
+        authoritativeFrozenDigests: ["f".repeat(64)],
+        client: {
+          async verify() {
+            return {
+              verdict: "proved",
+              rule: "synthetic.bounds.check",
+              reportable: true,
+              lifted_parents: [],
+              failed_gates: [],
+              axioms: ["propext"],
+              verified_sources: [{ path: "synthetic/sample.txt", sha256: sha, start_byte: 0, end_byte: 16, byte_count: 16 }],
+              elapsed_ms: 1.0,
+            };
+          },
+        },
+      },
+    );
     assert.equal(audit.status, "rejected");
     assert.equal(audit.deduction_proved, true);
     assert.equal(audit.independent_evidence_bound, true);
@@ -864,6 +924,31 @@ test("vulnology provenance & grounding split: complete, missing, wrong revision,
     assert.equal(audit.blocking, true);
     assert.ok(audit.failed_gates.includes("Vulnology.unfrozen_source_digest"));
     assert.equal(strategy.ok, false);
+  }
+
+  // 1e. Platform CAS resolver scopes by project_id, finding_id, active status, and independent job_ids
+  {
+    const projectUuid = "00000000-0000-4000-8000-000000000001";
+    const reviewJobUuid = "00000000-0000-4000-8000-000000000002";
+    let capturedSql = "";
+    let capturedParams: unknown[] = [];
+    const mockTx = async (parts: TemplateStringsArray, ...values: unknown[]) => {
+      capturedSql = parts.join("?");
+      capturedParams = values;
+      return [{ content_sha256: sha.toUpperCase() }, { content_sha256: "not-a-sha" }];
+    };
+    const digests = await resolveAuthoritativeVulnologyDigests(mockTx, projectUuid, findingId, {
+      review: [{ source_job_id: reviewJobUuid }],
+      test: [],
+    });
+    assert.match(capturedSql, /job_shared_asset_versions/);
+    assert.match(capturedSql, /sa\.status = 'active'/);
+    assert.deepEqual(capturedParams, [projectUuid, findingId, [reviewJobUuid]]);
+    assert.deepEqual(digests, [sha]);
+    assert.deepEqual(
+      await resolveAuthoritativeVulnologyDigests(mockTx, "non-uuid", findingId, { review: [], test: [] }),
+      [],
+    );
   }
 
   // 2. Missing request counterexample

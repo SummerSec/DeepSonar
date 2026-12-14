@@ -54,7 +54,11 @@ import {
   shouldCreateHumanBlocker,
   type VerifySettleTerminal,
 } from "./verify-terminal.js";
-import { applyVulnologyGateToConfirm, hubVulnologySummary } from "./vulnology-gate.js";
+import {
+  applyVulnologyGateToConfirm,
+  hubVulnologySummary,
+  resolveAuthoritativeVulnologyDigests,
+} from "./vulnology-gate.js";
 import {
   evidenceSignature,
   verificationState,
@@ -525,9 +529,11 @@ export async function createVerifyRound(
   const originJobId = (opts.finding.job_id as string) ?? null;
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(opts.finding, evidence, originJobId);
   if (strategy.ok && !opts.manualOverride) {
+    const authoritativeFrozenDigests = await resolveAuthoritativeVulnologyDigests(tx, opts.projectId, findingId, evidence);
     await applyVulnologyGateToConfirm(opts.finding, evidence, gate, strategy, {
       subjectRevision,
       originJobId,
+      authoritativeFrozenDigests,
     });
   }
   await recordVerifyGateAudit(tx, {
@@ -1027,9 +1033,11 @@ export async function closeVerifyRound(
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (opts.jobStatus === "succeeded" && strategy.ok && String(opts.proposedVerdict ?? "").toLowerCase() === "confirmed") {
+    const authoritativeFrozenDigests = await resolveAuthoritativeVulnologyDigests(tx, String(job.project_id ?? ""), findingId, evidence);
     await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy, {
       subjectRevision,
       originJobId,
+      authoritativeFrozenDigests,
     });
   }
   await recordVerifyGateAudit(tx, {
@@ -1278,9 +1286,11 @@ export async function maybeReverifyAfterFollowup(
   const evidence = await collectEvidenceSnapshot(tx, findingId, originJobId);
   const { gate, subjectRevision, strategy } = evaluateFindingFactGate(finding as Record<string, unknown>, evidence, originJobId);
   if (strategy.ok) {
+    const authoritativeFrozenDigests = await resolveAuthoritativeVulnologyDigests(tx, String(job.project_id ?? ""), findingId, evidence);
     await applyVulnologyGateToConfirm(finding as Record<string, unknown>, evidence, gate, strategy, {
       subjectRevision,
       originJobId,
+      authoritativeFrozenDigests,
     });
   }
   await recordVerifyGateAudit(tx, {

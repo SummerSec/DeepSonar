@@ -90,6 +90,7 @@ async function main() {
       subjectRevision: "smoke-rev-1",
       originJobId: "smoke-origin-1",
       qualifiedFactIds: ["smoke-fact-1"],
+      authoritativeFrozenDigests: [ANCHOR_SHA256],
       timeoutMs: 15_000,
     });
     assert.notEqual(proved.status, "unavailable", `serve client unavailable: ${proved.error}`);
@@ -116,6 +117,21 @@ async function main() {
     assert.equal(unanchored.sources_anchored, false);
     assert.equal(unanchored.artifact_anchored, false);
     assert.equal(unanchored.formal_verified, false);
+
+    // Submitter-declared artifact_refs matching sources MUST NOT pass when authoritative manifest disagrees
+    const mismatch = await evaluateVulnologyGate(FINDING_PROVED, [FACT_PROVED_ANCHORED], {
+      enabled: true,
+      enforce: true,
+      baseDir: process.cwd(),
+      subjectRevision: "smoke-rev-1",
+      originJobId: "smoke-origin-1",
+      qualifiedFactIds: ["smoke-fact-1"],
+      authoritativeFrozenDigests: ["0".repeat(64)],
+      timeoutMs: 15_000,
+    });
+    assert.equal(mismatch.status, "rejected", `expected rejected on authoritative mismatch, got ${JSON.stringify(mismatch)}`);
+    assert.equal(mismatch.formal_verified, false);
+    assert.ok(mismatch.failed_gates.includes("Vulnology.unfrozen_source_digest"));
 
     const rejected = await evaluateVulnologyGate(FINDING_REJECTED, [FACT_REJECTED], {
       enabled: true,

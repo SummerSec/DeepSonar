@@ -167,11 +167,13 @@ export function projectFindingVulnology(
       : formalVerified && independentBound && sourcesAnchored === true && artifactAnchored === true
         ? "推导成立 · 独立证据与冻结源码锚定"
         : status === "deduction_only"
-          ? "仅纯逻辑推导通过（未锚定源码）"
+          ? sourcesAnchored === true && artifactAnchored === false
+            ? "仅推导通过（缺少平台权威冻结附件锚定）"
+            : "仅纯逻辑推导通过（未锚定源码）"
           : deductionProved === true && !independentBound
             ? "仅创建方候选推导（非独立核验）"
             : deductionProved === true && sourcesAnchored === true && artifactAnchored === false
-              ? "源码摘要未匹配冻结 Artifact"
+              ? "源码摘要与平台权威清单不一致"
               : requestSource === "maker_finding_candidate"
                 ? "来源：创建方只读候选"
                 : "未正式证成";
