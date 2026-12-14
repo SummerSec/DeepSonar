@@ -32,6 +32,15 @@ export type GroupChatMentionResolution = {
 
 export type GroupChatFilter = "all" | "human" | "broadcast" | "intervention" | "milestone";
 
+export type GroupChatTargetStageTone = "active" | "waiting" | "paused" | "ended";
+
+export interface GroupChatTargetStage {
+  label: string;
+  tone: GroupChatTargetStageTone;
+  openLabel: string;
+  active: boolean;
+}
+
 export type GroupChatTimelineEntry =
   | {
       kind: "human";
@@ -40,6 +49,7 @@ export type GroupChatTimelineEntry =
       sender: string;
       targetLabel: string;
       targetJobId: string | null;
+      targetStage: GroupChatTargetStage | null;
       message: CanvasHumanMessage;
     }
   | {
@@ -253,6 +263,78 @@ export function parseGroupChatMention(
   };
 }
 
+export function mergeOptimisticHubJobs(
+  jobs: readonly JobSummary[],
+  optimisticHubJobs: readonly JobSummary[],
+): JobSummary[] {
+  if (optimisticHubJobs.length === 0) return [...jobs];
+  const existingIds = new Set(jobs.map((job) => job.id));
+  const pendingOnly = optimisticHubJobs.filter((job) => !existingIds.has(job.id));
+  return pendingOnly.length > 0 ? [...pendingOnly, ...jobs] : [...jobs];
+}
+
+export function resolveNextChannelAfterHubSend(input: {
+  currentChannel: "group" | string;
+  currentMember: GroupChatMember | null;
+  sentMessage: Pick<CanvasHumanMessage, "target_kind" | "target_job_id">;
+}): "group" | string {
+  const nextJobId = input.sentMessage.target_job_id?.trim() ?? "";
+  if (
+    input.currentMember?.isHub &&
+    !input.currentMember.active &&
+    input.sentMessage.target_kind === "hub" &&
+    nextJobId &&
+    nextJobId !== input.currentMember.jobId
+  ) {
+    return nextJobId;
+  }
+  return input.currentChannel;
+}
+
+const TERMINAL_STAGE_LABELS: Readonly<Record<string, string>> = {
+  succeeded: "已完成",
+  failed: "失败",
+  timeout: "超时",
+  cancelled: "已取消",
+  orphan: "孤儿",
+};
+
+export function describeHumanMessageTargetStage(input: {
+  message: Pick<CanvasHumanMessage, "target_kind" | "target_job_id" | "canvas_paused">;
+  targetMember: GroupChatMember | null;
+  canvasPaused?: boolean;
+}): GroupChatTargetStage | null {
+  if (!input.message.target_job_id) return null;
+  const paused = Boolean(input.canvasPaused || input.message.canvas_paused);
+  const isHub = input.targetMember ? input.targetMember.isHub : input.message.target_kind === "hub";
+  const prefix = isHub ? "Hub" : (input.targetMember ? `@${input.targetMember.handle}` : "目标成员");
+  const status = input.targetMember?.status ?? "pending";
+  if (status === "pending") {
+    return paused
+      ? { label: "任务已暂停，待恢复启动", tone: "paused", openLabel: isHub ? "查看 Hub 会话" : "查看目标会话", active: true }
+      : { label: `${prefix} 待调度`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+  }
+  if (status === "claimed") {
+    return { label: `${prefix} 已认领`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+  }
+  if (status === "provisioning") {
+    return { label: `${prefix} 准备沙箱中`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+  }
+  if (status === "running") {
+    return { label: isHub ? "Hub 思考运行中" : `${prefix} 运行中`, tone: "active", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+  }
+  if (status === "waiting_human") {
+    return { label: `${prefix} 等待人工回复`, tone: "waiting", openLabel: isHub ? "查看 Hub 实时流" : "查看成员实时流", active: true };
+  }
+  const terminalLabel = TERMINAL_STAGE_LABELS[status] ?? status;
+  return {
+    label: `${prefix} 已结束（${terminalLabel}）`,
+    tone: "ended",
+    openLabel: "查看该轮对话",
+    active: false,
+  };
+}
+
 /** 将人工消息、跨 Agent 广播、人工求助与关键产出汇聚为按时间升序排列的群聊主时间线。 */
 export function buildGroupChatTimeline(input: {
   messages: readonly CanvasHumanMessage[];
@@ -260,6 +342,7 @@ export function buildGroupChatTimeline(input: {
   nodes: readonly CanvasNode[];
   members: readonly GroupChatMember[];
   findingIdByNodeId?: ReadonlyMap<string, string>;
+  canvasPaused?: boolean;
 }): GroupChatTimelineEntry[] {
   const nodeById = new Map<string, CanvasNode>();
   for (const node of input.nodes) nodeById.set(node.id, node);
@@ -276,6 +359,7 @@ export function buildGroupChatTimeline(input: {
   const entries: GroupChatTimelineEntry[] = [];
 
   for (const msg of input.messages) {
+    const targetMember = msg.target_job_id ? memberByJobId.get(msg.target_job_id) ?? null : null;
     entries.push({
       kind: "human",
       id: `human:${msg.id}`,
@@ -283,6 +367,11 @@ export function buildGroupChatTimeline(input: {
       sender: "人工",
       targetLabel: msg.target_kind === "hub" ? "Hub" : labelForJob(msg.target_job_id, "运行节点"),
       targetJobId: msg.target_job_id ?? null,
+      targetStage: describeHumanMessageTargetStage({
+        message: msg,
+        targetMember,
+        canvasPaused: input.canvasPaused,
+      }),
       message: msg,
     });
   }

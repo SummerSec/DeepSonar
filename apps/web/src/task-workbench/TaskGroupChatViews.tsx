@@ -134,6 +134,14 @@ export function GroupTimelineCard({
 
   if (entry.kind === "human") {
     const msg = entry.message;
+    const stage = entry.targetStage;
+    const stageToneClass = stage?.tone === "active"
+      ? "text-emerald-400"
+      : stage?.tone === "paused"
+        ? "text-amber-400"
+        : stage?.tone === "waiting"
+          ? "text-sky-400"
+          : "text-[var(--muted)]";
     return (
       <article className="ds-chat-card ds-chat-card--human">
         <header className="ds-chat-card-head">
@@ -142,7 +150,14 @@ export function GroupTimelineCard({
             <span>{entry.sender}</span>
           </span>
           <span className="ds-chat-target-pill">→ {entry.targetLabel}</span>
-          <span className={`ds-pi-delivery-badge is-${msg.status}`}>{humanMessageStatusLabel(msg.status)}</span>
+          <span className={`ds-pi-delivery-badge is-${msg.status}`} title="已注入仅表示写入会话，不代表 Agent 已确认">
+            {humanMessageStatusLabel(msg.status)}
+          </span>
+          {stage && (
+            <span className={`font-mono text-[10px] ${stageToneClass}`}>
+              · {stage.label}
+            </span>
+          )}
           <span className="ml-auto font-mono text-[10px] text-[var(--muted)]">{shortTime(entry.at)}</span>
         </header>
         <div className="ds-chat-card-body">
@@ -164,6 +179,17 @@ export function GroupTimelineCard({
           )}
           {msg.error && (
             <div className="mt-1.5 font-mono text-[10px] text-red-400">投递异常：{msg.error}</div>
+          )}
+          {entry.targetJobId && stage && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectMember(entry.targetJobId!)}
+                className={`ds-chat-inline-btn${stage.active ? " is-accent" : ""}`}
+              >
+                {stage.openLabel}
+              </button>
+            </div>
           )}
         </div>
       </article>

@@ -229,6 +229,7 @@ export function TaskCanvasPage() {
   const [ignoreBusyId, setIgnoreBusyId] = useState<string | null>(null);
   const prefUserKey = humanInterventionUiPrefUserKey(me);
   const jobsPage = useCursorPageLoad(JSON.stringify([projectId, canvasId, prefUserKey]));
+  const refreshJobsRef = useRef<() => void>(() => {});
   const scopedNodes = useMemo(() => nodesCanvasId === canvasId ? nodes : [], [canvasId, nodes, nodesCanvasId]);
   const humanInterventionSources = useMemo(() => listHumanInterventions(scopedNodes), [scopedNodes]);
   const humanDetailNodes = useMemo(() => humanInterventionSources.map((item) => item.node), [humanInterventionSources]);
@@ -301,10 +302,12 @@ export function TaskCanvasPage() {
           if (!stop) setJobsError(String(e));
         });
     };
+    refreshJobsRef.current = tick;
     tick();
     const t = setInterval(tick, 5000);
     return () => {
       stop = true;
+      refreshJobsRef.current = () => {};
       clearInterval(t);
     };
   }, [canvasId, projectId, prefUserKey]);
@@ -1255,7 +1258,7 @@ export function TaskCanvasPage() {
           </div>
         )}
 
-        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} findingIdByNodeId={findingIdByNodeId} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onMessageCreated={() => flash("消息已写入投递账本")} /></div>)}
+        {tab === "chat" && (<div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}><TaskGroupChat canvasId={canvasId} projectId={projectId ?? null} jobs={jobs} nodes={nodes} canvasPaused={meta?.execution_state === "paused"} findingIdByNodeId={findingIdByNodeId} onOpenJob={(id) => setQuery("job", id)} onOpenFinding={(id) => setQuery("finding", id)} onOpenFact={(id) => setFactQuery("fact", id)} onRefreshJobs={() => refreshJobsRef.current()} onMessageCreated={(msg) => { refreshJobsRef.current(); flash(msg?.canvas_paused ? "消息已写入投递账本（任务已暂停，恢复执行后将启动 Hub）" : "消息已写入投递账本"); }} /></div>)}
         {tab === "report" && (
           <div className={`${taskWorkbenchListPaneClass()} min-h-0 overflow-hidden`}>
             <ReportPanel canvasId={canvasId} projectId={projectId} onOpenFinding={(findingId) => setQuery("finding", findingId)} />

@@ -20,7 +20,9 @@ import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
   filterGroupChatTimeline,
+  mergeOptimisticHubJobs,
   parseGroupChatMention,
+  resolveNextChannelAfterHubSend,
   type GroupChatFilter,
   type GroupChatMember,
 } from "./task-group-chat-model";
@@ -41,11 +43,13 @@ export interface TaskGroupChatProps {
   projectId: string | null;
   jobs: readonly JobSummary[];
   nodes: readonly CanvasNode[];
+  canvasPaused?: boolean;
   findingIdByNodeId?: ReadonlyMap<string, string>;
   onOpenJob: (jobId: string) => void;
   onOpenFinding?: (findingId: string) => void;
   onOpenFact?: (factId: string) => void;
-  onMessageCreated?: () => void;
+  onRefreshJobs?: () => void;
+  onMessageCreated?: (message?: CanvasHumanMessage) => void;
 }
 
 /**
@@ -59,13 +63,16 @@ export function TaskGroupChat({
   projectId,
   jobs,
   nodes,
+  canvasPaused = false,
   findingIdByNodeId,
   onOpenJob,
   onOpenFinding,
   onOpenFact,
+  onRefreshJobs,
   onMessageCreated,
 }: TaskGroupChatProps) {
   const [selectedChannel, setSelectedChannel] = useState<"group" | string>("group");
+  const [optimisticHubJobs, setOptimisticHubJobs] = useState<JobSummary[]>([]);
   const [messages, setMessages] = useState<CanvasHumanMessage[]>([]);
   const [broadcasts, setBroadcasts] = useState<CanvasBroadcastItem[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -103,7 +110,19 @@ export function TaskGroupChat({
     return () => window.clearInterval(timer);
   }, [refreshFeed]);
 
-  const members = useMemo(() => buildGroupChatMembers(jobs, nodes), [jobs, nodes]);
+  useEffect(() => {
+    const known = new Set(jobs.map((job) => job.id));
+    setOptimisticHubJobs((prev) => {
+      const remaining = prev.filter((job) => job.canvas_id === canvasId && !known.has(job.id));
+      return remaining.length === prev.length ? prev : remaining;
+    });
+  }, [canvasId, jobs]);
+
+  const effectiveJobs = useMemo(
+    () => mergeOptimisticHubJobs(jobs, optimisticHubJobs),
+    [jobs, optimisticHubJobs],
+  );
+  const members = useMemo(() => buildGroupChatMembers(effectiveJobs, nodes), [effectiveJobs, nodes]);
   const hubMembers = useMemo(() => members.filter((m) => m.isHub), [members]);
   const activeWorkers = useMemo(() => members.filter((m) => !m.isHub && m.active), [members]);
   const endedWorkers = useMemo(() => members.filter((m) => !m.isHub && !m.active), [members]);
@@ -112,9 +131,48 @@ export function TaskGroupChat({
     [members, selectedChannel],
   );
 
+  const registerAwakenedHub = useCallback((msg: CanvasHumanMessage) => {
+    if (msg.target_kind !== "hub" || !msg.target_job_id) return;
+    if (jobs.some((job) => job.id === msg.target_job_id)) return;
+    setOptimisticHubJobs((prev) => {
+      if (prev.some((job) => job.id === msg.target_job_id)) return prev;
+      return [{
+        id: msg.target_job_id,
+        project_id: projectId ?? "",
+        canvas_id: canvasId,
+        type: "hub_reason",
+        status: "pending",
+        priority: 0,
+        created_at: msg.planned_at || new Date().toISOString(),
+        started_at: null,
+        finished_at: null,
+        role_name: "Hub",
+        agent_cli: null,
+        model: null,
+        runtime_image_key: null,
+        credential_provider: null,
+        error: null,
+      }, ...prev];
+    });
+  }, [canvasId, jobs, projectId]);
+
+  const handleMemberMessageSent = useCallback((msg: CanvasHumanMessage) => {
+    setMessages((prev) => [...prev, msg]);
+    registerAwakenedHub(msg);
+    const nextChannel = resolveNextChannelAfterHubSend({
+      currentChannel: selectedChannel,
+      currentMember: selectedMember,
+      sentMessage: msg,
+    });
+    if (nextChannel !== selectedChannel) setSelectedChannel(nextChannel);
+    onRefreshJobs?.();
+    onMessageCreated?.(msg);
+    void refreshFeed();
+  }, [onMessageCreated, onRefreshJobs, refreshFeed, registerAwakenedHub, selectedChannel, selectedMember]);
+
   const timeline = useMemo(
-    () => buildGroupChatTimeline({ messages, broadcasts, nodes, members, findingIdByNodeId }),
-    [messages, broadcasts, nodes, members, findingIdByNodeId],
+    () => buildGroupChatTimeline({ messages, broadcasts, nodes, members, findingIdByNodeId, canvasPaused }),
+    [messages, broadcasts, nodes, members, findingIdByNodeId, canvasPaused],
   );
   const visibleTimeline = useMemo(() => filterGroupChatTimeline(timeline, filter, query), [timeline, filter, query]);
   const pendingInterventions = useMemo(
@@ -204,16 +262,25 @@ export function TaskGroupChat({
         body: mention.body,
         attachment_version_ids: versionIds,
       });
-      setMessages((prev) => [...prev, { ...created, status: created.status ?? created.delivery_status ?? "planned", attachments: created.attachments ?? [] }]);
+      const normalized: CanvasHumanMessage = {
+        ...created,
+        status: created.status ?? created.delivery_status ?? "planned",
+        attachments: created.attachments ?? [],
+      };
+      setMessages((prev) => [...prev, normalized]);
+      registerAwakenedHub(normalized);
       setDraft("");
       setFiles([]);
       setFeedback({
         tone: "ok",
-        text: resolvedTarget.kind === "hub"
-          ? "已发送至 Hub（若当前无活跃 Hub，系统将自动唤醒；已注入不代表 Agent 已确认）。"
-          : `已写入 ${mention.mentionToken ?? "目标成员"} 的投递账本（已注入不代表 Agent 已确认）。`,
+        text: normalized.canvas_paused
+          ? "消息已写入投递账本，但任务当前已暂停；恢复执行后将自动启动 Hub 并注入（已注入不代表 Agent 已确认）。"
+          : resolvedTarget.kind === "hub"
+            ? "已发送至 Hub（无活跃 Hub 时已入队唤醒，可在消息卡片查看实时阶段并跳转实时流；已注入不代表 Agent 已确认）。"
+            : `已写入 ${mention.mentionToken ?? "目标成员"} 的投递账本（已注入不代表 Agent 已确认）。`,
       });
-      onMessageCreated?.();
+      onRefreshJobs?.();
+      onMessageCreated?.(normalized);
       void refreshFeed();
     } catch (err) {
       setFeedback({
@@ -373,6 +440,8 @@ export function TaskGroupChat({
                 <LiveStream
                   jobId={selectedMember.jobId}
                   active
+                  jobStatus={selectedMember.status}
+                  canvasPaused={canvasPaused}
                   agentLabel={`${selectedMember.cli ?? "agent"} · ${selectedMember.role}`}
                   modelLabel={selectedMember.model ?? undefined}
                   humanMessages={memberMessages}
@@ -386,10 +455,7 @@ export function TaskGroupChat({
                       targetNodeId={selectedMember.nodeId}
                       targetLabel={selectedMember.isHub ? "Hub" : `@${selectedMember.handle}`}
                       allowWakeHub={selectedMember.isHub}
-                      onSent={(msg) => {
-                        setMessages((prev) => [...prev, msg]);
-                        onMessageCreated?.();
-                      }}
+                      onSent={handleMemberMessageSent}
                     />
                   }
                 />
@@ -400,10 +466,7 @@ export function TaskGroupChat({
                 canvasId={canvasId}
                 projectId={projectId}
                 humanMessages={memberMessages}
-                onSent={(msg) => {
-                  setMessages((prev) => [...prev, msg]);
-                  onMessageCreated?.();
-                }}
+                onSent={handleMemberMessageSent}
               />
             )}
           </>
