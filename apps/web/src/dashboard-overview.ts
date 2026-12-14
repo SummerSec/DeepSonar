@@ -5,7 +5,7 @@ import type {
   DashboardStatusBucket,
 } from "./api";
 import { newProjectIntentSearch } from "./dashboard-quick-start";
-import { STATUS_COLOR } from "./semantics";
+import { SEVERITY_COLOR, STATUS_COLOR } from "./semantics";
 import { TASK_LIFECYCLE_META } from "./task-lifecycle";
 
 export type DashboardEmptyKind = "none" | "no_projects" | "no_runs";
@@ -23,6 +23,14 @@ export interface DonutSegment extends DashboardSlice {
 }
 
 const PROJECT_LABELS: Record<string, string> = { active: "活跃", archived: "已归档" };
+const SEVERITY_LABELS: Record<string, string> = {
+  critical: "严重",
+  high: "高危",
+  medium: "中危",
+  low: "低危",
+  info: "信息",
+  unclassified: "未分级",
+};
 const FINDING_LABELS: Record<string, string> = {
   pending: "待验证",
   verifying: "验证中",
@@ -68,14 +76,18 @@ export function activityKindLabel(kind: DashboardActivityItem["kind"]): string {
   return ACTIVITY_KIND_LABELS[kind];
 }
 
-export function distributionLabel(group: "projects" | "tasks" | "jobs" | "findings", key: string): string {
+export type DashboardDistributionGroup = "projects" | "tasks" | "jobs" | "findings" | "severity";
+
+export function distributionLabel(group: DashboardDistributionGroup, key: string): string {
   if (group === "projects") return PROJECT_LABELS[key] ?? key;
+  if (group === "severity") return SEVERITY_LABELS[key.toLowerCase()] ?? key;
   if (group === "tasks") return TASK_LIFECYCLE_META[key as keyof typeof TASK_LIFECYCLE_META]?.label ?? JOB_LABELS[key] ?? key;
   if (group === "findings") return FINDING_LABELS[key] ?? key;
   return JOB_LABELS[key] ?? key;
 }
 
-export function distributionColor(group: "projects" | "tasks" | "jobs" | "findings", key: string): string {
+export function distributionColor(group: DashboardDistributionGroup, key: string): string {
+  if (group === "severity") return SEVERITY_COLOR[key.toLowerCase()] ?? "#7f8796";
   if (group === "tasks") return TASK_LIFECYCLE_META[key as keyof typeof TASK_LIFECYCLE_META]?.color ?? "#7f8796";
   if (group === "findings") {
     if (key === "confirmed") return STATUS_COLOR.confirmed;
@@ -88,7 +100,7 @@ export function distributionColor(group: "projects" | "tasks" | "jobs" | "findin
 }
 
 export function toSlices(
-  group: "projects" | "tasks" | "jobs" | "findings",
+  group: DashboardDistributionGroup,
   buckets: readonly DashboardStatusBucket[],
 ): DashboardSlice[] {
   return buckets
@@ -135,6 +147,32 @@ export function formatTrendDay(date: string): string {
 
 export function periodHint(today: number, week: number): string {
   return `今日 ${today} · 近 7 日 ${week}`;
+}
+
+export function formatDurationMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (min < 60) return sec > 0 ? `${min}m ${sec}s` : `${min}m`;
+  const hour = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${hour}h ${remMin}m` : `${hour}h`;
+}
+
+export type DashboardSignalTab = "high_risk" | "attention" | "jobs" | "projects";
+
+export function defaultDashboardSignalTab(counts: {
+  highRisk: number;
+  attention: number;
+  notableJobs: number;
+}): DashboardSignalTab {
+  if (counts.highRisk > 0) return "high_risk";
+  if (counts.attention > 0) return "attention";
+  if (counts.notableJobs > 0) return "jobs";
+  return "projects";
 }
 
 /** P1/P2 服务端契约已由 GET /dashboard/ops 提供（#400）；已交付 Dashboard UI 不重建。 */

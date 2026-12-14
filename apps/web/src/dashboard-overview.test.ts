@@ -4,8 +4,10 @@ import test from "node:test";
 import {
   activityHref,
   dashboardEmptyKind,
+  defaultDashboardSignalTab,
   distributionLabel,
   donutSegments,
+  formatDurationMs,
   formatTrendDay,
   newProjectHref,
   periodHint,
@@ -59,19 +61,41 @@ test("趋势按选中指标缩放，空序列不除以零", () => {
   assert.equal(formatTrendDay("2026-08-19"), "8/19");
 });
 
-test("attention queue uses the shared TaskAction card, leads the page, reports honest totals, and merges duplicate project lists", () => {
+test("severity distribution, duration formatting, and default signal tab prioritize key signals", () => {
+  const sev = toSlices("severity", [
+    { key: "critical", count: 1 },
+    { key: "high", count: 3 },
+    { key: "low", count: 0 },
+  ]);
+  assert.deepEqual(sev.map((slice) => slice.label), ["严重", "高危"]);
+  assert.equal(formatDurationMs(null), "—");
+  assert.equal(formatDurationMs(450), "450ms");
+  assert.equal(formatDurationMs(125_000), "2m 5s");
+  assert.equal(defaultDashboardSignalTab({ highRisk: 2, attention: 3, notableJobs: 1 }), "high_risk");
+  assert.equal(defaultDashboardSignalTab({ highRisk: 0, attention: 2, notableJobs: 1 }), "attention");
+  assert.equal(defaultDashboardSignalTab({ highRisk: 0, attention: 0, notableJobs: 3 }), "jobs");
+  assert.equal(defaultDashboardSignalTab({ highRisk: 0, attention: 0, notableJobs: 0 }), "projects");
+});
+
+test("dashboard leads with data board, links chart slices to key signals, and opens an inspection drawer", () => {
   const page = readFileSync(new URL("./pages/DashboardPage.tsx", import.meta.url), "utf8");
+  const signals = readFileSync(new URL("./components/dashboard/DashboardKeySignals.tsx", import.meta.url), "utf8");
+  assert.match(page, /api\.dashboardOps\(\)/);
   assert.match(page, /projectDashboardActions/);
-  assert.match(page, /<TaskActionCard/);
+  assert.match(signals, /<TaskActionCard/);
   assert.doesNotMatch(page, /type: "人工介入"/);
-  // 优先处理必须排在趋势图之前，且不再静默 slice(0, 5) 掩盖真实待办总数
-  const attentionIdx = page.indexOf('id="attention"');
-  const trendIdx = page.indexOf("<TrendChart");
-  assert.ok(attentionIdx > 0 && trendIdx > attentionIdx, "优先处理必须位于近 7 日趋势之前");
   assert.doesNotMatch(page, /projectDashboardActions\([^)]*\)\.slice\(/, "待处理总数不得被提前静默截断");
+  // 数据看板（核心指标 + 趋势图 + 分布图）位于关键内容发现与速览抽屉之前
+  const boardIdx = page.indexOf('aria-label="运行态势数据看板"');
+  const trendIdx = page.indexOf("<TrendChart");
+  const distIdx = page.indexOf("<DistributionChart");
+  const signalsIdx = page.indexOf("<DashboardKeySignals");
+  const drawerIdx = page.indexOf("<DashboardSignalDrawer");
+  assert.ok(boardIdx > 0 && trendIdx > boardIdx && distIdx > trendIdx, "数据看板必须展示核心指标、趋势与状态分布");
+  assert.ok(signalsIdx > distIdx, "关键内容发现必须承接在数据看板下方并受图表筛选驱动");
+  assert.ok(drawerIdx > signalsIdx, "关键内容速览抽屉必须接线");
   // 消除重复的「活跃项目」与「项目空间」双列表
   assert.doesNotMatch(page, /title="活跃项目"/);
   assert.doesNotMatch(page, /title="项目空间"/);
-  assert.match(page, /aria-label="项目工作区"/);
-  assert.match(page, /aria-label="运行诊断与用量明细"/);
+  assert.match(signals, /aria-label="项目工作区"/);
 });
