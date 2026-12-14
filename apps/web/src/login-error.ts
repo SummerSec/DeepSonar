@@ -18,6 +18,7 @@ export type ApiErrorBody = TaskContractFeedback & TaskRetryFeedback & {
   message?: string;
   error_code?: string;
   retry_after_sec?: number;
+  status?: string;
 };
 
 export class ApiRequestError extends Error {
@@ -28,6 +29,7 @@ export class ApiRequestError extends Error {
   readonly errorCode: string | null;
   readonly retryAfterSec: number | null;
   readonly serverMessage: string | null;
+  readonly jobStatus: string | null;
   readonly retryFeedback: TaskRetryFeedback;
 
   constructor(input: {
@@ -38,6 +40,7 @@ export class ApiRequestError extends Error {
     status: number;
     errorCode?: string | null;
     serverMessage?: string | null;
+    jobStatus?: string | null;
     retryAfterSec?: number | null;
   }) {
     const errorCode = input.errorCode ?? null;
@@ -62,6 +65,7 @@ export class ApiRequestError extends Error {
     this.errorCode = errorCode;
     this.retryAfterSec = retryAfterSec;
     this.serverMessage = serverMessage;
+    this.jobStatus = input.jobStatus ?? null;
     this.retryFeedback = input.retryFeedback ?? {};
   }
 }
