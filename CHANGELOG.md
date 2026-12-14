@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-14
+
+### 新增
+
+- **Plan v2 自主 DAG 编排与人工签收门解耦（Schema v91）**：新增 `ADR 0030`，将 Plan v2 DAG 编排与人工签收门解耦，区分目标来源 `origin`（`user` / `scheduler_default`）与独立开关 `require_operator_attestation`；无持久化目标且无历史 v1 或损坏记录时，Hub 可在多阶段依赖场景下按项目规则派生的默认预算自主启用 Plan v2 并在 `submit_plan` 事务内原子落库，同步更新任务总览计划投影与官方编排 Skill 目录（#1589、#1591）。
+- **Canvas 大图 Web Worker 布局、语义聚合 LOD 与导图导航升级**：拆分 `CanvasView` 子模块并修复单节点展开预算截断与折列重叠；将 ELK 自动布局迁入单例 Web Worker 并接入 `React.memo` 与零重渲染悬停高亮；新增三档节点尺寸分化、语义聚合簇投影、三档缩放 LOD 与圆角正交边；接入触控板默认操控、键盘树导航、定位高亮搜索、视口锚点补偿与因果面包屑（#1593、#1594、#1595、#1601）。
+- **流量审计多选范围筛选、一级页签与运行镜像列**：在任务、项目与全局流量审计三入口支持 `project_ids` / `canvas_ids` / `job_ids` / `attempt_ids` 多选范围筛选、级联名称分面与 `sort_dir=asc|desc` 时间排序；任务工作台新增一级「流量审计」页签（`tab=traffic`）；任务运行列表投影冻结镜像 key 并展示镜像列（#1602、#1606）。
+
+### 变更
+
+- 同步 `v0.8.4` 内置运行镜像清单与平台镜像 digest 引用（#1592）。
+- 默认开启官方业务源 `DeepSonar-Skills` 自动更新，补齐项目白名单 `auto_update` 字段，重构 Web 模块源卡片与 Switch 开关交互，并修复运行时镜像页拉取后状态未刷新及历史拉取记录误导问题（#1600）。
+
+### 修复
+
+- **流量回传 502 / 413 / 断连恢复、入库幂等与代理早响应保护**：将流量审计入库请求体上限提升至 16 MiB（核对 `TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES`），sidecar 改为 `http.client` 分块发送读取早响应、按字节预算分批、对 `413` 及大包 `502`/断连二分重传与单条元数据降级探测，并对瞬时故障有界重入队；Scheduler 入库按 `(job_id, attempt_id, seq)` 核对归属、显式 `observed_at`、请求响应元数据与正文摘要（配额截断行在 `summary_json.unpersisted_payload_sha256` 留存摘要），区分 `duplicates`、`degraded_duplicates` 与 `409 TRAFFIC_SEQ_CONFLICT`，并按 Attempt 租约单调水位对 `dropped_total` 去重；同步修复 Unix Socket 中继与 `deepsonar-gateway-proxy` 上游早回错误（含 `flushHeaders` 与 `req.pause()`）被截断或改写为 502 的问题，并细化 sidecar TLS 握手错误分类与 `AsyncSession` 连接池复用（#1602、#1603）。
+- **周期备份限定排除非 `public` schema**：生产 Compose 周期备份改为查询全部非 `public` 非系统 schema 并按完整双引号字面标识符逐行传入 `pg_dump --exclude-schema`，避免因维护重建暂存 schema（如 `deepsonar_rebuild_src`）权限报错导致备份容器循环重启，同时保留 `public` 内 `pg_trgm` 扩展与严格新建空库还原一致性（#1597、#1604）。
+- **历史凭据目录退役 CLI 归一化与精准 `SCHEMA_DRIFT` 识别**：在持久化 `credentials.model_catalog_json` 读取边界与跨 Schema 重建脚本中修剪已退役 CLI 标识并保持新写入严格校验，仅凭 PostgreSQL `42703` 缺列错误识别 `SCHEMA_DRIFT`；未绑定共享凭据按最终有效 CLI 匹配自动发现结构化模型，且默认 CLI 偏好仅用于打破平局（#1598、#1605）。
+- **离线升级配置预检兼容 `gateway` 与 CLI 无关凭据**：修复离线升级配置预检误拒 `agent_cli` 为空的 `gateway` 与 CLI 无关凭据并补充回归测试（#1596、#1599）。
+- **Web 全屏详情抽屉、报文换行与普通 HTTP 页面人工消息修复**：修复全屏详情抽屉侧栏遮挡、元数据阴影、重复复制按钮与浅色边框，修复流量报文详情溢出不换行并补充时间升倒序切换，兼容非安全上下文普通 HTTP 页面发送人工消息并补齐管理 CLI 请求回复（#1602、#1606）。
+
+### 升级
+
+- 数据库基线由 schema 90（`v0.8.4`）推进至 schema 91（#1589、#1591 扩展 `canvas_plan_objectives` 并支持从旧版受控重建原子回填历史 `plan_objective`；#1598、#1605 在重建路径同步清理 `credentials.model_catalog_json` 中的退役 CLI）。已有非空数据库升级前必须先备份、验证备份可还原，并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`）；不执行自动迁移。
+- 已修复离线配置预检误拒 CLI 无关凭据（#1596、#1599）与周期备份触碰维护暂存 schema 权限报错（#1597、#1604）。本轮工程验收均在 GitHub Actions 隔离环境完成，生产宿主机部署与真实外部流量未执行实测。
+
 ## [0.8.4] - 2026-12-13
 
 ### 新增
@@ -2195,3 +2221,4 @@
 [0.8.2]: https://github.com/SummerSec/DeepSonar/compare/v0.8.1...v0.8.2
 [0.8.3]: https://github.com/SummerSec/DeepSonar/compare/v0.8.2...v0.8.3
 [0.8.4]: https://github.com/SummerSec/DeepSonar/compare/v0.8.3...v0.8.4
+[0.8.5]: https://github.com/SummerSec/DeepSonar/compare/v0.8.4...v0.8.5

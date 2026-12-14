@@ -1,7 +1,7 @@
 # DeepSonar Design
 
 > 状态：**当前主线 as-built 执行摘要与演进边界**。实现、工程验收与独立质量分开记录。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 > **事实入口**：本文为架构执行摘要；详细规格与专题按 [架构归属表](docs/architecture/README.md) 定位，专题状态见 [`docs/README.md`](docs/README.md)，长期 AI-native 演进方案见 [`docs/AI_NATIVE_TRUSTED_KERNEL.md`](docs/AI_NATIVE_TRUSTED_KERNEL.md)。实现事实以代码、[`database/schema.sql`](database/schema.sql)、OpenAPI 和测试为准；规范违约记录为缺陷，不改写规范迎合 bug。
 >
 > **质量验收与历史范围边界**：常规开发按 [`AGENTS.md#豁免范围`](AGENTS.md#豁免范围)不要求生产部署与真实模型试验，但非模型质量验收原则上不豁免。2026-11-01/02 的独立标注、留出集、后续质量门、Host 外部证据认证/当前证书、CAS 晋升和公开强关系暂缓决定仅限 **v0.6.3 / v0.6.4** 历史发布窗口，不作为后续 PR/发布的长期豁免。工程验收以最终 SHA 在 GitHub Actions 的全部适用检查实际全绿为准；质量效果如实保持 `unknown` / `not_evaluated`，强关系保持 `published=false`，**工程完成不等于质量通过**。
@@ -284,7 +284,7 @@ pending → claimed → provisioning → running → succeeded
 - **统一网关优先与 CLI 无关共享凭据（#690 / #757 / #1078 / #1554）**：
   - 新增首选 `gateway` Provider（支持 Magpie 等多协议统一网关，同时兼容 `pi` / `dsh`），并保留直连单协议 `anthropic` 与 `openai`。`llm_provider` 凭据默认 `agent_cli = null`（按协议兼容矩阵跨 CLI 共享；`gateway` 禁止限定单一 CLI，显式设置 `agent_cli` 时保留单 CLI 锁定，已退役值仍 fail closed）；`role_credentials` / `batch-bind` 已删。
   - Scheduler 先按项目作用域、active、Provider、模型与显式白名单筛选凭据，结合项目/Hub CLI 偏好确定目标 CLI（默认 `pi`），并在快照阶段按目标 CLI 自动合成 `.pi/agent/models.json` 或 DSH `llm-pi-ai` 配置；多账号池按三层（凭据/模型/Provider）最小余量比例降序、在途数升序等规则排序，全满则冻结等待并合并唤醒，不计排队时间为执行超时；无法消歧返 `provider_credential_multi_match`，失效白名单返 `provider_credential_allowlist_stale`。详见[运行时视图](docs/architecture/06-runtime-view.md#凭据与-cli-解析757)与 [ADR 0028](docs/architecture/adr/0028-unified-gateway-provider-model.md)。
-  - 选模支持 `model_selection_mode`（`all_discovered` 默认同步 `/v1/models` 并优先展示 Magpie 路由组 ID 如 `group/*`，或 `allowlist` 仅启用已选子集）与 `default_model`；历史固定方言凭据仍按 `settings_config_json` 解析。无论何种模式，Job 创建仍将单一模型/路由组与预算冻结进不可变快照；项目默认模型与创建诊断见 [#966](docs/architecture/09-interface-specs.md#项目默认模型与创建冲突966)。
+  - 选模支持 `model_selection_mode`（`all_discovered` 默认同步 `/v1/models` 并优先展示 Magpie 路由组 ID 如 `group/*`，或 `allowlist` 仅启用已选子集）与 `default_model`；历史固定方言凭据仍按 `settings_config_json` 解析。未绑定共享凭据按最终有效 CLI 校验自动发现的结构化模型目录，默认 CLI 偏好仅用于打破平局；持久化旧目录读取边界归一化历史退役 CLI，新写入仍严格校验，并仅凭 PostgreSQL `42703` 识别 `SCHEMA_DRIFT`（#1598）。无论何种模式，Job 创建仍将单一模型/路由组与预算冻结进不可变快照；项目默认模型与创建诊断见 [#966](docs/architecture/09-interface-specs.md#项目默认模型与创建冲突966)。
 - **凭据引用保护与安全删除（#914 / #925 / #1002 P1-7A）**：凭据删除与项目设置/OCI 扫描共用凭据行锁，活动引用与未结束 Job 阻止删除（[凭据引用保护](docs/architecture/09-interface-specs.md#项目凭据引用保护914-切片)）；删除事务先撤销全部 Gateway token 再删秘密，保留历史 token/usage ledger 身份与已用额度（[删除凭据与历史预算](docs/MODEL_GATEWAY_TRANSPARENCY.md#删除凭据与历史预算1002-p1-7a)）。
 - **数据库重建身份与 ACL 保全（#757 / #1002 P1-6 & P2-13）**：旧库跨 v60 重建执行角色身份复核，仅管理员显式 `--reset-role-identity` 重置（[database/README.md](database/README.md#v60-角色身份复核757)）；直接重建同事务保存并恢复 `public` 有效 ACL、默认授权与列级 grant option（[重建授权保全](database/README.md#重建授权保全1002-p2-13)）；Canvas/Finding 级联外键补全前导列索引（[节点引用索引](database/README.md#canvas-节点引用索引1002-p1-6)）。
 
@@ -299,7 +299,7 @@ pending → claimed → provisioning → running → succeeded
 
 ### 8.3 运行时适配器、沙箱与镜像治理
 
-- **三大 CLI 适配器边界（[`packages/runtime-sandbox`](packages/runtime-sandbox)）**：
+- **受治理 CLI 适配器边界（Pi、DSH；历史 Claude Code / Codex / OpenCode 仅只读归档，[`packages/runtime-sandbox`](packages/runtime-sandbox)）**：
   - 平台控制操作采用 HTTP bootstrap 消除与 CLI 原生工具的提示歧义（[#1094](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#平台-operation-的-http-bootstrap1094)）；运行器失败保留结构化终态与进程/传输来源，严禁因已接受完成吞掉真实非零失败（仅 #1045 精确完成拒绝退出码窄例外，见 [runner failure provenance](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#runner-failure-provenance-919)）。
   - **Pi**：目录 ID 路由歧义在 provision 前以 `PI_MODEL_UNAVAILABLE` 失败；单次模型错误先等进程内部重试并按消息回滚失败输出（[#1072](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#pi-单次模型失败与内部重试边界1072)）；请求失败保留脱敏阶段/原因分类（[#1083](docs/AGENT_CLI_RUNTIME_ADAPTERS.md#pi-请求失败诊断与分类1083)）；截断恢复（`length`）走同 Session 有界查询/压缩/短反馈而非通用 nudge（[PI_MODEL_BUDGET_RECOVERY.md](docs/PI_MODEL_BUDGET_RECOVERY.md)）；大输出按预算脱敏落盘并在 manifest 确认后支持按 hash + JSON Pointer 回读（[PI_RPC_PAYLOAD_LIMITS.md](docs/PI_RPC_PAYLOAD_LIMITS.md)）。
   - **DSH**：锁定完整 npm 依赖闭包，版本以 [`agent-harness/runtime-images.json`](agent-harness/runtime-images.json) 为准，唯一入口 `dsh --profile`（`deepsonar` profile 禁用 spine/UI/遥测/外部发现，Standard 用 native tools，PTC 用 `run_code`）；仅归档 `session.v4.jsonl`（历史 v0–v3 只读兼容）；有活跃子代理时不提前触发完成门；跨进程持久 resume 不支持，返回 `CONTEXT_RESUME_UNSUPPORTED`。
@@ -338,14 +338,15 @@ pending → claimed → provisioning → running → succeeded
 Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。外观支持跟随系统、浅色与深色。画布动效只表达已有状态和操作，不产生业务事件。
 
 - **一级导航**：态势、项目、Agent、Agent 市场、镜像。治理域拆为 `/settings/credentials`（Provider 账号）与 `/agents?tab=roles`（角色职责/指令/工具）。项目工作区不单设镜像页签，由项目设置跳往平台 `/images?project_id=` 统一管理（#1020）；项目 Provider 默认账号显式选择、不重复建账号编辑器（[#914](docs/architecture/09-interface-specs.md#项目默认-provider-账号选择914)）。
-- **任务工作台六个固定一级视图**（选中 `tab` / `panel` 写入 URL，后台刷新不得强制切换）：
+- **任务工作台七个固定一级视图**（选中 `tab` / `panel` 写入 URL，后台刷新不得强制切换）：
   1. **总览**：目标、当前阶段、活跃工作、人工介入、质量与下一步动作；
   2. **研究地图**：Finding cluster、canonical anchor、priority 与语义关系；
   3. **事实证据**：Fact、Artifact、验证状态、证据边与来源；
   4. **任务发现**：服务端筛选与游标分页（URL 持久化）、中文技术验证状态、disposition 与追踪入口（[#1199](docs/architecture/09-interface-specs.md#任务发现的状态显示与筛选1199)）；
   5. **任务运行**：Job、Attempt、Session、过程流、广播与用量；
-  6. **报告**：Finding Report 与 Task Report 版本、checksum 与正文。项目侧「风险与报告」统一台（`/projects/:id/findings`，`?panel=reports`）复用同一 `ReportDeliverable` 投影（旧 `/projects/:id/reports` 重定向）。
-- **Canvas 与列表约束**：Canvas 为只读高级审计视图，前端用 elkjs 布局（超阈值/失败退固定列；服务端 `x/y` 仅 hint，全图服务端布局按 #148 暂缓，见 [12-risks-and-tech-debt.md](docs/architecture/12-risks-and-tech-debt.md#31-全图服务端权威布局148)）。列表用服务端分页与可搜索多选（跨维度 AND、同维度 OR）。
+  6. **流量审计**：任务级受管出站网络流量、多选范围筛选、时间排序与报文证据（`tab=traffic`，#1484 / #1606）；
+  7. **报告**：Finding Report 与 Task Report 版本、checksum 与正文。项目侧「风险与报告」统一台（`/projects/:id/findings`，`?panel=reports`）复用同一 `ReportDeliverable` 投影（旧 `/projects/:id/reports` 重定向）。
+- **Canvas 与列表约束**：Canvas 为只读高级审计视图，前端在 Web Worker 中运行 elkjs 布局并支持语义聚合簇、三档缩放 LOD、触控板操控与键盘导图导航（超阈值/失败退固定列；服务端 `x/y` 仅 hint，全图服务端布局按 #148 暂缓，见 [12-risks-and-tech-debt.md](docs/architecture/12-risks-and-tech-debt.md#31-全图服务端权威布局148)）。列表用服务端分页与可搜索多选（跨维度 AND、同维度 OR）。
 
 ---
 
@@ -376,7 +377,7 @@ Web 设计与评审必须遵守[界面设计规范](docs/UI_DESIGN_SPEC.md)。�
 | 项目知识（#752 / #1219 / #1256 / #1308 / #1321） | 显式沉淀、人类维护、软件版本过滤、按版本反馈与可恢复下架已落地；旧批量整理已退役，只保留只读历史 | 真实模型闭环与知识复用收益未实测（`unknown`） |
 | Finding Research（#448/#770/#819） | 项目级语义聚类、来源身份、项目筛选、可重建特征、词法候选与操作员身份/关系账本已落地 | 独立人工标注/留出质量门、Host 外部证据证书、CAS 晋升与公开强关系暂缓（`published=false`） |
 | Quality / Replay（#445/#580） | 只读指标与 Hub replay 基线已落地；人工标签为质量真值 | Experience、成本感知计划与冻结基线对比 |
-| 任务与报告工作台（#449/#561） | 六视图工作台、「风险与报告」统一台、恢复面板与重试前检已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合 |
+| 任务与报告工作台（#449/#561/#1606） | 七视图工作台（含一级流量审计页签）、「风险与报告」统一台、恢复面板与重试前检已落地 | 研究地图增强、统一详情抽屉、服务端 overview 聚合 |
 | 平台升级与运维（#740/#1124） | 全局暂停、不可变 digest 契约、维护模式候选库重建、历史库回收与受管 SSH 已落地 | P3 Web 发起升级未实现；正式发布签名以对应 Release 证据为准 |
 | 真实设备接入（#494/#505/#1211） | device broker 租约、多 rig 准入、任务创建冻结与补证继承已落地 | 真机 rig 验收、Phase 2 hdc/串口/电源、跨 rig 调度 |
 | CI 治理与成本（#836/#972/#992） | Draft/Ready 分层、五片 gate、Reverse 子套件分流、构建输入冻结与只读成本观测已落地 | PR→main 同 tree 结论复用未实现，详见 [CI 验收记录](docs/CI_COST_ACCEPTANCE_992.md) |
