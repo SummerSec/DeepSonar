@@ -39,7 +39,28 @@ function startServer() {
     throw new Error(`缺少构建产物 ${WEB_DIST_DIR}，先跑 pnpm --filter @deepsonar/web build`);
   }
   const items = Array.from({ length: 24 }, (_, index) => item(index));
-  const server = http.createServer((req, res) => {
+  const versionsByItem = new Map(
+    items.map((entry, index) => [
+      entry.id,
+      [{ ...versionOf(index), title: entry.title, content: `条目 ${index} 的正文` }],
+    ]),
+  );
+  const state = {
+    failNextRestore: false,
+    restoreDelayMs: 0,
+  };
+  const readJsonBody = (req) => new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {});
+      } catch {
+        resolve({});
+      }
+    });
+  });
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
 
@@ -54,24 +75,95 @@ function startServer() {
       if (api === "/platform/updates") return sendJson(res, 200, { status: "current", updated_at: NOW });
       if (api === "/projects") return sendJson(res, 200, []);
 
-      const knowledge = /^\/projects\/([^/]+)\/knowledge(?:\/([^/]+))?(?:\/versions\/([^/]+))?(?:\/feedback)?$/u.exec(api);
+      // #1609: stateful create / revise / archive / restore endpoints for real browser assertions against server truth.
+      if (req.method === "POST" && /^\/projects\/[^/]+\/knowledge$/u.test(api)) {
+        const body = await readJsonBody(req);
+        const id = `item-created-${items.length}`;
+        const versionId = `version-created-${items.length}-1`;
+        const created = {
+          id, project_id: PROJECT_ID, kind: body.kind ?? "memory", logical_key: body.logical_key ?? id,
+          title: body.title ?? "新建条目", keywords_json: [], status: "active", active_version_id: versionId,
+          version: 1, content_sha256: null, generation: 1, updated_at: NOW,
+        };
+        items.unshift(created);
+        versionsByItem.set(id, [{
+          id: versionId, version: 1, content_sha256: "e".repeat(64), creator_job_id: null,
+          created_by_type: "human", created_by: "browser-tester", revision_reason: null, sources_json: [],
+          revoked_at: null, revoked_reason: null, created_at: NOW,
+          usage: { available: true, reads: 0, adoptions: 0 },
+          title: created.title, content: body.content ?? "",
+        }]);
+        return sendJson(res, 201, { item_ref: id, version_ref: versionId, version: 1 });
+      }
+      const reviseMatch = req.method === "POST" ? /^\/projects\/[^/]+\/knowledge\/([^/]+)\/versions$/u.exec(api) : null;
+      if (reviseMatch) {
+        const itemId = reviseMatch[1];
+        const target = items.find((entry) => entry.id === itemId);
+        if (!target) return sendJson(res, 404, { error: "not found" });
+        const body = await readJsonBody(req);
+        const list = versionsByItem.get(itemId) ?? [];
+        const nextVersion = target.version + 1;
+        const nextId = `${itemId}-v${nextVersion}`;
+        list.unshift({
+          id: nextId, version: nextVersion, content_sha256: "f".repeat(64), creator_job_id: null,
+          created_by_type: "human", created_by: "browser-tester", revision_reason: body.reason ?? null, sources_json: [],
+          revoked_at: null, revoked_reason: null, created_at: NOW,
+          usage: { available: true, reads: 0, adoptions: 0 },
+          title: body.title ?? target.title, content: body.content ?? "",
+        });
+        versionsByItem.set(itemId, list);
+        target.version = nextVersion;
+        target.active_version_id = nextId;
+        target.title = body.title ?? target.title;
+        return sendJson(res, 201, { item_ref: itemId, version_ref: nextId, version: nextVersion });
+      }
+      const archiveMatch = req.method === "POST" ? /^\/projects\/[^/]+\/knowledge\/([^/]+)\/archive$/u.exec(api) : null;
+      if (archiveMatch) {
+        const target = items.find((entry) => entry.id === archiveMatch[1]);
+        if (!target) return sendJson(res, 404, { error: "not found" });
+        target.status = "retired";
+        return sendJson(res, 200, { item_ref: target.id, status: "retired" });
+      }
+      const restoreMatch = req.method === "POST" ? /^\/projects\/[^/]+\/knowledge\/([^/]+)\/restore$/u.exec(api) : null;
+      if (restoreMatch) {
+        const target = items.find((entry) => entry.id === restoreMatch[1]);
+        if (!target) return sendJson(res, 404, { error: "not found" });
+        if (state.restoreDelayMs > 0) await sleep(state.restoreDelayMs);
+        if (state.failNextRestore) {
+          state.failNextRestore = false;
+          return sendJson(res, 503, { error: "模拟恢复服务不可用" });
+        }
+        target.status = "active";
+        return sendJson(res, 200, { item_ref: target.id, status: "active" });
+      }
+
+      const knowledge = /^\/projects\/([^/]+)\/knowledge(?:\/([^/]+))?(?:\/versions(?:\/([^/]+))?(?:\/(feedback|grants))?)?$/u.exec(api);
       if (knowledge) {
-        const [, , itemId, versionId] = knowledge;
+        const [, , itemId, versionId, sub] = knowledge;
         if (!itemId) {
+          const query = (url.searchParams.get("query") ?? "").trim();
+          const filtered = query ? items.filter((entry) => entry.title.includes(query)) : items;
           const offset = Number(url.searchParams.get("offset") ?? 0);
           const limit = Number(url.searchParams.get("limit") ?? 20);
-          return sendJson(res, 200, { items: items.slice(offset, offset + limit), next_offset: offset + limit < items.length ? offset + limit : null });
+          return sendJson(res, 200, { items: filtered.slice(offset, offset + limit), next_offset: offset + limit < filtered.length ? offset + limit : null });
         }
-        const index = Number(String(itemId).replace("item-", ""));
+        const found = items.find((entry) => entry.id === itemId);
+        if (!found) return sendJson(res, 404, { error: "not found" });
+        const itemVersions = versionsByItem.get(itemId) ?? [];
         if (versionId) {
-          if (api.endsWith("/feedback")) return sendJson(res, 200, { counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 }, items: [] });
-          if (api.endsWith("/grants")) return sendJson(res, 200, []);
-          const { usage: _ignored, ...detail } = versionOf(index);
-          return sendJson(res, 200, { ...detail, item: { id: itemId, kind: "memory", title: `条目 ${index}`, logical_key: `key-${index}` },
-            candidate: { kind: "memory", content: `条目 ${index} 的正文` } });
+          if (sub === "feedback") return sendJson(res, 200, { counts: { total: 0, success: 0, failure: 0, inapplicable: 0, unrated: 0 }, items: [] });
+          if (sub === "grants") return sendJson(res, 200, []);
+          const v = itemVersions.find((entry) => entry.id === versionId) ?? itemVersions[0];
+          const { usage: _ignored, content, title, ...detail } = v;
+          return sendJson(res, 200, { ...detail, item: { id: itemId, kind: found.kind, title, logical_key: found.logical_key },
+            candidate: { kind: found.kind, content } });
         }
-        return sendJson(res, 200, { ...item(index), versions: [versionOf(index)], versions_next_offset: null,
-          proposals: [], evaluations: [], usages: [] });
+        return sendJson(res, 200, {
+          ...found,
+          versions: itemVersions.map(({ content: _c, title: _t, ...meta }) => meta),
+          versions_next_offset: null,
+          proposals: [], evaluations: [], usages: [],
+        });
       }
       return sendJson(res, 200, { items: [], next_offset: null });
     }
@@ -85,7 +177,7 @@ function startServer() {
     res.writeHead(200, { "content-type": MIME[path.extname(target)] ?? "application/octet-stream" });
     res.end(readFileSync(target));
   });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, items, versionsByItem, state })));
 }
 
 const KEY_CODES = { Enter: 13, Tab: 9, Escape: 27, ArrowDown: 40, ArrowUp: 38 };
@@ -131,7 +223,7 @@ async function openKnowledgePage(cdp, port, width) {
 }
 
 async function run() {
-  const server = await startServer();
+  const { server, items, versionsByItem, state } = await startServer();
   const port = server.address().port;
   const browser = await launchBrowser();
   const { cdp } = browser;
@@ -249,6 +341,76 @@ async function run() {
     assert.ok(narrow.left >= 0, `弹层左边界不能出屏（left=${narrow.left}）`);
     assert.ok(narrow.right <= narrow.width, `弹层右边界不能出屏（right=${narrow.right} width=${narrow.width}）`);
     console.log(`[knowledge-browser] 场景 4 通过：弹层 ${narrow.left}-${narrow.right} 在 ${narrow.width}px 视口内`);
+
+    // 场景 5（#1609 P2-8 / #1584 / #1257）：就地修订不改写历史版本 + 撤销失败提示与重试 + 关闭浮条保留页内恢复入口（以服务端状态为准）。
+    await openKnowledgePage(cdp, port, 1280);
+    await cdp.evaluate(`(() => {
+      const target = [...document.querySelectorAll("[aria-label='知识目录'] button")].find((b) => (b.textContent || "").includes("条目 0"));
+      target?.click();
+    })()`);
+    await sleep(500);
+    await clickText(cdp, "编辑正文（基于 v1）");
+    await cdp.evaluate(`(() => {
+      const area = document.querySelector("[aria-label='编辑正文']");
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(area, "浏览器修订后的 v2 正文");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await clickText(cdp, "保存为新版本（v2）");
+    await sleep(500);
+    assert.equal(items.find((entry) => entry.id === "item-0")?.version, 2, "服务端必须生成 v2");
+    assert.equal(
+      versionsByItem.get("item-0")?.find((entry) => entry.version === 1)?.content,
+      "条目 0 的正文",
+      "当前版本修订不得改写历史 v1 正文",
+    );
+
+    // 下架 → 浮条出现 → 首次撤销慢且失败（不得显示已撤销，服务端保持 retired）→ 点重试恢复 active。
+    await clickText(cdp, "下架知识");
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired", "服务端必须落盘 retired");
+    state.failNextRestore = true;
+    state.restoreDelayMs = 250;
+    await cdp.evaluate(`(() => {
+      document.querySelector(".ds-undo-pill .ds-undo-btn")?.click();
+    })()`);
+    await sleep(60);
+    const pendingSnap = await cdp.evaluate(`(() => ({
+      status: document.querySelector(".ds-undo-pill")?.getAttribute("data-undo-status") ?? "",
+      text: document.querySelector(".ds-undo-pill")?.textContent ?? "",
+    }))()`);
+    assert.equal(pendingSnap.status, "pending", "慢响应期间必须保持 pending 而非抢先已撤销");
+    assert.doesNotMatch(String(pendingSnap.text), /已撤销|已恢复上次状态/u);
+    await sleep(450);
+    const errorSnap = await cdp.evaluate(`(() => ({
+      status: document.querySelector(".ds-undo-pill")?.getAttribute("data-undo-status") ?? "",
+      text: document.querySelector(".ds-undo-pill")?.textContent ?? "",
+    }))()`);
+    assert.equal(errorSnap.status, "error", "撤销失败必须停留在 error 状态并可重试");
+    assert.match(String(errorSnap.text), /撤销失败/u);
+    assert.match(String(errorSnap.text), /重试/u);
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired", "撤销失败后服务端仍为 retired");
+
+    state.restoreDelayMs = 0;
+    await cdp.evaluate(`(() => {
+      document.querySelector(".ds-undo-pill .ds-undo-btn")?.click();
+    })()`);
+    await sleep(450);
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "active", "重试成功后服务端恢复 active");
+
+    // 再次下架 → 手动关闭浮条 → 浮条消失但页内「撤销下架」仍保留且可恢复服务端状态。
+    await clickText(cdp, "下架知识");
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "retired");
+    await cdp.evaluate(`(() => { document.querySelector("[aria-label='关闭撤销提示']")?.click(); })()`);
+    await sleep(250);
+    const afterDismiss = await cdp.evaluate(`(() => ({
+      barVisible: Boolean(document.querySelector(".ds-undo-pill")),
+      inPageRestoreVisible: [...document.querySelectorAll("button")].some((b) => (b.textContent || "").trim() === "撤销下架"),
+    }))()`);
+    assert.equal(afterDismiss.barVisible, false, "手动关闭后浮条必须收起");
+    assert.equal(afterDismiss.inPageRestoreVisible, true, "关闭浮条不得移除页内撤销下架入口");
+    await clickText(cdp, "撤销下架");
+    assert.equal(items.find((entry) => entry.id === "item-0")?.status, "active", "页内恢复按钮必须能恢复服务端状态");
+    console.log("[knowledge-browser] 场景 5 通过：修订不改历史版、撤销失败提示与重试、关闭浮条保留恢复入口均以服务端状态通过");
 
     console.log("[knowledge-browser] 全部场景通过");
   } finally {

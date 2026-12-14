@@ -237,7 +237,8 @@ export function ProjectKnowledgePage() {
     createOpen, setCreateOpen, draftTitle, setDraftTitle, draftContent, setDraftContent, draftKey,
     createBusy, createNotice, createError, submitCreate,
     editDraft, setEditDraft, editActive, editBusy, editNotice, editError, submitEdit, openEdit,
-    canUndoArchive, undoBusy, archiveItem, undoArchive,
+    canUndoArchive, isUndoBarOpen, undoBarReceiptId, dismissUndoBar,
+    undoBusy, itemActionNotice, itemActionError, archiveItem, undoArchive,
   } = maintenance;
 
   const granteeOptions = useMemo(() => projects.filter((p) => p.id !== projectId)
@@ -362,12 +363,14 @@ export function ProjectKnowledgePage() {
                 })}>编辑正文（基于 v{version.version}）</button>}
               {canWrite && editActive && <button type="button" className={button} onClick={() => setEditDraft(null)}>取消编辑</button>}
               {canWrite && detail.status !== "revoked" && !canUndoArchive(detail.id) &&
-                <button type="button" className={button} disabled={undoBusy} onClick={() => archiveItem(detail.id)}>下架知识</button>}
+                <button type="button" className={button} disabled={undoBusy} onClick={() => void archiveItem(detail.id).catch(() => {})}>下架知识</button>}
               {canWrite && canUndoArchive(detail.id) &&
-                <button type="button" className={button} disabled={undoBusy} onClick={() => undoArchive(detail.id)}>撤销下架</button>}
+                <button type="button" className={button} disabled={undoBusy} onClick={() => void undoArchive(detail.id).catch(() => {})}>撤销下架</button>}
             </div>
             {editNotice && <p role="status" className="ds-inline-success mt-3">{editNotice}</p>}
             {editError && <p role="alert" className="ds-inline-alert mt-3">{editError}</p>}
+            {itemActionNotice && <p role="status" className="ds-inline-success mt-3">{itemActionNotice}</p>}
+            {itemActionError && <p role="alert" className="ds-inline-alert mt-3">{itemActionError}</p>}
             {createError && !createOpen && <p role="alert" className="ds-inline-alert mt-3">{createError}</p>}
             {canWrite && editActive && editDraft && <div className="ds-surface mt-3 space-y-2.5 p-4">
               <p className="ds-field-hint">正在编辑 v{editDraft.expectedVersion} 的草稿；切换到其他条目或版本会作废这份草稿。</p>
@@ -499,12 +502,13 @@ export function ProjectKnowledgePage() {
       />
       {canWrite && detail && (
         <UndoBar
-          open={canUndoArchive(detail.id)}
+          open={isUndoBarOpen(detail.id)}
+          receiptKey={undoBarReceiptId(detail.id) ?? undefined}
           message={`已下架知识「${detail.title}」`}
           undoLabel="撤销下架"
           durationMs={8000}
           onUndo={() => undoArchive(detail.id)}
-          onDismiss={() => {}}
+          onDismiss={() => dismissUndoBar(detail.id)}
         />
       )}
     </div>

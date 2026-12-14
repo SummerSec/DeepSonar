@@ -8,6 +8,8 @@ export interface SecretRevealRowProps {
   label?: string;
   defaultRevealed?: boolean;
   autoRemaskSec?: number;
+  /** 每次生成/轮换结果对应的非敏感身份键，变化时按初始策略重置显示与倒计时。 */
+  resetKey?: string | number;
   copyAriaLabel?: string;
 }
 
@@ -18,10 +20,16 @@ export function SecretRevealRow({
   label,
   defaultRevealed = false,
   autoRemaskSec = 15,
+  resetKey,
   copyAriaLabel = "复制密钥",
 }: SecretRevealRowProps) {
   const [revealed, setRevealed] = useState(defaultRevealed);
   const [leftSec, setLeftSec] = useState(autoRemaskSec);
+
+  useEffect(() => {
+    setRevealed(defaultRevealed);
+    setLeftSec(autoRemaskSec);
+  }, [resetKey, defaultRevealed, autoRemaskSec]);
 
   useEffect(() => {
     if (!revealed || autoRemaskSec <= 0) return;
@@ -37,7 +45,7 @@ export function SecretRevealRow({
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [revealed, autoRemaskSec, value]);
+  }, [revealed, autoRemaskSec, value, resetKey]);
 
   const progress = autoRemaskSec > 0 ? Math.max(0, Math.min(100, (leftSec / autoRemaskSec) * 100)) : 0;
 

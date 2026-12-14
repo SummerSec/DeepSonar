@@ -1,5 +1,5 @@
 import { Ban, Key, RotateCw, Trash } from "kubai-icons-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   api,
   getApiAccessToken,
@@ -64,8 +64,14 @@ export function TokensPanel() {
   const [scopes, setScopes] = useState<string[]>(DEFAULT_SCOPES);
   const [projectId, setProjectId] = useState<string>("");
   const [expireDays, setExpireDays] = useState("");
-  const [created, setCreated] = useState<ApiTokenCreated | null>(null);
+  const createdSeqRef = useRef(0);
+  const [created, setCreated] = useState<{ seq: number; value: ApiTokenCreated } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const presentCreatedToken = (next: ApiTokenCreated) => {
+    createdSeqRef.current += 1;
+    setCreated({ seq: createdSeqRef.current, value: next });
+  };
 
   const load = () => {
     api.tokens().then(setTokens).catch((e) => setError(String(e)));
@@ -88,7 +94,7 @@ export function TokensPanel() {
         project_id: projectId || null,
         ...(expireDays ? { expires_in_days: Number(expireDays) } : {}),
       });
-      setCreated(t);
+      presentCreatedToken(t);
       setName("");
       load();
     } catch (e) {
@@ -103,7 +109,7 @@ export function TokensPanel() {
     try {
       const r = (await fn()) as ApiTokenCreated;
       if (r?.token) {
-        setCreated(r); // rotate 返回新明文
+        presentCreatedToken(r); // rotate 返回新明文
       }
       load();
     } catch (e) {
@@ -315,7 +321,7 @@ export function TokensPanel() {
         <section className="ds-surface border-[var(--accent)]">
           <div className="ds-surface-head">
             <h3 className="ds-surface-title text-[var(--accent)]">
-              {created.rotated_from ? "已轮换，新 Token" : "创建成功，Token 仅此一次可见"}
+              {created.value.rotated_from ? "已轮换，新 Token" : "创建成功，Token 仅此一次可见"}
             </h3>
             <button
               type="button"
@@ -327,8 +333,10 @@ export function TokensPanel() {
           </div>
           <div className="ds-surface-body">
             <SecretRevealRow
-              value={created.token}
-              maskedValue={maskTokenForDisplay(created.token)}
+              key={`created-token-${created.seq}`}
+              resetKey={created.seq}
+              value={created.value.token}
+              maskedValue={maskTokenForDisplay(created.value.token)}
               defaultRevealed
               autoRemaskSec={30}
               copyAriaLabel="复制新生成的 API Token"
