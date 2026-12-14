@@ -332,6 +332,59 @@ if (!testDatabaseUrl) {
       assert.equal(cleanDelete.json().mode, "deleted");
       assert.equal((await sql`SELECT count(*)::int AS count FROM shared_assets WHERE id=${editable.id}`)[0].count, 0);
       assert.equal((await sql`SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${editable.id} AND action='shared_asset.delete'`)[0].count, 1);
+
+      // 统一锁序并发回归：同项目内并发上载（createSharedAsset）与在线编辑（PATCH）不得触发 PostgreSQL 40P01 死锁，版本、配额与审计保持一致。
+      const lockRaceUpload = await app.inject({
+        method: "POST",
+        url: `/projects/${projectId}/shared-assets`,
+        headers: { ...headers, "x-asset-key": "notes/lock-order.md", "x-asset-content-type": "text/markdown" },
+        payload: Buffer.from("lock-v1\n"),
+      });
+      assert.equal(lockRaceUpload.statusCode, 201, lockRaceUpload.payload);
+      const lockAsset = lockRaceUpload.json() as { id: string; current_version: number; metadata_etag: string };
+      const [{ bytes: usageBeforeRace }] = await sql`
+        SELECT COALESCE(sum(v.bytes),0)::bigint AS bytes
+        FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id
+        WHERE a.project_id=${projectId} AND a.scope_type='project'`;
+      const peerPayload = Buffer.from("concurrent-peer-upload\n");
+      const editPayload = "lock-v2-after-concurrent-edit\n";
+      const [concurrentUpload, concurrentPatch, sameKeyConflict] = await Promise.all([
+        app.inject({
+          method: "POST",
+          url: `/projects/${projectId}/shared-assets`,
+          headers: { ...headers, "x-asset-key": "notes/lock-peer.md", "x-asset-content-type": "text/markdown" },
+          payload: peerPayload,
+        }),
+        app.inject({
+          method: "PATCH",
+          url: `/shared-assets/${lockAsset.id}`,
+          headers: { authorization: `Bearer ${token.plaintext}`, "content-type": "application/json" },
+          payload: { expected_version: 1, expected_metadata_etag: lockAsset.metadata_etag, content: editPayload, summary: "并发编辑摘要" },
+        }),
+        app.inject({
+          method: "POST",
+          url: `/projects/${projectId}/shared-assets`,
+          headers: { ...headers, "x-asset-key": "notes/lock-order.md", "x-asset-content-type": "text/markdown" },
+          payload: Buffer.from("duplicate-upload-same-key\n"),
+        }),
+      ]);
+      assert.equal(concurrentUpload.statusCode, 201, concurrentUpload.payload);
+      assert.equal(concurrentPatch.statusCode, 200, concurrentPatch.payload);
+      assert.equal(sameKeyConflict.statusCode, 409, sameKeyConflict.payload);
+      assert.equal(sameKeyConflict.json().error, "immutable_asset_key_exists");
+      const [lockAssetAfter] = await sql`SELECT current_version, labels_json FROM shared_assets WHERE id=${lockAsset.id}`;
+      assert.equal(Number(lockAssetAfter.current_version), 2);
+      assert.equal((lockAssetAfter.labels_json as Record<string, string>).summary, "并发编辑摘要");
+      assert.equal((await sql`SELECT count(*)::int AS count FROM shared_asset_versions WHERE asset_id=${lockAsset.id}`)[0].count, 2);
+      const [{ bytes: usageAfterRace }] = await sql`
+        SELECT COALESCE(sum(v.bytes),0)::bigint AS bytes
+        FROM shared_assets a JOIN shared_asset_versions v ON v.asset_id=a.id
+        WHERE a.project_id=${projectId} AND a.scope_type='project'`;
+      assert.equal(
+        Number(usageAfterRace) - Number(usageBeforeRace),
+        peerPayload.byteLength + Buffer.byteLength(editPayload, "utf8"),
+      );
+      assert.equal((await sql`SELECT count(*)::int AS count FROM audit_logs WHERE resource_id=${lockAsset.id} AND action='shared_asset.update'`)[0].count, 1);
     } finally {
       if (closeApp) await closeApp();
       if (endSql) await endSql();

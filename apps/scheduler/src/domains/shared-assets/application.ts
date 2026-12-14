@@ -320,6 +320,12 @@ export interface UpdateSharedAssetInput {
   }) => Promise<void>;
 }
 
+function sharedAssetQuotaScopeKey(input: { scopeType: unknown; projectId?: unknown; findingId?: unknown }): string {
+  if (input.scopeType === "platform") return "platform";
+  if (input.scopeType === "finding") return `finding:${String(input.findingId)}`;
+  return `project:${String(input.projectId)}`;
+}
+
 /** 人工在线编辑共享资产：内容变化时追加新版本（旧版本不可变），摘要或标签可独立更新并受独立 ETag 并发保护。 */
 export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<Record<string, unknown>> {
   const hasContent = typeof input.content === "string";
@@ -330,6 +336,19 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
   const store = bytes ? getSharedAssetBlobStore() : null;
 
   return sql.begin(async (tx) => {
+    // 统一锁序（与 createSharedAsset 一致）：先无锁读取不可变作用域并获取作用域配额咨询锁，再锁资产行，避免与并发上载互等死锁。
+    const [scopeRow] = await tx`
+      SELECT scope_type, project_id, finding_id
+      FROM shared_assets
+      WHERE id=${input.id}`;
+    if (!scopeRow) throw new Error("asset_not_found");
+    const quotaScopeKey = sharedAssetQuotaScopeKey({
+      scopeType: scopeRow.scope_type,
+      projectId: scopeRow.project_id,
+      findingId: scopeRow.finding_id,
+    });
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`shared-assets:${quotaScopeKey}`}, 0))`;
+
     const [existing] = await tx`
       SELECT a.*, v.id AS version_id, v.version, v.content_sha256, v.bytes, v.content_type, v.created_at AS version_created_at
       FROM shared_assets a
@@ -343,12 +362,6 @@ export async function updateSharedAsset(input: UpdateSharedAssetInput): Promise<
     if (currentEtag !== input.expectedMetadataEtag) throw new Error("asset_metadata_conflict");
 
     const before = { version: currentVersion, sha256: String(existing.content_sha256), metadata_etag: currentEtag };
-    const quotaScopeKey = existing.scope_type === "platform"
-      ? "platform"
-      : existing.scope_type === "finding"
-        ? `finding:${String(existing.finding_id)}`
-        : `project:${String(existing.project_id)}`;
-    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`shared-assets:${quotaScopeKey}`}, 0))`;
 
     const currentLabels = canonicalizeSharedAssetLabels(existing.labels_json);
     const nextLabels = input.labels ? { ...input.labels } : currentLabels;
@@ -447,6 +460,15 @@ export async function deleteSharedAsset(
   options?: DeleteSharedAssetOptions,
 ): Promise<{ deleted: true; mode: "deleted" | "archived"; id: string; reason: string | null }> {
   return sql.begin(async (tx) => {
+    const [scopeRow] = await tx`SELECT scope_type, project_id, finding_id FROM shared_assets WHERE id=${id}`;
+    if (!scopeRow) throw new Error("asset_not_found");
+    const quotaScopeKey = sharedAssetQuotaScopeKey({
+      scopeType: scopeRow.scope_type,
+      projectId: scopeRow.project_id,
+      findingId: scopeRow.finding_id,
+    });
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`shared-assets:${quotaScopeKey}`}, 0))`;
+
     const [existing] = await tx`SELECT id, status, logical_key, current_version FROM shared_assets WHERE id=${id} FOR UPDATE`;
     if (!existing) throw new Error("asset_not_found");
     const before = {
