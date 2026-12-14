@@ -474,6 +474,8 @@ function createSyntheticState() {
     broadcastPollCount: 0,
     failMessagesNext: false,
     failBroadcastsNext: false,
+    holdBroadcastOnce: false,
+    heldBroadcastResponder: null,
     baseNodes: makeInitialNodes(),
     baseEdges: makeInitialEdges(),
     deltaNodes: makeDeltaNodes(),
@@ -794,12 +796,19 @@ function startHarnessServer(state) {
         if (state.failBroadcastsNext) {
           return sendJson(res, 503, { error: "simulated broadcast ledger sync error" });
         }
-        return sendJson(res, 200, {
+        const snapshot = [...state.broadcasts];
+        const respond = () => sendJson(res, 200, {
           canvas_id: CANVAS_ID,
-          items: state.broadcasts,
-          total: state.broadcasts.length,
+          items: snapshot,
+          total: snapshot.length,
           truncated: false,
         });
+        if (state.holdBroadcastOnce) {
+          state.holdBroadcastOnce = false;
+          state.heldBroadcastResponder = respond;
+          return;
+        }
+        return respond();
       }
       if (apiPath === `/canvases/${CANVAS_ID}/facts` || apiPath === "/jobs" || apiPath === "/findings") {
         return sendJson(res, 200, emptyPage());
@@ -1588,6 +1597,156 @@ async function run() {
       { timeoutMs: 8000, label: "clicking cluster card expands safe folded siblings" },
     );
     console.log("[canvas-browser] Scenario 4 passed: truncated budget preserves critical/needs_human/shared branches outside clusters");
+
+    // -------------------------------------------------------------------------
+    // Scenario 5 (#1609 P2-6): Keyboard focus ownership, DOM focus sync on arrow
+    // navigation, non-hijacking in detail drawer / outer tabs, and rapid tab
+    // leave-and-return immediate refresh without stale overwrite.
+    // -------------------------------------------------------------------------
+    state.failMessagesNext = false;
+    state.failBroadcastsNext = false;
+    await cdp.send("Page.navigate", {
+      url: `${baseUrl}/projects/${PROJECT_ID}/tasks/${CANVAS_ID}?tab=canvas`,
+    });
+    await waitFor(
+      async () =>
+        cdp.evaluate(`Boolean(document.querySelector('.react-flow__node[data-id="node-root"]') && document.querySelector('.react-flow__node[data-id="node-hub"]'))`),
+      { timeoutMs: 12000, label: "Scenario 5 canvas nodes rendered" },
+    );
+
+    // 5a. Focus node-root and press ArrowRight -> actual DOM activeElement moves to node-hub.
+    await cdp.evaluate(`(() => {
+      const rootNode = document.querySelector('.react-flow__node[data-id="node-root"]');
+      rootNode.click();
+      rootNode.focus();
+      rootNode.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    })()`);
+    const focusedAfterArrow = await waitFor(
+      async () =>
+        cdp.evaluate(`(() => {
+          const active = document.activeElement;
+          const node = active?.closest?.('.react-flow__node');
+          return node?.getAttribute('data-id') === 'node-hub' ? 'node-hub' : null;
+        })()`),
+      { timeoutMs: 5000, label: "ArrowRight syncs real DOM focus to node-hub" },
+    );
+    assert.equal(focusedAfterArrow, "node-hub");
+
+    // 5b. Open detail drawer (aside) on node-fact-1, focus button inside drawer, press '/', '0', 'f',
+    //     ArrowLeft, and a defaultPrevented Escape -> drawer stays open, search does not open, viewport stays put.
+    await cdp.evaluate(`(() => {
+      const factNode = document.querySelector('.react-flow__node[data-id="node-fact-1"]');
+      factNode.click();
+    })()`);
+    await waitFor(
+      async () => cdp.evaluate(`Boolean(document.querySelector('aside.deepsonar-sidebar button'))`),
+      { timeoutMs: 5000, label: "detail drawer opened for node-fact-1" },
+    );
+    const drawerGuardResult = await cdp.evaluate(`(() => {
+      const drawer = document.querySelector('aside.deepsonar-sidebar');
+      const btn = drawer.querySelector('button');
+      const filterPanelBefore = Boolean(document.querySelector('.canvas-filter-panel'));
+      const viewportBefore = document.querySelector('.react-flow__viewport')?.style.transform || '';
+      btn.focus();
+      for (const key of ['/', '0', 'f', 'ArrowLeft']) {
+        btn.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      }
+      const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      esc.preventDefault();
+      btn.dispatchEvent(esc);
+      return {
+        drawerStillOpen: Boolean(document.querySelector('aside.deepsonar-sidebar')),
+        filterPanelBefore,
+        filterPanelAfter: Boolean(document.querySelector('.canvas-filter-panel')),
+        activeInsideDrawer: drawer.contains(document.activeElement),
+        viewportUnchanged: (document.querySelector('.react-flow__viewport')?.style.transform || '') === viewportBefore,
+      };
+    })()`);
+    assert.equal(drawerGuardResult.drawerStillOpen, true, "defaultPrevented Escape inside drawer must not close drawer");
+    assert.equal(drawerGuardResult.filterPanelAfter, drawerGuardResult.filterPanelBefore, "'/' inside drawer must not toggle filter search");
+    assert.equal(drawerGuardResult.activeInsideDrawer, true, "shortcuts inside drawer must keep focus inside drawer");
+    assert.equal(drawerGuardResult.viewportUnchanged, true, "'0'/'f'/Arrow inside drawer must not pan canvas");
+
+    // 5c. Focus outer workbench tab button and press '/', '0', 'f' -> must not hijack keys.
+    const outerTabResult = await cdp.evaluate(`(() => {
+      const tabBtn = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '总览');
+      if (!tabBtn) return { found: false };
+      const filterBefore = Boolean(document.querySelector('.canvas-filter-panel'));
+      tabBtn.focus();
+      for (const key of ['/', '0', 'f']) {
+        tabBtn.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      }
+      return {
+        found: true,
+        stillFocused: document.activeElement === tabBtn,
+        filterUnchanged: Boolean(document.querySelector('.canvas-filter-panel')) === filterBefore,
+      };
+    })()`);
+    assert.equal(outerTabResult.found, true);
+    assert.equal(outerTabResult.stillFocused, true, "'/' on outer tab button must not steal focus to canvas search");
+    assert.equal(outerTabResult.filterUnchanged, true);
+
+    // 5d. Rapidly leave canvas tab and return while an earlier broadcast request is held in flight:
+    //     returning must immediately refresh and display the newer broadcast, ignoring the late stale response.
+    state.holdBroadcastOnce = true;
+    state.heldBroadcastResponder = null;
+    await cdp.evaluate(`(() => {
+      const overviewTab = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '总览');
+      overviewTab?.click();
+    })()`);
+    await cdp.evaluate(`(() => {
+      const canvasTab = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').includes('研究地图'));
+      canvasTab?.click();
+    })()`);
+    await waitFor(
+      async () => (state.heldBroadcastResponder ? true : null),
+      { timeoutMs: 5000, label: "first reactivation broadcast request held in flight" },
+    );
+    const heldFirst = state.heldBroadcastResponder;
+    state.heldBroadcastResponder = null;
+    state.broadcasts = [
+      ...state.broadcasts,
+      {
+        id: "bc-rapid-latest",
+        canvas_id: CANVAS_ID,
+        source_job_id: "job-hub-1",
+        source_node_id: "node-hub",
+        source_role: "hub",
+        target_node_ids: ["node-intent"],
+        summary: "RAPID_SWITCH_LATEST_BROADCAST_1609",
+        created_at: "2026-11-30T12:00:59.000Z",
+      },
+    ];
+    // Quickly switch away and right back while heldFirst is still pending.
+    await cdp.evaluate(`(() => {
+      const overviewTab = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '总览');
+      overviewTab?.click();
+    })()`);
+    await cdp.evaluate(`(() => {
+      const canvasTab = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').includes('研究地图'));
+      canvasTab?.click();
+    })()`);
+    await waitFor(
+      async () =>
+        cdp.evaluate(`(() => {
+          const toggle = Array.from(document.querySelectorAll('.canvas-ledger-stack button')).find((b) => (b.textContent || '').includes('广播'));
+          return toggle && (toggle.textContent || '').includes(String(${state.broadcasts.length})) ? toggle.textContent : null;
+        })()`),
+      { timeoutMs: 5000, label: "rapid reactivation immediately fetched updated broadcast count" },
+    );
+    // Release the older stale response afterwards; latest count must remain intact.
+    heldFirst();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const broadcastToggleAfterStale = await cdp.evaluate(`(() => {
+      const toggle = Array.from(document.querySelectorAll('.canvas-ledger-stack button')).find((b) => (b.textContent || '').includes('广播'));
+      return toggle?.textContent || '';
+    })()`);
+    assert.match(
+      broadcastToggleAfterStale,
+      new RegExp(String(state.broadcasts.length)),
+      `stale broadcast response must not regress count: ${broadcastToggleAfterStale}`,
+    );
+    console.log("[canvas-browser] Scenario 5 passed: DOM focus sync, drawer/outer shortcut isolation, and rapid tab-return refresh verified");
   } finally {
     await browser.close();
     await new Promise((resolve) => server.close(resolve));

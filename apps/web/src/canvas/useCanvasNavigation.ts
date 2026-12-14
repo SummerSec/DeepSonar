@@ -14,8 +14,24 @@ import {
 import type { AnchorViewportRequest, FlyToNodeRequest } from "./CanvasViewportController";
 import { useCanvasKeyboardNav } from "./useCanvasKeyboardNav";
 
+export function focusCanvasNodeElement(
+  canvasRoot: HTMLElement | null | undefined,
+  nodeId: string,
+): boolean {
+  if (!canvasRoot) return false;
+  const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(nodeId)
+    : nodeId.replace(/["\\]/g, "\\$&");
+  const target = canvasRoot.querySelector<HTMLElement>(`.react-flow__node[data-id="${escaped}"]`);
+  if (!target) return false;
+  if (target.tabIndex < 0) target.tabIndex = 0;
+  target.focus({ preventScroll: true });
+  return true;
+}
+
 export function useCanvasNavigation({
   active,
+  canvasRootRef,
   data,
   visibleNodes,
   visibleEdges,
@@ -44,6 +60,7 @@ export function useCanvasNavigation({
   onResetHighlight,
 }: {
   active: boolean;
+  canvasRootRef?: RefObject<HTMLDivElement | null>;
   data: CanvasData | null;
   visibleNodes: readonly Node[];
   visibleEdges: readonly Edge[];
@@ -315,7 +332,8 @@ export function useCanvasNavigation({
     clearSelected();
     setNavFocusId(null);
     onResetHighlight();
-  }, [clearSelected, onResetHighlight]);
+    canvasRootRef?.current?.focus({ preventScroll: true });
+  }, [canvasRootRef, clearSelected, onResetHighlight]);
 
   const onClickBreadcrumb = useCallback((nodeId: string) => {
     openCanvasNode(nodeId, true);
@@ -366,10 +384,17 @@ export function useCanvasNavigation({
   const onNavigateNode = useCallback((targetId: string) => {
     setNavFocusId(targetId);
     requestFlyTo(targetId);
-  }, [requestFlyTo]);
+    // 同步实际键盘与辅助技术 DOM 焦点至目标节点，离开原节点子控件 (#1601 / #1609)。
+    if (!focusCanvasNodeElement(canvasRootRef?.current, targetId) && typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        focusCanvasNodeElement(canvasRootRef?.current, targetId);
+      });
+    }
+  }, [canvasRootRef, requestFlyTo]);
 
   useCanvasKeyboardNav({
     active,
+    canvasRootRef,
     currentNodeId: activeFocusNodeId,
     visibleNodes,
     visibleEdges,
