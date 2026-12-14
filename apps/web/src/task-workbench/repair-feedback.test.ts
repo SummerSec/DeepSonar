@@ -60,6 +60,14 @@ test("generic failures stay permanent and do not offer unconditional retry", () 
 test("settled effects aggregate by kind and unknown effects keep per-kind copy", () => {
   assert.equal(describeUnknownEffect("provision"), "沙箱创建结果未确认，可能残留沙箱，请谨慎确认后再重试");
   assert.equal(describeUnknownEffect("agent_run"), "进程可能已产生影响，请人工判断");
+  assert.equal(
+    describeUnknownEffect("gateway_model_request", { usageAwaitingVerification: true }),
+    "模型请求完整用量尚未核实，不阻塞业务完成；原账本保持 unknown 且不得重放",
+  );
+  assert.equal(
+    describeUnknownEffect("gateway_model_request", { usageAwaitingVerification: false }),
+    "模型请求结果未确认，请核对网关账本与效果记录，不得自动重放",
+  );
   assert.deepEqual(aggregateSettledEffects([
     { effect_kind: "provision", status: "settled" },
     ...Array.from({ length: 46 }, () => ({ effect_kind: "gateway_model_request", status: "settled" })),
