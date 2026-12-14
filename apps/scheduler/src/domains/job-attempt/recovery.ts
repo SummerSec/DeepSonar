@@ -343,9 +343,11 @@ export async function validateCompletionRecoveryDecision(db: typeof sql, hub: Jo
         AND COALESCE(j.execution_deadline_at,j.started_at+j.timeout_sec*interval '1 second')>clock_timestamp()
         AND EXISTS (SELECT 1 FROM job_attempts a WHERE a.job_id=j.id AND a.status='active' AND NOT a.cancel_requested)))
     AND NOT EXISTS (SELECT 1 FROM job_attempt_effects e JOIN jobs owner ON owner.id=e.job_id
+      LEFT JOIN job_usage_ledger l ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id
+        AND l.job_id=e.job_id AND l.project_id=owner.project_id
       WHERE owner.canvas_id=j.canvas_id AND owner.project_id=j.project_id
       AND NOT (e.job_id=${grant.target_job_id} AND e.attempt_id=${grant.target_attempt_id})
-      AND (e.status='unknown' OR (e.status='effect_pending' AND NOT
+      AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}) OR (e.status='effect_pending' AND NOT
         (owner.status='running' AND e.effect_kind IN ('agent_run','agent_resume') AND EXISTS (
           SELECT 1 FROM job_attempts active WHERE active.id=e.attempt_id AND active.job_id=e.job_id
           AND active.status='active' AND NOT active.cancel_requested)))))`;
