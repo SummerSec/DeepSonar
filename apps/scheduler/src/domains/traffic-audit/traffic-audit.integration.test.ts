@@ -687,7 +687,7 @@ if (!testDatabaseUrl) {
       assert.equal(badSort.json().error_code, "INVALID_SORT_DIR");
 
       // #1609: >500 synthetic records in real PostgreSQL — post-filter search window must stay identical across sort_dir flips.
-      const bulkCanvasId = `canvas-bulk-window-${Date.now()}`;
+      const bulkCanvasId = randomUUID();
       await sql`
         INSERT INTO canvases (id, project_id, title)
         VALUES (${bulkCanvasId}, ${projectB}, 'Bulk Window Canvas')`;
@@ -696,8 +696,8 @@ if (!testDatabaseUrl) {
         VALUES (${projectB}, ${bulkCanvasId}, 'audit', 'running', ${sql.json({ name: "audit", role_kind: "role", network_policy: { allow_egress: true } })})
         RETURNING id`;
       const [bulkAttempt] = await sql`
-        INSERT INTO job_attempts (job_id, attempt_no, status)
-        VALUES (${bulkJob.id}, 1, 'running')
+        INSERT INTO job_attempts (job_id, attempt_no, status, phase)
+        VALUES (${bulkJob.id}, 1, 'active', 'agent.ready')
         RETURNING id`;
       const bulkBase = Date.parse("2026-12-10T00:00:00.000Z");
       const bulkRows = Array.from({ length: 520 }, (_, i) => {
@@ -720,7 +720,7 @@ if (!testDatabaseUrl) {
           target_port: 443,
           path_query: seq === 3 ? "/bulk-old-only" : seq === 515 || seq === 518 ? `/bulk-new-only/${seq}` : `/bulk/${seq}`,
           status_code: 200,
-          path_evidence_json: {
+          path_evidence_json: sql.json({
             target_host: "bulk.internal",
             target_port: 443,
             dns_candidates: [],
@@ -735,8 +735,8 @@ if (!testDatabaseUrl) {
               observed_target_ip: "observed",
               observed_egress_ip: "observed",
             },
-          },
-          summary_json: {},
+          }),
+          summary_json: sql.json({}),
           blob_bytes: 0,
           expires_at: new Date(bulkBase + 86_400_000 * 30).toISOString(),
           observed_at: new Date(bulkBase + seq * 1000).toISOString(),
@@ -781,6 +781,10 @@ if (!testDatabaseUrl) {
       assert.equal(bulkOldAsc.json().search_window.truncated, true);
       assert.equal(bulkOldDesc.json().capture_state, "observed");
       assert.equal(bulkOldAsc.json().capture_state, "observed");
+      await sql`DELETE FROM traffic_evidence_records WHERE canvas_id = ${bulkCanvasId}`;
+      await sql`DELETE FROM job_attempts WHERE id = ${bulkAttempt.id}`;
+      await sql`DELETE FROM jobs WHERE id = ${bulkJob.id}`;
+      await sql`DELETE FROM canvases WHERE id = ${bulkCanvasId}`;
 
       // Closing the Attempt finalizes session and revokes the short-lived token
       await closeTrafficAuditAttempt(jobA1, phase2Att);
