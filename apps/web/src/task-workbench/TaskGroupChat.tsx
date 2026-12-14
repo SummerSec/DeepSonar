@@ -31,10 +31,14 @@ import { useHumanMessageRequest } from "../use-human-message-request";
 import {
   buildGroupChatMembers,
   buildGroupChatTimeline,
+  describeHubResumeHint,
   filterGroupChatTimeline,
+  formatHubResumeFeedback,
   parseGroupChatMention,
+  resolveHubMessageTarget,
   type GroupChatFilter,
   type GroupChatMember,
+  type HubWakeSelectionMode,
 } from "./task-group-chat-model";
 import { ArchivedMemberChat, GroupTimelineCard } from "./TaskGroupChatViews";
 
@@ -118,6 +122,8 @@ export function TaskGroupChat({
 
   // 群聊输入状态
   const [draft, setDraft] = useState("");
+  const [groupHubMode, setGroupHubMode] = useState<HubWakeSelectionMode>("fresh");
+  const [resumeHubJobId, setResumeHubJobId] = useState<string | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "info" | "ok" | "error"; text: string } | null>(null);
@@ -148,6 +154,12 @@ export function TaskGroupChat({
 
   const members = useMemo(() => buildGroupChatMembers(jobs, nodes), [jobs, nodes]);
   const hubMembers = useMemo(() => members.filter((m) => m.isHub), [members]);
+  const hasActiveHub = useMemo(() => hubMembers.some((m) => m.active), [hubMembers]);
+  const endedHubs = useMemo(() => hubMembers.filter((m) => !m.active), [hubMembers]);
+  const selectedResumeHub = useMemo(
+    () => endedHubs.find((m) => m.jobId === resumeHubJobId) ?? endedHubs[0] ?? null,
+    [endedHubs, resumeHubJobId],
+  );
   const activeWorkers = useMemo(() => members.filter((m) => !m.isHub && m.active), [members]);
   const endedWorkers = useMemo(() => members.filter((m) => !m.isHub && !m.active), [members]);
   const selectedMember = useMemo(
@@ -177,10 +189,16 @@ export function TaskGroupChat({
 
   const resolvedTarget: CreateCanvasHumanMessage["target"] | null = useMemo(() => {
     if (mention.error || !mention.target) return null;
-    if (mention.target.kind === "hub") return { kind: "hub" };
+    if (mention.target.kind === "hub") {
+      return resolveHubMessageTarget({
+        hasActiveHub,
+        mode: groupHubMode,
+        resumeFromJobId: selectedResumeHub?.jobId ?? null,
+      });
+    }
     if (mention.target.kind === "job") return { kind: "job", node_id: mention.target.node_id };
     return boundRequest.target;
-  }, [boundRequest.target, mention.error, mention.target]);
+  }, [boundRequest.target, groupHubMode, hasActiveHub, mention.error, mention.target, selectedResumeHub?.jobId]);
 
   const canSendGroup = Boolean(
     projectId && resolvedTarget && mention.body.length >= 1 && mention.body.length <= HUMAN_MESSAGE_MAX_LENGTH && !busy,
@@ -264,15 +282,17 @@ export function TaskGroupChat({
         || (resolvedTarget.kind === "hub" && hubMembers.some((member) => ACTIVE_ATTEMPT_JOB_STATUSES.has(member.status)))
         || (resolvedTarget.kind === "job" && members.some((member) => member.nodeId === resolvedTarget.node_id && ACTIVE_ATTEMPT_JOB_STATUSES.has(member.status))),
       );
+      const baseFeedback = formatHumanMessageSubmitFeedback({
+        targetKind: resolvedTarget.kind,
+        targetLabel: mention.mentionToken ?? "目标成员",
+        status: normalizedStatus,
+        canvasPaused: Boolean(created.canvas_paused || executionPaused),
+        hasActiveAttempt: targetJobHasActiveAttempt,
+      });
+      const resumeFeedback = formatHubResumeFeedback(created.hub_resume);
       setFeedback({
         tone: "ok",
-        text: formatHumanMessageSubmitFeedback({
-          targetKind: resolvedTarget.kind,
-          targetLabel: mention.mentionToken ?? "目标成员",
-          status: normalizedStatus,
-          canvasPaused: Boolean(created.canvas_paused || executionPaused),
-          hasActiveAttempt: targetJobHasActiveAttempt,
-        }),
+        text: resumeFeedback ? `${baseFeedback}${resumeFeedback}` : baseFeedback,
       });
       onMessageCreated?.();
       void refreshFeed();
@@ -604,6 +624,60 @@ export function TaskGroupChat({
                 ))}
               </div>
 
+              {mention.target?.kind === "hub" && !hasActiveHub && endedHubs.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px]" role="group" aria-label="群聊 Hub 唤醒方式">
+                  <span className="text-[var(--muted)]">Hub 唤醒：</span>
+                  <button
+                    type="button"
+                    aria-pressed={groupHubMode === "fresh"}
+                    onClick={() => setGroupHubMode("fresh")}
+                    className={`rounded-full px-2 py-0.5 transition-colors ${
+                      groupHubMode === "fresh"
+                        ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
+                        : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    新开干净 Hub
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={groupHubMode === "resume"}
+                    onClick={() => {
+                      setGroupHubMode("resume");
+                      if (!resumeHubJobId && endedHubs[0]) setResumeHubJobId(endedHubs[0].jobId);
+                    }}
+                    className={`rounded-full px-2 py-0.5 transition-colors ${
+                      groupHubMode === "resume"
+                        ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
+                        : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    续接旧 Hub
+                  </button>
+                  {groupHubMode === "resume" && endedHubs.slice(0, 5).map((hub) => {
+                    const picked = selectedResumeHub?.jobId === hub.jobId;
+                    return (
+                      <button
+                        key={hub.jobId}
+                        type="button"
+                        aria-pressed={picked}
+                        onClick={() => setResumeHubJobId(hub.jobId)}
+                        className={`rounded-md border px-1.5 py-0.5 transition-colors ${
+                          picked
+                            ? "border-[var(--accent)] text-[var(--text)]"
+                            : "border-[var(--line)] text-[var(--muted)] hover:text-[var(--text)]"
+                        }`}
+                      >
+                        Hub {hub.jobId.slice(0, 8)}{hub.cli ? ` · ${hub.cli}` : ""}
+                      </button>
+                    );
+                  })}
+                  {groupHubMode === "resume" && selectedResumeHub && (
+                    <span className="w-full text-[var(--muted)]">{describeHubResumeHint(selectedResumeHub.cli)}</span>
+                  )}
+                </div>
+              )}
+
               {waitingRequestJobId && (
                 <div className="ds-pi-composer-request">
                   <span className="font-mono text-[10px] uppercase text-amber-400">绑定人工请求</span>
@@ -698,9 +772,13 @@ export function TaskGroupChat({
                   {mention.error
                     ? <span className="text-red-400">{mention.error}</span>
                     : mention.target?.kind === "hub"
-                      ? executionPaused
-                        ? "路由：Hub（当前任务已暂停；消息先入队，点击顶栏「开始」后唤醒执行）"
-                        : "路由：Hub（无活跃 Hub 时自动唤醒）"
+                      ? `${
+                          hasActiveHub
+                            ? "路由：当前活跃 Hub"
+                            : groupHubMode === "resume" && selectedResumeHub
+                              ? `路由：续接旧 Hub（${selectedResumeHub.jobId.slice(0, 8)}）`
+                              : "路由：新开干净 Hub"
+                        }${executionPaused ? "（当前任务已暂停；消息先保存至账本）" : ""}`
                       : mention.member
                         ? `路由：定向注入 @${mention.member.handle}（${STATUS_LABEL[mention.member.status] ?? mention.member.status}）`
                         : "路由：Hub"}

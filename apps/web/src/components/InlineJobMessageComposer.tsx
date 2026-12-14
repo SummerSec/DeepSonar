@@ -12,6 +12,12 @@ import {
 } from "../human-messages";
 import { useHumanMessageRequest } from "../use-human-message-request";
 import { ActionButton } from "./interactions/ActionPrimitives";
+import {
+  describeHubResumeHint,
+  formatHubResumeFeedback,
+  resolveHubMessageTarget,
+  type HubWakeSelectionMode,
+} from "../task-workbench/task-group-chat-model";
 
 const MAX_ATTACHMENTS = 20;
 
@@ -21,6 +27,7 @@ export interface InlineJobMessageComposerProps {
   jobId: string;
   jobType?: string | null;
   jobStatus?: string | null;
+  agentCli?: string | null;
   targetNodeId?: string | null;
   targetLabel?: string;
   /** 允许对 Hub 即使在终态也直接发消息（后端自动唤醒新 Hub）。 */
@@ -42,6 +49,7 @@ export function InlineJobMessageComposer({
   jobId,
   jobType,
   jobStatus,
+  agentCli,
   targetNodeId,
   targetLabel,
   allowWakeHub = false,
@@ -57,6 +65,7 @@ export function InlineJobMessageComposer({
   }, []);
 
   const [resolvedNodeId, setResolvedNodeId] = useState<string | null>(targetNodeId ?? null);
+  const [hubWakeMode, setHubWakeMode] = useState<HubWakeSelectionMode>("resume");
   const [body, setBody] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
@@ -65,9 +74,11 @@ export function InlineJobMessageComposer({
   const isHub = jobType === "hub_reason";
   const isWaitingHuman = jobStatus === "waiting_human";
   const isActive = Boolean(jobStatus && HUMAN_MESSAGE_ACTIVE_STATUSES.has(jobStatus));
+  const showArchivedHubModeSwitch = isHub && !isActive && allowWakeHub;
 
   useEffect(() => {
     setResolvedNodeId(targetNodeId ?? null);
+    setHubWakeMode("resume");
   }, [targetNodeId, jobId]);
 
   useEffect(() => {
@@ -87,10 +98,13 @@ export function InlineJobMessageComposer({
   const target: CreateCanvasHumanMessage["target"] | null = useMemo(() => {
     if (!canvasId || !projectId) return null;
     if (isWaitingHuman) return request.target;
-    if (isHub && (isActive || allowWakeHub)) return { kind: "hub" };
+    if (isHub && isActive) return { kind: "hub" };
+    if (isHub && allowWakeHub) {
+      return resolveHubMessageTarget({ hasActiveHub: false, mode: hubWakeMode, resumeFromJobId: jobId });
+    }
     if (isActive && resolvedNodeId) return { kind: "job", node_id: resolvedNodeId };
     return null;
-  }, [allowWakeHub, canvasId, isActive, isHub, isWaitingHuman, projectId, request.target, resolvedNodeId]);
+  }, [allowWakeHub, canvasId, hubWakeMode, isActive, isHub, isWaitingHuman, jobId, projectId, request.target, resolvedNodeId]);
 
   const trimmed = body.trim();
   const canSubmit = Boolean(
@@ -157,15 +171,17 @@ export function InlineJobMessageComposer({
       };
       setBody("");
       setFiles([]);
+      const baseFeedback = formatHumanMessageSubmitFeedback({
+        targetKind: isWaitingHuman ? "request" : target.kind,
+        targetLabel: displayTarget,
+        status: normalized.status,
+        canvasPaused: Boolean(created.canvas_paused),
+        hasActiveAttempt: Boolean(jobStatus && ACTIVE_ATTEMPT_JOB_STATUSES.has(jobStatus)),
+      });
+      const resumeFeedback = formatHubResumeFeedback(normalized.hub_resume);
       setFeedback({
         tone: "ok",
-        text: formatHumanMessageSubmitFeedback({
-          targetKind: isWaitingHuman ? "request" : target.kind,
-          targetLabel: displayTarget,
-          status: normalized.status,
-          canvasPaused: Boolean(created.canvas_paused),
-          hasActiveAttempt: Boolean(jobStatus && ACTIVE_ATTEMPT_JOB_STATUSES.has(jobStatus)),
-        }),
+        text: resumeFeedback ? `${baseFeedback}${resumeFeedback}` : baseFeedback,
       });
       onSent?.(normalized);
     } catch (cause) {
@@ -213,6 +229,41 @@ export function InlineJobMessageComposer({
               重试
             </button>
           )}
+        </div>
+      )}
+
+      {showArchivedHubModeSwitch && (
+        <div className="mb-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px]" role="group" aria-label="终态 Hub 唤醒模式">
+          <span className="text-[var(--muted)]">唤醒方式：</span>
+          <button
+            type="button"
+            aria-pressed={hubWakeMode === "resume"}
+            onClick={() => setHubWakeMode("resume")}
+            className={`rounded-full px-2 py-0.5 transition-colors ${
+              hubWakeMode === "resume"
+                ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
+                : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+            }`}
+          >
+            续接此 Hub（{jobId.slice(0, 8)}）
+          </button>
+          <button
+            type="button"
+            aria-pressed={hubWakeMode === "fresh"}
+            onClick={() => setHubWakeMode("fresh")}
+            className={`rounded-full px-2 py-0.5 transition-colors ${
+              hubWakeMode === "fresh"
+                ? "bg-white/[.12] text-[var(--text)] ring-1 ring-[var(--line-strong)]"
+                : "text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+            }`}
+          >
+            新开干净 Hub
+          </button>
+          <span className="w-full text-[var(--muted)]">
+            {hubWakeMode === "resume"
+              ? describeHubResumeHint(agentCli)
+              : "新开干净 Hub：基于当前最新画布状态重起一轮，不携带此历史 Hub 对话包袱。"}
+          </span>
         </div>
       )}
 

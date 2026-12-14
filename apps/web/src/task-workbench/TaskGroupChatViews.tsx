@@ -106,8 +106,9 @@ export function ArchivedMemberChat({
               jobId={member.jobId}
               jobType={member.jobType}
               jobStatus={member.status}
+              agentCli={member.cli}
               targetNodeId={member.nodeId}
-              targetLabel={member.isHub ? "Hub（将自动唤醒新会话）" : `@${member.handle}`}
+              targetLabel={member.isHub ? "Hub（可续接此轮或新开会话）" : `@${member.handle}`}
               allowWakeHub={member.isHub}
               onHandoffToHub={!member.isHub && onHandoffToHub ? () => onHandoffToHub(member) : undefined}
               onSent={onSent}
