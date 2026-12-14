@@ -31,10 +31,11 @@ if (!testDatabaseUrl) {
       process.env.AGENT_MODE = "fake";
       process.env.DEEPSONAR_AUTH_REQUIRED = "false";
 
-      const [{ sql, migrate }, research, verifyModule, { default: Fastify }, { default: websocket }, { registerRoutes }] = await Promise.all([
+      const [{ sql, migrate }, research, verifyModule, reportModule, { default: Fastify }, { default: websocket }, { registerRoutes }] = await Promise.all([
         import("../../db.js"),
         import("./application.js"),
         import("../../verify.js"),
+        import("../../report.js"),
         import("fastify"),
         import("@fastify/websocket"),
         import("../../routes.js"),
@@ -276,6 +277,243 @@ if (!testDatabaseUrl) {
           || /check constraint/i.test(String(row.error))),
         "failed run ledger should still record after savepoint rollback",
       );
+
+      // #1609 P2-9：独立隔离项目合成夹具验证历史单成员组、跨任务新候选、相似但不同候选、
+      // 成员与汇总口径（total / distinct_by_fingerprint / distinct_by_cluster），并确认常规报告重跑不改写历史。
+      const p29ProjectId = randomUUID();
+      const canvasHist1 = randomUUID();
+      const canvasHist2 = randomUUID();
+      const canvasNew = randomUUID();
+      const jobHist1 = randomUUID();
+      const jobHist2 = randomUUID();
+      const jobNew = randomUUID();
+      const histAId = randomUUID();
+      const histBId = randomUUID();
+      const clusterHistAId = randomUUID();
+      const clusterHistBId = randomUUID();
+      const newCrossDupId = randomUUID();
+      const newSimilarDiffId = randomUUID();
+      const newSameFileDiffId = randomUUID();
+
+      await sql`INSERT INTO projects (id, name) VALUES (${p29ProjectId}, 'research-history-p29')`;
+      await sql`
+        INSERT INTO canvases (id, project_id, title, target_json) VALUES
+          (${canvasHist1}, ${p29ProjectId}, 'historical task 1', ${sql.json({ network_policy: { allow_egress: false } })}),
+          (${canvasHist2}, ${p29ProjectId}, 'historical task 2', ${sql.json({ network_policy: { allow_egress: false } })}),
+          (${canvasNew}, ${p29ProjectId}, 'new cross-task audit', ${sql.json({ network_policy: { allow_egress: false } })})`;
+      await sql`
+        INSERT INTO canvas_nodes (canvas_id, node_type, title, status, body_json) VALUES
+          (${canvasHist1}, 'root', 'root', 'analysis_complete', ${sql.json({})}),
+          (${canvasHist2}, 'root', 'root', 'analysis_complete', ${sql.json({})}),
+          (${canvasNew}, 'root', 'root', 'analysis_complete', ${sql.json({})})`;
+      await sql`
+        INSERT INTO jobs (id, project_id, canvas_id, type, status, payload_json, agent_snapshot_json) VALUES
+          (${jobHist1}, ${p29ProjectId}, ${canvasHist1}, 'audit', 'succeeded', ${sql.json({})}, ${sql.json({})}),
+          (${jobHist2}, ${p29ProjectId}, ${canvasHist2}, 'audit', 'succeeded', ${sql.json({})}, ${sql.json({})}),
+          (${jobNew}, ${p29ProjectId}, ${canvasNew}, 'audit', 'succeeded', ${sql.json({})}, ${sql.json({})})`;
+      await sql`
+        INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity, location, summary, category, verify_status, created_at) VALUES
+          (${histAId}, ${p29ProjectId}, ${jobHist1}, 'fp-p29-hist-a', 'SQL injection in login handler',
+            'high', 'src/auth/login.ts:42', 'login handler concatenates username input into sql query', 'injection', 'confirmed', ${"2026-09-01T00:00:00.000Z"}),
+          (${histBId}, ${p29ProjectId}, ${jobHist2}, 'fp-p29-hist-b', 'SQL injection in login query',
+            'medium', 'src/auth/login.ts:42', 'login handler concatenates username input directly', 'injection', 'confirmed', ${"2026-09-02T00:00:00.000Z"})`;
+      await sql`
+        INSERT INTO finding_verification_rounds (finding_id, attempt, status, final_outcome, finished_at) VALUES
+          (${histAId}, 1, 'confirmed', 'confirmed', now()),
+          (${histBId}, 1, 'confirmed', 'confirmed', now())`;
+      // 模拟历史阶段各自已成组的两个相似单成员组（不得被后续增量或常规报告重跑默认合并/改写）。
+      await sql`
+        INSERT INTO finding_dedupe_clusters (id, project_id, canvas_id, canonical_finding_id) VALUES
+          (${clusterHistAId}, ${p29ProjectId}, ${canvasHist1}, ${histAId}),
+          (${clusterHistBId}, ${p29ProjectId}, ${canvasHist2}, ${histBId})`;
+      await sql`
+        INSERT INTO finding_research (finding_id, project_id, canvas_id, dedupe_cluster_id, canonical_finding_id, is_canonical, dedupe_reason) VALUES
+          (${histAId}, ${p29ProjectId}, ${canvasHist1}, ${clusterHistAId}, ${histAId}, true, 'historical singleton A'),
+          (${histBId}, ${p29ProjectId}, ${canvasHist2}, ${clusterHistBId}, ${histBId}, true, 'historical singleton B')`;
+
+      // 1) 无新候选时：dedupe 返回 noop；真实常规报告派发入口 maybeDispatchReport 仅重排锚点，绝不合并或改写历史单成员组。
+      const noopDedupe = await research.runFindingResearch(sql, {
+        canvasId: canvasHist1,
+        projectId: p29ProjectId,
+        kind: "dedupe",
+      });
+      assert.equal(noopDedupe.status, "noop");
+      assert.equal(noopDedupe.processed, 0);
+      assert.equal(noopDedupe.runIds.length, 0);
+
+      const reportRerun1 = await sql.begin((tx) =>
+        reportModule.maybeDispatchReport(tx as unknown as typeof sql, canvasHist1),
+      );
+      assert.notEqual(reportRerun1.bounced, true, "已收敛画布常规报告重跑不应被 verify gate 回弹");
+      assert.notEqual(reportRerun1.reason, "findings_not_converged");
+      const rerun1Runs = await sql`
+        SELECT kind, status, input_json, result_json
+        FROM finding_research_runs
+        WHERE canvas_id = ${canvasHist1} AND kind = 'pipeline'
+        ORDER BY created_at DESC`;
+      assert.ok(rerun1Runs.length >= 1, "常规报告重跑应通过 report 路径执行一次 pipeline best-effort 运行");
+      assert.equal(rerun1Runs[0]?.status, "succeeded");
+      assert.deepEqual((rerun1Runs[0]?.input_json as { candidate_ids?: string[] })?.candidate_ids ?? [], []);
+      assert.deepEqual((rerun1Runs[0]?.result_json as { processed_ids?: string[] })?.processed_ids ?? [], []);
+
+      const histAfterReportRerun = await sql`
+        SELECT finding_id, dedupe_cluster_id, canonical_finding_id, is_canonical, dedupe_reason
+        FROM finding_research
+        WHERE project_id = ${p29ProjectId}
+        ORDER BY finding_id`;
+      const histMap1 = Object.fromEntries(histAfterReportRerun.map((row) => [String(row.finding_id), row]));
+      assert.equal(histMap1[histAId]?.dedupe_cluster_id, clusterHistAId);
+      assert.equal(histMap1[histAId]?.canonical_finding_id, histAId);
+      assert.equal(histMap1[histAId]?.is_canonical, true);
+      assert.equal(histMap1[histAId]?.dedupe_reason, "historical singleton A");
+      assert.equal(histMap1[histBId]?.dedupe_cluster_id, clusterHistBId);
+      assert.equal(histMap1[histBId]?.canonical_finding_id, histBId);
+      assert.equal(histMap1[histBId]?.is_canonical, true);
+      assert.equal(histMap1[histBId]?.dedupe_reason, "historical singleton B");
+
+      const summaryBeforeNew = await app.inject({
+        method: "GET",
+        url: `/projects/${p29ProjectId}/findings/summary`,
+      });
+      assert.equal(summaryBeforeNew.statusCode, 200);
+      const summaryBeforeBody = summaryBeforeNew.json() as {
+        total: number;
+        project_total: number;
+        distinct_by_fingerprint: number;
+        distinct_by_cluster: number;
+      };
+      assert.equal(summaryBeforeBody.total, 2);
+      assert.equal(summaryBeforeBody.project_total, 2);
+      assert.equal(summaryBeforeBody.distinct_by_fingerprint, 2);
+      assert.equal(summaryBeforeBody.distinct_by_cluster, 2);
+
+      // 2) 写入跨任务新重复候选 + 同文件部分重词但不同根因候选 + 同文件零文本交集候选，执行增量 pipeline。
+      await sql`
+        INSERT INTO findings (id, project_id, job_id, fingerprint, title, severity, location, summary, category, verify_status, created_at) VALUES
+          (${newCrossDupId}, ${p29ProjectId}, ${jobNew}, 'fp-p29-new-dup', 'SQL injection in login handler (repeat scan)',
+            'high', 'src/auth/login.ts:42', 'login handler concatenates username input into sql query', 'injection', 'confirmed', ${"2026-09-12T00:00:00.000Z"}),
+          (${newSimilarDiffId}, ${p29ProjectId}, ${jobNew}, 'fp-p29-sim-diff', 'Login password reset lacks brute-force rate limit',
+            'medium', 'src/auth/login.ts:185', 'password reset handler allows unlimited attempts without lockout', 'auth', 'confirmed', ${"2026-09-12T00:01:00.000Z"}),
+          (${newSameFileDiffId}, ${p29ProjectId}, ${jobNew}, 'fp-p29-samefile-diff', 'Predictable CSRF nonce in cookie store',
+            'low', 'src/auth/login.ts:42', 'static seed reused across sessions', 'injection', 'confirmed', ${"2026-09-12T00:02:00.000Z"})`;
+      await sql`
+        INSERT INTO finding_verification_rounds (finding_id, attempt, status, final_outcome, finished_at) VALUES
+          (${newCrossDupId}, 1, 'confirmed', 'confirmed', now()),
+          (${newSimilarDiffId}, 1, 'confirmed', 'confirmed', now()),
+          (${newSameFileDiffId}, 1, 'confirmed', 'confirmed', now())`;
+
+      const incRun = await research.runFindingResearch(sql, {
+        canvasId: canvasNew,
+        projectId: p29ProjectId,
+        kind: "pipeline",
+      });
+      assert.equal(incRun.status, "succeeded");
+      assert.equal(incRun.processed, 3);
+      assert.equal(incRun.remaining, 0);
+
+      const allP29Rows = await sql`
+        SELECT finding_id, dedupe_cluster_id, canonical_finding_id, is_canonical, dedupe_reason
+        FROM finding_research
+        WHERE project_id = ${p29ProjectId}`;
+      const p29Map = Object.fromEntries(allP29Rows.map((row) => [String(row.finding_id), row]));
+      // 两个历史单成员组保持原样不改写
+      assert.equal(p29Map[histAId]?.dedupe_cluster_id, clusterHistAId);
+      assert.equal(p29Map[histAId]?.is_canonical, true);
+      assert.equal(p29Map[histAId]?.dedupe_reason, "historical singleton A");
+      assert.equal(p29Map[histBId]?.dedupe_cluster_id, clusterHistBId);
+      assert.equal(p29Map[histBId]?.is_canonical, true);
+      assert.equal(p29Map[histBId]?.dedupe_reason, "historical singleton B");
+      // 跨任务新重复候选并入 histA 的既有组
+      assert.equal(p29Map[newCrossDupId]?.dedupe_cluster_id, clusterHistAId);
+      assert.equal(p29Map[newCrossDupId]?.canonical_finding_id, histAId);
+      assert.equal(p29Map[newCrossDupId]?.is_canonical, false);
+      // 两条相似但不同候选各自形成独立 canonical 组
+      const clusterSimDiffId = String(p29Map[newSimilarDiffId]?.dedupe_cluster_id ?? "");
+      const clusterSameFileDiffId = String(p29Map[newSameFileDiffId]?.dedupe_cluster_id ?? "");
+      assert.equal(p29Map[newSimilarDiffId]?.is_canonical, true);
+      assert.equal(p29Map[newSimilarDiffId]?.canonical_finding_id, newSimilarDiffId);
+      assert.notEqual(clusterSimDiffId, clusterHistAId);
+      assert.notEqual(clusterSimDiffId, clusterHistBId);
+      assert.equal(p29Map[newSameFileDiffId]?.is_canonical, true);
+      assert.equal(p29Map[newSameFileDiffId]?.canonical_finding_id, newSameFileDiffId);
+      assert.notEqual(clusterSameFileDiffId, clusterHistAId);
+      assert.notEqual(clusterSameFileDiffId, clusterHistBId);
+      assert.notEqual(clusterSameFileDiffId, clusterSimDiffId);
+
+      // 3) 核对接口成员列表与汇总口径（原始总数 vs 指纹去重数 vs 聚类去重数）
+      const dupDetailRes = await app.inject({ method: "GET", url: `/findings/${newCrossDupId}` });
+      assert.equal(dupDetailRes.statusCode, 200);
+      const dupMembers = (dupDetailRes.json() as { cluster_members: Array<{ finding_id: string }> }).cluster_members.map((m) => m.finding_id);
+      assert.deepEqual(dupMembers, [histAId, newCrossDupId], "合并组成员应只包含 histA 与跨任务重复候选 newCrossDup");
+
+      const histBDetailRes = await app.inject({ method: "GET", url: `/findings/${histBId}` });
+      assert.equal(histBDetailRes.statusCode, 200);
+      const histBMembers = (histBDetailRes.json() as { cluster_members: Array<{ finding_id: string }> }).cluster_members.map((m) => m.finding_id);
+      assert.deepEqual(histBMembers, [histBId], "历史单成员组 histB 应保持单成员，不与 histA 混并");
+
+      const newCanvasResearch = await app.inject({ method: "GET", url: `/canvases/${canvasNew}/finding-research` });
+      assert.equal(newCanvasResearch.statusCode, 200);
+      const newCanvasBody = newCanvasResearch.json() as {
+        clusters: Array<{ id: string }>;
+        members: Array<{ finding_id: string }>;
+      };
+      assert.deepEqual(
+        newCanvasBody.members.map((m) => m.finding_id).sort(),
+        [newCrossDupId, newSameFileDiffId, newSimilarDiffId].sort(),
+      );
+      const visibleClusterIds = newCanvasBody.clusters.map((c) => c.id);
+      assert.ok(visibleClusterIds.includes(clusterHistAId));
+      assert.ok(visibleClusterIds.includes(clusterSimDiffId));
+      assert.ok(visibleClusterIds.includes(clusterSameFileDiffId));
+      assert.ok(!visibleClusterIds.includes(clusterHistBId), "与新画布无关的历史单成员组不得泄漏到新画布响应");
+
+      const summaryAfterNew = await app.inject({
+        method: "GET",
+        url: `/projects/${p29ProjectId}/findings/summary`,
+      });
+      assert.equal(summaryAfterNew.statusCode, 200);
+      const summaryAfterBody = summaryAfterNew.json() as {
+        total: number;
+        project_total: number;
+        distinct_by_fingerprint: number;
+        distinct_by_cluster: number;
+        canvases: Array<{ id: string; count: number }>;
+      };
+      assert.equal(summaryAfterBody.total, 5, "原始记录数必须保持 5 条");
+      assert.equal(summaryAfterBody.project_total, 5);
+      assert.equal(summaryAfterBody.distinct_by_fingerprint, 5, "5 条不同 fingerprint 保持 5");
+      assert.equal(summaryAfterBody.distinct_by_cluster, 4, "5 条合并 1 组后独立聚类口径应为 4");
+      const canvasCounts = Object.fromEntries(summaryAfterBody.canvases.map((c) => [c.id, c.count]));
+      assert.equal(canvasCounts[canvasHist1], 1);
+      assert.equal(canvasCounts[canvasHist2], 1);
+      assert.equal(canvasCounts[canvasNew], 3);
+
+      const summaryCanvasNew = await app.inject({
+        method: "GET",
+        url: `/projects/${p29ProjectId}/findings/summary?canvas_id=${canvasNew}`,
+      });
+      assert.equal(summaryCanvasNew.statusCode, 200);
+      const summaryCanvasNewBody = summaryCanvasNew.json() as {
+        total: number;
+        project_total: number;
+        distinct_by_cluster: number;
+      };
+      assert.equal(summaryCanvasNewBody.total, 3);
+      assert.equal(summaryCanvasNewBody.project_total, 5);
+      assert.equal(summaryCanvasNewBody.distinct_by_cluster, 3);
+
+      // 4) 再次通过常规报告入口重跑新画布：历史与增量成员均保持不变
+      await sql.begin((tx) => reportModule.maybeDispatchReport(tx as unknown as typeof sql, canvasNew));
+      const rowsAfterSecondReport = await sql`
+        SELECT finding_id, dedupe_cluster_id, canonical_finding_id, is_canonical
+        FROM finding_research
+        WHERE project_id = ${p29ProjectId}`;
+      const afterSecondMap = Object.fromEntries(rowsAfterSecondReport.map((row) => [String(row.finding_id), row]));
+      for (const fid of [histAId, histBId, newCrossDupId, newSimilarDiffId, newSameFileDiffId]) {
+        assert.equal(afterSecondMap[fid]?.dedupe_cluster_id, p29Map[fid]?.dedupe_cluster_id);
+        assert.equal(afterSecondMap[fid]?.canonical_finding_id, p29Map[fid]?.canonical_finding_id);
+        assert.equal(afterSecondMap[fid]?.is_canonical, p29Map[fid]?.is_canonical);
+      }
     } finally {
       if (closeApp) await closeApp().catch(() => {});
       if (endSql) await endSql().catch(() => {});
