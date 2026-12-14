@@ -47,7 +47,20 @@ export function isTaskWorkbenchView(value: string | null | undefined): value is 
   return typeof value === "string" && VIEW_SET.has(value);
 }
 
+export function isLegacyTrafficFactsSubParams(searchParams: URLSearchParams): boolean {
+  return searchParams.get(TASK_WORKBENCH_VIEW_QUERY) === "facts" && searchParams.get("sub") === "traffic";
+}
+
+export function normalizeLegacyTaskWorkbenchSearchParams(searchParams: URLSearchParams): URLSearchParams | null {
+  if (!isLegacyTrafficFactsSubParams(searchParams)) return null;
+  const next = new URLSearchParams(searchParams);
+  next.set(TASK_WORKBENCH_VIEW_QUERY, "traffic");
+  next.delete("sub");
+  return next;
+}
+
 export function readTaskWorkbenchView(searchParams: URLSearchParams): TaskWorkbenchView {
+  if (isLegacyTrafficFactsSubParams(searchParams)) return "traffic";
   const raw = searchParams.get(TASK_WORKBENCH_VIEW_QUERY);
   if (!raw) return DEFAULT_TASK_WORKBENCH_VIEW;
   if (isTaskWorkbenchView(raw)) return raw;

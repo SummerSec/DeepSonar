@@ -87,7 +87,7 @@ import {
   projectTaskStatusLines,
 } from "../task-workbench/task-outcome";
 import { projectTaskTrace } from "../task-workbench/task-trace";
-import { readTaskWorkbenchView, taskWorkbenchTabCountLabel, writeTaskWorkbenchView, type TaskWorkbenchView } from "../task-workbench/task-workbench-tabs";
+import { normalizeLegacyTaskWorkbenchSearchParams, readTaskWorkbenchView, taskWorkbenchTabCountLabel, writeTaskWorkbenchView, type TaskWorkbenchView } from "../task-workbench/task-workbench-tabs";
 import { ACTIVE_TASK_JOB_STATUSES, deriveTaskLifecycle, readScheduledStartAt } from "../task-lifecycle";
 import {
   DataTable,
@@ -147,6 +147,10 @@ export function TaskCanvasPage() {
   }
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = readTaskWorkbenchView(searchParams);
+  useEffect(() => {
+    const normalized = normalizeLegacyTaskWorkbenchSearchParams(searchParams);
+    if (normalized) setSearchParams(normalized, { replace: true });
+  }, [searchParams, setSearchParams]);
   const severities = readMultiSearchParam(searchParams, "severity");
   const profiles = readMultiSearchParam(searchParams, "profile");
   const verifyStatuses = readMultiSearchParam(searchParams, "verify");

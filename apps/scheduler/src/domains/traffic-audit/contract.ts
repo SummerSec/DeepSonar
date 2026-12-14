@@ -72,6 +72,17 @@ export const TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
 export const TRAFFIC_SORT_DIRS = ["asc", "desc"] as const;
 export type TrafficSortDir = (typeof TRAFFIC_SORT_DIRS)[number];
 
+/** Maximum candidate rows inspected per post-filtered traffic query (newest-first fixed window). */
+export const TRAFFIC_POST_FILTER_SCAN_LIMIT = 500;
+
+export interface TrafficSearchWindowMeta {
+  truncated: boolean;
+  scanned_records: number;
+  total_candidates: number;
+  scan_limit: number;
+  window_order: "newest_first";
+}
+
 export function parseTrafficSortDir(raw: string | undefined): TrafficSortDir | null {
   if (raw === undefined || raw === "") return "desc";
   if (raw === "asc" || raw === "desc") return raw;

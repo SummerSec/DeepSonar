@@ -745,6 +745,106 @@ if (!testDatabaseUrl) {
       assert.equal(badSort.statusCode, 400);
       assert.equal(badSort.json().error_code, "INVALID_SORT_DIR");
 
+      // #1609: >500 synthetic records in real PostgreSQL — post-filter search window must stay identical across sort_dir flips.
+      const bulkCanvasId = randomUUID();
+      await sql`
+        INSERT INTO canvases (id, project_id, title)
+        VALUES (${bulkCanvasId}, ${projectB}, 'Bulk Window Canvas')`;
+      const [bulkJob] = await sql`
+        INSERT INTO jobs (project_id, canvas_id, type, status, agent_snapshot_json)
+        VALUES (${projectB}, ${bulkCanvasId}, 'audit', 'running', ${sql.json({ name: "audit", role_kind: "role", network_policy: { allow_egress: true } })})
+        RETURNING id`;
+      const [bulkAttempt] = await sql`
+        INSERT INTO job_attempts (job_id, attempt_no, status, phase)
+        VALUES (${bulkJob.id}, 1, 'active', 'agent.ready')
+        RETURNING id`;
+      const bulkBase = Date.parse("2026-12-10T00:00:00.000Z");
+      const bulkRows = Array.from({ length: 520 }, (_, i) => {
+        const seq = i + 1;
+        return {
+          project_id: projectB,
+          canvas_id: bulkCanvasId,
+          job_id: bulkJob.id,
+          attempt_id: bulkAttempt.id,
+          seq,
+          agent_instance_id: "bulk-agent",
+          agent_role: "audit",
+          attribution_status: "verified",
+          traffic_class: "target",
+          protocol: "https",
+          capture_status: "complete",
+          method: "GET",
+          scheme: "https",
+          target_host: "bulk.internal",
+          target_port: 443,
+          path_query: seq === 3 ? "/bulk-old-only" : seq === 515 || seq === 518 ? `/bulk-new-only/${seq}` : `/bulk/${seq}`,
+          status_code: 200,
+          path_evidence_json: sql.json({
+            target_host: "bulk.internal",
+            target_port: 443,
+            dns_candidates: [],
+            configured_proxy_hops: [],
+            observed_proxy_entry: null,
+            observed_target_ip: "10.0.0.2",
+            observed_egress_ip: "172.16.0.2",
+            evidence_sources: {
+              dns_candidates: "none",
+              configured_proxy_hops: "none",
+              observed_proxy_entry: "unknown",
+              observed_target_ip: "observed",
+              observed_egress_ip: "observed",
+            },
+          }),
+          summary_json: sql.json({}),
+          blob_bytes: 0,
+          expires_at: new Date(bulkBase + 86_400_000 * 30).toISOString(),
+          observed_at: new Date(bulkBase + seq * 1000).toISOString(),
+        };
+      });
+      await sql`INSERT INTO traffic_evidence_records ${sql(bulkRows)}`;
+
+      const bulkNewDesc = await app.inject({
+        method: "GET",
+        url: `/canvases/${bulkCanvasId}/traffic?q=bulk-new-only&search_in=url&sort_dir=desc`,
+        headers: { authorization: adminTok.header },
+      });
+      const bulkNewAsc = await app.inject({
+        method: "GET",
+        url: `/canvases/${bulkCanvasId}/traffic?q=bulk-new-only&search_in=url&sort_dir=asc`,
+        headers: { authorization: adminTok.header },
+      });
+      assert.equal(bulkNewDesc.statusCode, 200);
+      assert.equal(bulkNewAsc.statusCode, 200);
+      assert.deepEqual(bulkNewDesc.json().items.map((r: { seq: number }) => r.seq), [518, 515]);
+      assert.deepEqual(bulkNewAsc.json().items.map((r: { seq: number }) => r.seq), [515, 518]);
+      assert.equal(bulkNewDesc.json().search_window.truncated, true);
+      assert.equal(bulkNewDesc.json().search_window.scanned_records, 500);
+      assert.equal(bulkNewDesc.json().search_window.total_candidates, 520);
+      assert.deepEqual(bulkNewAsc.json().search_window, bulkNewDesc.json().search_window);
+
+      const bulkOldDesc = await app.inject({
+        method: "GET",
+        url: `/canvases/${bulkCanvasId}/traffic?q=bulk-old-only&search_in=url&sort_dir=desc`,
+        headers: { authorization: adminTok.header },
+      });
+      const bulkOldAsc = await app.inject({
+        method: "GET",
+        url: `/canvases/${bulkCanvasId}/traffic?q=bulk-old-only&search_in=url&sort_dir=asc`,
+        headers: { authorization: adminTok.header },
+      });
+      assert.equal(bulkOldDesc.statusCode, 200);
+      assert.equal(bulkOldAsc.statusCode, 200);
+      assert.equal(bulkOldDesc.json().total, 0);
+      assert.equal(bulkOldAsc.json().total, 0);
+      assert.equal(bulkOldDesc.json().search_window.truncated, true);
+      assert.equal(bulkOldAsc.json().search_window.truncated, true);
+      assert.equal(bulkOldDesc.json().capture_state, "observed");
+      assert.equal(bulkOldAsc.json().capture_state, "observed");
+      await sql`DELETE FROM traffic_evidence_records WHERE canvas_id = ${bulkCanvasId}`;
+      await sql`DELETE FROM job_attempts WHERE id = ${bulkAttempt.id}`;
+      await sql`DELETE FROM jobs WHERE id = ${bulkJob.id}`;
+      await sql`DELETE FROM canvases WHERE id = ${bulkCanvasId}`;
+
       // Closing the Attempt finalizes session and revokes the short-lived token
       await closeTrafficAuditAttempt(jobA1, phase2Att);
       const afterRevoke = await app.inject({

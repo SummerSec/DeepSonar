@@ -13,12 +13,14 @@ import {
   DEFAULT_MAX_BYTES_PER_PROJECT,
   DEFAULT_RETENTION_DAYS,
   TRAFFIC_AUDIT_INGEST_BODY_LIMIT_BYTES,
+  TRAFFIC_POST_FILTER_SCAN_LIMIT,
   TrafficAuditIngestBatchBodySchema,
   TrafficAuditPolicyPatchSchema,
   normalizePathEvidence,
   parseTrafficSortDir,
   resolveAttribution,
 } from "./contract.js";
+import { queryTrafficEvidence } from "./store.js";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
@@ -586,4 +588,132 @@ test("ingest idempotency distinguishes exact/fallback retries from conflicting s
   assert.equal(r4.effectiveDelta, 0);
   assert.equal(totalPersisted, 6);
   clearTrafficAuditIngestTokensForTests();
+});
+
+test("#1609 post-filter scan window stays newest-first across sort_dir flips (>500 synthetic records) and reports truncation", async () => {
+  const totalCount = TRAFFIC_POST_FILTER_SCAN_LIMIT + 100; // 600 synthetic records
+  const projectId = "11111111-1111-4111-8111-111111111111";
+  const canvasId = "canvas-1609-window";
+  const jobId = "22222222-2222-4222-8222-222222222222";
+  const attemptId = "33333333-3333-4333-8333-333333333333";
+  const baseMs = Date.parse("2026-12-14T00:00:00.000Z");
+
+  const syntheticRows = Array.from({ length: totalCount }, (_, index) => {
+    const seq = index + 1;
+    const observedAt = new Date(baseMs + seq * 1000).toISOString();
+    const pathQuery = seq === 5
+      ? "/old-only-needle"
+      : seq === totalCount - 10 || seq === totalCount - 5
+        ? `/new-only-needle/${seq}`
+        : `/ordinary/${seq}`;
+    return {
+      id: `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`,
+      project_id: projectId,
+      canvas_id: canvasId,
+      job_id: jobId,
+      attempt_id: attemptId,
+      project_name: "Synthetic Project",
+      canvas_title: "Synthetic Task",
+      job_type: "audit",
+      job_role_name: "audit",
+      attempt_no: 1,
+      seq,
+      agent_instance_id: "agent-1",
+      agent_role: "audit",
+      attribution_status: "verified",
+      traffic_class: "target",
+      protocol: "https",
+      capture_status: "complete",
+      visibility_reason: null,
+      method: "GET",
+      scheme: "https",
+      target_host: "target.internal",
+      target_port: 443,
+      path_query: pathQuery,
+      status_code: 200,
+      observed_proxy_entry: null,
+      observed_target_ip: "10.0.0.1",
+      observed_egress_ip: "172.16.0.2",
+      path_evidence_json: {
+        target_host: "target.internal",
+        target_port: 443,
+        dns_candidates: [],
+        configured_proxy_hops: [],
+        observed_proxy_entry: null,
+        observed_target_ip: "10.0.0.1",
+        observed_egress_ip: "172.16.0.2",
+        evidence_sources: {
+          dns_candidates: "none",
+          configured_proxy_hops: "none",
+          observed_proxy_entry: "unknown",
+          observed_target_ip: "observed",
+          observed_egress_ip: "observed",
+        },
+      },
+      dns_evidence_json: null,
+      summary_json: {},
+      blob_key: null,
+      blob_sha256: null,
+      blob_bytes: 0,
+      expires_at: new Date(baseMs + 86_400_000).toISOString(),
+      deleted_at: null,
+      deleted_by: null,
+      deletion_reason: null,
+      observed_at: observedAt,
+      created_at: observedAt,
+      _total: totalCount,
+    };
+  });
+
+  // Minimal postgres tagged-template mock that honors ORDER BY ASC/DESC and LIMIT/OFFSET on the main evidence query.
+  const orderSqlFragments: string[] = [];
+  const fakeDb = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+    const text = strings.join(" ");
+    if (text.startsWith("ORDER BY ")) {
+      return { __sqlFragment: text };
+    }
+    if (text.includes("FROM traffic_evidence_records r") && text.includes("COUNT(*) OVER()")) {
+      const orderFrag = values.find((v): v is { __sqlFragment: string } => Boolean(v && typeof v === "object" && "__sqlFragment" in v));
+      const orderSql = orderFrag?.__sqlFragment ?? "";
+      orderSqlFragments.push(orderSql);
+      const isAsc = orderSql.includes("observed_at ASC");
+      const limit = Number(values[values.length - 2] ?? 50);
+      const offset = Number(values[values.length - 1] ?? 0);
+      const ordered = isAsc ? [...syntheticRows] : [...syntheticRows].reverse();
+      return Promise.resolve(ordered.slice(offset, offset + limit));
+    }
+    return Promise.resolve([]);
+  }) as unknown as Parameters<typeof queryTrafficEvidence>[1];
+
+  // 1. Match inside newest 500 window: desc vs asc inspect the exact same window & return same matches in reversed order.
+  const newDesc = await queryTrafficEvidence({ projectId, q: "new-only-needle", searchIn: ["url"], sortDir: "desc" }, fakeDb);
+  const newAsc = await queryTrafficEvidence({ projectId, q: "new-only-needle", searchIn: ["url"], sortDir: "asc" }, fakeDb);
+
+  assert.equal(newDesc.total, 2);
+  assert.equal(newAsc.total, 2);
+  assert.deepEqual(newDesc.items.map((i) => i.seq), [totalCount - 5, totalCount - 10]);
+  assert.deepEqual(newAsc.items.map((i) => i.seq), [totalCount - 10, totalCount - 5]);
+  assert.deepEqual(newDesc.search_window, {
+    truncated: true,
+    scanned_records: TRAFFIC_POST_FILTER_SCAN_LIMIT,
+    total_candidates: totalCount,
+    scan_limit: TRAFFIC_POST_FILTER_SCAN_LIMIT,
+    window_order: "newest_first",
+  });
+  assert.deepEqual(newAsc.search_window, newDesc.search_window);
+
+  // 2. Match only outside newest 500 window (seq=5): flipping sort_dir must NOT alter search coverage or hit count,
+  //    must mark search_window.truncated=true, and must keep capture_state="observed" instead of "no_traffic_observed".
+  const oldDesc = await queryTrafficEvidence({ projectId, q: "old-only-needle", searchIn: ["url"], sortDir: "desc" }, fakeDb);
+  const oldAsc = await queryTrafficEvidence({ projectId, q: "old-only-needle", searchIn: ["url"], sortDir: "asc" }, fakeDb);
+
+  assert.equal(oldDesc.total, 0);
+  assert.equal(oldAsc.total, 0);
+  assert.equal(oldDesc.search_window?.truncated, true);
+  assert.equal(oldAsc.search_window?.truncated, true);
+  assert.equal(oldDesc.search_window?.total_candidates, totalCount);
+  assert.equal(oldAsc.search_window?.scanned_records, TRAFFIC_POST_FILTER_SCAN_LIMIT);
+  assert.equal(oldDesc.capture_state, "observed");
+  assert.equal(oldAsc.capture_state, "observed");
+  assert.ok(orderSqlFragments.every((frag) => frag.includes("observed_at DESC")), "post-filter DB scan must stay newest-first");
 });
