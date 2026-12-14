@@ -1,7 +1,7 @@
 # Model Gateway 透明传输（#923）
 
 > 状态：as-built；#928 已合入 main 616d7a36，工程证据见下文；后续 SHA 另验，不代表真实模型、生产或性能验收。
-> 同步日期：2026-12-13
+> 同步日期：2026-12-14
 
 **请求：Gateway 如何转发请求？**
 
@@ -120,7 +120,7 @@ Claude start/resume 先读取 `CLAUDE_CONFIG_DIR/settings.json`（未配置目�
 
 ## 预算与 OM 迁移
 
-请求次数按 Job 跨 token/Attempt 累计，普通 main 与 OM 均适用。首次铸造通过 [请求策略原语](../apps/scheduler/src/gateway-request-policy.ts)将完整 total/main/background 上限写为内核 `control_receipt`（operation=`gateway_request_budget`），包括尚未签发 token 的 workload。后续策略只可追加收紧，重复 ensure 幂等；allowance 查询和每次出站准入结合回执及所有历史 token（包括撤销、过期）的计数及有限上限；当前与历史 total/main/background 请求上限取各自正数最小值，0/未配置不能解除历史有限限制。
+请求次数按 Job 跨 token/Attempt 累计，普通 main 与 OM 均适用。真实 Job 在 Dispatcher 执行前首个检查点（任何 runtime/provision IO 之前，以及 `retryProvisioningJob`、`reconcileProvisioning` 放行后继 Attempt 前和首次铸造前）通过 [请求策略原语](../apps/scheduler/src/gateway-request-policy.ts)将完整 total/main/background 上限写为内核 `control_receipt`（operation=`gateway_request_budget`），包括尚未签发 token 的 workload（#1618）。后续策略只可追加收紧，重复 ensure 幂等；allowance 查询和每次出站准入结合回执及所有历史 token（包括撤销、过期）的计数及有限上限；当前与历史 total/main/background 请求上限取各自正数最小值，0/未配置不能解除历史有限限制。
 
 普通 Job 已冻结的有限 `job_token_max_requests` 同时保留为 total/main 上限，后来启用 OM 也不能扩大旧 Job 总请求数；仅有 token 分量而无原始总额证据时不反推另一维预算。新一代 token 不刷新累计余额；并发请求在同一 Job 锁内重验，拒绝不增加请求计数、不创建模型 effect、不访问上游。token 用量与 pending/unknown effect 的门禁继续独立执行；该规则不授权重放未知效果或修改旧 Attempt/receipt。
 
