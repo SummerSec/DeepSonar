@@ -45,6 +45,16 @@ test("global quota DOM preserves stored drafts, validates input and saves explic
     await render();
     assert.equal(input().value, "4");
     assert.equal(container.querySelector<HTMLInputElement>("#quota-maxJobsPerProject")!.value, "", "env effective cap is not a stored draft");
+    const provisionInput = () => container.querySelector<HTMLInputElement>("#quota-maxConcurrentProvisioning")!;
+    assert.equal(provisionInput().placeholder, "不限", "effective unlimited never shows default 2 placeholder");
+    stored = { maxGlobalJobs: 4 };
+    rules = { ...rules, maxConcurrentProvisioning: 2 };
+    await render();
+    assert.equal(provisionInput().placeholder, "默认 2", "unstored default provision cap shows default 2 placeholder");
+    stored = { maxGlobalJobs: 4, maxConcurrentProvisioning: null };
+    rules = { ...rules, maxConcurrentProvisioning: null };
+    await render();
+    assert.equal(provisionInput().placeholder, "不限", "explicitly stored null shows unlimited placeholder matching effective hint");
     assert.ok(save().disabled);
     for (const value of ["0", "-1", "1.5", "1001"]) {
       await fill(value);
