@@ -16,7 +16,10 @@ import {
   type TrafficQueryResponse,
 } from "./traffic-audit-api";
 import { TrafficAuditExplorer } from "./components/TrafficAuditExplorer";
-import { summarizeTrafficSessionAlerts } from "./components/TrafficSessionAlertBanner";
+import {
+  TRAFFIC_SESSION_SAMPLE_LIMIT,
+  summarizeTrafficSessionAlerts,
+} from "./components/TrafficSessionAlertBanner";
 import {
   buildTrafficScopeOptions,
   pruneTrafficScopeSelection,
@@ -438,6 +441,7 @@ test("inline traffic CSS constrains expanded row frame to visible container widt
   assert.match(css, /\.traffic-explorer[\s\S]*container-type:\s*inline-size;/);
   assert.doesNotMatch(css, /\.traffic-shell\s*\{[^}]*max-width:\s*1440px/);
   assert.match(css, /\.traffic-alert-list[\s\S]*max-height:[\s\S]*overflow-y:\s*auto;/);
+  assert.match(css, /\.traffic-alert-list:focus-visible[\s\S]*outline:/);
   assert.match(css, /\.traffic-alert-msg[\s\S]*overflow-wrap:\s*anywhere;/);
   assert.match(css, /\.traffic-detail-inline-frame[\s\S]*position:\s*sticky;[\s\S]*left:\s*0;[\s\S]*width:\s*100cqi;/);
   assert.match(css, /@media \(max-width: 960px\)[\s\S]*\.traffic-col-actions[\s\S]*position:\s*sticky;[\s\S]*right:\s*0;/);
@@ -514,6 +518,8 @@ test("session alert banner aggregates incomplete drop alerts, collapses by defau
   ];
 
   const summary = summarizeTrafficSessionAlerts(sessions);
+  assert.equal(summary.loadedSessionCount, 3);
+  assert.equal(summary.windowMayBeTruncated, false);
   assert.equal(summary.sessionCount, 3);
   assert.equal(summary.totalDropped, 5);
   assert.deepEqual(summary.reasonGroups, [
@@ -563,18 +569,31 @@ test("session alert banner aggregates incomplete drop alerts, collapses by defau
       root.render(createElement(MemoryRouter, { initialEntries: ["/traffic-audit"] }, createElement(TrafficAuditExplorer, { scope: "global" })));
     });
 
+    const banner = container.querySelector<HTMLElement>(".traffic-alert-banner");
+    assert.ok(banner, "alert banner mounts");
+    assert.equal(banner.getAttribute("role"), null, "outer banner does not wrap entire detail region in role=status");
+    const statusTitle = banner.querySelector<HTMLElement>('.traffic-alert-title[role="status"]');
+    assert.ok(statusTitle, "only the compact summary headline announces role=status");
+    assert.match(statusTitle.textContent ?? "", /最近 3 个采集会话中有 3 个告警 · 丢弃 5 条/);
+    assert.doesNotMatch(statusTitle.textContent ?? "", /共丢弃/);
+
     const toggle = container.querySelector<HTMLButtonElement>("button.traffic-alert-toggle");
     assert.ok(toggle, "alert banner renders a collapse/expand button");
     assert.equal(toggle.getAttribute("aria-expanded"), "false", "alert list starts collapsed to protect first-screen space");
     assert.equal(container.querySelector(".traffic-alert-list"), null);
-    assert.match(container.textContent ?? "", /3 个采集会话告警 · 共丢弃 5 条/);
     assert.match(container.textContent ?? "", /http_502/);
 
     await act(async () => {
       toggle.click();
     });
     assert.equal(toggle.getAttribute("aria-expanded"), "true");
-    const rows = container.querySelectorAll(".traffic-alert-row");
+    const scrollRegion = container.querySelector<HTMLElement>(".traffic-alert-list");
+    assert.ok(scrollRegion, "expanded detail scroll region mounts");
+    assert.equal(scrollRegion.getAttribute("tabindex"), "0", "scroll region is keyboard focusable via Tab");
+    assert.equal(scrollRegion.getAttribute("role"), "region");
+    assert.equal(scrollRegion.closest('[role="status"]'), null, "expanded detail rows stay outside role=status live region");
+
+    const rows = scrollRegion.querySelectorAll(".traffic-alert-row");
     assert.equal(rows.length, 3);
     assert.match(rows[0].textContent ?? "", /job:a8dea82b \/ att:a00905c3/);
     assert.match(rows[1].textContent ?? "", /Broken pipe/);
@@ -584,6 +603,120 @@ test("session alert banner aggregates incomplete drop alerts, collapses by defau
     });
     assert.equal(toggle.getAttribute("aria-expanded"), "false");
     assert.equal(container.querySelector(".traffic-alert-list"), null);
+  } finally {
+    await act(async () => root.unmount());
+    trafficAuditApi.list = originalList;
+    dom.window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test("101 synthetic sessions truncated to the newest 100 never present hidden older drops as full-scope clean", async () => {
+  const makeSession = (index: number, alerted: boolean): TrafficQueryResponse["sessions"][number] => ({
+    id: `sess-${String(index).padStart(3, "0")}`,
+    project_id: "proj-1",
+    canvas_id: "canvas-1",
+    job_id: `job-${String(index).padStart(4, "0")}-0000-4000-8000-000000000001`,
+    attempt_id: `att-${String(index).padStart(4, "0")}-0000-4000-8000-000000000001`,
+    agent_instance_id: "auditor-1",
+    agent_role: "auditor",
+    capture_mode: "mitmproxy_transparent",
+    status: alerted ? "incomplete" : "complete",
+    decryption_authorized: true,
+    records_captured: 10,
+    records_dropped: alerted ? 2 : 0,
+    bytes_captured: 1024,
+    bytes_limit: 65536,
+    alert_code: alerted ? "shipper_dropped" : null,
+    alert_message: alerted ? "http_502" : null,
+    started_at: new Date(Date.UTC(2026, 11, 14, 10, 0, 0) - index * 60_000).toISOString(),
+    ended_at: new Date(Date.UTC(2026, 11, 14, 10, 0, 30) - index * 60_000).toISOString(),
+  });
+
+  // 101 sessions ordered by started_at DESC: newest 100 healthy, #101 has dropped records beyond LIMIT 100.
+  const all101 = [
+    ...Array.from({ length: TRAFFIC_SESSION_SAMPLE_LIMIT }, (_, idx) => makeSession(idx + 1, false)),
+    makeSession(TRAFFIC_SESSION_SAMPLE_LIMIT + 1, true),
+  ];
+  assert.equal(all101.length, 101);
+  assert.equal(all101[100].records_dropped, 2);
+
+  const returnedWindow = all101.slice(0, TRAFFIC_SESSION_SAMPLE_LIMIT);
+  const cleanWindowSummary = summarizeTrafficSessionAlerts(returnedWindow);
+  assert.equal(cleanWindowSummary.loadedSessionCount, 100);
+  assert.equal(cleanWindowSummary.windowMayBeTruncated, true);
+  assert.equal(cleanWindowSummary.sessionCount, 0);
+
+  // Also check a capped 100-session window where 2 sessions in-window have alerts.
+  const alertedWindow = [makeSession(1, true), makeSession(2, true), ...all101.slice(2, TRAFFIC_SESSION_SAMPLE_LIMIT)];
+  const alertedWindowSummary = summarizeTrafficSessionAlerts(alertedWindow);
+  assert.equal(alertedWindowSummary.loadedSessionCount, 100);
+  assert.equal(alertedWindowSummary.windowMayBeTruncated, true);
+  assert.equal(alertedWindowSummary.sessionCount, 2);
+  assert.equal(alertedWindowSummary.totalDropped, 4);
+
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://127.0.0.1/traffic-audit" });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  }
+  const originalList = trafficAuditApi.list;
+  let activeSessions = returnedWindow;
+  trafficAuditApi.list = async () => ({
+    items: [makeRecord(1)],
+    total: 1,
+    has_more: false,
+    capture_state: "observed",
+    sessions: activeSessions,
+    facets: {
+      target_ips: [],
+      egress_ips: [],
+      proxy_entries: [],
+      target_hosts: [],
+      agent_instance_ids: [],
+      job_ids: [],
+      attempt_ids: [],
+      projects: [],
+      canvases: [],
+      jobs: [],
+      attempts: [],
+    },
+  });
+
+  const container = dom.window.document.getElementById("root")!;
+  const root = createRoot(container);
+  try {
+    // 1. 100 healthy sessions returned out of 101 total: window notice stays visible and discloses truncation.
+    await act(async () => {
+      root.render(createElement(MemoryRouter, { initialEntries: ["/traffic-audit"] }, createElement(TrafficAuditExplorer, { scope: "global" })));
+    });
+    const note = container.querySelector<HTMLElement>(".traffic-alert-banner.is-window-note");
+    assert.ok(note, "100-session capped window with zero alerts still discloses the sample window");
+    assert.match(note.textContent ?? "", /最近 100 个采集会话无告警（更早会话未统计）/);
+    assert.match(container.textContent ?? "", /最近 100 会话/);
+
+    // 2. 100 capped sessions with 2 alerted: labels drops as in-window and discloses older sessions are excluded.
+    activeSessions = alertedWindow;
+    const refreshBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("刷新"));
+    assert.ok(refreshBtn);
+    await act(async () => {
+      refreshBtn.click();
+    });
+    const statusTitle = container.querySelector<HTMLElement>('.traffic-alert-title[role="status"]');
+    assert.ok(statusTitle);
+    assert.match(statusTitle.textContent ?? "", /最近 100 个采集会话中有 2 个告警 · 窗口内丢弃 4 条（更早会话未统计）/);
+    assert.doesNotMatch(statusTitle.textContent ?? "", /共丢弃/);
   } finally {
     await act(async () => root.unmount());
     trafficAuditApi.list = originalList;

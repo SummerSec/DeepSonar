@@ -25,7 +25,11 @@ import {
 } from "./TrafficBurpFilterBar";
 import { TrafficScopeFilterBar } from "./TrafficScopeFilterBar";
 import { TrafficEvidenceDetailPane } from "./TrafficEvidenceDetailPane";
-import { TrafficSessionAlertBanner } from "./TrafficSessionAlertBanner";
+import {
+  TRAFFIC_SESSION_SAMPLE_LIMIT,
+  TrafficSessionAlertBanner,
+  isAlertedTrafficSession,
+} from "./TrafficSessionAlertBanner";
 import { SplitPane } from "./interactions/SplitPane";
 import {
   ColumnToggleMenu,
@@ -372,7 +376,8 @@ export function TrafficAuditExplorer({
   const incompleteCount = data ? data.items.filter((i) => i.capture_status !== "complete").length : 0;
   const unknownAttributionCount = data ? data.items.filter((i) => i.attribution_status === "unknown").length : 0;
   const totalBytesCaptured = data ? data.sessions.reduce((sum, s) => sum + s.bytes_captured, 0) : 0;
-  const alertedSessions = data ? data.sessions.filter((s) => s.alert_code || s.records_dropped > 0) : [];
+  const alertedSessions = data ? data.sessions.filter(isAlertedTrafficSession) : [];
+  const sessionWindowCapped = (data?.sessions.length ?? 0) >= TRAFFIC_SESSION_SAMPLE_LIMIT;
   const selectedInVisibleList = Boolean(selectedId && data?.items.some((item) => item.id === selectedId));
 
   return (
@@ -412,14 +417,23 @@ export function TrafficAuditExplorer({
         </div>
         <div className="traffic-kpi-cell">
           <span className="traffic-kpi-label">采集会话</span>
-          <span className="traffic-kpi-value">{data ? `${data.sessions.length} 会话` : "—"}</span>
+          <span
+            className="traffic-kpi-value"
+            title={sessionWindowCapped ? `仅统计按开始时间倒序返回的最近 ${TRAFFIC_SESSION_SAMPLE_LIMIT} 个采集会话` : undefined}
+          >
+            {data
+              ? (sessionWindowCapped ? `最近 ${data.sessions.length} 会话` : `${data.sessions.length} 会话`)
+              : "—"}
+          </span>
           <span className="traffic-kpi-meta">
-            {formatBytesCompact(totalBytesCaptured)} · 告警 {alertedSessions.length}
+            {sessionWindowCapped
+              ? `窗口内 ${formatBytesCompact(totalBytesCaptured)} · 告警 ${alertedSessions.length}`
+              : `${formatBytesCompact(totalBytesCaptured)} · 告警 ${alertedSessions.length}`}
           </span>
         </div>
       </div>
 
-      <TrafficSessionAlertBanner sessions={alertedSessions} />
+      <TrafficSessionAlertBanner sessions={data?.sessions ?? []} />
 
       <TrafficBurpFilterBar
         value={filter}

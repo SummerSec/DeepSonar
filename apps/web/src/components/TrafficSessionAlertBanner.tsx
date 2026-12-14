@@ -2,6 +2,9 @@ import { CaretRight } from "@phosphor-icons/react";
 import { useId, useMemo, useState } from "react";
 import type { TrafficCaptureSessionItem } from "../traffic-audit-api";
 
+/** 与调度器 queryTrafficEvidence 的 traffic_capture_sessions LIMIT 100 保持一致。 */
+export const TRAFFIC_SESSION_SAMPLE_LIMIT = 100;
+
 export interface TrafficAlertReasonGroup {
   reason: string;
   count: number;
@@ -9,17 +12,27 @@ export interface TrafficAlertReasonGroup {
 }
 
 export interface TrafficAlertSummary {
+  loadedSessionCount: number;
+  sampleLimit: number;
+  windowMayBeTruncated: boolean;
+  alertedSessions: TrafficCaptureSessionItem[];
   sessionCount: number;
   totalDropped: number;
   reasonGroups: TrafficAlertReasonGroup[];
 }
 
+export function isAlertedTrafficSession(session: TrafficCaptureSessionItem): boolean {
+  return Boolean(session.alert_code) || session.records_dropped > 0;
+}
+
 export function summarizeTrafficSessionAlerts(
-  sessions: readonly TrafficCaptureSessionItem[],
+  allSessions: readonly TrafficCaptureSessionItem[],
+  sampleLimit = TRAFFIC_SESSION_SAMPLE_LIMIT,
 ): TrafficAlertSummary {
+  const alertedSessions = allSessions.filter(isAlertedTrafficSession);
   const byReason = new Map<string, TrafficAlertReasonGroup>();
   let totalDropped = 0;
-  for (const session of sessions) {
+  for (const session of alertedSessions) {
     const dropped = Math.max(0, Number(session.records_dropped) || 0);
     totalDropped += dropped;
     const reason = (session.alert_message ?? session.alert_code ?? session.status).trim() || session.status;
@@ -35,7 +48,11 @@ export function summarizeTrafficSessionAlerts(
     (a, b) => b.count - a.count || b.dropped - a.dropped || a.reason.localeCompare(b.reason),
   );
   return {
-    sessionCount: sessions.length,
+    loadedSessionCount: allSessions.length,
+    sampleLimit,
+    windowMayBeTruncated: allSessions.length >= sampleLimit,
+    alertedSessions,
+    sessionCount: alertedSessions.length,
     totalDropped,
     reasonGroups,
   };
@@ -43,32 +60,58 @@ export function summarizeTrafficSessionAlerts(
 
 export function TrafficSessionAlertBanner({
   sessions,
+  sampleLimit = TRAFFIC_SESSION_SAMPLE_LIMIT,
 }: {
   sessions: readonly TrafficCaptureSessionItem[];
+  sampleLimit?: number;
 }) {
   const [expanded, setExpanded] = useState(false);
   const listId = useId();
-  const summary = useMemo(() => summarizeTrafficSessionAlerts(sessions), [sessions]);
+  const summary = useMemo(
+    () => summarizeTrafficSessionAlerts(sessions, sampleLimit),
+    [sessions, sampleLimit],
+  );
 
-  if (summary.sessionCount === 0) return null;
+  if (summary.sessionCount === 0 && !summary.windowMayBeTruncated) return null;
+
+  if (summary.sessionCount === 0 && summary.windowMayBeTruncated) {
+    return (
+      <section className="traffic-alert-banner is-window-note" aria-label="采集会话窗口说明">
+        <div className="traffic-alert-head">
+          <div className="traffic-alert-summary">
+            <span role="status" className="traffic-alert-title">
+              最近 {summary.loadedSessionCount} 个采集会话无告警（更早会话未统计）
+            </span>
+            <span className="traffic-alert-scope-hint">
+              仅统计按开始时间倒序返回的最近 {summary.sampleLimit} 个会话；缩小范围可核对更早运行。
+            </span>
+          </div>
+        </div>
+      </section>
+    );
+  }
 
   const topReasons = summary.reasonGroups.slice(0, 3);
   const extraReasonCount = Math.max(0, summary.reasonGroups.length - topReasons.length);
+  const droppedText = summary.totalDropped > 0
+    ? summary.windowMayBeTruncated
+      ? ` · 窗口内丢弃 ${summary.totalDropped} 条`
+      : ` · 丢弃 ${summary.totalDropped} 条`
+    : "";
+  const windowSuffix = summary.windowMayBeTruncated ? "（更早会话未统计）" : "";
+  const headline = `最近 ${summary.loadedSessionCount} 个采集会话中有 ${summary.sessionCount} 个告警${droppedText}${windowSuffix}`;
 
   return (
-    <div role="status" className="ds-inline-warn traffic-alert-banner">
+    <section className="ds-inline-warn traffic-alert-banner" aria-label="采集会话告警">
       <div className="traffic-alert-head">
         <div className="traffic-alert-summary">
-          <span className="traffic-alert-title">
-            {summary.sessionCount} 个采集会话告警
-            {summary.totalDropped > 0 ? ` · 共丢弃 ${summary.totalDropped} 条` : ""}
-          </span>
+          <span role="status" className="traffic-alert-title">{headline}</span>
           <div className="traffic-alert-chips">
             {topReasons.map((group) => (
               <span
                 key={group.reason}
                 className="traffic-alert-chip"
-                title={`${group.reason}（${group.count} 会话，丢弃 ${group.dropped} 条）`}
+                title={`${group.reason}（窗口内 ${group.count} 会话，丢弃 ${group.dropped} 条）`}
               >
                 <span className="traffic-alert-chip-text">{group.reason}</span>
                 <span className="traffic-alert-chip-count">×{group.count}</span>
@@ -97,25 +140,33 @@ export function TrafficSessionAlertBanner({
       </div>
 
       {expanded && (
-        <div id={listId} className="traffic-alert-list" role="list" aria-label="采集会话告警明细">
-          {sessions.map((session) => {
-            const detailText = session.alert_message ?? session.alert_code ?? session.status;
-            return (
-              <div key={session.id} role="listitem" className="traffic-alert-row">
-                <span className="traffic-alert-status">[{session.status}]</span>
-                <span
-                  className="traffic-alert-ids"
-                  title={`Job ${session.job_id} / Attempt ${session.attempt_id}`}
-                >
-                  job:{session.job_id.slice(0, 8)} / att:{session.attempt_id.slice(0, 8)}
-                </span>
-                <span className="traffic-alert-msg">{detailText}</span>
-                <span className="traffic-alert-dropped">丢弃 {session.records_dropped} 条</span>
-              </div>
-            );
-          })}
+        <div
+          id={listId}
+          tabIndex={0}
+          role="region"
+          aria-label="采集会话告警明细（可聚焦后使用方向键或 Page Down 滚动）"
+          className="traffic-alert-list"
+        >
+          <div role="list">
+            {summary.alertedSessions.map((session) => {
+              const detailText = session.alert_message ?? session.alert_code ?? session.status;
+              return (
+                <div key={session.id} role="listitem" className="traffic-alert-row">
+                  <span className="traffic-alert-status">[{session.status}]</span>
+                  <span
+                    className="traffic-alert-ids"
+                    title={`Job ${session.job_id} / Attempt ${session.attempt_id}`}
+                  >
+                    job:{session.job_id.slice(0, 8)} / att:{session.attempt_id.slice(0, 8)}
+                  </span>
+                  <span className="traffic-alert-msg">{detailText}</span>
+                  <span className="traffic-alert-dropped">丢弃 {session.records_dropped} 条</span>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
-    </div>
+    </section>
   );
 }
