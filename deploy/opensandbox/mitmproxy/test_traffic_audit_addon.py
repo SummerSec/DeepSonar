@@ -2394,6 +2394,37 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
         entrypoint = (_ADDON_PATH.with_name("deepsonar-egress-entrypoint.sh")).read_text(encoding="utf-8")
         self.assertIn("stream_large_bodies=${DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES:-16m}", entrypoint)
 
+    def test_preexisting_sidecar_config_initializes_hosts_and_identity_without_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "ingest.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "ingest_url": "http://127.0.0.1:3100/internal/traffic-audit/v1/attempts/att-preexisting",
+                    "ingest_token": "ds_ta_preexisting_token_0001",
+                    "job_id": "job-preexisting",
+                    "attempt_id": "att-preexisting",
+                    "agent_instance_id": "audit:preexisting",
+                    "agent_role": "audit",
+                    "max_bytes": 2 * 1024 * 1024,
+                    "allow_tls_decryption": True,
+                    "platform_hosts": ["scheduler.internal"],
+                    "gateway_hosts": ["custom-gw.internal"],
+                }),
+                encoding="utf-8",
+            )
+            addon = DeepSonarTrafficAuditAddon(output_dir=tmp, ingest_config_path=str(cfg_path))
+            try:
+                self.assertIn("scheduler.internal", addon.control_hosts)
+                self.assertIn("custom-gw.internal", addon.gateway_hosts)
+                self.assertEqual(addon.job_id, "job-preexisting")
+                self.assertEqual(addon.attempt_id, "att-preexisting")
+                self.assertEqual(addon.agent_instance_id, "audit:preexisting")
+                self.assertEqual(addon.agent_role, "audit")
+                self.assertEqual(addon.max_bytes, 2 * 1024 * 1024)
+                self.assertTrue(addon._tls_decryption_authorized)
+            finally:
+                addon.done()
+
 
 if __name__ == "__main__":
     unittest.main()

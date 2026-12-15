@@ -1465,8 +1465,6 @@ class DeepSonarTrafficAuditAddon:
             if isinstance(s, str) and s.strip()
         }
         self._known_platform_secrets: frozenset[str] = frozenset(initial_secrets)
-        if resolved_cfg_path:
-            self._try_load_initial_sidecar_config(resolved_cfg_path)
         self.output_dir = Path(output_dir or env_out_dir or "/tmp/deepsonar-traffic-audit")
         if self._capture_enabled:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1505,6 +1503,8 @@ class DeepSonarTrafficAuditAddon:
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE") or None
         )
         self.agent_role = agent_role or os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE", "unknown")
+        if resolved_cfg_path:
+            self._try_load_initial_sidecar_config(resolved_cfg_path)
 
         self._stream_large_bodies_spec = normalize_stream_large_bodies(
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES")
@@ -1579,6 +1579,12 @@ class DeepSonarTrafficAuditAddon:
                 s = str(h).strip().lower()
                 if s:
                     self.control_hosts.add(s)
+        gw_hosts = cfg.get("gateway_hosts")
+        if isinstance(gw_hosts, list):
+            for h in gw_hosts:
+                s = str(h).strip().lower()
+                if s:
+                    self.gateway_hosts.add(s)
 
     def _can_retain_tls_failure_request_payload(self, traffic_class: str) -> bool:
         return (
