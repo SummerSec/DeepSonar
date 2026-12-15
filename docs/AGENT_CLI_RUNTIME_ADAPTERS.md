@@ -199,7 +199,7 @@ execd DELETE 分别记录成功、HTTP 拒绝、传输失败及一秒超时。�
 
 Scheduler 的宿主专用回调把 Job、Attempt、Sandbox、Process、时间和原 agent_run 绑定到追加系统审计，并在 effect 中保存精确引用。GET Job 详情和现有执行账本折叠区读取最多 64 条，通过项目、Job、Attempt、effect、sandbox 及 process 引用重新校验。持久投影只含固定类型、状态、HTTP 状态码和受管身份，不保存命令、URL、Provider 原文、错误正文或秘密。
 
-正常 finally 与现有对账 tick 仅处理具有这类新宿主观察的终态原 owner。首事务按 Canvas→Job→Attempt→effect→worker lease 核对当前身份，撤销旧 Control/Gateway grant 并提交 pending 清理记录；随后在事务外最多等待销毁 25 秒（释放数据库连接与行锁，避免 worker-plane 查询租约与回收时在共享连接池上重入自锁，并防止阻塞无关 Canvas/Gateway 流量）；第二事务以相同锁序重核原 owner 并结清终态 marker。Dispatcher 失败路径在标终态前先对已观测活跃沙箱执行同样围栏与事务外销毁，并在 `failExecution` 同事务内、推进 Plan 前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。Worker plane 必须在持久指定 worker 上确认资源消失，缺 key、owner 冲突和不可达都拒绝。失败/超时或最终提交失败保留旧 grant 撤销、清理记录与 worker 归属，恢复准入继续阻塞。晚完成的销毁仍指向原 sandbox，不能据此在事务外补写成功。
+正常 finally 与现有对账 tick 仅处理具有这类新宿主观察的终态原 owner。首事务按 Canvas→Job→Attempt→effect→worker lease 核对当前身份，撤销旧 Control/Gateway grant 并提交带唯一 `prepare_id` 的 pending 清理围栏；随后在事务外最多等待销毁 25 秒（释放数据库连接与行锁，避免 worker-plane 查询租约与回收时在共享连接池上重入自锁，并防止阻塞无关 Canvas/Gateway 流量）；第二事务以相同锁序重核原 owner、同一份 pending 清理围栏与最新观测审计未变更后结清终态 marker，围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 失败路径在标终态前先对已观测活跃沙箱执行同样围栏与事务外销毁，并在 `failExecution` 同事务内、推进 Plan 前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。Worker plane 必须在持久指定 worker 上确认资源消失，缺 key、owner 冲突和不可达都拒绝。失败/超时或最终提交失败保留旧 grant 撤销、清理记录与 worker 归属，恢复准入继续阻塞。晚完成的销毁仍指向原 sandbox，不能据此在事务外补写成功。
 
 只有原终态收口生成、内容精确等于该 Attempt 状态的 unknown marker 可在确认销毁后结清。独立 unknown、其他效果和没有新宿主观察的历史 run 继续等待原有单条对账。通用对账不再把终态 Attempt 当作进程退出证明。清理成功仅确认资源收回，PTY 中断后的受治理自动恢复不在清理范围内，由后续增强 [#1181](https://github.com/SummerSec/DeepSonar/issues/1181) 跟踪。历史失败原因不回填，旧 #1147 的 settled 后自动重派不采用；#1159 原 owner 晚 usage 结算组合另做有限集成，不涉及跨 Job 预算修改。
 

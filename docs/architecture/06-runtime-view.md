@@ -227,7 +227,7 @@ NFR-REL-001 的 PostgreSQL 回归分别持有 Canvas 与 Job 行锁，验证其�
 
 ### PTY 清理事实与精确对账（#1143）
 
-宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与 pending 清理记录，在事务外有界销毁沙箱（不跨销毁 I/O 持有 Canvas/Job/Lease 行锁，避免与 worker-plane 查询共享连接池时发生重入自锁），再以相同锁序重核并结清精确原终态 marker；Dispatcher 失败路径在标记终态前先对已观测沙箱执行围栏与事务外销毁，并在 `failExecution` 同事务内、Plan 推进前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
+宿主专用回调把退出/连接观察与 PTY DELETE 结果绑定至原 Job/Attempt/Sandbox/Process/`agent_run` 审计引用。先提交旧凭据撤销与带唯一 `prepare_id` 的 pending 清理围栏，在事务外有界销毁沙箱（不跨销毁 I/O 持有 Canvas/Job/Lease 行锁，避免与 worker-plane 查询共享连接池时发生重入自锁），再以相同锁序重核同一份 pending 清理围栏与最新观测审计未变更后结清精确原终态 marker；围栏缺失、被替换或出现更新观测时拒绝用旧返回值收口并保留未确认状态。Dispatcher 失败路径在标记终态前先对已观测沙箱执行围栏与事务外销毁，并在 `failExecution` 同事务内、Plan 推进前完成 `agent_run` 结算，避免将已确认清理的失败误判为 `unknown_external_effect`。仅持久指定 worker 的消失确认可结清精确原终态 marker。失败、超时和提交失败均保留归属，独立 unknown 与历史无证据 run 不泛清；实际 caller 与 OOM 未核实分开，Job 详情按需展示证据与恢复限制。详见[CLI 专题](../AGENT_CLI_RUNTIME_ADAPTERS.md#pty-清理事实与精确对账1143)。
 
 断点内存 materializer 复用封存端完整 manifest schema、路径与容量限制，逐文件及会话原始字节重验摘要，拒绝文件/目录前缀冲突并独立持有字节；不读取新 owner、不写入沙箱、不消费授权、不启动 CLI，无自动派发。
 
