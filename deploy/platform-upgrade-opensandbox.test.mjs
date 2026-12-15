@@ -11,6 +11,7 @@ import {gzipSync} from 'node:zlib';
 import {
   ACTIVE_SANDBOX_CHECK_PY,
   OPENSANDBOX_ENV_KEY,
+  STAGED_RESTORE_PY,
   assertNoActiveOpenSandboxSandboxes,
   backupOpenSandboxData,
   ensureOpenSandboxImagePulled,
@@ -285,9 +286,9 @@ test('backupOpenSandboxData, verifyOpenSandboxBackup and restoreOpenSandboxData 
     if (args[0] === 'inspect') return inspectPayload({running});
     if (args[0] === 'run' && args.includes('-czf')) return archiveBytes;
     if (args[0] === 'run' && args.includes('-tzf')) return Buffer.from(listingOutput);
-    if (args[0] === 'run' && String(args.at(-1)).includes('tar -xzf')) {
+    if (args[0] === 'run' && args.includes('--entrypoint=/app/.venv/bin/python3') && args.at(-1) === STAGED_RESTORE_PY) {
       restoredInput = input;
-      return Buffer.from('');
+      return Buffer.from(JSON.stringify({restored: true, sqlite_verified: 1}));
     }
     throw new Error(`unexpected run ${args.join(' ')}`);
   };
@@ -320,21 +321,22 @@ test('backupOpenSandboxData, verifyOpenSandboxBackup and restoreOpenSandboxData 
   // Restore fails when running, succeeds when stopped, and verifies exact bytes.
   running = true;
   await assert.rejects(() => restoreOpenSandboxData({
-    dc, run, commandEnv: {}, schedulerImage: TARGET_SCHEDULER_IMAGE, recovery, generation: GENERATION, storageMount, backup: receipt,
+    dc, run, commandEnv: {}, schedulerImage: TARGET_SCHEDULER_IMAGE, restoreImage: SOURCE_OS_IMAGE, recovery, generation: GENERATION, storageMount, backup: receipt,
   }), /must be stopped before restoring/);
 
   running = false;
   const restored = await restoreOpenSandboxData({
-    dc, run, commandEnv: {}, schedulerImage: TARGET_SCHEDULER_IMAGE, recovery, generation: GENERATION, storageMount, backup: receipt,
+    dc, run, commandEnv: {}, schedulerImage: TARGET_SCHEDULER_IMAGE, restoreImage: SOURCE_OS_IMAGE, recovery, generation: GENERATION, storageMount, backup: receipt,
   });
   assert.equal(restored.restored, true);
+  assert.equal(restored.sqlite_verified, 1);
   assert.deepEqual(restoredInput, archiveBytes);
-  assert.ok(calls.some(args => args.includes('type=volume,source=deepsonar_opensandbox-data,target=/opensandbox-data')));
+  assert.ok(calls.some(args => args.includes('type=volume,source=deepsonar_opensandbox-data,target=/opensandbox-data') && args.includes(SOURCE_OS_IMAGE)));
 
   // Tampered file fails sha256 verification.
   await writeFile(join(recovery, receipt.file), Buffer.from('corrupted'));
   await assert.rejects(() => restoreOpenSandboxData({
-    dc, run, commandEnv: {}, schedulerImage: TARGET_SCHEDULER_IMAGE, recovery, generation: GENERATION, storageMount, backup: receipt,
+    dc, run, commandEnv: {}, schedulerImage: TARGET_SCHEDULER_IMAGE, restoreImage: SOURCE_OS_IMAGE, recovery, generation: GENERATION, storageMount, backup: receipt,
   }), /sha256 mismatch/);
 
   // Symlink backup file must be refused.
@@ -595,11 +597,11 @@ test('maintenanceHostAdapter orchestrates OpenSandbox upgrade, quiesced backup, 
         events.push('os-verify-tar');
         return Buffer.from('./\n./opensandbox.db\n');
       }
-      if (String(args.at(-1)).includes('tar -xzf')) {
+      if (args.includes('--entrypoint=/app/.venv/bin/python3') && args.at(-1) === STAGED_RESTORE_PY) {
         events.push('os-restore');
         // Unpack the gzipped payload fixture back into the simulated volume.
         osVolumeState.payload = Buffer.from('sqlite-1.3.0-bytes');
-        return Buffer.from('');
+        return Buffer.from(JSON.stringify({restored: true, sqlite_verified: 1}));
       }
       if (args.includes('/app/apps/scheduler/dist/platform-upgrade-schema-cli.js')) {
         const result = {schema: 'deepsonar.schema-upgrade-result/v1', ok: true, plan: {plan_hash: '3'.repeat(64), source_schema_version: 85, target_schema_version: 85, target_sql_sha256: '4'.repeat(64), risks: [], blocking_errors: []}};
@@ -1008,4 +1010,189 @@ test('ACTIVE_SANDBOX_CHECK_PY paginates real HTTP responses, ignores terminal st
   assert.equal(badAuthRes.status, 1);
   assert.equal(badAuthRes.stdout.trim(), 'OPENSANDBOX_ACTIVE_CHECK_UNAVAILABLE');
   assert.equal(badAuthRes.stdout.includes(secretKey), false);
+});
+
+test('STAGED_RESTORE_PY verifies real SQLite integrity in staging, preserves original volume on mid-write/corrupt failures, and swaps cleanly on success', async t => {
+  const pyCheck = spawnSync('python3', ['--version'], {encoding: 'utf8'});
+  if (pyCheck.status !== 0) {
+    t.skip('python3 unavailable');
+    return;
+  }
+  const workDir = await mkdtemp(join(tmpdir(), 'os-staged-restore-'));
+  t.after(() => rm(workDir, {recursive: true, force: true}));
+  const liveDir = join(workDir, 'live');
+  const seedDir = join(workDir, 'seed');
+  const {chmod, mkdir, readdir} = await import('node:fs/promises');
+  await mkdir(liveDir, {recursive: true});
+  await mkdir(seedDir, {recursive: true});
+
+  // Build a real 1.3.0 SQLite DB and pack it into a real tar.gz, plus corrupt/truncated/symlink archives.
+  const prep = spawnSync('python3', ['-c', `
+import gzip, io, os, sqlite3, sys, tarfile
+seed, live, work = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def make_db(path, label):
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE state (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    conn.execute("INSERT INTO state VALUES ('ver', ?)", (label,))
+    conn.commit()
+    conn.close()
+
+make_db(os.path.join(seed, "opensandbox.db"), "1.3.0")
+with open(os.path.join(seed, "meta.txt"), "w") as f:
+    f.write("from-1.3.0")
+
+make_db(os.path.join(live, "opensandbox.db"), "1.3.1-migrated")
+with open(os.path.join(live, "extra-1.3.1.txt"), "w") as f:
+    f.write("only-in-1.3.1")
+
+with tarfile.open(os.path.join(work, "valid.tar.gz"), "w:gz") as tar:
+    tar.add(seed, arcname=".")
+
+# Corrupt gzip/tar truncated mid-stream (simulates mid-extract failure).
+valid_bytes = open(os.path.join(work, "valid.tar.gz"), "rb").read()
+with open(os.path.join(work, "truncated.tar.gz"), "wb") as f:
+    f.write(valid_bytes[:max(16, len(valid_bytes) // 2)])
+
+# Valid tar.gz containing a corrupt SQLite DB (valid header + garbage pages).
+corrupt_db = os.path.join(work, "corrupt.db")
+with open(corrupt_db, "wb") as f:
+    f.write(b"SQLite format 3\\x00" + b"\\xff" * 4096)
+with tarfile.open(os.path.join(work, "corrupt-sqlite.tar.gz"), "w:gz") as tar:
+    tar.add(corrupt_db, arcname="./opensandbox.db")
+
+# Valid tar.gz containing a symlink member (must be rejected before swap).
+with tarfile.open(os.path.join(work, "symlink.tar.gz"), "w:gz") as tar:
+    info = tarfile.TarInfo("./evil-link")
+    info.type = tarfile.SYMTYPE
+    info.linkname = "/etc/passwd"
+    tar.addfile(info)
+`, seedDir, liveDir, workDir], {encoding: 'utf8'});
+  assert.equal(prep.status, 0, prep.stderr);
+
+  const liveHashBefore = createHash('sha256').update(await readFile(join(liveDir, 'opensandbox.db'))).digest('hex');
+  const runStageRestore = (tarPath, dir = liveDir) => spawnSync('python3', ['-c', STAGED_RESTORE_PY], {
+    input: readFileSync(tarPath),
+    env: {PATH: process.env.PATH, OPENSANDBOX_RESTORE_DIR: dir},
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+
+  // 1. Mid-extraction truncated stream fails and leaves live volume byte-for-byte unchanged with zero staging dirs left.
+  const truncRes = runStageRestore(join(workDir, 'truncated.tar.gz'));
+  assert.equal(truncRes.status, 1);
+  assert.equal(truncRes.stdout.trim(), 'OPENSANDBOX_RESTORE_STAGE_FAILED');
+  assert.equal(createHash('sha256').update(await readFile(join(liveDir, 'opensandbox.db'))).digest('hex'), liveHashBefore);
+  assert.equal(await readFile(join(liveDir, 'extra-1.3.1.txt'), 'utf8'), 'only-in-1.3.1');
+  assert.deepEqual((await readdir(liveDir)).filter(name => name.startsWith('.deepsonar-restore-')), []);
+
+  // 2. Corrupt SQLite DB inside valid tar.gz fails PRAGMA integrity_check BEFORE cutover and leaves live volume unchanged.
+  const corruptRes = runStageRestore(join(workDir, 'corrupt-sqlite.tar.gz'));
+  assert.equal(corruptRes.status, 1);
+  assert.equal(corruptRes.stdout.trim(), 'OPENSANDBOX_RESTORE_SQLITE_INVALID');
+  assert.equal(createHash('sha256').update(await readFile(join(liveDir, 'opensandbox.db'))).digest('hex'), liveHashBefore);
+  assert.equal(await readFile(join(liveDir, 'extra-1.3.1.txt'), 'utf8'), 'only-in-1.3.1');
+  assert.deepEqual((await readdir(liveDir)).filter(name => name.startsWith('.deepsonar-restore-')), []);
+
+  // 3. Symlink member in archive is rejected before cutover and leaves live volume unchanged.
+  const symRes = runStageRestore(join(workDir, 'symlink.tar.gz'));
+  assert.equal(symRes.status, 1);
+  assert.equal(symRes.stdout.trim(), 'OPENSANDBOX_RESTORE_STAGE_FAILED');
+  assert.equal(createHash('sha256').update(await readFile(join(liveDir, 'opensandbox.db'))).digest('hex'), liveHashBefore);
+
+  // 4. Read-only target volume fails permission check in staging without modifying live files.
+  if (process.getuid?.() !== 0) {
+    await chmod(liveDir, 0o500);
+    try {
+      const roRes = runStageRestore(join(workDir, 'valid.tar.gz'));
+      assert.equal(roRes.status, 1);
+      assert.equal(roRes.stdout.trim(), 'OPENSANDBOX_RESTORE_STAGE_FAILED');
+    } finally {
+      await chmod(liveDir, 0o700);
+    }
+    assert.equal(createHash('sha256').update(await readFile(join(liveDir, 'opensandbox.db'))).digest('hex'), liveHashBefore);
+  }
+
+  // 5. Leftover .deepsonar-restore-prev-* from interrupted swap fails closed.
+  const prevMarker = join(liveDir, '.deepsonar-restore-prev-deadbeef');
+  await mkdir(prevMarker);
+  const prevRes = runStageRestore(join(workDir, 'valid.tar.gz'));
+  assert.equal(prevRes.status, 1);
+  assert.equal(prevRes.stdout.trim(), 'OPENSANDBOX_PRIOR_RESTORE_INCOMPLETE');
+  await rm(prevMarker, {recursive: true, force: true});
+
+  // 6. Valid restore succeeds, swaps atomically, removes 1.3.1-only files, and cleans all temp dirs.
+  const okRes = runStageRestore(join(workDir, 'valid.tar.gz'));
+  assert.equal(okRes.status, 0, okRes.stderr || okRes.stdout);
+  assert.deepEqual(JSON.parse(okRes.stdout.trim()), {restored: true, sqlite_verified: 1});
+  assert.equal(await readFile(join(liveDir, 'meta.txt'), 'utf8'), 'from-1.3.0');
+  const entriesAfter = await readdir(liveDir);
+  assert.equal(entriesAfter.includes('extra-1.3.1.txt'), false);
+  assert.deepEqual(entriesAfter.filter(name => name.startsWith('.deepsonar-restore-')), []);
+  const checkVal = spawnSync('python3', ['-c', 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT v FROM state WHERE k=\'ver\'").fetchone()[0])', join(liveDir, 'opensandbox.db')], {encoding: 'utf8'});
+  assert.equal(checkVal.status, 0, checkVal.stderr);
+  assert.equal(checkVal.stdout.trim(), '1.3.0');
+});
+
+test('rollbackPreparing leaves original volume untouched and services stopped when staged restore fails midway', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'maint-os-restore-fail-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const envPath = join(directory, '.env');
+  const initialEnv = [
+    `DEEPSONAR_VERSION=0.8.8`,
+    `DEEPSONAR_SCHEDULER_IMAGE=${TARGET_SCHEDULER_IMAGE}`,
+    `DEEPSONAR_WEB_IMAGE=${TARGET_WEB_IMAGE}`,
+    `DEEPSONAR_IMAGE_ADMISSION_IMAGE=${TARGET_ADMISSION_IMAGE}`,
+    `${OPENSANDBOX_ENV_KEY}=${TARGET_OS_IMAGE}`,
+  ].join('\n') + '\n';
+  await writeFile(envPath, initialEnv);
+  const backupBytes = gzipSync(Buffer.from('verified-archive-bytes'));
+  const backupSha = createHash('sha256').update(backupBytes).digest('hex');
+  await durablePrivateWrite(join(directory, '.upgrade', opensandboxBackupFilename(GENERATION)), backupBytes);
+  const state = {
+    generation: GENERATION,
+    binding: {fixture: true},
+    target: {version: '0.8.8', values: {DEEPSONAR_SCHEDULER_IMAGE: TARGET_SCHEDULER_IMAGE}},
+    receipts: {
+      startPreparing: {started: true},
+      backup: {opensandbox_backup: {file: opensandboxBackupFilename(GENERATION), sha256: backupSha}},
+    },
+  };
+  const saved = {
+    generation: GENERATION,
+    bindingHash: createHash('sha256').update(JSON.stringify(state.binding)).digest('hex'),
+    source: {role: 'deepsonar', password: 'pw', database: 'deepsonar', port: 5432, env: initialEnv, values: {DEEPSONAR_VERSION: '0.8.7'}},
+    admin: {role: 'ds_maintenance_1', password: 'x'.repeat(64)},
+    adminOperationId: GENERATION,
+    runtime: {role: 'ds_runtime_1', password: 'y'.repeat(64)},
+    rollbackRuntime: {role: 'ds_rollback_1', password: 'z'.repeat(64)},
+    candidateDatabase: 'ds_upgrade_candidate',
+    inventory: {nodes: []},
+    registeredWorkerIds: [],
+    opensandbox: {managed: true, changed: true, sourceImage: SOURCE_OS_IMAGE, targetImage: TARGET_OS_IMAGE, storageMount: {type: 'volume', name: 'deepsonar_opensandbox-data', destination: '/var/lib/opensandbox'}},
+  };
+  await durablePrivateWrite(join(directory, '.upgrade', `identity-${GENERATION}.json`), JSON.stringify(saved));
+  let osRunning = true;
+  let upCalled = false;
+  const run = (args, input) => {
+    if (args[0] === 'compose' && args.includes('config')) return Buffer.from(JSON.stringify({services: {postgres: {}, scheduler: {environment: {}}}}));
+    if (args[0] === 'compose' && args.includes('ps')) return Buffer.from(args.at(-1) === 'opensandbox' ? OS_CONTAINER_ID : PG_CONTAINER_ID);
+    if (args[0] === 'compose' && args.includes('stop')) {osRunning = false; return Buffer.from('');}
+    if (args[0] === 'compose' && args.includes('up')) {upCalled = true; return Buffer.from('');}
+    if (args[0] === 'inspect') return inspectPayload({image: TARGET_OS_IMAGE, running: osRunning});
+    if (args[0] === 'run' && args.includes('-tzf')) return Buffer.from('./\n./opensandbox.db\n');
+    if (args[0] === 'run' && args.at(-1) === STAGED_RESTORE_PY) throw new Error('simulated ENOSPC in staged restore');
+    if (input) {
+      const {sql} = JSON.parse(input);
+      if (sql.includes("'claims_paused'")) return Buffer.from(JSON.stringify([{value: {claims_paused: true, reason: 'platform_upgrade', drained: true, in_flight: {total: 0}, effect_pending_attempts: 0, unknown_effect_attempts: 0}}]));
+      if (sql.includes('FROM runtime_image_scans')) return Buffer.from(JSON.stringify([{value: JSON.stringify({active: 0, stale: 0})}]));
+      if (sql.includes('SELECT rolcanlogin')) return Buffer.from('[{"value":false}]');
+    }
+    throw new Error(`unexpected ${args.join(' ')}`);
+  };
+  const io = maintenanceHostAdapter({directory, run});
+  await assert.rejects(io.rollbackPreparing(state), /simulated ENOSPC in staged restore/);
+  assert.equal(osRunning, false, 'opensandbox must remain stopped in maintenance mode');
+  assert.equal(upCalled, false, 'failed restore must never recreate or start old opensandbox');
+  assert.equal(await readFile(envPath, 'utf8'), initialEnv, '.env must not be mutated before restore succeeds');
 });

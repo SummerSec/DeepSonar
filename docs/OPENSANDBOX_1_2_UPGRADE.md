@@ -43,14 +43,14 @@
   2. `fence` 在停止平台业务服务后，在容器内复用鉴权只读 `GET /v1/sandboxes` 分页核查确认无活动/未知状态沙箱（仅忽略 `Terminated` / `Failed`，未知状态 fail closed），随后停止 `opensandbox`；
   3. `backup` 在确认 `opensandbox` 已停止后，以无网只读容器只读挂载 `/var/lib/opensandbox` 打包至 `.upgrade/opensandbox-data-<generation>.tar.gz`（私有权限），并在 `verifyBackup` 校验 SHA-256、非符号链接与 `tar -tzf` 路径安全（拒绝绝对路径与 `..`）；
   4. `configurePreparing` / `startPreparing` 将目标摘要写入 `.env` 的 `OPENSANDBOX_SERVER_IMAGE`，不带 `--no-deps` 与 `--wait` 启动 `opensandbox`（同步以目标镜像执行 `opensandbox-resource-preflight` 并兼容 Podman），轮询核验 `Config.Image` 与 `management-health.py` 后再启动业务服务；
-  5. `rollbackPreparing` 停止目标 `opensandbox`、校验并恢复 `.upgrade/opensandbox-data-<generation>.tar.gz` 至 `/var/lib/opensandbox`（目标可能已启动但缺少已验证备份时 fail closed）、将 `.env` 的 `OPENSANDBOX_SERVER_IMAGE` 显式写回 `sourceImage` 并以 `--no-start` 重建停机容器；`resume-rollback` 按 `sourceImage` 重启并核验就绪，源代激活后的前向修复不再覆盖现网卷数据；
-  6. 受管远程 Worker 在 `prepare` 阶段对 `opensandbox` 与 `opensandbox-resource-preflight` 写入目标摘要 overlay、变更前打包受保护备份 `.upgrade/<generation>/opensandbox-data.tar.gz`、先执行 `opensandbox-resource-preflight` 再启动并核验运行镜像，回滚时校验并恢复对应代备份。
+  5. `rollbackPreparing` 停止目标 `opensandbox`、校验 `.upgrade/opensandbox-data-<generation>.tar.gz` 并在目标卷同文件系统临时暂存目录完成解包、磁盘写权限实测与 SQLite `PRAGMA integrity_check` 校验后才执行同文件系统原子切回（目标可能已启动但缺已验证备份、或暂存解包/SQLite 校验中途失败时 fail closed，保持原卷原样与维护停机状态），随后将 `.env` 的 `OPENSANDBOX_SERVER_IMAGE` 显式写回 `sourceImage` 并以 `--no-start` 重建停机容器；`resume-rollback` 按 `sourceImage` 重启并核验就绪，源代激活后的前向修复不再覆盖现网卷数据；
+  6. 受管远程 Worker 在 `prepare` 阶段对 `opensandbox` 与 `opensandbox-resource-preflight` 写入目标摘要 overlay、变更前打包受保护备份 `.upgrade/<generation>/opensandbox-data.tar.gz` 并写入区分 `backup`/`unchanged`/`no_volume`/`fresh` 的绑定回执、先执行 `opensandbox-resource-preflight` 再启动并核验运行镜像；回滚时缺失备份目录或回执且缺少「容器未离开源镜像」的正面证据一律在 `compose up` 前阻断，恢复同样采用暂存目录 SQLite 校验与原子切回。
 
 | 注意力成本 | 自动处理 | 保留给人的判断 |
 | --- | --- | --- |
 | 升级后 OpenSandbox 版本对齐与回滚 | 维护与自动补丁升级同步拉取、验活停机、打包 `/var/lib/opensandbox`、切换 `OPENSANDBOX_SERVER_IMAGE`、执行资源预检与健康校验，失败按备份完整回退；不新增配置项、通知或人工确认步骤 | 自定义私有镜像 pin、外置 Kubernetes 集群升级与排空受阻时的运维处置 |
 
-**验证范围与边界**：离线单测与受控生命周期回归见 [platform-upgrade-opensandbox.test.mjs](../deploy/platform-upgrade-opensandbox.test.mjs) 与 [platform-upgrade-nodes.test.mjs](../deploy/platform-upgrade-nodes.test.mjs)（接入 `pnpm ci:unit:platform-upgrade-maintenance`），覆盖 `.env` 规范校验、作用域排除、`git pull` 后版本差识别、真实 `python3` 本机 HTTP 分页探针与脱敏、停机备份/篡改/路径穿越/符号链接拒绝、启动顺序、回滚恢复与前向修复不覆写，以及远程 Worker 预检/备份恢复/镜像校验。离线与替身回归不代替真实非空 SQLite 卷上的 Docker/Windows/Podman 生产实机升级与回滚验收，最终工程验收以对应 SHA 的 GitHub Actions 为准。
+**验证范围与边界**：离线单测与受控生命周期回归见 [platform-upgrade-opensandbox.test.mjs](../deploy/platform-upgrade-opensandbox.test.mjs) 与 [platform-upgrade-nodes.test.mjs](../deploy/platform-upgrade-nodes.test.mjs)（接入 `pnpm ci:unit:platform-upgrade-maintenance`），覆盖 `.env` 规范校验、作用域排除、`git pull` 后版本差识别、真实 `python3` 本机 HTTP 分页探针与脱敏、真实 `python3`/`sqlite3` 暂存恢复（中途截断/只读/损坏 SQLite/符号链接/未完成切回均保原卷不变）、回滚停机保护，以及远程 Worker 预检/备份恢复/缺回执与缺目录阻断/镜像校验。真实 Docker 隔离非空 SQLite 卷 `1.3.0 → 1.3.1 → 失败恢复保原卷 → 暂存回退 1.3.0` 回归见 [platform-upgrade-opensandbox.integration.test.mjs](../deploy/platform-upgrade-opensandbox.integration.test.mjs)（接入 `pnpm ci:integration:platform-upgrade`，在 `gate-db-core` 的 `DEEPSONAR_FENCE_PG_TEST=1` 隔离 Docker 中执行）。上述回归不代替 Windows、Podman 或生产实机升级与回滚验收，最终工程验收以对应 SHA 的 GitHub Actions 为准。
 
 **独立 SDK 的历史来源**：同级工作树 `DeepSonar-opensandbox-1.2` 使用分支 `agent/opensandbox-1.2-upgrade`，基于 2026-11-01 的干净 main 提交 `e219b53f1e4101b1b64fc97537c15f8eb582d87f`。
 

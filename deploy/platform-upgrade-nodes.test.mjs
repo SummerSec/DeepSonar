@@ -70,7 +70,7 @@ async function fixture(kind = "worker", { withPreflight = false, initialOpenSand
     if (onBinaryRun) return onBinaryRun(args, input);
     if (args.includes("-czf")) return Buffer.from("worker-os-archive-bytes");
     if (args.includes("-tzf")) return Buffer.from("./\n./opensandbox.db\n");
-    if (String(args.at(-1)).includes("tar -xzf")) return Buffer.from("");
+    if (args.includes("--entrypoint=/app/.venv/bin/python3")) return Buffer.from(JSON.stringify({ restored: true, sqlite_verified: 1 }));
     throw new Error(`unexpected binary command ${args.join(" ")}`);
   };
   const inventory = { nodes: [node] };
@@ -254,7 +254,7 @@ test('worker preparation upgrades OpenSandbox with preflight, backs up and resto
     await assert.rejects(() => f.runner.inspect({ id: "fixture", generation }), /worker opensandbox image mismatch/);
     f.rows().find(row => row.Config.Labels["com.docker.compose.service"] === "opensandbox").Config.Image = targetOs;
 
-    // Rollback generation restores verified backup and pins OpenSandbox back to sourceOs.
+    // Rollback generation restores verified backup via staged Python restore and pins OpenSandbox back to sourceOs.
     const rollbackResult = await f.runner.prepareWorker({
       ...workerRequest,
       generation: rollbackGen,
@@ -263,10 +263,11 @@ test('worker preparation upgrades OpenSandbox with preflight, backs up and resto
       restoreOpensandboxBackupFromGeneration: generation,
     });
     assert.equal(rollbackResult.opensandbox_image, sourceOs);
-    assert.ok(f.binaryCalls.some(call => String(call.args.at(-1)).includes("tar -xzf")));
+    assert.ok(f.binaryCalls.some(call => call.args.includes("--entrypoint=/app/.venv/bin/python3") && call.args.includes(sourceOs)));
 
-    // Tampered backup archive must fail closed on rollback restore.
+    // Tampered backup archive must fail closed on rollback restore before compose up.
     await writeFile(join(f.directory, ".upgrade", generation, "opensandbox-data.tar.gz"), Buffer.from("tampered"));
+    const upsBeforeTamper = f.calls.filter(args => args.includes("up")).length;
     await assert.rejects(() => f.runner.prepareWorker({
       ...workerRequest,
       generation: "33333333-3333-4333-8333-333333333333",
@@ -274,5 +275,90 @@ test('worker preparation upgrades OpenSandbox with preflight, backs up and resto
       opensandboxImage: sourceOs,
       restoreOpensandboxBackupFromGeneration: generation,
     }), /sha256 mismatch/);
+    assert.equal(f.calls.filter(args => args.includes("up")).length, upsBeforeTamper);
   } finally { await f.cleanup(); }
+});
+
+test('worker rollback fails closed when switched worker is missing backup receipt or backup directory and never starts old image', async () => {
+  const sourceOs = `docker.io/opensandbox/server@sha256:${"1".repeat(64)}`;
+  const targetOs = `docker.io/opensandbox/server@sha256:${"2".repeat(64)}`;
+  const mounts = [{ Type: "volume", Name: "worker_opensandbox-data", Destination: "/var/lib/opensandbox" }];
+
+  // Case 1: Worker switched to targetOs, then opensandbox-backup.json receipt disappeared.
+  const f1 = await fixture("worker", { withPreflight: true, initialOpenSandboxImage: sourceOs, opensandboxMounts: mounts });
+  try {
+    await f1.runner.prepareWorker({ ...workerRequest, opensandboxImage: targetOs });
+    await rm(join(f1.directory, ".upgrade", generation, "opensandbox-backup.json"));
+    const upsBefore = f1.calls.filter(args => args.includes("up")).length;
+    await assert.rejects(() => f1.runner.prepareWorker({
+      ...workerRequest,
+      generation: "22222222-2222-4222-8222-222222222222",
+      version: "0.5.6",
+      opensandboxImage: sourceOs,
+      restoreOpensandboxBackupFromGeneration: generation,
+    }), /backup receipt missing/);
+    assert.equal(f1.calls.filter(args => args.includes("up")).length, upsBefore, 'must never start old image without receipt');
+    assert.equal(f1.rows().every(row => !row.State.Running), true, 'worker services must remain stopped');
+  } finally { await f1.cleanup(); }
+
+  // Case 2: Worker switched to targetOs, then entire prior generation backup directory disappeared.
+  const f2 = await fixture("worker", { withPreflight: true, initialOpenSandboxImage: sourceOs, opensandboxMounts: mounts });
+  try {
+    await f2.runner.prepareWorker({ ...workerRequest, opensandboxImage: targetOs });
+    await rm(join(f2.directory, ".upgrade", generation), { recursive: true, force: true });
+    const upsBefore = f2.calls.filter(args => args.includes("up")).length;
+    await assert.rejects(() => f2.runner.prepareWorker({
+      ...workerRequest,
+      generation: "22222222-2222-4222-8222-222222222222",
+      version: "0.5.6",
+      opensandboxImage: sourceOs,
+      restoreOpensandboxBackupFromGeneration: generation,
+    }), /backup directory missing/);
+    assert.equal(f2.calls.filter(args => args.includes("up")).length, upsBefore, 'must never start old image without backup dir');
+    assert.equal(f2.rows().every(row => !row.State.Running), true, 'worker services must remain stopped');
+  } finally { await f2.cleanup(); }
+
+  // Case 3: Worker never switched (never reached by prior generation and still running sourceOs) can roll back safely.
+  const f3 = await fixture("worker", { withPreflight: true, initialOpenSandboxImage: sourceOs, opensandboxMounts: mounts });
+  try {
+    const res = await f3.runner.prepareWorker({
+      ...workerRequest,
+      generation: "22222222-2222-4222-8222-222222222222",
+      version: "0.5.6",
+      opensandboxImage: sourceOs,
+      restoreOpensandboxBackupFromGeneration: generation,
+    });
+    assert.equal(res.opensandbox_image, sourceOs);
+  } finally { await f3.cleanup(); }
+
+  // Case 4: Mid-restore failure during worker rollback leaves worker stopped and never starts old image.
+  let failRestore = false;
+  const f4 = await fixture("worker", {
+    withPreflight: true,
+    initialOpenSandboxImage: sourceOs,
+    opensandboxMounts: mounts,
+    onBinaryRun: args => {
+      if (args.includes("-czf")) return Buffer.from("worker-os-archive-bytes");
+      if (args.includes("-tzf")) return Buffer.from("./\n./opensandbox.db\n");
+      if (args.includes("--entrypoint=/app/.venv/bin/python3")) {
+        if (failRestore) throw new Error("simulated worker restore ENOSPC");
+        return Buffer.from(JSON.stringify({ restored: true, sqlite_verified: 1 }));
+      }
+      throw new Error(`unexpected ${args.join(" ")}`);
+    },
+  });
+  try {
+    await f4.runner.prepareWorker({ ...workerRequest, opensandboxImage: targetOs });
+    failRestore = true;
+    const upsBefore = f4.calls.filter(args => args.includes("up")).length;
+    await assert.rejects(() => f4.runner.prepareWorker({
+      ...workerRequest,
+      generation: "22222222-2222-4222-8222-222222222222",
+      version: "0.5.6",
+      opensandboxImage: sourceOs,
+      restoreOpensandboxBackupFromGeneration: generation,
+    }), /simulated worker restore ENOSPC/);
+    assert.equal(f4.calls.filter(args => args.includes("up")).length, upsBefore, 'failed worker restore must never start old image');
+    assert.equal(f4.rows().every(row => !row.State.Running), true, 'worker services must remain stopped');
+  } finally { await f4.cleanup(); }
 });
