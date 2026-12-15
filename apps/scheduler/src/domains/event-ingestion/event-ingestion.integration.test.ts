@@ -984,14 +984,15 @@ if (!testDatabaseUrl) {
       );
 
       // 真实 HTTP 鉴权与收口门联动
-      const prevAuth = process.env.DEEPSONAR_AUTH_REQUIRED;
-      process.env.DEEPSONAR_AUTH_REQUIRED = "true";
-      const [{ default: Fastify }, { registerJobControlRoutes }, { authHook, generateToken }, { getTaskReportAvailability }] = await Promise.all([
+      const [{ default: Fastify }, { registerJobControlRoutes }, { authHook, generateToken }, { config }, { getTaskReportAvailability }] = await Promise.all([
         import("fastify"),
         import("../job-control/routes.js"),
         import("../../auth.js"),
+        import("../../config.js"),
         import("../../report.js"),
       ]);
+      const prevConfigAuth = config.auth.required;
+      (config.auth as { required: boolean }).required = true;
       const httpApp = Fastify({ logger: false });
       httpApp.addHook("onRequest", authHook);
       registerJobControlRoutes(httpApp);
@@ -1069,8 +1070,7 @@ if (!testDatabaseUrl) {
         await sql`DELETE FROM events WHERE job_id = ${probeAttemptJobId}`;
         await sql`DELETE FROM event_dedup WHERE job_id = ${probeAttemptJobId}`;
         await sql`DELETE FROM api_tokens WHERE token_prefix = ANY(${[adminTok.prefix, opTok.prefix, otherAdminTok.prefix]})`;
-        if (prevAuth === undefined) delete process.env.DEEPSONAR_AUTH_REQUIRED;
-        else process.env.DEEPSONAR_AUTH_REQUIRED = prevAuth;
+        (config.auth as { required: boolean }).required = prevConfigAuth;
       }
 
       await sql`DELETE FROM job_attempt_effects WHERE id = ANY(${[unmatchedUnknown.id, provEffect.id]})`;
