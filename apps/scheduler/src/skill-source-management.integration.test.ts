@@ -122,6 +122,111 @@ if (!databaseUrl) {
         assert.equal(bound.project_enabled, expected); assert.equal(bound.catalog_snapshot_hash, hash);
         assert.equal(bound.source_instance_id, current!.source_instance_id);
       }
+
+      // #1609 P1-3 / #1588：v0.8.3 漏种 DeepSonar-Skills（f250...）显式可审计恢复全边界回归
+      const { DEEPSONAR_SKILLS_SOURCE_ID, OFFICIAL_SKILL_SOURCE_ID } = await import("./domains/skill-source/official-catalog.js");
+      const { recoverOfficialSkillsSource } = await import("./domains/skill-source/official-skills-recovery.js");
+
+      // 1) 已存在时拒绝重复恢复；项目限定令牌拒绝访问
+      projectScope = projectA;
+      const deniedRecover = await app.inject({
+        method: "POST",
+        url: "/skill-sources/official-skills/recover",
+        payload: { confirm: true, reason: "project token must be denied" },
+      });
+      assert.equal(deniedRecover.statusCode, 403);
+      assert.equal(deniedRecover.json().error_code, "PLATFORM_SCOPE_REQUIRED");
+      projectScope = null;
+
+      const alreadyPresent = await app.inject({
+        method: "POST",
+        url: "/skill-sources/official-skills/recover",
+        payload: { confirm: true, reason: "check already present error" },
+      });
+      assert.equal(alreadyPresent.statusCode, 409);
+      assert.equal(alreadyPresent.json().error_code, "OFFICIAL_SKILLS_ALREADY_PRESENT");
+
+      // 2) 模拟 v0.8.2 -> v0.8.3 漏种（无删除审计，仅缺失 f250...），且项目 A 停用了 f150...
+      await sql`DELETE FROM skill_sources WHERE id = ${DEEPSONAR_SKILLS_SOURCE_ID}`;
+      await sql`INSERT INTO project_skill_sources (project_id, skill_source_id, enabled) VALUES (${projectA}, ${OFFICIAL_SKILL_SOURCE_ID}, false) ON CONFLICT (project_id, skill_source_id) DO UPDATE SET enabled = false`;
+
+      // 3) 冲突保护：手工登记了同规范仓库地址的随机 UUID 行 -> 必须显式报告冲突拒绝，不制造歧义
+      const manualConflict = await app.inject({
+        method: "POST",
+        url: "/skill-sources",
+        payload: { name: "Manual-Skills-Alias", repo_url: "https://github.com/summersec/deepsonar-skills/", branch: "refs/heads/main" },
+      });
+      assert.equal(manualConflict.statusCode, 201, manualConflict.payload);
+      const manualId = manualConflict.json().id;
+      const conflictResp = await app.inject({
+        method: "POST",
+        url: "/skill-sources/official-skills/recover",
+        payload: { confirm: true, reason: "recover with canonical repo alias conflict" },
+      });
+      assert.equal(conflictResp.statusCode, 409, conflictResp.payload);
+      assert.equal(conflictResp.json().error_code, "OFFICIAL_SKILLS_RECOVERY_CONFLICT");
+      assert.equal(conflictResp.json().details.conflict_kind, "canonical_repo");
+      assert.equal(conflictResp.json().details.conflict_source_id, manualId);
+      await sql`DELETE FROM skill_sources WHERE id = ${manualId}`;
+
+      // 4) 写入审计失败必须整笔回滚，不能留下半写出的 f250... 行
+      await assert.rejects(
+        recoverOfficialSkillsSource(
+          sql,
+          { confirm: true, reason: "simulated audit write failure rollback" },
+          { name: "source-fixture" },
+          { recordAudit: async () => { throw new Error("SIMULATED_AUDIT_FAILURE"); } },
+        ),
+        /SIMULATED_AUDIT_FAILURE/,
+      );
+      assert.equal((await sql`SELECT id FROM skill_sources WHERE id = ${DEEPSONAR_SKILLS_SOURCE_ID}`).length, 0);
+
+      // 5) 平台停用/隔离保留 + dry_run + 正常恢复与审计同事务落库
+      await sql`UPDATE skill_sources SET trust_status = 'disabled', enabled = false WHERE id = ${OFFICIAL_SKILL_SOURCE_ID}`;
+      const dryRunResp = await app.inject({
+        method: "POST",
+        url: "/skill-sources/official-skills/recover",
+        payload: { confirm: true, reason: "dry run check disabled inheritance", dry_run: true },
+      });
+      assert.equal(dryRunResp.statusCode, 200, dryRunResp.payload);
+      assert.equal(dryRunResp.json().dry_run, true);
+      assert.equal(dryRunResp.json().recovered, false);
+      assert.deepEqual(dryRunResp.json().inherited, {
+        trust_status: "disabled",
+        enabled: false,
+        auto_update: "default",
+        copied_project_disables: 1,
+      });
+      assert.equal((await sql`SELECT id FROM skill_sources WHERE id = ${DEEPSONAR_SKILLS_SOURCE_ID}`).length, 0);
+
+      const recoveredDisabled = await app.inject({
+        method: "POST",
+        url: "/skill-sources/official-skills/recover",
+        payload: { confirm: true, reason: "recover missed v0.8.3 seed preserving disabled state" },
+      });
+      assert.equal(recoveredDisabled.statusCode, 201, recoveredDisabled.payload);
+      assert.equal(recoveredDisabled.json().recovered, true);
+      assert.equal(recoveredDisabled.json().source.id, DEEPSONAR_SKILLS_SOURCE_ID);
+      assert.equal(recoveredDisabled.json().source.trust_status, "disabled");
+      assert.equal(recoveredDisabled.json().source.enabled, false);
+      assert.equal(recoveredDisabled.json().source.auto_update, "default");
+      const [copiedDisable] = await sql`SELECT enabled FROM project_skill_sources WHERE project_id = ${projectA} AND skill_source_id = ${DEEPSONAR_SKILLS_SOURCE_ID}`;
+      assert.equal(copiedDisable?.enabled, false, "project-level disable must be inherited onto recovered f250...");
+      const [recoverAudit] = await sql`SELECT action, actor_id, after_json FROM audit_logs WHERE action = 'skill_source.official_skills_recover' AND resource_id = ${DEEPSONAR_SKILLS_SOURCE_ID} ORDER BY id DESC LIMIT 1`;
+      assert.equal(recoverAudit?.actor_id, "source-fixture");
+      assert.equal(recoverAudit?.after_json?.copied_project_disables, 1);
+
+      // 6) 通过管理 API 显式删除 f250...（同事务写入 skill_source.delete 审计）后，再次恢复必须被 fail-closed 拒绝
+      const deletedResp = await app.inject({ method: "DELETE", url: `/skill-sources/${DEEPSONAR_SKILLS_SOURCE_ID}` });
+      assert.equal(deletedResp.statusCode, 200, deletedResp.payload);
+      const resurrectResp = await app.inject({
+        method: "POST",
+        url: "/skill-sources/official-skills/recover",
+        payload: { confirm: true, reason: "must refuse resurrecting explicitly deleted source" },
+      });
+      assert.equal(resurrectResp.statusCode, 409, resurrectResp.payload);
+      assert.equal(resurrectResp.json().error_code, "OFFICIAL_SKILLS_EXPLICITLY_DELETED");
+      assert.equal((await sql`SELECT id FROM skill_sources WHERE id = ${DEEPSONAR_SKILLS_SOURCE_ID}`).length, 0);
     } finally {
       await closeApp?.(); await closeSql?.();
       if (created) await admin.unsafe(`DROP DATABASE "${name}"`);

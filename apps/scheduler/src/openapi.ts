@@ -3108,6 +3108,25 @@ const OPS: Op[] = [
       },
     },
   },
+  {
+    method: "post",
+    path: "/skill-sources/official-skills/recover",
+    summary: "显式可审计恢复 v0.8.3 漏种的官方 DeepSonar-Skills 业务源",
+    description: "仅面向平台管理员（非项目限定 skills:write）。用于此前已由 v0.8.2 升级至 v0.8.3 时因重建漏种而缺少 f250... 的实例：显式核对无 f250... 删除审计、内置源 f150... 已指向 DeepSonar.git 且无同 ID/同名/同规范地址冲突后，在同一事务内补建 f250...、继承平台信任/启停与项目级停用记录并写入 audit_logs；支持 dry_run 预演，绝不凭缺行自动复活。",
+    scope: "skills:write",
+    tags: ["Skills"],
+    successStatus: "201",
+    body: {
+      type: "object",
+      additionalProperties: false,
+      required: ["confirm", "reason"],
+      properties: {
+        confirm: { type: "boolean", enum: [true], description: "必须显式传 true 确认当前实例确属漏种而非主动删除" },
+        reason: { type: "string", minLength: 8, maxLength: 512, description: "恢复操作依据，写入审计记录" },
+        dry_run: { type: "boolean", description: "仅校验冲突与继承策略，不写入数据库" },
+      },
+    },
+  },
   { method: "delete", path: "/skill-sources/{id}", summary: "删除模块源", scope: "skills:write", tags: ["Skills"] },
 
   // credentials

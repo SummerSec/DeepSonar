@@ -243,6 +243,7 @@ const ROUTE_SCOPES: Record<string, string> = {
   "GET /skill-sources": "skills:read",
   "GET /skill-sources/:id": "skills:read",
   "POST /skill-sources": "skills:write",
+  "POST /skill-sources/official-skills/recover": "skills:write",
   "POST /skill-sources/:id/sync": "skills:write",
   "POST /skill-sources/:id/trust": "skills:write",
   "PATCH /skill-sources/:id/auto-update": "skills:write",
