@@ -345,7 +345,7 @@ exit 0
     assert.notEqual(invalid.status, 0, "unknown channel must be rejected before the CLI runs");
     assert.match(invalid.stdout + invalid.stderr, /github|dockerhub|aliyun-acr/u);
 
-    const withOverride = run(["-ComposeFile", "docker-compose.prod.yml", "-ComposeFile", "docker-compose.override.yml"]);
+    const withOverride = run(["-ComposeFile", "docker-compose.prod.yml,docker-compose.override.yml"]);
     assert.equal(withOverride.status, 0, withOverride.stdout + withOverride.stderr);
     const composeForwarded = readFileSync(capture).toString("utf8").split("\0").filter(Boolean);
     assert.deepEqual(

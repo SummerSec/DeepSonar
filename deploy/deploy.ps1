@@ -51,8 +51,11 @@ if ($Action -eq "upgrade") {
   if ($Scheduler) { $upgradeArgs += @("--scheduler", $Scheduler) }
   if ($NodePath) { $upgradeArgs += @("--node-path", $NodePath) }
   if ($ComposeFile) {
-    foreach ($file in $ComposeFile) {
-      if ($file) { $upgradeArgs += @("--compose-file", $file) }
+    foreach ($entry in $ComposeFile) {
+      foreach ($file in ($entry -split ",")) {
+        $trimmed = $file.Trim()
+        if ($trimmed) { $upgradeArgs += @("--compose-file", $trimmed) }
+      }
     }
   }
   if ($RegistryChannel) { $upgradeArgs += @("--registry-channel", $RegistryChannel) }

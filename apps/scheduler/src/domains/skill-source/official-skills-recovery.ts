@@ -94,12 +94,12 @@ export async function recoverOfficialSkillsSource(
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`skill-source-register:${lockKey}`}, 0))`;
 
     const [deletedAudit] = await tx`
-      SELECT id, created_at
+      SELECT id, at
       FROM audit_logs
       WHERE action = 'skill_source.delete'
         AND resource_type = 'skill_source'
         AND resource_id = ${DEEPSONAR_SKILLS_SOURCE_ID}
-      ORDER BY created_at DESC, id DESC
+      ORDER BY at DESC, id DESC
       LIMIT 1`;
     if (deletedAudit) {
       throw new OfficialSkillsRecoveryError(
