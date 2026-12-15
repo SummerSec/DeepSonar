@@ -1,7 +1,7 @@
 # 07 部署视图
 
 > 状态：**as-built**（#741）。描述生产 Compose、运行时网络、镜像准入、远程 Worker/设备和多副本限制；地址与凭据由部署环境提供。
-> 同步日期：2026-12-14
+> 同步日期：2026-12-15
 
 部署事实来自 `deploy/` 下的 Compose 文件、运行时包和镜像准入代码。下图省略环境变量值、镜像摘要和密钥，仅保留拓扑和连接方向。
 
@@ -91,7 +91,7 @@ OpenHarmony Fuzz 的工具链与发布检查（核对 2026-11-01）见[发布契
 
 ## OpenSandbox 升级部署基线（IR-001 / IR-003）
 
-- **1.3.0 成组锁定（#1485）**：三份部署配置显式保留原 execd 进程行为，入口、出站模式与权限不变。双架构对照和回退条件见[正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
+- **Server 1.3.1 端口冲突修复升级（#1645）与 1.3.0 基线（#1485）**：SDK、execd、定制 egress 基底与外置 Kubernetes Compose（`docker-compose.opensandbox.k8s.yml`）继续固定在 1.3.0，四处 Docker 默认 Server 引用升级为官方 1.3.1 不可变多架构摘要（含 Docker egress 宿主端口冲突重试）并记录 1.3.0 上一镜像引用（非带现有持久化 SQLite 数据的已验证回退路径；严禁将 1.3.0 直接读取 1.3.1 已迁移持久卷当作回退方案，生产或远程 Worker 采纳前须先用含既有状态的可丢弃副本验收升级与备份恢复）；三份部署配置继续显式保留 `execd_run_as_init = false`，入口、出站模式、健康探针、资源预检与权限不变。双架构端口冲突对照、CI 日志白名单分类输出和持久状态回退边界见 [1.3.1 升级验收](../OPENSANDBOX_1_2_UPGRADE.md#server-131-升级与-linux-宿主端口冲突验收1645) 与 [1.3.0 正式版验收](../OPENSANDBOX_1_2_UPGRADE.md#正式版-130-兼容性验收1485)。
 - **版本与网络基线**：已安装 SDK 与 server/execd/egress 镜像索引由 [版本定义](../../packages/runtime-sandbox/src/opensandbox-version.ts) 成组锁定，与 [`package.json`](../../packages/runtime-sandbox/package.json)、[`pnpm-lock.yaml`](../../pnpm-lock.yaml)、Compose/配置和夹具同步升级。
 
   所有 Docker、Kubernetes 及外部集群 TOML 均保持直连，版本锁定升级不会自动开启 gateway；未来切换 gateway 须先做嵌套 `ingress.gateway`/`route` 预检与目标后端独立验证。

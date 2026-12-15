@@ -13,9 +13,9 @@ export function isManagedRuntimeResource(resource: { jobId?: string | null; atte
     && CANONICAL_RUNTIME_UUID_RE.test(String(resource.attemptId ?? ""));
 }
 
-/** Official multi-arch index digests. Bump with SDK; never latest. */
+/** Official multi-arch index digests. Docker server pinned to 1.3.1 (#1645); SDK/execd/external-K8s compose stay 1.3.0; never latest. */
 export const OPENSANDBOX_SERVER_IMAGE =
-  "docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160";
+  "docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985";
 export const OPENSANDBOX_EXECD_IMAGE =
   "docker.io/opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167";
 export const OPENSANDBOX_EGRESS_IMAGE =

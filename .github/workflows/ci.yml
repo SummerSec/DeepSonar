@@ -118,7 +118,8 @@ jobs:
             agent-harness/reverse-suite-plan.test.mjs \
             agent-harness/image-cache-trust.test.mjs \
             agent-harness/generate-official-skill-catalog.test.mjs \
-            agent-harness/schema-version-guard.test.mjs
+            agent-harness/schema-version-guard.test.mjs \
+            agent-harness/opensandbox/classify-opensandbox-logs.test.mjs
 
       - uses: pnpm/action-setup@v4
 
@@ -1137,9 +1138,8 @@ jobs:
       - name: OpenSandbox logs for failed native recovery
         if: ${{ failure() && steps.native-pty-recovery.conclusion == 'failure' }}
         run: |
-          if docker container inspect deepsonar-opensandbox >/dev/null 2>&1; then
-            docker logs --tail 200 deepsonar-opensandbox
-          fi
+          node agent-harness/opensandbox/classify-opensandbox-logs.mjs \
+            --container deepsonar-opensandbox --tail 400 --timeout-ms 15000
       - name: Clean isolated native recovery services
         if: ${{ always() && matrix.toolset == 'base' }}
         env:

@@ -2,10 +2,35 @@
 
 # OpenSandbox 升级与恢复边界
 
-> 状态：**源码已升级，受管资源声明预检和 provision 失败诊断已接入。当前版本见 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
-> 同步日期：2026-12-14
+> 状态：**源码已升级，受管资源声明预检、provision 失败诊断与 CI 日志分类已接入。当前默认 Server 见 [1.3.1 升级与端口冲突验收](#server-131-升级与-linux-宿主端口冲突验收1645)，SDK/execd 见 [1.3.0 兼容性验收](#正式版-130-兼容性验收1485)。** 历史验收、逐容器执行、远端、在线服务和原生平台的证据分别记录，不能据此推断现场故障原因。
+> 同步日期：2026-12-15
 
 **验证基线**：2026-11-01 的集成工作树，不代表已发布或已在原生平台验证的部署。升级涉及 [IR-001](architecture/01-system-specification.md#ir-001-scheduler-runtime-adapter-与-model-gateway) 和 [IR-003](architecture/01-system-specification.md#ir-003-opensandbox-与-worker-node)，不改变 Scheduler 的恢复职责或执行权限。参见[运行时视图](architecture/06-runtime-view.md)、[部署视图](architecture/07-deployment-view.md)和[安全视图](architecture/10-security-and-trust-boundaries.md)。
+
+## Server 1.3.1 升级与 Linux 宿主端口冲突验收（#1645）
+
+本单仅将 Docker 路径默认 OpenSandbox Server 不可变镜像引用升级至[官方 release-1.3.1 发布清单](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.3.1/docs/releases/1.3.1.yaml)（`gitCommit` `32f4a2d710abb3f07c7439281514cb2ee5bac5ee`，纳入上游 [#3424](https://github.com/opensandbox-group/OpenSandbox/pull/3424) 的 Docker egress sidecar 宿主端口发布冲突换端口重试修复）。外置 Kubernetes Compose（[docker-compose.opensandbox.k8s.yml](../deploy/docker-compose.opensandbox.k8s.yml)）因本单未验证真实 K8s / Kata 集群而继续固定在 1.3.0，另单验收后再升级。SDK（`1.3.0`）、`execd`（`1.3.0`）、自定义 `deepsonar-egress` 镜像、Scheduler 任务重试/重放/结算策略、`#1309` 范围与生产部署均不改动。
+
+**已验证镜像摘要与上一镜像引用**（涉及四处 Docker 路径默认引用：[opensandbox-version.ts](../packages/runtime-sandbox/src/opensandbox-version.ts)、[docker-compose.opensandbox.yml](../deploy/docker-compose.opensandbox.yml)、[docker-compose.opensandbox.prod.yml](../deploy/docker-compose.opensandbox.prod.yml) 与 [docker-compose.worker.yml](../deploy/docker-compose.worker.yml)；[docker-compose.opensandbox.k8s.yml](../deploy/docker-compose.opensandbox.k8s.yml) 保持下表 1.3.0 引用不变；下表 1.3.0 摘要仅表示上一镜像引用，不代表带现有持久卷数据的已验证回退路径）：
+
+| 角色 | 多架构 OCI 索引摘要 | `linux/amd64` manifest 摘要 | `linux/arm64` manifest 摘要 |
+| --- | --- | --- | --- |
+| 当前 Docker 默认（1.3.1） | `docker.io/opensandbox/server@sha256:2e529fbadc4ac4758303a08020bb4661b98f2d594b758fa895d30d7b2aaa2985` | `sha256:c34746cdd4abe7e8081d99f19adcf41469c45b8d3618891f90fa8bb952b7eda4` | `sha256:429170a3f2524b041e4cee993b1f00e3e50aa6a270fcfafd4696250ff7a3e7cc` |
+| 上一镜像与外置 K8s 引用（1.3.0） | `docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160` | `sha256:9ed70dca26d7872628683b650f614e5c44e927dcab5d242c2747d7848ff6608d` | `sha256:743f743d3f898f5bae6ca6df9c560d3f65e2e57332b99b59c33a904750d8f18b` |
+
+**Linux 双架构隔离对照**：[Actions 对照 49494864291](https://github.com/SummerSec/DeepSonar/actions/runs/49494864291)（试验提交 `7a8a9a0d45f770bcc129ba4094956cb694e5ccb9`，原生 `ubuntu-24.04` `x86_64` 与 `ubuntu-24.04-arm` `aarch64`，各版本使用全新隔离卷，不含既有持久化 SQLite 数据）使用普通多架构测试容器（`docker.io/library/busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23`）、仓库固定 `execd` 与 `deepsonar-egress` 镜像及合成窄端口窗口（`43200–43300`），四组结果如下：
+
+| 场景（amd64 / arm64 均实测） | 1.3.0 | 1.3.1 |
+| --- | --- | --- |
+| 三份部署 TOML `load_config`（仅静态解析，不代表 K8s/Kata 实机）、非法 gateway 拒绝、`resource-preflight.py`、`/health` 与 `management-health.py` | 通过 | 通过 |
+| 基线 `busybox` + DNS `networkPolicy` 创建与删除清理 | HTTP 202 → `Running`，删除后 0 残留 | HTTP 202 → `Running`，删除后 0 残留 |
+| 瞬态宿主端口冲突（占满 `43200–43300` 并在首次冲突日志后释放） | HTTP 500（`port_bind_conflict=1, retried=0`），0 残留 | HTTP 202 → `Running`（`port_bind_conflict=1, retried=1`），仅 1 个 sidecar，删除后 0 残留 |
+| 持续宿主端口冲突耗尽（全程占满 `43200–43300`） | HTTP 500（`port_bind_conflict=1, retried=0`），0 残留 | HTTP 500（`port_bind_conflict=3, retried=2`），失败 sidecar 与受管卷均清理归零 |
+| 镜像拉取失败（不可达回环 digest）与服务启动失败（坏配置）日志分类 | 分别命中 `image_pull_failed` / `service_startup_failed`，白名单输出无泄露 | 分别命中 `image_pull_failed` / `service_startup_failed`，白名单输出无泄露 |
+
+**CI 日志白名单分类输出**：[日志分类脚本](../agent-harness/opensandbox/classify-opensandbox-logs.mjs)（单测 [classify-opensandbox-logs.test.mjs](../agent-harness/opensandbox/classify-opensandbox-logs.test.mjs) 接入 `ci.yml` 的 `docs-freshness`）明确区分 `port_bind_conflict`（含 `retried` 计数）、`image_pull_failed`（排除冷缓存 `action=inspect image` 404）与 `service_startup_failed`；文本与 JSON 两条输出均严格仅序列化白名单分类、受控固定错误码、有限计数与受控容器状态，不输出任何匹配原行、自由文本错误片段、原始 HTTP 流量或凭据（含结构化 JSON 引号键名与不透明错误字段合成回归）。已在 [ci.yml](../.github/workflows/ci.yml)、[reverse-runtime.yml](../.github/workflows/reverse-runtime.yml) 与 [release.yml](../.github/workflows/release.yml) 的 OpenSandbox 失败诊断步骤替换原始日志转储。
+
+**上一镜像引用、持久化边界与回退条件**：上表 1.3.0 摘要是**上一镜像引用**，不是带现有数据的已验证回退路径。生产（`docker-compose.opensandbox.prod.yml`）与远程 Worker（`docker-compose.worker.yml`）均挂载 `opensandbox-data:/var/lib/opensandbox` 持久化 OpenSandbox SQLite，而本单双架构对照试验中各版本均使用全新隔离卷；1.3.1 纳入上游 [PR #3304](https://github.com/opensandbox-group/OpenSandbox/pull/3304) 的原子快照表迁移变更，属于持久状态边界。仅当 Docker Compose 配置、健康检查、清理或上游兼容出现回归时执行回退，并必须严格区分两条路径：（1）完整回退须先停领并排空在途工作、对账未知创建，**恢复升级前经验证的 SQLite 一致性备份状态**，再将四处 Docker 默认 Server 引用切回上表 1.3.0 不可变摘要（外置 K8s Compose 本身保持在 1.3.0）；（2）**严禁将「用 1.3.0 镜像直接读取已由 1.3.1 迁移的持久卷」、只换镜像、清库或改写历史 Job 快照当作回退方案**（1.3.0 读取 1.3.1 已迁移非空卷未验证）。若后续推荐生产或远程 Worker 采纳 1.3.1，必须先用携带既有 SQLite 状态的可丢弃副本独立验收升级与备份恢复流程。本轮未验证含既有 SQLite 状态的升级与备份恢复、生产升级、真实模型、Windows/Podman 实机及 Kubernetes/Kata 集群运行。
 
 **独立 SDK 的历史来源**：同级工作树 `DeepSonar-opensandbox-1.2` 使用分支 `agent/opensandbox-1.2-upgrade`，基于 2026-11-01 的干净 main 提交 `e219b53f1e4101b1b64fc97537c15f8eb582d87f`。
 
