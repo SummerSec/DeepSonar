@@ -46,21 +46,6 @@ export function completionUnobservedMessage(input: CompletionUnobservedInput): s
       + ` completion_state=accepted_awaiting_settlement${receiptSuffix}。`
       + "读取该回执，核对 commit 阶段是否被调用、done 事件是否写入以及 Job 持久终态；不得更换 key 重放或重置额度。";
   }
-  if (state === "rejected" || (!state && input.rejectedReceiptEventId)) {
-    const receiptSuffix = input.rejectedReceiptEventId ? ` receipt_event=${input.rejectedReceiptEventId}` : "";
-    const rejectionSuffix = input.rejectionCode ? ` rejection_code=${input.rejectionCode}` : "";
-    return `AGENT_COMPLETION_UNOBSERVED: Scheduler 已收到完成提交但已拒绝。 ${head}`
-      + ` completion_state=rejected${receiptSuffix}${rejectionSuffix}。`
-      + "检查原完成回执中的拒绝原因和 Job 证据，确认是否满足完成门条件；不得更换 key 重放或重置额度。";
-  }
-  if (state === "unknown") {
-    return `AGENT_COMPLETION_UNOBSERVED: Scheduler 未能核验完成回执状态（无法证明未提交，也不能推定已接受或成功）。 ${head}`
-      + " completion_state=unknown。"
-      + "检查原完成回执和 Job 证据，先核实持久化状态；不得更换 key 重放或重置额度。";
-  }
-  const stateSuffix = state === "no_durable_receipt_observed"
-    ? " completion_state=no_durable_receipt_observed（仅表示未观察到持久完成回执，不等于证明从未尝试提交）"
-    : "";
   const hostRejection = input.lastHostRejection;
   const hostOp = hostRejection?.operation ?? null;
   const hostCode = hostRejection?.code ?? null;
@@ -70,6 +55,21 @@ export function completionUnobservedMessage(input: CompletionUnobservedInput): s
     : "";
   const hostRejectionHint = hostOp && hostCode
     ? `结束前最后一次宿主拒绝来自 ${hostOp}（${hostCode}${gateBlockers.length ? `，收口门阻塞：${gateBlockers.join(", ")}` : ""}）。`
+    : "";
+  if (state === "rejected" || (!state && input.rejectedReceiptEventId)) {
+    const receiptSuffix = input.rejectedReceiptEventId ? ` receipt_event=${input.rejectedReceiptEventId}` : "";
+    const rejectionSuffix = input.rejectionCode ? ` rejection_code=${input.rejectionCode}` : "";
+    return `AGENT_COMPLETION_UNOBSERVED: Scheduler 已收到完成提交但已拒绝。 ${head}`
+      + ` completion_state=rejected${receiptSuffix}${rejectionSuffix}${hostRejectionSuffix}。`
+      + `${hostRejectionHint}检查原完成回执中的拒绝原因和 Job 证据，确认是否满足完成门条件；不得更换 key 重放或重置额度。`;
+  }
+  if (state === "unknown") {
+    return `AGENT_COMPLETION_UNOBSERVED: Scheduler 未能核验完成回执状态（无法证明未提交，也不能推定已接受或成功）。 ${head}`
+      + " completion_state=unknown。"
+      + "检查原完成回执和 Job 证据，先核实持久化状态；不得更换 key 重放或重置额度。";
+  }
+  const stateSuffix = state === "no_durable_receipt_observed"
+    ? " completion_state=no_durable_receipt_observed（仅表示未观察到持久完成回执，不等于证明从未尝试提交）"
     : "";
   return `AGENT_COMPLETION_UNOBSERVED: Scheduler 未观察到已接受的完成提交。 ${head}${stateSuffix}${hostRejectionSuffix}。`
     + `${hostRejectionHint}检查原完成回执和 Job 证据，确认完成请求是否提交及拒绝原因。不得更换 key 重放或重置额度。`;

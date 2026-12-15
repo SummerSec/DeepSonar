@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { MigrationConnection } from "../../migration-runner.js";
-import { countUnsettledEffects, runEffectReconcile, scanUnknownEffects, settleEffectByOperator } from "./reconcile-effects-runner.js";
+import {
+  countUnsettledEffects,
+  reconcileCanvasEffects,
+  runEffectReconcile,
+  scanUnknownEffects,
+  settleEffectByOperator,
+} from "./reconcile-effects-runner.js";
 
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
@@ -193,6 +199,60 @@ test("an effect on a still-active attempt is left to the kernel", async () => {
   assert.match(statements.join("\n"), /NOT EXISTS \(\s*SELECT 1 FROM job_attempts a WHERE a\.id = e\.attempt_id AND a\.status = 'active'/);
 });
 
+
+test("#1624 reconcileCanvasEffects 只结算可证据证明的非活跃兄弟效果，绝不改写 undecided 或 replay_policy", async () => {
+  const statements: string[] = [];
+  const provId = "b3f5c1a2-0000-4000-8000-000000000101";
+  const agentRunId = "b3f5c1a2-0000-4000-8000-000000000102";
+  const db = Object.assign(async () => [], {
+    unsafe: async (sql: string) => {
+      statements.push(sql);
+      if (sql.includes("FROM job_attempt_effects e")) {
+        return [
+          {
+            id: provId,
+            effect_kind: "provision",
+            attempt_status: "succeeded",
+            sandbox_id: "sb-1624",
+            usage_rows: 0,
+            canvas_node_id: null,
+            canvas_receipt_present: false,
+            canvas_delivery_delivered: null,
+          },
+          {
+            id: agentRunId,
+            effect_kind: "agent_run",
+            attempt_status: "succeeded",
+            sandbox_id: "sb-1624",
+            usage_rows: 0,
+            canvas_node_id: null,
+            canvas_receipt_present: false,
+            canvas_delivery_delivered: null,
+          },
+        ];
+      }
+      if (sql.includes("UPDATE job_attempt_effects")) {
+        return [{ id: provId }];
+      }
+      return [];
+    },
+  }) as unknown as MigrationConnection;
+
+  const result = await reconcileCanvasEffects(
+    db,
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+    "human-continuation:req-1624",
+  );
+  assert.equal(result.applied, 1);
+  assert.equal(result.remaining, 1);
+  assert.deepEqual(result.remainingKinds, ["agent_run"]);
+  const updateSql = statements.find((stmt) => stmt.includes("UPDATE job_attempt_effects")) ?? "";
+  assert.match(updateSql, new RegExp(provId));
+  assert.doesNotMatch(updateSql, new RegExp(agentRunId));
+  assert.match(updateSql, /"reconciled_by":"human-continuation-reconcile"/);
+  assert.doesNotMatch(updateSql, /replay_policy\s*=/);
+});
 
 test("global count refuses missing or invalid query results rather than reporting zero", async () => {
   for (const rows of [[], [{ count: null }], [{ count: -1 }], [{ count: "NaN" }], [{ count: 0.5 }]]) {

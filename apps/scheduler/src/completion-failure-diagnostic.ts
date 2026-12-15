@@ -10,6 +10,7 @@ const ANALYSIS_GATE_BLOCKER_KEYS = [
   "active_work",
   "active_attempt",
   "unsettled_effect",
+  "plan_unknown_effect",
   "no_role_work",
   "coverage_frontier_incomplete",
   "finding_not_converged",
@@ -119,6 +120,7 @@ export function createCompletionFailureDiagnostics(input: {
 }) {
   let lastTool: Record<string, unknown> | null = null;
   let lastHostRejection: (CompletionHostRejectionSummary & { observed_at: string }) | null = null;
+  let lastAnalysisGateRejection: (CompletionHostRejectionSummary & { observed_at: string }) | null = null;
   let completionState: CompletionDiagnosticState | undefined;
   let acceptedReceiptEventId: string | null = null;
   let rejectedReceiptEventId: string | null = null;
@@ -140,12 +142,14 @@ export function createCompletionFailureDiagnostics(input: {
           const gateBlockers = error instanceof PlatformRuntimeHandlerError
             ? extractAnalysisGateBlockers(error.rejection?.details)
             : [];
-          lastHostRejection = {
+          const nextRejection = {
             operation: code(context.operationId),
             code: error instanceof PlatformRuntimeHandlerError ? code(error.rejection?.errorCode ?? error.code) : "UNCLASSIFIED",
             ...(gateBlockers.length ? { gateBlockers } : {}),
             observed_at: new Date().toISOString(),
           };
+          lastHostRejection = nextRejection;
+          if (gateBlockers.length > 0) lastAnalysisGateRejection = nextRejection;
           throw error;
         }
       };
@@ -166,17 +170,23 @@ export function createCompletionFailureDiagnostics(input: {
         : null;
       rejectedReceiptEventId = completionState === "rejected" ? verifiedReceiptEventId : null;
       rejectionCode = completionState === "rejected" ? code(receipt?.rejection_code) : null;
+      const effectiveHostRejection = lastHostRejection?.gateBlockers?.length
+        ? lastHostRejection
+        : (lastAnalysisGateRejection ?? lastHostRejection);
       try {
         await input.writer.appendNormalized({ type: "run.completion_diagnostic", v: 1, ...diagnostic,
-          reason, last_persisted_tool: lastTool, last_host_rejection: lastHostRejection });
+          reason, last_persisted_tool: lastTool, last_host_rejection: effectiveHostRejection });
         captureState = "persisted";
       } catch { captureState = "unavailable"; }
     },
     missingCompletionError() {
+      const effectiveHostRejection = lastHostRejection?.gateBlockers?.length
+        ? lastHostRejection
+        : (lastAnalysisGateRejection ?? lastHostRejection);
       const error = new Error(completionUnobservedMessage({ jobId: input.jobId, attemptId: input.attemptId,
         diagnostic: captureState, completionState, acceptedReceiptEventId, rejectedReceiptEventId, rejectionCode,
-        lastHostRejection: lastHostRejection
-          ? { operation: lastHostRejection.operation, code: lastHostRejection.code, gateBlockers: lastHostRejection.gateBlockers }
+        lastHostRejection: effectiveHostRejection
+          ? { operation: effectiveHostRejection.operation, code: effectiveHostRejection.code, gateBlockers: effectiveHostRejection.gateBlockers }
           : null }));
       Object.assign(error, { code: "AGENT_COMPLETION_UNOBSERVED" });
       return error;

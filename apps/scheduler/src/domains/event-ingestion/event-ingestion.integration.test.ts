@@ -951,7 +951,130 @@ if (!testDatabaseUrl) {
       assert.equal(summaryMixed.blocking_effects[0]?.effect_row_id, unmatchedUnknown.id);
       assert.equal(summaryMixed.usage_awaiting_verification.length, 20);
       assert.equal(summaryMixed.usage_awaiting_verification_truncated, true);
-      await sql`DELETE FROM job_attempt_effects WHERE id = ${unmatchedUnknown.id}`;
+
+      // #1624 深化闭环验证：
+      // 1) readRecoveryDiagnostics / readCompletionExecutionState 严格分列待核实用量与真实阻塞，不推荐对等待核实用量执行人工结清；
+      // 2) reconcileCanvasEffects 自动结算可证明的 provision，同时保持 undecided agent_run 与 replay_policy='never' 不变；
+      // 3) 经真实 Fastify HTTP 路由验证 GET /jobs/:id、GET /canvases/:id/report（503/409 unavailable 分列与截断）与
+      //    POST /jobs/:id/effects/:effectId/settlement 的服务端鉴权（401/403 拒绝、admin 200 结清）→ 收口门放行。
+      const [provEffect] = await sql<{ id: string }[]>`
+        INSERT INTO job_attempt_effects (attempt_id, job_id, effect_id, effect_kind, step, replay_policy, status, created_at)
+        VALUES (${probeAttempt.id}, ${probeAttemptJobId}, 'provision:auto-reconcile-1624', 'provision', 4, 'never', 'unknown', now() + interval '2 minutes')
+        RETURNING id`;
+      const { reconcileCanvasEffects } = await import("../job-attempt/reconcile-effects-runner.js");
+      const autoRec = await reconcileCanvasEffects(sql as never, canvasId, jobId, `test-1624-${randomUUID().slice(0, 8)}`);
+      assert.equal(autoRec.applied, 1, "provable provision effect must be settled by reconcileCanvasEffects");
+      assert.equal(autoRec.remainingKinds.includes("agent_run"), true, "undecided agent_run must remain unsettled");
+
+      const { readRecoveryDiagnostics } = await import("../job-control/recovery-diagnostics.js");
+      const diagBefore = await readRecoveryDiagnostics(sql as never, probeAttemptJobId);
+      assert.ok(diagBefore);
+      assert.equal(diagBefore.unresolved_effects.some((item) => item.effect_id === unmatchedUnknown.id), true);
+      assert.equal(diagBefore.unresolved_effects.some((item) => item.effect_id === awaitingEffect.id), false);
+      assert.equal(diagBefore.usage_awaiting_verification.some((item) => item.effect_id === awaitingEffect.id), true);
+      assert.equal(
+        diagBefore.next_actions.some((a) => a.action === "settle_effect" && a.path.includes(awaitingEffect.id)),
+        false,
+        "recovery-diagnostics must not recommend settle_effect for usage_awaiting_verification",
+      );
+      assert.equal(
+        diagBefore.next_actions.some((a) => a.action === "settle_effect" && a.path.includes(unmatchedUnknown.id)),
+        true,
+      );
+
+      // 真实 HTTP 鉴权与收口门联动
+      const prevAuth = process.env.DEEPSONAR_AUTH_REQUIRED;
+      process.env.DEEPSONAR_AUTH_REQUIRED = "true";
+      const [{ default: Fastify }, { registerJobControlRoutes }, { registerEffectSettlementRoutes }, { authHook, generateToken }, { getTaskReportAvailability }] = await Promise.all([
+        import("fastify"),
+        import("../job-control/routes.js"),
+        import("../job-control/effect-settlement-routes.js"),
+        import("../../auth.js"),
+        import("../../report.js"),
+      ]);
+      const httpApp = Fastify({ logger: false });
+      httpApp.addHook("onRequest", authHook);
+      registerJobControlRoutes(httpApp);
+      registerEffectSettlementRoutes(httpApp);
+      await httpApp.ready();
+      const adminTok = generateToken();
+      const opTok = generateToken();
+      const otherAdminTok = generateToken();
+      await sql`
+        INSERT INTO api_tokens (name, project_id, token_prefix, token_hash, scopes)
+        VALUES
+          ('t1624-admin', ${projectId}, ${adminTok.prefix}, ${adminTok.hash}, ${["admin", "tasks:read", "jobs:control"]}),
+          ('t1624-op', ${projectId}, ${opTok.prefix}, ${opTok.hash}, ${["tasks:read", "jobs:control"]}),
+          ('t1624-other-admin', ${foreignProjectId}, ${otherAdminTok.prefix}, ${otherAdminTok.hash}, ${["admin", "tasks:read"]})`;
+      try {
+        const jobRes = await httpApp.inject({
+          method: "GET",
+          url: `/jobs/${probeAttemptJobId}`,
+          headers: { authorization: `Bearer ${adminTok.plaintext}` },
+        });
+        assert.equal(jobRes.statusCode, 200, jobRes.body);
+        const jobJson = jobRes.json();
+        assert.equal(jobJson.effect_reconciliation.blocking_effects.length, 1);
+        assert.equal(jobJson.effect_reconciliation.blocking_effects[0].effect_row_id, unmatchedUnknown.id);
+        assert.equal(jobJson.effect_reconciliation.usage_awaiting_verification.length, 25);
+
+        const availBefore = await getTaskReportAvailability(canvasId);
+        assert.equal(availBefore.reason, "unsettled_effect");
+        assert.equal(availBefore.blocking_effects?.length, 1);
+        assert.equal(availBefore.blocking_effects?.[0]?.effect_row_id, unmatchedUnknown.id);
+        assert.equal(availBefore.usage_awaiting_verification?.length, 20);
+        assert.equal(availBefore.usage_awaiting_verification_truncated, true);
+
+        const settlePayload = {
+          outcome: "applied_run_terminated",
+          evidence: "verified container termination receipt on host",
+          operation_id: `op-1624-${randomUUID().slice(0, 8)}`,
+        };
+        assert.equal(
+          (await httpApp.inject({ method: "POST", url: `/jobs/${probeAttemptJobId}/effects/${unmatchedUnknown.id}/settlement`, payload: settlePayload })).statusCode,
+          401,
+        );
+        assert.equal(
+          (await httpApp.inject({ method: "POST", url: `/jobs/${probeAttemptJobId}/effects/${unmatchedUnknown.id}/settlement`, payload: settlePayload, headers: { authorization: `Bearer ${opTok.plaintext}` } })).statusCode,
+          403,
+        );
+        assert.equal(
+          (await httpApp.inject({ method: "POST", url: `/jobs/${probeAttemptJobId}/effects/${unmatchedUnknown.id}/settlement`, payload: settlePayload, headers: { authorization: `Bearer ${otherAdminTok.plaintext}` } })).statusCode,
+          403,
+        );
+        const settledRes = await httpApp.inject({
+          method: "POST",
+          url: `/jobs/${probeAttemptJobId}/effects/${unmatchedUnknown.id}/settlement`,
+          payload: settlePayload,
+          headers: { authorization: `Bearer ${adminTok.plaintext}` },
+        });
+        assert.equal(settledRes.statusCode, 200, settledRes.body);
+
+        // 结清唯一阻塞外部效果后，尽管仍有 25 条待核实用量，收口门与 execution_state 与 recovery-diagnostics 全部不再判阻塞
+        const gateAfterAdminSettle = await evaluateAnalysisCompleteGate(sql as never, canvasId, { excludeJobId: jobId });
+        assert.equal(gateAfterAdminSettle.blockers.includes("unsettled_effect"), false);
+        const { readCompletionExecutionState } = await import("../platform-api/completion-state.js");
+        const execStateAfter = await readCompletionExecutionState(sql as never, probeAttemptJobId);
+        assert.notEqual(execStateAfter?.blocker, "effects_require_reconciliation");
+        const { readCompletionRecoveryEvidence, recordCompletionRecovery } = await import("../job-attempt/recovery.js");
+        const [probeJobRow] = await sql`SELECT * FROM jobs WHERE id = ${probeAttemptJobId}`;
+        await sql`UPDATE jobs SET started_at = COALESCE(started_at, now()), timeout_sec = 3600 WHERE id = ${probeAttemptJobId}`;
+        const [probeJobTimed] = await sql`SELECT * FROM jobs WHERE id = ${probeAttemptJobId}`;
+        const recEvidence = await readCompletionRecoveryEvidence(sql as never, probeJobTimed as never, probeAttempt.id);
+        assert.equal(recEvidence.completionBlockingUnknown, 0);
+        const recState = await recordCompletionRecovery(sql as never, probeJobTimed as never, probeAttempt.id, randomUUID(), "TEST_1624", recEvidence);
+        assert.equal(recState.status, "awaiting_completion", "only awaiting-usage remaining must not force completion_recovery needed loop");
+        assert.ok(probeJobRow);
+      } finally {
+        await httpApp.close();
+        await sql`DELETE FROM events WHERE job_id = ${probeAttemptJobId}`;
+        await sql`DELETE FROM event_dedup WHERE job_id = ${probeAttemptJobId}`;
+        await sql`DELETE FROM api_tokens WHERE token_prefix = ANY(${[adminTok.prefix, opTok.prefix, otherAdminTok.prefix]})`;
+        if (prevAuth === undefined) delete process.env.DEEPSONAR_AUTH_REQUIRED;
+        else process.env.DEEPSONAR_AUTH_REQUIRED = prevAuth;
+      }
+
+      await sql`DELETE FROM job_attempt_effects WHERE id = ANY(${[unmatchedUnknown.id, provEffect.id]})`;
       await sql`DELETE FROM job_usage_ledger WHERE attempt_id = ${probeAttempt.id} AND effect_id = ANY(${[awaitingEffectId, ...extraAwaitingEffectIds]})`;
       await sql`DELETE FROM job_attempt_effects WHERE attempt_id = ${probeAttempt.id} AND effect_id = ANY(${[awaitingEffectId, ...extraAwaitingEffectIds]})`;
       await sql`DELETE FROM job_tokens WHERE id = ${gatewayTokenId}`;
