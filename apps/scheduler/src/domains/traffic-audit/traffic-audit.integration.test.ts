@@ -1249,8 +1249,8 @@ if (!testDatabaseUrl) {
       const mockUpstreamLlmPort = (mockUpstreamLlm.address() as net.AddressInfo).port;
 
       try {
-        const [{ encryptSecret }, gatewayMod, { freezeGatewayProviderBinding }] = await Promise.all([
-          import("../../credentials.js"), import("../../gateway.js"), import("../../gateway-provider-binding.js"),
+        const [{ encryptSecret }, gatewayMod, { freezeGatewayProviderBinding }, { buildAttemptState }] = await Promise.all([
+          import("../../credentials.js"), import("../../gateway.js"), import("../../gateway-provider-binding.js"), import("../job-attempt/index.js"),
         ]);
         await sql`INSERT INTO projects (id, name) VALUES (${p15Project}, 'Project P15 Isolated')`;
         const encryptedP15 = encryptSecret(p15ProviderSecret);
@@ -1277,8 +1277,9 @@ if (!testDatabaseUrl) {
             (${p15Job1}, ${p15Project}, ${p15Canvas}, 'audit', 'running', ${sql.json(p15FrozenSnap)}, now(), 3600, now() + interval '1 hour'),
             (${p15Job2}, ${p15Project}, ${p15Canvas}, 'verify', 'running', ${sql.json({ ...p15FrozenSnap, name: "verify" })}, now(), 3600, now() + interval '1 hour')`;
         await sql`
-          INSERT INTO job_attempts (id, job_id, attempt_no, status, phase) VALUES
-            (${p15Att1}, ${p15Job1}, 1, 'active', 'agent.ready'), (${p15Att2}, ${p15Job2}, 1, 'active', 'agent.ready')`;
+          INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, state_json) VALUES
+            (${p15Att1}, ${p15Job1}, 1, 'active', 'agent.ready', ${sql.json(buildAttemptState({ attemptId: p15Att1, jobId: p15Job1, attemptNo: 1, phase: "agent.ready" }) as never)}),
+            (${p15Att2}, ${p15Job2}, 1, 'active', 'agent.ready', ${sql.json(buildAttemptState({ attemptId: p15Att2, jobId: p15Job2, attemptNo: 1, phase: "agent.ready" }) as never)})`;
         const p15JobToken = await gatewayMod.mintJobToken({ jobId: p15Job1, projectId: p15Project, credentialId: p15CredId, maxRequests: 0, maxTokens: 0 });
 
         const p15Token = await createToken("proj-p15-reader", ["projects:read", "projects:write", "tasks:read"], p15Project);

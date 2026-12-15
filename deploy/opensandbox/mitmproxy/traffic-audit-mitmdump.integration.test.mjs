@@ -258,6 +258,7 @@ if (!testDatabaseUrl || !dockerEnabled) {
       gatewayMod,
       blobMod,
       trafficMod,
+      attemptMod,
     ] = await Promise.all([
       import(pathToFileURL(schedulerReq.resolve('fastify')).href),
       import(pathToFileURL(schedulerReq.resolve('@fastify/websocket')).href),
@@ -269,6 +270,7 @@ if (!testDatabaseUrl || !dockerEnabled) {
       import(new URL('../../../apps/scheduler/dist/gateway.js', import.meta.url).href),
       import(new URL('../../../apps/scheduler/dist/blob-store/index.js', import.meta.url).href),
       import(new URL('../../../apps/scheduler/dist/domains/traffic-audit/index.js', import.meta.url).href),
+      import(new URL('../../../apps/scheduler/dist/domains/job-attempt/index.js', import.meta.url).href),
     ]);
 
     endSql = () => sql.end({ timeout: 5 });
@@ -331,8 +333,8 @@ if (!testDatabaseUrl || !dockerEnabled) {
         now(), 3600, now() + interval '1 hour'
       )`;
     await sql`
-      INSERT INTO job_attempts (id, job_id, attempt_no, status, phase)
-      VALUES (${attemptId}, ${jobId}, 1, 'active', 'agent.ready')`;
+      INSERT INTO job_attempts (id, job_id, attempt_no, status, phase, state_json)
+      VALUES (${attemptId}, ${jobId}, 1, 'active', 'agent.ready', ${sql.json(attemptMod.buildAttemptState({ attemptId, jobId, attemptNo: 1, phase: 'agent.ready' }))})`;
 
     const adminTok = generateToken();
     const projTok = generateToken();
