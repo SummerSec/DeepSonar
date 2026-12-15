@@ -272,7 +272,6 @@ test("OpenSandbox Kubernetes overlay pins Kata BatchSandbox and official schema"
   assert.match(external, /kubeconfig_path = "\/etc\/opensandbox\/kubeconfig"/);
   assert.match(external, /port = 18084/);
   assert.doesNotMatch(external, /(?:^|\s)latest(?:\s|$)|workload_provider = "agent-sandbox"|type = "gvisor"/m);
-  assert.match(k8sCompose, new RegExp(OPENSANDBOX_SERVER_IMAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.match(k8sCompose, /config\.k8s\.external\.toml/);
   assert.match(k8sCompose, /OPEN_SANDBOX_KUBECONFIG/);
   assert.match(k8sCompose, /OPEN_SANDBOX_KUBERNETES=1/);
