@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-15
+
+### 新增
+
+- **项目知识三视角就地维护（项目 / 任务 / 全局）**：新增跨项目全局知识目录接口 `GET /knowledge` 与任务关联知识只读接口 `GET /canvases/:id/knowledge`（区分任务固定历史版本与当前生效版本，后续编辑不改写任务固定历史版本），同步上线全局知识页 `/knowledge`、三视角就地维护交互、真实 PostgreSQL 集成测试与隔离浏览器回归（#1609、#1642）。
+- **已升级 `v0.8.3` 受影响实例官方业务源显式恢复**：新增平台级 `POST /skill-sources/official-skills/recover`（要求全局 `skills:write` 权限、拒绝项目受限主体、严格 `{ confirm: true, reason, dry_run? }`），在事务 advisory lock 内核验无显式删除审计与命名/仓库冲突后原子补建 `DeepSonar-Skills`（`f250...`）并继承平台与项目停用策略，审计失败整笔回滚；`DELETE /skill-sources/:id` 同步纳入同事务审计（#1588、#1609、#1640）。
+- **发布间 Schema 同号异哈希 CI 与发版守卫**：新增纯 Node 无外部依赖守卫 `agent-harness/schema-version-guard.mjs` 并接入 `docs-freshness` 与 `release.yml` 预检，确保相对历史正式 `v*` tag 修改 `database/schema.sql` 时 `SCHEMA_VERSION` 必须严格递增（#1643、#1644）。
+
+### 变更
+
+- **Docker 路径 OpenSandbox Server 升级至 `1.3.1`**：将 Docker 路径四处默认 OpenSandbox Server 引用升级至官方 `1.3.1` 不可变摘要（纳入 Docker egress 宿主端口发布冲突换端口重试），补齐 Linux amd64/arm64 独立干净卷双版本对照试验与白名单失败诊断分类器；外置 Kubernetes Compose、SDK、execd 与定制 egress 基底保持 `1.3.0`（#1645、#1647）。
+- **镜像清单权威口径、宿主 Compose override 与 `v0.8.2` 真实控制面演练**：明确同版本 GitHub Release 附件 `runtime-image-registry.json` 为权威清单、`deploy/runtime-image-registry.json` 为捆绑兜底；`deploy/deploy.ps1` 新增 `-ComposeFile` 参数并由升级控制器校验覆盖后 `backup` 命令保留 `--exclude-schema`；补齐 `v0.8.2` 真实控制面容器维护就绪、预激活回滚与受限角色备份恢复集成演练（#1609、#1640）。
+- 同步 `v0.8.6` 内置运行镜像清单与平台镜像 digest 引用（#1638），并修订项目级目标对象台账架构提议 [ADR 0031](docs/architecture/adr/0031-project-surface-ledger.md)（提案状态，尚未实施，#1631、#1646）。
+
+### 修复
+
+- **递增数据库基线至 Schema v92 以解除 `v0.8.5` 升级阻断**：将 `SCHEMA_VERSION` 与 `database/schema.sql` 基线版本号由 `91` 递增至 `92`，解决 `v0.8.6` 修改 `database/schema.sql` 种子默认值未递增版本号导致 `v0.8.5` 受控升级命中 `STRUCTURE_VERSION_ALIAS` 硬阻断的问题（已发布的不可变 `v0.8.6` tag 保持不变，#1643、#1644）。
+- **透明代理内存硬上限、真实 `mitmdump` 容器与 Provider 凭据隔离验收**：为 `deepsonar-egress` 启用 `stream_large_bodies`（默认 `16m`）流式分片采集与回传队列总字节上限 `_SHIPPER_MAX_QUEUE_BYTES`（默认 `32 MiB`），在 CI 补齐真实 `mitmdump --mode transparent`（`512m` 硬内存上限、`iptables REDIRECT`、24 MiB 大流式响应零 OOM）与真实加密/冻结 Gateway 凭据交付零泄露隔离回归（#1609、#1641）。
+- **全链路待核实用量谓词对齐与人工续做对账**：承接 `#1627`，在 Plan 收口/恢复、人工续做与诊断投影全链路对齐 `gatewayUsageAwaitingVerification` 同源谓词（不按兄弟 Job 终态一刀切排除未知外部效果，不自动结算 `undecided` 效果），补齐真实 PostgreSQL HTTP 闭环与浏览器回归（#1624、#1639）。
+- **项目知识维护页 5 处交互缺陷修复**：修复连续二次编辑未推进视图版本误报 `409`、历史只读版本误暴露编辑入口、刷新后已下架条目误显示「下架知识」、跨项目撤销回执隔离及返回目录后 `UndoBar` 丢失（#1609、#1642）。
+
+### 升级
+
+- **数据库基线由 schema 91（`v0.8.5` / `v0.8.6`）推进至 schema 92（#1643、#1644）**：本版本无新增表或列 DDL，仅包含 `v0.8.6` 引入的种子默认值变更（默认 `minVerifySeverity='medium'`、业务角色默认启用知识建议工具及 6 个内置角色知识闭环指令）。已有非空数据库升级前必须先备份、验证备份可还原，并按官方受控升级路径执行候选库重建（`deploy.sh upgrade check/apply` 或 `deploy.ps1 upgrade check/apply`）；不执行自动迁移。
+- **历史 `v0.8.5` → `v0.8.6` 阻断说明与重建提示词边界（#1643）**：已发布的不可变 `v0.8.6` tag 不修改，`v0.8.5` 实例升往 `v0.8.6` 命中 `STRUCTURE_VERSION_ALIAS` 时不得绕过，请直接升级至本版本（`v0.8.7`，Schema 92）。现有受控重建回填路径（`schema-rebuild.ts`）会按新种子刷新 6 个内置全局角色提示词（未区分手工自定义；项目级覆盖与历史冻结 Job 快照保持不变），如生产曾自定义全局内置角色提示词请先导出备份；当前 CI 完整隔离数据库演练以 `v0.8.2` 为起点，尚未单独补齐 `v0.8.5 → 92` 专项 CI 演练。
+- **OpenSandbox Server `1.3.1` 持久卷与回退边界（#1645、#1647）**：Docker 路径 OpenSandbox Server 由 `1.3.0` 升级至 `1.3.1`（上游含快照表 SQLite 迁移变更）。双架构 CI 对照试验使用独立干净卷，不代表既有 SQLite 数据原地迁移或降级实测；升级生产或远程 Worker 前必须先备份 OpenSandbox 持久卷，若需回退至 `1.3.0` 必须同步恢复升级前 SQLite 备份，禁止让 `1.3.0` 直接读取已由 `1.3.1` 迁移的持久卷。
+- 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离环境完成，生产宿主机部署与真实模型效果未执行实测。
+
 ## [0.8.6] - 2026-12-14
 
 ### 新增
@@ -2253,3 +2281,4 @@
 [0.8.4]: https://github.com/SummerSec/DeepSonar/compare/v0.8.3...v0.8.4
 [0.8.5]: https://github.com/SummerSec/DeepSonar/compare/v0.8.4...v0.8.5
 [0.8.6]: https://github.com/SummerSec/DeepSonar/compare/v0.8.5...v0.8.6
+[0.8.7]: https://github.com/SummerSec/DeepSonar/compare/v0.8.6...v0.8.7
