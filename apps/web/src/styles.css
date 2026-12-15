@@ -42,9 +42,6 @@
   --color-zinc-700: #96aac2;
   --glow: #94cdff;
   --haze: #1f3450;
-  --deep-sonar-mark-start: #91c9ff;
-  --deep-sonar-mark-end: #4290f5;
-  --deep-sonar-mark-highlight: #0f1724;
   --ease-decel: cubic-bezier(.2, .8, .2, 1);
   --ease-snap: cubic-bezier(.22, 1, .36, 1);
   --bg: #101722;
@@ -374,30 +371,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   height: 38px;
   place-items: center;
   flex: none;
-  border: 1px solid #6a2521;
-  color: var(--red-bright);
-  background: #160d0d;
 }
-.brand-mark svg {
-  width: 24px;
-  height: 24px;
-  overflow: visible;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.deep-sonar-mark__body,
-.deep-sonar-mark__tail,
-.deep-sonar-mark__fin { stroke: none; }
-.deep-sonar-mark__belly,
-.deep-sonar-mark__sonar-core { fill: var(--deep-sonar-mark-highlight, #fff); stroke: none; }
-.deep-sonar-mark__loop,
-.deep-sonar-mark__pulse,
-.deep-sonar-mark__echo { fill: none; stroke: var(--deep-sonar-mark-highlight, #fff); stroke-linecap: round; stroke-linejoin: round; }
-.deep-sonar-mark__loop { stroke-width: 1.25; }
-.deep-sonar-mark__pulse { stroke-width: 1.45; }
-.deep-sonar-mark__echo { stroke-width: 1.05; opacity: .72; }
-.deep-sonar-mark__loop-node { fill: var(--deep-sonar-mark-highlight, #fff); stroke: var(--deep-sonar-mark-end, #0052b4); stroke-width: .72; }
-.deep-sonar-mark__sonar-core-inner { fill: var(--deep-sonar-mark-end, #0052b4); stroke: none; }
 .brand-lockup strong { display: block; color: #f2f4f5; font: 600 14px/1.1 var(--font-mono); letter-spacing: -.04em; text-transform: uppercase; }
 .brand-lockup span { display: block; margin-top: 5px; color: #636c71; font: 500 8px/1 var(--font-mono); letter-spacing: .2em; }
 
@@ -1464,7 +1438,6 @@ html[data-color-scheme="light"] .kind-badge-system { background: rgba(217, 119, 
   .mobile-island { position: fixed; top: 0; left: 0; right: 0; z-index: 40; display: flex; height: 66px; align-items: center; justify-content: space-between; padding: 7px 9px; border-bottom: 1px solid var(--line-strong); background: var(--panel); }
 
   .brand-lockup.compact { min-height: 0; margin: 0; padding: 0; border: 0; gap: 8px; }
-  .brand-lockup.compact .brand-mark { width: 38px; height: 38px; }
   .menu-trigger { position: relative; width: 40px; height: 40px; border: 1px solid var(--line); background: var(--surface-control); }
   .mobile-search { display: grid; width: 40px; height: 40px; margin-left: auto; place-items: center; border: 1px solid transparent; color: var(--text-muted); background: transparent; }
   .menu-trigger span { position: absolute; left: 11px; width: 17px; height: 1px; background: var(--text-strong); transition: transform 220ms var(--ease-snap); }
@@ -1516,7 +1489,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .surface-shell, .surface-core, .role-card, .table-shell, .data-table, .command-panel, .selector-popover, .module-picker { border-radius: var(--ui-radius) !important; }
 .surface-shell { padding: 1px; background: var(--line); }
 .surface-core { overflow: hidden; background: color-mix(in srgb, var(--panel-raised) 96%, transparent); }
-.brand-mark { border-color: rgb(var(--accent-rgb) / .28); color: var(--accent); background: rgb(var(--accent-rgb) / .06); border-radius: 10px; }
 .command-trigger, .nav-item, .nav-icon, .rail-status, .theme-trigger, .secondary-button, .filter-control, .filter-control select, input:not([type="checkbox"]):not([type="radio"]), textarea, select { border-radius: 8px !important; }
 .command-trigger:hover { border-color: rgb(var(--accent-rgb) / .35); }
 .nav-group-label::before, .nav-group-label::after { color: var(--accent); }
@@ -3020,9 +2992,6 @@ html[data-color-scheme="light"] {
   --accent-rgb: 0 88 189;
   --glow: #1b73d8;
   --haze: #e6f0fe;
-  --deep-sonar-mark-start: #1a85ff;
-  --deep-sonar-mark-end: #0052b4;
-  --deep-sonar-mark-highlight: #ffffff;
   --bg: #f4f8fd;
   --panel: #ffffff;
   --panel-raised: #ffffff;
@@ -3123,7 +3092,6 @@ html[data-color-scheme="light"] .brand-lockup strong,
 html[data-color-scheme="light"] .page-header h1 { color: #171e28; }
 html[data-color-scheme="light"] .brand-lockup span,
 html[data-color-scheme="light"] .page-header p { color: #65707c; }
-html[data-color-scheme="light"] .brand-mark { background: rgb(var(--accent-rgb) / .07); }
 html[data-color-scheme="light"] .command-trigger,
 html[data-color-scheme="light"] .theme-trigger,
 html[data-color-scheme="light"] .rail-status { color: #556070; background: #f3f5f7; }
