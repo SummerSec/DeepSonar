@@ -442,13 +442,21 @@ if (!testDatabaseUrl || !dockerEnabled) {
         return stdout;
       } catch (err) {
         let logs = '';
+        let ndjsonTail = '';
         try {
           logs = execFileSync('docker', ['logs', '--tail', '80', containerName], { encoding: 'utf8' });
+        } catch {}
+        try {
+          ndjsonTail = execFileSync(
+            'docker',
+            ['exec', containerName, '/bin/sh', '-c', 'tail -n 20 /tmp/deepsonar-traffic-audit/records.ndjson 2>/dev/null || true'],
+            { encoding: 'utf8' },
+          );
         } catch {}
         const stderr = typeof err?.stderr === 'string' ? err.stderr : '';
         const stdout = typeof err?.stdout === 'string' ? err.stdout : '';
         throw new Error(
-          `docker ${label} failed: ${err?.message ?? err}\nstdout=${stdout}\nstderr=${stderr}\n=== container logs ===\n${logs}`,
+          `docker ${label} failed: ${err?.message ?? err}\nstdout=${stdout}\nstderr=${stderr}\n=== container logs ===\n${logs}\n=== records.ndjson ===\n${ndjsonTail}`,
         );
       }
     };
