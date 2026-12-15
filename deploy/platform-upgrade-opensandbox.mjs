@@ -70,10 +70,11 @@ def check():
         return 1
 raise SystemExit(check())`;
 
-// Staged, SQLite-verified, transactional restore executed inside the rollback OpenSandbox image.
+// Staged, SQLite-verified restore executed inside the rollback OpenSandbox image.
 // Extracts into a sibling staging directory on the target volume first, verifies real disk write
-// capability and SQLite PRAGMA integrity_check before touching any live file, then swaps atomically
-// on the same filesystem with rollback-on-error. Never leaks file contents or secrets on stdout.
+// capability and SQLite PRAGMA integrity_check before touching any live file, then moves entries
+// on the same filesystem. If cutover fails and any reverse-move fails, keeps .deepsonar-restore-prev-*
+// intact so original bytes stay recoverable and subsequent attempts fail closed. Never leaks secrets.
 export const STAGED_RESTORE_PY = `import json, os, secrets, shutil, sqlite3, sys, tarfile, urllib.parse
 STAGE_PREFIX = ".deepsonar-restore-stage-"
 PREV_PREFIX = ".deepsonar-restore-prev-"
@@ -213,23 +214,38 @@ def restore():
             moved_to_live.append(name)
         fsync_dir(target_real)
     except Exception:
+        rollback_ok = True
         for name in moved_to_live:
             live_path = os.path.join(target_real, name)
-            if os.path.isdir(live_path) and not os.path.islink(live_path):
-                shutil.rmtree(live_path, ignore_errors=True)
-            elif os.path.lexists(live_path):
-                try:
-                    os.unlink(live_path)
-                except OSError:
-                    pass
-        for name in reversed(moved_to_prev):
             try:
-                os.replace(os.path.join(prev_dir, name), os.path.join(target_real, name))
+                if os.path.isdir(live_path) and not os.path.islink(live_path):
+                    shutil.rmtree(live_path)
+                elif os.path.lexists(live_path):
+                    os.unlink(live_path)
             except OSError:
-                pass
+                rollback_ok = False
+        for name in reversed(moved_to_prev):
+            prev_path = os.path.join(prev_dir, name)
+            live_path = os.path.join(target_real, name)
+            if not os.path.lexists(prev_path):
+                continue
+            try:
+                os.replace(prev_path, live_path)
+            except OSError:
+                rollback_ok = False
         shutil.rmtree(stage_dir, ignore_errors=True)
-        shutil.rmtree(prev_dir, ignore_errors=True)
+        # Never rmtree(prev_dir) on error: only rmdir when every original entry is confirmed moved back.
+        prev_empty = False
+        if rollback_ok and os.path.isdir(prev_dir):
+            try:
+                if len(os.listdir(prev_dir)) == 0:
+                    os.rmdir(prev_dir)
+                    prev_empty = True
+            except OSError:
+                prev_empty = False
         fsync_dir(target_real)
+        if not rollback_ok or not prev_empty:
+            return fail("OPENSANDBOX_RESTORE_SWAP_INCOMPLETE")
         return fail("OPENSANDBOX_RESTORE_SWAP_FAILED")
     shutil.rmtree(stage_dir, ignore_errors=True)
     shutil.rmtree(prev_dir, ignore_errors=True)
