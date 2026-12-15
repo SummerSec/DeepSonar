@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Fastify from "fastify";
 import { sql, migrate } from "../db.js";
+import { finalizeJob } from "../core.js";
 import { authHook, generateToken } from "../auth.js";
 import { registerRoutes } from "../routes.js";
 import { updateSharedAsset } from "../domains/shared-assets/index.js";
@@ -24,8 +25,9 @@ try {
   await app.ready();
   const project = randomUUID(), canvas = randomUUID(), job = randomUUID(), node = randomUUID();
   await sql`INSERT INTO projects(id,name) VALUES (${project},'来源项目')`;
+  // 暂停测试画布的后续调度，让接收作业正常结算后可以导出历史记录。
   await sql`INSERT INTO canvases(id,project_id,title,target_json)
-    VALUES (${canvas},${project},'历史资料',${sql.json({network_policy:{allow_egress:false}})})`;
+    VALUES (${canvas},${project},'历史资料',${sql.json({network_policy:{allow_egress:false},convergence:{hub_paused:true}})})`;
   await sql`INSERT INTO jobs(id,project_id,canvas_id,type,status,agent_snapshot_json)
     VALUES (${job},${project},${canvas},'audit','running','{}')`;
   await sql`INSERT INTO canvas_nodes(id,canvas_id,node_type,title,job_id) VALUES (${node},${canvas},'job','资料接收',${job})`;
@@ -57,7 +59,8 @@ try {
   }
   await updateSharedAsset({ id: String(first.id), expectedVersion: 1, expectedMetadataEtag: String(first.metadata_etag),
     actor: "上传者", content: "目录新版" });
-  await sql`UPDATE jobs SET status='succeeded' WHERE id=${job}`;
+  const finished = await sql.begin(tx => finalizeJob(tx as unknown as typeof sql, job, "succeeded", { summary: "资料接收完毕" }));
+  assert.equal(finished, true);
   const finding = randomUUID();
   await sql`INSERT INTO findings(id,job_id,project_id,fingerprint,title,severity,verify_status)
     VALUES (${finding},${job},${project},'fixture','已归档单项','low','confirmed')`;
