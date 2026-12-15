@@ -276,6 +276,13 @@ FR-FIND-008 新增 `/program-materials` 登记/读取、单材料读取/撤销�
 - **权限与严格校验**：`GET /program-materials` 与单材料读需 `projects:read`，登记/撤销需 `projects:write`（平台材料另要求未绑定项目管理员，项目材料受 actor 项目边界约束）；资格/历史读需 `findings:read`，评审写需 `findings:write` 并校验操作员与 maker 隔离，Job capability 不可写。输入由 [shared strict schema](../../packages/shared-types/src/program-eligibility.ts) 约束，主体/权限由宿主推导，幂等重放仍检项目范围，字段以[域 OpenAPI](../../apps/scheduler/src/domains/program-eligibility/openapi.ts)为准。
 - **读侧重核与语义边界**：当前资格在 repeatable-read 快照中重核 Finding/Artifact/Verify Attempt、材料版本与可重读证据；来源/证据变化、材料替代/撤销、多条有效评审冲突、历史损坏/截断或预算不足均保持 `blocked`，不由最后写入覆盖。该评审为操作员见证，不认证外部官方规则或物理独立性，不改技术 Verify、任务判据或执行授权，见[程序资格专题](../PROGRAM_ELIGIBILITY.md)与 [ADR-0010](adr/0010-program-eligibility-authority.md)。
 
+### 报告的共享资产引用（#1649）
+
+报告作业的 `mark_job_done` 可带 `report_citations`。其中 `report_version` 必须等于本版，`assets` 为非空列表，每项只含 `version_id`、`content_sha256` 和 `section`。版本和摘要必须来自本作业的 `shared_asset_sources`。技术资料区使用 `technical_context`，仅作业正文使用 `summary`。同版文件只能列一次。没有引用时省略整个字段。可修正错误经原通道反馈，不从正文、链接或挂载清单推断引用。
+
+- `GET /findings/:id/reports` 按版本倒序列出单项报告。`GET /reports/:id/citations` 按报告种类要求 `tasks:read` 或 `findings:read`，只返回已定稿报告的 `recorded` 和 `items`。`recorded=false` 表示旧报告没有记录。`reference_only=true` 时没有本地原件。
+- `GET /reports/:id/citations/:versionId/preview` 和同路径的 `/content` 还要求 `assets:read`。平台来源另查本项目开关。只允许该报告实际列出的版本，读时约束与原消息相同。见[端点契约](../../apps/scheduler/src/openapi.ts)。
+
 ### 任务总报告的读者口径（#1250、#1251，2026-11-24）
 
 任务总报告同时承载结果、可信度与下一步，正文顺序固定为：**平台结果摘要 → 审计摘要 → 原始投影 → 不可信正文**（页面渲染与「下载 Markdown」共用同一份正文）。
@@ -458,6 +465,10 @@ WS 使用一次性 ticket、项目/Job scope 与本地 Evidence catch-up。`stre
 ### 导入/导出与修复基线
 
 transfer 域校验格式、hash、版本/计数、项目 scope、路径与 provenance。导入可保留历史 Job 终态、旧 Attempt/effect 与 provenance，但不能恢复历史 token、沙箱或 secret，也不直接授权新 active execution；重跑须按当前 admission 与 snapshot 重新治理，导入与导出均写审计。
+
+项目 `POST /projects/:id/exports/preview` 和 `POST /projects/:id/exports` 使用同一请求。`include_blobs` 默认为假。`tasks` v3 迁移消息、成功任务报告和固定引用，选中 `findings` 还迁移成功的单项报告。预览的 `asset_history` 分列记录、未记录引用的报告、引用数、原件数和字节数，选项中没有任务时为空。列表和详情用实际导出结果及 `download_allowed` 描述当前可下载范围。
+
+携带原件仅适用于任务记录，下载前重新核对权限和包摘要。导入预检与应用都校验包内声明。任务记录只能导入新项目。`asset_history.mode` 为 `references_only` 或 `with_originals`，承诺原件却缺件时报错。授权与复查规则见[迁移专题](../SHARED_ASSET_BLOB_STORE.md#跨实例带走引用或原件)。
 
 [#776 A 基线](../REPAIR_FEEDBACK_BASELINE.md)冻结当前字段完整性与 operation/error/effect 恢复矩阵（进程内幂等缓存与广告预算不构成持久修正链）；[#776 B](../REPAIR_FEEDBACK_DONE_REPAIR.md) 为 `mark_job_done` 增加必填 proposal revision header、原 key 只读回执查询与持久拒绝计数（`accepted` / `persisted_deferred` 不是终态或效果结算）。
 

@@ -200,11 +200,15 @@ Agent 不调用这些 HTTP 上传接口；运行中使用 Job 按 RoleConfig 冻
 | POST | /findings/:id/links | findings:write | `{url, title?, link_type?}` |
 | DELETE | /findings/:id/links/:linkId | findings:write | 删除链接 |
 | GET | /findings/:id/report | findings:read | Finding 报告详情 |
+| GET | /findings/:id/reports | findings:read | 按版本倒序列出单项报告 |
 | POST | /findings/:id/report | jobs:control | 生成/重算 Finding 报告 |
 | GET | /canvases/:id/report | tasks:read | 任务报告元数据（status / markdown_uri / sarif_uri） |
 | GET | /canvases/:id/reports | tasks:read | 画布任务报告版本历史 |
 | GET | /projects/:id/reports | tasks:read | 项目报告聚合（按任务编组总报告版本 + confirmed Finding 独立报告；可选 `canvas_id`） |
-| GET | /reports/:id/markdown | report:read | **非 JSON attachment**，`text/markdown; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.md"` |
+| GET | /reports/:id/citations | tasks:read 或 findings:read | 按报告类型授权。`recorded` 为假表示未记录，`items` 列出定稿引用及来源，`reference_only` 表示无本地原件 |
+| GET | /reports/:id/citations/:versionId/preview | 报告读权限 + assets:read | 校验原引用和完整字节，平台来源还需启用项目平台策略 |
+| GET | /reports/:id/citations/:versionId/content | 报告读权限 + assets:read | 重新判权并下载同一版本，隔离或校验失败拒绝交付 |
+| GET | /reports/:id/markdown | tasks:read 或 findings:read | **非 JSON attachment**，`text/markdown; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.md"` |
 | GET | /reports/:id/sarif | tasks:read | **非 JSON attachment**，`application/sarif+json; charset=utf-8`，`Content-Disposition: attachment; filename="report-<id>.sarif"` |
 | POST | /canvases/:id/report/retry | jobs:control | 仅 `failed` 可重试，否则 409 |
 | GET | /canvases/:id/report/availability | tasks:read | 报告可生成性投影：缺什么输入、是否冻结可投影；`GET /canvases/:id/report` 为 404 时同一份 availability 随错误返回 |
@@ -478,17 +482,18 @@ LLM `provider` 表示 Gateway wire protocol：`anthropic` = Anthropic Messages�
 
 | 方法 | 路径 | Scope | 说明 |
 | --- | --- | --- | --- |
-| POST | /projects/:id/exports | exports:write | 项目包；`preset=configuration\|project_full\|evidence_archive\|custom`，可选 `modules/include_blobs/allow_active_jobs/credentials.mode`。`custom` 的 `modules` 只认已实现白名单（rules/roles/skills/runtime_images/environment/credentials/tasks/findings/events/audit_archive）；未知值 400 `UNKNOWN_EXPORT_MODULES` 并列出 `rejected`。`allow_active_jobs` 仅 `evidence_archive` 或 `custom` 含 `events` 可设为 true；`project_full` 携带则 `400 ACTIVE_JOBS_NOT_ALLOWED` |
-| GET | /projects/:id/exports | exports:read | 项目导出任务列表 |
+| POST | /projects/:id/exports/preview | exports:write | 与创建导出同一请求。`asset_history` 分列消息、成功报告、未记录引用的报告、引用和原件范围。需相应记录读权限，携带原件另需 assets:read |
+| POST | /projects/:id/exports | exports:write | 项目包；`preset=configuration\|project_full\|evidence_archive\|custom`，可选 `modules/include_blobs/allow_active_jobs/credentials.mode`。`custom` 的 `modules` 只认已实现白名单（rules/roles/skills/runtime_images/environment/credentials/tasks/findings/events/audit_archive）；未知值 400 `UNKNOWN_EXPORT_MODULES` 并列出 `rejected`。`allow_active_jobs` 仅 `evidence_archive` 或 `custom` 含 `events` 可设为 true；`project_full` 携带则 `400 ACTIVE_JOBS_NOT_ALLOWED`。默认只带引用，选择任务且显式启用 `include_blobs` 才携带原件 |
+| GET | /projects/:id/exports | exports:read | 项目导出任务列表，含实际范围 asset_history 与下载资格 download_allowed |
 | POST | /platform/exports | exports:write | `{preset: platform_full\|custom, modules?: string[], credentials?: {mode}}`；`custom` 时 `modules` 可自由勾选：`global_rules` / `agent_roles` / `global_role_configs` / `skill_sources` / `credentials` |
 | GET | /platform/exports | exports:read | 平台导出任务列表 |
 | GET | /exports/:id | exports:read | 导出详情（pending/collecting/packaging/succeeded/failed/cancelled） |
-| GET | /exports/:id/download | exports:read | 下载 pack |
+| GET | /exports/:id/download | exports:read | 下载前重查业务记录及原件权限、平台开关、隔离状态与包摘要 |
 | POST | /exports/:id/cancel | exports:write | 取消未完成导出 |
 | DELETE | /exports/:id | exports:write | 删除导出记录及 artifact |
 | POST | /imports | imports:write | 上传 `.deepsonarpack`（raw body，`application/zip`/`application/x-deepsonarpack`） |
 | GET | /imports/:id | imports:read | 导入详情/状态 |
-| POST | /imports/:id/preview | imports:write | 预览可导入模块与冲突 |
+| POST | /imports/:id/preview | imports:write | 预览模块、冲突和所选历史范围。任务记录只能导入新项目，导入原件还需 assets:write |
 | POST | /imports/:id/apply | imports:write | `{mode: create_new\|merge_configuration\|merge_platform, project_name?, target_project_id?, modules?, conflict_policy?, credential_mappings?}` |
 | POST | /imports/:id/cancel | imports:write | 取消未应用导入 |
 | DELETE | /imports/:id | imports:write | 删除上传包及记录 |
