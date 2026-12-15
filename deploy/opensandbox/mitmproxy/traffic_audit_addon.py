@@ -664,13 +664,13 @@ def should_impersonate_request(
     traffic_class: str,
     profile: str | None,
 ) -> bool:
-    """Use curl_cffi browser TLS only for target HTTP/HTTPS; keep upgrades and SSE on native mitmproxy."""
+    """Use curl_cffi browser TLS only for target HTTPS; keep plain HTTP, upgrades, and SSE on native mitmproxy."""
     if not profile or profile.lower() in ("off", "false", "0", "none"):
         return False
     if traffic_class != "target":
         return False
     scheme = str(getattr(req, "scheme", "") or "").lower()
-    if scheme not in ("http", "https"):
+    if scheme != "https":
         return False
     headers = getattr(req, "headers", None)
     if _header_get(headers, "upgrade").strip():

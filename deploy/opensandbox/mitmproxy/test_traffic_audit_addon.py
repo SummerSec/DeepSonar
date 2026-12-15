@@ -60,6 +60,8 @@ class TlsServerOptionTests(unittest.TestCase):
         self.assertTrue(_MOD.should_impersonate_request(http_req, "target", "chrome"))
         self.assertFalse(_MOD.should_impersonate_request(http_req, "target", "off"))
         self.assertFalse(_MOD.should_impersonate_request(http_req, "model_gateway", "chrome"))
+        plain_http_req = SimpleNamespace(scheme="http", headers={"Accept": "application/json"})
+        self.assertFalse(_MOD.should_impersonate_request(plain_http_req, "target", "chrome"))
         ws_req = SimpleNamespace(scheme="https", headers={"Upgrade": "websocket"})
         self.assertFalse(_MOD.should_impersonate_request(ws_req, "target", "chrome"))
         sse_req = SimpleNamespace(scheme="https", headers={"Accept": "text/event-stream"})
@@ -2462,12 +2464,12 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
             pool: dict[tuple[int, str, str | None], tuple[object, object]] = {}
             req = SimpleNamespace(
                 method="GET",
-                scheme="http",
+                scheme="https",
                 host="download.test",
                 pretty_host="download.test",
-                port=80,
+                port=443,
                 path="/large.bin",
-                pretty_url="http://download.test/large.bin",
+                pretty_url="https://download.test/large.bin",
                 headers=[],
                 raw_content=b"",
             )
