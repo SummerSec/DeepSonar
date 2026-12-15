@@ -86,4 +86,9 @@ test("目录更新后不混合旧标题和新内容，也不保存意外版本",
   await assert.rejects(api.previewSharedAsset(file), changed);
   fetch.mock.mockImplementation(async () => new Response("第二版", { headers: { "x-shared-asset-version-id": "second" } }));
   await assert.rejects(api.downloadSharedAsset(file), changed);
+  fetch.mock.mockImplementation(async () => Response.json({ error: "asset_version_conflict" }, { status: 409 }));
+  await assert.rejects(api.downloadSharedAsset(file), changed);
+  fetch.mock.mockImplementation(async () => Response.json({ error: "asset_read_busy" }, { status: 503 }));
+  await assert.rejects(api.previewSharedAsset(file),
+    (error: unknown) => error instanceof AssetReadError && error.action === "retry" && error.message.includes("繁忙"));
 });

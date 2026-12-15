@@ -6,6 +6,12 @@ import { join } from "node:path";
 import test from "node:test";
 import postgres from "postgres";
 
+function barrier() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 const base = process.env.TEST_DATABASE_URL;
 test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 TEST_DATABASE_URL" }, async (t) => {
   const admin = postgres(base!, { max: 1 });
@@ -14,7 +20,9 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
   const url = new URL(base!);
   url.pathname = `/${name}`;
   await admin`CREATE DATABASE ${admin(name)}`;
+  const limit = 8 * 1024 * 1024;
   Object.assign(process.env, {
+    DEEPSONAR_SHARED_ASSET_MAX_FILE_BYTES: String(limit),
     DATABASE_URL: url.href, AGENT_MODE: "fake", BLOB_DIR: dir, BLOB_STORE: "fs", DEEPSONAR_AUTH_REQUIRED: "true",
   });
   const { sql, migrate } = await import("./db.js");
@@ -32,7 +40,7 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
   const { registerRoutes } = await import("./routes.js");
   const { createHumanMessage } = await import("./domains/canvas/human-messages.js");
   const { createSharedAsset, updateSharedAsset, SHARED_ASSET_PREVIEW_MAX_BYTES } = await import("./domains/shared-assets/index.js");
-  const { getSharedAssetBlobStore } = await import("./blob-store/index.js");
+  const { getSharedAssetBlobStore, LocalBlobStore } = await import("./blob-store/index.js");
   app.addHook("onRequest", authHook);
   await app.register((await import("@fastify/websocket")).default);
   registerRoutes(app);
@@ -82,6 +90,23 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
   const original = Buffer.from("原件第一版");
   const file = await putFile("notes/review.txt", original);
   const ref = await attach(file.version);
+
+  await t.test("消息列表、发送和附件统一沿用管理端点的画布 UUID 校验", async () => {
+    const textId = "history-" + canvas;
+    await sql`INSERT INTO canvases(id,project_id,title) VALUES (${textId},${project},'文本画布')`;
+    const headers = await token(project, ["tasks:read", "tasks:write", "assets:read"]);
+    const path = messages.replace(canvas, textId);
+    const attachment = ref.path.replace(canvas, textId);
+    for (const url of [path, attachment + "/preview", attachment + "/content"]) {
+      const response = await get(url, headers);
+      assert.equal(response.statusCode, 400);
+      assert.equal(response.json().error_code, "INVALID_ID");
+    }
+    const send = await app.inject({ method: "POST", url: path, headers, payload: {} });
+    assert.equal(send.statusCode, 400);
+    assert.equal(send.json().error_code, "INVALID_ID");
+    for (const id of [ref.id, file.version]) await checkDenied(ref.path.replace(id, "bad-id"), 400);
+  });
 
   await t.test("01–02 原消息保留第一版，目录只读当前版，不能拼接未引用的版本", async () => {
     const updated = await updateSharedAsset({ id: file.id, expectedVersion: 1, expectedMetadataEtag: file.etag,
@@ -175,11 +200,128 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
     }
   });
 
+  await t.test("读取期间进入隔离，当前和原消息均在交付前停止", async (ctx) => {
+    const bytes = Buffer.from("交付前复核");
+    const sample = await putFile("during-read.txt", bytes);
+    const pinned = await attach(sample.version);
+    const store = getSharedAssetBlobStore();
+    assert.ok(store instanceof LocalBlobStore);
+    const read = ctx.mock.method(store, "readStream", async function* () {
+      yield bytes.subarray(0, 2);
+      await sql`UPDATE shared_assets SET status='quarantined' WHERE id=${sample.id}`;
+      yield bytes.subarray(2);
+    });
+    for (const path of [sample.current, pinned.path]) {
+      for (const kind of ["preview", "content"]) {
+        await sql`UPDATE shared_assets SET status='active' WHERE id=${sample.id}`;
+        const response = await get(`${path}/${kind}`);
+        assert.equal(response.statusCode, 409);
+        assert.equal(response.json().error, "asset_quarantined");
+        assert.equal(response.headers["content-disposition"], undefined);
+        assert.doesNotMatch(response.payload, /交付前复核/);
+      }
+    }
+    assert.equal(read.mock.callCount(), 4);
+  });
+
+  await t.test("读取时目录换版会停止通用交付，原消息仍然能取回固定版", async (ctx) => {
+    const bytes = Buffer.from("当时的版本");
+    const sample = await putFile("during-update.txt", bytes);
+    const pinned = await attach(sample.version);
+    const store = getSharedAssetBlobStore();
+    assert.ok(store instanceof LocalBlobStore);
+    const read = ctx.mock.method(store, "readStream", async function* () {
+      yield bytes;
+      await updateSharedAsset({ id: sample.id, expectedVersion: 1, expectedMetadataEtag: sample.etag,
+        actor: "编辑者", content: "最新版本" });
+    });
+    const response = await get(sample.current + "/content");
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.json().error, "asset_version_conflict");
+    assert.equal(response.headers["content-disposition"], undefined);
+    read.mock.restore();
+    assert.deepEqual((await get(pinned.path + "/content")).rawPayload, bytes);
+    assert.equal((await get(sample.current + "/preview")).json().content, "最新版本");
+  });
+
+  await t.test("客户端在暂存期间中止下载，存储流收到取消并释放后续名额", { timeout: 15_000 }, async (ctx) => {
+    const file = await putFile("aborted.txt", Buffer.from("取消下载"));
+    const store = getSharedAssetBlobStore();
+    assert.ok(store instanceof LocalBlobStore);
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const started = barrier(), stopped = barrier();
+    const read = ctx.mock.method(store, "readStream", async function* (_key: string, signal: AbortSignal) {
+      yield Buffer.from("取消");
+      started.resolve();
+      if (!signal.aborted) await new Promise<void>(done => signal.addEventListener("abort", () => done(), { once: true }));
+      stopped.resolve();
+    });
+    const controller = new AbortController();
+    const download = fetch(address + file.current + "/content", { headers: owner, signal: controller.signal });
+    await Promise.race([started.promise, download.then(() => assert.fail("提前返回了不完整的原件"))]);
+    controller.abort();
+    await assert.rejects(download, { name: "AbortError" });
+    await stopped.promise;
+    read.mock.restore();
+    assert.equal((await get(file.current + "/preview")).json().content, "取消下载");
+  });
+
+  await t.test("接近文件上限的并发查阅只读取一次，满载时不进入存储", { timeout: 20_000 }, async (ctx) => {
+    const { MAX_CONCURRENT_ASSET_READS: slots } = await import("./domains/shared-assets/verified-read.js");
+    const large = Buffer.alloc(limit - 1, 65);
+    large[large.length - 1] = 90;
+    const sample = await putFile("large.txt", large);
+    const pinned = await attach(sample.version);
+    const store = getSharedAssetBlobStore();
+    assert.ok(store instanceof LocalBlobStore);
+    const originalRead = store.readStream.bind(store);
+    const entered = barrier();
+    const release = barrier();
+    let count = 0;
+    const read = ctx.mock.method(store, "readStream", async function* (key: string, signal: AbortSignal) {
+      if (++count === slots) entered.resolve();
+      await release.promise;
+      for await (const chunk of originalRead(key, signal)) {
+        assert.ok(chunk.byteLength <= 64 * 1024);
+        yield chunk;
+      }
+    });
+    const whole = ctx.mock.method(store, "get", async () => { throw new Error("不得读取整件缓冲"); });
+    const pending = Array.from({ length: slots }, (_, i) =>
+      get((i % 2 ? pinned.path : sample.current) + (i < 2 ? "/preview" : "/content")).then(r => r));
+    try {
+      await Promise.race([entered.promise, Promise.all(pending).then(() => assert.fail("没有以流式方式读取"))]);
+      const busy = await get(pinned.path + "/preview");
+      assert.equal(busy.statusCode, 503);
+      assert.equal(busy.json().error, "asset_read_busy");
+      assert.equal(busy.headers["retry-after"], "1");
+      assert.equal(read.mock.callCount(), slots);
+    } finally {
+      release.resolve();
+    }
+    const results = await Promise.all(pending);
+    for (const [index, response] of results.entries()) {
+      assert.equal(response.statusCode, 200);
+      if (index < 2) {
+        assert.equal(response.json().preview_bytes, SHARED_ASSET_PREVIEW_MAX_BYTES);
+        assert.equal(response.json().truncated, true);
+        assert.equal(response.json().total_bytes, large.byteLength);
+      } else {
+        assert.equal(response.headers["content-length"], String(large.byteLength));
+        assert.deepEqual(response.rawPayload, large);
+      }
+    }
+    assert.equal(read.mock.callCount(), slots);
+    assert.equal(whole.mock.callCount(), 0);
+    assert.equal((await get(pinned.path + "/preview")).statusCode, 200);
+  });
+
   await t.test("08–10 对原件全量校验，存储恢复后仍取原版，预览按字符截断", async (ctx) => {
     const bytes = Buffer.from("验".repeat(Math.ceil(SHARED_ASSET_PREVIEW_MAX_BYTES / 3)) + "尾");
     const long = await putFile("long.txt", bytes);
     const pinned = await attach(long.version);
     const store = getSharedAssetBlobStore();
+    assert.ok(store instanceof LocalBlobStore);
     for (const path of [long.current, pinned.path]) {
       const preview = (await get(`${path}/preview`)).json();
       assert.equal(preview.truncated, true);
@@ -193,10 +335,11 @@ test("共享资产按消息固定版本只读查阅", { skip: !base && "需要 T
     await sql`UPDATE human_message_attachments SET content_sha256=${long.sha} WHERE message_id=${pinned.id}`;
     const altered = Buffer.from(bytes);
     altered[altered.length - 1] ^= 1;
-    for (const bad of [bytes.subarray(0, -1), altered, null]) {
-      const read = ctx.mock.method(store, "get", async () => {
+    for (const bad of [bytes.subarray(0, -1), altered, Buffer.concat([bytes, Buffer.from("!")]), null]) {
+      const read = ctx.mock.method(store, "readStream", async function* () {
+        yield bytes.subarray(0, SHARED_ASSET_PREVIEW_MAX_BYTES);
         if (!bad) throw new Error("临时存储错误，不能暴露内部路径");
-        return bad;
+        yield bad.subarray(SHARED_ASSET_PREVIEW_MAX_BYTES);
       });
       for (const path of [long.current, pinned.path]) {
         await checkDenied(path, bad ? 409 : 503, bad ? "asset_integrity_mismatch" : "asset_unavailable");

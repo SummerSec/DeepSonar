@@ -3,9 +3,12 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import test from "node:test";
+import type { S3Client } from "@aws-sdk/client-s3";
 import {
   LocalBlobStore,
+  S3BlobStore,
   assertSharedAssetBlobUri,
   assertTrafficEvidenceBlobUri,
   objectKeyFor,
@@ -39,6 +42,27 @@ test("parseBlobStoreKind only accepts fs|s3 and rejects leftover aliases", () =>
     assert.throws(() => parseBlobStoreKind(leftover), /unsupported_blob_store/);
   }
   assert.throws(() => parseBlobStoreKind("nfs"), /unsupported_blob_store/);
+});
+
+test("S3 查阅直接消费响应分块，取消时关闭流", async () => {
+  const body = new Readable({ read() {} });
+  let sent = 0;
+  const client = {
+    async send() {
+      sent++;
+      body.push(Buffer.from("第一块"));
+      return { Body: body };
+    },
+  } as unknown as S3Client;
+  const store = new S3BlobStore({ bucket: "fixtures", cacheDir: os.tmpdir(), client });
+  const controller = new AbortController();
+  const reader = store.readStream(sharedAssetBlobUri("a".repeat(64)), controller.signal);
+  const first = await reader.next();
+  assert.deepEqual(first.value, Buffer.from("第一块"));
+  controller.abort();
+  await assert.rejects(reader.next(), { name: "AbortError" });
+  assert.equal(body.destroyed, true);
+  assert.equal(sent, 1);
 });
 
 test("LocalBlobStore put/get/exists/materialize", async () => {

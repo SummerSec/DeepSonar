@@ -10,14 +10,18 @@ test("消息附件契约要求双重读取权限，预览只含固定字段，�
     assert.equal(operation["x-deepsonar-scope"], "tasks:read");
     assert.match(operation.description, /assets:read/);
     assert.deepEqual(operation.parameters.map((p: { name: string }) => p.name), ["id", "messageId", "versionId"]);
+    assert.deepEqual(operation.parameters.map((p: { schema: { format: string } }) => p.schema.format), ["uuid", "uuid", "uuid"]);
     assert.match(operation.responses["409"].description, /SHA-256/);
     assert.match(operation.responses["503"].description, /暂时不可用/);
+    assert.match(operation.responses["503"].description, /asset_read_busy/);
   }
   const preview = paths[path + "/preview"].get.responses["200"].content["application/json"].schema;
   assert.ok(preview.required.includes("version_id") && preview.required.includes("content_sha256"));
   assert.equal(preview.properties.metadata_etag, undefined);
   assert.equal(preview.additionalProperties, false);
-  assert.equal(paths[path + "/content"].get.responses["200"].content["*/*"].schema.format, "binary");
+  const download = paths[path + "/content"].get.responses["200"];
+  assert.equal(download.content["*/*"].schema.format, "binary");
+  assert.equal(download.headers["X-Shared-Asset-Version-Id"].schema.format, "uuid");
 });
 
 test("Job detail documents a nullable durable human request outside event paging", () => {
