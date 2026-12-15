@@ -1,5 +1,5 @@
 import type { MigrationConnection } from "../../migration-runner.js";
-import { SETTLED_GATEWAY_USAGE_COUNT_SQL } from "./gateway-usage-evidence.js";
+import { GATEWAY_USAGE_AWAITING_VERIFICATION_SQL, SETTLED_GATEWAY_USAGE_COUNT_SQL } from "./gateway-usage-evidence.js";
 import {
   classifyEffect,
   summarizeEvidence,
@@ -288,7 +288,7 @@ export async function reconcileCanvasEffects(
   excludeJobId: string | null,
   operationId: string,
 ): Promise<{ applied: number; remaining: number; remainingKinds: string[] }> {
-  if (!UUID_RE.test(canvasId)) throw new Error("INVALID_CANVAS_ID");
+  if (typeof canvasId !== "string" || canvasId.trim().length === 0 || canvasId.length > 256) throw new Error("INVALID_CANVAS_ID");
   if (excludeJobId !== null && !UUID_RE.test(excludeJobId)) throw new Error("INVALID_JOB_ID");
   if (typeof operationId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) throw new Error("INVALID_RECONCILE_OPERATION_ID");
   const excludeClause = excludeJobId ? ` AND e.job_id <> ${quoteLiteral(excludeJobId)}::uuid` : "";
@@ -321,9 +321,14 @@ SELECT e.id::text AS id,
 FROM job_attempt_effects e
 JOIN job_attempts a ON a.id = e.attempt_id
 JOIN jobs j ON j.id = e.job_id
-WHERE j.canvas_id = ${quoteLiteral(canvasId)}::uuid
+LEFT JOIN job_usage_ledger l
+  ON l.attempt_id = e.attempt_id
+ AND l.effect_id = e.effect_id
+ AND l.job_id = e.job_id
+ AND l.project_id = j.project_id
+WHERE j.canvas_id = ${quoteLiteral(canvasId)}
   AND j.type NOT IN ('report')${excludeClause}
-  AND e.status IN ('unknown', 'effect_pending')
+  AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT (${GATEWAY_USAGE_AWAITING_VERIFICATION_SQL})))
   AND a.status <> 'active'
 ORDER BY e.created_at, e.id
 LIMIT ${DEFAULT_RECONCILE_LIMIT}`)) as EvidenceRow[];

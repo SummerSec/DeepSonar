@@ -54,8 +54,9 @@ function storage(onRead: () => void, override: Record<string, unknown> = {}, mem
     if (query.includes("FROM job_continuations")) return [];
     if (query.includes("AS revision")) return [{ count: 0, revision: null, ...override }];
     if (query.includes("FROM events")||query.includes("FROM human_requests")) return [];
-    if (query.includes("SELECT id,status,lease_expires_at")) {
-      onRead(); return [{ id:String(parameters[0]),status: "running", leased: true, within_time: true, ...override }];
+    if (query.includes("COALESCE(e.status='unknown'")) return [];
+    if (query.includes("SELECT id,project_id,status,lease_expires_at")) {
+      onRead(); return [{ id:String(parameters[0]),project_id: randomUUID(),status: "running", leased: true, within_time: true, ...override }];
     }
     if (query.includes("SELECT id,status,cancel_requested")) return [{ id: attemptId, status: "active", cancel_requested: false, ...override }];
     if (query.includes("SELECT COUNT(*)::int AS count FROM job_attempt_effects")) return [{ count: override.effect_count ?? 0 }];

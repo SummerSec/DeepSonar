@@ -964,7 +964,8 @@ if (!testDatabaseUrl) {
       const { reconcileCanvasEffects } = await import("../job-attempt/reconcile-effects-runner.js");
       const autoRec = await reconcileCanvasEffects(sql as never, canvasId, jobId, `test-1624-${randomUUID().slice(0, 8)}`);
       assert.equal(autoRec.applied, 1, "provable provision effect must be settled by reconcileCanvasEffects");
-      assert.equal(autoRec.remainingKinds.includes("agent_run"), true, "undecided agent_run must remain unsettled");
+      assert.equal(autoRec.remaining, 1, "only non-usage undecided effect must count as remaining");
+      assert.deepEqual(autoRec.remainingKinds, ["agent_run"], "undecided agent_run must remain unsettled without counting awaiting-usage rows");
 
       const { readRecoveryDiagnostics } = await import("../job-control/recovery-diagnostics.js");
       const diagBefore = await readRecoveryDiagnostics(sql as never, probeAttemptJobId);
