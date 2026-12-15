@@ -188,7 +188,7 @@ CLI、模型与长期密钥**不在**部署环境变量中选择，而是由 Cre
 
   #548 引入的 Scheduler 侧 upload 重试、provision 分类与 NUL 清洗在 `direct` 模式下持续生效。
 - **派发与容错**：受限网络或需挂载共享资产卷的 Job 仅派发至 `local` worker（gateway sidecar 运行在控制面 Docker 引擎上）。Worker 心跳超时仅停止新派发，不自动开启新 attempt。派发 claim 与容量预留在同一事务内完成（#434），create 失败时释放占位 lease。
-- **官方镜像来源**：官方 Agent 镜像 digest 优先取自 GitHub Release 或内置 `runtime-image-registry.json`；`DEEPSONAR_OFFICIAL_*_IMAGE` 仅在清单尚无版本时作启动兜底，不可使用可变 tag 绕过市场信任。发布与多通道规范见 [`RELEASE_RUNTIME_IMAGES.md`](./RELEASE_RUNTIME_IMAGES.md) 与 [`RUNTIME_IMAGE_REGISTRY_CONTRACT.md`](./RUNTIME_IMAGE_REGISTRY_CONTRACT.md)。
+- **官方镜像来源**：官方 Agent 镜像 digest 优先取自同版本 GitHub Release 附件 `runtime-image-registry.json`（tag checkout 内置的 `deploy/runtime-image-registry.json` 仅为 bundled fallback，因 Release 回写发生在打 tag 之后可能滞后于目标版本）；`DEEPSONAR_OFFICIAL_*_IMAGE` 仅在清单尚无版本时作启动兜底，不可使用可变 tag 绕过市场信任。发布与多通道规范见 [`RELEASE_RUNTIME_IMAGES.md`](./RELEASE_RUNTIME_IMAGES.md) 与 [`RUNTIME_IMAGE_REGISTRY_CONTRACT.md`](./RUNTIME_IMAGE_REGISTRY_CONTRACT.md)。
 
 ### 4.1 共享资产 helper 与 provision admission（#158）
 
@@ -248,10 +248,19 @@ Verify 系统角色默认使用 Base，不默认 Kali。完整工具链矩阵见
 
 **本地批量拉取 Agent 镜像**：
 
+> **版本核对（#1609 P1-1）**：Agent 镜像预拉取与控制面四行配置是两件独立事项。由于 Release 清单回写发生在不可变 `vX.Y.Z` tag 创建之后，直接从 tag checkout 读取 `deploy/runtime-image-registry.json` 可能读到旧版 Agent 条目（例如 `v0.8.6` tag 内置清单中的 11 个 Agent 镜像仍为 `0.8.3`，而同版本 Release 附件已更新为 `0.8.6`）。请显式下载并核对目标版本的 Release 附件清单后再传入 `--file`，仅将仓库内置 `deploy/runtime-image-registry.json` 作为离线后备。
+
 ```bash
-./deploy/pull-runtime-images.sh --file deploy/runtime-image-registry.json
-# 或通过运行中的 Scheduler 获取通道配置：
+# 推荐：下载同版本 GitHub Release 清单并核对 platform.version 与 Agent 版本后传入 --file
+curl -fsSL -o /tmp/runtime-image-registry.json \
+  https://github.com/SummerSec/DeepSonar/releases/download/v<VERSION>/runtime-image-registry.json
+./deploy/pull-runtime-images.sh --file /tmp/runtime-image-registry.json
+
+# 或通过已升级且运行中的 Scheduler 获取通道配置：
 # DEEPSONAR_URL=http://127.0.0.1:8080/api DEEPSONAR_TOKEN=… ./deploy/pull-runtime-images.sh
+
+# 仅离线后备（bundled fallback，使用前须核对清单内版本，勿把滞后的 tag 快照当作最新版）：
+# ./deploy/pull-runtime-images.sh --file deploy/runtime-image-registry.json
 ```
 
 - **通道与平台策略**：批量脚本严格遵守 API 返回的 `selected_channel`；读取静态清单时以 `DEEPSONAR_RUNTIME_REGISTRY_CHANNEL` 为准（默认 `aliyun-acr`）。脚本仅拉取当前宿主平台下各产品的最新版本，所选通道或平台缺失时直接失败，不跨 registry 回退。
