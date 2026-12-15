@@ -190,7 +190,10 @@ _BRIDGE_PATH_PREFIX = "/_deepsonar_stream/"
 _BRIDGE_CLAIM_TTL_S = 15.0
 _INTERNAL_INGEST_PATH_PREFIX = "/internal/traffic-audit/v1/"
 _DEFAULT_SIDECAR_CONFIG_PATH = "/run/deepsonar-traffic-audit/ingest.json"
+_DEFAULT_STREAM_LARGE_BODIES = "16m"
+_STREAM_LARGE_BODIES_RE = re.compile(r"^([1-9]\d*)([kmg]?)$", re.IGNORECASE)
 _SHIPPER_MAX_QUEUE = 2000
+_SHIPPER_MAX_QUEUE_BYTES = 32 * 1024 * 1024
 _SHIPPER_BATCH_SIZE = 20
 _SHIPPER_MAX_BATCH_BYTES = 4 * 1024 * 1024
 _SHIPPER_MAX_RECORD_BYTES = 8 * 1024 * 1024
@@ -466,6 +469,35 @@ class _LoopbackStreamBridge:
                 pass
 
 
+def normalize_stream_large_bodies(raw: str | None) -> str:
+    """Validate mitmproxy stream_large_bodies size spec (e.g. '16m', '512k') with safe fallback."""
+    text = (raw or "").strip().lower()
+    if text and len(text) <= 16 and _STREAM_LARGE_BODIES_RE.match(text):
+        return text
+    return _DEFAULT_STREAM_LARGE_BODIES
+
+
+def parse_size_bytes(raw: str | None, default_bytes: int) -> int:
+    """Parse a positive byte/size string like '16m', '256k', '1g', or integer bytes."""
+    text = (raw or "").strip().lower()
+    match = _STREAM_LARGE_BODIES_RE.match(text) if text and len(text) <= 20 else None
+    if not match:
+        return default_bytes
+    value = int(match.group(1))
+    unit = match.group(2)
+    scale = {"": 1, "k": 1024, "m": 1024 * 1024, "g": 1024 * 1024 * 1024}[unit]
+    return max(1024, value * scale)
+
+
+def apply_stream_large_bodies_option(options: Any, raw: str | None) -> str | None:
+    """Configure mitmproxy stream_large_bodies so large HTTP payloads stream without OOMing."""
+    if not hasattr(options, "stream_large_bodies"):
+        return None
+    spec = normalize_stream_large_bodies(raw)
+    options.stream_large_bodies = spec
+    return spec
+
+
 def apply_tls_server_options(options: Any, ciphers: str | None, tls_min: str | None, tls_max: str | None) -> list[str]:
     """Set mitmproxy upstream server TLS options (mitmproxy -> target) when exposed."""
     applied: list[str] = []
@@ -632,13 +664,13 @@ def should_impersonate_request(
     traffic_class: str,
     profile: str | None,
 ) -> bool:
-    """Use curl_cffi browser TLS only for target HTTP/HTTPS; keep upgrades and SSE on native mitmproxy."""
+    """Use curl_cffi browser TLS only for target HTTPS; keep plain HTTP, upgrades, and SSE on native mitmproxy."""
     if not profile or profile.lower() in ("off", "false", "0", "none"):
         return False
     if traffic_class != "target":
         return False
     scheme = str(getattr(req, "scheme", "") or "").lower()
-    if scheme not in ("http", "https"):
+    if scheme != "https":
         return False
     headers = getattr(req, "headers", None)
     if _header_get(headers, "upgrade").strip():
@@ -674,6 +706,17 @@ async def _close_async_session(raw_sess: Any) -> None:
         pass
 
 
+def _parse_content_length(raw_headers: Any) -> int | None:
+    raw = _header_get(raw_headers, "content-length").strip()
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
 async def forward_with_tls_impersonation(
     req: Any,
     profile: str,
@@ -682,6 +725,7 @@ async def forward_with_tls_impersonation(
     *,
     session_pool: dict[tuple[int, str, str | None], tuple[Any, Any]] | None = None,
     handshake_retry_delays_s: tuple[float, ...] = _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S,
+    stream_large_body_bytes: int | None = None,
 ) -> ImpersonatedResponse | ImpersonatedStreamHandle | None:
     """Send one HTTP/HTTPS request asynchronously via curl_cffi with browser ClientHello and strict TLS verification.
 
@@ -742,12 +786,19 @@ async def forward_with_tls_impersonation(
                 timeout=(_IMPERSONATE_CONNECT_TIMEOUT_S, _IMPERSONATE_STREAM_IDLE_TIMEOUT_S),
                 stream=True,
             )
-            resp_headers, content_type = _collect_impersonated_headers(getattr(resp, "headers", None))
+            resp_raw_headers = getattr(resp, "headers", None)
+            resp_headers, content_type = _collect_impersonated_headers(resp_raw_headers)
+            content_length = _parse_content_length(resp_raw_headers)
             primary_ip = str(getattr(resp, "primary_ip", "") or "").strip() or None
             local_ip = str(getattr(resp, "local_ip", "") or "").strip() or None
-            if _is_streaming_content_type(content_type):
-                # Detach long-lived streaming session from the shared pool so aborting the stream
-                # closes its dedicated session without affecting other requests.
+            is_large_stream = (
+                stream_large_body_bytes is not None
+                and content_length is not None
+                and content_length >= stream_large_body_bytes
+            )
+            if _is_streaming_content_type(content_type) or is_large_stream:
+                # Detach long-lived streaming / large-body session from the shared pool so aborting
+                # or streaming does not buffer unbounded bodies or affect other pooled requests.
                 if pooled and session_pool is not None and session_pool.get(pool_key) == (raw_sess, entered_sess):
                     session_pool.pop(pool_key, None)
                 return ImpersonatedStreamHandle(
@@ -909,6 +960,7 @@ class _SchedulerIngestShipper:
         config_path: str | None = None,
         on_config: Callable[[dict[str, Any]], None] | None = None,
         max_queue: int = _SHIPPER_MAX_QUEUE,
+        max_queue_bytes: int = _SHIPPER_MAX_QUEUE_BYTES,
         batch_size: int = _SHIPPER_BATCH_SIZE,
         max_batch_bytes: int = _SHIPPER_MAX_BATCH_BYTES,
         max_record_bytes: int = _SHIPPER_MAX_RECORD_BYTES,
@@ -923,6 +975,7 @@ class _SchedulerIngestShipper:
         self._config_path = Path(config_path) if config_path else None
         self._on_config = on_config
         self._max_queue = max(1, max_queue)
+        self._max_queue_bytes = max(1024, max_queue_bytes)
         self._batch_size = max(1, batch_size)
         self._max_batch_bytes = max(1024, max_batch_bytes)
         self._max_record_bytes = max(1024, max_record_bytes)
@@ -938,6 +991,8 @@ class _SchedulerIngestShipper:
         self._drained = threading.Event()
         self._drained.set()
         self._queue: deque[dict[str, Any]] = deque()
+        self._queue_item_bytes: deque[int] = deque()
+        self._queue_bytes = 0
         self._item_retries: dict[int, int] = {}
         self._pending_dropped = 0
         self._acked_dropped = 0
@@ -980,18 +1035,33 @@ class _SchedulerIngestShipper:
             self._thread = threading.Thread(target=self._run_loop, name="deepsonar-traffic-shipper", daemon=True)
             self._thread.start()
 
+    @property
+    def queue_bytes(self) -> int:
+        with self._lock:
+            return self._queue_bytes
+
     def enqueue(self, record: dict[str, Any], raw_payload: dict[str, Any] | None = None) -> None:
         item = dict(record)
         item.pop("blob_path", None)
         if raw_payload is not None:
             item["raw_payload"] = raw_payload
+        est = self._estimate_item_bytes(item)
+        if est > self._max_record_bytes and "raw_payload" in item:
+            item = self._strip_oversized_raw_payload(item)
+            est = self._estimate_item_bytes(item)
         with self._lock:
             if len(self._queue) >= self._max_queue:
                 self._pending_dropped += 1
                 self._total_dropped += 1
                 self._last_error = "shipper_queue_full"
+            elif est > self._max_queue_bytes or (self._queue and self._queue_bytes + est > self._max_queue_bytes):
+                self._pending_dropped += 1
+                self._total_dropped += 1
+                self._last_error = "shipper_queue_bytes_full"
             else:
                 self._queue.append(item)
+                self._queue_item_bytes.append(est)
+                self._queue_bytes += est
                 self._drained.clear()
         self._wakeup.set()
 
@@ -1186,17 +1256,26 @@ class _SchedulerIngestShipper:
                 self._drained.set()
                 return False
             batch: list[dict[str, Any]] = []
+            batch_item_bytes: list[int] = []
             batch_bytes = 256
             while self._queue and len(batch) < self._batch_size:
                 nxt = self._queue[0]
-                est = self._estimate_item_bytes(nxt)
+                tracked_est = self._queue_item_bytes[0] if self._queue_item_bytes else self._estimate_item_bytes(nxt)
+                est = tracked_est
                 if est > self._max_record_bytes and "raw_payload" in nxt:
                     nxt = self._strip_oversized_raw_payload(nxt)
                     self._queue[0] = nxt
                     est = self._estimate_item_bytes(nxt)
+                    if self._queue_item_bytes:
+                        self._queue_bytes = max(0, self._queue_bytes - tracked_est + est)
+                        self._queue_item_bytes[0] = est
+                        tracked_est = est
                 if batch and (batch_bytes + est > self._max_batch_bytes):
                     break
                 batch.append(self._queue.popleft())
+                popped_bytes = self._queue_item_bytes.popleft() if self._queue_item_bytes else tracked_est
+                self._queue_bytes = max(0, self._queue_bytes - popped_bytes)
+                batch_item_bytes.append(popped_bytes)
                 batch_bytes += est + 1
             dropped_delta = self._pending_dropped
             self._pending_dropped = 0
@@ -1240,16 +1319,21 @@ class _SchedulerIngestShipper:
             if size_related_reset and len(batch) > 1:
                 mid = max(1, len(batch) // 2)
                 overflow = batch[mid:]
+                overflow_bytes = batch_item_bytes[mid:]
                 batch = batch[:mid]
+                batch_item_bytes = batch_item_bytes[:mid]
                 with self._lock:
-                    for item in reversed(overflow):
+                    for item, item_bytes in zip(reversed(overflow), reversed(overflow_bytes)):
                         self._queue.appendleft(item)
+                        self._queue_item_bytes.appendleft(item_bytes)
+                        self._queue_bytes += item_bytes
                 continue
             if err == "http_413" and len(batch) == 1 and "raw_payload" in batch[0]:
                 stripped = self._strip_oversized_raw_payload(batch[0])
                 with self._lock:
                     self._item_retries.pop(id(batch[0]), None)
                 batch = [stripped]
+                batch_item_bytes = [self._estimate_item_bytes(stripped)]
                 continue
             if (
                 batch
@@ -1258,13 +1342,20 @@ class _SchedulerIngestShipper:
                 and self._max_batch_requeues > 0
             ):
                 requeued = False
+                requeue_total_bytes = sum(batch_item_bytes)
                 with self._lock:
                     max_seen = max((self._item_retries.get(id(item), 0) for item in batch), default=0)
-                    if max_seen < self._max_batch_requeues and len(self._queue) + len(batch) <= self._max_queue:
+                    if (
+                        max_seen < self._max_batch_requeues
+                        and len(self._queue) + len(batch) <= self._max_queue
+                        and self._queue_bytes + requeue_total_bytes <= self._max_queue_bytes
+                    ):
                         for item in batch:
                             self._item_retries[id(item)] = self._item_retries.get(id(item), 0) + 1
-                        for item in reversed(batch):
+                        for item, item_bytes in zip(reversed(batch), reversed(batch_item_bytes)):
                             self._queue.appendleft(item)
+                            self._queue_item_bytes.appendleft(item_bytes)
+                            self._queue_bytes += item_bytes
                         self._pending_dropped += dropped_delta
                         self._last_error = err or "shipper_post_failed"
                         requeued = True
@@ -1339,6 +1430,7 @@ class DeepSonarTrafficAuditAddon:
         ingest_config_path: str | None = None,
         allow_tls_decryption: bool | None = None,
         shipper_max_queue: int = _SHIPPER_MAX_QUEUE,
+        shipper_max_queue_bytes: int | None = None,
         shipper_max_batch_bytes: int = _SHIPPER_MAX_BATCH_BYTES,
         shipper_max_record_bytes: int = _SHIPPER_MAX_RECORD_BYTES,
         shipper_split_retry_min_bytes: int = _SHIPPER_SPLIT_RETRY_MIN_BYTES,
@@ -1392,8 +1484,6 @@ class DeepSonarTrafficAuditAddon:
             if isinstance(s, str) and s.strip()
         }
         self._known_platform_secrets: frozenset[str] = frozenset(initial_secrets)
-        if resolved_cfg_path:
-            self._try_load_initial_sidecar_config(resolved_cfg_path)
         self.output_dir = Path(output_dir or env_out_dir or "/tmp/deepsonar-traffic-audit")
         if self._capture_enabled:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1432,7 +1522,23 @@ class DeepSonarTrafficAuditAddon:
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_AGENT_INSTANCE") or None
         )
         self.agent_role = agent_role or os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_AGENT_ROLE", "unknown")
+        if resolved_cfg_path:
+            self._try_load_initial_sidecar_config(resolved_cfg_path)
 
+        self._stream_large_bodies_spec = normalize_stream_large_bodies(
+            os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_STREAM_LARGE_BODIES")
+        )
+        self._stream_large_body_bytes = parse_size_bytes(
+            self._stream_large_bodies_spec, 16 * 1024 * 1024
+        )
+        resolved_max_queue_bytes = (
+            max(1024, int(shipper_max_queue_bytes))
+            if shipper_max_queue_bytes is not None
+            else parse_size_bytes(
+                os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_SHIPPER_MAX_QUEUE_BYTES"),
+                _SHIPPER_MAX_QUEUE_BYTES,
+            )
+        )
         self._shipper: _SchedulerIngestShipper | None = None
         if self._capture_enabled and (resolved_ingest_url or resolved_cfg_path):
             self._shipper = _SchedulerIngestShipper(
@@ -1441,6 +1547,7 @@ class DeepSonarTrafficAuditAddon:
                 config_path=resolved_cfg_path,
                 on_config=self._apply_sidecar_config,
                 max_queue=shipper_max_queue,
+                max_queue_bytes=resolved_max_queue_bytes,
                 max_batch_bytes=shipper_max_batch_bytes,
                 max_record_bytes=shipper_max_record_bytes,
                 split_retry_min_bytes=shipper_split_retry_min_bytes,
@@ -1491,6 +1598,12 @@ class DeepSonarTrafficAuditAddon:
                 s = str(h).strip().lower()
                 if s:
                     self.control_hosts.add(s)
+        gw_hosts = cfg.get("gateway_hosts")
+        if isinstance(gw_hosts, list):
+            for h in gw_hosts:
+                s = str(h).strip().lower()
+                if s:
+                    self.gateway_hosts.add(s)
 
     def _can_retain_tls_failure_request_payload(self, traffic_class: str) -> bool:
         return (
@@ -1643,12 +1756,24 @@ class DeepSonarTrafficAuditAddon:
             return
         headers = _iter_headers(getattr(response, "headers", None))
         content_type = ""
+        content_length: int | None = None
         for k, v in headers:
-            if k.lower() == "content-type":
+            lk = k.lower()
+            if lk == "content-type" and not content_type:
                 content_type = v.lower()
-                break
+            elif lk == "content-length" and content_length is None:
+                try:
+                    parsed_len = int(v.strip())
+                    if parsed_len >= 0:
+                        content_length = parsed_len
+                except ValueError:
+                    pass
         meta = _flow_meta(flow)
-        if _is_streaming_content_type(content_type) or meta.get("deepsonar_streaming"):
+        large_body = (
+            (content_length is not None and content_length >= self._stream_large_body_bytes)
+            or getattr(response, "stream", False) is True
+        )
+        if _is_streaming_content_type(content_type) or meta.get("deepsonar_streaming") or large_body:
             meta["deepsonar_streaming"] = True
             response.stream = self._make_stream_tap(flow)
 
@@ -1914,6 +2039,7 @@ class DeepSonarTrafficAuditAddon:
             options = getattr(__import__("mitmproxy"), "ctx").options
         except Exception:
             return
+        apply_stream_large_bodies_option(options, self._stream_large_bodies_spec)
         apply_tls_server_options(
             options,
             os.environ.get("DEEPSONAR_TRAFFIC_AUDIT_TLS_SERVER_CIPHERS"),
@@ -2005,6 +2131,7 @@ class DeepSonarTrafficAuditAddon:
                 async_session_factory=self._async_session_factory,
                 session_pool=self._impersonate_sessions,
                 handshake_retry_delays_s=self._handshake_retry_delays_s,
+                stream_large_body_bytes=self._stream_large_body_bytes,
             )
         except Exception as exc:
             self._record_impersonation_failure(flow, req, host, traffic_class, exc)
