@@ -706,6 +706,17 @@ async def _close_async_session(raw_sess: Any) -> None:
         pass
 
 
+def _parse_content_length(raw_headers: Any) -> int | None:
+    raw = _header_get(raw_headers, "content-length").strip()
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
 async def forward_with_tls_impersonation(
     req: Any,
     profile: str,
@@ -714,6 +725,7 @@ async def forward_with_tls_impersonation(
     *,
     session_pool: dict[tuple[int, str, str | None], tuple[Any, Any]] | None = None,
     handshake_retry_delays_s: tuple[float, ...] = _IMPERSONATE_HANDSHAKE_RETRY_DELAYS_S,
+    stream_large_body_bytes: int | None = None,
 ) -> ImpersonatedResponse | ImpersonatedStreamHandle | None:
     """Send one HTTP/HTTPS request asynchronously via curl_cffi with browser ClientHello and strict TLS verification.
 
@@ -774,12 +786,19 @@ async def forward_with_tls_impersonation(
                 timeout=(_IMPERSONATE_CONNECT_TIMEOUT_S, _IMPERSONATE_STREAM_IDLE_TIMEOUT_S),
                 stream=True,
             )
-            resp_headers, content_type = _collect_impersonated_headers(getattr(resp, "headers", None))
+            resp_raw_headers = getattr(resp, "headers", None)
+            resp_headers, content_type = _collect_impersonated_headers(resp_raw_headers)
+            content_length = _parse_content_length(resp_raw_headers)
             primary_ip = str(getattr(resp, "primary_ip", "") or "").strip() or None
             local_ip = str(getattr(resp, "local_ip", "") or "").strip() or None
-            if _is_streaming_content_type(content_type):
-                # Detach long-lived streaming session from the shared pool so aborting the stream
-                # closes its dedicated session without affecting other requests.
+            is_large_stream = (
+                stream_large_body_bytes is not None
+                and content_length is not None
+                and content_length >= stream_large_body_bytes
+            )
+            if _is_streaming_content_type(content_type) or is_large_stream:
+                # Detach long-lived streaming / large-body session from the shared pool so aborting
+                # or streaming does not buffer unbounded bodies or affect other pooled requests.
                 if pooled and session_pool is not None and session_pool.get(pool_key) == (raw_sess, entered_sess):
                     session_pool.pop(pool_key, None)
                 return ImpersonatedStreamHandle(
@@ -2112,6 +2131,7 @@ class DeepSonarTrafficAuditAddon:
                 async_session_factory=self._async_session_factory,
                 session_pool=self._impersonate_sessions,
                 handshake_retry_delays_s=self._handshake_retry_delays_s,
+                stream_large_body_bytes=self._stream_large_body_bytes,
             )
         except Exception as exc:
             self._record_impersonation_failure(flow, req, host, traffic_class, exc)

@@ -2425,6 +2425,68 @@ class MemoryCapAndQueueBoundsTests(unittest.TestCase):
             finally:
                 addon.done()
 
+    def test_impersonation_streams_large_content_length_without_buffering(self) -> None:
+        class _LargeResp:
+            def __init__(self) -> None:
+                self.status_code = 200
+                self.headers = {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": "4096",
+                }
+                self.primary_ip = "203.0.113.10"
+                self.local_ip = "172.17.0.2"
+                self.closed = False
+
+            async def aiter_content(self):
+                yield b"A" * 2048
+                yield b"B" * 2048
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class _LargeSession:
+            def __init__(self, impersonate: str) -> None:
+                self.impersonate = impersonate
+                self.closed = False
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                self.closed = True
+
+            async def request(self, **_kwargs: object):
+                return _LargeResp()
+
+        async def _run() -> None:
+            pool: dict[tuple[int, str, str | None], tuple[object, object]] = {}
+            req = SimpleNamespace(
+                method="GET",
+                scheme="http",
+                host="download.test",
+                pretty_host="download.test",
+                port=80,
+                path="/large.bin",
+                pretty_url="http://download.test/large.bin",
+                headers=[],
+                raw_content=b"",
+            )
+            handle = await _MOD.forward_with_tls_impersonation(
+                req,
+                "chrome",
+                async_session_factory=_LargeSession,
+                session_pool=pool,
+                stream_large_body_bytes=2048,
+            )
+            self.assertIsInstance(handle, _MOD.ImpersonatedStreamHandle)
+            self.assertEqual(len(pool), 0, "large-body streaming session must detach from shared pool")
+            chunks = [c async for c in handle.iter_chunks()]
+            self.assertEqual(b"".join(chunks), b"A" * 2048 + b"B" * 2048)
+            await handle.aclose()
+            self.assertTrue(handle.closed)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
