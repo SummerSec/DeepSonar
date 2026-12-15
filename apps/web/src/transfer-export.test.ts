@@ -16,7 +16,7 @@ test("project presets include custom and keep the three original paths", () => {
   );
 });
 
-test("custom project modules skip unimplemented reports and artifacts", () => {
+test("独立选择任务及单项记录时一并带走定稿报告，目录不新增独立报告模块", () => {
   const ids = PROJECT_EXPORT_MODULES.map((m) => m.id);
   assert.equal(ids.includes("reports" as never), false);
   assert.equal(ids.includes("artifacts" as never), false);

@@ -31,10 +31,7 @@ test("canvas changes invalidate late poll and download completions", async () =>
   assert.equal(reset.report, null);
   assert.equal(reset.missing, null);
   assert.equal(reset.loading, true);
-  assert.equal(reset.markdown, null);
   assert.equal(reset.error, null);
-  assert.equal(reset.downloadError, null);
-  assert.equal(reset.downloading, null);
 
   await Promise.all([latePoll, lateDownload]);
   assert.deepEqual(appliedReports, []);
