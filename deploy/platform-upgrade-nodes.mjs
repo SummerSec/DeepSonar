@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
+import { STAGED_RESTORE_PY } from "./platform-upgrade-opensandbox.mjs";
 
 export function validateNodeInventory(inventory, registeredWorkerIds) {
   if (!inventory || Object.keys(inventory).some(key => key !== "nodes") || !Array.isArray(inventory.nodes)) throw new Error("explicit node inventory is required");
@@ -211,30 +212,59 @@ export async function remoteNodeAction(request, testDependencies = {}) {
       const backupFilePath = path.join(directory, "opensandbox-data.tar.gz");
       if (request.restoreOpensandboxBackupFromGeneration) {
         const sourceDir = path.join(upgradeRoot, request.restoreOpensandboxBackupFromGeneration);
-        const realSourceDir = await fs.realpath(sourceDir).catch(error => {
-          if (error.code === "ENOENT") return null;
-          throw new Error("invalid worker opensandbox backup directory");
-        });
-        if (realSourceDir !== null && realSourceDir !== sourceDir) throw new Error("worker opensandbox backup directory must not be a symlink");
-        const origMeta = realSourceDir === null ? null : await readNonSymlink(path.join(sourceDir, "opensandbox-backup.json"), "utf8").then(JSON.parse).catch(error => {
-          if (error.code === "ENOENT") return null;
-          throw new Error("invalid worker opensandbox backup receipt");
-        });
-        if (origMeta) {
-          if (origMeta.generation !== request.restoreOpensandboxBackupFromGeneration || origMeta.binding_hash !== binding
-            || origMeta.previous_opensandbox_image !== request.opensandboxImage || !/^[a-f0-9]{64}$/.test(origMeta.backup_sha256 ?? "")) {
+        let sourceDirExists = true;
+        let realSourceDir = null;
+        try {
+          realSourceDir = await fs.realpath(sourceDir);
+        } catch (error) {
+          if (error.code === "ENOENT") sourceDirExists = false;
+          else throw new Error("invalid worker opensandbox backup directory");
+        }
+        if (!sourceDirExists) {
+          // Only safe when positive container evidence proves this worker never switched away from the rollback image.
+          if (beforeOpenSandbox?.Config?.Image !== request.opensandboxImage) {
+            throw new Error("worker opensandbox rollback backup directory missing; refusing to start old image on potentially migrated volume");
+          }
+        } else {
+          if (realSourceDir !== sourceDir) throw new Error("worker opensandbox backup directory must not be a symlink");
+          let origMeta;
+          try {
+            origMeta = JSON.parse(await readNonSymlink(path.join(sourceDir, "opensandbox-backup.json"), "utf8"));
+          } catch {
+            throw new Error("worker opensandbox rollback backup receipt missing; refusing to start old image on potentially migrated volume");
+          }
+          if (!origMeta || origMeta.generation !== request.restoreOpensandboxBackupFromGeneration || origMeta.binding_hash !== binding) {
             throw new Error("worker opensandbox rollback backup binding mismatch");
           }
-          if (osMounts.length !== 1 || typeof helperImage !== "string" || !helperImage) throw new Error("worker opensandbox durable storage mount unavailable");
-          const bytes = await readNonSymlink(path.join(sourceDir, "opensandbox-data.tar.gz"));
-          verifyWorkerArchive(helperImage, bytes, origMeta.backup_sha256);
-          runBinary([
-            "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL",
-            "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
-            "--mount", workerMountSpec(osMounts[0], false),
-            "--entrypoint=sh", helperImage, "-eu", "-c",
-            "find /opensandbox-data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar -xzf - -C /opensandbox-data",
-          ], bytes);
+          if (origMeta.kind === "unchanged") {
+            if (origMeta.opensandbox_image !== request.opensandboxImage || beforeOpenSandbox?.Config?.Image !== request.opensandboxImage) {
+              throw new Error("worker opensandbox rollback unchanged receipt contradicts running container image");
+            }
+          } else if (origMeta.kind === "no_volume") {
+            if (declaresDataVolume || osMounts.length !== 0 || origMeta.previous_opensandbox_image !== request.opensandboxImage) {
+              throw new Error("worker opensandbox rollback no_volume receipt mismatch");
+            }
+          } else if (origMeta.kind === "backup" || (origMeta.kind === undefined && origMeta.backup_sha256)) {
+            if (origMeta.previous_opensandbox_image !== request.opensandboxImage || !/^[a-f0-9]{64}$/.test(origMeta.backup_sha256 ?? "")) {
+              throw new Error("worker opensandbox rollback backup binding mismatch");
+            }
+            if (osMounts.length !== 1 || typeof helperImage !== "string" || !helperImage) throw new Error("worker opensandbox durable storage mount unavailable");
+            const bytes = await readNonSymlink(path.join(sourceDir, "opensandbox-data.tar.gz"));
+            verifyWorkerArchive(helperImage, bytes, origMeta.backup_sha256);
+            const restoreOutput = runBinary([
+              "run", "--rm", "-i", "--network=none", "--read-only", "--cap-drop=ALL",
+              "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m",
+              "--mount", workerMountSpec(osMounts[0], false),
+              "--entrypoint=/app/.venv/bin/python3", request.opensandboxImage, "-c", STAGED_RESTORE_PY,
+            ], bytes).toString().trim();
+            let restoreReceipt;
+            try { restoreReceipt = JSON.parse(restoreOutput); } catch { throw new Error("worker opensandbox staged restore returned invalid receipt"); }
+            if (restoreReceipt?.restored !== true || !Number.isSafeInteger(restoreReceipt.sqlite_verified) || restoreReceipt.sqlite_verified < 0) {
+              throw new Error("worker opensandbox staged restore verification failed");
+            }
+          } else {
+            throw new Error("worker opensandbox rollback backup receipt invalid");
+          }
         }
       } else {
         const existingBackup = await readNonSymlink(backupMetaPath, "utf8").then(JSON.parse).catch(error => {
@@ -242,12 +272,22 @@ export async function remoteNodeAction(request, testDependencies = {}) {
           throw new Error("invalid worker opensandbox backup receipt");
         });
         if (existingBackup) {
-          if (existingBackup.generation !== generation || existingBackup.binding_hash !== binding
-            || existingBackup.target_opensandbox_image !== request.opensandboxImage || !/^[a-f0-9]{64}$/.test(existingBackup.backup_sha256 ?? "")) {
+          if (existingBackup.generation !== generation || existingBackup.binding_hash !== binding) {
             throw new Error("worker opensandbox backup binding mismatch");
           }
-          if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
-          verifyWorkerArchive(helperImage, await readNonSymlink(backupFilePath), existingBackup.backup_sha256);
+          if (existingBackup.kind === "unchanged") {
+            if (existingBackup.opensandbox_image !== request.opensandboxImage) throw new Error("worker opensandbox backup binding mismatch");
+          } else if (existingBackup.kind === "no_volume") {
+            if (existingBackup.target_opensandbox_image !== request.opensandboxImage) throw new Error("worker opensandbox backup binding mismatch");
+          } else if (existingBackup.kind === "fresh") {
+            if (existingBackup.target_opensandbox_image !== request.opensandboxImage) throw new Error("worker opensandbox backup binding mismatch");
+          } else {
+            if (existingBackup.target_opensandbox_image !== request.opensandboxImage || !/^[a-f0-9]{64}$/.test(existingBackup.backup_sha256 ?? "")) {
+              throw new Error("worker opensandbox backup binding mismatch");
+            }
+            if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
+            verifyWorkerArchive(helperImage, await readNonSymlink(backupFilePath), existingBackup.backup_sha256);
+          }
         } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image && beforeOpenSandbox.Config.Image !== request.opensandboxImage) {
           if (osMounts.length === 1) {
             if (typeof helperImage !== "string" || !helperImage) throw new Error("worker helper image unavailable");
@@ -261,6 +301,7 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             const backupSha = verifyWorkerArchive(helperImage, bytes);
             await privateWrite(backupFilePath, bytes);
             await privateWrite(backupMetaPath, JSON.stringify({
+              kind: "backup",
               generation, binding_hash: binding,
               previous_opensandbox_image: beforeOpenSandbox.Config.Image,
               target_opensandbox_image: request.opensandboxImage,
@@ -268,7 +309,26 @@ export async function remoteNodeAction(request, testDependencies = {}) {
             }));
           } else if (declaresDataVolume) {
             throw new Error("worker opensandbox durable storage mount unavailable");
+          } else {
+            await privateWrite(backupMetaPath, JSON.stringify({
+              kind: "no_volume",
+              generation, binding_hash: binding,
+              previous_opensandbox_image: beforeOpenSandbox.Config.Image,
+              target_opensandbox_image: request.opensandboxImage,
+            }));
           }
+        } else if (beforeOpenSandbox && beforeOpenSandbox.Config?.Image === request.opensandboxImage) {
+          await privateWrite(backupMetaPath, JSON.stringify({
+            kind: "unchanged",
+            generation, binding_hash: binding,
+            opensandbox_image: request.opensandboxImage,
+          }));
+        } else {
+          await privateWrite(backupMetaPath, JSON.stringify({
+            kind: "fresh",
+            generation, binding_hash: binding,
+            target_opensandbox_image: request.opensandboxImage,
+          }));
         }
       }
     }
@@ -331,7 +391,7 @@ export const NODE_ACTOR_BOOTSTRAP = "let s='';process.stdin.setEncoding('utf8');
 export function createManagedNodeRunner({ inventory, registeredWorkerIds, transport, sshOptions = {} }) {
   if (!Array.isArray(registeredWorkerIds)) throw new Error("registered remote worker IDs are required to bind the inventory");
   const { nodes, bindingHash } = validateNodeInventory(inventory, registeredWorkerIds);
-  const module = `import {createHash} from 'node:crypto';\nconst validateNodeInventory = ${validateNodeInventory.toString()};\nexport const execute = ${remoteNodeAction.toString()};`;
+  const module = `import {createHash} from 'node:crypto';\nconst STAGED_RESTORE_PY = ${JSON.stringify(STAGED_RESTORE_PY)};\nconst validateNodeInventory = ${validateNodeInventory.toString()};\nexport const execute = ${remoteNodeAction.toString()};`;
   const module_sha256 = createHash("sha256").update(module).digest("hex");
   const sshArgs = [];
   if (Object.keys(sshOptions).some(key => !["port", "identityFile", "knownHostsFile", "isolatedConfig"].includes(key))) throw new Error("invalid SSH transport option");
