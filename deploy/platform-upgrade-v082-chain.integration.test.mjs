@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDatabaseFence, databaseIdentity } from './platform-upgrade-database.mjs';
 import { maintenanceHostAdapter } from './platform-upgrade-maintenance-host.mjs';
@@ -16,20 +17,34 @@ import { resumeRollback } from './platform-upgrade-maintenance-recovery.mjs';
 
 const enabled = process.env.DEEPSONAR_FENCE_PG_TEST === '1';
 
-// #1609 P1-2：同一隔离 PostgreSQL 16 实例组合验收（scheduler/web/image-admission 为 sleep 占位容器；
-// PostgreSQL、createDatabaseFence、runUpgradeSchema、runMaintenanceUpgrade 控制器、resumeRollback、
-// maintenanceHostAdapter 与生产 docker-compose.prod.yml backup 服务均为真实实现）：
-// 1. 源库导入真实 v0.8.2 (schema 88) 非空业务样本与既有权限角色；
-// 2. 独立预激活回滚演练：通过 runMaintenanceUpgrade 走到候选库 1 重建与 preparing 阶段，verifyPreparing 拒绝后
-//    由控制器经真实 inspectActivation + rollbackPreparing 切入 rolled_back，再由 resumeRollback 恢复原库并产出原库备份；
+// #1609 P1-2：同一隔离 PostgreSQL 16 实例 + 真实控制面容器（scheduler / web / image-admission
+// 以官方 node:24-alpine 挂载真实编译产物运行，复用真实 deploy/docker-compose.prod.yml 与宿主覆盖文件
+// docker-compose.override.yml；不是含 Lean 4 的全量生产 Dockerfile.scheduler 构建）：
+// 1. 源库导入真实 v0.8.2 (schema 88) 非空业务样本与既有权限角色，校验 host.deploymentBinding 覆盖主/覆盖 Compose 哈希；
+// 2. 独立预激活回滚演练：候选库 1 重建到最新 schema 并在真实控制面容器启动 preparing 态，
+//    实测真实 scheduler /health 与 web /api/health 返回 maintenance_ready=true、业务路由 /api/projects 返回 503 PLATFORM_MAINTENANCE、
+//    image-admission 进程正常受控存活且 backup 已停机；verifyPreparing 拒绝后经真实 rollbackPreparing 与 resumeRollback 恢复原库并产出原库备份；
 // 3. 独立成功升级路径：新建全新候选库 2，经 runMaintenanceUpgrade 完整执行 check/plan -> pause/fence -> backup
-//    -> rebuild (88->91) -> preparing -> 原子 activate -> verifyActive -> host.startActiveBackup (受限运行角色)；
-// 4. 将受限运行角色产出的新归档恢复至独立空库，核对 schema 91、业务样本、pg_trgm 扩展、GIN/覆盖索引、
-//    维护暂存 schema 排除，并验证激活后回滚被 fail closed 拒绝、源库与既有权限完好保留。
-test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activation rollback, fresh-candidate upgrade/activation, restricted-role backup and clean-db restore', {
+//    -> rebuild (88->最新) -> preparing（再次实测真实控制面维护态 /health 与 503）-> 原子 activate
+//    -> 实测同一真实 scheduler/web 进程自动切到 ready=true 且 /api/projects 解除 503 维护拦截 -> host.startActiveBackup (受限运行角色)；
+// 4. 将受限运行角色经真实 docker-compose.prod.yml backup 服务产出的新归档恢复至独立空库，核对最新 schema、业务样本、pg_trgm 扩展、
+//    GIN/覆盖索引、维护暂存 schema 排除，并验证宿主 override 删除 --exclude-schema 时被 startActiveBackup fail-closed 拒绝、
+//    激活后回滚被 fail-closed 拒绝、源库与既有权限完好保留。
+async function reserveFreePort() {
+  const server = createServer();
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  await new Promise((res) => server.close(res));
+  assert.ok(Number.isInteger(port) && port > 0, 'failed to allocate ephemeral port');
+  return port;
+}
+
+test('#1609 P1-2: single isolated instance v0.8.2 real control-plane /health maintenance readiness, compose override, rollback, upgrade and restore', {
   skip: !enabled,
-  timeout: 300_000,
+  timeout: 360_000,
 }, async (t) => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
   const schedulerReq = createRequire(new URL('../apps/scheduler/package.json', import.meta.url));
   const yaml = schedulerReq('yaml');
   const { default: postgres } = await import(pathToFileURL(schedulerReq.resolve('postgres')).href);
@@ -43,58 +58,109 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
 
   const directory = await mkdtemp(join(tmpdir(), 'p12-v082-chain-'));
   const project = `p12-${randomBytes(6).toString('hex')}`;
-  const image = 'postgres:16-alpine';
-  const production = yaml.parse(await readFile(new URL('./docker-compose.prod.yml', import.meta.url), 'utf8'));
-  const idle = { image, entrypoint: ['sleep', 'infinity'] };
+  const pgImage = 'postgres:16-alpine';
+  const nodeImage = 'node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5';
+  const targetVersion = '0.8.6';
   const bootstrapPassword = randomBytes(24).toString('hex');
+  const masterKeyHex = randomBytes(32).toString('hex');
+  const pgPort = await reserveFreePort();
+  const webPort = await reserveFreePort();
+  const siloApiPort = await reserveFreePort();
+  const siloConsolePort = await reserveFreePort();
   const sourceDb = 'deepsonar';
   const candidateDb1 = `ds_upgrade_${randomBytes(16).toString('hex')}`;
   const candidateDb2 = `ds_upgrade_${randomBytes(16).toString('hex')}`;
   const restoredDb = `ds_restored_${randomBytes(8).toString('hex')}`;
 
+  await copyFile(new URL('./docker-compose.prod.yml', import.meta.url), join(directory, 'docker-compose.prod.yml'));
+  await writeFile(join(directory, 'master.key'), `${masterKeyHex}\n`, { mode: 0o600 });
+  await mkdir(join(directory, 'bootstrap-admin'), { recursive: true, mode: 0o700 });
+  await writeFile(join(directory, 'bootstrap-admin', 'password'), 'RehearsalAdminPass!2026\n', { mode: 0o600 });
+
+  // 真实宿主覆盖文件：保留 docker-compose.prod.yml 的 backup 服务与网络拓扑，
+  // 覆盖控制面为真实编译产物运行时（fs blob、fake agent 模式、不连外网）并挂载 backup_data 只读检查点。
   await writeFile(
-    join(directory, 'compose.yml'),
+    join(directory, 'docker-compose.override.yml'),
     yaml.stringify({
       services: {
         postgres: {
-          image,
-          environment: {
-            POSTGRES_USER: 'deepsonar',
-            POSTGRES_PASSWORD: bootstrapPassword,
-            POSTGRES_DB: sourceDb,
-          },
-          ports: ['127.0.0.1::5432'],
           volumes: ['backup_data:/inspect'],
         },
-        scheduler: idle,
-        web: idle,
-        'image-admission': idle,
-        backup: {
-          ...production.services.backup,
-          networks: ['default'],
-          depends_on: ['postgres'],
-          image,
+        scheduler: {
+          working_dir: '/opt/deepsonar',
+          command: [
+            'node',
+            '--import',
+            '/opt/deepsonar/apps/scheduler/dist/domains/project-finding-research/quality-source-bootstrap.js',
+            '/opt/deepsonar/apps/scheduler/dist/index.js',
+          ],
+          environment: {
+            AGENT_MODE: 'fake',
+            BLOB_STORE: 'fs',
+            DEEPSONAR_MASTER_KEY_FILE: '/run/secrets/deepsonar_master_key',
+            DEEPSONAR_VULNOLOGY_ENABLED: 'false',
+            DEEPSONAR_SKILL_SOURCE_BOOT_SYNC: 'false',
+            DEEPSONAR_SKILL_SOURCE_REFRESH_INTERVAL_SEC: '0',
+          },
+          volumes: [`${repoRoot}:/opt/deepsonar:ro`],
+        },
+        web: {
+          working_dir: '/opt/deepsonar',
+          command: ['node', '/opt/deepsonar/deploy/web-server.mjs'],
+          environment: {
+            PUBLIC_ROOT: '/opt/deepsonar/apps/web/dist',
+            SCHEDULER_URL: 'http://scheduler:3100',
+          },
+          volumes: [`${repoRoot}:/opt/deepsonar:ro`],
+        },
+        'image-admission': {
+          working_dir: '/opt/deepsonar',
+          command: ['node', '/opt/deepsonar/apps/image-admission/dist/index.js'],
+          environment: {
+            DEEPSONAR_MASTER_KEY_FILE: '/run/secrets/deepsonar_master_key',
+            DEEPSONAR_IMAGE_ADMISSION_POLL_MS: '60000',
+          },
+          volumes: [`${repoRoot}:/opt/deepsonar:ro`],
         },
       },
-      volumes: { backup_data: {} },
+      volumes: {
+        admission_scan: {
+          name: `${project}_admission_scan`,
+        },
+      },
     }),
   );
 
-  const writeEnv = (role, rolePassword, database) => writeFile(
+  const composeFiles = ['docker-compose.prod.yml', 'docker-compose.override.yml'];
+  const composeArgs = composeFiles.flatMap((file) => ['-f', file]);
+  const writeEnv = (role, rolePassword, database, generation = '') => writeFile(
     join(directory, '.env'),
     [
+      `POSTGRES_IMAGE=${pgImage}`,
       `POSTGRES_PASSWORD=${bootstrapPassword}`,
+      `POSTGRES_BIND=127.0.0.1:${pgPort}`,
+      `DEEPSONAR_WEB_PORT=127.0.0.1:${webPort}`,
+      `SILO_API_BIND=127.0.0.1:${siloApiPort}`,
+      `SILO_CONSOLE_BIND=127.0.0.1:${siloConsolePort}`,
+      'BLOB_S3_ACCESS_KEY_ID=rehearsal-s3-unused',
+      'BLOB_S3_SECRET_ACCESS_KEY=rehearsal-s3-unused',
+      `DEEPSONAR_SCHEDULER_IMAGE=${nodeImage}`,
+      `DEEPSONAR_WEB_IMAGE=${nodeImage}`,
+      `DEEPSONAR_IMAGE_ADMISSION_IMAGE=${nodeImage}`,
+      `DEEPSONAR_VERSION=${targetVersion}`,
+      `DEEPSONAR_UPGRADE_GENERATION=${generation}`,
+      `DEEPSONAR_GATEWAY_UPSTREAM_SOCKET_VOLUME=${project}_gw`,
       `DEEPSONAR_DATABASE_USER=${role}`,
       `DEEPSONAR_DATABASE_PASSWORD=${rolePassword}`,
       `DEEPSONAR_DATABASE_NAME=${database}`,
       '',
     ].join('\n'),
   );
-  await writeEnv('deepsonar', bootstrapPassword, sourceDb);
+  await writeEnv('deepsonar', bootstrapPassword, sourceDb, '');
 
   const dc = (args, opts = {}) => execFileSync(
     'docker',
-    ['compose', '-p', project, '--env-file', '.env', '-f', 'compose.yml', ...args],
+    ['compose', '-p', project, '--env-file', '.env', ...composeArgs, ...args],
     { cwd: directory, encoding: 'utf8', timeout: 120_000, ...opts },
   ).trim();
 
@@ -139,7 +205,7 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
   const runPsql = ({ role, password, database = 'postgres', sql }) => execFileSync(
     'docker',
     [
-      'compose', '-p', project, '--env-file', '.env', '-f', 'compose.yml',
+      'compose', '-p', project, '--env-file', '.env', ...composeArgs,
       'exec', '-T', '-e', 'PGPASSWORD', 'postgres',
       'psql', '-h', '127.0.0.1', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-U', role, '-d', database,
     ],
@@ -222,12 +288,58 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
   await sourceBootstrap`UPDATE project_knowledge_items SET status = 'active', active_version_id = ${knowledgeVersionMarker} WHERE id = ${knowledgeItemMarker}`;
   await sourceBootstrap.end({ timeout: 5 });
 
-  const host = maintenanceHostAdapter({ directory, projectName: project, composeFiles: ['compose.yml'] });
+  const host = maintenanceHostAdapter({ directory, projectName: project, composeFiles, webUrl: `http://127.0.0.1:${webPort}` });
+  const realBinding = await host.deploymentBinding();
+  assert.deepEqual(
+    realBinding.composeFiles,
+    composeFiles.map((file) => resolve(directory, file)),
+    'deploymentBinding must record both prod compose and host override file',
+  );
+  assert.equal(realBinding.composeHashes.length, 2, 'deploymentBinding must hash both compose files');
   const admin = databaseIdentity('ds_admin');
   const adminOperationIdRef = { value: null };
   const clusterIdRef = { value: null };
-  const binding = { project };
+  const binding = realBinding;
   const bindingHash = createHash('sha256').update(JSON.stringify(binding)).digest('hex');
+
+  const pollControlPlaneHealth = async (predicate, label, timeoutMs = 90_000) => {
+    const deadline = Date.now() + timeoutMs;
+    let lastError = 'no response';
+    while (Date.now() < deadline) {
+      try {
+        const raw = dc(['exec', '-T', 'scheduler', 'node', '-e', "fetch('http://127.0.0.1:3100/health').then(async r=>{if(!r.ok)throw new Error('HTTP '+r.status);console.log(await r.text())}).catch(e=>{console.error(e);process.exit(1)})"]);
+        const health = JSON.parse(raw);
+        if (predicate(health)) return health;
+        lastError = JSON.stringify(health);
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+      await delay(1000);
+    }
+    const logs = [
+      `=== scheduler logs ===\n${(() => { try { return dc(['logs', '--tail', '60', 'scheduler']); } catch { return ''; } })()}`,
+      `=== web logs ===\n${(() => { try { return dc(['logs', '--tail', '30', 'web']); } catch { return ''; } })()}`,
+      `=== image-admission logs ===\n${(() => { try { return dc(['logs', '--tail', '30', 'image-admission']); } catch { return ''; } })()}`,
+    ].join('\n');
+    throw new Error(`${label} timed out (last=${lastError}):\n${logs}`);
+  };
+
+  const pollWebFetch = async (urlPath, predicate, label, timeoutMs = 45_000) => {
+    const deadline = Date.now() + timeoutMs;
+    let lastInfo = 'no response';
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${webPort}${urlPath}`, { signal: AbortSignal.timeout(5_000) });
+        const text = await res.text();
+        if (predicate(res.status, text)) return { status: res.status, text };
+        lastInfo = `status=${res.status} body=${text.slice(0, 200)}`;
+      } catch (err) {
+        lastInfo = err instanceof Error ? err.message : String(err);
+      }
+      await delay(750);
+    }
+    throw new Error(`${label} timed out (last=${lastInfo})`);
+  };
 
   const adminScalar = async ({ database, sql }) => {
     const out = runPsql({ role: admin.role, password: admin.password, database, sql }).trim();
@@ -241,7 +353,7 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
     const bytes = execFileSync(
       'docker',
       [
-        'compose', '-p', project, '--env-file', '.env', '-f', 'compose.yml',
+        'compose', '-p', project, '--env-file', '.env', ...composeArgs,
         'exec', '-T', '-e', 'PGPASSWORD', 'postgres',
         'pg_dump', '-h', '127.0.0.1', '-U', admin.role, '-d', sourceDb, '--format=custom',
       ],
@@ -390,17 +502,46 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
           sql: `UPDATE platform_upgrade_state SET phase = 'preparing', generation = '${state.generation}', runtime_role = '${runtime.role}', target_version = '${state.target.version}', worker_generation_token_hash = '${tokenHash}' WHERE id = 'global'`,
         });
         await fence.createRuntime(runtime);
-        await writeEnv(runtime.role, runtime.password, candidateDatabase);
+        await writeEnv(runtime.role, runtime.password, candidateDatabase, state.generation);
         await writeIdentity(state.generation);
         return { configured: true, database: candidateDatabase };
       },
-      startPreparing: host.startPreparing,
+      startPreparing: async (state) => {
+        dc(['stop', 'backup']);
+        return host.startPreparing(state);
+      },
       verifyPreparing: async (state) => {
         assert.equal(dc(['ps', '--status', 'running', '-q', 'backup']), '');
         const version = Number(await adminScalar({ database: candidateDatabase, sql: "SELECT version FROM schema_meta WHERE id = 'global'" }));
         assert.equal(version, SCHEMA_VERSION);
         const phase = await adminScalar({ database: candidateDatabase, sql: "SELECT phase FROM platform_upgrade_state WHERE id = 'global'" });
         assert.equal(phase, 'preparing');
+        // 真实控制面维护态就绪校验：scheduler /health、web /api/health、业务接口 503 PLATFORM_MAINTENANCE 与 image-admission 存活。
+        const maintHealth = await pollControlPlaneHealth(
+          (h) => h.ok === true && h.ready === false && h.maintenance === true && h.maintenance_ready === true
+            && h.upgrade_phase === 'preparing' && h.upgrade_generation === state.generation && h.version === state.target.version,
+          'scheduler preparing /health',
+        );
+        assert.equal(maintHealth.upgrade_runtime_role, runtime.role);
+        const webRoot = await pollWebFetch('/', (status, text) => status === 200 && text.includes('<!doctype html'), 'web preparing /');
+        assert.equal(webRoot.status, 200);
+        const webHealth = await pollWebFetch(
+          '/api/health',
+          (status, text) => {
+            if (status !== 200) return false;
+            const parsed = JSON.parse(text);
+            return parsed.maintenance === true && parsed.maintenance_ready === true && parsed.upgrade_generation === state.generation;
+          },
+          'web preparing /api/health',
+        );
+        assert.equal(webHealth.status, 200);
+        const blockedBusiness = await pollWebFetch(
+          '/api/projects',
+          (status, text) => status === 503 && text.includes('PLATFORM_MAINTENANCE'),
+          'web preparing business 503 guard',
+        );
+        assert.equal(blockedBusiness.status, 503);
+        assert.notEqual(dc(['ps', '--status', 'running', '-q', 'image-admission']), '', 'image-admission container must be running during preparing');
         if (rejectPreparing) {
           throw new Error('pre-activation candidate check rejected');
         }
@@ -417,6 +558,7 @@ test('#1609 P1-2: single isolated instance v0.8.2 controller-driven pre-activati
       },
       inspectActivation: (state) => inspectCandidateActivation(state, candidateDatabase, runtime.role),
       rollbackPreparing: async (state) => {
+        dc(['stop', 'scheduler', 'web', 'image-admission']);
         await fence.suspendRuntime(runtime.role, { database: candidateDatabase, generation: state.generation });
         assert.throws(
           () => runPsql({ role: runtime.role, password: runtime.password, database: candidateDatabase, sql: 'SELECT 1;' }),
@@ -452,6 +594,29 @@ SELECT true;`,
         const actual = await inspectCandidateActivation(state, candidateDatabase, runtime.role);
         assert.equal(actual.status, 'active');
         assert.equal(await adminScalar({ database: candidateDatabase, sql: "SELECT claims_paused FROM global_settings WHERE id = 'global'" }), false);
+        // 激活后同一真实控制面进程自动从 preparing 切到 ready=true，业务路由不再返回 503 PLATFORM_MAINTENANCE。
+        const activeHealth = await pollControlPlaneHealth(
+          (h) => h.ok === true && h.ready === true && h.version === state.target.version && h.maintenance !== true,
+          'scheduler active /health',
+        );
+        assert.equal(activeHealth.ready, true);
+        const webActiveHealth = await pollWebFetch(
+          '/api/health',
+          (status, text) => {
+            if (status !== 200) return false;
+            const parsed = JSON.parse(text);
+            return parsed.ok === true && parsed.ready === true && parsed.version === state.target.version;
+          },
+          'web active /api/health',
+        );
+        assert.equal(webActiveHealth.status, 200);
+        const unblockedBusiness = await pollWebFetch(
+          '/api/projects',
+          (status) => status === 401 || status === 200,
+          'web active business route lifted from 503',
+        );
+        assert.notEqual(unblockedBusiness.status, 503);
+        assert.notEqual(dc(['ps', '--status', 'running', '-q', 'image-admission']), '', 'image-admission container must remain healthy after activation');
         return { ok: true };
       },
       startActiveBackup: (state) => host.startActiveBackup(state, 'target'),
@@ -480,10 +645,10 @@ SELECT true;`,
     rejectPreparing: true,
   });
 
-  const check1 = await runMaintenanceUpgrade(rollbackCtrl.io, { action: 'check', target: '0.8.5' });
+  const check1 = await runMaintenanceUpgrade(rollbackCtrl.io, { action: 'check', target: targetVersion });
   assert.equal(check1.ok, true);
   await assert.rejects(
-    runMaintenanceUpgrade(rollbackCtrl.io, { action: 'apply', target: '0.8.5', approvedPlanHash: check1.plan.plan_hash }),
+    runMaintenanceUpgrade(rollbackCtrl.io, { action: 'apply', target: targetVersion, approvedPlanHash: check1.plan.plan_hash }),
     /MAINTENANCE_STEP_FAILED_ROLLED_BACK/,
   );
   const rolledBackJournal = rollbackCtrl.getJournal();
@@ -506,10 +671,10 @@ SELECT true;`,
       await durablePrivateWrite(join(directory, '.upgrade', `identity-${rolledBackJournal.generation}.json`), JSON.stringify(rollbackSaved));
     },
     configure: async () => {
-      await writeEnv(rollbackRuntime1.role, rollbackRuntime1.password, sourceDb);
+      await writeEnv(rollbackRuntime1.role, rollbackRuntime1.password, sourceDb, '');
     },
     start: async () => {
-      await host.startPreparing(rolledBackJournal);
+      // 源库为 v0.8.2 (schema 88)，不以 schema 91 控制面镜像强启源库，只验证源库连接、数据完整与受限角色原库备份恢复。
     },
     verify: async () => {
       assert.equal(await adminScalar({ database: sourceDb, sql: "SELECT claims_paused FROM global_settings WHERE id = 'global'" }), false);
@@ -550,11 +715,11 @@ SELECT true;`,
     rejectPreparing: false,
   });
 
-  const check2 = await runMaintenanceUpgrade(upgradeCtrl.io, { action: 'check', target: '0.8.5' });
+  const check2 = await runMaintenanceUpgrade(upgradeCtrl.io, { action: 'check', target: targetVersion });
   assert.equal(check2.ok, true);
   const completed = await runMaintenanceUpgrade(upgradeCtrl.io, {
     action: 'apply',
-    target: '0.8.5',
+    target: targetVersion,
     approvedPlanHash: check2.plan.plan_hash,
   });
   assert.equal(completed.status, 'complete');
@@ -562,7 +727,7 @@ SELECT true;`,
 
   // 激活后严禁再走回滚分支（控制器与 resumeRollback 均须 fail closed）。
   await assert.rejects(
-    runMaintenanceUpgrade(upgradeCtrl.io, { action: 'rollback', target: '0.8.5' }),
+    runMaintenanceUpgrade(upgradeCtrl.io, { action: 'rollback', target: targetVersion }),
     /ACTIVE_GENERATION_REQUIRES_FORWARD_REPAIR/,
   );
   const activeJournal = upgradeCtrl.getJournal();
@@ -595,7 +760,7 @@ SELECT true;`,
   execFileSync(
     'docker',
     [
-      'compose', '-p', project, '--env-file', '.env', '-f', 'compose.yml',
+      'compose', '-p', project, '--env-file', '.env', ...composeArgs,
       'exec', '-T', '-e', 'PGPASSWORD', 'postgres',
       'sh', '-ec',
       'set -o pipefail; gzip -dc "/inspect/$1" | psql -h 127.0.0.1 -Xq -v ON_ERROR_STOP=1 -U "$2" -d "$3"',
@@ -655,4 +820,25 @@ SELECT true;`,
     '源库既有角色表权限必须完整保留',
   );
   assert.equal((await adminSource`SELECT to_regnamespace('deepsonar_rebuild_src')::text AS s`)[0]?.s ?? null, null);
+
+  // 6) 反向验证宿主 Compose override 破坏 backup --exclude-schema 时被 startActiveBackup fail-closed 拒绝。
+  await writeFile(
+    join(directory, 'docker-compose.broken-backup.yml'),
+    yaml.stringify({
+      services: {
+        backup: {
+          command: ['pg_dump -h postgres --format=plain > /backups/broken.sql'],
+        },
+      },
+    }),
+  );
+  const brokenHost = maintenanceHostAdapter({
+    directory,
+    projectName: project,
+    composeFiles: [...composeFiles, 'docker-compose.broken-backup.yml'],
+  });
+  await assert.rejects(
+    brokenHost.startActiveBackup(activeJournal, 'target'),
+    /periodic backup command missing --exclude-schema guard/,
+  );
 });

@@ -140,6 +140,12 @@ FROM runtime_image_scans WHERE status IN ('claimed','running')`});
     if (env.PGUSER !== identity.role || env.PGPASSWORD !== identity.password || env.PGDATABASE !== database) {
       throw new Error('periodic backup database identity mismatch');
     }
+    if (backup.command !== undefined && backup.command !== null) {
+      const commandText = Array.isArray(backup.command) ? backup.command.join('\n') : String(backup.command);
+      if (commandText.includes('pg_dump') && !commandText.includes('--exclude-schema')) {
+        throw new Error('periodic backup command missing --exclude-schema guard');
+      }
+    }
     dc(['up', '-d', '--no-deps', 'backup']);
     return {configured: true};
   };

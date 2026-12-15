@@ -47,6 +47,10 @@ if [[ -n "$temp_file" ]]; then
 fi
 [[ -f "$registry_path" ]] || { echo "找不到注册表：$registry_path" >&2; exit 1; }
 
+if [[ -z "$temp_file" && "$registry_path" == "deploy/runtime-image-registry.json" ]]; then
+  echo "[pull-runtime-images] 提示：当前读取仓库内置清单 deploy/runtime-image-registry.json（bundled fallback）；若处于不可变 vX.Y.Z tag checkout，请优先下载同版本 GitHub Release 附件 runtime-image-registry.json 并以 --file 传入。" >&2
+fi
+
 refs_file="$(mktemp)"
 if ! node - "$registry_path" >"$refs_file" <<'NODE'
 const fs = require("node:fs");
@@ -55,6 +59,9 @@ const registry = JSON.parse(fs.readFileSync(file, "utf8"));
 if (!((registry.schema === "deepsonar.registry/v1" || registry.schema === "deepsonar.registry/v2") && Array.isArray(registry.images))) {
   throw new Error("注册表 schema 无效");
 }
+const platformVersion = registry.platform?.version ?? "unknown";
+const agentVersions = [...new Set(registry.images.map((item) => item?.version).filter(Boolean))].sort();
+console.error(`[pull-runtime-images] manifest=${file} platform.version=${platformVersion} agent_versions=${agentVersions.join(",") || "none"}`);
 const channel = registry.selected_channel || process.env.DEEPSONAR_RUNTIME_REGISTRY_CHANNEL || "aliyun-acr";
 if (!["github", "dockerhub", "aliyun-acr"].includes(channel)) throw new Error(`invalid selected channel: ${channel}`);
 const platform = process.arch === "x64" ? "linux/amd64" : process.arch === "arm64" ? "linux/arm64" : null;

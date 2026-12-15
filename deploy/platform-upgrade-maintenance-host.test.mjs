@@ -196,3 +196,44 @@ test('an unresolvable legacy target fails closed with the channel error, not a b
   assert.throws(() => resolvePlanValues(catalogTarget('0.6.4'), envValues(() => 'not-a-digest-ref')),
     error => error.code === 'UPGRADE_REGISTRY_CHANNEL_UNRESOLVED');
 });
+
+test('#1609 P1-2 startActiveBackup rejects host override that strips --exclude-schema from pg_dump backup command', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'maintenance-backup-guard-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const state = {generation: '11111111-1111-4111-8111-111111111111', binding: {fixture: true}, target: {version: '0.8.6', values: {}}};
+  const saved = {
+    generation: state.generation,
+    bindingHash: createHash('sha256').update(JSON.stringify(state.binding)).digest('hex'),
+    source: {database: 'deepsonar', port: 5432, values: {}},
+    runtime: {role: 'ds_runtime_1', password: 'secret-runtime-password'},
+    candidateDatabase: 'ds_upgrade_candidate',
+    inventory: {nodes: []},
+    registeredWorkerIds: [],
+  };
+  await durablePrivateWrite(join(directory, '.upgrade', `identity-${state.generation}.json`), JSON.stringify(saved));
+  let started = false;
+  const run = (args) => {
+    if (args.includes('up')) {
+      started = true;
+      return Buffer.from('');
+    }
+    if (args.includes('config')) {
+      return Buffer.from(JSON.stringify({
+        services: {
+          backup: {
+            environment: {
+              PGUSER: 'ds_runtime_1',
+              PGPASSWORD: 'secret-runtime-password',
+              PGDATABASE: 'ds_upgrade_candidate',
+            },
+            command: ['pg_dump -h postgres --format=plain > /backups/raw.sql'],
+          },
+        },
+      }));
+    }
+    throw new Error(`unexpected args: ${args.join(' ')}`);
+  };
+  const io = maintenanceHostAdapter({directory, run});
+  await assert.rejects(io.startActiveBackup(state, 'target'), /periodic backup command missing --exclude-schema guard/);
+  assert.equal(started, false);
+});

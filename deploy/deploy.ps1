@@ -25,6 +25,7 @@ param(
   [string]$Policy,
   [string]$Scheduler,
   [string]$NodePath,
+  [string[]]$ComposeFile,
   # #842: explicit registry-channel migration must be reachable from the official
   # Windows entry point too, not only from the Node CLI / deploy.sh passthrough.
   [ValidateSet("github", "dockerhub", "aliyun-acr")]
@@ -49,6 +50,14 @@ if ($Action -eq "upgrade") {
   if ($Policy) { $upgradeArgs += @("--policy", $Policy) }
   if ($Scheduler) { $upgradeArgs += @("--scheduler", $Scheduler) }
   if ($NodePath) { $upgradeArgs += @("--node-path", $NodePath) }
+  if ($ComposeFile) {
+    foreach ($entry in $ComposeFile) {
+      foreach ($file in ($entry -split ",")) {
+        $trimmed = $file.Trim()
+        if ($trimmed) { $upgradeArgs += @("--compose-file", $trimmed) }
+      }
+    }
+  }
   if ($RegistryChannel) { $upgradeArgs += @("--registry-channel", $RegistryChannel) }
   if ($ResetRoleIdentity) { $upgradeArgs += "--reset-role-identity" }
   if ($PruneApply) { $upgradeArgs += "--apply" }

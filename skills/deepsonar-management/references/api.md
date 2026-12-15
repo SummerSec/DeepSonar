@@ -419,6 +419,7 @@ DEEPSONAR_OFFICIAL_KALI_MINIMAL_IMAGE=...   # 可选，项目 opt-in
 | GET | /skill-sources | skills:read | 源列表（含 `auto_update` 与 `effective_auto_update`） |
 | GET | /skill-sources/:id | skills:read | 目录详情（无文件内容） |
 | POST | /skill-sources | skills:write | `{name, repo_url, branch?}`；https + host 白名单；默认 quarantined |
+| POST | /skill-sources/official-skills/recover | skills:write | `{confirm: true, reason, dry_run?}`；平台级显式恢复漏种的官方业务源 `DeepSonar-Skills`（`f250...`），校验无显式删除审计与冲突，继承停用策略并同事务写审计 |
 | POST | /skill-sources/:id/sync | skills:write | 浅克隆同步（无 body；Git 不可达 502） |
 | POST | /skill-sources/:id/trust | skills:write | `{trust_status, enabled?}` |
 | PATCH | /skill-sources/:id/auto-update | skills:write | `{auto_update: 'default'|'on'|'off', expected_epoch, expected_instance_id}`；平台级权限，切为 `on` 时立即触发同步 |

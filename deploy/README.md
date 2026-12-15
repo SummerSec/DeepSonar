@@ -220,7 +220,7 @@ Scheduler 的 `/host-disk`，仅供 Node `statfs` 水位检查。rootless Docker
 | `docker-compose.yml` | 独立开发库（`pnpm db:up`） |
 | `ensure-postgres.mjs` | `pnpm db:up:deploy`：开发态改连 prod Postgres |
 | `Dockerfile.*` | 平台服务与 Agent 运行时 |
-| `runtime-image-registry.json` | 官方 Agent 镜像清单（Release 回写） |
+| `runtime-image-registry.json` | 官方 Agent 镜像清单（bundled fallback；不可变 `vX.Y.Z` tag 快照可能滞后于发版回写，预拉取优先使用同版本 GitHub Release 附件） |
 | `.env.example` | 环境变量模板（勿提交真实 `.env` / `master.key`） |
 | `pull-runtime-images.sh` | 批量 pull Agent 镜像 |
 | `prepare-runtime-images.*` | 本机 detect / 可选 adopt |

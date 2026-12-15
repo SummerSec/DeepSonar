@@ -12,6 +12,7 @@ import { isOfficialSkillSource } from "./official-catalog.js";
 import { bootstrapOfficialSkillCatalog } from "./official-catalog-publication.js";
 import { skillSourceMetadata, sourceVersionMatches, skillSourcePolicyReply } from "./metadata.js";
 import { registerSkillSource, SkillSourceRegistrationError } from "./registration.js";
+import { OfficialSkillsRecoveryError, recoverOfficialSkillsSource } from "./official-skills-recovery.js";
 import { listProjectSkillSourceBindings, setProjectSkillSourceEnabled } from "../project-skill-allowlist/index.js";
 
 const SourceParams = z.object({ id: z.string().uuid() });
@@ -35,6 +36,11 @@ const AutoUpdateBody = z.object({
   auto_update: z.enum(SKILL_SOURCE_AUTO_UPDATE_MODES),
   expected_epoch: z.string().regex(/^(0|[1-9][0-9]*)$/),
   expected_instance_id: z.string().uuid(),
+}).strict();
+const RecoverOfficialSkillsBody = z.object({
+  confirm: z.literal(true),
+  reason: z.string().trim().min(8).max(512),
+  dry_run: z.boolean().optional(),
 }).strict();
 
 /** Existing auth hook checks skills:write; a project token cannot mutate a platform resource. */
@@ -189,12 +195,53 @@ export function registerSkillSourceRoutes(app: FastifyInstance, synchronize: typ
     }
   });
 
+  app.post("/skill-sources/official-skills/recover", async (req, reply) => {
+    if (await denyProjectScopedManagement(req, reply)) return;
+    const body = RecoverOfficialSkillsBody.parse(req.body ?? {});
+    try {
+      const result = await recoverOfficialSkillsSource(
+        sql,
+        body,
+        { id: req.actor?.id ?? null, name: req.actor?.name ?? "unknown" },
+      );
+      return reply.code(result.dry_run ? 200 : 201).send({
+        recovered: result.recovered,
+        dry_run: result.dry_run,
+        source_id: result.source_id,
+        inherited: result.inherited,
+        ...(result.row ? { source: skillSourceMetadata(result.row) } : {}),
+      });
+    } catch (error) {
+      if (error instanceof OfficialSkillsRecoveryError) {
+        return reply.code(error.statusCode).send({
+          error_code: error.error_code,
+          error: error.message,
+          ...(error.details ? { details: error.details } : {}),
+        });
+      }
+      throw error;
+    }
+  });
+
   app.delete("/skill-sources/:id", async (req, reply) => {
     if (await denyProjectScopedManagement(req, reply)) return;
     const { id } = SourceParams.parse(req.params);
-    const [row] = await sql`DELETE FROM skill_sources WHERE id = ${id} RETURNING id, name`;
-    if (!row) return reply.code(404).send({ error: "source not found" });
-    await audit(req, { action: "skill_source.delete", resourceType: "skill_source", resourceId: id, before: { name: row.name } });
+    const deleted = await sql.begin(async (tx) => {
+      const [row] = await tx`DELETE FROM skill_sources WHERE id = ${id} RETURNING id, name`;
+      if (!row) return null;
+      await recordSystemAudit(
+        {
+          actorId: req.actor?.name,
+          action: "skill_source.delete",
+          resourceType: "skill_source",
+          resourceId: id,
+          before: { name: row.name },
+        },
+        tx as unknown as typeof sql,
+      );
+      return row;
+    });
+    if (!deleted) return reply.code(404).send({ error: "source not found" });
     return { ok: true };
   });
 

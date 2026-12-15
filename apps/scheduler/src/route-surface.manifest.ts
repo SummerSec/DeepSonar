@@ -278,6 +278,7 @@ POST /shared-assets/:id/archive
 POST /skill-sources
 POST /skill-sources/:id/sync
 POST /skill-sources/:id/trust
+POST /skill-sources/official-skills/recover
 POST /tasks/:canvasId/archive
 POST /tasks/:canvasId/pause
 POST /tasks/:canvasId/resume-session
@@ -557,6 +558,7 @@ POST /shared-assets/{id}/archive
 POST /skill-sources
 POST /skill-sources/{id}/sync
 POST /skill-sources/{id}/trust
+POST /skill-sources/official-skills/recover
 POST /tasks/{canvasId}/archive
 POST /tasks/{canvasId}/pause
 POST /tasks/{canvasId}/resume-session
