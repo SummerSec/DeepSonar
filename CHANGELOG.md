@@ -4,9 +4,9 @@
 
 ### 新增
 
-- **项目知识三视角就地维护（项目 / 任务 / 全局）**：新增跨项目全局知识目录接口 `GET /knowledge` 与任务关联知识只读接口 `GET /canvases/:id/knowledge`（区分任务固定历史版本与当前生效版本，后续编辑不改写任务固定历史版本），同步上线全局知识页 `/knowledge`、三视角就地维护交互、真实 PostgreSQL 集成测试与隔离浏览器回归（#1609、#1642）。
-- **已升级 `v0.8.3` 受影响实例官方业务源显式恢复**：新增平台级 `POST /skill-sources/official-skills/recover`（要求全局 `skills:write` 权限、拒绝项目受限主体、严格 `{ confirm: true, reason, dry_run? }`），在事务 advisory lock 内核验无显式删除审计与命名/仓库冲突后原子补建 `DeepSonar-Skills`（`f250...`）并继承平台与项目停用策略，审计失败整笔回滚；`DELETE /skill-sources/:id` 同步纳入同事务审计（#1588、#1609、#1640）。
-- **发布间 Schema 同号异哈希 CI 与发版守卫**：新增纯 Node 无外部依赖守卫 `agent-harness/schema-version-guard.mjs` 并接入 `docs-freshness` 与 `release.yml` 预检，确保相对历史正式 `v*` tag 修改 `database/schema.sql` 时 `SCHEMA_VERSION` 必须严格递增（#1643、#1644）。
+- **项目知识三视角就地维护（项目 / 任务 / 全局）**：新增跨项目全局知识目录接口 `GET /knowledge` 与任务关联知识只读接口 `GET /canvases/:id/knowledge`（在已接入集成测试与隔离浏览器用例范围内覆盖三视角查询、编辑、下架/撤销及任务固定历史版本与当前生效版本区分，后续编辑不改写用例覆盖的任务固定历史版本，不扩写为所有权限组合与全量历史搜索场景，#1609、#1642）。
+- **已确认 `v0.8.3` 漏种实例官方业务源显式恢复**：新增平台级 `POST /skill-sources/official-skills/recover`（要求全局 `skills:write` 权限、拒绝项目受限主体、严格 `{ confirm: true, reason, dry_run? }`），仅限管理员显式执行且只适用于已确认受 `v0.8.2 → v0.8.3` 漏种影响的实例；事务 advisory lock 内核验无旧删除审计（仅作防误复活前置保护，不证明漏种、不用作自动诊断）及命名/仓库冲突后原子补建 `DeepSonar-Skills`（`f250...`）并继承平台与项目停用策略，审计失败整笔回滚；`DELETE /skill-sources/:id` 同步纳入同事务审计（#1588、#1609、#1640）。
+- **发布间 Schema 同号异哈希 CI 与发版守卫**：新增纯 Node 无外部依赖守卫 `agent-harness/schema-version-guard.mjs` 并接入 `docs-freshness` 与 `release.yml` 预检，在发版前比对最近正式 `v*` tag 的 `database/schema.sql` 哈希与 `SCHEMA_VERSION`（当前实现按 SemVer 倒序遇首个更低版本即停止且不可读 tag 会跳过，不保证覆盖全部历史发布，后续守卫边界强化见 #1643，#1644）。
 
 ### 变更
 
@@ -16,16 +16,16 @@
 
 ### 修复
 
-- **递增数据库基线至 Schema v92 以解除 `v0.8.5` 升级阻断**：将 `SCHEMA_VERSION` 与 `database/schema.sql` 基线版本号由 `91` 递增至 `92`，解决 `v0.8.6` 修改 `database/schema.sql` 种子默认值未递增版本号导致 `v0.8.5` 受控升级命中 `STRUCTURE_VERSION_ALIAS` 硬阻断的问题（已发布的不可变 `v0.8.6` tag 保持不变，#1643、#1644）。
+- **递增数据库基线至 Schema v92 以消除同号异哈希拦截**：将 `SCHEMA_VERSION` 与 `database/schema.sql` 基线版本号由 `91` 递增至 `92`，消除 `v0.8.6` 修改 `database/schema.sql` 种子默认值未递增版本号导致的 `STRUCTURE_VERSION_ALIAS` 特定拦截（已发布的不可变 `v0.8.6` tag 保持不变，#1643、#1644）。
 - **透明代理内存硬上限、真实 `mitmdump` 容器与 Provider 凭据隔离验收**：为 `deepsonar-egress` 启用 `stream_large_bodies`（默认 `16m`）流式分片采集与回传队列总字节上限 `_SHIPPER_MAX_QUEUE_BYTES`（默认 `32 MiB`），在 CI 补齐真实 `mitmdump --mode transparent`（`512m` 硬内存上限、`iptables REDIRECT`、24 MiB 大流式响应零 OOM）与真实加密/冻结 Gateway 凭据交付零泄露隔离回归（#1609、#1641）。
-- **全链路待核实用量谓词对齐与人工续做对账**：承接 `#1627`，在 Plan 收口/恢复、人工续做与诊断投影全链路对齐 `gatewayUsageAwaitingVerification` 同源谓词（不按兄弟 Job 终态一刀切排除未知外部效果，不自动结算 `undecided` 效果），补齐真实 PostgreSQL HTTP 闭环与浏览器回归（#1624、#1639）。
+- **全链路待核实用量谓词对齐与人工续做对账**：承接 `#1627`，在 Plan 收口/恢复、人工续做与诊断投影全链路对齐 `gatewayUsageAwaitingVerification` 同源谓词（不按兄弟 Job 终态一刀切排除未知外部效果，不自动结算 `undecided` 效果）；在真实 PostgreSQL 中对管理员接口执行真实 HTTP 回归，报告可用性由 helper 直接验证，浏览器回归使用隔离 HTTP 桩（不宣称已验证报告路由真实 HTTP 闭环，#1624、#1639）。
 - **项目知识维护页 5 处交互缺陷修复**：修复连续二次编辑未推进视图版本误报 `409`、历史只读版本误暴露编辑入口、刷新后已下架条目误显示「下架知识」、跨项目撤销回执隔离及返回目录后 `UndoBar` 丢失（#1609、#1642）。
 
 ### 升级
 
 - **数据库基线由 schema 91（`v0.8.5` / `v0.8.6`）推进至 schema 92（#1643、#1644）**：本版本无新增表或列 DDL，仅包含 `v0.8.6` 引入的种子默认值变更（默认 `minVerifySeverity='medium'`、业务角色默认启用知识建议工具及 6 个内置角色知识闭环指令）。已有非空数据库升级前必须先备份、验证备份可还原，并按官方受控升级路径执行候选库重建（`deploy.sh upgrade check/apply` 或 `deploy.ps1 upgrade check/apply`）；不执行自动迁移。
-- **历史 `v0.8.5` → `v0.8.6` 阻断说明与重建提示词边界（#1643）**：已发布的不可变 `v0.8.6` tag 不修改，`v0.8.5` 实例升往 `v0.8.6` 命中 `STRUCTURE_VERSION_ALIAS` 时不得绕过，请直接升级至本版本（`v0.8.7`，Schema 92）。现有受控重建回填路径（`schema-rebuild.ts`）会按新种子刷新 6 个内置全局角色提示词（未区分手工自定义；项目级覆盖与历史冻结 Job 快照保持不变），如生产曾自定义全局内置角色提示词请先导出备份；当前 CI 完整隔离数据库演练以 `v0.8.2` 为起点，尚未单独补齐 `v0.8.5 → 92` 专项 CI 演练。
-- **OpenSandbox Server `1.3.1` 持久卷与回退边界（#1645、#1647）**：Docker 路径 OpenSandbox Server 由 `1.3.0` 升级至 `1.3.1`（上游含快照表 SQLite 迁移变更）。双架构 CI 对照试验使用独立干净卷，不代表既有 SQLite 数据原地迁移或降级实测；升级生产或远程 Worker 前必须先备份 OpenSandbox 持久卷，若需回退至 `1.3.0` 必须同步恢复升级前 SQLite 备份，禁止让 `1.3.0` 直接读取已由 `1.3.1` 迁移的持久卷。
+- **目标修复版本与未验收路径边界（#1643）**：已发布的不可变 `v0.8.6` tag 不修改，`v0.8.5` 实例升往 `v0.8.6` 命中 `STRUCTURE_VERSION_ALIAS` 时不得绕过；目标修复版本为 `0.8.7`（Schema 92），但仓库当前完整隔离数据库演练仍从 `v0.8.2` 起步，**尚未在 CI 单独验收真实 `v0.8.5` 非空库 `91 → 92` 路径**。此外，现有受控重建回填路径（`schema-rebuild.ts`）会按新种子刷新 6 个内置全局角色提示词（未区分手工自定义；项目级覆盖与历史冻结 Job 快照保持不变），如生产曾自定义全局内置角色提示词请先导出备份。
+- **OpenSandbox Server `1.3.1` 持久卷与回退边界（#1645、#1647）**：Docker 路径 OpenSandbox Server 由 `1.3.0` 升级至 `1.3.1`（上游含快照表 SQLite 迁移变更）。双架构 CI 对照试验使用独立干净卷，**未验证既有 OpenSandbox SQLite 持久状态的原地升级与备份恢复**；升级生产或远程 Worker 前必须先备份 OpenSandbox 持久卷，若需回退至 `1.3.0` 必须同步恢复升级前 SQLite 备份，禁止让 `1.3.0` 直接读取已由 `1.3.1` 迁移的持久卷。
 - 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离环境完成，生产宿主机部署与真实模型效果未执行实测。
 
 ## [0.8.6] - 2026-12-14
@@ -53,7 +53,7 @@
 
 ### 升级
 
-- 数据库基线与 `v0.8.5` 相同（schema 91）：从 `v0.8.5` 升级属同基线不可变镜像更新，无需重建表结构；从 `v0.8.4`（schema 90）及更早版本升级前必须先备份、验证备份可还原，并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`），不执行自动迁移。
+- ~~数据库基线与 `v0.8.5` 相同（schema 91）：从 `v0.8.5` 升级属同基线不可变镜像更新，无需重建表结构~~（**事后更正，#1643**：`v0.8.6` 修改了 `database/schema.sql` 种子默认值而未递增 `SCHEMA_VERSION`，导致 `v0.8.5 → v0.8.6` 官方受控升级命中 `STRUCTURE_VERSION_ALIAS` 硬阻断；已发布的不可变 `v0.8.6` tag 不修改，遇此阻断不得绕过，目标修复版本为 `0.8.7` Schema 92，待对应非空路径验收）；从 `v0.8.4`（schema 90）及更早版本升级前必须先备份、验证备份可还原，并按受控升级手册执行基线重建（`pnpm db:rebuild -- --plan` / `--apply`），不执行自动迁移。
 - **新缺账预防与历史缺账边界（#1618、#1620）**：本版本仅防止升级后新建/新执行的 Job 在 provision 失败、重试或对账路径丢失网关预算回执，**不会自动修复或补齐 `v0.8.5` 及之前已经缺账的旧 Job**，不得将本修复误读为升级后即可救回历史缺账任务。
 - 平台默认行为变更：未落库覆盖 `maxConcurrentProvisioning` 的旧部署升级后按默认值 `2` 生效（如需不限可显式配置库值 `null` 或 `PROVISION_CONCURRENCY=unlimited`）；业务角色默认启用 `submit_task_knowledge_suggestion`、`suggest_project_skills` 与 `record_skill_choice`，默认自动验证级别 `minVerifySeverity` 调整为 `medium`（均可通过全局或项目角色配置收紧或调整）。
 - 首次安装、升级与核对同版本不可变平台镜像 digest 时，须以对应 GitHub Release 附件 `runtime-image-registry.json`（`platform` 段）为准，勿依赖 tag 快照内的 `deploy/.env.example`。本轮工程验收在 GitHub Actions 隔离环境完成，生产宿主机部署、真实控制面升级演练、OpenSandbox 透明代理采集全链路及真实模型效果未执行实测。
