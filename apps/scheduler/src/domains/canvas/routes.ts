@@ -13,6 +13,7 @@ import {
   rulesForProject,
 } from "../../core.js";
 import { sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { page, pageLimit, parseBoundedLimit } from "../../pagination.js";
 import { buildCanvasDelta, cursorGap, parseCanvasRevision } from "../../canvas-delta.js";
 import { parseCanvasBroadcastLimit } from "./broadcast-contract.js";
@@ -59,7 +60,9 @@ export function registerCanvasRoutes(app: FastifyInstance): void {
               OR EXISTS (SELECT 1 FROM human_requests h WHERE h.job_id = j.id
                 AND (h.status = 'open' OR (h.status = 'answered' AND h.resumed_at IS NULL)))
               OR EXISTS (SELECT 1 FROM job_attempts a JOIN job_attempt_effects e ON e.attempt_id = a.id
-                WHERE a.job_id = j.id AND e.status IN ('effect_pending','unknown'))
+                LEFT JOIN job_usage_ledger l
+                  ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
+                WHERE a.job_id = j.id AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(sql)})))
             )
           )
       )`;

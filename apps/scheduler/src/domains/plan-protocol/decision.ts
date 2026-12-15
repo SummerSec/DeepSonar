@@ -1,5 +1,6 @@
 import { PlanDecisionBasis } from "@deepsonar/shared-types";
 import type { sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { ControlInputError } from "../../control-input.js";
 import { planCriteria, type CriterionProjection } from "./criterion-model.js";
 import { activePlanBasis, explicitPlanOwner, readPlanObjective, readPersistedPlanObjective, readPlanExecutionState } from "./objective.js";
@@ -108,9 +109,12 @@ export async function validatePlanDecision(
 
 
 async function hasUnknownPlanEffects(db:typeof sql,canvasId:string,projectId:string) {
-  const [unknown]=await db`SELECT 1 FROM job_attempt_effects effect JOIN jobs j ON j.id=effect.job_id
+  const [unknown]=await db`SELECT 1 FROM job_attempt_effects e JOIN jobs j ON j.id=e.job_id
+    LEFT JOIN job_usage_ledger l
+      ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.job_id=e.job_id AND l.project_id=j.project_id
     WHERE j.canvas_id=${canvasId} AND j.project_id=${projectId}
-      AND (effect.status='unknown' OR (effect.status='effect_pending' AND j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')))
+      AND ((e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})
+        OR (e.status='effect_pending' AND j.status NOT IN ('pending','claimed','provisioning','running','waiting_human')))
     LIMIT 1`;
   return Boolean(unknown);
 }

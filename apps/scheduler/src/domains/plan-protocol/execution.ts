@@ -1,6 +1,8 @@
 import type { EventIngestionTransaction } from "../event-ingestion/application.js";
 import { type SubmitPlanPayload, SubmitPlanResultPayload } from "@deepsonar/shared-types";
 import { ControlInputError } from "../../control-input.js";
+import type { sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { contentSha256 } from "./criterion-model.js";
 import { taskInputSha256 } from "./task-input.js";
 import { readPlanAudit } from "./application.js";
@@ -147,15 +149,18 @@ export async function loadTaskRows(
 }
 
 async function unknownEffectForJob(tx: EventIngestionTransaction, jobId: string): Promise<boolean> {
+  const db = tx as unknown as typeof sql;
   const [row] = await tx`
     SELECT 1
-    FROM job_attempt_effects effect
-    JOIN job_attempts attempt ON attempt.id=effect.attempt_id
+    FROM job_attempt_effects e
+    JOIN job_attempts attempt ON attempt.id=e.attempt_id
     JOIN jobs job ON job.id=attempt.job_id
-    WHERE (effect.job_id=${jobId} OR attempt.job_id=${jobId})
-      AND (effect.job_id<>attempt.job_id
-        OR effect.status='unknown'
-        OR (effect.status='effect_pending' AND (attempt.status<>'active'
+    LEFT JOIN job_usage_ledger l
+      ON l.attempt_id=e.attempt_id AND l.effect_id=e.effect_id AND l.job_id=e.job_id AND l.project_id=job.project_id
+    WHERE (e.job_id=${jobId} OR attempt.job_id=${jobId})
+      AND (e.job_id<>attempt.job_id
+        OR (e.status='unknown' AND NOT ${gatewayUsageAwaitingVerification(db)})
+        OR (e.status='effect_pending' AND (attempt.status<>'active'
           OR job.status NOT IN ('pending','claimed','provisioning','running','waiting_human'))))
     LIMIT 1`;
   return Boolean(row);

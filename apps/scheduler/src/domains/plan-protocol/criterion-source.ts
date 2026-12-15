@@ -1,4 +1,5 @@
 import type { sql } from "../../db.js";
+import { gatewayUsageAwaitingVerification } from "../job-attempt/gateway-usage-evidence.js";
 import { taskInputSha256 } from "./task-input.js";
 import { contentSha256 } from "./criterion-model.js";
 import { criterionEvidenceBudget, inspectCriterionEvidence, type EvidenceReadBudget } from "./criterion-evidence.js";
@@ -14,8 +15,11 @@ export async function loadCriterionSource(
       a.source_event_id, j.id AS job_id, j.status AS job_status, j.type AS job_type, j.agent_snapshot_json,
       e.id::text AS event_row_id, e.attempt_id, e.payload_json AS event_payload,
       ja.status AS attempt_status, ja.snapshot_identity_json,
-      EXISTS (SELECT 1 FROM job_attempt_effects effect WHERE effect.attempt_id = ja.id
-        AND effect.status IN ('effect_pending','unknown')) AS unknown_effect
+      EXISTS (SELECT 1 FROM job_attempt_effects e
+        LEFT JOIN job_usage_ledger l
+          ON l.attempt_id = e.attempt_id AND l.effect_id = e.effect_id AND l.job_id = e.job_id AND l.project_id = j.project_id
+        WHERE e.attempt_id = ja.id
+          AND (e.status = 'effect_pending' OR (e.status = 'unknown' AND NOT ${gatewayUsageAwaitingVerification(db)}))) AS unknown_effect
     FROM canvas_nodes n
     JOIN canvases c ON c.id = n.canvas_id AND c.project_id = ${projectId}
     JOIN artifacts a ON a.id = CASE
